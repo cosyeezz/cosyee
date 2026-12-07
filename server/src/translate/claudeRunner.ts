@@ -29,9 +29,9 @@ export interface ClaudeTranslateDeps {
   kill?: (pid: number) => void;
 }
 
-/** 构造翻译用 claude 的命令行参数（不含可执行文件） */
-export function buildClaudeTranslateArgs(o: { model: string | null; settingsFile: string | null; claudePath: string }): string[] {
-  const sys = translateSystemPromptHot();
+/** 构造翻译 / 一次性文本调用用 claude 的命令行参数（不含可执行文件） */
+export function buildClaudeTranslateArgs(o: { model: string | null; settingsFile: string | null; claudePath: string; systemPrompt?: string }): string[] {
+  const sys = o.systemPrompt ?? translateSystemPromptHot();
   const args = [
     '-p',
     '--input-format', 'stream-json',
@@ -51,7 +51,14 @@ export function buildClaudeTranslateArgs(o: { model: string | null; settingsFile
   return args;
 }
 
-export function createClaudeRunner(deps: ClaudeTranslateDeps, route: TranslateRoute, opts?: TranslateCreateOptions): TranslateRunner {
+export interface ClaudeRunnerExtraOptions extends TranslateCreateOptions {
+  /** 覆盖默认翻译系统提示（用于一次性模型调用，如触发评估） */
+  systemPrompt?: string;
+  /** true 时直接发送 r.text 作为用户消息，不加翻译模板头 */
+  rawMessage?: boolean;
+}
+
+export function createClaudeRunner(deps: ClaudeTranslateDeps, route: TranslateRoute, opts?: ClaudeRunnerExtraOptions): TranslateRunner {
   const claudePath = deps.claudePath();
   if (!claudePath) throw new Error('未安装 Claude CLI');
   const accountId = pickAccount(deps.candidates(route), opts?.exclude);
@@ -80,7 +87,7 @@ export function createClaudeRunner(deps: ClaudeTranslateDeps, route: TranslateRo
     removePrivateSettings(settingsFile);
     throw e;
   }
-  const spec = spawnSpec(claudePath, buildClaudeTranslateArgs({ model, settingsFile, claudePath }));
+  const spec = spawnSpec(claudePath, buildClaudeTranslateArgs({ model, settingsFile, claudePath, systemPrompt: opts?.systemPrompt }));
   const cwd = deps.cwd();
   fs.mkdirSync(cwd, { recursive: true });
   const spawnFn = deps.spawn ?? nodeSpawn;
@@ -216,7 +223,8 @@ export function createClaudeRunner(deps: ClaudeTranslateDeps, route: TranslateRo
           dispose();
         }
       };
-      const payload = { type: 'user', message: { role: 'user', content: [{ type: 'text', text: translateUserMessage(r.lang, r.text) }] } };
+      const userText = opts?.rawMessage ? r.text : translateUserMessage(r.lang, r.text);
+      const payload = { type: 'user', message: { role: 'user', content: [{ type: 'text', text: userText }] } };
       try {
         proc.stdin?.write(`${JSON.stringify(payload)}\n`);
       } catch (e) {

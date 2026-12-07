@@ -31,7 +31,7 @@ import { delegateRouteFromHistory, recordFuller, rewindTo, subagentEffortFromHis
 import { AppShell } from '../ui/layout/AppShell';
 import { PinnedRail } from '../ui/sidebar/PinnedRail';
 import { Sidebar } from '../ui/sidebar/Sidebar';
-import { excludePinned, samePath } from '../ui/sidebar/sidebarUtil';
+import { excludeHidden, excludePinned, samePath } from '../ui/sidebar/sidebarUtil';
 import { WorkspaceMenu } from '../ui/sidebar/WorkspaceMenu';
 import { SessionHeader } from '../ui/header/SessionHeader';
 import { ThemeButton } from '../ui/header/ThemeButton';
@@ -975,7 +975,7 @@ export function MainApp() {
   const running = view?.status === 'running' || view?.status === 'starting';
   const current = sel ? allSessions.find((s) => s.id === sel.id) ?? pins.find((s) => s.id === sel.id) ?? null : null;
   /** 工作空间列表里实际显示的会话（已置顶的在「置顶」里） */
-  const listed = useMemo(() => excludePinned(sessions, pins), [sessions, pins]);
+  const listed = useMemo(() => excludeHidden(excludePinned(sessions, pins)), [sessions, pins]);
   /** 额度按当前会话所用的账号取（并行模式下不同会话可能是不同账号）；会话或账号变了就换一个函数，让额度圆环重新读取 */
   const selId = sel?.id ?? null;
   const loadUsage = useCallback(
@@ -1055,8 +1055,10 @@ export function MainApp() {
 
   // 自我优化：达阈值圆点 / 轻提示来自服务端推送；面板里发起优化、跳转会话都走已有的新建 / 切换会话
   const evolveFeed = useEvolveFeed();
-  const [evolveOpen, setEvolveOpen] = useState<{ target: EvolveTarget | null } | null>(null);
-  const openEvolve = useCallback((target: EvolveTarget | null = null) => setEvolveOpen({ target }), []);
+  const [evolveOpen, setEvolveOpen] = useState<{ target: string | null; tab?: import('../ui/evolve/model').EvolveTab; nonce: number } | null>(null);
+  const openEvolve = useCallback((target: string | null = null, tab?: import('../ui/evolve/model').EvolveTab) => {
+    setEvolveOpen((prev) => ({ target, tab, nonce: (prev?.nonce ?? 0) + 1 }));
+  }, []);
   const closeEvolve = useCallback(() => setEvolveOpen(null), []);
   const toggleEvolve = useCallback(async (enabled: boolean) => {
     try {
@@ -1089,7 +1091,7 @@ export function MainApp() {
     startupPick.current = false;
     const finish = () => setStartupDone(true);
     const openFirstPin = () => {
-      const first = pins[0];
+      const first = pins.find((p) => !p.hidden);
       if (!first) return finish();
       autoPick.current = false;
       if (samePath(first.cwd, cwd)) {
@@ -1167,7 +1169,7 @@ export function MainApp() {
 
   /** 向指定会话发一条消息（sendText 与 startInNewSession 共用，避免 setSel 后闭包仍持有旧会话） */
   const dispatchSend = useCallback((
-    target: { id: string; cwd: string; isNew: boolean; config: SessionConfig },
+    target: { id: string; cwd: string; isNew: boolean; config: SessionConfig; hidden?: boolean },
     text: string,
     mode?: QueueMode,
     replyTo?: ReplySource[],
@@ -1179,7 +1181,7 @@ export function MainApp() {
     // 任何方式发出消息，立刻停止正在进行的朗读（含手动朗读）并清空队列
     call.onUserTextSent();
     sentIds.current.add(target.id);
-    saveLastSession({ id: target.id, cwd: target.cwd, draft: false }); // 草稿发出首条消息后就是真会话了
+    if (!target.hidden) saveLastSession({ id: target.id, cwd: target.cwd, draft: false }); // 草稿发出首条消息后就是真会话了
     configs.current.set(target.id, target.config); // 这个会话此刻显示的配置就是实际执行的配置
     // 消息 id 由前端生成：CLI 以它作为 user 消息的 uuid，也是之后 rewind / 撤回 / 立即发送的目标
     const msgId = uuid();
@@ -2932,10 +2934,7 @@ export function MainApp() {
               onIdleCompact={setIdleCompact}
               compactDisabled={!sel || isDraft(sel) || running}
               onCollapse={narrow ? closeDrawer : () => setCtxCollapsed(true)}
-              onSkillMode={setSkillMode}
-              onSkillModes={setSkillModes}
-              onSkillRemove={removeSkill}
-              onSkillReveal={remote ? undefined : revealSkill}
+              onJumpSkill={(name) => openEvolve(name ?? null, 'skills')}
               onOpenSkill={onOpenSkill}
               tools={sel && view?.id === sel.id ? view.conv.meta.tools : undefined}
               onToolToggle={toggleTool}
@@ -3062,6 +3061,19 @@ export function MainApp() {
             summary={evolveFeed.summary}
             rev={evolveFeed.rev}
             focusTarget={evolveOpen.target}
+            initialTab={evolveOpen.tab}
+            focusNonce={evolveOpen.nonce}
+            contextSkills={overlayUsage?.skills}
+            onSkillMode={setSkillMode}
+            onSkillModes={setSkillModes}
+            onSkillRemove={removeSkill}
+            onSkillReveal={remote ? undefined : revealSkill}
+            onSendToSession={(sessionId, sessionCwd, text) => {
+              dispatchSend({ id: sessionId, cwd: sessionCwd, isNew: false, config, hidden: true }, text);
+            }}
+            onInterruptSession={(sessionId) => {
+              socket.send({ t: 'interrupt', sessionId });
+            }}
             onClose={closeEvolve}
             onJumpSession={jumpToSession}
             onStartInNewSession={startInNewSession}

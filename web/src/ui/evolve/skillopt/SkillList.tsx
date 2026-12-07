@@ -1,0 +1,243 @@
+// Skill 页左列：按来源分组的 Skill 列表 + 批量模式/移除 + 撤销提示 + 官方上游版本。
+import { useMemo, useState } from 'react';
+import type { SkillMode, SkillStageView, SkillUpstreamInfo } from '@cosyee/shared';
+import { Icon } from '../../icons/Icon';
+import { Button } from '../../kit';
+import { groupSkillsBySource } from '../../context/skillGrouping';
+import { fmtStageTime, fromUiMode, MODE_TEXT, spot, ST_TEXT, STAGE_LIST, toUiMode, type MergedSkill, type UiMode } from './types';
+
+function Pips({ st, compact }: { st: SkillStageView[]; compact?: boolean }) {
+  return (
+    <span
+      className={`so-pips${compact ? ' is-compact' : ''}`}
+      aria-label={st.map((x, i) => `${STAGE_LIST[i]?.short ?? ''}${ST_TEXT[x]}`).join('，')}
+    >
+      {st.map((x, i) => <i key={i} className={`so-pip is-${x}`} />)}
+    </span>
+  );
+}
+
+function ModeDot({ mode }: { mode: UiMode }) {
+  return <span className={`so-mdot is-${mode}`} aria-label={MODE_TEXT[mode]} />;
+}
+
+export interface SkillListProps {
+  skills: MergedSkill[];
+  loading: boolean;
+  selId: string | null;
+  onSel: (id: string) => void;
+  canBatchMode: boolean;
+  canBatchRemove: boolean;
+  onBatchMode: (names: string[], mode: SkillMode) => void;
+  onBatchRemove: (names: string[]) => void;
+  undoAvailable: boolean;
+  onUndo: () => void;
+  upstream: SkillUpstreamInfo | null;
+  upstreamBusy: boolean;
+  onCheckUpstream: () => void;
+}
+
+export function SkillList({
+  skills,
+  loading,
+  selId,
+  onSel,
+  canBatchMode,
+  canBatchRemove,
+  onBatchMode,
+  onBatchRemove,
+  undoAvailable,
+  onUndo,
+  upstream,
+  upstreamBusy,
+  onCheckUpstream,
+}: SkillListProps) {
+  const [selecting, setSelecting] = useState(false);
+  const [checked, setChecked] = useState<Set<string>>(() => new Set());
+  const [confirmRemove, setConfirmRemove] = useState(false);
+
+  const groups = useMemo(() => groupSkillsBySource(skills), [skills]);
+  const validChecked = useMemo(() => {
+    const ids = new Set(skills.map((s) => s.id));
+    const next = new Set<string>();
+    for (const id of checked) if (ids.has(id)) next.add(id);
+    return next;
+  }, [skills, checked]);
+
+  const checkedItems = useMemo(
+    () => skills.filter((s) => validChecked.has(s.id)),
+    [skills, validChecked],
+  );
+  const removableNames = useMemo(
+    () => checkedItems.filter((s) => s.removable).map((s) => s.name),
+    [checkedItems],
+  );
+  const modeNames = useMemo(
+    () => checkedItems.filter((s) => s.ctx !== null).map((s) => s.name),
+    [checkedItems],
+  );
+
+  const toggleSelecting = () => {
+    setSelecting((v) => !v);
+    setChecked(new Set());
+    setConfirmRemove(false);
+  };
+
+  const canSelect = (canBatchMode || canBatchRemove) && skills.length > 0;
+  const checkedTime = upstream?.checkedAt ? fmtStageTime(upstream.checkedAt) : null;
+  const upstreamWarn = upstream?.error
+    ? `检查失败：${upstream.error}`
+    : upstream?.latest && upstream.latest !== upstream.commit
+      ? `发现新版 ${upstream.latest}（未生效，沿用 ${upstream.commit}）`
+      : null;
+
+  return (
+    <aside className="so-list" aria-label="Skill 列表">
+      <div className="so-list__head">
+        <span className="so-list__title">Skills</span>
+        <span className="so-list__count">{skills.length}</span>
+        {canSelect && (
+          <button type="button" className="so-textbtn" onClick={toggleSelecting}>
+            {selecting ? '完成' : '选择'}
+          </button>
+        )}
+      </div>
+      <div className="so-list__scroll">
+        {groups.map((g) => (
+          <div key={g.key} className="so-list__grp" data-skill-group={g.key}>
+            <div className="so-list__glabel">{g.label}</div>
+            {g.items.map((s) => {
+              const on = s.id === selId;
+              const ck = validChecked.has(s.id);
+              const uiMode = s.mode ? toUiMode(s.mode) : null;
+              return (
+                <button
+                  key={s.id}
+                  type="button"
+                  className={`so-row cz-spot${on && !selecting ? ' is-on' : ''}${ck ? ' is-checked' : ''}${uiMode === 'off' ? ' is-off' : ''}`}
+                  onPointerMove={spot}
+                  onClick={() => {
+                    if (!selecting) {
+                      onSel(s.id);
+                      return;
+                    }
+                    setConfirmRemove(false);
+                    const next = new Set(validChecked);
+                    if (ck) next.delete(s.id);
+                    else next.add(s.id);
+                    setChecked(next);
+                  }}
+                  aria-pressed={selecting ? ck : on}
+                  title={s.name}
+                >
+                  {selecting ? (
+                    <span className={`so-check${ck ? ' is-on' : ''}`} aria-hidden="true">
+                      {ck && <Icon name="check" size={10} />}
+                    </span>
+                  ) : (
+                    uiMode && <ModeDot mode={uiMode} />
+                  )}
+                  <span className="so-row__name">{s.short}</span>
+                  {!s.isPlugin && !s.isProject && s.row && <Pips st={s.stages} compact />}
+                </button>
+              );
+            })}
+          </div>
+        ))}
+        {skills.length === 0 && (
+          <div className="so-list__empty">{loading ? '读取中…' : '没有 skill'}</div>
+        )}
+      </div>
+
+      {undoAvailable && !selecting && (
+        <div className="so-undo-bar" role="status">
+          <span>已批量更新模式</span>
+          <button type="button" className="so-textbtn" onClick={onUndo}>撤销</button>
+        </div>
+      )}
+
+      {selecting && (
+        <div className="so-batch" role="toolbar" aria-label="批量设置">
+          <div className="so-batch__top">
+            <span className="so-batch__n">已选 <b>{validChecked.size}</b></span>
+            {canBatchRemove && (
+              <button
+                type="button"
+                className="so-batch__btn is-danger so-batch__rm"
+                disabled={removableNames.length === 0}
+                title={removableNames.length === 0 ? '只有自装 skill 可以移除' : `移除 ${removableNames.length} 个自装 skill`}
+                onClick={() => setConfirmRemove(true)}
+              >
+                移除{removableNames.length > 0 ? ` (${removableNames.length})` : ''}
+              </button>
+            )}
+          </div>
+          {canBatchMode && (
+            <span className="so-batch__acts">
+              {(['on', 'manual', 'off'] as UiMode[]).map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  className="so-batch__btn"
+                  disabled={modeNames.length === 0}
+                  onClick={() => {
+                    onBatchMode(modeNames, fromUiMode(m));
+                    setChecked(new Set());
+                    setConfirmRemove(false);
+                  }}
+                >
+                  <ModeDot mode={m} />
+                  {MODE_TEXT[m]}
+                </button>
+              ))}
+            </span>
+          )}
+          {confirmRemove && removableNames.length > 0 && (
+            <div className="so-batch__confirm" role="alertdialog" aria-label="确认移除">
+              <span>移除所选 {removableNames.length} 个自装 skill？目录会移到备份，新会话生效。</span>
+              <div className="so-batch__confirm-acts">
+                <Button size="sm" variant="ghost" onClick={() => setConfirmRemove(false)}>取消</Button>
+                <Button
+                  size="sm"
+                  variant="danger"
+                  onClick={() => {
+                    onBatchRemove(removableNames);
+                    setChecked(new Set());
+                    setConfirmRemove(false);
+                  }}
+                >
+                  确认移除
+                </Button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {upstream && (
+        <div className="so-upstream">
+          <button
+            type="button"
+            className="so-upstream__btn"
+            disabled={upstreamBusy}
+            title={`官方 ${upstream.commit}${checkedTime ? ` · ${checkedTime}` : ''}（点击检查官方 skill-creator 更新）`}
+            onClick={onCheckUpstream}
+          >
+            <Icon name="refresh" size={11} />
+            <span className="so-upstream__txt">
+              {upstreamBusy ? (
+                '检查官方版本中…'
+              ) : (
+                <>
+                  官方 {upstream.commit}
+                  {checkedTime && <span className="so-upstream__at"> · {checkedTime}</span>}
+                </>
+              )}
+            </span>
+          </button>
+          {upstreamWarn && <span className="so-upstream__warn">{upstreamWarn}</span>}
+        </div>
+      )}
+    </aside>
+  );
+}

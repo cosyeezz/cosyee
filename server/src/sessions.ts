@@ -319,6 +319,8 @@ export interface SessionFlags {
   peerOf?(id: string): PeerOrigin | null | undefined;
   /** 跨机协同入站任务的各轮消息 uuid（用于历史记录标记 fromPeer）；无或未启用协同库时返回空数组 */
   peerMsgIdsOf?(id: string): string[];
+  /** Skill 优化阶段隐藏会话标记：非空时该会话不在左侧列表展示，summarize 带 hidden:true + skillOpt */
+  hiddenOf?(id: string): NonNullable<SessionSummary['skillOpt']> | null | undefined;
 }
 
 export class Sessions {
@@ -490,7 +492,7 @@ export class Sessions {
     const ids = names
       .filter((n) => n.endsWith('.jsonl'))
       .map((n) => n.slice(0, -'.jsonl'.length))
-      .filter((id) => isSafeId(id) && !released.has(id) && !this.flags?.isDeleted(id));
+      .filter((id) => isSafeId(id) && !released.has(id) && !this.flags?.isDeleted(id) && !this.flags?.hiddenOf?.(id));
 
     const rows = await mapLimit(ids, CONCURRENCY, (id) => this.summarize(id, cwd, path.join(dir, `${id}.jsonl`)));
     return rows.filter((r): r is SessionSummary => r !== null).sort((a, b) => b.lastActiveAt - a.lastActiveAt);
@@ -546,6 +548,11 @@ export class Sessions {
     return n > 0 ? { persistent: n } : {};
   }
 
+  private hiddenField(id: string): Pick<SessionSummary, 'hidden' | 'skillOpt'> {
+    const opt = this.flags?.hiddenOf?.(id);
+    return opt ? { hidden: true, skillOpt: { ...opt } } : {};
+  }
+
   private async summarize(id: string, cwd: string, file: string): Promise<SessionSummary | null> {
     try {
       const st = await fs.promises.stat(file);
@@ -563,6 +570,7 @@ export class Sessions {
         ...this.planField(id),
         ...this.persistentField(id),
         ...this.peerField(id),
+        ...this.hiddenField(id),
       };
     } catch {
       return null;

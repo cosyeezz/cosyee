@@ -501,4 +501,26 @@ describe('Sidebar', () => {
       else Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
     }
   });
+
+  it('隐藏会话（hidden: true）不出现在工作空间列表与置顶区', () => {
+    mount(
+      <Sidebar
+        {...props({
+          sessions: [
+            s('visible-1', '普通会话'),
+            s('hidden-stage', 'Skill 阶段会话', { hidden: true }),
+          ],
+          pinned: [
+            s('pin-visible', '置顶会话', { pinned: 'manual' }),
+            s('pin-hidden', '隐藏置顶', { pinned: 'auto', hidden: true }),
+          ],
+        })}
+      />,
+    );
+    const titles = [...document.querySelectorAll('.cz-sidebar__row-title')].map((el) => el.textContent);
+    expect(titles).toContain('普通会话');
+    expect(titles).toContain('置顶会话');
+    expect(titles).not.toContain('Skill 阶段会话');
+    expect(titles).not.toContain('隐藏置顶');
+  });
 });

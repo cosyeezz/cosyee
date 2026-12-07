@@ -386,6 +386,7 @@ const BUILTIN_OVERLAP_SKILLS: Record<string, readonly string[]> = {
   'cosyee:toolkit': ['find-docs', 'context7', 'tailscale-direct', 'android-mirror'],
   'cosyee:browser': ['agent-browser'],
   'cosyee:ui-design': ['interaction-motion', 'impeccable', 'frontend-design'],
+  'cosyee:evolve': ['skill-creator'],
 };
 const CLOUD_SYNC_PREFIX = 'anthropic-skills:';
 /** 云端同步、在本应用 CLI 会话里用不了的 skill 短名（依赖 Claude 桌面版 / claude.ai 专属工具与连接器，且本应用不以 --chrome 启动）：不论内置开关一律强制 off + 隐藏 */
@@ -831,10 +832,22 @@ export class Manager {
    */
   private wireStatusPins(): void {
     const pins = this.pins;
-    if (pins) {
-      this.dots.onChange = (id, _before, after) => {
-        const cwd = this.cwdOf.get(id) ?? this.runners.get(id)?.cwd ?? this.dots.getInflight?.(id)?.cwd;
-        if (pins.onStatus(id, cwd, after !== null)) this.notifySidebar();
+    if (pins || this.evolve) {
+      this.dots.onChange = (id, before, after) => {
+        if (pins) {
+          const cwd = this.cwdOf.get(id) ?? this.runners.get(id)?.cwd ?? this.dots.getInflight?.(id)?.cwd;
+          if (pins.onStatus(id, cwd, after !== null)) this.notifySidebar();
+        }
+        if (
+          this.evolve &&
+          (before === 'running' || before === 'waiting') &&
+          after !== 'running' &&
+          after !== 'waiting' &&
+          after !== 'attention' &&
+          after !== 'retry'
+        ) {
+          this.evolve.onStageSessionIdle?.(id);
+        }
       };
     }
     if (this.promptStore) {

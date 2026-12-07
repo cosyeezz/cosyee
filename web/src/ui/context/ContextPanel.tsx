@@ -9,7 +9,6 @@ import {
 } from '@cosyee/shared';
 import { Icon, type IconName } from '../icons/Icon';
 import { viewportBounds } from '../layout/viewport';
-import { Menu, type MenuEntry } from '../menus/Menu';
 import { useWake } from '../motion/useWake';
 import { useHeld } from '../motion/useHeld';
 import { reducedMotion } from '../motion/reduced';
@@ -32,6 +31,7 @@ import {
 } from './tools';
 import { formatPercent, formatTokens } from './formatTokens';
 import { skillBaseName, skillInfo } from './skillCatalog';
+import { groupSkillsBySource } from './skillGrouping';
 import './ContextPanel.css';
 
 export interface ContextPanelProps {
@@ -41,15 +41,9 @@ export interface ContextPanelProps {
   loading: boolean;
   onRefresh: () => void;
   onCompact: () => void;
-  /** 设置 skill 状态；不传则只读 */
-  onSkillMode?: (name: string, mode: SkillMode) => void;
-  /** 批量设置 skill 状态（勾选批量操作 / 撤销）；不传则批量操作不可用 */
-  onSkillModes?: (modes: Record<string, SkillMode>) => void;
-  /** 移除用户级 / 项目级 skill（目录移到备份，不直接删除） */
-  onSkillRemove?: (name: string) => void;
-  /** 在文件管理器中打开 skill 的位置；远程连接不传，不显示该菜单项 */
-  onSkillReveal?: (name: string) => void;
-  /** 点击 skill 名称打开详情预览浮窗 */
+  /** 点击 skill 芯片或标题栏魔棒图标：跳到自我优化 · Skill 页（带 name 时选中该 skill） */
+  onJumpSkill?: (name?: string) => void;
+  /** 右键或长按 skill 芯片打开详情预览浮窗 */
   onOpenSkill?: (name: string, el: HTMLElement | null) => void;
   /** 开关 MCP 服务器；不传则只读 */
   onMcpToggle?: (server: string, enabled: boolean) => void;
@@ -158,7 +152,7 @@ function categoryColor(name: string): string {
 const isFree = (name: string) => name.toLowerCase().includes('free');
 
 export function ContextPanel({
-  usage: liveUsage, loading, onRefresh, onCompact, onSkillMode, onSkillModes, onSkillRemove, onSkillReveal, onOpenSkill, onMcpToggle, mcpBusy = null, tools: liveTools, onToolToggle, onOpenTool, cache: liveCache, turns: liveTurns, toolStats = null, compactDisabled = false, onCompactWindow, onIdleCompact, onCollapse,
+  usage: liveUsage, loading, onRefresh, onCompact, onJumpSkill, onOpenSkill, onMcpToggle, mcpBusy = null, tools: liveTools, onToolToggle, onOpenTool, cache: liveCache, turns: liveTurns, toolStats = null, compactDisabled = false, onCompactWindow, onIdleCompact, onCollapse,
   compactions: liveCompactions, pricing = BUILTIN_PRICES, subCosts: liveSubCosts = null, sessionUsage: liveSessionUsage = null, cliCost: liveCliCost, model: liveModel, billing = 'api', onJumpTurn, onOpenSubagent, accounts, subagents, toolDraft, evolve, accountTrail,
 }: ContextPanelProps) {
   // 切换会话时新会话的上下文要晚到一点：这期间留着上一份（变淡），不闪成空态，也不从 0 重新滚一遍
@@ -181,39 +175,6 @@ export function ContextPanel({
   const skillsOpen = folds.isOpen('skills');
   const toolsOpen = folds.isOpen('tools');
   const mcpOpen = folds.isOpen('mcp');
-  // 批量设置之前的状态，用于撤销；手动改任何一个 skill 或移除后失效
-  const [undo, setUndo] = useState<Record<string, SkillMode> | null>(null);
-  const [selecting, setSelecting] = useState(false);
-  const [selected, setSelected] = useState<ReadonlySet<string>>(() => new Set());
-  useEffect(() => {
-    if (!onSkillModes) {
-      setSelecting(false);
-      setSelected(new Set());
-    }
-  }, [onSkillModes]);
-  const validSelected = useMemo(() => {
-    if (!selecting || selected.size === 0) return new Set<string>();
-    const names = new Set((usage?.skills ?? []).map((s) => s.name));
-    const out = new Set<string>();
-    for (const n of selected) if (names.has(n)) out.add(n);
-    return out;
-  }, [selecting, selected, usage?.skills]);
-  const exitSelecting = useCallback(() => {
-    setSelecting(false);
-    setSelected(new Set());
-  }, []);
-  const toggleSelect = useCallback((name: string) => {
-    setSelected((prev) => {
-      const next = new Set(prev);
-      if (next.has(name)) next.delete(name);
-      else next.add(name);
-      return next;
-    });
-  }, []);
-  // Skills 被别的小节挤收起时也退出批量选择
-  useEffect(() => {
-    if (!skillsOpen && selecting) exitSelecting();
-  }, [skillsOpen, selecting, exitSelecting]);
   // 点击「用量与花费」里的「主会话」行：把顶部主会话走势滚进视野并短暂高亮
   const overviewRef = useRef<HTMLElement>(null);
   const [overviewFlash, setOverviewFlash] = useState(false);
@@ -249,11 +210,8 @@ export function ContextPanel({
   const activitySummary = useActivitySummary();
   const callCounts = useMemo(() => sessionToolCallCounts(turns, activitySummary), [turns, activitySummary]);
   const skillCounts = useMemo(() => sessionSkillCallCounts(turns, activitySummary), [turns, activitySummary]);
-  // 按组与状态排序：乐观更新改了 mode 后立刻重排，不等服务端推送
   const skills = useMemo(() => [...(usage?.skills ?? [])].sort(compareSkills), [usage?.skills]);
-  const skillListRef = useRef<HTMLDivElement>(null);
-  const skillOrderKey = useMemo(() => skills.map((s) => `${s.mode}:${s.name}`).join('\0'), [skills]);
-  const captureSkillPositions = useSkillFlip(skillListRef, skillOrderKey, skillsOpen);
+  const skillGroups = useMemo(() => groupSkillsBySource(skills), [skills]);
   // Skills 头部：本会话 / 所有会话累计的加载次数
   const skillSession = useMemo(
     () => skills.reduce((n, s) => {
@@ -419,7 +377,7 @@ export function ContextPanel({
         {/* 本会话：Skills / 工具 / MCP */}
         <div className="cz-ctx__fgroup" role="group" aria-label="本会话">
           <p className="cz-ctx__fgroup-label" aria-hidden="true">本会话</p>
-          {/* 可展开：Skills（头部大数字 + 三态占比条；按 开 / 手动 / 关 分组的芯片流，与工具区同款） */}
+          {/* 可展开：Skills（只展示；按来源分组，组内 开 → 手动 → 关；点芯片或标题栏魔棒跳到自我优化 · Skill 页） */}
           <Fold
             title="Skills"
             icon="tool-skill"
@@ -427,6 +385,17 @@ export function ContextPanel({
             empty="无"
             extra={skillsOpen ? undefined : skillSummary(skills)}
             meter={skillMeter(skills)}
+            action={onJumpSkill ? (
+              <button
+                type="button"
+                className="cz-ctx__icon-btn cz-ctx__foldbar-jump"
+                title="在自我优化中管理 Skills"
+                aria-label="在自我优化中管理 Skills"
+                onClick={() => onJumpSkill()}
+              >
+                <Icon name="wand" size={14} />
+              </button>
+            ) : undefined}
             open={skillsOpen}
             onToggle={() => folds.toggle('skills')}
             className="cz-ctx__section--skills"
@@ -436,108 +405,23 @@ export function ContextPanel({
               session={skillSession}
               all={skillAll}
               sessions={toolStats?.sessions ?? 0}
-              actions={
-                !selecting && (
-                  <>
-                    {undo && (
-                      <GhostButton
-                        className="cz-ctx__undo"
-                        onClick={() => {
-                          captureSkillPositions();
-                          onSkillModes?.(undo);
-                          setUndo(null);
-                        }}
-                        disabled={!onSkillModes}
-                        title="恢复到批量设置之前的状态"
-                      >
-                        <Icon name="undo" size={13} />
-                        <span>撤销</span>
-                      </GhostButton>
-                    )}
-                    <GhostButton
-                      className="cz-ctx__batch-btn"
-                      disabled={!onSkillModes || skills.length === 0}
-                      onClick={() => setSelecting(true)}
-                    >
-                      批量操作
-                    </GhostButton>
-                  </>
-                )
-              }
             />
-            {selecting && (
-              <SkillToolbar
-                skills={skills}
-                selected={validSelected}
-                undo={undo}
-                enabled={!!onSkillModes}
-                onExit={exitSelecting}
-                onToggleAll={() => {
-                  if (skills.length > 0 && validSelected.size === skills.length) setSelected(new Set());
-                  else setSelected(new Set(skills.map((s) => s.name)));
-                }}
-                onApplyMode={(mode) => {
-                  const changes: Record<string, SkillMode> = {};
-                  const prev: Record<string, SkillMode> = {};
-                  for (const s of skills) {
-                    if (!validSelected.has(s.name) || s.mode === mode) continue;
-                    changes[s.name] = mode;
-                    prev[s.name] = s.mode;
-                  }
-                  if (Object.keys(changes).length === 0) return;
-                  captureSkillPositions();
-                  setUndo(prev);
-                  onSkillModes?.(changes);
-                  setSelected(new Set());
-                }}
-                onUndo={() => {
-                  if (undo) {
-                    captureSkillPositions();
-                    onSkillModes?.(undo);
-                  }
-                  setUndo(null);
-                }}
-              />
-            )}
-            <div ref={skillListRef} className={`cz-ctx__tgroups cz-ctx__sgroups${selecting ? ' is-selecting' : ''}`}>
-              {SKILL_MODES.map((m) => {
-                const rows = skills.filter((s) => s.mode === m.mode);
-                if (rows.length === 0) return null;
-                return (
-                  <SkillGroupSection key={m.mode} mode={m.mode} skills={rows}>
-                    {rows.map((s) => (
-                      <SkillChip
-                        key={s.name}
-                        skill={s}
-                        ambiguous={dupSkillBases.has(skillLabel(s.name))}
-                        calls={skillCallsOf(skillCounts, s.name)}
-                        total={totalSkillCallsOf(toolStats?.skills, s.name)}
-                        selecting={selecting}
-                        checked={validSelected.has(s.name)}
-                        onToggleSelect={toggleSelect}
-                        onRemove={
-                          onSkillRemove &&
-                          ((name) => {
-                            captureSkillPositions();
-                            setUndo(null);
-                            onSkillRemove(name);
-                          })
-                        }
-                        onReveal={onSkillReveal}
-                        onOpen={onOpenSkill}
-                        onMode={
-                          onSkillMode &&
-                          ((name, mode) => {
-                            captureSkillPositions();
-                            setUndo(null);
-                            onSkillMode(name, mode);
-                          })
-                        }
-                      />
-                    ))}
-                  </SkillGroupSection>
-                );
-              })}
+            <div className="cz-ctx__tgroups cz-ctx__sgroups">
+              {skillGroups.map((g) => (
+                <SkillGroupSection key={g.key} groupKey={g.key} label={g.label} skills={g.items}>
+                  {g.items.map((s) => (
+                    <SkillChip
+                      key={s.name}
+                      skill={s}
+                      ambiguous={dupSkillBases.has(skillLabel(s.name))}
+                      calls={skillCallsOf(skillCounts, s.name)}
+                      total={totalSkillCallsOf(toolStats?.skills, s.name)}
+                      onJump={onJumpSkill}
+                      onOpen={onOpenSkill}
+                    />
+                  ))}
+                </SkillGroupSection>
+              ))}
             </div>
           </Fold>
 
@@ -1088,21 +972,18 @@ function skillSummary(skills: readonly ContextSkill[]): string {
   return parts.length > 0 ? parts.join(' · ') : '全部关闭';
 }
 
-/** Skills 列表上方：批量操作 + 撤销；进入勾选模式后显示全选、计数、状态按钮与完成 */
 /**
- * Skills 区头部：大号总数 +「个 Skill · N 个模型可见」，右侧批量操作；
+ * Skills 区头部：大号总数 +「个 Skill · N 个模型可见」；
  * 下面一条 开 / 手动 / 关 的个数占比条，条下一行淡色摘要（清单占用 · 本会话 · 累计）。
  */
 function SkillStats({
-  skills, session, all, sessions, actions,
+  skills, session, all, sessions,
 }: {
   skills: readonly ContextSkill[];
   session: number;
   /** 所有会话累计；取不到为 null */
   all: number | null;
   sessions: number;
-  /** 头部右侧的操作（批量操作 / 撤销） */
-  actions?: ReactNode;
 }) {
   const n = (m: SkillMode) => skills.filter((s) => s.mode === m).length;
   const on = n('on');
@@ -1144,7 +1025,6 @@ function SkillStats({
         <span className="cz-ctx__thero-sub">
           个 Skill{on < total && <> · <em>{on} 个模型可见</em></>}
         </span>
-        {actions && <span className="cz-ctx__shero-acts">{actions}</span>}
       </div>
       {total > 0 && (
         <div
@@ -1173,134 +1053,26 @@ function SkillStats({
   );
 }
 
-/** Skills 的一组（开 / 手动 / 关）：一行小号标签（点击折叠该组）+ 芯片流 */
-function SkillGroupSection({ mode, skills, children }: { mode: SkillMode; skills: readonly ContextSkill[]; children: ReactNode }) {
-  const [open, setOpen] = useState(true);
-  const bodyId = useId();
-  const meta = MODE_INFO[mode];
-  let tok = 0;
-  let hasTok = false;
-  for (const s of skills) {
-    if (s.tokens !== null) {
-      tok += s.tokens;
-      hasTok = true;
-    }
-  }
-  const tip = useRowTip<HTMLButtonElement>(() => (
-    <>
-      <div className="cz-ctx__tip-name">{meta.label}</div>
-      <div className="cz-ctx__tip-purpose">{meta.hint}</div>
-      <div className="cz-ctx__tip-row">
-        <span className="cz-ctx__tip-k">Skill</span>
-        <span className="cz-ctx__tip-why">共 {skills.length} 个</span>
-        {hasTok && <span className="cz-ctx__tip-tok">合计 {tok.toLocaleString()} token</span>}
-      </div>
-    </>
-  ));
+/** Skills 的来源分组（内置 / 各插件 / 项目 / 自装）：一行小号标签 + 芯片流 */
+function SkillGroupSection({ groupKey, label, skills, children }: { groupKey: string; label: string; skills: readonly ContextSkill[]; children: ReactNode }) {
   return (
-    <div className={`cz-ctx__tgrp${open ? ' is-open' : ''}`} data-skill-group={mode}>
-      <button
-        ref={tip.ref}
-        type="button"
-        className="cz-ctx__tgrp-head"
-        aria-expanded={open}
-        aria-controls={bodyId}
-        onClick={() => {
-          tip.hide();
-          setOpen((v) => !v);
-        }}
-        {...tip.handlers}
-      >
-        <span className="cz-ctx__tgrp-title">{meta.label}</span>
+    <div className="cz-ctx__tgrp is-open" data-skill-group={groupKey}>
+      <div className="cz-ctx__tgrp-head">
+        <span className="cz-ctx__tgrp-title">{label}</span>
         <span className="cz-ctx__tgrp-sep" aria-hidden="true">·</span>
-        <span className="cz-ctx__tgrp-tok">{hasTok ? formatTokens(tok) : skills.length}</span>
-        <Chevron open={open} size={11} />
-      </button>
-      {tip.node}
-      <Reveal open={open} id={bodyId}>
-        <div className="cz-ctx__tchips">{children}</div>
-      </Reveal>
-    </div>
-  );
-}
-
-/** 批量勾选模式的操作条：全选 / 计数 / 完成，下面一排「设为 开 / 手动 / 关」+ 撤销 */
-function SkillToolbar({
-  skills, selected, undo, enabled, onExit, onToggleAll, onApplyMode, onUndo,
-}: {
-  skills: readonly ContextSkill[];
-  selected: ReadonlySet<string>;
-  undo: Record<string, SkillMode> | null;
-  enabled: boolean;
-  onExit: () => void;
-  onToggleAll: () => void;
-  onApplyMode: (mode: SkillMode) => void;
-  onUndo: () => void;
-}) {
-  const allRef = useRef<HTMLInputElement>(null);
-  const count = selected.size;
-  const total = skills.length;
-  const allSelected = total > 0 && count === total;
-  const someSelected = count > 0 && count < total;
-  useEffect(() => {
-    if (allRef.current) allRef.current.indeterminate = someSelected;
-  }, [someSelected]);
-
-  return (
-    <div className="cz-ctx__skill-bar is-selecting">
-      <div className="cz-ctx__batch-head">
-        <label className="cz-ctx__select-all">
-          <input
-            ref={allRef}
-            type="checkbox"
-            className="cz-ctx__check"
-            checked={allSelected}
-            disabled={total === 0}
-            onChange={onToggleAll}
-          />
-          <span>全选</span>
-        </label>
-        <span className="cz-ctx__select-count" aria-live="polite">已选 {count} 项</span>
-        <GhostButton className="cz-ctx__batch-done" onClick={onExit}>完成</GhostButton>
+        <span className="cz-ctx__tgrp-tok">{skills.length}</span>
       </div>
-      <div className="cz-ctx__batch-acts">
-        <div className="cz-ctx__batch-modes" role="group" aria-label="把所选 skill 设为">
-          {SKILL_MODES.map((m) => {
-            const none = count === 0;
-            const same = !none && skills.every((s) => !selected.has(s.name) || s.mode === m.mode);
-            return (
-              <button
-                key={m.mode}
-                type="button"
-                className={`cz-ctx__batch-mode is-${m.mode}`}
-                disabled={!enabled || none || same}
-                title={same ? '所选已全部是此状态' : `将所选 skill 设为「${m.label}」`}
-                onClick={() => onApplyMode(m.mode)}
-              >
-                <Icon name={m.icon} size={14} />
-                <span>{m.label}</span>
-              </button>
-            );
-          })}
-        </div>
-        {undo && (
-          <GhostButton className="cz-ctx__undo" onClick={onUndo} disabled={!enabled} title="恢复到批量设置之前的状态">
-            <Icon name="undo" size={13} />
-            <span>撤销</span>
-          </GhostButton>
-        )}
-      </div>
+      <div className="cz-ctx__tchips">{children}</div>
     </div>
   );
 }
 
 /**
- * Skill 芯片（与工具芯片同款）：开 = 薄玻璃 + 绿点，手动 = 薄玻璃 + 琥珀空心圈，关 = 虚线淡字。
- * 点击弹出状态菜单（开 / 手动 / 关 / 查看详情 / 打开文件位置 / 移除）；右键或触屏长按直接打开详情。
- * 批量勾选模式下芯片前换成圆形勾选，点击只切勾选。
+ * Skill 芯片（只展示）：开 = 薄玻璃 + 绿点，手动 = 薄玻璃 + 琥珀空心圈，关 = 虚线淡字。
+ * 点击跳到自我优化 · Skill 页并选中；右键或触屏长按打开详情预览。
  */
 function SkillChip({
-  skill, ambiguous, calls, total, selecting = false, checked = false, onToggleSelect, onMode, onRemove, onReveal, onOpen,
+  skill, ambiguous, calls, total, onJump, onOpen,
 }: {
   skill: ContextSkill;
   /** 与列表中其他 skill 去掉前缀后同名：显示完整名消歧 */
@@ -1309,91 +1081,21 @@ function SkillChip({
   calls: SkillCalls;
   /** 所有会话累计；取不到为 null */
   total: number | null;
-  selecting?: boolean;
-  checked?: boolean;
-  onToggleSelect?: (name: string) => void;
-  onMode?: (name: string, mode: SkillMode) => void;
-  onRemove?: (name: string) => void;
-  onReveal?: (name: string) => void;
+  onJump?: (name: string) => void;
   onOpen?: (name: string, el: HTMLElement | null) => void;
 }) {
-  // 内置的显示完整名（cosyee:browser），一眼看出是自带的；前缀用淡色
   const builtin = isCosyeeSkill(skill.name);
   const full = ambiguous || builtin;
   const label = full ? skill.name : skillLabel(skill.name);
   const base = skillLabel(skill.name);
   const prefix = full && label.length > base.length ? label.slice(0, label.length - base.length) : '';
-  const info = skillInfo(skill.name);
-  const [menuAt, setMenuAt] = useState<HTMLElement | null>(null);
-  const [confirming, setConfirming] = useState(false);
   const cur = MODE_INFO[skill.mode];
   const tip = useSkillTip<HTMLButtonElement>(skill, label, calls, total);
   const press = useLongPress((el) => {
     tip.hide();
     onOpen?.(skill.name, el);
-  }, !!onOpen && !selecting);
+  }, !!onOpen);
   const modeClass = skill.mode === 'on' ? 'is-on' : skill.mode === 'off' ? 'is-off' : 'is-on is-manual';
-  const canMenu = !!(onMode || onOpen || onReveal || onRemove);
-
-  const items: MenuEntry[] = [
-    { kind: 'text', key: 'hd', text: `${label} 的状态` },
-    ...SKILL_MODES.map((m): MenuEntry => ({
-      key: m.mode,
-      label: (
-        <span className={`cz-ctx__mode-label is-${m.mode}`}>
-          <Icon name={m.icon} size={15} />
-          {m.label}
-        </span>
-      ),
-      note: m.hint,
-      checked: skill.mode === m.mode,
-      disabled: !onMode,
-      badge: info?.mode === m.mode ? '推荐' : undefined,
-      onSelect: () => {
-        if (skill.mode !== m.mode) onMode?.(skill.name, m.mode);
-      },
-    })),
-    { kind: 'sep', key: 'sep-acts' },
-    ...(onOpen
-      ? [{
-          key: 'open',
-          label: (
-            <span className="cz-ctx__mode-label">
-              <Icon name="chevron-right" size={15} />
-              查看详情
-            </span>
-          ),
-          note: '用途、调用记录与 SKILL.md 全文（右键或长按芯片也能打开）',
-          onSelect: () => onOpen(skill.name, menuAt),
-        }]
-      : []),
-    ...(onReveal
-      ? [{
-          key: 'reveal',
-          label: (
-            <span className="cz-ctx__mode-label">
-              <Icon name="folder-reveal" size={15} />
-              打开文件位置
-            </span>
-          ),
-          note: skill.onDisk ? '在文件管理器中选中 SKILL.md' : '磁盘上没有找到这个 skill 的文件（可能是内置的）',
-          disabled: !skill.onDisk,
-          onSelect: () => onReveal(skill.name),
-        }]
-      : []),
-    {
-      key: 'remove',
-      label: (
-        <span className="cz-ctx__mode-label is-remove">
-          <Icon name="trash" size={15} />
-          移除
-        </span>
-      ),
-      note: skill.removable ? '移到备份目录，可手动放回恢复' : '插件 / 内置 skill 不能单独移除，请用「关」',
-      disabled: !skill.removable || !onRemove,
-      onSelect: () => setConfirming(true),
-    },
-  ];
 
   const name = (
     <span className="cz-ctx__tchip-name cz-ctx__row-label">
@@ -1410,75 +1112,33 @@ function SkillChip({
 
   return (
     <>
-      {selecting ? (
-        <label
-          ref={tip.ref as unknown as RefObject<HTMLLabelElement>}
-          data-skill={skill.name}
-          className={`cz-ctx__tchip cz-ctx__skill cz-ctx__schip ${modeClass} is-selecting${checked ? ' is-checked' : ''}`}
-          {...tip.handlers}
-        >
-          <input
-            type="checkbox"
-            className="cz-ctx__check"
-            aria-label={`选择 ${label}`}
-            checked={checked}
-            onChange={() => {
-              tip.hide();
-              onToggleSelect?.(skill.name);
-            }}
-          />
-          {name}
-          {fresh}
-        </label>
-      ) : (
-        <button
-          ref={tip.ref}
-          type="button"
-          data-skill={skill.name}
-          className={`cz-ctx__tchip cz-ctx__skill cz-ctx__schip cz-spot ${modeClass}${menuAt ? ' is-open' : ''}`}
-          aria-haspopup="menu"
-          aria-expanded={!!menuAt}
-          aria-label={`${label}：当前「${cur.label}」，点击更改`}
-          disabled={!canMenu}
-          onClick={(e) => {
-            if (press.consumeClick()) return;
-            tip.hide();
-            const el = e.currentTarget;
-            setMenuAt((v) => (v ? null : el));
-          }}
-          onContextMenu={(e) => {
-            if (!onOpen) return;
-            e.preventDefault();
-            if (press.onContextMenu(e.currentTarget)) return;
-            tip.hide();
-            setMenuAt(null);
-            onOpen(skill.name, e.currentTarget);
-          }}
-          {...press.handlers}
-          {...tip.handlers}
-        >
-          {dot}
-          {name}
-          {fresh}
-        </button>
-      )}
-      {menuAt && <Menu anchor={menuAt} items={items} onClose={() => setMenuAt(null)} placement="bottom" align="start" minWidth={230} />}
-      {!menuAt && !confirming && tip.node}
-      {confirming && (
-        <div className="cz-ctx__confirm" role="alertdialog" aria-label={`移除 ${label}`} data-skill-confirm={skill.name}>
-          <span className="cz-ctx__confirm-text">移除「{label}」？目录会移到备份，新会话起不再加载</span>
-          <GhostButton className="cz-ctx__confirm-btn" onClick={() => setConfirming(false)}>取消</GhostButton>
-          <GhostButton
-            className="cz-ctx__confirm-btn is-danger"
-            onClick={() => {
-              setConfirming(false);
-              onRemove?.(skill.name);
-            }}
-          >
-            移除
-          </GhostButton>
-        </div>
-      )}
+      <button
+        ref={tip.ref}
+        type="button"
+        data-skill={skill.name}
+        className={`cz-ctx__tchip cz-ctx__skill cz-ctx__schip cz-spot ${modeClass}`}
+        aria-label={`${label}：当前「${cur.label}」${onJump ? '，点击在自我优化中打开' : ''}`}
+        disabled={!onJump && !onOpen}
+        onClick={() => {
+          if (press.consumeClick()) return;
+          tip.hide();
+          onJump?.(skill.name);
+        }}
+        onContextMenu={(e) => {
+          if (!onOpen) return;
+          e.preventDefault();
+          if (press.onContextMenu(e.currentTarget)) return;
+          tip.hide();
+          onOpen(skill.name, e.currentTarget);
+        }}
+        {...press.handlers}
+        {...tip.handlers}
+      >
+        {dot}
+        {name}
+        {fresh}
+      </button>
+      {tip.node}
     </>
   );
 }
@@ -1608,142 +1268,6 @@ function McpToolItem({
       </Reveal>
     </li>
   );
-}
-
-const FLIP_MS = 280;
-
-/** 元素当前的 translate（过渡中途的实时值） */
-function readTranslate(el: HTMLElement): { x: number; y: number } {
-  const t = getComputedStyle(el).transform;
-  if (!t || t === 'none') return { x: 0, y: 0 };
-  const m3 = t.match(/^matrix3d\((.+)\)$/);
-  if (m3) {
-    const v = m3[1].split(',');
-    return { x: Number(v[12]) || 0, y: Number(v[13]) || 0 };
-  }
-  const m2 = t.match(/^matrix\((.+)\)$/);
-  if (m2) {
-    const v = m2[1].split(',');
-    return { x: Number(v[4]) || 0, y: Number(v[5]) || 0 };
-  }
-  return { x: 0, y: 0 };
-}
-
-type Pt = { x: number; y: number };
-
-/**
- * Skills 芯片重排 FLIP 过渡：改状态后芯片从原位置飞到新分组（横纵两向），只动 transform；
- * 快速连续切换从当前视觉位置接续，不随系统减少动态效果关闭。
- * 返回 capture 供修改状态前主动采样（覆盖展开 / 收起分组后的最新位置）。
- */
-function useSkillFlip(listRef: RefObject<HTMLElement>, orderKey: string, open: boolean): () => void {
-  const prevPos = useRef<Map<string, Pt>>(new Map());
-  const capturedPos = useRef<Map<string, Pt> | null>(null);
-  const prevOrder = useRef<string | null>(null);
-  const timer = useRef<number | undefined>(undefined);
-
-  const measure = useCallback((list: HTMLElement) => {
-    const box = list.getBoundingClientRect();
-    const map = new Map<string, Pt>();
-    for (const el of list.querySelectorAll<HTMLElement>('[data-skill]')) {
-      const name = el.dataset.skill;
-      if (!name) continue;
-      const r = el.getBoundingClientRect();
-      map.set(name, { x: r.left - box.left, y: r.top - box.top });
-    }
-    return map;
-  }, []);
-
-  const capture = useCallback(() => {
-    const list = listRef.current;
-    if (!list || !open) return;
-    capturedPos.current = measure(list);
-  }, [listRef, open, measure]);
-
-  useEffect(() => () => window.clearTimeout(timer.current), []);
-
-  useLayoutEffect(() => {
-    if (!open) {
-      prevPos.current.clear();
-      capturedPos.current = null;
-      prevOrder.current = null;
-      window.clearTimeout(timer.current);
-      return;
-    }
-    const list = listRef.current;
-    if (!list) return;
-    const items = [...list.querySelectorAll<HTMLElement>('[data-skill]')];
-    if (prevOrder.current === null) {
-      prevPos.current = measure(list);
-      prevOrder.current = orderKey;
-      return;
-    }
-    if (prevOrder.current === orderKey) return;
-    prevOrder.current = orderKey;
-
-    const captured = capturedPos.current;
-    capturedPos.current = null;
-
-    // 1. 先读取每个芯片当前视觉位置（若正在过渡则叠加实时 translate，保证打断无缝接续）
-    const oldVisual = new Map<string, Pt>();
-    for (const el of items) {
-      const name = el.dataset.skill;
-      if (!name) continue;
-      if (captured?.has(name)) oldVisual.set(name, captured.get(name)!);
-      else if (prevPos.current.has(name)) {
-        const p = prevPos.current.get(name)!;
-        const t = readTranslate(el);
-        oldVisual.set(name, { x: p.x + t.x, y: p.y + t.y });
-      }
-    }
-
-    // 2. 清掉旧过渡，量新布局位置
-    for (const el of items) {
-      el.classList.remove('is-flipping', 'is-flipping-lead');
-      el.style.transition = 'none';
-      el.style.transform = '';
-    }
-    const next = measure(list);
-    const moved: { el: HTMLElement; dx: number; dy: number; d: number }[] = [];
-    for (const el of items) {
-      const name = el.dataset.skill;
-      if (!name) continue;
-      const now = next.get(name);
-      const old = oldVisual.get(name);
-      if (!now || !old) continue;
-      const dx = old.x - now.x;
-      const dy = old.y - now.y;
-      if (Math.abs(dx) >= 0.5 || Math.abs(dy) >= 0.5) moved.push({ el, dx, dy, d: Math.hypot(dx, dy) });
-    }
-    prevPos.current = next;
-
-    if (moved.length === 0) {
-      for (const el of items) el.style.transition = '';
-      return;
-    }
-
-    // 3. Invert：把移动的芯片放回原视觉位置，合并一次 reflow 后再释放过渡
-    const maxD = Math.max(...moved.map((m) => m.d));
-    const movedSet = new Set(moved.map((m) => m.el));
-    for (const { el, dx, dy } of moved) el.style.transform = `translate3d(${dx}px, ${dy}px, 0)`;
-    for (const el of items) if (!movedSet.has(el)) el.style.transition = '';
-    void list.offsetHeight;
-
-    // 4. Play：跨组跃迁的主角芯片抬高层级，从让位的芯片上方飞过
-    for (const { el, d } of moved) {
-      el.classList.add('is-flipping');
-      if (maxD > 36 && d === maxD) el.classList.add('is-flipping-lead');
-      el.style.transition = '';
-      el.style.transform = '';
-    }
-
-    window.clearTimeout(timer.current);
-    timer.current = window.setTimeout(() => {
-      for (const { el } of moved) el.classList.remove('is-flipping', 'is-flipping-lead');
-    }, FLIP_MS + 40);
-  }, [listRef, orderKey, open, measure]);
-
-  return capture;
 }
 
 function Collapsible({

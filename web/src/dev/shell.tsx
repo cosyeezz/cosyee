@@ -795,10 +795,7 @@ export default function ShellDev() {
           onCompactWindow={(w) => setUsage((u) => (u ? { ...u, compactWindow: w } : u))}
           onIdleCompact={(c) => setUsage((u) => (u ? { ...u, idleCompact: { ...(u.idleCompact ?? { enabled: true, minTokens: 50_000 }), ...c } } : u))}
           onCollapse={() => (narrow ? setDrawer(null) : setCtxCollapsed(true))}
-          onSkillMode={(name, mode) => setSkillModes({ [name]: mode })}
-          onSkillModes={setSkillModes}
-          onSkillRemove={(name) => setUsage((u) => (u ? { ...u, skills: u.skills?.filter((s) => s.name !== name) } : u))}
-          onSkillReveal={(name) => console.info('[dev] reveal skill', name)}
+          onJumpSkill={(name) => console.info('[dev] jump skill', name)}
           onMcpToggle={(server, enabled) =>
             setUsage((u) =>
               u ? { ...u, mcpServers: u.mcpServers?.map((s) => (s.name === server ? { ...s, status: enabled ? 'connected' : 'disabled' } : s)) } : u,

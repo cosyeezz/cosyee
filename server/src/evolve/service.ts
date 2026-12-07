@@ -26,6 +26,9 @@ import type {
   HelloEventInput,
   OrphanProcess,
   ServerMsg,
+  SkillTriggerEvalInput,
+  SkillTriggerEvalResult,
+  SkillUpstreamInfo,
   ToolCallRecord,
 } from '@cosyee/shared';
 import { killTree } from '../claude/bin.js';
@@ -68,6 +71,9 @@ import { Monitor, jobEndAt, type MonitorSignal } from './monitor.js';
 import { listWorkspaces } from './roots.js';
 import { builtinTargets, evaluableExtraTargets, isBuiltinTarget, listUserSkills, targetFiles, targetLabel, userSkillDir, userSkillName } from './targets.js';
 import { pendingUpstream } from './userAssets.js';
+import { SkillOptStore } from './skillOpt.js';
+import { runTriggerEval, type OneShotModelFn } from './triggerEval.js';
+import { SkillUpstreamManager, type UpstreamFetcher } from './upstream.js';
 
 export interface EvolveServiceOptions {
   dataHome: string;
@@ -85,6 +91,11 @@ export interface EvolveServiceOptions {
   userSkills?: () => { name: string; dir: string }[];
   /** 会话的工作目录（指标页把会话归到工作区用）；缺省时只按 hello 事件归属会话 */
   findCwd?: (sessionId: string) => Promise<string | null>;
+  /** 一次性模型调用器（POST /api/evolve/trigger-eval 使用，默认从 server.ts 注入） */
+  oneShot?: OneShotModelFn;
+  /** 测试注入：上游 skill-creator 拉取器与禁网开关 */
+  upstreamFetcher?: UpstreamFetcher;
+  disableUpstreamNetwork?: boolean;
 }
 
 /** 天生需要长时间等待用户输入 / 后台任务 / 权限确认的工具 */
@@ -222,10 +233,13 @@ export class EvolveService {
   private readonly memoryStateFile: string;
   private readonly now: () => number;
   private memoryScanTimer: ReturnType<typeof setInterval> | null = null;
+  private upstreamTimer: ReturnType<typeof setInterval> | null = null;
   private _enabled: boolean;
   private closed = false;
   readonly helloEvents: HelloEventStore;
   readonly proposals: ProposalStore;
+  readonly upstream: SkillUpstreamManager;
+  readonly skillOpt: SkillOptStore;
   private metricsCache: { at: number; value: Promise<EvolveMetrics> } | null = null;
   /** cwd → wsKey（helloWsKeyOf 要跑 git，结果缓存） */
   private readonly wsKeyOfCwd = new Map<string, string | null>();
@@ -273,6 +287,21 @@ export class EvolveService {
       onSignal: (s) => this.onSignal(s),
     });
 
+    this.upstream = new SkillUpstreamManager({
+      dataHome: opts.dataHome,
+      now: this.now,
+      ...(opts.upstreamFetcher ? { fetcher: opts.upstreamFetcher } : {}),
+      ...(opts.disableUpstreamNetwork !== undefined ? { disableNetwork: opts.disableUpstreamNetwork } : {}),
+      onInvalid: ({ commit, reason }) => this.reportUpstreamInvalid(commit, reason),
+    });
+
+    this.skillOpt = new SkillOptStore({
+      dataHome: opts.dataHome,
+      changesDir: this.changesDir,
+      issues: this.issues,
+      now: this.now,
+    });
+
     setOverrideIssueReporter((info) => {
       if (this.closed || !this._enabled || !isBuiltinTarget(info.target)) return;
       this.issues.report({
@@ -288,6 +317,7 @@ export class EvolveService {
     if (this._enabled) {
       this.monitor.startTimer();
       this.startMemoryScan();
+      this.startUpstreamTimer();
     }
   }
 
@@ -305,9 +335,11 @@ export class EvolveService {
       this.monitor.stopTimer();
       this.monitor.discardOpen();
       this.stopMemoryScan();
+      this.stopUpstreamTimer();
     } else if (!this.closed) {
       this.monitor.startTimer();
       this.startMemoryScan();
+      this.startUpstreamTimer();
     }
     this.opts.onEnabledChange?.(next);
     this.opts.broadcast({ t: 'evolve', summary: this.issues.summary() });
@@ -390,6 +422,47 @@ export class EvolveService {
     }
     if (!owner) throw new Error(`上报点 ${id} 没有归属对象`);
     return owner;
+  }
+
+  /** 上游 skill-creator 契约校验未通过：保留旧版，向「问题」页上报 sys.upstream_invalid */
+  reportUpstreamInvalid(commit: string, reason: string): void {
+    if (!this._enabled) return;
+    const target = 'skill:cosyee:builtin-skill-creator';
+    if (!isBuiltinTarget(target)) return;
+    const short = commit.length > 7 ? commit.slice(0, 7) : commit;
+    this.issues.report({
+      target,
+      point: 'sys.upstream_invalid',
+      layer: 'code',
+      severe: true,
+      title: `上游 skill-creator 更新 ${short} 契约校验未通过`,
+      source: 'scan',
+      evidence: { at: this.now(), sessionId: '', note: `commit=${commit}；${reason}` },
+    });
+  }
+
+  /** GET /api/evolve/upstream：返回当前状态，超过 24h 未检查时在后台触发检查（不阻塞返回） */
+  upstreamInfo(): SkillUpstreamInfo {
+    this.upstream.maybeCheckInBackground();
+    return this.upstream.info();
+  }
+
+  /** POST /api/evolve/upstream/check：立即检查更新 */
+  checkUpstream(): Promise<SkillUpstreamInfo> {
+    return this.upstream.checkNow();
+  }
+
+  /** 自研触发评估（POST /api/evolve/trigger-eval） */
+  triggerEval(input: SkillTriggerEvalInput, signal?: AbortSignal): Promise<SkillTriggerEvalResult> {
+    if (!this.opts.oneShot) {
+      return Promise.reject(new Error('触发评估不可用：未配置一次性模型调用器'));
+    }
+    return runTriggerEval(input, { oneShot: this.opts.oneShot }, signal);
+  }
+
+  /** 阶段会话回到空闲时调用：若阶段仍为 run 且未写回结果，标记为 issue */
+  onStageSessionIdle(sessionId: string): void {
+    this.skillOpt.onSessionIdle(sessionId);
   }
 
   /** hello CLI check 命令发现索引超字数：服务端内部记 sys.index_overflow（hello CLI 不能直接上报 sys.*） */
@@ -655,6 +728,7 @@ export class EvolveService {
       } catch {
         /* 读不到就留 null */
       }
+      const opt = this.skillOpt.summaryForRow(target);
       rows.push({
         target,
         name: user ?? target.slice('skill:cosyee:'.length),
@@ -663,6 +737,10 @@ export class EvolveService {
         candidate: this.isGrowthCandidate(target),
         structure,
         openIssues: open.get(target) ?? 0,
+        tokens: opt.tokens,
+        stages: opt.stages,
+        stageAt: opt.stageAt,
+        ...(opt.pattern ? { pattern: opt.pattern } : {}),
       });
     }
     return rows.sort((a, b) => (a.kind === b.kind ? a.name.localeCompare(b.name) : a.kind === 'builtin' ? -1 : 1));
@@ -797,6 +875,7 @@ export class EvolveService {
     setApprovalHook(null);
     this.monitor.stopTimer();
     this.stopMemoryScan();
+    this.stopUpstreamTimer();
     return this.issues.flush();
   }
 
@@ -939,6 +1018,20 @@ export class EvolveService {
   private stopMemoryScan(): void {
     if (this.memoryScanTimer) clearInterval(this.memoryScanTimer);
     this.memoryScanTimer = null;
+  }
+
+  private startUpstreamTimer(): void {
+    this.stopUpstreamTimer();
+    this.upstream.maybeCheckInBackground();
+    this.upstreamTimer = setInterval(() => {
+      if (!this.closed && this._enabled) void this.upstream.checkNow().catch(() => {});
+    }, DAY_MS);
+    this.upstreamTimer.unref?.();
+  }
+
+  private stopUpstreamTimer(): void {
+    if (this.upstreamTimer) clearInterval(this.upstreamTimer);
+    this.upstreamTimer = null;
   }
 
   private onSignal(s: MonitorSignal): void {

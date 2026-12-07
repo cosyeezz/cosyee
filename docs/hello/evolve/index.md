@@ -7,3 +7,4 @@
 - 待审批卡片、decide 回投 → proposals.md
 - 成长名单、上报页脚 → growth.md
 - CLI 信封、冷却、执行日志 → cli-envelope.md
+- Skill 五阶段、上游、触发评估、隐藏会话 → skill-opt.md

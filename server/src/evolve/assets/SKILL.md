@@ -18,11 +18,15 @@ description: 人工发起的内置能力优化、记忆整理与代码问题修�
 - `{{W}} trace <问题id>`：按定位点拉出原始调用前后的记录片段；旧记录显示「无定位点」
 - `{{W}} propose --file <proposal.json>`：把方案写成面板「待审批」卡片；用户在面板批准后，结论会作为一条消息发回本会话
 - `{{W}} replay-result <changeId|hello:<wsKey>> <结果.json>`：把回放评测结论写进变更（`hello:<wsKey>` = 该知识库最近一次变更）
+- `{{W}} upstream [--json]`：查看上游 skill-creator 生效版本与目录绝对路径
+- `{{W}} skill-opt --target <对象> [--json]`：读取 Skill 五阶段状态与程序结构检查项
+- `{{W}} trigger-eval --target <对象> --queries <file.json> [--description <文本或文件>] [--runs 3] [--threshold 0.5]`：运行 Skill 触发评估
+- `{{W}} stage-result <结果.json>`：写回 Skill 优化阶段结论
 
 **模式分流**：
 - 参数以 `bug` 开头（后接问题列表）→ 直接执行「**六、bug 模式**」，不走 apply 审批。
 - 参数以 `replay` 开头（如 `replay hello:<wsKey>`）→ 只执行「**九、回放评测**」。
-- 参数以 `structure:` 开头（如 `structure:skill:cosyee:browser`）→ 只执行「**十一、结构评估**」。
+- 参数含 `skill:<对象> stage:<阶段>` → 只执行「**十一、Skill 优化五阶段**」。
 - 其余情况（无参数或指定对象）→ 执行下方优化流程（一至五、七、八）。
 
 ---
@@ -301,14 +305,46 @@ description: 人工发起的内置能力优化、记忆整理与代码问题修�
 
 ---
 
-## 十一、结构评估（只在参数为 `structure:<对象>` 时执行）
+## 十一、Skill 优化五阶段（只在参数含 `skill:<对象> stage:<阶段>` 时执行）
 
-1. 运行 `{{W}} list --target <对象> --json`，读取类型、description、SKILL.md 总字数、按 `##` 切分的每节字数、references 单文件字数、硬性规则条数，以及各项上限（`spec`）。
-2. 判断类型并写依据：专精常用型（高频、需精准触发，通用内容放正文，加载后尽量直接完成）或冷门大而全型（正文只放路由表，场景内容放 `references/`）。
-3. 逐节标注表：节名 / 字数 / 每次需要 或 何时需要；算出按条件才用内容的占比，超过 `conditionalRatio` 就提出迁移。
-4. 迁移对照表：原位置 → 新位置，标「原样 / 改写」；页脚不参与迁移。
-5. 还没有规范配置时，按类型提议初值写入 `@growth/<对象 id>/spec.json`，随方案一起审批。
-6. 用第三节格式出方案并 `propose`。批准后落盘：
-   - 内置 skill：在源码仓库改出厂 assets 并提交（同 bug 模式）；
-   - 自装 skill：apply 时带卡片 id 直接改原件；
-   - `cosyee:evolve`：只出方案，批准后走 bug 模式。
+本节是上游 skill-creator 流程在本应用里的薄适配层。收到 `skill:<target> stage:<key>`（可选 `blind:true` 与补充说明）后：
+
+### 1. 通用准备与适配规则
+
+1. 运行 `{{W}} upstream --json` 获取上游 skill-creator 目录绝对路径（`dir`），以及 `{{W}} skill-opt --target <target> --json` 获取当前五阶段状态与程序结构检查项。
+2. 读上游目录下的 `SKILL.md` 对应章节与 `agents/`、`references/schemas.md` 按其方法执行，但以下环节按本应用环境适配：
+   - **子代理**：一律改用委派工具（账号与模型在委派面板配置，不直接起外部 CLI 子进程）；对照组使用不自动加载 skill 的委派（`no_auto_skills: true`）。
+   - **查看器**：需要人工审阅评测结果时，把上游目录的 `eval-viewer/generate_review.py` 起在 `http://127.0.0.1:3117`，并用内置浏览器打开该地址。
+   - **触发评估**：不使用上游 `scripts/run_eval.py`，一律改用 `{{W}} trigger-eval --target <target> --queries <file.json> [--description <文本或文件>] [--runs 3] [--threshold 0.5]`。最多 5 轮改写 description，按训练 60% / 测试 40% 划分，取测试集得分最高的候选。
+   - **正文修改**：不得直接修改 skill 文件，把改后全文通过 `stage-result` 的 `improve.files` 写回，等用户在面板查看 diff 后点击采用。
+   - **阶段收尾**：无论通过还是发现问题，每个阶段结束前必须执行 `{{W}} stage-result <结果.json>` 写回结果（临时文件放当前工作目录）。
+
+### 2. 五阶段与上游章节映射
+
+- **`struct`（结构检查）**：
+  - 读上游 `SKILL.md` 的 `### Skill Writing Guide` 与最佳实践要点，结合 `{{W}} skill-opt --target <target> --json` 里的程序检查项。
+  - 只写回 `by: "model"` 的模型判定项（程序项由服务端自动重算并合并）：第三人称表述、无时效性信息、术语前后一致、不给过多等价选项；同时判定结构模式 `pattern`（`single` / `guide` / `domain` / `conditional`）。
+- **`cases`（准备用例）**：
+  - 读上游 `SKILL.md` 的 `### Test Cases`。
+  - 优先运行 `{{W}} list --target <target> --json` 从该对象历史上报问题提炼用例（`source: "report"`，附 `issueId`），不足再按上游方法补齐（`source: "official"`），总数至少 3 个，通过 `stage-result` 的 `cases` 写回。
+- **`effect`（效果评估）**：
+  - 读上游 `SKILL.md` 的 `## Running and evaluating test cases`（带 `blind:true` 时同时读 `## Advanced: Blind comparison` 与 `agents/comparator.md`）及 `agents/grader.md`。
+  - 用委派工具并行跑「带 skill」与「对照组（`no_auto_skills: true`）」，按 grader 逐条打分、汇总耗时与 token；写回 `stage-result` 的 `effect`。
+- **`improve`（改进正文）**：
+  - 读上游 `SKILL.md` 的 `## Improving the skill`。
+  - 基于 `struct` 检查项与 `effect` 失败项提出改动；把改动后的完整文件内容填入 `stage-result` 的 `improve: { iteration, files: [{ path, after }], note }`（`path` 相对 skill 根目录，正斜杠；`before` 由服务端自动填充），不直接写磁盘。
+- **`trigger`（触发评估）**：
+  - 读上游 `SKILL.md` 的 `## Description Optimization`。
+  - 设计应触发与不应触发的查询集（训练 60% / 测试 40%），用 `{{W}} trigger-eval` 测基线并迭代改写 description（最多 5 轮），取测试集最高分候选，通过 `stage-result` 的 `trigger` 写回 `descBefore` / `descAfter` / 分数，由用户在面板决定是否采用。
+
+### 3. `stage-result` 写回格式
+
+顶层字段：`{ "target": "<对象>", "stage": "<阶段>", "status": "pass" | "issue", "summary": "<一句话结论>" }`，再按阶段附加一个字段（未列出的字段不要写）：
+
+- `struct`：`"pattern": "single" | "guide" | "domain" | "conditional"`，`"checks": [{ "id", "rule", "by": "model", "ok": true | false | "warn", "value", "file"? }]`
+- `cases`：`"cases": [{ "id": <数字>, "prompt", "expectations": ["…"], "source": "report" | "official" | "user", "issueId"? }]`
+- `effect`：`"effect": { "model"?, "runsPerCase", "runs": [{ "caseId", "withPass", "basePass", "total", "grading"? }], "withTokens"?, "baseTokens"?, "withSeconds"?, "baseSeconds"?, "blind"?: { "win", "tie", "lose" } }`
+- `improve`：`"improve": { "iteration", "files": [{ "path", "after" }], "note"? }`
+- `trigger`：`"trigger": { "queries", "train", "test", "runsPerQuery", "threshold", "baseScore"?, "bestScore"?, "descBefore"?, "descAfter"? }`
+
+字段不对时 `stage-result` 会返回具体的校验错误，按提示修正后重试。

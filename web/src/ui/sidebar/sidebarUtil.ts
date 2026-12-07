@@ -23,6 +23,11 @@ export function filterByTitle<T extends { title: string }>(list: T[], query: str
   return list.filter((s) => displayTitle(s.title).toLowerCase().includes(q));
 }
 
+/** 过滤隐藏会话（如 Skill 优化阶段会话，只在面板里内嵌展示，不进左侧列表 / 置顶） */
+export function excludeHidden<T extends { hidden?: boolean }>(sessions: readonly T[]): T[] {
+  return sessions.filter((s) => !s.hidden);
+}
+
 /** 工作空间列表里不再显示已经出现在「置顶」里的会话 */
 export function excludePinned(sessions: SessionSummary[], pinned: SessionSummary[]): SessionSummary[] {
   if (pinned.length === 0) return sessions;

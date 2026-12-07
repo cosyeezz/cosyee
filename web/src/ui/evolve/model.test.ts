@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { pairRows } from './DiffView';
 import type { EvolveIssue, EvolveMemoryEntry } from '@cosyee/shared';
 import { bugCommand, bugIssues, collapseDiff, diffLines, diffStat, EVOLVE_COMMAND, fmtChangeRate, fmtMs, fmtRate, groupMemoryEntries, isIssueList, isMemoryView, isStats, ISSUE_STATUS, ISSUE_STATUS_LABEL, parseUnifiedDiff, RUN_TAB, RUN_TAB_LABEL, shortHash, STATUS_TAB, TAB_LABEL, taskText, wordDiff, wordTokens } from './model';
 
@@ -185,6 +186,34 @@ describe('parseUnifiedDiff', () => {
       { t: 'gap', n: 0 },
       { t: 'del', text: '甲' },
       { t: 'add', text: '乙' },
+    ]);
+  });
+});
+
+describe('pairRows', () => {
+  it('相邻删除段与新增段逐行配对，多出部分分别标记 del / add，未改动行折叠为 gap', () => {
+    const ops = diffLines(
+      ['h1', 'h2', 'h3', 'h4', 'old1', 'old2', 'tail'].join('\n'),
+      ['h1', 'h2', 'h3', 'h4', 'new1', 'tail'].join('\n'),
+    );
+    const rows = pairRows(ops, 1);
+    expect(rows).toEqual([
+      { gap: 3 },
+      { l: 'h4', r: 'h4', kind: 'same' },
+      { l: 'old1', r: 'new1', kind: 'mod' },
+      { l: 'old2', r: undefined, kind: 'del' },
+      { l: 'tail', r: 'tail', kind: 'same' },
+    ]);
+  });
+
+  it('纯新增段标记为 add', () => {
+    const ops = diffLines('a\nb', 'a\nx\ny\nb');
+    const rows = pairRows(ops, 2);
+    expect(rows).toEqual([
+      { l: 'a', r: 'a', kind: 'same' },
+      { l: undefined, r: 'x', kind: 'add' },
+      { l: undefined, r: 'y', kind: 'add' },
+      { l: 'b', r: 'b', kind: 'same' },
     ]);
   });
 });

@@ -61,6 +61,8 @@ export const SYS_POINTS: Readonly<Record<string, string>> = {
   'sys.risk_control': 'CLI 命令触发站点风控或验证码',
   // hello CLI 的 check 命令程序判定（由服务端收到 hello-event 后内部记录，不接受 CLI / HTTP 直接上报）
   'sys.index_overflow': '项目知识索引字数超限',
+  // 官方 skill-creator 上游更新契约校验未通过（保留旧版并上报问题）
+  'sys.upstream_invalid': '上游 skill-creator 更新契约校验未通过',
 };
 
 /** kind（显示字段）→ sys 点 */

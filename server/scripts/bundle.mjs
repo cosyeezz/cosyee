@@ -53,6 +53,9 @@ for (const entry of fs.readdirSync(path.join(serverRoot, 'src'), { withFileTypes
 // 上报点声明与纳入名单（server/src/evolve/growth）：points.ts 在 skill-assets/growth 找出厂层
 const growth = path.join(serverRoot, 'src', 'evolve', 'growth');
 if (fs.existsSync(growth)) fs.cpSync(growth, path.join(out, 'skill-assets', 'growth'), { recursive: true });
+// 官方 skill-creator 上游层（server/src/evolve/upstream）：含 skill-creator/ 与 meta.json
+const upstream = path.join(serverRoot, 'src', 'evolve', 'upstream');
+if (fs.existsSync(upstream)) fs.cpSync(upstream, path.join(out, 'skill-assets', 'upstream'), { recursive: true });
 fs.cpSync(webDist, path.join(out, 'web'), { recursive: true });
 
 // .cmd 用 CRLF；chcp 65001 让中文提示不乱码

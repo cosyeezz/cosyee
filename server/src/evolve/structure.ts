@@ -1,7 +1,7 @@
 // skill 对象的结构度量（纯函数）：description / SKILL.md 总量 / 按 `##` 切分的每节 / references 单文件 / 硬性规则条数。
 // 全部是软上限：超限只标记（overLimits），不拒绝写入。有 spec 的用 spec 上限，没有的用全局默认（出厂 ×1.15、规则 +3）。
 import type { EvolveMetric, EvolveOverLimit, EvolveSkillSpec, EvolveSkillStructure } from '@cosyee/shared';
-import { budgetLimits, countChars, countRules, skillTokenOverLimits, type SkillTokenBudget } from './budget.js';
+import { budgetLimits, countChars, countRules } from './budget.js';
 
 export const PREAMBLE_NAME = '（前言）';
 
@@ -60,8 +60,6 @@ export interface AnalyzeInput {
   spec: EvolveSkillSpec | null;
   /** 出厂 SKILL.md 原文（无 spec 时用来算全局默认上限；自装 skill 没有） */
   factorySkillMd?: string;
-  /** 内置 skill 的 token 上限（软） */
-  tokenBudget?: SkillTokenBudget;
 }
 
 /** 计算 skill 的各项实际值、上限与超限项 */
@@ -88,7 +86,6 @@ export function analyzeSkill(input: AnalyzeInput): EvolveSkillStructure {
   for (const s of sections) push(`## ${s.name}`, s);
   for (const r of references) push(r.file, r);
   push('硬性规则条数', hardRules);
-  if (input.tokenBudget) overLimits.push(...skillTokenOverLimits(input.tokenBudget, files));
 
   return {
     target: input.target,

@@ -61,7 +61,7 @@ paths:
 - 提示词尾部 exec_issue 段：文字 `execIssueText('sub'|'main', cli)`（`server/src/delegate/texts.ts`）。子代理由 `agentSystemPrompt(agent, evolveCli)` 在全局偏好之后追加，`DelegateJobs` 的 `evolveEnabled()` 为真且 `currentEvolveWrapper()` 已生成时才传，各后端（claude / codex / pi / acp 系）都吃 `BackendRunOptions.systemPrompt`，所以都有；主会话由 `runner.ts` 的 `reportPrompt(enabled)` 经 `buildArgs` 的 `reportPrompt` 追加到 `--append-system-prompt` 末尾，开关在进程启动时冻结。对象可填 `skill:cosyee:<名>`、`tool:<工具名>`、`delegate:guidance`、`agent:<类型>`（主会话版多后两项说明）；填错由服务端返回可选列表。系统提示词面板的 `app:report` 段对应此文字，系统说明与委派指引里不再有「问题反馈」/ report-issue 句。
 - 包装脚本路径：服务端 `currentEvolveWrapper()` 由 `ensureEvolvePlugin` 设置，没设置时不追加上报段。旧版 guidance.md 覆盖里残留的 report-issue 分节与 `{{REPORT_ISSUE}}` 占位符由 `migrateGuidance` 读取时丢掉。
 - hello CLI 的 `miss` 上报 kind `kb_miss`（带 `COSYEE_SESSION_ID`）；老数据里 `hello:` 下标题以「知识库未命中：」开头的 `doc_mismatch` 在 `IssueStore.load` 迁成 `kb_miss` 并重算 key。
-- evolve 正文（`assets/SKILL.md`）含 `report --point` / `trace` / `propose` 命令表、`structure:` 模式分流、第十节「上报点定制」（`@growth/<对象 id>/points.json`）与第十一节「结构评估」；渲染走通用 `renderSkillDir`，assets 下 `references/` 随之复制，bundle 脚本整目录复制 assets。
+- evolve 正文（`assets/SKILL.md`）含 `report --point` / `trace` / `propose` / `upstream` / `skill-opt` / `trigger-eval` / `stage-result` 命令表、`skill:<target> stage:<key>` 模式分流、第十节「上报点定制」（`@growth/<对象 id>/points.json`）与第十一节「Skill 优化五阶段」（薄适配层，见 skill-opt.md）；渲染走通用 `renderSkillDir`，assets 下 `references/` 随之复制，bundle 脚本整目录复制 assets 与 `upstream/`。
 - `stripEvolveFooter` 认新「## 上报」与旧「## 问题记录」两种页脚；委派子代理注入 skill 时只去旧版（见 growth.md）。
 
 ## 子代理质量信号（source=job）
@@ -75,7 +75,7 @@ paths:
 - 系统信号一律显式传 `point: 'sys.<kind>'`，`IssueReport.point` 必填，不再按 kind 推；kind 由 `kindOfPoint` 派生用于显示。
 - 定位点（anchor）：有 monitor 调用的信号（slow / stuck / timeout / repeat_cmd / retry_loop）用 `anchorFromMonitorCall(call)`，带 `toolUseId`；委派类信号（orphan / long_context / long_job / redelegated / out_of_scope / job_error / empty_job）用 `delegateAnchor`：`{sessionId, taskId: conversationId, source:'delegate'}`，`taskId` 必须是任务自有 id（`dlg_…`，与注入的 `COSYEE_TASK_ID` 一致，不是 `jobId`——jobId 优先取 toolUseId），取不到就只留 sessionId。`conversationId` 由 `jobs.ts` 经 `DelegateJobResultInfo` / `DelegateLongRunInfo` / `OrphanProcess` / `noteDelegateStart` 透传。
 - `sys.tab_conflict`：`BrowserSession.refreshChildren`（`browser/manager.ts`）发现主会话活动页属于某子会话（随后自动切回）时，按 `targetId|owner` 边沿触发 `onTabConflict`（`BrowserManagerOptions`，server.ts 接到 `EvolveService.reportTabConflict`），记到 `skill:cosyee:browser`；浏览器层拿不到 Cosyee 会话 id，caller / owner / 标签页写在证据 note 里，无 anchor。
-- `sys.memory_backlog`（`memoryScan.ts`）、`sys.invalid_override`（覆盖文件校验回调）、`sys.index_overflow`（hello check）同样显式传点；未纳入成长的 skill 系统信号照常记录。
+- `sys.memory_backlog`（`memoryScan.ts`）、`sys.invalid_override`（覆盖文件校验回调）、`sys.index_overflow`（hello check）、`sys.upstream_invalid`（上游 skill-creator 更新契约校验失败，归 `skill:cosyee:builtin-skill-creator`）同样显式传点；未纳入成长的 skill 系统信号照常记录。
 
 ## 优化收尾 triage
 

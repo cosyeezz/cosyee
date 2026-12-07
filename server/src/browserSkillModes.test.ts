@@ -71,7 +71,7 @@ describe('内置 skill 整合、云端不可用集合与 API 保护', () => {
   it('办公 / 工具包开着时，同类外部 skill（云端同步、插件、全局、裸名遗留键）一律关掉；包关掉后恢复用户设置', () => {
     const disk = ['pdf', 'document-skills:xlsx', 'find-docs', 'foo'];
     const synced = ['anthropic-skills:docx', 'anthropic-skills:pdf', 'anthropic-skills:skill-creator'];
-    const dup = { pdf: 'off', 'document-skills:xlsx': 'off', 'find-docs': 'off', 'anthropic-skills:docx': 'off', 'anthropic-skills:pdf': 'off' };
+    const dup = { pdf: 'off', 'document-skills:xlsx': 'off', 'find-docs': 'off', 'anthropic-skills:docx': 'off', 'anthropic-skills:pdf': 'off', 'anthropic-skills:skill-creator': 'off' };
     expect(makeManager({}, disk, synced).modes()).toEqual({ ...ON, ...UNUSABLE_OFF, ...dup });
     // 以前设成「开」的（含裸名遗留键 xlsx）也强制关
     expect(makeManager({ 'anthropic-skills:pdf': 'on', xlsx: 'on' }, disk, synced).modes()).toEqual({
@@ -86,6 +86,7 @@ describe('内置 skill 整合、云端不可用集合与 API 保护', () => {
       'cosyee:offices': 'off',
       'anthropic-skills:pdf': 'on',
       'find-docs': 'off',
+      'anthropic-skills:skill-creator': 'off',
     });
   });
 
@@ -108,6 +109,7 @@ describe('内置 skill 整合、云端不可用集合与 API 保护', () => {
       'cosyee:offices': 'off',
       'cosyee:toolkit': 'off',
       'cosyee:ship': 'off',
+      'cosyee:evolve': 'off',
       'anthropic-skills:computer-use': 'on',
       'import-memory': 'on',
       'computer-use': 'on',
@@ -241,6 +243,18 @@ describe('内置 skill 整合、云端不可用集合与 API 保护', () => {
       expect((request.mock.calls[0] as unknown[])[1]).toMatchObject({ settings: { skillOverrides: { newbundled: 'user-invocable-only' } } });
       m.reapplySkillModesAfterInit('sid', '/w');
       expect(request).toHaveBeenCalledTimes(1);
+    });
+
+    it('cosyee:evolve 为开或手动时强制关闭外部 skill-creator；关掉 evolve 后恢复', () => {
+      const { modes: mOn } = makeSeen({ 'cosyee:evolve': 'on' }, undefined, ['example:skill-creator', 'anthropic-skills:skill-creator']);
+      expect(mOn()['example:skill-creator']).toBe('off');
+      expect(mOn()['anthropic-skills:skill-creator']).toBe('off');
+
+      const { modes: mManual } = makeSeen({ 'cosyee:evolve': 'user-invocable-only' }, undefined, ['example:skill-creator']);
+      expect(mManual()['example:skill-creator']).toBe('off');
+
+      const { modes: mOff } = makeSeen({ 'cosyee:evolve': 'off' }, undefined, ['example:skill-creator']);
+      expect(mOff()['example:skill-creator']).toBeUndefined();
     });
   });
 });

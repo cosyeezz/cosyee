@@ -24,10 +24,10 @@ describe('skill 结构度量', () => {
   });
 
   it('有 spec 用 spec 上限：每节、description、references、规则条数，超限项列入 overLimits', () => {
-    const spec: EvolveSkillSpec = { type: 'specialist', descriptionMax: 3, skillMdMax: 10_000, sectionMax: 8, referenceMax: 5, conditionalRatio: 0.3, hardRuleMax: 0 };
+    const spec: EvolveSkillSpec = { type: 'single', descriptionMax: 3, skillMdMax: 10_000, sectionMax: 8, referenceMax: 5, conditionalRatio: 0.3, hardRuleMax: 0 };
     const st = analyzeSkill({ target: 'skill:user:x', files: { 'SKILL.md': SKILL, 'references/a.md': '123456', 'references/b.md': '12' }, spec });
     expect(st.hasSpec).toBe(true);
-    expect(st).toMatchObject({ specType: 'specialist', conditionalRatio: 0.3 });
+    expect(st).toMatchObject({ specType: 'single', conditionalRatio: 0.3 });
     expect(st.overLimits.map((o) => o.item)).toEqual(['description', '## 甲', '## 乙', 'references/a.md', '硬性规则条数']);
     expect(st.sections.find((s) => s.name === '乙')).toMatchObject({ limit: 8, over: true });
     expect(st.references.find((r) => r.file === 'references/b.md')).toMatchObject({ actual: 2, over: false });
@@ -43,15 +43,10 @@ describe('skill 结构度量', () => {
     expect(st.overLimits).toEqual([{ item: 'SKILL.md 字数', actual: 120, limit: 115 }]);
     expect(analyzeSkill({ target: 'skill:user:x', files: { 'SKILL.md': SKILL }, spec: null }).overLimits).toEqual([]);
   });
-
-  it('token 软上限并入 overLimits', () => {
-    const st = analyzeSkill({ target: 'skill:cosyee:x', files: { 'SKILL.md': '中中中' }, spec: null, tokenBudget: { body: 2, refEach: 0, refTotal: 0 } });
-    expect(st.overLimits).toEqual([{ item: 'token:正文', actual: 3, limit: 2 }]);
-  });
 });
 
 describe('spec.json 校验与分层读取', () => {
-  const good = { type: 'catalog', descriptionMax: 300, skillMdMax: 4000, sectionMax: 800, referenceMax: 2000, conditionalRatio: 0.5, hardRuleMax: 12 };
+  const good = { type: 'guide', descriptionMax: 300, skillMdMax: 4000, sectionMax: 800, referenceMax: 2000, conditionalRatio: 0.5, hardRuleMax: 12 };
 
   it('parseSpec：字段齐全、类型与范围正确才通过', () => {
     expect(parseSpec(good)).toEqual(good);

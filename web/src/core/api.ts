@@ -2,6 +2,7 @@
 import type {
   AccountTestResult, ResetProbeStatus, AgyAccountList, AgyResetProbeStatus, AgyTestResult, HandoffChoice, HandoffPrefs, BrowserHistoryItem, BrowserMarks, CodeBuddyAccountList, CodeBuddyLoginMethod, DshAccountList, DshLoginMethod, DelegateAccountGroup, AccountFamily, DelegateBackendId, BrowserHover, BrowserPickResult, BrowserProfileStatus, BrowserStatus, CodexAccountList, CodexLoginMethod, PiAccountList, PiLoginMethod, DelegateModelList, Account, AccountDedupeResult, AccountList, AccountLogin, ApiAuthType, ApiModelListing, ApiModelMap, Bootstrap, CliModelList, BrowseDir, ComponentId, ComponentList, ComponentStatus, ClientMsg, ContextUsage, DeletedSession, ExecResult, ExecStreamMsg, FilePreview, KiroBalance, KiroLoginMethod, KiroStatus, ModelMapOptions, LedgerBackend, LedgerSummary, LedgerSummaryRange, LedgerWindowDetail, LedgerWindowKind, LedgerWindowList, PickedItem, PreviewInfo, PriceTable, ReplyMap, ServerMsg, SessionConfig, SessionDetail, SessionSummary, SessionUsage, SessionActivity as SessionActivitySummary, SkillContent, SkillDetail, SkillMode, SkillSaveResult, SpeechKind, SpeechSettingsPatch, SpeechSettingsView, SpeechStatus, SpeechTestOptions, SpeechTestResult, SpeechUsageKind, SpeechUsageView, SubagentConfig, SubagentMode, SubagentState, ToolProfileApply, ToolProfilePatch, TtsPrepared, SubagentCost, ToolStats, RecentCalls, UsageInfo, VideoSettings, VideoStatus, Workspace,
   EvolveApplyInput, EvolveChange, EvolveGrowthOverview, EvolveIssue, EvolveIssueList, EvolveListResult, EvolveMemoryView, EvolveMetrics, EvolveProposal, EvolveReportInput, EvolveSkillRow, IssueLayer, IssueStatus, MonitorStats, ProposalDecision, NetworkFixPrompt, NetworkStatus, SessionUsageByAccount,
+  SkillOptView, SkillStageActionInput, SkillStageStartInput, SkillUpstreamInfo,
   TailnetAuthKey, TailnetAuthKeyInput, TailnetCredInfo, TailnetCredInput, TailnetDeviceList, TailnetOpResult, TailnetOverview, TailnetPruneResult, TransferRecord, TransferState, TransferTarget,
   CollabInfo, CollabPeersResponse, CollabSettings,
   SystemPromptView,
@@ -709,6 +710,18 @@ export const api = {
   evolvePromoteGrowth: (file: string) => req<{ ok: true }>('POST', '/api/evolve/promote', { growth: file }),
   /** Skill 页：内置 + 自装 skill 清单（纳入状态、结构度量、未处理问题数） */
   evolveSkills: () => req<{ skills: EvolveSkillRow[] }>('GET', '/api/evolve/skills'),
+  /** Skill 优化五阶段视图 */
+  evolveSkillOpt: (target: string) => req<SkillOptView>('GET', `/api/evolve/skill-opt?${q({ target })}`),
+  /** 开始或重做某个阶段（新建隐藏的阶段会话并发出阶段命令） */
+  evolveStageStart: (input: SkillStageStartInput) =>
+    req<{ ok: true; view: SkillOptView; sessionId: string }>('POST', '/api/evolve/skill-opt/start', input),
+  /** 阶段操作：跳过 / 重置 / 采用改动 / 放弃改动 */
+  evolveStageAction: (input: SkillStageActionInput) =>
+    req<{ ok: true; view: SkillOptView }>('POST', '/api/evolve/skill-opt/stage', input),
+  /** 官方 skill-creator 收录版本 */
+  evolveUpstream: () => req<SkillUpstreamInfo>('GET', '/api/evolve/upstream'),
+  /** 立即检查官方 skill-creator 更新 */
+  evolveUpstreamCheck: () => req<SkillUpstreamInfo>('POST', '/api/evolve/upstream/check', {}),
   /** 纳入成长名单 */
   evolveGrowth: () => req<{ included: string[] }>('GET', '/api/evolve/growth'),
   evolveSetGrowth: (target: string, included: boolean) => req<{ ok: true; included: string[] }>('POST', '/api/evolve/growth', { target, included }),

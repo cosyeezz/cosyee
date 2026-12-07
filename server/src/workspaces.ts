@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { isLockedTool, DEFAULT_SPEECH_END_SILENCE_MS, DEFAULT_SPEECH_MONTHLY_CAP_YUAN, DEFAULT_SPEECH_SETTINGS, DEFAULT_SPEECH_VOICE, DEFAULT_SPEECH_VOICE3, DEFAULT_SUBAGENTS, DEFAULT_TRANSLATE_CONFIG, DEFAULT_VIDEO_SETTINGS, copyTranslateConfig, isTranslateLang, ACCOUNT_FAMILIES, isAccountFamily, DELEGATE_ACCOUNT_GROUPS, DELEGATE_BACKEND_IDS, DELEGATE_EFFORTS, MODEL_ALIASES, SKILL_MODES, SUBAGENT_MODES, backendForGroup, isDelegateAccountGroup, isDelegateBackendId, sanitizeDelegateTuning, type AccountFamily, type CollabSettings, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateProbeRecord, type DelegateProbeStale, type DelegateTuning, type Effort, type HandoffChoice, type HandoffPref, type ModelAlias, type PeerOrigin, type PlanStatus, type ReplyMap, type SessionConfig, type SkillMode, type SpeechBillingPolicy, type SpeechPronunciationRule, type SpeechProvider, type SpeechSettings, type StopInfo, type StopKind, type StopState, type SubagentConfig, type SubagentMode, type SubagentRoute, type SubagentTypeOverrides, type ToolProfile, type TranslateConfig, type VideoSettings, type Workspace } from '@cosyee/shared';
+import { isLockedTool, DEFAULT_SPEECH_END_SILENCE_MS, DEFAULT_SPEECH_MONTHLY_CAP_YUAN, DEFAULT_SPEECH_SETTINGS, DEFAULT_SPEECH_VOICE, DEFAULT_SPEECH_VOICE3, DEFAULT_SUBAGENTS, DEFAULT_TRANSLATE_CONFIG, DEFAULT_VIDEO_SETTINGS, copyTranslateConfig, isTranslateLang, ACCOUNT_FAMILIES, isAccountFamily, DELEGATE_ACCOUNT_GROUPS, DELEGATE_BACKEND_IDS, DELEGATE_EFFORTS, MODEL_ALIASES, SKILL_MODES, SKILL_STAGES, SUBAGENT_MODES, backendForGroup, isDelegateAccountGroup, isDelegateBackendId, sanitizeDelegateTuning, type AccountFamily, type CollabSettings, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateProbeRecord, type DelegateProbeStale, type DelegateTuning, type Effort, type HandoffChoice, type HandoffPref, type ModelAlias, type PeerOrigin, type PlanStatus, type ReplyMap, type SessionConfig, type SkillMode, type SkillStageKey, type SpeechBillingPolicy, type SpeechPronunciationRule, type SpeechProvider, type SpeechSettings, type StopInfo, type StopKind, type StopState, type SubagentConfig, type SubagentMode, type SubagentRoute, type SubagentTypeOverrides, type ToolProfile, type TranslateConfig, type VideoSettings, type Workspace } from '@cosyee/shared';
 import { sanitizeIdleCompact, type IdleCompactSettings } from '@cosyee/shared';
 import { readApiConfig } from './accounts/api-config.js';
 import { cosyeeHome, defaultCollabWorkspace, isSafeId, normalizeDir, pathKey } from './paths.js';
@@ -136,6 +136,8 @@ export interface PersistedState {
   handoffOrigins: Record<string, { sessionId: string }>;
   /** 跨机协同来源：sessionId → 来源机器与来源会话（每次请求刷新 title） */
   sessionPeers?: Record<string, PeerOrigin>;
+  /** Skill 五阶段隐藏会话：sessionId → { target, stage }（不进左侧会话列表与置顶） */
+  skillOptSessions?: Record<string, { target: string; stage: SkillStageKey }>;
   /** 跨机协同设置（工作空间等） */
   collab?: CollabSettings;
 }
@@ -645,7 +647,7 @@ function applySubagentPresetsV2(cfg: SubagentConfig): void {
 function emptyState(): PersistedState {
   const subagents = structuredClone(DEFAULT_SUBAGENTS);
   const profiles = ToolProfiles.migrate({ subagents, disabledTools: [], disabledAgents: [] });
-  return { workspaces: [], current: null, unread: {}, defaults: null, accountConfigs: {}, handoffPrefs: {}, pinned: {}, autoPinned: {}, deleted: {}, skillOverrides: {}, evolveEnabled: true, sessionConfigs: {}, forks: {}, replies: {}, disabledTools: [], knownTools: [], knownDeferredTools: [], disabledAgents: [], subagentPresets: 2, compactWindow: null, subagents, ...profiles, accounts: { list: [], active: null, sessions: {} }, delegateDefaultAccounts: {}, disabledAccounts: {}, agyAccounts: { list: [], active: null }, codexAccounts: { list: [], active: null }, codebuddyAccounts: { list: [], active: null }, dshAccounts: { list: [], active: null }, piAccounts: { list: [], active: null }, stops: {}, inflight: {}, video: { ...DEFAULT_VIDEO_SETTINGS }, speech: { ...DEFAULT_SPEECH_SETTINGS, hotwords: [] }, translate: copyTranslateConfig(DEFAULT_TRANSLATE_CONFIG), delegateTuning: { extraDenied: {}, allowed: {} }, delegateProbe: {}, plans: {}, planOrigins: {}, handoffOrigins: {}, sessionPeers: {}, collab: {} };
+  return { workspaces: [], current: null, unread: {}, defaults: null, accountConfigs: {}, handoffPrefs: {}, pinned: {}, autoPinned: {}, deleted: {}, skillOverrides: {}, evolveEnabled: true, sessionConfigs: {}, forks: {}, replies: {}, disabledTools: [], knownTools: [], knownDeferredTools: [], disabledAgents: [], subagentPresets: 2, compactWindow: null, subagents, ...profiles, accounts: { list: [], active: null, sessions: {} }, delegateDefaultAccounts: {}, disabledAccounts: {}, agyAccounts: { list: [], active: null }, codexAccounts: { list: [], active: null }, codebuddyAccounts: { list: [], active: null }, dshAccounts: { list: [], active: null }, piAccounts: { list: [], active: null }, stops: {}, inflight: {}, video: { ...DEFAULT_VIDEO_SETTINGS }, speech: { ...DEFAULT_SPEECH_SETTINGS, hotwords: [] }, translate: copyTranslateConfig(DEFAULT_TRANSLATE_CONFIG), delegateTuning: { extraDenied: {}, allowed: {} }, delegateProbe: {}, plans: {}, planOrigins: {}, handoffOrigins: {}, sessionPeers: {}, skillOptSessions: {}, collab: {} };
 }
 
 function entries(v: unknown): [string, Record<string, unknown>][] {
@@ -947,6 +949,18 @@ function sanitize(raw: unknown): PersistedState {
     }
     s.sessionPeers = peers;
   }
+  if (isPlainObj(o.skillOptSessions)) {
+    const opts: Record<string, { target: string; stage: SkillStageKey }> = {};
+    for (const [sid, val] of Object.entries(o.skillOptSessions)) {
+      if (!isSafeId(sid) || !isPlainObj(val)) continue;
+      const target = typeof val.target === 'string' ? val.target.trim() : '';
+      const stage = typeof val.stage === 'string' ? val.stage : '';
+      if (target && (SKILL_STAGES as readonly string[]).includes(stage)) {
+        opts[sid] = { target, stage: stage as SkillStageKey };
+      }
+    }
+    s.skillOptSessions = opts;
+  }
   const agy = o.agyAccounts as Record<string, unknown> | undefined;
   if (agy && typeof agy === 'object') {
     if (Array.isArray(agy.list)) {
@@ -1196,6 +1210,31 @@ export class StateStore {
   deleteSessionPeer(id: string): boolean {
     if (!this.data.sessionPeers || !(id in this.data.sessionPeers)) return false;
     delete this.data.sessionPeers[id];
+    this.save();
+    return true;
+  }
+
+  /** 读取 Skill 优化阶段隐藏会话标记（副本） */
+  getSkillOptSession(id: string): { target: string; stage: SkillStageKey } | undefined {
+    const v = this.data.skillOptSessions?.[id];
+    return v ? { ...v } : undefined;
+  }
+
+  /** 记录 Skill 优化阶段隐藏会话标记（不进左侧会话列表与置顶） */
+  setSkillOptSession(id: string, info: { target: string; stage: SkillStageKey }): boolean {
+    if (!isSafeId(id) || !info.target.trim() || !(SKILL_STAGES as readonly string[]).includes(info.stage)) return false;
+    const map = (this.data.skillOptSessions ??= {});
+    const cur = map[id];
+    if (cur && cur.target === info.target && cur.stage === info.stage) return false;
+    map[id] = { target: info.target.trim(), stage: info.stage };
+    this.save();
+    return true;
+  }
+
+  /** 清除 Skill 优化阶段隐藏会话标记 */
+  deleteSkillOptSession(id: string): boolean {
+    if (!this.data.skillOptSessions || !(id in this.data.skillOptSessions)) return false;
+    delete this.data.skillOptSessions[id];
     this.save();
     return true;
   }

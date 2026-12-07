@@ -98,8 +98,8 @@ describe('cosyee:evolve 插件', () => {
     // 第 11 部分：新机制正文
     expect(md).toContain('report --point');
     expect(md).toContain('## 十、上报点定制');
-    expect(md).toContain('## 十一、结构评估');
-    expect(md).toContain('structure:');
+    expect(md).toContain('## 十一、Skill 优化五阶段');
+    expect(md).toContain('stage:');
     expect(md).toContain('@growth/<对象 id>/points.json');
     expect(md).not.toContain('{{W}}');
     expect(md).not.toContain('--kind');
@@ -283,6 +283,10 @@ describe('cosyee:evolve 插件', () => {
     expect(help.stdout).toContain('triage');
     expect(help.stdout).toContain('merge');
     expect(help.stdout).toContain('report');
+    expect(help.stdout).toContain('stage-result');
+    expect(help.stdout).toContain('trigger-eval');
+    expect(help.stdout).toContain('skill-opt');
+    expect(help.stdout).toContain('upstream');
 
     // 起一个本地假服务验证 HTTP 交互
     const received: { method: string; url: string; token: string | undefined; body: unknown }[] = [];

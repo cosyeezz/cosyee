@@ -56,199 +56,49 @@ describe('ContextPanel Skills', () => {
   const rowOf = (el: HTMLElement, name: string) =>
     [...el.querySelectorAll('.cz-ctx__skill')].find((r) => r.querySelector('.cz-ctx__row-label')?.textContent === name)!;
 
-  it('Skills 在 MCP 上方；每个 skill 一枚芯片，点开下拉选别的状态回调 onSkillMode', () => {
-    const onSkillMode = vi.fn();
-    const el = mount2({ onSkillMode });
+  it('Skills 在 MCP 上方；按来源分组（组内 开→手动→关）；点芯片与标题栏魔棒回调 onJumpSkill', () => {
+    const onJumpSkill = vi.fn();
+    const el = mount2({ onJumpSkill });
     const titles = [...el.querySelectorAll('.cz-ctx__fold-title')].map((t) => t.textContent);
     expect(titles.indexOf('Skills')).toBeLessThan(titles.indexOf('MCP'));
     expect(el.textContent).toContain('4 开 · 2 手动');
     expect(el.textContent).not.toContain('1 关');
 
+    // Fold 标题栏右侧魔棒按钮：点击跳到自我优化 Skills 页（不带具体名字）
+    const jumpBtn = el.querySelector<HTMLButtonElement>('button[aria-label="在自我优化中管理 Skills"]')!;
+    expect(jumpBtn).not.toBeNull();
+    click(jumpBtn);
+    expect(onJumpSkill).toHaveBeenLastCalledWith();
+
     openFold(el, 'Skills');
     expect(el.querySelectorAll('.cz-ctx__skill').length).toBe(7);
-    // 不再有三段按钮；插件前缀不显示；关闭的是虚线芯片；按 开 / 手动 / 关 分组
-    expect(el.querySelector('.cz-ctx__seg3')).toBeNull();
-    const xlsx = rowOf(el, 'xlsx');
+    expect(el.querySelector('.cz-ctx__batch-btn')).toBeNull();
+    const xlsx = rowOf(el, 'xlsx') as HTMLButtonElement;
     expect(xlsx.classList.contains('is-off')).toBe(true);
-    expect(xlsx.closest('[data-skill-group]')?.getAttribute('data-skill-group')).toBe('off');
-    expect([...el.querySelectorAll('[data-skill-group]')].map((g) => g.getAttribute('data-skill-group'))).toEqual(['on', 'user-invocable-only', 'off']);
+    expect(xlsx.closest('[data-skill-group]')?.getAttribute('data-skill-group')).toBe('plugin:anthropic-skills');
     // 头部大数字 + 三态占比条；展开后折叠头不再重复摘要
     expect(el.querySelector('.cz-ctx__shero .cz-ctx__thero-num')?.textContent).toBe('7');
     expect(el.querySelectorAll('.cz-ctx__smeter .cz-ctx__tmeter-seg').length).toBe(3);
     expect(el.textContent).not.toContain('4 开 · 2 手动');
-    const btn = xlsx as HTMLButtonElement;
-    expect(btn.getAttribute('aria-label')).toContain('关');
 
-    click(btn);
-    const opts = [...document.querySelectorAll('[role="menuitem"], [role="menuitemradio"]')];
-    const text = (re: RegExp) => opts.find((o) => re.test(o.textContent ?? ''))!;
-    // 当前项不回调；点「手动」回调完整名
-    click(text(/^关/));
-    expect(onSkillMode).not.toHaveBeenCalled();
-    click(btn);
-    const again = [...document.querySelectorAll('[role^="menuitem"]')].find((o) => /^手动/.test(o.textContent ?? ''))!;
-    click(again);
-    expect(onSkillMode).toHaveBeenCalledWith('anthropic-skills:xlsx', 'user-invocable-only');
+    // 点芯片回调 onJumpSkill(完整名)
+    click(xlsx);
+    expect(onJumpSkill).toHaveBeenLastCalledWith('anthropic-skills:xlsx');
   });
 
-  it('不传任何 skill 回调时芯片禁用', () => {
+  it('不传 onJumpSkill / onOpenSkill 时芯片禁用且不显示魔棒按钮', () => {
     const el = mount2();
+    expect(el.querySelector('button[aria-label="在自我优化中管理 Skills"]')).toBeNull();
     openFold(el, 'Skills');
     const chips = el.querySelectorAll<HTMLButtonElement>('.cz-ctx__skill');
     expect(chips.length).toBe(7);
     for (const b of chips) expect(b.disabled).toBe(true);
   });
 
-  it('批量操作：勾选后只提交状态不同的项并清空勾选，支持撤销、全选 / indeterminate、禁用与退出', () => {
-    const onSkillModes = vi.fn();
-    const el = mount2({ onSkillModes });
-    openFold(el, 'Skills');
-
-    const batchBtn = () => el.querySelector<HTMLButtonElement>('.cz-ctx__batch-btn');
-    const modeBtn = (label: string) =>
-      [...el.querySelectorAll<HTMLButtonElement>('.cz-ctx__batch-mode')].find((b) => b.textContent?.trim() === label)!;
-    const allBox = () => el.querySelector<HTMLInputElement>('.cz-ctx__select-all input')!;
-    const checkOf = (name: string) => rowOf(el, name).querySelector<HTMLInputElement>('input[type="checkbox"]')!;
-
-    expect(batchBtn()?.disabled).toBe(false);
-    click(batchBtn());
-
-    // 未选时三个状态按钮禁用
-    expect(el.querySelector('.cz-ctx__select-count')?.textContent).toBe('已选 0 项');
-    expect(modeBtn('开').disabled).toBe(true);
-    expect(modeBtn('手动').disabled).toBe(true);
-    expect(modeBtn('关').disabled).toBe(true);
-
-    // 勾选两项：impeccable（on）和 xlsx（off）→ 部分选中 indeterminate
-    click(checkOf('impeccable'));
-    click(checkOf('xlsx'));
-    expect(el.querySelector('.cz-ctx__select-count')?.textContent).toBe('已选 2 项');
-    expect(allBox().checked).toBe(false);
-    expect(allBox().indeterminate).toBe(true);
-    expect(rowOf(el, 'impeccable').classList.contains('is-checked')).toBe(true);
-    // 勾选模式点名字（label）只切换勾选，不展开详情
-    expect(rowOf(el, 'impeccable').querySelector('.cz-ctx__prompt')).toBeNull();
-
-    // 点「关」：只提交状态不同的 impeccable，清空勾选但留在勾选模式
-    click(modeBtn('关'));
-    expect(onSkillModes).toHaveBeenLastCalledWith({ impeccable: 'off' });
-    expect(el.querySelector('.cz-ctx__select-count')?.textContent).toBe('已选 0 项');
-    expect(el.querySelector('.cz-ctx__batch-done')).not.toBeNull();
-
-    // 撤销恢复原状态
-    click(el.querySelector('.cz-ctx__undo'));
-    expect(onSkillModes).toHaveBeenLastCalledWith({ impeccable: 'on' });
-    expect(el.querySelector('.cz-ctx__undo')).toBeNull();
-
-    // 所选全部已是某状态时，该状态按钮禁用并提示原因
-    click(checkOf('impeccable'));
-    click(checkOf('pdf'));
-    expect(modeBtn('开').disabled).toBe(true);
-    expect(modeBtn('开').title).toBe('所选已全部是此状态');
-    expect(modeBtn('手动').disabled).toBe(false);
-
-    // 全选 / 取消全选（内置 skill 也能勾选）
-    click(allBox());
-    expect(el.querySelector('.cz-ctx__select-count')?.textContent).toBe('已选 7 项');
-    expect(allBox().checked).toBe(true);
-    expect(allBox().indeterminate).toBe(false);
-    click(allBox());
-    expect(el.querySelector('.cz-ctx__select-count')?.textContent).toBe('已选 0 项');
-
-    // 选中后该 skill 从 usage 里消失 → 不计数、不提交
-    click(checkOf('impeccable'));
-    click(checkOf('pdf'));
-    const shrunk: ContextUsage = { ...mockContextUsage, skills: mockContextUsage.skills.filter((s) => s.name !== 'impeccable') };
-    act(() => root!.render(<ContextPanel usage={shrunk} loading={false} onRefresh={() => undefined} onCompact={() => undefined} onSkillModes={onSkillModes} />));
-    expect(el.querySelector('.cz-ctx__select-count')?.textContent).toBe('已选 1 项');
-    onSkillModes.mockClear();
-    click(modeBtn('手动'));
-    expect(onSkillModes).toHaveBeenCalledWith({ 'anthropic-skills:pdf': 'user-invocable-only' });
-
-    // 点「完成」退出勾选模式
-    click(el.querySelector('.cz-ctx__batch-done'));
-    expect(batchBtn()).not.toBeNull();
-
-    // 折叠再展开后自动退出勾选模式并清空勾选
-    click(batchBtn());
-    click(checkOf('pdf'));
-    openFold(el, 'Skills');
-    openFold(el, 'Skills');
-    expect(batchBtn()).not.toBeNull();
-    expect(el.querySelector('.cz-ctx__batch-done')).toBeNull();
-
-    // 不传 onSkillModes 时按钮禁用
-    act(() => root!.render(<ContextPanel usage={mockContextUsage} loading={false} onRefresh={() => undefined} onCompact={() => undefined} />));
-    expect(batchBtn()?.disabled).toBe(true);
-  });
-
-  it('下拉里的「移除」：可移除的先行内确认再回调；插件 skill 的移除项禁用', () => {
-    const onSkillRemove = vi.fn();
-    const el = mount2({ onSkillMode: () => undefined, onSkillRemove });
-    openFold(el, 'Skills');
-    const items = () => [...document.querySelectorAll('[role^="menuitem"]')];
-    const removeItem = () => items().find((o) => /^移除/.test(o.textContent ?? '')) as HTMLElement;
-
-    // 插件 skill（没有 removable）：移除项禁用，点了也不弹确认
-    click(rowOf(el, 'pdf'));
-    expect(removeItem().textContent).toContain('不能单独移除');
-    click(removeItem());
-    expect(el.querySelector('.cz-ctx__confirm')).toBeNull();
-    expect(onSkillRemove).not.toHaveBeenCalled();
-    act(() => { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); });
-
-    // 用户级 skill：点移除 → 行内确认 → 取消不回调
-    const row = rowOf(el, 'impeccable');
-    click(row);
-    click(removeItem());
-    const confirm = () => el.querySelector('[data-skill-confirm="impeccable"]');
-    expect(confirm()?.textContent).toContain('移除「impeccable」');
-    click([...confirm()!.querySelectorAll('.cz-ctx__confirm-btn')].find((b) => b.textContent === '取消'));
-    expect(confirm()).toBeNull();
-    expect(onSkillRemove).not.toHaveBeenCalled();
-
-    // 再来一次，确认移除
-    click(row);
-    click(removeItem());
-    click(confirm()!.querySelector('.cz-ctx__confirm-btn.is-danger'));
-    expect(onSkillRemove).toHaveBeenCalledWith('impeccable');
-  });
-
-  it('下拉里的「打开文件位置」：磁盘上有的可点并回调；磁盘上没有的禁用；不传 onSkillReveal 时不显示', () => {
-    const onSkillReveal = vi.fn();
-    const el = mount2({ onSkillMode: () => undefined, onSkillReveal });
-    openFold(el, 'Skills');
-    const items = () => [...document.querySelectorAll('[role^="menuitem"]')];
-    const revealItem = () => items().find((o) => /^打开文件位置/.test(o.textContent ?? '')) as HTMLElement | undefined;
-
-    // 用户级 skill（onDisk: true）：可点并回调完整名
-    click(rowOf(el, 'impeccable'));
-    click(revealItem());
-    expect(onSkillReveal).toHaveBeenLastCalledWith('impeccable');
-
-    // 远程同步 skill（无 onDisk）：禁用、点了不回调
-    onSkillReveal.mockClear();
-    click(rowOf(el, 'pdf'));
-    expect(revealItem()?.textContent).toContain('磁盘上没有找到');
-    click(revealItem());
-    expect(onSkillReveal).not.toHaveBeenCalled();
-    act(() => { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); });
-
-    // 插件 skill（onDisk: true）：可点并回调完整名
-    click(rowOf(el, 'xlsx'));
-    click(revealItem());
-    expect(onSkillReveal).toHaveBeenLastCalledWith('anthropic-skills:xlsx');
-
-    // 不传 onSkillReveal（远程连接）：没有这一项
-    act(() => root!.render(<ContextPanel usage={mockContextUsage} loading={false} onRefresh={() => undefined} onCompact={() => undefined} onSkillMode={() => undefined} />));
-    click(rowOf(el, 'impeccable'));
-    expect(revealItem()).toBeUndefined();
-  });
-
   it('悬浮显示中文用途与建议', () => {
     vi.useFakeTimers();
     try {
-      const el = mount2({ onSkillMode: () => undefined });
+      const el = mount2({ onJumpSkill: () => undefined });
       openFold(el, 'Skills');
       const row = rowOf(el, 'pdf');
       act(() => { row.dispatchEvent(new MouseEvent('mouseover', { bubbles: true })); });
@@ -291,11 +141,10 @@ describe('ContextPanel Skills', () => {
     const badge = (n: string) => el.querySelector(`[data-skill="${n}"] .cz-ctx__schip-new`);
     expect(badge('fresh')?.textContent).toBe('新');
     expect(badge('old')).toBeNull();
-    // 标记不混进名字本身
     expect(el.querySelector('[data-skill="fresh"] .cz-ctx__row-label')?.textContent).toBe('fresh');
   });
 
-  it('按内置组与状态排序，且切换 mode 乐观更新后立即重排', () => {
+  it('按来源分组（内置 / 自装），组内按 开→手动→关 排序，切换 mode 后组内立即重排', () => {
     const initial: ContextUsage = {
       ...mockContextUsage,
       skills: [
@@ -308,59 +157,43 @@ describe('ContextPanel Skills', () => {
     };
     const rowNames = (el: HTMLElement) => [...el.querySelectorAll('.cz-ctx__skill .cz-ctx__row-label')].map((n) => n.textContent);
 
-    const el = mount2({ usage: initial, onSkillMode: () => undefined });
+    const el = mount2({ usage: initial, onJumpSkill: () => undefined });
     openFold(el, 'Skills');
-    // 按 开 / 手动 / 关 分组，组内内置的在前
-    expect(rowNames(el)).toEqual(['cosyee:browser', 'alpha', 'beta', 'cosyee:2fa', 'zeta']);
-    // 行内精简：不再显示「内置」徽标、次数、token 或表头
-    expect(el.querySelector('.cz-ctx__skill-builtin')).toBeNull();
-    expect(el.querySelector('.cz-ctx__cols')).toBeNull();
+    expect([...el.querySelectorAll('[data-skill-group]')].map((g) => g.getAttribute('data-skill-group'))).toEqual(['builtin', 'own']);
+    expect(rowNames(el)).toEqual(['cosyee:browser', 'cosyee:2fa', 'alpha', 'beta', 'zeta']);
 
-    // 模拟 MainApp 乐观更新：把 alpha 改成 off，不改数组顺序直接重新渲染
+    // 把 alpha 改成 off：仍在 own 组内，排到 beta 后、zeta 前
     const updated: ContextUsage = {
       ...initial,
       skills: initial.skills.map((s) => (s.name === 'alpha' ? { ...s, mode: 'off', tokens: null } : s)),
     };
     act(() => {
-      root!.render(<ContextPanel usage={updated} loading={false} onRefresh={() => undefined} onCompact={() => undefined} onSkillMode={() => undefined} />);
+      root!.render(<ContextPanel usage={updated} loading={false} onRefresh={() => undefined} onCompact={() => undefined} onJumpSkill={() => undefined} />);
     });
-    expect(rowNames(el)).toEqual(['cosyee:browser', 'beta', 'cosyee:2fa', 'alpha', 'zeta']);
+    expect(rowNames(el)).toEqual(['cosyee:browser', 'cosyee:2fa', 'beta', 'alpha', 'zeta']);
   });
 
-  it('菜单「查看详情」或右键芯片回调 onOpenSkill(完整名, 触发元素)；批量勾选模式下点芯片只切勾选不触发 onOpenSkill', () => {
+  it('右键芯片回调 onOpenSkill(完整名, 触发元素)', () => {
     const onOpenSkill = vi.fn();
+    const onJumpSkill = vi.fn();
     const el = render(
       <ContextPanel
         usage={mockContextUsage}
         loading={false}
         onRefresh={() => undefined}
         onCompact={() => undefined}
-        onSkillModes={() => undefined}
+        onJumpSkill={onJumpSkill}
         onOpenSkill={onOpenSkill}
       />,
     );
     openFold(el, 'Skills');
     const chip = el.querySelector<HTMLButtonElement>('.cz-ctx__skill')!;
     const name = chip.getAttribute('data-skill')!;
-    // 点芯片弹出菜单，不直接打开详情
-    click(chip);
-    expect(onOpenSkill).not.toHaveBeenCalled();
-    const detail = [...document.querySelectorAll('[role^="menuitem"]')].find((o) => /^查看详情/.test(o.textContent ?? ''))!;
-    click(detail);
-    expect(onOpenSkill).toHaveBeenLastCalledWith(name, chip);
 
-    // 右键直接打开详情
     act(() => { chip.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })); });
-    expect(onOpenSkill).toHaveBeenCalledTimes(2);
+    expect(onOpenSkill).toHaveBeenCalledTimes(1);
     expect(onOpenSkill).toHaveBeenLastCalledWith(name, chip);
-
-    // 进入批量操作模式后，点芯片只切勾选，不触发 onOpenSkill
-    click(el.querySelector('.cz-ctx__batch-btn'));
-    const checkbox = el.querySelector<HTMLInputElement>('.cz-ctx__skill .cz-ctx__check')!;
-    expect(checkbox.checked).toBe(false);
-    click(checkbox);
-    expect(checkbox.checked).toBe(true);
-    expect(onOpenSkill).toHaveBeenCalledTimes(2);
+    expect(onJumpSkill).not.toHaveBeenCalled();
   });
 });
 

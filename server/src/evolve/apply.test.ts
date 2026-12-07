@@ -1044,7 +1044,7 @@ describe('软上限、规范配置、自装 skill 与 @growth', () => {
   const writeSpec = (id: string, spec: Record<string, unknown>): void => {
     write(path.join(growthDir(), id.replace(/:/g, '__'), 'spec.json'), JSON.stringify(spec));
   };
-  const SPEC = { type: 'specialist', descriptionMax: 100, skillMdMax: 100, sectionMax: 30, referenceMax: 50, conditionalRatio: 0.3, hardRuleMax: 5 };
+  const SPEC = { type: 'single', descriptionMax: 100, skillMdMax: 100, sectionMax: 30, referenceMax: 50, conditionalRatio: 0.3, hardRuleMax: 5 };
   let userSkillsRoot: string;
 
   beforeEach(() => {
@@ -1070,7 +1070,7 @@ describe('软上限、规范配置、自装 skill 与 @growth', () => {
     const change = applyChanges({ files: [{ file, before, after }], reasons: ['长'], issueIds: [] }, issues, { changesDir });
     expect(fs.readFileSync(userFile(file), 'utf8')).toBe(after);
     const items = (change.overLimits ?? []).map((o) => o.item);
-    expect(items).toEqual(expect.arrayContaining(['SKILL.md 字数', '硬性规则条数', 'token:正文']));
+    expect(items).toEqual(expect.arrayContaining(['SKILL.md 字数', '硬性规则条数']));
     expect(change.overLimits!.every((o) => o.actual > o.limit)).toBe(true);
     // 持久化
     expect(listChanges(changesDir)[0]!.overLimits).toEqual(change.overLimits);
@@ -1091,7 +1091,7 @@ describe('软上限、规范配置、自装 skill 与 @growth', () => {
 
     const res = listForCli(issues, 'skill:cosyee:browser', undefined, { growthDir: growthDir() });
     const st = res.skillStructures![0]!;
-    expect(st).toMatchObject({ target: 'skill:cosyee:browser', hasSpec: true, specType: 'specialist', conditionalRatio: 0.3 });
+    expect(st).toMatchObject({ target: 'skill:cosyee:browser', hasSpec: true, specType: 'single', conditionalRatio: 0.3 });
     expect(st.description).toEqual({ actual: 120, limit: 100, over: true });
     expect(st.sections.map((s) => [s.name, s.limit, s.over])).toEqual([
       ['甲', 30, true],

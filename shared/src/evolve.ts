@@ -17,6 +17,13 @@
 //   POST /api/evolve/promote     { file }                           → { ok: true }（仅源码模式：用户副本回写为出厂版本）
 //   POST /api/evolve/promote     { growth: '<对象目录>/<文件名>' }   → { ok: true }（仅源码模式：用户层 growth/points.json|spec.json 回写为出厂版本）
 //   GET  /api/evolve/skills                                         → { skills: EvolveSkillRow[] }（面板专用）
+//   GET  /api/evolve/skill-opt?target=                              → SkillOptView（Skill 页五阶段，面板专用）
+//   POST /api/evolve/skill-opt/start  SkillStageStartInput           → { ok: true; view: SkillOptView; sessionId: string }（新建隐藏的阶段会话并发出阶段命令）
+//   POST /api/evolve/skill-opt/stage  SkillStageActionInput          → { ok: true; view: SkillOptView }（跳过 / 重置 / 采用改动 / 放弃改动）
+//   POST /api/evolve/stage-result     SkillStageResultInput          → { ok: true; view: SkillOptView } | 400 { error }（cosyee-evolve stage-result；同时接受 agent token）
+//   POST /api/evolve/trigger-eval     SkillTriggerEvalInput          → SkillTriggerEvalResult（cosyee-evolve trigger-eval；同时接受 agent token）
+//   GET  /api/evolve/upstream                                       → SkillUpstreamInfo（官方 skill-creator 收录版本）
+//   POST /api/evolve/upstream/check                                 → SkillUpstreamInfo（立即检查更新；面板打开时距上次检查超过 24 小时也会自动查）
 //   GET  /api/evolve/growth/overview                                → EvolveGrowthOverview（面板专用）
 //   GET  /api/evolve/changes                                        → { changes: EvolveChange[] }
 //   POST /api/evolve/hello-event HelloEventInput                   → { ok: true }（hello CLI 每次查询后发；同时接受 agent token）
@@ -330,8 +337,6 @@ export interface EvolveListResult {
   files: EvolveFileInfo[];
   /** 未指定 --target 时列出已登记 workspace（worktree 归并到主仓库），供发现 hello:/memory: 对象 */
   workspaces?: EvolveWorkspaceInfo[];
-  /** 涉及到的内置 skill 的 token 用量与上限（只能往下调） */
-  skillTokens?: EvolveSkillTokens[];
   /** skill 对象（内置 / 自装 / evolve 自身）的结构明细：各项实际值与上限（软上限，超限只标记） */
   skillStructures?: EvolveSkillStructure[];
 }
@@ -351,7 +356,7 @@ export interface EvolveOverLimit {
   limit: number;
 }
 
-export type EvolveSkillSpecType = 'specialist' | 'catalog';
+export type EvolveSkillSpecType = 'single' | 'guide' | 'domain' | 'conditional';
 
 /** `growth/<对象目录>/spec.json` 规范配置 */
 export interface EvolveSkillSpec {
@@ -378,16 +383,6 @@ export interface EvolveSkillStructure {
   references: ({ file: string } & EvolveMetric)[];
   hardRules: EvolveMetric;
   overLimits: EvolveOverLimit[];
-}
-
-export interface EvolveSkillTokens {
-  /** 内置 skill 短名，如 ui-design */
-  skill: string;
-  body: number;
-  /** 最大的单篇 reference */
-  refMax: number;
-  refTotal: number;
-  budget: { body: number; refEach: number; refTotal: number };
 }
 
 export interface EvolveFileInfo {
@@ -805,6 +800,14 @@ export interface EvolveSkillRow {
   structure: EvolveSkillStructure | null;
   /** 未处理问题数（open + verifying） */
   openIssues: number;
+  /** SKILL.md 正文 token 估算（读不到文件时为 null） */
+  tokens: number | null;
+  /** 五阶段的展示状态（按 SKILL_STAGES 顺序，含「已过期」） */
+  stages: SkillStageView[];
+  /** 五阶段的完成时间（毫秒；未完成为 null） */
+  stageAt: (number | null)[];
+  /** 结构模式（结构检查阶段由模型判定后写回；没判过不带） */
+  pattern?: SkillPattern;
 }
 
 /** 一个上报点在一个窗口内的统计；比率在使用次数为 0 时为 null */
@@ -854,4 +857,200 @@ export interface EvolveGrowthOverview {
   knowledge: EvolveKnowledgeEntry[];
   /** 是否源码模式（决定能否写入出厂） */
   sourceMode: boolean;
+}
+
+// ───── Skill 优化五阶段（官方 skill-creator 流程 + Cosyee 适配） ─────
+
+/** 阶段顺序固定：结构检查 → 准备用例 → 效果评估 → 改进正文 → 触发评估 */
+export const SKILL_STAGES = ['struct', 'cases', 'effect', 'improve', 'trigger'] as const;
+export type SkillStageKey = (typeof SKILL_STAGES)[number];
+export const SKILL_STAGE_LABEL: Record<SkillStageKey, string> = {
+  struct: '结构检查',
+  cases: '准备用例',
+  effect: '效果评估',
+  improve: '改进正文',
+  trigger: '触发评估',
+};
+/** 存盘状态：未做 / 进行中 / 通过 / 有问题 / 已跳过 */
+export type SkillStageStatus = 'todo' | 'run' | 'pass' | 'issue' | 'skip';
+/** 展示状态：完成后 skill 内容哈希变了显示「已过期」 */
+export type SkillStageView = SkillStageStatus | 'stale';
+/** 官方 best-practices 的结构模式 */
+export type SkillPattern = 'single' | 'guide' | 'domain' | 'conditional';
+export const SKILL_PATTERN_LABEL: Record<SkillPattern, string> = {
+  single: '单文件',
+  guide: '高层指引 + 引用',
+  domain: '按领域组织',
+  conditional: '条件细节',
+};
+
+/** 结构检查的一项；by=program 由服务端程序判定，by=model 由阶段会话写回 */
+export interface SkillCheck {
+  id: string;
+  rule: string;
+  by: 'program' | 'model';
+  ok: boolean | 'warn';
+  /** 实测值或说明，如「186 行」「effect-catalog.md 214 行」 */
+  value: string;
+  /** 相关文件（相对 skill 目录，正斜杠），抽屉里展示全文 */
+  file?: string;
+}
+export interface SkillCase {
+  id: number;
+  prompt: string;
+  expectations: string[];
+  /** 来源：历史上报 / 按官方补 / 用户补 */
+  source: 'report' | 'official' | 'user';
+  issueId?: string;
+}
+export interface SkillEffectRun {
+  caseId: number;
+  /** 带 skill 通过的期望条数 / 对照（不带 skill）通过条数 / 期望总数 */
+  withPass: number;
+  basePass: number;
+  total: number;
+  /** grader 逐条判定（展示在抽屉） */
+  grading?: string;
+}
+export interface SkillEffectResult {
+  model?: string;
+  runsPerCase: number;
+  runs: SkillEffectRun[];
+  withTokens?: number;
+  baseTokens?: number;
+  withSeconds?: number;
+  baseSeconds?: number;
+  /** 盲评（可选）：带 skill 对不带 skill 的胜平负 */
+  blind?: { win: number; tie: number; lose: number };
+}
+export interface SkillImproveFile {
+  /** 相对 skill 目录，正斜杠 */
+  path: string;
+  before: string;
+  after: string;
+}
+export interface SkillImproveResult {
+  iteration: number;
+  files: SkillImproveFile[];
+  note?: string;
+  /** pending=等人决定；applied=已采用（写入用户层 / 自装原件）；discarded=已放弃 */
+  decision: 'pending' | 'applied' | 'discarded';
+}
+export interface SkillTriggerResult {
+  queries: number;
+  train: number;
+  test: number;
+  runsPerQuery: number;
+  threshold: number;
+  /** 当前 description 与最佳候选在测试集上的准确率（0–1） */
+  baseScore?: number;
+  bestScore?: number;
+  descBefore?: string;
+  descAfter?: string;
+  decision?: 'pending' | 'applied' | 'discarded';
+}
+
+/** 一个阶段的存盘记录 */
+export interface SkillStageRecord {
+  status: SkillStageStatus;
+  startedAt?: number;
+  finishedAt?: number;
+  /** 完成时的 skill 内容哈希（SKILL.md + references + scripts） */
+  hash?: string;
+  /** 阶段会话（隐藏，不进左侧会话列表） */
+  sessionId?: string;
+  sessionCwd?: string;
+  summary?: string;
+  checks?: SkillCheck[];
+  cases?: SkillCase[];
+  effect?: SkillEffectResult;
+  improve?: SkillImproveResult;
+  trigger?: SkillTriggerResult;
+}
+export interface SkillOptHistoryItem {
+  at: number;
+  stage: SkillStageKey;
+  text: string;
+  /** 如「6.1k → 6.3k」「通过率 64% → 87%」 */
+  delta?: string;
+  sessionId?: string;
+  sessionCwd?: string;
+}
+/** 存盘：<数据目录>/evolve/skill-opt/<对象目录>/state.json */
+export interface SkillOptState {
+  target: string;
+  pattern?: SkillPattern;
+  stages: Record<SkillStageKey, SkillStageRecord>;
+  /** 新的在前 */
+  history: SkillOptHistoryItem[];
+}
+/** GET /api/evolve/skill-opt：存盘 + 派生的展示状态与依赖锁 */
+export interface SkillOptView extends SkillOptState {
+  /** 当前 skill 内容哈希 */
+  hash: string;
+  view: Record<SkillStageKey, SkillStageView>;
+  /** 硬依赖未满足时的说明：effect 需 cases 通过（或已过期）；improve 需 struct 做过（通过 / 有问题 / 已过期）或 effect 有问题 */
+  locks: Partial<Record<SkillStageKey, string>>;
+}
+export interface SkillStageStartInput {
+  target: string;
+  stage: SkillStageKey;
+  /** 用户补充要求，追加在阶段命令后 */
+  note?: string;
+  /** 效果评估：是否加盲评 */
+  blind?: boolean;
+}
+export interface SkillStageActionInput {
+  target: string;
+  stage: SkillStageKey;
+  action: 'skip' | 'reset' | 'apply' | 'discard';
+}
+/** cosyee-evolve stage-result 的写回体；status 只能是 pass / issue（进行中由 start 置，跳过由面板置） */
+export interface SkillStageResultInput {
+  target: string;
+  stage: SkillStageKey;
+  status: 'pass' | 'issue';
+  summary: string;
+  pattern?: SkillPattern;
+  /** struct：只写 by=model 的项，程序项由服务端在写回时重算并合并 */
+  checks?: SkillCheck[];
+  cases?: SkillCase[];
+  effect?: SkillEffectResult;
+  /** improve：只给 path + after，before 由服务端读当前文件填 */
+  improve?: { iteration: number; files: { path: string; after: string }[]; note?: string };
+  trigger?: SkillTriggerResult;
+  /** 记入优化记录的一行 */
+  history?: { text: string; delta?: string };
+}
+export interface SkillTriggerQuery {
+  query: string;
+  shouldTrigger: boolean;
+}
+export interface SkillTriggerEvalInput {
+  target: string;
+  /** 候选 description；不给用当前的 */
+  description?: string;
+  queries: SkillTriggerQuery[];
+  runsPerQuery?: number;
+  threshold?: number;
+}
+export interface SkillTriggerEvalResult {
+  description: string;
+  results: { query: string; shouldTrigger: boolean; triggers: number; runs: number; rate: number; pass: boolean }[];
+  passed: number;
+  total: number;
+}
+/** 官方 skill-creator 收录状态 */
+export interface SkillUpstreamInfo {
+  /** 当前生效版本的提交号（短） */
+  commit: string;
+  /** 生效层：数据目录 upstream 层 / 随包出厂 */
+  source: 'upstream' | 'bundled';
+  /** 当前生效的上游 skill-creator 目录绝对路径 */
+  dir?: string;
+  checkedAt?: number;
+  updatedAt?: number;
+  /** 远端更新的提交号（校验没过时保留旧版） */
+  latest?: string;
+  error?: string;
 }

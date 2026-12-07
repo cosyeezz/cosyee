@@ -5,7 +5,27 @@
 // 页面上的「入口图标」用来验证原位放大（FLIP）与关闭路径；「预览轻提示」用真实摘要里的第一个对象弹一次提示。
 // 接口还没就绪（404）时面板显示空态，不会崩。
 import { useEffect, useState } from 'react';
-import type { EvolveChange, EvolveGrowthOverview, EvolveIssue, EvolveMetric, EvolveMetrics, EvolveProposal, EvolveSkillRow, EvolveSkillStructure, EvolveSummary, EvolveTarget } from '@cosyee/shared';
+import type {
+  ContextSkill,
+  EvolveChange,
+  EvolveGrowthOverview,
+  EvolveIssue,
+  EvolveMetric,
+  EvolveMetrics,
+  EvolveProposal,
+  EvolveSkillRow,
+  EvolveSkillStructure,
+  EvolveSummary,
+  EvolveTarget,
+  SkillMode,
+  SkillOptView,
+  SkillPattern,
+  SkillStageActionInput,
+  SkillStageKey,
+  SkillStageStartInput,
+  SkillStageView,
+  SkillUpstreamInfo,
+} from '@cosyee/shared';
 import '../styles/tokens.css';
 import '../styles/motion.css';
 import '../ui/sidebar/Sidebar.css';
@@ -49,7 +69,6 @@ function mockStructure(target: string, over: boolean): EvolveSkillStructure {
   return {
     target,
     hasSpec: !target.endsWith('plain'),
-    specType: target.includes('catalog') ? 'catalog' : 'specialist',
     description: metric(over ? 260 : 140, 200),
     skillMd: metric(over ? 5600 : 2100, 4000),
     sections: [
@@ -76,7 +95,20 @@ function mockStructure(target: string, over: boolean): EvolveSkillStructure {
 }
 
 function mockSkills(): EvolveSkillRow[] {
-  const row = (target: string, kind: 'builtin' | 'user', included: boolean, over: boolean, openIssues = 0, nullStructure = false): EvolveSkillRow => ({
+  const now = Date.now();
+  const h = (hrs: number) => now - hrs * 3_600_000;
+  const row = (
+    target: string,
+    kind: 'builtin' | 'user',
+    included: boolean,
+    over: boolean,
+    openIssues: number,
+    tokens: number | null,
+    stages: SkillStageView[],
+    stageAt: (number | null)[],
+    pattern?: SkillPattern,
+    nullStructure = false,
+  ): EvolveSkillRow => ({
     target,
     name: target.split(':').pop()!,
     kind,
@@ -84,18 +116,280 @@ function mockSkills(): EvolveSkillRow[] {
     candidate: !target.endsWith('evolve'),
     structure: nullStructure ? null : mockStructure(target, over),
     openIssues,
+    tokens,
+    stages,
+    stageAt,
+    ...(pattern ? { pattern } : {}),
   });
   return [
-    row('skill:cosyee:browser', 'builtin', true, true, 3),
-    row('skill:cosyee:hello', 'builtin', true, false, 1),
-    row('skill:cosyee:delegate-catalog', 'builtin', false, false),
-    row('skill:cosyee:ui-design', 'builtin', false, false),
-    row('skill:cosyee:social', 'builtin', true, false),
-    row('skill:cosyee:video', 'builtin', false, false),
-    row('skill:cosyee:evolve', 'builtin', false, false),
-    row('skill:user:my-notes-plain', 'user', false, false),
-    row('skill:user:old-helper', 'user', false, false, 0, true),
+    row('skill:cosyee:ui-design', 'builtin', true, false, 1, 6320, ['pass', 'pass', 'pass', 'run', 'todo'], [h(4), h(3.5), h(2), null, null], 'guide'),
+    row('skill:cosyee:browser', 'builtin', true, true, 3, 4810, ['issue', 'todo', 'todo', 'todo', 'todo'], [h(18), null, null, null, null], 'guide'),
+    row('skill:cosyee:hello', 'builtin', true, false, 0, 2140, ['pass', 'pass', 'pass', 'pass', 'pass'], [h(72), h(71), h(70), h(69), h(68)], 'conditional'),
+    row('skill:cosyee:toolkit', 'builtin', true, false, 0, 5230, ['stale', 'pass', 'pass', 'skip', 'pass'], [h(120), h(119), h(118), null, h(117)], 'domain'),
+    row('skill:cosyee:sketch', 'builtin', true, false, 0, 1680, ['pass', 'skip', 'todo', 'todo', 'todo'], [h(48), null, null, null, null], 'single'),
+    row('skill:cosyee:social', 'builtin', true, false, 0, 3310, ['todo', 'todo', 'todo', 'todo', 'todo'], [null, null, null, null, null], 'domain'),
+    row('skill:cosyee:evolve', 'builtin', false, false, 0, 5870, ['todo', 'todo', 'todo', 'todo', 'todo'], [null, null, null, null, null], 'conditional'),
+    row('skill:user:quant-mastery', 'user', true, false, 0, 2780, ['pass', 'todo', 'todo', 'todo', 'todo'], [h(24), null, null, null, null], 'domain'),
+    row('skill:user:verify', 'user', false, false, 0, 640, ['todo', 'todo', 'todo', 'todo', 'todo'], [null, null, null, null, null], 'single'),
   ];
+}
+
+function mockContextSkills(): ContextSkill[] {
+  return [
+    { name: 'cosyee:ui-design', source: 'builtin', mode: 'on', tokens: 6320, onDisk: true, removable: false },
+    { name: 'cosyee:browser', source: 'builtin', mode: 'on', tokens: 4810, onDisk: true, removable: false },
+    { name: 'cosyee:hello', source: 'builtin', mode: 'on', tokens: 2140, onDisk: true, removable: false },
+    { name: 'cosyee:toolkit', source: 'builtin', mode: 'on', tokens: 5230, onDisk: true, removable: false },
+    { name: 'cosyee:sketch', source: 'builtin', mode: 'on', tokens: 1680, onDisk: true, removable: false },
+    { name: 'cosyee:social', source: 'builtin', mode: 'on', tokens: 3310, onDisk: true, removable: false },
+    { name: 'cosyee:evolve', source: 'builtin', mode: 'user-invocable-only', tokens: 5870, onDisk: true, removable: false },
+    { name: 'skill-creator:skill-creator', source: 'plugin', mode: 'off', tokens: 7900, onDisk: false, removable: false },
+    { name: 'quant-mastery', source: 'userSettings', mode: 'on', tokens: 2780, onDisk: true, removable: true },
+    { name: 'verify', source: 'userSettings', mode: 'user-invocable-only', tokens: 640, onDisk: true, removable: true },
+  ];
+}
+
+function mockSkillOptViews(): Record<string, SkillOptView> {
+  const now = Date.now();
+  const h = (hrs: number) => now - hrs * 3_600_000;
+  const beforeMd = [
+    '---',
+    'name: ui-design',
+    'description: 设计、实现、打磨网页或桌面应用界面与交互动效时使用。',
+    '---',
+    '',
+    '# 界面设计与动效',
+    '',
+    '凡改界面，交付时都要附前后对比图。',
+    '',
+    '## 必走闭环',
+    '',
+    '0. 读规范：先读 references/taste.md。',
+    '1. 布局：用草图定布局。',
+    '2. 方向稿：出 1–2 种质感。',
+    '3. 照稿实现：变量优先复用。',
+    '4. 验收：拍 shot --sheet 并加 --check。',
+  ].join('\n');
+  const afterMd = [
+    '---',
+    'name: ui-design',
+    'description: Designs, implements and polishes web or desktop UI and motion. Use when building or restyling pages, fixing overflow or alignment, or when the user says the UI looks off.',
+    '---',
+    '',
+    '# 界面设计与动效',
+    '',
+    '凡改界面，交付时都要附前后对比图或总览图。',
+    '',
+    '## 必走闭环',
+    '',
+    '0. 读规范：先读 references/taste.md 与 references/static-ui.md。',
+    '1. 布局：有设计规范时用画板拼真实组件；否则用草图定布局。',
+    '2. 方向稿：出 1–2 种质感，让用户在内置浏览器点着试。',
+    '3. 照稿实现：变量优先复用，改版可新增并列出。',
+    '4. 验收：拍 shot --sheet 并加 --check，成片改动跑 diff。',
+  ].join('\n');
+  const refBefore = '# 效果目录\n\n## 选中\n液态玻璃选中（滑动胶囊）……\n\n## 展开\n点击展开放大（FLIP）……';
+  const refAfter = '# 效果目录\n\n## 目录\n- 选中\n- 展开\n\n## 选中\n液态玻璃选中（滑动胶囊）……\n\n## 展开\n点击展开放大（FLIP）……';
+
+  const mkTodo = (): SkillOptView['stages'] => ({
+    struct: { status: 'todo' },
+    cases: { status: 'todo' },
+    effect: { status: 'todo' },
+    improve: { status: 'todo' },
+    trigger: { status: 'todo' },
+  });
+
+  const uiDesign: SkillOptView = {
+    target: 'skill:cosyee:ui-design',
+    hash: 'h-ui-1',
+    pattern: 'guide',
+    view: { struct: 'pass', cases: 'pass', effect: 'pass', improve: 'run', trigger: 'todo' },
+    locks: {},
+    stages: {
+      struct: {
+        status: 'pass',
+        finishedAt: h(4),
+        hash: 'h-ui-1',
+        summary: '官方清单 12 项 · 2 项问题 · 1 项提醒',
+        checks: [
+          { id: 'c1', rule: 'name 格式', by: 'program', ok: true, value: 'ui-design' },
+          { id: 'c2', rule: 'description ≤ 1024 字符', by: 'program', ok: true, value: '612' },
+          { id: 'c3', rule: '正文 ≤ 500 行', by: 'program', ok: true, value: '186 行', file: 'SKILL.md' },
+          { id: 'c4', rule: '超过 100 行的引用带目录', by: 'program', ok: false, value: 'effect-catalog.md 214 行', file: 'references/effect-catalog.md' },
+          { id: 'c5', rule: 'description 第三人称', by: 'model', ok: false, value: '「…时使用」缺主语与触发词' },
+          { id: 'c6', rule: '术语前后一致', by: 'model', ok: 'warn', value: '「总览图 / sheet」混用' },
+          { id: 'c7', rule: '没有过时信息', by: 'model', ok: true, value: '—' },
+        ],
+      },
+      cases: {
+        status: 'pass',
+        finishedAt: h(3.5),
+        hash: 'h-ui-1',
+        summary: '5 个用例 · 3 个来自历史上报 · 2 个按官方补',
+        cases: [
+          { id: 1, source: 'report', prompt: '侧栏账号卡在 760 宽下名字被截断，修一下', expectations: ['先派 verify 拍基线', '修复后 check 无截断', '附前后对比图'] },
+          { id: 2, source: 'report', prompt: '做一个下拉摘要组件，展开要有动效', expectations: ['使用项目令牌', '展开收起流畅', '支持 reduce', '无溢出'] },
+          { id: 3, source: 'report', prompt: '额度面板太丑了，重新设计', expectations: ['先出草图', '给 1-2 个方向稿', '浅色对比度达标', '附对比图'] },
+          { id: 4, source: 'official', prompt: '把设置页的原生 select 换成项目组件', expectations: ['用 SegmentedControl 或 Dropdown', '键盘可达'] },
+          { id: 5, source: 'official', prompt: '给列表加骨架屏加载', expectations: ['使用令牌底色', '支持 reduce 静止', '不抖动布局'] },
+        ],
+      },
+      effect: {
+        status: 'pass',
+        finishedAt: h(2),
+        hash: 'h-ui-1',
+        summary: 'Opus 5.5 · 每个用例 3 次 · 对照：不带 skill',
+        effect: {
+          model: 'Opus 5.5',
+          runsPerCase: 3,
+          withTokens: 18200,
+          baseTokens: 12300,
+          withSeconds: 41,
+          baseSeconds: 33,
+          blind: { win: 4, tie: 1, lose: 0 },
+          runs: [
+            { caseId: 1, withPass: 3, basePass: 1, total: 3, grading: '✓ 先派 verify 拍基线\n✓ 修复后 check 无截断\n✓ 附前后对比图' },
+            { caseId: 2, withPass: 4, basePass: 3, total: 4 },
+            { caseId: 3, withPass: 4, basePass: 2, total: 4 },
+            { caseId: 4, withPass: 2, basePass: 2, total: 2 },
+            { caseId: 5, withPass: 2, basePass: 1, total: 3, grading: '✓ 使用令牌底色\n✗ 漏了 reduce 静止分支\n✓ 不抖动布局' },
+          ],
+        },
+      },
+      improve: {
+        status: 'run',
+        startedAt: h(0.2),
+        summary: '迭代 3 · 根据效果评估的 2 处失败改写 · 完成后自动回到效果评估复测',
+        improve: {
+          iteration: 3,
+          note: '根据效果评估的 2 处失败改写',
+          decision: 'pending',
+          files: [
+            { path: 'SKILL.md', before: beforeMd, after: afterMd },
+            { path: 'references/effect-catalog.md', before: refBefore, after: refAfter },
+          ],
+        },
+      },
+      trigger: { status: 'todo' },
+    },
+    history: [
+      { at: h(2), stage: 'effect', text: '迭代 2 · 通过率 64% → 87%', delta: '+5.9k tok/次' },
+      { at: h(2.5), stage: 'improve', text: '迭代 2 · 2 个文件 +14 −5', delta: '6.1k → 6.3k' },
+      { at: h(3.5), stage: 'cases', text: '3 个来自上报，2 个按官方补' },
+      { at: h(4), stage: 'struct', text: '12 项 · 2 项问题 · 1 项提醒' },
+    ],
+  };
+
+  const browser: SkillOptView = {
+    target: 'skill:cosyee:browser',
+    hash: 'h-br-1',
+    pattern: 'guide',
+    view: { struct: 'issue', cases: 'todo', effect: 'todo', improve: 'todo', trigger: 'todo' },
+    locks: { effect: '需先准备用例' },
+    stages: {
+      ...mkTodo(),
+      struct: {
+        status: 'issue',
+        finishedAt: h(18),
+        hash: 'h-br-1',
+        summary: '发现 2 项结构问题',
+        checks: [
+          { id: 'b1', rule: '正文 ≤ 500 行', by: 'program', ok: false, value: '542 行', file: 'SKILL.md' },
+          { id: 'b2', rule: 'description 第三人称', by: 'model', ok: false, value: '包含第一人称措辞' },
+          { id: 'b3', rule: '路径用正斜杠', by: 'program', ok: true, value: '—' },
+        ],
+      },
+    },
+    history: [{ at: h(18), stage: 'struct', text: '发现 2 项结构问题' }],
+  };
+
+  const hello: SkillOptView = {
+    target: 'skill:cosyee:hello',
+    hash: 'h-hl-1',
+    pattern: 'conditional',
+    view: { struct: 'pass', cases: 'pass', effect: 'pass', improve: 'pass', trigger: 'pass' },
+    locks: {},
+    stages: {
+      struct: { status: 'pass', finishedAt: h(72), hash: 'h-hl-1', summary: '全部 10 项通过', checks: [{ id: 'h1', rule: '正文 ≤ 500 行', by: 'program', ok: true, value: '98 行' }] },
+      cases: { status: 'pass', finishedAt: h(71), hash: 'h-hl-1', cases: [{ id: 1, source: 'official', prompt: '找委派后端入口', expectations: ['先查领域索引'] }] },
+      effect: { status: 'pass', finishedAt: h(70), hash: 'h-hl-1', effect: { model: 'Opus 5.5', runsPerCase: 3, withTokens: 8200, baseTokens: 11400, withSeconds: 18, baseSeconds: 29, runs: [{ caseId: 1, withPass: 3, basePass: 1, total: 3 }] } },
+      improve: { status: 'pass', finishedAt: h(69), hash: 'h-hl-1', improve: { iteration: 1, decision: 'applied', files: [{ path: 'SKILL.md', before: '旧正文', after: '新正文' }] } },
+      trigger: {
+        status: 'pass',
+        finishedAt: h(68),
+        hash: 'h-hl-1',
+        summary: '20 条查询 · 训练 12 / 测试 8 · 每条 3 次 · 阈值 0.5',
+        trigger: {
+          queries: 20,
+          train: 12,
+          test: 8,
+          runsPerQuery: 3,
+          threshold: 0.5,
+          baseScore: 0.75,
+          bestScore: 0.94,
+          descBefore: '项目知识库索引读写工具，查找代码入口时使用。',
+          descAfter: 'Project knowledge base reader/writer. Use before grep/glob when locating modules, conventions, or past pitfalls in a repo with docs/hello/.',
+          decision: 'pending',
+        },
+      },
+    },
+    history: [{ at: h(68), stage: 'trigger', text: '测试集准确率 75% → 94%', delta: '+19%' }],
+  };
+
+  const toolkit: SkillOptView = {
+    target: 'skill:cosyee:toolkit',
+    hash: 'h-tk-2',
+    pattern: 'domain',
+    view: { struct: 'stale', cases: 'pass', effect: 'pass', improve: 'skip', trigger: 'pass' },
+    locks: {},
+    stages: {
+      struct: { status: 'pass', finishedAt: h(120), hash: 'h-tk-1', summary: '内容已变更，建议重新检查', checks: [{ id: 't1', rule: '正文 ≤ 500 行', by: 'program', ok: true, value: '210 行' }] },
+      cases: { status: 'pass', finishedAt: h(119), hash: 'h-tk-2', cases: [{ id: 1, source: 'official', prompt: '列举工具箱功能', expectations: ['不漏项'] }] },
+      effect: { status: 'pass', finishedAt: h(118), hash: 'h-tk-2', effect: { runsPerCase: 3, runs: [{ caseId: 1, withPass: 3, basePass: 2, total: 3 }] } },
+      improve: { status: 'skip' },
+      trigger: { status: 'pass', finishedAt: h(117), hash: 'h-tk-2', trigger: { queries: 16, train: 10, test: 6, runsPerQuery: 3, threshold: 0.5, baseScore: 0.8, bestScore: 0.88, decision: 'applied' } },
+    },
+    history: [],
+  };
+
+  const sketch: SkillOptView = {
+    target: 'skill:cosyee:sketch',
+    hash: 'h-sk-1',
+    pattern: 'single',
+    view: { struct: 'pass', cases: 'skip', effect: 'todo', improve: 'todo', trigger: 'todo' },
+    locks: { effect: '需先准备用例' },
+    stages: {
+      ...mkTodo(),
+      struct: { status: 'pass', finishedAt: h(48), hash: 'h-sk-1', checks: [{ id: 's1', rule: '正文 ≤ 500 行', by: 'program', ok: true, value: '90 行' }] },
+      cases: { status: 'skip' },
+    },
+    history: [],
+  };
+
+  return {
+    'skill:cosyee:ui-design': uiDesign,
+    'skill:cosyee:browser': browser,
+    'skill:cosyee:hello': hello,
+    'skill:cosyee:toolkit': toolkit,
+    'skill:cosyee:sketch': sketch,
+  };
+}
+
+function defaultOptView(target: string): SkillOptView {
+  return {
+    target,
+    hash: 'h-0',
+    view: { struct: 'todo', cases: 'todo', effect: 'todo', improve: 'todo', trigger: 'todo' },
+    locks: { effect: '需先准备用例', improve: '需先结构检查' },
+    stages: {
+      struct: { status: 'todo' },
+      cases: { status: 'todo' },
+      effect: { status: 'todo' },
+      improve: { status: 'todo' },
+      trigger: { status: 'todo' },
+    },
+    history: [],
+  };
 }
 
 function mockGrowth(): EvolveGrowthOverview {
@@ -242,6 +536,13 @@ function installMock(src: boolean, withBugs: boolean) {
   ];
   const lists: Record<string, EvolveIssue[]> = { open: withBugs ? open : open.filter((i) => i.layer !== 'code'), resolved, ignored: [] };
   const skills = mockSkills();
+  const optViews = mockSkillOptViews();
+  let upstream: SkillUpstreamInfo = {
+    commit: 'a7c3d91',
+    source: 'upstream',
+    checkedAt: now - 2 * 3_600_000,
+    updatedAt: now - 3 * 86_400_000,
+  };
   const proposals = mockProposals();
   const real = window.fetch.bind(window);
   window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -251,6 +552,49 @@ function installMock(src: boolean, withBugs: boolean) {
     if (url.includes('/api/evolve/changes')) return json({ changes });
     if (url.includes('/api/evolve/list')) return json({ files: [] });
     if (url.includes('/api/evolve/metrics')) return json(mockMetrics());
+    if (url.includes('/api/evolve/skill-opt/start')) {
+      const body = JSON.parse(String(init?.body ?? '{}')) as SkillStageStartInput;
+      const cur = optViews[body.target] ?? defaultOptView(body.target);
+      cur.stages[body.stage] = { ...cur.stages[body.stage], status: 'run', startedAt: Date.now() };
+      cur.view = { ...cur.view, [body.stage]: 'run' };
+      optViews[body.target] = cur;
+      return json({ ok: true, view: cur, sessionId: `mock-stage-${body.stage}` });
+    }
+    if (url.includes('/api/evolve/skill-opt/stage')) {
+      const body = JSON.parse(String(init?.body ?? '{}')) as SkillStageActionInput;
+      const cur = optViews[body.target] ?? defaultOptView(body.target);
+      if (body.action === 'skip') {
+        cur.stages[body.stage] = { ...cur.stages[body.stage], status: 'skip' };
+        cur.view = { ...cur.view, [body.stage]: 'skip' };
+      } else if (body.action === 'apply') {
+        if (body.stage === 'improve' && cur.stages.improve.improve) {
+          cur.stages.improve.improve = { ...cur.stages.improve.improve, decision: 'applied' };
+          cur.stages.improve.status = 'pass';
+          cur.view = { ...cur.view, improve: 'pass' };
+        } else if (body.stage === 'trigger' && cur.stages.trigger.trigger) {
+          cur.stages.trigger.trigger = { ...cur.stages.trigger.trigger, decision: 'applied' };
+          cur.stages.trigger.status = 'pass';
+          cur.view = { ...cur.view, trigger: 'pass' };
+        }
+      } else if (body.action === 'discard') {
+        if (body.stage === 'improve' && cur.stages.improve.improve) {
+          cur.stages.improve.improve = { ...cur.stages.improve.improve, decision: 'discarded' };
+        } else if (body.stage === 'trigger' && cur.stages.trigger.trigger) {
+          cur.stages.trigger.trigger = { ...cur.stages.trigger.trigger, decision: 'discarded' };
+        }
+      }
+      optViews[body.target] = cur;
+      return json({ ok: true, view: cur });
+    }
+    if (url.includes('/api/evolve/skill-opt')) {
+      const target = new URL(url, location.href).searchParams.get('target') ?? '';
+      return json(optViews[target] ?? defaultOptView(target));
+    }
+    if (url.includes('/api/evolve/upstream/check')) {
+      upstream = { ...upstream, checkedAt: Date.now() };
+      return json(upstream);
+    }
+    if (url.includes('/api/evolve/upstream')) return json(upstream);
     if (url.includes('/api/evolve/skills')) return json({ skills });
     if (url.includes('/api/evolve/growth/overview')) return json(mockGrowth());
     if (url.includes('/api/evolve/growth')) return json({ ok: true, included: [] });
@@ -286,6 +630,7 @@ export default function EvolveDev() {
   const [open, setOpen] = useState<{ target: EvolveTarget | null } | null>(() => (params.get('open') === '1' || initialTab ? { target: null } : null));
   const [preview, setPreview] = useState<{ target: EvolveTarget; seq: number } | null>(null);
   const [log, setLog] = useState<string[]>([]);
+  const [ctxSkills, setCtxSkills] = useState<ContextSkill[]>(() => (MOCK ? mockContextSkills() : []));
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -322,6 +667,22 @@ export default function EvolveDev() {
           rev={feed.rev}
           focusTarget={open.target}
           initialTab={initialTab}
+          contextSkills={ctxSkills.length > 0 ? ctxSkills : undefined}
+          onSkillMode={(name, mode: SkillMode) => {
+            setCtxSkills((l) => l.map((s) => (s.name === name ? { ...s, mode } : s)));
+            note(`设置 ${name} 模式为 ${mode}`);
+          }}
+          onSkillModes={(modes) => {
+            setCtxSkills((l) => l.map((s) => (modes[s.name] ? { ...s, mode: modes[s.name]! } : s)));
+            note(`批量设置 ${Object.keys(modes).length} 个 skill 模式`);
+          }}
+          onSkillRemove={(name) => {
+            setCtxSkills((l) => l.filter((s) => s.name !== name));
+            note(`移除 ${name}`);
+          }}
+          onSkillReveal={(name) => note(`打开文件位置：${name}`)}
+          onSendToSession={(sid, cwd, text) => note(`向阶段会话 ${sid} (${cwd}) 发送：${text}`)}
+          onInterruptSession={(sid) => note(`中断阶段会话 ${sid}`)}
           onClose={() => setOpen(null)}
           onJumpSession={(id) => { note(`跳转会话 ${id}`); return false; }}
           onStartInNewSession={(text, cwd) => note(`预填并新建会话${cwd ? `（${cwd}）` : ''}：${text}`)}

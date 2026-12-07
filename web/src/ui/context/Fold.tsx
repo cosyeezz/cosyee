@@ -1,5 +1,5 @@
 // 上下文栏的折叠小节：整行标题可点（图标色块 + 名字 / 数量 + 占比细条 + 状态胶囊 + 悬停才出现的箭头），内容展开 / 收起；退场播完才卸载。
-import { createContext, useCallback, useContext, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
+import { createContext, useCallback, useContext, useEffect, useId, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { Icon, type IconName } from '../icons/Icon';
 import { motionOK } from '../motion/reduced';
 import { leavingProps, usePresence } from '../motion/usePresence';
@@ -91,7 +91,7 @@ export function Chevron({ open, size = 14 }: { open: boolean; size?: number }) {
 }
 
 export function Fold({
-  title, icon, tone, dot, count, empty = '无', extra, meter, open, onToggle, className, children,
+  title, icon, tone, dot, count, empty = '无', extra, meter, action, open, onToggle, className, children,
 }: {
   title: string;
   /** 行首图标（放在圆角中性色块里） */
@@ -108,6 +108,8 @@ export function Fold({
   extra?: string;
   /** 收起时标题下方的占比细条 */
   meter?: readonly FoldPart[];
+  /** 标题栏右侧图标动作（放在箭头左边；展开常驻，收起时悬停 / 聚焦显示，触屏常驻） */
+  action?: ReactNode;
   open: boolean;
   onToggle: () => void;
   className?: string;
@@ -131,10 +133,10 @@ export function Fold({
   }, [shown]);
 
   // 标题有没有真的吸在顶上：吸住时比滚动区上沿高 1px，恰好露不全
-  const btn = useRef<HTMLButtonElement>(null);
+  const headerRef = useRef<HTMLElement>(null);
   const [stuck, setStuck] = useState(false);
   useEffect(() => {
-    const el = btn.current;
+    const el = headerRef.current;
     const root = el?.closest('.cz-ctx__body');
     if (!shown || !el || !root || typeof IntersectionObserver === 'undefined') return;
     const io = new IntersectionObserver(
@@ -156,44 +158,71 @@ export function Fold({
   const chipText = isEmpty ? empty : extra;
   const showMeter = !!meter && !shown && !isEmpty && meter.some((p) => p.n > 0);
 
+  const labelContent = (
+    <>
+      {icon && (
+        <span className="cz-ctx__fold-ico" aria-hidden="true">
+          <Icon name={icon} size={14} />
+        </span>
+      )}
+      <span className="cz-ctx__fold-label">
+        <span className="cz-ctx__fold-line">
+          <span className="cz-ctx__fold-title">{title}</span>
+          {count !== undefined && !isEmpty && <CountBadge>{count}</CountBadge>}
+        </span>
+        {showMeter && (
+          <span className="cz-ctx__fold-meter" aria-hidden="true">
+            {meter.map((p, i) => (
+              <i key={i} className={`is-w${p.w}`} style={{ flexGrow: p.n }} />
+            ))}
+          </span>
+        )}
+      </span>
+      {chipText && (
+        <span className={`cz-ctx__fold-extra is-${chipTone}`} title={chipText}>
+          {chipTone === 'warn' && <span className="cz-ctx__fold-pip" aria-hidden="true" />}
+          {chipTone === 'due' && <span className="cz-ctx__fold-dot" aria-hidden="true" />}
+          <span className="cz-ctx__fold-text">{chipText}</span>
+        </span>
+      )}
+    </>
+  );
+
   return (
     <section ref={ref} className={`cz-ctx__section cz-ctx__section--fold${shown ? ' is-open' : ''}${className ? ` ${className}` : ''}`}>
-      <button
-        ref={btn}
-        type="button"
-        className={`cz-ctx__fold cz-spot${stuck ? ' is-stuck' : ''}`}
-        onClick={onToggle}
-        aria-expanded={shown}
-        aria-controls={shown ? id : undefined}
-        disabled={isEmpty}
-      >
-        {icon && (
-          <span className="cz-ctx__fold-ico" aria-hidden="true">
-            <Icon name={icon} size={14} />
-          </span>
-        )}
-        <span className="cz-ctx__fold-label">
-          <span className="cz-ctx__fold-line">
-            <span className="cz-ctx__fold-title">{title}</span>
-            {count !== undefined && !isEmpty && <CountBadge>{count}</CountBadge>}
-          </span>
-          {showMeter && (
-            <span className="cz-ctx__fold-meter" aria-hidden="true">
-              {meter.map((p, i) => (
-                <i key={i} className={`is-w${p.w}`} style={{ flexGrow: p.n }} />
-              ))}
+      {action ? (
+        <div ref={headerRef as RefObject<HTMLDivElement>} className={`cz-ctx__foldbar${stuck ? ' is-stuck' : ''}${isEmpty ? ' is-disabled' : ''}`}>
+          <button
+            type="button"
+            className="cz-ctx__fold cz-spot cz-ctx__foldbar-btn"
+            onClick={onToggle}
+            aria-expanded={shown}
+            aria-controls={shown ? id : undefined}
+            disabled={isEmpty}
+          >
+            {labelContent}
+          </button>
+          <span className="cz-ctx__foldbar-act">{action}</span>
+          {!isEmpty && (
+            <span className="cz-ctx__foldbar-chev" aria-hidden="true" onClick={onToggle}>
+              <Chevron open={shown} size={12} />
             </span>
           )}
-        </span>
-        {chipText && (
-          <span className={`cz-ctx__fold-extra is-${chipTone}`} title={chipText}>
-            {chipTone === 'warn' && <span className="cz-ctx__fold-pip" aria-hidden="true" />}
-            {chipTone === 'due' && <span className="cz-ctx__fold-dot" aria-hidden="true" />}
-            <span className="cz-ctx__fold-text">{chipText}</span>
-          </span>
-        )}
-        <Chevron open={shown} size={12} />
-      </button>
+        </div>
+      ) : (
+        <button
+          ref={headerRef as RefObject<HTMLButtonElement>}
+          type="button"
+          className={`cz-ctx__fold cz-spot${stuck ? ' is-stuck' : ''}`}
+          onClick={onToggle}
+          aria-expanded={shown}
+          aria-controls={shown ? id : undefined}
+          disabled={isEmpty}
+        >
+          {labelContent}
+          <Chevron open={shown} size={12} />
+        </button>
+      )}
       <Reveal open={shown} id={id}>{children}</Reveal>
     </section>
   );

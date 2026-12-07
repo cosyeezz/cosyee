@@ -133,6 +133,7 @@ import { findSourceRepo, setProjectSectionWrapper, setSourceRepo } from './skill
 import { ASSET_DIRS, setUserAssetsRoot, syncUserAssets } from './evolve/userAssets.js';
 import { setWorkspaceSource } from './evolve/roots.js';
 import { EvolveService } from './evolve/service.js';
+import { createClaudeOneShot, type OneShotModelFn } from './evolve/triggerEval.js';
 import { NetworkService } from './tailnet/watch.js';
 import { TailnetApi } from './tailnet/api.js';
 import { TailnetNodes } from './tailnet/nodes.js';
@@ -250,7 +251,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   const pins = new Pins(store, {
     onExpire: () => notifySidebar(),
     hasStatus: (id) => dots.dot(id) !== null,
-    isPeer: (id) => !!store.getSessionPeer(id),
+    isPeer: (id) => !!store.getSessionPeer(id) || !!store.getSkillOptSession(id),
   });
   const stops = new StopStore(store);
   const replies = new Replies(store);
@@ -464,6 +465,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     forkSrcOf: (id) => store.state.forks[id]?.src ?? null,
     repliesOf: (id) => replies.get(id),
     peerOf: (id) => store.getSessionPeer(id),
+    hiddenOf: (id) => store.getSkillOptSession(id),
     peerMsgIdsOf: (id) => [...collabDb.listInTurnMsgIdsBySession(id), ...collabDb.listLocalTurnMsgIdsBySession(id)],
     delegateEntries: (id, toolUseId) => delegateRecord.read(id, toolUseId),
     delegateUsages: (id) => delegateRecord.listUsage(id),
@@ -525,6 +527,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   }
   let broadcastGlobal: (msg: ServerMsg) => void = () => {};
   let rerenderSkills: () => void = () => {};
+  let oneShotModel: OneShotModelFn = () => Promise.reject(new Error('一次性模型调用器尚未初始化'));
   const evolve = new EvolveService({
     dataHome: dataHome(),
     sourceMode: () => !!sourceRepo,
@@ -542,6 +545,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       syncUserSkillBlocks();
     },
     findCwd: (id) => sessions.findCwd(id),
+    oneShot: (sys, prompt, sig) => oneShotModel(sys, prompt, sig),
   });
   // 自装 skill 原件末尾的「上报」区块：纳入状态、开关切换与启动时同步；失败只记日志
   function syncUserSkillBlocks(): void {
@@ -756,6 +760,14 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   // 选中翻译引擎：按「全局设置 → 翻译」选的路线保持一个待命进程；固定空目录做 cwd，不带项目上下文
   const translateCwd = () => path.join(dataHome(), 'translate');
   const translateCandidates = (r: { group: DelegateAccountGroup; model: string | null }) => accountCandidates(r.group, { model: r.model });
+  const claudeOneShotDeps = {
+    claudePath: () => (opts.claudePath !== undefined ? opts.claudePath : findClaude()),
+    candidates: translateCandidates,
+    prepare: (id: string) => (accounts ? accounts.prepareSubagent(id) : id === DEFAULT_ID ? { id, dir: null, mainDir: null } : null),
+    finish: (id: string) => accounts?.syncSubagentBack(id),
+    cwd: translateCwd,
+  };
+  oneShotModel = createClaudeOneShot(claudeOneShotDeps);
   const acpTranslate = new AcpTranslatePools({
     bin: (b) => translateFlavor(b).resolveBin?.() ?? null,
     candidates: translateCandidates,
@@ -1054,8 +1066,9 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       store.rememberModelChoice(config, account);
       store.setLastDraftAccount(account);
     },
-    // 会话间消息新建的会话：目录自动加入工作空间并刷新侧栏（不切换用户当前所在的工作空间）
-    onSessionCreated: (_id, cwd) => {
+    // 会话间消息新建的会话：目录自动加入工作空间并刷新侧栏（不切换用户当前所在的工作空间）；Skill 优化隐藏会话不加入工作空间
+    onSessionCreated: (id, cwd) => {
+      if (store.getSkillOptSession(id)) return;
       workspaces.add(cwd);
       notifySidebar();
     },

@@ -92,6 +92,10 @@ export interface SessionSummary {
   persistent?: number;
   /** 跨机协同：这个会话是别的机器上的 agent 委派过来的（来源机器与来源会话）；本机自己发起的会话不带 */
   peer?: PeerOrigin;
+  /** 自我优化 Skill 页的阶段会话：不进左侧会话列表与置顶，只在面板里内嵌展示 */
+  hidden?: boolean;
+  /** 阶段会话属于哪个 skill 的哪个阶段（hidden 时带） */
+  skillOpt?: { target: string; stage: 'struct' | 'cases' | 'effect' | 'improve' | 'trigger' };
 }
 
 /** 跨机协同的来源：哪台机器上的哪个会话发来的委派（title 每次请求刷新） */

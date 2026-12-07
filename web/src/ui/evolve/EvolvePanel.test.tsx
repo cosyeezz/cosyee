@@ -587,7 +587,7 @@ describe('EvolvePanel', () => {
 
   const metric = (actual: number, limit?: number) => ({ actual, ...(limit !== undefined ? { limit } : {}), over: limit !== undefined && actual > limit });
   const structure = (target: string, over = false) => ({
-    target, hasSpec: true, specType: 'specialist' as const,
+    target, hasSpec: true, specType: 'guide' as const,
     description: metric(120, 200), skillMd: metric(over ? 5200 : 1800, 4000),
     sections: [{ name: '## 用法', ...metric(600, 800) }, { name: '## 规则', ...metric(over ? 1500 : 300, 900) }],
     references: [{ file: 'references/a.md', ...metric(900) }],
@@ -603,14 +603,66 @@ describe('EvolvePanel', () => {
     knowledge: [{ target: 'skill:user:foo', dir: 'skill__user__foo', files: [{ name: 'points.json', user: true, differs: true }, { name: 'spec.json', user: false, differs: false }] }],
     sourceMode: true,
   };
+  const optViews: Record<string, unknown> = {
+    'skill:cosyee:hello': {
+      target: 'skill:cosyee:hello',
+      hash: 'h1',
+      pattern: 'conditional',
+      view: { struct: 'pass', cases: 'todo', effect: 'todo', improve: 'todo', trigger: 'todo' },
+      locks: { effect: '需先准备用例' },
+      stages: {
+        struct: {
+          status: 'pass',
+          summary: '官方清单 2 项',
+          checks: [
+            { id: 'c1', rule: '正文 ≤ 500 行', by: 'program', ok: true, value: '120 行' },
+            { id: 'c2', rule: 'description 第三人称', by: 'model', ok: true, value: '—' },
+          ],
+        },
+        cases: { status: 'todo' },
+        effect: { status: 'todo' },
+        improve: { status: 'todo' },
+        trigger: { status: 'todo' },
+      },
+      history: [],
+    },
+    'skill:user:foo': {
+      target: 'skill:user:foo',
+      hash: 'h2',
+      pattern: 'guide',
+      view: { struct: 'pass', cases: 'pass', effect: 'issue', improve: 'run', trigger: 'todo' },
+      locks: {},
+      stages: {
+        struct: { status: 'pass', checks: [] },
+        cases: { status: 'pass', cases: [{ id: 1, prompt: '测一下', expectations: ['通过'], source: 'report' }] },
+        effect: { status: 'issue', effect: { runsPerCase: 3, runs: [{ caseId: 1, withPass: 1, basePass: 1, total: 2 }] } },
+        improve: {
+          status: 'run',
+          improve: {
+            iteration: 1,
+            decision: 'pending',
+            files: [{ path: 'SKILL.md', before: 'old line', after: 'new line' }],
+          },
+        },
+        trigger: { status: 'todo' },
+      },
+      history: [{ at: Date.now() - 60_000, stage: 'effect', text: '通过率 50%' }],
+    },
+  };
   const skillsFetch = (extra?: (url: string, init?: RequestInit) => { ok: boolean; status: number; body: unknown } | undefined) => stubFetch((url, init) => {
     const x = extra?.(url, init);
     if (x) return x;
+    if (url.includes('/api/evolve/skill-opt')) {
+      const target = new URL(url, 'http://localhost').searchParams.get('target') ?? '';
+      return { ok: true, status: 200, body: optViews[target] ?? optViews['skill:cosyee:hello'] };
+    }
+    if (url.includes('/api/evolve/upstream')) {
+      return { ok: true, status: 200, body: { commit: 'abc1234', source: 'bundled', checkedAt: Date.now() } };
+    }
     if (url.includes('/api/evolve/skills')) {
       return { ok: true, status: 200, body: { skills: [
-        { target: 'skill:cosyee:hello', name: 'hello', kind: 'builtin', included: false, candidate: true, structure: structure('skill:cosyee:hello'), openIssues: 0 },
-        { target: 'skill:user:foo', name: 'foo', kind: 'user', included: true, candidate: true, structure: structure('skill:user:foo', true), openIssues: 2 },
-        { target: 'skill:user:gone', name: 'gone', kind: 'user', included: false, candidate: false, structure: null, openIssues: 0 },
+        { target: 'skill:cosyee:hello', name: 'hello', kind: 'builtin', included: false, candidate: true, structure: structure('skill:cosyee:hello'), openIssues: 0, tokens: 2100, stages: ['pass', 'todo', 'todo', 'todo', 'todo'], stageAt: [Date.now(), null, null, null, null], pattern: 'conditional' },
+        { target: 'skill:user:foo', name: 'foo', kind: 'user', included: true, candidate: true, structure: structure('skill:user:foo', true), openIssues: 2, tokens: 1200, stages: ['pass', 'pass', 'issue', 'run', 'todo'], stageAt: [Date.now(), Date.now(), Date.now(), null, null], pattern: 'guide' },
       ] } };
     }
     if (url.includes('/api/evolve/growth/overview')) return { ok: true, status: 200, body: overview };
@@ -619,59 +671,83 @@ describe('EvolvePanel', () => {
     return { ok: true, status: 200, body: { changes: [] } };
   });
 
-  it('「Skill」页：分组列表、体检数字、超限标红、上报点，「发起评估」带 structure 命令并关闭面板', async () => {
+  const ctxSkills = [
+    { name: 'cosyee:hello', source: 'builtin', mode: 'on' as const, tokens: 2100, onDisk: true, removable: false },
+    { name: 'skill-creator:skill-creator', source: 'plugin', mode: 'off' as const, tokens: 7900, onDisk: false, removable: false },
+    { name: 'foo', source: 'userSettings', mode: 'user-invocable-only' as const, tokens: 1200, onDisk: true, removable: true },
+  ];
+
+  it('「Skill」页：来源分组、批量模式与撤销、插件 skill 不显示阶段条', async () => {
     skillsFetch();
-    const p = props();
-    mount(<EvolvePanel summary={summary} {...p} />);
+    const onSkillModes = vi.fn();
+    mount(<EvolvePanel summary={summary} {...props()} initialTab="skills" contextSkills={ctxSkills} onSkillModes={onSkillModes} />);
     await flush();
-    act(() => { topTab('Skill').click(); });
-    await flush();
-    const aside = document.querySelector('.cz-evolve-skills__aside')!;
-    expect(aside.textContent).toContain('内置1');
-    expect(aside.textContent).toContain('自装2');
-    expect(aside.textContent).toContain('超 2');
-    // 默认选中第一行（内置 hello）：未纳入成长，上报点区显示提示
-    const main = document.querySelector('.cz-evolve-skills__main')!;
-    expect(main.textContent).toContain('hello');
-    expect(main.textContent).toContain('纳入成长后，skill 末尾会渲染上报段，并在这里统计命中与使用。');
-    expect(main.querySelectorAll('.cz-evolve-kpi')).toHaveLength(4);
 
-    // 选中 foo：超限项 2、上报点两行（其一无使用来源）
-    act(() => { [...aside.querySelectorAll<HTMLButtonElement>('.cz-evolve-obj')].find((b) => b.textContent!.startsWith('foo'))!.click(); });
-    await flush();
-    const kpis = [...main.querySelectorAll('.cz-evolve-kpi')];
-    expect(kpis[3]!.classList.contains('is-danger')).toBe(true);
-    expect(kpis[3]!.textContent).toContain('2');
-    expect(main.querySelectorAll('.cz-evolve-metric__n.is-over').length).toBeGreaterThan(0);
-    expect(main.querySelectorAll('.cz-evolve-point')).toHaveLength(2);
-    expect(main.textContent).toContain('30 天 命中 3 / 使用 6');
-    expect(main.textContent).toContain('50%');
-    expect(main.textContent).toContain('无使用记录来源');
+    // 分组顺序：内置 / skill-creator / 自装
+    const groups = [...document.querySelectorAll('.so-list__grp')].map((g) => g.getAttribute('data-skill-group'));
+    expect(groups).toEqual(['builtin', 'plugin:skill-creator', 'own']);
 
-    const evalBtn = [...document.querySelectorAll<HTMLButtonElement>('.cz-evolve__foot .ui-btn--primary')];
-    expect(evalBtn).toHaveLength(1);
-    act(() => { evalBtn[0]!.click(); });
-    expect(p.onStartInNewSession).toHaveBeenCalledWith('/cosyee:evolve structure:skill:user:foo');
-    expect(p.onClose).toHaveBeenCalled();
+    // 选择模式批量设置模式并撤销
+    const selectBtn = [...document.querySelectorAll<HTMLButtonElement>('.so-list__head .so-textbtn')].find((b) => b.textContent === '选择')!;
+    act(() => { selectBtn.click(); });
+    const fooRow = [...document.querySelectorAll<HTMLButtonElement>('.so-row')].find((b) => b.textContent!.includes('foo'))!;
+    act(() => { fooRow.click(); });
+    const offBtn = [...document.querySelectorAll<HTMLButtonElement>('.so-batch__btn')].find((b) => b.textContent?.includes('关'))!;
+    act(() => { offBtn.click(); });
+    expect(onSkillModes).toHaveBeenCalledWith({ foo: 'off' });
+
+    // 退出选择模式后点插件 skill：显示不支持优化，无阶段条
+    act(() => { selectBtn.click(); });
+    const pluginRow = [...document.querySelectorAll<HTMLButtonElement>('.so-row')].find((b) => b.textContent!.includes('skill-creator'))!;
+    act(() => { pluginRow.click(); });
+    await flush();
+    expect(document.querySelector('.so-rail')).toBeNull();
+    expect(document.querySelector('.so-main')!.textContent).toContain('插件 skill 不支持优化');
   });
 
-  it('「Skill」页：structure 为 null 时提示读不到文件；「查看问题」切到「问题 / 待处理」', async () => {
-    skillsFetch();
-    mount(<EvolvePanel summary={summary} {...props()} />);
+  it('「Skill」页：锁定页跳前置阶段、开始阶段调用 start、采用改动切回效果评估、initialTarget 选中', async () => {
+    const started: unknown[] = [];
+    const actions: unknown[] = [];
+    skillsFetch((url, init) => {
+      if (url.includes('/api/evolve/skill-opt/start')) {
+        const body = JSON.parse(String(init?.body ?? '{}'));
+        started.push(body);
+        return { ok: true, status: 200, body: { ok: true, sessionId: 's-new', view: optViews[body.target] } };
+      }
+      if (url.includes('/api/evolve/skill-opt/stage')) {
+        const body = JSON.parse(String(init?.body ?? '{}'));
+        actions.push(body);
+        return { ok: true, status: 200, body: { ok: true, view: optViews[body.target] } };
+      }
+      return undefined;
+    });
+
+    mount(<EvolvePanel summary={summary} {...props()} initialTab="skills" focusTarget="skill:cosyee:hello" contextSkills={ctxSkills} />);
     await flush();
-    act(() => { topTab('Skill').click(); });
+
+    // 切到锁定的「效果评估」阶段 → 看到锁定页，点「去准备用例」切到 cases
+    const steps = [...document.querySelectorAll<HTMLButtonElement>('.so-step')];
+    act(() => { steps[2]!.click(); });
+    expect(document.querySelector('.so-locked')!.textContent).toContain('完成「准备用例」后自动解锁');
+    const goCases = document.querySelector<HTMLButtonElement>('.so-locked .ui-btn--primary')!;
+    act(() => { goCases.click(); });
+    expect(document.querySelectorAll('.so-step')[1]!.getAttribute('aria-selected')).toBe('true');
+
+    // 点「开始准备用例」调用 POST /api/evolve/skill-opt/start
+    const startBtn = [...document.querySelectorAll<HTMLButtonElement>('.so-res__acts .ui-btn--primary')].find((b) => b.textContent?.includes('开始准备用例'))!;
+    await act(async () => { startBtn.click(); await Promise.resolve(); });
+    expect(started).toEqual([{ target: 'skill:cosyee:hello', stage: 'cases' }]);
+
+    // 选中 foo（improve 为 run 且 pending）：点「采用改动」调用 stage apply，提示并切回效果评估（index 2）
+    const fooRow = [...document.querySelectorAll<HTMLButtonElement>('.so-row')].find((b) => b.textContent!.includes('foo'))!;
+    act(() => { fooRow.click(); });
     await flush();
-    const aside = document.querySelector('.cz-evolve-skills__aside')!;
-    act(() => { [...aside.querySelectorAll<HTMLButtonElement>('.cz-evolve-obj')].find((b) => b.textContent!.startsWith('gone'))!.click(); });
+    const applyBtn = [...document.querySelectorAll<HTMLButtonElement>('.so-res__acts .ui-btn--primary')].find((b) => b.textContent === '采用改动')!;
+    await act(async () => { applyBtn.click(); await Promise.resolve(); });
     await flush();
-    expect(document.querySelector('.cz-evolve-skills__main .cz-evolve-state__title')!.textContent).toBe('读不到这个 skill 的文件');
-    act(() => { [...aside.querySelectorAll<HTMLButtonElement>('.cz-evolve-obj')].find((b) => b.textContent!.startsWith('foo'))!.click(); });
-    await flush();
-    const view = [...document.querySelectorAll<HTMLButtonElement>('.cz-evolve__foot .ui-btn--ghost')].find((b) => b.textContent === '查看问题 2')!;
-    act(() => { view.click(); });
-    await flush();
-    expect(topTab('问题').getAttribute('aria-selected')).toBe('true');
-    expect(statusChip('待处理').getAttribute('aria-checked')).toBe('true');
+    expect(actions).toEqual([{ target: 'skill:user:foo', stage: 'improve', action: 'apply' }]);
+    expect(document.querySelector('.cz-evolve__notice')!.textContent).toContain('已采用，回到效果评估复测');
+    expect(document.querySelectorAll('.so-step')[2]!.getAttribute('aria-selected')).toBe('true');
   });
 
   it('「Skill」页：切换纳入成长调用接口，失败时回滚并提示', async () => {
@@ -683,9 +759,7 @@ describe('EvolvePanel', () => {
       }
       return undefined;
     });
-    mount(<EvolvePanel summary={summary} {...props()} />);
-    await flush();
-    act(() => { topTab('Skill').click(); });
+    mount(<EvolvePanel summary={summary} {...props()} initialTab="skills" />);
     await flush();
     const sw = document.querySelector<HTMLButtonElement>('.cz-evolve-skill__switch .ui-switch')!;
     expect(sw.getAttribute('aria-checked')).toBe('false');

@@ -83,3 +83,84 @@ export function FileDiff({ file, before, after }: { file: string; before: string
     </div>
   );
 }
+
+/** 左右并排 diff 的单行：删除段与新增段逐行配对，配对行做词级高亮 */
+export type SideDiffRow = { l?: string; r?: string; kind: 'same' | 'mod' | 'del' | 'add' } | { gap: number };
+
+export function pairRows(ops: DiffOp[], ctx = 2): SideDiffRow[] {
+  const rows = collapseDiff(ops, ctx);
+  const out: SideDiffRow[] = [];
+  let i = 0;
+  while (i < rows.length) {
+    const r = rows[i]!;
+    if (r.t === 'gap') { out.push({ gap: r.n }); i++; continue; }
+    if (r.t === 'same') { out.push({ l: r.text, r: r.text, kind: 'same' }); i++; continue; }
+    const dels: string[] = [];
+    const adds: string[] = [];
+    while (i < rows.length && rows[i]!.t === 'del') dels.push((rows[i++] as DiffOp).text);
+    while (i < rows.length && rows[i]!.t === 'add') adds.push((rows[i++] as DiffOp).text);
+    for (let k = 0; k < Math.max(dels.length, adds.length); k++) {
+      const l = dels[k];
+      const rr = adds[k];
+      out.push({ l, r: rr, kind: l !== undefined && rr !== undefined ? 'mod' : l !== undefined ? 'del' : 'add' });
+    }
+  }
+  return out;
+}
+
+/** 合并被单个偶然重合字符隔开的相邻改动段，避免词级高亮碎裂及折行时相邻 <mark> 矩形框相交 */
+function coalesceSideSegs(segs: WordSeg[]): WordSeg[] {
+  const out: WordSeg[] = [];
+  for (let i = 0; i < segs.length; i++) {
+    const s = segs[i]!;
+    const prev = out[out.length - 1];
+    const next = segs[i + 1];
+    if (!s.changed && s.text.length <= 1 && prev?.changed && next?.changed) {
+      prev.text += s.text + next.text;
+      i++;
+      continue;
+    }
+    if (prev && prev.changed === s.changed) prev.text += s.text;
+    else out.push({ ...s });
+  }
+  return out;
+}
+
+function SideWords({ segs }: { segs: WordSeg[] }) {
+  const merged = coalesceSideSegs(segs);
+  return <>{merged.map((s, i) => (s.changed ? <mark key={i}>{s.text}</mark> : <Fragment key={i}>{s.text}</Fragment>))}</>;
+}
+
+/** 左右并排 diff：改前 / 改后分两列，修改行内标词级高亮 */
+export function SideDiff({ before, after }: { before: string; after: string }) {
+  const pairs = useMemo(() => pairRows(diffLines(before, after)), [before, after]);
+  let ln = 0;
+  let rn = 0;
+  return (
+    <div className="so-sdiff" role="table" aria-label="左右对比">
+      <div className="so-sdiff__hd" role="row"><span role="columnheader">改前</span><span role="columnheader">改后</span></div>
+      {pairs.map((p, i) => {
+        if ('gap' in p) {
+          ln += p.gap;
+          rn += p.gap;
+          return <div key={i} className="so-sdiff__gap" role="row"><span>⋯ 未改动 {p.gap} 行</span></div>;
+        }
+        const w = p.kind === 'mod' ? wordDiff(p.l!, p.r!) : null;
+        const lno = p.l !== undefined ? ++ln : null;
+        const rno = p.r !== undefined ? ++rn : null;
+        return (
+          <div key={i} className={`so-sdiff__row is-${p.kind}`} role="row">
+            <span className={`so-sdiff__cell is-l${p.l === undefined ? ' is-empty' : ''}`} role="cell">
+              <i className="so-sdiff__no">{lno ?? ''}</i>
+              <span className="so-sdiff__txt">{w ? <SideWords segs={w.a} /> : p.l}</span>
+            </span>
+            <span className={`so-sdiff__cell is-r${p.r === undefined ? ' is-empty' : ''}`} role="cell">
+              <i className="so-sdiff__no">{rno ?? ''}</i>
+              <span className="so-sdiff__txt">{w ? <SideWords segs={w.b} /> : p.r}</span>
+            </span>
+          </div>
+        );
+      })}
+    </div>
+  );
+}

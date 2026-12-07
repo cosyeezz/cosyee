@@ -19,7 +19,6 @@ import {
   type EvolveListResult,
   type EvolveOverLimit,
   type EvolveSkillStructure,
-  type EvolveSkillTokens,
   type EvolveTarget,
   type ReplayArm,
 } from '@cosyee/shared';
@@ -36,7 +35,7 @@ import {
 import { applySchemaOverride, type ToolDef } from '../delegate/schemaOverride.js';
 import { CONFIG_BOUNDS, FACTORY_CONFIG } from '../delegate/texts.js';
 import { isSafeId } from '../paths.js';
-import { budgetLimits, checkBudget, countChars, countRules, isSkillTokenFile, skillTokenUsage } from './budget.js';
+import { budgetLimits, checkBudget, countChars, countRules } from './budget.js';
 import type { IssueStore } from './issues.js';
 import { markCurated } from './memoryScan.js';
 import { factoryGrowthDir, parsePointDecl } from './points.js';
@@ -48,7 +47,6 @@ import {
   OWN_TOOL_NAMES,
   SKILL_DIR_BY_NAME,
   SKILL_NAME_BY_DIR,
-  SKILL_TOKEN_BUDGETS,
   evaluableTargetFiles,
   isBuiltinTarget,
   isEvaluableTarget,
@@ -447,31 +445,19 @@ export function readFileInfo(
   };
 }
 
-/** 用户副本里某个内置 skill 计 token 的文件（相对 skill 根目录 → 内容） */
-function skillTokenFiles(dir: string): Record<string, string> {
+/** 用户副本里某个内置 skill 的 markdown 文件（SKILL.md 与 references/*.md，相对 skill 根目录 → 内容） */
+function skillMdFiles(dir: string): Record<string, string> {
   const root = userAssetsRoot();
   const out: Record<string, string> = {};
   if (!root) return out;
   for (const f of userAssetFiles(dir)) {
     const rel = f.slice(dir.length + 1);
-    if (!isSkillTokenFile(rel)) continue;
+    if (rel !== 'SKILL.md' && !(rel.startsWith('references/') && rel.endsWith('.md'))) continue;
     try {
       out[rel] = normalizeLf(fs.readFileSync(path.join(root, ...f.split('/')), 'utf8'));
     } catch {
       /* 读不到就不计 */
     }
-  }
-  return out;
-}
-
-function listSkillTokens(dirs: Set<string>): EvolveSkillTokens[] {
-  const out: EvolveSkillTokens[] = [];
-  for (const dir of dirs) {
-    const skill = SKILL_NAME_BY_DIR[dir];
-    const budget = skill ? SKILL_TOKEN_BUDGETS[skill] : undefined;
-    if (!skill || !budget) continue;
-    const u = skillTokenUsage(skillTokenFiles(dir));
-    out.push({ skill, body: u.body, refMax: Math.max(0, ...Object.values(u.refs)), refTotal: u.refTotal, budget });
   }
   return out;
 }
@@ -493,17 +479,16 @@ export function skillFilesOf(target: string): Record<string, string> {
     return out;
   }
   const dir = target === EVOLVE_TARGET ? 'evolve' : SKILL_DIR_BY_NAME[target.slice('skill:cosyee:'.length)];
-  return dir ? skillTokenFiles(dir) : {};
+  return dir ? skillMdFiles(dir) : {};
 }
 
-/** 某 skill 对象的结构度量：有 spec.json 用其上限，否则用全局默认（出厂 ×1.15、规则 +3、现有 token 上限）；全部是软上限 */
+/** 某 skill 对象的结构度量：有 spec.json 用其上限，否则用全局默认（出厂 ×1.15、规则 +3）；全部是软上限 */
 export function skillStructureOf(target: string, files: Record<string, string>, growthDir: string | null): EvolveSkillStructure {
   const spec = readSpec(target, { factoryDir: factoryGrowthDir(), userDir: growthDir });
   const name = target.startsWith('skill:cosyee:') ? target.slice('skill:cosyee:'.length) : null;
   const dir = target === EVOLVE_TARGET ? 'evolve' : name ? SKILL_DIR_BY_NAME[name] : undefined;
   const factorySkillMd = dir ? (factoryText(`${dir}/SKILL.md`) ?? undefined) : undefined;
-  const tokenBudget = name ? SKILL_TOKEN_BUDGETS[name] : undefined;
-  return analyzeSkill({ target, files, spec, ...(factorySkillMd !== undefined ? { factorySkillMd } : {}), ...(tokenBudget ? { tokenBudget } : {}) });
+  return analyzeSkill({ target, files, spec, ...(factorySkillMd !== undefined ? { factorySkillMd } : {}) });
 }
 
 /** 把本次改动套到当前文件上，按 skill 汇总软上限超限项（不拒绝写入）；多个 skill 时 item 带对象前缀 */
@@ -583,13 +568,12 @@ export function listForCli(issues: IssueStore, target?: string, point?: string, 
     const info = readFileInfo(file, t, upstreamMap, { includeEvolve: true });
     if (info) files.push(info);
   }
-  const skillTokens = listSkillTokens(new Set(files.map((f) => dirOf(f.file))));
-  // skill 对象：各项实际值与上限（description / SKILL.md / 每节 / references / 硬性规则 / token），软上限，超限只标记
+  // skill 对象：各项实际值与上限（description / SKILL.md / 每节 / references / 硬性规则），软上限，超限只标记
   const skillStructures =
     target && (target.startsWith('skill:cosyee:') || target.startsWith('skill:user:'))
       ? [skillStructureOf(target, skillFilesOf(target), opts.growthDir ?? null)]
       : [];
-  const extra = { ...(skillTokens.length ? { skillTokens } : {}), ...(skillStructures.length ? { skillStructures } : {}) };
+  const extra = { ...(skillStructures.length ? { skillStructures } : {}) };
   return target ? { issues: openIssues, files, ...extra } : { issues: openIssues, files, workspaces: listWorkspaceSummaries(), ...extra };
 }
 

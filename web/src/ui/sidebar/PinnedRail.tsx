@@ -2,12 +2,12 @@
 // 高度夹在顶栏和输入框之间（由父级 .cz-app__main 的 --composer-h 决定），放不下时在里面滚动。
 // 动效：整列从左侧淡入滑出，各行错开 30ms 跟上；选中项用液态玻璃胶囊（与侧栏一致）；收回时短淡出后再卸载。
 // 鼠标悬停的那一块按标题长度展开、字号放大，可以盖到会话流上；其他块不变。
-import { useRef, useState, type CSSProperties } from 'react';
+import { useMemo, useRef, useState, type CSSProperties } from 'react';
 import type { SessionSummary, Workspace } from '@cosyee/shared';
 import { LiquidCapsule } from '../motion/LiquidCapsule';
 import { leavingProps, usePresence } from '../motion/usePresence';
 import { PLAN_STATUS_TEXT, PlanMark } from './PlanMark';
-import { displayTitle, workspaceName } from './sidebarUtil';
+import { displayTitle, excludeHidden, workspaceName } from './sidebarUtil';
 import { usePendingSelect } from './usePendingSelect';
 import './PinnedRail.css';
 
@@ -28,15 +28,16 @@ const STATUS: Record<NonNullable<SessionSummary['dot']>, string> = { attention: 
 
 export function PinnedRail({ open, pinned, workspaces, currentSessionId, onSelectSession }: PinnedRailProps) {
   const ref = useRef<HTMLElement>(null);
-  const show = open && pinned.length > 0;
+  const visiblePinned = useMemo(() => excludeHidden(pinned), [pinned]);
+  const show = open && visiblePinned.length > 0;
   const { mounted, leaving } = usePresence(show, ref, 140);
   // 退场途中置顶被清空时，保留最后一份列表淡出，而不是先变成空框
-  const [shown, setShown] = useState(pinned);
-  if (show && shown !== pinned) setShown(pinned);
+  const [shown, setShown] = useState(visiblePinned);
+  if (show && shown !== visiblePinned) setShown(visiblePinned);
   const { activeId, select } = usePendingSelect(currentSessionId, onSelectSession);
 
   if (!mounted) return null;
-  const list = show ? pinned : shown;
+  const list = show ? visiblePinned : shown;
   return (
     <nav
       ref={ref}

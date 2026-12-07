@@ -231,6 +231,12 @@ function usage(exitCode = 0) {
     '  trace <问题id> [--json]                       拉出问题定位点前后的原始记录片段（无定位点的旧记录只列证据里的会话与时间）',
     '  replay-result <changeId|hello:<wsKey>> <结果 JSON 文件或 JSON 文本> [--json]',
     '                                                把回放评测结论写进变更（hello:<wsKey> = 该知识库最近一次变更）',
+    '  stage-result <结果 JSON 文件或 JSON 文本> [--json]',
+    '                                                把 Skill 五阶段结论写回服务端',
+    '  trigger-eval --target <对象> --queries <file.json> [--description <文本或文件>] [--runs 3] [--threshold 0.5] [--json]',
+    '                                                运行 Skill 触发评估并输出逐条 query 命中率与总分',
+    '  skill-opt --target <对象> [--json]            查看 Skill 五阶段状态与程序结构检查项',
+    '  upstream [--json]                             查看上游 skill-creator 生效版本与目录绝对路径',
   ].join('\\n');
   const out = exitCode === 0 ? process.stdout : process.stderr;
   out.write(msg + '\\n');
@@ -248,7 +254,22 @@ for (const a of rawArgs) {
 const cmd = rest[0];
 if (!cmd) usage(2);
 if (cmd === '-h' || cmd === '--help' || rest.includes('-h') || rest.includes('--help')) usage(0);
-if (cmd !== 'list' && cmd !== 'apply' && cmd !== 'revert' && cmd !== 'merge' && cmd !== 'resolve' && cmd !== 'triage' && cmd !== 'report' && cmd !== 'replay-result' && cmd !== 'trace' && cmd !== 'propose') {
+if (
+  cmd !== 'list' &&
+  cmd !== 'apply' &&
+  cmd !== 'revert' &&
+  cmd !== 'merge' &&
+  cmd !== 'resolve' &&
+  cmd !== 'triage' &&
+  cmd !== 'report' &&
+  cmd !== 'replay-result' &&
+  cmd !== 'trace' &&
+  cmd !== 'propose' &&
+  cmd !== 'stage-result' &&
+  cmd !== 'trigger-eval' &&
+  cmd !== 'skill-opt' &&
+  cmd !== 'upstream'
+) {
   process.stderr.write(\`未知命令：\${cmd}\\n\`);
   usage(2);
 }
@@ -374,20 +395,12 @@ function printHumanList(data) {
     }
   }
 
-  if (Array.isArray(data?.skillTokens) && data.skillTokens.length) {
-    console.log('');
-    console.log('=== skill token（上限只能往下调） ===');
-    for (const t of data.skillTokens) {
-      console.log(\`cosyee:\${t.skill} 正文 \${t.body} / \${t.budget.body} | 单篇 reference 最大 \${t.refMax} / \${t.budget.refEach} | reference 合计 \${t.refTotal} / \${t.budget.refTotal}\`);
-    }
-  }
-
   if (Array.isArray(data?.skillStructures) && data.skillStructures.length) {
     const fmt = (m) => \`\${m.actual}\${m.limit !== undefined ? \` / \${m.limit}\` : ''}\${m.over ? ' [超限]' : ''}\`;
     for (const st of data.skillStructures) {
       console.log('');
       console.log(\`=== skill 结构 \${st.target}（软上限，超限只标记） ===\`);
-      const spec = st.hasSpec ? \`规范: \${st.specType}\${st.conditionalRatio !== undefined ? \`，按条件内容占比阈值 \${st.conditionalRatio}\` : ''}\` : '规范: 无 spec.json，用全局默认（出厂 ×1.15、规则 +3、token 上限）';
+      const spec = st.hasSpec ? \`规范: \${st.specType}\${st.conditionalRatio !== undefined ? \`，按条件内容占比阈值 \${st.conditionalRatio}\` : ''}\` : '规范: 无 spec.json，用全局默认（出厂 ×1.15、规则 +3）';
       console.log(spec);
       console.log(\`description 字数: \${fmt(st.description)}\`);
       console.log(\`SKILL.md 总字数: \${fmt(st.skillMd)}\`);
@@ -756,6 +769,149 @@ async function main() {
       return;
     }
     console.log(\`已记录回放结论到变更 \${data?.change?.id || ref}。\`);
+    return;
+  }
+
+  if (cmd === 'stage-result') {
+    const src = rest[1];
+    if (!src || rest.length > 2) {
+      process.stderr.write('用法: cosyee-evolve stage-result <结果 JSON 文件或 JSON 文本> [--json]\\n');
+      process.exit(2);
+    }
+    let payload;
+    try {
+      payload = JSON.parse(src.trim().startsWith('{') ? src : fs.readFileSync(src, 'utf8'));
+    } catch (e) {
+      process.stderr.write(\`读取或解析阶段结果失败：\${e instanceof Error ? e.message : String(e)}\\n\`);
+      process.exit(2);
+    }
+    const data = await callApi('POST', '/api/evolve/stage-result', payload);
+    if (jsonOut) {
+      console.log(JSON.stringify(data, null, 2));
+      return;
+    }
+    console.log(\`已写回阶段结果：\${payload?.target || ''} [\${payload?.stage || ''}] → \${payload?.status || ''}。\`);
+    return;
+  }
+
+  if (cmd === 'trigger-eval') {
+    let target = '';
+    let queriesFile = '';
+    let descArg;
+    let runs;
+    let threshold;
+    for (let i = 1; i < rest.length; i++) {
+      const a = rest[i];
+      if (a === '--target') target = rest[++i] || '';
+      else if (a.startsWith('--target=')) target = a.slice(9);
+      else if (a === '--queries') queriesFile = rest[++i] || '';
+      else if (a.startsWith('--queries=')) queriesFile = a.slice(10);
+      else if (a === '--description') descArg = rest[++i];
+      else if (a.startsWith('--description=')) descArg = a.slice(14);
+      else if (a === '--runs') runs = Number(rest[++i]);
+      else if (a.startsWith('--runs=')) runs = Number(a.slice(7));
+      else if (a === '--threshold') threshold = Number(rest[++i]);
+      else if (a.startsWith('--threshold=')) threshold = Number(a.slice(12));
+      else {
+        process.stderr.write(\`未知参数：\${a}\\n\`);
+        usage(2);
+      }
+    }
+    if (!target || !queriesFile) {
+      process.stderr.write('用法: cosyee-evolve trigger-eval --target <对象> --queries <file.json> [--description <文本或文件>] [--runs 3] [--threshold 0.5] [--json]\\n');
+      process.exit(2);
+    }
+    let queries;
+    try {
+      const raw = JSON.parse(fs.readFileSync(queriesFile, 'utf8'));
+      queries = Array.isArray(raw) ? raw : Array.isArray(raw?.queries) ? raw.queries : null;
+      if (!queries) throw new Error('JSON 需为数组或包含 queries 数组');
+    } catch (e) {
+      process.stderr.write(\`读取 queries 文件失败：\${e instanceof Error ? e.message : String(e)}\\n\`);
+      process.exit(2);
+    }
+    let description;
+    if (descArg !== undefined) {
+      try {
+        description = fs.existsSync(descArg) && fs.statSync(descArg).isFile() ? fs.readFileSync(descArg, 'utf8').trim() : descArg;
+      } catch {
+        description = descArg;
+      }
+    }
+    const body = {
+      target,
+      queries,
+      ...(description !== undefined ? { description } : {}),
+      ...(runs !== undefined ? { runsPerQuery: runs } : {}),
+      ...(threshold !== undefined ? { threshold } : {}),
+    };
+    const data = await callApi('POST', '/api/evolve/trigger-eval', body);
+    if (jsonOut) {
+      console.log(JSON.stringify(data, null, 2));
+      return;
+    }
+    console.log(\`=== 触发评估：\${target}（通过 \${data.passed} / \${data.total}）===\`);
+    for (const r of data.results || []) {
+      const mark = r.pass ? 'PASS' : 'FAIL';
+      const expect = r.shouldTrigger ? '应触发' : '不应触发';
+      console.log(\`[\${mark}] \${r.triggers}/\${r.runs} (\${Math.round(r.rate * 100)}%) | \${expect} | \${r.query}\`);
+    }
+    return;
+  }
+
+  if (cmd === 'skill-opt') {
+    let target = '';
+    for (let i = 1; i < rest.length; i++) {
+      const a = rest[i];
+      if (a === '--target') target = rest[++i] || '';
+      else if (a.startsWith('--target=')) target = a.slice(9);
+      else {
+        process.stderr.write(\`未知参数：\${a}\\n\`);
+        usage(2);
+      }
+    }
+    if (!target) {
+      process.stderr.write('用法: cosyee-evolve skill-opt --target <对象> [--json]\\n');
+      process.exit(2);
+    }
+    const data = await callApi('GET', \`/api/evolve/skill-opt?target=\${encodeURIComponent(target)}\`);
+    if (jsonOut) {
+      console.log(JSON.stringify(data, null, 2));
+      return;
+    }
+    console.log(\`=== Skill 优化状态：\${data.target}（hash=\${data.hash}\${data.pattern ? \`，模式=\${data.pattern}\` : ''}）===\`);
+    for (const key of ['struct', 'cases', 'effect', 'improve', 'trigger']) {
+      const rec = data.stages?.[key] || {};
+      const v = data.view?.[key] || rec.status || 'todo';
+      const lock = data.locks?.[key] ? \` [锁定: \${data.locks[key]}]\` : '';
+      console.log(\`  \${key}: \${v}\${lock}\${rec.summary ? \` — \${rec.summary}\` : ''}\`);
+    }
+    const checks = data.stages?.struct?.checks || [];
+    if (checks.length) {
+      console.log('程序与模型结构检查项：');
+      for (const c of checks) {
+        const mark = c.ok === true ? 'OK' : c.ok === 'warn' ? 'WARN' : 'FAIL';
+        console.log(\`  [\${mark}] (\${c.by}) \${c.rule}: \${c.value}\${c.file ? \` (\${c.file})\` : ''}\`);
+      }
+    }
+    return;
+  }
+
+  if (cmd === 'upstream') {
+    if (rest.length > 1) {
+      process.stderr.write('用法: cosyee-evolve upstream [--json]\\n');
+      process.exit(2);
+    }
+    const data = await callApi('GET', '/api/evolve/upstream');
+    if (jsonOut) {
+      console.log(JSON.stringify(data, null, 2));
+      return;
+    }
+    console.log(\`commit: \${data.commit || 'unknown'}\`);
+    console.log(\`source: \${data.source || 'bundled'}\`);
+    console.log(\`dir: \${data.dir || ''}\`);
+    if (data.latest) console.log(\`latest: \${data.latest}\`);
+    if (data.error) console.log(\`error: \${data.error}\`);
     return;
   }
 }

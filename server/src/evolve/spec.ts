@@ -5,7 +5,7 @@ import path from 'node:path';
 import type { EvolveSkillSpec } from '@cosyee/shared';
 import { encodeObjectDir } from './points.js';
 
-export const SPEC_TYPES = ['specialist', 'catalog'] as const;
+export const SPEC_TYPES = ['single', 'guide', 'domain', 'conditional'] as const;
 
 /** 数值字段（正整数），conditionalRatio 单独按 0–1 校验 */
 const INT_FIELDS = ['descriptionMax', 'skillMdMax', 'sectionMax', 'referenceMax', 'hardRuleMax'] as const;

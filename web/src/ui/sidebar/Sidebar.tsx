@@ -20,7 +20,7 @@ import { SearchRow } from './SearchRow';
 import { SessionCardProvider, useSessionCard } from './SessionCard';
 import { SessionRow } from './SessionRow';
 import type { RowAccountMenu } from './SessionRowMenu';
-import { collabGroup, displayTitle, excludePinned, filterByTitle, groupByWorkspace, nestAcross, samePath, type OriginNest, workspaceName } from './sidebarUtil';
+import { collabGroup, displayTitle, excludeHidden, excludePinned, filterByTitle, groupByWorkspace, nestAcross, samePath, type OriginNest, workspaceName } from './sidebarUtil';
 import { usePendingSelect } from './usePendingSelect';
 import { LiquidCapsule } from '../motion/LiquidCapsule';
 import './Sidebar.css';
@@ -101,11 +101,11 @@ export const Sidebar = memo(function Sidebar({
   // 点击会话时高亮先在侧栏里挪过去，主区随后再换对话
   const { activeId, select: selectSession } = usePendingSelect(currentSessionId, onSelectSession);
 
-  const pinnedShown = useMemo(() => filterByTitle(pinned, query), [pinned, query]);
+  const pinnedShown = useMemo(() => filterByTitle(excludeHidden(pinned), query), [pinned, query]);
   const searching = query.trim() !== '';
-  // 先去掉置顶、按标题过滤；本机会话按工作空间分组，跨机会话全部归入「跨机协作」一组排在最后；搜索时没有匹配的分组整组隐藏
+  // 先去掉隐藏会话与置顶、按标题过滤；本机会话按工作空间分组，跨机会话全部归入「跨机协作」一组排在最后；搜索时没有匹配的分组整组隐藏
   const groups = useMemo(() => {
-    const visible = filterByTitle(excludePinned(sessions, pinned), query);
+    const visible = filterByTitle(excludePinned(excludeHidden(sessions), pinned), query);
     const wsGroups = groupByWorkspace(visible.filter((s) => !s.peer), workspaces).filter(
       (g) => !searching || g.sessions.length > 0,
     );

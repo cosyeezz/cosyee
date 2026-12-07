@@ -19,7 +19,7 @@ import {
   type KeyboardEvent,
 } from 'react';
 import { createPortal } from 'react-dom';
-import type { EvolveChange, EvolveFileInfo, EvolveIssue, EvolveProposal, EvolveSummary, EvolveTarget, EvolveTargetSummary, IssueLayer, IssueStatus } from '@cosyee/shared';
+import type { ContextSkill, EvolveChange, EvolveFileInfo, EvolveIssue, EvolveProposal, EvolveSummary, EvolveTarget, EvolveTargetSummary, IssueLayer, IssueStatus, SkillMode } from '@cosyee/shared';
 import { api } from '../../core/api';
 import { Icon } from '../icons/Icon';
 import { LiquidCapsule } from '../motion/LiquidCapsule';
@@ -48,10 +48,20 @@ export interface EvolvePanelProps {
   summary: EvolveSummary | null;
   /** 服务端每推送一次加一：静默刷新当前页 */
   rev: number;
-  /** 打开后定位到这个对象（点轻提示进来时） */
-  focusTarget?: EvolveTarget | null;
-  /** 打开时落在哪个一级 tab（调试页用；缺省「问题」） */
+  /** 打开后定位到这个对象（点轻提示或右侧栏 Skill 芯片进来时） */
+  focusTarget?: string | null;
+  /** 打开时落在哪个一级 tab（缺省「问题」） */
   initialTab?: EvolveTab;
+  /** 面板已开时再次跳转的递增序号，用于切页签并选中新对象 */
+  focusNonce?: number;
+  /** 当前会话上下文里的 skills（Skill 页合并展示与模式控制用） */
+  contextSkills?: readonly ContextSkill[];
+  onSkillMode?: (name: string, mode: SkillMode) => void;
+  onSkillModes?: (modes: Record<string, SkillMode>) => void;
+  onSkillRemove?: (name: string) => void;
+  onSkillReveal?: (name: string) => void;
+  onSendToSession?: (sessionId: string, cwd: string, text: string) => void;
+  onInterruptSession?: (sessionId: string) => void;
   onClose: () => void;
   /** 跳转到会话；找不到该会话时返回 false（面板给出提示，不关闭） */
   onJumpSession: (sessionId: string) => boolean;
@@ -100,7 +110,11 @@ function charsTone(c: NonNullable<EvolveTargetSummary['chars']>) {
   return c.current > c.limit ? 'danger' : c.current > c.factory ? 'accent' : 'dim';
 }
 
-export function EvolvePanel({ summary: summaryProp, rev, focusTarget, initialTab, onClose, onJumpSession, onStartInNewSession }: EvolvePanelProps) {
+export function EvolvePanel({
+  summary: summaryProp, rev, focusTarget, initialTab, focusNonce = 0,
+  contextSkills, onSkillMode, onSkillModes, onSkillRemove, onSkillReveal, onSendToSession, onInterruptSession,
+  onClose, onJumpSession, onStartInNewSession,
+}: EvolvePanelProps) {
   const scrimRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
@@ -125,6 +139,13 @@ export function EvolvePanel({ summary: summaryProp, rev, focusTarget, initialTab
   const [runTab, setRunTab] = useState<RunTab>('metrics');
   const tab: SubTab = top === 'issues' ? issueStatus : top === 'run' ? runTab : top;
   const [sel, setSel] = useState<string | null>(focusTarget ?? null);
+  const lastFocusNonce = useRef(focusNonce);
+  useEffect(() => {
+    if (focusNonce === lastFocusNonce.current) return;
+    lastFocusNonce.current = focusNonce;
+    if (initialTab) setTop(initialTab);
+    if (focusTarget !== undefined) setSel(focusTarget ?? null);
+  }, [focusNonce, initialTab, focusTarget]);
   const [summary, setSummary] = useState<EvolveSummary | null>(summaryProp);
   useEffect(() => { if (summaryProp) setSummary(summaryProp); }, [summaryProp]);
 
@@ -479,11 +500,16 @@ export function EvolvePanel({ summary: summaryProp, rev, focusTarget, initialTab
           <SkillsTab
             kick={skillKick}
             rev={rev}
+            initialTarget={focusTarget}
+            focusNonce={focusNonce}
+            contextSkills={contextSkills}
             onNotice={flash}
-            onEvaluate={(text) => {
-              onStartInNewSession(text);
-              close();
-            }}
+            onSkillMode={onSkillMode}
+            onSkillModes={onSkillModes}
+            onSkillRemove={onSkillRemove}
+            onSkillReveal={onSkillReveal}
+            onSendToSession={onSendToSession}
+            onInterruptSession={onInterruptSession}
             onViewIssues={(target) => {
               setTop('issues');
               setIssueStatus('open');

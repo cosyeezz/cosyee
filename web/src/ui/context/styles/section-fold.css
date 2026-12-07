@@ -135,6 +135,64 @@
 .cz-ctx__chev { flex: none; display: inline-flex; color: var(--text-3); transition: transform 220ms var(--ease-out); }
 .cz-ctx__chev.is-open { transform: rotate(90deg); }
 
+/* 带右侧动作按钮的折叠标题栏（如 Skills 跳转到自我优化） */
+.cz-ctx__foldbar {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-height: var(--cz-ctx-foldh);
+  margin-inline: calc(-1 * var(--sp-2));
+  padding-right: var(--sp-2);
+  border-radius: 10px;
+  transition: background var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease);
+}
+.cz-ctx__foldbar:hover:not(.is-disabled) { background: var(--bg-hover); }
+.cz-ctx__section.is-open > .cz-ctx__foldbar {
+  position: sticky;
+  top: calc(-1 * var(--sp-4) - 1px);
+  background: color-mix(in srgb, var(--text) 5%, transparent);
+}
+.cz-ctx__section.is-open > .cz-ctx__foldbar:hover:not(.is-stuck) { background: color-mix(in srgb, var(--text) 8%, transparent); }
+.cz-ctx__section.is-open > .cz-ctx__foldbar.is-stuck {
+  margin-inline: calc(-1 * var(--sp-4));
+  padding-inline: var(--sp-4);
+  border-radius: 0;
+  background: var(--bg);
+  box-shadow: 0 1px 0 var(--border);
+}
+.cz-ctx__foldbar .cz-ctx__foldbar-btn { flex: 1; min-width: 0; margin-inline: 0; background: transparent; }
+.cz-ctx__foldbar .cz-ctx__foldbar-btn:hover:not(:disabled) { background: transparent; }
+.cz-ctx__foldbar-act {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  transition: opacity var(--dur-fast) var(--ease);
+}
+.cz-ctx__section:not(.is-open) .cz-ctx__foldbar-act { opacity: 0; }
+.cz-ctx__section:not(.is-open) .cz-ctx__foldbar:hover .cz-ctx__foldbar-act,
+.cz-ctx__section:not(.is-open) .cz-ctx__foldbar-act:focus-within { opacity: 1; }
+@media (hover: none) {
+  .cz-ctx__section:not(.is-open) .cz-ctx__foldbar-act { opacity: 1; }
+}
+.cz-ctx__foldbar-jump { width: 26px; height: 26px; color: var(--text-3); }
+.cz-ctx__foldbar-chev {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 26px;
+  color: var(--text-3);
+  cursor: pointer;
+}
+.cz-ctx__foldbar-chev > .cz-ctx__chev { opacity: 0; transition: opacity var(--dur-fast) var(--ease), transform 220ms var(--ease-out); }
+.cz-ctx__foldbar:is(:hover, :focus-within) .cz-ctx__foldbar-chev > .cz-ctx__chev,
+.cz-ctx__foldbar-chev > .cz-ctx__chev.is-open { opacity: 1; }
+@media (hover: none) { .cz-ctx__foldbar-chev > .cz-ctx__chev { opacity: .6; } }
+@media (pointer: coarse) { .cz-ctx__foldbar-jump { width: 32px; height: 32px; } }
+
 /* 展开 / 收起：用 transition + @starting-style，中途反向从当前高度接着走（Fold.tsx 延迟卸载） */
 .cz-ctx__reveal {
   display: grid;

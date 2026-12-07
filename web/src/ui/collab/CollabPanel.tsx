@@ -56,6 +56,7 @@ export interface CollabReceived {
 export function collabReceived(sessions: readonly SessionSummary[]): CollabReceived[] {
   const map = new Map<string, CollabReceived>();
   for (const s of sessions) {
+    if (s.hidden) continue;
     const p = s.peer;
     if (!p) continue;
     const key = `${p.machine}|${p.sessionId}`;

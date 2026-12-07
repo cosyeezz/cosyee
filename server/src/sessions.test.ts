@@ -548,4 +548,19 @@ describe('detail', () => {
     expect(full.lastReply).toBe(compact.lastReply);
     expect(full.lastReplyFull).toBe(longReply);
   });
+
+  it('hiddenOf 标记的阶段会话：从 list() 排除，get() 摘要带 hidden:true 与 skillOpt', async () => {
+    const withHidden = new Sessions(new DotState(new StateStore(path.join(tmp, 'st-hidden.json'))), {
+      isDeleted: () => false,
+      pinKind: () => null,
+      hiddenOf: (id) => (id === SID ? { target: 'skill:cosyee:browser', stage: 'struct' } : undefined),
+    });
+    const list = await withHidden.list(CWD);
+    expect(list.some((s) => s.id === SID)).toBe(false);
+
+    const got = await withHidden.get(SID, CWD);
+    expect(got).not.toBeNull();
+    expect(got?.hidden).toBe(true);
+    expect(got?.skillOpt).toEqual({ target: 'skill:cosyee:browser', stage: 'struct' });
+  });
 });

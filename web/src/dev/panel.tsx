@@ -401,12 +401,7 @@ export default function PanelDev() {
           compactDisabled={INITIAL.compactDisabled}
           onCompactWindow={(w) => setUsage((u) => (u ? { ...u, compactWindow: w } : u))}
           onIdleCompact={(c) => setUsage((u) => (u ? { ...u, idleCompact: { ...(u.idleCompact ?? { enabled: true, minTokens: 50_000 }), ...c } } : u))}
-          onSkillMode={(name, mode) =>
-            setUsage((u) => (u ? { ...u, skills: u.skills?.map((s) => (s.name === name ? { ...s, mode } : s)) } : u))
-          }
-          onSkillModes={(modes) =>
-            setUsage((u) => (u ? { ...u, skills: u.skills?.map((s) => (modes[s.name] ? { ...s, mode: modes[s.name] } : s)) } : u))
-          }
+          onJumpSkill={(name) => console.info('[dev] jump skill', name)}
           onToolToggle={(name, enabled) =>
             setUsage((u) => {
               if (!u) return u;
