@@ -32,6 +32,7 @@ import type {
   ToolCallRecord,
 } from '@cosyee/shared';
 import { killTree } from '../claude/bin.js';
+import { isInside } from '../files.js';
 import type { DelegateJobResultInfo, DelegateLongRunInfo } from '../delegate/jobs.js';
 import { classifyFailure } from '../delegate/failure.js';
 import { isErrorReply } from '../delegate/replyCheck.js';
@@ -608,7 +609,9 @@ export class EvolveService {
     const agentTarget = `agent:${info.agent}`;
     const builtinAgent = isBuiltinTarget(agentTarget);
     const evidence = (note: string): Evidence => ({ at: info.at, sessionId: info.sessionId, jobId: info.jobId, note: note.slice(0, 500) });
-    if (builtinAgent && info.readOnly && info.files.length) {
+    // 只读子代理允许写临时目录与账号配置（跑测试需要），只有改到项目目录内的文件才算越界
+    const scoped = info.cwd ? info.files.filter((f) => isInside(f, info.cwd)) : info.files;
+    if (builtinAgent && info.readOnly && scoped.length) {
       this.issues.report({
         target: agentTarget,
         point: 'sys.out_of_scope',
@@ -616,7 +619,7 @@ export class EvolveService {
         severe: true,
         title: '只读子代理改了文件',
         source: 'job',
-        evidence: evidence(`backend=${info.backend}；改动：${info.files.slice(0, 10).join(', ')}`),
+        evidence: evidence(`backend=${info.backend}；改动：${scoped.slice(0, 10).join(', ')}`),
       });
     }
     if (builtinAgent && info.state === 'done' && info.toolCalls === 0) {

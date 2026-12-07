@@ -182,6 +182,7 @@ describe('BrowserSession 子代理守护：不依赖面板', () => {
 
   const out = (data: unknown) => JSON.stringify({ success: true, data });
   let noSwitch = false;
+  let mainOnlyOwned = false;
   function make(onTabConflict?: (info: TabConflictInfo) => void) {
     const execFile: NonNullable<BrowserExecDeps['execFile']> = (_f, args, _o, cb) => {
       const a = [...args];
@@ -192,8 +193,11 @@ describe('BrowserSession 子代理守护：不依赖面板', () => {
       if (rest.join(' ').includes('get cdp-url')) return cb(null, out({ cdpUrl }));
       if (rest[0] === 'tab' && rest[1] === 'list') {
         // 主会话被接管：活动页是子代理 pin 的 CHILD；两个会话都能看到 CHILD
+        // mainOnlyOwned：主会话只剩 CHILD 一页（子代理页），用于「切不回去」的冲突场景
         const tabs = session === 'cosyee'
-          ? [{ type: 'page', targetId: MAIN, active: mainActive === MAIN }, { type: 'page', targetId: CHILD, active: mainActive === CHILD }]
+          ? mainOnlyOwned
+            ? [{ type: 'page', targetId: CHILD, active: true }]
+            : [{ type: 'page', targetId: MAIN, active: mainActive === MAIN }, { type: 'page', targetId: CHILD, active: mainActive === CHILD }]
           : [{ type: 'page', targetId: MAIN, active: false }, { type: 'page', targetId: CHILD, active: true }];
         return cb(null, out({ tabs }));
       }
@@ -244,26 +248,38 @@ describe('BrowserSession 子代理守护：不依赖面板', () => {
     expect(cmds.length).toBe(n);
   });
 
-  it('标签页冲突回调：主会话活动页被子会话占用时通知一次（边沿），恢复后再被占用才再通知', async () => {
+  it('标签页冲突回调：能自动切回时不上报；切不回去才通知一次（边沿），恢复后再发生才再通知', async () => {
     const got: TabConflictInfo[] = [];
     const m = make((info) => got.push(info));
     const s = await sess(m);
     fs.writeFileSync(path.join(dir, 'callers', 'cosyee-c-job1'), '');
     await s.refreshChildren();
     expect(got).toEqual([]);
-    noSwitch = true; // 切不回去：冲突持续，不应重复通知
+    // 还能自动切回：属于正常流程，不上报
+    mainActive = CHILD;
+    await s.refreshChildren();
+    expect(got).toEqual([]);
+    expect(mainActive).toBe(MAIN);
+    // 切不回去（主会话只剩子代理的页）：冲突持续只通知一次
+    noSwitch = true;
+    mainOnlyOwned = true;
     mainActive = CHILD;
     await s.refreshChildren();
     await s.refreshChildren();
     expect(got).toHaveLength(1);
     expect(got[0]).toMatchObject({ session: 'cosyee', owner: 'cosyee-c-job1', caller: 'job1', targetId: CHILD });
-    noSwitch = false;
+    mainOnlyOwned = false;
     mainActive = MAIN; // 恢复
+    noSwitch = false;
     await s.refreshChildren();
     expect(got).toHaveLength(1);
-    mainActive = CHILD; // 再次被占用
+    mainActive = CHILD; // 再次被占用（仍能切回，不通知）
+    await s.refreshChildren();
+    expect(got).toHaveLength(1);
+    mainOnlyOwned = true;
     await s.refreshChildren();
     expect(got).toHaveLength(2);
+    mainOnlyOwned = false;
     noSwitch = false;
   });
 

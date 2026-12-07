@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import type { AddressInfo } from 'node:net';
@@ -9,6 +10,7 @@ import {
   DEFAULT_PROFILE,
   agentBrowserEnv,
   agentProfilePath,
+  cdpUrlFromDevTools,
   findForeignProfileKillTargets,
   isProfileInUseError,
   normalizeProfileName,
@@ -179,6 +181,27 @@ describe('BrowserSession 扩展方法', () => {
     });
     await expect(session.cdpUrl()).rejects.toThrow('无法获取浏览器 CDP 地址');
   });
+
+  it('cdpUrl：CLI 拿不到地址时回退到 profile 的 DevToolsActivePort', async () => {
+    const srv = http.createServer((_q, s) => { s.writeHead(200); s.end('{}'); });
+    await new Promise<void>((r) => srv.listen(0, '127.0.0.1', () => r()));
+    const port = (srv.address() as AddressInfo).port;
+    fs.mkdirSync(path.join(dir, 'profile'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'profile', 'DevToolsActivePort'), `${port}\n/devtools/browser/0b7946e4-acd8-4567-aa12-fa5c2b0d2782\n`);
+    try {
+      const session = make().session() as unknown as {
+        cdpUrl: () => Promise<string>;
+        run: (args: string[]) => Promise<Record<string, unknown>>;
+      };
+      vi.spyOn(session, 'run').mockImplementation(async (args: string[]) => {
+        if (args[0] === 'tab') return { tabs: [] };
+        throw new Error('agent-browser 卡住了');
+      });
+      await expect(session.cdpUrl()).resolves.toBe(`ws://127.0.0.1:${port}/devtools/browser/0b7946e4-acd8-4567-aa12-fa5c2b0d2782`);
+    } finally {
+      await new Promise<void>((r) => srv.close(() => r()));
+    }
+  });
 });
 
 describe('agentProfilePath', () => {
@@ -228,6 +251,24 @@ describe('agentBrowserEnv / 21 错误判定 / readDaemonPid / 外来进程筛选
     expect(readDaemonPid(f)).toBeNull();
     fs.writeFileSync(f, '-5');
     expect(readDaemonPid(f)).toBeNull();
+  });
+
+  it('cdpUrlFromDevTools：读 Chrome 写的端口与路径并确认该端口在响应；残留文件不认', async () => {
+    const f = path.join(dir, 'DevToolsActivePort');
+    expect(await cdpUrlFromDevTools(f)).toBeNull();
+    const srv = http.createServer((_q, s) => { s.writeHead(200); s.end('{}'); });
+    await new Promise<void>((r) => srv.listen(0, '127.0.0.1', () => r()));
+    const port = (srv.address() as AddressInfo).port;
+    fs.writeFileSync(f, `${port}\n/devtools/browser/0b7946e4-acd8-4567-aa12-fa5c2b0d2782\n`);
+    expect(await cdpUrlFromDevTools(f)).toBe(`ws://127.0.0.1:${port}/devtools/browser/0b7946e4-acd8-4567-aa12-fa5c2b0d2782`);
+    // 端口没人监听（上次运行留下的文件）：不认
+    await new Promise<void>((r) => srv.close(() => r()));
+    expect(await cdpUrlFromDevTools(f)).toBeNull();
+    // 缺第二行 / 端口非法
+    fs.writeFileSync(f, `${port}\n`);
+    expect(await cdpUrlFromDevTools(f)).toBeNull();
+    fs.writeFileSync(f, 'nope\n/devtools/browser/abc12345\n');
+    expect(await cdpUrlFromDevTools(f)).toBeNull();
   });
 
   it('findForeignProfileKillTargets 正确区分规范守护进程、登录窗口、分裂守护进程、孤儿 Chrome 与子进程', () => {

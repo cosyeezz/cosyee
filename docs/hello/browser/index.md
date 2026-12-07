@@ -1,1 +1,2 @@
 - 委派子代理的浏览器会话：每个委派独立 agent-browser 会话、附着同一个 Chrome、--pin-tab、面板「子代理」标签、结束清理（含 ACP / Codex 进程级 caller）→ children.md
+- 浏览器进程与调试地址：会话 `status().running` = 面板启动过（started）或 daemon pid 仍存活（服务重启后 Chrome 还在跑也算）；CLI `get cdp-url` 拿不到时（守护进程卡死）回退读 profile 目录的 `DevToolsActivePort`（先用 `/json/version` 确认端口在响应），面板推流、`cdpUrl()`、子代理包装脚本同此逻辑 → children.md

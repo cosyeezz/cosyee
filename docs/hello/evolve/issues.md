@@ -74,7 +74,7 @@ paths:
 - 只对内置子代理记 sys.out_of_scope / sys.job_error / sys.empty_job。`delegate_result` 末尾的 `helloMismatchNote` 提醒仍在 `delegate/jobs.ts`，与问题清单无关。
 - 系统信号一律显式传 `point: 'sys.<kind>'`，`IssueReport.point` 必填，不再按 kind 推；kind 由 `kindOfPoint` 派生用于显示。
 - 定位点（anchor）：有 monitor 调用的信号（slow / stuck / timeout / repeat_cmd / retry_loop）用 `anchorFromMonitorCall(call)`，带 `toolUseId`；委派类信号（orphan / long_context / long_job / redelegated / out_of_scope / job_error / empty_job）用 `delegateAnchor`：`{sessionId, taskId: conversationId, source:'delegate'}`，`taskId` 必须是任务自有 id（`dlg_…`，与注入的 `COSYEE_TASK_ID` 一致，不是 `jobId`——jobId 优先取 toolUseId），取不到就只留 sessionId。`conversationId` 由 `jobs.ts` 经 `DelegateJobResultInfo` / `DelegateLongRunInfo` / `OrphanProcess` / `noteDelegateStart` 透传。
-- `sys.tab_conflict`：`BrowserSession.refreshChildren`（`browser/manager.ts`）发现主会话活动页属于某子会话（随后自动切回）时，按 `targetId|owner` 边沿触发 `onTabConflict`（`BrowserManagerOptions`，server.ts 接到 `EvolveService.reportTabConflict`），记到 `skill:cosyee:browser`；浏览器层拿不到 Cosyee 会话 id，caller / owner / 标签页写在证据 note 里，无 anchor。
+- `sys.tab_conflict`：`BrowserSession.refreshChildren`（`browser/manager.ts`）发现主会话活动页属于某子会话、且没有可切回的非子代理页（切不回去）时，按 `targetId|owner` 边沿触发 `onTabConflict`（`BrowserManagerOptions`，server.ts 接到 `EvolveService.reportTabConflict`），记到 `skill:cosyee:browser`；能自动切回属于正常流程不上报。浏览器层拿不到 Cosyee 会话 id，caller / owner / 标签页写在证据 note 里，无 anchor。
 - `sys.memory_backlog`（`memoryScan.ts`）、`sys.invalid_override`（覆盖文件校验回调）、`sys.index_overflow`（hello check）、`sys.upstream_invalid`（上游 skill-creator 更新契约校验失败，归 `skill:cosyee:builtin-skill-creator`）同样显式传点；未纳入成长的 skill 系统信号照常记录。
 
 ## 优化收尾 triage

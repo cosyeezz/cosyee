@@ -62,6 +62,10 @@ function run(args: string[], env: Record<string, string> = {}) {
     encoding: 'utf8',
     env: {
       ...process.env,
+      // HOME / USERPROFILE 也要隔离：envelope 会回退到 os.homedir()/.cosyee/agent-api.json，
+      // 不隔离就会把测试里的合成 429 上报到真实服务端（rate.test 的 RATE_LIMITED）。
+      HOME: home,
+      USERPROFILE: home,
       COSYEE_HOME: home,
       COSYEE_AGENT_API_FILE: '',
       COSYEE_API_URL: '',
@@ -81,8 +85,13 @@ function runAsync(args: string[], env: Record<string, string> = {}): Promise<{ s
     const p = spawn(SH!, [wrapper, ...args], {
       env: {
         ...process.env,
+        // 同 run()：隔离 HOME / USERPROFILE 与 API 地址，避免上报打到真实服务端
+        HOME: home,
+        USERPROFILE: home,
         COSYEE_HOME: home,
         COSYEE_AGENT_API_FILE: '',
+        COSYEE_API_URL: '',
+        COSYEE_AGENT_TOKEN: '',
         COSYEE_BROWSER_CALLER: '',
         COSYEE_BROWSER_INPUT: 'fast',
         COSYEE_SESSION_ID: 'sess1',

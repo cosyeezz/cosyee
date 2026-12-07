@@ -3313,8 +3313,25 @@ export class Manager {
 
   /** 启动参数里的 --settings 附加项：已停用的工具与关闭的智能体（permissions.deny）。启动时下发，模型根本看不到它们 */
   private toolFlagSettings(sessionId: string): Record<string, unknown> {
-    const list = this.denyList(this.profileOf(sessionId));
+    const list = this.denyForSession(sessionId);
     return list.length ? { permissions: { deny: list } } : {};
+  }
+
+  /**
+   * 该会话实际下发的 permissions.deny：用户停用的工具，加上 CodeBuddy 网关主会话的 WebSearch。
+   * CodeBuddy 网关不支持服务端 WebSearch（请求里会原样回一段伪装的 web_search 文本，没有任何结果），
+   * 停用它让模型改用 WebFetch，而不是「看起来搜过其实没搜」。
+   */
+  private denyForSession(sessionId: string, profile?: ToolProfile): string[] {
+    const list = this.denyList(profile ?? this.profileOf(sessionId));
+    if (!list.includes('WebSearch') && this.isCodeBuddySession(sessionId)) list.push('WebSearch');
+    return list;
+  }
+
+  /** 会话绑定的账号是否走 CodeBuddy 网关 */
+  private isCodeBuddySession(sessionId: string): boolean {
+    const dir = this.accounts?.resolve(sessionId)?.dir ?? null;
+    return !!dir && !!readApiConfig(dir)?.codebuddy;
   }
 
   /**
@@ -3356,7 +3373,7 @@ export class Manager {
     const modes = this.skills ? this.skillModes(r.sessionId, r.cwd) : null;
     const newSkills = this.skills ? this.newSkillNames(r.sessionId, r.cwd, this.skills.get(), disk ?? []) : null;
     const bundledHidden = [...UNUSABLE_BUNDLED_SKILLS].filter((u) => !(disk ?? []).some((d) => d.name === u));
-    const runningMode = hasSubagents ? r.runningSubagent(this.denyList(sessionProfile)) : null;
+    const runningMode = hasSubagents ? r.runningSubagent(this.denyForSession(r.sessionId, sessionProfile)) : null;
     const usage = toContextUsage(raw, Date.now(), {
       initSkills: this.initSkills.get(r.sessionId) ?? this.initSkillsByCwd.get(r.cwd) ?? null,
       overrides: eff && typeof eff === 'object' ? (eff as Record<string, unknown>) : null,
@@ -3886,8 +3903,7 @@ export class Manager {
               })();
 
       if (targets.length > 0) {
-        const deny = this.denyList(current);
-        await Promise.all(targets.map((r) => r.liveApply(deny, newId)));
+        await Promise.all(targets.map((r) => r.liveApply(this.denyForSession(r.sessionId, current), newId)));
       }
 
       // 刷新有订阅者的会话上下文（有存活进程重采，无进程直接改缓存）

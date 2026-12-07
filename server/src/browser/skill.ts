@@ -486,6 +486,16 @@ if [ -n "$CALLER" ]; then
     HOME="$AB_HOME" USERPROFILE="$AB_HOME" "$BIN" --json --namespace cosyee --session "$SESSION" --profile "$DIR" --idle-timeout 1h --args "$MAIN_ARGS" tab list >/dev/null 2>&1
     CDP=$(_cdp_url)
   fi
+  if [ -z "$CDP" ]; then
+    # 守护进程卡住时 CLI 拿不到 cdp-url，但 Chrome 还活着会写这个文件：首行端口，第二行 /devtools/browser/<uuid>
+    if [ -f "$DIR/DevToolsActivePort" ]; then
+      _DPORT=$(sed -n '1p' "$DIR/DevToolsActivePort" | tr -d ' \\r')
+      _DPATH=$(sed -n '2p' "$DIR/DevToolsActivePort" | tr -d ' \\r')
+      case "$_DPORT:$_DPATH" in
+        [1-9]*:/devtools/browser/*) CDP="ws://127.0.0.1:\$_DPORT\$_DPATH" ;;
+      esac
+    fi
+  fi
   case "$CDP" in
     ws://127.0.0.1:*|ws://localhost:*) ;;
     *) echo "拿不到内置浏览器的调试地址，无法为这个委派开独立的浏览器会话。请让用户在浏览器面板里确认内置浏览器可用后重试。" >&2; exit 5 ;;

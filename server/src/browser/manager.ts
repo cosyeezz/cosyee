@@ -323,6 +323,32 @@ export function cdpHttpBase(cdpUrl: string): string {
   return `http://${u.host}`;
 }
 
+/**
+ * Chrome 写在 profile 目录里的 DevToolsActivePort：首行端口，第二行 /devtools/browser/<uuid>。
+ * agent-browser 守护进程卡死时 CLI 拿不到 cdp-url，但 Chrome 本身还活着，用它拼出调试地址。
+ */
+export async function cdpUrlFromDevTools(file: string, timeoutMs = 1500): Promise<string | null> {
+  let port = 0;
+  let suffix = '';
+  try {
+    const lines = fs.readFileSync(file, 'utf8').split(/\r?\n/);
+    port = Number(lines[0]?.trim());
+    suffix = lines[1]?.trim() ?? '';
+  } catch {
+    return null;
+  }
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+  if (!/^\/devtools\/browser\/[A-Za-z0-9-]{8,}$/.test(suffix)) return null;
+  // 端口可能是上次运行留下的：确认是这个 Chrome 在响应，否则交给下一轮
+  try {
+    const r = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(timeoutMs) });
+    if (!r.ok) return null;
+  } catch {
+    return null;
+  }
+  return `ws://127.0.0.1:${port}${suffix}`;
+}
+
 /** Chrome /json/list 里的页面（标题是 Chrome 自己的，加载完就是真标题） */
 export function cdpPages(list: unknown): LiveTab[] {
   if (!Array.isArray(list)) return [];
@@ -560,7 +586,8 @@ export class BrowserSession {
   }
 
   status(): { running: boolean; window: boolean; url: string | null; title: string | null; viewers: number } {
-    return { running: this.started, window: this.win !== null, url: this.last.url, title: this.last.title, viewers: this.clients.size };
+    // started 只在面板启动过的进程里为 true；服务重启后 daemon / Chrome 还在跑，按「进程在」算运行中
+    return { running: this.started || this.mainAlive(), window: this.win !== null, url: this.last.url, title: this.last.title, viewers: this.clients.size };
   }
 
   /**
@@ -662,11 +689,16 @@ export class BrowserSession {
     return typeof cdpUrl === 'string' && LOCAL_CDP.test(cdpUrl) ? cdpUrl : null;
   }
 
+  /** 读不到 CLI 的 cdp 地址时，直接从 Chrome 写的 DevToolsActivePort 拼：首行端口，第二行 /devtools/browser/<uuid> */
+  private devToolsCdpUrl(): Promise<string | null> {
+    return cdpUrlFromDevTools(path.join(this.opts.profileDir, 'DevToolsActivePort'));
+  }
+
   /** 浏览器级 CDP WebSocket 地址（仅允许本机）；浏览器未运行时会先启动 */
   cdpUrl(): Promise<string> {
     return this.serial(async () => {
       if (!this.started) await this.run(['tab', 'list'], OPEN_TIMEOUT_MS);
-      const url = await this.fetchCdpUrl();
+      const url = (await this.fetchCdpUrl().catch(() => null)) ?? (await this.devToolsCdpUrl());
       if (!url) throw new HttpError(502, '无法获取浏览器 CDP 地址');
       return url;
     });
@@ -1156,7 +1188,7 @@ export class BrowserSession {
         return;
       }
       if (this.win || !this.mainAlive()) return;
-      const cdpUrl = await this.serial(() => this.fetchCdpUrl());
+      const cdpUrl = (await this.serial(() => this.fetchCdpUrl().catch(() => null))) ?? (await this.devToolsCdpUrl());
       if (!cdpUrl) return;
       this.ensureWatch(cdpUrl);
       this.cdpHttp = cdpHttpBase(cdpUrl);
@@ -1175,28 +1207,39 @@ export class BrowserSession {
       // 子代理页面里 target=_blank 弹出的新标签页会被主会话接管成它的活动页（面板画面被切走）：切回原来的
       const active = main.find((t) => t.active)?.targetId;
       const owner = active ? owned.get(active) : undefined;
+      const back =
+        active && owned.has(active)
+          ? this.lastMain && main.some((t) => t.targetId === this.lastMain && !owned.has(t.targetId))
+            ? this.lastMain
+            : main.find((t) => !owned.has(t.targetId))?.targetId
+          : undefined;
       if (active && owner) {
-        const key = `${active}|${owner}`;
-        if (key !== this.lastConflict) {
-          this.lastConflict = key;
-          const tab = main.find((t) => t.targetId === active);
-          try {
-            this.opts.onTabConflict?.({
-              session: this.opts.session,
-              owner,
-              caller: this.callerOf(owner),
-              targetId: active,
-              ...(tab?.url ? { url: tab.url } : {}),
-              ...(tab?.title ? { title: tab.title } : {}),
-              at: Date.now(),
-            });
-          } catch { /* 上报异常不影响接管切回 */ }
+        if (back) {
+          this.lastConflict = '';
+          await this.serial(() => this.run(['tab', back])).catch(() => { /* 切不回去：下一轮再试 */ });
+        } else {
+          // 没有可切回的页面（整窗只剩子代理的页）才上报；能自动切回属于正常流程，不打扰用户
+          const key = `${active}|${owner}`;
+          if (key !== this.lastConflict) {
+            this.lastConflict = key;
+            const tab = main.find((t) => t.targetId === active);
+            try {
+              this.opts.onTabConflict?.({
+                session: this.opts.session,
+                owner,
+                caller: this.callerOf(owner),
+                targetId: active,
+                ...(tab?.url ? { url: tab.url } : {}),
+                ...(tab?.title ? { title: tab.title } : {}),
+                at: Date.now(),
+              });
+            } catch { /* 上报异常不影响接管切回 */ }
+          }
         }
-      } else this.lastConflict = '';
-      if (active && owned.has(active)) {
-        const back = this.lastMain && main.some((t) => t.targetId === this.lastMain && !owned.has(t.targetId)) ? this.lastMain : main.find((t) => !owned.has(t.targetId))?.targetId;
-        if (back) await this.serial(() => this.run(['tab', back])).catch(() => { /* 切不回去：下一轮再试 */ });
-      } else if (active) this.lastMain = active;
+      } else {
+        this.lastConflict = '';
+        if (active) this.lastMain = active;
+      }
       this.applyChildren(shown, main.filter((t) => !owned.has(t.targetId)), owned);
     } catch { /* 浏览器忙或已退出：保持上一轮的结果 */ } finally {
       this.childBusy = false;
@@ -1231,7 +1274,7 @@ export class BrowserSession {
       if (this.childAlive(session)) {
         let cdpUrl: string | null = null;
         try {
-          cdpUrl = await this.serial(() => this.fetchCdpUrl()); // get cdp-url 不会启动浏览器
+          cdpUrl = (await this.serial(() => this.fetchCdpUrl().catch(() => null))) ?? (await this.devToolsCdpUrl()); // get cdp-url 不会启动浏览器
         } catch { /* 主会话浏览器已退出 */ }
         if (cdpUrl) {
           try {
@@ -1306,7 +1349,14 @@ export class BrowserSession {
       try {
         const u = (await this.serial(() => this.run(['get', 'cdp-url']))).cdpUrl;
         if (typeof u === 'string' && LOCAL_CDP.test(u)) this.cdpHttp = cdpHttpBase(u);
-      } catch { /* 下次再说 */ }
+        else {
+          const fallback = await this.devToolsCdpUrl();
+          if (fallback) this.cdpHttp = cdpHttpBase(fallback);
+        }
+      } catch {
+        const fallback = await this.devToolsCdpUrl();
+        if (fallback) this.cdpHttp = cdpHttpBase(fallback);
+      }
       if (!this.cdpHttp) return false;
     }
     let pages: LiveTab[];

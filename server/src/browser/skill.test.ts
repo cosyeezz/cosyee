@@ -188,14 +188,22 @@ describe('cosyee:browser 插件', () => {
   });
 
   it('委派子代理：主会话浏览器没启动时先按面板的启动参数拉起；拿不到 cdp 地址就报错，不回退到共享会话', () => {
-    const { shRun, calls } = genSh(fakeBin());
+    const { shRun, calls, dataDir } = genSh(fakeBin());
     const r = shRun({ COSYEE_BROWSER_CALLER: 'x'.repeat(40) + '!/..', FAKE_NO_CDP: '1' }, 'open', 'https://example.com');
+    // 默认身份没有 DevToolsActivePort：报错
     expect(r.status).toBe(5);
     expect(r.stderr).toContain('拿不到内置浏览器的调试地址');
     const all = calls().map((c) => c.join(' '));
     expect(all.some((l) => /--session cosyee --profile .* tab list$/.test(l))).toBe(true); // 拉起主会话
     expect(all.some((l) => l.includes('--pin-tab'))).toBe(false);
     expect(all.every((l) => !/ open /.test(l))).toBe(true);
+    // 守护进程卡住但 Chrome 活着：从 profile 的 DevToolsActivePort 拼出调试地址，照常开独立的子会话
+    fs.mkdirSync(path.join(dataDir, 'profile'), { recursive: true });
+    fs.writeFileSync(path.join(dataDir, 'profile', 'DevToolsActivePort'), '62086\n/devtools/browser/0b7946e4-acd8-4567-aa12-fa5c2b0d2782\n');
+    const ok = shRun({ COSYEE_BROWSER_CALLER: 'job1', FAKE_NO_CDP: '1' }, 'get', 'title');
+    expect(ok.status).toBe(0);
+    const attach = calls().map((c) => c.join(' ')).filter((l) => l.includes('--pin-tab'));
+    expect(attach.some((l) => l.includes('--cdp ws://127.0.0.1:62086/devtools/browser/0b7946e4-acd8-4567-aa12-fa5c2b0d2782'))).toBe(true);
   });
 
   it('委派子代理：profiles / skills / close 等命令不碰浏览器，也不开子会话；调用方 id 被净化截断', () => {

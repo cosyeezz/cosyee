@@ -144,6 +144,7 @@ const VERIFY_PROMPT = [
   '- If the task names commands, run exactly those. If it only gives a goal, start with the narrowest scope (a single test file before the whole suite).',
   '- Re-run a failure at most once, only to tell a flaky failure from a real one.',
   '- Give long-running commands a reasonable timeout.',
+  '- Put any temporary scripts or fixtures in the system temp directory, outside the project tree.',
   '',
   'Report:',
   '- For each command: the full command, pass or fail, and the exit code.',

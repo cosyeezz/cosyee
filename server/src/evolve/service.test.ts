@@ -1009,6 +1009,31 @@ describe('EvolveService 子代理质量信号（reportJobResult）', () => {
     expect(list.find((i) => i.kind === 'job_error')!.title).toContain('任务出错');
   });
 
+  it('只读子代理只改项目目录外的文件（临时目录、账号配置）不算越界；项目内的照记', () => {
+    const cwd = path.join(tmp, 'proj');
+    // 临时脚本与账号配置：verify 跑测试时允许
+    service.reportJobResult({
+      ...base,
+      agent: 'verify',
+      readOnly: true,
+      cwd,
+      files: [path.join(os.tmpdir(), 'dsh-compact-test', 'mock-llm.mjs'), path.join(tmp, '.cosyee', 'agy-accounts', 'config', 'hooks.json')],
+    });
+    expect(service.issues.list()).toEqual([]);
+    // 项目目录内：照常上报，证据里只列项目内的文件
+    service.reportJobResult({
+      ...base,
+      agent: 'verify',
+      readOnly: true,
+      cwd,
+      files: [path.join(os.tmpdir(), 'x.mjs'), path.join(cwd, 'src', 'a.ts')],
+    });
+    const list = service.issues.list().filter((i) => i.point === 'sys.out_of_scope');
+    expect(list).toHaveLength(1);
+    expect(list[0]!.evidence[0]!.note).toContain(path.join(cwd, 'src', 'a.ts'));
+    expect(list[0]!.evidence[0]!.note).not.toContain('x.mjs');
+  });
+
   it('结果里的「## 问题反馈」「## 知识库不符」不再产生问题', () => {
     const response = ['结论', '## 问题反馈', '- [skill:cosyee:browser] 说明里的 open 参数不存在', '- 指令要求的文件不存在', '## 知识库不符', '- a.md 写的入口已改名'].join('\n');
     service.reportJobResult({ ...base, agent: 'research', response });
