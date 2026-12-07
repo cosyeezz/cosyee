@@ -20,7 +20,7 @@ import { SearchRow } from './SearchRow';
 import { SessionCardProvider, useSessionCard } from './SessionCard';
 import { SessionRow } from './SessionRow';
 import type { RowAccountMenu } from './SessionRowMenu';
-import { collabGroup, displayTitle, excludePinned, filterByTitle, groupByWorkspace, nestOrigins, samePath, workspaceName } from './sidebarUtil';
+import { collabGroup, displayTitle, excludePinned, filterByTitle, groupByWorkspace, nestAcross, samePath, type OriginNest, workspaceName } from './sidebarUtil';
 import { usePendingSelect } from './usePendingSelect';
 import { LiquidCapsule } from '../motion/LiquidCapsule';
 import './Sidebar.css';
@@ -113,11 +113,21 @@ export const Sidebar = memo(function Sidebar({
     return collab ? [...wsGroups, collab] : wsGroups;
   }, [sessions, pinned, query, workspaces, searching, collabDir]);
   const listEmpty = groups.every((g) => g.sessions.length === 0);
-  // 接续会话折叠：原会话收到接续它的会话下面（搜索时平铺，免得匹配的原会话被藏起来）。g.sessions 保持完整，整组删除不漏
-  const nests = useMemo(
-    () => new Map(groups.map((g) => [g.path, searching ? g.sessions.map((session) => ({ session, origins: [] })) : nestOrigins(g.sessions)])),
-    [groups, searching],
-  );
+  // 接续会话折叠：原会话和接续它的会话绑在一起，不管各自在置顶区还是哪个组，都收到接续会话那一行下面
+  // （搜索时平铺，免得匹配的原会话被藏起来）。g.sessions 保持完整，空组判断不受影响
+  const { pinnedRows, nests, underPinned } = useMemo(() => {
+    const flat = (list: SessionSummary[]): OriginNest[] => list.map((session) => ({ session, origins: [] }));
+    if (searching) {
+      return { pinnedRows: flat(pinnedShown), nests: new Map(groups.map((g) => [g.path, flat(g.sessions)])), underPinned: new Set<string>() };
+    }
+    const [pinnedNest, ...groupNests] = nestAcross([pinnedShown, ...groups.map((g) => g.sessions)]);
+    return {
+      pinnedRows: pinnedNest,
+      nests: new Map(groups.map((g, i) => [g.path, groupNests[i]])),
+      // 收在置顶会话下面的原会话随置顶会话走：组头「删除全部」不删它们
+      underPinned: new Set(pinnedNest.flatMap((n) => n.origins.map((o) => o.id))),
+    };
+  }, [pinnedShown, groups, searching]);
   /** 展开了原会话的接续会话 id */
   const [originsOpen, setOriginsOpen] = useState<string[]>([]);
   const toggleOrigins = useCallback(
@@ -127,14 +137,14 @@ export const Sidebar = memo(function Sidebar({
   // 选中的会话收在某个接续会话下面时自动展开那一行，不让选中行藏起来
   useEffect(() => {
     if (!activeId) return;
-    for (const list of nests.values()) {
+    for (const list of [pinnedRows, ...nests.values()]) {
       const hit = list.find((n) => n.origins.some((o) => o.id === activeId));
       if (hit) {
         setOriginsOpen((ids) => (ids.includes(hit.session.id) ? ids : [...ids, hit.session.id]));
         return;
       }
     }
-  }, [activeId, nests]);
+  }, [activeId, pinnedRows, nests]);
   const toggleGroup = useCallback(
     (path: string) =>
       setFolded((f) => (f.some((p) => samePath(p, path)) ? f.filter((p) => !samePath(p, path)) : [...f, path])),
@@ -142,6 +152,37 @@ export const Sidebar = memo(function Sidebar({
   );
 
   const rowProps = { now, onSelect: selectSession, onTogglePin, onDelete: onDeleteSession, account: rowAccount, onLocate: onLocateSession };
+  /** 一行会话 + 展开时收在它下面的原会话链；置顶区传 workspaceLabel */
+  const renderNest = ({ session: x, origins }: OriginNest, workspaceLabel?: string) => {
+    const showOrigins = origins.length > 0 && originsOpen.includes(x.id);
+    return (
+      <Fragment key={x.id}>
+        <SessionRow
+          session={x}
+          active={x.id === activeId}
+          workspaceLabel={workspaceLabel}
+          originCount={origins.length}
+          originsOpen={showOrigins}
+          onToggleOrigins={toggleOrigins}
+          {...rowProps}
+        />
+        {showOrigins && (
+          <div className="cz-sidebar__origins" role="list" aria-label={`${displayTitle(x.title)} 的原会话`}>
+            {origins.map((o) => (
+              <SessionRow
+                key={o.id}
+                session={o}
+                active={o.id === activeId}
+                workspaceLabel={workspaceLabel === undefined ? undefined : workspaceName(o.cwd, workspaces)}
+                nested
+                {...rowProps}
+              />
+            ))}
+          </div>
+        )}
+      </Fragment>
+    );
+  };
 
   return (
     <SessionCardProvider workspaces={workspaces} placement="side" modelMapOf={modelMapOf}>
@@ -163,15 +204,7 @@ export const Sidebar = memo(function Sidebar({
           <div className="cz-sidebar__section-title">置顶</div>
           <div role="list" className="cz-sidebar__pinned-list">
             <LiquidCapsule activeKey={activeId} selector={ACTIVE_ROW} />
-            {pinnedShown.map((s) => (
-              <SessionRow
-                key={s.id}
-                session={s}
-                active={s.id === activeId}
-                workspaceLabel={workspaceName(s.cwd, workspaces)}
-                {...rowProps}
-              />
-            ))}
+            {pinnedRows.map((n) => renderNest(n, workspaceName(n.session.cwd, workspaces)))}
           </div>
         </section>
       )}
@@ -186,7 +219,8 @@ export const Sidebar = memo(function Sidebar({
         ) : (
           groups.map((g) => {
             const open = searching || !folded.some((p) => samePath(p, g.path));
-            const canDelete = !g.virtual && g.sessions.length > 0;
+            const deletable = underPinned.size > 0 ? g.sessions.filter((x) => !underPinned.has(x.id)) : g.sessions;
+            const canDelete = !g.virtual && deletable.length > 0;
             return (
               <section key={g.path} className="cz-sidebar__group" aria-label={g.name}>
                 <div className={`cz-sidebar__group-bar${canDelete ? ' has-actions' : ''}`}>
@@ -205,7 +239,7 @@ export const Sidebar = memo(function Sidebar({
                     <div className="cz-sidebar__actions">
                       <GroupDeleteButton
                         name={g.name}
-                        sessions={g.sessions}
+                        sessions={deletable}
                         searching={searching}
                         pinnedHere={pinned.filter((p) => samePath(p.cwd, g.path)).length}
                         onConfirm={(ids) => onDeleteSessions(g.path, ids)}
@@ -215,28 +249,7 @@ export const Sidebar = memo(function Sidebar({
                 </div>
                 {open && g.sessions.length > 0 && (
                   <div className="cz-sidebar__group-body" role="list">
-                    {(nests.get(g.path) ?? []).map(({ session: x, origins }) => {
-                      const showOrigins = origins.length > 0 && originsOpen.includes(x.id);
-                      return (
-                        <Fragment key={x.id}>
-                          <SessionRow
-                            session={x}
-                            active={x.id === activeId}
-                            originCount={origins.length}
-                            originsOpen={showOrigins}
-                            onToggleOrigins={toggleOrigins}
-                            {...rowProps}
-                          />
-                          {showOrigins && (
-                            <div className="cz-sidebar__origins" role="list" aria-label={`${displayTitle(x.title)} 的原会话`}>
-                              {origins.map((o) => (
-                                <SessionRow key={o.id} session={o} active={o.id === activeId} nested {...rowProps} />
-                              ))}
-                            </div>
-                          )}
-                        </Fragment>
-                      );
-                    })}
+                    {(nests.get(g.path) ?? []).map((n) => renderNest(n))}
                   </div>
                 )}
               </section>

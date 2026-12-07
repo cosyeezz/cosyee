@@ -41,21 +41,31 @@ export interface OriginNest {
 
 /**
  * 接续会话折叠：原会话不再单独占一行，收到接续它的会话下面；原会话本身也是接续来的就沿来源继续往前收。
- * 只在同一份列表里归并（原会话已置顶、已删除或在别的组时不收，照常显示）；一个原会话被多个会话接续时归给列表里靠前（更近活跃）的那个。
+ * 只在同一份列表里归并；一个原会话被多个会话接续时归给列表里靠前（更近活跃）的那个。
  * 来源成环时环上的会话照常单独显示。顺序沿用传入顺序。
  */
 export function nestOrigins(list: SessionSummary[]): OriginNest[] {
-  const byId = new Map(list.map((s) => [s.id, s]));
+  return nestAcross([list])[0];
+}
+
+/**
+ * 跨多份列表归并接续会话（侧栏传入 [置顶, ...各工作空间组]）：原会话和接续它的会话绑在一起，
+ * 不管两者各自落在置顶区还是哪个工作空间组，原会话都收到接续会话那一行下面。
+ * 一个原会话被多个会话接续时归给靠前的列表、列表里靠前的那个。返回与 lists 一一对应的行。
+ */
+export function nestAcross(lists: SessionSummary[][]): OriginNest[][] {
+  const all = lists.flat();
+  const byId = new Map(all.map((s) => [s.id, s]));
   /** 原会话 id → 收它的接续会话 id */
   const childOf = new Map<string, string>();
-  for (const s of list) {
+  for (const s of all) {
     const o = originIdOf(s);
     if (o && o !== s.id && byId.has(o) && !childOf.has(o)) childOf.set(o, s.id);
   }
-  if (childOf.size === 0) return list.map((session) => ({ session, origins: [] }));
+  if (childOf.size === 0) return lists.map((list) => list.map((session) => ({ session, origins: [] })));
   const chains = new Map<string, SessionSummary[]>();
   const covered = new Set<string>();
-  for (const root of list) {
+  for (const root of all) {
     if (childOf.has(root.id)) continue;
     const chain: SessionSummary[] = [];
     const seen = new Set([root.id]);
@@ -71,7 +81,9 @@ export function nestOrigins(list: SessionSummary[]): OriginNest[] {
     }
     if (chain.length > 0) chains.set(root.id, chain);
   }
-  return list.filter((s) => !covered.has(s.id)).map((session) => ({ session, origins: chains.get(session.id) ?? [] }));
+  return lists.map((list) =>
+    list.filter((s) => !covered.has(s.id)).map((session) => ({ session, origins: chains.get(session.id) ?? [] })),
+  );
 }
 
 export interface WorkspaceGroup {

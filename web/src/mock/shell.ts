@@ -227,6 +227,8 @@ export function mockPinned(): SessionSummary[] {
       lastActiveAt: now - 4 * MIN,
       dot: 'attention',
       pinned: 'auto',
+      // 置顶的接续会话：s6 写完计划后在新会话执行，s6 从工作空间列表收到这一行下面
+      origin: { sessionId: 's6', kind: 'plan' },
       config: { model: 'opus', effort: 'high' },
       account: '工作',
     },

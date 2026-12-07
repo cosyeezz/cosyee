@@ -181,6 +181,24 @@ describe('Sidebar', () => {
     expect(listTitles()).toEqual(['Plan']);
   });
 
+  it('接续会话在置顶区（新会话执行 / 交给新会话后自动置顶）：原会话从工作空间列表收到置顶行下面，组头删除不带它', () => {
+    const onDeleteSessions = vi.fn();
+    const exec = s('n', 'New', { pinned: 'auto', origin: { sessionId: 'o', kind: 'plan' } });
+    const sessions = [exec, s('o', 'Old'), s('a', 'Alpha')];
+    mount(<Sidebar {...props({ sessions, pinned: [exec], onDeleteSessions })} />);
+    const pinnedTitles = () =>
+      [...document.querySelectorAll('.cz-sidebar__pinned .cz-sidebar__row-title')].map((e) => e.textContent);
+    expect(listTitles()).toEqual(['Alpha']);
+    expect(pinnedTitles()).toEqual(['New']);
+    click(byLabel('展开原会话（1）')!);
+    expect(pinnedTitles()).toEqual(['New', 'Old']);
+    expect(document.querySelector('.cz-sidebar__pinned .cz-sidebar__origins .cz-sidebar__row.is-nested')).not.toBeNull();
+    click(document.querySelector('.cz-sidebar__group [aria-label="删除此工作空间的全部会话"]')!);
+    act(() => { vi.advanceTimersByTime(CONFIRM_DELAY_MS + 1); });
+    click(document.querySelector('.cz-sidebar__confirm-btn--danger')!);
+    expect(onDeleteSessions).toHaveBeenCalledWith('F:\\Cosyee', ['a']);
+  });
+
   it('当前会话是收起的原会话时，接续会话自动展开', () => {
     const sessions = [s('b', 'New', { origin: { sessionId: 'a', kind: 'handoff' } }), s('a', 'Old')];
     mount(<Sidebar {...props({ sessions, currentSessionId: 'a' })} />);

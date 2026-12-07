@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { SessionSummary, Workspace } from '@cosyee/shared';
-import { COLLAB_GROUP_KEY, displayTitle, excludePinned, filterByTitle, collabGroup, groupByWorkspace, nestOrigins, samePath, workspaceName } from './sidebarUtil';
+import { COLLAB_GROUP_KEY, displayTitle, excludePinned, filterByTitle, collabGroup, groupByWorkspace, nestAcross, nestOrigins, samePath, workspaceName } from './sidebarUtil';
 
 const mk = (id: string, title: string): SessionSummary => ({ id, cwd: 'F:\\a', title, lastActiveAt: 0, dot: null, pinned: null });
 
@@ -91,5 +91,20 @@ describe('sidebarUtil', () => {
       const list = [from(mk('a', 'A'), 'b'), from(mk('b', 'B'), 'a')];
       expect(shape(list)).toEqual([['a', []], ['b', []]]);
     });
+  });
+});
+
+describe('nestAcross', () => {
+  const ss = (id: string, origin?: string): SessionSummary =>
+    ({ id, cwd: 'F:\\x', title: id, lastActiveAt: 0, dot: null, pinned: null, ...(origin ? { origin: { sessionId: origin, kind: 'handoff' as const } } : {}) }) as SessionSummary;
+  it('原会话在别的列表里也收到接续会话下面，链沿来源跨列表往前收', () => {
+    const [pinned, g1, g2] = nestAcross([[ss('c', 'b')], [ss('b', 'a'), ss('x')], [ss('a')]]);
+    expect(pinned.map((n) => [n.session.id, n.origins.map((o) => o.id)])).toEqual([['c', ['b', 'a']]]);
+    expect(g1.map((n) => n.session.id)).toEqual(['x']);
+    expect(g2).toEqual([]);
+  });
+  it('没有来源时原样返回', () => {
+    const r = nestAcross([[ss('a')], [ss('b')]]);
+    expect(r.map((l) => l.map((n) => n.session.id))).toEqual([['a'], ['b']]);
   });
 });
