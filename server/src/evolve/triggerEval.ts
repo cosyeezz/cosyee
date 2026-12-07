@@ -122,19 +122,6 @@ export function createClaudeOneShot(
 
   return async (systemPrompt: string, userPrompt: string, signal: AbortSignal): Promise<string> => {
     const groups: TranslateRoute['group'][] = ['claude', 'api', 'kiro'];
-    const cfg = getConfig?.() ?? null;
-    if (cfg) {
-      for (const group of groups) {
-        const route: TranslateRoute = { backend: 'claude', group, model: cfg.model };
-        if (!deps.candidates(route).includes(cfg.account)) continue;
-        const pinnedDeps: ClaudeTranslateDeps = {
-          ...deps,
-          candidates: (r) => deps.candidates(r).filter((id) => id === cfg.account),
-        };
-        return await runOnce(pinnedDeps, route, systemPrompt, userPrompt, signal, cfg.effort);
-      }
-      throw new Error(`触发评估失败：运行配置里的账号（${cfg.account}）当前不可用（已删除、未登录或已停用），请在 Skill 页左下角重新选择`);
-    }
     let lastErr: unknown = null;
     for (const group of groups) {
       const route: TranslateRoute = { backend: 'claude', group, model };
