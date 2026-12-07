@@ -1079,6 +1079,16 @@ export interface AgyTestResult {
 export type AgyResetProbeState = 'idle' | 'waiting' | 'sending' | 'checking' | 'warn';
 export type AgyResetProbeWindow = '5h' | 'weekly';
 
+export interface AgyResetProbeLastRun {
+  at: number;
+  ok: boolean;
+  window: AgyResetProbeWindow;
+  /** 固定成功时的目标窗口重置时间（毫秒时间戳） */
+  resetsAt?: number;
+  /** 失败或连续 3 次未固定时的错误原因 */
+  error?: string;
+}
+
 /** Antigravity 账号「重置探测」调度状态 */
 export interface AgyResetProbeStatus {
   enabled: boolean;
@@ -1099,6 +1109,8 @@ export interface AgyResetProbeStatus {
     at: number;
     error?: string;
   };
+  /** 最近一次探测轮次结果（手动或自动探测完成后记录） */
+  lastRun?: AgyResetProbeLastRun;
 }
 
 /** Antigravity（agy）账号列表里的一项；委派任务用。不含令牌；邮箱只用来显示。 */

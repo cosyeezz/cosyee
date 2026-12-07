@@ -189,9 +189,12 @@ interface AccountProbeEntry {
   checks?: number;
   warning?: string;
   lastTest?: AgyResetProbeStatus['lastTest'];
+  lastRun?: AgyResetProbeStatus['lastRun'];
   timer: unknown | null;
   /** 每次开关 / 取消 / 恢复递增，早于当前代的异步回调自动丢弃 */
   runId: number;
+  /** 本轮是否由 runNow() 手动触发（关闭开关时不打断进行中的手动检测） */
+  manualActive?: boolean;
 }
 
 function defaultSetTimer(fn: () => void, ms: number): unknown {
@@ -234,21 +237,33 @@ export class AgyResetProbeScheduler {
     }
   }
 
+  private isRunAlive(e: AccountProbeEntry, runId: number, manual: boolean): boolean {
+    if (this.disposed || e.runId !== runId) return false;
+    return manual || e.enabled;
+  }
+
   /** 按目标绝对时间戳定时（超出 32 位上限时分段接续） */
-  private scheduleAt(id: string, e: AccountProbeEntry, runId: number, targetAt: number, fn: () => void): void {
+  private scheduleAt(
+    id: string,
+    e: AccountProbeEntry,
+    runId: number,
+    targetAt: number,
+    fn: () => void,
+    manual = false,
+  ): void {
     this.cancelTimer(e);
     const delay = Math.max(0, Math.round(targetAt - this.now()));
     if (delay > MAX_TIMER_MS) {
       e.timer = this.setTimer(() => {
         e.timer = null;
-        if (this.disposed || !e.enabled || e.runId !== runId) return;
-        this.scheduleAt(id, e, runId, targetAt, fn);
+        if (!this.isRunAlive(e, runId, manual)) return;
+        this.scheduleAt(id, e, runId, targetAt, fn, manual);
       }, MAX_TIMER_MS);
       return;
     }
     e.timer = this.setTimer(() => {
       e.timer = null;
-      if (this.disposed || !e.enabled || e.runId !== runId) return;
+      if (!this.isRunAlive(e, runId, manual)) return;
       fn();
     }, delay);
   }
@@ -275,6 +290,7 @@ export class AgyResetProbeScheduler {
       ...(e.checks !== undefined ? { checks: e.checks } : {}),
       ...(e.warning !== undefined ? { warning: e.warning } : {}),
       ...(e.lastTest !== undefined ? { lastTest: { ...e.lastTest } } : {}),
+      ...(e.lastRun !== undefined ? { lastRun: { ...e.lastRun } } : {}),
     };
   }
 
@@ -282,9 +298,17 @@ export class AgyResetProbeScheduler {
   setEnabled(id: string, enabled: boolean): void {
     if (this.disposed) return;
     const e = this.getOrCreate(id);
+    // 手动探测正在 sending/checking 时，开关变化不打断本轮检测；结束后按最新的 e.enabled 决定去向
+    if (e.manualActive && (e.state === 'sending' || e.state === 'checking')) {
+      e.enabled = enabled;
+      if (enabled) e.warning = undefined;
+      this.deps.onChanged?.();
+      return;
+    }
     this.cancelTimer(e);
     e.runId++;
     const runId = e.runId;
+    e.manualActive = false;
     e.enabled = enabled;
     e.warning = undefined;
     e.checks = undefined;
@@ -298,6 +322,26 @@ export class AgyResetProbeScheduler {
     e.state = 'waiting';
     this.deps.onChanged?.();
     void this.evaluate(id, e, runId);
+  }
+
+  /** 手动立即执行一轮完整的重置探测（不依赖开关状态）；已在 sending/checking 时直接返回当前状态 */
+  runNow(id: string): AgyResetProbeStatus {
+    const e = this.getOrCreate(id);
+    if (this.disposed || e.state === 'sending' || e.state === 'checking') {
+      return this.statusOf(id);
+    }
+    this.cancelTimer(e);
+    e.runId++;
+    const runId = e.runId;
+    e.manualActive = true;
+    e.window = resolveTargetBucket(this.deps.getCachedQuota?.(id)).window;
+    e.state = 'sending';
+    e.nextAt = undefined;
+    e.checks = undefined;
+    e.warning = undefined;
+    this.deps.onChanged?.();
+    void this.sendAndCheck(id, e, runId, true);
+    return this.statusOf(id);
   }
 
   /** 手动执行测试后同步结果；若该账号开启了重置探测且处于告警状态则自动恢复 */
@@ -397,32 +441,34 @@ export class AgyResetProbeScheduler {
     await this.sendAndCheck(id, e, runId);
   }
 
-  private async sendAndCheck(id: string, e: AccountProbeEntry, runId: number): Promise<void> {
-    if (this.disposed || !e.enabled || e.runId !== runId) return;
+  private async sendAndCheck(id: string, e: AccountProbeEntry, runId: number, manual = false): Promise<void> {
+    if (!this.isRunAlive(e, runId, manual)) return;
 
-    // 计划到点前再次检查缓存里的 weekly 额度：已用尽就不发，等到 weekly resetsAt
-    const cached = this.deps.getCachedQuota?.(id) ?? null;
-    const { bWeekly: cachedWeekly } = findGeminiBuckets(cached);
-    const nowBefore = this.now();
-    if (cachedWeekly && cachedWeekly.percent >= 100) {
-      const target =
-        cachedWeekly.resetsAt !== null && cachedWeekly.resetsAt > nowBefore
-          ? cachedWeekly.resetsAt
-          : nowBefore + CHECK_INTERVAL_MS;
-      e.state = 'waiting';
-      e.nextAt = target;
+    if (!manual) {
+      // 计划到点前再次检查缓存里的 weekly 额度：已用尽就不发，等到 weekly resetsAt
+      const cached = this.deps.getCachedQuota?.(id) ?? null;
+      const { bWeekly: cachedWeekly } = findGeminiBuckets(cached);
+      const nowBefore = this.now();
+      if (cachedWeekly && cachedWeekly.percent >= 100) {
+        const target =
+          cachedWeekly.resetsAt !== null && cachedWeekly.resetsAt > nowBefore
+            ? cachedWeekly.resetsAt
+            : nowBefore + CHECK_INTERVAL_MS;
+        e.state = 'waiting';
+        e.nextAt = target;
+        e.checks = undefined;
+        e.warning = undefined;
+        this.deps.onChanged?.();
+        this.scheduleAt(id, e, runId, target, () => void this.evaluate(id, e, runId));
+        return;
+      }
+
+      e.state = 'sending';
+      e.nextAt = undefined;
       e.checks = undefined;
       e.warning = undefined;
       this.deps.onChanged?.();
-      this.scheduleAt(id, e, runId, target, () => void this.evaluate(id, e, runId));
-      return;
     }
-
-    e.state = 'sending';
-    e.nextAt = undefined;
-    e.checks = undefined;
-    e.warning = undefined;
-    this.deps.onChanged?.();
 
     let res: AgyTestResult;
     try {
@@ -435,7 +481,7 @@ export class AgyResetProbeScheduler {
         error: err instanceof Error ? err.message : String(err),
       };
     }
-    if (this.disposed || !e.enabled || e.runId !== runId) return;
+    if (!this.isRunAlive(e, runId, manual)) return;
 
     const nowAfter = this.now();
     e.lastTest = {
@@ -447,8 +493,16 @@ export class AgyResetProbeScheduler {
     };
 
     if (!res.ok) {
-      e.state = 'warn';
-      e.warning = res.error || '测试请求失败';
+      const errMsg = res.error || '测试请求失败';
+      e.lastRun = { at: nowAfter, ok: false, window: e.window, error: errMsg };
+      e.manualActive = false;
+      if (e.enabled) {
+        e.state = 'warn';
+        e.warning = errMsg;
+      } else {
+        e.state = 'idle';
+        e.warning = undefined;
+      }
       e.nextAt = undefined;
       e.checks = undefined;
       this.deps.onChanged?.();
@@ -461,17 +515,23 @@ export class AgyResetProbeScheduler {
       target.bucket && target.bucket.resetsAt !== null
         ? { window: target.window, resetsAt: target.bucket.resetsAt, at: res.quota?.at ?? nowAfter }
         : null;
-    this.beginChecking(id, e, runId, baseline);
+    this.beginChecking(id, e, runId, baseline, manual);
   }
 
-  private beginChecking(id: string, e: AccountProbeEntry, runId: number, baseline: ResetReading | null): void {
+  private beginChecking(
+    id: string,
+    e: AccountProbeEntry,
+    runId: number,
+    baseline: ResetReading | null,
+    manual = false,
+  ): void {
     const nextCheckAt = this.now() + CHECK_INTERVAL_MS;
     e.state = 'checking';
     e.checks = 0;
     e.nextAt = nextCheckAt;
     e.warning = undefined;
     this.deps.onChanged?.();
-    this.scheduleAt(id, e, runId, nextCheckAt, () => void this.runCheck(id, e, runId, 1, baseline));
+    this.scheduleAt(id, e, runId, nextCheckAt, () => void this.runCheck(id, e, runId, 1, baseline, manual), manual);
   }
 
   private async runCheck(
@@ -480,8 +540,9 @@ export class AgyResetProbeScheduler {
     runId: number,
     checkNum: number,
     prev: ResetReading | null,
+    manual = false,
   ): Promise<void> {
-    if (this.disposed || !e.enabled || e.runId !== runId) return;
+    if (!this.isRunAlive(e, runId, manual)) return;
 
     let quota: AgyQuota | null = null;
     try {
@@ -489,7 +550,7 @@ export class AgyResetProbeScheduler {
     } catch {
       quota = null;
     }
-    if (this.disposed || !e.enabled || e.runId !== runId) return;
+    if (!this.isRunAlive(e, runId, manual)) return;
 
     const now = this.now();
     const readAt = quota?.at ?? now;
@@ -501,6 +562,16 @@ export class AgyResetProbeScheduler {
     if (targetBucket && targetBucket.resetsAt !== null && targetBucket.resetsAt > now) {
       const curr: ResetReading = { window: targetWin, resetsAt: targetBucket.resetsAt, at: readAt };
       if (prev && isWindowFixedPair(prev, curr)) {
+        e.lastRun = { at: now, ok: true, window: targetWin, resetsAt: targetBucket.resetsAt };
+        e.manualActive = false;
+        if (!e.enabled) {
+          e.state = 'idle';
+          e.nextAt = undefined;
+          e.checks = undefined;
+          e.warning = undefined;
+          this.deps.onChanged?.();
+          return;
+        }
         // 已固定：weekly 用尽则等 weekly resetsAt，否则按新 resetsAt + 10s 排下一轮
         if (bWeekly && bWeekly.percent >= 100 && bWeekly.resetsAt !== null && bWeekly.resetsAt > now) {
           e.state = 'waiting';
@@ -528,10 +599,20 @@ export class AgyResetProbeScheduler {
         : null;
 
     if (checkNum >= MAX_UNFIXED_CHECKS) {
-      e.state = 'warn';
-      e.checks = checkNum;
-      e.nextAt = undefined;
-      e.warning = unfixedWarning(activeWin);
+      const warnMsg = unfixedWarning(activeWin);
+      e.lastRun = { at: now, ok: false, window: activeWin, error: warnMsg };
+      e.manualActive = false;
+      if (e.enabled) {
+        e.state = 'warn';
+        e.checks = checkNum;
+        e.nextAt = undefined;
+        e.warning = warnMsg;
+      } else {
+        e.state = 'idle';
+        e.checks = undefined;
+        e.nextAt = undefined;
+        e.warning = undefined;
+      }
       this.deps.onChanged?.();
       return;
     }
@@ -542,6 +623,13 @@ export class AgyResetProbeScheduler {
     e.nextAt = nextCheckAt;
     e.warning = undefined;
     this.deps.onChanged?.();
-    this.scheduleAt(id, e, runId, nextCheckAt, () => void this.runCheck(id, e, runId, checkNum + 1, nextPrev));
+    this.scheduleAt(
+      id,
+      e,
+      runId,
+      nextCheckAt,
+      () => void this.runCheck(id, e, runId, checkNum + 1, nextPrev, manual),
+      manual,
+    );
   }
 }

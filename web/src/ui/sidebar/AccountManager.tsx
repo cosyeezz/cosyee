@@ -95,6 +95,7 @@ export interface AccountManagerProps {
   agyTestResults?: Record<string, AgyTestResult>;
   onTestAgy?: (a: AgyAccountEntry) => void;
   onToggleAgyResetProbe?: (a: AgyAccountEntry, enabled: boolean) => void;
+  onRunAgyResetProbe?: (a: AgyAccountEntry) => void;
   onSwitchCodex?: (a: CodexAccountEntry) => void;
   onReloginCodex?: (a: CodexAccountEntry) => void;
   onRenameCodex?: (a: CodexAccountEntry, label: string) => Promise<boolean>;
@@ -545,38 +546,80 @@ const formatProbeTime = (at: number, now: number): string => {
     const ws = !off && a.quota ? agyWindows(a.quota) : [];
     const rp = a.resetProbe;
     const rpWinLabel = rp?.window === 'weekly' ? '周窗口' : '5h 窗口';
-    const isTesting = !!p.agyTesting?.[a.id] || rp?.state === 'sending';
+    const isProbing = rp?.state === 'sending' || rp?.state === 'checking';
+    const isTesting = !!p.agyTesting?.[a.id];
     const localRes = p.agyTestResults?.[a.id];
     const lastTest = rp?.lastTest ?? (localRes ? { ok: localRes.ok, ms: localRes.ms, model: localRes.model, error: localRes.error } : undefined);
+    const lastRun = rp?.lastRun;
+    const lrWinLabel = lastRun?.window === 'weekly' ? '周窗口' : '5h 窗口';
     const badges: RowBadge[] = [];
     if (!off && a.delegateDefault) badges.push({ text: '委派默认', tone: 'delegate' });
     if (!off && rp?.enabled && rp.state === 'warn') {
       badges.push({ text: '探测告警', tone: 'danger', title: rp.warning });
     }
-    const probeMeta = !off && (isTesting || lastTest || rp?.enabled) ? (
-      <div className="cz-am-detail__meta">
-        {isTesting ? (
-          <span className="cz-am-probe-loading" role="status">
-            <span className="cz-am-skel" aria-hidden="true" />测试中…
-          </span>
-        ) : lastTest ? (
-          lastTest.ok ? (
-            <span className="cz-am-probe-ok">
-              连通 · {(lastTest.ms / 1000).toFixed(1)}s{lastTest.model ? ` · ${lastTest.model}` : ''}
+    const probeMeta = !off && (p.onRunAgyResetProbe || isTesting || isProbing || lastTest || lastRun || rp?.enabled) ? (
+      <div className="cz-am-probe">
+        {p.onRunAgyResetProbe && (
+          <Button
+            size="sm"
+            className="cz-am-probe__btn"
+            disabled={isProbing}
+            title="立即发送一次轻量 Gemini 请求并每分钟检测额度窗口是否固定"
+            onClick={(e) => {
+              e.stopPropagation();
+              p.onRunAgyResetProbe?.(a);
+            }}
+          >
+            <Icon name="play" size={12} />
+            {isProbing ? '探测中…' : '手动探测'}
+          </Button>
+        )}
+        <div className="cz-am-detail__meta">
+          {rp?.state === 'sending' ? (
+            <span className="cz-am-probe-loading" role="status">
+              <span className="cz-am-skel" aria-hidden="true" />已发送请求…
+            </span>
+          ) : rp?.state === 'checking' ? (
+            <span className="cz-am-probe-loading" role="status">
+              <span className="cz-am-skel" aria-hidden="true" />检测 {rpWinLabel} {rp.checks ?? 0}/3…
             </span>
           ) : (
-            <span className="is-danger" role="status">失败：{lastTest.error || '测试失败'}</span>
-          )
-        ) : null}
-        {rp?.enabled && rp.state === 'warn' && (
-          <span className="is-danger" role="alert">{rp.warning || `${rpWinLabel}未固定：连续 3 次检测重置时间未固定`}</span>
-        )}
-        {rp?.enabled && rp.state === 'waiting' && rp.nextAt && (
-          <span>下次探测 {formatProbeTime(rp.nextAt, now)}（{rpWinLabel}）</span>
-        )}
-        {rp?.enabled && rp.state === 'checking' && (
-          <span>检测{rpWinLabel}固定中（{rp.checks ?? 0}/3）…</span>
-        )}
+            <>
+              {isTesting ? (
+                <span className="cz-am-probe-loading" role="status">
+                  <span className="cz-am-skel" aria-hidden="true" />测试中…
+                </span>
+              ) : null}
+              {rp?.enabled && rp.state === 'warn' ? (
+                <span className="is-danger" role="alert">{rp.warning || `${rpWinLabel}未固定：连续 3 次检测重置时间未固定`}</span>
+              ) : lastRun ? (
+                lastRun.ok ? (
+                  <span className="cz-am-probe-ok">
+                    {lrWinLabel}已固定{lastRun.resetsAt ? ` · 重置 ${formatProbeTime(lastRun.resetsAt, now)}` : ''}
+                  </span>
+                ) : (
+                  <span className="is-danger" role="status">
+                    {lastRun.error
+                      ? (lastRun.error.includes('未固定') ? lastRun.error : `探测失败：${lastRun.error}`)
+                      : '探测失败'}
+                  </span>
+                )
+              ) : null}
+              {rp?.enabled && rp.state === 'waiting' && rp.nextAt && (
+                <span>下次探测 {formatProbeTime(rp.nextAt, now)}（{rpWinLabel}）</span>
+              )}
+              {!isTesting && lastTest ? (
+                lastTest.ok ? (
+                  <span className="cz-am-probe-ok">
+                    连通 · {(lastTest.ms / 1000).toFixed(1)}s{lastTest.model ? ` · ${lastTest.model}` : ''}
+                  </span>
+                ) : (!lastRun || lastRun.ok) && !(rp?.enabled && rp.state === 'warn') ? (
+                  <span className="is-danger" role="status">失败：{lastTest.error || '测试失败'}</span>
+                ) : null
+              ) : null}
+            </>
+          )}
+        </div>
       </div>
     ) : null;
     const acts: (RowAct | null | 'sep')[] = [
@@ -588,9 +631,17 @@ const formatProbeTime = (at: number, now: number): string => {
         key: 'test',
         icon: 'pulse',
         label: isTesting ? '测试中…' : '测试连通性',
-        disabled: isTesting,
+        disabled: isTesting || isProbing,
         title: '发送一次轻量 Gemini 请求测试连通性并刷新额度',
         onSelect: () => p.onTestAgy?.(a),
+      } : null,
+      !off && p.onRunAgyResetProbe ? {
+        key: 'reset-probe-run',
+        icon: 'play',
+        label: isProbing ? '探测中…' : '手动探测',
+        disabled: isProbing,
+        title: '立即发送一次轻量 Gemini 请求并每分钟检测额度窗口是否固定',
+        onSelect: () => p.onRunAgyResetProbe?.(a),
       } : null,
       !off && p.onToggleAgyResetProbe ? {
         key: 'reset-probe',

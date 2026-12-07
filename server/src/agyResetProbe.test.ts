@@ -462,6 +462,206 @@ describe('AgyResetProbeScheduler', () => {
     expect(testAccount).toHaveBeenCalledTimes(1);
     scheduler.dispose();
   });
+
+  it('runNow：开关关闭时完成一轮后回 idle 且保留 lastRun（固定成功与失败/未固定）', async () => {
+    const clock = new FakeClock(4_500_000_000);
+    const fixedReset = clock.nowMs + FIVE_HOURS_MS;
+    const testAccount = vi.fn(async (): Promise<AgyTestResult> => ({
+      ok: true,
+      model: 'gemini-4-hydrogen-low',
+      ms: 600,
+      reply: 'OK',
+      quota: makeQuota({ at: clock.nowMs, h5ResetsAt: fixedReset, h5Percent: 1 }),
+    }));
+    const readQuota = vi.fn(async (): Promise<AgyQuota | null> =>
+      makeQuota({ at: clock.nowMs, h5ResetsAt: fixedReset + 3_000, h5Percent: 1 }),
+    );
+    const scheduler = new AgyResetProbeScheduler({
+      testAccount,
+      readQuota,
+      now: clock.now,
+      setTimer: clock.setTimer,
+      clearTimer: clock.clearTimer,
+    });
+
+    const st0 = scheduler.runNow('manual-off');
+    expect(st0.enabled).toBe(false);
+    expect(st0.state).toBe('sending');
+
+    await clock.flushMicrotasks();
+    expect(testAccount).toHaveBeenCalledTimes(1);
+    expect(scheduler.statusOf('manual-off').state).toBe('checking');
+    expect(scheduler.statusOf('manual-off').checks).toBe(0);
+
+    await clock.advance(CHECK_INTERVAL_MS);
+    expect(readQuota).toHaveBeenCalledTimes(1);
+    const stDone = scheduler.statusOf('manual-off');
+    expect(stDone.enabled).toBe(false);
+    expect(stDone.state).toBe('idle');
+    expect(stDone.nextAt).toBeUndefined();
+    expect(stDone.lastRun).toEqual({
+      at: clock.nowMs,
+      ok: true,
+      window: '5h',
+      resetsAt: fixedReset + 3_000,
+    });
+    expect(clock.pendingCount).toBe(0);
+
+    // 3 次未固定：开关关闭时回 idle 且保留 lastRun 失败原因
+    readQuota.mockImplementation(async () => makeQuota({ at: clock.nowMs, h5ResetsAt: clock.nowMs + FIVE_HOURS_MS }));
+    scheduler.runNow('manual-off');
+    await clock.flushMicrotasks();
+    await clock.advance(CHECK_INTERVAL_MS * 3);
+    const stUnfixed = scheduler.statusOf('manual-off');
+    expect(stUnfixed.state).toBe('idle');
+    expect(stUnfixed.warning).toBeUndefined();
+    expect(stUnfixed.lastRun).toEqual({
+      at: clock.nowMs,
+      ok: false,
+      window: '5h',
+      error: UNFIXED_WARNING,
+    });
+    expect(clock.pendingCount).toBe(0);
+    scheduler.dispose();
+  });
+
+  it('runNow：进行中（sending / checking）重复调用直接返回当前状态，不重复发送', async () => {
+    const clock = new FakeClock(4_600_000_000);
+    let resolveTest!: (r: AgyTestResult) => void;
+    const testAccount = vi.fn(() => new Promise<AgyTestResult>((r) => { resolveTest = r; }));
+    const fixedReset = clock.nowMs + FIVE_HOURS_MS;
+    const readQuota = vi.fn(async () => makeQuota({ at: clock.nowMs, h5ResetsAt: fixedReset }));
+    const scheduler = new AgyResetProbeScheduler({
+      testAccount,
+      readQuota,
+      now: clock.now,
+      setTimer: clock.setTimer,
+      clearTimer: clock.clearTimer,
+    });
+
+    const s1 = scheduler.runNow('dup');
+    expect(s1.state).toBe('sending');
+    const s2 = scheduler.runNow('dup');
+    expect(s2.state).toBe('sending');
+    expect(testAccount).toHaveBeenCalledTimes(1);
+
+    resolveTest({
+      ok: true,
+      model: 'gemini-4-hydrogen-low',
+      ms: 500,
+      quota: makeQuota({ at: clock.nowMs, h5ResetsAt: fixedReset }),
+    });
+    await clock.flushMicrotasks();
+    expect(scheduler.statusOf('dup').state).toBe('checking');
+
+    // checking 期间重复调用也不重复发送
+    const s3 = scheduler.runNow('dup');
+    expect(s3.state).toBe('checking');
+    expect(testAccount).toHaveBeenCalledTimes(1);
+    scheduler.dispose();
+  });
+
+  it('runNow：开关开启时固定成功后记录 lastRun 并按新 resetsAt + 10s 排下一轮', async () => {
+    const clock = new FakeClock(4_700_000_000);
+    const oldFixed = clock.nowMs + FIVE_HOURS_MS - 10 * 60_000;
+    const newFixed = clock.nowMs + FIVE_HOURS_MS;
+    const cached = makeQuota({ at: clock.nowMs, h5ResetsAt: oldFixed, h5Percent: 10 });
+    const testAccount = vi.fn(async (): Promise<AgyTestResult> => ({
+      ok: true,
+      model: 'gemini-4-hydrogen-low',
+      ms: 700,
+      quota: makeQuota({ at: clock.nowMs, h5ResetsAt: newFixed, h5Percent: 1 }),
+    }));
+    const readQuota = vi.fn(async () => makeQuota({ at: clock.nowMs, h5ResetsAt: newFixed, h5Percent: 1 }));
+    const scheduler = new AgyResetProbeScheduler({
+      testAccount,
+      readQuota,
+      getCachedQuota: () => cached,
+      now: clock.now,
+      setTimer: clock.setTimer,
+      clearTimer: clock.clearTimer,
+    });
+
+    scheduler.setEnabled('on-acc', true);
+    await clock.flushMicrotasks();
+    expect(scheduler.statusOf('on-acc').state).toBe('waiting');
+    expect(testAccount).not.toHaveBeenCalled();
+
+    // 手动触发立即探测
+    const st = scheduler.runNow('on-acc');
+    expect(st.state).toBe('sending');
+    await clock.flushMicrotasks();
+    expect(testAccount).toHaveBeenCalledTimes(1);
+
+    await clock.advance(CHECK_INTERVAL_MS);
+    const after = scheduler.statusOf('on-acc');
+    expect(after.enabled).toBe(true);
+    expect(after.state).toBe('waiting');
+    expect(after.nextAt).toBe(newFixed + AFTER_RESET_DELAY_MS);
+    expect(after.lastRun).toEqual({
+      at: clock.nowMs,
+      ok: true,
+      window: '5h',
+      resetsAt: newFixed,
+    });
+    scheduler.dispose();
+  });
+
+  it('runNow 期间关闭开关不打断本轮手动检测，完成后回 idle 并保留 lastRun', async () => {
+    const clock = new FakeClock(4_800_000_000);
+    const oldFixed = clock.nowMs + FIVE_HOURS_MS - 10 * 60_000;
+    const newFixed = clock.nowMs + FIVE_HOURS_MS;
+    const cached = makeQuota({ at: clock.nowMs, h5ResetsAt: oldFixed, h5Percent: 10 });
+    let resolveTest!: (r: AgyTestResult) => void;
+    const testAccount = vi.fn(() => new Promise<AgyTestResult>((r) => { resolveTest = r; }));
+    const readQuota = vi.fn(async () => makeQuota({ at: clock.nowMs, h5ResetsAt: newFixed, h5Percent: 1 }));
+    const scheduler = new AgyResetProbeScheduler({
+      testAccount,
+      readQuota,
+      getCachedQuota: () => cached,
+      now: clock.now,
+      setTimer: clock.setTimer,
+      clearTimer: clock.clearTimer,
+    });
+
+    scheduler.setEnabled('toggle-acc', true);
+    await clock.flushMicrotasks();
+    scheduler.runNow('toggle-acc');
+    expect(scheduler.statusOf('toggle-acc').state).toBe('sending');
+
+    // sending 期间关闭开关：不应打断
+    scheduler.setEnabled('toggle-acc', false);
+    expect(scheduler.statusOf('toggle-acc').enabled).toBe(false);
+    expect(scheduler.statusOf('toggle-acc').state).toBe('sending');
+
+    resolveTest({
+      ok: true,
+      model: 'gemini-4-hydrogen-low',
+      ms: 500,
+      quota: makeQuota({ at: clock.nowMs, h5ResetsAt: newFixed, h5Percent: 1 }),
+    });
+    await clock.flushMicrotasks();
+    expect(scheduler.statusOf('toggle-acc').state).toBe('checking');
+
+    // checking 期间再次开关也不应打断
+    scheduler.setEnabled('toggle-acc', true);
+    scheduler.setEnabled('toggle-acc', false);
+    expect(scheduler.statusOf('toggle-acc').state).toBe('checking');
+
+    await clock.advance(CHECK_INTERVAL_MS);
+    expect(readQuota).toHaveBeenCalledTimes(1);
+    const done = scheduler.statusOf('toggle-acc');
+    expect(done.enabled).toBe(false);
+    expect(done.state).toBe('idle');
+    expect(done.lastRun).toEqual({
+      at: clock.nowMs,
+      ok: true,
+      window: '5h',
+      resetsAt: newFixed,
+    });
+    expect(clock.pendingCount).toBe(0);
+    scheduler.dispose();
+  });
 });
 
 // ───────────── AgyAccounts.testAccount & HTTP 路由 ─────────────
@@ -674,7 +874,7 @@ describe('AgyAccounts.testAccount 与 HTTP 路由', () => {
     const dir = createAcc(store, 'acc003');
     const clock = new FakeClock(5_000_000_000);
     const fixedReset = clock.nowMs + FIVE_HOURS_MS - 10 * 60_000;
-    const quota = makeQuota({ at: clock.nowMs, h5ResetsAt: fixedReset, h5Percent: 5 });
+    const currentQuota = () => makeQuota({ at: clock.nowMs, h5ResetsAt: fixedReset, h5Percent: 5 });
 
     const agy = new AgyAccounts({
       store,
@@ -682,7 +882,7 @@ describe('AgyAccounts.testAccount 与 HTTP 路由', () => {
       now: clock.now,
       setTimer: clock.setTimer,
       clearTimer: clock.clearTimer,
-      probeStatus: async () => ({ email: 'acc003@example.com', quota }),
+      probeStatus: async () => ({ email: 'acc003@example.com', quota: currentQuota() }),
       spawnProbe: () => new FakeAcpProc({ dir, reply: 'OK' }) as unknown as ChildProcess,
     });
 
@@ -741,6 +941,25 @@ describe('AgyAccounts.testAccount 与 HTTP 路由', () => {
       expect((await reqJson('POST', '/api/agy-accounts/test', { id: 'nope' })).status).toBe(404);
       expect((await reqJson('POST', '/api/agy-accounts/reset-probe', { id: 'acc003', enabled: 'yes' })).status).toBe(400);
       expect((await reqJson('POST', '/api/agy-accounts/reset-probe', { id: 'nope', enabled: true })).status).toBe(404);
+      expect((await reqJson('POST', '/api/agy-accounts/reset-probe/run', {})).status).toBe(400);
+      expect((await reqJson('POST', '/api/agy-accounts/reset-probe/run', { id: 'nope' })).status).toBe(404);
+
+      // 立即手动探测：不依赖开关、不等 3 分钟检测完，立刻返回 sending 状态
+      const runRes = await reqJson('POST', '/api/agy-accounts/reset-probe/run', { id: 'acc003' });
+      expect(runRes.status).toBe(200);
+      expect(runRes.json.enabled).toBe(false);
+      expect(runRes.json.state).toBe('sending');
+      // 等待 FakeAcpProc 的 stdin/stdout 流完成 testAccount，进入 checking
+      for (let i = 0; i < 20 && agy.list({ probe: false }).list[0]?.resetProbe?.state === 'sending'; i++) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      expect(agy.list({ probe: false }).list[0]?.resetProbe?.state).toBe('checking');
+      await clock.advance(CHECK_INTERVAL_MS);
+      for (let i = 0; i < 20 && agy.list({ probe: false }).list[0]?.resetProbe?.state === 'checking'; i++) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      expect(agy.list({ probe: false }).list[0]?.resetProbe?.state).toBe('idle');
+      expect(agy.list({ probe: false }).list[0]?.resetProbe?.lastRun?.ok).toBe(true);
 
       // 正常测试连通性
       const testRes = await reqJson('POST', '/api/agy-accounts/test', { id: 'acc003' });
@@ -765,7 +984,7 @@ describe('AgyAccounts.testAccount 与 HTTP 路由', () => {
         now: clock.now,
         setTimer: clock.setTimer,
         clearTimer: clock.clearTimer,
-        probeStatus: async () => ({ email: 'acc003@example.com', quota }),
+        probeStatus: async () => ({ email: 'acc003@example.com', quota: currentQuota() }),
         spawnProbe: () => new FakeAcpProc({ dir, reply: 'OK' }) as unknown as ChildProcess,
       });
       agy2.init();

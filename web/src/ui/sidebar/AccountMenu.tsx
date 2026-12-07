@@ -654,6 +654,24 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
     }
   };
 
+  const runAgyResetProbe = async (a: AgyAccountEntry) => {
+    setError(null);
+    try {
+      const status = await api.runAgyResetProbe(a.id);
+      if (!aliveRef.current) return;
+      setAgyData((prev) =>
+        prev
+          ? {
+              ...prev,
+              list: prev.list.map((item) => (item.id === a.id ? { ...item, resetProbe: status } : item)),
+            }
+          : prev,
+      );
+    } catch (e) {
+      if (aliveRef.current) setError(msg(e));
+    }
+  };
+
   const renameCodex = async (a: CodexAccountEntry, label: string) => {
     setError(null);
     try {
@@ -966,6 +984,7 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
           agyTestResults={agyTestResults}
           onTestAgy={testAgy}
           onToggleAgyResetProbe={toggleAgyResetProbe}
+          onRunAgyResetProbe={runAgyResetProbe}
           onDedupeAgy={async () => {
             const r = await api.dedupeAgyAccounts();
             loadAgy();

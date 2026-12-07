@@ -1644,3 +1644,76 @@ describe('管理账号：眼睛按钮（在额度面板显示）', () => {
     expect(calls.find((c) => c.url === '/api/quota-panel-account')?.body).toEqual({ family: 'codex', id: 'x1', shown: false });
   });
 });
+
+describe('管理账号：Antigravity 手动探测', () => {
+  const agyEntry = (over: Partial<AgyAccountEntry> = {}): AgyAccountEntry => ({
+    id: 'g1',
+    label: 'Pro 号',
+    plan: 'Google AI Pro',
+    loggedIn: true,
+    active: true,
+    isDefault: false,
+    running: 0,
+    email: 'pro@example.com',
+    quota: null,
+    resetProbe: { enabled: false, state: 'idle', window: '5h' },
+    ...over,
+  });
+
+  it('行内常显「手动探测」按钮与 ⋯ 菜单项；点击立即调 /api/agy-accounts/reset-probe/run 并展示探测中、检测进度与完成结果', async () => {
+    const resetsAt = new Date(2026, 11, 6, 23, 45).getTime();
+    let currentProbe: AgyAccountEntry['resetProbe'] = { enabled: false, state: 'idle', window: '5h' };
+    routes = {
+      'GET /api/accounts': () => ({ body: list([entry({})]) }),
+      'GET /api/usage?account=default': () => ({ body: { at: 1, limits: [] } }),
+      'GET /api/agy-accounts': () => ({
+        body: { installed: true, list: [agyEntry({ resetProbe: currentProbe })], login: null } satisfies AgyAccountList,
+      }),
+      'POST /api/agy-accounts/reset-probe/run': () => {
+        currentProbe = { enabled: false, state: 'sending', window: '5h' };
+        return { body: currentProbe };
+      },
+    };
+
+    mount(<AccountMenu account={{ name: 'cosyeey', plan: 'Pro' }} version={0} />);
+    click(document.querySelector('[aria-label="账户菜单"]')!);
+    await flush();
+    click(button('管理账号')!);
+    await flush();
+
+    const row = cardOf('Antigravity', 'Pro 号')!;
+    const probeBtn = row.querySelector<HTMLButtonElement>('.cz-am-probe__btn')!;
+    expect(probeBtn).not.toBeNull();
+    expect(probeBtn.textContent).toContain('手动探测');
+    expect(probeBtn.disabled).toBe(false);
+    expect(await menuLabelsOf(row)).toContain('手动探测');
+
+    // 点击手动探测 → 立刻发请求并进入 sending
+    click(probeBtn);
+    await flush();
+    expect(calls.find((c) => c.url === '/api/agy-accounts/reset-probe/run' && c.method === 'POST')?.body).toEqual({ id: 'g1' });
+    expect(row.querySelector<HTMLButtonElement>('.cz-am-probe__btn')!.disabled).toBe(true);
+    expect(row.querySelector<HTMLButtonElement>('.cz-am-probe__btn')!.textContent).toContain('探测中…');
+    expect(row.textContent).toContain('已发送请求…');
+
+    // 服务端推送 agy.changed（version 递增）→ 重读列表显示 checking 进度
+    currentProbe = { enabled: false, state: 'checking', window: '5h', checks: 1 };
+    act(() => root!.render(<AccountMenu account={{ name: 'cosyeey', plan: 'Pro' }} version={1} />));
+    await flush();
+    expect(row.textContent).toContain('检测 5h 窗口 1/3…');
+    expect(row.querySelector<HTMLButtonElement>('.cz-am-probe__btn')!.disabled).toBe(true);
+
+    // 检测完成回 idle 并带 lastRun → 显示固定结果且按钮恢复可点
+    currentProbe = {
+      enabled: false,
+      state: 'idle',
+      window: '5h',
+      lastRun: { at: Date.now(), ok: true, window: '5h', resetsAt },
+    };
+    act(() => root!.render(<AccountMenu account={{ name: 'cosyeey', plan: 'Pro' }} version={2} />));
+    await flush();
+    expect(row.textContent).toContain('5h 窗口已固定 · 重置');
+    expect(row.querySelector<HTMLButtonElement>('.cz-am-probe__btn')!.disabled).toBe(false);
+    expect(row.querySelector<HTMLButtonElement>('.cz-am-probe__btn')!.textContent).toContain('手动探测');
+  });
+});

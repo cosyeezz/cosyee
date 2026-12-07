@@ -604,6 +604,11 @@ export function createHandler(deps: HttpDeps) {
       if (typeof body.enabled !== 'boolean') throw new HttpError(400, 'enabled 必须是布尔值');
       return sendJson(res, 200, agy.setResetProbe(body.id, body.enabled));
     }
+    if (method === 'POST' && p === '/api/agy-accounts/reset-probe/run') {
+      const body = await readJson(req);
+      if (typeof body.id !== 'string') throw new HttpError(400, '缺少 id');
+      return sendJson(res, 200, agy.runResetProbe(body.id));
+    }
     throw new HttpError(404, '未找到');
   }
 

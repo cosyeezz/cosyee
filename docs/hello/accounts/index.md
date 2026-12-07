@@ -8,4 +8,4 @@
 - 模型映射、组映射 → model-map.md
 - API 账号类型标签 → api-accounts.md
 - CodeBuddy 用量条、积分明细、金额 → ledger.md
-- Antigravity 测试连通性、5h 窗口固定、重置探测 → agy-reset-probe.md
+- Antigravity 测试连通性、5h 窗口固定、重置探测、手动探测 → agy-reset-probe.md

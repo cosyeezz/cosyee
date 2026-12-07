@@ -9,7 +9,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { AccountDedupeResult, AccountLogin, AgyAccountEntry, AgyAccountList, AgyQuota, AgyTestResult } from '@cosyee/shared';
+import type { AccountDedupeResult, AccountLogin, AgyAccountEntry, AgyAccountList, AgyQuota, AgyResetProbeStatus, AgyTestResult } from '@cosyee/shared';
 import { killTree, spawnSpec } from '../claude/bin.js';
 import { resolveAgy } from '../delegate/agy.js';
 import { agyQuotaError, agyUpstreamError } from '../delegate/agyAcp.js';
@@ -1188,6 +1188,15 @@ export class AgyAccounts {
     writeResetProbeEnabled(a.dir, enabled);
     this.resetProbe.setEnabled(id, enabled);
     return this.list({ probe: false });
+  }
+
+  /** 手动立即执行一轮重置探测（不依赖开关，立即返回更新后的 resetProbe 状态） */
+  runResetProbe(id: string): AgyResetProbeStatus {
+    const a = this.find(id);
+    if (!a) throw new HttpError(404, '账号不存在');
+    if (!this.resolveFn()) throw new HttpError(503, '没有安装 Antigravity CLI（agy）');
+    if (!hasTokenFile(a.dir)) throw new HttpError(400, '该账号还没有登录');
+    return this.resetProbe.runNow(id);
   }
 
   /** 切换当前账号：只影响新的委派任务，不停任何进程 */
