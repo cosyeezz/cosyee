@@ -4,6 +4,10 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { createPortal } from 'react-dom';
 import QRCode from 'qrcode';
 import type {
+  RemoteAction,
+  RemoteCheck,
+  RemoteCredentialInput,
+  RemoteResult,
   TailnetAuthKey,
   TailnetAuthKeyInput,
   TailnetCredInfo,
@@ -42,6 +46,12 @@ export interface TailnetPanelClient {
   tailnetSetKeyExpiry: (id: string, disabled: boolean) => Promise<{ ok: true }>;
   tailnetPruneDevices: (days: number) => Promise<TailnetPruneResult>;
   tailnetCreateAuthKey: (input?: TailnetAuthKeyInput) => Promise<TailnetAuthKey>;
+  remoteCheck?: (nodeId: string) => Promise<RemoteCheck>;
+  remoteSaveCredential?: (nodeId: string, input: RemoteCredentialInput) => Promise<RemoteResult>;
+  remoteForgetCredential?: (nodeId: string) => Promise<RemoteResult>;
+  remoteConnect?: (nodeId: string) => Promise<RemoteResult>;
+  remoteAction?: (nodeId: string, action: RemoteAction) => Promise<RemoteResult>;
+  remoteRdpUrl?: (nodeId: string) => string;
 }
 
 export interface TailnetPanelProps {
@@ -92,6 +102,7 @@ const DAY = 86_400_000;
 const EXPIRY_WARN_DAYS = 14;
 const PRUNE_DAYS = 30;
 const CRED_POLL_MS = 4_000;
+const REMOTE_JOB_POLL_MS = 2_000;
 const CONTROLLER_LOGIN_AFTER_SECS = 10;
 const AI_SETUP_PROMPT =
   '/cosyee:toolkit 配置 Tailscale OAuth 凭据：用内置浏览器在 Tailscale 后台创建并保存（devices:core + auth_keys，tag:cosyee）';
@@ -112,6 +123,14 @@ export function controllerAuthUrl(controller: TailnetControllerStatus | null | u
 }
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+function remoteActionLabel(action: RemoteAction, clientName?: string | null): string {
+  const name = clientName || '客户端';
+  if (action === 'install-client') return `安装 ${name}`;
+  if (action === 'update-client') return `更新 ${name}`;
+  if (action === 'setup-ssh-key') return '配置密钥登录';
+  return '安装 RustDesk';
+}
 
 export function expiringLabel(d: TailnetDevice, now: number): string | null {
   if (d.expired) return '已过期';
@@ -216,6 +235,17 @@ export default function TailnetPanel({
   const [authPreauth, setAuthPreauth] = useState(true);
   const [authKey, setAuthKey] = useState<TailnetAuthKey | null>(null);
   const [qrSvgUrl, setQrSvgUrl] = useState<string | null>(null);
+
+  // 远程连接
+  const [remoteTarget, setRemoteTarget] = useState<{ nodeId: string; name: string } | null>(null);
+  const [remoteOpen, setRemoteOpen] = useState(false);
+  const [remoteChecking, setRemoteChecking] = useState(false);
+  const [remoteCheck, setRemoteCheck] = useState<RemoteCheck | null>(null);
+  const [remoteUser, setRemoteUser] = useState('');
+  const [remotePass, setRemotePass] = useState('');
+  const [remoteCredEdit, setRemoteCredEdit] = useState(false);
+  const remoteSeq = useRef(0);
+  const remoteLastJobAt = useRef<number | null>(null);
 
   const now = Date.now();
   const seq = useRef(0);
@@ -335,6 +365,70 @@ export default function TailnetPanel({
     setSel(new Set());
   }, []);
 
+  const closeRemote = useCallback(() => {
+    remoteSeq.current += 1;
+    setRemoteOpen(false);
+    setRemoteTarget(null);
+    setRemoteCheck(null);
+    setRemoteChecking(false);
+    setRemoteCredEdit(false);
+    setRemoteUser('');
+    setRemotePass('');
+    remoteLastJobAt.current = null;
+  }, []);
+
+  const applyRemoteJobNotice = useCallback((res: RemoteCheck) => {
+    const job = res.job;
+    if (!job || job.state === 'running') return;
+    if (remoteLastJobAt.current === job.at) return;
+    remoteLastJobAt.current = job.at;
+    if (job.state === 'done') setToast(job.message);
+    else if (job.state === 'failed') setError(job.message);
+  }, []);
+
+  const refreshRemoteCheck = useCallback(
+    async (nodeId: string, opts?: { initForm?: boolean; silent?: boolean }): Promise<RemoteCheck | null> => {
+      if (!client.remoteCheck) return null;
+      const my = ++remoteSeq.current;
+      if (!opts?.silent) setRemoteChecking(true);
+      try {
+        const res = await client.remoteCheck(nodeId);
+        if (my !== remoteSeq.current) return null;
+        setRemoteCheck(res);
+        if (opts?.initForm) {
+          setRemoteUser(res.credential.savedUser ?? '');
+          setRemotePass('');
+          setRemoteCredEdit(false);
+        }
+        applyRemoteJobNotice(res);
+        return res;
+      } catch (e) {
+        if (my !== remoteSeq.current) return null;
+        setError(errText(e));
+        return null;
+      } finally {
+        if (my === remoteSeq.current && !opts?.silent) setRemoteChecking(false);
+      }
+    },
+    [client, applyRemoteJobNotice],
+  );
+
+  // 远程连接后台任务运行中时每 2 秒轮询一次，直到结束或卡片关闭
+  useEffect(() => {
+    if (!(inline || open) || !remoteOpen || !remoteTarget || remoteCheck?.job?.state !== 'running') return;
+    if (!client.remoteCheck) return;
+    const nodeId = remoteTarget.nodeId;
+    let cancelled = false;
+    const t = setTimeout(() => {
+      if (cancelled) return;
+      void refreshRemoteCheck(nodeId, { silent: true });
+    }, REMOTE_JOB_POLL_MS);
+    return () => {
+      cancelled = true;
+      clearTimeout(t);
+    };
+  }, [inline, open, remoteOpen, remoteTarget, remoteCheck, client, refreshRemoteCheck]);
+
   useEffect(() => {
     if (!open && !inline) return;
     const onDown = (e: MouseEvent) => {
@@ -363,6 +457,8 @@ export default function TailnetPanel({
         setAddOpen(false);
       } else if (credManageOpen) {
         setCredManageOpen(false);
+      } else if (remoteOpen) {
+        closeRemote();
       } else if (picking) {
         exitPick();
       } else if (!inline) {
@@ -375,7 +471,7 @@ export default function TailnetPanel({
       document.removeEventListener('mousedown', onDown);
       document.removeEventListener('keydown', onKey);
     };
-  }, [open, inline, onClose, batch, confirmDeleteId, busy, menuId, renaming, addOpen, credManageOpen, picking, exitPick]);
+  }, [open, inline, onClose, batch, confirmDeleteId, busy, menuId, renaming, addOpen, credManageOpen, remoteOpen, closeRemote, picking, exitPick]);
 
   const run = useCallback(async (key: string, fn: () => Promise<string | void>, after?: () => Promise<void>) => {
     setBusy(key);
@@ -629,6 +725,108 @@ export default function TailnetPanel({
     });
   };
 
+  const startRemote = (d: TailnetDevice) => {
+    if (!client.remoteCheck) return;
+    setMenuId(null);
+    setConfirmDeleteId(null);
+    setRenaming(null);
+    setAddOpen(false);
+    setCredManageOpen(false);
+    remoteLastJobAt.current = null;
+    const my = ++remoteSeq.current;
+    setRemoteTarget({ nodeId: d.nodeId, name: d.name });
+    setRemoteOpen(false);
+    setRemoteCheck(null);
+    setRemoteCredEdit(false);
+    setRemoteUser('');
+    setRemotePass('');
+    void run(`remote-check-${d.nodeId}`, async () => {
+      setRemoteChecking(true);
+      try {
+        const res = await client.remoteCheck!(d.nodeId);
+        if (my !== remoteSeq.current) return;
+        if (res.ready && client.remoteConnect) {
+          const conn = await client.remoteConnect(d.nodeId);
+          if (my !== remoteSeq.current) return;
+          setRemoteTarget(null);
+          return conn.message;
+        }
+        setRemoteCheck(res);
+        setRemoteUser(res.credential.savedUser ?? '');
+        setRemotePass('');
+        setRemoteOpen(true);
+        applyRemoteJobNotice(res);
+      } finally {
+        if (my === remoteSeq.current) setRemoteChecking(false);
+      }
+    });
+  };
+
+  const doRemoteConnect = () => {
+    if (!remoteTarget || !client.remoteConnect) return;
+    const nodeId = remoteTarget.nodeId;
+    void run('remote-connect', async () => {
+      const res = await client.remoteConnect!(nodeId);
+      return res.message;
+    });
+  };
+
+  const doRemoteAction = (action: RemoteAction) => {
+    if (!remoteTarget || !client.remoteAction) return;
+    const nodeId = remoteTarget.nodeId;
+    void run(
+      `remote-action-${action}`,
+      async () => {
+        const res = await client.remoteAction!(nodeId, action);
+        return res.message;
+      },
+      async () => {
+        await refreshRemoteCheck(nodeId);
+      },
+    );
+  };
+
+  const saveRemoteCred = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!remoteTarget || !remoteCheck || !client.remoteSaveCredential) return;
+    const { username: needUser, password: needPass } = remoteCheck.credential;
+    const user = remoteUser.trim();
+    if (needUser && !user) {
+      setError('请填写账号');
+      return;
+    }
+    const nodeId = remoteTarget.nodeId;
+    void run('remote-save-cred', async () => {
+      await client.remoteSaveCredential!(nodeId, {
+        username: user,
+        ...(needPass ? { password: remotePass } : {}),
+      });
+      setRemotePass('');
+      setRemoteCredEdit(false);
+      const next = await refreshRemoteCheck(nodeId);
+      if (next?.ready && client.remoteConnect) {
+        const conn = await client.remoteConnect(nodeId);
+        closeRemote();
+        return conn.message;
+      }
+    });
+  };
+
+  const forgetRemoteCred = () => {
+    if (!remoteTarget || !client.remoteForgetCredential) return;
+    const nodeId = remoteTarget.nodeId;
+    void run(
+      'remote-forget-cred',
+      async () => {
+        const res = await client.remoteForgetCredential!(nodeId);
+        return res.message;
+      },
+      async () => {
+        await refreshRemoteCheck(nodeId, { initForm: true });
+      },
+    );
+  };
+
   if (!mounted) return null;
 
   const onlinePct = totalCount > 0 ? (onlineCount / totalCount) * 100 : 0;
@@ -759,6 +957,192 @@ export default function TailnetPanel({
                 </a>
               </div>
             </div>
+          </section>
+        )}
+
+        {/* 远程连接卡片 */}
+        {remoteOpen && remoteTarget && (
+          <section className="cz-tn-cred" aria-label={`远程连接 ${remoteTarget.name}`}>
+            <div className="cz-tn-cred__head">
+              <span className="cz-tn-cred__title">远程连接 · {remoteTarget.name}</span>
+              <button
+                type="button"
+                className="cz-tn-icon-btn"
+                onClick={closeRemote}
+                aria-label="关闭远程连接"
+              >
+                <Icon name="close" size={13} />
+              </button>
+            </div>
+
+            {(remoteChecking || !remoteCheck) && <div className="cz-tn-cred__hint">检测中…</div>}
+
+            {remoteCheck && (
+              <>
+                {remoteCheck.hostStatus && (
+                  <>
+                    <div className="cz-tn-cred__hint">
+                      {remoteCheck.hostStatus.native.name}：
+                      {remoteCheck.hostStatus.native.enabled ? '已开启' : '未开启'}（端口{' '}
+                      {remoteCheck.hostStatus.native.port}）
+                    </div>
+                    {remoteCheck.hostStatus.rustdesk !== null && (
+                      <div className="cz-tn-cred__hint">
+                        {remoteCheck.hostStatus.rustdesk.installed
+                          ? `RustDesk：已安装${remoteCheck.hostStatus.rustdesk.version ? ` ${remoteCheck.hostStatus.rustdesk.version}` : ''}，直连 ${remoteCheck.hostStatus.rustdesk.directPort ? '已开启' : '未开启'}`
+                          : 'RustDesk：未安装'}
+                      </div>
+                    )}
+                  </>
+                )}
+
+                {remoteCheck.job?.state === 'running' && (
+                  <div className="cz-tn-cred__hint">{remoteCheck.job.message}</div>
+                )}
+
+                {remoteCheck.issues.map((issue, i) => (
+                  <div key={`${issue.code}-${i}`}>
+                    <div className="cz-tn-cred__hint">{issue.text}</div>
+                    {remoteCheck.local && issue.action && client.remoteAction && (
+                      <div className="cz-tn-cred__acts">
+                        <button
+                          type="button"
+                          className="cz-tn-btn"
+                          disabled={busy !== null || remoteCheck.job?.state === 'running'}
+                          onClick={() => doRemoteAction(issue.action!)}
+                        >
+                          {remoteActionLabel(issue.action, remoteCheck.client?.name)}
+                        </button>
+                      </div>
+                    )}
+                    {remoteCheck.local && issue.command && (
+                      <div className="cz-tn-auth-res">
+                        <div className="cz-tn-cmd">
+                          <code>{issue.command}</code>
+                        </div>
+                        <div className="cz-tn-cred__acts">
+                          <button type="button" className="cz-tn-btn" onClick={() => copy(issue.command!, '命令')}>
+                            <Icon name="copy" size={13} />
+                            <span>复制命令</span>
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                ))}
+
+                {remoteCheck.local && remoteCheck.credential.needed && (
+                  !remoteCheck.credential.saved || remoteCredEdit ? (
+                    <form onSubmit={saveRemoteCred}>
+                      {remoteCheck.credential.username && (
+                        <label className="cz-tn-field">
+                          <span>账号</span>
+                          <input
+                            value={remoteUser}
+                            onChange={(e) => setRemoteUser(e.target.value)}
+                            autoComplete="username"
+                            spellCheck={false}
+                          />
+                        </label>
+                      )}
+                      {remoteCheck.credential.password && (
+                        <label className="cz-tn-field">
+                          <span>密码</span>
+                          <input
+                            type="password"
+                            value={remotePass}
+                            onChange={(e) => setRemotePass(e.target.value)}
+                            autoComplete="new-password"
+                            spellCheck={false}
+                          />
+                        </label>
+                      )}
+                      <div className="cz-tn-cred__acts">
+                        <button type="submit" className="cz-tn-btn is-accent" disabled={busy !== null}>
+                          {busy === 'remote-save-cred' ? '保存中…' : '保存并连接'}
+                        </button>
+                        {remoteCheck.credential.saved && (
+                          <button
+                            type="button"
+                            className="cz-tn-btn is-ghost"
+                            onClick={() => {
+                              setRemoteCredEdit(false);
+                              setRemotePass('');
+                            }}
+                          >
+                            取消
+                          </button>
+                        )}
+                      </div>
+                    </form>
+                  ) : (
+                    <>
+                      <div className="cz-tn-cred__hint">
+                        {remoteCheck.credential.savedUser
+                          ? `已保存账号 ${remoteCheck.credential.savedUser}`
+                          : '已保存'}
+                      </div>
+                      <div className="cz-tn-cred__acts">
+                        <button
+                          type="button"
+                          className="cz-tn-btn"
+                          disabled={busy !== null}
+                          onClick={() => {
+                            setRemoteUser(remoteCheck.credential.savedUser ?? '');
+                            setRemotePass('');
+                            setRemoteCredEdit(true);
+                          }}
+                        >
+                          更换
+                        </button>
+                        {client.remoteForgetCredential && (
+                          <button
+                            type="button"
+                            className="cz-tn-btn is-ghost"
+                            disabled={busy !== null}
+                            onClick={forgetRemoteCred}
+                          >
+                            忘记
+                          </button>
+                        )}
+                      </div>
+                    </>
+                  )
+                )}
+
+                <div className="cz-tn-cred__acts">
+                  {remoteCheck.local && remoteCheck.method && client.remoteConnect && (
+                    <button
+                      type="button"
+                      className="cz-tn-btn is-accent"
+                      disabled={busy !== null || !remoteCheck.online || !remoteCheck.client?.installed}
+                      onClick={doRemoteConnect}
+                    >
+                      连接
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="cz-tn-btn"
+                    disabled={!remoteCheck.host}
+                    onClick={() => copy(remoteCheck.host, '地址')}
+                  >
+                    复制地址
+                  </button>
+                  {remoteCheck.rdpDownload && client.remoteRdpUrl && (
+                    <a className="cz-tn-btn" href={client.remoteRdpUrl(remoteCheck.nodeId)} download>
+                      下载 .rdp
+                    </a>
+                  )}
+                </div>
+
+                {remoteCheck.notes.map((note, i) => (
+                  <div key={i} className="cz-tn-cred__hint">
+                    {note}
+                  </div>
+                ))}
+              </>
+            )}
           </section>
         )}
 
@@ -1181,6 +1565,16 @@ export default function TailnetPanel({
                       )}
                       {!picking && isMenuOpen && (
                         <div className={`cz-tn-menu${flipUp ? ' is-up' : ''}`} role="menu">
+                          {client.remoteCheck && (
+                            <button
+                              type="button"
+                              role="menuitem"
+                              disabled={!d.nodeId || busy !== null}
+                              onClick={() => startRemote(d)}
+                            >
+                              远程连接
+                            </button>
+                          )}
                           {canRename && (
                             <button
                               type="button"

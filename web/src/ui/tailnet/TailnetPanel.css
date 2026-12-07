@@ -261,6 +261,7 @@
   font-weight: 500;
   white-space: nowrap;
   cursor: pointer;
+  text-decoration: none;
   box-shadow: var(--mat-hi);
   transition: background-color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), transform 140ms var(--ease-out);
 }

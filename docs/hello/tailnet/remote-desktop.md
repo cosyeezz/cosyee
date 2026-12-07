@@ -1,0 +1,66 @@
+---
+paths:
+  - server/src/tailnet/remote.ts
+  - server/src/tailnet/remote.test.ts
+  - shared/src/remote.ts
+  - web/src/ui/tailnet/TailnetPanel.tsx
+  - server/src/http.ts
+---
+
+## 概要
+
+工具箱 Tailscale 面板设备行「⋯」菜单里的「远程连接」入口。它只负责拉起系统客户端或官方客户端，远程桌面画面不由 Cosyee 自己绘制。
+
+- **服务端**：`server/src/tailnet/remote.ts` 中的 `RemoteDesktop`，通过 `TailnetNodes.findById(nodeId)` 找到节点。
+  - 路由：`http.ts` 的 `remoteRoutes` 处理 `/api/remote/:nodeId/(check|credential|connect|action|rdp)`。
+  - 类型定义在 `shared/src/remote.ts`（`RemoteCheck` 等）。
+- **连接方式**：`pickMethod(本机 OS, 目标 OS)` 决定。
+
+  | 方向 | 方式 | 拉起与凭据 |
+  | --- | --- | --- |
+  | Win→Win | rdp | `mstsc.exe /v:host:3389`，凭据为 `TERMSRV/<ip>` 通用凭据 |
+  | Mac→Win | rdp | 保存凭据时用 `Windows App --script bookmark write` 写入书签「<名> (Cosyee)」（含密码）；连接时用 `open -a "Windows App"` 打开应用，由用户双击书签；没有书签时退回打开 .rdp |
+  | Win→Mac | rustdesk | `rustdesk.exe --connect ip:21118 --password`，密码存在凭据管理器 `Cosyee/RustDesk/<nodeId>` |
+  | Mac→Mac | vnc | `open vnc://`，密码由钥匙串记住 |
+  | →Linux | ssh | 生成 .cmd 或 .command 脚本，在终端里打开；可一键生成 ed25519 密钥并推送到 authorized_keys |
+- **凭据规则**：「没有就弹窗写入，有就直接用」。
+  - `check` 返回 `ready` 时，前端 `startRemote` 直接调用 connect；否则展开 `cz-tn-cred` 卡片。卡片列出缺失项、安装或更新按钮、对方机器上要执行的命令，以及账号密码表单。
+  - 保存凭据后会重新 check，`ready` 为真就自动连接。
+- **凭据存放**：
+  - Windows 凭据通过 PowerShell P/Invoke 调用 `CredWriteW`/`CredReadW`/`CredDeleteW`（函数 `winCred`）。
+  - 密码只经 stdin 传入，op、target、user 经环境变量传入。
+  - `~/.cosyee/remote-desktop.json` 只记录设备、账号和书签 ID，不存密码。
+- **权限边界**：
+  - `check` 和 `.rdp` 下载对远程页面开放，用于手机复制地址、下载 .rdp。
+  - credential、connect、action 只允许本机调用（`fromLocal`），否则返回 403。
+  - 被控端开启远程桌面或屏幕共享只在本机行显示 `hostStatus`；对方机器只显示指引命令，不提供远程开启。
+- **安装与更新（`startAction`）**：同一时间只允许一个后台任务，进度通过下一次 check 的 `job` 字段带回，前端每 2 秒轮询。
+  - Windows 上的 RustDesk 从 GitHub 下载 MSI 安装。安装前用 GitHub digest 校验 sha256，并要求 Authenticode 状态为 Valid、签发对象 CN=Purslane；校验通过后用 UAC 提权执行 `msiexec /qn`。
+  - Mac 上的 Windows App 用官方 .pkg 安装，下载后校验 sha256，并检查 `pkgutil --check-signature` 团队 ID 为 UBF8T346G9。App Store 安装的版本只检测，不更新。
+  - Mac 上的 RustDesk 从 GitHub 下载 dmg，安装前 `spctl` 必须判定为 Notarized Developer ID。
+
+## 踩坑
+
+- **Windows 打开 .rdp 每次弹安全警告**
+  - 症状：mstsc 打开 Cosyee 生成的 .rdp 时，弹出「Opening Remote Desktop Connection… I understand and allow RDP files to open」。
+  - 根因：未签名的 .rdp 一律弹此警告；勾选放行会对所有 .rdp 生效。
+  - 修复：Windows 改用 `mstsc /v:host:3389` 直接连接，同样会读取 `TERMSRV/<host>` 凭据。.rdp 文件只用于 Mac 端和下载。
+- **Win→Win 存了凭据仍弹密码框**
+  - 本机开了 Credential Guard、对方要求 `fPromptForPassword=1`、对方账户只用 Windows Hello 时，系统仍会提示输入密码。
+  - check 的 notes 里会写明这些情况。
+- **winget 找不到 RustDesk**
+  - 症状：安装时报「winget 安装失败（退出码 2316632084）：No package found」。
+  - 根因：`RustDesk.RustDesk` 已不在 winget 源里，winget-pkgs 仓库中的 manifests/r/RustDesk 也已删除。
+  - 修复：改为从官方发布页下载 MSI，校验后安装。
+- **Mac 上用 .rdp 打开不会用书签密码**
+  - 症状：`open -a "Windows App" x.rdp` 之后，被控端只出现 TCP 建连和 RDP-Tcp#0，没有 140/4625 认证事件，客户端停在一个弹窗上。
+  - 根因：.rdp 和书签互不关联；`--script` 只有 bookmark 的 write/delete/list/export，没有按书签连接的命令。注册的 URL scheme 只有 `ms-rd` 和 `rdp`。
+  - 修复：有书签时只打开应用，提示用户双击书签。`bookmark list` 每行一条，格式为 `"友好名", UUID`。
+- **截图看不到安全对话框**
+  - CopyFromScreen 截不到 mstsc 的安全提示，PrintWindow 可以截到。
+  - CredentialUIBroker 弹出的凭据框用 PrintWindow 和 UIA 都读不到。
+
+## 关键变更
+
+- 所有逻辑都放在 Node 服务端，Tauri 不改：服务端运行在用户会话里（Mac 上是 LaunchAgent），可以直接拉起 GUI 客户端。
+- 带密码直连（Windows App bookmark、RustDesk `--password`）会让密码短暂出现在本机进程参数里。所有调用都用 execFile，不经过 shell、不写日志，风险说明写在 `PASSWORD_ARG_NOTE`。RustDesk 的 `--password` 是未写入文档的能力，新版本可能变化。

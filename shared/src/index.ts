@@ -25,3 +25,4 @@ export * from './activity.ts';
 export * from './systemPrompt.ts';
 export * from './translate.ts';
 export * from './idleCompact.ts';
+export * from './remote.ts';

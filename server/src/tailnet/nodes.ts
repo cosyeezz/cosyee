@@ -221,6 +221,16 @@ export class TailnetNodes {
     throw new Error('tailnet 里没有这个节点');
   }
 
+  /** 按 tailscaled 节点 ID 找节点（远程连接用）；'self' 或本机 ID 返回本机，找不到返回 null */
+  async findById(id: string): Promise<TailnetNode | null> {
+    const st = await this.readStatus();
+    if (st.Self && (id === 'self' || st.Self.ID === id)) return toNode(st.Self, true);
+    for (const p of Object.values(st.Peer ?? {})) {
+      if (p.ID === id) return toNode(p, false);
+    }
+    return null;
+  }
+
   private forget(ip: string | null): void {
     this.probes.delete(ip ?? 'self');
   }

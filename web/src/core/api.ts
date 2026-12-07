@@ -3,7 +3,7 @@ import type {
   AccountTestResult, ResetProbeStatus, AgyAccountList, AgyResetProbeStatus, AgyTestResult, HandoffChoice, HandoffPrefs, BrowserHistoryItem, BrowserMarks, CodeBuddyAccountList, CodeBuddyLoginMethod, DshAccountList, DshLoginMethod, DelegateAccountGroup, AccountFamily, DelegateBackendId, BrowserHover, BrowserPickResult, BrowserProfileStatus, BrowserStatus, CodexAccountList, CodexLoginMethod, PiAccountList, PiLoginMethod, DelegateModelList, Account, AccountDedupeResult, AccountList, AccountLogin, ApiAuthType, ApiModelListing, ApiModelMap, Bootstrap, CliModelList, BrowseDir, ComponentId, ComponentList, ComponentStatus, ClientMsg, ContextUsage, DeletedSession, ExecResult, ExecStreamMsg, FilePreview, KiroBalance, KiroLoginMethod, KiroStatus, ModelMapOptions, LedgerBackend, LedgerSummary, LedgerSummaryRange, LedgerWindowDetail, LedgerWindowKind, LedgerWindowList, PickedItem, PreviewInfo, PriceTable, ReplyMap, ServerMsg, SessionConfig, SessionDetail, SessionSummary, SessionUsage, SessionActivity as SessionActivitySummary, SkillContent, SkillDetail, SkillMode, SkillSaveResult, SpeechKind, SpeechSettingsPatch, SpeechSettingsView, SpeechStatus, SpeechTestOptions, SpeechTestResult, SpeechUsageKind, SpeechUsageView, SubagentConfig, SubagentMode, SubagentState, ToolProfileApply, ToolProfilePatch, TtsPrepared, SubagentCost, ToolStats, RecentCalls, UsageInfo, VideoSettings, VideoStatus, Workspace,
   EvolveApplyInput, EvolveChange, EvolveGrowthOverview, EvolveIssue, EvolveIssueList, EvolveListResult, EvolveMemoryView, EvolveMetrics, EvolveProposal, EvolveReportInput, EvolveSkillRow, IssueLayer, IssueStatus, MonitorStats, ProposalDecision, NetworkFixPrompt, NetworkStatus, SessionUsageByAccount,
   SkillOptRunConfig, SkillOptRunConfigResponse, SkillOptRunConfigSaveInput, SkillOptView, SkillStageActionInput, SkillStageStartInput, SkillUpstreamInfo,
-  TailnetAuthKey, TailnetAuthKeyInput, TailnetCredInfo, TailnetCredInput, TailnetDeviceList, TailnetOpResult, TailnetOverview, TailnetPruneResult, TransferRecord, TransferState, TransferTarget,
+  TailnetAuthKey, TailnetAuthKeyInput, TailnetCredInfo, TailnetCredInput, TailnetDeviceList, TailnetOpResult, TailnetOverview, TailnetPruneResult, TransferRecord, TransferState, TransferTarget, RemoteAction, RemoteCheck, RemoteCredentialInput, RemoteResult,
   CollabInfo, CollabPeersResponse, CollabSettings,
   SystemPromptView,
   DesignApplyResult, DesignBoardData, DesignBoardFile, DesignBoardList, DesignBoardPutResult, DesignCheckResult, DesignCodegenResult, DesignData, DesignOverview, DesignPutResult,
@@ -771,6 +771,14 @@ export const api = {
   tailnetSetKeyExpiry: (id: string, disabled: boolean) => req<{ ok: true }>('POST', `/api/tailnet/devices/${encodeURIComponent(id)}/key-expiry`, { disabled }),
   tailnetPruneDevices: (days: number) => req<TailnetPruneResult>('POST', `/api/tailnet/devices/prune?${q({ days: String(days) })}`),
   tailnetCreateAuthKey: (input: TailnetAuthKeyInput = {}) => req<TailnetAuthKey>('POST', '/api/tailnet/auth-keys', input),
+  remoteCheck: (nodeId: string) => req<RemoteCheck>('GET', `/api/remote/${encodeURIComponent(nodeId)}/check`),
+  remoteSaveCredential: (nodeId: string, input: RemoteCredentialInput) =>
+    req<RemoteResult>('POST', `/api/remote/${encodeURIComponent(nodeId)}/credential`, input),
+  remoteForgetCredential: (nodeId: string) => req<RemoteResult>('DELETE', `/api/remote/${encodeURIComponent(nodeId)}/credential`),
+  remoteConnect: (nodeId: string) => req<RemoteResult>('POST', `/api/remote/${encodeURIComponent(nodeId)}/connect`),
+  remoteAction: (nodeId: string, action: RemoteAction) =>
+    req<RemoteResult>('POST', `/api/remote/${encodeURIComponent(nodeId)}/action`, { action }),
+  remoteRdpUrl: (nodeId: string) => `/api/remote/${encodeURIComponent(nodeId)}/rdp`,
   /** 工具箱「文件传输」（Taildrop）：状态与记录 / 可发送的设备 / 发送（XHR 拿上传进度）/ 设置 / 打开接收目录或某个收到的文件 / 清空记录 */
   transferState: () => req<TransferState>('GET', '/api/transfer/state'),
   transferTargets: () => req<TransferTarget[]>('GET', '/api/transfer/targets'),

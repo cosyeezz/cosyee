@@ -75,6 +75,7 @@ import type { NetworkService } from './tailnet/watch.js';
 import { TailnetApiError, type TailnetApi } from './tailnet/api.js';
 import { ManageCallError, type TailnetNodes } from './tailnet/nodes.js';
 import type { TransferService } from './tailnet/transfer.js';
+import { RemoteDesktop, RemoteError } from './tailnet/remote.js';
 import { shortMachineName, type CollabPeers } from './collab/peers.js';
 import { parseMailEnvelope, verifyMailSource, type Mailbox } from './collab/mailbox.js';
 import { COMPACT_WINDOW_MAX, COMPACT_WINDOW_MIN, HttpError, SKILL_NAME_RE, TOOL_NAME_RE, AGENT_NAME_RE, parseSubagents, sanitizeCompactWindow } from './workspaces.js';
@@ -177,6 +178,8 @@ export interface HttpDeps {
   tailnetApi?: TailnetApi;
   /** 工具箱「文件传输」（Taildrop，见 tailnet/transfer.ts）；不传则 /api/transfer/* 返回 404 */
   transfer?: TransferService;
+  /** Tailscale 设备「远程连接」（见 tailnet/remote.ts）；不传时有 tailnetNodes 就按默认创建，都没有则 /api/remote/* 返回 404 */
+  remoteDesktop?: RemoteDesktop;
   /** 跨机协同机器发现（见 collab/peers.ts）；不传则 /api/collab/peers 返回 404 */
   collabPeers?: CollabPeers;
   /** 跨机协作信箱（见 collab/mailbox.ts）；不传则 /api/collab/mail 返回 404 */
@@ -1652,6 +1655,67 @@ export function createHandler(deps: HttpDeps) {
     throw new HttpError(404, '未找到');
   }
 
+  const remoteDesktop = deps.remoteDesktop ?? (deps.tailnetNodes ? new RemoteDesktop({ nodes: deps.tailnetNodes }) : null);
+
+  /** 设备行「远程连接」：检测与 .rdp 下载任何已登录页面都能用；保存凭据、拉起客户端、安装只允许本机页面 */
+  async function remoteRoutes(req: IncomingMessage, res: ServerResponse, method: string, p: string): Promise<void> {
+    const rd = remoteDesktop;
+    if (!rd) throw new HttpError(404, '未找到');
+    const m = /^\/api\/remote\/([^/]+)\/(check|credential|connect|action|rdp)$/.exec(p);
+    if (!m) throw new HttpError(404, '未找到');
+    let nodeId: string;
+    try {
+      nodeId = decodeURIComponent(m[1]!);
+    } catch {
+      throw new HttpError(400, 'nodeId 不合法');
+    }
+    if (!/^[\w.:-]{1,128}$/.test(nodeId)) throw new HttpError(400, 'nodeId 不合法');
+    const op = m[2]!;
+    const local = fromLocal(req);
+    const localOnly = () => {
+      if (!local) throw new HttpError(403, '只能在 Cosyee 所在的电脑上操作');
+    };
+    try {
+      if (method === 'GET' && op === 'check') return sendJson(res, 200, await rd.check(nodeId, local));
+      if (method === 'GET' && op === 'rdp') {
+        const f = await rd.rdpFile(nodeId);
+        res.writeHead(200, {
+          'Content-Type': 'application/x-rdp; charset=utf-8',
+          'Content-Disposition': attachmentDisposition(f.name),
+          'Cache-Control': 'no-store',
+        });
+        res.end(f.content);
+        return;
+      }
+      if (op === 'credential' && method === 'POST') {
+        localOnly();
+        const body = await readJson(req);
+        return sendJson(res, 200, await rd.saveCredential(nodeId, { username: body.username, password: body.password }));
+      }
+      if (op === 'credential' && method === 'DELETE') {
+        localOnly();
+        return sendJson(res, 200, await rd.forgetCredential(nodeId));
+      }
+      if (op === 'connect' && method === 'POST') {
+        localOnly();
+        return sendJson(res, 200, await rd.connect(nodeId));
+      }
+      if (op === 'action' && method === 'POST') {
+        localOnly();
+        const body = await readJson(req);
+        const action = body.action;
+        if (action !== 'install-client' && action !== 'update-client' && action !== 'setup-ssh-key' && action !== 'install-host') {
+          throw new HttpError(400, 'action 不合法');
+        }
+        return sendJson(res, 200, rd.startAction(nodeId, action));
+      }
+    } catch (e) {
+      if (e instanceof RemoteError) throw new HttpError(e.status, e.message);
+      throw e;
+    }
+    throw new HttpError(405, '不支持的方法');
+  }
+
   async function transferRoutes(req: IncomingMessage, res: ServerResponse, method: string, p: string, q: URLSearchParams): Promise<void> {
     const tr = deps.transfer;
     if (!tr) throw new HttpError(404, '未找到');
@@ -2370,6 +2434,7 @@ export function createHandler(deps: HttpDeps) {
 
     if (p.startsWith('/api/tailnet/') || p === '/api/toolkit/agent/tailnet-cred') return tailnetRoutes(req, res, method, p, q);
     if (p.startsWith('/api/transfer/')) return transferRoutes(req, res, method, p, q);
+    if (p.startsWith('/api/remote/')) return remoteRoutes(req, res, method, p);
     if (p.startsWith('/api/collab/')) return collabRoutes(req, res, method, p, q);
     if (p === '/api/design' || p.startsWith('/api/design/')) return designRoutes(req, res, method, p, q);
 

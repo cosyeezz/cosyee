@@ -2,8 +2,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import type { TailnetAuthKey, TailnetCredInfo, TailnetDevice, TailnetDeviceList } from '@cosyee/shared';
+import type { RemoteCheck, TailnetAuthKey, TailnetCredInfo, TailnetDevice, TailnetDeviceList } from '@cosyee/shared';
 import TailnetPanel, {
+  type TailnetPanelClient,
   expiringLabel,
   filterDevices,
   offlineText,
@@ -695,5 +696,197 @@ describe('TailnetPanel', () => {
     expect(document.body.querySelector('a[href]')).toBeNull();
     expect(document.body.textContent).not.toContain(authUrl);
     expect(document.body.textContent).not.toContain('打开登录');
+  });
+
+  describe('远程连接', () => {
+    const makeRemoteCheck = (o: Partial<RemoteCheck> = {}): RemoteCheck => ({
+      nodeId: 'n-home',
+      name: 'home-server',
+      host: '100.106.9.14',
+      dnsName: 'home-server.tail1a2b3.ts.net',
+      targetOs: 'Windows',
+      online: true,
+      local: true,
+      method: 'rdp',
+      port: 3389,
+      portOpen: true,
+      client: { name: '远程桌面连接', installed: true, version: null, latest: null, source: 'system' },
+      credential: { needed: true, username: true, password: true, saved: false, savedUser: null },
+      ready: false,
+      issues: [],
+      notes: [],
+      rdpDownload: true,
+      hostStatus: null,
+      job: null,
+      ...o,
+    });
+
+    const makeMockClient = (overrides: Partial<TailnetPanelClient> = {}): TailnetPanelClient => ({
+      tailnetCred: vi.fn(async () => credConfigured),
+      tailnetSaveCred: vi.fn(async () => credConfigured),
+      tailnetClearCred: vi.fn(async () => ({ ok: true as const })),
+      tailnetDevices: vi.fn(async () => managedList),
+      tailnetDeleteDevice: vi.fn(async () => ({ ok: true as const })),
+      tailnetRenameDevice: vi.fn(async () => ({ ok: true as const })),
+      tailnetSetKeyExpiry: vi.fn(async () => ({ ok: true as const })),
+      tailnetPruneDevices: vi.fn(async (days: number) => ({ days, deleted: [], failed: [] })),
+      tailnetCreateAuthKey: vi.fn(async () => {
+        throw new Error('unused');
+      }),
+      remoteCheck: vi.fn(async () => makeRemoteCheck()),
+      remoteSaveCredential: vi.fn(async () => ({ ok: true as const, message: '已保存' })),
+      remoteForgetCredential: vi.fn(async () => ({ ok: true as const, message: '已忘记' })),
+      remoteConnect: vi.fn(async () => ({ ok: true as const, message: '已拉起远程桌面' })),
+      remoteAction: vi.fn(async () => ({ ok: true as const, message: '已开始安装' })),
+      remoteRdpUrl: (nodeId: string) => `/api/remote/${encodeURIComponent(nodeId)}/rdp`,
+      ...overrides,
+    });
+
+    it('设备行 ⋯ 菜单首项显示「远程连接」（含本机），未提供 remoteCheck 时不显示', async () => {
+      const client = makeMockClient();
+      mount(<TailnetPanel open onClose={vi.fn()} client={client} />);
+      await flush();
+
+      await clickButton('更多操作：home-server');
+      const items = [...document.body.querySelectorAll('.cz-tn-menu [role="menuitem"]')].map((x) =>
+        (x.textContent ?? '').trim(),
+      );
+      expect(items[0]).toBe('远程连接');
+
+      await clickButton('更多操作：dane-pc');
+      const selfItems = [...document.body.querySelectorAll('.cz-tn-menu [role="menuitem"]')].map((x) =>
+        (x.textContent ?? '').trim(),
+      );
+      expect(selfItems[0]).toBe('远程连接');
+
+      unmount();
+
+      const noRemoteClient = makeMockClient({ remoteCheck: undefined });
+      mount(<TailnetPanel open onClose={vi.fn()} client={noRemoteClient} />);
+      await flush();
+      await clickButton('更多操作：home-server');
+      expect(document.body.querySelector('.cz-tn-menu')?.textContent).not.toContain('远程连接');
+    });
+
+    it('check 返回 ready=true 时直接调 remoteConnect 并提示，不显示表单卡片', async () => {
+      const remoteCheck = vi.fn(async () =>
+        makeRemoteCheck({
+          ready: true,
+          credential: { needed: true, username: true, password: true, saved: true, savedUser: 'dane' },
+        }),
+      );
+      const remoteConnect = vi.fn(async () => ({ ok: true as const, message: '已拉起远程桌面' }));
+      const client = makeMockClient({ remoteCheck, remoteConnect });
+
+      mount(<TailnetPanel open onClose={vi.fn()} client={client} />);
+      await flush();
+
+      await clickButton('更多操作：home-server');
+      await clickButton('远程连接');
+
+      expect(remoteCheck).toHaveBeenCalledWith('n-home');
+      expect(remoteConnect).toHaveBeenCalledWith('n-home');
+      expect(document.body.querySelector('section[aria-label^="远程连接"]')).toBeNull();
+      expect(document.body.textContent).toContain('已拉起远程桌面');
+    });
+
+    it('未保存凭据时显示账号+密码表单，提交后依次 remoteSaveCredential → check → remoteConnect', async () => {
+      const order: string[] = [];
+      let saved = false;
+      const remoteCheck = vi.fn(async () => {
+        order.push('check');
+        return makeRemoteCheck({
+          ready: saved,
+          credential: { needed: true, username: true, password: true, saved, savedUser: saved ? 'admin' : null },
+          issues: saved ? [] : [{ code: 'credential-missing', text: '尚未保存登录凭据' }],
+        });
+      });
+      const remoteSaveCredential = vi.fn(async (_nodeId: string, _input: { username: string; password?: string }) => {
+        order.push('save');
+        saved = true;
+        return { ok: true as const, message: '已保存' };
+      });
+      const remoteConnect = vi.fn(async () => {
+        order.push('connect');
+        return { ok: true as const, message: '连接成功' };
+      });
+      const client = makeMockClient({ remoteCheck, remoteSaveCredential, remoteConnect });
+
+      mount(<TailnetPanel open onClose={vi.fn()} client={client} />);
+      await flush();
+
+      await clickButton('更多操作：home-server');
+      await clickButton('远程连接');
+
+      const card = document.body.querySelector('section[aria-label="远程连接 home-server"]');
+      expect(card).not.toBeNull();
+      expect(card!.textContent).toContain('远程连接 · home-server');
+      const inputs = [...card!.querySelectorAll<HTMLInputElement>('input')];
+      expect(inputs).toHaveLength(2);
+      expect(inputs[1]!.type).toBe('password');
+      expect(inputs[1]!.getAttribute('autocomplete')).toBe('new-password');
+
+      await setInputValue(inputs[0]!, 'admin');
+      await setInputValue(inputs[1]!, 'secret123');
+      await clickButton('保存并连接');
+
+      expect(remoteSaveCredential).toHaveBeenCalledWith('n-home', { username: 'admin', password: 'secret123' });
+      expect(remoteConnect).toHaveBeenCalledWith('n-home');
+      expect(order).toEqual(['check', 'save', 'check', 'connect']);
+      expect(document.body.textContent).toContain('连接成功');
+    });
+
+    it('local=false 时不显示连接按钮和表单，显示 issues 文本、复制地址与下载 .rdp', async () => {
+      const remoteCheck = vi.fn(async () =>
+        makeRemoteCheck({
+          local: false,
+          ready: false,
+          rdpDownload: true,
+          issues: [{ code: 'not-local', text: '非本机访问，无法直接拉起客户端' }],
+        }),
+      );
+      const client = makeMockClient({ remoteCheck });
+
+      mount(<TailnetPanel open onClose={vi.fn()} client={client} />);
+      await flush();
+
+      await clickButton('更多操作：home-server');
+      await clickButton('远程连接');
+
+      const card = document.body.querySelector('section[aria-label="远程连接 home-server"]')!;
+      expect(card).not.toBeNull();
+      expect(card.textContent).toContain('非本机访问，无法直接拉起客户端');
+      expect(card.querySelector('form')).toBeNull();
+      const cardBtns = [...card.querySelectorAll('button')].map((b) => (b.textContent ?? '').trim());
+      expect(cardBtns).not.toContain('连接');
+      expect(cardBtns).toContain('复制地址');
+      const rdpLink = card.querySelector<HTMLAnchorElement>('a[download]');
+      expect(rdpLink).not.toBeNull();
+      expect(rdpLink!.textContent?.trim()).toBe('下载 .rdp');
+      expect(rdpLink!.getAttribute('href')).toBe('/api/remote/n-home/rdp');
+    });
+
+    it('issue 带 action 时点击按钮调用 remoteAction 并重新 check', async () => {
+      const remoteCheck = vi.fn(async () =>
+        makeRemoteCheck({
+          ready: false,
+          client: { name: 'RustDesk', installed: false, version: null, latest: '1.4.0', source: null },
+          credential: { needed: false, username: false, password: false, saved: false, savedUser: null },
+          issues: [{ code: 'client-missing', text: '本机未安装 RustDesk', action: 'install-client' }],
+        }),
+      );
+      const remoteAction = vi.fn(async () => ({ ok: true as const, message: '正在安装 RustDesk' }));
+      const client = makeMockClient({ remoteCheck, remoteAction });
+
+      mount(<TailnetPanel open onClose={vi.fn()} client={client} />);
+      await flush();
+
+      await clickButton('更多操作：home-server');
+      await clickButton('远程连接');
+      await clickButton('安装 RustDesk');
+
+      expect(remoteAction).toHaveBeenCalledWith('n-home', 'install-client');
+      expect(remoteCheck).toHaveBeenCalledTimes(2);
+    });
   });
 });
