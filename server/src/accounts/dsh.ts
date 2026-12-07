@@ -15,8 +15,12 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import type { AccountDedupeResult, AccountLogin, DshAccountEntry, DshAccountList, DshLoginMethod, DshQuota } from '@cosyee/shared';
+import type { AccountDedupeResult, AccountLastTest, AccountLogin, AccountTestResult, DshAccountEntry, DshAccountList, DshLoginMethod, DshQuota } from '@cosyee/shared';
+import { AcpPool } from '../delegate/acpPool.js';
 import { readDshVersion, resolveDsh } from '../delegate/dsh.js';
+import { dshAcpFlavor } from '../delegate/dshAcp.js';
+import { rejectPermissionResult } from '../translate/acpRunner.js';
+import type { Json } from '../transcript.js';
 import { dshAccountsRoot, pathKey } from '../paths.js';
 import { ACCOUNT_ID_RE, HttpError, effectiveDefaultAccount, type StateStore, type StoredAccount } from '../workspaces.js';
 import { ensureDshHome } from './dsh-env.js';
@@ -41,6 +45,15 @@ import {
   writeDshAccountMeta,
 } from './dsh-status.js';
 import { lstat, mkdirPrivate, replaceAuthFiles, safeRemoveAccountDir } from './fs.js';
+import {
+  TEST_PROMPT,
+  TEST_REPLY_MAX,
+  TEST_TIMEOUT_MS,
+  cleanupDshSessionFile,
+  cleanupSessionSoon,
+  pickDshTestModel,
+  toLastTest,
+} from './reset-probe.js';
 
 const LABEL_MAX = 40;
 /** 平台授权链接 10 分钟有效，这里取同样的上限 */
@@ -116,6 +129,9 @@ export interface DshAccountsDeps {
   now?: () => number;
   loginTimeoutMs?: number;
   requestTimeoutMs?: number;
+  /** 测试替换：执行一次性连通性测试 */
+  runTest?: (o: { binPath: string; account: DshAccountRef; signal: AbortSignal }) => Promise<AccountTestResult & { sessionId?: string }>;
+  testTimeoutMs?: number;
 }
 
 function newId(): string {
@@ -168,6 +184,8 @@ export class DshAccounts {
   private readonly cache = new Map<string, StatusCache>();
   private readonly gen = new Map<string, number>();
   private readonly probing = new Map<string, Promise<void>>();
+  private readonly testing = new Map<string, Promise<AccountTestResult>>();
+  private readonly lastTests = new Map<string, AccountLastTest>();
   private readonly lastRunRefresh = new Map<string, number>();
   private disposed = false;
   private readonly now: () => number;
@@ -177,6 +195,7 @@ export class DshAccounts {
   private readonly api: string;
   private readonly loginTimeoutMs: number;
   private readonly requestTimeoutMs: number;
+  private readonly testTimeoutMs: number;
 
   constructor(private readonly deps: DshAccountsDeps) {
     this.now = deps.now ?? Date.now;
@@ -186,6 +205,7 @@ export class DshAccounts {
     this.api = deps.apiOrigin ?? DSH_API_ORIGIN;
     this.loginTimeoutMs = deps.loginTimeoutMs ?? LOGIN_TIMEOUT_MS;
     this.requestTimeoutMs = deps.requestTimeoutMs ?? REQUEST_TIMEOUT_MS;
+    this.testTimeoutMs = deps.testTimeoutMs ?? TEST_TIMEOUT_MS;
   }
 
   private get s() {
@@ -383,7 +403,11 @@ export class DshAccounts {
     for (const e of kept) if (this.deps.store.isAccountDisabled('dsh', e.id)) e.disabled = true;
     for (const e of kept) e.showInQuota = this.deps.store.isShownInQuota('dsh', e.id);
     const defId = effectiveDefaultAccount(this.deps.store.state.delegateDefaultAccounts.dsh, kept);
-    for (const e of kept) if (e.id === defId) e.delegateDefault = true;
+    for (const e of kept) {
+      if (e.id === defId) e.delegateDefault = true;
+      const lt = this.lastTests.get(e.id);
+      if (lt) e.lastTest = { ...lt };
+    }
     return {
       installed: true,
       list: kept,
@@ -604,6 +628,7 @@ export class DshAccounts {
     this.deps.store.clearAccountDisabled('dsh', id);
     this.bumpGen(id);
     this.cache.delete(id);
+    this.lastTests.delete(id);
     this.syncActive();
   }
 
@@ -983,6 +1008,119 @@ export class DshAccounts {
     try {
       await safeRemoveAccountDir(dir, dshAccountsRoot());
     } catch { /* 留着也无害，下次启动超过 1 小时会被清理 */ }
+  }
+
+  /** 一次性连通性测试（disabled 允许，同账号并发去重；测完清理本次会话文件） */
+  testAccount(id: string): Promise<AccountTestResult> {
+    const a = this.find(id);
+    if (!a) return Promise.reject(new HttpError(404, '账号不存在'));
+    const binPath = this.resolveFn();
+    if (!binPath) return Promise.reject(new HttpError(503, '没有安装 DeepSeek Harness（dsh）'));
+    if (!this.isLoggedIn(a)) return Promise.reject(new HttpError(400, '该账号还没有登录'));
+
+    const existing = this.testing.get(id);
+    if (existing) return existing;
+
+    const ref: DshAccountRef = { id: a.id, dir: a.dir, label: a.label || this.cache.get(a.id)?.contact || undefined };
+    const p = this.execTestAccount(binPath, ref)
+      .then((res) => {
+        if (!this.disposed) {
+          this.lastTests.set(id, toLastTest(res, this.now()));
+          this.deps.onChanged?.();
+        }
+        return res;
+      })
+      .finally(() => {
+        if (this.testing.get(id) === p) this.testing.delete(id);
+      });
+    this.testing.set(id, p);
+    return p;
+  }
+
+  private async execTestAccount(binPath: string, ref: DshAccountRef): Promise<AccountTestResult> {
+    const startMs = this.now();
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), this.testTimeoutMs);
+    timer.unref?.();
+
+    if (this.deps.runTest) {
+      try {
+        const res = await this.deps.runTest({ binPath, account: ref, signal: ac.signal });
+        if (res.sessionId && ref.dir) cleanupDshSessionFile(ref.dir, res.sessionId);
+        const { sessionId: _s, ...out } = res;
+        return out;
+      } catch (e) {
+        return {
+          ok: false,
+          model: '',
+          ms: Math.max(0, this.now() - startMs),
+          error: ac.signal.aborted
+            ? `测试超时（${Math.round(this.testTimeoutMs / 1000)}s）`
+            : e instanceof Error ? e.message : String(e),
+        };
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    const testFlavor = {
+      ...dshAcpFlavor,
+      handlePermissionRequest: (params: Json) => rejectPermissionResult(params),
+      preparePromptText: (text: string) => text,
+    };
+    const pool = new AcpPool({ flavor: testFlavor });
+    const cwd = os.tmpdir();
+    let sid: string | undefined;
+    let chosenModel = '';
+    let actualModel = '';
+    let replyText = '';
+    try {
+      let modelList = null;
+      try {
+        modelList = await pool.models({ binPath, cwd, account: ref, signal: ac.signal });
+      } catch {
+        modelList = null;
+      }
+      const picked = pickDshTestModel(modelList);
+      chosenModel = picked.model ?? '';
+      const runRes = await pool.run({
+        binPath,
+        account: ref,
+        cwd,
+        prompt: TEST_PROMPT,
+        defaults: { model: picked.model, effort: picked.effort },
+        signal: ac.signal,
+        onSession: (s) => { sid = s; },
+        onModel: (m) => { actualModel = m.model; },
+        onUpdate: (u) => {
+          if (u?.sessionUpdate === 'agent_message_chunk' && u.content?.type === 'text' && typeof u.content.text === 'string') {
+            replyText += u.content.text;
+          }
+        },
+      });
+      const rawReply = (replyText || runRes.response || '').trim();
+      const reply = rawReply ? rawReply.slice(0, TEST_REPLY_MAX) : undefined;
+      return {
+        ok: true,
+        model: actualModel || chosenModel,
+        ms: Math.max(0, this.now() - startMs),
+        ...(reply ? { reply } : {}),
+      };
+    } catch (e) {
+      return {
+        ok: false,
+        model: actualModel || chosenModel,
+        ms: Math.max(0, this.now() - startMs),
+        error: ac.signal.aborted
+          ? `测试超时（${Math.round(this.testTimeoutMs / 1000)}s）`
+          : e instanceof Error ? e.message : String(e),
+      };
+    } finally {
+      clearTimeout(timer);
+      if (sid) pool.forgetSession(ref.id, sid);
+      pool.dispose(true);
+      if (sid && ref.dir) { const dir = ref.dir, s = sid; cleanupSessionSoon(() => cleanupDshSessionFile(dir, s)); }
+    }
   }
 
   dispose(): void {

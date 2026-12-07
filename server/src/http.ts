@@ -547,6 +547,25 @@ export function createHandler(deps: HttpDeps) {
       const r = await accounts.modelList({ id: body.id, baseUrl: body.baseUrl, apiKey: body.apiKey, authType: body.authType });
       return sendJson(res, 200, r);
     }
+    if (method === 'POST' && p === '/api/accounts/test') {
+      const body = await readJson(req);
+      const id = typeof body.id === 'string' ? body.id : typeof body.account === 'string' ? body.account : null;
+      if (!id) throw new HttpError(400, '缺少 id');
+      return sendJson(res, 200, await accounts.testAccount(id));
+    }
+    if (method === 'POST' && p === '/api/accounts/reset-probe') {
+      const body = await readJson(req);
+      const id = typeof body.id === 'string' ? body.id : typeof body.account === 'string' ? body.account : null;
+      if (!id) throw new HttpError(400, '缺少 id');
+      if (typeof body.enabled !== 'boolean') throw new HttpError(400, 'enabled 必须是布尔值');
+      return sendJson(res, 200, accounts.setResetProbe(id, body.enabled));
+    }
+    if (method === 'POST' && p === '/api/accounts/reset-probe/run') {
+      const body = await readJson(req);
+      const id = typeof body.id === 'string' ? body.id : typeof body.account === 'string' ? body.account : null;
+      if (!id) throw new HttpError(400, '缺少 id');
+      return sendJson(res, 200, accounts.runResetProbe(id));
+    }
     throw new HttpError(404, '未找到');
   }
 
@@ -660,6 +679,11 @@ export function createHandler(deps: HttpDeps) {
       cb.setLabel(body.id, body.label);
       return sendJson(res, 200, { ok: true });
     }
+    if (method === 'POST' && p === '/api/codebuddy-accounts/test') {
+      const body = await readJson(req);
+      if (typeof body.id !== 'string') throw new HttpError(400, '缺少 id');
+      return sendJson(res, 200, await cb.testAccount(body.id));
+    }
     throw new HttpError(404, '未找到');
   }
 
@@ -723,6 +747,11 @@ export function createHandler(deps: HttpDeps) {
       cb.setLabel(body.id, body.label);
       return sendJson(res, 200, { ok: true });
     }
+    if (method === 'POST' && p === '/api/dsh-accounts/test') {
+      const body = await readJson(req);
+      if (typeof body.id !== 'string') throw new HttpError(400, '缺少 id');
+      return sendJson(res, 200, await cb.testAccount(body.id));
+    }
     throw new HttpError(404, '未找到');
   }
 
@@ -768,6 +797,22 @@ export function createHandler(deps: HttpDeps) {
       if (typeof body.id !== 'string') throw new HttpError(400, '缺少 id');
       codex.setLabel(body.id, body.label);
       return sendJson(res, 200, { ok: true });
+    }
+    if (method === 'POST' && p === '/api/codex-accounts/test') {
+      const body = await readJson(req);
+      if (typeof body.id !== 'string') throw new HttpError(400, '缺少 id');
+      return sendJson(res, 200, await codex.testAccount(body.id));
+    }
+    if (method === 'POST' && p === '/api/codex-accounts/reset-probe') {
+      const body = await readJson(req);
+      if (typeof body.id !== 'string') throw new HttpError(400, '缺少 id');
+      if (typeof body.enabled !== 'boolean') throw new HttpError(400, 'enabled 必须是布尔值');
+      return sendJson(res, 200, codex.setResetProbe(body.id, body.enabled));
+    }
+    if (method === 'POST' && p === '/api/codex-accounts/reset-probe/run') {
+      const body = await readJson(req);
+      if (typeof body.id !== 'string') throw new HttpError(400, '缺少 id');
+      return sendJson(res, 200, codex.runResetProbe(body.id));
     }
     throw new HttpError(404, '未找到');
   }
@@ -827,6 +872,11 @@ export function createHandler(deps: HttpDeps) {
       if (typeof body.id !== 'string') throw new HttpError(400, '缺少 id');
       pi.setLabel(body.id, body.label);
       return sendJson(res, 200, { ok: true });
+    }
+    if (method === 'POST' && p === '/api/pi-accounts/test') {
+      const body = await readJson(req);
+      if (typeof body.id !== 'string') throw new HttpError(400, '缺少 id');
+      return sendJson(res, 200, await pi.testAccount(body.id));
     }
     throw new HttpError(404, '未找到');
   }

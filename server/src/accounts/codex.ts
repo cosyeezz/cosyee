@@ -7,11 +7,11 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { AccountDedupeResult, AccountLogin, CodexAccountEntry, CodexAccountList, CodexLoginMethod, CodexQuota, LedgerAccountKind } from '@cosyee/shared';
+import type { AccountDedupeResult, AccountLastTest, AccountLogin, AccountTestResult, CodexAccountEntry, CodexAccountList, CodexLoginMethod, CodexQuota, LedgerAccountKind, ResetProbeStatus } from '@cosyee/shared';
 import { killTree, spawnSpec } from '../claude/bin.js';
 import { sanitizeLogLine } from '../delegate/agyCli.js';
 import { type CodexInfo, resolveCodexInfo } from '../delegate/codex.js';
-import type { CodexAccountRef, CodexAccountSource } from '../delegate/codexAppServer.js';
+import { type CodexAccountRef, type CodexAccountSource, CodexPool } from '../delegate/codexAppServer.js';
 import { type CodexAccountInfo, N } from '../delegate/codexProtocol.js';
 import { JsonRpcConnection } from '../delegate/jsonRpc.js';
 import { recordCodexRateLimits } from '../ledger/collect/codex.js';
@@ -30,6 +30,19 @@ import {
 } from './codex-status.js';
 import { lstat, mkdirPrivate, replaceAuthFiles as replaceAuthFilesIn, safeRemoveAccountDir } from './fs.js';
 import { DEFAULT_ID, stripAnsi } from './index.js';
+import {
+  ResetProbeScheduler,
+  TEST_PROMPT,
+  TEST_REPLY_MAX,
+  TEST_TIMEOUT_MS,
+  cleanupCodexSessionFile,
+  cleanupSessionSoon,
+  codexQuotaToSnapshot,
+  pickCodexTestModel,
+  readResetProbeEnabled,
+  toLastTest,
+  writeResetProbeEnabled,
+} from './reset-probe.js';
 
 const LABEL_MAX = 40;
 const LOGIN_TIMEOUT_MS = 10 * 60_000;
@@ -72,6 +85,13 @@ export interface CodexAccountsDeps {
   loginTimeoutMs?: number;
   /** 测试替换：进程环境基底 */
   baseEnv?: NodeJS.ProcessEnv;
+  /** 测试替换：执行一次性连通性测试 */
+  runTest?: (o: { execPath: string; account: CodexAccountRef; isSubscription: boolean; signal: AbortSignal }) => Promise<AccountTestResult & { quota?: CodexQuota | null; threadId?: string }>;
+  /** 测试替换：连通性测试超时 */
+  testTimeoutMs?: number;
+  /** 测试替换：重置探测调度定时器 */
+  setTimer?: (fn: () => void, ms: number) => unknown;
+  clearTimer?: (handle: unknown) => void;
 }
 
 interface ProbeCache {
@@ -198,12 +218,16 @@ export class CodexAccounts implements CodexAccountSource {
   private disposed = false;
   private readonly cache = new Map<string, ProbeCache>();
   private readonly probing = new Map<string, Promise<void>>();
+  private readonly testing = new Map<string, Promise<AccountTestResult & { quota?: CodexQuota | null }>>();
+  private readonly lastTests = new Map<string, AccountLastTest>();
   private readonly now: () => number;
   private readonly resolveFn: () => CodexInfo | null;
   private readonly defaultHomeFn: () => string;
   private readonly accountsRootFn: () => string;
   private readonly loginTimeoutMs: number;
+  private readonly testTimeoutMs: number;
   private readonly baseEnv: NodeJS.ProcessEnv;
+  private readonly resetProbe: ResetProbeScheduler<AccountTestResult & { quota?: CodexQuota | null }>;
 
   constructor(private readonly deps: CodexAccountsDeps) {
     this.now = deps.now ?? Date.now;
@@ -211,7 +235,22 @@ export class CodexAccounts implements CodexAccountSource {
     this.accountsRootFn = deps.accountsRoot ?? codexAccountsRoot;
     this.defaultHomeFn = deps.baseHome ?? (() => codexDefaultAccountHome(this.accountsRootFn()));
     this.loginTimeoutMs = deps.loginTimeoutMs ?? LOGIN_TIMEOUT_MS;
+    this.testTimeoutMs = deps.testTimeoutMs ?? TEST_TIMEOUT_MS;
     this.baseEnv = deps.baseEnv ?? process.env;
+    this.resetProbe = new ResetProbeScheduler<AccountTestResult & { quota?: CodexQuota | null }>({
+      testAccount: (id) => this.runTestAccount(id, false),
+      readWindow: async (id) => {
+        const q = await this.refreshQuotaNow(id);
+        return codexQuotaToSnapshot(q, this.now());
+      },
+      getCachedWindow: (id) => codexQuotaToSnapshot(this.cache.get(id)?.quota ?? null, this.now()),
+      extractWindow: (res, at) => codexQuotaToSnapshot(res.quota, at),
+      defaultWindow: '5h',
+      onChanged: () => this.notify(),
+      now: this.now,
+      setTimer: deps.setTimer,
+      clearTimer: deps.clearTimer,
+    });
   }
 
   private get s() {
@@ -302,6 +341,14 @@ export class CodexAccounts implements CodexAccountSource {
     }
     if (dirty) this.deps.store.save();
     this.cleanupOrphanDirs();
+    // 恢复 Codex 订阅账号的重置探测开关
+    const allIds = [DEFAULT_ID, ...this.s.list.map((a) => a.id)];
+    for (const id of allIds) {
+      const dir = this.dirForMeta(id);
+      if (!dir || !hasCodexAuthFile(dir)) continue;
+      if (this.accountKind(id) === 'api') continue;
+      if (readResetProbeEnabled(dir)) this.resetProbe.setEnabled(id, true);
+    }
   }
 
   private cleanupOrphanDirs(): void {
@@ -605,7 +652,14 @@ export class CodexAccounts implements CodexAccountSource {
     for (const e of kept) if (this.deps.store.isAccountDisabled('codex', e.id)) e.disabled = true;
     for (const e of kept) e.showInQuota = this.deps.store.isShownInQuota('codex', e.id);
     const defId = effectiveDefaultAccount(this.deps.store.state.delegateDefaultAccounts.codex, kept);
-    for (const e of kept) if (e.id === defId) e.delegateDefault = true;
+    for (const e of kept) {
+      if (e.id === defId) e.delegateDefault = true;
+      if (e.loggedIn !== false && e.authMode !== 'apiKey') {
+        e.resetProbe = this.resetProbe.statusOf(e.id);
+      }
+      const lt = this.lastTests.get(e.id);
+      if (lt) e.lastTest = { ...lt };
+    }
     return {
       installed: true,
       list: kept,
@@ -657,6 +711,8 @@ export class CodexAccounts implements CodexAccountSource {
     }
     await safeRemoveAccountDir(a.dir, this.accountsRootFn());
     this.cache.delete(id);
+    this.resetProbe.remove(id);
+    this.lastTests.delete(id);
     this.s.list = this.s.list.filter((x) => x.id !== id);
     this.deps.store.clearDelegateDefaultAccount('codex', id);
     this.deps.store.clearAccountDisabled('codex', id);
@@ -1095,8 +1151,188 @@ export class CodexAccounts implements CodexAccountSource {
     } catch { /* 下次启动超过 1 小时会被清理 */ }
   }
 
+  // ───────────── 连通性测试与重置探测 ─────────────
+
+  /** 立即刷新单账号限额（不走 TTL，更新缓存） */
+  private async refreshQuotaNow(id: string): Promise<CodexQuota | null> {
+    if (this.disposed) return null;
+    const info = this.resolveFn();
+    const acc = this.accountFor(id);
+    if (!info || !acc || !acc.dir || !hasCodexAuthFile(acc.dir)) return null;
+    if (this.accountKind(id) === 'api') return null;
+    if (!this.deps.readRateLimits) return this.cache.get(id)?.quota ?? null;
+    try {
+      const raw = await this.deps.readRateLimits({ execPath: info.execPath, cwd: os.tmpdir(), account: acc });
+      const quota = parseCodexRateLimits(raw, this.now());
+      if (quota) {
+        this.noteRateLimits(id, raw);
+        return quota;
+      }
+    } catch { /* ignore */ }
+    return this.cache.get(id)?.quota ?? null;
+  }
+
+  /** 一次性连通性测试（支持订阅与 API Key，disabled 允许，同账号并发去重） */
+  testAccount(id: string): Promise<AccountTestResult> {
+    return this.runTestAccount(id, true).then(({ quota: _q, ...res }) => res);
+  }
+
+  private runTestAccount(id: string, manual: boolean): Promise<AccountTestResult & { quota?: CodexQuota | null }> {
+    const acc = this.accountFor(id);
+    if (!acc || !acc.dir) return Promise.reject(new HttpError(404, '账号不存在'));
+    const info = this.resolveFn();
+    if (!info) return Promise.reject(new HttpError(503, '没有安装 Codex CLI'));
+    if (!hasCodexAuthFile(acc.dir)) return Promise.reject(new HttpError(400, '该账号还没有登录'));
+
+    const existing = this.testing.get(id);
+    if (existing) return existing;
+
+    const isSub = this.accountKind(id) !== 'api';
+    const p = this.execTestAccount(info.execPath, acc, isSub)
+      .then((res) => {
+        if (!this.disposed) {
+          this.lastTests.set(id, toLastTest(res, this.now()));
+          if (manual && isSub) {
+            this.resetProbe.noteManualTest(id, res);
+          } else {
+            this.notify();
+          }
+        }
+        return res;
+      })
+      .finally(() => {
+        if (this.testing.get(id) === p) this.testing.delete(id);
+      });
+    this.testing.set(id, p);
+    return p;
+  }
+
+  private async execTestAccount(
+    execPath: string,
+    acc: CodexAccountRef,
+    isSub: boolean,
+  ): Promise<AccountTestResult & { quota?: CodexQuota | null }> {
+    const startMs = this.now();
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), this.testTimeoutMs);
+    timer.unref?.();
+
+    if (this.deps.runTest) {
+      try {
+        const res = await this.deps.runTest({ execPath, account: acc, isSubscription: isSub, signal: ac.signal });
+        if (res.threadId && acc.dir) cleanupCodexSessionFile(acc.dir, res.threadId);
+        if (res.quota) {
+          const prev = this.cache.get(acc.id);
+          if (prev) {
+            prev.quota = res.quota;
+            prev.quotaAt = res.quota.fetchedAt;
+          }
+        }
+        const { threadId: _t, ...out } = res;
+        return out;
+      } catch (e) {
+        return {
+          ok: false,
+          model: '',
+          ms: Math.max(0, this.now() - startMs),
+          error: ac.signal.aborted
+            ? `测试超时（${Math.round(this.testTimeoutMs / 1000)}s）`
+            : e instanceof Error ? e.message : String(e),
+        };
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    const cwd = os.tmpdir();
+    const pool = new CodexPool({ baseEnv: this.baseEnv });
+    let threadId: string | undefined;
+    let chosenModel = '';
+    let actualModel = '';
+    let replyText = '';
+    let freshQuota: CodexQuota | null = null;
+    try {
+      let modelList = null;
+      try {
+        modelList = await pool.models({ execPath, cwd, account: acc });
+      } catch {
+        modelList = null;
+      }
+      const picked = pickCodexTestModel(modelList);
+      chosenModel = picked.model ?? '';
+      const runRes = await pool.run({
+        execPath,
+        cwd,
+        account: acc,
+        prompt: TEST_PROMPT,
+        defaults: { model: picked.model, effort: picked.effort },
+        signal: ac.signal,
+        onSession: (sid) => { threadId = sid; },
+        onModel: (m) => { actualModel = m.model; },
+        onUpdate: (u) => {
+          if (u?.sessionUpdate === 'agent_message_chunk' && u.content?.type === 'text' && typeof u.content.text === 'string') {
+            replyText += u.content.text;
+          }
+        },
+      });
+      const rawReply = (replyText || runRes.response || '').trim();
+      const reply = rawReply ? rawReply.slice(0, TEST_REPLY_MAX) : undefined;
+      if (isSub) {
+        try {
+          const rawRl = await pool.readRateLimitsRaw({ execPath, cwd, account: acc });
+          freshQuota = parseCodexRateLimits(rawRl, this.now());
+          if (freshQuota) this.noteRateLimits(acc.id, rawRl);
+        } catch { /* ignore */ }
+      }
+      return {
+        ok: true,
+        model: actualModel || chosenModel,
+        ms: Math.max(0, this.now() - startMs),
+        ...(reply ? { reply } : {}),
+        quota: freshQuota ?? this.cache.get(acc.id)?.quota ?? null,
+      };
+    } catch (e) {
+      return {
+        ok: false,
+        model: actualModel || chosenModel,
+        ms: Math.max(0, this.now() - startMs),
+        error: ac.signal.aborted
+          ? `测试超时（${Math.round(this.testTimeoutMs / 1000)}s）`
+          : e instanceof Error ? e.message : String(e),
+        quota: this.cache.get(acc.id)?.quota ?? null,
+      };
+    } finally {
+      clearTimeout(timer);
+      if (threadId) pool.forgetSession(acc.id, threadId);
+      pool.dispose(true);
+      if (threadId && acc.dir) { const dir = acc.dir, t = threadId; cleanupSessionSoon(() => cleanupCodexSessionFile(dir, t)); }
+    }
+  }
+
+  /** 开关 Codex 订阅账号的重置探测 */
+  setResetProbe(id: string, enabled: boolean): CodexAccountList {
+    const acc = this.accountFor(id);
+    if (!acc || !acc.dir) throw new HttpError(404, '账号不存在');
+    if (this.accountKind(id) === 'api') throw new HttpError(400, '只有 Codex 订阅账号支持重置探测');
+    if (enabled && !hasCodexAuthFile(acc.dir)) throw new HttpError(400, '该账号还没有登录');
+    writeResetProbeEnabled(acc.dir, enabled);
+    this.resetProbe.setEnabled(id, enabled);
+    return this.list({ probe: false });
+  }
+
+  /** 手动立即执行一轮 Codex 订阅账号的重置探测 */
+  runResetProbe(id: string): ResetProbeStatus {
+    const acc = this.accountFor(id);
+    if (!acc || !acc.dir) throw new HttpError(404, '账号不存在');
+    if (!this.resolveFn()) throw new HttpError(503, '没有安装 Codex CLI');
+    if (this.accountKind(id) === 'api') throw new HttpError(400, '只有 Codex 订阅账号支持重置探测');
+    if (!hasCodexAuthFile(acc.dir)) throw new HttpError(400, '该账号还没有登录');
+    return this.resetProbe.runNow(id);
+  }
+
   dispose(): void {
     this.disposed = true;
+    this.resetProbe.dispose();
     if (this.login && this.busy()) {
       const job = this.login;
       job.cancelled = true;

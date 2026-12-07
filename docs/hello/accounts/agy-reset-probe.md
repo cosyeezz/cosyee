@@ -1,23 +1,39 @@
 ---
 paths:
+  - server/src/accounts/reset-probe.ts
   - server/src/accounts/agy.ts
   - server/src/accounts/agy-reset-probe.ts
+  - server/src/accounts/index.ts
+  - server/src/accounts/codex.ts
+  - server/src/accounts/codebuddy.ts
+  - server/src/accounts/dsh.ts
+  - server/src/accounts/pi.ts
   - server/src/http.ts
   - shared/src/protocol.ts
+  - web/src/core/api.ts
   - web/src/ui/sidebar/AccountManager.tsx
   - web/src/ui/sidebar/AccountManagerRow.tsx
+  - web/src/ui/sidebar/AccountMenu.tsx
 ---
 
 ## 概要
 
-- **测试连通性（`AgyAccounts.testAccount` / `POST /api/agy-accounts/test`）**：不复用 `probeDir` 的 TTL 缓存，按同账号并发去重，允许对 `disabled` 账号执行。起一次性 `agy acp`（复用 `probeDir` 的 spawn 与清理，结束后杀进程并清 `conversations/<sid>.db*` 与 `brain/<sid>`），执行 `initialize` → `session/new` → 选模型 → `session/set_model` → `session/prompt`（固定英文短问候 `Hi! Please reply with just "OK".`，超时 60s），回复含 `agyQuotaError` / `agyUpstreamError` 算失败；进程存活期间调用 `readStatus` 回读最新额度并更新 `list` 缓存，返回 `{ ok, model, ms, reply(截断 200 字), error, quota }`。
-- **模型选择规则（`pickAgyTestModel`）**：只考虑 Gemini 组模型（`id` 以 `gemini-` 开头且不含 `orchestrator`），用 `findPrice(BUILTIN_PRICES)` 按 `input + output` 最低选基础模型，强度取最低档（`low`）；都查不到价格时退回 `gemini-4-hydrogen-low`，再不行用 `currentModelId`。
-- **窗口固定语义与重置探测（`AgyResetProbeScheduler` / `POST /api/agy-accounts/reset-probe`）**：Gemini 额度窗口只有发出真实模型请求后才开始计时（`resetsAt` 固定），未开始计时的窗口每次读取 `resetsAt` 会随读取时刻漂移。**目标窗口规则**：Gemini 组有 `5h` 桶时用 `5h`，否则（如 Starter 计划只有 `weekly` 桶）用 `weekly`；发送后的检测里只要 `5h` 桶出现就立即切换为 `5h` 作目标。每账号独立开关（默认关，持久化在 `<accountDir>/cosyee-reset-probe.json`，进程重启 `init()` 重算计划）：
-  - 判定已固定：同窗口两次读取（间隔 ≥ 50s）`resetsAt` 差值 ≤ 30s；首次开启只有一次读数时，`5h` 按 `resetsAt ≤ 读取时刻 + 5h − 2min`、`weekly` 按 `resetsAt ≤ 读取时刻 + 7d − 2min` 判已固定。
-  - 调度节奏：目标窗口已固定且在未来 → 定时到 `resetsAt + 10s` 发一次 `testAccount`；无目标桶 / 未固定 / 已过期 → 立即发一次。发完后每 1 分钟读一次额度，某次确认已固定则按新 `resetsAt + 10s` 排下一轮；连续 3 次未固定或测试失败 → 进入 `warn` 告警（按目标窗口提示「5h 窗口未固定」或「周窗口未固定」）并停止本账号调度（开关保持开启，用户再点测试或重新开关恢复）。Gemini `weekly` 已用 ≥ 100% 时不发请求，等到 `weekly.resetsAt` 再重算。
-- **手动探测（`AgyResetProbeScheduler.runNow` / `AgyAccounts.runResetProbe` / `POST /api/agy-accounts/reset-probe/run`）**：不依赖「重置探测」开关，调用后立即返回更新后的 `AgyResetProbeStatus`（进入 `sending` → `testAccount` → `checking` 每分钟 `readQuota` 最多 3 次，与自动探测共用固定判定与 5h 出现即切换目标窗口逻辑）；同账号已在 `sending` / `checking` 时直接返回当前状态不重复发送。结束后记录 `lastRun`（`{ at, ok, window, resetsAt? | error? }`）：开关开启时固定成功按现有逻辑排下一轮 `waiting`、失败/未固定进 `warn`；开关关闭时回 `idle` 并保留 `lastRun` 供界面展示。手动探测进行中切换开关不打断本轮检测，结束后按最新开关状态决定去向。
-- **前端**：`AgyAccountEntry.resetProbe`（含 `window: '5h' | 'weekly'` 与 `lastRun?`）随 `GET /api/agy-accounts` 下发，服务端每次状态推进通过既有 `onChanged` → `agy.changed` → `version` 推送刷新列表（无需额外轮询）；管理账号 agy 行展开区常显「手动探测」按钮（`⋯` 菜单也有同名项，以及「测试连通性」和勾选式「重置探测」），进行中按钮禁用并显示「探测中…」，行内展示「已发送请求…」「检测 5h 窗口 / 周窗口 n/3…」「…已固定 · 重置 HH:MM（跨天带月/日）」或「探测失败：原因」/ 未固定告警。
+- **通用测试连通性与重置探测调度（`server/src/accounts/reset-probe.ts`）**：
+  - 统一协议类型：`AccountTestResult`、`AccountLastTest`、`ResetProbeState`、`ResetProbeWindow`、`ResetProbeLastRun`、`ResetProbeStatus`（`Agy*` 旧名保留为类型别名）。所有类型 `testAccount(id)` 均支持 `disabled` 账号、同账号并发去重（`testing` Map）、固定英文短问候 `TEST_PROMPT = 'Hi! Please reply with just "OK".'`、超时 60s、回复截断 200 字、错误码 404（不存在）/ 503（未装 CLI）/ 400（未登录），测完写 `lastTest` 并经既有 `onChanged` 推送刷新列表。
+  - **各类型测试路径与最便宜模型规则**：
+    - **Antigravity（`AgyAccounts.testAccount`）**：一次性 `agy acp`，`pickAgyTestModel` 取非 orchestrator Gemini 组 `findPrice` 最小 + 最低强度，退回 `gemini-4-hydrogen-low` / `currentModelId`；进程退出前 `readStatus` 回读额度，退出后清 `conversations/<sid>.db*` 与 `brain/<sid>`。
+    - **Claude 订阅 / API Key / Kiro / CodeBuddy 主代理（`Accounts.testAccount`）**：一次性 `claude -p --no-session-persistence`（不留会话文件），`--settings` 关思考与 CLAUDE.md；`pickClaudeTestModel` 有映射时按目标模型 `findPrice` 取最小，查不到退回映射 `haiku` 别名 / 首个映射模型 / 默认；无映射按 `fetchCliModels` + `findPrice` 取最小（订阅退回 `haiku`）。
+    - **Codex 订阅 / API Key（`CodexAccounts.testAccount`）**：一次性 `CodexPool`（`codex app-server`），`pickCodexTestModel` 按 `pool.models` + `findPrice` 最小 + 最低 reasoning effort；订阅测完回读 `readRateLimitsRaw`；`cleanupCodexSessionFile` 删 `$CODEX_HOME/sessions/**/rollout-*<threadId>*.jsonl`。
+    - **CodeBuddy（`CodeBuddyAccounts.testAccount`）**：一次性 `AcpPool(codebuddyAcpFlavor)`（保留 `usage.quota` → `noteQuota` 副作用），`pickCodeBuddyTestModel` 按 `credits` 倍率取最小（免费 0 优先，不走 `findPrice`）+ 最低 effort；`cleanupCodeBuddySessionFile` 删 `.codebuddy/projects/<proj>/<sid>.jsonl`。
+    - **DeepSeek（`DshAccounts.testAccount`）**：一次性 `AcpPool(dshAcpFlavor)`，`pickDshTestModel` 按 `dshModelList` + `findPrice`（如 `deepseek-flash`）+ 最低 effort；`cleanupDshSessionFile` 删 `$DSH_HOME/sessions/` 中本次会话文件。
+    - **Pi（`PiAccounts.testAccount`）**：一次性 `PiRpcProcess`（`--no-session --thinking off` 不留文件），`pickPiTestModel` 按 `parsePiModels` + `findPrice` 取最小，无价格退回 `currentModelId`。
+    - 所有会话文件清理前经 `isPathInsideDir` + `realpathSync` 严格校验路径在账号目录内，拒绝 `..` 逃逸与符号链接。
+- **通用窗口重置探测调度器（`ResetProbeScheduler`）**：
+  - 适用范围：**Antigravity**（Gemini 组 5h 优先，无 5h 用 weekly；检测中 5h 出现即切换）、**Claude 订阅**（`claudeUsageToSnapshot`：`session` 5h，`resetsAt === null` 视为未固定）、**Codex 订阅**（`codexQuotaToSnapshot`：`primary` 5h，无 `primary` 用 `secondary` weekly，优先用 API 的 `windowMins`）。API Key / Kiro / CodeBuddy / DeepSeek / Pi 不支持探测（调用返回 400）。
+  - 固定判定：两次读取间隔 ≥ 50s 且 `resetsAt` 差 ≤ 30s；首次单读 `resetsAt ≤ readAt + 窗口长度 − 2min`。自动探测开关默认关，持久化在 `<accountDir>/cosyee-reset-probe.json`（Claude 默认账号在 `baseClaudeHome()`），`init()` 启动恢复；外层周窗口 ≥ 100% 时跳过发送等到重置。手动探测 `runNow` 不依赖开关，进行中切开关不打断本轮。
+- **路由**：`POST /api/accounts/{test,reset-probe,reset-probe/run}`、`POST /api/agy-accounts/{test,reset-probe,reset-probe/run}`、`POST /api/codex-accounts/{test,reset-probe,reset-probe/run}`、`POST /api/codebuddy-accounts/test`、`POST /api/dsh-accounts/test`、`POST /api/pi-accounts/test`。
+- **前端**：`AccountManager.tsx` 抽出共用 `renderProbeBar`；全部已登录账号行 `⋯` 菜单提供「测试连通性」并在行内展示「测试中…」「连通 · Xs · model」或失败原因；仅 Claude 订阅、Antigravity、Codex 订阅行常显「手动探测」按钮与 `⋯` 勾选式「自动探测」（默认关）及探测进度 / 固定结果 / 告警文案。
 
 ## 踩坑
 
-- `readStatus` 必须在杀掉 `agy acp` 进程之前调用，因为内置 language server 随 `agy acp` 一起退出。
+- `agy` 的 `readStatus` 必须在杀掉 `agy acp` 进程之前调用，因为内置 language server 随 `agy acp` 一起退出。

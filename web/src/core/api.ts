@@ -1,6 +1,6 @@
 // 前端访问后端的唯一入口。UI 组件只调用这里的函数；开发阶段可以用 web/src/mock 下的数据代替。
 import type {
-  AgyAccountList, AgyResetProbeStatus, AgyTestResult, HandoffChoice, HandoffPrefs, BrowserHistoryItem, BrowserMarks, CodeBuddyAccountList, CodeBuddyLoginMethod, DshAccountList, DshLoginMethod, DelegateAccountGroup, AccountFamily, DelegateBackendId, BrowserHover, BrowserPickResult, BrowserProfileStatus, BrowserStatus, CodexAccountList, CodexLoginMethod, PiAccountList, PiLoginMethod, DelegateModelList, Account, AccountDedupeResult, AccountList, AccountLogin, ApiAuthType, ApiModelListing, ApiModelMap, Bootstrap, CliModelList, BrowseDir, ComponentId, ComponentList, ComponentStatus, ClientMsg, ContextUsage, DeletedSession, ExecResult, ExecStreamMsg, FilePreview, KiroBalance, KiroLoginMethod, KiroStatus, ModelMapOptions, LedgerBackend, LedgerSummary, LedgerSummaryRange, LedgerWindowDetail, LedgerWindowKind, LedgerWindowList, PickedItem, PreviewInfo, PriceTable, ReplyMap, ServerMsg, SessionConfig, SessionDetail, SessionSummary, SessionUsage, SessionActivity as SessionActivitySummary, SkillContent, SkillDetail, SkillMode, SkillSaveResult, SpeechKind, SpeechSettingsPatch, SpeechSettingsView, SpeechStatus, SpeechTestOptions, SpeechTestResult, SpeechUsageKind, SpeechUsageView, SubagentConfig, SubagentMode, SubagentState, ToolProfileApply, ToolProfilePatch, TtsPrepared, SubagentCost, ToolStats, RecentCalls, UsageInfo, VideoSettings, VideoStatus, Workspace,
+  AccountTestResult, ResetProbeStatus, AgyAccountList, AgyResetProbeStatus, AgyTestResult, HandoffChoice, HandoffPrefs, BrowserHistoryItem, BrowserMarks, CodeBuddyAccountList, CodeBuddyLoginMethod, DshAccountList, DshLoginMethod, DelegateAccountGroup, AccountFamily, DelegateBackendId, BrowserHover, BrowserPickResult, BrowserProfileStatus, BrowserStatus, CodexAccountList, CodexLoginMethod, PiAccountList, PiLoginMethod, DelegateModelList, Account, AccountDedupeResult, AccountList, AccountLogin, ApiAuthType, ApiModelListing, ApiModelMap, Bootstrap, CliModelList, BrowseDir, ComponentId, ComponentList, ComponentStatus, ClientMsg, ContextUsage, DeletedSession, ExecResult, ExecStreamMsg, FilePreview, KiroBalance, KiroLoginMethod, KiroStatus, ModelMapOptions, LedgerBackend, LedgerSummary, LedgerSummaryRange, LedgerWindowDetail, LedgerWindowKind, LedgerWindowList, PickedItem, PreviewInfo, PriceTable, ReplyMap, ServerMsg, SessionConfig, SessionDetail, SessionSummary, SessionUsage, SessionActivity as SessionActivitySummary, SkillContent, SkillDetail, SkillMode, SkillSaveResult, SpeechKind, SpeechSettingsPatch, SpeechSettingsView, SpeechStatus, SpeechTestOptions, SpeechTestResult, SpeechUsageKind, SpeechUsageView, SubagentConfig, SubagentMode, SubagentState, ToolProfileApply, ToolProfilePatch, TtsPrepared, SubagentCost, ToolStats, RecentCalls, UsageInfo, VideoSettings, VideoStatus, Workspace,
   EvolveApplyInput, EvolveChange, EvolveGrowthOverview, EvolveIssue, EvolveIssueList, EvolveListResult, EvolveMemoryView, EvolveMetrics, EvolveProposal, EvolveReportInput, EvolveSkillRow, IssueLayer, IssueStatus, MonitorStats, ProposalDecision, NetworkFixPrompt, NetworkStatus, SessionUsageByAccount,
   TailnetAuthKey, TailnetAuthKeyInput, TailnetCredInfo, TailnetCredInput, TailnetDeviceList, TailnetOpResult, TailnetOverview, TailnetPruneResult, TransferRecord, TransferState, TransferTarget,
   CollabInfo, CollabPeersResponse, CollabSettings,
@@ -398,6 +398,9 @@ export const api = {
   groupModelMap: (tag: string) => req<{ tag: string; models: ApiModelMap | null; members: number; options: string[] }>('GET', `/api/accounts/group-model-map?${q({ tag })}`),
   /** 设置 / 清除（models = null）分组映射 */
   saveGroupModelMap: (tag: string, models: ApiModelMap | null) => req<{ ok: true }>('POST', '/api/accounts/group-model-map', { tag, models }),
+  testAccount: (id: string) => req<AccountTestResult>('POST', '/api/accounts/test', { id }),
+  setAccountResetProbe: (id: string, enabled: boolean) => req<AccountList>('POST', '/api/accounts/reset-probe', { id, enabled }),
+  runAccountResetProbe: (id: string) => req<ResetProbeStatus>('POST', '/api/accounts/reset-probe/run', { id }),
   /** Antigravity（agy）多账号：列表、切换、登录、授权码、取消、移除、改备注名 */
   agyAccounts: (refresh = false) => req<AgyAccountList>('GET', '/api/agy-accounts' + (refresh ? '?refresh=1' : '')),
   switchAgyAccount: (id: string) => req<{ ok: true }>('POST', '/api/agy-accounts/switch', { id }),
@@ -423,6 +426,7 @@ export const api = {
   removeCodeBuddyAccount: (id: string) => reqDetailed<{ ok: true }>('POST', '/api/codebuddy-accounts/remove', { id }),
   dedupeCodeBuddyAccounts: () => req<AccountDedupeResult>('POST', '/api/codebuddy-accounts/dedupe', {}),
   setCodeBuddyLabel: (id: string, label: string) => req<{ ok: true }>('POST', '/api/codebuddy-accounts/label', { id, label }),
+  testCodeBuddyAccount: (id: string) => req<AccountTestResult>('POST', '/api/codebuddy-accounts/test', { id }),
   /** 用这个 CodeBuddy 账号生成主代理账号（走本机 CodeBuddy 网关），返回主代理账号 id */
   addCodeBuddyMain: (id: string) => req<{ id: string }>('POST', `/api/codebuddy-accounts/${encodeURIComponent(id)}/main`, {}),
   /** DeepSeek Harness 多账号：列表、切换、登录（DeepSeek 账号网页登录 / API Key）、取消、移除、去重、改备注名 */
@@ -436,6 +440,7 @@ export const api = {
   removeDshAccount: (id: string) => reqDetailed<{ ok: true }>('POST', '/api/dsh-accounts/remove', { id }),
   dedupeDshAccounts: () => req<AccountDedupeResult>('POST', '/api/dsh-accounts/dedupe', {}),
   setDshLabel: (id: string, label: string) => req<{ ok: true }>('POST', '/api/dsh-accounts/label', { id, label }),
+  testDshAccount: (id: string) => req<AccountTestResult>('POST', '/api/dsh-accounts/test', { id }),
   /** OpenAI Codex 多账号：列表、切换、登录（设备码 / 浏览器 / API Key）、取消、移除、去重、改备注名 */
   codexAccounts: (refresh = false) =>
     req<CodexAccountList>('GET', refresh ? '/api/codex-accounts?refresh=1' : '/api/codex-accounts'),
@@ -447,6 +452,9 @@ export const api = {
   removeCodexAccount: (id: string) => reqDetailed<{ ok: true }>('POST', '/api/codex-accounts/remove', { id }),
   dedupeCodexAccounts: () => req<AccountDedupeResult>('POST', '/api/codex-accounts/dedupe', {}),
   setCodexLabel: (id: string, label: string) => req<{ ok: true }>('POST', '/api/codex-accounts/label', { id, label }),
+  testCodexAccount: (id: string) => req<AccountTestResult>('POST', '/api/codex-accounts/test', { id }),
+  setCodexResetProbe: (id: string, enabled: boolean) => req<CodexAccountList>('POST', '/api/codex-accounts/reset-probe', { id, enabled }),
+  runCodexResetProbe: (id: string) => req<ResetProbeStatus>('POST', '/api/codex-accounts/reset-probe/run', { id }),
   /** Pi 多账号：列表、切换、登录（订阅 OAuth / API Key / 自定义 OpenAI 兼容接口）、回答登录提问、取消、移除、去重、改备注名 */
   piAccounts: () => req<PiAccountList>('GET', '/api/pi-accounts'),
   switchPiAccount: (id: string) => req<{ ok: true }>('POST', '/api/pi-accounts/switch', { id }),
@@ -459,6 +467,7 @@ export const api = {
   removePiAccount: (id: string) => reqDetailed<{ ok: true }>('POST', '/api/pi-accounts/remove', { id }),
   dedupePiAccounts: () => req<AccountDedupeResult>('POST', '/api/pi-accounts/dedupe', {}),
   setPiLabel: (id: string, label: string) => req<{ ok: true }>('POST', '/api/pi-accounts/label', { id, label }),
+  testPiAccount: (id: string) => req<AccountTestResult>('POST', '/api/pi-accounts/test', { id }),
   /** 每日签到：获取概览（缓存或 refresh=1 强刷）、手动签到、切换自动签到 */
   checkinStatus: (refresh = false) =>
     req<CheckinOverview>('GET', refresh ? '/api/checkin?refresh=1' : '/api/checkin'),

@@ -6,7 +6,7 @@
 // 状态和接口调用都在这里，弹层和管理面板共用。
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import {
-  type Account, type AccountApiInfo, type AccountEntry, type AccountList, type ApiModelMap, type AccountLogin,
+  type Account, type AccountApiInfo, type AccountEntry, type AccountList, type AccountTestResult, type ApiModelMap, type AccountLogin,
   type AgyAccountEntry, type AgyAccountList, type AgyTestResult, type CodexAccountEntry, type CodexAccountList,
   type AccountFamily, type CodeBuddyAccountEntry, type CodeBuddyAccountList, type DelegateAccountGroup, type DshAccountEntry, type DshAccountList,
   type PiAccountEntry, type PiAccountList, type PiLoginMethod,
@@ -87,6 +87,8 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
   const [agySwitching, setAgySwitching] = useState<string | null>(null);
   const [agyTesting, setAgyTesting] = useState<Record<string, boolean>>({});
   const [agyTestResults, setAgyTestResults] = useState<Record<string, AgyTestResult>>({});
+  const [accountTesting, setAccountTesting] = useState<Record<string, boolean>>({});
+  const [accountTestResults, setAccountTestResults] = useState<Record<string, AccountTestResult>>({});
   const [codexSwitching, setCodexSwitching] = useState<string | null>(null);
   const [codebuddySwitching, setCodeBuddySwitching] = useState<string | null>(null);
   const [dshSwitching, setDshSwitching] = useState<string | null>(null);
@@ -672,6 +674,103 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
     }
   };
 
+  const testAnyAccount = async (family: AccountFamily, id: string) => {
+    const key = `${family}:${id}`;
+    setError(null);
+    setAccountTesting((prev) => ({ ...prev, [key]: true }));
+    try {
+      let res: AccountTestResult;
+      if (family === 'claude') {
+        res = await api.testAccount(id);
+        if (aliveRef.current) loadClaude();
+      } else if (family === 'agy') {
+        res = await api.testAgyAccount(id);
+        if (aliveRef.current) loadAgy();
+      } else if (family === 'codex') {
+        res = await api.testCodexAccount(id);
+        if (aliveRef.current) loadCodex();
+      } else if (family === 'codebuddy') {
+        res = await api.testCodeBuddyAccount(id);
+        if (aliveRef.current) loadCodeBuddy();
+      } else if (family === 'dsh') {
+        res = await api.testDshAccount(id);
+        if (aliveRef.current) loadDsh();
+      } else {
+        res = await api.testPiAccount(id);
+        if (aliveRef.current) loadPi();
+      }
+      if (aliveRef.current) {
+        setAccountTestResults((prev) => ({ ...prev, [key]: res }));
+      }
+    } catch (e) {
+      if (aliveRef.current) {
+        setAccountTestResults((prev) => ({
+          ...prev,
+          [key]: { ok: false, model: '', ms: 0, error: msg(e) },
+        }));
+      }
+    } finally {
+      if (aliveRef.current) {
+        setAccountTesting((prev) => {
+          const next = { ...prev };
+          delete next[key];
+          return next;
+        });
+      }
+    }
+  };
+
+  const toggleResetProbe = async (family: 'claude' | 'agy' | 'codex', id: string, enabled: boolean) => {
+    setError(null);
+    try {
+      if (family === 'claude') {
+        const next = await api.setAccountResetProbe(id, enabled);
+        if (aliveRef.current) setData(next);
+      } else if (family === 'codex') {
+        const next = await api.setCodexResetProbe(id, enabled);
+        if (aliveRef.current) setCodexData(next);
+      } else {
+        const next = await api.setAgyResetProbe(id, enabled);
+        if (aliveRef.current) setAgyData(next);
+      }
+    } catch (e) {
+      if (aliveRef.current) setError(msg(e));
+    }
+  };
+
+  const runResetProbe = async (family: 'claude' | 'agy' | 'codex', id: string) => {
+    setError(null);
+    try {
+      if (family === 'claude') {
+        const status = await api.runAccountResetProbe(id);
+        if (!aliveRef.current) return;
+        setData((prev) =>
+          prev
+            ? { ...prev, list: prev.list.map((item) => (item.id === id ? { ...item, resetProbe: status } : item)) }
+            : prev,
+        );
+      } else if (family === 'codex') {
+        const status = await api.runCodexResetProbe(id);
+        if (!aliveRef.current) return;
+        setCodexData((prev) =>
+          prev
+            ? { ...prev, list: prev.list.map((item) => (item.id === id ? { ...item, resetProbe: status } : item)) }
+            : prev,
+        );
+      } else {
+        const status = await api.runAgyResetProbe(id);
+        if (!aliveRef.current) return;
+        setAgyData((prev) =>
+          prev
+            ? { ...prev, list: prev.list.map((item) => (item.id === id ? { ...item, resetProbe: status } : item)) }
+            : prev,
+        );
+      }
+    } catch (e) {
+      if (aliveRef.current) setError(msg(e));
+    }
+  };
+
   const renameCodex = async (a: CodexAccountEntry, label: string) => {
     setError(null);
     try {
@@ -985,6 +1084,11 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
           onTestAgy={testAgy}
           onToggleAgyResetProbe={toggleAgyResetProbe}
           onRunAgyResetProbe={runAgyResetProbe}
+          accountTesting={accountTesting}
+          accountTestResults={accountTestResults}
+          onTestAccount={testAnyAccount}
+          onToggleResetProbe={toggleResetProbe}
+          onRunResetProbe={runResetProbe}
           onDedupeAgy={async () => {
             const r = await api.dedupeAgyAccounts();
             loadAgy();

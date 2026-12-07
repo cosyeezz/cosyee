@@ -6,7 +6,7 @@ import './AccountManager.css';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { KIROCLI_NOT_INSTALLED } from '@cosyee/shared';
-import type { AccountDedupeResult, AccountEntry, ApiModelMap, AccountFamily, AccountList, AgyAccountEntry, AgyAccountList, AgyTestResult, CodeBuddyAccountEntry, CodeBuddyAccountList, CodexAccountEntry, CodexAccountList, ComponentStatus, DelegateAccountGroup, DshAccountEntry, DshAccountList, PiAccountEntry, PiAccountList } from '@cosyee/shared';
+import type { AccountDedupeResult, AccountEntry, AccountLastTest, AccountTestResult, ApiModelMap, AccountFamily, AccountList, AgyAccountEntry, AgyAccountList, AgyTestResult, CodeBuddyAccountEntry, CodeBuddyAccountList, CodexAccountEntry, CodexAccountList, ComponentStatus, DelegateAccountGroup, DshAccountEntry, DshAccountList, PiAccountEntry, PiAccountList, ResetProbeStatus } from '@cosyee/shared';
 import { api } from '../../core/api';
 import { BrandIcon } from '../icons/BrandIcon';
 import { Icon } from '../icons/Icon';
@@ -96,6 +96,16 @@ export interface AccountManagerProps {
   onTestAgy?: (a: AgyAccountEntry) => void;
   onToggleAgyResetProbe?: (a: AgyAccountEntry, enabled: boolean) => void;
   onRunAgyResetProbe?: (a: AgyAccountEntry) => void;
+  /** 通用连通性测试进行中标记（key 为 `${family}:${id}`） */
+  accountTesting?: Record<string, boolean>;
+  /** 通用连通性测试本地结果缓存（key 为 `${family}:${id}`） */
+  accountTestResults?: Record<string, AccountTestResult>;
+  /** 通用连通性测试回调 */
+  onTestAccount?: (family: AccountFamily, id: string) => void;
+  /** 通用自动探测开关回调（Claude 订阅 / Antigravity / Codex 订阅） */
+  onToggleResetProbe?: (family: 'claude' | 'agy' | 'codex', id: string, enabled: boolean) => void;
+  /** 通用手动探测回调（Claude 订阅 / Antigravity / Codex 订阅） */
+  onRunResetProbe?: (family: 'claude' | 'agy' | 'codex', id: string) => void;
   onSwitchCodex?: (a: CodexAccountEntry) => void;
   onReloginCodex?: (a: CodexAccountEntry) => void;
   onRenameCodex?: (a: CodexAccountEntry, label: string) => Promise<boolean>;
@@ -407,10 +417,110 @@ export function AccountManager(p: AccountManagerProps) {
     onToggleQuota: (next: boolean) => p.onToggleQuota?.(family, id, next),
   });
 
+  const formatProbeTime = (at: number, nowMs: number): string => {
+    const d = new Date(at);
+    const hh = String(d.getHours()).padStart(2, '0');
+    const mm = String(d.getMinutes()).padStart(2, '0');
+    const cur = new Date(nowMs);
+    if (d.getFullYear() === cur.getFullYear() && d.getMonth() === cur.getMonth() && d.getDate() === cur.getDate()) {
+      return `${hh}:${mm}`;
+    }
+    return `${d.getMonth() + 1}/${d.getDate()} ${hh}:${mm}`;
+  };
+
+  const renderProbeBar = (opts: {
+    show: boolean;
+    rp?: ResetProbeStatus;
+    lastTest?: AccountLastTest;
+    isTesting: boolean;
+    localRes?: AccountTestResult;
+    onRunProbe?: () => void;
+    runProbeTitle?: string;
+  }): ReactNode => {
+    if (!opts.show) return null;
+    const rp = opts.rp;
+    const rpWinLabel = rp?.window === 'weekly' ? '周窗口' : '5h 窗口';
+    const isProbing = rp?.state === 'sending' || rp?.state === 'checking';
+    const lastTest = rp?.lastTest ?? opts.lastTest ?? (opts.localRes ? { ok: opts.localRes.ok, ms: opts.localRes.ms, model: opts.localRes.model, error: opts.localRes.error } : undefined);
+    const lastRun = rp?.lastRun;
+    const lrWinLabel = lastRun?.window === 'weekly' ? '周窗口' : '5h 窗口';
+    if (!opts.onRunProbe && !opts.isTesting && !isProbing && !lastTest && !lastRun && !rp?.enabled) return null;
+    return (
+      <div className="cz-am-probe">
+        {opts.onRunProbe && (
+          <Button
+            size="sm"
+            className="cz-am-probe__btn"
+            disabled={isProbing}
+            title={opts.runProbeTitle ?? '立即发送一次轻量请求并每分钟检测额度窗口是否固定'}
+            onClick={(e) => {
+              e.stopPropagation();
+              opts.onRunProbe?.();
+            }}
+          >
+            <Icon name="play" size={12} />
+            {isProbing ? '探测中…' : '手动探测'}
+          </Button>
+        )}
+        <div className="cz-am-detail__meta">
+          {rp?.state === 'sending' ? (
+            <span className="cz-am-probe-loading" role="status">
+              <span className="cz-am-skel" aria-hidden="true" />已发送请求…
+            </span>
+          ) : rp?.state === 'checking' ? (
+            <span className="cz-am-probe-loading" role="status">
+              <span className="cz-am-skel" aria-hidden="true" />检测 {rpWinLabel} {rp.checks ?? 0}/3…
+            </span>
+          ) : (
+            <>
+              {opts.isTesting ? (
+                <span className="cz-am-probe-loading" role="status">
+                  <span className="cz-am-skel" aria-hidden="true" />测试中…
+                </span>
+              ) : null}
+              {rp?.enabled && rp.state === 'warn' ? (
+                <span className="is-danger" role="alert">{rp.warning || `${rpWinLabel}未固定：连续 3 次检测重置时间未固定`}</span>
+              ) : lastRun ? (
+                lastRun.ok ? (
+                  <span className="cz-am-probe-ok">
+                    {lrWinLabel}已固定{lastRun.resetsAt ? ` · 重置 ${formatProbeTime(lastRun.resetsAt, now)}` : ''}
+                  </span>
+                ) : (
+                  <span className="is-danger" role="status">
+                    {lastRun.error
+                      ? (lastRun.error.includes('未固定') ? lastRun.error : `探测失败：${lastRun.error}`)
+                      : '探测失败'}
+                  </span>
+                )
+              ) : null}
+              {rp?.enabled && rp.state === 'waiting' && rp.nextAt && (
+                <span>下次探测 {formatProbeTime(rp.nextAt, now)}（{rpWinLabel}）</span>
+              )}
+              {!opts.isTesting && lastTest ? (
+                lastTest.ok ? (
+                  <span className="cz-am-probe-ok">
+                    连通 · {(lastTest.ms / 1000).toFixed(1)}s{lastTest.model ? ` · ${lastTest.model}` : ''}
+                  </span>
+                ) : (!lastRun || lastRun.ok) && !(rp?.enabled && rp.state === 'warn') ? (
+                  <span className="is-danger" role="status">失败：{lastTest.error || '测试失败'}</span>
+                ) : null
+              ) : null}
+            </>
+          )}
+        </div>
+      </div>
+    );
+  };
+
   const claudeRow = (a: AccountEntry): RowModel => {
     const kind = claudeKind(a);
     const title = entryTitle(a);
     const usable = claudeUsable(a, now);
+    const supportsProbe = kind === 'claude' && usable;
+    const rp = supportsProbe ? a.resetProbe : undefined;
+    const isProbing = rp?.state === 'sending' || rp?.state === 'checking';
+    const isTesting = !!p.accountTesting?.[`claude:${a.id}`];
+    const localRes = p.accountTestResults?.[`claude:${a.id}`];
     const sub = [
       a.label && a.label !== title ? a.label : null,
       a.api && !a.codebuddy && apiHost(a.api.baseUrl) !== title ? apiHost(a.api.baseUrl) : null,
@@ -423,6 +533,7 @@ export function AccountManager(p: AccountManagerProps) {
     const badges: RowBadge[] = [];
     if (usable && a.delegateDefault) badges.push({ text: '委派默认', tone: 'delegate' });
     if (kind === 'kiro' && usable && a.kiro?.kirocliDelegateDefault) badges.push({ text: 'Kiro CLI 默认', tone: 'delegate' });
+    if (supportsProbe && rp?.enabled && rp.state === 'warn') badges.push({ text: '探测告警', tone: 'danger', title: rp.warning });
     const issue = kiroIssue(a);
     if (issue) badges.push({ text: issue, tone: 'danger' });
     // 只有已登录、本机装了 kiro-cli、但这个账号用不了时才提示（凭据本身的问题已经由 kiroIssue 显示）
@@ -455,6 +566,15 @@ export function AccountManager(p: AccountManagerProps) {
       : kind === 'claude' ? <AccountQuota state={q} now={now} />
         : kind === 'kiro' ? <KiroQuotaView state={kb} now={now} />
           : null;
+    const probeMeta = renderProbeBar({
+      show: usable,
+      rp,
+      lastTest: a.lastTest,
+      isTesting,
+      localRes,
+      onRunProbe: supportsProbe && p.onRunResetProbe ? () => p.onRunResetProbe?.('claude', a.id) : undefined,
+      runProbeTitle: '立即发送一次轻量请求并每分钟检测 5h 额度窗口是否固定',
+    });
     const key = `c:${a.id}`;
     const tagKey = `t:${a.id}`;
     const tag = a.apiTag ?? null;
@@ -465,6 +585,30 @@ export function AccountManager(p: AccountManagerProps) {
     const acts: (RowAct | null | 'sep')[] = [
       usable && !a.disabled && !a.delegateDefault ? delegateAct(kind, a.id, '设为委派默认') : null,
       kind === 'kiro' && usable && a.kiro?.kirocli === true && !a.disabled && !a.kiro?.kirocliDelegateDefault ? delegateAct('kirocli', a.id, '设为 Kiro CLI 默认') : null,
+      usable && p.onTestAccount ? {
+        key: 'test',
+        icon: 'pulse',
+        label: isTesting ? '测试中…' : '测试连通性',
+        disabled: isTesting || isProbing,
+        title: '发送一次轻量请求测试连通性',
+        onSelect: () => p.onTestAccount?.('claude', a.id),
+      } : null,
+      supportsProbe && p.onRunResetProbe ? {
+        key: 'reset-probe-run',
+        icon: 'play',
+        label: isProbing ? '探测中…' : '手动探测',
+        disabled: isProbing,
+        title: '立即发送一次轻量请求并每分钟检测 5h 额度窗口是否固定',
+        onSelect: () => p.onRunResetProbe?.('claude', a.id),
+      } : null,
+      supportsProbe && p.onToggleResetProbe ? {
+        key: 'reset-probe',
+        icon: 'schedule',
+        label: '自动探测',
+        checked: !!rp?.enabled,
+        title: '在 5h 额度窗口重置后自动发一次轻量请求固定新窗口',
+        onSelect: () => p.onToggleResetProbe?.('claude', a.id, !rp?.enabled),
+      } : null,
       a.api && !a.codebuddy ? { key: 'edit', label: '编辑', icon: 'pencil', onSelect: () => p.onEditApi(a) } : null,
       kind === 'kiro' && usable ? { key: 'relogin', label: '重新登录', icon: 'refresh', onSelect: () => p.onRelogin(a) } : null,
       a.modelMap && usable && p.onEditModelMap ? { key: 'modelmap', label: '模型映射', icon: 'transfer', onSelect: () => p.onEditModelMap?.(a) } : null,
@@ -494,7 +638,7 @@ export function AccountManager(p: AccountManagerProps) {
       badges,
       summary,
       ...eyeOf('claude', a.id, a, kind),
-      detail: <>{hasMeta && <div className="cz-am-detail__meta">{meta}</div>}{quota}</>,
+      detail: probeMeta || hasMeta || quota ? <>{probeMeta}{hasMeta && <div className="cz-am-detail__meta">{meta}</div>}{quota}</> : null,
       menu: acts.filter((x): x is RowMenuItem => x !== null),
       remove: {
         confirmText: `移除账号「${title}」？`,
@@ -522,17 +666,6 @@ export function AccountManager(p: AccountManagerProps) {
     };
   };
 
-const formatProbeTime = (at: number, now: number): string => {
-  const d = new Date(at);
-  const hh = String(d.getHours()).padStart(2, '0');
-  const mm = String(d.getMinutes()).padStart(2, '0');
-  const cur = new Date(now);
-  if (d.getFullYear() === cur.getFullYear() && d.getMonth() === cur.getMonth() && d.getDate() === cur.getDate()) {
-    return `${hh}:${mm}`;
-  }
-  return `${d.getMonth() + 1}/${d.getDate()} ${hh}:${mm}`;
-};
-
   const agyRow = (a: AgyAccountEntry): RowModel => {
     const title = agyTitle(a);
     const off = a.loggedIn === false;
@@ -545,111 +678,53 @@ const formatProbeTime = (at: number, now: number): string => {
     const hasQ = !off && a.quota && (a.quota.groups ?? []).length > 0;
     const ws = !off && a.quota ? agyWindows(a.quota) : [];
     const rp = a.resetProbe;
-    const rpWinLabel = rp?.window === 'weekly' ? '周窗口' : '5h 窗口';
     const isProbing = rp?.state === 'sending' || rp?.state === 'checking';
-    const isTesting = !!p.agyTesting?.[a.id];
-    const localRes = p.agyTestResults?.[a.id];
-    const lastTest = rp?.lastTest ?? (localRes ? { ok: localRes.ok, ms: localRes.ms, model: localRes.model, error: localRes.error } : undefined);
-    const lastRun = rp?.lastRun;
-    const lrWinLabel = lastRun?.window === 'weekly' ? '周窗口' : '5h 窗口';
+    const isTesting = !!(p.agyTesting?.[a.id] || p.accountTesting?.[`agy:${a.id}`]);
+    const localRes = p.agyTestResults?.[a.id] ?? p.accountTestResults?.[`agy:${a.id}`];
+    const onRunProbe = p.onRunAgyResetProbe ? () => p.onRunAgyResetProbe?.(a) : p.onRunResetProbe ? () => p.onRunResetProbe?.('agy', a.id) : undefined;
+    const onToggleProbe = p.onToggleAgyResetProbe ? (next: boolean) => p.onToggleAgyResetProbe?.(a, next) : p.onToggleResetProbe ? (next: boolean) => p.onToggleResetProbe?.('agy', a.id, next) : undefined;
+    const onTest = p.onTestAgy ? () => p.onTestAgy?.(a) : p.onTestAccount ? () => p.onTestAccount?.('agy', a.id) : undefined;
     const badges: RowBadge[] = [];
     if (!off && a.delegateDefault) badges.push({ text: '委派默认', tone: 'delegate' });
     if (!off && rp?.enabled && rp.state === 'warn') {
       badges.push({ text: '探测告警', tone: 'danger', title: rp.warning });
     }
-    const probeMeta = !off && (p.onRunAgyResetProbe || isTesting || isProbing || lastTest || lastRun || rp?.enabled) ? (
-      <div className="cz-am-probe">
-        {p.onRunAgyResetProbe && (
-          <Button
-            size="sm"
-            className="cz-am-probe__btn"
-            disabled={isProbing}
-            title="立即发送一次轻量 Gemini 请求并每分钟检测额度窗口是否固定"
-            onClick={(e) => {
-              e.stopPropagation();
-              p.onRunAgyResetProbe?.(a);
-            }}
-          >
-            <Icon name="play" size={12} />
-            {isProbing ? '探测中…' : '手动探测'}
-          </Button>
-        )}
-        <div className="cz-am-detail__meta">
-          {rp?.state === 'sending' ? (
-            <span className="cz-am-probe-loading" role="status">
-              <span className="cz-am-skel" aria-hidden="true" />已发送请求…
-            </span>
-          ) : rp?.state === 'checking' ? (
-            <span className="cz-am-probe-loading" role="status">
-              <span className="cz-am-skel" aria-hidden="true" />检测 {rpWinLabel} {rp.checks ?? 0}/3…
-            </span>
-          ) : (
-            <>
-              {isTesting ? (
-                <span className="cz-am-probe-loading" role="status">
-                  <span className="cz-am-skel" aria-hidden="true" />测试中…
-                </span>
-              ) : null}
-              {rp?.enabled && rp.state === 'warn' ? (
-                <span className="is-danger" role="alert">{rp.warning || `${rpWinLabel}未固定：连续 3 次检测重置时间未固定`}</span>
-              ) : lastRun ? (
-                lastRun.ok ? (
-                  <span className="cz-am-probe-ok">
-                    {lrWinLabel}已固定{lastRun.resetsAt ? ` · 重置 ${formatProbeTime(lastRun.resetsAt, now)}` : ''}
-                  </span>
-                ) : (
-                  <span className="is-danger" role="status">
-                    {lastRun.error
-                      ? (lastRun.error.includes('未固定') ? lastRun.error : `探测失败：${lastRun.error}`)
-                      : '探测失败'}
-                  </span>
-                )
-              ) : null}
-              {rp?.enabled && rp.state === 'waiting' && rp.nextAt && (
-                <span>下次探测 {formatProbeTime(rp.nextAt, now)}（{rpWinLabel}）</span>
-              )}
-              {!isTesting && lastTest ? (
-                lastTest.ok ? (
-                  <span className="cz-am-probe-ok">
-                    连通 · {(lastTest.ms / 1000).toFixed(1)}s{lastTest.model ? ` · ${lastTest.model}` : ''}
-                  </span>
-                ) : (!lastRun || lastRun.ok) && !(rp?.enabled && rp.state === 'warn') ? (
-                  <span className="is-danger" role="status">失败：{lastTest.error || '测试失败'}</span>
-                ) : null
-              ) : null}
-            </>
-          )}
-        </div>
-      </div>
-    ) : null;
+    const probeMeta = renderProbeBar({
+      show: !off,
+      rp,
+      isTesting,
+      localRes,
+      onRunProbe,
+      runProbeTitle: '立即发送一次轻量 Gemini 请求并每分钟检测额度窗口是否固定',
+    });
     const acts: (RowAct | null | 'sep')[] = [
       !off && !a.active && !a.disabled ? {
         key: 'switch', icon: 'swap-h', label: agySwitching === a.id ? '切换中…' : '切换', disabled: agySwitching !== null, onSelect: () => p.onSwitchAgy(a),
       } : null,
       !off && a.loggedIn === true && !a.disabled && !a.delegateDefault ? delegateAct('agy', a.id, '设为委派默认') : null,
-      !off && p.onTestAgy ? {
+      !off && onTest ? {
         key: 'test',
         icon: 'pulse',
         label: isTesting ? '测试中…' : '测试连通性',
         disabled: isTesting || isProbing,
         title: '发送一次轻量 Gemini 请求测试连通性并刷新额度',
-        onSelect: () => p.onTestAgy?.(a),
+        onSelect: onTest,
       } : null,
-      !off && p.onRunAgyResetProbe ? {
+      !off && onRunProbe ? {
         key: 'reset-probe-run',
         icon: 'play',
         label: isProbing ? '探测中…' : '手动探测',
         disabled: isProbing,
         title: '立即发送一次轻量 Gemini 请求并每分钟检测额度窗口是否固定',
-        onSelect: () => p.onRunAgyResetProbe?.(a),
+        onSelect: onRunProbe,
       } : null,
-      !off && p.onToggleAgyResetProbe ? {
+      !off && onToggleProbe ? {
         key: 'reset-probe',
         icon: 'schedule',
-        label: '重置探测',
+        label: '自动探测',
         checked: !!rp?.enabled,
         title: '在 Gemini 额度窗口重置后自动发一次轻量请求固定新窗口',
-        onSelect: () => p.onToggleAgyResetProbe?.(a, !rp?.enabled),
+        onSelect: () => onToggleProbe(!rp?.enabled),
       } : null,
       { key: 'rename', label: '改名', icon: 'pencil', onSelect: () => setEditing(key) },
       'sep',
@@ -686,14 +761,56 @@ const formatProbeTime = (at: number, now: number): string => {
       a.loggedIn === null ? '正在检测…' : null,
     ].filter(Boolean).join(' · ');
     const apiKeyMode = !off && a.authMode === 'apiKey';
+    const usable = !off && a.loggedIn === true;
+    const supportsProbe = usable && !apiKeyMode;
+    const rp = supportsProbe ? a.resetProbe : undefined;
+    const isProbing = rp?.state === 'sending' || rp?.state === 'checking';
+    const isTesting = !!p.accountTesting?.[`codex:${a.id}`];
+    const localRes = p.accountTestResults?.[`codex:${a.id}`];
     const ws = !off && a.authMode !== 'apiKey' && a.quota ? codexWindows(a.quota) : [];
     const block = codexRemoveBlock(a);
     const key = `x:${a.id}`;
+    const badges: RowBadge[] = [];
+    if (!off && a.delegateDefault) badges.push({ text: '委派默认', tone: 'delegate' });
+    if (supportsProbe && rp?.enabled && rp.state === 'warn') badges.push({ text: '探测告警', tone: 'danger', title: rp.warning });
+    const probeMeta = renderProbeBar({
+      show: usable,
+      rp,
+      lastTest: a.lastTest,
+      isTesting,
+      localRes,
+      onRunProbe: supportsProbe && p.onRunResetProbe ? () => p.onRunResetProbe?.('codex', a.id) : undefined,
+      runProbeTitle: '立即发送一次轻量请求并每分钟检测额度窗口是否固定',
+    });
     const acts: (RowAct | null | 'sep')[] = [
       !off && !a.active && !a.disabled && a.loggedIn === true ? {
         key: 'switch', icon: 'swap-h', label: codexSwitching === a.id ? '切换中…' : '切换', disabled: codexSwitching !== null, onSelect: () => p.onSwitchCodex?.(a),
       } : null,
       !off && a.loggedIn === true && !a.disabled && !a.delegateDefault ? delegateAct('codex', a.id, '设为委派默认') : null,
+      usable && p.onTestAccount ? {
+        key: 'test',
+        icon: 'pulse',
+        label: isTesting ? '测试中…' : '测试连通性',
+        disabled: isTesting || isProbing,
+        title: '发送一次轻量请求测试连通性',
+        onSelect: () => p.onTestAccount?.('codex', a.id),
+      } : null,
+      supportsProbe && p.onRunResetProbe ? {
+        key: 'reset-probe-run',
+        icon: 'play',
+        label: isProbing ? '探测中…' : '手动探测',
+        disabled: isProbing,
+        title: '立即发送一次轻量请求并每分钟检测额度窗口是否固定',
+        onSelect: () => p.onRunResetProbe?.('codex', a.id),
+      } : null,
+      supportsProbe && p.onToggleResetProbe ? {
+        key: 'reset-probe',
+        icon: 'schedule',
+        label: '自动探测',
+        checked: !!rp?.enabled,
+        title: '在额度窗口重置后自动发一次轻量请求固定新窗口',
+        onSelect: () => p.onToggleResetProbe?.('codex', a.id, !rp?.enabled),
+      } : null,
       !a.isDefault ? { key: 'rename', label: '改名', icon: 'pencil', onSelect: () => setEditing(key) } : null,
       'sep',
       usageAct({ backend: 'codex', account: a.id, accountName: title, brand: 'codex', plan }, title),
@@ -710,10 +827,10 @@ const formatProbeTime = (at: number, now: number): string => {
       active: a.active,
       disabled: !!a.disabled,
       problem: off ? { text: '需要登录', action: { label: '重新登录', onClick: () => p.onReloginCodex?.(a) } } : undefined,
-      badges: !off && a.delegateDefault ? [{ text: '委派默认', tone: 'delegate' }] : [],
+      badges,
       summary: off || apiKeyMode || !a.quota ? { kind: 'none' } : ws.length ? fromWin(tightestWindow(ws)) : { kind: 'fail' },
       ...eyeOf('codex', a.id, a, 'codex', a),
-      detail: <>{apiKeyMode && sub && <div className="cz-am-detail__meta"><span>按量计费（API Key）</span></div>}{ws.length > 0 && a.quota ? <CodexQuotaView quota={a.quota} now={now} /> : null}</>,
+      detail: probeMeta || (apiKeyMode && sub) || (ws.length > 0 && a.quota) ? <>{probeMeta}{apiKeyMode && sub && <div className="cz-am-detail__meta"><span>按量计费（API Key）</span></div>}{ws.length > 0 && a.quota ? <CodexQuotaView quota={a.quota} now={now} /> : null}</> : null,
       menu: acts.filter((x): x is RowMenuItem => x !== null),
       remove: { confirmText: `移除账号「${title}」？`, note: REMOVE_NOTE.codex, block, onConfirm: () => p.onRemoveCodex?.(a) },
       editing: editing === key ? renameField(a.label, (v) => p.onRenameCodex?.(a, v) ?? Promise.resolve(false)) : undefined,
@@ -723,6 +840,9 @@ const formatProbeTime = (at: number, now: number): string => {
   const codebuddyRow = (a: CodeBuddyAccountEntry): RowModel => {
     const title = codebuddyTitle(a);
     const off = a.loggedIn === false;
+    const usable = !off && a.loggedIn === true;
+    const isTesting = !!p.accountTesting?.[`codebuddy:${a.id}`];
+    const localRes = p.accountTestResults?.[`codebuddy:${a.id}`];
     const sub = [
       a.running > 0 ? `${a.running} 个委派执行中` : null,
       a.nickname && a.nickname !== title ? a.nickname : null,
@@ -736,11 +856,25 @@ const formatProbeTime = (at: number, now: number): string => {
     const badges: RowBadge[] = [];
     if (!off && a.delegateDefault) badges.push({ text: '委派默认', tone: 'delegate' });
     if (asMain) badges.push({ text: '主代理', tone: 'delegate' });
+    const probeMeta = renderProbeBar({
+      show: usable,
+      lastTest: a.lastTest,
+      isTesting,
+      localRes,
+    });
     const acts: (RowAct | null | 'sep')[] = [
       !off && !a.active && !a.disabled && a.loggedIn === true ? {
         key: 'switch', icon: 'swap-h', label: codebuddySwitching === a.id ? '切换中…' : '切换', disabled: codebuddySwitching !== null, onSelect: () => p.onSwitchCodeBuddy?.(a),
       } : null,
       !off && a.loggedIn === true && !a.disabled && !a.delegateDefault ? delegateAct('codebuddy', a.id, '设为委派默认') : null,
+      usable && p.onTestAccount ? {
+        key: 'test',
+        icon: 'pulse',
+        label: isTesting ? '测试中…' : '测试连通性',
+        disabled: isTesting,
+        title: '发送一次轻量请求测试连通性',
+        onSelect: () => p.onTestAccount?.('codebuddy', a.id),
+      } : null,
       !off && a.loggedIn === true && !asMain && p.onUseCodeBuddyMain ? {
         key: 'main',
         icon: 'plus',
@@ -770,7 +904,7 @@ const formatProbeTime = (at: number, now: number): string => {
       badges,
       summary: off ? { kind: 'none' } : w ? fromWin(w) : a.credits || a.quota ? { kind: 'fail' } : { kind: 'none' },
       ...eyeOf('codebuddy', a.id, a, 'codebuddy'),
-      detail: off ? null : <CodeBuddyQuotaView quota={a.quota} credits={a.credits} now={now} />,
+      detail: off ? null : <>{probeMeta}<CodeBuddyQuotaView quota={a.quota} credits={a.credits} now={now} /></>,
       menu: acts.filter((x): x is RowMenuItem => x !== null),
       remove: { confirmText: `移除账号「${title}」？`, note: REMOVE_NOTE.codebuddy, block, onConfirm: () => p.onRemoveCodeBuddy?.(a) },
       editing: editing === key ? renameField(a.label, (v) => p.onRenameCodeBuddy?.(a, v) ?? Promise.resolve(false)) : undefined,
@@ -780,6 +914,9 @@ const formatProbeTime = (at: number, now: number): string => {
   const dshRow = (a: DshAccountEntry): RowModel => {
     const title = dshTitle(a);
     const off = a.loggedIn === false;
+    const usable = !off && a.loggedIn === true;
+    const isTesting = !!p.accountTesting?.[`dsh:${a.id}`];
+    const localRes = p.accountTestResults?.[`dsh:${a.id}`];
     const sub = [
       a.running > 0 ? `${a.running} 个委派执行中` : null,
       a.email && a.email !== title ? a.email : null,
@@ -793,11 +930,25 @@ const formatProbeTime = (at: number, now: number): string => {
     const summary: RowSummary = off || a.baseUrl ? { kind: 'none' }
       : wallet && a.quota ? { kind: 'money', text: formatMoney(wallet.total, wallet.currency), low: dshBalanceLow(a.quota) }
         : { kind: 'none' };
+    const probeMeta = renderProbeBar({
+      show: usable,
+      lastTest: a.lastTest,
+      isTesting,
+      localRes,
+    });
     const acts: (RowAct | null | 'sep')[] = [
       !off && !a.active && !a.disabled && a.loggedIn === true ? {
         key: 'switch', icon: 'swap-h', label: dshSwitching === a.id ? '切换中…' : '切换', disabled: dshSwitching !== null, onSelect: () => p.onSwitchDsh?.(a),
       } : null,
       !off && a.loggedIn === true && !a.disabled && !a.delegateDefault ? delegateAct('dsh', a.id, '设为委派默认') : null,
+      usable && p.onTestAccount ? {
+        key: 'test',
+        icon: 'pulse',
+        label: isTesting ? '测试中…' : '测试连通性',
+        disabled: isTesting,
+        title: '发送一次轻量请求测试连通性',
+        onSelect: () => p.onTestAccount?.('dsh', a.id),
+      } : null,
       { key: 'rename', label: '改名', icon: 'pencil', onSelect: () => setEditing(key) },
       'sep',
       usageAct({ backend: 'dsh', account: a.id, accountName: title, brand: 'dsh', plan: a.plan }, title),
@@ -820,7 +971,7 @@ const formatProbeTime = (at: number, now: number): string => {
       badges: !off && a.delegateDefault ? [{ text: '委派默认', tone: 'delegate' }] : [],
       summary,
       ...eyeOf('dsh', a.id, a, 'dsh', a),
-      detail: off ? null : <DshQuotaView a={a} now={now} />,
+      detail: off ? null : <>{probeMeta}<DshQuotaView a={a} now={now} /></>,
       menu: acts.filter((x): x is RowMenuItem => x !== null),
       remove: { confirmText: `移除账号「${title}」？`, note: REMOVE_NOTE.dsh, block, onConfirm: () => p.onRemoveDsh?.(a) },
       editing: editing === key ? renameField(a.label, (v) => p.onRenameDsh?.(a, v) ?? Promise.resolve(false)) : undefined,
@@ -831,6 +982,8 @@ const formatProbeTime = (at: number, now: number): string => {
     const title = piTitle(a);
     const plan = piPlan(a);
     const off = !a.loggedIn;
+    const isTesting = !!p.accountTesting?.[`pi:${a.id}`];
+    const localRes = p.accountTestResults?.[`pi:${a.id}`];
     const sub = [
       a.running > 0 ? `${a.running} 个委派执行中` : null,
       a.providerName && a.providerName !== title ? a.providerName : null,
@@ -840,11 +993,25 @@ const formatProbeTime = (at: number, now: number): string => {
     const block = piRemoveBlock(a);
     const key = `p:${a.id}`;
     const note = a.authType === 'oauth' ? '无额度接口' : '按量计费（无额度接口）';
+    const probeMeta = renderProbeBar({
+      show: !off,
+      lastTest: a.lastTest,
+      isTesting,
+      localRes,
+    });
     const acts: (RowAct | null | 'sep')[] = [
       !off && !a.active && !a.disabled ? {
         key: 'switch', icon: 'swap-h', label: piSwitching === a.id ? '切换中…' : '切换', disabled: piSwitching !== null, onSelect: () => p.onSwitchPi?.(a),
       } : null,
       !off && !a.disabled && !a.delegateDefault ? delegateAct('pi', a.id, '设为委派默认') : null,
+      !off && p.onTestAccount ? {
+        key: 'test',
+        icon: 'pulse',
+        label: isTesting ? '测试中…' : '测试连通性',
+        disabled: isTesting,
+        title: '发送一次轻量请求测试连通性',
+        onSelect: () => p.onTestAccount?.('pi', a.id),
+      } : null,
       !off ? { key: 'relogin', label: a.authType === 'oauth' ? '重新登录' : '更换 Key', icon: a.authType === 'oauth' ? 'refresh' : 'key', onSelect: () => p.onReloginPi?.(a) } : null,
       { key: 'rename', label: '改名', icon: 'pencil', onSelect: () => setEditing(key) },
       'sep',
@@ -865,7 +1032,7 @@ const formatProbeTime = (at: number, now: number): string => {
       badges: !off && a.delegateDefault ? [{ text: '委派默认', tone: 'delegate' }] : [],
       summary: { kind: 'none' },
       ...eyeOf('pi', a.id, a, 'pi'),
-      detail: off || !sub ? null : <div className="cz-am-detail__meta"><span>{note}</span></div>,
+      detail: off ? null : probeMeta || sub ? <>{probeMeta}{sub && <div className="cz-am-detail__meta"><span>{note}</span></div>}</> : null,
       menu: acts.filter((x): x is RowMenuItem => x !== null),
       remove: { confirmText: `移除账号「${title}」？`, note: REMOVE_NOTE.pi, block, onConfirm: () => p.onRemovePi?.(a) },
       editing: editing === key ? renameField(a.label, (v) => p.onRenamePi?.(a, v) ?? Promise.resolve(false)) : undefined,

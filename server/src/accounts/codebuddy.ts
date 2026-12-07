@@ -16,7 +16,9 @@ import os from 'node:os';
 import path from 'node:path';
 import type {
   AccountDedupeResult,
+  AccountLastTest,
   AccountLogin,
+  AccountTestResult,
   CodeBuddyAccountEntry,
   CodeBuddyCredits,
   CodeBuddyAccountList,
@@ -24,8 +26,11 @@ import type {
   CodeBuddyQuotaObserved,
 } from '@cosyee/shared';
 import { killTree } from '../claude/bin.js';
+import { AcpPool } from '../delegate/acpPool.js';
 import { codebuddySpawnSpec, resolveCodeBuddy } from '../delegate/codebuddy.js';
+import { type CodeBuddyModel, codebuddyAcpFlavor, parseCodeBuddyModels } from '../delegate/codebuddyAcp.js';
 import type { CodeBuddyQuota } from '../delegate/usage/codebuddyUsage.js';
+import { rejectPermissionResult } from '../translate/acpRunner.js';
 import { codebuddyAccountsRoot, pathKey } from '../paths.js';
 import { type Json, LineSplitter } from '../transcript.js';
 import { ACCOUNT_ID_RE, HttpError, effectiveDefaultAccount, type StateStore, type StoredAccount } from '../workspaces.js';
@@ -40,6 +45,16 @@ import {
 } from './codebuddy-env.js';
 import { loadQuotaFile, saveQuotaFile, scanTranscriptQuota } from './codebuddy-quota.js';
 import { lstat, mkdirPrivate, replaceAuthFiles, retrySilently, safeRemoveAccountDir } from './fs.js';
+import {
+  TEST_PROMPT,
+  TEST_REPLY_MAX,
+  TEST_TIMEOUT_MS,
+  cleanupCodeBuddySessionFile,
+  cleanupSessionSoon,
+  cleanupCodeBuddyProjectDir,
+  pickCodeBuddyTestModel,
+  toLastTest,
+} from './reset-probe.js';
 
 const LABEL_MAX = 40;
 /** CLI 自己的网页登录超时约 5 分钟，这里多留一点 */
@@ -188,6 +203,9 @@ export interface CodeBuddyAccountsDeps {
   now?: () => number;
   loginTimeoutMs?: number;
   probeTimeoutMs?: number;
+  /** 测试替换：执行一次性连通性测试 */
+  runTest?: (o: { binPath: string; account: CodeBuddyAccountRef; signal: AbortSignal }) => Promise<AccountTestResult & { sessionId?: string }>;
+  testTimeoutMs?: number;
 }
 
 function newId(): string {
@@ -315,6 +333,8 @@ export class CodeBuddyAccounts {
   private readonly cache = new Map<string, StatusCache>();
   private readonly gen = new Map<string, number>();
   private readonly probing = new Map<string, Promise<void>>();
+  private readonly testing = new Map<string, Promise<AccountTestResult>>();
+  private readonly lastTests = new Map<string, AccountLastTest>();
   private readonly activeProbes = new Set<ChildProcess>();
   private readonly quota: Map<string, Map<string, CodeBuddyQuotaObserved>> = new Map();
   private readonly quotaScanAt = new Map<string, number>();
@@ -325,6 +345,7 @@ export class CodeBuddyAccounts {
   private readonly localFile: () => string;
   private readonly loginTimeoutMs: number;
   private readonly probeTimeoutMs: number;
+  private readonly testTimeoutMs: number;
 
   constructor(private readonly deps: CodeBuddyAccountsDeps) {
     this.now = deps.now ?? Date.now;
@@ -332,6 +353,7 @@ export class CodeBuddyAccounts {
     this.localFile = deps.localCredFile ?? localCredFile;
     this.loginTimeoutMs = deps.loginTimeoutMs ?? LOGIN_TIMEOUT_MS;
     this.probeTimeoutMs = deps.probeTimeoutMs ?? PROBE_TIMEOUT_MS;
+    this.testTimeoutMs = deps.testTimeoutMs ?? TEST_TIMEOUT_MS;
     if (deps.quotaFile) this.quota = loadQuotaFile(deps.quotaFile, this.now());
   }
 
@@ -589,7 +611,11 @@ export class CodeBuddyAccounts {
     for (const e of kept) if (this.deps.store.isAccountDisabled('codebuddy', e.id)) e.disabled = true;
     for (const e of kept) e.showInQuota = this.deps.store.isShownInQuota('codebuddy', e.id);
     const defId = effectiveDefaultAccount(this.deps.store.state.delegateDefaultAccounts.codebuddy, kept);
-    for (const e of kept) if (e.id === defId) e.delegateDefault = true;
+    for (const e of kept) {
+      if (e.id === defId) e.delegateDefault = true;
+      const lt = this.lastTests.get(e.id);
+      if (lt) e.lastTest = { ...lt };
+    }
     return {
       installed: true,
       list: kept,
@@ -736,6 +762,7 @@ export class CodeBuddyAccounts {
     this.bumpGen(id);
     this.cache.delete(id);
     this.quota.delete(id);
+    this.lastTests.delete(id);
     this.syncActive();
   }
 
@@ -1026,6 +1053,128 @@ export class CodeBuddyAccounts {
     try {
       await safeRemoveAccountDir(dir, codebuddyAccountsRoot());
     } catch { /* 留着也无害，下次启动超过 1 小时会被清理 */ }
+  }
+
+  /** 一次性连通性测试（disabled 允许，同账号并发去重；保留 usage.quota → noteQuota 副作用；测完删本次会话文件） */
+  testAccount(id: string): Promise<AccountTestResult> {
+    const a = this.find(id);
+    if (!a) return Promise.reject(new HttpError(404, '账号不存在'));
+    const binPath = this.resolveFn();
+    if (!binPath) return Promise.reject(new HttpError(503, '没有安装 CodeBuddy Code'));
+    if (!this.isLoggedIn(a)) return Promise.reject(new HttpError(400, '该账号还没有登录'));
+
+    const existing = this.testing.get(id);
+    if (existing) return existing;
+
+    const ref: CodeBuddyAccountRef = { id: a.id, dir: a.dir, label: a.label || this.cred(a).nickname || undefined };
+    const p = this.execTestAccount(binPath, ref)
+      .then((res) => {
+        if (!this.disposed) {
+          this.lastTests.set(id, toLastTest(res, this.now()));
+          this.deps.onChanged?.();
+        }
+        return res;
+      })
+      .finally(() => {
+        if (this.testing.get(id) === p) this.testing.delete(id);
+      });
+    this.testing.set(id, p);
+    return p;
+  }
+
+  private async execTestAccount(binPath: string, ref: CodeBuddyAccountRef): Promise<AccountTestResult> {
+    const startMs = this.now();
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), this.testTimeoutMs);
+    timer.unref?.();
+
+    if (this.deps.runTest) {
+      try {
+        const res = await this.deps.runTest({ binPath, account: ref, signal: ac.signal });
+        if (res.sessionId && ref.dir) cleanupCodeBuddySessionFile(ref.dir, res.sessionId);
+        const { sessionId: _s, ...out } = res;
+        return out;
+      } catch (e) {
+        return {
+          ok: false,
+          model: '',
+          ms: Math.max(0, this.now() - startMs),
+          error: ac.signal.aborted
+            ? `测试超时（${Math.round(this.testTimeoutMs / 1000)}s）`
+            : e instanceof Error ? e.message : String(e),
+        };
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    let rawModels: CodeBuddyModel[] = [];
+    let currentModelId: string | null = null;
+    const testFlavor = {
+      ...codebuddyAcpFlavor,
+      handlePermissionRequest: (params: Json) => rejectPermissionResult(params),
+      parseModels: (models: Json | undefined, at: number) => {
+        const parsed = parseCodeBuddyModels(models);
+        if (parsed.length) rawModels = parsed;
+        if (typeof models?.currentModelId === 'string' && models.currentModelId) currentModelId = models.currentModelId;
+        return codebuddyAcpFlavor.parseModels(models, at);
+      },
+    };
+    const pool = new AcpPool({ flavor: testFlavor });
+    // 一次性工作目录：测完连同它在 .codebuddy/projects 下的会话目录一起删
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-cbtest-'));
+    let sid: string | undefined;
+    let chosenModel = '';
+    let actualModel = '';
+    let replyText = '';
+    try {
+      try {
+        await pool.models({ binPath, cwd, account: ref, signal: ac.signal });
+      } catch { /* 拉模型失败时走默认模型 */ }
+      const picked = pickCodeBuddyTestModel(rawModels, currentModelId);
+      chosenModel = picked.model ?? '';
+      const runRes = await pool.run({
+        binPath,
+        account: ref,
+        cwd,
+        prompt: TEST_PROMPT,
+        defaults: { model: picked.model, effort: picked.effort },
+        signal: ac.signal,
+        onSession: (s) => { sid = s; },
+        onModel: (m) => { actualModel = m.model; },
+        onUpdate: (u) => {
+          if (u?.sessionUpdate === 'agent_message_chunk' && u.content?.type === 'text' && typeof u.content.text === 'string') {
+            replyText += u.content.text;
+          }
+        },
+      });
+      const rawReply = (replyText || runRes.response || '').trim();
+      const reply = rawReply ? rawReply.slice(0, TEST_REPLY_MAX) : undefined;
+      return {
+        ok: true,
+        model: actualModel || chosenModel,
+        ms: Math.max(0, this.now() - startMs),
+        ...(reply ? { reply } : {}),
+      };
+    } catch (e) {
+      return {
+        ok: false,
+        model: actualModel || chosenModel,
+        ms: Math.max(0, this.now() - startMs),
+        error: ac.signal.aborted
+          ? `测试超时（${Math.round(this.testTimeoutMs / 1000)}s）`
+          : e instanceof Error ? e.message : String(e),
+      };
+    } finally {
+      clearTimeout(timer);
+      if (sid) pool.forgetSession(ref.id, sid);
+      pool.dispose(true);
+      if (ref.dir) {
+        const dir = ref.dir, s = sid, base = path.basename(cwd);
+        cleanupSessionSoon(() => (s ? cleanupCodeBuddySessionFile(dir, s) : 0) + cleanupCodeBuddyProjectDir(dir, base));
+      }
+      cleanupSessionSoon(() => { fs.rmSync(cwd, { recursive: true, force: true }); return 0; });
+    }
   }
 
   dispose(): void {

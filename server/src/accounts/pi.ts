@@ -9,13 +9,16 @@
 import { type ChildProcess, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import {
   PI_CUSTOM_PROVIDER,
   PI_PROVIDERS,
   type AccountDedupeResult,
+  type AccountLastTest,
   type AccountLogin,
   type AccountLoginPrompt,
+  type AccountTestResult,
   type LedgerAccountKind,
   type PiAccountEntry,
   type PiAccountList,
@@ -23,9 +26,10 @@ import {
 } from '@cosyee/shared';
 import { killTree } from '../claude/bin.js';
 import { sanitizeLogLine } from '../delegate/agyCli.js';
-import { piAiProvidersDir, resolvePiInfo, type PiInfo } from '../delegate/pi.js';
-import type { PiAccountRef, PiAccountSource } from '../delegate/piBackend.js';
+import { piAiProvidersDir, piSpawnSpec, resolvePiInfo, type PiInfo } from '../delegate/pi.js';
+import { parsePiModels, type PiAccountRef, type PiAccountSource } from '../delegate/piBackend.js';
 import { parseHelperLine, PI_LOGIN_HELPER_SOURCE } from '../delegate/piLoginHelper.js';
+import { PiRpcProcess } from '../delegate/piRpc.js';
 import { piAccountsRoot, pathKey } from '../paths.js';
 import { ACCOUNT_ID_RE, HttpError, PI_PROVIDER_RE, effectiveDefaultAccount, type PiStoredAccount, type StateStore } from '../workspaces.js';
 import { lstat, mkdirPrivate, replaceAuthFiles, safeRemoveAccountDir } from './fs.js';
@@ -43,6 +47,13 @@ import {
   writeCustomModels,
   writePiCredential,
 } from './pi-status.js';
+import {
+  TEST_PROMPT,
+  TEST_REPLY_MAX,
+  TEST_TIMEOUT_MS,
+  pickPiTestModel,
+  toLastTest,
+} from './reset-probe.js';
 
 const LABEL_MAX = 40;
 const LOGIN_TIMEOUT_MS = 10 * 60_000;
@@ -69,6 +80,9 @@ export interface PiAccountsDeps {
   now?: () => number;
   loginTimeoutMs?: number;
   baseEnv?: NodeJS.ProcessEnv;
+  /** 测试替换：执行一次性连通性测试 */
+  runTest?: (o: { info: PiInfo; account: PiAccountRef; signal: AbortSignal }) => Promise<AccountTestResult>;
+  testTimeoutMs?: number;
 }
 
 interface LoginJob {
@@ -144,10 +158,13 @@ export class PiAccounts implements PiAccountSource {
   /** 记下认证失败的时间：过了 AUTH_ERROR_TTL 自动失效，凭据在外面刷新过也能重新用上 */
   private readonly authErrorAt = new Map<string, number>();
   private readonly runningCount = new Map<string, number>();
+  private readonly testing = new Map<string, Promise<AccountTestResult>>();
+  private readonly lastTests = new Map<string, AccountLastTest>();
   private readonly now: () => number;
   private readonly resolveFn: () => PiInfo | null;
   private readonly rootFn: () => string;
   private readonly loginTimeoutMs: number;
+  private readonly testTimeoutMs: number;
   private readonly baseEnv: NodeJS.ProcessEnv;
 
   constructor(private readonly deps: PiAccountsDeps) {
@@ -155,6 +172,7 @@ export class PiAccounts implements PiAccountSource {
     this.resolveFn = deps.resolvePi ?? (() => resolvePiInfo());
     this.rootFn = deps.accountsRoot ?? piAccountsRoot;
     this.loginTimeoutMs = deps.loginTimeoutMs ?? LOGIN_TIMEOUT_MS;
+    this.testTimeoutMs = deps.testTimeoutMs ?? TEST_TIMEOUT_MS;
     this.baseEnv = deps.baseEnv ?? process.env;
   }
 
@@ -351,7 +369,11 @@ export class PiAccounts implements PiAccountSource {
     for (const e of list) if (this.deps.store.isAccountDisabled('pi', e.id)) e.disabled = true;
     for (const e of list) e.showInQuota = this.deps.store.isShownInQuota('pi', e.id);
     const defId = effectiveDefaultAccount(this.deps.store.state.delegateDefaultAccounts.pi, list);
-    for (const e of list) if (e.id === defId) e.delegateDefault = true;
+    for (const e of list) {
+      if (e.id === defId) e.delegateDefault = true;
+      const lt = this.lastTests.get(e.id);
+      if (lt) e.lastTest = { ...lt };
+    }
     return {
       installed: true,
       list,
@@ -390,6 +412,7 @@ export class PiAccounts implements PiAccountSource {
     if (running > 0) throw new HttpError(409, `该账号有 ${running} 个委派任务正在执行，请等它们结束后再移除`);
     await safeRemoveAccountDir(a.dir, this.rootFn());
     this.authErrors.delete(id);
+    this.lastTests.delete(id);
     this.s.list = this.s.list.filter((x) => x.id !== id);
     this.deps.store.clearDelegateDefaultAccount('pi', id);
     this.deps.store.clearAccountDisabled('pi', id);
@@ -786,6 +809,184 @@ export class PiAccounts implements PiAccountSource {
     try {
       await safeRemoveAccountDir(dir, this.rootFn());
     } catch { /* 下次启动超过 1 小时会被清理 */ }
+  }
+
+  /** 一次性连通性测试（disabled 允许，同账号并发去重；--no-session 不留会话文件） */
+  testAccount(id: string): Promise<AccountTestResult> {
+    const a = this.find(id);
+    if (!a) return Promise.reject(new HttpError(404, '账号不存在'));
+    const info = this.resolveFn();
+    if (!info) return Promise.reject(new HttpError(503, '没有安装 Pi'));
+    if (!readPiCredential(a.dir, a.provider)) return Promise.reject(new HttpError(400, '该账号还没有登录'));
+
+    const existing = this.testing.get(id);
+    if (existing) return existing;
+
+    const ref: PiAccountRef = { id: a.id, dir: a.dir, provider: a.provider, label: a.label || providerName(a.provider, a.baseUrl) };
+    const p = this.execTestAccount(info, ref)
+      .then((res) => {
+        if (!this.disposed) {
+          this.lastTests.set(id, toLastTest(res, this.now()));
+          if (res.ok) this.noteAuthOk(id);
+          this.notify();
+        }
+        return res;
+      })
+      .finally(() => {
+        if (this.testing.get(id) === p) this.testing.delete(id);
+      });
+    this.testing.set(id, p);
+    return p;
+  }
+
+  private async execTestAccount(info: PiInfo, ref: PiAccountRef): Promise<AccountTestResult> {
+    const startMs = this.now();
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), this.testTimeoutMs);
+    timer.unref?.();
+
+    if (this.deps.runTest) {
+      try {
+        return await this.deps.runTest({ info, account: ref, signal: ac.signal });
+      } catch (e) {
+        return {
+          ok: false,
+          model: '',
+          ms: Math.max(0, this.now() - startMs),
+          error: ac.signal.aborted
+            ? `测试超时（${Math.round(this.testTimeoutMs / 1000)}s）`
+            : e instanceof Error ? e.message : String(e),
+        };
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    ensurePiAgentDir(ref.dir);
+    const cwd = os.tmpdir();
+    const args = [
+      '--mode', 'rpc',
+      '--offline',
+      '--no-session',
+      '--no-tools', '--no-skills', '--no-extensions', '--no-mcp',
+      '--no-context-files', '--no-prompt-templates', '--no-themes', '--no-approve',
+      '--thinking', 'off',
+    ];
+    const spec = piSpawnSpec(info, args);
+    let onEvent: ((ev: Record<string, unknown>) => void) | null = null;
+    const proc = new PiRpcProcess(
+      { command: spec.command, args: spec.args, verbatim: spec.verbatim, cwd, env: piAccountEnv(ref.dir, this.baseEnv) },
+      { onEvent: (ev) => onEvent?.(ev) },
+    );
+
+    let chosenModel = '';
+    let actualModel = '';
+    try {
+      const stateRes = await proc.request('get_state', {}, Math.min(30_000, this.testTimeoutMs));
+      if (!stateRes.success) throw new Error(stateRes.error || 'Pi 启动失败');
+      const stateModel =
+        stateRes.data && typeof stateRes.data === 'object' && !Array.isArray(stateRes.data)
+          ? (stateRes.data as Record<string, unknown>).model
+          : null;
+      const currentModelId =
+        stateModel && typeof stateModel === 'object' && !Array.isArray(stateModel) && typeof (stateModel as Record<string, unknown>).id === 'string'
+          ? String((stateModel as Record<string, unknown>).id)
+          : null;
+
+      let models: ReturnType<typeof parsePiModels> = [];
+      try {
+        const availRes = await proc.request('get_available_models', {}, 15_000);
+        if (availRes.success) models = parsePiModels(availRes.data, ref.provider);
+      } catch { /* 查不到模型列表时退回 currentModelId */ }
+
+      const picked = pickPiTestModel(models, currentModelId);
+      chosenModel = picked ?? currentModelId ?? '';
+      if (picked && picked !== currentModelId) {
+        const setRes = await proc.request('set_model', { provider: ref.provider, modelId: picked }, 15_000);
+        if (setRes.success) actualModel = picked;
+        else actualModel = currentModelId ?? '';
+      } else {
+        actualModel = chosenModel;
+      }
+
+      const reply = await new Promise<string>((resolve, reject) => {
+        let text = '';
+        let streamed = false;
+        let errMsg = '';
+        let settled = false;
+        const done = (fn: () => void) => {
+          if (settled) return;
+          settled = true;
+          onEvent = null;
+          ac.signal.removeEventListener('abort', onAbort);
+          fn();
+        };
+        const onAbort = () => {
+          proc.write({ type: 'abort', id: 'acct-test-abort' });
+          done(() => reject(new Error(`测试超时（${Math.round(this.testTimeoutMs / 1000)}s）`)));
+        };
+        if (ac.signal.aborted) return onAbort();
+        ac.signal.addEventListener('abort', onAbort, { once: true });
+        void proc.exited.then(() => done(() => reject(new Error(proc.exitMessage() || 'Pi 测试进程异常退出'))));
+
+        onEvent = (ev) => {
+          if (ev.type === 'message_start') streamed = false;
+          if (ev.type === 'message_update') {
+            const ae = ev.assistantMessageEvent && typeof ev.assistantMessageEvent === 'object' ? (ev.assistantMessageEvent as Record<string, unknown>) : null;
+            if (ae?.type === 'text_delta' && typeof ae.delta === 'string' && ae.delta) {
+              streamed = true;
+              text += ae.delta;
+            }
+            return;
+          }
+          if (ev.type === 'message_end') {
+            const m = ev.message && typeof ev.message === 'object' ? (ev.message as Record<string, unknown>) : null;
+            if (!m || m.role !== 'assistant') return;
+            if (typeof m.model === 'string' && m.model) actualModel = m.model;
+            if (m.stopReason === 'error') errMsg = typeof m.errorMessage === 'string' && m.errorMessage ? m.errorMessage : 'Pi 测试失败';
+            if (!streamed && Array.isArray(m.content)) {
+              for (const c of m.content) {
+                if (c && typeof c === 'object' && (c as Record<string, unknown>).type === 'text' && typeof (c as Record<string, unknown>).text === 'string') {
+                  text += String((c as Record<string, unknown>).text);
+                }
+              }
+            }
+            return;
+          }
+          if (ev.type === 'agent_settled' || ev.type === 'agent_end') {
+            if (errMsg && !text) done(() => reject(new Error(`Pi：${errMsg}`)));
+            else done(() => resolve(text));
+          }
+        };
+
+        proc.request('prompt', { message: TEST_PROMPT }, this.testTimeoutMs).then(
+          (res) => {
+            if (!res.success) done(() => reject(new Error(`Pi：${res.error || '拒绝了请求'}`)));
+          },
+          (e) => done(() => reject(e instanceof Error ? e : new Error(String(e)))),
+        );
+      });
+
+      const trimmed = reply.trim();
+      return {
+        ok: true,
+        model: actualModel || chosenModel,
+        ms: Math.max(0, this.now() - startMs),
+        ...(trimmed ? { reply: trimmed.slice(0, TEST_REPLY_MAX) } : {}),
+      };
+    } catch (e) {
+      return {
+        ok: false,
+        model: actualModel || chosenModel,
+        ms: Math.max(0, this.now() - startMs),
+        error: ac.signal.aborted
+          ? `测试超时（${Math.round(this.testTimeoutMs / 1000)}s）`
+          : e instanceof Error ? e.message : String(e),
+      };
+    } finally {
+      clearTimeout(timer);
+      proc.dispose();
+    }
   }
 
   dispose(): void {

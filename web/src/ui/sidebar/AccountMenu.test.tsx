@@ -114,7 +114,7 @@ const openRowMenu = async (row: Element) => {
   act(() => { more.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, cancelable: true, button: 0, ctrlKey: false })); });
   await flush();
 };
-const menuItems = () => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')];
+const menuItems = () => [...document.querySelectorAll<HTMLElement>('[role="menuitem"], [role="menuitemcheckbox"]')];
 const menuItem = (text: string) => menuItems().find((i) => i.querySelector('.ui-menu__label')?.textContent === text);
 /** 某行「⋯」菜单里所有项的文字（看完关掉菜单） */
 const menuLabelsOf = async (row: Element) => {
@@ -1715,5 +1715,148 @@ describe('管理账号：Antigravity 手动探测', () => {
     expect(row.textContent).toContain('5h 窗口已固定 · 重置');
     expect(row.querySelector<HTMLButtonElement>('.cz-am-probe__btn')!.disabled).toBe(false);
     expect(row.querySelector<HTMLButtonElement>('.cz-am-probe__btn')!.textContent).toContain('手动探测');
+  });
+});
+
+describe('管理账号：全类型测试连通性与 Claude/Codex 重置探测', () => {
+  it('Claude 订阅行有手动探测按钮、自动探测开关与测试连通性；DeepSeek 行只有测试连通性（无探测按钮与开关）', async () => {
+    let claudeProbe: { enabled: boolean; state: 'idle' | 'sending'; window: '5h' } = {
+      enabled: false,
+      state: 'idle',
+      window: '5h',
+    };
+    const dshEntry = {
+      id: 'd1',
+      label: 'DeepSeek 主号',
+      plan: null,
+      loggedIn: true,
+      active: true,
+      isDefault: false,
+      running: 0,
+      email: 'ds@example.com',
+      authMode: 'account' as const,
+      quota: null,
+    };
+    routes = {
+      'GET /api/accounts': () => ({
+        body: list([
+          entry({ id: 'default', name: 'Alice', resetProbe: claudeProbe }),
+          entry({ id: 'api1', name: 'MyAPI', label: 'MyAPI', isDefault: false, active: false, api: { baseUrl: 'https://api.example.com', keyHint: 'sk-…1234', authType: 'apiKey' } }),
+        ]),
+      }),
+      'GET /api/usage?account=default': () => ({ body: { at: 1, limits: [] } }),
+      'GET /api/dsh-accounts': () => ({
+        body: { installed: true, list: [dshEntry], login: null },
+      }),
+      'POST /api/accounts/reset-probe/run': () => {
+        claudeProbe = { enabled: false, state: 'sending', window: '5h' };
+        return { body: claudeProbe };
+      },
+      'POST /api/dsh-accounts/test': () => ({
+        body: { ok: true, model: 'deepseek-flash', ms: 420, reply: 'OK' },
+      }),
+    };
+
+    mount(<AccountMenu account={{ name: 'Alice', plan: 'Pro' }} version={0} />);
+    click(document.querySelector('[aria-label="账户菜单"]')!);
+    await flush();
+    click(button('管理账号')!);
+    await flush();
+
+    // 1. Claude 订阅行：常显「手动探测」按钮 + ⋯ 菜单含「测试连通性」「手动探测」「自动探测」
+    const claudeRow = cardOf('Claude 订阅', 'Alice')!;
+    const claudeProbeBtn = claudeRow.querySelector<HTMLButtonElement>('.cz-am-probe__btn')!;
+    expect(claudeProbeBtn).not.toBeNull();
+    expect(claudeProbeBtn.textContent).toContain('手动探测');
+    const claudeMenus = await menuLabelsOf(claudeRow);
+    expect(claudeMenus).toContain('测试连通性');
+    expect(claudeMenus).toContain('手动探测');
+    expect(claudeMenus).toContain('自动探测');
+
+    // 点击手动探测 → 调 /api/accounts/reset-probe/run 并展示已发送请求
+    click(claudeProbeBtn);
+    await flush();
+    expect(calls.find((c) => c.url === '/api/accounts/reset-probe/run' && c.method === 'POST')?.body).toEqual({ id: 'default' });
+    expect(claudeRow.textContent).toContain('已发送请求…');
+
+    // 2. API 组行：只有「测试连通性」，无「手动探测」按钮或「自动探测」
+    const apiRow = cardOf('API', 'MyAPI')!;
+    expect(apiRow.querySelector('.cz-am-probe__btn')).toBeNull();
+    const apiMenus = await menuLabelsOf(apiRow);
+    expect(apiMenus).toContain('测试连通性');
+    expect(apiMenus).not.toContain('手动探测');
+    expect(apiMenus).not.toContain('自动探测');
+
+    // 3. DeepSeek 行：只有「测试连通性」，无「手动探测」按钮或「自动探测」；点击后显示连通结果
+    const dshRow = cardOf('DeepSeek', 'DeepSeek 主号')!;
+    expect(dshRow.querySelector('.cz-am-probe__btn')).toBeNull();
+    const dshMenus = await menuLabelsOf(dshRow);
+    expect(dshMenus).toContain('测试连通性');
+    expect(dshMenus).not.toContain('手动探测');
+    expect(dshMenus).not.toContain('自动探测');
+
+    await rowAct(dshRow, '测试连通性');
+    expect(calls.find((c) => c.url === '/api/dsh-accounts/test' && c.method === 'POST')?.body).toEqual({ id: 'd1' });
+    expect(dshRow.textContent).toContain('连通 · 0.4s · deepseek-flash');
+  });
+
+  it('Codex 订阅行有手动探测与自动探测，Codex API Key 行只有测试连通性', async () => {
+    routes = {
+      'GET /api/accounts': () => ({ body: list([entry({})]) }),
+      'GET /api/usage?account=default': () => ({ body: { at: 1, limits: [] } }),
+      'GET /api/codex-accounts': () => ({
+        body: {
+          installed: true,
+          list: [
+            {
+              id: 'default',
+              label: '',
+              plan: 'Plus',
+              loggedIn: true,
+              active: true,
+              isDefault: true,
+              running: 0,
+              email: 'plus@example.com',
+              authMode: 'chatgpt' as const,
+              quota: null,
+              resetProbe: { enabled: false, state: 'idle' as const, window: '5h' as const },
+            },
+            {
+              id: 'xapi',
+              label: 'Codex Key',
+              plan: null,
+              loggedIn: true,
+              active: false,
+              isDefault: false,
+              running: 0,
+              email: null,
+              authMode: 'apiKey' as const,
+              quota: null,
+            },
+          ],
+          login: null,
+        },
+      }),
+    };
+
+    mount(<AccountMenu account={{ name: 'cosyeey', plan: 'Pro' }} version={0} />);
+    click(document.querySelector('[aria-label="账户菜单"]')!);
+    await flush();
+    click(button('管理账号')!);
+    await flush();
+
+    const subRow = cardOf('Codex', 'plus@example.com')!;
+    expect(subRow.querySelector('.cz-am-probe__btn')).not.toBeNull();
+    const subMenus = await menuLabelsOf(subRow);
+    expect(subMenus).toContain('测试连通性');
+    expect(subMenus).toContain('手动探测');
+    expect(subMenus).toContain('自动探测');
+
+    const keyRow = cardOf('Codex', 'Codex Key')!;
+    expect(keyRow.querySelector('.cz-am-probe__btn')).toBeNull();
+    const keyMenus = await menuLabelsOf(keyRow);
+    expect(keyMenus).toContain('测试连通性');
+    expect(keyMenus).not.toContain('手动探测');
+    expect(keyMenus).not.toContain('自动探测');
   });
 });

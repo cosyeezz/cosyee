@@ -236,6 +236,10 @@ export interface AccountEntry {
   apiTag?: string;
   /** 模型映射可编辑：账号有「模型来源」（能列出可选模型、能恢复默认映射）才带；界面按它显示「模型映射」按钮 */
   modelMap?: AccountModelMapInfo;
+  /** 重置探测调度状态（仅 Claude 订阅账号下发） */
+  resetProbe?: ResetProbeStatus;
+  /** 最近一次测试连通性结果摘要 */
+  lastTest?: AccountLastTest;
 }
 
 export interface AccountModelMapInfo {
@@ -1061,8 +1065,8 @@ export interface AgyQuota {
   at: number;
 }
 
-/** Antigravity 账号「测试连通性」单次结果 */
-export interface AgyTestResult {
+/** 账号「测试连通性」单次结果 */
+export interface AccountTestResult {
   ok: boolean;
   /** 实际测试使用的完整模型 id（失败在选模型之前时为空串） */
   model: string;
@@ -1072,29 +1076,42 @@ export interface AgyTestResult {
   reply?: string;
   /** 失败原因（中文） */
   error?: string;
+}
+
+/** 最近一次测试连通性结果摘要 */
+export interface AccountLastTest {
+  ok: boolean;
+  ms: number;
+  model: string;
+  at: number;
+  error?: string;
+}
+
+/** Antigravity 账号「测试连通性」单次结果 */
+export interface AgyTestResult extends AccountTestResult {
   /** 测试后回读的最新额度 */
   quota?: AgyQuota | null;
 }
 
-export type AgyResetProbeState = 'idle' | 'waiting' | 'sending' | 'checking' | 'warn';
-export type AgyResetProbeWindow = '5h' | 'weekly';
+export type ResetProbeState = 'idle' | 'waiting' | 'sending' | 'checking' | 'warn';
+export type ResetProbeWindow = '5h' | 'weekly';
 
-export interface AgyResetProbeLastRun {
+export interface ResetProbeLastRun {
   at: number;
   ok: boolean;
-  window: AgyResetProbeWindow;
+  window: ResetProbeWindow;
   /** 固定成功时的目标窗口重置时间（毫秒时间戳） */
   resetsAt?: number;
   /** 失败或连续 3 次未固定时的错误原因 */
   error?: string;
 }
 
-/** Antigravity 账号「重置探测」调度状态 */
-export interface AgyResetProbeStatus {
+/** 账号「重置探测」调度状态 */
+export interface ResetProbeStatus {
   enabled: boolean;
-  state: AgyResetProbeState;
-  /** 当前探测目标窗口（Gemini 组有 5h 桶用 5h，否则用 weekly） */
-  window: AgyResetProbeWindow;
+  state: ResetProbeState;
+  /** 当前探测目标窗口（如 5h 或 weekly） */
+  window: ResetProbeWindow;
   /** 下次计划探测 / 检查时间（毫秒时间戳） */
   nextAt?: number;
   /** 本轮已完成的 1 分钟检查次数 */
@@ -1102,16 +1119,15 @@ export interface AgyResetProbeStatus {
   /** 告警原因（state = 'warn' 时） */
   warning?: string;
   /** 最近一次测试结果摘要 */
-  lastTest?: {
-    ok: boolean;
-    ms: number;
-    model: string;
-    at: number;
-    error?: string;
-  };
+  lastTest?: AccountLastTest;
   /** 最近一次探测轮次结果（手动或自动探测完成后记录） */
-  lastRun?: AgyResetProbeLastRun;
+  lastRun?: ResetProbeLastRun;
 }
+
+export type AgyResetProbeState = ResetProbeState;
+export type AgyResetProbeWindow = ResetProbeWindow;
+export type AgyResetProbeLastRun = ResetProbeLastRun;
+export type AgyResetProbeStatus = ResetProbeStatus;
 
 /** Antigravity（agy）账号列表里的一项；委派任务用。不含令牌；邮箱只用来显示。 */
 export interface AgyAccountEntry {
@@ -1242,6 +1258,8 @@ export interface PiAccountEntry {
   email?: string | null;
   /** 恒为 null：Pi 没有额度接口（字段保留，与其它后端的账号卡片一致） */
   quota?: null;
+  /** 最近一次测试连通性结果摘要 */
+  lastTest?: AccountLastTest;
 }
 
 export interface PiAccountList {
@@ -1312,6 +1330,10 @@ export interface CodexAccountEntry {
   planType?: string | null;
   /** 限额；还没读到 / 读取失败 / API Key 账号为 null */
   quota?: CodexQuota | null;
+  /** 重置探测调度状态（仅 Codex 订阅账号下发） */
+  resetProbe?: ResetProbeStatus;
+  /** 最近一次测试连通性结果摘要 */
+  lastTest?: AccountLastTest;
 }
 
 export interface CodexAccountList {
@@ -1364,6 +1386,8 @@ export interface CodeBuddyAccountEntry {
   quota?: CodeBuddyQuotaObserved[];
   /** WorkBuddy 积分余额快照（来自积分接口，节流刷新）；还没查到为空 */
   credits?: CodeBuddyCredits;
+  /** 最近一次测试连通性结果摘要 */
+  lastTest?: AccountLastTest;
 }
 
 /** WorkBuddy 积分余额快照 */
@@ -1477,6 +1501,8 @@ export interface DshAccountEntry {
   baseUrl?: string | null;
   /** 余额；还没读到 / 读取失败 / 自定义 Base URL 为 null */
   quota?: DshQuota | null;
+  /** 最近一次测试连通性结果摘要 */
+  lastTest?: AccountLastTest;
 }
 
 export interface DshAccountList {

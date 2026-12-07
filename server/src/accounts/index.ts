@@ -7,17 +7,32 @@
 import { type ChildProcess, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import type { AccountDedupeResult, AccountEntry, AccountKiroInfo, AccountList, AccountLogin, AccountModelMapInfo, ApiAuthType, ApiModelListing, ApiModelMap, ModelMapOptions } from '@cosyee/shared';
+import type { AccountDedupeResult, AccountEntry, AccountKiroInfo, AccountLastTest, AccountList, AccountLogin, AccountModelMapInfo, AccountTestResult, ApiAuthType, ApiModelListing, ApiModelMap, ModelMapOptions, ResetProbeStatus, UsageInfo } from '@cosyee/shared';
 import { nameFromOauth, planLabel, readClaudeJson, readClaudeJsonAsync } from '../account.js';
-import { claudeEnv, resolveClaude, spawnSpec } from '../claude/bin.js';
+import { apiFlagEnv, claudeEnv, findClaude, removePrivateSettings, resolveClaude, spawnSpec, writePrivateSettings } from '../claude/bin.js';
+import { fetchCliModels, type FetchedModels } from '../cliModels.js';
 import { accountsRoot, baseClaudeHome, claudeJsonPath, pathKey, setActiveConfigDir } from '../paths.js';
+import { LineSplitter, parseLine } from '../transcript.js';
+import { fetchUsage } from '../usage.js';
 import { ACCOUNT_ID_RE, HttpError, effectiveDefaultAccount, type StateStore, type StoredAccount } from '../workspaces.js';
 import { type ApiConfig, type ApiGroupMaps, apiHost, apiInfo, effectiveApiTag, isLegacyKiro, normalizeApiKey, effectiveModels, normalizeApiTag, normalizeBaseUrl, normalizeModelMap, readApiConfig, readApiConfigAsync, readApiGroups, followsGroupModels, withEffectiveModels, writeApiConfig, writeApiGroups } from './api-config.js';
 import { ensureLinks, removeLink, unlinkShared } from './links.js';
 import { fetchModelList } from './model-list.js';
 import type { ModelMapSource } from './model-map-source.js';
 import { SNAPSHOT_FILE, syncMcp } from './mcp-sync.js';
+import {
+  ResetProbeScheduler,
+  TEST_PROMPT,
+  TEST_REPLY_MAX,
+  TEST_TIMEOUT_MS,
+  claudeUsageToSnapshot,
+  pickClaudeTestModel,
+  readResetProbeEnabled,
+  toLastTest,
+  writeResetProbeEnabled,
+} from './reset-probe.js';
 import {
   prepareSubagentSpace,
   removeSubagentSpace,
@@ -58,6 +73,21 @@ export interface AccountsDeps {
   codebuddyBaseUrl?: () => string;
   /** 测试替换：子代理配置空间的平台与钥匙串适配器 */
   subagentSpace?: SubagentSpaceOptions;
+  /** 测试替换：解析 claude 可执行文件路径（未安装返回 null） */
+  resolveClaude?: () => string | null;
+  /** 测试替换：启动连通性测试进程 */
+  spawnTest?: (command: string, args: string[], env: NodeJS.ProcessEnv, cwd: string) => ChildProcess;
+  /** 测试替换：读取订阅额度 */
+  fetchUsage?: (dir?: string | null) => Promise<UsageInfo | null>;
+  /** 测试替换：读取 CLI 模型列表 */
+  fetchCliModels?: (dir?: string | null) => Promise<FetchedModels | null>;
+  /** 测试替换：时间源 */
+  now?: () => number;
+  /** 测试替换：连通性测试超时 */
+  testTimeoutMs?: number;
+  /** 测试替换：重置探测调度定时器 */
+  setTimer?: (fn: () => void, ms: number) => unknown;
+  clearTimer?: (handle: unknown) => void;
 }
 
 interface LocalInfo {
@@ -364,8 +394,44 @@ export class Accounts {
   private switching: Promise<void> = Promise.resolve();
   /** 最近一次子代理（claude）复制 / 同步登录态失败的原因；正常时为 null */
   private subagentClaudeError: string | null = null;
+  private disposed = false;
+  private readonly testing = new Map<string, Promise<AccountTestResult & { usage?: UsageInfo | null }>>();
+  private readonly lastTests = new Map<string, AccountLastTest>();
+  private readonly usageCache = new Map<string, UsageInfo>();
+  private readonly activeTests = new Set<ChildProcess>();
+  private readonly now: () => number;
+  private readonly resolveClaudeFn: () => string | null;
+  private readonly fetchUsageFn: (dir?: string | null) => Promise<UsageInfo | null>;
+  private readonly fetchCliModelsFn: (dir?: string | null) => Promise<FetchedModels | null>;
+  private readonly testTimeoutMs: number;
+  private readonly resetProbe: ResetProbeScheduler<AccountTestResult & { usage?: UsageInfo | null }>;
 
-  constructor(private readonly deps: AccountsDeps) {}
+  constructor(private readonly deps: AccountsDeps) {
+    this.now = deps.now ?? Date.now;
+    this.resolveClaudeFn = deps.resolveClaude ?? (() => findClaude());
+    this.fetchUsageFn = deps.fetchUsage ?? fetchUsage;
+    this.fetchCliModelsFn = deps.fetchCliModels ?? fetchCliModels;
+    this.testTimeoutMs = deps.testTimeoutMs ?? TEST_TIMEOUT_MS;
+    this.resetProbe = new ResetProbeScheduler<AccountTestResult & { usage?: UsageInfo | null }>({
+      testAccount: (id) => this.runTestAccount(id, false),
+      readWindow: async (id) => {
+        const dir = this.dirFor(id);
+        if (dir === undefined || readApiConfig(dir)) return null;
+        const u = await this.fetchUsageFn(dir);
+        if (u) this.usageCache.set(id, u);
+        return claudeUsageToSnapshot(u, this.now());
+      },
+      getCachedWindow: (id) => claudeUsageToSnapshot(this.usageCache.get(id), this.now()),
+      extractWindow: (res, at) => claudeUsageToSnapshot(res.usage, at),
+      defaultWindow: '5h',
+      onChanged: () => {
+        if (!this.disposed) this.deps.onChanged({ notify: 'refresh' });
+      },
+      now: this.now,
+      setTimer: deps.setTimer,
+      clearTimer: deps.clearTimer,
+    });
+  }
 
   private get s() {
     return this.deps.store.state.accounts;
@@ -539,8 +605,16 @@ export class Accounts {
     // 启动时所有账号都还没有进程：逐个补链接并同步 MCP（不只当前账号，并行运行的账号早就可能与主文件漂移）
     for (const id of [DEFAULT_ID, ...this.s.list.map((a) => a.id)]) {
       const d = this.dirFor(id);
+      if (d === undefined) continue;
       if (d && !fs.existsSync(d)) continue; // 目录没了的账号别在 prepare 里把它重建出来
       if ((this.deps.processes?.(id) ?? 0) === 0) this.prepare(id);
+      // 恢复 Claude 订阅账号的重置探测开关
+      if (!readApiConfig(d)) {
+        const probeDir = d ?? baseClaudeHome();
+        if (readResetProbeEnabled(probeDir) && localInfo(d).loggedIn) {
+          this.resetProbe.setEnabled(id, true);
+        }
+      }
     }
   }
 
@@ -835,7 +909,10 @@ export class Accounts {
         if (e.id === apiDef) e.delegateDefault = true;
       } else {
         if (e.id === claudeDef) e.delegateDefault = true;
+        if (e.loggedIn) e.resetProbe = this.resetProbe.statusOf(e.id);
       }
+      const lt = this.lastTests.get(e.id);
+      if (lt) e.lastTest = { ...lt };
     }
     return {
       list: kept,
@@ -1273,6 +1350,9 @@ export class Accounts {
     for (const [sid, acc] of Object.entries(this.s.sessions)) if (acc === id) delete this.s.sessions[sid];
     this.usableCache.delete(id);
     this.pendingSync.delete(a.dir);
+    this.resetProbe.remove(id);
+    this.lastTests.delete(id);
+    this.usageCache.delete(id);
     this.deps.store.clearAccountDisabled('claude', id);
     for (const g of ['claude', 'api', 'kiro', 'kirocli'] as const) {
       if (this.deps.store.clearDelegateDefaultAccount(g, id) && g === 'claude') {
@@ -1502,12 +1582,305 @@ export class Accounts {
     } catch { /* 留着也无害 */ }
   }
 
-  /** 服务关闭时：结束进行中的登录 */
+  /** 服务关闭时：结束进行中的登录与测试进程，停止重置探测调度 */
   dispose(): void {
+    this.disposed = true;
+    this.resetProbe.dispose();
+    for (const p of [...this.activeTests]) {
+      killTree(p);
+    }
+    this.activeTests.clear();
     if (this.login && this.busy()) {
       if (this.login.proc) killTree(this.login.proc);
       this.finishLogin(this.login, null, '服务已关闭');
     }
+  }
+
+  // ───────────── 连通性测试与重置探测 ─────────────
+
+  private isSubscriptionAccount(id: string): boolean {
+    const dir = this.dirFor(id);
+    if (dir === undefined) return false;
+    return !readApiConfig(dir);
+  }
+
+  private probeDirFor(id: string): string {
+    const dir = this.dirFor(id);
+    if (dir === undefined) throw new HttpError(404, '账号不存在');
+    return dir ?? baseClaudeHome();
+  }
+
+  /** 一次性连通性测试（支持订阅 / API Key / Kiro / CodeBuddy 主代理，disabled 允许，同账号并发去重） */
+  testAccount(id: string): Promise<AccountTestResult> {
+    return this.runTestAccount(id, true).then(({ usage: _u, ...res }) => res);
+  }
+
+  private runTestAccount(id: string, manual: boolean): Promise<AccountTestResult & { usage?: UsageInfo | null }> {
+    const dir = this.dirFor(id);
+    if (dir === undefined) return Promise.reject(new HttpError(404, '账号不存在'));
+    const claudePath = this.resolveClaudeFn();
+    if (!claudePath) return Promise.reject(new HttpError(503, '没有安装 Claude CLI'));
+    const apiCfg = readApiConfig(dir);
+    if (apiCfg?.codebuddy) {
+      const cb = this.deps.codebuddyInfo?.(apiCfg.codebuddy.accountId);
+      if (cb && !cb.loggedIn) return Promise.reject(new HttpError(400, '绑定的 CodeBuddy 账号还没有登录'));
+    } else if (!localInfo(dir).loggedIn) {
+      return Promise.reject(new HttpError(400, '该账号还没有登录'));
+    }
+
+    const existing = this.testing.get(id);
+    if (existing) return existing;
+
+    const p = this.execTestAccount(claudePath, id, dir, apiCfg)
+      .then((res) => {
+        if (!this.disposed) {
+          this.lastTests.set(id, toLastTest(res, this.now()));
+          if (manual && !apiCfg) {
+            this.resetProbe.noteManualTest(id, res);
+          } else {
+            this.deps.onChanged({ notify: 'refresh' });
+          }
+        }
+        return res;
+      })
+      .finally(() => {
+        if (this.testing.get(id) === p) this.testing.delete(id);
+      });
+    this.testing.set(id, p);
+    return p;
+  }
+
+  private async execTestAccount(
+    claudePath: string,
+    id: string,
+    dir: string | null,
+    apiCfg: ApiConfig | null,
+  ): Promise<AccountTestResult & { usage?: UsageInfo | null }> {
+    const startMs = this.now();
+    const isSub = !apiCfg;
+    const groups = apiCfg ? readApiGroups() : {};
+    const apiMap = apiCfg ? effectiveModels(apiCfg, groups) : null;
+    let cliModels = null;
+    if (!apiMap) {
+      try {
+        cliModels = (await this.fetchCliModelsFn(dir))?.models ?? null;
+      } catch {
+        cliModels = null;
+      }
+    }
+    const chosenModel = pickClaudeTestModel({ cliModels, apiMap, isSubscription: isSub });
+
+    const env = claudeEnv(dir);
+    const apiEnv = apiFlagEnv(dir);
+    let settingsFile: string | null = null;
+    try {
+      settingsFile = writePrivateSettings(`acct-test-${crypto.randomUUID()}`, {
+        env: {
+          MAX_THINKING_TOKENS: '0',
+          CLAUDE_CODE_DISABLE_CLAUDE_MDS: '1',
+          CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1',
+          ...apiEnv,
+        },
+        alwaysThinkingEnabled: false,
+      });
+    } catch (e) {
+      removePrivateSettings(settingsFile);
+      return {
+        ok: false,
+        model: chosenModel ?? '',
+        ms: Math.max(0, this.now() - startMs),
+        error: `无法写入测试配置：${e instanceof Error ? e.message : String(e)}`,
+      };
+    }
+
+    const args = [
+      '-p',
+      '--input-format', 'stream-json',
+      '--output-format', 'stream-json',
+      '--verbose',
+      '--no-session-persistence',
+      '--tools', '',
+      '--disable-slash-commands',
+      '--strict-mcp-config',
+      '--setting-sources', 'local',
+    ];
+    if (chosenModel) args.push('--model', chosenModel);
+    if (settingsFile) args.push('--settings', settingsFile);
+    const spec = spawnSpec(claudePath, args);
+    const cwd = os.tmpdir();
+
+    let proc: ChildProcess;
+    try {
+      proc = this.deps.spawnTest
+        ? this.deps.spawnTest(spec.command, spec.args, env, cwd)
+        : spawn(spec.command, spec.args, {
+            cwd,
+            env,
+            stdio: ['pipe', 'pipe', 'pipe'],
+            windowsHide: true,
+            windowsVerbatimArguments: spec.verbatim,
+          });
+    } catch (e) {
+      removePrivateSettings(settingsFile);
+      return {
+        ok: false,
+        model: chosenModel ?? '',
+        ms: Math.max(0, this.now() - startMs),
+        error: `无法启动 Claude：${e instanceof Error ? e.message : String(e)}`,
+      };
+    }
+    this.activeTests.add(proc);
+
+    const res = await new Promise<AccountTestResult>((resolve) => {
+      let settled = false;
+      let actualModel = '';
+      let lastRetry = '';
+      let stderrTail = '';
+      const splitter = new LineSplitter();
+
+      const finish = (r: AccountTestResult) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.activeTests.delete(proc);
+        removePrivateSettings(settingsFile);
+        settingsFile = null;
+        try { proc.stdin?.destroy(); } catch { /* ignore */ }
+        killTree(proc);
+        resolve(r);
+      };
+
+      const timer = setTimeout(
+        () => finish({
+          ok: false,
+          model: actualModel || chosenModel || '',
+          ms: Math.max(0, this.now() - startMs),
+          error: `测试超时（${Math.round(this.testTimeoutMs / 1000)}s）${lastRetry ? `，上游一直报错重试：${lastRetry}` : ''}`,
+        }),
+        this.testTimeoutMs,
+      );
+      timer.unref?.();
+
+      const handleMsg = (msg: Record<string, any>) => {
+        if (settled) return;
+        // CLI 自己合成的提示（额度用尽等）model 是 '<synthetic>'，不当作实际模型
+        const realModel = (m: unknown) => typeof m === 'string' && m && !m.startsWith('<') ? m : '';
+        if (msg.type === 'system' && realModel(msg.model)) actualModel = msg.model;
+        if (msg.type === 'assistant' && realModel(msg.message?.model)) actualModel = msg.message.model;
+        // 上游报错时 CLI 会静默重试直到超时：4xx（限流 429 除外）立即判失败，其余记下原因供超时提示
+        if (msg.type === 'system' && msg.subtype === 'api_retry') {
+          const status = Number(msg.error_status);
+          lastRetry = `HTTP ${Number.isFinite(status) ? status : '?'}${typeof msg.error === 'string' && msg.error ? ` ${msg.error}` : ''}`;
+          if (status >= 400 && status < 500 && status !== 429) {
+            finish({
+              ok: false,
+              model: actualModel || chosenModel || '',
+              ms: Math.max(0, this.now() - startMs),
+              error: `上游拒绝请求（${lastRetry}）`,
+            });
+          }
+          return;
+        }
+        if (msg.type === 'result') {
+          const isError = msg.is_error === true || (typeof msg.subtype === 'string' && msg.subtype.startsWith('error'));
+          const final = typeof msg.result === 'string' ? msg.result.trim() : '';
+          const ms = Math.max(0, this.now() - startMs);
+          if (isError) {
+            finish({
+              ok: false,
+              model: actualModel || chosenModel || '',
+              ms,
+              error: final || `Claude 测试失败（${String(msg.subtype ?? 'error')}）`,
+            });
+          } else {
+            const reply = final ? final.slice(0, TEST_REPLY_MAX) : undefined;
+            finish({
+              ok: true,
+              model: actualModel || chosenModel || '',
+              ms,
+              ...(reply ? { reply } : {}),
+            });
+          }
+        }
+      };
+
+      proc.stdout?.on('data', (d: Buffer | string) => {
+        for (const line of splitter.push(d)) {
+          const msg = parseLine(line);
+          if (msg) handleMsg(msg as Record<string, any>);
+        }
+      });
+      proc.stderr?.on('data', (d: Buffer | string) => {
+        stderrTail = (stderrTail + d.toString()).slice(-2000);
+      });
+      proc.stdin?.on('error', () => {});
+      proc.on('error', (e) => finish({
+        ok: false,
+        model: actualModel || chosenModel || '',
+        ms: Math.max(0, this.now() - startMs),
+        error: `无法启动 Claude：${e.message}`,
+      }));
+      proc.on('close', (code, sig) => {
+        for (const line of splitter.flush()) {
+          const msg = parseLine(line);
+          if (msg) handleMsg(msg as Record<string, any>);
+        }
+        if (!settled) {
+          const tail = stderrTail.trim().split(/\r?\n/).filter(Boolean).slice(-2).join(' ').slice(0, 300);
+          finish({
+            ok: false,
+            model: actualModel || chosenModel || '',
+            ms: Math.max(0, this.now() - startMs),
+            error: `测试进程异常退出（${code ?? sig ?? '?'}）${tail ? `：${tail}` : ''}`,
+          });
+        }
+      });
+
+      const payload = { type: 'user', message: { role: 'user', content: [{ type: 'text', text: TEST_PROMPT }] } };
+      try {
+        proc.stdin?.write(`${JSON.stringify(payload)}\n`);
+      } catch (e) {
+        finish({
+          ok: false,
+          model: chosenModel ?? '',
+          ms: Math.max(0, this.now() - startMs),
+          error: `写入 Claude 失败：${e instanceof Error ? e.message : String(e)}`,
+        });
+      }
+    });
+
+    if (res.ok && isSub && !this.disposed) {
+      let usage: UsageInfo | null = null;
+      try {
+        usage = await this.fetchUsageFn(dir);
+        if (usage) this.usageCache.set(id, usage);
+      } catch {
+        usage = null;
+      }
+      return { ...res, usage };
+    }
+    return res;
+  }
+
+  /** 开关 Claude 订阅账号的 5h 重置探测 */
+  setResetProbe(id: string, enabled: boolean): AccountList {
+    if (!this.has(id)) throw new HttpError(404, '账号不存在');
+    if (!this.isSubscriptionAccount(id)) throw new HttpError(400, '只有 Claude 订阅账号支持重置探测');
+    const dir = this.dirFor(id) ?? null;
+    if (enabled && !localInfo(dir).loggedIn) throw new HttpError(400, '该账号还没有登录');
+    writeResetProbeEnabled(this.probeDirFor(id), enabled);
+    this.resetProbe.setEnabled(id, enabled);
+    return this.list();
+  }
+
+  /** 手动立即执行一轮 Claude 订阅账号的重置探测 */
+  runResetProbe(id: string): ResetProbeStatus {
+    if (!this.has(id)) throw new HttpError(404, '账号不存在');
+    if (!this.resolveClaudeFn()) throw new HttpError(503, '没有安装 Claude CLI');
+    if (!this.isSubscriptionAccount(id)) throw new HttpError(400, '只有 Claude 订阅账号支持重置探测');
+    const dir = this.dirFor(id) ?? null;
+    if (!localInfo(dir).loggedIn) throw new HttpError(400, '该账号还没有登录');
+    return this.resetProbe.runNow(id);
   }
 }
 
