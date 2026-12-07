@@ -20,6 +20,7 @@ import { HttpError, StateStore, Workspaces } from './workspaces.js';
 let tmp: string;
 let agyRoot: string;
 const saved: Record<string, string | undefined> = {};
+const activeHarnesses: Array<{ store: StateStore; accounts: AgyAccounts }> = [];
 
 beforeEach(() => {
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-agy-acc-'));
@@ -29,12 +30,17 @@ beforeEach(() => {
   process.env.COSYEE_AGY_ACCOUNTS_DIR = agyRoot;
 });
 
-afterEach(() => {
+afterEach(async () => {
+  for (const h of activeHarnesses.splice(0)) {
+    h.accounts.dispose();
+    await h.accounts.waitCleanups().catch(() => {});
+    await h.store.idle().catch(() => {});
+  }
   for (const [k, v] of Object.entries(saved)) {
     if (v === undefined) delete process.env[k];
     else process.env[k] = v;
   }
-  fs.rmSync(tmp, { recursive: true, force: true });
+  fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 });
 
 class FakeLoginProc extends EventEmitter {
@@ -119,6 +125,7 @@ function makeHarness(opts: {
       return proc as unknown as ChildProcess;
     }),
   });
+  activeHarnesses.push({ store, accounts });
   return { store, accounts, changed, resetAccount, stopAccount, loginSpawns, probeSpawns };
 }
 

@@ -739,7 +739,9 @@ describe('进程环境', () => {
     expect(children[0]!.env.CODEX_API_KEY).toBeUndefined();
     expect(children[0]!.env.OPENAI_API_KEY).toBeUndefined();
     expect(children[0]!.env.COSYEE_AGENT_TOKEN).toBeUndefined();
-    expect(children[0]!.args).toEqual(['-c', 'cli_auth_credentials_store="file"', ...DELEGATE_FEATURE_ARGS, 'app-server', '--listen', 'stdio://']);
+    const caller0 = children[0]!.args.find((a) => a.startsWith('shell_environment_policy.set.COSYEE_BROWSER_CALLER='))!;
+    expect(caller0).toMatch(/^shell_environment_policy\.set\.COSYEE_BROWSER_CALLER="p[0-9a-f]{10}"$/);
+    expect(children[0]!.args).toEqual(['-c', 'cli_auth_credentials_store="file"', ...DELEGATE_FEATURE_ARGS, '-c', caller0, 'app-server', '--listen', 'stdio://']);
     expect(fs.existsSync(path.join(defaultHome, 'config.toml'))).toBe(true);
 
     const dir = path.join(os.tmpdir(), `cosyee-codex-env-${Date.now()}`);
@@ -749,7 +751,9 @@ describe('进程环境', () => {
     expect(env.CODEX_API_KEY).toBeUndefined();
     expect(env.OPENAI_API_KEY).toBeUndefined();
     expect(env.COSYEE_AGENT_TOKEN).toBeUndefined();
-    expect(children[1]!.args).toEqual(['-c', 'cli_auth_credentials_store="file"', ...DELEGATE_FEATURE_ARGS, 'app-server', '--listen', 'stdio://']);
+    const caller1 = children[1]!.args.find((a) => a.startsWith('shell_environment_policy.set.COSYEE_BROWSER_CALLER='))!;
+    expect(caller1).toMatch(/^shell_environment_policy\.set\.COSYEE_BROWSER_CALLER="p[0-9a-f]{10}"$/);
+    expect(children[1]!.args).toEqual(['-c', 'cli_auth_credentials_store="file"', ...DELEGATE_FEATURE_ARGS, '-c', caller1, 'app-server', '--listen', 'stdio://']);
     fs.rmSync(dir, { recursive: true, force: true });
   });
 

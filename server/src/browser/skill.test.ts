@@ -50,7 +50,8 @@ function gen(bin: string | null) {
   fs.writeFileSync(path.join(dataDir, 'profiles.json'), JSON.stringify({ profiles: [{ id: 'default', name: '默认' }, { id: 'deadbeef', name: '测试' }] }));
   ensureBrowserPlugin({ pluginDir, dataDir, install: install(bin), platform: 'darwin' });
   const wrapper = path.join(pluginDir, 'bin', 'cosyee-browser');
-  const run = (...args: string[]) => spawnSync(wrapper, args, { encoding: 'utf8' });
+  const run = (...args: string[]) =>
+    spawnSync(wrapper, args, { encoding: 'utf8', env: { ...process.env, COSYEE_BROWSER_CALLER: '', FAKE_NO_CDP: '' } });
   const calls = () =>
     fs
       .readFileSync(path.join(dir, 'args.log'), 'utf8')
@@ -114,11 +115,11 @@ describe('cosyee:browser 插件', () => {
     const [boot, first] = calls();
     expect(boot).toEqual(['AGENT_BROWSER_SKILLS_DIR=', '--json', '--namespace', 'cosyee', '--session', 'cosyee', '--profile', path.join(dataDir, 'profile'), '--idle-timeout', '1h', '--args', CHROME_ARGS, 'eval', 'navigator.userAgent']);
     expect(first).toEqual(['AGENT_BROWSER_SKILLS_DIR=', '--namespace', 'cosyee', '--session', 'cosyee', '--profile', path.join(dataDir, 'profile'), '--idle-timeout', '1h', '--args', chromeArgs('Mozilla/5.0 Chrome/158.0.0.0 Safari/537.36'), '--input-mode', 'human', 'get', 'url']);
-    expect(run('--profile', 'deadbeef', 'click', '#a b').status).toBe(0);
+    expect(run('--profile', 'deadbeef', 'hover', '#a b').status).toBe(0);
     expect(run('--profile=deadbeef', 'get', 'url').status).toBe(0);
     const c = calls();
     expect(c[2]!.slice(1, 11)).toEqual(['--namespace', 'cosyee', '--session', 'cosyee-deadbeef', '--profile', path.join(dataDir, 'profiles', 'deadbeef'), '--idle-timeout', '1h', '--args', chromeArgs('Mozilla/5.0 Chrome/158.0.0.0 Safari/537.36')]);
-    expect(c[2]!.slice(-2)).toEqual(['click', '#a b']);
+    expect(c[2]!.slice(-2)).toEqual(['hover', '#a b']);
     expect(c[3]!.slice(-2)).toEqual(['get', 'url']);
     expect(fs.statSync(path.join(dataDir, 'profiles', 'deadbeef')).mode & 0o777).toBe(0o700);
   });
@@ -622,6 +623,7 @@ esac
     delete isolatedEnv.COSYEE_AGENT_TOKEN;
     delete isolatedEnv.COSYEE_AGENT_API_FILE;
     delete isolatedEnv.COSYEE_HOME;
+    delete isolatedEnv.COSYEE_BROWSER_CALLER;
 
     const r1 = spawnSync(sh, [wrapper, 'skills', 'get', 'core'], { encoding: 'utf8', env: isolatedEnv });
     expect(r1.status).toBe(0);
