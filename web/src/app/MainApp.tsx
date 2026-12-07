@@ -95,7 +95,7 @@ import { carrySketchEdits } from '../ui/sketch/sketchEdits';
 import { TransferNotice } from '../ui/transfer/TransferNotice';
 import { useEvolveFeed } from '../ui/evolve/useEvolveFeed';
 import { BootSkeleton, ContextSkeleton } from './BootSkeleton';
-import { runStartInNewSession } from './startInNewSession';
+import { draftDir, runStartInNewSession } from './startInNewSession';
 import { useSessionStream } from './useSessionStream';
 import { useSubagents } from './useSubagents';
 import { useToolDraft } from './useToolDraft';
@@ -1041,10 +1041,11 @@ export function MainApp() {
   const newSession = useCallback(() => {
     autoPick.current = false;
     const dir = cwdRef.current;
-    // 已经停在空白的新会话上：沿用它（不再多起一个探测进程）；否则在当前打开的会话所属的工作空间里新建（没有打开会话就用当前工作空间）
+    // 已经停在空白的新会话上：沿用它（不再多起一个探测进程）；否则在当前打开的会话所属的工作空间里新建（没有打开会话就用当前工作空间）；
+    // 会话目录不是已打开的工作空间（委派 / 跨机协作指定的目录）时也用当前工作空间
     setSel((s) => {
       if (s && isDraft(s)) return s;
-      const d = s?.cwd ?? dir;
+      const d = draftDir(s?.cwd ?? dir, wsListRef.current, dir);
       return d ? draftSel(d) : null;
     });
     setOpenSub(null);
@@ -1226,6 +1227,7 @@ export function MainApp() {
     runStartInNewSession({
       current: selRef.current,
       fallbackCwd: cwdRef.current,
+      workspaces: wsListRef.current,
       isDraft,
       newId: uuid,
       defaultConfig: boot?.defaults ?? FALLBACK_CONFIG,
@@ -1465,7 +1467,10 @@ export function MainApp() {
     // 第一条消息之前没有内容：分支就是同一工作目录下的空白新会话（沿用当前模型 / 思考强度），原文先写入新会话草稿再切换
     if (turns[0]?.userId === targetId) {
       if (stay) return;
-      const next = draftSel(dir);
+      // 会话目录不是已打开的工作空间（委派 / 跨机协作指定的目录）时，新会话开在当前工作空间
+      const d = draftDir(dir, wsListRef.current, cwdRef.current);
+      if (!d) return;
+      const next = draftSel(d);
       if (prefill) writeSessionDraft(next.id, { text: prefill });
       autoPick.current = false;
       setSel(next);

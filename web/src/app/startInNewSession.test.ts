@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { SessionConfig } from '@cosyee/shared';
 import {
+  draftDir,
   resolveStartInNewSessionTarget,
   runStartInNewSession,
   type SessionSelection,
@@ -134,5 +135,38 @@ describe('runStartInNewSession', () => {
     expect(runStartInNewSession(deps, '/cosyee:evolve')).toBeNull();
     expect(setSel).not.toHaveBeenCalled();
     expect(send).not.toHaveBeenCalled();
+  });
+});
+
+describe('draftDir', () => {
+  const ws = [{ path: 'F:\\Cosyee' }, { path: 'E:\\' }];
+  it('目录是已打开的工作空间时沿用（不区分大小写、忽略末尾分隔符）', () => {
+    expect(draftDir('f:\\cosyee\\', ws, 'E:\\')).toBe('f:\\cosyee\\');
+  });
+  it('委派 / 跨机协作指定的目录不在工作空间里时改用当前工作空间', () => {
+    expect(draftDir('C:\\Users\\u\\.cosyee\\collab-workspace', ws, 'F:\\Cosyee')).toBe('F:\\Cosyee');
+  });
+  it('没有目录时用当前工作空间，当前也没有时返回 null', () => {
+    expect(draftDir(null, ws, 'F:\\Cosyee')).toBe('F:\\Cosyee');
+    expect(draftDir('X:\\other', ws, null)).toBeNull();
+  });
+});
+
+describe('resolveStartInNewSessionTarget 带工作空间列表', () => {
+  const ws = [{ path: 'F:\\Cosyee' }];
+  const notDraft = () => false;
+  it('当前会话目录不在工作空间里时在当前工作空间开新会话', () => {
+    const cur: SessionSelection = { id: 's1', cwd: 'C:\\collab-workspace', fresh: false };
+    expect(resolveStartInNewSessionTarget(cur, 'F:\\Cosyee', notDraft, () => 'n1', undefined, ws))
+      .toEqual({ id: 'n1', cwd: 'F:\\Cosyee', fresh: true });
+  });
+  it('当前会话目录在工作空间里时沿用', () => {
+    const cur: SessionSelection = { id: 's1', cwd: 'f:\\cosyee', fresh: false };
+    expect(resolveStartInNewSessionTarget(cur, 'E:\\', notDraft, () => 'n1', undefined, ws))
+      .toEqual({ id: 'n1', cwd: 'f:\\cosyee', fresh: true });
+  });
+  it('显式给 dir 时不受工作空间列表限制', () => {
+    expect(resolveStartInNewSessionTarget(null, 'F:\\Cosyee', notDraft, () => 'n1', 'X:\\repo', ws))
+      .toEqual({ id: 'n1', cwd: 'X:\\repo', fresh: true });
   });
 });
