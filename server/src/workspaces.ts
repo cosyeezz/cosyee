@@ -132,10 +132,10 @@ export interface PersistedState {
   plans: Record<string, PlanRecord[]>;
   /** 转新会话执行时，新会话 id → 来源会话与计划块 tool_use id */
   planOrigins: Record<string, PlanOrigin>;
-  /** 跨机协同来源：sessionId → 来源机器与来源会话（每次请求刷新 title） */
-  sessionPeers?: Record<string, PeerOrigin>;
   /** 账号「交给新会话」新建的会话：新会话 id → 原会话 id（只记本机交接新建） */
   handoffOrigins: Record<string, { sessionId: string }>;
+  /** 跨机协同来源：sessionId → 来源机器与来源会话（每次请求刷新 title） */
+  sessionPeers?: Record<string, PeerOrigin>;
   /** 跨机协同设置（工作空间等） */
   collab?: CollabSettings;
 }
@@ -756,6 +756,14 @@ function sanitize(raw: unknown): PersistedState {
       s.planOrigins[newId] = origin;
     }
   }
+  if (o.handoffOrigins && typeof o.handoffOrigins === 'object' && !Array.isArray(o.handoffOrigins)) {
+    for (const [newId, v] of Object.entries(o.handoffOrigins as Record<string, unknown>)) {
+      const e = v as Record<string, unknown> | null;
+      if (!isSafeId(newId) || !e || typeof e !== 'object') continue;
+      if (typeof e.sessionId !== 'string' || !isSafeId(e.sessionId) || e.sessionId === newId) continue;
+      s.handoffOrigins[newId] = { sessionId: e.sessionId };
+    }
+  }
   s.replies = sanitizeReplies(o.replies);
   if (Array.isArray(o.disabledTools)) {
     for (const t of o.disabledTools) {
@@ -769,14 +777,6 @@ function sanitize(raw: unknown): PersistedState {
   }
   if (Array.isArray(o.knownTools)) {
     for (const t of o.knownTools) {
-  if (o.handoffOrigins && typeof o.handoffOrigins === 'object' && !Array.isArray(o.handoffOrigins)) {
-    for (const [newId, v] of Object.entries(o.handoffOrigins as Record<string, unknown>)) {
-      const e = v as Record<string, unknown> | null;
-      if (!isSafeId(newId) || !e || typeof e !== 'object') continue;
-      if (typeof e.sessionId !== 'string' || !isSafeId(e.sessionId) || e.sessionId === newId) continue;
-      s.handoffOrigins[newId] = { sessionId: e.sessionId };
-    }
-  }
       if (typeof t === 'string' && TOOL_NAME_RE.test(t) && !s.knownTools.includes(t)) s.knownTools.push(t);
     }
   }
