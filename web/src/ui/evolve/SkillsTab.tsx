@@ -1,22 +1,17 @@
 // Skill 页（质感 B 方向正式实现）：
 // 左列：合并 ContextUsage.skills 与 api.evolveSkills() 的来源分组列表 + 批量模式/移除 + 官方上游版本。
-// 右列：头部（名称/模式/token/纳入成长/问题/文件位置）→ 五阶段条 → 阶段结果 | 内嵌阶段对话 → 优化记录 → 上报点 → 详情抽屉。
+// 右列：头部（名称/模式/token/纳入成长/问题/文件位置）→ 五阶段条 → 阶段结果（「阶段对话」在主会话里打开） → 优化记录 → 上报点 → 详情抽屉。
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  EFFORTS,
   SKILL_PATTERN_LABEL,
   SKILL_STAGE_LABEL,
   SKILL_STAGES,
-  menuModelLabel,
-  type AccountEntry,
   type ContextSkill,
   type EvolveGrowthOverview,
   type EvolvePointStat,
   type EvolveSkillRow,
   type SkillCheck,
   type SkillMode,
-  type SkillOptRunConfig,
-  type SkillOptRunConfigResponse,
   type SkillOptView,
   type SkillStageActionInput,
   type SkillStageKey,
@@ -27,13 +22,11 @@ import { api } from '../../core/api';
 import { Chevron } from '../context/Fold';
 import { Icon } from '../icons/Icon';
 import { Button, SegmentedControl, Switch } from '../kit';
-import { entryTitle } from '../sidebar/accountParts';
 import { PointStatRow } from './PointStat';
-import { RunConfigDialog } from './skillopt/RunConfigDialog';
 import { SkillList } from './skillopt/SkillList';
 import { StageRail } from './skillopt/StageRail';
 import { StageResult } from './skillopt/StageResult';
-import { DrawerSessionFlow, StageTalk } from './skillopt/StageTalk';
+import { DrawerSessionFlow } from './skillopt/DrawerSessionFlow';
 import {
   fmtStageTime,
   fmtTok,
@@ -70,8 +63,8 @@ export interface SkillsTabProps {
   onSkillModes?: (modes: Record<string, SkillMode>) => void;
   onSkillRemove?: (name: string) => void;
   onSkillReveal?: (name: string) => void;
-  onSendToSession?: (sessionId: string, cwd: string, text: string) => void;
-  onInterruptSession?: (sessionId: string) => void;
+  /** 打开阶段会话：主界面切到这个隐藏会话并隐藏左侧栏（与「展开」同一条路） */
+  onOpenStageSession?: (sessionId: string, cwd: string | null) => void;
 }
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -97,8 +90,7 @@ export function SkillsTab({
   onSkillModes,
   onSkillRemove,
   onSkillReveal,
-  onSendToSession,
-  onInterruptSession,
+  onOpenStageSession,
 }: SkillsTabProps) {
   const alive = useRef(true);
   useEffect(() => {
@@ -111,9 +103,6 @@ export function SkillsTab({
   const [overview, setOverview] = useState<EvolveGrowthOverview | null>(null);
   const [upstream, setUpstream] = useState<SkillUpstreamInfo | null>(null);
   const [upstreamBusy, setUpstreamBusy] = useState(false);
-  const [runCfg, setRunCfg] = useState<SkillOptRunConfigResponse | null>(null);
-  const [runCfgOpen, setRunCfgOpen] = useState(false);
-  const [accountEntries, setAccountEntries] = useState<AccountEntry[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [selId, setSelId] = useState<string | null>(null);
   const [growthBusy, setGrowthBusy] = useState(false);
@@ -151,37 +140,6 @@ export function SkillsTab({
       () => {},
     );
   }, [kick]);
-
-  const loadRunCfg = useCallback(() => {
-    api.evolveSkillOptConfig().then(
-      (r) => { if (alive.current && r && 'config' in r) setRunCfg(r); },
-      () => {},
-    );
-    api.accounts().then(
-      (r) => { if (alive.current && r && Array.isArray(r.list)) setAccountEntries(r.list); },
-      () => {},
-    );
-  }, []);
-
-  useEffect(() => { loadRunCfg(); }, [loadRunCfg, kick, rev]);
-
-  const handleSaveRunCfg = useCallback(async (next: SkillOptRunConfig | null) => {
-    const saved = await api.saveEvolveSkillOptConfig(next);
-    if (!alive.current) return;
-    setRunCfg(saved);
-    onNotice(saved.config ? '已保存 Skill 优化运行配置' : '已清除运行配置，跟随默认');
-  }, [onNotice]);
-
-  const runConfigLabel = useMemo(() => {
-    const cfg = runCfg?.config;
-    if (!cfg) return '运行：跟随默认';
-    const acct = accountEntries.find((a) => a.id === cfg.account);
-    const acctName = acct ? entryTitle(acct) : cfg.account === 'default' ? '默认账号' : cfg.account;
-    const map = acct?.api?.models ?? acct?.kiro?.models;
-    const mLabel = menuModelLabel(cfg.model, null, map);
-    const eLabel = cfg.effort ? (EFFORTS.find((e) => e.id === cfg.effort)?.label ?? cfg.effort) : null;
-    return eLabel ? `${acctName} · ${mLabel} · ${eLabel}` : `${acctName} · ${mLabel}`;
-  }, [runCfg, accountEntries]);
 
   const checkUpstream = useCallback(async () => {
     setUpstreamBusy(true);
@@ -347,12 +305,14 @@ export function SkillsTab({
       if (!alive.current) return;
       if (res?.view) setOptView(res.view);
       loadSkills();
+      // 阶段会话已建好：直接在主会话里打开（用户最新要求：点开就是主会话界面）
+      if (res?.sessionId && onOpenStageSession) onOpenStageSession(res.sessionId, res.sessionCwd ?? null);
     } catch (e) {
       if (alive.current) onNotice(`发起${SKILL_STAGE_LABEL[stageKey]}失败：${errText(e)}`);
     } finally {
       if (alive.current) setStageBusy(false);
     }
-  }, [optTarget, loadSkills, onNotice]);
+  }, [optTarget, loadSkills, onNotice, onOpenStageSession]);
 
   // 阶段操作：跳过 / 重置 / 采用改动 / 放弃改动 / 撤销
   const handleStageAction = useCallback(async (stageKey: SkillStageKey, action: SkillStageActionInput['action']) => {
@@ -439,16 +399,13 @@ export function SkillsTab({
     });
   }, [sk]);
 
-  const handleStreamFinished = useCallback(() => {
-    if (optTarget) loadOpt(optTarget);
-    loadSkills();
-  }, [optTarget, loadOpt, loadSkills]);
-
   const activeStageKey = STAGE_LIST[stage]!.key;
   const activeStageView = stageViews[activeStageKey];
   const activeRecord = optView && optView.target === optTarget ? optView.stages[activeStageKey] : undefined;
   const activeLock = activeStageView === 'todo' ? locks[activeStageKey] ?? null : null;
-  const showTalk = !!optTarget && !activeLock && (activeStageView !== 'todo' || !!activeRecord?.sessionId);
+  const openStage = () => {
+    if (activeRecord?.sessionId && onOpenStageSession) onOpenStageSession(activeRecord.sessionId, activeRecord.sessionCwd ?? null);
+  };
 
   const myPoints = useMemo(
     () => (sk?.target ? points.filter((p) => p.target === sk.target) : []),
@@ -475,9 +432,6 @@ export function SkillsTab({
         upstream={upstream}
         upstreamBusy={upstreamBusy}
         onCheckUpstream={() => void checkUpstream()}
-        runConfig={runCfg}
-        runConfigLabel={runConfigLabel}
-        onOpenRunConfig={() => setRunCfgOpen(true)}
       />
 
       <div className="so-main" aria-live="polite">
@@ -548,6 +502,12 @@ export function SkillsTab({
               )}
 
               <span className="so-head__extra">
+                {optTarget && activeStageView !== 'todo' && activeRecord?.sessionId && onOpenStageSession && (
+                  <Button size="sm" variant="ghost" onClick={openStage} title="在主会话里打开这个阶段对话（左侧标题栏隐藏）">
+                    <Icon name="pop-out" size={12} />
+                    阶段对话
+                  </Button>
+                )}
                 {sk.row && sk.row.openIssues > 0 && (
                   <Button size="sm" variant="ghost" onClick={() => onViewIssues(sk.row!.target)}>
                     查看问题 {sk.row.openIssues}
@@ -585,7 +545,7 @@ export function SkillsTab({
                   onSelect={setStage}
                 />
 
-                <div className={`so-work${showTalk ? '' : ' is-solo'}`}>
+                <div className="so-work is-solo">
                   <div key={`res-${sk.id}-${stage}`} className="so-swap" style={vars({ '--so-dx': dx })}>
                     <StageResult
                       optView={optView && optView.target === optTarget ? optView : null}
@@ -601,18 +561,6 @@ export function SkillsTab({
                       onOpenCheckFile={(c) => void handleOpenCheckFile(c)}
                     />
                   </div>
-                  {showTalk && (
-                    <StageTalk
-                      key={`talk-${sk.id}-${activeStageKey}-${activeRecord?.sessionId ?? 'none'}`}
-                      sessionId={activeRecord?.sessionId ?? null}
-                      sessionCwd={activeRecord?.sessionCwd ?? null}
-                      stageRunning={activeStageView === 'run'}
-                      commandHint={`/cosyee:evolve skill:${sk.short} stage:${activeStageKey}`}
-                      onSend={onSendToSession}
-                      onInterrupt={onInterruptSession}
-                      onStreamFinished={handleStreamFinished}
-                    />
-                  )}
                 </div>
 
                 <section className={`so-hist${histOpen ? ' is-open' : ''}`}>
@@ -711,6 +659,12 @@ export function SkillsTab({
                 <span className="so-drawer__title">{drawer.title}</span>
                 <span className="so-drawer__sub">{drawer.sub}</span>
               </div>
+              {drawer.kind === 'session' && onOpenStageSession && (
+                <Button size="sm" variant="ghost" onClick={() => onOpenStageSession(drawer.sessionId, drawer.sessionCwd ?? null)} title="在主会话里打开这个阶段对话（左侧标题栏隐藏）">
+                  <Icon name="pop-out" size={12} />
+                  展开
+                </Button>
+              )}
               {drawer.kind === 'text' && drawer.tok !== undefined && (
                 <span className="so-drawer__tok"><b>{fmtTok(drawer.tok)}</b> tok</span>
               )}
@@ -726,15 +680,6 @@ export function SkillsTab({
           </>
         )}
       </aside>
-
-      {runCfgOpen && (
-        <RunConfigDialog
-          current={runCfg?.config ?? null}
-          invalidReason={runCfg && !runCfg.valid ? runCfg.reason : null}
-          onSave={handleSaveRunCfg}
-          onClose={() => setRunCfgOpen(false)}
-        />
-      )}
     </div>
   );
 }

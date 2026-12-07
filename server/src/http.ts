@@ -6,14 +6,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import zlib from 'node:zlib';
-import { EXEC_CODE_LIMIT, ISSUE_LAYERS, SKILL_MODES, SUBAGENT_MODES, isAccountFamily, isDelegateAccountGroup, snippetShell, type Account, type CollabInfo, type CollabPeersResponse, type CollabSettings, type DelegateAccountGroup, type KiroTailnetAccess, type ExecStreamMsg, type Bootstrap, type BrowserPickResult, DELEGATE_BACKEND_IDS, isDelegateBackendId, type DelegateBackendId, type SubagentMode, type SubagentState, type LedgerBackend, type LedgerSummaryRange, type LedgerWindowKind, type SessionSummary, type SkillMode, type SkillOptRunConfig, type SkillOptRunConfigResponse, type SpeechSettingsPatch, type SpeechTestOptions, type ToolProfilePatch, type ToolStats, type RecentCalls, type CompactStats, type PreviewInfo, type PriceTable, type CodeBuddyAccountEntry, type Effort, type HandoffChoice, type UsageInfo, type CliModelList, type DelegateModelList, type VideoErrorCode, type VideoSettings, type EvolveApplyInput, type EvolveReportInput, type IssueLayer, type IssueStatus } from '@cosyee/shared';
+import { EXEC_CODE_LIMIT, ISSUE_LAYERS, SKILL_MODES, SUBAGENT_MODES, isAccountFamily, isDelegateAccountGroup, snippetShell, type Account, type CollabInfo, type CollabPeersResponse, type CollabSettings, type DelegateAccountGroup, type KiroTailnetAccess, type ExecStreamMsg, type Bootstrap, type BrowserPickResult, DELEGATE_BACKEND_IDS, isDelegateBackendId, type DelegateBackendId, type SubagentMode, type SubagentState, type LedgerBackend, type LedgerSummaryRange, type LedgerWindowKind, type SessionSummary, type SkillMode, type SkillOptSessionRef, type SpeechSettingsPatch, type SpeechTestOptions, type ToolProfilePatch, type ToolStats, type RecentCalls, type CompactStats, type PreviewInfo, type PriceTable, type CodeBuddyAccountEntry, type Effort, type HandoffChoice, type UsageInfo, type CliModelList, type DelegateModelList, type VideoErrorCode, type VideoSettings, type EvolveApplyInput, type EvolveReportInput, type IssueLayer, type IssueStatus } from '@cosyee/shared';
 import type { AgyAccounts } from './accounts/agy.js';
 import type { CodeBuddyAccounts } from './accounts/codebuddy.js';
 import type { CheckinService } from './checkin/index.js';
 import type { DshAccounts } from './accounts/dsh.js';
 import type { CodexAccounts } from './accounts/codex.js';
 import type { PiAccounts } from './accounts/pi.js';
-import { readApiConfig } from './accounts/api-config.js';
 import type { Accounts } from './accounts/index.js';
 import { codebuddyUsage, dropExpiredWindows, kiroUsage } from './accounts/quotaWindows.js';
 import type { KiroService } from './kiro/index.js';
@@ -1863,43 +1862,16 @@ export function createHandler(deps: HttpDeps) {
         throw e;
       }
     }
-    const validateSkillOptRun = (
-      cfg: SkillOptRunConfig,
-      sessionId = '',
-    ): { ok: true; group: DelegateAccountGroup } | { ok: false; reason: string } => {
-      if (deps.accounts) {
-        const check = deps.accounts.validateTarget(cfg.account);
-        if (!check.ok) return { ok: false, reason: check.error };
-        if (typeof deps.manager.modelAvailableOnAccount === 'function' && !deps.manager.modelAvailableOnAccount(sessionId, cfg.account, cfg.model)) {
-          return { ok: false, reason: `该账号不支持模型 ${cfg.model}` };
-        }
-        const apiCfg = readApiConfig(check.dir);
-        const group: DelegateAccountGroup = apiCfg?.kiro ? 'kiro' : apiCfg ? 'api' : 'claude';
-        return { ok: true, group };
-      }
-      if (cfg.account !== 'default') return { ok: false, reason: '账号不存在' };
-      if (typeof deps.manager.modelAvailableOnAccount === 'function' && !deps.manager.modelAvailableOnAccount(sessionId, cfg.account, cfg.model)) {
-        return { ok: false, reason: `该账号不支持模型 ${cfg.model}` };
-      }
-      return { ok: true, group: 'claude' };
-    };
-    if (method === 'GET' && p === '/api/evolve/skill-opt/config') {
-      const config = deps.store.getSkillOptRun();
-      if (!config) return sendJson(res, 200, { config: null, valid: true } satisfies SkillOptRunConfigResponse);
-      const v = validateSkillOptRun(config);
-      return sendJson(res, 200, { config, valid: v.ok, ...(v.ok ? {} : { reason: v.reason }) } satisfies SkillOptRunConfigResponse);
-    }
-    if (method === 'POST' && p === '/api/evolve/skill-opt/config') {
-      const body = await readJson(req);
-      if (body.config === null) {
-        deps.store.setSkillOptRun(null);
-        return sendJson(res, 200, { config: null, valid: true } satisfies SkillOptRunConfigResponse);
-      }
-      const parsed = parseHandoffChoice(body.config, 'config');
-      const v = validateSkillOptRun(parsed);
-      if (!v.ok) return sendJson(res, 400, { error: v.reason });
-      const saved = deps.store.setSkillOptRun(parsed);
-      return sendJson(res, 200, { config: saved, valid: true } satisfies SkillOptRunConfigResponse);
+    if (method === 'GET' && p === '/api/evolve/skill-opt/session') {
+      const sessionId = q.get('session') ?? '';
+      const mark = sessionId ? deps.store.getSkillOptSession(sessionId) : undefined;
+      if (!mark) return sendJson(res, 404, { error: '不是阶段会话' });
+      let cwd: string | null = null;
+      try { cwd = evolve.skillOpt.workDirOf(mark.target); } catch { /* 对象已不可评估时按会话记录找 */ }
+      cwd = cwd ?? (await deps.sessions.findCwd(sessionId));
+      if (!cwd) return sendJson(res, 404, { error: '找不到阶段会话的工作目录' });
+      const summary = await deps.sessions.get(sessionId, cwd);
+      return sendJson(res, 200, { sessionId, cwd, summary } satisfies SkillOptSessionRef);
     }
     if (method === 'POST' && p === '/api/evolve/skill-opt/start') {
       const body = await readJson(req);
@@ -1909,33 +1881,13 @@ export function createHandler(deps: HttpDeps) {
       try {
         const lock = evolve.skillOpt.checkCanStart(target, body.stage);
         if (lock) return sendJson(res, 400, { error: lock });
-        const runCfg = deps.store.getSkillOptRun();
-        let runGroup: DelegateAccountGroup | null = null;
-        if (runCfg) {
-          const v = validateSkillOptRun(runCfg);
-          if (!v.ok) {
-            return sendJson(res, 400, { error: `运行配置里的账号/模型不可用：${v.reason}，请在 Skill 页左下角重新选择` });
-          }
-          runGroup = v.group;
-        }
         const sessionId = randomUUID();
         const workDir = evolve.skillOpt.workDirOf(target);
         deps.store.setSkillOptSession(sessionId, { target, stage: body.stage });
-        if (runCfg && runGroup && typeof deps.manager.bindSessionToolProfile === 'function') {
-          deps.manager.bindSessionToolProfile(sessionId, {
-            subagents: {
-              mode: 'delegate',
-              native: deps.store.state.subagents.native,
-              delegate: {
-                default: { backend: 'claude', group: runGroup, pinAccount: runCfg.account, model: null, effort: null },
-                agents: {},
-              },
-            },
-          });
-        }
         let text = `/cosyee:evolve skill:${target} stage:${body.stage}`;
         if (body.blind === true) text += ' blind:true';
-        if (typeof body.note === 'string' && body.note.trim()) text += `\n${body.note.trim()}`;
+        if (typeof body.note === 'string' && body.note.trim()) text += `
+${body.note.trim()}`;
         let delivered: Awaited<ReturnType<typeof deps.manager.deliverSessionMessage>>;
         try {
           delivered = await deps.manager.deliverSessionMessage({
@@ -1945,7 +1897,6 @@ export function createHandler(deps: HttpDeps) {
             mode: 'next',
             source: 'system',
             createCwd: workDir,
-            ...(runCfg ? { handoff: runCfg } : {}),
           });
         } catch (e) {
           deps.store.deleteSkillOptSession(sessionId);
@@ -1956,7 +1907,7 @@ export function createHandler(deps: HttpDeps) {
           return sendJson(res, 500, { error: `启动阶段会话失败: ${delivered}` });
         }
         const view = evolve.skillOpt.markStarted(target, body.stage, sessionId, workDir);
-        return sendJson(res, 200, { ok: true, view, sessionId });
+        return sendJson(res, 200, { ok: true, view, sessionId, sessionCwd: workDir });
       } catch (e) {
         if (e instanceof EvolveValidationError) return sendJson(res, 400, { error: e.message });
         throw e;

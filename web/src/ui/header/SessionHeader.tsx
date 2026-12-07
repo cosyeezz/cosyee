@@ -27,6 +27,8 @@ export interface SessionHeaderProps {
   account?: HeaderAccountMark | null;
   /** 打开「交给新会话」框；不传时不显示按钮 */
   onHandoff?: () => void;
+  /** 标题行最前面的返回入口（阶段对话：回到自我优化面板）；不传不显示 */
+  back?: { label: string; onClick: () => void };
 }
 
 /** 标题后的账号标记数据 */
@@ -47,7 +49,7 @@ export function formatWaitingLine(w: WaitingDetail): string {
   return parts.join(' · ');
 }
 
-export function SessionHeader({ title, cwd, branch, session, waiting = null, onRename, terminalOpen = false, onToggleTerminal, account, onHandoff }: SessionHeaderProps) {
+export function SessionHeader({ title, cwd, branch, session, waiting = null, onRename, terminalOpen = false, onToggleTerminal, account, onHandoff, back }: SessionHeaderProps) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState('');
   const inputRef = useRef<HTMLInputElement>(null);
@@ -112,6 +114,12 @@ export function SessionHeader({ title, cwd, branch, session, waiting = null, onR
     <SessionCardProvider placement="below">
       <div className="cz-header">
         <div className="cz-header__title-row">
+          {back && (
+            <button type="button" className="cz-header__back" onClick={back.onClick} title={`返回${back.label}`} aria-label={`返回${back.label}`}>
+              <Icon name="chevron-left" size={14} />
+              <span>{back.label}</span>
+            </button>
+          )}
           {editing ? (
             <input
               ref={inputRef}

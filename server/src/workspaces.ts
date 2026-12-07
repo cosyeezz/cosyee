@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { isLockedTool, DEFAULT_SPEECH_END_SILENCE_MS, DEFAULT_SPEECH_MONTHLY_CAP_YUAN, DEFAULT_SPEECH_SETTINGS, DEFAULT_SPEECH_VOICE, DEFAULT_SPEECH_VOICE3, DEFAULT_SUBAGENTS, DEFAULT_TRANSLATE_CONFIG, DEFAULT_VIDEO_SETTINGS, copyTranslateConfig, isTranslateLang, ACCOUNT_FAMILIES, isAccountFamily, DELEGATE_ACCOUNT_GROUPS, DELEGATE_BACKEND_IDS, DELEGATE_EFFORTS, MODEL_ALIASES, SKILL_MODES, SKILL_STAGES, SUBAGENT_MODES, backendForGroup, isDelegateAccountGroup, isDelegateBackendId, sanitizeDelegateTuning, type AccountFamily, type CollabSettings, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateProbeRecord, type DelegateProbeStale, type DelegateTuning, type Effort, type HandoffChoice, type HandoffPref, type ModelAlias, type PeerOrigin, type PlanStatus, type ReplyMap, type SessionConfig, type SkillMode, type SkillOptRunConfig, type SkillStageKey, type SpeechBillingPolicy, type SpeechPronunciationRule, type SpeechProvider, type SpeechSettings, type StopInfo, type StopKind, type StopState, type SubagentConfig, type SubagentMode, type SubagentRoute, type SubagentTypeOverrides, type ToolProfile, type TranslateConfig, type VideoSettings, type Workspace } from '@cosyee/shared';
+import { isLockedTool, DEFAULT_SPEECH_END_SILENCE_MS, DEFAULT_SPEECH_MONTHLY_CAP_YUAN, DEFAULT_SPEECH_SETTINGS, DEFAULT_SPEECH_VOICE, DEFAULT_SPEECH_VOICE3, DEFAULT_SUBAGENTS, DEFAULT_TRANSLATE_CONFIG, DEFAULT_VIDEO_SETTINGS, copyTranslateConfig, isTranslateLang, ACCOUNT_FAMILIES, isAccountFamily, DELEGATE_ACCOUNT_GROUPS, DELEGATE_BACKEND_IDS, DELEGATE_EFFORTS, MODEL_ALIASES, SKILL_MODES, SKILL_STAGES, SUBAGENT_MODES, backendForGroup, isDelegateAccountGroup, isDelegateBackendId, sanitizeDelegateTuning, type AccountFamily, type CollabSettings, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateProbeRecord, type DelegateProbeStale, type DelegateTuning, type Effort, type HandoffChoice, type HandoffPref, type ModelAlias, type PeerOrigin, type PlanStatus, type ReplyMap, type SessionConfig, type SkillMode, type SkillStageKey, type SpeechBillingPolicy, type SpeechPronunciationRule, type SpeechProvider, type SpeechSettings, type StopInfo, type StopKind, type StopState, type SubagentConfig, type SubagentMode, type SubagentRoute, type SubagentTypeOverrides, type ToolProfile, type TranslateConfig, type VideoSettings, type Workspace } from '@cosyee/shared';
 import { sanitizeIdleCompact, type IdleCompactSettings } from '@cosyee/shared';
 import { readApiConfig } from './accounts/api-config.js';
 import { cosyeeHome, defaultCollabWorkspace, isSafeId, normalizeDir, pathKey } from './paths.js';
@@ -509,15 +509,6 @@ export function sanitizeRoute(v: unknown, opts?: RouteSanitizeOptions): Subagent
   };
 }
 
-/** 校验 Skill 优化五阶段统一运行配置（只校验格式，不校验账号是否仍存在，方便界面提示“账号已删除”） */
-export function sanitizeSkillOptRun(v: unknown): SkillOptRunConfig | null {
-  if (!isPlainObj(v)) return null;
-  if (typeof v.account !== 'string' || !(v.account === 'default' || ACCOUNT_ID_RE.test(v.account))) return null;
-  if (typeof v.model !== 'string' || !MODEL_ID_RE.test(v.model)) return null;
-  const effort = typeof v.effort === 'string' && EFFORT_IDS.includes(v.effort as Effort) ? (v.effort as Effort) : undefined;
-  return { account: v.account, model: v.model, ...(effort ? { effort } : {}) };
-}
-
 /**
  * 翻译设置：结构不合法返回 null；route 的 backend / group 必须合法且互相一致（model 不合法落回 null），
  * 不合法的 route 视为未选择。翻译固定不开思考，所以不保留 effort。
@@ -660,7 +651,7 @@ function applySubagentPresetsV2(cfg: SubagentConfig): void {
 function emptyState(): PersistedState {
   const subagents = structuredClone(DEFAULT_SUBAGENTS);
   const profiles = ToolProfiles.migrate({ subagents, disabledTools: [], disabledAgents: [] });
-  return { workspaces: [], current: null, unread: {}, defaults: null, accountConfigs: {}, handoffPrefs: {}, pinned: {}, autoPinned: {}, deleted: {}, skillOverrides: {}, evolveEnabled: true, sessionConfigs: {}, forks: {}, replies: {}, disabledTools: [], knownTools: [], knownDeferredTools: [], disabledAgents: [], subagentPresets: 2, compactWindow: null, subagents, ...profiles, accounts: { list: [], active: null, sessions: {} }, delegateDefaultAccounts: {}, disabledAccounts: {}, agyAccounts: { list: [], active: null }, codexAccounts: { list: [], active: null }, codebuddyAccounts: { list: [], active: null }, dshAccounts: { list: [], active: null }, piAccounts: { list: [], active: null }, stops: {}, inflight: {}, video: { ...DEFAULT_VIDEO_SETTINGS }, speech: { ...DEFAULT_SPEECH_SETTINGS, hotwords: [] }, translate: copyTranslateConfig(DEFAULT_TRANSLATE_CONFIG), delegateTuning: { extraDenied: {}, allowed: {} }, delegateProbe: {}, plans: {}, planOrigins: {}, handoffOrigins: {}, sessionPeers: {}, skillOptSessions: {}, skillOptRun: null, collab: {} };
+  return { workspaces: [], current: null, unread: {}, defaults: null, accountConfigs: {}, handoffPrefs: {}, pinned: {}, autoPinned: {}, deleted: {}, skillOverrides: {}, evolveEnabled: true, sessionConfigs: {}, forks: {}, replies: {}, disabledTools: [], knownTools: [], knownDeferredTools: [], disabledAgents: [], subagentPresets: 2, compactWindow: null, subagents, ...profiles, accounts: { list: [], active: null, sessions: {} }, delegateDefaultAccounts: {}, disabledAccounts: {}, agyAccounts: { list: [], active: null }, codexAccounts: { list: [], active: null }, codebuddyAccounts: { list: [], active: null }, dshAccounts: { list: [], active: null }, piAccounts: { list: [], active: null }, stops: {}, inflight: {}, video: { ...DEFAULT_VIDEO_SETTINGS }, speech: { ...DEFAULT_SPEECH_SETTINGS, hotwords: [] }, translate: copyTranslateConfig(DEFAULT_TRANSLATE_CONFIG), delegateTuning: { extraDenied: {}, allowed: {} }, delegateProbe: {}, plans: {}, planOrigins: {}, handoffOrigins: {}, sessionPeers: {}, skillOptSessions: {}, collab: {} };
 }
 
 function entries(v: unknown): [string, Record<string, unknown>][] {
@@ -1251,19 +1242,6 @@ export class StateStore {
     delete this.data.skillOptSessions[id];
     this.save();
     return true;
-  }
-
-  /** 读取 Skill 优化五阶段运行配置（副本） */
-  getSkillOptRun(): SkillOptRunConfig | null {
-    return this.data.skillOptRun ? { ...this.data.skillOptRun } : null;
-  }
-
-  /** 保存或清除 Skill 优化五阶段运行配置（null = 清除） */
-  setSkillOptRun(next: SkillOptRunConfig | null): SkillOptRunConfig | null {
-    const clean = next ? sanitizeSkillOptRun(next) : null;
-    this.data.skillOptRun = clean;
-    this.save();
-    return clean ? { ...clean } : null;
   }
 
   /** 读取跨机协同设置（副本） */

@@ -142,46 +142,6 @@
   font-size: var(--fs-xs);
 }
 
-/* 运行配置按钮（列表底部，位于上游版本上方，与 .so-upstream__btn 同族） */
-.so-runcfg {
-  flex: none;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  padding: var(--sp-2) var(--sp-3);
-  border-top: 1px solid var(--border);
-}
-.so-runcfg__btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  max-width: 100%;
-  padding: 2px var(--sp-2);
-  border: 1px solid var(--border);
-  border-radius: var(--r-pill);
-  background: transparent;
-  color: var(--text-3);
-  font: inherit;
-  font-size: var(--fs-2xs);
-  cursor: pointer;
-  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
-}
-.so-runcfg__btn svg { flex: none; }
-.so-runcfg__txt { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.so-runcfg__btn:hover:not(:disabled) { background: var(--bg-hover); color: var(--text-2); border-color: var(--border-strong); }
-.so-runcfg__btn.is-warn { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 45%, transparent); }
-.so-runcfg__btn.is-warn:hover:not(:disabled) { color: var(--warn); border-color: var(--warn); }
-.so-runcfg__warn { color: var(--warn); font-size: var(--fs-2xs); line-height: 1.4; padding-inline: 2px; }
-:root[data-theme="light"] :is(.so-runcfg__btn.is-warn, .so-runcfg__warn) { color: color-mix(in srgb, var(--warn) 66%, var(--text)); }
-
-/* 运行配置弹框按钮行与窄屏适配；遮罩须高于自我优化面板（105） */
-.cz-acct-dlg__scrim.so-runcfg-scrim { z-index: 110; }
-.so-runcfg-dlg__btns { flex-wrap: wrap; }
-.so-runcfg-dlg__reset { margin-right: auto; }
-@media (max-width: 520px) {
-  .so-runcfg-dlg .cz-handoff__cfg { grid-template-columns: minmax(0, 1fr); }
-}
-
 /* 上游版本小字（列表底部） */
 .so-upstream {
   flex: none;
@@ -403,12 +363,8 @@
 .so-step__beam { --beam-size: 46px; --beam-radius: calc(var(--r-lg) - 3px); --beam-period: 3.2s; border-radius: calc(var(--r-lg) - 3px); }
 .so-step__beam::after { aspect-ratio: auto; height: 18px; }
 
-/* ═════════ 结果 + 对话 ═════════ */
+/* ═════════ 结果 ═════════ */
 .so-work { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--sp-4); align-items: start; }
-@container so (min-width: 1100px) {
-  .so-work:not(.is-solo) { grid-template-columns: minmax(0, 1fr) minmax(300px, 360px); }
-  .so-work:not(.is-solo) .so-talk { position: sticky; top: 0; height: 520px; }
-}
 .so-swap { min-width: 0; width: 100%; display: flex; flex-direction: column; animation: so-swap-in 200ms var(--ease-out) both; }
 @keyframes so-swap-in { from { opacity: 0; transform: translateX(calc(var(--so-dx, 0) * 14px)) translateY(calc((1 - var(--so-dx, 0) * var(--so-dx, 0)) * 6px)); } }
 
@@ -735,64 +691,11 @@
 .so-locked p { margin: 0; max-width: 52ch; color: var(--text-2); line-height: 1.7; }
 .so-locked__ic { display: inline-flex; align-items: center; justify-content: center; width: 32px; height: 32px; border-radius: 50%; background: color-mix(in srgb, var(--text) 7%, transparent); color: var(--text-2); animation: so-pop 420ms var(--ease-out) both 120ms; }
 
-/* ═════════ 阶段对话 ═════════ */
-.so-talk {
-  min-width: 0;
-  width: 100%;
-  height: 360px;
-  display: flex;
-  flex-direction: column;
-  border: 1px solid var(--mat-edge);
-  border-radius: var(--r-lg);
-  background: var(--mat-card);
-  backdrop-filter: var(--mat-blur);
-  box-shadow: var(--mat-hi);
-  overflow: hidden;
-}
-.so-talk__head { flex: none; display: flex; align-items: center; gap: var(--sp-2); height: 38px; padding: 0 var(--sp-3); border-bottom: 1px solid var(--border); }
-.so-talk__title { font-weight: 600; }
-.so-talk__meta { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; color: var(--text-3); font-size: var(--fs-xs); white-space: nowrap; }
-.so-live { position: relative; width: 6px; height: 6px; border-radius: 50%; background: var(--ok); }
-.so-live::after { content: ''; position: absolute; inset: 0; border-radius: 50%; background: var(--ok); animation: so-ring 1.6s var(--ease-out) infinite; }
-@keyframes so-ring { from { transform: scale(1); opacity: .6; } to { transform: scale(2.6); opacity: 0; } }
-.so-talk__flow { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
-.so-talk__flow .cz-flow__wrap { flex: 1; min-height: 0; height: 100%; }
-.so-talk__flow .cz-flow__column { padding: var(--sp-3); }
+/* ═════════ 阶段对话（只读历史回放；实时对话在主会话里打开） ═════════ */
 .so-talk__placeholder { flex: 1; min-height: 0; overflow: hidden auto; display: flex; flex-direction: column; gap: var(--sp-2); padding: var(--sp-3); }
 .so-msg { color: var(--text-2); font-size: var(--fs-sm); line-height: 1.6; }
 .so-msg.is-user { align-self: flex-end; max-width: 92%; padding: 4px var(--sp-2); border: 1px solid var(--border); border-radius: var(--r-md) var(--r-md) var(--r-xs) var(--r-md); background: var(--bg-elev); }
 .so-msg code { font-family: var(--font-mono); font-size: var(--fs-xs); color: var(--text); overflow-wrap: anywhere; }
-.so-talk__input { flex: none; display: flex; align-items: center; gap: var(--sp-2); padding: var(--sp-2); border-top: 1px solid var(--border); }
-.so-talk__input input {
-  flex: 1;
-  min-width: 0;
-  height: var(--ctl-lg);
-  padding: 0 var(--sp-3);
-  border: 1px solid var(--border);
-  border-radius: var(--r-md);
-  background: var(--bg-input);
-  color: var(--text);
-  font: inherit;
-  outline: none;
-}
-.so-talk__input input::placeholder { color: var(--text-3); }
-.so-talk__input input:focus { border-color: var(--field-focus-border, var(--border-strong)); }
-.so-talk__send {
-  flex: none;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: var(--ctl-lg);
-  height: var(--ctl-lg);
-  border: 0;
-  border-radius: 50%;
-  background: var(--accent);
-  color: var(--on-accent);
-  cursor: pointer;
-}
-.so-talk__send:disabled { opacity: .45; cursor: default; }
-.so-talk__send.is-stop { background: color-mix(in srgb, var(--danger) 18%, transparent); color: var(--danger); }
-
 /* ═════════ 优化记录 & 上报点 ═════════ */
 .so-hist { border-top: 1px solid var(--border); padding-top: var(--sp-2); }
 .so-hist__head {
@@ -900,7 +803,6 @@
 /* 触屏：热区放大 */
 @media (pointer: coarse) {
   .so-row { min-height: 40px; }
-  .so-runcfg__btn { min-height: 40px; padding-inline: var(--sp-3); }
   .so-check-row, .so-case, .so-bar, .so-hrow { min-height: 42px; }
   .so-textbtn { padding: 6px var(--sp-2); }
   /* 小开关视觉尺寸不变，用透明伪元素把点击区扩到 ≥ 40px 高 */

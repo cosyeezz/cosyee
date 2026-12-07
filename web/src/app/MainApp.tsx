@@ -162,6 +162,22 @@ export function MainApp() {
     const paths = await askPaths('mixed', '添加文件或文件夹');
     return paths.length ? api.pickPaths(paths) : { items: [], supportsMixed: true };
   }, [remote, askPaths]);
+  /**
+   * 自我优化面板里点开的阶段对话：阶段会话是隐藏会话，直接把它放进主界面（隐藏左侧标题栏）展示，
+   * 复用整套主会话能力；上一份会话状态存起来，点「返回」时整份恢复（含左侧栏原来的收起状态）。
+   */
+  const [stageView, setStageView] = useState<{
+    sessionId: string;
+    cwd: string;
+    summary: SessionSummary | null;
+    prev: {
+      sel: { id: string; cwd: string; fresh: boolean } | null;
+      collapsed: boolean;
+      ctxCollapsed: boolean;
+      config: SessionConfig;
+      evolveOpen: { target: string | null; tab?: import('../ui/evolve/model').EvolveTab; nonce: number } | null;
+    };
+  } | null>(null);
   const [fatal, setFatal] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [wsConnected, setWsConnected] = useState(true);
@@ -189,8 +205,10 @@ export function MainApp() {
   const [collapsed, setCollapsed] = useState(() => readLayout().left);
   /** 右侧上下文栏收起；新开会话、切换会话都保持当前布局 */
   const [ctxCollapsed, setCtxCollapsed] = useState(() => readLayout().right);
-  // 两侧收起状态记下来：刷新 / 重开 / 桌面端切换服务器都沿用（见 core/layoutPrefs）
-  useEffect(() => saveLayout({ left: collapsed, right: ctxCollapsed }), [collapsed, ctxCollapsed]);
+  // 两侧收起状态记下来：刷新 / 重开 / 桌面端切换服务器都沿用（见 core/layoutPrefs）；阶段对话里左侧是强制隐藏的，不写回
+  useEffect(() => {
+    if (!stageView) saveLayout({ left: collapsed, right: ctxCollapsed });
+  }, [collapsed, ctxCollapsed, stageView]);
   /** 窄屏（手机）：两侧栏是浮层抽屉，同一时间最多开一个；与宽屏的收起状态各管各的 */
   const narrow = useMediaQuery(NARROW_QUERY);
   const [drawer, setDrawer] = useState<'left' | 'right' | null>(null);
@@ -1028,6 +1046,13 @@ export function MainApp() {
     if (!dir) return;
     // 本地没有这个会话的历史缓存：点击当下就发首页请求，不等渲染提交 + useSessionStream 的 effect（useSessionStream 首次读取时复用）
     if (id !== selIdRef.current && !getHistory(dir, id)) api.prefetchHistory(id, dir);
+    // 阶段对话里切到别的会话（置顶浮条 / 会话坞等）：退出阶段视图，恢复进入前的两侧栏布局
+    setStageView((cur) => {
+      if (!cur || cur.sessionId === id) return cur;
+      setCollapsed(cur.prev.collapsed);
+      setCtxCollapsed(cur.prev.ctxCollapsed);
+      return null;
+    });
     setSel({ id, cwd: dir, fresh: false });
     setOpenSub(null);
     // 每个会话各自的配置：本页记着的 > 服务端记下的（刷新页面后也在）> 会话记录里最后用的模型 + 全局默认
@@ -1075,10 +1100,60 @@ export function MainApp() {
     return true;
   }, [allSessions, pins, selectSession, narrow, closeDrawer]);
 
-  // 记下打开的会话，刷新 / 重开页面后回到它（草稿只记工作空间）
+  /** 阶段对话：主界面切到这个隐藏会话，隐藏左侧标题栏（面板里的「展开」与「阶段对话」都走这里） */
+  const openStageSession = useCallback((id: string, dirHint: string | null) => {
+    const probe = (cwd: string | null): Promise<void> => {
+      if (dirHint) return Promise.resolve();
+      return api.evolveSkillOptSession(id).then(
+        (r) => { if (r?.cwd) apply(r.cwd, r.summary); },
+        (e) => flash(`打不开阶段对话：${errText(e)}`),
+      );
+    };
+    const apply = (dir: string, summary: SessionSummary | null) => {
+      setStageView((prev) => {
+        if (prev?.sessionId === id) return prev;
+        return { sessionId: id, cwd: dir, summary, prev: prev?.prev ?? { sel: selRef.current, collapsed, ctxCollapsed, config, evolveOpen } };
+      });
+      setOpenSub(null);
+      setQuotes([]);
+      setSel({ id, cwd: dir, fresh: false });
+      setConfig(configs.current.get(id) ?? resolveSessionConfig(summary, boot?.defaults ?? FALLBACK_CONFIG));
+      setEvolveOpen(null);
+      setDrawer(null);
+      setCollapsed(true);
+    };
+    if (dirHint) {
+      const hit = allSessions.find((x) => x.id === id) ?? pins.find((x) => x.id === id);
+      apply(dirHint, hit ?? null);
+      return;
+    }
+    void probe(null);
+  }, [allSessions, pins, collapsed, ctxCollapsed, config, evolveOpen, boot, flash]);
+
+  /** 退出阶段对话：整份恢复进入前的会话与布局（左侧栏、右侧栏、配置、原面板） */
+  const closeStageSession = useCallback(() => {
+    setStageView((cur) => {
+      if (!cur) return null;
+      const p = cur.prev;
+      setSel(p.sel);
+      setCollapsed(p.collapsed);
+      setCtxCollapsed(p.ctxCollapsed);
+      setConfig(p.config);
+      setEvolveOpen(p.evolveOpen);
+      setOpenSub(null);
+      setQuotes([]);
+      if (p.sel) {
+        const hit = allSessions.find((x) => x.id === p.sel!.id) ?? pins.find((x) => x.id === p.sel!.id);
+        if (hit) setConfig(configs.current.get(hit.id) ?? resolveSessionConfig(hit, boot?.defaults ?? FALLBACK_CONFIG));
+      }
+      return null;
+    });
+  }, [allSessions, pins, boot]);
+
+  // 记下打开的会话，刷新 / 重开页面后回到它（草稿只记工作空间）；阶段对话是隐藏会话，不记，免得重启后进来找不到
   useEffect(() => {
-    if (sel) saveLastSession({ id: sel.id, cwd: sel.cwd, draft: isDraft(sel) });
-  }, [sel]); // eslint-disable-line react-hooks/exhaustive-deps
+    if (sel && !stageView) saveLastSession({ id: sel.id, cwd: sel.cwd, draft: isDraft(sel) });
+  }, [sel, stageView]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // 启动时：先回到上次打开的会话；它已不存在（被删、工作空间已移除）时，有置顶就打开第一个置顶会话
   // （置顶可来自任何工作空间，先切到它所属的工作空间）；都没有走下面的老逻辑。
@@ -1168,12 +1243,18 @@ export function MainApp() {
   const [draftEpoch, setDraftEpoch] = useState(0);
 
   /** 向指定会话发一条消息（sendText 与 startInNewSession 共用，避免 setSel 后闭包仍持有旧会话） */
+  /** 点开阶段对话时切过去的配置；阶段会话里发的消息先记下它，之后按会话配置走 */
+  const stageConfigRef = useRef<SessionConfig | null>(null);
+  stageConfigRef.current = stageView && sel?.id === stageView.sessionId ? config : null;
+
   const dispatchSend = useCallback((
-    target: { id: string; cwd: string; isNew: boolean; config: SessionConfig; hidden?: boolean },
+    target: { id: string; cwd: string; isNew: boolean; config?: SessionConfig; hidden?: boolean },
     text: string,
     mode?: QueueMode,
     replyTo?: ReplySource[],
   ): string => {
+    // 阶段隐藏会话：沿用点开时主界面用的配置（与服务端新建时用的默认一致）；调用方没给就按它的会话配置兜底
+    const cfg: SessionConfig = target.config ?? stageConfigRef.current ?? configs.current.get(target.id) ?? (boot?.defaults ?? FALLBACK_CONFIG);
     // 新会话底栏选了账号：首条消息带上，服务端把新会话固定到该账号
     const pick = draftAcctRef.current;
     const account = target.isNew && pick && pick.id === target.id ? pick.account : undefined;
@@ -1182,7 +1263,7 @@ export function MainApp() {
     call.onUserTextSent();
     sentIds.current.add(target.id);
     if (!target.hidden) saveLastSession({ id: target.id, cwd: target.cwd, draft: false }); // 草稿发出首条消息后就是真会话了
-    configs.current.set(target.id, target.config); // 这个会话此刻显示的配置就是实际执行的配置
+    configs.current.set(target.id, cfg); // 这个会话此刻显示的配置就是实际执行的配置
     // 消息 id 由前端生成：CLI 以它作为 user 消息的 uuid，也是之后 rewind / 撤回 / 立即发送的目标
     const msgId = uuid();
     const hasReplyTo = !!replyTo && replyTo.length > 0;
@@ -1192,7 +1273,7 @@ export function MainApp() {
       cwd: target.cwd,
       isNew: target.isNew,
       text,
-      config: target.config,
+      config: cfg,
       id: msgId,
       ...(mode ? { mode } : {}),
       ...(hasReplyTo ? { replyTo } : {}),
@@ -1204,7 +1285,7 @@ export function MainApp() {
       });
     }
     return msgId;
-  }, [patch]);
+  }, [patch, boot]);
 
   /** mode 只在执行中有意义：next=插话（并入当前这一轮），later=排队（这一轮结束后再发）；空闲时后端一律立即开始新一轮 */
   const sendText = useCallback((text: string, mode?: QueueMode, replyTo?: ReplySource[]): string | undefined => {
@@ -2569,7 +2650,7 @@ export function MainApp() {
       </div>
       {/* 侧栏收起时左侧浮出置顶会话，只能点了切换；窄屏用抽屉，不显示 */}
       <PinnedRail
-        open={collapsed && !narrow}
+        open={!stageView && collapsed && !narrow}
         pinned={pins}
         workspaces={wsState.list}
         currentSessionId={sel?.id ?? null}
@@ -2728,8 +2809,13 @@ export function MainApp() {
         lead={!hasTitlebar ? <ModeSwitch mode={mode} /> : undefined}
         narrow={narrow}
         onDismiss={closeDrawer}
-        sidebarCollapsed={narrow ? drawer !== 'left' : collapsed}
-        onToggleSidebar={() => (narrow ? setDrawer((d) => (d === 'left' ? null : 'left')) : setCollapsed((v) => !v))}
+        hideSidebar={!!stageView}
+        sidebarCollapsed={stageView ? true : narrow ? drawer !== 'left' : collapsed}
+        onToggleSidebar={() => {
+          if (stageView) return; // 阶段对话：左侧标题栏整个隐藏，不能展开
+          if (narrow) setDrawer((d) => (d === 'left' ? null : 'left'));
+          else setCollapsed((v) => !v);
+        }}
         onNewSession={newSession}
         contextCollapsed={narrow ? drawer !== 'right' : ctxCollapsed}
         onToggleContext={() => (narrow ? setDrawer((d) => (d === 'right' ? null : 'right')) : setCtxCollapsed((v) => !v))}
@@ -2895,7 +2981,8 @@ export function MainApp() {
         }
         header={selCwd ? (
           <SessionHeader
-            title={current?.title ?? null}
+            title={stageView ? '阶段对话' : current?.title ?? null}
+            back={stageView ? { label: '自我优化', onClick: closeStageSession } : undefined}
             cwd={selCwd}
             branch={branch}
             session={current}
@@ -3068,12 +3155,7 @@ export function MainApp() {
             onSkillModes={setSkillModes}
             onSkillRemove={removeSkill}
             onSkillReveal={remote ? undefined : revealSkill}
-            onSendToSession={(sessionId, sessionCwd, text) => {
-              dispatchSend({ id: sessionId, cwd: sessionCwd, isNew: false, config, hidden: true }, text);
-            }}
-            onInterruptSession={(sessionId) => {
-              socket.send({ t: 'interrupt', sessionId });
-            }}
+            onOpenStageSession={openStageSession}
             onClose={closeEvolve}
             onJumpSession={jumpToSession}
             onStartInNewSession={startInNewSession}

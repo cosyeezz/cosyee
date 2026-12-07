@@ -11,6 +11,8 @@ export interface AppShellProps {
   main: ReactNode;
   context: ReactNode;
   sidebarCollapsed: boolean;
+  /** 左侧标题栏整个不渲染（阶段对话：主界面隐藏左侧栏） */
+  hideSidebar?: boolean;
   onToggleSidebar: () => void;
   /** 侧栏收起时顶部左侧的新建会话按钮（在展开按钮右边）；不传就不显示 */
   onNewSession?: () => void;
@@ -30,7 +32,7 @@ export interface AppShellProps {
 }
 
 export function AppShell({
-  sidebar, header, main, context, sidebarCollapsed, onToggleSidebar, onNewSession, contextCollapsed = false, onToggleContext,
+  sidebar, header, main, context, sidebarCollapsed, hideSidebar = false, onToggleSidebar, onNewSession, contextCollapsed = false, onToggleContext,
   topActions, narrow = false, onDismiss, bottom, lead,
 }: AppShellProps) {
   const centerRef = useRef<HTMLDivElement>(null);
@@ -44,14 +46,16 @@ export function AppShell({
   const cls = `cz-shell${narrow ? ' cz-shell--narrow' : ''}${sidebarCollapsed ? ' cz-shell--collapsed' : ''}${contextCollapsed ? ' cz-shell--ctx-collapsed' : ''}${lead ? ' cz-shell--lead' : ''}`;
   return (
     <div className={cls} ref={shellRef}>
-      {/* 收起时宽度变 0 并隐藏内容（visibility 使其不可聚焦），内层保持固定宽度避免重排 */}
-      <aside className="cz-shell__sidebar" aria-hidden={sidebarCollapsed}>
-        <div className="cz-shell__sidebar-inner">{sidebar}</div>
-      </aside>
+      {/* 收起时宽度变 0 并隐藏内容（visibility 使其不可聚焦），内层保持固定宽度避免重排；hideSidebar 时整个不渲染 */}
+      {!hideSidebar && (
+        <aside className="cz-shell__sidebar" aria-hidden={sidebarCollapsed}>
+          <div className="cz-shell__sidebar-inner">{sidebar}</div>
+        </aside>
+      )}
 
       <div className="cz-shell__center" ref={centerRef}>
         <div className="cz-shell__top" ref={topRef}>
-          {sidebarCollapsed && (
+          {sidebarCollapsed && !hideSidebar && (
             <div className="cz-shell__lead">
               <button
                 type="button"

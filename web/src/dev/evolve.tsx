@@ -20,8 +20,6 @@ import type {
   EvolveSummary,
   EvolveTarget,
   SkillMode,
-  SkillOptRunConfig,
-  SkillOptRunConfigResponse,
   SkillOptView,
   SkillPattern,
   SkillStageActionInput,
@@ -41,18 +39,6 @@ import { EVOLVE_COMMAND, STATUS_TAB, targetLabel, type EvolveTab } from '../ui/e
 import { useEvolveFeed } from '../ui/evolve/useEvolveFeed';
 
 const MOCK = new URLSearchParams(location.search).get('mock');
-type MockRunCfgMode = 'set' | 'default' | 'invalid';
-let mockRunCfgState: SkillOptRunConfigResponse = (() => {
-  const m = new URLSearchParams(location.search).get('runcfg');
-  if (m === 'default') return { config: null, valid: true };
-  if (m === 'invalid') return { config: { account: 'gone01', model: 'opus', effort: 'high' }, valid: false, reason: '账号不存在' };
-  return { config: { account: 'default', model: 'sonnet', effort: 'high' }, valid: true };
-})();
-function setMockRunCfgMode(mode: MockRunCfgMode): void {
-  if (mode === 'default') mockRunCfgState = { config: null, valid: true };
-  else if (mode === 'invalid') mockRunCfgState = { config: { account: 'gone01', model: 'opus', effort: 'high' }, valid: false, reason: '账号不存在' };
-  else mockRunCfgState = { config: { account: 'default', model: 'sonnet', effort: 'high' }, valid: true };
-}
 const MOCK_ACCOUNTS: AccountList = {
   login: null,
   list: [
@@ -609,6 +595,7 @@ function installMock(src: boolean, withBugs: boolean) {
   const lists: Record<string, EvolveIssue[]> = { open: withBugs ? open : open.filter((i) => i.layer !== 'code'), resolved, ignored: [] };
   const skills = mockSkills();
   const optViews = mockSkillOptViews();
+  const mockStageCwd = 'C:/mock/stage';
   let upstream: SkillUpstreamInfo = {
     commit: 'a7c3d91',
     source: 'upstream',
@@ -630,7 +617,7 @@ function installMock(src: boolean, withBugs: boolean) {
       cur.stages[body.stage] = { ...cur.stages[body.stage], status: 'run', startedAt: Date.now() };
       cur.view = { ...cur.view, [body.stage]: 'run' };
       optViews[body.target] = cur;
-      return json({ ok: true, view: cur, sessionId: `mock-stage-${body.stage}` });
+      return json({ ok: true, view: cur, sessionId: `mock-stage-${body.stage}`, sessionCwd: mockStageCwd });
     }
     if (url.includes('/api/evolve/skill-opt/stage')) {
       const body = JSON.parse(String(init?.body ?? '{}')) as SkillStageActionInput;
@@ -664,12 +651,9 @@ function installMock(src: boolean, withBugs: boolean) {
       optViews[body.target] = cur;
       return json({ ok: true, view: cur });
     }
-    if (url.includes('/api/evolve/skill-opt/config')) {
-      if ((init?.method ?? 'GET').toUpperCase() === 'POST') {
-        const body = JSON.parse(String(init?.body ?? '{}')) as { config: SkillOptRunConfig | null };
-        mockRunCfgState = { config: body.config, valid: true };
-      }
-      return json(mockRunCfgState);
+    if (url.includes('/api/evolve/skill-opt/session')) {
+      const session = new URL(url, location.href).searchParams.get('session') ?? '';
+      return json({ sessionId: session, cwd: mockStageCwd, summary: null });
     }
     if (url.includes('/api/accounts/quota')) return json({});
     if (url.includes('/api/accounts')) return json(MOCK_ACCOUNTS);
@@ -719,7 +703,6 @@ export default function EvolveDev() {
   const [preview, setPreview] = useState<{ target: EvolveTarget; seq: number } | null>(null);
   const [log, setLog] = useState<string[]>([]);
   const [ctxSkills, setCtxSkills] = useState<ContextSkill[]>(() => (MOCK ? mockContextSkills() : []));
-  const [mockRev, setMockRev] = useState(0);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -744,13 +727,6 @@ export default function EvolveDev() {
         <button type="button" disabled={!first} onClick={() => first && setPreview({ target: first, seq: Date.now() })}>
           预览轻提示
         </button>
-        {MOCK && (
-          <>
-            <button type="button" onClick={() => { setMockRunCfgMode('set'); setMockRev((n) => n + 1); }}>运行配置：已配置</button>
-            <button type="button" onClick={() => { setMockRunCfgMode('default'); setMockRev((n) => n + 1); }}>运行配置：跟随默认</button>
-            <button type="button" onClick={() => { setMockRunCfgMode('invalid'); setMockRev((n) => n + 1); }}>运行配置：不可用</button>
-          </>
-        )}
         <span style={{ color: 'var(--text-3)' }}>
           {feed.summary ? `${feed.summary.targets.length} 个对象，${feed.summary.due.length} 个达到阈值，阈值 ${feed.summary.threshold}` : '摘要尚未读取到（接口未就绪时为空）'}
         </span>
@@ -760,7 +736,7 @@ export default function EvolveDev() {
       {open && (
         <EvolvePanel
           summary={feed.summary}
-          rev={feed.rev + mockRev}
+          rev={feed.rev}
           focusTarget={open.target}
           initialTab={initialTab}
           contextSkills={ctxSkills.length > 0 ? ctxSkills : undefined}
@@ -777,8 +753,7 @@ export default function EvolveDev() {
             note(`移除 ${name}`);
           }}
           onSkillReveal={(name) => note(`打开文件位置：${name}`)}
-          onSendToSession={(sid, cwd, text) => note(`向阶段会话 ${sid} (${cwd}) 发送：${text}`)}
-          onInterruptSession={(sid) => note(`中断阶段会话 ${sid}`)}
+          onOpenStageSession={(sid, cwd) => note(`打开阶段会话 ${sid}（${cwd ?? '目录待定'}）`)}
           onClose={() => setOpen(null)}
           onJumpSession={(id) => { note(`跳转会话 ${id}`); return false; }}
           onStartInNewSession={(text, cwd) => note(`预填并新建会话${cwd ? `（${cwd}）` : ''}：${text}`)}

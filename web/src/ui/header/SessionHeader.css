@@ -6,6 +6,26 @@
 }
 .cz-header__title-row { display: flex; min-width: 0; height: 30px; align-items: center; }
 
+/* 标题行最前面的返回入口（阶段对话 → 自我优化）：图标 + 文字，与标题同高 */
+.cz-header__back {
+  position: relative;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 24px;
+  margin-right: 6px;
+  padding: 0 var(--sp-2) 0 4px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: none;
+  color: var(--text-2);
+  font: inherit;
+  font-size: var(--fs-sm);
+  cursor: pointer;
+}
+.cz-header__back:hover { background: var(--bg-hover); color: var(--text); }
+
 .cz-header__title,
 .cz-header__input {
   max-width: 100%;
@@ -228,6 +248,7 @@
 @media (hover: none), (pointer: coarse) {
   .cz-header__copy::after,
   .cz-header__term::after,
+  .cz-header__back::after,
   .cz-header .cz-pathact::after {
     content: "";
     position: absolute;

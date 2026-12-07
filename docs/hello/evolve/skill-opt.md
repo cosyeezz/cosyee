@@ -37,12 +37,9 @@ Skill 优化五阶段（`struct` → `cases` → `effect` → `improve` → `tri
 - **开发集 / 留出集（`dev` / `holdout`）**：`SkillCase.split` 区分 `dev`（缺省）与 `holdout`（60%/40% 分层）。`cases` 写回校验 `id` 唯一与 `split` 合法；`effect` 写回禁止引用 `holdout` 用例（400）；存在 `holdout` 用例时 `improve` 写回 `keep=true` 必须提供 `holdout` 验收结果（缺则 400），且 `holdout.passed === false` 时不写盘并置 `decision: 'discarded'`。
 - **触发门槛 0.8（`TRIGGER_PASS_BAR`）**：单条 query 仍按 `DEFAULT_THRESHOLD = 0.5` 多数票判通过；整体测试集准确率 `>= 0.8` 才算达标（`SkillTriggerEvalResult` 返回 `accuracy`、`passBar`、`meetsBar`），`trigger` 阶段写回时据此自动决定阶段状态为 `pass` 或 `issue`。
 
-## 运行配置
+## 阶段对话沿用主会话
 
-- **存储位置与契约**：`shared/src/evolve.ts` 定义 `SkillOptRunConfig { account, model, effort? }` 及 `SkillOptRunConfigResponse`；服务端持久化在 `StateStore` 的 `PersistedState.skillOptRun`（`~/.cosyee/state.json`，`server/src/workspaces.ts` `sanitizeSkillOptRun` / `getSkillOptRun` / `setSkillOptRun`）。仅接受 Claude 订阅、API、Kiro 三类账号。
-- **配置接口**：`GET / POST /api/evolve/skill-opt/config`（`server/src/http.ts`，面板专用，不进 agent 白名单）。`POST` 提交 `{ config: null }` 清除配置；保存时校验账号与模型可用性。`GET` 返回 `{ config, valid, reason? }` 供 Skill 页左下角（`web/src/ui/evolve/skillopt/SkillList.tsx` + `RunConfigDialog.tsx`）展示与提醒。
-- **生效范围**：
-  - **五阶段会话**：`POST /api/evolve/skill-opt/start`（`server/src/http.ts`）读取配置并先校验，不可用时直接返回 400（不静默回落）；可用时将配置作为 `handoff` 传给 `manager.deliverSessionMessage`。
-  - **效果评估委派子代理**：`start` 在发首条消息前调用 `manager.bindSessionToolProfile` → `ToolProfiles.createForSession`（`server/src/toolProfiles.ts`）仅为该阶段会话绑定独立快照（不动全局 `currentProfile` / `legacyProfile`）：`mode: 'delegate'`，默认路线走 `backend: 'claude'`、`group` 为配置账号所属组、`pinAccount` 置为配置账号、`model / effort` 置空继承阶段会话、`agents: {}`。`server/src/delegate/routes.ts` 的 `accountCandidates` 在 `pinAccount` 可用时将其排到候选首位（不复活已废弃的 `accountId`）。
-  - **触发评估一次性调用**：`server/src/server.ts` 构造 `createClaudeOneShot(claudeOneShotDeps, 'haiku', () => store.getSkillOptRun())`；`server/src/evolve/triggerEval.ts` 在配置存在时将候选过滤为配置账号并用配置模型与强度（账号不在候选内直接报错），`server/src/translate/claudeRunner.ts` 通过 `--effort` 传入思考强度并在指定 `effort` 时不再强制写入 `MAX_THINKING_TOKENS: '0'` / `alwaysThinkingEnabled: false`。
-- **回落行为**：配置为 `null`（未配置或点「跟随默认」清除）时，阶段会话与子代理沿用全局默认配置，触发评估回到 `haiku` + 按 `claude → api → kiro` 自动选账号且关思考。
+- **不单独配置账号与模型**：五阶段会话新建时由 `manager.deliverSessionMessage` 按全局 `sessionDefaults()` 创建（与用户新建会话相同），不再传 `handoff`，也不再 `bindSessionToolProfile` 绑定独立子代理快照；`GET / POST /api/evolve/skill-opt/config`、`PersistedState.skillOptRun` 等独立运行配置已删除。需要换账号或模型时直接在阶段会话里像主会话一样切换。
+- **触发评估**：`server/src/server.ts` 构造 `createClaudeOneShot(claudeOneShotDeps, 'haiku')`；`server/src/evolve/triggerEval.ts` 固定 `haiku`，按 `claude → api → kiro` 自动选号，不做额外配置。
+- **在主会话里打开**：`GET /api/evolve/skill-opt/session?session=` 返回 `{ sessionId, cwd, summary }`（非阶段会话 404）。前端 `web/src/app/MainApp.tsx` 的 `openStageSession` 把 `sel` 切到该会话、隐藏左侧标题栏、顶栏显示「返回自我优化」，其余能力（输入框、附件、斜杠命令、模型/权限菜单、停止、会话坞等）全部复用主会话；面板里的「阶段对话」按钮与历史抽屉「展开」都走这条路。`POST /api/evolve/skill-opt/start` 返回 `{ ok, view, sessionId, sessionCwd }`，面板据此即时打开。
+- **阶段会话仍算隐藏会话**：`sessions.list()` 过滤、`summarize()` 附 `hidden: true` 与 `skillOpt`，`Pins` 跳过自动置顶，`onSessionCreated` 不加入工作空间列表；回空闲而阶段仍为 `run` 时自动标为 `issue`（见上文「隐藏阶段会话」）。

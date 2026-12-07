@@ -60,8 +60,8 @@ export interface EvolvePanelProps {
   onSkillModes?: (modes: Record<string, SkillMode>) => void;
   onSkillRemove?: (name: string) => void;
   onSkillReveal?: (name: string) => void;
-  onSendToSession?: (sessionId: string, cwd: string, text: string) => void;
-  onInterruptSession?: (sessionId: string) => void;
+  /** 在主会话里打开阶段对话（左侧标题栏隐藏）；不传时不显示入口 */
+  onOpenStageSession?: (sessionId: string, cwd: string | null) => void;
   onClose: () => void;
   /** 跳转到会话；找不到该会话时返回 false（面板给出提示，不关闭） */
   onJumpSession: (sessionId: string) => boolean;
@@ -112,7 +112,7 @@ function charsTone(c: NonNullable<EvolveTargetSummary['chars']>) {
 
 export function EvolvePanel({
   summary: summaryProp, rev, focusTarget, initialTab, focusNonce = 0,
-  contextSkills, onSkillMode, onSkillModes, onSkillRemove, onSkillReveal, onSendToSession, onInterruptSession,
+  contextSkills, onSkillMode, onSkillModes, onSkillRemove, onSkillReveal, onOpenStageSession,
   onClose, onJumpSession, onStartInNewSession,
 }: EvolvePanelProps) {
   const scrimRef = useRef<HTMLDivElement>(null);
@@ -508,8 +508,7 @@ export function EvolvePanel({
             onSkillModes={onSkillModes}
             onSkillRemove={onSkillRemove}
             onSkillReveal={onSkillReveal}
-            onSendToSession={onSendToSession}
-            onInterruptSession={onInterruptSession}
+            onOpenStageSession={onOpenStageSession}
             onViewIssues={(target) => {
               setTop('issues');
               setIssueStatus('open');

@@ -641,7 +641,7 @@ describe('EvolvePanel', () => {
             { id: 2, prompt: '留出验收', expectations: ['不退化'], source: 'official', split: 'holdout' },
           ],
         },
-        effect: { status: 'issue', effect: { runsPerCase: 3, runs: [{ caseId: 1, withPass: 1, basePass: 1, total: 2 }] } },
+        effect: { status: 'issue', sessionId: 'sess-foo-effect', sessionCwd: '/work/foo', effect: { runsPerCase: 3, runs: [{ caseId: 1, withPass: 1, basePass: 1, total: 2 }] } },
         improve: {
           status: 'pass',
           improve: {
@@ -842,75 +842,20 @@ describe('EvolvePanel', () => {
     expect(t).toContain('还没有成长知识：纳入成长的对象，其上报点与规范配置会列在这里。');
   });
 
-  it('Skill 页左下角展示运行配置状态（默认 / 已配置 / 不可用），点击可打开弹框保存或清除', async () => {
-    let runCfg: Record<string, unknown> = { config: null, valid: true };
-    const savedBodies: unknown[] = [];
-    skillsFetch((url, init) => {
-      if (url.includes('/api/evolve/skill-opt/config')) {
-        if ((init?.method ?? 'GET').toUpperCase() === 'POST') {
-          const body = JSON.parse(String(init?.body ?? '{}')) as { config: Record<string, unknown> | null };
-          savedBodies.push(body);
-          runCfg = { config: body.config, valid: true };
-        }
-        return { ok: true, status: 200, body: runCfg };
-      }
-      if (url.includes('/api/accounts/quota')) return { ok: true, status: 200, body: {} };
-      if (url.includes('/api/accounts')) {
-        return {
-          ok: true,
-          status: 200,
-          body: {
-            active: 'default',
-            list: [
-              { id: 'default', label: '主力订阅', name: '主力订阅', plan: 'Max', active: true, isDefault: true, loggedIn: true },
-            ],
-          },
-        };
-      }
-      if (url.includes('/api/models')) {
-        return {
-          ok: true,
-          status: 200,
-          body: {
-            models: [{ value: 'sonnet', displayName: 'Sonnet 4.6', efforts: ['low', 'medium', 'high'] }],
-            at: Date.now(),
-          },
-        };
-      }
-      return undefined;
-    });
-
-    mount(<EvolvePanel summary={summary} {...props()} initialTab="skills" />);
+  it('Skill 页阶段结果头部「阶段对话」在主会话里打开阶段会话', async () => {
+    skillsFetch();
+    const onOpenStageSession = vi.fn();
+    mount(<EvolvePanel summary={summary} {...props()} initialTab="skills" focusTarget="skill:user:foo" onOpenStageSession={onOpenStageSession} />);
     await flush();
 
-    const btn = document.querySelector<HTMLButtonElement>('.so-runcfg__btn')!;
+    // foo 的「效果评估」阶段有会话记录
+    const steps = [...document.querySelectorAll<HTMLButtonElement>('.so-step')];
+    act(() => { steps[2]!.click(); });
+    const btn = [...document.querySelectorAll<HTMLButtonElement>('.so-head__extra button')].find((b) => b.textContent?.includes('阶段对话'))!;
     expect(btn).toBeTruthy();
-    expect(btn.textContent).toContain('运行：跟随默认');
-
-    // 打开弹框并点「保存」
-    await act(async () => { btn.click(); await Promise.resolve(); });
-    await flush();
-    const dlg = document.querySelector('.so-runcfg-dlg')!;
-    expect(dlg).toBeTruthy();
-    expect(dlg.textContent).toContain('Skill 优化运行配置');
-
-    const saveBtn = [...dlg.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.trim() === '保存')!;
-    expect(saveBtn).toBeTruthy();
-    await act(async () => { saveBtn.click(); await Promise.resolve(); await Promise.resolve(); });
-    await flush();
-
-    expect(savedBodies).toHaveLength(1);
-    expect(savedBodies[0]).toEqual({ config: { account: 'default', model: 'sonnet', effort: 'medium' } });
-    expect(document.querySelector('.so-runcfg__btn')!.textContent).toContain('主力订阅');
-    expect(document.querySelector('.so-runcfg__btn')!.textContent).toContain('中等');
-
-    // 再次打开并点「跟随默认」清除
-    await act(async () => { document.querySelector<HTMLButtonElement>('.so-runcfg__btn')!.click(); await Promise.resolve(); });
-    await flush();
-    const resetBtn = [...document.querySelectorAll<HTMLButtonElement>('.so-runcfg-dlg button')].find((b) => b.textContent?.trim() === '跟随默认')!;
-    await act(async () => { resetBtn.click(); await Promise.resolve(); await Promise.resolve(); });
-    await flush();
-    expect(savedBodies[1]).toEqual({ config: null });
-    expect(document.querySelector('.so-runcfg__btn')!.textContent).toContain('运行：跟随默认');
+    act(() => { btn.click(); });
+    expect(onOpenStageSession).toHaveBeenCalledWith('sess-foo-effect', '/work/foo');
+    // 不再有独立的运行配置入口
+    expect(document.querySelector('.so-runcfg')).toBeNull();
   });
 });

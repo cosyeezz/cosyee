@@ -18,9 +18,8 @@
 //   POST /api/evolve/promote     { growth: '<对象目录>/<文件名>' }   → { ok: true }（仅源码模式：用户层 growth/points.json|spec.json 回写为出厂版本）
 //   GET  /api/evolve/skills                                         → { skills: EvolveSkillRow[] }（面板专用）
 //   GET  /api/evolve/skill-opt?target=                              → SkillOptView（Skill 页五阶段，面板专用）
-//   POST /api/evolve/skill-opt/start  SkillStageStartInput           → { ok: true; view: SkillOptView; sessionId: string }（新建隐藏的阶段会话并发出阶段命令）
-//   GET  /api/evolve/skill-opt/config                                → SkillOptRunConfigResponse（Skill 优化五阶段运行配置，面板专用）
-//   POST /api/evolve/skill-opt/config SkillOptRunConfigSaveInput     → SkillOptRunConfigResponse（保存或清除运行配置，面板专用）
+//   GET  /api/evolve/skill-opt/session?session=                     → { sessionId, cwd, summary: SessionSummary | null }（阶段会话定位；面板点开阶段对话时切到这个隐藏会话）
+//   POST /api/evolve/skill-opt/start  SkillStageStartInput           → { ok: true; view: SkillOptView; sessionId: string; sessionCwd: string }（新建隐藏的阶段会话并发出阶段命令，沿用主会话默认配置）
 //   POST /api/evolve/skill-opt/stage  SkillStageActionInput          → { ok: true; view: SkillOptView }（跳过 / 重置 / 采用改动 / 放弃改动）
 //   POST /api/evolve/stage-result     SkillStageResultInput          → { ok: true; view: SkillOptView } | 400 { error }（cosyee-evolve stage-result；同时接受 agent token）
 //   POST /api/evolve/trigger-eval     SkillTriggerEvalInput          → SkillTriggerEvalResult（cosyee-evolve trigger-eval；同时接受 agent token）
@@ -38,7 +37,7 @@
 //   POST /api/evolve/network/settings { proxyExits: string[] }      → NetworkStatus（登记已知的代理出口 IP）
 // 推送：ServerMsg { t: 'evolve'; summary: EvolveSummary }
 
-import type { Effort } from './protocol.ts';
+import type { Effort, SessionSummary } from './protocol.ts';
 
 /** 可被优化的内置对象 */
 export type EvolveTarget =
@@ -1104,21 +1103,10 @@ export interface SkillUpstreamInfo {
   error?: string;
 }
 
-/** Skill 优化五阶段统一运行配置（阶段会话、效果评估委派子代理、触发评估共用） */
-export interface SkillOptRunConfig {
-  account: string;
-  model: string;
-  effort?: Effort;
-}
-/** GET /api/evolve/skill-opt/config 与 POST /api/evolve/skill-opt/config 响应 */
-export interface SkillOptRunConfigResponse {
-  config: SkillOptRunConfig | null;
-  /** 未配置（config=null）时为 true；已配置时校验账号与模型是否可用 */
-  valid: boolean;
-  /** valid=false 时的中文原因 */
-  reason?: string;
-}
-/** POST /api/evolve/skill-opt/config 请求体（config=null 清除配置，回到默认行为） */
-export interface SkillOptRunConfigSaveInput {
-  config: SkillOptRunConfig | null;
+/** GET /api/evolve/skill-opt/session?session= 响应：阶段隐藏会话的定位信息（面板点开阶段对话时切到主会话视图） */
+export interface SkillOptSessionRef {
+  sessionId: string;
+  cwd: string;
+  /** 会话摘要（标题 / 配置 / 账号）；会话还没写出记录时为 null */
+  summary: SessionSummary | null;
 }

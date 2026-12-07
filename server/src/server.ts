@@ -92,7 +92,7 @@ import { PricingService } from './pricing.js';
 import { Replies } from './replies.js';
 import { startUploadSweeper } from './uploads.js';
 import { Previews } from './preview.js';
-import type { Spawner } from './reveal.js';
+import type { AssocProbe, Spawner } from './reveal.js';
 import { codexDefaultAccountHome, cosyeeHome, baseClaudeHome, isSafeId } from './paths.js';
 import { listLocalAgentNames, setRemoteAgentsProvider } from './delegate/agents.js';
 import { RemoteBackend } from './delegate/remote.js';
@@ -767,7 +767,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     finish: (id: string) => accounts?.syncSubagentBack(id),
     cwd: translateCwd,
   };
-  oneShotModel = createClaudeOneShot(claudeOneShotDeps, 'haiku', () => store.getSkillOptRun());
+  oneShotModel = createClaudeOneShot(claudeOneShotDeps, 'haiku');
   const acpTranslate = new AcpTranslatePools({
     bin: (b) => translateFlavor(b).resolveBin?.() ?? null,
     candidates: translateCandidates,

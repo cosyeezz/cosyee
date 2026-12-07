@@ -111,3 +111,20 @@ describe('SessionHeader 交给新会话', () => {
     expect(onHandoff).toHaveBeenCalledTimes(1);
   });
 });
+
+describe('SessionHeader 返回入口', () => {
+  it('传了 back 才显示返回按钮，点击回调；不传不显示', async () => {
+    const onClick = vi.fn();
+    host = document.createElement('div');
+    document.body.appendChild(host);
+    root = createRoot(host);
+    act(() => root!.render(<SessionHeader title="标题" cwd={CWD} branch={BRANCH} onRename={() => {}} />));
+    expect(host.querySelector('.cz-header__back')).toBeNull();
+    act(() => root!.render(<SessionHeader title="阶段对话" cwd={CWD} branch={BRANCH} onRename={() => {}} back={{ label: '自我优化', onClick }} />));
+    const b = host.querySelector<HTMLButtonElement>('.cz-header__back')!;
+    expect(b.textContent).toBe('自我优化');
+    expect(b.getAttribute('aria-label')).toBe('返回自我优化');
+    await act(async () => b.click());
+    expect(onClick).toHaveBeenCalledTimes(1);
+  });
+});

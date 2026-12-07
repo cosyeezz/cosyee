@@ -2,7 +2,7 @@
 // 复用服务端已有的一次性模型调用工具（server/src/translate/claudeRunner.ts createClaudeRunner，干净空目录、禁工具/slash/MCP/setting-sources），
 // 给模型一份「可用 skill 列表」（全部内置 + 自装 skill 的 name + description，目标 skill 换为候选 description），
 // 问处理该用户请求时第一个会加载哪个 skill（或不加载），按 JSON 解析；并发限 4。
-import { TRIGGER_PASS_BAR, type SkillOptRunConfig, type SkillTriggerEvalInput, type SkillTriggerEvalResult, type TranslateRoute } from '@cosyee/shared';
+import { TRIGGER_PASS_BAR, type SkillTriggerEvalInput, type SkillTriggerEvalResult, type TranslateRoute } from '@cosyee/shared';
 import { createClaudeRunner, type ClaudeTranslateDeps } from '../translate/claudeRunner.js';
 import { EvolveValidationError } from './apply.js';
 import { isEvaluableSkillTarget, readSkillEffectiveFiles } from './skillOpt.js';
@@ -91,11 +91,10 @@ export function matchesTargetSkill(picked: string | null, target: string): boole
   return false;
 }
 
-/** 基于 translate/claudeRunner.ts 构造一次性模型调用器（配置了 SkillOptRunConfig 时只用配置账号/模型/强度；未配置时优先 claude 订阅组，其次 api / kiro，默认 haiku） */
+/** 基于 translate/claudeRunner.ts 构造一次性模型调用器（优先 claude 订阅组，其次 api / kiro，默认 haiku） */
 export function createClaudeOneShot(
   deps: ClaudeTranslateDeps,
   model: string | null = 'haiku',
-  getConfig?: () => SkillOptRunConfig | null,
 ): OneShotModelFn {
   const runOnce = async (
     runDeps: ClaudeTranslateDeps,
@@ -103,9 +102,8 @@ export function createClaudeOneShot(
     systemPrompt: string,
     userPrompt: string,
     signal: AbortSignal,
-    effort?: SkillOptRunConfig['effort'],
   ): Promise<string> => {
-    const runner = createClaudeRunner(runDeps, route, { systemPrompt, rawMessage: true, ...(effort ? { effort } : {}) });
+    const runner = createClaudeRunner(runDeps, route, { systemPrompt, rawMessage: true });
     const ac = new AbortController();
     const onAbort = () => ac.abort();
     signal.addEventListener('abort', onAbort, { once: true });

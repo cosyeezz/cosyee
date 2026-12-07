@@ -1,6 +1,6 @@
 // Skill 页左列：按来源分组的 Skill 列表 + 批量模式/移除 + 撤销提示 + 官方上游版本。
 import { useMemo, useState } from 'react';
-import type { SkillMode, SkillOptRunConfigResponse, SkillStageView, SkillUpstreamInfo } from '@cosyee/shared';
+import type { SkillMode, SkillStageView, SkillUpstreamInfo } from '@cosyee/shared';
 import { Icon } from '../../icons/Icon';
 import { Button } from '../../kit';
 import { groupSkillsBySource } from '../../context/skillGrouping';
@@ -35,9 +35,6 @@ export interface SkillListProps {
   upstream: SkillUpstreamInfo | null;
   upstreamBusy: boolean;
   onCheckUpstream: () => void;
-  runConfig?: SkillOptRunConfigResponse | null;
-  runConfigLabel?: string;
-  onOpenRunConfig?: () => void;
 }
 
 export function SkillList({
@@ -54,9 +51,6 @@ export function SkillList({
   upstream,
   upstreamBusy,
   onCheckUpstream,
-  runConfig,
-  runConfigLabel,
-  onOpenRunConfig,
 }: SkillListProps) {
   const [selecting, setSelecting] = useState(false);
   const [checked, setChecked] = useState<Set<string>>(() => new Set());
@@ -216,23 +210,6 @@ export function SkillList({
                 </Button>
               </div>
             </div>
-          )}
-        </div>
-      )}
-
-      {onOpenRunConfig && (
-        <div className="so-runcfg">
-          <button
-            type="button"
-            className={`so-runcfg__btn${runConfig && !runConfig.valid ? ' is-warn' : ''}`}
-            title={runConfigLabel ?? '运行：跟随默认'}
-            onClick={onOpenRunConfig}
-          >
-            <Icon name="settings" size={11} />
-            <span className="so-runcfg__txt">{runConfigLabel ?? '运行：跟随默认'}</span>
-          </button>
-          {runConfig && !runConfig.valid && runConfig.reason && (
-            <span className="so-runcfg__warn">{runConfig.reason}</span>
           )}
         </div>
       )}

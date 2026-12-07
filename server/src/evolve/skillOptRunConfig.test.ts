@@ -5,18 +5,14 @@ import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import { DEFAULT_SUBAGENTS, type SubagentAvailability, type SubagentConfig } from '@cosyee/shared';
-import type { DelegateBackend } from '../delegate/backend.js';
-import { accountCandidates, resolveRoute, type RouteDeps } from '../delegate/routes.js';
+import { afterEach, describe, expect, it } from 'vitest';
 import { createHandler, type HttpDeps } from '../http.js';
-import { ToolProfiles } from '../toolProfiles.js';
 import { buildClaudeTranslateArgs, type ClaudeTranslateDeps } from '../translate/claudeRunner.js';
-import { sanitizeRoute, sanitizeSkillOptRun, StateStore } from '../workspaces.js';
+import { StateStore } from '../workspaces.js';
 import { createClaudeOneShot } from './triggerEval.js';
 
 const temps: string[] = [];
-function mkTmp(prefix = 'cosyee-skillopt-runcfg-'): string {
+function mkTmp(prefix = 'cosyee-skillopt-run-'): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   temps.push(dir);
   return dir;
@@ -26,145 +22,6 @@ afterEach(() => {
   while (temps.length) {
     fs.rmSync(temps.pop()!, { recursive: true, force: true });
   }
-});
-
-describe('SkillOptRunConfig 持久化与 sanitize', () => {
-  it('StateStore 读写、落盘重读与清除 skillOptRun', async () => {
-    const dir = mkTmp();
-    const file = path.join(dir, 'state.json');
-    const store = new StateStore(file);
-    expect(store.getSkillOptRun()).toBeNull();
-
-    const saved = store.setSkillOptRun({ account: 'acct01', model: 'opus', effort: 'high' });
-    expect(saved).toEqual({ account: 'acct01', model: 'opus', effort: 'high' });
-    expect(store.getSkillOptRun()).toEqual({ account: 'acct01', model: 'opus', effort: 'high' });
-    await store.idle();
-
-    const reloaded = new StateStore(file);
-    expect(reloaded.getSkillOptRun()).toEqual({ account: 'acct01', model: 'opus', effort: 'high' });
-
-    expect(reloaded.setSkillOptRun(null)).toBeNull();
-    await reloaded.idle();
-    expect(new StateStore(file).getSkillOptRun()).toBeNull();
-  });
-
-  it('sanitizeSkillOptRun 校验格式，非法字段丢弃或返回 null', () => {
-    expect(sanitizeSkillOptRun(null)).toBeNull();
-    expect(sanitizeSkillOptRun({ account: 'bad id!', model: 'sonnet' })).toBeNull();
-    expect(sanitizeSkillOptRun({ account: 'default', model: '' })).toBeNull();
-    expect(sanitizeSkillOptRun({ account: 'default', model: 'sonnet', effort: 'bogus' })).toEqual({
-      account: 'default',
-      model: 'sonnet',
-    });
-  });
-
-  it('sanitizeRoute 保留合法 pinAccount，忽略非法值', () => {
-    expect(sanitizeRoute({ backend: 'claude', group: 'api', pinAccount: 'api01', model: null, effort: null })).toEqual({
-      backend: 'claude',
-      group: 'api',
-      pinAccount: 'api01',
-      model: null,
-      effort: null,
-    });
-    expect(sanitizeRoute({ backend: 'claude', group: 'api', pinAccount: 'bad id!', model: null, effort: null })).toEqual({
-      backend: 'claude',
-      group: 'api',
-      model: null,
-      effort: null,
-    });
-  });
-});
-
-describe('ToolProfiles.createForSession', () => {
-  it('仅给指定会话绑定快照，不改动全局 currentProfile 与 legacyProfile', () => {
-    const state = ToolProfiles.migrate({ subagents: structuredClone(DEFAULT_SUBAGENTS) });
-    const save = vi.fn();
-    const tp = new ToolProfiles(state, save);
-    const beforeCurrent = state.currentProfile;
-    const beforeLegacy = state.legacyProfile;
-
-    const created = tp.createForSession('sess-stage-1', {
-      subagents: {
-        mode: 'delegate',
-        native: structuredClone(DEFAULT_SUBAGENTS.native),
-        delegate: {
-          default: { backend: 'claude', group: 'api', pinAccount: 'api01', model: null, effort: null },
-          agents: {},
-        },
-      },
-    });
-
-    expect(state.currentProfile).toBe(beforeCurrent);
-    expect(state.legacyProfile).toBe(beforeLegacy);
-    expect(tp.resolve('sess-stage-1', false)).toBe(created.id);
-    expect(tp.resolve('other-session', true)).toBe(beforeCurrent);
-    expect(tp.get(created.id).subagents.delegate.default?.pinAccount).toBe('api01');
-    expect(save).toHaveBeenCalled();
-
-    // 相同内容复用已有快照 id
-    const second = tp.createForSession('sess-stage-2', {
-      subagents: {
-        mode: 'delegate',
-        native: structuredClone(DEFAULT_SUBAGENTS.native),
-        delegate: {
-          default: { backend: 'claude', group: 'api', pinAccount: 'api01', model: null, effort: null },
-          agents: {},
-        },
-      },
-    });
-    expect(second.id).toBe(created.id);
-  });
-});
-
-describe('routes.ts pinAccount 优先排序', () => {
-  function fakeClaude(avail: Record<string, SubagentAvailability>): DelegateBackend {
-    return {
-      id: 'claude',
-      label: 'Claude',
-      available: () => true,
-      availability: () => ({ ok: true }),
-      accountAvailability: (id) => avail[id] ?? { ok: true },
-      models: async () => ({ models: [], current: null, at: 0 }),
-      run: async () => ({ sessionId: 's1', stopReason: 'end_turn', response: 'ok', toolCalls: 0 }),
-    };
-  }
-
-  it('pinAccount 可用时排到候选首位；不可用时退回原顺序；不认废弃的 accountId', () => {
-    const backend = fakeClaude({
-      a1: { ok: true },
-      a2: { ok: true },
-      a3: { ok: false, reason: '未登录' },
-    });
-    const deps: RouteDeps = {
-      backendFor: (id) => (id === 'claude' ? backend : null),
-      accountsForGroup: () => ['a1', 'a2', 'a3'],
-      defaultAccountForGroup: () => 'a1',
-    };
-
-    expect(accountCandidates('claude', { deps })).toEqual(['a1', 'a2']);
-    expect(accountCandidates('claude', { pinAccount: 'a2', deps })).toEqual(['a2', 'a1']);
-    expect(accountCandidates('claude', { pinAccount: 'a3', deps })).toEqual(['a1', 'a2']);
-
-    const cfgPinned: SubagentConfig = {
-      mode: 'delegate',
-      native: structuredClone(DEFAULT_SUBAGENTS.native),
-      delegate: {
-        default: { backend: 'claude', group: 'claude', pinAccount: 'a2', model: null, effort: null },
-        agents: {},
-      },
-    };
-    expect(resolveRoute(cfgPinned, 'Explore', deps)?.accountId).toBe('a2');
-
-    const cfgDeprecated: SubagentConfig = {
-      mode: 'delegate',
-      native: structuredClone(DEFAULT_SUBAGENTS.native),
-      delegate: {
-        default: { backend: 'claude', group: 'claude', accountId: 'a2', model: null, effort: null },
-        agents: {},
-      },
-    };
-    expect(resolveRoute(cfgDeprecated, 'Explore', deps)?.accountId).toBe('a1');
-  });
 });
 
 describe('触发评估 createClaudeOneShot 与 effort 透传', () => {
@@ -178,18 +35,9 @@ describe('触发评估 createClaudeOneShot 与 effort 透传', () => {
     expect(withEffort[idx + 1]).toBe('high');
   });
 
-  it('createClaudeOneShot 配置存在时只用配置账号/模型/强度，且不强制关闭思考；账号不可用时报错', async () => {
-    const dir = mkTmp();
-    const spawned: { args: string[]; settingsJson: Record<string, unknown> | null }[] = [];
-
+  function fakeDeps(dir: string, spawned: { args: string[] }[], prepared: string[], candidatesFor: (group: string) => string[]): ClaudeTranslateDeps {
     const fakeSpawn = ((_cmd: string, args: string[]) => {
-      const sIdx = args.indexOf('--settings');
-      const settingsPath = sIdx >= 0 ? args[sIdx + 1] : null;
-      const settingsJson = settingsPath && fs.existsSync(settingsPath)
-        ? (JSON.parse(fs.readFileSync(settingsPath, 'utf8')) as Record<string, unknown>)
-        : null;
-      spawned.push({ args: [...args], settingsJson });
-
+      spawned.push({ args: [...args] });
       const proc = new EventEmitter() as unknown as ReturnType<NonNullable<ClaudeTranslateDeps['spawn']>>;
       const stdin = new PassThrough();
       const stdout = new PassThrough();
@@ -203,10 +51,9 @@ describe('触发评估 createClaudeOneShot 与 effort 透传', () => {
       return proc;
     }) as NonNullable<ClaudeTranslateDeps['spawn']>;
 
-    const prepared: string[] = [];
-    const deps: ClaudeTranslateDeps = {
+    return {
       claudePath: () => 'claude',
-      candidates: (r) => (r.group === 'api' ? ['other1', 'target01'] : []),
+      candidates: (r) => candidatesFor(r.group),
       prepare: (id) => {
         prepared.push(id);
         return { id, dir, mainDir: dir };
@@ -215,36 +62,54 @@ describe('触发评估 createClaudeOneShot 与 effort 透传', () => {
       spawn: fakeSpawn,
       kill: () => {},
     };
+  }
 
-    const oneShot = createClaudeOneShot(deps, 'haiku', () => ({ account: 'target01', model: 'opus', effort: 'high' }));
+  it('按 claude → api → kiro 自动选号，使用指定模型；claude 无号时落到 api', async () => {
+    const dir = mkTmp();
+    const spawned: { args: string[] }[] = [];
+    const prepared: string[] = [];
+    const deps = fakeDeps(dir, spawned, prepared, (group) => (group === 'api' ? ['other1', 'target01'] : []));
+
+    const oneShot = createClaudeOneShot(deps, 'haiku');
     const out = await oneShot('sys', 'user', new AbortController().signal);
     expect(out).toBe('{"skill":null}');
-    expect(prepared).toEqual(['target01']);
+    expect(prepared).toEqual(['other1']);
     expect(spawned).toHaveLength(1);
     expect(spawned[0]!.args).toContain('--model');
-    expect(spawned[0]!.args[spawned[0]!.args.indexOf('--model') + 1]).toBe('opus');
-    expect(spawned[0]!.args).toContain('--effort');
-    expect(spawned[0]!.args[spawned[0]!.args.indexOf('--effort') + 1]).toBe('high');
-    expect(spawned[0]!.settingsJson?.alwaysThinkingEnabled).toBeUndefined();
-    expect((spawned[0]!.settingsJson?.env as Record<string, string> | undefined)?.MAX_THINKING_TOKENS).toBeUndefined();
+    expect(spawned[0]!.args[spawned[0]!.args.indexOf('--model') + 1]).toBe('haiku');
+    expect(spawned[0]!.args).not.toContain('--effort');
+  });
 
-    // 配置账号不在候选里时报错
-    const broken = createClaudeOneShot(deps, 'haiku', () => ({ account: 'missing01', model: 'opus' }));
-    await expect(broken('sys', 'user', new AbortController().signal)).rejects.toThrow(/missing01/);
+  it('claude 组有账号时优先用 claude 组，不碰 api 组', async () => {
+    const dir = mkTmp();
+    const spawned: { args: string[] }[] = [];
+    const prepared: string[] = [];
+    const deps = fakeDeps(dir, spawned, prepared, (group) => (group === 'claude' ? ['main01'] : ['api01']));
+
+    const oneShot = createClaudeOneShot(deps);
+    await oneShot('sys', 'user', new AbortController().signal);
+    expect(prepared).toEqual(['main01']);
+  });
+
+  it('全部组都没有可用账号时报错', async () => {
+    const dir = mkTmp();
+    const deps = fakeDeps(dir, [], [], () => []);
+    const oneShot = createClaudeOneShot(deps, 'haiku');
+    await expect(oneShot('sys', 'user', new AbortController().signal)).rejects.toThrow(/没有可用的 Claude/);
   });
 });
 
-describe('HTTP /api/evolve/skill-opt/config 与 /start', () => {
+describe('HTTP /api/evolve/skill-opt/start 与 /session', () => {
   async function startServer(opts: {
     validateTarget: (id: string) => { ok: true; dir: string | null } | { ok: false; code: 400 | 404 | 410; error: string };
-    modelAvailable: (id: string, acct: string, model: string) => boolean;
   }) {
     const dir = mkTmp();
     const store = new StateStore(path.join(dir, 'state.json'));
     const workDir = path.join(dir, 'work');
     fs.mkdirSync(workDir, { recursive: true });
-    const deliveredCalls: unknown[] = [];
+    const deliveredCalls: Record<string, unknown>[] = [];
     const boundProfiles: unknown[] = [];
+    const getCalls: string[] = [];
 
     let port = 0;
     const deps = {
@@ -253,14 +118,19 @@ describe('HTTP /api/evolve/skill-opt/config 与 /start', () => {
       webDist: null,
       authToken: 'test-tok',
       store,
-      sessions: {},
+      sessions: {
+        findCwd: async () => workDir,
+        get: async (id: string, cwd: string) => {
+          getCalls.push(id);
+          return { id, cwd, title: '阶段会话', lastActiveAt: 1, dot: 'idle', pinned: false, config: null, hidden: true };
+        },
+      },
       manager: {
-        modelAvailableOnAccount: opts.modelAvailable,
         bindSessionToolProfile: (sid: string, patch: unknown) => {
           boundProfiles.push({ sid, patch });
           return { id: 'p-test', profile: {} };
         },
-        deliverSessionMessage: async (p: unknown) => {
+        deliverSessionMessage: async (p: Record<string, unknown>) => {
           deliveredCalls.push(p);
           return 'ok' as const;
         },
@@ -301,89 +171,58 @@ describe('HTTP /api/evolve/skill-opt/config 与 /start', () => {
     };
     return {
       store,
+      workDir,
       deliveredCalls,
       boundProfiles,
+      getCalls,
       reqJson,
       close: () => new Promise<void>((resolve) => server.close(() => resolve())),
     };
   }
 
-  it('config 读写校验 + start 传 handoff 并绑定会话专属子代理快照 + 不可用返回 400', async () => {
-    let validAcct = true;
-    const srv = await startServer({
-      validateTarget: (id) => {
-        if (id === 'default' && validAcct) return { ok: true, dir: null };
-        return { ok: false, code: 404, error: '账号不存在' };
-      },
-      modelAvailable: (_id, _acct, model) => model !== 'bad-model',
-    });
-
+  it('start 新建阶段会话、标记隐藏会话并返回 sessionCwd，不绑定运行配置', async () => {
+    const srv = await startServer({ validateTarget: () => ({ ok: true, dir: null }) });
     try {
-      // 初始未配置
-      const g0 = await srv.reqJson('GET', '/api/evolve/skill-opt/config');
-      expect(g0.status).toBe(200);
-      expect(g0.body).toEqual({ config: null, valid: true });
-
-      // 校验失败：不支持的模型 / 不存在的账号
-      const badModel = await srv.reqJson('POST', '/api/evolve/skill-opt/config', {
-        config: { account: 'default', model: 'bad-model', effort: 'high' },
-      });
-      expect(badModel.status).toBe(400);
-
-      const badAcct = await srv.reqJson('POST', '/api/evolve/skill-opt/config', {
-        config: { account: 'ghost01', model: 'sonnet', effort: 'high' },
-      });
-      expect(badAcct.status).toBe(400);
-
-      // 保存合法配置
-      const saved = await srv.reqJson('POST', '/api/evolve/skill-opt/config', {
-        config: { account: 'default', model: 'opus', effort: 'high' },
-      });
-      expect(saved.status).toBe(200);
-      expect(saved.body).toEqual({ config: { account: 'default', model: 'opus', effort: 'high' }, valid: true });
-
-      // start：带 handoff + 绑定会话专属子代理配置
       const st = await srv.reqJson('POST', '/api/evolve/skill-opt/start', {
         target: 'skill:cosyee:hello',
         stage: 'effect',
       });
       expect(st.status).toBe(200);
+      expect(st.body.ok).toBe(true);
+      expect(typeof st.body.sessionId).toBe('string');
+      expect(st.body.sessionCwd).toBe(srv.workDir);
       expect(srv.deliveredCalls).toHaveLength(1);
-      expect((srv.deliveredCalls[0] as Record<string, unknown>).handoff).toEqual({
-        account: 'default',
-        model: 'opus',
-        effort: 'high',
+      expect(srv.deliveredCalls[0]).toMatchObject({
+        toId: st.body.sessionId,
+        mode: 'next',
+        source: 'system',
+        createCwd: srv.workDir,
       });
-      expect(srv.boundProfiles).toHaveLength(1);
-      const patch = (srv.boundProfiles[0] as { patch: { subagents: SubagentConfig } }).patch;
-      expect(patch.subagents.mode).toBe('delegate');
-      expect(patch.subagents.delegate.default).toEqual({
-        backend: 'claude',
-        group: 'claude',
-        pinAccount: 'default',
-        model: null,
-        effort: null,
-      });
-      expect(patch.subagents.delegate.agents).toEqual({});
+      expect(srv.deliveredCalls[0]!.handoff).toBeUndefined();
+      expect(srv.boundProfiles).toHaveLength(0);
+      expect(srv.store.getSkillOptSession(String(st.body.sessionId))).toMatchObject({ target: 'skill:cosyee:hello', stage: 'effect' });
 
-      // 账号失效后：GET 返回 valid:false + reason；start 返回 400 且不再投递消息
-      validAcct = false;
-      const gInvalid = await srv.reqJson('GET', '/api/evolve/skill-opt/config');
-      expect(gInvalid.status).toBe(200);
-      expect(gInvalid.body).toMatchObject({ valid: false, reason: '账号不存在' });
+      // 阶段会话定位：返回 cwd + 摘要
+      const loc = await srv.reqJson('GET', `/api/evolve/skill-opt/session?session=${String(st.body.sessionId)}`);
+      expect(loc.status).toBe(200);
+      expect(loc.body).toMatchObject({ sessionId: st.body.sessionId, cwd: srv.workDir });
+      expect((loc.body.summary as Record<string, unknown>).hidden).toBe(true);
 
-      const stFail = await srv.reqJson('POST', '/api/evolve/skill-opt/start', {
-        target: 'skill:cosyee:hello',
-        stage: 'effect',
-      });
-      expect(stFail.status).toBe(400);
-      expect(String(stFail.body.error)).toContain('运行配置里的账号/模型不可用');
-      expect(srv.deliveredCalls).toHaveLength(1);
+      // 非阶段会话返回 404
+      const miss = await srv.reqJson('GET', '/api/evolve/skill-opt/session?session=nope');
+      expect(miss.status).toBe(404);
+    } finally {
+      await srv.close();
+    }
+  });
 
-      // 清除配置后回到默认
-      const cleared = await srv.reqJson('POST', '/api/evolve/skill-opt/config', { config: null });
-      expect(cleared.status).toBe(200);
-      expect(cleared.body).toEqual({ config: null, valid: true });
+  it('config 路由已删除', async () => {
+    const srv = await startServer({ validateTarget: () => ({ ok: true, dir: null }) });
+    try {
+      const g = await srv.reqJson('GET', '/api/evolve/skill-opt/config');
+      expect(g.status).toBe(404);
+      const p = await srv.reqJson('POST', '/api/evolve/skill-opt/config', { config: null });
+      expect(p.status).toBe(404);
     } finally {
       await srv.close();
     }
