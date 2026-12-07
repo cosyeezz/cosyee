@@ -816,6 +816,8 @@
   .so-row { min-height: 40px; }
   .so-check-row, .so-case, .so-bar, .so-hrow { min-height: 42px; }
   .so-textbtn { padding: 6px var(--sp-2); }
+  /* 小开关视觉尺寸不变，用透明伪元素把点击区扩到 ≥ 40px 高 */
+  .so-page .ui-switch::after { content: ""; position: absolute; inset: -11px -6px; }
 }
 
 /* 动效关闭：全部静止，进度直接到位 */
