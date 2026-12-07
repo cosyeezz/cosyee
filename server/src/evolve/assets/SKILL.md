@@ -315,8 +315,8 @@ description: 人工发起的内置能力优化、记忆整理与代码问题修�
 2. 读上游目录下的 `SKILL.md` 对应章节与 `agents/`、`references/schemas.md` 按其方法执行，但以下环节按本应用环境适配：
    - **子代理**：一律改用委派工具（账号与模型在委派面板配置，不直接起外部 CLI 子进程）；对照组使用不自动加载 skill 的委派（`no_auto_skills: true`）。
    - **查看器**：需要人工审阅评测结果时，把上游目录的 `eval-viewer/generate_review.py` 起在 `http://127.0.0.1:3117`，并用内置浏览器打开该地址。
-   - **触发评估**：不使用上游 `scripts/run_eval.py`，一律改用 `{{W}} trigger-eval --target <target> --queries <file.json> [--description <文本或文件>] [--runs 3] [--threshold 0.5]`。最多 5 轮改写 description，按训练 60% / 测试 40% 划分，取测试集得分最高的候选。
-   - **正文修改**：不得直接修改 skill 文件，把改后全文通过 `stage-result` 的 `improve.files` 写回，等用户在面板查看 diff 后点击采用。
+   - **触发评估**：不使用上游 `scripts/run_eval.py`，一律改用 `{{W}} trigger-eval --target <target> --queries <file.json> [--description <文本或文件>] [--runs 3] [--threshold 0.5]`。单条 query 触发率阈值 0.5（多次运行多数票），测试集整体准确率 ≥ 0.8（80%）视为通过；低于 0.8 则最多 5 轮改写 description，按训练 60% / 测试 40% 划分，按测试集分数选最佳，只有比原 description 更好才设 `keep: true`。
+   - **正文与描述修改**：不得直接修改 skill 文件，把改后全文或新 description 连同判定字段 `keep` 通过 `stage-result` 写回；服务端按 `keep` 自动写入，用户可在面板随时撤销。
    - **阶段收尾**：无论通过还是发现问题，每个阶段结束前必须执行 `{{W}} stage-result <结果.json>` 写回结果（临时文件放当前工作目录）。
 
 ### 2. 五阶段与上游章节映射
@@ -326,25 +326,29 @@ description: 人工发起的内置能力优化、记忆整理与代码问题修�
   - 只写回 `by: "model"` 的模型判定项（程序项由服务端自动重算并合并）：第三人称表述、无时效性信息、术语前后一致、不给过多等价选项；同时判定结构模式 `pattern`（`single` / `guide` / `domain` / `conditional`）。
 - **`cases`（准备用例）**：
   - 读上游 `SKILL.md` 的 `### Test Cases`。
-  - 优先运行 `{{W}} list --target <target> --json` 从该对象历史上报问题提炼用例（`source: "report"`，附 `issueId`），不足再按上游方法补齐（`source: "official"`），总数至少 3 个，通过 `stage-result` 的 `cases` 写回。
+  - 优先运行 `{{W}} list --target <target> --json` 从该对象历史上报问题提炼用例（`source: "report"`，附 `issueId`），不足再按上游方法补齐（`source: "official"`），总数至少 3 个。
+  - **开发集 / 留出集划分**：按来源或类型分层，60% 标为 `split: "dev"`（开发集），40% 标为 `split: "holdout"`（留出集）；用例总数 ≥ 4 时留出集至少 1 条。留出集只用于改进正文后的验收，效果评估阶段不可见、不可用。
 - **`effect`（效果评估）**：
   - 读上游 `SKILL.md` 的 `## Running and evaluating test cases`（带 `blind:true` 时同时读 `## Advanced: Blind comparison` 与 `agents/comparator.md`）及 `agents/grader.md`。
+  - **只跑开发集**：只执行 `split` 为 `"dev"` 或缺省的用例，禁止在效果评估阶段读取、运行或引用任何 `split: "holdout"` 用例（服务端会校验并拒绝）。
   - 用委派工具并行跑「带 skill」与「对照组（`no_auto_skills: true`）」，按 grader 逐条打分、汇总耗时与 token；写回 `stage-result` 的 `effect`。
 - **`improve`（改进正文）**：
   - 读上游 `SKILL.md` 的 `## Improving the skill`。
-  - 基于 `struct` 检查项与 `effect` 失败项提出改动；把改动后的完整文件内容填入 `stage-result` 的 `improve: { iteration, files: [{ path, after }], note }`（`path` 相对 skill 根目录，正斜杠；`before` 由服务端自动填充），不直接写磁盘。
+  - **改法约束**：改法顺序遵循「先删 → 再改 → 再移 → 最后加」；每轮只验证一个改法，最多 3 轮。修改正文内容必须有效果评估阶段的失败证据；如果此前只做了结构检查而未做效果评估，只允许修复结构问题。改后体积增长超过 10% 需要有失败用例支撑。
+  - **留出集验收与判定**：改完后用留出集对比原版与新版（有留出集用例时必须验收并填写 `holdout`）。判定规则：留出集不比原版差（`holdout.passed: true`），且开发集表现更好（或持平且更短）→ `keep: true`；否则 `keep: false` 并在 `reason` 说明原因。
+  - 把改动后的完整文件内容填入 `stage-result` 的 `improve`（`path` 相对 skill 根目录，正斜杠；`before` 由服务端自动填充），不直接写磁盘；服务端按 `keep` 与留出集结果自动写入，用户可在面板撤销。
 - **`trigger`（触发评估）**：
   - 读上游 `SKILL.md` 的 `## Description Optimization`。
-  - 设计应触发与不应触发的查询集（训练 60% / 测试 40%），用 `{{W}} trigger-eval` 测基线并迭代改写 description（最多 5 轮），取测试集最高分候选，通过 `stage-result` 的 `trigger` 写回 `descBefore` / `descAfter` / 分数，由用户在面板决定是否采用。
+  - 设计应触发与不应触发的查询集（训练 60% / 测试 40%），用 `{{W}} trigger-eval` 测基线；测试集准确率 ≥ 0.8 视为通过。低于 0.8 时迭代改写 description（最多 5 轮），按测试集分数选最佳；只有比原 description 更好才设 `keep: true`，否则 `keep: false` 并写 `reason`。通过 `stage-result` 的 `trigger` 写回，服务端按 `keep` 自动写入，用户可在面板撤销。
 
 ### 3. `stage-result` 写回格式
 
 顶层字段：`{ "target": "<对象>", "stage": "<阶段>", "status": "pass" | "issue", "summary": "<一句话结论>" }`，再按阶段附加一个字段（未列出的字段不要写）：
 
 - `struct`：`"pattern": "single" | "guide" | "domain" | "conditional"`，`"checks": [{ "id", "rule", "by": "model", "ok": true | false | "warn", "value", "file"? }]`
-- `cases`：`"cases": [{ "id": <数字>, "prompt", "expectations": ["…"], "source": "report" | "official" | "user", "issueId"? }]`
+- `cases`：`"cases": [{ "id": <数字>, "prompt", "expectations": ["…"], "source": "report" | "official" | "user", "split": "dev" | "holdout", "issueId"? }]`
 - `effect`：`"effect": { "model"?, "runsPerCase", "runs": [{ "caseId", "withPass", "basePass", "total", "grading"? }], "withTokens"?, "baseTokens"?, "withSeconds"?, "baseSeconds"?, "blind"?: { "win", "tie", "lose" } }`
-- `improve`：`"improve": { "iteration", "files": [{ "path", "after" }], "note"? }`
-- `trigger`：`"trigger": { "queries", "train", "test", "runsPerQuery", "threshold", "baseScore"?, "bestScore"?, "descBefore"?, "descAfter"? }`
+- `improve`：`"improve": { "iteration", "files": [{ "path", "after" }], "keep": true | false, "reason"?, "note"?, "holdout"?: { "pass", "total", "baselinePass"?, "passed": true | false, "note"?, "runs"? } }`
+- `trigger`：`"trigger": { "queries", "train", "test", "runsPerQuery", "threshold", "passBar"?, "passed"?, "baseScore"?, "bestScore"?, "descBefore"?, "descAfter"?, "keep": true | false, "reason"? }`
 
 字段不对时 `stage-result` 会返回具体的校验错误，按提示修正后重试。

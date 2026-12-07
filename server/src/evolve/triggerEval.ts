@@ -2,7 +2,7 @@
 // 复用服务端已有的一次性模型调用工具（server/src/translate/claudeRunner.ts createClaudeRunner，干净空目录、禁工具/slash/MCP/setting-sources），
 // 给模型一份「可用 skill 列表」（全部内置 + 自装 skill 的 name + description，目标 skill 换为候选 description），
 // 问处理该用户请求时第一个会加载哪个 skill（或不加载），按 JSON 解析；并发限 4。
-import type { SkillTriggerEvalInput, SkillTriggerEvalResult, TranslateRoute } from '@cosyee/shared';
+import { TRIGGER_PASS_BAR, type SkillOptRunConfig, type SkillTriggerEvalInput, type SkillTriggerEvalResult, type TranslateRoute } from '@cosyee/shared';
 import { createClaudeRunner, type ClaudeTranslateDeps } from '../translate/claudeRunner.js';
 import { EvolveValidationError } from './apply.js';
 import { isEvaluableSkillTarget, readSkillEffectiveFiles } from './skillOpt.js';
@@ -10,6 +10,7 @@ import { skillDescription } from './structure.js';
 import { builtinTargets, evaluableExtraTargets, userSkillName } from './targets.js';
 
 export const TRIGGER_EVAL_CONCURRENCY = 4;
+export { TRIGGER_PASS_BAR };
 const DEFAULT_RUNS = 3;
 const MAX_RUNS = 10;
 const DEFAULT_THRESHOLD = 0.5;
@@ -90,29 +91,61 @@ export function matchesTargetSkill(picked: string | null, target: string): boole
   return false;
 }
 
-/** 基于 translate/claudeRunner.ts 构造一次性模型调用器（优先 claude 订阅组，其次 api / kiro） */
-export function createClaudeOneShot(deps: ClaudeTranslateDeps, model: string | null = 'haiku'): OneShotModelFn {
+/** 基于 translate/claudeRunner.ts 构造一次性模型调用器（配置了 SkillOptRunConfig 时只用配置账号/模型/强度；未配置时优先 claude 订阅组，其次 api / kiro，默认 haiku） */
+export function createClaudeOneShot(
+  deps: ClaudeTranslateDeps,
+  model: string | null = 'haiku',
+  getConfig?: () => SkillOptRunConfig | null,
+): OneShotModelFn {
+  const runOnce = async (
+    runDeps: ClaudeTranslateDeps,
+    route: TranslateRoute,
+    systemPrompt: string,
+    userPrompt: string,
+    signal: AbortSignal,
+    effort?: SkillOptRunConfig['effort'],
+  ): Promise<string> => {
+    const runner = createClaudeRunner(runDeps, route, { systemPrompt, rawMessage: true, ...(effort ? { effort } : {}) });
+    const ac = new AbortController();
+    const onAbort = () => ac.abort();
+    signal.addEventListener('abort', onAbort, { once: true });
+    const timer = setTimeout(() => ac.abort(), ONE_SHOT_TIMEOUT_MS);
+    try {
+      const res = await runner.run({ lang: 'zh', text: userPrompt, signal: ac.signal, onDelta: () => {} });
+      return res.text;
+    } catch (e) {
+      runner.dispose();
+      throw e;
+    } finally {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', onAbort);
+    }
+  };
+
   return async (systemPrompt: string, userPrompt: string, signal: AbortSignal): Promise<string> => {
     const groups: TranslateRoute['group'][] = ['claude', 'api', 'kiro'];
+    const cfg = getConfig?.() ?? null;
+    if (cfg) {
+      for (const group of groups) {
+        const route: TranslateRoute = { backend: 'claude', group, model: cfg.model };
+        if (!deps.candidates(route).includes(cfg.account)) continue;
+        const pinnedDeps: ClaudeTranslateDeps = {
+          ...deps,
+          candidates: (r) => deps.candidates(r).filter((id) => id === cfg.account),
+        };
+        return await runOnce(pinnedDeps, route, systemPrompt, userPrompt, signal, cfg.effort);
+      }
+      throw new Error(`触发评估失败：运行配置里的账号（${cfg.account}）当前不可用（已删除、未登录或已停用），请在 Skill 页左下角重新选择`);
+    }
     let lastErr: unknown = null;
     for (const group of groups) {
       const route: TranslateRoute = { backend: 'claude', group, model };
       if (!deps.candidates(route).length) continue;
-      const runner = createClaudeRunner(deps, route, { systemPrompt, rawMessage: true });
-      const ac = new AbortController();
-      const onAbort = () => ac.abort();
-      signal.addEventListener('abort', onAbort, { once: true });
-      const timer = setTimeout(() => ac.abort(), ONE_SHOT_TIMEOUT_MS);
       try {
-        const res = await runner.run({ lang: 'zh', text: userPrompt, signal: ac.signal, onDelta: () => {} });
-        return res.text;
+        return await runOnce(deps, route, systemPrompt, userPrompt, signal);
       } catch (e) {
         lastErr = e;
-        runner.dispose();
         if (signal.aborted) throw e;
-      } finally {
-        clearTimeout(timer);
-        signal.removeEventListener('abort', onAbort);
       }
     }
     throw lastErr instanceof Error ? lastErr : new Error('没有可用的 Claude / API / Kiro 账号执行触发评估');
@@ -206,5 +239,8 @@ export async function runTriggerEval(
     return { query: q.query.trim(), shouldTrigger: q.shouldTrigger, triggers, runs, rate, pass };
   });
   const passed = results.filter((r) => r.pass).length;
-  return { description, results, passed, total: results.length };
+  const total = results.length;
+  const accuracy = total > 0 ? passed / total : 0;
+  const meetsBar = accuracy >= TRIGGER_PASS_BAR;
+  return { description, results, passed, total, accuracy, passBar: TRIGGER_PASS_BAR, meetsBar };
 }

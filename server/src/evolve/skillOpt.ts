@@ -6,9 +6,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   SKILL_STAGES,
+  TRIGGER_PASS_BAR,
   type EvolveApplyInput,
   type EvolveChange,
   type SkillCheck,
+  type SkillHoldoutResult,
   type SkillImproveFile,
   type SkillOptHistoryItem,
   type SkillOptState,
@@ -19,10 +21,11 @@ import {
   type SkillStageRecord,
   type SkillStageResultInput,
   type SkillStageView,
+  type SkillTriggerResult,
 } from '@cosyee/shared';
 import { collectFiles } from '../skillAssets.js';
 import { writeJsonAtomicSync } from '../state.js';
-import { applyChanges, EvolveValidationError, type ApprovalHook } from './apply.js';
+import { applyChanges, EvolveValidationError, revertChange, type ApprovalHook } from './apply.js';
 import { estimateTokens } from './budget.js';
 import type { IssueStore } from './issues.js';
 import { encodeObjectDir } from './points.js';
@@ -352,7 +355,7 @@ export class SkillOptStore {
     return true;
   }
 
-  /** 面板操作：skip / reset / apply / discard */
+  /** 面板操作：skip / reset / apply / discard / revert */
   stageAction(input: SkillStageActionInput): SkillOptView {
     assertSkillTarget(input.target);
     if (!isSkillStageKey(input.stage)) throw new EvolveValidationError(`未知阶段: ${String(input.stage)}`);
@@ -389,12 +392,14 @@ export class SkillOptStore {
         if (input.stage === 'improve') {
           if (!rec.improve || !rec.improve.files.length) throw new EvolveValidationError('没有可采用的正文改动');
           if (rec.improve.decision === 'applied') throw new EvolveValidationError('该正文改动已采用');
-          this.applySkillFiles(
+          const change = this.applySkillFiles(
             input.target,
             rec.improve.files,
             [`Skill 优化（改进正文 第 ${rec.improve.iteration} 轮）${rec.improve.note ? `：${rec.improve.note}` : ''}`],
           );
           rec.improve.decision = 'applied';
+          rec.improve.changeId = change.id;
+          rec.hash = computeSkillHash(this.readFilesFn(input.target));
           this.appendHistory(state, {
             at: now,
             stage: 'improve',
@@ -412,8 +417,10 @@ export class SkillOptStore {
           const before = files['SKILL.md'];
           if (before === undefined) throw new EvolveValidationError('读不到 SKILL.md');
           const after = replaceFrontmatterDescription(before, rec.trigger.descAfter);
-          this.applySkillFiles(input.target, [{ path: 'SKILL.md', before, after }], ['Skill 优化（触发评估更新 description）']);
+          const change = this.applySkillFiles(input.target, [{ path: 'SKILL.md', before, after }], ['Skill 优化（触发评估更新 description）']);
           rec.trigger.decision = 'applied';
+          rec.trigger.changeId = change.id;
+          rec.hash = computeSkillHash(this.readFilesFn(input.target));
           const delta =
             rec.trigger.baseScore !== undefined && rec.trigger.bestScore !== undefined
               ? `触发准确率 ${Math.round(rec.trigger.baseScore * 100)}% → ${Math.round(rec.trigger.bestScore * 100)}%`
@@ -431,8 +438,60 @@ export class SkillOptStore {
         }
         throw new EvolveValidationError(`阶段 ${input.stage} 不支持 apply 操作`);
       }
+      case 'revert': {
+        if (input.stage === 'improve') {
+          if (!rec.improve || rec.improve.decision !== 'applied' || !rec.improve.changeId) {
+            throw new EvolveValidationError('当前没有可撤销的已采用正文改动');
+          }
+          this.revertSkillChange(rec.improve.changeId);
+          rec.improve.decision = 'reverted';
+          rec.hash = computeSkillHash(this.readFilesFn(input.target));
+          this.appendHistory(state, {
+            at: now,
+            stage: 'improve',
+            text: '已撤销正文改动',
+            ...(rec.sessionId ? { sessionId: rec.sessionId } : {}),
+            ...(rec.sessionCwd ? { sessionCwd: rec.sessionCwd } : {}),
+          });
+          this.writeState(state);
+          return this.getView(input.target);
+        }
+        if (input.stage === 'trigger') {
+          if (!rec.trigger || rec.trigger.decision !== 'applied' || !rec.trigger.changeId) {
+            throw new EvolveValidationError('当前没有可撤销的已采用 description 改动');
+          }
+          this.revertSkillChange(rec.trigger.changeId);
+          rec.trigger.decision = 'reverted';
+          rec.hash = computeSkillHash(this.readFilesFn(input.target));
+          this.appendHistory(state, {
+            at: now,
+            stage: 'trigger',
+            text: '已撤销 description 改动',
+            ...(rec.sessionId ? { sessionId: rec.sessionId } : {}),
+            ...(rec.sessionCwd ? { sessionCwd: rec.sessionCwd } : {}),
+          });
+          this.writeState(state);
+          return this.getView(input.target);
+        }
+        throw new EvolveValidationError(`阶段 ${input.stage} 不支持 revert 操作`);
+      }
       default:
         throw new EvolveValidationError(`未知操作: ${String(input.action)}`);
+    }
+  }
+
+  /** 撤销一次已写入的 skill 改动；若文件已被再次修改导致无法回退，转为 409 冲突错误 */
+  private revertSkillChange(changeId: string): EvolveChange {
+    try {
+      return revertChange(changeId, this.opts.issues, {
+        changesDir: this.opts.changesDir,
+        now: this.now,
+      });
+    } catch (e) {
+      if (e instanceof EvolveValidationError && /不一致|无法回退|已重新存在/.test(e.message)) {
+        throw new EvolveValidationError('当前文件已被再次修改，无法撤销本次改动', e.details, 409);
+      }
+      throw e;
     }
   }
 
@@ -497,6 +556,7 @@ export class SkillOptStore {
     };
 
     if (input.pattern) state.pattern = input.pattern;
+    let historyText = input.history?.text?.trim() || '';
 
     if (input.stage === 'struct') {
       const casesCount = state.stages.cases.cases?.length ?? 0;
@@ -514,11 +574,37 @@ export class SkillOptStore {
       next.checks = [...programChecks, ...modelChecks];
     } else if (input.stage === 'cases' && input.cases !== undefined) {
       if (!Array.isArray(input.cases)) throw new EvolveValidationError('cases 必须是数组');
+      const seenIds = new Set<number>();
+      for (const c of input.cases) {
+        if (!c || typeof c !== 'object' || typeof c.id !== 'number' || !Number.isFinite(c.id)) {
+          throw new EvolveValidationError('cases 每项必须包含数字 id');
+        }
+        if (seenIds.has(c.id)) {
+          throw new EvolveValidationError(`cases 存在重复的用例 id: ${c.id}`);
+        }
+        seenIds.add(c.id);
+        if (c.split !== undefined && c.split !== 'dev' && c.split !== 'holdout') {
+          throw new EvolveValidationError(`cases.split 只能是 dev 或 holdout（收到: ${String(c.split)}）`);
+        }
+      }
       next.cases = input.cases;
     } else if (input.stage === 'effect' && input.effect !== undefined) {
+      const holdoutIds = new Set(
+        (state.stages.cases.cases ?? []).filter((c) => c.split === 'holdout').map((c) => c.id),
+      );
+      if (holdoutIds.size > 0 && Array.isArray(input.effect.runs)) {
+        for (const r of input.effect.runs) {
+          if (holdoutIds.has(r.caseId)) {
+            throw new EvolveValidationError(`效果评估不能引用留出集用例（caseId: ${r.caseId}）`);
+          }
+        }
+      }
       next.effect = input.effect;
     } else if (input.stage === 'improve' && input.improve !== undefined) {
       if (!Array.isArray(input.improve.files)) throw new EvolveValidationError('improve.files 必须是数组');
+      if (typeof input.improve.keep !== 'boolean') {
+        throw new EvolveValidationError('improve.keep 必须是布尔值');
+      }
       const improveFiles: SkillImproveFile[] = [];
       for (const f of input.improve.files) {
         if (!f || typeof f.path !== 'string' || typeof f.after !== 'string') {
@@ -533,16 +619,129 @@ export class SkillOptStore {
           after: normalizeLf(f.after),
         });
       }
+      const holdout: SkillHoldoutResult | undefined = input.improve.holdout;
+      if (holdout !== undefined) {
+        if (
+          typeof holdout !== 'object' ||
+          typeof holdout.pass !== 'number' ||
+          typeof holdout.total !== 'number' ||
+          typeof holdout.passed !== 'boolean'
+        ) {
+          throw new EvolveValidationError('improve.holdout 必须包含 pass、total 数字和 passed 布尔值');
+        }
+      }
+      const hasHoldout = (state.stages.cases.cases ?? []).some((c) => c.split === 'holdout');
+      if (input.improve.keep && hasHoldout && !holdout) {
+        throw new EvolveValidationError('当前存在留出集用例，keep=true 时必须先跑留出集验收并提交 holdout 结果');
+      }
+      const iteration = typeof input.improve.iteration === 'number' ? input.improve.iteration : 1;
+      const note = typeof input.improve.note === 'string' && input.improve.note ? input.improve.note : undefined;
+      const reasonInput =
+        typeof input.improve.reason === 'string' && input.improve.reason.trim() ? input.improve.reason.trim() : undefined;
+      const holdoutOk = !hasHoldout || holdout?.passed === true;
+
+      let decision: 'pending' | 'applied' | 'discarded' = 'discarded';
+      let changeId: string | undefined;
+      let reason = reasonInput;
+
+      if (input.improve.keep && improveFiles.length > 0 && holdoutOk) {
+        if (input.target === EVOLVE_TARGET) {
+          decision = 'pending';
+          if (!historyText) historyText = 'cosyee:evolve 自身不支持自动写入，已保留待人工确认';
+        } else {
+          const change = this.applySkillFiles(input.target, improveFiles, [
+            `Skill 优化（改进正文 第 ${iteration} 轮）${note ? `：${note}` : ''}`,
+          ]);
+          decision = 'applied';
+          changeId = change.id;
+          next.hash = computeSkillHash(this.readFilesFn(input.target));
+          if (!historyText) {
+            historyText = `已自动采用正文改动（${improveFiles.length} 个文件）${note ? `：${note}` : ''}`;
+          }
+        }
+      } else if (input.improve.keep && hasHoldout && !holdoutOk) {
+        decision = 'discarded';
+        reason = reasonInput || `留出集验收未通过（${holdout?.pass ?? 0}/${holdout?.total ?? 0}）`;
+        if (!historyText) historyText = `未写入改动（${reason}）`;
+      } else {
+        decision = 'discarded';
+        if (!historyText) {
+          historyText = reason ? `模型判定不保留：${reason}` : '模型判定不保留正文改动';
+        }
+      }
+
       next.improve = {
-        iteration: typeof input.improve.iteration === 'number' ? input.improve.iteration : 1,
+        iteration,
         files: improveFiles,
-        ...(typeof input.improve.note === 'string' && input.improve.note ? { note: input.improve.note } : {}),
-        decision: 'pending',
+        keep: input.improve.keep,
+        ...(note ? { note } : {}),
+        ...(reason ? { reason } : {}),
+        ...(holdout ? { holdout } : {}),
+        ...(changeId ? { changeId } : {}),
+        decision,
       };
     } else if (input.stage === 'trigger' && input.trigger !== undefined) {
+      const trig = input.trigger;
+      // 门槛固定为服务端常量，不接受写回体降低
+      const passBar = TRIGGER_PASS_BAR;
+
+      const reason = typeof trig.reason === 'string' && trig.reason.trim() ? trig.reason.trim() : undefined;
+      // decision / changeId 只由服务端决定，不信任写回体里的同名字段
+      let decision: SkillTriggerResult['decision'];
+      let changeId: string | undefined;
+      // 新 description 未达门槛或不比原版好时，即使 keep=true 也不写入
+      const keepBlocked =
+        trig.keep === true && trig.bestScore !== undefined
+          ? trig.bestScore < passBar
+            ? `新 description 准确率 ${Math.round(trig.bestScore * 100)}% 未达门槛 ${Math.round(passBar * 100)}%`
+            : trig.baseScore !== undefined && trig.bestScore <= trig.baseScore
+              ? `新 description 准确率未高于原版（${Math.round(trig.baseScore * 100)}%）`
+              : null
+          : null;
+
+      const keepEffective = trig.keep === true && !keepBlocked;
+      const effectiveScore =
+        keepEffective && trig.bestScore !== undefined ? trig.bestScore : (trig.baseScore ?? trig.bestScore);
+      const passed = effectiveScore !== undefined ? effectiveScore >= passBar : (trig.passed ?? input.status === 'pass');
+      next.status = passed ? 'pass' : 'issue';
+
+      if (keepBlocked) {
+        decision = 'discarded';
+        if (!historyText) historyText = `未写入 description（${keepBlocked}）`;
+      } else if (trig.keep === true && trig.descAfter) {
+        if (input.target === EVOLVE_TARGET) {
+          decision = 'pending';
+          if (!historyText) historyText = 'cosyee:evolve 自身不支持自动写入 description，已保留待人工确认';
+        } else {
+          const before = files['SKILL.md'];
+          if (before === undefined) throw new EvolveValidationError('读不到 SKILL.md');
+          const after = replaceFrontmatterDescription(before, trig.descAfter);
+          const change = this.applySkillFiles(
+            input.target,
+            [{ path: 'SKILL.md', before, after }],
+            ['Skill 优化（触发评估自动更新 description）'],
+          );
+          decision = 'applied';
+          changeId = change.id;
+          next.hash = computeSkillHash(this.readFilesFn(input.target));
+          if (!historyText) historyText = '已自动采用新的 description';
+        }
+      } else if (trig.keep === false) {
+        decision = 'discarded';
+        if (!historyText) {
+          historyText = reason ? `模型判定不保留 description：${reason}` : '模型判定不保留 description 改动';
+        }
+      } else if (trig.descAfter && !decision) {
+        decision = 'discarded';
+      }
+
       next.trigger = {
-        ...input.trigger,
-        decision: input.trigger.decision ?? (input.trigger.descAfter ? 'pending' : undefined),
+        ...trig,
+        passBar,
+        passed,
+        ...(keepBlocked || reason ? { reason: keepBlocked ?? reason } : {}),
+        changeId,
+        decision,
       };
     }
 
@@ -552,7 +751,7 @@ export class SkillOptStore {
     this.appendHistory(state, {
       at: now,
       stage: input.stage,
-      text: input.history?.text?.trim() || next.summary!,
+      text: historyText || next.summary!,
       ...(input.history?.delta ? { delta: input.history.delta } : {}),
       ...(next.sessionId ? { sessionId: next.sessionId } : {}),
       ...(next.sessionCwd ? { sessionCwd: next.sessionCwd } : {}),

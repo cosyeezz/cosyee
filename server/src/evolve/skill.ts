@@ -234,7 +234,7 @@ function usage(exitCode = 0) {
     '  stage-result <结果 JSON 文件或 JSON 文本> [--json]',
     '                                                把 Skill 五阶段结论写回服务端',
     '  trigger-eval --target <对象> --queries <file.json> [--description <文本或文件>] [--runs 3] [--threshold 0.5] [--json]',
-    '                                                运行 Skill 触发评估并输出逐条 query 命中率与总分',
+    '                                                运行 Skill 触发评估并输出逐条 query 命中率、准确率与整体门槛（80%）',
     '  skill-opt --target <对象> [--json]            查看 Skill 五阶段状态与程序结构检查项',
     '  upstream [--json]                             查看上游 skill-creator 生效版本与目录绝对路径',
   ].join('\\n');
@@ -850,7 +850,10 @@ async function main() {
       console.log(JSON.stringify(data, null, 2));
       return;
     }
-    console.log(\`=== 触发评估：\${target}（通过 \${data.passed} / \${data.total}）===\`);
+    const pct = Math.round((data.accuracy ?? (data.total ? data.passed / data.total : 0)) * 100);
+    const barPct = Math.round((data.passBar ?? 0.8) * 100);
+    const barMark = data.meetsBar ? '达标' : '未达标';
+    console.log(\`=== 触发评估：\${target}（通过 \${data.passed} / \${data.total}，准确率 \${pct}% · 门槛 \${barPct}%：\${barMark}）===\`);
     for (const r of data.results || []) {
       const mark = r.pass ? 'PASS' : 'FAIL';
       const expect = r.shouldTrigger ? '应触发' : '不应触发';

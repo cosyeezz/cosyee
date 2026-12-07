@@ -408,6 +408,8 @@ export interface SubagentRoute {
   group: DelegateAccountGroup;
   /** @deprecated 不再绑定具体账号，服务端忽略；保留可选字段仅作兼容 */
   accountId?: string;
+  /** 仅由服务端内部（如 Skill 优化阶段会话专属快照）设置：该账号在 group 内可用时优先排到候选首位 */
+  pinAccount?: string;
   model: string | null;
   effort: DelegateEffort | null;
 }

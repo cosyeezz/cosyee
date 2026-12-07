@@ -630,17 +630,26 @@ describe('EvolvePanel', () => {
       target: 'skill:user:foo',
       hash: 'h2',
       pattern: 'guide',
-      view: { struct: 'pass', cases: 'pass', effect: 'issue', improve: 'run', trigger: 'todo' },
+      view: { struct: 'pass', cases: 'pass', effect: 'issue', improve: 'pass', trigger: 'todo' },
       locks: {},
       stages: {
         struct: { status: 'pass', checks: [] },
-        cases: { status: 'pass', cases: [{ id: 1, prompt: '测一下', expectations: ['通过'], source: 'report' }] },
+        cases: {
+          status: 'pass',
+          cases: [
+            { id: 1, prompt: '测一下', expectations: ['通过'], source: 'report', split: 'dev' },
+            { id: 2, prompt: '留出验收', expectations: ['不退化'], source: 'official', split: 'holdout' },
+          ],
+        },
         effect: { status: 'issue', effect: { runsPerCase: 3, runs: [{ caseId: 1, withPass: 1, basePass: 1, total: 2 }] } },
         improve: {
-          status: 'run',
+          status: 'pass',
           improve: {
             iteration: 1,
-            decision: 'pending',
+            keep: true,
+            changeId: 'chg-foo-1',
+            holdout: { pass: 2, total: 2, baselinePass: 1, passed: true },
+            decision: 'applied',
             files: [{ path: 'SKILL.md', before: 'old line', after: 'new line' }],
           },
         },
@@ -705,7 +714,7 @@ describe('EvolvePanel', () => {
     expect(document.querySelector('.so-main')!.textContent).toContain('插件 skill 不支持优化');
   });
 
-  it('「Skill」页：锁定页跳前置阶段、开始阶段调用 start、采用改动切回效果评估、initialTarget 选中', async () => {
+  it('「Skill」页：锁定页跳前置阶段、开始阶段调用 start、自动采用支持撤销并留在当前页、focusTarget 选中', async () => {
     const started: unknown[] = [];
     const actions: unknown[] = [];
     skillsFetch((url, init) => {
@@ -717,7 +726,17 @@ describe('EvolvePanel', () => {
       if (url.includes('/api/evolve/skill-opt/stage')) {
         const body = JSON.parse(String(init?.body ?? '{}'));
         actions.push(body);
-        return { ok: true, status: 200, body: { ok: true, view: optViews[body.target] } };
+        const cur = optViews[body.target] as import('@cosyee/shared').SkillOptView;
+        const nextView = body.action === 'revert' && body.stage === 'improve' && cur.stages.improve.improve
+          ? {
+              ...cur,
+              stages: {
+                ...cur.stages,
+                improve: { ...cur.stages.improve, improve: { ...cur.stages.improve.improve, decision: 'reverted' as const } },
+              },
+            }
+          : cur;
+        return { ok: true, status: 200, body: { ok: true, view: nextView } };
       }
       return undefined;
     });
@@ -738,16 +757,21 @@ describe('EvolvePanel', () => {
     await act(async () => { startBtn.click(); await Promise.resolve(); });
     expect(started).toEqual([{ target: 'skill:cosyee:hello', stage: 'cases' }]);
 
-    // 选中 foo（improve 为 run 且 pending）：点「采用改动」调用 stage apply，提示并切回效果评估（index 2）
+    // 选中 foo，切到「改进正文」：显示「已自动采用」与留出集验收，点「撤销」调用 stage revert 并留在改进正文页
     const fooRow = [...document.querySelectorAll<HTMLButtonElement>('.so-row')].find((b) => b.textContent!.includes('foo'))!;
     act(() => { fooRow.click(); });
     await flush();
-    const applyBtn = [...document.querySelectorAll<HTMLButtonElement>('.so-res__acts .ui-btn--primary')].find((b) => b.textContent === '采用改动')!;
-    await act(async () => { applyBtn.click(); await Promise.resolve(); });
+    const fooSteps = [...document.querySelectorAll<HTMLButtonElement>('.so-step')];
+    act(() => { fooSteps[3]!.click(); });
+    expect(document.querySelector('.so-holdout')!.textContent).toContain('留出集 2/2 通过（原版 1/2）');
+    expect(document.querySelector('.so-decision')!.textContent).toBe('已自动采用');
+    const revertBtn = [...document.querySelectorAll<HTMLButtonElement>('.so-res__acts .ui-btn')].find((b) => b.textContent === '撤销')!;
+    await act(async () => { revertBtn.click(); await Promise.resolve(); });
     await flush();
-    expect(actions).toEqual([{ target: 'skill:user:foo', stage: 'improve', action: 'apply' }]);
-    expect(document.querySelector('.cz-evolve__notice')!.textContent).toContain('已采用，回到效果评估复测');
-    expect(document.querySelectorAll('.so-step')[2]!.getAttribute('aria-selected')).toBe('true');
+    expect(actions).toEqual([{ target: 'skill:user:foo', stage: 'improve', action: 'revert' }]);
+    expect(document.querySelector('.cz-evolve__notice')!.textContent).toContain('已撤销');
+    expect(document.querySelector('.so-decision')!.textContent).toBe('已撤销');
+    expect(document.querySelectorAll('.so-step')[3]!.getAttribute('aria-selected')).toBe('true');
   });
 
   it('「Skill」页：切换纳入成长调用接口，失败时回滚并提示', async () => {
@@ -816,5 +840,77 @@ describe('EvolvePanel', () => {
     const t = document.querySelector('.cz-evolve-growth')!.textContent!;
     expect(t).toContain('经验库还是空的：CLI 执行 note add 记下的经验会出现在这里。');
     expect(t).toContain('还没有成长知识：纳入成长的对象，其上报点与规范配置会列在这里。');
+  });
+
+  it('Skill 页左下角展示运行配置状态（默认 / 已配置 / 不可用），点击可打开弹框保存或清除', async () => {
+    let runCfg: Record<string, unknown> = { config: null, valid: true };
+    const savedBodies: unknown[] = [];
+    skillsFetch((url, init) => {
+      if (url.includes('/api/evolve/skill-opt/config')) {
+        if ((init?.method ?? 'GET').toUpperCase() === 'POST') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as { config: Record<string, unknown> | null };
+          savedBodies.push(body);
+          runCfg = { config: body.config, valid: true };
+        }
+        return { ok: true, status: 200, body: runCfg };
+      }
+      if (url.includes('/api/accounts/quota')) return { ok: true, status: 200, body: {} };
+      if (url.includes('/api/accounts')) {
+        return {
+          ok: true,
+          status: 200,
+          body: {
+            active: 'default',
+            list: [
+              { id: 'default', label: '主力订阅', name: '主力订阅', plan: 'Max', active: true, isDefault: true, loggedIn: true },
+            ],
+          },
+        };
+      }
+      if (url.includes('/api/models')) {
+        return {
+          ok: true,
+          status: 200,
+          body: {
+            models: [{ value: 'sonnet', displayName: 'Sonnet 4.6', efforts: ['low', 'medium', 'high'] }],
+            at: Date.now(),
+          },
+        };
+      }
+      return undefined;
+    });
+
+    mount(<EvolvePanel summary={summary} {...props()} initialTab="skills" />);
+    await flush();
+
+    const btn = document.querySelector<HTMLButtonElement>('.so-runcfg__btn')!;
+    expect(btn).toBeTruthy();
+    expect(btn.textContent).toContain('运行：跟随默认');
+
+    // 打开弹框并点「保存」
+    await act(async () => { btn.click(); await Promise.resolve(); });
+    await flush();
+    const dlg = document.querySelector('.so-runcfg-dlg')!;
+    expect(dlg).toBeTruthy();
+    expect(dlg.textContent).toContain('Skill 优化运行配置');
+
+    const saveBtn = [...dlg.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.trim() === '保存')!;
+    expect(saveBtn).toBeTruthy();
+    await act(async () => { saveBtn.click(); await Promise.resolve(); await Promise.resolve(); });
+    await flush();
+
+    expect(savedBodies).toHaveLength(1);
+    expect(savedBodies[0]).toEqual({ config: { account: 'default', model: 'sonnet', effort: 'medium' } });
+    expect(document.querySelector('.so-runcfg__btn')!.textContent).toContain('主力订阅');
+    expect(document.querySelector('.so-runcfg__btn')!.textContent).toContain('中等');
+
+    // 再次打开并点「跟随默认」清除
+    await act(async () => { document.querySelector<HTMLButtonElement>('.so-runcfg__btn')!.click(); await Promise.resolve(); });
+    await flush();
+    const resetBtn = [...document.querySelectorAll<HTMLButtonElement>('.so-runcfg-dlg button')].find((b) => b.textContent?.trim() === '跟随默认')!;
+    await act(async () => { resetBtn.click(); await Promise.resolve(); await Promise.resolve(); });
+    await flush();
+    expect(savedBodies[1]).toEqual({ config: null });
+    expect(document.querySelector('.so-runcfg__btn')!.textContent).toContain('运行：跟随默认');
   });
 });

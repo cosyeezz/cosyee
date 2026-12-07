@@ -70,6 +70,7 @@ export class EvolveValidationError extends Error {
   constructor(
     message: string,
     readonly details?: string[],
+    readonly status: number = 400,
   ) {
     super(message);
     this.name = 'EvolveValidationError';

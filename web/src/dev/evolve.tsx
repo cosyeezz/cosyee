@@ -6,6 +6,8 @@
 // 接口还没就绪（404）时面板显示空态，不会崩。
 import { useEffect, useState } from 'react';
 import type {
+  AccountList,
+  CliModelList,
   ContextSkill,
   EvolveChange,
   EvolveGrowthOverview,
@@ -18,6 +20,8 @@ import type {
   EvolveSummary,
   EvolveTarget,
   SkillMode,
+  SkillOptRunConfig,
+  SkillOptRunConfigResponse,
   SkillOptView,
   SkillPattern,
   SkillStageActionInput,
@@ -37,6 +41,35 @@ import { EVOLVE_COMMAND, STATUS_TAB, targetLabel, type EvolveTab } from '../ui/e
 import { useEvolveFeed } from '../ui/evolve/useEvolveFeed';
 
 const MOCK = new URLSearchParams(location.search).get('mock');
+type MockRunCfgMode = 'set' | 'default' | 'invalid';
+let mockRunCfgState: SkillOptRunConfigResponse = (() => {
+  const m = new URLSearchParams(location.search).get('runcfg');
+  if (m === 'default') return { config: null, valid: true };
+  if (m === 'invalid') return { config: { account: 'gone01', model: 'opus', effort: 'high' }, valid: false, reason: '账号不存在' };
+  return { config: { account: 'default', model: 'sonnet', effort: 'high' }, valid: true };
+})();
+function setMockRunCfgMode(mode: MockRunCfgMode): void {
+  if (mode === 'default') mockRunCfgState = { config: null, valid: true };
+  else if (mode === 'invalid') mockRunCfgState = { config: { account: 'gone01', model: 'opus', effort: 'high' }, valid: false, reason: '账号不存在' };
+  else mockRunCfgState = { config: { account: 'default', model: 'sonnet', effort: 'high' }, valid: true };
+}
+const MOCK_ACCOUNTS: AccountList = {
+  login: null,
+  list: [
+    { id: 'default', label: '主力订阅', name: '主力订阅', plan: 'Max', active: true, isDefault: true, loggedIn: true },
+    { id: 'api01', label: '公司 API', name: '公司 API', plan: null, active: false, isDefault: false, loggedIn: true, api: { baseUrl: 'https://api.anthropic.com', authType: 'apiKey', keyHint: '1234' } },
+    { id: 'kiro01', label: 'Kiro 测试', name: 'Kiro 测试', plan: null, active: false, isDefault: false, loggedIn: true, kiro: { method: 'idc', proxy: 'ready', error: null, credential: 'unknown' } },
+    { id: 'off01', label: '未登录号', name: '未登录号', plan: null, active: false, isDefault: false, loggedIn: false },
+  ],
+};
+const MOCK_MODELS: CliModelList = {
+  models: [
+    { value: 'sonnet', displayName: 'Sonnet 4.6', description: '均衡速度与能力', efforts: ['low', 'medium', 'high', 'max'] },
+    { value: 'opus', displayName: 'Opus 4.6', description: '复杂推理与写作', efforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
+    { value: 'haiku', displayName: 'Haiku 4.5', description: '快速响应', efforts: [] },
+  ],
+  at: Date.now(),
+};
 if (MOCK === 'src' || MOCK === 'src0' || MOCK === 'plain') installMock(MOCK !== 'plain', MOCK !== 'src0');
 
 function mockMetrics(): EvolveMetrics {
@@ -203,7 +236,7 @@ function mockSkillOptViews(): Record<string, SkillOptView> {
     target: 'skill:cosyee:ui-design',
     hash: 'h-ui-1',
     pattern: 'guide',
-    view: { struct: 'pass', cases: 'pass', effect: 'pass', improve: 'run', trigger: 'todo' },
+    view: { struct: 'pass', cases: 'pass', effect: 'pass', improve: 'pass', trigger: 'todo' },
     locks: {},
     stages: {
       struct: {
@@ -225,20 +258,20 @@ function mockSkillOptViews(): Record<string, SkillOptView> {
         status: 'pass',
         finishedAt: h(3.5),
         hash: 'h-ui-1',
-        summary: '5 个用例 · 3 个来自历史上报 · 2 个按官方补',
+        summary: '5 个用例 · 开发 3 / 留出 2 · 3 个来自历史上报 · 2 个按官方补',
         cases: [
-          { id: 1, source: 'report', prompt: '侧栏账号卡在 760 宽下名字被截断，修一下', expectations: ['先派 verify 拍基线', '修复后 check 无截断', '附前后对比图'] },
-          { id: 2, source: 'report', prompt: '做一个下拉摘要组件，展开要有动效', expectations: ['使用项目令牌', '展开收起流畅', '支持 reduce', '无溢出'] },
-          { id: 3, source: 'report', prompt: '额度面板太丑了，重新设计', expectations: ['先出草图', '给 1-2 个方向稿', '浅色对比度达标', '附对比图'] },
-          { id: 4, source: 'official', prompt: '把设置页的原生 select 换成项目组件', expectations: ['用 SegmentedControl 或 Dropdown', '键盘可达'] },
-          { id: 5, source: 'official', prompt: '给列表加骨架屏加载', expectations: ['使用令牌底色', '支持 reduce 静止', '不抖动布局'] },
+          { id: 1, source: 'report', split: 'dev', prompt: '侧栏账号卡在 760 宽下名字被截断，修一下', expectations: ['先派 verify 拍基线', '修复后 check 无截断', '附前后对比图'] },
+          { id: 2, source: 'report', split: 'dev', prompt: '做一个下拉摘要组件，展开要有动效', expectations: ['使用项目令牌', '展开收起流畅', '支持 reduce', '无溢出'] },
+          { id: 3, source: 'report', split: 'dev', prompt: '额度面板太丑了，重新设计', expectations: ['先出草图', '给 1-2 个方向稿', '浅色对比度达标', '附对比图'] },
+          { id: 4, source: 'official', split: 'holdout', prompt: '把设置页的原生 select 换成项目组件', expectations: ['用 SegmentedControl 或 Dropdown', '键盘可达'] },
+          { id: 5, source: 'official', split: 'holdout', prompt: '给列表加骨架屏加载', expectations: ['使用令牌底色', '支持 reduce 静止', '不抖动布局'] },
         ],
       },
       effect: {
         status: 'pass',
         finishedAt: h(2),
         hash: 'h-ui-1',
-        summary: 'Opus 5.5 · 每个用例 3 次 · 对照：不带 skill',
+        summary: 'Opus 5.5 · 开发集 3 个用例 · 每个用例 3 次 · 对照：不带 skill',
         effect: {
           model: 'Opus 5.5',
           runsPerCase: 3,
@@ -246,24 +279,26 @@ function mockSkillOptViews(): Record<string, SkillOptView> {
           baseTokens: 12300,
           withSeconds: 41,
           baseSeconds: 33,
-          blind: { win: 4, tie: 1, lose: 0 },
+          blind: { win: 3, tie: 0, lose: 0 },
           runs: [
             { caseId: 1, withPass: 3, basePass: 1, total: 3, grading: '✓ 先派 verify 拍基线\n✓ 修复后 check 无截断\n✓ 附前后对比图' },
             { caseId: 2, withPass: 4, basePass: 3, total: 4 },
             { caseId: 3, withPass: 4, basePass: 2, total: 4 },
-            { caseId: 4, withPass: 2, basePass: 2, total: 2 },
-            { caseId: 5, withPass: 2, basePass: 1, total: 3, grading: '✓ 使用令牌底色\n✗ 漏了 reduce 静止分支\n✓ 不抖动布局' },
           ],
         },
       },
       improve: {
-        status: 'run',
-        startedAt: h(0.2),
-        summary: '迭代 3 · 根据效果评估的 2 处失败改写 · 完成后自动回到效果评估复测',
+        status: 'pass',
+        finishedAt: h(0.2),
+        hash: 'h-ui-1',
+        summary: '迭代 3 · 留出集验收通过，已自动采用 2 个文件改动',
         improve: {
           iteration: 3,
           note: '根据效果评估的 2 处失败改写',
-          decision: 'pending',
+          keep: true,
+          changeId: 'chg-ui-improve-3',
+          holdout: { pass: 2, total: 2, baselinePass: 1, passed: true, note: '留出集提升 1 项且无退化' },
+          decision: 'applied',
           files: [
             { path: 'SKILL.md', before: beforeMd, after: afterMd },
             { path: 'references/effect-catalog.md', before: refBefore, after: refAfter },
@@ -311,25 +346,50 @@ function mockSkillOptViews(): Record<string, SkillOptView> {
     locks: {},
     stages: {
       struct: { status: 'pass', finishedAt: h(72), hash: 'h-hl-1', summary: '全部 10 项通过', checks: [{ id: 'h1', rule: '正文 ≤ 500 行', by: 'program', ok: true, value: '98 行' }] },
-      cases: { status: 'pass', finishedAt: h(71), hash: 'h-hl-1', cases: [{ id: 1, source: 'official', prompt: '找委派后端入口', expectations: ['先查领域索引'] }] },
+      cases: {
+        status: 'pass',
+        finishedAt: h(71),
+        hash: 'h-hl-1',
+        cases: [
+          { id: 1, source: 'official', split: 'dev', prompt: '找委派后端入口', expectations: ['先查领域索引'] },
+          { id: 2, source: 'official', split: 'holdout', prompt: '新增功能后更新知识库', expectations: ['按真实归属写入'] },
+        ],
+      },
       effect: { status: 'pass', finishedAt: h(70), hash: 'h-hl-1', effect: { model: 'Opus 5.5', runsPerCase: 3, withTokens: 8200, baseTokens: 11400, withSeconds: 18, baseSeconds: 29, runs: [{ caseId: 1, withPass: 3, basePass: 1, total: 3 }] } },
-      improve: { status: 'pass', finishedAt: h(69), hash: 'h-hl-1', improve: { iteration: 1, decision: 'applied', files: [{ path: 'SKILL.md', before: '旧正文', after: '新正文' }] } },
+      improve: {
+        status: 'pass',
+        finishedAt: h(69),
+        hash: 'h-hl-1',
+        summary: '模型判定不保留本轮改动',
+        improve: {
+          iteration: 1,
+          keep: false,
+          reason: '留出集通过率低于原版（1/2 vs 原版 2/2），且正文长度增长 14%',
+          holdout: { pass: 1, total: 2, baselinePass: 2, passed: false },
+          decision: 'discarded',
+          files: [{ path: 'SKILL.md', before: '旧正文', after: '新正文' }],
+        },
+      },
       trigger: {
         status: 'pass',
         finishedAt: h(68),
         hash: 'h-hl-1',
-        summary: '20 条查询 · 训练 12 / 测试 8 · 每条 3 次 · 阈值 0.5',
+        summary: '准确率 94% · 门槛 80% · 20 条查询 · 训练 12 / 测试 8',
         trigger: {
           queries: 20,
           train: 12,
           test: 8,
           runsPerQuery: 3,
           threshold: 0.5,
+          passBar: 0.8,
+          passed: true,
           baseScore: 0.75,
           bestScore: 0.94,
           descBefore: '项目知识库索引读写工具，查找代码入口时使用。',
           descAfter: 'Project knowledge base reader/writer. Use before grep/glob when locating modules, conventions, or past pitfalls in a repo with docs/hello/.',
-          decision: 'pending',
+          keep: true,
+          changeId: 'chg-hl-trig-1',
+          decision: 'applied',
         },
       },
     },
@@ -340,14 +400,26 @@ function mockSkillOptViews(): Record<string, SkillOptView> {
     target: 'skill:cosyee:toolkit',
     hash: 'h-tk-2',
     pattern: 'domain',
-    view: { struct: 'stale', cases: 'pass', effect: 'pass', improve: 'skip', trigger: 'pass' },
+    view: { struct: 'stale', cases: 'pass', effect: 'pass', improve: 'pass', trigger: 'pass' },
     locks: {},
     stages: {
       struct: { status: 'pass', finishedAt: h(120), hash: 'h-tk-1', summary: '内容已变更，建议重新检查', checks: [{ id: 't1', rule: '正文 ≤ 500 行', by: 'program', ok: true, value: '210 行' }] },
-      cases: { status: 'pass', finishedAt: h(119), hash: 'h-tk-2', cases: [{ id: 1, source: 'official', prompt: '列举工具箱功能', expectations: ['不漏项'] }] },
+      cases: { status: 'pass', finishedAt: h(119), hash: 'h-tk-2', cases: [{ id: 1, source: 'official', split: 'dev', prompt: '列举工具箱功能', expectations: ['不漏项'] }] },
       effect: { status: 'pass', finishedAt: h(118), hash: 'h-tk-2', effect: { runsPerCase: 3, runs: [{ caseId: 1, withPass: 3, basePass: 2, total: 3 }] } },
-      improve: { status: 'skip' },
-      trigger: { status: 'pass', finishedAt: h(117), hash: 'h-tk-2', trigger: { queries: 16, train: 10, test: 6, runsPerQuery: 3, threshold: 0.5, baseScore: 0.8, bestScore: 0.88, decision: 'applied' } },
+      improve: {
+        status: 'pass',
+        finishedAt: h(117.5),
+        hash: 'h-tk-2',
+        summary: '已撤销第 1 轮正文改动',
+        improve: {
+          iteration: 1,
+          keep: true,
+          changeId: 'chg-tk-improve-1',
+          decision: 'reverted',
+          files: [{ path: 'SKILL.md', before: '旧工具箱说明', after: '新工具箱说明' }],
+        },
+      },
+      trigger: { status: 'pass', finishedAt: h(117), hash: 'h-tk-2', trigger: { queries: 16, train: 10, test: 6, runsPerQuery: 3, threshold: 0.5, passBar: 0.8, passed: true, baseScore: 0.8, bestScore: 0.88, keep: true, changeId: 'chg-tk-trig-1', decision: 'applied' } },
     },
     history: [],
   };
@@ -582,10 +654,26 @@ function installMock(src: boolean, withBugs: boolean) {
         } else if (body.stage === 'trigger' && cur.stages.trigger.trigger) {
           cur.stages.trigger.trigger = { ...cur.stages.trigger.trigger, decision: 'discarded' };
         }
+      } else if (body.action === 'revert') {
+        if (body.stage === 'improve' && cur.stages.improve.improve) {
+          cur.stages.improve.improve = { ...cur.stages.improve.improve, decision: 'reverted' };
+        } else if (body.stage === 'trigger' && cur.stages.trigger.trigger) {
+          cur.stages.trigger.trigger = { ...cur.stages.trigger.trigger, decision: 'reverted' };
+        }
       }
       optViews[body.target] = cur;
       return json({ ok: true, view: cur });
     }
+    if (url.includes('/api/evolve/skill-opt/config')) {
+      if ((init?.method ?? 'GET').toUpperCase() === 'POST') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { config: SkillOptRunConfig | null };
+        mockRunCfgState = { config: body.config, valid: true };
+      }
+      return json(mockRunCfgState);
+    }
+    if (url.includes('/api/accounts/quota')) return json({});
+    if (url.includes('/api/accounts')) return json(MOCK_ACCOUNTS);
+    if (url.includes('/api/models')) return json(MOCK_MODELS);
     if (url.includes('/api/evolve/skill-opt')) {
       const target = new URL(url, location.href).searchParams.get('target') ?? '';
       return json(optViews[target] ?? defaultOptView(target));
@@ -631,6 +719,7 @@ export default function EvolveDev() {
   const [preview, setPreview] = useState<{ target: EvolveTarget; seq: number } | null>(null);
   const [log, setLog] = useState<string[]>([]);
   const [ctxSkills, setCtxSkills] = useState<ContextSkill[]>(() => (MOCK ? mockContextSkills() : []));
+  const [mockRev, setMockRev] = useState(0);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -655,6 +744,13 @@ export default function EvolveDev() {
         <button type="button" disabled={!first} onClick={() => first && setPreview({ target: first, seq: Date.now() })}>
           预览轻提示
         </button>
+        {MOCK && (
+          <>
+            <button type="button" onClick={() => { setMockRunCfgMode('set'); setMockRev((n) => n + 1); }}>运行配置：已配置</button>
+            <button type="button" onClick={() => { setMockRunCfgMode('default'); setMockRev((n) => n + 1); }}>运行配置：跟随默认</button>
+            <button type="button" onClick={() => { setMockRunCfgMode('invalid'); setMockRev((n) => n + 1); }}>运行配置：不可用</button>
+          </>
+        )}
         <span style={{ color: 'var(--text-3)' }}>
           {feed.summary ? `${feed.summary.targets.length} 个对象，${feed.summary.due.length} 个达到阈值，阈值 ${feed.summary.threshold}` : '摘要尚未读取到（接口未就绪时为空）'}
         </span>
@@ -664,7 +760,7 @@ export default function EvolveDev() {
       {open && (
         <EvolvePanel
           summary={feed.summary}
-          rev={feed.rev}
+          rev={feed.rev + mockRev}
           focusTarget={open.target}
           initialTab={initialTab}
           contextSkills={ctxSkills.length > 0 ? ctxSkills : undefined}

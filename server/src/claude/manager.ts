@@ -3842,6 +3842,15 @@ export class Manager {
   }
 
   /**
+   * 仅给指定会话创建并绑定专属工具 / 子代理快照，不改动全局 currentProfile / legacyProfile。
+   * 须在新建会话首次发消息前调用。
+   */
+  bindSessionToolProfile(sessionId: string, patch: ToolProfilePatch): { id: string; profile: ToolProfile } {
+    const clean = this.validateToolProfilePatch(patch);
+    return this.profiles.createForSession(sessionId, clean);
+  }
+
+  /**
    * 统一提交工具 / 子代理补丁并按生效方式应用：
    * - new：只提交新快照，已有进程不受影响；
    * - live：提交并向所有存活进程推送最新的 permissions.deny（同步更新 r.profileId）；

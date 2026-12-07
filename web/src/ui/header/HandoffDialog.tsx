@@ -54,11 +54,12 @@ export interface HandoffDialogProps {
 }
 
 /** 一组里用户选的值：model / effort 为空 = 取该账号的默认值（模型列表读到后跟着变） */
-interface GroupState {
+export interface HandoffGroupState {
   account: string;
   model?: string;
   effort?: Effort;
 }
+type GroupState = HandoffGroupState;
 
 const LOW_PCT = 5;
 export const HANDOFF_RUNNING_HINT = '会话正在执行，停下后再交接';
@@ -77,7 +78,7 @@ export function resolveGroup(
   return { account: g.account, model, ...(effort ? { effort } : {}) };
 }
 
-function Group({
+export function HandoffGroup({
   id,
   title,
   hint,
@@ -94,16 +95,16 @@ function Group({
   onNeedModels,
 }: {
   id: string;
-  title: string;
-  hint: string;
+  title?: string;
+  hint?: string;
   value: GroupState;
   accounts: HandoffAccountOption[];
   models: HandoffDialogProps['models'];
   memory: HandoffDialogProps['memory'];
   defaults: SessionConfig;
   disabled: boolean;
-  fromId: string;
-  recommended: string | null;
+  fromId?: string;
+  recommended?: string | null;
   now: number;
   onChange: (g: GroupState) => void;
   onNeedModels?: (account: string) => void;
@@ -120,25 +121,26 @@ function Group({
   const effortOptions = effortOptionList(eff.model, src);
   const remain = remainPct(acc?.quota, now);
   const low = remain !== null && remain < LOW_PCT;
+  const prefix = title ?? '';
   return (
     <fieldset className="cz-handoff__group" disabled={disabled}>
-      <legend className="cz-handoff__legend">{title}</legend>
-      <p className="cz-handoff__hint">{hint}</p>
+      {title && <legend className="cz-handoff__legend">{title}</legend>}
+      {hint && <p className="cz-handoff__hint">{hint}</p>}
       <div className="cz-handoff__field cz-handoff__field--wide">
         <span className="cz-handoff__label">账号</span>
         <Select
           id={`${id}-account`}
           size="sm"
           className="cz-handoff__acct"
-          aria-label={`${title}账号`}
+          aria-label={`${prefix}账号`}
           value={value.account}
           disabled={disabled}
           options={accounts.map((a) => ({ value: a.id, label: a.label, disabled: a.disabled && a.id !== value.account }))}
           onValueChange={(v) => onChange({ account: v })}
-          renderValue={() => (acc ? <AccountAvailRow compact label={acc.label} avail={accountAvail(acc, now)} note={acc.note} current={acc.id === fromId} now={now} /> : null)}
+          renderValue={() => (acc ? <AccountAvailRow compact label={acc.label} avail={accountAvail(acc, now)} note={acc.note} current={!!fromId && acc.id === fromId} now={now} /> : null)}
           renderOption={(o) => {
             const a = accounts.find((x) => x.id === o.value)!;
-            return <AccountAvailRow label={a.label} avail={accountAvail(a, now)} note={a.note} current={a.id === fromId} recommended={a.id === recommended} now={now} />;
+            return <AccountAvailRow label={a.label} avail={accountAvail(a, now)} note={a.note} current={!!fromId && a.id === fromId} recommended={a.id === recommended} now={now} />;
           }}
         />
       </div>
@@ -147,7 +149,7 @@ function Group({
           <span className="cz-handoff__label">模型</span>
           <Select
             size="sm"
-            aria-label={`${title}模型`}
+            aria-label={`${prefix}模型`}
             value={eff.model}
             disabled={disabled || loading}
             options={modelOptions.map((o) => ({ value: o.id, label: o.label }))}
@@ -159,7 +161,7 @@ function Group({
             <span className="cz-handoff__label">思考程度</span>
             <Select
               size="sm"
-              aria-label={`${title}思考程度`}
+              aria-label={`${prefix}思考程度`}
               value={eff.effort ?? ''}
               disabled={disabled || loading}
               options={effortOptions.map((e) => ({ value: e.id, label: e.label }))}
@@ -177,6 +179,7 @@ function Group({
     </fieldset>
   );
 }
+const Group = HandoffGroup;
 
 export function HandoffDialog({ from, accounts, pref, session, models, memory, defaults, onNeedModels, running: runningProp, mode = 'run', onRefreshQuota, onConfirm, onClose }: HandoffDialogProps) {
   const settings = mode === 'settings';

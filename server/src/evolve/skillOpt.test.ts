@@ -3,11 +3,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { setSourceRepo } from '../skillAssets.js';
+import { EvolveValidationError } from './apply.js';
 import { IssueStore } from './issues.js';
 import { PointRegistry } from './points.js';
 import { replaceFrontmatterDescription, SkillOptStore } from './skillOpt.js';
 import { isBuiltinTarget, setUserSkillConfigDir } from './targets.js';
-import { runTriggerEval } from './triggerEval.js';
+import { runTriggerEval, TRIGGER_PASS_BAR } from './triggerEval.js';
 import { setUserAssetsRoot, syncUserAssets } from './userAssets.js';
 
 function write(file: string, text: string): void {
@@ -128,7 +129,7 @@ describe('SkillOptStore 五阶段状态、锁、过期与写回', () => {
     expect(staleView.locks.effect).toBeUndefined();
   });
 
-  it('improve 写回自动填 before 并校验路径安全；人工 apply 写入用户层 / 自装原件并记 history', () => {
+  it('improve keep=true 自动写入、hash 不过期且支持撤销；文件再修改后撤销报 409', () => {
     // 非法路径被拒
     expect(() =>
       store.recordResult({
@@ -136,31 +137,232 @@ describe('SkillOptStore 五阶段状态、锁、过期与写回', () => {
         stage: 'improve',
         status: 'pass',
         summary: '坏路径',
-        improve: { iteration: 1, files: [{ path: '../escape.md', after: 'x' }] },
+        improve: { iteration: 1, keep: true, files: [{ path: '../escape.md', after: 'x' }] },
       }),
     ).toThrow(/不安全/);
 
-    // 自装 skill improve 写回并采用（人工批准，无需 proposalId）
-    const orig = fs.readFileSync(path.join(userSkillsRoot, 'skills', 'mytool', 'SKILL.md'), 'utf8').replace(/\r\n/g, '\n');
+    // 自装 skill improve 写回 keep=true：自动写入磁盘、记录 changeId、hash 重算不过期
+    const skillPath = path.join(userSkillsRoot, 'skills', 'mytool', 'SKILL.md');
+    const orig = fs.readFileSync(skillPath, 'utf8').replace(/\r\n/g, '\n');
     const updated = orig + '\n新增说明。\n';
     const v1 = store.recordResult({
       target: 'skill:user:mytool',
       stage: 'improve',
       status: 'pass',
       summary: '第 1 轮改进',
-      improve: { iteration: 1, files: [{ path: 'SKILL.md', after: updated }], note: '补充说明' },
+      improve: { iteration: 1, keep: true, files: [{ path: 'SKILL.md', after: updated }], note: '补充说明' },
     });
     expect(v1.stages.improve.improve?.files[0]?.before).toBe(orig);
-    expect(v1.stages.improve.improve?.decision).toBe('pending');
+    expect(v1.stages.improve.improve?.decision).toBe('applied');
+    expect(v1.stages.improve.improve?.changeId).toBeTruthy();
+    expect(v1.view.improve).toBe('pass'); // hash 已重算，不会立刻 stale
+    expect(fs.readFileSync(skillPath, 'utf8')).toBe(updated);
+    expect(v1.history[0]?.text).toContain('已自动采用正文改动');
 
-    const v2 = store.stageAction({ target: 'skill:user:mytool', stage: 'improve', action: 'apply' });
-    expect(v2.stages.improve.improve?.decision).toBe('applied');
-    expect(fs.readFileSync(path.join(userSkillsRoot, 'skills', 'mytool', 'SKILL.md'), 'utf8')).toBe(updated);
-    expect(v2.history[0]?.text).toContain('已采用正文改动');
+    // 撤销还原文件并重算 hash
+    const v2 = store.stageAction({ target: 'skill:user:mytool', stage: 'improve', action: 'revert' });
+    expect(v2.stages.improve.improve?.decision).toBe('reverted');
+    expect(v2.view.improve).toBe('pass');
+    expect(fs.readFileSync(skillPath, 'utf8')).toBe(orig);
+    expect(v2.history[0]?.text).toContain('已撤销');
+
+    // 再次自动写入后，外部修改文件 → 撤销应抛 status=409
+    const updated2 = orig + '\n第二轮说明。\n';
+    store.recordResult({
+      target: 'skill:user:mytool',
+      stage: 'improve',
+      status: 'pass',
+      summary: '第 2 轮改进',
+      improve: { iteration: 2, keep: true, files: [{ path: 'SKILL.md', after: updated2 }] },
+    });
+    fs.writeFileSync(skillPath, updated2 + '\n人工又改了一行\n', 'utf8');
+    try {
+      store.stageAction({ target: 'skill:user:mytool', stage: 'improve', action: 'revert' });
+      expect.unreachable('应当抛出 409 冲突错误');
+    } catch (e) {
+      expect(e).toBeInstanceOf(EvolveValidationError);
+      expect((e as EvolveValidationError).status).toBe(409);
+      expect((e as Error).message).toContain('已被再次修改');
+    }
   });
 
-  it('trigger 采用改动更新 SKILL.md frontmatter description；skip / reset / discard 正常工作', () => {
+  it('improve keep=false 不写盘；留出集缺失 400、未通过不写盘；cases/effect 留出集校验；evolve 自身保持 pending', () => {
+    // cases 校验：重复 id / 非法 split 返回 400
+    expect(() =>
+      store.recordResult({
+        target: 'skill:cosyee:browser',
+        stage: 'cases',
+        status: 'pass',
+        summary: '重复 id',
+        cases: [
+          { id: 1, prompt: 'a', expectations: ['e'], source: 'official', split: 'dev' },
+          { id: 1, prompt: 'b', expectations: ['e'], source: 'official', split: 'holdout' },
+        ],
+      }),
+    ).toThrow(/重复/);
+    expect(() =>
+      store.recordResult({
+        target: 'skill:cosyee:browser',
+        stage: 'cases',
+        status: 'pass',
+        summary: '非法 split',
+        cases: [{ id: 1, prompt: 'a', expectations: ['e'], source: 'official', split: 'test' as 'dev' }],
+      }),
+    ).toThrow(/split/);
+
+    // 写入带 holdout 的 cases
     store.recordResult({
+      target: 'skill:cosyee:browser',
+      stage: 'cases',
+      status: 'pass',
+      summary: '开发 2 / 留出 1',
+      cases: [
+        { id: 1, prompt: 'dev1', expectations: ['e1'], source: 'official', split: 'dev' },
+        { id: 2, prompt: 'dev2', expectations: ['e2'], source: 'official', split: 'dev' },
+        { id: 3, prompt: 'hold1', expectations: ['e3'], source: 'official', split: 'holdout' },
+      ],
+    });
+
+    // effect 引用 holdout 用例 → 400
+    expect(() =>
+      store.recordResult({
+        target: 'skill:cosyee:browser',
+        stage: 'effect',
+        status: 'pass',
+        summary: '误用了留出集',
+        effect: { runsPerCase: 3, runs: [{ caseId: 3, withPass: 1, basePass: 0, total: 1 }] },
+      }),
+    ).toThrow(/留出集/);
+
+    const browserPath = path.join(dataHome, 'assets', 'browser', 'SKILL.md');
+    const orig = fs.readFileSync(browserPath, 'utf8').replace(/\r\n/g, '\n');
+
+    // 存在留出集但 keep=true 缺 holdout → 400
+    expect(() =>
+      store.recordResult({
+        target: 'skill:cosyee:browser',
+        stage: 'improve',
+        status: 'pass',
+        summary: '缺 holdout',
+        improve: { iteration: 1, keep: true, files: [{ path: 'SKILL.md', after: orig + '\nx\n' }] },
+      }),
+    ).toThrow(/留出集/);
+
+    // holdout.passed=false → 不写盘，decision=discarded
+    const vFail = store.recordResult({
+      target: 'skill:cosyee:browser',
+      stage: 'improve',
+      status: 'issue',
+      summary: '留出集未过',
+      improve: {
+        iteration: 1,
+        keep: true,
+        files: [{ path: 'SKILL.md', after: orig + '\nx\n' }],
+        holdout: { pass: 0, total: 1, baselinePass: 1, passed: false },
+      },
+    });
+    expect(vFail.stages.improve.improve?.decision).toBe('discarded');
+    expect(vFail.history[0]?.text).toContain('留出集');
+    expect(fs.readFileSync(browserPath, 'utf8').replace(/\r\n/g, '\n')).toBe(orig);
+
+    // keep=false → 不写盘，记录 reason
+    const vNoKeep = store.recordResult({
+      target: 'skill:cosyee:browser',
+      stage: 'improve',
+      status: 'pass',
+      summary: '不保留',
+      improve: {
+        iteration: 2,
+        keep: false,
+        reason: '体积增长超 10% 且无失败用例支撑',
+        files: [{ path: 'SKILL.md', after: orig + '\ny\n' }],
+      },
+    });
+    expect(vNoKeep.stages.improve.improve?.decision).toBe('discarded');
+    expect(vNoKeep.stages.improve.improve?.reason).toBe('体积增长超 10% 且无失败用例支撑');
+    expect(vNoKeep.history[0]?.text).toContain('体积增长超 10%');
+    expect(fs.readFileSync(browserPath, 'utf8').replace(/\r\n/g, '\n')).toBe(orig);
+
+    // cosyee:evolve 自身 keep=true 保持 pending，不自动写盘
+    const vSelf = store.recordResult({
+      target: 'skill:cosyee:evolve',
+      stage: 'improve',
+      status: 'pass',
+      summary: 'evolve 自身改进',
+      improve: { iteration: 1, keep: true, files: [{ path: 'SKILL.md', after: '---\nname: evolve\ndescription: evolve\n---\n# Updated\n' }] },
+    });
+    expect(vSelf.stages.improve.improve?.decision).toBe('pending');
+    expect(vSelf.history[0]?.text).toContain('不支持自动写入');
+  });
+
+  it('trigger 按 0.8 门槛定状态，keep=true 自动写入且可撤销；skip / reset 正常工作', () => {
+    const browserPath = path.join(dataHome, 'assets', 'browser', 'SKILL.md');
+    const orig = fs.readFileSync(browserPath, 'utf8');
+
+    // 未达 0.8 门槛 → 自动判定为 issue，keep=false 不写盘
+    const low = store.recordResult({
+      target: 'skill:cosyee:browser',
+      stage: 'trigger',
+      status: 'pass',
+      summary: '触发率偏低',
+      trigger: {
+        queries: 10,
+        train: 6,
+        test: 4,
+        runsPerQuery: 3,
+        threshold: 0.5,
+        baseScore: 0.5,
+        bestScore: 0.75,
+        keep: false,
+        reason: '未达到 80% 门槛',
+      },
+    });
+    expect(low.view.trigger).toBe('issue');
+    expect(low.stages.trigger.trigger?.passed).toBe(false);
+    expect(low.stages.trigger.trigger?.passBar).toBe(TRIGGER_PASS_BAR);
+    expect(low.stages.trigger.trigger?.decision).toBe('discarded');
+    expect(fs.readFileSync(browserPath, 'utf8')).toBe(orig);
+
+    // keep=true 但新 description 未达门槛 / 不优于原版 → 服务端拒绝写入；写回体的 passBar、decision、changeId 不被采信
+    const blocked = store.recordResult({
+      target: 'skill:cosyee:browser',
+      stage: 'trigger',
+      status: 'pass',
+      summary: '模型想保留',
+      trigger: {
+        queries: 10,
+        train: 6,
+        test: 4,
+        runsPerQuery: 3,
+        threshold: 0.5,
+        passBar: 0.5,
+        baseScore: 0.5,
+        bestScore: 0.75,
+        descAfter: '新描述',
+        keep: true,
+        decision: 'applied',
+        changeId: 'fake-change',
+      },
+    });
+    expect(blocked.view.trigger).toBe('issue');
+    expect(blocked.stages.trigger.trigger?.passBar).toBe(TRIGGER_PASS_BAR);
+    expect(blocked.stages.trigger.trigger?.decision).toBe('discarded');
+    expect(blocked.stages.trigger.trigger?.changeId).toBeUndefined();
+    expect(blocked.stages.trigger.trigger?.reason).toContain('未达门槛');
+    expect(fs.readFileSync(browserPath, 'utf8')).toBe(orig);
+    const notBetter = store.recordResult({
+      target: 'skill:cosyee:browser',
+      stage: 'trigger',
+      status: 'pass',
+      summary: '持平',
+      trigger: { queries: 4, train: 2, test: 2, runsPerQuery: 3, threshold: 0.5, baseScore: 0.9, bestScore: 0.9, descAfter: '新描述', keep: true },
+    });
+    expect(notBetter.stages.trigger.trigger?.decision).toBe('discarded');
+    expect(notBetter.stages.trigger.trigger?.reason).toContain('未高于原版');
+    expect(fs.readFileSync(browserPath, 'utf8')).toBe(orig);
+
+    // 达标且 keep=true → 自动写入 description，hash 不过期，可撤销
+    const applied = store.recordResult({
       target: 'skill:cosyee:browser',
       stage: 'trigger',
       status: 'pass',
@@ -175,12 +377,20 @@ describe('SkillOptStore 五阶段状态、锁、过期与写回', () => {
         bestScore: 1,
         descBefore: '控制内置浏览器执行页面操作。',
         descAfter: '网页打开、点击、填表、截图与抓取时使用。',
+        keep: true,
       },
     });
-    const applied = store.stageAction({ target: 'skill:cosyee:browser', stage: 'trigger', action: 'apply' });
+    expect(applied.view.trigger).toBe('pass');
+    expect(applied.stages.trigger.trigger?.passed).toBe(true);
     expect(applied.stages.trigger.trigger?.decision).toBe('applied');
-    const disk = fs.readFileSync(path.join(dataHome, 'assets', 'browser', 'SKILL.md'), 'utf8');
+    expect(applied.stages.trigger.trigger?.changeId).toBeTruthy();
+    const disk = fs.readFileSync(browserPath, 'utf8');
     expect(disk).toContain('网页打开、点击、填表、截图与抓取时使用。');
+
+    const reverted = store.stageAction({ target: 'skill:cosyee:browser', stage: 'trigger', action: 'revert' });
+    expect(reverted.stages.trigger.trigger?.decision).toBe('reverted');
+    expect(reverted.view.trigger).toBe('pass');
+    expect(fs.readFileSync(browserPath, 'utf8')).toBe(orig);
 
     const skipped = store.stageAction({ target: 'skill:cosyee:browser', stage: 'cases', action: 'skip' });
     expect(skipped.view.cases).toBe('skip');
@@ -233,6 +443,9 @@ describe('SkillOptStore 五阶段状态、锁、过期与写回', () => {
     expect(maxActive).toBeLessThanOrEqual(2);
     expect(res.passed).toBe(2);
     expect(res.total).toBe(2);
+    expect(res.accuracy).toBe(1);
+    expect(res.passBar).toBe(0.8);
+    expect(res.meetsBar).toBe(true);
     expect(res.results[0]).toMatchObject({ triggers: 3, runs: 3, rate: 1, pass: true });
     expect(res.results[1]).toMatchObject({ triggers: 0, runs: 3, rate: 0, pass: true });
   });

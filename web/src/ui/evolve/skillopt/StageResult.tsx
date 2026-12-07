@@ -3,6 +3,7 @@ import { useEffect, useState, type ReactNode } from 'react';
 import {
   SKILL_PATTERN_LABEL,
   SKILL_STAGE_LABEL,
+  TRIGGER_PASS_BAR,
   type SkillCase,
   type SkillCheck,
   type SkillOptView,
@@ -24,10 +25,10 @@ const CASE_SRC_LABEL: Record<SkillCase['source'], { text: string; cls: string }>
 
 const STAGE_INTRO: Record<SkillStageKey, string> = {
   struct: '按官方 skill-creator 清单做程序与模型双项结构检查，识别结构模式并找出不合规项。',
-  cases: '整理代表性测试提示与期望条目：优先从历史上报提取，不足时按官方规范补齐。',
-  effect: '在独立会话中对比「带 skill」与「不带 skill」的通过率、token 用量与耗时，可选盲评。',
-  improve: '根据结构检查问题或效果评估失败项改写 SKILL.md 与引用文件，生成左右对比供审阅。',
-  trigger: '在主会话里用当前 description 跑 should / should-not 查询，最多 5 轮改写 description，选测试集分数最高的一版，左右对比后再决定是否采用。',
+  cases: '整理代表性测试提示与期望条目：优先从历史上报提取，不足时按官方规范补齐，并按 60% 开发集 / 40% 留出集划分。',
+  effect: '在独立会话中用开发集对比「带 skill」与「不带 skill」的通过率、token 用量与耗时，可选盲评。',
+  improve: '根据结构检查问题或效果评估失败项改写 SKILL.md 与引用文件，经留出集验收后由模型决定是否保留；服务端自动写入，可随时撤销。',
+  trigger: '用当前 description 跑 should / should-not 查询，测试集准确率 ≥ 80% 达标；低于门槛则最多 5 轮改写 description，比原版更好时自动写入，可随时撤销。',
 };
 
 export interface StageResultProps {
@@ -104,7 +105,7 @@ export function StageResult({
     (key === 'struct' && (record?.checks?.length ?? 0) > 0) ||
     (key === 'cases' && (record?.cases?.length ?? 0) > 0) ||
     (key === 'effect' && !!record?.effect) ||
-    (key === 'improve' && !!record?.improve && record.improve.files.length > 0) ||
+    (key === 'improve' && !!record?.improve) ||
     (key === 'trigger' && !!record?.trigger);
 
   if (stageView === 'todo' && !hasContent) {
@@ -252,6 +253,8 @@ export function StageResult({
           <ul className="so-cases">
             {cases.map((c, i) => {
               const src = CASE_SRC_LABEL[c.source] ?? CASE_SRC_LABEL.official;
+              const isHoldout = c.split === 'holdout';
+              const splitLabel = isHoldout ? '留出' : '开发';
               return (
                 <li key={c.id} style={vars({ '--i': i })}>
                   <button
@@ -262,7 +265,7 @@ export function StageResult({
                       onOpenDrawer({
                         kind: 'text',
                         title: `用例 ${c.id}`,
-                        sub: `${src.text} · ${c.expectations.length} 条期望`,
+                        sub: `${splitLabel}集 · ${src.text} · ${c.expectations.length} 条期望`,
                         tok: tokOf(`${c.prompt}\n${c.expectations.join('\n')}`),
                         body: `${c.prompt}\n\n期望：\n${c.expectations.map((e) => `- ${e}`).join('\n')}`,
                       })
@@ -270,6 +273,7 @@ export function StageResult({
                   >
                     <span className="so-case__id">{c.id}</span>
                     <span className="so-case__p">{c.prompt}</span>
+                    <span className={`so-case__split ${isHoldout ? 'is-holdout' : 'is-dev'}`}>{splitLabel}</span>
                     <span className={`so-case__src ${src.cls}`}>{src.text}</span>
                     <span className="so-case__exp">{c.expectations.length} 条期望</span>
                   </button>
@@ -397,11 +401,14 @@ export function StageResult({
     const activeIdx = Math.min(fileIdx, Math.max(0, files.length - 1));
     const curFile = files[activeIdx];
     const pending = imp?.decision === 'pending';
+    const applied = imp?.decision === 'applied';
+    const discarded = imp?.decision === 'discarded';
+    const reverted = imp?.decision === 'reverted';
 
     return (
       <div className="so-res">
         {head(
-          record?.summary || (imp ? `迭代 ${imp.iteration}${imp.note ? ` · ${imp.note}` : ''}${imp.decision === 'applied' ? ' · 已采用' : imp.decision === 'discarded' ? ' · 已放弃' : ''}` : '改进正文'),
+          record?.summary || (imp ? `迭代 ${imp.iteration}${imp.note ? ` · ${imp.note}` : ''}` : '改进正文'),
           <>
             {pending && (
               <>
@@ -409,6 +416,14 @@ export function StageResult({
                 <Button size="sm" variant="primary" disabled={busy} onClick={() => onAction('improve', 'apply')}>采用改动</Button>
               </>
             )}
+            {applied && (
+              <>
+                <span className="so-decision is-applied">已自动采用</span>
+                <Button size="sm" variant="ghost" disabled={busy} onClick={() => onAction('improve', 'revert')}>撤销</Button>
+              </>
+            )}
+            {discarded && <span className="so-decision is-discarded">模型判定不保留</span>}
+            {reverted && <span className="so-decision is-reverted">已撤销</span>}
             {!pending && canSkip && (
               <Button size="sm" variant="ghost" disabled={busy} onClick={() => onAction(key, 'skip')}>跳过</Button>
             )}
@@ -416,6 +431,19 @@ export function StageResult({
               <Button size="sm" variant="ghost" disabled={busy} onClick={() => onStart(key)}>重做</Button>
             )}
           </>,
+        )}
+        {discarded && imp?.reason && (
+          <div className="so-reason">{imp.reason}</div>
+        )}
+        {imp?.holdout && (
+          <div className={`so-holdout ${imp.holdout.passed ? 'is-ok' : 'is-bad'}`}>
+            <span className="so-holdout__tag">{imp.holdout.passed ? '验收通过' : '验收未通过'}</span>
+            <span className="so-holdout__stat">
+              留出集 {imp.holdout.pass}/{imp.holdout.total} 通过
+              {imp.holdout.baselinePass !== undefined ? `（原版 ${imp.holdout.baselinePass}/${imp.holdout.total}）` : ''}
+            </span>
+            {imp.holdout.note && <span className="so-holdout__note">{imp.holdout.note}</span>}
+          </div>
         )}
         {curFile ? (
           <>
@@ -456,7 +484,7 @@ export function StageResult({
             <SideDiff before={curFile.before} after={curFile.after} />
           </>
         ) : (
-          <p className="so-empty">{running ? '正在生成改进方案…' : STAGE_INTRO.improve}</p>
+          <p className="so-empty">{running ? '正在生成改进方案…' : discarded ? '本轮未保留文件改动。' : STAGE_INTRO.improve}</p>
         )}
       </div>
     );
@@ -465,12 +493,22 @@ export function StageResult({
   // 6. 触发评估
   const trig = record?.trigger;
   const hasDescDiff = trig?.descBefore !== undefined && trig?.descAfter !== undefined;
-  const trigPending = hasDescDiff && (!trig?.decision || trig.decision === 'pending');
+  const trigPending = hasDescDiff && trig?.decision === 'pending';
+  const trigApplied = trig?.decision === 'applied';
+  const trigDiscarded = trig?.decision === 'discarded';
+  const trigReverted = trig?.decision === 'reverted';
+  const passBar = trig?.passBar ?? TRIGGER_PASS_BAR;
+  const barPct = Math.round(passBar * 100);
+  const displayScore = trig ? (trig.bestScore ?? trig.baseScore) : undefined;
+  const scorePct = displayScore !== undefined ? Math.round(displayScore * 100) : null;
+  const trigPassed = trig?.passed ?? (displayScore !== undefined ? displayScore >= passBar : undefined);
 
   return (
     <div className="so-res">
       {head(
-        record?.summary || (trig ? `${trig.queries} 条查询 · 训练 ${trig.train} / 测试 ${trig.test} · 每条 ${trig.runsPerQuery} 次 · 阈值 ${trig.threshold}` : '触发评估'),
+        record?.summary || (trig
+          ? `${scorePct !== null ? `准确率 ${scorePct}% · 门槛 ${barPct}% · ` : ''}${trig.queries} 条查询 · 训练 ${trig.train} / 测试 ${trig.test} · 每条 ${trig.runsPerQuery} 次`
+          : '触发评估'),
         <>
           {trigPending && (
             <>
@@ -478,6 +516,14 @@ export function StageResult({
               <Button size="sm" variant="primary" disabled={busy} onClick={() => onAction('trigger', 'apply')}>采用改动</Button>
             </>
           )}
+          {trigApplied && (
+            <>
+              <span className="so-decision is-applied">已自动采用</span>
+              <Button size="sm" variant="ghost" disabled={busy} onClick={() => onAction('trigger', 'revert')}>撤销</Button>
+            </>
+          )}
+          {trigDiscarded && <span className="so-decision is-discarded">模型判定不保留</span>}
+          {trigReverted && <span className="so-decision is-reverted">已撤销</span>}
           {canSkip && !trigPending && <Button size="sm" variant="ghost" disabled={busy} onClick={() => onAction(key, 'skip')}>跳过</Button>}
           {!running && !trigPending && (
             <Button size="sm" variant={trig ? 'ghost' : 'primary'} disabled={busy} onClick={() => onStart(key)}>
@@ -486,20 +532,23 @@ export function StageResult({
           )}
         </>,
       )}
+      {trigDiscarded && trig?.reason && (
+        <div className="so-reason">{trig.reason}</div>
+      )}
       {trig ? (
         <>
           <div className="so-kpis">
             <div className="so-kpi" style={vars({ '--i': 0 })}>
               <span className="so-kpi__k">测试集准确率</span>
               <span className="so-kpi__v">
-                {trig.bestScore !== undefined ? <><Num value={Math.round(trig.bestScore * 100)} /><small>%</small></> : '—'}
+                {scorePct !== null ? <><Num value={scorePct} /><small>%</small></> : '—'}
               </span>
-              {trig.baseScore !== undefined && trig.bestScore !== undefined && (
-                <span className={`so-kpi__d${trig.bestScore >= trig.baseScore ? ' is-up' : ' is-down'}`}>
-                  原版 {Math.round(trig.baseScore * 100)}% · {trig.bestScore >= trig.baseScore ? '+' : ''}
-                  {Math.round((trig.bestScore - trig.baseScore) * 100)}
-                </span>
-              )}
+              <span className={`so-kpi__d${trigPassed === true ? ' is-up' : trigPassed === false ? ' is-down' : ''}`}>
+                {scorePct !== null ? `准确率 ${scorePct}% · 门槛 ${barPct}%` : `门槛 ${barPct}%`}
+                {trig.baseScore !== undefined && trig.bestScore !== undefined
+                  ? ` · 原版 ${Math.round(trig.baseScore * 100)}%`
+                  : ''}
+              </span>
             </div>
             <div className="so-kpi" style={vars({ '--i': 1 })}>
               <span className="so-kpi__k">查询集</span>

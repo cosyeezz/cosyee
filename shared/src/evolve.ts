@@ -19,6 +19,8 @@
 //   GET  /api/evolve/skills                                         → { skills: EvolveSkillRow[] }（面板专用）
 //   GET  /api/evolve/skill-opt?target=                              → SkillOptView（Skill 页五阶段，面板专用）
 //   POST /api/evolve/skill-opt/start  SkillStageStartInput           → { ok: true; view: SkillOptView; sessionId: string }（新建隐藏的阶段会话并发出阶段命令）
+//   GET  /api/evolve/skill-opt/config                                → SkillOptRunConfigResponse（Skill 优化五阶段运行配置，面板专用）
+//   POST /api/evolve/skill-opt/config SkillOptRunConfigSaveInput     → SkillOptRunConfigResponse（保存或清除运行配置，面板专用）
 //   POST /api/evolve/skill-opt/stage  SkillStageActionInput          → { ok: true; view: SkillOptView }（跳过 / 重置 / 采用改动 / 放弃改动）
 //   POST /api/evolve/stage-result     SkillStageResultInput          → { ok: true; view: SkillOptView } | 400 { error }（cosyee-evolve stage-result；同时接受 agent token）
 //   POST /api/evolve/trigger-eval     SkillTriggerEvalInput          → SkillTriggerEvalResult（cosyee-evolve trigger-eval；同时接受 agent token）
@@ -35,6 +37,8 @@
 //   POST /api/evolve/network/fix     { peer?: string }              → NetworkFixPrompt（「交给模型修复」新建会话的预填内容）
 //   POST /api/evolve/network/settings { proxyExits: string[] }      → NetworkStatus（登记已知的代理出口 IP）
 // 推送：ServerMsg { t: 'evolve'; summary: EvolveSummary }
+
+import type { Effort } from './protocol.ts';
 
 /** 可被优化的内置对象 */
 export type EvolveTarget =
@@ -902,6 +906,8 @@ export interface SkillCase {
   /** 来源：历史上报 / 按官方补 / 用户补 */
   source: 'report' | 'official' | 'user';
   issueId?: string;
+  /** 用例划分：dev=开发集（效果评估用，缺省）；holdout=留出集（仅改进正文验收用） */
+  split?: 'dev' | 'holdout';
 }
 export interface SkillEffectRun {
   caseId: number;
@@ -929,25 +935,55 @@ export interface SkillImproveFile {
   before: string;
   after: string;
 }
+/** 留出集验收结论（存在 holdout 用例时由 improve 阶段写回） */
+export interface SkillHoldoutResult {
+  pass: number;
+  total: number;
+  baselinePass?: number;
+  passed: boolean;
+  note?: string;
+  runs?: SkillEffectRun[];
+}
 export interface SkillImproveResult {
   iteration: number;
   files: SkillImproveFile[];
   note?: string;
-  /** pending=等人决定；applied=已采用（写入用户层 / 自装原件）；discarded=已放弃 */
-  decision: 'pending' | 'applied' | 'discarded';
+  /** 模型判定是否保留改动 */
+  keep?: boolean;
+  /** 判定理由（尤其是 keep=false 或留出集未通过时） */
+  reason?: string;
+  /** 留出集验收结果 */
+  holdout?: SkillHoldoutResult;
+  /** 自动写入后对应的 EvolveChange id，用于面板撤销 */
+  changeId?: string;
+  /** pending=等人决定（仅 evolve 自身）；applied=已自动采用/已采用；discarded=不保留/已放弃；reverted=已撤销 */
+  decision: 'pending' | 'applied' | 'discarded' | 'reverted';
 }
+/** 触发评估整体通过门槛（测试集准确率 >= 80%） */
+export const TRIGGER_PASS_BAR = 0.8;
+
 export interface SkillTriggerResult {
   queries: number;
   train: number;
   test: number;
   runsPerQuery: number;
   threshold: number;
+  /** 整体通过门槛（缺省 0.8） */
+  passBar?: number;
+  /** 是否达到整体门槛 */
+  passed?: boolean;
   /** 当前 description 与最佳候选在测试集上的准确率（0–1） */
   baseScore?: number;
   bestScore?: number;
   descBefore?: string;
   descAfter?: string;
-  decision?: 'pending' | 'applied' | 'discarded';
+  /** 模型判定是否保留新 description */
+  keep?: boolean;
+  /** 判定理由（尤其是 keep=false 时） */
+  reason?: string;
+  /** 自动写入后对应的 EvolveChange id，用于面板撤销 */
+  changeId?: string;
+  decision?: 'pending' | 'applied' | 'discarded' | 'reverted';
 }
 
 /** 一个阶段的存盘记录 */
@@ -1003,7 +1039,7 @@ export interface SkillStageStartInput {
 export interface SkillStageActionInput {
   target: string;
   stage: SkillStageKey;
-  action: 'skip' | 'reset' | 'apply' | 'discard';
+  action: 'skip' | 'reset' | 'apply' | 'discard' | 'revert';
 }
 /** cosyee-evolve stage-result 的写回体；status 只能是 pass / issue（进行中由 start 置，跳过由面板置） */
 export interface SkillStageResultInput {
@@ -1016,8 +1052,15 @@ export interface SkillStageResultInput {
   checks?: SkillCheck[];
   cases?: SkillCase[];
   effect?: SkillEffectResult;
-  /** improve：只给 path + after，before 由服务端读当前文件填 */
-  improve?: { iteration: number; files: { path: string; after: string }[]; note?: string };
+  /** improve：只给 path + after，before 由服务端读当前文件填；keep 决定是否自动写入 */
+  improve?: {
+    iteration: number;
+    files: { path: string; after: string }[];
+    note?: string;
+    keep: boolean;
+    reason?: string;
+    holdout?: SkillHoldoutResult;
+  };
   trigger?: SkillTriggerResult;
   /** 记入优化记录的一行 */
   history?: { text: string; delta?: string };
@@ -1039,6 +1082,12 @@ export interface SkillTriggerEvalResult {
   results: { query: string; shouldTrigger: boolean; triggers: number; runs: number; rate: number; pass: boolean }[];
   passed: number;
   total: number;
+  /** 整体准确率（passed / total） */
+  accuracy: number;
+  /** 整体通过门槛（0.8） */
+  passBar: number;
+  /** 是否达到整体门槛（accuracy >= passBar） */
+  meetsBar: boolean;
 }
 /** 官方 skill-creator 收录状态 */
 export interface SkillUpstreamInfo {
@@ -1053,4 +1102,23 @@ export interface SkillUpstreamInfo {
   /** 远端更新的提交号（校验没过时保留旧版） */
   latest?: string;
   error?: string;
+}
+
+/** Skill 优化五阶段统一运行配置（阶段会话、效果评估委派子代理、触发评估共用） */
+export interface SkillOptRunConfig {
+  account: string;
+  model: string;
+  effort?: Effort;
+}
+/** GET /api/evolve/skill-opt/config 与 POST /api/evolve/skill-opt/config 响应 */
+export interface SkillOptRunConfigResponse {
+  config: SkillOptRunConfig | null;
+  /** 未配置（config=null）时为 true；已配置时校验账号与模型是否可用 */
+  valid: boolean;
+  /** valid=false 时的中文原因 */
+  reason?: string;
+}
+/** POST /api/evolve/skill-opt/config 请求体（config=null 清除配置，回到默认行为） */
+export interface SkillOptRunConfigSaveInput {
+  config: SkillOptRunConfig | null;
 }

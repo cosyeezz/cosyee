@@ -219,6 +219,30 @@ export class ToolProfiles {
     return { id, profile: this.state.toolProfiles[id] };
   }
 
+  /**
+   * 仅给指定会话创建（或复用）并绑定一份快照，不改动全局 currentProfile / legacyProfile。
+   */
+  createForSession(sessionId: string, patch: ToolProfilePatch): { id: string; profile: ToolProfile } {
+    if (!sessionId) throw new Error('sessionId is required');
+    const cur = this.current();
+    const next = applyToolPatch(cur.profile, patch);
+    let id: string | null = null;
+    for (const [pid, prof] of Object.entries(this.state.toolProfiles)) {
+      if (sameProfile(next, prof)) {
+        id = pid;
+        break;
+      }
+    }
+    if (!id) {
+      id = this.nextId();
+      this.state.toolProfiles[id] = next;
+    }
+    this.bindInPlace(sessionId, id);
+    this.gcInPlace();
+    this.save();
+    return { id, profile: this.state.toolProfiles[id] };
+  }
+
   /** 回收不再被 currentProfile、legacyProfile 或任何 sessionProfiles 引用的快照 */
   gc(): void {
     if (this.gcInPlace()) this.save();

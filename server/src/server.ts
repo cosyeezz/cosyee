@@ -767,7 +767,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     finish: (id: string) => accounts?.syncSubagentBack(id),
     cwd: translateCwd,
   };
-  oneShotModel = createClaudeOneShot(claudeOneShotDeps);
+  oneShotModel = createClaudeOneShot(claudeOneShotDeps, 'haiku', () => store.getSkillOptRun());
   const acpTranslate = new AcpTranslatePools({
     bin: (b) => translateFlavor(b).resolveBin?.() ?? null,
     candidates: translateCandidates,

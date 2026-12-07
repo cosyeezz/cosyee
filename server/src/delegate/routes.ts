@@ -69,6 +69,8 @@ export interface AccountCandidatesOptions {
   pool?: string | null;
   /** 路线模型（未指定 pool 时用于推算额度池） */
   model?: string | null;
+  /** 指定优先账号 id（由服务端内部路线 pinAccount 传入）：可用时排到候选首位 */
+  pinAccount?: string | null;
   /** 可选注入依赖；不传时使用 setDefaultRouteDeps 注册的进程默认依赖 */
   deps?: RouteDeps;
 }
@@ -121,7 +123,13 @@ export function accountCandidates(group: DelegateAccountGroup, opts?: AccountCan
     if (checkQuota(ref, deps)) exhaustedList.push(id);
     else okList.push(id);
   }
-  return [...okList, ...exhaustedList];
+  const result = [...okList, ...exhaustedList];
+  const pin = opts?.pinAccount;
+  if (pin) {
+    const idx = result.indexOf(pin);
+    if (idx > 0) return [pin, ...result.slice(0, idx), ...result.slice(idx + 1)];
+  }
+  return result;
 }
 
 /**
@@ -219,14 +227,14 @@ export function resolveRoute(cfg: SubagentConfig, agentName: string, deps: Route
   if (ownRoute) {
     const a = ownRouteAvailability(ownRoute, deps);
     const backend = deps.backendFor(ownRoute.backend);
-    const accountId = a.ok && backend ? accountCandidates(ownRoute.group, { model: ownRoute.model, deps })[0] : undefined;
+    const accountId = a.ok && backend ? accountCandidates(ownRoute.group, { model: ownRoute.model, pinAccount: ownRoute.pinAccount, deps })[0] : undefined;
     if (a.ok && backend && accountId) return { backend, route: ownRoute, accountId, own: true };
     fallbackReason = a.reason ?? '路线不可用';
   }
   const def = cfg.delegate.default;
   const a = routeAvailability(def, deps);
   const backend = def ? deps.backendFor(def.backend) : null;
-  const accountId = def && a.ok && backend ? accountCandidates(def.group, { model: def.model, deps })[0] : undefined;
+  const accountId = def && a.ok && backend ? accountCandidates(def.group, { model: def.model, pinAccount: def.pinAccount, deps })[0] : undefined;
   if (!def || !a.ok || !backend || !accountId) return null;
   return {
     backend,
@@ -258,7 +266,7 @@ export function fallbackRoute(cfg: SubagentConfig, agentName: string, deps: Rout
   if (ranOwn) {
     const def = cfg.delegate.default;
     const backend = def ? deps.backendFor(def.backend) : null;
-    const accountId = def && backend && routeAvailability(def, deps).ok ? accountCandidates(def.group, { model: def.model, deps })[0] : undefined;
+    const accountId = def && backend && routeAvailability(def, deps).ok ? accountCandidates(def.group, { model: def.model, pinAccount: def.pinAccount, deps })[0] : undefined;
     if (!def || !backend || !accountId) return null;
     return { backend, route: def, accountId, own: false, accountDefault: false };
   }

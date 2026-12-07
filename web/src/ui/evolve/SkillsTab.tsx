@@ -3,15 +3,20 @@
 // 右列：头部（名称/模式/token/纳入成长/问题/文件位置）→ 五阶段条 → 阶段结果 | 内嵌阶段对话 → 优化记录 → 上报点 → 详情抽屉。
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  EFFORTS,
   SKILL_PATTERN_LABEL,
   SKILL_STAGE_LABEL,
   SKILL_STAGES,
+  menuModelLabel,
+  type AccountEntry,
   type ContextSkill,
   type EvolveGrowthOverview,
   type EvolvePointStat,
   type EvolveSkillRow,
   type SkillCheck,
   type SkillMode,
+  type SkillOptRunConfig,
+  type SkillOptRunConfigResponse,
   type SkillOptView,
   type SkillStageActionInput,
   type SkillStageKey,
@@ -22,7 +27,9 @@ import { api } from '../../core/api';
 import { Chevron } from '../context/Fold';
 import { Icon } from '../icons/Icon';
 import { Button, SegmentedControl, Switch } from '../kit';
+import { entryTitle } from '../sidebar/accountParts';
 import { PointStatRow } from './PointStat';
+import { RunConfigDialog } from './skillopt/RunConfigDialog';
 import { SkillList } from './skillopt/SkillList';
 import { StageRail } from './skillopt/StageRail';
 import { StageResult } from './skillopt/StageResult';
@@ -104,6 +111,9 @@ export function SkillsTab({
   const [overview, setOverview] = useState<EvolveGrowthOverview | null>(null);
   const [upstream, setUpstream] = useState<SkillUpstreamInfo | null>(null);
   const [upstreamBusy, setUpstreamBusy] = useState(false);
+  const [runCfg, setRunCfg] = useState<SkillOptRunConfigResponse | null>(null);
+  const [runCfgOpen, setRunCfgOpen] = useState(false);
+  const [accountEntries, setAccountEntries] = useState<AccountEntry[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [selId, setSelId] = useState<string | null>(null);
   const [growthBusy, setGrowthBusy] = useState(false);
@@ -141,6 +151,37 @@ export function SkillsTab({
       () => {},
     );
   }, [kick]);
+
+  const loadRunCfg = useCallback(() => {
+    api.evolveSkillOptConfig().then(
+      (r) => { if (alive.current && r && 'config' in r) setRunCfg(r); },
+      () => {},
+    );
+    api.accounts().then(
+      (r) => { if (alive.current && r && Array.isArray(r.list)) setAccountEntries(r.list); },
+      () => {},
+    );
+  }, []);
+
+  useEffect(() => { loadRunCfg(); }, [loadRunCfg, kick, rev]);
+
+  const handleSaveRunCfg = useCallback(async (next: SkillOptRunConfig | null) => {
+    const saved = await api.saveEvolveSkillOptConfig(next);
+    if (!alive.current) return;
+    setRunCfg(saved);
+    onNotice(saved.config ? '已保存 Skill 优化运行配置' : '已清除运行配置，跟随默认');
+  }, [onNotice]);
+
+  const runConfigLabel = useMemo(() => {
+    const cfg = runCfg?.config;
+    if (!cfg) return '运行：跟随默认';
+    const acct = accountEntries.find((a) => a.id === cfg.account);
+    const acctName = acct ? entryTitle(acct) : cfg.account === 'default' ? '默认账号' : cfg.account;
+    const map = acct?.api?.models ?? acct?.kiro?.models;
+    const mLabel = menuModelLabel(cfg.model, null, map);
+    const eLabel = cfg.effort ? (EFFORTS.find((e) => e.id === cfg.effort)?.label ?? cfg.effort) : null;
+    return eLabel ? `${acctName} · ${mLabel} · ${eLabel}` : `${acctName} · ${mLabel}`;
+  }, [runCfg, accountEntries]);
 
   const checkUpstream = useCallback(async () => {
     setUpstreamBusy(true);
@@ -313,7 +354,7 @@ export function SkillsTab({
     }
   }, [optTarget, loadSkills, onNotice]);
 
-  // 阶段操作：跳过 / 重置 / 采用改动 / 放弃改动
+  // 阶段操作：跳过 / 重置 / 采用改动 / 放弃改动 / 撤销
   const handleStageAction = useCallback(async (stageKey: SkillStageKey, action: SkillStageActionInput['action']) => {
     if (!optTarget) return;
     setStageBusy(true);
@@ -322,9 +363,10 @@ export function SkillsTab({
       if (!alive.current) return;
       if (res?.view) setOptView(res.view);
       loadSkills();
-      if (action === 'apply' && stageKey === 'improve') {
-        onNotice('已采用，回到效果评估复测');
-        setStage(2);
+      if (action === 'revert') {
+        onNotice('已撤销');
+      } else if (action === 'apply' && stageKey === 'improve') {
+        onNotice('已采用正文改动');
       } else if (action === 'apply' && stageKey === 'trigger') {
         onNotice('已采用新的 description');
       } else if (action === 'discard') {
@@ -433,6 +475,9 @@ export function SkillsTab({
         upstream={upstream}
         upstreamBusy={upstreamBusy}
         onCheckUpstream={() => void checkUpstream()}
+        runConfig={runCfg}
+        runConfigLabel={runConfigLabel}
+        onOpenRunConfig={() => setRunCfgOpen(true)}
       />
 
       <div className="so-main" aria-live="polite">
@@ -681,6 +726,15 @@ export function SkillsTab({
           </>
         )}
       </aside>
+
+      {runCfgOpen && (
+        <RunConfigDialog
+          current={runCfg?.config ?? null}
+          invalidReason={runCfg && !runCfg.valid ? runCfg.reason : null}
+          onSave={handleSaveRunCfg}
+          onClose={() => setRunCfgOpen(false)}
+        />
+      )}
     </div>
   );
 }

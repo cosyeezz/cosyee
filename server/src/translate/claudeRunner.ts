@@ -3,7 +3,7 @@
 import { spawn as nodeSpawn } from 'node:child_process';
 import fs from 'node:fs';
 import { randomUUID } from 'node:crypto';
-import type { LedgerAccountKind, TranslateRoute } from '@cosyee/shared';
+import type { Effort, LedgerAccountKind, TranslateRoute } from '@cosyee/shared';
 import { readApiConfig } from '../accounts/api-config.js';
 import { apiFlagEnv, claudeEnv, credStorageDirFor, killTree, removePrivateSettings, spawnSpec, writePrivateSettings } from '../claude/bin.js';
 import { formatSpawnCmd, recordChild } from '../childRegistry.js';
@@ -30,7 +30,7 @@ export interface ClaudeTranslateDeps {
 }
 
 /** 构造翻译 / 一次性文本调用用 claude 的命令行参数（不含可执行文件） */
-export function buildClaudeTranslateArgs(o: { model: string | null; settingsFile: string | null; claudePath: string; systemPrompt?: string }): string[] {
+export function buildClaudeTranslateArgs(o: { model: string | null; effort?: Effort | null; settingsFile: string | null; claudePath: string; systemPrompt?: string }): string[] {
   const sys = o.systemPrompt ?? translateSystemPromptHot();
   const args = [
     '-p',
@@ -47,6 +47,7 @@ export function buildClaudeTranslateArgs(o: { model: string | null; settingsFile
     '--system-prompt', isWin && /\.(cmd|bat)$/i.test(o.claudePath) ? sys.replace(/[\r\n]+/g, ' ') : sys,
   ];
   if (o.model) args.push('--model', o.model);
+  if (o.effort) args.push('--effort', o.effort);
   if (o.settingsFile) args.push('--settings', o.settingsFile);
   return args;
 }
@@ -56,6 +57,8 @@ export interface ClaudeRunnerExtraOptions extends TranslateCreateOptions {
   systemPrompt?: string;
   /** true 时直接发送 r.text 作为用户消息，不加翻译模板头 */
   rawMessage?: boolean;
+  /** 思考强度：指定时传入 --effort 且不再强制关闭思考；缺省时沿用关思考设置 */
+  effort?: Effort | null;
 }
 
 export function createClaudeRunner(deps: ClaudeTranslateDeps, route: TranslateRoute, opts?: ClaudeRunnerExtraOptions): TranslateRunner {
@@ -68,8 +71,9 @@ export function createClaudeRunner(deps: ClaudeTranslateDeps, route: TranslateRo
   const apiCfg = readApiConfig(account.mainDir);
   const accountKind: LedgerAccountKind = apiCfg?.kiro ? 'kiro' : apiCfg ? 'api' : 'subscription';
   let model = route.model;
+  const effort = opts?.effort ?? null;
   if (apiCfg?.kiro) {
-    const check = kiroModelCheck(apiCfg.models, { model: route.model, effort: null });
+    const check = kiroModelCheck(apiCfg.models, { model: route.model, effort });
     if (check.error) throw new Error(`Kiro 账号没有 ${check.error} 模型`);
     if (check.model) model = check.model;
   }
@@ -78,16 +82,22 @@ export function createClaudeRunner(deps: ClaudeTranslateDeps, route: TranslateRo
   const apiEnv = apiFlagEnv(account.mainDir);
   let settingsFile: string | null = null;
   try {
-    // 关思考与不读 CLAUDE.md / AGENTS.md：走 --settings 的 env（用户 settings.json 的 env 会盖过进程环境变量）
+    // 未指定 effort 时关思考；不读 CLAUDE.md / AGENTS.md 走 --settings 的 env（用户 settings.json 的 env 会盖过进程环境变量）
+    const settingsEnv: Record<string, string> = {
+      CLAUDE_CODE_DISABLE_CLAUDE_MDS: '1',
+      CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1',
+      ...apiEnv,
+    };
+    if (!effort) settingsEnv.MAX_THINKING_TOKENS = '0';
     settingsFile = writePrivateSettings(`translate-${randomUUID()}`, {
-      env: { MAX_THINKING_TOKENS: '0', CLAUDE_CODE_DISABLE_CLAUDE_MDS: '1', CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1', ...apiEnv },
-      alwaysThinkingEnabled: false,
+      env: settingsEnv,
+      ...(effort ? {} : { alwaysThinkingEnabled: false }),
     });
   } catch (e) {
     removePrivateSettings(settingsFile);
     throw e;
   }
-  const spec = spawnSpec(claudePath, buildClaudeTranslateArgs({ model, settingsFile, claudePath, systemPrompt: opts?.systemPrompt }));
+  const spec = spawnSpec(claudePath, buildClaudeTranslateArgs({ model, effort, settingsFile, claudePath, systemPrompt: opts?.systemPrompt }));
   const cwd = deps.cwd();
   fs.mkdirSync(cwd, { recursive: true });
   const spawnFn = deps.spawn ?? nodeSpawn;
