@@ -3320,6 +3320,8 @@ export class DelegateJobs {
           this.endGen(job, gen, { state: 'error', response: '', error, conv });
           return;
         } finally {
+          releaseBrowserCaller(job.conversationId); // 关掉这个委派开的浏览器标签页和会话
+          this.releaseProcessBrowserCaller(gen); // ACP / Codex：本任务独占所在进程时，连进程级 caller 一起关
           // 只收拾自己这次的：被停止后迟迟才返回的旧一代不能清掉新一代正在用的控制器 / 工具记录
           if (job.cur === ctl) {
             job.cur = null;
@@ -3345,8 +3347,6 @@ export class DelegateJobs {
         break;
       }
     }
-          releaseBrowserCaller(job.conversationId); // 关掉这个委派开的浏览器标签页和会话
-          this.releaseProcessBrowserCaller(gen); // ACP / Codex：本任务独占所在进程时，连进程级 caller 一起关
     if (this.closing) {
       this.stopJob(job, 'abort', true);
       return;
