@@ -2,27 +2,49 @@ import { useEffect, useRef, type RefObject } from 'react';
 
 type Refs = RefObject<HTMLElement | null> | RefObject<HTMLElement | null>[];
 
+type Layer = { inside: (t: Node) => boolean; modal: boolean };
+
 /** 正开着的弹层，后开的在上面（例如：账号菜单 → 移除确认气泡） */
-const layers: { inside: (t: Node) => boolean }[] = [];
+const layers: Layer[] = [];
+
+/**
+ * 按下鼠标那一刻的层栈。Radix 菜单在 pointerdown 时就关掉并出栈，等 mousedown 到来时它已经不在 layers 里了；
+ * 同一次按下的 mousedown 按这份快照判断，下层才知道这次点击是冲着上面那个菜单去的。
+ */
+let downSnap: { target: EventTarget | null; stack: Layer[] } | null = null;
+if (typeof window !== 'undefined') {
+  window.addEventListener('pointerdown', (e) => {
+    const snap = { target: e.target, stack: layers.slice() };
+    downSnap = snap;
+    setTimeout(() => { if (downSnap === snap) downSnap = null; }, 0);
+  }, true);
+}
 
 /**
  * 弹层打开时：点击 ref 之外的区域或按 Esc 触发 onDismiss。
  * 弹层可以叠放：Esc 只关最上面那层；点在上层弹层里（可能 portal 到了别处）不算点在下层的外面。
+ * modal：这一层是 modal 的 Radix 菜单这类会把 body 设成 pointer-events:none 的弹层——它开着时点哪里目标都是 <html>，
+ * 下层分不清点在不在自己里面，所以 modal 层压着时下层一概不响应点击，只由它自己关掉。
  */
-export function useDismiss(open: boolean, ref: Refs, onDismiss: () => void): void {
+export function useDismiss(open: boolean, ref: Refs, onDismiss: () => void, opts?: { modal?: boolean }): void {
   // 放在 ref 里：调用方每次渲染传新函数也不会重新入栈、打乱层序
   const latest = useRef({ ref, onDismiss });
   useEffect(() => {
     latest.current = { ref, onDismiss };
   });
+  const modal = !!opts?.modal;
   useEffect(() => {
     if (!open) return;
     const refs = () => (Array.isArray(latest.current.ref) ? latest.current.ref : [latest.current.ref]);
-    const layer = { inside: (t: Node) => refs().some((r) => r.current?.contains(t)) };
+    const layer: Layer = { inside: (t: Node) => refs().some((r) => r.current?.contains(t)), modal };
     layers.push(layer);
     const onDown = (e: MouseEvent) => {
-      const t = e.target as Node;
-      if (layers.slice(layers.indexOf(layer)).some((l) => l.inside(t))) return;
+      const stack = downSnap && downSnap.target === e.target ? downSnap.stack : layers;
+      const i = stack.indexOf(layer);
+      if (i < 0) return; // 就是这次按下打开的
+      const upper = stack.slice(i);
+      if (upper.slice(1).some((l) => l.modal)) return;
+      if (upper.some((l) => l.inside(e.target as Node))) return;
       latest.current.onDismiss();
     };
     const onKey = (e: KeyboardEvent) => {
@@ -37,7 +59,7 @@ export function useDismiss(open: boolean, ref: Refs, onDismiss: () => void): voi
       document.removeEventListener('mousedown', onDown);
       document.removeEventListener('keydown', onKey);
     };
-  }, [open]);
+  }, [open, modal]);
 }
 
 const handled = new WeakSet<Event>();

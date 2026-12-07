@@ -152,7 +152,6 @@
 .cz-am-detail__meta .is-warn { color: var(--warn); }
 .cz-am-detail__meta .is-danger { color: var(--danger); }
 .cz-am-probe { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; min-height: var(--ctl-sm); }
-.cz-am-probe__btn { flex: none; }
 .cz-am-probe > .cz-am-detail__meta { flex: 1 1 160px; min-width: 0; }
 .cz-am-probe-loading { display: inline-flex; align-items: center; gap: 6px; }
 .cz-am-probe-loading .cz-am-skel { width: 22px; height: 8px; background: linear-gradient(90deg, var(--qb-track) 0 30%, var(--qb-spot) 50%, var(--qb-track) 70%) 0 0 / 300% 100%; animation: cz-qb-shine 1.4s linear infinite; }

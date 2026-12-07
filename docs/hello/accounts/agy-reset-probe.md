@@ -32,7 +32,7 @@ paths:
   - 适用范围：**Antigravity**（Gemini 组 5h 优先，无 5h 用 weekly；检测中 5h 出现即切换）、**Claude 订阅**（`claudeUsageToSnapshot`：`session` 5h，`resetsAt === null` 视为未固定）、**Codex 订阅**（`codexQuotaToSnapshot`：`primary` 5h，无 `primary` 用 `secondary` weekly，优先用 API 的 `windowMins`）。API Key / Kiro / CodeBuddy / DeepSeek / Pi 不支持探测（调用返回 400）。
   - 固定判定：两次读取间隔 ≥ 50s 且 `resetsAt` 差 ≤ 30s；首次单读 `resetsAt ≤ readAt + 窗口长度 − 2min`。自动探测开关默认关，持久化在 `<accountDir>/cosyee-reset-probe.json`（Claude 默认账号在 `baseClaudeHome()`），`init()` 启动恢复；外层周窗口 ≥ 100% 时跳过发送等到重置。手动探测 `runNow` 不依赖开关，进行中切开关不打断本轮。
 - **路由**：`POST /api/accounts/{test,reset-probe,reset-probe/run}`、`POST /api/agy-accounts/{test,reset-probe,reset-probe/run}`、`POST /api/codex-accounts/{test,reset-probe,reset-probe/run}`、`POST /api/codebuddy-accounts/test`、`POST /api/dsh-accounts/test`、`POST /api/pi-accounts/test`。
-- **前端**：`AccountManager.tsx` 抽出共用 `renderProbeBar`；全部已登录账号行 `⋯` 菜单提供「测试连通性」并在行内展示「测试中…」「连通 · Xs · model」或失败原因；仅 Claude 订阅、Antigravity、Codex 订阅行常显「手动探测」按钮与 `⋯` 勾选式「自动探测」（默认关）及探测进度 / 固定结果 / 告警文案。
+- **前端**：`AccountManager.tsx` 抽出共用 `renderProbeBar`；全部已登录账号行 `⋯` 菜单提供「测试连通性」并在行内展示「测试中…」「连通 · Xs · model」或失败原因；Claude 订阅、Antigravity、Codex 订阅行没有单独的「手动探测」入口：它们的「测试连通性」直接调 `reset-probe/run`（发一次请求后每分钟检测窗口是否固定，行内先显示连通结果再显示「检测 X 窗口 n/3…」），另有 `⋯` 勾选式「自动探测」（默认关）及固定结果 / 告警文案；其余账号的「测试连通性」只调 `/test`。行 `⋯` 菜单是 modal 的 Radix 菜单，以 `useDismiss(..., { modal: true })` 登记，开着时点击（目标都是 `<html>`）不会连带关掉管理面板。
 
 ## 踩坑
 

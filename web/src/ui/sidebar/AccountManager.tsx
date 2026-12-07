@@ -434,8 +434,6 @@ export function AccountManager(p: AccountManagerProps) {
     lastTest?: AccountLastTest;
     isTesting: boolean;
     localRes?: AccountTestResult;
-    onRunProbe?: () => void;
-    runProbeTitle?: string;
   }): ReactNode => {
     if (!opts.show) return null;
     const rp = opts.rp;
@@ -444,33 +442,25 @@ export function AccountManager(p: AccountManagerProps) {
     const lastTest = rp?.lastTest ?? opts.lastTest ?? (opts.localRes ? { ok: opts.localRes.ok, ms: opts.localRes.ms, model: opts.localRes.model, error: opts.localRes.error } : undefined);
     const lastRun = rp?.lastRun;
     const lrWinLabel = lastRun?.window === 'weekly' ? '周窗口' : '5h 窗口';
-    if (!opts.onRunProbe && !opts.isTesting && !isProbing && !lastTest && !lastRun && !rp?.enabled) return null;
+    if (!opts.isTesting && !isProbing && !lastTest && !lastRun && !rp?.enabled) return null;
     return (
       <div className="cz-am-probe">
-        {opts.onRunProbe && (
-          <Button
-            size="sm"
-            className="cz-am-probe__btn"
-            disabled={isProbing}
-            title={opts.runProbeTitle ?? '立即发送一次轻量请求并每分钟检测额度窗口是否固定'}
-            onClick={(e) => {
-              e.stopPropagation();
-              opts.onRunProbe?.();
-            }}
-          >
-            <Icon name="play" size={12} />
-            {isProbing ? '探测中…' : '手动探测'}
-          </Button>
-        )}
         <div className="cz-am-detail__meta">
           {rp?.state === 'sending' ? (
             <span className="cz-am-probe-loading" role="status">
-              <span className="cz-am-skel" aria-hidden="true" />已发送请求…
+              <span className="cz-am-skel" aria-hidden="true" />测试中…
             </span>
           ) : rp?.state === 'checking' ? (
-            <span className="cz-am-probe-loading" role="status">
-              <span className="cz-am-skel" aria-hidden="true" />检测 {rpWinLabel} {rp.checks ?? 0}/3…
-            </span>
+            <>
+              {rp.lastTest?.ok && (
+                <span className="cz-am-probe-ok">
+                  连通 · {(rp.lastTest.ms / 1000).toFixed(1)}s{rp.lastTest.model ? ` · ${rp.lastTest.model}` : ''}
+                </span>
+              )}
+              <span className="cz-am-probe-loading" role="status">
+                <span className="cz-am-skel" aria-hidden="true" />检测 {rpWinLabel} {rp.checks ?? 0}/3…
+              </span>
+            </>
           ) : (
             <>
               {opts.isTesting ? (
@@ -572,9 +562,10 @@ export function AccountManager(p: AccountManagerProps) {
       lastTest: a.lastTest,
       isTesting,
       localRes,
-      onRunProbe: supportsProbe && p.onRunResetProbe ? () => p.onRunResetProbe?.('claude', a.id) : undefined,
-      runProbeTitle: '立即发送一次轻量请求并每分钟检测 5h 额度窗口是否固定',
     });
+    // 订阅账号的测试连通性走探测：发一次请求后再每分钟检测 5h 窗口是否固定
+    const runProbe = supportsProbe && p.onRunResetProbe ? () => p.onRunResetProbe?.('claude', a.id) : undefined;
+    const onTest = runProbe ?? (p.onTestAccount ? () => p.onTestAccount?.('claude', a.id) : undefined);
     const key = `c:${a.id}`;
     const tagKey = `t:${a.id}`;
     const tag = a.apiTag ?? null;
@@ -585,21 +576,13 @@ export function AccountManager(p: AccountManagerProps) {
     const acts: (RowAct | null | 'sep')[] = [
       usable && !a.disabled && !a.delegateDefault ? delegateAct(kind, a.id, '设为委派默认') : null,
       kind === 'kiro' && usable && a.kiro?.kirocli === true && !a.disabled && !a.kiro?.kirocliDelegateDefault ? delegateAct('kirocli', a.id, '设为 Kiro CLI 默认') : null,
-      usable && p.onTestAccount ? {
+      usable && onTest ? {
         key: 'test',
         icon: 'pulse',
-        label: isTesting ? '测试中…' : '测试连通性',
+        label: isTesting || isProbing ? '测试中…' : '测试连通性',
         disabled: isTesting || isProbing,
-        title: '发送一次轻量请求测试连通性',
-        onSelect: () => p.onTestAccount?.('claude', a.id),
-      } : null,
-      supportsProbe && p.onRunResetProbe ? {
-        key: 'reset-probe-run',
-        icon: 'play',
-        label: isProbing ? '探测中…' : '手动探测',
-        disabled: isProbing,
-        title: '立即发送一次轻量请求并每分钟检测 5h 额度窗口是否固定',
-        onSelect: () => p.onRunResetProbe?.('claude', a.id),
+        title: runProbe ? '发送一次轻量请求测试连通性，并每分钟检测 5h 额度窗口是否固定' : '发送一次轻量请求测试连通性',
+        onSelect: onTest,
       } : null,
       supportsProbe && p.onToggleResetProbe ? {
         key: 'reset-probe',
@@ -683,7 +666,8 @@ export function AccountManager(p: AccountManagerProps) {
     const localRes = p.agyTestResults?.[a.id] ?? p.accountTestResults?.[`agy:${a.id}`];
     const onRunProbe = p.onRunAgyResetProbe ? () => p.onRunAgyResetProbe?.(a) : p.onRunResetProbe ? () => p.onRunResetProbe?.('agy', a.id) : undefined;
     const onToggleProbe = p.onToggleAgyResetProbe ? (next: boolean) => p.onToggleAgyResetProbe?.(a, next) : p.onToggleResetProbe ? (next: boolean) => p.onToggleResetProbe?.('agy', a.id, next) : undefined;
-    const onTest = p.onTestAgy ? () => p.onTestAgy?.(a) : p.onTestAccount ? () => p.onTestAccount?.('agy', a.id) : undefined;
+    // 测试连通性走探测：发一次请求后再每分钟检测额度窗口是否固定；没有探测回调时退回单纯测试
+    const onTest = onRunProbe ?? (p.onTestAgy ? () => p.onTestAgy?.(a) : p.onTestAccount ? () => p.onTestAccount?.('agy', a.id) : undefined);
     const badges: RowBadge[] = [];
     if (!off && a.delegateDefault) badges.push({ text: '委派默认', tone: 'delegate' });
     if (!off && rp?.enabled && rp.state === 'warn') {
@@ -694,8 +678,6 @@ export function AccountManager(p: AccountManagerProps) {
       rp,
       isTesting,
       localRes,
-      onRunProbe,
-      runProbeTitle: '立即发送一次轻量 Gemini 请求并每分钟检测额度窗口是否固定',
     });
     const acts: (RowAct | null | 'sep')[] = [
       !off && !a.active && !a.disabled ? {
@@ -705,18 +687,10 @@ export function AccountManager(p: AccountManagerProps) {
       !off && onTest ? {
         key: 'test',
         icon: 'pulse',
-        label: isTesting ? '测试中…' : '测试连通性',
+        label: isTesting || isProbing ? '测试中…' : '测试连通性',
         disabled: isTesting || isProbing,
-        title: '发送一次轻量 Gemini 请求测试连通性并刷新额度',
+        title: onRunProbe ? '发送一次轻量 Gemini 请求测试连通性，刷新额度并每分钟检测额度窗口是否固定' : '发送一次轻量 Gemini 请求测试连通性并刷新额度',
         onSelect: onTest,
-      } : null,
-      !off && onRunProbe ? {
-        key: 'reset-probe-run',
-        icon: 'play',
-        label: isProbing ? '探测中…' : '手动探测',
-        disabled: isProbing,
-        title: '立即发送一次轻量 Gemini 请求并每分钟检测额度窗口是否固定',
-        onSelect: onRunProbe,
       } : null,
       !off && onToggleProbe ? {
         key: 'reset-probe',
@@ -779,29 +753,22 @@ export function AccountManager(p: AccountManagerProps) {
       lastTest: a.lastTest,
       isTesting,
       localRes,
-      onRunProbe: supportsProbe && p.onRunResetProbe ? () => p.onRunResetProbe?.('codex', a.id) : undefined,
-      runProbeTitle: '立即发送一次轻量请求并每分钟检测额度窗口是否固定',
     });
+    // 订阅账号的测试连通性走探测；API Key 账号只测连通
+    const runProbe = supportsProbe && p.onRunResetProbe ? () => p.onRunResetProbe?.('codex', a.id) : undefined;
+    const onTest = runProbe ?? (p.onTestAccount ? () => p.onTestAccount?.('codex', a.id) : undefined);
     const acts: (RowAct | null | 'sep')[] = [
       !off && !a.active && !a.disabled && a.loggedIn === true ? {
         key: 'switch', icon: 'swap-h', label: codexSwitching === a.id ? '切换中…' : '切换', disabled: codexSwitching !== null, onSelect: () => p.onSwitchCodex?.(a),
       } : null,
       !off && a.loggedIn === true && !a.disabled && !a.delegateDefault ? delegateAct('codex', a.id, '设为委派默认') : null,
-      usable && p.onTestAccount ? {
+      usable && onTest ? {
         key: 'test',
         icon: 'pulse',
-        label: isTesting ? '测试中…' : '测试连通性',
+        label: isTesting || isProbing ? '测试中…' : '测试连通性',
         disabled: isTesting || isProbing,
-        title: '发送一次轻量请求测试连通性',
-        onSelect: () => p.onTestAccount?.('codex', a.id),
-      } : null,
-      supportsProbe && p.onRunResetProbe ? {
-        key: 'reset-probe-run',
-        icon: 'play',
-        label: isProbing ? '探测中…' : '手动探测',
-        disabled: isProbing,
-        title: '立即发送一次轻量请求并每分钟检测额度窗口是否固定',
-        onSelect: () => p.onRunResetProbe?.('codex', a.id),
+        title: runProbe ? '发送一次轻量请求测试连通性，并每分钟检测额度窗口是否固定' : '发送一次轻量请求测试连通性',
+        onSelect: onTest,
       } : null,
       supportsProbe && p.onToggleResetProbe ? {
         key: 'reset-probe',

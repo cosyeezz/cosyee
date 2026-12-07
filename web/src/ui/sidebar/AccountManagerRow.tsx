@@ -124,11 +124,15 @@ function RemoveConfirm({ model, onCancel }: { model: RowModel; onCancel: () => v
   );
 }
 
-/** 「⋯」菜单：收纳该账号全部操作。菜单挂在 body 上，自己登记成一层 useDismiss，点菜单项 / Esc 不会误关外层面板 */
+/**
+ * 「⋯」菜单：收纳该账号全部操作。菜单挂在 body 上，自己登记成一层 useDismiss，点菜单项 / Esc / 菜单外都只关菜单。
+ * 菜单是 modal 的，开着时 body 为 pointer-events:none，任何点击的目标都是 <html>；登记成 modal 层，
+ * 外层面板才不会把这类点击当成面板外点击而一起关掉。
+ */
 function RowMenu({ title, items }: { title: string; items: RowMenuItem[] }) {
   const [open, setOpen] = useState(false);
   const contentRef = useRef<HTMLDivElement>(null);
-  useDismiss(open, contentRef, () => setOpen(false));
+  useDismiss(open, contentRef, () => setOpen(false), { modal: true });
   // 去掉首尾 / 连续的分隔线
   const list = items.filter((it, i) => it !== 'sep' || (i > 0 && items[i - 1] !== 'sep' && i < items.length - 1));
   return (

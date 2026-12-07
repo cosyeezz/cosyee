@@ -1645,7 +1645,7 @@ describe('管理账号：眼睛按钮（在额度面板显示）', () => {
   });
 });
 
-describe('管理账号：Antigravity 手动探测', () => {
+describe('管理账号：Antigravity 测试连通性（走重置探测）', () => {
   const agyEntry = (over: Partial<AgyAccountEntry> = {}): AgyAccountEntry => ({
     id: 'g1',
     label: 'Pro 号',
@@ -1660,7 +1660,7 @@ describe('管理账号：Antigravity 手动探测', () => {
     ...over,
   });
 
-  it('行内常显「手动探测」按钮与 ⋯ 菜单项；点击立即调 /api/agy-accounts/reset-probe/run 并展示探测中、检测进度与完成结果', async () => {
+  it('没有单独的「手动探测」入口；⋯ →「测试连通性」调 /api/agy-accounts/reset-probe/run，依次展示测试中、连通结果 + 检测进度、窗口固定结果', async () => {
     const resetsAt = new Date(2026, 11, 6, 23, 45).getTime();
     let currentProbe: AgyAccountEntry['resetProbe'] = { enabled: false, state: 'idle', window: '5h' };
     routes = {
@@ -1682,28 +1682,29 @@ describe('管理账号：Antigravity 手动探测', () => {
     await flush();
 
     const row = cardOf('Antigravity', 'Pro 号')!;
-    const probeBtn = row.querySelector<HTMLButtonElement>('.cz-am-probe__btn')!;
-    expect(probeBtn).not.toBeNull();
-    expect(probeBtn.textContent).toContain('手动探测');
-    expect(probeBtn.disabled).toBe(false);
-    expect(await menuLabelsOf(row)).toContain('手动探测');
+    expect(btnIn(row, '手动探测')).toBeUndefined();
+    const labels = await menuLabelsOf(row);
+    expect(labels).toContain('测试连通性');
+    expect(labels).toContain('自动探测');
+    expect(labels).not.toContain('手动探测');
 
-    // 点击手动探测 → 立刻发请求并进入 sending
-    click(probeBtn);
-    await flush();
+    await rowAct(row, '测试连通性');
     expect(calls.find((c) => c.url === '/api/agy-accounts/reset-probe/run' && c.method === 'POST')?.body).toEqual({ id: 'g1' });
-    expect(row.querySelector<HTMLButtonElement>('.cz-am-probe__btn')!.disabled).toBe(true);
-    expect(row.querySelector<HTMLButtonElement>('.cz-am-probe__btn')!.textContent).toContain('探测中…');
-    expect(row.textContent).toContain('已发送请求…');
+    expect(calls.some((c) => c.url === '/api/agy-accounts/test')).toBe(false);
+    expect(row.textContent).toContain('测试中…');
 
-    // 服务端推送 agy.changed（version 递增）→ 重读列表显示 checking 进度
-    currentProbe = { enabled: false, state: 'checking', window: '5h', checks: 1 };
+    // 服务端推送 agy.changed（version 递增）→ 重读列表显示连通结果与 checking 进度
+    currentProbe = { enabled: false, state: 'checking', window: '5h', checks: 1, lastTest: { at: Date.now(), ok: true, ms: 1200, model: 'gemini-flash' } };
     act(() => root!.render(<AccountMenu account={{ name: 'cosyeey', plan: 'Pro' }} version={1} />));
     await flush();
+    expect(row.textContent).toContain('连通 · 1.2s · gemini-flash');
     expect(row.textContent).toContain('检测 5h 窗口 1/3…');
-    expect(row.querySelector<HTMLButtonElement>('.cz-am-probe__btn')!.disabled).toBe(true);
+    await openRowMenu(row);
+    expect(menuItem('测试中…')?.getAttribute('aria-disabled')).toBe('true');
+    press(document, 'Escape');
+    await flush();
 
-    // 检测完成回 idle 并带 lastRun → 显示固定结果且按钮恢复可点
+    // 检测完成回 idle 并带 lastRun → 显示固定结果，菜单项恢复
     currentProbe = {
       enabled: false,
       state: 'idle',
@@ -1713,13 +1714,12 @@ describe('管理账号：Antigravity 手动探测', () => {
     act(() => root!.render(<AccountMenu account={{ name: 'cosyeey', plan: 'Pro' }} version={2} />));
     await flush();
     expect(row.textContent).toContain('5h 窗口已固定 · 重置');
-    expect(row.querySelector<HTMLButtonElement>('.cz-am-probe__btn')!.disabled).toBe(false);
-    expect(row.querySelector<HTMLButtonElement>('.cz-am-probe__btn')!.textContent).toContain('手动探测');
+    expect(await menuLabelsOf(row)).toContain('测试连通性');
   });
 });
 
 describe('管理账号：全类型测试连通性与 Claude/Codex 重置探测', () => {
-  it('Claude 订阅行有手动探测按钮、自动探测开关与测试连通性；DeepSeek 行只有测试连通性（无探测按钮与开关）', async () => {
+  it('Claude 订阅行有测试连通性（走探测）与自动探测开关；DeepSeek 行只有测试连通性（无自动探测）', async () => {
     let claudeProbe: { enabled: boolean; state: 'idle' | 'sending'; window: '5h' } = {
       enabled: false,
       state: 'idle',
@@ -1763,33 +1763,29 @@ describe('管理账号：全类型测试连通性与 Claude/Codex 重置探测',
     click(button('管理账号')!);
     await flush();
 
-    // 1. Claude 订阅行：常显「手动探测」按钮 + ⋯ 菜单含「测试连通性」「手动探测」「自动探测」
+    // 1. Claude 订阅行：没有「手动探测」入口，⋯ 菜单含「测试连通性」「自动探测」
     const claudeRow = cardOf('Claude 订阅', 'Alice')!;
-    const claudeProbeBtn = claudeRow.querySelector<HTMLButtonElement>('.cz-am-probe__btn')!;
-    expect(claudeProbeBtn).not.toBeNull();
-    expect(claudeProbeBtn.textContent).toContain('手动探测');
+    expect(btnIn(claudeRow, '手动探测')).toBeUndefined();
     const claudeMenus = await menuLabelsOf(claudeRow);
     expect(claudeMenus).toContain('测试连通性');
-    expect(claudeMenus).toContain('手动探测');
+    expect(claudeMenus).not.toContain('手动探测');
     expect(claudeMenus).toContain('自动探测');
 
-    // 点击手动探测 → 调 /api/accounts/reset-probe/run 并展示已发送请求
-    click(claudeProbeBtn);
-    await flush();
+    // 测试连通性 → 走探测：调 /api/accounts/reset-probe/run，不再单独调测试接口
+    await rowAct(claudeRow, '测试连通性');
     expect(calls.find((c) => c.url === '/api/accounts/reset-probe/run' && c.method === 'POST')?.body).toEqual({ id: 'default' });
-    expect(claudeRow.textContent).toContain('已发送请求…');
+    expect(calls.some((c) => c.url === '/api/accounts/test')).toBe(false);
+    expect(claudeRow.textContent).toContain('测试中…');
 
-    // 2. API 组行：只有「测试连通性」，无「手动探测」按钮或「自动探测」
+    // 2. API 组行：只有「测试连通性」，无「自动探测」
     const apiRow = cardOf('API', 'MyAPI')!;
-    expect(apiRow.querySelector('.cz-am-probe__btn')).toBeNull();
     const apiMenus = await menuLabelsOf(apiRow);
     expect(apiMenus).toContain('测试连通性');
     expect(apiMenus).not.toContain('手动探测');
     expect(apiMenus).not.toContain('自动探测');
 
-    // 3. DeepSeek 行：只有「测试连通性」，无「手动探测」按钮或「自动探测」；点击后显示连通结果
+    // 3. DeepSeek 行：只有「测试连通性」，无「自动探测」；点击后显示连通结果
     const dshRow = cardOf('DeepSeek', 'DeepSeek 主号')!;
-    expect(dshRow.querySelector('.cz-am-probe__btn')).toBeNull();
     const dshMenus = await menuLabelsOf(dshRow);
     expect(dshMenus).toContain('测试连通性');
     expect(dshMenus).not.toContain('手动探测');
@@ -1800,7 +1796,7 @@ describe('管理账号：全类型测试连通性与 Claude/Codex 重置探测',
     expect(dshRow.textContent).toContain('连通 · 0.4s · deepseek-flash');
   });
 
-  it('Codex 订阅行有手动探测与自动探测，Codex API Key 行只有测试连通性', async () => {
+  it('Codex 订阅行的测试连通性走探测并有自动探测，Codex API Key 行只有测试连通性', async () => {
     routes = {
       'GET /api/accounts': () => ({ body: list([entry({})]) }),
       'GET /api/usage?account=default': () => ({ body: { at: 1, limits: [] } }),
@@ -1837,6 +1833,8 @@ describe('管理账号：全类型测试连通性与 Claude/Codex 重置探测',
           login: null,
         },
       }),
+      'POST /api/codex-accounts/reset-probe/run': () => ({ body: { enabled: false, state: 'sending', window: '5h' } }),
+      'POST /api/codex-accounts/test': () => ({ body: { ok: true, model: 'gpt-5', ms: 300, reply: 'OK' } }),
     };
 
     mount(<AccountMenu account={{ name: 'cosyeey', plan: 'Pro' }} version={0} />);
@@ -1846,17 +1844,50 @@ describe('管理账号：全类型测试连通性与 Claude/Codex 重置探测',
     await flush();
 
     const subRow = cardOf('Codex', 'plus@example.com')!;
-    expect(subRow.querySelector('.cz-am-probe__btn')).not.toBeNull();
+    expect(btnIn(subRow, '手动探测')).toBeUndefined();
     const subMenus = await menuLabelsOf(subRow);
     expect(subMenus).toContain('测试连通性');
-    expect(subMenus).toContain('手动探测');
+    expect(subMenus).not.toContain('手动探测');
     expect(subMenus).toContain('自动探测');
+    await rowAct(subRow, '测试连通性');
+    expect(calls.find((c) => c.url === '/api/codex-accounts/reset-probe/run' && c.method === 'POST')?.body).toEqual({ id: 'default' });
 
     const keyRow = cardOf('Codex', 'Codex Key')!;
-    expect(keyRow.querySelector('.cz-am-probe__btn')).toBeNull();
     const keyMenus = await menuLabelsOf(keyRow);
     expect(keyMenus).toContain('测试连通性');
-    expect(keyMenus).not.toContain('手动探测');
     expect(keyMenus).not.toContain('自动探测');
+    await rowAct(keyRow, '测试连通性');
+    expect(calls.find((c) => c.url === '/api/codex-accounts/test' && c.method === 'POST')?.body).toEqual({ id: 'xapi' });
+  });
+});
+
+describe('管理账号：行「⋯」菜单开着时点别处', () => {
+  // modal 菜单开着时 body 为 pointer-events:none，真实浏览器里点哪里目标都是 <html>
+  const downOn = (el: Element) => act(() => {
+    el.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, cancelable: true, button: 0 }));
+    el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 }));
+  });
+
+  it('点击只关菜单，管理面板保持打开；菜单关掉后再点面板外才关面板', async () => {
+    routes = {
+      'GET /api/accounts': () => ({ body: list([entry({})]) }),
+      'GET /api/usage?account=default': () => ({ body: { at: 1, limits: [] } }),
+    };
+    await openManager();
+    const row = cardOf('Claude 订阅', 'cosyeey')!;
+
+    await openRowMenu(row);
+    expect(menuItems().length).toBeGreaterThan(0);
+    downOn(document.documentElement);
+    await flush();
+    expect(menuItems()).toHaveLength(0);
+    expect(manager()).not.toBeNull();
+
+    await openRowMenu(row);
+    expect(menuItems().length).toBeGreaterThan(0);
+    downOn(manager()!.querySelector('.cz-acct-mgr__title')!);
+    await flush();
+    expect(menuItems()).toHaveLength(0);
+    expect(manager()).not.toBeNull();
   });
 });
