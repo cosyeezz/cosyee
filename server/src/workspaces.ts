@@ -138,8 +138,6 @@ export interface PersistedState {
   sessionPeers?: Record<string, PeerOrigin>;
   /** Skill 五阶段隐藏会话：sessionId → { target, stage }（不进左侧会话列表与置顶） */
   skillOptSessions?: Record<string, { target: string; stage: SkillStageKey }>;
-  /** Skill 优化五阶段统一运行配置（null / 缺省 = 跟随全局默认） */
-  skillOptRun?: SkillOptRunConfig | null;
   /** 跨机协同设置（工作空间等） */
   collab?: CollabSettings;
 }
@@ -965,7 +963,6 @@ function sanitize(raw: unknown): PersistedState {
     }
     s.skillOptSessions = opts;
   }
-  s.skillOptRun = sanitizeSkillOptRun(o.skillOptRun);
   const agy = o.agyAccounts as Record<string, unknown> | undefined;
   if (agy && typeof agy === 'object') {
     if (Array.isArray(agy.list)) {
