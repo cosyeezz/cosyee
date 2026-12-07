@@ -13,6 +13,8 @@ import {
   DELEGATE_NOTIFICATION_TAG,
   type DelegateAccountGroup,
   type DelegateBackendId,
+  delegateCompactEvent,
+  type DelegateCompactPhase,
   type DelegateJobInfo,
   type DelegateJobState,
   type DelegateNotification,
@@ -43,7 +45,8 @@ import {
   listAgents,
   resolveAgent,
 } from './agents.js';
-import { type BackendDefaults, BackendError, type BackendResult, type BackendRunOptions, type DelegateBackend } from './backend.js';
+import { type BackendCompactResult, type BackendDefaults, BackendError, type BackendResult, type BackendRunOptions, type DelegateBackend } from './backend.js';
+import { COMPACT_HANDOFF_PROMPT, compactResumePrompt, delegateCompactTokens } from './compact.js';
 import { type GitRunner, taskContext } from './context.js';
 import {
   classifyFailure,
@@ -774,12 +777,17 @@ function newGen(jobId = '', backendId = '', prompt = ''): Gen {
   };
 }
 
+const COMPACT_INSTRUCTIONS =
+  'Preserve the key goals, completed work, in-progress state, next steps, file paths, findings, and pitfalls from the handoff note.';
+
 interface QItem {
   text: string;
   /** steer 追加：发出时加上「上一轮被打断」的前缀；相邻的合并成一条 */
   steer: boolean;
   /** 这次运行本身的任务（delegate 的 prompt / 续跑的那条消息），不是 delegate_send 追加的 */
   initial?: boolean;
+  /** 宿主自动压缩的内部轮次：handoff = 交接笔记轮（回答不进 responses），resume = 压缩后续接轮 */
+  compact?: 'handoff' | 'resume';
 }
 
 interface Job {
@@ -869,6 +877,21 @@ interface Job {
   drainCancelScheduled: boolean;
   /** 因排空主动 abort 的控制器（不走失败分类 / 重试 / 换号 / 通知） */
   drainAborted: WeakSet<AbortController>;
+  /** 本任务宿主自动压缩已禁用（compact 失败或交接轮失败后交由后端原生自动压缩兜底） */
+  compactDisabled: boolean;
+  /** 已触发宿主压缩，正在等待上下文用量回落到阈值以下才重新武装（防重复触发） */
+  compactAwaitDrop: boolean;
+  /** 已达到宿主压缩阈值，正在等当前进行中的工具结束（或超时）再中断本轮 */
+  pendingCompact: boolean;
+  compactTimer: ReturnType<typeof setTimeout> | null;
+  /** 为宿主自动压缩主动 abort 的控制器（与用户 steer / drain 区分） */
+  compactAborted: WeakSet<AbortController>;
+  /** 正在执行宿主压缩流程（交接轮或 runner.compact 期间）：用户 steer 排队不打断 */
+  compacting: boolean;
+  /** 正在执行 runner.compact()（排空时可立即取消） */
+  compactRunning: boolean;
+  /** 最近一次交接轮产出的交接笔记（随任务持久化，不写入项目目录） */
+  compactNote?: string;
 }
 
 type WaitResult = Outcome | 'abort';
@@ -1126,8 +1149,16 @@ export class DelegateJobs {
       if (!isActiveState(job.state)) continue;
       if (job.queuedForSlot) continue;
       watched.add(job);
+      if (job.compactTimer) {
+        clearTimeout(job.compactTimer);
+        job.compactTimer = null;
+      }
+      job.pendingCompact = false;
       if (job.retryAbort) {
         toPauseImmediately.push(job);
+      } else if (job.compactRunning && job.cur && !job.cur.signal.aborted) {
+        job.drainAborted.add(job.cur);
+        job.cur.abort('drain');
       } else if (job.inProgressTools.size > 0) {
         job.drainPendingCancel = true;
       }
@@ -1275,6 +1306,9 @@ export class DelegateJobs {
     job.queue = [];
     job.inProgressTools.clear();
     job.pendingSteer = false;
+    job.pendingCompact = false;
+    job.compacting = false;
+    job.compactRunning = false;
     job.drainPendingCancel = false;
     job.drainCancelScheduled = false;
     this.clearTimers(job);
@@ -1538,6 +1572,14 @@ export class DelegateJobs {
         drainPendingCancel: false,
         drainCancelScheduled: false,
         drainAborted: new WeakSet(),
+        compactDisabled: false,
+        compactAwaitDrop: false,
+        pendingCompact: false,
+        compactTimer: null,
+        compactAborted: new WeakSet(),
+        compacting: false,
+        compactRunning: false,
+        ...(pj.compactNote ? { compactNote: pj.compactNote } : {}),
       };
       this.jobs.push(job);
       if (canTryResume) {
@@ -1589,6 +1631,7 @@ export class DelegateJobs {
       ...(j.skillNames.length ? { skills: j.skillNames } : {}),
       ...(j.toolCalls > 0 ? { toolCalls: j.toolCalls } : {}),
       ...(j.wasForeground ? { wasForeground: true } : {}),
+      ...(j.compactNote ? { compactNote: j.compactNote } : {}),
     };
   }
 
@@ -2130,6 +2173,13 @@ export class DelegateJobs {
       drainPendingCancel: false,
       drainCancelScheduled: false,
       drainAborted: new WeakSet(),
+      compactDisabled: false,
+      compactAwaitDrop: false,
+      pendingCompact: false,
+      compactTimer: null,
+      compactAborted: new WeakSet(),
+      compacting: false,
+      compactRunning: false,
     };
     this.jobs.push(job);
     // 超过上限就淘汰最早结束的
@@ -2191,6 +2241,9 @@ export class DelegateJobs {
     job.inProgressTools.clear();
     job.toolKinds.clear();
     job.pendingSteer = false;
+    job.pendingCompact = false;
+    job.compacting = false;
+    job.compactRunning = false;
     job.queuedForSlot = false;
     job.drainPendingCancel = false;
     job.drainCancelScheduled = false;
@@ -2449,13 +2502,13 @@ export class DelegateJobs {
   }
 
   /** 取下一条要发的 prompt：相邻的 steer 追加合并成一条并加前缀 */
-  private nextPrompt(job: Job): string | null {
+  private nextItem(job: Job): { text: string; compact?: 'handoff' | 'resume' } | null {
     const first = job.queue.shift();
     if (!first) return null;
-    if (!first.steer) return first.text;
+    if (!first.steer) return { text: first.text, ...(first.compact ? { compact: first.compact } : {}) };
     const parts = [first.text];
     while (job.queue[0]?.steer) parts.push(job.queue.shift()!.text);
-    return STEER_PREFIX + parts.join('\n\n');
+    return { text: STEER_PREFIX + parts.join('\n\n') };
   }
 
   private fireSteer(job: Job): void {
@@ -2464,8 +2517,41 @@ export class DelegateJobs {
       job.steerTimer = null;
     }
     job.pendingSteer = false;
+    // 用户 steer 与宿主压缩同时待发时，先走压缩流程（用户消息保留在队列里，排在续接项之后）
+    if (job.pendingCompact) {
+      this.fireCompactInterrupt(job);
+      return;
+    }
     if (isActiveState(job.state) && job.cur && !job.cur.signal.aborted) {
       job.steered.add(job.cur);
+      job.cur.abort();
+    }
+  }
+
+  private scheduleCompactInterrupt(job: Job): void {
+    if (job.inProgressTools.size === 0) {
+      this.fireCompactInterrupt(job);
+    } else if (!job.pendingCompact) {
+      job.pendingCompact = true;
+      job.compactTimer = setTimeout(() => this.fireCompactInterrupt(job), this.steerWaitMs);
+      job.compactTimer.unref?.();
+    }
+  }
+
+  private fireCompactInterrupt(job: Job): void {
+    if (job.compactTimer) {
+      clearTimeout(job.compactTimer);
+      job.compactTimer = null;
+    }
+    job.pendingCompact = false;
+    if (this.draining) return;
+    if (isActiveState(job.state) && job.cur && !job.cur.signal.aborted) {
+      if (job.steerTimer) {
+        clearTimeout(job.steerTimer);
+        job.steerTimer = null;
+      }
+      job.pendingSteer = false;
+      job.compactAborted.add(job.cur);
       job.cur.abort();
     }
   }
@@ -2648,8 +2734,12 @@ export class DelegateJobs {
         this.pauseJob(job, gen, 'paused');
         return;
       }
-      const prompt = this.nextPrompt(job);
-      if (prompt === null) break;
+      const item = this.nextItem(job);
+      if (!item) break;
+      const prompt = item.text;
+      const compactPhase = item.compact;
+      /** 本条已因宿主压缩触发过：本轮被中断后后端回放的分步用量不再复位 / 重复触发 */
+      let compactFiredThisItem = false;
       const ctx = job.ctx!;
       // 新任务指定了目录：任务目录就是它（主会话的 ctx 只作默认）
       const jobCwd = job.cwd || ctx.cwd;
@@ -2681,15 +2771,25 @@ export class DelegateJobs {
       job.inProgressTools.clear();
       job.toolKinds.clear();
       job.pendingSteer = false;
+      job.pendingCompact = false;
+      job.compacting = compactPhase === 'handoff';
       if (job.steerTimer) {
         clearTimeout(job.steerTimer);
         job.steerTimer = null;
+      }
+      if (job.compactTimer) {
+        clearTimeout(job.compactTimer);
+        job.compactTimer = null;
       }
       this.changed();
       const progress = job.progress;
       const toolUseId = job.toolUseId;
       const emit = (evs: Json[]) => {
         if (evs.length && !this.disposed) this.o.onEvents?.(evs);
+      };
+      const emitCompact = (info: { phase: DelegateCompactPhase; tokens?: number; before?: number; after?: number; detail?: string; note?: string }) => {
+        if (!toolUseId || !this.live(job, gen)) return;
+        emit([delegateCompactEvent(toolUseId, { ...info, at: this.now() })]);
       };
       // 只读智能体不禁用任何工具（只读只靠提示词）；只传智能体 frontmatter 自己写的 disallowedTools
       const agentDisallowed: string[] = [];
@@ -2773,6 +2873,13 @@ export class DelegateJobs {
       const failedAccounts = new Map<string, string>();
       let sameAccountRetries = 0;
       let attemptPrompt = backendPrompt;
+      let handoffDone: {
+        runner: DelegateBackend;
+        backendId: string;
+        accountId: string;
+        sessionId: string;
+        effort: string | null;
+      } | null = null;
       attempt: for (;;) {
         const ctl = new AbortController();
         job.cur = ctl;
@@ -2973,9 +3080,12 @@ export class DelegateJobs {
                     u.status === 'canceled';
                   if (isTerminal) {
                     job.inProgressTools.delete(callId);
-                    if (job.pendingSteer && job.inProgressTools.size === 0) this.fireSteer(job);
                     if (this.draining && job.drainPendingCancel && job.inProgressTools.size === 0) {
                       this.scheduleDrainCancel(job, gen, ctl);
+                    } else if (job.pendingCompact && job.inProgressTools.size === 0) {
+                      this.fireCompactInterrupt(job);
+                    } else if (job.pendingSteer && job.inProgressTools.size === 0) {
+                      this.fireSteer(job);
                     }
                   } else {
                     job.inProgressTools.add(callId);
@@ -3070,6 +3180,24 @@ export class DelegateJobs {
                   if (this.live(job, gen) && ctxTokens > this.longContextTokens) {
                     this.reportLongRun(job, gen, 'long_context', ctxTokens);
                   }
+                  const compactThreshold = delegateCompactTokens();
+                  if (ctxTokens < compactThreshold) {
+                    if (compactPhase !== 'handoff' && !compactFiredThisItem && job.compactAwaitDrop) job.compactAwaitDrop = false;
+                  } else if (
+                    this.live(job, gen) &&
+                    !this.draining &&
+                    compactPhase !== 'handoff' &&
+                    typeof runner.compact === 'function' &&
+                    !job.compactDisabled &&
+                    !job.compactAwaitDrop &&
+                    !job.pendingCompact &&
+                    !compactFiredThisItem
+                  ) {
+                    compactFiredThisItem = true;
+                    job.compactAwaitDrop = true;
+                    emitCompact({ phase: 'triggered', tokens: ctxTokens });
+                    this.scheduleCompactInterrupt(job);
+                  }
                 }
                 if (this.live(job, gen) && job.lastContextTokens !== undefined && job.lastContextTokens > this.warnTokens) this.warn(job, 'tokens');
               }
@@ -3122,6 +3250,21 @@ export class DelegateJobs {
               `本轮有模型输出或工具调用但零用量点（backend=${activeBackendId}, account=${currentAccountId}, model=${routeModel ?? 'unknown'}, session=${r.sessionId || currentBackendSessionId || 'unknown'}）`,
             );
           };
+          // 宿主压缩打断后后端按取消 / 其它原因收尾（没抛错）：保留已产出文字，插交接轮到队首
+          if (job.compactAborted.has(ctl) && r.stopReason !== 'end_turn') {
+            warnIfZeroUsage();
+            if (reply.trim()) {
+              job.responses.push(`${reply}\n\n(interrupted for context compaction)`);
+              job.lastResponse = job.responses.join('\n\n---\n\n');
+            }
+            if (this.draining) {
+              this.pauseJob(job, gen, 'paused');
+              return;
+            }
+            job.queue.unshift({ text: COMPACT_HANDOFF_PROMPT, steer: false, compact: 'handoff' });
+            this.schedulePersist(false);
+            continue turn;
+          }
           // steer 打断后后端按取消 / 其它原因收尾（没抛错）：同样当作被打断，接着发新消息
           if (job.steered.has(ctl) && r.stopReason !== 'end_turn') {
             warnIfZeroUsage();
@@ -3151,16 +3294,30 @@ export class DelegateJobs {
             }
           }
           warnIfZeroUsage();
-          if (reply) job.responses.push(reply);
-          job.lastResponse = job.responses.join('\n\n---\n\n');
-          job.lastStop = r.stopReason;
-          job.tail = reply.slice(-TAIL_MAX);
           if (!normalEnd) {
             throw new BackendError(
               `委派任务异常结束（${r.stopReason}）${r.response ? `：${r.response}` : ''}`,
               r.sessionId || undefined,
               r.accountId ?? currentAccountId,
             );
+          }
+          if (compactPhase === 'handoff') {
+            // 交接轮回答不并入 job.responses（不进最终结果），保存为 job.compactNote 随任务持久化
+            job.compactNote = reply.trim();
+            this.schedulePersist(true);
+            emitCompact({ phase: 'handoff', note: job.compactNote });
+            handoffDone = {
+              runner,
+              backendId: activeBackendId,
+              accountId: r.accountId ?? currentAccountId,
+              sessionId: r.sessionId || currentBackendSessionId || this.idMap.get(job.conversationId)?.sessionId || '',
+              effort: currentEffort,
+            };
+          } else {
+            if (reply) job.responses.push(reply);
+            job.lastResponse = job.responses.join('\n\n---\n\n');
+            job.lastStop = r.stopReason;
+            job.tail = reply.slice(-TAIL_MAX);
           }
           // 正常跑完：这个账号（这个模型所在的额度池）之前记下的「额度用完」作废
           if (activeBackendId !== 'remote' && r.stopReason !== 'refusal') {
@@ -3182,6 +3339,25 @@ export class DelegateJobs {
             return;
           }
           const msg = errMsg(e);
+          // 宿主压缩打断（不管后端报的是「已取消」还是别的）：保留打断前已产出的文字，插交接轮到队首
+          if (job.compactAborted.has(ctl)) {
+            const abortedAccId = (e instanceof BackendError && e.accountId) || tried.accountId;
+            if (e instanceof BackendError && e.sessionId) {
+              if (job.gen === gen) gen.activeBackendSessionId = e.sessionId;
+              this.recordBackendSession(job, e.sessionId, abortedAccId, activeBackendId, activeGroup);
+            }
+            if (job.turnText.trim()) {
+              job.responses.push(`${job.turnText}\n\n(interrupted for context compaction)`);
+              job.lastResponse = job.responses.join('\n\n---\n\n');
+            }
+            if (this.draining) {
+              this.pauseJob(job, gen, 'paused');
+              return;
+            }
+            job.queue.unshift({ text: COMPACT_HANDOFF_PROMPT, steer: false, compact: 'handoff' });
+            this.schedulePersist(false);
+            continue turn;
+          }
           // steer 打断（不管后端报的是「已取消」还是别的）：保留打断前已产出的文字，再进入下一轮
           if (job.steered.has(ctl)) {
             if (job.turnText.trim()) {
@@ -3342,6 +3518,11 @@ export class DelegateJobs {
           if (fellBack) {
             error = `${error}（这是回退后的重跑；原来的 ${routeText(fellBack.from)} 也没能开始：${fellBack.reason}）`;
           }
+          if (compactPhase === 'handoff') {
+            job.compactDisabled = true;
+            job.turnText = '';
+            emitCompact({ phase: 'failed', detail: `交接轮失败：${error}` });
+          }
           this.endGen(job, gen, { state: 'error', response: '', error, conv });
           return;
         } finally {
@@ -3353,11 +3534,16 @@ export class DelegateJobs {
             job.inProgressTools.clear();
             job.toolKinds.clear();
             job.pendingSteer = false;
+            job.pendingCompact = false;
             job.drainPendingCancel = false;
             job.drainCancelScheduled = false;
             if (job.steerTimer) {
               clearTimeout(job.steerTimer);
               job.steerTimer = null;
+            }
+            if (job.compactTimer) {
+              clearTimeout(job.compactTimer);
+              job.compactTimer = null;
             }
           }
           // 旧一代的进度块由还活着的那一代收尾：这里关掉会把新一代正在跑的工具标成中断
@@ -3370,6 +3556,139 @@ export class DelegateJobs {
           }
         }
         break;
+      }
+
+      // 交接轮正常结束 → 调后端按需压缩 → 插续接轮到队首
+      if (handoffDone) {
+        if (!this.live(job, gen)) {
+          if (this.closing) this.stopJob(job, 'abort', true);
+          return;
+        }
+        if (this.draining) {
+          this.pauseJob(job, gen, 'paused');
+          return;
+        }
+        const compactCtl = new AbortController();
+        job.cur = compactCtl;
+        job.compacting = true;
+        job.compactRunning = true;
+        job.tail = '正在压缩上下文…';
+        this.changed();
+        emitCompact({ phase: 'compacting' });
+        const resolveAccountKind = (backend: LedgerBackend, accId: string): LedgerAccountKind => {
+          try {
+            return this.o.accountKind?.(backend, accId) ?? 'subscription';
+          } catch {
+            return 'subscription';
+          }
+        };
+        let compactResult: BackendCompactResult;
+        try {
+          if (!handoffDone.runner.compact || !handoffDone.sessionId) {
+            compactResult = {
+              ok: false,
+              detail: !handoffDone.sessionId ? 'missing sessionId' : 'backend does not support compact',
+            };
+          } else {
+            compactResult = await handoffDone.runner.compact({
+              cwd: jobCwd,
+              sessionId: handoffDone.sessionId,
+              accountId: handoffDone.accountId,
+              instructions: COMPACT_INSTRUCTIONS,
+              signal: compactCtl.signal,
+              onUpdate: (u: Json) => {
+                if (!this.live(job, gen)) return;
+                this.markRunning(job, gen);
+                if (progress) emit(progress.push(u));
+              },
+              onUsage: (point: CachePoint, win: number | null) => {
+                const at = point.at ?? this.now();
+                if (isLedgerBackend(handoffDone!.backendId)) {
+                  recordDelegateUsage(point, {
+                    backend: handoffDone!.backendId,
+                    account: handoffDone!.accountId,
+                    accountKind: resolveAccountKind(handoffDone!.backendId, handoffDone!.accountId),
+                    session: this.o.sessionId ?? null,
+                    agent: job.agent.name,
+                    toolUseId: toolUseId || null,
+                    backendSessionId: handoffDone!.sessionId || null,
+                    effort: handoffDone!.effort,
+                    at,
+                  });
+                }
+                if (job.gen === gen) {
+                  this.markRunning(job, gen);
+                  this.addUsage(job, point);
+                  const ctxTokens = contextTokensOf(point);
+                  if (ctxTokens !== undefined) job.lastContextTokens = ctxTokens;
+                }
+                if (!progress || !this.live(job, gen)) return;
+                const mapped: CachePoint = {
+                  ...point,
+                  ...(point.tools?.length ? { tools: point.tools.map((id) => delegateToolId(toolUseId, id)) } : {}),
+                  at,
+                };
+                emit([cosyeeUsageEvent(toolUseId, mapped, win ?? undefined)]);
+              },
+              onWarn: (message: string) => {
+                if (!toolUseId || !this.live(job, gen)) return;
+                emit([delegateWarnEvent(toolUseId, message, this.now())]);
+              },
+            });
+          }
+        } catch (e) {
+          if (!this.live(job, gen)) {
+            if (this.closing) this.stopJob(job, 'abort', true);
+            return;
+          }
+          if (job.drainAborted.has(compactCtl) || this.draining) {
+            this.pauseJob(job, gen, 'paused');
+            return;
+          }
+          if (compactCtl.signal.aborted) {
+            return;
+          }
+          compactResult = { ok: false, detail: errMsg(e) };
+        } finally {
+          job.compactRunning = false;
+          job.compacting = false;
+          if (job.cur === compactCtl) job.cur = null;
+          if (this.live(job, gen) && progress) emit(progress.finish());
+        }
+        if (!this.live(job, gen)) {
+          if (this.closing) this.stopJob(job, 'abort', true);
+          return;
+        }
+        if (job.drainAborted.has(compactCtl) || this.draining) {
+          this.pauseJob(job, gen, 'paused');
+          return;
+        }
+        const note = job.compactNote ?? '';
+        if (compactResult.ok) {
+          emitCompact({
+            phase: 'compacted',
+            ...(compactResult.before !== undefined ? { before: compactResult.before } : {}),
+            ...(compactResult.after !== undefined ? { after: compactResult.after } : {}),
+            ...(compactResult.detail ? { detail: compactResult.detail } : {}),
+          });
+        } else {
+          job.compactDisabled = true;
+          emitCompact({
+            phase: 'failed',
+            ...(compactResult.before !== undefined ? { before: compactResult.before } : {}),
+            ...(compactResult.after !== undefined ? { after: compactResult.after } : {}),
+            ...(compactResult.detail ? { detail: compactResult.detail } : {}),
+          });
+        }
+        job.queue.unshift({ text: compactResumePrompt(note, compactResult.ok), steer: false, compact: 'resume' });
+        emitCompact({
+          phase: 'resumed',
+          detail: compactResult.ok ? '已压缩并续接' : '压缩未完成，带交接笔记续接',
+        });
+        this.schedulePersist(false);
+        continue turn;
+      } else {
+        job.compacting = false;
       }
     }
     if (this.closing) {
@@ -3543,6 +3862,9 @@ export class DelegateJobs {
     job.queue = [];
     job.inProgressTools.clear();
     job.pendingSteer = false;
+    job.pendingCompact = false;
+    job.compacting = false;
+    job.compactRunning = false;
     job.drainPendingCancel = false;
     job.drainCancelScheduled = false;
     this.clearTimers(job);
@@ -3599,6 +3921,9 @@ export class DelegateJobs {
     job.queue = [];
     job.inProgressTools.clear();
     job.pendingSteer = false;
+    job.pendingCompact = false;
+    job.compacting = false;
+    job.compactRunning = false;
     job.drainPendingCancel = false;
     job.drainCancelScheduled = false;
     this.clearTimers(job);
@@ -3636,7 +3961,7 @@ export class DelegateJobs {
   private append(job: Job, text: string, mode: DelegateSendMode): DelegateSendMode {
     // 后端会话还没建立 / 当前没有在飞的 prompt 时没法打断，退化成排队
     // 控制器已被停止（旧一代还没退出、新一代还没开始）：没有能打断的一轮，只能排队
-    const canSteer = mode === 'steer' && !!job.cur && !job.cur.signal.aborted && !!this.idMap.get(job.conversationId)?.sessionId;
+    const canSteer = mode === 'steer' && !job.compacting && !!job.cur && !job.cur.signal.aborted && !!this.idMap.get(job.conversationId)?.sessionId;
     if (!canSteer) {
       job.queue.push({ text, steer: false });
       this.schedulePersist(false);
@@ -3772,6 +4097,7 @@ export class DelegateJobs {
     if (job.maxTimer) clearTimeout(job.maxTimer);
     if (job.tailTimer) clearTimeout(job.tailTimer);
     if (job.steerTimer) clearTimeout(job.steerTimer);
+    if (job.compactTimer) clearTimeout(job.compactTimer);
     if (job.warnTimer) clearTimeout(job.warnTimer);
     if (job.longJobTimer) clearTimeout(job.longJobTimer);
     if (job.silentTimer) clearTimeout(job.silentTimer);
@@ -3781,5 +4107,6 @@ export class DelegateJobs {
     job.maxTimer = null;
     job.tailTimer = null;
     job.steerTimer = null;
+    job.compactTimer = null;
   }
 }

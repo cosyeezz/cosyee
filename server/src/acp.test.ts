@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import type { SyncedMcp } from './delegate/mcpSync.js';
 import fs from 'node:fs';
@@ -5,10 +6,21 @@ import os from 'node:os';
 import path from 'node:path';
 import { PassThrough, Writable } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  AGY_DELEGATE_SYSTEM_PROMPT,
+  AGY_TOOL_GUARD_HOOK_NAME,
+  AGY_TOOL_GUARD_SCRIPT_NAME,
+  ensureAgyToolGuard,
+  mergeAgyHooksJson,
+} from './accounts/agy-env.js';
+import { AGY_TOOL_GUARD_SCRIPT } from './accounts/agy-tool-guard-script.js';
 import { setBrowserCallerReleaser } from './browser/caller.js';
 import { AcpPool, type AcpPoolOptions, type AcpRunOptions, AgyBackend } from './delegate/acp.js';
 import { AGY_NOT_LOGGED_IN } from './delegate/agy.js';
 import {
+  AcpBackend,
+  type AcpCompactContext,
+  type AcpFlavor,
   describeRejectedTool,
   isRejectedPermission,
   MAX_REJECTED_CONTINUES,
@@ -17,6 +29,8 @@ import {
 } from './delegate/acpPool.js';
 import { agyAcpFlavor, agyQuotaError, agyUpstreamError } from './delegate/agyAcp.js';
 import { BackendError } from './delegate/backend.js';
+import { CodeBuddyBackend, codebuddyAcpFlavor } from './delegate/codebuddyAcp.js';
+import { KIRO_COMPACT_METHOD, KiroCliBackend, kirocliAcpFlavor } from './delegate/kirocliAcp.js';
 
 type Json = Record<string, any>;
 type Reply = { result: Json } | { error: Json } | 'none' | undefined;
@@ -150,7 +164,7 @@ describe('AcpPool 基本流程', () => {
     expect(children[0].msgs[1].params).toEqual({
       cwd: process.cwd(),
       mcpServers: [],
-      _meta: { antigravity: { systemPrompt: { append: 'SYS' } } },
+      _meta: { antigravity: { systemPrompt: { append: `${AGY_DELEGATE_SYSTEM_PROMPT}\n\nSYS` } } },
     });
     expect(children[0].msgs[2].params).toEqual({ sessionId: 's1', prompt: [{ type: 'text', text: '做点事' }] });
     expect(pool.stats()).toEqual({ processes: 1, sessions: 1, busy: 0 });
@@ -885,16 +899,18 @@ describe('多账号分桶、模型缓存、hold、移除与默认模型回退', 
     // 校验 spawn 参数与 env
     const [, argsA, optsA] = spawn.mock.calls[0]!;
     const [, argsB, optsB] = spawn.mock.calls[1]!;
-    expect(argsA).toEqual(['acp', '--dangerously-skip-permissions', '--agent', 'delegate']);
+    expect(argsA).toEqual(['acp', '--dangerously-skip-permissions']);
+    expect(argsA).not.toContain('--agent');
     expect(optsA.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBeUndefined();
-    expect(argsB.slice(0, 4)).toEqual(['acp', '--dangerously-skip-permissions', '--agent', 'delegate']);
+    expect(argsB.slice(0, 2)).toEqual(['acp', '--dangerously-skip-permissions']);
+    expect(argsB).not.toContain('--agent');
     expect(argsB).toContain('--gemini-dir');
     expect(argsB).toContain('--app-data-dir');
     expect(argsB).toContain('acc22222');
     expect(optsB.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe('1');
   });
 
-  it('agyAcpFlavor.spawnArgs 在 spawn 前写入对应账号 gemini 目录的 delegate.md', () => {
+  it('agyAcpFlavor.spawnArgs 不再传 --agent，并在 spawn 前写入 hooks.json 与工具拦截脚本', () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-agy-spawn-'));
     try {
       const accountDir = path.join(tmp, 'acc1');
@@ -902,18 +918,22 @@ describe('多账号分桶、模型缓存、hold、移除与默认模型回退', 
       expect(args).toEqual([
         'acp',
         '--dangerously-skip-permissions',
-        '--agent',
-        'delegate',
         '--gemini-dir',
         path.resolve(tmp),
         '--app-data-dir',
         'acc1',
       ]);
-      const agentFile = path.join(tmp, 'config', 'agents', 'delegate.md');
-      expect(fs.existsSync(agentFile)).toBe(true);
-      expect(fs.readFileSync(agentFile, 'utf8')).toContain(
-        'tools: [read_file, write_file, edit_file, run_command, search_web]',
+      expect(args).not.toContain('--agent');
+      const guardFile = path.join(tmp, 'config', AGY_TOOL_GUARD_SCRIPT_NAME);
+      const hooksFile = path.join(tmp, 'config', 'hooks.json');
+      expect(fs.existsSync(guardFile)).toBe(true);
+      expect(fs.existsSync(hooksFile)).toBe(true);
+      const hooks = JSON.parse(fs.readFileSync(hooksFile, 'utf8'));
+      expect(hooks[AGY_TOOL_GUARD_HOOK_NAME]?.PreToolUse?.[0]?.matcher).toBe('*');
+      expect(hooks[AGY_TOOL_GUARD_HOOK_NAME]?.PreToolUse?.[0]?.hooks?.[0]?.command).toContain(
+        '--allow=read_file,write_file,edit_file,run_command,search_web',
       );
+      expect(fs.existsSync(path.join(tmp, 'config', 'agents', 'delegate.md'))).toBe(false);
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
@@ -1333,15 +1353,189 @@ describe('只读拒绝权限后 CLI 取消整轮：自动续跑', () => {
   });
 });
 
-describe('agyAcpFlavor spawnEnv', () => {
+describe('agyAcpFlavor spawnEnv / newSessionParams / PreToolUse hook / compactSession', () => {
   afterEach(() => void vi.unstubAllEnvs());
 
-  it('自动压缩阈值固定 190000，覆盖宿主环境里的同名变量', () => {
-    vi.stubEnv('AGY_CLI_AUTO_COMPACT_OVERRIDE', '999');
+  it('spawnEnv 不再注入 AGY_CLI_AUTO_COMPACT_OVERRIDE', () => {
+    vi.stubEnv('AGY_CLI_AUTO_COMPACT_OVERRIDE', '');
     for (const dir of [null, '/x']) {
       const env = agyAcpFlavor.spawnEnv!({ id: 'a1', dir });
-      expect(env.AGY_CLI_AUTO_COMPACT_OVERRIDE).toBe('190000');
+      expect(env.AGY_CLI_AUTO_COMPACT_OVERRIDE).toBe('');
     }
+  });
+
+  it('newSessionParams 在 run 场景注入默认人设并追加 systemPrompt；prewarm/models 返回 undefined', () => {
+    const account = { id: 'a1', dir: null };
+    expect(agyAcpFlavor.newSessionParams!({ cwd: '/w', account })).toBeUndefined();
+    expect(
+      agyAcpFlavor.newSessionParams!({ cwd: '/w', account, runOptions: runOpts() }),
+    ).toEqual({
+      _meta: { antigravity: { systemPrompt: { append: AGY_DELEGATE_SYSTEM_PROMPT } } },
+    });
+    expect(
+      agyAcpFlavor.newSessionParams!({ cwd: '/w', account, systemPrompt: 'EXTRA', runOptions: runOpts() }),
+    ).toEqual({
+      _meta: { antigravity: { systemPrompt: { append: `${AGY_DELEGATE_SYSTEM_PROMPT}\n\nEXTRA` } } },
+    });
+  });
+
+  it('ensureAgyToolGuard：生成 hooks.json、幂等不重写、合并保留用户其它 hook、不覆盖损坏 JSON', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-agy-hooks-'));
+    try {
+      const hooksFile = path.join(tmp, 'config', 'hooks.json');
+      const guardFile = path.join(tmp, 'config', AGY_TOOL_GUARD_SCRIPT_NAME);
+
+      // 已有用户 hook 时合并而不是覆盖
+      fs.mkdirSync(path.dirname(hooksFile), { recursive: true });
+      const userHooks = {
+        'my-custom-hook': {
+          PostToolUse: [{ matcher: 'run_command', hooks: [{ type: 'command', command: './lint.sh' }] }],
+        },
+      };
+      fs.writeFileSync(hooksFile, JSON.stringify(userHooks, null, 2) + '\n', 'utf8');
+
+      ensureAgyToolGuard(tmp, { nodeBin: 'C:\\Program Files\\nodejs\\node.exe', tools: ['read_file', 'run_command'] });
+      expect(fs.existsSync(guardFile)).toBe(true);
+      const parsed = JSON.parse(fs.readFileSync(hooksFile, 'utf8'));
+      expect(parsed['my-custom-hook']).toEqual(userHooks['my-custom-hook']);
+      expect(parsed[AGY_TOOL_GUARD_HOOK_NAME]).toEqual({
+        PreToolUse: [
+          {
+            matcher: '*',
+            hooks: [
+              {
+                type: 'command',
+                command: '"C:\\Program Files\\nodejs\\node.exe" ./cosyee-tool-guard.mjs --allow=read_file,run_command',
+                timeout: 10,
+              },
+            ],
+          },
+        ],
+      });
+
+      // 幂等：内容未变时不重写文件
+      const oldTime = new Date(Date.now() - 10_000);
+      fs.utimesSync(hooksFile, oldTime, oldTime);
+      fs.utimesSync(guardFile, oldTime, oldTime);
+      const hooksMtime = fs.statSync(hooksFile).mtimeMs;
+      const guardMtime = fs.statSync(guardFile).mtimeMs;
+      ensureAgyToolGuard(tmp, { nodeBin: 'C:\\Program Files\\nodejs\\node.exe', tools: ['read_file', 'run_command'] });
+      expect(fs.statSync(hooksFile).mtimeMs).toBe(hooksMtime);
+      expect(fs.statSync(guardFile).mtimeMs).toBe(guardMtime);
+
+      // 白名单变化时更新本条目，仍保留用户其它 hook
+      ensureAgyToolGuard(tmp, { nodeBin: 'C:\\Program Files\\nodejs\\node.exe', tools: ['read_file'] });
+      const updated = JSON.parse(fs.readFileSync(hooksFile, 'utf8'));
+      expect(updated['my-custom-hook']).toEqual(userHooks['my-custom-hook']);
+      expect(updated[AGY_TOOL_GUARD_HOOK_NAME].PreToolUse[0].hooks[0].command).toContain('--allow=read_file');
+
+      // 损坏的 hooks.json 不覆盖
+      expect(mergeAgyHooksJson('{bad json', { PreToolUse: [] })).toBeNull();
+      expect(mergeAgyHooksJson('[]', { PreToolUse: [] })).toBeNull();
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('agy-tool-guard.mjs 决策逻辑：白名单 allow、非白名单 deny、坏输入 deny 且始终 exit 0', () => {
+    const script = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'agy-guard-')), 'cosyee-tool-guard.mjs');
+    fs.writeFileSync(script, AGY_TOOL_GUARD_SCRIPT, 'utf8');
+    const runGuard = (input: string, extraArgs = ['--allow=read_file,write_file,edit_file,run_command,search_web']) => {
+      const r = spawnSync(process.execPath, [script, ...extraArgs], {
+        input,
+        encoding: 'utf8',
+      });
+      expect(r.status).toBe(0);
+      return JSON.parse(r.stdout.trim());
+    };
+
+    expect(runGuard(JSON.stringify({ toolCall: { name: 'read_file', args: {} } }))).toEqual({ decision: 'allow' });
+    expect(runGuard(JSON.stringify({ toolCall: { name: 'run_command', args: { CommandLine: 'ls' } } }))).toEqual({
+      decision: 'allow',
+    });
+
+    const denied = runGuard(JSON.stringify({ toolCall: { name: 'manage_task', args: {} } }));
+    expect(denied.decision).toBe('deny');
+    expect(denied.reason).toContain('manage_task');
+
+    // 坏输入全部默认 deny
+    expect(runGuard('')).toMatchObject({ decision: 'deny' });
+    expect(runGuard('{not-json')).toMatchObject({ decision: 'deny' });
+    expect(runGuard(JSON.stringify({}))).toMatchObject({ decision: 'deny' });
+    expect(runGuard(JSON.stringify({ toolCall: { name: '' } }))).toMatchObject({ decision: 'deny' });
+    expect(runGuard(JSON.stringify({ toolCall: { name: 123 } }))).toMatchObject({ decision: 'deny' });
+  });
+
+  it('compactSession：发 /compact，正常结束即 ok:true；after 只在用量回落时报告；取消 / 非 end_turn 返回 ok:false', async () => {
+    const makeCtx = (opts: {
+      before?: number;
+      afterViaUpdate?: number;
+      afterViaLast?: number;
+      stopReason?: string;
+    }) => {
+      let currentTokens = opts.before;
+      const listeners = new Set<(u: Json) => void>();
+      const forwarded: Json[] = [];
+      const requests: Array<{ method: string; params: Json }> = [];
+      const ctx: AcpCompactContext = {
+        sessionId: 's-compact',
+        account: { id: 'a1', dir: null },
+        variant: '',
+        cwd: '/w',
+        signal: new AbortController().signal,
+        request: async (method, params) => {
+          requests.push({ method, params });
+          if (opts.afterViaUpdate !== undefined) {
+            for (const fn of listeners) {
+              fn({ sessionUpdate: 'usage_update', used: opts.afterViaUpdate, size: 200000 });
+            }
+          }
+          if (opts.afterViaLast !== undefined) {
+            currentTokens = opts.afterViaLast;
+          }
+          return { stopReason: opts.stopReason ?? 'end_turn' };
+        },
+        onSessionUpdate: (fn) => {
+          listeners.add(fn);
+          return () => listeners.delete(fn);
+        },
+        lastContextTokens: () => currentTokens,
+        closeSession: async () => {},
+        spawnSpecFor: () => ({ command: 'agy', args: [], env: {}, verbatim: false }),
+        onUpdate: (u) => void forwarded.push(u),
+      };
+      return { ctx, requests, forwarded, listeners };
+    };
+
+    // 用量通过 usage_update 回落 -> ok: true，带 after
+    const c1 = makeCtx({ before: 19433, afterViaUpdate: 11478 });
+    const r1 = await agyAcpFlavor.compactSession!(c1.ctx);
+    expect(r1).toEqual({ ok: true, before: 19433, after: 11478 });
+    expect(c1.requests).toEqual([
+      { method: 'session/prompt', params: { sessionId: 's-compact', prompt: [{ type: 'text', text: '/compact' }] } },
+    ]);
+    expect(c1.forwarded).toHaveLength(1);
+    expect(c1.listeners.size).toBe(0);
+
+    // 实测：/compact 期间的 usage_update 是摘要请求本身的用量（大于压缩前）-> 仍 ok: true，不报 after
+    const c2 = makeCtx({ before: 41803, afterViaUpdate: 45886 });
+    expect(await agyAcpFlavor.compactSession!(c2.ctx)).toEqual({ ok: true, before: 41803 });
+
+    // 没有 usage_update -> ok: true，不报 after
+    const c3 = makeCtx({ before: 19433 });
+    expect(await agyAcpFlavor.compactSession!(c3.ctx)).toEqual({ ok: true, before: 19433 });
+
+    // 压缩前用量未知 -> ok: true，不报 before / after
+    const c5 = makeCtx({ before: undefined, afterViaUpdate: 11478 });
+    expect(await agyAcpFlavor.compactSession!(c5.ctx)).toEqual({ ok: true });
+
+    // 压缩被取消 -> ok: false
+    const c6 = makeCtx({ before: 19433, afterViaUpdate: 11478, stopReason: 'cancelled' });
+    expect(await agyAcpFlavor.compactSession!(c6.ctx)).toEqual({ ok: false, before: 19433, detail: '压缩被取消' });
+
+    // 其它非 end_turn -> ok: false
+    const c7 = makeCtx({ before: 19433, stopReason: 'refusal' });
+    expect(await agyAcpFlavor.compactSession!(c7.ctx)).toMatchObject({ ok: false, detail: '压缩未正常结束（refusal）' });
   });
 });
 
@@ -1389,5 +1583,327 @@ describe('agy 额度用完：回答只有额度提示时按出错结束', () => 
     expect(e).toBeInstanceOf(BackendError);
     expect(e.message).toContain('额度已用完');
     expect(e.sessionId).toBe('s1');
+  });
+});
+
+describe('AcpBackend.compact（宿主按需压缩）', () => {
+  function baseFlavor(compactSession?: AcpFlavor['compactSession']): AcpFlavor {
+    return {
+      id: 'fake',
+      label: 'Fake',
+      spawnArgs: () => ['--acp'],
+      spawnEnv: (acc) => ({ FAKE_ACCOUNT: acc.id }),
+      notLoggedInMessage: () => 'not logged in',
+      parseModels: () => null,
+      ...(compactSession ? { compactSession } : {}),
+    };
+  }
+
+  it('flavor 未实现 compactSession 时，AcpBackend.compact 为 undefined', () => {
+    const flavor = baseFlavor();
+    const { pool } = h({ flavor });
+    const backend = new AcpBackend({ flavor, pool, binPath: 'fake-bin' });
+    expect(backend.compact).toBeUndefined();
+  });
+
+  it('命中已加载的空闲会话不重复 load；期间标 busy 防止并发；lastContextTokens 取最近 usage_update.used', async () => {
+    let releaseCompact!: () => void;
+    let observedBefore: number | undefined;
+    let observedSpec: ReturnType<AcpCompactContext['spawnSpecFor']> | undefined;
+    const flavor = baseFlavor(async (ctx) => {
+      observedBefore = ctx.lastContextTokens();
+      observedSpec = ctx.spawnSpecFor(['--resume', ctx.sessionId]);
+      await new Promise<void>((r) => {
+        releaseCompact = r;
+      });
+      await ctx.request('custom/compact', { sessionId: ctx.sessionId });
+      return { ok: true, before: observedBefore, after: 12_000 };
+    });
+
+    const { pool, children } = h({ flavor }, (m, c) => {
+      if (m.method === 'session/prompt') {
+        c.update(m.params.sessionId, { sessionUpdate: 'usage_update', used: 0, size: 200_000 });
+        c.update(m.params.sessionId, { sessionUpdate: 'usage_update', used: 55_000, size: 200_000 });
+        return { result: { stopReason: 'end_turn' } };
+      }
+      return undefined;
+    });
+    const backend = new AcpBackend({ flavor, pool, binPath: 'fake-bin' });
+    expect(backend.compact).toBeTypeOf('function');
+
+    const runRes = await backend.run({ cwd: process.cwd(), prompt: 'hi', signal: new AbortController().signal });
+    expect(pool.stats()).toEqual({ processes: 1, sessions: 1, busy: 0 });
+
+    const pCompact = backend.compact!({
+      cwd: process.cwd(),
+      sessionId: runRes.sessionId,
+      accountId: 'default',
+      signal: new AbortController().signal,
+    });
+    await until(() => typeof releaseCompact === 'function');
+    // 压缩进行中：会话已标 busy，并发 compact 直接返回 ok:false
+    expect(pool.stats().busy).toBe(1);
+    const dup = await backend.compact!({
+      cwd: process.cwd(),
+      sessionId: runRes.sessionId,
+      accountId: 'default',
+      signal: new AbortController().signal,
+    });
+    expect(dup.ok).toBe(false);
+
+    releaseCompact();
+    const res = await pCompact;
+    expect(res).toEqual({ ok: true, before: 55_000, after: 12_000 });
+    expect(observedBefore).toBe(55_000);
+    expect(observedSpec!.args).toEqual(['--acp', '--resume', runRes.sessionId]);
+    expect(observedSpec!.env.FAKE_ACCOUNT).toBe('default');
+    // 复用已有进程且未调 session/load
+    expect(children).toHaveLength(1);
+    expect(children[0]!.methods()).not.toContain('session/load');
+    expect(children[0]!.methods()).toContain('custom/compact');
+    // 结束后恢复空闲
+    expect(pool.stats()).toEqual({ processes: 1, sessions: 1, busy: 0 });
+  });
+
+  it('会话不在任何进程里时走 session/load 加载后再压缩', async () => {
+    const flavor = baseFlavor(async (ctx) => {
+      await ctx.request('custom/compact', { sessionId: ctx.sessionId });
+      return { ok: true };
+    });
+    const { pool, children } = h({ flavor });
+    const backend = new AcpBackend({ flavor, pool, binPath: 'fake-bin' });
+
+    const res = await backend.compact!({
+      cwd: process.cwd(),
+      sessionId: 'cold-sid',
+      accountId: 'default',
+      signal: new AbortController().signal,
+    });
+    expect(res).toEqual({ ok: true });
+    expect(children).toHaveLength(1);
+    expect(children[0]!.methods()).toEqual(['initialize', 'session/load', 'custom/compact']);
+    expect(pool.stats()).toEqual({ processes: 1, sessions: 1, busy: 0 });
+  });
+
+  it('会话正忙（run 执行中）时 compact 立即返回 ok:false', async () => {
+    let promptId = 0;
+    const flavor = baseFlavor(async () => ({ ok: true }));
+    const { pool, children } = h({ flavor }, (m) => {
+      if (m.method === 'session/prompt') {
+        promptId = m.id;
+        return 'none';
+      }
+      return undefined;
+    });
+    const backend = new AcpBackend({ flavor, pool, binPath: 'fake-bin' });
+
+    const runP = backend.run({ cwd: process.cwd(), prompt: 'busy', signal: new AbortController().signal });
+    await until(() => promptId > 0);
+
+    const compactRes = await backend.compact!({
+      cwd: process.cwd(),
+      sessionId: 's1',
+      accountId: 'default',
+      signal: new AbortController().signal,
+    });
+    expect(compactRes.ok).toBe(false);
+
+    children[0]!.reply(promptId, { stopReason: 'end_turn' });
+    await runP;
+    expect(pool.stats()).toEqual({ processes: 1, sessions: 1, busy: 0 });
+  });
+
+  it('closeSession 严格 await session/close 返回后再从 proc.sessions 删除，之后 request 报错', async () => {
+    let closeReqId = 0;
+    let afterCloseRequestErr: string | null = null;
+    const flavor = baseFlavor(async (ctx) => {
+      await ctx.closeSession();
+      try {
+        await ctx.request('session/prompt', { sessionId: ctx.sessionId, prompt: [] });
+      } catch (e) {
+        afterCloseRequestErr = e instanceof Error ? e.message : String(e);
+      }
+      return { ok: true };
+    });
+    const { pool, children } = h({ flavor }, (m) => {
+      if (m.method === 'session/close') {
+        closeReqId = m.id;
+        return 'none';
+      }
+      return undefined;
+    });
+    const backend = new AcpBackend({ flavor, pool, binPath: 'fake-bin' });
+    const runRes = await backend.run({ cwd: process.cwd(), prompt: 'hi', signal: new AbortController().signal });
+
+    const compactP = backend.compact!({
+      cwd: process.cwd(),
+      sessionId: runRes.sessionId,
+      accountId: 'default',
+      signal: new AbortController().signal,
+    });
+    await until(() => closeReqId > 0);
+    // session/close 尚未返回时，会话仍在 proc.sessions 中
+    expect(pool.stats().sessions).toBe(1);
+
+    children[0]!.reply(closeReqId, {});
+    const res = await compactP;
+    expect(res).toEqual({ ok: true });
+    expect(pool.stats().sessions).toBe(0);
+    expect(afterCloseRequestErr).toContain('已关闭');
+  });
+
+  it('signal 取消时结束等待并恢复会话空闲', async () => {
+    const flavor = baseFlavor(async (ctx) => {
+      await ctx.request('slow/compact', { sessionId: ctx.sessionId });
+      return { ok: true };
+    });
+    let slowId = 0;
+    const { pool } = h({ flavor }, (m) => {
+      if (m.method === 'slow/compact') {
+        slowId = m.id;
+        return 'none';
+      }
+      return undefined;
+    });
+    const backend = new AcpBackend({ flavor, pool, binPath: 'fake-bin' });
+    const runRes = await backend.run({ cwd: process.cwd(), prompt: 'hi', signal: new AbortController().signal });
+
+    const ac = new AbortController();
+    const compactP = backend.compact!({
+      cwd: process.cwd(),
+      sessionId: runRes.sessionId,
+      accountId: 'default',
+      signal: ac.signal,
+    });
+    await until(() => slowId > 0);
+    ac.abort();
+    await expect(compactP).rejects.toThrow('已取消');
+    expect(pool.stats()).toEqual({ processes: 1, sessions: 1, busy: 0 });
+  });
+
+  it('CodeBuddy：发 /compact，识别完成标记与 usage_update 返回 before/after；轮内错误返回 ok:false', async () => {
+    let failNext = false;
+    let bigAfter = false;
+    const { pool, children } = h({ flavor: codebuddyAcpFlavor }, (m, c) => {
+      if (m.method !== 'session/prompt') return undefined;
+      const text = m.params.prompt?.[0]?.text;
+      if (text === '/compact') {
+        if (failNext) {
+          return { error: { code: -32603, message: 'history_changed' } };
+        }
+        c.update(m.params.sessionId, {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: '' },
+          _meta: { 'codebuddy.ai/isCompactInternal': true, compactType: 'user-command' },
+        });
+        c.update(m.params.sessionId, { sessionUpdate: 'usage_update', used: bigAfter ? 900_000 : 40_017, size: 200_000 });
+        return { result: { stopReason: 'end_turn' } };
+      }
+      c.update(m.params.sessionId, { sessionUpdate: 'usage_update', used: 59_464, size: 200_000 });
+      return { result: { stopReason: 'end_turn' } };
+    });
+    const backend = new CodeBuddyBackend({ pool, binPath: 'codebuddy' });
+
+    const runRes = await backend.run({ cwd: process.cwd(), prompt: 'hello', systemPrompt: 'SYS', signal: new AbortController().signal });
+    const res = await backend.compact!({
+      cwd: process.cwd(),
+      sessionId: runRes.sessionId,
+      accountId: 'default',
+      signal: new AbortController().signal,
+    });
+    expect(res).toEqual({ ok: true, before: 59_464, after: 40_017 });
+    // 确认发出去的正文是纯净的 /compact，没有被加系统提示词前缀
+    const compactPrompt = children[0]!.prompts.at(-1)!;
+    expect(compactPrompt.params.prompt).toEqual([{ type: 'text', text: '/compact' }]);
+
+    // 压缩期间报的用量比压缩前还大（摘要请求本身的用量）：有完成标记仍 ok，但不当作 after 展示
+    bigAfter = true;
+    const bigRes = await backend.compact!({
+      cwd: process.cwd(),
+      sessionId: runRes.sessionId,
+      accountId: 'default',
+      signal: new AbortController().signal,
+    });
+    expect(bigRes.ok).toBe(true);
+    expect(bigRes.before).toBeDefined();
+    expect(bigRes.after).toBeUndefined();
+
+    failNext = true;
+    const errRes = await backend.compact!({
+      cwd: process.cwd(),
+      sessionId: runRes.sessionId,
+      accountId: 'default',
+      signal: new AbortController().signal,
+    });
+    expect(errRes.ok).toBe(false);
+    expect(errRes.detail).toContain('history_changed');
+  });
+
+  it('Kiro CLI：调 _kiro/session/compact（带 value），识别 summarization_completed + context_usage；success:false 返回 ok:false', async () => {
+    let mode: 'ok' | 'fail' = 'ok';
+    const compactCalls: Json[] = [];
+    const { pool } = h({ flavor: kirocliAcpFlavor, modelsRetryMs: 10 }, (m, c) => {
+      if (m.method === 'session/new') {
+        return {
+          result: {
+            sessionId: 'ks1',
+            configOptions: [{ id: 'model', currentValue: 'auto', options: [{ value: 'auto', name: 'Auto', description: 'default', _meta: { kiro: { rateMultiplier: 1 } } }] }],
+          },
+        };
+      }
+      if (m.method === 'session/prompt') {
+        c.update(m.params.sessionId, {
+          sessionUpdate: 'session_info_update',
+          _meta: { kiro: { kind: 'context_usage', usagePercentage: 25, breakdown: { a: { tokens: 50_000, percent: 25 } } } },
+        });
+        c.update(m.params.sessionId, {
+          sessionUpdate: 'session_info_update',
+          _meta: { kiro: { kind: 'turn_completion', turnId: 't1', status: 'success', promptTurnSummaries: [{ unit: 'credit', usage: 0.05 }] } },
+        });
+        return { result: { stopReason: 'end_turn' } };
+      }
+      if (m.method === KIRO_COMPACT_METHOD) {
+        compactCalls.push(m.params);
+        if (mode === 'fail') return { result: { success: false } };
+        setTimeout(() => {
+          c.update(m.params.sessionId, {
+            sessionUpdate: 'session_info_update',
+            _meta: { kiro: { kind: 'summarization_completed' } },
+          });
+          c.update(m.params.sessionId, {
+            sessionUpdate: 'session_info_update',
+            _meta: { kiro: { kind: 'context_usage', usagePercentage: 8, breakdown: { a: { tokens: 16_000, percent: 8 } } } },
+          });
+        }, 5);
+        return { result: { success: true } };
+      }
+      return undefined;
+    });
+    const backend = new KiroCliBackend({ pool, binPath: 'kiro-cli' });
+
+    const runRes = await backend.run({
+      cwd: process.cwd(),
+      prompt: 'hello',
+      signal: new AbortController().signal,
+      onUsage: () => {},
+    });
+    const okRes = await backend.compact!({
+      cwd: process.cwd(),
+      sessionId: runRes.sessionId,
+      accountId: 'default',
+      instructions: '保留关键路径',
+      signal: new AbortController().signal,
+    });
+    expect(compactCalls[0]).toEqual({ sessionId: runRes.sessionId, value: '保留关键路径' });
+    expect(okRes).toEqual({ ok: true, before: 50_000, after: 16_000 });
+
+    mode = 'fail';
+    const failRes = await backend.compact!({
+      cwd: process.cwd(),
+      sessionId: runRes.sessionId,
+      accountId: 'default',
+      signal: new AbortController().signal,
+    });
+    expect(failRes.ok).toBe(false);
   });
 });

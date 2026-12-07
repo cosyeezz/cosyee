@@ -146,9 +146,21 @@ describe('CodexTurnTranslator 条目映射', () => {
     expect(tr().push('item/started', item('somethingNew', ''))).toEqual([]);
   });
 
+  it('contextCompaction：翻译为过程可见的 agent_thought_chunk，不污染最终回答与工具计数', () => {
+    const t = tr();
+    const s = t.push('item/started', item('contextCompaction', 'cc1', { startedAtMs: 1, completedAtMs: null }));
+    expect(s).toEqual([{ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: '正在压缩上下文…\n' } }]);
+    const e = t.push('item/completed', item('contextCompaction', 'cc1', { startedAtMs: 1, completedAtMs: 2 }));
+    expect(e).toEqual([{ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: '上下文压缩完成\n' } }]);
+    const f = t.push('item/completed', item('contextCompaction', 'cc2', { status: 'failed' }));
+    expect(f).toEqual([{ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: '上下文压缩失败\n' } }]);
+    expect(t.toolCalls).toBe(0);
+    expect(t.allText).toBe('');
+  });
+
   it('不展示的条目被忽略', () => {
     const t = tr();
-    for (const ty of ['userMessage', 'hookPrompt', 'plan', 'contextCompaction', 'enteredReviewMode', 'exitedReviewMode', 'sleep']) {
+    for (const ty of ['userMessage', 'hookPrompt', 'plan', 'enteredReviewMode', 'exitedReviewMode', 'sleep']) {
       expect(t.push('item/completed', item(ty, 'x1', { text: 'a' }))).toEqual([]);
     }
   });

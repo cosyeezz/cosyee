@@ -128,10 +128,14 @@ export interface RateLimitSnapshot {
 
 // ───────────── 服务端通知 / 请求的方法名 ─────────────
 
+export const THREAD_COMPACT_START = 'thread/compact/start';
+
 export const N = {
   threadStarted: 'thread/started',
   threadTokenUsage: 'thread/tokenUsage/updated',
   threadClosed: 'thread/closed',
+  /** 旧版压缩完成通知（0.174 已废弃，改走 contextCompaction 条目 + turn/completed） */
+  threadCompacted: 'thread/compacted',
   turnStarted: 'turn/started',
   turnCompleted: 'turn/completed',
   turnPlanUpdated: 'turn/plan/updated',

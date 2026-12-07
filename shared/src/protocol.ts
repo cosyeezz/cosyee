@@ -2626,6 +2626,112 @@ function delegateFallbackOf(v: unknown): DelegateRunFallback | null {
 
 export const DELEGATE_ROUTE_SUBTYPE = 'cosyee_delegate_route';
 
+export const DELEGATE_COMPACT_SUBTYPE = 'cosyee_delegate_compact';
+
+export type DelegateCompactPhase = 'triggered' | 'handoff' | 'compacting' | 'compacted' | 'failed' | 'resumed';
+
+/** 委派宿主自动压缩的过程事件（信息级，写进过程记录并推送给前端） */
+export interface DelegateCompactEvent {
+  type: 'system';
+  subtype: typeof DELEGATE_COMPACT_SUBTYPE;
+  parent_tool_use_id: string;
+  phase: DelegateCompactPhase;
+  /** 触发时的上下文 token（phase='triggered' 等） */
+  tokens?: number;
+  /** 压缩前上下文 token */
+  before?: number;
+  /** 压缩后上下文 token */
+  after?: number;
+  /** 原因或补充说明 */
+  detail?: string;
+  /** 交接笔记全文（phase='handoff'） */
+  note?: string;
+  at?: number;
+}
+
+export function delegateCompactEvent(
+  toolUseId: string,
+  info: {
+    phase: DelegateCompactPhase;
+    tokens?: number;
+    before?: number;
+    after?: number;
+    detail?: string;
+    note?: string;
+    at?: number;
+  },
+): DelegateCompactEvent {
+  return {
+    type: 'system',
+    subtype: DELEGATE_COMPACT_SUBTYPE,
+    parent_tool_use_id: toolUseId,
+    phase: info.phase,
+    ...(info.tokens !== undefined ? { tokens: info.tokens } : {}),
+    ...(info.before !== undefined ? { before: info.before } : {}),
+    ...(info.after !== undefined ? { after: info.after } : {}),
+    ...(info.detail !== undefined && info.detail !== '' ? { detail: info.detail } : {}),
+    ...(info.note !== undefined && info.note !== '' ? { note: info.note } : {}),
+    ...(info.at !== undefined ? { at: info.at } : {}),
+  };
+}
+
+export function isDelegateCompactEvent(e: unknown): e is DelegateCompactEvent {
+  if (!e || typeof e !== 'object') return false;
+  const o = e as Record<string, unknown>;
+  return (
+    o.type === 'system' &&
+    o.subtype === DELEGATE_COMPACT_SUBTYPE &&
+    typeof o.parent_tool_use_id === 'string' &&
+    o.parent_tool_use_id.length > 0 &&
+    (o.phase === 'triggered' ||
+      o.phase === 'handoff' ||
+      o.phase === 'compacting' ||
+      o.phase === 'compacted' ||
+      o.phase === 'failed' ||
+      o.phase === 'resumed')
+  );
+}
+
+function fmtCompactTokens(n: number): string {
+  if (n >= 1000) return `${Math.round(n / 1000)}k`;
+  return String(n);
+}
+
+/** 委派宿主压缩事件 → 过程记录显示文本（一行说明；带交接笔记时附全文） */
+export function formatDelegateCompactStep(e: DelegateCompactEvent): string {
+  let line: string;
+  switch (e.phase) {
+    case 'triggered':
+      line = e.tokens !== undefined ? `上下文压缩：已触发（${fmtCompactTokens(e.tokens)} tokens）` : '上下文压缩：已触发';
+      break;
+    case 'handoff':
+      line = '上下文压缩：已生成交接笔记';
+      break;
+    case 'compacting':
+      line = '上下文压缩：正在压缩会话…';
+      break;
+    case 'compacted': {
+      const range =
+        e.before !== undefined && e.after !== undefined
+          ? `（${fmtCompactTokens(e.before)} → ${fmtCompactTokens(e.after)}）`
+          : e.after !== undefined
+            ? `（压缩后 ${fmtCompactTokens(e.after)}）`
+            : '';
+      line = `上下文压缩：已完成${range}`;
+      break;
+    }
+    case 'failed':
+      line = '上下文压缩：失败，后续交由后端原生压缩';
+      break;
+    case 'resumed':
+      line = '上下文压缩：已带交接笔记续接任务';
+      break;
+  }
+  if (e.detail) line += ` — ${e.detail}`;
+  if (e.note) line += `\n\n${e.note}`;
+  return line;
+}
+
 /** 从 system 事件 / 过程记录条目里取出委派路线；不是这种事件或字段不全返回 null */
 export function delegateRouteOf(e: unknown): DelegateRunRoute | null {
   if (!e || typeof e !== 'object') return null;

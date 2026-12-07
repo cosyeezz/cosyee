@@ -1,4 +1,4 @@
-- delegate：委派后端、原则、用量
+- delegate：委派后端、原则、用量、自动压缩
 - conventions：文本措辞、提交方式
 - tailnet：控制器、安装与日志、远程连接
 - accounts：换号、额度、交接、停用、模型映射

@@ -30,15 +30,22 @@ import {
   AcpRpcError,
   type AcpAccountRef,
   type AcpAccountSource,
+  type AcpCompactContext,
   type AcpFlavor,
   type AcpPoolBaseOptions,
   defaultPermissionResult,
 } from './acpPool.js';
+import type { BackendCompactResult } from './backend.js';
 import { delegateInstructions } from './codexAppServer.js';
-import { DELEGATE_AUTO_COMPACT_TOKENS } from './compact.js';
+import { nativeCompactTokens } from './compact.js';
 import { resolveKiroCli } from './kirocli.js';
 import { getDelegateTuning } from './tuning.js';
-import { KiroCliUsageAdapter } from './usage/kirocliUsage.js';
+import {
+  isKiroSummarizationCompleted,
+  KIROCLI_DEFAULT_WINDOW,
+  KiroCliUsageAdapter,
+  kiroContextUsageFromUpdate,
+} from './usage/kirocliUsage.js';
 
 export const KIROCLI_LABEL = 'Kiro CLI';
 export const KIROCLI_AGENT_ID = 'cosyee-delegate';
@@ -47,6 +54,10 @@ export const KIROCLI_EXCLUDED_TOOLS = ['invoke_sub_agent', 'delegate', 'run_work
 export const KIROCLI_SPAWN_ARGS = ['acp', '--agent-engine', 'v3', '--auth-method', 'client'];
 export const NO_KIROCLI_ACCOUNT = '没有可用的 Kiro 账号：请在左下角账号菜单「管理账号」里添加 Kiro 账号';
 export const KIRO_ACCESS_TOKEN_METHOD = '_kiro/auth/getAccessToken';
+export const KIRO_COMPACT_METHOD = '_kiro/session/compact';
+const KIROCLI_COMPACT_TIMEOUT_MS = 120_000;
+const KIROCLI_COMPACT_EVENT_WAIT_MS = 5_000;
+const KIROCLI_COMPACT_USAGE_GRACE_MS = 150;
 
 /** getAccessToken 的应答 */
 export interface KiroAccessTokenReply {
@@ -174,13 +185,16 @@ export function kirocliAgent(prompt: string, model: string): Json {
   };
 }
 
-/** 引擎接受的自动压缩百分比上限（也是它的默认值） */
+/** 引擎接受的自动压缩百分比上限（也是它的默认值；实测超过 80 时 session/new 直接报错） */
 export const KIROCLI_MAX_COMPACT_PERCENT = 80;
 
-/** 把统一的触发点换算成这个窗口下的百分比（两位小数，夹到 [1, 80]）；窗口未知返回 null */
+/**
+ * 把原生兜底触发点（nativeCompactTokens = 窗口 90%，不低于 19 万）换算成这个窗口下的百分比（两位小数，夹到 [1, 80]）；
+ * Kiro CLI 引擎只允许 0–80（超出直接报错），因此 90% 兜底上限夹在 80；窗口未知返回 null。
+ */
 export function kirocliCompactPercent(window: number | null | undefined): number | null {
   if (!window || !Number.isFinite(window) || window <= 0) return null;
-  const pct = Math.round((DELEGATE_AUTO_COMPACT_TOKENS / window) * 10_000) / 100;
+  const pct = Math.round((nativeCompactTokens(window) / window) * 10_000) / 100;
   return Math.min(KIROCLI_MAX_COMPACT_PERCENT, Math.max(1, pct));
 }
 
@@ -480,6 +494,88 @@ export const kirocliAcpFlavor: AcpFlavor = {
         const parsed = JSON.parse(key) as [string, string | null];
         if (parsed[0] === accountId) compactStates.delete(key);
       } catch { /* ignore */ }
+    }
+  },
+
+  async compactSession(ctx: AcpCompactContext): Promise<BackendCompactResult> {
+    const before = ctx.lastContextTokens();
+    const state = compactStateOf(ctx.account);
+    const model = state.sessions.get(ctx.sessionId);
+    const knownWindow = (model ? state.windows.get(model) : undefined) ?? KIROCLI_DEFAULT_WINDOW;
+    let sawCompleted = false;
+    let after: number | undefined;
+    let resolveCompleted: (() => void) | null = null;
+    let resolveUsage: (() => void) | null = null;
+
+    const off = ctx.onSessionUpdate((u) => {
+      ctx.onUpdate?.(u);
+      if (isKiroSummarizationCompleted(u)) {
+        sawCompleted = true;
+        resolveCompleted?.();
+        return;
+      }
+      const cu = kiroContextUsageFromUpdate(u, knownWindow);
+      if (cu) {
+        after = cu.tokens;
+        if (model) noteCompact(ctx.account, state.windows, model, cu.window);
+        if (sawCompleted) resolveUsage?.();
+      }
+    });
+
+    const waitFlag = (ms: number, setResolver: (fn: (() => void) | null) => void): Promise<void> =>
+      new Promise<void>((resolve, reject) => {
+        if (ctx.signal.aborted) return reject(new Error('已取消'));
+        const onAbort = () => {
+          clearTimeout(timer);
+          setResolver(null);
+          reject(new Error('已取消'));
+        };
+        const done = () => {
+          clearTimeout(timer);
+          ctx.signal.removeEventListener('abort', onAbort);
+          setResolver(null);
+          resolve();
+        };
+        const timer = setTimeout(done, ms);
+        setResolver(done);
+        ctx.signal.addEventListener('abort', onAbort, { once: true });
+      });
+
+    try {
+      const params: Json = { sessionId: ctx.sessionId };
+      if (ctx.instructions?.trim()) params.value = ctx.instructions.trim();
+      const res = await ctx.request(KIRO_COMPACT_METHOD, params, { timeoutMs: KIROCLI_COMPACT_TIMEOUT_MS });
+      if (res?.success !== true) {
+        const detail =
+          (typeof res?.error === 'string' && res.error) ||
+          (typeof res?.message === 'string' && res.message) ||
+          'Kiro CLI 拒绝压缩';
+        return { ok: false, ...(before !== undefined ? { before } : {}), detail };
+      }
+      if (!sawCompleted) {
+        await waitFlag(KIROCLI_COMPACT_EVENT_WAIT_MS, (fn) => {
+          resolveCompleted = fn;
+        });
+      }
+      if (sawCompleted && after === undefined) {
+        await waitFlag(KIROCLI_COMPACT_USAGE_GRACE_MS, (fn) => {
+          resolveUsage = fn;
+        });
+      }
+      return {
+        ok: true,
+        ...(before !== undefined ? { before } : {}),
+        ...(after !== undefined ? { after } : {}),
+      };
+    } catch (e) {
+      if (ctx.signal.aborted) throw e;
+      return {
+        ok: false,
+        ...(before !== undefined ? { before } : {}),
+        detail: e instanceof Error ? e.message : String(e),
+      };
+    } finally {
+      off();
     }
   },
 };

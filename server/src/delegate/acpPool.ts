@@ -9,9 +9,9 @@ import { killTree, killTreeSync, spawnSpec } from '../claude/bin.js';
 import { formatSpawnCmd, recordChild } from '../childRegistry.js';
 import { type Json, LineSplitter } from '../transcript.js';
 import { redactSecrets } from './jsonRpc.js';
-import { BackendError, type BackendResult, type BackendRunOptions, type DelegateBackend } from './backend.js';
+import { BackendError, type BackendCompactOptions, type BackendCompactResult, type BackendResult, type BackendRunOptions, type DelegateBackend } from './backend.js';
 import { type UsageAdapter, safePush } from './usage/index.js';
-import { acpMcpServers } from './mcpSync.js';
+import { acpMcpServers, type SyncedMcp } from './mcpSync.js';
 import { BROWSER_CALLER_ENV, newProcessCaller, releaseBrowserCallerId } from '../browser/caller.js';
 
 export interface AcpAccountRef {
@@ -195,6 +195,37 @@ export interface AcpFlavor {
   }): AcpUsageAdapter;
   /** 会话迁移到目标账号后，清理 flavor 自己的内存缓存（如 compactStates / promptBySession） */
   onForgetSession?(accountId: string, sessionId: string): void;
+  /**
+   * 宿主按需压缩（会话空闲时调用）：由 AcpBackend.compact 在持有该会话的进程上调用，等识别到压缩完成再返回。
+   * 未实现 = 该 ACP 后端不支持宿主压缩。
+   */
+  compactSession?(ctx: AcpCompactContext): Promise<BackendCompactResult>;
+}
+
+/** flavor.compactSession 的上下文：会话已在某个常驻进程上加载好且空闲 */
+export interface AcpCompactContext {
+  sessionId: string;
+  account: AcpAccountRef;
+  variant: string;
+  cwd: string;
+  instructions?: string;
+  signal: AbortSignal;
+  /** 向持有该会话的进程发 JSON-RPC 请求（session/prompt、_kiro/session/compact 等） */
+  request(method: string, params: Json, opts?: { timeoutMs?: number }): Promise<Json>;
+  /** 订阅该进程上本会话的 session/update（params.update 原样给出）；返回取消订阅函数 */
+  onSessionUpdate(fn: (update: Json) => void): () => void;
+  /** 本会话最近一次上报的上下文用量（usage_update.used 等，未知为 undefined） */
+  lastContextTokens(): number | undefined;
+  /**
+   * 在持有进程上 await session/close 并从池缓存删除该会话（释放 CLI 的会话锁，供另起进程接管，如 dsh）。
+   * 调用后 request / onSessionUpdate 不再可用；之后下一次 run 会重新 load 该会话。
+   */
+  closeSession(): Promise<void>;
+  /** 按 flavor 的 spawnCommand / spawnEnv / spawnArgs 为该账号构造启动命令（另起临时进程用），extraArgs 追加在末尾 */
+  spawnSpecFor(extraArgs?: string[]): { command: string; args: string[]; env: NodeJS.ProcessEnv; verbatim: boolean };
+  onUpdate?: (update: Json) => void;
+  onUsage?: (point: CachePoint, window: number | null) => void;
+  onWarn?: (message: string) => void;
 }
 
 const isWin = process.platform === 'win32';
@@ -288,6 +319,13 @@ export interface AcpRunOptions extends BackendRunOptions {
   account?: AcpAccountRef;
 }
 
+export interface AcpCompactOptions extends BackendCompactOptions {
+  /** 可执行文件路径 */
+  binPath: string;
+  /** 本次调用使用的账号；不传 = 默认账号 */
+  account?: AcpAccountRef;
+}
+
 export interface AcpModelsOptions {
   /** 可执行文件路径（推荐） */
   binPath?: string;
@@ -353,6 +391,8 @@ interface Session {
   busy: boolean;
   lastUsed: number;
   model?: string;
+  /** 最近一次上报的上下文 token 占用（usage_update.used 或 usageAdapter.contextTokens） */
+  lastContextTokens?: number;
 }
 
 interface Pending {
@@ -427,6 +467,8 @@ class AcpProc {
   readonly sessions = new Map<string, Session>();
   /** 正在 prompt 的会话 -> update 回调；没有监听者的 update（比如 load 回放）直接丢弃 */
   readonly listeners = new Map<string, (u: Json) => void>();
+  /** 按会话订阅 session/update（如 compactSession），可与 listeners 并存 */
+  readonly updateSubs = new Map<string, Set<(u: Json) => void>>();
   /** sessionId -> 本轮被我们拒绝的工具调用描述（promptOnce 开始时清空，结束时取走） */
   readonly rejections = new Map<string, string[]>();
   lastActivity: number;
@@ -547,6 +589,19 @@ class AcpProc {
     if (this.sessions.size === 0) this.emptySince = this.ctx.now();
   }
 
+  subscribeUpdate(sid: string, fn: (u: Json) => void): () => void {
+    let set = this.updateSubs.get(sid);
+    if (!set) {
+      set = new Set();
+      this.updateSubs.set(sid, set);
+    }
+    set.add(fn);
+    return () => {
+      set!.delete(fn);
+      if (set!.size === 0) this.updateSubs.delete(sid);
+    };
+  }
+
   /** 发请求；timeoutMs 缺省用全局，0 表示不设超时（prompt）；signal 中止时立即以「已取消」失败（不再等回复） */
   request(method: string, params: Json, timeoutMs = this.ctx.requestTimeoutMs, signal?: AbortSignal): Promise<Json> {
     if (this.dead) return Promise.reject(this.deathError ?? new Error('委派进程已退出'));
@@ -634,7 +689,19 @@ class AcpProc {
     const sid = params?.sessionId;
     const update = params?.update;
     if (typeof sid !== 'string' || !update || typeof update !== 'object') return;
+    if (update.sessionUpdate === 'usage_update' && typeof update.used === 'number' && Number.isFinite(update.used) && update.used > 0) {
+      const s = this.sessions.get(sid);
+      if (s) s.lastContextTokens = update.used;
+    }
     this.listeners.get(sid)?.(update);
+    const subs = this.updateSubs.get(sid);
+    if (subs) {
+      for (const fn of [...subs]) {
+        try {
+          fn(update);
+        } catch { /* 订阅方出错不影响进程 */ }
+      }
+    }
   }
 
   /** 记下被我们拒绝的工具调用，并给它补一个失败结果（有的 CLI 被拒后不再发这个工具的结束事件，界面会一直转圈） */
@@ -715,6 +782,7 @@ class AcpProc {
       p.reject(err);
     }
     this.pending.clear();
+    this.updateSubs.clear();
     if (!this.exited && this.proc.pid) {
       try {
         (opts.sync ? this.ctx.killSync : this.ctx.kill)(this.proc.pid);
@@ -1251,7 +1319,7 @@ export class AcpPool {
             await lease.proc.request('session/close', { sessionId: sid }).catch(() => {});
             lease.proc.deleteSession(sid);
             if (o.signal.aborted) throw cancelled();
-            lastSessionRes = await this.loadSession(lease.proc, sid, binPath, o);
+            lastSessionRes = await this.loadSession(lease.proc, sid, binPath, { cwd: o.cwd, signal: o.signal, mcpServers: o.mcpServers, runOptions: o });
             continue;
           }
           const resultErr = this.flavor.resultError?.(out.result, account);
@@ -1269,7 +1337,7 @@ export class AcpPool {
           lease = await this.acquireSlot(binPath, o.cwd, account, o.signal, sid, variant);
           reportPid(lease.proc);
           if (o.signal.aborted) throw cancelled();
-          lastSessionRes = await this.loadSession(lease.proc, sid, binPath, o);
+          lastSessionRes = await this.loadSession(lease.proc, sid, binPath, { cwd: o.cwd, signal: o.signal, mcpServers: o.mcpServers, runOptions: o });
           const crashBase = CRASH_RETRY_PREFIX + o.prompt;
           promptText = this.flavor.preparePromptText
             ? this.flavor.preparePromptText(crashBase, { runOptions: o, isNewSession: !o.sessionId, isCrashRetry: true })
@@ -1296,7 +1364,7 @@ export class AcpPool {
             lease = await this.acquireSlot(binPath, o.cwd, account, o.signal, sid, variant);
             reportPid(lease.proc);
             if (o.signal.aborted) throw cancelled();
-            lastSessionRes = await this.loadSession(lease.proc, sid, binPath, o);
+            lastSessionRes = await this.loadSession(lease.proc, sid, binPath, { cwd: o.cwd, signal: o.signal, mcpServers: o.mcpServers, runOptions: o });
           }
           continue;
         }
@@ -1321,7 +1389,7 @@ export class AcpPool {
           lease = await this.acquireSlot(binPath, o.cwd, account, o.signal, sid, variant);
           reportPid(lease.proc);
           if (o.signal.aborted) throw cancelled();
-          lastSessionRes = await this.loadSession(lease.proc, sid, binPath, o);
+          lastSessionRes = await this.loadSession(lease.proc, sid, binPath, { cwd: o.cwd, signal: o.signal, mcpServers: o.mcpServers, runOptions: o });
         }
       }
     } catch (e) {
@@ -1368,7 +1436,7 @@ export class AcpPool {
       s.busy = true;
       return { sid: id };
     }
-    const res = await this.loadSession(proc, id, binPath, o);
+    const res = await this.loadSession(proc, id, binPath, { cwd: o.cwd, signal: o.signal, mcpServers: o.mcpServers, runOptions: o });
     return { sid: id, res };
   }
 
@@ -1399,12 +1467,17 @@ export class AcpPool {
     return { sid, res, model: this.noteModels(binPath, proc.account.id, this.modelsOf(res), true) };
   }
 
-  private async loadSession(proc: AcpProc, id: string, binPath: string, o: AcpRunOptions): Promise<Json> {
+  private async loadSession(
+    proc: AcpProc,
+    id: string,
+    binPath: string,
+    o: { cwd: string; signal: AbortSignal; mcpServers?: readonly SyncedMcp[]; runOptions?: AcpRunOptions },
+  ): Promise<Json> {
     // 先占位（busy），避免同 id 并发时重复 load
     const sess: Session = { busy: true, lastUsed: this.now() };
     proc.setSession(id, sess);
     try {
-      const extra = this.flavor.loadSessionParams?.({ sessionId: id, cwd: o.cwd, account: proc.account, runOptions: o });
+      const extra = this.flavor.loadSessionParams?.({ sessionId: id, cwd: o.cwd, account: proc.account, runOptions: o.runOptions });
       const params: Json = {
         sessionId: id,
         cwd: o.cwd,
@@ -1516,6 +1589,10 @@ export class AcpPool {
       } catch { /* 展示出错不影响执行 */ }
       if (usageAdapter && (t === 'usage_update' || t === 'tool_call' || usageAdapter.wants?.(t))) {
         for (const pt of safePush(usageAdapter, u)) {
+          if (typeof pt.contextTokens === 'number' && Number.isFinite(pt.contextTokens) && pt.contextTokens > 0) {
+            const s = proc.sessions.get(sid);
+            if (s) s.lastContextTokens = pt.contextTokens;
+          }
           try {
             const reasoning = usageAdapter.reasoningOf?.(pt.id);
             if (reasoning && reasoning > 0) o.onUsage?.(pt, usageAdapter.window(), { reasoning });
@@ -1824,6 +1901,168 @@ export class AcpPool {
     }
   }
 
+  /** 在持有进程上 await session/close，再从 proc.sessions 删除（供 compact 等需要释放会话锁的场景） */
+  private async closeSessionOnProc(proc: AcpProc, sessionId: string, signal?: AbortSignal): Promise<void> {
+    if (!proc.dead && proc.sessions.has(sessionId)) {
+      try {
+        await proc.request('session/close', { sessionId }, this.requestTimeoutMs, signal);
+      } catch (e) {
+        if (signal?.aborted) throw cancelled();
+        // 即使 CLI 不支持或关闭报错，仍从缓存删除，避免残留脏会话
+      } finally {
+        proc.deleteSession(sessionId);
+      }
+    } else {
+      proc.deleteSession(sessionId);
+    }
+  }
+
+  /** 对空闲会话执行宿主按需压缩：找到或加载会话，标 busy 防止并发，调 flavor.compactSession，结束恢复空闲 */
+  async compact(o: AcpCompactOptions): Promise<BackendCompactResult> {
+    const compactSession = this.flavor.compactSession;
+    if (!compactSession) return { ok: false, detail: `${this.flavor.label} 不支持宿主压缩` };
+    if (o.signal.aborted) throw cancelled();
+    const account = o.account ?? DEFAULT_ACP_ACCOUNT;
+
+    // 若会话已在某个存活进程里，沿用它的 variant；若正忙则直接拒绝
+    let variant = '';
+    for (const bucket of this.buckets.values()) {
+      if (bucket.accountId !== account.id) continue;
+      const owner = bucket.procs.find((p) => !p.dead && p.sessions.has(o.sessionId));
+      if (owner) {
+        if (owner.sessions.get(o.sessionId)!.busy) {
+          return { ok: false, detail: '会话正在执行中' };
+        }
+        variant = owner.variant;
+        break;
+      }
+    }
+
+    let lease: Lease;
+    try {
+      lease = await this.acquireSlot(o.binPath, o.cwd, account, o.signal, o.sessionId, variant);
+    } catch (e) {
+      if (o.signal.aborted || (e instanceof Error && e.message === '已取消')) throw cancelled();
+      return { ok: false, detail: errMsg(e) };
+    }
+
+    const proc = lease.proc;
+    let markedBusy = false;
+    const unsubs: Array<() => void> = [];
+    const cleanupSubs = () => {
+      for (const off of unsubs.splice(0)) off();
+    };
+    try {
+      const existing = proc.sessions.get(o.sessionId);
+      if (existing) {
+        if (existing.busy) return { ok: false, detail: '会话正在执行中' };
+        existing.busy = true;
+        markedBusy = true;
+      } else {
+        try {
+          await this.loadSession(proc, o.sessionId, o.binPath, { cwd: o.cwd, signal: o.signal });
+        } catch (e) {
+          if (o.signal.aborted || (e instanceof Error && e.message === '已取消')) throw cancelled();
+          return { ok: false, detail: errMsg(e) };
+        }
+        markedBusy = true;
+      }
+
+      await this.waitCancelSettle(this.cancelKey(account.id, o.sessionId), o.signal);
+
+      let closed = false;
+      let savedLastTokens = proc.sessions.get(o.sessionId)?.lastContextTokens;
+      const ctx: AcpCompactContext = {
+        sessionId: o.sessionId,
+        account,
+        variant: proc.variant,
+        cwd: o.cwd,
+        instructions: o.instructions,
+        signal: o.signal,
+        request: (method, params, opts) => {
+          if (closed) return Promise.reject(new Error('会话已关闭'));
+          return proc.request(method, params, opts?.timeoutMs, o.signal);
+        },
+        onSessionUpdate: (fn) => {
+          if (closed) return () => {};
+          const off = proc.subscribeUpdate(o.sessionId, fn);
+          unsubs.push(off);
+          return () => {
+            off();
+            const i = unsubs.indexOf(off);
+            if (i >= 0) unsubs.splice(i, 1);
+          };
+        },
+        lastContextTokens: () => {
+          const cur = proc.sessions.get(o.sessionId)?.lastContextTokens;
+          if (cur !== undefined) savedLastTokens = cur;
+          return cur ?? savedLastTokens;
+        },
+        closeSession: async () => {
+          if (closed) return;
+          savedLastTokens = proc.sessions.get(o.sessionId)?.lastContextTokens ?? savedLastTokens;
+          closed = true;
+          cleanupSubs();
+          await this.closeSessionOnProc(proc, o.sessionId, o.signal);
+        },
+        spawnSpecFor: (extraArgs) => {
+          const baseArgs = this.flavor.spawnArgs(account, proc.variant);
+          const args = extraArgs?.length ? [...baseArgs, ...extraArgs] : baseArgs;
+          const spec = this.flavor.spawnCommand ? this.flavor.spawnCommand(o.binPath, args) : spawnSpec(o.binPath, args);
+          const env = { ...(this.flavor.spawnEnv ? this.flavor.spawnEnv(account, proc.variant) : process.env) };
+          return { command: spec.command, args: spec.args, env, verbatim: spec.verbatim };
+        },
+        onUpdate: o.onUpdate
+          ? (u) => {
+              try {
+                o.onUpdate!(u);
+              } catch { /* 展示出错不影响压缩 */ }
+            }
+          : undefined,
+        onUsage: o.onUsage
+          ? (pt, win) => {
+              try {
+                o.onUsage!(pt, win);
+              } catch { /* 用量回调出错不影响压缩 */ }
+            }
+          : undefined,
+        onWarn: o.onWarn
+          ? (msg) => {
+              try {
+                o.onWarn!(msg);
+              } catch { /* 告警出错不影响压缩 */ }
+            }
+          : undefined,
+      };
+
+      const ab = abortPromise(o.signal);
+      try {
+        const res = await Promise.race([
+          compactSession(ctx).then((r) => ({ t: 'ok' as const, r })),
+          ab.p,
+        ]);
+        if (res === 'abort') throw cancelled();
+        return res.r;
+      } catch (e) {
+        if (o.signal.aborted || (e instanceof Error && e.message === '已取消')) throw cancelled();
+        return { ok: false, detail: errMsg(e) };
+      } finally {
+        ab.off();
+      }
+    } finally {
+      cleanupSubs();
+      if (markedBusy) {
+        const s = proc.sessions.get(o.sessionId);
+        if (s) {
+          s.busy = false;
+          s.lastUsed = this.now();
+        }
+      }
+      proc.lastActivity = this.now();
+      lease.release();
+    }
+  }
+
   /** 会话迁移到目标账号后，让目标账号进程池里该会话的内存缓存失效，并通知 flavor 清理缓存 */
   forgetSession(accountId: string, sessionId: string): void {
     if (!sessionId) return;
@@ -1882,6 +2121,7 @@ export interface AcpBackendOptions {
 export class AcpBackend implements DelegateBackend {
   readonly id: string;
   readonly label: string;
+  readonly compact?: (o: BackendCompactOptions) => Promise<BackendCompactResult>;
   protected readonly flavor: AcpFlavor;
   protected readonly pool: AcpPool;
   private readonly fixedPath: string | null | undefined;
@@ -1896,6 +2136,21 @@ export class AcpBackend implements DelegateBackend {
     this.fixedPath = opts.binPath;
     this.resolveFn = opts.resolve ?? opts.flavor.resolveBin ?? (() => null);
     this.accounts = opts.accounts;
+    if (opts.flavor.compactSession) {
+      this.compact = (o) => this.compactImpl(o);
+    }
+  }
+
+  private async compactImpl(o: BackendCompactOptions): Promise<BackendCompactResult> {
+    const binPath = this.getPath();
+    if (!binPath) return { ok: false, detail: this.cliMissingMessage() };
+    let account: AcpAccountRef;
+    try {
+      account = this.resolveAccount(o.accountId);
+    } catch (e) {
+      return { ok: false, detail: errMsg(e) };
+    }
+    return this.pool.compact({ ...o, binPath, account });
   }
 
   protected getPath(): string | null {

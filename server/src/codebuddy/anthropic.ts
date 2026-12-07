@@ -180,13 +180,17 @@ const BILLING_HEADER_RE = /^\s*x-anthropic-billing-header:/i;
 const IDENTITY_PREFIX_RE = /^(\s*You are Claude Code, )Anthropic's official CLI for Claude/;
 const IDENTITY_REWRITE = '$1an interactive CLI coding agent';
 
+/** DeepSeek Harness（dsh ACP）的系统提示默认以这句身份声明开头，上游同样拒收（HTTP 400 code 11128）；改写成不带 harness 名的同义句 */
+const DSH_IDENTITY_PREFIX_RE = /^(\s*You are an AI agent)\s+powered by DeepSeek Harness/i;
+const DSH_IDENTITY_REWRITE = '$1';
+
 /** system（字符串或 text 块数组）→ 系统提示文字，去掉计费元数据块，改写上游拒收的开头身份句 */
 function systemTextFor(v: unknown): string {
   let text: string;
   if (typeof v === 'string') text = BILLING_HEADER_RE.test(v) && !v.includes('\n') ? '' : v;
   else if (Array.isArray(v)) text = textOf(v.filter((b) => !(typeof rec(b)?.text === 'string' && BILLING_HEADER_RE.test(rec(b)!.text as string))));
   else return '';
-  return text.replace(IDENTITY_PREFIX_RE, IDENTITY_REWRITE);
+  return text.replace(IDENTITY_PREFIX_RE, IDENTITY_REWRITE).replace(DSH_IDENTITY_PREFIX_RE, DSH_IDENTITY_REWRITE);
 }
 
 /** messages → NativeMessage[]：tool_result 提到同一条 user 消息的最前面，缺结果的工具调用补一条错误结果 */

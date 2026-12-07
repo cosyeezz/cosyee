@@ -103,7 +103,38 @@ export class BackendError extends Error {
   }
 }
 
+/** 宿主发起的按需压缩：会话此时空闲（本轮已中断、交接轮已结束） */
+export interface BackendCompactOptions {
+  /** 会话原工作目录（dsh resume 必须与原会话一致） */
+  cwd: string;
+  sessionId: string;
+  accountId: string;
+  /** 压缩时附加给摘要的指示（支持的后端带上，不支持的忽略） */
+  instructions?: string;
+  signal: AbortSignal;
+  /** 压缩过程中的 session/update 形状进度（可选，写进委派过程记录） */
+  onUpdate?: (update: Json) => void;
+  /** 压缩产生的用量（如摘要请求）；window 为模型上下文窗口 */
+  onUsage?: (point: CachePoint, window: number | null) => void;
+  onWarn?: (message: string) => void;
+}
+
+export interface BackendCompactResult {
+  /** true = 识别到压缩完成（后端完成事件 / 用量回落） */
+  ok: boolean;
+  /** 压缩前后上下文 token（后端报告了才有） */
+  before?: number;
+  after?: number;
+  /** 失败原因或补充说明（写进过程记录） */
+  detail?: string;
+}
+
 export interface DelegateBackend {
+  /**
+   * 对空闲会话做一次按需压缩，等到识别出完成再返回（超时 / 失败返回 ok:false，不抛错；取消时可抛）。
+   * 未实现 = 该后端不支持宿主压缩，只靠它自己的自动压缩。
+   */
+  compact?(o: BackendCompactOptions): Promise<BackendCompactResult>;
   /** 稳定 id，存进配置与任务映射（如 'agy'） */
   readonly id: string;
   /** 界面显示名（如 'Antigravity'）；不给模型看 */

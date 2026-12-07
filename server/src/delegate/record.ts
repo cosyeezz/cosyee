@@ -6,6 +6,7 @@ import path from 'node:path';
 import {
   type CachePoint,
   COSYEE_USAGE_SUBTYPE,
+  DELEGATE_COMPACT_SUBTYPE,
   DELEGATE_ROUTE_SUBTYPE,
   type DelegateAccountGroup,
   type DelegateJobState,
@@ -58,6 +59,8 @@ export interface PersistedJob {
   toolCalls?: number;
   /** 原为前台委派，因服务重启转为后台续跑 */
   wasForeground?: boolean;
+  /** 最近一次宿主自动压缩的交接笔记（随任务持久化，不写入项目目录） */
+  compactNote?: string;
 }
 
 export interface PersistedJobs {
@@ -355,6 +358,19 @@ export class DelegateRecorder {
           subtype: e.subtype,
           parent_tool_use_id: e.parent_tool_use_id,
           message: e.message,
+          ...(e.at !== undefined ? { at: e.at } : {}),
+        });
+      } else if (e.type === 'system' && e.subtype === DELEGATE_COMPACT_SUBTYPE) {
+        this.append(r, {
+          type: e.type,
+          subtype: e.subtype,
+          parent_tool_use_id: e.parent_tool_use_id,
+          phase: e.phase,
+          ...(e.tokens !== undefined ? { tokens: e.tokens } : {}),
+          ...(e.before !== undefined ? { before: e.before } : {}),
+          ...(e.after !== undefined ? { after: e.after } : {}),
+          ...(e.detail !== undefined ? { detail: e.detail } : {}),
+          ...(e.note !== undefined ? { note: e.note } : {}),
           ...(e.at !== undefined ? { at: e.at } : {}),
         });
       } else if (e.type === 'stream_event') this.stream(r, e);
@@ -782,6 +798,9 @@ export class DelegateRecorder {
           ...(skills && skills.length ? { skills } : {}),
           ...(toolCalls !== undefined ? { toolCalls } : {}),
           ...(wasForeground ? { wasForeground } : {}),
+          ...(typeof (j as Partial<PersistedJob>).compactNote === 'string' && (j as Partial<PersistedJob>).compactNote
+            ? { compactNote: (j as Partial<PersistedJob>).compactNote }
+            : {}),
         });
       }
       const parseNotifications = (list: unknown, requireResultId = false): DelegateNotification[] => {

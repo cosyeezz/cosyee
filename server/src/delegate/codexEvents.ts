@@ -457,11 +457,15 @@ export class CodexTurnTranslator {
         if (completed) this.endTool(out, id, item.success === false || FAILED_STATUS.has(String(item.status)), { rawOutput: clipTail(JSON.stringify(item.contentItems ?? '')) });
         return out;
       }
+      case 'contextCompaction': {
+        if (!completed) return [this.chunk('agent_thought_chunk', '正在压缩上下文…\n')];
+        const failed = FAILED_STATUS.has(String(item.status));
+        return [this.chunk('agent_thought_chunk', failed ? '上下文压缩失败\n' : '上下文压缩完成\n')];
+      }
       // 不展示的条目
       case 'userMessage':
       case 'hookPrompt':
       case 'plan':
-      case 'contextCompaction':
       case 'enteredReviewMode':
       case 'exitedReviewMode':
       case 'sleep':

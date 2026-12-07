@@ -3,7 +3,7 @@
 //   实时：cosyee_user 开轮、result 收尾；历史：真实用户消息开轮，system/turn_duration 收尾（没有就在下一轮开始或文件结束时收尾）。
 // 历史里每条条目只含一个 content block（同 message.id 分多行），与流式 index 一致，直接复用 applyAssistantMessage。
 
-import { isCosyeeUsageEvent, parseDelegateNotification, type CachePoint, type DelegateNotification, type SessionMeta, type Turn } from '@cosyee/shared';
+import { formatDelegateCompactStep, isCosyeeUsageEvent, isDelegateCompactEvent, parseDelegateNotification, type CachePoint, type DelegateNotification, type SessionMeta, type Turn } from '@cosyee/shared';
 import {
   addUserSkill,
   applyAssistantMessage,
@@ -339,6 +339,11 @@ function processEntries(
           const pt: CachePoint = basePt.at === undefined && at > 0 ? { ...basePt, at } : basePt;
           pushCachePoint((ctx.meta.cache ??= []), pt);
           if (raw.window !== undefined) ctx.contextWindow = raw.window;
+          break;
+        }
+        if (sub && isDelegateCompactEvent(raw)) {
+          if (!ctx.cur) openTurn(ctx, '', at);
+          ctx.cur!.turn.steps.push({ kind: 'text', text: formatDelegateCompactStep(raw) });
           break;
         }
         if (raw.subtype === 'compact_boundary') {

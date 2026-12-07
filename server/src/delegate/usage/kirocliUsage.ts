@@ -55,6 +55,28 @@ export function kiroTurnCredits(summaries: unknown): number {
   return sum;
 }
 
+/** 判断一条 session/update 是否为 Kiro 压缩完成事件（_meta.kiro.kind === 'summarization_completed'） */
+export function isKiroSummarizationCompleted(raw: unknown): boolean {
+  if (!isObj(raw) || raw.sessionUpdate !== 'session_info_update') return false;
+  const meta = isObj(raw._meta) && isObj(raw._meta.kiro) ? raw._meta.kiro : null;
+  return meta?.kind === 'summarization_completed';
+}
+
+/** 从 Kiro context_usage 事件估算上下文占用（百分比、窗口与估算 token 数） */
+export function kiroContextUsageFromUpdate(
+  raw: unknown,
+  fallbackWindow = KIROCLI_DEFAULT_WINDOW,
+): { percent: number; window: number; tokens: number } | null {
+  if (!isObj(raw) || raw.sessionUpdate !== 'session_info_update') return null;
+  const meta = isObj(raw._meta) && isObj(raw._meta.kiro) ? raw._meta.kiro : null;
+  if (!meta || meta.kind !== 'context_usage') return null;
+  const p = typeof meta.usagePercentage === 'number' && Number.isFinite(meta.usagePercentage) ? meta.usagePercentage : null;
+  if (p === null) return null;
+  const percent = Math.max(0, Math.min(100, p));
+  const w = kiroWindowFromBreakdown(meta.breakdown) ?? (fallbackWindow > 0 ? fallbackWindow : KIROCLI_DEFAULT_WINDOW);
+  return { percent, window: w, tokens: Math.round((percent / 100) * w) };
+}
+
 export interface KiroCliUsageAdapterOptions {
   sessionId: string;
   model?: string | null;
@@ -62,12 +84,15 @@ export interface KiroCliUsageAdapterOptions {
   window?: number | null;
   /** 推算出窗口时回调（和默认值相同也回调：调用方要区分实测值和默认值），供下次复用 */
   onWindow?: (w: number) => void;
+  /** 收到 summarization_completed 事件时回调（不影响 credits 用量口径） */
+  onSummarizationCompleted?: (meta: Record<string, unknown>) => void;
 }
 
 export class KiroCliUsageAdapter implements UsageAdapter {
   private readonly sessionId: string;
   private readonly model: string | null;
   private readonly onWindow?: (w: number) => void;
+  private readonly onSummarizationCompleted?: (meta: Record<string, unknown>) => void;
   private ctxWindow: number;
   private reportedWindow: number | null = null;
   private ctxPercent: number | null = null;
@@ -80,6 +105,7 @@ export class KiroCliUsageAdapter implements UsageAdapter {
     this.model = opts.model || null;
     this.ctxWindow = opts.window && opts.window > 0 ? opts.window : KIROCLI_DEFAULT_WINDOW;
     this.onWindow = opts.onWindow;
+    this.onSummarizationCompleted = opts.onSummarizationCompleted;
   }
 
   window(): number | null {
@@ -116,6 +142,12 @@ export class KiroCliUsageAdapter implements UsageAdapter {
       }
       const p = typeof meta.usagePercentage === 'number' && Number.isFinite(meta.usagePercentage) ? meta.usagePercentage : null;
       if (p !== null) this.ctxPercent = Math.max(0, Math.min(100, p));
+      return [];
+    }
+    if (meta.kind === 'summarization_completed') {
+      try {
+        this.onSummarizationCompleted?.(meta);
+      } catch { /* ignore */ }
       return [];
     }
     if (meta.kind !== 'turn_completion') return [];

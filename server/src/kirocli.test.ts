@@ -20,7 +20,13 @@ import {
   setKiroCliAuth,
 } from './delegate/kirocliAcp.js';
 import { KiroCli, parseKiroCliUpdateCheck } from './delegate/kirocliCli.js';
-import { KiroCliUsageAdapter, kiroTurnCredits, kiroWindowFromBreakdown } from './delegate/usage/kirocliUsage.js';
+import {
+  isKiroSummarizationCompleted,
+  KiroCliUsageAdapter,
+  kiroContextUsageFromUpdate,
+  kiroTurnCredits,
+  kiroWindowFromBreakdown,
+} from './delegate/usage/kirocliUsage.js';
 import { KiroTokenSource, normalizeProvider, parseExpiresAt, pickExportedCredential, readKiroApiKey, toAccessToken } from './kiro/accessToken.js';
 import { KirocliAccountSource, kirocliHomeOf } from './accounts/kirocli-env.js';
 import { windowRequestBackends } from './ledger/windows.js';
@@ -358,6 +364,30 @@ describe('用量', () => {
     expect(a.push(done('t', 1))[0]!.contextTokens).toBe(20_000);
   });
 
+  it('summarization_completed：触发回调但不产生 credits 点、不干扰工具与后续 turn_completion', () => {
+    const events: Record<string, unknown>[] = [];
+    const a = new KiroCliUsageAdapter({
+      sessionId: 'S',
+      model: 'auto',
+      onSummarizationCompleted: (m) => events.push(m),
+    });
+    const sumEvt = {
+      sessionUpdate: 'session_info_update',
+      _meta: { kiro: { kind: 'summarization_completed', summaryLength: 420 } },
+    };
+    expect(isKiroSummarizationCompleted(sumEvt)).toBe(true);
+    expect(isKiroSummarizationCompleted(done('t1', 0.1))).toBe(false);
+    expect(a.push({ sessionUpdate: 'tool_call', toolCallId: 'c1' })).toEqual([]);
+    expect(a.push(sumEvt)).toEqual([]);
+    expect(events).toEqual([{ kind: 'summarization_completed', summaryLength: 420 }]);
+    // 之后的 context_usage 与 turn_completion 仍正常记账且保留 pendingTools
+    expect(kiroContextUsageFromUpdate(ctx(12.5), 200_000)).toEqual({ percent: 12.5, window: 200_000, tokens: 25_000 });
+    expect(a.push(ctx(12.5))).toEqual([]);
+    const pts = a.push(done('t1', 0.05));
+    expect(pts).toHaveLength(1);
+    expect(pts[0]).toMatchObject({ credits: 0.05, tools: ['c1'], contextTokens: 125_000 });
+  });
+
   it('credits 合计只算 credit 单位', () => {
     expect(kiroTurnCredits([{ unit: 'credit', usage: 0.1 }, { unit: 'Credits', usage: 0.2 }, { unit: 'token', usage: 99 }])).toBeCloseTo(0.3);
     expect(kiroTurnCredits(null)).toBe(0);
@@ -408,20 +438,20 @@ describe('自动压缩触发点', () => {
       ensureModels: async () => undefined,
     } as never);
 
-  it('百分比 = 触发点 / 窗口，两位小数，夹到 [1, 80]；窗口未知返回 null', () => {
-    expect(kirocliCompactPercent(1_000_000)).toBe(19);
-    expect(kirocliCompactPercent(1_048_576)).toBe(18.12);
-    expect(kirocliCompactPercent(400_000)).toBe(47.5);
-    expect(kirocliCompactPercent(256_000)).toBe(74.22);
+  it('百分比 = nativeCompactTokens(窗口) / 窗口，两位小数，夹到 [1, 80]（引擎上限）；窗口未知返回 null', () => {
+    expect(kirocliCompactPercent(1_000_000)).toBe(80);
+    expect(kirocliCompactPercent(1_048_576)).toBe(80);
+    expect(kirocliCompactPercent(400_000)).toBe(80);
+    expect(kirocliCompactPercent(256_000)).toBe(80);
     expect(kirocliCompactPercent(200_000)).toBe(80);
-    expect(kirocliCompactPercent(100_000_000)).toBe(1);
+    expect(kirocliCompactPercent(100_000_000)).toBe(80);
     expect(kirocliCompactPercent(null)).toBeNull();
     expect(kirocliCompactPercent(0)).toBeNull();
   });
 
   it('会话级设置合并进 _meta.kiro（智能体定义保留）；没有百分比就不带 settings', () => {
-    const meta = kirocliSessionMeta('P', 'auto', 19) as { kiro: Record<string, unknown> };
-    expect(meta.kiro).toMatchObject({ modeId: KIROCLI_AGENT_ID, settings: { compaction: on(19) } });
+    const meta = kirocliSessionMeta('P', 'auto', 80) as { kiro: Record<string, unknown> };
+    expect(meta.kiro).toMatchObject({ modeId: KIROCLI_AGENT_ID, settings: { compaction: on(80) } });
     expect(meta.kiro.customAgents).toHaveLength(1);
     expect(kirocliSessionMeta('P', 'auto').kiro).not.toHaveProperty('settings');
     expect(kirocliSessionMeta('P', 'auto', null).kiro).not.toHaveProperty('settings');
@@ -430,8 +460,7 @@ describe('自动压缩触发点', () => {
   it('没实测过：只有 claude-* 按模型 id 推算窗口，其它保留引擎默认', () => {
     const a = account();
     for (const m of [undefined, 'auto', 'glm-5', 'deepseek-3.2']) expect(compactionOf(newParams(a, m))).toBeUndefined();
-    expect(compactionOf(newParams(a, 'claude-sonnet-5'))).toEqual(on(19));
-    // 推算出来是 200k：夹到 80，和引擎默认一样
+    expect(compactionOf(newParams(a, 'claude-sonnet-5'))).toEqual(on(80));
     expect(compactionOf(newParams(a, 'claude-sonnet-4.5'))).toEqual(on(80));
   });
 
@@ -441,8 +470,8 @@ describe('自动压缩触发点', () => {
     measure(a, 'claude-sonnet-4.5', 1_000_000);
     measure(a, 'glm-5', 200_000);
     const check = () => {
-      expect(compactionOf(newParams(a))).toEqual(on(19));
-      expect(compactionOf(newParams(a, 'claude-sonnet-4.5'))).toEqual(on(19));
+      expect(compactionOf(newParams(a))).toEqual(on(80));
+      expect(compactionOf(newParams(a, 'claude-sonnet-4.5'))).toEqual(on(80));
       expect(compactionOf(newParams(a, 'glm-5'))).toEqual(on(80));
       expect(compactionOf(newParams(a, 'qwen3-coder-next'))).toBeUndefined();
       expect(compactionOf(newParams({ ...a, id: 'other', dir: path.join(tmp, 'other') }))).toBeUndefined();
@@ -460,9 +489,9 @@ describe('自动压缩触发点', () => {
     await openSession(a, 'sess-a', 'auto');
     await openSession(a, 'sess-g', 'glm-5');
     resetKirocliState();
-    expect(compactionOf(loadParams(a, 'sess-a', 'glm-5'))).toEqual(on(19));
+    expect(compactionOf(loadParams(a, 'sess-a', 'glm-5'))).toEqual(on(80));
     expect(compactionOf(loadParams(a, 'sess-g', 'auto'))).toBeUndefined();
-    expect(compactionOf(loadParams(a, 'sess-unknown', 'claude-sonnet-5'))).toEqual(on(19));
+    expect(compactionOf(loadParams(a, 'sess-unknown', 'claude-sonnet-5'))).toEqual(on(80));
     expect(compactionOf(loadParams(a, 'sess-unknown'))).toBeUndefined();
   });
 });

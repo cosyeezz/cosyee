@@ -5,18 +5,21 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { BackendError } from './delegate/backend.js';
 import { NATIVE_SUBAGENT_TOOLS } from './delegate/mcp.js';
 import { roleText } from './delegate/texts.js';
-import { claudeModelDisplayName, type ApiModelMap, type CliModel } from '@cosyee/shared';
+import { claudeModelDisplayName, type ApiModelMap, type CachePoint, type CliModel } from '@cosyee/shared';
 import type { ApiConfig } from './accounts/api-config.js';
 import {
+  buildClaudeCompactArgs,
   buildClaudeDelegateArgs,
   CLAUDE_DELEGATE_DISALLOWED_TOOLS,
   ClaudeBackend,
+  claudeNativeCompactWindow,
   ClaudeStreamTranslator,
   isAuthRetry,
   kiroModelCheck,
   mapDefaultModel,
   mappedDelegateModels,
   mapSupportsModel,
+  parseCompactBoundary,
   resolveClaudeDelegateParams,
 } from './delegate/claudeBackend.js';
 import type { Json } from './transcript.js';
@@ -188,6 +191,32 @@ describe('ClaudeStreamTranslator（stream-json -> ACP update）', () => {
     const errRes2 = tr.push({ type: 'result', subtype: 'error_during_execution', is_error: true, result: 'Invalid API key · Please run /login' });
     expect(errRes2.result).toMatchObject({ isError: true, errorMessage: 'Invalid API key · Please run /login' });
   });
+
+  it('识别主线程 compact_boundary，忽略带 parent_tool_use_id 的子代理 boundary', () => {
+    const tr = new ClaudeStreamTranslator();
+
+    const mainStep = tr.push({
+      type: 'system',
+      subtype: 'compact_boundary',
+      session_id: 'sid-cb',
+      compact_metadata: { trigger: 'auto', pre_tokens: 192000, post_tokens: 18400, cumulative_dropped_tokens: 173600 },
+    });
+    expect(mainStep.sessionId).toBe('sid-cb');
+    expect(mainStep.compactBoundary).toEqual({ trigger: 'auto', before: 192000, after: 18400 });
+    expect(mainStep.updates).toEqual([
+      { sessionUpdate: 'compact_boundary', trigger: 'auto', before: 192000, after: 18400 },
+    ]);
+
+    const subStep = tr.push({
+      type: 'system',
+      subtype: 'compact_boundary',
+      parent_tool_use_id: 'toolu_sub_1',
+      session_id: 'sid-cb',
+      compact_metadata: { trigger: 'auto', pre_tokens: 50000, post_tokens: 5000 },
+    });
+    expect(subStep).toEqual({ updates: [] });
+    expect(parseCompactBoundary({ type: 'system', subtype: 'compact_boundary', parent_tool_use_id: 'tu1' })).toBeNull();
+  });
 });
 
 describe('Claude 委派参数解析', () => {
@@ -274,6 +303,23 @@ describe('Claude 委派参数解析', () => {
 
     const resumeNoPrompt = buildClaudeDelegateArgs({ sessionId: 'sid-9' }, 'claude');
     expect(resumeNoPrompt).not.toContain('--append-system-prompt');
+
+    // compact 参数复用主构造逻辑：含 --resume，去掉 --disable-slash-commands
+    const compactArgs = buildClaudeCompactArgs('sid-9', 'claude', '/tmp/s.json');
+    expect(compactArgs).toContain('-p');
+    expect(compactArgs).toContain('--disallowedTools');
+    expect(compactArgs).not.toContain('--disable-slash-commands');
+    expect(compactArgs[compactArgs.indexOf('--resume') + 1]).toBe('sid-9');
+    expect(compactArgs[compactArgs.indexOf('--settings') + 1]).toBe('/tmp/s.json');
+  });
+
+  it('claudeNativeCompactWindow：1M 模型设兜底 90%（933000），200k / 未知模型不覆盖用 CLI 默认', () => {
+    expect(claudeNativeCompactWindow('sonnet')).toBe(933_000);
+    expect(claudeNativeCompactWindow('claude-opus-5-5')).toBe(933_000);
+    expect(claudeNativeCompactWindow('claude-sonnet-4-5')).toBeNull();
+    expect(claudeNativeCompactWindow('sonnet', KIRO_MAP)).toBeNull(); // Kiro sonnet -> claude-sonnet-4.5 (200k)
+    expect(claudeNativeCompactWindow('unknown-model')).toBeNull();
+    expect(claudeNativeCompactWindow(null)).toBeNull();
   });
 });
 
@@ -427,6 +473,103 @@ process.stdin.on('end', () => {
   if (prompt === 'EXIT_NONZERO') {
     process.stderr.write('fatal: auth expired');
     process.exit(42);
+  }
+  if (prompt === 'AUTO_COMPACT_IN_RUN') {
+    process.stdout.write(JSON.stringify({ type: 'system', subtype: 'init', session_id: 'sid-ac', model: 'claude-sonnet-5-5' }) + '\n');
+    process.stdout.write(JSON.stringify({
+      type: 'system',
+      subtype: 'compact_boundary',
+      session_id: 'sid-ac',
+      compact_metadata: { trigger: 'auto', pre_tokens: 900100, post_tokens: 42000 },
+    }) + '\n');
+    process.stdout.write(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, stop_reason: 'end_turn', session_id: 'sid-ac', result: 'after-auto-compact' }) + '\n');
+    return;
+  }
+  if (prompt.startsWith('/compact')) {
+    const si = process.argv.indexOf('--settings');
+    const settingsFile = si >= 0 ? process.argv[si + 1] : null;
+    const meta = {
+      prompt,
+      args: process.argv.slice(2),
+      configDir: process.env.CLAUDE_CONFIG_DIR ?? null,
+      hasSettings: !!settingsFile,
+    };
+    if (process.env.TEST_COMPACT_META_FILE) {
+      require('fs').writeFileSync(process.env.TEST_COMPACT_META_FILE, JSON.stringify(meta), 'utf8');
+    }
+    if (prompt.includes('CASE_HANG')) {
+      process.stdout.write(JSON.stringify({ type: 'system', subtype: 'status', status: 'compacting' }) + '\n');
+      setInterval(() => {}, 1000);
+      return;
+    }
+    if (prompt.includes('CASE_SUBAGENT_ONLY')) {
+      process.stdout.write(JSON.stringify({ type: 'system', subtype: 'init', session_id: 'sid-cmp', model: 'claude-sonnet-5-5' }) + '\n');
+      process.stdout.write(JSON.stringify({
+        type: 'system',
+        subtype: 'compact_boundary',
+        parent_tool_use_id: 'toolu_sub_99',
+        session_id: 'sid-cmp',
+        compact_metadata: { trigger: 'manual', pre_tokens: 9000, post_tokens: 1000 },
+      }) + '\n');
+      process.stdout.write(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, local_command: 'compact', result: '' }) + '\n');
+      return;
+    }
+    if (prompt.includes('CASE_NO_BOUNDARY')) {
+      process.stdout.write(JSON.stringify({ type: 'system', subtype: 'init', session_id: 'sid-cmp', model: 'claude-sonnet-5-5' }) + '\n');
+      process.stdout.write(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, local_command: 'compact', result: "/compact isn't available in this environment." }) + '\n');
+      return;
+    }
+    if (prompt.includes('CASE_NONZERO')) {
+      process.stdout.write(JSON.stringify({
+        type: 'system',
+        subtype: 'compact_boundary',
+        session_id: 'sid-cmp',
+        compact_metadata: { trigger: 'manual', pre_tokens: 18723, post_tokens: 1642 },
+      }) + '\n');
+      process.stderr.write('compact crashed');
+      process.exit(7);
+    }
+    // 正常压缩：含 --resume 回放的旧 assistant 文本 + compact_boundary + result 用量
+    process.stdout.write(JSON.stringify({ type: 'system', subtype: 'status', status: 'compacting' }) + '\n');
+    process.stdout.write(JSON.stringify({ type: 'assistant', message: { id: 'old-m1', content: [{ type: 'text', text: 'replayed history' }] } }) + '\n');
+    process.stdout.write(JSON.stringify({ type: 'system', subtype: 'status', compact_result: 'success' }) + '\n');
+    process.stdout.write(JSON.stringify({ type: 'system', subtype: 'init', session_id: 'sid-cmp', model: 'claude-sonnet-5-5' }) + '\n');
+    process.stdout.write(JSON.stringify({
+      type: 'system',
+      subtype: 'compact_boundary',
+      session_id: 'sid-cmp',
+      compact_metadata: { trigger: 'manual', pre_tokens: 18723, post_tokens: 1642, cumulative_dropped_tokens: 17081, duration_ms: 1200 },
+    }) + '\n');
+    process.stdout.write(JSON.stringify({ type: 'user', message: { role: 'user', content: 'summary...' } }) + '\n');
+    const resultMsg = prompt.includes('CASE_USAGE_FALLBACK')
+      ? {
+          type: 'result',
+          subtype: 'success',
+          is_error: false,
+          local_command: 'compact',
+          uuid: 'u-fb',
+          result: JSON.stringify(meta),
+          usage: { input_tokens: 12000, cache_creation_input_tokens: 300, cache_read_input_tokens: 4000, output_tokens: 900 },
+        }
+      : {
+          type: 'result',
+          subtype: 'success',
+          is_error: false,
+          local_command: 'compact',
+          uuid: 'u-mu',
+          result: JSON.stringify(meta),
+          modelUsage: {
+            'claude-sonnet-5-5': {
+              inputTokens: 18000,
+              cacheCreationInputTokens: 500,
+              cacheReadInputTokens: 200,
+              outputTokens: 1600,
+              contextWindow: 1000000,
+            },
+          },
+        };
+    process.stdout.write(JSON.stringify(resultMsg) + '\n');
+    return;
   }
   if (prompt.startsWith('ENV_AND_ECHO:')) {
     // settings 文件在进程退出后会被删掉，要在运行期间读出内容
@@ -604,24 +747,44 @@ process.stdin.on('end', () => {
       expect(await ids({})).toMatchObject({ taskId: null, sessionId: null });
     });
 
-    it('每次都带 --settings 设自动压缩窗口（API 账号合并接入环境变量），退出后删掉文件', async () => {
-      const compactEnv = { CLAUDE_CODE_AUTO_COMPACT_WINDOW: '223000' };
-      const run = async (mainDir: string | null) => {
+    it('每次都带 --settings 设原生兜底自动压缩（1M 模型设 90% 窗口，200k/未知模型用 CLI 默认；API 账号合并接入环境变量），退出后删掉文件', async () => {
+      const run = async (mainDir: string | null, defaults?: { model: string | null; effort: null }) => {
         const b = new ClaudeBackend({
           claudePath: fakeBin,
           ...(mainDir ? { prepareAccount: (id: string) => ({ id, dir: null, mainDir }) } : {}),
         });
-        const res = await b.run({ cwd: tmp, prompt: 'ENV_AND_ECHO:x', ...(mainDir ? { routeAccountId: 'a1' } : {}), signal: new AbortController().signal });
-        return JSON.parse(res.response) as { settingsFile: string; settings: { env: Record<string, string>; autoCompactEnabled: boolean } };
+        const res = await b.run({
+          cwd: tmp,
+          prompt: 'ENV_AND_ECHO:x',
+          ...(mainDir ? { routeAccountId: 'a1' } : {}),
+          ...(defaults ? { defaults } : {}),
+          signal: new AbortController().signal,
+        });
+        return JSON.parse(res.response) as { settingsFile: string; settings: { env?: Record<string, string>; autoCompactEnabled: boolean } };
       };
 
-      const sub = await run(null);
-      expect(sub.settings).toEqual({ env: compactEnv, autoCompactEnabled: true });
-      expect(fs.existsSync(sub.settingsFile)).toBe(false);
+      // 未知模型：不覆盖 CLAUDE_CODE_AUTO_COMPACT_WINDOW，沿用 CLI 默认
+      const subDefault = await run(null);
+      expect(subDefault.settings).toEqual({ autoCompactEnabled: true });
+      expect(fs.existsSync(subDefault.settingsFile)).toBe(false);
 
-      const api = await run(apiDir);
+      // 1M 模型：触发点 = 900k，CLAUDE_CODE_AUTO_COMPACT_WINDOW = 933000
+      const sub1m = await run(null, { model: 'sonnet', effort: null });
+      expect(sub1m.settings).toEqual({ env: { CLAUDE_CODE_AUTO_COMPACT_WINDOW: '933000' }, autoCompactEnabled: true });
+      expect(fs.existsSync(sub1m.settingsFile)).toBe(false);
+
+      // 200k 模型：190k + 33k >= 200k，不覆盖沿用 CLI 默认
+      const sub200k = await run(null, { model: 'claude-sonnet-4-5', effort: null });
+      expect(sub200k.settings).toEqual({ autoCompactEnabled: true });
+
+      // API 账号：合并接入环境变量，1M 模型同时带兜底窗口
+      const api = await run(apiDir, { model: 'sonnet', effort: null });
       expect(api.settings.autoCompactEnabled).toBe(true);
-      expect(api.settings.env).toMatchObject({ ...compactEnv, ANTHROPIC_BASE_URL: 'http://127.0.0.1:1', ANTHROPIC_API_KEY: 'test-key' });
+      expect(api.settings.env).toMatchObject({
+        CLAUDE_CODE_AUTO_COMPACT_WINDOW: '933000',
+        ANTHROPIC_BASE_URL: 'http://127.0.0.1:1',
+        ANTHROPIC_API_KEY: 'test-key',
+      });
       expect(fs.existsSync(api.settingsFile)).toBe(false);
     });
 
@@ -883,5 +1046,161 @@ process.stdin.on('end', () => {
     });
     await expect(syncErr.run({ cwd: tmp, prompt: 'hi', account: { id: 'accD', dir: null }, signal: new AbortController().signal })).rejects.toThrow();
     expect(syncErr.runningCount('accD')).toBe(0);
+  });
+
+  it('正常轮中发生原生自动压缩时，经 onUpdate 与 onWarn 透出 compact_boundary', async () => {
+    const b = new ClaudeBackend({ claudePath: fakeBin });
+    const updates: Json[] = [];
+    const warns: string[] = [];
+    const res = await b.run({
+      cwd: tmp,
+      prompt: 'AUTO_COMPACT_IN_RUN',
+      signal: new AbortController().signal,
+      onUpdate: (u) => updates.push(u),
+      onWarn: (m) => warns.push(m),
+    });
+    expect(res.response).toBe('after-auto-compact');
+    expect(updates).toContainEqual({ sessionUpdate: 'compact_boundary', trigger: 'auto', before: 900100, after: 42000 });
+    expect(warns.some((w) => w.includes('900100') && w.includes('42000'))).toBe(true);
+  });
+
+  describe('ClaudeBackend.compact', () => {
+    it('成功压缩：不含 --disable-slash-commands、带 --resume、正确账号环境、识别 boundary 与用量上报', async () => {
+      const subDir = path.join(tmp, 'compact-sub');
+      fs.mkdirSync(subDir, { recursive: true });
+      const metaFile = path.join(tmp, 'compact-meta.json');
+      const prevMetaEnv = process.env.TEST_COMPACT_META_FILE;
+      process.env.TEST_COMPACT_META_FILE = metaFile;
+      const finished: string[] = [];
+      const b = new ClaudeBackend({
+        claudePath: fakeBin,
+        prepareAccount: (id) => ({ id, dir: subDir, mainDir: null }),
+        finishAccount: (id) => finished.push(id),
+      });
+
+      try {
+        const updates: Json[] = [];
+        const usages: Array<{ pt: CachePoint; win: number | null }> = [];
+        const res = await b.compact({
+          cwd: tmp,
+          sessionId: 'sid-target',
+          accountId: 'acc1',
+          instructions: '  保留文件路径与关键结论  ',
+          signal: new AbortController().signal,
+          onUpdate: (u) => updates.push(u),
+          onUsage: (pt, win) => usages.push({ pt, win }),
+        });
+
+        expect(res).toEqual({ ok: true, before: 18723, after: 1642 });
+        const meta = JSON.parse(fs.readFileSync(metaFile, 'utf8')) as {
+          prompt: string;
+          args: string[];
+          configDir: string | null;
+          hasSettings: boolean;
+        };
+        expect(meta.prompt).toBe('/compact 保留文件路径与关键结论');
+        expect(meta.configDir).toBe(subDir);
+        expect(meta.hasSettings).toBe(true);
+        expect(meta.args).toContain('--resume');
+        expect(meta.args[meta.args.indexOf('--resume') + 1]).toBe('sid-target');
+        expect(meta.args).not.toContain('--disable-slash-commands');
+        expect(meta.args).toContain('--settings');
+        expect(updates).toEqual([{ sessionUpdate: 'compact_boundary', trigger: 'manual', before: 18723, after: 1642 }]);
+        expect(usages).toHaveLength(1);
+        expect(usages[0]!.win).toBe(1_000_000);
+        expect(usages[0]!.pt).toMatchObject({
+          input: 18000,
+          create: 500,
+          read: 200,
+          output: 1600,
+          model: 'claude-sonnet-5-5',
+        });
+        expect(finished).toEqual(['acc1']);
+        expect(b.runningCount()).toBe(0);
+      } finally {
+        if (prevMetaEnv === undefined) delete process.env.TEST_COMPACT_META_FILE;
+        else process.env.TEST_COMPACT_META_FILE = prevMetaEnv;
+      }
+    });
+
+    it('result 只有 usage（无 modelUsage）时回退读取 usage 并按 init model 推算窗口', async () => {
+      const b = new ClaudeBackend({ claudePath: fakeBin });
+      const usages: Array<{ pt: CachePoint; win: number | null }> = [];
+      const res = await b.compact({
+        cwd: tmp,
+        sessionId: 'sid-fb',
+        accountId: 'default',
+        instructions: 'CASE_USAGE_FALLBACK',
+        signal: new AbortController().signal,
+        onUsage: (pt, win) => usages.push({ pt, win }),
+      });
+      expect(res).toEqual({ ok: true, before: 18723, after: 1642 });
+      expect(usages).toHaveLength(1);
+      expect(usages[0]!.win).toBe(1_000_000);
+      expect(usages[0]!.pt).toMatchObject({ input: 12000, create: 300, read: 4000, output: 900, model: 'claude-sonnet-5-5' });
+    });
+
+    it('子代理 boundary（parent_tool_use_id 非空）不算，无主线程 boundary 与非零退出码均返回 ok:false', async () => {
+      const b = new ClaudeBackend({ claudePath: fakeBin });
+
+      const subOnly = await b.compact({
+        cwd: tmp,
+        sessionId: 'sid-1',
+        accountId: 'default',
+        instructions: 'CASE_SUBAGENT_ONLY',
+        signal: new AbortController().signal,
+      });
+      expect(subOnly.ok).toBe(false);
+      expect(subOnly.detail).toContain('compact_boundary');
+
+      const noBoundary = await b.compact({
+        cwd: tmp,
+        sessionId: 'sid-1',
+        accountId: 'default',
+        instructions: 'CASE_NO_BOUNDARY',
+        signal: new AbortController().signal,
+      });
+      expect(noBoundary.ok).toBe(false);
+      expect(noBoundary.detail).toContain("isn't available");
+
+      const nonZero = await b.compact({
+        cwd: tmp,
+        sessionId: 'sid-1',
+        accountId: 'default',
+        instructions: 'CASE_NONZERO',
+        signal: new AbortController().signal,
+      });
+      expect(nonZero.ok).toBe(false);
+      expect(nonZero.detail).toContain('退出码 7');
+      expect(nonZero.detail).toContain('compact crashed');
+      expect(b.runningCount()).toBe(0);
+    });
+
+    it('signal 取消时 killTree 并抛 已取消，runningCount 归零', async () => {
+      const killed: number[] = [];
+      const b = new ClaudeBackend({
+        claudePath: fakeBin,
+        kill: (pid) => {
+          killed.push(pid);
+          try {
+            process.kill(pid);
+          } catch { /* ignore */ }
+        },
+      });
+      const ac = new AbortController();
+      const p = b.compact({
+        cwd: tmp,
+        sessionId: 'sid-hang',
+        accountId: 'default',
+        instructions: 'CASE_HANG',
+        signal: ac.signal,
+      });
+      for (let i = 0; i < 100 && b.runningCount() === 0; i++) await new Promise((r) => setTimeout(r, 20));
+      expect(b.runningCount()).toBe(1);
+      ac.abort();
+      await expect(p).rejects.toThrow('已取消');
+      expect(killed.length).toBe(1);
+      expect(b.runningCount()).toBe(0);
+    });
   });
 });

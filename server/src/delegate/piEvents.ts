@@ -6,6 +6,7 @@ import type { Json } from '../transcript.js';
 type Obj = Record<string, unknown>;
 const isObj = (v: unknown): v is Obj => typeof v === 'object' && v !== null && !Array.isArray(v);
 const str = (v: unknown): string => (typeof v === 'string' ? v : '');
+const nonNegInt = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.floor(v) : null);
 
 /** 工具输出给界面看的最大长度（完整输出模型那边已有） */
 const MAX_TOOL_OUTPUT = 8000;
@@ -16,6 +17,16 @@ export interface PiAssistantEnd {
   responseId: string | null;
   stopReason: string | null;
   errorMessage: string | null;
+  usage: Obj | null;
+}
+
+export interface PiCompactionEnd {
+  reason: string | null;
+  aborted: boolean;
+  willRetry: boolean;
+  errorMessage: string | null;
+  tokensBefore: number | null;
+  estimatedTokensAfter: number | null;
   usage: Obj | null;
 }
 
@@ -92,6 +103,8 @@ export class PiEventTranslator {
   aborted = false;
   /** 最近一次自动重试的原因（限流 / 服务端错误），给最终错误兜底 */
   lastRetryError: string | null = null;
+  /** 最近一次上下文压缩结束事件（compaction_end） */
+  lastCompaction: PiCompactionEnd | null = null;
 
   /** 喂一条 Pi 事件，返回要转发的 ACP update（可能为空） */
   push(ev: unknown): Json[] {
@@ -167,6 +180,39 @@ export class PiEventTranslator {
           errorMessage: str(m.errorMessage) || null,
           usage: isObj(m.usage) ? m.usage : null,
         };
+        break;
+      }
+      case 'compaction_start': {
+        out.push({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: '正在压缩上下文…\n' } });
+        break;
+      }
+      case 'compaction_end': {
+        const res = isObj(ev.result) ? ev.result : null;
+        const info: PiCompactionEnd = {
+          reason: str(ev.reason) || null,
+          aborted: ev.aborted === true,
+          willRetry: ev.willRetry === true,
+          errorMessage: str(ev.errorMessage) || null,
+          tokensBefore: nonNegInt(res?.tokensBefore),
+          estimatedTokensAfter: nonNegInt(res?.estimatedTokensAfter),
+          usage: res && isObj(res.usage) ? res.usage : null,
+        };
+        this.lastCompaction = info;
+        let text: string;
+        if (info.aborted) {
+          text = '上下文压缩已取消\n';
+        } else if (info.willRetry) {
+          text = info.errorMessage ? `上下文压缩失败，正在重试：${info.errorMessage}\n` : '上下文压缩失败，正在重试…\n';
+        } else if (info.errorMessage) {
+          text = `上下文压缩失败：${info.errorMessage}\n`;
+        } else if (info.tokensBefore != null && info.estimatedTokensAfter != null) {
+          text = `上下文已压缩（${info.tokensBefore} → ${info.estimatedTokensAfter} tokens）\n`;
+        } else if (info.tokensBefore != null) {
+          text = `上下文已压缩（压缩前 ${info.tokensBefore} tokens）\n`;
+        } else {
+          text = '上下文已压缩\n';
+        }
+        out.push({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text } });
         break;
       }
       case 'auto_retry_start':

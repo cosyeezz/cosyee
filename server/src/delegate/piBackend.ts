@@ -15,10 +15,10 @@ import type { Json } from '../transcript.js';
 import { browserCallerEnv } from '../browser/caller.js';
 import { piAccountEnv, ensurePiAgentDir, ensurePiCompactionSettings } from '../accounts/pi-env.js';
 import { isPiAuthError } from '../accounts/pi-status.js';
-import { BackendError, taskIdentityEnv, type BackendResult, type BackendRunOptions, type DelegateBackend } from './backend.js';
+import { BackendError, taskIdentityEnv, type BackendCompactOptions, type BackendCompactResult, type BackendResult, type BackendRunOptions, type DelegateBackend } from './backend.js';
 import { delegateInstructions } from './prompts.js';
 import { PI_NOT_LOGGED_IN, piSpawnSpec, resolvePiInfo, type PiInfo } from './pi.js';
-import { PiEventTranslator } from './piEvents.js';
+import { PiEventTranslator, type PiCompactionEnd } from './piEvents.js';
 import { PiRpcProcess } from './piRpc.js';
 import { PiUsageAdapter, safePush } from './usage/index.js';
 
@@ -198,6 +198,8 @@ export interface PiBackendOptions {
   abortGraceMs?: number;
   /** 发出 prompt 后多久没有任何输出就当卡死（毫秒）；0 = 不限 */
   idleTimeoutMs?: number;
+  /** 按需压缩（compact）等待超时（毫秒）；0 = 不限 */
+  compactTimeoutMs?: number;
   /** 模型列表缓存时间 */
   modelTtlMs?: number;
   /** 账号可用性可能变化（认证失败等）时通知上层刷新界面 */
@@ -216,6 +218,7 @@ export class PiBackend implements DelegateBackend {
   private readonly now: () => number;
   private readonly abortGraceMs: number;
   private readonly idleTimeoutMs: number;
+  private readonly compactTimeoutMs: number;
   private readonly modelTtlMs: number;
   private readonly onChanged: (() => void) | undefined;
   private readonly modelCache = new Map<string, { list: DelegateModelList; models: PiModelInfo[]; at: number }>();
@@ -233,6 +236,7 @@ export class PiBackend implements DelegateBackend {
     this.now = o.now ?? Date.now;
     this.abortGraceMs = o.abortGraceMs ?? 5000;
     this.idleTimeoutMs = o.idleTimeoutMs ?? 15 * 60_000;
+    this.compactTimeoutMs = o.compactTimeoutMs ?? 5 * 60_000;
     this.modelTtlMs = o.modelTtlMs ?? MODEL_TTL;
     this.onChanged = o.onChanged;
   }
@@ -298,6 +302,64 @@ export class PiBackend implements DelegateBackend {
     this.live.add(proc);
     void proc.exited.then(() => this.live.delete(proc));
     return proc;
+  }
+
+  /** 等该会话上一个还在退出的 Pi 进程收尾；迟迟不退返回提示，可继续返回 null */
+  private async waitPrevProc(sessionId: string): Promise<string | null> {
+    const prevProc = this.liveProcs.get(sessionId);
+    if (!prevProc) return null;
+    const waitExit = async (ms: number): Promise<void> => {
+      let t: NodeJS.Timeout | null = null;
+      await Promise.race([prevProc.exited, new Promise<void>((r) => (t = setTimeout(r, ms)))]);
+      if (t) clearTimeout(t);
+    };
+    await waitExit(10_000);
+    if (this.liveProcs.get(sessionId) === prevProc) {
+      // 再杀一次再等一会
+      prevProc.proc.forceKill();
+      await waitExit(3_000);
+    }
+    if (this.liveProcs.get(sessionId) === prevProc) {
+      // 杀了几分钟都不退：不再拦着（不然这个会话永远续不上），按已退出处理
+      if (this.now() - prevProc.at < 5 * 60_000) {
+        return '这个会话上一轮的 Pi 进程还没退出，请稍后再用 conversation_id 继续';
+      }
+      this.liveProcs.delete(sessionId);
+    }
+    return null;
+  }
+
+  /** 启动绑定到指定会话的 RPC 进程（run 与 compact 共用，避免参数漂移） */
+  private startSessionProc(o: {
+    info: PiInfo;
+    account: PiAccountRef;
+    cwd: string;
+    sessionId: string;
+    model: string | null;
+    level: PiThinkingLevel | null;
+    promptFile: string | null;
+    onEvent: (ev: Obj) => void;
+    extraEnv?: Record<string, string>;
+  }): { proc: PiRpcProcess; live: { exited: Promise<unknown>; proc: PiRpcProcess; at: number } } {
+    const args = piRunArgs({
+      dir: o.account.dir,
+      sessionId: o.sessionId,
+      provider: o.account.provider,
+      model: o.model,
+      level: o.level,
+      promptFile: o.promptFile,
+      offline: true,
+    });
+    // pi 启动时读 settings.json：起进程前按缓存的模型列表补写压缩设置（过期的缓存也用，不为此多起进程）
+    const known = this.modelCache.get(o.account.id)?.models;
+    if (known) ensurePiCompactionSettings(o.account.dir, known);
+    const proc = this.spawnRpc(o.info, o.account, o.cwd, args, o.onEvent, o.extraEnv);
+    const live = { exited: proc.exited, proc, at: this.now() };
+    this.liveProcs.set(o.sessionId, live);
+    void live.exited.then(() => {
+      if (this.liveProcs.get(o.sessionId) === live) this.liveProcs.delete(o.sessionId);
+    });
+    return { proc, live };
   }
 
   private async loadModels(info: PiInfo, account: PiAccountRef, cwd: string): Promise<{ list: DelegateModelList; models: PiModelInfo[] }> {
@@ -377,28 +439,9 @@ export class PiBackend implements DelegateBackend {
     if (this.accounts.loggedIn(account.id) === false) throw new BackendError(piNotLoggedInMessage(account), resume ? sessionId : undefined, account.id);
     if (o.signal.aborted) throw new BackendError('已取消', resume ? sessionId : undefined, account.id);
     // 上一轮被停止后进程还没退出（杀进程慢 / 没杀掉）：等一会儿，还在就别再起一个写同一个会话
-    const prevProc = this.liveProcs.get(sessionId);
-    if (prevProc) {
-      const waitExit = async (ms: number): Promise<void> => {
-        let t: NodeJS.Timeout | null = null;
-        await Promise.race([prevProc.exited, new Promise<void>((r) => (t = setTimeout(r, ms)))]);
-        if (t) clearTimeout(t);
-      };
-      await waitExit(10_000);
-      if (this.liveProcs.get(sessionId) === prevProc) {
-        // 再杀一次再等一会
-        prevProc.proc.forceKill();
-        await waitExit(3_000);
-      }
-      if (this.liveProcs.get(sessionId) === prevProc) {
-        // 杀了几分钟都不退：不再拦着（不然这个会话永远续不上），按已退出处理
-        if (this.now() - prevProc.at < 5 * 60_000) {
-          throw new BackendError('这个会话上一轮的 Pi 进程还没退出，请稍后再用 conversation_id 继续', sessionId, account.id);
-        }
-        this.liveProcs.delete(sessionId);
-      }
-      if (o.signal.aborted) throw new BackendError('已取消', resume ? sessionId : undefined, account.id);
-    }
+    const busy = await this.waitPrevProc(sessionId);
+    if (busy) throw new BackendError(busy, sessionId, account.id);
+    if (o.signal.aborted) throw new BackendError('已取消', resume ? sessionId : undefined, account.id);
 
     let choice = this.sessions.get(sessionId);
     if (!choice) {
@@ -463,18 +506,25 @@ export class PiBackend implements DelegateBackend {
       if (translator.settled) settle?.();
     };
 
-    const args = piRunArgs({ dir: account.dir, sessionId, provider: account.provider, model: choice.model, level: choice.level, promptFile, offline: true });
     const release = this.accounts.track?.(account.id) ?? (() => {});
     if (o.signal.aborted) {
       release();
       throw new BackendError('已取消', resume ? sessionId : undefined, account.id);
     }
-    // pi 启动时读 settings.json：起进程前按缓存的模型列表补写压缩设置（过期的缓存也用，不为此多起进程）
-    const known = this.modelCache.get(account.id)?.models;
-    if (known) ensurePiCompactionSettings(account.dir, known);
     let proc: PiRpcProcess;
+    let live: { exited: Promise<unknown>; proc: PiRpcProcess; at: number };
     try {
-      proc = this.spawnRpc(info, account, o.cwd, args, onEvent, { ...taskIdentityEnv(o), ...browserCallerEnv(o.taskId) });
+      ({ proc, live } = this.startSessionProc({
+        info,
+        account,
+        cwd: o.cwd,
+        sessionId,
+        model: choice.model,
+        level: choice.level,
+        promptFile,
+        onEvent,
+        extraEnv: { ...taskIdentityEnv(o), ...browserCallerEnv(o.taskId) },
+      }));
     } catch (e) {
       release();
       throw new BackendError(`无法启动 Pi：${e instanceof Error ? e.message : String(e)}`, resume ? sessionId : undefined, account.id);
@@ -484,11 +534,6 @@ export class PiBackend implements DelegateBackend {
         o.onPid?.(proc.pid);
       } catch { /* 回调出错不影响执行 */ }
     }
-    const live = { exited: proc.exited, proc, at: this.now() };
-    this.liveProcs.set(sessionId, live);
-    void live.exited.then(() => {
-      if (this.liveProcs.get(sessionId) === live) this.liveProcs.delete(sessionId);
-    });
     let aborting = false;
     let abortTimer: NodeJS.Timeout | null = null;
     const onAbort = (): void => {
@@ -609,6 +654,195 @@ export class PiBackend implements DelegateBackend {
       o.signal.removeEventListener('abort', onAbort);
       if (abortTimer) clearTimeout(abortTimer);
       if (idleTimer) clearInterval(idleTimer);
+      proc.dispose();
+      release();
+    }
+  }
+
+  /** 对空闲会话做一次按需压缩：另起同会话 RPC 进程，发 compact 命令，等 compaction_end 完成后退出 */
+  async compact(o: BackendCompactOptions): Promise<BackendCompactResult> {
+    const info = this.info();
+    if (!info) return { ok: false, detail: '没有安装 Pi' };
+    const account = this.accounts.accountFor(o.accountId);
+    if (!account) return { ok: false, detail: '创建这个委派会话的账号已移除' };
+    if (!SESSION_ID.test(o.sessionId)) return { ok: false, detail: '委派会话 id 无效' };
+    if (this.accounts.loggedIn(account.id) === false) return { ok: false, detail: piNotLoggedInMessage(account) };
+    if (o.signal.aborted) return { ok: false, detail: '已取消' };
+
+    const busy = await this.waitPrevProc(o.sessionId);
+    if (busy) return { ok: false, detail: busy };
+    if (o.signal.aborted) return { ok: false, detail: '已取消' };
+
+    const choice = this.sessions.get(o.sessionId);
+    const pf = promptFileOf(account.dir, o.sessionId);
+    const promptFile = fs.existsSync(pf) ? pf : null;
+
+    const translator = new PiEventTranslator();
+    const usage = new PiUsageAdapter({ sessionId: o.sessionId, model: choice?.model });
+    let finished = false;
+    let reportedCompactionUsage = false;
+    const reportUsageObj = (u: Obj | null): void => {
+      if (!u || reportedCompactionUsage) return;
+      for (const pt of safePush(usage, { type: 'message_end', message: { role: 'assistant', usage: u } })) {
+        reportedCompactionUsage = true;
+        try {
+          o.onUsage?.(pt, usage.window());
+        } catch { /* ignore */ }
+      }
+    };
+
+    let resolveCompaction: ((end: PiCompactionEnd) => void) | null = null;
+    const compactionDone = new Promise<PiCompactionEnd>((r) => (resolveCompaction = r));
+    const onEvent = (ev: Obj): void => {
+      if (finished) return;
+      const updates = translator.push(ev);
+      for (const u of updates) {
+        try {
+          o.onUpdate?.(u);
+        } catch { /* ignore */ }
+      }
+      if (ev.type === 'message_end') {
+        for (const pt of safePush(usage, ev)) {
+          try {
+            o.onUsage?.(pt, usage.window());
+          } catch { /* ignore */ }
+        }
+      }
+      if (ev.type === 'compaction_end' && translator.lastCompaction) {
+        const end = translator.lastCompaction;
+        if (end.usage) reportUsageObj(end.usage);
+        if (!end.willRetry) resolveCompaction?.(end);
+      }
+    };
+
+    const release = this.accounts.track?.(account.id) ?? (() => {});
+    if (o.signal.aborted) {
+      release();
+      return { ok: false, detail: '已取消' };
+    }
+    let proc: PiRpcProcess;
+    let live: { exited: Promise<unknown>; proc: PiRpcProcess; at: number };
+    try {
+      ({ proc, live } = this.startSessionProc({
+        info,
+        account,
+        cwd: o.cwd,
+        sessionId: o.sessionId,
+        model: choice?.model ?? null,
+        level: choice?.level ?? null,
+        promptFile,
+        onEvent,
+      }));
+    } catch (e) {
+      release();
+      return { ok: false, detail: `无法启动 Pi：${e instanceof Error ? e.message : String(e)}` };
+    }
+
+    let aborted = false;
+    let wakeAbort: (() => void) | null = null;
+    const abortPromise = new Promise<'abort'>((r) => (wakeAbort = () => r('abort')));
+    const onAbort = (): void => {
+      if (aborted) return;
+      aborted = true;
+      proc.write({ type: 'abort', id: randomUUID() });
+      proc.dispose();
+      wakeAbort?.();
+    };
+    o.signal.addEventListener('abort', onAbort, { once: true });
+
+    let timedOut = false;
+    let timeoutTimer: NodeJS.Timeout | null = null;
+    const timeoutPromise = this.compactTimeoutMs > 0
+      ? new Promise<'timeout'>((r) => {
+          timeoutTimer = setTimeout(() => {
+            timedOut = true;
+            r('timeout');
+            proc.dispose();
+          }, this.compactTimeoutMs);
+          timeoutTimer.unref?.();
+        })
+      : new Promise<never>(() => {});
+
+    try {
+      // 先取一次会话状态，拿到模型与上下文窗口供用量上报使用
+      const st = await Promise.race([
+        proc.request('get_state', {}, 30_000).catch(() => null),
+        abortPromise,
+        timeoutPromise,
+      ]);
+      if (aborted || o.signal.aborted || st === 'abort') return { ok: false, detail: '已取消' };
+      if (timedOut || st === 'timeout') return { ok: false, detail: `Pi 压缩超时（${Math.max(1, Math.round(this.compactTimeoutMs / 60_000))} 分钟）` };
+      if (!proc.alive) return { ok: false, detail: proc.exitMessage() };
+      if (st && typeof st === 'object' && st.success && isObj(st.data)) {
+        const sm = isObj(st.data.model) ? st.data.model : null;
+        const model = sm && typeof sm.id === 'string' ? sm.id : null;
+        const cw = sm && typeof sm.contextWindow === 'number' ? sm.contextWindow : null;
+        usage.setModel(model, cw);
+      }
+
+      const compactParams: Obj = o.instructions ? { customInstructions: o.instructions } : {};
+      const compactFail = proc.request('compact', compactParams, 0).then(
+        (res) => {
+          if (!res.success) return { t: 'rpc_error' as const, error: res.error || 'Pi 拒绝了压缩请求' };
+          if (isObj(res.data) && isObj(res.data.usage)) reportUsageObj(res.data.usage);
+          return null;
+        },
+        () => null,
+      );
+      const rpcError = new Promise<{ t: 'rpc_error'; error: string }>((resolve) => {
+        void compactFail.then((v) => {
+          if (v) resolve(v);
+        });
+      });
+      const exit = proc.exited.then(() => ({ t: 'exit' as const }));
+      const which = await Promise.race([
+        compactionDone.then((end) => ({ t: 'end' as const, end })),
+        rpcError,
+        exit,
+        abortPromise.then(() => ({ t: 'abort' as const })),
+        timeoutPromise.then(() => ({ t: 'timeout' as const })),
+      ]);
+
+      if (which.t === 'abort' || aborted || o.signal.aborted) {
+        return { ok: false, detail: '已取消' };
+      }
+      if (which.t === 'timeout' || timedOut) {
+        return { ok: false, detail: `Pi 压缩超时（${Math.max(1, Math.round(this.compactTimeoutMs / 60_000))} 分钟）` };
+      }
+      if (which.t === 'exit') {
+        return { ok: false, detail: proc.exitMessage() };
+      }
+      if (which.t === 'rpc_error') {
+        if (isPiAuthError(which.error)) {
+          this.accounts.noteAuthError?.(account.id, which.error);
+          this.onChanged?.();
+        }
+        return { ok: false, detail: which.error };
+      }
+      const end = which.end;
+      if (end.aborted) {
+        return { ok: false, detail: end.errorMessage || '压缩已取消' };
+      }
+      if (end.errorMessage) {
+        if (isPiAuthError(end.errorMessage)) {
+          this.accounts.noteAuthError?.(account.id, end.errorMessage);
+          this.onChanged?.();
+        }
+        return { ok: false, detail: end.errorMessage };
+      }
+      return {
+        ok: true,
+        ...(end.tokensBefore != null ? { before: end.tokensBefore } : {}),
+        ...(end.estimatedTokensAfter != null ? { after: end.estimatedTokensAfter } : {}),
+      };
+    } catch (e) {
+      if (aborted || o.signal.aborted) return { ok: false, detail: '已取消' };
+      return { ok: false, detail: e instanceof Error ? e.message : String(e) };
+    } finally {
+      finished = true;
+      live.at = this.now();
+      o.signal.removeEventListener('abort', onAbort);
+      if (timeoutTimer) clearTimeout(timeoutTimer);
       proc.dispose();
       release();
     }

@@ -1,7 +1,7 @@
 // 实时事件：CLI stdout 的一行 JSON（原样转发）+ 后端合成的 cosyee_user。
 // 所有函数都是纯函数：不认识的事件原样返回 s，不抛错。
 
-import { classifyBackgroundTask, COSYEE_USAGE_SUBTYPE, delegateRouteOf, isCosyeeUsageEvent, parseDelegateNotification, type BackgroundTaskInfo, type CachePoint, type CliModelCost, type CosyeeUserEvent, type SessionMeta, type SubagentRun, type Turn } from '@cosyee/shared';
+import { classifyBackgroundTask, COSYEE_USAGE_SUBTYPE, DELEGATE_COMPACT_SUBTYPE, delegateRouteOf, formatDelegateCompactStep, isCosyeeUsageEvent, isDelegateCompactEvent, parseDelegateNotification, type BackgroundTaskInfo, type CachePoint, type CliModelCost, type CosyeeUserEvent, type SessionMeta, type SubagentRun, type Turn } from '@cosyee/shared';
 import {
   addUserSkill,
   appendToolJson,
@@ -146,6 +146,15 @@ function applySystem(s: ConvState, e: Record<string, unknown>, now: number): Con
           ...(cacheChanged ? { cache: list } : {}),
           ...(win !== undefined ? { contextWindow: win } : {}),
         };
+      });
+    }
+    case DELEGATE_COMPACT_SUBTYPE: {
+      if (!isDelegateCompactEvent(e)) return s;
+      const text = formatDelegateCompactStep(e);
+      return mapSubagentRuns(s, e.parent_tool_use_id, (run) => {
+        const turn = cloneTurn(run.turn);
+        turn.steps.push({ kind: 'text', text });
+        return { ...run, turn };
       });
     }
     case 'init': {

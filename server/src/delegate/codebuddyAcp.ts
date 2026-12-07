@@ -24,16 +24,17 @@ import {
   AcpPool,
   type AcpAccountRef,
   type AcpAccountSource,
+  type AcpCompactContext,
   type AcpFlavor,
   defaultPermissionResult,
 } from './acpPool.js';
+import type { BackendCompactResult } from './backend.js';
 import { codebuddySpawnSpec, resolveCodeBuddy } from './codebuddy.js';
-import { DELEGATE_AUTO_COMPACT_TOKENS } from './compact.js';
 import { type CodeBuddyQuota, CodeBuddyUsageAdapter } from './usage/codebuddyUsage.js';
 
 export const CODEBUDDY_LABEL = 'CodeBuddy';
-/** 自动压缩比例（百分数）；窗口按它从触发点反推 */
-const CODEBUDDY_COMPACT_PCT = 95;
+const CODEBUDDY_COMPACT_TIMEOUT_MS = 60_000;
+const CODEBUDDY_COMPACT_USAGE_GRACE_MS = 150;
 /** 接了账号管理、但一个 CodeBuddy 账号都没有时的提示 */
 export const NO_CODEBUDDY_ACCOUNT = '没有 CodeBuddy 账号：请在左下角账号菜单「管理账号」里登录或复制本机登录';
 
@@ -103,6 +104,15 @@ export function withSystemPrompt(systemPrompt: string | undefined, text: string)
 }
 
 
+/** 识别 CodeBuddy `/compact` 的完成标记帧 */
+export function isCodeBuddyCompactMarker(u: Json): boolean {
+  if (!u || typeof u !== 'object' || u.sessionUpdate !== 'agent_message_chunk') return false;
+  const meta = u._meta && typeof u._meta === 'object' ? (u._meta as Json) : null;
+  if (!meta || meta['codebuddy.ai/isCompactInternal'] !== true) return false;
+  const ct = meta.compactType ?? meta['codebuddy.ai/compactType'] ?? u.compactType;
+  return ct === undefined || ct === 'user-command';
+}
+
 type QuotaSink = (accountId: string, q: CodeBuddyQuota) => void;
 let quotaSink: QuotaSink | null = null;
 
@@ -126,16 +136,19 @@ export const codebuddyAcpFlavor: AcpFlavor = {
   spawnEnv: (account) => {
     if (account.dir) ensureCodeBuddySettings(account.dir);
     const env = codebuddyAccountEnv(account.dir);
-    // 自动压缩触发点 = min(窗口, 模型预算) × 比例（CLI 默认 0.92）：200000 × 95% = 190000
-    env.CODEBUDDY_AUTO_COMPACT_WINDOW = String((DELEGATE_AUTO_COMPACT_TOKENS * 100) / CODEBUDDY_COMPACT_PCT);
-    env.CODEBUDDY_AUTOCOMPACT_PCT_OVERRIDE = String(CODEBUDDY_COMPACT_PCT);
+    // 原生自动压缩只作兜底（目标约真实模型窗口 90%，见 compact.ts nativeCompactTokens）：
+    // 起进程时还不知道具体会话会选哪个模型（session/set_model 按会话切，窗口从 200k 到 960k 不等），
+    // 不再用 CODEBUDDY_AUTO_COMPACT_WINDOW / CODEBUDDY_AUTOCOMPACT_PCT_OVERRIDE 把触发点强行压到 19 万，
+    // 去掉覆盖以沿用 CLI 默认（真实模型窗口 × 92%）。
+    delete env.CODEBUDDY_AUTO_COMPACT_WINDOW;
+    delete env.CODEBUDDY_AUTOCOMPACT_PCT_OVERRIDE;
     return env;
   },
   spawnCommand: codebuddySpawnSpec,
 
-  // 系统提示只能拼在新会话第一条 prompt 前面（续接 / 崩溃重试时会话里已有）
+  // 系统提示只能拼在新会话第一条 prompt 前面（续接 / 崩溃重试时会话里已有）；/compact 绝不加前缀
   preparePromptText: (text, { runOptions, isNewSession, isCrashRetry }) =>
-    isNewSession && !isCrashRetry ? withSystemPrompt(runOptions.systemPrompt, text) : text,
+    isNewSession && !isCrashRetry && !/^\/compact(?:\s|$)/.test(text.trim()) ? withSystemPrompt(runOptions.systemPrompt, text) : text,
 
   // 子代理不做工具权限拦截：全部放行
   handlePermissionRequest: (params) => defaultPermissionResult(params),
@@ -249,6 +262,62 @@ export const codebuddyAcpFlavor: AcpFlavor = {
       model,
       onQuota: (q) => quotaSink?.(account.id, q),
     }),
+
+  async compactSession(ctx: AcpCompactContext): Promise<BackendCompactResult> {
+    const before = ctx.lastContextTokens();
+    let sawMarker = false;
+    let after: number | undefined;
+    let resolveUsage: (() => void) | null = null;
+
+    const off = ctx.onSessionUpdate((u) => {
+      ctx.onUpdate?.(u);
+      if (isCodeBuddyCompactMarker(u)) sawMarker = true;
+      if (u.sessionUpdate === 'usage_update' && typeof u.used === 'number' && Number.isFinite(u.used) && u.used > 0) {
+        after = u.used;
+        resolveUsage?.();
+      }
+    });
+
+    try {
+      await ctx.request(
+        'session/prompt',
+        { sessionId: ctx.sessionId, prompt: [{ type: 'text', text: '/compact' }] },
+        { timeoutMs: CODEBUDDY_COMPACT_TIMEOUT_MS },
+      );
+      // 完成标记之后往往紧跟一条 usage_update；若 prompt 先返回则短暂等一下以拿到 after
+      if (sawMarker && after === undefined && !ctx.signal.aborted) {
+        await new Promise<void>((resolve) => {
+          const done = () => {
+            clearTimeout(timer);
+            ctx.signal.removeEventListener('abort', done);
+            resolveUsage = null;
+            resolve();
+          };
+          const timer = setTimeout(done, CODEBUDDY_COMPACT_USAGE_GRACE_MS);
+          resolveUsage = done;
+          ctx.signal.addEventListener('abort', done, { once: true });
+        });
+      }
+      const dropped = before !== undefined && after !== undefined && after < before;
+      const ok = sawMarker || dropped;
+      return {
+        ok,
+        ...(before !== undefined ? { before } : {}),
+        // 压缩期间的 usage_update 可能是摘要请求本身的用量（实测大于压缩前），没回落就不当作压缩后的上下文展示
+        ...(after !== undefined && (before === undefined || dropped) ? { after } : {}),
+        ...(!ok ? { detail: 'CodeBuddy 未报告压缩完成事件' } : {}),
+      };
+    } catch (e) {
+      if (ctx.signal.aborted) throw e;
+      return {
+        ok: false,
+        ...(before !== undefined ? { before } : {}),
+        detail: e instanceof Error ? e.message : String(e),
+      };
+    } finally {
+      off();
+    }
+  },
 };
 
 let shared: AcpPool | null = null;

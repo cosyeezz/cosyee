@@ -5,7 +5,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { cleanEnv } from '../claude/bin.js';
-import { DELEGATE_AUTO_COMPACT_TOKENS } from '../delegate/compact.js';
+import { nativeCompactTokens } from '../delegate/compact.js';
 import { readObject, writePrivateJson } from './pi-status.js';
 
 /** 不能带进子进程的 Cosyee 内部变量（含 token / 本机服务地址）；与 codex-env.ts 同一口径 */
@@ -54,9 +54,9 @@ export function ensurePiAgentDir(dir: string): void {
 const isPlainObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 
 /**
- * 让 Pi 在上下文用到 DELEGATE_AUTO_COMPACT_TOKENS 时自动压缩：写账号目录的 settings.json
+ * 让 Pi 原生自动压缩作为兜底（触发点约窗口 90%，见 nativeCompactTokens）：写账号目录的 settings.json
  * （只能走配置文件，没有命令行参数 / 环境变量；项目级 .pi/settings.json 因 --no-approve 不生效）。
- * - Pi 的触发条件是 上下文 > 模型窗口 − reserveTokens，所以按模型写 compaction.modelOverrides["提供方/模型"].reserveTokens = 窗口 − 触发点；
+ * - Pi 的触发条件是 上下文 > 模型窗口 − reserveTokens，所以按模型写 compaction.modelOverrides["提供方/模型"].reserveTokens = 窗口 − 兜底触发点；
  * - 窗口不大于触发点或未知的模型用 Pi 默认：删掉它的 reserveTokens 覆盖（窗口变小后留着旧的大数值会一直压缩）；
  * - 其它键、列表外模型的覆盖、同一模型的其它字段都保留；内容没变不写盘；
  * - 现有文件读不出来（解析失败等）或结构不对就不动它；任何失败都不抛出，不能因此挡住委派。返回是否写了盘。
@@ -80,8 +80,9 @@ export function ensurePiCompactionSettings(
       const key = `${m.provider}/${m.id}`;
       const entry = overrides[key];
       if (entry !== undefined && !isPlainObject(entry)) continue;
+      const cw = m.contextWindow ?? 0;
       // Pi 只接受非负安全整数
-      const reserve = Math.floor((m.contextWindow ?? 0) - DELEGATE_AUTO_COMPACT_TOKENS);
+      const reserve = Math.floor(cw - nativeCompactTokens(cw));
       if (reserve > 0 && Number.isSafeInteger(reserve)) {
         overrides[key] = { ...entry, reserveTokens: reserve };
       } else if (entry && 'reserveTokens' in entry) {

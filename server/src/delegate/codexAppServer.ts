@@ -3,7 +3,7 @@
 // 用「首次输出看门狗 + 空闲看门狗 + 崩溃重试一次」兜底。线路层是 jsonRpc.ts，事件翻译是 codexEvents.ts。
 import { type ChildProcess, spawn as nodeSpawn } from 'node:child_process';
 import path from 'node:path';
-import { EMPTY_DELEGATE_TUNING, tunedDenyList, type DelegateModelList, type DelegateTuning, type SubagentAvailability } from '@cosyee/shared';
+import { EMPTY_DELEGATE_TUNING, contextWindowOf, tunedDenyList, type DelegateModelList, type DelegateTuning, type SubagentAvailability } from '@cosyee/shared';
 import { BROWSER_CALLER_ENV, browserCallerOf, newProcessCaller, releaseBrowserCallerId } from '../browser/caller.js';
 import { codexAccountArgs, codexAccountEnv, ensureCodexHome } from '../accounts/codex-env.js';
 import { DEFAULT_ID } from '../accounts/index.js';
@@ -13,11 +13,11 @@ import { codexMcpConfig } from './mcpSync.js';
 import { codexDefaultAccountHome } from '../paths.js';
 import type { Json } from '../transcript.js';
 import { CRASH_RETRY_PREFIX } from './acp.js';
-import { BackendError, taskIdentityEnv, type BackendResult, type BackendRunOptions, type DelegateBackend } from './backend.js';
+import { BackendError, taskIdentityEnv, type BackendCompactOptions, type BackendCompactResult, type BackendResult, type BackendRunOptions, type DelegateBackend } from './backend.js';
 import { safePush } from './usage/index.js';
 import { getDelegateTuning } from './tuning.js';
 import { CODEX_NOT_LOGGED_IN, type CodexInfo, probeCodexVersion, resolveCodexInfo } from './codex.js';
-import { DELEGATE_AUTO_COMPACT_TOKENS } from './compact.js';
+import { nativeCompactTokens } from './compact.js';
 import { CodexTurnTranslator, ZERO_USAGE, parseCodexModels } from './codexEvents.js';
 import {
   type CodexAccountInfo,
@@ -29,6 +29,7 @@ import {
   type RateLimitSnapshot,
   type SandboxMode,
   type SandboxPolicy,
+  THREAD_COMPACT_START,
   type ThreadOpenResult,
   type TokenUsageBreakdown,
   isProtocolIncompatible,
@@ -39,6 +40,7 @@ import {
   parseTokenUsage,
   parseTurnStart,
   threadIdOf,
+  turnIdOf,
   versionLess,
 } from './codexProtocol.js';
 import { JsonRpcConnection } from './jsonRpc.js';
@@ -100,6 +102,12 @@ export interface CodexRunOptions extends BackendRunOptions {
   developerInstructions?: string;
 }
 
+export interface CodexCompactOptions extends BackendCompactOptions {
+  execPath: string;
+  /** 本次调用使用的 Codex 账号；不传 = 默认账号 */
+  account?: CodexAccountRef;
+}
+
 export interface CodexPoolOptions {
   spawn?: typeof nodeSpawn;
   kill?: (pid: number) => void;
@@ -124,6 +132,8 @@ export interface CodexPoolOptions {
   requestTimeoutMs?: number;
   /** thread/start、thread/resume 的超时（恢复很长的会话要回放），默认 requestTimeoutMs，再缺省 180s */
   sessionTimeoutMs?: number;
+  /** 宿主按需压缩（thread/compact/start）等待完成的超时，默认 5 分钟 */
+  compactTimeoutMs?: number;
   maxPromptsPerProc?: number;
   maxProcsPerCwd?: number;
   /** 进程环境基底（测试注入）；默认 process.env */
@@ -137,6 +147,8 @@ interface ThreadState {
   effort?: string;
   /** 本线程累计用量（含续接回放）；下一个 turn 的用量基线 */
   lastTotal: TokenUsageBreakdown | null;
+  /** 最近一次单次请求的上下文 token（用于压缩前后的 before / after 统计） */
+  lastContextTokens?: number;
   /** 正在执行的 turn 的通知接收器 */
   sink?: (method: string, params: unknown) => void;
 }
@@ -212,7 +224,7 @@ export const TURN_SANDBOX: SandboxPolicy = { type: 'dangerFullAccess' };
 const OPEN_SANDBOX: SandboxMode = 'read-only';
 
 /** 同步的 MCP 作为线程级配置覆盖传入（每个线程各自起 MCP，不影响进程复用） */
-function mcpConfigParam(o: CodexRunOptions): { config?: Record<string, unknown> } {
+function mcpConfigParam(o: { mcpServers?: CodexRunOptions['mcpServers'] }): { config?: Record<string, unknown> } {
   const config = codexMcpConfig(o.mcpServers);
   return config ? { config } : {};
 }
@@ -235,9 +247,33 @@ export function identityConfigParam(o: { parentSessionId?: string; taskId?: stri
   return Object.keys(config).length ? { config } : {};
 }
 
-/** 合并线程级 config：MCP 与浏览器调用方各自一份 */
-function threadConfigParam(o: CodexRunOptions): { config?: Record<string, unknown> } {
-  const config = { ...(mcpConfigParam(o).config ?? {}), ...(browserCallerConfigParam(o).config ?? {}), ...(identityConfigParam(o).config ?? {}) };
+/**
+ * 线程级原生自动压缩兜底（宿主会在 19 万主动压缩，见 compact.ts；这里仅作宿主压缩失败时的兜底）：
+ * 模型窗口已知时设 nativeCompactTokens(window)（约窗口 90%，不低于 19 万）；
+ * 窗口未知时不设，让 Codex 沿用自带默认（约窗口 90%）。
+ */
+export function autoCompactConfigParam(model?: string): { config?: Record<string, unknown> } {
+  const win = contextWindowOf(model);
+  if (!win) return {};
+  return {
+    config: {
+      model_auto_compact_token_limit: nativeCompactTokens(win),
+      model_auto_compact_token_limit_scope: 'total',
+    },
+  };
+}
+
+/** 合并线程级 config：MCP、浏览器调用方、会话身份与原生压缩兜底各自一份 */
+function threadConfigParam(
+  o: { mcpServers?: CodexRunOptions['mcpServers']; taskId?: string; parentSessionId?: string },
+  model?: string,
+): { config?: Record<string, unknown> } {
+  const config = {
+    ...(mcpConfigParam(o).config ?? {}),
+    ...(browserCallerConfigParam(o).config ?? {}),
+    ...(identityConfigParam(o).config ?? {}),
+    ...(autoCompactConfigParam(model).config ?? {}),
+  };
   return Object.keys(config).length > 0 ? { config } : {};
 }
 
@@ -255,8 +291,9 @@ function threadConfigParam(o: CodexRunOptions): { config?: Record<string, unknow
  * - 向用户提问：request_user_input / request_user_input_async 由 tools.experimental_request_user_input.enabled（默认开）控制，
  *   与 features 无关，关掉后两者都不再注册；委派没人回答提问。send_message_to_user_async 由模型目录的
  *   experimental_supported_tools 强制加入，只能整体替换模型目录才能去掉，代价太大，保留。
- * 另外设自动压缩触发点（见 compact.ts）：model_auto_compact_token_limit 直接是 token 阈值，
- * scope=total 按整个上下文的用量算。
+ * 原生自动压缩只作兜底（宿主在 19 万主动压缩，见 compact.ts），不再在进程级写死 19 万：
+ * 按线程模型窗口在 thread/start、thread/resume 的 config 里设 nativeCompactTokens(window)（约窗口 90%），
+ * 窗口未知时不设（Codex 默认约 90% 窗口）。
  */
 export const CODEX_DELEGATE_DISABLED_FEATURES = [
   'computer_use',
@@ -270,7 +307,7 @@ export const CODEX_DELEGATE_DISABLED_FEATURES = [
   'browser_use',
 ] as const;
 
-/** 功能开关名单 = 默认 ∪ 覆盖禁用的 − 覆盖放开的；线程上限、skill、自动压缩这些固定参数不受覆盖影响 */
+/** 功能开关名单 = 默认 ∪ 覆盖禁用的 − 覆盖放开的；线程上限、skill、提问工具这些固定参数不受覆盖影响 */
 export function codexDelegateFeatureArgs(tuning: DelegateTuning = EMPTY_DELEGATE_TUNING): string[] {
   const args: string[] = [];
   for (const f of tunedDenyList(CODEX_DELEGATE_DISABLED_FEATURES, 'codex', tuning)) {
@@ -285,10 +322,6 @@ export function codexDelegateFeatureArgs(tuning: DelegateTuning = EMPTY_DELEGATE
     'skills.bundled.enabled=false',
     '-c',
     'tools.experimental_request_user_input.enabled=false',
-    '-c',
-    `model_auto_compact_token_limit=${DELEGATE_AUTO_COMPACT_TOKENS}`,
-    '-c',
-    'model_auto_compact_token_limit_scope="total"',
   );
   return args;
 }
@@ -454,7 +487,11 @@ export class CodexProc {
     }
     if (method === N.threadTokenUsage) {
       const u = parseTokenUsage((params as Json)?.tokenUsage);
-      if (u) t.lastTotal = u.total;
+      if (u) {
+        t.lastTotal = u.total;
+        const ctx = u.last.inputTokens > 0 ? u.last.inputTokens : u.last.totalTokens;
+        if (ctx > 0) t.lastContextTokens = ctx;
+      }
     }
     t.sink?.(method, params);
   }
@@ -554,6 +591,7 @@ export class CodexPool {
   private readonly idleUpdateMs: number;
   private readonly toolIdleMs: number;
   private readonly sessionTimeoutMs: number;
+  private readonly compactTimeoutMs: number;
   private readonly cancelGraceMs: number;
   private readonly requestTimeoutMs: number;
   private readonly maxPromptsPerProc: number;
@@ -582,6 +620,7 @@ export class CodexPool {
     this.idleUpdateMs = opts.idleUpdateMs ?? 600_000;
     this.toolIdleMs = opts.toolIdleMs ?? 30 * 60_000;
     this.sessionTimeoutMs = opts.sessionTimeoutMs ?? opts.requestTimeoutMs ?? 180_000;
+    this.compactTimeoutMs = opts.compactTimeoutMs ?? 5 * 60_000;
     this.cancelGraceMs = opts.cancelGraceMs ?? 10_000;
     this.requestTimeoutMs = opts.requestTimeoutMs ?? 60_000;
     // 同一账号同一工作区最多同时 12 个委派：4 线程 / 进程 × 3 进程
@@ -1065,7 +1104,7 @@ export class CodexPool {
           sandbox: OPEN_SANDBOX,
           ...(choice.model ? { model: choice.model } : {}),
           developerInstructions: o.developerInstructions ?? delegateInstructions(o.systemPrompt),
-          ...threadConfigParam(o),
+          ...threadConfigParam(o, choice.model),
         }, this.sessionTimeoutMs),
       );
     } catch (e) {
@@ -1082,7 +1121,12 @@ export class CodexPool {
     return res.threadId;
   }
 
-  private async resumeThread(proc: CodexProc, id: string, o: CodexRunOptions, choice: Choice): Promise<void> {
+  private async resumeThread(
+    proc: CodexProc,
+    id: string,
+    o: { cwd: string; mcpServers?: CodexRunOptions['mcpServers']; taskId?: string; parentSessionId?: string },
+    choice: Choice,
+  ): Promise<void> {
     const state: ThreadState = { busy: true, lastUsed: this.now(), lastTotal: null };
     // 先占位（busy），避免同 id 并发时重复 resume；resume 期间的回放通知（tokenUsage）也要能被接收
     proc.setThread(id, state);
@@ -1096,7 +1140,7 @@ export class CodexPool {
             approvalPolicy: 'never',
             sandbox: OPEN_SANDBOX,
             ...(choice.model ? { model: choice.model } : {}),
-            ...threadConfigParam(o),
+            ...threadConfigParam(o, choice.model),
           },
           this.sessionTimeoutMs,
         ),
@@ -1303,6 +1347,188 @@ export class CodexPool {
         ...(r.usage ? { usage: r.usage } : {}),
       },
     };
+  }
+
+  // ── 按需压缩 ──
+
+  /**
+   * 宿主按需压缩：在持有该线程的 app-server 进程上发 thread/compact/start，等该线程下一个 turn 完成。
+   * 线程 busy 时不调用、直接返回 ok:false；超时 / 失败返回 ok:false；o.signal 取消时发 turn/interrupt 并抛已取消。
+   */
+  async compact(o: CodexCompactOptions): Promise<BackendCompactResult> {
+    if (o.signal.aborted) throw cancelled();
+    const account = o.account ?? defaultAccount();
+    const tid = o.sessionId;
+    if (!tid) return { ok: false, detail: '缺少会话 id' };
+
+    // 线程有进行中 turn 时直接返回 ok:false，不排队也不调用 thread/compact/start
+    const key = this.keyOf(o.execPath, o.cwd, account.id);
+    const existing = this.buckets.get(key)?.procs.find((p) => !p.dead && p.threads.has(tid));
+    if (existing?.threads.get(tid)?.busy) {
+      return { ok: false, detail: '会话正在执行中，无法压缩' };
+    }
+
+    let lease: Lease;
+    try {
+      lease = await this.acquireSlot(o.execPath, o.cwd, account, o.signal, tid);
+    } catch (e) {
+      if (o.signal.aborted || (e instanceof Error && e.message === '已取消')) throw cancelled();
+      if (e instanceof BackendError && e.message.includes('正在执行中')) {
+        return { ok: false, detail: '会话正在执行中，无法压缩' };
+      }
+      return { ok: false, detail: errMsg(e) };
+    }
+
+    let acquired = false;
+    try {
+      if (o.signal.aborted) throw cancelled();
+      let state = lease.proc.threads.get(tid);
+      if (state) {
+        if (state.busy) return { ok: false, detail: '会话正在执行中，无法压缩' };
+        state.busy = true;
+        acquired = true;
+      } else {
+        try {
+          await this.resumeThread(lease.proc, tid, { cwd: o.cwd }, {});
+        } catch (e) {
+          return { ok: false, detail: errMsg(e) };
+        }
+        state = lease.proc.threads.get(tid);
+        if (!state) return { ok: false, detail: '会话恢复失败' };
+        acquired = true;
+      }
+      if (o.signal.aborted) throw cancelled();
+      return await this.compactOnce(lease.proc, tid, state, o);
+    } finally {
+      if (acquired) {
+        const s = lease.proc.threads.get(tid);
+        if (s) {
+          s.busy = false;
+          s.lastUsed = this.now();
+          s.sink = undefined;
+        }
+      }
+      lease.proc.lastActivity = this.now();
+      lease.release();
+    }
+  }
+
+  private async compactOnce(proc: CodexProc, tid: string, state: ThreadState, o: CodexCompactOptions): Promise<BackendCompactResult> {
+    const before = state.lastContextTokens;
+    let after: number | undefined;
+    let compactionFailed = false;
+    const tr = new CodexTurnTranslator({ threadId: tid, cwd: o.cwd, usageBaseline: state.lastTotal, notLoggedInMessage: proc.notLoggedInMsg });
+    const usage = o.onUsage ? new CodexUsageAdapter({ threadId: tid, model: state.model ?? null }) : null;
+
+    const timer = delay(this.compactTimeoutMs);
+    const ab = abortPromise(o.signal);
+    let resolveFinished!: () => void;
+    const finished = new Promise<void>((r) => {
+      resolveFinished = r;
+    });
+    let resolveClosed!: (e: Error) => void;
+    const closedP = new Promise<{ t: 'gone'; e: Error }>((r) => {
+      resolveClosed = (e) => r({ t: 'gone', e });
+    });
+
+    state.sink = (method, params) => {
+      if (method === N.threadClosed) {
+        resolveClosed(new Error('Codex 关闭了这个会话，压缩未完成'));
+        return;
+      }
+      const turn = turnIdOf(params);
+      if (turn && !tr.turnId) tr.turnId = turn;
+      if (method === N.itemCompleted) {
+        const item = (params as Json)?.item;
+        if (item && typeof item === 'object' && item.type === 'contextCompaction') {
+          const st = String(item.status ?? '');
+          if (st === 'failed' || st === 'declined') compactionFailed = true;
+        }
+      }
+      const updates = tr.push(method, params);
+      if (usage && tr.turnId) usage.setTurnId(tr.turnId);
+      for (const u of updates) {
+        try {
+          o.onUpdate?.(u);
+        } catch { /* 展示出错不影响执行 */ }
+      }
+      if (method === N.threadTokenUsage) {
+        const parsed = parseTokenUsage((params as Json)?.tokenUsage);
+        if (parsed) {
+          const ctx = parsed.last.inputTokens > 0 ? parsed.last.inputTokens : parsed.last.totalTokens;
+          if (ctx > 0) after = ctx;
+        }
+        if (usage) {
+          for (const pt of safePush(usage, { method, params })) {
+            try {
+              o.onUsage?.(pt, usage.window());
+            } catch { /* 展示出错不影响执行 */ }
+          }
+        }
+      }
+      if (tr.done) resolveFinished();
+    };
+
+    const startP = proc
+      .request(THREAD_COMPACT_START, { threadId: tid })
+      .then(
+        () => ({ t: 'started' as const }),
+        (e) => ({ t: 'err' as const, e: e as Error }),
+      );
+    const failP = startP.then((x) => (x.t === 'err' ? x : new Promise<never>(() => {})));
+    const offGone = proc.onGone((e) => resolveClosed(e));
+    const doneP = finished.then(() => ({ t: 'finished' as const }));
+
+    const withCounts = (base: BackendCompactResult): BackendCompactResult => ({
+      ...base,
+      ...(before !== undefined ? { before } : {}),
+      ...(after !== undefined ? { after } : {}),
+    });
+
+    try {
+      const first = await Promise.race([doneP, failP, closedP, ab.p, timer.p]);
+      if (first === 'abort') {
+        await this.interruptCompact(proc, tid, tr, doneP);
+        throw cancelled();
+      }
+      if (first === 'timeout') {
+        await this.interruptCompact(proc, tid, tr, doneP);
+        return withCounts({ ok: false, detail: '上下文压缩超时' });
+      }
+      if (first.t === 'err') return withCounts({ ok: false, detail: errMsg(first.e) });
+      if (first.t === 'gone') return withCounts({ ok: false, detail: errMsg(first.e) });
+      // turn/completed 兜底：无论服务端是否发了 contextCompaction 的 item/completed，以 turn/completed 的状态为准
+      const r = tr.result();
+      if (r.stopReason === 'end_turn' && !compactionFailed) return withCounts({ ok: true });
+      const detail = r.stopReason === 'cancelled' ? '上下文压缩被中断' : r.error || '上下文压缩失败';
+      return withCounts({ ok: false, detail });
+    } finally {
+      timer.cancel();
+      ab.off();
+      offGone();
+      state.sink = undefined;
+      if (tr.totalUsage) state.lastTotal = tr.totalUsage;
+    }
+  }
+
+  private async interruptCompact(proc: CodexProc, tid: string, tr: CodexTurnTranslator, doneP: Promise<unknown>): Promise<void> {
+    const turnId = tr.turnId;
+    if (turnId && !proc.dead) {
+      proc.request('turn/interrupt', { threadId: tid, turnId }, 5_000).catch(() => {});
+      const grace = delay(this.cancelGraceMs);
+      try {
+        const r = await Promise.race([doneP, grace.p]);
+        if (r === 'timeout') {
+          proc.draining = true;
+          proc.deleteThread(tid);
+        }
+      } finally {
+        grace.cancel();
+      }
+    } else if (!proc.dead) {
+      proc.draining = true;
+      proc.deleteThread(tid);
+    }
   }
 
   // ── 回收 / 维护 ──
@@ -1630,6 +1856,24 @@ export class CodexBackend implements DelegateBackend {
     const before = this.pool.protocolIncompatible();
     try {
       return await this.pool.run({ ...o, execPath: info.execPath, account });
+    } finally {
+      if (this.pool.protocolIncompatible() !== before) this.onChanged?.();
+    }
+  }
+
+  async compact(o: BackendCompactOptions): Promise<BackendCompactResult> {
+    if (o.signal.aborted) throw cancelled();
+    const info = this.info();
+    if (!info) return { ok: false, detail: '没有安装 Codex CLI' };
+    let account: CodexAccountRef;
+    try {
+      account = this.resolveAccount(o.accountId);
+    } catch (e) {
+      return { ok: false, detail: errMsg(e) };
+    }
+    const before = this.pool.protocolIncompatible();
+    try {
+      return await this.pool.compact({ ...o, execPath: info.execPath, account });
     } finally {
       if (this.pool.protocolIncompatible() !== before) this.onChanged?.();
     }

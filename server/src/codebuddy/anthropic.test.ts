@@ -584,6 +584,15 @@ describe('system 计费元数据', () => {
     expect(toNative({ model: 'm', max_tokens: 1, system: 'x-anthropic-billing-header: a=b;', messages: [{ role: 'user', content: 'x' }] }, MODELS).context.systemPrompt).toBeUndefined();
   });
 
+  it('改写开头的 DeepSeek Harness 身份句（dsh，上游 11128），大小写 / 多空格也改，中间出现的不动', () => {
+    const sp = (system: string) => toNative({ model: 'm', max_tokens: 1, system, messages: [{ role: 'user', content: 'x' }] }, MODELS).context.systemPrompt;
+    expect(sp('You are an AI agent powered by DeepSeek Harness.\n\nYou are a coding agent powered by the deepseek-v4.1-flash model.')).toBe(
+      'You are an AI agent.\n\nYou are a coding agent powered by the deepseek-v4.1-flash model.',
+    );
+    expect(sp(' You are an AI agent  powered by deepseek harness.')).toBe(' You are an AI agent.');
+    expect(sp('Intro. You are an AI agent powered by DeepSeek Harness.')).toBe('Intro. You are an AI agent powered by DeepSeek Harness.');
+  });
+
   it('改写开头的 Claude Code 官方身份句（上游 11128），中间出现的不动', () => {
     const id = "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK.";
     const n = toNative({

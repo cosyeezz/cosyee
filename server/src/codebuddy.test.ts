@@ -20,6 +20,7 @@ import { CodeBuddyCli } from './delegate/codebuddyCli.js';
 import { codebuddySpawnSpec, isNodeScript, parseCodeBuddyVersion, resolveCodeBuddyInfo } from './delegate/codebuddy.js';
 import {
   codebuddyAcpFlavor,
+  isCodeBuddyCompactMarker,
   nearestEffort,
   parseCodeBuddyModels,
   toDelegateModels,
@@ -203,12 +204,45 @@ describe('codebuddyAcpFlavor', () => {
     expect(codebuddyAcpFlavor.parseModels!({ availableModels: [] }, 5)).toBeNull();
   });
 
-  it('spawnEnv：自动压缩窗口 200000 × 95%，保留账号隔离变量', () => {
+  it('spawnEnv：去掉原生自动压缩窗口覆盖（沿用 CLI 默认 92% 兜底），保留账号隔离变量', () => {
     const dir = path.join(tmp, 'acct');
-    const env = codebuddyAcpFlavor.spawnEnv!({ id: 'acct', dir, label: '' } as never) as NodeJS.ProcessEnv;
-    expect(env.CODEBUDDY_AUTO_COMPACT_WINDOW).toBe('200000');
-    expect(env.CODEBUDDY_AUTOCOMPACT_PCT_OVERRIDE).toBe('95');
-    expect(env.CODEBUDDY_CONFIG_DIR).toBe(path.join(path.resolve(dir), '.codebuddy'));
+    vi.stubEnv('CODEBUDDY_AUTO_COMPACT_WINDOW', '123456');
+    vi.stubEnv('CODEBUDDY_AUTOCOMPACT_PCT_OVERRIDE', '50');
+    try {
+      const env = codebuddyAcpFlavor.spawnEnv!({ id: 'acct', dir, label: '' } as never) as NodeJS.ProcessEnv;
+      expect(env.CODEBUDDY_AUTO_COMPACT_WINDOW).toBeUndefined();
+      expect(env.CODEBUDDY_AUTOCOMPACT_PCT_OVERRIDE).toBeUndefined();
+      expect(env.CODEBUDDY_CONFIG_DIR).toBe(path.join(path.resolve(dir), '.codebuddy'));
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('isCodeBuddyCompactMarker：识别 /compact 完成标记，拒绝普通消息或非 user-command', () => {
+    expect(
+      isCodeBuddyCompactMarker({
+        sessionUpdate: 'agent_message_chunk',
+        _meta: { 'codebuddy.ai/isCompactInternal': true, compactType: 'user-command' },
+      }),
+    ).toBe(true);
+    expect(
+      isCodeBuddyCompactMarker({
+        sessionUpdate: 'agent_message_chunk',
+        _meta: { 'codebuddy.ai/isCompactInternal': true, compactType: 'auto' },
+      }),
+    ).toBe(false);
+    expect(
+      isCodeBuddyCompactMarker({
+        sessionUpdate: 'agent_message_chunk',
+        _meta: { 'codebuddy.ai/isCompactInternal': false, compactType: 'user-command' },
+      }),
+    ).toBe(false);
+    expect(
+      isCodeBuddyCompactMarker({
+        sessionUpdate: 'usage_update',
+        _meta: { 'codebuddy.ai/isCompactInternal': true, compactType: 'user-command' },
+      }),
+    ).toBe(false);
   });
 
   it('nearestEffort / withSystemPrompt', () => {
@@ -225,6 +259,8 @@ describe('codebuddyAcpFlavor', () => {
     expect(prep('x', { runOptions: ro, isNewSession: true, isCrashRetry: false } as any)).toContain('SP');
     expect(prep('x', { runOptions: ro, isNewSession: false, isCrashRetry: false } as any)).toBe('x');
     expect(prep('x', { runOptions: ro, isNewSession: true, isCrashRetry: true } as any)).toBe('x');
+    // /compact 绝不加系统提示前缀
+    expect(prep('/compact', { runOptions: ro, isNewSession: true, isCrashRetry: false } as any)).toBe('/compact');
     // 只读不额外拼说明（只读要求由智能体提示词自己带）
     const rdo = { systemPrompt: 'SP', agentReadOnly: true } as any;
     expect(prep('x', { runOptions: rdo, isNewSession: true, isCrashRetry: false } as any)).toBe('<system-instructions>\nSP\n</system-instructions>\n\nx');

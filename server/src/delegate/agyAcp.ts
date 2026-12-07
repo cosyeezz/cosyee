@@ -1,16 +1,16 @@
 // Antigravity CLI（agy acp）的 ACP flavor 配置与 AgyBackend 封装。
-import { AGY_DELEGATE_AGENT_NAME, agyAccountArgs, agyAccountEnv, agyGeminiDir, ensureAgyDelegateAgent } from '../accounts/agy-env.js';
+import { AGY_DELEGATE_SYSTEM_PROMPT, agyAccountArgs, agyAccountEnv, agyGeminiDir, ensureAgyToolGuard } from '../accounts/agy-env.js';
 import { DEFAULT_ID } from '../accounts/index.js';
 import {
   AcpBackend,
   AcpPool,
   type AcpAccountRef,
   type AcpAccountSource,
+  type AcpCompactContext,
   type AcpFlavor,
 } from './acpPool.js';
 import { AGY_NOT_LOGGED_IN, resolveAgy } from './agy.js';
-import { BackendError } from './backend.js';
-import { DELEGATE_AUTO_COMPACT_TOKENS } from './compact.js';
+import { BackendError, type BackendCompactResult } from './backend.js';
 import { type AvailableModel, parseAvailable, resolveModelId, splitModelId, toModelList } from './models.js';
 import { AgyUsageAdapter } from './usage/agyUsage.js';
 
@@ -74,14 +74,16 @@ export const agyAcpFlavor: AcpFlavor = {
   accountRemovedReason: 'Antigravity 账号已移除',
 
   spawnArgs: (account) => {
-    ensureAgyDelegateAgent(agyGeminiDir(account.dir));
-    return ['acp', '--dangerously-skip-permissions', '--agent', AGY_DELEGATE_AGENT_NAME, ...agyAccountArgs(account.dir)];
+    ensureAgyToolGuard(agyGeminiDir(account.dir));
+    return ['acp', '--dangerously-skip-permissions', ...agyAccountArgs(account.dir)];
   },
-  // 自动压缩触发点：agy 直接收 token 阈值；总是覆盖，不沿用宿主环境里的同名变量
-  spawnEnv: (account) => ({ ...agyAccountEnv(account.dir), AGY_CLI_AUTO_COMPACT_OVERRIDE: String(DELEGATE_AUTO_COMPACT_TOKENS) }),
+  spawnEnv: (account) => agyAccountEnv(account.dir),
 
-  newSessionParams: ({ systemPrompt }) =>
-    systemPrompt ? { _meta: { antigravity: { systemPrompt: { append: systemPrompt } } } } : undefined,
+  newSessionParams: ({ systemPrompt, runOptions }) => {
+    if (!runOptions && !systemPrompt) return undefined;
+    const append = systemPrompt ? `${AGY_DELEGATE_SYSTEM_PROMPT}\n\n${systemPrompt}` : AGY_DELEGATE_SYSTEM_PROMPT;
+    return { _meta: { antigravity: { systemPrompt: { append } } } };
+  },
 
   notLoggedInMessage,
 
@@ -148,6 +150,36 @@ export const agyAcpFlavor: AcpFlavor = {
   },
 
   createUsageAdapter: ({ sessionId, model }) => new AgyUsageAdapter({ sessionId, model }),
+
+  async compactSession(ctx: AcpCompactContext): Promise<BackendCompactResult> {
+    const before = ctx.lastContextTokens();
+    let observedAfter: number | undefined;
+    const unsub = ctx.onSessionUpdate((update) => {
+      ctx.onUpdate?.(update);
+      if (update?.sessionUpdate === 'usage_update' && typeof update.used === 'number' && Number.isFinite(update.used)) {
+        observedAfter = update.used;
+      }
+    });
+    try {
+      const res = await ctx.request('session/prompt', {
+        sessionId: ctx.sessionId,
+        prompt: [{ type: 'text', text: '/compact' }],
+      });
+      // /compact 期间 agy 报的 usage_update 是摘要请求本身的用量（往往大于压缩前），不是压缩后的上下文：
+      // 只在它确实回落时当作 after 展示；成败按 /compact 这一轮正常结束判定（实测压缩后下一轮上下文已回落）
+      const after = observedAfter !== undefined && before !== undefined && observedAfter < before ? observedAfter : undefined;
+      if (res?.stopReason !== 'end_turn') {
+        return {
+          ok: false,
+          ...(before !== undefined ? { before } : {}),
+          detail: res?.stopReason === 'cancelled' ? '压缩被取消' : `压缩未正常结束（${String(res?.stopReason ?? 'unknown')}）`,
+        };
+      }
+      return { ok: true, ...(before !== undefined ? { before } : {}), ...(after !== undefined ? { after } : {}) };
+    } finally {
+      unsub();
+    }
+  },
 };
 
 let shared: AcpPool | null = null;

@@ -8,12 +8,14 @@ import { randomUUID } from 'node:crypto';
 import {
   ALIAS_ORDER,
   claudeModelDisplayName,
+  contextWindowOf,
   EFFORTS,
   effortsFor,
   hasModelMapping,
   PRIMARY_MODELS,
   tunedDenyList,
   type ApiModelMap,
+  type CachePoint,
   type CliModel,
   type DelegateModel,
   type DelegateModelList,
@@ -27,8 +29,16 @@ import { apiFlagEnv, claudeEnv, credStorageDirFor, findClaude, killTree, removeP
 import { formatSpawnCmd, recordChild } from '../childRegistry.js';
 import { recordClaudeRateLimitEvent } from '../ledger/collect/claudeSnapshots.js';
 import { type Json, LineSplitter, parseLine } from '../transcript.js';
-import { BackendError, taskIdentityEnv, type BackendResult, type BackendRunOptions, type DelegateBackend } from './backend.js';
-import { DELEGATE_CLAUDE_COMPACT_WINDOW } from './compact.js';
+import {
+  BackendError,
+  taskIdentityEnv,
+  type BackendCompactOptions,
+  type BackendCompactResult,
+  type BackendResult,
+  type BackendRunOptions,
+  type DelegateBackend,
+} from './backend.js';
+import { nativeCompactTokens } from './compact.js';
 import { safePush } from './usage/index.js';
 import { getDelegateTuning } from './tuning.js';
 import { NATIVE_SUBAGENT_TOOLS } from './mcp.js';
@@ -79,6 +89,98 @@ function normalizeToolResultContent(content: unknown): string {
   }
 }
 
+export interface CompactBoundaryInfo {
+  trigger?: string;
+  before?: number;
+  after?: number;
+}
+
+/** 识别主线程的 system/compact_boundary 事件（带 parent_tool_use_id 的子代理事件不算） */
+export function parseCompactBoundary(msg: Json): CompactBoundaryInfo | null {
+  if (!msg || typeof msg !== 'object') return null;
+  if (msg.type !== 'system' || msg.subtype !== 'compact_boundary' || msg.parent_tool_use_id) return null;
+  const meta = msg.compact_metadata && typeof msg.compact_metadata === 'object' ? (msg.compact_metadata as Json) : null;
+  const num = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : undefined);
+  const trigger = typeof meta?.trigger === 'string' && meta.trigger ? meta.trigger : undefined;
+  const before = num(meta?.pre_tokens);
+  const after = num(meta?.post_tokens);
+  return {
+    ...(trigger ? { trigger } : {}),
+    ...(before !== undefined ? { before } : {}),
+    ...(after !== undefined ? { after } : {}),
+  };
+}
+
+function formatCompactBoundaryNotice(cb: CompactBoundaryInfo): string {
+  const kind = cb.trigger === 'manual' ? '上下文压缩完成' : '触发了 Claude 原生自动压缩';
+  if (cb.before !== undefined && cb.after !== undefined) return `${kind}（${cb.before} → ${cb.after} tokens）`;
+  if (cb.before !== undefined) return `${kind}（压缩前 ${cb.before} tokens）`;
+  return kind;
+}
+
+/** 从 /compact 的 result 帧（modelUsage / model_usage / usage）提取用量点，参照 run 的 CachePoint 口径 */
+function extractCompactUsage(
+  msg: Json,
+  fallbackModel: string | undefined,
+): Array<{ point: CachePoint; window: number | null }> {
+  const posTok = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0);
+  const tag = (typeof msg.uuid === 'string' && msg.uuid) || randomUUID();
+  const at = Date.now();
+  const out: Array<{ point: CachePoint; window: number | null }> = [];
+
+  const muRaw = msg.modelUsage ?? msg.model_usage;
+  if (muRaw && typeof muRaw === 'object' && !Array.isArray(muRaw)) {
+    const entries = Object.entries(muRaw as Record<string, unknown>).filter(
+      ([m, v]) => m && !m.startsWith('<') && v && typeof v === 'object' && !Array.isArray(v),
+    );
+    for (const [model, raw] of entries) {
+      const u = raw as Record<string, unknown>;
+      const input = posTok(u.inputTokens ?? u.input_tokens);
+      const create = posTok(u.cacheCreationInputTokens ?? u.cache_creation_input_tokens);
+      const read = posTok(u.cacheReadInputTokens ?? u.cache_read_input_tokens);
+      const output = posTok(u.outputTokens ?? u.output_tokens);
+      const total = input + create + read;
+      if (total <= 0) continue;
+      const winVal = posTok(u.contextWindow ?? u.context_window);
+      const win = winVal > 0 ? winVal : contextWindowOf(model);
+      const id = entries.length > 1 ? `compact-${tag}-${model}` : `compact-${tag}`;
+      out.push({
+        point: { id, turn: 0, input, create, read, rate: (read / total) * 100, output, model, at },
+        window: win,
+      });
+    }
+    if (out.length > 0) return out;
+  }
+
+  const u = msg.usage;
+  if (u && typeof u === 'object' && !Array.isArray(u)) {
+    const rec = u as Record<string, unknown>;
+    const input = posTok(rec.input_tokens ?? rec.inputTokens);
+    const create = posTok(rec.cache_creation_input_tokens ?? rec.cacheCreationInputTokens);
+    const read = posTok(rec.cache_read_input_tokens ?? rec.cacheReadInputTokens);
+    const output = posTok(rec.output_tokens ?? rec.outputTokens);
+    const total = input + create + read;
+    if (total > 0) {
+      const model = fallbackModel && !fallbackModel.startsWith('<') ? fallbackModel : undefined;
+      out.push({
+        point: {
+          id: `compact-${tag}`,
+          turn: 0,
+          input,
+          create,
+          read,
+          rate: (read / total) * 100,
+          output,
+          ...(model ? { model } : {}),
+          at,
+        },
+        window: contextWindowOf(model),
+      });
+    }
+  }
+  return out;
+}
+
 export interface TranslatedResult {
   stopReason: string;
   response: string;
@@ -92,6 +194,7 @@ export interface TranslateStep {
   sessionId?: string;
   model?: string;
   result?: TranslatedResult;
+  compactBoundary?: CompactBoundaryInfo;
 }
 
 /**
@@ -149,6 +252,24 @@ export class ClaudeStreamTranslator {
       if (typeof msg.model === 'string' && msg.model) {
         this.model = msg.model;
         step.model = msg.model;
+      }
+      return step;
+    }
+
+    if (msg.type === 'system' && msg.subtype === 'compact_boundary') {
+      const cb = parseCompactBoundary(msg);
+      if (cb) {
+        if (typeof msg.session_id === 'string' && msg.session_id) {
+          this.sessionId = msg.session_id;
+          step.sessionId = msg.session_id;
+        }
+        step.compactBoundary = cb;
+        step.updates.push({
+          sessionUpdate: 'compact_boundary',
+          ...(cb.trigger ? { trigger: cb.trigger } : {}),
+          ...(cb.before !== undefined ? { before: cb.before } : {}),
+          ...(cb.after !== undefined ? { after: cb.after } : {}),
+        });
       }
       return step;
     }
@@ -315,6 +436,7 @@ export function buildClaudeDelegateArgs(
   o: Pick<BackendRunOptions, 'sessionId' | 'systemPrompt' | 'defaults' | 'effort' | 'tools' | 'disallowedTools'>,
   claudePath: string,
   settingsFile?: string | null,
+  opts?: { allowSlashCommands?: boolean },
 ): string[] {
   const disallowed: string[] = [...NATIVE_SUBAGENT_TOOLS];
   for (const t of tunedDenyList(CLAUDE_DELEGATE_DISALLOWED_TOOLS, 'claude', getDelegateTuning())) if (!disallowed.includes(t)) disallowed.push(t);
@@ -329,7 +451,7 @@ export function buildClaudeDelegateArgs(
     '--output-format', 'stream-json',
     '--verbose',
     '--include-partial-messages',
-    '--disable-slash-commands',
+    ...(opts?.allowSlashCommands ? [] : ['--disable-slash-commands']),
     // 禁止递归委派、原生子代理 / Agent Teams 与委派不会调用的噪声工具（以及智能体 frontmatter 禁用的工具）；子进程也不注册 cosyee MCP
     '--disallowedTools', disallowed.join(','),
   ];
@@ -356,6 +478,33 @@ export function buildClaudeDelegateArgs(
   if (settingsFile) args.push('--settings', settingsFile);
   if (o.sessionId) args.push('--resume', o.sessionId);
   return args;
+}
+
+/** 构造 /compact 进程的命令行参数：复用 buildClaudeDelegateArgs，仅去掉 --disable-slash-commands */
+export function buildClaudeCompactArgs(sessionId: string, claudePath: string, settingsFile?: string | null): string[] {
+  return buildClaudeDelegateArgs({ sessionId }, claudePath, settingsFile, { allowSlashCommands: true });
+}
+
+/**
+ * Claude CLI 原生自动压缩触发点 = min(模型窗口, CLAUDE_CODE_AUTO_COMPACT_WINDOW) − min(最大输出, 20k) − 13k（当前约 窗口 − 33k）。
+ * 宿主按需压缩接管主路径后，原生自动压缩只作兜底（约窗口 90%，即 nativeCompactTokens(win)）：
+ * - 已知模型窗口且 target + 33k < win（如 1M 模型：900k + 33k = 933k < 1M）→ 写 CLAUDE_CODE_AUTO_COMPACT_WINDOW = 933000；
+ * - 模型窗口拿不到，或 target + 33k >= win（如 200k 模型：190k + 33k ≥ 200k）→ 不覆盖，沿用 CLI 默认
+ *   （CLI 默认触发点 ≈ 窗口 − 33k，对 200k 是 83.5%、1M 是 96.7%，作为兜底可接受）。
+ */
+const CLAUDE_COMPACT_BUFFER = 33_000;
+
+export function claudeNativeCompactWindow(model: string | null | undefined, apiMap?: ApiModelMap): number | null {
+  let effective = model?.trim() || null;
+  if (effective && apiMap?.alias && !/\[1m\]$/i.test(effective)) {
+    const bare = stripContextSuffix(effective).toLowerCase() as keyof NonNullable<ApiModelMap['alias']>;
+    const mapped = apiMap.alias[bare]?.id;
+    if (mapped) effective = mapped;
+  }
+  const win = contextWindowOf(effective ?? undefined);
+  if (win === null) return null;
+  const windowSetting = nativeCompactTokens(win) + CLAUDE_COMPACT_BUFFER;
+  return windowSetting < win ? windowSetting : null;
 }
 
 /**
@@ -512,7 +661,9 @@ export class ClaudeBackend implements DelegateBackend {
     return this.resolveFn();
   }
 
-  private pickAccount(o: BackendRunOptions): SubagentAccountContext {
+  private pickAccount(
+    o: Pick<BackendRunOptions, 'sessionId' | 'accountId' | 'routeAccountId' | 'account'>,
+  ): SubagentAccountContext {
     const isResume = !!(o.sessionId && o.accountId);
     const targetId = isResume ? o.accountId! : (o.routeAccountId ?? this.subagentAccountIdFn?.() ?? o.account?.id ?? DEFAULT_ID);
 
@@ -630,6 +781,34 @@ export class ClaudeBackend implements DelegateBackend {
     };
   }
 
+  private prepareRuntime(
+    account: SubagentAccountContext,
+    opts: {
+      model?: string | null;
+      apiCfg: ApiConfig | null;
+      parentSessionId?: string;
+      taskId?: string;
+    },
+  ): { env: NodeJS.ProcessEnv; settingsFile: string } {
+    // 子代理空间与主代理共用凭据存储（同一份令牌、同一把刷新锁），不再各持一份 refresh token 互相踢掉
+    const sharedCred = account.dir !== account.mainDir ? credStorageDirFor(account.mainDir) : undefined;
+    const env = claudeEnv(account.dir, account.mainDir, sharedCred);
+    Object.assign(env, taskIdentityEnv(opts), browserCallerEnv(opts.taskId));
+    const apiEnv = apiFlagEnv(account.mainDir);
+    // 原生自动压缩仅作兜底（约窗口 90%，窗口未知时不覆盖用 CLI 默认）。走 flag settings 而不是进程环境变量：
+    // claudeEnv 会剥掉 CLAUDE_CODE_*，且用户 settings.json 的 env 会盖过进程环境变量，所以每次都写 settings 文件
+    const compactWindow = claudeNativeCompactWindow(opts.model, opts.apiCfg?.models);
+    const settingsEnv: Record<string, string> = {
+      ...(compactWindow !== null ? { CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(compactWindow) } : {}),
+      ...apiEnv,
+    };
+    const settingsFile = writePrivateSettings(`delegate-${randomUUID()}`, {
+      ...(Object.keys(settingsEnv).length ? { env: settingsEnv } : {}),
+      autoCompactEnabled: true,
+    });
+    return { env, settingsFile };
+  }
+
   async run(o: BackendRunOptions): Promise<BackendResult> {
     if (o.signal.aborted) throw new Error('已取消');
     const claudePath = this.getPath();
@@ -658,22 +837,19 @@ export class ClaudeBackend implements DelegateBackend {
       }
       if (check.model) o = { ...o, defaults: { ...(o.defaults ?? { model: null, effort: null }), model: check.model } };
     }
-    // 子代理空间与主代理共用凭据存储（同一份令牌、同一把刷新锁），不再各持一份 refresh token 互相踢掉
-    const sharedCred = account.dir !== account.mainDir ? credStorageDirFor(account.mainDir) : undefined;
-    const env = claudeEnv(account.dir, account.mainDir, sharedCred);
-    Object.assign(env, taskIdentityEnv(o), browserCallerEnv(o.taskId));
-    const apiEnv = apiFlagEnv(account.mainDir);
+    let env: NodeJS.ProcessEnv;
     let settingsFile: string | null = null;
     let chosenEffort: Effort | null;
     let spec: ReturnType<typeof spawnSpec>;
     try {
-      // 自动压缩触发点 19 万（见 compact.ts）。走 flag settings 而不是进程环境变量：claudeEnv 会剥掉 CLAUDE_CODE_*，
-      // 且用户 settings.json 的 env 会盖过进程环境变量（同主代理 manager.ts compactFlagSettings），所以每次都写 settings 文件
-      settingsFile = writePrivateSettings(`delegate-${randomUUID()}`, {
-        env: { CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(DELEGATE_CLAUDE_COMPACT_WINDOW), ...apiEnv },
-        autoCompactEnabled: true,
-      });
-      ({ effort: chosenEffort } = resolveClaudeDelegateParams(o));
+      const resolved = resolveClaudeDelegateParams(o);
+      chosenEffort = resolved.effort;
+      ({ env, settingsFile } = this.prepareRuntime(account, {
+        model: resolved.model ?? o.resume?.model ?? null,
+        apiCfg,
+        parentSessionId: o.parentSessionId,
+        taskId: o.taskId,
+      }));
       const args = buildClaudeDelegateArgs(o, claudePath, settingsFile);
       spec = spawnSpec(claudePath, args);
     } catch (e) {
@@ -912,6 +1088,11 @@ export class ClaudeBackend implements DelegateBackend {
             o.onUpdate?.(u);
           } catch { /* 展示出错不影响执行 */ }
         }
+        if (step.compactBoundary) {
+          try {
+            o.onWarn?.(formatCompactBoundaryNotice(step.compactBoundary));
+          } catch { /* 告警回调出错不影响执行 */ }
+        }
         if (usage) {
           for (const pt of safePush(usage, msg)) {
             try {
@@ -956,6 +1137,313 @@ export class ClaudeBackend implements DelegateBackend {
       // 通过 stdin 传入 prompt，避开 Windows 命令行长度与换行限制
       try {
         proc.stdin?.end(o.prompt);
+      } catch { /* 由 close 处理 */ }
+    });
+  }
+
+  /**
+   * 宿主按需压缩：起一次性 `claude -p --resume <sessionId>` 进程（不带 --disable-slash-commands），
+   * stdin 直接写入 `/compact [instructions]`；只认主线程的 `system/compact_boundary` 事件。
+   */
+  async compact(o: BackendCompactOptions): Promise<BackendCompactResult> {
+    if (o.signal.aborted) throw new Error('已取消');
+    const claudePath = this.getPath();
+    if (!claudePath) return { ok: false, detail: '未安装 Claude CLI' };
+
+    let account: SubagentAccountContext;
+    try {
+      account = this.pickAccount({ sessionId: o.sessionId, accountId: o.accountId });
+    } catch (e) {
+      return { ok: false, detail: errMsg(e) };
+    }
+    const apiCfg = readApiConfig(account.mainDir);
+    const accountKind: LedgerAccountKind = apiCfg?.kiro ? 'kiro' : apiCfg ? 'api' : 'subscription';
+    const accountName = () => {
+      try {
+        return this.accountLabelFn?.(account.id) || account.id;
+      } catch {
+        return account.id;
+      }
+    };
+
+    let env: NodeJS.ProcessEnv;
+    let settingsFile: string | null = null;
+    let spec: ReturnType<typeof spawnSpec>;
+    try {
+      ({ env, settingsFile } = this.prepareRuntime(account, { apiCfg }));
+      const args = buildClaudeCompactArgs(o.sessionId, claudePath, settingsFile);
+      spec = spawnSpec(claudePath, args);
+    } catch (e) {
+      removePrivateSettings(settingsFile);
+      try {
+        this.finishAccountFn?.(account.id);
+      } catch { /* ignore */ }
+      return { ok: false, detail: errMsg(e) };
+    }
+
+    const inst = o.instructions?.trim();
+    const compactPrompt = inst ? `/compact ${inst}` : '/compact';
+
+    return new Promise<BackendCompactResult>((resolve, reject) => {
+      let settled = false;
+      let aborted = false;
+      let finishedAccount = false;
+      let activeTracked = false;
+      let stderrTail = '';
+      let currentModel: string | undefined;
+      let boundary: CompactBoundaryInfo | null = null;
+      let gotResult = false;
+      let resultError: string | undefined;
+      let resultText = '';
+      let exitGraceTimer: ReturnType<typeof setTimeout> | null = null;
+      let resultGraceTimer: ReturnType<typeof setTimeout> | null = null;
+      let idleTimer: ReturnType<typeof setTimeout> | null = null;
+      let proc: ReturnType<typeof nodeSpawn> | null = null;
+      const splitter = new LineSplitter();
+
+      const decActiveOnce = () => {
+        if (!activeTracked) return;
+        activeTracked = false;
+        const n = (this.activeByAccount.get(account.id) ?? 0) - 1;
+        if (n > 0) this.activeByAccount.set(account.id, n);
+        else this.activeByAccount.delete(account.id);
+      };
+
+      const finishAccountOnce = () => {
+        if (finishedAccount) return;
+        finishedAccount = true;
+        try {
+          this.finishAccountFn?.(account.id);
+        } catch { /* 回写失败不阻断结果返回 */ }
+      };
+
+      const onAbort = () => {
+        aborted = true;
+        if (proc?.pid) {
+          try {
+            this.killFn(proc.pid);
+          } catch { /* ignore */ }
+        }
+        finishAccountOnce();
+        done(() => reject(new Error('已取消')));
+      };
+
+      const cleanup = () => {
+        decActiveOnce();
+        o.signal.removeEventListener('abort', onAbort);
+        if (exitGraceTimer) {
+          clearTimeout(exitGraceTimer);
+          exitGraceTimer = null;
+        }
+        if (resultGraceTimer) {
+          clearTimeout(resultGraceTimer);
+          resultGraceTimer = null;
+        }
+        if (idleTimer) {
+          clearTimeout(idleTimer);
+          idleTimer = null;
+        }
+        removePrivateSettings(settingsFile);
+        settingsFile = null;
+      };
+
+      const done = (fn: () => void) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        fn();
+      };
+
+      const settleFromExit = (code: number | null, sig: NodeJS.Signals | null, whyOverride?: string) => {
+        finishAccountOnce();
+        for (const line of splitter.flush()) consumeLine(line);
+        if (aborted) return done(() => reject(new Error('已取消')));
+
+        const tail = redactSecrets(stderrTail.trim());
+        // 仅在收到 result 且无报错、进程滞留被宽限杀掉时允许 code === null
+        const exitOk = code === 0 || (code === null && !sig && !!whyOverride && gotResult && !resultError);
+        if (!exitOk) {
+          const why = whyOverride ?? (sig ? `被信号 ${sig} 终止` : `退出码 ${code}`);
+          return done(() =>
+            resolve({
+              ok: false,
+              detail: `Claude 压缩进程异常退出（${why}）${tail ? `\n${tail}` : ''}`,
+            }),
+          );
+        }
+        if (resultError) {
+          return done(() => resolve({ ok: false, detail: resultError }));
+        }
+        if (!boundary) {
+          return done(() =>
+            resolve({
+              ok: false,
+              detail: resultText || tail || '未收到 compact_boundary 事件',
+            }),
+          );
+        }
+        return done(() =>
+          resolve({
+            ok: true,
+            ...(boundary!.before !== undefined ? { before: boundary!.before } : {}),
+            ...(boundary!.after !== undefined ? { after: boundary!.after } : {}),
+          }),
+        );
+      };
+
+      const armIdle = () => {
+        if (settled) return;
+        if (idleTimer) clearTimeout(idleTimer);
+        const ms = this.idleOutputMs;
+        idleTimer = setTimeout(() => {
+          idleTimer = null;
+          if (settled) return;
+          if (proc?.pid) {
+            try {
+              this.killFn(proc.pid);
+            } catch { /* ignore */ }
+          }
+          finishAccountOnce();
+          const span = ms >= 60_000 ? `${Math.round(ms / 60_000)} 分钟内` : `${Math.max(1, Math.round(ms / 1000))}s 内`;
+          done(() => resolve({ ok: false, detail: `Claude 压缩无响应（${span}没有任何输出）` }));
+        }, ms);
+        idleTimer.unref?.();
+      };
+
+      const armResultGrace = (reason: string) => {
+        if (settled || resultGraceTimer) return;
+        resultGraceTimer = setTimeout(() => {
+          resultGraceTimer = null;
+          if (settled) return;
+          if (proc?.pid) {
+            try {
+              this.killFn(proc.pid);
+            } catch { /* ignore */ }
+          }
+          settleFromExit(null, null, reason);
+        }, this.exitGraceMs);
+        resultGraceTimer.unref?.();
+      };
+
+      const consumeLine = (line: string) => {
+        if (settled) return;
+        const msg = parseLine(line);
+        if (!msg) return;
+        if (msg.type === 'rate_limit_event') {
+          recordClaudeRateLimitEvent(msg, account.id, accountKind, Date.now());
+        }
+        if (apiCfg && isAuthRetry(msg)) {
+          if (proc?.pid) {
+            try {
+              this.killFn(proc.pid);
+            } catch { /* ignore */ }
+          }
+          finishAccountOnce();
+          const status = Number(msg.error_status);
+          const why = apiCfg.kiro
+            ? `Kiro 账号 ${accountName()} 的压缩请求被 kiro.rs 拒绝（${status}）`
+            : `API 账号 ${accountName()} 压缩认证失败（${status}）`;
+          done(() => resolve({ ok: false, detail: why }));
+          return;
+        }
+        if (msg.type === 'system' && msg.subtype === 'init') {
+          if (typeof msg.model === 'string' && msg.model) currentModel = msg.model;
+          return;
+        }
+        if (msg.type === 'system' && msg.subtype === 'compact_boundary') {
+          const cb = parseCompactBoundary(msg);
+          if (cb) {
+            boundary = cb;
+            try {
+              o.onUpdate?.({
+                sessionUpdate: 'compact_boundary',
+                ...(cb.trigger ? { trigger: cb.trigger } : {}),
+                ...(cb.before !== undefined ? { before: cb.before } : {}),
+                ...(cb.after !== undefined ? { after: cb.after } : {}),
+              });
+            } catch { /* 展示出错不影响执行 */ }
+          }
+          return;
+        }
+        if (msg.type === 'result') {
+          gotResult = true;
+          const subtype = typeof msg.subtype === 'string' ? msg.subtype : '';
+          const isError = msg.is_error === true || (subtype !== '' && subtype !== 'success');
+          const text = typeof msg.result === 'string' ? msg.result.trim() : '';
+          if (text) resultText = text;
+          if (isError) {
+            const errFromList = Array.isArray(msg.errors)
+              ? msg.errors.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).join('\n')
+              : '';
+            resultError = text || errFromList || `Claude 压缩失败（${subtype || 'error'}）`;
+          }
+          if (o.onUsage) {
+            for (const { point, window: win } of extractCompactUsage(msg, currentModel)) {
+              try {
+                o.onUsage(point, win);
+              } catch { /* 上报出错不影响执行 */ }
+            }
+          }
+          armResultGrace('输出结束后进程未退出');
+        }
+      };
+
+      try {
+        proc = this.spawnFn(spec.command, spec.args, {
+          cwd: o.cwd,
+          env,
+          stdio: ['pipe', 'pipe', 'pipe'],
+          windowsHide: true,
+          windowsVerbatimArguments: spec.verbatim,
+        });
+      } catch (e) {
+        finishAccountOnce();
+        cleanup();
+        resolve({ ok: false, detail: `无法启动 Claude 压缩进程: ${errMsg(e)}` });
+        return;
+      }
+
+      activeTracked = true;
+      this.activeByAccount.set(account.id, (this.activeByAccount.get(account.id) ?? 0) + 1);
+      if (proc.pid) {
+        recordChild(proc.pid, 'claude-delegate', formatSpawnCmd(spec.command, spec.args));
+      }
+      o.signal.addEventListener('abort', onAbort, { once: true });
+
+      proc.stdout?.on('data', (d: Buffer | string) => {
+        for (const line of splitter.push(d)) consumeLine(line);
+        armIdle();
+      });
+      proc.stdout?.on('end', () => {
+        for (const line of splitter.flush()) consumeLine(line);
+        armResultGrace('stdout 结束后进程未退出');
+      });
+      proc.stderr?.on('data', (d: Buffer | string) => {
+        stderrTail = (stderrTail + d.toString()).slice(-STDERR_TAIL_BYTES);
+      });
+      proc.stdin?.on('error', () => { /* 进程提前退出时的 EPIPE 由 close 处理 */ });
+      proc.on('error', (err) => {
+        finishAccountOnce();
+        done(() => resolve({ ok: false, detail: `无法启动 Claude 压缩进程: ${err.message}` }));
+      });
+      proc.on('exit', (code, sig) => {
+        if (settled || exitGraceTimer) return;
+        exitGraceTimer = setTimeout(() => {
+          exitGraceTimer = null;
+          if (settled) return;
+          proc?.stdout?.destroy();
+          proc?.stderr?.destroy();
+          settleFromExit(code, sig);
+        }, Math.min(this.exitGraceMs, 1000));
+        exitGraceTimer.unref?.();
+      });
+      proc.on('close', (code, sig) => {
+        settleFromExit(code, sig);
+      });
+
+      armIdle();
+      try {
+        proc.stdin?.end(compactPrompt);
       } catch { /* 由 close 处理 */ }
     });
   }

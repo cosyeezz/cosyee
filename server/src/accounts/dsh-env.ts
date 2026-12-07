@@ -42,9 +42,13 @@ export function ensureDshHome(dir: string): void {
  * （禁子代理 / 会话上传 / 交互插件；API Key 账号的自定义 Base URL）。
  * 覆盖层每次重写，账号改了 Base URL 下次起进程就生效。
  */
-export function dshAccountArgs(dir: string): string[] {
+export function dshAccountArgs(dir: string, extraPatches?: readonly string[]): string[] {
   ensureDshHome(dir);
   const meta = readDshAccountMeta(dir);
   const patch = writeDshPatch(dir, { baseUrl: meta?.method === 'apiKey' ? meta.baseUrl : null });
-  return ['--profile', 'acp', '--patch', patch];
+  const args = ['--profile', 'acp', '--patch', patch];
+  if (extraPatches) {
+    for (const p of extraPatches) args.push('--patch', p);
+  }
+  return args;
 }

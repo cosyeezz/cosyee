@@ -35,13 +35,21 @@ import {
   parseDshConfigOptions,
   resolveDshModelValue,
 } from './delegate/dshAcp.js';
-import { DELEGATE_AUTO_COMPACT_TOKENS } from './delegate/compact.js';
+import { DELEGATE_AUTO_COMPACT_TOKENS, DELEGATE_NATIVE_COMPACT_RATIO } from './delegate/compact.js';
 import {
+  DSH_COMPACT_HEADROOM,
   DSH_COMPACT_RETAIN_RATIO,
   DSH_COMPACT_THRESHOLD_RATIO,
   DSH_CONTEXT_WINDOW,
+  DSH_DEFAULT_CONTEXT_WINDOW,
   DSH_DISABLED_PLUGINS,
   DSH_PATCH_FILE,
+  DSH_RESERVED_OUTPUT,
+  dshCodeBuddyGatewayModels,
+  dshCompactTriggerTokens,
+  dshEffectiveContextWindow,
+  dshNativeCompactRatios,
+  isLocalCodeBuddyGatewayUrl,
   renderDshPatch,
   writeDshPatch,
 } from './delegate/dshPatch.js';
@@ -163,16 +171,68 @@ describe('覆盖层与账号环境', () => {
     void m1;
   });
 
-  it('覆盖层把自动压缩触发点设到统一的 token 数（有没有自定义 Base URL 都写）', () => {
-    // 与插件同样的算法：floor(窗口 × thresholdRatio)；保留量按默认的 0.16 / 0.8 跟着缩小
-    expect(Math.floor(DSH_CONTEXT_WINDOW * DSH_COMPACT_THRESHOLD_RATIO)).toBe(DELEGATE_AUTO_COMPACT_TOKENS);
+  it('覆盖层把原生自动压缩兜底设到 90%（受 W − 预留输出 − headroom 限制，远高于 19 万宿主阈值）', () => {
+    expect(DSH_COMPACT_THRESHOLD_RATIO).toBe(DELEGATE_NATIVE_COMPACT_RATIO);
+    expect(DSH_COMPACT_RETAIN_RATIO).toBe(0.16);
     expect(DSH_COMPACT_RETAIN_RATIO).toBeLessThan(DSH_COMPACT_THRESHOLD_RATIO);
-    expect(DSH_COMPACT_RETAIN_RATIO / DSH_COMPACT_THRESHOLD_RATIO).toBeCloseTo(0.2, 4);
-    expect([DSH_COMPACT_THRESHOLD_RATIO, DSH_COMPACT_RETAIN_RATIO]).toEqual([0.181199, 0.03624]);
-    const entry = '- id: compaction-basic\n  name: "@deepseek-ai/dsh-compaction-basic"\n  config:\n    thresholdRatio: 0.181199\n    retainRatio: 0.03624\n';
+    // 官方 1M 模型：min(1_048_576 × 0.9, 1_048_576 − 256_000 − 65_536) = 727_040
+    const officialTrigger = dshCompactTriggerTokens(DSH_COMPACT_THRESHOLD_RATIO, DSH_CONTEXT_WINDOW, DSH_RESERVED_OUTPUT, DSH_COMPACT_HEADROOM);
+    expect(officialTrigger).toBe(727_040);
+    expect(officialTrigger).toBeGreaterThan(DELEGATE_AUTO_COMPACT_TOKENS);
+    // 目录外默认 1_000_000 模型：678_464，同样高于宿主阈值
+    expect(dshCompactTriggerTokens(DSH_COMPACT_THRESHOLD_RATIO, DSH_DEFAULT_CONTEXT_WINDOW)).toBe(678_464);
+    // 保留量远低于兜底触发点且低于宿主阈值
+    expect(Math.floor((DSH_CONTEXT_WINDOW - DSH_RESERVED_OUTPUT) * DSH_COMPACT_RETAIN_RATIO)).toBe(126_812);
+    const entry = '- id: compaction-basic\n  name: "@deepseek-ai/dsh-compaction-basic"\n  config:\n    thresholdRatio: 0.9\n    retainRatio: 0.16\n';
     expect(renderDshPatch()).toContain(entry);
     expect(renderDshPatch({ baseUrl: 'https://relay.example.com/v1' })).toContain(entry);
     expect(DSH_DISABLED_PLUGINS).not.toContain('compaction-basic');
+    // 小窗口时原生兜底比例仍保证不低于宿主阈值且 retain < threshold
+    const small = dshNativeCompactRatios(200_000);
+    expect(Math.floor(200_000 * small.thresholdRatio)).toBeGreaterThanOrEqual(DELEGATE_AUTO_COMPACT_TOKENS);
+    expect(small.retainRatio).toBeLessThan(small.thresholdRatio);
+  });
+
+  it('指向本机 CodeBuddy 网关时在 llm-deepseek config 补 models 与 defaultContextWindow，保留 baseURL 且按网关模型窗口计算', () => {
+    expect(isLocalCodeBuddyGatewayUrl('http://127.0.0.1:8787/codebuddy/v1')).toBe(true);
+    expect(isLocalCodeBuddyGatewayUrl('http://localhost:8787/codebuddy/v1')).toBe(true);
+    expect(isLocalCodeBuddyGatewayUrl('https://127.0.0.1/codebuddy')).toBe(true);
+    expect(isLocalCodeBuddyGatewayUrl('https://relay.example.com/codebuddy/v1')).toBe(false);
+    expect(isLocalCodeBuddyGatewayUrl('http://127.0.0.1:8787/v1')).toBe(false);
+    expect(isLocalCodeBuddyGatewayUrl('http://127.0.0.1:8787/codebuddy-other/v1')).toBe(false);
+    expect(isLocalCodeBuddyGatewayUrl(null)).toBe(false);
+
+    const models = dshCodeBuddyGatewayModels();
+    expect(models[0]).toEqual({
+      id: 'deepseek-v4.1-flash',
+      name: 'DeepSeek-V4.1-Flash',
+      contextWindow: 1_000_000,
+      maxTokens: 128_000,
+      inputModalities: ['text', 'image'],
+    });
+    expect(models.some((m) => m.id === 'deepseek-v4-pro')).toBe(true);
+    expect(dshEffectiveContextWindow({ baseUrl: 'http://127.0.0.1:8787/codebuddy/v1' })).toBe(1_000_000);
+    expect(dshEffectiveContextWindow({ baseUrl: null })).toBe(DSH_CONTEXT_WINDOW);
+
+    const gwPatch = renderDshPatch({ baseUrl: 'http://127.0.0.1:8787/codebuddy/v1' });
+    expect(gwPatch).toContain(
+      '- id: llm-deepseek\n'
+      + '  name: "@deepseek-ai/dsh-llm-deepseek-api-key"\n'
+      + '  config:\n'
+      + '    baseURL: "http://127.0.0.1:8787/codebuddy/v1"\n'
+      + '    defaultContextWindow: 1000000\n'
+      + '    models:\n'
+      + '      - id: "deepseek-v4.1-flash"\n'
+      + '        name: "DeepSeek-V4.1-Flash"\n'
+      + '        contextWindow: 1000000\n'
+      + '        maxTokens: 128000\n'
+      + '        inputModalities: ["text", "image"]\n',
+    );
+    expect(gwPatch).toContain('- id: "deepseek-v4-pro"');
+    // 普通自定义中转不注入网关 models / defaultContextWindow
+    const relayPatch = renderDshPatch({ baseUrl: 'https://relay.example.com/v1' });
+    expect(relayPatch).not.toContain('defaultContextWindow:');
+    expect(relayPatch).not.toContain('models:');
   });
 
   it('环境：DSH_HOME 指向账号目录，剥离宿主 DSH_* / DEEPSEEK_* / Cosyee 内部变量，按变体设权限模式；启动参数带覆盖层', () => {

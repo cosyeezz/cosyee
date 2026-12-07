@@ -5,23 +5,34 @@
 // - 恢复会话用 session/resume；模型 / 思考强度在 configOptions 里，用 session/set_config_option 设；
 // - 没有注入系统提示词的参数：新会话的第一条 prompt 前面拼上委派角色说明与智能体正文；
 // - 子代理、会话上传等插件靠 --patch 覆盖层禁用（见 dshPatch.ts）。
+import { type ChildProcess, spawn as nodeSpawn } from 'node:child_process';
+import fs from 'node:fs';
 import path from 'node:path';
 import type { DelegateEffort, DelegateModel, DelegateModelList, SubagentAvailability } from '@cosyee/shared';
 import { dshAccountArgs, dshAccountEnv } from '../accounts/dsh-env.js';
+import { readDshAccountMeta } from '../accounts/dsh-status.js';
+import { killTree } from '../claude/bin.js';
+import { formatSpawnCmd, recordChild } from '../childRegistry.js';
 import { dshAccountsRoot } from '../paths.js';
 import type { Json } from '../transcript.js';
 import {
   AcpBackend,
   AcpPool,
   AcpRpcError,
+  defaultPermissionResult,
   type AcpAccountRef,
   type AcpAccountSource,
+  type AcpCompactContext,
   type AcpFlavor,
 } from './acpPool.js';
-import { BackendError, type BackendResult, type BackendRunOptions } from './backend.js';
+import { BackendError, type BackendCompactResult, type BackendResult, type BackendRunOptions } from './backend.js';
+import { RpcError } from './codexProtocol.js';
 import { delegateInstructions } from './prompts.js';
 import { DSH_NOT_LOGGED_IN, dshNodeError, resolveDsh, resolveDshNode } from './dsh.js';
+import { computeDshCompactRatios, dshEffectiveContextWindow, writeDshCompactPatch } from './dshPatch.js';
+import { JsonRpcConnection } from './jsonRpc.js';
 import { DshUsageAdapter, bareModel } from './usage/dshUsage.js';
+import { safePush } from './usage/index.js';
 
 export const NO_DSH_ACCOUNT = '没有 DeepSeek 账号：请在左下角账号菜单「管理账号」里添加 DeepSeek 账号或 API Key';
 
@@ -167,6 +178,272 @@ export function dshPromptText(text: string, systemPrompt: string | undefined, is
   return `<delegate-instructions>\n${delegateInstructions(systemPrompt)}\n</delegate-instructions>\n\n${text}`;
 }
 
+// ───────────── 宿主按需压缩 ─────────────
+
+const COMPACT_INIT_TIMEOUT_MS = 30_000;
+const COMPACT_RESUME_TIMEOUT_MS = 60_000;
+const COMPACT_PROMPT_TIMEOUT_MS = 180_000;
+const COMPACT_CLOSE_TIMEOUT_MS = 5_000;
+const COMPACT_TRIGGER_PROMPT = 'ok';
+let compactPatchSeq = 0;
+
+function abortError(): Error {
+  const e = new Error('已取消');
+  e.name = 'AbortError';
+  return e;
+}
+
+function errMsg(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
+}
+
+function isCompactionCompletedUpdate(update: Json): boolean {
+  const kind = typeof update.sessionUpdate === 'string' ? update.sessionUpdate : '';
+  if (!/compact/i.test(kind)) return false;
+  if (/fail|error|start|begin/i.test(kind)) return false;
+  if (typeof update.status === 'string' && /fail|error|start|running|pending/i.test(update.status)) return false;
+  return true;
+}
+
+function compactionAfterTokens(update: Json): number | undefined {
+  for (const key of ['after', 'tokensAfter', 'usedAfter', 'used']) {
+    const v = update[key];
+    if (typeof v === 'number' && Number.isFinite(v) && v > 0) return v;
+  }
+  return undefined;
+}
+
+export interface DshCompactDeps {
+  spawn?: typeof nodeSpawn;
+  kill?: (pid: number) => void;
+  initTimeoutMs?: number;
+  resumeTimeoutMs?: number;
+  promptTimeoutMs?: number;
+  closeTimeoutMs?: number;
+  settleMs?: number;
+  /** 覆盖模型上下文窗口（默认按账号配置与网关模型目录推算） */
+  contextWindow?: number;
+}
+
+/**
+ * dsh ACP 没有内置压缩 RPC：
+ * 1. 按当前用量与实际生效模型窗口计算低阈值临时 patch（独立文件名，不覆盖 cosyee.patch.yml）；
+ * 2. await ctx.closeSession() 在常驻进程上释放跨进程会话写锁；
+ * 3. 叠加 --patch <临时patch> 另起临时 dsh acp 进程，做最小 ACP 序列：
+ *    initialize → session/resume（同 cwd）→ session/prompt("ok") 触发 compaction-basic → session/close → 结束进程；
+ * 4. 识别 compaction 完成事件或 usage_update.used 回落，通过 ctx.onUsage 上报账本用量，丢弃极短 prompt 的回答。
+ */
+export async function compactDshSession(ctx: AcpCompactContext, deps: DshCompactDeps = {}): Promise<BackendCompactResult> {
+  if (ctx.signal.aborted) throw abortError();
+  const beforeKnown = ctx.lastContextTokens();
+  const home = homeOf(ctx.account);
+  const meta = readDshAccountMeta(home);
+  const baseUrl = meta?.method === 'apiKey' ? meta.baseUrl : null;
+  const contextWindow = dshEffectiveContextWindow({ baseUrl, window: deps.contextWindow });
+  const ratios = computeDshCompactRatios(beforeKnown, contextWindow);
+  if (!ratios) {
+    return {
+      ok: false,
+      ...(beforeKnown !== undefined ? { before: beforeKnown } : {}),
+      detail:
+        beforeKnown === undefined
+          ? '当前上下文用量未知，无法计算压缩阈值'
+          : `当前上下文用量过小（${beforeKnown} tokens），无需压缩`,
+    };
+  }
+
+  let patchPath: string;
+  try {
+    patchPath = writeDshCompactPatch(home, ratios, { tag: `${ctx.sessionId}-${++compactPatchSeq}` });
+  } catch (e) {
+    return { ok: false, before: beforeKnown, detail: `写入临时压缩覆盖层失败: ${errMsg(e)}` };
+  }
+
+  try {
+    try {
+      await ctx.closeSession();
+    } catch (e) {
+      if (ctx.signal.aborted) throw abortError();
+      return { ok: false, before: beforeKnown, detail: `释放原会话锁失败: ${errMsg(e)}` };
+    }
+    if (ctx.signal.aborted) throw abortError();
+
+    const spec = ctx.spawnSpecFor(['--patch', patchPath]);
+    const spawnFn = deps.spawn ?? nodeSpawn;
+    const killFn = deps.kill ?? killTree;
+    let proc: ChildProcess;
+    try {
+      proc = spawnFn(spec.command, spec.args, {
+        cwd: ctx.cwd,
+        env: spec.env,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+        windowsVerbatimArguments: spec.verbatim,
+      });
+    } catch (e) {
+      return { ok: false, before: beforeKnown, detail: `无法启动临时压缩进程: ${errMsg(e)}` };
+    }
+    if (proc.pid) recordChild(proc.pid, 'acp', formatSpawnCmd(spec.command, spec.args));
+
+    let exited = false;
+    let killed = false;
+    const killProc = () => {
+      if (exited || killed) return;
+      killed = true;
+      try {
+        proc.stdin?.end();
+      } catch { /* ignore */ }
+      if (proc.pid) killFn(proc.pid);
+      else {
+        try {
+          proc.kill();
+        } catch { /* ignore */ }
+      }
+    };
+
+    let inPrompt = false;
+    let resumeUsed: number | undefined;
+    let promptLastUsed: number | undefined;
+    let compactionEventSeen = false;
+    let compactionAfter: number | undefined;
+    let usage: DshUsageAdapter | null = null;
+
+    const rpc = new JsonRpcConnection({
+      write: (line) => {
+        if (!proc.stdin || proc.stdin.destroyed) return false;
+        proc.stdin.write(line);
+        return true;
+      },
+      onServerRequest: (method, params) => {
+        if (method === 'session/request_permission') return defaultPermissionResult(params as Json);
+        throw new RpcError(`Method not found: ${method}`, -32601);
+      },
+      onNotification: (method, params) => {
+        if (method !== 'session/update' || !params || typeof params !== 'object') return;
+        const sid = (params as Json).sessionId;
+        if (typeof sid === 'string' && sid && sid !== ctx.sessionId) return;
+        const update = (params as Json).update as Json | undefined;
+        if (!update || typeof update !== 'object') return;
+        const kind = typeof update.sessionUpdate === 'string' ? update.sessionUpdate : '';
+        if (!inPrompt) {
+          if (kind === 'usage_update' && typeof update.used === 'number' && Number.isFinite(update.used) && update.used > 0) {
+            resumeUsed = update.used;
+          }
+          return;
+        }
+        if (isCompactionCompletedUpdate(update)) {
+          compactionEventSeen = true;
+          const afterVal = compactionAfterTokens(update);
+          if (afterVal !== undefined) compactionAfter = afterVal;
+        }
+        if (kind === 'usage_update' && typeof update.used === 'number' && Number.isFinite(update.used) && update.used > 0) {
+          promptLastUsed = update.used;
+        }
+        if (usage && ctx.onUsage && (kind === 'usage_update' || kind === 'tool_call' || usage.wants(kind))) {
+          for (const pt of safePush(usage, update)) ctx.onUsage(pt, usage.window());
+        }
+      },
+    });
+
+    proc.stdout?.on('data', (d: Buffer | string) => rpc.feed(d));
+    proc.stderr?.on('data', (d: Buffer | string) => rpc.feedStderr(d));
+    proc.stdin?.on('error', () => {});
+    proc.on('error', (err) => {
+      exited = true;
+      rpc.failAll(new Error(`临时压缩进程错误: ${err.message}`));
+    });
+    proc.on('close', (code) => {
+      exited = true;
+      rpc.end();
+      const tail = rpc.stderrTail;
+      rpc.failAll(new Error(`临时压缩进程退出（退出码 ${code}）${tail ? `\n${tail}` : ''}`));
+    });
+
+    const onAbort = () => {
+      killProc();
+      rpc.failAll(abortError());
+    };
+    ctx.signal.addEventListener('abort', onAbort, { once: true });
+    if (ctx.signal.aborted) onAbort();
+
+    let resumed = false;
+    try {
+      await rpc.request(
+        'initialize',
+        {
+          protocolVersion: 1,
+          clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+          clientInfo: { name: 'cosyee', version: '1' },
+        },
+        { timeoutMs: deps.initTimeoutMs ?? COMPACT_INIT_TIMEOUT_MS, signal: ctx.signal },
+      );
+
+      const resumeRes = (await rpc.request(
+        'session/resume',
+        { sessionId: ctx.sessionId, cwd: ctx.cwd, mcpServers: [] },
+        { timeoutMs: deps.resumeTimeoutMs ?? COMPACT_RESUME_TIMEOUT_MS, signal: ctx.signal },
+      )) as Json | undefined;
+      resumed = true;
+
+      const currentModel = parseDshConfigOptions(resumeRes?.configOptions)?.currentValue ?? null;
+      usage = new DshUsageAdapter({
+        sessionId: ctx.sessionId,
+        home,
+        model: currentModel,
+        ...(deps.settleMs !== undefined ? { settleMs: deps.settleMs } : {}),
+      });
+      inPrompt = true;
+
+      await rpc.request(
+        'session/prompt',
+        { sessionId: ctx.sessionId, prompt: [{ type: 'text', text: COMPACT_TRIGGER_PROMPT }] },
+        { timeoutMs: deps.promptTimeoutMs ?? COMPACT_PROMPT_TIMEOUT_MS, signal: ctx.signal },
+      );
+
+      if (ctx.onUsage && !ctx.signal.aborted) {
+        try {
+          const settled = await usage.settle();
+          for (const pt of settled) ctx.onUsage(pt, usage.window());
+        } catch { /* 账本收尾失败不影响压缩结论 */ }
+      }
+
+      const before = resumeUsed ?? beforeKnown;
+      const after = promptLastUsed ?? compactionAfter;
+      if (compactionEventSeen) {
+        return { ok: true, ...(before !== undefined ? { before } : {}), ...(after !== undefined ? { after } : {}) };
+      }
+      if (before !== undefined && after !== undefined && after < before) {
+        return { ok: true, before, after };
+      }
+      return {
+        ok: false,
+        ...(before !== undefined ? { before } : {}),
+        ...(after !== undefined ? { after } : {}),
+        detail:
+          after === undefined
+            ? '压缩后未收到用量更新，无法确认是否完成压缩'
+            : `压缩后上下文用量未回落（${before} → ${after}）`,
+      };
+    } catch (e) {
+      if (ctx.signal.aborted) throw abortError();
+      const before = resumeUsed ?? beforeKnown;
+      return { ok: false, ...(before !== undefined ? { before } : {}), detail: errMsg(e) };
+    } finally {
+      ctx.signal.removeEventListener('abort', onAbort);
+      if (resumed && !ctx.signal.aborted && !rpc.closed && !exited) {
+        await rpc
+          .request('session/close', { sessionId: ctx.sessionId }, { timeoutMs: deps.closeTimeoutMs ?? COMPACT_CLOSE_TIMEOUT_MS })
+          .catch(() => {});
+      }
+      killProc();
+    }
+  } finally {
+    try {
+      fs.unlinkSync(patchPath);
+    } catch { /* ignore */ }
+  }
+}
+
 export const dshAcpFlavor: AcpFlavor = {
   id: 'dsh',
   label: 'DeepSeek',
@@ -251,6 +528,8 @@ export const dshAcpFlavor: AcpFlavor = {
   },
 
   createUsageAdapter: ({ sessionId, model, account }) => new DshUsageAdapter({ sessionId, home: homeOf(account), model }),
+
+  compactSession: (ctx) => compactDshSession(ctx),
 };
 
 let shared: AcpPool | null = null;

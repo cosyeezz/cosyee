@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { BackendError, type BackendRunOptions } from './delegate/backend.js';
+import { BackendError, type BackendCompactOptions, type BackendRunOptions } from './delegate/backend.js';
 import {
   effortToPiLevel, fitPiLevel, parsePiModels, PiBackend, piLevelToEffort, piRunArgs, supportedPiLevels, toPiModelList,
   type PiAccountRef, type PiAccountSource,
@@ -414,6 +414,163 @@ describe('PiBackend 委派', () => {
     const empty = fakePi((cmd, send) => send(ok(cmd, cmd.type === 'get_available_models' ? { models: [] } : {})));
     const be2 = new PiBackend({ resolve: () => INFO, accounts: accounts(), spawn: empty.spawn, kill: empty.kill });
     await expect(be2.models({ cwd: tmp })).rejects.toThrow('没有可用模型');
+  });
+});
+
+describe('PiBackend.compact：宿主按需压缩', () => {
+  const SID = '11111111-2222-3333-4444-555555555555';
+  function compactOpts(o: Partial<BackendCompactOptions> = {}): BackendCompactOptions & { updates: any[]; usage: any[] } {
+    const updates: any[] = [];
+    const usage: any[] = [];
+    return {
+      cwd: tmp,
+      sessionId: SID,
+      accountId: 'p1',
+      signal: new AbortController().signal,
+      onUpdate: (u: any) => updates.push(u),
+      onUsage: (p: any, w: any) => usage.push({ p, w }),
+      updates,
+      usage,
+      ...o,
+    } as any;
+  }
+
+  it('成功：发 compact 命令带 customInstructions，收 compaction_end 返回 before/after，上报用量并杀进程', async () => {
+    const seen: Obj[] = [];
+    const f = fakePi((cmd, send) => {
+      seen.push(cmd);
+      if (cmd.type === 'get_state') {
+        send(ok(cmd, { model: { id: 'm-think', provider: 'prov', contextWindow: 200_000 }, thinkingLevel: 'medium' }));
+      } else if (cmd.type === 'compact') {
+        send({ type: 'compaction_start', reason: 'manual' });
+        setTimeout(() => {
+          const result = {
+            summary: '摘要',
+            firstKeptEntryId: 'e1',
+            tokensBefore: 192_000,
+            estimatedTokensAfter: 28_000,
+            usage: { input: 8000, cacheRead: 2000, cacheWrite: 0, output: 500 },
+          };
+          send({ type: 'compaction_end', reason: 'manual', result, aborted: false, willRetry: false });
+          send(ok(cmd, result));
+        }, 5);
+      }
+    });
+    const acc = accounts();
+    const be = new PiBackend({ resolve: () => INFO, accounts: acc, spawn: f.spawn, kill: f.kill });
+    const o = compactOpts({ instructions: '保留文件路径' });
+    const res = await be.compact(o);
+    expect(res).toEqual({ ok: true, before: 192_000, after: 28_000 });
+    expect(seen.find((c) => c.type === 'compact')).toMatchObject({ type: 'compact', customInstructions: '保留文件路径' });
+    expect(f.spawned).toHaveLength(1);
+    expect(f.spawned[0]!.args).toEqual(expect.arrayContaining(['--mode', 'rpc', '--offline', '--session-id', SID, '--session-dir', path.join(acct.dir, 'sessions')]));
+    expect(f.spawned[0]!.env.PI_CODING_AGENT_DIR).toBe(path.resolve(acct.dir));
+    expect(f.spawned[0]!.cwd).toBe(tmp);
+    expect(o.updates.map((u) => u.sessionUpdate)).toEqual(['agent_thought_chunk', 'agent_thought_chunk']);
+    expect(o.usage).toHaveLength(1);
+    expect(o.usage[0].p).toMatchObject({ input: 8000, read: 2000, output: 500, model: 'm-think' });
+    expect(o.usage[0].w).toBe(200_000);
+    expect(acc.tracked).toBe(0);
+    expect(f.kill).toHaveBeenCalledTimes(1);
+  });
+
+  it('compaction_end.aborted 为 true：返回 ok:false', async () => {
+    const f = fakePi((cmd, send) => {
+      if (cmd.type === 'get_state') send(ok(cmd, {}));
+      else if (cmd.type === 'compact') {
+        send({ type: 'compaction_start', reason: 'manual' });
+        send({ type: 'compaction_end', reason: 'manual', result: undefined, aborted: true, willRetry: false });
+        send({ type: 'response', id: cmd.id, command: 'compact', success: false, error: 'Compaction cancelled' });
+      }
+    });
+    const be = new PiBackend({ resolve: () => INFO, accounts: accounts(), spawn: f.spawn, kill: f.kill });
+    const res = await be.compact(compactOpts());
+    expect(res).toEqual({ ok: false, detail: '压缩已取消' });
+    expect(f.kill).toHaveBeenCalledTimes(1);
+  });
+
+  it('compaction_end.errorMessage：返回 ok:false 带 detail；认证错误标记账号', async () => {
+    const f = fakePi((cmd, send) => {
+      if (cmd.type === 'get_state') send(ok(cmd, {}));
+      else if (cmd.type === 'compact') {
+        send({ type: 'compaction_start', reason: 'manual' });
+        send({ type: 'compaction_end', reason: 'manual', result: undefined, aborted: false, willRetry: false, errorMessage: 'Compaction failed: 401 Unauthorized' });
+        send({ type: 'response', id: cmd.id, command: 'compact', success: false, error: '401 Unauthorized' });
+      }
+    });
+    const acc = accounts();
+    const onChanged = vi.fn();
+    const be = new PiBackend({ resolve: () => INFO, accounts: acc, spawn: f.spawn, kill: f.kill, onChanged });
+    const res = await be.compact(compactOpts());
+    expect(res).toEqual({ ok: false, detail: 'Compaction failed: 401 Unauthorized' });
+    expect(acc.authErrors).toEqual(['Compaction failed: 401 Unauthorized']);
+    expect(onChanged).toHaveBeenCalled();
+  });
+
+  it('willRetry 为 true 时继续等，直到后续 compaction_end 成功', async () => {
+    const f = fakePi((cmd, send) => {
+      if (cmd.type === 'get_state') send(ok(cmd, {}));
+      else if (cmd.type === 'compact') {
+        send({ type: 'compaction_start', reason: 'manual' });
+        send({ type: 'compaction_end', reason: 'manual', result: undefined, aborted: false, willRetry: true, errorMessage: '429 rate limited' });
+        setTimeout(() => {
+          const result = { summary: 'ok', firstKeptEntryId: 'e1', tokensBefore: 190_000, estimatedTokensAfter: 25_000 };
+          send({ type: 'compaction_end', reason: 'manual', result, aborted: false, willRetry: false });
+          send(ok(cmd, result));
+        }, 10);
+      }
+    });
+    const be = new PiBackend({ resolve: () => INFO, accounts: accounts(), spawn: f.spawn, kill: f.kill });
+    const res = await be.compact(compactOpts());
+    expect(res).toEqual({ ok: true, before: 190_000, after: 25_000 });
+  });
+
+  it('进程提前退出：返回 ok:false 带 stderr', async () => {
+    const f = fakePi((cmd, send, proc) => {
+      if (cmd.type === 'get_state') send(ok(cmd, {}));
+      else if (cmd.type === 'compact') {
+        send({ type: 'compaction_start', reason: 'manual' });
+        proc.stderr.write('compact crashed\n');
+        setTimeout(() => proc.exit(2), 5);
+      }
+    });
+    const be = new PiBackend({ resolve: () => INFO, accounts: accounts(), spawn: f.spawn, kill: f.kill });
+    const res = await be.compact(compactOpts());
+    expect(res.ok).toBe(false);
+    expect(res.detail).toMatch(/Pi 进程退出（2）：compact crashed/);
+  });
+
+  it('o.signal 取消：发 abort 并 dispose，返回 ok:false', async () => {
+    const seen: Obj[] = [];
+    const f = fakePi((cmd, send) => {
+      seen.push(cmd);
+      if (cmd.type === 'get_state') send(ok(cmd, {}));
+      else if (cmd.type === 'compact') {
+        send({ type: 'compaction_start', reason: 'manual' });
+      }
+    });
+    const be = new PiBackend({ resolve: () => INFO, accounts: accounts(), spawn: f.spawn, kill: f.kill });
+    const ac = new AbortController();
+    const o = compactOpts({ signal: ac.signal });
+    const p = be.compact(o);
+    await vi.waitFor(() => expect(seen.some((c) => c.type === 'compact')).toBe(true));
+    ac.abort();
+    const res = await p;
+    expect(res).toEqual({ ok: false, detail: '已取消' });
+    expect(seen.some((c) => c.type === 'abort')).toBe(true);
+    expect(f.kill).toHaveBeenCalledTimes(1);
+  });
+
+  it('超时：dispose 进程并返回 ok:false', async () => {
+    const f = fakePi((cmd, send) => {
+      if (cmd.type === 'get_state') send(ok(cmd, {}));
+      else if (cmd.type === 'compact') send({ type: 'compaction_start', reason: 'manual' });
+    });
+    const be = new PiBackend({ resolve: () => INFO, accounts: accounts(), spawn: f.spawn, kill: f.kill, compactTimeoutMs: 25 });
+    const res = await be.compact(compactOpts());
+    expect(res.ok).toBe(false);
+    expect(res.detail).toContain('超时');
+    expect(f.kill).toHaveBeenCalledTimes(1);
   });
 });
 

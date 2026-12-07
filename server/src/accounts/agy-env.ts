@@ -5,8 +5,14 @@ import path from 'node:path';
 import { tunedAllowList } from '@cosyee/shared';
 import { cleanEnv } from '../claude/bin.js';
 import { getDelegateTuning } from '../delegate/tuning.js';
+import { AGY_TOOL_GUARD_SCRIPT } from './agy-tool-guard-script.js';
 
 export const AGY_DELEGATE_AGENT_NAME = 'delegate';
+
+export const AGY_DELEGATE_SYSTEM_PROMPT = 'Execute the assigned task directly using the available tools.';
+
+export const AGY_TOOL_GUARD_HOOK_NAME = 'cosyee-delegate-tools';
+export const AGY_TOOL_GUARD_SCRIPT_NAME = 'cosyee-tool-guard.mjs';
 
 export const AGY_DELEGATE_AGENT_TOOLS = [
   'read_file',
@@ -16,16 +22,21 @@ export const AGY_DELEGATE_AGENT_TOOLS = [
   'search_web',
 ] as const;
 
+/** 当前生效的 agy 委派工具白名单：默认 ∪ 覆盖放开的 − 覆盖禁用的 */
+export function agyDelegateTools(): string[] {
+  return tunedAllowList(AGY_DELEGATE_AGENT_TOOLS, 'agy', getDelegateTuning());
+}
+
 /** 子代理定义文件内容：工具表 = 默认 ∪ 覆盖放开的 − 覆盖禁用的 */
 export function agyDelegateAgentContent(): string {
   return [
     '---',
     `name: ${AGY_DELEGATE_AGENT_NAME}`,
     'description: General-purpose delegated task agent.',
-    `tools: [${tunedAllowList(AGY_DELEGATE_AGENT_TOOLS, 'agy', getDelegateTuning()).join(', ')}]`,
+    `tools: [${agyDelegateTools().join(', ')}]`,
     '---',
     '',
-    'Execute the assigned task directly using the available tools.',
+    AGY_DELEGATE_SYSTEM_PROMPT,
     '',
   ].join('\n');
 }
@@ -56,6 +67,114 @@ export function ensureAgyDelegateAgent(geminiDir: string): void {
     } catch { /* 文件不存在或不可读：继续创建/覆写 */ }
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(file, content, 'utf8');
+  } catch { /* 写不了就算了：不影响进程启动 */ }
+}
+
+/** 找 node 可执行文件：当前进程是 node 时直接用绝对路径，否则从 PATH 找，最后回退 'node' */
+function resolveNodeBin(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): string {
+  const base = path.basename(process.execPath).toLowerCase();
+  if (base === 'node' || base === 'node.exe') return process.execPath;
+  const names = platform === 'win32' ? ['node.exe'] : ['node'];
+  const dirs = (env.PATH ?? env.Path ?? '')
+    .split(path.delimiter)
+    .map((d) => (platform === 'win32' ? d.trim().replace(/^"|"$/g, '') : d.trim()))
+    .filter((d) => d && path.isAbsolute(d));
+  for (const d of dirs) {
+    for (const n of names) {
+      const p = path.join(d, n);
+      try {
+        if (fs.statSync(p).isFile()) return p;
+      } catch { /* 继续找 */ }
+    }
+  }
+  return 'node';
+}
+
+/** 构造 hooks.json 里 Cosyee 工具白名单 PreToolUse hook 的配置对象 */
+export function agyToolGuardHookEntry(opts?: {
+  nodeBin?: string;
+  tools?: readonly string[];
+}): Record<string, unknown> {
+  const nodeBin = opts?.nodeBin ?? resolveNodeBin();
+  const tools = opts?.tools ?? agyDelegateTools();
+  // 命令末尾是 --allow=...，不以引号结尾，避免 Windows `cmd /c` 剥离首尾引号；
+  // agy 执行 hook 时工作目录固定为 hooks.json 所在目录（<geminiDir>/config）。
+  const command = `"${nodeBin}" ./${AGY_TOOL_GUARD_SCRIPT_NAME} --allow=${tools.join(',')}`;
+  return {
+    PreToolUse: [
+      {
+        matcher: '*',
+        hooks: [
+          {
+            type: 'command',
+            command,
+            timeout: 10,
+          },
+        ],
+      },
+    ],
+  };
+}
+
+/**
+ * 把 Cosyee 的 PreToolUse hook 合并进已有 hooks.json 文本：
+ * - 保留用户在顶层定义的其它命名 hook
+ * - 本条目内容未变化时返回 null（不重写，保持幂等）
+ * - 已有文件是非法 JSON 或非对象时返回 null（不覆盖用户文件）
+ */
+export function mergeAgyHooksJson(existingRaw: string | null, entry: Record<string, unknown>): string | null {
+  let root: Record<string, unknown> = {};
+  if (existingRaw !== null && existingRaw.trim() !== '') {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(existingRaw);
+    } catch {
+      return null;
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    root = { ...(parsed as Record<string, unknown>) };
+    if (JSON.stringify(root[AGY_TOOL_GUARD_HOOK_NAME]) === JSON.stringify(entry)) return null;
+  }
+  root[AGY_TOOL_GUARD_HOOK_NAME] = entry;
+  return JSON.stringify(root, null, 2) + '\n';
+}
+
+/**
+ * 确保 `<geminiDir>/config/cosyee-tool-guard.mjs` 和 `<geminiDir>/config/hooks.json` 存在且最新。
+ * 幂等：内容未变不重写；合并保留用户其它 hook；写失败不影响进程启动。
+ */
+export function ensureAgyToolGuard(
+  geminiDir: string,
+  opts?: { nodeBin?: string; tools?: readonly string[]; scriptSource?: string },
+): void {
+  const configDir = path.join(geminiDir, 'config');
+  const scriptDest = path.join(configDir, AGY_TOOL_GUARD_SCRIPT_NAME);
+  const hooksFile = path.join(configDir, 'hooks.json');
+  try {
+    const scriptContent = opts?.scriptSource ?? AGY_TOOL_GUARD_SCRIPT;
+    let writeScript = true;
+    try {
+      const st = fs.lstatSync(scriptDest);
+      if (st.isSymbolicLink() || !st.isFile()) return;
+      if (fs.readFileSync(scriptDest, 'utf8') === scriptContent) writeScript = false;
+    } catch { /* 文件不存在或不可读：继续创建 */ }
+    if (writeScript) {
+      fs.mkdirSync(configDir, { recursive: true });
+      fs.writeFileSync(scriptDest, scriptContent, 'utf8');
+    }
+
+    let existingHooks: string | null = null;
+    try {
+      const st = fs.lstatSync(hooksFile);
+      if (st.isSymbolicLink() || !st.isFile()) return;
+      existingHooks = fs.readFileSync(hooksFile, 'utf8');
+    } catch { /* 文件不存在或不可读：按新建处理 */ }
+
+    const merged = mergeAgyHooksJson(existingHooks, agyToolGuardHookEntry(opts));
+    if (merged !== null) {
+      fs.mkdirSync(configDir, { recursive: true });
+      fs.writeFileSync(hooksFile, merged, 'utf8');
+    }
   } catch { /* 写不了就算了：不影响进程启动 */ }
 }
 

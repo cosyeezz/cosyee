@@ -4,7 +4,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { PI_CUSTOM_PROVIDER, PI_PROVIDERS } from '@cosyee/shared';
 import { ensurePiCompactionSettings, isPiStrippedVar, piAccountEnv } from './accounts/pi-env.js';
-import { DELEGATE_AUTO_COMPACT_TOKENS } from './delegate/compact.js';
+import { DELEGATE_AUTO_COMPACT_TOKENS, nativeCompactTokens } from './delegate/compact.js';
 import {
   decodeJwtPayload, isPiAuthError, normalizeBaseUrl, parseCredential, parseModelIds, parseModelsResponse, piIdentity,
   planOf, providerName, readCustomModels, readPiCredential, writeCustomModels, writePiCredential, PI_OAUTH_MODULES,
@@ -72,17 +72,19 @@ describe('pi-env：自动压缩设置', () => {
   const settingsFile = () => path.join(tmp, 'settings.json');
   const readSettings = () => JSON.parse(fs.readFileSync(settingsFile(), 'utf8'));
 
-  it('新文件：只给窗口大于触发点的模型写 reserveTokens', () => {
+  it('新文件：只给窗口大于触发点的模型写 reserveTokens（约 90% 兜底）', () => {
     expect(ensurePiCompactionSettings(tmp, MODELS)).toBe(true);
     expect(readSettings()).toEqual({
       compaction: {
         enabled: true,
         modelOverrides: {
-          'prov/big': { reserveTokens: 1_000_000 - DELEGATE_AUTO_COMPACT_TOKENS },
-          'prov/mid': { reserveTokens: 200_000 - DELEGATE_AUTO_COMPACT_TOKENS },
+          'prov/big': { reserveTokens: 1_000_000 - nativeCompactTokens(1_000_000) },
+          'prov/mid': { reserveTokens: 200_000 - nativeCompactTokens(200_000) },
         },
       },
     });
+    expect(readSettings().compaction.modelOverrides['prov/big'].reserveTokens).toBe(100_000);
+    expect(readSettings().compaction.modelOverrides['prov/mid'].reserveTokens).toBe(10_000);
   });
 
   it('只有小窗口 / 未知窗口的模型：不写模型覆盖，用 Pi 默认', () => {
@@ -114,8 +116,8 @@ describe('pi-env：自动压缩设置', () => {
         keepRecentTokens: 5678,
         modelOverrides: {
           'other/x': { reserveTokens: 1 },
-          'prov/big': { reserveTokens: 1_000_000 - DELEGATE_AUTO_COMPACT_TOKENS, keepRecentTokens: 3 },
-          'prov/mid': { reserveTokens: 200_000 - DELEGATE_AUTO_COMPACT_TOKENS },
+          'prov/big': { reserveTokens: 1_000_000 - nativeCompactTokens(1_000_000), keepRecentTokens: 3 },
+          'prov/mid': { reserveTokens: 200_000 - nativeCompactTokens(200_000) },
           'prov/unknown': { keepRecentTokens: 4 },
         },
       },
@@ -306,6 +308,44 @@ describe('piEvents：RPC 事件 → ACP update', () => {
     expect(t.push('str')).toEqual([]);
     t.push({ type: 'auto_retry_start', errorMessage: '429 rate limited' });
     expect(t.lastRetryError).toBe('429 rate limited');
+  });
+
+  it('翻译 compaction_start / compaction_end 并记录 lastCompaction', () => {
+    const t = new PiEventTranslator();
+    const start = t.push({ type: 'compaction_start', reason: 'threshold' });
+    expect(start).toEqual([{ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: '正在压缩上下文…\n' } }]);
+
+    const retry = t.push({ type: 'compaction_end', reason: 'threshold', aborted: false, willRetry: true, errorMessage: '429' });
+    expect(retry).toEqual([{ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: '上下文压缩失败，正在重试：429\n' } }]);
+    expect(t.lastCompaction).toMatchObject({ reason: 'threshold', aborted: false, willRetry: true, errorMessage: '429', tokensBefore: null, estimatedTokensAfter: null });
+
+    const okEnd = t.push({
+      type: 'compaction_end',
+      reason: 'manual',
+      aborted: false,
+      willRetry: false,
+      result: { tokensBefore: 195_000, estimatedTokensAfter: 32_000, usage: { input: 1000, output: 200 } },
+    });
+    expect(okEnd).toEqual([{ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: '上下文已压缩（195000 → 32000 tokens）\n' } }]);
+    expect(t.lastCompaction).toEqual({
+      reason: 'manual',
+      aborted: false,
+      willRetry: false,
+      errorMessage: null,
+      tokensBefore: 195_000,
+      estimatedTokensAfter: 32_000,
+      usage: { input: 1000, output: 200 },
+    });
+
+    const abortedEnd = t.push({ type: 'compaction_end', reason: 'manual', aborted: true, willRetry: false });
+    expect(abortedEnd).toEqual([{ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: '上下文压缩已取消\n' } }]);
+    expect(t.lastCompaction?.aborted).toBe(true);
+
+    const errEnd = t.push({ type: 'compaction_end', reason: 'manual', aborted: false, willRetry: false, errorMessage: 'Already compacted' });
+    expect(errEnd).toEqual([{ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: '上下文压缩失败：Already compacted\n' } }]);
+    expect(t.lastCompaction?.errorMessage).toBe('Already compacted');
+    // 压缩事件不污染最终回答
+    expect(t.response()).toBe('');
   });
 });
 
