@@ -17,6 +17,8 @@ export interface BackendDefaults {
 
 export interface BackendRunOptions {
   cwd: string;
+  /** true = cwd 由调用方显式指定（跨机后端据此把目录带过去；不传 = 用默认目录） */
+  cwdExplicit?: boolean;
   prompt: string;
   /** 续接的后端会话；不传 = 新会话 */
   sessionId?: string;

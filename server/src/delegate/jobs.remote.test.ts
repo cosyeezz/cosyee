@@ -118,6 +118,8 @@ describe('DelegateJobs remote routing', () => {
     expect(seenOpts).toHaveLength(1);
     expect(seenOpts[0]!.routeAccountId).toBe('mac-mini');
     expect(seenOpts[0]!.origin).toEqual({ sessionId: 'parent-sess-42', title: '修复登录问题' });
+    // 没给 cwd：不带 cwdExplicit，交给对端用协作工作空间
+    expect(seenOpts[0]!.cwdExplicit).toBeUndefined();
 
     const rec = savedIds.get(convId);
     expect(rec?.backend).toBe('remote');

@@ -50,6 +50,8 @@ export interface CollabTaskRow {
   peer: string;
   session_id: string | null;
   origin: string | null;
+  /** 执行方会话的工作目录；旧记录 / 未指定时为空 = 协作工作空间 */
+  cwd?: string | null;
   state: string;
   created_at: number;
   updated_at: number;
@@ -138,6 +140,7 @@ CREATE TABLE IF NOT EXISTS collab_task (
   peer TEXT NOT NULL,
   session_id TEXT,
   origin TEXT,
+  cwd TEXT,
   state TEXT NOT NULL,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
@@ -218,6 +221,7 @@ function toTask(r: Record<string, unknown>): CollabTaskRow {
     peer: asStr(r.peer),
     session_id: asNullableStr(r.session_id),
     origin: asNullableStr(r.origin),
+    cwd: asNullableStr(r.cwd),
     state: asStr(r.state),
     created_at: asNum(r.created_at),
     updated_at: asNum(r.updated_at),
@@ -251,6 +255,11 @@ export class CollabDb {
       this.db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;');
     }
     this.db.exec(SCHEMA_SQL);
+    // 旧库补列：collab_task.cwd（执行方会话目录，旧记录为空 = 协作工作空间）
+    const taskCols = this.db.prepare('PRAGMA table_info(collab_task)').all() as Array<{ name?: unknown }>;
+    if (!taskCols.some((c) => c.name === 'cwd')) {
+      this.db.exec('ALTER TABLE collab_task ADD COLUMN cwd TEXT');
+    }
   }
 
   close(): void {
@@ -431,8 +440,8 @@ export class CollabDb {
   insertTask(row: CollabTaskRow): boolean {
     const res = this.db
       .prepare(
-        `INSERT OR IGNORE INTO collab_task (task_id, role, peer, session_id, origin, state, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT OR IGNORE INTO collab_task (task_id, role, peer, session_id, origin, cwd, state, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         row.task_id,
@@ -440,6 +449,7 @@ export class CollabDb {
         row.peer,
         row.session_id,
         row.origin,
+        row.cwd ?? null,
         row.state,
         row.created_at,
         row.updated_at,
@@ -463,6 +473,12 @@ export class CollabDb {
     this.db
       .prepare('UPDATE collab_task SET origin = ?, updated_at = ? WHERE task_id = ?')
       .run(origin, updatedAt, taskId);
+  }
+
+  updateTaskCwd(taskId: string, cwd: string, updatedAt: number): void {
+    this.db
+      .prepare('UPDATE collab_task SET cwd = ?, updated_at = ? WHERE task_id = ?')
+      .run(cwd, updatedAt, taskId);
   }
 
   // ───────────── collab_turn ─────────────

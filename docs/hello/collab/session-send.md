@@ -69,3 +69,4 @@ paths:
 - 不写会话级来源（不 `peers.set`、不 `peerSessions.add`）：一个会话可能收到多个来源的消息，来源只跟着单条消息走；Pins 的 isPeer 因此不受影响。
 - 跨机执行方会话不特殊处理。已知并接受的边角：若会话间消息那一轮失败，而其后正排着一条跨机追问，`CollabExecutor` 会把这次失败记到该追问上。
 - **新建会话而不是扩展 delegate**：`session_send` 不传 `session_id` 即可新建会话，否则调用方只能借 `delegate` 跑到协作工作空间里。新建走预生成 UUID + `create: true` 信令，接收方按普通会话建（不是 peer 会话），因为一个会话可能收到多个来源的消息，来源只跟着单条消息走。
+- **执行方 cwd 持久化**：跨机 `task.new` 的 cwd 写进 `collab_task.cwd`，`task.append` 即使 payload 不再给 cwd 也沿用任务建立时的目录；任务原本用默认协作工作空间时不预检目录，缺了让启动阶段报真实错误。

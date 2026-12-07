@@ -30,7 +30,7 @@ import { collectDescendants, listProcesses, type ProcessInfo } from '../claude/b
 import type { Monitor } from '../evolve/monitor.js';
 import { currentEvolveWrapper } from '../evolve/skill.js';
 import { isLedgerBackend, recordDelegateUsage } from '../ledger/collect/delegate.js';
-import { pathKey } from '../paths.js';
+import { isExistingDir, normalizeDir, pathKey } from '../paths.js';
 import type { Json } from '../transcript.js';
 import {
   type AgentScope,
@@ -851,6 +851,8 @@ interface Job {
   /** 原始任务参数（重启恢复与迁移失败兜底用） */
   originalPrompt: string;
   cwd: string;
+  /** cwd 由 delegate 调用方显式指定（跨机后端只在这种情况下把目录带过去） */
+  cwdExplicit?: boolean;
   persistedRoute: SubagentRoute | null;
   /** 最近一次发给前端的实际运行路线（供委派索引持久化） */
   runRoute?: DelegateRunRoute;
@@ -1407,6 +1409,7 @@ export class DelegateJobs {
       job.agent = baseAgent.remote ? baseAgent : { ...baseAgent, remote: { machine: pendingRemote.peer } };
       job.restored = false;
       job.cwd = pj.cwd || ctx.cwd;
+      job.cwdExplicit = pj.cwdExplicit === true;
       job.originalPrompt = pj.prompt ?? '';
       job.persistedRoute = pj.route ?? null;
       job.skillNames = pj.skills ?? [];
@@ -1439,6 +1442,7 @@ export class DelegateJobs {
     }
     job.restored = false;
     job.cwd = pj.cwd || ctx.cwd;
+    job.cwdExplicit = pj.cwdExplicit === true;
     job.originalPrompt = pj.prompt ?? '';
     job.persistedRoute = pj.route ?? null;
     job.skillNames = pj.skills ?? [];
@@ -1525,6 +1529,7 @@ export class DelegateJobs {
         aliasToolUseIds: [],
         originalPrompt: pj.prompt ?? '',
         cwd: pj.cwd ?? '',
+        cwdExplicit: pj.cwdExplicit === true,
         persistedRoute: pj.route ?? null,
         skillNames: pj.skills ?? [],
         fromRestart: canTryResume,
@@ -1579,6 +1584,7 @@ export class DelegateJobs {
       ...(j.error ? { error: j.error } : {}),
       ...(j.originalPrompt ? { prompt: j.originalPrompt } : {}),
       ...(j.cwd ? { cwd: j.cwd } : {}),
+      ...(j.cwdExplicit ? { cwdExplicit: true } : {}),
       ...(j.persistedRoute !== null ? { route: j.persistedRoute } : {}),
       ...(j.skillNames.length ? { skills: j.skillNames } : {}),
       ...(j.toolCalls > 0 ? { toolCalls: j.toolCalls } : {}),
@@ -1716,6 +1722,9 @@ export class DelegateJobs {
       return toolError('参数错误：skills 必须是字符串数组');
     }
     if (a.no_auto_skills !== undefined && typeof a.no_auto_skills !== 'boolean') return toolError('参数错误：no_auto_skills 必须是布尔值');
+    if (a.cwd !== undefined && (typeof a.cwd !== 'string' || !a.cwd.trim())) {
+      return toolError('参数错误：cwd 必须是非空字符串（绝对路径）');
+    }
     if (signal.aborted) return toolError('已取消');
     if (this.draining) return toolText(DRAINING_REJECT_TEXT);
 
@@ -1723,6 +1732,8 @@ export class DelegateJobs {
     const noAutoSkills = a.no_auto_skills === true;
     const cid: string | undefined = a.conversation_id;
     const description: string = a.description ?? '';
+    // 只有新任务才能指定目录；续聊沿用会话原来的目录
+    if (a.cwd !== undefined && cid) return toolError('参数错误：cwd 只能用于新建委派，续聊请沿用原目录（开新会话才能换目录）');
 
     let agent: DelegateAgent | undefined;
     if (!cid) {
@@ -1800,7 +1811,15 @@ export class DelegateJobs {
     } else {
       const chosen = agent ?? DEFAULT_AGENT;
       if (ctx.readOnly && !allowedInPlanMode(chosen)) return toolError(planModeErr(ctx));
-      const skills = this.resolveSkills(ctx, chosen, requestedSkills, noAutoSkills);
+      // 新会话指定目录：本机后端必须存在；跨机后端只带过去（目录在对端机器上）
+      const requestedCwd = typeof a.cwd === 'string' ? normalizeDir(a.cwd.trim()) : null;
+      const isRemoteTarget = (ctx.route?.(chosen.name)?.backend.id ?? ctx.backend.id) === 'remote';
+      if (requestedCwd && !isRemoteTarget && !isExistingDir(requestedCwd)) {
+        return toolError(`参数错误：工作目录不可用：${requestedCwd}`);
+      }
+      // 没指定目录时沿用主会话的工作目录（客户端上下文、MCP、skill 依赖都按它算）
+      const jobCtx = requestedCwd ? { ...ctx, cwd: requestedCwd } : ctx;
+      const skills = this.resolveSkills(jobCtx, chosen, requestedSkills, noAutoSkills);
       if ('error' in skills) return toolError(skills.error);
       const id = newConversationId();
       const chosenRoute = ctx.route?.(chosen.name) ?? null;
@@ -1811,10 +1830,11 @@ export class DelegateJobs {
         ...(group ? { group } : {}),
         ...(backendId === 'remote' && chosenRoute?.accountId ? { accountId: chosenRoute.accountId } : {}),
         agent: chosen.name,
-        cwd: ctx.cwd,
+        cwd: jobCtx.cwd,
         createdAt: this.now(),
       });
-      job = this.create(ctx, toolUseId, description, id, chosen);
+      job = this.create(jobCtx, toolUseId, description, id, chosen);
+      job.cwdExplicit = !!requestedCwd;
       job.skills = skills;
       job.skillNames = skills.map((s) => s.name);
       if (chosenRoute?.route) job.persistedRoute = chosenRoute.route;
@@ -2101,6 +2121,7 @@ export class DelegateJobs {
       aliasToolUseIds: [],
       originalPrompt: '',
       cwd: ctx.cwd,
+      cwdExplicit: false,
       persistedRoute: null,
       skillNames: [],
       fromRestart: false,
@@ -2144,7 +2165,8 @@ export class DelegateJobs {
     job.fromRestart = o.fromRestart === true;
     job.wasForeground = o.fromRestart === true ? o.wasForeground === true : false;
     job.ctx = ctx;
-    job.cwd = ctx.cwd;
+    // 新任务显式指定的目录已写进 job.cwd；没指定（或还没设）才用主会话目录
+    if (!job.cwd || !job.cwdExplicit) job.cwd = ctx.cwd;
     if (o.originalPrompt !== undefined) {
       if (o.originalPrompt) job.originalPrompt = o.originalPrompt;
     } else if (!job.originalPrompt) {
@@ -2629,6 +2651,8 @@ export class DelegateJobs {
       const prompt = this.nextPrompt(job);
       if (prompt === null) break;
       const ctx = job.ctx!;
+      // 新任务指定了目录：任务目录就是它（主会话的 ctx 只作默认）
+      const jobCwd = job.cwd || ctx.cwd;
       let rec = await this.resolveIdRecord(job.conversationId);
       if (!this.live(job, gen)) return;
       const isAttach = firstInRun && gen.attach === true;
@@ -2640,7 +2664,7 @@ export class DelegateJobs {
       if (!isAttach && isNewSession && firstInRun) {
         const ctxPrefix = await taskContext({
           agent: job.agent,
-          cwd: ctx.cwd,
+          cwd: jobCwd,
           configDir: ctx.agents.configDir,
           now: new Date(this.now()),
           ...(this.o.git ? { git: this.o.git } : {}),
@@ -2868,10 +2892,11 @@ export class DelegateJobs {
           // 主代理配置的 MCP 按后端能接收的类型带上（Claude 走配置空间同步，这里为空）；读失败不影响委派
           let syncedMcp: SyncedMcp[] = [];
           try {
-            syncedMcp = mcpServersFor(activeBackendId, readMainMcpServers({ cwd: ctx.cwd, accountDir: ctx.account?.dir ?? null }));
+            syncedMcp = mcpServersFor(activeBackendId, readMainMcpServers({ cwd: jobCwd, accountDir: ctx.account?.dir ?? null }));
           } catch { /* ignore */ }
           const opts: BackendRunOptions = {
-            cwd: ctx.cwd,
+            cwd: jobCwd,
+            ...(job.cwdExplicit ? { cwdExplicit: true } : {}),
             prompt: attemptPrompt,
             ...(rec?.sessionId
               ? { sessionId: rec.sessionId, accountId: rec.accountId ?? tried.accountId }

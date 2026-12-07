@@ -211,12 +211,14 @@ export class RemoteBackend implements DelegateBackend {
         }
         turn = 1;
         const now = this.now();
+        // 显式指定了目录才带过去；不填时对端用协作工作空间
+        const cwdPayload = o.cwdExplicit && o.cwd.trim() ? { cwd: o.cwd.trim() } : {};
         this.mailbox.enqueue(
           machine,
           'task.new',
           taskId,
           turn,
-          { prompt: o.prompt, origin },
+          { prompt: o.prompt, origin, ...cwdPayload },
           () => {
             this.db.insertTask({
               task_id: taskId,

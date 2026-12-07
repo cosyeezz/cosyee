@@ -70,6 +70,11 @@ const DELEGATE_TOOL_BASE = {
       agent: { type: 'string', description: AGENT_DESC_LISTED },
       conversation_id: { type: 'string', description: 'Continue an earlier delegate conversation for the same task (preferred over a new delegate call). Leave it out only for an unrelated new task' },
       run_in_background: { type: 'boolean', description: 'Default true: return at once and get notified when the task finishes. false blocks until it is done' },
+      cwd: {
+        type: 'string',
+        description:
+          "Working directory (absolute path) for a new delegate session. Leave it out to work in your current directory: a delegate on another machine then works in that machine's shared collab workspace. Ignored when continuing a conversation_id",
+      },
       skills: {
         type: 'array',
         items: { type: 'string' },

@@ -50,6 +50,8 @@ export interface PersistedJob {
   /** 原始任务参数：服务重启恢复 running 任务时用于续接或重发 */
   prompt?: string;
   cwd?: string;
+  /** cwd 由调用方显式指定（跨机后端只在这种情况下带目录过去） */
+  cwdExplicit?: boolean;
   route?: SubagentRoute | null;
   skills?: string[];
   /** 累计工具调用次数（跨 gen 累计，重启后恢复） */
@@ -775,6 +777,7 @@ export class DelegateRecorder {
           ...(typeof j.error === 'string' ? { error: j.error } : {}),
           ...(typeof (j as Partial<PersistedJob>).prompt === 'string' ? { prompt: (j as Partial<PersistedJob>).prompt } : {}),
           ...(typeof (j as Partial<PersistedJob>).cwd === 'string' ? { cwd: (j as Partial<PersistedJob>).cwd } : {}),
+          ...((j as Partial<PersistedJob>).cwdExplicit === true ? { cwdExplicit: true } : {}),
           ...(route !== undefined ? { route } : {}),
           ...(skills && skills.length ? { skills } : {}),
           ...(toolCalls !== undefined ? { toolCalls } : {}),

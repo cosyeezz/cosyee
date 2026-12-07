@@ -11,6 +11,7 @@ import type { PeerTurnEvent, PeerTurnListener, PeerTurnStartParams } from '../cl
 import type { TurnEndInfo } from '../claude/runner.js';
 import { ClaudeUsageAdapter } from '../delegate/usage/claudeUsage.js';
 import { safePush } from '../delegate/usage/index.js';
+import { isExistingDir } from '../paths.js';
 import { TERMINAL_TURN_STATES, type CollabDb, type CollabTaskRow, type CollabTurnRow, type MailInRow } from './db.js';
 import type { Mailbox } from './mailbox.js';
 
@@ -29,6 +30,8 @@ export interface CollabExecutorOptions {
   sessions: { detail(id: string, cwd: string, opts?: { full?: boolean }): Promise<SessionDetail> };
   collabWorkspace: () => string;
   defaultConfig: () => SessionConfig;
+  /** 指定 cwd 时校验目录可用（不存在 / 不是目录返回 false）；失败按永久失败回执。不传 = 只校验非空 */
+  checkCwd?: (cwd: string) => boolean;
   now?: () => number;
 }
 
@@ -88,6 +91,17 @@ function parseStoredOrigin(raw: string | null, fallbackMachine: string): PeerOri
   }
 }
 
+/** payload 里显式给了 cwd 才算指定；空串 / 非字符串都按「未指定」处理 */
+function specifiedCwd(raw: unknown): string | null {
+  const s = asStr(raw).trim();
+  return s || null;
+}
+
+/** 默认 cwd 校验：目录存在且是目录 */
+function defaultCheckCwd(cwd: string): boolean {
+  return isExistingDir(cwd);
+}
+
 function buildUsageSummary(tracker: TurnTracker | undefined): Record<string, unknown> | undefined {
   if (!tracker) return undefined;
   if (tracker.resultUsage) return tracker.resultUsage;
@@ -117,6 +131,7 @@ export class CollabExecutor {
   private readonly sessions: { detail(id: string, cwd: string, opts?: { full?: boolean }): Promise<SessionDetail> };
   private readonly collabWorkspace: () => string;
   private readonly defaultConfig: () => SessionConfig;
+  private readonly checkCwd: (cwd: string) => boolean;
   private readonly now: () => number;
 
   private readonly trackers = new Map<string, TurnTracker>();
@@ -131,6 +146,7 @@ export class CollabExecutor {
     this.sessions = opts.sessions;
     this.collabWorkspace = opts.collabWorkspace;
     this.defaultConfig = opts.defaultConfig;
+    this.checkCwd = opts.checkCwd ?? defaultCheckCwd;
     this.now = opts.now ?? Date.now;
 
     this.mailbox.registerHandler('task.new', (mail, payload) => this.handleTaskNew(mail, payload));
@@ -175,7 +191,7 @@ export class CollabExecutor {
           continue;
         }
         // 会话已空闲：尝试从会话记录取最后一条回复补发结果
-        const reply = await this.readLastReply(sid);
+        const reply = await this.readLastReply(sid, this.cwdOfTask(row.task_id));
         if (this.stopped || this.db.isClosed) return;
         if (reply) {
           this.finishTurn(row.task_id, row.turn, row.peer, sid, 'done', reply);
@@ -212,7 +228,16 @@ export class CollabExecutor {
     const origin = parseOrigin(payload.origin, mail.peer);
     const sessionId = randomUUID();
     const msgId = randomUUID();
-    const cwd = this.collabWorkspace();
+    const requested = specifiedCwd(payload.cwd);
+    if (requested && !this.checkCwd(requested)) {
+      // 指定了目录却不可用：按本轮永久失败回执，不悄悄换成协作工作空间
+      this.mailbox.enqueue(mail.peer, 'task.result', mail.task_id, mail.turn, {
+        status: 'error',
+        text: `工作目录不可用：${requested}`,
+      });
+      return;
+    }
+    const cwd = requested ?? this.collabWorkspace();
     const config = this.defaultConfig();
     const text = prompt;
     const now = this.now();
@@ -225,6 +250,7 @@ export class CollabExecutor {
         peer: mail.peer,
         session_id: sessionId,
         origin: JSON.stringify(origin),
+        cwd,
         state: 'queued',
         created_at: now,
         updated_at: now,
@@ -288,7 +314,17 @@ export class CollabExecutor {
 
     const sessionId = task.session_id;
     const msgId = randomUUID();
-    const cwd = this.collabWorkspace();
+    // 后续轮沿用任务建立时的目录（payload 不再给也算数）：显式目录被删时按本轮失败回执；
+    // 任务原本用的就是协作工作空间（默认）时不预检，目录缺了让启动阶段报真实错误
+    const requested = specifiedCwd(payload.cwd) ?? (task.cwd && task.cwd !== this.collabWorkspace() ? task.cwd : null);
+    if (requested && !this.checkCwd(requested)) {
+      this.mailbox.enqueue(mail.peer, 'task.result', mail.task_id, mail.turn, {
+        status: 'error',
+        text: `工作目录不可用：${requested}`,
+      });
+      return;
+    }
+    const cwd = requested ?? this.collabWorkspace();
     const config = this.defaultConfig();
     const text = rawText;
     const now = this.now();
@@ -471,7 +507,7 @@ export class CollabExecutor {
         ? 'error'
         : 'done';
 
-    const reply = await this.readLastReply(sessionId);
+    const reply = await this.readLastReply(sessionId, task.cwd);
     if (this.stopped || this.db.isClosed) return;
 
     let text = reply ?? '';
@@ -494,15 +530,20 @@ export class CollabExecutor {
     return null;
   }
 
-  private async readLastReply(sessionId: string): Promise<string | null> {
+  private async readLastReply(sessionId: string, cwd: string | null | undefined): Promise<string | null> {
     try {
-      const detail = await this.sessions.detail(sessionId, this.collabWorkspace(), { full: true });
+      const detail = await this.sessions.detail(sessionId, cwd ?? this.collabWorkspace(), { full: true });
       if (typeof detail.lastReplyFull === 'string') return detail.lastReplyFull;
       if (typeof detail.lastReply === 'string') return detail.lastReply;
       return null;
     } catch {
       return null;
     }
+  }
+
+  /** 任务的执行目录（旧记录为 null = 协作工作空间） */
+  private cwdOfTask(taskId: string): string | null {
+    return this.db.getTask(taskId)?.cwd ?? null;
   }
 
   private finishTurn(

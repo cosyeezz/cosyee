@@ -480,6 +480,39 @@ describe('DelegateJobs', () => {
     expect(s.finished[0]!.result).toContain('tool_uses: 3');
   });
 
+  it('cwd：新任务可指定目录，后端按它执行；续聊不允许改目录；本机目录不可用直接报错', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'delegate-cwd-'));
+    const other = path.join(root, 'other');
+    fs.mkdirSync(other, { recursive: true });
+    try {
+      const s = setup({}, { autoSession: true });
+      const r = await s.tool('delegate', { agent: 'general-purpose', description: 'd', prompt: 'p', cwd: other }, 'toolu_cwd');
+      expect(text(r).startsWith(DELEGATE_BG_MARKER)).toBe(true);
+      await until(() => s.calls.length === 1);
+      expect(s.calls[0]!.o.cwd).toBe(path.resolve(other));
+      expect(s.calls[0]!.o.cwdExplicit).toBe(true);
+
+      // 续聊带 cwd：明确拒绝
+      const dlg = s.jobs.list()[0]!.conversationId;
+      const bad = await s.tool('delegate', { conversation_id: dlg, description: 'd', prompt: 'p', cwd: other }, 'toolu_cwd2');
+      expect(bad.isError).toBe(true);
+      expect(text(bad)).toContain('cwd 只能用于新建委派');
+
+      // 本机（非 remote）目录不存在：报错且不启动
+      const missing = await s.tool(
+        'delegate',
+        { agent: 'general-purpose', description: 'd', prompt: 'p', cwd: path.join(root, 'nope') },
+        'toolu_cwd3',
+      );
+      expect(missing.isError).toBe(true);
+      expect(text(missing)).toContain('工作目录不可用');
+      s.calls[0]!.finish('done');
+      await until(() => s.finished.length === 1);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('后台会话建立失败：仍走完成通知（status error）', async () => {
     const s = setup({ run: vi.fn(async () => { throw new Error('未登录'); }) });
     const r = await s.bg();

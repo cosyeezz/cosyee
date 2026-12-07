@@ -1443,13 +1443,13 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     namespace: process.env.COSYEE_BROWSER_NAMESPACE || undefined,
     onTabConflict: (info) => evolve.reportTabConflict(info),
   });
+  setBrowserCallerReleaser((caller) => browser.releaseCaller(caller));
   const loginStates = createLoginStates({
     profileDir: (id) => browser.profileDir(id),
     session: (id) => browser.session(id),
     cacheFile: path.join(dataHome(), 'browser', 'login-cache.json'),
   });
   const componentHome = () => (opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome());
-  setBrowserCallerReleaser((caller) => browser.releaseCaller(caller));
   const ffmpegEngine = new FfmpegEngine({ rootDir: () => path.join(componentHome(), 'ffmpeg') });
   const ytdlpEngine = new YtdlpEngine({ rootDir: () => path.join(componentHome(), 'yt-dlp') });
 

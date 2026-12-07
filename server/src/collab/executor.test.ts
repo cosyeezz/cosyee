@@ -1,4 +1,7 @@
 import type { CollabPeer, SessionConfig, SessionDetail } from '@cosyee/shared';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import type { PeerTurnEvent, PeerTurnListener, PeerTurnStartParams } from '../claude/manager.js';
 import { CollabDb } from './db.js';
@@ -404,6 +407,73 @@ describe('CollabExecutor', () => {
     expect(h.fakeMgr.started[1]!.sessionId).toBe(call.sessionId);
     expect(h.db.getTurn('dlg_self_1#local', 2)).not.toBeNull();
 
+    h.executor.stop();
+    h.mailbox.stop();
+    h.db.close();
+  });
+
+  it('task.new 带 cwd 时按它建会话并写入任务记录，后续轮沿用', async () => {
+    const h = makeHarness({ detailReply: '目录结果' });
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-exec-cwd-'));
+    h.mailbox.receive({
+      id: 'm-cwd-1',
+      from: 'win-a',
+      type: 'task.new',
+      taskId: 'dlg_cwd_1',
+      turn: 1,
+      payload: { prompt: '在指定目录干活', cwd: dir, origin: { machine: 'win-a', sessionId: 'sess-a2', title: '' } },
+      createdAt: 1000,
+    });
+    await h.mailbox.drainDispatch();
+    expect(h.fakeMgr.started).toHaveLength(1);
+    const first = h.fakeMgr.started[0]!;
+    expect(first.cwd).toBe(dir);
+    expect(h.db.getTask('dlg_cwd_1')?.cwd).toBe(dir);
+
+    h.fakeMgr.emit(first.sessionId, { kind: 'start', msgId: first.msgId });
+    h.fakeMgr.emit(first.sessionId, {
+      kind: 'end',
+      info: { ok: true, interrupted: false, compactedInTurn: false, compactRequestedInTurn: false },
+    });
+    await h.executor.drain();
+
+    // 后续轮 payload 不再给 cwd：沿用任务建立时的目录
+    h.mailbox.receive({
+      id: 'm-cwd-2',
+      from: 'win-a',
+      type: 'task.append',
+      taskId: 'dlg_cwd_1',
+      turn: 2,
+      payload: { text: '继续' },
+      createdAt: 1001,
+    });
+    await h.mailbox.drainDispatch();
+    expect(h.fakeMgr.started).toHaveLength(2);
+    expect(h.fakeMgr.started[1]!.cwd).toBe(dir);
+
+    fs.rmSync(dir, { recursive: true, force: true });
+    h.executor.stop();
+    h.mailbox.stop();
+    h.db.close();
+  });
+
+  it('task.new 的 cwd 不可用 → 永久失败回执，不建会话', async () => {
+    const h = makeHarness();
+    h.mailbox.receive({
+      id: 'm-cwd-bad',
+      from: 'win-a',
+      type: 'task.new',
+      taskId: 'dlg_cwd_bad',
+      turn: 1,
+      payload: { prompt: 'x', cwd: path.join(os.tmpdir(), 'cosyee-no-such-dir-xyz') },
+      createdAt: 1000,
+    });
+    await h.mailbox.drainDispatch();
+    expect(h.fakeMgr.started).toHaveLength(0);
+    await waitUntil(() => h.sentToA.some((m) => m.type === 'task.result'));
+    const res = h.sentToA.find((m) => m.type === 'task.result')!;
+    expect(res.payload).toMatchObject({ status: 'error' });
+    expect(String(res.payload.text)).toContain('工作目录不可用');
     h.executor.stop();
     h.mailbox.stop();
     h.db.close();
