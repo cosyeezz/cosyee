@@ -69,8 +69,8 @@ export type IconName =
   | 'waveform'
   // 自我优化：解决 bug、修复提交
   | 'bug' | 'commit'
-  // 计划标记
-  | 'plan'
+  // 计划标记；会话行的互动会话标记（两个对话气泡，线条版）
+  | 'plan' | 'talk'
   // 工具图标补齐（原先落到 tool-generic 兜底的内置工具）
   | 'pulse' | 'shell-kill' | 'code' | 'schedule' | 'alarm' | 'bell' | 'inbox' | 'question' | 'feedback' | 'message'
   | 'flag' | 'file-send' | 'exit' | 'workflow' | 'cloud-up' | 'artifact' | 'database' | 'plug' | 'hourglass'
@@ -110,6 +110,13 @@ const SIMPLE: Record<string, JSX.Element> = {
     <>
       <rect x="2.6" y="2.2" width="10.8" height="11.6" rx="2" />
       <path d="M5.2 6h5.6M5.2 8.8h5.6M5.2 11.6h3.2" />
+    </>
+  ),
+  // 互动会话：左上气泡被右下气泡挡住的部分不画，两笔之间留出空隙
+  talk: (
+    <>
+      <path d="M10.8 4.9V3.8A1.8 1.8 0 009 2H3.8A1.8 1.8 0 002 3.8v2.9a1.8 1.8 0 001.5 1.8l-.4 1.9 2.4-1.8h.3" />
+      <path d="M8 6.6h4.2A1.8 1.8 0 0114 8.4v2.4a1.8 1.8 0 01-1.3 1.7l.5 1.9-2.7-1.8H8a1.8 1.8 0 01-1.8-1.8V8.4A1.8 1.8 0 018 6.6z" />
     </>
   ),
   // skill 状态：开=圆里打勾；手动=圆角方框里一道斜杠（/名字）；关=圆里斜线

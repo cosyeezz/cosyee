@@ -44,6 +44,7 @@ function buildSessions(cwd: string): SessionSummary[] {
       lastModel: 'claude-sonnet-5-5-20260101',
       createdBy: 'mac-mini',
       talk: true,
+      plan: { status: 'pending', toolUseId: 'tu_plan_mock', at: now - 35 * MIN },
     }),
     // 接续会话：s3 由 s7 交给新会话而来，s7 又是 s9 写完计划后新会话执行的——侧栏 s7、s9 收在 s3 下面
     mk('s3', '重构 WebSocket 重连逻辑并补充单元测试，处理断线后的会话订阅恢复', now - 3 * HOUR, null, {

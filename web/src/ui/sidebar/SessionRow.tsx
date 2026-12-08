@@ -6,12 +6,14 @@ import { ACTION_ICON_SIZE, OriginToggle, useDeletePreview } from './ActionButton
 import { Menu } from '../menus/Menu';
 import { rowAccountText, sessionRowMenu, type RowAccountMenu } from './SessionRowMenu';
 import { Icon } from '../icons/Icon';
-import { TalkIcon } from '../flow/StatusIcons';
 import { formatLastActive } from './formatTime';
 import { PlanMark } from './PlanMark';
 import { useSessionCard, useSessionCardTarget, type SessionCardTarget } from './SessionCard';
 import { displayTitle, type DeletePreview } from './sidebarUtil';
 import { machineLabel, useLocalMachine } from '../../core/localMachine';
+
+/** 行内标记图标尺寸（跨机、互动、计划、常驻后台任务） */
+const MARK_SIZE = 13;
 
 export interface SessionRowProps {
   session: SessionSummary;
@@ -104,19 +106,20 @@ export const SessionRow = memo(function SessionRow({
         <span className="cz-sidebar__dot-slot">
           {s.dot && <span className={`cz-sidebar__dot cz-sidebar__dot--${s.dot}`} />}
         </span>
-        {s.plan && <PlanMark status={s.plan.status} className="cz-sidebar__plan" />}
         <span className="cz-sidebar__row-body">
+          {/* 标题前的标记统一为 13px 线条图标、弱色，顺序：跨机 → 互动 → 计划 */}
           <span className="cz-sidebar__row-head">
             {isRemote && (
               <span className="cz-sidebar__mark cz-sidebar__mark--remote" title="跨机会话" aria-label="跨机会话">
-                <Icon name="collab-pc" size={13} />
+                <Icon name="collab-pc" size={MARK_SIZE} />
               </span>
             )}
             {s.talk && (
               <span className="cz-sidebar__mark cz-sidebar__mark--talk" title="互动会话" aria-label="互动会话">
-                <TalkIcon size={13} className="is-still" />
+                <Icon name="talk" size={MARK_SIZE} />
               </span>
             )}
+            {s.plan && <PlanMark status={s.plan.status} className="cz-sidebar__plan" />}
             <span className="cz-sidebar__row-title">{displayTitle(s.title)}</span>
           </span>
           {sub && <span className="cz-sidebar__row-sub">{sub}</span>}
@@ -127,7 +130,7 @@ export const SessionRow = memo(function SessionRow({
             title={`有 ${s.persistent} 个常驻后台任务`}
             aria-label={`有 ${s.persistent} 个常驻后台任务`}
           >
-            <Icon name="terminal" size={12} />
+            <Icon name="terminal" size={MARK_SIZE} />
           </span>
         ) : null}
         <span className="cz-sidebar__row-time">{formatLastActive(s.lastActiveAt, now)}</span>
