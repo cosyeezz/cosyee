@@ -237,9 +237,12 @@
 .cz-sidebar__group-bar.has-actions:has(.cz-sidebar__confirm-wrap:where(.is-open)) .cz-sidebar__group-head { padding-right: 32px; }
 .cz-sidebar__group-name { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cz-sidebar__group-body { display: flex; flex-direction: column; gap: 2px; }
-/* 「自我优化」组里按 skill 分的子组：子组头文字与会话行标题左对齐，字号、颜色同组头 */
+/* 「自我优化」组里逐层的子组（大类 > 对象 > 阶段 > 会话）：每层内容缩进一级，左侧一条淡缩进线，线落在上一层组头文字起点下方；
+   第一层的线对齐组头图标中线。字号、颜色同组头 */
 .cz-sidebar__sub { display: flex; flex-direction: column; gap: 2px; }
-.cz-sidebar__sub-head { padding-left: calc(var(--sp-3) + 12px); }
+.cz-sidebar__tree { display: flex; flex-direction: column; gap: 2px; margin-left: var(--sp-2); padding-left: 2px; border-left: 1px solid var(--border); }
+.cz-sidebar__tree--top { margin-left: calc(var(--sp-3) + 7px); }
+.cz-sidebar__sub-head { padding-left: var(--sp-2); }
 .cz-sidebar__sub-count { flex: none; font-variant-numeric: tabular-nums; }
 .cz-sidebar__sub-head:hover { background: var(--bg-hover); color: var(--text); }
 @media (pointer: coarse) { .cz-sidebar__sub-head { height: 36px; } }
@@ -643,7 +646,6 @@
 .cz-sidebar__mode .cz-sidebar__acct-confirm { margin-top: var(--sp-2); font-size: var(--fs-xs); }
 .cz-sidebar__mode .cz-sidebar__acct-note { margin-top: var(--sp-1); }
 /* 顶栏「外观」按钮的下拉菜单：图标与文字之间留一点距离（放在菜单里，不占顶栏布局） */
-.cz-theme-menu .ui-menu__label { margin-left: 2px; }
 
 /* ───── 账号切换菜单（从账户栏向上弹出） ───── */
 .cz-sidebar__account-wrap {

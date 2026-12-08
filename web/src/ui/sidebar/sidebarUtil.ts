@@ -1,6 +1,5 @@
 // 侧栏用到的纯函数：路径比较、工作空间显示名、标题过滤、去掉已置顶的会话。
 import { SKILL_STAGE_LABEL, sessionOriginChain, sessionOriginOf, type SessionSummary, type Workspace } from '@cosyee/shared';
-import { displayTarget } from '../evolve/model';
 
 /** Windows 路径不区分大小写，忽略末尾分隔符 */
 export const samePath = (a: string | null | undefined, b: string | null | undefined): boolean =>
@@ -115,7 +114,10 @@ export interface SubGroup {
   /** 折叠键 */
   key: string;
   name: string;
+  /** 本子组（含下级子组）的全部会话，顺序同展示顺序 */
   sessions: SessionSummary[];
+  /** 下级子组；有时会话都在下级子组里，本层不直接列会话 */
+  subs?: SubGroup[];
 }
 
 /** 「跨机协作」组的折叠键（不对应真实目录） */
@@ -127,12 +129,11 @@ export function isCollabSession(s: SessionSummary, dir: string | null): boolean 
 }
 
 /**
- * 所有带 peer 来源或 cwd 在本机协作目录的会话归入「跨机协作」虚拟组（顺序沿用传入顺序）；没有时返回 null，不显示这一组。
+ * 所有带 peer 来源或 cwd 在本机协作目录的会话归入「跨机协作」虚拟组（顺序沿用传入顺序）；没有会话也返回空组，侧栏常驻显示。
  * dir 是本机协作目录，用于匹配目录与组头悬停提示。
  */
-export function collabGroup(sessions: SessionSummary[], dir: string | null): WorkspaceGroup | null {
+export function collabGroup(sessions: SessionSummary[], dir: string | null): WorkspaceGroup {
   const list = sessions.filter((s) => isCollabSession(s, dir));
-  if (list.length === 0) return null;
   return { path: COLLAB_GROUP_KEY, name: '跨机协作', sessions: list, virtual: true, title: dir ?? undefined };
 }
 
@@ -163,25 +164,52 @@ function stageTitle(s: SessionSummary): SessionSummary {
   return { ...s, title: SKILL_STAGE_LABEL[s.skillOpt.stage] ?? t };
 }
 
+/** 优化对象大类：target 冒号前的前缀；以后新的大类在这里加名字 */
+const EVOLVE_KIND_LABEL: Record<string, string> = { skill: 'Skill' };
+
+/** 子组里只写对象本身的名字：skill:cosyee:browser、skill:user:foo 显示 browser、foo */
+function targetShortName(target: string): string {
+  const rest = target.slice(target.indexOf(':') + 1);
+  return rest.slice(rest.lastIndexOf(':') + 1) || target;
+}
+
+/** 按 keyOf 把已排好序的会话分子组，子组顺序 = 子组里最新会话的顺序 */
+function bucket(list: readonly SessionSummary[], keyOf: (s: SessionSummary) => string, nameOf: (s: SessionSummary) => string): SubGroup[] {
+  const out: SubGroup[] = [];
+  for (const s of list) {
+    const key = keyOf(s);
+    let g = out.find((x) => x.key === key);
+    if (!g) {
+      g = { key, name: nameOf(s), sessions: [] };
+      out.push(g);
+    }
+    g.sessions.push(s);
+  }
+  return out;
+}
+
 /**
- * Skill 优化阶段会话归入「自我优化」虚拟组，按 skill 分子组：子组按最近活动排在前面，组内按最近活动排序。
- * 阶段会话是隐藏会话，调用方传入时不要先过滤 hidden；标题过滤在换成阶段名之后做。没有阶段会话时返回 null。
+ * Skill 优化阶段会话归入「自我优化」虚拟组，逐层分子组：大类（Skill）> 对象（skill 名）> 阶段（固定阶段名）> 会话。
+ * 每一层都按最近活动排，最新的在最上面。阶段会话是隐藏会话，调用方传入时不要先过滤 hidden；
+ * 标题过滤在斜杠命令标题换成阶段名之后做。没有阶段会话时返回空组（侧栏常驻显示），不建大类子组。
  */
-export function evolveGroup(sessions: readonly SessionSummary[], query = ''): WorkspaceGroup | null {
+export function evolveGroup(sessions: readonly SessionSummary[], query = ''): WorkspaceGroup {
   const list = filterByTitle(sessions.filter((s) => s.skillOpt).map(stageTitle), query).sort(
     (a, b) => b.lastActiveAt - a.lastActiveAt,
   );
-  if (list.length === 0) return null;
-  const subs: SubGroup[] = [];
-  for (const s of list) {
-    const target = s.skillOpt!.target;
-    const key = EVOLVE_GROUP_KEY + target;
-    let g = subs.find((x) => x.key === key);
-    if (!g) {
-      g = { key, name: displayTarget(target), sessions: [] };
-      subs.push(g);
+  const kindOf = (s: SessionSummary) => s.skillOpt!.target.split(':')[0];
+  const subs = bucket(list, (s) => EVOLVE_GROUP_KEY + kindOf(s), (s) => EVOLVE_KIND_LABEL[kindOf(s)] ?? kindOf(s));
+  for (const kind of subs) {
+    kind.subs = bucket(kind.sessions, (s) => EVOLVE_GROUP_KEY + s.skillOpt!.target, (s) => targetShortName(s.skillOpt!.target));
+    for (const target of kind.subs) {
+      target.subs = bucket(
+        target.sessions,
+        (s) => `${target.key}#${s.skillOpt!.stage}`,
+        (s) => SKILL_STAGE_LABEL[s.skillOpt!.stage] ?? s.skillOpt!.stage,
+      );
+      target.sessions = target.subs.flatMap((g) => g.sessions);
     }
-    g.sessions.push(s);
+    kind.sessions = kind.subs.flatMap((g) => g.sessions);
   }
   return {
     path: EVOLVE_GROUP_KEY,
@@ -189,7 +217,7 @@ export function evolveGroup(sessions: readonly SessionSummary[], query = ''): Wo
     sessions: subs.flatMap((g) => g.sessions),
     virtual: true,
     icon: 'wand',
-    title: 'Skill 优化各阶段的对话，按 skill 分组',
+    title: '自我优化各阶段的对话：按类别、对象、阶段分组',
     subs,
   };
 }

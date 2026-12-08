@@ -2,7 +2,7 @@
 // 工作空间的选择在新会话的输入框左下角（WorkspaceMenu），不在侧栏里。
 // 批量操作放在各自区块的标题行上（悬停出现）：工作空间组头 = 删除这一组的全部会话；已删除标题 = 全部恢复 / 全部永久删除。
 // 受控组件，数据与回调全部来自 props；搜索词是纯界面状态，留在组件内。
-import { Fragment, memo, Suspense, useCallback, useEffect, useMemo, useState, type CSSProperties } from 'react';
+import { Fragment, memo, Suspense, useCallback, useEffect, useMemo, useState, type CSSProperties, type ReactNode } from 'react';
 import type { Account, ApiModelMap, DeletedSession, SessionSummary, Workspace } from '@cosyee/shared';
 import { useVisibleInterval } from '../../core/visibility';
 import { scheduleIdle } from '../../core/idle';
@@ -20,7 +20,7 @@ import { SearchRow } from './SearchRow';
 import { SessionCardProvider, useSessionCard } from './SessionCard';
 import { SessionRow } from './SessionRow';
 import type { RowAccountMenu } from './SessionRowMenu';
-import { collabGroup, displayTitle, evolveGroup, excludeHidden, excludePinned, filterByTitle, groupByWorkspace, isCollabSession, nestAcross, originChains, relatedCount, relatedDeleteText, samePath, sessionIsRunning, type DeletePreview, type OriginNest, workspaceName } from './sidebarUtil';
+import { collabGroup, displayTitle, evolveGroup, excludeHidden, excludePinned, filterByTitle, groupByWorkspace, isCollabSession, nestAcross, originChains, relatedCount, relatedDeleteText, samePath, sessionIsRunning, type DeletePreview, type OriginNest, type SubGroup, workspaceName } from './sidebarUtil';
 import { usePendingSelect } from './usePendingSelect';
 import { LiquidCapsule } from '../motion/LiquidCapsule';
 import './Sidebar.css';
@@ -113,12 +113,13 @@ export const Sidebar = memo(function Sidebar({
     const wsGroups = groupByWorkspace(visible.filter((s) => !isCollabSession(s, collabDir)), workspaces).filter(
       (g) => !searching || g.sessions.length > 0,
     );
-    const collab = collabGroup(visible, collabDir);
+    // 「跨机协作」「自我优化」常驻显示，没有会话也留空组头；搜索时和工作空间组一样，没有匹配就整组隐藏
     // 「自我优化」排在跨机协作下面：阶段会话是隐藏会话（置顶区也不显示），单独从全部会话里挑，置顶了也留在这里
-    const evolve = evolveGroup(sessions, query);
-    return [...wsGroups, ...(collab ? [collab] : []), ...(evolve ? [evolve] : [])];
+    const fixed = [collabGroup(visible, collabDir), evolveGroup(sessions, query)].filter((g) => !searching || g.sessions.length > 0);
+    return [...wsGroups, ...fixed];
   }, [sessions, visibleSessions, query, workspaces, searching, collabDir]);
-  const listEmpty = groups.every((g) => g.sessions.length === 0);
+  // 「跨机协作」「自我优化」常驻，不搜索时总有组头可显示；只有搜索无匹配时才显示空状态
+  const listEmpty = searching && groups.every((g) => g.sessions.length === 0);
   // 接续会话折叠：原会话和接续它的会话绑在一起，不管各自在置顶区还是哪个组，都收到接续会话那一行下面
   // （搜索时平铺，免得匹配的原会话被藏起来）。g.sessions 保持完整，空组判断不受影响
   const visibleAll = useMemo(() => [...visiblePins, ...visibleSessions], [visiblePins, visibleSessions]);
@@ -197,6 +198,33 @@ export const Sidebar = memo(function Sidebar({
     );
   };
 
+  /** 组内子组（「自我优化」逐层：大类 > 对象 > 阶段）：每层下面的内容缩进一级，左侧一条淡缩进线；最下一层列会话 */
+  const renderSub = (groupPath: string, sub: SubGroup): ReactNode => {
+    const subOpen = searching || !folded.includes(sub.key);
+    return (
+      <div key={sub.key} className="cz-sidebar__sub" role="group" aria-label={sub.name}>
+        <button
+          type="button"
+          className="cz-sidebar__group-head cz-sidebar__sub-head"
+          onClick={() => toggleGroup(sub.key)}
+          aria-expanded={subOpen}
+          title={sub.name}
+        >
+          <span className="cz-sidebar__group-name">{sub.name}</span>
+          <span className="cz-sidebar__sub-count">{sub.sessions.length}</span>
+          <Icon name={subOpen ? 'chevron-down' : 'chevron-right'} size={14} />
+        </button>
+        {subOpen && (sub.subs
+          ? <div className="cz-sidebar__tree">{sub.subs.map((child) => renderSub(groupPath, child))}</div>
+          : (
+            <div className="cz-sidebar__group-body cz-sidebar__tree" role="list">
+              {(nests.get(groupPath) ?? []).filter((n) => sub.sessions.some((x) => x.id === n.session.id)).map((n) => renderNest(n))}
+            </div>
+          ))}
+      </div>
+    );
+  };
+
   return (
     <SessionCardProvider workspaces={workspaces} placement="side" modelMapOf={modelMapOf}>
       <div className="cz-sidebar">
@@ -269,29 +297,9 @@ export const Sidebar = memo(function Sidebar({
                     {(nests.get(g.path) ?? []).map((n) => renderNest(n))}
                   </div>
                 )}
-                {open && g.subs?.map((sub) => {
-                  const subOpen = searching || !folded.includes(sub.key);
-                  return (
-                    <div key={sub.key} className="cz-sidebar__sub" role="group" aria-label={sub.name}>
-                      <button
-                        type="button"
-                        className="cz-sidebar__group-head cz-sidebar__sub-head"
-                        onClick={() => toggleGroup(sub.key)}
-                        aria-expanded={subOpen}
-                        title={sub.name}
-                      >
-                        <span className="cz-sidebar__group-name">{sub.name}</span>
-                        <span className="cz-sidebar__sub-count">{sub.sessions.length}</span>
-                        <Icon name={subOpen ? 'chevron-down' : 'chevron-right'} size={14} />
-                      </button>
-                      {subOpen && (
-                        <div className="cz-sidebar__group-body" role="list">
-                          {(nests.get(g.path) ?? []).filter((n) => sub.sessions.some((x) => x.id === n.session.id)).map((n) => renderNest(n))}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
+                {open && g.subs && g.subs.length > 0 && (
+                  <div className="cz-sidebar__tree cz-sidebar__tree--top">{g.subs.map((sub) => renderSub(g.path, sub))}</div>
+                )}
               </section>
             );
           })

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { SessionSummary, Workspace } from '@cosyee/shared';
-import { COLLAB_GROUP_KEY, EVOLVE_GROUP_KEY, evolveGroup, displayTitle, excludePinned, filterByTitle, collabGroup, groupByWorkspace, isCollabSession, nestAcross, nestOrigins, samePath, workspaceName } from './sidebarUtil';
+import { COLLAB_GROUP_KEY, EVOLVE_GROUP_KEY, evolveGroup, displayTitle, excludePinned, filterByTitle, collabGroup, groupByWorkspace, isCollabSession, nestAcross, nestOrigins, samePath, workspaceName, type SubGroup } from './sidebarUtil';
 
 const mk = (id: string, title: string): SessionSummary => ({ id, cwd: 'F:\\a', title, lastActiveAt: 0, dot: null, pinned: null });
 
@@ -46,7 +46,7 @@ describe('sidebarUtil', () => {
     expect(groups.map((g) => [g.name, g.sessions.map((s) => s.id)])).toEqual([['a', ['x', 'z']], ['b', []], ['gone', ['y']]]);
   });
 
-  it('collabGroup / isCollabSession：收纳带 peer 或 cwd 在协作目录的会话（顺序不变），没有则返回 null', () => {
+  it('collabGroup / isCollabSession：收纳带 peer 或 cwd 在协作目录的会话（顺序不变），没有也返回空组', () => {
     const p1: SessionSummary = { ...mk('1', '任务一'), peer: { machine: 'macbook', sessionId: 's-1', title: '重构路由' } };
     const p2: SessionSummary = { ...mk('2', '任务二'), peer: { machine: 'linux-box', sessionId: 's-9', title: '' } };
     const inCollab: SessionSummary = { ...mk('4', '协作目录会话'), cwd: 'c:\\collab\\', createdBy: 'macbook' };
@@ -61,25 +61,36 @@ describe('sidebarUtil', () => {
       virtual: true,
       title: 'C:\\collab',
     });
-    expect(collabGroup([local], 'C:\\collab')).toBeNull();
+    expect(collabGroup([local], 'C:\\collab').sessions).toEqual([]);
   });
 
-  it('evolveGroup：阶段会话按 skill 分子组、按最近活动排，斜杠命令标题换成阶段名，没有则返回 null', () => {
+  it('evolveGroup：阶段会话逐层分组（大类 > skill 名 > 阶段），每层按最近活动排，没有阶段会话时返回不带子组的空组', () => {
     const st = (id: string, title: string, target: string, stage: 'struct' | 'effect', at: number): SessionSummary => ({
       ...mk(id, title), hidden: true, lastActiveAt: at, skillOpt: { target, stage },
     });
     const a1 = st('a1', '/cosyee:evolve skill x', 'skill:cosyee:browser', 'struct', 10);
     const b1 = st('b1', '用例讨论', 'skill:user:foo', 'effect', 30);
     const a2 = st('a2', '', 'skill:cosyee:browser', 'effect', 20);
-    const g = evolveGroup([a1, mk('x', '普通'), b1, a2])!;
+    const a3 = st('a3', '再跑一次', 'skill:cosyee:browser', 'struct', 40);
+    const g = evolveGroup([a1, mk('x', '普通'), b1, a2, a3]);
     expect(g.path).toBe(EVOLVE_GROUP_KEY);
     expect(g.virtual).toBe(true);
-    expect(g.subs!.map((x) => x.key)).toEqual([EVOLVE_GROUP_KEY + 'skill:user:foo', EVOLVE_GROUP_KEY + 'skill:cosyee:browser']);
-    expect(g.subs![0].name).toBe('自装技能: foo');
-    expect(g.subs![1].sessions.map((x) => [x.id, x.title])).toEqual([['a2', '效果评估'], ['a1', '结构检查']]);
-    expect(g.sessions.map((x) => x.id)).toEqual(['b1', 'a2', 'a1']);
-    expect(evolveGroup([a1, b1], '结构')!.sessions.map((x) => x.id)).toEqual(['a1']);
-    expect(evolveGroup([mk('x', '普通')])).toBeNull();
+    const shape = (subs: SubGroup[] | undefined): unknown =>
+      subs?.map((x) => [x.name, x.subs ? shape(x.subs) : x.sessions.map((y) => y.id)]);
+    expect(shape(g.subs)).toEqual([
+      ['Skill', [
+        ['browser', [['结构检查', ['a3', 'a1']], ['效果评估', ['a2']]]],
+        ['foo', [['效果评估', ['b1']]]],
+      ]],
+    ]);
+    expect(g.subs![0].sessions.map((x) => x.id)).toEqual(['a3', 'a1', 'a2', 'b1']);
+    expect(g.sessions.map((x) => x.id)).toEqual(['a3', 'a1', 'a2', 'b1']);
+    // 斜杠命令标题换成阶段名，其余标题不动
+    expect(g.sessions.map((x) => x.title)).toEqual(['再跑一次', '结构检查', '效果评估', '用例讨论']);
+    expect(evolveGroup([a1, b1], '结构').sessions.map((x) => x.id)).toEqual(['a1']);
+    const empty = evolveGroup([mk('x', '普通')]);
+    expect(empty.sessions).toEqual([]);
+    expect(empty.subs).toEqual([]);
   });
 
   describe('nestOrigins', () => {

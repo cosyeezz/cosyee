@@ -246,8 +246,8 @@ describe('Sidebar', () => {
     const sessions = [s('a', 'Alpha'), s('z', 'Zed', { cwd: 'D:\\axiom' })];
     mount(<Sidebar {...props({ sessions })} />);
     const groups = [...document.querySelectorAll('.cz-sidebar__group')];
-    expect(groups.map((g) => g.querySelector('.cz-sidebar__group-name')!.textContent)).toEqual(['Cosyee', 'axiom']);
-    expect(groups.map((g) => [...g.querySelectorAll('.cz-sidebar__row-title')].map((e) => e.textContent))).toEqual([['Alpha'], ['Zed']]);
+    expect(groups.map((g) => g.querySelector('.cz-sidebar__group-name')!.textContent)).toEqual(['Cosyee', 'axiom', '跨机协作', '自我优化']);
+    expect(groups.map((g) => [...g.querySelectorAll('.cz-sidebar__row-title')].map((e) => e.textContent))).toEqual([['Alpha'], ['Zed'], [], []]);
   });
 
   it('点组头折叠 / 展开该组；搜索时所有有匹配的组都展开，没有匹配的组隐藏', () => {
@@ -283,10 +283,10 @@ describe('Sidebar', () => {
     mount(<Sidebar {...props({ sessions, collabDir: 'C:\\collab' })} />);
 
     const groups = [...document.querySelectorAll('.cz-sidebar__group')];
-    expect(groups.map((g) => g.querySelector('.cz-sidebar__group-name')!.textContent)).toEqual(['Cosyee', 'axiom', '跨机协作']);
+    expect(groups.map((g) => g.querySelector('.cz-sidebar__group-name')!.textContent)).toEqual(['Cosyee', 'axiom', '跨机协作', '自我优化']);
     expect(
       groups.map((g) => [...g.querySelectorAll('.cz-sidebar__row-title')].map((e) => e.textContent)),
-    ).toEqual([['Alpha'], ['Zed'], ['子任务 A', '子任务 D']]);
+    ).toEqual([['Alpha'], ['Zed'], ['子任务 A', '子任务 D'], []]);
     const collab = groups[2]!;
     expect(collab.querySelector('.cz-sidebar__group-head')!.getAttribute('title')).toBe('C:\\collab');
     expect([...collab.querySelectorAll('.cz-sidebar__row-sub')].map((e) => e.textContent)).toEqual(['macbook', 'linux-box']);
@@ -298,9 +298,33 @@ describe('Sidebar', () => {
     expect(groups[0]!.querySelector('[aria-label="删除此工作空间的全部会话"]')).not.toBeNull();
   });
 
-  it('没有跨机会话时不显示「跨机协作」组', () => {
-    mount(<Sidebar {...props({ sessions: [s('a', 'Alpha')], collabDir: 'C:\\collab' })} />);
-    expect(document.body.textContent).not.toContain('跨机协作');
+  it('没有跨机会话和阶段会话时「跨机协作」「自我优化」也常驻显示空组头，不建 Skill 子组；搜索无匹配时整组隐藏', () => {
+    mount(<Sidebar {...props({ sessions: [s('a', 'Alpha')], collabDir: 'C:\collab' })} />);
+    const names = () => [...document.querySelectorAll('.cz-sidebar__group-name')].map((n) => n.textContent);
+    expect(names()).toEqual(['Cosyee', 'axiom', '跨机协作', '自我优化']);
+    expect(document.querySelector('section[aria-label="自我优化"] [role="group"]')).toBeNull();
+    expect(document.querySelector('section[aria-label="自我优化"] .cz-sidebar__tree')).toBeNull();
+  });
+
+  it('自我优化组逐层显示 Skill > skill 名 > 阶段 > 会话，每层套一层缩进线容器，各层最新的在上、可折叠', () => {
+    const st = (id: string, title: string, target: string, stage: 'struct' | 'effect', at: number) =>
+      s(id, title, { hidden: true, lastActiveAt: at, skillOpt: { target, stage } });
+    mount(<Sidebar {...props({ sessions: [
+      st('a1', '/cosyee:evolve x', 'skill:cosyee:browser', 'struct', 10),
+      st('b1', '讨论', 'skill:user:foo', 'effect', 30),
+    ] })} />);
+    const sec = document.querySelector('section[aria-label="自我优化"]')!;
+    const heads = () => [...sec.querySelectorAll('.cz-sidebar__sub-head .cz-sidebar__group-name')].map((n) => n.textContent);
+    expect(heads()).toEqual(['Skill', 'foo', '效果评估', 'browser', '结构检查']);
+    // 会话行在四层缩进线容器里：Skill 外一层、skill 名、阶段、会话列表
+    const row = sec.querySelector('[role="group"][aria-label="结构检查"] .cz-sidebar__row')!;
+    let depth = 0;
+    for (let el: Element | null = row; el && el !== sec; el = el.parentElement) if (el.classList.contains('cz-sidebar__tree')) depth++;
+    expect(depth).toBe(4);
+    expect(row.querySelector('.cz-sidebar__row-title')!.textContent).toBe('结构检查');
+    const browser = [...sec.querySelectorAll<HTMLButtonElement>('.cz-sidebar__sub-head')].find((b) => b.textContent?.startsWith('browser'))!;
+    act(() => browser.click());
+    expect(heads()).toEqual(['Skill', 'foo', '效果评估', 'browser']);
   });
 
   it('跨机组可折叠、搜索时自动展开；置顶的跨机会话只出现在置顶区，副标题同样显示来源机器', () => {
@@ -325,8 +349,7 @@ describe('Sidebar', () => {
     expect(listTitles()).toEqual(['Alpha', '路由检查']);
 
     // 折叠跨机组
-    const heads = document.querySelectorAll('.cz-sidebar__group-head');
-    click(heads[heads.length - 1]!);
+    click(document.querySelector('section[aria-label="跨机协作"] .cz-sidebar__group-head')!);
     expect(listTitles()).toEqual(['Alpha']);
 
     // 搜索匹配跨机组内会话时自动展开，并隐藏不匹配的普通组
