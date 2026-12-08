@@ -333,7 +333,7 @@ describe('AccountMenu Kiro 集成', () => {
     .find((b) => b.querySelector('.cz-qb-name')?.textContent === name);
   const manager = () => document.querySelector<HTMLElement>('[role="dialog"][aria-label="管理账号"]');
   /** Kiro 账号在管理面板的「API」服务商里 */
-  const cardOf = (name: string) => managerRowOf('API', name);
+  const cardOf = (name: string) => managerRowOf('Kiro', name);
   const btnIn = (el: Element | null | undefined, text: string) =>
     [...(el?.querySelectorAll<HTMLButtonElement>('button') ?? [])].find((b) => b.textContent === text);
   /** 叠在管理面板上的登录对话框 */
@@ -410,7 +410,7 @@ describe('AccountMenu Kiro 集成', () => {
       expect(bad.textContent).toContain('额度读取失败');
 
       // kiro.rs 一行（API 组标题下）：版本、运行中、可用账号数（不足时标黄），没有检查更新 / 更新按钮
-      const eng = managerSection('API')!.querySelector('.cz-am-engines .cz-kiro-eng')!;
+      const eng = managerSection('Kiro')!.querySelector('.cz-am-engines .cz-kiro-eng')!;
       expect(eng.textContent).toContain('kiro.rs');
       expect(eng.textContent).toContain('运行中 · 1/2 账号可用');
       expect(eng.querySelector('.cz-kiro-eng__step.is-warn')).not.toBeNull();
@@ -485,10 +485,10 @@ describe('AccountMenu Kiro 集成', () => {
     await openManager();
     click(btnIn(document.querySelector('.cz-acct-menu'), '管理账号')!);
     await flush();
-    const cbMenu = await menuLabelsOf(cardOf('CB 主号')!);
+    const cbMenu = await menuLabelsOf(managerRowOf('API', 'CB 主号')!);
     expect(cbMenu).not.toContain('编辑');
     expect(cbMenu).toContain('模型映射');
-    await rowAct(cardOf('CB 主号')!, '模型映射');
+    await rowAct(managerRowOf('API', 'CB 主号')!, '模型映射');
 
     const dlg = topDlg()!;
     expect(dlg.getAttribute('aria-label')).toBe('模型映射：CB 主号');
@@ -500,7 +500,7 @@ describe('AccountMenu Kiro 集成', () => {
     expect(calls.find((c) => c.method === 'POST')?.body).toEqual({ account: 'cb1', models: dflt });
 
     await flush();
-    await rowAct(cardOf('CB 主号')!, '模型映射');
+    await rowAct(managerRowOf('API', 'CB 主号')!, '模型映射');
     expect(topDlg()!.textContent).toContain('当前是自定义映射');
     click(btnIn(topDlg(), '恢复默认')!);
     await flush();
@@ -526,9 +526,9 @@ describe('AccountMenu Kiro 集成', () => {
     click(btnIn(document.querySelector('.cz-acct-menu'), '管理账号')!);
     await flush();
 
-    managerSection('API'); // 切到 API 服务商，kiro.rs 状态随后读回
+    managerSection('Kiro'); // 切到 Kiro 服务商，kiro.rs 状态随后读回
     await flush();
-    const eng = managerSection('API')!.querySelector('.cz-kiro-eng')!;
+    const eng = managerSection('Kiro')!.querySelector('.cz-kiro-eng')!;
     expect(eng.textContent).toContain('已手动停止');
     expect(eng.textContent).toContain('重启后用新版');
     expect(eng.querySelectorAll('button').length).toBe(0);
@@ -553,9 +553,9 @@ describe('AccountMenu Kiro 集成', () => {
     await openManager();
     click(btnIn(document.querySelector('.cz-acct-menu'), '管理账号')!);
     await flush();
-    managerSection('API');
+    managerSection('Kiro');
     await flush();
-    const eng = managerSection('API')!.querySelector('.cz-kiro-eng')!;
+    const eng = managerSection('Kiro')!.querySelector('.cz-kiro-eng')!;
     expect(eng.textContent).toContain('未安装');
     click(btnIn(eng, '安装')!);
     await flush();

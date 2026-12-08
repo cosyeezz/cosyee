@@ -331,7 +331,7 @@ export function ClaudeCardBody({
   return (
     <Body
       brand={kind}
-      group={kind === 'claude' ? 'Claude 订阅' : 'API'}
+      group={kind === 'claude' ? 'Claude 订阅' : kind === 'kiro' ? 'Kiro' : 'API'}
       title={title}
       plan={kind === 'kiro' && planChip(a.plan)?.toLowerCase() === 'kiro' ? null : a.plan}
       active={a.active}

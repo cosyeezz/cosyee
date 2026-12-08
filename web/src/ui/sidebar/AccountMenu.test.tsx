@@ -361,16 +361,17 @@ describe('管理账号面板', () => {
     expect(menu()).toBeNull();
     // agy 请求失败：不显示 Antigravity 组，其它组照常
     // 左侧服务商导航：agy 请求失败不出 Antigravity，其它照常；右侧一次只渲染选中的那个服务商
-    expect([...manager()!.querySelectorAll('nav.cz-am-nav [role="tab"] .cz-am-nav__name')].map((n) => n.textContent)).toEqual(['Claude 订阅', 'API']);
+    expect([...manager()!.querySelectorAll('nav.cz-am-nav [role="tab"] .cz-am-nav__name')].map((n) => n.textContent)).toEqual(['Claude 订阅', 'API', 'Kiro']);
     expect([...manager()!.querySelectorAll('section.cz-am-main')].map((s) => s.getAttribute('aria-label'))).toEqual(['Claude 订阅']);
     expect(cards('Claude 订阅').length).toBe(4);
     expect(section('Claude 订阅')!.querySelector('.cz-am-main__count')?.textContent).toBe('4 个 · 4 个在额度面板');
     // 每组有自己的添加按钮
     expect(btnIn(section('Claude 订阅'), '用 claude.ai 登录')).toBeDefined();
-    // 点导航切到 API：右侧换成 API 组，Kiro 登录有自己的入口
-    expect(btnIn(section('API'), '登录 Kiro')).toBeDefined();
+    // 点导航切到 API：右侧换成 API 组，只有「添加 API 账号」；Kiro 是独立分区
     expect(btnIn(section('API'), '添加 API 账号')).toBeDefined();
+    expect(btnIn(section('API'), '登录 Kiro')).toBeUndefined();
     expect([...manager()!.querySelectorAll('section.cz-am-main')].map((s) => s.getAttribute('aria-label'))).toEqual(['API']);
+    expect(btnIn(section('Kiro'), '登录 Kiro')).toBeDefined();
 
     const cur = cardOf('Claude 订阅', 'cosyeey')!;
     expect(cur.classList.contains('is-active')).toBe(true);
@@ -522,7 +523,7 @@ describe('管理账号面板', () => {
     expect(manager()).not.toBeNull();
   });
 
-  it('API 组：「登录 Kiro」打开 Kiro 添加对话框（不是 API Key 表单），Kiro 与 API Key 是两个入口', async () => {
+  it('Kiro 组：「登录 Kiro」打开 Kiro 添加对话框（不是 API Key 表单）；API 组只有「添加 API 账号」', async () => {
     const kiroStatus = (): KiroStatus => ({
       service: { enabled: true, accounts: 0, running: 0, failed: 0, busySessions: 0, outdated: 0, usable: 0 },
       imports: { kiroIde: false, kiroCli: false },
@@ -535,10 +536,11 @@ describe('管理账号面板', () => {
       'GET /api/components': () => ({ body: { list: [] } }),
     };
     await openManager();
-    const acts = [...section('API')!.querySelectorAll<HTMLButtonElement>('.cz-am-head-acts button')].map((b) => b.textContent);
-    expect(acts).toEqual(['登录 Kiro', '添加 API 账号']);
+    const actsOf = (t: string) => [...section(t)!.querySelectorAll<HTMLButtonElement>('.cz-am-head-acts button')].map((b) => b.textContent);
+    expect(actsOf('API')).toEqual(['添加 API 账号']);
+    expect(actsOf('Kiro')).toEqual(['登录 Kiro']);
 
-    click(btnIn(section('API'), '登录 Kiro')!);
+    click(btnIn(section('Kiro'), '登录 Kiro')!);
     await flush();
     const d = dlg()!;
     expect(d.getAttribute('aria-label')).toBe('添加 Kiro 账号');
@@ -1443,11 +1445,11 @@ describe('账号弹层分组与边界', () => {
     expect(delegateBadges(cardOf('Claude 订阅', 'cosyeey'))).toEqual([]);
 
     // Kiro 一号同时有「委派默认」与「Kiro CLI 默认」，Kiro 二号有两个独立按钮
-    expect(delegateBadges(cardOf('API', 'Kiro 一号'))).toEqual(['委派默认', 'Kiro CLI 默认']);
-    await rowAct(cardOf('API', 'Kiro 二号')!, '设为 Kiro CLI 默认');
+    expect(delegateBadges(cardOf('Kiro', 'Kiro 一号'))).toEqual(['委派默认', 'Kiro CLI 默认']);
+    await rowAct(cardOf('Kiro', 'Kiro 二号')!, '设为 Kiro CLI 默认');
     expect(calls.filter((c) => c.url === '/api/delegate-default-account').at(-1)?.body).toEqual({ group: 'kirocli', accountId: 'k2' });
-    expect(delegateBadges(cardOf('API', 'Kiro 二号'))).toEqual(['Kiro CLI 默认']);
-    expect(delegateBadges(cardOf('API', 'Kiro 一号'))).toEqual(['委派默认']);
+    expect(delegateBadges(cardOf('Kiro', 'Kiro 二号'))).toEqual(['Kiro CLI 默认']);
+    expect(delegateBadges(cardOf('Kiro', 'Kiro 一号'))).toEqual(['委派默认']);
 
     // Antigravity 设置委派默认
     await rowAct(cardOf('Antigravity', '备用')!, '设为委派默认');

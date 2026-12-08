@@ -168,9 +168,6 @@ export function codexSubtitle(a: CodexAccountEntry): string {
 export type ClaudeKind = 'claude' | 'api' | 'kiro';
 export const claudeKind = (a: AccountEntry): ClaudeKind => (a.api ? 'api' : a.kiro ? 'kiro' : 'claude');
 
-/** 是否 API 接入账号：普通 API、Kiro、CodeBuddy 主账号都算（界面合并成一个「API」分区 / 分组） */
-export const isApiAccess = (a: AccountEntry): boolean => claudeKind(a) !== 'claude';
-
 /** 登录可用：已登录，且 claude.ai 订阅账号的登录没有过期 */
 export function claudeUsable(a: AccountEntry, now: number): boolean {
   if (!a.loggedIn) return false;

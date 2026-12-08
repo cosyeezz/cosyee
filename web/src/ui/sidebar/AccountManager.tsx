@@ -1,6 +1,6 @@
-// 管理账号：居中对话框，左侧服务商导航（Claude 订阅 / API / Antigravity / Codex …）+ 右侧当前服务商的账号列表，每个账号两行。
+// 管理账号：居中对话框，左侧服务商导航（Claude 订阅 / API / Antigravity / Codex / CodeBuddy / Kiro …）+ 右侧当前服务商的账号列表，每个账号两行。
 // 行尾「眼睛」= 是否在额度面板显示，「⋯」菜单收纳该账号的全部操作；异常（没登录 / 登录失效）时行内只留一个主按钮；行默认展开详情，点行收起。
-// 组标题上有「N 个 · M 个在额度面板」、说明（ⓘ）和添加按钮；API 组标题下是 kiro.rs / Kiro CLI 引擎状态。窄于 720px 时左导航变成顶部横向标签。
+// 组标题上有「N 个 · M 个在额度面板」、说明（ⓘ）和添加按钮；Kiro 组标题下是 kiro.rs / Kiro CLI 引擎状态。窄于 720px 时左导航变成顶部横向标签。
 // 状态和接口调用都在 AccountMenu 里，这里只负责展示和回调；kiro.rs 引擎状态自己读。
 import './AccountManager.css';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
@@ -23,7 +23,7 @@ import {
 import { AccountRow, type RowAct, type RowBadge, type RowMenuItem, type RowModel, type RowSummary } from './AccountManagerRow';
 import { hasQuotaData } from './quotaBoardData';
 import {
-  agyRemoveBlock, agyTitle, apiHost, apiMapNote, claudeKind, claudeRemoveBlock, claudeUsable, isApiAccess,
+  agyRemoveBlock, agyTitle, apiHost, apiMapNote, claudeKind, claudeRemoveBlock, claudeUsable,
   codebuddyRemoveBlock, codebuddyTitle, codexPlan, codexRemoveBlock, codexTitle, dshRemoveBlock, dshTitle, DuplicateNote, entryTitle, piPlan, piRemoveBlock, piTitle, kiroIssue, msg, planChip, type ClaudeKind,
 } from './accountParts';
 import { useDismiss } from './useDismiss';
@@ -35,7 +35,7 @@ function dupCount(data: AccountList, kind: ClaudeKind): number {
   return kind === 'claude' ? data.duplicates ?? 0 : 0;
 }
 
-/** API 分区按类型标签分组：有标签的按首次出现的顺序，无标签的放最后 */
+/** API / Kiro 分区按类型标签分组：有标签的按首次出现的顺序，无标签的放最后 */
 function apiTagGroups<T extends { tag?: string | null }>(rows: T[]): { tag: string | null; items: T[] }[] {
   const map = new Map<string | null, T[]>();
   for (const a of rows) {
@@ -141,10 +141,11 @@ export interface AccountManagerProps {
 
 const SECTIONS: { kind: ClaudeKind | 'agy' | 'codex' | 'codebuddy' | 'dsh' | 'pi'; title: string; tip: string; add: string; dialog: AddDialogKind; empty: string }[] = [
   { kind: 'claude', title: 'Claude 订阅', tip: 'claude.ai 订阅账号', add: '用 claude.ai 登录', dialog: 'login', empty: '还没有 Claude 订阅账号' },
-  { kind: 'api', title: 'API', tip: 'API 接入账号：API Key、Kiro、CodeBuddy 主账号；类型标签用于账号分组和共享模型映射', add: '添加 API 账号', dialog: 'api', empty: '还没有 API 账号' },
+  { kind: 'api', title: 'API', tip: 'API 接入账号：API Key、CodeBuddy 主账号；类型标签用于账号分组和共享模型映射', add: '添加 API 账号', dialog: 'api', empty: '还没有 API 账号' },
   { kind: 'agy', title: 'Antigravity', tip: '委派任务用的账号：新的委派使用选中的账号，已有的委派继续用原来的账号', add: '登录 Antigravity', dialog: 'agy', empty: '还没有 Antigravity 账号' },
   { kind: 'codex', title: 'Codex', tip: '委派任务用的 OpenAI Codex 账号：新的委派使用选中的账号，已有的委派继续用原来的账号', add: '登录 Codex', dialog: 'codex', empty: '还没有 Codex 账号' },
   { kind: 'codebuddy', title: 'CodeBuddy', tip: '委派任务用的腾讯 CodeBuddy Code 账号：新的委派使用选中的账号，已有的委派继续用原来的账号', add: '添加 CodeBuddy', dialog: 'codebuddy', empty: '还没有 CodeBuddy 账号' },
+  { kind: 'kiro', title: 'Kiro', tip: 'Kiro 账号：经本机 kiro.rs 代理用作主代理账号，也可用作 Kiro CLI 子代理；类型标签用于账号分组和共享模型映射', add: '登录 Kiro', dialog: 'kiro', empty: '还没有 Kiro 账号' },
   { kind: 'dsh', title: 'DeepSeek', tip: '委派任务用的 DeepSeek Harness 账号：新的委派使用选中的账号，已有的委派继续用原来的账号', add: '添加 DeepSeek', dialog: 'dsh', empty: '还没有 DeepSeek 账号' },
   { kind: 'pi', title: 'Pi', tip: '委派任务用的 Pi Agent 账号：每个账号是一个模型提供方的订阅或 API Key；新的委派使用选中的账号', add: '添加 Pi 账号', dialog: 'pi', empty: '还没有 Pi 账号' },
 ];
@@ -347,7 +348,6 @@ export function AccountManager(p: AccountManagerProps) {
   const [removing, setRemoving] = useState<string | null>(null);
 
   const list = data?.list ?? [];
-  const hasKiro = list.some((a) => !!a.kiro);
 
   const delegateAct = (group: DelegateAccountGroup, accountId: string, label: string): RowAct | null => {
     if (!p.onSetDelegateDefault) return null;
@@ -1021,8 +1021,8 @@ export function AccountManager(p: AccountManagerProps) {
         return { ready: piData !== null, installed: !!piData?.installed, rows: (piData?.list ?? []).map(piRow), dup: piData?.installed && p.onDedupePi ? <DuplicateNote count={piData.duplicates ?? 0} onClean={p.onDedupePi} /> : null };
       default: {
         if (data === null) return { ready: false, installed: true, rows: [], dup: null };
-        const rows = list.filter((a) => (s.kind === 'api' ? isApiAccess(a) : claudeKind(a) === s.kind)).map(claudeRow);
-        return { ready: true, installed: true, rows, dup: <DuplicateNote count={s.kind === 'api' ? dupCount(data, 'api') + dupCount(data, 'kiro') : dupCount(data, s.kind)} onClean={p.onDedupe} /> };
+        const rows = list.filter((a) => claudeKind(a) === s.kind).map(claudeRow);
+        return { ready: true, installed: true, rows, dup: <DuplicateNote count={dupCount(data, s.kind)} onClean={p.onDedupe} /> };
       }
     }
   };
@@ -1049,6 +1049,8 @@ export function AccountManager(p: AccountManagerProps) {
   const renderMain = ({ s, v }: { s: (typeof SECTIONS)[number]; v: ReturnType<typeof viewOf> }) => {
     // 停用的账号看板不显示，不计入「在额度面板」
     const onBoard = v.rows.filter((r) => r.hasQuota && r.shown && !r.disabled).length;
+    // API 与 Kiro 账号都有类型标签：按标签分小组，组头可编辑组模型映射
+    const tagged = s.kind === 'api' || s.kind === 'kiro';
     return (
       <section key={s.kind} id={`cz-am-panel-${s.kind}`} className="cz-am-main" role="tabpanel" aria-label={s.title}>
         <div className="cz-am-main__head">
@@ -1061,12 +1063,6 @@ export function AccountManager(p: AccountManagerProps) {
           )}
           {v.installed && (
             <div className="cz-am-head-acts">
-              {/* Kiro 与 API Key 同属 API 分区，但添加流程不同：Kiro 走 kiro.rs 登录，单独给一个入口 */}
-              {s.kind === 'api' && (
-                <Button size="sm" variant="ghost" onClick={() => p.onAdd('kiro')}>
-                  <BrandIcon kind="kiro" size={13} />登录 Kiro
-                </Button>
-              )}
               <Button size="sm" onClick={() => p.onAdd(s.dialog)}>
                 <Icon name="plus" size={13} />{s.add}
               </Button>
@@ -1074,7 +1070,7 @@ export function AccountManager(p: AccountManagerProps) {
           )}
         </div>
         {!v.installed && <div className="cz-am-empty">{NOT_INSTALLED[s.kind]}</div>}
-        {s.kind === 'api' && hasKiro && (
+        {s.kind === 'kiro' && (
           <div className="cz-am-engines">
             <KiroEngineNote version={p.version} />
             <KiroEngineNote version={p.version} id="kirocli" label="Kiro CLI" idle="已登录的 Kiro 账号可直接用作子代理" />
@@ -1082,7 +1078,7 @@ export function AccountManager(p: AccountManagerProps) {
         )}
         {v.installed && v.rows.length === 0 && <div className="cz-am-empty">{s.empty}</div>}
         {v.installed && v.rows.length > 0 && (
-          s.kind === 'api' && data && v.rows.some((r) => r.tag)
+          tagged && data && v.rows.some((r) => r.tag)
             ? (
               <div className="cz-am-list" role="list">
                 {apiTagGroups(v.rows).map((g) => (
@@ -1104,7 +1100,7 @@ export function AccountManager(p: AccountManagerProps) {
             : <div className="cz-am-list" role="list">{renderRows(v.rows)}</div>
         )}
         {v.dup}
-        {s.kind === 'api' && (
+        {tagged && (
           <datalist id="cz-api-tags">
             {[...new Set(['wb', 'kiro', ...list.map((x) => x.apiTag).filter((t): t is string => !!t)])].map((t) => <option key={t} value={t} />)}
           </datalist>

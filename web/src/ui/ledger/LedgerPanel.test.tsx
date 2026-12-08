@@ -311,7 +311,7 @@ describe('LedgerPanel', () => {
       return title;
     };
     expect(await usageTitle('Claude 订阅', 'ClaudeUser')).toBe('查看「ClaudeUser」用量');
-    expect(await usageTitle('API', 'KiroUser')).toBe('查看「KiroUser」用量');
+    expect(await usageTitle('Kiro', 'KiroUser')).toBe('查看「KiroUser」用量');
     expect(await usageTitle('Antigravity', 'AgyUser')).toBe('查看「AgyUser」用量');
     expect(await usageTitle('Codex', 'CodexUser')).toBe('查看「CodexUser」用量');
 
