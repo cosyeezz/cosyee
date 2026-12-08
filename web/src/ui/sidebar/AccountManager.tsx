@@ -6,7 +6,7 @@ import './AccountManager.css';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { KIROCLI_NOT_INSTALLED } from '@cosyee/shared';
-import type { AccountDedupeResult, AccountEntry, AccountLastTest, AccountTestResult, ApiModelMap, AccountFamily, AccountList, AgyAccountEntry, AgyAccountList, AgyTestResult, CodeBuddyAccountEntry, CodeBuddyAccountList, CodexAccountEntry, CodexAccountList, ComponentStatus, DelegateAccountGroup, DshAccountEntry, DshAccountList, PiAccountEntry, PiAccountList, ResetProbeStatus } from '@cosyee/shared';
+import type { AccountDedupeResult, AccountEntry, AccountLastTest, AccountTestResult, AccountUsage, ApiModelMap, AccountFamily, AccountList, AgyAccountEntry, AgyAccountList, AgyTestResult, CodeBuddyAccountEntry, CodeBuddyAccountList, CodexAccountEntry, CodexAccountList, ComponentStatus, DelegateAccountGroup, DshAccountEntry, DshAccountList, PiAccountEntry, PiAccountList, ResetProbeStatus } from '@cosyee/shared';
 import { api } from '../../core/api';
 import { BrandIcon } from '../icons/BrandIcon';
 import { Icon } from '../icons/Icon';
@@ -20,11 +20,11 @@ import {
   AccountQuota, agyWindows, AgyQuotaView, claudeWindows, codebuddyWindows, CodeBuddyQuotaView, CodexQuotaView, codexWindows, creditBriefWindow, dshBalanceLow, DshQuotaView,
   formatMoney, kiroWindow, KiroQuotaView, remainingOf, tightestWindow, type KiroBalanceState, type QuotaState, type QuotaWindow,
 } from './AccountQuota';
-import { AccountRow, type RowAct, type RowBadge, type RowMenuItem, type RowModel, type RowSummary } from './AccountManagerRow';
+import { AccountRow, type RemoveUsageState, type RowAct, type RowBadge, type RowMenuItem, type RowModel, type RowSummary } from './AccountManagerRow';
 import { hasQuotaData } from './quotaBoardData';
 import {
-  agyRemoveBlock, agyTitle, apiHost, apiMapNote, claudeKind, claudeRemoveBlock, claudeUsable,
-  codebuddyRemoveBlock, codebuddyTitle, codexPlan, codexRemoveBlock, codexTitle, dshRemoveBlock, dshTitle, DuplicateNote, entryTitle, piPlan, piRemoveBlock, piTitle, kiroIssue, msg, planChip, type ClaudeKind,
+  agyTitle, apiHost, apiMapNote, claudeKind, claudeUsable,
+  codebuddyTitle, codexPlan, codexTitle, dshTitle, DuplicateNote, entryTitle, piPlan, piTitle, kiroIssue, msg, planChip, type ClaudeKind,
 } from './accountParts';
 import { useDismiss } from './useDismiss';
 import { useFocusTrap } from './useFocusTrap';
@@ -84,12 +84,12 @@ export interface AccountManagerProps {
   onRename: (a: AccountEntry, label: string) => Promise<boolean>;
   /** 只改 API 接入账号的类型标签（Kiro / CodeBuddy 主账号的入口） */
   onSetApiTag?: (a: AccountEntry, tag: string) => Promise<boolean>;
-  onRemove: (a: AccountEntry) => void;
+  onRemove: (a: AccountEntry, force?: boolean) => void;
   onDedupe: () => Promise<AccountDedupeResult>;
   onSwitchAgy: (a: AgyAccountEntry) => void;
   onReloginAgy: (a: AgyAccountEntry) => void;
   onRenameAgy: (a: AgyAccountEntry, label: string) => Promise<boolean>;
-  onRemoveAgy: (a: AgyAccountEntry) => void;
+  onRemoveAgy: (a: AgyAccountEntry, force?: boolean) => void;
   onDedupeAgy: () => Promise<AccountDedupeResult>;
   agyTesting?: Record<string, boolean>;
   agyTestResults?: Record<string, AgyTestResult>;
@@ -109,25 +109,27 @@ export interface AccountManagerProps {
   onSwitchCodex?: (a: CodexAccountEntry) => void;
   onReloginCodex?: (a: CodexAccountEntry) => void;
   onRenameCodex?: (a: CodexAccountEntry, label: string) => Promise<boolean>;
-  onRemoveCodex?: (a: CodexAccountEntry) => void;
+  onRemoveCodex?: (a: CodexAccountEntry, force?: boolean) => void;
   onDedupeCodex?: () => Promise<AccountDedupeResult>;
   onSwitchCodeBuddy?: (a: CodeBuddyAccountEntry) => void;
   onReloginCodeBuddy?: (a: CodeBuddyAccountEntry) => void;
   onRenameCodeBuddy?: (a: CodeBuddyAccountEntry, label: string) => Promise<boolean>;
   /** 用这个 CodeBuddy 账号生成主代理账号 */
   onUseCodeBuddyMain?: (a: CodeBuddyAccountEntry) => Promise<void>;
-  onRemoveCodeBuddy?: (a: CodeBuddyAccountEntry) => void;
+  onRemoveCodeBuddy?: (a: CodeBuddyAccountEntry, force?: boolean) => void;
   onDedupeCodeBuddy?: () => Promise<AccountDedupeResult>;
   onSwitchDsh?: (a: DshAccountEntry) => void;
   onReloginDsh?: (a: DshAccountEntry) => void;
   onRenameDsh?: (a: DshAccountEntry, label: string) => Promise<boolean>;
-  onRemoveDsh?: (a: DshAccountEntry) => void;
+  onRemoveDsh?: (a: DshAccountEntry, force?: boolean) => void;
   onDedupeDsh?: () => Promise<AccountDedupeResult>;
   onSwitchPi?: (a: PiAccountEntry) => void;
   onReloginPi?: (a: PiAccountEntry) => void;
   onRenamePi?: (a: PiAccountEntry, label: string) => Promise<boolean>;
-  onRemovePi?: (a: PiAccountEntry) => void;
+  onRemovePi?: (a: PiAccountEntry, force?: boolean) => void;
   onDedupePi?: () => Promise<AccountDedupeResult>;
+  /** 查询账号占用（默认走 api.accountUsage，测试可覆盖） */
+  loadAccountUsage?: (family: AccountFamily, id: string) => Promise<AccountUsage>;
   /** 正在设置默认委派账号的 key（`${group}:${accountId}`） */
   delegateDefaultBusy?: string | null;
   /** 眼睛按钮：是否在额度面板显示（family：Claude / API / Kiro 账号都是 'claude'） */
@@ -160,6 +162,48 @@ const REMOVE_NOTE: Record<ClaudeKind | 'agy' | 'codex' | 'codebuddy' | 'dsh' | '
   dsh: '会让该账号的登录令牌失效，并删除它保存的凭据和委派会话记录；本机 dsh 自己的登录不受影响',
   pi: '会删除该账号保存的凭据（订阅令牌或 API Key）和它的委派会话记录',
 };
+
+const LOCAL_REMOVE_NOTE = '只从 Cosyee 中移除，不会删除或修改本机登录凭据';
+
+const DELEGATE_GROUP_LABEL: Record<string, string> = {
+  claude: 'Claude 订阅',
+  api: 'API',
+  kiro: 'Kiro',
+  kirocli: 'Kiro CLI',
+  agy: 'Antigravity',
+  codex: 'Codex',
+  codebuddy: 'CodeBuddy',
+  dsh: 'DeepSeek',
+  pi: 'Pi',
+};
+
+/** 把账号占用查询结果转成移除确认里的提示条 */
+export function formatAccountUsageLines(
+  usage: AccountUsage,
+  family: AccountFamily,
+  labelOf: (id: string) => string,
+): string[] {
+  const lines: string[] = [];
+  if (usage.running > 0) {
+    lines.push(family === 'claude'
+      ? `${usage.running} 个会话或委派正在执行，移除会中断它们`
+      : `${usage.running} 个委派正在执行，移除会中断它们`);
+  }
+  if (usage.boundSessions > 0) {
+    lines.push(`${usage.boundSessions} 个会话绑定了它，打开这些会话时会让你重新选账号`);
+  }
+  if (usage.isDefault) {
+    const next = usage.nextDefault ? `改用「${labelOf(usage.nextDefault)}」` : '没有可用账号';
+    lines.push(family === 'claude'
+      ? `它是新会话默认账号，移除后${next}`
+      : `它是当前账号，移除后${next}`);
+  }
+  if (usage.delegateDefault.length > 0) {
+    const groups = usage.delegateDefault.map((g) => DELEGATE_GROUP_LABEL[g] ?? g).join('、');
+    lines.push(`它是 ${groups} 的委派默认`);
+  }
+  return lines;
+}
 
 /** 卡片里改备注名：Enter 保存，Esc 取消（通过 useDismiss 分层，不关外层面板） */
 function RenameField({ initial, onSave, onCancel, ariaLabel = '修改备注名', saveLabel = '保存备注名', placeholder = '输入备注名', maxLength = 40, listId }: {
@@ -345,9 +389,71 @@ export function AccountManager(p: AccountManagerProps) {
   const [sel, setSel] = useState<SectionKind>('claude');
   /** 行默认展开，这里记手动收起的行；正在确认移除的行同一时间只有一行 */
   const [closedRows, setClosedRows] = useState<ReadonlySet<string>>(() => new Set());
-  const [removing, setRemoving] = useState<string | null>(null);
+  const [removing, setRemoving] = useState<{ key: string; family: AccountFamily; id: string; loading: boolean; usage: AccountUsage | null } | null>(null);
+  const removeSeqRef = useRef(0);
 
   const list = data?.list ?? [];
+
+  const labelOfAccount = (family: AccountFamily, id: string): string => {
+    switch (family) {
+      case 'claude': {
+        const hit = list.find((x) => x.id === id);
+        return hit ? entryTitle(hit) : id;
+      }
+      case 'agy': {
+        const hit = agyData?.list.find((x) => x.id === id);
+        return hit ? agyTitle(hit) : id;
+      }
+      case 'codex': {
+        const hit = codexData?.list.find((x) => x.id === id);
+        return hit ? codexTitle(hit) : id;
+      }
+      case 'codebuddy': {
+        const hit = codebuddyData?.list.find((x) => x.id === id);
+        return hit ? codebuddyTitle(hit) : id;
+      }
+      case 'dsh': {
+        const hit = dshData?.list.find((x) => x.id === id);
+        return hit ? dshTitle(hit) : id;
+      }
+      case 'pi': {
+        const hit = piData?.list.find((x) => x.id === id);
+        return hit ? piTitle(hit) : id;
+      }
+    }
+  };
+
+  const startRemove = (key: string, family: AccountFamily, id: string) => {
+    const seq = ++removeSeqRef.current;
+    setRemoving({ key, family, id, loading: true, usage: null });
+    const fetcher = p.loadAccountUsage ?? api.accountUsage;
+    void fetcher(family, id).then(
+      (usage) => {
+        if (removeSeqRef.current !== seq) return;
+        setRemoving((cur) => (cur && cur.key === key ? { ...cur, loading: false, usage } : cur));
+      },
+      () => {
+        if (removeSeqRef.current !== seq) return;
+        setRemoving((cur) => (cur && cur.key === key ? { ...cur, loading: false, usage: null } : cur));
+      },
+    );
+  };
+
+  const cancelRemove = () => {
+    removeSeqRef.current += 1;
+    setRemoving(null);
+  };
+
+  const removeUsageOf = (key: string): RemoveUsageState | undefined => {
+    if (!removing || removing.key !== key) return undefined;
+    if (removing.loading) return { loading: true, lines: [], hasRunning: false };
+    if (!removing.usage) return { loading: false, lines: [], hasRunning: false };
+    return {
+      loading: false,
+      lines: formatAccountUsageLines(removing.usage, removing.family, (id) => labelOfAccount(removing.family, id)),
+      hasRunning: removing.usage.running > 0,
+    };
+  };
 
   const delegateAct = (group: DelegateAccountGroup, accountId: string, label: string): RowAct | null => {
     if (!p.onSetDelegateDefault) return null;
@@ -385,15 +491,12 @@ export function AccountManager(p: AccountManagerProps) {
     onSelect: () => setLedgerTarget(target),
   });
 
-  const removeAct = (block: string | null, key: string): RowAct => ({
+  const removeAct = (key: string, family: AccountFamily, id: string): RowAct => ({
     key: 'remove',
     label: '移除',
     icon: 'trash',
     danger: true,
-    disabled: block !== null,
-    title: block ?? undefined,
-    hint: block ?? undefined,
-    onSelect: () => setRemoving(key),
+    onSelect: () => startRemove(key, family, id),
   });
 
   const renameField = (initial: string, onSave: (v: string) => Promise<boolean>) => (
@@ -572,7 +675,6 @@ export function AccountManager(p: AccountManagerProps) {
     // Kiro / CodeBuddy 主账号的地址与 Key 由 Cosyee 托管，只能改备注与类型；普通 API 在编辑对话框里一起改
     const managed = !!a.kiro || !!a.codebuddy;
     const plan = kind === 'kiro' && planChip(a.plan)?.toLowerCase() === 'kiro' ? null : a.plan;
-    const block = claudeRemoveBlock(a);
     const acts: (RowAct | null | 'sep')[] = [
       usable && !a.disabled && !a.delegateDefault ? delegateAct(kind, a.id, '设为委派默认') : null,
       kind === 'kiro' && usable && a.kiro?.kirocli === true && !a.disabled && !a.kiro?.kirocliDelegateDefault ? delegateAct('kirocli', a.id, '设为 Kiro CLI 默认') : null,
@@ -601,7 +703,7 @@ export function AccountManager(p: AccountManagerProps) {
       usageAct({ backend: 'claude', account: a.id, accountName: title, brand: kind, plan }, title),
       disableAct('claude', a),
       'sep',
-      removeAct(block, key),
+      removeAct(key, 'claude', a.id),
     ];
     return {
       key,
@@ -625,9 +727,8 @@ export function AccountManager(p: AccountManagerProps) {
       menu: acts.filter((x): x is RowMenuItem => x !== null),
       remove: {
         confirmText: `移除账号「${title}」？`,
-        note: a.codebuddy ? '会删除这个主代理账号；CodeBuddy 账号本身不受影响，skill、设置和会话历史是共享的' : REMOVE_NOTE[kind],
-        block,
-        onConfirm: () => p.onRemove(a),
+        note: a.isDefault ? LOCAL_REMOVE_NOTE : a.codebuddy ? '会删除这个主代理账号；CodeBuddy 账号本身不受影响，skill、设置和会话历史是共享的' : REMOVE_NOTE[kind],
+        onConfirm: (force) => p.onRemove(a, force),
       },
       tag,
       editing: editing === tagKey ? (
@@ -656,7 +757,6 @@ export function AccountManager(p: AccountManagerProps) {
       a.running > 0 ? `${a.running} 个委派执行中` : null,
       a.email && a.email !== title ? a.email : null,
     ].filter(Boolean).join(' · ');
-    const block = agyRemoveBlock(a);
     const key = `g:${a.id}`;
     const hasQ = !off && a.quota && (a.quota.groups ?? []).length > 0;
     const ws = !off && a.quota ? agyWindows(a.quota) : [];
@@ -705,7 +805,7 @@ export function AccountManager(p: AccountManagerProps) {
       usageAct({ backend: 'agy', account: a.id, accountName: title, brand: 'agy', plan: a.plan }, title),
       disableAct('agy', a),
       'sep',
-      removeAct(block, key),
+      removeAct(key, 'agy', a.id),
     ];
     return {
       key,
@@ -720,7 +820,7 @@ export function AccountManager(p: AccountManagerProps) {
       ...eyeOf('agy', a.id, a, 'agy'),
       detail: probeMeta || (hasQ && a.quota) ? <>{probeMeta}{hasQ && a.quota ? <AgyQuotaView quota={a.quota} now={now} showUpdated /> : null}</> : null,
       menu: acts.filter((x): x is RowMenuItem => x !== null),
-      remove: { confirmText: `移除账号「${title}」？`, note: REMOVE_NOTE.agy, block, onConfirm: () => p.onRemoveAgy(a) },
+      remove: { confirmText: `移除账号「${title}」？`, note: REMOVE_NOTE.agy, onConfirm: (force) => p.onRemoveAgy(a, force) },
       editing: editing === key ? renameField(a.label, (v) => p.onRenameAgy(a, v)) : undefined,
     };
   };
@@ -742,7 +842,6 @@ export function AccountManager(p: AccountManagerProps) {
     const isTesting = !!p.accountTesting?.[`codex:${a.id}`];
     const localRes = p.accountTestResults?.[`codex:${a.id}`];
     const ws = !off && a.authMode !== 'apiKey' && a.quota ? codexWindows(a.quota) : [];
-    const block = codexRemoveBlock(a);
     const key = `x:${a.id}`;
     const badges: RowBadge[] = [];
     if (!off && a.delegateDefault) badges.push({ text: '委派默认', tone: 'delegate' });
@@ -783,7 +882,7 @@ export function AccountManager(p: AccountManagerProps) {
       usageAct({ backend: 'codex', account: a.id, accountName: title, brand: 'codex', plan }, title),
       disableAct('codex', a),
       'sep',
-      removeAct(block, key),
+      removeAct(key, 'codex', a.id),
     ];
     return {
       key,
@@ -799,7 +898,7 @@ export function AccountManager(p: AccountManagerProps) {
       ...eyeOf('codex', a.id, a, 'codex', a),
       detail: probeMeta || (apiKeyMode && sub) || (ws.length > 0 && a.quota) ? <>{probeMeta}{apiKeyMode && sub && <div className="cz-am-detail__meta"><span>按量计费（API Key）</span></div>}{ws.length > 0 && a.quota ? <CodexQuotaView quota={a.quota} now={now} /> : null}</> : null,
       menu: acts.filter((x): x is RowMenuItem => x !== null),
-      remove: { confirmText: `移除账号「${title}」？`, note: REMOVE_NOTE.codex, block, onConfirm: () => p.onRemoveCodex?.(a) },
+      remove: { confirmText: `移除账号「${title}」？`, note: a.isDefault ? LOCAL_REMOVE_NOTE : REMOVE_NOTE.codex, onConfirm: (force) => p.onRemoveCodex?.(a, force) },
       editing: editing === key ? renameField(a.label, (v) => p.onRenameCodex?.(a, v) ?? Promise.resolve(false)) : undefined,
     };
   };
@@ -816,7 +915,6 @@ export function AccountManager(p: AccountManagerProps) {
       a.source === 'importLocal' ? '复制本机登录' : null,
       a.loggedIn === null ? '正在检测…' : null,
     ].filter(Boolean).join(' · ');
-    const block = codebuddyRemoveBlock(a);
     const key = `b:${a.id}`;
     const asMain = !!p.data?.list.some((c) => c.codebuddy?.accountId === a.id);
     const w = creditBriefWindow(a.credits) ?? tightestWindow(codebuddyWindows(a.quota ?? [], now));
@@ -858,7 +956,7 @@ export function AccountManager(p: AccountManagerProps) {
       usageAct({ backend: 'codebuddy', account: a.id, accountName: title, brand: 'codebuddy', plan: a.plan }, title),
       disableAct('codebuddy', a),
       'sep',
-      removeAct(block, key),
+      removeAct(key, 'codebuddy', a.id),
     ];
     return {
       key,
@@ -873,7 +971,7 @@ export function AccountManager(p: AccountManagerProps) {
       ...eyeOf('codebuddy', a.id, a, 'codebuddy'),
       detail: off ? null : <>{probeMeta}<CodeBuddyQuotaView quota={a.quota} credits={a.credits} now={now} /></>,
       menu: acts.filter((x): x is RowMenuItem => x !== null),
-      remove: { confirmText: `移除账号「${title}」？`, note: REMOVE_NOTE.codebuddy, block, onConfirm: () => p.onRemoveCodeBuddy?.(a) },
+      remove: { confirmText: `移除账号「${title}」？`, note: REMOVE_NOTE.codebuddy, onConfirm: (force) => p.onRemoveCodeBuddy?.(a, force) },
       editing: editing === key ? renameField(a.label, (v) => p.onRenameCodeBuddy?.(a, v) ?? Promise.resolve(false)) : undefined,
     };
   };
@@ -891,7 +989,6 @@ export function AccountManager(p: AccountManagerProps) {
       a.baseUrl ? a.baseUrl.replace(/^https?:\/\//, '') : null,
       a.loggedIn === null ? '正在检测…' : null,
     ].filter(Boolean).join(' · ');
-    const block = dshRemoveBlock(a);
     const key = `d:${a.id}`;
     const wallet = a.quota?.wallets[0];
     const summary: RowSummary = off || a.baseUrl ? { kind: 'none' }
@@ -921,7 +1018,7 @@ export function AccountManager(p: AccountManagerProps) {
       usageAct({ backend: 'dsh', account: a.id, accountName: title, brand: 'dsh', plan: a.plan }, title),
       disableAct('dsh', a),
       'sep',
-      removeAct(block, key),
+      removeAct(key, 'dsh', a.id),
     ];
     return {
       key,
@@ -940,7 +1037,7 @@ export function AccountManager(p: AccountManagerProps) {
       ...eyeOf('dsh', a.id, a, 'dsh', a),
       detail: off ? null : <>{probeMeta}<DshQuotaView a={a} now={now} /></>,
       menu: acts.filter((x): x is RowMenuItem => x !== null),
-      remove: { confirmText: `移除账号「${title}」？`, note: REMOVE_NOTE.dsh, block, onConfirm: () => p.onRemoveDsh?.(a) },
+      remove: { confirmText: `移除账号「${title}」？`, note: REMOVE_NOTE.dsh, onConfirm: (force) => p.onRemoveDsh?.(a, force) },
       editing: editing === key ? renameField(a.label, (v) => p.onRenameDsh?.(a, v) ?? Promise.resolve(false)) : undefined,
     };
   };
@@ -957,7 +1054,6 @@ export function AccountManager(p: AccountManagerProps) {
       a.email && a.email !== title ? a.email : null,
       off && a.authError ? a.authError : null,
     ].filter(Boolean).join(' · ');
-    const block = piRemoveBlock(a);
     const key = `p:${a.id}`;
     const note = a.authType === 'oauth' ? '无额度接口' : '按量计费（无额度接口）';
     const probeMeta = renderProbeBar({
@@ -985,7 +1081,7 @@ export function AccountManager(p: AccountManagerProps) {
       usageAct({ backend: 'pi', account: a.id, accountName: title, brand: 'pi', plan }, title),
       disableAct('pi', a),
       'sep',
-      removeAct(block, key),
+      removeAct(key, 'pi', a.id),
     ];
     return {
       key,
@@ -1001,7 +1097,7 @@ export function AccountManager(p: AccountManagerProps) {
       ...eyeOf('pi', a.id, a, 'pi'),
       detail: off ? null : probeMeta || sub ? <>{probeMeta}{sub && <div className="cz-am-detail__meta"><span>{note}</span></div>}</> : null,
       menu: acts.filter((x): x is RowMenuItem => x !== null),
-      remove: { confirmText: `移除账号「${title}」？`, note: REMOVE_NOTE.pi, block, onConfirm: () => p.onRemovePi?.(a) },
+      remove: { confirmText: `移除账号「${title}」？`, note: REMOVE_NOTE.pi, onConfirm: (force) => p.onRemovePi?.(a, force) },
       editing: editing === key ? renameField(a.label, (v) => p.onRenamePi?.(a, v) ?? Promise.resolve(false)) : undefined,
     };
   };
@@ -1041,8 +1137,9 @@ export function AccountManager(p: AccountManagerProps) {
         if (!next.delete(m.key)) next.add(m.key);
         return next;
       })}
-      removing={removing === m.key}
-      onCancelRemove={() => setRemoving(null)}
+      removing={removing?.key === m.key}
+      removeUsage={removeUsageOf(m.key)}
+      onCancelRemove={cancelRemove}
     />
   ));
 

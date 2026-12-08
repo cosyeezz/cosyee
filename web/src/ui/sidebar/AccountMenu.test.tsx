@@ -380,8 +380,8 @@ describe('管理账号面板', () => {
     expect(curMenu).not.toContain('切换');
     expect(curMenu).not.toContain('改名'); // 默认账号不能改名
     await openRowMenu(cur);
-    expect(menuItem('移除')!.hasAttribute('data-disabled')).toBe(true);
-    expect(menuItem('移除')!.title).toBe('默认账号不能移除');
+    // 默认账号与当前账号都允许移除（点后在确认框里查占用并提示）
+    expect(menuItem('移除')!.hasAttribute('data-disabled')).toBe(false);
     press(document, 'Escape');
     await flush();
 
@@ -862,7 +862,8 @@ describe('Antigravity 多账号', () => {
     const busy = cardOf('Antigravity', '工作')!;
     expect(busy.querySelector('.cz-am-sub')?.textContent).toBe('2 个委派执行中');
     expect(await menuLabelsOf(busy)).toContain('改名');
-    expect(await rm('工作')).toEqual({ disabled: true, title: '有 2 个委派任务正在执行，结束后才能移除' });
+    // 执行中也允许点移除（在确认面板里提示并走停止并移除）
+    expect((await rm('工作')).disabled).toBe(false);
 
     const pending = cardOf('Antigravity', '个人')!;
     expect(pending.querySelector('.cz-am-sub')?.textContent ?? '').toBe('');
@@ -1916,5 +1917,47 @@ describe('管理账号：行「⋯」菜单开着时点别处', () => {
     await flush();
     expect(menuItems()).toHaveLength(0);
     expect(manager()).not.toBeNull();
+  });
+
+  it('点击移除先查占用：有执行中会话/绑定/默认/委派默认时展示占用明细并显示「停止并移除」，确认时带 force:true', async () => {
+    routes = {
+      'GET /api/accounts': () => ({
+        body: list([
+          entry({ id: 'default', name: 'Local', active: true, isDefault: true }),
+          entry({ id: 'w1', name: 'Work', label: '工作', active: false, isDefault: false }),
+        ]),
+      }),
+      'GET /api/usage?account=default': () => ({ body: { at: 1, limits: [] } }),
+      'GET /api/usage?account=w1': () => ({ body: { at: 1, limits: [] } }),
+      'GET /api/account-usage?family=claude&id=default': () => ({
+        body: {
+          running: 2,
+          boundSessions: 3,
+          isDefault: true,
+          nextDefault: 'w1',
+          delegateDefault: ['claude'],
+        },
+      }),
+      'POST /api/accounts/remove': () => ({ body: { ok: true } }),
+    };
+    await openManager();
+    const row = cardOf('Claude 订阅', 'Local')!;
+    await rowAct(row, '移除');
+    await flush();
+
+    const confirm = row.querySelector('.cz-am-confirm')!;
+    expect(confirm).not.toBeNull();
+    expect(confirm.textContent).toContain('只从 Cosyee 中移除，不会删除或修改本机登录凭据');
+    expect(confirm.textContent).toContain('2 个会话或委派正在执行，移除会中断它们');
+    expect(confirm.textContent).toContain('3 个会话绑定了它，打开这些会话时会让你重新选账号');
+    expect(confirm.textContent).toContain('它是新会话默认账号，移除后改用「Work」');
+    expect(confirm.textContent).toContain('它是 Claude 订阅 的委派默认');
+
+    const okBtn = btnIn(confirm, '停止并移除')!;
+    expect(okBtn).toBeDefined();
+    click(okBtn);
+    await flush();
+    const rmCall = calls.find((c) => c.url === '/api/accounts/remove' && c.method === 'POST');
+    expect(rmCall?.body).toEqual({ id: 'default', force: true });
   });
 });

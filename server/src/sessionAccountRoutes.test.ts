@@ -299,6 +299,28 @@ describe('HTTP 路由：单会话切换 / 取消 / 强停 / 已删路由 / quota
         expect(manager.pendingAccountSwitch(sid)).toBeNull();
       });
       expect(accounts.boundAccount(sid)).toBe('acca');
+
+      // GET /api/account-usage：返回 running / boundSessions / isDefault / nextDefault / delegateDefault
+      store.setDelegateDefaultAccount('claude', DEFAULT_ID);
+      const usageRes = await fetch(`${base}/api/account-usage?family=claude&id=${DEFAULT_ID}`);
+      expect(usageRes.status).toBe(200);
+      expect(await usageRes.json()).toEqual({
+        running: 0,
+        boundSessions: 0,
+        isDefault: true,
+        nextDefault: 'acca',
+        delegateDefault: ['claude'],
+      });
+      const accaUsage = await (await fetch(`${base}/api/account-usage?family=claude&id=acca`)).json();
+      expect(accaUsage).toEqual({
+        running: 0,
+        boundSessions: 1,
+        isDefault: false,
+        delegateDefault: [],
+      });
+      // 非法 family / 缺参数 400
+      expect((await fetch(`${base}/api/account-usage?family=bad&id=acca`)).status).toBe(400);
+      expect((await fetch(`${base}/api/account-usage?family=claude`)).status).toBe(400);
     } finally {
       await close();
     }

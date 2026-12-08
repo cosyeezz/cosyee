@@ -7,7 +7,7 @@ import { AccountMenu } from './AccountMenu';
 import { CodexCardBody } from './AccountCard';
 import { CodexQuotaView, codexWindowLabel, codexWindows } from './AccountQuota';
 import { AddTargetSeg } from './AddTargetSeg';
-import { codexPlan, codexRemoveBlock, codexSubtitle, codexTitle, planChip } from './accountParts';
+import { codexPlan, codexSubtitle, codexTitle, planChip } from './accountParts';
 import { managerRowOf, managerSection, rowAct } from './managerTestUtils';
 
 /** 路由表不区分 refresh=1 / cached=1 / turn=1：找不到精确匹配时去掉这几个参数再找 */
@@ -88,10 +88,6 @@ describe('Codex accountParts & AccountQuota', () => {
     expect(planChip('enterprise')).toBe('Enterprise');
     expect(planChip('api_key')).toBe('API Key');
     expect(codexPlan(codexEntry({ plan: null, planType: null, authMode: 'apiKey' }))).toBe('API Key');
-
-    expect(codexRemoveBlock(codexEntry({ isDefault: true }))).toBe('默认账号不能移除');
-    expect(codexRemoveBlock(codexEntry({ isDefault: false, running: 2 }))).toContain('2 个委派任务');
-    expect(codexRemoveBlock(codexEntry({ isDefault: false, running: 0 }))).toBeNull();
   });
 
   it('codexWindowLabel 与 codexWindows 按 windowMins 格式化', () => {

@@ -246,7 +246,7 @@ describe('Accounts', () => {
     expect(projectsDir()).toBe(path.join(base, 'projects'));
     expect(store.state.accounts.active).toBe(id);
 
-    await expect(accounts.remove(id)).rejects.toThrow(/当前账号/);
+    // 当前账号可以直接移除并回落到剩余可用账号；切回默认账号后再移除也正常
     accounts.setDefaultAccount(DEFAULT_ID);
     expect(activeConfigDir()).toBeNull();
     expect(claudeEnv().CLAUDE_CONFIG_DIR).toBe(base); // 默认账号沿用外部环境
@@ -343,7 +343,9 @@ describe('Accounts', () => {
     events.length = 0;
     await accounts.remove(two.id);
     expect(events).toEqual([`reset:${two.id}`, 'refresh']);
-    expect(store.state.accounts.sessions).toEqual({});
+    // 保留会话绑定以供前端提示 accountMissing，同时 resolve 回落当前账号
+    expect(store.state.accounts.sessions).toEqual({ s1: two.id });
+    expect(accounts.sessionAccountState('s1')).toEqual({ id: two.id, missing: true });
     expect(accounts.resolve('s1')).toEqual({ id: DEFAULT_ID, dir: null });
   });
 
@@ -636,9 +638,10 @@ describe('Accounts', () => {
     events.length = 0;
     const r1 = await accounts.dedupe();
     expect(r1).toEqual({ removed: 1, skipped: 3 });
-    // 可删重复项目录被删、绑定它的会话改用当前账号、触发 reset + refresh
+    // 可删重复项目录被删、绑定保留（accountMissing=true）且 resolve 回落当前账号、触发 reset + refresh
     expect(fs.existsSync(dirRm)).toBe(false);
-    expect(store.state.accounts.sessions['s-bound']).toBeUndefined();
+    expect(store.state.accounts.sessions['s-bound']).toBe('rm000001');
+    expect(accounts.sessionAccountState('s-bound')).toEqual({ id: 'rm000001', missing: true });
     expect(accounts.resolve('s-bound').id).toBe('dupdef01');
     expect(events).toEqual(['reset:rm000001', 'refresh']);
     // 保留显示的条目和被跳过的条目毫发无损
@@ -995,5 +998,93 @@ describe('Accounts', () => {
     runningMap[follow] = 2;
     await expect(accounts.saveApiGroupModelMap('g1', null)).rejects.toMatchObject({ status: 409 });
     expect(() => accounts.setApiTag(follow, 'g2')).toThrow(/正在执行/);
+  });
+
+  it('占位默认账号：本机未登录时不插入 default；存在可用账号时 active 与 resolve 自动回落', async () => {
+    const a = makeAccounts();
+    const { accounts } = a;
+    // 本机未登录且无其他账号：列表为空，但内部仍回落 default（由 CLI 自己提示登录）
+    expect(accounts.list().list).toEqual([]);
+    expect(accounts.has(DEFAULT_ID)).toBe(false);
+    expect(accounts.activeId()).toBe(DEFAULT_ID);
+
+    // 添加一个已登录账号后，active / resolve / subagent 自动回落到它
+    const w1 = addAccount(a, 'u-w1', 'Work1');
+    expect(accounts.list().list.map((x) => [x.id, x.active])).toEqual([[w1.id, true]]);
+    expect(accounts.activeId()).toBe(w1.id);
+    expect(accounts.resolve('s-new')).toEqual({ id: w1.id, dir: w1.dir });
+    expect(accounts.subagentClaudeId()).toBe(w1.id);
+  });
+
+  it('移除 default：不碰本机凭据，记入 hiddenLocalAccounts；token 刷新不复现，本机换号后自动重现；移除当前账号自动回落', async () => {
+    loginFiles(base, 'u-local-1', 'Local1');
+    const credPath = path.join(base, '.credentials.json');
+    const metaPath = path.join(base, '.claude.json');
+    const a = makeAccounts();
+    const { accounts, store } = a;
+    const w1 = addAccount(a, 'u-w1', 'Work1');
+    accounts.bind('s-def', DEFAULT_ID);
+
+    expect(accounts.list().list.map((x) => x.id)).toEqual([DEFAULT_ID, w1.id]);
+    await accounts.remove(DEFAULT_ID);
+
+    // 本机凭据完好无损
+    expect(fs.existsSync(credPath)).toBe(true);
+    expect(fs.existsSync(metaPath)).toBe(true);
+    expect(store.getHiddenLocalAccount('claude')).toBe('uuid:u-local-1');
+    // 列表中不再出现 default，且 active 自动回落到 w1
+    expect(accounts.list().list.map((x) => [x.id, x.active])).toEqual([[w1.id, true]]);
+    expect(accounts.activeId()).toBe(w1.id);
+    expect(accounts.has(DEFAULT_ID)).toBe(false);
+    // 绑定到 default 的会话标 accountMissing=true，resolve 回落 w1
+    expect(accounts.sessionAccountState('s-def')).toEqual({ id: DEFAULT_ID, missing: true });
+    expect(accounts.resolve('s-def').id).toBe(w1.id);
+
+    // 同一账号 token 刷新不能导致重新出现
+    writeJson(credPath, { claudeAiOauth: { accessToken: 'tok-refreshed-2', refreshToken: 'ref-2', subscriptionType: 'pro' } });
+    expect(accounts.list().list.map((x) => x.id)).toEqual([w1.id]);
+
+    // 本机登录换成另一个账号后，hidden 自动失效、default 重新出现
+    loginFiles(base, 'u-local-2', 'Local2');
+    expect(accounts.list().list.map((x) => x.id)).toEqual([DEFAULT_ID, w1.id]);
+    expect(accounts.has(DEFAULT_ID)).toBe(true);
+  });
+
+  it('移除运行中账号：不带 force 409；带 force:true 先停会话与委派再移除，并切换 active', async () => {
+    loginFiles(base, 'u-default', 'Main');
+    const running: Record<string, number> = {};
+    const stoppedDelegate: string[] = [];
+    const stoppedMain: string[] = [];
+    const store = new StateStore(path.join(tmp, 'state-force.json'));
+    const accounts = new Accounts({
+      store,
+      running: (id) => (id ? running[id] ?? 0 : 0),
+      stop: async (pred) => {
+        for (const id of Object.keys(running)) {
+          if (!pred || pred(id)) {
+            stoppedMain.push(id);
+            running[id] = 0;
+          }
+        }
+      },
+      stopDelegate: (id) => {
+        stoppedDelegate.push(id);
+      },
+      onChanged: () => {},
+    });
+    const dirW1 = path.join(root, 'w1force01');
+    fs.mkdirSync(dirW1, { recursive: true });
+    loginFiles(dirW1, 'u-w1', 'Work1');
+    store.state.accounts.list.push({ id: 'w1force01', label: 'Work1', dir: dirW1, createdAt: 100 });
+    accounts.setDefaultAccount('w1force01');
+    running['w1force01'] = 2;
+
+    await expect(accounts.remove('w1force01')).rejects.toMatchObject({ status: 409 });
+    await accounts.remove('w1force01', { force: true });
+
+    expect(stoppedDelegate).toEqual(['w1force01']);
+    expect(stoppedMain).toEqual(['w1force01']);
+    expect(accounts.list().list.map((x) => x.id)).toEqual([DEFAULT_ID]);
+    expect(accounts.activeId()).toBe(DEFAULT_ID);
   });
 });

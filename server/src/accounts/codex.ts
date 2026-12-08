@@ -752,7 +752,7 @@ export class CodexAccounts implements CodexAccountSource {
       if (this.login && this.login.target === DEFAULT_ID && this.busy()) throw new HttpError(409, '该账号正在登录');
       const running = this.deps.running?.(DEFAULT_ID) ?? 0;
       if (running > 0 && !force) throw new HttpError(409, `该账号有 ${running} 个委派任务正在执行，请等它们结束后再移除`);
-      if (this.deps.stopAccount && !this.deps.stopAccount(DEFAULT_ID, force)) {
+      if (this.deps.stopAccount && !(force ? this.deps.stopAccount(DEFAULT_ID, true) : this.deps.stopAccount(DEFAULT_ID))) {
         throw new HttpError(409, '该账号还有委派任务正在执行，请等它们结束后再移除');
       }
       // 本机默认账号只从 Cosyee 隐藏，绝不删除本机凭据
@@ -773,7 +773,7 @@ export class CodexAccounts implements CodexAccountSource {
     if (this.login && this.login.target === id && this.busy()) throw new HttpError(409, '该账号正在登录');
     const running = this.deps.running?.(id) ?? 0;
     if (running > 0 && !force) throw new HttpError(409, `该账号有 ${running} 个委派任务正在执行，请等它们结束后再移除`);
-    if (this.deps.stopAccount && !this.deps.stopAccount(id, force)) {
+    if (this.deps.stopAccount && !(force ? this.deps.stopAccount(id, true) : this.deps.stopAccount(id))) {
       throw new HttpError(409, '该账号还有委派任务正在执行，请等它们结束后再移除');
     }
     await safeRemoveAccountDir(a.dir, this.accountsRootFn());
@@ -804,6 +804,10 @@ export class CodexAccounts implements CodexAccountSource {
       let removed = 0;
       let skipped = 0;
       for (const id of hiddenIds) {
+        if (id === DEFAULT_ID) {
+          skipped++;
+          continue;
+        }
         try {
           await this.removeOne(id);
           removed++;

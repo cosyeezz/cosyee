@@ -8,7 +8,7 @@ import { AccountMenu } from './AccountMenu';
 import { PiCardBody } from './AccountCard';
 import { AddTargetSeg } from './AddTargetSeg';
 import { PiAccountDialog } from './PiAccountDialog';
-import { piPlan, piRemoveBlock, piSubtitle, piTitle } from './accountParts';
+import { piPlan, piSubtitle, piTitle } from './accountParts';
 
 /** 路由表不区分 refresh=1 / cached=1 / turn=1：找不到精确匹配时去掉这几个参数再找 */
 const routeKey = (key: string) => {
@@ -115,8 +115,6 @@ describe('Pi accountParts / 卡片 / 添加入口', () => {
     const off = piEntry({ label: '工作', loggedIn: false, running: 2 });
     expect(piTitle(off)).toBe('工作');
     expect(piSubtitle(off)).toBe('2 个执行中 · Anthropic · me@example.com · 需要登录');
-    expect(piRemoveBlock(off)).toContain('2 个委派任务');
-    expect(piRemoveBlock(a)).toBeNull();
     expect(piTitle(piEntry({ email: null }))).toBe('Anthropic');
   });
 

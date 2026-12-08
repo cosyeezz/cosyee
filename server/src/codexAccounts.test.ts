@@ -465,7 +465,8 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     expect(acc.active()).toEqual({ id: 'default', dir: defaultHome });
     expect(acc.accountFor('default')).toEqual({ id: 'default', dir: defaultHome });
     expect(acc.loggedIn('default')).toBe(false);
-    expect(acc.list().list[0]).toMatchObject({ id: 'default', loggedIn: false });
+    // 无 auth 文件时不插入占位默认行
+    expect(acc.list().list).toEqual([]);
 
     fs.mkdirSync(defaultHome, { recursive: true });
     advance(Date.now() - 1_700_000_000_000 + 2 * 60 * 60_000);
@@ -486,10 +487,16 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     expect(acc.loggedIn('default')).toBe(true);
   });
 
-  it('remove 运行中拒绝 409；默认账号不能移除；dedupe 清理隐藏重复项', async () => {
+  it('remove：运行中不带 force 409，带 force 先停再移；默认账号可移除（隐藏不碰 auth.json）且换号重现；dedupe 清理隐藏重复项', async () => {
     let busy = 1;
+    const stopped: Array<[string, boolean | undefined]> = [];
     const { acc, store, baseHome, root } = setup({
       running: (id) => (id === 'aaaa1111' ? busy : 0),
+      stopAccount: (id, force) => {
+        stopped.push([id, force]);
+        if (force && id === 'aaaa1111') busy = 0;
+        return force || id !== 'aaaa1111' || busy === 0;
+      },
     });
     writeChatgptAuth(baseHome, 'dup@example.com', 'ws-dup', 'plus');
     const dir1 = path.join(root, 'aaaa1111');
@@ -501,16 +508,30 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
       { id: 'bbbb2222', label: '独立', dir: dir2, createdAt: 2 },
     );
 
-    await expect(acc.remove('default')).rejects.toMatchObject({ status: 400 });
     await expect(acc.remove('aaaa1111')).rejects.toMatchObject({ status: 409 });
 
     // aaaa1111 与 default 身份相同被去重隐藏，但正在执行中被 dedupe 跳过
     expect(acc.list().duplicates).toBe(1);
     expect(await acc.dedupe()).toEqual({ removed: 0, skipped: 1 });
-    busy = 0;
-    expect(await acc.dedupe()).toEqual({ removed: 1, skipped: 0 });
+    // force: true 先停掉执行中任务再移除
+    await acc.remove('aaaa1111', { force: true });
+    expect(stopped).toContainEqual(['aaaa1111', true]);
     expect(fs.existsSync(dir1)).toBe(false);
     expect(acc.list().duplicates).toBeUndefined();
+
+    // 移除 default：不删除本机 auth.json，记入 hiddenLocalAccounts，active 回落到 bbbb2222
+    const authPath = path.join(baseHome, 'auth.json');
+    await acc.remove('default');
+    expect(fs.existsSync(authPath)).toBe(true);
+    expect(store.getHiddenLocalAccount('codex')).toBeTruthy();
+    expect(acc.list().list.map((x) => [x.id, x.active])).toEqual([['bbbb2222', true]]);
+    expect(acc.activeId()).toBe('bbbb2222');
+
+    // 同账号刷新 token 不复现；换成另一个本机账号后自动重现
+    writeChatgptAuth(baseHome, 'dup@example.com', 'ws-dup', 'plus');
+    expect(acc.list().list.map((x) => x.id)).toEqual(['bbbb2222']);
+    writeChatgptAuth(baseHome, 'newlocal@example.com', 'ws-new', 'plus');
+    expect(acc.list().list.map((x) => x.id)).toEqual(['default', 'bbbb2222']);
   });
 });
 

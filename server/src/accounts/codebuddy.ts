@@ -756,7 +756,7 @@ export class CodeBuddyAccounts {
     if (this.login && this.login.target === id && this.busy()) throw new HttpError(409, '该账号正在登录');
     const running = this.deps.running?.(id) ?? 0;
     if (running > 0 && !force) throw new HttpError(409, `该账号有 ${running} 个委派任务正在执行，请等它们结束后再移除`);
-    if (this.deps.stopAccount && !this.deps.stopAccount(id, force)) {
+    if (this.deps.stopAccount && !(force ? this.deps.stopAccount(id, true) : this.deps.stopAccount(id))) {
       throw new HttpError(409, '该账号还有委派任务正在执行，请等它们结束后再移除');
     }
     await this.probing.get(id)?.catch(() => {});

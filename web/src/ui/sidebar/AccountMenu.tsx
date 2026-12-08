@@ -35,7 +35,7 @@ import { boardUpdatedAt, buildBoard } from './quotaBoardData';
 import { useDismiss } from './useDismiss';
 
 export {
-  agyRemoveBlock, agySubtitle, agyTitle, apiHost, apiMapNote, claudeRemoveBlock, codexPlan, codexRemoveBlock, codexSubtitle, codexTitle, entrySubtitle, entryTitle, piPlan, piRemoveBlock, piSubtitle, piTitle, planChip,
+  agySubtitle, agyTitle, apiHost, apiMapNote, codexPlan, codexSubtitle, codexTitle, entrySubtitle, entryTitle, piPlan, piSubtitle, piTitle, planChip,
 } from './accountParts';
 
 export interface AccountMenuProps {
@@ -817,29 +817,29 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
     }
   };
 
-  const remove = (a: AccountEntry) => {
+  const remove = (a: AccountEntry, force?: boolean) => {
     setError(null);
-    api.removeAccount(a.id).then(() => loadClaude(), (e) => setError(msg(e)));
+    api.removeAccount(a.id, force).then(() => loadClaude(), (e) => setError(msg(e)));
   };
 
-  const removeAgy = (a: AgyAccountEntry) => {
+  const removeAgy = (a: AgyAccountEntry, force?: boolean) => {
     setError(null);
-    api.removeAgyAccount(a.id).then(() => loadAgy(), (e) => setError(msg(e)));
+    api.removeAgyAccount(a.id, force).then(() => loadAgy(), (e) => setError(msg(e)));
   };
 
-  const removeCodex = (a: CodexAccountEntry) => {
+  const removeCodex = (a: CodexAccountEntry, force?: boolean) => {
     setError(null);
-    api.removeCodexAccount(a.id).then(() => loadCodex(), (e) => setError(msg(e)));
+    api.removeCodexAccount(a.id, force).then(() => loadCodex(), (e) => setError(msg(e)));
   };
 
-  const removeCodeBuddy = (a: CodeBuddyAccountEntry) => {
+  const removeCodeBuddy = (a: CodeBuddyAccountEntry, force?: boolean) => {
     setError(null);
-    api.removeCodeBuddyAccount(a.id).then(() => loadCodeBuddy(), (e) => setError(msg(e)));
+    api.removeCodeBuddyAccount(a.id, force).then(() => loadCodeBuddy(), (e) => setError(msg(e)));
   };
 
-  const removeDsh = (a: DshAccountEntry) => {
+  const removeDsh = (a: DshAccountEntry, force?: boolean) => {
     setError(null);
-    api.removeDshAccount(a.id).then(() => loadDsh(), (e) => setError(msg(e)));
+    api.removeDshAccount(a.id, force).then(() => loadDsh(), (e) => setError(msg(e)));
   };
 
   const reloginPi = (a: PiAccountEntry) =>
@@ -857,9 +857,9 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
     }
   };
 
-  const removePi = (a: PiAccountEntry) => {
+  const removePi = (a: PiAccountEntry, force?: boolean) => {
     setError(null);
-    api.removePiAccount(a.id).then(() => loadPi(), (e) => setError(msg(e)));
+    api.removePiAccount(a.id, force).then(() => loadPi(), (e) => setError(msg(e)));
   };
 
   const setDelegateDefault = async (group: DelegateAccountGroup, accountId: string | null) => {

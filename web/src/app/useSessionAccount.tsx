@@ -52,7 +52,7 @@ export function useSessionAccount({ accounts, current, view, running, pricing, m
   const list = accounts?.list;
   const activeId = list?.find((a) => a.active)?.id ?? null;
   const labels = useMemo(() => new Map((list ?? []).map((a) => [a.id, entryTitle(a)])), [list]);
-  const labelOf = useCallback((id: string) => labels.get(id) ?? (id === 'default' ? '默认账号' : '已移除的账号'), [labels]);
+  const labelOf = useCallback((id: string) => labels.get(id) ?? (!list && id === 'default' ? '默认账号' : '已移除的账号'), [labels, list]);
 
   // 各账号额度：菜单 / 确认框打开时读，30 秒内复用
   const [quota, setQuota] = useState<Record<string, UsageInfo | null> | null>(null);
@@ -87,6 +87,23 @@ export function useSessionAccount({ accounts, current, view, running, pricing, m
     loadQuota(true);
     setDialog({ session: s, initial });
   }, [loadQuota]);
+
+  // 打开绑定了已移除账号的会话时自动弹一次切换框（每次打开该会话最多一次）
+  const promptedSessionRef = useRef<string | null>(null);
+  const currentId = current?.id ?? null;
+  const currentAccountMissing = !!current?.accountMissing;
+  useEffect(() => {
+    if (!currentId || !currentAccountMissing) {
+      if (promptedSessionRef.current !== null && (promptedSessionRef.current !== currentId || !currentAccountMissing)) {
+        promptedSessionRef.current = null;
+      }
+      return;
+    }
+    if (!list || !current) return;
+    if (promptedSessionRef.current === currentId) return;
+    promptedSessionRef.current = currentId;
+    openDialog(current, null);
+  }, [currentId, currentAccountMissing, current, list, openDialog]);
 
   // 交给新会话：交接设置记忆按原账号取，打开交接框或额度等待时读
   const [prefs, setPrefs] = useState<HandoffPrefs | null>(null);
@@ -145,7 +162,7 @@ export function useSessionAccount({ accounts, current, view, running, pricing, m
   const pendingTo = sw?.state === 'waiting' ? sw.to ?? null : sw ? null : summarySwitching?.to ?? null;
 
   const headerMark = useMemo<HeaderAccountMark | null>(() => {
-    if (!current || !multi) return null;
+    if (!current || (!multi && !current.accountMissing)) return null;
     const acct = current.account ?? activeId;
     return {
       label: acct ? labelOf(acct) : '',
@@ -182,7 +199,7 @@ export function useSessionAccount({ accounts, current, view, running, pricing, m
   }
 
   const stop: StopInfo | null = live?.stop ?? null;
-  const curAccount = current ? current.account ?? activeId ?? 'default' : null;
+  const curAccount = current ? current.account ?? activeId ?? null : null;
   const onHandoff = useMemo(() => (current && list ? () => openHandoff(current) : undefined), [current, list, openHandoff]);
 
   // 有停止记录时：读交接设置与原账号的模型列表，算出「整理到新会话执行」实际用的两组与说明小字
@@ -273,38 +290,40 @@ export function useSessionAccount({ accounts, current, view, running, pricing, m
   if (handoff && handoff.pref) {
     const s = findSession(handoff.session.id) ?? handoff.session;
     const isCurrent = s.id === curId;
-    const from = s.account ?? activeId ?? 'default';
-    const sRunning = isCurrent ? running : s.dot === 'running' || s.dot === 'waiting';
-    const close = () => setHandoff(null);
-    const settings = handoff.mode === 'settings';
-    handoffNode = (
-      <HandoffDialog
-        key={`${s.id}:${handoff.mode}`}
-        mode={handoff.mode}
-        from={{ id: from, label: labelOf(from) }}
-        accounts={[...selectable]
-          .sort((a, b) => Number(b.id === from) - Number(a.id === from))
-          .map((a) => {
-            const o = options.find((x) => x.id === a.id)!;
-            return { id: a.id, label: o.label, quota: quota ? quota[a.id] ?? null : undefined, disabled: o.disabled, note: o.note };
-          })}
-        pref={handoff.pref[from] ?? null}
-        session={isCurrent ? config ?? null : null}
-        models={models}
-        memory={accountConfigs}
-        defaults={defaults ?? FALLBACK_DEFAULTS}
-        onNeedModels={loadModels}
-        running={sRunning}
-        onRefreshQuota={refreshQuota}
-        onConfirm={async (r) => {
-          if (settings) await api.saveHandoffPref(from, r);
-          else await api.handoffSession(s.id, r);
-          void loadPrefs();
-        }}
-        onClose={close}
-      />
-    );
+    const from = s.account ?? activeId ?? selectable[0]?.id ?? null;
+    if (from) {
+      const sRunning = isCurrent ? running : s.dot === 'running' || s.dot === 'waiting';
+      const close = () => setHandoff(null);
+      const settings = handoff.mode === 'settings';
+      handoffNode = (
+        <HandoffDialog
+          key={`${s.id}:${handoff.mode}`}
+          mode={handoff.mode}
+          from={{ id: from, label: labelOf(from) }}
+          accounts={[...selectable]
+            .sort((a, b) => Number(b.id === from) - Number(a.id === from))
+            .map((a) => {
+              const o = options.find((x) => x.id === a.id)!;
+              return { id: a.id, label: o.label, quota: quota ? quota[a.id] ?? null : undefined, disabled: o.disabled, note: o.note };
+            })}
+          pref={handoff.pref[from] ?? null}
+          session={isCurrent ? config ?? null : null}
+          models={models}
+          memory={accountConfigs}
+          defaults={defaults ?? FALLBACK_DEFAULTS}
+          onNeedModels={loadModels}
+          running={sRunning}
+          onRefreshQuota={refreshQuota}
+          onConfirm={async (r) => {
+            if (settings) await api.saveHandoffPref(from, r);
+            else await api.handoffSession(s.id, r);
+            void loadPrefs();
+          }}
+          onClose={close}
+        />
+      );
+    }
   }
 
-  return { rowAccount, planAccounts, draftAccounts, headerMark, notice, stopHandoff, onHandoff, trail: trailNode, dialog: dialogNode, handoffDialog: handoffNode };
+  return { rowAccount, planAccounts, draftAccounts, headerMark, notice, stopHandoff, onHandoff, openDialog, trail: trailNode, dialog: dialogNode, handoffDialog: handoffNode };
 }

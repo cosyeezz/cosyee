@@ -2083,6 +2083,13 @@ export function MainApp() {
     defaults: boot?.defaults ?? null,
     config: activeSessionId ? config : null,
   });
+  const beforeSend = useCallback(() => {
+    if (activeSessionId && current?.accountMissing) {
+      acctUi.openDialog(current, null);
+      return false;
+    }
+    return true;
+  }, [activeSessionId, current, acctUi.openDialog]);
   const toolDraft = useToolDraft(
     {
       subagents,
@@ -2745,6 +2752,7 @@ export function MainApp() {
           onEditQuoteReply={onEditQuoteReply}
           onClearQuotes={onClearQuotes}
           onRestoreQuotes={onRestoreQuotes}
+          beforeSend={beforeSend}
           onSend={onSend}
           planReview={!!reviewPlanId || !!enterPlanId}
           placeholder={reviewPlanId ? '继续完善：说说计划哪里要改（Enter 发送）' : enterPlanId ? '继续讨论：直接说还要聊什么（Enter 发送）' : undefined}

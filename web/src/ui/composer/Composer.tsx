@@ -78,6 +78,8 @@ export interface ComposerProps {
    * 若本次发送包含带定位来源的引用，第 4 参数为 replyTo。
    */
   onSend: (text: string, attachments: Attachment[], mode?: QueueMode, replyTo?: ReplySource[]) => void;
+  /** 发送前拦截（在清空输入框之前调用）：返回 false 时中止发送并保留输入内容 */
+  beforeSend?: () => boolean;
   onInterrupt: () => void;
   running: boolean;
   /** 通话模式：点电话按钮开始 / 挂断；不传则不显示按钮 */
@@ -389,6 +391,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
 
   // 空闲时直接发送；执行中按 mode 发给 CLI（next=插话 / later=排队），排队由后端与 CLI 维护，前端只显示快照
   const send = useCallback((mode: QueueMode = 'next') => {
+    if (latest.current.beforeSend && !latest.current.beforeSend()) return;
     const m = take();
     if (!m) return;
     if (m.replyTo.length > 0) onSend(m.text, m.attachments, latest.current.running ? mode : undefined, m.replyTo);

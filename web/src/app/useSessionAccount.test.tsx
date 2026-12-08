@@ -1,0 +1,151 @@
+// @vitest-environment jsdom
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import type { AccountList, PriceTable, SessionSummary } from '@cosyee/shared';
+import { useSessionAccount, type UseSessionAccountArgs } from './useSessionAccount';
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+let root: Root | null = null;
+let host: HTMLElement | null = null;
+let latestApi: ReturnType<typeof useSessionAccount> | null = null;
+
+const emptyPricing: PriceTable = { source: 'builtin', fetchedAt: 0, models: [] };
+
+const sampleAccounts = (ids: { id: string; name: string; active?: boolean }[]): AccountList => ({
+  login: null,
+  list: ids.map((x, i) => ({
+    id: x.id,
+    label: '',
+    name: x.name,
+    plan: 'Pro',
+    loggedIn: true,
+    active: x.active ?? i === 0,
+    isDefault: x.id === 'default',
+  })),
+});
+
+const sampleSession = (over: Partial<SessionSummary>): SessionSummary => ({
+  id: 's1',
+  cwd: 'F:\\demo',
+  title: '测试会话',
+  lastActiveAt: 1,
+  dot: null,
+  pinned: null,
+  ...over,
+});
+
+function Harness(props: UseSessionAccountArgs) {
+  const res = useSessionAccount(props);
+  latestApi = res;
+  return (
+    <div>
+      {res.headerMark && <span data-testid="header-mark">{res.headerMark.label}</span>}
+      {res.dialog}
+    </div>
+  );
+}
+
+function render(props: UseSessionAccountArgs) {
+  if (!host) {
+    host = document.createElement('div');
+    document.body.appendChild(host);
+    root = createRoot(host);
+  }
+  act(() => root!.render(<Harness {...props} />));
+}
+
+const flush = async () => {
+  for (let i = 0; i < 6; i++) await act(async () => { await Promise.resolve(); });
+};
+
+beforeEach(() => {
+  latestApi = null;
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+    if (String(url).includes('by-account')) {
+      return new Response(JSON.stringify({ segments: [] }), { status: 200 });
+    }
+    return new Response(JSON.stringify({}), { status: 200 });
+  }));
+});
+
+afterEach(() => {
+  act(() => root?.unmount());
+  host?.remove();
+  root = host = null;
+  document.body.innerHTML = '';
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+describe('useSessionAccount: accountMissing 自动弹框与拦截重开', () => {
+  it('打开 accountMissing 会话自动弹出一次切换框；关闭后不重复弹；切走再切回可再弹；单账号也显示 headerMark', async () => {
+    const accounts = sampleAccounts([{ id: 'w1', name: 'Work1', active: true }]);
+    const missing = sampleSession({ id: 's-miss', account: 'removed01', accountMissing: true });
+    const normal = sampleSession({ id: 's-ok', account: 'w1' });
+    const baseArgs: Omit<UseSessionAccountArgs, 'current'> = {
+      accounts,
+      view: null,
+      running: false,
+      pricing: emptyPricing,
+      findSession: (id) => (id === missing.id ? missing : id === normal.id ? normal : undefined),
+    };
+
+    render({ ...baseArgs, current: missing });
+    await flush();
+
+    // 自动弹出切换框，原账号显示「已移除的账号」
+    const dlg = document.querySelector('[role="dialog"]');
+    expect(dlg).not.toBeNull();
+    expect(dlg!.textContent).toContain('已移除的账号');
+    // 单账号但 accountMissing 时标题栏标记仍显示
+    expect(host!.querySelector('[data-testid="header-mark"]')?.textContent).toBe('已移除的账号');
+
+    // 用户关闭不选
+    const cancelBtn = [...dlg!.querySelectorAll('button')].find((b) => b.textContent?.trim() === '取消')!;
+    act(() => { cancelBtn.click(); });
+    await flush();
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+
+    // 同会话再次渲染不会重复自动弹出
+    render({ ...baseArgs, current: { ...missing } });
+    await flush();
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+
+    // 发送拦截调用 openDialog 可重新弹出
+    act(() => { latestApi!.openDialog(missing, null); });
+    await flush();
+    expect(document.querySelector('[role="dialog"]')).not.toBeNull();
+
+    // 关闭后切到普通会话，再切回 accountMissing 会话，会重新自动弹一次
+    const cancelBtn2 = [...document.querySelector('[role="dialog"]')!.querySelectorAll('button')].find((b) => b.textContent?.trim() === '取消')!;
+    act(() => { cancelBtn2.click(); });
+    await flush();
+    render({ ...baseArgs, current: normal });
+    await flush();
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+
+    render({ ...baseArgs, current: missing });
+    await flush();
+    expect(document.querySelector('[role="dialog"]')).not.toBeNull();
+  });
+
+  it('隐藏后的 default 被绑定时也显示「已移除的账号」而非「默认账号」', async () => {
+    const accounts = sampleAccounts([{ id: 'w1', name: 'Work1', active: true }]);
+    const missingDef = sampleSession({ id: 's-def', account: 'default', accountMissing: true });
+    render({
+      accounts,
+      current: missingDef,
+      view: null,
+      running: false,
+      pricing: emptyPricing,
+      findSession: () => missingDef,
+    });
+    await flush();
+    const dlg = document.querySelector('[role="dialog"]');
+    expect(dlg).not.toBeNull();
+    expect(dlg!.textContent).toContain('已移除的账号');
+    expect(host!.querySelector('[data-testid="header-mark"]')?.textContent).toBe('已移除的账号');
+  });
+});

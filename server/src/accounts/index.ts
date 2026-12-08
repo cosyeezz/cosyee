@@ -451,12 +451,17 @@ export class Accounts {
     return this.s.list.find((a) => a.id === id);
   }
 
+  /** 本机默认账号是否被用户显式隐藏（当前本机身份与 hiddenLocalAccounts 一致） */
+  private isDefaultHidden(info: LocalInfo = localInfo(null)): boolean {
+    const hidden = this.deps.store.getHiddenLocalAccount('claude');
+    if (!hidden) return false;
+    return claudeLocalIdentity(info) === hidden;
+  }
+
   /** 本机默认账号是否应在列表与解析中可见：必须本机已登录且未被用户移除（换了另一个本机登录身份时自动失效） */
   isDefaultVisible(info: LocalInfo = localInfo(null)): boolean {
     if (!info.loggedIn) return false;
-    const hidden = this.deps.store.getHiddenLocalAccount('claude');
-    if (!hidden) return true;
-    return claudeLocalIdentity(info) !== hidden;
+    return !this.isDefaultHidden(info);
   }
 
   private isStoredLoggedIn(a: StoredAccount): boolean {
@@ -721,7 +726,9 @@ export class Accounts {
    * 账号不存在返回 null；同步失败时记录 claudeError 并抛错。
    */
   prepareSubagent(accountId: string): { id: string; dir: string; mainDir: string | null } | null {
-    const mainDir = this.dirFor(accountId);
+    const mainDir = accountId === DEFAULT_ID
+      ? (this.isDefaultHidden() ? undefined : null)
+      : this.dirFor(accountId);
     if (mainDir === undefined) return null;
     try {
       if (mainDir !== null && !fs.existsSync(mainDir)) {
@@ -1509,6 +1516,10 @@ export class Accounts {
       const removedIds: string[] = [];
       let skipped = 0;
       for (const id of hiddenIds) {
+        if (id === DEFAULT_ID) {
+          skipped++;
+          continue;
+        }
         try {
           await this.removeOne(id);
           removedIds.push(id);
