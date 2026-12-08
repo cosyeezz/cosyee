@@ -38,6 +38,7 @@ import {
   adbVersion,
   assertSerial,
   installApk,
+  isBooted,
   openPage,
   runningAvds,
   screenshot,
@@ -95,11 +96,13 @@ export interface AndroidServiceOpts {
   peers?: PeerSource;
   /** 备份目录，默认 ~/AvdBackups（沿用 avd-tool） */
   backupDir?: string;
+  now?: () => number;
 }
 
 const DEFAULT_PROXY = 'http://127.0.0.1:7890';
 const BOOT_WAIT_MS = 4 * 60_000;
 const SHARE_PORT_HOLD_MS = 60_000;
+const SHARE_GRANT_MS = 2 * 60_000;
 
 export function defaultProxyUrl(env: NodeJS.ProcessEnv): string {
   const raw = env.HTTPS_PROXY || env.https_proxy || env.HTTP_PROXY || env.http_proxy || '';
@@ -141,12 +144,15 @@ export class AndroidService {
   private readonly runner: Runner;
   private readonly spawnFn: typeof spawn;
   private readonly fetchFn: typeof fetch;
+  private readonly nowFn: () => number;
   private readonly settingsFile: string;
   private readonly busy = new Map<string, string>();
   private readonly errors = new Map<string, string>();
   private readonly mirrorsById = new Map<string, MirrorEntry>();
   /** 分给对端的转发端口，一分钟内不重复分配（scrcpy 还没来得及占上） */
   private readonly heldPorts = new Map<number, number>();
+  /** 临时投屏授权截止时间（仅内存，不写盘） */
+  private grantUntil = 0;
   private accelCache: { emulator: string; text: string | null } | null = null;
   /** 组件「安卓模拟器」的安装 / 更新（SDK 套件、scrcpy、Android Studio） */
   readonly installer: AndroidInstaller;
@@ -157,6 +163,7 @@ export class AndroidService {
     this.runner = o.runner ?? runProcess;
     this.spawnFn = o.spawn ?? spawn;
     this.fetchFn = o.fetch ?? fetch;
+    this.nowFn = o.now ?? Date.now;
     this.settingsFile = path.join(o.home, 'android.json');
     this.installer = new AndroidInstaller({
       home: o.home,
@@ -261,10 +268,29 @@ export class AndroidService {
     return this.readSettings().share;
   }
 
+  /** 临时授权 2 分钟投屏（仅内存，不写盘） */
+  grantShare(): void {
+    this.grantUntil = this.nowFn() + SHARE_GRANT_MS;
+  }
+
+  /** 是否允许对端投屏：持久共享开关打开，或临时授权未过期 */
+  shareAllowed(): boolean {
+    return this.shareEnabled() || this.nowFn() < this.grantUntil;
+  }
+
+  /** tunnel 接入成功时续期临时授权 2 分钟 */
+  renewShareGrant(): void {
+    if (this.nowFn() < this.grantUntil) this.grantUntil = this.nowFn() + SHARE_GRANT_MS;
+  }
+
   setShare(enabled: boolean): void {
     const s = this.readSettings();
     s.share = enabled;
     this.writeSettings(s);
+  }
+
+  machineName(): string {
+    return this.o.peers?.selfName() ?? (os.hostname().split('.')[0]?.toLowerCase() || 'local');
   }
 
   // ---------- 状态 ----------
@@ -312,6 +338,15 @@ export class AndroidService {
     if (this.env.platform === 'win32') await this.refreshAccel().catch(() => null);
     const sdk = this.sdkInfo();
     const running = await this.running();
+    const bootedSerials = new Set<string>();
+    if (sdk.adb && running.size > 0) {
+      const ctx: AdbCtx = { adb: sdk.adb, runner: this.runner };
+      await Promise.all(
+        [...running.values()].map(async (serial) => {
+          if (await isBooted(ctx, serial)) bootedSerials.add(serial);
+        }),
+      );
+    }
     const settings = this.readSettings();
     // 已经不在运行的，清掉「由 Cosyee 启动」记录
     let dirty = false;
@@ -341,6 +376,7 @@ export class AndroidService {
         width: num('hw.lcd.width'),
         height: num('hw.lcd.height'),
         running: serial !== null,
+        booted: serial !== null && bootedSerials.has(serial),
         serial,
         phoneNumber: a?.phone ?? null,
         carrier: a?.carrier ?? null,
@@ -351,6 +387,7 @@ export class AndroidService {
       };
     });
     return {
+      machine: this.machineName(),
       sdk,
       avds,
       backups: listBackups(this.backupDir()),
@@ -412,7 +449,7 @@ export class AndroidService {
   }
 
   /** 启动（后台等到开机完成）；返回的 Promise 在后台任务结束时完成，路由不用等 */
-  async start(name: string, o: { cold?: boolean; wipe?: boolean } = {}): Promise<{ done: Promise<void> }> {
+  async start(name: string, o: { cold?: boolean; wipe?: boolean; headless?: boolean } = {}): Promise<{ done: Promise<void> }> {
     const rec = this.requireAvd(name);
     const emulator = this.emulator();
     if (!emulator) throw new Error('还没装模拟器，先安装安卓模拟器组件');
@@ -443,6 +480,7 @@ export class AndroidService {
           name,
           cold: o.cold,
           wipe: o.wipe,
+          headless: o.headless,
           proxy: a?.proxy?.enabled ? a.proxy.url : null,
           sysdir,
           logFile,
@@ -589,9 +627,9 @@ export class AndroidService {
   // ---------- 共享（被投屏端） ----------
 
   async shareInfo(): Promise<AndroidShareInfo> {
-    const machine = this.o.peers?.selfName() ?? (os.hostname().split('.')[0]?.toLowerCase() || 'local');
-    if (!this.shareEnabled()) return { machine, disabled: true };
-    const now = Date.now();
+    const machine = this.machineName();
+    if (!this.shareAllowed()) return { machine, disabled: true };
+    const now = this.nowFn();
     for (const [p, at] of this.heldPorts) if (now - at > SHARE_PORT_HOLD_MS) this.heldPorts.delete(p);
     const port = await freeForwardPort(this.heldPorts.keys());
     if (port === null) throw new Error('本机没有空闲的投屏转发端口（27183–27199）');
@@ -623,8 +661,23 @@ export class AndroidService {
     const peers = this.o.peers;
     if (!peers) return [];
     const out = peers.list().map((peer) => ({ peer, self: false }));
-    if (this.shareEnabled()) out.push({ peer: peers.selfPeer(), self: true });
+    if (this.shareAllowed()) out.push({ peer: peers.selfPeer(), self: true });
     return out;
+  }
+
+  private findPeer(machine: string): { peer: CollabPeer; self: boolean } | undefined {
+    const key = machine.trim().toLowerCase();
+    if (!key) return undefined;
+    const list = this.peerList();
+    const byName = list.find((p) => p.peer.name.toLowerCase() === key);
+    if (byName) return byName;
+    return list.find((p) => {
+      try {
+        return new URL(p.peer.url).hostname.toLowerCase() === key;
+      } catch {
+        return false;
+      }
+    });
   }
 
   async remotes(): Promise<AndroidRemoteList> {
@@ -651,13 +704,18 @@ export class AndroidService {
     assertSerial(serial);
     const scrcpy = this.scrcpy();
     if (!scrcpy) throw new Error('本机没有 scrcpy，先在安卓模拟器组件里安装 scrcpy');
-    const entry = this.peerList().find((p) => p.peer.name === machine);
+    let entry = this.findPeer(machine);
+    if (!entry) {
+      await this.o.peers?.refresh().catch(() => null);
+      entry = this.findPeer(machine);
+    }
     if (!entry) throw new Error(`找不到设备 ${machine}`);
+    const peerName = entry.peer.name;
     const info = await this.fetchShare(entry.peer);
-    if (info.disabled) throw new Error(`${machine} 没有打开「允许其他设备投屏本机模拟器」`);
+    if (info.disabled) throw new Error(`${peerName} 没有打开「允许其他设备投屏本机模拟器」`);
     const device = info.devices.find((d) => d.serial === serial);
-    if (!device) throw new Error(`${machine} 上没有运行中的 ${serial}`);
-    const dup = this.mirrors().find((m) => m.machine === machine && m.serial === serial);
+    if (!device) throw new Error(`${peerName} 上没有运行中的 ${serial}`);
+    const dup = this.mirrors().find((m) => m.machine === peerName && m.serial === serial);
     if (dup) throw new Error('这台模拟器已经在投屏');
 
     const wsBase = entry.peer.url.replace(/^http/, 'ws');
@@ -673,7 +731,7 @@ export class AndroidService {
     const env: NodeJS.ProcessEnv = { ...this.env.env, ADB_SERVER_SOCKET: `tcp:127.0.0.1:${adbFwd.port}` };
     const adb = this.adb();
     if (adb) env.ADB = adb;
-    const title = `${machine} · ${device.avd}`;
+    const title = `${peerName} · ${device.avd}`;
     const child = this.spawnFn(
       scrcpy,
       [
@@ -687,7 +745,7 @@ export class AndroidService {
       { env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: false, shell: false },
     );
     const id = randomUUID();
-    const m: MirrorEntry = { info: { id, machine, serial, avd: device.avd, startedAt: Date.now() }, child, forwards };
+    const m: MirrorEntry = { info: { id, machine: peerName, serial, avd: device.avd, startedAt: Date.now() }, child, forwards };
     let output = '';
     const keep = (b: Buffer) => {
       output = (output + b.toString('utf8')).slice(-4000);

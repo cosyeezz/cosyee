@@ -106,4 +106,35 @@ describe('api 远程连接本机桥分流', () => {
       expect(err.data).toEqual({});
     }
   });
+
+  it('有桥 + 远程页面：安卓投屏与本机 scrcpy 走桥，管理与 share/grant 走 fetch', async () => {
+    setLocationUrl('http://100.64.0.2:7878/');
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, status: 200, json: async () => ({ ok: true }) });
+    vi.stubGlobal('fetch', fetchMock);
+    const requestMock = vi.fn().mockResolvedValue({ status: 200, body: JSON.stringify({ ok: true }) });
+    window.__cosyeeLocalRemote = { request: requestMock };
+
+    await api.androidRemotes();
+    await api.androidMirrors();
+    await api.androidMirror('mac-b', 'emulator-5554');
+    await api.androidStopMirror('m-1');
+    await api.androidLocalState();
+    await api.androidInstallLocalScrcpy();
+    await api.androidLocalLog(12);
+
+    expect(requestMock.mock.calls).toEqual([
+      ['GET', '/api/android/remote', undefined],
+      ['GET', '/api/android/remote/mirror', undefined],
+      ['POST', '/api/android/remote/mirror', JSON.stringify({ machine: 'mac-b', serial: 'emulator-5554' })],
+      ['DELETE', '/api/android/remote/mirror/m-1', undefined],
+      ['GET', '/api/android/state', undefined],
+      ['POST', '/api/components/android/parts/scrcpy/install', undefined],
+      ['GET', '/api/components/android/log?from=12', undefined],
+    ]);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    await api.androidShareGrant();
+    await api.androidState();
+    expect(fetchMock.mock.calls.map((c) => c[0])).toEqual(['/api/android/share/grant', '/api/android/state']);
+  });
 });

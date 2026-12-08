@@ -1,8 +1,8 @@
 // 本机远程连接转发（仅桌面端）：
 // 标题栏切换到远程 Cosyee 服务器后，主窗口加载的是远程页面；工具箱 Tailscale 面板里的
-// 「远程连接」（check / credential / connect / action）需要在用户面前的本机拉起 mstsc /
-// Windows App / RustDesk / SSH 并读写本机系统凭据库，因此由 titlebar.js 暴露
-// window.__cosyeeLocalRemote，经本命令直接请求本机 127.0.0.1:7878（不带 Origin）。
+// 「远程连接」（check / credential / connect / action）和安卓模拟器面板的跨机投屏接口
+// 需要在用户面前的本机执行（拉起 mstsc / Windows App / RustDesk / SSH / scrcpy、读写本机凭据或安装本机 scrcpy），
+// 因此由 titlebar.js 暴露 window.__cosyeeLocalRemote，经本命令直接请求本机 127.0.0.1:7878（不带 Origin）。
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -36,6 +36,16 @@ fn is_valid_node_id(node_id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'))
 }
 
+fn is_valid_mirror_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn is_valid_digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// 校验方法、路径与请求体大小；返回规范化后的 (method, op)。
 pub(crate) fn validate_request(
     method: &str,
@@ -45,22 +55,50 @@ pub(crate) fn validate_request(
     if body.is_some_and(|b| b.len() > MAX_BODY) {
         return Err("请求体超过 64KB 上限".into());
     }
-    let Some(rest) = path.strip_prefix("/api/remote/") else {
-        return Err("请求路径不在允许范围内".into());
-    };
-    let Some((node_id, op)) = rest.split_once('/') else {
-        return Err("请求路径不在允许范围内".into());
-    };
-    if !is_valid_node_id(node_id) {
-        return Err("nodeId 不合法".into());
+    let m = method.to_ascii_uppercase();
+    if let Some(rest) = path.strip_prefix("/api/remote/") {
+        let Some((node_id, op)) = rest.split_once('/') else {
+            return Err("请求路径不在允许范围内".into());
+        };
+        if !is_valid_node_id(node_id) {
+            return Err("nodeId 不合法".into());
+        }
+        return match (m.as_str(), op) {
+            ("GET", "check") => Ok(("GET", "check")),
+            ("POST", "credential") => Ok(("POST", "credential")),
+            ("DELETE", "credential") => Ok(("DELETE", "credential")),
+            ("POST", "connect") => Ok(("POST", "connect")),
+            ("POST", "action") => Ok(("POST", "action")),
+            _ => Err("不支持的请求方法或操作".into()),
+        };
     }
-    match (method.to_ascii_uppercase().as_str(), op) {
-        ("GET", "check") => Ok(("GET", "check")),
-        ("POST", "credential") => Ok(("POST", "credential")),
-        ("DELETE", "credential") => Ok(("DELETE", "credential")),
-        ("POST", "connect") => Ok(("POST", "connect")),
-        ("POST", "action") => Ok(("POST", "action")),
-        _ => Err("不支持的请求方法或操作".into()),
+    match (m.as_str(), path) {
+        ("GET", "/api/android/state") => Ok(("GET", "android_state")),
+        ("GET", "/api/android/remote") => Ok(("GET", "android_remote")),
+        ("GET", "/api/android/remote/mirror") => Ok(("GET", "android_mirrors")),
+        ("POST", "/api/android/remote/mirror") => Ok(("POST", "android_mirror")),
+        ("POST", "/api/components/android/parts/scrcpy/install") => {
+            Ok(("POST", "android_scrcpy_install"))
+        }
+        ("DELETE", p) => {
+            if let Some(id) = p.strip_prefix("/api/android/remote/mirror/") {
+                if is_valid_mirror_id(id) {
+                    return Ok(("DELETE", "android_stop_mirror"));
+                }
+                return Err("mirror id 不合法".into());
+            }
+            Err("请求路径不在允许范围内".into())
+        }
+        ("GET", p) => {
+            if let Some(from) = p.strip_prefix("/api/components/android/log?from=") {
+                if is_valid_digits(from) {
+                    return Ok(("GET", "android_log"));
+                }
+                return Err("from 参数不合法".into());
+            }
+            Err("请求路径不在允许范围内".into())
+        }
+        _ => Err("请求路径不在允许范围内".into()),
     }
 }
 
@@ -94,7 +132,15 @@ pub(crate) fn validate_origin(page_url: &Url, servers_json: &str) -> Result<(), 
 
 fn read_timeout_for(op: &str) -> Duration {
     match op {
-        "connect" | "action" => READ_TIMEOUT_LONG,
+        "connect"
+        | "action"
+        | "android_state"
+        | "android_remote"
+        | "android_mirrors"
+        | "android_mirror"
+        | "android_stop_mirror"
+        | "android_scrcpy_install"
+        | "android_log" => READ_TIMEOUT_LONG,
         _ => READ_TIMEOUT_SHORT,
     }
 }
@@ -348,5 +394,78 @@ mod tests {
 
         let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n{\"ok\"\r\n6\r\n:true}\r\n0\r\n\r\n";
         assert_eq!(parse_response(chunked, false), Some((200, b"{\"ok\":true}".to_vec())));
+    }
+
+    #[test]
+    fn validate_request_allows_android_whitelist_and_long_timeout() {
+        let allowed = [
+            ("GET", "/api/android/state", None, ("GET", "android_state")),
+            ("GET", "/api/android/remote", None, ("GET", "android_remote")),
+            ("GET", "/api/android/remote/mirror", None, ("GET", "android_mirrors")),
+            (
+                "POST",
+                "/api/android/remote/mirror",
+                Some("{\"machine\":\"mac\",\"serial\":\"emulator-5554\"}"),
+                ("POST", "android_mirror"),
+            ),
+            (
+                "DELETE",
+                "/api/android/remote/mirror/550e8400-e29b-41d4-a716-446655440000",
+                None,
+                ("DELETE", "android_stop_mirror"),
+            ),
+            (
+                "POST",
+                "/api/components/android/parts/scrcpy/install",
+                None,
+                ("POST", "android_scrcpy_install"),
+            ),
+            ("GET", "/api/components/android/log?from=0", None, ("GET", "android_log")),
+            ("GET", "/api/components/android/log?from=12345", None, ("GET", "android_log")),
+        ];
+        for (method, path, body, expected) in allowed {
+            let got = validate_request(method, path, body).unwrap();
+            assert_eq!(got, expected);
+            assert_eq!(read_timeout_for(got.1), READ_TIMEOUT_LONG);
+        }
+        let max_id = "a".repeat(64);
+        assert!(validate_request("DELETE", &format!("/api/android/remote/mirror/{max_id}"), None).is_ok());
+    }
+
+    #[test]
+    fn validate_request_rejects_disallowed_android_paths_and_params() {
+        let too_long_id = "a".repeat(65);
+        for (method, path) in [
+            ("POST", "/api/android/state"),
+            ("GET", "/api/android/state?x=1"),
+            ("POST", "/api/android/avd"),
+            ("POST", "/api/android/share"),
+            ("POST", "/api/android/share/grant"),
+            ("DELETE", "/api/android/avd/Pixel8"),
+            ("POST", "/api/android/remote"),
+            ("DELETE", "/api/android/remote/mirror"),
+            ("DELETE", "/api/android/remote/mirror/"),
+            ("DELETE", "/api/android/remote/mirror/bad_id"),
+            ("DELETE", "/api/android/remote/mirror/bad.id"),
+            ("DELETE", "/api/android/remote/mirror/a/b"),
+            ("DELETE", "/api/android/remote/mirror/abc?x=1"),
+            ("DELETE", &format!("/api/android/remote/mirror/{too_long_id}")),
+            ("GET", "/api/components/android/parts/scrcpy/install"),
+            ("POST", "/api/components/android/parts/studio/install"),
+            ("POST", "/api/components/android/update"),
+            ("GET", "/api/components/android/log"),
+            ("GET", "/api/components/android/log?from="),
+            ("GET", "/api/components/android/log?from=-1"),
+            ("GET", "/api/components/android/log?from=abc"),
+            ("GET", "/api/components/android/log?from=0&extra=1"),
+            ("GET", "/api/components/android/log?from=0#frag"),
+            ("GET", "/api/components/claude/log?from=0"),
+            ("POST", "/api/components/android/log?from=0"),
+        ] {
+            assert!(
+                validate_request(method, path, None).is_err(),
+                "expected ({method}, {path:?}) to be rejected"
+            );
+        }
     }
 }

@@ -1739,11 +1739,12 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       const origin = req.headers.origin;
       if (!originAllowed(typeof origin === 'string' ? origin : undefined, actualPort, bindHost)) return reject(403, 'Forbidden');
       if (url.pathname === '/api/android/share/tunnel') {
-        // 投屏隧道：共享开关打开，且是 Tailscale 模式（对端经 tailnet 来）或本机回环
+        // 投屏隧道：共享开关打开或临时授权有效，且是 Tailscale 模式（对端经 tailnet 来）或本机回环
         const loop = isLoopbackAddr(req.socket.remoteAddress);
-        if (!android.shareEnabled() || (bindHost !== TAILSCALE_MODE && !loop)) return reject(403, 'Forbidden');
+        if (!android.shareAllowed() || (bindHost !== TAILSCALE_MODE && !loop)) return reject(403, 'Forbidden');
         const port = Number(url.searchParams.get('port'));
         if (!tunnelPortAllowed(port)) return reject(400, 'Bad Request');
+        android.renewShareGrant();
         androidWss.handleUpgrade(req, socket, head, (ws) => attachTunnel(ws, port));
         return;
       }

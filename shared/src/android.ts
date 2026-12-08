@@ -1,9 +1,10 @@
 // 工具箱「安卓模拟器」的接口类型。
 //
-// 路由（server/src/http.ts androidRoutes）。本机接口要求 fromLocal：
-//   GET    /api/android/state                         SDK、AVD 列表、备份、共享开关
+// 路由（server/src/android/routes.ts）：
+// 管理接口（本机与已鉴权的远程页面都可访问）：
+//   GET    /api/android/state                         SDK、AVD 列表、备份、共享开关、machine
 //   POST   /api/android/avd            {name,preset}  新建设备
-//   POST   /api/android/avd/:name/start   {cold?,wipe?}
+//   POST   /api/android/avd/:name/start   {cold?,wipe?}  远程发起自动带 -no-window
 //   POST   /api/android/avd/:name/stop
 //   POST   /api/android/avd/:name/clone   {target}
 //   POST   /api/android/avd/:name/backup
@@ -17,11 +18,13 @@
 //   POST   /api/android/device/:serial/open    {kind:'settings'|'play'}
 //   GET    /api/android/device/:serial/screenshot     PNG
 //   POST   /api/android/share     {enabled}          允许其他设备投屏本机模拟器
+//   POST   /api/android/share/grant                  临时授权 2 分钟投屏（仅内存，不写盘）
+// 本机接口（要求 fromLocal，桌面客户端切到远程后经 local_remote 桥发给本机 7878）：
 //   GET    /api/android/remote                       tailnet 上各台 Cosyee 的共享信息
 //   POST   /api/android/remote/mirror {machine,serial}
 //   GET    /api/android/remote/mirror                投屏中的会话
 //   DELETE /api/android/remote/mirror/:id
-// tailnet 对端可访问（共享开关打开、Tailscale 模式或本机回环）：
+// tailnet 对端可访问（共享开关打开或临时授权有效、Tailscale 模式或本机回环）：
 //   GET    /api/android/share                        AndroidShareInfo
 //   WS     /api/android/share/tunnel?port=N          与本机 127.0.0.1:N 双向转发（N=5037 或 27183–27199）
 
@@ -60,6 +63,8 @@ export interface AndroidAvd {
   width: number | null;
   height: number | null;
   running: boolean;
+  /** sys.boot_completed=1，系统已开机完成可投屏/操作 */
+  booted: boolean;
   /** 运行中且 adb 能看到时的 emulator-NNNN */
   serial: string | null;
   /** Cosyee 设置的本机号码（数字，含国家区号）；null 表示用系统镜像默认值 */
@@ -98,6 +103,8 @@ export interface AndroidSdkInfo {
 }
 
 export interface AndroidState {
+  /** 本机短名（与 AndroidShareInfo.machine 同源） */
+  machine: string;
   sdk: AndroidSdkInfo;
   avds: AndroidAvd[];
   backups: AndroidBackup[];

@@ -97,6 +97,11 @@ const reqDetailed = req;
 
 const LOCAL_HOSTNAMES = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
 
+/** 当前页面是否位于远程服务器（非本机回环地址） */
+export function isRemoteHost(hostname: string = typeof location !== 'undefined' ? location.hostname : ''): boolean {
+  return Boolean(hostname && !LOCAL_HOSTNAMES.has(hostname.toLowerCase()));
+}
+
 /** 判断远程连接请求是否应经桌面客户端桥转发给本机 127.0.0.1:7878 */
 export function shouldUseLocalRemoteBridge(
   hostname: string = typeof location !== 'undefined' ? location.hostname : '',
@@ -888,10 +893,14 @@ export const api = {
       xhr.send(file);
     }),
   androidSetShare: (enabled: boolean) => req<{ ok: true }>('POST', '/api/android/share', { enabled }),
-  androidRemotes: () => req<AndroidRemoteList>('GET', '/api/android/remote'),
-  androidMirrors: () => req<AndroidMirror[]>('GET', '/api/android/remote/mirror'),
-  androidMirror: (machine: string, serial: string) => req<AndroidMirror>('POST', '/api/android/remote/mirror', { machine, serial }),
-  androidStopMirror: (id: string) => req<{ ok: true }>('DELETE', `/api/android/remote/mirror/${encodeURIComponent(id)}`),
+  androidShareGrant: () => req<{ ok: true }>('POST', '/api/android/share/grant', {}),
+  androidLocalState: () => reqRemote<AndroidState>('GET', '/api/android/state'),
+  androidInstallLocalScrcpy: () => reqRemote<ComponentStatus>('POST', '/api/components/android/parts/scrcpy/install'),
+  androidLocalLog: (from = 0) => reqRemote<{ lines: string[]; next: number }>('GET', `/api/components/android/log?from=${Math.max(0, Math.floor(from))}`),
+  androidRemotes: () => reqRemote<AndroidRemoteList>('GET', '/api/android/remote'),
+  androidMirrors: () => reqRemote<AndroidMirror[]>('GET', '/api/android/remote/mirror'),
+  androidMirror: (machine: string, serial: string) => reqRemote<AndroidMirror>('POST', '/api/android/remote/mirror', { machine, serial }),
+  androidStopMirror: (id: string) => reqRemote<{ ok: true }>('DELETE', `/api/android/remote/mirror/${encodeURIComponent(id)}`),
   /** 设计规范（design/）：读取总览 / 写入设计 / 删除设计 / 应用切换 / 校验巡检 / 初始化 */
   designOverview: (session: string, cwd?: string) =>
     req<DesignOverview>('GET', `/api/design?${q({ session, ...(cwd ? { cwd } : {}) })}`),

@@ -1,5 +1,6 @@
 // /api/android/* 路由（http.ts 按前缀分派到这里）。接口清单见 shared/src/android.ts 顶部注释。
-// 本机接口要求 fromLocal；GET /api/android/share 放行 tailnet 对端（共享开关打开、Tailscale 模式）。
+// 管理接口允许本机与已鉴权的远程页面；/api/android/remote* 只允许 fromLocal（会在本机拉起 scrcpy）；
+// GET /api/android/share 放行 tailnet 对端（共享开关打开或临时授权有效、Tailscale 模式）。
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -81,8 +82,6 @@ export async function androidRoutes(c: AndroidRouteCtx): Promise<void> {
     }
   }
 
-  if (!c.local) throw new HttpError(403, '安卓模拟器只能在这台机器上操作');
-
   try {
     if (method === 'GET' && p === '/api/android/state') return sendJson(res, 200, await svc.state());
 
@@ -104,7 +103,7 @@ export async function androidRoutes(c: AndroidRouteCtx): Promise<void> {
       const body = await c.readJson(req);
       switch (action) {
         case 'start':
-          await svc.start(name, { cold: body.cold === true, wipe: body.wipe === true });
+          await svc.start(name, { cold: body.cold === true, wipe: body.wipe === true, headless: !c.local });
           break;
         case 'stop':
           await svc.stop(name);
@@ -172,6 +171,13 @@ export async function androidRoutes(c: AndroidRouteCtx): Promise<void> {
       if (typeof body.enabled !== 'boolean') throw new HttpError(400, 'enabled 必须是布尔值');
       svc.setShare(body.enabled);
       return sendJson(res, 200, { ok: true });
+    }
+    if (method === 'POST' && p === '/api/android/share/grant') {
+      svc.grantShare();
+      return sendJson(res, 200, { ok: true });
+    }
+    if (p === '/api/android/remote' || p === '/api/android/remote/mirror' || p.startsWith('/api/android/remote/mirror/')) {
+      if (!c.local) throw new HttpError(403, '安卓模拟器投屏只能在这台机器上操作');
     }
     if (method === 'GET' && p === '/api/android/remote') return sendJson(res, 200, await svc.remotes());
     if (method === 'GET' && p === '/api/android/remote/mirror') return sendJson(res, 200, svc.mirrors());

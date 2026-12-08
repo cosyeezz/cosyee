@@ -5,8 +5,8 @@
 // 浮层外壳沿用 Tailscale 面板（.cz-tn-*），本面板专有样式在 AndroidPanel.css（.cz-an-*）。
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { ANDROID_AVD_NAME_RE, type AndroidAvd, type AndroidMirror, type AndroidRemoteList, type AndroidState, type ComponentStatus } from '@cosyee/shared';
-import { api } from '../../core/api';
+import { ANDROID_AVD_NAME_RE, type AndroidAvd, type AndroidMirror, type AndroidRemoteList, type AndroidSdkInfo, type AndroidState, type ComponentStatus } from '@cosyee/shared';
+import { api, isRemoteHost, shouldUseLocalRemoteBridge } from '../../core/api';
 import { startVisibleInterval } from '../../core/visibility';
 import { Icon } from '../icons/Icon';
 import { MiniSwitch } from '../toolbox/MiniSwitch';
@@ -19,22 +19,33 @@ import './AndroidPanel.css';
 
 export type AndroidPanelClient = Pick<
   typeof api,
-  | 'androidState' | 'androidCreate' | 'androidStart' | 'androidStop' | 'androidClone' | 'androidBackup' | 'androidRestore'
+  | 'androidState' | 'androidLocalState' | 'androidShareGrant' | 'androidInstallLocalScrcpy' | 'androidLocalLog'
+  | 'androidCreate' | 'androidStart' | 'androidStop' | 'androidClone' | 'androidBackup' | 'androidRestore'
   | 'androidSetPhone' | 'androidSetCarrier' | 'androidSetProxy' | 'androidDelete' | 'androidSms' | 'androidOpen'
   | 'androidScreenshotUrl' | 'androidInstallApk' | 'androidSetShare' | 'androidRemotes' | 'androidMirrors' | 'androidMirror'
   | 'androidStopMirror' | 'components' | 'updateComponent' | 'installComponentPart' | 'componentLog'
 >;
 
+export type AndroidPanelMode = 'local' | 'remote-bridge' | 'remote-no-bridge';
+
+export function detectAndroidPanelMode(): AndroidPanelMode {
+  if (!isRemoteHost()) return 'local';
+  return shouldUseLocalRemoteBridge() ? 'remote-bridge' : 'remote-no-bridge';
+}
+
 export interface AndroidPanelProps {
   open: boolean;
   onClose: () => void;
   client?: AndroidPanelClient;
+  mode?: AndroidPanelMode;
 }
 
 const defaultClient: AndroidPanelClient = api;
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const POLL_MS = 3000;
 const JOB_POLL_MS = 1500;
+const BOOT_POLL_MS = 2000;
+const BOOT_TIMEOUT_MS = 3 * 60_000;
 const LOG_KEEP = 200;
 
 /** 设备行的副标题：机型 · Android 版本 · 状态 */
@@ -58,16 +69,22 @@ type Form =
   | null;
 type Job = { id: 'suite' | 'scrcpy'; lines: string[] };
 
-export default function AndroidPanel({ open, onClose, client = defaultClient }: AndroidPanelProps) {
+export default function AndroidPanel({ open, onClose, client = defaultClient, mode: modeProp }: AndroidPanelProps) {
+  const mode = modeProp ?? detectAndroidPanelMode();
   const panelRef = useRef<HTMLDivElement>(null);
   const apkRef = useRef<HTMLInputElement>(null);
   const apkTarget = useRef<string | null>(null);
   /** 组件日志读到的位置（日志缓冲是套件和部件共用的） */
   const logNext = useRef(0);
+  /** 远程+桥模式下等待开机自动投屏的轮询（面板关闭后也继续） */
+  const bootWatchers = useRef<Map<string, () => void>>(new Map());
   const { mounted, leaving } = useAlwaysPresence(open, panelRef, 130);
   const [anchorPos, setAnchorPos] = useState<{ top: number; right: number } | null>(null);
   const [state, setState] = useState<AndroidState | null>(null);
   const [stateErr, setStateErr] = useState<string | null>(null);
+  const [localSdk, setLocalSdk] = useState<AndroidSdkInfo | null>(null);
+  const localSdkRef = useRef<AndroidSdkInfo | null>(null);
+  localSdkRef.current = localSdk;
   const [comp, setComp] = useState<ComponentStatus | null>(null);
   const [remotes, setRemotes] = useState<AndroidRemoteList | null>(null);
   const [remotesErr, setRemotesErr] = useState<string | null>(null);
@@ -107,7 +124,19 @@ export default function AndroidPanel({ open, onClose, client = defaultClient }: 
     }
   }, [client]);
 
+  const loadLocalSdk = useCallback(async () => {
+    if (mode !== 'remote-bridge') return null;
+    try {
+      const s = await client.androidLocalState();
+      setLocalSdk(s.sdk);
+      return s.sdk;
+    } catch {
+      return null;
+    }
+  }, [client, mode]);
+
   const loadRemotes = useCallback(async () => {
+    if (mode === 'remote-no-bridge') return;
     try {
       const [r, m] = await Promise.all([client.androidRemotes(), client.androidMirrors()]);
       setRemotes(r);
@@ -116,34 +145,63 @@ export default function AndroidPanel({ open, onClose, client = defaultClient }: 
     } catch (e) {
       setRemotesErr(errText(e));
     }
-  }, [client]);
+  }, [client, mode]);
 
   const reload = useCallback(async () => {
     setLoading(true);
-    await Promise.all([loadState(), loadComp(), loadRemotes()]);
+    await Promise.all([loadState(), loadComp(), loadLocalSdk(), loadRemotes()]);
     setLoading(false);
-  }, [loadState, loadComp, loadRemotes]);
+  }, [loadState, loadComp, loadLocalSdk, loadRemotes]);
 
   useEffect(() => {
     if (open) void reload();
   }, [open, reload]);
+
+  useEffect(() => {
+    const watchers = bootWatchers.current;
+    return () => {
+      for (const stop of watchers.values()) stop();
+      watchers.clear();
+    };
+  }, []);
 
   // 启动、关机、克隆等在后台跑，打开期间定时刷新本机状态和投屏会话
   useEffect(() => {
     if (!open) return;
     return startVisibleInterval(() => {
       void loadState();
-      void client.androidMirrors().then(setMirrors, () => undefined);
+      if (mode !== 'remote-no-bridge') void client.androidMirrors().then(setMirrors, () => undefined);
     }, POLL_MS);
-  }, [open, loadState, client]);
+  }, [open, loadState, client, mode]);
 
   // 套件 / scrcpy 安装中：追组件日志，任务结束后刷新
   const jobId = job?.id ?? null;
   useEffect(() => {
     if (!open || !jobId) return;
     let stopped = false;
+    const isLocalBridgeScrcpy = jobId === 'scrcpy' && mode === 'remote-bridge';
     const tick = async () => {
       try {
+        if (isLocalBridgeScrcpy) {
+          const log = await client.androidLocalLog(logNext.current);
+          if (stopped) return;
+          const lines = log.next < logNext.current ? (await client.androidLocalLog(0)).lines : log.lines;
+          logNext.current = log.next;
+          if (lines.length) setJob((j) => (j ? { ...j, lines: [...j.lines, ...lines].slice(-LOG_KEEP) } : j));
+          const failLine = lines.find((l) => /^\[scrcpy\] 失败：/.test(l));
+          if (failLine) {
+            setJob(null);
+            setToast({ text: `安装失败：${failLine.replace(/^\[scrcpy\] 失败：/, '')}`, bad: true });
+            return;
+          }
+          const ls = await loadLocalSdk();
+          if (stopped) return;
+          if (ls?.scrcpy || lines.some((l) => /^\[scrcpy\] 已安装/.test(l))) {
+            setJob(null);
+            setToast({ text: '本机 scrcpy 已装好' });
+          }
+          return;
+        }
         const log = await client.componentLog('android', logNext.current);
         if (stopped) return;
         // 新任务开始时服务端会清空日志，位置倒回来就从头读
@@ -167,15 +225,15 @@ export default function AndroidPanel({ open, onClose, client = defaultClient }: 
       stopped = true;
       stop();
     };
-  }, [open, jobId, client, loadComp, loadState]);
+  }, [open, jobId, client, loadComp, loadState, loadLocalSdk, mode]);
 
   // 打开面板时如果组件已经在安装（别处点的），接上日志
   useEffect(() => {
     if (job || !comp) return;
     logNext.current = 0;
     if (comp.job?.state === 'running') setJob({ id: 'suite', lines: [] });
-    else if (comp.parts?.find((p) => p.id === 'scrcpy')?.job?.state === 'running') setJob({ id: 'scrcpy', lines: [] });
-  }, [comp, job]);
+    else if (mode === 'local' && comp.parts?.find((p) => p.id === 'scrcpy')?.job?.state === 'running') setJob({ id: 'scrcpy', lines: [] });
+  }, [comp, job, mode]);
 
   useEffect(() => {
     if (!toast) return;
@@ -250,10 +308,91 @@ export default function AndroidPanel({ open, onClose, client = defaultClient }: 
 
   const installScrcpy = () =>
     void run('scrcpy', async () => {
-      await client.installComponentPart('android', 'scrcpy');
+      if (mode === 'remote-bridge') await client.androidInstallLocalScrcpy();
+      else await client.installComponentPart('android', 'scrcpy');
       logNext.current = 0;
       setJob({ id: 'scrcpy', lines: [] });
     });
+
+  /** 远程+桥：投屏服务器 B 上的一台运行中 AVD（共享未开时先临时授权 2 分钟） */
+  const mirrorServerAvd = useCallback(
+    async (avdName: string, serial: string, curState?: AndroidState) => {
+      const st = curState ?? state;
+      if (!st) throw new Error('尚未读取到模拟器状态');
+      if (!st.share.enabled) await client.androidShareGrant();
+      const mm = await client.androidMirror(st.machine, serial);
+      setMirrors((xs) => [...xs.filter((x) => x.id !== mm.id), mm]);
+      return `已打开 ${avdName} 的投屏窗口`;
+    },
+    [client, state],
+  );
+
+  /** 远程+桥：发起启动后后台等 sys.boot_completed=1，开机完成自动拉起投屏；面板关闭后也继续，3 分钟超时 */
+  const watchBootAndMirror = useCallback(
+    (name: string) => {
+      if (mode !== 'remote-bridge') return;
+      bootWatchers.current.get(name)?.();
+      let cancelled = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const stop = () => {
+        cancelled = true;
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        if (bootWatchers.current.get(name) === stop) bootWatchers.current.delete(name);
+      };
+      bootWatchers.current.set(name, stop);
+      const deadline = Date.now() + BOOT_TIMEOUT_MS;
+
+      const poll = async () => {
+        if (cancelled) return;
+        const s = await client.androidState().catch(() => null);
+        if (cancelled) return;
+        if (s) {
+          setState(s);
+          const a = s.avds.find((x) => x.name === name);
+          if (!a) {
+            stop();
+            return;
+          }
+          if (a.running && a.serial && a.booted) {
+            stop();
+            const curMirrors = await client.androidMirrors().catch(() => []);
+            if (curMirrors.some((m) => m.machine === s.machine && m.serial === a.serial)) return;
+            let hasScrcpy = Boolean(localSdkRef.current?.scrcpy);
+            if (!hasScrcpy) {
+              const ls = await loadLocalSdk();
+              hasScrcpy = Boolean(ls?.scrcpy);
+            }
+            if (!hasScrcpy) {
+              setToast({ text: `${name} 已开机，但本机未安装 scrcpy，无法自动投屏`, bad: true });
+              return;
+            }
+            try {
+              await mirrorServerAvd(name, a.serial, s);
+              setToast({ text: `已自动打开 ${name} 的投屏窗口` });
+            } catch (e) {
+              setToast({ text: `${name} 自动投屏失败：${errText(e)}`, bad: true });
+            }
+            return;
+          }
+          if (!s.busy[name] && !a.running && a.lastError) {
+            stop();
+            return;
+          }
+        }
+        if (Date.now() >= deadline) {
+          stop();
+          setToast({ text: `${name} 等待开机超时，可稍后手动点「投屏」`, bad: true });
+          return;
+        }
+        timer = setTimeout(() => void poll(), BOOT_POLL_MS);
+      };
+      timer = setTimeout(() => void poll(), BOOT_POLL_MS);
+    },
+    [client, mode, loadLocalSdk, mirrorServerAvd],
+  );
 
   /** 先关机，等后台关完再按新设置启动 */
   const restart = (name: string) =>
@@ -273,6 +412,7 @@ export default function AndroidPanel({ open, onClose, client = defaultClient }: 
         await new Promise((r) => setTimeout(r, 1000));
       }
       await client.androidStart(name);
+      watchBootAndMirror(name);
       return `${name} 正在按新设置启动`;
     });
 
@@ -296,6 +436,8 @@ export default function AndroidPanel({ open, onClose, client = defaultClient }: 
   if (!mounted) return null;
 
   const sdk = state?.sdk ?? null;
+  const scrcpySdk = mode === 'remote-bridge' ? localSdk : sdk;
+  const scrcpyReady = Boolean(scrcpySdk?.scrcpy);
   const suiteRunning = job?.id === 'suite';
   const subtitle = stateErr
     ?? (!sdk
@@ -314,6 +456,9 @@ export default function AndroidPanel({ open, onClose, client = defaultClient }: 
     const carriers = state?.carriers ?? [];
     const phone = phoneDraft[a.name] ?? a.phoneNumber ?? '';
     const proxyUrl = proxyDraft[a.name] ?? a.proxy.url;
+    const avdMirror = mode === 'remote-bridge' && state?.machine && a.serial
+      ? mirrors.find((x) => x.machine === state.machine && x.serial === a.serial)
+      : undefined;
     return (
       <li key={a.name} className={`cz-an-avd${isOpen ? ' is-open' : ''}`}>
         <div className="cz-an-avd__row">
@@ -337,15 +482,55 @@ export default function AndroidPanel({ open, onClose, client = defaultClient }: 
           {b ? (
             <Icon name="refresh" size={14} className="cz-tn-spin" />
           ) : a.running ? (
-            <button type="button" className="cz-tn-btn" disabled={disabled} onClick={() => void run(`stop-${a.name}`, () => client.androidStop(a.name).then(() => `${a.name} 正在关机`))}>
-              关机
-            </button>
+            <>
+              {mode === 'remote-bridge' && (
+                avdMirror ? (
+                  <button
+                    type="button"
+                    className="cz-tn-chip"
+                    disabled={opBusy}
+                    onClick={() => void run(`unmirror-${avdMirror.id}`, async () => {
+                      await client.androidStopMirror(avdMirror.id);
+                      setMirrors(await client.androidMirrors());
+                    })}
+                  >
+                    停止投屏
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="cz-tn-chip"
+                    disabled={disabled || !a.serial || !scrcpyReady}
+                    title={!scrcpyReady ? '请先在本机安装 scrcpy' : undefined}
+                    onClick={() => void run(`mirror-avd-${a.name}`, () => mirrorServerAvd(a.name, a.serial!))}
+                  >
+                    投屏
+                  </button>
+                )
+              )}
+              {mode === 'remote-no-bridge' && (
+                <button type="button" className="cz-tn-chip" disabled title="投屏需要在桌面客户端里打开">
+                  投屏
+                </button>
+              )}
+              <button type="button" className="cz-tn-btn" disabled={disabled} onClick={() => void run(`stop-${a.name}`, () => client.androidStop(a.name).then(() => `${a.name} 正在关机`))}>
+                关机
+              </button>
+            </>
           ) : (
             <>
-              <button type="button" className="cz-tn-chip" disabled={disabled} title="不读快照，完整开机" onClick={() => void run(`cold-${a.name}`, () => client.androidStart(a.name, { cold: true }).then(() => `${a.name} 正在冷启动`))}>
+              <button type="button" className="cz-tn-chip" disabled={disabled} title="不读快照，完整开机" onClick={() => void run(`cold-${a.name}`, async () => {
+                await client.androidStart(a.name, { cold: true });
+                watchBootAndMirror(a.name);
+                return `${a.name} 正在冷启动`;
+              })}>
                 冷启动
               </button>
-              <button type="button" className="cz-tn-btn is-primary" disabled={disabled || !sdk?.installed} onClick={() => void run(`start-${a.name}`, () => client.androidStart(a.name).then(() => `${a.name} 正在启动`))}>
+              <button type="button" className="cz-tn-btn is-primary" disabled={disabled || !sdk?.installed} onClick={() => void run(`start-${a.name}`, async () => {
+                await client.androidStart(a.name);
+                watchBootAndMirror(a.name);
+                return `${a.name} 正在启动`;
+              })}>
                 启动
               </button>
             </>
@@ -412,6 +597,7 @@ export default function AndroidPanel({ open, onClose, client = defaultClient }: 
                       onClick={() => void run(`wipe-${a.name}`, async () => {
                         setConfirm(null);
                         await client.androidStart(a.name, { wipe: true });
+                        watchBootAndMirror(a.name);
                         return `${a.name} 正在清除数据并启动`;
                       })}
                     >
@@ -564,7 +750,7 @@ export default function AndroidPanel({ open, onClose, client = defaultClient }: 
 
   const presets = state?.presets ?? [];
   const backups = state?.backups ?? [];
-  const localAdb = remotes?.adbVersion ?? sdk?.platformToolsVersion ?? null;
+  const localAdb = remotes?.adbVersion ?? scrcpySdk?.platformToolsVersion ?? null;
   const remoteDevices = (remotes?.remotes ?? []).filter((r) => r.online || r.error);
 
   return createPortal(
@@ -758,75 +944,87 @@ export default function AndroidPanel({ open, onClose, client = defaultClient }: 
           <div className="cz-ft-sec__head">
             <span className="cz-ft-sec__title">远程模拟器</span>
             <span className="cz-tn-grow" />
-            <button type="button" className="cz-tn-chip" onClick={() => void loadRemotes()}>刷新</button>
+            {mode !== 'remote-no-bridge' && (
+              <button type="button" className="cz-tn-chip" onClick={() => void loadRemotes()}>刷新</button>
+            )}
           </div>
-          {sdk && !sdk.scrcpy && (
-            <div className="cz-an-pending">
-              <span>{job?.id === 'scrcpy' ? '正在安装 scrcpy…' : '投屏需要 scrcpy。'}</span>
-              {job?.id !== 'scrcpy' && (
-                <button type="button" className="cz-tn-btn is-primary" disabled={opBusy || job !== null} onClick={installScrcpy}>安装 scrcpy</button>
+          {mode === 'remote-no-bridge' ? (
+            <div className="cz-tn-hint">投屏需要在桌面客户端里打开。</div>
+          ) : (
+            <>
+              {scrcpySdk && !scrcpySdk.scrcpy && (
+                <div className="cz-an-pending">
+                  <span>
+                    {job?.id === 'scrcpy'
+                      ? (mode === 'remote-bridge' ? '正在本机安装 scrcpy…' : '正在安装 scrcpy…')
+                      : (mode === 'remote-bridge' ? '投屏需要在本机安装 scrcpy。' : '投屏需要 scrcpy。')}
+                  </span>
+                  {job?.id !== 'scrcpy' && (
+                    <button type="button" className="cz-tn-btn is-primary" disabled={opBusy || job !== null} onClick={installScrcpy}>安装 scrcpy</button>
+                  )}
+                </div>
               )}
-            </div>
-          )}
-          {job?.id === 'scrcpy' && <pre className="cz-an-log" aria-label="安装日志">{job.lines.slice(-6).join('\n') || '准备中…'}</pre>}
-          {remotesErr && <div className="cz-tn-hint is-bad">读不到远程设备：{remotesErr}</div>}
-          {remotes && remoteDevices.length === 0 && !remotesErr && (
-            <div className="cz-tn-hint">tailnet 上没有在线的 Cosyee。</div>
-          )}
-          {remoteDevices.length > 0 && (
-            <ul className="cz-an-remotes">
-              {remoteDevices.map((r) => {
-                const info = r.info;
-                const shared = info && !info.disabled ? info : null;
-                const mismatch = shared ? adbMismatch(localAdb, shared.adbVersion) : null;
-                return (
-                  <li key={r.machine} className="cz-an-remote">
-                    <div className="cz-an-remote__head">
-                      <span className={`cz-tn-dot${r.online ? ' is-on' : ''}`} aria-hidden="true" />
-                      <span className="cz-an-avd__name">{r.machine}</span>
-                      {r.self && <span className="cz-tn-badge">本机</span>}
-                    </div>
-                    {r.error ? (
-                      <div className="cz-tn-hint is-bad">{r.error}</div>
-                    ) : info?.disabled ? (
-                      <div className="cz-tn-hint">对方没打开「允许其他设备投屏」。</div>
-                    ) : shared && shared.devices.length === 0 ? (
-                      <div className="cz-tn-hint">没有运行中的模拟器。</div>
-                    ) : null}
-                    {mismatch && <div className="cz-tn-hint is-bad">{mismatch}</div>}
-                    {shared?.devices.map((d) => {
-                      const m = mirrors.find((x) => x.machine === r.machine && x.serial === d.serial);
-                      return (
-                        <div key={d.serial} className="cz-an-remote__dev">
-                          <span className="cz-an-avd__text">
-                            <span className="cz-an-avd__name">{d.avd}</span>
-                            <span className="cz-an-avd__sub">{[d.api ? `Android ${d.api}` : null, d.serial, m ? `投屏中 · ${ago(new Date(m.startedAt).toISOString(), now)}` : null].filter(Boolean).join(' · ')}</span>
-                          </span>
-                          {m ? (
-                            <button type="button" className="cz-tn-btn" disabled={opBusy} onClick={() => void run(`unmirror-${m.id}`, async () => {
-                              await client.androidStopMirror(m.id);
-                              setMirrors(await client.androidMirrors());
-                            })}>
-                              停止
-                            </button>
-                          ) : (
-                            <button type="button" className="cz-tn-btn is-primary" disabled={opBusy || !sdk?.scrcpy} onClick={() => void run(`mirror-${r.machine}-${d.serial}`, async () => {
-                              const mm = await client.androidMirror(r.machine, d.serial);
-                              setMirrors((xs) => [...xs.filter((x) => x.id !== mm.id), mm]);
-                              return `已打开 ${d.avd} 的投屏窗口`;
-                            })}>
-                              投屏
-                            </button>
-                          )}
+              {job?.id === 'scrcpy' && <pre className="cz-an-log" aria-label="安装日志">{job.lines.slice(-6).join('\n') || '准备中…'}</pre>}
+              {remotesErr && <div className="cz-tn-hint is-bad">读不到远程设备：{remotesErr}</div>}
+              {remotes && remoteDevices.length === 0 && !remotesErr && (
+                <div className="cz-tn-hint">tailnet 上没有在线的 Cosyee。</div>
+              )}
+              {remoteDevices.length > 0 && (
+                <ul className="cz-an-remotes">
+                  {remoteDevices.map((r) => {
+                    const info = r.info;
+                    const shared = info && !info.disabled ? info : null;
+                    const mismatch = shared ? adbMismatch(localAdb, shared.adbVersion) : null;
+                    return (
+                      <li key={r.machine} className="cz-an-remote">
+                        <div className="cz-an-remote__head">
+                          <span className={`cz-tn-dot${r.online ? ' is-on' : ''}`} aria-hidden="true" />
+                          <span className="cz-an-avd__name">{r.machine}</span>
+                          {r.self && <span className="cz-tn-badge">本机</span>}
                         </div>
-                      );
-                    })}
-                  </li>
-                );
-              })}
-            </ul>
+                        {r.error ? (
+                          <div className="cz-tn-hint is-bad">{r.error}</div>
+                        ) : info?.disabled ? (
+                          <div className="cz-tn-hint">对方没打开「允许其他设备投屏」。</div>
+                        ) : shared && shared.devices.length === 0 ? (
+                          <div className="cz-tn-hint">没有运行中的模拟器。</div>
+                        ) : null}
+                        {mismatch && <div className="cz-tn-hint is-bad">{mismatch}</div>}
+                        {shared?.devices.map((d) => {
+                          const m = mirrors.find((x) => x.machine === r.machine && x.serial === d.serial);
+                          return (
+                            <div key={d.serial} className="cz-an-remote__dev">
+                              <span className="cz-an-avd__text">
+                                <span className="cz-an-avd__name">{d.avd}</span>
+                                <span className="cz-an-avd__sub">{[d.api ? `Android ${d.api}` : null, d.serial, m ? `投屏中 · ${ago(new Date(m.startedAt).toISOString(), now)}` : null].filter(Boolean).join(' · ')}</span>
+                              </span>
+                              {m ? (
+                                <button type="button" className="cz-tn-btn" disabled={opBusy} onClick={() => void run(`unmirror-${m.id}`, async () => {
+                                  await client.androidStopMirror(m.id);
+                                  setMirrors(await client.androidMirrors());
+                                })}>
+                                  停止
+                                </button>
+                              ) : (
+                                <button type="button" className="cz-tn-btn is-primary" disabled={opBusy || !scrcpyReady} onClick={() => void run(`mirror-${r.machine}-${d.serial}`, async () => {
+                                  const mm = await client.androidMirror(r.machine, d.serial);
+                                  setMirrors((xs) => [...xs.filter((x) => x.id !== mm.id), mm]);
+                                  return `已打开 ${d.avd} 的投屏窗口`;
+                                })}>
+                                  投屏
+                                </button>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+              <div className="cz-tn-hint">投屏在单独的 scrcpy 窗口里。画面卡顿多半是 Tailscale 走了中继（DERP），到 Tailscale 面板排查直连。</div>
+            </>
           )}
-          <div className="cz-tn-hint">投屏在单独的 scrcpy 窗口里。画面卡顿多半是 Tailscale 走了中继（DERP），到 Tailscale 面板排查直连。</div>
         </section>
 
         {state && (

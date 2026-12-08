@@ -13,7 +13,9 @@ import {
   sha256From,
   suiteToInstall,
 } from './install.js';
-import { AndroidService } from './service.js';
+import { AndroidService, type PeerSource } from './service.js';
+import { androidRoutes } from './routes.js';
+import type { IncomingMessage, ServerResponse } from 'node:http';
 import { cloneAvd, configFor, copyExcluded, createAvd, getAvd, listAvds, parseIni, PRESETS, removeAvd, setIniKeys, assertAvdName } from './avd.js';
 import { emulatorArgs, parseDevices, assertSms } from './device.js';
 import { hostId, packageXml, parseManifest, pickSuite, minEmulatorFor, REPO_URL, SYSIMG_URL } from './repo.js';
@@ -295,8 +297,9 @@ describe('设备', () => {
 
   it('启动参数', () => {
     expect(emulatorArgs({ name: 'A' })).toEqual(['-avd', 'A']);
-    expect(emulatorArgs({ name: 'A', wipe: true, sysdir: '/s', proxy: 'http://127.0.0.1:7890' })).toEqual([
-      '-avd', 'A', '-sysdir', '/s', '-no-snapshot-load', '-wipe-data', '-http-proxy', 'http://127.0.0.1:7890',
+    expect(emulatorArgs({ name: 'A', headless: true })).toEqual(['-avd', 'A', '-no-window']);
+    expect(emulatorArgs({ name: 'A', wipe: true, headless: true, sysdir: '/s', proxy: 'http://127.0.0.1:7890' })).toEqual([
+      '-avd', 'A', '-sysdir', '/s', '-no-window', '-no-snapshot-load', '-wipe-data', '-http-proxy', 'http://127.0.0.1:7890',
     ]);
   });
 
@@ -516,5 +519,141 @@ describe('组件安装：套件', () => {
     expect(info.parts?.map((p) => [p.id, p.installed])).toEqual([['scrcpy', false]]);
     await expect(a.parts!.setEnabled('scrcpy', true)).rejects.toThrow(/开关/);
     svc.dispose();
+  });
+});
+
+describe('远程管理、临时投屏授权与开机信号', () => {
+  const mkPeers = (selfName = 'mac-mini'): PeerSource => ({
+    list: () => [],
+    refresh: async () => [],
+    selfName: () => selfName,
+    selfPeer: () => ({ name: selfName, agent: selfName, url: 'http://127.0.0.1:7878', online: true }),
+  });
+
+  it('临时投屏授权：内存生效 2 分钟、可续期、不改持久开关也不写盘', async () => {
+    const home = tmp();
+    let now = 1_000_000;
+    const svc = new AndroidService({
+      home,
+      bindHost: 'tailscale',
+      sdkEnv: { platform: 'linux', env: { ANDROID_HOME: path.join(home, 'sdk'), PATH: '' }, home },
+      peers: mkPeers('server-b'),
+      now: () => now,
+    });
+    expect(svc.shareEnabled()).toBe(false);
+    expect(svc.shareAllowed()).toBe(false);
+    expect(await svc.shareInfo()).toEqual({ machine: 'server-b', disabled: true });
+
+    svc.grantShare();
+    expect(svc.shareEnabled()).toBe(false);
+    expect(svc.shareAllowed()).toBe(true);
+    expect(fs.existsSync(path.join(home, 'android.json'))).toBe(false);
+    const st = await svc.state();
+    expect(st.machine).toBe('server-b');
+    expect(st.share.enabled).toBe(false);
+    const info = await svc.shareInfo();
+    expect(info.disabled).toBeFalsy();
+    expect((await svc.remotes()).remotes.some((r) => r.self && r.machine === 'server-b')).toBe(true);
+
+    // 1 分 50 秒时续期，再过 1 分 50 秒仍有效
+    now += 110_000;
+    expect(svc.shareAllowed()).toBe(true);
+    svc.renewShareGrant();
+    now += 110_000;
+    expect(svc.shareAllowed()).toBe(true);
+
+    // 再过 15 秒超过续期后的 2 分钟，过期
+    now += 15_000;
+    expect(svc.shareAllowed()).toBe(false);
+    expect(await svc.shareInfo()).toEqual({ machine: 'server-b', disabled: true });
+    expect((await svc.remotes()).remotes.some((r) => r.self)).toBe(false);
+    svc.dispose();
+  });
+
+  it('state() 返回 booted 字段，基于 sys.boot_completed', async () => {
+    const home = tmp();
+    const sdk = path.join(home, 'sdk');
+    const avdDir = path.join(home, '.android', 'avd');
+    fs.mkdirSync(path.join(sdk, 'platform-tools'), { recursive: true });
+    fs.writeFileSync(path.join(sdk, 'platform-tools', 'adb'), '');
+    createAvd(avdDir, { name: 'Dev1', preset: PRESETS[0]!, sysdir: 'system-images/android-37.0/google_apis_playstore/arm64-v8a/' });
+    let bootVal = '';
+    const runner = (async (_cmd: string, args: string[]) => {
+      if (args[0] === 'devices') return { code: 0, stdout: 'List of devices attached\nemulator-5554\tdevice\n', stderr: '', timedOut: false };
+      if (args.includes('avd') && args.includes('name')) return { code: 0, stdout: 'Dev1\nOK\n', stderr: '', timedOut: false };
+      if (args.includes('sys.boot_completed')) return { code: 0, stdout: `${bootVal}\n`, stderr: '', timedOut: false };
+      return { code: 0, stdout: '', stderr: '', timedOut: false };
+    }) as unknown as Runner;
+    const svc = new AndroidService({
+      home,
+      bindHost: 'tailscale',
+      sdkEnv: { platform: 'linux', env: { ANDROID_HOME: sdk, ANDROID_AVD_HOME: avdDir, PATH: '' }, home },
+      runner,
+      peers: mkPeers('box-b'),
+    });
+    const s1 = await svc.state();
+    expect(s1.avds[0]).toMatchObject({ name: 'Dev1', running: true, serial: 'emulator-5554', booted: false });
+    bootVal = '1';
+    const s2 = await svc.state();
+    expect(s2.avds[0]).toMatchObject({ name: 'Dev1', running: true, serial: 'emulator-5554', booted: true });
+    svc.dispose();
+  });
+
+  it('路由权限：管理接口与 grant 放开远程，start 远程传 headless=true，/api/android/remote* 仍 403', async () => {
+    const startCalls: { name: string; opts: unknown }[] = [];
+    let granted = false;
+    const fakeSvc = {
+      state: async () => ({ machine: 'box-b' }),
+      start: async (name: string, opts: unknown) => {
+        startCalls.push({ name, opts });
+        return { done: Promise.resolve() };
+      },
+      grantShare: () => { granted = true; },
+      remotes: async () => ({ remotes: [], adbVersion: null }),
+      mirrors: () => [],
+      mirror: async () => ({ id: '1', machine: 'box-b', serial: 'emulator-5554', avd: 'A', startedAt: 1 }),
+      stopMirror: () => {},
+    } as unknown as AndroidService;
+
+    const call = async (method: string, p: string, local: boolean, body: Record<string, unknown> = {}) => {
+      let result: { status: number; body: unknown } | null = null;
+      await androidRoutes({
+        req: {} as IncomingMessage,
+        res: {} as ServerResponse,
+        method,
+        p,
+        q: new URLSearchParams(),
+        android: fakeSvc,
+        bindHost: 'tailscale',
+        local,
+        readJson: async () => body,
+        sendJson: (_res, status, b) => { result = { status, body: b }; },
+      });
+      return result!;
+    };
+
+    // 远程管理接口允许
+    expect(await call('GET', '/api/android/state', false)).toEqual({ status: 200, body: { machine: 'box-b' } });
+    expect(await call('POST', '/api/android/share/grant', false)).toEqual({ status: 200, body: { ok: true } });
+    expect(granted).toBe(true);
+
+    // 远程 start 传 headless=true，本机 start 传 headless=false
+    await call('POST', '/api/android/avd/Dev1/start', false, { cold: true });
+    await call('POST', '/api/android/avd/Dev1/start', true, { wipe: true });
+    expect(startCalls).toEqual([
+      { name: 'Dev1', opts: { cold: true, wipe: false, headless: true } },
+      { name: 'Dev1', opts: { cold: false, wipe: true, headless: false } },
+    ]);
+
+    // 投屏接口远程仍 403，本机允许
+    for (const [m, p] of [
+      ['GET', '/api/android/remote'],
+      ['GET', '/api/android/remote/mirror'],
+      ['POST', '/api/android/remote/mirror'],
+      ['DELETE', '/api/android/remote/mirror/abc-123'],
+    ] as const) {
+      await expect(call(m, p, false, { machine: 'box-b', serial: 'emulator-5554' })).rejects.toMatchObject({ status: 403 });
+      expect((await call(m, p, true, { machine: 'box-b', serial: 'emulator-5554' })).status).toBe(200);
+    }
   });
 });

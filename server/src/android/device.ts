@@ -66,6 +66,8 @@ export interface StartOpts {
   name: string;
   cold?: boolean;
   wipe?: boolean;
+  /** 远程发起时不弹服务器桌面窗口（加 -no-window） */
+  headless?: boolean;
   proxy?: string | null;
   sysdir?: string | null;
   /** 输出写到这个文件（排查启动失败用） */
@@ -76,6 +78,7 @@ export interface StartOpts {
 export function emulatorArgs(o: Omit<StartOpts, 'emulator' | 'sdkRoot' | 'logFile' | 'env'>): string[] {
   const args = ['-avd', o.name];
   if (o.sysdir) args.push('-sysdir', o.sysdir);
+  if (o.headless) args.push('-no-window');
   if (o.cold || o.wipe) args.push('-no-snapshot-load');
   if (o.wipe) args.push('-wipe-data');
   if (o.proxy) args.push('-http-proxy', o.proxy);
@@ -93,7 +96,7 @@ export function startEmulator(o: StartOpts, spawnFn: typeof spawn = spawn): numb
   const child = spawnFn(o.emulator, emulatorArgs(o), {
     detached: true,
     stdio: ['ignore', out, out],
-    windowsHide: false,
+    windowsHide: Boolean(o.headless),
     shell: false,
     env: { ...(o.env ?? process.env), ANDROID_HOME: o.sdkRoot, ANDROID_SDK_ROOT: o.sdkRoot },
   });
@@ -128,6 +131,11 @@ export async function stopDevice(ctx: AdbCtx, serial: string, timeoutMs = 120_00
   await adbRun(ctx, ['-s', serial, 'emu', 'kill']).catch(() => null);
   await waitGone(ctx, serial, 20_000);
   return 'killed';
+}
+
+export async function isBooted(ctx: AdbCtx, serial: string): Promise<boolean> {
+  const r = await adbRun(ctx, ['-s', serial, 'shell', 'getprop', 'sys.boot_completed'], 3000).catch(() => null);
+  return r?.code === 0 && r.stdout.trim() === '1';
 }
 
 export async function waitBooted(ctx: AdbCtx, serial: string, timeoutMs: number): Promise<boolean> {

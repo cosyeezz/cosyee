@@ -732,7 +732,7 @@ async function partRoute(
   [id, partId, op]: [string, string, string],
 ): Promise<ComponentRouteResponse> {
   if (!isComponentId(id)) throw new HttpError(404, '未找到');
-  if (!req.fromLocal) return { status: 403, body: { error: '该操作仅允许本机连接' } };
+  if (!req.fromLocal && !(id === 'android' && op === 'install')) return { status: 403, body: { error: '该操作仅允许本机连接' } };
   if (!PART_ID_RE.test(partId)) return { status: 400, body: { error: '部件 id 不合法' } };
   if (op === 'install') return { status: 200, body: await updater.installPart(id, partId) };
   if (op === 'login') {
@@ -797,7 +797,7 @@ export async function componentRoutes(
       }
       return { status: 200, body: updater.log(id, from) };
     }
-    if (!fromLocal) return { status: 403, body: { error: '该操作仅允许本机连接' } };
+    if (!fromLocal && !(id === 'android' && op === 'update')) return { status: 403, body: { error: '该操作仅允许本机连接' } };
     if (op === 'check') return { status: 200, body: await updater.check(id) };
     if (op === 'update') return { status: 200, body: await updater.update(id) };
     if (op === 'start' || op === 'stop' || op === 'restart') {

@@ -1,0 +1,43 @@
+---
+paths:
+  - shared/src/android.ts
+  - server/src/android/routes.ts
+  - server/src/android/service.ts
+  - server/src/android/device.ts
+  - server/src/server.ts
+  - server/src/components/updater.ts
+  - client/src-tauri/src/localremote.rs
+  - web/src/core/api.ts
+  - web/src/ui/android/AndroidPanel.tsx
+---
+
+## 概要
+
+工具箱「安卓模拟器」支持本机管理和桌面客户端切到远程服务器（B）后的远程管理与跨机投屏（画面投到用户面前的本机 A）。
+
+- **路由权限（`server/src/android/routes.ts`）**：
+  - 管理接口（`GET /api/android/state`、AVD 增删启停克隆备份恢复设置、运行中设备短信/截图/装 APK/打开页面、`POST /api/android/share`、`POST /api/android/share/grant`）对已鉴权的远程页面开放。
+  - 本机投屏接口（`GET /api/android/remote`、`GET/POST/DELETE /api/android/remote/mirror`）仍要求 `fromLocal`，防止远程调用在服务器桌面拉起 scrcpy。
+  - 组件安装（`server/src/components/updater.ts`）：仅 `id === 'android'` 的 `update` 与 `parts/*/install` 放开远程调用，其它组件和操作保持 `fromLocal` 限制。
+- **远程 headless 启动（`device.ts` / `service.ts` / `routes.ts`）**：
+  - 远程发起启动时路由传入 `headless: !c.local`，`emulatorArgs` 追加 `-no-window` 且 `windowsHide: true`，不在服务器 B 桌面弹窗。
+- **机器名与开机信号（`shared/src/android.ts` / `service.ts` / `device.ts`）**：
+  - `AndroidState.machine` 与 `AndroidShareInfo.machine` 同源（`peers.selfName() ?? 短主机名`）。`mirror()` 查找对端时先按名称不区分大小写匹配，未命中时刷新 peers 并支持按 `peer.url` 主机名兜底。
+  - `AndroidAvd.booted` 基于 `adb -s <serial> shell getprop sys.boot_completed === '1'`，供前端判断开机完成。
+- **临时投屏授权（`service.ts` / `server.ts`）**：
+  - `POST /api/android/share/grant` 在内存中记录 `grantUntil = now + 2 分钟`（不写盘、不改 `AndroidState.share.enabled`）。
+  - `shareAllowed() = shareEnabled() || now < grantUntil`，用于 `shareInfo()`、`peerList()` self 与 WS `/api/android/share/tunnel` 校验；每次 tunnel 接入成功续期 2 分钟。
+- **桌面客户端桥（`client/src-tauri/src/localremote.rs`）**：
+  - `validate_request` 白名单在原有 `/api/remote/:nodeId/*` 基础上精确放行：`GET /api/android/state`、`GET /api/android/remote`、`GET/POST /api/android/remote/mirror`、`DELETE /api/android/remote/mirror/<id>`（`[A-Za-z0-9-]{1,64}`）、`POST /api/components/android/parts/scrcpy/install`、`GET /api/components/android/log?from=<数字>`，读超时均为 60 秒。
+- **前端面板三种模式（`web/src/ui/android/AndroidPanel.tsx` / `web/src/core/api.ts`）**：
+  - `local`（本机页面）：全部走相对路径，保持原有行为。
+  - `remote-bridge`（远程页面 + `__cosyeeLocalRemote` 桥）：设备管理与 SDK 套件走 B；投屏列表、发起/停止投屏、A 端 scrcpy 检测与安装日志走桥到 A。运行中设备行提供「投屏 / 停止投屏」（未开持久共享时先调 `androidShareGrant`）；点击启动/冷启动/清除数据启动后在后台轮询 `booted`（面板关闭后继续，3 分钟超时）自动投屏。
+  - `remote-no-bridge`（远程无桥，如手机浏览器）：管理功能照常；投屏按钮置灰并提示「投屏需要在桌面客户端里打开」，「远程模拟器」栏同样提示，不调用投屏接口。
+
+## 踩坑
+
+- **开机完成不能用 `serial` 出现判定**：`runningAvds()` 在模拟器刚出现在 `adb devices` 时就能拿到 serial，此时系统尚未开机完成，立即拉起 scrcpy 容易失败；因此新增 `AndroidAvd.booted`（`sys.boot_completed === '1'`）作为自动投屏信号。
+
+## 关键变更
+
+- 临时投屏授权仅存内存且不改持久开关：远程用户在自己桌面点一次投屏，不应把服务器 B 的「允许其他设备投屏」永久打开；WS tunnel 接入时自动续期 2 分钟以覆盖 adb + 视频双通道建连。

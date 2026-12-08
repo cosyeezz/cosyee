@@ -36,7 +36,7 @@ paths:
 - **权限边界**：
   - `check` 和 `.rdp` 下载对远程页面开放，用于手机复制地址、下载 .rdp。
   - credential、connect、action 只允许本机调用（`fromLocal`），否则返回 403。
-  - 桌面客户端切换到远程服务器页面后，check / credential / connect / action 经 `titlebar.js` 注入的 `window.__cosyeeLocalRemote` 调 Tauri 命令 `local_remote`（`client/src-tauri/src/localremote.rs`）转发到本机 `127.0.0.1:7878`（不带 Origin）；命令内部按标题栏服务器列表（`set_servers`）校验调用页面 origin，并对路径、方法和 64KB 请求体做白名单限制。
+  - 桌面客户端切换到远程服务器页面后，远程连接（`check / credential / connect / action`）以及安卓模拟器面板的本机投屏与本机 scrcpy 安装/日志（`/api/android/state`、`/api/android/remote`、`/api/android/remote/mirror`、`DELETE /api/android/remote/mirror/:id`、`/api/components/android/parts/scrcpy/install`、`/api/components/android/log?from=<数字>`）经 `titlebar.js` 注入的 `window.__cosyeeLocalRemote` 调 Tauri 命令 `local_remote`（`client/src-tauri/src/localremote.rs`）转发到本机 `127.0.0.1:7878`（不带 Origin）；命令内部按标题栏服务器列表（`set_servers`）校验调用页面 origin，并对路径、方法和 64KB 请求体做白名单限制。
   - 被控端开启远程桌面或屏幕共享只在本机行显示 `hostStatus`；对方机器只显示指引命令，不提供远程开启。
 - **安装与更新（`startAction`）**：同一时间只允许一个后台任务，进度通过下一次 check 的 `job` 字段带回，前端每 2 秒轮询。
   - Windows 上的 RustDesk 从 GitHub 下载 MSI 安装。安装前用 GitHub digest 校验 sha256，并要求 Authenticode 状态为 Valid、签发对象 CN=Purslane；校验通过后用 UAC 提权执行 `msiexec /qn`。

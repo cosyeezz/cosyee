@@ -240,4 +240,50 @@ describe('组件部件路由', () => {
     expect((await call2('/api/components/toolkit/parts/other/login', '', true, 'GET'))?.status).toBe(404);
     expect((await u.status('offices')).id).toBe('offices');
   });
+
+  it('仅组件 android 放开远程 update 与 parts/*/install，其它组件与操作仍 403', async () => {
+    const events: string[] = [];
+    const mk = (id: ComponentAdapter['id']): ComponentAdapter => ({
+      id,
+      name: id,
+      updatedBy: 'server',
+      installable: true,
+      info: async () => ({
+        installed: true,
+        custom: false,
+        version: null,
+        latest: null,
+        updateAvailable: false,
+        checkedAt: null,
+        checkError: null,
+        busy: 0,
+        job: null,
+        parts: [{ id: 'scrcpy', name: 'scrcpy', kind: 'tool', installed: false, version: null, latest: null, updateAvailable: false, job: null }],
+      }),
+      check: async () => { events.push(`check:${id}`); },
+      update: async () => { events.push(`update:${id}`); },
+      log: () => ({ lines: [], next: 0 }),
+      parts: {
+        install: async (p) => { events.push(`install:${id}:${p}`); },
+        setEnabled: async () => {},
+      },
+    });
+    const u = new ComponentUpdater({ adapters: [mk('android'), mk('offices')], home: () => tmp });
+    const call = (pathname: string, fromLocal: boolean, query = '') =>
+      componentRoutes(u, { method: 'POST', pathname, query: new URLSearchParams(query), fromLocal });
+
+    // android 远程允许 update 与 parts/*/install
+    expect((await call('/api/components/android/update', false))?.status).toBe(200);
+    expect((await call('/api/components/android/parts/scrcpy/install', false))?.status).toBe(200);
+    expect(events).toEqual(['update:android', 'install:android:scrcpy']);
+
+    // android 其它写操作仍拒绝远程
+    expect((await call('/api/components/android/check', false))?.status).toBe(403);
+    expect((await call('/api/components/android/auto', false, 'enabled=1'))?.status).toBe(403);
+    expect((await call('/api/components/android/parts/scrcpy/enable', false, 'enabled=1'))?.status).toBe(403);
+
+    // 其它组件的 update 与 parts/*/install 仍拒绝远程
+    expect((await call('/api/components/offices/update', false))?.status).toBe(403);
+    expect((await call('/api/components/offices/parts/scrcpy/install', false))?.status).toBe(403);
+  });
 });
