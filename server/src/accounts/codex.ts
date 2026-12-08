@@ -61,8 +61,8 @@ export interface CodexAccountsDeps {
   store: StateStore;
   /** 某账号正在执行的委派任务数 */
   running?: (accountId: string) => number;
-  /** 移除账号前停止该账号的空闲进程；仍有执行中任务返回 false */
-  stopAccount?: (accountId: string) => boolean;
+  /** 移除账号前停止该账号的空闲进程；force=false 且仍有执行中任务返回 false；force=true 时强制中断 */
+  stopAccount?: (accountId: string, force?: boolean) => boolean;
   /** 重新登录后丢弃空闲进程、排空忙进程、清模型缓存 */
   resetAccount?: (accountId: string) => void;
   /** 探测登录态（通常接 pool.readAccount） */
@@ -265,11 +265,48 @@ export class CodexAccounts implements CodexAccountSource {
     return this.resolveFn() !== null;
   }
 
-  /** 当前活跃账号 id（null = 默认账号 'default'） */
+  private codexLocalIdentity(): string {
+    return this.identityHashOf(DEFAULT_ID) ?? 'local';
+  }
+
+  /** 本机默认账号是否应在列表中可见：本机目录有 auth 文件且未被用户移除（换了另一个本机账号时自动失效） */
+  isDefaultVisible(): boolean {
+    if (!hasCodexAuthFile(this.defaultHomeFn())) return false;
+    const hidden = this.deps.store.getHiddenLocalAccount('codex');
+    if (!hidden) return true;
+    return this.codexLocalIdentity() !== hidden;
+  }
+
+  private firstUsableAccount(excludeId?: string): string | null {
+    if (
+      excludeId !== DEFAULT_ID &&
+      this.isDefaultVisible() &&
+      !this.deps.store.isAccountDisabled('codex', DEFAULT_ID) &&
+      this.cache.get(DEFAULT_ID)?.loggedIn !== false
+    ) {
+      return DEFAULT_ID;
+    }
+    for (const a of this.s.list) {
+      if (a.id === excludeId) continue;
+      if (this.deps.store.isAccountDisabled('codex', a.id)) continue;
+      if (!fs.existsSync(a.dir) || !hasCodexAuthFile(a.dir)) continue;
+      if (this.cache.get(a.id)?.loggedIn === false) continue;
+      return a.id;
+    }
+    return null;
+  }
+
+  /** 某账号正在执行的委派任务数 */
+  runningCount(id: string): number {
+    return this.deps.running?.(id) ?? 0;
+  }
+
+  /** 当前活跃账号 id（null = 默认账号 'default'；default 不可见时回落第一个可用账号，都没有时仍回 'default'） */
   activeId(): string {
     const id = this.s.active;
     if (id && this.find(id)) return id;
-    return DEFAULT_ID;
+    if (this.isDefaultVisible()) return DEFAULT_ID;
+    return this.firstUsableAccount() ?? DEFAULT_ID;
   }
 
   /** CodexAccountSource.active() */
@@ -339,10 +376,17 @@ export class CodexAccounts implements CodexAccountSource {
         dirty = true;
       }
     }
+    if (!this.s.active && !this.isDefaultVisible()) {
+      const fb = this.firstUsableAccount();
+      if (fb && fb !== DEFAULT_ID) {
+        this.s.active = fb;
+        dirty = true;
+      }
+    }
     if (dirty) this.deps.store.save();
     this.cleanupOrphanDirs();
     // 恢复 Codex 订阅账号的重置探测开关
-    const allIds = [DEFAULT_ID, ...this.s.list.map((a) => a.id)];
+    const allIds = [...(this.isDefaultVisible() ? [DEFAULT_ID] : []), ...this.s.list.map((a) => a.id)];
     for (const id of allIds) {
       const dir = this.dirForMeta(id);
       if (!dir || !hasCodexAuthFile(dir)) continue;
@@ -600,7 +644,7 @@ export class CodexAccounts implements CodexAccountSource {
     };
 
     const rows = [
-      buildEntry(DEFAULT_ID, true, ''),
+      ...(this.isDefaultVisible() ? [buildEntry(DEFAULT_ID, true, '')] : []),
       ...this.s.list.map((a) => buildEntry(a.id, false, a.label, a)),
     ].map((r, idx) => ({ ...r, idx }));
 
@@ -618,11 +662,8 @@ export class CodexAccounts implements CodexAccountSource {
     for (const r of ordered) {
       if (r.hash) {
         if (seen.has(r.hash)) {
-          // 默认账号绝不隐藏（如果与非默认当前账号重复，非默认已排在前面；默认账号保留在列表或仅非默认被隐藏）
-          if (!r.entry.isDefault) {
-            hiddenIds.push(r.entry.id);
-            continue;
-          }
+          hiddenIds.push(r.entry.id);
+          continue;
         }
         seen.add(r.hash);
       }
@@ -640,8 +681,10 @@ export class CodexAccounts implements CodexAccountSource {
     const refresh = Boolean(opts.refresh);
     // 后台触发探测（单飞，不阻塞返回）
     if (opts.probe !== false) {
-      const def = this.defaultRef();
-      if (hasCodexAuthFile(def.dir!) || refresh) void this.triggerProbe(def, refresh);
+      if (this.isDefaultVisible()) {
+        const def = this.defaultRef();
+        void this.triggerProbe(def, refresh);
+      }
       for (const a of this.s.list) {
         if (hasCodexAuthFile(a.dir) || refresh) {
           void this.triggerProbe({ id: a.id, dir: a.dir, label: a.label }, refresh);
@@ -673,6 +716,10 @@ export class CodexAccounts implements CodexAccountSource {
     return this.serial(async () => {
       if (this.deps.store.isAccountDisabled('codex', id)) throw new HttpError(400, '该账号已停用，先启用再切换');
       if (id === DEFAULT_ID) {
+        if (!hasCodexAuthFile(this.defaultHomeFn()) || this.cache.get(DEFAULT_ID)?.loggedIn === false) {
+          throw new HttpError(400, '该账号还没有登录');
+        }
+        if (!this.isDefaultVisible()) throw new HttpError(404, '账号不存在');
         if (this.s.active === null) return;
         this.s.active = null;
         this.deps.store.save();
@@ -699,14 +746,34 @@ export class CodexAccounts implements CodexAccountSource {
     this.notify();
   }
 
-  private async removeOne(id: string): Promise<void> {
-    if (id === DEFAULT_ID) throw new HttpError(400, '默认账号不能移除');
+  private async removeOne(id: string, force = false): Promise<void> {
+    if (id === DEFAULT_ID) {
+      if (!this.isDefaultVisible()) throw new HttpError(404, '账号不存在');
+      if (this.login && this.login.target === DEFAULT_ID && this.busy()) throw new HttpError(409, '该账号正在登录');
+      const running = this.deps.running?.(DEFAULT_ID) ?? 0;
+      if (running > 0 && !force) throw new HttpError(409, `该账号有 ${running} 个委派任务正在执行，请等它们结束后再移除`);
+      if (this.deps.stopAccount && !this.deps.stopAccount(DEFAULT_ID, force)) {
+        throw new HttpError(409, '该账号还有委派任务正在执行，请等它们结束后再移除');
+      }
+      // 本机默认账号只从 Cosyee 隐藏，绝不删除本机凭据
+      this.deps.store.setHiddenLocalAccount('codex', this.codexLocalIdentity());
+      this.cache.delete(DEFAULT_ID);
+      this.resetProbe.remove(DEFAULT_ID);
+      this.lastTests.delete(DEFAULT_ID);
+      this.deps.store.clearDelegateDefaultAccount('codex', DEFAULT_ID);
+      this.deps.store.clearAccountDisabled('codex', DEFAULT_ID);
+      if (this.s.active === null) {
+        const next = this.firstUsableAccount(DEFAULT_ID);
+        this.s.active = next && next !== DEFAULT_ID ? next : null;
+      }
+      return;
+    }
     const a = this.find(id);
     if (!a) throw new HttpError(404, '账号不存在');
     if (this.login && this.login.target === id && this.busy()) throw new HttpError(409, '该账号正在登录');
     const running = this.deps.running?.(id) ?? 0;
-    if (running > 0) throw new HttpError(409, `该账号有 ${running} 个委派任务正在执行，请等它们结束后再移除`);
-    if (this.deps.stopAccount && !this.deps.stopAccount(id)) {
+    if (running > 0 && !force) throw new HttpError(409, `该账号有 ${running} 个委派任务正在执行，请等它们结束后再移除`);
+    if (this.deps.stopAccount && !this.deps.stopAccount(id, force)) {
       throw new HttpError(409, '该账号还有委派任务正在执行，请等它们结束后再移除');
     }
     await safeRemoveAccountDir(a.dir, this.accountsRootFn());
@@ -716,12 +783,15 @@ export class CodexAccounts implements CodexAccountSource {
     this.s.list = this.s.list.filter((x) => x.id !== id);
     this.deps.store.clearDelegateDefaultAccount('codex', id);
     this.deps.store.clearAccountDisabled('codex', id);
-    if (this.s.active === id) this.s.active = null;
+    if (this.s.active === id) {
+      const next = this.firstUsableAccount(id);
+      this.s.active = next && next !== DEFAULT_ID ? next : null;
+    }
   }
 
-  remove(id: string): Promise<void> {
+  remove(id: string, opts?: { force?: boolean }): Promise<void> {
     return this.serial(async () => {
-      await this.removeOne(id);
+      await this.removeOne(id, opts?.force === true);
       this.deps.store.save();
       this.notify();
     });
@@ -1086,7 +1156,7 @@ export class CodexAccounts implements CodexAccountSource {
 
     // 判重：检查默认账号 + 全部已添加账号（重登时排除目标自身）
     if (hash) {
-      if (job.target !== DEFAULT_ID && this.identityHashOf(DEFAULT_ID) === hash) {
+      if (job.target !== DEFAULT_ID && this.isDefaultVisible() && this.identityHashOf(DEFAULT_ID) === hash) {
         return fail('这个账号已经添加过了');
       }
       if (this.s.list.some((a) => a.id !== job.target && this.identityHashOf(a.id, a) === hash)) {

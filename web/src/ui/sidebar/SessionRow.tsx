@@ -6,6 +6,7 @@ import { ACTION_ICON_SIZE } from './ActionButtons';
 import { Menu } from '../menus/Menu';
 import { rowAccountText, sessionRowMenu, type RowAccountMenu } from './SessionRowMenu';
 import { Icon } from '../icons/Icon';
+import { TalkIcon } from '../flow/StatusIcons';
 import { formatLastActive } from './formatTime';
 import { PlanMark } from './PlanMark';
 import { useSessionCard, useSessionCardTarget, type SessionCardTarget } from './SessionCard';
@@ -39,9 +40,11 @@ export const SessionRow = memo(function SessionRow({
 }: SessionRowProps) {
   const hasOrigins = originCount > 0 && !!onToggleOrigins;
   const running = s.dot === 'running' || s.dot === 'waiting';
-  // 标题下方的小字：来源机器（跨机会话，列表与置顶区都显示）或工作空间（置顶区）· 账号名（会话所用账号，切换中显示目标）
-  const localMachine = useLocalMachine(Boolean(s.peer));
-  const place = s.peer ? `⇄ ${machineLabel(s.peer.machine, localMachine)}` : workspaceLabel;
+  // 标题下方的小字：来源机器（跨机委派或跨机 session_send 新建，列表与置顶区都显示）或工作空间（置顶区）· 账号名（会话所用账号，切换中显示目标）
+  const remoteMachine = s.peer?.machine ?? s.createdBy;
+  const isRemote = Boolean(remoteMachine);
+  const localMachine = useLocalMachine(isRemote);
+  const place = remoteMachine ? machineLabel(remoteMachine, localMachine) : workspaceLabel;
   const sub = [place, rowAccountText(s, account)].filter(Boolean).join(' · ');
   const [menu, setMenu] = useState<{ at?: { x: number; y: number } } | null>(null);
   const [armDelete, setArmDelete] = useState(false);
@@ -96,7 +99,19 @@ export const SessionRow = memo(function SessionRow({
         </span>
         {s.plan && <PlanMark status={s.plan.status} className="cz-sidebar__plan" />}
         <span className="cz-sidebar__row-body">
-          <span className="cz-sidebar__row-title">{displayTitle(s.title)}</span>
+          <span className="cz-sidebar__row-head">
+            {isRemote && (
+              <span className="cz-sidebar__mark cz-sidebar__mark--remote" title="跨机会话" aria-label="跨机会话">
+                <Icon name="collab-pc" size={13} />
+              </span>
+            )}
+            {s.talk && (
+              <span className="cz-sidebar__mark cz-sidebar__mark--talk" title="互动会话" aria-label="互动会话">
+                <TalkIcon size={13} className="is-still" />
+              </span>
+            )}
+            <span className="cz-sidebar__row-title">{displayTitle(s.title)}</span>
+          </span>
           {sub && <span className="cz-sidebar__row-sub">{sub}</span>}
         </span>
         {s.persistent && s.persistent > 0 ? (

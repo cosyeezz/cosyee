@@ -104,12 +104,17 @@ export interface WorkspaceGroup {
 /** 「跨机协作」组的折叠键（不对应真实目录） */
 export const COLLAB_GROUP_KEY = 'collab:';
 
+/** 是否归入「跨机协作」虚拟组：带 peer 来源，或 cwd 就在本机协作工作空间 */
+export function isCollabSession(s: SessionSummary, dir: string | null): boolean {
+  return Boolean(s.peer || (dir && samePath(s.cwd, dir)));
+}
+
 /**
- * 所有带 peer 来源的会话归入一个「跨机协作」虚拟组（顺序沿用传入顺序）；没有跨机会话时返回 null，不显示这一组。
- * dir 是本机协作目录，只用于组头悬停提示。
+ * 所有带 peer 来源或 cwd 在本机协作目录的会话归入「跨机协作」虚拟组（顺序沿用传入顺序）；没有时返回 null，不显示这一组。
+ * dir 是本机协作目录，用于匹配目录与组头悬停提示。
  */
 export function collabGroup(sessions: SessionSummary[], dir: string | null): WorkspaceGroup | null {
-  const list = sessions.filter((s) => s.peer);
+  const list = sessions.filter((s) => isCollabSession(s, dir));
   if (list.length === 0) return null;
   return { path: COLLAB_GROUP_KEY, name: '跨机协作', sessions: list, virtual: true, title: dir ?? undefined };
 }

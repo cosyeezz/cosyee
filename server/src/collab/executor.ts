@@ -11,7 +11,7 @@ import type { PeerTurnEvent, PeerTurnListener, PeerTurnStartParams } from '../cl
 import type { TurnEndInfo } from '../claude/runner.js';
 import { ClaudeUsageAdapter } from '../delegate/usage/claudeUsage.js';
 import { safePush } from '../delegate/usage/index.js';
-import { isExistingDir } from '../paths.js';
+import { isExistingDir, normalizeDir, pathKey } from '../paths.js';
 import { TERMINAL_TURN_STATES, type CollabDb, type CollabTaskRow, type CollabTurnRow, type MailInRow } from './db.js';
 import type { Mailbox } from './mailbox.js';
 
@@ -32,6 +32,8 @@ export interface CollabExecutorOptions {
   defaultConfig: () => SessionConfig;
   /** 指定 cwd 时校验目录可用（不存在 / 不是目录返回 false）；失败按永久失败回执。不传 = 只校验非空 */
   checkCwd?: (cwd: string) => boolean;
+  /** 新建非协作工作空间的执行方会话后回调（加入工作空间并刷新侧栏） */
+  onSessionCreated?: (sessionId: string, cwd: string) => void;
   now?: () => number;
 }
 
@@ -132,6 +134,7 @@ export class CollabExecutor {
   private readonly collabWorkspace: () => string;
   private readonly defaultConfig: () => SessionConfig;
   private readonly checkCwd: (cwd: string) => boolean;
+  private readonly onSessionCreated?: (sessionId: string, cwd: string) => void;
   private readonly now: () => number;
 
   private readonly trackers = new Map<string, TurnTracker>();
@@ -147,6 +150,7 @@ export class CollabExecutor {
     this.collabWorkspace = opts.collabWorkspace;
     this.defaultConfig = opts.defaultConfig;
     this.checkCwd = opts.checkCwd ?? defaultCheckCwd;
+    this.onSessionCreated = opts.onSessionCreated;
     this.now = opts.now ?? Date.now;
 
     this.mailbox.registerHandler('task.new', (mail, payload) => this.handleTaskNew(mail, payload));
@@ -280,6 +284,13 @@ export class CollabExecutor {
     } catch (e) {
       this.finishTurn(taskId, mail.turn, mail.peer, sessionId, 'error', `启动执行失败: ${errMsg(e)}`);
       return;
+    }
+
+    // 指定了非协作工作空间的目录：通知宿主加入工作空间并刷新侧栏，否则该执行方会话在侧栏不可见
+    if (pathKey(normalizeDir(cwd)) !== pathKey(normalizeDir(this.collabWorkspace()))) {
+      try {
+        this.onSessionCreated?.(sessionId, cwd);
+      } catch { /* 通知失败不影响执行 */ }
     }
 
     // 如果 startPeerTurn 没有同步推进到 running/终态，回发 queued 状态

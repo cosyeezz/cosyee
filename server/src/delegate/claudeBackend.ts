@@ -636,6 +636,7 @@ export class ClaudeBackend implements DelegateBackend {
   private readonly toolIdleMs: number;
   /** 按账号 id 统计当前运行中的无头 Claude 子代理进程数 */
   private readonly activeByAccount = new Map<string, number>();
+  private readonly activeAborters = new Map<string, Set<() => void>>();
 
   constructor(opts: ClaudeBackendOptions = {}) {
     this.fixedPath = opts.claudePath;
@@ -727,6 +728,33 @@ export class ClaudeBackend implements DelegateBackend {
     let total = 0;
     for (const n of this.activeByAccount.values()) total += n;
     return total;
+  }
+
+  /** 强制中断指定账号正在执行的 Claude 委派任务（移除账号 force 时用） */
+  stopAccount(accountId: string): void {
+    const set = this.activeAborters.get(accountId);
+    if (!set) return;
+    for (const abort of [...set]) {
+      try {
+        abort();
+      } catch { /* ignore */ }
+    }
+  }
+
+  private addAborter(accountId: string, fn: () => void): void {
+    let set = this.activeAborters.get(accountId);
+    if (!set) {
+      set = new Set();
+      this.activeAborters.set(accountId, set);
+    }
+    set.add(fn);
+  }
+
+  private removeAborter(accountId: string, fn: () => void): void {
+    const set = this.activeAborters.get(accountId);
+    if (!set) return;
+    set.delete(fn);
+    if (set.size === 0) this.activeAborters.delete(accountId);
   }
 
   /**
@@ -877,6 +905,7 @@ export class ClaudeBackend implements DelegateBackend {
       const decActiveOnce = () => {
         if (!activeTracked) return;
         activeTracked = false;
+        this.removeAborter(account.id, onAbort);
         const n = (this.activeByAccount.get(account.id) ?? 0) - 1;
         if (n > 0) this.activeByAccount.set(account.id, n);
         else this.activeByAccount.delete(account.id);
@@ -1034,6 +1063,7 @@ export class ClaudeBackend implements DelegateBackend {
 
       activeTracked = true;
       this.activeByAccount.set(account.id, (this.activeByAccount.get(account.id) ?? 0) + 1);
+      this.addAborter(account.id, onAbort);
       if (proc.pid) {
         recordChild(proc.pid, 'claude-delegate', formatSpawnCmd(spec.command, spec.args));
         try {
@@ -1204,6 +1234,7 @@ export class ClaudeBackend implements DelegateBackend {
       const decActiveOnce = () => {
         if (!activeTracked) return;
         activeTracked = false;
+        this.removeAborter(account.id, onAbort);
         const n = (this.activeByAccount.get(account.id) ?? 0) - 1;
         if (n > 0) this.activeByAccount.set(account.id, n);
         else this.activeByAccount.delete(account.id);
@@ -1405,6 +1436,7 @@ export class ClaudeBackend implements DelegateBackend {
 
       activeTracked = true;
       this.activeByAccount.set(account.id, (this.activeByAccount.get(account.id) ?? 0) + 1);
+      this.addAborter(account.id, onAbort);
       if (proc.pid) {
         recordChild(proc.pid, 'claude-delegate', formatSpawnCmd(spec.command, spec.args));
       }

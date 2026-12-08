@@ -27,9 +27,14 @@ function peer(name: string): CollabPeer {
   return { name, agent: name, url: `http://100.64.0.9:7878`, online: true };
 }
 
-function makeManager(existing: string[] = [TO, FROM], cwdOf: Record<string, string> = { [FROM]: '/work/from' }) {
+function makeManager(
+  existing: string[] = [TO, FROM],
+  cwdOf: Record<string, string> = { [FROM]: '/work/from' },
+  onSessionCreated?: (id: string, cwd: string) => void,
+) {
   const delivered: SessionMsgDelivery[] = [];
   const state = { failNext: 0 };
+  const known = new Set(existing);
   // 待交接记录：key = 发送方会话；取走即消费
   const pending = new Map<string, { account: string; model: string; effort?: 'high' }>();
   const taken: string[] = [];
@@ -44,27 +49,42 @@ function makeManager(existing: string[] = [TO, FROM], cwdOf: Record<string, stri
       pending.delete(id);
       return p;
     },
-    sessionExists: async (id: string) => existing.includes(id),
+    sessionExists: async (id: string) => known.has(id),
     cwdOfSession: async (id: string) => cwdOf[id] ?? null,
     deliverSessionMessage: async (p: SessionMsgDelivery): Promise<'ok' | 'not_found' | 'bad_cwd'> => {
       if (state.failNext > 0) {
         state.failNext -= 1;
         throw new Error('stdin 写入失败');
       }
-      if (!existing.includes(p.toId) && !p.createCwd) return 'not_found' as const;
+      const exists = known.has(p.toId);
+      const createCwd = typeof p.createCwd === 'string' ? p.createCwd.trim() : '';
+      if (!exists && !createCwd) return 'not_found' as const;
       delivered.push(p);
+      if (!exists && createCwd) {
+        known.add(p.toId);
+        onSessionCreated?.(p.toId, createCwd);
+      }
       return 'ok' as const;
     },
   };
 }
 
 function setup(
-  opts: { self?: string; peers?: Map<string, CollabPeer>; fetch?: typeof fetch; existing?: string[]; cwdOf?: Record<string, string> } = {},
+  opts: {
+    self?: string;
+    peers?: Map<string, CollabPeer>;
+    fetch?: typeof fetch;
+    existing?: string[];
+    cwdOf?: Record<string, string>;
+    collabWorkspace?: string;
+    onSessionCreated?: (id: string, cwd: string) => void;
+    onRemoteSessionCreated?: (id: string, fromMachine: string) => void;
+  } = {},
 ) {
   const db = new CollabDb(':memory:');
   const peers = makePeers(opts.self ?? 'win-a', opts.peers);
   const mailbox = new Mailbox({ db, peers, fetch: opts.fetch, backoffMs: [60_000], redispatchMs: 60_000 });
-  const manager = makeManager(opts.existing, opts.cwdOf);
+  const manager = makeManager(opts.existing, opts.cwdOf, opts.onSessionCreated);
   const logs: string[] = [];
   const messenger = new SessionMessenger({
     db,
@@ -72,6 +92,8 @@ function setup(
     peers,
     manager,
     titleOf: (id) => (id === FROM ? '我的会话' : ''),
+    collabWorkspace: () => opts.collabWorkspace ?? '/collab/ws',
+    onRemoteSessionCreated: opts.onRemoteSessionCreated,
     log: (m) => logs.push(m),
   });
   mailbox.start();
@@ -199,6 +221,62 @@ describe('session_send 新建会话', () => {
     expect(payload.create).toBe(true);
     expect(payload).not.toHaveProperty('cwd');
     expect(payload.toSession).toBe(res.sessionId);
+    mailbox.stop();
+    db.close();
+  });
+
+  it('接收端 create 且 payload 无 cwd：使用协作工作空间建会话、回调 onSessionCreated 与 onRemoteSessionCreated', async () => {
+    const created: [string, string][] = [];
+    const remoteCreated: [string, string][] = [];
+    const { mailbox, db, manager } = setup({
+      self: 'mac-b',
+      peers: new Map([['win-a', peer('win-a')]]),
+      existing: [],
+      collabWorkspace: '/collab/mac-b',
+      onSessionCreated: (id, cwd) => created.push([id, cwd]),
+      onRemoteSessionCreated: (id, m) => remoteCreated.push([id, m]),
+    });
+    const msgId = 'abcdefab-0000-4000-8000-000000000099';
+    const newId = '99999999-0000-4000-8000-000000000099';
+    mailbox.receive({
+      id: msgId,
+      from: 'win-a',
+      type: 'session.msg',
+      taskId: msgId,
+      turn: 1,
+      payload: {
+        msgId,
+        fromSession: FROM,
+        fromMachine: 'win-a',
+        fromTitle: '发起会话',
+        toSession: newId,
+        create: true,
+        text: '请帮忙查一下',
+        mode: 'steer',
+      },
+      createdAt: 1,
+    });
+    await mailbox.drainDispatch();
+    const row = db.getMailIn(msgId)!;
+    expect(row.processed_at).not.toBeNull();
+    expect(row.error).toBeNull();
+    expect(manager.delivered).toHaveLength(1);
+    expect(manager.delivered[0]).toMatchObject({ toId: newId, createCwd: '/collab/mac-b' });
+    expect(created).toEqual([[newId, '/collab/mac-b']]);
+    expect(remoteCreated).toEqual([[newId, 'win-a']]);
+    mailbox.stop();
+    db.close();
+  });
+
+  it('本机新建会话不触发 onRemoteSessionCreated', async () => {
+    const remoteCreated: [string, string][] = [];
+    const { messenger, mailbox, db } = setup({
+      onRemoteSessionCreated: (id, m) => remoteCreated.push([id, m]),
+    });
+    const res = await messenger.send(FROM, { message: '本机新建' });
+    expect(res.ok).toBe(true);
+    await mailbox.drainDispatch();
+    expect(remoteCreated).toEqual([]);
     mailbox.stop();
     db.close();
   });

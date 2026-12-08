@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { SessionSummary, Workspace } from '@cosyee/shared';
-import { COLLAB_GROUP_KEY, displayTitle, excludePinned, filterByTitle, collabGroup, groupByWorkspace, nestAcross, nestOrigins, samePath, workspaceName } from './sidebarUtil';
+import { COLLAB_GROUP_KEY, displayTitle, excludePinned, filterByTitle, collabGroup, groupByWorkspace, isCollabSession, nestAcross, nestOrigins, samePath, workspaceName } from './sidebarUtil';
 
 const mk = (id: string, title: string): SessionSummary => ({ id, cwd: 'F:\\a', title, lastActiveAt: 0, dot: null, pinned: null });
 
@@ -46,14 +46,18 @@ describe('sidebarUtil', () => {
     expect(groups.map((g) => [g.name, g.sessions.map((s) => s.id)])).toEqual([['a', ['x', 'z']], ['b', []], ['gone', ['y']]]);
   });
 
-  it('collabGroup：所有带 peer 的会话归入一组（顺序不变），没有跨机会话返回 null', () => {
+  it('collabGroup / isCollabSession：收纳带 peer 或 cwd 在协作目录的会话（顺序不变），没有则返回 null', () => {
     const p1: SessionSummary = { ...mk('1', '任务一'), peer: { machine: 'macbook', sessionId: 's-1', title: '重构路由' } };
     const p2: SessionSummary = { ...mk('2', '任务二'), peer: { machine: 'linux-box', sessionId: 's-9', title: '' } };
+    const inCollab: SessionSummary = { ...mk('4', '协作目录会话'), cwd: 'c:\\collab\\', createdBy: 'macbook' };
     const local = mk('3', '本地会话');
-    expect(collabGroup([p1, local, p2], 'C:\\collab')).toEqual({
+    expect(isCollabSession(p1, 'C:\\collab')).toBe(true);
+    expect(isCollabSession(inCollab, 'C:\\collab')).toBe(true);
+    expect(isCollabSession(local, 'C:\\collab')).toBe(false);
+    expect(collabGroup([p1, local, inCollab, p2], 'C:\\collab')).toEqual({
       path: COLLAB_GROUP_KEY,
       name: '跨机协作',
-      sessions: [p1, p2],
+      sessions: [p1, inCollab, p2],
       virtual: true,
       title: 'C:\\collab',
     });

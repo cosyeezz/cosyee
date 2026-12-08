@@ -281,4 +281,44 @@ describe('video 设置校验与持久化', () => {
     expect(reloaded.getSessionPeer(sidOk)).toBeUndefined();
     pins.dispose();
   });
+
+  it('sessionCreatedBy 校验清洗、持久化、内容不变不写盘、永久删除时清理', async () => {
+    const file = path.join(tmp, 'state-created-by.json');
+    const sidOk = '44444444-4444-4444-8444-444444444444';
+    const sidEmpty = '55555555-5555-4555-8555-555555555555';
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        sessionCreatedBy: {
+          [sidOk]: '  mac-mini  ',
+          [sidEmpty]: '   ',
+          '../bad': 'mac-mini',
+        },
+      }),
+    );
+
+    const store = new StateStore(file);
+    expect(store.getSessionCreatedBy(sidOk)).toBe('mac-mini');
+    expect(store.getSessionCreatedBy(sidEmpty)).toBeUndefined();
+    expect(store.state.sessionCreatedBy?.['../bad']).toBeUndefined();
+
+    const saveSpy = vi.spyOn(store, 'save');
+    expect(store.setSessionCreatedBy(sidOk, 'mac-mini')).toBe(false);
+    expect(saveSpy).not.toHaveBeenCalled();
+    expect(store.setSessionCreatedBy(sidOk, 'linux-box')).toBe(true);
+    expect(saveSpy).toHaveBeenCalledTimes(1);
+    await store.idle();
+
+    const reloaded = new StateStore(file);
+    expect(reloaded.getSessionCreatedBy(sidOk)).toBe('linux-box');
+
+    const dots = new DotState(reloaded);
+    const pins = new Pins(reloaded);
+    const trash = new Trash(reloaded, dots, pins);
+    trash.softDelete(sidOk, tmp, '跨机新建');
+    expect(reloaded.getSessionCreatedBy(sidOk)).toBe('linux-box');
+    await trash.purge(sidOk, async () => null);
+    expect(reloaded.getSessionCreatedBy(sidOk)).toBeUndefined();
+    pins.dispose();
+  });
 });

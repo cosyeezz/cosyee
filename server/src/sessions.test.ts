@@ -563,4 +563,90 @@ describe('detail', () => {
     expect(got?.hidden).toBe(true);
     expect(got?.skillOpt).toEqual({ target: 'skill:cosyee:browser', stage: 'struct' });
   });
+
+  it('talk 标记：识别 session_send 工具调用、收到会话间消息（含大文件中间区间）与普通文本不误报，并带出 createdBy / hasTalk', async () => {
+    const dir = path.join(tmp, 'projects', encodeCwd(CWD));
+    const sendId = '00000000-0000-4000-8000-0000000000a1';
+    const recvId = '00000000-0000-4000-8000-0000000000a2';
+    const plainId = '00000000-0000-4000-8000-0000000000a3';
+    const bigId = '00000000-0000-4000-8000-0000000000a4';
+
+    // 1. 调用了 mcp__cosyee__session_send 工具
+    fs.writeFileSync(
+      path.join(dir, `${sendId}.jsonl`),
+      [
+        JSON.stringify({ type: 'user', uuid: 'u1', message: { role: 'user', content: '通知另一个会话' } }),
+        JSON.stringify({
+          type: 'assistant', uuid: 'a1',
+          message: { role: 'assistant', content: [{ type: 'tool_use', id: 'tu1', name: 'mcp__cosyee__session_send', input: { message: 'hi' } }] },
+        }),
+      ].join('\n') + '\n',
+    );
+    // 2. 收到了会话间消息（用户消息末尾含来源行）
+    fs.writeFileSync(
+      path.join(dir, `${recvId}.jsonl`),
+      JSON.stringify({
+        type: 'user', uuid: 'u1',
+        message: { role: 'user', content: '请处理\n\n⟦会话间消息｜来自会话「主会话」｜machine: win-a｜sessionId: 11111111-1111-4111-8111-111111111111⟧' },
+      }) + '\n',
+    );
+    // 3. 普通会话仅在正文里提及关键字，不应误报为 talk
+    fs.writeFileSync(
+      path.join(dir, `${plainId}.jsonl`),
+      [
+        JSON.stringify({ type: 'user', uuid: 'u1', message: { role: 'user', content: '解释一下 mcp__cosyee__session_send 和 ⟦会话间消息｜ 的用法' } }),
+        JSON.stringify({ type: 'assistant', uuid: 'a1', message: { role: 'assistant', content: [{ type: 'text', text: 'mcp__cosyee__session_send 用于发消息' }] } }),
+      ].join('\n') + '\n',
+    );
+    // 4. 大文件（> 128KB），session_send 出现在中间（头尾 64KB 窗口之外）
+    const fillerLine = JSON.stringify({ type: 'assistant', uuid: 'pad', message: { role: 'assistant', content: [{ type: 'text', text: 'x'.repeat(4000) }] } });
+    const padBlock = Array.from({ length: 18 }, () => fillerLine);
+    fs.writeFileSync(
+      path.join(dir, `${bigId}.jsonl`),
+      [
+        JSON.stringify({ type: 'user', uuid: 'u1', message: { role: 'user', content: '大文件开头' } }),
+        ...padBlock,
+        JSON.stringify({
+          type: 'assistant', uuid: 'a1',
+          message: { role: 'assistant', content: [{ type: 'tool_use', id: 'tu2', name: 'mcp__cosyee__session_send', input: { message: 'mid' } }] },
+        }),
+        ...padBlock,
+        JSON.stringify({ type: 'assistant', uuid: 'a2', message: { role: 'assistant', content: [{ type: 'text', text: '大文件结尾' }] } }),
+      ].join('\n') + '\n',
+    );
+
+    const cacheFile = path.join(tmp, 'scan-cache-talk.json');
+    const sess = new Sessions(
+      new DotState(new StateStore(path.join(tmp, 'st-talk.json'))),
+      {
+        isDeleted: () => false,
+        pinKind: () => null,
+        createdByOf: (id) => (id === recvId ? 'mac-mini' : undefined),
+        hasTalk: (id) => id === 'placeholder-talk-id',
+      },
+      cacheFile,
+    );
+
+    const sendSum = await sess.get(sendId, CWD);
+    const recvSum = await sess.get(recvId, CWD);
+    const plainSum = await sess.get(plainId, CWD);
+    const bigSum = await sess.get(bigId, CWD);
+    expect(sendSum?.talk).toBe(true);
+    expect(recvSum?.talk).toBe(true);
+    expect(recvSum?.createdBy).toBe('mac-mini');
+    expect(plainSum?.talk).toBeUndefined();
+    expect(bigSum?.talk).toBe(true);
+
+    // 占位摘要也能带出 createdBy 与 hasTalk
+    const ph = sess.placeholder('placeholder-talk-id', CWD);
+    expect(ph?.talk).toBe(true);
+    const ph2 = sess.placeholder(recvId, CWD);
+    expect(ph2?.createdBy).toBe('mac-mini');
+
+    // 落盘缓存后重载应直接命中 talk: true
+    await sess.flushScanCache();
+    const reloaded = new Sessions(new DotState(new StateStore(path.join(tmp, 'st-talk2.json'))), null, cacheFile);
+    expect((await reloaded.get(bigId, CWD))?.talk).toBe(true);
+    expect((await reloaded.get(plainId, CWD))?.talk).toBeUndefined();
+  });
 });

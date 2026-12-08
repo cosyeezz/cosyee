@@ -93,8 +93,8 @@ import { PricingService } from './pricing.js';
 import { Replies } from './replies.js';
 import { startUploadSweeper } from './uploads.js';
 import { Previews } from './preview.js';
-import type { Spawner } from './reveal.js';
-import { codexDefaultAccountHome, cosyeeHome, baseClaudeHome, isSafeId } from './paths.js';
+import type { AssocProbe, Spawner } from './reveal.js';
+import { codexDefaultAccountHome, cosyeeHome, baseClaudeHome, isSafeId, normalizeDir, pathKey } from './paths.js';
 import { listLocalAgentNames, setRemoteAgentsProvider } from './delegate/agents.js';
 import { RemoteBackend } from './delegate/remote.js';
 import { CollabDb } from './collab/db.js';
@@ -179,6 +179,8 @@ export interface StartOptions {
   host?: string;
   /** 「在文件管理器中打开」用的 spawn（测试替换，默认 explorer.exe / open / xdg-open） */
   spawner?: Spawner;
+  /** Windows「用默认应用打开」前查扩展名有没有默认程序（测试替换，默认走 `cmd /c assoc`） */
+  assocProbe?: AssocProbe;
   /** 本机发来 POST /api/shutdown 时调用（见 http.ts）；不传则没有这个接口 */
   onShutdown?: () => void;
   /** 价格表来源（测试替换）；默认定期从官方页面更新，缓存放在 state.json 同目录的 pricing.json */
@@ -468,12 +470,15 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     forkSrcOf: (id) => store.state.forks[id]?.src ?? null,
     repliesOf: (id) => replies.get(id),
     peerOf: (id) => store.getSessionPeer(id),
+    createdByOf: (id) => store.getSessionCreatedBy(id),
+    hasTalk: (id) => collabDb.hasLocalTurnForSession(id),
     hiddenOf: (id) => store.getSkillOptSession(id),
     peerMsgIdsOf: (id) => [...collabDb.listInTurnMsgIdsBySession(id), ...collabDb.listLocalTurnMsgIdsBySession(id)],
     delegateEntries: (id, toolUseId) => delegateRecord.read(id, toolUseId),
     delegateUsages: (id) => delegateRecord.listUsage(id),
-    // 会话实际账号 id（会话绑定的账号 ?? 新会话默认账号）
-    accountOf: (id) => (accounts ? accounts.resolve(id).id : null),
+    // 会话实际账号 id（有绑定且账号已移除时保留原绑定 id 并标 accountMissing）
+    accountOf: (id) => (accounts ? accounts.sessionAccountState(id).id : null),
+    accountMissingOf: (id) => (accounts ? accounts.sessionAccountState(id).missing : false),
     accountSwitchingOf: (id) => manager.pendingAccountSwitch(id),
     planOf: (id) => {
       const list = store.state.plans[id];
@@ -822,6 +827,13 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   // 上次被强杀残留的后端子进程：必须在 Manager 构造（会立刻自动续跑旧会话）之前清干净
   initChildRegistry(dots.stateDir);
   await cleanupPreviousChildren().catch((e) => console.warn('清理残留子进程失败', e));
+  // 会话间消息 / 跨机委派指定目录新建的会话：非协作工作空间时自动加入工作空间并刷新侧栏（不切换用户当前所在的工作空间）；
+  // 协作工作空间不进工作空间列表（否则新建会话默认会落到协作目录），Skill 优化隐藏会话不处理
+  const onSessionCreated = (id: string, cwd: string): void => {
+    if (store.getSkillOptSession(id)) return;
+    if (pathKey(normalizeDir(cwd)) !== pathKey(normalizeDir(store.collabWorkspace()))) workspaces.add(cwd);
+    notifySidebar();
+  };
   const manager = new Manager({
     evolve,
     translations: translationStore,
@@ -1069,12 +1081,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       store.rememberModelChoice(config, account);
       store.setLastDraftAccount(account);
     },
-    // 会话间消息新建的会话：目录自动加入工作空间并刷新侧栏（不切换用户当前所在的工作空间）；Skill 优化隐藏会话不加入工作空间
-    onSessionCreated: (id, cwd) => {
-      if (store.getSkillOptSession(id)) return;
-      workspaces.add(cwd);
-      notifySidebar();
-    },
+    onSessionCreated,
     suggestAccount: (exclude) => {
       if (!accounts) return null;
       const list = accounts.list().list;
@@ -1097,6 +1104,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     sessions,
     collabWorkspace: () => store.collabWorkspace(),
     defaultConfig: () => store.state.defaults ?? { model: 'sonnet', effort: 'medium' },
+    onSessionCreated,
   });
   // 会话间消息（session_send）：Runner 的工具回调经 Manager 转到这里
   const sessionMessenger = new SessionMessenger({
@@ -1105,6 +1113,10 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     peers: collabPeers,
     manager,
     titleOf: (id) => sessions.cachedTitle(id),
+    collabWorkspace: () => store.collabWorkspace(),
+    onRemoteSessionCreated: (id, machine) => {
+      if (store.setSessionCreatedBy(id, machine)) notifySidebar();
+    },
   });
   manager.setSessionSender((fromId, args) => sessionMessenger.send(fromId, args));
   const drain = new DrainController({
@@ -1225,6 +1237,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     running: claudeRunning,
     processes: (id) => manager.processCount(id),
     stop: (match) => (match ? manager.stopAccounts(match, 5000) : manager.resetAll(5000)),
+    stopDelegate: (id) => claudeBackend.stopAccount(id),
     kiroState: (id, dir) => {
       const st = kiro?.accountState(id, dir) ?? { proxy: 'stopped' as const, error: null, credential: 'unknown' as const };
       if (!kirocliCli.installed()) return { ...st, kirocli: false, kirocliReason: KIROCLI_NOT_INSTALLED };
@@ -1308,7 +1321,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     store,
     running: (id) => acpPool.runningCount(id),
     livePids: (id) => acpPool.livePids(id),
-    stopAccount: (id) => acpPool.stopAccount(id),
+    stopAccount: (id, force) => acpPool.stopAccount(id, force),
     resetAccount: (id) => acpPool.resetAccount(id),
     onChanged: () => {
       manager.notifyAgy();
@@ -1319,7 +1332,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   codexAccounts = new CodexAccounts({
     store,
     running: (id) => codexPool.runningCount(id),
-    stopAccount: (id) => codexPool.stopAccount(id),
+    stopAccount: (id, force) => codexPool.stopAccount(id, force),
     resetAccount: (id) => codexPool.resetAccount(id),
     readAccount: (o) => codexPool.readAccount(o),
     readRateLimits: (o) => codexPool.readRateLimitsRaw(o),
@@ -1329,7 +1342,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   codebuddyAccounts = new CodeBuddyAccounts({
     store,
     running: (id) => codebuddyPool.runningCount(id),
-    stopAccount: (id) => codebuddyPool.stopAccount(id),
+    stopAccount: (id, force) => codebuddyPool.stopAccount(id, force),
     resetAccount: (id) => codebuddyPool.resetAccount(id),
     onChanged: () => notifyCodeBuddyChanged(),
     creditsOf: (id) => checkin?.getBalanceSnapshot(id) ?? null,
@@ -1369,7 +1382,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   dshAccounts = new DshAccounts({
     store,
     running: (id) => dshPool.runningCount(id),
-    stopAccount: (id) => dshPool.stopAccount(id),
+    stopAccount: (id, force) => dshPool.stopAccount(id, force),
     resetAccount: (id) => dshPool.resetAccount(id),
     onChanged: () => notifyDshChanged(),
   });
@@ -1377,6 +1390,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   piAccounts = new PiAccounts({
     store,
     resetAccount: (id) => piBackend.invalidate(id),
+    stopAccount: (id) => piBackend.stopAccount(id),
     onChanged: () => {
       piBackend.invalidate();
       notifyPiChanged();
@@ -1634,6 +1648,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     toolStats,
     compactStats,
     spawner: opts.spawner,
+    assocProbe: opts.assocProbe,
     authToken: opts.authToken,
     agentToken,
     host: bindHost,

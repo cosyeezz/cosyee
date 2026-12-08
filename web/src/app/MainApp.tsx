@@ -700,18 +700,15 @@ export function MainApp() {
   /** 当前工作空间的会话 */
   const sessions = useMemo(() => (cwd ? sessionMap[pathKey(cwd)] ?? [] : []), [sessionMap, cwd]);
   /** 所有工作空间的会话（侧栏分组用；当前工作空间不在列表里时也算上） */
-  // 跨机协同：别的机器委派过来的会话落在本机的协同工作空间里；它不在工作空间列表时也读进来，但只取带 peer 来源的会话
+  // 跨机协同：协作工作空间不进工作空间列表，但其中全部会话都读进来，归入侧栏「跨机协作」组
   const [collabDir, setCollabDir] = useState<string | null>(null);
   const collabDirRef = useRef<string | null>(null);
   collabDirRef.current = collabDir;
   const allSessions = useMemo(() => {
     const dirs = wsState.list.map((w) => w.path);
     if (cwd && !dirs.some((d) => samePath(d, cwd))) dirs.push(cwd);
-    const out = dirs.flatMap((d) => sessionMap[pathKey(d)] ?? []);
-    if (collabDir && !dirs.some((d) => samePath(d, collabDir))) {
-      for (const s of sessionMap[pathKey(collabDir)] ?? []) if (s.peer) out.push(s);
-    }
-    return out;
+    if (collabDir && !dirs.some((d) => samePath(d, collabDir))) dirs.push(collabDir);
+    return dirs.flatMap((d) => sessionMap[pathKey(d)] ?? []);
   }, [sessionMap, wsState.list, cwd, collabDir]);
   /** 对每个工作空间缓存的会话列表做同一个改动（比如清掉蓝点、改标题） */
   const mapSessions = useCallback((fn: (l: SessionSummary[]) => SessionSummary[]) => {
@@ -2521,7 +2518,10 @@ export function MainApp() {
             terminal: (path: string) => { api.openTerminalAt({ session: selId, cwd: selDir, path }).catch((e) => flash(`打开终端失败：${errText(e)}`)); },
             openLocal: (path: string) => {
               api.openFile({ session: selId, cwd: selDir, path }).then(
-                (r) => { if (r.revealed) flash('可执行文件和脚本不直接运行，已在文件管理器中显示'); },
+                (r) => {
+                  if (r.noHandler) flash('没有能打开这种文件的程序，已取消打开（不会弹「选择打开方式」窗口）');
+                  else if (r.revealed) flash('可执行文件和脚本不直接运行，已在文件管理器中显示');
+                },
                 (e) => flash(`打开文件失败：${errText(e)}`),
               );
             },

@@ -66,7 +66,7 @@ export interface AgyAccountsDeps {
   /** 某账号当前存活的 agy acp 委派进程 pid（有则优先直接读其 language server，不再另起探测进程） */
   livePids?: (accountId: string) => number[];
   /** 移除账号前停止该账号的空闲进程；仍有执行中任务返回 false */
-  stopAccount?: (accountId: string) => boolean;
+  stopAccount?: (accountId: string, force?: boolean) => boolean;
   /** 重新登录后丢弃空闲进程、排空忙进程、清模型缓存 */
   resetAccount?: (accountId: string) => void;
   /** 账号列表 / 当前账号 / 额度或套餐变化时回调 */
@@ -1222,14 +1222,19 @@ export class AgyAccounts {
     this.deps.onChanged?.();
   }
 
+  /** 某账号正在执行的委派任务数 */
+  runningCount(id: string): number {
+    return this.deps.running?.(id) ?? 0;
+  }
+
   /** 实际移除单个账号（需在 serial 内调用；不落盘、不发通知）。移除当前账号后改用剩下最早添加的 */
-  private async removeOne(id: string): Promise<void> {
+  private async removeOne(id: string, force = false): Promise<void> {
     const a = this.find(id);
     if (!a) throw new HttpError(404, '账号不存在');
     if (this.login && this.login.target === id && this.busy()) throw new HttpError(409, '该账号正在登录');
     const running = this.deps.running?.(id) ?? 0;
-    if (running > 0) throw new HttpError(409, `该账号有 ${running} 个委派任务正在执行，请等它们结束后再移除`);
-    if (this.deps.stopAccount && !this.deps.stopAccount(id)) {
+    if (running > 0 && !force) throw new HttpError(409, `该账号有 ${running} 个委派任务正在执行，请等它们结束后再移除`);
+    if (this.deps.stopAccount && !this.deps.stopAccount(id, force)) {
       throw new HttpError(409, '该账号还有委派任务正在执行，请等它们结束后再移除');
     }
     await this.waitDirCleanups(a.dir);
@@ -1243,10 +1248,10 @@ export class AgyAccounts {
     this.syncActive();
   }
 
-  /** 移除账号：正在登录、有执行中任务 409；先停空闲进程再安全删目录 */
-  remove(id: string): Promise<void> {
+  /** 移除账号：正在登录 409；有执行中任务时默认 409，force:true 则先中断再移除 */
+  remove(id: string, opts?: { force?: boolean }): Promise<void> {
     return this.serial(async () => {
-      await this.removeOne(id);
+      await this.removeOne(id, opts?.force === true);
       this.deps.store.save();
       this.deps.onChanged?.();
     });

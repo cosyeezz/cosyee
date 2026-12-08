@@ -67,8 +67,8 @@ export interface RowModel {
   /** 展开后的详情：说明行 + 各窗口额度 */
   detail: ReactNode;
   menu: RowMenuItem[];
-  /** 移除：确认问句 / 补充说明 / 不能移除的原因 / 执行 */
-  remove: { confirmText: string; note: string; block: string | null; onConfirm: () => void };
+  /** 移除：确认问句 / 补充说明 / 执行（有执行中任务时传 force:true） */
+  remove: { confirmText: string; note: string; onConfirm: (force?: boolean) => void };
   /** 正在改名 / 改类型：替换名字那一块 */
   editing?: ReactNode;
   /** 类型标签（API 分组用） */
@@ -99,26 +99,47 @@ function Meter({ s }: { s: RowSummary }) {
   return null;
 }
 
+/** 移除确认的占用状态（由 AccountManager 查询 /api/account-usage 后传入） */
+export interface RemoveUsageState {
+  loading: boolean;
+  /** 格式化后的占用说明条；空数组表示无占用 */
+  lines: string[];
+  /** 是否有正在执行的会话或委派任务（决定按钮文案为「停止并移除」且传 force:true） */
+  hasRunning: boolean;
+}
+
 /** 移除确认：在行内展开（菜单项没有可锚定的按钮），Esc / 点外面 / 取消都收起，不关外层面板 */
-function RemoveConfirm({ model, onCancel }: { model: RowModel; onCancel: () => void }) {
+function RemoveConfirm({ model, usage, onCancel }: { model: RowModel; usage?: RemoveUsageState | null; onCancel: () => void }) {
   const ref = useRef<HTMLDivElement>(null);
   useDismiss(true, ref, onCancel);
+  const loading = !!usage?.loading;
+  const lines = usage?.lines ?? [];
+  const hasRunning = !!usage?.hasRunning;
   return (
     <div ref={ref} className="cz-am-confirm" role="dialog" aria-label={model.remove.confirmText}>
       <div className="cz-am-confirm__text">{model.remove.confirmText}</div>
+      {loading && <div className="cz-am-confirm__note">正在检查占用…</div>}
+      {!loading && lines.length > 0 && (
+        <ul className="cz-am-confirm__usage">
+          {lines.map((line) => (
+            <li key={line}>{line}</li>
+          ))}
+        </ul>
+      )}
       <div className="cz-am-confirm__note">{model.remove.note}</div>
       <div className="cz-am-confirm__btns">
-        <button type="button" className="cz-sidebar__confirm-btn" autoFocus onClick={onCancel}>取消</button>
-        <button
-          type="button"
-          className="cz-sidebar__confirm-btn cz-sidebar__confirm-btn--danger"
+        <Button size="sm" autoFocus onClick={onCancel}>取消</Button>
+        <Button
+          variant="danger"
+          size="sm"
+          disabled={loading}
           onClick={() => {
             onCancel();
-            model.remove.onConfirm();
+            model.remove.onConfirm(hasRunning);
           }}
         >
-          移除
-        </button>
+          {hasRunning ? '停止并移除' : '移除'}
+        </Button>
       </div>
     </div>
   );
@@ -181,11 +202,12 @@ function RowMenu({ title, items }: { title: string; items: RowMenuItem[] }) {
   );
 }
 
-export function AccountRow({ model: m, open, onToggle, removing, onCancelRemove }: {
+export function AccountRow({ model: m, open, onToggle, removing, removeUsage, onCancelRemove }: {
   model: RowModel;
   open: boolean;
   onToggle: () => void;
   removing: boolean;
+  removeUsage?: RemoveUsageState | null;
   onCancelRemove: () => void;
 }) {
   const eyeOn = m.shown && m.hasQuota;
@@ -263,7 +285,7 @@ export function AccountRow({ model: m, open, onToggle, removing, onCancelRemove 
           <RowMenu title={m.title} items={m.menu} />
         </span>
       </div>
-      {removing && <RemoveConfirm model={m} onCancel={onCancelRemove} />}
+      {removing && <RemoveConfirm model={m} usage={removeUsage} onCancel={onCancelRemove} />}
       {open && !m.editing && (
         <div className="cz-am-detail">
           {m.detail}

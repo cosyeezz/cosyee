@@ -71,6 +71,8 @@ export interface PiAccountsDeps {
   onChanged?: () => void;
   /** 重新登录 / 移除后丢掉该账号的模型缓存 */
   resetAccount?: (accountId: string) => void;
+  /** 强制移除前中断正在执行的委派任务 */
+  stopAccount?: (accountId: string) => void | Promise<void>;
   /** 测试替换 */
   resolvePi?: () => PiInfo | null;
   accountsRoot?: () => string;
@@ -404,25 +406,34 @@ export class PiAccounts implements PiAccountSource {
     this.notify();
   }
 
-  private async removeOne(id: string): Promise<void> {
+  private async removeOne(id: string, force = false): Promise<void> {
     const a = this.find(id);
     if (!a) throw new HttpError(404, '账号不存在');
     if (this.login && this.login.target === id && this.busy()) throw new HttpError(409, '该账号正在登录');
     const running = this.running(id);
-    if (running > 0) throw new HttpError(409, `该账号有 ${running} 个委派任务正在执行，请等它们结束后再移除`);
+    if (running > 0) {
+      if (!force) throw new HttpError(409, `该账号有 ${running} 个委派任务正在执行，请等它们结束后再移除`);
+      await this.deps.stopAccount?.(id);
+      this.runningCount.delete(id);
+    }
     await safeRemoveAccountDir(a.dir, this.rootFn());
     this.authErrors.delete(id);
     this.lastTests.delete(id);
     this.s.list = this.s.list.filter((x) => x.id !== id);
     this.deps.store.clearDelegateDefaultAccount('pi', id);
     this.deps.store.clearAccountDisabled('pi', id);
-    if (this.s.active === id) this.s.active = null;
+    if (this.s.active === id) {
+      const next = this.s.list.find(
+        (x) => !this.deps.store.isAccountDisabled('pi', x.id) && this.loggedIn(x.id) === true,
+      );
+      this.s.active = next ? next.id : null;
+    }
     this.deps.resetAccount?.(id);
   }
 
-  remove(id: string): Promise<void> {
+  remove(id: string, opts?: { force?: boolean }): Promise<void> {
     return this.serial(async () => {
-      await this.removeOne(id);
+      await this.removeOne(id, opts?.force === true);
       this.deps.store.save();
       this.notify();
     });

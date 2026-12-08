@@ -1615,17 +1615,25 @@ export class CodexPool {
     return { stopped: true, running };
   }
 
-  /** 移除账号前结束该账号所有空闲进程；仍有执行中任务则不动并返回 false */
-  stopAccount(accountId: string): boolean {
+  /** 移除账号前结束该账号所有空闲进程；force=false 且仍有执行中任务时不动并返回 false；force=true 时强制中断 */
+  stopAccount(accountId: string, force = false): boolean {
     const targets: CwdPool[] = [];
     for (const bucket of this.buckets.values()) {
       if (bucket.accountId !== accountId) continue;
-      if (bucket.waiters.length > 0) return false;
-      for (const p of bucket.procs) if (!p.dead && (p.busy || p.slots > 0)) return false;
+      if (!force) {
+        if (bucket.waiters.length > 0) return false;
+        for (const p of bucket.procs) if (!p.dead && (p.busy || p.slots > 0)) return false;
+      }
       targets.push(bucket);
     }
     const err = new Error('账号已移除');
-    for (const bucket of targets) for (const p of [...bucket.procs]) if (!p.dead) p.shutdown(err);
+    for (const bucket of targets) {
+      if (force && bucket.waiters.length > 0) {
+        const ws = bucket.waiters.splice(0);
+        for (const w of ws) w.reject(err);
+      }
+      for (const p of [...bucket.procs]) if (!p.dead) p.shutdown(err);
+    }
     this.clearModelCache(accountId);
     return true;
   }

@@ -20,7 +20,7 @@ import { SearchRow } from './SearchRow';
 import { SessionCardProvider, useSessionCard } from './SessionCard';
 import { SessionRow } from './SessionRow';
 import type { RowAccountMenu } from './SessionRowMenu';
-import { collabGroup, displayTitle, excludeHidden, excludePinned, filterByTitle, groupByWorkspace, nestAcross, samePath, type OriginNest, workspaceName } from './sidebarUtil';
+import { collabGroup, displayTitle, excludeHidden, excludePinned, filterByTitle, groupByWorkspace, isCollabSession, nestAcross, samePath, type OriginNest, workspaceName } from './sidebarUtil';
 import { usePendingSelect } from './usePendingSelect';
 import { LiquidCapsule } from '../motion/LiquidCapsule';
 import './Sidebar.css';
@@ -103,10 +103,10 @@ export const Sidebar = memo(function Sidebar({
 
   const pinnedShown = useMemo(() => filterByTitle(excludeHidden(pinned), query), [pinned, query]);
   const searching = query.trim() !== '';
-  // 先去掉隐藏会话与置顶、按标题过滤；本机会话按工作空间分组，跨机会话全部归入「跨机协作」一组排在最后；搜索时没有匹配的分组整组隐藏
+  // 先去掉隐藏会话与置顶、按标题过滤；本机会话按工作空间分组（排除归入跨机协作组的会话），跨机 / 协作目录会话全部归入「跨机协作」一组排在最后；搜索时没有匹配的分组整组隐藏
   const groups = useMemo(() => {
     const visible = filterByTitle(excludePinned(excludeHidden(sessions), pinned), query);
-    const wsGroups = groupByWorkspace(visible.filter((s) => !s.peer), workspaces).filter(
+    const wsGroups = groupByWorkspace(visible.filter((s) => !isCollabSession(s, collabDir)), workspaces).filter(
       (g) => !searching || g.sessions.length > 0,
     );
     const collab = collabGroup(visible, collabDir);

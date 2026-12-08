@@ -128,6 +128,10 @@ export interface SessionMessengerOptions {
   manager: SessionMsgManager;
   /** 发送方会话的标题（缓存值；没有返回空串） */
   titleOf: (sessionId: string) => string;
+  /** 本机协作工作空间：跨机新建会话且 payload 未给 cwd 时使用 */
+  collabWorkspace: () => string;
+  /** 其他机器经 session_send 新建会话成功时的回调（记录来源机器名） */
+  onRemoteSessionCreated?: (sessionId: string, fromMachine: string) => void;
   log?: (msg: string) => void;
 }
 
@@ -162,6 +166,8 @@ export class SessionMessenger {
   private readonly peers: SessionMsgPeers;
   private readonly manager: SessionMsgManager;
   private readonly titleOf: (sessionId: string) => string;
+  private readonly collabWorkspace: () => string;
+  private readonly onRemoteSessionCreated?: (sessionId: string, fromMachine: string) => void;
   private readonly log: (msg: string) => void;
   private readonly unsubFailed: () => void;
 
@@ -171,6 +177,8 @@ export class SessionMessenger {
     this.peers = opts.peers;
     this.manager = opts.manager;
     this.titleOf = opts.titleOf;
+    this.collabWorkspace = opts.collabWorkspace;
+    this.onRemoteSessionCreated = opts.onRemoteSessionCreated;
     this.log = opts.log ?? ((m) => console.warn(`[session_send] ${m}`));
     this.mailbox.registerHandler('session.msg', (mail, payload) => this.handleMsg(mail, payload));
     this.mailbox.registerHandler('session.msg.failed', (mail, payload) => this.handleFailed(mail, payload));
@@ -260,10 +268,13 @@ export class SessionMessenger {
     const text = asStr(raw.text);
     const mode = raw.mode === 'queue' ? 'queue' : 'steer';
     const creating = raw.create === true;
+    const rawCwd = typeof raw.cwd === 'string' ? raw.cwd.trim() : '';
     // 新建会话时缺 cwd = 对方用协作工作空间；给了就按它建，不可用则永久失败，不悄悄换目录
-    const cwd = typeof raw.cwd === 'string' ? raw.cwd.trim() : '';
+    const cwd = creating ? rawCwd || this.collabWorkspace() : rawCwd;
+    const selfName = this.peers.selfName().toLowerCase();
+    const isSelf = mail.peer.toLowerCase() === selfName;
     // 交接设置只信本机发来的：跨机消息不能指定本机新会话的账号 / 模型
-    const handoff = creating && mail.peer.toLowerCase() === this.peers.selfName().toLowerCase() ? parseHandoff(raw.handoff) : null;
+    const handoff = creating && isSelf ? parseHandoff(raw.handoff) : null;
 
     if (!isSessionUuid(msgId) || !isSafeId(toSession) || !text.trim()) {
       const reason = '消息格式无效';
@@ -295,7 +306,14 @@ export class SessionMessenger {
       this.log(`投递给 ${toSession} 暂时失败，稍后重试：${errMsg(e)}`);
       return 'retry';
     }
-    if (outcome === 'ok') return;
+    if (outcome === 'ok') {
+      if (creating && !isSelf && fromMachine && fromMachine.toLowerCase() !== selfName) {
+        try {
+          this.onRemoteSessionCreated?.(toSession, fromMachine);
+        } catch { /* 记录来源失败不影响消息投递 */ }
+      }
+      return;
+    }
     const reason =
       outcome === 'bad_cwd' ? `工作目录不可用：${cwd}` : creating ? '新建会话失败' : `目标会话不存在：${toSession}`;
     await this.reportFailure(mail, { msgId, toSession, reason, fromSession });

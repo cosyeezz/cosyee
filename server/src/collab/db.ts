@@ -528,6 +528,10 @@ export class CollabDb {
     return Boolean(this.db.prepare('SELECT 1 AS ok FROM local_turn WHERE msg_id = ?').get(msgId));
   }
 
+  hasLocalTurnForSession(sessionId: string): boolean {
+    return Boolean(this.db.prepare('SELECT 1 AS ok FROM local_turn WHERE session_id = ? LIMIT 1').get(sessionId));
+  }
+
   /** 列出某会话收到的会话间消息 id，供历史接口标记 fromPeer */
   listLocalTurnMsgIdsBySession(sessionId: string): string[] {
     const rows = this.db

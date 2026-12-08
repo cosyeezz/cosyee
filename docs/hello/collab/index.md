@@ -1,2 +1,2 @@
-- 跨机协作信箱：可靠投递、去重、A/B 执行与重启恢复、跨机会话置顶豁免、协同工作空间默认目录、本机作为委派目标（selfPeer、派生 id #local、信箱本机分支） → mailbox.md
-- 会话间消息 session_send：会话发消息给本机/跨机会话、不传 session_id 新建会话（cwd 默认规则）、session.msg 投递、失败通知、来源行气泡、复制标题/会话 ID、会话 id 识别显示（会话标识、输入框会话芯片）、会话往来面板（收发记录对话流） → session-send.md
+- 跨机协作信箱：可靠投递、去重、A/B 执行与重启恢复、跨机会话置顶豁免、协同工作空间默认目录（不进工作空间列表、协作组全量收纳）、本机作为委派目标（selfPeer、派生 id #local、信箱本机分支） → mailbox.md
+- 会话间消息 session_send：会话发消息给本机/跨机会话、不传 session_id 新建会话（跨机缺 cwd 用协作目录、createdBy 来源记录）、session.msg 投递、失败通知、来源行气泡、侧栏跨机/互动标记（collab-pc、TalkIcon、talk 摘要检测）、会话 id 识别显示、会话往来面板 → session-send.md

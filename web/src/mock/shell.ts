@@ -38,9 +38,12 @@ function buildSessions(cwd: string): SessionSummary[] {
     mk('s1', '实现左侧栏与工作空间切换', now - 2 * MIN, 'running', {
       config: { model: 'opus', effort: 'high' },
       account: '工作',
+      talk: true,
     }),
     mk('s2', '修复上下文面板的百分比计算', now - 35 * MIN, 'unread', {
       lastModel: 'claude-sonnet-5-5-20260101',
+      createdBy: 'mac-mini',
+      talk: true,
     }),
     // 接续会话：s3 由 s7 交给新会话而来，s7 又是 s9 写完计划后新会话执行的——侧栏 s7、s9 收在 s3 下面
     mk('s3', '重构 WebSocket 重连逻辑并补充单元测试，处理断线后的会话订阅恢复', now - 3 * HOUR, null, {
@@ -59,6 +62,13 @@ function buildSessions(cwd: string): SessionSummary[] {
     mk('s8', '', new Date(year, 0, 2, 9, 5).getTime(), null),
     mk('s9', '初始化 monorepo 骨架', new Date(year - 1, 10, 28, 21, 0).getTime(), null),
     mk('s10', 'Windows 文件选择窗口混选调研', new Date(year - 1, 6, 9, 13, 30).getTime(), null),
+    mk('s11', '跨机排查生产日志异常并整理结论', now - 15 * MIN, null, {
+      peer: { machine: 'mac-mini', sessionId: 'remote-1', title: '线上排障' },
+    }),
+    mk('s12', '同步两端协议字段与边界单测', now - 50 * MIN, 'unread', {
+      peer: { machine: 'linux-box', sessionId: 'remote-2', title: '协议对齐' },
+      talk: true,
+    }),
   ];
 }
 
@@ -219,6 +229,7 @@ export function mockPinned(): SessionSummary[] {
       pinned: 'auto',
       config: { model: 'opus', effort: 'high' },
       account: '工作',
+      talk: true,
     },
     {
       id: 'p2@attention',

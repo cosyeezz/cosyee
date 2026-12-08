@@ -217,6 +217,7 @@ export class PiBackend implements DelegateBackend {
   private readonly killFn: ((pid: number) => void) | undefined;
   private readonly now: () => number;
   private readonly abortGraceMs: number;
+  private readonly activeAborters = new Map<string, Set<() => void>>();
   private readonly idleTimeoutMs: number;
   private readonly compactTimeoutMs: number;
   private readonly modelTtlMs: number;
@@ -263,6 +264,17 @@ export class PiBackend implements DelegateBackend {
 
   available(): boolean {
     return this.availability().ok;
+  }
+
+  /** 强制中断指定账号正在执行的 Pi 委派任务（移除账号 force 时用） */
+  stopAccount(accountId: string): void {
+    const set = this.activeAborters.get(accountId);
+    if (!set) return;
+    for (const fn of [...set]) {
+      try {
+        fn();
+      } catch { /* ignore */ }
+    }
   }
 
   private routeAccount(routeAccountId?: string): PiAccountRef {
@@ -554,6 +566,18 @@ export class PiBackend implements DelegateBackend {
     const earlyAbort = new Promise<never>((_, rej) => (rejectEarly = rej));
     earlyAbort.catch(() => {});
     const onEarlyAbort = (): void => rejectEarly?.(new Error('已取消'));
+    const forceStop = (): void => {
+      aborting = true;
+      rejectEarly?.(new Error('账号已移除'));
+      proc.dispose();
+      wakeAbort?.();
+    };
+    let aborters = this.activeAborters.get(account.id);
+    if (!aborters) {
+      aborters = new Set();
+      this.activeAborters.set(account.id, aborters);
+    }
+    aborters.add(forceStop);
     o.signal.addEventListener('abort', onEarlyAbort, { once: true });
     try {
       const st = await Promise.race([proc.request('get_state', {}, 30_000), earlyAbort]);
@@ -652,6 +676,11 @@ export class PiBackend implements DelegateBackend {
       live.at = this.now();
       o.signal.removeEventListener('abort', onEarlyAbort);
       o.signal.removeEventListener('abort', onAbort);
+      const set = this.activeAborters.get(account.id);
+      if (set) {
+        set.delete(forceStop);
+        if (set.size === 0) this.activeAborters.delete(account.id);
+      }
       if (abortTimer) clearTimeout(abortTimer);
       if (idleTimer) clearInterval(idleTimer);
       proc.dispose();

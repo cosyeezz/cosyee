@@ -56,6 +56,8 @@ export interface AccountsDeps {
   processes?(account: string): number;
   /** 停止 claude 进程（不传 match = 全部，并清空与账号相关的缓存） */
   stop(match?: (accountId: string | null) => boolean): Promise<void>;
+  /** 强制中断指定账号正在执行的 Claude 委派任务（移除账号 force 时用） */
+  stopDelegate?: (accountId: string) => void;
   /**
    * 账号有变化。reset：该账号的身份变了（重新登录 / 移除），重置它的账号信息与额度缓存；
    * notify：通知前端，reload = 整页刷新，refresh = 重新拉取账号与会话列表。
@@ -318,6 +320,14 @@ function buildLocalInfo(api: ApiConfig | null, j: Record<string, unknown> | null
   };
 }
 
+/** 本机默认账号的稳定身份标识（用于记录用户移除后的隐藏状态；token 刷新不会变） */
+function claudeLocalIdentity(info: LocalInfo): string {
+  if (info.uuid) return `uuid:${info.uuid}`;
+  if (info.emailHash) return `email:${info.emailHash}`;
+  if (info.name) return `name:${info.name}`;
+  return 'local';
+}
+
 /** 某个配置目录（null = 默认账号）的本地登录信息：只读文件，不起进程。API / Kiro 账号有配置就算已登录 */
 export function localInfo(dir: string | null): LocalInfo {
   const api = readApiConfig(dir);
@@ -441,28 +451,84 @@ export class Accounts {
     return this.s.list.find((a) => a.id === id);
   }
 
+  /** 本机默认账号是否应在列表与解析中可见：必须本机已登录且未被用户移除（换了另一个本机登录身份时自动失效） */
+  isDefaultVisible(info: LocalInfo = localInfo(null)): boolean {
+    if (!info.loggedIn) return false;
+    const hidden = this.deps.store.getHiddenLocalAccount('claude');
+    if (!hidden) return true;
+    return claudeLocalIdentity(info) !== hidden;
+  }
+
+  private isStoredLoggedIn(a: StoredAccount): boolean {
+    const api = readApiConfig(a.dir);
+    if (api?.codebuddy) return this.deps.codebuddyInfo?.(api.codebuddy.accountId)?.loggedIn === true;
+    return localInfo(a.dir).loggedIn;
+  }
+
+  /** 第一个已登录且未停用的可用账号（用于 default 不可见或移除当前账号时的回落） */
+  private firstUsableAccount(
+    excludeId?: string,
+    opts?: { subscriptionOnly?: boolean },
+  ): { id: string; dir: string | null } | null {
+    if (excludeId !== DEFAULT_ID && this.isDefaultVisible() && !this.deps.store.isAccountDisabled('claude', DEFAULT_ID)) {
+      return { id: DEFAULT_ID, dir: null };
+    }
+    for (const a of this.s.list) {
+      if (a.id === excludeId) continue;
+      if (this.deps.store.isAccountDisabled('claude', a.id)) continue;
+      if (!fs.existsSync(a.dir)) continue;
+      if (opts?.subscriptionOnly && readApiConfig(a.dir)) continue;
+      if (!this.isStoredLoggedIn(a)) continue;
+      return { id: a.id, dir: a.dir };
+    }
+    return null;
+  }
+
+  /** 指定账号正在执行的会话 + 委派任务数 */
+  runningCount(id: string): number {
+    return this.deps.running(id);
+  }
+
+  /** 移除指定账号后，若它是新会话默认账号，将会回落到的下一个可用账号 id（没有为 null） */
+  nextDefaultAfterRemoving(id: string): string | null {
+    return this.firstUsableAccount(id)?.id ?? null;
+  }
+
   /** 账号 id → 配置目录（默认账号为 null）；不存在抛 404 */
   private dirOf(id: string): string | null {
-    if (id === DEFAULT_ID) return null;
+    if (id === DEFAULT_ID) {
+      if (!this.isDefaultVisible()) throw new HttpError(404, '账号不存在');
+      return null;
+    }
     const a = this.find(id);
     if (!a) throw new HttpError(404, '账号不存在');
     return a.dir;
   }
 
-  /** 当前账号的配置目录（默认账号为 null） */
+  /** 当前账号的配置目录（默认账号为 null）；default 不可见时回落到第一个可用账号，都没有时仍回 null */
   activeDir(): string | null {
     const id = this.s.active;
-    return id ? (this.find(id)?.dir ?? null) : null;
+    if (id) {
+      const a = this.find(id);
+      if (a) return a.dir;
+    }
+    if (this.isDefaultVisible()) return null;
+    return this.firstUsableAccount()?.dir ?? null;
   }
 
   activeId(): string {
-    return this.s.active ?? DEFAULT_ID;
+    const id = this.s.active;
+    if (id && this.find(id)) return id;
+    if (this.isDefaultVisible()) return DEFAULT_ID;
+    return this.firstUsableAccount()?.id ?? DEFAULT_ID;
   }
 
-  /** Claude 委派子代理当前选用的默认账号 id（账号不在时退回 'default'） */
+  /** Claude 委派子代理当前选用的默认账号 id（账号不在时回落到第一个可用账号，都没有时退回 'default'） */
   subagentClaudeId(): string {
     const id = this.deps.store.state.delegateDefaultAccounts.claude;
-    return id && this.has(id) ? id : DEFAULT_ID;
+    if (id && this.has(id)) return id;
+    if (this.isDefaultVisible()) return DEFAULT_ID;
+    return this.firstUsableAccount(undefined, { subscriptionOnly: true })?.id ?? this.firstUsableAccount()?.id ?? DEFAULT_ID;
   }
 
   private loginCache = new Map<string, { loggedIn: boolean; at: number }>();
@@ -502,14 +568,15 @@ export class Accounts {
     return !!(this.login && this.busy() && this.login.target === accountId);
   }
 
-  /** 账号是否存在（默认账号或列表里的） */
+  /** 账号是否存在（可见的默认账号或列表里的） */
   has(id: string): boolean {
-    return id === DEFAULT_ID || !!this.find(id);
+    if (id === DEFAULT_ID) return this.isDefaultVisible();
+    return !!this.find(id);
   }
 
   /** 账号的配置目录（默认账号为 null）；不存在返回 undefined */
   dirFor(id: string): string | null | undefined {
-    if (id === DEFAULT_ID) return null;
+    if (id === DEFAULT_ID) return this.isDefaultVisible() ? null : undefined;
     return this.find(id)?.dir;
   }
 
@@ -554,6 +621,13 @@ export class Accounts {
     return id && this.has(id) ? id : null;
   }
 
+  /** 会话摘要展示用：会话有绑定且绑定的账号已不存在（含被隐藏的 default）时 missing=true 且保留原绑定 id */
+  sessionAccountState(sessionId: string): { id: string; missing: boolean } {
+    const bound = this.s.sessions[sessionId];
+    if (bound && !this.has(bound)) return { id: bound, missing: true };
+    return { id: this.resolve(sessionId).id, missing: false };
+  }
+
   /** 把会话绑定到账号：发送时记下实际用的账号，草稿选号 / 换号 / 计划交接也用它（账号不存在忽略） */
   bind(sessionId: string, accountId: string): void {
     if (this.s.sessions[sessionId] === accountId || !this.has(accountId)) return;
@@ -582,15 +656,24 @@ export class Accounts {
     return this.names.map.get(id) ?? null;
   }
 
-  /** 服务启动时调用：恢复上次的当前账号（目录没了就回到默认账号），补链接并同步 MCP */
+  /** 服务启动时调用：恢复上次的当前账号（目录没了或 default 不可见时回落可用账号），补链接并同步 MCP */
   init(): void {
     let dirty = false;
-    let dir = this.activeDir();
-    if (dir && !fs.existsSync(dir)) {
-      this.s.active = null;
-      dirty = true;
-      dir = null;
+    if (this.s.active) {
+      const a = this.find(this.s.active);
+      if (!a || !fs.existsSync(a.dir)) {
+        this.s.active = null;
+        dirty = true;
+      }
     }
+    if (!this.s.active && !this.isDefaultVisible()) {
+      const fb = this.firstUsableAccount();
+      if (fb && fb.id !== DEFAULT_ID) {
+        this.s.active = fb.id;
+        dirty = true;
+      }
+    }
+    const dir = this.activeDir();
     for (const g of ['claude', 'api', 'kiro', 'kirocli'] as const) {
       const subId = this.deps.store.state.delegateDefaultAccounts[g];
       if (!subId || subId === DEFAULT_ID) continue;
@@ -603,7 +686,8 @@ export class Accounts {
     if (dirty) this.deps.store.save();
     setActiveConfigDir(dir);
     // 启动时所有账号都还没有进程：逐个补链接并同步 MCP（不只当前账号，并行运行的账号早就可能与主文件漂移）
-    for (const id of [DEFAULT_ID, ...this.s.list.map((a) => a.id)]) {
+    const initIds = [...(this.isDefaultVisible() ? [DEFAULT_ID] : []), ...this.s.list.map((a) => a.id)];
+    for (const id of initIds) {
       const d = this.dirFor(id);
       if (d === undefined) continue;
       if (d && !fs.existsSync(d)) continue; // 目录没了的账号别在 prepare 里把它重建出来
@@ -780,16 +864,17 @@ export class Accounts {
       ...(info.subscribedAt !== null ? { subscribedAt: info.subscribedAt } : {}),
       ...(info.loginExpiresAt !== null ? { loginExpiresAt: info.loginExpiresAt } : {}),
     });
-    const rows: Row[] = [
-      {
+    const rows: Row[] = [];
+    if (this.isDefaultVisible(def)) {
+      rows.push({
         idx: 0,
         createdAt: -1,
         entry: { id: DEFAULT_ID, label: '', name: def.name, plan: def.plan, loggedIn: def.loggedIn, active: active === DEFAULT_ID, isDefault: true, ...timeFields(def) },
         info: def,
         kind: 'claude',
         key: null,
-      },
-    ];
+      });
+    }
     for (let k = 0; k < items.length; k++) {
       const { a, info: i, api } = items[k]!;
       const e: AccountEntry = {
@@ -1334,20 +1419,55 @@ export class Accounts {
   }
 
   /** 实际移除单个账号（需在 serial 内调用；不落盘、不发通知） */
-  private async removeOne(id: string): Promise<void> {
-    if (id === DEFAULT_ID) throw new HttpError(400, '默认账号不能移除');
+  private async removeOne(id: string, force = false): Promise<void> {
+    if (id === DEFAULT_ID) {
+      const def = localInfo(null);
+      if (!this.isDefaultVisible(def)) throw new HttpError(404, '账号不存在');
+      if (this.login && this.login.target === DEFAULT_ID && this.busy()) throw new HttpError(409, '该账号正在登录');
+      const running = this.deps.running(DEFAULT_ID);
+      if (running > 0 && !force) throw new HttpError(409, `该账号有 ${running} 个会话正在执行，请等它们结束后再移除`);
+      const wasActive = this.activeId() === DEFAULT_ID;
+      if (running > 0) {
+        this.deps.stopDelegate?.(DEFAULT_ID);
+        await this.deps.stop((x) => (x ?? DEFAULT_ID) === DEFAULT_ID);
+      } else if ((this.deps.processes?.(DEFAULT_ID) ?? 0) > 0) {
+        await this.deps.stop((x) => (x ?? DEFAULT_ID) === DEFAULT_ID);
+      }
+      // 本机默认账号只从 Cosyee 隐藏，绝不删除或修改 ~/.claude
+      this.deps.store.setHiddenLocalAccount('claude', claudeLocalIdentity(def));
+      this.usableCache.delete(DEFAULT_ID);
+      this.resetProbe.remove(DEFAULT_ID);
+      this.lastTests.delete(DEFAULT_ID);
+      this.usageCache.delete(DEFAULT_ID);
+      this.deps.store.clearAccountDisabled('claude', DEFAULT_ID);
+      for (const g of ['claude', 'api', 'kiro', 'kirocli'] as const) {
+        if (this.deps.store.clearDelegateDefaultAccount(g, DEFAULT_ID) && g === 'claude') {
+          this.subagentClaudeError = null;
+        }
+      }
+      if (wasActive || this.s.active === null) {
+        const next = this.firstUsableAccount(DEFAULT_ID);
+        this.s.active = next ? (next.id === DEFAULT_ID ? null : next.id) : null;
+        setActiveConfigDir(this.activeDir());
+      }
+      return;
+    }
     const a = this.find(id);
     if (!a) throw new HttpError(404, '账号不存在');
-    if (id === this.activeId()) throw new HttpError(409, '不能移除当前账号（新会话默认账号），请先用其它账号开一个新会话');
     if (this.login && this.login.target === id && this.busy()) throw new HttpError(409, '该账号正在登录');
     const running = this.deps.running(id);
-    if (running > 0) throw new HttpError(409, `该账号有 ${running} 个会话正在执行，请等它们结束后再移除`);
-    if ((this.deps.processes?.(id) ?? 0) > 0) await this.deps.stop((x) => x === id);
+    if (running > 0 && !force) throw new HttpError(409, `该账号有 ${running} 个会话正在执行，请等它们结束后再移除`);
+    const wasActive = this.s.active === id || this.activeId() === id;
+    if (running > 0) {
+      this.deps.stopDelegate?.(id);
+      await this.deps.stop((x) => x === id);
+    } else if ((this.deps.processes?.(id) ?? 0) > 0) {
+      await this.deps.stop((x) => x === id);
+    }
     if (readApiConfig(a.dir)?.kiro) await this.deps.removeKiroAccount?.(id, a.dir);
     removeSubagentSpace(id, this.deps.subagentSpace);
     this.removeDir(a.dir);
     this.s.list = this.s.list.filter((x) => x.id !== id);
-    for (const [sid, acc] of Object.entries(this.s.sessions)) if (acc === id) delete this.s.sessions[sid];
     this.usableCache.delete(id);
     this.pendingSync.delete(a.dir);
     this.resetProbe.remove(id);
@@ -1359,15 +1479,20 @@ export class Accounts {
         this.subagentClaudeError = null;
       }
     }
+    if (wasActive) {
+      const next = this.firstUsableAccount(id);
+      this.s.active = next ? (next.id === DEFAULT_ID ? null : next.id) : null;
+      setActiveConfigDir(this.activeDir());
+    }
   }
 
   /**
-   * 移除添加的账号：先解除共享链接，再删配置目录（只删 accountsRoot 下的目录）。
-   * 并行模式下该账号有执行中的会话时不能移除，空闲的进程先停掉；绑定它的会话之后改用当前账号。
+   * 移除账号：本机默认账号只隐藏不删本机凭据；添加的账号先解除共享链接再删配置目录。
+   * 有执行中会话时默认 409，传 force:true 则先中断再移除；移除当前账号自动回落下一个可用账号；保留会话绑定供打开时提示重选。
    */
-  remove(id: string): Promise<void> {
+  remove(id: string, opts?: { force?: boolean }): Promise<void> {
     return this.serial(async () => {
-      await this.removeOne(id);
+      await this.removeOne(id, opts?.force === true);
       this.deps.store.save();
       this.names = null;
       this.deps.onChanged({ reset: id, notify: 'refresh' });
@@ -1542,7 +1667,7 @@ export class Accounts {
     // 同一个账号不重复添加（优先 accountUuid，缺失时用邮箱哈希兜底）
     if (info.uuid || info.emailHash) {
       const others: (string | null)[] = [];
-      if (!isDefault) others.push(null);
+      if (!isDefault && this.isDefaultVisible()) others.push(null);
       for (const a of this.s.list) if (a.id !== job.target) others.push(a.dir);
       if (others.some((d) => sameClaudeIdentity(localInfo(d), info))) {
         if (!job.target) return fail('该账号已经添加过了');

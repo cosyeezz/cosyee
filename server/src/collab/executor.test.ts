@@ -37,7 +37,11 @@ function makeFakeManager() {
   };
 }
 
-function makeHarness(opts?: { detailReply?: string | null; detailBySession?: Record<string, string | null> }) {
+function makeHarness(opts?: {
+  detailReply?: string | null;
+  detailBySession?: Record<string, string | null>;
+  onSessionCreated?: (sessionId: string, cwd: string) => void;
+}) {
   const db = new CollabDb(':memory:');
   const sentToA: MailEnvelope[] = [];
   const peerMap = new Map<string, CollabPeer>([
@@ -81,6 +85,7 @@ function makeHarness(opts?: { detailReply?: string | null; detailBySession?: Rec
     sessions: { detail: detailFn },
     collabWorkspace: () => '/collab/ws',
     defaultConfig: () => config,
+    onSessionCreated: opts?.onSessionCreated,
   });
   mailbox.start();
 
@@ -474,6 +479,41 @@ describe('CollabExecutor', () => {
     const res = h.sentToA.find((m) => m.type === 'task.result')!;
     expect(res.payload).toMatchObject({ status: 'error' });
     expect(String(res.payload.text)).toContain('工作目录不可用');
+    h.executor.stop();
+    h.mailbox.stop();
+    h.db.close();
+  });
+
+  it('task.new 指定非协作目录时回调 onSessionCreated，使用默认协作目录时不回调', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-exec-cb-'));
+    const created: [string, string][] = [];
+    const h = makeHarness({ onSessionCreated: (id, cwd) => created.push([id, cwd]) });
+
+    // 1. 不传 cwd → 默认协作目录，不触发 onSessionCreated
+    h.mailbox.receive({
+      id: 'm-cb-default',
+      from: 'win-a',
+      type: 'task.new',
+      taskId: 'dlg_cb_default',
+      turn: 1,
+      payload: { prompt: '默认目录', origin: { machine: 'win-a', sessionId: 's1', title: '' } },
+      createdAt: 1000,
+    });
+    // 2. 指定自定义目录 → 触发 onSessionCreated
+    h.mailbox.receive({
+      id: 'm-cb-custom',
+      from: 'win-a',
+      type: 'task.new',
+      taskId: 'dlg_cb_custom',
+      turn: 1,
+      payload: { prompt: '指定目录', cwd: dir, origin: { machine: 'win-a', sessionId: 's2', title: '' } },
+      createdAt: 1001,
+    });
+    await h.mailbox.drainDispatch();
+    expect(h.fakeMgr.started).toHaveLength(2);
+    expect(created).toEqual([[h.fakeMgr.started[1]!.sessionId, dir]]);
+
+    fs.rmSync(dir, { recursive: true, force: true });
     h.executor.stop();
     h.mailbox.stop();
     h.db.close();

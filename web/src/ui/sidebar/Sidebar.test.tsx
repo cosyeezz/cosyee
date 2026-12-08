@@ -253,7 +253,7 @@ describe('Sidebar', () => {
     ).toEqual([['Alpha'], ['Zed'], ['子任务 A', '子任务 D']]);
     const collab = groups[2]!;
     expect(collab.querySelector('.cz-sidebar__group-head')!.getAttribute('title')).toBe('C:\\collab');
-    expect([...collab.querySelectorAll('.cz-sidebar__row-sub')].map((e) => e.textContent)).toEqual(['⇄ macbook', '⇄ linux-box']);
+    expect([...collab.querySelectorAll('.cz-sidebar__row-sub')].map((e) => e.textContent)).toEqual(['macbook', 'linux-box']);
 
     // 跨机组头无删除按钮，普通工作空间组保留
     const bar = collab.querySelector('.cz-sidebar__group-bar')!;
@@ -285,7 +285,7 @@ describe('Sidebar', () => {
 
     const pinnedBox = document.querySelector('.cz-sidebar__pinned')!;
     expect(pinnedBox.textContent).toContain('置顶协同');
-    expect(pinnedBox.querySelector('.cz-sidebar__row-sub')!.textContent).toBe('⇄ macbook');
+    expect(pinnedBox.querySelector('.cz-sidebar__row-sub')!.textContent).toBe('macbook');
     expect(listTitles()).toEqual(['Alpha', '路由检查']);
 
     // 折叠跨机组
@@ -522,5 +522,53 @@ describe('Sidebar', () => {
     expect(titles).toContain('置顶会话');
     expect(titles).not.toContain('Skill 阶段会话');
     expect(titles).not.toContain('隐藏置顶');
+  });
+
+  it('跨机与互动标记：标题前并排（跨机在前）、小字去掉 ⇄、createdBy 显示来源机器、置顶区同样显示，协作目录会话归入跨机协作组不重复', () => {
+    const collabDir = 'C:\\collab';
+    mount(
+      <Sidebar
+        {...props({
+          collabDir,
+          sessions: [
+            s('both', '跨机又互动', { cwd: collabDir, createdBy: 'mac-mini', talk: true }),
+            s('peer-only', '跨机委派', { cwd: 'F:\\Cosyee', peer: { machine: 'linux-box', sessionId: 'r1', title: '源' } }),
+            s('talk-only', '本机互动', { cwd: 'F:\\Cosyee', talk: true }),
+            s('collab-plain', '协作目录普通会话', { cwd: collabDir }),
+          ],
+          pinned: [
+            s('pin-both', '置顶跨机互动', { cwd: 'F:\\Cosyee', pinned: 'manual', createdBy: 'mac-mini', talk: true }),
+          ],
+        })}
+      />,
+    );
+
+    const rowOf = (title: string) =>
+      [...document.querySelectorAll('.cz-sidebar__row')].find(
+        (r) => r.querySelector('.cz-sidebar__row-title')?.textContent === title,
+      )!;
+
+    // 1. 两种标记都有时并排且跨机在前
+    const bothMarks = [...rowOf('跨机又互动').querySelectorAll('.cz-sidebar__mark')].map((el) => el.getAttribute('aria-label'));
+    expect(bothMarks).toEqual(['跨机会话', '互动会话']);
+    // 小字只显示机器名，不带 ⇄
+    expect(rowOf('跨机又互动').querySelector('.cz-sidebar__row-sub')?.textContent).toBe('mac-mini');
+    expect(rowOf('跨机委派').querySelector('.cz-sidebar__row-sub')?.textContent).toBe('linux-box');
+
+    // 2. 只有互动标记
+    const talkMarks = [...rowOf('本机互动').querySelectorAll('.cz-sidebar__mark')].map((el) => el.getAttribute('aria-label'));
+    expect(talkMarks).toEqual(['互动会话']);
+
+    // 3. 置顶区同样显示两种标记
+    const pinMarks = [...rowOf('置顶跨机互动').querySelectorAll('.cz-sidebar__mark')].map((el) => el.getAttribute('aria-label'));
+    expect(pinMarks).toEqual(['跨机会话', '互动会话']);
+
+    // 4. 协作目录会话与 peer 会话全部进入「跨机协作」组，不重复出现在工作空间组
+    const collabSec = document.querySelector('section[aria-label="跨机协作"]')!;
+    const collabTitles = [...collabSec.querySelectorAll('.cz-sidebar__row-title')].map((e) => e.textContent);
+    expect(collabTitles).toEqual(['跨机又互动', '跨机委派', '协作目录普通会话']);
+    const wsSec = document.querySelector('section[aria-label="Cosyee"]')!;
+    const wsTitles = [...wsSec.querySelectorAll('.cz-sidebar__row-title')].map((e) => e.textContent);
+    expect(wsTitles).toEqual(['本机互动']);
   });
 });

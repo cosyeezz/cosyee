@@ -1,6 +1,6 @@
 // 在系统文件管理器 / 终端里打开路径。路径的授权由 http 层校验（工作空间列表 / 会话 cwd 内）；
 // 这里 spawn 一律用参数数组、不经过 shell，路径只作为参数或 cwd / 环境变量传递，从不拼进命令字符串。
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -117,12 +117,41 @@ export function isRunnableFile(
   return false;
 }
 
-export type OpenPathResult = 'opened' | 'revealed' | 'missing' | 'failed';
+/** `noHandler`：系统里没有能打开这种文件的程序（Windows 会弹「选择打开方式」窗口，这里提前拦下） */
+export type OpenPathResult = 'opened' | 'revealed' | 'missing' | 'failed' | 'noHandler';
+
+/** 查扩展名有没有默认打开程序。返回 false / undefined 都按「查不出来」处理，不阻断打开。 */
+export type AssocProbe = (file: string) => boolean | undefined;
+
+const isWin = (platform: NodeJS.Platform): boolean => platform === 'win32';
+
+/**
+ * Windows：用 `cmd /c assoc` 看扩展名有没有关联类型。无扩展名的文件（`cosyee-browser` 这种脚本）返回 false。
+ * 不用 `AssocQueryString` 的 shy 标志：注册表里有「打开方式」候选但没选定默认程序时它也会返回空串，
+ * 和「完全没有程序」分不开，误拦的概率高于收益。
+ */
+export const defaultAssocProbe: AssocProbe = (file) => {
+  const ext = path.win32.extname(file);
+  if (!ext) return false;
+  try {
+    const r = spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/c', `assoc ${ext}`], {
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 5000,
+    });
+    if (r.error || r.status !== 0) return false;
+    return /^\.\w+=/m.test(r.stdout ?? '');
+  } catch {
+    return undefined;
+  }
+};
 
 /**
  * 用系统默认应用打开路径（abs 为请求路径，real 为授权后的 realpath）：
  * - 可执行类（abs 或 real 任一命中）：不直接运行，改为在文件管理器中选中（.app 目录也是选中）；
  * - 其它目录：在文件管理器中打开；
+ * - 其它文件（Windows）：先用 assocProbe 查系统里有没有默认程序；没有就返回 noHandler、不拉 explorer——
+ *   否则会弹「Pick an app」空窗口，点几次就堆一串 OpenWith.exe；
  * - 其它文件：用默认应用打开 real 路径。
  */
 export async function openPath(
@@ -130,6 +159,7 @@ export async function openPath(
   real: string,
   spawner: Spawner = defaultSpawner,
   platform: NodeJS.Platform = process.platform,
+  assocProbe: AssocProbe = defaultAssocProbe,
 ): Promise<OpenPathResult> {
   let st: fs.Stats;
   try {
@@ -138,6 +168,7 @@ export async function openPath(
     return 'missing';
   }
   const runnable = isRunnableFile(real, st, platform) || isRunnableFile(abs, st, platform);
+  if (!runnable && !st.isDirectory() && isWin(platform) && assocProbe(real) === false) return 'noHandler';
   const c = runnable
     ? revealFileCommand(real, platform)
     : st.isDirectory()

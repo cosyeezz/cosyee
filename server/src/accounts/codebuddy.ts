@@ -185,7 +185,7 @@ interface LoginJob {
 export interface CodeBuddyAccountsDeps {
   store: StateStore;
   running?: (accountId: string) => number;
-  stopAccount?: (accountId: string) => boolean;
+  stopAccount?: (accountId: string, force?: boolean) => boolean;
   resetAccount?: (accountId: string) => void;
   onChanged?: () => void;
   /** 积分余额快照（签到服务缓存）；没有为 null */
@@ -745,13 +745,18 @@ export class CodeBuddyAccounts {
     this.deps.onChanged?.();
   }
 
-  private async removeOne(id: string): Promise<void> {
+  /** 某账号正在执行的委派任务数 */
+  runningCount(id: string): number {
+    return this.deps.running?.(id) ?? 0;
+  }
+
+  private async removeOne(id: string, force = false): Promise<void> {
     const a = this.find(id);
     if (!a) throw new HttpError(404, '账号不存在');
     if (this.login && this.login.target === id && this.busy()) throw new HttpError(409, '该账号正在登录');
     const running = this.deps.running?.(id) ?? 0;
-    if (running > 0) throw new HttpError(409, `该账号有 ${running} 个委派任务正在执行，请等它们结束后再移除`);
-    if (this.deps.stopAccount && !this.deps.stopAccount(id)) {
+    if (running > 0 && !force) throw new HttpError(409, `该账号有 ${running} 个委派任务正在执行，请等它们结束后再移除`);
+    if (this.deps.stopAccount && !this.deps.stopAccount(id, force)) {
       throw new HttpError(409, '该账号还有委派任务正在执行，请等它们结束后再移除');
     }
     await this.probing.get(id)?.catch(() => {});
@@ -766,9 +771,9 @@ export class CodeBuddyAccounts {
     this.syncActive();
   }
 
-  remove(id: string): Promise<void> {
+  remove(id: string, opts?: { force?: boolean }): Promise<void> {
     return this.serial(async () => {
-      await this.removeOne(id);
+      await this.removeOne(id, opts?.force === true);
       this.deps.store.save();
       this.deps.onChanged?.();
     });

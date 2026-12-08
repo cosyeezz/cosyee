@@ -1,6 +1,6 @@
 // 前端访问后端的唯一入口。UI 组件只调用这里的函数；开发阶段可以用 web/src/mock 下的数据代替。
 import type {
-  AccountTestResult, ResetProbeStatus, AgyAccountList, AgyResetProbeStatus, AgyTestResult, HandoffChoice, HandoffPrefs, BrowserHistoryItem, BrowserMarks, CodeBuddyAccountList, CodeBuddyLoginMethod, DshAccountList, DshLoginMethod, DelegateAccountGroup, AccountFamily, DelegateBackendId, BrowserHover, BrowserPickResult, BrowserProfileStatus, BrowserStatus, CodexAccountList, CodexLoginMethod, PiAccountList, PiLoginMethod, DelegateModelList, Account, AccountDedupeResult, AccountList, AccountLogin, ApiAuthType, ApiModelListing, ApiModelMap, Bootstrap, CliModelList, BrowseDir, ComponentId, ComponentList, ComponentStatus, ClientMsg, ContextUsage, DeletedSession, ExecResult, ExecStreamMsg, FilePreview, KiroBalance, KiroLoginMethod, KiroStatus, ModelMapOptions, LedgerBackend, LedgerSummary, LedgerSummaryRange, LedgerWindowDetail, LedgerWindowKind, LedgerWindowList, PickedItem, PreviewInfo, PriceTable, ReplyMap, ServerMsg, SessionConfig, SessionDetail, SessionSummary, SessionUsage, SessionActivity as SessionActivitySummary, SkillContent, SkillDetail, SkillMode, SkillSaveResult, SpeechKind, SpeechSettingsPatch, SpeechSettingsView, SpeechStatus, SpeechTestOptions, SpeechTestResult, SpeechUsageKind, SpeechUsageView, SubagentConfig, SubagentMode, SubagentState, ToolProfileApply, ToolProfilePatch, TtsPrepared, SubagentCost, ToolStats, RecentCalls, UsageInfo, VideoSettings, VideoStatus, Workspace,
+  AccountTestResult, AccountUsage, ResetProbeStatus, AgyAccountList, AgyResetProbeStatus, AgyTestResult, HandoffChoice, HandoffPrefs, BrowserHistoryItem, BrowserMarks, CodeBuddyAccountList, CodeBuddyLoginMethod, DshAccountList, DshLoginMethod, DelegateAccountGroup, AccountFamily, DelegateBackendId, BrowserHover, BrowserPickResult, BrowserProfileStatus, BrowserStatus, CodexAccountList, CodexLoginMethod, PiAccountList, PiLoginMethod, DelegateModelList, Account, AccountDedupeResult, AccountList, AccountLogin, ApiAuthType, ApiModelListing, ApiModelMap, Bootstrap, CliModelList, BrowseDir, ComponentId, ComponentList, ComponentStatus, ClientMsg, ContextUsage, DeletedSession, ExecResult, ExecStreamMsg, FilePreview, KiroBalance, KiroLoginMethod, KiroStatus, ModelMapOptions, LedgerBackend, LedgerSummary, LedgerSummaryRange, LedgerWindowDetail, LedgerWindowKind, LedgerWindowList, PickedItem, PreviewInfo, PriceTable, ReplyMap, ServerMsg, SessionConfig, SessionDetail, SessionSummary, SessionUsage, SessionActivity as SessionActivitySummary, SkillContent, SkillDetail, SkillMode, SkillSaveResult, SpeechKind, SpeechSettingsPatch, SpeechSettingsView, SpeechStatus, SpeechTestOptions, SpeechTestResult, SpeechUsageKind, SpeechUsageView, SubagentConfig, SubagentMode, SubagentState, ToolProfileApply, ToolProfilePatch, TtsPrepared, SubagentCost, ToolStats, RecentCalls, UsageInfo, VideoSettings, VideoStatus, Workspace,
   EvolveApplyInput, EvolveChange, EvolveGrowthOverview, EvolveIssue, EvolveIssueList, EvolveListResult, EvolveMemoryView, EvolveMetrics, EvolveProposal, EvolveReportInput, EvolveSkillRow, IssueLayer, IssueStatus, MonitorStats, ProposalDecision, NetworkFixPrompt, NetworkStatus, SessionUsageByAccount,
   SkillOptSessionRef, SkillOptView, SkillStageActionInput, SkillStageStartInput, SkillUpstreamInfo,
   TailnetAuthKey, TailnetAuthKeyInput, TailnetCredInfo, TailnetCredInput, TailnetDeviceList, TailnetOpResult, TailnetOverview, TailnetPruneResult, TransferRecord, TransferState, TransferTarget, AndroidMirror, AndroidRemoteList, AndroidState, RemoteAction, RemoteCheck, RemoteCredentialInput, RemoteResult,
@@ -389,8 +389,9 @@ export const api = {
   submitAccountCode: (loginId: string, code: string) =>
     req<{ ok: true }>('POST', `/api/accounts/login/${encodeURIComponent(loginId)}/code`, { code }),
   cancelAccountLogin: (loginId: string) => req<{ ok: true }>('POST', `/api/accounts/login/${encodeURIComponent(loginId)}/cancel`, {}),
-  /** 移除账号：该账号有执行中的会话时抛 ApiError 409 */
-  removeAccount: (id: string) => reqDetailed<{ ok: true }>('POST', '/api/accounts/remove', { id }),
+  /** 移除账号：有执行中会话且未传 force 时抛 ApiError 409；传 force:true 则先中断再移除 */
+  removeAccount: (id: string, force?: boolean) =>
+    reqDetailed<{ ok: true }>('POST', '/api/accounts/remove', force ? { id, force: true } : { id }),
   /** 删掉列表里被隐藏的重复账号（同一个账号添加了多次）；默认 / 当前 / 忙碌的条目跳过 */
   dedupeAccounts: () => req<AccountDedupeResult>('POST', '/api/accounts/dedupe', {}),
   /** 设置或清除某个账号类型的默认委派账号 */
@@ -400,6 +401,9 @@ export const api = {
       '/api/delegate-default-account',
       { group, accountId },
     ),
+  /** 查询某账号当前占用情况（执行中任务 / 绑定会话 / 新会话默认 / 委派默认），供移除确认提示 */
+  accountUsage: (family: AccountFamily, id: string) =>
+    req<AccountUsage>('GET', `/api/account-usage?family=${encodeURIComponent(family)}&id=${encodeURIComponent(id)}`),
   /** 停用 / 启用账号：停用后保持登录与刷新，但不出现在可选列表、不能切换、不参与委派 */
   setAccountDisabled: (family: AccountFamily, id: string, disabled: boolean) =>
     req<{ ok: true }>('POST', '/api/account-disabled', { family, id, disabled }),
@@ -443,7 +447,8 @@ export const api = {
   submitAgyCode: (loginId: string, code: string) =>
     req<{ ok: true }>('POST', `/api/agy-accounts/login/${encodeURIComponent(loginId)}/code`, { code }),
   cancelAgyLogin: (loginId: string) => req<{ ok: true }>('POST', `/api/agy-accounts/login/${encodeURIComponent(loginId)}/cancel`, {}),
-  removeAgyAccount: (id: string) => reqDetailed<{ ok: true }>('POST', '/api/agy-accounts/remove', { id }),
+  removeAgyAccount: (id: string, force?: boolean) =>
+    reqDetailed<{ ok: true }>('POST', '/api/agy-accounts/remove', force ? { id, force: true } : { id }),
   dedupeAgyAccounts: () => req<AccountDedupeResult>('POST', '/api/agy-accounts/dedupe', {}),
   setAgyLabel: (id: string, label: string) => req<{ ok: true }>('POST', '/api/agy-accounts/label', { id, label }),
   testAgyAccount: (id: string) => req<AgyTestResult>('POST', '/api/agy-accounts/test', { id }),
@@ -457,7 +462,8 @@ export const api = {
     reqDetailed<AccountLogin>('POST', '/api/codebuddy-accounts/login', o),
   codebuddyLogin: (loginId: string) => reqDetailed<AccountLogin>('GET', `/api/codebuddy-accounts/login/${encodeURIComponent(loginId)}`),
   cancelCodeBuddyLogin: (loginId: string) => req<{ ok: true }>('POST', `/api/codebuddy-accounts/login/${encodeURIComponent(loginId)}/cancel`, {}),
-  removeCodeBuddyAccount: (id: string) => reqDetailed<{ ok: true }>('POST', '/api/codebuddy-accounts/remove', { id }),
+  removeCodeBuddyAccount: (id: string, force?: boolean) =>
+    reqDetailed<{ ok: true }>('POST', '/api/codebuddy-accounts/remove', force ? { id, force: true } : { id }),
   dedupeCodeBuddyAccounts: () => req<AccountDedupeResult>('POST', '/api/codebuddy-accounts/dedupe', {}),
   setCodeBuddyLabel: (id: string, label: string) => req<{ ok: true }>('POST', '/api/codebuddy-accounts/label', { id, label }),
   testCodeBuddyAccount: (id: string) => req<AccountTestResult>('POST', '/api/codebuddy-accounts/test', { id }),
@@ -471,7 +477,8 @@ export const api = {
     reqDetailed<AccountLogin>('POST', '/api/dsh-accounts/login', o),
   dshLogin: (loginId: string) => reqDetailed<AccountLogin>('GET', `/api/dsh-accounts/login/${encodeURIComponent(loginId)}`),
   cancelDshLogin: (loginId: string) => req<{ ok: true }>('POST', `/api/dsh-accounts/login/${encodeURIComponent(loginId)}/cancel`, {}),
-  removeDshAccount: (id: string) => reqDetailed<{ ok: true }>('POST', '/api/dsh-accounts/remove', { id }),
+  removeDshAccount: (id: string, force?: boolean) =>
+    reqDetailed<{ ok: true }>('POST', '/api/dsh-accounts/remove', force ? { id, force: true } : { id }),
   dedupeDshAccounts: () => req<AccountDedupeResult>('POST', '/api/dsh-accounts/dedupe', {}),
   setDshLabel: (id: string, label: string) => req<{ ok: true }>('POST', '/api/dsh-accounts/label', { id, label }),
   testDshAccount: (id: string) => req<AccountTestResult>('POST', '/api/dsh-accounts/test', { id }),
@@ -483,7 +490,8 @@ export const api = {
     reqDetailed<AccountLogin>('POST', '/api/codex-accounts/login', o),
   codexLogin: (loginId: string) => reqDetailed<AccountLogin>('GET', `/api/codex-accounts/login/${encodeURIComponent(loginId)}`),
   cancelCodexLogin: (loginId: string) => req<{ ok: true }>('POST', `/api/codex-accounts/login/${encodeURIComponent(loginId)}/cancel`, {}),
-  removeCodexAccount: (id: string) => reqDetailed<{ ok: true }>('POST', '/api/codex-accounts/remove', { id }),
+  removeCodexAccount: (id: string, force?: boolean) =>
+    reqDetailed<{ ok: true }>('POST', '/api/codex-accounts/remove', force ? { id, force: true } : { id }),
   dedupeCodexAccounts: () => req<AccountDedupeResult>('POST', '/api/codex-accounts/dedupe', {}),
   setCodexLabel: (id: string, label: string) => req<{ ok: true }>('POST', '/api/codex-accounts/label', { id, label }),
   testCodexAccount: (id: string) => req<AccountTestResult>('POST', '/api/codex-accounts/test', { id }),
@@ -498,7 +506,8 @@ export const api = {
   answerPiLogin: (loginId: string, promptId: string, value: string) =>
     req<{ ok: true }>('POST', `/api/pi-accounts/login/${encodeURIComponent(loginId)}/answer`, { promptId, value }),
   cancelPiLogin: (loginId: string) => req<{ ok: true }>('POST', `/api/pi-accounts/login/${encodeURIComponent(loginId)}/cancel`, {}),
-  removePiAccount: (id: string) => reqDetailed<{ ok: true }>('POST', '/api/pi-accounts/remove', { id }),
+  removePiAccount: (id: string, force?: boolean) =>
+    reqDetailed<{ ok: true }>('POST', '/api/pi-accounts/remove', force ? { id, force: true } : { id }),
   dedupePiAccounts: () => req<AccountDedupeResult>('POST', '/api/pi-accounts/dedupe', {}),
   setPiLabel: (id: string, label: string) => req<{ ok: true }>('POST', '/api/pi-accounts/label', { id, label }),
   testPiAccount: (id: string) => req<AccountTestResult>('POST', '/api/pi-accounts/test', { id }),
@@ -596,7 +605,7 @@ export const api = {
   /** 在文件管理器中显示（文件会被选中） / 在该路径所在目录打开终端 / 用系统默认应用打开 */
   revealFile: (t: FileTarget) => req<{ ok: true }>('POST', '/api/files/reveal', { session: t.session, cwd: t.cwd, path: localPathHref(t.path) }),
   openTerminalAt: (t: FileTarget) => req<{ ok: true }>('POST', '/api/files/terminal', { session: t.session, cwd: t.cwd, path: localPathHref(t.path) }),
-  openFile: (t: FileTarget) => req<{ ok: true; revealed: boolean }>('POST', '/api/files/open', { session: t.session, cwd: t.cwd, path: localPathHref(t.path) }),
+  openFile: (t: FileTarget) => req<{ ok: true; revealed: boolean; noHandler?: boolean }>('POST', '/api/files/open', { session: t.session, cwd: t.cwd, path: localPathHref(t.path) }),
   /**
    * 在会话工作目录里运行代码块：流式模式，不限时，输出逐块交给 onOutput；
    * 结果里的 stdout / stderr 为空（输出已经随 onOutput 给过）。signal 中止请求后服务端会杀掉进程。

@@ -13,7 +13,7 @@ import type { DelegateUsageRecord } from './delegate/record.js';
 import { encodeCwdCandidates, isSafeId, isSessionUuid, projectsDir } from './paths.js';
 import type { DotState } from './state.js';
 import {
-  DetailScan, HistoryFilter, type HistoryPageMeta, type HistoryRange, type Json, type ParsedHistory, type Scan, mergeScans, newScan, parseLine, pickLastActive, pickTitle, scanLines, sliceHistoryPage, splitLines,
+  DetailScan, HistoryFilter, type HistoryPageMeta, type HistoryRange, type Json, type ParsedHistory, type Scan, hasTalkInEntry, mergeScans, newScan, parseLine, pickLastActive, pickTitle, scanLines, sliceHistoryPage, splitLines,
 } from './transcript.js';
 import { HttpError } from './workspaces.js';
 
@@ -24,7 +24,7 @@ const FORK_CHAIN_MAX = 20;
 /** 会话详情缓存上限，超出淘汰最早写入的条目 */
 const DETAIL_CACHE_MAX = 200;
 /** 摘要扫描缓存落盘版本与上限 */
-const SCAN_CACHE_VERSION = 1;
+const SCAN_CACHE_VERSION = 2;
 const SCAN_CACHE_MAX = 2000;
 const SCAN_CACHE_SAVE_DELAY_MS = 1000;
 
@@ -36,6 +36,7 @@ function isValidScan(v: unknown): v is Scan {
     if (o[k] !== undefined && typeof o[k] !== 'string') return false;
   }
   if (o.lastTs !== undefined && (typeof o.lastTs !== 'number' || !Number.isFinite(o.lastTs))) return false;
+  if (o.talk !== undefined && typeof o.talk !== 'boolean') return false;
   return true;
 }
 
@@ -303,6 +304,8 @@ export interface SessionFlags {
   translateUsageOf?(id: string): CachePoint[];
   /** 会话实际使用的账号 id（未启用多账号时返回 null / 不提供） */
   accountOf?(id: string): string | null;
+  /** 会话绑定了账号但该账号已不存在（被移除或隐藏的 default）时为 true */
+  accountMissingOf?(id: string): boolean;
   /** 会话正在进行中的单会话账号切换摘要（无则返回 null） */
   accountSwitchingOf?(id: string): { to: string; since: number } | null;
   /** 会话最近一次使用的配置（发送 / 切换时记下）；没有记录返回 null */
@@ -317,6 +320,10 @@ export interface SessionFlags {
   persistentOf?(id: string): number;
   /** 跨机协同来源（别的机器委派过来的会话）；本机会话返回 undefined / null */
   peerOf?(id: string): PeerOrigin | null | undefined;
+  /** 跨机经 session_send 新建会话的来源机器名；非跨机新建返回 undefined / null */
+  createdByOf?(id: string): string | null | undefined;
+  /** 协同库里是否有该会话收到的会话间消息（local_turn）；供新会话占位摘要与大文件快速识别 */
+  hasTalk?(id: string): boolean;
   /** 跨机协同入站任务的各轮消息 uuid（用于历史记录标记 fromPeer）；无或未启用协同库时返回空数组 */
   peerMsgIdsOf?(id: string): string[];
   /** Skill 优化阶段隐藏会话标记：非空时该会话不在左侧列表展示，summarize 带 hidden:true + skillOpt */
@@ -412,11 +419,13 @@ export class Sessions {
   }
 
   /** 账号与进行中的单会话账号切换字段 */
-  private accountField(id: string): Pick<SessionSummary, 'account' | 'accountSwitching'> {
+  private accountField(id: string): Pick<SessionSummary, 'account' | 'accountMissing' | 'accountSwitching'> {
     const a = this.flags?.accountOf?.(id);
+    const missing = this.flags?.accountMissingOf?.(id);
     const switching = this.flags?.accountSwitchingOf?.(id);
     return {
       ...(a ? { account: a } : {}),
+      ...(missing ? { accountMissing: true } : {}),
       ...(switching !== undefined ? { accountSwitching: switching } : {}),
     };
   }
@@ -524,12 +533,23 @@ export class Sessions {
       ...this.planField(id),
       ...this.persistentField(id),
       ...this.peerField(id),
+      ...this.createdByField(id),
+      ...this.talkField(id),
     };
   }
 
   private peerField(id: string): Pick<SessionSummary, 'peer'> {
     const peer = this.flags?.peerOf?.(id);
     return peer ? { peer } : {};
+  }
+
+  private createdByField(id: string): Pick<SessionSummary, 'createdBy'> {
+    const createdBy = this.flags?.createdByOf?.(id);
+    return createdBy ? { createdBy } : {};
+  }
+
+  private talkField(id: string, scan?: Scan): Pick<SessionSummary, 'talk'> {
+    return scan?.talk || this.flags?.hasTalk?.(id) ? { talk: true } : {};
   }
 
   private planField(id: string): Pick<SessionSummary, 'plan' | 'planHandoffs' | 'planFrom' | 'origin'> {
@@ -570,6 +590,8 @@ export class Sessions {
         ...this.planField(id),
         ...this.persistentField(id),
         ...this.peerField(id),
+        ...this.createdByField(id),
+        ...this.talkField(id, scan),
         ...this.hiddenField(id),
       };
     } catch {
@@ -624,6 +646,18 @@ export class Sessions {
       const head = scanLines(splitLines(headText, { dropLast: true }), newScan());
       const tail = scanLines(splitLines(tailText, { dropFirst: true }), newScan());
       scan = mergeScans(head, tail);
+      if (!scan.talk) {
+        if (hit && hit.scan.talk && st.size >= hit.size) {
+          scan.talk = true;
+        } else {
+          // 大文件头尾窗口之外的未扫区间：仅冷缓存或单次增长超过 WINDOW 时流式快扫，命中即停，结果随扫描缓存持久化
+          const gapStart = hit && st.size >= hit.size ? Math.max(0, hit.size - WINDOW) : 0;
+          const needsGap = !hit || st.size - hit.size > WINDOW;
+          if (needsGap && (await this.scanRangeForTalk(file, gapStart))) {
+            scan.talk = true;
+          }
+        }
+      }
     }
     this.cache.delete(file);
     this.cache.set(file, { mtimeMs: st.mtimeMs, size: st.size, scan });
@@ -633,6 +667,30 @@ export class Sessions {
     }
     this.scheduleSaveScanCache();
     return scan;
+  }
+
+  /** 流式快扫文件从 start 起是否有会话间互动记录：先按关键字过滤再 parseLine，命中即停。 */
+  private async scanRangeForTalk(file: string, start: number): Promise<boolean> {
+    const stream = fs.createReadStream(file, { encoding: 'utf8', ...(start > 0 ? { start } : {}) });
+    const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
+    let skipFirst = start > 0;
+    try {
+      for await (const line of rl) {
+        if (skipFirst) {
+          skipFirst = false;
+          continue;
+        }
+        if (!line.includes('mcp__cosyee__session_send') && !line.includes('⟦会话间消息｜')) continue;
+        const e = parseLine(line);
+        if (e && hasTalkInEntry(e)) return true;
+      }
+      return false;
+    } catch {
+      return false;
+    } finally {
+      rl.close();
+      stream.destroy();
+    }
   }
 
   // ───────────── 历史 / 子代理 ─────────────

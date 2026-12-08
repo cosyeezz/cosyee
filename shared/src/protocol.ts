@@ -74,6 +74,8 @@ export interface SessionSummary {
   pinned: PinKind | null;
   /** 这个会话实际使用的账号 id：会话绑定的账号 ?? 新会话默认账号 */
   account?: string | null;
+  /** 会话绑定了账号但该账号已被移除（含被隐藏的本机默认账号）时为 true；此时 account 字段给绑定的原 id */
+  accountMissing?: boolean;
   /** 正在进行中的单会话账号切换（等待安全点或切换中）；无则为 null */
   accountSwitching?: { to: string; since: number } | null;
   /** 这个会话最近一次使用的配置（发送 / 切换模型时由服务端记下）；没有记录的旧会话不带 */
@@ -92,6 +94,10 @@ export interface SessionSummary {
   persistent?: number;
   /** 跨机协同：这个会话是别的机器上的 agent 委派过来的（来源机器与来源会话）；本机自己发起的会话不带 */
   peer?: PeerOrigin;
+  /** 跨机协同：这个会话是由其他机器经 session_send 新建的（来源机器名）；本机新建或不经 session_send 新建不带 */
+  createdBy?: string;
+  /** 互动会话：会话里调用过 session_send 工具或收到过会话间消息；普通会话不带 */
+  talk?: true;
   /** 自我优化 Skill 页的阶段会话：不进左侧会话列表与置顶，只在面板里内嵌展示 */
   hidden?: boolean;
   /** 阶段会话属于哪个 skill 的哪个阶段（hidden 时带） */
@@ -388,6 +394,20 @@ export type AccountFamily = 'claude' | 'agy' | 'codex' | 'codebuddy' | 'dsh' | '
 export const ACCOUNT_FAMILIES: readonly AccountFamily[] = ['claude', 'agy', 'codex', 'codebuddy', 'dsh', 'pi'];
 export function isAccountFamily(v: unknown): v is AccountFamily {
   return typeof v === 'string' && (ACCOUNT_FAMILIES as readonly string[]).includes(v);
+}
+
+/** GET /api/account-usage 返回：账号当前占用情况（移除确认提示用） */
+export interface AccountUsage {
+  /** 正在执行的会话或委派任务数 */
+  running: number;
+  /** 绑定了该账号的会话数（仅 claude 族有，其它族为 0） */
+  boundSessions: number;
+  /** 是否为新会话默认账号（仅 claude 族可能为 true） */
+  isDefault: boolean;
+  /** 移除新会话默认账号后会回落到的下一个可用账号 id（没有则为 null；isDefault 为 true 时带） */
+  nextDefault?: string | null;
+  /** 它是哪些委派组的默认账号 */
+  delegateDefault: DelegateAccountGroup[];
 }
 
 /**

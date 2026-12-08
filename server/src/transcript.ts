@@ -1,7 +1,7 @@
 // 会话记录 jsonl 的纯函数：行解析、标题 / 活动时间提取、历史过滤。
 // 规则来自 spike/FINDINGS2.md（B2）。这里不做 IO，方便单测。
 import { StringDecoder } from 'node:string_decoder';
-import { AUTO_CONTINUE_TEXT, cachePointOf, pushCachePoint, stripHandoff, type CachePoint, type CompactMark, type SessionDetail } from '@cosyee/shared';
+import { AUTO_CONTINUE_TEXT, cachePointOf, pushCachePoint, splitSessionMsgs, stripHandoff, type CachePoint, type CompactMark, type SessionDetail } from '@cosyee/shared';
 import { stripSkillBlock } from './skillMention.js';
 
 /** 去掉宿主附在用户消息里、只给模型看的部分（skill 正文、计划交接要求），还原用户原文 */
@@ -74,6 +74,8 @@ export interface Scan {
   lastTs?: number;
   /** 主线程最后一条 assistant 消息的模型（message.model，原始 id；<synthetic> 不算） */
   model?: string;
+  /** 是否调用过 mcp__cosyee__session_send 工具或收到过会话间消息（⟦会话间消息｜） */
+  talk?: boolean;
 }
 
 export function newScan(): Scan {
@@ -122,6 +124,44 @@ export function realUserText(e: Json): { text: string; command: boolean } | null
 }
 
 const TS_TYPES = new Set(['user', 'assistant', 'system', 'attachment']);
+const SESSION_SEND_TOOL = 'mcp__cosyee__session_send';
+
+/** 判断单条 jsonl 记录是否包含会话间互动（调用 session_send 工具，或用户/排队消息含会话间消息来源行） */
+export function hasTalkInEntry(e: Json): boolean {
+  if (e.isSidechain) return false;
+  const type = e.type;
+  if (type === 'assistant') {
+    const content = e.message?.content;
+    if (!Array.isArray(content)) return false;
+    for (const b of content) {
+      if (b && typeof b === 'object' && b.type === 'tool_use' && b.name === SESSION_SEND_TOOL) return true;
+    }
+    return false;
+  }
+  if (type === 'user') {
+    if (e.isMeta || e.isCompactSummary) return false;
+    const c = e.message?.content;
+    let text = '';
+    if (typeof c === 'string') text = c;
+    else if (Array.isArray(c)) {
+      if (c.some((b: Json) => b && b.type === 'tool_result')) return false;
+      text = c.filter((b: Json) => b && b.type === 'text' && typeof b.text === 'string').map((b: Json) => b.text).join('\n');
+    } else return false;
+    return text.includes('⟦会话间消息｜') && splitSessionMsgs(text).length > 0;
+  }
+  if (type === 'attachment') {
+    const a = e.attachment;
+    if (!a || a.type !== 'queued_command' || a.commandMode !== 'prompt') return false;
+    const text =
+      typeof a.prompt === 'string'
+        ? a.prompt
+        : Array.isArray(a.prompt)
+          ? a.prompt.filter((b: Json) => b?.type === 'text' && typeof b.text === 'string').map((b: Json) => b.text).join('\n')
+          : '';
+    return text.includes('⟦会话间消息｜') && splitSessionMsgs(text).length > 0;
+  }
+  return false;
+}
 
 /** 扫描若干行，累积进 into。标题类取最后一条；cwd / firstPrompt 取第一条。 */
 export function scanLines(lines: string[], into: Scan = newScan()): Scan {
@@ -138,6 +178,7 @@ export function scanLines(lines: string[], into: Scan = newScan()): Scan {
     }
     if (!into.cwd && typeof e.cwd === 'string' && e.cwd) into.cwd = e.cwd;
     if ((type === 'user' || type === 'assistant') && !e.isSidechain) into.hasMessages = true;
+    if (!into.talk && hasTalkInEntry(e)) into.talk = true;
     if (type === 'assistant' && !e.isSidechain && typeof e.message?.model === 'string' && e.message.model && !e.message.model.startsWith('<')) {
       into.model = e.message.model;
     }
@@ -169,6 +210,7 @@ export function mergeScans(head: Scan, tail: Scan): Scan {
     aiTitle: tail.aiTitle ?? head.aiTitle,
     lastTs: tail.lastTs ?? head.lastTs,
     model: tail.model ?? head.model,
+    ...(head.talk || tail.talk ? { talk: true } : {}),
   };
 }
 

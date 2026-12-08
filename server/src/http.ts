@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import zlib from 'node:zlib';
-import { EXEC_CODE_LIMIT, ISSUE_LAYERS, SKILL_MODES, SUBAGENT_MODES, isAccountFamily, isDelegateAccountGroup, snippetShell, type Account, type CollabInfo, type CollabPeersResponse, type CollabSettings, type DelegateAccountGroup, type KiroTailnetAccess, type ExecStreamMsg, type Bootstrap, type BrowserPickResult, DELEGATE_BACKEND_IDS, isDelegateBackendId, type DelegateBackendId, type SubagentMode, type SubagentState, type LedgerBackend, type LedgerSummaryRange, type LedgerWindowKind, type SessionSummary, type SkillMode, type SkillOptSessionRef, type SpeechSettingsPatch, type SpeechTestOptions, type ToolProfilePatch, type ToolStats, type RecentCalls, type CompactStats, type PreviewInfo, type PriceTable, type CodeBuddyAccountEntry, type Effort, type HandoffChoice, type UsageInfo, type CliModelList, type DelegateModelList, type VideoErrorCode, type VideoSettings, type EvolveApplyInput, type EvolveReportInput, type IssueLayer, type IssueStatus } from '@cosyee/shared';
+import { EXEC_CODE_LIMIT, ISSUE_LAYERS, SKILL_MODES, SUBAGENT_MODES, isAccountFamily, isDelegateAccountGroup, snippetShell, type Account, type AccountUsage, type CollabInfo, type CollabPeersResponse, type CollabSettings, type DelegateAccountGroup, type KiroTailnetAccess, type ExecStreamMsg, type Bootstrap, type BrowserPickResult, DELEGATE_BACKEND_IDS, isDelegateBackendId, type DelegateBackendId, type SubagentMode, type SubagentState, type LedgerBackend, type LedgerSummaryRange, type LedgerWindowKind, type SessionSummary, type SkillMode, type SkillOptSessionRef, type SpeechSettingsPatch, type SpeechTestOptions, type ToolProfilePatch, type ToolStats, type RecentCalls, type CompactStats, type PreviewInfo, type PriceTable, type CodeBuddyAccountEntry, type Effort, type HandoffChoice, type UsageInfo, type CliModelList, type DelegateModelList, type VideoErrorCode, type VideoSettings, type EvolveApplyInput, type EvolveReportInput, type IssueLayer, type IssueStatus } from '@cosyee/shared';
 import type { AgyAccounts } from './accounts/agy.js';
 import type { CodeBuddyAccounts } from './accounts/codebuddy.js';
 import type { CheckinService } from './checkin/index.js';
@@ -39,7 +39,7 @@ import { saveUpload, uploadTarget } from './uploads.js';
 import { type PickMode, pick, supportsMixed } from './picker/index.js';
 import type { Pins } from './pins.js';
 import type { Previews } from './preview.js';
-import { type Spawner, defaultSpawner, openPath, openTerminal, revealFolder, revealPath } from './reveal.js';
+import { type AssocProbe, type Spawner, defaultAssocProbe, defaultSpawner, openPath, openTerminal, revealFolder, revealPath } from './reveal.js';
 import { androidRoutes } from './android/routes.js';
 import type { AndroidService } from './android/service.js';
 import { TAILSCALE_MODE, cookieName, hostAllowedFor, isLoopbackAddr, originAllowed, requestAuthorized, tailscaleAddrs, tokenOk } from './security.js';
@@ -143,6 +143,8 @@ export interface HttpDeps {
   ledger?: Pick<LedgerService, 'list' | 'detail'> & Partial<Pick<LedgerService, 'sessionRequests' | 'summary'>>;
   /** 在文件管理器里打开文件夹用的 spawn（测试可替换，默认 explorer.exe / open / xdg-open） */
   spawner?: Spawner;
+  /** 「用默认应用打开」前查扩展名有没有默认程序（测试可替换，默认读注册表） */
+  assocProbe?: AssocProbe;
   /** 桌面版访问令牌（见 security.ts）；不设置则不校验 */
   authToken?: string;
   /** Agent 专用访问令牌（仅允许访问 AGENT_ROUTE_PREFIXES 里的路由，含 /api/offices/agent/* 与 /api/toolkit/agent/*，通过 x-cosyee-agent-token 请求头传递） */
@@ -520,7 +522,7 @@ export function createHandler(deps: HttpDeps) {
     if (method === 'POST' && p === '/api/accounts/remove') {
       const body = await readJson(req);
       if (typeof body.id !== 'string') throw new HttpError(400, '缺少 id');
-      await accounts.remove(body.id);
+      await accounts.remove(body.id, { force: body.force === true });
       return sendJson(res, 200, { ok: true });
     }
     if (method === 'POST' && p === '/api/accounts/dedupe') {
@@ -609,7 +611,7 @@ export function createHandler(deps: HttpDeps) {
     if (method === 'POST' && p === '/api/agy-accounts/remove') {
       const body = await readJson(req);
       if (typeof body.id !== 'string') throw new HttpError(400, '缺少 id');
-      await agy.remove(body.id);
+      await agy.remove(body.id, { force: body.force === true });
       return sendJson(res, 200, { ok: true });
     }
     if (method === 'POST' && p === '/api/agy-accounts/dedupe') {
@@ -676,7 +678,7 @@ export function createHandler(deps: HttpDeps) {
     if (method === 'POST' && p === '/api/codebuddy-accounts/remove') {
       const body = await readJson(req);
       if (typeof body.id !== 'string') throw new HttpError(400, '缺少 id');
-      await cb.remove(body.id);
+      await cb.remove(body.id, { force: body.force === true });
       return sendJson(res, 200, { ok: true });
     }
     if (method === 'POST' && p === '/api/codebuddy-accounts/dedupe') {
@@ -744,7 +746,7 @@ export function createHandler(deps: HttpDeps) {
     if (method === 'POST' && p === '/api/dsh-accounts/remove') {
       const body = await readJson(req);
       if (typeof body.id !== 'string') throw new HttpError(400, '缺少 id');
-      await cb.remove(body.id);
+      await cb.remove(body.id, { force: body.force === true });
       return sendJson(res, 200, { ok: true });
     }
     if (method === 'POST' && p === '/api/dsh-accounts/dedupe') {
@@ -795,7 +797,7 @@ export function createHandler(deps: HttpDeps) {
     if (method === 'POST' && p === '/api/codex-accounts/remove') {
       const body = await readJson(req);
       if (typeof body.id !== 'string') throw new HttpError(400, '缺少 id');
-      await codex.remove(body.id);
+      await codex.remove(body.id, { force: body.force === true });
       return sendJson(res, 200, { ok: true });
     }
     if (method === 'POST' && p === '/api/codex-accounts/dedupe') {
@@ -870,7 +872,7 @@ export function createHandler(deps: HttpDeps) {
     if (method === 'POST' && p === '/api/pi-accounts/remove') {
       const body = await readJson(req);
       if (typeof body.id !== 'string') throw new HttpError(400, '缺少 id');
-      await pi.remove(body.id);
+      await pi.remove(body.id, { force: body.force === true });
       return sendJson(res, 200, { ok: true });
     }
     if (method === 'POST' && p === '/api/pi-accounts/dedupe') {
@@ -2932,6 +2934,58 @@ ${body.note.trim()}`;
       }
     }
 
+    // 查询账号当前占用情况（执行中任务 / 绑定会话 / 是否新会话默认 / 委派默认），供移除确认提示
+    if (method === 'GET' && p === '/api/account-usage') {
+      const family = url.searchParams.get('family');
+      const id = url.searchParams.get('id');
+      if (!isAccountFamily(family)) throw new HttpError(400, 'family 不合法');
+      if (typeof id !== 'string' || !(id === 'default' || ACCOUNT_ID_RE.test(id))) throw new HttpError(400, 'id 不合法');
+      let running = 0;
+      let boundSessions = 0;
+      let isDefault = false;
+      let nextDefault: string | null | undefined;
+      switch (family) {
+        case 'claude': {
+          running = deps.accounts?.runningCount(id) ?? 0;
+          const deleted = deps.store.state.deleted;
+          for (const [sid, acc] of Object.entries(deps.store.state.accounts.sessions)) {
+            if (acc === id && !deleted[sid]) boundSessions++;
+          }
+          if (deps.accounts && deps.accounts.has(id) && deps.accounts.activeId() === id) {
+            isDefault = true;
+            nextDefault = deps.accounts.nextDefaultAfterRemoving(id);
+          }
+          break;
+        }
+        case 'agy':
+          running = deps.agyAccounts?.runningCount(id) ?? 0;
+          break;
+        case 'codex':
+          running = deps.codexAccounts?.runningCount(id) ?? 0;
+          break;
+        case 'codebuddy':
+          running = deps.codebuddyAccounts?.runningCount(id) ?? 0;
+          break;
+        case 'dsh':
+          running = deps.dshAccounts?.runningCount(id) ?? 0;
+          break;
+        case 'pi':
+          running = deps.piAccounts?.running(id) ?? 0;
+          break;
+      }
+      const defs = deps.store.getDelegateDefaultAccounts();
+      const groups: DelegateAccountGroup[] = family === 'claude' ? ['claude', 'api', 'kiro', 'kirocli'] : [family];
+      const delegateDefault = groups.filter((g) => defs[g] === id);
+      const usage: AccountUsage = {
+        running,
+        boundSessions,
+        isDefault,
+        ...(isDefault ? { nextDefault: nextDefault ?? null } : {}),
+        delegateDefault,
+      };
+      return sendJson(res, 200, usage);
+    }
+
     // 停用 / 启用账号：停用的账号保持登录与刷新，但不出现在可选列表、不能切换、不参与委派
     if (method === 'POST' && p === '/api/account-disabled') {
       const body = await readJson(req);
@@ -3341,9 +3395,12 @@ ${body.note.trim()}`;
       if (p === '/api/files/reveal') {
         if (!revealPath(target.abs, spawner)) throw new HttpError(404, '文件不存在');
       } else if (p === '/api/files/open') {
-        const r = await openPath(target.abs, target.real, spawner);
+        // 「用默认应用打开」只在这一个入口：把路径和结果记下来，事后能查到是哪个文件触发的
+        const r = await openPath(target.abs, target.real, spawner, process.platform, deps.assocProbe ?? defaultAssocProbe);
+        console.info(`[files/open] ${r} ${target.abs}`);
         if (r === 'missing') throw new HttpError(404, '文件不存在');
         if (r === 'failed') throw new HttpError(500, '无法打开文件');
+        if (r === 'noHandler') return sendJson(res, 200, { ok: true, revealed: false, noHandler: true });
         return sendJson(res, 200, { ok: true, revealed: r === 'revealed' });
       } else if (!(await openTerminal(target.isDir ? target.abs : path.dirname(target.abs), spawner))) {
         throw new HttpError(500, '无法打开终端');

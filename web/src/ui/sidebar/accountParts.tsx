@@ -44,38 +44,6 @@ export function entrySubtitle(a: AccountEntry): string {
   return parts.join(' · ');
 }
 
-/** Claude 账号不能移除的原因（和服务端一致）；能移除返回 null */
-export function claudeRemoveBlock(a: AccountEntry): string | null {
-  if (a.isDefault) return '默认账号不能移除';
-  if (a.active) return '不能移除当前账号，请先切换到其它账号';
-  return null;
-}
-
-/** Antigravity 账号不能移除的原因（和服务端一致）；能移除返回 null */
-export function agyRemoveBlock(a: AgyAccountEntry): string | null {
-  if (a.running > 0) return `有 ${a.running} 个委派任务正在执行，结束后才能移除`;
-  return null;
-}
-
-/** CodeBuddy 账号不能移除的原因（和服务端一致）；能移除返回 null */
-export function codebuddyRemoveBlock(a: CodeBuddyAccountEntry): string | null {
-  if (a.running > 0) return `有 ${a.running} 个委派任务正在执行，结束后才能移除`;
-  return null;
-}
-
-/** DeepSeek 账号不能移除的原因（和服务端一致）；能移除返回 null */
-export function dshRemoveBlock(a: DshAccountEntry): string | null {
-  if (a.running > 0) return `有 ${a.running} 个委派任务正在执行，结束后才能移除`;
-  return null;
-}
-
-/** Codex 账号不能移除的原因（和服务端一致）；能移除返回 null */
-export function codexRemoveBlock(a: CodexAccountEntry): string | null {
-  if (a.isDefault) return '默认账号不能移除';
-  if (a.running > 0) return `有 ${a.running} 个委派任务正在执行，结束后才能移除`;
-  return null;
-}
-
 const PLAN_LABELS: Record<string, string> = {
   plus: 'Plus',
   pro: 'Pro',
@@ -260,12 +228,6 @@ export function DuplicateNote({ count, onClean }: { count: number; onClean: () =
       {note && <span className="cz-acct-dup__result">{note}</span>}
     </div>
   );
-}
-
-/** Pi 账号不能移除的原因（和服务端一致）；能移除返回 null */
-export function piRemoveBlock(a: PiAccountEntry): string | null {
-  if (a.running > 0) return `有 ${a.running} 个委派任务正在执行，结束后才能移除`;
-  return null;
 }
 
 /** Pi 套餐标签：订阅登录显示套餐，API Key / 自定义接口显示凭据类型 */

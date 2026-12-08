@@ -104,6 +104,8 @@ export interface PersistedState {
   disabledAccounts: Partial<Record<AccountFamily, string[]>>;
   /** 在额度面板显示的账号（`${family}:${id}`）；缺省 = 全部显示，首次设置时按当时全部账号初始化 */
   quotaPanelAccounts?: string[];
+  /** 用户从 Cosyee 移除的本机默认账号（claude / codex）：记录移除时的本机登录身份，身份换号后自动失效，绝不删除本机凭据 */
+  hiddenLocalAccounts?: Partial<Record<'claude' | 'codex', string>>;
   /** Antigravity（agy）额外账号（默认账号 = 本机系统凭据，不在列表里）；active 为 null 表示默认账号 */
   agyAccounts: { list: StoredAccount[]; active: string | null };
   /** Codex 额外账号（默认账号目录 = ~/.cosyee/codex-accounts/default，不在列表里）；active 为 null 表示默认账号 */
@@ -136,6 +138,8 @@ export interface PersistedState {
   handoffOrigins: Record<string, { sessionId: string }>;
   /** 跨机协同来源：sessionId → 来源机器与来源会话（每次请求刷新 title） */
   sessionPeers?: Record<string, PeerOrigin>;
+  /** 跨机经 session_send 新建的会话：sessionId → 来源机器名（本机新建不记） */
+  sessionCreatedBy?: Record<string, string>;
   /** Skill 五阶段隐藏会话：sessionId → { target, stage }（不进左侧会话列表与置顶） */
   skillOptSessions?: Record<string, { target: string; stage: SkillStageKey }>;
   /** 跨机协同设置（工作空间等） */
@@ -482,6 +486,20 @@ export function sanitizeQuotaPanelAccounts(v: unknown): string[] | undefined {
   return [...new Set(v.filter(ok))];
 }
 
+/** 校验被隐藏的本机默认账号映射：只留 claude / codex 的非空身份标识 */
+export function sanitizeHiddenLocalAccounts(v: unknown): Partial<Record<'claude' | 'codex', string>> | undefined {
+  if (!isPlainObj(v)) return undefined;
+  const out: Partial<Record<'claude' | 'codex', string>> = {};
+  for (const k of ['claude', 'codex'] as const) {
+    const raw = v[k];
+    if (typeof raw === 'string') {
+      const s = raw.trim().slice(0, 256);
+      if (s) out[k] = s;
+    }
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
 /** 一条委派路线：类型（group）不合法返回 null；模型、强度不合法落回 null（= 默认）。claude 仅允许 Effort，kirocli 不支持强度 */
 export function sanitizeRoute(v: unknown, opts?: RouteSanitizeOptions): SubagentRoute | null {
   if (!isPlainObj(v)) return null;
@@ -672,7 +690,7 @@ function applySubagentPresetsV2(cfg: SubagentConfig): void {
 function emptyState(): PersistedState {
   const subagents = structuredClone(DEFAULT_SUBAGENTS);
   const profiles = ToolProfiles.migrate({ subagents, disabledTools: [], disabledAgents: [] });
-  return { workspaces: [], current: null, unread: {}, defaults: null, accountConfigs: {}, handoffPrefs: {}, pinned: {}, autoPinned: {}, deleted: {}, skillOverrides: {}, evolveEnabled: true, sessionConfigs: {}, forks: {}, replies: {}, disabledTools: [], knownTools: [], knownDeferredTools: [], disabledAgents: [], subagentPresets: 2, compactWindow: null, subagents, ...profiles, accounts: { list: [], active: null, sessions: {} }, delegateDefaultAccounts: {}, disabledAccounts: {}, agyAccounts: { list: [], active: null }, codexAccounts: { list: [], active: null }, codebuddyAccounts: { list: [], active: null }, dshAccounts: { list: [], active: null }, piAccounts: { list: [], active: null }, stops: {}, inflight: {}, video: { ...DEFAULT_VIDEO_SETTINGS }, speech: { ...DEFAULT_SPEECH_SETTINGS, hotwords: [] }, translate: copyTranslateConfig(DEFAULT_TRANSLATE_CONFIG), delegateTuning: { extraDenied: {}, allowed: {} }, delegateProbe: {}, plans: {}, planOrigins: {}, handoffOrigins: {}, sessionPeers: {}, skillOptSessions: {}, collab: {} };
+  return { workspaces: [], current: null, unread: {}, defaults: null, accountConfigs: {}, handoffPrefs: {}, pinned: {}, autoPinned: {}, deleted: {}, skillOverrides: {}, evolveEnabled: true, sessionConfigs: {}, forks: {}, replies: {}, disabledTools: [], knownTools: [], knownDeferredTools: [], disabledAgents: [], subagentPresets: 2, compactWindow: null, subagents, ...profiles, accounts: { list: [], active: null, sessions: {} }, delegateDefaultAccounts: {}, disabledAccounts: {}, agyAccounts: { list: [], active: null }, codexAccounts: { list: [], active: null }, codebuddyAccounts: { list: [], active: null }, dshAccounts: { list: [], active: null }, piAccounts: { list: [], active: null }, stops: {}, inflight: {}, video: { ...DEFAULT_VIDEO_SETTINGS }, speech: { ...DEFAULT_SPEECH_SETTINGS, hotwords: [] }, translate: copyTranslateConfig(DEFAULT_TRANSLATE_CONFIG), delegateTuning: { extraDenied: {}, allowed: {} }, delegateProbe: {}, plans: {}, planOrigins: {}, handoffOrigins: {}, sessionPeers: {}, sessionCreatedBy: {}, skillOptSessions: {}, collab: {} };
 }
 
 function entries(v: unknown): [string, Record<string, unknown>][] {
@@ -834,7 +852,8 @@ function sanitize(raw: unknown): PersistedState {
     if (acc.sessions && typeof acc.sessions === 'object' && !Array.isArray(acc.sessions)) {
       for (const [sid, v] of Object.entries(acc.sessions as Record<string, unknown>)) {
         if (!isSafeId(sid) || typeof v !== 'string') continue;
-        if (v === 'default' || s.accounts.list.some((x) => x.id === v)) s.accounts.sessions[sid] = v;
+        // 保留已移除账号的绑定（打开会话时据此提示重选账号），只校验 id 格式合法
+        if (v === 'default' || ACCOUNT_ID_RE.test(v)) s.accounts.sessions[sid] = v;
       }
     }
     // 旧版会话级覆盖 pins 迁移成会话绑定（幂等）：pin 覆盖 sessions[sid]；once 只在没有绑定时写入；之后 pins 与 mode 都丢弃
@@ -855,6 +874,8 @@ function sanitize(raw: unknown): PersistedState {
   s.disabledAccounts = sanitizeDisabledAccounts(o.disabledAccounts);
   const quotaPanel = sanitizeQuotaPanelAccounts(o.quotaPanelAccounts);
   if (quotaPanel) s.quotaPanelAccounts = quotaPanel;
+  const hiddenLocal = sanitizeHiddenLocalAccounts(o.hiddenLocalAccounts);
+  if (hiddenLocal) s.hiddenLocalAccounts = hiddenLocal;
   const claudeGroupOf = (accountId: string): 'claude' | 'api' | 'kiro' => {
     if (accountId === 'default') return 'claude';
     const found = s.accounts.list.find((x) => x.id === accountId);
@@ -973,6 +994,15 @@ function sanitize(raw: unknown): PersistedState {
       if (clean) peers[sid] = clean;
     }
     s.sessionPeers = peers;
+  }
+  if (isPlainObj(o.sessionCreatedBy)) {
+    const createdBy: Record<string, string> = {};
+    for (const [sid, val] of Object.entries(o.sessionCreatedBy)) {
+      if (!isSafeId(sid) || typeof val !== 'string') continue;
+      const m = val.trim();
+      if (m && m.length <= 120) createdBy[sid] = m;
+    }
+    s.sessionCreatedBy = createdBy;
   }
   if (isPlainObj(o.skillOptSessions)) {
     const opts: Record<string, { target: string; stage: SkillStageKey }> = {};
@@ -1239,6 +1269,31 @@ export class StateStore {
     return true;
   }
 
+  /** 读取跨机 session_send 新建会话的来源机器名 */
+  getSessionCreatedBy(id: string): string | undefined {
+    return this.data.sessionCreatedBy?.[id];
+  }
+
+  /** 记录跨机 session_send 新建会话的来源机器名（内容不变不写盘）。返回是否有变更 */
+  setSessionCreatedBy(id: string, machine: string): boolean {
+    if (!isSafeId(id)) return false;
+    const m = machine.trim();
+    if (!m || m.length > 120) return false;
+    const map = (this.data.sessionCreatedBy ??= {});
+    if (map[id] === m) return false;
+    map[id] = m;
+    this.save();
+    return true;
+  }
+
+  /** 清除会话的跨机新建来源记录 */
+  deleteSessionCreatedBy(id: string): boolean {
+    if (!this.data.sessionCreatedBy || !(id in this.data.sessionCreatedBy)) return false;
+    delete this.data.sessionCreatedBy[id];
+    this.save();
+    return true;
+  }
+
   /** 读取 Skill 优化阶段隐藏会话标记（副本） */
   getSkillOptSession(id: string): { target: string; stage: SkillStageKey } | undefined {
     const v = this.data.skillOptSessions?.[id];
@@ -1470,6 +1525,25 @@ export class StateStore {
     const next = cur.filter((x) => x !== id);
     if (next.length) this.data.disabledAccounts[family] = next;
     else delete this.data.disabledAccounts[family];
+    return true;
+  }
+
+  /** 读取被隐藏的本机默认账号身份（未隐藏返回 null） */
+  getHiddenLocalAccount(family: 'claude' | 'codex'): string | null {
+    return this.data.hiddenLocalAccounts?.[family] ?? null;
+  }
+
+  /** 设置或清除本机默认账号的隐藏标记（不自动落盘，由调用方按需 save） */
+  setHiddenLocalAccount(family: 'claude' | 'codex', identity: string | null): boolean {
+    const cur = this.data.hiddenLocalAccounts?.[family] ?? null;
+    const next = identity?.trim().slice(0, 256) || null;
+    if (cur === next) return false;
+    if (next) {
+      (this.data.hiddenLocalAccounts ??= {})[family] = next;
+    } else if (this.data.hiddenLocalAccounts) {
+      delete this.data.hiddenLocalAccounts[family];
+      if (!Object.keys(this.data.hiddenLocalAccounts).length) delete this.data.hiddenLocalAccounts;
+    }
     return true;
   }
 

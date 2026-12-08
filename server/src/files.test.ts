@@ -338,8 +338,25 @@ describe('reveal / terminal 命令构造', () => {
     const missing = await openPath(path.join(cwd, 'nope.txt'), path.join(cwd, 'nope.txt'), () => true);
     expect(missing).toBe('missing');
     const readme = path.join(cwd, 'README.md');
-    expect(await openPath(readme, readme, () => false)).toBe('failed');
-    expect(await openPath(readme, readme, () => Promise.reject(new Error('boom')))).toBe('failed');
+    expect(await openPath(readme, readme, () => false, 'linux')).toBe('failed');
+    expect(await openPath(readme, readme, () => Promise.reject(new Error('boom')), 'linux')).toBe('failed');
+  });
+
+  it('openPath：Windows 上没有默认打开程序时返回 noHandler 且不 spawn（不弹「选择打开方式」）', async () => {
+    const apk = path.join(cwd, 'app.apk');
+    const calls: string[][] = [];
+    const spawner = (...a: unknown[]) => { calls.push(a as string[]); return true; };
+    expect(await openPath(apk, apk, spawner, 'win32', () => false)).toBe('noHandler');
+    expect(calls).toEqual([]);
+    // 有默认程序 / 查不出来：照常打开
+    expect(await openPath(apk, apk, spawner, 'win32', () => true)).toBe('opened');
+    expect(await openPath(apk, apk, spawner, 'win32', () => undefined)).toBe('opened');
+    // Linux / macOS 不查关联，行为不变
+    expect(await openPath(apk, apk, spawner, 'linux', () => false)).toBe('opened');
+    // 目录和可执行文件也不查关联：目录始终能打开，脚本仍只 reveal
+    expect(await openPath(path.join(cwd, 'src'), path.join(cwd, 'src'), spawner, 'win32', () => false)).toBe('opened');
+    const bat = path.join(cwd, 'run.bat');
+    expect(await openPath(bat, bat, spawner, 'win32', () => false)).toBe('revealed');
   });
 });
 
@@ -365,6 +382,8 @@ describe('/api/files/* 接口', () => {
       webDist: null,
       stateFile: path.join(tmp, 'state.json'),
       spawner: (cmd, args, opts) => calls.push({ cmd, args, opts }),
+      // 不真的跑 cmd /c assoc；默认按「有默认程序」处理，noHandler 单独用例覆盖
+      assocProbe: () => true,
     });
     base = `http://127.0.0.1:${srv.port}`;
   });
@@ -584,6 +603,28 @@ describe('/api/files/* 接口', () => {
     expect(calls).toHaveLength(1);
     const wantDir = revealCommand(srcDir);
     expect(calls[0]).toMatchObject({ cmd: wantDir.cmd, args: wantDir.args });
+  });
+
+  it('open：Windows 没有默认程序时返回 noHandler，不 spawn', async () => {
+    // 单独起一个服务，探针固定返回 false
+    const srv2 = await startServer({
+      port: 0,
+      webDist: null,
+      stateFile: path.join(tmp, 'state-nohandler.json'),
+      spawner: (cmd, args, opts) => calls.push({ cmd, args, opts }),
+      assocProbe: () => false,
+    });
+    const base2 = `http://127.0.0.1:${srv2.port}`;
+    calls.length = 0;
+    const r = await fetch(`${base2}/api/files/open`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ session: SID, path: 'app.apk' }),
+    });
+    expect(r.status).toBe(200);
+    expect(await r.json()).toEqual({ ok: true, revealed: false, noHandler: true });
+    expect(calls).toEqual([]);
+    await srv2.stop();
   });
 
   it('open：不存在 404 且不 spawn；cwd 外文件可打开；远程连接 403', async () => {
