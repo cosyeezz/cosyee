@@ -237,6 +237,28 @@ describe('HTTP /api/account-disabled', () => {
       await close();
     }
   });
+
+  it('GET /api/account-usage：非 Claude 族按列表的 active / delegateDefault 报当前账号与委派默认（含生效回落）', async () => {
+    const { store } = makeAccounts();
+    const codexList = [
+      { id: 'cdx00001', label: '', loggedIn: true, active: true, isDefault: false, running: 0, delegateDefault: true },
+      { id: 'cdx00002', label: '', loggedIn: false, active: false, isDefault: false, running: 0 },
+      { id: 'cdx00003', label: '', loggedIn: true, active: false, isDefault: false, running: 0 },
+    ];
+    const { req, close } = await serve({
+      store,
+      codexAccounts: { list: () => ({ installed: true, list: codexList, login: null }), runningCount: () => 2 } as unknown as HttpDeps['codexAccounts'],
+    });
+    try {
+      // 委派默认没有显式存（生效回落到它），也要报出来；移除后的当前账号跳过未登录的
+      const me = await req('GET', '/api/account-usage?family=codex&id=cdx00001');
+      expect(me.json).toEqual({ running: 2, boundSessions: 0, isDefault: true, nextDefault: 'cdx00003', delegateDefault: ['codex'] });
+      const other = await req('GET', '/api/account-usage?family=codex&id=cdx00003');
+      expect(other.json).toEqual({ running: 2, boundSessions: 0, isDefault: false, delegateDefault: [] });
+    } finally {
+      await close();
+    }
+  });
 });
 
 describe('委派候选池不含停用账号', () => {

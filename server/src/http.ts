@@ -2944,6 +2944,18 @@ ${body.note.trim()}`;
       let boundSessions = 0;
       let isDefault = false;
       let nextDefault: string | null | undefined;
+      // 「当前」「委派默认」按各族列表里的 active / delegateDefault 判定，与管理面板的徽标一致（委派默认含未显式设置时的生效回落）
+      type UsageRow = { id: string; active?: boolean; loggedIn?: boolean | null; disabled?: boolean; delegateDefault?: boolean };
+      const delegateDefault: DelegateAccountGroup[] = [];
+      const fromList = (rows: readonly UsageRow[] | undefined, group: DelegateAccountGroup) => {
+        const me = rows?.find((r) => r.id === id);
+        if (!me) return;
+        if (me.active) {
+          isDefault = true;
+          nextDefault = rows!.find((r) => r.id !== id && r.loggedIn !== false && !r.disabled)?.id ?? null;
+        }
+        if (me.delegateDefault) delegateDefault.push(group);
+      };
       switch (family) {
         case 'claude': {
           running = deps.accounts?.runningCount(id) ?? 0;
@@ -2955,27 +2967,32 @@ ${body.note.trim()}`;
             isDefault = true;
             nextDefault = deps.accounts.nextDefaultAfterRemoving(id);
           }
+          const me = deps.accounts?.list().list.find((e) => e.id === id);
+          if (me?.delegateDefault) delegateDefault.push(me.kiro ? 'kiro' : me.api ? 'api' : 'claude');
+          if (me?.kiro?.kirocliDelegateDefault) delegateDefault.push('kirocli');
           break;
         }
         case 'agy':
           running = deps.agyAccounts?.runningCount(id) ?? 0;
+          fromList(deps.agyAccounts?.list().list, 'agy');
           break;
         case 'codex':
           running = deps.codexAccounts?.runningCount(id) ?? 0;
+          fromList(deps.codexAccounts?.list().list, 'codex');
           break;
         case 'codebuddy':
           running = deps.codebuddyAccounts?.runningCount(id) ?? 0;
+          fromList(deps.codebuddyAccounts?.list().list, 'codebuddy');
           break;
         case 'dsh':
           running = deps.dshAccounts?.runningCount(id) ?? 0;
+          fromList(deps.dshAccounts?.list().list, 'dsh');
           break;
         case 'pi':
           running = deps.piAccounts?.running(id) ?? 0;
+          fromList(deps.piAccounts?.list().list, 'pi');
           break;
       }
-      const defs = deps.store.getDelegateDefaultAccounts();
-      const groups: DelegateAccountGroup[] = family === 'claude' ? ['claude', 'api', 'kiro', 'kirocli'] : [family];
-      const delegateDefault = groups.filter((g) => defs[g] === id);
       const usage: AccountUsage = {
         running,
         boundSessions,
