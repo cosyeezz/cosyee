@@ -20,9 +20,20 @@ interface CosyeeNative {
   keepScreenOn?(on: boolean): void;
 }
 
+/** 桌面客户端远程服务器页面把「远程连接」请求转发到本机 127.0.0.1:7878 的桥（titlebar.js 注入） */
+interface CosyeeLocalRemoteReply {
+  status: number;
+  body: string;
+}
+
+interface CosyeeLocalRemoteBridge {
+  request(method: string, path: string, body?: string): Promise<CosyeeLocalRemoteReply>;
+}
+
 interface Window {
   cosyeeDesktop?: CosyeeDesktop;
   CosyeeNative?: CosyeeNative;
   __cosyeeBrowserWindow?: CosyeeBrowserWindow;
   __cosyeeOpenExternal?: (url: string) => Promise<unknown>;
+  __cosyeeLocalRemote?: CosyeeLocalRemoteBridge;
 }

@@ -21,6 +21,8 @@ mod http_client;
 #[cfg(desktop)]
 mod local;
 #[cfg(desktop)]
+mod localremote;
+#[cfg(desktop)]
 mod logs;
 #[cfg(desktop)]
 mod manage;
@@ -114,7 +116,14 @@ fn open_external(app: tauri::AppHandle, url: String) -> Result<(), String> {
 /// 服务器列表（JSON 数组字符串）。真正的列表存在本地页面的 localStorage 里，服务端网页读不到，
 /// 所以列表页每次变动都同步一份到这里，再由 `watch_server` 在服务端页面加载完后注入给标题栏的切换下拉用。
 #[derive(Default)]
-struct Servers(std::sync::Mutex<String>);
+pub(crate) struct Servers(std::sync::Mutex<String>);
+
+#[cfg(desktop)]
+impl Servers {
+    pub(crate) fn snapshot(&self) -> String {
+        self.0.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+}
 
 #[tauri::command]
 fn set_servers(state: tauri::State<'_, Servers>, json: String) {
@@ -458,6 +467,7 @@ pub fn run() {
         local::component_log,
         qrscan::qr_scan_screen,
         browserwin::browser_window,
+        localremote::local_remote,
         qrscan::qr_overlay_init,
         qrscan::qr_overlay_ready,
         qrscan::qr_overlay_crop,

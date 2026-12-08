@@ -95,6 +95,39 @@ async function req<T>(method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE', url: 
 
 const reqDetailed = req;
 
+const LOCAL_HOSTNAMES = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
+
+/** 判断远程连接请求是否应经桌面客户端桥转发给本机 127.0.0.1:7878 */
+export function shouldUseLocalRemoteBridge(
+  hostname: string = typeof location !== 'undefined' ? location.hostname : '',
+  bridge: CosyeeLocalRemoteBridge | undefined = typeof window !== 'undefined' ? window.__cosyeeLocalRemote : undefined,
+): bridge is CosyeeLocalRemoteBridge {
+  return Boolean(bridge && typeof bridge.request === 'function' && hostname && !LOCAL_HOSTNAMES.has(hostname.toLowerCase()));
+}
+
+/** 远程连接请求分流：桌面客户端切换到远程服务器页面时经桥发给本机服务，其余情况走相对路径 req() */
+export async function reqRemote<T>(method: 'GET' | 'POST' | 'DELETE', path: string, body?: unknown): Promise<T> {
+  const bridge = typeof window !== 'undefined' ? window.__cosyeeLocalRemote : undefined;
+  const hostname = typeof location !== 'undefined' ? location.hostname : '';
+  if (!shouldUseLocalRemoteBridge(hostname, bridge)) {
+    return req<T>(method, path, body);
+  }
+  const reply = await bridge.request(method, path, body === undefined ? undefined : JSON.stringify(body));
+  let raw: unknown = {};
+  if (reply.body) {
+    try {
+      raw = JSON.parse(reply.body);
+    } catch {
+      raw = {};
+    }
+  }
+  if (reply.status < 200 || reply.status >= 300) {
+    const data = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+    throw new ApiError(typeof data.error === 'string' ? data.error : `HTTP ${reply.status}`, reply.status, data);
+  }
+  return raw as T;
+}
+
 const q = (o: Record<string, string>) => new URLSearchParams(o).toString();
 
 export interface HistoryRange {
@@ -773,13 +806,13 @@ export const api = {
   tailnetSetKeyExpiry: (id: string, disabled: boolean) => req<{ ok: true }>('POST', `/api/tailnet/devices/${encodeURIComponent(id)}/key-expiry`, { disabled }),
   tailnetPruneDevices: (days: number) => req<TailnetPruneResult>('POST', `/api/tailnet/devices/prune?${q({ days: String(days) })}`),
   tailnetCreateAuthKey: (input: TailnetAuthKeyInput = {}) => req<TailnetAuthKey>('POST', '/api/tailnet/auth-keys', input),
-  remoteCheck: (nodeId: string) => req<RemoteCheck>('GET', `/api/remote/${encodeURIComponent(nodeId)}/check`),
+  remoteCheck: (nodeId: string) => reqRemote<RemoteCheck>('GET', `/api/remote/${encodeURIComponent(nodeId)}/check`),
   remoteSaveCredential: (nodeId: string, input: RemoteCredentialInput) =>
-    req<RemoteResult>('POST', `/api/remote/${encodeURIComponent(nodeId)}/credential`, input),
-  remoteForgetCredential: (nodeId: string) => req<RemoteResult>('DELETE', `/api/remote/${encodeURIComponent(nodeId)}/credential`),
-  remoteConnect: (nodeId: string) => req<RemoteResult>('POST', `/api/remote/${encodeURIComponent(nodeId)}/connect`),
+    reqRemote<RemoteResult>('POST', `/api/remote/${encodeURIComponent(nodeId)}/credential`, input),
+  remoteForgetCredential: (nodeId: string) => reqRemote<RemoteResult>('DELETE', `/api/remote/${encodeURIComponent(nodeId)}/credential`),
+  remoteConnect: (nodeId: string) => reqRemote<RemoteResult>('POST', `/api/remote/${encodeURIComponent(nodeId)}/connect`),
   remoteAction: (nodeId: string, action: RemoteAction) =>
-    req<RemoteResult>('POST', `/api/remote/${encodeURIComponent(nodeId)}/action`, { action }),
+    reqRemote<RemoteResult>('POST', `/api/remote/${encodeURIComponent(nodeId)}/action`, { action }),
   remoteRdpUrl: (nodeId: string) => `/api/remote/${encodeURIComponent(nodeId)}/rdp`,
   /** 工具箱「文件传输」（Taildrop）：状态与记录 / 可发送的设备 / 发送（XHR 拿上传进度）/ 设置 / 打开接收目录或某个收到的文件 / 清空记录 */
   transferState: () => req<TransferState>('GET', '/api/transfer/state'),

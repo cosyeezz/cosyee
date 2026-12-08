@@ -4,7 +4,10 @@ paths:
   - server/src/tailnet/remote.test.ts
   - shared/src/remote.ts
   - web/src/ui/tailnet/TailnetPanel.tsx
+  - web/src/core/api.ts
   - server/src/http.ts
+  - client/src-tauri/src/localremote.rs
+  - client/src-tauri/src/titlebar.js
 ---
 
 ## 概要
@@ -33,6 +36,7 @@ paths:
 - **权限边界**：
   - `check` 和 `.rdp` 下载对远程页面开放，用于手机复制地址、下载 .rdp。
   - credential、connect、action 只允许本机调用（`fromLocal`），否则返回 403。
+  - 桌面客户端切换到远程服务器页面后，check / credential / connect / action 经 `titlebar.js` 注入的 `window.__cosyeeLocalRemote` 调 Tauri 命令 `local_remote`（`client/src-tauri/src/localremote.rs`）转发到本机 `127.0.0.1:7878`（不带 Origin）；命令内部按标题栏服务器列表（`set_servers`）校验调用页面 origin，并对路径、方法和 64KB 请求体做白名单限制。
   - 被控端开启远程桌面或屏幕共享只在本机行显示 `hostStatus`；对方机器只显示指引命令，不提供远程开启。
 - **安装与更新（`startAction`）**：同一时间只允许一个后台任务，进度通过下一次 check 的 `job` 字段带回，前端每 2 秒轮询。
   - Windows 上的 RustDesk 从 GitHub 下载 MSI 安装。安装前用 GitHub digest 校验 sha256，并要求 Authenticode 状态为 Valid、签发对象 CN=Purslane；校验通过后用 UAC 提权执行 `msiexec /qn`。
@@ -68,5 +72,6 @@ paths:
 
 ## 关键变更
 
-- 所有逻辑都放在 Node 服务端，Tauri 不改：服务端运行在用户会话里（Mac 上是 LaunchAgent），可以直接拉起 GUI 客户端。
+- 所有逻辑都放在 Node 服务端，Tauri 不改核心业务：服务端运行在用户会话里（Mac 上是 LaunchAgent），可以直接拉起 GUI 客户端。
+- 桌面客户端切换服务器后远程连接仍走本机 7878（`local_remote` 桥）：远程桌面客户端必须在用户面前的电脑上拉起，并读写本机系统凭据库，而不是在远端服务器上执行。
 - 带密码直连（Windows App bookmark、RustDesk `--password`）会让密码短暂出现在本机进程参数里。所有调用都用 execFile，不经过 shell、不写日志，风险说明写在 `PASSWORD_ARG_NOTE`。RustDesk 的 `--password` 是未写入文档的能力，新版本可能变化。

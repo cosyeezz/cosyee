@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "remote-titlebar",
-  "description": "服务端网页：自绘标题栏需要的窗口操作（最小化 / 最大化 / 关闭 / 拖动）+ 屏幕扫码（allow-qr-scan-screen）+ 内置浏览器独立窗口（allow-browser-window）+ 系统浏览器打开外链（allow-open-external），不含本机服务等其它自定义命令",
+  "description": "服务端网页：自绘标题栏需要的窗口操作（最小化 / 最大化 / 关闭 / 拖动）+ 屏幕扫码（allow-qr-scan-screen）+ 内置浏览器独立窗口（allow-browser-window）+ 系统浏览器打开外链（allow-open-external）+ 本机远程连接转发（allow-local-remote），不含本机服务等其它自定义命令",
   "windows": [
     "main"
   ],
@@ -25,6 +25,7 @@
     "core:window:allow-is-maximized",
     "allow-qr-scan-screen",
     "allow-browser-window",
-    "allow-open-external"
+    "allow-open-external",
+    "allow-local-remote"
   ]
 }

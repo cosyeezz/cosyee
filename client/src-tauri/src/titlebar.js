@@ -73,6 +73,23 @@
     };
   }
 
+  // ── 本机远程连接转发桥接（仅桌面，服务端页面）──
+  // 标题栏切换到远程服务器后，工具箱 Tailscale 面板的「远程连接」经此桥调本机 127.0.0.1:7878。
+  // 原生流程见 src-tauri/src/localremote.rs；远程页面开放了 local_remote 命令（capabilities/remote.json）。
+  if (!mobile && !isHome && window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke) {
+    window.__cosyeeLocalRemote = {
+      request: function (method, path, body) {
+        var T = window.__TAURI__;
+        if (!T || !T.core || !T.core.invoke) return Promise.reject(new Error('当前环境不支持本机远程连接转发'));
+        return T.core.invoke('local_remote', {
+          method: method,
+          path: path,
+          body: body === undefined ? null : body
+        });
+      }
+    };
+  }
+
   /** 页面当前是深色还是浅色：优先 data-theme，其次背景亮度 */
   function pageTheme() {
     var root = document.documentElement;
