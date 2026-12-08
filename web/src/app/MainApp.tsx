@@ -2678,7 +2678,8 @@ export function MainApp() {
 
   const showWorkspacePicker = !sel || isDraft(sel);
   // 自我优化 Skill 页合并展示的是「进入阶段对话前那个会话」的上下文 skills，切到阶段会话后不跟着变
-  if (!stageView) evolveSkillsRef.current = overlayUsage?.skills;
+  // 面板的 skill 列表取用户自己会话的上下文：右栏接上阶段会话时冻结；面板开着时退回原会话、上下文还没加载回来的空档也沿用上一份，列表不来回变
+  if (!stageView && (overlayUsage?.skills || !evolveOpen)) evolveSkillsRef.current = overlayUsage?.skills;
   /** 阶段对话嵌在自我优化面板 Skill 页右栏：会话列渲染进面板，主界面这一块留空 */
   const stageDocked = !!evolveOpen && stageView?.mode === 'dock' && sel?.id === stageView.sessionId;
 

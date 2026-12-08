@@ -179,11 +179,14 @@ export function SkillsTab({
     }
   }, [initialTarget, focusNonce, skills]);
 
-  const effectiveId = skills.some((s) => s.id === selId) ? selId : skills[0]?.id ?? null;
+  // 同一个 skill 的 id 随列表来源变（合并上下文时是 cosyee:x，只有 evolve 行时是 skill:cosyee:x）：按 id / target / 名称匹配，
+  // 免得右栏接上阶段会话、主界面换会话时上下文短暂为空，选中项跳回第一个，再触发右栏退回 → 选回 → 再接上的来回闪烁
+  const effectiveId = matchSkillId(skills, selId) ?? skills[0]?.id ?? null;
   const sk = useMemo(() => skills.find((s) => s.id === effectiveId) ?? null, [skills, effectiveId]);
 
   // 当前 skill 的五阶段视图
   const [optView, setOptView] = useState<SkillOptView | null>(null);
+  const [optFailed, setOptFailed] = useState<string | null>(null);
   const optTarget = sk && !sk.isPlugin && !sk.isProject ? sk.target : null;
 
   const loadOpt = useCallback((target: string) => {
@@ -191,8 +194,9 @@ export function SkillsTab({
       (v) => {
         if (!alive.current) return;
         if (v && v.target === target) setOptView(v);
+        else setOptFailed(target);
       },
-      () => {},
+      () => alive.current && setOptFailed(target),
     );
   }, []);
 
@@ -202,6 +206,7 @@ export function SkillsTab({
       return;
     }
     setOptView((prev) => (prev?.target === optTarget ? prev : null));
+    setOptFailed(null);
     loadOpt(optTarget);
   }, [optTarget, kick, rev, loadOpt]);
 
@@ -418,9 +423,12 @@ export function SkillsTab({
   const dockCwd = dockId ? activeRecord?.sessionCwd ?? null : null;
   const dockRef = useRef(onStageDock);
   dockRef.current = onStageDock;
+  // 换 skill 后阶段视图还没回来时先不报：否则主界面先退回原会话、数据到了再接上，整屏闪一下
+  const dockReady = !optTarget || optView?.target === optTarget || optFailed === optTarget;
   useEffect(() => {
+    if (!dockReady) return;
     dockRef.current?.(dockId ? { sessionId: dockId, cwd: dockCwd } : null);
-  }, [dockId, dockCwd]);
+  }, [dockId, dockCwd, dockReady]);
   useEffect(() => () => dockRef.current?.(null), []);
   const maximize = () => {
     if (dockId && onOpenStageSession) onOpenStageSession(dockId, dockCwd, optTarget);

@@ -842,6 +842,21 @@ describe('EvolvePanel', () => {
     expect(t).toContain('还没有成长知识：纳入成长的对象，其上报点与规范配置会列在这里。');
   });
 
+  it('上下文 skill 列表短暂变空再回来，选中的 skill 不跳回第一个（避免右栏接上 / 退回来回闪烁）', async () => {
+    skillsFetch();
+    const ctx = [{ name: 'foo', source: 'userSettings', mode: 'on' as const, tokens: 1200, onDisk: true, removable: true }];
+    const el = (c: typeof ctx | undefined) => <EvolvePanel summary={summary} {...props()} initialTab="skills" focusTarget="skill:user:foo" contextSkills={c} />;
+    mount(el(ctx));
+    await flush();
+    expect(document.querySelector('.so-head__name')!.textContent).toBe('foo');
+    act(() => root!.render(el(undefined)));
+    await flush();
+    expect(document.querySelector('.so-head__name')!.textContent).toBe('foo');
+    act(() => root!.render(el(ctx)));
+    await flush();
+    expect(document.querySelector('.so-head__name')!.textContent).toBe('foo');
+  });
+
   it('Skill 页右栏接上阶段会话，「最大化」在主界面打开它', async () => {
     skillsFetch();
     const onOpenStageSession = vi.fn();
