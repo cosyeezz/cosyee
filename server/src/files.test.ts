@@ -605,7 +605,8 @@ describe('/api/files/* 接口', () => {
     expect(calls[0]).toMatchObject({ cmd: wantDir.cmd, args: wantDir.args });
   });
 
-  it('open：Windows 没有默认程序时返回 noHandler，不 spawn', async () => {
+  // 拦截只在 Windows 上生效（reveal.ts 的 openPath 按 process.platform 判断），其它系统跳过
+  it.skipIf(process.platform !== 'win32')('open：Windows 没有默认程序时返回 noHandler，不 spawn', async () => {
     // 单独起一个服务，探针固定返回 false
     const srv2 = await startServer({
       port: 0,
