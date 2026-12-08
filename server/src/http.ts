@@ -1113,7 +1113,7 @@ export function createHandler(deps: HttpDeps) {
     if (method === 'POST' && p === '/api/design/init') {
       const body = await readJson(req);
       const root = await sessionCwd(body.session, body.cwd);
-      return sendJson(res, 200, await designInit(root));
+      return sendJson(res, 200, await designInit(root, body.preset));
     }
     if (method === 'GET' && p === '/api/design/boards') {
       const root = await sessionCwd(q.get('session'), q.get('cwd'));

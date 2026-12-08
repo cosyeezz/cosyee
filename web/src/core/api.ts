@@ -33,6 +33,9 @@ import { HISTORY_PAGE_TURNS } from './historyCache';
 
 export { HISTORY_PAGE_TURNS };
 
+/** 设计规范初始化用的预设：cosyee = Cosyee 主题包，starter = 通用起步模板 */
+export type DesignInitPreset = 'cosyee' | 'starter';
+
 /** 文件预览请求的目标：session + cwd 用于服务端确定授权范围，path 是会话里出现的路径（相对 / 绝对均可） */
 export interface FileTarget {
   session: string;
@@ -918,8 +921,9 @@ export const api = {
     req<DesignApplyResult>('POST', '/api/design/apply', { session, ...(cwd ? { cwd } : {}), id }),
   designCheck: (session: string, cwd?: string) =>
     req<DesignCheckResult>('POST', '/api/design/check', { session, ...(cwd ? { cwd } : {}) }),
-  designInit: (session: string, cwd?: string) =>
-    req<DesignOverview>('POST', '/api/design/init', { session, ...(cwd ? { cwd } : {}) }),
+  /** preset：cosyee = Cosyee 主题包（默认），starter = 通用起步模板 */
+  designInit: (session: string, cwd?: string, preset?: DesignInitPreset) =>
+    req<DesignOverview>('POST', '/api/design/init', { session, ...(cwd ? { cwd } : {}), ...(preset ? { preset } : {}) }),
   designBoards: (session: string, cwd?: string) =>
     req<DesignBoardList>('GET', `/api/design/boards?${q({ session, ...(cwd ? { cwd } : {}) })}`),
   designBoardGet: (session: string, id: string, cwd?: string) =>

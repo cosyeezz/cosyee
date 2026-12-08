@@ -5,7 +5,7 @@ import './ui/kit/kit.css';
 import './styles/motion.css';
 import { App } from './App.tsx';
 import { installSpotlight } from './ui/motion/spotlight';
-import { installTheme } from './core/theme';
+import { getThemePackId, installTheme } from './core/theme';
 import { installInputModality } from './core/inputModality';
 import { Button, ErrorBoundary } from './ui/kit';
 
@@ -32,3 +32,8 @@ createRoot(document.getElementById('root')!).render(
     </ErrorBoundary>
   </StrictMode>,
 );
+
+// 选过非默认主题包时，用本次打包的设计数据刷新缓存的 CSS
+if (getThemePackId()) {
+  void import('./ui/designSystem/themePacks').then((m) => m.refreshThemePack()).catch(() => {});
+}

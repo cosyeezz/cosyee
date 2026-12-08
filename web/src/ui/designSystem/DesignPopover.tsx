@@ -1,6 +1,7 @@
-// 设计系统浮层总览：违规大数字 + 基线变化 + 模块分段条 + 设计列表（试穿/还原）+ 新建（复制/描述/截图）+ 编辑入口。
+// 设计系统浮层总览：Cosyee 外观（白天 / 黑夜 / 跟随系统 + 主题包）+ 违规大数字 + 基线变化 + 模块分段条 + 设计列表（试穿/还原）+ 新建（复制/描述/截图）+ 编辑入口。
 // 全部控件使用 web/src/ui/kit/，风格与定稿玻璃浮层一致。
 import {
+  useEffect,
   useRef,
   useState,
   type ClipboardEvent,
@@ -9,6 +10,8 @@ import {
 } from 'react';
 import type { DesignCheckResult, DesignData, DesignOverview, DesignSpec } from '@cosyee/shared';
 import { api } from '../../core/api';
+import type { DesignInitPreset } from '../../core/api';
+import { getThemePref, onThemePack, onThemePref, setThemePref, type ThemePref } from '../../core/theme';
 import { Icon } from '../icons/Icon';
 import {
   Badge,
@@ -19,9 +22,11 @@ import {
   DropdownMenuTrigger,
   IconButton,
   MeterBar,
+  SegmentedControl,
   StatusDot,
   TextField,
 } from '../kit';
+import { currentThemePackId, selectThemePack, THEME_PACK_SPEC, THEME_PACKS } from './themePacks';
 import {
   canTryOnDesign,
   designVars,
@@ -52,6 +57,53 @@ function DesignThumb({ spec, design, mode }: { spec: DesignSpec; design: DesignD
   );
 }
 
+const MODE_ITEMS: { value: ThemePref; label: string }[] = [
+  { value: 'system', label: '跟随系统' },
+  { value: 'light', label: '白天' },
+  { value: 'dark', label: '黑夜' },
+];
+
+/** Cosyee 自身的外观：白天 / 黑夜 / 跟随系统，以及从设计系统主题包里选一套。只存在本机浏览器 */
+function AppearanceSection({ mode }: { mode: ThemeMode }) {
+  const [pref, setPref] = useState<ThemePref>(getThemePref);
+  const [packId, setPackId] = useState<string>(currentThemePackId);
+  useEffect(() => onThemePref(setPref), []);
+  useEffect(() => onThemePack(() => setPackId(currentThemePackId())), []);
+  return (
+    <section className="cz-ds-look" aria-label="Cosyee 外观">
+      <div className="cz-ds-look__hd">
+        <span className="cz-ds-pop__lbl cz-ds-look__lbl">外观</span>
+        <SegmentedControl
+          size="sm"
+          aria-label="白天或黑夜"
+          items={MODE_ITEMS}
+          value={pref}
+          onChange={setThemePref}
+        />
+      </div>
+      <div className="cz-ds-look__packs" role="radiogroup" aria-label="主题包">
+        {THEME_PACKS.map((d) => {
+          const cur = d.id === packId;
+          return (
+            <button
+              key={d.id}
+              type="button"
+              role="radio"
+              aria-checked={cur}
+              className={`cz-ds-pack${cur ? ' is-cur' : ''}`}
+              title={d.desc || d.name || d.id}
+              onClick={() => selectThemePack(d.id)}
+            >
+              <DesignThumb spec={THEME_PACK_SPEC} design={d} mode={mode} />
+              <span className="cz-ds-pack__name">{d.name || d.id}</span>
+            </button>
+          );
+        })}
+      </div>
+    </section>
+  );
+}
+
 export interface DesignPopoverProps {
   panelRef: RefObject<HTMLDivElement>;
   overview: DesignOverview | null;
@@ -66,7 +118,7 @@ export interface DesignPopoverProps {
   generatedReady: string | null;
   onClose: () => void;
   onEdit: (designId?: string) => void;
-  onInit: () => void;
+  onInit: (preset: DesignInitPreset) => void;
   onTryOn: (design: DesignData) => void;
   onStopTryOn: () => void;
   onUndoApply: () => void;
@@ -217,6 +269,8 @@ export function DesignPopover({
         </IconButton>
       </div>
 
+      <AppearanceSection mode={mode} />
+
       {error && <div className="cz-ds-banner cz-ds-banner--err">{error}</div>}
 
       {tryingDesign && (
@@ -263,10 +317,15 @@ export function DesignPopover({
       ) : overview && !overview.exists ? (
         <div className="cz-ds-empty">
           <div className="cz-ds-empty__t">尚未接入设计规范</div>
-          <div className="cz-ds-empty__d">在项目根目录生成 design/ 规范与默认设计方案，支持试穿、编辑与巡检。</div>
-          <Button variant="primary" loading={busy === 'init'} onClick={onInit}>
-            初始化
-          </Button>
+          <div className="cz-ds-empty__d">在项目根目录生成 design/ 规范与设计方案，支持试穿、编辑与巡检。默认用 Cosyee 主题包（含白天与黑夜配色）。</div>
+          <div className="cz-ds-empty__acts">
+            <Button variant="primary" loading={busy === 'init'} onClick={() => onInit('cosyee')}>
+              用 Cosyee 主题包初始化
+            </Button>
+            <Button variant="ghost" disabled={busy === 'init'} onClick={() => onInit('starter')}>
+              通用起步模板
+            </Button>
+          </div>
         </div>
       ) : (
         <>
@@ -311,7 +370,7 @@ export function DesignPopover({
             )}
           </div>
 
-          <div className="cz-ds-pop__lbl">设计</div>
+          <div className="cz-ds-pop__lbl">项目设计</div>
           <div className="cz-ds-pop__list">
             {designs.map((d) => {
               const isCur = d.id === activeId;

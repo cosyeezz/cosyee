@@ -2178,7 +2178,7 @@ export interface UsageInfo {
 // DELETE /api/design/:id?session=&cwd=      → { ok: true }   删除设计文件；当前启用的设计返回 409
 // POST /api/design/apply {session,cwd?,id}  → DesignApplyResult   切换 active.json 并跑 spec gen；gen 失败回滚并 400（带 errors）
 // POST /api/design/check {session,cwd?}     → DesignCheckResult   跑 spec validate 与 spec lint --baseline（补上 baselineTotal）
-// POST /api/design/init {session,cwd?}      → DesignOverview   design/ 不存在时跑 spec init；已存在 409
+// POST /api/design/init {session,cwd?,preset?:'cosyee'|'starter'}      → DesignOverview   design/ 不存在时跑 spec init；已存在 409
 
 export interface Bootstrap {
   version: string;

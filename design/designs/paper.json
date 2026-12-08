@@ -260,6 +260,8 @@
     },
     "dark": {
       "--dot-unread": "var(--accent)",
+      "--dot-error": "var(--danger)",
+      "--dot-retry": "var(--warn)",
       "--shadow": "0 8px 28px rgba(14, 10, 6, .46)",
       "--scrim": "rgba(14, 10, 6, .46)",
       "--ctx-1": "#8aa2be",
@@ -280,6 +282,8 @@
     },
     "light": {
       "--dot-unread": "var(--accent)",
+      "--dot-error": "var(--danger)",
+      "--dot-retry": "var(--warn)",
       "--scrim": "rgba(42, 34, 24, .18)",
       "--shadow": "0 10px 30px rgba(42, 34, 24, .10), 0 1px 3px rgba(42, 34, 24, .06)",
       "--ctx-1": "#6985a8",

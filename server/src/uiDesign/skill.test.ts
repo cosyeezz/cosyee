@@ -25,6 +25,7 @@ function mkTmp(): string {
 /** 剥离允许保留的机器标识（skill 全名、命令名、插件目录名）后再查品牌词 */
 const stripAllowed = (text: string): string =>
   text
+    .replace(/--preset cosyee|默认 cosyee|可选值：cosyee|'cosyee'|"name": "cosyee"/g, '')
     .replace(/cosyee[:-]/g, '')
     .replace(/claude-plugin/g, '')
     .replace(/\.(cosyee|claude)\b/g, '')

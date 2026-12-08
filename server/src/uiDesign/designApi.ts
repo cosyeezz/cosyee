@@ -238,12 +238,15 @@ export async function designCheck(root: string): Promise<DesignCheckResult> {
 }
 
 /** design/ 不存在时跑 spec init；已存在 409；返回新的 DesignOverview */
-export async function designInit(root: string): Promise<DesignOverview> {
+export async function designInit(root: string, preset?: 'cosyee' | 'starter'): Promise<DesignOverview> {
+  if (preset !== undefined && preset !== 'cosyee' && preset !== 'starter') {
+    throw new HttpError(400, '未知预设，可选值：cosyee、starter');
+  }
   const designDir = designDirOf(root);
   if (fs.existsSync(path.join(designDir, 'ui-spec.json'))) {
     throw new HttpError(409, '项目已存在 design/ui-spec.json');
   }
-  const res = await runSpec<Record<string, unknown>>(root, 'init');
+  const res = await runSpec<Record<string, unknown>>(root, 'init', preset === undefined ? [] : ['--preset', preset]);
   if (res.code !== 0) throw new HttpError(500, res.stderr || 'spec init 执行失败');
   return designOverview(root);
 }

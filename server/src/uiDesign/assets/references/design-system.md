@@ -15,6 +15,8 @@
 | `design/gallery.html` | 生成：组件 × 变体 × 状态 × 深浅陈列页（`#c-<dark|light>-<组件>` 可 `--sel` 裁剪） |
 | `<tokensOut>` | 生成：CSS 变量。文件里有 `/* @spec-gen:start */ … /* @spec-gen:end */` 时只替换两行标记之间，其余手写内容保留 |
 
+`spec init` 默认使用 `--preset cosyee` 主题包（stone、mist、paper，每套均含白天与黑夜配色），`spec init --preset starter` 使用通用起步模板。该预设来源于本工具仓库根目录的 `design/`，修改后在仓库根目录运行 `node server/scripts/sync-design-preset.mjs` 同步。
+
 格式的完整定义在 skill 目录 `spec/schema.json`，起步规范在 `spec/starter/`，参考组件外观在 `spec/kit.css`（`.ui-*` 类，只引用变量，带全部状态类）。
 
 ## 规范要点（ui-spec.json）

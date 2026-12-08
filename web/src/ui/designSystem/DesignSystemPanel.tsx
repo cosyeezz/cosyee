@@ -8,7 +8,7 @@ import type {
   DesignOverview,
   DesignValidationItem,
 } from '@cosyee/shared';
-import { api } from '../../core/api';
+import { api, type DesignInitPreset } from '../../core/api';
 import { Button, StatusDot } from '../kit';
 import { DesignEditor } from './DesignEditor';
 import { DesignPopover } from './DesignPopover';
@@ -187,11 +187,11 @@ export default function DesignSystemPanel({
     };
   }, [open, view, disableOutsideClose, onClose]);
 
-  const handleInit = useCallback(async () => {
+  const handleInit = useCallback(async (preset: DesignInitPreset) => {
     setBusy('init');
     setError(null);
     try {
-      const ov = await api.designInit(sessionId, cwd);
+      const ov = await api.designInit(sessionId, cwd, preset);
       setOverview(ov);
       if (ov.exists) {
         setChecking(true);

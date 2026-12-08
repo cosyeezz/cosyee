@@ -35,19 +35,19 @@ describe('designApi', () => {
     const empty = designOverview(root);
     expect(empty).toEqual({ root, exists: false, activeId: null, spec: null, designs: [] });
 
-    const inited = await designInit(root);
+    const inited = await designInit(root, 'starter');
     expect(inited.exists).toBe(true);
     expect(inited.activeId).toBe('default');
     expect(inited.spec).toBeTruthy();
     expect(inited.designs.length).toBeGreaterThanOrEqual(1);
     expect(inited.designs.some((d) => d.id === 'default')).toBe(true);
 
-    await expect(designInit(root)).rejects.toMatchObject({ status: 409 });
+    await expect(designInit(root, 'starter')).rejects.toMatchObject({ status: 409 });
   });
 
   it('put 写入设计并校验；id 不一致或非法 id 返回 400', async () => {
     const root = mkTmp();
-    const ov = await designInit(root);
+    const ov = await designInit(root, 'starter');
     const base = ov.designs.find((d) => d.id === 'default')!;
 
     const ocean: DesignData = { ...base, id: 'ocean', name: '深海' };
@@ -80,7 +80,7 @@ describe('designApi', () => {
 
   it('delete 删除非当前设计成功；删除当前 active 设计返回 409', async () => {
     const root = mkTmp();
-    const ov = await designInit(root);
+    const ov = await designInit(root, 'starter');
     const base = ov.designs.find((d) => d.id === 'default')!;
     await designPut(root, 'alt', { ...base, id: 'alt', name: '备选' });
 
@@ -97,7 +97,7 @@ describe('designApi', () => {
 
   it('apply 成功时更新 active.json 并返回 files；设计不完整时回滚 active.json 并 400 带 errors', async () => {
     const root = mkTmp();
-    const ov = await designInit(root);
+    const ov = await designInit(root, 'starter');
     const base = ov.designs.find((d) => d.id === 'default')!;
 
     await designPut(root, 'alt', { ...base, id: 'alt', name: '备选' });
@@ -128,7 +128,7 @@ describe('designApi', () => {
 
   it('check 返回 validate 与 lint，并从 baseline.json 求和补上 baselineTotal', async () => {
     const root = mkTmp();
-    await designInit(root);
+    await designInit(root, 'starter');
     fs.writeFileSync(
       path.join(root, 'design', 'baseline.json'),
       JSON.stringify({ 'no-raw-color': { 'src/a.css': 3, 'src/b.css': 2 }, 'fs-on-scale': { 'src/a.css': 4 } }, null, 2) + '\n',
@@ -147,4 +147,19 @@ describe('designApi', () => {
     expect(typeof res.lint.baseline?.decreased).toBe('number');
     expect(res.lint.baselineTotal).toBe(9);
   });
+});
+it('初始化 Cosyee 预设并生成可校验的主题', async () => {
+  const root = mkTmp();
+  const overview = await designInit(root, 'cosyee');
+  expect(overview.activeId).toBe('stone');
+  expect(overview.designs.map(d => d.id).sort()).toEqual(['mist', 'paper', 'stone']);
+  expect(overview.spec).toMatchObject({ tokensOut: 'src/styles/tokens.css' });
+  expect(overview.spec).not.toHaveProperty('gallery');
+  expect((await designCheck(root)).validate.ok).toBe(true);
+  expect(fs.existsSync(path.join(root, 'src/styles/tokens.css'))).toBe(true);
+});
+
+it('拒绝无效的预设参数', async () => {
+  // @ts-expect-error 模拟 HTTP 请求传入未知预设
+  await expect(designInit(mkTmp(), 'other')).rejects.toMatchObject({ status: 400 });
 });

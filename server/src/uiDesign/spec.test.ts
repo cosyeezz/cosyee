@@ -36,7 +36,7 @@ function write(root: string, rel: string, text: string) {
 
 function initProject(): string {
   const root = mkTmp();
-  const r = spec(root, 'init');
+  const r = spec(root, 'init', '--preset', 'starter');
   expect(r.code).toBe(0);
   return root;
 }
@@ -354,4 +354,29 @@ describe('spec 子命令', () => {
     expect(msgs.some((m) => m.startsWith('content[1].items[0]:') && m.includes('未知组件: GhostWidget'))).toBe(true);
     expect(msgs.some((m) => m.startsWith('content[1].items[1]:') && m.includes('布尔值'))).toBe(true);
   });
+});
+it('默认初始化 Cosyee 三套设计并采用 starter 的项目路径', () => {
+  const root = mkTmp();
+  const result = spec(root, 'init');
+  expect(result.code).toBe(0);
+  expect(result.out.preset).toBe('cosyee');
+  const read = (file: string) => JSON.parse(fs.readFileSync(file, 'utf8'));
+  const design = path.join(root, 'design');
+  expect(read(path.join(design, 'active.json')).id).toBe('stone');
+  expect(fs.readdirSync(path.join(design, 'designs')).sort()).toEqual(['mist.json', 'paper.json', 'stone.json']);
+  const config = read(path.join(design, 'ui-spec.json'));
+  const starter = read(path.join(here, 'assets/spec/starter/ui-spec.json'));
+  for (const key of ['tokensOut', 'scan', 'ignore', 'kitDir']) expect(config[key]).toEqual(starter[key]);
+  expect(config).not.toHaveProperty('gallery');
+  expect(spec(root, 'validate').code).toBe(0);
+  expect(spec(root, 'gen').code).toBe(0);
+});
+
+it('拒绝未知预设并支持覆盖 Cosyee 的 tokens 路径', () => {
+  const root = mkTmp();
+  const invalid = spawnSync(process.execPath, [uiScript, 'spec', 'init', '--preset', 'other'], { cwd: root, encoding: 'utf8' });
+  expect(invalid.status).toBe(1);
+  expect(invalid.stderr).toMatch(/cosyee.*starter/);
+  expect(spec(root, 'init', '--preset', 'cosyee', '--tokens', 'styles/custom.css').code).toBe(0);
+  expect(fs.existsSync(path.join(root, 'styles/custom.css'))).toBe(true);
 });

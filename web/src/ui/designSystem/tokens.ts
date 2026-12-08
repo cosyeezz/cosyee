@@ -1,6 +1,7 @@
 // 设计规范 token 生成、局部预览变量、运行时试穿与 WCAG 对比度计算。
 // buildVarBlocks / designCss 与 server/src/uiDesign/assets/scripts/spec.mjs 保持逐字一致。
 import type { DesignData, DesignSpec } from '@cosyee/shared';
+import { suspendThemePack } from '../../core/theme';
 
 export type ThemeMode = 'dark' | 'light';
 
@@ -115,12 +116,13 @@ export function designCss(
   rawSpec: DesignSpec,
   design: DesignData,
   selectors?: Record<ThemeMode, string>,
+  rootSelector = ':root',
 ): string {
   const spec = parseSpec(rawSpec);
   const sel = selectors ?? spec.themes;
   const { root, modes } = buildVarBlocks(spec, design);
   const out: string[] = [];
-  out.push(`:root {\n${root.join('\n')}\n}`);
+  out.push(`${rootSelector} {\n${root.join('\n')}\n}`);
   for (const mode of MODES) {
     out.push(`${sel[mode]} {\n  color-scheme: ${mode};\n${modes[mode].join('\n')}\n}`);
   }
@@ -195,12 +197,14 @@ export function applyTryOn(spec: DesignSpec, design: DesignData): boolean {
     document.head.appendChild(el);
   }
   el.textContent = designCss(spec, design);
+  suspendThemePack(true);
   return true;
 }
 
 export function clearTryOn(): void {
   if (typeof document === 'undefined') return;
   document.getElementById(TRYON_STYLE_ID)?.remove();
+  suspendThemePack(false);
 }
 
 /* ───────── WCAG 对比度 ───────── */

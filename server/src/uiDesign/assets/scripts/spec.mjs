@@ -14,7 +14,7 @@ const DEFAULT_THEMES = { dark: ':root,\n:root[data-theme="dark"]', light: ':root
 const MODES = ['dark', 'light'];
 
 export const SPEC_HELP = `spec <子命令> [选项]   设计规范：项目 design/ui-spec.json + design/designs/*.json
-  init [--dir design] [--force] [--tokens <path>]   写入起步规范与默认设计，然后执行 gen
+  init [--preset cosyee|starter] [--dir design] [--force] [--tokens <path>]   写入预设规范与设计（默认 cosyee），然后执行 gen
   extract [--src <dir>] [--write] [--force]          扫描现有 CSS/TSX，聚类出字号/圆角/控件高度阶梯、颜色候选、自造组件；--write 才落盘
   validate [--design <id>]                           校验规范与设计的完整性、对比度（失败退出码 1）
   gen [--design <id>] [--force]                      生成 tokens.css（只替换生成标记之间）、design/ui-spec.md、design/gallery.html
@@ -954,13 +954,21 @@ function cmdGen(argv) {
 // ---------- init ----------
 
 function cmdInit(argv) {
-  const { flags } = parseFlags(argv, { dir: 'string', force: 'bool', tokens: 'string', root: 'string' });
+  const { flags } = parseFlags(argv, { dir: 'string', force: 'bool', preset: 'string', tokens: 'string', root: 'string' });
   if (flags.help) return null;
   const root = path.resolve(flags.root || process.cwd());
   const designDir = path.join(root, flags.dir || 'design');
   const specPath = path.join(designDir, 'ui-spec.json');
+  const preset = flags.preset ?? 'cosyee';
+  if (!['cosyee', 'starter'].includes(preset)) throw new Error(`未知预设 ${preset}，可选值：cosyee、starter`);
   if (fs.existsSync(specPath) && !flags.force) throw new Error(`已有规范 ${posix(specPath)}（加 --force 覆盖）`);
-  const spec = readJson(path.join(ASSET_DIR, 'starter', 'ui-spec.json'));
+  const presetDir = preset === 'starter' ? path.join(ASSET_DIR, 'starter') : path.join(ASSET_DIR, 'presets', preset);
+  const spec = readJson(path.join(presetDir, 'ui-spec.json'));
+  if (preset === 'cosyee') {
+    const starter = readJson(path.join(ASSET_DIR, 'starter', 'ui-spec.json'));
+    for (const key of ['tokensOut', 'scan', 'ignore', 'kitDir']) spec[key] = starter[key];
+    delete spec.gallery;
+  }
   if (flags.tokens) spec.tokensOut = posix(flags.tokens);
   const written = [];
   const put = (file, data) => {
@@ -969,14 +977,14 @@ function cmdInit(argv) {
     written.push(posix(path.relative(root, file)));
   };
   put(specPath, spec);
-  const starterDesigns = path.join(ASSET_DIR, 'starter', 'designs');
-  for (const f of fs.readdirSync(starterDesigns).filter((x) => x.endsWith('.json'))) {
-    put(path.join(designDir, 'designs', f), readJson(path.join(starterDesigns, f)));
+  const presetDesigns = path.join(presetDir, 'designs');
+  for (const f of fs.readdirSync(presetDesigns).filter((x) => x.endsWith('.json'))) {
+    put(path.join(designDir, 'designs', f), readJson(path.join(presetDesigns, f)));
   }
-  put(path.join(designDir, 'active.json'), { id: 'default' });
+  put(path.join(designDir, 'active.json'), preset === 'starter' ? { id: 'default' } : readJson(path.join(presetDir, 'active.json')));
   const proj = { root, designDir, specPath, spec: normalizeSpec(spec) };
   const gen = runGen(proj, { force: flags.force });
-  return { root: posix(root), written, gen };
+  return { root: posix(root), preset, written, gen };
 }
 
 // ---------- extract ----------

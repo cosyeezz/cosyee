@@ -189,6 +189,65 @@
   letter-spacing: .06em;
   color: var(--text-3);
 }
+/* Cosyee 外观：白天 / 黑夜 + 主题包 */
+.cz-ds-look {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  margin: var(--sp-2) 0 var(--sp-3);
+  padding-bottom: var(--sp-3);
+  border-bottom: 1px solid var(--border);
+}
+.cz-ds-look__hd {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+}
+.cz-ds-look__lbl { margin: 0; }
+.cz-ds-look__packs {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(96px, 1fr));
+  gap: var(--sp-2);
+}
+.cz-ds-pack {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--sp-1);
+  min-width: 0;
+  min-height: 44px;
+  padding: var(--sp-1);
+  border: 1px solid transparent;
+  border-radius: var(--r-lg);
+  background: none;
+  color: var(--text-2);
+  font: inherit;
+  font-size: var(--fs-2xs);
+  text-align: center;
+  cursor: pointer;
+}
+.cz-ds-pack .cz-ds-thumb { width: 100%; }
+.cz-ds-pack:hover { background: color-mix(in srgb, var(--text) 5%, transparent); }
+.cz-ds-pack:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.cz-ds-pack.is-cur {
+  color: var(--text);
+  background: color-mix(in srgb, var(--text) 5%, transparent);
+  box-shadow: inset 0 0 0 1px var(--mat-edge), var(--mat-hi);
+}
+.cz-ds-pack__name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cz-ds-empty__acts {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: var(--sp-2);
+}
+
 .cz-ds-pop__list {
   display: flex;
   flex-direction: column;

@@ -39,6 +39,8 @@ description: 设计、实现、打磨网页或桌面应用界面与交互动效�
 
 ## 设计规范（先于一切）
 
+`spec init` 默认使用 `--preset cosyee` 主题包（stone、mist、paper，每套均含白天与黑夜配色），`spec init --preset starter` 使用通用起步模板。该预设来源于本工具仓库根目录的 `design/`，修改后在仓库根目录运行 `node server/scripts/sync-design-preset.mjs` 同步。
+
 凡改界面先在项目根跑 `{{UI}} spec validate`：没有规范时，新项目 `spec init`，已有项目 `spec extract` 出草稿、和用户确认后 `--write`；有规范就先读 `design/ui-spec.md`。格式、模式与修复流程见 `references/design-system.md`。
 
 - **组装模式（默认）**：只用规范里的组件、阶梯和版式拼界面，**跳过方向稿**。新界面布局直接用「画板」拼真实组件（布局 JSON 存 `design/boards/<id>.json`，模型可先按描述写出 JSON 再让用户在画板里拖拽微调；画板支持多尺寸同屏、自动检查与溢出修复），定稿后 `{{UI}} spec codegen <board.json> --out <file.tsx> --name <组件名>` 生成结构代码，模型再补数据、事件与状态；交付前过 `spec lint --baseline` 和 `shot --check`，再对照总览图核对【模型】规则。
