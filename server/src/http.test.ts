@@ -517,6 +517,11 @@ describe('静态托管', () => {
     expect(c.headers.get('content-type')).toContain('javascript');
     expect((await fetch(`${base}/assets/missing.js`)).status).toBe(404);
   });
+  it('路径里混进 #（旧客户端 #cz-carry= 被编码成 %23）仍回 index.html', async () => {
+    const r = await fetch(`${base}/%23cz-carry=%7B%22cz.flowZoom%22%3Anull%7D`);
+    expect(r.status).toBe(200);
+    expect(await r.text()).toContain('INDEX');
+  });
   it('路径穿越被拒绝', async () => {
     for (const p of ['/../secret.txt', '/%2e%2e/secret.txt', '/..%5csecret.txt', '/assets/../../secret.txt', '/%2e%2e%5csecret.txt']) {
       const r = await rawGet(p);

@@ -3528,6 +3528,10 @@ ${body.note.trim()}`;
       return sendJson(res, 400, { error: '路径不合法' });
     }
     if (rel.includes('\0')) return sendJson(res, 400, { error: '路径不合法' });
+    // 旧版客户端切换服务器时带 #cz-carry=…，部分 WebView 会把 # 之后的内容编码进路径发过来；
+    // # 不会出现在真实的静态资源路径里，截掉后按 SPA 回退处理
+    const hashAt = rel.indexOf('#');
+    if (hashAt >= 0) rel = rel.slice(0, hashAt);
     let file = path.resolve(root, '.' + path.sep + rel.replace(/^[\\/]+/, ''));
     const rootResolved = path.resolve(root);
     // 防路径穿越：解析后必须仍在根目录内
