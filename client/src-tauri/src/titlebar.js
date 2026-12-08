@@ -89,27 +89,40 @@
     return matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
   }
   // ── 切换服务器时沿用界面习惯 ──
-  // localStorage 按源隔离，换一台服务器就是另一份；切换时把这几项编码进目标地址的 #cz-carry=，
-  // 目标页面上本脚本先于页面脚本运行，在页面读取之前写进它的 localStorage，再把 hash 去掉。
+  // localStorage 按源隔离，换一台服务器就是另一份；切换时把这几项编码进目标地址的查询参数 ?cz-carry=，
+  // 目标页面上本脚本先于页面脚本运行，在页面读取之前写进它的 localStorage，再把参数去掉。
+  // 不用 #hash：macOS 客户端实测带 #cz-carry= 跳转时服务端返回 404「文件不存在」（# 之后的内容进了请求路径，
+  // 其中的 cz.flowZoom 被当成扩展名）；查询参数不影响路径，服务端照常回 index.html。
   // 值为 null 表示当前页面没设（用默认），目标上也删掉，两边保持一致。
   var CARRY = ['cz-layout', 'cz-mode', 'cz-theme', 'cz.flowZoom', 'cosyee.browser.width'];
-  var CARRY_TAG = '#cz-carry=';
-  function carryHash() {
+  var CARRY_KEY = 'cz-carry';
+  function carryQuery() {
     var o = {};
     try { CARRY.forEach(function (k) { o[k] = localStorage.getItem(k); }); } catch (e) { return ''; }
-    return CARRY_TAG + encodeURIComponent(JSON.stringify(o));
+    return '?' + CARRY_KEY + '=' + encodeURIComponent(JSON.stringify(o));
   }
-  if (!isHome && location.hash.indexOf(CARRY_TAG) === 0) {
+  if (!isHome) {
+    var carryRaw = null, carryLeft = location.search;
     try {
-      var carried = JSON.parse(decodeURIComponent(location.hash.slice(CARRY_TAG.length)));
-      CARRY.forEach(function (k) {
-        if (!carried || !Object.prototype.hasOwnProperty.call(carried, k)) return;
-        var v = carried[k];
-        if (v === null) localStorage.removeItem(k);
-        else if (typeof v === 'string' && v.length < 4096) localStorage.setItem(k, v);
-      });
-    } catch (e) { /* 带过来的内容不对就忽略，用目标自己的设置 */ }
-    try { history.replaceState(history.state, '', location.pathname + location.search); } catch (e) { /* 忽略 */ }
+      var qs = new URLSearchParams(location.search);
+      if (qs.has(CARRY_KEY)) {
+        carryRaw = qs.get(CARRY_KEY);
+        qs.delete(CARRY_KEY);
+        carryLeft = qs.toString() ? '?' + qs.toString() : '';
+      }
+    } catch (e) { /* 忽略 */ }
+    if (carryRaw !== null) {
+      try {
+        var carried = JSON.parse(carryRaw);
+        CARRY.forEach(function (k) {
+          if (!carried || !Object.prototype.hasOwnProperty.call(carried, k)) return;
+          var v = carried[k];
+          if (v === null) localStorage.removeItem(k);
+          else if (typeof v === 'string' && v.length < 4096) localStorage.setItem(k, v);
+        });
+      } catch (e) { /* 带过来的内容不对就忽略，用目标自己的设置 */ }
+      try { history.replaceState(history.state, '', location.pathname + carryLeft + location.hash); } catch (e) { /* 忽略 */ }
+    }
   }
 
   function goList(extra) {
@@ -393,7 +406,7 @@
     }
   }
   function goServer(s) {
-    if (s && !sameOrigin(s.url)) location.href = s.url.replace(/\/+$/, '') + '/' + carryHash();
+    if (s && !sameOrigin(s.url)) location.href = s.url.replace(/\/+$/, '') + '/' + carryQuery();
   }
 
   function build() {
