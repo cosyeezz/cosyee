@@ -93,7 +93,7 @@ import { PricingService } from './pricing.js';
 import { Replies } from './replies.js';
 import { startUploadSweeper } from './uploads.js';
 import { Previews } from './preview.js';
-import type { AssocProbe, Spawner } from './reveal.js';
+import type { Spawner } from './reveal.js';
 import { codexDefaultAccountHome, cosyeeHome, baseClaudeHome, isSafeId } from './paths.js';
 import { listLocalAgentNames, setRemoteAgentsProvider } from './delegate/agents.js';
 import { RemoteBackend } from './delegate/remote.js';
