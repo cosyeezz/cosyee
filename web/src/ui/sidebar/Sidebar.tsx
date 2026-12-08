@@ -10,7 +10,7 @@ import { lazyRetry } from '../../core/lazyRetry';
 import { ErrorBoundary } from '../kit';
 import { Icon } from '../icons/Icon';
 import { avatarColor, avatarInitial } from './avatar';
-import { ConfirmActionButton } from './ActionButtons';
+import { ConfirmActionButton, useDeletePreview } from './ActionButtons';
 
 const loadAccountMenu = () => import('./AccountMenu');
 /** 每次调用拿一个新的懒加载组件：加载失败后点重试要换新组件才会重新加载 */
@@ -20,7 +20,7 @@ import { SearchRow } from './SearchRow';
 import { SessionCardProvider, useSessionCard } from './SessionCard';
 import { SessionRow } from './SessionRow';
 import type { RowAccountMenu } from './SessionRowMenu';
-import { collabGroup, displayTitle, evolveGroup, excludeHidden, excludePinned, filterByTitle, groupByWorkspace, isCollabSession, nestAcross, samePath, type OriginNest, workspaceName } from './sidebarUtil';
+import { collabGroup, displayTitle, evolveGroup, excludeHidden, excludePinned, filterByTitle, groupByWorkspace, isCollabSession, nestAcross, originChains, relatedCount, relatedDeleteText, samePath, sessionIsRunning, type DeletePreview, type OriginNest, workspaceName } from './sidebarUtil';
 import { usePendingSelect } from './usePendingSelect';
 import { LiquidCapsule } from '../motion/LiquidCapsule';
 import './Sidebar.css';
@@ -59,7 +59,8 @@ export interface SidebarProps {
   onRestoreSession: (id: string) => void;
   onPurgeSession: (id: string) => void;
   /** 工作空间组头的「删除全部会话」：cwd + 组里当前显示、且不在执行中的会话 id */
-  onDeleteSessions: (cwd: string, ids: string[]) => void;
+  onDeleteSessions: (cwd: string, ids: string[], excludeOrigins?: string[]) => void;
+  onPreviewDelete?: DeletePreview;
   /** 已删除区头部的批量操作：当前显示的（搜索时只是匹配的）那些 id */
   onRestoreSessions: (ids: string[]) => void;
   onPurgeSessions: (ids: string[]) => void;
@@ -89,6 +90,7 @@ export const Sidebar = memo(function Sidebar({
   onRestoreSession,
   onPurgeSession,
   onDeleteSessions,
+  onPreviewDelete,
   onRestoreSessions,
   onPurgeSessions,
 }: SidebarProps) {
@@ -101,11 +103,13 @@ export const Sidebar = memo(function Sidebar({
   // 点击会话时高亮先在侧栏里挪过去，主区随后再换对话
   const { activeId, select: selectSession } = usePendingSelect(currentSessionId, onSelectSession);
 
-  const pinnedShown = useMemo(() => filterByTitle(excludeHidden(pinned), query), [pinned, query]);
+  const visiblePins = useMemo(() => excludeHidden(pinned), [pinned]);
+  const pinnedShown = useMemo(() => filterByTitle(visiblePins, query), [visiblePins, query]);
+  const visibleSessions = useMemo(() => excludePinned(excludeHidden(sessions), pinned), [sessions, pinned]);
   const searching = query.trim() !== '';
   // 先去掉隐藏会话与置顶、按标题过滤；本机会话按工作空间分组（排除归入跨机协作组的会话），跨机 / 协作目录会话全部归入「跨机协作」一组，Skill 优化阶段会话按 skill 归入「自我优化」一组排在最后；搜索时没有匹配的分组整组隐藏
   const groups = useMemo(() => {
-    const visible = filterByTitle(excludePinned(excludeHidden(sessions), pinned), query);
+    const visible = filterByTitle(visibleSessions, query);
     const wsGroups = groupByWorkspace(visible.filter((s) => !isCollabSession(s, collabDir)), workspaces).filter(
       (g) => !searching || g.sessions.length > 0,
     );
@@ -113,21 +117,26 @@ export const Sidebar = memo(function Sidebar({
     // 「自我优化」排在跨机协作下面：阶段会话是隐藏会话（置顶区也不显示），单独从全部会话里挑，置顶了也留在这里
     const evolve = evolveGroup(sessions, query);
     return [...wsGroups, ...(collab ? [collab] : []), ...(evolve ? [evolve] : [])];
-  }, [sessions, pinned, query, workspaces, searching, collabDir]);
+  }, [sessions, visibleSessions, query, workspaces, searching, collabDir]);
   const listEmpty = groups.every((g) => g.sessions.length === 0);
   // 接续会话折叠：原会话和接续它的会话绑在一起，不管各自在置顶区还是哪个组，都收到接续会话那一行下面
   // （搜索时平铺，免得匹配的原会话被藏起来）。g.sessions 保持完整，空组判断不受影响
-  const { pinnedRows, nests, underPinned } = useMemo(() => {
+  const visibleAll = useMemo(() => [...visiblePins, ...visibleSessions], [visiblePins, visibleSessions]);
+  const deleteChain = useMemo(() => originChains(visibleAll), [visibleAll]);
+  const underPinned = useMemo(() => {
+    const [rows] = nestAcross([visiblePins, visibleSessions]);
+    return new Set(rows.flatMap((n) => n.origins.map((o) => o.id)));
+  }, [visiblePins, visibleSessions]);
+  const groupDeleteChain = useMemo(() => originChains(visibleAll, { exclude: underPinned }), [visibleAll, underPinned]);
+  const { pinnedRows, nests } = useMemo(() => {
     const flat = (list: SessionSummary[]): OriginNest[] => list.map((session) => ({ session, origins: [] }));
     if (searching) {
-      return { pinnedRows: flat(pinnedShown), nests: new Map(groups.map((g) => [g.path, flat(g.sessions)])), underPinned: new Set<string>() };
+      return { pinnedRows: flat(pinnedShown), nests: new Map(groups.map((g) => [g.path, flat(g.sessions)])) };
     }
     const [pinnedNest, ...groupNests] = nestAcross([pinnedShown, ...groups.map((g) => g.sessions)]);
     return {
       pinnedRows: pinnedNest,
       nests: new Map(groups.map((g, i) => [g.path, groupNests[i]])),
-      // 收在置顶会话下面的原会话随置顶会话走：组头「删除全部」不删它们
-      underPinned: new Set(pinnedNest.flatMap((n) => n.origins.map((o) => o.id))),
     };
   }, [pinnedShown, groups, searching]);
   /** 展开了原会话的接续会话 id */
@@ -153,7 +162,7 @@ export const Sidebar = memo(function Sidebar({
     [],
   );
 
-  const rowProps = { now, onSelect: selectSession, onTogglePin, onDelete: onDeleteSession, account: rowAccount, onLocate: onLocateSession };
+  const rowProps = { now, onSelect: selectSession, onTogglePin, onDelete: onDeleteSession, onPreviewDelete, account: rowAccount, onLocate: onLocateSession };
   /** 一行会话 + 展开时收在它下面的原会话链；置顶区传 workspaceLabel */
   const renderNest = ({ session: x, origins }: OriginNest, workspaceLabel?: string) => {
     const showOrigins = origins.length > 0 && originsOpen.includes(x.id);
@@ -164,6 +173,7 @@ export const Sidebar = memo(function Sidebar({
           active={x.id === activeId}
           workspaceLabel={workspaceLabel}
           originCount={origins.length}
+          relatedDeleteCount={deleteChain(x).length}
           originsOpen={showOrigins}
           onToggleOrigins={toggleOrigins}
           {...rowProps}
@@ -177,6 +187,7 @@ export const Sidebar = memo(function Sidebar({
                 active={o.id === activeId}
                 workspaceLabel={workspaceLabel === undefined ? undefined : workspaceName(o.cwd, workspaces)}
                 nested
+                relatedDeleteCount={deleteChain(o).length}
                 {...rowProps}
               />
             ))}
@@ -244,7 +255,11 @@ export const Sidebar = memo(function Sidebar({
                         sessions={deletable}
                         searching={searching}
                         pinnedHere={pinned.filter((p) => samePath(p.cwd, g.path)).length}
-                        onConfirm={(ids) => onDeleteSessions(g.path, ids)}
+                        deleteChain={groupDeleteChain}
+                        preview={onPreviewDelete && ((ids) => onPreviewDelete(g.path, ids, underPinned.size ? [...underPinned] : undefined))}
+                        onConfirm={(ids) => underPinned.size
+                          ? onDeleteSessions(g.path, ids, [...underPinned])
+                          : onDeleteSessions(g.path, ids)}
                       />
                     </div>
                   )}
@@ -271,7 +286,7 @@ export const Sidebar = memo(function Sidebar({
                       </button>
                       {subOpen && (
                         <div className="cz-sidebar__group-body" role="list">
-                          {sub.sessions.map((x) => renderNest({ session: x, origins: [] }))}
+                          {(nests.get(g.path) ?? []).filter((n) => sub.sessions.some((x) => x.id === n.session.id)).map((n) => renderNest(n))}
                         </div>
                       )}
                     </div>
@@ -398,17 +413,23 @@ function CollapseButton({ onCollapse }: { onCollapse: () => void }) {
  * 工作空间组头上的「删除全部会话」：只删这一组里当前显示的会话（已去掉置顶；搜索时只是匹配的那些），
  * 移到「已删除」可以恢复；执行中的会话跳过。批量操作必须经过气泡确认，不能双击跳过。
  */
-function GroupDeleteButton({ name, sessions, searching, pinnedHere, onConfirm }: {
+function GroupDeleteButton({ name, sessions, searching, pinnedHere, deleteChain, preview, onConfirm }: {
   name: string;
   sessions: SessionSummary[];
   searching: boolean;
   /** 这个工作空间被置顶的会话数（不在组里显示，也不会被删） */
   pinnedHere: number;
+  deleteChain: (s: SessionSummary) => SessionSummary[];
+  preview?: (ids: string[]) => Promise<{ related: number } | null>;
   onConfirm: (ids: string[]) => void;
 }) {
-  const ids = sessions.filter((x) => x.dot !== 'running' && x.dot !== 'waiting').map((x) => x.id);
+  const targets = sessions.filter((x) => !sessionIsRunning(x));
+  const ids = targets.map((x) => x.id);
+  const { related, notice, prepare } = useDeletePreview(relatedCount(targets, deleteChain));
   const running = sessions.length - ids.length;
   const notes = ['会移到「已删除」，可以恢复'];
+  if (notice) notes.push(notice);
+  else if (related > 0) notes.push(relatedDeleteText(related));
   if (running > 0) notes.push(`${running} 个正在执行的会话会跳过`);
   if (pinnedHere > 0 && !searching) notes.push('置顶的会话不受影响');
   return (
@@ -421,6 +442,8 @@ function GroupDeleteButton({ name, sessions, searching, pinnedHere, onConfirm }:
       disabled={ids.length === 0}
       disabledTitle="会话都在执行中，不能删除"
       requireConfirm
+      onOpen={() => prepare(preview && (() => preview(ids)))}
+      confirmDisabled={!!notice}
       onConfirm={() => onConfirm(ids)}
     />
   );

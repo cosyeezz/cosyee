@@ -3,6 +3,7 @@
 import type { SessionSummary } from '@cosyee/shared';
 import { copyText } from '../../core/browser';
 import type { MenuEntry } from '../menus/Menu';
+import { relatedDeleteText } from './sidebarUtil';
 
 /** 会话行账号相关的数据与回调（MainApp 提供，所有行共用一份） */
 export interface RowAccountMenu {
@@ -29,6 +30,8 @@ export function sessionRowMenu({
   running,
   account,
   armDelete,
+  relatedDeleteCount = 0,
+  deleteNotice,
   onArmDelete,
   onTogglePin,
   onDelete,
@@ -38,6 +41,8 @@ export function sessionRowMenu({
   running: boolean;
   account?: RowAccountMenu;
   armDelete: boolean;
+  relatedDeleteCount?: number;
+  deleteNotice?: string;
   onArmDelete: () => void;
   onTogglePin: () => void;
   onDelete: () => void;
@@ -72,8 +77,10 @@ export function sessionRowMenu({
   items.push({ kind: 'sep', key: 'sep:del' });
   if (running) {
     items.push({ key: 'delete', icon: 'trash', label: '删除会话', note: '正在执行，不能删除', disabled: true });
+  } else if (armDelete && deleteNotice) {
+    items.push({ key: 'delete', icon: 'trash', label: '确认删除', note: deleteNotice, disabled: true });
   } else if (armDelete) {
-    items.push({ key: 'delete', icon: 'trash', label: '确认删除', note: '可以在「已删除」里恢复', danger: true, onSelect: onDelete });
+    items.push({ key: 'delete', icon: 'trash', label: '确认删除', note: relatedDeleteCount ? relatedDeleteText(relatedDeleteCount) + '，可以在「已删除」里恢复' : '可以在「已删除」里恢复', danger: true, onSelect: onDelete });
   } else {
     items.push({ key: 'delete', icon: 'trash', label: '删除会话', danger: true, keepOpen: true, onSelect: onArmDelete });
   }

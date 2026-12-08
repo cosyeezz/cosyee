@@ -50,7 +50,16 @@ function buildSessions(cwd: string): SessionSummary[] {
       config: { model: 'sonnet', effort: 'medium' },
       origin: { sessionId: 's7', kind: 'handoff' },
     }),
-    mk('s4', '梳理 stream-json 事件格式', startOfToday - 2 * HOUR, 'unread'),
+    mk('s4', '梳理 stream-json 事件格式', startOfToday - 2 * HOUR, 'unread', {
+      origin: { sessionId: 's10', kind: 'send' },
+    }),
+    mk('send-followup', '补充 Windows 文件选择测试', now - 5 * HOUR, null, {
+      origin: { sessionId: 's10', kind: 'send' },
+    }),
+    mk('send-running', '正在执行文件选择测试', now - MIN, 'attention', { running: true }),
+    mk('send-report', '汇总测试结果', now - 2 * MIN, null, {
+      origin: { sessionId: 'send-running', kind: 'send' },
+    }),
     mk('s5', '子代理浮层设计讨论', startOfToday - 20 * HOUR, null, {
       lastModel: 'claude-opus-4-8',
     }),
@@ -250,7 +259,7 @@ export function mockPinned(): SessionSummary[] {
 export function mockDeleted(): DeletedSession[] {
   const now = Date.now();
   return [
-    { id: 'd1', cwd: mockWorkspaces[0].path, title: '临时试验：流式渲染', deletedAt: now - 3 * HOUR },
+    { id: 'd1', cwd: mockWorkspaces[0].path, title: '临时试验：流式渲染', deletedAt: now - 3 * HOUR, origin: { sessionId: 'd3', kind: 'send' } },
     { id: 'd2', cwd: mockWorkspaces[2].path, title: '', deletedAt: now - 26 * HOUR },
     { id: 'd3', cwd: mockWorkspaces[3].path, title: '整理读书笔记的目录结构', deletedAt: now - 4 * 24 * HOUR },
   ];

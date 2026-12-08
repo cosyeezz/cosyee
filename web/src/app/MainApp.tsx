@@ -809,6 +809,7 @@ export function MainApp() {
   /** 启动时为上次会话提前发起 loadSessions 的目录，用来避免 workspaces 回来后再重复请求一次 */
   const preloadedCwdRef = useRef<string | null>(null);
   const pinsSeq = useRef(0);
+  const deletedSeq = useRef(0);
   const loadSessions = useCallback((dir: string | null): Promise<SessionSummary[] | null> => {
     if (!dir) return Promise.resolve(null);
     const key = pathKey(dir);
@@ -842,8 +843,9 @@ export function MainApp() {
       .finally(() => setPinsLoaded(true));
   }, [flash]);
   const loadDeleted = useCallback(() => {
+    const seq = ++deletedSeq.current;
     api.deleted()
-      .then(setDeleted)
+      .then((list) => { if (seq === deletedSeq.current) setDeleted(list); })
       .catch((e) => {
         if (!isTransientDisconnectError(e, wsConnectedRef.current)) flash(`读取已删除列表失败：${errText(e)}`);
       });
@@ -2241,20 +2243,19 @@ export function MainApp() {
       .catch((e) => flash(`${s.pinned ? '取消置顶' : '置顶'}失败：${errText(e)}`));
   }, [refreshSidebar, flash]);
 
+  const selectAfterDelete = useCallback((ids: string[]) => {
+    const gone = new Set(ids);
+    if (!selRef.current || !gone.has(selRef.current.id)) return;
+    const next = listed.find((x) => !gone.has(x.id)) ?? pins.find((x) => !gone.has(x.id));
+    if (next) selectSession(next.id);
+    else newSession();
+  }, [listed, pins, selectSession, newSession]);
+
   const deleteSession = useCallback((s: SessionSummary) => {
-    const wasOpen = sel?.id === s.id;
     api.deleteSession(s.id, s.cwd)
-      .then(() => {
-        if (wasOpen) {
-          // 删掉的正是打开的会话：换成列表里的下一个，没有就回到空白的新会话
-          const next = listed.find((x) => x.id !== s.id) ?? pins.find((x) => x.id !== s.id);
-          if (next) selectSession(next.id);
-          else newSession();
-        }
-        refreshSidebar();
-      })
+      .then((r) => { selectAfterDelete(r.deletedIds ?? [s.id]); refreshSidebar(); })
       .catch((e) => { flash(`删除失败：${errText(e)}`); refreshSidebar(); });
-  }, [sel, listed, pins, selectSession, newSession, refreshSidebar, flash]);
+  }, [selectAfterDelete, refreshSidebar, flash]);
 
   const restoreSession = useCallback((id: string) => {
     api.restoreSession(id).then(refreshSidebar).catch((e) => flash(`恢复失败：${errText(e)}`));
@@ -2264,22 +2265,15 @@ export function MainApp() {
     api.purgeSession(id).then(refreshSidebar).catch((e) => { flash(`永久删除失败：${errText(e)}`); refreshSidebar(); });
   }, [refreshSidebar, flash]);
 
-  // 批量删除一个工作空间分组里的会话（ids 由侧栏给出：组里当前显示、不在执行中的）
-  const deleteSessions = useCallback((dir: string, ids: string[]) => {
-    const gone = new Set(ids);
-    const wasOpen = !!sel && gone.has(sel.id);
-    api.deleteSessions(dir, ids)
+  const deleteSessions = useCallback((dir: string, ids: string[], excludeOrigins?: string[]) => {
+    api.deleteSessions(dir, ids, excludeOrigins)
       .then((r) => {
-        if (wasOpen) {
-          const next = listed.find((x) => !gone.has(x.id)) ?? pins.find((x) => !gone.has(x.id));
-          if (next) selectSession(next.id);
-          else newSession();
-        }
-        if (r.skipped > 0) flash(`已删除 ${r.deleted} 个会话，${r.skipped} 个正在执行的已跳过`);
+        selectAfterDelete(r.deletedIds ?? (r.skipped ? [] : ids));
+        if (r.skipped > 0) flash(`已删除 ${r.deleted} 个会话，${r.skipped} 组因会话正在执行而跳过`);
         refreshSidebar();
       })
       .catch((e) => { flash(`删除失败：${errText(e)}`); refreshSidebar(); });
-  }, [sel, listed, pins, selectSession, newSession, refreshSidebar, flash]);
+  }, [selectAfterDelete, refreshSidebar, flash]);
 
   const restoreSessions = useCallback((ids: string[]) => {
     api.restoreDeleted(ids).then(refreshSidebar).catch((e) => flash(`恢复失败：${errText(e)}`));
@@ -2338,7 +2332,7 @@ export function MainApp() {
   const onSidebarDeleteSession = useCallback((s: SessionSummary) => sidebarActionsRef.current.deleteSession(s), []);
   const onSidebarRestoreSession = useCallback((id: string) => sidebarActionsRef.current.restoreSession(id), []);
   const onSidebarPurgeSession = useCallback((id: string) => sidebarActionsRef.current.purgeSession(id), []);
-  const onSidebarDeleteSessions = useCallback((dir: string, ids: string[]) => sidebarActionsRef.current.deleteSessions(dir, ids), []);
+  const onSidebarDeleteSessions = useCallback((dir: string, ids: string[], excludeOrigins?: string[]) => sidebarActionsRef.current.deleteSessions(dir, ids, excludeOrigins), []);
   const onSidebarRestoreSessions = useCallback((ids: string[]) => sidebarActionsRef.current.restoreSessions(ids), []);
   const onSidebarPurgeSessions = useCallback((ids: string[]) => sidebarActionsRef.current.purgeSessions(ids), []);
 
@@ -3093,6 +3087,7 @@ export function MainApp() {
             onRestoreSession={onSidebarRestoreSession}
             onPurgeSession={onSidebarPurgeSession}
             onDeleteSessions={onSidebarDeleteSessions}
+            onPreviewDelete={api.previewDelete}
             onRestoreSessions={onSidebarRestoreSessions}
             onPurgeSessions={onSidebarPurgeSessions}
           />

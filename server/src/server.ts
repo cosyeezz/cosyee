@@ -124,7 +124,7 @@ import { CompactStatsStore } from './compactStats.js';
 import { DotState } from './state.js';
 import { UsageProvider, fetchUsage } from './usage.js';
 import { CliModelsDisk, CliModelsProvider, fetchCliModels, type FetchedModels } from './cliModels.js';
-import { HttpError, StateStore, Workspaces } from './workspaces.js';
+import { HttpError, MAX_PLAN_SESSIONS, StateStore, Workspaces } from './workspaces.js';
 import { setDelegateTuning } from './delegate/tuning.js';
 import { Speech } from './speech/index.js';
 import { TwoFaService } from './twofa/index.js';
@@ -150,7 +150,6 @@ import { TerminalManager } from './terminal/index.js';
 /** state.json 里最多保留多少个会话的配置记录（超出丢最久没用的） */
 const MAX_SESSION_CONFIGS = 2000;
 /** state.json 里计划记录的上限：每会话最多 20 条，总会话最多 2000 个（超出淘汰最旧） */
-const MAX_PLAN_SESSIONS = 2000;
 const MAX_PLANS_PER_SESSION = 20;
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -246,6 +245,12 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
 
   const store = new StateStore(opts.stateFile);
   setDelegateTuning(store.getDelegateTuning());
+  const setMessageOrigin = (origins: typeof store.state.sendOrigins, newId: string, fromId: string) => {
+    delete origins[newId];
+    origins[newId] = { sessionId: fromId };
+    for (const id of Object.keys(origins).slice(0, -MAX_PLAN_SESSIONS)) delete origins[id];
+    store.save();
+  };
   const workspaces = new Workspaces(store);
   const dots = new DotState(store);
   const sessions = new Sessions(dots, null, path.join(opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), 'session-scans.json'));
@@ -482,9 +487,9 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     accountSwitchingOf: (id) => manager.pendingAccountSwitch(id),
     planOf: (id) => {
       const list = store.state.plans[id];
-      const origin = store.state.planOrigins[id];
-      const hOrigin = store.state.handoffOrigins[id];
-      if ((!list || list.length === 0) && !origin && !hOrigin) return null;
+      const origin = store.sessionOriginOf(id);
+      const planOrigin = store.state.planOrigins[id];
+      if ((!list || list.length === 0) && !origin) return null;
       const last = list && list.length > 0 ? list[list.length - 1] : undefined;
       const plan = last
         ? {
@@ -497,18 +502,14 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       const planHandoffs = list
         ?.filter((r) => r.status === 'handoff' && r.toolUseId && r.handoffTo)
         .map((r) => ({ toolUseId: r.toolUseId!, to: r.handoffTo! }));
-      const planFrom = origin
-        ? { sessionId: origin.sessionId, ...(origin.toolUseId ? { toolUseId: origin.toolUseId } : {}) }
+      const planFrom = planOrigin
+        ? { sessionId: planOrigin.sessionId, ...(planOrigin.toolUseId ? { toolUseId: planOrigin.toolUseId } : {}) }
         : undefined;
       return {
         ...(plan ? { plan } : {}),
         ...(planHandoffs && planHandoffs.length > 0 ? { planHandoffs } : {}),
         ...(planFrom ? { planFrom } : {}),
-        ...(origin
-          ? { origin: { sessionId: origin.sessionId, kind: 'plan' as const } }
-          : hOrigin
-            ? { origin: { sessionId: hOrigin.sessionId, kind: 'handoff' as const } }
-            : {}),
+        ...(origin ? { origin } : {}),
       };
     },
     persistentOf: (id) => manager.persistentTasks(id),
@@ -1043,22 +1044,13 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
         }
         store.save();
       },
-      setHandoffOrigin: (newId, fromId) => {
-        delete store.state.handoffOrigins[newId];
-        store.state.handoffOrigins[newId] = { sessionId: fromId };
-        const keys = Object.keys(store.state.handoffOrigins);
-        let excess = keys.length - MAX_PLAN_SESSIONS;
-        for (const k of keys) {
-          if (excess <= 0) break;
-          delete store.state.handoffOrigins[k];
-          excess--;
-        }
-        store.save();
-      },
+      setHandoffOrigin: (newId, fromId) => setMessageOrigin(store.state.handoffOrigins, newId, fromId),
+      setSendOrigin: (newId, fromId) => setMessageOrigin(store.state.sendOrigins, newId, fromId),
       forget: (sessionId) => {
         let dirty = false;
-        if (store.state.handoffOrigins[sessionId]) {
-          delete store.state.handoffOrigins[sessionId];
+        for (const origins of [store.state.handoffOrigins, store.state.sendOrigins]) {
+          if (!origins[sessionId]) continue;
+          delete origins[sessionId];
           dirty = true;
         }
         if (store.state.plans[sessionId]) {

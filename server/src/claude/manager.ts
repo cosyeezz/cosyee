@@ -283,6 +283,7 @@ export interface PlanStore {
   setOrigin(newId: string, origin: { sessionId: string; toolUseId?: string }): void;
   /** 交给新会话新建的会话：记 新会话 → 原会话 */
   setHandoffOrigin?(newId: string, fromId: string): void;
+  setSendOrigin?(newId: string, fromId: string): void;
   forget(sessionId: string): void;
 }
 
@@ -833,6 +834,11 @@ export class Manager {
   private wireStatusPins(): void {
     const pins = this.pins;
     if (pins || this.evolve) {
+      this.dots.onRunningChange = (id) => {
+        const cwd = this.cwdOf.get(id) ?? this.runners.get(id)?.cwd ?? this.dots.getInflight?.(id)?.cwd;
+        if (cwd) this.changed(cwd);
+        else this.notifySidebar();
+      };
       this.dots.onChange = (id, before, after) => {
         if (pins) {
           const cwd = this.cwdOf.get(id) ?? this.runners.get(id)?.cwd ?? this.dots.getInflight?.(id)?.cwd;
@@ -1736,7 +1742,7 @@ export class Manager {
    * 会话间消息投递（session_send 的接收侧）：返回 'ok' 表示已写入 stdin / 已开始执行 / 已写入 queueStore 排队；
    * 'not_found' 表示目标会话不存在且没指定 cwd（永久失败）；'bad_cwd' 表示要新建但目录不可用。
    * createCwd 有值 = 目标不存在时按普通会话新建（不进 peerSessions / peers），新会话 id 由调用方先用 session_id 决定。
-   * 其余异常（如写 stdin 失败）原样抛出，由信箱保留重试。同一 msgId 重复调用不产生重复轮次。不写会话级来源。
+   * 其余异常（如写 stdin 失败）原样抛出，由信箱保留重试。同一 msgId 重复调用不产生重复轮次。
    */
   async deliverSessionMessage(p: {
     toId: string;
@@ -1750,6 +1756,8 @@ export class Manager {
     handoff?: HandoffChoice;
     /** 交接的原会话 id：新建且带 handoff 时记为新会话的来源 */
     handoffFrom?: string;
+    /** 普通本机新建的发送方会话 id */
+    sendFrom?: string;
   }): Promise<'ok' | 'not_found' | 'bad_cwd'> {
     this.requireId(p.toId);
     this.requireMsgId(p.msgId);
@@ -1780,7 +1788,11 @@ export class Manager {
     });
     this.deliveredSessionMsgs.add(p.msgId);
     if (creating) {
-      if (p.handoff && p.handoffFrom && p.handoffFrom !== p.toId) this.plans?.setHandoffOrigin?.(p.toId, p.handoffFrom);
+      const from = p.handoff ? p.handoffFrom : p.sendFrom;
+      if (from && isSafeId(from) && from !== p.toId) {
+        if (p.handoff) this.plans?.setHandoffOrigin?.(p.toId, from);
+        else this.plans?.setSendOrigin?.(p.toId, from);
+      }
       try {
         this.onSessionCreated?.(p.toId, cwd!);
       } catch { /* 通知失败不影响投递 */ }

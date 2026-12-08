@@ -264,7 +264,7 @@
 /* 列表里有液态玻璃胶囊时（motion/LiquidCapsule），选中行的底色由胶囊来画 */
 .cz-sidebar__pinned-list,
 .cz-sidebar__list { position: relative; }
-:is(.cz-sidebar__pinned-list, .cz-sidebar__list):has(> .cz-capsule.is-on) .cz-sidebar__row.is-active { background: transparent; }
+:is(.cz-sidebar__pinned-list, .cz-sidebar__list):has(> .cz-capsule.is-on) .cz-sidebar__row.is-active[data-capsule-target] { background: transparent; }
 .cz-sidebar__row-main {
   flex: 1 1 0;
   min-width: 0;
@@ -377,6 +377,16 @@
 .cz-sidebar__row.is-menu-open .cz-sidebar__row-main { padding-right: 32px; }
 /* 接续会话多一个展开按钮：两个 24px 按钮 + 间距 */
 .cz-sidebar__row.has-origins:is(:hover, :focus-within, .is-menu-open) .cz-sidebar__row-main { padding-right: 58px; }
+
+/* 回收站接续行有展开、恢复、永久删除三个操作。 */
+.cz-sidebar__row.is-deleted.has-origins:is(:hover, :focus-within) .cz-sidebar__row-main {
+  padding-right: 84px;
+}
+@media (hover: none) {
+  .cz-sidebar__row.has-origins .cz-sidebar__actions { opacity: 1; pointer-events: auto; }
+  .cz-sidebar__row.has-origins .cz-sidebar__row-main { padding-right: 58px; }
+  .cz-sidebar__row.is-deleted.has-origins .cz-sidebar__row-main { padding-right: 84px; }
+}
 
 /* 收在接续会话下面的原会话：缩进，左侧一条细引导线表示从属 */
 .cz-sidebar__origins {

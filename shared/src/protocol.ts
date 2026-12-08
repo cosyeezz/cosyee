@@ -63,6 +63,11 @@ export interface WaitingDetail {
  */
 export type PinKind = 'manual' | 'auto';
 
+export interface SessionOrigin {
+  sessionId: string;
+  kind: 'plan' | 'handoff' | 'send';
+}
+
 export interface SessionSummary {
   id: string;
   cwd: string;
@@ -70,6 +75,8 @@ export interface SessionSummary {
   /** 上次活动时间，毫秒时间戳 */
   lastActiveAt: number;
   dot: SessionDot;
+  /** 会话正在启动、执行或等待活跃的后台任务 */
+  running?: boolean;
   /** 置顶状态；null=未置顶 */
   pinned: PinKind | null;
   /** 这个会话实际使用的账号 id：会话绑定的账号 ?? 新会话默认账号 */
@@ -88,8 +95,8 @@ export interface SessionSummary {
   planHandoffs?: { toolUseId: string; to: string }[];
   /** 这个会话是执行别的会话的计划而新建的：来源会话与计划块 tool_use id */
   planFrom?: { sessionId: string; toolUseId?: string };
-  /** 这个会话是从哪个原会话接续来的（计划「新会话执行」= plan，账号「交给新会话」= handoff）；侧栏据此把原会话收在新会话下 */
-  origin?: { sessionId: string; kind: 'plan' | 'handoff' };
+  /** 接续来源：计划执行、账号交接或本机 session_send 新建 */
+  origin?: SessionOrigin;
   /** 正在跑的常驻后台任务数（不卡住一轮）；0 不带 */
   persistent?: number;
   /** 跨机协同：这个会话是别的机器上的 agent 委派过来的（来源机器与来源会话）；本机自己发起的会话不带 */
@@ -205,6 +212,7 @@ export interface DeletedSession {
   title: string;
   /** 删除时间，毫秒时间戳 */
   deletedAt: number;
+  origin?: SessionOrigin;
 }
 
 export interface Account {

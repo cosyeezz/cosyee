@@ -184,7 +184,7 @@ describe('Sidebar', () => {
   it('接续会话在置顶区（新会话执行 / 交给新会话后自动置顶）：原会话从工作空间列表收到置顶行下面，组头删除不带它', () => {
     const onDeleteSessions = vi.fn();
     const exec = s('n', 'New', { pinned: 'auto', origin: { sessionId: 'o', kind: 'plan' } });
-    const sessions = [exec, s('o', 'Old'), s('a', 'Alpha')];
+    const sessions = [exec, s('o', 'Old'), s('a', 'Alpha', { origin: { sessionId: 'o', kind: 'send' } })];
     mount(<Sidebar {...props({ sessions, pinned: [exec], onDeleteSessions })} />);
     const pinnedTitles = () =>
       [...document.querySelectorAll('.cz-sidebar__pinned .cz-sidebar__row-title')].map((e) => e.textContent);
@@ -196,7 +196,7 @@ describe('Sidebar', () => {
     click(document.querySelector('.cz-sidebar__group [aria-label="删除此工作空间的全部会话"]')!);
     act(() => { vi.advanceTimersByTime(CONFIRM_DELAY_MS + 1); });
     click(document.querySelector('.cz-sidebar__confirm-btn--danger')!);
-    expect(onDeleteSessions).toHaveBeenCalledWith('F:\\Cosyee', ['a']);
+    expect(onDeleteSessions).toHaveBeenCalledWith('F:\\Cosyee', ['a'], ['o']);
   });
 
   it('当前会话是收起的原会话时，接续会话自动展开', () => {
@@ -204,6 +204,42 @@ describe('Sidebar', () => {
     mount(<Sidebar {...props({ sessions, currentSessionId: 'a' })} />);
     expect(listTitles()).toEqual(['New', 'Old']);
     expect(document.querySelector('.cz-sidebar__row.is-nested.is-active')).not.toBeNull();
+  });
+
+  it('同一个原会话的两处行都选中，胶囊跟随第一处，删除确认显示关联数量', () => {
+    const origin = { sessionId: 'a', kind: 'send' as const };
+    mount(<Sidebar {...props({
+      sessions: [s('b', 'First', { origin }), s('c', 'Second', { origin }), s('a', 'Original')],
+      currentSessionId: 'a',
+    })} />);
+    expect(listTitles()).toEqual(['First', 'Original', 'Second']);
+    click(byLabel('展开原会话（1）')!);
+    const active = [...document.querySelectorAll('.cz-sidebar__row.is-nested.is-active')];
+    expect(active).toHaveLength(2);
+    expect(active[0].hasAttribute('data-capsule-target')).toBe(true);
+    expect(active[1].hasAttribute('data-capsule-target')).toBe(false);
+
+    const root = document.querySelector('.cz-sidebar__group-body > .cz-sidebar__row')!;
+    click(root.querySelector('[aria-label="更多操作"]')!);
+    click([...document.querySelectorAll('.cz-menu__row')].find((item) => item.textContent?.includes('删除会话'))!);
+    expect(document.querySelector('.cz-menu')?.textContent).toContain('将连同 1 个关联会话一起删除');
+  });
+
+  it('删除确认等待服务端统计未加载的来源', async () => {
+    let finish!: (result: { related: number }) => void;
+    const onPreviewDelete = vi.fn(() => new Promise<{ related: number }>((resolve) => { finish = resolve; }));
+    const onDeleteSession = vi.fn();
+    mount(<Sidebar {...props({ sessions: [s('a', 'Alpha')], onPreviewDelete, onDeleteSession })} />);
+    click(byLabel('更多操作')!);
+    const menuRow = (label: string) =>
+      [...document.querySelectorAll('.cz-menu__row')].find((item) => item.textContent?.includes(label))!;
+    click(menuRow('删除会话'));
+    expect(menuRow('确认删除').getAttribute('aria-disabled')).toBe('true');
+    expect(onPreviewDelete).toHaveBeenCalledWith('F:\\Cosyee', ['a'], undefined, true);
+    await act(async () => { finish({ related: 2 }); });
+    expect(menuRow('确认删除').textContent).toContain('将连同 2 个关联会话一起删除');
+    click(menuRow('确认删除'));
+    expect(onDeleteSession).toHaveBeenCalledWith(expect.objectContaining({ id: 'a' }));
   });
 
   it('会话列表按工作空间分组：每个工作空间一组，组头显示名字', () => {
@@ -373,6 +409,34 @@ describe('Sidebar', () => {
     // 收起时清空搜索词：再次作用于全部
     click(document.querySelector('.cz-sidebar__deleted-head')!);
     expect(byLabel('全部永久删除')).not.toBeNull();
+  });
+
+  it('回收站共用来源链，展开显示两份原会话，搜索平铺，永久删除确认显示连带数量', () => {
+    const cwd = 'F:\\Cosyee';
+    const origin = { sessionId: 'a', kind: 'send' as const };
+    const deleted = [
+      { id: 'b', title: 'First', cwd, origin, deletedAt: 3 },
+      { id: 'c', title: 'Second', cwd, origin, deletedAt: 2 },
+      { id: 'a', title: 'Original', cwd, deletedAt: 1 },
+    ];
+    const onPurgeSession = vi.fn();
+    mount(<Sidebar {...props({ deleted, onPurgeSession })} />);
+    click(document.querySelector('.cz-sidebar__deleted-head')!);
+    const titles = () => [...document.querySelectorAll('.cz-sidebar__deleted-list .cz-sidebar__row-title')].map((e) => e.textContent);
+    expect(titles()).toEqual(['First', 'Second']);
+    for (const toggle of document.querySelectorAll('.cz-sidebar__deleted [aria-label="展开原会话（1）"]')) click(toggle);
+    expect(titles()).toEqual(['First', 'Original', 'Second', 'Original']);
+
+    click(document.querySelector('.cz-sidebar__deleted-list [aria-label="永久删除"]')!);
+    act(() => { vi.advanceTimersByTime(CONFIRM_DELAY_MS + 1); });
+    expect(document.querySelector('.cz-sidebar__confirm')?.textContent).toContain('将连同 1 个关联会话一起删除');
+    click(document.querySelector('.cz-sidebar__confirm-btn--danger')!);
+    expect(onPurgeSession).toHaveBeenCalledWith('b');
+
+    click(byLabel('搜索已删除的会话')!);
+    typeInto(document.querySelector('.cz-sidebar__deleted input') as HTMLInputElement, 'original');
+    expect(titles()).toEqual(['Original']);
+    expect(document.querySelector('.cz-sidebar__deleted .cz-sidebar__origins')).toBeNull();
   });
 
   it('没有已删除的会话时标题行不出现批量按钮', () => {

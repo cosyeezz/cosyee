@@ -1,4 +1,4 @@
-// Manager.deliverSessionMessage（session_send 接收侧）：mode 映射、目标不存在、按 msgId 幂等、不写会话级来源。
+// Manager.deliverSessionMessage（session_send 接收侧）：mode 映射、目标不存在、按 msgId 幂等、本机新建来源。
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -78,13 +78,18 @@ describe('Manager.deliverSessionMessage', () => {
 
   it('createCwd 存在 → 按新会话发送，通知外层新会话', async () => {
     const created: Array<[string, string]> = [];
+    const setSendOrigin = vi.fn();
     const store2 = new StateStore(path.join(dir, 'state2.json'));
     const dots2 = new DotState(store2);
     manager = new Manager({
       dots: dots2,
       sessions: new Sessions(dots2),
       claudePath: 'node',
-      onSessionCreated: (id, cwd) => created.push([id, cwd]),
+      plans: { upsert: () => {}, get: () => undefined, setOrigin: () => {}, setSendOrigin, forget: () => {} },
+      onSessionCreated: (id, cwd) => {
+        expect(setSendOrigin).toHaveBeenCalledWith(id, TO);
+        created.push([id, cwd]);
+      },
     });
     sent = [];
     vi.spyOn(manager as unknown as { sendInternal: (...a: unknown[]) => void }, 'sendInternal').mockImplementation(
@@ -93,7 +98,7 @@ describe('Manager.deliverSessionMessage', () => {
       },
     );
     const id = '55555555-5555-4555-8555-555555555555';
-    const res = await manager.deliverSessionMessage({ toId: id, text: 'x', msgId: randomUUID(), mode: 'next', createCwd: dir });
+    const res = await manager.deliverSessionMessage({ toId: id, text: 'x', msgId: randomUUID(), mode: 'next', createCwd: dir, sendFrom: TO });
     expect(res).toBe('ok');
     expect(sent).toHaveLength(1);
     expect(sent[0]).toMatchObject({ id, cwd: dir });

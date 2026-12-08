@@ -118,6 +118,7 @@ function makeHarness(opts: { now?: () => number; prefs?: Record<string, HandoffP
   });
   const started: Array<{ from: string; pref: HandoffPref }> = [];
   const handoffOrigins: Record<string, string> = {};
+  const sendOrigins: Record<string, string> = {};
   const prefs = opts.prefs ?? {};
   const manager = new Manager({
     dots,
@@ -126,7 +127,7 @@ function makeHarness(opts: { now?: () => number; prefs?: Record<string, HandoffP
     queues,
     accounts,
     stops,
-    plans: { upsert: () => {}, get: () => undefined, setOrigin: () => {}, setHandoffOrigin: (n, f) => { handoffOrigins[n] = f; }, forget: () => {} },
+    plans: { upsert: () => {}, get: () => undefined, setOrigin: () => {}, setHandoffOrigin: (n, f) => { handoffOrigins[n] = f; }, setSendOrigin: (n, f) => { sendOrigins[n] = f; }, forget: () => {} },
     ...(opts.now ? { now: opts.now } : {}),
     sessionDefaults: () => (opts.sessionDefaults === undefined ? { model: 'sonnet', effort: 'medium' } : opts.sessionDefaults),
     accountModels: { remembered: () => null, defaults: () => ({ model: 'opus', effort: 'high' }) },
@@ -153,7 +154,7 @@ function makeHarness(opts: { now?: () => number; prefs?: Record<string, HandoffP
     at: Date.now(),
     ...extra,
   });
-  return { store, stops, accounts, configs, manager, writesBySession, runnersBySession, started, handoffOrigins, startSession, waitingStop };
+  return { store, stops, accounts, configs, manager, writesBySession, runnersBySession, started, handoffOrigins, sendOrigins, startSession, waitingStop };
 }
 
 const PREF: HandoffPref = {
@@ -336,8 +337,9 @@ describe('deliverSessionMessage：新会话按交接设置绑号设模型', () =
   it('handoffFrom：只在新建且带 handoff 时记来源', async () => {
     const h = makeHarness();
     const NEW2 = '77777777-7777-4777-8777-777777777777';
-    await h.manager.deliverSessionMessage({ toId: NEW_SID, text: 'x', msgId: MSG, mode: 'next', source: 'peer', createCwd: dir, handoff: { account: 'acc-c', model: 'opus' }, handoffFrom: SID });
+    await h.manager.deliverSessionMessage({ toId: NEW_SID, text: 'x', msgId: MSG, mode: 'next', source: 'peer', createCwd: dir, handoff: { account: 'acc-c', model: 'opus' }, handoffFrom: SID, sendFrom: SID });
     expect(h.handoffOrigins).toEqual({ [NEW_SID]: SID });
+    expect(h.sendOrigins).toEqual({});
     // 普通新建（无 handoff）不写
     await h.manager.deliverSessionMessage({ toId: NEW2, text: 'y', msgId: '66666666-6666-4666-8666-666666666666', mode: 'next', source: 'peer', createCwd: dir, handoffFrom: SID });
     expect(h.handoffOrigins[NEW2]).toBeUndefined();

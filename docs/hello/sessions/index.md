@@ -4,5 +4,5 @@
 - /activity 汇总：子代理、技能、工具次数 → activity.md
 - 系统提示词胶囊与抽屉 → system-prompt.md
 - 选中翻译：待命进程、译文、用量 → translate.md
-- 接续会话折叠（origin）→ origin-nest.md
+- 接续会话软链接、运行状态、级联删除与回收站（origin）→ origin-nest.md
 - 闲置预压缩 → idle-compact.md

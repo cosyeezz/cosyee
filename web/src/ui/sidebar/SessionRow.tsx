@@ -2,7 +2,7 @@
 // 接续会话（计划新会话执行 / 交给新会话）在「⋯」左边多一个展开按钮，展开后原会话缩进列在本行下面。
 import { memo, useMemo, useRef, useState, type MouseEvent } from 'react';
 import type { SessionSummary } from '@cosyee/shared';
-import { ACTION_ICON_SIZE } from './ActionButtons';
+import { ACTION_ICON_SIZE, OriginToggle, useDeletePreview } from './ActionButtons';
 import { Menu } from '../menus/Menu';
 import { rowAccountText, sessionRowMenu, type RowAccountMenu } from './SessionRowMenu';
 import { Icon } from '../icons/Icon';
@@ -10,7 +10,7 @@ import { TalkIcon } from '../flow/StatusIcons';
 import { formatLastActive } from './formatTime';
 import { PlanMark } from './PlanMark';
 import { useSessionCard, useSessionCardTarget, type SessionCardTarget } from './SessionCard';
-import { displayTitle } from './sidebarUtil';
+import { displayTitle, type DeletePreview } from './sidebarUtil';
 import { machineLabel, useLocalMachine } from '../../core/localMachine';
 
 export interface SessionRowProps {
@@ -28,6 +28,8 @@ export interface SessionRowProps {
   onLocate?: (sessionId: string, toolUseId?: string) => void;
   /** 收在本行下面的原会话个数（接续会话折叠）；大于 0 且传了 onToggleOrigins 时「⋯」左边出现展开按钮 */
   originCount?: number;
+  relatedDeleteCount?: number;
+  onPreviewDelete?: DeletePreview;
   originsOpen?: boolean;
   onToggleOrigins?: (id: string) => void;
   /** 本行是收在接续会话下面的原会话 */
@@ -36,10 +38,10 @@ export interface SessionRowProps {
 
 export const SessionRow = memo(function SessionRow({
   session: s, active, now, workspaceLabel, onSelect, onTogglePin, onDelete, account, onLocate,
-  originCount = 0, originsOpen = false, onToggleOrigins, nested = false,
+  originCount = 0, relatedDeleteCount = 0, onPreviewDelete, originsOpen = false, onToggleOrigins, nested = false,
 }: SessionRowProps) {
   const hasOrigins = originCount > 0 && !!onToggleOrigins;
-  const running = s.dot === 'running' || s.dot === 'waiting';
+  const running = s.running ?? (s.dot === 'running' || s.dot === 'waiting');
   // 标题下方的小字：来源机器（跨机委派或跨机 session_send 新建，列表与置顶区都显示）或工作空间（置顶区）· 账号名（会话所用账号，切换中显示目标）
   const remoteMachine = s.peer?.machine ?? s.createdBy;
   const isRemote = Boolean(remoteMachine);
@@ -48,6 +50,11 @@ export const SessionRow = memo(function SessionRow({
   const sub = [place, rowAccountText(s, account)].filter(Boolean).join(' · ');
   const [menu, setMenu] = useState<{ at?: { x: number; y: number } } | null>(null);
   const [armDelete, setArmDelete] = useState(false);
+  const { related, notice, prepare } = useDeletePreview(relatedDeleteCount);
+  const armWithPreview = () => {
+    setArmDelete(true);
+    prepare(onPreviewDelete && (() => onPreviewDelete(s.cwd, [s.id], undefined, true)));
+  };
   const moreRef = useRef<HTMLButtonElement>(null);
   const openMenu = (at?: { x: number; y: number }) => {
     card?.closeNow();
@@ -128,20 +135,7 @@ export const SessionRow = memo(function SessionRow({
       {/* 移过操作按钮是去卡片的必经之路，只在按下时关卡片 */}
       <div className="cz-sidebar__actions" onPointerDown={() => card?.closeNow()}>
         {hasOrigins && (
-          <button
-            type="button"
-            className={`cz-sidebar__act${originsOpen ? ' is-on' : ''}`}
-            title={originsOpen ? '收起原会话' : `展开原会话（${originCount}）`}
-            aria-label={originsOpen ? '收起原会话' : `展开原会话（${originCount}）`}
-            aria-expanded={originsOpen}
-            onClick={(e) => {
-              e.stopPropagation();
-              onToggleOrigins!(s.id);
-            }}
-            onDoubleClick={(e) => e.stopPropagation()}
-          >
-            <Icon name="chevron" open={originsOpen} size={ACTION_ICON_SIZE} />
-          </button>
+          <OriginToggle count={originCount} open={originsOpen} onToggle={() => onToggleOrigins!(s.id)} />
         )}
         <button
           ref={moreRef}
@@ -174,7 +168,9 @@ export const SessionRow = memo(function SessionRow({
             running,
             account,
             armDelete,
-            onArmDelete: () => setArmDelete(true),
+            relatedDeleteCount: related,
+            deleteNotice: notice,
+            onArmDelete: armWithPreview,
             onTogglePin: () => onTogglePin(s),
             onDelete: () => onDelete(s),
             onLocate,

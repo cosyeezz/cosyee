@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { isLockedTool, DEFAULT_SPEECH_END_SILENCE_MS, DEFAULT_SPEECH_MONTHLY_CAP_YUAN, DEFAULT_SPEECH_SETTINGS, DEFAULT_SPEECH_VOICE, DEFAULT_SPEECH_VOICE3, DEFAULT_SUBAGENTS, DEFAULT_TRANSLATE_CONFIG, DEFAULT_VIDEO_SETTINGS, copyTranslateConfig, isTranslateLang, ACCOUNT_FAMILIES, isAccountFamily, DELEGATE_ACCOUNT_GROUPS, DELEGATE_BACKEND_IDS, DELEGATE_EFFORTS, MODEL_ALIASES, SKILL_MODES, SKILL_STAGES, SUBAGENT_MODES, backendForGroup, isDelegateAccountGroup, isDelegateBackendId, sanitizeDelegateTuning, type AccountFamily, type CollabSettings, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateProbeRecord, type DelegateProbeStale, type DelegateTuning, type Effort, type HandoffChoice, type HandoffPref, type ModelAlias, type PeerOrigin, type PlanStatus, type ReplyMap, type SessionConfig, type SkillMode, type SkillStageKey, type SpeechBillingPolicy, type SpeechPronunciationRule, type SpeechProvider, type SpeechSettings, type StopInfo, type StopKind, type StopState, type SubagentConfig, type SubagentMode, type SubagentRoute, type SubagentRouteStep, type SubagentTypeOverrides, type ToolProfile, type TranslateConfig, type VideoSettings, type Workspace } from '@cosyee/shared';
-import { sanitizeIdleCompact, type IdleCompactSettings } from '@cosyee/shared';
+import { sanitizeIdleCompact, type IdleCompactSettings, type SessionOrigin } from '@cosyee/shared';
 import { readApiConfig } from './accounts/api-config.js';
 import { cosyeeHome, defaultCollabWorkspace, isSafeId, normalizeDir, pathKey } from './paths.js';
 import { sanitizeReplies } from './replies.js';
@@ -16,6 +16,8 @@ export interface PlanRecord {
   at: number;
   handoffTo?: string;
 }
+
+export const MAX_PLAN_SESSIONS = 2000;
 
 export interface PlanOrigin {
   sessionId: string;
@@ -136,6 +138,8 @@ export interface PersistedState {
   planOrigins: Record<string, PlanOrigin>;
   /** 账号「交给新会话」新建的会话：新会话 id → 原会话 id（只记本机交接新建） */
   handoffOrigins: Record<string, { sessionId: string }>;
+  /** 本机 session_send 新建会话 id → 原会话 */
+  sendOrigins: Record<string, { sessionId: string }>;
   /** 跨机协同来源：sessionId → 来源机器与来源会话（每次请求刷新 title） */
   sessionPeers?: Record<string, PeerOrigin>;
   /** 跨机经 session_send 新建的会话：sessionId → 来源机器名（本机新建不记） */
@@ -690,7 +694,7 @@ function applySubagentPresetsV2(cfg: SubagentConfig): void {
 function emptyState(): PersistedState {
   const subagents = structuredClone(DEFAULT_SUBAGENTS);
   const profiles = ToolProfiles.migrate({ subagents, disabledTools: [], disabledAgents: [] });
-  return { workspaces: [], current: null, unread: {}, defaults: null, accountConfigs: {}, handoffPrefs: {}, pinned: {}, autoPinned: {}, deleted: {}, skillOverrides: {}, evolveEnabled: true, sessionConfigs: {}, forks: {}, replies: {}, disabledTools: [], knownTools: [], knownDeferredTools: [], disabledAgents: [], subagentPresets: 2, compactWindow: null, subagents, ...profiles, accounts: { list: [], active: null, sessions: {} }, delegateDefaultAccounts: {}, disabledAccounts: {}, agyAccounts: { list: [], active: null }, codexAccounts: { list: [], active: null }, codebuddyAccounts: { list: [], active: null }, dshAccounts: { list: [], active: null }, piAccounts: { list: [], active: null }, stops: {}, inflight: {}, video: { ...DEFAULT_VIDEO_SETTINGS }, speech: { ...DEFAULT_SPEECH_SETTINGS, hotwords: [] }, translate: copyTranslateConfig(DEFAULT_TRANSLATE_CONFIG), delegateTuning: { extraDenied: {}, allowed: {} }, delegateProbe: {}, plans: {}, planOrigins: {}, handoffOrigins: {}, sessionPeers: {}, sessionCreatedBy: {}, skillOptSessions: {}, collab: {} };
+  return { workspaces: [], current: null, unread: {}, defaults: null, accountConfigs: {}, handoffPrefs: {}, pinned: {}, autoPinned: {}, deleted: {}, skillOverrides: {}, evolveEnabled: true, sessionConfigs: {}, forks: {}, replies: {}, disabledTools: [], knownTools: [], knownDeferredTools: [], disabledAgents: [], subagentPresets: 2, compactWindow: null, subagents, ...profiles, accounts: { list: [], active: null, sessions: {} }, delegateDefaultAccounts: {}, disabledAccounts: {}, agyAccounts: { list: [], active: null }, codexAccounts: { list: [], active: null }, codebuddyAccounts: { list: [], active: null }, dshAccounts: { list: [], active: null }, piAccounts: { list: [], active: null }, stops: {}, inflight: {}, video: { ...DEFAULT_VIDEO_SETTINGS }, speech: { ...DEFAULT_SPEECH_SETTINGS, hotwords: [] }, translate: copyTranslateConfig(DEFAULT_TRANSLATE_CONFIG), delegateTuning: { extraDenied: {}, allowed: {} }, delegateProbe: {}, plans: {}, planOrigins: {}, handoffOrigins: {}, sendOrigins: {}, sessionPeers: {}, sessionCreatedBy: {}, skillOptSessions: {}, collab: {} };
 }
 
 function entries(v: unknown): [string, Record<string, unknown>][] {
@@ -801,12 +805,16 @@ function sanitize(raw: unknown): PersistedState {
       s.planOrigins[newId] = origin;
     }
   }
-  if (o.handoffOrigins && typeof o.handoffOrigins === 'object' && !Array.isArray(o.handoffOrigins)) {
-    for (const [newId, v] of Object.entries(o.handoffOrigins as Record<string, unknown>)) {
+  for (const key of ['handoffOrigins', 'sendOrigins'] as const) {
+    const origins = o[key];
+    if (!origins || typeof origins !== 'object' || Array.isArray(origins)) continue;
+    const entries = Object.entries(origins).filter(([newId, v]) => {
       const e = v as Record<string, unknown> | null;
-      if (!isSafeId(newId) || !e || typeof e !== 'object') continue;
-      if (typeof e.sessionId !== 'string' || !isSafeId(e.sessionId) || e.sessionId === newId) continue;
-      s.handoffOrigins[newId] = { sessionId: e.sessionId };
+      return isSafeId(newId) && e && typeof e === 'object' &&
+        typeof e.sessionId === 'string' && isSafeId(e.sessionId) && e.sessionId !== newId;
+    });
+    for (const [newId, e] of entries.slice(key === 'sendOrigins' ? -MAX_PLAN_SESSIONS : 0)) {
+      s[key][newId] = { sessionId: (e as { sessionId: string }).sessionId };
     }
   }
   s.replies = sanitizeReplies(o.replies);
@@ -1241,6 +1249,14 @@ export class StateStore {
   }
 
   /** 读取会话的跨机协同来源（副本） */
+  sessionOriginOf(id: string): SessionOrigin | undefined {
+    const state = this.state;
+    if (state.planOrigins[id]) return { sessionId: state.planOrigins[id].sessionId, kind: 'plan' };
+    if (state.handoffOrigins[id]) return { sessionId: state.handoffOrigins[id].sessionId, kind: 'handoff' };
+    if (state.sendOrigins[id]) return { sessionId: state.sendOrigins[id].sessionId, kind: 'send' };
+    return undefined;
+  }
+
   getSessionPeer(id: string): PeerOrigin | undefined {
     const p = this.data.sessionPeers?.[id];
     return p ? { ...p } : undefined;

@@ -1,5 +1,5 @@
 // 侧栏用到的纯函数：路径比较、工作空间显示名、标题过滤、去掉已置顶的会话。
-import { SKILL_STAGE_LABEL, type SessionSummary, type Workspace } from '@cosyee/shared';
+import { SKILL_STAGE_LABEL, sessionOriginChain, sessionOriginOf, type SessionSummary, type Workspace } from '@cosyee/shared';
 import { displayTarget } from '../evolve/model';
 
 /** Windows 路径不区分大小写，忽略末尾分隔符 */
@@ -36,61 +36,66 @@ export function excludePinned(sessions: SessionSummary[], pinned: SessionSummary
   return sessions.filter((s) => !ids.has(s.id));
 }
 
-/** 会话是从哪个原会话接续来的（计划「新会话执行」/ 账号「交给新会话」）；没有返回 undefined */
-export const originIdOf = (s: SessionSummary): string | undefined => s.origin?.sessionId ?? s.planFrom?.sessionId;
+type OriginItem = Pick<SessionSummary, 'id' | 'origin' | 'planFrom' | 'running'>;
+type OriginOptions = { ignoreRunning?: boolean; exclude?: ReadonlySet<string> };
+
+export function sessionIsRunning(s: SessionSummary): boolean {
+  return s.running ?? (s.dot === 'running' || s.dot === 'waiting');
+}
+
+function originLookup<T extends OriginItem>(list: T[], { ignoreRunning, exclude }: OriginOptions) {
+  const byId = new Map(list.map((s) => [s.id, s]));
+  return (s: T): T | undefined => {
+    const origin = sessionOriginOf(s);
+    if (!origin || origin.sessionId === s.id || exclude?.has(origin.sessionId)) return undefined;
+    const next = byId.get(origin.sessionId);
+    return !ignoreRunning && origin.kind === 'send' && next?.running ? undefined : next;
+  };
+}
 
 /** 列表里的一行：接续会话本身 + 收在它下面的原会话链（近 → 远） */
-export interface OriginNest {
-  session: SessionSummary;
-  origins: SessionSummary[];
+export interface OriginNest<T = SessionSummary> {
+  session: T;
+  origins: T[];
 }
 
-/**
- * 接续会话折叠：原会话不再单独占一行，收到接续它的会话下面；原会话本身也是接续来的就沿来源继续往前收。
- * 只在同一份列表里归并；一个原会话被多个会话接续时归给列表里靠前（更近活跃）的那个。
- * 来源成环时环上的会话照常单独显示。顺序沿用传入顺序。
- */
-export function nestOrigins(list: SessionSummary[]): OriginNest[] {
-  return nestAcross([list])[0];
+export function nestOrigins<T extends OriginItem>(list: T[], options?: OriginOptions): OriginNest<T>[] {
+  return nestAcross([list], options)[0];
 }
 
-/**
- * 跨多份列表归并接续会话（侧栏传入 [置顶, ...各工作空间组]）：原会话和接续它的会话绑在一起，
- * 不管两者各自落在置顶区还是哪个工作空间组，原会话都收到接续会话那一行下面。
- * 一个原会话被多个会话接续时归给靠前的列表、列表里靠前的那个。返回与 lists 一一对应的行。
- */
-export function nestAcross(lists: SessionSummary[][]): OriginNest[][] {
+/** 每个接续会话都能收同一原会话。已收起的来源和接续行可以来自不同列表。 */
+export function nestAcross<T extends OriginItem>(lists: T[][], options: OriginOptions = {}): OriginNest<T>[][] {
   const all = lists.flat();
-  const byId = new Map(all.map((s) => [s.id, s]));
-  /** 原会话 id → 收它的接续会话 id */
-  const childOf = new Map<string, string>();
-  for (const s of all) {
-    const o = originIdOf(s);
-    if (o && o !== s.id && byId.has(o) && !childOf.has(o)) childOf.set(o, s.id);
-  }
-  if (childOf.size === 0) return lists.map((list) => list.map((session) => ({ session, origins: [] })));
-  const chains = new Map<string, SessionSummary[]>();
+  const next = originLookup(all, options);
+  const referenced = new Set(all.map((s) => next(s)?.id));
   const covered = new Set<string>();
+  const chains = new Map<string, T[]>();
   for (const root of all) {
-    if (childOf.has(root.id)) continue;
-    const chain: SessionSummary[] = [];
-    const seen = new Set([root.id]);
-    let cur = root;
-    for (;;) {
-      const o = originIdOf(cur);
-      if (!o || seen.has(o) || childOf.get(o) !== cur.id) break;
-      const next = byId.get(o)!;
-      chain.push(next);
-      seen.add(o);
-      covered.add(o);
-      cur = next;
-    }
-    if (chain.length > 0) chains.set(root.id, chain);
+    if (referenced.has(root.id)) continue;
+    const chain = sessionOriginChain(root, next);
+    for (const item of chain) covered.add(item.id);
+    chains.set(root.id, chain);
   }
   return lists.map((list) =>
     list.filter((s) => !covered.has(s.id)).map((session) => ({ session, origins: chains.get(session.id) ?? [] })),
   );
 }
+
+/** 按所选会话计算关联来源，搜索结果平铺时操作范围仍包含来源链。 */
+export function originChains<T extends OriginItem>(list: T[], options: OriginOptions = {}) {
+  const next = originLookup(list, options);
+  return (root: T): T[] => sessionOriginChain(root, next);
+}
+
+export function relatedCount<T extends OriginItem>(roots: T[], chain: (s: T) => T[]): number {
+  const ids = new Set(roots.map((s) => s.id));
+  const initial = ids.size;
+  for (const root of roots) for (const item of chain(root)) ids.add(item.id);
+  return ids.size - initial;
+}
+
+export type DeletePreview = (cwd: string, ids: string[], exclude?: string[], single?: boolean) => Promise<{ related: number } | null>;
+export const relatedDeleteText = (count: number) => `将连同 ${count} 个关联会话一起删除`;
 
 export interface WorkspaceGroup {
   path: string;

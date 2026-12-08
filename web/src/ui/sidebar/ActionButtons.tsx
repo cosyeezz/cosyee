@@ -39,6 +39,45 @@ export function ActionButton({ icon, label, onClick, on }: ActionButtonProps) {
   );
 }
 
+export function OriginToggle({ count, open, onToggle }: { count: number; open: boolean; onToggle: () => void }) {
+  const label = open ? '收起原会话' : `展开原会话（${count}）`;
+  return (
+    <button
+      type="button"
+      className={`cz-sidebar__act${open ? ' is-on' : ''}`}
+      title={label}
+      aria-label={label}
+      aria-expanded={open}
+      onClick={(e) => {
+        e.stopPropagation();
+        onToggle();
+      }}
+      onDoubleClick={(e) => e.stopPropagation()}
+    >
+      <Icon name="chevron" open={open} size={ACTION_ICON_SIZE} />
+    </button>
+  );
+}
+
+export function useDeletePreview(estimated: number) {
+  const [state, setState] = useState<{ related?: number; pending?: boolean; failed?: boolean }>({});
+  const latest = useRef(0);
+  const prepare = (preview?: () => Promise<{ related: number } | null>) => {
+    if (!preview) return;
+    const request = ++latest.current;
+    setState({ pending: true });
+    void preview().then(
+      (result) => { if (request === latest.current) setState(result ?? {}); },
+      () => { if (request === latest.current) setState({ failed: true }); },
+    );
+  };
+  return {
+    related: state.related ?? estimated,
+    notice: state.pending ? '正在统计关联会话…' : state.failed ? '无法统计关联会话，请重新打开确认后重试' : undefined,
+    prepare,
+  };
+}
+
 export interface ConfirmActionButtonProps {
   icon: IconName;
   label: string;
@@ -53,6 +92,8 @@ export interface ConfirmActionButtonProps {
   disabledTitle?: string;
   /** 单击后点「确认」或直接双击时触发 */
   onConfirm: () => void;
+  onOpen?: () => void;
+  confirmDisabled?: boolean;
   /** 关掉「双击跳过确认」：批量 / 不可撤销的操作必须经过气泡确认 */
   requireConfirm?: boolean;
   /** 非危险操作（如批量恢复）：按钮悬停与确认键不用红色 */
@@ -82,6 +123,8 @@ export function ConfirmActionButton({
   disabled,
   disabledTitle,
   onConfirm,
+  onOpen,
+  confirmDisabled,
   requireConfirm,
   safe,
   text,
@@ -134,6 +177,7 @@ export function ConfirmActionButton({
     // 下方放不下（气泡约 110px 高）就放到按钮上方
     if (r.bottom + 6 + 110 > window.innerHeight) setPos({ right, bottom: window.innerHeight - r.top + 6 });
     else setPos({ right, top: r.bottom + 6 });
+    onOpen?.();
   };
 
   const onClick = (e: MouseEvent) => {
@@ -196,6 +240,7 @@ export function ConfirmActionButton({
             </button>
             <button
               type="button"
+              disabled={confirmDisabled}
               className={`cz-sidebar__confirm-btn ${safe ? 'cz-sidebar__confirm-btn--primary' : 'cz-sidebar__confirm-btn--danger'}`}
               onClick={() => {
                 close();

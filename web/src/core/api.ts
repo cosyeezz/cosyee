@@ -214,12 +214,18 @@ export const api = {
   deleted: () => req<DeletedSession[]>('GET', '/api/deleted'),
   pinSession: (id: string, cwd: string) => req<{ ok: true }>('POST', `/api/sessions/${id}/pin`, { cwd }),
   unpinSession: (id: string) => req<{ ok: true }>('POST', `/api/sessions/${id}/unpin`, {}),
-  deleteSession: (id: string, cwd: string) => req<{ ok: true }>('POST', `/api/sessions/${id}/delete`, { cwd }),
+  deleteSession: (id: string, cwd: string) => req<{ ok: true; deletedIds: string[] }>('POST', `/api/sessions/${id}/delete`, { cwd }),
   restoreSession: (id: string) => req<{ ok: true }>('POST', `/api/sessions/${id}/restore`, {}),
   purgeSession: (id: string) => req<{ ok: true }>('POST', `/api/sessions/${id}/purge`, {}),
+  previewDelete: (cwd: string, ids: string[], excludeOrigins?: string[], single?: boolean) =>
+    req<{ related: number }>('POST', '/api/sessions/delete-preview', { cwd, ids, excludeOrigins, single })
+      .catch((error: unknown) => {
+        if (error instanceof ApiError && error.status === 404) return null;
+        throw error;
+      }),
   /** 批量：都传界面上看到的那些 id */
-  deleteSessions: (cwd: string, ids: string[]) =>
-    req<{ deleted: number; skipped: number }>('POST', '/api/sessions/delete-many', { cwd, ids }),
+  deleteSessions: (cwd: string, ids: string[], excludeOrigins?: string[]) =>
+    req<{ deleted: number; skipped: number; deletedIds: string[] }>('POST', '/api/sessions/delete-many', { cwd, ids, excludeOrigins }),
   restoreDeleted: (ids: string[]) => req<{ restored: number }>('POST', '/api/deleted/restore', { ids }),
   purgeDeleted: (ids: string[]) =>
     req<{ purged: number; failed: number; error: string | null }>('POST', '/api/deleted/purge', { ids }),

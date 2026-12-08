@@ -92,6 +92,7 @@ export class DotState {
   private waiting = new Set<string>();
   /** 状态点变化时调用（manager 接到置顶：有状态一直置顶，状态消失后开始计时） */
   onChange: DotChangeListener | null = null;
+  onRunningChange: ((id: string) => void) | null = null;
   /** 按会话、按来源记录活跃后台任务数，不同来源互不覆盖 */
   private background = new Map<string, Partial<Record<BackgroundSource, number>>>();
   /** 因错误停下、尚未处理的会话（镜像 state.json 的 stops） */
@@ -166,15 +167,22 @@ export class DotState {
     return true;
   }
 
+  private settleRunning(id: string, before: SessionDot, wasRunning: boolean): boolean {
+    const changed = this.settle(id, before);
+    if (wasRunning !== this.isRunning(id)) this.onRunningChange?.(id);
+    return changed;
+  }
+
   /** manager 在会话状态变化时调用：running / starting 为 true。返回 dot 是否有变化。 */
   setRunning(id: string, running: boolean): boolean {
     const before = this.dot(id);
+    const wasRunning = this.isRunning(id);
     if (running) this.running.add(id);
     else {
       this.running.delete(id);
       this.waiting.delete(id);
     }
-    return this.settle(id, before);
+    return this.settleRunning(id, before, wasRunning);
   }
 
   /** 本轮模型已答完、正在等后台（limbo）。返回 dot 是否有变化。 */
@@ -200,6 +208,7 @@ export class DotState {
   /** 更新会话某来源的活跃后台任务数（<=0 视为无活跃任务）。返回 dot 是否有变化。 */
   setBackground(id: string, count: number, source: BackgroundSource = 'claude'): boolean {
     const before = this.dot(id);
+    const wasRunning = this.isRunning(id);
     const n = count > 0 ? count : 0;
     let entry = this.background.get(id);
     if (n > 0) {
@@ -209,7 +218,7 @@ export class DotState {
       delete entry[source];
       if (!entry.claude && !entry.delegate) this.background.delete(id);
     }
-    return this.settle(id, before);
+    return this.settleRunning(id, before, wasRunning);
   }
 
   /** 一轮结束：没有任何订阅者时标记未读。返回 dot 是否有变化。 */

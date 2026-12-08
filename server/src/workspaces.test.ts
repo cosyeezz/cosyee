@@ -136,6 +136,20 @@ describe('video 设置校验与持久化', () => {
     expect(s2.state.evolveEnabled).toBe(false);
   });
 
+  it('sendOrigins 加载时清洗原会话字段并只保留最近 2000 条', () => {
+    const file = path.join(tmp, 'state-send-origins.json');
+    const sendOrigins = Object.fromEntries(Array.from({ length: 2001 }, (_, i) => [`new-${i}`, { sessionId: 'source' }]));
+    fs.writeFileSync(file, JSON.stringify({
+      sendOrigins: { ...sendOrigins, '../bad': { sessionId: 'source' }, self: { sessionId: 'self' }, error: { sessionId: 1 } },
+      handoffOrigins: { 'new-2000': { sessionId: 'handoff' } },
+    }));
+    const store = new StateStore(file);
+    expect(Object.keys(store.state.sendOrigins)).toHaveLength(2000);
+    expect(store.sessionOriginOf('new-0')).toBeUndefined();
+    expect(store.sessionOriginOf('new-1')).toEqual({ sessionId: 'source', kind: 'send' });
+    expect(store.sessionOriginOf('new-2000')).toEqual({ sessionId: 'handoff', kind: 'handoff' });
+  });
+
   it('plans 与 planOrigins 校验清洗、单会话 20 条上限与软删除保留', async () => {
     const file = path.join(tmp, 'state-plans.json');
     const sid = '11111111-1111-4111-8111-111111111111';

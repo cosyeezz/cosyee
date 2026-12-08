@@ -83,7 +83,7 @@ describe('sidebarUtil', () => {
   });
 
   describe('nestOrigins', () => {
-    const from = (s: SessionSummary, o: string, kind: 'plan' | 'handoff' = 'handoff'): SessionSummary => ({ ...s, origin: { sessionId: o, kind } });
+    const from = (s: SessionSummary, o: string, kind: NonNullable<SessionSummary['origin']>['kind'] = 'handoff'): SessionSummary => ({ ...s, origin: { sessionId: o, kind } });
     const shape = (list: SessionSummary[]) => nestOrigins(list).map((n) => [n.session.id, n.origins.map((o) => o.id)]);
 
     it('原会话收到接续会话下面，沿来源一路往前收，顺序沿用传入顺序', () => {
@@ -105,13 +105,27 @@ describe('sidebarUtil', () => {
       expect(shape([from(mk('b', '新'), 'gone'), mk('x', 'x')])).toEqual([['b', []], ['x', []]]);
     });
 
-    it('一个原会话被两个会话接续，归给靠前的那个', () => {
-      expect(shape([from(mk('b1', '一'), 'a'), from(mk('b2', '二'), 'a'), mk('a', '原')])).toEqual([['b1', ['a']], ['b2', []]]);
+    it('同一个原会话挂到每个接续会话下，各自继续往前收', () => {
+      const list = [from(mk('b1', '一'), 'a', 'send'), from(mk('b2', '二'), 'a', 'plan'),
+        from(mk('a', '原'), 'earliest'), mk('earliest', '最早')];
+      expect(shape(list)).toEqual([['b1', ['a', 'earliest']], ['b2', ['a', 'earliest']]]);
+    });
+
+    it('橙点会话执行中时截断 send 来源链，空闲后恢复，plan 和 handoff 照收', () => {
+      const a = { ...mk('a', '原'), dot: 'attention' as const, running: true };
+      const b = from(mk('b', '新'), 'a', 'send');
+      expect(shape([b, a])).toEqual([['b', []], ['a', []]]);
+      expect(shape([b, { ...a, running: false }])).toEqual([['b', ['a']]]);
+      for (const kind of ['plan', 'handoff'] as const) {
+        expect(shape([from(b, 'a', kind), a])).toEqual([['b', ['a']]]);
+      }
     });
 
     it('来源成环时照常单独显示，不丢会话', () => {
       const list = [from(mk('a', 'A'), 'b'), from(mk('b', 'B'), 'a')];
       expect(shape(list)).toEqual([['a', []], ['b', []]]);
+      expect(shape([...list, from(mk('c', 'C'), 'a'), from(mk('d', 'D'), 'c')]))
+        .toEqual([['a', []], ['b', []], ['d', ['c']]]);
     });
   });
 });

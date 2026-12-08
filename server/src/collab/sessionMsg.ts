@@ -102,6 +102,8 @@ export interface SessionMsgDelivery {
   handoff?: HandoffChoice;
   /** 交接的原会话 id（只在本机交接新建时带） */
   handoffFrom?: string;
+  /** 普通本机新建的发送方会话 id */
+  sendFrom?: string;
 }
 
 export interface SessionMsgManager {
@@ -300,7 +302,9 @@ export class SessionMessenger {
         source: 'peer',
         ...(creating ? { createCwd: cwd } : {}),
         ...(handoff ? { handoff } : {}),
-        ...(handoff && isSafeId(fromSession) ? { handoffFrom: fromSession } : {}),
+        ...(creating && isSelf && isSafeId(fromSession)
+          ? (handoff ? { handoffFrom: fromSession } : { sendFrom: fromSession })
+          : {}),
       });
     } catch (e) {
       this.log(`投递给 ${toSession} 暂时失败，稍后重试：${errMsg(e)}`);

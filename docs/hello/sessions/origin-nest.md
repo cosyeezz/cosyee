@@ -8,26 +8,22 @@ paths:
   - shared/src/protocol.ts
   - server/src/server.ts
   - server/src/workspaces.ts
+  - server/src/trash.ts
+  - shared/src/sessionOrigins.ts
+  - web/src/ui/sidebar/DeletedSection.tsx
 ---
 
 ## 概要
 
-计划模式「新会话执行」和账号「交给新会话」都会从原会话开一个新会话继续，原会话不再继续。侧栏把原会话收在接续它的新会话下面。
+计划模式「新会话执行」、账号「交给新会话」和本机 `session_send` 新建会话都会记录原会话，侧栏把已加载的原会话收在接续会话下。
 
-- **数据**：`SessionSummary.origin?: { sessionId, kind: 'plan' | 'handoff' }`。计划接续来自 `state.planOrigins`，交接接续来自 `state.handoffOrigins`；两者都由 `server.ts` 的 `planOf` 合成，见 `accounts/handoff`。前端用 `originIdOf`（`sidebarUtil.ts`）取来源，`origin` 优先，没有时退回 `planFrom`（兼容旧数据）。
-- **归并** `nestAcross(lists)`（`sidebarUtil.ts`）：侧栏传入 `[置顶, ...各工作空间组]`，跨列表归并——原会话和接续它的会话绑在一起，不管各自在置顶区还是哪个组，原会话都从原位置移除、挂到接续会话下；原会话自己也有来源时沿链继续往前收（顺序为近 → 远）。一个原会话被多个会话接续时，归给靠前列表里靠前的那个。来源成环时环上的会话照常平铺。原会话已删除或不在已加载的列表里时找不到，不收。`nestOrigins(list)` 是单列表版。
-- **侧栏** `Sidebar.tsx`：
-  - `pinnedRows` / `nests` 一次算出置顶区和各组的归并结果；`g.sessions` 保持完整，空组判断不受影响。
-  - 收在置顶会话下的原会话记在 `underPinned`，组头「删除全部」不带它们（随置顶会话走）；收在组内会话下的原会话照常一起删。
-  - 搜索时不归并、平铺显示。
-  - `originsOpen` 记录展开了的接续会话，只存在组件状态里，刷新后重置。
-  - 选中的会话被收起时，effect 自动展开它所在的那一行。
-  - 展开的原会话放在 `.cz-sidebar__origins` 里：缩进，左侧 1px 引导线，入场是短淡入。
-- **行** `SessionRow.tsx`：
-  - 新增 `originCount / originsOpen / onToggleOrigins / nested` 四个 props。
-  - 有原会话的行在 `.cz-sidebar__actions` 里、「⋯」左边多一个 `chevron` 按钮（`aria-expanded`，标签「展开原会话（N）/ 收起原会话」），和「⋯」一样悬停或聚焦时才出现。
-  - `.has-origins` 在悬停时把主按钮的 `padding-right` 放宽到 58px，留出两个按钮的位置。
-- **预览**：`/?dev=shell` 的 mock 里，s3 由 s7 交接而来，s7 由 s9 计划执行而来；置顶的 p2@attention 由工作空间里的 s6 计划执行而来。
+- **数据**：`SessionSummary.origin = { sessionId, kind: 'plan' | 'handoff' | 'send' }`。来源分别存放在 `StateStore` 的 `planOrigins`、`handoffOrigins`、`sendOrigins`，以新会话 id 为键，读取按此顺序取首个有效值。旧摘要只有 `planFrom` 时仍可归并。普通跨机新建、发给已有会话和旧会话不补记 send 来源。
+- **软链接归并**：`nestAcross(lists)` 跨置顶区和工作空间分组计算，每条接续行都可显示同一个原会话，原位置隐藏。每条链由近到远按 id 去重，成环的会话单独平铺。来源不在已加载列表里时停下。搜索平铺。
+- **运行状态**：来自 `DotState.isRunning(id)` 的 `SessionSummary.running` 覆盖启动、执行和后台任务。send 边在原会话运行时断开，空闲后重新归并。plan 和 handoff 边照常归并。运行状态独立于橙色状态点刷新。
+- **侧栏呈现**：`Sidebar` 保留原始 `g.sessions`，展开状态按接续会话 id 存在内存。共享的原会话各自高亮，自动打开第一条包含选中会话的链。每个列表的 `LiquidCapsule` 贴到第一处可见选中行，其余副本使用静态选中背景。
+- **级联软删除**：单删和 `delete-many` 从所选会话向来源展开，沿链跨工作空间、按 id 去重。遇到运行中的 send 来源即停。组内有运行中的所选会话或 plan/handoff 来源时，单删返回 409，批量跳过整组。组头「删除全部」护住置顶行下的原会话，即使它同时在组内接续行下。其余组内接续行可连带删除其他工作空间里的原会话。确认时通过 `delete-preview` 统计连带数量，覆盖尚未加载的来源，界面按服务器返回的已删除 id 切换当前会话。
+- **回收站**：`DeletedSession.origin` 保留来源，`DeletedSection` 使用同一个归并函数，忽略运行状态。搜索平铺。恢复和永久删除接续行时会连带处理已删除的来源链，批量操作对共享来源去重。永久删除成功后经 `Manager.forgetSession` 清理来源记录。
+- **预览**：`/?dev=shell` 有交接与计划的混合链、两个接续会话共享一个 send 来源、运行中平铺的 send 来源，以及回收站接续组。
 
 ## 踩坑
 

@@ -1,4 +1,5 @@
 export * from './protocol.ts';
+export * from './sessionOrigins.ts';
 export * from './view.ts';
 export * from './models.ts';
 export * from './localPath.ts';

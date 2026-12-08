@@ -65,8 +65,14 @@ function hostScale(host: HTMLElement, hr: DOMRect): { sx: number; sy: number } {
 
 function measure(el: HTMLElement, selector: string): Box | null {
   const host = el.parentElement;
-  const row = host?.querySelector<HTMLElement>(selector);
-  if (!host || !row) return null;
+  if (!host) return null;
+  const row = host.querySelector<HTMLElement>(selector);
+  const previous = host.querySelector('[data-capsule-target]');
+  if (previous !== row) {
+    previous?.removeAttribute('data-capsule-target');
+    row?.setAttribute('data-capsule-target', '');
+  }
+  if (!row) return null;
   const hr = host.getBoundingClientRect();
   const rr = row.getBoundingClientRect();
   if (rr.width === 0 || rr.height === 0) return null;

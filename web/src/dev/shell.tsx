@@ -1,3 +1,5 @@
+import { sessionOriginOf } from '@cosyee/shared';
+import { originChains, sessionIsRunning } from '../ui/sidebar/sidebarUtil';
 // 外壳调试页：http://127.0.0.1:5173/?dev=shell
 import { useMemo, useState } from 'react';
 import { BUILTIN_PRICES, DEFAULT_SUBAGENTS } from '@cosyee/shared';
@@ -527,30 +529,54 @@ export default function ShellDev() {
       return [...l.slice(0, n), { ...s, pinned: 'manual' as const }, ...l.slice(n)];
     });
 
-  const deleteSession = (s: SessionSummary) => {
-    if (s.dot === 'running') return;
-    setPins((l) => l.filter((x) => x.id !== s.id));
+  const deleteSessions = (ids: string[], excludeOrigins?: string[]) => {
+    const rows = [...pins, ...allSessions.filter((s) => !pins.some((p) => p.id === s.id))];
+    const chain = originChains(rows, { exclude: new Set(excludeOrigins) });
+    const gone = new Map<string, SessionSummary>();
+    for (const id of ids) {
+      const root = rows.find((s) => s.id === id);
+      if (!root) continue;
+      const group = [root, ...chain(root)];
+      if (!group.some(sessionIsRunning)) for (const s of group) gone.set(s.id, s);
+    }
+    setPins((l) => l.filter((x) => !gone.has(x.id)));
     setSessionsByWs((m) => {
       const next: Record<string, SessionSummary[]> = {};
-      for (const [k, v] of Object.entries(m)) next[k] = v.filter((x) => x.id !== s.id);
+      for (const [k, v] of Object.entries(m)) next[k] = v.filter((x) => !gone.has(x.id));
       return next;
     });
-    setDeleted((l) => [{ id: s.id, cwd: s.cwd, title: s.title, deletedAt: Date.now() }, ...l]);
-    if (currentId === s.id) setCurrentId(null);
+    const at = Date.now();
+    setDeleted((l) => [...Array.from(gone.values(), (s) => ({
+      id: s.id, cwd: s.cwd, title: s.title, origin: sessionOriginOf(s), deletedAt: at,
+    })), ...l]);
+    if (currentId && gone.has(currentId)) setCurrentId(null);
   };
 
-  const restoreSession = (id: string) => {
-    const d = deleted.find((x) => x.id === id);
-    if (!d) return;
-    setDeleted((l) => l.filter((x) => x.id !== id));
+  const deletedGroup = (ids: string[]) => {
+    const chain = originChains(deleted, { ignoreRunning: true });
+    return deleted.filter((d) => ids.includes(d.id)).flatMap((d) => [d, ...chain(d)]);
+  };
+
+  const restoreSessions = (ids: string[]) => {
+    const restored = new Map(deletedGroup(ids).map((d) => [d.id, d]));
+    setDeleted((l) => l.filter((x) => !restored.has(x.id)));
     setSessionsByWs((m) => {
-      const base = m[d.cwd] ?? mockSessionsFor(d.cwd);
-      const back: SessionSummary = { id: d.id, cwd: d.cwd, title: d.title, lastActiveAt: Date.now(), dot: null, pinned: null };
-      return { ...m, [d.cwd]: [back, ...base] };
+      const next = { ...m };
+      for (const d of restored.values()) {
+        const base = next[d.cwd] ?? mockSessionsFor(d.cwd);
+        const back: SessionSummary = {
+          id: d.id, cwd: d.cwd, title: d.title, origin: d.origin, lastActiveAt: Date.now(), dot: null, pinned: null,
+        };
+        next[d.cwd] = [back, ...base];
+      }
+      return next;
     });
   };
 
-  const purgeSession = (id: string) => setDeleted((l) => l.filter((x) => x.id !== id));
+  const purgeSessions = (ids: string[]) => {
+    const gone = new Set(deletedGroup(ids).map((d) => d.id));
+    setDeleted((l) => l.filter((x) => !gone.has(x.id)));
+  };
 
   const moveWorkspaceTop = (path: string) =>
     setWorkspaces((l) => {
@@ -658,18 +684,13 @@ export default function ShellDev() {
           onCollapse={() => (narrow ? setDrawer(null) : setCollapsed(true))}
           onSelectSession={selectSession}
           onTogglePin={togglePin}
-          onDeleteSession={deleteSession}
+          onDeleteSession={(s) => deleteSessions([s.id])}
           rowAccount={devRowAccount}
-          onRestoreSession={restoreSession}
-          onPurgeSession={purgeSession}
-          onDeleteSessions={(_cwd, ids) => {
-            for (const id of ids) {
-              const x = allSessions.find((y) => y.id === id);
-              if (x) deleteSession(x);
-            }
-          }}
-          onRestoreSessions={(ids) => ids.forEach(restoreSession)}
-          onPurgeSessions={(ids) => setDeleted((l) => l.filter((x) => !ids.includes(x.id)))}
+          onRestoreSession={(id) => restoreSessions([id])}
+          onPurgeSession={(id) => purgeSessions([id])}
+          onDeleteSessions={(_cwd, ids, excludeOrigins) => deleteSessions(ids, excludeOrigins)}
+          onRestoreSessions={restoreSessions}
+          onPurgeSessions={purgeSessions}
         />
       }
       header={

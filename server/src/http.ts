@@ -2481,16 +2481,27 @@ ${body.note.trim()}`;
 
     if (method === 'GET' && p === '/api/deleted') return sendJson(res, 200, deps.trash.list());
 
-    // 批量操作都由前端给出明确的 id 列表（界面上看到的那些），服务端不自己扩大范围
-    // 工作空间分组的「删除全部会话」：只删该工作空间列表里确实存在、且未删除的会话；执行中的跳过
-    if (method === 'POST' && p === '/api/sessions/delete-many') {
+    // 批量删除只从这个工作空间中的指定会话出发，来源允许跨工作空间。
+    const findTrashOrigin = async (id: string, fromCwd: string) => {
+      const cwd = await deps.manager.cwdOfSession(id) ?? fromCwd;
+      return deps.sessions.get(id, cwd);
+    };
+    if (method === 'POST' && (p === '/api/sessions/delete-many' || p === '/api/sessions/delete-preview')) {
       const body = await readJson(req);
       const cwd = needCwd(body.cwd);
-      const ids = new Set(needIds(body.ids));
-      const rows = (await deps.sessions.list(cwd)).filter((r) => ids.has(r.id));
-      const r = deps.trash.softDeleteMany(rows.map((s) => ({ id: s.id, cwd, title: s.title })));
+      const ids = needIds(body.ids);
+      const selected = new Set(ids);
+      const rows = p === '/api/sessions/delete-preview' && body.single === true && ids.length === 1
+        ? [await deps.sessions.get(ids[0]!, cwd)].filter((r): r is SessionSummary => r !== null)
+        : (await deps.sessions.list(cwd)).filter((r) => selected.has(r.id));
+      const exclude = new Set(body.excludeOrigins === undefined ? [] : needIds(body.excludeOrigins));
+      const origins = await deps.trash.loadOrigins(rows, findTrashOrigin, exclude);
+      if (p === '/api/sessions/delete-preview') {
+        return sendJson(res, 200, { related: deps.trash.relatedDeleteCount(rows, origins, exclude) });
+      }
+      const r = deps.trash.softDeleteMany(rows, origins, exclude);
       if (r.deleted.length) deps.manager.notifySidebar();
-      return sendJson(res, 200, { deleted: r.deleted.length, skipped: r.skipped.length });
+      return sendJson(res, 200, { deleted: r.deleted.length, skipped: r.skipped.length, deletedIds: r.deleted });
     }
 
     if (method === 'POST' && p === '/api/deleted/restore') {
@@ -2500,8 +2511,11 @@ ${body.note.trim()}`;
     }
 
     if (method === 'POST' && p === '/api/deleted/purge') {
-      const r = await deps.trash.purgeMany(needIds((await readJson(req)).ids), (sid, cwd) => deps.sessions.locate(sid, cwd));
-      for (const sid of r.purged) deps.manager.forgetSession?.(sid);
+      const r = await deps.trash.purgeMany(
+        needIds((await readJson(req)).ids),
+        (sid, cwd) => deps.sessions.locate(sid, cwd),
+        (sid) => deps.manager.forgetSession?.(sid),
+      );
       if (r.purged.length) deps.manager.notifySidebar();
       return sendJson(res, 200, { purged: r.purged.length, failed: r.failed.length, error: r.failed[0]?.error ?? null });
     }
@@ -2516,14 +2530,27 @@ ${body.note.trim()}`;
       } else if (action === 'restore') {
         deps.trash.restore(id);
       } else if (action === 'purge') {
-        await deps.trash.purge(id, (sid, cwd) => deps.sessions.locate(sid, cwd));
-        deps.manager.forgetSession?.(id);
+        let changed = false;
+        try {
+          await deps.trash.purge(id, (sid, cwd) => deps.sessions.locate(sid, cwd), (sid) => {
+            changed = true;
+            deps.manager.forgetSession?.(sid);
+          });
+        } finally {
+          if (changed) deps.manager.notifySidebar();
+        }
+        return sendJson(res, 200, { ok: true });
       } else {
         const cwd = needCwd(body.cwd);
         const row = await deps.sessions.get(id, cwd);
         if (!row) throw new HttpError(404, '会话不存在');
         if (action === 'pin') deps.pins.pin(id, cwd);
-        else deps.trash.softDelete(id, cwd, row.title);
+        else {
+          const origins = await deps.trash.loadOrigins([row], findTrashOrigin);
+          const deletedIds = deps.trash.softDelete(id, cwd, row.title, origins);
+          deps.manager.notifySidebar();
+          return sendJson(res, 200, { ok: true, deletedIds });
+        }
       }
       deps.manager.notifySidebar();
       return sendJson(res, 200, { ok: true });

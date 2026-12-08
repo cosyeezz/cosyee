@@ -670,7 +670,8 @@ describe('HTTP 接口', () => {
     const dir = path.join(tmp, 'claude', 'projects', encodeCwd(wsDir));
     // 不存在的 id 忽略；只删给出的那些
     const r = await (await post('/api/sessions/delete-many', { cwd: wsDir, ids: [A, C, 'nope'] })).json();
-    expect(r).toEqual({ deleted: 2, skipped: 0 });
+    expect(r).toMatchObject({ deleted: 2, skipped: 0 });
+    expect(r.deletedIds.sort()).toEqual([A, C].sort());
     expect((await get(`/api/sessions?cwd=${encodeURIComponent(wsDir)}`)).map((s: { id: string }) => s.id)).not.toContain(A);
     expect((await get('/api/deleted')).map((d: { id: string }) => d.id).sort()).toEqual([A, C].sort());
 
@@ -745,4 +746,81 @@ describe('HTTP 接口', () => {
     expect(fs.existsSync(extra)).toBe(true);
     expect((await post('/api/workspaces/remove', { path: extra })).status).toBe(404);
   });
+
+  it('跨工作空间级联软删除、恢复和永久删除，共享来源只操作一次', async () => {
+    const a = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const b = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    const c = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+    const otherDir = path.join(tmp, 'origin-ws');
+    fs.mkdirSync(otherDir, { recursive: true });
+    const old = putSession(a, otherDir);
+    const bFiles = putSession(b, wsDir);
+    const cFiles = putSession(c, wsDir);
+    const transcript = fs.readFileSync(old.file, 'utf8').trimEnd().split('\n').map((line) => {
+      const row = JSON.parse(line);
+      return JSON.stringify({ ...row, cwd: otherDir });
+    });
+    fs.writeFileSync(old.file, transcript.join('\n') + '\n');
+    srv.store.state.sendOrigins[b] = { sessionId: a };
+    srv.store.state.handoffOrigins[c] = { sessionId: a };
+
+    const batch = (ids: string[], excludeOrigins?: string[]) =>
+      post('/api/sessions/delete-many', { cwd: wsDir, ids, excludeOrigins });
+    const dots = srv.sessions['dots'];
+    const notifications: string[] = [];
+    const client = { send: (m: { t: string }) => notifications.push(m.t) };
+    srv.manager.addClient(client);
+    try {
+      dots.setAttention(a, true);
+      notifications.length = 0;
+      dots.setBackground(a, 1, 'delegate');
+      expect(dots.dot(a)).toBe('attention');
+      expect(notifications).toContain('sidebar.changed');
+      expect((await get(`/api/sessions?cwd=${encodeURIComponent(otherDir)}`))[0])
+        .toMatchObject({ id: a, dot: 'attention', running: true });
+      expect((await post(`/api/sessions/${c}/delete`, { cwd: wsDir })).status).toBe(409);
+      expect(await (await batch([b, c])).json()).toEqual({ deleted: 1, skipped: 1, deletedIds: [b] });
+      expect(await get('/api/deleted')).toMatchObject([{ id: b, origin: { sessionId: a, kind: 'send' } }]);
+      expect((await post(`/api/sessions/${b}/restore`)).status).toBe(200);
+      notifications.length = 0;
+      dots.setBackground(a, 0, 'delegate');
+      expect(dots.dot(a)).toBe('attention');
+      expect(notifications).toContain('sidebar.changed');
+    } finally {
+      srv.manager.removeClient(client);
+    }
+
+    expect(await (await post('/api/sessions/delete-preview', { cwd: wsDir, ids: [b, c] })).json()).toEqual({ related: 1 });
+    expect(await (await post('/api/sessions/delete-preview', { cwd: wsDir, ids: [b], single: true })).json()).toEqual({ related: 1 });
+    expect(await (await post('/api/sessions/delete-preview', { cwd: wsDir, ids: [c], excludeOrigins: [a] })).json())
+      .toEqual({ related: 0 });
+    expect(await get('/api/deleted')).toEqual([]);
+
+    expect(await (await batch([c], [a])).json()).toEqual({ deleted: 1, skipped: 0, deletedIds: [c] });
+    expect((await post(`/api/sessions/${c}/restore`)).status).toBe(200);
+    expect(await (await post(`/api/sessions/${b}/delete`, { cwd: wsDir })).json())
+      .toEqual({ ok: true, deletedIds: [b, a] });
+    expect((await get(`/api/sessions?cwd=${encodeURIComponent(wsDir)}`)).find((row: { id: string }) => row.id === c))
+      .toMatchObject({ origin: { sessionId: a, kind: 'handoff' } });
+    expect(await (await batch([c])).json()).toEqual({ deleted: 1, skipped: 0, deletedIds: [c] });
+    const deleted = await get('/api/deleted');
+    expect(deleted).toHaveLength(3);
+    expect(deleted).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: a, cwd: otherDir }),
+      expect.objectContaining({ id: b, origin: { sessionId: a, kind: 'send' } }),
+      expect.objectContaining({ id: c, origin: { sessionId: a, kind: 'handoff' } }),
+    ]));
+    expect(await (await post('/api/deleted/restore', { ids: [b, c] })).json()).toEqual({ restored: 3 });
+
+    expect(await (await batch([b, c])).json()).toMatchObject({ deleted: 3, skipped: 0 });
+    expect((await post(`/api/sessions/${b}/restore`)).status).toBe(200);
+    expect(await get('/api/deleted')).toMatchObject([{ id: c }]);
+    expect(await (await batch([b])).json()).toMatchObject({ deleted: 2, skipped: 0 });
+    expect(await (await post('/api/deleted/purge', { ids: [b, c, a] })).json())
+      .toEqual({ purged: 3, failed: 0, error: null });
+    for (const item of [old, bFiles, cFiles]) expect(fs.existsSync(item.file)).toBe(false);
+    expect(srv.store.state.sendOrigins[b]).toBeUndefined();
+    expect(srv.store.state.handoffOrigins[c]).toBeUndefined();
+  });
+
 });
