@@ -35,3 +35,7 @@ paths:
 ## dev 预览
 
 - `?dev=evolve&mock=src&tab=<issues|proposals|skills|growth|memory|run>&theme=light` 直接打开某页。mock 在模块顶层 `installMock` 里同步执行，覆盖五阶段全状态、锁、多文件 diff、触发评估、历史记录、插件 skill 与上游版本；mock 辅助函数须写成函数声明（避免暂时性死区）。
+
+## 踩坑
+
+- Skill 页选中 skill 后整屏来回闪烁（右栏接上 / 退回循环）→ 接上阶段会话、主界面换会话时 `overlayUsage.skills` 短暂为空，合并列表的 id 从 `cosyee:x` 变成 `skill:cosyee:x`，`SkillsTab` 选中项按 id 精确匹配失败跳回第一个，右栏退回原会话，上下文回来后又选回再接上；另外换 skill 时 `optView` 未返回就先上报 `null`。修复：`effectiveId` 改用 `matchSkillId`；`MainApp` 面板开着时上下文空档沿用上一份 `evolveSkillsRef`；`dockReady`（视图已返回或加载失败）之前不调 `onStageDock`。ed00e91
