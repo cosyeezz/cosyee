@@ -1879,6 +1879,20 @@ export function createHandler(deps: HttpDeps) {
       const summary = await deps.sessions.get(sessionId, cwd);
       return sendJson(res, 200, { sessionId, cwd, summary } satisfies SkillOptSessionRef);
     }
+    if (method === 'GET' && p === '/api/evolve/skill-opt/sessions') {
+      // 全部阶段会话摘要（侧栏「自我优化」组按 skill 分组展示）；记录文件已不在或已删除的跳过
+      const marks = deps.store.listSkillOptSessions();
+      const rows = await Promise.all(marks.map(async (m) => {
+        let cwd: string | null = null;
+        try { cwd = evolve.skillOpt.workDirOf(m.target); } catch { /* 对象已不可评估时按会话记录找 */ }
+        const s = cwd ? await deps.sessions.get(m.id, cwd) : null;
+        if (s) return s;
+        const found = await deps.sessions.findCwd(m.id);
+        return found && found !== cwd ? deps.sessions.get(m.id, found) : null;
+      }));
+      const sessions = rows.filter((r): r is SessionSummary => r !== null).sort((a, b) => b.lastActiveAt - a.lastActiveAt);
+      return sendJson(res, 200, { sessions });
+    }
     if (method === 'POST' && p === '/api/evolve/skill-opt/start') {
       const body = await readJson(req);
       const target = typeof body.target === 'string' ? body.target.trim() : '';

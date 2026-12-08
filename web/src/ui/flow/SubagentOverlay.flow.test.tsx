@@ -99,7 +99,9 @@ describe('SubagentOverlay 与 ConversationView 会话流统一', () => {
     const mainHost = mount(
       <ConversationView turns={[sampleTurn]} sessionKey="sub-unify" footer={<SessionDock turns={[sampleTurn]} sessionKey="sub-unify" />} />,
     );
-    const overlayHost = mount(<SubagentOverlay run={sampleRun} onClose={() => {}} />);
+    mount(<SubagentOverlay run={sampleRun} onClose={() => {}} />);
+    // 浮层挂在 document.body 上，不在 mount 的宿主节点里
+    const overlayHost = document.querySelector<HTMLElement>('.cz-flow__overlay')!;
 
     const mainWrap = mainHost.querySelector<HTMLElement>('.cz-flow__wrap')!;
     const overlayWrap = overlayHost.querySelector<HTMLElement>('.cz-flow__wrap')!;
@@ -117,7 +119,9 @@ describe('SubagentOverlay 与 ConversationView 会话流统一', () => {
   });
 
   it('浮层 .cz-flow__wrap 的 --cz-flow-zoom 随 setFlowZoom(1.3) 同步变化', () => {
-    const overlayHost = mount(<SubagentOverlay run={sampleRun} onClose={() => {}} />);
+    mount(<SubagentOverlay run={sampleRun} onClose={() => {}} />);
+    // 浮层挂在 document.body 上，不在 mount 的宿主节点里
+    const overlayHost = document.querySelector<HTMLElement>('.cz-flow__overlay')!;
     const wrap = overlayHost.querySelector<HTMLElement>('.cz-flow__wrap')!;
     expect(wrap.style.getPropertyValue('--cz-flow-zoom')).toBe('1');
 
@@ -126,7 +130,9 @@ describe('SubagentOverlay 与 ConversationView 会话流统一', () => {
   });
 
   it('浮层通过 SessionDock 显示技能与 MCP，且不出现分支按钮与选中浮条', () => {
-    const overlayHost = mount(<SubagentOverlay run={sampleRun} onClose={() => {}} />);
+    mount(<SubagentOverlay run={sampleRun} onClose={() => {}} />);
+    // 浮层挂在 document.body 上，不在 mount 的宿主节点里
+    const overlayHost = document.querySelector<HTMLElement>('.cz-flow__overlay')!;
 
     // SessionDock 独立展示技能与 MCP 面板；已交付的收起成标题行，点开可见列表
     act(() => overlayHost.querySelectorAll<HTMLButtonElement>('.cz-dock__head').forEach((b) => b.click()));

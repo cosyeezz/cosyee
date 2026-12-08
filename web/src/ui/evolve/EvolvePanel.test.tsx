@@ -842,19 +842,33 @@ describe('EvolvePanel', () => {
     expect(t).toContain('还没有成长知识：纳入成长的对象，其上报点与规范配置会列在这里。');
   });
 
-  it('Skill 页阶段结果头部「阶段对话」在主会话里打开阶段会话', async () => {
+  it('Skill 页右栏接上阶段会话，「最大化」在主界面打开它', async () => {
     skillsFetch();
     const onOpenStageSession = vi.fn();
-    mount(<EvolvePanel summary={summary} {...props()} initialTab="skills" focusTarget="skill:user:foo" onOpenStageSession={onOpenStageSession} />);
+    const onStageDock = vi.fn();
+    mount(
+      <EvolvePanel
+        summary={summary}
+        {...props()}
+        initialTab="skills"
+        focusTarget="skill:user:foo"
+        onOpenStageSession={onOpenStageSession}
+        onStageDock={onStageDock}
+        stageDock={{ sessionId: 'sess-foo-effect', node: <div className="mock-stage-col">会话列</div> }}
+      />,
+    );
     await flush();
 
-    // foo 的「效果评估」阶段有会话记录
+    expect(document.querySelector('.cz-evolve.is-wide')).not.toBeNull();
+    // foo 的「效果评估」阶段有会话记录：选中后上报给主界面接到右栏
     const steps = [...document.querySelectorAll<HTMLButtonElement>('.so-step')];
     act(() => { steps[2]!.click(); });
-    const btn = [...document.querySelectorAll<HTMLButtonElement>('.so-head__extra button')].find((b) => b.textContent?.includes('阶段对话'))!;
-    expect(btn).toBeTruthy();
-    act(() => { btn.click(); });
-    expect(onOpenStageSession).toHaveBeenCalledWith('sess-foo-effect', '/work/foo');
+    expect(onStageDock).toHaveBeenLastCalledWith({ sessionId: 'sess-foo-effect', cwd: '/work/foo' });
+    expect(document.querySelector('.so-chat__body .mock-stage-col')).not.toBeNull();
+    const max = [...document.querySelectorAll<HTMLButtonElement>('.so-chat__head button')].find((b) => b.textContent?.includes('最大化'))!;
+    expect(max).toBeTruthy();
+    act(() => { max.click(); });
+    expect(onOpenStageSession).toHaveBeenCalledWith('sess-foo-effect', '/work/foo', 'skill:user:foo');
     // 不再有独立的运行配置入口
     expect(document.querySelector('.so-runcfg')).toBeNull();
   });

@@ -1,5 +1,6 @@
 // 侧栏用到的纯函数：路径比较、工作空间显示名、标题过滤、去掉已置顶的会话。
-import type { SessionSummary, Workspace } from '@cosyee/shared';
+import { SKILL_STAGE_LABEL, type SessionSummary, type Workspace } from '@cosyee/shared';
+import { displayTarget } from '../evolve/model';
 
 /** Windows 路径不区分大小写，忽略末尾分隔符 */
 export const samePath = (a: string | null | undefined, b: string | null | undefined): boolean =>
@@ -99,6 +100,17 @@ export interface WorkspaceGroup {
   virtual?: boolean;
   /** 组头悬停提示；不填时用 path */
   title?: string;
+  /** 组头图标；不填时虚拟组用 collab-pc，工作空间用 folder */
+  icon?: 'wand';
+  /** 组内再按子组分（「自我优化」按 skill 分）；有子组时 sessions 是全部子组会话按顺序拼起来 */
+  subs?: SubGroup[];
+}
+
+export interface SubGroup {
+  /** 折叠键 */
+  key: string;
+  name: string;
+  sessions: SessionSummary[];
 }
 
 /** 「跨机协作」组的折叠键（不对应真实目录） */
@@ -134,4 +146,45 @@ export function groupByWorkspace(sessions: SessionSummary[], workspaces: Workspa
     g.sessions.push(s);
   }
   return groups;
+}
+
+/** 「自我优化」组与其子组的折叠键前缀（不对应真实目录） */
+export const EVOLVE_GROUP_KEY = 'evolve:';
+
+/** 阶段会话的标题多是发起阶段时的斜杠命令，列表里改显示阶段名 */
+function stageTitle(s: SessionSummary): SessionSummary {
+  const t = s.title.trim();
+  if (!s.skillOpt || (t && !t.startsWith('/'))) return s;
+  return { ...s, title: SKILL_STAGE_LABEL[s.skillOpt.stage] ?? t };
+}
+
+/**
+ * Skill 优化阶段会话归入「自我优化」虚拟组，按 skill 分子组：子组按最近活动排在前面，组内按最近活动排序。
+ * 阶段会话是隐藏会话，调用方传入时不要先过滤 hidden；标题过滤在换成阶段名之后做。没有阶段会话时返回 null。
+ */
+export function evolveGroup(sessions: readonly SessionSummary[], query = ''): WorkspaceGroup | null {
+  const list = filterByTitle(sessions.filter((s) => s.skillOpt).map(stageTitle), query).sort(
+    (a, b) => b.lastActiveAt - a.lastActiveAt,
+  );
+  if (list.length === 0) return null;
+  const subs: SubGroup[] = [];
+  for (const s of list) {
+    const target = s.skillOpt!.target;
+    const key = EVOLVE_GROUP_KEY + target;
+    let g = subs.find((x) => x.key === key);
+    if (!g) {
+      g = { key, name: displayTarget(target), sessions: [] };
+      subs.push(g);
+    }
+    g.sessions.push(s);
+  }
+  return {
+    path: EVOLVE_GROUP_KEY,
+    name: '自我优化',
+    sessions: subs.flatMap((g) => g.sessions),
+    virtual: true,
+    icon: 'wand',
+    title: 'Skill 优化各阶段的对话，按 skill 分组',
+    subs,
+  };
 }

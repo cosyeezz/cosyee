@@ -1300,6 +1300,11 @@ export class StateStore {
     return v ? { ...v } : undefined;
   }
 
+  /** 全部 Skill 优化阶段会话标记（副本）：侧栏「自我优化」组用 */
+  listSkillOptSessions(): Array<{ id: string; target: string; stage: SkillStageKey }> {
+    return Object.entries(this.data.skillOptSessions ?? {}).map(([id, v]) => ({ id, ...v }));
+  }
+
   /** 记录 Skill 优化阶段隐藏会话标记（不进左侧会话列表与置顶） */
   setSkillOptSession(id: string, info: { target: string; stage: SkillStageKey }): boolean {
     if (!isSafeId(id) || !info.target.trim() || !(SKILL_STAGES as readonly string[]).includes(info.stage)) return false;

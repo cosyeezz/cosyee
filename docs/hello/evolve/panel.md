@@ -18,7 +18,7 @@ paths:
 - 一级 6 个（`model.ts` 的 `STATUS_TAB` / `TAB_LABEL`）：问题、待审批、Skill、自成长、记忆、运行。「问题」「待审批」带数量：问题数取 summary 各对象 count 之和，待审批数进面板拉一次 `evolveProposals('pending')`，summary `rev` 变化再拉。
 - 「问题」页顶部 `Chip` 单选筛状态（`ISSUE_STATUS`），底部「优化 / 解决 bug」只在「待处理」显示；`focusTarget` 打开落在「问题 / 待处理」，`openEvolve(target, 'skills')` 直接开到 Skill 页并选中目标（面板已开时通过 `focusNonce` 切页签与选中）。
 - 「运行」页顶部 `SegmentedControl` 切 指标 / 监控 / 网络（`RUN_TAB`），头部刷新作用于当前子页。
-- `.cz-evolve` 宽高为 `min(1280px, calc(100vw - 28px))` × `min(860px, calc(100dvh - 28px))`；Skill 页结果区单列（`.so-work.is-solo`），阶段对话不再嵌在面板里。
+- `.cz-evolve` 宽高为 `min(1280px, calc(100vw - 28px))` × `min(860px, calc(100dvh - 28px))`；Skill 页（有 `onStageDock` 时）加 `.is-wide` 放宽到 `min(1680px, …)` × `min(960px, …)`，≤600px 仍铺满。Skill 页三列：skill 列表 `.so-list` | 阶段结果 `.so-main` | 阶段对话 `.so-chat`；容器 `so` 宽度 <1080px 时 `.so-chat` 改成盖住整页的一层，头部「对话」按钮展开、左上返回收起。
 
 ## 三个新页
 
@@ -26,8 +26,8 @@ paths:
 - Skill `SkillsTab`（质感样式 `SkillOpt.css`，子组件在 `skillopt/`）：
   - 左列 `SkillList` 合并当前会话 `ContextUsage.skills` 与 `api.evolveSkills()`（`cosyee:x ↔ skill:cosyee:x`、`userSettings ↔ skill:user:x`；无上下文时退回仅 evolve 行），按来源分组（内置 / 各插件 / 项目 / 自装），组内按 开 → 手动 → 关 排序；支持选择模式批量设模式（带撤销条）与移除自装 skill（二次确认）；底部展示官方 `skill-creator` 上游版本（`GET /api/evolve/upstream`），点击立即检查（`POST /api/evolve/upstream/check`）。
   - 右列头部含名称、结构模式（`SKILL_PATTERN_LABEL`）、token count-up、开/手动/关 `SegmentedControl`、纳入成长 `Switch`（乐观切换 + 失败回滚）、「查看问题 N」、打开文件位置；插件 skill 仅支持调模式，不显示阶段条。
-  - 五阶段条 `StageRail`（玻璃分段 + WAAPI 液态滑动胶囊 + 底部进度细线 + 依赖锁）→ 阶段结果 `StageResult`（结构检查程序/模型项、用例与补用例、效果评估指标/占比条/盲评、改进正文多文件 `SideDiff` 与采用/放弃、触发评估 `SideDiff` 与采用/放弃）| 阶段结果头部「阶段对话」按钮 → `onOpenStageSession` → `MainApp.openStageSession`：把主会话切到该阶段会话、隐藏左侧标题栏、顶栏显示「返回自我优化」，输入/附件/斜杠命令/模型菜单/停止等全部复用主会话（历史抽屉里只读回放用 `DrawerSessionFlow`）→ 优化记录（点击抽屉回看只读会话或文本）→ 上报点（`PointStatRow`）。
-  - 阶段会话标记 `SessionSummary.hidden`，在侧栏 `Sidebar`、`PinnedRail`、`CollabPanel` 与自动选会话中过滤隐藏。
+  - 五阶段条 `StageRail`（玻璃分段 + WAAPI 液态滑动胶囊 + 底部进度细线 + 依赖锁）→ 阶段结果 `StageResult`（结构检查程序/模型项、用例与补用例、效果评估指标/占比条/盲评、改进正文多文件 `SideDiff` 与采用/放弃、触发评估 `SideDiff` 与采用/放弃）| 右栏 `.so-chat`：标题为当前阶段名，正文渲染 `stageDock.node`（主界面会话列，`--top-h: 0`），没有会话时占位提示；`SkillsTab` 用 `onStageDock({sessionId, cwd}|null)` 上报当前阶段会话，「最大化」调 `onOpenStageSession(id, cwd, target)`；发起阶段后自动接上右栏。右栏挂着时面板只认点遮罩与焦点不在 `.so-chat` 里的 Esc 关闭，避免会话列里的菜单、弹层误关面板；`ChipPreview`、`SubagentOverlay` 改挂 `document.body`，子代理浮层与 `PickerDialog` 层级升到 108 高过面板（105）（历史抽屉里只读回放用 `DrawerSessionFlow`）→ 优化记录（点击抽屉回看只读会话或文本）→ 上报点（`PointStatRow`）。
+  - 阶段会话标记 `SessionSummary.hidden`，在 `PinnedRail`、`CollabPanel` 与自动选会话中过滤；侧栏不放进工作空间组，而由 `sidebarUtil.evolveGroup` 收进「自我优化」虚拟组（排在「跨机协作」下面，`wand` 图标，折叠键 `evolve:` / `evolve:<target>`），按 skill（`displayTarget`）分子组、组内按最近活动排序，斜杠命令或空标题显示阶段名（`SKILL_STAGE_LABEL`），不能整组删除。
 - 自成长 `GrowthTab`：上报点 KPI 与分组、经验库卡片、知识库文件（源码模式且 differs 时可「写入出厂」→ `evolvePromoteGrowth('<dir>/<文件名>')`）。
 - 词级 diff：`model.ts` 的 `wordDiff`（空白 / 单个 CJK / \w 串 / 单符号分词，单行超 400 token 退化整行），`DiffView` 导出统一 diff `DiffView`/`FileDiff` 与左右并排 diff `SideDiff`/`pairRows`；`parseUnifiedDiff` 解析统一 diff 字符串。
 - 自装 skill 展示名用 `displayTarget`（`skill:user:<名>` → 「自装技能: <名>」），共享 `evolveTargetLabel` 不覆盖它。

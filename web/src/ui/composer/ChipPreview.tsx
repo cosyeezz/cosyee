@@ -2,6 +2,7 @@
 // 不含任何可聚焦元素；容器 mousedown 默认 preventDefault，使焦点留在编辑区（路径文字除外，允许选中复制）。
 // 图片缩略图点击打开图片查看器（灯箱）并关掉浮窗；没有文件上下文（未选会话）时不可点击。
 import { useEffect, useLayoutEffect, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { parseElementRef, type ElementRef, type PreviewInfo } from '@cosyee/shared';
 import { api } from '../../core/api';
 import { startVisibleInterval } from '../../core/visibility';
@@ -130,7 +131,8 @@ export function ChipPreview({ anchor, chip: chipProp, onClose, onRemove, preview
   if (info?.size != null && info.kind === 'file') meta.push(formatSize(info.size));
   if (info?.mtime != null) meta.push(new Date(info.mtime).toLocaleString());
 
-  return (
+  // 挂到 body：输入框可能嵌在自我优化面板里，面板的 backdrop-filter 会让 fixed 相对面板定位
+  return createPortal(
     <div
       className="cz-preview"
       style={{ left: pos.left, top: pos.top, bottom: pos.bottom, maxHeight: pos.maxHeight }}
@@ -180,7 +182,8 @@ export function ChipPreview({ anchor, chip: chipProp, onClose, onRemove, preview
           <span>移除</span>
         </button>
       )}
-    </div>
+    </div>,
+    document.body,
   );
 }
 

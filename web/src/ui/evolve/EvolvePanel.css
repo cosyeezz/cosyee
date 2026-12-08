@@ -33,6 +33,11 @@
   overflow: clip;
   outline: none;
 }
+/* Skill 页右侧多一栏阶段对话：面板放宽放高 */
+.cz-evolve.is-wide {
+  width: min(1680px, calc(100vw - 28px));
+  height: min(960px, calc(100dvh - 28px));
+}
 .cz-evolve code { font-family: var(--font-mono); font-size: .92em; color: var(--text-2); }
 .cz-evolve button { font: inherit; }
 .cz-evolve :is(button):focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
@@ -645,5 +650,5 @@ dd.cz-evolve-net__cands { margin-top: 0; }
   .cz-evolve__foot { justify-content: flex-end; }
 }
 @media (max-width: 600px) {
-  .cz-evolve { width: calc(100vw - 16px); height: calc(100dvh - 16px); }
+  .cz-evolve, .cz-evolve.is-wide { width: calc(100vw - 16px); height: calc(100dvh - 16px); }
 }

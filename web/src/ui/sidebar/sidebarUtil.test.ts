@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { SessionSummary, Workspace } from '@cosyee/shared';
-import { COLLAB_GROUP_KEY, displayTitle, excludePinned, filterByTitle, collabGroup, groupByWorkspace, isCollabSession, nestAcross, nestOrigins, samePath, workspaceName } from './sidebarUtil';
+import { COLLAB_GROUP_KEY, EVOLVE_GROUP_KEY, evolveGroup, displayTitle, excludePinned, filterByTitle, collabGroup, groupByWorkspace, isCollabSession, nestAcross, nestOrigins, samePath, workspaceName } from './sidebarUtil';
 
 const mk = (id: string, title: string): SessionSummary => ({ id, cwd: 'F:\\a', title, lastActiveAt: 0, dot: null, pinned: null });
 
@@ -62,6 +62,24 @@ describe('sidebarUtil', () => {
       title: 'C:\\collab',
     });
     expect(collabGroup([local], 'C:\\collab')).toBeNull();
+  });
+
+  it('evolveGroup：阶段会话按 skill 分子组、按最近活动排，斜杠命令标题换成阶段名，没有则返回 null', () => {
+    const st = (id: string, title: string, target: string, stage: 'struct' | 'effect', at: number): SessionSummary => ({
+      ...mk(id, title), hidden: true, lastActiveAt: at, skillOpt: { target, stage },
+    });
+    const a1 = st('a1', '/cosyee:evolve skill x', 'skill:cosyee:browser', 'struct', 10);
+    const b1 = st('b1', '用例讨论', 'skill:user:foo', 'effect', 30);
+    const a2 = st('a2', '', 'skill:cosyee:browser', 'effect', 20);
+    const g = evolveGroup([a1, mk('x', '普通'), b1, a2])!;
+    expect(g.path).toBe(EVOLVE_GROUP_KEY);
+    expect(g.virtual).toBe(true);
+    expect(g.subs!.map((x) => x.key)).toEqual([EVOLVE_GROUP_KEY + 'skill:user:foo', EVOLVE_GROUP_KEY + 'skill:cosyee:browser']);
+    expect(g.subs![0].name).toBe('自装技能: foo');
+    expect(g.subs![1].sessions.map((x) => [x.id, x.title])).toEqual([['a2', '效果评估'], ['a1', '结构检查']]);
+    expect(g.sessions.map((x) => x.id)).toEqual(['b1', 'a2', 'a1']);
+    expect(evolveGroup([a1, b1], '结构')!.sessions.map((x) => x.id)).toEqual(['a1']);
+    expect(evolveGroup([mk('x', '普通')])).toBeNull();
   });
 
   describe('nestOrigins', () => {

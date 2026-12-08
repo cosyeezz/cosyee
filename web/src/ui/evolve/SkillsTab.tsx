@@ -1,7 +1,8 @@
 // Skill 页（质感 B 方向正式实现）：
 // 左列：合并 ContextUsage.skills 与 api.evolveSkills() 的来源分组列表 + 批量模式/移除 + 官方上游版本。
-// 右列：头部（名称/模式/token/纳入成长/问题/文件位置）→ 五阶段条 → 阶段结果（「阶段对话」在主会话里打开） → 优化记录 → 上报点 → 详情抽屉。
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+// 中列：头部（名称/模式/token/纳入成长/问题/文件位置）→ 五阶段条 → 阶段结果 → 优化记录 → 上报点 → 详情抽屉。
+// 右列：当前阶段的对话，直接渲染主界面交过来的整块会话列（会话流 + 输入框及其下方全部能力）；「最大化」在主界面打开它。
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   SKILL_PATTERN_LABEL,
   SKILL_STAGE_LABEL,
@@ -63,8 +64,12 @@ export interface SkillsTabProps {
   onSkillModes?: (modes: Record<string, SkillMode>) => void;
   onSkillRemove?: (name: string) => void;
   onSkillReveal?: (name: string) => void;
-  /** 打开阶段会话：主界面切到这个隐藏会话并隐藏左侧栏（与「展开」同一条路） */
-  onOpenStageSession?: (sessionId: string, cwd: string | null) => void;
+  /** 最大化：关掉面板，在主界面打开这个阶段会话（右栏「最大化」与历史抽屉「展开」同一条路） */
+  onOpenStageSession?: (sessionId: string, cwd: string | null, target?: string | null) => void;
+  /** 右栏要显示的阶段会话变了时上报（null = 当前 skill / 阶段没有对话，或离开 Skill 页）；不传时不显示右栏 */
+  onStageDock?: (ref: { sessionId: string; cwd: string | null } | null) => void;
+  /** 主界面交过来的会话列：sessionId 与右栏要显示的一致时才渲染 */
+  stageDock?: { sessionId: string; node: ReactNode } | null;
 }
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -91,6 +96,8 @@ export function SkillsTab({
   onSkillRemove,
   onSkillReveal,
   onOpenStageSession,
+  onStageDock,
+  stageDock,
 }: SkillsTabProps) {
   const alive = useRef(true);
   useEffect(() => {
@@ -107,6 +114,8 @@ export function SkillsTab({
   const [selId, setSelId] = useState<string | null>(null);
   const [growthBusy, setGrowthBusy] = useState(false);
   const [stageBusy, setStageBusy] = useState(false);
+  /** 窄屏：对话是盖在页面上的一层，点「对话」展开、点返回收起；宽屏常驻右栏，这个状态不起作用 */
+  const [chatOpen, setChatOpen] = useState(false);
   const [undoModes, setUndoModes] = useState<Record<string, SkillMode> | null>(null);
 
   const loadSkills = useCallback(() => {
@@ -305,14 +314,14 @@ export function SkillsTab({
       if (!alive.current) return;
       if (res?.view) setOptView(res.view);
       loadSkills();
-      // 阶段会话已建好：直接在主会话里打开（用户最新要求：点开就是主会话界面）
-      if (res?.sessionId && onOpenStageSession) onOpenStageSession(res.sessionId, res.sessionCwd ?? null);
+      // 阶段会话已建好：res.view 里这个阶段带上了 sessionId，右栏随之切到它（窄屏直接展开对话层）
+      if (res?.sessionId) setChatOpen(true);
     } catch (e) {
       if (alive.current) onNotice(`发起${SKILL_STAGE_LABEL[stageKey]}失败：${errText(e)}`);
     } finally {
       if (alive.current) setStageBusy(false);
     }
-  }, [optTarget, loadSkills, onNotice, onOpenStageSession]);
+  }, [optTarget, loadSkills, onNotice]);
 
   // 阶段操作：跳过 / 重置 / 采用改动 / 放弃改动 / 撤销
   const handleStageAction = useCallback(async (stageKey: SkillStageKey, action: SkillStageActionInput['action']) => {
@@ -403,9 +412,32 @@ export function SkillsTab({
   const activeStageView = stageViews[activeStageKey];
   const activeRecord = optView && optView.target === optTarget ? optView.stages[activeStageKey] : undefined;
   const activeLock = activeStageView === 'todo' ? locks[activeStageKey] ?? null : null;
-  const openStage = () => {
-    if (activeRecord?.sessionId && onOpenStageSession) onOpenStageSession(activeRecord.sessionId, activeRecord.sessionCwd ?? null);
+
+  // 右栏：当前 skill 当前阶段的对话。上报给主界面，由它把会话列切到这个会话再交回来
+  const dockId = optTarget && activeRecord?.sessionId ? activeRecord.sessionId : null;
+  const dockCwd = dockId ? activeRecord?.sessionCwd ?? null : null;
+  const dockRef = useRef(onStageDock);
+  dockRef.current = onStageDock;
+  useEffect(() => {
+    dockRef.current?.(dockId ? { sessionId: dockId, cwd: dockCwd } : null);
+  }, [dockId, dockCwd]);
+  useEffect(() => () => dockRef.current?.(null), []);
+  const maximize = () => {
+    if (dockId && onOpenStageSession) onOpenStageSession(dockId, dockCwd, optTarget);
   };
+  // 会话列按自身高度限制弹出菜单（--center-h）；嵌在右栏里没有顶栏（--top-h: 0），高度量右栏自己的
+  const chatBodyRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const el = chatBodyRef.current;
+    if (!el) return;
+    const put = () => el.style.setProperty('--center-h', `${el.clientHeight}px`);
+    put();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(put);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [optTarget, !!onStageDock]);
+  const showChat = !!onStageDock && !!optTarget;
 
   const myPoints = useMemo(
     () => (sk?.target ? points.filter((p) => p.target === sk.target) : []),
@@ -502,10 +534,10 @@ export function SkillsTab({
               )}
 
               <span className="so-head__extra">
-                {optTarget && activeStageView !== 'todo' && activeRecord?.sessionId && onOpenStageSession && (
-                  <Button size="sm" variant="ghost" onClick={openStage} title="在主会话里打开这个阶段对话（左侧标题栏隐藏）">
-                    <Icon name="pop-out" size={12} />
-                    阶段对话
+                {showChat && (
+                  <Button className="so-chat-toggle" size="sm" variant="ghost" onClick={() => setChatOpen(true)} title="展开这个阶段的对话">
+                    <Icon name="message" size={12} />
+                    对话
                   </Button>
                 )}
                 {sk.row && sk.row.openIssues > 0 && (
@@ -650,6 +682,35 @@ export function SkillsTab({
         )}
       </div>
 
+      {showChat && (
+        <section className={`so-chat${chatOpen ? ' is-open' : ''}`} aria-label="阶段对话">
+          <header className="so-chat__head">
+            <button type="button" className="cz-evolve-icon-btn so-chat__back" aria-label="收起对话" onClick={() => setChatOpen(false)}>
+              <Icon name="chevron-left" size={14} />
+            </button>
+            <span className="so-chat__title">{SKILL_STAGE_LABEL[activeStageKey]}</span>
+            <span className="so-chat__sub">{dockId ? (activeStageView === 'run' ? '进行中' : '阶段对话') : '还没有对话'}</span>
+            {dockId && onOpenStageSession && (
+              <Button size="sm" variant="ghost" onClick={maximize} title="关掉面板，在主界面打开这个阶段会话">
+                <Icon name="maximize" size={12} />
+                最大化
+              </Button>
+            )}
+          </header>
+          <div className="so-chat__body" ref={chatBodyRef}>
+            {dockId && stageDock?.sessionId === dockId ? (
+              stageDock.node
+            ) : (
+              <div className="so-chat__empty">
+                <Icon name="message" size={20} />
+                <b>{dockId ? '正在打开阶段对话…' : '这个阶段还没有对话'}</b>
+                {!dockId && <span>开始「{SKILL_STAGE_LABEL[activeStageKey]}」后，对话会显示在这里，可以直接接着聊。</span>}
+              </div>
+            )}
+          </div>
+        </section>
+      )}
+
       <div className={`so-drawer-scrim${drawer ? ' is-on' : ''}`} onClick={() => setDrawer(null)} aria-hidden="true" />
       <aside className={`so-drawer${drawer ? ' is-on' : ''}`} aria-hidden={!drawer} aria-label="详情">
         {drawer && (
@@ -660,7 +721,7 @@ export function SkillsTab({
                 <span className="so-drawer__sub">{drawer.sub}</span>
               </div>
               {drawer.kind === 'session' && onOpenStageSession && (
-                <Button size="sm" variant="ghost" onClick={() => onOpenStageSession(drawer.sessionId, drawer.sessionCwd ?? null)} title="在主会话里打开这个阶段对话（左侧标题栏隐藏）">
+                <Button size="sm" variant="ghost" onClick={() => onOpenStageSession(drawer.sessionId, drawer.sessionCwd ?? null, optTarget)} title="关掉面板，在主界面打开这个阶段会话">
                   <Icon name="pop-out" size={12} />
                   展开
                 </Button>

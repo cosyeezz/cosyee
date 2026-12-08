@@ -842,7 +842,7 @@
   position: fixed;
   /* fixed 不受 html 的 padding 影响：避开桌面客户端标题栏（titlebar.js）与手机壳的系统栏，否则面板头部被压在下面 */
   inset: calc(var(--cosyee-titlebar-h, 0px) + var(--cosyee-inset-top, 0px)) 0 var(--cosyee-inset-bottom, 0px);
-  z-index: 100;
+  z-index: 108; /* 高过自我优化面板（105）：面板右栏里的会话也能打开子代理 */
   display: flex;
   justify-content: flex-end;
   background: var(--scrim);

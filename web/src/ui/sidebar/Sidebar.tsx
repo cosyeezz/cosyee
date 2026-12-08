@@ -20,7 +20,7 @@ import { SearchRow } from './SearchRow';
 import { SessionCardProvider, useSessionCard } from './SessionCard';
 import { SessionRow } from './SessionRow';
 import type { RowAccountMenu } from './SessionRowMenu';
-import { collabGroup, displayTitle, excludeHidden, excludePinned, filterByTitle, groupByWorkspace, isCollabSession, nestAcross, samePath, type OriginNest, workspaceName } from './sidebarUtil';
+import { collabGroup, displayTitle, evolveGroup, excludeHidden, excludePinned, filterByTitle, groupByWorkspace, isCollabSession, nestAcross, samePath, type OriginNest, workspaceName } from './sidebarUtil';
 import { usePendingSelect } from './usePendingSelect';
 import { LiquidCapsule } from '../motion/LiquidCapsule';
 import './Sidebar.css';
@@ -103,14 +103,16 @@ export const Sidebar = memo(function Sidebar({
 
   const pinnedShown = useMemo(() => filterByTitle(excludeHidden(pinned), query), [pinned, query]);
   const searching = query.trim() !== '';
-  // 先去掉隐藏会话与置顶、按标题过滤；本机会话按工作空间分组（排除归入跨机协作组的会话），跨机 / 协作目录会话全部归入「跨机协作」一组排在最后；搜索时没有匹配的分组整组隐藏
+  // 先去掉隐藏会话与置顶、按标题过滤；本机会话按工作空间分组（排除归入跨机协作组的会话），跨机 / 协作目录会话全部归入「跨机协作」一组，Skill 优化阶段会话按 skill 归入「自我优化」一组排在最后；搜索时没有匹配的分组整组隐藏
   const groups = useMemo(() => {
     const visible = filterByTitle(excludePinned(excludeHidden(sessions), pinned), query);
     const wsGroups = groupByWorkspace(visible.filter((s) => !isCollabSession(s, collabDir)), workspaces).filter(
       (g) => !searching || g.sessions.length > 0,
     );
     const collab = collabGroup(visible, collabDir);
-    return collab ? [...wsGroups, collab] : wsGroups;
+    // 「自我优化」排在跨机协作下面：阶段会话是隐藏会话（置顶区也不显示），单独从全部会话里挑，置顶了也留在这里
+    const evolve = evolveGroup(sessions, query);
+    return [...wsGroups, ...(collab ? [collab] : []), ...(evolve ? [evolve] : [])];
   }, [sessions, pinned, query, workspaces, searching, collabDir]);
   const listEmpty = groups.every((g) => g.sessions.length === 0);
   // 接续会话折叠：原会话和接续它的会话绑在一起，不管各自在置顶区还是哪个组，都收到接续会话那一行下面
@@ -231,7 +233,7 @@ export const Sidebar = memo(function Sidebar({
                     aria-expanded={open}
                     title={g.title ?? g.path}
                   >
-                    <Icon name={g.virtual ? 'collab-pc' : 'folder'} size={15} />
+                    <Icon name={g.icon ?? (g.virtual ? 'collab-pc' : 'folder')} size={15} />
                     <span className="cz-sidebar__group-name">{g.name}</span>
                     <Icon name={open ? 'chevron-down' : 'chevron-right'} size={14} />
                   </button>
@@ -247,11 +249,34 @@ export const Sidebar = memo(function Sidebar({
                     </div>
                   )}
                 </div>
-                {open && g.sessions.length > 0 && (
+                {open && g.sessions.length > 0 && !g.subs && (
                   <div className="cz-sidebar__group-body" role="list">
                     {(nests.get(g.path) ?? []).map((n) => renderNest(n))}
                   </div>
                 )}
+                {open && g.subs?.map((sub) => {
+                  const subOpen = searching || !folded.includes(sub.key);
+                  return (
+                    <div key={sub.key} className="cz-sidebar__sub" role="group" aria-label={sub.name}>
+                      <button
+                        type="button"
+                        className="cz-sidebar__group-head cz-sidebar__sub-head"
+                        onClick={() => toggleGroup(sub.key)}
+                        aria-expanded={subOpen}
+                        title={sub.name}
+                      >
+                        <span className="cz-sidebar__group-name">{sub.name}</span>
+                        <span className="cz-sidebar__sub-count">{sub.sessions.length}</span>
+                        <Icon name={subOpen ? 'chevron-down' : 'chevron-right'} size={14} />
+                      </button>
+                      {subOpen && (
+                        <div className="cz-sidebar__group-body" role="list">
+                          {sub.sessions.map((x) => renderNest({ session: x, origins: [] }))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
               </section>
             );
           })

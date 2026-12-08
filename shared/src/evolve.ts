@@ -19,6 +19,7 @@
 //   GET  /api/evolve/skills                                         → { skills: EvolveSkillRow[] }（面板专用）
 //   GET  /api/evolve/skill-opt?target=                              → SkillOptView（Skill 页五阶段，面板专用）
 //   GET  /api/evolve/skill-opt/session?session=                     → { sessionId, cwd, summary: SessionSummary | null }（阶段会话定位；面板点开阶段对话时切到这个隐藏会话）
+//   GET  /api/evolve/skill-opt/sessions                              → { sessions: SessionSummary[] }（全部阶段会话摘要，侧栏「自我优化」组按 skill 分组）
 //   POST /api/evolve/skill-opt/start  SkillStageStartInput           → { ok: true; view: SkillOptView; sessionId: string; sessionCwd: string }（新建隐藏的阶段会话并发出阶段命令，沿用主会话默认配置）
 //   POST /api/evolve/skill-opt/stage  SkillStageActionInput          → { ok: true; view: SkillOptView }（跳过 / 重置 / 采用改动 / 放弃改动）
 //   POST /api/evolve/stage-result     SkillStageResultInput          → { ok: true; view: SkillOptView } | 400 { error }（cosyee-evolve stage-result；同时接受 agent token）

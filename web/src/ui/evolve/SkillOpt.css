@@ -727,6 +727,76 @@
 
 .so-points { padding: var(--sp-2) var(--sp-2) 0; }
 
+/* ═════════ 右栏：阶段对话（主界面交过来的整块会话列） ═════════ */
+.so-chat {
+  flex: 0 0 clamp(360px, 34cqi, 540px);
+  min-width: 0;
+  position: relative;
+  isolation: isolate; /* 会话列里的输入框 z-index 只在这一栏里比，不压住详情抽屉 */
+  display: flex;
+  flex-direction: column;
+  border-left: 1px solid var(--border);
+  background: color-mix(in srgb, var(--bg) 42%, transparent);
+}
+.so-chat__head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  height: 40px;
+  padding: 0 var(--sp-2) 0 var(--sp-4);
+  border-bottom: 1px solid var(--border);
+}
+/* 返回 / 展开按钮只在窄面板里用；前缀加一层，压过 .cz-evolve-icon-btn / 按钮组件自带的 display */
+.so-chat .so-chat__back { display: none; margin-left: calc(-1 * var(--sp-2)); }
+.so-chat__title { flex: none; font-weight: 600; white-space: nowrap; }
+.so-chat__sub { flex: 1; min-width: 0; color: var(--text-3); font-size: var(--fs-xs); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 会话列原本在顶栏下面，靠 --top-h 让出顶栏高度；这里没有顶栏 */
+.so-chat__body {
+  --top-h: 0px;
+  flex: 1;
+  min-height: 0;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.so-chat__body > .cz-app__main { flex: 1 1 0; min-height: 0; }
+.so-chat__empty {
+  margin: auto;
+  max-width: 280px;
+  padding: var(--sp-5);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--sp-2);
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+  line-height: 1.6;
+  text-align: center;
+}
+.so-chat__empty b { color: var(--text-2); font-size: var(--fs-sm); font-weight: 600; }
+.so-page .so-chat-toggle { display: none; }
+
+/* 面板不够放三列：对话改成盖在整页上的一层，头部「对话」展开、左上角返回收起 */
+@container so (max-width: 1079.98px) {
+  .so-chat {
+    position: absolute;
+    inset: 0;
+    z-index: 4;
+    border-left: 0;
+    background: var(--mat-pop);
+    -webkit-backdrop-filter: var(--mat-blur);
+    backdrop-filter: var(--mat-blur);
+    transform: translateX(102%);
+    visibility: hidden;
+    transition: transform var(--dur-drawer) var(--ease-drawer), visibility 0s linear var(--dur-drawer);
+  }
+  .so-chat.is-open { transform: none; visibility: visible; transition: transform var(--dur-drawer) var(--ease-drawer); }
+  .so-chat .so-chat__back { display: inline-flex; }
+  .so-page .so-chat-toggle { display: inline-flex; }
+}
+
 /* ═════════ 详情抽屉 ═════════ */
 .so-drawer-scrim {
   position: absolute;
@@ -807,6 +877,9 @@
   .so-textbtn { padding: 6px var(--sp-2); }
   /* 小开关视觉尺寸不变，用透明伪元素把点击区扩到 ≥ 40px 高 */
   .so-page .ui-switch::after { content: ""; position: absolute; inset: -11px -6px; }
+  /* 右栏头部放得下 40px 按钮（「最大化」「对话」用按钮组件，触屏自带加高） */
+  .so-chat__head { height: 48px; }
+  .so-chat .so-chat__back { width: 40px; height: 40px; }
 }
 
 /* 动效关闭：全部静止，进度直接到位 */

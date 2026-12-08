@@ -237,6 +237,12 @@
 .cz-sidebar__group-bar.has-actions:has(.cz-sidebar__confirm-wrap:where(.is-open)) .cz-sidebar__group-head { padding-right: 32px; }
 .cz-sidebar__group-name { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cz-sidebar__group-body { display: flex; flex-direction: column; gap: 2px; }
+/* 「自我优化」组里按 skill 分的子组：子组头文字与会话行标题左对齐，字号、颜色同组头 */
+.cz-sidebar__sub { display: flex; flex-direction: column; gap: 2px; }
+.cz-sidebar__sub-head { padding-left: calc(var(--sp-3) + 12px); }
+.cz-sidebar__sub-count { flex: none; font-variant-numeric: tabular-nums; }
+.cz-sidebar__sub-head:hover { background: var(--bg-hover); color: var(--text); }
+@media (pointer: coarse) { .cz-sidebar__sub-head { height: 36px; } }
 .cz-sidebar__empty {
   padding: var(--sp-5) var(--sp-3);
   color: var(--text-3);
@@ -1440,6 +1446,8 @@ html.cz-browser-docked .cz-acct-dlg { width: min(400px, calc(100vw - var(--cz-br
   display: flex;
   align-items: center;
   gap: var(--sp-2);
+  width: 100%;
+  box-sizing: border-box;
   margin-top: 6px;
   height: var(--ctl-lg);
   padding: 0 10px;

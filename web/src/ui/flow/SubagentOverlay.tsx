@@ -1,6 +1,7 @@
 // 子代理浮层：右侧滑出的面板外壳，主体复用 ConversationView 与 SessionDock 展示单轮子代理会话，
 // 底部固定 SubagentStatsDock 展示与主会话统一的四块用量统计。
 import { useCallback, useEffect, useMemo, useRef } from 'react';
+import { createPortal } from 'react-dom';
 import type {
   AccountEntry, ApiModelMap, CliModelCost, DelegateJobInfo, PriceTable,
   SubagentAccountOption, SubagentConfig, SubagentRun, UsageBilling,
@@ -103,7 +104,8 @@ function OverlayPanel({
       <div className="cz-flow__no-record">{run.turn.answer ? '没有其它执行过程' : '没有执行过程记录'}</div>
     ) : undefined;
 
-  return (
+  // 挂到 body：会话列可能嵌在自我优化面板里（面板有 backdrop-filter，fixed 会相对面板定位且被压在面板层级下）
+  return createPortal(
     <div
       ref={scrimRef}
       className="cz-flow cz-flow__overlay"
@@ -157,7 +159,8 @@ function OverlayPanel({
           job={job}
         />
       </aside>
-    </div>
+    </div>,
+    document.body,
   );
 }
 

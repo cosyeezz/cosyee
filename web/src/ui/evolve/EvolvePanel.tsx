@@ -17,6 +17,7 @@ import {
   useState,
   type CSSProperties,
   type KeyboardEvent,
+  type ReactNode,
 } from 'react';
 import { createPortal } from 'react-dom';
 import type { ContextSkill, EvolveChange, EvolveFileInfo, EvolveIssue, EvolveProposal, EvolveSummary, EvolveTarget, EvolveTargetSummary, IssueLayer, IssueStatus, SkillMode } from '@cosyee/shared';
@@ -25,7 +26,7 @@ import { Icon } from '../icons/Icon';
 import { LiquidCapsule } from '../motion/LiquidCapsule';
 import { useMorph } from '../motion/morph';
 import { ConfirmActionButton } from '../sidebar/ActionButtons';
-import { useDismiss } from '../sidebar/useDismiss';
+import { hasOpenLayer, useDismiss } from '../sidebar/useDismiss';
 import { useFocusTrap } from '../sidebar/useFocusTrap';
 import '../context/ContextPanel.css';
 import '../sidebar/Sidebar.css';
@@ -60,8 +61,12 @@ export interface EvolvePanelProps {
   onSkillModes?: (modes: Record<string, SkillMode>) => void;
   onSkillRemove?: (name: string) => void;
   onSkillReveal?: (name: string) => void;
-  /** 在主会话里打开阶段对话（左侧标题栏隐藏）；不传时不显示入口 */
-  onOpenStageSession?: (sessionId: string, cwd: string | null) => void;
+  /** 最大化：关掉面板，在主界面打开这个阶段会话（target 是「返回自我优化」时要回到的 skill）；不传时不显示入口 */
+  onOpenStageSession?: (sessionId: string, cwd: string | null, target?: string | null) => void;
+  /** Skill 页右栏要显示的阶段会话（换 skill / 换阶段 / 刚开始阶段时上报；null = 没有）。不传时不显示右栏 */
+  onStageDock?: (ref: { sessionId: string; cwd: string | null } | null) => void;
+  /** 主界面交过来的整块会话列（会话流 + 输入框及其下方全部能力），只在它是 sessionId 这个会话时渲染进右栏 */
+  stageDock?: { sessionId: string; node: ReactNode } | null;
   onClose: () => void;
   /** 跳转到会话；找不到该会话时返回 false（面板给出提示，不关闭） */
   onJumpSession: (sessionId: string) => boolean;
@@ -112,7 +117,7 @@ function charsTone(c: NonNullable<EvolveTargetSummary['chars']>) {
 
 export function EvolvePanel({
   summary: summaryProp, rev, focusTarget, initialTab, focusNonce = 0,
-  contextSkills, onSkillMode, onSkillModes, onSkillRemove, onSkillReveal, onOpenStageSession,
+  contextSkills, onSkillMode, onSkillModes, onSkillRemove, onSkillReveal, onOpenStageSession, onStageDock, stageDock,
   onClose, onJumpSession, onStartInNewSession,
 }: EvolvePanelProps) {
   const scrimRef = useRef<HTMLDivElement>(null);
@@ -121,7 +126,28 @@ export function EvolvePanel({
   const { requestClose } = useMorph(panelRef, { scrimRef, restoreFocus: true });
   const close = useCallback(() => requestClose(onClose), [requestClose, onClose]);
   useFocusTrap(panelRef);
-  useDismiss(true, panelRef, close);
+  // 右栏嵌着会话列时，输入框的模型 / 权限 / 「+」菜单、预览等都挂在 body 上，「点面板外面就关」会误关；
+  // 这时只在点遮罩空白处时关，Esc 也只在焦点不在对话栏里、没被别的浮层处理时才关
+  const docked = !!stageDock;
+  useDismiss(!docked, panelRef, close);
+  useEffect(() => {
+    if (!docked) return;
+    const onDown = (e: MouseEvent) => {
+      if (e.target === scrimRef.current) close();
+    };
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented || hasOpenLayer()) return;
+      const t = e.target instanceof Element ? e.target : null;
+      if (t?.closest('.so-chat') || !panelRef.current?.contains(t)) return;
+      close();
+    };
+    document.addEventListener('mousedown', onDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [docked, close]);
   useEffect(() => {
     if (!panelRef.current?.contains(document.activeElement)) panelRef.current?.focus({ preventScroll: true });
   }, []);
@@ -420,7 +446,7 @@ export function EvolvePanel({
 
   return createPortal(
     <div ref={scrimRef} className="cz-evolve__scrim cz-modal-scrim">
-      <div ref={panelRef} className="cz-evolve cz-modal" role="dialog" aria-modal="true" aria-label="自我优化" tabIndex={-1}>
+      <div ref={panelRef} className={`cz-evolve cz-modal${top === 'skills' && onStageDock ? ' is-wide' : ''}`} role="dialog" aria-modal="true" aria-label="自我优化" tabIndex={-1}>
         <header className="cz-evolve__head">
           <div className="cz-evolve__title">
             <span className="cz-evolve__title-ico"><Icon name="wand" size={15} /></span>
@@ -509,6 +535,8 @@ export function EvolvePanel({
             onSkillRemove={onSkillRemove}
             onSkillReveal={onSkillReveal}
             onOpenStageSession={onOpenStageSession}
+            onStageDock={onStageDock}
+            stageDock={stageDock}
             onViewIssues={(target) => {
               setTop('issues');
               setIssueStatus('open');

@@ -6,7 +6,7 @@ import {
   type Account, type AccountList, type Attachment, type Bootstrap, type BrowserPickResult, type CachePoint, type CliModelList, type DelegateBackendId, type DelegateJobInfo, type DelegateRunRoute, type DeletedSession, type DrainStateView, type PendingPrompt, type PriceTable, type PromptReply, type QueueMode, type ReplySource,
   type EvolveTarget, type SessionConfig, type SessionSummary, type SessionUsage, type SkillMode, type SubagentCost, type SubagentRun, type ToolStats, type Workspace, type Turn,
 } from '@cosyee/shared';
-import type { SpeechUsageView, TranslationMap } from '@cosyee/shared';
+import type { ContextSkill, SpeechUsageView, TranslationMap } from '@cosyee/shared';
 import { api, isTransientDisconnectError, socket } from '../core/api';
 import { getHistory } from '../core/historyCache';
 import { SystemPromptCapsule } from '../ui/flow/systemPrompt/SystemPrompt';
@@ -55,6 +55,8 @@ import { BROWSER_OPEN_EVENT, openExternal, openInPanel, type BrowserLink, type B
 
 /** 顶栏 GitHub 图标打开的项目主页（桌面端标题栏 client/src-tauri/src/titlebar.js 里有同一地址） */
 const GITHUB_URL = 'https://github.com/cosyeezz/cosyee';
+/** Skill 优化阶段会话的工作目录：<数据目录>/evolve/skill-opt/<对象目录>/work */
+const isStageDir = (dir: string) => /[\\/]evolve[\\/]skill-opt[\\/][^\\/]+[\\/]work[\\/]?$/i.test(dir);
 import { ALIVE_MS, browserWindowBridge, openChannel, parseMessage, popoutUrl } from '../ui/browser/popout';
 import { Icon } from '../ui/icons/Icon';
 import type { PickerMode } from '../ui/files/PickerDialog';
@@ -164,13 +166,17 @@ export function MainApp() {
     return paths.length ? api.pickPaths(paths) : { items: [], supportsMixed: true };
   }, [remote, askPaths]);
   /**
-   * 自我优化面板里点开的阶段对话：阶段会话是隐藏会话，直接把它放进主界面（隐藏左侧标题栏）展示，
-   * 复用整套主会话能力；上一份会话状态存起来，点「返回」时整份恢复（含左侧栏原来的收起状态）。
+   * 自我优化的阶段对话：主界面切到阶段会话，复用整套主会话能力（会话流、输入框及其下方全部能力）。
+   * dock：面板开着，会话列整块渲染进面板 Skill 页右栏（不显示标题栏、工作空间与两侧栏）；
+   * full：最大化，面板关掉，主界面正常打开这个会话，顶栏带「返回自我优化」。
+   * 上一份会话状态存起来，关面板 / 点「返回」时恢复。
    */
+  const evolveSkillsRef = useRef<readonly ContextSkill[] | undefined>(undefined);
   const [stageView, setStageView] = useState<{
     sessionId: string;
     cwd: string;
     summary: SessionSummary | null;
+    mode: 'dock' | 'full';
     prev: {
       sel: { id: string; cwd: string; fresh: boolean } | null;
       collapsed: boolean;
@@ -206,10 +212,10 @@ export function MainApp() {
   const [collapsed, setCollapsed] = useState(() => readLayout().left);
   /** 右侧上下文栏收起；新开会话、切换会话都保持当前布局 */
   const [ctxCollapsed, setCtxCollapsed] = useState(() => readLayout().right);
-  // 两侧收起状态记下来：刷新 / 重开 / 桌面端切换服务器都沿用（见 core/layoutPrefs）；阶段对话里左侧是强制隐藏的，不写回
+  // 两侧收起状态记下来：刷新 / 重开 / 桌面端切换服务器都沿用（见 core/layoutPrefs）
   useEffect(() => {
-    if (!stageView) saveLayout({ left: collapsed, right: ctxCollapsed });
-  }, [collapsed, ctxCollapsed, stageView]);
+    saveLayout({ left: collapsed, right: ctxCollapsed });
+  }, [collapsed, ctxCollapsed]);
   /** 窄屏（手机）：两侧栏是浮层抽屉，同一时间最多开一个；与宽屏的收起状态各管各的 */
   const narrow = useMediaQuery(NARROW_QUERY);
   const [drawer, setDrawer] = useState<'left' | 'right' | null>(null);
@@ -704,12 +710,17 @@ export function MainApp() {
   const [collabDir, setCollabDir] = useState<string | null>(null);
   const collabDirRef = useRef<string | null>(null);
   collabDirRef.current = collabDir;
+  /** Skill 优化阶段会话（各 skill 各自的工作目录，不进工作空间列表）：侧栏「自我优化」组按 skill 分组 */
+  const [stageSessions, setStageSessions] = useState<SessionSummary[]>([]);
   const allSessions = useMemo(() => {
     const dirs = wsState.list.map((w) => w.path);
     if (cwd && !dirs.some((d) => samePath(d, cwd))) dirs.push(cwd);
     if (collabDir && !dirs.some((d) => samePath(d, collabDir))) dirs.push(collabDir);
-    return dirs.flatMap((d) => sessionMap[pathKey(d)] ?? []);
-  }, [sessionMap, wsState.list, cwd, collabDir]);
+    const out = dirs.flatMap((d) => sessionMap[pathKey(d)] ?? []);
+    if (stageSessions.length === 0) return out;
+    const seen = new Set(out.map((s) => s.id));
+    return [...out, ...stageSessions.filter((s) => !seen.has(s.id))];
+  }, [sessionMap, wsState.list, cwd, collabDir, stageSessions]);
   /** 对每个工作空间缓存的会话列表做同一个改动（比如清掉蓝点、改标题） */
   const mapSessions = useCallback((fn: (l: SessionSummary[]) => SessionSummary[]) => {
     setSessionMap((m) => Object.fromEntries(Object.entries(m).map(([k, l]) => [k, fn(l)])));
@@ -907,6 +918,15 @@ export function MainApp() {
     void loadSessions(collabDir);
   }, [collabDir, wsPaths, loadSessions]);
 
+  // Skill 优化阶段会话：启动空闲后读一次，之后随阶段目录的会话变化与侧栏刷新重读（老版本服务端没有这个接口，静默）
+  const loadStageSessions = useCallback(() => {
+    api.evolveSkillOptSessions().then((r) => setStageSessions(r.sessions), () => {});
+  }, []);
+  useEffect(() => {
+    if (!boot) return;
+    return scheduleIdle(loadStageSessions, { delayMs: 900, timeoutMs: 3500 });
+  }, [boot, loadStageSessions]);
+
   // 分支跟着「打开的会话」走（置顶里别的工作空间的会话也要显示它自己的分支）
   useEffect(() => {
     setBranch(null);
@@ -920,15 +940,17 @@ export function MainApp() {
     for (const w of wsListRef.current) if (!samePath(w.path, cwdRef.current)) loadSessions(w.path);
     const cd = collabDirRef.current;
     if (cd && !samePath(cd, cwdRef.current) && !wsListRef.current.some((w) => samePath(w.path, cd))) loadSessions(cd);
+    loadStageSessions();
     loadPins();
     loadDeleted();
-  }, [loadSessions, loadPins, loadDeleted]);
+  }, [loadSessions, loadPins, loadDeleted, loadStageSessions]);
 
   // 全局消息：会话列表刷新（任何工作空间的变化都可能影响置顶里的行）、侧栏整体刷新、账号切换、错误提示
   useEffect(() => socket.on((m) => {
     if (m.t === 'sessions.changed') {
       // 侧栏显示所有工作空间的会话：列表里任何一个工作空间有变化都要重读
       if (samePath(m.cwd, cwd) || wsListRef.current.some((w) => samePath(w.path, m.cwd)) || (collabDirRef.current && samePath(m.cwd, collabDirRef.current))) loadSessions(m.cwd);
+      if (isStageDir(m.cwd)) loadStageSessions();
       loadPins();
     } else if (m.t === 'sidebar.changed') {
       refreshSidebar();
@@ -969,7 +991,7 @@ export function MainApp() {
     } else if (m.t === 'drain.state') {
       setDrainState(normalizeDrainState(m.state));
     } else if (m.t === 'error') flash(m.message);
-  }), [cwd, loadSessions, loadPins, refreshSidebar, refreshSubagents, flash]);
+  }), [cwd, loadSessions, loadPins, loadStageSessions, refreshSidebar, refreshSubagents, flash]);
 
   // 断线重连（后端重启、电脑休眠唤醒等）：断线期间错过的列表变化与子代理可用性全部重读；
   // 服务端只在 active 时给新连接补发 drain.state，重连后先重置为 idle
@@ -1081,13 +1103,8 @@ export function MainApp() {
     if (!dir) return;
     // 本地没有这个会话的历史缓存：点击当下就发首页请求，不等渲染提交 + useSessionStream 的 effect（useSessionStream 首次读取时复用）
     if (id !== selIdRef.current && !getHistory(dir, id)) api.prefetchHistory(id, dir);
-    // 阶段对话里切到别的会话（置顶浮条 / 会话坞等）：退出阶段视图，恢复进入前的两侧栏布局
-    setStageView((cur) => {
-      if (!cur || cur.sessionId === id) return cur;
-      setCollapsed(cur.prev.collapsed);
-      setCtxCollapsed(cur.prev.ctxCollapsed);
-      return null;
-    });
+    // 阶段对话里切到别的会话（侧栏 / 会话坞等）：退出阶段视图，之后就是普通地打开那个会话
+    setStageView((cur) => (!cur || cur.sessionId === id ? cur : null));
     setSel({ id, cwd: dir, fresh: false });
     setOpenSub(null);
     // 每个会话各自的配置：本页记着的 > 服务端记下的（刷新页面后也在）> 会话记录里最后用的模型 + 全局默认
@@ -1119,7 +1136,6 @@ export function MainApp() {
   const openEvolve = useCallback((target: string | null = null, tab?: import('../ui/evolve/model').EvolveTab) => {
     setEvolveOpen((prev) => ({ target, tab, nonce: (prev?.nonce ?? 0) + 1 }));
   }, []);
-  const closeEvolve = useCallback(() => setEvolveOpen(null), []);
   const toggleEvolve = useCallback(async (enabled: boolean) => {
     try {
       await evolveFeed.setEnabled(enabled);
@@ -1135,55 +1151,96 @@ export function MainApp() {
     return true;
   }, [allSessions, pins, selectSession, narrow, closeDrawer]);
 
-  /** 阶段对话：主界面切到这个隐藏会话，隐藏左侧标题栏（面板里的「展开」与「阶段对话」都走这里） */
-  const openStageSession = useCallback((id: string, dirHint: string | null) => {
-    const probe = (cwd: string | null): Promise<void> => {
-      if (dirHint) return Promise.resolve();
-      return api.evolveSkillOptSession(id).then(
-        (r) => { if (r?.cwd) apply(r.cwd, r.summary); },
-        (e) => flash(`打不开阶段对话：${errText(e)}`),
-      );
-    };
+  /** 进入阶段对话前的会话与布局（只取最外层：dock ↔ full 来回切换时沿用第一次的） */
+  const stagePrev = useCallback((cur: { prev: NonNullable<typeof stageView>['prev'] } | null) =>
+    cur?.prev ?? { sel: selRef.current, collapsed, ctxCollapsed, config, evolveOpen },
+  [collapsed, ctxCollapsed, config, evolveOpen]);
+  const findSummary = useCallback((id: string) => allSessions.find((x) => x.id === id) ?? pins.find((x) => x.id === id) ?? null, [allSessions, pins]);
+
+  /**
+   * 切到阶段会话。mode=dock：面板保持打开，会话列渲染进 Skill 页右栏；mode=full（最大化）：关面板，主界面正常打开，
+   * reopen 记下「返回自我优化」时重开面板落在哪个 skill。dirHint 缺省时向服务端问会话所在目录。
+   */
+  const enterStage = useCallback((id: string, dirHint: string | null, mode: 'dock' | 'full', reopen?: string | null) => {
     const apply = (dir: string, summary: SessionSummary | null) => {
       setStageView((prev) => {
-        if (prev?.sessionId === id) return prev;
-        return { sessionId: id, cwd: dir, summary, prev: prev?.prev ?? { sel: selRef.current, collapsed, ctxCollapsed, config, evolveOpen } };
+        if (prev?.sessionId === id && prev.mode === mode) return prev;
+        const p = stagePrev(prev);
+        const evo = mode === 'full' && reopen !== undefined
+          ? { target: reopen, tab: 'skills' as const, nonce: (p.evolveOpen?.nonce ?? 0) + 1 }
+          : p.evolveOpen;
+        return { sessionId: id, cwd: dir, summary, mode, prev: { ...p, evolveOpen: evo } };
       });
-      setOpenSub(null);
-      setQuotes([]);
-      setSel({ id, cwd: dir, fresh: false });
-      setConfig(configs.current.get(id) ?? resolveSessionConfig(summary, boot?.defaults ?? FALLBACK_CONFIG));
-      setEvolveOpen(null);
-      setDrawer(null);
-      setCollapsed(true);
+      if (selRef.current?.id !== id) {
+        setOpenSub(null);
+        setQuotes([]);
+        setSel({ id, cwd: dir, fresh: false });
+        setConfig(configs.current.get(id) ?? resolveSessionConfig(summary, boot?.defaults ?? FALLBACK_CONFIG));
+      }
+      if (mode === 'full') {
+        setEvolveOpen(null);
+        setDrawer(null);
+      }
     };
     if (dirHint) {
-      const hit = allSessions.find((x) => x.id === id) ?? pins.find((x) => x.id === id);
-      apply(dirHint, hit ?? null);
+      apply(dirHint, findSummary(id));
       return;
     }
-    void probe(null);
-  }, [allSessions, pins, collapsed, ctxCollapsed, config, evolveOpen, boot, flash]);
+    api.evolveSkillOptSession(id).then(
+      (r) => { if (r?.cwd) apply(r.cwd, r.summary); },
+      (e) => flash(`打不开阶段对话：${errText(e)}`),
+    );
+  }, [stagePrev, findSummary, boot, flash]);
 
-  /** 退出阶段对话：整份恢复进入前的会话与布局（左侧栏、右侧栏、配置、原面板） */
+  /** 恢复进入阶段对话前的会话与配置；reopen=true 时连面板一起恢复（最大化后点「返回自我优化」） */
+  const restoreStagePrev = useCallback((p: NonNullable<typeof stageView>['prev'], reopen: boolean) => {
+    setSel(p.sel);
+    setConfig(p.config);
+    if (reopen) setEvolveOpen(p.evolveOpen);
+    setOpenSub(null);
+    setQuotes([]);
+    if (p.sel) {
+      const hit = findSummary(p.sel.id);
+      if (hit) setConfig(configs.current.get(hit.id) ?? resolveSessionConfig(hit, boot?.defaults ?? FALLBACK_CONFIG));
+    }
+  }, [findSummary, boot]);
+
+  /** Skill 页右栏要显示的阶段会话变了（换 skill / 换阶段 / 刚开始一个阶段）；null = 没有可显示的，退回原会话 */
+  const dockStage = useCallback((ref: { sessionId: string; cwd: string | null } | null) => {
+    if (ref) {
+      enterStage(ref.sessionId, ref.cwd, 'dock');
+      return;
+    }
+    setStageView((cur) => {
+      if (!cur || cur.mode !== 'dock') return cur; // 最大化时面板卸载也会走到这里，不能把刚打开的会话退掉
+      restoreStagePrev(cur.prev, false);
+      return null;
+    });
+  }, [enterStage, restoreStagePrev]);
+
+  /** 最大化：关面板，主界面正常打开这个阶段会话（面板里的「最大化」与历史抽屉「展开」都走这里） */
+  const openStageSession = useCallback((id: string, dirHint: string | null, target?: string | null) => {
+    enterStage(id, dirHint, 'full', target ?? evolveOpen?.target ?? null);
+  }, [enterStage, evolveOpen]);
+
+  /** 关面板：右栏嵌着阶段对话时，主界面退回进入前的会话 */
+  const closeEvolve = useCallback(() => {
+    setEvolveOpen(null);
+    setStageView((cur) => {
+      if (!cur || cur.mode !== 'dock') return cur;
+      restoreStagePrev(cur.prev, false);
+      return null;
+    });
+  }, [restoreStagePrev]);
+
+  /** 退出最大化的阶段对话（顶栏「返回自我优化」）：恢复进入前的会话，并重开面板 */
   const closeStageSession = useCallback(() => {
     setStageView((cur) => {
       if (!cur) return null;
-      const p = cur.prev;
-      setSel(p.sel);
-      setCollapsed(p.collapsed);
-      setCtxCollapsed(p.ctxCollapsed);
-      setConfig(p.config);
-      setEvolveOpen(p.evolveOpen);
-      setOpenSub(null);
-      setQuotes([]);
-      if (p.sel) {
-        const hit = allSessions.find((x) => x.id === p.sel!.id) ?? pins.find((x) => x.id === p.sel!.id);
-        if (hit) setConfig(configs.current.get(hit.id) ?? resolveSessionConfig(hit, boot?.defaults ?? FALLBACK_CONFIG));
-      }
+      restoreStagePrev(cur.prev, true);
       return null;
     });
-  }, [allSessions, pins, boot]);
+  }, [restoreStagePrev]);
 
   // 记下打开的会话，刷新 / 重开页面后回到它（草稿只记工作空间）；阶段对话是隐藏会话，不记，免得重启后进来找不到
   useEffect(() => {
@@ -2620,6 +2677,10 @@ export function MainApp() {
   }
 
   const showWorkspacePicker = !sel || isDraft(sel);
+  // 自我优化 Skill 页合并展示的是「进入阶段对话前那个会话」的上下文 skills，切到阶段会话后不跟着变
+  if (!stageView) evolveSkillsRef.current = overlayUsage?.skills;
+  /** 阶段对话嵌在自我优化面板 Skill 页右栏：会话列渲染进面板，主界面这一块留空 */
+  const stageDocked = !!evolveOpen && stageView?.mode === 'dock' && sel?.id === stageView.sessionId;
 
   const main = !cwd ? (
     <div className="cz-app__empty">
@@ -2693,16 +2754,16 @@ export function MainApp() {
         {/* 骨架固定在这个位置渲染：加载中 → 淡出是同一个元素，不会重新挂载闪一下 */}
         {skeleton.phase !== 'off' && <FlowSkeleton leaving={skeleton.phase === 'leaving'} />}
       </div>
-      {/* 侧栏收起时左侧浮出置顶会话，只能点了切换；窄屏用抽屉，不显示 */}
-      <PinnedRail
-        open={!stageView && collapsed && !narrow}
+      {/* 侧栏收起时左侧浮出置顶会话，只能点了切换；窄屏用抽屉，不显示；嵌在自我优化面板里时不要两侧浮条 */}
+      {!stageDocked && <PinnedRail
+        open={collapsed && !narrow}
         pinned={pins}
         workspaces={wsState.list}
         currentSessionId={sel?.id ?? null}
         onSelectSession={selectSession}
-      />
+      />}
       {/* 上下文栏收起时右侧留白里浮出上下文占用和几张图（留白够宽才出现）；窄屏用抽屉，不显示 */}
-      {chartRailLoaded && (
+      {chartRailLoaded && !stageDocked && (
         <Suspense fallback={null}>
           <ChartRail
             open={ctxCollapsed && !narrow}
@@ -2855,10 +2916,8 @@ export function MainApp() {
         lead={!hasTitlebar ? <ModeSwitch mode={mode} /> : undefined}
         narrow={narrow}
         onDismiss={closeDrawer}
-        hideSidebar={!!stageView}
-        sidebarCollapsed={stageView ? true : narrow ? drawer !== 'left' : collapsed}
+        sidebarCollapsed={narrow ? drawer !== 'left' : collapsed}
         onToggleSidebar={() => {
-          if (stageView) return; // 阶段对话：左侧标题栏整个隐藏，不能展开
           if (narrow) setDrawer((d) => (d === 'left' ? null : 'left'));
           else setCollapsed((v) => !v);
         }}
@@ -3039,8 +3098,8 @@ export function MainApp() {
         }
         header={selCwd ? (
           <SessionHeader
-            title={stageView ? '阶段对话' : current?.title ?? null}
-            back={stageView ? { label: '自我优化', onClick: closeStageSession } : undefined}
+            title={current?.title ?? null}
+            back={stageView?.mode === 'full' ? { label: '自我优化', onClick: closeStageSession } : undefined}
             cwd={selCwd}
             branch={branch}
             session={current}
@@ -3052,7 +3111,7 @@ export function MainApp() {
             onHandoff={acctUi.onHandoff}
           />
         ) : null}
-        main={main}
+        main={stageDocked ? null : main}
         bottom={termLoaded ? (
           <Suspense fallback={termWant ? <div style={{ height: termPrefs.height }} /> : null}>
             <TerminalPanel
@@ -3208,12 +3267,14 @@ export function MainApp() {
             focusTarget={evolveOpen.target}
             initialTab={evolveOpen.tab}
             focusNonce={evolveOpen.nonce}
-            contextSkills={overlayUsage?.skills}
+            contextSkills={evolveSkillsRef.current}
             onSkillMode={setSkillMode}
             onSkillModes={setSkillModes}
             onSkillRemove={removeSkill}
             onSkillReveal={remote ? undefined : revealSkill}
             onOpenStageSession={openStageSession}
+            onStageDock={dockStage}
+            stageDock={stageDocked ? { sessionId: stageView!.sessionId, node: main } : null}
             onClose={closeEvolve}
             onJumpSession={jumpToSession}
             onStartInNewSession={startInNewSession}

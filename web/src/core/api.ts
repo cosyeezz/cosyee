@@ -766,6 +766,8 @@ export const api = {
   evolveStageAction: (input: SkillStageActionInput) =>
     req<{ ok: true; view: SkillOptView }>('POST', '/api/evolve/skill-opt/stage', input),
   /** 阶段隐藏会话的定位信息（点开阶段对话时切到主会话视图） */
+  /** 全部 Skill 优化阶段会话摘要（侧栏「自我优化」组按 skill 分组） */
+  evolveSkillOptSessions: () => req<{ sessions: SessionSummary[] }>('GET', '/api/evolve/skill-opt/sessions'),
   evolveSkillOptSession: (session: string) => req<SkillOptSessionRef>('GET', `/api/evolve/skill-opt/session?${q({ session })}`),
   /** 官方 skill-creator 收录版本 */
   evolveUpstream: () => req<SkillUpstreamInfo>('GET', '/api/evolve/upstream'),

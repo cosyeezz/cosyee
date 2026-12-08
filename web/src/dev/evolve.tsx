@@ -229,6 +229,8 @@ function mockSkillOptViews(): Record<string, SkillOptView> {
         status: 'pass',
         finishedAt: h(4),
         hash: 'h-ui-1',
+        sessionId: 'mock-stage-struct',
+        sessionCwd: 'C:/mock/stage',
         summary: '官方清单 12 项 · 2 项问题 · 1 项提醒',
         checks: [
           { id: 'c1', rule: 'name 格式', by: 'program', ok: true, value: 'ui-design' },
@@ -614,7 +616,7 @@ function installMock(src: boolean, withBugs: boolean) {
     if (url.includes('/api/evolve/skill-opt/start')) {
       const body = JSON.parse(String(init?.body ?? '{}')) as SkillStageStartInput;
       const cur = optViews[body.target] ?? defaultOptView(body.target);
-      cur.stages[body.stage] = { ...cur.stages[body.stage], status: 'run', startedAt: Date.now() };
+      cur.stages[body.stage] = { ...cur.stages[body.stage], status: 'run', startedAt: Date.now(), sessionId: `mock-stage-${body.stage}`, sessionCwd: mockStageCwd };
       cur.view = { ...cur.view, [body.stage]: 'run' };
       optViews[body.target] = cur;
       return json({ ok: true, view: cur, sessionId: `mock-stage-${body.stage}`, sessionCwd: mockStageCwd });
@@ -702,6 +704,8 @@ export default function EvolveDev() {
   const [open, setOpen] = useState<{ target: EvolveTarget | null } | null>(() => (params.get('open') === '1' || initialTab ? { target: null } : null));
   const [preview, setPreview] = useState<{ target: EvolveTarget; seq: number } | null>(null);
   const [log, setLog] = useState<string[]>([]);
+  // 右栏阶段对话：真实界面里是主界面整块会话列，这里放一块占位会话列看布局
+  const [dock, setDock] = useState<{ sessionId: string } | null>(null);
   const [ctxSkills, setCtxSkills] = useState<ContextSkill[]>(() => (MOCK ? mockContextSkills() : []));
 
   useEffect(() => {
@@ -753,7 +757,9 @@ export default function EvolveDev() {
             note(`移除 ${name}`);
           }}
           onSkillReveal={(name) => note(`打开文件位置：${name}`)}
-          onOpenStageSession={(sid, cwd) => note(`打开阶段会话 ${sid}（${cwd ?? '目录待定'}）`)}
+          onOpenStageSession={(sid, cwd) => note(`最大化阶段会话 ${sid}（${cwd ?? '目录待定'}）`)}
+          onStageDock={(ref) => setDock(ref ? { sessionId: ref.sessionId } : null)}
+          stageDock={dock ? { sessionId: dock.sessionId, node: <MockStageColumn id={dock.sessionId} /> } : null}
           onClose={() => setOpen(null)}
           onJumpSession={(id) => { note(`跳转会话 ${id}`); return false; }}
           onStartInNewSession={(text, cwd) => note(`预填并新建会话${cwd ? `（${cwd}）` : ''}：${text}`)}
@@ -768,5 +774,21 @@ export default function EvolveDev() {
         onDismiss={() => { setPreview(null); feed.dismissToast(); }}
       />
     </div>
+  );
+}
+
+/** 占位会话列：消息若干 + 输入框外形，只用来看右栏尺寸与滚动 */
+function MockStageColumn({ id }: { id: string }) {
+  return (
+    <main className="cz-app__main" style={{ display: 'flex', flexDirection: 'column' }}>
+      <div style={{ flex: 1, minHeight: 0, overflow: 'auto', padding: 16, display: 'flex', flexDirection: 'column', gap: 12 }}>
+        {Array.from({ length: 8 }, (_, i) => (
+          <div key={i} style={{ alignSelf: i % 2 ? 'flex-start' : 'flex-end', maxWidth: '86%', padding: '8px 12px', borderRadius: 10, background: i % 2 ? 'transparent' : 'var(--bg-elev)', lineHeight: 1.6 }}>
+            {i % 2 ? `阶段会话 ${id} 的回复第 ${i} 段：检查结构、列出问题与建议改法。` : `用户消息 ${i}`}
+          </div>
+        ))}
+      </div>
+      <div style={{ margin: 12, height: 96, border: '1px solid var(--border)', borderRadius: 12, background: 'var(--bg-elev)', padding: 12, color: 'var(--text-3)' }}>输入框（占位）</div>
+    </main>
   );
 }
