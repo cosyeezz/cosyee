@@ -455,7 +455,6 @@ export default function AccountDev() {
           onClose={() => setOpen(false)}
           onDone={() => {}}
           onSwitch={() => {}}
-          onChangeKind={() => {}}
         />
       )}
       {open && dlg !== 'agy' && dlg !== 'kiro' && dlg !== 'codex' && dlg !== 'pi' && (

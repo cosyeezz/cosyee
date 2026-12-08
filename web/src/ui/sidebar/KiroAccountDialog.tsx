@@ -7,7 +7,6 @@ import type { AccountLogin, ComponentStatus, KiroLoginMethod, KiroStatus } from 
 import { api, ApiError } from '../../core/api';
 import { Icon } from '../icons/Icon';
 import { useMorph } from '../motion/morph';
-import { AddKindSeg, type AddKind } from './ApiAccountDialog';
 import { useFocusTrap } from './useFocusTrap';
 import { LoginLinkActions } from './LoginLinkActions';
 
@@ -21,8 +20,6 @@ export interface KiroAccountDialogProps {
   onDone: (accountId: string | null) => void;
   /** 成功后点「切换到该账号」；不传则没有这个按钮（账号绑定在会话上，不再有全局切换） */
   onSwitch?: (accountId: string) => void;
-  /** 添加时切换其它方式（Claude 账号登录 / API Key） */
-  onChangeKind?: (kind: AddKind) => void;
   /** 顶部的「添加到」分组选择（添加新账号且未开始登录时显示） */
   targetSeg?: ReactNode;
   /** false = 不播入场（从其它方式或分组切换过来时） */
@@ -65,7 +62,7 @@ async function copyText(text: string): Promise<boolean> {
 }
 
 export function KiroAccountDialog({
-  relogin, resume, onClose, onDone, onSwitch, onChangeKind, targetSeg, enter,
+  relogin, resume, onClose, onDone, onSwitch, targetSeg, enter,
 }: KiroAccountDialogProps) {
   const scrimRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
@@ -271,7 +268,7 @@ export function KiroAccountDialog({
     if (e.key === 'Enter' && canSubmit) void startLogin();
   };
 
-  const title = reloginTitle ? `重新登录 Kiro：${reloginTitle}` : '添加账号';
+  const title = reloginTitle ? `重新登录 Kiro：${reloginTitle}` : '添加 Kiro 账号';
   let body: ReactNode;
   let buttons: ReactNode;
 
@@ -342,7 +339,6 @@ export function KiroAccountDialog({
       <>
         {!reloginId && targetSeg}
         <div className={`cz-acct-dlg__pane${enter === false ? ' cz-acct-dlg__swap' : ''}`}>
-          {!reloginId && onChangeKind && <AddKindSeg kind="kiro" onChange={onChangeKind} />}
           <p className="cz-acct-dlg__text">正在检查 kiro.rs 引擎状态…</p>
         </div>
       </>
@@ -353,7 +349,6 @@ export function KiroAccountDialog({
       <>
         {!reloginId && targetSeg}
         <div className={`cz-acct-dlg__pane${enter === false ? ' cz-acct-dlg__swap' : ''}`}>
-          {!reloginId && onChangeKind && <AddKindSeg kind="kiro" onChange={onChangeKind} />}
           <p className="cz-acct-dlg__text cz-acct-dlg__text--error" role="alert">读取 Kiro 状态失败：{statusError}</p>
         </div>
       </>
@@ -372,7 +367,6 @@ export function KiroAccountDialog({
       <>
         {!reloginId && targetSeg}
         <div className={`cz-acct-dlg__pane${enter === false ? ' cz-acct-dlg__swap' : ''}`}>
-          {!reloginId && onChangeKind && <AddKindSeg kind="kiro" onChange={onChangeKind} />}
           <p className="cz-acct-dlg__text">
             使用 Kiro 账号需要先下载 kiro.rs：将从 ZyphrZero/kiro.rs 的 GitHub Release 下载预编译包并校验 SHA256，无需本机编译。
           </p>
@@ -415,7 +409,6 @@ export function KiroAccountDialog({
       <>
         {!reloginId && targetSeg}
         <div className={`cz-acct-dlg__pane${enter === false ? ' cz-acct-dlg__swap' : ''}`}>
-          {!reloginId && onChangeKind && <AddKindSeg kind="kiro" onChange={onChangeKind} />}
           {status && !status.service?.enabled && (
             <div className="cz-kiro-warn" role="note">
               kiro.rs 服务已停止，请先到客户端的「组件」里启动。

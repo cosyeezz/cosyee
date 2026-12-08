@@ -367,10 +367,10 @@ describe('管理账号面板', () => {
     expect(section('Claude 订阅')!.querySelector('.cz-am-main__count')?.textContent).toBe('4 个 · 4 个在额度面板');
     // 每组有自己的添加按钮
     expect(btnIn(section('Claude 订阅'), '用 claude.ai 登录')).toBeDefined();
-    // 点导航切到 API：右侧换成 API 组
+    // 点导航切到 API：右侧换成 API 组，Kiro 登录有自己的入口
+    expect(btnIn(section('API'), '登录 Kiro')).toBeDefined();
     expect(btnIn(section('API'), '添加 API 账号')).toBeDefined();
     expect([...manager()!.querySelectorAll('section.cz-am-main')].map((s) => s.getAttribute('aria-label'))).toEqual(['API']);
-    // Kiro 并入 API 分区，添加入口是同一个按钮（对话框顶部可切到 Kiro）
 
     const cur = cardOf('Claude 订阅', 'cosyeey')!;
     expect(cur.classList.contains('is-active')).toBe(true);
@@ -520,6 +520,31 @@ describe('管理账号面板', () => {
     expect(dlg()!.querySelector('a')?.getAttribute('href')).toBe('https://claude.ai/oauth/authorize?x=1');
     // 面板还在下面
     expect(manager()).not.toBeNull();
+  });
+
+  it('API 组：「登录 Kiro」打开 Kiro 添加对话框（不是 API Key 表单），Kiro 与 API Key 是两个入口', async () => {
+    const kiroStatus = (): KiroStatus => ({
+      service: { enabled: true, accounts: 0, running: 0, failed: 0, busySessions: 0, outdated: 0, usable: 0 },
+      imports: { kiroIde: false, kiroCli: false },
+      login: null,
+    });
+    routes = {
+      'GET /api/accounts': () => ({ body: list([entry({}), apiEntry]) }),
+      'GET /api/usage?account=default': () => ({ body: { at: 1, limits: [] } }),
+      'GET /api/kiro': () => ({ body: kiroStatus() }),
+      'GET /api/components': () => ({ body: { list: [] } }),
+    };
+    await openManager();
+    const acts = [...section('API')!.querySelectorAll<HTMLButtonElement>('.cz-am-head-acts button')].map((b) => b.textContent);
+    expect(acts).toEqual(['登录 Kiro', '添加 API 账号']);
+
+    click(btnIn(section('API'), '登录 Kiro')!);
+    await flush();
+    const d = dlg()!;
+    expect(d.getAttribute('aria-label')).toBe('添加 Kiro 账号');
+    // Kiro 的登录方式（API Key 表单里没有）
+    expect([...d.querySelectorAll('[role="radio"]')].some((b) => b.textContent?.includes('AWS Builder ID'))).toBe(true);
+    expect(d.querySelector('[role="radiogroup"][aria-label="添加方式"]')).toBeNull();
   });
 
   it('API 组：卡片副标题是主机名、不取额度；「添加 API Key」直接打开 API 表单并提交 Base URL / 密钥', async () => {

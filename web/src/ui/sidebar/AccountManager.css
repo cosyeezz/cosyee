@@ -66,7 +66,7 @@
 .cz-am-grp__fill { flex: 1; }
 
 /* ───── 按钮（组件库 Button / IconButton，这里只补状态） ───── */
-.cz-am-add { margin-left: auto; }
+.cz-am-head-acts { flex: none; margin-left: auto; display: flex; align-items: center; gap: 6px; }
 :is(.cz-am-eye, .cz-am-more) { flex: none; color: var(--text-3); }
 .cz-am-more.is-on { background: var(--bg-hover); color: var(--text); }
 .cz-am-eye.is-on { color: var(--text); }

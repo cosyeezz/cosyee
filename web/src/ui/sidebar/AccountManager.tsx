@@ -1060,9 +1060,17 @@ export function AccountManager(p: AccountManagerProps) {
             <span className="cz-am-tip" title={s.tip} aria-label={s.tip} tabIndex={0}><Icon name="info" size={13} /></span>
           )}
           {v.installed && (
-            <Button size="sm" className="cz-am-add" onClick={() => p.onAdd(s.dialog)}>
-              <Icon name="plus" size={13} />{s.add}
-            </Button>
+            <div className="cz-am-head-acts">
+              {/* Kiro 与 API Key 同属 API 分区，但添加流程不同：Kiro 走 kiro.rs 登录，单独给一个入口 */}
+              {s.kind === 'api' && (
+                <Button size="sm" variant="ghost" onClick={() => p.onAdd('kiro')}>
+                  <BrandIcon kind="kiro" size={13} />登录 Kiro
+                </Button>
+              )}
+              <Button size="sm" onClick={() => p.onAdd(s.dialog)}>
+                <Icon name="plus" size={13} />{s.add}
+              </Button>
+            </div>
           )}
         </div>
         {!v.installed && <div className="cz-am-empty">{NOT_INSTALLED[s.kind]}</div>}
