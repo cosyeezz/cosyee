@@ -61,7 +61,7 @@ import { delegateLimiter, remoteLimiterKey, type ReleaseSlot, type WorkspaceLimi
 import { delegateQuota, type QuotaMemory, routePool } from './quota.js';
 import { type DelegateIdRecord, type DelegateIndexEntry, extractTranscriptSummary, type PersistedJob, type PersistedJobs } from './record.js';
 import { isErrorReply } from './replyCheck.js';
-import { accountCandidates, modelForAccount, type RouteDeps } from './routes.js';
+import { accountCandidates, groupLabel, modelForAccount, type RouteDeps } from './routes.js';
 import type { MentionedSkill } from '../skillMention.js';
 import { mcpServersFor, readMainMcpServers, type SyncedMcp } from './mcpSync.js';
 import { injectSkills, missingMcp, resolveDelegateSkills, syncedMcpNames } from './skillInject.js';
@@ -84,6 +84,19 @@ export interface DelegateRouteChoice {
   accountDefault?: boolean;
   /** 类型自己的路线一开始就不可用（未登录 / 额度用完等），这里已经是默认路线：原因与原来的路线 */
   skipped?: { reason: string; from: { backend: string; accountId: string; model: string | null } };
+  /** true = 走的是类型自己的路线；false = 默认路线；不传按「没有 skipped 即自己的路线」算 */
+  own?: boolean;
+  /** 路线链里排在选中类型前面、因不可用被跳过的类型与原因（选中的是备选项时才有） */
+  chainSkipped?: { group: DelegateAccountGroup; reason: string }[];
+  /** 回退选择的种类（仅 fallbackRoute 返回）：chain = 链里下一个类型；default = 改走默认路线；accountDefault = 同账号默认模型 */
+  fallbackKind?: 'chain' | 'default' | 'accountDefault';
+}
+
+/** 路线链里 afterGroup 之后的下一个可用账号类型（中途失效提示用） */
+export interface DelegateChainInfo {
+  /** 该代理类型所在的路线链是否配了备选 */
+  hasChain: boolean;
+  next: { group: DelegateAccountGroup; label: string } | null;
 }
 
 export interface DelegateCtx {
@@ -104,7 +117,18 @@ export interface DelegateCtx {
    * （accountDefault = true，不传模型）。返回 null 或不传 = 不回退，直接报错。
    * opts.onDefault = 类型自己的路线一开始就因额度跳过、这次跑的是默认路线
    */
-  fallbackRoute?: (agentName: string, opts?: { onDefault?: boolean }) => DelegateRouteChoice | null;
+  fallbackRoute?: (
+    agentName: string,
+    opts?: {
+      onDefault?: boolean;
+      /** 已经没能开始的账号类型（own = 在类型自己的路线里） */
+      failed?: { group: DelegateAccountGroup; own: boolean }[];
+      /** 已经从自己的路线改走过默认路线 */
+      afterDefault?: boolean;
+    },
+  ) => DelegateRouteChoice | null;
+  /** 路线链里 afterGroup 之后下一个可用账号类型；不传 = 没有备选链（中途失败行为不变） */
+  chainInfo?: (agentName: string, afterGroup: DelegateAccountGroup) => DelegateChainInfo | null;
   /** 主会话当前的 Claude 账号（Claude 委派新会话沿用） */
   account?: { id: string; dir: string | null };
   agents: AgentScope;
@@ -695,17 +719,33 @@ function runDefaults(
   return { resolvedDefaults: model || effort ? { model, effort } : undefined, fallbackEffort };
 }
 
+const STALE_GUIDE = '请核实工作区和部分输出，再决定把剩余工作交给下一个类型（新派发时写清已完成部分）、自己完成或先修正。';
+
+/** 通知 error 字段用的一句话摘要（formatDelegateNotification 会截到 200 字，保持精简） */
+function staleSummary(st: StaleInfo, reason: string): string {
+  return `账号中途失效：${st.label} 全部账号不可用（${reason}）；链里下一个可用类型：${st.next ?? '无'}。详情见 result_id`;
+}
+
+/** 账号中途失效的结果正文：失效类型、各账号报错、已有部分输出、已改文件、下一个可用类型、给主代理的指引 */
+function staleBody(st: StaleInfo, summary: string, partial: string, files: readonly string[]): string {
+  const lines = [summary, '', `失效的账号类型：${st.label}（任务已有输出后账号失效，没有切换到其他账号类型）`, '各账号报错：'];
+  if (st.accounts.length) for (const [acc, msg] of st.accounts) lines.push(`- ${acc}：${msg}`);
+  else lines.push('- （无）');
+  lines.push('', '已有部分输出：', partial.trim() || '（无）', '', `已改文件：${files.length ? formatFilesChanged(files) : '无'}`, `链里下一个可用类型：${st.next ?? '无'}`, '', STALE_GUIDE);
+  return lines.join('\n');
+}
+
 /** 路线的简短写法（给主代理看）：后端/账号[/模型] */
 function routeText(r: { backend: string; accountId: string; model: string | null }): string {
   return `${r.backend}/${r.accountId}${r.model ? `/${r.model}` : ''}`;
 }
 
-/** 委派回退：配置的路线没能开始（失败原因、原来实际用的后端 / 账号 / 模型），换了默认重跑 */
+/** 委派回退：配置的路线没能开始（失败原因、原来实际用的后端 / 账号 / 模型），换了默认重跑；chain = 换了路线链里的下一个账号类型 */
 interface DelegateFallback {
   reason: string;
   from: { backend: string; accountId: string; model: string | null };
   /** default = 改走默认路线；accountDefault = 同账号改用账号默认模型 */
-  to: 'default' | 'accountDefault';
+  to: 'default' | 'accountDefault' | 'chain';
   /** true = 原路线一开始就判为不可用、没去跑（未登录 / 额度用完等）；否则是跑了没能开始 */
   skipped?: boolean;
 }
@@ -723,6 +763,15 @@ interface Outcome {
   conv: string | null;
   stats: RunStats;
   files: string[];
+  /** 账号中途失效（任务已有输出后同类型账号全部失效，不跨类型切换）：结果正文要写的内容 */
+  stale?: StaleInfo;
+}
+
+/** 账号中途失效的细节：失效的账号类型、各账号报错、链里下一个可用类型 */
+interface StaleInfo {
+  label: string;
+  accounts: [string, string][];
+  next: string | null;
 }
 
 /** 一次运行（一代）：start 到 endGen / stopJob 之间。续跑会开新的一代，旧的一代的残余回调靠它识别并忽略 */
@@ -2802,6 +2851,12 @@ export class DelegateJobs {
       let routed: DelegateRouteChoice | null = isNewSession ? (ctx.route?.(job.agent.name) ?? null) : null;
       if (routed?.route) job.persistedRoute = routed.route;
       let fellBack: DelegateFallback | null = null;
+      /** 已经走到「改走默认路线」或「同账号默认模型」：之后只剩默认路线链里的下一个类型 */
+      let usedDefaultFallback = false;
+      /** 同账号默认模型回退只做一次 */
+      let usedAccountDefault = false;
+      /** 没能开始的账号类型（own = 在类型自己的路线里），换链里下一个类型时避开 */
+      const chainFailed: { group: DelegateAccountGroup; own: boolean }[] = [];
       // 类型自己的路线一开始就不可用、直接走了默认：记进路线事件与回退说明（不占「没能开始换默认重跑一次」的机会）
       const skipped: DelegateFallback | null = routed?.skipped
         ? { reason: routed.skipped.reason, from: routed.skipped.from, to: 'default', skipped: true }
@@ -2864,6 +2919,21 @@ export class DelegateJobs {
                 this.appendFallbackNote(job, sw.note);
                 job.tail = sw.note;
                 this.changed();
+              } else {
+                // 同类型全部不可用：路线链配了备选时不跨类型迁移，按「账号中途失效」结束
+                const info = ctx.chainInfo?.(job.agent.name, group) ?? null;
+                if (info?.hasChain) {
+                  const st: StaleInfo = { label: groupLabel(group), accounts: [[curAcc, reasonLabel]], next: info.next?.label ?? null };
+                  const hasSess = !!this.idMap.get(job.conversationId)?.sessionId;
+                  this.endGen(job, gen, {
+                    state: 'error',
+                    response: '',
+                    error: staleSummary(st, reasonLabel),
+                    conv: hasSess ? job.conversationId : null,
+                    stale: st,
+                  });
+                  return;
+                }
               }
             }
           }
@@ -2939,7 +3009,10 @@ export class DelegateJobs {
                 }
               : undefined;
           tried.model = resolvedDefaults?.model ?? resume?.model ?? null;
-          if (skipped && !fellBack && !job.fallbackNote) {
+          if (routed?.chainSkipped?.length && !fellBack && !job.fallbackNote) {
+            const skippedText = routed.chainSkipped.map((c) => `${groupLabel(c.group)}（${c.reason}）`).join('、');
+            job.fallbackNote = `${skippedText} 暂不可用，已改用备选账号类型 ${groupLabel(activeGroup ?? routed.group ?? 'claude')}`;
+          } else if (skipped && !fellBack && !job.fallbackNote) {
             const target = routeText({ backend: runner.id, accountId: tried.accountId, model: tried.model });
             job.fallbackNote = `${routeText(skipped.from)} 暂不可用（${skipped.reason}），已改用默认路线 ${target}`;
           }
@@ -3477,25 +3550,37 @@ export class DelegateJobs {
           // 3) 同类型全部账号失败（或 fatal 且未开始）：保留现有「类型自己的路线 → 默认路线 / 账号默认模型」回退，仅在还没产出时做
           const replyIsError = e instanceof BackendError && e.replyIsError;
           const notStarted = !tried.started && (!tried.sawText || replyIsError);
-          if (
+          const startFailed =
             activeBackendId !== 'remote' &&
-            !fellBack &&
             initialIsNewSession &&
             job.responses.length === 0 &&
             notStarted &&
             effectiveKind !== 'cancelled' &&
             !ctl.signal.aborted &&
-            msg !== '已取消'
-          ) {
+            msg !== '已取消';
+          if (startFailed && !usedAccountDefault) {
             const failed = { backend: activeBackendId, accountId: failedAccId, model: tried.model };
-            const fb = ctx.fallbackRoute?.(job.agent.name, skipped ? { onDefault: true } : undefined) ?? null;
+            const ranOwn = routed?.own ?? !skipped;
+            if (activeGroup) chainFailed.push({ group: activeGroup, own: ranOwn });
+            const fbOpts = {
+              ...(skipped || routed?.own === false ? { onDefault: true } : {}),
+              ...(ctx.chainInfo && chainFailed.length ? { failed: [...chainFailed] } : {}),
+              ...(usedDefaultFallback ? { afterDefault: true } : {}),
+            };
+            const fb = ctx.fallbackRoute?.(job.agent.name, Object.keys(fbOpts).length ? fbOpts : undefined) ?? null;
             const fbModel = fb ? (runDefaults(job.agent, fb.backend.id, fb.defaults, fb.accountDefault === true).resolvedDefaults?.model ?? null) : null;
-            if (fb && !(fb.backend.id === failed.backend && fb.accountId === failed.accountId && fbModel === failed.model)) {
-              fellBack = { reason: msg, from: failed, to: fb.accountDefault ? 'accountDefault' : 'default' };
+            const fbKind = fb ? (fb.fallbackKind ?? (fb.accountDefault ? 'accountDefault' : 'default')) : null;
+            // 兼容没带 fallbackKind 的旧回调：它们只有「默认路线 / 账号默认」一次机会
+            const legacyUsed = fb && !fb.fallbackKind && usedDefaultFallback;
+            if (fb && !legacyUsed && !(fb.backend.id === failed.backend && fb.accountId === failed.accountId && fbModel === failed.model)) {
+              fellBack = { reason: msg, from: failed, to: fbKind === 'accountDefault' ? 'accountDefault' : fbKind === 'chain' ? 'chain' : 'default' };
               const target = routeText({ backend: fb.backend.id, accountId: fb.accountId, model: fbModel });
-              job.fallbackNote = `${routeText(failed)} 没能开始（${msg}），已改用${fb.accountDefault ? '同账号的默认模型' : '默认路线'} ${target} 重新运行`;
+              const what = fbKind === 'accountDefault' ? '同账号的默认模型' : fbKind === 'chain' ? `备选账号类型 ${groupLabel(fb.group ?? activeGroup ?? 'claude')}` : '默认路线';
+              job.fallbackNote = `${routeText(failed)} 没能开始（${msg}），已改用${what} ${target} 重新运行`;
+              if (fbKind === 'accountDefault') usedAccountDefault = true;
+              if (fbKind === 'default' || fbKind === 'accountDefault') usedDefaultFallback = true;
               rec = this.resetBackendSession(job, fb.backend.id, fb.group, fb.accountId);
-              routed = fb;
+              routed = fb.own === undefined ? { ...fb, own: false } : fb;
               if (fb.route) job.persistedRoute = fb.route;
               isNewSession = true;
               attemptPrompt = backendPrompt;
@@ -3505,6 +3590,18 @@ export class DelegateJobs {
               job.turnText = '';
               job.tail = '';
               continue attempt;
+            }
+          }
+
+          // 任务中途失败（已有输出 / 工具调用后断掉）且同类型账号都失效：路线链配了备选时不跨类型，按「账号中途失效」结束
+          let stale: StaleInfo | undefined;
+          const accountClass = effectiveKind === 'quota' || effectiveKind === 'auth' || effectiveKind === 'transient' || effectiveKind === 'rate_limit';
+          if (!startFailed && activeBackendId !== 'remote' && activeGroup && accountClass) {
+            const info = ctx.chainInfo?.(job.agent.name, activeGroup) ?? null;
+            if (info?.hasChain) {
+              const accounts = [...failedAccounts.entries()];
+              if (!accounts.length) accounts.push([failedAccId, msg]);
+              stale = { label: groupLabel(activeGroup), accounts, next: info.next?.label ?? null };
             }
           }
 
@@ -3523,7 +3620,8 @@ export class DelegateJobs {
             job.turnText = '';
             emitCompact({ phase: 'failed', detail: `交接轮失败：${error}` });
           }
-          this.endGen(job, gen, { state: 'error', response: '', error, conv });
+          if (stale) error = staleSummary(stale, reasonLabel);
+          this.endGen(job, gen, { state: 'error', response: '', error, conv, ...(stale ? { stale } : {}) });
           return;
         } finally {
           releaseBrowserCaller(job.conversationId); // 关掉这个委派开的浏览器标签页和会话
@@ -3850,6 +3948,8 @@ export class DelegateJobs {
     const files = [...job.filesChanged];
     const response = raw.state === 'error' ? this.collectPartialOutput(job, raw.response) : raw.response;
     const o: Outcome = { ...raw, response, stats: this.statsOf(job, endedAt), files };
+    // 账号中途失效：结果正文写全（失效类型、各账号报错、部分输出、已改文件、下一个可用类型、指引）；error 字段只放摘要
+    const staleText = o.stale && o.error ? staleBody(o.stale, o.error.replace(/。详情见 result_id$/, ''), response, files) : null;
     const pid = this.exclusivePidOf(gen);
     const hadOpen = this.finishMonitor(job, gen, {
       state: raw.state,
@@ -3885,7 +3985,7 @@ export class DelegateJobs {
         this.notify(job, 'done', formatHandback(body, o.conv, o.stats, o.files));
       } else {
         const errText = o.error ?? '未知错误';
-        const body = o.response ? `${errText}\n\n已有输出：\n${o.response}` : errText;
+        const body = staleText ?? (o.response ? `${errText}\n\n已有输出：\n${o.response}` : errText);
         const foot = handbackFooter(o.conv, o.stats, o.files);
         this.notify(job, 'error', `${body}${foot ? `\n${foot}` : ''}`, errText);
       }
@@ -4065,6 +4165,7 @@ export class DelegateJobs {
         return toolError('已取消');
       default: {
         const errText = o.error ?? '未知错误';
+        if (o.stale) return toolError(withFoot(staleBody(o.stale, errText.replace(/。详情见 result_id$/, ''), o.response, o.files)));
         return toolError(withFoot(o.response ? `${errText}\n\n已有输出：\n${o.response}` : errText));
       }
     }

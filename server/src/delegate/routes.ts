@@ -9,6 +9,7 @@ import {
   type SubagentAvailability,
   type SubagentConfig,
   type SubagentRoute,
+  type SubagentRouteStep,
   type SubagentState,
 } from '@cosyee/shared';
 import type { BackendDefaults, DelegateBackend } from './backend.js';
@@ -177,15 +178,64 @@ export function routeQuotaBlock(route: SubagentRoute | null | undefined, deps: R
  * 额度只用来决定「类型自己的路线 → 默认路线」：默认路线、账号列表、委派模式整体的可用性不看额度
  * （默认路线额度用完也没别的可退，照样跑、照样报错）。
  */
-export function ownRouteAvailability(route: SubagentRoute | null | undefined, deps: RouteDeps): SubagentAvailability {
-  const a = routeAvailability(route, deps);
+function stepOwnAvailability(route: SubagentRoute | null | undefined, deps: RouteDeps): SubagentAvailability {
+  const a = stepAvailability(route, deps);
   if (!a.ok) return a;
   const q = routeQuotaBlock(route, deps);
   return q ? { ok: false, reason: q.reason } : a;
 }
 
-/** 一条路线现在能不能用：后端已安装、且该账号类型下至少有一个已登录账号（不起进程不联网） */
+/** 路线（含备选链）里任一类型现在能走（看额度）= ok；都不能时给主类型的原因 */
+export function ownRouteAvailability(route: SubagentRoute | null | undefined, deps: RouteDeps): SubagentAvailability {
+  return chainAvailability(route, deps, stepOwnAvailability);
+}
+
+/** 路线（含备选链）里任一类型有可用账号 = ok（不看额度）；都不能时给主类型的原因 */
 export function routeAvailability(route: SubagentRoute | null | undefined, deps: RouteDeps): SubagentAvailability {
+  return chainAvailability(route, deps, stepAvailability);
+}
+
+function chainAvailability(
+  route: SubagentRoute | null | undefined,
+  deps: RouteDeps,
+  check: (r: SubagentRoute | null | undefined, deps: RouteDeps) => SubagentAvailability,
+): SubagentAvailability {
+  if (!route) return check(route, deps);
+  const chain = routeChain(route);
+  let first: SubagentAvailability | null = null;
+  for (const step of chain) {
+    const a = check(step, deps);
+    if (a.ok) return a;
+    first ??= a;
+  }
+  return first ?? check(route, deps);
+}
+
+/** 账号类型的显示名（给通知 / 提示用） */
+export function groupLabel(group: DelegateAccountGroup): string {
+  return GROUP_LABEL[group] ?? group;
+}
+
+/** 备选项展开成普通路线：backend 由 group 推出，不带备选 */
+export function expandStep(step: SubagentRouteStep): SubagentRoute {
+  return { backend: backendForGroup(step.group), group: step.group, model: step.model, effort: step.effort };
+}
+
+/** 路线展开成有序的单步路线：主类型（去掉 fallbacks）→ 备选 1 → 备选 2…；同一 group 只保留第一次出现 */
+export function routeChain(route: SubagentRoute): SubagentRoute[] {
+  const { fallbacks, ...rest } = route;
+  const main: SubagentRoute = fallbacks === undefined ? route : rest;
+  const out: SubagentRoute[] = [main];
+  const seen = new Set<DelegateAccountGroup>([main.group]);
+  for (const step of fallbacks ?? []) {
+    if (seen.has(step.group)) continue;
+    seen.add(step.group);
+    out.push(expandStep(step));
+  }
+  return out;
+}
+
+function stepAvailability(route: SubagentRoute | null | undefined, deps: RouteDeps): SubagentAvailability {
   if (!route) return { ok: false, reason: '还没有选择委派账号' };
   const backend = deps.backendFor(route.backend);
   if (!backend) return { ok: false, reason: `${LABEL[route.backend] ?? route.backend} 委派不可用` };
@@ -207,6 +257,7 @@ export function delegateAvailability(cfg: SubagentConfig, deps: RouteDeps): Suba
 
 export interface ResolvedRoute {
   backend: DelegateBackend;
+  /** 实际选中的那一步（单步路线，不带 fallbacks） */
   route: SubagentRoute;
   /** 本次首选账号 id（= accountCandidates(route.group) 第一个） */
   accountId: string;
@@ -216,61 +267,177 @@ export interface ResolvedRoute {
   fallbackReason?: string;
   /** 退回默认路线时，原来配置的那条路线 */
   fallbackFrom?: SubagentRoute;
+  /** 选中的是链里第几项（0 = 主类型）；0 时不给 */
+  chainIndex?: number;
+  /** 链里排在选中项前面、因不可用被跳过的类型与原因 */
+  chainSkipped?: { group: DelegateAccountGroup; reason: string }[];
+}
+
+interface ChainPick {
+  index: number;
+  route: SubagentRoute;
+  backend: DelegateBackend;
+  accountId: string;
+  skipped: { group: DelegateAccountGroup; reason: string }[];
+}
+
+function accountOf(step: SubagentRoute, deps: RouteDeps): string | undefined {
+  return accountCandidates(step.group, { model: step.model, pinAccount: step.pinAccount, deps })[0];
 }
 
 /**
- * 某个代理类型实际走的路线：自己的路线（可用）> 默认路线（可用）> null（委派不可用）。
+ * 在链里取第一个可走的类型。quotaAware = 看额度（类型自己的路线）；
+ * 默认路线先按看额度挑，全都用完时退回不看额度、取第一个有账号的（默认路线额度用完也没别的可退，照样跑）。
+ * exclude = 已经没能开始的类型。
+ */
+function pickFromChain(route: SubagentRoute, deps: RouteDeps, quotaAware: boolean, exclude?: ReadonlySet<DelegateAccountGroup>): ChainPick | null {
+  const chain = routeChain(route);
+  const passes = quotaAware ? [stepOwnAvailability] : [stepOwnAvailability, stepAvailability];
+  let skipped: ChainPick['skipped'] = [];
+  for (const check of passes) {
+    skipped = [];
+    for (let i = 0; i < chain.length; i++) {
+      const step = chain[i]!;
+      if (exclude?.has(step.group)) {
+        skipped.push({ group: step.group, reason: '没能开始' });
+        continue;
+      }
+      const a = check(step, deps);
+      const backend = deps.backendFor(step.backend);
+      const accountId = a.ok && backend ? accountOf(step, deps) : undefined;
+      if (a.ok && backend && accountId) return { index: i, route: step, backend, accountId, skipped };
+      skipped.push({ group: step.group, reason: a.reason ?? '路线不可用' });
+    }
+  }
+  return null;
+}
+
+/**
+ * 某个代理类型实际走的路线：自己的路线（链里第一个可用类型）> 默认路线（链里第一个可用类型）> null（委派不可用）。
  */
 export function resolveRoute(cfg: SubagentConfig, agentName: string, deps: RouteDeps): ResolvedRoute | null {
   const ownRoute = cfg.delegate.agents?.[agentName];
   let fallbackReason: string | undefined;
   if (ownRoute) {
-    const a = ownRouteAvailability(ownRoute, deps);
-    const backend = deps.backendFor(ownRoute.backend);
-    const accountId = a.ok && backend ? accountCandidates(ownRoute.group, { model: ownRoute.model, pinAccount: ownRoute.pinAccount, deps })[0] : undefined;
-    if (a.ok && backend && accountId) return { backend, route: ownRoute, accountId, own: true };
-    fallbackReason = a.reason ?? '路线不可用';
+    const p = pickFromChain(ownRoute, deps, true);
+    if (p) {
+      return {
+        backend: p.backend,
+        route: p.route,
+        accountId: p.accountId,
+        own: true,
+        ...(p.index > 0 ? { chainIndex: p.index, chainSkipped: p.skipped } : {}),
+      };
+    }
+    fallbackReason = ownRouteAvailability(ownRoute, deps).reason ?? '路线不可用';
   }
   const def = cfg.delegate.default;
-  const a = routeAvailability(def, deps);
-  const backend = def ? deps.backendFor(def.backend) : null;
-  const accountId = def && a.ok && backend ? accountCandidates(def.group, { model: def.model, pinAccount: def.pinAccount, deps })[0] : undefined;
-  if (!def || !a.ok || !backend || !accountId) return null;
+  const p = def ? pickFromChain(def, deps, false) : null;
+  if (!def || !p) return null;
   return {
-    backend,
-    route: def,
-    accountId,
+    backend: p.backend,
+    route: p.route,
+    accountId: p.accountId,
     own: false,
-    ...(fallbackReason && ownRoute ? { fallbackReason, fallbackFrom: ownRoute } : {}),
+    ...(p.index > 0 ? { chainIndex: p.index, chainSkipped: p.skipped } : {}),
+    ...(fallbackReason && ownRoute ? { fallbackReason, fallbackFrom: ownRoute.fallbacks === undefined ? ownRoute : routeChain(ownRoute)[0]! } : {}),
   };
 }
 
 export interface FallbackRoute extends ResolvedRoute {
-  /** true = 同一后端同一账号，改用账号自己的默认模型（不传模型）；false = 改走默认路线 */
+  /** true = 同一后端同一账号，改用账号自己的默认模型（不传模型）；false = 改走默认路线 / 链里下一个类型 */
   accountDefault: boolean;
+  /** chain = 同一条路线链里的下一个类型；default = 自己的链用完改走默认路线；accountDefault = 同账号默认模型 */
+  kind: 'chain' | 'default' | 'accountDefault';
+}
+
+export interface FallbackOptions {
+  /** 这次一开始就因额度 / 未登录跳过了自己的路线、跑的是默认路线 */
+  onDefault?: boolean;
+  /** 已经没能开始的类型（own = 在类型自己的路线里，否则在默认路线里）；不传 = 把当前 resolveRoute 选中的当作刚失败的 */
+  failed?: { group: DelegateAccountGroup; own: boolean }[];
+  /** 已经从自己的路线改走过默认路线：不再有「自己的路线 → 默认路线」与「账号默认模型」，只剩默认路线链里的下一个类型 */
+  afterDefault?: boolean;
 }
 
 /**
- * 委派还没开始（没有模型输出 / 工具调用）就失败时换什么重跑：
- * - 走的是类型自己的路线 → 默认路线（不可用则 null）；
- * - 本来就走默认路线 → 同后端同账号、模型改为账号默认（route.model = null）。
+ * 委派还没开始（没有模型输出 / 工具调用）就失败时换什么重跑，按顺序：
+ * 1. 类型自己的路线链里，还没失败且可用的下一个类型（kind = chain）；
+ * 2. 默认路线链里第一个还没失败且可用的类型（走的是自己的路线时 kind = default，已经在默认路线上时 kind = chain）；
+ * 3. 默认路线上的类型都用过了 → 同后端同账号、模型改为账号默认（route.model = null，kind = accountDefault）。
  * 和刚失败的是不是同一个由调用方按实际用的后端 / 账号 / 模型比较。
  * 自己的路线刚因额度用完失败时额度记忆已经记下、resolveRoute 会判它不可用，这时仍按「跑的是自己的路线」算；
  * opts.onDefault = 这次一开始就因额度跳过了自己的路线、跑的是默认路线（由委派任务告知）。
  */
-export function fallbackRoute(cfg: SubagentConfig, agentName: string, deps: RouteDeps, opts: { onDefault?: boolean } = {}): FallbackRoute | null {
-  const r = resolveRoute(cfg, agentName, deps);
-  if (!r) return null;
+export function fallbackRoute(cfg: SubagentConfig, agentName: string, deps: RouteDeps, opts: FallbackOptions = {}): FallbackRoute | null {
   const ownRoute = cfg.delegate.agents?.[agentName];
-  const ranOwn = r.own || (!opts.onDefault && !!ownRoute && !!r.fallbackFrom && routeAvailability(ownRoute, deps).ok);
-  if (ranOwn) {
-    const def = cfg.delegate.default;
-    const backend = def ? deps.backendFor(def.backend) : null;
-    const accountId = def && backend && routeAvailability(def, deps).ok ? accountCandidates(def.group, { model: def.model, pinAccount: def.pinAccount, deps })[0] : undefined;
-    if (!def || !backend || !accountId) return null;
-    return { backend, route: def, accountId, own: false, accountDefault: false };
+  const def = cfg.delegate.default;
+  let failed = opts.failed;
+  let lastDefault: SubagentRoute | null = null;
+  if (!failed) {
+    const r = resolveRoute(cfg, agentName, deps);
+    if (!r) return null;
+    const ranOwn = r.own || (!opts.onDefault && !!ownRoute && !!r.fallbackFrom && routeAvailability(ownRoute, deps).ok);
+    failed = [{ group: r.route.group, own: ranOwn }];
+    if (!ranOwn) lastDefault = r.route;
   }
-  return { ...r, route: { ...r.route, model: null }, accountDefault: true };
+  const failedOwn = new Set(failed.filter((f) => f.own).map((f) => f.group));
+  const failedDef = new Set(failed.filter((f) => !f.own).map((f) => f.group));
+  const ranDefault = !!opts.onDefault || !!opts.afterDefault || failed.some((f) => !f.own);
+
+  if (ownRoute && !ranDefault && !opts.afterDefault) {
+    const p = pickFromChain(ownRoute, deps, true, failedOwn);
+    if (p) return { backend: p.backend, route: p.route, accountId: p.accountId, own: true, accountDefault: false, kind: 'chain', chainIndex: p.index };
+  }
+  if (def) {
+    const p = pickFromChain(def, deps, false, failedDef);
+    if (p) {
+      return {
+        backend: p.backend,
+        route: p.route,
+        accountId: p.accountId,
+        own: false,
+        accountDefault: false,
+        kind: ranDefault ? 'chain' : 'default',
+        ...(p.index > 0 ? { chainIndex: p.index } : {}),
+      };
+    }
+  }
+  // 默认路线链也用完：只有「本来就跑在默认路线上」才退到同账号的默认模型；自己的路线走完后默认路线不可用 = 没有可退的
+  if (!ranDefault || opts.afterDefault || !def) return null;
+  if (!lastDefault) {
+    const chain = routeChain(def);
+    const lastFailed = [...failed].reverse().find((f) => !f.own);
+    lastDefault = (lastFailed && chain.find((c) => c.group === lastFailed.group)) || resolveRoute(cfg, agentName, deps)?.route || null;
+  }
+  const backend = lastDefault ? deps.backendFor(lastDefault.backend) : null;
+  const accountId = lastDefault && backend && stepAvailability(lastDefault, deps).ok ? accountOf(lastDefault, deps) : undefined;
+  if (!lastDefault || !backend || !accountId) return null;
+  return { backend, route: { ...lastDefault, model: null }, accountId, own: false, accountDefault: true, kind: 'accountDefault' };
+}
+
+/**
+ * 路线链里 afterGroup 之后下一个现在可用的类型（有可用账号且额度没被回避）；没有返回 null。
+ * 链选取：类型自己的路线链里有 afterGroup 就用它，否则用默认路线链。
+ * hasChain 表示所在的链是否配了备选（只有一个类型 = false）。
+ */
+export function nextChainGroup(
+  cfg: SubagentConfig,
+  agentName: string,
+  afterGroup: DelegateAccountGroup,
+  deps: RouteDeps,
+): { hasChain: boolean; next: { group: DelegateAccountGroup; label: string } | null } {
+  const own = cfg.delegate.agents?.[agentName];
+  const ownChain = own ? routeChain(own) : null;
+  const chain = ownChain?.some((c) => c.group === afterGroup) ? ownChain : cfg.delegate.default ? routeChain(cfg.delegate.default) : [];
+  const idx = chain.findIndex((c) => c.group === afterGroup);
+  if (idx < 0) return { hasChain: false, next: null };
+  for (const step of chain.slice(idx + 1)) {
+    if (stepOwnAvailability(step, deps).ok && deps.backendFor(step.backend) && accountOf(step, deps)) {
+      return { hasChain: true, next: { group: step.group, label: groupLabel(step.group) } };
+    }
+  }
+  return { hasChain: chain.length > 1, next: null };
 }
 
 /** 各类型自己的路线不可用、改用默认路线的原因（给界面显示） */
@@ -290,10 +457,17 @@ export function routeFallbacks(cfg: SubagentConfig, deps: RouteDeps): Record<str
  * mcp = false 表示该后端的子代理用不了 MCP（目前只有 agy），其它后端不给。
  */
 export function routeStatus(cfg: SubagentConfig, deps: RouteDeps): NonNullable<SubagentState['routeStatus']> {
-  const one = (route: SubagentRoute | null) => ({
-    ...ownRouteAvailability(route, deps),
-    ...(route?.backend === 'agy' ? { mcp: false } : {}),
-  });
+  const one = (route: SubagentRoute | null) => {
+    const a = ownRouteAvailability(route, deps);
+    // 路线带备选：按生效的那一项判断 mcp，并告诉界面生效的是第几项
+    const active = route && route.fallbacks?.length ? pickFromChain(route, deps, true) : null;
+    const eff = active?.route ?? route;
+    return {
+      ...a,
+      ...(eff?.backend === 'agy' ? { mcp: false } : {}),
+      ...(active && active.index > 0 ? { chainIndex: active.index } : {}),
+    };
+  };
   const out: NonNullable<SubagentState['routeStatus']> = { default: one(cfg.delegate.default) };
   for (const [name, route] of Object.entries(cfg.delegate.agents ?? {})) out[`agent:${name}`] = one(route);
   return out;
@@ -303,7 +477,8 @@ export function routeStatus(cfg: SubagentConfig, deps: RouteDeps): NonNullable<S
 export function routeBackendIds(cfg: SubagentConfig): string[] {
   const ids: string[] = [];
   const add = (r: SubagentRoute | null | undefined) => {
-    if (r && !ids.includes(r.backend)) ids.push(r.backend);
+    if (!r) return;
+    for (const step of routeChain(r)) if (!ids.includes(step.backend)) ids.push(step.backend);
   };
   add(cfg.delegate.default);
   for (const r of Object.values(cfg.delegate.agents ?? {})) add(r);

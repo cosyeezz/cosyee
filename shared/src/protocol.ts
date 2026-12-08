@@ -412,6 +412,18 @@ export interface SubagentRoute {
   pinAccount?: string;
   model: string | null;
   effort: DelegateEffort | null;
+  /**
+   * 备选账号类型（有序）：主类型不可用（没有可用账号 / 额度回避）或新任务没能开始时，按顺序换下一个类型。
+   * 同一条路线里账号类型只能出现一次（主类型也算）；只出现在配置里的路线，服务端展开出的单步路线不带它。
+   */
+  fallbacks?: SubagentRouteStep[];
+}
+
+/** 路线的一个备选账号类型：backend 由 group 推出，各自选模型与思考强度 */
+export interface SubagentRouteStep {
+  group: DelegateAccountGroup;
+  model: string | null;
+  effort: DelegateEffort | null;
 }
 
 /**
@@ -517,9 +529,10 @@ export interface SubagentState {
   routeFallbacks: Record<string, string>;
   /**
    * 配置里每条路线现在能不能用（账号登录状态与额度窗口）：默认路线的 key 是 'default'，类型自己的路线是 `agent:<类型名>`。
-   * 默认路线这里也算额度，所以可能 effective 仍是委派但 default.ok = false。mcp = false：该路线的子代理用不了 MCP。老服务端不给
+   * 默认路线这里也算额度，所以可能 effective 仍是委派但 default.ok = false。mcp = false：该路线的子代理用不了 MCP。
+   * chainIndex：路线配了备选且当前生效的不是主类型时，生效的是第几项（0 = 主类型，1 = 备选 1…）。老服务端不给
    */
-  routeStatus?: Record<string, SubagentAvailability & { mcp?: boolean }>;
+  routeStatus?: Record<string, SubagentAvailability & { mcp?: boolean; chainIndex?: number }>;
   /** 可配置的代理类型（按当前工作区解析项目级智能体；GET /api/subagents?cwd=...）；老服务端不给 */
   agents?: SubagentTypeInfo[];
   /** 按模式（native / delegate）分开记录的已关闭代理类型名（与 usage.disabledAgents 同源）；老服务端不给或返回数组 */
@@ -795,9 +808,9 @@ export interface PiCliStatus {
   job: { kind: 'install' | 'update'; state: 'running' | 'failed'; error: string | null } | null;
 }
 
-/** 本机组件：Claude CLI、kiro.rs 引擎、Kiro CLI、Antigravity CLI、Codex CLI、CodeBuddy Code、DeepSeek Harness、Pi Agent、GitHub CLI（gh）、办公管理包（offices）、工具包（toolkit）、内置浏览器（agent-browser）、cosyee 服务端 */
-export type ComponentId = 'claude' | 'kiro' | 'kirocli' | 'agy' | 'codex' | 'codebuddy' | 'dsh' | 'pi' | 'gh' | 'ffmpeg' | 'ytdlp' | 'offices' | 'toolkit' | 'browser' | 'server';
-export const COMPONENT_IDS: readonly ComponentId[] = ['claude', 'kiro', 'kirocli', 'agy', 'codex', 'codebuddy', 'dsh', 'pi', 'gh', 'ffmpeg', 'ytdlp', 'offices', 'toolkit', 'browser', 'server'];
+/** 本机组件：Claude CLI、kiro.rs 引擎、Kiro CLI、Antigravity CLI、Codex CLI、CodeBuddy Code、DeepSeek Harness、Pi Agent、GitHub CLI（gh）、办公管理包（offices）、工具包（toolkit）、内置浏览器（agent-browser）、安卓模拟器（android）、cosyee 服务端 */
+export type ComponentId = 'claude' | 'kiro' | 'kirocli' | 'agy' | 'codex' | 'codebuddy' | 'dsh' | 'pi' | 'gh' | 'ffmpeg' | 'ytdlp' | 'offices' | 'toolkit' | 'browser' | 'android' | 'server';
+export const COMPONENT_IDS: readonly ComponentId[] = ['claude', 'kiro', 'kirocli', 'agy', 'codex', 'codebuddy', 'dsh', 'pi', 'gh', 'ffmpeg', 'ytdlp', 'offices', 'toolkit', 'browser', 'android', 'server'];
 
 /** 本机组件分组（server 独立展示，不归入分组） */
 export type ComponentGroup = 'agent-cli' | 'runtime' | 'cli-tool' | 'pack';
@@ -812,6 +825,7 @@ export const COMPONENT_GROUP: Record<Exclude<ComponentId, 'server'>, ComponentGr
   pi: 'agent-cli',
   kiro: 'runtime',
   browser: 'runtime',
+  android: 'runtime',
   gh: 'cli-tool',
   ffmpeg: 'cli-tool',
   ytdlp: 'cli-tool',
@@ -2601,10 +2615,10 @@ export interface DelegateRunRoute {
   fallback?: DelegateRunFallback;
 }
 
-/** 委派回退：原来的路线、没能开始的原因；to = default 改走默认路线，accountDefault 同账号改用账号默认模型 */
+/** 委派回退：原来的路线、没能开始的原因；to = default 改走默认路线，accountDefault 同账号改用账号默认模型，chain 换路线链里的下一个账号类型 */
 export interface DelegateRunFallback {
   reason: string;
-  to: 'default' | 'accountDefault';
+  to: 'default' | 'accountDefault' | 'chain';
   /** true = 原路线一开始就判为不可用（未登录 / 额度用完等）、没去跑，直接走了默认；否则是跑了没能开始、换默认重跑 */
   skipped?: boolean;
   from: { backend: DelegateBackendId; accountId: string; model?: string };
@@ -2614,7 +2628,7 @@ function delegateFallbackOf(v: unknown): DelegateRunFallback | null {
   if (!v || typeof v !== 'object') return null;
   const o = v as Record<string, unknown>;
   const from = o.from && typeof o.from === 'object' ? (o.from as Record<string, unknown>) : null;
-  if (typeof o.reason !== 'string' || (o.to !== 'default' && o.to !== 'accountDefault') || !from) return null;
+  if (typeof o.reason !== 'string' || (o.to !== 'default' && o.to !== 'accountDefault' && o.to !== 'chain') || !from) return null;
   if (!isDelegateBackendId(from.backend) || typeof from.account_id !== 'string' || !from.account_id) return null;
   return {
     reason: o.reason,

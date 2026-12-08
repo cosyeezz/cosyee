@@ -3,7 +3,7 @@ import type {
   AccountTestResult, ResetProbeStatus, AgyAccountList, AgyResetProbeStatus, AgyTestResult, HandoffChoice, HandoffPrefs, BrowserHistoryItem, BrowserMarks, CodeBuddyAccountList, CodeBuddyLoginMethod, DshAccountList, DshLoginMethod, DelegateAccountGroup, AccountFamily, DelegateBackendId, BrowserHover, BrowserPickResult, BrowserProfileStatus, BrowserStatus, CodexAccountList, CodexLoginMethod, PiAccountList, PiLoginMethod, DelegateModelList, Account, AccountDedupeResult, AccountList, AccountLogin, ApiAuthType, ApiModelListing, ApiModelMap, Bootstrap, CliModelList, BrowseDir, ComponentId, ComponentList, ComponentStatus, ClientMsg, ContextUsage, DeletedSession, ExecResult, ExecStreamMsg, FilePreview, KiroBalance, KiroLoginMethod, KiroStatus, ModelMapOptions, LedgerBackend, LedgerSummary, LedgerSummaryRange, LedgerWindowDetail, LedgerWindowKind, LedgerWindowList, PickedItem, PreviewInfo, PriceTable, ReplyMap, ServerMsg, SessionConfig, SessionDetail, SessionSummary, SessionUsage, SessionActivity as SessionActivitySummary, SkillContent, SkillDetail, SkillMode, SkillSaveResult, SpeechKind, SpeechSettingsPatch, SpeechSettingsView, SpeechStatus, SpeechTestOptions, SpeechTestResult, SpeechUsageKind, SpeechUsageView, SubagentConfig, SubagentMode, SubagentState, ToolProfileApply, ToolProfilePatch, TtsPrepared, SubagentCost, ToolStats, RecentCalls, UsageInfo, VideoSettings, VideoStatus, Workspace,
   EvolveApplyInput, EvolveChange, EvolveGrowthOverview, EvolveIssue, EvolveIssueList, EvolveListResult, EvolveMemoryView, EvolveMetrics, EvolveProposal, EvolveReportInput, EvolveSkillRow, IssueLayer, IssueStatus, MonitorStats, ProposalDecision, NetworkFixPrompt, NetworkStatus, SessionUsageByAccount,
   SkillOptSessionRef, SkillOptView, SkillStageActionInput, SkillStageStartInput, SkillUpstreamInfo,
-  TailnetAuthKey, TailnetAuthKeyInput, TailnetCredInfo, TailnetCredInput, TailnetDeviceList, TailnetOpResult, TailnetOverview, TailnetPruneResult, TransferRecord, TransferState, TransferTarget, RemoteAction, RemoteCheck, RemoteCredentialInput, RemoteResult,
+  TailnetAuthKey, TailnetAuthKeyInput, TailnetCredInfo, TailnetCredInput, TailnetDeviceList, TailnetOpResult, TailnetOverview, TailnetPruneResult, TransferRecord, TransferState, TransferTarget, AndroidMirror, AndroidRemoteList, AndroidState, RemoteAction, RemoteCheck, RemoteCredentialInput, RemoteResult,
   CollabInfo, CollabPeersResponse, CollabSettings,
   SystemPromptView,
   DesignApplyResult, DesignBoardData, DesignBoardFile, DesignBoardList, DesignBoardPutResult, DesignCheckResult, DesignCodegenResult, DesignData, DesignOverview, DesignPutResult,
@@ -479,6 +479,11 @@ export const api = {
   /** 本机组件：列表 / 安装或更新（内置浏览器面板里装 agent-browser 用；POST 仅本机连接，非本机 403） */
   components: () => req<ComponentList>('GET', '/api/components'),
   updateComponent: (id: ComponentId) => reqDetailed<ComponentStatus>('POST', `/api/components/${id}/update`),
+  /** 安装 / 更新管理包的某个部件（后台进行，进度看 componentLog） */
+  installComponentPart: (id: ComponentId, part: string) =>
+    req<ComponentStatus>('POST', `/api/components/${id}/parts/${encodeURIComponent(part)}/install`),
+  componentLog: (id: ComponentId, from = 0) =>
+    req<{ lines: string[]; next: number }>('GET', `/api/components/${id}/log?${q({ from: String(from) })}`),
   pick: (mode?: 'mixed' | 'files' | 'folders') => req<{ items: PickedItem[]; supportsMixed: boolean }>('POST', '/api/pick', { mode }),
   /** 远程连接的网页版选择窗口：列出服务端目录（path 为空 = 当前工作空间）/ 登记选好的路径 */
   browse: (path?: string) => req<BrowseDir>('GET', `/api/browse${path ? `?${q({ path })}` : ''}`),
@@ -799,6 +804,50 @@ export const api = {
   transferSettings: (patch: { receiveDir?: string; autoReceive?: boolean }) => req<TransferState>('POST', '/api/transfer/settings', patch),
   transferOpen: (id?: string) => req<{ ok: true }>('POST', '/api/transfer/open', id ? { id } : {}),
   transferClear: () => req<{ ok: true }>('POST', '/api/transfer/clear'),
+  /** 工具箱「安卓模拟器」：接口清单见 shared/src/android.ts 顶部注释 */
+  androidState: () => req<AndroidState>('GET', '/api/android/state'),
+  androidCreate: (name: string, preset: string) => req<{ ok: true }>('POST', '/api/android/avd', { name, preset }),
+  androidStart: (name: string, opts: { cold?: boolean; wipe?: boolean } = {}) =>
+    req<{ ok: true }>('POST', `/api/android/avd/${encodeURIComponent(name)}/start`, opts),
+  androidStop: (name: string) => req<{ ok: true }>('POST', `/api/android/avd/${encodeURIComponent(name)}/stop`, {}),
+  androidClone: (name: string, target: string) =>
+    req<{ ok: true }>('POST', `/api/android/avd/${encodeURIComponent(name)}/clone`, { target }),
+  androidBackup: (name: string) => req<{ ok: true }>('POST', `/api/android/avd/${encodeURIComponent(name)}/backup`, {}),
+  androidRestore: (name: string, file: string) =>
+    req<{ ok: true }>('POST', `/api/android/avd/${encodeURIComponent(name)}/restore`, { file }),
+  androidSetPhone: (name: string, number: string | null) =>
+    req<{ ok: true }>('POST', `/api/android/avd/${encodeURIComponent(name)}/phone`, { number }),
+  androidSetCarrier: (name: string, mccmnc: string | null) =>
+    req<{ ok: true }>('POST', `/api/android/avd/${encodeURIComponent(name)}/carrier`, { mccmnc }),
+  androidSetProxy: (name: string, enabled: boolean, url: string) =>
+    req<{ ok: true }>('POST', `/api/android/avd/${encodeURIComponent(name)}/proxy`, { enabled, url }),
+  androidDelete: (name: string) => req<{ ok: true }>('DELETE', `/api/android/avd/${encodeURIComponent(name)}`),
+  androidSms: (serial: string, from: string, text: string) =>
+    req<{ ok: true }>('POST', `/api/android/device/${encodeURIComponent(serial)}/sms`, { from, text }),
+  androidOpen: (serial: string, kind: 'settings' | 'play') =>
+    req<{ ok: true }>('POST', `/api/android/device/${encodeURIComponent(serial)}/open`, { kind }),
+  androidScreenshotUrl: (serial: string) => `/api/android/device/${encodeURIComponent(serial)}/screenshot?t=${Date.now()}`,
+  /** 装 APK：文件内容直接作请求体（XHR 拿上传进度） */
+  androidInstallApk: (serial: string, file: Blob, name: string, onProgress?: (ratio: number) => void): Promise<{ ok: true }> =>
+    new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', `/api/android/device/${encodeURIComponent(serial)}/install?${q({ name })}`);
+      xhr.setRequestHeader('content-type', 'application/vnd.android.package-archive');
+      xhr.responseType = 'json';
+      if (onProgress) xhr.upload.onprogress = (e) => { if (e.lengthComputable && e.total > 0) onProgress(e.loaded / e.total); };
+      xhr.onload = () => {
+        const data = (xhr.response ?? {}) as { ok: true; error?: string };
+        if (xhr.status >= 200 && xhr.status < 300) resolve(data);
+        else reject(new ApiError(data.error ?? `HTTP ${xhr.status}`, xhr.status, data as unknown as Record<string, unknown>));
+      };
+      xhr.onerror = () => reject(new Error('网络错误'));
+      xhr.send(file);
+    }),
+  androidSetShare: (enabled: boolean) => req<{ ok: true }>('POST', '/api/android/share', { enabled }),
+  androidRemotes: () => req<AndroidRemoteList>('GET', '/api/android/remote'),
+  androidMirrors: () => req<AndroidMirror[]>('GET', '/api/android/remote/mirror'),
+  androidMirror: (machine: string, serial: string) => req<AndroidMirror>('POST', '/api/android/remote/mirror', { machine, serial }),
+  androidStopMirror: (id: string) => req<{ ok: true }>('DELETE', `/api/android/remote/mirror/${encodeURIComponent(id)}`),
   /** 设计规范（design/）：读取总览 / 写入设计 / 删除设计 / 应用切换 / 校验巡检 / 初始化 */
   designOverview: (session: string, cwd?: string) =>
     req<DesignOverview>('GET', `/api/design?${q({ session, ...(cwd ? { cwd } : {}) })}`),

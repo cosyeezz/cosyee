@@ -39,6 +39,13 @@ export interface ToolDraftOptions {
   onError?: (err: unknown) => void;
 }
 
+function sameFallbacks(a: SubagentRoute['fallbacks'], b: SubagentRoute['fallbacks']): boolean {
+  const x = a ?? [];
+  const y = b ?? [];
+  return x.length === y.length
+    && x.every((s, i) => s.group === y[i]!.group && (s.model ?? null) === (y[i]!.model ?? null) && (s.effort ?? null) === (y[i]!.effort ?? null));
+}
+
 function sameRoute(a: SubagentRoute | null | undefined, b: SubagentRoute | null | undefined): boolean {
   if (!a && !b) return true;
   if (!a || !b) return false;
@@ -47,6 +54,7 @@ function sameRoute(a: SubagentRoute | null | undefined, b: SubagentRoute | null 
     && a.backend === b.backend
     && (a.model ?? null) === (b.model ?? null)
     && (a.effort ?? null) === (b.effort ?? null)
+    && sameFallbacks(a.fallbacks, b.fallbacks)
   );
 }
 

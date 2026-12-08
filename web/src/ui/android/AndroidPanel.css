@@ -1,0 +1,266 @@
+/* 工具箱「安卓模拟器」：外壳与通用按钮沿用 TailnetPanel.css（.cz-tn-*），分区、记录行沿用 FilesPanel.css（.cz-ft-*），这里只放本面板专有的部分 */
+
+.cz-an-pop { width: 412px; }
+
+/* ───── 设备列表 ───── */
+.cz-an-avds,
+.cz-an-remotes {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.cz-an-avd {
+  border-radius: var(--r-md);
+  transition: background-color var(--dur-fast) var(--ease);
+}
+
+.cz-an-avd.is-open { background: color-mix(in srgb, var(--text) 4%, transparent); }
+
+.cz-an-avd__row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 4px 4px 0;
+}
+
+.cz-an-avd__main {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 4px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-3);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease);
+}
+
+.cz-an-avd__main:hover { background: var(--bg-hover); }
+.cz-an-avd__main:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+
+.cz-an-avd__text {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.cz-an-avd__name {
+  font-size: var(--fs-sm);
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cz-an-avd__sub {
+  font-size: 11px;
+  color: var(--text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cz-an-avd__err { padding: 0 8px 6px 22px; overflow-wrap: anywhere; }
+
+/* ───── 展开区 ───── */
+.cz-an-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 4px 8px 10px 22px;
+}
+
+.cz-an-group {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.cz-an-group > * { max-width: 100%; }
+.cz-an-group > .cz-an-form,
+.cz-an-group > .cz-an-line,
+.cz-an-group > .cz-tn-rename,
+.cz-an-group > .cz-an-confirm,
+.cz-an-group > .cz-an-pending,
+.cz-an-group > .cz-an-upload { align-self: stretch; }
+
+.cz-an-group__title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-3);
+}
+
+.cz-an-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.cz-an-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 26px;
+}
+
+.cz-an-line__label {
+  flex: none;
+  width: 68px;
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+}
+
+.cz-an-input {
+  flex: 1 1 0;
+  min-width: 0;
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-sm);
+  background: var(--bg-input);
+  color: var(--text);
+  font: inherit;
+  font-size: var(--fs-xs);
+  outline: none;
+  transition: border-color var(--dur-fast) var(--ease);
+}
+
+.cz-an-input:focus { border-color: var(--field-focus-border); }
+.cz-an-input::placeholder { color: var(--text-3); }
+.cz-an-input:disabled { opacity: .6; }
+
+.cz-an-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cz-an-form__btns {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.cz-an-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.cz-an-confirm,
+.cz-an-pending {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 8px;
+  border-radius: var(--r-sm);
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+  color: var(--text-2);
+}
+
+.cz-an-confirm > span,
+.cz-an-pending > span { flex: 1 1 160px; min-width: 0; }
+
+.cz-an-confirm { background: color-mix(in srgb, var(--danger) 9%, transparent); }
+.cz-an-pending { background: color-mix(in srgb, var(--accent) 9%, transparent); }
+
+.cz-an-danger-link { color: var(--danger); font-size: var(--fs-xs); }
+.cz-an-danger-link:disabled { opacity: .5; cursor: default; text-decoration: none; }
+
+.cz-an-upload {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+/* ───── 截图 ───── */
+.cz-an-shot {
+  margin: 4px 0 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.cz-an-shot img {
+  display: block;
+  max-width: 100%;
+  max-height: 46vh;
+  margin: 0 auto;
+  border-radius: var(--r-md);
+  border: 1px solid var(--border);
+  object-fit: contain;
+  background: #000;
+}
+
+.cz-an-shot figcaption {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+}
+
+/* ───── 安装日志 ───── */
+.cz-an-log {
+  margin: 0;
+  max-height: 128px;
+  overflow: auto;
+  padding: 8px;
+  border-radius: var(--r-sm);
+  background: color-mix(in srgb, var(--text) 6%, transparent);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--text-2);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* ───── 远程 ───── */
+.cz-an-remote {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 2px;
+}
+
+.cz-an-remote + .cz-an-remote { border-top: 1px solid color-mix(in srgb, var(--border) 50%, transparent); }
+
+.cz-an-remote__head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.cz-an-remote__dev {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-left: 16px;
+}
+
+.cz-an-share__label {
+  min-width: 0;
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+}
+
+@media (max-width: 600px) {
+  .cz-an-pop { width: auto; }
+  .cz-an-detail { padding-left: 8px; }
+}
+.cz-an-form .cz-tn-field { margin-top: 0; }

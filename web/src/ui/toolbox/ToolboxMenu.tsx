@@ -39,6 +39,7 @@ const TOOLS: ToolDef[] = [
   { id: 'files', name: '文件传输', icon: 'transfer' },
   { id: 'design', name: '设计系统', icon: 'palette' },
   { id: 'collab', name: '跨机协同', icon: 'collab-pc' },
+  { id: 'android', name: '安卓模拟器', icon: 'android' },
 ];
 
 export function ToolboxMenu({

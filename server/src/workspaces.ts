@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { isLockedTool, DEFAULT_SPEECH_END_SILENCE_MS, DEFAULT_SPEECH_MONTHLY_CAP_YUAN, DEFAULT_SPEECH_SETTINGS, DEFAULT_SPEECH_VOICE, DEFAULT_SPEECH_VOICE3, DEFAULT_SUBAGENTS, DEFAULT_TRANSLATE_CONFIG, DEFAULT_VIDEO_SETTINGS, copyTranslateConfig, isTranslateLang, ACCOUNT_FAMILIES, isAccountFamily, DELEGATE_ACCOUNT_GROUPS, DELEGATE_BACKEND_IDS, DELEGATE_EFFORTS, MODEL_ALIASES, SKILL_MODES, SKILL_STAGES, SUBAGENT_MODES, backendForGroup, isDelegateAccountGroup, isDelegateBackendId, sanitizeDelegateTuning, type AccountFamily, type CollabSettings, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateProbeRecord, type DelegateProbeStale, type DelegateTuning, type Effort, type HandoffChoice, type HandoffPref, type ModelAlias, type PeerOrigin, type PlanStatus, type ReplyMap, type SessionConfig, type SkillMode, type SkillStageKey, type SpeechBillingPolicy, type SpeechPronunciationRule, type SpeechProvider, type SpeechSettings, type StopInfo, type StopKind, type StopState, type SubagentConfig, type SubagentMode, type SubagentRoute, type SubagentTypeOverrides, type ToolProfile, type TranslateConfig, type VideoSettings, type Workspace } from '@cosyee/shared';
+import { isLockedTool, DEFAULT_SPEECH_END_SILENCE_MS, DEFAULT_SPEECH_MONTHLY_CAP_YUAN, DEFAULT_SPEECH_SETTINGS, DEFAULT_SPEECH_VOICE, DEFAULT_SPEECH_VOICE3, DEFAULT_SUBAGENTS, DEFAULT_TRANSLATE_CONFIG, DEFAULT_VIDEO_SETTINGS, copyTranslateConfig, isTranslateLang, ACCOUNT_FAMILIES, isAccountFamily, DELEGATE_ACCOUNT_GROUPS, DELEGATE_BACKEND_IDS, DELEGATE_EFFORTS, MODEL_ALIASES, SKILL_MODES, SKILL_STAGES, SUBAGENT_MODES, backendForGroup, isDelegateAccountGroup, isDelegateBackendId, sanitizeDelegateTuning, type AccountFamily, type CollabSettings, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateProbeRecord, type DelegateProbeStale, type DelegateTuning, type Effort, type HandoffChoice, type HandoffPref, type ModelAlias, type PeerOrigin, type PlanStatus, type ReplyMap, type SessionConfig, type SkillMode, type SkillStageKey, type SpeechBillingPolicy, type SpeechPronunciationRule, type SpeechProvider, type SpeechSettings, type StopInfo, type StopKind, type StopState, type SubagentConfig, type SubagentMode, type SubagentRoute, type SubagentRouteStep, type SubagentTypeOverrides, type ToolProfile, type TranslateConfig, type VideoSettings, type Workspace } from '@cosyee/shared';
 import { sanitizeIdleCompact, type IdleCompactSettings } from '@cosyee/shared';
 import { readApiConfig } from './accounts/api-config.js';
 import { cosyeeHome, defaultCollabWorkspace, isSafeId, normalizeDir, pathKey } from './paths.js';
@@ -431,6 +431,8 @@ export interface RouteSanitizeOptions {
   claudeGroup?: (accountId: string) => 'claude' | 'api' | 'kiro';
   /** 迁移旧路线时回调其原来的 accountId，供写入该类型的默认账号 */
   onLegacyAccount?: (group: DelegateAccountGroup, accountId: string) => void;
+  /** 内部用：不解析 fallbacks（备选项自己不能再带备选） */
+  noFallbacks?: boolean;
 }
 
 /** 校验各账号类型的默认委派账号映射 */
@@ -498,13 +500,34 @@ export function sanitizeRoute(v: unknown, opts?: RouteSanitizeOptions): Subagent
   // Kiro CLI 没有思考强度参数
   const allowedEfforts: readonly string[] = backend === 'claude' ? EFFORT_IDS : backend === 'kirocli' ? [] : DELEGATE_EFFORTS;
   const pinAccount = typeof v.pinAccount === 'string' && ROUTE_ACCOUNT_RE.test(v.pinAccount) ? v.pinAccount : undefined;
+  const fallbacks = opts?.noFallbacks ? [] : sanitizeRouteSteps(v.fallbacks, group);
   return {
     backend,
     group,
     ...(pinAccount ? { pinAccount } : {}),
     model: typeof v.model === 'string' && DELEGATE_MODEL_RE.test(v.model) ? v.model : null,
     effort: typeof v.effort === 'string' && allowedEfforts.includes(v.effort) ? (v.effort as DelegateEffort) : null,
+    ...(fallbacks.length ? { fallbacks } : {}),
   };
+}
+
+/**
+ * 备选账号类型链：非数组 = 空；丢弃非法项（group 不合法、model / effort 不合法的落回 null），
+ * 同一条路线里 group 只出现一次（主类型与前面的项都算，按 group 去重而不是 backend），数量不超过 group 总数。
+ */
+export function sanitizeRouteSteps(v: unknown, mainGroup: DelegateAccountGroup): SubagentRouteStep[] {
+  if (!Array.isArray(v)) return [];
+  const seen = new Set<DelegateAccountGroup>([mainGroup]);
+  const out: SubagentRouteStep[] = [];
+  for (const item of v) {
+    if (out.length >= DELEGATE_ACCOUNT_GROUPS.length - 1) break;
+    if (!isPlainObj(item) || !isDelegateAccountGroup(item.group) || seen.has(item.group)) continue;
+    const r = sanitizeRoute({ group: item.group, model: item.model, effort: item.effort }, { noFallbacks: true });
+    if (!r) continue;
+    seen.add(r.group);
+    out.push({ group: r.group, model: r.model, effort: r.effort });
+  }
+  return out;
 }
 
 /**

@@ -36,8 +36,15 @@ const hasAccount = (state: SubagentState, route: SubagentRoute | null | undefine
 /** 两条路线指向同一个账号类型 / 后端 / 模型（可用性与思考强度无关）；两边都没选也算相同 */
 const sameTarget = (a: SubagentRoute | null | undefined, b: SubagentRoute | null | undefined): boolean =>
   a && b
-    ? a.group === b.group && a.backend === b.backend && (a.model ?? null) === (b.model ?? null)
+    ? a.group === b.group && a.backend === b.backend && (a.model ?? null) === (b.model ?? null) && sameChain(a.fallbacks, b.fallbacks)
     : !a && !b;
+
+/** 备选链相同（类型与模型顺序一致；强度与可用性无关）；没配和空数组算相同 */
+function sameChain(a: SubagentRoute['fallbacks'], b: SubagentRoute['fallbacks']): boolean {
+  const x = a ?? [];
+  const y = b ?? [];
+  return x.length === y.length && x.every((s, i) => s.group === y[i]!.group && (s.model ?? null) === (y[i]!.model ?? null));
+}
 
 /** routeStatus 的 key（'default' / `agent:<类型名>`）在配置里对应的路线 */
 const routeOf = (c: SubagentConfig, key: string): SubagentRoute | null | undefined =>

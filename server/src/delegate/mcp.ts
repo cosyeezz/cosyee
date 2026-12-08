@@ -230,7 +230,7 @@ export function delegateRouteEvent(
     model?: string | null;
     effort?: string | null;
     /** 配置的路线没能开始、换了默认重跑（skipped = 一开始就判为不可用、没去跑）：原因与原来的后端 / 账号 / 模型 */
-    fallback?: { reason: string; from: { backend: string; accountId: string; model: string | null }; to: 'default' | 'accountDefault'; skipped?: boolean };
+    fallback?: { reason: string; from: { backend: string; accountId: string; model: string | null }; to: 'default' | 'accountDefault' | 'chain'; skipped?: boolean };
   },
 ): Json {
   return {

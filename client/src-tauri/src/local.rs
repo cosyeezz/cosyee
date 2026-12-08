@@ -1318,7 +1318,7 @@ fn component_group(group: &str) -> Result<&'static str, LocalApiError> {
 fn component_group_of(id: &str) -> Option<&'static str> {
     match id {
         "claude" | "codex" | "kirocli" | "agy" | "codebuddy" | "dsh" | "pi" => Some("agent-cli"),
-        "kiro" | "browser" => Some("runtime"),
+        "kiro" | "browser" | "android" => Some("runtime"),
         "gh" | "ffmpeg" | "ytdlp" => Some("cli-tool"),
         "offices" | "toolkit" => Some("pack"),
         _ => None,

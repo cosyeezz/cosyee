@@ -1,0 +1,750 @@
+// 工具箱「安卓模拟器」的服务端：本机 AVD 管理 + 跨机共享 / 投屏。
+// 设置存 <cosyeeHome>/android.json；影子系统镜像目录在 <cosyeeHome>/android/sysimg/<avd>；启动日志在 <cosyeeHome>/android/logs。
+
+import { spawn, type ChildProcess } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import type {
+  AndroidAvd,
+  AndroidMirror,
+  AndroidRemote,
+  AndroidRemoteList,
+  AndroidSdkInfo,
+  AndroidShareInfo,
+  AndroidState,
+  CollabPeer,
+} from '@cosyee/shared';
+import { runProcess } from '../video/proc.js';
+import { AndroidInstaller } from './install.js';
+import { HttpError } from '../workspaces.js';
+import {
+  PRESETS,
+  apiOf,
+  assertAvdName,
+  backupAvd,
+  cloneAvd,
+  createAvd,
+  getAvd,
+  listAvds,
+  listBackups,
+  removeAvd,
+  restoreAvd,
+  type AvdRecord,
+} from './avd.js';
+import {
+  accelProblem,
+  adbVersion,
+  assertSerial,
+  installApk,
+  openPage,
+  runningAvds,
+  screenshot,
+  sendSms,
+  startEmulator,
+  stopDevice,
+  type AdbCtx,
+} from './device.js';
+import type { Runner } from './download.js';
+import {
+  adbPath,
+  avdHome,
+  defaultSdkEnv,
+  emulatorPath,
+  exeName,
+  findOnPath,
+  installedSystemImages,
+  packageDir,
+  readPackageRevision,
+  sdkRoot,
+  type SdkEnv,
+} from './sdk.js';
+import { freeForwardPort, openLocalForward, type LocalForward } from './share.js';
+import { CARRIERS, buildShadowSysdir, normalizePhone } from './sim.js';
+
+interface AvdSettings {
+  proxy?: { enabled: boolean; url: string };
+  phone?: string | null;
+  carrier?: string | null;
+}
+
+interface SettingsFile {
+  avds: Record<string, AvdSettings>;
+  share: boolean;
+  /** Cosyee 启动的实例：AVD 名 → 启动时的设置指纹（服务端重启后还能判断「是否需要重启」） */
+  launched: Record<string, string>;
+}
+
+export interface PeerSource {
+  list(): CollabPeer[];
+  refresh(force?: boolean): Promise<CollabPeer[]>;
+  selfName(): string;
+  selfPeer(): CollabPeer;
+}
+
+export interface AndroidServiceOpts {
+  /** cosyeeHome() */
+  home: string;
+  /** 'tailscale' / '127.0.0.1' / … */
+  bindHost: string;
+  sdkEnv?: SdkEnv;
+  runner?: Runner;
+  spawn?: typeof spawn;
+  fetch?: typeof fetch;
+  peers?: PeerSource;
+  /** 备份目录，默认 ~/AvdBackups（沿用 avd-tool） */
+  backupDir?: string;
+}
+
+const DEFAULT_PROXY = 'http://127.0.0.1:7890';
+const BOOT_WAIT_MS = 4 * 60_000;
+const SHARE_PORT_HOLD_MS = 60_000;
+
+export function defaultProxyUrl(env: NodeJS.ProcessEnv): string {
+  const raw = env.HTTPS_PROXY || env.https_proxy || env.HTTP_PROXY || env.http_proxy || '';
+  try {
+    const u = new URL(raw);
+    if (u.protocol === 'http:' && u.port) return `http://${u.hostname}:${u.port}`;
+  } catch { /* 用默认 */ }
+  return DEFAULT_PROXY;
+}
+
+/** 代理地址：http://[user:pass@]host:port 或 host:port；返回规范化后的写法，不合法抛错 */
+export function normalizeProxy(raw: string): string {
+  const s = raw.trim();
+  const withScheme = /^[a-z]+:\/\//i.test(s) ? s : `http://${s}`;
+  let u: URL;
+  try {
+    u = new URL(withScheme);
+  } catch {
+    throw new Error('代理地址不合法，格式如 http://127.0.0.1:7890');
+  }
+  if (u.protocol !== 'http:' || !u.hostname || !u.port || (u.pathname && u.pathname !== '/') || u.search || u.hash) {
+    throw new Error('代理地址只支持 http://主机:端口');
+  }
+  const auth = u.username ? `${u.username}${u.password ? `:${u.password}` : ''}@` : '';
+  return `http://${auth}${u.hostname}:${u.port}`;
+}
+
+const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+interface MirrorEntry {
+  info: AndroidMirror;
+  child: ChildProcess;
+  forwards: LocalForward[];
+}
+
+export class AndroidService {
+  private readonly o: AndroidServiceOpts;
+  private readonly env: SdkEnv;
+  private readonly runner: Runner;
+  private readonly spawnFn: typeof spawn;
+  private readonly fetchFn: typeof fetch;
+  private readonly settingsFile: string;
+  private readonly busy = new Map<string, string>();
+  private readonly errors = new Map<string, string>();
+  private readonly mirrorsById = new Map<string, MirrorEntry>();
+  /** 分给对端的转发端口，一分钟内不重复分配（scrcpy 还没来得及占上） */
+  private readonly heldPorts = new Map<number, number>();
+  private accelCache: { emulator: string; text: string | null } | null = null;
+  /** 组件「安卓模拟器」的安装 / 更新（SDK 套件、scrcpy、Android Studio） */
+  readonly installer: AndroidInstaller;
+
+  constructor(o: AndroidServiceOpts) {
+    this.o = o;
+    this.env = o.sdkEnv ?? defaultSdkEnv();
+    this.runner = o.runner ?? runProcess;
+    this.spawnFn = o.spawn ?? spawn;
+    this.fetchFn = o.fetch ?? fetch;
+    this.settingsFile = path.join(o.home, 'android.json');
+    this.installer = new AndroidInstaller({
+      home: o.home,
+      env: this.env,
+      root: () => this.root(),
+      busy: () => this.busyCount(),
+      runner: this.runner,
+      fetch: this.fetchFn,
+    });
+  }
+
+  /** 正在运行的模拟器 + 本机发起的投屏数（组件面板的「使用中」、安装前检查） */
+  async busyCount(): Promise<number> {
+    return (await this.running()).size + this.mirrorsById.size;
+  }
+
+  // ---------- 路径 ----------
+
+  root(): string {
+    return sdkRoot(this.env);
+  }
+
+  avdHome(): string {
+    return avdHome(this.env);
+  }
+
+  backupDir(): string {
+    return this.o.backupDir ?? path.join(this.env.home, 'AvdBackups');
+  }
+
+  private dataDir(...rest: string[]): string {
+    return path.join(this.o.home, 'android', ...rest);
+  }
+
+  private file(p: string): string | null {
+    try {
+      return fs.statSync(p).isFile() ? p : null;
+    } catch {
+      return null;
+    }
+  }
+
+  adb(): string | null {
+    return this.file(adbPath(this.root(), this.env.platform));
+  }
+
+  emulator(): string | null {
+    return this.file(emulatorPath(this.root(), this.env.platform));
+  }
+
+  /** Cosyee 自己装的 scrcpy（~/.cosyee/scrcpy）优先，其次 PATH */
+  scrcpy(): string | null {
+    return this.file(path.join(this.o.home, 'scrcpy', exeName('scrcpy', this.env.platform))) ?? findOnPath('scrcpy', this.env);
+  }
+
+  private adbCtx(): AdbCtx {
+    const adb = this.adb();
+    if (!adb) throw new Error('还没装 platform-tools（adb），先安装安卓模拟器组件');
+    return { adb, runner: this.runner };
+  }
+
+  // ---------- 设置 ----------
+
+  private readSettings(): SettingsFile {
+    try {
+      const raw = JSON.parse(fs.readFileSync(this.settingsFile, 'utf8')) as Partial<SettingsFile>;
+      return {
+        avds: raw.avds && typeof raw.avds === 'object' ? raw.avds : {},
+        share: raw.share === true,
+        launched: raw.launched && typeof raw.launched === 'object' ? raw.launched : {},
+      };
+    } catch {
+      return { avds: {}, share: false, launched: {} };
+    }
+  }
+
+  private writeSettings(s: SettingsFile): void {
+    fs.mkdirSync(path.dirname(this.settingsFile), { recursive: true });
+    const tmp = `${this.settingsFile}.tmp`;
+    fs.writeFileSync(tmp, `${JSON.stringify(s, null, 2)}\n`);
+    fs.renameSync(tmp, this.settingsFile);
+  }
+
+  private updateAvdSettings(name: string, fn: (a: AvdSettings) => void): void {
+    const s = this.readSettings();
+    const a = s.avds[name] ?? {};
+    fn(a);
+    s.avds[name] = a;
+    this.writeSettings(s);
+  }
+
+  /** 影响启动参数的设置指纹 */
+  private launchKey(a: AvdSettings | undefined): string {
+    return JSON.stringify({
+      proxy: a?.proxy?.enabled ? a.proxy.url : null,
+      phone: a?.phone ?? null,
+      carrier: a?.carrier ?? null,
+    });
+  }
+
+  shareEnabled(): boolean {
+    return this.readSettings().share;
+  }
+
+  setShare(enabled: boolean): void {
+    const s = this.readSettings();
+    s.share = enabled;
+    this.writeSettings(s);
+  }
+
+  // ---------- 状态 ----------
+
+  private sdkInfo(): AndroidSdkInfo {
+    const root = this.root();
+    const adb = this.adb();
+    const emulator = this.emulator();
+    const systemImages = installedSystemImages(root);
+    const accel = this.env.platform === 'win32' && emulator && this.accelCache?.emulator === emulator ? this.accelCache.text : null;
+    return {
+      root,
+      installed: Boolean(adb && emulator && systemImages.length > 0),
+      adb,
+      emulator,
+      scrcpy: this.scrcpy(),
+      platformToolsVersion: readPackageRevision(packageDir(root, 'platform-tools')),
+      emulatorVersion: readPackageRevision(packageDir(root, 'emulator')),
+      systemImages,
+      accel,
+    };
+  }
+
+  /** Windows：检测一次硬件加速（结果缓存，按 emulator 路径失效） */
+  async refreshAccel(): Promise<string | null> {
+    const emulator = this.emulator();
+    if (this.env.platform !== 'win32' || !emulator) return null;
+    if (this.accelCache?.emulator === emulator) return this.accelCache.text;
+    const text = await accelProblem(emulator, this.runner);
+    this.accelCache = { emulator, text };
+    return text;
+  }
+
+  private async running(): Promise<Map<string, string>> {
+    const adb = this.adb();
+    if (!adb) return new Map();
+    try {
+      return await runningAvds({ adb, runner: this.runner });
+    } catch {
+      return new Map();
+    }
+  }
+
+  async state(): Promise<AndroidState> {
+    if (this.env.platform === 'win32') await this.refreshAccel().catch(() => null);
+    const sdk = this.sdkInfo();
+    const running = await this.running();
+    const settings = this.readSettings();
+    // 已经不在运行的，清掉「由 Cosyee 启动」记录
+    let dirty = false;
+    for (const name of Object.keys(settings.launched)) {
+      if (!running.has(name) && !this.busy.has(name)) {
+        delete settings.launched[name];
+        dirty = true;
+      }
+    }
+    if (dirty) this.writeSettings(settings);
+    const proxyDefault = defaultProxyUrl(this.env.env);
+    const avds: AndroidAvd[] = listAvds(this.avdHome()).map((r) => {
+      const a = settings.avds[r.name];
+      const serial = running.get(r.name) ?? null;
+      const launched = settings.launched[r.name];
+      const startedByCosyee = serial !== null && launched !== undefined;
+      const custom = Boolean(a?.phone || a?.carrier || a?.proxy?.enabled);
+      const num = (k: string) => {
+        const n = Number(r.config.get(k));
+        return Number.isFinite(n) && n > 0 ? n : null;
+      };
+      return {
+        name: r.name,
+        device: r.config.get('hw.device.name') ?? null,
+        api: apiOf(r.config),
+        abi: r.config.get('abi.type') ?? null,
+        width: num('hw.lcd.width'),
+        height: num('hw.lcd.height'),
+        running: serial !== null,
+        serial,
+        phoneNumber: a?.phone ?? null,
+        carrier: a?.carrier ?? null,
+        proxy: { enabled: a?.proxy?.enabled === true, url: a?.proxy?.url || proxyDefault },
+        pendingRestart: serial !== null && (startedByCosyee ? launched !== this.launchKey(a) : custom),
+        startedByCosyee,
+        lastError: this.errors.get(r.name) ?? null,
+      };
+    });
+    return {
+      sdk,
+      avds,
+      backups: listBackups(this.backupDir()),
+      backupDir: this.backupDir(),
+      share: { enabled: settings.share, reachable: this.o.bindHost === 'tailscale' },
+      presets: PRESETS,
+      carriers: CARRIERS,
+      busy: Object.fromEntries(this.busy),
+    };
+  }
+
+  // ---------- 后台长操作 ----------
+
+  private requireAvd(name: string): AvdRecord {
+    assertAvdName(name);
+    const rec = getAvd(this.avdHome(), name);
+    if (!rec) throw new Error(`没有名为 ${name} 的设备`);
+    return rec;
+  }
+
+  private assertIdle(...names: string[]): void {
+    for (const n of names) {
+      const b = this.busy.get(n);
+      if (b) throw new Error(`${n} 正在${b}，请稍候`);
+    }
+  }
+
+  /** 在后台跑，busy 期间界面显示状态；失败的消息挂到 lastError */
+  private background(names: string[], label: string, fn: () => Promise<void>): Promise<void> {
+    this.assertIdle(...names);
+    for (const n of names) {
+      this.busy.set(n, label);
+      this.errors.delete(n);
+    }
+    const done = fn()
+      .catch((e) => {
+        for (const n of names) this.errors.set(n, `${label}失败：${errText(e)}`);
+      })
+      .finally(() => {
+        for (const n of names) this.busy.delete(n);
+      });
+    return done;
+  }
+
+  /** 运行中就先安全关机 */
+  private async ensureStopped(name: string): Promise<void> {
+    const serial = (await this.running()).get(name);
+    if (serial) await stopDevice(this.adbCtx(), serial);
+  }
+
+  create(name: string, presetId: string): void {
+    assertAvdName(name);
+    const preset = PRESETS.find((p) => p.id === presetId);
+    if (!preset) throw new Error('机型不存在');
+    const sysdir = installedSystemImages(this.root())[0];
+    if (!sysdir) throw new Error('还没装系统镜像，先安装安卓模拟器组件');
+    fs.mkdirSync(this.avdHome(), { recursive: true });
+    createAvd(this.avdHome(), { name, preset, sysdir });
+  }
+
+  /** 启动（后台等到开机完成）；返回的 Promise 在后台任务结束时完成，路由不用等 */
+  async start(name: string, o: { cold?: boolean; wipe?: boolean } = {}): Promise<{ done: Promise<void> }> {
+    const rec = this.requireAvd(name);
+    const emulator = this.emulator();
+    if (!emulator) throw new Error('还没装模拟器，先安装安卓模拟器组件');
+    if (this.installer.suiteBusy()) throw new HttpError(409, '安卓模拟器组件正在安装 / 更新，结束后再启动');
+    if ((await this.running()).has(name)) throw new Error(`${name} 已经在运行`);
+    if (this.env.platform === 'win32') {
+      const accel = await this.refreshAccel();
+      if (accel) throw new Error(accel);
+    }
+    const settings = this.readSettings();
+    const a = settings.avds[name];
+    let sysdir: string | null = null;
+    if (a?.phone || a?.carrier) {
+      const rel = rec.config.get('image.sysdir.1');
+      if (!rel) throw new Error('设备配置里没有系统镜像路径');
+      const base = path.join(this.root(), ...rel.split(/[\\/]/).filter(Boolean));
+      sysdir = buildShadowSysdir(base, this.dataDir('sysimg', name), { phone: a.phone ?? null, mccmnc: a.carrier ?? null }, this.env.platform);
+    }
+    const logDir = this.dataDir('logs');
+    fs.mkdirSync(logDir, { recursive: true });
+    const logFile = path.join(logDir, `${name}.log`);
+    const label = o.wipe ? '清除数据并启动' : o.cold ? '冷启动' : '启动';
+    const done = this.background([name], label, async () => {
+      startEmulator(
+        {
+          emulator,
+          sdkRoot: this.root(),
+          name,
+          cold: o.cold,
+          wipe: o.wipe,
+          proxy: a?.proxy?.enabled ? a.proxy.url : null,
+          sysdir,
+          logFile,
+          env: this.env.env,
+        },
+        this.spawnFn,
+      );
+      const s = this.readSettings();
+      s.launched[name] = this.launchKey(a);
+      this.writeSettings(s);
+      const end = Date.now() + BOOT_WAIT_MS;
+      let serial: string | undefined;
+      while (Date.now() < end) {
+        serial = (await this.running()).get(name);
+        if (serial) break;
+        await new Promise((r) => setTimeout(r, 2000));
+      }
+      if (!serial) throw new Error(`没有等到模拟器出现，${this.logTail(logFile)}`);
+    });
+    return { done };
+  }
+
+  private logTail(file: string): string {
+    try {
+      const lines = fs
+        .readFileSync(file, 'utf8')
+        .split(/\r?\n/)
+        .filter((l) => /ERROR|FATAL|error|fail/i.test(l));
+      const tail = lines.slice(-3).join(' ').trim();
+      return tail ? `日志：${tail.slice(0, 300)}` : `详见 ${file}`;
+    } catch {
+      return '没有启动日志';
+    }
+  }
+
+  async stop(name: string): Promise<{ done: Promise<void> }> {
+    this.requireAvd(name);
+    const serial = (await this.running()).get(name);
+    if (!serial) throw new Error(`${name} 没在运行`);
+    const ctx = this.adbCtx();
+    return { done: this.background([name], '关机', async () => void (await stopDevice(ctx, serial))) };
+  }
+
+  async clone(src: string, dst: string): Promise<{ done: Promise<void> }> {
+    this.requireAvd(src);
+    assertAvdName(dst);
+    if (getAvd(this.avdHome(), dst)) throw new Error(`已有名为 ${dst} 的设备`);
+    return {
+      done: this.background([src, dst], '克隆', async () => {
+        await this.ensureStopped(src);
+        await cloneAvd(this.avdHome(), src, dst);
+        const s = this.readSettings();
+        const from = s.avds[src];
+        if (from) {
+          s.avds[dst] = JSON.parse(JSON.stringify(from)) as AvdSettings;
+          this.writeSettings(s);
+        }
+      }),
+    };
+  }
+
+  async backup(name: string): Promise<{ done: Promise<void> }> {
+    this.requireAvd(name);
+    return {
+      done: this.background([name], '备份', async () => {
+        await this.ensureStopped(name);
+        await backupAvd(this.avdHome(), name, this.backupDir(), { runner: this.runner, env: this.env.env, platform: this.env.platform });
+      }),
+    };
+  }
+
+  async restore(target: string, file: string): Promise<{ done: Promise<void> }> {
+    assertAvdName(target);
+    if (getAvd(this.avdHome(), target)) throw new Error(`已有名为 ${target} 的设备，先删除或换个名字`);
+    return {
+      done: this.background([target], '恢复', async () => {
+        await restoreAvd(this.avdHome(), this.backupDir(), file, target, { runner: this.runner, env: this.env.env, platform: this.env.platform });
+      }),
+    };
+  }
+
+  async remove(name: string): Promise<void> {
+    this.requireAvd(name);
+    this.assertIdle(name);
+    if ((await this.running()).has(name)) throw new Error(`${name} 正在运行，先关机再删除`);
+    removeAvd(this.avdHome(), name);
+    fs.rmSync(this.dataDir('sysimg', name), { recursive: true, force: true });
+    fs.rmSync(this.dataDir('logs', `${name}.log`), { force: true });
+    const s = this.readSettings();
+    delete s.avds[name];
+    delete s.launched[name];
+    this.writeSettings(s);
+    this.errors.delete(name);
+  }
+
+  setPhone(name: string, raw: string | null): void {
+    this.requireAvd(name);
+    const phone = raw === null || raw.trim() === '' ? null : normalizePhone(raw);
+    if (raw !== null && raw.trim() !== '' && !phone) throw new Error('号码不合法：填带国家区号的 4–15 位数字，如 +52 834 131 3765');
+    this.updateAvdSettings(name, (a) => {
+      a.phone = phone;
+    });
+  }
+
+  setCarrier(name: string, mccmnc: string | null): void {
+    this.requireAvd(name);
+    if (mccmnc !== null && !/^\d{5,6}$/.test(mccmnc)) throw new Error('运营商代码应为 5 或 6 位数字');
+    this.updateAvdSettings(name, (a) => {
+      a.carrier = mccmnc;
+    });
+  }
+
+  setProxy(name: string, p: { enabled: boolean; url: string }): void {
+    this.requireAvd(name);
+    const url = p.url.trim() ? normalizeProxy(p.url) : defaultProxyUrl(this.env.env);
+    this.updateAvdSettings(name, (a) => {
+      a.proxy = { enabled: p.enabled, url };
+    });
+  }
+
+  // ---------- 运行中设备 ----------
+
+  sms(serial: string, from: string, text: string): Promise<void> {
+    return sendSms(this.adbCtx(), serial, from, text);
+  }
+
+  screenshot(serial: string): Promise<Buffer> {
+    return screenshot(this.adbCtx(), serial);
+  }
+
+  installApk(serial: string, file: string): Promise<void> {
+    return installApk(this.adbCtx(), serial, file);
+  }
+
+  open(serial: string, kind: 'settings' | 'play'): Promise<void> {
+    return openPage(this.adbCtx(), serial, kind);
+  }
+
+  /** 上传的 APK 暂存目录 */
+  uploadDir(): string {
+    return this.dataDir('uploads');
+  }
+
+  // ---------- 共享（被投屏端） ----------
+
+  async shareInfo(): Promise<AndroidShareInfo> {
+    const machine = this.o.peers?.selfName() ?? (os.hostname().split('.')[0]?.toLowerCase() || 'local');
+    if (!this.shareEnabled()) return { machine, disabled: true };
+    const now = Date.now();
+    for (const [p, at] of this.heldPorts) if (now - at > SHARE_PORT_HOLD_MS) this.heldPorts.delete(p);
+    const port = await freeForwardPort(this.heldPorts.keys());
+    if (port === null) throw new Error('本机没有空闲的投屏转发端口（27183–27199）');
+    this.heldPorts.set(port, now);
+    const running = await this.running();
+    const records = new Map(listAvds(this.avdHome()).map((r) => [r.name, r]));
+    const adb = this.adb();
+    return {
+      machine,
+      devices: [...running].map(([avd, serial]) => ({ serial, avd, api: records.get(avd) ? apiOf(records.get(avd)!.config) : null })),
+      forwardPort: port,
+      adbVersion: adb ? await adbVersion({ adb, runner: this.runner }) : null,
+    };
+  }
+
+  // ---------- 投屏端 ----------
+
+  private async fetchShare(peer: CollabPeer): Promise<AndroidShareInfo> {
+    const res = await this.fetchFn(`${peer.url}/api/android/share`, { signal: AbortSignal.timeout(5000) });
+    if (res.status === 404) throw new Error('对方的 Cosyee 版本不支持安卓投屏');
+    if (!res.ok) {
+      const body = (await res.json().catch(() => null)) as { error?: string } | null;
+      throw new Error(body?.error ?? `HTTP ${res.status}`);
+    }
+    return (await res.json()) as AndroidShareInfo;
+  }
+
+  private peerList(): { peer: CollabPeer; self: boolean }[] {
+    const peers = this.o.peers;
+    if (!peers) return [];
+    const out = peers.list().map((peer) => ({ peer, self: false }));
+    if (this.shareEnabled()) out.push({ peer: peers.selfPeer(), self: true });
+    return out;
+  }
+
+  async remotes(): Promise<AndroidRemoteList> {
+    await this.o.peers?.refresh().catch(() => null);
+    const remotes: AndroidRemote[] = await Promise.all(
+      this.peerList().map(async ({ peer, self }) => {
+        if (!peer.online) return { machine: peer.name, self, online: false, error: '离线', info: null };
+        try {
+          return { machine: peer.name, self, online: true, error: null, info: await this.fetchShare(peer) };
+        } catch (e) {
+          return { machine: peer.name, self, online: true, error: errText(e), info: null };
+        }
+      }),
+    );
+    const adb = this.adb();
+    return { remotes, adbVersion: adb ? await adbVersion({ adb, runner: this.runner }) : null };
+  }
+
+  mirrors(): AndroidMirror[] {
+    return [...this.mirrorsById.values()].map((m) => m.info);
+  }
+
+  async mirror(machine: string, serial: string): Promise<AndroidMirror> {
+    assertSerial(serial);
+    const scrcpy = this.scrcpy();
+    if (!scrcpy) throw new Error('本机没有 scrcpy，先在安卓模拟器组件里安装 scrcpy');
+    const entry = this.peerList().find((p) => p.peer.name === machine);
+    if (!entry) throw new Error(`找不到设备 ${machine}`);
+    const info = await this.fetchShare(entry.peer);
+    if (info.disabled) throw new Error(`${machine} 没有打开「允许其他设备投屏本机模拟器」`);
+    const device = info.devices.find((d) => d.serial === serial);
+    if (!device) throw new Error(`${machine} 上没有运行中的 ${serial}`);
+    const dup = this.mirrors().find((m) => m.machine === machine && m.serial === serial);
+    if (dup) throw new Error('这台模拟器已经在投屏');
+
+    const wsBase = entry.peer.url.replace(/^http/, 'ws');
+    const forwards: LocalForward[] = [];
+    try {
+      forwards.push(await openLocalForward(`${wsBase}/api/android/share/tunnel?port=5037`));
+      forwards.push(await openLocalForward(`${wsBase}/api/android/share/tunnel?port=${info.forwardPort}`));
+    } catch (e) {
+      for (const f of forwards) f.close();
+      throw e;
+    }
+    const [adbFwd, videoFwd] = forwards as [LocalForward, LocalForward];
+    const env: NodeJS.ProcessEnv = { ...this.env.env, ADB_SERVER_SOCKET: `tcp:127.0.0.1:${adbFwd.port}` };
+    const adb = this.adb();
+    if (adb) env.ADB = adb;
+    const title = `${machine} · ${device.avd}`;
+    const child = this.spawnFn(
+      scrcpy,
+      [
+        '-s', serial,
+        '--port', String(info.forwardPort),
+        '--tunnel-host=127.0.0.1',
+        `--tunnel-port=${videoFwd.port}`,
+        '--window-title', title,
+        '--video-bit-rate', '6M',
+      ],
+      { env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: false, shell: false },
+    );
+    const id = randomUUID();
+    const m: MirrorEntry = { info: { id, machine, serial, avd: device.avd, startedAt: Date.now() }, child, forwards };
+    let output = '';
+    const keep = (b: Buffer) => {
+      output = (output + b.toString('utf8')).slice(-4000);
+    };
+    child.stdout?.on('data', keep);
+    child.stderr?.on('data', keep);
+    this.mirrorsById.set(id, m);
+    const cleanup = () => {
+      for (const f of forwards) f.close();
+      this.mirrorsById.delete(id);
+    };
+    child.on('error', cleanup);
+    // 刚启动就退出：把 scrcpy 的报错带回界面
+    const early = await new Promise<number | null | 'running'>((resolve) => {
+      const t = setTimeout(() => resolve('running'), 4000);
+      child.once('exit', (code) => {
+        clearTimeout(t);
+        resolve(code);
+      });
+      child.once('error', () => {
+        clearTimeout(t);
+        resolve(-1);
+      });
+    });
+    if (early !== 'running') {
+      cleanup();
+      const reason = output.split(/\r?\n/).filter((l) => /ERROR|error/.test(l)).slice(-2).join(' ').trim();
+      throw new Error(`scrcpy 启动失败${reason ? `：${reason.slice(0, 300)}` : `（退出码 ${early}）`}`);
+    }
+    child.once('exit', cleanup);
+    if (this.env.platform === 'darwin' && child.pid) this.bringToFront(child.pid);
+    return m.info;
+  }
+
+  /** 从服务端进程拉起的窗口在 Mac 上不一定到前台，用 System Events 按 pid 调上来（尽力而为） */
+  private bringToFront(pid: number): void {
+    void this.runner(
+      'osascript',
+      ['-e', `tell application "System Events" to set frontmost of (first process whose unix id is ${pid}) to true`],
+      { timeoutMs: 5000 },
+    ).catch(() => null);
+  }
+
+  stopMirror(id: string): void {
+    const m = this.mirrorsById.get(id);
+    if (!m) throw new Error('投屏会话不存在');
+    m.child.kill();
+    for (const f of m.forwards) f.close();
+    this.mirrorsById.delete(id);
+  }
+
+  dispose(): void {
+    this.installer.dispose();
+    for (const id of [...this.mirrorsById.keys()]) {
+      try {
+        this.stopMirror(id);
+      } catch { /* 已结束 */ }
+    }
+  }
+}

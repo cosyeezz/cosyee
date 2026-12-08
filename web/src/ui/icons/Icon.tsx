@@ -63,8 +63,8 @@ export type IconName =
   | 'pause'
   // 顶栏工具箱与每日签到
   | 'toolbox' | 'checkin'
-  // 工具箱：Tailscale 节点管理、文件传输、设计系统
-  | 'tailnet' | 'transfer' | 'palette'
+  // 工具箱：Tailscale 节点管理、文件传输、设计系统、安卓模拟器（手机外框，不是通话听筒 phone）
+  | 'tailnet' | 'transfer' | 'palette' | 'android'
   // 顶栏：语音用量（声波）
   | 'waveform'
   // 自我优化：解决 bug、修复提交
@@ -248,6 +248,14 @@ const SIMPLE: Record<string, JSX.Element> = {
     <>
       <path d="M5 13V3M2.6 5.4L5 3l2.4 2.4" />
       <path d="M11 3v10M8.6 10.6L11 13l2.4-2.4" />
+    </>
+  ),
+  // 手机外框 + 听筒槽 + 底部圆点：安卓模拟器
+  android: (
+    <>
+      <rect x="4.25" y="1.75" width="7.5" height="12.5" rx="1.6" />
+      <path d="M7 3.9h2" />
+      <circle cx="8" cy="11.9" r=".45" fill="currentColor" stroke="none" />
     </>
   ),
   // 调色板：设计系统

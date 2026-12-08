@@ -39,6 +39,8 @@ import { createKiroEngineAdapter } from './kiro.js';
 import { createKiroCliAdapter } from './kirocli.js';
 import { createPiAdapter } from './pi.js';
 import { createYtdlpAdapter } from './ytdlp.js';
+import { createAndroidAdapter } from './android.js';
+import { AndroidService } from '../android/service.js';
 import { ComponentUpdater, isComponentGroup } from './updater.js';
 
 const LOG_POLL_MS = 300;
@@ -75,6 +77,7 @@ export function standaloneAdapters(home: () => string = cosyeeHome): ComponentAd
       busy: () => 0,
       close: async () => {},
     }),
+    createAndroidAdapter(new AndroidService({ home: home(), bindHost: '127.0.0.1' })),
   ];
 }
 

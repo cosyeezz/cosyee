@@ -41,7 +41,7 @@ import type { DelegateBackend } from '../delegate/backend.js';
 import { type DelegateCtx, DelegateJobs } from '../delegate/jobs.js';
 import { DELEGATE_AUX_TOOL_NAMES, DELEGATE_TOOL_NAME } from '../delegate/mcp.js';
 import { delegateQuota } from '../delegate/quota.js';
-import { accountCandidates, delegateAvailability, fallbackRoute, resolveRoute, routeDefaults, routeFallbacks, routeStatus, type RouteDeps } from '../delegate/routes.js';
+import { accountCandidates, delegateAvailability, fallbackRoute, nextChainGroup, resolveRoute, routeDefaults, routeFallbacks, routeStatus, type RouteDeps } from '../delegate/routes.js';
 import type { DelegateIndexEntry, DelegateRecorder, PersistedJob } from '../delegate/record.js';
 import { baseClaudeHome, claudeJsonPath, cosyeeHome, isExistingDir, isSafeId, isSessionUuid, normalizeDir } from '../paths.js';
 import type { SessionSendResult } from '../collab/sessionMsg.js';
@@ -2782,6 +2782,8 @@ export class Manager {
           group: r.route.group,
           route: r.route,
           defaults: routeDefaults(r, agentName, parent, deps),
+          own: r.own,
+          ...(r.chainSkipped ? { chainSkipped: r.chainSkipped } : {}),
           ...(r.fallbackReason && r.fallbackFrom
             ? { skipped: { reason: r.fallbackReason, from: { backend: r.fallbackFrom.backend, accountId: r.fallbackFrom.group, model: r.fallbackFrom.model ?? null } } }
             : {}),
@@ -2797,9 +2799,12 @@ export class Manager {
               route: r.route,
               defaults: routeDefaults(r, agentName, parent, deps),
               accountDefault: r.accountDefault,
+              fallbackKind: r.kind,
+              own: r.own,
             }
           : null;
       },
+      chainInfo: (agentName, group) => nextChainGroup(cfg, agentName, group, deps),
       account,
       agents: { configDir, cwd, disabled: this.profileOf(sessionId).disabledAgents.delegate },
       readOnly: (savedCfg?.permissionMode ?? 'auto') === 'plan',

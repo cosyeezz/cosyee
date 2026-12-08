@@ -40,6 +40,8 @@ import { type PickMode, pick, supportsMixed } from './picker/index.js';
 import type { Pins } from './pins.js';
 import type { Previews } from './preview.js';
 import { type Spawner, defaultSpawner, openPath, openTerminal, revealFolder, revealPath } from './reveal.js';
+import { androidRoutes } from './android/routes.js';
+import type { AndroidService } from './android/service.js';
 import { TAILSCALE_MODE, cookieName, hostAllowedFor, isLoopbackAddr, originAllowed, requestAuthorized, tailscaleAddrs, tokenOk } from './security.js';
 import { SessionActivityService } from './activity.js';
 import type { Sessions } from './sessions.js';
@@ -187,6 +189,8 @@ export interface HttpDeps {
   httpsUrl?: () => string | null;
   /** 本机在 tailnet 里的 MagicDNS 全名（my-mac.tail1234.ts.net），没有时 null */
   tailnetDns?: () => string | null;
+  /** 工具箱「安卓模拟器」 */
+  android?: AndroidService;
 }
 
 type Json = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
@@ -2384,6 +2388,9 @@ ${body.note.trim()}`;
     }
 
     if (p.startsWith('/api/tailnet/') || p === '/api/toolkit/agent/tailnet-cred') return tailnetRoutes(req, res, method, p, q);
+    if (p.startsWith('/api/android/')) {
+      return androidRoutes({ req, res, method, p, q, android: deps.android, bindHost: deps.host ?? '127.0.0.1', local: fromLocal(req), readJson, sendJson });
+    }
     if (p.startsWith('/api/transfer/')) return transferRoutes(req, res, method, p, q);
     if (p.startsWith('/api/remote/')) return remoteRoutes(req, res, method, p);
     if (p.startsWith('/api/collab/')) return collabRoutes(req, res, method, p, q);

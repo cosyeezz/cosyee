@@ -123,7 +123,7 @@ export function resolveSubagentFallback(opts: {
   const backend = BACKEND_LABEL[fb.from.backend] ?? fb.from.backend;
   const label = opts.subagentAccounts?.find((a) => a.backend === fb.from.backend && a.id === fb.from.accountId)?.label;
   const from = [label ? `${backend}「${label}」` : backend, fb.from.model ? prettyModel(fb.from.model) : ''].filter(Boolean).join(' · ');
-  const to = fb.to === 'accountDefault' ? '同账号的默认模型' : '默认路线';
+  const to = fb.to === 'accountDefault' ? '同账号的默认模型' : fb.to === 'chain' ? '备选账号类型' : '默认路线';
   if (fb.skipped) {
     return { short: `已改用${to}`, detail: `配置的 ${from} 暂不可用：${fb.reason.trim()}。这次直接用${to}运行。` };
   }

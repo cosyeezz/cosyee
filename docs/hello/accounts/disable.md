@@ -17,6 +17,7 @@ paths:
 - 接口：`POST /api/account-disabled {family,id,disabled}`（http.ts，紧挨 `/api/delegate-default-account`）：账号不在该族 list 里 404；停用当前账号（entry.active）409；停用时清掉它在对应委派组（claude 族按类型查 claude / api / kiro+kirocli）的默认；之后经 `onDelegateDefaultChanged(family)` 广播该族列表变化与 subagents.changed。前端 `api.setAccountDisabled`。
 - 闸门（服务端）：
   - 委派候选池 `delegateAccountsForGroup` / `delegateAccounts`（server.ts）跳过停用账号，kirocli 组看 claude 族的 Kiro 账号；accountCandidates、fallbackRoute、续接换账号、buildSubagentState 都从这里取。
+  - 链式回退（delegate/routes.md）按 `accountCandidates` 判断类型是否可用：某类型的账号全部停用就等于没有可用账号，该类型在链里被跳过，「账号中途失效」提示的下一个可用类型同理。
   - `Accounts.validateTarget` 返回 400「该账号已停用」：会话换账号（`validateAccountSwitch`）、草稿账号、计划交接、suggestAccount 都经它。
   - `Accounts.resolve` 会话绑定账号已停用时回落新会话默认账号 `active`（绑定记录保留，启用后恢复）。
   - `Accounts.setDefaultAccount`（设新会话默认账号）：400「该账号已停用，先启用再使用」。

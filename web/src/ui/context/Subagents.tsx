@@ -7,7 +7,7 @@ import {
   DELEGATE_EFFORTS, EFFORTS, SUBAGENT_MODES, backendForGroup, claudeModelDisplayName, clampEffort, effortsFor, menuModelLabel, menuModels, normalizeDisabledAgents,
   type ApiModelMap, type CliModel, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateModelList,
   type Effort, type ModelAlias, type SubagentAccountOption, type SubagentConfig, type SubagentMode,
-  type SubagentRoute, type SubagentState, type SubagentTypeInfo, type SubagentTypeOverride,
+  type SubagentRoute, type SubagentRouteStep, type SubagentState, type SubagentTypeInfo, type SubagentTypeOverride,
 } from '@cosyee/shared';
 import { BrandIcon, type BrandKind } from '../icons/BrandIcon';
 import { Icon } from '../icons/Icon';
@@ -355,6 +355,25 @@ function switchRouteGroup(
   claudeModels?: Record<string, ClaudeAccountModels>,
   delegateModels?: Record<string, DelegateModelsEntry>,
 ): SubagentRoute {
+  const next = switchRouteGroupMain(prev, nextGroup, defaultAccountId, claudeModels, delegateModels);
+  if (next === prev) return next;
+  // 换主类型时备选保留（备选里已有同一类型的项去掉，类型在一条路线里只能出现一次）
+  return withFallbacks(next, (prev?.fallbacks ?? []).filter((f) => f.group !== nextGroup));
+}
+
+/** 给路线换上备选链；空链时不带 fallbacks 字段 */
+function withFallbacks(route: SubagentRoute, steps: readonly SubagentRouteStep[]): SubagentRoute {
+  const { fallbacks: _drop, ...rest } = route;
+  return steps.length ? { ...rest, fallbacks: [...steps] } : rest;
+}
+
+function switchRouteGroupMain(
+  prev: SubagentRoute | null,
+  nextGroup: DelegateAccountGroup,
+  defaultAccountId: string | undefined,
+  claudeModels?: Record<string, ClaudeAccountModels>,
+  delegateModels?: Record<string, DelegateModelsEntry>,
+): SubagentRoute {
   if (prev && prev.group === nextGroup) return prev;
   const nextBackend = backendForGroup(nextGroup);
   if (!prev || prev.backend !== nextBackend || !prev.model) {
@@ -394,6 +413,8 @@ export function buildGroupMenuItems(o: {
   followDefaultNote?: string;
   onFollowDefault?: () => void;
   onSelect: (group: DelegateAccountGroup) => void;
+  /** 本路线里别处已经用了的账号类型（主类型与其它备选）：置灰不可选；当前项自己不算 */
+  usedGroups?: readonly DelegateAccountGroup[];
 }): MenuEntry[] {
   const items: MenuEntry[] = [];
   if (o.allowFollowDefault) {
@@ -409,10 +430,14 @@ export function buildGroupMenuItems(o: {
   for (const g of ACCOUNT_GROUPS) {
     const list = o.accounts.filter((a) => a.group === g.group);
     const defAcc = resolveGroupDefaultAccount(g.group, o.accounts, o.defaultAccounts);
-    const disabled = list.length === 0;
-    const note = disabled
+    const noAccount = list.length === 0;
+    const usedElsewhere = !!o.usedGroups?.includes(g.group) && o.currentRoute?.group !== g.group;
+    const disabled = noAccount || usedElsewhere;
+    const note = noAccount
       ? '暂无可用账号，请先在账号管理中添加'
-      : defAcc
+      : usedElsewhere
+        ? '本路线里已经用了这个类型'
+        : defAcc
         ? `${list.length} 个账号 · 默认 ${defAcc.label}`
         : `${list.length} 个账号`;
     items.push({
@@ -460,6 +485,7 @@ export function buildRouteControls(o: {
     group: route.group,
     model: patch.model !== undefined ? patch.model : route.model,
     effort: patch.effort !== undefined ? patch.effort : route.effort,
+    ...(route.fallbacks?.length ? { fallbacks: route.fallbacks } : {}),
   });
 
   if (route.backend === 'claude') {
@@ -644,8 +670,8 @@ export function formatRouteSummary(
   delegateModels?: Record<string, DelegateModelsEntry>,
   fallbackModelList?: readonly CliModel[] | null,
   fallbackModelMap?: ApiModelMap | null,
-): { group: DelegateAccountGroup | undefined; groupLabel: string; modelText: string | null; effortText: string | null } {
-  if (!route) return { group: undefined, groupLabel: '未选择账号类型', modelText: null, effortText: null };
+): { group: DelegateAccountGroup | undefined; groupLabel: string; modelText: string | null; effortText: string | null; fallbackTexts: string[] } {
+  if (!route) return { group: undefined, groupLabel: '未选择账号类型', modelText: null, effortText: null, fallbackTexts: [] };
   const groupLabel = groupMeta(route.group).label;
   const defaultAccountId = resolveGroupDefaultAccountId(route.group, accounts, defaultAccounts);
   let modelText: string | null = null;
@@ -659,7 +685,23 @@ export function formatRouteSummary(
     }
   }
   const effortStr = route.effort ? effortLabel(route.effort) : null;
-  return { group: route.group, groupLabel, modelText, effortText: effortStr };
+  // 备选各项的摘要「类型 · 模型 · 强度」，调用方用「 → 」接在主类型后面
+  const fallbackTexts = (route.fallbacks ?? []).map((step) => {
+    const sub = formatRouteSummary(expandStep(step), accounts, defaultAccounts, claudeModels, delegateModels, fallbackModelList, fallbackModelMap);
+    return [sub.groupLabel, sub.modelText, sub.effortText].filter(Boolean).join(' · ');
+  });
+  return { group: route.group, groupLabel, modelText, effortText: effortStr, fallbackTexts };
+}
+
+/** 路线摘要整句：「Kiro · Sonnet 5.5 → CodeBuddy · DeepSeek」 */
+export function routeSummaryText(summary: ReturnType<typeof formatRouteSummary>): string {
+  const main = [summary.groupLabel, summary.modelText, summary.effortText].filter(Boolean).join(' · ');
+  return [main, ...summary.fallbackTexts].join(' → ');
+}
+
+/** 备选项展开成普通路线（backend 由 group 推出） */
+function expandStep(step: SubagentRouteStep): SubagentRoute {
+  return { backend: backendForGroup(step.group), group: step.group, model: step.model, effort: step.effort };
 }
 
 export function Subagents({
@@ -816,6 +858,7 @@ export function Subagents({
     accounts,
     defaultAccounts,
     currentRoute: defaultRoute,
+    usedGroups: (defaultRoute?.fallbacks ?? []).map((f) => f.group),
     onSelect: (group) =>
       setDelegateDefault(
         switchRouteGroup(defaultRoute, group, resolveGroupDefaultAccountId(group, accounts, defaultAccounts), claudeModels, delegateModels),
@@ -1157,7 +1200,22 @@ export function Subagents({
                           )}
                         </div>
                       )}
-                      <p className="cz-sub__route-hint">优先使用该类型的默认委派账号；失败会自动切换同类型其它账号并续接原会话。</p>
+                      {defaultRoute && (
+                        <RouteChain
+                          label="默认路线"
+                          route={defaultRoute}
+                          accounts={accounts}
+                          defaultAccounts={defaultAccounts}
+                          onChange={setDelegateDefault}
+                          claudeModels={claudeModels}
+                          onLoadClaudeModels={onLoadClaudeModels}
+                          delegateModels={delegateModels}
+                          onLoadDelegateModels={onLoadDelegateModels}
+                          fallbackModelList={modelList}
+                          fallbackModelMap={modelMap}
+                        />
+                      )}
+                      <p className="cz-sub__route-hint">优先使用该类型的默认委派账号；账号失败会自动切换同类型其它账号并续接原会话。账号类型都不可用时按备选顺序换下一个类型（新任务没能开始才会换）；任务做到一半账号失效不会换类型，会结束并通知主代理「账号中途失效」。</p>
                     </>
                   )}
                 </div>
@@ -1195,7 +1253,7 @@ export function Subagents({
                         agent={agent}
                         route={config.delegate.agents?.[agent.name] ?? null}
                         defaultRoute={defaultRoute}
-                        defaultSummaryText={[defaultSummary.groupLabel, defaultSummary.modelText, defaultSummary.effortText].filter(Boolean).join(' · ')}
+                        defaultSummaryText={routeSummaryText(defaultSummary)}
                         routeFallback={routeFallbacks[agent.name]}
                         status={state.routeStatus?.[`agent:${agent.name}`]}
                         defaultDown={defaultDown !== null}
@@ -1403,8 +1461,7 @@ function DelegateAgentRow({
   const summary = route
     ? formatRouteSummary(route, accounts, defaultAccounts, claudeModels, delegateModels, fallbackModelList, fallbackModelMap)
     : null;
-  const summaryParts = summary ? [summary.groupLabel, summary.modelText, summary.effortText].filter(Boolean) : [];
-  const summaryText = summaryParts.join(' · ');
+  const summaryText = summary ? routeSummaryText(summary) : '';
   const downReason = routeFallback || (route && status && !status.ok ? (status.reason ?? '路线不可用') : undefined);
   const downText = !downReason
     ? ''
@@ -1417,6 +1474,7 @@ function DelegateAgentRow({
     accounts,
     defaultAccounts,
     currentRoute: route,
+    usedGroups: (route?.fallbacks ?? []).map((f) => f.group),
     allowFollowDefault: true,
     followDefaultNote: followNote,
     onFollowDefault: () => onChangeRoute(null),
@@ -1529,12 +1587,130 @@ function DelegateAgentRow({
               )}
             </div>
           )}
+          {route && (
+            <RouteChain
+              label={agent.name}
+              route={route}
+              accounts={accounts}
+              defaultAccounts={defaultAccounts}
+              onChange={(next) => onChangeRoute(next)}
+              claudeModels={claudeModels}
+              onLoadClaudeModels={onLoadClaudeModels}
+              delegateModels={delegateModels}
+              onLoadDelegateModels={onLoadDelegateModels}
+              fallbackModelList={fallbackModelList}
+              fallbackModelMap={fallbackModelMap}
+            />
+          )}
           {defHints.length > 0 && (
             <p className="cz-sub__agent-def">定义里写的是 {defHints.join(' · ')}</p>
           )}
         </div>
       </Reveal>
     </li>
+  );
+}
+
+/** 路线的备选账号类型列表：每项一行（备选 N、账号类型、模型、思考强度、删除），最下面「+ 添加备选账号类型」 */
+function RouteChain({
+  label, route, accounts, defaultAccounts, onChange, claudeModels, onLoadClaudeModels, delegateModels, onLoadDelegateModels,
+  fallbackModelList, fallbackModelMap,
+}: {
+  /** 控件可访问名称前缀（默认路线 / 代理类型名） */
+  label: string;
+  route: SubagentRoute;
+  accounts: readonly SubagentAccountOption[];
+  defaultAccounts?: Partial<Record<DelegateAccountGroup, string>>;
+  onChange: (next: SubagentRoute) => void;
+  claudeModels?: Record<string, ClaudeAccountModels>;
+  onLoadClaudeModels?: (accountId: string, refresh: boolean) => void;
+  delegateModels?: Record<string, DelegateModelsEntry>;
+  onLoadDelegateModels?: (backend: DelegateBackendId, accountId: string, refresh: boolean) => void;
+  fallbackModelList?: readonly CliModel[] | null;
+  fallbackModelMap?: ApiModelMap | null;
+}) {
+  const steps = route.fallbacks ?? [];
+  const used = [route.group, ...steps.map((st) => st.group)];
+  const addable = ACCOUNT_GROUPS.find((g) => !used.includes(g.group) && accounts.some((a) => a.group === g.group));
+  const setSteps = (next: readonly SubagentRouteStep[]) => onChange(withFallbacks(route, next));
+  const patchStep = (i: number, step: SubagentRouteStep) => setSteps(steps.map((x, j) => (j === i ? step : x)));
+  if (steps.length === 0 && !addable) return null;
+  return (
+    <div className="cz-sub__chain">
+      {steps.map((step, i) => {
+        const asRoute = expandStep(step);
+        const group = groupMeta(step.group);
+        const defAcc = resolveGroupDefaultAccountId(step.group, accounts, defaultAccounts);
+        const controls = buildRouteControls({
+          route: asRoute,
+          defaultAccountId: defAcc,
+          onChangeRoute: (next) => patchStep(i, { group: step.group, model: next.model, effort: next.effort }),
+          claudeModels,
+          onLoadClaudeModels,
+          delegateModels,
+          onLoadDelegateModels,
+          fallbackModelList,
+          fallbackModelMap,
+        });
+        const groupItems = buildGroupMenuItems({
+          accounts,
+          defaultAccounts,
+          currentRoute: asRoute,
+          usedGroups: used,
+          onSelect: (g) => {
+            const sw = switchRouteGroupMain(asRoute, g, resolveGroupDefaultAccountId(g, accounts, defaultAccounts), claudeModels, delegateModels);
+            patchStep(i, { group: g, model: sw.model, effort: sw.effort });
+          },
+        });
+        return (
+          <div className="cz-sub__chain-step" key={`${step.group}`}>
+            <div className="cz-sub__route-head">
+              <span className="cz-sub__route-title">备选 {i + 1}</span>
+              <button
+                type="button"
+                className="cz-sub__chain-del"
+                aria-label={`删除${label}的备选 ${i + 1}`}
+                title="删除这个备选"
+                onClick={() => setSteps(steps.filter((_, j) => j !== i))}
+              >
+                <Icon name="close" size={12} />
+              </button>
+            </div>
+            <div className="cz-sub__field is-full">
+              <span className="cz-sub__field-label">账号类型</span>
+              <Pick
+                name={`${label} 备选 ${i + 1} 账号类型`}
+                label={group.label}
+                icon={<BrandIcon kind={group.brand} size={14} />}
+                items={groupItems}
+                minWidth={228}
+              />
+            </div>
+            <div className="cz-sub__fields">
+              <div className={`cz-sub__field${controls.showEffort ? '' : ' is-full'}`}>
+                <span className="cz-sub__field-label">模型</span>
+                <Pick name={`${label} 备选 ${i + 1} 模型`} label={controls.modelLabel} items={controls.modelItems} onOpen={controls.onOpenModel} />
+              </div>
+              {controls.showEffort && (
+                <div className="cz-sub__field">
+                  <span className="cz-sub__field-label">思考强度</span>
+                  <Pick name={`${label} 备选 ${i + 1} 思考强度`} label={controls.effortText} items={controls.effortItems} onOpen={controls.onOpenEffort} effort />
+                </div>
+              )}
+            </div>
+          </div>
+        );
+      })}
+      {addable && (
+        <button
+          type="button"
+          className="cz-sub__chain-add"
+          onClick={() => setSteps([...steps, { group: addable.group, model: null, effort: null }])}
+        >
+          + 添加备选账号类型
+        </button>
+      )}
+    </div>
   );
 }
 

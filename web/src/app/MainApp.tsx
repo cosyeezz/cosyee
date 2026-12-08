@@ -85,6 +85,7 @@ const TailnetPanel = lazyRetry(() => import('../ui/tailnet/TailnetPanel'), 'tail
 const CollabPanel = lazyRetry(() => import('../ui/collab/CollabPanel'), 'collab-panel');
 const SpeechUsagePanel = lazyRetry(() => import('../ui/speech/SpeechUsagePanel'), 'speech-usage-panel');
 const FilesPanel = lazyRetry(() => import('../ui/transfer/FilesPanel'), 'files-panel');
+const AndroidPanel = lazyRetry(() => import('../ui/android/AndroidPanel'), 'android-panel');
 const DesignSystemPanel = lazyRetry(() => import('../ui/designSystem/DesignSystemPanel'), 'design-system-panel');
 import type { EntityTarget } from '../ui/preview/EntityPreview';
 const EntityPreview = lazyRetry(() => import('../ui/preview/EntityPreview').then((m) => ({ default: m.EntityPreview })), 'entity-preview');
@@ -371,6 +372,9 @@ export function MainApp() {
   const [filesOpen, setFilesOpen] = useState(false);
   const [filesLoaded, setFilesLoaded] = useState(false);
 
+  const [androidOpen, setAndroidOpen] = useState(false);
+  const [androidLoaded, setAndroidLoaded] = useState(false);
+
   const [designOpen, setDesignOpen] = useState(false);
   const [designLoaded, setDesignLoaded] = useState(false);
 
@@ -384,6 +388,7 @@ export function MainApp() {
       const next = !o;
       if (next) {
         setToolboxOpen(false);
+        setAndroidOpen(false);
         setCheckinOpen(false);
         setTailnetOpen(false);
         setCollabOpen(false);
@@ -401,6 +406,7 @@ export function MainApp() {
       const next = !o;
       if (next) {
         setToolboxOpen(false);
+        setAndroidOpen(false);
         setTwoFaOpen(false);
         setTailnetOpen(false);
         setCollabOpen(false);
@@ -418,6 +424,7 @@ export function MainApp() {
       const next = !o;
       if (next) {
         setToolboxOpen(false);
+        setAndroidOpen(false);
         setTwoFaOpen(false);
         setCheckinOpen(false);
         setFilesOpen(false);
@@ -434,6 +441,7 @@ export function MainApp() {
       const next = !o;
       if (next) {
         setToolboxOpen(false);
+        setAndroidOpen(false);
         setTwoFaOpen(false);
         setCheckinOpen(false);
         setTailnetOpen(false);
@@ -456,6 +464,7 @@ export function MainApp() {
       const next = !o;
       if (next) {
         setToolboxOpen(false);
+        setAndroidOpen(false);
         setTwoFaOpen(false);
         setCheckinOpen(false);
         setTailnetOpen(false);
@@ -500,6 +509,7 @@ export function MainApp() {
       const next = !o;
       if (next) {
         setToolboxOpen(false);
+        setAndroidOpen(false);
         setTwoFaOpen(false);
         setCheckinOpen(false);
         setTailnetOpen(false);
@@ -514,6 +524,7 @@ export function MainApp() {
     setFilesLoaded(true);
     setFilesOpen(true);
     setToolboxOpen(false);
+    setAndroidOpen(false);
     setTwoFaOpen(false);
     setCheckinOpen(false);
     setTailnetOpen(false);
@@ -527,6 +538,7 @@ export function MainApp() {
       const next = !o;
       if (next) {
         setToolboxOpen(false);
+        setAndroidOpen(false);
         setTwoFaOpen(false);
         setCheckinOpen(false);
         setTailnetOpen(false);
@@ -538,6 +550,25 @@ export function MainApp() {
     });
   }, []);
   const closeDesign = useCallback(() => setDesignOpen(false), []);
+
+  const toggleAndroid = useCallback(() => {
+    setAndroidLoaded(true);
+    setAndroidOpen((o) => {
+      const next = !o;
+      if (next) {
+        setToolboxOpen(false);
+        setTwoFaOpen(false);
+        setCheckinOpen(false);
+        setTailnetOpen(false);
+        setCollabOpen(false);
+        setSpeechUsageOpen(false);
+        setFilesOpen(false);
+        setDesignOpen(false);
+      }
+      return next;
+    });
+  }, []);
+  const closeAndroid = useCallback(() => setAndroidOpen(false), []);
 
   const toggleToolbox = useCallback(() => {
     setToolboxOpen((o) => !o);
@@ -562,9 +593,11 @@ export function MainApp() {
         toggleDesign();
       } else if (id === 'collab') {
         toggleCollab();
+      } else if (id === 'android') {
+        toggleAndroid();
       }
     },
-    [toggleTwoFa, toggleCheckin, toggleTailnet, toggleSpeechUsage, toggleFiles, toggleDesign, toggleCollab],
+    [toggleTwoFa, toggleCheckin, toggleTailnet, toggleSpeechUsage, toggleFiles, toggleDesign, toggleCollab, toggleAndroid],
   );
 
   // 启动空闲后静默拉一次签到缓存状态，用于顶栏 / 工具箱上的未签警告点（不占首屏关键路径）
@@ -612,6 +645,7 @@ export function MainApp() {
     window.addEventListener('cosyee:files', toggleFiles);
     window.addEventListener('cosyee:design', toggleDesign);
     window.addEventListener('cosyee:collab', toggleCollab);
+    window.addEventListener('cosyee:android', toggleAndroid);
     window.addEventListener('cosyee:toolbox', toggleToolbox);
     const stopCompat = installTitlebarTwoFaCompat(setHasTitlebar, () => twoFaOpenRef.current);
     return () => {
@@ -621,10 +655,11 @@ export function MainApp() {
       window.removeEventListener('cosyee:files', toggleFiles);
       window.removeEventListener('cosyee:design', toggleDesign);
       window.removeEventListener('cosyee:collab', toggleCollab);
+      window.removeEventListener('cosyee:android', toggleAndroid);
       window.removeEventListener('cosyee:toolbox', toggleToolbox);
       stopCompat();
     };
-  }, [toggleTwoFa, toggleCheckin, toggleTailnet, toggleFiles, toggleDesign, toggleCollab, toggleToolbox]);
+  }, [toggleTwoFa, toggleCheckin, toggleTailnet, toggleFiles, toggleDesign, toggleCollab, toggleAndroid, toggleToolbox]);
   useEffect(() => {
     syncInjectedTitlebarState(twoFaOpen);
     window.dispatchEvent(new CustomEvent('cosyee:2fa-state', { detail: { open: twoFaOpen } }));
@@ -644,6 +679,9 @@ export function MainApp() {
   useEffect(() => {
     window.dispatchEvent(new CustomEvent('cosyee:collab-state', { detail: { open: collabOpen } }));
   }, [collabOpen]);
+  useEffect(() => {
+    window.dispatchEvent(new CustomEvent('cosyee:android-state', { detail: { open: androidOpen } }));
+  }, [androidOpen]);
   useEffect(() => {
     const detail = { open: toolboxOpen, placement: toolPlacement, checkinDot };
     (window as { __cosyeeToolboxState?: typeof detail }).__cosyeeToolboxState = detail;
@@ -2936,6 +2974,18 @@ export function MainApp() {
                 <Icon name="palette" size={18} />
               </button>
             )}
+            {toolPlacement.android && (
+              <button
+                type="button"
+                className="cz-shell__expand"
+                onClick={toggleAndroid}
+                title="安卓模拟器"
+                aria-label="安卓模拟器"
+                aria-pressed={androidOpen}
+              >
+                <Icon name="android" size={18} />
+              </button>
+            )}
             <button
               type="button"
               className="cz-shell__expand"
@@ -3169,7 +3219,7 @@ export function MainApp() {
         onToggleTopbar={setToolInTopbar}
         onSelectTool={handleSelectToolboxTool}
         checkinDot={checkinDot}
-        activeTool={collabOpen ? 'collab' : designOpen ? 'design' : filesOpen ? 'files' : speechUsageOpen ? 'speech' : tailnetOpen ? 'tailnet' : checkinOpen ? 'checkin' : twoFaOpen ? 'twofa' : browserShown ? 'browser' : null}
+        activeTool={androidOpen ? 'android' : collabOpen ? 'collab' : designOpen ? 'design' : filesOpen ? 'files' : speechUsageOpen ? 'speech' : tailnetOpen ? 'tailnet' : checkinOpen ? 'checkin' : twoFaOpen ? 'twofa' : browserShown ? 'browser' : null}
       />
       {twoFaLoaded && (
         <Suspense fallback={null}>
@@ -3204,6 +3254,11 @@ export function MainApp() {
       {filesLoaded && (
         <Suspense fallback={null}>
           <FilesPanel open={filesOpen} onClose={closeFiles} />
+        </Suspense>
+      )}
+      {androidLoaded && (
+        <Suspense fallback={null}>
+          <AndroidPanel open={androidOpen} onClose={closeAndroid} />
         </Suspense>
       )}
       {designLoaded && (

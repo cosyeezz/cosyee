@@ -810,3 +810,93 @@ describe('resolveAgentTypes', () => {
     ]);
   });
 });
+
+describe('子代理 · 路线备选账号类型', () => {
+  const accts: SubagentAccountOption[] = [
+    { backend: 'claude', id: 'default', label: 'cosyeey', group: 'claude', delegateDefault: true },
+    { backend: 'claude', id: 'api-1', label: '官方 API', group: 'api', delegateDefault: true },
+    { backend: 'agy', id: 'agy-1', label: 'alex@example.com', group: 'agy', delegateDefault: true },
+  ];
+  const cfgWith = (def: NonNullable<SubagentConfig['delegate']['default']>, agents?: NonNullable<SubagentConfig['delegate']['agents']>): SubagentConfig => ({
+    ...DEFAULT_SUBAGENTS,
+    mode: 'delegate',
+    delegate: { default: def, ...(agents ? { agents } : {}) },
+  });
+  const base = { backend: 'claude', group: 'claude', model: null, effort: null } as const;
+  const addBtn = () => [...host.querySelectorAll<HTMLButtonElement>('.cz-sub__chain-add')];
+  const lastCfg = (p: Props) => (p.onChange as ReturnType<typeof vi.fn>).mock.calls.at(-1)![0] as SubagentConfig;
+
+  it('默认路线：点「+ 添加备选账号类型」加入第一个未用且有账号的类型；备选里已用的类型在各下拉里置灰；删除备选后不带 fallbacks 字段', () => {
+    const p = mount({ state: mkState({ config: cfgWith(base), accounts: accts }) });
+    expect(addBtn()[0]!.textContent).toBe('+ 添加备选账号类型');
+    act(() => addBtn()[0]!.click());
+    expect(lastCfg(p).delegate.default).toEqual({ ...base, fallbacks: [{ group: 'api', model: null, effort: null }] });
+
+    // 带着备选重新渲染
+    act(() => root!.unmount());
+    host.remove();
+    const withChain = cfgWith({ ...base, fallbacks: [{ group: 'api', model: null, effort: null }] });
+    const p2 = mount({ state: mkState({ config: withChain, accounts: accts }) });
+    expect(host.textContent).toContain('备选 1');
+
+    // 主类型下拉里 API（已在备选里）置灰
+    open('默认委派账号类型');
+    const apiRow = rows().find((r) => r.querySelector('.cz-menu__label')!.textContent === 'API')!;
+    expect(apiRow.getAttribute('aria-disabled')).toBe('true');
+    pick('Claude 订阅');
+
+    // 备选下拉里主类型 Claude 置灰、自己 API 仍是当前项；换成 Antigravity
+    open('默认路线 备选 1 账号类型');
+    const claudeRow = rows().find((r) => r.querySelector('.cz-menu__label')!.textContent === 'Claude 订阅')!;
+    expect(claudeRow.getAttribute('aria-disabled')).toBe('true');
+    pick('Antigravity');
+    expect(lastCfg(p2).delegate.default?.fallbacks).toEqual([{ group: 'agy', model: null, effort: null }]);
+
+    // 删除
+    act(() => host.querySelector<HTMLButtonElement>('[aria-label="删除默认路线的备选 1"]')!.click());
+    const emitted = lastCfg(p2).delegate.default!;
+    expect(emitted).toEqual(base);
+    expect('fallbacks' in emitted).toBe(false);
+  });
+
+  it('备选项各自选模型与思考强度；改主类型模型时备选保留', () => {
+    const cfg = cfgWith({ ...base, fallbacks: [{ group: 'agy', model: null, effort: null }] });
+    const p = mount({ state: mkState({ config: cfg, accounts: accts }) });
+    open('默认路线 备选 1 模型');
+    pick('Gemini Neon');
+    expect(lastCfg(p).delegate.default?.fallbacks).toEqual([{ group: 'agy', model: 'neon', effort: null }]);
+
+    open('默认委派模型');
+    pick('Opus 5.5');
+    expect(lastCfg(p).delegate.default).toMatchObject({ model: 'opus', fallbacks: [{ group: 'agy', model: null, effort: null }] });
+  });
+
+  it('没有可添加的类型时隐藏「+ 添加备选账号类型」', () => {
+    mount({ state: mkState({ config: cfgWith(base), accounts: [accts[0]!] }) });
+    expect(addBtn()).toHaveLength(0);
+  });
+
+  it('代理类型行：跟随默认不显示备选区；独立路线显示并摘要带「→」备选', () => {
+    const cfg = cfgWith(base, {
+      Explore: { backend: 'agy', group: 'agy', model: 'neon', effort: 'low', fallbacks: [{ group: 'claude', model: 'opus', effort: null }] },
+    });
+    const p = mount({ state: mkState({ config: cfg, accounts: accts, agents: sampleTypes, disabledAgents: { native: [], delegate: [] } }) });
+    expect(agentRow('Explore').querySelector('.cz-sub__agent-ov')?.textContent).toContain('Antigravity · Gemini Neon · 低 → Claude 订阅 · Opus 5.5');
+
+    // 跟随默认的 Plan 展开后没有备选区
+    act(() => agentRow('Plan').querySelector<HTMLButtonElement>('.cz-sub__agent-toggle')!.click());
+    expect(agentRow('Plan').querySelector('.cz-sub__chain')).toBeNull();
+
+    // Explore 展开：删除备选后保留独立路线
+    act(() => agentRow('Explore').querySelector<HTMLButtonElement>('.cz-sub__agent-toggle')!.click());
+    expect(agentRow('Explore').textContent).toContain('备选 1');
+    act(() => host.querySelector<HTMLButtonElement>('[aria-label="删除Explore的备选 1"]')!.click());
+    expect(lastCfg(p).delegate.agents?.Explore).toEqual({ backend: 'agy', group: 'agy', model: 'neon', effort: 'low' });
+  });
+
+  it('默认路线提示说明链式回退与中途失效通知', () => {
+    mount({ state: mkState({ config: cfgWith(base), accounts: accts }) });
+    expect(host.textContent).toContain('按备选顺序换下一个类型');
+    expect(host.textContent).toContain('账号中途失效');
+  });
+});

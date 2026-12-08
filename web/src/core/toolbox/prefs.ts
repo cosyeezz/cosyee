@@ -5,9 +5,9 @@
 import { useCallback, useEffect, useState } from 'react';
 import { useMediaQuery } from '../../ui/layout/useMediaQuery';
 
-export type ToolboxToolId = 'twofa' | 'browser' | 'checkin' | 'tailnet' | 'speech' | 'files' | 'design' | 'collab';
+export type ToolboxToolId = 'twofa' | 'browser' | 'checkin' | 'tailnet' | 'speech' | 'files' | 'design' | 'collab' | 'android';
 
-const TOOL_IDS: readonly ToolboxToolId[] = ['twofa', 'browser', 'checkin', 'tailnet', 'speech', 'files', 'design', 'collab'];
+const TOOL_IDS: readonly ToolboxToolId[] = ['twofa', 'browser', 'checkin', 'tailnet', 'speech', 'files', 'design', 'collab', 'android'];
 
 export type ToolboxPlacement = Record<ToolboxToolId, boolean>;
 
@@ -16,9 +16,9 @@ export const TOOLBOX_MOBILE_QUERY = '(max-width: 600px)';
 
 export function defaultToolboxPlacement(mobile: boolean): ToolboxPlacement {
   if (mobile) {
-    return { twofa: false, browser: false, checkin: false, tailnet: false, speech: false, files: false, design: false, collab: false };
+    return { twofa: false, browser: false, checkin: false, tailnet: false, speech: false, files: false, design: false, collab: false, android: false };
   }
-  return { twofa: true, browser: true, checkin: false, tailnet: false, speech: true, files: false, design: false, collab: false };
+  return { twofa: true, browser: true, checkin: false, tailnet: false, speech: true, files: false, design: false, collab: false, android: false };
 }
 
 export function readSavedToolboxPlacement(): ToolboxPlacement | null {

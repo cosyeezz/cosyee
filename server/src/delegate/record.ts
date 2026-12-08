@@ -162,7 +162,7 @@ function parseStoredFallback(v: unknown): DelegateRunFallback | undefined {
   if (!v || typeof v !== 'object') return undefined;
   const o = v as Record<string, unknown>;
   const from = o.from && typeof o.from === 'object' ? (o.from as Record<string, unknown>) : null;
-  if (typeof o.reason !== 'string' || (o.to !== 'default' && o.to !== 'accountDefault') || !from) return undefined;
+  if (typeof o.reason !== 'string' || (o.to !== 'default' && o.to !== 'accountDefault' && o.to !== 'chain') || !from) return undefined;
   if (!isDelegateBackendId(from.backend) || typeof from.accountId !== 'string' || !from.accountId) return undefined;
   return {
     reason: o.reason,

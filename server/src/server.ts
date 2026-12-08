@@ -55,6 +55,7 @@ import { createDshAdapter } from './components/dsh.js';
 import { createGhAdapter } from './components/gh.js';
 import { GhEngine } from './gh/engine.js';
 import { createFfmpegAdapter } from './components/ffmpeg.js';
+import { createAndroidAdapter } from './components/android.js';
 import { createYtdlpAdapter } from './components/ytdlp.js';
 import { FfmpegEngine } from './video/ffmpegEngine.js';
 import { YtdlpEngine } from './video/ytdlpEngine.js';
@@ -105,7 +106,7 @@ import { AgyCli } from './delegate/agyCli.js';
 import { DelegateRecorder } from './delegate/record.js';
 import { delegateQuota } from './delegate/quota.js';
 import { setDelegatePluginDir } from './delegate/jobs.js';
-import { TAILSCALE_MODE, connectionAllowed, listenAddress, originAllowed, requestAuthorized } from './security.js';
+import { TAILSCALE_MODE, connectionAllowed, isLoopbackAddr, listenAddress, originAllowed, requestAuthorized } from './security.js';
 import { Sessions } from './sessions.js';
 import { AcpTranslatePools, translateFlavor } from './translate/acpRunner.js';
 import { createClaudeRunner } from './translate/claudeRunner.js';
@@ -135,6 +136,8 @@ import { setWorkspaceSource } from './evolve/roots.js';
 import { EvolveService } from './evolve/service.js';
 import { createClaudeOneShot, type OneShotModelFn } from './evolve/triggerEval.js';
 import { NetworkService } from './tailnet/watch.js';
+import { AndroidService } from './android/service.js';
+import { attachTunnel, tunnelPortAllowed } from './android/share.js';
 import { TailnetApi } from './tailnet/api.js';
 import { TailnetNodes } from './tailnet/nodes.js';
 import { TransferService } from './tailnet/transfer.js';
@@ -1452,6 +1455,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   const componentHome = () => (opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome());
   const ffmpegEngine = new FfmpegEngine({ rootDir: () => path.join(componentHome(), 'ffmpeg') });
   const ytdlpEngine = new YtdlpEngine({ rootDir: () => path.join(componentHome(), 'yt-dlp') });
+  const android = new AndroidService({ home: componentHome(), bindHost, peers: collabPeers });
 
   const ctx7Login = createCtx7PartLogin({
     toolkit: toolkitPackManager,
@@ -1517,6 +1521,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       createPackAdapter(officesPackManager),
       createPackAdapter(toolkitPackManager, { logins: { context7: ctx7Login } }),
       createBrowserAdapter(browserInstall, browser),
+      createAndroidAdapter(android),
       createServerAdapter({
         version: opts.version ?? readVersion(),
         custom: opts.version === undefined || opts.authToken !== undefined,
@@ -1646,6 +1651,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     network,
     tailnetNodes,
     collabPeers,
+    android,
     collabMailbox,
     transfer,
     tailnetApi: new TailnetApi(),
@@ -1693,6 +1699,8 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   const speechWss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
   // 流式语音识别：前端推 16kHz s16le PCM，服务端回传 partial / definite / final
   const sttWss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
+  // 安卓投屏隧道：裸 TCP 字节流（adb / scrcpy 视频），不压缩
+  const androidWss = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 * 1024, perMessageDeflate: false });
 
   server.on('upgrade', (req, socket, head) => {
     const reject = (code: number, text: string) => {
@@ -1707,13 +1715,23 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
         url.pathname !== '/api/browser/stream' &&
         url.pathname !== '/api/terminal/ws' &&
         url.pathname !== '/api/tts/stream' &&
-        url.pathname !== '/api/stt/stream'
+        url.pathname !== '/api/stt/stream' &&
+        url.pathname !== '/api/android/share/tunnel'
       ) {
         return reject(404, 'Not Found');
       }
       if (!hostAllowed(req.headers.host, actualPort, bindHost)) return reject(403, 'Forbidden');
       const origin = req.headers.origin;
       if (!originAllowed(typeof origin === 'string' ? origin : undefined, actualPort, bindHost)) return reject(403, 'Forbidden');
+      if (url.pathname === '/api/android/share/tunnel') {
+        // 投屏隧道：共享开关打开，且是 Tailscale 模式（对端经 tailnet 来）或本机回环
+        const loop = isLoopbackAddr(req.socket.remoteAddress);
+        if (!android.shareEnabled() || (bindHost !== TAILSCALE_MODE && !loop)) return reject(403, 'Forbidden');
+        const port = Number(url.searchParams.get('port'));
+        if (!tunnelPortAllowed(port)) return reject(400, 'Bad Request');
+        androidWss.handleUpgrade(req, socket, head, (ws) => attachTunnel(ws, port));
+        return;
+      }
       if (url.pathname === '/api/browser/stream') {
         browserWss.handleUpgrade(req, socket, head, (ws) => void browser.attach(ws, url.searchParams.get('profile')));
         return;
@@ -1828,6 +1846,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       twoFa.dispose();
       collabExecutor.stop();
       remoteBackend.dispose();
+      android.dispose();
       collabMailbox.stop();
       collabPeers.stop();
       setRemoteAgentsProvider(null);

@@ -50,7 +50,7 @@ import { sharedAgyBackend } from '../delegate/acp.js';
 import { findDiskAgent, listAgents, resolveAgent } from '../delegate/agents.js';
 import { execIssueText, guidanceTemplate, renderGuidance } from '../delegate/texts.js';
 import type { DelegateBackend } from '../delegate/backend.js';
-import { accountCandidates, delegateAvailability, fallbackRoute, resolveRoute, routeAvailability, routeBackendIds, routeDefaults, type RouteDeps } from '../delegate/routes.js';
+import { accountCandidates, delegateAvailability, fallbackRoute, nextChainGroup, resolveRoute, routeAvailability, routeBackendIds, routeDefaults, type RouteDeps } from '../delegate/routes.js';
 import { baseClaudeHome } from '../paths.js';
 import { formatSpawnCmd, recordChild } from '../childRegistry.js';
 import { apiFlagEnv, claudeEnv, killTree, killTreeSync, removePrivateSettings, resolveClaude, spawnSpec, writePrivateSettings } from './bin.js';
@@ -1137,6 +1137,8 @@ export class Runner {
               group: r.route.group,
               route: r.route,
               defaults: routeDefaults(r, agentName, parent, this.routeDeps),
+              own: r.own,
+              ...(r.chainSkipped ? { chainSkipped: r.chainSkipped } : {}),
               // 类型自己的路线不可用（未登录 / 额度用完等）、一开始就走了默认：原因与原路线给过程记录与回退说明
               ...(r.fallbackReason && r.fallbackFrom
                 ? { skipped: { reason: r.fallbackReason, from: { backend: r.fallbackFrom.backend, accountId: r.fallbackFrom.group, model: r.fallbackFrom.model ?? null } } }
@@ -1153,9 +1155,12 @@ export class Runner {
                   route: r.route,
                   defaults: routeDefaults(r, agentName, parent, this.routeDeps),
                   accountDefault: r.accountDefault,
+                  fallbackKind: r.kind,
+                  own: r.own,
                 }
               : null;
           },
+          chainInfo: (agentName, group) => nextChainGroup(cfg, agentName, group, this.routeDeps),
           account: { id: this.accountId ?? DEFAULT_ID, dir: this.accountDir ?? null },
           agents: scope(),
           readOnly: (this.applied.permissionMode ?? 'auto') === 'plan',
