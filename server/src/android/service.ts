@@ -63,6 +63,7 @@ import {
 } from './sdk.js';
 import { freeForwardPort, openLocalForward, type LocalForward } from './share.js';
 import { CARRIERS, buildShadowSysdir, normalizePhone } from './sim.js';
+import { proxyReachable, readSystemProxy } from './sysproxy.js';
 
 interface AvdSettings {
   proxy?: { enabled: boolean; url: string };
@@ -97,20 +98,26 @@ export interface AndroidServiceOpts {
   /** 备份目录，默认 ~/AvdBackups（沿用 avd-tool） */
   backupDir?: string;
   now?: () => number;
+  /** 读系统代理（测试注入），默认按平台读注册表 / scutil / gsettings */
+  systemProxy?: () => Promise<string | null>;
+  /** 试连代理端口（测试注入） */
+  proxyReachable?: (url: string) => Promise<boolean>;
 }
 
-const DEFAULT_PROXY = 'http://127.0.0.1:7890';
 const BOOT_WAIT_MS = 4 * 60_000;
 const SHARE_PORT_HOLD_MS = 60_000;
 const SHARE_GRANT_MS = 2 * 60_000;
+/** 系统代理读一次缓存多久 */
+const SYS_PROXY_TTL_MS = 30_000;
 
-export function defaultProxyUrl(env: NodeJS.ProcessEnv): string {
+/** 默认代理：先取环境变量 HTTP(S)_PROXY，再取系统代理；都没有返回 null */
+export function defaultProxyUrl(env: NodeJS.ProcessEnv, system: string | null = null): string | null {
   const raw = env.HTTPS_PROXY || env.https_proxy || env.HTTP_PROXY || env.http_proxy || '';
   try {
     const u = new URL(raw);
     if (u.protocol === 'http:' && u.port) return `http://${u.hostname}:${u.port}`;
-  } catch { /* 用默认 */ }
-  return DEFAULT_PROXY;
+  } catch { /* 用系统代理 */ }
+  return system;
 }
 
 /** 代理地址：http://[user:pass@]host:port 或 host:port；返回规范化后的写法，不合法抛错 */
@@ -154,6 +161,7 @@ export class AndroidService {
   /** 临时投屏授权截止时间（仅内存，不写盘） */
   private grantUntil = 0;
   private accelCache: { emulator: string; text: string | null } | null = null;
+  private sysProxyCache: { at: number; url: string | null } | null = null;
   /** 组件「安卓模拟器」的安装 / 更新（SDK 套件、scrcpy、Android Studio） */
   readonly installer: AndroidInstaller;
 
@@ -173,6 +181,17 @@ export class AndroidService {
       runner: this.runner,
       fetch: this.fetchFn,
     });
+  }
+
+  /** 默认代理：环境变量 → 系统代理（缓存 30 秒）；都没有为 null */
+  private async proxyDefault(): Promise<string | null> {
+    const now = this.nowFn();
+    if (!this.sysProxyCache || now - this.sysProxyCache.at > SYS_PROXY_TTL_MS) {
+      const read = this.o.systemProxy ?? (() => readSystemProxy(this.env.platform));
+      const url = await read().catch(() => null);
+      this.sysProxyCache = { at: now, url };
+    }
+    return defaultProxyUrl(this.env.env, this.sysProxyCache.url);
   }
 
   /** 正在运行的模拟器 + 本机发起的投屏数（组件面板的「使用中」、安装前检查） */
@@ -357,7 +376,7 @@ export class AndroidService {
       }
     }
     if (dirty) this.writeSettings(settings);
-    const proxyDefault = defaultProxyUrl(this.env.env);
+    const proxyDefault = (await this.proxyDefault()) ?? '';
     const avds: AndroidAvd[] = listAvds(this.avdHome()).map((r) => {
       const a = settings.avds[r.name];
       const serial = running.get(r.name) ?? null;
@@ -461,6 +480,14 @@ export class AndroidService {
     }
     const settings = this.readSettings();
     const a = settings.avds[name];
+    if (a?.proxy?.enabled && a.proxy.url) {
+      const reachable = this.o.proxyReachable ?? ((u: string) => proxyReachable(u));
+      if (!(await reachable(a.proxy.url))) {
+        const sys = await this.proxyDefault();
+        const hint = sys && sys !== a.proxy.url ? `；当前系统代理是 ${sys}，清空地址保存即可改用` : '；检查代理软件是否在运行，或关掉代理';
+        throw new Error(`代理 ${a.proxy.url} 连不上，模拟器会上不了网${hint}`);
+      }
+    }
     let sysdir: string | null = null;
     if (a?.phone || a?.carrier) {
       const rel = rec.config.get('image.sysdir.1');
@@ -593,9 +620,10 @@ export class AndroidService {
     });
   }
 
-  setProxy(name: string, p: { enabled: boolean; url: string }): void {
+  async setProxy(name: string, p: { enabled: boolean; url: string }): Promise<void> {
     this.requireAvd(name);
-    const url = p.url.trim() ? normalizeProxy(p.url) : defaultProxyUrl(this.env.env);
+    const url = p.url.trim() ? normalizeProxy(p.url) : ((await this.proxyDefault()) ?? '');
+    if (p.enabled && !url) throw new Error('没读到系统代理，请填写代理地址，如 http://127.0.0.1:7890');
     this.updateAvdSettings(name, (a) => {
       a.proxy = { enabled: p.enabled, url };
     });

@@ -125,7 +125,7 @@ export async function androidRoutes(c: AndroidRouteCtx): Promise<void> {
           break;
         case 'proxy':
           if (typeof body.enabled !== 'boolean') throw new HttpError(400, 'enabled 必须是布尔值');
-          svc.setProxy(name, { enabled: body.enabled, url: typeof body.url === 'string' ? body.url : '' });
+          await svc.setProxy(name, { enabled: body.enabled, url: typeof body.url === 'string' ? body.url : '' });
           break;
         default:
           throw new HttpError(404, '未找到');

@@ -22,6 +22,8 @@ import { hostId, packageXml, parseManifest, pickSuite, minEmulatorFor, REPO_URL,
 import { compareVersions, revisionFromXml, sdkRoot, avdHome, packageDir, readPackageRevision } from './sdk.js';
 import type { Runner } from './download.js';
 import { defaultProxyUrl, normalizeProxy } from './service.js';
+import { parseGsettingsProxy, parseScutilProxy, parseWinProxyServer, parseWinRegProxy, proxyReachable, readSystemProxy } from './sysproxy.js';
+import net from 'node:net';
 import { checkAdbFirstRequest, freeForwardPort, tunnelPortAllowed } from './share.js';
 import {
   buildShadowSysdir,
@@ -319,9 +321,51 @@ describe('代理地址', () => {
     expect(() => normalizeProxy('http://a b:1')).toThrow();
   });
 
-  it('默认代理取环境变量', () => {
-    expect(defaultProxyUrl({ HTTPS_PROXY: 'http://10.0.0.2:3128' })).toBe('http://10.0.0.2:3128');
-    expect(defaultProxyUrl({})).toBe('http://127.0.0.1:7890');
+  it('默认代理先取环境变量，再取系统代理，都没有为 null', () => {
+    expect(defaultProxyUrl({ HTTPS_PROXY: 'http://10.0.0.2:3128' }, 'http://127.0.0.1:10808')).toBe('http://10.0.0.2:3128');
+    expect(defaultProxyUrl({}, 'http://127.0.0.1:10808')).toBe('http://127.0.0.1:10808');
+    expect(defaultProxyUrl({ HTTPS_PROXY: 'socks5://127.0.0.1:1080' }, null)).toBeNull();
+    expect(defaultProxyUrl({})).toBeNull();
+  });
+
+  it('解析 Windows 注册表系统代理', () => {
+    const reg = (enable: string, server: string) =>
+      `\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\r\n    ProxyEnable    REG_DWORD    ${enable}\r\n    ProxyServer    REG_SZ    ${server}\r\n    ProxyOverride    REG_SZ    <local>\r\n`;
+    expect(parseWinRegProxy(reg('0x1', '127.0.0.1:10808'))).toBe('http://127.0.0.1:10808');
+    expect(parseWinRegProxy(reg('0x0', '127.0.0.1:10808'))).toBeNull();
+    expect(parseWinRegProxy('    ProxyEnable    REG_DWORD    0x1\r\n')).toBeNull();
+    expect(parseWinProxyServer('http=127.0.0.1:7890;https=127.0.0.1:7891;socks=127.0.0.1:7892')).toBe('http://127.0.0.1:7890');
+    expect(parseWinProxyServer('https=proxy.local:8443;socks=127.0.0.1:1080')).toBe('http://proxy.local:8443');
+    expect(parseWinProxyServer('socks=127.0.0.1:1080')).toBeNull();
+    expect(parseWinProxyServer('http://127.0.0.1:8080/')).toBe('http://127.0.0.1:8080');
+    expect(parseWinProxyServer('127.0.0.1')).toBeNull();
+  });
+
+  it('解析 macOS scutil 与 GNOME gsettings 系统代理', () => {
+    const mac = '<dictionary> {\n  HTTPEnable : 0\n  HTTPSEnable : 1\n  HTTPSPort : 7890\n  HTTPSProxy : 127.0.0.1\n  SOCKSEnable : 1\n}\n';
+    expect(parseScutilProxy(mac)).toBe('http://127.0.0.1:7890');
+    expect(parseScutilProxy('<dictionary> {\n  HTTPEnable : 1\n  HTTPPort : 8080\n  HTTPProxy : 10.0.0.1\n}\n')).toBe('http://10.0.0.1:8080');
+    expect(parseScutilProxy('<dictionary> {\n  ProxyAutoConfigEnable : 1\n}\n')).toBeNull();
+    expect(parseGsettingsProxy("'manual'\n", "'127.0.0.1'\n", '7890\n')).toBe('http://127.0.0.1:7890');
+    expect(parseGsettingsProxy("'none'\n", "'127.0.0.1'\n", '7890\n')).toBeNull();
+    expect(parseGsettingsProxy("'manual'\n", "''\n", '0\n')).toBeNull();
+  });
+
+  it('readSystemProxy 读失败返回 null', async () => {
+    const fail = (async () => ({ code: 1, stdout: '', stderr: 'x', timedOut: false })) as unknown as Runner;
+    expect(await readSystemProxy('win32', fail)).toBeNull();
+    const ok = (async () => ({ code: 0, stdout: '    ProxyEnable    REG_DWORD    0x1\n    ProxyServer    REG_SZ    127.0.0.1:10808\n', stderr: '', timedOut: false })) as unknown as Runner;
+    expect(await readSystemProxy('win32', ok)).toBe('http://127.0.0.1:10808');
+  });
+
+  it('proxyReachable 试连端口', async () => {
+    const server = net.createServer((s) => s.destroy());
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+    const port = (server.address() as net.AddressInfo).port;
+    expect(await proxyReachable(`http://127.0.0.1:${port}`)).toBe(true);
+    await new Promise<void>((r) => server.close(() => r()));
+    expect(await proxyReachable(`http://127.0.0.1:${port}`, 1000)).toBe(false);
+    expect(await proxyReachable('not a url')).toBe(false);
   });
 });
 
@@ -596,6 +640,48 @@ describe('远程管理、临时投屏授权与开机信号', () => {
     bootVal = '1';
     const s2 = await svc.state();
     expect(s2.avds[0]).toMatchObject({ name: 'Dev1', running: true, serial: 'emulator-5554', booted: true });
+    svc.dispose();
+  });
+
+  it('代理默认值跟随系统代理，启动前试连不通就拦下并提示系统代理', async () => {
+    const home = tmp();
+    const sdk = path.join(home, 'sdk');
+    const avdDir = path.join(home, '.android', 'avd');
+    fs.mkdirSync(path.join(sdk, 'platform-tools'), { recursive: true });
+    fs.mkdirSync(path.join(sdk, 'emulator'), { recursive: true });
+    fs.writeFileSync(path.join(sdk, 'platform-tools', 'adb'), '');
+    fs.writeFileSync(path.join(sdk, 'emulator', 'emulator'), '');
+    createAvd(avdDir, { name: 'Dev1', preset: PRESETS[0]!, sysdir: 'system-images/android-37.0/google_apis_playstore/arm64-v8a/' });
+    const runner = (async () => ({ code: 0, stdout: 'List of devices attached\n', stderr: '', timedOut: false })) as unknown as Runner;
+    let system: string | null = 'http://127.0.0.1:10808';
+    let reads = 0;
+    let now = 0;
+    const svc = new AndroidService({
+      home,
+      bindHost: '127.0.0.1',
+      sdkEnv: { platform: 'linux', env: { ANDROID_HOME: sdk, ANDROID_AVD_HOME: avdDir, PATH: '' }, home },
+      runner,
+      now: () => now,
+      systemProxy: async () => { reads++; return system; },
+      proxyReachable: async (u) => u === 'http://127.0.0.1:10808',
+    });
+    expect((await svc.state()).avds[0]!.proxy).toEqual({ enabled: false, url: 'http://127.0.0.1:10808' });
+    await svc.state();
+    expect(reads).toBe(1); // 30 秒内用缓存
+
+    await svc.setProxy('Dev1', { enabled: true, url: 'http://127.0.0.1:7890' });
+    await expect(svc.start('Dev1')).rejects.toThrow('代理 http://127.0.0.1:7890 连不上，模拟器会上不了网；当前系统代理是 http://127.0.0.1:10808');
+
+    // 清空地址保存 = 取系统代理
+    await svc.setProxy('Dev1', { enabled: true, url: '' });
+    expect((await svc.state()).avds[0]!.proxy).toEqual({ enabled: true, url: 'http://127.0.0.1:10808' });
+
+    // 系统代理关了：开代理又不填地址就报错，关代理可以
+    system = null;
+    now = 31_000;
+    await expect(svc.setProxy('Dev1', { enabled: true, url: '' })).rejects.toThrow('没读到系统代理');
+    await svc.setProxy('Dev1', { enabled: false, url: '' });
+    expect((await svc.state()).avds[0]!.proxy).toEqual({ enabled: false, url: '' });
     svc.dispose();
   });
 
