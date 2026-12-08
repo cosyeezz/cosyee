@@ -114,6 +114,8 @@ export interface AndroidState {
   carriers: AndroidCarrier[];
   /** 正在进行的长操作（启动、关机、克隆、备份、恢复），key 为 AVD 名 */
   busy: Record<string, string>;
+  /** 本机默认路由走代理软件的 TUN 网卡（全局代理），模拟器不开代理也会走它；没有为 null */
+  hostTun?: { iface: string; procs: string[] } | null;
 }
 
 export interface AndroidShareDevice {

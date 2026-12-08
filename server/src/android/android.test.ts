@@ -22,7 +22,20 @@ import { hostId, packageXml, parseManifest, pickSuite, minEmulatorFor, REPO_URL,
 import { compareVersions, revisionFromXml, sdkRoot, avdHome, packageDir, readPackageRevision } from './sdk.js';
 import type { Runner } from './download.js';
 import { defaultProxyUrl, normalizeProxy } from './service.js';
-import { parseGsettingsProxy, parseScutilProxy, parseWinProxyServer, parseWinRegProxy, proxyReachable, readSystemProxy } from './sysproxy.js';
+import {
+  defaultRouteIface,
+  hostTunFrom,
+  isTunnelIface,
+  parseGsettingsProxy,
+  parseLinuxDefaultRouteIface,
+  parseMacDefaultRouteIface,
+  parseScutilProxy,
+  parseWinDefaultRouteIp,
+  parseWinProxyServer,
+  parseWinRegProxy,
+  proxyReachable,
+  readSystemProxy,
+} from './sysproxy.js';
 import net from 'node:net';
 import { checkAdbFirstRequest, freeForwardPort, tunnelPortAllowed } from './share.js';
 import {
@@ -358,6 +371,39 @@ describe('代理地址', () => {
     expect(await readSystemProxy('win32', ok)).toBe('http://127.0.0.1:10808');
   });
 
+  it('识别本机全局代理（默认路由走代理软件的 TUN）', async () => {
+    const win = [
+      'Active Routes:',
+      'Network Destination        Netmask          Gateway       Interface  Metric',
+      '          0.0.0.0          0.0.0.0      192.168.3.1      192.168.3.3     25',
+      '          0.0.0.0          0.0.0.0       172.18.0.2       172.18.0.1      0',
+      '===========================================================================',
+    ].join('\r\n');
+    expect(parseWinDefaultRouteIp(win)).toBe('172.18.0.1');
+    expect(parseWinDefaultRouteIp('Active Routes:\r\n  None\r\n')).toBeNull();
+    expect(parseMacDefaultRouteIface('   route to: default\ndestination: default\n  interface: utun4\n')).toBe('utun4');
+    expect(parseLinuxDefaultRouteIface('default via 192.168.1.1 dev eth0 proto dhcp metric 100\ndefault dev tun0 scope link\n')).toBe('tun0');
+
+    const nic = (address: string, mac: string): os.NetworkInterfaceInfo =>
+      ({ address, mac, internal: false, family: 'IPv4', netmask: '255.255.255.0', cidr: null }) as os.NetworkInterfaceInfo;
+    const ifaces = {
+      singbox_tun: [nic('172.18.0.1', '00:00:00:00:00:00')],
+      以太网: [nic('192.168.3.3', '04:42:1a:a8:be:bb')],
+      Mihomo: [nic('198.18.0.1', '00:00:00:00:00:00')],
+    };
+    expect(isTunnelIface('singbox_tun', ifaces)).toBe(true);
+    expect(isTunnelIface('Mihomo', ifaces)).toBe(true);
+    expect(isTunnelIface('utun4', {})).toBe(true);
+    expect(isTunnelIface('以太网', ifaces)).toBe(false);
+    expect(hostTunFrom('singbox_tun', ['sing-box'], ifaces)).toEqual({ iface: 'singbox_tun', procs: ['sing-box'] });
+    expect(hostTunFrom('singbox_tun', [], ifaces)).toBeNull(); // 没有代理软件（如普通 VPN）不算
+    expect(hostTunFrom('以太网', ['sing-box'], ifaces)).toBeNull(); // 只开系统代理、没开 TUN
+    expect(hostTunFrom(null, ['sing-box'], ifaces)).toBeNull();
+
+    const run = (async () => ({ code: 0, stdout: win, stderr: '', timedOut: false })) as unknown as Runner;
+    expect(await defaultRouteIface('win32', run, ifaces)).toBe('singbox_tun');
+  });
+
   it('proxyReachable 试连端口', async () => {
     const server = net.createServer((s) => s.destroy());
     await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
@@ -664,8 +710,11 @@ describe('远程管理、临时投屏授权与开机信号', () => {
       now: () => now,
       systemProxy: async () => { reads++; return system; },
       proxyReachable: async (u) => u === 'http://127.0.0.1:10808',
+      hostTun: async () => ({ iface: 'singbox_tun', procs: ['sing-box'] }),
     });
-    expect((await svc.state()).avds[0]!.proxy).toEqual({ enabled: false, url: 'http://127.0.0.1:10808' });
+    const s0 = await svc.state();
+    expect(s0.avds[0]!.proxy).toEqual({ enabled: false, url: 'http://127.0.0.1:10808' });
+    expect(s0.hostTun).toEqual({ iface: 'singbox_tun', procs: ['sing-box'] });
     await svc.state();
     expect(reads).toBe(1); // 30 秒内用缓存
 

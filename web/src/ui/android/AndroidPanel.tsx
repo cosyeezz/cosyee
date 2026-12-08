@@ -683,6 +683,13 @@ export default function AndroidPanel({ open, onClose, client = defaultClient, mo
                   })}
                 />
               </form>
+              {state?.hostTun && (
+                <div className={`cz-tn-hint${a.proxy.enabled ? ' is-bad' : ''}`}>
+                  {a.proxy.enabled
+                    ? `本机已开全局代理（${state.hostTun.procs.join('、')}，网卡 ${state.hostTun.iface}），模拟器不开代理也会走它；开着模拟器代理会让 HTTPS 网页打不开，建议关掉。`
+                    : `本机已开全局代理（${state.hostTun.procs.join('、')}，网卡 ${state.hostTun.iface}），模拟器不用开代理。`}
+                </div>
+              )}
               {a.running && !a.startedByCosyee && (a.phoneNumber || a.carrier) && (
                 <div className="cz-tn-hint">这台是在 Cosyee 外面启动的，号码和运营商要由 Cosyee 重新启动后才生效。</div>
               )}

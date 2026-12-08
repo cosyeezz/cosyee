@@ -63,7 +63,8 @@ import {
 } from './sdk.js';
 import { freeForwardPort, openLocalForward, type LocalForward } from './share.js';
 import { CARRIERS, buildShadowSysdir, normalizePhone } from './sim.js';
-import { proxyReachable, readSystemProxy } from './sysproxy.js';
+import { defaultRouteIface, hostTunFrom, proxyReachable, readSystemProxy } from './sysproxy.js';
+import { detectProxyProcs } from '../tailnet/paths.js';
 
 interface AvdSettings {
   proxy?: { enabled: boolean; url: string };
@@ -102,6 +103,8 @@ export interface AndroidServiceOpts {
   systemProxy?: () => Promise<string | null>;
   /** 试连代理端口（测试注入） */
   proxyReachable?: (url: string) => Promise<boolean>;
+  /** 检测本机全局代理 TUN（测试注入） */
+  hostTun?: () => Promise<AndroidState['hostTun']>;
 }
 
 const BOOT_WAIT_MS = 4 * 60_000;
@@ -162,6 +165,7 @@ export class AndroidService {
   private grantUntil = 0;
   private accelCache: { emulator: string; text: string | null } | null = null;
   private sysProxyCache: { at: number; url: string | null } | null = null;
+  private hostTunCache: { at: number; value: AndroidState['hostTun'] } | null = null;
   /** 组件「安卓模拟器」的安装 / 更新（SDK 套件、scrcpy、Android Studio） */
   readonly installer: AndroidInstaller;
 
@@ -192,6 +196,21 @@ export class AndroidService {
       this.sysProxyCache = { at: now, url };
     }
     return defaultProxyUrl(this.env.env, this.sysProxyCache.url);
+  }
+
+  /** 本机全局代理（TUN），缓存 30 秒；读失败当作没有 */
+  private async hostTun(): Promise<AndroidState['hostTun']> {
+    const now = this.nowFn();
+    if (!this.hostTunCache || now - this.hostTunCache.at > SYS_PROXY_TTL_MS) {
+      const read =
+        this.o.hostTun ??
+        (async () => {
+          const [iface, procs] = await Promise.all([defaultRouteIface(this.env.platform), detectProxyProcs(this.env.platform)]);
+          return hostTunFrom(iface, procs, os.networkInterfaces());
+        });
+      this.hostTunCache = { at: now, value: await read().catch(() => null) };
+    }
+    return this.hostTunCache.value;
   }
 
   /** 正在运行的模拟器 + 本机发起的投屏数（组件面板的「使用中」、安装前检查） */
@@ -415,6 +434,7 @@ export class AndroidService {
       presets: PRESETS,
       carriers: CARRIERS,
       busy: Object.fromEntries(this.busy),
+      hostTun: await this.hostTun(),
     };
   }
 

@@ -2,6 +2,7 @@
 // Windows：注册表 Internet Settings；macOS：scutil --proxy；Linux：GNOME gsettings。PAC 自动配置不解析。
 
 import net from 'node:net';
+import os from 'node:os';
 import { runProcess } from '../video/proc.js';
 
 const READ_TIMEOUT_MS = 3000;
@@ -88,6 +89,70 @@ export async function readSystemProxy(platform: NodeJS.Platform, run: Run = runP
     /* 命令不存在等 */
   }
   return null;
+}
+
+// ---------- 本机全局代理（TUN）----------
+
+/** Windows `route print -4 0.0.0.0`：取 Metric 最小的默认路由所在网卡的 IP */
+export function parseWinDefaultRouteIp(out: string): string | null {
+  let best: { ip: string; metric: number } | null = null;
+  for (const line of out.split(/\r?\n/)) {
+    const m = /^\s*0\.0\.0\.0\s+0\.0\.0\.0\s+\S+\s+(\d+\.\d+\.\d+\.\d+)\s+(\d+)\s*$/.exec(line);
+    if (m && (!best || Number(m[2]) < best.metric)) best = { ip: m[1]!, metric: Number(m[2]) };
+  }
+  return best?.ip ?? null;
+}
+
+/** macOS `route -n get default` 的 interface 行 */
+export function parseMacDefaultRouteIface(out: string): string | null {
+  return /^\s*interface:\s*(\S+)\s*$/m.exec(out)?.[1] ?? null;
+}
+
+/** Linux `ip -4 route show default`：取 metric 最小（缺省为 0）那条的 dev */
+export function parseLinuxDefaultRouteIface(out: string): string | null {
+  let best: { dev: string; metric: number } | null = null;
+  for (const line of out.split('\n')) {
+    const dev = /\bdev\s+(\S+)/.exec(line)?.[1];
+    if (!dev) continue;
+    const metric = Number(/\bmetric\s+(\d+)/.exec(line)?.[1] ?? 0);
+    if (!best || metric < best.metric) best = { dev, metric };
+  }
+  return best?.dev ?? null;
+}
+
+type Ifaces = NodeJS.Dict<os.NetworkInterfaceInfo[]>;
+
+/** 网卡是不是 TUN 隧道：没有 MAC（全 0）且不是回环，或名字像 tun / utun */
+export function isTunnelIface(name: string, ifaces: Ifaces): boolean {
+  if (/^(utun|tun)\d*$|tun$|_tun|wintun/i.test(name)) return true;
+  const addrs = ifaces[name] ?? [];
+  return addrs.length > 0 && addrs.every((a) => !a.internal && a.mac === '00:00:00:00:00:00');
+}
+
+/** 本机默认路由走的网卡名；读失败返回 null */
+export async function defaultRouteIface(platform: NodeJS.Platform, run: Run = runProcess, ifaces: Ifaces = os.networkInterfaces()): Promise<string | null> {
+  const out = async (cmd: string, args: string[]) => {
+    const r = await run(cmd, args, { timeoutMs: READ_TIMEOUT_MS });
+    return r.code === 0 && !r.timedOut ? r.stdout : '';
+  };
+  try {
+    if (platform === 'win32') {
+      const ip = parseWinDefaultRouteIp(await out('route', ['print', '-4', '0.0.0.0']));
+      if (!ip) return null;
+      return Object.entries(ifaces).find(([, v]) => v?.some((a) => a.address === ip))?.[0] ?? null;
+    }
+    if (platform === 'darwin') return parseMacDefaultRouteIface(await out('route', ['-n', 'get', 'default']));
+    if (platform === 'linux') return parseLinuxDefaultRouteIface(await out('ip', ['-4', 'route', 'show', 'default']));
+  } catch {
+    /* 命令不存在等 */
+  }
+  return null;
+}
+
+/** 默认路由走 TUN 网卡且有代理软件在跑 = 本机全局代理；否则 null */
+export function hostTunFrom(iface: string | null, procs: string[], ifaces: Ifaces): { iface: string; procs: string[] } | null {
+  if (!iface || procs.length === 0 || !isTunnelIface(iface, ifaces)) return null;
+  return { iface, procs };
 }
 
 /** 试连代理的 TCP 端口；能连上返回 true */
