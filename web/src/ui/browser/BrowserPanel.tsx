@@ -56,9 +56,13 @@ export interface BrowserPanelProps {
   onPopout?: () => void;
   /** 独立窗口模式：停靠回主窗口；主窗口没有响应时返回 false */
   onDock?: () => Promise<boolean>;
+  /** 当前页面连的是别的机器（bootstrap.remote）：浏览器跑在那台机器上，「窗口登录」「安装」只能在那台机器上操作，这里置灰并说明 */
+  remote?: boolean;
 }
 
-export function BrowserPanel({ mode = 'panel', onClose, onPick, link, onPopout, onDock }: BrowserPanelProps) {
+const REMOTE_ONLY = '浏览器装在这个页面所连的机器上，只能在那台机器上操作';
+
+export function BrowserPanel({ mode = 'panel', onClose, onPick, link, onPopout, onDock, remote = false }: BrowserPanelProps) {
   const isWindow = mode === 'window';
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const narrow = useMediaQuery(NARROW_QUERY) && !isWindow;
@@ -464,9 +468,9 @@ export function BrowserPanel({ mode = 'panel', onClose, onPick, link, onPopout, 
         <button
           type="button"
           className="cz-br__btn cz-br__pick"
-          title="在独立的 Chrome 窗口里登录（Google 等网站不允许在内置浏览器里登录）；登录好后点「登录完成」回到这里"
+          title={remote ? `窗口登录：${REMOTE_ONLY}` : '在独立的 Chrome 窗口里登录（Google 等网站不允许在内置浏览器里登录）；登录好后点「登录完成」回到这里'}
           aria-label="窗口登录"
-          disabled={!installed || inWindow || windowBusy}
+          disabled={remote || !installed || inWindow || windowBusy}
           onClick={() => void openWindow()}
         >
           <Icon name="open-external" size={15} />
@@ -524,7 +528,8 @@ export function BrowserPanel({ mode = 'panel', onClose, onPick, link, onPopout, 
           <div className="cz-br__empty">
             <Icon name="globe" size={28} />
             <p>内置浏览器还没有安装（cosyee 专用的 Chrome，登录状态会一直保存）。</p>
-            <button type="button" className="cz-br__action is-primary" disabled={installing} onClick={() => void install()}>
+            {remote && <p className="cz-br__note">{REMOTE_ONLY}，在这里不能安装。</p>}
+            <button type="button" className="cz-br__action is-primary" disabled={remote || installing} title={remote ? REMOTE_ONLY : undefined} onClick={() => void install()}>
               {installing ? '正在安装…' : '安装'}
             </button>
           </div>

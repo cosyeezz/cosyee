@@ -19,6 +19,7 @@ export interface ToolboxMenuProps {
   /** 某个工具当前是否已打开（用于行高亮提示） */
   activeTool?: ToolboxToolId | null;
   /** 内联渲染模式（供 dev 展示页直接嵌入容器，不走 Portal） */
+  hasTitlebar?: boolean;
   inline?: boolean;
   /** 禁止点击外部自动关闭（dev 页调试用） */
   disableOutsideClose?: boolean;
@@ -50,6 +51,7 @@ export function ToolboxMenu({
   onSelectTool,
   checkinDot = false,
   activeTool = null,
+  hasTitlebar = false,
   inline = false,
   disableOutsideClose = false,
 }: ToolboxMenuProps) {
@@ -157,11 +159,11 @@ export function ToolboxMenu({
                 {showDot && <span className="cz-tbox-dot" aria-label="今日有待签到账号" />}
               </span>
               <span className="cz-tbox-name">{tool.name}</span>
-              <MiniSwitch
+              {!(hasTitlebar && (tool.id === 'files' || tool.id === 'collab')) && <MiniSwitch
                 checked={inTopbar}
                 onChange={(next) => onToggleTopbar(tool.id, next)}
                 label={`将${tool.name}显示在顶栏`}
-              />
+              />}
             </div>
           );
         })}

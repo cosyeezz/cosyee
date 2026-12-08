@@ -468,6 +468,7 @@ pub fn run() {
         qrscan::qr_scan_screen,
         browserwin::browser_window,
         localremote::local_remote,
+        localremote::local_send_files,
         qrscan::qr_overlay_init,
         qrscan::qr_overlay_ready,
         qrscan::qr_overlay_crop,

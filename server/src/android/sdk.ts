@@ -83,10 +83,10 @@ export function compareVersions(a: string, b: string): number {
   return 0;
 }
 
-/** 在 PATH 里找可执行文件 */
+/** 在 PATH 里找可执行文件（按当前系统的分隔符拆：Windows 盘符里的冒号不能当分隔符） */
 export function findOnPath(name: string, e: SdkEnv): string | null {
   const raw = e.env.PATH ?? e.env.Path ?? '';
-  const sep = e.platform === 'win32' ? ';' : ':';
+  const sep = e.platform === 'win32' || process.platform === 'win32' ? ';' : ':';
   const file = exeName(name, e.platform);
   const extra = e.platform === 'darwin' ? ['/opt/homebrew/bin', '/usr/local/bin'] : [];
   for (const dir of [...raw.split(sep), ...extra]) {

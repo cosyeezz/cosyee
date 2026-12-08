@@ -78,6 +78,9 @@
   // 原生流程见 src-tauri/src/localremote.rs；远程页面开放了 local_remote 命令（capabilities/remote.json）。
   if (!mobile && !isHome && window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke) {
     window.__cosyeeLocalRemote = {
+      sendFiles: function (target, peer) {
+        return window.__TAURI__.core.invoke('local_send_files', { target: target, peer: peer });
+      },
       request: function (method, path, body) {
         var T = window.__TAURI__;
         if (!T || !T.core || !T.core.invoke) return Promise.reject(new Error('当前环境不支持本机远程连接转发'));
@@ -257,9 +260,8 @@
     twofa: '<path d="M12 3.2 5.2 6v5.2c0 4.5 2.9 7.8 6.8 9.3 3.9-1.5 6.8-4.8 6.8-9.3V6z"/><circle cx="12" cy="10" r="2"/><path d="M12 12v4.2M12 14.5h1.8"/>',
     checkin: '<rect x="3.75" y="5.25" width="16.5" height="15" rx="2.7"/><path d="M8.25 3.15v3.75M15.75 3.15v3.75M3.75 10.5h16.5"/><path d="M8.7 15.3l2.25 2.25 4.35-4.5"/>',
     tailnet: '<g fill="currentColor" stroke="none"><circle cx="4.5" cy="4.5" r="2.78" fill-opacity=".32"/><circle cx="12" cy="4.5" r="2.78" fill-opacity=".32"/><circle cx="19.5" cy="4.5" r="2.78" fill-opacity=".32"/><circle cx="4.5" cy="12" r="2.78" fill-opacity="1"/><circle cx="12" cy="12" r="2.78" fill-opacity="1"/><circle cx="19.5" cy="12" r="2.78" fill-opacity="1"/><circle cx="4.5" cy="19.5" r="2.78" fill-opacity=".32"/><circle cx="12" cy="19.5" r="2.78" fill-opacity="1"/><circle cx="19.5" cy="19.5" r="2.78" fill-opacity=".32"/></g>',
-    collab: '<path d="M4.5 8h14M15 4.5 18.5 8 15 11.5"/><path d="M19.5 16h-14M9 12.5 5.5 16 9 19.5"/>',
     android: '<rect x="6.4" y="2.6" width="11.2" height="18.8" rx="2.4"/><path d="M10.5 5.8h3"/><circle cx="12" cy="17.9" r=".7" fill="currentColor" stroke="none"/>',
-    transfer: '<path d="M7.5 19.5v-15M3.9 8.1 7.5 4.5l3.6 3.6"/><path d="M16.5 4.5v15M12.9 15.9l3.6 3.6 3.6-3.6"/>',
+    waveform: '<path d="M3.75 10.5v3M7.9 6.75v10.5M12 3.75v16.5M16.1 7.5v9M20.25 10.2v3.6"/>',
     palette: '<path d="M12 3.3a8.7 8.7 0 1 0 0 17.4h1.2a2.1 2.1 0 0 0 2.1-2.1c0-.6-.2-1.1-.6-1.5a2 2 0 0 1 1.5-3.2h1.6A2.9 2.9 0 0 0 20.7 11c0-4.4-3.9-7.7-8.7-7.7z"/><circle cx="8.1" cy="9.9" r="1.05" fill="currentColor" stroke="none"/><circle cx="12" cy="7.65" r="1.05" fill="currentColor" stroke="none"/><circle cx="15.9" cy="9.9" r="1.05" fill="currentColor" stroke="none"/><circle cx="8.25" cy="14.4" r="1.05" fill="currentColor" stroke="none"/>',
     toolbox: '<rect x="3.3" y="7.8" width="17.4" height="12" rx="2.4"/><path d="M9 7.8V5.7a1.5 1.5 0 0 1 1.5-1.5h3a1.5 1.5 0 0 1 1.5 1.5v2.1"/><path d="M3.3 12.9h6.6M14.1 12.9h6.6"/><rect x="9.9" y="11.4" width="4.2" height="3" rx=".9"/>'
   };
@@ -427,6 +429,15 @@
     if (s && !sameOrigin(s.url)) location.href = s.url.replace(/\/+$/, '') + '/' + carryQuery();
   }
 
+  window.__cosyeeGoServer = function (url) {
+    if (typeof url !== 'string') return;
+    try {
+      var parsed = new URL(url);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') goServer({ url: parsed.href });
+    } catch (_) {}
+  };
+  window.__cosyeeOpenServerList = function () { goList(); };
+
   function build() {
     host = document.createElement('cosyee-titlebar');
     root = host.attachShadow({ mode: 'open' });
@@ -457,10 +468,9 @@
         + '<button class="ib" id="g" aria-label="GitHub" title="GitHub 项目主页">' + icon('github') + '</button>'
         + '<button class="ib" id="k" aria-label="每日签到" aria-pressed="false" title="每日签到" hidden>' + icon('checkin') + '<span class="dot" hidden></span></button>'
         + '<button class="ib" id="n" aria-label="Tailscale" aria-pressed="false" title="Tailscale" hidden>' + icon('tailnet') + '</button>'
-        + '<button class="ib" id="f" aria-label="文件传输" aria-pressed="false" title="文件传输" hidden>' + icon('transfer') + '</button>'
         + '<button class="ib" id="d" aria-label="设计系统" aria-pressed="false" title="设计系统" hidden>' + icon('palette') + '</button>'
-        + '<button class="ib" id="o" aria-label="跨机协同" aria-pressed="false" title="跨机协同" hidden>' + icon('collab') + '</button>'
         + '<button class="ib" id="a" aria-label="安卓模拟器" aria-pressed="false" title="安卓模拟器" hidden>' + icon('android') + '</button>'
+        + '<button class="ib" id="s" aria-label="语音用量" aria-pressed="false" aria-haspopup="dialog" title="语音用量" hidden>' + icon('waveform') + '<span class="dot" hidden></span></button>'
         + '<button class="ib" id="x" aria-label="工具箱" aria-pressed="false" aria-haspopup="menu" aria-expanded="false" title="工具箱">' + icon('toolbox') + '<span class="dot" hidden></span></button>'
         + '</div>';
     }
@@ -488,7 +498,16 @@
     var crumb = root.getElementById('c');
     if (crumb) {
       syncCrumb();
-      crumb.onclick = function () { toggleServers(); };
+      crumb.onclick = function () {
+        var rect = crumb.getBoundingClientRect();
+        if (window.dispatchEvent(new CustomEvent('cosyee:servers-menu', {
+          cancelable: true,
+          detail: { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom }
+        }))) toggleServers();
+      };
+      window.addEventListener('cosyee:servers-menu-state', function (e) {
+        crumb.setAttribute('aria-expanded', String(!!(e.detail && e.detail.open)));
+      });
       root.getElementById('nx').onclick = function () { toggleServers(false); goServer(nextServer()); };
       smenu.addEventListener('keydown', onServersKey);
     }
@@ -540,8 +559,8 @@
     }
     var checkinBtn = root.getElementById('k');
     var toolboxBtn = root.getElementById('x');
-    // Tailscale（n）、文件传输（f）、设计系统（d）、跨机协同（o）与安卓模拟器（a）：点按派发事件，页面回报打开状态
-    var extraBtns = { tailnet: root.getElementById('n'), files: root.getElementById('f'), design: root.getElementById('d'), collab: root.getElementById('o'), android: root.getElementById('a') };
+    // Tailscale（n）、设计系统（d）与安卓模拟器（a）：点按派发事件，页面回报打开状态
+    var extraBtns = { tailnet: root.getElementById('n'), design: root.getElementById('d'), android: root.getElementById('a') };
     Object.keys(extraBtns).forEach(function (id) {
       var btn = extraBtns[id];
       if (!btn) return;
@@ -550,6 +569,16 @@
         btn.setAttribute('aria-pressed', String(!!(e.detail && e.detail.open)));
       });
     });
+    // 语音用量（s）：页面收下 cosyee:speech 就切换面板；旧页面不认这个事件时退回 cosyee:speech-usage（只打开）
+    var speechBtn = root.getElementById('s');
+    if (speechBtn) {
+      speechBtn.onclick = function () {
+        if (window.dispatchEvent(new CustomEvent('cosyee:speech', { cancelable: true }))) window.dispatchEvent(new CustomEvent('cosyee:speech-usage'));
+      };
+      window.addEventListener('cosyee:speech-state', function (e) {
+        speechBtn.setAttribute('aria-pressed', String(!!(e.detail && e.detail.open)));
+      });
+    }
     if (checkinBtn) {
       checkinBtn.onclick = function () { window.dispatchEvent(new CustomEvent('cosyee:checkin')); };
       window.addEventListener('cosyee:checkin-state', function (e) {
@@ -571,10 +600,14 @@
           if (browserBtn) browserBtn.hidden = !p.browser;
           if (checkinBtn) checkinBtn.hidden = !p.checkin;
           if (extraBtns.tailnet) extraBtns.tailnet.hidden = !p.tailnet;
-          if (extraBtns.files) extraBtns.files.hidden = !p.files;
           if (extraBtns.design) extraBtns.design.hidden = !p.design;
-          if (extraBtns.collab) extraBtns.collab.hidden = !p.collab;
           if (extraBtns.android) extraBtns.android.hidden = !p.android;
+          if (speechBtn) speechBtn.hidden = !p.speech;
+        }
+        if (speechBtn) {
+          var speechDotEl = speechBtn.querySelector('.dot');
+          speechDotEl.hidden = !d.speechDot;
+          speechBtn.title = d.speechDot ? '语音用量（有云端额度已停用）' : '语音用量';
         }
         var hasDot = !!d.checkinDot;
         var checkinInTop = !!(p && p.checkin);

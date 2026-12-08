@@ -11,6 +11,7 @@ import type {
   AndroidMirror,
   AndroidRemote,
   AndroidRemoteList,
+  AndroidRemoteAvds,
   AndroidSdkInfo,
   AndroidShareInfo,
   AndroidState,
@@ -713,10 +714,11 @@ export class AndroidService {
     return out;
   }
 
-  private findPeer(machine: string): { peer: CollabPeer; self: boolean } | undefined {
+  private findPeer(machine: string, includeSelf: boolean): { peer: CollabPeer; self: boolean } | undefined {
     const key = machine.trim().toLowerCase();
     if (!key) return undefined;
     const list = this.peerList();
+    if (includeSelf && this.o.peers && !list.some((p) => p.self)) list.push({ peer: this.o.peers.selfPeer(), self: true });
     const byName = list.find((p) => p.peer.name.toLowerCase() === key);
     if (byName) return byName;
     return list.find((p) => {
@@ -726,6 +728,63 @@ export class AndroidService {
         return false;
       }
     });
+  }
+
+  private async resolvePeer(machine: string, includeSelf = false) {
+    let entry = this.findPeer(machine, includeSelf);
+    if (!entry) {
+      await this.o.peers?.refresh().catch(() => null);
+      entry = this.findPeer(machine, includeSelf);
+    }
+    return entry;
+  }
+
+  private async peerRequest(peer: CollabPeer, path: string, post = false): Promise<Response> {
+    const res = await this.fetchFn(peer.url + path, {
+      signal: AbortSignal.timeout(4000),
+      ...(post && { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }),
+    }).catch(() => { throw new HttpError(502, `无法连接到设备 ${peer.name}`); });
+    if (!res.ok) {
+      const body = await res.json().catch(() => null);
+      throw new HttpError(res.status >= 400 ? res.status : 502, typeof body?.error === 'string'
+        ? body.error : `对方请求失败（HTTP ${res.status}），请检查对方的 Cosyee 版本`);
+    }
+    return res;
+  }
+
+  async remoteAvds(machine: string): Promise<AndroidRemoteAvds> {
+    try {
+      let state: AndroidState;
+      if (machine.toLowerCase() === this.machineName().toLowerCase()) {
+        state = await this.state();
+      } else {
+        const entry = await this.resolvePeer(machine, true);
+        if (!entry) throw new Error(`找不到设备 ${machine}`);
+        state = entry.self ? await this.state() : await (await this.peerRequest(entry.peer, '/api/android/state')).json().catch(() => null);
+      }
+      if (!Array.isArray(state?.avds) || !state.busy || typeof state.busy !== 'object' || Array.isArray(state.busy))
+        throw new Error('对方的 Cosyee 版本不支持读取模拟器列表');
+      const avds = state.avds.map((item) => {
+        if (!item || typeof item.name !== 'string' || typeof item.running !== 'boolean' || typeof item.booted !== 'boolean' ||
+            (item.serial !== null && typeof item.serial !== 'string')) throw new Error('对方的模拟器状态格式不正确');
+        const { name, running, booted, serial } = item;
+        const busy = Object.hasOwn(state.busy, name) ? state.busy[name] ?? null : null;
+        if (busy !== null && typeof busy !== 'string') throw new Error('对方的模拟器状态格式不正确');
+        return { name, running, booted, serial, busy };
+      });
+      return { machine, avds, error: null };
+    } catch (e) {
+      return { machine, avds: [], error: `读取模拟器失败：${errText(e)}` };
+    }
+  }
+
+  async remoteStart(machine: string, avd: string): Promise<void> {
+    assertAvdName(avd);
+    const entry = await this.resolvePeer(machine, true);
+    if (!entry) throw new HttpError(502, `找不到设备 ${machine}`);
+    const { peer } = entry;
+    await this.peerRequest(peer, '/api/android/share/grant', true);
+    await this.peerRequest(peer, `/api/android/avd/${encodeURIComponent(avd)}/start`, true);
   }
 
   async remotes(): Promise<AndroidRemoteList> {
@@ -752,11 +811,7 @@ export class AndroidService {
     assertSerial(serial);
     const scrcpy = this.scrcpy();
     if (!scrcpy) throw new Error('本机没有 scrcpy，先在安卓模拟器组件里安装 scrcpy');
-    let entry = this.findPeer(machine);
-    if (!entry) {
-      await this.o.peers?.refresh().catch(() => null);
-      entry = this.findPeer(machine);
-    }
+    const entry = await this.resolvePeer(machine);
     if (!entry) throw new Error(`找不到设备 ${machine}`);
     const peerName = entry.peer.name;
     const info = await this.fetchShare(entry.peer);

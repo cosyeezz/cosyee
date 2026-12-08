@@ -76,6 +76,7 @@ fn main() {
         "browser_window",
         // 本机远程连接转发：仅桌面服务端页面（经 titlebar.js 桥接），转发到本机 127.0.0.1:7878
         "local_remote",
+        "local_send_files",
         // 本机管理（manage / pick_folder 仅桌面）和远程管理（桌面与手机）：只给本地页面，不进 remote.json
         "manage",
         "pick_folder",

@@ -2,6 +2,7 @@
 // 抓到的元素、「停靠回主窗口」都经 BroadcastChannel 交给主窗口；主窗口转来的链接在这里打开。
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { BrowserPickResult } from '@cosyee/shared';
+import { api } from '../../core/api';
 import { startVisibleInterval } from '../../core/visibility';
 import { BrowserPanel } from './BrowserPanel';
 import type { BrowserLink } from './links';
@@ -13,6 +14,10 @@ export function BrowserWindowApp() {
     return u ? { url: u, seq: 1 } : null;
   });
   const chRef = useRef<BroadcastChannel | null>(null);
+  const [remote, setRemote] = useState(false);
+  useEffect(() => {
+    api.bootstrap().then((b) => setRemote(!!b.remote), () => {});
+  }, []);
 
   useEffect(() => {
     document.title = '内置浏览器 · Cosyee';
@@ -54,5 +59,5 @@ export function BrowserWindowApp() {
     return ch ? request(ch, { type: 'dock' }) : false;
   }, []);
 
-  return <BrowserPanel mode="window" onPick={onPick} onDock={onDock} link={link} />;
+  return <BrowserPanel mode="window" onPick={onPick} onDock={onDock} link={link} remote={remote} />;
 }

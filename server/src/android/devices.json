@@ -1,0 +1,856 @@
+{
+  "updated": "2026-12-08",
+  "devices": [
+    {
+      "id": "google_pixel_11_pro_fold",
+      "brand": "Google",
+      "model": "Pixel 11 Pro Fold",
+      "year": 2026,
+      "kind": "foldable",
+      "screens": [
+        {
+          "label": "内屏",
+          "inches": 8,
+          "width": 2076,
+          "height": 2152,
+          "ppi": 372
+        },
+        {
+          "label": "外屏",
+          "inches": 6.5,
+          "width": 1080,
+          "height": 2342,
+          "ppi": 399
+        }
+      ],
+      "source": "https://www.gsmarena.com/google_pixel_11_pro_fold-14874.php"
+    },
+    {
+      "id": "google_pixel_11_pro_xl",
+      "brand": "Google",
+      "model": "Pixel 11 Pro XL",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.8,
+          "width": 1344,
+          "height": 2992,
+          "ppi": 486
+        }
+      ],
+      "source": "https://www.gsmarena.com/google_pixel_11_pro_xl_5g-14800.php"
+    },
+    {
+      "id": "google_pixel_11_pro",
+      "brand": "Google",
+      "model": "Pixel 11 Pro",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.3,
+          "width": 1280,
+          "height": 2856,
+          "ppi": 495
+        }
+      ],
+      "source": "https://www.gsmarena.com/google_pixel_11_pro_5g-14801.php"
+    },
+    {
+      "id": "google_pixel_11",
+      "brand": "Google",
+      "model": "Pixel 11",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.3,
+          "width": 1080,
+          "height": 2424,
+          "ppi": 422
+        }
+      ],
+      "source": "https://www.gsmarena.com/google_pixel_11_5g-14799.php"
+    },
+    {
+      "id": "google_pixel_10a",
+      "brand": "Google",
+      "model": "Pixel 10a",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.3,
+          "width": 1080,
+          "height": 2424,
+          "ppi": 422
+        }
+      ],
+      "source": "https://www.gsmarena.com/google_pixel_10a_5g-14474.php"
+    },
+    {
+      "id": "google_pixel_10_pro_fold",
+      "brand": "Google",
+      "model": "Pixel 10 Pro Fold",
+      "year": 2025,
+      "kind": "foldable",
+      "screens": [
+        {
+          "label": "内屏",
+          "inches": 8,
+          "width": 2076,
+          "height": 2152,
+          "ppi": 374
+        },
+        {
+          "label": "外屏",
+          "inches": 6.4,
+          "width": 1080,
+          "height": 2364,
+          "ppi": 406
+        }
+      ],
+      "source": "https://www.gsmarena.com/google_pixel_10_pro_fold-14014.php"
+    },
+    {
+      "id": "google_pixel_10_pro_xl",
+      "brand": "Google",
+      "model": "Pixel 10 Pro XL",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.8,
+          "width": 1344,
+          "height": 2992,
+          "ppi": 486
+        }
+      ],
+      "source": "https://www.gsmarena.com/google_pixel_10_pro_xl_5g-13988.php"
+    },
+    {
+      "id": "google_pixel_10_pro",
+      "brand": "Google",
+      "model": "Pixel 10 Pro",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.3,
+          "width": 1280,
+          "height": 2856,
+          "ppi": 495
+        }
+      ],
+      "source": "https://www.gsmarena.com/google_pixel_10_pro_5g-13987.php"
+    },
+    {
+      "id": "google_pixel_10",
+      "brand": "Google",
+      "model": "Pixel 10",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.3,
+          "width": 1080,
+          "height": 2424,
+          "ppi": 422
+        }
+      ],
+      "source": "https://www.gsmarena.com/google_pixel_10_5g-13979.php"
+    },
+    {
+      "id": "google_pixel_9a",
+      "brand": "Google",
+      "model": "Pixel 9a",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.3,
+          "width": 1080,
+          "height": 2424,
+          "ppi": 422
+        }
+      ],
+      "source": "https://www.gsmarena.com/google_pixel_9a-13478.php"
+    },
+    {
+      "id": "google_pixel_9_pro_xl",
+      "brand": "Google",
+      "model": "Pixel 9 Pro XL",
+      "year": 2024,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.8,
+          "width": 1344,
+          "height": 2992,
+          "ppi": 486
+        }
+      ],
+      "source": "https://www.gsmarena.com/google_pixel_9_pro_xl-13217.php"
+    },
+    {
+      "id": "google_pixel_9_pro",
+      "brand": "Google",
+      "model": "Pixel 9 Pro",
+      "year": 2024,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.3,
+          "width": 1280,
+          "height": 2856,
+          "ppi": 495
+        }
+      ],
+      "source": "https://www.gsmarena.com/google_pixel_9_pro-13218.php"
+    },
+    {
+      "id": "google_pixel_9",
+      "brand": "Google",
+      "model": "Pixel 9",
+      "year": 2024,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.3,
+          "width": 1080,
+          "height": 2424,
+          "ppi": 422
+        }
+      ],
+      "source": "https://www.gsmarena.com/google_pixel_9-13219.php"
+    },
+    {
+      "id": "google_pixel_9_pro_fold",
+      "brand": "Google",
+      "model": "Pixel 9 Pro Fold",
+      "year": 2024,
+      "kind": "foldable",
+      "screens": [
+        {
+          "label": "内屏",
+          "inches": 8,
+          "width": 2076,
+          "height": 2152,
+          "ppi": 373
+        },
+        {
+          "label": "外屏",
+          "inches": 6.3,
+          "width": 1080,
+          "height": 2424,
+          "ppi": 422
+        }
+      ],
+      "source": "https://www.gsmarena.com/google_pixel_9_pro_fold-13220.php"
+    },
+    {
+      "id": "google_pixel_8a",
+      "brand": "Google",
+      "model": "Pixel 8a",
+      "year": 2024,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.1,
+          "width": 1080,
+          "height": 2400,
+          "ppi": 430
+        }
+      ],
+      "source": "https://www.gsmarena.com/google_pixel_8a-12937.php"
+    },
+    {
+      "id": "google_pixel_8_pro",
+      "brand": "Google",
+      "model": "Pixel 8 Pro",
+      "year": 2023,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.7,
+          "width": 1344,
+          "height": 2992,
+          "ppi": 489
+        }
+      ],
+      "source": "https://www.gsmarena.com/google_pixel_8_pro-12545.php"
+    },
+    {
+      "id": "google_pixel_8",
+      "brand": "Google",
+      "model": "Pixel 8",
+      "year": 2023,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.2,
+          "width": 1080,
+          "height": 2400,
+          "ppi": 428
+        }
+      ],
+      "source": "https://www.gsmarena.com/google_pixel_8-12546.php"
+    },
+    {
+      "id": "google_pixel_fold",
+      "brand": "Google",
+      "model": "Pixel Fold",
+      "year": 2023,
+      "kind": "foldable",
+      "screens": [
+        {
+          "label": "内屏",
+          "inches": 7.6,
+          "width": 1840,
+          "height": 2208,
+          "ppi": 378
+        },
+        {
+          "label": "外屏",
+          "inches": 5.8,
+          "width": 1080,
+          "height": 2092,
+          "ppi": 408
+        }
+      ],
+      "source": "https://www.gsmarena.com/google_pixel_fold-12265.php"
+    },
+    {
+      "id": "google_pixel_tablet",
+      "brand": "Google",
+      "model": "Pixel Tablet",
+      "year": 2023,
+      "kind": "tablet",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 10.95,
+          "width": 2560,
+          "height": 1600,
+          "ppi": 276
+        }
+      ],
+      "source": "https://www.gsmarena.com/google_pixel_tablet-11905.php"
+    },
+    {
+      "id": "google_pixel_7a",
+      "brand": "Google",
+      "model": "Pixel 7a",
+      "year": 2023,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.1,
+          "width": 1080,
+          "height": 2400,
+          "ppi": 429
+        }
+      ],
+      "source": "https://www.gsmarena.com/google_pixel_7a-12170.php"
+    },
+    {
+      "id": "xiaomi_18_pro_max",
+      "brand": "小米",
+      "model": "Xiaomi 18 Pro Max",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.9,
+          "width": 1208,
+          "height": 2624,
+          "ppi": 418
+        }
+      ],
+      "source": "https://www.gsmarena.com/xiaomi_18_pro_max_5g-14958.php"
+    },
+    {
+      "id": "xiaomi_18_pro",
+      "brand": "小米",
+      "model": "Xiaomi 18 Pro",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.4,
+          "width": 1120,
+          "height": 2436,
+          "ppi": 419
+        }
+      ],
+      "source": "https://www.gsmarena.com/xiaomi_18_pro_5g-14959.php"
+    },
+    {
+      "id": "redmi_redmi_k100",
+      "brand": "Redmi",
+      "model": "Redmi K100",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.83,
+          "width": 1280,
+          "height": 2772,
+          "ppi": 447
+        }
+      ],
+      "source": "https://www.gsmarena.com/xiaomi_redmi_k100_5g-15018.php"
+    },
+    {
+      "id": "xiaomi_pad_9_pro",
+      "brand": "小米",
+      "model": "Xiaomi Pad 9 Pro",
+      "year": 2026,
+      "kind": "tablet",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 12.5,
+          "width": 3200,
+          "height": 2136,
+          "ppi": 308
+        }
+      ],
+      "source": "https://www.gsmarena.com/xiaomi_pad_9_pro-14960.php"
+    },
+    {
+      "id": "xiaomi_pad_9",
+      "brand": "小米",
+      "model": "Xiaomi Pad 9",
+      "year": 2026,
+      "kind": "tablet",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 11.2,
+          "width": 3200,
+          "height": 2136,
+          "ppi": 344
+        }
+      ],
+      "source": "https://www.gsmarena.com/xiaomi_pad_9-14961.php"
+    },
+    {
+      "id": "xiaomi_18_fold",
+      "brand": "小米",
+      "model": "Xiaomi 18 Fold",
+      "year": 2026,
+      "kind": "foldable",
+      "screens": [
+        {
+          "label": "内屏",
+          "inches": 7.58,
+          "width": 2364,
+          "height": 1672,
+          "ppi": 382
+        },
+        {
+          "label": "外屏",
+          "inches": 5.38,
+          "width": 1168,
+          "height": 1712,
+          "ppi": 385
+        }
+      ],
+      "source": "https://www.gsmarena.com/xiaomi_18_fold_5g-14931.php"
+    },
+    {
+      "id": "xiaomi_pad_9_pro_max",
+      "brand": "小米",
+      "model": "Xiaomi Pad 9 Pro Max",
+      "year": 2026,
+      "kind": "tablet",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 13.3,
+          "width": 3408,
+          "height": 2272,
+          "ppi": 308
+        }
+      ],
+      "source": "https://www.gsmarena.com/xiaomi_pad_9_pro_max-14932.php"
+    },
+    {
+      "id": "poco_poco_x8_power",
+      "brand": "POCO",
+      "model": "Poco X8 Power",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.83,
+          "width": 1280,
+          "height": 2772,
+          "ppi": 447
+        }
+      ],
+      "source": "https://www.gsmarena.com/xiaomi_poco_x8_power_5g-14912.php"
+    },
+    {
+      "id": "poco_poco_x8",
+      "brand": "POCO",
+      "model": "Poco X8",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.83,
+          "width": 1280,
+          "height": 2772,
+          "ppi": 447
+        }
+      ],
+      "source": "https://www.gsmarena.com/xiaomi_poco_x8_5g-14911.php"
+    },
+    {
+      "id": "poco_poco_f9_ultra",
+      "brand": "POCO",
+      "model": "Poco F9 Ultra",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.9,
+          "width": 1200,
+          "height": 2608,
+          "ppi": 416
+        }
+      ],
+      "source": "https://www.gsmarena.com/xiaomi_poco_f9_ultra_5g-14876.php"
+    },
+    {
+      "id": "poco_poco_f9_pro",
+      "brand": "POCO",
+      "model": "Poco F9 Pro",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.59,
+          "width": 1156,
+          "height": 2510,
+          "ppi": 419
+        }
+      ],
+      "source": "https://www.gsmarena.com/xiaomi_poco_f9_pro_5g-14877.php"
+    },
+    {
+      "id": "redmi_redmi_note_17_pro_max",
+      "brand": "Redmi",
+      "model": "Redmi Note 17 Pro Max",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.83,
+          "width": 1280,
+          "height": 2772,
+          "ppi": 447
+        }
+      ],
+      "source": "https://www.gsmarena.com/xiaomi_redmi_note_17_pro_max_5g-14845.php"
+    },
+    {
+      "id": "redmi_redmi_note_17_pro",
+      "brand": "Redmi",
+      "model": "Redmi Note 17 Pro",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.83,
+          "width": 1280,
+          "height": 2772,
+          "ppi": 447
+        }
+      ],
+      "source": "https://www.gsmarena.com/xiaomi_redmi_note_17_pro_5g-14844.php"
+    },
+    {
+      "id": "redmi_redmi_note_17",
+      "brand": "Redmi",
+      "model": "Redmi Note 17",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.99,
+          "width": 1080,
+          "height": 2396,
+          "ppi": 375
+        }
+      ],
+      "source": "https://www.gsmarena.com/xiaomi_redmi_note_17_5g-14846.php"
+    },
+    {
+      "id": "redmi_redmi_note_17_4g",
+      "brand": "Redmi",
+      "model": "Redmi Note 17 4G",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.99,
+          "width": 1080,
+          "height": 2396,
+          "ppi": 375
+        }
+      ],
+      "source": "https://www.gsmarena.com/xiaomi_redmi_note_17-14847.php"
+    },
+    {
+      "id": "redmi_redmi_17c",
+      "brand": "Redmi",
+      "model": "Redmi 17C",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.9,
+          "width": 720,
+          "height": 1600,
+          "ppi": 254
+        }
+      ],
+      "source": "https://www.gsmarena.com/xiaomi_redmi_17c_5g-14866.php"
+    },
+    {
+      "id": "redmi_redmi_k100_pro_max",
+      "brand": "Redmi",
+      "model": "Redmi K100 Pro Max",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.9,
+          "width": 1200,
+          "height": 2608,
+          "ppi": 416
+        }
+      ],
+      "source": "https://www.gsmarena.com/xiaomi_redmi_k100_pro_max_5g-14865.php"
+    },
+    {
+      "id": "redmi_redmi_k100_pro",
+      "brand": "Redmi",
+      "model": "Redmi K100 Pro",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.59,
+          "width": 1156,
+          "height": 2510,
+          "ppi": 419
+        }
+      ],
+      "source": "https://www.gsmarena.com/xiaomi_redmi_k100_pro_5g-14715.php"
+    },
+    {
+      "id": "redmi_redmi_17",
+      "brand": "Redmi",
+      "model": "Redmi 17",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.9,
+          "width": 720,
+          "height": 1600,
+          "ppi": 254
+        }
+      ],
+      "source": "https://www.gsmarena.com/xiaomi_redmi_17_5g-14869.php"
+    },
+    {
+      "id": "redmi_redmi_17_4g",
+      "brand": "Redmi",
+      "model": "Redmi 17 4G",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.9,
+          "width": 720,
+          "height": 1600,
+          "ppi": 254
+        }
+      ],
+      "source": "https://www.gsmarena.com/xiaomi_redmi_17-14807.php"
+    },
+    {
+      "id": "redmi_redmi_k90_ultra",
+      "brand": "Redmi",
+      "model": "Redmi K90 Ultra",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.83,
+          "width": 1280,
+          "height": 2772,
+          "ppi": 447
+        }
+      ],
+      "source": "https://www.gsmarena.com/xiaomi_redmi_k90_ultra_5g-14757.php"
+    },
+    {
+      "id": "xiaomi_17_max",
+      "brand": "小米",
+      "model": "Xiaomi 17 Max",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.9,
+          "width": 1200,
+          "height": 2608,
+          "ppi": 420
+        }
+      ],
+      "source": "https://www.gsmarena.com/xiaomi_17_max_5g-14667.php"
+    },
+    {
+      "id": "redmi_redmi_k90_max",
+      "brand": "Redmi",
+      "model": "Redmi K90 Max",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.83,
+          "width": 1280,
+          "height": 2772,
+          "ppi": 447
+        }
+      ],
+      "source": "https://www.gsmarena.com/xiaomi_redmi_k90_max_5g-14618.php"
+    },
+    {
+      "id": "redmi_redmi_note_15_special",
+      "brand": "Redmi",
+      "model": "Redmi Note 15 Special",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.77,
+          "width": 1080,
+          "height": 2392,
+          "ppi": 388
+        }
+      ],
+      "source": "https://www.gsmarena.com/xiaomi_redmi_note_15_special_edition_5g-14571.php"
+    },
+    {
+      "id": "poco_poco_x8_pro_max",
+      "brand": "POCO",
+      "model": "Poco X8 Pro Max",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.83,
+          "width": 1280,
+          "height": 2772,
+          "ppi": 447
+        }
+      ],
+      "source": "https://www.gsmarena.com/xiaomi_poco_x8_pro_max_5g-14507.php"
+    },
+    {
+      "id": "poco_poco_x8_pro",
+      "brand": "POCO",
+      "model": "Poco X8 Pro",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.59,
+          "width": 1268,
+          "height": 2756,
+          "ppi": 460
+        }
+      ],
+      "source": "https://www.gsmarena.com/xiaomi_poco_x8_pro_5g-14506.php"
+    },
+    {
+      "id": "xiaomi_17_ultra",
+      "brand": "小米",
+      "model": "Xiaomi 17 Ultra",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.9,
+          "width": 1200,
+          "height": 2608,
+          "ppi": 416
+        }
+      ],
+      "source": "https://www.gsmarena.com/xiaomi_17_ultra_5g-14380.php"
+    },
+    {
+      "id": "xiaomi_17",
+      "brand": "小米",
+      "model": "Xiaomi 17",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.3,
+          "width": 1220,
+          "height": 2656,
+          "ppi": 460
+        }
+      ],
+      "source": "https://www.gsmarena.com/xiaomi_17_5g-14134.php"
+    }
+  ]
+}

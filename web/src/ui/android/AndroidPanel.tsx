@@ -9,6 +9,7 @@ import { ANDROID_AVD_NAME_RE, type AndroidAvd, type AndroidMirror, type AndroidR
 import { api, isRemoteHost, shouldUseLocalRemoteBridge } from '../../core/api';
 import { startVisibleInterval } from '../../core/visibility';
 import { Icon } from '../icons/Icon';
+import { DevicePicker } from './DevicePicker';
 import { MiniSwitch } from '../toolbox/MiniSwitch';
 import { inertLeaving, useAlwaysPresence } from '../twofa/motion';
 import { ago } from '../tailnet/TailnetPanel';
@@ -843,21 +844,7 @@ export default function AndroidPanel({ open, onClose, client = defaultClient, mo
                 });
               }}
             >
-              <div className="cz-an-presets" role="radiogroup" aria-label="机型">
-                {presets.map((p) => (
-                  <button
-                    key={p.id}
-                    type="button"
-                    role="radio"
-                    aria-checked={creating.preset === p.id}
-                    className={`cz-ft-target${creating.preset === p.id ? ' is-on' : ''}`}
-                    title={`${p.width}×${p.height} · ${p.density}dpi`}
-                    onClick={() => setCreating({ ...creating, preset: p.id })}
-                  >
-                    <span className="cz-ft-target__name">{p.name}</span>
-                  </button>
-                ))}
-              </div>
+              <DevicePicker presets={presets} value={creating.preset} onChange={(preset) => setCreating({ ...creating, preset })} />
               <label className="cz-tn-field"><span>名称（字母、数字、. _ -）</span>
                 <input autoFocus value={creating.name} onChange={(e) => setCreating({ ...creating, name: e.target.value })} placeholder="Pixel8_test" spellCheck={false} />
               </label>

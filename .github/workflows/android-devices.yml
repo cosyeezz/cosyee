@@ -1,0 +1,63 @@
+# 安卓模拟器真机机型表（server/src/android/devices.json）季度更新：
+#   每季度第一天从 GSMArena 补上新发布的主流机型（规则见 server/scripts/android-devices.ts），有新增就推到 android-devices/update 分支并开 PR；
+#   仓库没开「允许 GitHub Actions 创建 PR」时改开一个 issue，附上对比链接，人工点开建 PR。
+#   合并进 main 后，server-dist 流水线照常发服务端新版本，新建设备里就能选到新机型。
+# 手动跑：Actions → android-devices → Run workflow；本地预览：npx tsx server/scripts/android-devices.ts update --dry
+name: android-devices
+
+on:
+  schedule:
+    - cron: '0 2 1 1,4,7,10 *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: android-devices
+  cancel-in-progress: false
+
+env:
+  ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+  BRANCH: android-devices/update
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: '24', cache: npm }
+      - run: npm ci
+      - name: 补新机型
+        run: |
+          set -o pipefail
+          npx tsx server/scripts/android-devices.ts update | tee update.txt
+          npx tsx server/scripts/android-devices.ts check
+      - name: 测试
+        run: npm test -w server -- src/android
+      - name: 推分支并开 PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if git diff --quiet -- server/src/android/devices.json; then
+            echo '没有新机型' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git switch -c "$BRANCH"
+          git add server/src/android/devices.json
+          git commit -q -m "chore(android): 季度更新真机机型表"
+          git push -f origin "$BRANCH"
+          { echo '季度定时任务从 GSMArena 补的新机型，合并前请抽查几款的屏幕参数：'; echo; echo '```'; grep '^[+!]' update.txt; echo '```'; } > body.md
+          cat body.md >> "$GITHUB_STEP_SUMMARY"
+          if gh pr view "$BRANCH" --json state -q .state 2>/dev/null | grep -q OPEN; then
+            gh pr edit "$BRANCH" --body-file body.md
+          elif ! gh pr create --head "$BRANCH" --base main --title '季度更新安卓模拟器真机机型表' --body-file body.md; then
+            echo "::warning::没能开 PR（仓库可能没开「允许 GitHub Actions 创建 PR」），改开 issue"
+            { cat body.md; echo; echo "对比并建 PR：${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/compare/main...${BRANCH}?expand=1"; } > issue.md
+            gh issue create --title '安卓模拟器真机机型表有新机型待合并' --body-file issue.md
+          fi

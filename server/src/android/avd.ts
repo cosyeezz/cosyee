@@ -7,12 +7,12 @@ import path from 'node:path';
 import { ANDROID_AVD_NAME_RE, type AndroidBackup, type AndroidPreset } from '@cosyee/shared';
 import { runProcess } from '../video/proc.js';
 import { tarBin, type Runner } from './download.js';
+import { DEVICE_TABLE, presetsFrom } from './devices.js';
 
+/** 新建设备的机型预设：来自真机机型表（devices.json），末尾补一台小屏手机 */
 export const PRESETS: AndroidPreset[] = [
-  { id: 'pixel_8', name: 'Pixel 8（6.2 英寸）', device: 'pixel_8', width: 1080, height: 2400, density: 420 },
-  { id: 'pixel_8_pro', name: 'Pixel 8 Pro（6.7 英寸）', device: 'pixel_8_pro', width: 1344, height: 2992, density: 480 },
-  { id: 'small_phone', name: '小屏手机（5.4 英寸）', device: 'small_phone', width: 720, height: 1280, density: 320 },
-  { id: 'pixel_tablet', name: 'Pixel Tablet（平板）', device: 'pixel_tablet', width: 2560, height: 1600, density: 320 },
+  ...presetsFrom(DEVICE_TABLE),
+  { id: 'small_phone', name: '小屏手机（5.4 英寸）', device: 'small_phone', width: 720, height: 1280, density: 320, kind: 'phone', screen: '主屏', inches: 5.4 },
 ];
 
 export interface IniEntry {

@@ -66,8 +66,10 @@ import {
 } from '../core/twofa/titlebarCompat';
 import { hasPendingAutoCheckin, type CheckinOverview } from '../core/checkin/types';
 import { useToolboxPlacement, type ToolboxToolId } from '../core/toolbox/prefs';
+import '../ui/servers/ServerMenu.css';
 import { ToolboxMenu } from '../ui/toolbox/ToolboxMenu';
 
+const ServerMenu = lazyRetry(() => import('../ui/servers/ServerMenu'), 'servers-menu');
 const ContextPanel = lazyRetry(() => import('../ui/context/ContextPanel').then((m) => ({ default: m.ContextPanel })), 'context-panel');
 const ChartRail = lazyRetry(() => import('../ui/context/ChartRail').then((m) => ({ default: m.ChartRail })), 'chart-rail');
 const SessionDock = lazyRetry(() => import('../ui/flow/SessionDock').then((m) => ({ default: m.SessionDock })), 'session-dock');
@@ -491,6 +493,18 @@ export function MainApp() {
     window.addEventListener('cosyee:speech-usage', openUsage);
     return () => window.removeEventListener('cosyee:speech-usage', openUsage);
   }, []);
+  // 桌面标题栏的「语音用量」按钮：切换面板；preventDefault 告诉标题栏这个页面认识该事件
+  useEffect(() => {
+    const onSpeech = (e: Event) => {
+      e.preventDefault();
+      toggleSpeechUsage();
+    };
+    window.addEventListener('cosyee:speech', onSpeech);
+    return () => window.removeEventListener('cosyee:speech', onSpeech);
+  }, [toggleSpeechUsage]);
+  useEffect(() => {
+    window.dispatchEvent(new CustomEvent('cosyee:speech-state', { detail: { open: speechUsageOpen } }));
+  }, [speechUsageOpen]);
   useEffect(() => {
     if (!boot) return;
     let alive = true;
@@ -617,6 +631,39 @@ export function MainApp() {
     return () => { cancelled = true; cancelIdle(); };
   }, [boot]);
 
+  const [serverAnchor, setServerAnchor] = useState<Pick<DOMRect, 'left' | 'right' | 'top' | 'bottom'> | null>(null);
+  const [serverName, setServerName] = useState(location.hostname);
+  const closeServers = useCallback(() => setServerAnchor(null), []);
+  const toggleServers = useCallback((rect: Pick<DOMRect, 'left' | 'right' | 'top' | 'bottom'>) => {
+    setServerAnchor(old => old ? null : rect);
+    setToolboxOpen(false);
+    setTwoFaOpen(false);
+    setCheckinOpen(false);
+    setTailnetOpen(false);
+    setCollabOpen(false);
+    setFilesOpen(false);
+    setDesignOpen(false);
+    setAndroidOpen(false);
+    setSpeechUsageOpen(false);
+  }, []);
+  useEffect(() => {
+    const toggle = (e: Event) => {
+      const rect = (e as CustomEvent).detail;
+      if (!rect) return;
+      e.preventDefault();
+      toggleServers(rect);
+    };
+    window.addEventListener('cosyee:servers-menu', toggle);
+    return () => window.removeEventListener('cosyee:servers-menu', toggle);
+  }, [toggleServers]);
+  useEffect(() => {
+    window.dispatchEvent(new CustomEvent('cosyee:servers-menu-state', { detail: { open: !!serverAnchor } }));
+  }, [serverAnchor]);
+  useEffect(() => {
+    if (toolboxOpen || twoFaOpen || checkinOpen || tailnetOpen || collabOpen ||
+        filesOpen || designOpen || androidOpen || speechUsageOpen) closeServers();
+  }, [toolboxOpen, twoFaOpen, checkinOpen, tailnetOpen, collabOpen, filesOpen,
+      designOpen, androidOpen, speechUsageOpen, closeServers]);
   const [hasTitlebar, setHasTitlebar] = useState(() => hasCosyeeTitlebar());
   // 工作台 / 管家：标题栏（或浏览器顶栏）派发 cosyee:mode，这里统一切换并回报 cosyee:mode-state
   const [mode, setMode] = useState<AppMode>(readMode);
@@ -643,6 +690,14 @@ export function MainApp() {
   useEffect(() => {
     window.dispatchEvent(new CustomEvent(MODE_STATE_EVENT, { detail: { mode } }));
   }, [mode, hasTitlebar]);
+  useEffect(() => {
+    if (hasTitlebar) return;
+    let active = true;
+    api.collabPeers().then(({ self }) => {
+      if (active && self) setServerName(self);
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [hasTitlebar]);
   useEffect(() => {
     window.addEventListener('cosyee:2fa', toggleTwoFa);
     window.addEventListener('cosyee:checkin', toggleCheckin);
@@ -688,10 +743,10 @@ export function MainApp() {
     window.dispatchEvent(new CustomEvent('cosyee:android-state', { detail: { open: androidOpen } }));
   }, [androidOpen]);
   useEffect(() => {
-    const detail = { open: toolboxOpen, placement: toolPlacement, checkinDot };
+    const detail = { open: toolboxOpen, placement: toolPlacement, checkinDot, speechDot: speechUsageDot };
     (window as { __cosyeeToolboxState?: typeof detail }).__cosyeeToolboxState = detail;
     window.dispatchEvent(new CustomEvent('cosyee:toolbox-state', { detail }));
-  }, [toolboxOpen, toolPlacement, checkinDot]);
+  }, [toolboxOpen, toolPlacement, checkinDot, speechUsageDot]);
 
   const configs = useRef(new Map<string, SessionConfig>());
   /** 本页已发过消息的会话（决定 isNew） */
@@ -2907,7 +2962,13 @@ export function MainApp() {
         <HubShell showModeSwitch={!hasTitlebar} />
       ) : (
       <AppShell
-        lead={!hasTitlebar ? <ModeSwitch mode={mode} /> : undefined}
+        lead={!hasTitlebar ? <>
+          <button className="smd-crumb" aria-expanded={!!serverAnchor} aria-haspopup="dialog"
+            onClick={e => toggleServers(e.currentTarget.getBoundingClientRect())}>
+            <Icon name="tailnet" size={14} /><span>{serverName}</span><Icon name="chevron-down" size={12} />
+          </button>
+          <ModeSwitch mode={mode} />
+        </> : undefined}
         narrow={narrow}
         onDismiss={closeDrawer}
         sidebarCollapsed={narrow ? drawer !== 'left' : collapsed}
@@ -3250,7 +3311,7 @@ export function MainApp() {
       )}
       {browserOpen && (
         <Suspense fallback={null}>
-          <BrowserPanel onClose={closeBrowser} onPick={onBrowserPick} link={browserLink} onPopout={browserBridge ? popOut : undefined} />
+          <BrowserPanel onClose={closeBrowser} onPick={onBrowserPick} link={browserLink} onPopout={browserBridge ? popOut : undefined} remote={!!boot?.remote} />
         </Suspense>
       )}
       {evolveOpen && (
@@ -3275,7 +3336,13 @@ export function MainApp() {
           />
         </Suspense>
       )}
+      {serverAnchor && (
+        <Suspense fallback={null}>
+          <ServerMenu anchor={serverAnchor} onClose={closeServers} onTailnet={toggleTailnet} onAndroid={toggleAndroid} />
+        </Suspense>
+      )}
       <ToolboxMenu
+        hasTitlebar={hasTitlebar}
         open={toolboxOpen}
         onClose={closeToolbox}
         placement={toolPlacement}

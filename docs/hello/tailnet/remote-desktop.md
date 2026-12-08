@@ -25,7 +25,7 @@ paths:
   | Mac→Win | rdp | 保存凭据时用 `Windows App --script bookmark write` 写入书签「<名> (Cosyee)」（含密码）；连接时 `open -a "Windows App"` 后用 osascript JXA（`WINDOWS_APP_JXA`）经 System Events 按下书签；书签不在界面上且没有远程会话窗口时，先从应用菜单退出 Windows App 再打开一次。没有辅助功能权限或找不到书签时，提示用户双击书签；没有书签时退回打开 .rdp |
   | Win→Mac | rustdesk | `rustdesk.exe --connect ip:21118 --password`，密码存在凭据管理器 `Cosyee/RustDesk/<nodeId>` |
   | Mac→Mac | vnc | `open vnc://`，密码由钥匙串记住 |
-  | →Linux | ssh | 生成 .cmd 或 .command 脚本，在终端里打开；可一键生成 ed25519 密钥并推送到 authorized_keys |
+  | →Linux | ssh | 发起端是 Windows / macOS 时生成 .cmd 或 .command 脚本，在终端里打开；发起端是 Linux 时不自动开终端，返回要手动执行的 ssh 命令（`openTerminal`）。可一键生成 ed25519 密钥并推送到 authorized_keys |
 - **凭据规则**：「没有就弹窗写入，有就直接用」。
   - `check` 返回 `ready` 时，前端 `startRemote` 直接调用 connect；否则展开 `cz-tn-cred` 卡片。卡片列出缺失项、安装或更新按钮、对方机器上要执行的命令，以及账号密码表单。
   - 保存凭据后会重新 check，`ready` 为真就自动连接。
@@ -36,7 +36,8 @@ paths:
 - **权限边界**：
   - `check` 和 `.rdp` 下载对远程页面开放，用于手机复制地址、下载 .rdp。
   - credential、connect、action 只允许本机调用（`fromLocal`），否则返回 403。
-  - 桌面客户端切换到远程服务器页面后，远程连接（`check / credential / connect / action`）以及安卓模拟器面板的本机投屏与本机 scrcpy 安装/日志（`/api/android/state`、`/api/android/remote`、`/api/android/remote/mirror`、`DELETE /api/android/remote/mirror/:id`、`/api/components/android/parts/scrcpy/install`、`/api/components/android/log?from=<数字>`）经 `titlebar.js` 注入的 `window.__cosyeeLocalRemote` 调 Tauri 命令 `local_remote`（`client/src-tauri/src/localremote.rs`）转发到本机 `127.0.0.1:7878`（不带 Origin）；命令内部按标题栏服务器列表（`set_servers`）校验调用页面 origin，并对路径、方法和 64KB 请求体做白名单限制。
+  - 桌面客户端切换到远程服务器页面后，远程连接（`check / credential / connect / action`）以及安卓模拟器面板的本机投屏与本机 scrcpy 安装/日志（`/api/android/state`、`/api/android/remote`、`/api/android/remote/mirror`、`DELETE /api/android/remote/mirror/:id`、`/api/components/android/parts/scrcpy/install`、`/api/components/android/log?from=<数字>`），以及服务器下拉用到的 `GET /api/evolve/network`、`GET /api/transfer/targets`、`GET /api/android/remote/avds?machine=`、`POST /api/android/remote/start`、`POST /api/android/avd/<name>/start`，经 `titlebar.js` 注入的 `window.__cosyeeLocalRemote` 调 Tauri 命令 `local_remote`（`client/src-tauri/src/localremote.rs`）转发到本机 `127.0.0.1:7878`（不带 Origin）；命令内部按标题栏服务器列表（`set_servers`）校验调用页面 origin，并对路径、方法和 64KB 请求体做白名单限制。
+  - 发文件不走 `local_remote`（64KB JSON 体装不下文件）：桥上的 `sendFiles(target, peer)` 调 Tauri 命令 `local_send_files`，同样校验 origin，在本机弹原生多选框，逐个流式 POST 本机 `/api/transfer/send`，从本机经 Taildrop 发出。
   - 被控端开启远程桌面或屏幕共享只在本机行显示 `hostStatus`；对方机器只显示指引命令，不提供远程开启。
 - **安装与更新（`startAction`）**：同一时间只允许一个后台任务，进度通过下一次 check 的 `job` 字段带回，前端每 2 秒轮询。
   - Windows 上的 RustDesk 从 GitHub 下载 MSI 安装。安装前用 GitHub digest 校验 sha256，并要求 Authenticode 状态为 Valid、签发对象 CN=Purslane；校验通过后用 UAC 提权执行 `msiexec /qn`。

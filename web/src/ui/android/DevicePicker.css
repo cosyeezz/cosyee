@@ -1,0 +1,89 @@
+/* 「新建设备」机型选择（DevicePicker.tsx）：分段、搜索、品牌筛选沿用 kit 组件，列表行用 .ui-list__item */
+
+.cz-dp {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+.cz-dp__bar {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+.cz-dp__bar > .ui-seg { flex: 0 0 auto; }
+.cz-dp__search { flex: 1 1 120px; min-width: 120px; }
+
+.cz-dp__brands {
+  display: flex;
+  gap: var(--sp-1);
+  padding-bottom: 2px;
+  scrollbar-width: thin;
+}
+
+.cz-dp__brands > .ui-chip { flex: 0 0 auto; }
+
+.cz-dp__list {
+  max-height: 248px;
+  padding: var(--sp-1);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--bg-elev);
+  overscroll-behavior: contain;
+}
+
+.cz-dp__group + .cz-dp__group { margin-top: var(--sp-1); }
+
+.cz-dp__head {
+  position: sticky;
+  top: calc(-1 * var(--sp-1));
+  z-index: 1;
+  padding: var(--sp-1) var(--sp-3) 2px;
+  font-size: var(--fs-2xs);
+  color: var(--text-3);
+  background: var(--bg-elev);
+}
+
+.cz-dp__row {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  font-size: var(--fs-sm);
+  text-align: left;
+}
+
+.cz-dp__row .ui-list__meta { font-variant-numeric: tabular-nums; }
+.cz-dp__row.is-selected .ui-list__meta { color: inherit; }
+
+.cz-dp__empty {
+  padding: var(--sp-4) var(--sp-3);
+  font-size: var(--fs-xs);
+  color: var(--text-3);
+  text-align: center;
+}
+
+.cz-dp__sel {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px var(--sp-2);
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+}
+
+.cz-dp__sel b {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.cz-dp__sel > span { font-variant-numeric: tabular-nums; }
+
+/* 窄宽：分段占满一行，搜索换到下一行 */
+@media (max-width: 420px) {
+  .cz-dp__bar { flex-wrap: wrap; }
+  .cz-dp__search { flex-basis: 100%; }
+}

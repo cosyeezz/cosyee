@@ -34,6 +34,8 @@ export const ANDROID_ADB_PORT = 5037;
 export const ANDROID_FORWARD_PORT_MIN = 27183;
 export const ANDROID_FORWARD_PORT_MAX = 27199;
 
+export type AndroidDeviceKind = 'phone' | 'foldable' | 'tablet';
+
 export interface AndroidPreset {
   id: string;
   name: string;
@@ -42,6 +44,14 @@ export interface AndroidPreset {
   width: number;
   height: number;
   density: number;
+  /** 真机机型表展开的预设才有：品牌、型号、类型，以及屏幕信息（折叠屏的内屏 / 外屏） */
+  brand?: string;
+  model?: string;
+  kind?: AndroidDeviceKind;
+  screen?: string;
+  inches?: number;
+  ppi?: number;
+  year?: number;
 }
 
 export interface AndroidCarrier {
@@ -150,4 +160,21 @@ export interface AndroidMirror {
   serial: string;
   avd: string | null;
   startedAt: number;
+}
+
+/** 服务器下拉里另一台机器的模拟器（本机服务端代那台机器读它的 /api/android/state）：GET /api/android/remote/avds?machine=<短名> */
+export interface AndroidRemoteAvdItem {
+  name: string;
+  running: boolean;
+  booted: boolean;
+  serial: string | null;
+  /** 那台机器上正在进行的长操作（启动、关机…）；没有为 null */
+  busy: string | null;
+}
+
+export interface AndroidRemoteAvds {
+  machine: string;
+  avds: AndroidRemoteAvdItem[];
+  /** 连不上、那台机器没装新版 Cosyee 等；有错误时 avds 为空 */
+  error: string | null;
 }

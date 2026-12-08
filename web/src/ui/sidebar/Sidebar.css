@@ -646,6 +646,7 @@
 .cz-sidebar__mode .cz-sidebar__acct-confirm { margin-top: var(--sp-2); font-size: var(--fs-xs); }
 .cz-sidebar__mode .cz-sidebar__acct-note { margin-top: var(--sp-1); }
 /* 顶栏「外观」按钮的下拉菜单：图标与文字之间留一点距离（放在菜单里，不占顶栏布局） */
+.cz-theme-menu .ui-menu__label { margin-left: 2px; }
 
 /* ───── 账号切换菜单（从账户栏向上弹出） ───── */
 .cz-sidebar__account-wrap {

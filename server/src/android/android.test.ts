@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createAndroidAdapter } from '../components/android.js';
 import {
   AndroidInstaller,
@@ -19,7 +19,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { cloneAvd, configFor, copyExcluded, createAvd, getAvd, listAvds, parseIni, PRESETS, removeAvd, setIniKeys, assertAvdName } from './avd.js';
 import { emulatorArgs, parseDevices, assertSms } from './device.js';
 import { hostId, packageXml, parseManifest, pickSuite, minEmulatorFor, REPO_URL, SYSIMG_URL } from './repo.js';
-import { compareVersions, revisionFromXml, sdkRoot, avdHome, packageDir, readPackageRevision } from './sdk.js';
+import { compareVersions, revisionFromXml, sdkRoot, avdHome, packageDir, readPackageRevision, findOnPath } from './sdk.js';
 import type { Runner } from './download.js';
 import { defaultProxyUrl, normalizeProxy } from './service.js';
 import {
@@ -182,7 +182,7 @@ describe('AVD 文件', () => {
     expect(cfg.get('abi.type')).toBe('arm64-v8a');
     expect(cfg.get('hw.cpu.arch')).toBe('arm64');
     expect(cfg.get('target')).toBe('android-37.0');
-    expect(cfg.get('hw.lcd.width')).toBe('1080');
+    expect(cfg.get('hw.lcd.width')).toBe('2076');
   });
 
   it('新建、克隆（不带快照和锁）、删除', async () => {
@@ -591,6 +591,7 @@ describe('组件安装：套件', () => {
     fs.writeFileSync(path.join(bin, 'scrcpy'), '');
     fs.chmodSync(path.join(bin, 'scrcpy'), 0o755);
     const inst = new AndroidInstaller({ home, env: { platform: 'darwin', env: { PATH: bin }, home }, arch: 'arm64', root: () => tmp(), busy: async () => 0 });
+    expect(findOnPath('scrcpy', { platform: 'darwin', env: { PATH: bin }, home })).toBe(path.join(bin, 'scrcpy'));
     const sc = inst.partStatus().find((p) => p.id === 'scrcpy')!;
     expect(sc).toMatchObject({ installed: true, system: true });
     expect(() => inst.installPart('scrcpy')).toThrow(/系统/);
@@ -618,6 +619,59 @@ describe('远程管理、临时投屏授权与开机信号', () => {
     refresh: async () => [],
     selfName: () => selfName,
     selfPeer: () => ({ name: selfName, agent: selfName, url: 'http://127.0.0.1:7878', online: true }),
+  });
+
+  const peerService = () => {
+    const peers = mkPeers();
+    peers.list = () => [{ ...peers.selfPeer(), name: 'box-c', url: 'http://box-c.test:7878' }];
+    const fetch = vi.fn<typeof globalThis.fetch>();
+    const svc = new AndroidService({ home: tmp(), bindHost: 'tailscale', peers, fetch });
+    return { svc, fetch };
+  };
+
+  it('按 hostname 查询全部 AVD，按短名先授权再启动', async () => {
+    const { svc, fetch } = peerService();
+    const avds = [
+      { name: 'On', running: true, booted: true, serial: 'emulator-5554' },
+      { name: 'Off', running: false, booted: false, serial: null },
+    ];
+    fetch.mockResolvedValueOnce(Response.json({ avds, busy: { Off: '启动中' } }));
+    expect(await svc.remoteAvds('Box-C.test')).toEqual({ machine: 'Box-C.test', error: null,
+      avds: [{ ...avds[0], busy: null }, { ...avds[1], busy: '启动中' }] });
+    fetch.mockResolvedValue(Response.json({ ok: true }));
+    await svc.remoteStart('box-c', 'Off');
+    expect(fetch.mock.calls.map(([url, init]) => [url, init?.method ?? 'GET', init?.body])).toEqual([
+      ['http://box-c.test:7878/api/android/state', 'GET', undefined],
+      ['http://box-c.test:7878/api/android/share/grant', 'POST', '{}'],
+      ['http://box-c.test:7878/api/android/avd/Off/start', 'POST', '{}'],
+    ]);
+    svc.dispose();
+  });
+
+  it('离线、未知机器、旧版和目标 403 有明确错误，授权失败不会启动', async () => {
+    const { svc, fetch } = peerService();
+    fetch.mockRejectedValueOnce(new Error('fetch failed'));
+    expect(await svc.remoteAvds('box-c')).toMatchObject({ avds: [], error: expect.stringContaining('无法连接') });
+    expect(await svc.remoteAvds('missing')).toMatchObject({ avds: [], error: expect.stringContaining('找不到设备') });
+    fetch.mockResolvedValueOnce(Response.json({ avds: [] }));
+    expect(await svc.remoteAvds('box-c')).toMatchObject({ avds: [], error: expect.stringContaining('版本') });
+    const denied = () => Response.json({ error: '缺少或错误的访问令牌' }, { status: 403 });
+    fetch.mockResolvedValueOnce(denied()).mockResolvedValueOnce(denied());
+    expect(await svc.remoteAvds('box-c')).toMatchObject({ avds: [], error: expect.stringContaining('访问令牌') });
+    await expect(svc.remoteStart('box-c', 'Off')).rejects.toMatchObject({ status: 403, message: '缺少或错误的访问令牌' });
+    expect(fetch).toHaveBeenCalledTimes(4);
+    fetch.mockResolvedValueOnce(Response.json({ ok: true })).mockResolvedValueOnce(Response.json({ error: '模拟器忙' }, { status: 409 }));
+    await expect(svc.remoteStart('box-c', 'Off')).rejects.toMatchObject({ status: 409, message: '模拟器忙' });
+    svc.dispose();
+  });
+
+  it('指向本机直接读 state，共享关闭时也可查', async () => {
+    const { svc, fetch } = peerService();
+    const state = vi.spyOn(svc, 'state');
+    expect(await svc.remoteAvds('MAC-MINI')).toMatchObject({ error: null });
+    expect(state).toHaveBeenCalledOnce();
+    expect(fetch).not.toHaveBeenCalled();
+    svc.dispose();
   });
 
   it('临时投屏授权：内存生效 2 分钟、可续期、不改持久开关也不写盘', async () => {
@@ -745,6 +799,8 @@ describe('远程管理、临时投屏授权与开机信号', () => {
       },
       grantShare: () => { granted = true; },
       remotes: async () => ({ remotes: [], adbVersion: null }),
+      remoteAvds: async (machine: string) => ({ machine, avds: [], error: null }),
+      remoteStart: async () => {},
       mirrors: () => [],
       mirror: async () => ({ id: '1', machine: 'box-b', serial: 'emulator-5554', avd: 'A', startedAt: 1 }),
       stopMirror: () => {},
@@ -756,8 +812,8 @@ describe('远程管理、临时投屏授权与开机信号', () => {
         req: {} as IncomingMessage,
         res: {} as ServerResponse,
         method,
-        p,
-        q: new URLSearchParams(),
+        p: p.split('?')[0]!,
+        q: new URLSearchParams(p.split('?')[1]),
         android: fakeSvc,
         bindHost: 'tailscale',
         local,
@@ -781,6 +837,15 @@ describe('远程管理、临时投屏授权与开机信号', () => {
     ]);
 
     // 投屏接口远程仍 403，本机允许
+    for (const machine of [undefined, 'bad/name']) {
+      const query = machine ? '?machine=' + encodeURIComponent(machine) : '';
+      await expect(call('GET', '/api/android/remote/avds' + query, true)).rejects.toMatchObject({ status: 400 });
+      await expect(call('POST', '/api/android/remote/start', true, { machine, avd: 'Dev1' })).rejects.toMatchObject({ status: 400 });
+    }
+    await expect(call('GET', '/api/android/remote/avds', false)).rejects.toMatchObject({ status: 403 });
+    await expect(call('POST', '/api/android/remote/start', false)).rejects.toMatchObject({ status: 403 });
+    expect(await call('GET', '/api/android/remote/avds?machine=box-c', true)).toEqual({ status: 200, body: { machine: 'box-c', avds: [], error: null } });
+    expect(await call('POST', '/api/android/remote/start', true, { machine: 'box-c', avd: 'Dev1' })).toEqual({ status: 200, body: { ok: true } });
     for (const [m, p] of [
       ['GET', '/api/android/remote'],
       ['GET', '/api/android/remote/mirror'],

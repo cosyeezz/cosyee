@@ -28,7 +28,8 @@ paths:
   - `POST /api/android/share/grant` 在内存中记录 `grantUntil = now + 2 分钟`（不写盘、不改 `AndroidState.share.enabled`）。
   - `shareAllowed() = shareEnabled() || now < grantUntil`，用于 `shareInfo()`、`peerList()` self 与 WS `/api/android/share/tunnel` 校验；每次 tunnel 接入成功续期 2 分钟。
 - **桌面客户端桥（`client/src-tauri/src/localremote.rs`）**：
-  - `validate_request` 白名单在原有 `/api/remote/:nodeId/*` 基础上精确放行：`GET /api/android/state`、`GET /api/android/remote`、`GET/POST /api/android/remote/mirror`、`DELETE /api/android/remote/mirror/<id>`（`[A-Za-z0-9-]{1,64}`）、`POST /api/components/android/parts/scrcpy/install`、`GET /api/components/android/log?from=<数字>`，读超时均为 60 秒。
+  - `validate_request` 白名单在原有 `/api/remote/:nodeId/*` 基础上精确放行：`GET /api/android/state`、`GET /api/android/remote`、`GET/POST /api/android/remote/mirror`、`DELETE /api/android/remote/mirror/<id>`（`[A-Za-z0-9-]{1,64}`）、`POST /api/components/android/parts/scrcpy/install`、`GET /api/components/android/log?from=<数字>`，以及服务器下拉用的 `GET /api/android/remote/avds?machine=<[A-Za-z0-9._-]{1,63}>`、`POST /api/android/remote/start`、`POST /api/android/avd/<[A-Za-z0-9._-]{1,100}>/start`（启动本机模拟器），读超时均为 60 秒。
+  - 代管另一台机器的模拟器：本机服务端 `GET /api/android/remote/avds` 按投屏同一套机器查找去读目标的 `/api/android/state`；`POST /api/android/remote/start` 先请求目标 `/api/android/share/grant` 再启动（目标按远程请求 headless）。两者只允许本机请求，不带目标令牌；目标开了 authToken 时列表返回 `error`、启动返回目标的 403。
 - **前端面板三种模式（`web/src/ui/android/AndroidPanel.tsx` / `web/src/core/api.ts`）**：
   - `local`（本机页面）：全部走相对路径，保持原有行为。
   - `remote-bridge`（远程页面 + `__cosyeeLocalRemote` 桥）：设备管理与 SDK 套件走 B；投屏列表、发起/停止投屏、A 端 scrcpy 检测与安装日志走桥到 A。运行中设备行提供「投屏 / 停止投屏」（未开持久共享时先调 `androidShareGrant`）；点击启动/冷启动/清除数据启动后在后台轮询 `booted`（面板关闭后继续，3 分钟超时）自动投屏。

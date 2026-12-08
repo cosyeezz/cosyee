@@ -67,6 +67,11 @@ const str = (v: unknown, name: string): string => {
   return v;
 };
 
+function machineName(value: unknown): string {
+  if (typeof value !== 'string' || !value || /[^A-Za-z0-9._-]/.test(value)) throw new HttpError(400, '机器名只能包含字母、数字、点、下划线和短横线');
+  return value;
+}
+
 export async function androidRoutes(c: AndroidRouteCtx): Promise<void> {
   const { req, res, method, p, q, sendJson } = c;
   const svc = c.android;
@@ -176,10 +181,18 @@ export async function androidRoutes(c: AndroidRouteCtx): Promise<void> {
       svc.grantShare();
       return sendJson(res, 200, { ok: true });
     }
-    if (p === '/api/android/remote' || p === '/api/android/remote/mirror' || p.startsWith('/api/android/remote/mirror/')) {
+    if (p === '/api/android/remote' || p.startsWith('/api/android/remote/')) {
       if (!c.local) throw new HttpError(403, '安卓模拟器投屏只能在这台机器上操作');
     }
     if (method === 'GET' && p === '/api/android/remote') return sendJson(res, 200, await svc.remotes());
+    if (method === 'GET' && p === '/api/android/remote/avds') {
+      return sendJson(res, 200, await svc.remoteAvds(machineName(q.get('machine'))));
+    }
+    if (method === 'POST' && p === '/api/android/remote/start') {
+      const body = await c.readJson(req);
+      await svc.remoteStart(machineName(body.machine), str(body.avd, 'avd'));
+      return sendJson(res, 200, { ok: true });
+    }
     if (method === 'GET' && p === '/api/android/remote/mirror') return sendJson(res, 200, svc.mirrors());
     if (method === 'POST' && p === '/api/android/remote/mirror') {
       const body = await c.readJson(req);

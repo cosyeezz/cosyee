@@ -229,6 +229,7 @@ body.cz-br-resizing .cz-br__stage { pointer-events: none; }
   font-size: var(--fs-sm);
 }
 .cz-br__empty p, .cz-br__overlay p { margin: 0; max-width: 360px; line-height: 1.6; }
+.cz-br__empty .cz-br__note { font-size: var(--fs-xs); color: var(--text-3); }
 .cz-br__overlay { background: color-mix(in srgb, var(--bg-elev) 85%, transparent); }
 .cz-br__action { height: 30px; padding: 0 var(--sp-4); border: 1px solid var(--border-strong); color: var(--text); }
 .cz-br__action.is-primary { border-color: var(--border-strong); background: var(--bg-elev); color: var(--text); }

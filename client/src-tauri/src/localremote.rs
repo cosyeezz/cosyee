@@ -42,6 +42,18 @@ fn is_valid_mirror_id(id: &str) -> bool {
         && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
+fn valid_name(name: &str, max: usize) -> bool {
+    !name.is_empty() && name.len() <= max && name.bytes().all(|b|
+        b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RemoteStart {
+    machine: String,
+    avd: String,
+}
+
 fn is_valid_digits(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
@@ -73,6 +85,22 @@ pub(crate) fn validate_request(
         };
     }
     match (m.as_str(), path) {
+        ("GET", "/api/evolve/network") => Ok(("GET", "evolve_network")),
+        ("GET", "/api/transfer/targets") => Ok(("GET", "transfer_targets")),
+        ("GET", p) if p.strip_prefix("/api/android/remote/avds?machine=")
+            .is_some_and(|machine| valid_name(machine, 63)) => Ok(("GET", "android_remote_avds")),
+        ("POST", p) if p.strip_prefix("/api/android/avd/")
+            .and_then(|p| p.strip_suffix("/start"))
+            .is_some_and(|avd| valid_name(avd, 100)) => Ok(("POST", "android_avd_start")),
+        ("POST", "/api/android/remote/start") => {
+            let args: RemoteStart = serde_json::from_str(body.unwrap_or(""))
+                .map_err(|_| "需要包含 machine 和 avd 的 JSON 对象")?;
+            if valid_name(&args.machine, 63) && valid_name(&args.avd, 100) {
+                Ok(("POST", "android_remote_start"))
+            } else {
+                Err("machine 或 avd 不合法".into())
+            }
+        }
         ("GET", "/api/android/state") => Ok(("GET", "android_state")),
         ("GET", "/api/android/remote") => Ok(("GET", "android_remote")),
         ("GET", "/api/android/remote/mirror") => Ok(("GET", "android_mirrors")),
@@ -134,6 +162,9 @@ fn read_timeout_for(op: &str) -> Duration {
     match op {
         "connect"
         | "action"
+        | "android_remote_start"
+        | "android_avd_start"
+        | "android_remote_avds"
         | "android_state"
         | "android_remote"
         | "android_mirrors"
@@ -220,6 +251,15 @@ fn parse_response(raw: &[u8], ended: bool) -> Option<(u16, Vec<u8>)> {
     }
 }
 
+fn validate_caller<R: Runtime>(window: &WebviewWindow<R>, servers: &Servers) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("只能在主窗口调用本机远程连接转发".into());
+    }
+    let page_url = window.url().map_err(|e| format!("无法获取当前页面地址：{e}"))?;
+    let servers_json = servers.snapshot();
+    validate_origin(&page_url, &servers_json)
+}
+
 #[tauri::command]
 pub async fn local_remote<R: Runtime>(
     window: WebviewWindow<R>,
@@ -228,13 +268,8 @@ pub async fn local_remote<R: Runtime>(
     path: String,
     body: Option<String>,
 ) -> Result<LocalRemoteReply, String> {
-    if window.label() != "main" {
-        return Err("只能在主窗口调用本机远程连接转发".into());
-    }
+    validate_caller(&window, &servers)?;
     let (method, op) = validate_request(&method, &path, body.as_deref())?;
-    let page_url = window.url().map_err(|e| format!("无法获取当前页面地址：{e}"))?;
-    let servers_json = servers.snapshot();
-    validate_origin(&page_url, &servers_json)?;
 
     let addr = SocketAddr::from(([127, 0, 0, 1], PORT));
     let mut stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
@@ -277,9 +312,103 @@ pub async fn local_remote<R: Runtime>(
     }
 }
 
+#[derive(Default, Serialize)]
+pub struct SendFilesReply {
+    canceled: bool,
+    sent: Vec<String>,
+    failed: Vec<FileFailure>,
+}
+
+#[derive(Serialize)]
+struct FileFailure {
+    name: String,
+    error: String,
+}
+
+fn send_file(agent: &ureq::Agent, path: &std::path::Path, target: &str, name: &str, peer: &str) -> Result<(), String> {
+    let mut url = Url::parse(&format!("http://127.0.0.1:{PORT}/api/transfer/send")).unwrap();
+    url.query_pairs_mut().append_pair("target", target).append_pair("name", name).append_pair("peer", peer);
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let length = file.metadata().map_err(|e| e.to_string())?.len();
+    let response = agent.post(url.as_str())
+        .header("Content-Type", "application/octet-stream")
+        .header("Content-Length", length.to_string())
+        .send(file).map_err(|e| e.to_string())?;
+    if !response.status().is_success() {
+        return Err(format!("本机服务返回 {}", response.status()));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn local_send_files<R: Runtime>(
+    window: WebviewWindow<R>, servers: State<'_, Servers>, target: String, peer: String,
+) -> Result<SendFilesReply, String> {
+    use tauri_plugin_dialog::DialogExt;
+    validate_caller(&window, &servers)?;
+    target.parse::<std::net::IpAddr>().map_err(|_| "target 必须是 IP 地址")?;
+    if peer.chars().count() > 128 {
+        return Err("peer 超过 128 个字符".into());
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    window.dialog().file().set_parent(&window).set_title("选择要发送的文件")
+        .pick_files(move |files| { let _ = tx.send(files); });
+    let Some(files) = rx.await.map_err(|e| e.to_string())? else {
+        return Ok(SendFilesReply { canceled: true, ..Default::default() });
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let agent: ureq::Agent = ureq::Agent::config_builder().proxy(None).max_redirects(0)
+            .timeout_connect(Some(CONNECT_TIMEOUT)).build().into();
+        let mut reply = SendFilesReply::default();
+        for file in files {
+            let path = match file.into_path() {
+                Ok(path) => path,
+                Err(e) => {
+                    reply.failed.push(FileFailure { name: String::new(), error: e.to_string() });
+                    continue;
+                }
+            };
+            let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            match send_file(&agent, &path, &target, &name, &peer) {
+                Ok(()) => reply.sent.push(name),
+                Err(error) => reply.failed.push(FileFailure { name, error }),
+            }
+        }
+        reply
+    }).await.map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn server_menu_routes_validate_names_and_preserve_query() {
+        let machine = "M".repeat(63);
+        let avd = "a".repeat(100);
+        let query = format!("/api/android/remote/avds?machine={machine}");
+        let start = format!("/api/android/avd/{avd}/start");
+        let body = serde_json::json!({"machine": machine, "avd": avd}).to_string();
+        for (method, path, payload, op) in [
+            ("GET", "/api/evolve/network", None, "evolve_network"),
+            ("GET", "/api/transfer/targets", None, "transfer_targets"),
+            ("GET", query.as_str(), None, "android_remote_avds"),
+            ("POST", start.as_str(), None, "android_avd_start"),
+            ("POST", "/api/android/remote/start", Some(body.as_str()), "android_remote_start"),
+        ] {
+            assert_eq!(validate_request(method, path, payload).unwrap().1, op);
+        }
+        assert!(build_request("GET", &query, None).starts_with(format!("GET {query} HTTP/1.1\r\n").as_bytes()));
+        for bad in ["", "a/b", "a?b", "%23", "a&b", &"x".repeat(64)] {
+            assert!(validate_request("GET", &format!("/api/android/remote/avds?machine={bad}"), None).is_err());
+        }
+        for bad in ["", "a/b", "%2F", "a b", &"x".repeat(101)] {
+            assert!(validate_request("POST", &format!("/api/android/avd/{bad}/start"), None).is_err());
+        }
+        for bad in ["", "{}", r#"{"machine":1,"avd":"ok"}"#, r#"{"machine":"ok","avd":"a/b"}"#] {
+            assert!(validate_request("POST", "/api/android/remote/start", Some(bad)).is_err());
+        }
+    }
 
     #[test]
     fn validate_request_allows_whitelisted_method_and_path() {
