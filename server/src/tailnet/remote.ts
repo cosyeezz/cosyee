@@ -354,6 +354,63 @@ export function macBookmarkName(name: string): string {
 
 export const PASSWORD_ARG_NOTE = '密码通过命令行参数交给客户端，本机进程列表里能短暂看到；不经过 shell、不写日志。';
 
+const WINDOWS_APP_BUNDLE_ID = 'com.microsoft.rdc.macos';
+
+/**
+ * Windows App 没有「按书签连接」的命令行，只能经辅助功能（System Events）在主窗口「设备」页找到书签并 AXPress。
+ * 结构按 Windows App 11.4 实测：主窗口 splitterGroups[0] 左侧 scrollAreas[0].tables[0] 是侧栏（第 2 行「设备」），
+ * 右侧 groups[0].scrollAreas[0].lists[0].lists[0] 是书签网格，每格的子元素 AXDescription = 书签友好名。
+ * 用法：osascript -l JavaScript -e <脚本> press <书签名> | quit；输出一行 JSON：
+ *   press → {state:'pressed'|'missing'|'no-window', others: 主窗口以外的窗口数（远程会话窗口）}
+ *   quit  → {state:'quit'|'timeout'}
+ * 没有辅助功能权限时 System Events 报错（-1719 / -25211 /「辅助访问」），由调用方按 denied 处理。
+ */
+export const WINDOWS_APP_JXA = `function run(argv) {
+  const mode = argv[0], name = argv[1];
+  const se = Application('System Events');
+  const proc = () => se.processes.whose({ bundleIdentifier: '${WINDOWS_APP_BUNDLE_ID}' })()[0];
+  const listOf = (w) => w.splitterGroups[0].groups[0].scrollAreas[0].lists[0].lists[0];
+  if (mode === 'quit') {
+    const p = proc();
+    if (!p) return JSON.stringify({ state: 'quit' });
+    const items = p.menuBars[0].menuBarItems[1].menus[0].menuItems();
+    items[items.length - 1].click();
+    for (let i = 0; i < 40; i++) { delay(0.25); if (!proc()) { delay(1.5); return JSON.stringify({ state: 'quit' }); } }
+    return JSON.stringify({ state: 'timeout' });
+  }
+  let others = 0;
+  for (let i = 0; i < 40; i++) {
+    const p = proc();
+    if (p) {
+      const wins = p.windows();
+      const main = wins.find((w) => { try { return listOf(w).exists(); } catch (e) { return false; } });
+      others = wins.length - (main ? 1 : 0);
+      if (main) {
+        try {
+          const row = main.splitterGroups[0].scrollAreas[0].tables[0].rows[1];
+          if (!row.selected()) { row.uiElements[0].buttons[0].actions.byName('AXPress').perform(); delay(0.5); }
+        } catch (e) {}
+        for (const g of listOf(main).uiElements()) {
+          for (const c of g.uiElements()) {
+            let d = null;
+            try { d = c.description(); } catch (e) {}
+            if (d === name) { c.actions.byName('AXPress').perform(); return JSON.stringify({ state: 'pressed', others }); }
+          }
+        }
+        return JSON.stringify({ state: 'missing', others });
+      }
+    }
+    delay(0.25);
+  }
+  return JSON.stringify({ state: 'no-window', others });
+}`;
+
+type MacBookmarkPress = 'pressed' | 'missing' | 'no-window' | 'denied' | 'error';
+
+function isAxDenied(text: string): boolean {
+  return /-1719|-25211|-1743|辅助访问|assistive access|not allowed to send keystrokes|不允许发送按键/i.test(text);
+}
+
 export interface RemoteNodeSource {
   findById(id: string): Promise<TailnetNode | null>;
 }
@@ -723,7 +780,7 @@ export class RemoteDesktop {
         '密码保存在 Windows 凭据管理器（TERMSRV/' + host + '）。以下情况仍会要求输入密码：本机开了 Credential Guard、对方组策略要求总是提示密码（fPromptForPassword=1）、对方账户只用 Windows Hello 没有密码。',
       );
     }
-    if (method === 'rdp' && this.localOs === 'macos') base.notes.push('密码保存在 Windows App 的书签「' + macBookmarkName(n.name) + '」里（macOS 钥匙串）；点连接会打开 Windows App，双击这个书签连接，首次连接需确认对方证书。' + PASSWORD_ARG_NOTE);
+    if (method === 'rdp' && this.localOs === 'macos') base.notes.push('密码保存在 Windows App 的书签「' + macBookmarkName(n.name) + '」里（macOS 钥匙串）；点连接会打开 Windows App 并直接连接这个书签，需要在 系统设置 → 隐私与安全性 → 辅助功能 里允许 Cosyee，没允许时要自己双击书签。首次连接需确认对方证书，在证书弹窗「显示证书」里勾选始终信任后不再询问。' + PASSWORD_ARG_NOTE);
     if (method === 'rustdesk') base.notes.push('密码保存在 Windows 凭据管理器。' + PASSWORD_ARG_NOTE + ' 带密码直连属于 RustDesk 的未写入文档能力，新版本可能变化。');
     if (method === 'vnc') base.notes.push('第一次连接时在系统弹窗输入对方 Mac 的账号密码，并勾选「在我的钥匙串中记住此密码」，之后免密。');
 
@@ -815,6 +872,40 @@ export class RemoteDesktop {
     return { name: `${safeFileName(n.name)}.rdp`, content: buildRdpFile(this.hostOf(n), this.device(n.id)?.username ?? null) };
   }
 
+  private async windowsAppJxa(args: string[]): Promise<{ state: string; others: number } | { state: 'denied' | 'error' }> {
+    const r = await this.sys.run('/usr/bin/osascript', ['-l', 'JavaScript', '-e', WINDOWS_APP_JXA, ...args], { timeoutMs: 30_000 });
+    if (r.code !== 0) return { state: isAxDenied(`${r.stderr}\n${r.stdout}`) ? 'denied' : 'error' };
+    try {
+      const o = JSON.parse(r.stdout.trim().split(/\r?\n/).pop() ?? '') as { state?: unknown; others?: unknown };
+      return { state: String(o.state), others: typeof o.others === 'number' ? o.others : 0 };
+    } catch {
+      return { state: 'error' };
+    }
+  }
+
+  /** Mac → Windows：打开 Windows App 并按下书签。书签在应用运行后才写入时界面不显示，没有远程会话就重启一次应用 */
+  private async connectMacBookmark(name: string, bookmarkId: string): Promise<{ ok: true; message: string }> {
+    const label = macBookmarkName(name);
+    const press = async (): Promise<{ state: MacBookmarkPress; others: number }> => {
+      await this.sys.launch('/usr/bin/open', ['-a', 'Windows App']);
+      const r = await this.windowsAppJxa(['press', label]);
+      return { state: r.state as MacBookmarkPress, others: 'others' in r ? r.others : 0 };
+    };
+    let r = await press();
+    if (r.state === 'missing' && r.others === 0) {
+      const list = await this.sys.run(WINDOWS_APP_BIN, ['--script', 'bookmark', 'list']);
+      if (list.code === 0 && list.stdout.toLowerCase().includes(bookmarkId.toLowerCase())) {
+        const q = await this.windowsAppJxa(['quit']);
+        if (q.state === 'quit') r = await press();
+      }
+    }
+    if (r.state === 'pressed') return { ok: true, message: `已在 Windows App 连接 ${name}` };
+    const manual = `已打开 Windows App，双击「${label}」即可连接（密码已保存）`;
+    if (r.state === 'denied') return { ok: true, message: `${manual}。在 系统设置 → 隐私与安全性 → 辅助功能 里允许 Cosyee 后，点连接会直接进入` };
+    if (r.state === 'missing' && r.others > 0) return { ok: true, message: `${manual}；没看到这个书签时，先关掉远程窗口并退出 Windows App 再点连接` };
+    return { ok: true, message: manual };
+  }
+
   async connect(nodeId: string): Promise<{ ok: true; message: string }> {
     const n = await this.node(nodeId);
     if (n.self) throw new RemoteError(400, '不能连接本机');
@@ -832,11 +923,9 @@ export class RemoteDesktop {
       }
       if (!this.sys.exists(WINDOWS_APP_BIN)) throw new RemoteError(409, '请先安装 Windows App');
       // Windows App 的 --script 只能管理书签（write/delete/list/export），没有按书签连接的命令；
-      // 用 open 打开 .rdp 不会复用书签里的密码（实测停在弹窗、没有发起认证），所以有书签时打开应用让用户双击书签
-      if (conf?.bookmarkId) {
-        await this.sys.launch('/usr/bin/open', ['-a', 'Windows App']);
-        return { ok: true, message: `已打开 Windows App，双击「${macBookmarkName(n.name)}」即可连接（密码已保存）` };
-      }
+      // 用 open 打开 .rdp / rdp:// 不会复用书签里的密码（实测弹密码框），所以有书签时经辅助功能按下书签；
+      // 没权限或找不到书签时退回让用户双击
+      if (conf?.bookmarkId) return this.connectMacBookmark(n.name, conf.bookmarkId);
       const file = path.join(this.dataDir(), `${safeFileName(n.name)}.rdp`);
       this.sys.writeFile(file, buildRdpFile(host, conf?.username ?? null));
       await this.sys.launch('/usr/bin/open', ['-a', 'Windows App', file]);

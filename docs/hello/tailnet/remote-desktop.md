@@ -19,7 +19,7 @@ paths:
   | 方向 | 方式 | 拉起与凭据 |
   | --- | --- | --- |
   | Win→Win | rdp | `mstsc.exe /v:host:3389`，凭据为 `TERMSRV/<ip>` 通用凭据 |
-  | Mac→Win | rdp | 保存凭据时用 `Windows App --script bookmark write` 写入书签「<名> (Cosyee)」（含密码）；连接时用 `open -a "Windows App"` 打开应用，由用户双击书签；没有书签时退回打开 .rdp |
+  | Mac→Win | rdp | 保存凭据时用 `Windows App --script bookmark write` 写入书签「<名> (Cosyee)」（含密码）；连接时 `open -a "Windows App"` 后用 osascript JXA（`WINDOWS_APP_JXA`）经 System Events 按下书签；书签不在界面上且没有远程会话窗口时，先从应用菜单退出 Windows App 再打开一次。没有辅助功能权限或找不到书签时，提示用户双击书签；没有书签时退回打开 .rdp |
   | Win→Mac | rustdesk | `rustdesk.exe --connect ip:21118 --password`，密码存在凭据管理器 `Cosyee/RustDesk/<nodeId>` |
   | Mac→Mac | vnc | `open vnc://`，密码由钥匙串记住 |
   | →Linux | ssh | 生成 .cmd 或 .command 脚本，在终端里打开；可一键生成 ed25519 密钥并推送到 authorized_keys |
@@ -55,7 +55,13 @@ paths:
 - **Mac 上用 .rdp 打开不会用书签密码**
   - 症状：`open -a "Windows App" x.rdp` 之后，被控端只出现 TCP 建连和 RDP-Tcp#0，没有 140/4625 认证事件，客户端停在一个弹窗上。
   - 根因：.rdp 和书签互不关联；`--script` 只有 bookmark 的 write/delete/list/export，没有按书签连接的命令。注册的 URL scheme 只有 `ms-rd` 和 `rdp`。
-  - 修复：有书签时只打开应用，提示用户双击书签。`bookmark list` 每行一条，格式为 `"友好名", UUID`。
+  - `rdp://full%20address=s%3A<ip>%3A3389&username=s%3A<user>` 同样会弹密码框，不复用书签密码。
+  - 修复：用辅助功能按下书签直接连接，见下一条。`bookmark list` 每行一条，格式为 `"友好名", UUID`。
+- **Mac 上按书签直接连接**
+  - 书签网格在主窗口 `splitterGroups[0].groups[0].scrollAreas[0].lists[0].lists[0]`，每格子元素的 AXDescription 是书签友好名，对它执行 AXPress 就会发起连接，并使用书签里存的密码。侧栏 `scrollAreas[0].tables[0]` 第 2 行是「设备」页（Windows App 11.4 实测）。
+  - 权限：服务端是 `Cosyee --daemon` 的子进程，辅助功能要授给 Cosyee.app。Cosyee 是 ad-hoc 签名，换版本后旧的授权条目可能失效，需要删掉重新添加，并重启 Cosyee。没有权限时 System Events 报 -1719 或「不允许辅助访问」。
+  - `--script bookmark write` 写入的书签不会出现在已运行的 Windows App 界面里，重启应用后才显示。
+  - 首次连接会弹证书确认（自签名证书），在「显示证书」里勾选始终信任后不再询问；bookmark 参数里没有能跳过证书确认的选项。
 - **截图看不到安全对话框**
   - CopyFromScreen 截不到 mstsc 的安全提示，PrintWindow 可以截到。
   - CredentialUIBroker 弹出的凭据框用 PrintWindow 和 UIA 都读不到。

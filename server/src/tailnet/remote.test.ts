@@ -234,7 +234,52 @@ describe('Mac → Windows', () => {
     expect(c.client?.source).toBe('appstore');
   });
 
-  it('保存写 Windows App 书签；连接时打开应用让用户双击书签（.rdp 不复用书签密码）', async () => {
+  it('连接时经辅助功能按下书签；界面没有书签且没有远程会话时重启 Windows App 再按', async () => {
+    let presses = 0;
+    const { sys, runs, launches } = fakeSystem('darwin', {
+      files: [WIN_APP_BIN],
+      ports: [3389],
+      run: (c) => {
+        if (c.file === WIN_APP_BIN && c.args[2] === 'list') return { code: 0, stdout: '"home-server (Cosyee)", BM-1\n', stderr: '' };
+        if (c.file === '/usr/bin/osascript' && c.args[4] === 'press') {
+          presses++;
+          return { code: 0, stdout: JSON.stringify({ state: presses === 1 ? 'missing' : 'pressed', others: 0 }), stderr: '' };
+        }
+        if (c.file === '/usr/bin/osascript' && c.args[4] === 'quit') return { code: 0, stdout: '{"state":"quit"}', stderr: '' };
+        return undefined;
+      },
+    });
+    const rd = make(sys, [target]);
+    (rd as unknown as { setDevice(id: string, c: object): void }).setDevice('nW', { username: 'dane', host: '100.106.9.14', bookmarkId: 'BM-1', updatedAt: 1 });
+    const r = await rd.connect('nW');
+    const osa = runs.filter((c) => c.file === '/usr/bin/osascript').map((c) => c.args.slice(4));
+    expect(osa).toEqual([['press', `${target.name} (Cosyee)`], ['quit'], ['press', `${target.name} (Cosyee)`]]);
+    expect(launches).toEqual([
+      { file: '/usr/bin/open', args: ['-a', 'Windows App'] },
+      { file: '/usr/bin/open', args: ['-a', 'Windows App'] },
+    ]);
+    expect(r.message).toBe(`已在 Windows App 连接 ${target.name}`);
+  });
+
+  it('有远程会话窗口时不重启 Windows App；没有辅助功能权限时退回提示双击', async () => {
+    let reply: RunOutput = { code: 0, stdout: '{"state":"missing","others":1}', stderr: '' };
+    const { sys, runs } = fakeSystem('darwin', {
+      files: [WIN_APP_BIN],
+      ports: [3389],
+      run: (c) => (c.file === '/usr/bin/osascript' ? reply : undefined),
+    });
+    const rd = make(sys, [target]);
+    (rd as unknown as { setDevice(id: string, c: object): void }).setDevice('nW', { username: 'dane', host: '100.106.9.14', bookmarkId: 'BM-1', updatedAt: 1 });
+    const busy = await rd.connect('nW');
+    expect(runs.some((c) => c.args[4] === 'quit')).toBe(false);
+    expect(busy.message).toContain('退出 Windows App 再点连接');
+    reply = { code: 1, stdout: '', stderr: 'execution error: “System Events”遇到一个错误：“osascript”不允许辅助访问。 (-1719)' };
+    const denied = await rd.connect('nW');
+    expect(denied.message).toContain(`双击「${target.name} (Cosyee)」`);
+    expect(denied.message).toContain('辅助功能');
+  });
+
+  it('保存写 Windows App 书签；没有辅助功能结果时连接退回让用户双击书签（.rdp 不复用书签密码）', async () => {
     let listed = '';
     const { sys, runs, launches } = fakeSystem('darwin', {
       files: [WIN_APP_BIN],
