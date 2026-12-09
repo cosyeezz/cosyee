@@ -599,34 +599,34 @@
 .cz-ctx__confirm-btn:disabled { opacity: .45; cursor: default; }
 .cz-ctx__confirm-btn:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
 
-/* 路线的备选账号类型：每项一块（备选 N + 删除 + 类型 / 模型 / 强度），沿用路线区的字段样式 */
-.cz-sub__chain {
+/* 路线的账号类型卡片（kit SortableList）：收起一行「品牌图标 · 类型 · 模型 · 强度」，展开后沿用路线区的字段样式 */
+.cz-sub__card-sum {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.cz-sub__card-sum > svg { flex: none; }
+.cz-sub__card-rank { flex: none; color: var(--text-3); font-size: 11px; }
+.cz-sub__card-name { flex: none; color: var(--text); font-weight: 500; }
+.cz-sub__card-meta {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-3);
+}
+.cz-sub__runs-note { color: var(--text-3); font-size: 11px; line-height: 16px; }
+.cz-sub__card-body {
   display: flex;
   flex-direction: column;
   gap: 10px;
+  container-type: inline-size;
 }
-.cz-sub__chain-step {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding-top: 8px;
-  border-top: 1px solid color-mix(in srgb, var(--text) 8%, transparent);
+/* 卡片窄到模型名放不下（代理类型行里的卡片）：模型 / 思考强度上下两行 */
+@container (max-width: 199.9px) {
+  .cz-sub__card-body .cz-sub__fields { grid-template-columns: minmax(0, 1fr); }
 }
-.cz-sub__chain-del {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 18px;
-  height: 18px;
-  padding: 0;
-  border: 0;
-  border-radius: var(--r-sm);
-  background: none;
-  color: var(--text-3);
-  cursor: pointer;
-}
-.cz-sub__chain-del:hover { background: color-mix(in srgb, var(--text) 8%, transparent); color: var(--text); }
-.cz-sub__chain-del:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .cz-sub__chain-add {
   align-self: flex-start;
   padding: 0;

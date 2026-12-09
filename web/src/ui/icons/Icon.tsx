@@ -44,7 +44,7 @@ export type IconName =
   // 账号弹层：管理账号
   | 'users'
   // 两步验证（2FA）
-  | 'twofa' | 'lock' | 'key' | 'upload' | 'cloud' | 'more' | 'tag' | 'folder-plus'
+  | 'twofa' | 'lock' | 'key' | 'upload' | 'cloud' | 'more' | 'grip' | 'tag' | 'folder-plus'
   // 内置终端：历史、重新执行
   | 'history' | 'play'
   // 视频文件 / 视频任务
@@ -480,6 +480,17 @@ const SIMPLE: Record<string, JSX.Element> = {
       <circle cx="3.8" cy="8" r="1" fill="currentColor" stroke="none" />
       <circle cx="8" cy="8" r="1" fill="currentColor" stroke="none" />
       <circle cx="12.2" cy="8" r="1" fill="currentColor" stroke="none" />
+    </>
+  ),
+  // 拖动把手：两列三行小圆点（可排序列表的移动图标）
+  grip: (
+    <>
+      <circle cx="6" cy="4" r="1" fill="currentColor" stroke="none" />
+      <circle cx="10" cy="4" r="1" fill="currentColor" stroke="none" />
+      <circle cx="6" cy="8" r="1" fill="currentColor" stroke="none" />
+      <circle cx="10" cy="8" r="1" fill="currentColor" stroke="none" />
+      <circle cx="6" cy="12" r="1" fill="currentColor" stroke="none" />
+      <circle cx="10" cy="12" r="1" fill="currentColor" stroke="none" />
     </>
   ),
   tag: (

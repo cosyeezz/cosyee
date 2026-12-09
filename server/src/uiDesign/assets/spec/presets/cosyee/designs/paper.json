@@ -191,6 +191,11 @@
       "radius": "sm",
       "fs": "xs"
     },
+    "sortable-list": {
+      "rowHeight": "md",
+      "radius": "md",
+      "fs": "xs"
+    },
     "tooltip": {
       "radius": "sm",
       "fs": "xs"

@@ -2,6 +2,7 @@
 paths:
   - server/src/delegate/routes.ts
   - server/src/delegate/jobs.ts
+  - server/src/delegate/limiter.ts
   - server/src/delegate/failure.ts
   - server/src/delegate/quota.ts
   - shared/src/protocol.ts
@@ -18,6 +19,7 @@ paths:
 - 启动失败（任务还没开始：`initialIsNewSession && responses.length===0 && notStarted`）：同类型全部账号失败后，`jobs.ts` 记下 `chainFailed`（`{group, own}`）调 `ctx.fallbackRoute`。`fallbackRoute` 顺序：自己链里下一个类型（kind=chain）→ 默认链第一个没失败的类型（kind=default；已经在默认路线上时 kind=chain）→ 同账号默认模型（kind=accountDefault，只做一次）。从自己的路线改走默认路线后传 `afterDefault`，之后只剩默认链里的下一个类型。没配备选的路线行为与旧版完全一致（没有 `chainInfo` 时 jobs 不传 `failed`）。
 - 持久化：job 的 `persistedRoute` 记实际选中的那一步（单步路线）。需要原链时用 agent 名在当前配置里查（`nextChainGroup`：自己的链里有该 group 就用自己的链，否则用默认链），不把链写进 jobs.json。
 - 路线固定：新会话在 `jobs.ts` 的 `start()` 接到委派时即解析并固定路线（存入 `gen.initialRouted`），立即发 `cosyee_delegate_route` 事件、写 `job.runRoute` 并落盘；排队等名额期间修改子代理设置不影响已派出的委派，`loop()` 直接使用固定路线（运行中换账号 / 回退 / 后端上报实际模型时仍正常更新）。前端委派卡片（`resolveDelegateRoute` / `runParams` / `inferRunSource` / `isSubSourceSubscription` / `SubagentList`）一律不读当前子代理设置兜底，未收到路线且无模型/用量时显示中性图标占位。
+- 并发上限（`limiter.ts` / `jobs.ts`）：本地委派按「工作区 + 代理类型」（`${pathKey(cwd)}|agent:${agentName}`）分别计数，不同类型互不占名额；上限配在 `SubagentConfig.delegate.maxRuns`（默认同时运行上限，整数 1..64，缺省 `DEFAULT_DELEGATE_MAX_RUNS = 12`）与 `agentMaxRuns`（代理类型单独上限，缺省跟随默认），由 `delegateMaxRunsFor` 解析并经 `DelegateCtx.maxRuns` 传入。`WorkspaceLimiter` 按 key 记录最新上限：调大时下一次获取或归还按 FIFO 放行队首等待者，调小不打断已运行任务。远端机器（`remote:<machine>`）仍按目标机器单独计数、沿用默认上限 12。
 
 ## 中途失效
 
@@ -28,7 +30,9 @@ paths:
 
 ## 界面
 
-`Subagents.tsx` 的 `RouteChain` 在默认路线与代理类型独立路线下列出备选（备选 N、类型、模型、强度、删除，「+ 添加备选账号类型」）。主类型 / 备选的账号类型下拉里本路线已用的类型置灰（`buildGroupMenuItems` 的 `usedGroups`）；跟随默认的代理类型不显示备选区。改主类型 / 模型 / 强度时 `switchRouteGroup`、`buildRouteControls.cleanRoute` 必须保留 `fallbacks`，否则备选会被悄悄丢掉。`formatRouteSummary` 的 `fallbackTexts` 给摘要加「→ 备选」。
+`Subagents.tsx` 的 `RouteCards`（基于 kit `SortableList`）把路线画成 [主类型, ...fallbacks] 的折叠卡片，卡片 id = 账号类型：收起一行「把手 · 主类型 / 备选 N · 品牌图标 · 类型 · 模型 · 强度 · 删除」，展开后是账号类型 / 模型 / 思考强度下拉；主卡片默认展开，新加或换了类型的卡片自动展开。拖把手（键盘 ↑↓）改优先级：重排后第 1 张成为主类型，`backend` 由 `backendForGroup` 推出，类型没变才保留主路线专属字段（`accountId` / `pinAccount`）；删掉主卡片时第一个备选升为主；只剩一张不可删。代理类型行第 1 张的账号类型菜单多「跟随默认」（选它删掉单独路线）；跟随默认时只显示账号类型下拉，不显示卡片。本路线已用的类型在各下拉里置灰（`buildGroupMenuItems` 的 `usedGroups`）。`formatRouteSummary` 的 `fallbackTexts` 给摘要加「→ 备选」。
+
+「同时运行上限」（`MaxRunsField`，选项 1/2/3/4/6/8/12/16/24 个）：默认路线卡片里写 `delegate.maxRuns`（选回 12 = 删字段），代理类型行写 `agentMaxRuns[name]`（「跟随默认（N 个）」= 删键，空对象删字段）；`useToolDraft.sameSubagentConfig` 比较这两个字段。
 
 ## 踩坑
 

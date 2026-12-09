@@ -11,7 +11,7 @@ import {
   type SubagentState,
 } from '@cosyee/shared';
 import { api } from '../core/api';
-import { useToolDraft, type ToolDraftBase, type ToolDraftOptions } from './useToolDraft';
+import { sameSubagentConfig, useToolDraft, type ToolDraftBase, type ToolDraftOptions } from './useToolDraft';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -278,5 +278,23 @@ describe('useToolDraft', () => {
       tokens: 80120,
       percent: expect.closeTo(80.12, 5),
     });
+  });
+
+  it('sameSubagentConfig 比较 delegate.maxRuns 与 delegate.agentMaxRuns', () => {
+    const baseCfg = mkCfg({ mode: 'delegate', delegate: { default: claudeRoute } });
+    expect(sameSubagentConfig(baseCfg, mkCfg({ mode: 'delegate', delegate: { default: claudeRoute, maxRuns: 4 } }))).toBe(false);
+    expect(sameSubagentConfig(
+      mkCfg({ mode: 'delegate', delegate: { default: claudeRoute, maxRuns: 4 } }),
+      mkCfg({ mode: 'delegate', delegate: { default: claudeRoute, maxRuns: 4 } }),
+    )).toBe(true);
+    expect(sameSubagentConfig(baseCfg, mkCfg({ mode: 'delegate', delegate: { default: claudeRoute, agentMaxRuns: { Explore: 2 } } }))).toBe(false);
+    expect(sameSubagentConfig(
+      mkCfg({ mode: 'delegate', delegate: { default: claudeRoute, agentMaxRuns: { Explore: 2 } } }),
+      mkCfg({ mode: 'delegate', delegate: { default: claudeRoute, agentMaxRuns: { Explore: 4 } } }),
+    )).toBe(false);
+    expect(sameSubagentConfig(
+      mkCfg({ mode: 'delegate', delegate: { default: claudeRoute, agentMaxRuns: { Explore: 2 } } }),
+      mkCfg({ mode: 'delegate', delegate: { default: claudeRoute, agentMaxRuns: { Explore: 2 } } }),
+    )).toBe(true);
   });
 });

@@ -89,6 +89,8 @@ export function sameSubagentConfig(a: SubagentConfig | null | undefined, b: Suba
   if (!sameRecord(a.native.agents, b.native.agents, sameNativeOverride)) return false;
   if (!sameRoute(a.delegate.default, b.delegate.default)) return false;
   if (!sameRecord(a.delegate.agents, b.delegate.agents, sameRoute)) return false;
+  if ((a.delegate.maxRuns ?? null) !== (b.delegate.maxRuns ?? null)) return false;
+  if (!sameRecord(a.delegate.agentMaxRuns, b.delegate.agentMaxRuns, (x, y) => x === y)) return false;
   return true;
 }
 

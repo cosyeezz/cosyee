@@ -899,4 +899,109 @@ describe('子代理 · 路线备选账号类型', () => {
     expect(host.textContent).toContain('按备选顺序换下一个类型');
     expect(host.textContent).toContain('账号中途失效');
   });
+
+  it('键盘把手重排把备选换成主类型后，onChange 写出正确的 route 结构且不保留原主路线专属字段', () => {
+    const cfg = cfgWith({
+      backend: 'claude',
+      group: 'claude',
+      accountId: 'default',
+      pinAccount: 'default',
+      model: 'opus',
+      effort: 'high',
+      fallbacks: [{ group: 'agy', model: 'neon', effort: 'low' }],
+    });
+    const p = mount({ state: mkState({ config: cfg, accounts: accts }) });
+    const agyHandle = host.querySelector<HTMLButtonElement>('[data-sortable-handle="agy"]')!;
+    act(() => {
+      agyHandle.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true }));
+    });
+    const emitted = lastCfg(p).delegate.default!;
+    expect(emitted).toEqual({
+      backend: 'agy',
+      group: 'agy',
+      model: 'neon',
+      effort: 'low',
+      fallbacks: [{ group: 'claude', model: 'opus', effort: 'high' }],
+    });
+    expect('accountId' in emitted).toBe(false);
+    expect('pinAccount' in emitted).toBe(false);
+  });
+
+  it('删除主类型卡片后备选升为主类型且去掉 fallbacks；只有一张卡片时不可删', () => {
+    const cfg = cfgWith({
+      backend: 'claude',
+      group: 'claude',
+      model: 'opus',
+      effort: 'high',
+      fallbacks: [{ group: 'agy', model: 'neon', effort: 'low' }],
+    });
+    const p = mount({ state: mkState({ config: cfg, accounts: accts }) });
+    act(() => host.querySelector<HTMLButtonElement>('[aria-label="删除默认路线的主类型"]')!.click());
+    const emitted = lastCfg(p).delegate.default!;
+    expect(emitted).toEqual({
+      backend: 'agy',
+      group: 'agy',
+      model: 'neon',
+      effort: 'low',
+    });
+    expect('fallbacks' in emitted).toBe(false);
+
+    // 只有 1 张卡片时不渲染删除按钮
+    act(() => root!.unmount());
+    host.remove();
+    mount({ state: mkState({ config: cfgWith(base), accounts: accts }) });
+    expect(host.querySelector('.ui-sortable__remove')).toBeNull();
+  });
+
+  it('默认同时运行上限：选 4 写入 maxRuns=4，选回默认 12 删掉 maxRuns 字段', () => {
+    const p = mount({ state: mkState({ config: cfgWith(base), accounts: accts }) });
+    open('默认同时运行上限');
+    pick('4 个');
+    expect(lastCfg(p).delegate.maxRuns).toBe(4);
+
+    // 带 maxRuns: 4 重新渲染后选回 12 → 删掉 maxRuns 字段
+    act(() => root!.unmount());
+    host.remove();
+    const p2 = mount({
+      state: mkState({
+        config: { ...cfgWith(base), delegate: { default: base, maxRuns: 4 } },
+        accounts: accts,
+      }),
+    });
+    open('默认同时运行上限');
+    pick('12 个默认');
+    expect('maxRuns' in lastCfg(p2).delegate).toBe(false);
+  });
+
+  it('代理类型同时运行上限：选 2 写入 agentMaxRuns，选「跟随默认」删掉并清理空 agentMaxRuns', () => {
+    const p = mount({
+      state: mkState({
+        config: cfgWith(base),
+        accounts: accts,
+        agents: sampleTypes,
+        disabledAgents: { native: [], delegate: [] },
+      }),
+    });
+    act(() => agentRow('Explore').querySelector<HTMLButtonElement>('.cz-sub__agent-toggle')!.click());
+    open('Explore 同时运行上限');
+    expect(labels()[0]).toBe('跟随默认（12 个）');
+    pick('2 个');
+    expect(lastCfg(p).delegate.agentMaxRuns).toEqual({ Explore: 2 });
+
+    // 带 agentMaxRuns: { Explore: 2 } 重新渲染后选「跟随默认」→ 删掉 agentMaxRuns
+    act(() => root!.unmount());
+    host.remove();
+    const p2 = mount({
+      state: mkState({
+        config: { ...cfgWith(base), delegate: { default: base, agentMaxRuns: { Explore: 2 } } },
+        accounts: accts,
+        agents: sampleTypes,
+        disabledAgents: { native: [], delegate: [] },
+      }),
+    });
+    act(() => agentRow('Explore').querySelector<HTMLButtonElement>('.cz-sub__agent-toggle')!.click());
+    open('Explore 同时运行上限');
+    pick('跟随默认（12 个）');
+    expect('agentMaxRuns' in lastCfg(p2).delegate).toBe(false);
+  });
 });

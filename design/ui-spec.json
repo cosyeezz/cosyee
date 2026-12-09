@@ -607,6 +607,32 @@
         "selectable": "bool"
       }
     },
+    "sortable-list": {
+      "tier": "optional",
+      "desc": "可拖动排序的折叠卡片列表：每项一条（拖动把手 + 摘要 + 删除），展开编辑；顺序即优先级",
+      "class": "ui-sortable",
+      "states": [
+        "hover",
+        "focus",
+        "open",
+        "dragging"
+      ],
+      "slots": {
+        "rowHeight": "ctl",
+        "radius": "radius",
+        "fs": "fs"
+      },
+      "content": {
+        "wrap": false,
+        "maxLines": 1,
+        "truncate": true
+      },
+      "a11y": "list + disclosure；把手可聚焦，↑ ↓ 移动",
+      "props": {
+        "items": "list",
+        "label": "text"
+      }
+    },
     "divider": {
       "tier": "core",
       "desc": "分隔线",

@@ -65,3 +65,4 @@ export { Spacer, type SpacerProps } from './Spacer';
 export { Text, type TextProps, type TextVariant, type TextTone } from './Text';
 export { ErrorBoundary, type ErrorBoundaryProps } from './ErrorBoundary';
 export { Select, type SelectProps, type SelectOption, type SelectSize } from './Select';
+export { SortableList, type SortableListProps, type SortableListItem } from './SortableList';

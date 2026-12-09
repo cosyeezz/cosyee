@@ -353,6 +353,25 @@ function initialSubagents(): SubagentState {
   if (subMode === 'delegate' || subMode === 'claude') {
     return { config: { ...baseConfig, mode: 'delegate' }, effective: 'delegate', ...common };
   }
+  if (subMode === 'chain') {
+    return {
+      config: {
+        ...baseConfig,
+        mode: 'delegate',
+        delegate: {
+          ...baseConfig.delegate,
+          default: {
+            backend: 'claude', group: 'claude', model: null, effort: null,
+            fallbacks: [{ group: 'kiro', model: null, effort: null }, { group: 'codex', model: null, effort: 'high' }],
+          },
+          maxRuns: 8,
+          agentMaxRuns: { Explore: 3 },
+        },
+      },
+      effective: 'delegate',
+      ...common,
+    };
+  }
   if (subMode === 'agy') {
     return {
       config: {

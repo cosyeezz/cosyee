@@ -75,6 +75,7 @@
 
 | 组件 | 类 | 用途 | 变体 | 尺寸 | 状态 | 约束 |
 |---|---|---|---|---|---|---|
+| sortable-list | `.ui-sortable` | 可拖动排序的折叠卡片列表：每项一条（拖动把手 + 摘要 + 删除），展开编辑；顺序即优先级 |  |  | hover focus open dragging | 不换行，最多 1 行，超出省略 |
 | combobox | `.ui-combobox` | 可输入过滤的下拉选择 |  |  | hover focus open disabled | 最小宽 160 |
 | file-upload | `.ui-upload` | 拖放或点击选择文件 |  |  | hover focus dragover disabled |  |
 | date-picker | `.ui-date` | 日期 / 日期范围选择 |  |  | hover focus open disabled |  |

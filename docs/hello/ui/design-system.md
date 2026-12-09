@@ -29,3 +29,4 @@ paths:
 
 - 2026-12-02 用户决定：存量违规不集中全量迁移，只靠棘轮基线拦新增；改到哪个模块就顺手迁哪个并收紧基线，每次附前后对比图；不主动排期批量迁移。落地 75c5f68（548 条基线 + 测试棘轮），工具 18fa6d6。
 - 2026-12-08 用户决定：设计系统既是内置 ui-design skill 的核心，也是 Cosyee 的主题包；顶栏外观合并进设计系统，Cosyee 这套设计作为默认预设打进安装包供其他机器复用。
+- 可排序折叠卡片 `SortableList`（`web/src/ui/kit/SortableList.tsx`，规范组件 `sortable-list`，类 `ui-sortable`）：每项一条长块「拖动把手 · 摘要 · 删除」，点摘要展开编辑内容；把手用 Pointer 事件拖动（`touch-action: none`，移动超 4px 才开始拖，鼠标和触屏都直接拖），聚焦把手后按 ↑↓ 移动；顺序由调用方通过 `onReorder(ids)` 落盘，展开状态在组件内部，`defaultOpenIds` 让初始项和新出现的项自动展开。粗指针下把手和删除按钮至少 `--ctl-md`。用在子代理路线卡片（见 delegate/routes.md），陈列页有示例。

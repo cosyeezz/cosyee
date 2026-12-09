@@ -83,6 +83,9 @@
   --ui-list-rowHeight: var(--ctl-md);
   --ui-list-radius: var(--r-sm);
   --ui-list-fs: var(--fs-xs);
+  --ui-sortable-rowHeight: var(--ctl-md);
+  --ui-sortable-radius: var(--r-md);
+  --ui-sortable-fs: var(--fs-xs);
   --ui-tooltip-radius: var(--r-sm);
   --ui-tooltip-fs: var(--fs-xs);
   --ui-toast-radius: var(--r-sm);

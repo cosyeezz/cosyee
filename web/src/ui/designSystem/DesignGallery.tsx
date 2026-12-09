@@ -1,6 +1,6 @@
 // 设计系统陈列页：完全由 spec 数据驱动，陈列区渲染真实 kit 组件，
 // 外层容器注入 designVars(spec, design, mode)，与编辑器外壳隔离。
-import { type CSSProperties, type ReactNode } from 'react';
+import { useState, type CSSProperties, type ReactNode } from 'react';
 import type { DesignData, DesignSpec } from '@cosyee/shared';
 import { Icon, type IconName } from '../icons/Icon';
 import {
@@ -13,6 +13,7 @@ import {
   MeterBar,
   SegmentedControl,
   SettingRow,
+  SortableList,
   StatusDot,
   Switch,
   TextField,
@@ -428,6 +429,20 @@ export function DesignGallery({ spec: rawSpec, design, mode, pick, sel, scope }:
         </section>
       )}
 
+      {c['sortable-list'] && (
+        <section className="cz-ds-sec" id={`${scope}-comp-sortable`}>
+          <header className="cz-ds-sec__hd">
+            <h3>可排序卡片</h3>
+            <span>拖把手改顺序，点条目展开编辑</span>
+          </header>
+          <div className="cz-ds-grid cz-ds-grid--1">
+            <Cell id={k('comp.sortable-list')} cap="优先级列表" pick={pick} sel={sel} wide>
+              <SortableDemo />
+            </Cell>
+          </div>
+        </section>
+      )}
+
       {(c['dropdown-menu'] || c.popover) && (
         <section className="cz-ds-sec" id={`${scope}-comp-menu`}>
           <header className="cz-ds-sec__hd">
@@ -466,5 +481,25 @@ export function DesignGallery({ spec: rawSpec, design, mode, pick, sel, scope }:
         </section>
       )}
     </div>
+  );
+}
+
+/** 可排序卡片的陈列示例：三项，第一项展开 */
+function SortableDemo() {
+  const [order, setOrder] = useState(['a', 'b', 'c']);
+  const names: Record<string, string> = { a: 'CodeBuddy · deepseek-v4.1 · 高', b: 'Kiro · claude-sonnet-5-5', c: 'Codex · gpt-5.5 · 中' };
+  return (
+    <SortableList
+      label="示例路线"
+      items={order.map((id) => ({
+        id,
+        summary: <span>{names[id]}</span>,
+        content: <span>展开后放编辑控件</span>,
+        removable: order.length > 1,
+      }))}
+      defaultOpenIds={['a']}
+      onReorder={setOrder}
+      onRemove={(id) => setOrder((o) => o.filter((x) => x !== id))}
+    />
   );
 }

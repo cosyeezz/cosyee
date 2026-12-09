@@ -85,6 +85,9 @@
   --ui-list-rowHeight: var(--ctl-md);
   --ui-list-radius: var(--r-sm);
   --ui-list-fs: var(--fs-xs);
+  --ui-sortable-rowHeight: var(--ctl-md);
+  --ui-sortable-radius: var(--r-md);
+  --ui-sortable-fs: var(--fs-xs);
   --ui-tooltip-radius: var(--r-sm);
   --ui-tooltip-fs: var(--fs-xs);
   --ui-toast-radius: var(--r-sm);
@@ -732,12 +735,13 @@
   cursor: pointer;
   transition: background var(--dur) var(--ease), box-shadow var(--dur-fast) var(--ease);
 }
-:root[data-theme="light"] .ui-switch,
-.g-theme-light .ui-switch {
+/* 浅色只改关闭态的底：选择器比开启态的 :is([data-state="checked"]) 更具体，不排除开启态会把开启的蓝/绿底盖成灰色 */
+:root[data-theme="light"] .ui-switch:not([aria-checked="true"], [data-state="checked"], .is-checked),
+.g-theme-light .ui-switch:not([aria-checked="true"], [data-state="checked"], .is-checked) {
   background: color-mix(in srgb, var(--text) 14%, transparent);
   box-shadow: inset 0 1px 1px color-mix(in srgb, var(--text) 10%, transparent);
 }
-:root[data-theme="light"] .g-theme-dark .ui-switch {
+:root[data-theme="light"] .g-theme-dark .ui-switch:not([aria-checked="true"], [data-state="checked"], .is-checked) {
   background: color-mix(in srgb, var(--text) 16%, transparent);
   box-shadow: inset 0 1px 1px color-mix(in srgb, var(--bg) 45%, transparent), inset 0 0 0 0.5px color-mix(in srgb, var(--text) 10%, transparent);
 }
@@ -779,6 +783,9 @@
 .ui-switch--sm:is([aria-checked="true"], [data-state="checked"], .is-checked) .ui-switch__thumb {
   transform: translateX(12px);
 }
+/* tone="ok"：开启用成功绿填充（纳入成长等「开着就在生效」的开关） */
+.ui-switch.ui-switch--ok:is([aria-checked="true"], [data-state="checked"], .is-checked) { background: var(--ok); }
+.ui-switch.ui-switch--ok:is([aria-checked="true"], [data-state="checked"], .is-checked) .ui-switch__thumb { background: #fff; }
 .ui-switch:is(:disabled, [aria-disabled="true"], .is-disabled) { opacity: .45; cursor: not-allowed; pointer-events: none; }
 
 /* slider */
@@ -1163,6 +1170,88 @@
 }
 .ui-list:is([aria-disabled="true"], .is-disabled),
 .ui-list__item:is([aria-disabled="true"], .is-disabled) { opacity: .45; pointer-events: none; }
+
+/* sortable-list：可排序的折叠卡片（把手 + 摘要 + 删除；展开编辑） */
+.ui-sortable { display: flex; flex-direction: column; gap: var(--sp-2); min-width: 0; font-family: var(--font-sans); }
+.ui-sortable__list { display: flex; flex-direction: column; gap: var(--sp-1); margin: 0; padding: 0; list-style: none; }
+.ui-sortable__item {
+  position: relative;
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--ui-sortable-radius, var(--r-md));
+  background: var(--bg-elev);
+  transition: transform var(--dur) var(--ease), box-shadow var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
+}
+.ui-sortable.is-settling .ui-sortable__item,
+.ui-sortable__item.is-dragging { transition: box-shadow var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease); }
+.ui-sortable__item.is-dragging { z-index: 1; border-color: var(--border-strong); box-shadow: var(--shadow); }
+.ui-sortable__head {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  min-height: var(--ui-sortable-rowHeight, var(--ctl-md));
+  padding: 0 var(--sp-1);
+}
+.ui-sortable__handle {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: var(--ctl-sm);
+  height: var(--ctl-sm);
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-3);
+  cursor: grab;
+  touch-action: none;
+  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+.ui-sortable__handle:hover { background: var(--bg-hover); color: var(--text-2); }
+.ui-sortable__handle:focus-visible { outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent); outline-offset: -2px; }
+.ui-sortable__handle:disabled { cursor: default; opacity: .45; }
+.ui-sortable__handle:disabled:hover { background: transparent; color: var(--text-3); }
+.ui-sortable.is-sorting, .ui-sortable.is-sorting * { cursor: grabbing; user-select: none; }
+.ui-sortable__summary {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  min-height: var(--ui-sortable-rowHeight, var(--ctl-md));
+  padding: 0 var(--sp-1);
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: var(--ui-sortable-fs, var(--fs-xs));
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+}
+button.ui-sortable__summary { cursor: pointer; }
+button.ui-sortable__summary:focus-visible { outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent); outline-offset: -2px; }
+.ui-sortable__summary > * { min-width: 0; }
+.ui-sortable__summary svg { flex: none; }
+.ui-sortable__item:has(> .ui-sortable__head > button.ui-sortable__summary:hover):not(.is-dragging) { border-color: var(--border-strong); }
+.ui-sortable__remove { flex: none; color: var(--text-3); }
+.ui-sortable__remove:hover { color: var(--danger); }
+.ui-sortable__panel {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows var(--dur) var(--ease);
+}
+.ui-sortable__item.is-open > .ui-sortable__panel { grid-template-rows: 1fr; }
+.ui-sortable__panel-in { min-height: 0; overflow: hidden; }
+.ui-sortable__body { padding: var(--sp-1) var(--sp-3) var(--sp-3); }
+@media (prefers-reduced-motion: reduce) {
+  .ui-sortable__item, .ui-sortable__panel { transition: none; }
+}
+@media (pointer: coarse) {
+  .ui-sortable__handle, .ui-sortable__remove { min-width: var(--ctl-md); min-height: var(--ctl-md); }
+}
 
 /* divider */
 .ui-divider { display: block; width: 100%; height: 1px; margin: 0; border: 0; background: var(--border); }
