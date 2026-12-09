@@ -1,9 +1,9 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DEFAULT_VIDEO_SETTINGS } from '@cosyee/shared';
+import { DEFAULT_DELEGATE_MAX_RUNS, DEFAULT_SUBAGENTS, DEFAULT_VIDEO_SETTINGS, DELEGATE_MAX_RUNS_LIMIT, delegateMaxRunsFor } from '@cosyee/shared';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { StateStore, sanitizeCollabSettings, sanitizePeerOrigin, sanitizeVideoSettings } from './workspaces.js';
+import { StateStore, parseSubagents, sanitizeCollabSettings, sanitizePeerOrigin, sanitizeSubagents, sanitizeVideoSettings } from './workspaces.js';
 import { DotState } from './state.js';
 import { defaultCollabWorkspace } from './paths.js';
 import { Pins } from './pins.js';
@@ -334,5 +334,71 @@ describe('video 设置校验与持久化', () => {
     await trash.purge(sidOk, async () => null);
     expect(reloaded.getSessionCreatedBy(sidOk)).toBeUndefined();
     pins.dispose();
+  });
+});
+
+describe('子代理委派并发上限清洗与计算', () => {
+  it('sanitizeSubagents / parseSubagents 保留合法 1..64 整数并丢弃非法值', () => {
+    const base = structuredClone(DEFAULT_SUBAGENTS);
+    const valid = {
+      ...base,
+      delegate: {
+        ...base.delegate,
+        maxRuns: 8,
+        agentMaxRuns: { Explore: 1, Plan: DELEGATE_MAX_RUNS_LIMIT },
+      },
+    };
+    expect(sanitizeSubagents(valid).delegate.maxRuns).toBe(8);
+    expect(sanitizeSubagents(valid).delegate.agentMaxRuns).toEqual({ Explore: 1, Plan: DELEGATE_MAX_RUNS_LIMIT });
+    expect(parseSubagents(valid)).toEqual(valid);
+
+    // 非法 maxRuns（0 / 负 / 超上界 / 小数 / 非数字）删除字段
+    for (const bad of [0, -2, DELEGATE_MAX_RUNS_LIMIT + 1, 2.5, Number.NaN, '4', null]) {
+      const s = sanitizeSubagents({ ...base, delegate: { default: null, maxRuns: bad } });
+      expect('maxRuns' in s.delegate).toBe(false);
+    }
+
+    // agentMaxRuns 里非法项与非法名删掉，剩合法项
+    const mixed = sanitizeSubagents({
+      ...base,
+      delegate: {
+        default: null,
+        agentMaxRuns: {
+          Explore: 4,
+          zero: 0,
+          over: DELEGATE_MAX_RUNS_LIMIT + 1,
+          frac: 1.5,
+          str: '3',
+          'bad name!': 2,
+        },
+      },
+    });
+    expect(mixed.delegate.agentMaxRuns).toEqual({ Explore: 4 });
+
+    // 全部非法或空对象时删掉 agentMaxRuns 字段
+    const empty1 = sanitizeSubagents({ ...base, delegate: { default: null, agentMaxRuns: {} } });
+    expect('agentMaxRuns' in empty1.delegate).toBe(false);
+    const empty2 = sanitizeSubagents({ ...base, delegate: { default: null, agentMaxRuns: { Explore: 0, Plan: 99 } } });
+    expect('agentMaxRuns' in empty2.delegate).toBe(false);
+
+    // parseSubagents 拒绝非 plain object 的 agentMaxRuns
+    expect(parseSubagents({ ...base, delegate: { default: null, agentMaxRuns: [] } })).toBeNull();
+    expect(parseSubagents({ ...base, delegate: { default: null, agentMaxRuns: null } })).toBeNull();
+  });
+
+  it('delegateMaxRunsFor 优先级：类型单独值 > 默认值 > DEFAULT_DELEGATE_MAX_RUNS', () => {
+    expect(delegateMaxRunsFor(null, 'Explore')).toBe(DEFAULT_DELEGATE_MAX_RUNS);
+    expect(delegateMaxRunsFor(undefined, 'Explore')).toBe(DEFAULT_DELEGATE_MAX_RUNS);
+    const cfg = {
+      ...structuredClone(DEFAULT_SUBAGENTS),
+      delegate: {
+        default: null,
+        maxRuns: 6,
+        agentMaxRuns: { Explore: 2 },
+      },
+    };
+    expect(delegateMaxRunsFor(cfg, 'Explore')).toBe(2);
+    expect(delegateMaxRunsFor(cfg, 'Plan')).toBe(6);
+    expect(delegateMaxRunsFor({ ...cfg, delegate: { default: null } }, 'Plan')).toBe(DEFAULT_DELEGATE_MAX_RUNS);
   });
 });

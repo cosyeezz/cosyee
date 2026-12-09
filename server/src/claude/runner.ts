@@ -8,6 +8,7 @@ import {
   classifyBackgroundTask,
   DEFAULT_SUBAGENTS,
   DELEGATE_BACKEND_IDS,
+  delegateMaxRunsFor,
   type AppliedSettings,
   type BackgroundTaskKind,
   type CosyeeUserEvent,
@@ -1165,6 +1166,7 @@ export class Runner {
               : null;
           },
           chainInfo: (agentName, group) => nextChainGroup(cfg, agentName, group, this.routeDeps),
+          maxRuns: (agentName) => delegateMaxRunsFor(this.subagents?.() ?? DEFAULT_SUBAGENTS, agentName),
           account: { id: this.accountId ?? DEFAULT_ID, dir: this.accountDir ?? null },
           agents: scope(),
           readOnly: (this.applied.permissionMode ?? 'auto') === 'plan',

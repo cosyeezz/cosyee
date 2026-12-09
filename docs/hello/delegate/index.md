@@ -1,4 +1,4 @@
 - 设计原则：子代理黑盒、上下文与 skill 注入、hello 自动注入与不符上报、不拦权限 → principles.md
 - 后端接入与用量：接入范围、各后端 usage 口径、续接显式 set_model、dsh live 估算与轮末零用量告警 → backends.md
 - 宿主自动压缩与中断：19 万阈值、交接轮与续接编排、各后端（agy/codebuddy/kirocli/dsh/claude/codex/pi）压缩实现与踩坑 → compact.md
-- 路线解析、路线固定、类型内选号、链式回退（备选账号类型）、账号中途失效通知与续接前检查 → routes.md
+- 路线解析、路线固定、并发上限、类型内选号、链式回退（备选账号类型）、账号中途失效通知与续接前检查 → routes.md

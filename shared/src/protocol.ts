@@ -454,6 +454,11 @@ export interface SubagentRouteStep {
   effort: DelegateEffort | null;
 }
 
+/** 同一工作区内单个代理类型默认最多同时运行的委派数 */
+export const DEFAULT_DELEGATE_MAX_RUNS = 12;
+/** 委派同时运行上限的可配置上界 */
+export const DELEGATE_MAX_RUNS_LIMIT = 64;
+
 /**
  * 子代理配置（全局，上下文栏「子代理」里设置）。
  * GET /api/subagents 取 SubagentState；POST /api/subagents 整体提交 SubagentConfig，返回 { ok, state: SubagentState }。
@@ -467,8 +472,31 @@ export interface SubagentConfig {
    * model 只能是别名：Agent 工具的 model 参数是枚举。
    */
   native: { model: ModelAlias; effort: Effort; agents?: SubagentTypeOverrides<ModelAlias> };
-  /** 委派：default = 默认路线（null = 还没选）；agents = 代理类型名 → 自己的路线，不含某类型 = 跟随默认 */
-  delegate: { default: SubagentRoute | null; agents?: Record<string, SubagentRoute> };
+  /**
+   * 委派：
+   * - default = 默认路线（null = 还没选）
+   * - agents = 代理类型名 → 自己的路线，不含某类型 = 跟随默认
+   * - maxRuns = 默认同时运行上限（同一工作区内按代理类型分别计数，整数 1..64，缺省 = DEFAULT_DELEGATE_MAX_RUNS）
+   * - agentMaxRuns = 代理类型名 → 单独同时运行上限（整数 1..64），不含某类型 = 跟随默认
+   */
+  delegate: {
+    default: SubagentRoute | null;
+    agents?: Record<string, SubagentRoute>;
+    maxRuns?: number;
+    agentMaxRuns?: Record<string, number>;
+  };
+}
+
+const isValidDelegateMaxRuns = (n: unknown): n is number =>
+  typeof n === 'number' && Number.isInteger(n) && n >= 1 && n <= DELEGATE_MAX_RUNS_LIMIT;
+
+/** 查询某代理类型在同一工作区内的同时运行上限（类型单独值 > 默认值 > DEFAULT_DELEGATE_MAX_RUNS） */
+export function delegateMaxRunsFor(cfg: SubagentConfig | null | undefined, agentName: string): number {
+  const d = cfg?.delegate;
+  const own = d?.agentMaxRuns?.[agentName];
+  if (isValidDelegateMaxRuns(own)) return own;
+  if (isValidDelegateMaxRuns(d?.maxRuns)) return d.maxRuns;
+  return DEFAULT_DELEGATE_MAX_RUNS;
 }
 
 /**

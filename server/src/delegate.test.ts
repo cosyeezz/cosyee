@@ -807,6 +807,47 @@ describe('DelegateJobs', () => {
     expect(s.jobs.list().find((j) => j.conversationId === j3!.conversationId)!.state).toBe('stopped');
   });
 
+  it('同一工作区内不同代理类型互不占名额，同类型超上限排队且类型单独上限生效', async () => {
+    const limits: Record<string, number> = { Explore: 2, Plan: 1 };
+    const s = setup({ limiter: new WorkspaceLimiter(12) });
+    const ctx = makeCtx({ maxRuns: (name) => limits[name] ?? 12 });
+
+    // Explore 上限 2：同时跑 2 个不排队，第 3 个排队
+    await s.tool('delegate', { agent: 'Explore', description: 'e1', prompt: 'p1' }, 'tu_e1', sig(), ctx);
+    await s.tool('delegate', { agent: 'Explore', description: 'e2', prompt: 'p2' }, 'tu_e2', sig(), ctx);
+    await until(() => s.calls.length === 2);
+
+    await s.tool('delegate', { agent: 'Explore', description: 'e3', prompt: 'p3' }, 'tu_e3', sig(), ctx);
+    await tick();
+    expect(s.calls.length).toBe(2);
+    const e3 = s.jobs.list().find((j) => j.toolUseId === 'tu_e3')!;
+    expect(e3.tail).toBe('排队中：本工作区 Explore 已有 2 个在运行，空出名额后自动开始');
+
+    // 不同代理类型 Plan 互不占名额：可以立即启动 1 个，第 2 个按 Plan 上限 1 排队
+    await s.tool('delegate', { agent: 'Plan', description: 'p1', prompt: 'pp1' }, 'tu_p1', sig(), ctx);
+    await until(() => s.calls.length === 3);
+    await s.tool('delegate', { agent: 'Plan', description: 'p2', prompt: 'pp2' }, 'tu_p2', sig(), ctx);
+    await tick();
+    expect(s.calls.length).toBe(3);
+    const p2 = s.jobs.list().find((j) => j.toolUseId === 'tu_p2')!;
+    expect(p2.tail).toBe('排队中：本工作区 Plan 已有 1 个在运行，空出名额后自动开始');
+
+    // 完成 1 个 Explore -> 排队的 e3 自动开始且排队提示清除
+    s.calls[0]!.finish('e1 done');
+    await until(() => s.calls.length === 4);
+    expect(s.jobs.list().find((j) => j.toolUseId === 'tu_e3')!.tail).toBe('');
+
+    // 完成 Plan 1 -> 排队的 p2 自动开始
+    s.calls[2]!.finish('p1 done');
+    await until(() => s.calls.length === 5);
+    expect(s.jobs.list().find((j) => j.toolUseId === 'tu_p2')!.tail).toBe('');
+
+    s.calls[1]!.finish('e2 done');
+    s.calls[3]!.finish('e3 done');
+    s.calls[4]!.finish('p2 done');
+    await until(() => s.finished.filter((n) => n.status === 'done').length === 5);
+  });
+
   it('排队期间改配置，已派出的委派仍用接到时的路线，且路线事件在拿到名额前就发出', async () => {
     const f = fakeRun();
     const ranBy: string[] = [];

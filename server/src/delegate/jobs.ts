@@ -57,7 +57,7 @@ import {
 import { agentParamsEvent, delegateRouteEvent, delegateWarnEvent, type RunFn } from './mcp.js';
 import { type MigrateOptions, type MigrateResult, migrateSession } from './migrate/index.js';
 import { AcpProgress, delegateToolId } from './progress.js';
-import { delegateLimiter, remoteLimiterKey, type ReleaseSlot, type WorkspaceLimiter } from './limiter.js';
+import { delegateLimiter, localLimiterKey, remoteLimiterKey, type ReleaseSlot, type WorkspaceLimiter } from './limiter.js';
 import { delegateQuota, type QuotaMemory, routePool } from './quota.js';
 import { type DelegateIdRecord, type DelegateIndexEntry, extractTranscriptSummary, type PersistedJob, type PersistedJobs } from './record.js';
 import { isErrorReply } from './replyCheck.js';
@@ -129,6 +129,8 @@ export interface DelegateCtx {
   ) => DelegateRouteChoice | null;
   /** 路线链里 afterGroup 之后下一个可用账号类型；不传 = 没有备选链（中途失败行为不变） */
   chainInfo?: (agentName: string, afterGroup: DelegateAccountGroup) => DelegateChainInfo | null;
+  /** 本地工作区内该代理类型的同时运行上限（SubagentConfig.delegate.maxRuns / agentMaxRuns）；不传 = 沿用 limiter 默认上限 */
+  maxRuns?: (agentName: string) => number;
   /** 主会话当前的 Claude 账号（Claude 委派新会话沿用） */
   account?: { id: string; dir: string | null };
   agents: AgentScope;
@@ -411,7 +413,7 @@ function planModeErr(ctx: DelegateCtx): string {
   return `Plan mode is read-only: ${which}. Exit plan mode to delegate implementation work.`;
 }
 const RESTART_ERROR = 'Interrupted because the service restarted';
-const QUEUED_NOTE = (n: number) => `排队中：同一工作区已有 ${n} 个委派在运行，空出名额后自动开始`;
+const QUEUED_NOTE = (agentName: string, n: number) => `排队中：本工作区 ${agentName} 已有 ${n} 个在运行，空出名额后自动开始`;
 const RESTART_NOTIFY_TEXT =
   'The delegate was interrupted because the service restarted. Check what it already changed, then continue it with delegate_send if needed.';
 const RESTART_RESUME_PROMPT = '服务重启打断了执行，请检查当前进度并从中断处继续完成原任务。';
@@ -925,6 +927,8 @@ interface Job {
   wasForeground: boolean;
   /** 正在等待工作区名额（或排空期间挂起等待名额），尚未进入执行循环 */
   queuedForSlot: boolean;
+  /** 当前写入 tail 的排队提示原文（用于离开排队或中止时精确清除） */
+  queuedNote: string | null;
   /** 排空期间：等当前进行中的工具结束后再触发协议级取消 */
   drainPendingCancel: boolean;
   /** 排空取消微任务是否已排队 */
@@ -1623,6 +1627,7 @@ export class DelegateJobs {
         fromRestart: canTryResume,
         wasForeground,
         queuedForSlot: false,
+        queuedNote: null,
         drainPendingCancel: false,
         drainCancelScheduled: false,
         drainAborted: new WeakSet(),
@@ -2225,6 +2230,7 @@ export class DelegateJobs {
       fromRestart: false,
       wasForeground: false,
       queuedForSlot: false,
+      queuedNote: null,
       drainPendingCancel: false,
       drainCancelScheduled: false,
       drainAborted: new WeakSet(),
@@ -2381,7 +2387,7 @@ export class DelegateJobs {
     const remoteMachine =
       job.agent.remote?.machine ??
       (rec0?.backend === 'remote' && rec0.accountId ? rec0.accountId : undefined);
-    const key = remoteMachine ? remoteLimiterKey(remoteMachine) : pathKey(job.ctx?.cwd ?? '');
+    const key = remoteMachine ? remoteLimiterKey(remoteMachine) : localLimiterKey(pathKey(job.ctx?.cwd ?? ''), job.agent.name);
     let release: ReleaseSlot | null = null;
     for (;;) {
       if (this.draining) {
@@ -2397,12 +2403,17 @@ export class DelegateJobs {
         }
         continue;
       }
-      release = this.limiter.tryAcquire(key);
+      const slotLimit = remoteMachine
+        ? this.limiter.limit
+        : (job.ctx?.maxRuns?.(job.agent.name) ?? this.limiter.limit);
+      release = this.limiter.tryAcquire(key, slotLimit);
       if (!release) {
         job.queuedForSlot = true;
         const ac = new AbortController();
         job.slotAbort = ac;
-        job.tail = QUEUED_NOTE(this.limiter.limit);
+        const note = QUEUED_NOTE(job.agent.name, slotLimit);
+        job.queuedNote = note;
+        job.tail = note;
         this.changed();
         // 排队也有上限：名额一直被占着时按超时结束，不无限等
         const queueTimer = setTimeout(() => {
@@ -2410,7 +2421,7 @@ export class DelegateJobs {
         }, this.maxJobMs);
         queueTimer.unref?.();
         try {
-          release = await this.limiter.acquire(key, ac.signal);
+          release = await this.limiter.acquire(key, ac.signal, slotLimit);
         } finally {
           clearTimeout(queueTimer);
         }
@@ -2436,10 +2447,11 @@ export class DelegateJobs {
     const held = release;
     this.heldSlots.set(job, held);
     try {
-      if (job.tail === QUEUED_NOTE(this.limiter.limit)) {
+      if (job.queuedNote && job.tail === job.queuedNote) {
         job.tail = '';
         this.changed();
       }
+      job.queuedNote = null;
       if (!remoteMachine) {
         job.maxTimer = setTimeout(() => this.stopJob(job, 'timeout'), this.maxJobMs);
         job.maxTimer.unref?.();
@@ -2584,7 +2596,7 @@ export class DelegateJobs {
   /** 出错 / 中断收尾时收集已有输出（已完成回答摘要 + 最近 tail），避免结果正文为空 */
   private collectPartialOutput(job: Job, extraResponse = ''): string {
     const full = this.fullPartial(job).trim();
-    const tail = job.tail && job.tail !== QUEUED_NOTE(this.limiter.limit) ? job.tail.trim() : '';
+    const tail = job.tail && job.tail !== job.queuedNote ? job.tail.trim() : '';
     const lastResp = job.lastResponse.trim();
     const extra = extraResponse.trim();
     const sections: string[] = [];
@@ -4090,7 +4102,8 @@ export class DelegateJobs {
       const t = setTimeout(held, this.prevRunWaitMs);
       t.unref?.();
     }
-    if (job.tail === QUEUED_NOTE(this.limiter.limit)) job.tail = '';
+    if (job.queuedNote && job.tail === job.queuedNote) job.tail = '';
+    job.queuedNote = null;
     const conv = job.conversationId || null;
     gen.resolve({ state: nextState, by, response: full, ...(timeout ? { error: '超时' } : {}), conv, stats, files });
     if (isSilent) return true;

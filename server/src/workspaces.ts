@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { isLockedTool, DEFAULT_SPEECH_END_SILENCE_MS, DEFAULT_SPEECH_MONTHLY_CAP_YUAN, DEFAULT_SPEECH_SETTINGS, DEFAULT_SPEECH_VOICE, DEFAULT_SPEECH_VOICE3, DEFAULT_SUBAGENTS, DEFAULT_TRANSLATE_CONFIG, DEFAULT_VIDEO_SETTINGS, copyTranslateConfig, isTranslateLang, ACCOUNT_FAMILIES, isAccountFamily, DELEGATE_ACCOUNT_GROUPS, DELEGATE_BACKEND_IDS, DELEGATE_EFFORTS, MODEL_ALIASES, SKILL_MODES, SKILL_STAGES, SUBAGENT_MODES, backendForGroup, isDelegateAccountGroup, isDelegateBackendId, sanitizeDelegateTuning, type AccountFamily, type CollabSettings, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateProbeRecord, type DelegateProbeStale, type DelegateTuning, type Effort, type HandoffChoice, type HandoffPref, type ModelAlias, type PeerOrigin, type PlanStatus, type ReplyMap, type SessionConfig, type SkillMode, type SkillStageKey, type SpeechBillingPolicy, type SpeechPronunciationRule, type SpeechProvider, type SpeechSettings, type StopInfo, type StopKind, type StopState, type SubagentConfig, type SubagentMode, type SubagentRoute, type SubagentRouteStep, type SubagentTypeOverrides, type ToolProfile, type TranslateConfig, type VideoSettings, type Workspace } from '@cosyee/shared';
-import { sanitizeIdleCompact, type IdleCompactSettings, type SessionOrigin } from '@cosyee/shared';
+import { sanitizeIdleCompact, DELEGATE_MAX_RUNS_LIMIT, type IdleCompactSettings, type SessionOrigin } from '@cosyee/shared';
 import { readApiConfig } from './accounts/api-config.js';
 import { cosyeeHome, defaultCollabWorkspace, isSafeId, normalizeDir, pathKey } from './paths.js';
 import { sanitizeReplies } from './replies.js';
@@ -419,6 +419,7 @@ export function parseSubagents(v: unknown): SubagentConfig | null {
   if (!isPlainObj(o.native) || !isPlainObj(o.delegate)) return null;
   if (o.native.agents !== undefined && !isPlainObj(o.native.agents)) return null;
   if (o.delegate.agents !== undefined && !isPlainObj(o.delegate.agents)) return null;
+  if (o.delegate.agentMaxRuns !== undefined && !isPlainObj(o.delegate.agentMaxRuns)) return null;
   const def = o.delegate.default;
   if (def !== null && def !== undefined && !sanitizeRoute(def)) return null;
   const c = sanitizeSubagents(v);
@@ -576,6 +577,10 @@ export function sanitizeTranslateConfig(v: unknown): TranslateConfig | null {
   };
 }
 
+function sanitizeDelegateMaxRuns(v: unknown): number | undefined {
+  return typeof v === 'number' && Number.isInteger(v) && v >= 1 && v <= DELEGATE_MAX_RUNS_LIMIT ? v : undefined;
+}
+
 /** 子代理配置：非法的字段落回默认值；agents 内的非法项或全 null 项直接丢弃 */
 export function sanitizeSubagents(v: unknown, opts?: RouteSanitizeOptions): SubagentConfig {
   const obj = (x: unknown): Record<string, unknown> => (isPlainObj(x) ? x : {});
@@ -597,6 +602,17 @@ export function sanitizeSubagents(v: unknown, opts?: RouteSanitizeOptions): Suba
     routes[name] = route;
     count++;
   }
+  const maxRuns = sanitizeDelegateMaxRuns(delegate.maxRuns);
+  const agentMaxRuns: Record<string, number> = {};
+  let maxRunsCount = 0;
+  for (const [name, rawLimit] of Object.entries(obj(delegate.agentMaxRuns))) {
+    if (maxRunsCount >= MAX_SUBAGENT_OVERRIDES) break;
+    if (!AGENT_NAME_RE.test(name)) continue;
+    const lim = sanitizeDelegateMaxRuns(rawLimit);
+    if (lim === undefined) continue;
+    agentMaxRuns[name] = lim;
+    maxRunsCount++;
+  }
   return {
     mode: SUBAGENT_MODES.includes(root.mode as SubagentMode) ? (root.mode as SubagentMode) : d.mode,
     native: {
@@ -607,6 +623,8 @@ export function sanitizeSubagents(v: unknown, opts?: RouteSanitizeOptions): Suba
     delegate: {
       default: defRoute,
       ...(count ? { agents: routes } : {}),
+      ...(maxRuns !== undefined ? { maxRuns } : {}),
+      ...(maxRunsCount ? { agentMaxRuns } : {}),
     },
   };
 }

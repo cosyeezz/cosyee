@@ -10,6 +10,7 @@ import {
   AUTO_CONTINUE_TEXT,
   DELEGATE_ACCOUNT_GROUPS,
   DELEGATE_BACKEND_IDS,
+  delegateMaxRunsFor,
   SUBAGENT_MODES,
   type DelegateAccountGroup,
   type DelegateBackendId,
@@ -2827,6 +2828,7 @@ export class Manager {
           : null;
       },
       chainInfo: (agentName, group) => nextChainGroup(cfg, agentName, group, deps),
+      maxRuns: (agentName) => delegateMaxRunsFor(this.profileOf(sessionId).subagents, agentName),
       account,
       agents: { configDir, cwd, disabled: this.profileOf(sessionId).disabledAgents.delegate },
       readOnly: (savedCfg?.permissionMode ?? 'auto') === 'plan',
