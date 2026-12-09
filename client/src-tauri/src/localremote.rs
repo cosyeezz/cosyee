@@ -130,7 +130,25 @@ pub(crate) fn validate_request(
     }
 }
 
-/// 校验调用窗口当前 URL 的 origin 是否在已保存的服务器列表中（列表中的 127.0.0.1 同样合法）。
+/// 主机是不是 Tailscale 网内地址：100.64.0.0/10、fd7a:115c:a1e0::/48 或 *.ts.net
+fn is_tailnet_host(url: &Url) -> bool {
+    let Some(host) = url.host_str() else { return false };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => {
+            let o = ip.octets();
+            o[0] == 100 && (o[1] & 0xc0) == 64
+        }
+        Ok(std::net::IpAddr::V6(ip)) => {
+            let s = ip.segments();
+            s[0] == 0xfd7a && s[1] == 0x115c && s[2] == 0xa1e0
+        }
+        Err(_) => host.trim_end_matches('.').to_ascii_lowercase().ends_with(".ts.net"),
+    }
+}
+
+/// 校验调用窗口当前 URL 的 origin：在已保存的服务器列表中（列表中的 127.0.0.1 同样合法），
+/// 或是 tailnet 内的机器（标题栏下拉直接切过去的 Cosyee 不一定加进了列表）。
 pub(crate) fn validate_origin(page_url: &Url, servers_json: &str) -> Result<(), String> {
     if !matches!(page_url.scheme(), "http" | "https") {
         return Err("仅允许从已配置的 Cosyee 服务器页面调用".into());
@@ -138,6 +156,9 @@ pub(crate) fn validate_origin(page_url: &Url, servers_json: &str) -> Result<(), 
     let page_origin = page_url.origin();
     if !page_origin.is_tuple() {
         return Err("当前页面来源无效".into());
+    }
+    if is_tailnet_host(page_url) {
+        return Ok(());
     }
     let Ok(Value::Array(items)) = serde_json::from_str::<Value>(servers_json) else {
         return Err(format!("请先将 {} 添加到桌面客户端的服务器列表，再刷新投屏列表", page_origin.ascii_serialization()));
@@ -486,14 +507,31 @@ mod tests {
         // 列表里的本机 127.0.0.1 也合法
         assert!(validate_origin(&Url::parse("http://127.0.0.1:7878/").unwrap(), servers).is_ok());
         // 不匹配主机 / 端口 / 协议
-        assert!(validate_origin(&Url::parse("http://100.64.0.3:7878/").unwrap(), servers).is_err());
-        assert!(validate_origin(&Url::parse("http://100.64.0.2:7879/").unwrap(), servers).is_err());
-        assert!(validate_origin(&Url::parse("https://100.64.0.2:7878/").unwrap(), servers).is_err());
+        assert!(validate_origin(&Url::parse("http://192.168.1.3:7878/").unwrap(), servers).is_err());
+        assert!(validate_origin(&Url::parse("http://127.0.0.1:7879/").unwrap(), servers).is_err());
+        assert!(validate_origin(&Url::parse("https://127.0.0.1:7878/").unwrap(), servers).is_err());
+        assert!(validate_origin(&Url::parse("https://evil.example.com/").unwrap(), servers).is_err());
         // 非 http/https 页面拒绝
         assert!(validate_origin(&Url::parse("tauri://localhost/index.html").unwrap(), servers).is_err());
         // 空列表或非法 JSON 拒绝
-        assert!(validate_origin(&Url::parse("http://100.64.0.2:7878/").unwrap(), "[]").is_err());
-        assert!(validate_origin(&Url::parse("http://100.64.0.2:7878/").unwrap(), "not-json").is_err());
+        assert!(validate_origin(&Url::parse("http://192.168.1.2:7878/").unwrap(), "[]").is_err());
+        assert!(validate_origin(&Url::parse("http://192.168.1.2:7878/").unwrap(), "not-json").is_err());
+    }
+
+    #[test]
+    fn validate_origin_allows_tailnet_hosts_without_saved_entry() {
+        for ok in [
+            "http://100.64.0.3:7878/",
+            "http://100.127.255.1:7878/",
+            "http://[fd7a:115c:a1e0::1]:7878/",
+            "https://home-server.tail9200c4.ts.net/",
+            "https://HOME-SERVER.tail9200c4.ts.net./",
+        ] {
+            assert!(validate_origin(&Url::parse(ok).unwrap(), "[]").is_ok(), "{ok}");
+        }
+        for bad in ["http://100.128.0.1:7878/", "http://100.63.0.1:7878/", "https://ts.net.evil.com/", "https://evilts.net/"] {
+            assert!(validate_origin(&Url::parse(bad).unwrap(), "[]").is_err(), "{bad}");
+        }
     }
 
     #[test]

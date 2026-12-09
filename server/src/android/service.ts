@@ -596,7 +596,7 @@ export class AndroidService {
       fs.writeFileSync(file, setIniKeys(original, keys));
     };
     try {
-      if ((await this.running()).has(src) || fs.readdirSync(rec.dir).some(n => /\.(lock|lck)$/i.test(n)))
+      if ((await this.running()).has(src) || avdLockHeld(rec.dir))
         throw new Error('请先关机再改名');
       const home = this.avdHome();
       const dir = path.join(home, `${dst}.avd`);
@@ -1003,5 +1003,39 @@ export class AndroidService {
         this.stopMirror(id);
       } catch { /* 已结束 */ }
     }
+  }
+}
+
+/**
+ * 模拟器进程还占着这台 AVD 吗。模拟器退出后 multiinstance.lock 等文件会留下来，不能只看有没有：
+ * 文件锁在 Windows 上被占用时打不开（EBUSY）；hardware-qemu.ini.lock 之类目录锁里的 pid 进程还活着才算占用。
+ */
+export function avdLockHeld(dir: string): boolean {
+  for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (!/\.(lock|lck)$/i.test(ent.name)) continue;
+    const p = path.join(dir, ent.name);
+    if (ent.isDirectory()) {
+      let pid = NaN;
+      try { pid = Number(fs.readFileSync(path.join(p, 'pid'), 'utf8').trim()); } catch { /* 没有 pid 文件 */ }
+      if (Number.isInteger(pid) && pid > 0 && pidAlive(pid)) return true;
+      continue;
+    }
+    if (process.platform !== 'win32') continue;
+    try {
+      fs.closeSync(fs.openSync(p, 'r+'));
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      if (code === 'EBUSY' || code === 'EPERM' || code === 'EACCES') return true;
+    }
+  }
+  return false;
+}
+
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === 'EPERM';
   }
 }

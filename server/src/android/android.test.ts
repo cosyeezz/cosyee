@@ -210,8 +210,15 @@ describe('AVD 文件', () => {
     expect(parseIni(fs.readFileSync(path.join(home, 'B.ini'), 'utf8')).get('path.rel')).toBe('avd/B.avd');
     expect(JSON.parse(fs.readFileSync(path.join(home, 'android.json'), 'utf8')).avds).toHaveProperty('B.phone');
     expect(fs.readFileSync(archive('B'), 'utf8')).toBe('original');
-    fs.writeFileSync(path.join(home, 'B.avd', 'hardware-qemu.ini.lock'), '');
-    await expect(svc.rename('B', 'C')).rejects.toThrow(/关机/);
+    // 模拟器退出后留下的锁文件不挡改名
+    fs.writeFileSync(path.join(home, 'B.avd', 'multiinstance.lock'), '');
+    fs.mkdirSync(path.join(home, 'B.avd', 'hardware-qemu.ini.lock'));
+    fs.writeFileSync(path.join(home, 'B.avd', 'hardware-qemu.ini.lock', 'pid'), '2147483646');
+    await svc.rename('B', 'C');
+    expect(getAvd(home, 'C')).toBeTruthy();
+    // 目录锁里的 pid 还活着就当作没关机
+    fs.writeFileSync(path.join(home, 'C.avd', 'hardware-qemu.ini.lock', 'pid'), String(process.pid));
+    await expect(svc.rename('C', 'D')).rejects.toThrow(/关机/);
     svc.dispose();
   });
 
