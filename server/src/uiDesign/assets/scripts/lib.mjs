@@ -195,20 +195,116 @@ export function createCdpClient(wsUrl, timeoutMs = 15000) {
   });
 }
 
-function killByUserDataDir(userDataDir) {
-  const dirName = path.basename(userDataDir);
-  if (!dirName || !dirName.startsWith('ui-shot-')) return;
+const PROFILE_PREFIX = 'ui-shot-';
+const OWNER_FILE = 'ui-shot-owner.json';
+// 没有属主记录的旧目录（旧版脚本留下的）超过这个时长视为残留
+const LEGACY_ORPHAN_MS = 60 * 60 * 1000;
+// 属主进程号可能被复用，超过这个时长一律视为残留（单次截图不会跑这么久）
+const MAX_PROFILE_AGE_MS = 6 * 60 * 60 * 1000;
+// Chromium 时间戳：1601-01-01 起的微秒数
+const CHROMIUM_EPOCH_OFFSET_US = 11644473600000000n;
+
+function killByUserDataDirs(userDataDirs) {
+  const names = userDataDirs
+    .map((dir) => path.basename(dir))
+    .filter((name) => name && name.startsWith(PROFILE_PREFIX));
+  if (names.length === 0) return;
 
   if (process.platform === 'win32') {
-    const escaped = dirName.replace(/'/g, "''");
-    const ps = `Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -and $_.CommandLine.Contains('--user-data-dir') -and $_.CommandLine.Contains('${escaped}') } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`;
+    const list = names.map((name) => `'${name.replace(/'/g, "''")}'`).join(',');
+    const ps = `$names = @(${list}); Get-CimInstance Win32_Process | Where-Object { $cl = $_.CommandLine; $_.ProcessId -ne $PID -and $cl -and $cl.Contains('--user-data-dir') -and ($names | Where-Object { $cl.Contains($_) }) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`;
     spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', ps], {
       stdio: 'ignore',
       windowsHide: true,
     });
   } else {
-    spawnSync('pkill', ['-f', userDataDir], { stdio: 'ignore' });
+    for (const dir of userDataDirs) {
+      spawnSync('pkill', ['-f', dir], { stdio: 'ignore' });
+    }
   }
+}
+
+function killByUserDataDir(userDataDir) {
+  killByUserDataDirs([userDataDir]);
+}
+
+/**
+ * 预先写好 Local State 里的系统密码检查缓存。
+ * Windows 上 Chromium（Edge / Chrome）发现新配置目录里没有这份缓存，会用空密码对当前账户
+ * 调一次 LogonUser 判断系统密码是否为空。账户有密码时这次登录必然失败，计入账户锁定次数；
+ * 截图每次都用全新目录，十来张截图就能把账户锁住。缓存里的修改时间不早于密码实际修改时间时
+ * Chromium 直接用缓存、不再试登录，所以写入当前时间。
+ */
+export function seedLocalState(userDataDir, now = Date.now()) {
+  const lastChanged = BigInt(Math.floor(now)) * 1000n + CHROMIUM_EPOCH_OFFSET_US;
+  const state = {
+    password_manager: {
+      os_password_blank: false,
+      os_password_last_changed: String(lastChanged),
+    },
+  };
+  fs.writeFileSync(path.join(userDataDir, 'Local State'), JSON.stringify(state));
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+export function isOrphanProfile(userDataDir, now = Date.now(), pidAlive = isPidAlive) {
+  let owner = null;
+  try {
+    owner = JSON.parse(fs.readFileSync(path.join(userDataDir, OWNER_FILE), 'utf8'));
+  } catch {
+    owner = null;
+  }
+  if (owner && Number.isFinite(owner.startedAt)) {
+    if (now - owner.startedAt > MAX_PROFILE_AGE_MS) return true;
+    return !pidAlive(owner.pid);
+  }
+  let createdAt;
+  try {
+    const st = fs.statSync(userDataDir);
+    createdAt = st.birthtimeMs > 0 ? st.birthtimeMs : st.mtimeMs;
+  } catch {
+    return false;
+  }
+  return now - createdAt > LEGACY_ORPHAN_MS;
+}
+
+/**
+ * 清理上次截图进程被强制结束后留下的无界面浏览器和临时配置目录。
+ * 只动属主进程已退出（或旧版无属主记录且超过 1 小时）的目录，正在跑的其他截图不受影响。
+ */
+export function sweepOrphanProfiles(tmpDir = os.tmpdir(), now = Date.now()) {
+  let entries;
+  try {
+    entries = fs.readdirSync(tmpDir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const orphans = entries
+    .filter((ent) => ent.isDirectory() && ent.name.startsWith(PROFILE_PREFIX))
+    .map((ent) => path.join(tmpDir, ent.name))
+    .filter((dir) => isOrphanProfile(dir, now));
+  if (orphans.length === 0) return [];
+
+  killByUserDataDirs(orphans);
+  const removed = [];
+  for (const dir of orphans) {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
+    } catch {
+      // 句柄未释放的留到下次再清
+    }
+    if (!fs.existsSync(dir)) removed.push(dir);
+  }
+  return removed;
 }
 
 async function removeTempDir(userDataDir) {
@@ -267,7 +363,13 @@ export async function launchBrowser(options = {}) {
 
   const browserPath = findBrowser();
   const port = await getFreePort();
-  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ui-shot-'));
+  sweepOrphanProfiles();
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), PROFILE_PREFIX));
+  fs.writeFileSync(
+    path.join(userDataDir, OWNER_FILE),
+    JSON.stringify({ pid: process.pid, startedAt: Date.now() }),
+  );
+  seedLocalState(userDataDir);
 
   const args = [
     '--headless=new',

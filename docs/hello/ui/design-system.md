@@ -24,6 +24,7 @@ paths:
 ## 踩坑
 
 - tokens.css 生成段手加变量（b80f9f7 的 `--dot-error` / `--dot-retry`）而设计 JSON 没加 → `tokens.test.ts` 逐字比对失败、主题包缺变量 → 变量写进 `designs/*.json` 的 passthrough 再 `spec gen`。
+- 截图脚本（`server/src/uiDesign/assets/scripts/lib.mjs` 的 `launchBrowser`）每次用全新 `%TEMP%\ui-shot-*` 起无界面 Edge/Chrome。Windows 上 Chromium 发现 `Local State` 没有 `password_manager` 缓存，会用空密码 LogonUser 一次当前账户，失败计入锁定次数，十来张截图就把账户锁 10 分钟（远程桌面弹「已锁定该用户账户」）→ 启动前 `seedLocalState` 写入 `os_password_last_changed`=当前时间，缓存时间不早于密码修改时间就不试登录（实测 `[ADSI]"WinNT://./dane,user"` 的 BadPasswordAttempts：不写 +1、写了不变）。脚本被强制结束时 `close()` 不执行，Edge 和目录残留 → 目录里写 `ui-shot-owner.json`（属主 pid），每次启动 `sweepOrphanProfiles` 杀掉并删除属主已退出、或无属主记录超 1 小时的目录。
 
 ## 关键变更
 
