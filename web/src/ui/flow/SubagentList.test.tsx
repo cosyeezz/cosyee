@@ -186,7 +186,7 @@ describe('SubagentList', () => {
     );
   });
 
-  it('旧记录没有 route / model 时，通过 FlowMetaContext.subagentConfig 推断后端与模型', () => {
+  it('原生缺 model 时仍读取 FlowMetaContext.subagentConfig；委派无 route/model/用量时不读设置，改显示中性占位图标且不显示后端名', () => {
     const cfg: SubagentConfig = {
       mode: 'delegate',
       native: { model: 'haiku', effort: 'low' },
@@ -214,13 +214,17 @@ describe('SubagentList', () => {
     expect(rNative.querySelector('.cz-flow__agent-model')?.textContent).toBe('Haiku 5.5');
     expect(rNative.querySelector('.cz-flow__agent-type')?.textContent).toBe('general-purpose');
 
-    expect(rDef.querySelector('[data-brand]')?.getAttribute('data-brand')).toBe('dsh');
-    expect(rDef.querySelector('.cz-flow__agent-model')?.textContent).toBe('deepseek-reasoner');
+    expect(rDef.querySelector('[data-brand]')).toBeNull();
+    expect(rDef.firstElementChild?.querySelector('svg.ci-tool-agent')).not.toBeNull();
+    expect(rDef.querySelector('.cz-flow__agent-model')).toBeNull();
     expect(rDef.querySelector('.cz-flow__agent-type')).toBeNull();
+    expect(rDef.title).toBe('旧委派默认（点击查看子代理会话）');
 
-    expect(rTyped.querySelector('[data-brand]')?.getAttribute('data-brand')).toBe('pi');
-    expect(rTyped.querySelector('.cz-flow__agent-model')?.textContent).toBe('Opus 4.6');
+    expect(rTyped.querySelector('[data-brand]')).toBeNull();
+    expect(rTyped.firstElementChild?.querySelector('svg.ci-tool-agent')).not.toBeNull();
+    expect(rTyped.querySelector('.cz-flow__agent-model')).toBeNull();
     expect(rTyped.querySelector('.cz-flow__agent-type')?.textContent).toBe('research');
+    expect(rTyped.title).toBe('旧委派调研｜research（点击查看子代理会话）');
   });
 
   it('状态图标位于按钮内最后一个元素，且使用新的 agent-* 图标类', () => {

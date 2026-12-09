@@ -804,6 +804,11 @@ interface Gen {
   longRunReported: Set<DelegateLongRunInfo['kind']>;
   /** 跨机重启恢复模式：只等待信箱结果，不重新发信 */
   attach?: boolean;
+  /** 新会话在 start() 时已固定好的委派路线；loop() 优先使用，不再重读配置 */
+  initialRouted?: DelegateRouteChoice | null;
+  hasInitialRouted?: boolean;
+  /** 本代次最近一次已发出的 cosyee_delegate_route 事件序列化键（去重用） */
+  lastRouteKey?: string;
 }
 
 function newGen(jobId = '', backendId = '', prompt = ''): Gen {
@@ -1850,6 +1855,7 @@ export class DelegateJobs {
       );
     }
 
+    let chosenRoute: DelegateRouteChoice | null | undefined;
     if (cid) {
       const rec = await this.resolveIdRecord(cid);
       if (!rec) return toolError(`Unknown conversation_id ${cid}`);
@@ -1905,7 +1911,8 @@ export class DelegateJobs {
       if (ctx.readOnly && !allowedInPlanMode(chosen)) return toolError(planModeErr(ctx));
       // 新会话指定目录：本机后端必须存在；跨机后端只带过去（目录在对端机器上）
       const requestedCwd = typeof a.cwd === 'string' ? normalizeDir(a.cwd.trim()) : null;
-      const isRemoteTarget = (ctx.route?.(chosen.name)?.backend.id ?? ctx.backend.id) === 'remote';
+      chosenRoute = ctx.route?.(chosen.name) ?? null;
+      const isRemoteTarget = (chosenRoute?.backend.id ?? ctx.backend.id) === 'remote';
       if (requestedCwd && !isRemoteTarget && !isExistingDir(requestedCwd)) {
         return toolError(`参数错误：工作目录不可用：${requestedCwd}`);
       }
@@ -1914,7 +1921,6 @@ export class DelegateJobs {
       const skills = this.resolveSkills(jobCtx, chosen, requestedSkills, noAutoSkills);
       if ('error' in skills) return toolError(skills.error);
       const id = newConversationId();
-      const chosenRoute = ctx.route?.(chosen.name) ?? null;
       const backendId = chosenRoute?.backend.id ?? ctx.backend.id;
       const group = this.inferGroup(backendId, chosenRoute?.accountId, chosenRoute?.group);
       this.saveIdRecord(id, {
@@ -1940,7 +1946,7 @@ export class DelegateJobs {
       !job.agent.remote &&
       !allowedInPlanMode(job.agent) &&
       this.jobs.some((j) => j !== job && isActiveState(j.state) && !j.agent.remote && !allowedInPlanMode(j.agent) && !!j.ctx && pathKey(j.ctx.cwd) === pathKey(ctx.cwd));
-    const gen = this.start(job, a.prompt, ctx, { background: bg });
+    const gen = this.start(job, a.prompt, ctx, { background: bg, ...(chosenRoute !== undefined ? { routed: chosenRoute } : {}) });
     if (!cid) {
       this.o.monitor?.noteDelegateStart(this.o.sessionId ?? '', gen.jobId, a.prompt, job.agent.name, job.conversationId);
     }
@@ -2252,12 +2258,34 @@ export class DelegateJobs {
     job: Job,
     prompt: string,
     ctx: DelegateCtx,
-    o: { background: boolean; fromRestart?: boolean; wasForeground?: boolean; originalPrompt?: string; initialState?: 'running' | 'resuming'; attach?: boolean },
+    o: {
+      background: boolean;
+      fromRestart?: boolean;
+      wasForeground?: boolean;
+      originalPrompt?: string;
+      initialState?: 'running' | 'resuming';
+      attach?: boolean;
+      routed?: DelegateRouteChoice | null;
+    },
   ): Gen {
     const jobId = job.toolUseId || job.conversationId;
-    const initialBackend = o.attach ? 'remote' : (this.idMap.get(job.conversationId)?.backend ?? ctx.route?.(job.agent.name)?.backend.id ?? ctx.backend.id);
+    const rec = this.idMap.get(job.conversationId);
+    const isNewSession = !o.attach && !rec?.sessionId;
+    const initialRouted: DelegateRouteChoice | null = isNewSession
+      ? (o.routed !== undefined ? o.routed : (ctx.route?.(job.agent.name) ?? null))
+      : null;
+    const initialBackend = o.attach
+      ? 'remote'
+      : isNewSession
+        ? (initialRouted?.backend.id ?? ctx.backend.id)
+        : (rec?.backend ?? ctx.backend.id);
     const gen = newGen(jobId, initialBackend, prompt);
     if (o.attach) gen.attach = true;
+    if (isNewSession) {
+      gen.initialRouted = initialRouted;
+      gen.hasInitialRouted = true;
+      if (initialRouted?.route) job.persistedRoute = initialRouted.route;
+    }
     job.gen = gen;
     job.state = o.initialState ?? 'running';
     job.background = o.background;
@@ -2298,6 +2326,28 @@ export class DelegateJobs {
     job.drainCancelScheduled = false;
     job.queue = [{ text: prompt, steer: false, initial: true }];
     this.clearTimers(job);
+    // 新会话在接到委派时即固定路线并立即上报（排队等名额前），之后设置改动不影响已派出的委派
+    if (isNewSession && job.toolUseId && !this.disposed) {
+      const baseBackend = initialRouted?.backend ?? ctx.backend;
+      const defaults = initialRouted ? initialRouted.defaults : ctx.defaults;
+      const ctxAccount = baseBackend.id === 'claude' ? ctx.account?.id : undefined;
+      const accountId = rec?.accountId ?? initialRouted?.accountId ?? ctxAccount ?? 'default';
+      const { resolvedDefaults, fallbackEffort } = runDefaults(job.agent, baseBackend.id, defaults, initialRouted?.accountDefault === true);
+      const skipped: DelegateFallback | null = initialRouted?.skipped
+        ? { reason: initialRouted.skipped.reason, from: initialRouted.skipped.from, to: 'default', skipped: true }
+        : null;
+      const ev = delegateRouteEvent(job.toolUseId, {
+        backend: baseBackend.id,
+        accountId,
+        model: resolvedDefaults?.model ?? null,
+        effort: resolvedDefaults?.effort ?? fallbackEffort ?? null,
+        ...(skipped ? { fallback: skipped } : {}),
+      });
+      gen.lastRouteKey = JSON.stringify(ev);
+      const rr = delegateRouteOf(ev);
+      if (rr) job.runRoute = rr;
+      this.o.onEvents?.([ev]);
+    }
     job.loopP = this.runGen(job, gen, job.loopP).catch(() => {});
     this.schedulePersist(true);
     this.changed();
@@ -2847,8 +2897,10 @@ export class DelegateJobs {
           if (!agentDisallowed.includes(t)) agentDisallowed.push(t);
         }
       }
-      // 新会话按代理类型走委派路线（后端 / 账号 / 模型）；续接沿用记录里的后端与账号（若不可用或额度用完则按规则换账号迁移）。
-      let routed: DelegateRouteChoice | null = isNewSession ? (ctx.route?.(job.agent.name) ?? null) : null;
+      // 新会话优先用 start() 接到时固定的委派路线，不再重读配置；续接沿用记录里的后端与账号（若不可用或额度用完则按规则换账号迁移）。
+      let routed: DelegateRouteChoice | null = isNewSession
+        ? (gen.hasInitialRouted ? (gen.initialRouted ?? null) : (ctx.route?.(job.agent.name) ?? null))
+        : null;
       if (routed?.route) job.persistedRoute = routed.route;
       let fellBack: DelegateFallback | null = null;
       /** 已经走到「改走默认路线」或「同账号默认模型」：之后只剩默认路线链里的下一个类型 */
@@ -3021,7 +3073,6 @@ export class DelegateJobs {
           let currentEffort: string | null = resolvedDefaults?.effort ?? fallbackEffort ?? resume?.effort ?? null;
           // 告诉前端（并写进过程记录）这次委派实际用的后端 / 账号 / 模型：设置以后再改，已派出的委派仍按这里显示
           let routeModel: string | null = resolvedDefaults?.model ?? resume?.model ?? null;
-          let routeKey = '';
           const emitRoute = () => {
             if (!toolUseId || !this.live(job, gen)) return;
             const ev = delegateRouteEvent(toolUseId, {
@@ -3032,8 +3083,8 @@ export class DelegateJobs {
               ...(fellBack || skipped ? { fallback: (fellBack ?? skipped)! } : {}),
             });
             const key = JSON.stringify(ev);
-            if (key === routeKey) return;
-            routeKey = key;
+            if (key === gen.lastRouteKey) return;
+            gen.lastRouteKey = key;
             const rr = delegateRouteOf(ev);
             if (rr) {
               job.runRoute = rr;

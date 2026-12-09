@@ -807,6 +807,120 @@ describe('DelegateJobs', () => {
     expect(s.jobs.list().find((j) => j.conversationId === j3!.conversationId)!.state).toBe('stopped');
   });
 
+  it('排队期间改配置，已派出的委派仍用接到时的路线，且路线事件在拿到名额前就发出', async () => {
+    const f = fakeRun();
+    const ranBy: string[] = [];
+    const mkBackend = (id: 'codex' | 'agy') => ({
+      id,
+      available: () => true,
+      run: (o: BackendRunOptions) => {
+        ranBy.push(id);
+        return f.run(o);
+      },
+    });
+    const codexBackend = mkBackend('codex');
+    const agyBackend = mkBackend('agy');
+    let useAgy = false;
+    const routeCtx = makeCtx({
+      backend: codexBackend as any,
+      route: () =>
+        useAgy
+          ? {
+              backend: agyBackend as any,
+              group: 'agy',
+              accountId: 'agy-1',
+              defaults: { model: 'gemini-3-pro', effort: 'high' },
+              route: { backend: 'agy', group: 'agy', model: 'gemini-3-pro', effort: 'high' },
+            }
+          : {
+              backend: codexBackend as any,
+              group: 'codex',
+              accountId: 'codex-1',
+              defaults: { model: 'gpt-5.3-codex', effort: 'medium' },
+              route: { backend: 'codex', group: 'codex', model: 'gpt-5.3-codex', effort: 'medium' },
+            },
+    });
+    const evs: Json[] = [];
+    let indexed: any[] = [];
+    const jobs = new DelegateJobs({
+      git: noGit,
+      onEvents: (e) => evs.push(...e),
+      persist: {
+        save: async () => {},
+        load: () => null,
+        upsertIndex: async (entries) => { indexed = entries; },
+      },
+      tailThrottleMs: 0,
+      limiter: new WorkspaceLimiter(1),
+    });
+    const dispatch = (toolUseId: string) =>
+      jobs.callTool('delegate', { agent: 'general-purpose', description: '任务', prompt: 'do it' }, routeCtx, toolUseId, sig());
+
+    // 任务 1 占满唯一名额
+    await dispatch('toolu_1');
+    await until(() => f.calls.length === 1);
+
+    // 任务 2 在名额满时派出（配置还是 codex）
+    await dispatch('toolu_2');
+    await tick();
+    expect(f.calls.length).toBe(1);
+    expect(jobs.list()[1]!.tail).toContain('排队中');
+
+    // 拿到名额前就已发出 cosyee_delegate_route 且写入 job.route
+    const routes2Before = evs.filter((e) => e.subtype === 'cosyee_delegate_route' && e.tool_use_id === 'toolu_2');
+    expect(routes2Before).toEqual([
+      {
+        type: 'system',
+        subtype: 'cosyee_delegate_route',
+        tool_use_id: 'toolu_2',
+        backend: 'codex',
+        account_id: 'codex-1',
+        model: 'gpt-5.3-codex',
+        effort: 'medium',
+      },
+    ]);
+    expect(indexed.find((e) => e.toolUseId === 'toolu_2')?.route).toEqual({
+      backend: 'codex',
+      accountId: 'codex-1',
+      model: 'gpt-5.3-codex',
+      effort: 'medium',
+    });
+
+    // 排队期间修改子代理配置为 agy
+    useAgy = true;
+
+    // 释放名额，任务 2 开始执行：仍跑旧路线（codex），且不重复发相同路线事件
+    f.calls[0]!.finish('一');
+    await until(() => f.calls.length === 2);
+    expect(ranBy).toEqual(['codex', 'codex']);
+    expect(f.calls[1]!.o.routeAccountId).toBe('codex-1');
+    expect(f.calls[1]!.o.defaults).toEqual({ model: 'gpt-5.3-codex', effort: 'medium' });
+    const routes2After = evs.filter((e) => e.subtype === 'cosyee_delegate_route' && e.tool_use_id === 'toolu_2');
+    expect(routes2After).toHaveLength(1);
+
+    // 改配置之后派出的任务 3 才读取新配置（agy），且同样在排队前即发出新路线事件
+    await dispatch('toolu_3');
+    const routes3 = evs.filter((e) => e.subtype === 'cosyee_delegate_route' && e.tool_use_id === 'toolu_3');
+    expect(routes3).toEqual([
+      {
+        type: 'system',
+        subtype: 'cosyee_delegate_route',
+        tool_use_id: 'toolu_3',
+        backend: 'agy',
+        account_id: 'agy-1',
+        model: 'gemini-3-pro',
+        effort: 'high',
+      },
+    ]);
+
+    f.calls[1]!.finish('二');
+    await until(() => f.calls.length === 3);
+    expect(ranBy).toEqual(['codex', 'codex', 'agy']);
+    expect(f.calls[2]!.o.routeAccountId).toBe('agy-1');
+    expect(f.calls[2]!.o.defaults).toEqual({ model: 'gemini-3-pro', effort: 'high' });
+    f.calls[2]!.finish('三');
+  });
+
   it('steer 后后端没抛错而是按 cancelled 收尾：仍当作打断，接着发新消息', async () => {
     const calls: BackendRunOptions[] = [];
     const run = vi.fn(

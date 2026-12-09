@@ -159,18 +159,16 @@ const creditsOf = (p: CachePoint): number => (typeof p.credits === 'number' && p
 
 /**
  * 推断一个 SubagentRun 的来源后端（花费与 token 用量共用）。按离真实数据由近到远：
- * 服务端上报的实际路线 → 带 credits 的点（只有 Kiro CLI 有）→ 当前设置里的路线 → 模型名 → claude。
- * 设置排在 credits 之后：设置可能在运行后改过；排在模型名之前：pi / dsh 等后端也会跑 gemini / gpt 模型。
+ * 服务端上报的实际路线 → 带 credits 的点（只有 Kiro CLI / CodeBuddy 有）→ 模型名 → claude。
+ * 不读当前子代理设置（设置可能在运行后改过）。
  */
-export function inferRunSource(run: SubagentRun, cfg?: SubagentConfig | null): RunCostSource {
+export function inferRunSource(run: SubagentRun, _cfg?: SubagentConfig | null): RunCostSource {
   if (run.delegate !== true) return 'native';
   if (run.route?.backend) return run.route.backend === 'remote' ? 'claude' : run.route.backend;
   // 按 credits 计量的只有 Kiro CLI 和 CodeBuddy；CodeBuddy 的用量点 id 固定以 codebuddy: 开头
   if (run.cache?.some((p) => creditsOf(p) > 0)) {
     return run.cache.some((p) => p.id?.startsWith('codebuddy:')) ? 'codebuddy' : 'kirocli';
   }
-  const route = (run.subagentType ? cfg?.delegate.agents?.[run.subagentType] : undefined) ?? cfg?.delegate.default;
-  if (route) return route.backend;
   const m = (run.cache?.length ? run.cache[run.cache.length - 1]!.model : undefined) ?? run.model ?? '';
   if (/gemini/i.test(m)) return 'agy';
   if (/gpt|codex|^o[34]/i.test(m)) return 'codex';
@@ -186,12 +184,11 @@ function accountBilling(acc: AccountEntry | undefined): UsageBilling {
 /** 判断某子代理来源是否按订阅计费 */
 function isSubSourceSubscription(
   src: SubagentCostSource,
-  agentType: string | undefined,
+  _agentType: string | undefined,
   inp: Pick<CostInput, 'billing' | 'subagents' | 'accounts' | 'subagentAccounts'>,
-  /** 服务端上报的实际路线；有它就按它的账号判断，没有才查设置 */
+  /** 服务端上报的实际路线；有它就按它的账号判断 */
   actual?: DelegateRunRoute,
 ): boolean {
-  const configured = (agentType ? inp.subagents?.delegate.agents?.[agentType] : undefined) ?? inp.subagents?.delegate.default;
   if (src === 'agy' || src === 'codex' || src === 'codebuddy' || src === 'kirocli') return true;
   // 选中翻译没有按账号的计费信息：跟随会话主账号的计费，避免凭空把整体判成混合计费
   if (src === 'native' || src === 'translate') return inp.billing === 'subscription';
@@ -203,14 +200,12 @@ function isSubSourceSubscription(
         ?? inp.subagentAccounts?.find((a) => a.group === 'pi');
     return opt?.subscription === true;
   }
-  // claude 委派：有 actual 按 actual.accountId 查；否则按配置的账号类型判断
+  // claude 委派：有 actual 按 actual.accountId 查；无 actual 不读当前设置，按会话计费兜底
   if (actual?.backend === 'claude') {
     const acc = inp.accounts?.find((a) => a.id === actual.accountId);
     if (acc) return accountBilling(acc) === 'subscription';
     const opt = inp.subagentAccounts?.find((a) => a.backend === 'claude' && a.id === actual.accountId);
     if (opt) return opt.group !== 'api';
-  } else if (configured?.backend === 'claude') {
-    return configured.group !== 'api';
   }
   return inp.billing === 'subscription';
 }

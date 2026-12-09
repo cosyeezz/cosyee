@@ -93,11 +93,15 @@ const SubagentRow = memo(function SubagentRow({
   const stateBadge = DELEGATE_BADGE_STATE[state];
   const source = inferRunSource(run, cfg);
   const brand = sourceBrand(source);
+  // 委派还没收到路线事件、也没有模型或用量信息时，不先画 Claude 品牌图标/后端名，用中性图标占位
+  const routePending = run.delegate === true && !run.route && !run.model && !(run.cache && run.cache.length > 0);
   // 跨机协同（委派给另一台机器）：图标用跨机交互图标，不用推算出的后端品牌图标
   const remote = run.route?.backend === 'remote';
   const localMachine = useLocalMachine(remote);
   const remoteIsLocal = remote && machineLabel(run.route?.accountId ?? '', localMachine) === '本机';
-  const backendLabel = remote ? (remoteIsLocal ? '本机' : BACKEND_LABEL.remote) : source === 'native' ? BACKEND_LABEL.claude : BACKEND_LABEL[source];
+  const backendLabel = routePending
+    ? ''
+    : remote ? (remoteIsLocal ? '本机' : BACKEND_LABEL.remote) : source === 'native' ? BACKEND_LABEL.claude : BACKEND_LABEL[source];
   const rawModel = runParams(run, cfg).model;
   const model = prettyModel(rawModel);
   const agentType = run.subagentType || (run.delegate !== true ? 'general-purpose' : '');
@@ -125,7 +129,7 @@ const SubagentRow = memo(function SubagentRow({
         title={tip}
         onClick={() => onOpenSubagent?.(turnId, run.toolUseId)}
       >
-        {remote ? <Icon name="collab-pc" size={14} /> : <BrandIcon kind={brand} size={14} />}
+        {remote ? <Icon name="collab-pc" size={14} /> : routePending ? <Icon name="tool-agent" size={14} /> : <BrandIcon kind={brand} size={14} />}
         <span className="cz-flow__agent-title">
           <span className={DELEGATE_TITLE_CLASS[state]}>{run.title}</span>
         </span>

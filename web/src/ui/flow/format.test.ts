@@ -68,16 +68,14 @@ describe('子代理的模型 / 思考等级', () => {
     expect(runParams(run(), nativeOvCfg)).toEqual({ model: 'opus', effort: 'high' });
     expect(runParams(run({ subagentType: 'Plan' }), nativeOvCfg)).toEqual({ model: 'sonnet', effort: 'high' });
     expect(runParams(run({ subagentType: 'Explore', effort: 'low' }), nativeOvCfg)).toEqual({ model: 'sonnet', effort: 'low' });
-    // 委派任务：未单独配置类型时走 delegate.default（agy）；已知实际模型不补强度
-    expect(runParams(run({ delegate: true, subagentType: 'Explore' }), agyCfg)).toEqual({ model: 'neon', effort: 'low' });
+    // 委派任务无 route 时一律不读当前设置，只返回 run 自身的 model / effort
+    expect(runParams(run({ delegate: true, subagentType: 'Explore' }), agyCfg)).toEqual({});
     expect(runParams(run({ delegate: true, subagentType: 'Explore', model: 'orch' }), agyCfg)).toEqual({ model: 'orch' });
-    // 委派任务：类型有独立路线（claude）时走 delegate.agents[type]；跟随主会话（null）时不补
-    expect(runParams(run({ delegate: true, subagentType: 'Plan' }), agyCfg)).toEqual({ model: 'opus', effort: 'high' });
-    expect(runParams(run({ delegate: true, subagentType: 'Plan', model: 'claude-sonnet-5-5' }), agyCfg)).toEqual({ model: 'claude-sonnet-5-5', effort: 'high' });
-    expect(runParams(run({ delegate: true, subagentType: 'Review' }), agyCfg)).toEqual({});
-    // 未配置委派默认路线时，历史委派任务不乱补
+    expect(runParams(run({ delegate: true, subagentType: 'Plan' }), agyCfg)).toEqual({});
+    expect(runParams(run({ delegate: true, subagentType: 'Plan', model: 'claude-sonnet-5-5' }), agyCfg)).toEqual({ model: 'claude-sonnet-5-5' });
+    expect(runParams(run({ delegate: true, subagentType: 'Review', effort: 'low' }), agyCfg)).toEqual({ effort: 'low' });
     expect(runParams(run({ delegate: true, subagentType: 'Explore' }), DEFAULT_SUBAGENTS)).toEqual({});
-    // 委派路线使用 codex 后端与 DelegateEffort
+    // 委派路线使用 codex 后端与 DelegateEffort：无 route 时同样不拿 codexCfg 兜底
     const codexCfg: SubagentConfig = {
       mode: 'delegate',
       native: { model: 'sonnet', effort: 'medium' },
@@ -85,7 +83,7 @@ describe('子代理的模型 / 思考等级', () => {
         default: { backend: 'codex', group: 'codex', model: 'gpt-5.3-codex', effort: 'minimal' },
       },
     };
-    expect(runParams(run({ delegate: true, subagentType: 'Explore' }), codexCfg)).toEqual({ model: 'gpt-5.3-codex', effort: 'minimal' });
+    expect(runParams(run({ delegate: true, subagentType: 'Explore' }), codexCfg)).toEqual({});
     expect(runParams(run({ delegate: true, subagentType: 'Explore', model: 'gpt-5.3-codex' }), codexCfg)).toEqual({ model: 'gpt-5.3-codex' });
     // 委派有服务端上报的实际路线：只按它显示，设置改成别的也不变
     const route = { backend: 'codebuddy' as const, accountId: 'cb-1', model: 'deepseek-v4.1-flash', effort: 'high' };
@@ -97,7 +95,7 @@ describe('子代理的模型 / 思考等级', () => {
       { backend: 'codex', id: 'default', label: '新账号', group: 'codex' },
     ] as SubagentAccountOption[];
     expect(resolveSubagentAccountText({ run: run({ delegate: true, route }), subagents: codexCfg, subagentAccounts: accounts })).toBe('旧账号 (CodeBuddy)');
-    expect(resolveSubagentAccountText({ run: run({ delegate: true }), subagents: codexCfg, subagentAccounts: accounts })).toBe('新账号 (Codex)');
+    expect(resolveSubagentAccountText({ run: run({ delegate: true }), subagents: codexCfg, subagentAccounts: accounts })).toBe('委派账号');
     expect(effortText('medium')).toBe('思考 中等');
     expect(effortText('none')).toBe('思考 关闭');
     expect(effortText('minimal')).toBe('思考 极低');

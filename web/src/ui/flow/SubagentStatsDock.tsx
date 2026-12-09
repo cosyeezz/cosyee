@@ -26,13 +26,11 @@ export interface ResolvedDelegateRoute {
   effort: string | null;
 }
 
-/** 委派子代理的路线：服务端上报的实际值优先（设置以后改了也不变），旧记录没有时才按当前设置推算 */
-export function resolveDelegateRoute(run: SubagentRun, cfg?: SubagentConfig | null): ResolvedDelegateRoute | null {
+/** 委派子代理的路线：只看服务端上报的实际值（设置以后改了也不变），没有则返回 null */
+export function resolveDelegateRoute(run: SubagentRun, _cfg?: SubagentConfig | null): ResolvedDelegateRoute | null {
   if (run.delegate !== true) return null;
   if (run.route) return { backend: run.route.backend, accountId: run.route.accountId, model: run.route.model ?? null, effort: run.route.effort ?? null };
-  if (!cfg) return null;
-  const r = (run.subagentType ? cfg.delegate.agents?.[run.subagentType] : undefined) ?? cfg.delegate.default ?? null;
-  return r ? { backend: r.backend, group: r.group, model: r.model, effort: r.effort } : null;
+  return null;
 }
 
 const defaultGroupOption = (

@@ -364,13 +364,35 @@ describe('inferRunSource：离真实数据由近到远', () => {
   it('带 credits 的 CodeBuddy 点判为 codebuddy，不误判成 Kiro CLI', () => {
     expect(inferRunSource(run({ subagentType: 'impl', cache: [pt({ id: 'codebuddy:s1:m1', turn: 0, credits: 0.4 })] }), cfg)).toBe('codebuddy');
   });
-  it('设置优先于模型名（pi 也会跑 gpt 模型）', () => {
-    expect(inferRunSource(run({ subagentType: 'impl', model: 'gpt-5.3-codex' }), cfg)).toBe('pi');
-  });
-  it('都没有时按模型名，最后兜底 claude', () => {
+  it('无路线且无 credits 时不读设置，按模型名推断，最后兜底 claude', () => {
+    expect(inferRunSource(run({ subagentType: 'impl', model: 'gpt-5.3-codex' }), cfg)).toBe('codex');
+    expect(inferRunSource(run({ subagentType: 'impl' }), cfg)).toBe('claude');
     expect(inferRunSource(run({ model: 'gemini-3.1-pro' }))).toBe('agy');
     expect(inferRunSource(run({ model: 'gpt-5.3-codex' }))).toBe('codex');
     expect(inferRunSource(run({}))).toBe('claude');
+  });
+
+  it('委派无实际路线时计费不读当前设置（不因设置改为 API 账号而误判为混合计费）', () => {
+    const t = turn('t0');
+    t.subagents = [{
+      toolUseId: 'tu',
+      title: 'x',
+      status: 'done',
+      delegate: true,
+      subagentType: 'impl',
+      turn: t,
+      cache: [pt({ id: 's', turn: 0, input: 1000 })],
+    } as never];
+    const r = sessionCost({
+      table: BUILTIN_PRICES,
+      billing: 'subscription',
+      points: [pt({ id: 'm', turn: 0, input: 1000 })],
+      turns: [t],
+      subagents: { delegate: { default: { backend: 'claude', group: 'api', model: null, effort: null } } } as never,
+    });
+    expect(r.bySource.claude).toBeGreaterThan(0);
+    expect(r.mixedBilling).toBe(false);
+    expect(r.subscriptionSources).toEqual(['main', 'claude']);
   });
 
   it('计费按实际路线的账号判断，不按设置', () => {

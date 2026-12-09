@@ -427,21 +427,15 @@ export function effortText(effort: string | undefined): string {
   return effort ? `思考 ${effortName(effort)}` : '';
 }
 
-/** 子代理的模型 / 思考等级：实际值优先，还不知道时按类型用「子代理」设置里的值（fork 沿用主会话，设置不管它） */
+/** 子代理的模型 / 思考等级：实际值优先；委派只看服务端上报的路线，不读当前设置；原生还不知道时按类型用「子代理」设置里的值（fork 沿用主会话，设置不管它） */
 export function runParams(run: SubagentRun, cfg?: SubagentConfig | null): { model?: string; effort?: string } {
   const { model, effort } = run;
-  // 委派有服务端上报的实际路线：只用它，不拿当前设置顶（设置改了以后，已派出的委派仍显示当时的配置）
-  if (run.delegate === true && run.route) return { model: model ?? run.route.model, effort: effort ?? run.route.effort };
-  if (!cfg || run.subagentType === 'fork') return { model, effort };
+  // 委派只看服务端上报的实际路线，无路线时不拿当前设置顶（设置改了以后，已派出的委派仍显示当时的配置）
   if (run.delegate === true) {
-    const route = (run.subagentType ? cfg.delegate.agents?.[run.subagentType] : undefined) ?? cfg.delegate.default;
-    if (!route) return { model, effort };
-    if (route.backend === 'claude') {
-      return { model: model ?? route.model ?? undefined, effort: effort ?? route.effort ?? undefined };
-    }
-    // 已知实际模型却没有强度 = 这个模型不分强度，不拿设置里的值顶
-    return model ? { model, effort } : { model: route.model ?? undefined, effort: effort ?? route.effort ?? undefined };
+    if (run.route) return { model: model ?? run.route.model, effort: effort ?? run.route.effort };
+    return { model, effort };
   }
+  if (!cfg || run.subagentType === 'fork') return { model, effort };
   // 与服务端 PreToolUse 钩子一致：类型单独配置优先于原生默认值（subagent_type 缺省视为 general-purpose）
   const ov = cfg.native.agents?.[run.subagentType || 'general-purpose'];
   return { model: model ?? (ov?.model || cfg.native.model), effort: effort ?? (ov?.effort || cfg.native.effort) };
