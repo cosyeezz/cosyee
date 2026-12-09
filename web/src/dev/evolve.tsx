@@ -1,5 +1,5 @@
 // 自我优化面板调试页：http://127.0.0.1:5273/?dev=evolve（走 vite 代理到本机服务，用真实接口数据，不做 mock）
-// 参数：tab=issues|proposals|skills|growth|memory|run 直接打开面板并落在该页；theme=dark|light；mock=src|src0|plain 时改用本页内置的假数据（src = 源码模式，带 sourceRepo 与源码层问题；
+// 参数：tab=skills|prompt|growth|memory|run|issues 直接打开面板并落在该页；theme=dark|light；mock=src|src0|plain 时改用本页内置的假数据（src = 源码模式，带 sourceRepo 与源码层问题；
 // src0 = 源码模式但没有源码层问题；plain = 非源码模式）；open=1 时一进页面就打开面板（便于用真实鼠标坐标测悬停），
 // 用来截图对比底部「优化 / 解决 bug」与已解决项的修复提交，不依赖本机服务里恰好有什么问题。
 // 页面上的「入口图标」用来验证原位放大（FLIP）与关闭路径；「预览轻提示」用真实摘要里的第一个对象弹一次提示。
@@ -14,7 +14,6 @@ import type {
   EvolveIssue,
   EvolveMetric,
   EvolveMetrics,
-  EvolveProposal,
   EvolveSkillRow,
   EvolveSkillStructure,
   EvolveSummary,
@@ -483,87 +482,6 @@ function mockGrowth(): EvolveGrowthOverview {
   };
 }
 
-function mockProposals(): { pending: EvolveProposal[]; resolved: EvolveProposal[] } {
-  const now = Date.now();
-  const base = { issueIds: [] as string[], decisions: [] as EvolveProposal['decisions'] };
-  const pending: EvolveProposal[] = [
-    {
-      ...base,
-      id: 'p-1',
-      createdAt: now - 25 * 60_000,
-      sessionId: 's-evolve-1',
-      target: 'skill:cosyee:browser',
-      summary: ['收紧 browser 的截图说明，并统一参数名', '把 --wait-ms 改为 --wait，与脚本保持一致', '删除已过时的「连拍」提示'],
-      status: 'pending',
-      items: [
-        {
-          id: 'i1',
-          title: '统一等待参数名',
-          evidence: {
-            diff: [
-              '--- a/skills/browser/SKILL.md',
-              '+++ b/skills/browser/SKILL.md',
-              '@@ -12,4 +12,4 @@',
-              ' ## 截图',
-              '-截图前先等待页面稳定，参数 --wait-ms 默认 500 毫秒。',
-              '+截图前先等待页面稳定，参数 --wait 默认 500 ms。',
-              ' 连拍会让页面反复重绘。',
-              '@@ -40,3 +40,3 @@',
-              '-Use the shot command to take a screenshot, then verify the result.',
-              '+Use the shot command to capture a screenshot, then check the result.',
-            ].join('\n'),
-          },
-        },
-        { id: 'i2', title: '删除「连拍」提示', evidence: { diff: ['@@ -20,3 +20,2 @@', ' 保持页面稳定', '-不要连续截图', ' 其他不变'].join('\n') } },
-      ],
-    },
-    {
-      ...base,
-      id: 'p-2',
-      createdAt: now - 3 * 3_600_000,
-      sessionId: 's-evolve-2',
-      target: 'skill:user:my-notes-plain',
-      summary: ['为 my-notes 增加上报点规则并迁移旧经验', '新增 2 条规则：先读后写、写后复读', '旧经验文件迁移到 notes/ 目录'],
-      status: 'pending',
-      items: [
-        {
-          id: 'j1',
-          title: '新增写入规则',
-          evidence: {
-            rules: '1. 写入前先读取目标文件的当前内容\n2. 写入后复读一次，确认没有被其他会话覆盖',
-            rendered: '## 上报\n\n遇到「写入被覆盖」时执行 cosyee-evolve note add ...',
-          },
-        },
-        { id: 'j2', title: '迁移旧经验', evidence: { migration: 'mv memory/*.md notes/\n更新索引中的链接路径' } },
-        { id: 'j3', title: '补充说明文字', evidence: {} },
-      ],
-    },
-  ];
-  const resolved: EvolveProposal[] = [
-    {
-      ...base,
-      id: 'p-0',
-      createdAt: now - 2 * 86_400_000,
-      resolvedAt: now - 86_400_000,
-      sessionId: 's-evolve-0',
-      target: 'skill:cosyee:hello',
-      summary: ['精简 hello 的读取流程说明', '合并两段重复的步骤', '保留原有的硬性规则'],
-      status: 'resolved',
-      items: [
-        { id: 'k1', title: '合并重复步骤', evidence: {} },
-        { id: 'k2', title: '改写开头说明', evidence: {} },
-        { id: 'k3', title: '删除示例', evidence: {} },
-      ],
-      decisions: [
-        { itemId: 'k1', verdict: 'adopt' },
-        { itemId: 'k2', verdict: 'adopt_modified', note: '保留第一句，其余合并' },
-        { itemId: 'k3', verdict: 'reject', note: '示例对新手有用' },
-      ],
-    },
-  ];
-  return { pending, resolved };
-}
-
 function installMock(src: boolean, withBugs: boolean) {
   const now = Date.now();
   const ev = (sessionId: string, tool: string, summary: string, durationMs: number) =>
@@ -577,6 +495,8 @@ function installMock(src: boolean, withBugs: boolean) {
     mk({ id: 'o2', target: 'tool:bash', kind: 'slow_call', layer: 'code', severe: true, title: '构建命令超过 90 秒仍在前台阻塞', count: 3, suggestion: '给 bash 工具加后台模式，超时后转后台。', evidence: [ev('s-2', 'Bash', 'npm run build', 92_000)] }),
     mk({ id: 'o3', target: 'skill:cosyee:browser', kind: 'stuck', layer: 'code', title: '页面加载卡住后没有超时退出', count: 2 }),
     mk({ id: 'o4', target: 'agent:research', kind: 'retry_loop', title: '同一个文件反复读取', count: 1 }),
+    mk({ id: 'o5', target: 'delegate:guidance', kind: 'doc_mismatch', title: '委派指引没写清何时用 verify 跑测试', count: 2, suggestion: '在分工表里补一行：跑测试与构建交给 verify。' }),
+    mk({ id: 'o6', target: 'tool:delegate', kind: 'over_restrictive', title: '委派描述缺少停止条件', count: 1 }),
   ];
   const resolved: EvolveIssue[] = [
     mk({ id: 'r1', target: 'tool:bash', kind: 'slow_call', layer: 'code', status: 'resolved', title: '长时间命令阻塞前台', count: 5, lastAt: now - 7_200_000, fixCommit: 'a3f9c21e8b04d7f6c51e2a9b3d0f4e7c18a6b2d5' }),
@@ -608,7 +528,6 @@ function installMock(src: boolean, withBugs: boolean) {
     checkedAt: now - 2 * 3_600_000,
     updatedAt: now - 3 * 86_400_000,
   };
-  const proposals = mockProposals();
   let conflictStarted = 0;
   const q = (query: string, owner: string | null, picks: Record<string, number>) => ({ query, owner, picks, runs: 3 });
   const last = {
@@ -645,7 +564,13 @@ function installMock(src: boolean, withBugs: boolean) {
     const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
     if (url.includes('/api/evolve/issues?')) return json({ issues: lists[new URL(url, location.href).searchParams.get('status') ?? 'open'] ?? [], summary });
     if (url.includes('/api/evolve/changes')) return json({ changes });
-    if (url.includes('/api/evolve/list')) return json({ files: [] });
+    if (url.includes('/api/evolve/list')) {
+      const t = new URL(url, location.href).searchParams.get('target');
+      if (!t) return json({ issues: [], files: [] });
+      const content = [`# ${t}`, '', '这是 mock 提示词正文，用于预览 Prompt 页的文件卡片。', '- 规则一', '- 规则二'].join('\n');
+      const file = t.replace(/^[a-z]+:/, '').replace(/:/g, '/') + '.md';
+      return json({ issues: lists.open.filter((i) => i.target === t), files: [{ target: t, file, path: `C:/mock/assets/${file}`, content, chars: content.length, factoryChars: t === 'delegate:guidance' ? content.length - 12 : content.length, charLimit: 1200, rules: 2, factoryRules: 2, ruleLimit: 20 }] });
+    }
     if (url.includes('/api/evolve/metrics')) return json(mockMetrics());
     if (url.includes('/api/evolve/skill-opt/start')) {
       const body = JSON.parse(String(init?.body ?? '{}')) as SkillStageStartInput;
@@ -713,22 +638,6 @@ function installMock(src: boolean, withBugs: boolean) {
     if (url.includes('/api/evolve/growth/overview')) return json(mockGrowth());
     if (url.includes('/api/evolve/growth')) return json({ ok: true, included: [] });
     if (url.includes('/api/evolve/promote')) return json({ ok: true });
-    if (/\/api\/evolve\/proposals\/[^/?]+\/decide/.test(url)) {
-      const id = decodeURIComponent(url.split('/proposals/')[1]!.split('/')[0]!);
-      const hit = proposals.pending.find((p) => p.id === id);
-      if (hit) {
-        const body = JSON.parse(String(init?.body ?? '{}')) as { decisions: EvolveProposal['decisions'] };
-        const done: EvolveProposal = { ...hit, status: 'resolved', decisions: body.decisions, resolvedAt: Date.now() };
-        proposals.pending = proposals.pending.filter((p) => p.id !== id);
-        proposals.resolved = [done, ...proposals.resolved];
-        return json({ ok: true, proposal: done, delivered: 'ok' });
-      }
-      return json({ ok: true, proposal: hit, delivered: 'not_found' });
-    }
-    if (url.includes('/api/evolve/proposals')) {
-      const status = new URL(url, location.href).searchParams.get('status');
-      return json({ proposals: status === 'resolved' ? proposals.resolved : status === 'pending' ? proposals.pending : [...proposals.pending, ...proposals.resolved] });
-    }
     if (url.includes('/api/evolve/')) return json({ ok: true });
     return real(input, init);
   };
@@ -738,7 +647,7 @@ export default function EvolveDev() {
   const feed = useEvolveFeed();
   const params = new URLSearchParams(location.search);
   const [theme, setTheme] = useState<'dark' | 'light'>(() => (params.get('theme') === 'light' ? 'light' : 'dark'));
-  // tab=issues|proposals|skills|growth|memory|run 时一进页面就打开面板并落在该页
+  // tab=skills|prompt|growth|memory|run|issues 时一进页面就打开面板并落在该页
   const tabParam = params.get('tab');
   const initialTab = (STATUS_TAB as readonly string[]).includes(tabParam ?? '') ? (tabParam as EvolveTab) : undefined;
   const [open, setOpen] = useState<{ target: EvolveTarget | null } | null>(() => (params.get('open') === '1' || initialTab ? { target: null } : null));

@@ -26,6 +26,7 @@ import { Icon } from '../icons/Icon';
 import { Button, SegmentedControl, Switch } from '../kit';
 import { PointStatRow } from './PointStat';
 import { ConflictView } from './skillopt/ConflictView';
+import { SkillIssues } from './skillopt/SkillIssues';
 import { SkillList } from './skillopt/SkillList';
 import { StageRail } from './skillopt/StageRail';
 import { StageResult } from './skillopt/StageResult';
@@ -60,8 +61,8 @@ export interface SkillsTabProps {
   /** 当前会话上下文里的 skills（来源、mode、tokens、removable、onDisk） */
   contextSkills?: readonly ContextSkill[];
   onNotice: (msg: string) => void;
-  /** 切到「问题 / 待处理」并选中该对象 */
-  onViewIssues: (target: string) => void;
+  /** 跳到会话（问题行里的「定位」） */
+  onJump: (sessionId: string) => void;
   onSkillMode?: (name: string, mode: SkillMode) => void;
   onSkillModes?: (modes: Record<string, SkillMode>) => void;
   onSkillRemove?: (name: string) => void;
@@ -92,7 +93,7 @@ export function SkillsTab({
   focusNonce = 0,
   contextSkills,
   onNotice,
-  onViewIssues,
+  onJump,
   onSkillMode,
   onSkillModes,
   onSkillRemove,
@@ -311,6 +312,7 @@ export function SkillsTab({
   const [blind, setBlind] = useState(false);
   const [histOpen, setHistOpen] = useState(false);
   const [pointsOpen, setPointsOpen] = useState(false);
+  const [issuesNonce, setIssuesNonce] = useState(0);
   const [drawer, setDrawer] = useState<DrawerState>(null);
 
   useEffect(() => {
@@ -629,7 +631,7 @@ export function SkillsTab({
                   </Button>
                 )}
                 {sk.row && sk.row.openIssues > 0 && (
-                  <Button size="sm" variant="ghost" onClick={() => onViewIssues(sk.row!.target)}>
+                  <Button size="sm" variant="ghost" onClick={() => setIssuesNonce((n) => n + 1)}>
                     查看问题 {sk.row.openIssues}
                   </Button>
                 )}
@@ -737,6 +739,18 @@ export function SkillsTab({
                     )
                   )}
                 </section>
+
+                {sk.row && (
+                  <SkillIssues
+                    key={sk.row.target}
+                    target={sk.row.target}
+                    rev={rev}
+                    kick={kick}
+                    openNonce={issuesNonce}
+                    onJump={onJump}
+                    onNotice={onNotice}
+                  />
+                )}
 
                 {sk.row && (
                   <section className={`so-hist${pointsOpen ? ' is-open' : ''}`}>

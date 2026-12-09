@@ -1,7 +1,7 @@
 // 前端访问后端的唯一入口。UI 组件只调用这里的函数；开发阶段可以用 web/src/mock 下的数据代替。
 import type {
   AccountTestResult, AccountUsage, ResetProbeStatus, AgyAccountList, AgyResetProbeStatus, AgyTestResult, HandoffChoice, HandoffPrefs, BrowserHistoryItem, BrowserMarks, CodeBuddyAccountList, CodeBuddyLoginMethod, DshAccountList, DshLoginMethod, DelegateAccountGroup, AccountFamily, DelegateBackendId, BrowserHover, BrowserPickResult, BrowserProfileStatus, BrowserStatus, CodexAccountList, CodexLoginMethod, PiAccountList, PiLoginMethod, DelegateModelList, Account, AccountDedupeResult, AccountList, AccountLogin, ApiAuthType, ApiModelListing, ApiModelMap, Bootstrap, CliModelList, BrowseDir, ComponentId, ComponentList, ComponentStatus, ClientMsg, ContextUsage, DeletedSession, ExecResult, ExecStreamMsg, FilePreview, KiroBalance, KiroLoginMethod, KiroStatus, ModelMapOptions, LedgerBackend, LedgerSummary, LedgerSummaryRange, LedgerWindowDetail, LedgerWindowKind, LedgerWindowList, PickedItem, PreviewInfo, PriceTable, ReplyMap, ServerMsg, SessionConfig, SessionDetail, SessionSummary, SessionUsage, SessionActivity as SessionActivitySummary, SkillContent, SkillDetail, SkillMode, SkillSaveResult, SpeechKind, SpeechSettingsPatch, SpeechSettingsView, SpeechStatus, SpeechTestOptions, SpeechTestResult, SpeechUsageKind, SpeechUsageView, SubagentConfig, SubagentMode, SubagentState, ToolProfileApply, ToolProfilePatch, TtsPrepared, SubagentCost, ToolStats, RecentCalls, UsageInfo, VideoSettings, VideoStatus, Workspace,
-  EvolveApplyInput, EvolveChange, EvolveGrowthOverview, EvolveIssue, EvolveIssueList, EvolveListResult, EvolveMemoryView, EvolveMetrics, EvolveProposal, EvolveReportInput, EvolveSkillRow, IssueLayer, IssueStatus, MonitorStats, ProposalDecision, NetworkFixPrompt, NetworkStatus, SessionUsageByAccount,
+  EvolveApplyInput, EvolveChange, EvolveGrowthOverview, EvolveIssue, EvolveIssueList, EvolveListResult, EvolveMemoryView, EvolveMetrics, EvolveReportInput, EvolveSkillRow, IssueLayer, IssueStatus, MonitorStats, NetworkFixPrompt, NetworkStatus, SessionUsageByAccount,
   SkillOptSessionRef, SkillOptView, SkillStageActionInput, SkillStageStartInput, SkillConflictJob, SkillUpstreamInfo,
   TailnetAuthKey, TailnetAuthKeyInput, TailnetCredInfo, TailnetCredInput, TailnetDeviceList, TailnetOpResult, TailnetOverview, TailnetPruneResult, TransferRecord, TransferState, TransferTarget, AndroidRenameRequest, AndroidMirror, AndroidRemoteAvds, AndroidRemoteList, AndroidState, RemoteAction, RemoteCheck, RemoteCredentialInput, RemoteResult,
   CollabInfo, CollabPeersResponse, CollabSettings,
@@ -794,10 +794,6 @@ export const api = {
   evolveSetGrowth: (target: string, included: boolean) => req<{ ok: true; included: string[] }>('POST', '/api/evolve/growth', { target, included }),
   /** 「自成长」页：上报点统计、经验库汇总、growth 知识库文件 */
   evolveGrowthOverview: () => req<EvolveGrowthOverview>('GET', '/api/evolve/growth/overview'),
-  evolveProposals: (status?: 'pending' | 'resolved') =>
-    req<{ proposals: EvolveProposal[] }>('GET', `/api/evolve/proposals${status ? `?${q({ status })}` : ''}`),
-  evolveDecide: (id: string, decisions: ProposalDecision[]) =>
-    req<{ ok: true; proposal: EvolveProposal; delivered: 'ok' | 'not_found' | 'bad_cwd' | 'error' }>('POST', `/api/evolve/proposals/${encodeURIComponent(id)}/decide`, { decisions }),
   /** 问题的现场追溯（sections 为服务端 IssueTrace 结构，text 是渲染好的文本） */
   evolveTrace: (id: string) =>
     req<{ id: string; point: string; anchored: boolean; sections: unknown[]; notes: string[]; text: string }>('GET', `/api/evolve/trace/${encodeURIComponent(id)}`),

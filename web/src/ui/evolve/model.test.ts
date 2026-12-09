@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { pairRows } from './DiffView';
 import type { EvolveIssue, EvolveMemoryEntry } from '@cosyee/shared';
-import { bugCommand, bugIssues, collapseDiff, diffLines, diffStat, EVOLVE_COMMAND, fmtChangeRate, fmtMs, fmtRate, groupMemoryEntries, isIssueList, isMemoryView, isStats, ISSUE_STATUS, ISSUE_STATUS_LABEL, parseUnifiedDiff, RUN_TAB, RUN_TAB_LABEL, shortHash, STATUS_TAB, TAB_LABEL, taskText, wordDiff, wordTokens } from './model';
+import { bugCommand, bugIssues, collapseDiff, diffLines, diffStat, EVOLVE_COMMAND, fmtChangeRate, fmtMs, fmtRate, groupMemoryEntries, isIssueList, isMemoryView, isStats, ISSUE_STATUS, ISSUE_STATUS_LABEL, parseUnifiedDiff, PROMPT_TAB, PROMPT_TAB_LABEL, promptSection, RUN_TAB, RUN_TAB_LABEL, shortHash, STATUS_TAB, TAB_LABEL, tabForTarget, taskText, wordDiff, wordTokens } from './model';
 
 describe('diffLines', () => {
   it('行级增删，公共头尾保留', () => {
@@ -98,11 +98,25 @@ describe('优化 / 解决 bug 的预填', () => {
 });
 
 describe('页签与记忆分组', () => {
-  it('一级 tab 为 问题 / 待审批 / Skill / 自成长 / 记忆 / 运行，问题状态与运行子页另有顺序', () => {
-    expect([...STATUS_TAB]).toEqual(['issues', 'proposals', 'skills', 'growth', 'memory', 'run']);
-    expect(STATUS_TAB.map((t) => TAB_LABEL[t])).toEqual(['问题', '待审批', 'Skill', '自成长', '记忆', '运行']);
+  it('一级 tab 为 Skill / Prompt / 自成长 / 记忆 / 运行 / 问题，问题状态与运行子页另有顺序', () => {
+    expect([...STATUS_TAB]).toEqual(['skills', 'prompt', 'growth', 'memory', 'run', 'issues']);
+    expect(STATUS_TAB.map((t) => TAB_LABEL[t])).toEqual(['Skill', 'Prompt', '自成长', '记忆', '运行', '问题']);
     expect(ISSUE_STATUS.map((s) => ISSUE_STATUS_LABEL[s])).toEqual(['待处理', '验证中', '已解决', '观察中', '已忽略', '已归档']);
     expect(RUN_TAB.map((t) => RUN_TAB_LABEL[t])).toEqual(['指标', '监控', '网络']);
+  });
+
+  it('上报对象按所属部分归页：skill → Skill，主代理 / 子代理 / 工具 → Prompt 对应子页，其他 → 问题', () => {
+    expect(PROMPT_TAB.map((t) => PROMPT_TAB_LABEL[t])).toEqual(['主代理', '子代理', '工具']);
+    expect(tabForTarget(null)).toBe('skills');
+    expect(tabForTarget('skill:cosyee:browser')).toBe('skills');
+    expect(tabForTarget('delegate:guidance')).toBe('prompt');
+    expect(promptSection('delegate:guidance')).toBe('main');
+    expect(promptSection('global:injection')).toBe('main');
+    expect(promptSection('agent:research')).toBe('sub');
+    expect(promptSection('tool:delegate')).toBe('tool');
+    expect(promptSection('hello:abc')).toBeNull();
+    expect(tabForTarget('hello:abc')).toBe('issues');
+    expect(tabForTarget('memory:abc:main')).toBe('issues');
   });
 
   it('isMemoryView 校验响应结构', () => {

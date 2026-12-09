@@ -40,7 +40,6 @@ import { isErrorReply } from '../delegate/replyCheck.js';
 import { evolveConfig, setOverrideIssueReporter } from '../delegate/texts.js';
 import {
   applyChanges as doApplyChanges,
-  setApprovalHook,
   listChanges as doListChanges,
   listForCli as doListForCli,
   mergeUpstream as doMergeUpstream,
@@ -67,7 +66,6 @@ import { getSourceRepo, isSourceRepo } from '../skillAssets.js';
 import { EVOLVE_SKILL_DIRS, evolveFooter, syncUserSkillBlocks } from './skill.js';
 import { scanMemoryInbox } from './memoryScan.js';
 import { buildMemoryView } from './memoryView.js';
-import { ProposalStore } from './proposals.js';
 import { computeMetrics, staleLeafCount, type MetricsWorkspace } from './metrics.js';
 import { Monitor, jobEndAt, type MonitorSignal } from './monitor.js';
 import { listWorkspaces } from './roots.js';
@@ -241,7 +239,6 @@ export class EvolveService {
   private _enabled: boolean;
   private closed = false;
   readonly helloEvents: HelloEventStore;
-  readonly proposals: ProposalStore;
   readonly upstream: SkillUpstreamManager;
   readonly skillOpt: SkillOptStore;
   private metricsCache: { at: number; value: Promise<EvolveMetrics> } | null = null;
@@ -260,8 +257,6 @@ export class EvolveService {
     this.memoryStateFile = path.join(opts.dataHome, 'evolve', 'memory-state.json');
     this.helloEvents = new HelloEventStore(path.join(opts.dataHome, 'evolve'), this.now);
     this.pruneHelloEvents();
-    this.proposals = new ProposalStore(path.join(opts.dataHome, 'evolve', 'proposals.json'), this.now);
-    setApprovalHook((id, target) => this.proposals.isApproved(id, target));
 
     this.issues = new IssueStore({
       points: new PointRegistry({ factoryDir: factoryGrowthDir(), userDir: userGrowthDir(opts.dataHome) }),
@@ -353,11 +348,6 @@ export class EvolveService {
     this.opts.onEnabledChange?.(next);
     this.opts.broadcast({ t: 'evolve', summary: this.issues.summary() });
     return this._enabled;
-  }
-
-  /** 待审批卡片有变化：复用 evolve 汇总事件让面板刷新 */
-  notifyProposalsChanged(): void {
-    this.opts.broadcast({ t: 'evolve', summary: this.issues.summary() });
   }
 
   /** 按问题的定位点拉出原始记录前后片段（cosyee-evolve trace）；问题不存在返回 null */
@@ -891,7 +881,6 @@ export class EvolveService {
     this.triggerConflicts.close();
     this.closed = true;
     setOverrideIssueReporter(null);
-    setApprovalHook(null);
     this.monitor.stopTimer();
     this.stopMemoryScan();
     this.stopUpstreamTimer();

@@ -20,7 +20,7 @@ import {
   type ReactNode,
 } from 'react';
 import { createPortal } from 'react-dom';
-import type { ContextSkill, EvolveChange, EvolveFileInfo, EvolveIssue, EvolveProposal, EvolveSummary, EvolveTarget, EvolveTargetSummary, IssueLayer, IssueStatus, SkillMode } from '@cosyee/shared';
+import type { ContextSkill, EvolveChange, EvolveFileInfo, EvolveIssue, EvolveSummary, EvolveTarget, EvolveTargetSummary, IssueLayer, IssueStatus, SkillMode } from '@cosyee/shared';
 import { api } from '../../core/api';
 import { Icon } from '../icons/Icon';
 import { LiquidCapsule } from '../motion/LiquidCapsule';
@@ -31,6 +31,7 @@ import { useFocusTrap } from '../sidebar/useFocusTrap';
 import '../context/ContextPanel.css';
 import '../sidebar/Sidebar.css';
 import { Chip, CountBadge, SegmentedControl } from '../kit';
+import { Bar, charsTone } from './Bar';
 import { ChangeCard } from './ChangeCard';
 import { GrowthTab } from './GrowthTab';
 import { Count, IssueRow } from './IssueRow';
@@ -38,9 +39,9 @@ import { MemoryTab } from './MemoryTab';
 import { MetricsTab } from './MetricsTab';
 import { MonitorTab } from './MonitorTab';
 import { NetworkTab } from './NetworkTab';
-import { ProposalsTab } from './ProposalsTab';
+import { PromptTab } from './PromptTab';
 import { SkillsTab } from './SkillsTab';
-import { bugCommand, bugIssues, byLastAt, changeTargets, EVOLVE_COMMAND, ISSUE_STATUS, ISSUE_STATUS_LABEL, isIssueList, RUN_TAB, RUN_TAB_LABEL, STATUS_TAB, TAB_LABEL, targetLabel, type EvolveTab, type IssueListStatus, type RunTab } from './model';
+import { bugCommand, bugIssues, byLastAt, changeTargets, EVOLVE_COMMAND, ISSUE_STATUS, ISSUE_STATUS_LABEL, isIssueList, PROMPT_TAB, PROMPT_TAB_LABEL, promptSection, RUN_TAB, RUN_TAB_LABEL, STATUS_TAB, TAB_LABEL, tabForTarget, targetLabel, type EvolveTab, type IssueListStatus, type PromptTab as PromptSection, type RunTab } from './model';
 import { useLeavingList } from './useLeavingList';
 import './EvolvePanel.css';
 
@@ -51,7 +52,7 @@ export interface EvolvePanelProps {
   rev: number;
   /** 打开后定位到这个对象（点轻提示或右侧栏 Skill 芯片进来时） */
   focusTarget?: string | null;
-  /** 打开时落在哪个一级 tab（缺省「问题」） */
+  /** 打开时落在哪个一级 tab（缺省按 focusTarget 所属部分，没有对象时为 Skill） */
   initialTab?: EvolveTab;
   /** 面板已开时再次跳转的递增序号，用于切页签并选中新对象 */
   focusNonce?: number;
@@ -79,7 +80,7 @@ export interface EvolvePanelProps {
 
 type ListStatus = IssueListStatus;
 /** 当前正在看的具体页（一级 tab 与其子页合并后的键） */
-type SubTab = ListStatus | RunTab | 'proposals' | 'skills' | 'growth' | 'memory';
+type SubTab = ListStatus | RunTab | 'prompt' | 'skills' | 'growth' | 'memory';
 const ALL = '__all__';
 const EMPTY_TEXT: Record<Exclude<ListStatus, 'resolved'>, [string, string]> = {
   open: ['这个对象没有待处理的问题', '运行中发现的慢调用、卡住、重复重试等会汇总在这里。'],
@@ -99,20 +100,6 @@ interface Entry {
   due: boolean;
   chars?: EvolveTargetSummary['chars'];
   upstream: string[];
-}
-
-function Bar({ p, tone, mark, title }: { p: number; tone?: 'accent' | 'warn' | 'danger' | 'dim'; mark?: number; title?: string }) {
-  const v = Math.max(0, Math.min(1, Number.isFinite(p) ? p : 0));
-  return (
-    <span className={`cz-evolve-bar${tone ? ` is-${tone}` : ''}`} title={title}>
-      <span className="cz-evolve-bar__fill" style={{ '--p': v } as CSSProperties} />
-      {mark !== undefined && mark > 0 && mark < 1 && <span className="cz-evolve-bar__mark" style={{ left: `${mark * 100}%` }} />}
-    </span>
-  );
-}
-
-function charsTone(c: NonNullable<EvolveTargetSummary['chars']>) {
-  return c.current > c.limit ? 'danger' : c.current > c.factory ? 'accent' : 'dim';
 }
 
 export function EvolvePanel({
@@ -159,8 +146,9 @@ export function EvolvePanel({
     return () => { alive.current = false; };
   }, []);
 
-  // 一级 tab：问题 / 待审批 / Skill / 自成长 / 记忆 / 运行；「问题」下再按状态筛选，「运行」下再分指标 / 监控 / 网络
-  const [top, setTop] = useState<EvolveTab>(initialTab ?? 'issues');
+  // 一级 tab：Skill / Prompt / 自成长 / 记忆 / 运行 / 问题；Prompt 下分主代理 / 子代理 / 工具，「问题」下按状态筛选，「运行」下分指标 / 监控 / 网络
+  const [top, setTop] = useState<EvolveTab>(initialTab ?? tabForTarget(focusTarget));
+  const [promptTab, setPromptTab] = useState<PromptSection>((focusTarget && promptSection(focusTarget)) || 'main');
   const [issueStatus, setIssueStatus] = useState<ListStatus>('open'); // focusTarget 打开时落在「问题 / 待处理」
   const [runTab, setRunTab] = useState<RunTab>('metrics');
   const tab: SubTab = top === 'issues' ? issueStatus : top === 'run' ? runTab : top;
@@ -169,7 +157,9 @@ export function EvolvePanel({
   useEffect(() => {
     if (focusNonce === lastFocusNonce.current) return;
     lastFocusNonce.current = focusNonce;
-    if (initialTab) setTop(initialTab);
+    setTop(initialTab ?? tabForTarget(focusTarget));
+    const ps = focusTarget ? promptSection(focusTarget) : null;
+    if (ps) setPromptTab(ps);
     if (focusTarget !== undefined) setSel(focusTarget ?? null);
   }, [focusNonce, initialTab, focusTarget]);
   const [summary, setSummary] = useState<EvolveSummary | null>(summaryProp);
@@ -219,21 +209,6 @@ export function EvolvePanel({
     );
   }, []);
 
-  // 待审批：进面板拉一次，服务端推送时再拉；一级 tab 的「待审批」数量与列表都用它
-  const [pending, setPending] = useState<EvolveProposal[] | null>(null);
-  const [pendingErr, setPendingErr] = useState<string | null>(null);
-  const loadPending = useCallback(() => {
-    api.evolveProposals('pending').then(
-      (r) => {
-        if (!alive.current) return;
-        if (r && Array.isArray(r.proposals)) { setPending(r.proposals); setPendingErr(null); }
-        else setPendingErr('返回的数据格式不对');
-      },
-      (e) => { if (alive.current) setPendingErr(errText(e)); },
-    );
-  }, []);
-  useEffect(() => { loadPending(); }, [rev, loadPending]);
-
   // 当前页签的数据：切换时拉一次，服务端推送时静默再拉
   useEffect(() => {
     if (top !== 'issues') return;
@@ -247,19 +222,18 @@ export function EvolvePanel({
   const [metricKick, setMetricKick] = useState(0);
   const [skillKick, setSkillKick] = useState(0);
   const [growthKick, setGrowthKick] = useState(0);
+  const [promptKick, setPromptKick] = useState(0);
   const refreshAll = useCallback(() => {
     if (top === 'issues') {
       loadIssues(issueStatus);
       loadChanges();
-    } else if (top === 'proposals') {
-      loadPending();
-      setSkillKick((n) => n + 1);
-    } else if (top === 'skills') setSkillKick((n) => n + 1);
+    } else if (top === 'prompt') setPromptKick((n) => n + 1);
+    else if (top === 'skills') setSkillKick((n) => n + 1);
     else if (top === 'growth') setGrowthKick((n) => n + 1);
     else if (top === 'memory') setMemKick((n) => n + 1);
     else if (runTab === 'network') setNetKick((n) => n + 1);
     else if (runTab === 'metrics') setMetricKick((n) => n + 1);
-  }, [top, issueStatus, runTab, loadIssues, loadChanges, loadPending]);
+  }, [top, issueStatus, runTab, loadIssues, loadChanges]);
 
   const status: ListStatus | null = top === 'issues' ? issueStatus : null;
   const rawIssues = status ? lists[status] ?? null : null;
@@ -446,7 +420,7 @@ export function EvolvePanel({
 
   return createPortal(
     <div ref={scrimRef} className="cz-evolve__scrim cz-modal-scrim">
-      <div ref={panelRef} className={`cz-evolve cz-modal${top === 'skills' && onStageDock ? ' is-wide' : ''}`} role="dialog" aria-modal="true" aria-label="自我优化" tabIndex={-1}>
+      <div ref={panelRef} className="cz-evolve cz-modal" role="dialog" aria-modal="true" aria-label="自我优化" tabIndex={-1}>
         <header className="cz-evolve__head">
           <div className="cz-evolve__title">
             <span className="cz-evolve__title-ico"><Icon name="wand" size={15} /></span>
@@ -466,7 +440,6 @@ export function EvolvePanel({
               >
                 {TAB_LABEL[t]}
                 {t === 'issues' && issueCount > 0 && <CountBadge className="cz-evolve-seg__n">{issueCount}</CountBadge>}
-                {t === 'proposals' && (pending?.length ?? 0) > 0 && <CountBadge className="cz-evolve-seg__n">{pending!.length}</CountBadge>}
               </button>
             ))}
           </div>
@@ -499,6 +472,17 @@ export function EvolvePanel({
             </div>
           </div>
         )}
+        {top === 'prompt' && (
+          <div className="cz-evolve-subbar">
+            <SegmentedControl
+              size="sm"
+              aria-label="Prompt 子页"
+              value={promptTab}
+              onChange={setPromptTab}
+              items={PROMPT_TAB.map((t) => ({ value: t, label: PROMPT_TAB_LABEL[t] }))}
+            />
+          </div>
+        )}
         {top === 'run' && (
           <div className="cz-evolve-subbar">
             <SegmentedControl
@@ -511,16 +495,21 @@ export function EvolvePanel({
           </div>
         )}
 
-        {top === 'proposals' ? (
-          <ProposalsTab
-            pending={pending}
-            error={pendingErr}
-            kick={skillKick}
+        {top === 'prompt' ? (
+          <PromptTab
+            key={promptTab}
+            section={promptTab}
+            summary={summary}
             rev={rev}
-            label={(t) => targetLabel(summary, t)}
-            onJump={jump}
+            kick={promptKick}
+            focusTarget={focusTarget}
+            focusNonce={focusNonce}
             onNotice={flash}
-            onChanged={loadPending}
+            onJump={jump}
+            onStart={(text) => {
+              onStartInNewSession(text);
+              close();
+            }}
           />
         ) : top === 'skills' ? (
           <SkillsTab
@@ -537,11 +526,7 @@ export function EvolvePanel({
             onOpenStageSession={onOpenStageSession}
             onStageDock={onStageDock}
             stageDock={stageDock}
-            onViewIssues={(target) => {
-              setTop('issues');
-              setIssueStatus('open');
-              setSel(target);
-            }}
+            onJump={jump}
           />
         ) : top === 'growth' ? (
           <GrowthTab kick={growthKick} rev={rev} onNotice={flash} />

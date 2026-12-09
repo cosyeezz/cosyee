@@ -65,7 +65,6 @@ import type { LoginStateResult } from './browser/loginState.js';
 import { SOCIAL_SITES, isSocialPlatform } from './browser/sites.js';
 import { EvolveValidationError } from './evolve/apply.js';
 import { isSkillStageKey } from './evolve/skillOpt.js';
-import { decisionMsgId, renderDecisionMessage } from './evolve/proposals.js';
 import { IssueValidationError } from './evolve/issues.js';
 import { normalizeCliEvent } from './evolve/cliEvents.js';
 import { normalizeHelloEvent } from './evolve/helloEvents.js';
@@ -2093,57 +2092,6 @@ ${body.note.trim()}`;
       }
     }
 
-    if (p === '/api/evolve/proposals') {
-      if (method === 'GET') {
-        const rawStatus = q.get('status');
-        if (rawStatus && rawStatus !== 'pending' && rawStatus !== 'resolved') throw new HttpError(400, 'status 不合法');
-        return sendJson(res, 200, { proposals: evolve.proposals.list((rawStatus as 'pending' | 'resolved' | null) || undefined) });
-      }
-      if (method === 'POST') {
-        const body = await readJson(req);
-        try {
-          const proposal = evolve.proposals.create(body);
-          evolve.notifyProposalsChanged();
-          return sendJson(res, 200, { ok: true, proposal });
-        } catch (e) {
-          if (e instanceof EvolveValidationError) {
-            return sendJson(res, 400, { error: e.message, ...(e.details?.length ? { details: e.details } : {}) });
-          }
-          throw e;
-        }
-      }
-    }
-
-    const decideMatch = /^\/api\/evolve\/proposals\/([^/]+)\/decide$/.exec(p);
-    if (method === 'POST' && decideMatch) {
-      const id = decodeURIComponent(decideMatch[1]!);
-      const body = await readJson(req);
-      let proposal;
-      try {
-        proposal = evolve.proposals.decide(id, body.decisions);
-      } catch (e) {
-        if (e instanceof EvolveValidationError) {
-          return sendJson(res, 400, { error: e.message, ...(e.details?.length ? { details: e.details } : {}) });
-        }
-        throw e;
-      }
-      evolve.notifyProposalsChanged();
-      // 结论发回发起的会话（会话已关闭时 deliverSessionMessage 会按磁盘记录续接）；失败不回滚处理结果
-      let delivered: 'ok' | 'not_found' | 'bad_cwd' | 'error' = 'error';
-      try {
-        delivered = await deps.manager.deliverSessionMessage({
-          toId: proposal.sessionId,
-          text: renderDecisionMessage(proposal),
-          msgId: decisionMsgId(proposal.id),
-          mode: 'next',
-          source: 'system',
-        });
-      } catch {
-        /* 保留 error */
-      }
-      return sendJson(res, 200, { ok: true, proposal, delivered });
-    }
-
     if (method === 'GET' && p.startsWith('/api/evolve/trace/')) {
       const id = decodeURIComponent(p.slice('/api/evolve/trace/'.length));
       const t = evolve.traceIssue(id);
@@ -3913,7 +3861,6 @@ const AGENT_EXACT_ROUTES: ReadonlySet<string> = new Set([
   '/api/evolve/replay-result',
   '/api/evolve/resolve',
   '/api/evolve/triage',
-  '/api/evolve/proposals',
   '/api/evolve/skill-opt',
   '/api/evolve/upstream',
   '/api/evolve/stage-result',

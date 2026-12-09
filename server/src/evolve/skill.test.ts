@@ -103,6 +103,10 @@ describe('cosyee:evolve 插件', () => {
     expect(md).toContain('@growth/<对象 id>/points.json');
     expect(md).not.toContain('{{W}}');
     expect(md).not.toContain('--kind');
+    expect(md).not.toContain('propose');
+
+    const cliText = fs.readFileSync(cliPath, 'utf8');
+    expect(cliText).not.toContain('propose');
 
     const wrapperText = fs.readFileSync(wrapperPath, 'utf8');
     expect(wrapperText).toContain('#!/bin/sh');

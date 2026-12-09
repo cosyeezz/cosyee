@@ -9,7 +9,6 @@ import { encodeCwd } from '../paths.js';
 import {
   EvolveValidationError,
   applyChanges,
-  setApprovalHook,
   listChanges,
   listForCli,
   mergeUpstream,
@@ -22,7 +21,6 @@ import {
   updateChangeVerdicts,
 } from './apply.js';
 import { IssueStore } from './issues.js';
-import { ProposalStore } from './proposals.js';
 import { readCurated } from './memoryScan.js';
 import {
   GLOBAL_LIMIT,
@@ -1060,7 +1058,6 @@ describe('软上限、规范配置、自装 skill 与 @growth', () => {
 
   afterEach(() => {
     setUserSkillConfigDir(null);
-    setApprovalHook(null);
   });
 
   it('skill 超警示线时照常写入，change 与结果带 overLimits（字数 / 规则）', () => {
@@ -1151,58 +1148,32 @@ describe('软上限、规范配置、自装 skill 与 @growth', () => {
     expect(isBuiltinTarget('skill:user:mytool')).toBe(false);
   });
 
-  it('审批钩子接上待审批卡片后：处理且有采纳条目才放行改自装原件', () => {
-    const file = '@userskill/mytool/SKILL.md';
-    const abs = path.join(userSkillsRoot, 'skills', 'mytool', 'SKILL.md');
-    const before = fs.readFileSync(abs, 'utf8').replace(/\r\n/g, '\n');
-    const store = new ProposalStore(path.join(changesDir, '..', 'proposals.json'));
-    setApprovalHook((id, target) => store.isApproved(id, target));
-    const card = store.create({ sessionId: 's1', target: 'skill:user:mytool', summary: ['x'], items: [{ id: 'a', title: 't' }] });
-    const input = { files: [{ file, before, after: `${before}extra\n` }], reasons: [], issueIds: [], proposalId: card.id };
-    expect(() => applyChanges(input, issues, { changesDir })).toThrow(/已批准/);
-    store.decide(card.id, [{ itemId: 'a', verdict: 'adopt' }]);
-    expect(applyChanges(input, issues, { changesDir }).proposalId).toBe(card.id);
-  });
-
-  it('改自装 skill 原件：不带 / 带未批准 proposalId 被拒；钩子批准后写入并记录 proposalId', () => {
+  it('改自装 skill 原件：不带 proposalId 也能写入自装原件并支持 revert', () => {
     const file = '@userskill/mytool/SKILL.md';
     const abs = path.join(userSkillsRoot, 'skills', 'mytool', 'SKILL.md');
     const before = fs.readFileSync(abs, 'utf8').replace(/\r\n/g, '\n');
     const input = { files: [{ file, before, after: `${before}extra\n` }], reasons: ['结构评估'], issueIds: [] };
-    expect(() => applyChanges(input, issues, { changesDir })).toThrow('改自装 skill 原件需要已批准的待审批卡片 id');
-    expect(() => applyChanges({ ...input, proposalId: 'p1' }, issues, { changesDir })).toThrow(/已批准的待审批卡片 id/);
-    expect(() => applyChanges({ ...input, proposalId: 'p1' }, issues, { changesDir, isApprovedProposal: () => false })).toThrow(/已批准/);
-    expect(fs.readFileSync(abs, 'utf8').replace(/\r\n/g, '\n')).toBe(before);
 
-    const seen: [string, string][] = [];
-    const change = applyChanges({ ...input, proposalId: 'p1' }, issues, {
-      changesDir,
-      isApprovedProposal: (id, target) => {
-        seen.push([id, target]);
-        return id === 'p1';
-      },
-    });
-    expect(seen).toEqual([['p1', 'skill:user:mytool']]);
-    expect(change.proposalId).toBe('p1');
+    const change = applyChanges(input, issues, { changesDir });
     expect(fs.readFileSync(abs, 'utf8').replace(/\r\n/g, '\n')).toBe(`${before}extra\n`);
     // 新建 references/*.md 允许，其它路径与删除不允许
     expect(() =>
-      applyChanges({ files: [{ file: '@userskill/mytool/notes.md', before: '', after: 'x' }], reasons: [], issueIds: [], proposalId: 'p1' }, issues, { changesDir, isApprovedProposal: () => true }),
+      applyChanges({ files: [{ file: '@userskill/mytool/notes.md', before: '', after: 'x' }], reasons: [], issueIds: [] }, issues, { changesDir }),
     ).toThrow(/不允许新建/);
-    applyChanges({ files: [{ file: '@userskill/mytool/references/b.md', before: '', after: 'b' }], reasons: [], issueIds: [], proposalId: 'p1' }, issues, { changesDir, isApprovedProposal: () => true });
+    applyChanges({ files: [{ file: '@userskill/mytool/references/b.md', before: '', after: 'b' }], reasons: [], issueIds: [] }, issues, { changesDir });
     // 越权路径与第三方 skill
     expect(resolveEvolveFile('@userskill/mytool/../x.md')).toBeNull();
     expect(resolveEvolveFile('@userskill/thirdparty/SKILL.md')).toBeNull();
-    // revert 不需要审批
+    // revert
     const reverted = revertChange(change.id, issues, { changesDir });
     expect(reverted.revertedAt).toBeDefined();
     expect(fs.readFileSync(abs, 'utf8').replace(/\r\n/g, '\n')).toBe(before);
   });
 
-  it('@growth 写入 points.json / spec.json：合法声明通过，非法声明被拒', () => {
+  it('@growth 写入 points.json / spec.json：不带 proposalId 合法声明通过，非法声明被拒', () => {
     const point = { id: 'mytool.miss', trigger: '没命中', fields: [{ name: 'query', required: true, validator: 'non_empty' }], dedupe: ['query'], footer: '' };
     const apply = (file: string, after: string, before = '') =>
-      applyChanges({ files: [{ file, before, after }], reasons: ['声明'], issueIds: [], proposalId: 'approved' }, issues, { changesDir });
+      applyChanges({ files: [{ file, before, after }], reasons: ['声明'], issueIds: [] }, issues, { changesDir });
     const pointsFile = '@growth/skill:user:mytool/points.json';
     const c = apply(pointsFile, JSON.stringify({ points: [point] }));
     expect(c.files[0]).toMatchObject({ file: pointsFile, created: true });
@@ -1213,14 +1184,12 @@ describe('软上限、规范配置、自装 skill 与 @growth', () => {
 
     // 非法：未知校验器、sys.* 保留点、顶层结构、JSON 语法
     const bad = (obj: unknown) => JSON.stringify(obj);
-    expect(() => apply('@growth/skill:user:mytool/spec.json', 'nope')).toThrow(/已批准/);
+    expect(() => apply('@growth/skill:user:mytool/spec.json', 'nope')).toThrow(/JSON/);
     expect(() => apply(pointsFile, bad({ points: [{ ...point, fields: [{ name: 'query', required: true, validator: 'regex' }] }] }), JSON.stringify({ points: [] }))).toThrow(/未知校验器/);
     expect(() => apply(pointsFile, bad({ points: [{ ...point, id: 'sys.slow_call' }] }), JSON.stringify({ points: [] }))).toThrow(/保留点/);
     expect(() => apply(pointsFile, bad([point]), JSON.stringify({ points: [] }))).toThrow(/points/);
     // spec 校验
     const specFile = '@growth/skill:cosyee:browser/spec.json';
-    expect(() => apply(specFile, bad(SPEC))).toThrow(/已批准/);
-    setApprovalHook((id, target) => id === 'approved' && target === 'skill:cosyee:browser');
     expect(() => apply(specFile, bad({ ...SPEC, type: 'weird' }))).toThrow(/type/);
     expect(() => apply(specFile, bad({ ...SPEC, sectionMax: 'a' }))).toThrow(/sectionMax/);
     apply(specFile, bad(SPEC));
@@ -1229,7 +1198,7 @@ describe('软上限、规范配置、自装 skill 与 @growth', () => {
     expect(resolveEvolveFile('@growth/skill:cosyee:browser/other.json', { growthDir: growthDir() })).toBeNull();
     expect(resolveEvolveFile('@growth/skill:cosyee:nope/spec.json', { growthDir: growthDir() })).toBeNull();
     expect(resolveEvolveFile('@growth/skill:cosyee:browser/spec.json')).toBeNull();
-    expect(() => applyChanges({ files: [{ file: specFile, before: bad(SPEC), after: '', delete: true }], reasons: [], issueIds: [], proposalId: 'approved' }, issues, { changesDir })).toThrow(/不允许删除/);
+    expect(() => applyChanges({ files: [{ file: specFile, before: bad(SPEC), after: '', delete: true }], reasons: [], issueIds: [] }, issues, { changesDir })).toThrow(/不允许删除/);
   });
 
   it('非 skill 对象的硬上限不变：hello/global.md 超 300 字仍被拒，delegate 提示词超预算仍被拒', () => {

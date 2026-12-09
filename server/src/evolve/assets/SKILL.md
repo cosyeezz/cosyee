@@ -16,7 +16,6 @@ description: 人工发起的内置能力优化、记忆整理与代码问题修�
 - `{{W}} merge <file> <merged-content-file>`：提交出厂更新的三方合并结果并推进底稿
 - `{{W}} report --point <上报点> --<字段> …`：按上报点声明记录一条问题（skill 页脚与提示词尾部用它上报，优化流程本身一般不用）
 - `{{W}} trace <问题id>`：按定位点拉出原始调用前后的记录片段；旧记录显示「无定位点」
-- `{{W}} propose --file <proposal.json>`：把方案写成面板「待审批」卡片；用户在面板批准后，结论会作为一条消息发回本会话
 - `{{W}} replay-result <changeId|hello:<wsKey>> <结果.json>`：把回放评测结论写进变更（`hello:<wsKey>` = 该项目知识最近一次变更）
 - `{{W}} upstream [--json]`：查看上游 skill-creator 生效版本与目录绝对路径
 - `{{W}} skill-opt --target <对象> [--json]`：读取 Skill 五阶段状态与程序结构检查项
@@ -98,7 +97,7 @@ description: 人工发起的内置能力优化、记忆整理与代码问题修�
 
 计划模式里没有向用户提问的工具，进去只能直接出方案。收集并归类完毕后，有拿不准、需要用户定的点，先在普通回复里和用户沟通清楚，再**进入计划模式**（调用 `EnterPlanMode`）起草优化方案；没有待定点就直接进入。线稿图在计划模式里作为方案第 6 节画。完成后调用 `ExitPlanMode` 请求用户审批。当前会话没有 `EnterPlanMode` 工具时，直接在回复中给出同结构方案并等待用户批准。未经用户批准，不得执行写入。
 
-方案定稿后同时运行 `{{W}} propose --file <proposal.json>` 写成待审批卡片（每条改动一项，带三行摘要与证据），用户可在会话里直接批准，也可在面板勾选批准；面板批准的结论会作为消息发回本会话，收到后按其中的条目执行第五节。
+方案由 `ExitPlanMode` 请求用户批准（没有该工具时在回复里给出方案并等用户批准），用户可在会话里整体或按条目编号部分批准，批准后按第五节执行。
 
 方案按以下结构撰写（全中文）：
 
@@ -247,7 +246,7 @@ description: 人工发起的内置能力优化、记忆整理与代码问题修�
 
 - **不得直接编辑 assets 文件**：优化模式下无论用户目录还是源码仓库里的 assets 文件，一律禁止用文件编辑工具直接写入，必须通过 `{{W}} apply` 或 `{{W}} merge` 走服务端校验落盘；`bug` 模式只改源码实现与测试，不直接手改用户副本。
 - **不得用 apply 改 `cosyee:evolve` 本身或校验器**：evolve 只能做结构评估出方案，批准后走 bug 模式改源码 assets 并提交。
-- **用户自装 skill 只在人工发起的结构评估里改**：须经待审批卡片批准，apply 带卡片 id；第三方插件 skill 不改。
+- **用户自装 skill 只在人工发起的结构评估里改**：须经用户在本会话里确认后再 `apply`；第三方插件 skill 不改。
 - **优化模式下不得修改代码与协议契约**：只改 Schema 提示部分和收紧约束；代码/契约问题记在「不改的问题及去向」中。
 - **不得写入敏感信息**：严禁把验证码、密码、API 密钥、Token、Cookie、个人隐私或私有内网地址写入任何技能、提示词或知识文件。
 - **模型可见文本不写品牌名**：正文中统一使用「本应用」「本工具」等中性表述；`cosyee:`、`cosyee-evolve`、`mcp__cosyee__delegate` 等机器标识可保留。
@@ -325,7 +324,7 @@ description: 人工发起的内置能力优化、记忆整理与代码问题修�
   - 读上游 `SKILL.md` 的 `### Skill Writing Guide` 与最佳实践要点，结合 `{{W}} skill-opt --target <target> --json` 里的程序检查项。
   - 只写回 `by: "model"` 的模型判定项（程序项由服务端自动重算并合并，任一程序项为 `false` 时阶段记为 `issue`）：第三人称表述、无时效性信息、术语前后一致、不给过多等价选项；同时判定结构模式 `pattern`（`single` / `guide` / `domain` / `conditional`）。
   - 必含模型项 `desc_fit`（描述与正文契合），逐条对照正文：正文覆盖的场景或能力描述里没写 → `false`；描述承诺了正文没有支撑的能力 → `warn`；正文里的分流规则（某类请求交给别的 skill）描述里没写 → `false`。`value` 列出缺失项。
-  - 判定的 `pattern` 与 `list` 里的规范类型不同（或还没有规范配置）时，用 `{{W}} propose` 提一条写 `@growth/<target>/spec.json`（只填 `type`）的待审批卡片；批准后用 `{{W}} apply` 写入，changes.json 顶层带该卡片的 `proposalId`。批准前仍按原类型检查。
+  - 判定的 `pattern` 与 `list` 里的规范类型不同（或还没有规范配置）时，在对话里说明拟改的规范类型，用户确认后用 `{{W}} apply` 写 `@growth/<target>/spec.json`（只填 `type`）。确认前仍按原类型检查。
 - **`cases`（准备用例）**：
   - 读上游 `SKILL.md` 的 `### Test Cases`。
   - 优先运行 `{{W}} list --target <target> --json` 从该对象历史上报问题提炼用例（`source: "report"`，附 `issueId`），不足再按上游方法补齐（`source: "official"`），总数至少 3 个。

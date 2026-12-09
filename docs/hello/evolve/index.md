@@ -4,7 +4,6 @@
 - 指标：hello 查询、知识库使用率 → metrics.md
 - 面板页签、阶段对话右栏、侧栏自我优化组、词级 diff、dev 预览 → panel.md
 - apply 预算、路径前缀、spec 软上限 → structure.md
-- 待审批卡片、decide 回投 → proposals.md
 - 成长名单、上报页脚 → growth.md
 - CLI 信封、冷却、执行日志 → cli-envelope.md
 - Skill 五阶段、上游、触发评估、隐藏会话、最大化、阶段会话列表 → skill-opt.md

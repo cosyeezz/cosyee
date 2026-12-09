@@ -19,8 +19,9 @@
   position: relative;
   display: flex;
   flex-direction: column;
-  width: min(1280px, calc(100vw - 28px));
-  height: min(860px, calc(100dvh - 28px));
+  /* 各页签同一尺寸（按 Skill 页三列与阶段对话所需），切页签不再变大变小 */
+  width: min(1680px, calc(100vw - 28px));
+  height: min(960px, calc(100dvh - 28px));
   border: 1px solid var(--border-strong);
   border-radius: var(--r-lg);
   background: var(--mat-pop);
@@ -32,11 +33,6 @@
   line-height: 1.45;
   overflow: clip;
   outline: none;
-}
-/* Skill 页右侧多一栏阶段对话：面板放宽放高 */
-.cz-evolve.is-wide {
-  width: min(1680px, calc(100vw - 28px));
-  height: min(960px, calc(100dvh - 28px));
 }
 .cz-evolve code { font-family: var(--font-mono); font-size: .92em; color: var(--text-2); }
 .cz-evolve button { font: inherit; }
@@ -518,6 +514,47 @@
 .cz-evolve-sec__empty { padding: 10px 12px; border: 1px dashed var(--border); border-radius: var(--r-sm); color: var(--text-3); font-size: 12px; }
 .cz-evolve-sec__foot { display: flex; justify-content: flex-end; margin-top: 6px; }
 
+/* ───── Prompt 页 ───── */
+.cz-evolve-prompt__desc { color: var(--text-2); font-size: 12px; }
+.cz-evolve-prompt__files { display: flex; flex-direction: column; gap: 6px; }
+.cz-evolve-pfile, .cz-evolve-prompt__hist {
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: color-mix(in srgb, var(--text) 2%, transparent);
+  overflow: clip;
+}
+.cz-evolve-pfile__head {
+  width: 100%;
+  min-height: 34px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+}
+.cz-evolve-pfile__head:hover { background: var(--bg-hover); }
+.cz-evolve-pfile__name { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 550; }
+.cz-evolve-pfile__n { margin-left: auto; flex: none; color: var(--text-3); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+.cz-evolve-pfile__body {
+  margin: 0;
+  max-height: 360px;
+  overflow: auto;
+  padding: 10px 12px;
+  border-top: 1px solid var(--border);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--text-2);
+}
+.cz-evolve-prompt__hist .cz-evolve-changes { padding: 8px; border-top: 1px solid var(--border); }
+.cz-evolve-tissues__empty { padding: 2px 0 4px; font-size: 12px; }
+
 /* ───── 运行监控 ───── */
 .cz-evolve-mon__bar { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
 .cz-evolve-mon__hint { color: var(--text-3); font-size: 12px; }
@@ -650,5 +687,5 @@ dd.cz-evolve-net__cands { margin-top: 0; }
   .cz-evolve__foot { justify-content: flex-end; }
 }
 @media (max-width: 600px) {
-  .cz-evolve, .cz-evolve.is-wide { width: calc(100vw - 16px); height: calc(100dvh - 16px); }
+  .cz-evolve { width: calc(100vw - 16px); height: calc(100dvh - 16px); }
 }

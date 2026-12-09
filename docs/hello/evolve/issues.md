@@ -61,7 +61,7 @@ paths:
 - 提示词尾部 exec_issue 段：文字 `execIssueText('sub'|'main', cli)`（`server/src/delegate/texts.ts`）。子代理由 `agentSystemPrompt(agent, evolveCli)` 在全局偏好之后追加，`DelegateJobs` 的 `evolveEnabled()` 为真且 `currentEvolveWrapper()` 已生成时才传，各后端（claude / codex / pi / acp 系）都吃 `BackendRunOptions.systemPrompt`，所以都有；主会话由 `runner.ts` 的 `reportPrompt(enabled)` 经 `buildArgs` 的 `reportPrompt` 追加到 `--append-system-prompt` 末尾，开关在进程启动时冻结。对象可填 `skill:cosyee:<名>`、`tool:<工具名>`、`delegate:guidance`、`agent:<类型>`（主会话版多后两项说明）；填错由服务端返回可选列表。系统提示词面板的 `app:report` 段对应此文字，系统说明与委派指引里不再有「问题反馈」/ report-issue 句。
 - 包装脚本路径：服务端 `currentEvolveWrapper()` 由 `ensureEvolvePlugin` 设置，没设置时不追加上报段。旧版 guidance.md 覆盖里残留的 report-issue 分节与 `{{REPORT_ISSUE}}` 占位符由 `migrateGuidance` 读取时丢掉。
 - hello CLI 的 `miss` 上报 kind `kb_miss`（带 `COSYEE_SESSION_ID`）；老数据里 `hello:` 下标题以「知识库未命中：」开头的 `doc_mismatch` 在 `IssueStore.load` 迁成 `kb_miss` 并重算 key。
-- evolve 正文（`assets/SKILL.md`）含 `report --point` / `trace` / `propose` / `upstream` / `skill-opt` / `trigger-eval` / `stage-result` 命令表、`skill:<target> stage:<key>` 模式分流、第十节「上报点定制」（`@growth/<对象 id>/points.json`）与第十一节「Skill 优化五阶段」（薄适配层，见 skill-opt.md）；渲染走通用 `renderSkillDir`，assets 下 `references/` 随之复制，bundle 脚本整目录复制 assets 与 `upstream/`。
+- evolve 正文（`assets/SKILL.md`）含 `report --point` / `trace` / `upstream` / `skill-opt` / `trigger-eval` / `stage-result` 命令表、`skill:<target> stage:<key>` 模式分流、第十节「上报点定制」（`@growth/<对象 id>/points.json`）与第十一节「Skill 优化五阶段」（薄适配层，见 skill-opt.md）；审批在 evolve 会话内通过对话完成（`ExitPlanMode` / 用户回复），渲染走通用 `renderSkillDir`，assets 下 `references/` 随之复制，bundle 脚本整目录复制 assets 与 `upstream/`。
 - `stripEvolveFooter` 认新「## 上报」与旧「## 问题记录」两种页脚；委派子代理注入 skill 时只去旧版（见 growth.md）。
 
 ## 子代理质量信号（source=job）

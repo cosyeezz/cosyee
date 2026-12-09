@@ -227,7 +227,6 @@ function usage(exitCode = 0) {
     '  merge <file> <merged-content-file> [--json]   合并出厂更新并推进底稿',
     '  report --point <上报点> --<字段> <值> … [--job <任务 id>] [--json]',
     '                                                按上报点声明记录一条问题（字段随上报点而定，如 exec_issue 要 --target --what --evidence）；sys.* 是系统信号，不能上报',
-    '  propose --file <card.json> [--json]           提交待审批卡片（会话取自 COSYEE_SESSION_ID），用户在面板处理后结论发回本会话',
     '  trace <问题id> [--json]                       拉出问题定位点前后的原始记录片段（无定位点的旧记录只列证据里的会话与时间）',
     '  replay-result <changeId|hello:<wsKey>> <结果 JSON 文件或 JSON 文本> [--json]',
     '                                                把回放评测结论写进变更（hello:<wsKey> = 该知识库最近一次变更）',
@@ -264,7 +263,6 @@ if (
   cmd !== 'report' &&
   cmd !== 'replay-result' &&
   cmd !== 'trace' &&
-  cmd !== 'propose' &&
   cmd !== 'stage-result' &&
   cmd !== 'trigger-eval' &&
   cmd !== 'skill-opt' &&
@@ -691,46 +689,6 @@ async function main() {
     }
     const it = data.issue;
     console.log(\`已记录问题 \${it.id}（\${it.target}，上报点 \${it.point}，累计 \${it.count} 次\${it.severe ? '，严重' : ''}）。\`);
-    return;
-  }
-
-  if (cmd === 'propose') {
-    let filePath;
-    for (let i = 1; i < rest.length; i++) {
-      const a = rest[i];
-      if (a === '--file') filePath = rest[++i];
-      else if (a.startsWith('--file=')) filePath = a.slice(7);
-      else {
-        process.stderr.write(\`未知参数：\${a}\\n\`);
-        usage(2);
-      }
-    }
-    if (!filePath) {
-      process.stderr.write('用法: cosyee-evolve propose --file <card.json> [--json]\\n');
-      process.exit(2);
-    }
-    const sessionId = process.env.COSYEE_SESSION_ID;
-    if (!sessionId) {
-      process.stderr.write('缺少 COSYEE_SESSION_ID 环境变量：待审批卡片要知道把结论发回哪个会话，请在会话内运行本命令。\\n');
-      process.exit(2);
-    }
-    let payload;
-    try {
-      payload = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-    } catch (e) {
-      process.stderr.write(\`读取或解析 \${filePath} 失败：\${e instanceof Error ? e.message : String(e)}\\n\`);
-      process.exit(2);
-    }
-    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
-      process.stderr.write('卡片文件必须是 JSON 对象。\\n');
-      process.exit(2);
-    }
-    const data = await callApi('POST', '/api/evolve/proposals', { ...payload, sessionId });
-    if (jsonOut) {
-      console.log(JSON.stringify(data, null, 2));
-      return;
-    }
-    console.log(data?.proposal?.id || '');
     return;
   }
 

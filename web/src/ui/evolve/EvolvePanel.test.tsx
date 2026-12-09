@@ -4,6 +4,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type { EvolveIssue, EvolveMemoryView, EvolveSummary } from '@cosyee/shared';
 import { EvolvePanel } from './EvolvePanel';
+import type { EvolveTab } from './model';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -62,6 +63,8 @@ const props = () => ({
   onClose: vi.fn(),
   onJumpSession: vi.fn(() => true),
   onStartInNewSession: vi.fn(),
+  /** 旧用例都从「问题」页起步；测默认落点的用例显式传 undefined */
+  initialTab: 'issues' as EvolveTab | undefined,
 });
 
 describe('EvolvePanel', () => {
@@ -395,7 +398,7 @@ describe('EvolvePanel', () => {
     await flush();
 
     const memBtn = topTab('记忆');
-    expect(q('.cz-evolve-seg__btn').indexOf(memBtn)).toBe(4);
+    expect(q('.cz-evolve-seg__btn').indexOf(memBtn)).toBe(3);
 
     act(() => { memBtn.click(); });
     await flush();
@@ -487,102 +490,79 @@ describe('EvolvePanel', () => {
     expect(urls.some((u) => u.includes('issues'))).toBe(false);
   });
 
-  it('一级 tab 为 6 个，「问题」「待审批」带数量；刷新「待审批」数量随进面板拉取', async () => {
-    const proposal = {
-      id: 'p1', createdAt: Date.now() - 60_000, sessionId: 's-1', target: 'skill:user:foo', summary: ['改了一处措辞'],
-      items: [{ id: 'a', title: '收紧描述', evidence: {} }], issueIds: [], status: 'pending', decisions: [],
-    };
+  it('一级 tab 为 6 个，顺序 Skill / Prompt / 自成长 / 记忆 / 运行 / 问题，「问题」带数量；不带对象时落在 Skill', async () => {
     stubFetch((url) => {
-      if (url.includes('/api/evolve/proposals')) return { ok: true, status: 200, body: { proposals: [proposal] } };
       if (url.includes('/api/evolve/issues')) return { ok: true, status: 200, body: { issues: [issue], summary } };
       return { ok: true, status: 200, body: { changes: [] } };
     });
-    mount(<EvolvePanel summary={summary} {...props()} />);
+    mount(<EvolvePanel summary={summary} {...props()} initialTab={undefined} />);
     await flush();
     const tabs = q('.cz-evolve-seg__btn');
-    expect(tabs.map((b) => b.textContent!.replace(/\d+$/, ''))).toEqual(['问题', '待审批', 'Skill', '自成长', '记忆', '运行']);
-    expect(tabs[0]!.querySelector('.ui-count-badge')!.textContent).toBe('4');
-    expect(tabs[1]!.querySelector('.ui-count-badge')!.textContent).toBe('1');
-    // 默认落在「问题 / 待处理」
-    expect(statusChip('待处理').getAttribute('aria-checked')).toBe('true');
-    // 键盘：向右切到「待审批」
+    expect(tabs.map((b) => b.textContent!.replace(/\d+$/, ''))).toEqual(['Skill', 'Prompt', '自成长', '记忆', '运行', '问题']);
+    expect(tabs[5]!.querySelector('.ui-count-badge')!.textContent).toBe('4');
+    expect(topTab('Skill').getAttribute('aria-selected')).toBe('true');
+    // 键盘：向右切到「Prompt」
     act(() => {
       tabs[0]!.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
     });
-    expect(topTab('待审批').getAttribute('aria-selected')).toBe('true');
+    expect(topTab('Prompt').getAttribute('aria-selected')).toBe('true');
+    // 切页签不改面板尺寸类
+    expect(document.querySelector('.cz-evolve')!.className).toBe('cz-evolve cz-modal');
   });
 
-  it('「待审批」页：卡片摘要、逐条结论、全部选完才能提交，提交后按 delivered 提示', async () => {
-    const proposal = {
-      id: 'p1', createdAt: Date.now() - 60_000, sessionId: 's-1', target: 'skill:user:foo',
-      summary: ['收紧 foo 的描述', '第二行说明', '第三行说明'],
-      items: [
-        { id: 'a', title: '收紧描述', evidence: { diff: '@@ -1,1 +1,1 @@\n-使用 pnpm\n+使用 npm', rules: '规则甲' } },
-        { id: 'b', title: '删除旧节', evidence: {} },
-      ],
-      issueIds: [], status: 'pending', decisions: [],
-    };
-    const posted: unknown[] = [];
-    stubFetch((url, init) => {
-      if (url.includes('/decide')) { posted.push(JSON.parse(String(init?.body))); return { ok: true, status: 200, body: { ok: true, proposal: { ...proposal, status: 'resolved' }, delivered: 'ok' } }; }
-      if (url.includes('/api/evolve/proposals')) return { ok: true, status: 200, body: { proposals: [proposal] } };
-      if (url.includes('/api/evolve/issues')) return { ok: true, status: 200, body: { issues: [], summary } };
+  it('「Prompt」页：子页 主代理 / 子代理 / 工具，对象各自的上报与文件，「优化」新建会话发 /cosyee:evolve <对象>', async () => {
+    const pIssue: EvolveIssue = { ...issue, id: 'p1', target: 'delegate:guidance', title: '委派指引没写清何时用 verify' };
+    const aIssue: EvolveIssue = { ...issue, id: 'p2', target: 'agent:research', title: '同一个文件反复读取' };
+    const listed: string[] = [];
+    stubFetch((url) => {
+      if (url.includes('/api/evolve/issues')) return { ok: true, status: 200, body: { issues: [issue, pIssue, aIssue], summary } };
+      if (url.includes('/api/evolve/list')) {
+        const t = new URL(url, 'http://x').searchParams.get('target')!;
+        listed.push(t);
+        return { ok: true, status: 200, body: { issues: [], files: [{ target: t, file: `${t}.md`, path: `/a/${t}.md`, content: `正文 ${t}`, chars: 20, factoryChars: 18, charLimit: 100, rules: 1, factoryRules: 1, ruleLimit: 10 }] } };
+      }
       return { ok: true, status: 200, body: { changes: [] } };
     });
     const p = props();
-    mount(<EvolvePanel summary={summary} {...p} />);
+    mount(<EvolvePanel summary={summary} {...p} initialTab="prompt" />);
     await flush();
-    act(() => { topTab('待审批').click(); });
+    expect(q('.cz-evolve-subbar .ui-seg__item').map((b) => b.textContent)).toEqual(['主代理', '子代理', '工具']);
+    // 主代理：默认选中第一个对象，只列它自己的上报
+    expect(document.querySelector('.cz-evolve-target code')!.textContent).toBe('delegate:guidance');
+    const main = document.querySelector('.cz-evolve__main')!.textContent!;
+    expect(main).toContain('委派指引没写清何时用 verify');
+    expect(main).not.toContain('重复执行同一条命令');
+    expect(listed).toContain('delegate:guidance');
+    // 文件卡片默认折叠，展开看到正文
+    const head = document.querySelector<HTMLButtonElement>('.cz-evolve-pfile__head')!;
+    expect(head.textContent).toContain('已改动');
+    act(() => { head.click(); });
+    expect(document.querySelector('.cz-evolve-pfile__body')!.textContent).toBe('正文 delegate:guidance');
+    // 子代理子页
+    act(() => { q('.cz-evolve-subbar .ui-seg__item').find((b) => b.textContent === '子代理')!.click(); });
     await flush();
-    const card = document.querySelector('.cz-evolve-proposal')!;
-    expect(card.textContent).toContain('收紧 foo 的描述');
-    expect(card.textContent).toContain('2 条');
-    const submit = () => [...card.querySelectorAll<HTMLButtonElement>('.cz-evolve-proposal__foot .ui-btn')].find((b) => b.textContent?.startsWith('提交结论'))!;
-    expect(submit().textContent).toBe('提交结论 0/2');
-    expect(submit().disabled).toBe(true);
-    expect(submit().classList.contains('ui-btn--primary')).toBe(true);
-
-    // 证据默认折叠，展开后看到 diff（词级高亮）与规则
-    const ev = card.querySelector<HTMLButtonElement>('.cz-evolve-evidence__btn')!;
-    expect(ev.getAttribute('aria-expanded')).toBe('false');
-    act(() => { ev.click(); });
-    expect(ev.getAttribute('aria-expanded')).toBe('true');
-    expect(card.querySelector('.cz-evolve-diff__w')).not.toBeNull();
-    expect(card.textContent).toContain('规则甲');
-
-    // 选「改后采纳」出现说明输入框
-    const items = card.querySelectorAll('.cz-evolve-pitem');
-    const pick = (i: number, label: string) => act(() => {
-      [...items[i]!.querySelectorAll<HTMLButtonElement>('[role="radio"]')].find((b) => b.textContent === label)!.click();
-    });
-    pick(0, '改后采纳');
-    expect(items[0]!.querySelector('input.ui-input')).not.toBeNull();
-    const input = items[0]!.querySelector<HTMLInputElement>('input.ui-input')!;
-    act(() => {
-      const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
-      set.call(input, '把「收紧」改成「精简」');
-      input.dispatchEvent(new Event('input', { bubbles: true }));
-    });
-    expect(submit().disabled).toBe(true);
-    pick(1, '拒绝');
-    expect(submit().textContent).toBe('提交结论 2/2');
-    expect(submit().disabled).toBe(false);
-
-    await act(async () => { submit().click(); await Promise.resolve(); await Promise.resolve(); });
-    await flush();
-    expect(posted).toEqual([{ decisions: [{ itemId: 'a', verdict: 'adopt_modified', note: '把「收紧」改成「精简」' }, { itemId: 'b', verdict: 'reject' }] }]);
-    expect(document.querySelector('.cz-evolve__notice')!.textContent).toBe('已发回原会话');
+    expect(document.querySelector('.cz-evolve-target code')!.textContent).toBe('agent:research');
+    expect(document.querySelector('.cz-evolve__main')!.textContent).toContain('同一个文件反复读取');
+    // 「优化」：新建会话并关闭面板
+    const btn = q('.cz-evolve__foot .cz-evolve-btn').find((b) => b.textContent?.startsWith('优化'))!;
+    act(() => { btn.click(); });
+    expect(p.onStartInNewSession).toHaveBeenCalledWith('/cosyee:evolve agent:research');
   });
 
-  it('「待审批」页空状态', async () => {
-    stubFetch((url) => url.includes('/api/evolve/proposals')
-      ? { ok: true, status: 200, body: { proposals: [] } }
-      : { ok: true, status: 200, body: { issues: [], summary } });
-    mount(<EvolvePanel summary={summary} {...props()} />);
+  it('按对象打开：提示词类对象落到 Prompt 对应子页，其他对象落到「问题」', async () => {
+    stubFetch((url) => (url.includes('/api/evolve/issues')
+      ? { ok: true, status: 200, body: { issues: [], summary } }
+      : url.includes('/api/evolve/list') ? { ok: true, status: 200, body: { issues: [], files: [] } } : { ok: true, status: 200, body: { changes: [] } }));
+    mount(<EvolvePanel summary={summary} {...props()} initialTab={undefined} focusTarget="tool:delegate" />);
     await flush();
-    act(() => { topTab('待审批').click(); });
+    expect(topTab('Prompt').getAttribute('aria-selected')).toBe('true');
+    expect(q('.cz-evolve-subbar .ui-seg__item').find((b) => b.getAttribute('data-state') === 'on')!.textContent).toBe('工具');
+    expect(document.querySelector('.cz-evolve-target code')!.textContent).toBe('tool:delegate');
+    act(() => root!.unmount());
+    host!.remove();
+    mount(<EvolvePanel summary={summary} {...props()} initialTab={undefined} focusTarget="hello:abc" />);
     await flush();
-    expect(document.querySelector('.cz-evolve-state__title')!.textContent).toBe('没有待审批的改动');
+    expect(topTab('问题').getAttribute('aria-selected')).toBe('true');
   });
 
   const metric = (actual: number, limit?: number) => ({ actual, ...(limit !== undefined ? { limit } : {}), over: limit !== undefined && actual > limit });
@@ -675,7 +655,6 @@ describe('EvolvePanel', () => {
       ] } };
     }
     if (url.includes('/api/evolve/growth/overview')) return { ok: true, status: 200, body: overview };
-    if (url.includes('/api/evolve/proposals')) return { ok: true, status: 200, body: { proposals: [] } };
     if (url.includes('/api/evolve/issues')) return { ok: true, status: 200, body: { issues: [issue], summary } };
     return { ok: true, status: 200, body: { changes: [] } };
   });
@@ -832,7 +811,7 @@ describe('EvolvePanel', () => {
   it('「自成长」页空状态', async () => {
     stubFetch((url) => url.includes('/growth/overview')
       ? { ok: true, status: 200, body: { points: [], notes: [], knowledge: [], sourceMode: false } }
-      : url.includes('/api/evolve/issues') ? { ok: true, status: 200, body: { issues: [], summary } } : { ok: true, status: 200, body: { proposals: [] } });
+      : url.includes('/api/evolve/issues') ? { ok: true, status: 200, body: { issues: [], summary } } : { ok: true, status: 200, body: { changes: [] } });
     mount(<EvolvePanel summary={summary} {...props()} />);
     await flush();
     act(() => { topTab('自成长').click(); });
@@ -874,7 +853,7 @@ describe('EvolvePanel', () => {
     );
     await flush();
 
-    expect(document.querySelector('.cz-evolve.is-wide')).not.toBeNull();
+    expect(document.querySelector('.cz-evolve')!.className).toBe('cz-evolve cz-modal');
     // foo 的「效果评估」阶段有会话记录：选中后上报给主界面接到右栏
     const steps = [...document.querySelectorAll<HTMLButtonElement>('.so-step')];
     act(() => { steps[2]!.click(); });

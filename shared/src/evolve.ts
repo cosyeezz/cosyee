@@ -419,8 +419,6 @@ export interface EvolveApplyInput {
   files: { file: string; before: string; after: string; delete?: boolean }[];
   reasons: string[];
   issueIds: string[];
-  /** 改自装 skill 原件（skill:user:*）时必须带：已批准的待审批卡片 id */
-  proposalId?: string;
 }
 
 export interface EvolveChange {
@@ -432,8 +430,6 @@ export interface EvolveChange {
   issueIds: string[];
   /** 本次写入后 skill 对象的软上限超限项（不拒绝写入，留到优化时处理） */
   overLimits?: EvolveOverLimit[];
-  /** 改自装 skill 原件时批准它的待审批卡片 id */
-  proposalId?: string;
   revertedAt?: number;
   /** 验证期内复发的问题 */
   regressions?: { issueId: string; at: number }[];
@@ -749,48 +745,6 @@ export interface EvolveMetrics {
   at: number;
   hello: HelloWsMetrics[];
   agents: AgentMetrics[];
-}
-
-/** 待审批卡片的逐条结论 */
-export const PROPOSAL_VERDICTS = ['adopt', 'adopt_modified', 'watch', 'to_code', 'reject'] as const;
-export type ProposalVerdict = (typeof PROPOSAL_VERDICTS)[number];
-
-export interface ProposalItem {
-  id: string;
-  title: string;
-  evidence: { diff?: string; rules?: string; migration?: string; rendered?: string };
-  verdict?: ProposalVerdict;
-}
-
-export interface ProposalDecision {
-  itemId: string;
-  verdict: ProposalVerdict;
-  note?: string;
-}
-
-/** 待审批卡片：evolve 会话提交，用户在面板逐条处理 */
-export interface EvolveProposal {
-  id: string;
-  createdAt: number;
-  /** 发起的 evolve 会话；处理结论发回这里 */
-  sessionId: string;
-  /** 对象 id（如 skill:user:<name>） */
-  target: string;
-  /** 三行摘要 */
-  summary: string[];
-  items: ProposalItem[];
-  issueIds: string[];
-  status: 'pending' | 'resolved';
-  decisions: ProposalDecision[];
-  resolvedAt?: number;
-}
-
-export interface EvolveProposalInput {
-  sessionId: string;
-  target: string;
-  summary: string[];
-  items: { id: string; title: string; evidence?: ProposalItem['evidence'] }[];
-  issueIds?: string[];
 }
 
 /** GET /api/evolve/skills：面板 Skill 页的一行（全部内置 + 自装 skill） */

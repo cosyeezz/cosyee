@@ -2,7 +2,6 @@
 paths:
   - web/src/ui/evolve/EvolvePanel.tsx
   - web/src/ui/evolve/model.ts
-  - web/src/ui/evolve/ProposalsTab.tsx
   - web/src/ui/evolve/SkillsTab.tsx
   - web/src/ui/evolve/SkillOpt.css
   - web/src/ui/evolve/skillopt/
@@ -15,14 +14,14 @@ paths:
 
 ## 页签结构
 
-- 一级 6 个（`model.ts` 的 `STATUS_TAB` / `TAB_LABEL`）：问题、待审批、Skill、自成长、记忆、运行。「问题」「待审批」带数量：问题数取 summary 各对象 count 之和，待审批数进面板拉一次 `evolveProposals('pending')`，summary `rev` 变化再拉。
-- 「问题」页顶部 `Chip` 单选筛状态（`ISSUE_STATUS`），底部「优化 / 解决 bug」只在「待处理」显示；`focusTarget` 打开落在「问题 / 待处理」，`openEvolve(target, 'skills')` 直接开到 Skill 页并选中目标（面板已开时通过 `focusNonce` 切页签与选中）。
+- 一级 6 个（`model.ts` 的 `STATUS_TAB` / `TAB_LABEL`）：Skill、Prompt、自成长、记忆、运行、问题。只有「问题」带数量（summary 各对象 count 之和）。打开时的落点由 `tabForTarget(focusTarget)` 决定：无对象或 skill 对象 → Skill；`delegate:*` / `global:injection` / `config:delegate` / `agent:*` / `tool:*` → Prompt；其余 → 问题。
+- 「Prompt」页顶部 `SegmentedControl` 切 主代理 / 子代理 / 工具（`PROMPT_TAB`）。对象清单固定写在 `model.ts`：主代理 `PROMPT_MAIN_TARGETS`（delegate:guidance、delegate:progress、global:injection、config:delegate）、子代理 `PROMPT_SUB_TARGETS`（七个子代理）、工具 `PROMPT_TOOL_TARGETS`（六个自有 MCP 工具）；`promptSection(target)` 反查所属组。`PromptTab` 左列对象（计数角标），右列用途、字数条、该对象的上报问题（`TargetIssues`）、提示词文件折叠卡（`api.evolveList(target)`，标「已改动」「有出厂更新」）、优化记录（`ChangeCard` 可回退）；底栏「优化」新建会话发送 `/cosyee:evolve <target>` 并关闭面板，方案在会话对话里确认。
+- 「问题」页顶部 `Chip` 单选筛状态（`ISSUE_STATUS`），底部「优化 / 解决 bug」只在「待处理」显示；`focusTarget` 打开按 `tabForTarget` 落点，`openEvolve(target, 'skills')` 直接开到 Skill 页并选中目标（面板已开时通过 `focusNonce` 切页签与选中）。Skill 页的「上报的问题」折叠段为 `skillopt/SkillIssues.tsx`（「查看问题 N」展开并滚动过去）。
 - 「运行」页顶部 `SegmentedControl` 切 指标 / 监控 / 网络（`RUN_TAB`），头部刷新作用于当前子页。
-- `.cz-evolve` 宽高为 `min(1280px, calc(100vw - 28px))` × `min(860px, calc(100dvh - 28px))`；Skill 页（有 `onStageDock` 时）加 `.is-wide` 放宽到 `min(1680px, …)` × `min(960px, …)`，≤600px 仍铺满。Skill 页三列：skill 列表 `.so-list` | 阶段结果 `.so-main` | 阶段对话 `.so-chat`；容器 `so` 宽度 <1080px 时 `.so-chat` 改成盖住整页的一层，头部「对话」按钮展开、左上返回收起。
+- `.cz-evolve` 所有页签同一尺寸：宽高 `min(1680px, calc(100vw - 28px))` × `min(960px, calc(100dvh - 28px))`，≤600px 仍铺满；切换页签不再改尺寸（`.is-wide` 已删）。Skill 页三列：skill 列表 `.so-list` | 阶段结果 `.so-main` | 阶段对话 `.so-chat`；容器 `so` 宽度 <1080px 时 `.so-chat` 改成盖住整页的一层，头部「对话」按钮展开、左上返回收起。
 
-## 三个新页
+## 各页
 
-- 待审批 `ProposalsTab`：待处理 / 已处理；每条五选一结论，「改后采纳」出说明框；全部条目选了才可提交，`evolveDecide` 返回的 `delivered` 决定提示文案；证据折叠展开 diff / rules / migration / rendered。
 - Skill `SkillsTab`（质感样式 `SkillOpt.css`，子组件在 `skillopt/`）：
   - 左列 `SkillList` 合并当前会话 `ContextUsage.skills` 与 `api.evolveSkills()`（`cosyee:x ↔ skill:cosyee:x`、`userSettings ↔ skill:user:x`；无上下文时退回仅 evolve 行），按来源分组（内置 / 各插件 / 项目 / 自装），组内按 开 → 手动 → 关 排序；支持选择模式批量设模式（带撤销条）与移除自装 skill（二次确认）；顶部「触发冲突」入口行（`swap-h` 图标，角标为已确认对数，检测中为脉冲点）；底部展示官方 `skill-creator` 上游版本（`GET /api/evolve/upstream`），点击立即检查（`POST /api/evolve/upstream/check`）。
   - 触发冲突视图 `skillopt/ConflictView`：`SkillsTab` 的 `conflictsOn` 打开时 `sk` 置空（`optTarget` 为 null，右栏 dock 释放），中列换成冲突视图；`api.evolveTriggerConflicts()` 挂载与刷新时拉取，`status: 'running'` 时每 3 秒轮询。内容：开始 / 重新检测、进度细条、失败提示、三个 KPI（已确认冲突、描述总字数对 2500 预算、描述超限数）、超限描述行、已确认冲突对（每句请求的选中分段条与「应归」标签），未确认的折叠。点 skill 名用 `matchSkillId(skills, target ?? name)` 选中并直接落到「触发评估」阶段（`pendingStage`）。
@@ -35,7 +34,7 @@ paths:
 
 ## dev 预览
 
-- `?dev=evolve&mock=src&tab=<issues|proposals|skills|growth|memory|run>&theme=light` 直接打开某页。mock 在模块顶层 `installMock` 里同步执行，覆盖五阶段全状态、锁、多文件 diff、触发评估、历史记录、插件 skill 与上游版本；mock 辅助函数须写成函数声明（避免暂时性死区）。
+- `?dev=evolve&mock=src&tab=<skills|prompt|growth|memory|run|issues>&theme=light` 直接打开某页。mock 在模块顶层 `installMock` 里同步执行，Prompt 页的 `/api/evolve/list` mock 按 `target` 返回文件与正文；覆盖五阶段全状态、锁、多文件 diff、触发评估、历史记录、插件 skill 与上游版本；mock 辅助函数须写成函数声明（避免暂时性死区）。
 
 ## 踩坑
 

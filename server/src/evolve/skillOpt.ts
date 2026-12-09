@@ -25,7 +25,7 @@ import {
 } from '@cosyee/shared';
 import { collectFiles } from '../skillAssets.js';
 import { writeJsonAtomicSync } from '../state.js';
-import { applyChanges, EvolveValidationError, revertChange, type ApprovalHook } from './apply.js';
+import { applyChanges, EvolveValidationError, revertChange } from './apply.js';
 import { estimateTokens } from './budget.js';
 import type { IssueStore } from './issues.js';
 import { readSpec } from './spec.js';
@@ -522,14 +522,10 @@ export class SkillOptStore {
       files: applyFiles,
       reasons,
       issueIds: [],
-      ...(userName !== null ? { proposalId: 'skill-opt-manual' } : {}),
     };
-    // 面板「采用」为人工批准，自装 skill 不需要待审批卡片 id
-    const manualApproved: ApprovalHook = () => true;
     return applyChanges(input, this.opts.issues, {
       changesDir: this.opts.changesDir,
       now: this.now,
-      isApprovedProposal: manualApproved,
     });
   }
 

@@ -83,18 +83,6 @@ export interface ApplyOptions {
   /** <dataHome>/evolve/changes */
   changesDir: string;
   now?: () => number;
-  /** 判断待审批卡片是否已批准（覆盖默认钩子；测试用） */
-  isApprovedProposal?: ApprovalHook;
-}
-
-/** 改自装 skill 原件的审批钩子：卡片 id 与目标对象（skill:user:<name>）；第 8 部分接上待审批卡片 */
-export type ApprovalHook = (proposalId: string, target: string) => boolean;
-
-let approvalHook: ApprovalHook = () => false;
-
-/** 注入审批钩子（第 8 部分的待审批卡片实现）；传 null 恢复默认（一律未批准） */
-export function setApprovalHook(fn: ApprovalHook | null): void {
-  approvalHook = fn ?? (() => false);
 }
 
 /** 用户层成长目录：与 changes 同级的 <dataHome>/evolve/growth */
@@ -610,11 +598,7 @@ export function applyChanges(input: EvolveApplyInput, issues: IssueStore, opts: 
     throw new EvolveValidationError('issueIds 必须是字符串数组');
   }
 
-  if (input.proposalId !== undefined && typeof input.proposalId !== 'string') {
-    throw new EvolveValidationError('proposalId 必须是字符串');
-  }
   const growthDir = growthDirOf(opts.changesDir);
-  const approved = opts.isApprovedProposal ?? approvalHook;
   const seen = new Set<string>();
   const errors: string[] = [];
   const prepared: {
@@ -647,11 +631,6 @@ export function applyChanges(input: EvolveApplyInput, issues: IssueStore, opts: 
     const resolved = resolveEvolveFile(file, { growthDir });
     if (!resolved) {
       errors.push(`文件不在可优化白名单内: ${file}`);
-      continue;
-    }
-    // 自装 skill 原件：必须带已批准的待审批卡片 id（第 8 部分接上审批钩子，默认一律未批准）
-    if ((resolved.kind === 'userskill' || (resolved.kind === 'growth' && file.endsWith('/spec.json'))) && !(input.proposalId && approved(input.proposalId, resolved.target))) {
-      errors.push(`${file}: ${resolved.kind === 'userskill' ? '改自装 skill 原件' : '写入 spec.json'}需要已批准的待审批卡片 id`);
       continue;
     }
 
@@ -761,7 +740,6 @@ export function applyChanges(input: EvolveApplyInput, issues: IssueStore, opts: 
     reasons: [...input.reasons],
     issueIds: [...input.issueIds],
     ...(overLimits.length ? { overLimits } : {}),
-    ...(input.proposalId ? { proposalId: input.proposalId } : {}),
     verdict: 'pending',
   };
 

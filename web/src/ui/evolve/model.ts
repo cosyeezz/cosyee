@@ -44,17 +44,66 @@ export const LAYER_LABEL: Record<IssueLayer, string> = {
   code: '源码',
 };
 
-/** 一级 tab：问题 / 待审批 / Skill / 自成长 / 记忆 / 运行 */
-export const STATUS_TAB = ['issues', 'proposals', 'skills', 'growth', 'memory', 'run'] as const;
+/** 一级 tab：Skill / Prompt / 自成长 / 记忆 / 运行 / 问题（问题是全部对象的汇总，放最后） */
+export const STATUS_TAB = ['skills', 'prompt', 'growth', 'memory', 'run', 'issues'] as const;
 export type EvolveTab = (typeof STATUS_TAB)[number];
 export const TAB_LABEL: Record<EvolveTab, string> = {
-  issues: '问题',
-  proposals: '待审批',
   skills: 'Skill',
+  prompt: 'Prompt',
   growth: '自成长',
   memory: '记忆',
   run: '运行',
+  issues: '问题',
 };
+
+/** 「Prompt」页的子页：主代理（主会话系统提示词里本应用注入的部分）/ 子代理 / 工具 */
+export const PROMPT_TAB = ['main', 'sub', 'tool'] as const;
+export type PromptTab = (typeof PROMPT_TAB)[number];
+export const PROMPT_TAB_LABEL: Record<PromptTab, string> = {
+  main: '主代理',
+  sub: '子代理',
+  tool: '工具',
+};
+/** 主代理分组的对象（委派指引、进度提醒、全局注入、委派配置），按展示顺序 */
+export const PROMPT_MAIN_TARGETS = ['delegate:guidance', 'delegate:progress', 'global:injection', 'config:delegate'] as const;
+/** 内置子代理与自有 MCP 工具（与 server/src/evolve/targets.ts 的 BUILTIN_AGENT_NAMES / OWN_TOOL_NAMES 一致；有问题的新对象另由 summary 补进列表） */
+export const PROMPT_SUB_TARGETS = ['agent:research', 'agent:verify', 'agent:implement', 'agent:ui-review', 'agent:general-purpose', 'agent:Explore', 'agent:Plan'] as const;
+export const PROMPT_TOOL_TARGETS = ['tool:delegate', 'tool:delegate_send', 'tool:delegate_result', 'tool:delegate_stop', 'tool:delegate_agents', 'tool:request_compaction'] as const;
+export const PROMPT_TARGETS: Record<PromptTab, readonly string[]> = {
+  main: PROMPT_MAIN_TARGETS,
+  sub: PROMPT_SUB_TARGETS,
+  tool: PROMPT_TOOL_TARGETS,
+};
+/** Prompt 页对象的一句话用途 */
+export function promptTargetDesc(target: string): string {
+  if (target === 'delegate:guidance') return '主会话的委派分工指引，连同前置给子代理的角色说明与末尾的系统说明';
+  if (target === 'delegate:progress') return '子代理运行中发给主代理的进度提醒';
+  if (target === 'global:injection') return '按 [主] / [子] 标记注入主会话与子代理的全局偏好、经验与环境';
+  if (target === 'config:delegate') return '委派、监控与问题窗口的数值阈值（配置，不是提示词正文）';
+  if (target.startsWith('agent:')) return `子代理「${target.slice('agent:'.length)}」的系统提示词正文`;
+  if (target.startsWith('tool:')) return `自有 MCP 工具 ${target.slice('tool:'.length)} 的描述与参数说明覆盖（只改提示，不改结构）`;
+  return '';
+}
+/** Prompt 页对象的短名（列表里不重复「子代理: / 工具:」前缀） */
+export function promptTargetName(target: string): string {
+  if (target.startsWith('agent:')) return target.slice('agent:'.length);
+  if (target.startsWith('tool:')) return target.slice('tool:'.length);
+  return displayTarget(target);
+}
+/** 对象属于 Prompt 页哪一组；不属于 Prompt 页返回 null */
+export function promptSection(target: string): PromptTab | null {
+  if ((PROMPT_MAIN_TARGETS as readonly string[]).includes(target)) return 'main';
+  if (target.startsWith('agent:')) return 'sub';
+  if (target.startsWith('tool:')) return 'tool';
+  return null;
+}
+/** 对象的问题归到哪个一级页：skill → Skill，提示词类 → Prompt，其余（项目知识、记忆收件箱）→ 问题 */
+export function tabForTarget(target: string | null | undefined): EvolveTab {
+  if (!target) return 'skills';
+  if (target.startsWith('skill:') || target.startsWith('cosyee:') || !target.includes(':')) return 'skills';
+  if (promptSection(target)) return 'prompt';
+  return 'issues';
+}
 
 /** 「问题」页顶部的状态筛选 */
 export const ISSUE_STATUS = ['open', 'verifying', 'resolved', 'watching', 'ignored', 'archived'] as const;
