@@ -6,18 +6,25 @@ Tailscale 节点之间优先打洞直连；打不通时走 DERP 中继（延迟�
 
 - **配置 Tailscale OAuth 凭据（面板管理设备用）** → 读 `{{TOOLKIT_DIR}}/tailnet/references/oauth-setup.md`
 
+## 目录
+
+- [脚本](#脚本)
+- [判定规则](#判定规则)
+- [代理软件](#代理软件)
+- [注意](#注意)
+
 ## 脚本
 
-都在本机跑，只和本机 tailscaled 通信，不查 IP 归属、不把地址发给第三方。用 `python3 -I` 运行（Windows 用 `py -3 -I`）。
+都在本机跑，只和本机 tailscaled 通信，不查 IP 归属、不把地址发给第三方。macOS / Linux 用 `python3 -I <脚本>`，Windows 用 `py -3 -I <脚本>`（没有 py 启动器时用 `python -I`，Windows 上的 python3 可能是应用商店占位程序）。
 
 | 命令 | 作用 |
 |---|---|
-| `python3 -I "{{TOOLKIT_DIR}}/tailnet/scripts/tsnet.py" status [--probe]` | 每个节点当前走直连、对端中继还是 DERP，附结论。闲置节点要加 `--probe` 主动探测才准 |
-| `python3 -I "{{TOOLKIT_DIR}}/tailnet/scripts/tsnet.py" diag <节点名>` | 单节点：先 `tailscale ping` 触发打洞，再按候选给根因和处置 |
-| `python3 -I "{{TOOLKIT_DIR}}/tailnet/scripts/tsnet.py" watch <节点名> [间隔秒]` | 持续采样，直连和中继切换时打时间戳。查「时好时坏」用，Ctrl-C 结束 |
-| `python3 -I "{{TOOLKIT_DIR}}/tailnet/scripts/tsnet.py" exits [IP ...]` | 查看或覆盖登记的代理出口 |
-| `python3 -I "{{TOOLKIT_DIR}}/tailnet/scripts/stun_split.py"` | 同一个本地 UDP 端口对国内、海外 STUN 探测，区分真对称 NAT 和代理分流造成的多出口假象 |
-| `python3 -I "{{TOOLKIT_DIR}}/tailnet/scripts/save_cred.py" [--status]` | 从 stdin 读 Tailscale OAuth 凭据 JSON 写回本机服务并验证权限（兼容 `cosyee-browser eval` 输出，不打印 Secret）；`--status` 查现状 |
+| `python3 -I "{{TOOLKIT_DIR}}/scripts/tailnet/tsnet.py" status [--probe]` | 每个节点当前走直连、对端中继还是 DERP，附结论。闲置节点要加 `--probe` 主动探测才准 |
+| `python3 -I "{{TOOLKIT_DIR}}/scripts/tailnet/tsnet.py" diag <节点名>` | 单节点：先 `tailscale ping` 触发打洞，再按候选给根因和处置 |
+| `python3 -I "{{TOOLKIT_DIR}}/scripts/tailnet/tsnet.py" watch <节点名> [间隔秒]` | 持续采样，直连和中继切换时打时间戳。查「时好时坏」用，Ctrl-C 结束 |
+| `python3 -I "{{TOOLKIT_DIR}}/scripts/tailnet/tsnet.py" exits [IP ...]` | 查看或覆盖登记的代理出口 |
+| `python3 -I "{{TOOLKIT_DIR}}/scripts/tailnet/stun_split.py"` | 同一个本地 UDP 端口对国内、海外 STUN 探测，区分真对称 NAT 和代理分流造成的多出口假象 |
+| `python3 -I "{{TOOLKIT_DIR}}/scripts/tailnet/save_cred.py" [--status]` | 从 stdin 读 Tailscale OAuth 凭据 JSON 写回本机服务并验证权限（兼容 `cosyee-browser eval` 输出，不打印 Secret）；`--status` 查现状 |
 
 代理出口登记在 `{{NET_CONFIG}}` 的 `proxyExits`。用户说过「某某 IP 是我的代理节点」时用 `exits` 记下来，之后节点候选里出现它就能直接判定。
 

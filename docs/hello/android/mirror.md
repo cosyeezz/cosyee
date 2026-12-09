@@ -1,10 +1,14 @@
 ---
 paths:
+  - server/src/toolkit/assets/mobile/
+  - server/src/toolkit/assets/scripts/mobile/
   - server/src/android/share.ts
   - server/src/android/service.ts
 ---
 
 ## 概要
+
+- 实体手机用 toolkit 的 devices.py 探测。android-connect.py 在 Windows / macOS / Linux 支持 --detach，返回 scrcpy PID 与日志；Windows 用 winget、macOS 用 brew 补工具，Linux 提示手动安装。
 
 - 被投屏端 B：面板「允许其他设备投屏本机模拟器」开关（`POST /api/android/share`），只在 Tailscale 绑定模式下对端可达。`GET /api/android/share` 返回在跑的设备、adb 版本，以及一个临时预留的转发端口（27183–27199，每次查询预留一会儿，避免并发投屏撞端口）。
 - 隧道 `WS /api/android/share/tunnel?port=N`：N 只能是 5037 或转发端口段；N=5037 时检查每条连接的第一条 adb 请求，拒绝 `host:kill`，免得对方 adb 版本不同把 B 的 adb server 杀掉。

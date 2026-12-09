@@ -1,15 +1,35 @@
 # 安卓：scrcpy + adb
 
-工具是 [scrcpy](https://github.com/Genymobile/scrcpy)：手机屏幕投到电脑，鼠标键盘直接操作，手机端不装 App，走 adb 通道（USB 或局域网）。参数以本机 `man scrcpy` 为准。
+工具是 [scrcpy](https://github.com/Genymobile/scrcpy)：手机屏幕投到电脑，鼠标键盘直接操作，手机端不装 App，走 adb 通道（USB 或局域网）。参数以本机 `scrcpy --help` 为准。
+
+## 目录
+
+- [安装](#安装)
+- [手机端设置](#手机端设置)
+- [无线连接](#无线连接)
+- [打字（最容易踩的坑）](#打字最容易踩的坑)
+- [传文件](#传文件)
+- [常用参数与快捷键](#常用参数与快捷键)
+- [故障排查](#故障排查)
+- [不投屏时用 adb 点界面](#不投屏时用-adb-点界面)
+- [查手机状态](#查手机状态)
 
 ## 安装
 
 ```bash
+# macOS
 brew install scrcpy
 brew install --cask android-platform-tools   # 提供 adb，scrcpy 运行时要在 PATH 里找到它
+
+# Windows
+winget install --id Genymobile.scrcpy -e
+winget install --id Google.PlatformTools -e
+
+# Linux（仓库提供软件包时，例如 Debian）
+sudo apt install adb scrcpy
 ```
 
-`brew install scrcpy` 报 `already locked` 或 `Bottle destination already exists` 时，先 `ps -ef | grep [b]rew` 确认没有 brew 进程在跑，再重试一次。Mac 上通常没有 `timeout`、`socat`、`apksigner`：超时用 `curl --max-time`，转发用 `scripts/usb-relay.py`，验签用 `scripts/apksig.py`。
+`brew install scrcpy` 报 `already locked` 或 `Bottle destination already exists` 时，先 `ps -ef | grep [b]rew` 确认没有 brew 进程在跑，再重试一次。各系统均可用以下替代命令：超时用 `curl --max-time`，转发用 `{{TOOLKIT_DIR}}/scripts/mobile/usb-relay.py`，验签用 `{{TOOLKIT_DIR}}/scripts/mobile/apksig.py`。
 
 ## 手机端设置
 
@@ -82,8 +102,8 @@ adb shell am start -a android.intent.action.SEND -t text/plain \
 ## 不投屏时用 adb 点界面
 
 ```bash
-"{{TOOLKIT_DIR}}/mobile/scripts/android-uidump.sh"        # 列出可点 / 带文字的节点和可直接用的 tap 坐标
-"{{TOOLKIT_DIR}}/mobile/scripts/android-uidump.sh" DNS    # 只看文本或 resource-id 含 DNS 的
+python3 -I "{{TOOLKIT_DIR}}/scripts/mobile/android-uidump.py"        # 列出可点 / 带文字的节点和可直接用的 tap 坐标
+python3 -I "{{TOOLKIT_DIR}}/scripts/mobile/android-uidump.py" DNS    # 只看文本或 resource-id 含 DNS 的
 ```
 
 **坐标只从 uiautomator 取，不从截图目测。** `wm size`、`screencap` 的 PNG、uiautomator 的 bounds、`input tap` 是同一套坐标，但截图进到上下文时被缩放过（实测 1080 宽显示成约 844 宽）。按图目测点下去会点错，比如点进对话框的输入框而不是 OK，设置静默没保存。非要从图上量，先乘 `PNG 实际宽 ÷ 看到的宽`。
@@ -109,7 +129,7 @@ dump 会偶发失败，脚本里重试 4 次，且每轮先删手机上的旧文
 ## 查手机状态
 
 ```bash
-"{{TOOLKIT_DIR}}/mobile/scripts/android-info.sh"
+python3 -I "{{TOOLKIT_DIR}}/scripts/mobile/android-info.py"
 ```
 
 打印机型 / 安卓版本、Wi-Fi、VPN 应用、**出口 IP**、SIM 运营商与漫游、号码记录、时区。

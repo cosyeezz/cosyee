@@ -1,6 +1,6 @@
 # 苹果：iPhone 镜像、QuickTime、AirPlay
 
-苹果手机没有 adb 那样的通道，scrcpy 不支持 iOS。能用的都是 macOS 自带功能，只能在 Mac 上用，Windows / Linux 上没有对应方案。
+苹果手机没有 adb 那样的通道，scrcpy 不支持 iOS。能用的都是 macOS 自带功能，只能在 Mac 上用，Windows / Linux 上可用 devices.py 探测 USB 设备；经用户同意安装 libimobiledevice 后，可读取已信任设备的机型与系统版本。
 
 ## 三种方式
 
@@ -10,7 +10,7 @@
 | QuickTime Player | USB 线看画面、录屏，不能操作 | 手机点过「信任此电脑」 |
 | AirPlay 投到 Mac | 无线看画面，不能操作 | Mac 打开「隔空播放接收器」，两台在同一网络 |
 
-用 `devices.sh` 检查 Mac 侧条件，`ios.sh mirror|quicktime|airplay` 打开对应入口。
+用 `python3 -I "{{TOOLKIT_DIR}}/scripts/mobile/devices.py"` 检查 Mac 侧条件，`python3 -I "{{TOOLKIT_DIR}}/scripts/mobile/ios.py" mirror|quicktime|airplay` 打开对应入口。
 
 ## iPhone 镜像的前提与限制
 
@@ -24,7 +24,7 @@
 
 ## 命令行能做到哪一步
 
-- `ioreg -p IOUSB -l` 能看到 USB 上接着的 iPhone（`devices.sh` 已封装）。
+- `ioreg -p IOUSB -l` 能看到 USB 上接着的 iPhone（`python3 -I "{{TOOLKIT_DIR}}/scripts/mobile/devices.py"` 已封装）。
 - `brew install libimobiledevice` 后有 `idevice_id -l`、`ideviceinfo`（机型、系统版本、电量等），需要手机点过「信任此电脑」。要不要装先问用户。
 - 点界面、自动化操作：需要 Xcode + WebDriverAgent（开发者签名部署到手机），本应用不提供，用户有需求时说明成本再决定。没有这套环境时，界面操作只能交给用户在镜像窗口里做。
 - 装 App 只能走 App Store / TestFlight，不能像安卓那样侧载任意安装包。

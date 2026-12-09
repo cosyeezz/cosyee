@@ -3,10 +3,10 @@
 
 用途：侧载系统应用（Chrome / WebView / GMS 系）前，确认下载来的包和机上已装的那份
 同签名。Android 要求更新包与已装包签名一致，不一致会 INSTALL_FAILED_UPDATE_INCOMPATIBLE，
-所以签名一致 == 包没被动过。Mac 上 brew 的 platform-tools 不带 apksigner，故自己解。
+所以签名一致 == 包没被动过。platform-tools 不带 apksigner，故自己解。
 
-    python3 -I apksig.py some.apk
-    adb pull /system/app/Chrome/Chrome.apk /tmp/x/ && python3 -I apksig.py /tmp/x/Chrome.apk
+    python3 -I "{{TOOLKIT_DIR}}/scripts/mobile/apksig.py" some.apk
+    adb pull /system/app/Chrome/Chrome.apk /tmp/x/ && python3 -I "{{TOOLKIT_DIR}}/scripts/mobile/apksig.py" /tmp/x/Chrome.apk
 """
 import hashlib
 import re

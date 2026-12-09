@@ -1,6 +1,6 @@
 # Tailscale 本机与远端打不通：按 UDP 出口与 NAT 网关排查
 
-本文按工具包 tailnet 子技能（`server/src/toolkit/assets/tailnet/SKILL.md`）的判定思路整理排查方法。每一步附上 2026-12-02 至 12-03 实际遇到的情况，作为参考例子。脚本都在 `~/.cosyee/claude-plugin/skills/toolkit/tailnet/scripts/`，用 `python3 -I` 运行。
+本文按工具包 tailnet 子技能（`server/src/toolkit/assets/tailnet/SKILL.md`）的判定思路整理排查方法。每一步附上 2026-12-02 至 12-03 实际遇到的情况，作为参考例子。脚本都在 `~/.cosyee/claude-plugin/skills/toolkit/scripts/tailnet/`，用 `python3 -I` 运行。
 
 ## 一、打通要满足什么
 

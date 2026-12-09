@@ -2,10 +2,10 @@
 """本机 tailscaled 的直连诊断（与应用「自我优化 → 网络」页同一套判定）。只用标准库，只和本机 tailscaled 通信。
 
 用法:
-  tsnet.py status [--probe]          每个节点走直连 / 对端中继 / DERP，以及对端候选；--probe 先对未直连的在线节点各 ping 一轮
-  tsnet.py diag <节点名|100.x>       单节点根因诊断：先 ping 触发打洞，再按候选给结论和处置
-  tsnet.py watch <节点名> [间隔秒]   持续采样，直连与中继切换时打时间戳，Ctrl-C 给汇总
-  tsnet.py exits [IP ...]            查看或覆盖登记的代理出口（存应用数据目录，「网络」页也读它）
+  python3 -I "{{TOOLKIT_DIR}}/scripts/tailnet/tsnet.py" status [--probe]          每个节点走直连 / 对端中继 / DERP，以及对端候选；--probe 先对未直连的在线节点各 ping 一轮
+  python3 -I "{{TOOLKIT_DIR}}/scripts/tailnet/tsnet.py" diag <节点名|100.x>       单节点根因诊断：先 ping 触发打洞，再按候选给结论和处置
+  python3 -I "{{TOOLKIT_DIR}}/scripts/tailnet/tsnet.py" watch <节点名> [间隔秒]   持续采样，直连与中继切换时打时间戳，Ctrl-C 给汇总
+  python3 -I "{{TOOLKIT_DIR}}/scripts/tailnet/tsnet.py" exits [IP ...]            查看或覆盖登记的代理出口（存应用数据目录，「网络」页也读它）
 
 已知代理出口登记在 network.json 的 proxyExits 里；节点候选出现这些 IP，就说明那台机器的 Tailscale UDP 被代理接走了。
 """

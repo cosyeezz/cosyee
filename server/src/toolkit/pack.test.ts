@@ -234,7 +234,7 @@ describe('ctx7 凭证读取与登录部件', () => {
 });
 
 describe('ensureToolkitPlugin：mobile 子技能', () => {
-  it('入口、参考文档与脚本渲染出绝对路径，无残留模板变量与品牌名，脚本可执行', () => {
+  it('入口、参考文档与脚本渲染出绝对路径，无残留模板变量与品牌名', () => {
     const pluginDir = path.join(tmp, 'plugin-mobile');
     ensureToolkitPlugin({ pluginDir, platform: 'darwin' });
     const dir = path.join(pluginDir, 'skills', 'toolkit');
@@ -243,38 +243,46 @@ describe('ensureToolkitPlugin：mobile 子技能', () => {
 
     const brand = (t: string) => t.split(pluginDir).join('').replace(/cosyee:[a-z-]+|cosyee-[a-z-]+|claude-plugin/g, '');
     const docs = ['SKILL.md', 'references/android.md', 'references/android-proxy.md', 'references/android-sideload.md', 'references/ios.md'];
+    for (const rel of fs.readdirSync(dir, { recursive: true, encoding: 'utf8' })) {
+      const normalized = rel.split(path.sep).join('/');
+      if (/\.(py|js|mjs|cjs|ts|sh|ps1|bat|cmd)$/i.test(rel)) expect(normalized).toMatch(/^scripts\//);
+      if (!normalized.endsWith('SKILL.md') && !normalized.includes('/references/')) continue;
+      const content = fs.readFileSync(path.join(dir, rel), 'utf8');
+      for (const part of content.split(`${dir}/scripts/`).slice(1)) {
+        const target = part.match(/^[\w./-]+/)?.[0];
+        expect(target).toBeTruthy();
+        expect(fs.statSync(path.join(dir, 'scripts', target!)).isFile()).toBe(true);
+      }
+    }
     for (const rel of docs) {
       const md = fs.readFileSync(path.join(dir, 'mobile', rel), 'utf8');
       expect(md, rel).not.toMatch(/\{\{[A-Z0-9_]+\}\}/);
       expect(brand(md), rel).not.toMatch(/Cosyee|Claude|Anthropic|Kiro/i);
     }
     const md = fs.readFileSync(path.join(dir, 'mobile', 'SKILL.md'), 'utf8');
-    for (const s of ['devices.sh', 'android-connect.sh', 'ios.sh']) expect(md).toContain(`${dir}/mobile/scripts/${s}`);
+    for (const s of ['devices.py', 'android-connect.py', 'ios.py']) expect(md).toContain(`${dir}/scripts/mobile/${s}`);
     for (const r of ['android.md', 'android-proxy.md', 'android-sideload.md', 'ios.md']) expect(md).toContain(`${dir}/mobile/references/${r}`);
 
-    for (const s of ['devices.sh', 'ios.sh', 'android-connect.sh', 'android-info.sh', 'android-uidump.sh', 'usb-relay.py', 'apksig.py']) {
-      const f = path.join(dir, 'mobile', 'scripts', s);
-      expect(fs.statSync(f).mode & 0o111, s).not.toBe(0);
+    for (const s of ['devices.py', 'ios.py', 'android-connect.py', 'android-info.py', 'android-uidump.py', 'usb-relay.py', 'apksig.py']) {
+      const f = path.join(dir, 'scripts', 'mobile', s);
       expect(brand(fs.readFileSync(f, 'utf8')), s).not.toMatch(/Cosyee|Claude|Anthropic|Kiro/i);
     }
   });
 });
 
 describe('ensureToolkitPlugin：tailnet 子技能', () => {
-  it('子技能与脚本渲染出绝对路径，脚本可执行', () => {
+  it('子技能与脚本渲染出绝对路径', () => {
     const pluginDir = path.join(tmp, 'plugin');
     ensureToolkitPlugin({ pluginDir, platform: 'darwin' });
     const dir = path.join(pluginDir, 'skills', 'toolkit');
     const md = fs.readFileSync(path.join(dir, 'tailnet', 'SKILL.md'), 'utf8');
     expect(md).not.toMatch(/\{\{[A-Z_]+\}\}/);
-    expect(md).toContain(`${dir}/tailnet/scripts/tsnet.py`);
+    expect(md).toContain(`${dir}/scripts/tailnet/tsnet.py`);
     expect(md).toContain(path.join(tmp, 'tailnet', 'network.json'));
     const top = fs.readFileSync(path.join(dir, 'SKILL.md'), 'utf8');
     expect(top).toContain(`${dir}/tailnet/SKILL.md`);
-    const py = path.join(dir, 'tailnet', 'scripts', 'tsnet.py');
+    const py = path.join(dir, 'scripts', 'tailnet', 'tsnet.py');
     expect(fs.readFileSync(py, 'utf8')).toContain(`"${path.join(tmp, 'tailnet', 'network.json')}"`);
-    expect(fs.statSync(py).mode & 0o111).not.toBe(0);
-    expect(fs.statSync(path.join(dir, 'tailnet', 'SKILL.md')).mode & 0o111).toBe(0);
   });
 
   it('OAuth 凭据配置参考文档与保存脚本均已渲染且无残留模板变量', () => {
@@ -292,15 +300,15 @@ describe('ensureToolkitPlugin：tailnet 子技能', () => {
     const md = fs.readFileSync(path.join(dir, 'tailnet', 'SKILL.md'), 'utf8');
     expect(md).not.toMatch(/\{\{[A-Z0-9_]+\}\}/);
     expect(md).toContain(`${posixDir}/tailnet/references/oauth-setup.md`);
-    expect(md).toContain(`${posixDir}/tailnet/scripts/save_cred.py`);
+    expect(md).toContain(`${posixDir}/scripts/tailnet/save_cred.py`);
 
     const oauthMd = fs.readFileSync(path.join(dir, 'tailnet', 'references', 'oauth-setup.md'), 'utf8');
     expect(oauthMd).not.toMatch(/\{\{[A-Z0-9_]+\}\}/);
     expect(oauthMd).toContain(`${posixPlugin}/bin/cosyee-browser`);
-    expect(oauthMd).toContain(`${posixDir}/tailnet/scripts/save_cred.py`);
+    expect(oauthMd).toContain(`${posixDir}/scripts/tailnet/save_cred.py`);
     expect(oauthMd).toContain('Ctrl+Shift+P');
 
-    const savePy = path.join(dir, 'tailnet', 'scripts', 'save_cred.py');
+    const savePy = path.join(dir, 'scripts', 'tailnet', 'save_cred.py');
     expect(fs.existsSync(savePy)).toBe(true);
     expect(fs.readFileSync(savePy, 'utf8')).not.toMatch(/\{\{[A-Z0-9_]+\}\}/);
   });

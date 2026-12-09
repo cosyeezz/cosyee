@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Mac 上的 TCP 中转，配合 adb reverse 让手机借 Mac 的网络去连它自己到不了的地址（如 SOCKS5 代理）。
+"""电脑 上的 TCP 中转，配合 adb reverse 让手机借 电脑 的网络去连它自己到不了的地址（如 SOCKS5 代理）。
 
 用法:
-    python3 -I usb-relay.py 11337=1.2.3.4:1337 11338=5.6.7.8:1337
-    adb reverse tcp:11337 tcp:11337        # 手机访问 127.0.0.1:11337 == Mac 连 1.2.3.4:1337
+    python3 -I "{{TOOLKIT_DIR}}/scripts/mobile/usb-relay.py" 11337=1.2.3.4:1337 11338=5.6.7.8:1337
+    adb reverse tcp:11337 tcp:11337        # 手机访问 127.0.0.1:11337 == 电脑 连 1.2.3.4:1337
 
 前台跑，Ctrl+C 结束（别放后台任务里，会被运行时限杀掉）。拔掉 USB 即失效，只适合临时验证。
 """

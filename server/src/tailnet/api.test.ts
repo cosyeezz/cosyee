@@ -603,7 +603,7 @@ describe('Tailnet HTTP 路由', () => {
       expect(await getRes.json()).toEqual({ configured: true, clientIdHint: 'k12345…', tags: ['tag:cosyee'] });
 
       // 验证 save_cred.py 兼容 cosyee-browser eval 的双层 JSON 字符串输出（异步 spawn 避免阻塞同进程 HTTP 服务）
-      const scriptPath = path.resolve(import.meta.dirname, '..', 'toolkit', 'assets', 'tailnet', 'scripts', 'save_cred.py');
+      const scriptPath = path.resolve(import.meta.dirname, '..', 'toolkit', 'assets', 'scripts', 'tailnet', 'save_cred.py');
       const pyBin = process.platform === 'win32' ? 'python' : 'python3';
       const runSaveCred = (stdin: string, extraArgs: string[] = []) =>
         new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {

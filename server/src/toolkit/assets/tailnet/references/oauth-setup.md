@@ -2,7 +2,13 @@
 
 通过内置浏览器在 Tailscale 后台创建 OAuth 客户端（用于本应用 Tailscale 面板管理设备与签发 Auth Key），并将凭据通过管道直接写回本应用。
 
-内置浏览器统一通过 `{{BROWSER_W}}` 执行（与 `cosyee:browser` 同一包装脚本）。Python 命令在 macOS / Linux 用 `python3 -I`，Windows 下用 `python -I` 或 `py -3 -I`。
+内置浏览器统一通过 `{{BROWSER_W}}` 执行（与 `cosyee:browser` 同一包装脚本）。macOS / Linux 用 `python3 -I <脚本>`，Windows 用 `py -3 -I <脚本>`（没有 py 启动器时用 `python -I`，Windows 上的 python3 可能是应用商店占位程序）。
+
+## 目录
+
+- [原则](#原则)
+- [步骤](#步骤)
+- [兜底](#兜底)
 
 ## 原则
 
@@ -17,7 +23,7 @@
 需要确认是否已配置过凭据时，先查摘要（不会输出 Secret）：
 
 ```bash
-python3 -I "{{TOOLKIT_DIR}}/tailnet/scripts/save_cred.py" --status
+python3 -I "{{TOOLKIT_DIR}}/scripts/tailnet/save_cred.py" --status
 ```
 
 在内置浏览器新开标签页进入凭据设置页（后台域名已从 `login.tailscale.com` 迁到 `console.tailscale.com`）：
@@ -119,10 +125,9 @@ EOF
 生成后会弹出标题为 **"Credential created"** 的对话框，里面有两个 `<code>`（Client ID 与 `tskey-client-…`）。直接通过管道写回本应用，**不要打印 Secret**：
 
 ```bash
-{{BROWSER_W}} eval '(()=>{const c=[...document.querySelectorAll("code")].map(e=>e.textContent.trim());return JSON.stringify({clientId:c.find(t=>!t.startsWith("tskey-")),clientSecret:c.find(t=>t.startsWith("tskey-client-")),tags:["tag:cosyee"]})})()' 2>/dev/null | python3 -I "{{TOOLKIT_DIR}}/tailnet/scripts/save_cred.py"
+{{BROWSER_W}} eval '(()=>{const c=[...document.querySelectorAll("code")].map(e=>e.textContent.trim());return JSON.stringify({clientId:c.find(t=>!t.startsWith("tskey-")),clientSecret:c.find(t=>t.startsWith("tskey-client-")),tags:["tag:cosyee"]})})()' 2>/dev/null | python3 -I "{{TOOLKIT_DIR}}/scripts/tailnet/save_cred.py"
 ```
 
-（Windows 下若无 `python3`，把 `python3 -I` 换成 `python -I` 或 `py -3 -I`。）
 
 `save_cred.py` 会保存凭据并自动验证拉取设备列表与签发 60 秒临时 Auth Key，只输出脱敏结果（`clientIdHint`、`tags`、`verify`）。
 

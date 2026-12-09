@@ -44,7 +44,7 @@ adb shell 'toybox nc -w 6 1.1.1.1 443 </dev/null; echo rc=$?'   # 对照组
 手机到不了代理、只有 USB 线时的兜底：电脑上起 TCP 中转 + `adb reverse`，配置里地址写 `127.0.0.1`：
 
 ```bash
-python3 -I "{{TOOLKIT_DIR}}/mobile/scripts/usb-relay.py" 11337=1.2.3.4:1337 11338=5.6.7.8:1337
+python3 -I "{{TOOLKIT_DIR}}/scripts/mobile/usb-relay.py" 11337=1.2.3.4:1337 11338=5.6.7.8:1337
 adb reverse tcp:11337 tcp:11337 && adb reverse tcp:11338 tcp:11338
 ```
 
@@ -71,7 +71,7 @@ adb shell am start -a android.settings.VPN_SETTINGS
 # 弹框 "Require VPN connection?" → 点 TURN ON
 ```
 
-坐标每次用 `android-uidump.sh` 取。验证看内核规则，别只信 settings 的值：
+坐标每次用 `python3 -I "{{TOOLKIT_DIR}}/scripts/mobile/android-uidump.py"` 取。验证看内核规则，别只信 settings 的值：
 
 ```bash
 adb shell ip rule show | grep prohibit

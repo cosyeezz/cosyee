@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""将 Tailscale OAuth 凭据从 stdin 写回 Cosyee 本机服务并验证权限。
+"""将 Tailscale OAuth 凭据从 stdin 写回 本应用的本机服务并验证权限。
 
 只用标准库，Python 3 兼容 Windows。兼容 `cosyee-browser eval` 的双层 JSON 编码输出。
 Client Secret 绝不打印到 stdout / stderr。
 
 用法:
-  cosyee-browser eval '...' | python3 -I save_cred.py
-  python3 -I save_cred.py --status
+  cosyee-browser eval '...' | python3 -I "{{TOOLKIT_DIR}}/scripts/tailnet/save_cred.py"
+  python3 -I "{{TOOLKIT_DIR}}/scripts/tailnet/save_cred.py" --status
 """
 import argparse
 import json

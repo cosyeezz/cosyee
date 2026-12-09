@@ -37,9 +37,9 @@ python3 -I -c "import zipfile,sys;print(len(zipfile.ZipFile(sys.argv[1]).namelis
 ### 验签
 
 ```bash
-python3 -I "{{TOOLKIT_DIR}}/mobile/scripts/apksig.py" /tmp/mobile-apk/chrome136.apk
+python3 -I "{{TOOLKIT_DIR}}/scripts/mobile/apksig.py" /tmp/mobile-apk/chrome136.apk
 adb pull /system/app/Chrome/Chrome.apk /tmp/mobile-apk-device/
-python3 -I "{{TOOLKIT_DIR}}/mobile/scripts/apksig.py" /tmp/mobile-apk-device/Chrome.apk
+python3 -I "{{TOOLKIT_DIR}}/scripts/mobile/apksig.py" /tmp/mobile-apk-device/Chrome.apk
 ```
 
 两边 v2/v3 证书应都是 Google 发布证书 `F0:FD:6C:5B:41:0F:25:CB:25:C3:B5:33:46:C8:97:2F:AE:30:F8:EE:74:11:DF:91:04:80:AD:6B:2D:60:DB:83`（`O=Google Inc., OU=Android, CN=Android`）。Mac 上没有 `apksigner`，新版 APK 又常不带 v1 签名，所以用 `apksig.py` 解 APK Signing Block。验签只是提前知道结果：签名不符时安装会直接 `INSTALL_FAILED_UPDATE_INCOMPATIBLE`。

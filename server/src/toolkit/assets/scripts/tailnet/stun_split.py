@@ -10,10 +10,10 @@
 统一按 transaction id 收回的，不能用多线程各开 socket。
 
 用法:
-  stun_split.py                  内置国内/海外 STUN 列表
-  stun_split.py --derp           改为探测 DERP map 里的全部节点（含官方，较慢）
-  stun_split.py --port 41641     指定本地源端口
-  stun_split.py --one host:port  只打印一个映射的 IP（脚本内部用）
+  python3 -I "{{TOOLKIT_DIR}}/scripts/tailnet/stun_split.py"                  内置国内/海外 STUN 列表
+  python3 -I "{{TOOLKIT_DIR}}/scripts/tailnet/stun_split.py" --derp           改为探测 DERP map 里的全部节点（含官方，较慢）
+  python3 -I "{{TOOLKIT_DIR}}/scripts/tailnet/stun_split.py" --port 41641     指定本地源端口
+  python3 -I "{{TOOLKIT_DIR}}/scripts/tailnet/stun_split.py" --one host:port  只打印一个映射的 IP（脚本内部用）
 """
 import json
 import os
