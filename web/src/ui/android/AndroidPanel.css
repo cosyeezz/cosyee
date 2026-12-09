@@ -263,4 +263,11 @@
   .cz-an-pop { width: auto; }
   .cz-an-detail { padding-left: 8px; }
 }
+@media (pointer: coarse), (max-width: 600px) {
+  /* 触屏点击区至少 44px：外观保持控件阶梯高度，用透明伪元素扩大可点范围 */
+  .cz-an-pop button { position: relative; min-width: 44px; }
+  .cz-an-pop button::after { content: ''; position: absolute; inset: min(0px, calc((100% - 44px) / 2)) 0; }
+  .cz-an-pop .cz-tn-rename { flex-wrap: wrap; }
+  .cz-an-pop .cz-tn-rename input { min-width: 0; flex: 1 1 12ch; }
+}
 .cz-an-form .cz-tn-field { margin-top: 0; }

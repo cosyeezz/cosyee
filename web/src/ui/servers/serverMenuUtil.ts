@@ -19,12 +19,12 @@ export interface Machine {
   device?: TailnetDevice;
   managed?: boolean;
   canRename?: boolean;
+  /** 在桌面客户端的服务器列表里 */
+  saved?: boolean;
 }
-export type Feat = 'remote' | 'android' | 'send';
-export function featsFor(m: Machine): Feat[] {
-  if (m.selected || !m.online || m.kind === 'manual') return [];
-  if (m.kind === 'local') return ['android'];
-  return m.kind === 'cosyee' ? ['remote', 'android', 'send'] : ['remote'];
+/** 有已保存服务器列表（桌面客户端）时只列加进列表的机器和当前机器；网页端没有列表，列装了 Cosyee 的机器。 */
+export function visibleRows(rows: Machine[], hasSaved: boolean) {
+  return rows.filter((m) => m.selected || (hasSaved ? m.saved : m.kind !== 'device'));
 }
 export function linkLabel(path?: string) {
   return (
@@ -79,6 +79,7 @@ export function buildRows(
       lead,
       managed,
       canRename: managed || d.self,
+      saved: saved.length > 0,
     };
   });
   for (const peer of collab) {
@@ -106,6 +107,7 @@ export function buildRows(
         name: s.name || hostname(s.url),
         kind: 'manual',
         online: true,
+        saved: true,
         selected: new URL(s.url).origin === origin,
         lead: '',
       });

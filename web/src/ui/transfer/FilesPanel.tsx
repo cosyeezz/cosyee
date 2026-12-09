@@ -1,12 +1,14 @@
 // 工具箱「文件传输」：用本机 Tailscale 的 Taildrop 在同一账号的设备之间发文件。
-// - 发送：选设备，拖入或选择文件，浏览器把文件上传给服务，服务流式交给 `tailscale file cp`（带进度，可取消）。
+// - 发送：本机页面上传、桌面桥原生选文件，或浏览选中服务器的文件并由服务器按路径发送。
 // - 接收：服务后台常驻接收进程，文件存到接收目录；这里显示状态、改目录、开关自动接收（仅本机）。
 // - 记录：收发历史，收到的文件可在本机打开所在位置。
 // 浮层外壳沿用 Tailscale 面板（.cz-tn-*，右上角锚定，≤600px 全屏），本面板专有样式在 FilesPanel.css（.cz-ft-*）。
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { TransferRecord, TransferState, TransferTarget } from '@cosyee/shared';
-import { api, socket } from '../../core/api';
+import { api, reqRemote, socket, shouldUseLocalRemoteBridge } from '../../core/api';
+import { SegmentedControl } from '../kit/SegmentedControl';
+import { PickerDialog } from '../files/PickerDialog';
 import { Icon } from '../icons/Icon';
 import { MiniSwitch } from '../toolbox/MiniSwitch';
 import { inertLeaving, useAlwaysPresence } from '../twofa/motion';
@@ -52,6 +54,20 @@ interface Job {
 
 let jobSeq = 0;
 
+interface Machine { name: string; ips: string[] }
+type FileBridge = { sendFiles?(ip: string, name: string): Promise<{ sent: string[]; canceled: boolean; failed: { name: string; error: string }[] }> };
+
+function desktopMachine(): Machine | undefined {
+  try {
+    const raw = (window as Window & { __cosyeePeers?: unknown }).__cosyeePeers;
+    return (typeof raw === 'string' ? JSON.parse(raw) : raw)?.find((p: Machine & { me: boolean }) => p.me && p.ips?.length);
+  } catch { return undefined; }
+}
+
+export function receiverOptions(peers: TransferTarget[], sender?: Machine) {
+  return peers.filter(t => !sender?.ips.includes(t.ip));
+}
+
 export default function FilesPanel({ open, onClose }: FilesPanelProps) {
   const panelRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -59,7 +75,18 @@ export default function FilesPanel({ open, onClose }: FilesPanelProps) {
   const [anchorPos, setAnchorPos] = useState<{ top: number; right: number } | null>(null);
   const [state, setState] = useState<TransferState | null>(null);
   const [stateErr, setStateErr] = useState<string | null>(null);
-  const [targets, setTargets] = useState<TransferTarget[] | null>(null);
+  const [peers, setTargets] = useState<TransferTarget[] | null>(null);
+  const [server, setServer] = useState<Machine>();
+  const [sender, setSender] = useState<'A' | 'B'>('B');
+  const [picker, setPicker] = useState<TransferTarget | null>(null);
+  const desktop = desktopMachine();
+  const bridge = window.__cosyeeLocalRemote as FileBridge | undefined;
+  const same = !!desktop && !!server && server.ips.some(ip => desktop.ips.includes(ip));
+  const remote = !same && (!!state && !state.local || shouldUseLocalRemoteBridge());
+  const canSwitch = remote && !!bridge?.sendFiles;
+  const fromDesktop = canSwitch && sender === 'A';
+  const senderName = fromDesktop ? desktop?.name || '本机' : server?.name || (remote ? location.hostname : '本机');
+  const targets = peers && receiverOptions(peers, fromDesktop ? desktop : server);
   const [targetsErr, setTargetsErr] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [picked, setPicked] = useState<string | null>(null);
@@ -79,23 +106,35 @@ export default function FilesPanel({ open, onClose }: FilesPanelProps) {
     }
   }, []);
 
-  const loadTargets = useCallback(async () => {
-    try {
-      const list = await api.transferTargets();
+  const [revision, setRevision] = useState(0);
+  useEffect(() => {
+    if (!open) return;
+    let live = true;
+    setTargets(null);
+    setTargetsErr(null);
+    const request = fromDesktop ? reqRemote<TransferTarget[]>('GET', '/api/transfer/targets') : api.transferTargets();
+    request.then(list => {
+      if (!live) return;
       setTargets(list);
       setTargetsErr(null);
       setPicked((p) => (p && list.some((t) => t.ip === p) ? p : (list.find((t) => t.online) ?? list[0])?.ip ?? null));
-    } catch (e) {
+    }).catch(e => {
+      if (!live) return;
       setTargets([]);
       setTargetsErr(errText(e));
-    }
-  }, []);
+    });
+    return () => { live = false; };
+  }, [open, fromDesktop, revision]);
 
   const reload = useCallback(async () => {
     setLoading(true);
-    await Promise.all([loadState(), loadTargets()]);
+    setRevision(n => n + 1);
+    await Promise.all([loadState(), api.tailnetDevices().then(({ devices }) => {
+      const self = devices?.find(d => d.self);
+      setServer(self && { name: self.name, ips: self.addresses });
+    }).catch(() => setServer(undefined))]);
     setLoading(false);
-  }, [loadState, loadTargets]);
+  }, [loadState]);
 
   useEffect(() => {
     if (open) void reload();
@@ -138,7 +177,7 @@ export default function FilesPanel({ open, onClose }: FilesPanelProps) {
     if (!open) return;
     const onDown = (e: MouseEvent) => {
       const t = e.target as HTMLElement | null;
-      if (!t || panelRef.current?.contains(t)) return;
+      if (picker || !t || panelRef.current?.contains(t)) return;
       if (t.closest('[data-toolbox-trigger]') || t.closest('cosyee-titlebar') || t.closest('.cz-shell__expand') || t.closest('.cz-ft-notice')) return;
       onClose();
     };
@@ -154,7 +193,7 @@ export default function FilesPanel({ open, onClose }: FilesPanelProps) {
       document.removeEventListener('mousedown', onDown);
       document.removeEventListener('keydown', onKey);
     };
-  }, [open, onClose, editDir]);
+  }, [open, onClose, editDir, picker]);
 
   const run = useCallback(async (key: string, fn: () => Promise<string | void>) => {
     setBusy(key);
@@ -168,7 +207,36 @@ export default function FilesPanel({ open, onClose }: FilesPanelProps) {
     }
   }, []);
 
-  const target = targets?.find((t) => t.ip === picked) ?? null;
+  const target = targets?.find((t) => t.ip === picked) ?? targets?.find(t => t.online) ?? targets?.[0];
+
+  const choose = () => {
+    if (!target || !state || busy) return;
+    if (fromDesktop) {
+      void run('native', async () => {
+        const result = await bridge!.sendFiles!(target.ip, target.name);
+        if (result.failed.length) throw new Error(result.failed.map(f => f.name + '：' + f.error).join('；'));
+        if (!result.canceled) return `已发送 ${result.sent.length} 个文件到 ${target.name}`;
+      });
+    } else if (remote) setPicker(target);
+    else inputRef.current?.click();
+  };
+
+  const sendPath = async (path: string, dest: TransferTarget) => {
+    const name = path.split(/[\\/]/).pop()!;
+    const job = { id: ++jobSeq, name, size: 0, target: dest.name, ratio: 0, ctrl: new AbortController() };
+    setJobs(js => [...js, job]);
+    try {
+      await api.transferSendPath(path, dest.ip, (sent, size) => {
+        setJobs(js => js.map(j => j.id === job.id ? { ...j, size, ratio: size ? sent / size : 0 } : j));
+      }, job.ctrl.signal);
+      setToast({ text: `已发送 ${name} 到 ${dest.name}` });
+    } catch (e) {
+      if (!job.ctrl.signal.aborted) setToast({ text: `${name}：${errText(e)}`, bad: true });
+    } finally {
+      setJobs(js => js.filter(j => j.id !== job.id));
+      void loadState();
+    }
+  };
 
   const sendFiles = useCallback(
     (files: File[]) => {
@@ -198,6 +266,7 @@ export default function FilesPanel({ open, onClose }: FilesPanelProps) {
   const onDrop = (e: React.DragEvent) => {
     e.preventDefault();
     setDragOver(false);
+    if (remote || !state) return;
     const files = [...e.dataTransfer.files];
     if (files.length) sendFiles(files);
   };
@@ -269,6 +338,11 @@ export default function FilesPanel({ open, onClose }: FilesPanelProps) {
       <div className="cz-tn-body">
         <section className="cz-ft-sec">
           <div className="cz-ft-sec__head">
+            <span className="cz-ft-sec__title">发送方</span>
+            {canSwitch ? <SegmentedControl aria-label="发送方" value={sender} onChange={setSender}
+              items={[{ value: 'B', label: server?.name || location.hostname }, { value: 'A', label: desktop?.name || '本机' }]} /> : senderName}
+          </div>
+          <div className="cz-ft-sec__head">
             <span className="cz-ft-sec__title">发送到</span>
           </div>
           {targetsErr && <div className="cz-tn-hint is-bad">读不到可发送的设备：{targetsErr}</div>}
@@ -282,8 +356,8 @@ export default function FilesPanel({ open, onClose }: FilesPanelProps) {
                   key={t.ip}
                   type="button"
                   role="radio"
-                  aria-checked={picked === t.ip}
-                  className={`cz-ft-target${picked === t.ip ? ' is-on' : ''}`}
+                  aria-checked={target?.ip === t.ip}
+                  className={`cz-ft-target${target?.ip === t.ip ? ' is-on' : ''}`}
                   onClick={() => setPicked(t.ip)}
                   title={[t.ip, !t.online && (t.detail ? `离线 · ${t.detail}` : '离线')].filter(Boolean).join(' · ')}
                 >
@@ -294,19 +368,20 @@ export default function FilesPanel({ open, onClose }: FilesPanelProps) {
             </div>
           )}
           <div
+            onClick={choose}
             className={`cz-ft-drop${dragOver ? ' is-over' : ''}${target ? '' : ' is-disabled'}`}
             onDragOver={(e) => {
               e.preventDefault();
-              e.dataTransfer.dropEffect = target ? 'copy' : 'none';
-              setDragOver(true);
+              e.dataTransfer.dropEffect = target && !remote && state ? 'copy' : 'none';
+              setDragOver(!remote && !!state);
             }}
             onDragLeave={() => setDragOver(false)}
             onDrop={onDrop}
           >
             <Icon name="upload" size={18} />
             <span>
-              {target ? <>拖入文件发送到 <strong>{target.name}</strong>，或</> : '先选设备，再拖入文件，或'}
-              <button type="button" className="cz-tn-link" onClick={() => inputRef.current?.click()} disabled={!target}>选择文件</button>
+              {target ? remote ? fromDesktop ? `从本机 ${senderName} 发送到 ${target.name}，请点` : `选择 ${senderName} 上的文件发送到 ${target.name}：` : `拖入文件从 ${senderName} 发送到 ${target.name}，或` : '请先选择接收设备'}
+              <button type="button" className="cz-tn-link" disabled={!state || !target || !!busy}>选择文件</button>
             </span>
             {target && !target.online && <span className="cz-tn-hint">这台设备离线，可能发不过去</span>}
             <input
@@ -314,11 +389,12 @@ export default function FilesPanel({ open, onClose }: FilesPanelProps) {
               type="file"
               multiple
               hidden
+              onClick={e => e.stopPropagation()}
               aria-label="选择要发送的文件"
               onChange={(e) => {
                 const files = [...(e.target.files ?? [])];
                 e.target.value = '';
-                if (files.length) sendFiles(files);
+                if (!remote && state && files.length) sendFiles(files);
               }}
             />
           </div>
@@ -404,6 +480,10 @@ export default function FilesPanel({ open, onClose }: FilesPanelProps) {
         )}
       </div>
 
+      {picker && open && <PickerDialog mode="files" title={`选择 ${senderName} 上的文件`} onDone={paths => {
+        setPicker(null);
+        paths.forEach(path => void sendPath(path, picker));
+      }} />}
       {toast && <div className={`cz-tn-toast${toast.bad ? ' is-bad' : ''}`} role="status">{toast.text}</div>}
     </div>,
     document.body,

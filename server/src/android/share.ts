@@ -9,6 +9,30 @@ import net from 'node:net';
 import { ANDROID_ADB_PORT, ANDROID_FORWARD_PORT_MAX, ANDROID_FORWARD_PORT_MIN } from '@cosyee/shared';
 import { WebSocket, type RawData } from 'ws';
 
+export class MirrorOwners {
+  private active = new Map<string, { id: string; sockets: Set<WebSocket> }>();
+
+  claim(serial: string, id: string, control: WebSocket): void {
+    const old = this.active.get(serial);
+    const current = { id, sockets: new Set([control]) };
+    this.active.set(serial, current);
+    for (const socket of old?.sockets ?? []) socket.terminate();
+    control.once('close', () => {
+      if (this.active.get(serial) !== current) return;
+      this.active.delete(serial);
+      for (const socket of current.sockets) if (socket !== control) socket.terminate();
+    });
+  }
+
+  join(serial: string, id: string, ws: WebSocket): boolean {
+    const owner = this.active.get(serial);
+    if (!owner || owner.id !== id) return false;
+    owner.sockets.add(ws);
+    ws.once('close', () => owner.sockets.delete(ws));
+    return true;
+  }
+}
+
 export function tunnelPortAllowed(port: number): boolean {
   return Number.isInteger(port) && (port === ANDROID_ADB_PORT || (port >= ANDROID_FORWARD_PORT_MIN && port <= ANDROID_FORWARD_PORT_MAX));
 }

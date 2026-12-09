@@ -1734,6 +1734,48 @@ export function createHandler(deps: HttpDeps) {
         throw new HttpError(502, e instanceof Error ? e.message : String(e));
       }
     }
+    if (method === 'POST' && p === '/api/transfer/send-path') {
+      const { path: selected, target } = await readJson(req);
+      if (typeof selected !== 'string' || !path.isAbsolute(selected) || selected.split(/[\\/]/).includes('..') ||
+          (process.platform === 'win32' && !/^[a-z]:[\\/][^:]*$/i.test(selected))) throw new HttpError(400, '需要本机文件的绝对路径');
+      const peer = (await tr.targets()).find((t) => t.ip === target);
+      if (!peer) throw new HttpError(400, '接收设备无效');
+      const file = path.resolve(selected);
+      const real = await fs.promises.realpath(file).catch(() => '');
+      if (!real || path.relative(file, real) !== '') throw new HttpError(400, '路径不存在或包含链接');
+      const stat = await fs.promises.lstat(file);
+      if (!stat.isFile()) throw new HttpError(400, '请选择普通文件');
+      const handle = await fs.promises.open(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
+      try {
+        const opened = await handle.stat();
+        if (!opened.isFile() || opened.dev !== stat.dev || opened.ino !== stat.ino ||
+            path.relative(file, await fs.promises.realpath(file)) !== '') throw new HttpError(400, '文件路径已改变');
+        const input = handle.createReadStream({ autoClose: false });
+        res.writeHead(200, { 'content-type': 'application/x-ndjson' });
+        const report = (data: unknown) => res.write(JSON.stringify(data) + '\n');
+        let last = 0;
+        const cancel = () => input.destroy();
+        res.once('close', cancel);
+        try {
+          report({ size: opened.size, sent: 0 });
+          const record = await tr.send(input, path.basename(file), peer.ip, peer.name, (sent) => {
+            if (Date.now() - last < 200) return;
+            last = Date.now();
+            report({ size: opened.size, sent });
+          });
+          report({ record });
+        } catch (e) {
+          report({ error: fail(e).message });
+        } finally {
+          res.off('close', cancel);
+          input.destroy();
+          res.end();
+        }
+      } finally {
+        await handle.close();
+      }
+      return;
+    }
     // 请求体就是文件内容，流式转给 tailscale file cp（只用浏览器时文件先传到这台机器再发出）
     if (method === 'POST' && p === '/api/transfer/send') {
       const ip = q.get('target') ?? '';

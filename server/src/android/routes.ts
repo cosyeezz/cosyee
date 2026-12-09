@@ -81,7 +81,7 @@ export async function androidRoutes(c: AndroidRouteCtx): Promise<void> {
   if (method === 'GET' && p === '/api/android/share') {
     if (!c.local && c.bindHost !== TAILSCALE_MODE) throw new HttpError(404, '未找到');
     try {
-      return sendJson(res, 200, await svc.shareInfo());
+      return sendJson(res, 200, await svc.shareInfo(q.get('list') !== '1'));
     } catch (e) {
       throw bad(e);
     }
@@ -112,6 +112,9 @@ export async function androidRoutes(c: AndroidRouteCtx): Promise<void> {
           break;
         case 'stop':
           await svc.stop(name);
+          break;
+        case 'rename':
+          await svc.rename(name, str(body.target, 'target'));
           break;
         case 'clone':
           await svc.clone(name, str(body.target, 'target'));

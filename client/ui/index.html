@@ -1430,7 +1430,7 @@
 <script>
 (function () {
   'use strict';
-  var KEY = 'cosyee.servers', LAST = 'cosyee.last', AUTO = 'cosyee.auto', PEER_NAMES_KEY = 'cosyee.tailnet.names';
+  var KEY = 'cosyee.servers', LOCAL_HIDDEN = 'cosyee.local.hidden', LAST = 'cosyee.last', AUTO = 'cosyee.auto', PEER_NAMES_KEY = 'cosyee.tailnet.names';
   var DEFAULT_SERVER_PORT = 7878;
   var $ = function (id) { return document.getElementById(id); };
   var T = window.__TAURI__;
@@ -4124,7 +4124,7 @@
       + '<div class="info"><div class="name"><span></span></div><div class="url"></div></div>'
       + '<span class="srv-acts">'
       + '<button type="button" class="edit" title="重命名这个服务器">' + svg('edit') + '</button>'
-      + (local ? '' : '<button type="button" class="del" title="删除这个服务器">' + svg('trash') + '</button>')
+      + '<button type="button" class="del" title="删除这个服务器">' + svg('trash') + '</button>'
       + (invoke ? '<button type="button" class="mgr-btn" title="' + (local ? '管理本机服务' : '远程管理这台主机') + '" aria-expanded="false">' + svg('sliders') + '<span>管理</span></button>' : '')
       + '</span>'
       + '<span class="go" aria-hidden="true"><svg class="i chev"><use href="#i-chev"/></svg><span class="spin"></span></span>';
@@ -4162,13 +4162,14 @@
       delBtn.onmousedown = function (e) { e.stopPropagation(); e.preventDefault(); };
       delBtn.onclick = function (e) {
         e.stopPropagation();
-        if (isLocal(s.url)) return;
+        // 删掉本机后启动探测不再自动补回；手动添加 127.0.0.1 或在本机管理里启动服务时恢复
+        if (isLocal(s.url)) localStorage.setItem(LOCAL_HIDDEN, '1');
         if (editingId === s.id) { editingId = null; cancelEditing = null; commitEditing = null; }
         if (mgrPanels[s.id]) mgrPanels[s.id].close(false);
         var li = row.closest('.srv');
         if (li) li.classList.add('leaving');
         setTimeout(function () {
-          save(load().filter(function (x) { return x.id !== s.id || isLocal(x.url); }));
+          save(load().filter(function (x) { return x.id !== s.id; }));
           if (busyId === s.id || failId === s.id) { connecting++; busyId = failId = null; hideStatus(); }
           render();
         }, 200);
@@ -4314,6 +4315,7 @@
     var name = trimmedName || (host && loadPeerNames()[host]) || fallbackHostName(url);
     var s = { id: String(Date.now()) + '-' + Math.random().toString(36).slice(2, 6), name: name, url: url, autoName: autoName };
     list.push(s);
+    if (isLocal(url)) localStorage.removeItem(LOCAL_HIDDEN);
     save(list);
     render();
     var li = $('list').querySelector('[data-id="' + s.id + '"]');
@@ -4394,7 +4396,9 @@
     if (!srcInfoOf(merged) && old && merged.source && samePath(old.path, merged.source.path)) merged.sourceInfo = old;
     return merged;
   }
-  function ensureLocalEntry() {
+  function ensureLocalEntry(auto) {
+    if (auto && localStorage.getItem(LOCAL_HIDDEN) === '1') return null;
+    localStorage.removeItem(LOCAL_HIDDEN);
     var list = load(), hit = list.filter(function (x) { return isLocal(x.url); })[0];
     if (hit) return hit;
     hit = { id: 'local', name: '本机', url: LOCAL_URL };
@@ -5052,7 +5056,7 @@
         localSupported = true;
         localRunning = !!(st && st.running);
         var hadAny = load().length > 0;
-        ensureLocalEntry();
+        ensureLocalEntry(true);
         if (!hadAny && adder.classList.contains('open') && !$('addr').value && !$('name').value) {
           adder.classList.remove('open');
           $('add-open').setAttribute('aria-expanded', 'false');

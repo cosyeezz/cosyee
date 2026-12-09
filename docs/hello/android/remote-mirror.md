@@ -32,8 +32,11 @@ paths:
   - 代管另一台机器的模拟器：本机服务端 `GET /api/android/remote/avds` 按投屏同一套机器查找去读目标的 `/api/android/state`；`POST /api/android/remote/start` 先请求目标 `/api/android/share/grant` 再启动（目标按远程请求 headless）。两者只允许本机请求，不带目标令牌；目标开了 authToken 时列表返回 `error`、启动返回目标的 403。
 - **前端面板三种模式（`web/src/ui/android/AndroidPanel.tsx` / `web/src/core/api.ts`）**：
   - `local`（本机页面）：全部走相对路径，保持原有行为。
-  - `remote-bridge`（远程页面 + `__cosyeeLocalRemote` 桥）：设备管理与 SDK 套件走 B；投屏列表、发起/停止投屏、A 端 scrcpy 检测与安装日志走桥到 A。运行中设备行提供「投屏 / 停止投屏」（未开持久共享时先调 `androidShareGrant`）；点击启动/冷启动/清除数据启动后在后台轮询 `booted`（面板关闭后继续，3 分钟超时）自动投屏。
-  - `remote-no-bridge`（远程无桥，如手机浏览器）：管理功能照常；投屏按钮置灰并提示「投屏需要在桌面客户端里打开」，「远程模拟器」栏同样提示，不调用投屏接口。
+  - `remote-bridge`（远程页面 + `__cosyeeLocalRemote` 桥）：设备管理与 SDK 套件走 B；投屏列表、发起/停止投屏、A 端 scrcpy 检测与安装日志走桥到 A。下方「投屏」区合并 B 的运行设备与 A 发现的共享设备，提供「投屏 / 停止投屏」（未开持久共享时先调 `androidShareGrant`）；点击启动/冷启动/清除数据启动后在后台轮询 `booted`（面板关闭后继续，3 分钟超时）自动投屏。
+  - `remote-no-bridge`（远程无桥，如手机浏览器）：管理功能照常；投屏按钮置灰并提示「投屏需要在桌面客户端里打开」，「投屏」栏同样提示，不调用投屏接口。
+
+- 设备管理标题取 B 的 tailnet/devices 中 self.name，读取失败回退 state.machine。关机改名走 B 的管理接口，迁移 AVD、设置、备份和校验文件、日志与镜像影子目录。恢复时以压缩包内唯一 AVD 目录为准。
+- 投屏双方需支持会话隧道。每次投屏先建立携带 serial/session 的控制 WS，再接入同一会话的 adb 和视频通道。宿主机按 serial 替换控制连接、关闭前任所有通道，观看端随控制连接关闭结束 scrcpy。本机投屏也走回环隧道。Windows 直接运行 scrcpy.exe，隐藏控制台。缺少默认音频输出时仅重试一次无声投屏。
 
 ## 踩坑
 

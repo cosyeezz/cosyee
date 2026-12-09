@@ -137,7 +137,8 @@ import { EvolveService } from './evolve/service.js';
 import { createClaudeOneShot, type OneShotModelFn } from './evolve/triggerEval.js';
 import { NetworkService } from './tailnet/watch.js';
 import { AndroidService } from './android/service.js';
-import { attachTunnel, tunnelPortAllowed } from './android/share.js';
+import { ANDROID_SERIAL_RE } from '@cosyee/shared';
+import { MirrorOwners, attachTunnel, tunnelPortAllowed } from './android/share.js';
 import { TailnetApi } from './tailnet/api.js';
 import { TailnetNodes } from './tailnet/nodes.js';
 import { TransferService } from './tailnet/transfer.js';
@@ -1707,6 +1708,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   // 流式语音识别：前端推 16kHz s16le PCM，服务端回传 partial / definite / final
   const sttWss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
   // 安卓投屏隧道：裸 TCP 字节流（adb / scrcpy 视频），不压缩
+  const mirrorOwners = new MirrorOwners();
   const androidWss = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 * 1024, perMessageDeflate: false });
 
   server.on('upgrade', (req, socket, head) => {
@@ -1735,9 +1737,20 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
         const loop = isLoopbackAddr(req.socket.remoteAddress);
         if (!android.shareAllowed() || (bindHost !== TAILSCALE_MODE && !loop)) return reject(403, 'Forbidden');
         const port = Number(url.searchParams.get('port'));
-        if (!tunnelPortAllowed(port)) return reject(400, 'Bad Request');
+        const serial = url.searchParams.get('serial') ?? '';
+        const id = url.searchParams.get('session') ?? '';
+        const control = url.searchParams.get('control') === '1';
+        // 旧版观看端不带 serial / session：照旧直通，不参与「同一模拟器只保留一个投屏」
+        const legacy = !serial && !id && !control;
+        if (!legacy && (!ANDROID_SERIAL_RE.test(serial) || !/^[a-f0-9-]{36}$/.test(id))) return reject(400, 'Bad Request');
+        if (!control && !tunnelPortAllowed(port)) return reject(400, 'Bad Request');
         android.renewShareGrant();
-        androidWss.handleUpgrade(req, socket, head, (ws) => attachTunnel(ws, port));
+        androidWss.handleUpgrade(req, socket, head, (ws) => {
+          if (legacy) attachTunnel(ws, port);
+          else if (control) mirrorOwners.claim(serial, id, ws);
+          else if (mirrorOwners.join(serial, id, ws)) attachTunnel(ws, port);
+          else ws.terminate();
+        });
         return;
       }
       if (url.pathname === '/api/browser/stream') {

@@ -26,6 +26,7 @@ import {
   assertAvdName,
   backupAvd,
   cloneAvd,
+  setIniKeys,
   createAvd,
   getAvd,
   listAvds,
@@ -62,6 +63,7 @@ import {
   sdkRoot,
   type SdkEnv,
 } from './sdk.js';
+import { WebSocket } from 'ws';
 import { freeForwardPort, openLocalForward, type LocalForward } from './share.js';
 import { CARRIERS, buildShadowSysdir, normalizePhone } from './sim.js';
 import { defaultRouteIface, hostTunFrom, proxyReachable, readSystemProxy } from './sysproxy.js';
@@ -146,6 +148,7 @@ const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 interface MirrorEntry {
   info: AndroidMirror;
   child: ChildProcess;
+  control: WebSocket;
   forwards: LocalForward[];
 }
 
@@ -480,6 +483,7 @@ export class AndroidService {
 
   create(name: string, presetId: string): void {
     assertAvdName(name);
+    this.assertIdle(name);
     const preset = PRESETS.find((p) => p.id === presetId);
     if (!preset) throw new Error('机型不存在');
     const sysdir = installedSystemImages(this.root())[0];
@@ -520,6 +524,7 @@ export class AndroidService {
     fs.mkdirSync(logDir, { recursive: true });
     const logFile = path.join(logDir, `${name}.log`);
     const label = o.wipe ? '清除数据并启动' : o.cold ? '冷启动' : '启动';
+    this.requireAvd(name);
     const done = this.background([name], label, async () => {
       startEmulator(
         {
@@ -570,6 +575,68 @@ export class AndroidService {
     if (!serial) throw new Error(`${name} 没在运行`);
     const ctx = this.adbCtx();
     return { done: this.background([name], '关机', async () => void (await stopDevice(ctx, serial))) };
+  }
+
+  async rename(src: string, dst: string): Promise<void> {
+    const rec = this.requireAvd(src);
+    assertAvdName(dst);
+    if (getAvd(this.avdHome(), dst)) throw new Error(`已有名为 ${dst} 的设备`);
+    this.assertIdle(src, dst);
+    this.busy.set(src, '改名');
+    this.busy.set(dst, '改名');
+    const undo: (() => void)[] = [];
+    const move = (from: string, to: string) => {
+      if (fs.existsSync(to)) throw new Error(`已有同名文件或设备：${to}`);
+      fs.renameSync(from, to);
+      undo.push(() => fs.renameSync(to, from));
+    };
+    const update = (file: string, keys: Record<string, string>) => {
+      const original = fs.readFileSync(file, 'utf8');
+      undo.push(() => fs.writeFileSync(file, original));
+      fs.writeFileSync(file, setIniKeys(original, keys));
+    };
+    try {
+      if ((await this.running()).has(src) || fs.readdirSync(rec.dir).some(n => /\.(lock|lck)$/i.test(n)))
+        throw new Error('请先关机再改名');
+      const home = this.avdHome();
+      const dir = path.join(home, `${dst}.avd`);
+      move(rec.dir, dir);
+      const ini = path.join(home, `${dst}.ini`);
+      move(path.join(home, `${src}.ini`), ini);
+      update(ini, { path: dir, 'path.rel': `avd/${dst}.avd` });
+      update(path.join(dir, 'config.ini'), { 'avd.ini.displayname': dst, 'avd.id': dst, 'avd.name': dst });
+      for (const [from, to] of [
+        [this.dataDir('sysimg', src), this.dataDir('sysimg', dst)],
+        [this.dataDir('logs', src + '.log'), this.dataDir('logs', dst + '.log')],
+      ] as const) if (fs.existsSync(from)) move(from, to);
+      for (const b of listBackups(this.backupDir()).filter(b => b.avd === src)) {
+        const from = path.join(this.backupDir(), b.file);
+        const to = path.join(this.backupDir(), dst + b.file.slice(src.length));
+        move(from, to);
+        if (fs.existsSync(from + '.cosyee.json')) move(from + '.cosyee.json', to + '.cosyee.json');
+        if (fs.existsSync(from + '.sha256')) {
+          move(from + '.sha256', to + '.sha256');
+          const checksum = fs.readFileSync(to + '.sha256', 'utf8');
+          undo.push(() => fs.writeFileSync(to + '.sha256', checksum));
+          fs.writeFileSync(to + '.sha256', checksum.replace(b.file, path.basename(to)));
+        }
+      }
+      const settings = this.readSettings();
+      for (const table of [settings.avds, settings.launched]) {
+        if (Object.hasOwn(table, src)) {
+          Object.defineProperty(table, dst, Object.getOwnPropertyDescriptor(table, src)!);
+        }
+        delete table[src];
+      }
+      this.writeSettings(settings);
+      this.errors.delete(src);
+    } catch (error) {
+      for (const revert of undo.reverse()) revert();
+      throw error;
+    } finally {
+      this.busy.delete(src);
+      this.busy.delete(dst);
+    }
   }
 
   async clone(src: string, dst: string): Promise<{ done: Promise<void> }> {
@@ -628,6 +695,7 @@ export class AndroidService {
     this.requireAvd(name);
     this.assertIdle(name);
     if ((await this.running()).has(name)) throw new Error(`${name} 正在运行，先关机再删除`);
+    this.assertIdle(name);
     removeAvd(this.avdHome(), name);
     fs.rmSync(this.dataDir('sysimg', name), { recursive: true, force: true });
     fs.rmSync(this.dataDir('logs', `${name}.log`), { force: true });
@@ -658,6 +726,7 @@ export class AndroidService {
   async setProxy(name: string, p: { enabled: boolean; url: string }): Promise<void> {
     this.requireAvd(name);
     const url = p.url.trim() ? normalizeProxy(p.url) : ((await this.proxyDefault()) ?? '');
+    this.requireAvd(name);
     if (p.enabled && !url) throw new Error('没读到系统代理，请填写代理地址，如 http://127.0.0.1:7890');
     this.updateAvdSettings(name, (a) => {
       a.proxy = { enabled: p.enabled, url };
@@ -689,14 +758,15 @@ export class AndroidService {
 
   // ---------- 共享（被投屏端） ----------
 
-  async shareInfo(): Promise<AndroidShareInfo> {
+  async shareInfo(reservePort = true): Promise<AndroidShareInfo> {
     const machine = this.machineName();
     if (!this.shareAllowed()) return { machine, disabled: true };
     const now = this.nowFn();
     for (const [p, at] of this.heldPorts) if (now - at > SHARE_PORT_HOLD_MS) this.heldPorts.delete(p);
-    const port = await freeForwardPort(this.heldPorts.keys());
+    let port = await freeForwardPort(this.heldPorts.keys());
+    while (port !== null && this.heldPorts.has(port)) port = await freeForwardPort(this.heldPorts.keys());
     if (port === null) throw new Error('本机没有空闲的投屏转发端口（27183–27199）');
-    this.heldPorts.set(port, now);
+    if (reservePort) this.heldPorts.set(port, now);
     const running = await this.running();
     const records = new Map(listAvds(this.avdHome()).map((r) => [r.name, r]));
     const adb = this.adb();
@@ -710,8 +780,8 @@ export class AndroidService {
 
   // ---------- 投屏端 ----------
 
-  private async fetchShare(peer: CollabPeer): Promise<AndroidShareInfo> {
-    const res = await this.fetchFn(`${peer.url}/api/android/share`, { signal: AbortSignal.timeout(5000) });
+  private async fetchShare(peer: CollabPeer, listOnly = false): Promise<AndroidShareInfo> {
+    const res = await this.fetchFn(`${peer.url}/api/android/share${listOnly ? '?list=1' : ''}`, { signal: AbortSignal.timeout(5000) });
     if (res.status === 404) throw new Error('对方的 Cosyee 版本不支持安卓投屏');
     if (!res.ok) {
       const body = (await res.json().catch(() => null)) as { error?: string } | null;
@@ -807,7 +877,7 @@ export class AndroidService {
       this.peerList().map(async ({ peer, self }) => {
         if (!peer.online) return { machine: peer.name, self, online: false, error: '离线', info: null };
         try {
-          return { machine: peer.name, self, online: true, error: null, info: await this.fetchShare(peer) };
+          return { machine: peer.name, self, online: true, error: null, info: await this.fetchShare(peer, true) };
         } catch (e) {
           return { machine: peer.name, self, online: true, error: errText(e), info: null };
         }
@@ -836,11 +906,25 @@ export class AndroidService {
     if (dup) throw new Error('这台模拟器已经在投屏');
 
     const wsBase = entry.peer.url.replace(/^http/, 'ws');
+    const id = randomUUID();
+    const tunnel = `${wsBase}/api/android/share/tunnel?serial=${serial}&session=${id}`;
+    const control = new WebSocket(tunnel + '&control=1', { handshakeTimeout: 5000 });
+    control.on('error', () => control.terminate());
+    await new Promise<void>((resolve, reject) => {
+      control.once('open', resolve);
+      control.once('error', reject);
+    }).catch((e: unknown) => {
+      // 旧版宿主机不认 control 通道，握手回 400
+      if (/\b400\b/.test(String(e))) throw new Error(`${peerName} 上的 Cosyee 版本较旧，先把它更新到最新再投屏`);
+      throw e;
+    });
     const forwards: LocalForward[] = [];
     try {
-      forwards.push(await openLocalForward(`${wsBase}/api/android/share/tunnel?port=5037`));
-      forwards.push(await openLocalForward(`${wsBase}/api/android/share/tunnel?port=${info.forwardPort}`));
+      forwards.push(await openLocalForward(`${tunnel}&port=5037`));
+      forwards.push(await openLocalForward(`${tunnel}&port=${info.forwardPort}`));
+      if (control.readyState !== WebSocket.OPEN) throw new Error('投屏已被其他设备接管');
     } catch (e) {
+      control.terminate();
       for (const f of forwards) f.close();
       throw e;
     }
@@ -849,52 +933,49 @@ export class AndroidService {
     const adb = this.adb();
     if (adb) env.ADB = adb;
     const title = `${peerName} · ${device.avd}`;
-    const child = this.spawnFn(
-      scrcpy,
-      [
-        '-s', serial,
-        '--port', String(info.forwardPort),
-        '--tunnel-host=127.0.0.1',
-        `--tunnel-port=${videoFwd.port}`,
-        '--window-title', title,
-        '--video-bit-rate', '6M',
-      ],
-      { env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: false, shell: false },
-    );
-    const id = randomUUID();
-    const m: MirrorEntry = { info: { id, machine: peerName, serial, avd: device.avd, startedAt: Date.now() }, child, forwards };
-    let output = '';
-    const keep = (b: Buffer) => {
-      output = (output + b.toString('utf8')).slice(-4000);
-    };
-    child.stdout?.on('data', keep);
-    child.stderr?.on('data', keep);
-    this.mirrorsById.set(id, m);
     const cleanup = () => {
+      control.terminate();
       for (const f of forwards) f.close();
       this.mirrorsById.delete(id);
     };
-    child.on('error', cleanup);
-    // 刚启动就退出：把 scrcpy 的报错带回界面
-    const early = await new Promise<number | null | 'running'>((resolve) => {
-      const t = setTimeout(() => resolve('running'), 4000);
-      child.once('exit', (code) => {
-        clearTimeout(t);
-        resolve(code);
-      });
-      child.once('error', () => {
-        clearTimeout(t);
-        resolve(-1);
-      });
-    });
-    if (early !== 'running') {
+    const args = [
+      '-s', serial, '--port', String(info.forwardPort), '--tunnel-host=127.0.0.1',
+      `--tunnel-port=${videoFwd.port}`, '--window-title', title, '--video-bit-rate', '6M',
+    ];
+    try {
+      for (;;) {
+        if (control.readyState !== WebSocket.OPEN) throw new Error('投屏已被其他设备接管');
+        const child = this.spawnFn(scrcpy, args, { env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, shell: false });
+        const stop = () => { child.kill(); };
+        control.once('close', stop);
+        const m: MirrorEntry = { info: { id, machine: peerName, serial, avd: device.avd, startedAt: Date.now() }, child, control, forwards };
+        this.mirrorsById.set(id, m);
+        let output = '';
+        const keep = (b: Buffer) => { output = (output + b.toString('utf8')).slice(-4000); };
+        child.stdout?.on('data', keep);
+        child.stderr?.on('data', keep);
+        const early = await new Promise<boolean>((resolve, reject) => {
+          const timer = setTimeout(() => resolve(false), 4000);
+          child.once('error', e => { clearTimeout(timer); reject(e); });
+          child.once('close', () => { clearTimeout(timer); resolve(true); });
+        });
+        if (!early) {
+          child.once('close', cleanup);
+          if (this.env.platform === 'darwin' && child.pid) this.bringToFront(child.pid);
+          return m.info;
+        }
+        control.off('close', stop);
+        if (output.includes('No default audio device available') && !args.includes('--no-audio')) {
+          args.push('--no-audio');
+          continue;
+        }
+        const reason = output.split(/\r?\n/).filter(l => /error/i.test(l)).slice(-2).join(' ').trim();
+        throw new Error(`scrcpy 启动失败${reason ? '：' + reason.slice(0, 300) : ''}`);
+      }
+    } catch (error) {
       cleanup();
-      const reason = output.split(/\r?\n/).filter((l) => /ERROR|error/.test(l)).slice(-2).join(' ').trim();
-      throw new Error(`scrcpy 启动失败${reason ? `：${reason.slice(0, 300)}` : `（退出码 ${early}）`}`);
+      throw error;
     }
-    child.once('exit', cleanup);
-    if (this.env.platform === 'darwin' && child.pid) this.bringToFront(child.pid);
-    return m.info;
   }
 
   /** 从服务端进程拉起的窗口在 Mac 上不一定到前台，用 System Events 按 pid 调上来（尽力而为） */
@@ -909,6 +990,7 @@ export class AndroidService {
   stopMirror(id: string): void {
     const m = this.mirrorsById.get(id);
     if (!m) throw new Error('投屏会话不存在');
+    m.control.terminate();
     m.child.kill();
     for (const f of m.forwards) f.close();
     this.mirrorsById.delete(id);

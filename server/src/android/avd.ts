@@ -303,7 +303,7 @@ export async function restoreAvd(home: string, backupDir: string, file: string, 
   assertAvdName(target);
   const m = BACKUP_RE.exec(file);
   if (!m || file !== path.basename(file)) throw new Error('备份文件名不合法');
-  const src = m[1]!;
+  // 改名会迁移备份文件名，压缩包内保留备份时的目录名。
   const archive = path.join(backupDir, file);
   if (!fs.existsSync(archive)) throw new Error('备份文件不存在');
   if (exists(home, target)) throw new Error(`已有名为 ${target} 的设备，先删除或换个名字`);
@@ -321,7 +321,9 @@ export async function restoreAvd(home: string, backupDir: string, file: string, 
       timeoutMs: 2 * 60 * 60_000,
     });
     if (r.code !== 0) throw new Error(`解包失败：${(r.stderr || r.stdout).trim().slice(0, 300)}`);
-    const dir = path.join(staging, `${src}.avd`);
+    const dirs = fs.readdirSync(staging, { withFileTypes: true }).filter(d => d.isDirectory() && d.name.endsWith('.avd'));
+    if (dirs.length !== 1) throw new Error('备份里没有唯一的设备目录');
+    const dir = path.join(staging, dirs[0]!.name);
     if (!fs.existsSync(path.join(dir, 'config.ini'))) throw new Error('备份里没有设备目录');
     fs.renameSync(dir, avdDir(home, target));
   } finally {

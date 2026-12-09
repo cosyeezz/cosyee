@@ -137,12 +137,13 @@ export class TransferService {
   }
 
   /** 把 input 流式发给 ip；失败也记入历史（size 为已读出的字节数），然后抛错 */
-  async send(input: Readable, name: string, ip: string, peer: string | null): Promise<TransferRecord> {
+  async send(input: Readable, name: string, ip: string, peer: string | null, progress?: (bytes: number) => void): Promise<TransferRecord> {
     if (!validTransferName(name)) throw new Error('文件名不合法');
     let sent = 0;
     const counter = new Transform({
       transform(chunk: Buffer, _enc, cb) {
         sent += chunk.length;
+        progress?.(sent);
         cb(null, chunk);
       },
     });

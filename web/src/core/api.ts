@@ -3,7 +3,7 @@ import type {
   AccountTestResult, AccountUsage, ResetProbeStatus, AgyAccountList, AgyResetProbeStatus, AgyTestResult, HandoffChoice, HandoffPrefs, BrowserHistoryItem, BrowserMarks, CodeBuddyAccountList, CodeBuddyLoginMethod, DshAccountList, DshLoginMethod, DelegateAccountGroup, AccountFamily, DelegateBackendId, BrowserHover, BrowserPickResult, BrowserProfileStatus, BrowserStatus, CodexAccountList, CodexLoginMethod, PiAccountList, PiLoginMethod, DelegateModelList, Account, AccountDedupeResult, AccountList, AccountLogin, ApiAuthType, ApiModelListing, ApiModelMap, Bootstrap, CliModelList, BrowseDir, ComponentId, ComponentList, ComponentStatus, ClientMsg, ContextUsage, DeletedSession, ExecResult, ExecStreamMsg, FilePreview, KiroBalance, KiroLoginMethod, KiroStatus, ModelMapOptions, LedgerBackend, LedgerSummary, LedgerSummaryRange, LedgerWindowDetail, LedgerWindowKind, LedgerWindowList, PickedItem, PreviewInfo, PriceTable, ReplyMap, ServerMsg, SessionConfig, SessionDetail, SessionSummary, SessionUsage, SessionActivity as SessionActivitySummary, SkillContent, SkillDetail, SkillMode, SkillSaveResult, SpeechKind, SpeechSettingsPatch, SpeechSettingsView, SpeechStatus, SpeechTestOptions, SpeechTestResult, SpeechUsageKind, SpeechUsageView, SubagentConfig, SubagentMode, SubagentState, ToolProfileApply, ToolProfilePatch, TtsPrepared, SubagentCost, ToolStats, RecentCalls, UsageInfo, VideoSettings, VideoStatus, Workspace,
   EvolveApplyInput, EvolveChange, EvolveGrowthOverview, EvolveIssue, EvolveIssueList, EvolveListResult, EvolveMemoryView, EvolveMetrics, EvolveProposal, EvolveReportInput, EvolveSkillRow, IssueLayer, IssueStatus, MonitorStats, ProposalDecision, NetworkFixPrompt, NetworkStatus, SessionUsageByAccount,
   SkillOptSessionRef, SkillOptView, SkillStageActionInput, SkillStageStartInput, SkillUpstreamInfo,
-  TailnetAuthKey, TailnetAuthKeyInput, TailnetCredInfo, TailnetCredInput, TailnetDeviceList, TailnetOpResult, TailnetOverview, TailnetPruneResult, TransferRecord, TransferState, TransferTarget, AndroidMirror, AndroidRemoteAvds, AndroidRemoteList, AndroidState, RemoteAction, RemoteCheck, RemoteCredentialInput, RemoteResult,
+  TailnetAuthKey, TailnetAuthKeyInput, TailnetCredInfo, TailnetCredInput, TailnetDeviceList, TailnetOpResult, TailnetOverview, TailnetPruneResult, TransferRecord, TransferState, TransferTarget, AndroidRenameRequest, AndroidMirror, AndroidRemoteAvds, AndroidRemoteList, AndroidState, RemoteAction, RemoteCheck, RemoteCredentialInput, RemoteResult,
   CollabInfo, CollabPeersResponse, CollabSettings,
   SystemPromptView,
   DesignApplyResult, DesignBoardData, DesignBoardFile, DesignBoardList, DesignBoardPutResult, DesignCheckResult, DesignCodegenResult, DesignData, DesignOverview, DesignPutResult,
@@ -842,6 +842,30 @@ export const api = {
   /** 工具箱「文件传输」（Taildrop）：状态与记录 / 可发送的设备 / 发送（XHR 拿上传进度）/ 设置 / 打开接收目录或某个收到的文件 / 清空记录 */
   transferState: () => req<TransferState>('GET', '/api/transfer/state'),
   transferTargets: () => req<TransferTarget[]>('GET', '/api/transfer/targets'),
+  async transferSendPath(path: string, target: string, progress: (sent: number, size: number) => void, signal: AbortSignal) {
+    const res = await fetch('/api/transfer/send-path', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ path, target }), signal,
+    });
+    if (!res.ok) throw new Error((await res.json()).error || `HTTP ${res.status}`);
+    const reader = res.body!.pipeThrough(new TextDecoderStream()).getReader();
+    let buffer = '';
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) throw new Error('发送连接中断');
+        const lines = (buffer + value).split('\n');
+        buffer = lines.pop()!;
+        for (const line of lines) {
+          const event = JSON.parse(line);
+          if (event.error) throw new Error(event.error);
+          if (event.record) return;
+          progress(event.sent, event.size);
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+  },
   transferSend: (file: Blob, name: string, target: TransferTarget, onProgress?: (ratio: number) => void, signal?: AbortSignal): Promise<TransferRecord> =>
     new Promise((resolve, reject) => {
       const xhr = new XMLHttpRequest();
@@ -868,6 +892,8 @@ export const api = {
   androidStart: (name: string, opts: { cold?: boolean; wipe?: boolean } = {}) =>
     req<{ ok: true }>('POST', `/api/android/avd/${encodeURIComponent(name)}/start`, opts),
   androidStop: (name: string) => req<{ ok: true }>('POST', `/api/android/avd/${encodeURIComponent(name)}/stop`, {}),
+  androidRename: (name: string, target: string) =>
+    req<{ ok: true }>('POST', `/api/android/avd/${encodeURIComponent(name)}/rename`, { target } satisfies AndroidRenameRequest),
   androidClone: (name: string, target: string) =>
     req<{ ok: true }>('POST', `/api/android/avd/${encodeURIComponent(name)}/clone`, { target }),
   androidBackup: (name: string) => req<{ ok: true }>('POST', `/api/android/avd/${encodeURIComponent(name)}/backup`, {}),

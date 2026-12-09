@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type { TransferState, TransferTarget } from '@cosyee/shared';
-import FilesPanel, { formatSize, receiverText } from './FilesPanel';
+import FilesPanel, { formatSize, receiverText, receiverOptions } from './FilesPanel';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -75,6 +75,13 @@ class FakeXhr {
 }
 
 describe('FilesPanel 工具函数', () => {
+  it('切换发送方后排除自身，只有从桌面发送时才加入服务器', () => {
+    const a = { ips: [targets[1].ip], name: 'win' };
+    const b = { ips: ['100.64.0.1'], name: 'server' };
+    expect(receiverOptions(targets, b)).toEqual(targets);
+    const desktopTargets = [...targets, { ...targets[1], ip: b.ips[0], name: b.name }];
+    expect(receiverOptions(desktopTargets, a).map(t => t.name)).toEqual(['phone', 'server']);
+  });
   it('文件大小与接收状态', () => {
     expect(formatSize(12)).toBe('12 B');
     expect(formatSize(1536)).toBe('1.5 KB');
@@ -92,7 +99,7 @@ describe('FilesPanel', () => {
     const text = document.body.textContent!;
     expect(text).toContain('自动接收中 · /Users/x/Downloads/Cosyee');
     expect(document.body.querySelector('[role="radio"][aria-checked="true"]')?.textContent).toBe('win');
-    expect(text).toContain('拖入文件发送到 win');
+    expect(text).toContain('拖入文件从 本机 发送到 win');
     expect(text).toContain('照片.jpg');
     expect(text).toContain('收到 · 2.0 KB');
     expect(text).toContain('发给 phone · 1 B');

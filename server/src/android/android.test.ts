@@ -37,7 +37,9 @@ import {
   readSystemProxy,
 } from './sysproxy.js';
 import net from 'node:net';
-import { checkAdbFirstRequest, freeForwardPort, tunnelPortAllowed } from './share.js';
+import { EventEmitter } from 'node:events';
+import type { WebSocket } from 'ws';
+import { MirrorOwners, checkAdbFirstRequest, freeForwardPort, tunnelPortAllowed } from './share.js';
 import {
   buildShadowSysdir,
   ICC_REL,
@@ -183,6 +185,52 @@ describe('AVD 文件', () => {
     expect(cfg.get('hw.cpu.arch')).toBe('arm64');
     expect(cfg.get('target')).toBe('android-37.0');
     expect(cfg.get('hw.lcd.width')).toBe('2076');
+  });
+
+  it('关机改名迁移数据、备份及设置，拒绝锁定和冲突并回滚', async () => {
+    const home = tmp();
+    const backupDir = path.join(home, 'backups');
+    const svc = new AndroidService({ home, backupDir, bindHost: '127.0.0.1',
+      sdkEnv: { platform: 'linux', env: { ANDROID_AVD_HOME: home, ANDROID_HOME: home, PATH: '' }, home } });
+    createAvd(home, { name: 'A', preset: PRESETS[0]!, sysdir: SYSDIR });
+    fs.mkdirSync(backupDir);
+    const suffix = '-20261208-120000.tar.gz';
+    const archive = (name: string) => path.join(backupDir, name + suffix);
+    fs.writeFileSync(archive('A'), 'original');
+    fs.writeFileSync(archive('B'), 'collision');
+    svc.setPhone('A', '+12345678');
+    await expect(svc.rename('A', 'B')).rejects.toThrow(/同名/);
+    expect(getAvd(home, 'A')).toBeTruthy();
+    fs.unlinkSync(archive('B'));
+    fs.writeFileSync(archive('A') + '.cosyee.json', '{}');
+    await svc.rename('A', 'B');
+    expect(fs.existsSync(archive('B') + '.cosyee.json')).toBe(true);
+    expect(getAvd(home, 'A')).toBeNull();
+    expect(getAvd(home, 'B')!.config.get('avd.ini.displayname')).toBe('B');
+    expect(parseIni(fs.readFileSync(path.join(home, 'B.ini'), 'utf8')).get('path.rel')).toBe('avd/B.avd');
+    expect(JSON.parse(fs.readFileSync(path.join(home, 'android.json'), 'utf8')).avds).toHaveProperty('B.phone');
+    expect(fs.readFileSync(archive('B'), 'utf8')).toBe('original');
+    fs.writeFileSync(path.join(home, 'B.avd', 'hardware-qemu.ini.lock'), '');
+    await expect(svc.rename('B', 'C')).rejects.toThrow(/关机/);
+    svc.dispose();
+  });
+
+  it('同一 serial 的新控制连接撤销旧通道，旧连接不能重入', () => {
+    const owners = new MirrorOwners();
+    const socket = () => Object.assign(new EventEmitter(), { terminate: vi.fn() }) as unknown as WebSocket;
+    const first = socket(), next = socket(), video = socket(), other = socket();
+    owners.claim('a', 'one', first);
+    owners.claim('b', 'one', other);
+    expect(owners.join('a', 'one', video)).toBe(true);
+    owners.claim('a', 'two', next);
+    expect(first.terminate).toHaveBeenCalledOnce();
+    expect(video.terminate).toHaveBeenCalledOnce();
+    expect(other.terminate).not.toHaveBeenCalled();
+    first.emit('close');
+    expect(owners.join('a', 'one', socket())).toBe(false);
+    expect(owners.join('a', 'two', socket())).toBe(true);
+    next.emit('close');
+    expect(owners.join('a', 'two', socket())).toBe(false);
   });
 
   it('新建、克隆（不带快照和锁）、删除', async () => {
@@ -862,7 +910,7 @@ describe('备份与恢复', () => {
   it('号码、运营商、代理随备份带走，恢复成新名字时还原；老备份没有设置也能恢复', async () => {
     const home = tmp();
     const avds = path.join(home, 'avd');
-    const svc = new AndroidService({ home, bindHost: '127.0.0.1', backupDir: path.join(home, 'bk'), sdkEnv: { platform: 'linux', env: { ANDROID_AVD_HOME: avds, PATH: process.env.PATH ?? '' }, home } });
+    const svc = new AndroidService({ home, bindHost: '127.0.0.1', backupDir: path.join(home, 'bk'), sdkEnv: { platform: process.platform, env: { ANDROID_AVD_HOME: avds, PATH: process.env.PATH ?? '', SystemRoot: process.env.SystemRoot }, home } });
     createAvd(avds, { name: 'A', preset: PRESETS[0]!, sysdir: 'system-images/android-37.0/google_apis_playstore/arm64-v8a/' });
     fs.writeFileSync(path.join(getAvd(avds, 'A')!.dir, 'userdata-qemu.img'), 'data');
     svc.setPhone('A', '+86 138 0013 8000');
@@ -884,5 +932,5 @@ describe('备份与恢复', () => {
     r = (await svc.state()).avds.find((x) => x.name === 'R2')!;
     expect(r).toMatchObject({ phoneNumber: null, carrier: null, lastError: null });
     svc.dispose();
-  });
+  }, 30_000); // 真打包解包，满载并行时 Windows 上会超过默认 5 秒
 });

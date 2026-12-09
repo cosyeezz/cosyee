@@ -57,6 +57,16 @@ afterEach(() => {
 });
 
 describe('PickerDialog', () => {
+  it('发送时只允许勾选文件，跨目录保留选择', async () => {
+    await open('files');
+    expect(byLabel('选择 src')).toBeNull();
+    await click(button('a.md'));
+    await click(button('src'));
+    await flush();
+    await click(button('c.ts'));
+    await click(button('发送'));
+    expect(done).toHaveBeenCalledWith(['/w/a.md', '/w/src/c.ts']);
+  });
   it('文件模式：勾选文件、进入文件夹后继续勾选，「添加」返回全部绝对路径', async () => {
     await open('mixed');
     expect(fakeBrowse).toHaveBeenCalledWith(undefined);

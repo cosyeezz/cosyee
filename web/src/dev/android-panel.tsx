@@ -1,7 +1,7 @@
 // 安卓模拟器面板真实组件验收页（?dev=android-panel）
 // 假数据客户端，?scene=ready|install|empty 切换场景，?theme=dark|light 切换主题。
 import { useLayoutEffect, useMemo, useState } from 'react';
-import type { AndroidAvd, AndroidMirror, AndroidRemoteList, AndroidState, ComponentStatus } from '@cosyee/shared';
+import type { AndroidAvd, AndroidMirror, AndroidRemoteList, AndroidState, ComponentStatus, TailnetDeviceList } from '@cosyee/shared';
 import AndroidPanel, { type AndroidPanelClient } from '../ui/android/AndroidPanel';
 
 type Scene = 'ready' | 'install' | 'empty';
@@ -117,6 +117,8 @@ function makeClient(scene: Scene): AndroidPanelClient {
     androidStart: ok,
     androidStop: ok,
     androidClone: ok,
+    androidRename: ok,
+    tailnetDevices: async () => ({ devices: [{ name: 'mac-mini', self: true }], managed: false }) as unknown as TailnetDeviceList,
     androidBackup: ok,
     androidRestore: ok,
     androidSetPhone: ok,

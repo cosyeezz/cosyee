@@ -98,5 +98,9 @@
 }
 .cz-pick__btn:hover:not(:disabled) { background: var(--bg-hover); }
 .cz-pick__btn:disabled { opacity: .5; cursor: not-allowed; }
+@media (pointer: coarse), (max-width: 600px) {
+  .cz-pick { --picker-touch-target: 44px; }
+  .cz-pick button, .cz-pick__path { min-height: var(--picker-touch-target); min-width: var(--picker-touch-target); }
+}
 .cz-pick__btn--primary { border-color: var(--border-strong); background: var(--bg-elev); color: var(--text); }
 .cz-pick__btn--primary:hover:not(:disabled) { background: var(--bg-hover); color: var(--text); }

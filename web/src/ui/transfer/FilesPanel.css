@@ -81,6 +81,13 @@
 }
 
 .cz-ft-drop strong { color: var(--text); font-weight: 600; }
+.cz-ft-drop { overflow-wrap: anywhere; cursor: pointer; }
+.cz-ft-sec__head .ui-seg { min-width: 0; flex-wrap: wrap; }
+.cz-ft-sec__head .ui-seg__item { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+@media (pointer: coarse), (max-width: 600px) {
+  .cz-ft-pop { --transfer-touch-target: 44px; }
+  .cz-ft-pop button { min-height: var(--transfer-touch-target); min-width: var(--transfer-touch-target); }
+}
 .cz-ft-drop.is-over { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 8%, transparent); color: var(--text-2); }
 .cz-ft-drop.is-disabled { opacity: .6; }
 .cz-ft-drop .cz-tn-link:disabled { color: var(--text-3); cursor: default; text-decoration: none; }

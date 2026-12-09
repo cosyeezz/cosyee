@@ -9,6 +9,7 @@ import { ANDROID_AVD_NAME_RE, type AndroidAvd, type AndroidMirror, type AndroidR
 import { api, isRemoteHost, shouldUseLocalRemoteBridge } from '../../core/api';
 import { startVisibleInterval } from '../../core/visibility';
 import { Icon } from '../icons/Icon';
+import { Button, TextField } from '../kit';
 import { DevicePicker } from './DevicePicker';
 import { MiniSwitch } from '../toolbox/MiniSwitch';
 import { inertLeaving, useAlwaysPresence } from '../twofa/motion';
@@ -20,8 +21,8 @@ import './AndroidPanel.css';
 
 export type AndroidPanelClient = Pick<
   typeof api,
-  | 'androidState' | 'androidLocalState' | 'androidShareGrant' | 'androidInstallLocalScrcpy' | 'androidLocalLog'
-  | 'androidCreate' | 'androidStart' | 'androidStop' | 'androidClone' | 'androidBackup' | 'androidRestore'
+  | 'tailnetDevices' | 'androidState' | 'androidLocalState' | 'androidShareGrant' | 'androidInstallLocalScrcpy' | 'androidLocalLog'
+  | 'androidCreate' | 'androidStart' | 'androidStop' | 'androidRename' | 'androidClone' | 'androidBackup' | 'androidRestore'
   | 'androidSetPhone' | 'androidSetCarrier' | 'androidSetProxy' | 'androidDelete' | 'androidSms' | 'androidOpen'
   | 'androidScreenshotUrl' | 'androidInstallApk' | 'androidSetShare' | 'androidRemotes' | 'androidMirrors' | 'androidMirror'
   | 'androidStopMirror' | 'components' | 'updateComponent' | 'installComponentPart' | 'componentLog'
@@ -66,7 +67,7 @@ export function adbMismatch(local: string | null, remote: string | null | undefi
 type Confirm = { name: string; kind: 'delete' | 'wipe' };
 type Form =
   | { name: string; kind: 'sms'; from: string; text: string }
-  | { name: string; kind: 'clone'; target: string }
+  | { name: string; kind: 'clone' | 'rename'; target: string }
   | null;
 type Job = { id: 'suite' | 'scrcpy'; lines: string[] };
 
@@ -88,6 +89,15 @@ export default function AndroidPanel({ open, onClose, client = defaultClient, mo
   localSdkRef.current = localSdk;
   const [comp, setComp] = useState<ComponentStatus | null>(null);
   const [remotes, setRemotes] = useState<AndroidRemoteList | null>(null);
+  const [displayName, setDisplayName] = useState('');
+  useEffect(() => {
+    if (!open) return;
+    let active = true;
+    void client.tailnetDevices().then(list => {
+      if (active) setDisplayName(list.devices.find(d => d.self)?.name ?? '');
+    }, () => { if (active) setDisplayName(''); });
+    return () => { active = false; };
+  }, [open, client]);
   const [remotesErr, setRemotesErr] = useState<string | null>(null);
   const [mirrors, setMirrors] = useState<AndroidMirror[]>([]);
   const [loading, setLoading] = useState(false);
@@ -457,9 +467,6 @@ export default function AndroidPanel({ open, onClose, client = defaultClient, mo
     const carriers = state?.carriers ?? [];
     const phone = phoneDraft[a.name] ?? a.phoneNumber ?? '';
     const proxyUrl = proxyDraft[a.name] ?? a.proxy.url;
-    const avdMirror = mode === 'remote-bridge' && state?.machine && a.serial
-      ? mirrors.find((x) => x.machine === state.machine && x.serial === a.serial)
-      : undefined;
     return (
       <li key={a.name} className={`cz-an-avd${isOpen ? ' is-open' : ''}`}>
         <div className="cz-an-avd__row">
@@ -484,36 +491,6 @@ export default function AndroidPanel({ open, onClose, client = defaultClient, mo
             <Icon name="refresh" size={14} className="cz-tn-spin" />
           ) : a.running ? (
             <>
-              {mode === 'remote-bridge' && (
-                avdMirror ? (
-                  <button
-                    type="button"
-                    className="cz-tn-chip"
-                    disabled={opBusy}
-                    onClick={() => void run(`unmirror-${avdMirror.id}`, async () => {
-                      await client.androidStopMirror(avdMirror.id);
-                      setMirrors(await client.androidMirrors());
-                    })}
-                  >
-                    停止投屏
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    className="cz-tn-chip"
-                    disabled={disabled || !a.serial || !scrcpyReady}
-                    title={!scrcpyReady ? '请先在本机安装 scrcpy' : undefined}
-                    onClick={() => void run(`mirror-avd-${a.name}`, () => mirrorServerAvd(a.name, a.serial!))}
-                  >
-                    投屏
-                  </button>
-                )
-              )}
-              {mode === 'remote-no-bridge' && (
-                <button type="button" className="cz-tn-chip" disabled title="投屏需要在桌面客户端里打开">
-                  投屏
-                </button>
-              )}
               <button type="button" className="cz-tn-btn" disabled={disabled} onClick={() => void run(`stop-${a.name}`, () => client.androidStop(a.name).then(() => `${a.name} 正在关机`))}>
                 关机
               </button>
@@ -707,27 +684,35 @@ export default function AndroidPanel({ open, onClose, client = defaultClient, mo
             <div className="cz-an-group">
               <span className="cz-an-group__title">副本</span>
               <div className="cz-an-actions">
+                <Button disabled={disabled || a.running} onClick={() => setForm({ name: a.name, kind: 'rename', target: a.name })}>改名</Button>
+                {a.running && <span className="cz-tn-hint">关机后可改名</span>}
                 <button type="button" className="cz-tn-chip" disabled={disabled} onClick={() => setForm({ name: a.name, kind: 'clone', target: `${a.name}_copy` })}>克隆</button>
                 <button type="button" className="cz-tn-chip" disabled={disabled} title={a.running ? '会先安全关机' : undefined} onClick={() => void run(`backup-${a.name}`, () => client.androidBackup(a.name).then(() => `${a.name} 正在备份`))}>备份</button>
                 <button type="button" className="cz-tn-chip is-danger" disabled={disabled} onClick={() => setConfirm({ name: a.name, kind: 'delete' })}>删除</button>
               </div>
-              {formHere?.kind === 'clone' && (
+              {(formHere?.kind === 'clone' || formHere?.kind === 'rename') && (
                 <form
                   className="cz-tn-rename"
                   onSubmit={(e) => {
                     e.preventDefault();
                     const t = formHere.target.trim();
                     if (!ANDROID_AVD_NAME_RE.test(t)) return;
-                    void run(`clone-${a.name}`, async () => {
+                    void run(`${formHere.kind}-${a.name}`, async () => {
+                      if (formHere.kind === 'rename') {
+                        await client.androidRename(a.name, t);
+                        setExpanded(t);
+                        setForm(null);
+                        return `已改名为 ${t}`;
+                      }
                       await client.androidClone(a.name, t);
                       setForm(null);
                       return `正在克隆成 ${t}`;
                     });
                   }}
                 >
-                  <input autoFocus aria-label="新设备名" value={formHere.target} onChange={(e) => setForm({ ...formHere, target: e.target.value })} spellCheck={false} />
-                  <button type="submit" className="cz-tn-btn is-primary" disabled={opBusy || !ANDROID_AVD_NAME_RE.test(formHere.target.trim())}>克隆</button>
-                  <button type="button" className="cz-tn-btn" onClick={() => setForm(null)}>取消</button>
+                  <TextField autoFocus aria-label="新设备名" value={formHere.target} onChange={(e) => setForm({ ...formHere, target: e.target.value })} spellCheck={false} />
+                  <Button type="submit" variant="primary" disabled={disabled || (formHere.kind === 'rename' && (a.running || formHere.target.trim() === a.name)) || !ANDROID_AVD_NAME_RE.test(formHere.target.trim())}>{formHere.kind === 'rename' ? '保存名称' : '克隆'}</Button>
+                  <Button type="button" onClick={() => setForm(null)}>取消</Button>
                 </form>
               )}
               {confirmHere?.kind === 'delete' && (
@@ -759,7 +744,24 @@ export default function AndroidPanel({ open, onClose, client = defaultClient, mo
   const presets = state?.presets ?? [];
   const backups = state?.backups ?? [];
   const localAdb = remotes?.adbVersion ?? scrcpySdk?.platformToolsVersion ?? null;
-  const remoteDevices = (remotes?.remotes ?? []).filter((r) => r.online || r.error);
+  const remoteDevices = (remotes?.remotes ?? []).flatMap(r =>
+    r.machine.toLowerCase() !== state?.machine.toLowerCase() && r.online && r.info && !r.info.disabled && r.info.devices.length
+      ? [{ machine: r.machine, self: r.self, devices: r.info.devices, adbVersion: r.info.adbVersion }] : []);
+  if (state) {
+    const devices = state.avds.flatMap(a => a.running && a.serial ? [{ avd: a.name, serial: a.serial, api: a.api }] : []);
+    if (devices.length) remoteDevices.unshift({ machine: state.machine, self: mode === 'local', devices, adbVersion: state.sdk.platformToolsVersion });
+  }
+
+  for (const mirror of mirrors) {
+    let group = remoteDevices.find(r => r.machine === mirror.machine);
+    if (!group) {
+      group = { machine: mirror.machine, self: false, devices: [], adbVersion: null };
+      remoteDevices.push(group);
+    }
+    if (!group.devices.some(d => d.serial === mirror.serial)) {
+      group.devices = [...group.devices, { avd: mirror.avd ?? mirror.serial, serial: mirror.serial, api: null }];
+    }
+  }
 
   return createPortal(
     <div
@@ -815,7 +817,7 @@ export default function AndroidPanel({ open, onClose, client = defaultClient, mo
 
         <section className="cz-ft-sec">
           <div className="cz-ft-sec__head">
-            <span className="cz-ft-sec__title">本机设备</span>
+            <span className="cz-ft-sec__title">{displayName || state?.machine || '读取中…'}</span>
             <span className="cz-tn-grow" />
             {sdk?.installed && !creating && (
               <button
@@ -936,14 +938,14 @@ export default function AndroidPanel({ open, onClose, client = defaultClient, mo
 
         <section className="cz-ft-sec">
           <div className="cz-ft-sec__head">
-            <span className="cz-ft-sec__title">远程模拟器</span>
+            <span className="cz-ft-sec__title">投屏</span>
             <span className="cz-tn-grow" />
             {mode !== 'remote-no-bridge' && (
               <button type="button" className="cz-tn-chip" onClick={() => void loadRemotes()}>刷新</button>
             )}
           </div>
           {mode === 'remote-no-bridge' ? (
-            <div className="cz-tn-hint">投屏需要在桌面客户端里打开。</div>
+            <div className="cz-tn-hint"><Button disabled title="投屏需要在桌面客户端里打开">投屏</Button> 投屏需要在桌面客户端里打开。</div>
           ) : (
             <>
               {scrcpySdk && !scrcpySdk.scrcpy && (
@@ -961,30 +963,21 @@ export default function AndroidPanel({ open, onClose, client = defaultClient, mo
               {job?.id === 'scrcpy' && <pre className="cz-an-log" aria-label="安装日志">{job.lines.slice(-6).join('\n') || '准备中…'}</pre>}
               {remotesErr && <div className="cz-tn-hint is-bad">读不到远程设备：{remotesErr}</div>}
               {remotes && remoteDevices.length === 0 && !remotesErr && (
-                <div className="cz-tn-hint">tailnet 上没有在线的 Cosyee。</div>
+                <div className="cz-tn-hint">没有可投屏的运行中模拟器。</div>
               )}
               {remoteDevices.length > 0 && (
                 <ul className="cz-an-remotes">
                   {remoteDevices.map((r) => {
-                    const info = r.info;
-                    const shared = info && !info.disabled ? info : null;
-                    const mismatch = shared ? adbMismatch(localAdb, shared.adbVersion) : null;
+                    const mismatch = adbMismatch(localAdb, r.adbVersion);
                     return (
                       <li key={r.machine} className="cz-an-remote">
                         <div className="cz-an-remote__head">
-                          <span className={`cz-tn-dot${r.online ? ' is-on' : ''}`} aria-hidden="true" />
-                          <span className="cz-an-avd__name">{r.machine}</span>
+                          <span className="cz-tn-dot is-on" aria-hidden="true" />
+                          <span className="cz-an-avd__name">{r.machine === state?.machine ? displayName || r.machine : r.machine}</span>
                           {r.self && <span className="cz-tn-badge">本机</span>}
                         </div>
-                        {r.error ? (
-                          <div className="cz-tn-hint is-bad">{r.error}</div>
-                        ) : info?.disabled ? (
-                          <div className="cz-tn-hint">对方没打开「允许其他设备投屏」。</div>
-                        ) : shared && shared.devices.length === 0 ? (
-                          <div className="cz-tn-hint">没有运行中的模拟器。</div>
-                        ) : null}
                         {mismatch && <div className="cz-tn-hint is-bad">{mismatch}</div>}
-                        {shared?.devices.map((d) => {
+                        {r.devices.map((d) => {
                           const m = mirrors.find((x) => x.machine === r.machine && x.serial === d.serial);
                           return (
                             <div key={d.serial} className="cz-an-remote__dev">
@@ -997,10 +990,11 @@ export default function AndroidPanel({ open, onClose, client = defaultClient, mo
                                   await client.androidStopMirror(m.id);
                                   setMirrors(await client.androidMirrors());
                                 })}>
-                                  停止
+                                  停止投屏
                                 </button>
                               ) : (
                                 <button type="button" className="cz-tn-btn is-primary" disabled={opBusy || !scrcpyReady} onClick={() => void run(`mirror-${r.machine}-${d.serial}`, async () => {
+                                  if (r.machine === state?.machine) return mirrorServerAvd(d.avd, d.serial);
                                   const mm = await client.androidMirror(r.machine, d.serial);
                                   setMirrors((xs) => [...xs.filter((x) => x.id !== mm.id), mm]);
                                   return `已打开 ${d.avd} 的投屏窗口`;

@@ -93,6 +93,8 @@ function mkClient(overrides: Partial<AndroidPanelClient> = {}): AndroidPanelClie
     androidCreate: vi.fn(async () => ({ ok: true as const })),
     androidStart: vi.fn(async () => ({ ok: true as const })),
     androidStop: vi.fn(async () => ({ ok: true as const })),
+    tailnetDevices: vi.fn(async () => ({ managed: false, tailnet: '', devices: [] })),
+    androidRename: vi.fn(async () => ({ ok: true as const })),
     androidClone: vi.fn(async () => ({ ok: true as const })),
     androidBackup: vi.fn(async () => ({ ok: true as const })),
     androidRestore: vi.fn(async () => ({ ok: true as const })),
@@ -180,7 +182,7 @@ describe('AndroidPanel 模式分流与远程投屏', () => {
     await flush();
     expect(document.body.textContent).toContain('Pixel8');
     expect(client.androidLocalState).not.toHaveBeenCalled();
-    expect(findBtn('投屏')).toBeUndefined();
+    expect(findBtn('投屏')?.closest('.cz-an-remote')).toBeTruthy();
   });
 
   it('remote-no-bridge 模式：投屏按钮置灰提示，不请求远程投屏接口', async () => {

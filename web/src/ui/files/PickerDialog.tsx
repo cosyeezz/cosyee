@@ -7,10 +7,11 @@ import { createPortal } from 'react-dom';
 import type { BrowseDir } from '@cosyee/shared';
 import { api } from '../../core/api';
 import { Icon } from '../icons/Icon';
+import { Select } from '../kit/Select';
 import { useMorph } from '../motion/morph';
 import './PickerDialog.css';
 
-export type PickerMode = 'mixed' | 'folder';
+export type PickerMode = 'mixed' | 'folder' | 'files';
 
 export interface PickerDialogProps {
   mode: PickerMode;
@@ -67,7 +68,7 @@ export function PickerDialog({ mode, title, onDone, browse = api.browse }: Picke
   const cancel = useCallback(() => requestClose(() => onDone([])), [requestClose, onDone]);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (e.key === 'Escape' && !document.querySelector('[role="listbox"][data-state="open"]')) {
         e.stopPropagation();
         cancel();
       }
@@ -84,7 +85,7 @@ export function PickerDialog({ mode, title, onDone, browse = api.browse }: Picke
       return n;
     });
 
-  const entries = (dir?.entries ?? []).filter((e) => mode === 'mixed' || e.isDir);
+  const entries = (dir?.entries ?? []).filter((e) => mode !== 'folder' || e.isDir);
   const confirm = () => {
     if (mode === 'folder') {
       if (dir) {
@@ -118,10 +119,7 @@ export function PickerDialog({ mode, title, onDone, browse = api.browse }: Picke
             <Icon name="arrow-up" size={14} />
           </button>
           {dir && dir.roots.length > 1 && (
-            <select className="cz-pick__roots" aria-label="磁盘" value="" onChange={(e) => e.target.value && go(e.target.value)}>
-              <option value="">盘</option>
-              {dir.roots.map((r) => <option key={r} value={r}>{r}</option>)}
-            </select>
+            <Select aria-label="磁盘" placeholder="盘" value="" options={dir.roots.map(value => ({ value, label: value }))} onValueChange={go} />
           )}
           <input
             className="cz-pick__path"
@@ -142,7 +140,7 @@ export function PickerDialog({ mode, title, onDone, browse = api.browse }: Picke
             const on = picked.has(full);
             return (
               <li key={e.name} className={`cz-pick__row${on ? ' is-on' : ''}`}>
-                {mode === 'mixed' && (
+                {(mode === 'mixed' || (mode === 'files' && !e.isDir)) && (
                   <input type="checkbox" className="cz-pick__check" aria-label={`选择 ${e.name}`} checked={on} onChange={() => toggle(full, e.isDir)} />
                 )}
                 <button
@@ -164,16 +162,16 @@ export function PickerDialog({ mode, title, onDone, browse = api.browse }: Picke
         </ul>
         <div className="cz-pick__foot">
           <span className="cz-pick__count">
-            {mode === 'mixed' ? (picked.size ? `已选 ${picked.size} 项` : '勾选文件或文件夹，点文件夹进入') : '进入要打开的文件夹'}
+            {mode === 'folder' ? '进入要打开的文件夹' : picked.size ? `已选 ${picked.size} 项` : mode === 'files' ? '勾选文件，点文件夹进入' : '勾选文件或文件夹，点文件夹进入'}
           </span>
           <button type="button" className="cz-pick__btn" onClick={cancel}>取消</button>
           <button
             type="button"
             className="cz-pick__btn cz-pick__btn--primary"
-            disabled={mode === 'mixed' ? picked.size === 0 : !dir || !!error}
+            disabled={mode === 'folder' ? !dir || !!error : picked.size === 0}
             onClick={confirm}
           >
-            {mode === 'mixed' ? '添加' : '打开此文件夹'}
+            {mode === 'files' ? '发送' : mode === 'mixed' ? '添加' : '打开此文件夹'}
           </button>
         </div>
       </div>

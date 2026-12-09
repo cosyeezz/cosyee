@@ -4,7 +4,7 @@ import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { ServerMsg } from '@cosyee/shared';
 import { Manager } from '../claude/manager.js';
 import { createHandler } from '../http.js';
@@ -151,7 +151,7 @@ describe('TransferService', () => {
     }
   });
 
-  it.skipIf(process.platform === 'win32')('HTTP：/api/transfer/send 把请求体流式转发，参数不合法返回 400', async () => {
+  it('HTTP：按路径发送校验文件；上传复用 Taildrop', async () => {
     svc = make();
     svc.clearHistory();
     const store = new StateStore(path.join(tmp, 'state.json'));
@@ -170,6 +170,30 @@ describe('TransferService', () => {
     port = (server.address() as AddressInfo).port;
     const base = `http://127.0.0.1:${port}`;
     try {
+      vi.spyOn(svc, 'targets').mockResolvedValue([{ ip: '100.64.0.2', name: 'win', online: true, detail: '' }]);
+      const postPath = (file: string) => fetch(base + '/api/transfer/send-path', {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ target: '100.64.0.2', path: file }),
+      });
+      expect((await postPath('relative')).status).toBe(400);
+      expect((await postPath(tmp)).status).toBe(400);
+      expect((await postPath(path.join(tmp, 'missing'))).status).toBe(400);
+      const sample = path.join(fs.realpathSync(tmp), 'sample.txt');
+      fs.writeFileSync(sample, 'file bytes');
+      const send = vi.spyOn(svc, 'send').mockImplementationOnce(async (stream, name, ip, peer, progress) => {
+        let bytes = '';
+        for await (const chunk of stream) bytes += chunk.toString();
+        expect(bytes).toBe('file bytes');
+        expect(ip).toBe('100.64.0.2');
+        progress?.(bytes.length);
+        return { id: 'test', dir: 'out', name, size: bytes.length, peer, path: null, at: '', ok: true };
+      });
+      const response = await postPath(sample);
+      expect(response.status).toBe(200);
+      expect((await response.text()).trim().split('\n').map(line => JSON.parse(line))).toMatchObject([
+        { size: 10, sent: 0 }, { size: 10, sent: 10 }, { record: { name: 'sample.txt', ok: true } },
+      ]);
+      send.mockRestore();
+      if (process.platform === 'win32') return; // 下方的假 CLI 使用 Unix shebang
       const ok = await fetch(`${base}/api/transfer/send?target=100.64.0.2&name=${encodeURIComponent('照片.jpg')}&peer=win`, { method: 'POST', body: 'jpeg-bytes' });
       expect(ok.status).toBe(200);
       expect(await ok.json()).toMatchObject({ name: '照片.jpg', size: 10, peer: 'win', ok: true });

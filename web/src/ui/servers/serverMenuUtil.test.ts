@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import type { TailnetDevice } from '@cosyee/shared';
-import { buildRows, groups, featsFor, linkLabel, matches } from './serverMenuUtil';
+import { buildRows, groups, visibleRows, linkLabel, matches } from './serverMenuUtil';
 
 const device = (name: string, extra: Partial<TailnetDevice> = {}): TailnetDevice =>
   ({
@@ -37,9 +37,19 @@ describe('服务器下拉', () => {
     expect(matches('office.unrelated.test', b, false)).toBe(false);
     expect(rows.filter((r) => r.selected).map((r) => r.name)).toEqual(['office']);
   });
-  it('按机器及选中状态给出功能', () => {
-    expect(rows.map(featsFor)).toEqual([['android'], [], ['remote'], [], []]);
-    expect(featsFor({ ...rows[1], selected: false })).toEqual(['remote', 'android', 'send']);
+  it('桌面端只列服务器列表里的机器和当前机器，网页端列装了 Cosyee 的机器', () => {
+    expect(visibleRows(rows, true).map((x) => x.name)).toEqual(['office', 'extra']);
+    const saved = buildRows(
+      [b, a, device('nas')],
+      [{ url: 'http://127.0.0.1:7878', id: 'local', name: '本机' }],
+      [peer],
+      a.addresses,
+      peer.url,
+      new Map(),
+      true,
+    );
+    expect(visibleRows(saved, true).map((x) => x.name)).toEqual(['work', 'office']);
+    expect(visibleRows(saved, false).map((x) => x.name)).toEqual(['work', 'office']);
   });
   it('映射链路且保留未知状态为空', () => {
     expect(['direct', 'derp', 'peer-relay', 'idle', 'unknown'].map(linkLabel)).toEqual([

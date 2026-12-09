@@ -140,7 +140,7 @@ pub(crate) fn validate_origin(page_url: &Url, servers_json: &str) -> Result<(), 
         return Err("当前页面来源无效".into());
     }
     let Ok(Value::Array(items)) = serde_json::from_str::<Value>(servers_json) else {
-        return Err("当前页面不在服务器列表中".into());
+        return Err(format!("请先将 {} 添加到桌面客户端的服务器列表，再刷新投屏列表", page_origin.ascii_serialization()));
     };
     let matched = items.iter().any(|item| {
         let Some(raw) = item.get("url").and_then(Value::as_str) else {
@@ -154,7 +154,7 @@ pub(crate) fn validate_origin(page_url: &Url, servers_json: &str) -> Result<(), 
     if matched {
         Ok(())
     } else {
-        Err("当前页面不在服务器列表中".into())
+        Err(format!("请先将 {} 添加到桌面客户端的服务器列表，再刷新投屏列表", page_origin.ascii_serialization()))
     }
 }
 

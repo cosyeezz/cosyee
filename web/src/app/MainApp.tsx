@@ -3338,7 +3338,7 @@ export function MainApp() {
       )}
       {serverAnchor && (
         <Suspense fallback={null}>
-          <ServerMenu anchor={serverAnchor} onClose={closeServers} onTailnet={toggleTailnet} onAndroid={toggleAndroid} />
+          <ServerMenu anchor={serverAnchor} onClose={closeServers} />
         </Suspense>
       )}
       <ToolboxMenu

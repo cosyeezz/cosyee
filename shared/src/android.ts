@@ -7,6 +7,7 @@
 //   POST   /api/android/avd/:name/start   {cold?,wipe?}  远程发起自动带 -no-window
 //   POST   /api/android/avd/:name/stop
 //   POST   /api/android/avd/:name/clone   {target}
+//   POST   /api/android/avd/:name/rename       AndroidRenameRequest
 //   POST   /api/android/avd/:name/backup
 //   POST   /api/android/avd/:name/restore {file}    从备份恢复成名为 :name 的设备（:name 不能已存在）
 //   POST   /api/android/avd/:name/phone   {number}  本机号码（null 恢复默认），下次由 Cosyee 启动时生效
@@ -111,6 +112,8 @@ export interface AndroidSdkInfo {
   /** Windows 上 emulator -accel-check 不通过时的提示；其它情况 null */
   accel: string | null;
 }
+
+export interface AndroidRenameRequest { target: string }
 
 export interface AndroidState {
   /** 本机短名（与 AndroidShareInfo.machine 同源） */

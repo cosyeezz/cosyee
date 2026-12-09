@@ -65,41 +65,13 @@
 .smd-ib:active { transform: scale(.92); }
 .smd-ib:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .smd-ib.is-on { background: var(--bg-active); color: var(--text); box-shadow: var(--mat-hi); }
-.smd-ib[data-off] { color: color-mix(in srgb, var(--text-3) 45%, transparent); cursor: not-allowed; }
-.smd-ib[data-off]:hover { background: none; color: color-mix(in srgb, var(--text-3) 45%, transparent); }
-
-/* 长按说明气泡 */
-.smd-bubble {
-  position: absolute; bottom: calc(100% + 4px); right: 0; z-index: 3;
-  padding: var(--sp-1) var(--sp-2);
-  border-radius: var(--r-sm); background: var(--bg-menu); border: 1px solid var(--border-strong);
-  box-shadow: var(--shadow);
-  font-size: var(--fs-xs); color: var(--text); white-space: nowrap;
-  animation: smd-in var(--dur) var(--ease);
-}
-@keyframes smd-in-l { from { opacity: 0; transform: translate(4px, -50%); } }
 
 /* 方向 A：行下展开（0fr → 1fr） */
 .smd-fold { display: grid; grid-template-rows: 0fr; transition: grid-template-rows var(--dur) var(--ease); }
 .smd-fold.is-open { grid-template-rows: 1fr; }
 .smd-fold__in { min-height: 0; overflow: hidden; }
-
-/* 子内容：模拟器列表 / 补填卡片 */
 .smd-sub { display: flex; flex-direction: column; gap: 2px; padding: 2px var(--sp-1) var(--sp-2) 22px; }
-.smd-avd { display: flex; align-items: center; gap: var(--sp-2); min-height: 30px; padding: 0 0 0 var(--sp-1); font-size: var(--fs-xs); }
-.smd-avd.is-touch { min-height: 44px; }
-.smd-avd__name { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--text); font-family: var(--font-mono, monospace); font-size: var(--fs-2xs); }
-.smd-avd__state { flex: none; color: var(--text-3); font-size: var(--fs-2xs); }
-.smd-more {
-  align-self: flex-start; display: inline-flex; align-items: center; gap: 2px;
-  margin-top: 2px; padding: 2px var(--sp-1);
-  border: 0; border-radius: var(--r-xs); background: none; color: var(--text-2);
-  font: inherit; font-size: var(--fs-2xs); cursor: pointer;
-}
-.smd-more:hover { color: var(--text); background: var(--bg-hover); }
-.smd-cred { gap: var(--sp-2); padding-top: var(--sp-1); padding-right: var(--sp-2); }
-.smd-cred__hint { margin: 0; font-size: var(--fs-2xs); color: var(--text-3); line-height: 1.5; }
-.smd-cred__acts { display: flex; justify-content: flex-end; gap: var(--sp-2); }
+
 
 
 .smd-foot {
@@ -124,7 +96,7 @@
 @keyframes smd-in-x { from { opacity: 0; transform: translate(-50%, 3px); } }
 @media (prefers-reduced-motion: reduce) {
   .smd-fold, .smd-item, .smd-row__main, .smd-ib { transition: none; }
-  .smd-bubble, .smd-toast { animation: none; }
+  .smd-toast { animation: none; }
 }
 .smd-row.is-cur .smd-row__tag { color: var(--text-2); }
 
@@ -164,10 +136,6 @@
 .smd-kv__cp:active { transform: scale(.92); }
 .smd-kv__cp.is-ok { color: var(--ok); }
 .smd-kv__cp:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
-.smd-info__acts { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-1); margin: var(--sp-1) 0 0 calc(-1 * var(--sp-2)); }
-.smd-info__warn { flex: 1 1 auto; padding-left: var(--sp-2); font-size: var(--fs-xs); color: var(--text-2); }
-.smd-danger-text { color: var(--danger); }
-.smd-info .ui-input-wrap { margin-top: 2px; }
 
 
 .server-menu-layer .smd-toast { position: sticky; bottom: 0; left: auto; transform: none; white-space: normal; overflow-wrap: anywhere; text-align: center; animation-name: smd-in; }
