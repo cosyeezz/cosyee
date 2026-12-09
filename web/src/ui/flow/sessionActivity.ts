@@ -140,7 +140,27 @@ function placeholderRun(s: ActivitySubagent, job: DelegateJobInfo | undefined): 
 }
 
 /**
+ * 已加载的委派行缺路线时用汇总补上：路线事件只随实时流推送、不进主会话记录，
+ * 重新打开会话后从历史还原的委派没有 route，行首会退回通用图标。
+ */
+function withSummaryRoute(hit: ActivityRun, s: ActivitySubagent): ActivityRun {
+  const run = hit.run;
+  if (run.delegate !== true || run.route || !s.route) return hit;
+  return {
+    ...hit,
+    run: {
+      ...run,
+      route: s.route,
+      ...(!run.model && s.model ? { model: s.model } : {}),
+      ...(!run.effort && s.effort ? { effort: s.effort } : {}),
+      ...(!run.subagentType && s.subagentType ? { subagentType: s.subagentType } : {}),
+    },
+  };
+}
+
+/**
  * 用服务端汇总补全懒加载下没加载到的部分：
+ * - 已加载的委派缺路线时用汇总里的路线补上
  * - 子代理：按汇总的顺序列出全部；已加载的用实时 run，没加载的建占位行（叠加委派任务快照的状态）；汇总之后新出现的排在最后
  * - 技能：所在轮早于已加载第一轮（turnOffset）的，按汇总补在前面
  * - MCP：汇总次数减去已加载且已结束轮次的次数，差额记为 hidden（还没加载的调用）
@@ -161,7 +181,7 @@ export function mergeActivitySummary(
     if (seen.has(s.toolUseId)) continue;
     seen.add(s.toolUseId);
     const hit = loaded.get(s.toolUseId);
-    if (hit) runs.push(hit);
+    if (hit) runs.push(withSummaryRoute(hit, s));
     else runs.push({ turnId: `t${s.turn}`, run: placeholderRun(s, jobs.get(s.toolUseId)), placeholder: true } as PlaceholderRun);
   }
   for (const r of local.runs) if (!seen.has(r.run.toolUseId)) runs.push(r);

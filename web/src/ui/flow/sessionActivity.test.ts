@@ -213,6 +213,25 @@ describe('mergeActivitySummary（懒加载下以服务端汇总为准）', () =>
     expect(linear.tools[0]).toMatchObject({ tool: 'get_issue', calls: [], hidden: 2 });
   });
 
+  it('已加载的委派缺路线时用汇总补上路线与模型；已有路线或原生子代理不动', () => {
+    const route = { backend: 'codex' as const, accountId: 'cx-1', model: 'gpt-6.2-sol', effort: 'medium' };
+    const bare = mkRun('tu-bare', { delegate: true });
+    const routed = mkRun('tu-routed', { delegate: true, route: { backend: 'dsh', accountId: 'd1' } });
+    const native = mkRun('tu-native');
+    const turns = [mkTurn({ id: 't0', subagents: [bare, routed, native] })];
+    const local = collectActivity(turns, []);
+    const merged = mergeActivitySummary(local, turns, summary({
+      subagents: [
+        { toolUseId: 'tu-bare', title: 'b', delegate: true, subagentType: 'verify', status: 'done', route, model: route.model, effort: route.effort, turn: 0 },
+        { toolUseId: 'tu-routed', title: 'r', delegate: true, status: 'done', route, turn: 0 },
+        { toolUseId: 'tu-native', title: 'n', status: 'done', route, turn: 0 },
+      ],
+    }), { turnOffset: 0, mcpServers: [] });
+    expect(merged.runs[0]!.run).toMatchObject({ toolUseId: 'tu-bare', route, model: 'gpt-6.2-sol', effort: 'medium', subagentType: 'verify' });
+    expect(merged.runs[1]!.run).toBe(routed);
+    expect(merged.runs[2]!.run).toBe(native);
+  });
+
   it('没有汇总时原样返回本地统计', () => {
     const turns = [mkTurn({ subagents: [mkRun('a')] })];
     const local = collectActivity(turns, []);
