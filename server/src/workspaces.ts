@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { isLockedTool, DEFAULT_SPEECH_END_SILENCE_MS, DEFAULT_SPEECH_MONTHLY_CAP_YUAN, DEFAULT_SPEECH_SETTINGS, DEFAULT_SPEECH_VOICE, DEFAULT_SPEECH_VOICE3, DEFAULT_SUBAGENTS, DEFAULT_TRANSLATE_CONFIG, DEFAULT_VIDEO_SETTINGS, copyTranslateConfig, isTranslateLang, ACCOUNT_FAMILIES, isAccountFamily, DELEGATE_ACCOUNT_GROUPS, DELEGATE_BACKEND_IDS, DELEGATE_EFFORTS, MODEL_ALIASES, SKILL_MODES, SKILL_STAGES, SUBAGENT_MODES, backendForGroup, isDelegateAccountGroup, isDelegateBackendId, sanitizeDelegateTuning, type AccountFamily, type CollabSettings, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateProbeRecord, type DelegateProbeStale, type DelegateTuning, type Effort, type HandoffChoice, type HandoffPref, type ModelAlias, type PeerOrigin, type PlanStatus, type ReplyMap, type SessionConfig, type SkillMode, type SkillStageKey, type SpeechBillingPolicy, type SpeechPronunciationRule, type SpeechProvider, type SpeechSettings, type StopInfo, type StopKind, type StopState, type SubagentConfig, type SubagentMode, type SubagentRoute, type SubagentRouteStep, type SubagentTypeOverrides, type ToolProfile, type TranslateConfig, type VideoSettings, type Workspace } from '@cosyee/shared';
-import { sanitizeIdleCompact, DELEGATE_MAX_RUNS_LIMIT, type IdleCompactSettings, type SessionOrigin } from '@cosyee/shared';
+import { sanitizeIdleCompact, DEFAULT_DELEGATE_MAX_RUNS, DELEGATE_MAX_RUNS_LIMIT, type IdleCompactSettings, type SessionOrigin } from '@cosyee/shared';
 import { readApiConfig } from './accounts/api-config.js';
 import { cosyeeHome, defaultCollabWorkspace, isSafeId, normalizeDir, pathKey } from './paths.js';
 import { sanitizeReplies } from './replies.js';
@@ -106,6 +106,8 @@ export interface PersistedState {
   disabledAccounts: Partial<Record<AccountFamily, string[]>>;
   /** 在额度面板显示的账号（`${family}:${id}`）；缺省 = 全部显示，首次设置时按当时全部账号初始化 */
   quotaPanelAccounts?: string[];
+  /** 各账号委派同时运行上限（`${family}:${id}` → 整数 1..DELEGATE_MAX_RUNS_LIMIT）；未设置 = 默认 DEFAULT_DELEGATE_MAX_RUNS (12) */
+  accountMaxRuns?: Record<string, number>;
   /** 用户从 Cosyee 移除的本机默认账号（claude / codex）：记录移除时的本机登录身份，身份换号后自动失效，绝不删除本机凭据 */
   hiddenLocalAccounts?: Partial<Record<'claude' | 'codex', string>>;
   /** Antigravity（agy）额外账号（默认账号 = 本机系统凭据，不在列表里）；active 为 null 表示默认账号 */
@@ -419,7 +421,7 @@ export function parseSubagents(v: unknown): SubagentConfig | null {
   if (!isPlainObj(o.native) || !isPlainObj(o.delegate)) return null;
   if (o.native.agents !== undefined && !isPlainObj(o.native.agents)) return null;
   if (o.delegate.agents !== undefined && !isPlainObj(o.delegate.agents)) return null;
-  if (o.delegate.agentMaxRuns !== undefined && !isPlainObj(o.delegate.agentMaxRuns)) return null;
+  if (o.hiddenAgents !== undefined && !Array.isArray(o.hiddenAgents)) return null;
   const def = o.delegate.default;
   if (def !== null && def !== undefined && !sanitizeRoute(def)) return null;
   const c = sanitizeSubagents(v);
@@ -489,6 +491,23 @@ export function sanitizeQuotaPanelAccounts(v: unknown): string[] | undefined {
     return i > 0 && isAccountFamily(x.slice(0, i)) && x.length > i + 1;
   };
   return [...new Set(v.filter(ok))];
+}
+
+/** 校验各账号委派同时运行上限映射：key 须为 `${family}:${id}`，值须为 1..DELEGATE_MAX_RUNS_LIMIT 整数（默认值 12 不存） */
+export function sanitizeAccountMaxRuns(v: unknown): Record<string, number> | undefined {
+  if (!isPlainObj(v)) return undefined;
+  const out: Record<string, number> = {};
+  for (const [k, raw] of Object.entries(v)) {
+    const i = k.indexOf(':');
+    if (i <= 0) continue;
+    const family = k.slice(0, i);
+    const id = k.slice(i + 1);
+    if (!isAccountFamily(family) || !(id === 'default' || ACCOUNT_ID_RE.test(id))) continue;
+    if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 1 || raw > DELEGATE_MAX_RUNS_LIMIT) continue;
+    if (raw === DEFAULT_DELEGATE_MAX_RUNS) continue;
+    out[k] = raw;
+  }
+  return Object.keys(out).length ? out : undefined;
 }
 
 /** 校验被隐藏的本机默认账号映射：只留 claude / codex 的非空身份标识 */
@@ -577,10 +596,6 @@ export function sanitizeTranslateConfig(v: unknown): TranslateConfig | null {
   };
 }
 
-function sanitizeDelegateMaxRuns(v: unknown): number | undefined {
-  return typeof v === 'number' && Number.isInteger(v) && v >= 1 && v <= DELEGATE_MAX_RUNS_LIMIT ? v : undefined;
-}
-
 /** 子代理配置：非法的字段落回默认值；agents 内的非法项或全 null 项直接丢弃 */
 export function sanitizeSubagents(v: unknown, opts?: RouteSanitizeOptions): SubagentConfig {
   const obj = (x: unknown): Record<string, unknown> => (isPlainObj(x) ? x : {});
@@ -602,16 +617,16 @@ export function sanitizeSubagents(v: unknown, opts?: RouteSanitizeOptions): Suba
     routes[name] = route;
     count++;
   }
-  const maxRuns = sanitizeDelegateMaxRuns(delegate.maxRuns);
-  const agentMaxRuns: Record<string, number> = {};
-  let maxRunsCount = 0;
-  for (const [name, rawLimit] of Object.entries(obj(delegate.agentMaxRuns))) {
-    if (maxRunsCount >= MAX_SUBAGENT_OVERRIDES) break;
-    if (!AGENT_NAME_RE.test(name)) continue;
-    const lim = sanitizeDelegateMaxRuns(rawLimit);
-    if (lim === undefined) continue;
-    agentMaxRuns[name] = lim;
-    maxRunsCount++;
+  let hiddenAgents: string[] | undefined;
+  if (Array.isArray(root.hiddenAgents)) {
+    const seen = new Set<string>();
+    for (const item of root.hiddenAgents) {
+      if (typeof item !== 'string') continue;
+      const trimmed = item.trim();
+      if (!trimmed || seen.has(trimmed)) continue;
+      seen.add(trimmed);
+    }
+    if (seen.size) hiddenAgents = [...seen];
   }
   return {
     mode: SUBAGENT_MODES.includes(root.mode as SubagentMode) ? (root.mode as SubagentMode) : d.mode,
@@ -623,9 +638,8 @@ export function sanitizeSubagents(v: unknown, opts?: RouteSanitizeOptions): Suba
     delegate: {
       default: defRoute,
       ...(count ? { agents: routes } : {}),
-      ...(maxRuns !== undefined ? { maxRuns } : {}),
-      ...(maxRunsCount ? { agentMaxRuns } : {}),
     },
+    ...(hiddenAgents ? { hiddenAgents } : {}),
   };
 }
 
@@ -900,6 +914,8 @@ function sanitize(raw: unknown): PersistedState {
   s.disabledAccounts = sanitizeDisabledAccounts(o.disabledAccounts);
   const quotaPanel = sanitizeQuotaPanelAccounts(o.quotaPanelAccounts);
   if (quotaPanel) s.quotaPanelAccounts = quotaPanel;
+  const accountMaxRuns = sanitizeAccountMaxRuns(o.accountMaxRuns);
+  if (accountMaxRuns) s.accountMaxRuns = accountMaxRuns;
   const hiddenLocal = sanitizeHiddenLocalAccounts(o.hiddenLocalAccounts);
   if (hiddenLocal) s.hiddenLocalAccounts = hiddenLocal;
   const claudeGroupOf = (accountId: string): 'claude' | 'api' | 'kiro' => {
@@ -1622,6 +1638,42 @@ export class StateStore {
     const next = cur.filter((x) => x !== id);
     if (next.length) this.data.disabledAccounts[family] = next;
     else delete this.data.disabledAccounts[family];
+    return true;
+  }
+
+  /** 读取账号的委派同时运行上限（未设置返回默认值 DEFAULT_DELEGATE_MAX_RUNS） */
+  getAccountMaxRuns(family: AccountFamily, id: string): number {
+    return this.data.accountMaxRuns?.[`${family}:${id}`] ?? DEFAULT_DELEGATE_MAX_RUNS;
+  }
+
+  /** 读取账号的非默认委派同时运行上限（未设置 / 为默认时返回 undefined，供账号列表下发） */
+  getAccountMaxRunsOverride(family: AccountFamily, id: string): number | undefined {
+    return this.data.accountMaxRuns?.[`${family}:${id}`];
+  }
+
+  /** 设置账号的委派同时运行上限并落盘（null 或 DEFAULT_DELEGATE_MAX_RUNS 删键恢复默认）；返回是否有变化 */
+  setAccountMaxRuns(family: AccountFamily, id: string, maxRuns: number | null): boolean {
+    const key = `${family}:${id}`;
+    const next = maxRuns === null || maxRuns === DEFAULT_DELEGATE_MAX_RUNS ? undefined : maxRuns;
+    if (next !== undefined && (!Number.isInteger(next) || next < 1 || next > DELEGATE_MAX_RUNS_LIMIT)) return false;
+    const cur = this.data.accountMaxRuns?.[key];
+    if (cur === next) return false;
+    if (next !== undefined) {
+      (this.data.accountMaxRuns ??= {})[key] = next;
+    } else if (this.data.accountMaxRuns) {
+      delete this.data.accountMaxRuns[key];
+      if (!Object.keys(this.data.accountMaxRuns).length) delete this.data.accountMaxRuns;
+    }
+    this.save();
+    return true;
+  }
+
+  /** 账号被删除时清掉它的并发上限记录（不自动落盘，随移除操作一起 save） */
+  clearAccountMaxRuns(family: AccountFamily, id: string): boolean {
+    const key = `${family}:${id}`;
+    if (!this.data.accountMaxRuns || !(key in this.data.accountMaxRuns)) return false;
+    delete this.data.accountMaxRuns[key];
+    if (!Object.keys(this.data.accountMaxRuns).length) delete this.data.accountMaxRuns;
     return true;
   }
 

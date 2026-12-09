@@ -528,6 +528,10 @@ export class AgyAccounts {
     for (const e of kept) if (this.deps.store.isAccountDisabled('agy', e.id)) e.disabled = true;
     for (const e of kept) e.showInQuota = this.deps.store.isShownInQuota('agy', e.id);
     for (const e of kept) {
+      const mr = this.deps.store.getAccountMaxRunsOverride('agy', e.id);
+      if (mr !== undefined) e.maxRuns = mr;
+    }
+    for (const e of kept) {
       const rp = this.resetProbe.statusOf(e.id);
       if (rp) e.resetProbe = rp;
     }
@@ -1242,6 +1246,7 @@ export class AgyAccounts {
     this.s.list = this.s.list.filter((x) => x.id !== id);
     this.deps.store.clearDelegateDefaultAccount('agy', id);
     this.deps.store.clearAccountDisabled('agy', id);
+    this.deps.store.clearAccountMaxRuns('agy', id);
     this.bumpGen(id);
     this.cache.delete(id);
     this.resetProbe.remove(id);

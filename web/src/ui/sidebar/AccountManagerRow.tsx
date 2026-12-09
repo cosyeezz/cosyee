@@ -6,7 +6,17 @@ import { useRef, useState, type CSSProperties, type KeyboardEvent, type MouseEve
 import { Icon, type IconName } from '../icons/Icon';
 import { Badge } from '../kit/Badge';
 import { Button } from '../kit/Button';
-import { DropdownMenu, DropdownMenuCheckboxItem, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from '../kit/DropdownMenu';
+import {
+  DropdownMenu,
+  DropdownMenuCheckboxItem,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuSub,
+  DropdownMenuSubContent,
+  DropdownMenuSubTrigger,
+  DropdownMenuTrigger,
+} from '../kit/DropdownMenu';
 import { IconButton } from '../kit/IconButton';
 import { remainTone } from './AccountQuota';
 import { planChip } from './accountParts';
@@ -17,7 +27,7 @@ export interface RowAct {
   key: string;
   label: string;
   icon?: IconName;
-  onSelect: () => void;
+  onSelect?: () => void;
   disabled?: boolean;
   title?: string;
   /** 菜单项后面的灰色小字（禁用原因等） */
@@ -25,6 +35,8 @@ export interface RowAct {
   danger?: boolean;
   /** 传布尔值时渲染为 DropdownMenuCheckboxItem 开关项 */
   checked?: boolean;
+  /** 子菜单项列表（渲染为 Radix DropdownMenu Sub） */
+  sub?: RowAct[];
 }
 export type RowMenuItem = RowAct | 'sep';
 
@@ -171,6 +183,39 @@ function RowMenu({ title, items }: { title: string; items: RowMenuItem[] }) {
       <DropdownMenuContent ref={contentRef} align="end" className="cz-am-menu" aria-label={`「${title}」的操作`}>
         {list.map((it, i) => it === 'sep' ? (
           <DropdownMenuSeparator key={`sep${i}`} />
+        ) : it.sub ? (
+          <DropdownMenuSub key={it.key}>
+            <DropdownMenuSubTrigger disabled={it.disabled} title={it.title}>
+              {it.icon && <Icon name={it.icon} size={13} />}
+              <span className="ui-menu__label">{it.label}</span>
+              {it.hint && <span className="cz-am-menu__hint">{it.hint}</span>}
+              <Icon name="chevron-right" size={12} />
+            </DropdownMenuSubTrigger>
+            <DropdownMenuSubContent className="cz-am-menu" aria-label={it.label}>
+              {it.sub.map((sub) => sub.checked !== undefined ? (
+                <DropdownMenuCheckboxItem
+                  key={sub.key}
+                  checked={sub.checked}
+                  disabled={sub.disabled}
+                  title={sub.title}
+                  onCheckedChange={() => sub.onSelect?.()}
+                >
+                  <span className="ui-menu__label">{sub.label}</span>
+                  {sub.hint && <span className="cz-am-menu__hint">{sub.hint}</span>}
+                </DropdownMenuCheckboxItem>
+              ) : (
+                <DropdownMenuItem
+                  key={sub.key}
+                  disabled={sub.disabled}
+                  title={sub.title}
+                  onSelect={() => sub.onSelect?.()}
+                >
+                  <span className="ui-menu__label">{sub.label}</span>
+                  {sub.hint && <span className="cz-am-menu__hint">{sub.hint}</span>}
+                </DropdownMenuItem>
+              ))}
+            </DropdownMenuSubContent>
+          </DropdownMenuSub>
         ) : it.checked !== undefined ? (
           <DropdownMenuCheckboxItem
             key={it.key}
@@ -178,7 +223,7 @@ function RowMenu({ title, items }: { title: string; items: RowMenuItem[] }) {
             checked={it.checked}
             disabled={it.disabled}
             title={it.title}
-            onCheckedChange={() => it.onSelect()}
+            onCheckedChange={() => it.onSelect?.()}
           >
             {it.icon && <Icon name={it.icon} size={13} />}
             <span className="ui-menu__label">{it.label}</span>
@@ -190,7 +235,7 @@ function RowMenu({ title, items }: { title: string; items: RowMenuItem[] }) {
             className={it.danger ? 'is-danger' : undefined}
             disabled={it.disabled}
             title={it.title}
-            onSelect={() => it.onSelect()}
+            onSelect={() => it.onSelect?.()}
           >
             {it.icon && <Icon name={it.icon} size={13} />}
             <span className="ui-menu__label">{it.label}</span>

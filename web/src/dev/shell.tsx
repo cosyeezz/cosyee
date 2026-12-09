@@ -14,6 +14,7 @@ import { SessionHeader, type HeaderAccountMark } from '../ui/header/SessionHeade
 import { SwitchAccountDialog } from '../ui/header/SwitchAccountDialog';
 import { HandoffDialog } from '../ui/header/HandoffDialog';
 import { ContextPanel } from '../ui/context/ContextPanel';
+import { api } from '../core/api';
 import { ChartRail } from '../ui/context/ChartRail';
 import { SubagentOverlay } from '../ui/flow/SubagentOverlay';
 import { FilesContext, type FilesApi } from '../ui/files/FileContext';
@@ -134,6 +135,27 @@ const devQuery = new URLSearchParams(location.search);
 const stress = devQuery.has('stress');
 const subMode = devQuery.get('sub');
 type OverlayDemoKind = 'native' | 'codex' | 'agy' | 'kirocli' | 'empty';
+// 代理类型详情浮窗的提示词：调试页不连后端，给一段固定正文（security-audit 演示「没有正文」）
+api.subagentAgentPrompt = async (name: string) => {
+  await new Promise((r) => setTimeout(r, 120));
+  if (name === 'security-audit') throw new Error('没有可查看的定义正文');
+  return {
+    name,
+    source: 'builtin',
+    path: name === 'code-reviewer' ? 'F:/demo/.claude/agents/code-reviewer.md' : undefined,
+    prompt: `You are **${name}**, a subagent.
+
+## 职责
+- 按任务说明完成交付物
+- 遇到不确定的地方写明假设
+
+## 输出
+1. 结论
+2. 证据（\`file:line\`）
+3. 未完成项`,
+  };
+};
+
 const overlayParam = devQuery.get('overlay') as OverlayDemoKind | null;
 
 const nowTs = Date.now();
@@ -334,6 +356,7 @@ function initialSubagents(): SubagentState {
   ];
   const baseConfig: SubagentConfig = {
     ...DEFAULT_SUBAGENTS,
+    hiddenAgents: ['ui-review'],
     native: { ...DEFAULT_SUBAGENTS.native, agents: { Explore: { model: 'haiku', effort: 'low' } } },
     delegate: {
       default: { backend: 'claude', group: 'claude', model: null, effort: null },
@@ -364,8 +387,6 @@ function initialSubagents(): SubagentState {
             backend: 'claude', group: 'claude', model: null, effort: null,
             fallbacks: [{ group: 'kiro', model: null, effort: null }, { group: 'codex', model: null, effort: 'high' }],
           },
-          maxRuns: 8,
-          agentMaxRuns: { Explore: 3 },
         },
       },
       effective: 'delegate',

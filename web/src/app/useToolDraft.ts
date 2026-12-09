@@ -81,6 +81,14 @@ function sameRecord<T>(
   return true;
 }
 
+function sameStringSet(a: readonly string[] | undefined, b: readonly string[] | undefined): boolean {
+  const sa = new Set(a ?? []);
+  const sb = new Set(b ?? []);
+  if (sa.size !== sb.size) return false;
+  for (const x of sa) if (!sb.has(x)) return false;
+  return true;
+}
+
 export function sameSubagentConfig(a: SubagentConfig | null | undefined, b: SubagentConfig | null | undefined): boolean {
   if (!a && !b) return true;
   if (!a || !b) return false;
@@ -89,8 +97,7 @@ export function sameSubagentConfig(a: SubagentConfig | null | undefined, b: Suba
   if (!sameRecord(a.native.agents, b.native.agents, sameNativeOverride)) return false;
   if (!sameRoute(a.delegate.default, b.delegate.default)) return false;
   if (!sameRecord(a.delegate.agents, b.delegate.agents, sameRoute)) return false;
-  if ((a.delegate.maxRuns ?? null) !== (b.delegate.maxRuns ?? null)) return false;
-  if (!sameRecord(a.delegate.agentMaxRuns, b.delegate.agentMaxRuns, (x, y) => x === y)) return false;
+  if (!sameStringSet(a.hiddenAgents, b.hiddenAgents)) return false;
   return true;
 }
 

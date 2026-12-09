@@ -95,18 +95,20 @@ export function useMorph(panelRef: RefObject<HTMLElement>, { scrimRef, restoreFo
 
     // 关掉组件自带的 CSS 入场，改由形变负责
     panel.style.animation = 'none';
+    // 开发模式 StrictMode 会把这个 effect 跑两遍：先撤掉上一遍的形变，否则量到的是已经缩到来源上的矩形
+    for (const x of panel.getAnimations()) x.cancel();
+    for (const child of Array.from(panel.children)) for (const x of child.getAnimations?.() ?? []) x.cancel();
     const p = panel.getBoundingClientRect();
     const o = origin.getBoundingClientRect();
     const endRadius = radiusOf(panel);
-    panel.style.transformOrigin = '0 0';
-    const a = panel.animate(
+    // 变换原点写进关键帧：不改内联样式，被撤掉的上一遍也不会在结束回调里把原点改回去
+    panel.animate(
       [
-        { ...collapsedFrame(o, p, radiusOf(origin)), boxShadow: 'none' },
-        { transform: 'none', borderRadius: `${endRadius}px` },
+        { ...collapsedFrame(o, p, radiusOf(origin)), boxShadow: 'none', transformOrigin: '0 0' },
+        { transform: 'none', borderRadius: `${endRadius}px`, transformOrigin: '0 0' },
       ],
       { duration: OPEN_MS, easing: EASE_OPEN },
     );
-    a.onfinish = a.oncancel = () => { panel.style.transformOrigin = ''; };
     for (const child of Array.from(panel.children)) {
       (child as HTMLElement).animate?.([{ opacity: 0 }, { opacity: 0, offset: 0.3 }, { opacity: 1 }], {
         duration: OPEN_MS,

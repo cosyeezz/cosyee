@@ -1,9 +1,9 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DEFAULT_DELEGATE_MAX_RUNS, DEFAULT_SUBAGENTS, DEFAULT_VIDEO_SETTINGS, DELEGATE_MAX_RUNS_LIMIT, delegateMaxRunsFor } from '@cosyee/shared';
+import { DEFAULT_DELEGATE_MAX_RUNS, DEFAULT_SUBAGENTS, DEFAULT_VIDEO_SETTINGS, DELEGATE_MAX_RUNS_LIMIT } from '@cosyee/shared';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { StateStore, parseSubagents, sanitizeCollabSettings, sanitizePeerOrigin, sanitizeSubagents, sanitizeVideoSettings } from './workspaces.js';
+import { StateStore, parseSubagents, sanitizeAccountMaxRuns, sanitizeCollabSettings, sanitizePeerOrigin, sanitizeSubagents, sanitizeVideoSettings } from './workspaces.js';
 import { DotState } from './state.js';
 import { defaultCollabWorkspace } from './paths.js';
 import { Pins } from './pins.js';
@@ -337,68 +337,102 @@ describe('video 设置校验与持久化', () => {
   });
 });
 
-describe('子代理委派并发上限清洗与计算', () => {
-  it('sanitizeSubagents / parseSubagents 保留合法 1..64 整数并丢弃非法值', () => {
+describe('账号级委派并发上限清洗与存储', () => {
+  it('sanitizeSubagents 自动丢弃旧版 delegate.maxRuns / agentMaxRuns 字段', () => {
     const base = structuredClone(DEFAULT_SUBAGENTS);
-    const valid = {
+    const legacy = {
       ...base,
       delegate: {
         ...base.delegate,
         maxRuns: 8,
-        agentMaxRuns: { Explore: 1, Plan: DELEGATE_MAX_RUNS_LIMIT },
+        agentMaxRuns: { Explore: 1, Plan: 4 },
       },
     };
-    expect(sanitizeSubagents(valid).delegate.maxRuns).toBe(8);
-    expect(sanitizeSubagents(valid).delegate.agentMaxRuns).toEqual({ Explore: 1, Plan: DELEGATE_MAX_RUNS_LIMIT });
-    expect(parseSubagents(valid)).toEqual(valid);
-
-    // 非法 maxRuns（0 / 负 / 超上界 / 小数 / 非数字）删除字段
-    for (const bad of [0, -2, DELEGATE_MAX_RUNS_LIMIT + 1, 2.5, Number.NaN, '4', null]) {
-      const s = sanitizeSubagents({ ...base, delegate: { default: null, maxRuns: bad } });
-      expect('maxRuns' in s.delegate).toBe(false);
-    }
-
-    // agentMaxRuns 里非法项与非法名删掉，剩合法项
-    const mixed = sanitizeSubagents({
-      ...base,
-      delegate: {
-        default: null,
-        agentMaxRuns: {
-          Explore: 4,
-          zero: 0,
-          over: DELEGATE_MAX_RUNS_LIMIT + 1,
-          frac: 1.5,
-          str: '3',
-          'bad name!': 2,
-        },
-      },
-    });
-    expect(mixed.delegate.agentMaxRuns).toEqual({ Explore: 4 });
-
-    // 全部非法或空对象时删掉 agentMaxRuns 字段
-    const empty1 = sanitizeSubagents({ ...base, delegate: { default: null, agentMaxRuns: {} } });
-    expect('agentMaxRuns' in empty1.delegate).toBe(false);
-    const empty2 = sanitizeSubagents({ ...base, delegate: { default: null, agentMaxRuns: { Explore: 0, Plan: 99 } } });
-    expect('agentMaxRuns' in empty2.delegate).toBe(false);
-
-    // parseSubagents 拒绝非 plain object 的 agentMaxRuns
-    expect(parseSubagents({ ...base, delegate: { default: null, agentMaxRuns: [] } })).toBeNull();
-    expect(parseSubagents({ ...base, delegate: { default: null, agentMaxRuns: null } })).toBeNull();
+    const cleaned = sanitizeSubagents(legacy);
+    expect('maxRuns' in cleaned.delegate).toBe(false);
+    expect('agentMaxRuns' in cleaned.delegate).toBe(false);
+    expect(parseSubagents(legacy)).toEqual(cleaned);
   });
 
-  it('delegateMaxRunsFor 优先级：类型单独值 > 默认值 > DEFAULT_DELEGATE_MAX_RUNS', () => {
-    expect(delegateMaxRunsFor(null, 'Explore')).toBe(DEFAULT_DELEGATE_MAX_RUNS);
-    expect(delegateMaxRunsFor(undefined, 'Explore')).toBe(DEFAULT_DELEGATE_MAX_RUNS);
-    const cfg = {
-      ...structuredClone(DEFAULT_SUBAGENTS),
-      delegate: {
-        default: null,
-        maxRuns: 6,
-        agentMaxRuns: { Explore: 2 },
-      },
-    };
-    expect(delegateMaxRunsFor(cfg, 'Explore')).toBe(2);
-    expect(delegateMaxRunsFor(cfg, 'Plan')).toBe(6);
-    expect(delegateMaxRunsFor({ ...cfg, delegate: { default: null } }, 'Plan')).toBe(DEFAULT_DELEGATE_MAX_RUNS);
+  it('sanitizeAccountMaxRuns 保留合法 1..64 非默认整数并丢弃非法项与默认值', () => {
+    expect(sanitizeAccountMaxRuns(null)).toBeUndefined();
+    expect(sanitizeAccountMaxRuns([])).toBeUndefined();
+    expect(
+      sanitizeAccountMaxRuns({
+        'claude:default': 4,
+        'codex:acc1': DELEGATE_MAX_RUNS_LIMIT,
+        'agy:a1': DEFAULT_DELEGATE_MAX_RUNS,
+        'claude:zero': 0,
+        'claude:over': DELEGATE_MAX_RUNS_LIMIT + 1,
+        'claude:frac': 2.5,
+        'badfamily:a1': 4,
+        'claude:bad id!': 4,
+      }),
+    ).toEqual({
+      'claude:default': 4,
+      'codex:acc1': DELEGATE_MAX_RUNS_LIMIT,
+    });
+    expect(sanitizeAccountMaxRuns({ 'claude:default': DEFAULT_DELEGATE_MAX_RUNS })).toBeUndefined();
+  });
+
+  it('StateStore 读写与清理 accountMaxRuns，设回默认值 12 或 null 删键', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-maxruns-'));
+    try {
+      const store = new StateStore(path.join(dir, 'state.json'));
+      expect(store.getAccountMaxRuns('claude', 'default')).toBe(DEFAULT_DELEGATE_MAX_RUNS);
+      expect(store.getAccountMaxRunsOverride('claude', 'default')).toBeUndefined();
+
+      expect(store.setAccountMaxRuns('claude', 'default', 4)).toBe(true);
+      expect(store.getAccountMaxRuns('claude', 'default')).toBe(4);
+      expect(store.getAccountMaxRunsOverride('claude', 'default')).toBe(4);
+      expect(store.setAccountMaxRuns('claude', 'default', 4)).toBe(false);
+
+      // 设回默认 12 -> 删键
+      expect(store.setAccountMaxRuns('claude', 'default', DEFAULT_DELEGATE_MAX_RUNS)).toBe(true);
+      expect(store.getAccountMaxRuns('claude', 'default')).toBe(DEFAULT_DELEGATE_MAX_RUNS);
+      expect(store.state.accountMaxRuns).toBeUndefined();
+
+      // 写入后 clearAccountMaxRuns 清理
+      store.setAccountMaxRuns('codex', 'c1', 2);
+      expect(store.clearAccountMaxRuns('codex', 'c1')).toBe(true);
+      expect(store.state.accountMaxRuns).toBeUndefined();
+      expect(store.clearAccountMaxRuns('codex', 'c1')).toBe(false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('sanitizeSubagents / parseSubagents 处理 hiddenAgents：去重去空、只留字符串、空数组删字段', () => {
+    const c1 = sanitizeSubagents({
+      mode: 'native',
+      native: { model: 'sonnet', effort: 'medium' },
+      delegate: { default: null },
+      hiddenAgents: ['Explore', ' Plan ', '', '   ', 123, null, 'Explore', 'Plan'],
+    });
+    expect(c1.hiddenAgents).toEqual(['Explore', 'Plan']);
+
+    const c2 = sanitizeSubagents({
+      mode: 'native',
+      native: { model: 'sonnet', effort: 'medium' },
+      delegate: { default: null },
+      hiddenAgents: ['', '   ', 42],
+    });
+    expect('hiddenAgents' in c2).toBe(false);
+
+    const parsed = parseSubagents({
+      mode: 'native',
+      native: { model: 'sonnet', effort: 'medium' },
+      delegate: { default: null },
+      hiddenAgents: ['verify', 'verify', ''],
+    });
+    expect(parsed?.hiddenAgents).toEqual(['verify']);
+    expect(
+      parseSubagents({
+        mode: 'native',
+        native: { model: 'sonnet', effort: 'medium' },
+        delegate: { default: null },
+        hiddenAgents: 'not-an-array',
+      }),
+    ).toBeNull();
   });
 });

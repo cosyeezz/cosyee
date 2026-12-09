@@ -280,21 +280,10 @@ describe('useToolDraft', () => {
     });
   });
 
-  it('sameSubagentConfig 比较 delegate.maxRuns 与 delegate.agentMaxRuns', () => {
-    const baseCfg = mkCfg({ mode: 'delegate', delegate: { default: claudeRoute } });
-    expect(sameSubagentConfig(baseCfg, mkCfg({ mode: 'delegate', delegate: { default: claudeRoute, maxRuns: 4 } }))).toBe(false);
-    expect(sameSubagentConfig(
-      mkCfg({ mode: 'delegate', delegate: { default: claudeRoute, maxRuns: 4 } }),
-      mkCfg({ mode: 'delegate', delegate: { default: claudeRoute, maxRuns: 4 } }),
-    )).toBe(true);
-    expect(sameSubagentConfig(baseCfg, mkCfg({ mode: 'delegate', delegate: { default: claudeRoute, agentMaxRuns: { Explore: 2 } } }))).toBe(false);
-    expect(sameSubagentConfig(
-      mkCfg({ mode: 'delegate', delegate: { default: claudeRoute, agentMaxRuns: { Explore: 2 } } }),
-      mkCfg({ mode: 'delegate', delegate: { default: claudeRoute, agentMaxRuns: { Explore: 4 } } }),
-    )).toBe(false);
-    expect(sameSubagentConfig(
-      mkCfg({ mode: 'delegate', delegate: { default: claudeRoute, agentMaxRuns: { Explore: 2 } } }),
-      mkCfg({ mode: 'delegate', delegate: { default: claudeRoute, agentMaxRuns: { Explore: 2 } } }),
-    )).toBe(true);
+  it('sameSubagentConfig 比较 hiddenAgents：undefined 与空数组等价、顺序无关、增删视为变更', () => {
+    expect(sameSubagentConfig(mkCfg(), mkCfg({ hiddenAgents: [] }))).toBe(true);
+    expect(sameSubagentConfig(mkCfg({ hiddenAgents: ['Explore', 'Plan'] }), mkCfg({ hiddenAgents: ['Plan', 'Explore'] }))).toBe(true);
+    expect(sameSubagentConfig(mkCfg(), mkCfg({ hiddenAgents: ['Explore'] }))).toBe(false);
+    expect(sameSubagentConfig(mkCfg({ hiddenAgents: ['Explore'] }), mkCfg({ hiddenAgents: ['Plan'] }))).toBe(false);
   });
 });

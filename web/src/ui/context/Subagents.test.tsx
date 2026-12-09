@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, type ComponentProps } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import {
@@ -19,9 +19,13 @@ import { resolveAgentTypes, type Subagents } from './Subagents';
 
 let root: Root | null = null;
 let host: HTMLElement;
+beforeEach(() => {
+  vi.spyOn(api, 'subagentAgentPrompt').mockResolvedValue({ name: 'Explore', source: 'builtin', prompt: '' });
+});
 afterEach(() => {
   act(() => root?.unmount());
-  host.remove();
+  host?.remove();
+  vi.useRealTimers();
   vi.restoreAllMocks();
 });
 
@@ -84,18 +88,28 @@ function mount(p: Partial<Props> = {}, expand = true) {
 
 const radios = () => [...host.querySelectorAll<HTMLButtonElement>('[role="radiogroup"] [role="radio"]')];
 const radioBy = (name: string) => radios().find((b) => b.textContent?.includes(name))!;
-const open = (name: string) => act(() => host.querySelector<HTMLElement>(`[aria-label^="${name}："]`)!.click());
+const open = (name: string) => act(() => document.querySelector<HTMLElement>(`[aria-label^="${name}："]`)!.click());
+const expandCard = (index = 0, scope: ParentNode = host) => {
+  const btn = scope.querySelectorAll<HTMLButtonElement>('.ui-sortable__summary')[index]!;
+  if (btn.getAttribute('aria-expanded') !== 'true') act(() => btn.click());
+};
 const rows = () => [...document.querySelectorAll<HTMLElement>('.cz-menu__row')];
 const menuTexts = () => [...document.querySelectorAll<HTMLElement>('.cz-menu__text')].map((el) => el.textContent);
 const labels = () => rows().map((r) => r.querySelector('.cz-menu__label')!.textContent);
 const pick = (label: string) => act(() => rows().find((r) => r.querySelector('.cz-menu__label')!.textContent === label)!.click());
-const agentRow = (name: string) =>
-  [...host.querySelectorAll<HTMLLIElement>('.cz-sub__agent')].find(
-    (li) => li.querySelector('.cz-sub__agent-name')?.textContent === name,
-  )!;
+const chip = (name: string) => host.querySelector<HTMLButtonElement>(`.cz-sub__chip[data-agent="${name}"]`)!;
+const chipNames = (selector = '.cz-sub__chips:not(.is-hidden) .cz-sub__chip-name') =>
+  [...host.querySelectorAll(selector)].map((el) => el.textContent);
+const dialog = () => document.querySelector<HTMLElement>('section.cz-subd[role="dialog"]');
+const openAgent = async (name: string) => {
+  await act(async () => {
+    chip(name).click();
+    await Promise.resolve();
+  });
+};
 
 describe('子代理 · 原生与委派切换', () => {
-  it('在 MCP 下方、视频上方，默认折叠，展开为「原生 / 委派」两项切换', () => {
+  it('在 MCP 下方、视频上方，默认折叠，标题栏带「原生 / 委派」切换', () => {
     mount({}, false);
     // 「全局设置」组：组标签 → 子代理 → 翻译 → 社交 → 语音 → 自我优化；上一组「本会话」以 MCP 结尾
     const group = host.querySelector('.cz-ctx__body')!.lastElementChild!;
@@ -106,14 +120,19 @@ describe('子代理 · 原生与委派切换', () => {
     expect(kids.slice(1).map((k) => k.querySelector('.cz-ctx__fold-title')?.textContent)).toEqual(['子代理', '翻译', '社交', '语音', '自我优化']);
     expect(group.previousElementSibling!.lastElementChild!.textContent).toContain('MCP');
     expect(fold().getAttribute('aria-expanded')).toBe('false');
-    expect(fold().textContent).toBe('子代理原生 · Sonnet 5.5');
-    expect(host.querySelector('[role="radiogroup"]')).toBeNull();
+    expect(fold().textContent).toBe('子代理Sonnet 5.5');
+
+    // 模式切换渲染在 Fold 标题动作槽内，折叠态即可操作
+    const modeGroup = host.querySelector('[role="radiogroup"][aria-label="子代理模式"]');
+    expect(modeGroup).not.toBeNull();
+    expect(radios().map((r) => r.textContent)).toEqual(['原生', '委派']);
+    expect(radios()[0]?.getAttribute('aria-checked')).toBe('true');
+    expect(radios()[0]?.getAttribute('data-state')).toBe('on');
+    expect(radios()[0]?.querySelector('.cz-sub__mode-opt')?.getAttribute('title')).toContain('Agent 工具');
+    expect(radios()[1]?.querySelector('.cz-sub__mode-opt')?.getAttribute('title')).toContain('委派工具');
 
     act(() => fold().click());
     expect(fold().getAttribute('aria-expanded')).toBe('true');
-    expect(radios().map((r) => r.textContent)).toEqual(['原生', '委派']);
-    expect(radios()[0]?.getAttribute('title')).toContain('Agent 工具');
-    expect(radios()[1]?.getAttribute('title')).toContain('委派工具');
     expect(host.querySelector('.cz-sub__desc')).toBeNull();
     expect(host.querySelector('.cz-sub__foot-note')).toBeNull();
     expect(host.querySelector('.cz-sub__acct')?.textContent).toBe('账号：跟随主会话账号');
@@ -121,23 +140,9 @@ describe('子代理 · 原生与委派切换', () => {
     expect(host.textContent).toContain('委派工具 关');
   });
 
-  it('切到委派且 default 为 null 时，自动选 state.accounts 第一个可用账号的类型作为默认路线；键盘方向键也可切换', () => {
+  it('切到委派且 default 为 null 时，自动选 state.accounts 第一个可用账号的类型作为默认路线', () => {
     const p = mount();
     act(() => radioBy('委派').click());
-    expect(p.onChange).toHaveBeenLastCalledWith({
-      ...DEFAULT_SUBAGENTS,
-      mode: 'delegate',
-      delegate: {
-        ...DEFAULT_SUBAGENTS.delegate,
-        default: { backend: 'claude', group: 'claude', model: null, effort: null },
-      },
-    });
-
-    // 键盘方向键切换
-    const group = host.querySelector<HTMLElement>('[role="radiogroup"]')!;
-    act(() => {
-      group.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
-    });
     expect(p.onChange).toHaveBeenLastCalledWith({
       ...DEFAULT_SUBAGENTS,
       mode: 'delegate',
@@ -244,8 +249,9 @@ describe('子代理 · 委派默认路线与账号类型选择', () => {
     });
     expect(host.textContent).toContain('委派工具 开');
     expect(host.textContent).toContain('Agent 工具 关');
-    expect(host.textContent).toContain('失败会自动切换同类型其它账号并续接原会话');
+    expect(host.textContent).toContain('账号失败或同时运行已满时换同类型的其它账号');
 
+    expandCard(0);
     open('默认委派账号类型');
     expect(labels()).toEqual(['Claude 订阅', 'API', 'Kiro', 'Antigravity', 'Codex', 'CodeBuddy', 'DeepSeek', 'Pi', 'Kiro CLI']);
     const claudeRow = rows().find((r) => r.querySelector('.cz-menu__label')!.textContent === 'Claude 订阅')!;
@@ -273,6 +279,7 @@ describe('子代理 · 委派默认路线与账号类型选择', () => {
         defaultAccounts: { api: 'api-1' },
       }),
     });
+    expandCard(0);
     open('默认委派模型');
     expect(p.onLoadClaudeModels).toHaveBeenCalledWith('api-1', false);
     expect(labels()).toContain('跟随主会话');
@@ -297,6 +304,7 @@ describe('子代理 · 委派默认路线与账号类型选择', () => {
         defaultAccounts: { agy: 'agy-1' },
       }),
     });
+    expandCard(0);
     expect(host.querySelector('[aria-label^="默认委派思考强度："]')).not.toBeNull();
     open('默认委派模型');
     expect(labels()).toEqual(['默认', 'Gemini Neon', 'Orchestrator', '刷新模型列表']);
@@ -335,6 +343,7 @@ describe('子代理 · 委派默认路线与账号类型选择', () => {
       delegateModels: { 'agy:agy-1': { list: null, error: '未安装 agy', loading: false } },
     });
     expect(p2.onLoadDelegateModels).not.toHaveBeenCalled();
+    expandCard(0);
     open('默认委派模型');
     expect(p2.onLoadDelegateModels).toHaveBeenLastCalledWith('agy', 'agy-1', false);
     expect(menuTexts().join(' ')).toContain('未安装 agy');
@@ -388,25 +397,25 @@ describe('子代理 · 路线可用性标注', () => {
   it('CLI 自上次探测后升级：委派模式提示重新探测，原生模式不提示', () => {
     const probeStale = [{ backend: 'codex' as const, from: '0.172.0', to: '0.173.0' }, { backend: 'agy' as const, from: '1.2', to: '1.3' }];
     const p = mount({ state: mkState({ config: cfg, agents: sampleTypes, probeStale }) });
-    const banner = host.querySelector('.cz-sub__banner[role="status"]')!;
-    expect(banner.textContent).toContain('CLI 已更新 · Codex 0.172.0 → 0.173.0、Antigravity 1.2 → 1.3');
-    expect(banner.textContent).toContain('/cosyee:delegate-probe');
-    expect(banner.querySelector('.cz-sub__banner-btn')).toBeNull(); // 没给回调不显示按钮
+    const notice = host.querySelector('.cz-sub__notice[role="status"]')!;
+    expect(notice.textContent).toContain('CLI 已更新 · Codex 0.172.0 → 0.173.0、Antigravity 1.2 → 1.3');
+    expect(notice.getAttribute('title')).toContain('/cosyee:delegate-probe');
+    expect(notice.querySelector('.cz-sub__notice-act.is-probe')).toBeNull(); // 没给回调不显示按钮
     rerender(p, mkState({ config: { ...cfg, mode: 'native' }, agents: sampleTypes, probeStale }));
-    expect(host.querySelector('.cz-sub__banner')).toBeNull();
+    expect(host.querySelector('.cz-sub__notice')).toBeNull();
   });
 
   it('CLI 已更新提示的按钮：把探测命令连同升级的后端交给新会话', () => {
     const probeStale = [{ backend: 'codex' as const, from: '0.172.0', to: '0.173.0' }, { backend: 'agy' as const, from: '1.2', to: '1.3' }];
     const onStartInNewSession = vi.fn();
     mount({ state: mkState({ config: cfg, agents: sampleTypes, probeStale }), onStartInNewSession });
-    const btn = host.querySelector<HTMLButtonElement>('.cz-sub__banner-btn')!;
-    expect(btn.textContent).toContain('在新会话中探测');
+    const btn = host.querySelector<HTMLButtonElement>('.cz-sub__notice-act.is-probe')!;
+    expect(btn.textContent).toBe('探测');
     act(() => btn.click());
     expect(onStartInNewSession).toHaveBeenCalledWith('/cosyee:delegate-probe codex agy');
   });
 
-  it('CLI 已更新提示的「忽略本次」按钮：对每个后端去重调用接口、处理中禁用、成功后卡片消失，后续升新版本仍提示', async () => {
+  it('CLI 已更新提示的「忽略」按钮：对每个后端去重调用接口、处理中禁用、成功后提示消失，后续升新版本仍提示', async () => {
     const probeStale = [
       { backend: 'codex' as const, from: '0.172.0', to: '0.173.0' },
       { backend: 'agy' as const, from: '1.2', to: '1.3' },
@@ -419,12 +428,13 @@ describe('子代理 · 路线可用性标注', () => {
       }),
     );
     const p = mount({ state: mkState({ config: cfg, agents: sampleTypes, probeStale }), onStartInNewSession: vi.fn() });
-    const dismissBtn = host.querySelector<HTMLButtonElement>('.cz-sub__banner-dismiss')!;
-    expect(dismissBtn.textContent).toBe('忽略本次');
+    const dismissBtn = host.querySelector<HTMLButtonElement>('.cz-sub__notice-act.is-dismiss')!;
+    expect(dismissBtn.textContent).toBe('忽略');
 
-    // 请求挂起时按钮禁用，再次点击不重复发请求
+    // 请求挂起时按钮禁用且显示「处理中…」，再次点击不重复发请求
     act(() => dismissBtn.click());
     expect(dismissBtn.disabled).toBe(true);
+    expect(dismissBtn.textContent).toBe('处理中…');
     act(() => dismissBtn.click());
     expect(probeSpy).toHaveBeenCalledTimes(2);
     expect(probeSpy.mock.calls.map((c) => c[0])).toEqual(['codex', 'agy']);
@@ -433,29 +443,29 @@ describe('子代理 · 路线可用性标注', () => {
       pending.forEach((fn) => fn());
       await Promise.resolve();
     });
-    expect(host.querySelector('.cz-sub__banner')).toBeNull();
+    expect(host.querySelector('.cz-sub__notice')).toBeNull();
 
-    // 之后 CLI 再升到更新版本，提示卡应重新出现
+    // 之后 CLI 再升到更新版本，提示应重新出现
     rerender(p, mkState({
       config: cfg,
       agents: sampleTypes,
       probeStale: [{ backend: 'codex' as const, from: '0.173.0', to: '0.174.0' }],
     }));
-    expect(host.querySelector('.cz-sub__banner')?.textContent).toContain('Codex 0.173.0 → 0.174.0');
+    expect(host.querySelector('.cz-sub__notice')?.textContent).toContain('Codex 0.173.0 → 0.174.0');
   });
 
-  it('CLI 已更新提示「忽略本次」请求失败时保留卡片并显示错误提示', async () => {
+  it('CLI 已更新提示「忽略」请求失败时保留提示并显示错误提示', async () => {
     const probeStale = [{ backend: 'codex' as const, from: '0.172.0', to: '0.173.0' }];
     vi.spyOn(api, 'recordDelegateProbe').mockRejectedValueOnce(new Error('读不到该后端的 CLI 版本'));
     mount({ state: mkState({ config: cfg, agents: sampleTypes, probeStale }) });
-    const dismissBtn = host.querySelector<HTMLButtonElement>('.cz-sub__banner-dismiss')!;
+    const dismissBtn = host.querySelector<HTMLButtonElement>('.cz-sub__notice-act.is-dismiss')!;
     await act(async () => {
       dismissBtn.click();
       await Promise.resolve();
     });
-    const banner = host.querySelector('.cz-sub__banner[role="status"]')!;
-    expect(banner).not.toBeNull();
-    expect(banner.querySelector('.cz-sub__banner-err')?.textContent).toContain('读不到该后端的 CLI 版本');
+    const notice = host.querySelector('.cz-sub__notice[role="status"]')!;
+    expect(notice).not.toBeNull();
+    expect(host.querySelector('.cz-sub__notice-err')?.textContent).toContain('读不到该后端的 CLI 版本');
     expect(dismissBtn.disabled).toBe(false);
   });
 
@@ -473,25 +483,31 @@ describe('子代理 · 路线可用性标注', () => {
     expect(host.querySelector('.cz-sub__banner')).toBeNull();
   });
 
-  it('单独路线标出不可用原因与「不支持 MCP」；默认路线也不可用时不说已用默认路线', () => {
+  it('单独路线标出不可用原因与「不支持 MCP」；默认路线也不可用时不说已用默认路线', async () => {
     const routeStatus = {
       default: { ok: true },
       'agent:Explore': { ok: true, mcp: false },
       'agent:Plan': { ok: false, reason: 'Claude 账号未登录' },
     };
     const p = mount({ state: mkState({ config: cfg, agents: sampleTypes, routeStatus }) });
-    expect(agentRow('Explore').querySelector('.is-nomcp')?.textContent).toBe('不支持 MCP');
-    expect(agentRow('Explore').querySelector('.cz-sub__agent-fb')).toBeNull();
-    expect(agentRow('Plan').querySelector('.is-nomcp')).toBeNull();
-    expect(agentRow('Plan').querySelector('.cz-sub__agent-fb')!.textContent).toBe('已用默认路线：Claude 账号未登录');
-    expect(agentRow('Plan').querySelector('.cz-sub__agent-ov')).toBeNull();
+    expect(chip('Explore').classList.contains('is-down')).toBe(false);
+    expect(chip('Explore').classList.contains('is-custom')).toBe(true);
+    expect(chip('Plan').classList.contains('is-down')).toBe(true);
+
+    await openAgent('Explore');
+    expect(dialog()!.querySelector('.is-nomcp')?.textContent).toBe('不支持 MCP');
+    expect(dialog()!.querySelector('.cz-subd__warn')).toBeNull();
+
+    await openAgent('Plan');
+    expect(dialog()!.querySelector('.is-nomcp')).toBeNull();
+    expect(dialog()!.querySelector('.cz-subd__warn')!.textContent).toBe('已用默认路线：Claude 账号未登录');
 
     rerender(p, mkState({
       config: cfg,
       agents: sampleTypes,
       routeStatus: { ...routeStatus, default: { ok: false, reason: '还没有选择委派账号' } },
     }));
-    expect(agentRow('Plan').querySelector('.cz-sub__agent-fb')!.textContent)
+    expect(dialog()!.querySelector('.cz-subd__warn')!.textContent)
       .toBe('单独路线不可用：Claude 账号未登录（默认路线也不可用）');
   });
 
@@ -528,25 +544,29 @@ describe('子代理 · 路线可用性标注', () => {
 });
 
 describe('子代理 · 代理类型列表与单独路线', () => {
-  it('原生模式合并会话类型并排除 fork；委派模式不合并会话额外类型；支持按模式启用/停用开关', () => {
+  it('原生模式合并会话类型并排除 fork；委派模式不合并会话额外类型；详情浮窗支持按模式启用/停用开关', async () => {
     const onToggleAgent = vi.fn();
     const p = mount({
       state: mkState({ agents: sampleTypes, disabledAgents: { native: ['sec-scan'], delegate: ['Plan'] } }),
       sessionAgents: ['Explore', 'statusline-setup', 'fork'],
       onToggleAgent,
     });
-    const names = () => [...host.querySelectorAll('.cz-sub__agent-name')].map((el) => el.textContent);
-    expect(names()).toEqual(['Explore', 'Plan', 'code-reviewer', 'statusline-setup', 'sec-scan']);
-    expect(agentRow('Explore').textContent).toContain('只读');
-    expect(agentRow('code-reviewer').textContent).toContain('项目');
-    expect(agentRow('sec-scan').classList.contains('is-off')).toBe(true);
-    expect(agentRow('Plan').classList.contains('is-off')).toBe(false);
+    expect(chipNames()).toEqual(['Explore', 'Plan', 'code-reviewer', 'statusline-setup', 'sec-scan']);
+    expect(chip('sec-scan').classList.contains('is-off')).toBe(true);
+    expect(chip('Plan').classList.contains('is-off')).toBe(false);
 
-    // 点开关只切开关不展开，并传入当前模式 native
-    const sw = agentRow('Explore').querySelector<HTMLButtonElement>('[role="switch"]')!;
+    // 点 chip 打开详情浮窗，显示只读标签并可切换开关（传入当前模式 native）
+    await openAgent('Explore');
+    expect(dialog()!.getAttribute('aria-label')).toBe('代理类型：Explore');
+    expect(dialog()!.textContent).toContain('只读');
+    const sw = dialog()!.querySelector<HTMLButtonElement>('[role="switch"]')!;
+    expect(sw.getAttribute('aria-label')).toBe('关闭代理类型 Explore');
     act(() => sw.click());
     expect(onToggleAgent).toHaveBeenCalledWith('native', 'Explore', false);
-    expect(agentRow('Explore').querySelector('.cz-sub__agent-body')).toBeNull();
+
+    // code-reviewer 显示「项目」来源标签
+    await openAgent('code-reviewer');
+    expect(dialog()!.textContent).toContain('项目');
 
     // 切到委派模式：只列 state.agents，不合并 statusline-setup；按 delegate 名单显示关闭状态
     act(() => root!.render(
@@ -568,14 +588,15 @@ describe('子代理 · 代理类型列表与单独路线', () => {
         }}
       />,
     ));
-    expect(names()).toEqual(['Explore', 'code-reviewer', 'sec-scan', 'Plan']);
-    expect(agentRow('sec-scan').classList.contains('is-off')).toBe(false);
-    expect(agentRow('Plan').classList.contains('is-off')).toBe(true);
-    act(() => agentRow('Explore').querySelector<HTMLButtonElement>('[role="switch"]')!.click());
+    expect(chipNames()).toEqual(['Explore', 'code-reviewer', 'sec-scan', 'Plan']);
+    expect(chip('sec-scan').classList.contains('is-off')).toBe(false);
+    expect(chip('Plan').classList.contains('is-off')).toBe(true);
+    await openAgent('Explore');
+    act(() => dialog()!.querySelector<HTMLButtonElement>('[role="switch"]')!.click());
     expect(onToggleAgent).toHaveBeenLastCalledWith('delegate', 'Explore', false);
   });
 
-  it('代理类型按已启用在前、已关闭在后稳定排序；展开期间拨动开关不重排，下次重新展开后再重排', () => {
+  it('代理类型按已启用在前、已关闭在后稳定排序；展开期间拨动开关不重排，下次重新展开后再重排', async () => {
     const types: SubagentTypeInfo[] = [
       ...sampleTypes,
       { name: 'perf-check', description: '性能检查', source: 'userSettings' },
@@ -605,27 +626,28 @@ describe('子代理 · 代理类型列表与单独路线', () => {
       onToggleAgent,
     });
 
-    const names = () => [...host.querySelectorAll('.cz-sub__agent-name')].map((el) => el.textContent);
     // 已启用（Plan, sec-scan, perf-check）在前，已关闭（Explore, code-reviewer）在后，组内保序
-    expect(names()).toEqual(['Plan', 'sec-scan', 'perf-check', 'Explore', 'code-reviewer']);
+    expect(chipNames()).toEqual(['Plan', 'sec-scan', 'perf-check', 'Explore', 'code-reviewer']);
 
     // 关闭已启用的 Plan：状态切换为关闭，但顺序保持不变
-    act(() => agentRow('Plan').querySelector<HTMLButtonElement>('[role="switch"]')!.click());
-    expect(agentRow('Plan').classList.contains('is-off')).toBe(true);
-    expect(names()).toEqual(['Plan', 'sec-scan', 'perf-check', 'Explore', 'code-reviewer']);
+    await openAgent('Plan');
+    act(() => dialog()!.querySelector<HTMLButtonElement>('[role="switch"]')!.click());
+    expect(chip('Plan').classList.contains('is-off')).toBe(true);
+    expect(chipNames()).toEqual(['Plan', 'sec-scan', 'perf-check', 'Explore', 'code-reviewer']);
 
     // 开启已关闭的 Explore：状态切换为启用，顺序仍保持不变
-    act(() => agentRow('Explore').querySelector<HTMLButtonElement>('[role="switch"]')!.click());
-    expect(agentRow('Explore').classList.contains('is-off')).toBe(false);
-    expect(names()).toEqual(['Plan', 'sec-scan', 'perf-check', 'Explore', 'code-reviewer']);
+    await openAgent('Explore');
+    act(() => dialog()!.querySelector<HTMLButtonElement>('[role="switch"]')!.click());
+    expect(chip('Explore').classList.contains('is-off')).toBe(false);
+    expect(chipNames()).toEqual(['Plan', 'sec-scan', 'perf-check', 'Explore', 'code-reviewer']);
 
     // 收起再重新展开：按最新状态重排（Explore, sec-scan, perf-check 在前；Plan, code-reviewer 在后）
     act(() => fold().click());
     act(() => fold().click());
-    expect(names()).toEqual(['Explore', 'sec-scan', 'perf-check', 'Plan', 'code-reviewer']);
+    expect(chipNames()).toEqual(['Explore', 'sec-scan', 'perf-check', 'Plan', 'code-reviewer']);
   });
 
-  it('委派类型行：选择独立账号类型与模型；选「跟随默认」删掉该类型覆盖；显示 routeFallbacks 回落标注', () => {
+  it('委派类型详情：选择独立账号类型与模型；选「跟随默认」删掉该类型覆盖；显示 routeFallbacks 回落标注', async () => {
     const cfg: SubagentConfig = {
       ...DEFAULT_SUBAGENTS,
       mode: 'delegate',
@@ -646,22 +668,27 @@ describe('子代理 · 代理类型列表与单独路线', () => {
       }),
     });
 
-    // Plan 显示回落提示
-    expect(agentRow('Plan').textContent).toContain('已用默认路线：Codex 账号未登录');
-    // Explore 收起时显示独立路线摘要
-    expect(agentRow('Explore').querySelector('.cz-sub__agent-ov')?.textContent).toContain('Antigravity · Gemini Neon · 低');
+    // Plan chip 标 is-down，详情显示回落提示
+    expect(chip('Plan').classList.contains('is-down')).toBe(true);
+    await openAgent('Plan');
+    expect(dialog()!.querySelector('.cz-subd__warn')?.textContent).toContain('已用默认路线：Codex 账号未登录');
 
-    // 展开 Explore，在账号类型菜单里选「跟随默认」→ 删掉 delegate.agents.Explore
-    act(() => agentRow('Explore').querySelector<HTMLButtonElement>('.cz-sub__agent-toggle')!.click());
+    // Explore chip 标 is-custom，aria-description 带独立路线摘要
+    expect(chip('Explore').classList.contains('is-custom')).toBe(true);
+    expect(chip('Explore').getAttribute('aria-description')).toContain('单独配置：Antigravity · Gemini Neon · 低');
+
+    // 打开 Explore 详情，展开路线卡，在账号类型菜单里选「跟随默认」→ 删掉 delegate.agents.Explore
+    await openAgent('Explore');
+    expandCard(0, dialog()!);
     open('Explore 账号类型');
     expect(labels()[0]).toBe('跟随默认');
     pick('跟随默认');
     const afterFollow = (p.onChange as ReturnType<typeof vi.fn>).mock.calls.at(-1)![0] as SubagentConfig;
     expect(afterFollow.delegate.agents).toEqual({ Plan: { backend: 'codex', group: 'codex', model: null, effort: null } });
 
-    // 展开 code-reviewer（当前跟随默认），选一个账号类型 → 新增独立路线
-    act(() => agentRow('code-reviewer').querySelector<HTMLButtonElement>('.cz-sub__agent-toggle')!.click());
-    expect(host.querySelector('[aria-label="code-reviewer 账号类型：跟随默认"]')).not.toBeNull();
+    // 打开 code-reviewer（当前跟随默认），选一个账号类型 → 新增独立路线
+    await openAgent('code-reviewer');
+    expect(dialog()!.querySelector('[aria-label="code-reviewer 账号类型：跟随默认"]')).not.toBeNull();
     open('code-reviewer 账号类型');
     pick('API');
     const afterAssign = (p.onChange as ReturnType<typeof vi.fn>).mock.calls.at(-1)![0] as SubagentConfig;
@@ -673,7 +700,7 @@ describe('子代理 · 代理类型列表与单独路线', () => {
     });
   });
 
-  it('原生类型行：单独覆盖模型/强度，两项都回到「跟随默认」时删掉覆盖及空 agents 字段', () => {
+  it('原生类型详情：单独覆盖模型/强度，两项都回到「跟随默认」时删掉覆盖及空 agents 字段', async () => {
     const p = mount({
       state: mkState({
         config: withCfg({
@@ -687,8 +714,9 @@ describe('子代理 · 代理类型列表与单独路线', () => {
         disabledAgents: { native: [], delegate: [] },
       }),
     });
-    expect(agentRow('Explore').querySelector('.cz-sub__agent-ov')?.textContent).toBe('Haiku 5.5 · 低');
-    act(() => agentRow('Explore').querySelector<HTMLButtonElement>('.cz-sub__agent-toggle')!.click());
+    expect(chip('Explore').classList.contains('is-custom')).toBe(true);
+    expect(chip('Explore').getAttribute('aria-description')).toContain('单独配置：Haiku 5.5 · 低');
+    await openAgent('Explore');
     open('Explore 模型');
     pick('跟随默认');
     expect(p.onChange).toHaveBeenLastCalledWith(
@@ -716,6 +744,130 @@ describe('子代理 · 代理类型列表与单独路线', () => {
     expect('agents' in lastCall.native).toBe(false);
   });
 
+  it('点击 chip 打开详情浮窗并按 cwd 拉取与渲染提示词（含加载中、正文、空正文、错误态及关闭交互）', async () => {
+    let resolvePrompt!: (v: { name: string; source: 'projectSettings'; path: string; prompt: string }) => void;
+    const promptSpy = vi.spyOn(api, 'subagentAgentPrompt').mockImplementationOnce(
+      () => new Promise((r) => { resolvePrompt = r; }),
+    );
+    mount({ state: mkState({ agents: sampleTypes }), cwd: '/workspace/demo' });
+
+    act(() => chip('code-reviewer').click());
+    expect(promptSpy).toHaveBeenCalledWith('code-reviewer', '/workspace/demo');
+    expect(dialog()!.getAttribute('aria-label')).toBe('代理类型：code-reviewer');
+    expect(dialog()!.querySelector('.cz-subd__state')?.textContent).toBe('加载中…');
+
+    await act(async () => {
+      resolvePrompt({
+        name: 'code-reviewer',
+        source: 'projectSettings',
+        path: '.claude/agents/code-reviewer.md',
+        prompt: '审查 **PR 变更** 并指出风险。',
+      });
+      await Promise.resolve();
+    });
+    expect(dialog()!.querySelector('.cz-subd__path')?.textContent).toBe('.claude/agents/code-reviewer.md');
+    expect(dialog()!.querySelector('.cz-subd__prompt')?.textContent).toContain('审查 PR 变更 并指出风险。');
+
+    // 点关闭按钮关闭浮窗
+    act(() => dialog()!.querySelector<HTMLButtonElement>('[aria-label="关闭"]')!.click());
+    expect(dialog()).toBeNull();
+
+    // 空正文显示「定义里没有正文」，Esc 关闭
+    promptSpy.mockResolvedValueOnce({ name: 'Plan', source: 'builtin', prompt: '   ' });
+    await openAgent('Plan');
+    expect(dialog()!.querySelector('.cz-subd__state')?.textContent).toBe('定义里没有正文');
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(dialog()).toBeNull();
+
+    // 请求失败显示错误文案，点击浮窗外关闭
+    promptSpy.mockRejectedValueOnce(new Error('找不到代理定义文件'));
+    await openAgent('Explore');
+    expect(dialog()!.querySelector('.cz-subd__state')?.textContent).toBe('找不到代理定义文件');
+    act(() => {
+      document.body.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+    });
+    expect(dialog()).toBeNull();
+  });
+
+  it('通过眼睛按钮隐藏/取消隐藏代理类型；隐藏后的 chip 归入「其他」分组', async () => {
+    const p = mount({ state: mkState({ agents: sampleTypes }) });
+    await openAgent('Explore');
+    const hideBtn = dialog()!.querySelector<HTMLButtonElement>('[aria-label="隐藏"]')!;
+    expect(hideBtn.getAttribute('aria-pressed')).toBe('false');
+    act(() => hideBtn.click());
+    expect(p.onChange).toHaveBeenLastCalledWith({
+      ...DEFAULT_SUBAGENTS,
+      hiddenAgents: ['Explore'],
+    });
+
+    // 带 hiddenAgents 重新渲染：Explore 移入「其他」分组
+    act(() => root!.render(
+      <ContextPanel
+        usage={mockContextUsage}
+        loading={false}
+        onRefresh={() => undefined}
+        onCompact={() => undefined}
+        subagents={{
+          ...p,
+          state: mkState({ config: withCfg({ hiddenAgents: ['Explore'] }), agents: sampleTypes }),
+        }}
+      />,
+    ));
+    expect(chipNames()).toEqual(['Plan', 'code-reviewer', 'sec-scan']);
+    const otherHead = host.querySelector<HTMLButtonElement>('.cz-sub__other-head')!;
+    expect(otherHead.getAttribute('aria-expanded')).toBe('false');
+    expect(otherHead.textContent).toContain('其他');
+    expect(otherHead.textContent).toContain('1 个已隐藏');
+    expect(host.querySelector('.cz-sub__chips.is-hidden')).toBeNull();
+
+    // 展开「其他」分组，看到被隐藏的 Explore，点击取消隐藏后移除 hiddenAgents 字段
+    act(() => otherHead.click());
+    expect(otherHead.getAttribute('aria-expanded')).toBe('true');
+    expect(chipNames('.cz-sub__chips.is-hidden .cz-sub__chip-name')).toEqual(['Explore']);
+
+    await openAgent('Explore');
+    const unhideBtn = dialog()!.querySelector<HTMLButtonElement>('[aria-label="取消隐藏"]')!;
+    expect(unhideBtn.getAttribute('aria-pressed')).toBe('true');
+    act(() => unhideBtn.click());
+    const emitted = (p.onChange as ReturnType<typeof vi.fn>).mock.calls.at(-1)![0] as SubagentConfig;
+    expect(emitted).toEqual(DEFAULT_SUBAGENTS);
+    expect('hiddenAgents' in emitted).toBe(false);
+  });
+
+  it('chip 的 aria-description 与悬浮提示包含描述、关闭态及单独配置摘要', () => {
+    vi.useFakeTimers();
+    mount({
+      state: mkState({
+        config: withCfg({
+          native: { model: 'sonnet', effort: 'medium', agents: { 'code-reviewer': { model: 'opus', effort: null } } },
+        }),
+        agents: sampleTypes,
+        disabledAgents: { native: ['sec-scan'], delegate: [] },
+      }),
+    });
+    expect(chip('code-reviewer').getAttribute('aria-description')).toBe('审查 PR 变更；单独配置：Opus 5.5');
+    expect(chip('sec-scan').getAttribute('aria-description')).toBe('安全扫描插件；已关闭');
+
+    act(() => {
+      chip('code-reviewer').dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+    });
+    act(() => {
+      vi.advanceTimersByTime(300);
+    });
+    const tip = document.querySelector<HTMLElement>('[role="tooltip"].cz-ctx__tip')!;
+    expect(tip).not.toBeNull();
+    expect(tip.textContent).toContain('审查 PR 变更');
+    expect(tip.textContent).toContain('Opus 5.5');
+    expect(tip.textContent).toContain('点击查看配置与提示词');
+
+    act(() => {
+      chip('code-reviewer').dispatchEvent(new MouseEvent('mouseout', { bubbles: true }));
+    });
+    expect(document.querySelector('[role="tooltip"].cz-ctx__tip')).toBeNull();
+  });
+
   it('委派路线支持 Codex 后端：使用 codex 品牌图标、按 backend=codex 拉取模型并支持 DelegateEffort', () => {
     const codexList: DelegateModelList = {
       models: [
@@ -741,6 +893,7 @@ describe('子代理 · 代理类型列表与单独路线', () => {
     });
 
     expect(host.querySelector('[data-brand="codex"]')).toBeTruthy();
+    expandCard(0);
     open('默认委派思考强度');
     expect(labels()).toEqual(['默认', '关闭', '极低', '低', '中等', '高', '极高']);
     pick('极低');
@@ -840,12 +993,14 @@ describe('子代理 · 路线备选账号类型', () => {
     expect(host.textContent).toContain('备选 1');
 
     // 主类型下拉里 API（已在备选里）置灰
+    expandCard(0);
     open('默认委派账号类型');
     const apiRow = rows().find((r) => r.querySelector('.cz-menu__label')!.textContent === 'API')!;
     expect(apiRow.getAttribute('aria-disabled')).toBe('true');
     pick('Claude 订阅');
 
     // 备选下拉里主类型 Claude 置灰、自己 API 仍是当前项；换成 Antigravity
+    expandCard(1);
     open('默认路线 备选 1 账号类型');
     const claudeRow = rows().find((r) => r.querySelector('.cz-menu__label')!.textContent === 'Claude 订阅')!;
     expect(claudeRow.getAttribute('aria-disabled')).toBe('true');
@@ -862,10 +1017,12 @@ describe('子代理 · 路线备选账号类型', () => {
   it('备选项各自选模型与思考强度；改主类型模型时备选保留', () => {
     const cfg = cfgWith({ ...base, fallbacks: [{ group: 'agy', model: null, effort: null }] });
     const p = mount({ state: mkState({ config: cfg, accounts: accts }) });
+    expandCard(1);
     open('默认路线 备选 1 模型');
     pick('Gemini Neon');
     expect(lastCfg(p).delegate.default?.fallbacks).toEqual([{ group: 'agy', model: 'neon', effort: null }]);
 
+    expandCard(0);
     open('默认委派模型');
     pick('Opus 5.5');
     expect(lastCfg(p).delegate.default).toMatchObject({ model: 'opus', fallbacks: [{ group: 'agy', model: null, effort: null }] });
@@ -876,28 +1033,28 @@ describe('子代理 · 路线备选账号类型', () => {
     expect(addBtn()).toHaveLength(0);
   });
 
-  it('代理类型行：跟随默认不显示备选区；独立路线显示并摘要带「→」备选', () => {
+  it('代理类型详情：跟随默认不显示备选区；独立路线显示并摘要带「→」备选', async () => {
     const cfg = cfgWith(base, {
       Explore: { backend: 'agy', group: 'agy', model: 'neon', effort: 'low', fallbacks: [{ group: 'claude', model: 'opus', effort: null }] },
     });
     const p = mount({ state: mkState({ config: cfg, accounts: accts, agents: sampleTypes, disabledAgents: { native: [], delegate: [] } }) });
-    expect(agentRow('Explore').querySelector('.cz-sub__agent-ov')?.textContent).toContain('Antigravity · Gemini Neon · 低 → Claude 订阅 · Opus 5.5');
+    expect(chip('Explore').getAttribute('aria-description')).toContain('Antigravity · Gemini Neon · 低 → Claude 订阅 · Opus 5.5');
 
-    // 跟随默认的 Plan 展开后没有备选区
-    act(() => agentRow('Plan').querySelector<HTMLButtonElement>('.cz-sub__agent-toggle')!.click());
-    expect(agentRow('Plan').querySelector('.cz-sub__chain')).toBeNull();
+    // 跟随默认的 Plan 打开详情后没有备选区
+    await openAgent('Plan');
+    expect(dialog()!.querySelector('.cz-sub__cards')).toBeNull();
 
-    // Explore 展开：删除备选后保留独立路线
-    act(() => agentRow('Explore').querySelector<HTMLButtonElement>('.cz-sub__agent-toggle')!.click());
-    expect(agentRow('Explore').textContent).toContain('备选 1');
-    act(() => host.querySelector<HTMLButtonElement>('[aria-label="删除Explore的备选 1"]')!.click());
+    // Explore 打开详情：删除备选后保留独立路线
+    await openAgent('Explore');
+    expect(dialog()!.textContent).toContain('备选 1');
+    act(() => dialog()!.querySelector<HTMLButtonElement>('[aria-label="删除Explore的备选 1"]')!.click());
     expect(lastCfg(p).delegate.agents?.Explore).toEqual({ backend: 'agy', group: 'agy', model: 'neon', effort: 'low' });
   });
 
   it('默认路线提示说明链式回退与中途失效通知', () => {
     mount({ state: mkState({ config: cfgWith(base), accounts: accts }) });
-    expect(host.textContent).toContain('按备选顺序换下一个类型');
-    expect(host.textContent).toContain('账号中途失效');
+    expect(host.textContent).toContain('按顺序换下一个类型');
+    expect(host.textContent).toContain('任务做到一半账号失效不换类型，会结束并通知主代理');
   });
 
   it('键盘把手重排把备选换成主类型后，onChange 写出正确的 route 结构且不保留原主路线专属字段', () => {
@@ -951,57 +1108,5 @@ describe('子代理 · 路线备选账号类型', () => {
     host.remove();
     mount({ state: mkState({ config: cfgWith(base), accounts: accts }) });
     expect(host.querySelector('.ui-sortable__remove')).toBeNull();
-  });
-
-  it('默认同时运行上限：选 4 写入 maxRuns=4，选回默认 12 删掉 maxRuns 字段', () => {
-    const p = mount({ state: mkState({ config: cfgWith(base), accounts: accts }) });
-    open('默认同时运行上限');
-    pick('4 个');
-    expect(lastCfg(p).delegate.maxRuns).toBe(4);
-
-    // 带 maxRuns: 4 重新渲染后选回 12 → 删掉 maxRuns 字段
-    act(() => root!.unmount());
-    host.remove();
-    const p2 = mount({
-      state: mkState({
-        config: { ...cfgWith(base), delegate: { default: base, maxRuns: 4 } },
-        accounts: accts,
-      }),
-    });
-    open('默认同时运行上限');
-    pick('12 个默认');
-    expect('maxRuns' in lastCfg(p2).delegate).toBe(false);
-  });
-
-  it('代理类型同时运行上限：选 2 写入 agentMaxRuns，选「跟随默认」删掉并清理空 agentMaxRuns', () => {
-    const p = mount({
-      state: mkState({
-        config: cfgWith(base),
-        accounts: accts,
-        agents: sampleTypes,
-        disabledAgents: { native: [], delegate: [] },
-      }),
-    });
-    act(() => agentRow('Explore').querySelector<HTMLButtonElement>('.cz-sub__agent-toggle')!.click());
-    open('Explore 同时运行上限');
-    expect(labels()[0]).toBe('跟随默认（12 个）');
-    pick('2 个');
-    expect(lastCfg(p).delegate.agentMaxRuns).toEqual({ Explore: 2 });
-
-    // 带 agentMaxRuns: { Explore: 2 } 重新渲染后选「跟随默认」→ 删掉 agentMaxRuns
-    act(() => root!.unmount());
-    host.remove();
-    const p2 = mount({
-      state: mkState({
-        config: { ...cfgWith(base), delegate: { default: base, agentMaxRuns: { Explore: 2 } } },
-        accounts: accts,
-        agents: sampleTypes,
-        disabledAgents: { native: [], delegate: [] },
-      }),
-    });
-    act(() => agentRow('Explore').querySelector<HTMLButtonElement>('.cz-sub__agent-toggle')!.click());
-    open('Explore 同时运行上限');
-    pick('跟随默认（12 个）');
-    expect('agentMaxRuns' in lastCfg(p2).delegate).toBe(false);
   });
 });

@@ -3272,6 +3272,7 @@ export function MainApp() {
                 sessionAgents: sel && view?.id === sel.id ? view.conv.meta.agents : undefined,
                 onToggleAgent: toggleAgent,
                 onStartInNewSession: startInNewSession,
+                cwd,
               }}
               toolDraft={{
                 dirty: toolDraft.dirty,

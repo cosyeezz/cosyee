@@ -240,6 +240,8 @@ export interface AccountEntry {
   disabled?: boolean;
   /** 是否在额度面板显示 */
   showInQuota?: boolean;
+  /** 委派同时运行上限（仅非默认 12 时下发） */
+  maxRuns?: number;
   /** 订阅开始时间，毫秒（来自登录信息）。官方不提供到期日，前端据此按月推算并标明是推算；读不到为 null / 不带 */
   subscribedAt?: number | null;
   /** 登录凭据的失效时间，毫秒（到时需要重新登录）；读不到为 null / 不带 */
@@ -403,6 +405,14 @@ export const ACCOUNT_FAMILIES: readonly AccountFamily[] = ['claude', 'agy', 'cod
 export function isAccountFamily(v: unknown): v is AccountFamily {
   return typeof v === 'string' && (ACCOUNT_FAMILIES as readonly string[]).includes(v);
 }
+export function familyForGroup(group: DelegateAccountGroup): AccountFamily {
+  if (group === 'claude' || group === 'api' || group === 'kiro' || group === 'kirocli') return 'claude';
+  return group;
+}
+export function familyForBackend(backendId: string): AccountFamily | null {
+  if (backendId === 'claude' || backendId === 'kirocli') return 'claude';
+  return isAccountFamily(backendId) ? backendId : null;
+}
 
 /** GET /api/account-usage 返回：账号当前占用情况（移除确认提示用） */
 export interface AccountUsage {
@@ -454,7 +464,7 @@ export interface SubagentRouteStep {
   effort: DelegateEffort | null;
 }
 
-/** 同一工作区内单个代理类型默认最多同时运行的委派数 */
+/** 单个账号默认最多同时运行的委派数 */
 export const DEFAULT_DELEGATE_MAX_RUNS = 12;
 /** 委派同时运行上限的可配置上界 */
 export const DELEGATE_MAX_RUNS_LIMIT = 64;
@@ -476,27 +486,13 @@ export interface SubagentConfig {
    * 委派：
    * - default = 默认路线（null = 还没选）
    * - agents = 代理类型名 → 自己的路线，不含某类型 = 跟随默认
-   * - maxRuns = 默认同时运行上限（同一工作区内按代理类型分别计数，整数 1..64，缺省 = DEFAULT_DELEGATE_MAX_RUNS）
-   * - agentMaxRuns = 代理类型名 → 单独同时运行上限（整数 1..64），不含某类型 = 跟随默认
    */
   delegate: {
     default: SubagentRoute | null;
     agents?: Record<string, SubagentRoute>;
-    maxRuns?: number;
-    agentMaxRuns?: Record<string, number>;
   };
-}
-
-const isValidDelegateMaxRuns = (n: unknown): n is number =>
-  typeof n === 'number' && Number.isInteger(n) && n >= 1 && n <= DELEGATE_MAX_RUNS_LIMIT;
-
-/** 查询某代理类型在同一工作区内的同时运行上限（类型单独值 > 默认值 > DEFAULT_DELEGATE_MAX_RUNS） */
-export function delegateMaxRunsFor(cfg: SubagentConfig | null | undefined, agentName: string): number {
-  const d = cfg?.delegate;
-  const own = d?.agentMaxRuns?.[agentName];
-  if (isValidDelegateMaxRuns(own)) return own;
-  if (isValidDelegateMaxRuns(d?.maxRuns)) return d.maxRuns;
-  return DEFAULT_DELEGATE_MAX_RUNS;
+  /** 在界面分组里隐藏的代理类型名（两种模式共用，只影响界面分组显示，不影响启用/派发） */
+  hiddenAgents?: string[];
 }
 
 /**
@@ -526,6 +522,14 @@ export interface SubagentTypeInfo {
   /** 智能体定义里写的模型 / 强度（frontmatter），没写不给 */
   model?: string;
   effort?: Effort;
+}
+
+/** GET /api/subagents/agent-prompt 返回的代理定义正文 */
+export interface SubagentAgentPromptResponse {
+  name: string;
+  source: SubagentTypeInfo['source'];
+  path?: string;
+  prompt: string;
 }
 
 export const DEFAULT_SUBAGENTS: SubagentConfig = {
@@ -1225,6 +1229,8 @@ export interface AgyAccountEntry {
   disabled?: boolean;
   /** 是否在额度面板显示 */
   showInQuota?: boolean;
+  /** 委派同时运行上限（仅非默认 12 时下发） */
+  maxRuns?: number;
   /** 正在用该账号执行的委派任务数 */
   running: number;
   /** 登录的 Google 账号邮箱（优先读自令牌文件，探测结果可作补充，不落盘）；读不到为 null。没起备注名时用它当标题 */
@@ -1328,6 +1334,8 @@ export interface PiAccountEntry {
   disabled?: boolean;
   /** 是否在额度面板显示 */
   showInQuota?: boolean;
+  /** 委派同时运行上限（仅非默认 12 时下发） */
+  maxRuns?: number;
   /** 正在用该账号执行的委派任务数 */
   running: number;
   /** 登录的邮箱（能从令牌里读到才有）；读不到为 null */
@@ -1396,6 +1404,8 @@ export interface CodexAccountEntry {
   disabled?: boolean;
   /** 是否在额度面板显示 */
   showInQuota?: boolean;
+  /** 委派同时运行上限（仅非默认 12 时下发） */
+  maxRuns?: number;
   /** 正在用该账号执行的委派任务数 */
   running: number;
   /** 登录的邮箱；还没读到为 null。没起备注名时用它当标题 */
@@ -1449,6 +1459,8 @@ export interface CodeBuddyAccountEntry {
   disabled?: boolean;
   /** 是否在额度面板显示 */
   showInQuota?: boolean;
+  /** 委派同时运行上限（仅非默认 12 时下发） */
+  maxRuns?: number;
   /** 正在用该账号执行的委派任务数 */
   running: number;
   /** 登录的 CodeBuddy 昵称；读不到为 null。没起备注名时用它当标题 */
@@ -1567,6 +1579,8 @@ export interface DshAccountEntry {
   disabled?: boolean;
   /** 是否在额度面板显示 */
   showInQuota?: boolean;
+  /** 委派同时运行上限（仅非默认 12 时下发） */
+  maxRuns?: number;
   /** 正在用该账号执行的委派任务数 */
   running: number;
   /** 开放平台账号的邮箱或打码手机号；API Key 账号为 null */

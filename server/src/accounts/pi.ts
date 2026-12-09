@@ -370,6 +370,10 @@ export class PiAccounts implements PiAccountSource {
     const list = kept.map((a) => this.entryOf(a, activeId));
     for (const e of list) if (this.deps.store.isAccountDisabled('pi', e.id)) e.disabled = true;
     for (const e of list) e.showInQuota = this.deps.store.isShownInQuota('pi', e.id);
+    for (const e of list) {
+      const mr = this.deps.store.getAccountMaxRunsOverride('pi', e.id);
+      if (mr !== undefined) e.maxRuns = mr;
+    }
     const defId = effectiveDefaultAccount(this.deps.store.state.delegateDefaultAccounts.pi, list);
     for (const e of list) {
       if (e.id === defId) e.delegateDefault = true;
@@ -422,6 +426,7 @@ export class PiAccounts implements PiAccountSource {
     this.s.list = this.s.list.filter((x) => x.id !== id);
     this.deps.store.clearDelegateDefaultAccount('pi', id);
     this.deps.store.clearAccountDisabled('pi', id);
+    this.deps.store.clearAccountMaxRuns('pi', id);
     if (this.s.active === id) {
       const next = this.s.list.find(
         (x) => !this.deps.store.isAccountDisabled('pi', x.id) && this.loggedIn(x.id) === true,

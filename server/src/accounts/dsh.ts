@@ -402,6 +402,10 @@ export class DshAccounts {
     const { kept, hiddenIds } = this.partition({ probe: opts.probe !== false });
     for (const e of kept) if (this.deps.store.isAccountDisabled('dsh', e.id)) e.disabled = true;
     for (const e of kept) e.showInQuota = this.deps.store.isShownInQuota('dsh', e.id);
+    for (const e of kept) {
+      const mr = this.deps.store.getAccountMaxRunsOverride('dsh', e.id);
+      if (mr !== undefined) e.maxRuns = mr;
+    }
     const defId = effectiveDefaultAccount(this.deps.store.state.delegateDefaultAccounts.dsh, kept);
     for (const e of kept) {
       if (e.id === defId) e.delegateDefault = true;
@@ -631,6 +635,7 @@ export class DshAccounts {
     this.s.list = this.s.list.filter((x) => x.id !== id);
     this.deps.store.clearDelegateDefaultAccount('dsh', id);
     this.deps.store.clearAccountDisabled('dsh', id);
+    this.deps.store.clearAccountMaxRuns('dsh', id);
     this.bumpGen(id);
     this.cache.delete(id);
     this.lastTests.delete(id);

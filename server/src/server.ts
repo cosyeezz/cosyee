@@ -875,6 +875,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     delegateTitleOf: (id) => sessions.cachedTitle(id),
     delegateAccounts,
     delegateDefaultAccounts: () => store.state.delegateDefaultAccounts,
+    accountMaxRuns: (family, id) => store.getAccountMaxRuns(family, id),
     timings: opts.timings,
     claudePath: opts.claudePath,
     accountModels: {

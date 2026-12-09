@@ -95,6 +95,7 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
   const [piSwitching, setPiSwitching] = useState<string | null>(null);
   const [delegateDefaultBusy, setDelegateDefaultBusy] = useState<string | null>(null);
   const [disabledBusy, setDisabledBusy] = useState<string | null>(null);
+  const [maxRunsBusy, setMaxRunsBusy] = useState<string | null>(null);
   const [dialog, setDialog] = useState<DialogState | null>(null);
   /** 正在编辑模型映射的账号 */
   const [modelMap, setModelMap] = useState<ModelMapDialogProps['account'] | null>(null);
@@ -902,6 +903,27 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
     }
   };
 
+  /** 管理账号里的「同时运行上限」子菜单：设置单账号委派并发上限并刷新对应服务商列表 */
+  const setMaxRuns = async (family: AccountFamily, id: string, maxRuns: number | null) => {
+    setError(null);
+    setMaxRunsBusy(`${family}:${id}`);
+    try {
+      await api.setAccountMaxRuns(family, id, maxRuns);
+      if (!aliveRef.current) return;
+      if (family === 'claude') loadClaude();
+      else if (family === 'agy') loadAgy();
+      else if (family === 'codex') loadCodex();
+      else if (family === 'codebuddy') loadCodeBuddy();
+      else if (family === 'dsh') loadDsh();
+      else if (family === 'pi') loadPi();
+    } catch (e) {
+      if (!aliveRef.current) return;
+      setError(msg(e));
+    } finally {
+      if (aliveRef.current) setMaxRunsBusy(null);
+    }
+  };
+
   /** 管理账号里的眼睛按钮：是否在额度面板显示；改完重读该服务商列表，弹层立即跟着变 */
   const toggleQuota = async (family: AccountFamily, id: string, shown: boolean) => {
     setError(null);
@@ -1135,7 +1157,9 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
           }}
           delegateDefaultBusy={delegateDefaultBusy}
           disabledBusy={disabledBusy}
+          maxRunsBusy={maxRunsBusy}
           onSetDisabled={(family, id, disabled) => void setDisabled(family, id, disabled)}
+          onSetMaxRuns={(family, id, maxRuns) => void setMaxRuns(family, id, maxRuns)}
           onSetDelegateDefault={(group, accountId) => void setDelegateDefault(group, accountId)}
         />
       )}

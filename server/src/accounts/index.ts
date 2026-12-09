@@ -977,6 +977,10 @@ export class Accounts {
   private formatList({ kept, hiddenIds, byKind }: { kept: AccountEntry[]; hiddenIds: string[]; byKind: Partial<Record<DupKind, number>> }): AccountList {
     for (const e of kept) if (this.deps.store.isAccountDisabled('claude', e.id)) e.disabled = true;
     for (const e of kept) e.showInQuota = this.deps.store.isShownInQuota('claude', e.id);
+    for (const e of kept) {
+      const mr = this.deps.store.getAccountMaxRunsOverride('claude', e.id);
+      if (mr !== undefined) e.maxRuns = mr;
+    }
     const defs = this.deps.store.state.delegateDefaultAccounts;
     const claudeDef = effectiveDefaultAccount(
       defs.claude,
@@ -1447,6 +1451,7 @@ export class Accounts {
       this.lastTests.delete(DEFAULT_ID);
       this.usageCache.delete(DEFAULT_ID);
       this.deps.store.clearAccountDisabled('claude', DEFAULT_ID);
+      this.deps.store.clearAccountMaxRuns('claude', DEFAULT_ID);
       for (const g of ['claude', 'api', 'kiro', 'kirocli'] as const) {
         if (this.deps.store.clearDelegateDefaultAccount(g, DEFAULT_ID) && g === 'claude') {
           this.subagentClaudeError = null;
@@ -1481,6 +1486,7 @@ export class Accounts {
     this.lastTests.delete(id);
     this.usageCache.delete(id);
     this.deps.store.clearAccountDisabled('claude', id);
+    this.deps.store.clearAccountMaxRuns('claude', id);
     for (const g of ['claude', 'api', 'kiro', 'kirocli'] as const) {
       if (this.deps.store.clearDelegateDefaultAccount(g, id) && g === 'claude') {
         this.subagentClaudeError = null;

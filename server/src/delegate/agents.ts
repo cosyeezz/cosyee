@@ -13,6 +13,8 @@ export interface DelegateAgent {
   /** body: system prompt text for the backend session */
   prompt: string;
   source: 'builtin' | 'projectSettings' | 'userSettings' | 'plugin';
+  /** 磁盘自定义智能体定义文件路径；内置智能体不填 */
+  path?: string;
   model?: string;
   effort?: Effort;
   /** frontmatter tools:（白名单；不含 '*' 时在 Claude 后端传 --tools） */
@@ -186,6 +188,7 @@ function parseAgentEntry(
   prefix: string,
   source: Exclude<DelegateAgent['source'], 'builtin'>,
   out: Map<string, DelegateAgent>,
+  filePath?: string,
 ): void {
   const { head, body } = splitFrontmatter(text);
   const description = frontmatterDescription(head);
@@ -211,6 +214,7 @@ function parseAgentEntry(
     description,
     prompt: body.trim() ? body : EMPTY_BODY_FALLBACK,
     source,
+    ...(filePath ? { path: filePath } : {}),
     ...(model ? { model } : {}),
     ...(effort ? { effort } : {}),
     ...(tools !== undefined ? { tools } : {}),
@@ -244,7 +248,7 @@ function scanAgentsDir(
     } catch {
       continue;
     }
-    parseAgentEntry(e.name, text, prefix, source, out);
+    parseAgentEntry(e.name, text, prefix, source, out, file);
   }
 }
 
@@ -269,7 +273,7 @@ async function scanAgentsDirAsync(
         const st = await fs.promises.stat(file);
         if (!st.isFile() || st.size > MAX_AGENT_FILE_BYTES) return null;
         const text = await fs.promises.readFile(file, 'utf8');
-        return { name: e.name, text };
+        return { name: e.name, text, file };
       } catch {
         return null;
       }
@@ -277,7 +281,7 @@ async function scanAgentsDirAsync(
   );
   // 保持目录顺序插入，同名先到先得
   for (const item of loaded) {
-    if (item) parseAgentEntry(item.name, item.text, prefix, source, out);
+    if (item) parseAgentEntry(item.name, item.text, prefix, source, out, item.file);
   }
 }
 

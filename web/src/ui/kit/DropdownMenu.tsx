@@ -67,3 +67,44 @@ export const DropdownMenuSeparator = forwardRef<
   const classes = ['ui-menu__sep', className ?? ''].filter(Boolean).join(' ');
   return <RadixDropdownMenu.Separator ref={ref} className={classes} {...rest} />;
 });
+
+export const DropdownMenuSub = RadixDropdownMenu.Sub;
+export type DropdownMenuSubProps = ComponentPropsWithoutRef<typeof RadixDropdownMenu.Sub>;
+
+export type DropdownMenuSubTriggerProps = ComponentPropsWithoutRef<
+  typeof RadixDropdownMenu.SubTrigger
+>;
+
+export const DropdownMenuSubTrigger = forwardRef<
+  ElementRef<typeof RadixDropdownMenu.SubTrigger>,
+  DropdownMenuSubTriggerProps
+>(function DropdownMenuSubTrigger({ className, ...rest }, ref) {
+  const classes = ['ui-menu__item', className ?? ''].filter(Boolean).join(' ');
+  return <RadixDropdownMenu.SubTrigger ref={ref} className={classes} {...rest} />;
+});
+
+export interface DropdownMenuSubContentProps
+  extends ComponentPropsWithoutRef<typeof RadixDropdownMenu.SubContent> {
+  container?: HTMLElement | null;
+}
+
+export const DropdownMenuSubContent = forwardRef<
+  ElementRef<typeof RadixDropdownMenu.SubContent>,
+  DropdownMenuSubContentProps
+>(function DropdownMenuSubContent(
+  { sideOffset = 4, collisionPadding = 8, container, className, ...rest },
+  ref,
+) {
+  const classes = ['ui-menu', className ?? ''].filter(Boolean).join(' ');
+  return (
+    <RadixDropdownMenu.Portal container={container}>
+      <RadixDropdownMenu.SubContent
+        ref={ref}
+        sideOffset={sideOffset}
+        collisionPadding={collisionPadding}
+        className={classes}
+        {...rest}
+      />
+    </RadixDropdownMenu.Portal>
+  );
+});

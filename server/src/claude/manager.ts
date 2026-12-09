@@ -8,15 +8,18 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   AUTO_CONTINUE_TEXT,
+  DEFAULT_DELEGATE_MAX_RUNS,
   DELEGATE_ACCOUNT_GROUPS,
   DELEGATE_BACKEND_IDS,
-  delegateMaxRunsFor,
+  isAccountFamily,
   SUBAGENT_MODES,
+  type AccountFamily,
   type DelegateAccountGroup,
   type DelegateBackendId,
   type DelegateNotification,
   type ModelAlias,
   type SubagentAccountOption,
+  type SubagentAgentPromptResponse,
   type SubagentConfig,
   type SubagentMode,
   type SubagentState,
@@ -156,6 +159,8 @@ export interface ManagerOptions {
   delegateAccounts?: () => SubagentAccountOption[];
   /** 各账号类型的默认委派账号 id（来自 state.json delegateDefaultAccounts） */
   delegateDefaultAccounts?: () => Partial<Record<DelegateAccountGroup, string>>;
+  /** 查询单个账号的委派同时运行上限（来自 state.json accountMaxRuns） */
+  accountMaxRuns?: (family: AccountFamily, id: string) => number;
   /** Cosyee 生成的 Claude 插件目录（内置浏览器的 skill），每次启动时读取；返回 null 不带（旧测试） */
   pluginDir?: () => string | null;
   /** 是否处于源码模式（仅源码模式下启用内置 skill 自我优化） */
@@ -720,6 +725,7 @@ export class Manager {
   private readonly delegateTitleOf?: (sessionId: string) => string;
   private readonly delegateAccounts?: () => SubagentAccountOption[];
   private readonly delegateDefaultAccounts?: () => Partial<Record<DelegateAccountGroup, string>>;
+  private readonly accountMaxRuns?: (family: AccountFamily, id: string) => number;
   private readonly pluginDir: (() => string | null) | undefined;
   private readonly sourceMode: boolean;
   private readonly extraEnv: (() => Record<string, string>) | undefined;
@@ -799,6 +805,7 @@ export class Manager {
     this.delegateTitleOf = opts.delegateTitleOf;
     this.delegateAccounts = opts.delegateAccounts;
     this.delegateDefaultAccounts = opts.delegateDefaultAccounts;
+    this.accountMaxRuns = opts.accountMaxRuns;
     this.pluginDir = opts.pluginDir;
     this.sourceMode = !!opts.sourceMode;
     this.extraEnv = opts.extraEnv;
@@ -2828,7 +2835,12 @@ export class Manager {
           : null;
       },
       chainInfo: (agentName, group) => nextChainGroup(cfg, agentName, group, deps),
-      maxRuns: (agentName) => delegateMaxRunsFor(this.profileOf(sessionId).subagents, agentName),
+      ...(this.accountMaxRuns
+        ? {
+            maxRuns: (family: string, accountId: string) =>
+              isAccountFamily(family) ? this.accountMaxRuns!(family, accountId) : DEFAULT_DELEGATE_MAX_RUNS,
+          }
+        : {}),
       account,
       agents: { configDir, cwd, disabled: this.profileOf(sessionId).disabledAgents.delegate },
       readOnly: (savedCfg?.permissionMode ?? 'auto') === 'plan',
@@ -3004,6 +3016,7 @@ export class Manager {
       ...(this.delegateBackends !== undefined ? { delegateBackends: this.delegateBackends } : {}),
       ...(this.delegateAccounts !== undefined ? { delegateAccounts: this.delegateAccounts } : {}),
       ...(this.delegateDefaultAccounts !== undefined ? { delegateDefaultAccounts: this.delegateDefaultAccounts } : {}),
+      ...(this.accountMaxRuns !== undefined ? { accountMaxRuns: this.accountMaxRuns } : {}),
       disabledAgents: (mode) => this.profileOf(id).disabledAgents[mode],
       subagents: () => this.profileOf(id).subagents,
       ...(this.subagents || this.customProfiles ? { agentDefaults: () => this.agentDefaults(id, account?.dir) } : {}),
@@ -4128,6 +4141,27 @@ export class Manager {
     const configDir = this.accounts?.activeDir?.() ?? baseClaudeHome();
     const agents = (await listAllAgentsAsync({ configDir, cwd: validCwd })).map(toSubagentTypeInfo);
     return this.buildSubagentState(agents, sessionId);
+  }
+
+  /** 读取某个代理类型的定义正文（按与 GET /api/subagents 相同的合并规则：项目 > 用户 > 插件 > 内置） */
+  async subagentAgentPrompt(name: string, cwd?: string | null): Promise<SubagentAgentPromptResponse | null> {
+    let validCwd = '';
+    if (typeof cwd === 'string' && cwd.trim()) {
+      try {
+        const norm = normalizeDir(cwd);
+        if ((await fs.promises.stat(norm)).isDirectory()) validCwd = norm;
+      } catch { /* 非法或不存在的 cwd：退回只列内置与用户级 */ }
+    }
+    const configDir = this.accounts?.activeDir?.() ?? baseClaudeHome();
+    const agents = await listAllAgentsAsync({ configDir, cwd: validCwd });
+    const found = agents.find((a) => a.name === name);
+    if (!found || !found.prompt) return null;
+    return {
+      name: found.name,
+      source: found.source,
+      ...(found.path ? { path: found.path } : {}),
+      prompt: found.prompt,
+    };
   }
 
   /**

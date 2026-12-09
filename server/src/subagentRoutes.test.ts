@@ -867,4 +867,86 @@ describe('POST /api/delegate-default-account 与默认账号删除回落', () =>
       await store.idle();
     }
   });
+
+  it('GET /api/subagents/agent-prompt：返回内置代理与磁盘自定义代理正文，无正文代理返回 404', async () => {
+    const dir = mkTmp('cosyee-agent-prompt-');
+    const projDir = path.join(dir, 'project');
+    const customFile = path.join(projDir, '.claude', 'agents', 'my-reviewer.md');
+    fs.mkdirSync(path.dirname(customFile), { recursive: true });
+    fs.writeFileSync(
+      customFile,
+      '---\nname: my-reviewer\ndescription: Custom code reviewer\n---\n\nAlways check edge cases carefully.\n',
+      'utf8',
+    );
+
+    const store = new StateStore(path.join(dir, 'state.json'));
+    const workspaces = new Workspaces(store);
+    const manager = new Manager({
+      dots: {} as never,
+      sessions: {} as never,
+      subagents: {
+        get: () => store.state.subagents,
+        set: (c) => {
+          store.state.subagents = structuredClone(c);
+          store.save();
+        },
+      },
+      accounts: { activeDir: () => path.join(dir, 'claude-home') } as unknown as ConstructorParameters<typeof Manager>[0]['accounts'],
+    });
+    let port = 0;
+    const handler = createHandler({
+      port: () => port,
+      version: '0.0.0-test',
+      webDist: null,
+      workspaces,
+      sessions: {} as HttpDeps['sessions'],
+      manager,
+      account: { get: async () => null },
+      usage: { get: async () => null },
+      store,
+      previews: {} as HttpDeps['previews'],
+      pins: {} as HttpDeps['pins'],
+      trash: {} as HttpDeps['trash'],
+      pricing: { table: () => ({ source: 'builtin', updatedAt: '', fetchedAt: 0, models: [] }) },
+    });
+
+    const server = http.createServer((req, res) => void handler(req, res));
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    port = (server.address() as AddressInfo).port;
+    const base = `http://127.0.0.1:${port}`;
+
+    try {
+      // 1. 内置代理（Explore）：200，source 为 builtin，无 path，prompt 非空
+      const rBuiltin = await fetch(`${base}/api/subagents/agent-prompt?name=Explore`);
+      expect(rBuiltin.status).toBe(200);
+      const builtinBody = (await rBuiltin.json()) as { name: string; source: string; path?: string; prompt: string };
+      expect(builtinBody.name).toBe('Explore');
+      expect(builtinBody.source).toBe('builtin');
+      expect(builtinBody.path).toBeUndefined();
+      expect(builtinBody.prompt.length).toBeGreaterThan(20);
+
+      // 2. 项目级磁盘自定义代理：200，source 为 projectSettings，path 为定义文件路径，prompt 为正文
+      const rCustom = await fetch(
+        `${base}/api/subagents/agent-prompt?name=my-reviewer&cwd=${encodeURIComponent(projDir)}`,
+      );
+      expect(rCustom.status).toBe(200);
+      const customBody = (await rCustom.json()) as { name: string; source: string; path?: string; prompt: string };
+      expect(customBody.name).toBe('my-reviewer');
+      expect(customBody.source).toBe('projectSettings');
+      expect(path.resolve(customBody.path!)).toBe(path.resolve(customFile));
+      expect(customBody.prompt.trim()).toBe('Always check edge cases carefully.');
+
+      // 3. 原生无正文代理（如 statusline-setup）-> 404
+      const rMissing = await fetch(`${base}/api/subagents/agent-prompt?name=statusline-setup`);
+      expect(rMissing.status).toBe(404);
+      expect(await rMissing.json()).toEqual({ error: '没有可查看的定义正文' });
+
+      // 4. 缺少 name -> 400
+      const rBad = await fetch(`${base}/api/subagents/agent-prompt`);
+      expect(rBad.status).toBe(400);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await store.idle();
+    }
+  });
 });

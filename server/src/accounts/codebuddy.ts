@@ -610,6 +610,10 @@ export class CodeBuddyAccounts {
     }
     for (const e of kept) if (this.deps.store.isAccountDisabled('codebuddy', e.id)) e.disabled = true;
     for (const e of kept) e.showInQuota = this.deps.store.isShownInQuota('codebuddy', e.id);
+    for (const e of kept) {
+      const mr = this.deps.store.getAccountMaxRunsOverride('codebuddy', e.id);
+      if (mr !== undefined) e.maxRuns = mr;
+    }
     const defId = effectiveDefaultAccount(this.deps.store.state.delegateDefaultAccounts.codebuddy, kept);
     for (const e of kept) {
       if (e.id === defId) e.delegateDefault = true;
@@ -764,6 +768,7 @@ export class CodeBuddyAccounts {
     this.s.list = this.s.list.filter((x) => x.id !== id);
     this.deps.store.clearDelegateDefaultAccount('codebuddy', id);
     this.deps.store.clearAccountDisabled('codebuddy', id);
+    this.deps.store.clearAccountMaxRuns('codebuddy', id);
     this.bumpGen(id);
     this.cache.delete(id);
     this.quota.delete(id);

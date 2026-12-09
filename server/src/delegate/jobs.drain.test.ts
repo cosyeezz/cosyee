@@ -12,7 +12,7 @@ import { ClaudeBackend } from './claudeBackend.js';
 import { CodexBackend, CodexPool } from './codexAppServer.js';
 import type { GitRunner } from './context.js';
 import { type DelegateCtx, DelegateJobs, type DelegateJobsOptions } from './jobs.js';
-import { localLimiterKey, WorkspaceLimiter } from './limiter.js';
+import { accountLimiterKey, WorkspaceLimiter } from './limiter.js';
 import { PiBackend } from './piBackend.js';
 import { DelegateRecorder, type DelegateIdRecord, type PersistedJobs } from './record.js';
 
@@ -873,7 +873,7 @@ describe('DelegateJobs.drain / cancelDrain', () => {
 
     // 先占满唯一的工作区名额
     const limiter = new WorkspaceLimiter(1);
-    const holder = limiter.tryAcquire(localLimiterKey(pathKey('/work'), 'general-purpose'));
+    const holder = limiter.tryAcquire(accountLimiterKey('agy', 'default'));
     expect(holder).not.toBeNull();
 
     let runOpts: BackendRunOptions | null = null;
@@ -939,7 +939,7 @@ describe('DelegateJobs.drain / cancelDrain', () => {
 
     // 第一次恢复时服务又关闭（abortAll 保留磁盘上的 resuming 状态）
     const limiter1 = new WorkspaceLimiter(1);
-    const holder = limiter1.tryAcquire(localLimiterKey(pathKey('/work'), 'general-purpose'));
+    const holder = limiter1.tryAcquire(accountLimiterKey('agy', 'default'));
     const jobs1 = new DelegateJobs({
       git: noGit,
       limiter: limiter1,

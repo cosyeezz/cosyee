@@ -5,7 +5,7 @@
 import './AccountManager.css';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import { KIROCLI_NOT_INSTALLED } from '@cosyee/shared';
+import { DEFAULT_DELEGATE_MAX_RUNS, KIROCLI_NOT_INSTALLED } from '@cosyee/shared';
 import type { AccountDedupeResult, AccountEntry, AccountLastTest, AccountTestResult, AccountUsage, ApiModelMap, AccountFamily, AccountList, AgyAccountEntry, AgyAccountList, AgyTestResult, CodeBuddyAccountEntry, CodeBuddyAccountList, CodexAccountEntry, CodexAccountList, ComponentStatus, DelegateAccountGroup, DshAccountEntry, DshAccountList, PiAccountEntry, PiAccountList, ResetProbeStatus } from '@cosyee/shared';
 import { api } from '../../core/api';
 import { BrandIcon } from '../icons/BrandIcon';
@@ -138,6 +138,10 @@ export interface AccountManagerProps {
   onSetDisabled?: (family: AccountFamily, id: string, disabled: boolean) => void;
   /** 正在停用 / 启用的账号 key（`${family}:${id}`） */
   disabledBusy?: string | null;
+  /** 设置账号的委派同时运行上限（null 或默认 12 = 恢复默认） */
+  onSetMaxRuns?: (family: AccountFamily, id: string, maxRuns: number | null) => void;
+  /** 正在设置并发上限的账号 key（`${family}:${id}`） */
+  maxRunsBusy?: string | null;
   onSetDelegateDefault?: (group: DelegateAccountGroup, accountId: string | null) => void;
 }
 
@@ -467,6 +471,30 @@ export function AccountManager(p: AccountManagerProps) {
     };
   };
 
+  const MAX_RUNS_OPTIONS = [1, 2, 3, 4, 6, 8, 12, 16, 24] as const;
+
+  const maxRunsAct = (family: AccountFamily, a: { id: string; maxRuns?: number }): RowAct | null => {
+    if (!p.onSetMaxRuns) return null;
+    const cur = a.maxRuns ?? DEFAULT_DELEGATE_MAX_RUNS;
+    const busy = p.maxRunsBusy === `${family}:${a.id}`;
+    return {
+      key: 'max-runs',
+      icon: 'workflow',
+      label: busy ? '设置中…' : '同时运行上限',
+      hint: a.maxRuns !== undefined ? `${a.maxRuns}` : undefined,
+      disabled: p.maxRunsBusy != null,
+      title: '设置该账号同时运行委派任务的最大数量',
+      sub: MAX_RUNS_OPTIONS.map((n) => ({
+        key: `max-runs:${n}`,
+        label: n === DEFAULT_DELEGATE_MAX_RUNS ? `${n}（默认）` : `${n}`,
+        checked: cur === n,
+        onSelect: () => {
+          if (cur !== n) p.onSetMaxRuns?.(family, a.id, n === DEFAULT_DELEGATE_MAX_RUNS ? null : n);
+        },
+      })),
+    };
+  };
+
   const disableAct = (family: AccountFamily, a: { id: string; active: boolean; disabled?: boolean }): RowAct | null => {
     if (!p.onSetDisabled) return null;
     const busy = p.disabledBusy === `${family}:${a.id}`;
@@ -620,6 +648,7 @@ export function AccountManager(p: AccountManagerProps) {
       a.codebuddy ? '经本机 CodeBuddy 网关' : null,
       a.codebuddy && !a.codebuddy.loggedIn ? 'CodeBuddy 账号未登录' : null,
       a.kiro?.email && a.kiro.email !== title ? a.kiro.email : null,
+      a.maxRuns !== undefined ? `并发 ${a.maxRuns}` : null,
     ].filter(Boolean).join(' · ');
     const subEst = kind === 'claude' && a.loggedIn && a.plan ? subscriptionEstimate(a.subscribedAt, now) : null;
     const exp = kind === 'claude' && a.loggedIn ? loginExpiry(a.loginExpiresAt, now) : null;
@@ -700,6 +729,7 @@ export function AccountManager(p: AccountManagerProps) {
       !a.isDefault && (!a.api || a.codebuddy) ? { key: 'rename', label: '改名', icon: 'pencil', onSelect: () => setEditing(key) } : null,
       managed && p.onSetApiTag ? { key: 'tag', label: '类型', icon: 'tag', onSelect: () => setEditing(tagKey) } : null,
       'sep',
+      maxRunsAct('claude', a),
       usageAct({ backend: 'claude', account: a.id, accountName: title, brand: kind, plan }, title),
       disableAct('claude', a),
       'sep',
@@ -756,6 +786,7 @@ export function AccountManager(p: AccountManagerProps) {
     const sub = [
       a.running > 0 ? `${a.running} 个委派执行中` : null,
       a.email && a.email !== title ? a.email : null,
+      a.maxRuns !== undefined ? `并发 ${a.maxRuns}` : null,
     ].filter(Boolean).join(' · ');
     const key = `g:${a.id}`;
     const hasQ = !off && a.quota && (a.quota.groups ?? []).length > 0;
@@ -802,6 +833,7 @@ export function AccountManager(p: AccountManagerProps) {
       } : null,
       { key: 'rename', label: '改名', icon: 'pencil', onSelect: () => setEditing(key) },
       'sep',
+      maxRunsAct('agy', a),
       usageAct({ backend: 'agy', account: a.id, accountName: title, brand: 'agy', plan: a.plan }, title),
       disableAct('agy', a),
       'sep',
@@ -833,6 +865,7 @@ export function AccountManager(p: AccountManagerProps) {
       a.running > 0 ? `${a.running} 个委派执行中` : null,
       a.email && a.email !== title ? a.email : null,
       a.loggedIn === null ? '正在检测…' : null,
+      a.maxRuns !== undefined ? `并发 ${a.maxRuns}` : null,
     ].filter(Boolean).join(' · ');
     const apiKeyMode = !off && a.authMode === 'apiKey';
     const usable = !off && a.loggedIn === true;
@@ -879,6 +912,7 @@ export function AccountManager(p: AccountManagerProps) {
       } : null,
       !a.isDefault ? { key: 'rename', label: '改名', icon: 'pencil', onSelect: () => setEditing(key) } : null,
       'sep',
+      maxRunsAct('codex', a),
       usageAct({ backend: 'codex', account: a.id, accountName: title, brand: 'codex', plan }, title),
       disableAct('codex', a),
       'sep',
@@ -914,6 +948,7 @@ export function AccountManager(p: AccountManagerProps) {
       a.nickname && a.nickname !== title ? a.nickname : null,
       a.source === 'importLocal' ? '复制本机登录' : null,
       a.loggedIn === null ? '正在检测…' : null,
+      a.maxRuns !== undefined ? `并发 ${a.maxRuns}` : null,
     ].filter(Boolean).join(' · ');
     const key = `b:${a.id}`;
     const asMain = !!p.data?.list.some((c) => c.codebuddy?.accountId === a.id);
@@ -953,6 +988,7 @@ export function AccountManager(p: AccountManagerProps) {
       } : null,
       { key: 'rename', label: '改名', icon: 'pencil', onSelect: () => setEditing(key) },
       'sep',
+      maxRunsAct('codebuddy', a),
       usageAct({ backend: 'codebuddy', account: a.id, accountName: title, brand: 'codebuddy', plan: a.plan }, title),
       disableAct('codebuddy', a),
       'sep',
@@ -988,6 +1024,7 @@ export function AccountManager(p: AccountManagerProps) {
       a.authMode === 'apiKey' ? 'API Key' : a.authMode === 'account' ? 'DeepSeek 账号' : null,
       a.baseUrl ? a.baseUrl.replace(/^https?:\/\//, '') : null,
       a.loggedIn === null ? '正在检测…' : null,
+      a.maxRuns !== undefined ? `并发 ${a.maxRuns}` : null,
     ].filter(Boolean).join(' · ');
     const key = `d:${a.id}`;
     const wallet = a.quota?.wallets[0];
@@ -1015,6 +1052,7 @@ export function AccountManager(p: AccountManagerProps) {
       } : null,
       { key: 'rename', label: '改名', icon: 'pencil', onSelect: () => setEditing(key) },
       'sep',
+      maxRunsAct('dsh', a),
       usageAct({ backend: 'dsh', account: a.id, accountName: title, brand: 'dsh', plan: a.plan }, title),
       disableAct('dsh', a),
       'sep',
@@ -1053,6 +1091,7 @@ export function AccountManager(p: AccountManagerProps) {
       a.providerName && a.providerName !== title ? a.providerName : null,
       a.email && a.email !== title ? a.email : null,
       off && a.authError ? a.authError : null,
+      a.maxRuns !== undefined ? `并发 ${a.maxRuns}` : null,
     ].filter(Boolean).join(' · ');
     const key = `p:${a.id}`;
     const note = a.authType === 'oauth' ? '无额度接口' : '按量计费（无额度接口）';
@@ -1078,6 +1117,7 @@ export function AccountManager(p: AccountManagerProps) {
       !off ? { key: 'relogin', label: a.authType === 'oauth' ? '重新登录' : '更换 Key', icon: a.authType === 'oauth' ? 'refresh' : 'key', onSelect: () => p.onReloginPi?.(a) } : null,
       { key: 'rename', label: '改名', icon: 'pencil', onSelect: () => setEditing(key) },
       'sep',
+      maxRunsAct('pi', a),
       usageAct({ backend: 'pi', account: a.id, accountName: title, brand: 'pi', plan }, title),
       disableAct('pi', a),
       'sep',

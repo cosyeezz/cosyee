@@ -4,62 +4,267 @@
 .cz-ctx__agents { --sub-on: var(--text-2); }
 
 /* 标题行：展开后摘要淡出（内容就在下面），不再和标题挤在一行被截断 */
-.cz-ctx__agents > .cz-ctx__fold .cz-ctx__fold-extra {
+.cz-ctx__agents .cz-ctx__fold-extra {
   transition: opacity var(--dur) var(--ease);
 }
-.cz-ctx__agents.is-open > .cz-ctx__fold .cz-ctx__fold-extra { opacity: 0; }
+.cz-ctx__agents.is-open .cz-ctx__fold-extra { opacity: 0; }
 
-/* CLI 更新提示卡：主按钮与次要「忽略本次」按钮并排对齐 */
-.cz-sub__banner-actions {
+
+/* ───── 模式主题：原生 = 暖橙，委派 = 冷蓝；标题上的切换、状态点、详情浮窗共用 --sub-accent ───── */
+.cz-ctx__agents.is-mode-native,
+.cz-subd.is-mode-native { --sub-accent: var(--new-chat); }
+.cz-ctx__agents.is-mode-delegate,
+.cz-subd.is-mode-delegate { --sub-accent: var(--ctx-1); }
+.cz-ctx__agents .cz-ctx__fold-ico { color: var(--sub-accent); transition: color var(--dur) var(--ease); }
+
+/* 标题上的模式切换：收起时也常显（它就是当前模式的标识） */
+.cz-ctx__section.cz-ctx__agents:not(.is-open) .cz-ctx__foldbar-act { opacity: 1; }
+/* :root 提一级优先级，盖过 kit 浅色主题的白底选中态 */
+:root .ui-seg.cz-sub__mode .ui-seg__item[data-state="on"] {
+  background: color-mix(in srgb, var(--sub-accent) 26%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--sub-accent) 42%, transparent);
+  color: var(--text);
+}
+.cz-sub__mode[data-mode="native"] { --sub-accent: var(--new-chat); }
+.cz-sub__mode[data-mode="delegate"] { --sub-accent: var(--ctx-1); }
+:root .ui-seg.cz-sub__mode.is-fallback .ui-seg__item[data-state="on"] {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--warn) 45%, transparent);
+}
+/* 面板窄时标题摘要放不下（只剩几个字），交给标题上的模式切换表达 */
+@container cz-ctx (max-width: 299.9px) {
+  .cz-ctx__agents .cz-ctx__fold-extra { display: none; }
+}
+.cz-sub__mode-opt { display: inline-flex; align-items: center; gap: 4px; }
+.cz-sub__mode .cz-sub__opt-eff { width: 5px; height: 5px; }
+/* 工具状态里「开」的圆点跟模式主题色 */
+.cz-ctx__agents .cz-sub__pill.is-on .cz-sub__dot {
+  background: var(--sub-accent);
+  box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--sub-accent) 20%, transparent);
+}
+
+/* ───── CLI 已更新：一行紧凑提示（说明在悬浮提示里） ───── */
+.cz-sub__notice {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
-  gap: 4px;
-  margin-top: var(--sp-2);
-}
-.cz-sub__banner-actions .cz-sub__banner-btn {
-  margin-top: 0;
-}
-.cz-sub__banner-dismiss {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  height: 24px;
-  padding: 0 8px;
-  border: 0;
-  border-radius: var(--r-sm);
-  background: transparent;
+  gap: 6px;
+  min-width: 0;
+  min-height: 28px;
+  padding: 2px 2px 2px 8px;
+  border-radius: var(--r-md);
+  background: color-mix(in srgb, var(--text) 3%, transparent);
+  box-shadow: inset 0 0 0 1px var(--border);
   color: var(--text-3);
-  font: inherit;
-  font-weight: 500;
+  font-size: 11px;
+  line-height: 16px;
+}
+.cz-sub__notice > svg { flex: none; color: var(--sub-accent); }
+.cz-sub__notice-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
-  cursor: pointer;
-  transition:
-    background-color var(--dur-fast) var(--ease),
-    color var(--dur-fast) var(--ease),
-    opacity var(--dur-fast) var(--ease),
-    transform var(--dur-fast) var(--ease);
 }
-.cz-sub__banner-dismiss:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--text) 6%, transparent);
-  color: var(--text-2);
-}
-.cz-sub__banner-dismiss:active:not(:disabled) {
-  background: color-mix(in srgb, var(--text) 9%, transparent);
-  transform: scale(.96);
-}
-.cz-sub__banner-dismiss:focus-visible {
-  outline: 2px solid var(--focus-ring);
-  outline-offset: 2px;
-}
-.cz-sub__banner-dismiss:disabled {
-  opacity: .55;
-  cursor: wait;
-}
-.cz-sub__banner-err {
+.cz-sub__notice-k { color: var(--text-2); font-weight: 600; }
+.cz-sub__notice-act { flex: none; }
+.cz-sub__notice-act.is-dismiss { color: var(--text-3); }
+.cz-sub__notice-err {
   display: block;
   margin-top: 4px;
   color: var(--danger);
   font-size: 11px;
   line-height: 1.4;
 }
+
+/* ───── 代理类型：紧凑 chip 流，悬停看描述、点击原位展开详情 ───── */
+.cz-sub__chips {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.cz-sub__chip-item { display: flex; min-width: 0; max-width: 100%; }
+.cz-sub__chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  min-height: 28px;
+  padding: 4px 10px 4px 9px;
+  border: 0;
+  border-radius: var(--r-pill);
+  background: color-mix(in srgb, var(--text) 4%, transparent);
+  box-shadow: inset 0 0 0 1px var(--border);
+  color: var(--text);
+  font: inherit;
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  line-height: 16px;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background-color var(--dur-fast) var(--ease),
+    box-shadow var(--dur-fast) var(--ease),
+    color var(--dur-fast) var(--ease),
+    transform var(--dur-fast) var(--ease);
+}
+@media (hover: hover) {
+  .cz-sub__chip:hover {
+    background: color-mix(in srgb, var(--text) 7.5%, transparent);
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--sub-accent) 34%, var(--border));
+  }
+}
+.cz-sub__chip:active { transform: scale(.97); }
+.cz-sub__chip:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+.cz-sub__chip > svg { flex: none; }
+.cz-sub__chip-name { min-width: 0; overflow-wrap: anywhere; }
+.cz-sub__chip-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--sub-accent);
+}
+/* 已关闭：空心点 + 次要文字，不整体蒙灰 */
+.cz-sub__chip.is-off { background: transparent; color: var(--text-3); }
+.cz-sub__chip.is-off .cz-sub__chip-dot {
+  background: transparent;
+  box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--text-3) 80%, transparent);
+}
+.cz-sub__chip.is-off > svg { filter: grayscale(1); opacity: .7; }
+.cz-sub__chip.is-down .cz-sub__chip-dot { background: var(--warn); box-shadow: none; }
+.cz-sub__chip.is-custom > svg:last-child { color: var(--text-2); }
+
+/* 「其他」：隐藏的代理类型收在最下方，默认折起 */
+.cz-sub__other {
+  display: flex;
+  flex-direction: column;
+  margin-top: var(--sp-1);
+  padding-top: var(--sp-2);
+  border-top: 1px solid var(--border);
+}
+.cz-sub__other-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 24px;
+  padding: 0 2px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: none;
+  color: var(--text-2);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.cz-sub__other-head .cz-sub__types-title { color: var(--text-2); }
+.cz-sub__other-head .cz-sub__types-meta { margin-left: auto; }
+.cz-sub__other-head:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
+.cz-sub__other .cz-ctx__reveal-in > .cz-sub__chips { padding-top: var(--sp-2); }
+
+/* ───── 详情浮窗：从 chip 原位展开，复用文件预览的浮窗外壳 ───── */
+.cz-fp.cz-subd {
+  /* 浮窗在 portal 里，补上面板作用域的控件尺寸与辅助色 */
+  --cz-ctx-ctl: 26px;
+  --cz-ctx-row: 30px;
+  --cz-ctx-neutral: color-mix(in srgb, var(--text) 62%, transparent);
+  --cz-ctx-tag-bg: color-mix(in srgb, var(--text) 7%, transparent);
+  --cz-ctx-knob-on: var(--bg);
+  /* 顶边固定、向下长：提示词加载完高度变化时不会上下跳（垂直居中会跳） */
+  inset: max(16px, 10vh) 0 auto 0;
+  margin: 0 auto;
+  width: min(560px, calc(100vw - 16px));
+  height: fit-content;
+  max-height: min(80vh, calc(100vh - 32px), 760px);
+  letter-spacing: .06em;
+}
+.cz-subd__head {
+  flex-wrap: nowrap;
+  gap: var(--sp-1);
+  padding: var(--sp-3) var(--sp-3) var(--sp-3) var(--sp-4);
+  box-shadow: inset 0 -2px 0 -1px color-mix(in srgb, var(--sub-accent) 30%, transparent);
+}
+.cz-subd__head .cz-fp__title { flex-wrap: wrap; row-gap: 2px; }
+.cz-subd__dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--sub-accent);
+}
+.cz-subd__dot.is-off {
+  background: transparent;
+  box-shadow: inset 0 0 0 1.5px var(--text-3);
+}
+.cz-subd__sw { display: inline-flex; align-items: center; padding: 0 var(--sp-2); }
+.cz-subd__body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-4);
+  padding: var(--sp-4);
+}
+.cz-subd__desc {
+  margin: 0;
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  line-height: 1.55;
+}
+.cz-subd__warn {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 0;
+  color: var(--text-2);
+  font-size: 11px;
+  line-height: 16px;
+}
+.cz-subd__warn > svg { flex: none; margin-top: 2px; color: var(--warn); }
+.cz-subd__sec { display: flex; flex-direction: column; gap: var(--sp-2); min-width: 0; }
+.cz-subd__h {
+  display: flex;
+  align-items: baseline;
+  gap: var(--sp-2);
+  min-width: 0;
+  margin: 0;
+  color: var(--text);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+}
+.cz-subd__path {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  direction: rtl;
+  text-align: left;
+  color: var(--text-3);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 400;
+}
+.cz-subd__config { display: flex; flex-direction: column; gap: 10px; transition: opacity var(--dur-fast) var(--ease); }
+.cz-subd__config.is-off { opacity: .62; }
+.cz-subd__prompt {
+  padding: var(--sp-3) var(--sp-4);
+  border-radius: var(--r-md);
+  background: color-mix(in srgb, var(--text) 2.5%, transparent);
+  box-shadow: inset 0 0 0 1px var(--border);
+  font-size: var(--fs-sm);
+  letter-spacing: normal;
+  overflow-wrap: anywhere;
+}
+.cz-subd__state { margin: 0; color: var(--text-3); font-size: var(--fs-xs); }
+
+/* ───── 触屏：chip 与浮窗控件按手指尺寸放大 ───── */
+@media (hover: none), (pointer: coarse) {
+  .cz-sub__chip { min-height: 36px; padding-inline: 12px 14px; }
+  .cz-sub__chips { gap: 8px; }
+  .cz-sub__other-head { min-height: 44px; }
+  .cz-sub__notice { min-height: 36px; }
+  .cz-fp.cz-subd { --cz-ctx-ctl: 36px; --cz-ctx-row: 44px; }
+  .cz-subd__head .ui-icon-btn { width: 44px; height: 44px; }
+}
+:root[data-motion="reduce"] :is(.cz-sub__chip, .cz-subd__config) { transition: none; }

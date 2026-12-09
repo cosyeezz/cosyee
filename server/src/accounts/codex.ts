@@ -694,6 +694,10 @@ export class CodexAccounts implements CodexAccountSource {
     const { kept, hiddenIds } = this.partition();
     for (const e of kept) if (this.deps.store.isAccountDisabled('codex', e.id)) e.disabled = true;
     for (const e of kept) e.showInQuota = this.deps.store.isShownInQuota('codex', e.id);
+    for (const e of kept) {
+      const mr = this.deps.store.getAccountMaxRunsOverride('codex', e.id);
+      if (mr !== undefined) e.maxRuns = mr;
+    }
     const defId = effectiveDefaultAccount(this.deps.store.state.delegateDefaultAccounts.codex, kept);
     for (const e of kept) {
       if (e.id === defId) e.delegateDefault = true;
@@ -762,6 +766,7 @@ export class CodexAccounts implements CodexAccountSource {
       this.lastTests.delete(DEFAULT_ID);
       this.deps.store.clearDelegateDefaultAccount('codex', DEFAULT_ID);
       this.deps.store.clearAccountDisabled('codex', DEFAULT_ID);
+      this.deps.store.clearAccountMaxRuns('codex', DEFAULT_ID);
       if (this.s.active === null) {
         const next = this.firstUsableAccount(DEFAULT_ID);
         this.s.active = next && next !== DEFAULT_ID ? next : null;
@@ -783,6 +788,7 @@ export class CodexAccounts implements CodexAccountSource {
     this.s.list = this.s.list.filter((x) => x.id !== id);
     this.deps.store.clearDelegateDefaultAccount('codex', id);
     this.deps.store.clearAccountDisabled('codex', id);
+    this.deps.store.clearAccountMaxRuns('codex', id);
     if (this.s.active === id) {
       const next = this.firstUsableAccount(id);
       this.s.active = next && next !== DEFAULT_ID ? next : null;

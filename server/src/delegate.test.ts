@@ -807,45 +807,133 @@ describe('DelegateJobs', () => {
     expect(s.jobs.list().find((j) => j.conversationId === j3!.conversationId)!.state).toBe('stopped');
   });
 
-  it('同一工作区内不同代理类型互不占名额，同类型超上限排队且类型单独上限生效', async () => {
-    const limits: Record<string, number> = { Explore: 2, Plan: 1 };
-    const s = setup({ limiter: new WorkspaceLimiter(12) });
-    const ctx = makeCtx({ maxRuns: (name) => limits[name] ?? 12 });
+  it('同 group 两个账号每账号上限 1：连续发起 3 个新委派前两个落两账号，第三个排队，任一结束后启动', async () => {
+    const f = fakeRun();
+    const events: Json[] = [];
+    const codexBackend = {
+      id: 'codex' as const,
+      label: 'Codex',
+      models: async () => ({ models: [], fetchedAt: 0 }),
+      available: () => true,
+      accountAvailability: () => ({ ok: true }),
+      run: (o: BackendRunOptions) => f.run(o),
+    } as unknown as DelegateBackend;
+    const routeDeps = {
+      backendFor: (id: string) => (id === 'codex' ? codexBackend : null),
+      accountsForGroup: (group: string) => (group === 'codex' ? ['acc1', 'acc2'] : []),
+      defaultAccountForGroup: () => 'acc1',
+    };
+    const jobs = new DelegateJobs({
+      git: noGit,
+      limiter: new WorkspaceLimiter(12),
+      routeDeps,
+      onEvents: (evs) => events.push(...evs),
+      tailThrottleMs: 0,
+    });
+    const ctx = makeCtx({
+      backend: codexBackend,
+      routeDeps,
+      maxRuns: () => 1,
+      route: () => ({
+        backend: codexBackend,
+        accountId: 'acc1',
+        group: 'codex',
+        route: { backend: 'codex', group: 'codex', model: null, effort: null },
+        defaults: { model: null, effort: null },
+      }),
+    });
 
-    // Explore 上限 2：同时跑 2 个不排队，第 3 个排队
-    await s.tool('delegate', { agent: 'Explore', description: 'e1', prompt: 'p1' }, 'tu_e1', sig(), ctx);
-    await s.tool('delegate', { agent: 'Explore', description: 'e2', prompt: 'p2' }, 'tu_e2', sig(), ctx);
-    await until(() => s.calls.length === 2);
+    // 第 1 个落到 acc1
+    await jobs.callTool('delegate', { agent: 'general-purpose', description: 't1', prompt: 'p1', run_in_background: true }, ctx, 'tu_m1', sig());
+    await until(() => f.calls.length === 1);
+    expect(f.calls[0]!.o.routeAccountId).toBe('acc1');
 
-    await s.tool('delegate', { agent: 'Explore', description: 'e3', prompt: 'p3' }, 'tu_e3', sig(), ctx);
+    // 第 2 个看到 acc1 满额，自动换到 acc2，并重新发出路线事件更新 accountId
+    await jobs.callTool('delegate', { agent: 'general-purpose', description: 't2', prompt: 'p2', run_in_background: true }, ctx, 'tu_m2', sig());
+    await until(() => f.calls.length === 2);
+    expect(f.calls[1]!.o.routeAccountId).toBe('acc2');
+    const routeEvs2 = events.filter((e) => e.subtype === 'cosyee_delegate_route' && e.tool_use_id === 'tu_m2');
+    expect(routeEvs2[routeEvs2.length - 1]?.account_id).toBe('acc2');
+
+    // 第 3 个两账号都满额 -> 排队，文案按账号类型提示
+    await jobs.callTool('delegate', { agent: 'general-purpose', description: 't3', prompt: 'p3', run_in_background: true }, ctx, 'tu_m3', sig());
     await tick();
-    expect(s.calls.length).toBe(2);
-    const e3 = s.jobs.list().find((j) => j.toolUseId === 'tu_e3')!;
-    expect(e3.tail).toBe('排队中：本工作区 Explore 已有 2 个在运行，空出名额后自动开始');
+    expect(f.calls.length).toBe(2);
+    const j3 = jobs.list().find((j) => j.toolUseId === 'tu_m3')!;
+    expect(j3.tail).toBe('排队中：Codex 账号都已达同时运行上限（2 个在运行）');
 
-    // 不同代理类型 Plan 互不占名额：可以立即启动 1 个，第 2 个按 Plan 上限 1 排队
-    await s.tool('delegate', { agent: 'Plan', description: 'p1', prompt: 'pp1' }, 'tu_p1', sig(), ctx);
-    await until(() => s.calls.length === 3);
-    await s.tool('delegate', { agent: 'Plan', description: 'p2', prompt: 'pp2' }, 'tu_p2', sig(), ctx);
+    // acc2 的任务结束 -> 第 3 个立刻在 acc2 启动且排队提示清除
+    f.calls[1]!.finish('t2 done');
+    await until(() => f.calls.length === 3);
+    expect(f.calls[2]!.o.routeAccountId).toBe('acc2');
+    expect(jobs.list().find((j) => j.toolUseId === 'tu_m3')!.tail).toBe('');
+    const routeEvs3 = events.filter((e) => e.subtype === 'cosyee_delegate_route' && e.tool_use_id === 'tu_m3');
+    expect(routeEvs3[routeEvs3.length - 1]?.account_id).toBe('acc2');
+
+    f.calls[0]!.finish('t1 done');
+    f.calls[2]!.finish('t3 done');
+    await until(() => jobs.list().every((j) => j.state === 'done'));
+  });
+
+  it('续接已有会话只等原账号名额，即使同 group 另一账号有空位也不换号', async () => {
+    const f = fakeRun();
+    const codexBackend = {
+      id: 'codex' as const,
+      label: 'Codex',
+      models: async () => ({ models: [], fetchedAt: 0 }),
+      available: () => true,
+      accountAvailability: () => ({ ok: true }),
+      run: (o: BackendRunOptions) => f.run(o),
+    } as unknown as DelegateBackend;
+    const routeDeps = {
+      backendFor: (id: string) => (id === 'codex' ? codexBackend : null),
+      accountsForGroup: (group: string) => (group === 'codex' ? ['acc1', 'acc2'] : []),
+      defaultAccountForGroup: () => 'acc1',
+    };
+    const jobs = new DelegateJobs({
+      git: noGit,
+      limiter: new WorkspaceLimiter(12),
+      routeDeps,
+      tailThrottleMs: 0,
+    });
+    const ctx = makeCtx({
+      backend: codexBackend,
+      routeDeps,
+      maxRuns: () => 1,
+      route: () => ({
+        backend: codexBackend,
+        accountId: 'acc1',
+        group: 'codex',
+        route: { backend: 'codex', group: 'codex', model: null, effort: null },
+        defaults: { model: null, effort: null },
+      }),
+    });
+
+    // 先在 acc1 跑完一个会话拿到 conversationId
+    const res1 = await jobs.callTool('delegate', { agent: 'general-purpose', description: 'orig', prompt: 'p0', run_in_background: true }, ctx, 'tu_r0', sig());
+    await until(() => f.calls.length === 1);
+    f.calls[0]!.finish('done 0');
+    await until(() => jobs.list().every((j) => j.state === 'done'));
+    const convId = jobs.list()[0]!.conversationId;
+    expect(res1.isError).toBeFalsy();
+
+    // 占满 acc1（acc2 仍有空位）
+    await jobs.callTool('delegate', { agent: 'general-purpose', description: 'busy1', prompt: 'busy', run_in_background: true }, ctx, 'tu_rbusy', sig());
+    await until(() => f.calls.length === 2);
+    expect(f.calls[1]!.o.routeAccountId).toBe('acc1');
+
+    // 续接原会话 -> 必须排队等 acc1，不切到空闲的 acc2
+    await jobs.callTool('delegate_send', { conversation_id: convId, message: 'follow up' }, ctx, 'tu_rfollow', sig());
     await tick();
-    expect(s.calls.length).toBe(3);
-    const p2 = s.jobs.list().find((j) => j.toolUseId === 'tu_p2')!;
-    expect(p2.tail).toBe('排队中：本工作区 Plan 已有 1 个在运行，空出名额后自动开始');
+    expect(f.calls.length).toBe(2);
+    expect(jobs.list().find((j) => j.conversationId === convId)!.tail).toContain('排队中');
 
-    // 完成 1 个 Explore -> 排队的 e3 自动开始且排队提示清除
-    s.calls[0]!.finish('e1 done');
-    await until(() => s.calls.length === 4);
-    expect(s.jobs.list().find((j) => j.toolUseId === 'tu_e3')!.tail).toBe('');
-
-    // 完成 Plan 1 -> 排队的 p2 自动开始
-    s.calls[2]!.finish('p1 done');
-    await until(() => s.calls.length === 5);
-    expect(s.jobs.list().find((j) => j.toolUseId === 'tu_p2')!.tail).toBe('');
-
-    s.calls[1]!.finish('e2 done');
-    s.calls[3]!.finish('e3 done');
-    s.calls[4]!.finish('p2 done');
-    await until(() => s.finished.filter((n) => n.status === 'done').length === 5);
+    // acc1 释放后原会话在 acc1 续接启动
+    f.calls[1]!.finish('busy done');
+    await until(() => f.calls.length === 3);
+    expect(f.calls[2]!.o.accountId).toBe('acc1');
+    f.calls[2]!.finish('follow done');
+    await until(() => jobs.list().every((j) => j.state === 'done'));
   });
 
   it('排队期间改配置，已派出的委派仍用接到时的路线，且路线事件在拿到名额前就发出', async () => {

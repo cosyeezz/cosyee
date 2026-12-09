@@ -56,6 +56,7 @@ import { VideoFailure, type FrameMode, type InspectOptions, type VideoApi, type 
 import type { PlatformGate } from './video/gate.js';
 import { ACCOUNT_ID_RE, ROUTE_ACCOUNT_RE, type StateStore, type Workspaces } from './workspaces.js';
 import { type ComponentUpdater, componentRoutes } from './components/updater.js';
+import { setAccountMaxRuns } from './accountMaxRunsRoute.js';
 import { setQuotaPanelAccount } from './quotaPanelRoute.js';
 import { packAgentRoutes } from './pack/api.js';
 import type { PackManager } from './pack/manager.js';
@@ -3147,6 +3148,11 @@ ${body.note.trim()}`;
       return sendJson(res, 200, { ok: true });
     }
 
+    if (method === 'POST' && p === '/api/account-max-runs') {
+      setAccountMaxRuns(deps, await readJson(req));
+      return sendJson(res, 200, { ok: true });
+    }
+
     // 设置某账号类型的默认委派账号（落盘并广播 subagents.changed 与对应账号列表变化事件）
     if (method === 'POST' && p === '/api/delegate-default-account') {
       const body = await readJson(req);
@@ -3199,6 +3205,16 @@ ${body.note.trim()}`;
       if (deps.onDelegateDefaultChanged) deps.onDelegateDefaultChanged(group);
       else deps.manager.notifySubagents();
       return sendJson(res, 200, { ok: true, group, accountId, defaultAccounts });
+    }
+
+    // 读取代理定义正文（内置与项目/用户/插件自定义代理；原生无正文的代理返回 404）
+    if (method === 'GET' && p === '/api/subagents/agent-prompt') {
+      const name = (q.get('name') ?? '').trim();
+      if (!name) throw new HttpError(400, '缺少代理名');
+      const cwd = q.get('cwd');
+      const info = await deps.manager.subagentAgentPrompt?.(name, cwd);
+      if (!info) throw new HttpError(404, '没有可查看的定义正文');
+      return sendJson(res, 200, info);
     }
 
     // 子代理配置与状态（全局：native / delegate 及各路线配置）；提交后对运行中的会话立即推送 deny

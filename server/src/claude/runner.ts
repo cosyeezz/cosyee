@@ -6,9 +6,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   classifyBackgroundTask,
+  DEFAULT_DELEGATE_MAX_RUNS,
   DEFAULT_SUBAGENTS,
   DELEGATE_BACKEND_IDS,
-  delegateMaxRunsFor,
+  isAccountFamily,
+  type AccountFamily,
   type AppliedSettings,
   type BackgroundTaskKind,
   type CosyeeUserEvent,
@@ -178,6 +180,8 @@ export interface RunnerInit {
   delegateAccounts?: () => SubagentAccountOption[];
   /** 各账号类型的默认委派账号 id */
   delegateDefaultAccounts?: () => Partial<Record<DelegateAccountGroup, string>>;
+  /** 查询单个账号的委派同时运行上限 */
+  accountMaxRuns?: (family: AccountFamily, id: string) => number;
   /** 已关闭的智能体名（按模式分开），每次调用时读取 */
   disabledAgents?: (mode: SubagentMode) => readonly string[];
   /** 子代理配置，每次调用时读取（改设置立即生效）；不传 = 默认（native） */
@@ -573,6 +577,7 @@ export class Runner {
     this.backends = init.delegateBackends ?? { agy: sharedAgyBackend() };
     this.delegateAccounts = init.delegateAccounts;
     this.delegateDefaultAccounts = init.delegateDefaultAccounts;
+    this.accountMaxRuns = init.accountMaxRuns;
     this.disabledAgents = init.disabledAgents;
     this.subagents = init.subagents;
     this.control = new ControlTracker((o) => this.writeLine(o), `cosyee-${this.sessionId.slice(0, 8)}`, this.timings.requestTimeoutMs);
@@ -900,6 +905,7 @@ export class Runner {
 
   private readonly delegateAccounts?: () => SubagentAccountOption[];
   private readonly delegateDefaultAccounts?: () => Partial<Record<DelegateAccountGroup, string>>;
+  private readonly accountMaxRuns?: (family: AccountFamily, id: string) => number;
 
   private backendFor(kind: string): DelegateBackend | null {
     if (kind === 'remote') return this.backends.remote ?? null;
@@ -1166,7 +1172,12 @@ export class Runner {
               : null;
           },
           chainInfo: (agentName, group) => nextChainGroup(cfg, agentName, group, this.routeDeps),
-          maxRuns: (agentName) => delegateMaxRunsFor(this.subagents?.() ?? DEFAULT_SUBAGENTS, agentName),
+          ...(this.accountMaxRuns
+            ? {
+                maxRuns: (family: string, accountId: string) =>
+                  isAccountFamily(family) ? this.accountMaxRuns!(family, accountId) : DEFAULT_DELEGATE_MAX_RUNS,
+              }
+            : {}),
           account: { id: this.accountId ?? DEFAULT_ID, dir: this.accountDir ?? null },
           agents: scope(),
           readOnly: (this.applied.permissionMode ?? 'auto') === 'plan',

@@ -1,13 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import { DEFAULT_DELEGATE_MAX_RUNS } from '@cosyee/shared';
-import { localLimiterKey, MAX_RUNS_PER_WORKSPACE, remoteLimiterKey, WorkspaceLimiter } from './limiter.js';
+import { accountLimiterKey, MAX_RUNS_PER_WORKSPACE, remoteLimiterKey, WorkspaceLimiter } from './limiter.js';
 
 const tick = (ms = 5) => new Promise((r) => setTimeout(r, ms));
 
 describe('WorkspaceLimiter', () => {
   it('默认上限与 key 构造', () => {
     expect(MAX_RUNS_PER_WORKSPACE).toBe(DEFAULT_DELEGATE_MAX_RUNS);
-    expect(localLimiterKey('/work', 'Explore')).toBe('/work|agent:Explore');
+    expect(accountLimiterKey('claude', 'acc1')).toBe('account:claude:acc1');
     expect(remoteLimiterKey(' Mac-Mini ')).toBe('remote:mac-mini');
   });
 
@@ -130,5 +130,98 @@ describe('WorkspaceLimiter', () => {
     expect(limiter.waitingCount('k')).toBe(0);
     r1!();
     expect(limiter.activeCount('k')).toBe(0);
+  });
+
+  it('acquireAny：按顺序挑选有空位的 key；全满时等任一 key 腾出并从其他 key 队列摘除', async () => {
+    const limiter = new WorkspaceLimiter(1);
+    const k1 = accountLimiterKey('claude', 'a1');
+    const k2 = accountLimiterKey('claude', 'a2');
+
+    // 第一个落到 a1，第二个自动落到 a2
+    const g1 = limiter.tryAcquireAny([k1, k2], () => 1);
+    expect(g1?.key).toBe(k1);
+    const g2 = limiter.tryAcquireAny([k1, k2], () => 1);
+    expect(g2?.key).toBe(k2);
+    expect(limiter.tryAcquireAny([k1, k2], () => 1)).toBeNull();
+
+    // 第三个排队等 [a1, a2] 任一空位
+    const ac3 = new AbortController();
+    const p3 = limiter.acquireAny([k1, k2], ac3.signal, () => 1);
+    expect(limiter.waitingCount(k1)).toBe(1);
+    expect(limiter.waitingCount(k2)).toBe(1);
+
+    // 释放 a2 -> 第三个立即拿到 a2，同时从 a1 的等待队列摘除
+    g2!.release();
+    const g3 = await p3;
+    expect(g3?.key).toBe(k2);
+    expect(limiter.waitingCount(k1)).toBe(0);
+    expect(limiter.waitingCount(k2)).toBe(0);
+    expect(limiter.activeCount(k1)).toBe(1);
+    expect(limiter.activeCount(k2)).toBe(1);
+
+    g1!.release();
+    g3!.release();
+    expect(limiter.activeCount(k1)).toBe(0);
+    expect(limiter.activeCount(k2)).toBe(0);
+  });
+
+  it('acquireAny：FIFO 公平、支持取消、updateLimit 调大上限时立即放行', async () => {
+    const limiter = new WorkspaceLimiter(1);
+    const k1 = accountLimiterKey('codex', 'c1');
+    const k2 = accountLimiterKey('codex', 'c2');
+    const r1 = limiter.tryAcquire(k1, 1)!;
+    const r2 = limiter.tryAcquire(k2, 1)!;
+
+    const ac1 = new AbortController();
+    const ac2 = new AbortController();
+    const ac3 = new AbortController();
+    const p1 = limiter.acquireAny([k1, k2], ac1.signal, () => 1);
+    const p2 = limiter.acquireAny([k1, k2], ac2.signal, () => 1);
+    const p3 = limiter.acquireAny([k1, k2], ac3.signal, () => 1);
+    expect(limiter.waitingCount(k1)).toBe(3);
+    expect(limiter.waitingCount(k2)).toBe(3);
+
+    // 取消中间的 p2 -> 两个队列都减少 1
+    ac2.abort();
+    expect(await p2).toBeNull();
+    expect(limiter.waitingCount(k1)).toBe(2);
+    expect(limiter.waitingCount(k2)).toBe(2);
+
+    // 调大 k2 上限到 2 -> 队首 p1 立刻拿到 k2
+    limiter.updateLimit(k2, 2);
+    const g1 = await p1;
+    expect(g1?.key).toBe(k2);
+    expect(limiter.activeCount(k2)).toBe(2);
+    expect(limiter.waitingCount(k1)).toBe(1);
+    expect(limiter.waitingCount(k2)).toBe(1);
+
+    // 释放 k1 -> p3 拿到 k1
+    r1();
+    const g3 = await p3;
+    expect(g3?.key).toBe(k1);
+    expect(limiter.waitingCount(k1)).toBe(0);
+    expect(limiter.waitingCount(k2)).toBe(0);
+
+    r2();
+    g1!.release();
+    g3!.release();
+    expect(limiter.activeCount(k1)).toBe(0);
+    expect(limiter.activeCount(k2)).toBe(0);
+  });
+
+  it('forceAcquire 允许超额计数并在归还后恢复正常', () => {
+    const limiter = new WorkspaceLimiter(1);
+    const r1 = limiter.tryAcquire('k', 1)!;
+    const rf = limiter.forceAcquire('k', 1);
+    expect(limiter.activeCount('k')).toBe(2);
+    expect(limiter.tryAcquire('k', 1)).toBeNull();
+    r1();
+    expect(limiter.activeCount('k')).toBe(1);
+    expect(limiter.tryAcquire('k', 1)).toBeNull();
+    rf();
+    expect(limiter.activeCount('k')).toBe(0);
+    const r2 = limiter.tryAcquire('k', 1);
+    expect(r2).not.toBeNull();
+    r2!();
   });
 });

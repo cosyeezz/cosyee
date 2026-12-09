@@ -7,6 +7,8 @@ paths:
   - server/src/delegate/quota.ts
   - shared/src/protocol.ts
   - web/src/ui/context/Subagents.tsx
+  - web/src/ui/context/Subagents.css
+  - web/src/ui/context/useRowTip.tsx
 ---
 
 ## 概要
@@ -19,7 +21,7 @@ paths:
 - 启动失败（任务还没开始：`initialIsNewSession && responses.length===0 && notStarted`）：同类型全部账号失败后，`jobs.ts` 记下 `chainFailed`（`{group, own}`）调 `ctx.fallbackRoute`。`fallbackRoute` 顺序：自己链里下一个类型（kind=chain）→ 默认链第一个没失败的类型（kind=default；已经在默认路线上时 kind=chain）→ 同账号默认模型（kind=accountDefault，只做一次）。从自己的路线改走默认路线后传 `afterDefault`，之后只剩默认链里的下一个类型。没配备选的路线行为与旧版完全一致（没有 `chainInfo` 时 jobs 不传 `failed`）。
 - 持久化：job 的 `persistedRoute` 记实际选中的那一步（单步路线）。需要原链时用 agent 名在当前配置里查（`nextChainGroup`：自己的链里有该 group 就用自己的链，否则用默认链），不把链写进 jobs.json。
 - 路线固定：新会话在 `jobs.ts` 的 `start()` 接到委派时即解析并固定路线（存入 `gen.initialRouted`），立即发 `cosyee_delegate_route` 事件、写 `job.runRoute` 并落盘；排队等名额期间修改子代理设置不影响已派出的委派，`loop()` 直接使用固定路线（运行中换账号 / 回退 / 后端上报实际模型时仍正常更新）。前端委派卡片（`resolveDelegateRoute` / `runParams` / `inferRunSource` / `isSubSourceSubscription` / `SubagentList`）一律不读当前子代理设置兜底，未收到路线且无模型/用量时显示中性图标占位。
-- 并发上限（`limiter.ts` / `jobs.ts`）：本地委派按「工作区 + 代理类型」（`${pathKey(cwd)}|agent:${agentName}`）分别计数，不同类型互不占名额；上限配在 `SubagentConfig.delegate.maxRuns`（默认同时运行上限，整数 1..64，缺省 `DEFAULT_DELEGATE_MAX_RUNS = 12`）与 `agentMaxRuns`（代理类型单独上限，缺省跟随默认），由 `delegateMaxRunsFor` 解析并经 `DelegateCtx.maxRuns` 传入。`WorkspaceLimiter` 按 key 记录最新上限：调大时下一次获取或归还按 FIFO 放行队首等待者，调小不打断已运行任务。远端机器（`remote:<machine>`）仍按目标机器单独计数、沿用默认上限 12。
+- 并发上限（`limiter.ts` / `jobs.ts`）：本地委派按**单个账号**全局计数（`account:<family>:<accountId>`，不再按工作区或代理类型区分）；上限存在 `PersistedState.accountMaxRuns`（key `${family}:${id}`，整数 1..64，缺省 `DEFAULT_DELEGATE_MAX_RUNS = 12`，设回 12 删键），由 `POST /api/account-max-runs` 写入并经 `DelegateCtx.maxRuns(family, accountId)` 读取。新会话拿名额时按 `accountCandidates` 顺序（`pinAccount` 存在时只认该账号）逐个 `tryAcquire`，第一个有空位的账号即采用并同步更新 `gen.initialRouted` / `job.runRoute` 及路线事件；同类型全部满额时经 `WorkspaceLimiter.acquireAny` 排队等该 group 内任一候选账号腾出名额（FIFO 公平、可取消、调大上限经 `updateLimit` 立即放行）。续接（已有 `sessionId`）只等原账号 `rec.accountId`；运行中换号（`switchAccount` / 跨类型回退）通过 `transferSlot` 立即归还旧账号名额并以 `forceAcquire` 计入新账号，避免换号阻塞死锁。远端机器（`remote:<machine>`）仍按目标机器单独计数、沿用默认上限 12。
 
 ## 中途失效
 
@@ -30,11 +32,14 @@ paths:
 
 ## 界面
 
-`Subagents.tsx` 的 `RouteCards`（基于 kit `SortableList`）把路线画成 [主类型, ...fallbacks] 的折叠卡片，卡片 id = 账号类型：收起一行「把手 · 主类型 / 备选 N · 品牌图标 · 类型 · 模型 · 强度 · 删除」，展开后是账号类型 / 模型 / 思考强度下拉；主卡片默认展开，新加或换了类型的卡片自动展开。拖把手（键盘 ↑↓）改优先级：重排后第 1 张成为主类型，`backend` 由 `backendForGroup` 推出，类型没变才保留主路线专属字段（`accountId` / `pinAccount`）；删掉主卡片时第一个备选升为主；只剩一张不可删。代理类型行第 1 张的账号类型菜单多「跟随默认」（选它删掉单独路线）；跟随默认时只显示账号类型下拉，不显示卡片。本路线已用的类型在各下拉里置灰（`buildGroupMenuItems` 的 `usedGroups`）。`formatRouteSummary` 的 `fallbackTexts` 给摘要加「→ 备选」。
+`Subagents.tsx` 的 `RouteCards`（基于 kit `SortableList`）把路线画成 [主类型, ...fallbacks] 的折叠卡片，卡片 id = 账号类型：收起一行「把手 · 主类型 / 备选 N · 品牌图标 · 类型 · 模型 · 强度 · 删除」，展开后是账号类型 / 模型 / 思考强度下拉；所有卡片默认收起（`defaultOpenIds={openHint}`），只有新加或换了类型的卡片自动展开。拖把手（键盘 ↑↓）改优先级：重排后第 1 张成为主类型，`backend` 由 `backendForGroup` 推出，类型没变才保留主路线专属字段（`accountId` / `pinAccount`）；删掉主卡片时第一个备选升为主；只剩一张不可删。代理类型详情里第 1 张的账号类型菜单多「跟随默认」（选它删掉单独路线）；跟随默认时只显示账号类型下拉，不显示卡片。本路线已用的类型在各下拉里置灰（`buildGroupMenuItems` 的 `usedGroups`）。`formatRouteSummary` 的 `fallbackTexts` 给摘要加「→ 备选」。
 
-「同时运行上限」（`MaxRunsField`，选项 1/2/3/4/6/8/12/16/24 个）：默认路线卡片里写 `delegate.maxRuns`（选回 12 = 删字段），代理类型行写 `agentMaxRuns[name]`（「跟随默认（N 个）」= 删键，空对象删字段）；`useToolDraft.sameSubagentConfig` 比较这两个字段。
+面板布局（`Subagents`）：模式切换（kit `SegmentedControl`，`role=radiogroup`）放在「子代理」折叠标题的 action 槽里，收起时也常显；原生 / 委派各一套主题色 `--sub-accent`（原生 `--new-chat` 暖橙、委派 `--ctx-1` 冷蓝），作用于切换选中态、标题图标、工具「开」点、chip 状态点和详情浮窗。标题摘要不再带「原生 · / 委派 ·」前缀，面板窄于 300px 时隐藏。「CLI 已更新」是一行紧凑提示（`cz-sub__notice`，探测 / 忽略两个 ghost 按钮，说明放 title）。代理类型画成 chip 流（`AgentChip`：状态点 + 名字 + 单独路线品牌图标；空心点 = 已关闭，琥珀点 = 单独路线不可用），悬停用 `useRowTip`（从 ContextPanel 抽出的 `useRowTip.tsx`）显示描述 / 状态 / 路线；点击打开 `AgentDetail`：portal 到 body 的非模态浮窗（复用 `cz-fp` 外壳，顶边固定向下长），`useMorph` 从 chip 原位展开、关闭缩回；头部有隐藏（眼睛）、开关、关闭，主体是描述、单独路线 / 模型配置、定义正文（`GET /api/subagents/agent-prompt?name=&cwd=` → `SubagentAgentPromptResponse`，无正文 404「没有可查看的定义正文」，Markdown 渲染）。Esc 在有 `.cz-menu` 时让给菜单；点菜单 / 提示框不算点外面。隐藏：`SubagentConfig.hiddenAgents?: string[]`（两种模式共用，空则删键），隐藏的 chip 移到最下方默认折起的「其他」分组，开关状态不变。
+
+「同时运行上限」改在「管理账号」各账号行的「⋯」菜单子菜单里按账号配置（选项 1/2/3/4/6/8/12/16/24，12 标「默认」；非默认值在账号副标题显示「并发 N」），不再放在子代理设置面板。
 
 ## 踩坑
 
 - 回退类型 `DelegateRunFallback.to` 新增 `chain`：`shared/src/protocol.ts`、`record.ts`、`mcp.ts`、`SubagentStatsDock.tsx` 四处校验 / 文案要一起改，漏一处历史记录里的链式回退会被丢掉。
+- `useMorph` 在开发模式 StrictMode 下 layout effect 跑两遍：第二遍量到的是第一遍已缩到来源上的矩形，形变变成原地放大。`morph.ts` 入场前先撤掉面板及子元素已有动画，transform-origin 写进关键帧（不再靠结束回调还原内联样式）。
 - 中途失效判断用 `classifyFailure` 的 kind（quota / auth / transient / rate_limit）；fatal（如模型错误）不算账号失效，仍是普通报错。
