@@ -21,13 +21,15 @@ paths:
   - 链路：经 `reqRemote` 调 `GET /api/evolve/network`，`direct` 显示「直连」，`derp` / `peer-relay` 显示「中继」，`idle` 显示「空闲」。
   - 本机判定：`__cosyeePeers` 里 `me` 的 IP；网页无桥时用 `device.self`。
   - 只列加进服务器列表的机器（`Machine.saved`）和当前选中的机器；网页端没有 `__cosyeeServers`，列装了 Cosyee 的机器。服务器列表删掉本机后，下拉也不显示本机行。
+  - 缓存：算好的行按页面 origin 存 `localStorage`（`cz-server-menu:v1:<origin>`，去掉 `device` 字段），打开时同步读出先画，后台刷新后覆盖并回写；`/api/tailnet/devices` 单次约 1 秒，靠它做到秒开。首次没缓存时画占位行（`smd-skel`），不留空白。只有带 `anchor` 的真实弹层读写缓存，预览页不读。
   - 分组：在线在前；离线收在「离线 N 台」下；匹配不到设备的已保存服务器放「手动添加」。
 - **行尾只有「⋯」**：展开 IP / 域名 / 地址三行复制。远程连接、安卓、发文件、改名、密钥过期、删除设备都不在下拉里：安卓和文件传输从工具箱进（工具箱管选中机器，文件传输可选发送方），远程连接与设备管理在 Tailscale 面板。
 - **切换与管理**：切换调 `window.__cosyeeGoServer(url)`（带 cz-carry），没有时用 `location.href`。「管理服务器…」调 `__cosyeeOpenServerList`。
 - **图标**：「⋯」用 `ServerActionIcon.tsx` 的 dots-three（Phosphor Regular，MIT）。
 - **标题栏**：已去掉「文件传输」「跨机协同」按钮。有标题栏时，工具箱隐藏这两项的「显示在顶栏」开关。
 - **标题栏语音用量 `#s`**：显隐跟随 `placement.speech`，红点跟随 `toolbox-state` 的 `speechDot`。点按派发可取消的 `cosyee:speech`，页面收到就切换面板；旧页面不认时退回 `cosyee:speech-usage`，只打开面板。
-- **预览**：`?dev=server-menu`（正式组件 + mock，7 个场景，`?scene=`）。
+- **样式**：悬停整行变色（含行尾「⋯」）；当前服务器不铺底色，只用勾和加粗名字区分。窄屏（视口 ≤ 520px）弹层改为 `is-sheet`，左右贴顶栏边距铺开；窄屏顶栏的服务器名按钮去掉行首图标让位给名字。
+- **预览**：`?dev=server-menu`（正式组件 + mock，8 个场景含首次加载占位，`?scene=`），排版用 `dev/server-menu.css`，不再引旧稿 `server-menu-draft.css`（旧稿的行样式会盖掉正式样式）。
 
 ## 踩坑
 

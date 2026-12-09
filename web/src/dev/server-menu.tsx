@@ -3,7 +3,7 @@ import type { ComponentProps } from 'react';
 import type { TailnetDevice } from '@cosyee/shared';
 import ServerMenu from '../ui/servers/ServerMenu';
 import { Icon } from '../ui/icons/Icon';
-import './server-menu-draft.css';
+import './server-menu.css';
 interface Scene {
   id: string;
   cap: string;
@@ -13,6 +13,7 @@ interface Scene {
   narrow?: boolean;
   open?: string;
   showOffline?: boolean;
+  loading?: boolean;
 }
 
 const SCENES: Scene[] = [
@@ -23,6 +24,7 @@ const SCENES: Scene[] = [
   { id: 'offline', cap: '⑤ 展开离线：build-box 离线', sel: 'local', bridge: true, showOffline: true },
   { id: 'web', cap: '⑥ 网页 / 手机浏览器（没有服务器列表）：列装了 Cosyee 的机器', sel: 'local', bridge: false },
   { id: 'touch', cap: '⑦ 窄屏 + 触屏：图标放大', sel: 'mac', bridge: true, touch: true, narrow: true, open: 'local' },
+  { id: 'loading', cap: '⑧ 首次打开、还没有缓存：占位行', sel: 'local', bridge: true, loading: true },
 ];
 
 type Props = ComponentProps<typeof ServerMenu>;
@@ -56,7 +58,7 @@ function SceneView({ sc }: { sc: Scene }) {
       .map((d) => ({ id: d.id, name: d.name, url: 'http://' + d.addresses[0] + ':7878' }));
     const saved = [...servers, { id: 'manual', name: 'office.example.com', url: 'https://office.example.com' }];
     const client = {
-      tailnetDevices: async () => ({ devices: devices.map((d) => ({ ...d, self: d === current })), managed: true }),
+      tailnetDevices: async () => sc.loading ? new Promise<never>(() => {}) : ({ devices: devices.map((d) => ({ ...d, self: d === current })), managed: true }),
       tailnetCred: async () => ({ configured: true }),
       collabPeers: async () => ({ self: current.name, peers: servers }),
       localNetwork: async () => ({

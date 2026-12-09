@@ -13,6 +13,25 @@ interface Shell {
   __cosyeeGoServer?: (url: string) => void;
   __cosyeeOpenServerList?: () => void;
 }
+/** 上次打开时算好的行，按页面 origin 存在 localStorage：再打开时同步读出来先画，后台刷新后覆盖。 */
+const CACHE = 'cz-server-menu:v1:';
+function readCache(key: string | null): Machine[] {
+  if (!key) return [];
+  try {
+    const v = JSON.parse(localStorage.getItem(key) ?? 'null');
+    return Array.isArray(v) ? v : [];
+  } catch {
+    return [];
+  }
+}
+function writeCache(key: string | null, rows: Machine[]) {
+  if (!key) return;
+  try {
+    localStorage.setItem(key, JSON.stringify(rows.map(({ device: _device, ...m }) => m)));
+  } catch {
+    /* 存储满或被禁用时只是下次没有缓存 */
+  }
+}
 function list<T>(raw: unknown): T[] {
   try {
     const v = typeof raw === 'string' ? JSON.parse(raw) : raw;
@@ -73,7 +92,9 @@ export default function ServerMenu({
   bridge = shouldUseLocalRemoteBridge(),
   initial,
 }: Props) {
-  const [rows, setRows] = useState<Machine[]>([]),
+  const cacheKey = anchor ? CACHE + origin : null;
+  const [rows, setRows] = useState<Machine[]>(() => readCache(cacheKey)),
+    [loaded, setLoaded] = useState(false),
     [open, setOpen] = useState<string | null>(initial?.open ?? null);
   const [showOff, setShowOff] = useState(!!initial?.showOffline),
     [toast, setToast] = useState('');
@@ -107,18 +128,25 @@ export default function ServerMenu({
         new Map(network?.peers.map((p) => [p.id, p.path])),
         !!(cred?.configured || data.managed),
       );
-      if (live) setRows(visibleRows(all, shell.__cosyeeServers !== undefined));
+      if (!live) return;
+      const next = visibleRows(all, shell.__cosyeeServers !== undefined);
+      setRows(next);
+      writeCache(cacheKey, next);
     }
     const reload = () => refresh((n) => n + 1);
-    void load().catch((e) => {
-      if (live) setToast(String(e));
-    });
+    void load()
+      .catch((e) => {
+        if (live) setToast(String(e));
+      })
+      .finally(() => {
+        if (live) setLoaded(true);
+      });
     window.addEventListener('cosyee:servers', reload);
     return () => {
       live = false;
       window.removeEventListener('cosyee:servers', reload);
     };
-  }, [revision, client, shell, origin, bridge]);
+  }, [revision, client, shell, origin, bridge, cacheKey]);
   useEffect(() => {
     if (!anchor) return;
     const outside = (e: PointerEvent) => {
@@ -148,9 +176,14 @@ export default function ServerMenu({
       document.removeEventListener('keydown', key);
     };
   }, [anchor, onClose]);
+  // 只在第一次有行时把焦点放进去；后台刷新换掉行时不再抢焦点
+  const focused = useRef(false);
   useEffect(() => {
-    if (anchor && rows.length) container.current?.querySelector<HTMLButtonElement>('.smd-row__main')?.focus();
+    if (!anchor || !rows.length || focused.current) return;
+    focused.current = true;
+    container.current?.querySelector<HTMLButtonElement>('.smd-row__main')?.focus({ preventScroll: true });
   }, [anchor, rows]);
+  const skeleton = !loaded && rows.length === 0;
   const { online, offline, manual } = groups(rows);
   const go = (url: string) => {
     onClose();
@@ -175,7 +208,7 @@ export default function ServerMenu({
             className="smd-row__main"
             aria-current={cur || undefined}
             aria-disabled={!switchable}
-            title={!m.online ? `${m.name} 离线` : cur ? '当前服务器：功能从工具箱进' : `切换到 ${m.name}`}
+            title={!m.online ? `${m.name} 离线` : undefined}
             onClick={() => {
               if (switchable && !cur && m.url) go(m.url);
             }}
@@ -214,17 +247,27 @@ export default function ServerMenu({
         parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--cosyee-titlebar-h')) || 0,
       ) + 4
     : 0;
+  // 手机等窄屏放不下 340px 再贴住按钮左边，改为和顶栏按钮外沿对齐、左右等宽铺开
+  const sheet = !!anchor && window.innerWidth <= 520;
   const menu = (
     <div
       ref={container}
-      className={'smd-pop' + (anchor ? ' server-menu-layer' : '') + (initial?.narrow ? ' is-narrow' : '')}
+      className={
+        'smd-pop' +
+        (anchor ? ' server-menu-layer' : '') +
+        (initial?.narrow ? ' is-narrow' : '') +
+        (sheet ? ' is-sheet' : '')
+      }
       role="dialog"
       aria-label="切换服务器"
+      aria-busy={skeleton || undefined}
       style={
         anchor
           ? ({
               top,
-              left: Math.max(8, Math.min(anchor.left, window.innerWidth - (window.innerWidth <= 360 ? 320 : 340) - 8)),
+              ...(sheet
+                ? {}
+                : { left: Math.max(8, Math.min(anchor.left, window.innerWidth - (window.innerWidth <= 360 ? 320 : 340) - 8)) }),
               '--menu-top': top + 'px',
             } as CSSProperties)
           : undefined
@@ -242,6 +285,16 @@ export default function ServerMenu({
         ].focus();
       }}
     >
+      {skeleton && (
+        <div className="smd-list" aria-hidden="true">
+          {Array.from({ length: Math.min(4, Math.max(2, list(shell.__cosyeeServers).length)) }, (_, i) => (
+            <div key={i} className={`smd-row smd-skel${touch ? ' is-touch' : ''}`}>
+              <span className="ui-skeleton smd-skel__lead" />
+              <span className="ui-skeleton smd-skel__name" style={{ width: `${[46, 34, 40, 30][i]}%` }} />
+            </div>
+          ))}
+        </div>
+      )}
       <div className="smd-list">{online.map(row)}</div>
       {offline.length > 0 && (
         <>

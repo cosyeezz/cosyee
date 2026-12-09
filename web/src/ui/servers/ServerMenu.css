@@ -1,6 +1,6 @@
 .smd-crumb {
   display: inline-flex; align-items: center; gap: 6px;
-  height: var(--ctl-md); padding: 0 var(--sp-2); margin-bottom: 6px;
+  height: var(--ctl-md); padding: 0 var(--sp-2);
   border: 0; border-radius: var(--r-sm); background: var(--bg-active); color: var(--text);
   font: inherit; font-size: var(--fs-sm); cursor: pointer;
 }
@@ -28,7 +28,9 @@
 /* 机器行：点主体 = 切换，行尾图标操作那台机器 */
 .smd-item { border-radius: var(--r-sm); transition: background-color var(--dur) var(--ease); }
 .smd-item.is-open { background: color-mix(in srgb, var(--text) 4%, transparent); }
-.smd-row { display: flex; align-items: center; min-height: 32px; border-radius: var(--r-sm); }
+.smd-row { display: flex; align-items: center; min-height: 32px; border-radius: var(--r-sm); transition: background-color var(--dur-fast) var(--ease); }
+/* 悬停整行变色（含行尾「⋯」），当前服务器不铺底色，只靠勾和加粗区分，避免两种灰混在一起 */
+.smd-row:not(.smd-skel):hover { background: var(--bg-hover); }
 .smd-row.is-touch { min-height: 44px; }
 .smd-row__main {
   flex: 1; min-width: 0; align-self: stretch;
@@ -38,12 +40,11 @@
   font: inherit; text-align: left; cursor: pointer;
   transition: background-color var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease);
 }
-.smd-row__main:hover:not(:disabled) { background: var(--bg-hover); }
 .smd-row__main:active:not(:disabled) { transform: scale(.985); }
 .smd-row__main:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .smd-row__main:disabled { cursor: default; }
-.smd-row.is-cur { background: var(--bg-active); box-shadow: var(--mat-hi); }
-.smd-row.is-cur .smd-row__main:hover { background: none; }
+.smd-row.is-cur .smd-row__name { font-weight: 600; }
+.smd-row.is-cur .smd-row__ck { color: var(--text); }
 .smd-row__name { font-size: var(--fs-sm); font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 0 1 auto; min-width: 0; }
 .smd-row__tag { flex: none; margin-left: auto; padding-right: var(--sp-1); min-width: 0; font-size: var(--fs-2xs); color: var(--text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .smd-row__tag.is-busy { color: var(--text-2); }
@@ -61,10 +62,10 @@
   transition: background-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease);
 }
 .smd-row.is-touch .smd-ib { width: 40px; height: 40px; }
-.smd-ib:hover { background: var(--bg-hover); color: var(--text); }
+.smd-ib:hover { background: color-mix(in srgb, var(--text) 8%, transparent); color: var(--text); }
 .smd-ib:active { transform: scale(.92); }
 .smd-ib:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
-.smd-ib.is-on { background: var(--bg-active); color: var(--text); box-shadow: var(--mat-hi); }
+.smd-ib.is-on { background: color-mix(in srgb, var(--text) 8%, transparent); color: var(--text); }
 
 /* 方向 A：行下展开（0fr → 1fr） */
 .smd-fold { display: grid; grid-template-rows: 0fr; transition: grid-template-rows var(--dur) var(--ease); }
@@ -141,3 +142,12 @@
 .server-menu-layer .smd-toast { position: sticky; bottom: 0; left: auto; transform: none; white-space: normal; overflow-wrap: anywhere; text-align: center; animation-name: smd-in; }
 .smd-crumb { max-width: min(13rem, 38vw); min-width: 0; }
 .smd-crumb span { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+
+/* 窄屏：和顶栏按钮外沿对齐，左右铺开 */
+.server-menu-layer.is-sheet { left: var(--sp-3); right: var(--sp-3); width: auto; max-width: none; }
+.smd-row.is-touch .smd-row__name, .server-menu-layer.is-sheet .smd-row__name { font-size: var(--fs-md); }
+
+/* 首次打开还没有缓存时的占位行 */
+.smd-skel { gap: var(--sp-2); padding: 0 var(--sp-2); }
+.smd-skel .ui-skeleton { height: 10px; border-radius: var(--r-pill); background: color-mix(in srgb, var(--text) 7%, transparent); }
+.smd-skel__lead { flex: none; width: 2em !important; }

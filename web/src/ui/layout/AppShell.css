@@ -258,7 +258,7 @@
 :root[data-motion="reduce"] .cz-shell__scrim { transition-duration: 0s !important; transition-delay: 0s !important; }
 
 /* 顶栏最前面的槽：无客户端标题栏时放「工作台 | 管家」切换 */
-.cz-shell__modesw { flex: none; display: flex; align-items: center; }
+.cz-shell__modesw { flex: none; display: flex; align-items: center; gap: var(--sp-1); }
 /* 窄屏：切换占第一行中间，会话标题整行落到第二行 */
 .cz-shell--narrow.cz-shell--lead .cz-shell__modesw { grid-area: 1 / 2; justify-self: start; }
 .cz-shell--narrow.cz-shell--lead .cz-shell__header { grid-area: 2 / 1 / 3 / 4; }
@@ -269,6 +269,8 @@
 .cz-shell--narrow.cz-shell--lead .cz-shell__modesw > :last-child { flex: none; }
 .cz-shell--narrow.cz-shell--lead .cz-shell__modesw > :first-child { min-width: 30px; overflow: hidden; }
 .cz-shell--narrow.cz-shell--lead .cz-shell__modesw > :first-child > svg { flex: none; }
+/* 窄屏服务器名按钮去掉行首图标，把位置让给名字 */
+.cz-shell--narrow.cz-shell--lead .cz-shell__modesw > .smd-crumb > svg:first-child { display: none; }
 .cz-shell--narrow.cz-shell--lead .cz-shell__trail { justify-self: end; max-width: 100%; }
 /* 窄屏顶栏工具多到要横向滚动时，工具箱入口和右栏按钮钉在最右，左侧淡出盖住滚过来的图标 */
 .cz-shell--narrow .cz-shell__trail > [data-toolbox-trigger],
