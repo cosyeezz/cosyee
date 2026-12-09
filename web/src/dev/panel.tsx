@@ -77,7 +77,9 @@ function parseParams() {
   const theme: 'dark' | 'light' = sp.get('theme') === 'light' ? 'light' : 'dark';
   const rawW = Number(sp.get('w'));
   const width = Number.isFinite(rawW) && rawW >= 200 && rawW <= 1200 ? Math.round(rawW) : 340;
-  return { block, requestedState, state, degraded, theme, width };
+  // draft=1：模拟有 2 个工具改动未提交，显示待生效卡片
+  const draft = sp.get('draft') === '1';
+  return { block, requestedState, state, degraded, theme, width, draft };
 }
 
 function buildVideoStatus(state: StateName): VideoStatus {
@@ -448,8 +450,8 @@ export default function PanelDev() {
             },
           }}
           toolDraft={
-            INITIAL.toolDraftDirty
-              ? { dirty: true, busy: false, hasEnable: true, onCommit: noop, onCancel: noop }
+            INITIAL.toolDraftDirty || PARAMS.draft
+              ? { dirty: true, busy: false, hasEnable: true, count: 2, changedTools: ['Read', 'Write'], onCommit: noop, onCancel: noop }
               : undefined
           }
           evolve={{

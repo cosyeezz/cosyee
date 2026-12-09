@@ -20,31 +20,80 @@
   line-height: 1.4;
 }
 
-/* 底部粘性待生效操作条：工具 / 子代理有未提交改动时出现（只动 transform / opacity） */
+/* 待生效修改的浮起警示卡片：放在滚动区末尾，sticky 粘在可视区底边、盖在列表上方（只动 transform / opacity）。
+   margin-top:auto 让内容不满一屏时也落在底部；左右、下方负外边距把卡片从 body 的内边距里放出来，四周只留 --sp-2。 */
 .cz-ctx__draft {
-  flex: none;
+  --cz-draft-line: color-mix(in srgb, var(--warn) 45%, var(--border));
+  position: sticky;
+  /* sticky 的参照区已扣掉 body 的 --sp-4 内边距，减回去才是离可视底边 --sp-2 */
+  bottom: calc(var(--sp-2) - var(--sp-4));
+  z-index: 3;
+  margin: auto calc(var(--sp-2) - var(--sp-4)) calc(var(--sp-2) - var(--sp-4));
   display: flex;
   flex-direction: column;
   gap: var(--sp-2);
-  padding: var(--sp-2) var(--sp-4) var(--sp-3);
-  border-top: 1px solid color-mix(in srgb, var(--accent) 32%, var(--border));
-  background: color-mix(in srgb, var(--accent) 7%, var(--bg-elev));
+  padding: var(--sp-3);
+  border: 1px solid var(--cz-draft-line);
+  border-radius: var(--r-lg);
+  background: color-mix(in srgb, var(--warn) 12%, var(--bg-elev));
+  box-shadow: var(--shadow);
   transition: opacity var(--dur) var(--ease), transform var(--dur) var(--ease);
 }
 @starting-style { .cz-ctx__draft { opacity: 0; transform: translateY(8px); } }
+.cz-ctx__draft-title {
+  margin: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text);
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  line-height: 1.3;
+}
+.cz-ctx__draft-icon { flex: none; color: var(--warn); }
+.cz-ctx__draft-n { color: var(--warn); font-variant-numeric: tabular-nums; }
+/* 亮色下警示黄做字色对比度不够，往正文色压深 */
+:root[data-theme="light"] .cz-ctx__draft-n { color: color-mix(in srgb, var(--warn) 62%, var(--text)); }
 .cz-ctx__draft-hint {
   margin: 0;
   color: var(--text-2);
   font-size: 11px;
-  line-height: 1.45;
+  line-height: 1.5;
   overflow-wrap: anywhere;
 }
 .cz-ctx__draft-acts {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  justify-content: flex-end;
-  gap: var(--sp-1);
+  gap: 6px;
+}
+.cz-ctx__draft-btn {
+  height: var(--cz-ctx-ctl);
+  padding: 0 var(--sp-3);
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.cz-ctx__draft-btn:hover:not(:disabled) { background: var(--bg-hover); }
+.cz-ctx__draft-btn:active:not(:disabled) { transform: scale(.97); }
+.cz-ctx__draft-btn:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
+.cz-ctx__draft-btn:disabled { opacity: .45; cursor: default; }
+.cz-ctx__draft-btn.is-primary { flex: 1 1 auto; border-color: var(--warn); background: var(--warn); color: var(--on-accent); font-weight: 600; }
+/* 亮色的 --on-accent 是浅色，压在警示黄上对比度不够，改用正文深色 */
+:root[data-theme="light"] .cz-ctx__draft-btn.is-primary { color: var(--text); }
+.cz-ctx__draft-btn.is-primary:hover:not(:disabled) { background: var(--warn); filter: brightness(1.06); }
+.cz-ctx__draft-btn.is-quiet { margin-left: auto; border-color: transparent; background: transparent; color: var(--text-2); }
+.cz-ctx__draft-btn.is-quiet:hover:not(:disabled) { color: var(--text); }
+
+/* 草稿里改过、尚未生效的工具芯片：黄色描边（cz-spot 已占用两个伪元素，不再加角点） */
+.cz-ctx .cz-ctx__tchip.is-pending {
+  border-color: color-mix(in srgb, var(--warn) 80%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--warn) 45%, transparent);
 }
 
 /* 待重建会话提示与 inactive 工具标签 */

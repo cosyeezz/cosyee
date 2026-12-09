@@ -108,7 +108,11 @@ export interface ToolDraftProps {
   busy?: boolean;
   /** 本次修改包含「放开」方向（重新启用工具 / 智能体或切换子代理模式） */
   hasEnable?: boolean;
-  /** 点击「新会话生效」或「实时生效」 */
+  /** 待生效的改动项数（提示条标题用；不传时标题不写数字） */
+  count?: number;
+  /** 改动过的工具名：工具折叠头显示「N 项未生效」，对应芯片加黄色描边 */
+  changedTools?: readonly string[];
+  /** 点击「仅新会话」或「所有会话立即生效」 */
   onCommit: (apply: ToolProfileApply) => void;
   /** 点击「取消」放弃未提交修改 */
   onCancel: () => void;
@@ -306,6 +310,8 @@ export function ContextPanel({
   const allCounts = toolStats?.counts;
   const allCalls = allCounts ? toolList.reduce((n, t) => n + totalCallsOf(allCounts, t.name), 0) : null;
   const offCount = toolList.filter((t) => !t.enabled).length;
+  const changedTools = toolDraft?.dirty ? toolDraft.changedTools : undefined;
+  const pendingTools = new Set(changedTools ?? []);
 
   return (
     <FoldGroupContext.Provider value={folds}>
@@ -430,7 +436,8 @@ export function ContextPanel({
             title="工具"
             icon="tool-bash"
             count={toolList.length}
-            extra={!toolsOpen && offCount > 0 ? `${offCount} 已停用` : undefined}
+            extra={pendingTools.size > 0 ? `${pendingTools.size} 项未生效` : !toolsOpen && offCount > 0 ? `${offCount} 已停用` : undefined}
+            tone={pendingTools.size > 0 ? 'warn' : undefined}
             meter={[{ n: toolList.length - offCount, w: 0 }, { n: offCount, w: 2 }]}
             open={toolsOpen}
             onToggle={() => folds.toggle('tools')}
@@ -459,6 +466,7 @@ export function ContextPanel({
                     delegateAux={delegateAux}
                     callCounts={callCounts}
                     allCounts={allCounts}
+                    pendingTools={pendingTools}
                     onToggle={onToolToggle}
                     onOpen={onOpenTool}
                   />
@@ -476,6 +484,7 @@ export function ContextPanel({
                     loadEntry={usage.toolLoad?.[t.name]}
                     def={cosyeeDefs.get(t.name)}
                     auxTools={t.name === DELEGATE_TOOL ? delegateAux : undefined}
+                    pending={pendingTools.has(t.name)}
                     onToggle={onToolToggle}
                     onOpen={onOpenTool}
                   />
@@ -529,41 +538,48 @@ export function ContextPanel({
             onToggle={evolve?.onToggle}
           />
         </div>
-      </div>
 
-      {/* 待生效的工具 / 子代理修改操作条（粘在底部，滚动时不滚走） */}
-      {toolDraft?.dirty && (
-        <div className="cz-ctx__draft" role="region" aria-label="待生效的工具与子代理设置">
-          <p className="cz-ctx__draft-hint">
-            新会话生效：已有会话保持原设置；实时生效：立即拦截调用，下次压缩后释放占用。
-            {toolDraft.hasEnable && '切换子代理模式 / 重新启用的工具，在会话下次压缩重建后才生效。'}
-          </p>
-          <div className="cz-ctx__draft-acts">
-            <GhostButton
-              className="cz-ctx__confirm-btn"
-              disabled={toolDraft.busy}
-              onClick={() => toolDraft.onCommit('new')}
-            >
-              新会话生效
-            </GhostButton>
-            <GhostButton
-              className="cz-ctx__confirm-btn is-accent"
-              disabled={toolDraft.busy}
-              title="实时生效立即拦截调用，下次压缩后释放占用"
-              onClick={() => toolDraft.onCommit('live')}
-            >
-              实时生效
-            </GhostButton>
-            <GhostButton
-              className="cz-ctx__confirm-btn"
-              disabled={toolDraft.busy}
-              onClick={toolDraft.onCancel}
-            >
-              取消
-            </GhostButton>
+        {/* 待生效的工具 / 子代理修改：浮起的警示卡片，粘在滚动区可视底边，盖在列表上方 */}
+        {toolDraft?.dirty && (
+          <div className="cz-ctx__draft" role="region" aria-label="待生效的工具与子代理设置">
+            <p className="cz-ctx__draft-title" aria-live="polite">
+              <Icon name="alert" size={14} className="cz-ctx__draft-icon" />
+              <span>
+                {toolDraft.count ? <><b className="cz-ctx__draft-n">{toolDraft.count}</b> 项修改未生效</> : "修改未生效"}
+              </span>
+            </p>
+            <p className="cz-ctx__draft-hint">
+              仅新会话：已开的会话不变。立即生效：马上拦截调用，下次压缩后释放占用。
+              {toolDraft.hasEnable && "重新启用的工具、切换的子代理模式，要等会话下次压缩重建后才生效。"}
+            </p>
+            <div className="cz-ctx__draft-acts">
+              <GhostButton
+                className="cz-ctx__draft-btn"
+                disabled={toolDraft.busy}
+                title="只对之后新开的会话生效，已开的会话保持原设置"
+                onClick={() => toolDraft.onCommit("new")}
+              >
+                仅新会话
+              </GhostButton>
+              <GhostButton
+                className="cz-ctx__draft-btn is-primary"
+                disabled={toolDraft.busy}
+                title="所有会话立即拦截调用，下次压缩后释放占用"
+                onClick={() => toolDraft.onCommit("live")}
+              >
+                所有会话立即生效
+              </GhostButton>
+              <GhostButton
+                className="cz-ctx__draft-btn is-quiet"
+                disabled={toolDraft.busy}
+                onClick={toolDraft.onCancel}
+              >
+                放弃修改
+              </GhostButton>
+            </div>
           </div>
-        </div>
-      )}
+        )}
+      </div>
 
       {/* 底部：自动压缩 */}
       <div className="cz-ctx__foot">
@@ -1514,9 +1530,11 @@ const TOOL_GROUP_META: Record<ToolLoadClass, { title: string; tip: string }> = {
 };
 
 function ToolGroupSection({
-  group, toolLoad, toolTokOf, cosyeeDefs, delegateAux, callCounts, allCounts, onToggle, onOpen,
+  group, toolLoad, toolTokOf, cosyeeDefs, delegateAux, callCounts, allCounts, pendingTools, onToggle, onOpen,
 }: {
   group: ToolGroup;
+  /** 草稿里改过、尚未生效的工具名 */
+  pendingTools?: ReadonlySet<string>;
   toolLoad: Readonly<Record<string, ToolLoadEntry>> | undefined;
   toolTokOf: ReadonlyMap<string, ToolTokenEntry>;
   cosyeeDefs: ReadonlyMap<string, ContextMcpServer['tools'][number]>;
@@ -1629,6 +1647,7 @@ function ToolGroupSection({
               loadEntry={toolLoad?.[t.name]}
               def={cosyeeDefs.get(t.name)}
               auxTools={t.name === DELEGATE_TOOL ? delegateAux : undefined}
+              pending={pendingTools?.has(t.name)}
               onToggle={onToggle}
               onOpen={onOpen}
             />
@@ -1645,9 +1664,11 @@ function formatCount(n: number): string {
 }
 
 function ToolItem({
-  tool, calls, total, tokens, loadEntry, def, auxTools, onToggle, onOpen,
+  tool, calls, total, tokens, loadEntry, def, auxTools, pending, onToggle, onOpen,
 }: {
   tool: ToolRow;
+  /** 草稿里改过、尚未生效：加黄色描边与角点 */
+  pending?: boolean;
   /** 本会话的调用次数 */
   calls: ToolCalls;
   /** 所有会话累计；取不到为 null */
@@ -1683,9 +1704,10 @@ function ToolItem({
         : isEstimated
           ? `约 ${tok.toLocaleString()} token（按定义长度从 CLI 合计中分摊的估算）`
           : `占 ${formatTokens(tok)} token`;
-  const state = tool.enabled
+  const baseState = tool.enabled
     ? `${isLoaded ? '启用，本会话已加载' : '启用'}${locked ? '，已锁定' : ''}`
     : isInactive ? '已停用，压缩后释放' : '已停用';
+  const state = pending ? `${baseState}，修改未生效` : baseState;
   const hint = [canToggle && `点击${tool.enabled ? '停用' : '启用'}`, onOpen && '右键或长按查看详情与调用记录'].filter(Boolean).join('，');
   const press = useLongPress((el) => {
     tip.hide();
@@ -1734,7 +1756,7 @@ function ToolItem({
       <button
         ref={tip.ref}
         type="button"
-        className={`cz-ctx__tchip cz-spot${tool.enabled ? ' is-on' : ' is-off'}${isLoaded ? ' is-loaded' : ''}${isInactive ? ' is-inactive' : ''}${locked ? ' is-locked' : ''}`}
+        className={`cz-ctx__tchip cz-spot${tool.enabled ? ' is-on' : ' is-off'}${isLoaded ? ' is-loaded' : ''}${isInactive ? ' is-inactive' : ''}${locked ? ' is-locked' : ''}${pending ? ' is-pending' : ''}`}
         data-tool={tool.name}
         aria-pressed={tool.enabled}
         aria-label={`${label}，${state}`}

@@ -192,6 +192,17 @@ export function useToolDraft(base: ToolDraftBase, opts: ToolDraftOptions = {}) {
     return false;
   }, [patch, base.subagents]);
 
+  /** 草稿里改动过的工具名（提示条计数、给芯片加「待生效」标记用） */
+  const changedTools = useMemo(() => Object.keys(patch.tools ?? {}), [patch.tools]);
+  /** 待生效的改动项数：每个工具、每个智能体开关各算 1 项，子代理配置整体算 1 项 */
+  const changeCount = useMemo(
+    () =>
+      changedTools.length
+      + Object.values(patch.agents ?? {}).reduce((n, m) => n + Object.keys(m ?? {}).length, 0)
+      + (patch.subagents ? 1 : 0),
+    [changedTools, patch.agents, patch.subagents],
+  );
+
   const setSubagents = useCallback((config: SubagentConfig) => {
     setRaw((prev) => {
       if (sameSubagentConfig(config, baseRef.current.subagents?.config)) {
@@ -305,6 +316,8 @@ export function useToolDraft(base: ToolDraftBase, opts: ToolDraftOptions = {}) {
     patch,
     dirty,
     hasEnable,
+    changedTools,
+    changeCount,
     busy,
     setSubagents,
     setTool,

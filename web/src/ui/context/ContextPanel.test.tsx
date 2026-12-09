@@ -1202,7 +1202,7 @@ describe('ContextPanel 自我优化节', () => {
 });
 
 describe('ContextPanel 工具/子代理生效方式（Part A）', () => {
-  it('dirty 时底部显示粘性操作条（新会话生效 / 实时生效 / 取消），hasEnable 时补充重建提示', () => {
+  it('dirty 时滚动区底部浮起待生效卡片（仅新会话 / 所有会话立即生效 / 放弃修改），标题写改动项数，hasEnable 时补充重建提示', () => {
     const onCommit = vi.fn();
     const onCancel = vi.fn();
     const el = render(
@@ -1211,21 +1211,40 @@ describe('ContextPanel 工具/子代理生效方式（Part A）', () => {
         loading={false}
         onRefresh={() => undefined}
         onCompact={() => undefined}
-        toolDraft={{ dirty: true, hasEnable: true, onCommit, onCancel }}
+        toolDraft={{ dirty: true, hasEnable: true, count: 3, onCommit, onCancel }}
       />,
     );
-    const bar = el.querySelector('.cz-ctx__draft')!;
+    const bar = el.querySelector('.cz-ctx__body > .cz-ctx__draft')!;
     expect(bar).not.toBeNull();
-    expect(bar.textContent).toContain('新会话生效：已有会话保持原设置');
-    expect(bar.textContent).toContain('切换子代理模式 / 重新启用的工具，在会话下次压缩重建后才生效');
+    expect(bar.querySelector('.cz-ctx__draft-title')!.textContent).toBe('3 项修改未生效');
+    expect(bar.textContent).toContain('仅新会话：已开的会话不变');
+    expect(bar.textContent).toContain('要等会话下次压缩重建后才生效');
 
     const btn = (label: string) => [...bar.querySelectorAll('button')].find((b) => b.textContent === label)!;
-    act(() => btn('新会话生效').click());
+    act(() => btn('仅新会话').click());
     expect(onCommit).toHaveBeenLastCalledWith('new');
-    act(() => btn('实时生效').click());
+    act(() => btn('所有会话立即生效').click());
     expect(onCommit).toHaveBeenLastCalledWith('live');
-    act(() => btn('取消').click());
+    act(() => btn('放弃修改').click());
     expect(onCancel).toHaveBeenCalledTimes(1);
+  });
+
+  it('改过的工具：工具折叠头显示「N 项未生效」，对应芯片加 is-pending', () => {
+    const el = render(
+      <ContextPanel
+        usage={mockContextUsage}
+        loading={false}
+        onRefresh={() => undefined}
+        onCompact={() => undefined}
+        tools={['Bash', 'Read']}
+        toolDraft={{ dirty: true, count: 1, changedTools: ['Read'], onCommit: vi.fn(), onCancel: vi.fn() }}
+      />,
+    );
+    const fold = [...el.querySelectorAll('.cz-ctx__fold')].find((b) => b.querySelector('.cz-ctx__fold-title')?.textContent === '工具')!;
+    expect(fold.querySelector('.cz-ctx__fold-extra.is-warn')!.textContent).toBe('1 项未生效');
+    if (fold.getAttribute('aria-expanded') === 'false') act(() => (fold as HTMLButtonElement).click());
+    expect(el.querySelector('[data-tool="Read"]')!.classList.contains('is-pending')).toBe(true);
+    expect(el.querySelector('[data-tool="Bash"]')!.classList.contains('is-pending')).toBe(false);
   });
 
   it('profileStale 时显示「本会话仍使用修改前的设置」横幅与「应用到本会话」按钮', () => {
