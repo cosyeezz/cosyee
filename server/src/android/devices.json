@@ -1,5 +1,5 @@
 {
-  "updated": "2026-12-08",
+  "updated": "2026-12-09",
   "devices": [
     {
       "id": "google_pixel_11_pro_fold",
@@ -851,6 +851,129 @@
         }
       ],
       "source": "https://www.gsmarena.com/xiaomi_17_5g-14134.php"
+    },
+    {
+      "id": "samsung_galaxy_s26",
+      "brand": "三星",
+      "model": "Galaxy S26",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.3,
+          "width": 1080,
+          "height": 2340,
+          "ppi": 411
+        }
+      ],
+      "source": "https://www.gsmarena.com/samsung_galaxy_s26_5g-14456.php"
+    },
+    {
+      "id": "samsung_galaxy_s26_ultra",
+      "brand": "三星",
+      "model": "Galaxy S26 Ultra",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.9,
+          "width": 1440,
+          "height": 3120,
+          "ppi": 500
+        }
+      ],
+      "source": "https://www.gsmarena.com/samsung_galaxy_s26_ultra_5g-14320.php"
+    },
+    {
+      "id": "samsung_galaxy_z_fold8_ultra",
+      "brand": "三星",
+      "model": "Galaxy Z Fold8 Ultra",
+      "year": 2026,
+      "kind": "foldable",
+      "screens": [
+        {
+          "label": "内屏",
+          "inches": 8,
+          "width": 2256,
+          "height": 2504,
+          "ppi": 422
+        },
+        {
+          "label": "外屏",
+          "inches": 6.5,
+          "width": 1080,
+          "height": 2520,
+          "ppi": 422
+        }
+      ],
+      "source": "https://www.gsmarena.com/samsung_galaxy_z_fold8_ultra_5g-14802.php"
+    },
+    {
+      "id": "samsung_galaxy_z_fold8",
+      "brand": "三星",
+      "model": "Galaxy Z Fold8",
+      "year": 2026,
+      "kind": "foldable",
+      "screens": [
+        {
+          "label": "内屏",
+          "inches": 7.6,
+          "width": 2448,
+          "height": 1848,
+          "ppi": 404
+        },
+        {
+          "label": "外屏",
+          "inches": 5.5,
+          "width": 1248,
+          "height": 1972,
+          "ppi": 424
+        }
+      ],
+      "source": "https://www.gsmarena.com/samsung_galaxy_z_fold_wide_5g-14673.php"
+    },
+    {
+      "id": "samsung_galaxy_z_flip8",
+      "brand": "三星",
+      "model": "Galaxy Z Flip8",
+      "year": 2026,
+      "kind": "foldable",
+      "screens": [
+        {
+          "label": "内屏",
+          "inches": 6.9,
+          "width": 1080,
+          "height": 2520,
+          "ppi": 400
+        },
+        {
+          "label": "外屏",
+          "inches": 4.1,
+          "width": 948,
+          "height": 1048,
+          "ppi": 345
+        }
+      ],
+      "source": "https://www.gsmarena.com/samsung_galaxy_z_flip8_5g-14803.php"
+    },
+    {
+      "id": "samsung_galaxy_s26_fe",
+      "brand": "三星",
+      "model": "Galaxy S26 FE",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.7,
+          "width": 1080,
+          "height": 2340,
+          "ppi": 385
+        }
+      ],
+      "source": "https://www.gsmarena.com/samsung_galaxy_s26_fe_5g-14870.php"
     }
   ]
 }

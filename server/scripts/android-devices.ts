@@ -49,14 +49,25 @@ const SKIP = /\b(Watch|Band|Buds|Kids|Lite|Go|Play)\b/i;
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+/**
+ * GSMArena 对机房 IP（GitHub Actions）和本机直连都可能长时间返回 429；
+ * 被限流时改走 r.jina.ai 取同一页的原始 HTML，正则解析逻辑不用改。
+ */
 async function get(url: string): Promise<string> {
+  let last = '';
   for (let i = 0; i < 3; i++) {
     const res = await fetch(url, { headers: { 'user-agent': UA, 'accept-language': 'en' } });
     if (res.ok) return res.text();
-    if (res.status !== 429 && res.status < 500) throw new Error(`${url} 返回 ${res.status}`);
+    last = `${url} 返回 ${res.status}`;
+    if (res.status !== 429 && res.status < 500) break;
+    if (res.status === 429) {
+      const viaJina = await fetch(`https://r.jina.ai/${url}`, { headers: { 'x-return-format': 'html' } });
+      if (viaJina.ok) return viaJina.text();
+      last += `（r.jina.ai 返回 ${viaJina.status}）`;
+    }
     await sleep(15_000 * (i + 1));
   }
-  throw new Error(`${url} 多次重试仍失败`);
+  throw new Error(`${last}，多次重试仍失败`);
 }
 
 /** 取参数页某一格的文字（去掉标签，<br> 换成换行） */
