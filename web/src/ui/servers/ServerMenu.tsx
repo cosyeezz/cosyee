@@ -6,7 +6,14 @@ import { Icon } from '../icons/Icon';
 import { ServerActionIcon as G } from '../icons/ServerActionIcon';
 import { buildRows, groups, visibleRows, type Machine, type Server } from './serverMenuUtil';
 import './ServerMenu.css';
-type Client = Pick<typeof api, 'tailnetDevices' | 'collabPeers' | 'tailnetCred' | 'localNetwork'>;
+type Client = Pick<typeof api, 'tailnetDevices' | 'collabPeers' | 'tailnetCred' | 'localNetwork'> &
+  Partial<Pick<typeof api, 'remoteCheck' | 'remoteConnect'>>;
+/** 远程连接还缺凭据、客户端或授权时交给 Tailscale 面板的远程连接卡片；guide 为 connect 返回的辅助功能引导文案 */
+export interface RemoteSetup {
+  nodeId: string;
+  name: string;
+  guide?: string;
+}
 interface Shell {
   __cosyeeServers?: string;
   __cosyeePeers?: unknown;
@@ -76,6 +83,8 @@ function InfoPanel({ m }: { m: Machine }) {
 interface Props {
   anchor?: { left: number; bottom: number; right?: number; top?: number };
   onClose: () => void;
+  /** 没有时行尾不显示远程连接图标 */
+  onRemoteSetup?: (t: RemoteSetup) => void;
   client?: Client;
   shell?: Shell;
   origin?: string;
@@ -86,6 +95,7 @@ interface Props {
 export default function ServerMenu({
   anchor,
   onClose,
+  onRemoteSetup,
   client = api,
   shell = window as Shell,
   origin = location.origin,
@@ -99,6 +109,7 @@ export default function ServerMenu({
   const [showOff, setShowOff] = useState(!!initial?.showOffline),
     [toast, setToast] = useState('');
   const [revision, refresh] = useState(0);
+  const [remoting, setRemoting] = useState<string | null>(null);
   const container = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (toast) {
@@ -191,6 +202,31 @@ export default function ServerMenu({
     else location.href = url;
   };
   const touch = initial?.touch ?? window.matchMedia('(pointer: coarse)').matches;
+  // 凭据齐了直接拉起本机客户端；缺东西时关掉下拉，到 Tailscale 面板的远程连接卡片里补
+  const remote = async (m: Machine) => {
+    const nodeId = m.device?.nodeId;
+    if (!nodeId || !client.remoteCheck || !client.remoteConnect || !onRemoteSetup || remoting) return;
+    setRemoting(m.id);
+    try {
+      const res = await client.remoteCheck(nodeId);
+      if (!res.ready) {
+        onClose();
+        onRemoteSetup({ nodeId, name: m.name });
+        return;
+      }
+      const conn = await client.remoteConnect(nodeId);
+      if (conn.guide === 'accessibility') {
+        onClose();
+        onRemoteSetup({ nodeId, name: m.name, guide: conn.message });
+        return;
+      }
+      setToast(conn.message);
+    } catch (e) {
+      setToast(e instanceof Error ? e.message : String(e));
+    } finally {
+      setRemoting(null);
+    }
+  };
 
   const row = (m: Machine) => {
     const cur = m.selected;
@@ -198,6 +234,8 @@ export default function ServerMenu({
     const lead = m.lead;
     const switchable = m.online && !!m.url && m.kind !== 'device';
     const label = `${m.name} 的地址`;
+    const canRemote =
+      m.kind !== 'local' && m.online && !!m.device?.nodeId && !!onRemoteSetup && !!client.remoteCheck && !!client.remoteConnect;
     return (
       <div key={m.id} className={`smd-item${isOpen ? ' is-open' : ''}`}>
         <div
@@ -221,6 +259,19 @@ export default function ServerMenu({
               <span className="smd-row__ck" aria-hidden="true">
                 <Icon name="check" size={14} />
               </span>
+            )}
+            {canRemote && (
+              <button
+                type="button"
+                className={`smd-ib${remoting === m.id ? ' is-busy' : ''}`}
+                aria-label={`远程连接 ${m.name}`}
+                aria-busy={remoting === m.id || undefined}
+                title={remoting === m.id ? '正在连接…' : `远程连接 ${m.name}`}
+                disabled={remoting !== null}
+                onClick={() => void remote(m)}
+              >
+                <G name="remote" size={touch ? 18 : 16} />
+              </button>
             )}
             <button
               type="button"

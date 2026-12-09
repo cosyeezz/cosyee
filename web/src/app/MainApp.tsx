@@ -442,6 +442,22 @@ export function MainApp() {
     });
   }, []);
   const closeTailnet = useCallback(() => setTailnetOpen(false), []);
+  // 服务器下拉的远程连接图标在凭据没配好时转到这里：打开 Tailscale 面板并展开那台机器的远程连接卡片
+  const [tailnetRemote, setTailnetRemote] = useState<{ nodeId: string; name: string; guide?: string } | null>(null);
+  const openTailnetRemote = useCallback(
+    (t: { nodeId: string; name: string; guide?: string }) => {
+      setTailnetRemote({ ...t });
+      setTailnetLoaded(true);
+      setTailnetOpen(true);
+      setToolboxOpen(false);
+      setAndroidOpen(false);
+      setTwoFaOpen(false);
+      setCheckinOpen(false);
+      setFilesOpen(false);
+      setDesignOpen(false);
+    },
+    [],
+  );
 
   const toggleCollab = useCallback(() => {
     setCollabLoaded(true);
@@ -3373,7 +3389,7 @@ export function MainApp() {
       )}
       {serverAnchor && (
         <Suspense fallback={null}>
-          <ServerMenu anchor={serverAnchor} onClose={closeServers} />
+          <ServerMenu anchor={serverAnchor} onClose={closeServers} onRemoteSetup={openTailnetRemote} />
         </Suspense>
       )}
       <ToolboxMenu
@@ -3404,7 +3420,12 @@ export function MainApp() {
       )}
       {tailnetLoaded && (
         <Suspense fallback={null}>
-          <TailnetPanel open={tailnetOpen} onClose={closeTailnet} onStartInNewSession={startInNewSession} />
+          <TailnetPanel
+            open={tailnetOpen}
+            onClose={closeTailnet}
+            onStartInNewSession={startInNewSession}
+            remoteRequest={tailnetRemote}
+          />
         </Suspense>
       )}
       {collabLoaded && (

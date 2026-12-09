@@ -1,0 +1,123 @@
+// @vitest-environment jsdom
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { act, type ComponentProps } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import type { TailnetDevice } from '@cosyee/shared';
+import ServerMenu from './ServerMenu';
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+let root: Root | null = null;
+let host: HTMLElement | null = null;
+afterEach(() => {
+  act(() => root?.unmount());
+  host?.remove();
+  root = host = null;
+});
+const flush = async () => {
+  await act(async () => {
+    for (let i = 0; i < 8; i++) await Promise.resolve();
+  });
+};
+
+const device = (id: string, name: string, ip: string, online = true) =>
+  ({
+    id,
+    name,
+    nodeId: 'n-' + id,
+    dnsName: name + '.ts.net',
+    hostName: name,
+    addresses: [ip],
+    online,
+    os: 'Windows',
+    self: false,
+    cosyee: null,
+    keyExpiryDisabled: false,
+  }) as TailnetDevice;
+const devices = [
+  device('me', 'dane-pc', '100.1.1.1'),
+  device('home', 'home-server', '100.2.2.2'),
+  device('mac', 'dane-mac', '100.3.3.3'),
+];
+const servers = devices.map((d) => ({ id: d.id, name: d.name, url: `http://${d.addresses[0]}:7878` }));
+
+type Props = ComponentProps<typeof ServerMenu>;
+async function mount(over: Partial<NonNullable<Props['client']>> = {}, setup: Props['onRemoteSetup'] | null = vi.fn()) {
+  const onRemoteSetup = setup ?? undefined;
+  const client = {
+    tailnetDevices: async () => ({ devices, managed: true }),
+    tailnetCred: async () => ({ configured: true }),
+    collabPeers: async () => ({ self: 'dane-pc', peers: [] }),
+    localNetwork: async () => ({ peers: devices.map((d) => ({ id: d.nodeId, path: 'direct' })) }),
+    remoteCheck: vi.fn(async () => ({ ready: true })),
+    remoteConnect: vi.fn(async () => ({ ok: true, message: '已打开远程桌面连接 home-server' })),
+    ...over,
+  } as unknown as NonNullable<Props['client']>;
+  const onClose = vi.fn();
+  host = document.createElement('div');
+  document.body.appendChild(host);
+  root = createRoot(host);
+  act(() =>
+    root!.render(
+      <ServerMenu
+        onClose={onClose}
+        onRemoteSetup={onRemoteSetup}
+        client={client}
+        shell={{ __cosyeeServers: JSON.stringify(servers), __cosyeePeers: [{ me: true, ips: ['100.1.1.1'] }] }}
+        origin="http://100.2.2.2:7878"
+        bridge
+        initial={{ touch: false }}
+      />,
+    ),
+  );
+  await flush();
+  return { client, onClose };
+}
+const remoteButtons = () =>
+  [...document.body.querySelectorAll('button')].filter((b) => b.getAttribute('aria-label')?.startsWith('远程连接 '));
+
+describe('服务器下拉的远程连接图标', () => {
+  it('本机不显示，其他在线机器（含当前选中）在「⋯」前面显示', async () => {
+    await mount();
+    expect(remoteButtons().map((b) => b.getAttribute('aria-label'))).toEqual(['远程连接 dane-mac', '远程连接 home-server']);
+    const acts = remoteButtons()[1].parentElement!;
+    expect(acts.lastElementChild?.getAttribute('aria-label')).toBe('home-server 的地址');
+  });
+
+  it('没有 onRemoteSetup 时不显示', async () => {
+    await mount({}, null);
+    expect(remoteButtons()).toHaveLength(0);
+  });
+
+  it('凭据齐了直接连接并提示，不转面板', async () => {
+    const onRemoteSetup = vi.fn();
+    const { client, onClose } = await mount({}, onRemoteSetup);
+    await act(async () => remoteButtons()[1].click());
+    await flush();
+    expect(client.remoteConnect).toHaveBeenCalledWith('n-home');
+    expect(onRemoteSetup).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(document.body.textContent).toContain('已打开远程桌面连接 home-server');
+  });
+
+  it('还缺凭据时关下拉、转到 Tailscale 面板，不连接', async () => {
+    const onRemoteSetup = vi.fn();
+    const { client, onClose } = await mount({ remoteCheck: vi.fn(async () => ({ ready: false })) as never }, onRemoteSetup);
+    await act(async () => remoteButtons()[0].click());
+    await flush();
+    expect(client.remoteConnect).not.toHaveBeenCalled();
+    expect(onClose).toHaveBeenCalled();
+    expect(onRemoteSetup).toHaveBeenCalledWith({ nodeId: 'n-mac', name: 'dane-mac' });
+  });
+
+  it('connect 要辅助功能授权时把引导文案交给面板', async () => {
+    const onRemoteSetup = vi.fn();
+    await mount(
+      { remoteConnect: vi.fn(async () => ({ ok: true, message: '需要授权', guide: 'accessibility' })) as never },
+      onRemoteSetup,
+    );
+    await act(async () => remoteButtons()[0].click());
+    await flush();
+    expect(onRemoteSetup).toHaveBeenCalledWith({ nodeId: 'n-mac', name: 'dane-mac', guide: '需要授权' });
+  });
+});

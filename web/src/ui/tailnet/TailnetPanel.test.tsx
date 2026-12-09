@@ -768,6 +768,29 @@ describe('TailnetPanel', () => {
       expect(document.body.querySelector('.cz-tn-menu')?.textContent).not.toContain('远程连接');
     });
 
+    it('remoteRequest 打开对应机器的远程连接卡片；带 guide 时直接显示授权引导、不再 check', async () => {
+      const remoteCheck = vi.fn(async () => makeRemoteCheck({ ready: false }));
+      const client = makeMockClient({ remoteCheck });
+      mount(<TailnetPanel open onClose={vi.fn()} client={client} remoteRequest={{ nodeId: 'nX', name: 'box' }} />);
+      await flush();
+      expect(remoteCheck).toHaveBeenCalledWith('nX');
+      expect(document.body.querySelector('section[aria-label="远程连接 box"]')).not.toBeNull();
+      unmount();
+
+      const check2 = vi.fn(async () => makeRemoteCheck({ ready: false }));
+      mount(
+        <TailnetPanel
+          open
+          onClose={vi.fn()}
+          client={makeMockClient({ remoteCheck: check2 })}
+          remoteRequest={{ nodeId: 'nY', name: 'mac', guide: '需要辅助功能权限' }}
+        />,
+      );
+      await flush();
+      expect(check2).not.toHaveBeenCalled();
+      expect(document.body.querySelector('section[aria-label="辅助功能授权 mac"]')?.textContent).toContain('需要辅助功能权限');
+    });
+
     it('check 返回 ready=true 时直接调 remoteConnect 并提示，不显示表单卡片', async () => {
       const remoteCheck = vi.fn(async () =>
         makeRemoteCheck({

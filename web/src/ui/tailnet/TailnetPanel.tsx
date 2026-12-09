@@ -66,6 +66,8 @@ export interface TailnetPanelProps {
   client?: TailnetPanelClient;
   /** 未配置态是否默认展开凭据表单（dev 预览用） */
   defaultCredFormOpen?: boolean;
+  /** 服务器下拉的远程连接图标转过来的请求：换一个对象就打开对应机器的远程连接卡片（有 guide 时直接显示授权引导） */
+  remoteRequest?: { nodeId: string; name: string; guide?: string } | null;
 }
 
 export type TailnetFilter = 'all' | 'off' | 'up' | 'exp' | 'stale';
@@ -200,6 +202,7 @@ export default function TailnetPanel({
   inline = false,
   client = defaultClient,
   defaultCredFormOpen = false,
+  remoteRequest = null,
 }: TailnetPanelProps) {
   const panelRef = useRef<HTMLDivElement>(null);
   const { mounted, leaving } = useAlwaysPresence(inline || open, panelRef, 130);
@@ -729,7 +732,7 @@ export default function TailnetPanel({
     });
   };
 
-  const startRemote = (d: TailnetDevice) => {
+  const startRemote = (d: Pick<TailnetDevice, 'nodeId' | 'name'>) => {
     if (!client.remoteCheck) return;
     setMenuId(null);
     setConfirmDeleteId(null);
@@ -767,6 +770,21 @@ export default function TailnetPanel({
       }
     });
   };
+
+  const startRemoteRef = useRef(startRemote);
+  startRemoteRef.current = startRemote;
+  useEffect(() => {
+    if (!remoteRequest) return;
+    if (remoteRequest.guide === undefined) {
+      startRemoteRef.current(remoteRequest);
+      return;
+    }
+    ++remoteSeq.current;
+    setRemoteTarget({ nodeId: remoteRequest.nodeId, name: remoteRequest.name });
+    setRemoteOpen(false);
+    setRemoteCheck(null);
+    setRemoteGuide(remoteRequest.guide);
+  }, [remoteRequest]);
 
   const doRemoteConnect = () => {
     if (!remoteTarget || !client.remoteConnect) return;

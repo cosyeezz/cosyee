@@ -64,6 +64,9 @@ function SceneView({ sc }: { sc: Scene }) {
       localNetwork: async () => ({
         peers: devices.map((d, i) => ({ id: d.nodeId, path: i === 2 ? 'derp' : 'direct' })),
       }),
+      // mac-mini 凭据已齐（直接拉起），其他机器转去 Tailscale 面板补凭据
+      remoteCheck: async (nodeId: string) => ({ ready: nodeId === '1' }),
+      remoteConnect: async () => new Promise((r) => setTimeout(() => r({ ok: true, message: '已打开屏幕共享 mac-mini' }), 600)),
     } as unknown as Props['client'];
     return {
       client,
@@ -93,6 +96,7 @@ function SceneView({ sc }: { sc: Scene }) {
           bridge={sc.bridge}
           initial={{ ...sc, open: sc.bridge ? sc.open : undefined }}
           onClose={() => show(false)}
+          onRemoteSetup={(t) => console.info(`打开 Tailscale 面板：远程连接 ${t.name}`)}
         />
       )}
     </section>

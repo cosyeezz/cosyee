@@ -66,6 +66,10 @@
 .smd-ib:active { transform: scale(.92); }
 .smd-ib:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .smd-ib.is-on { background: color-mix(in srgb, var(--text) 8%, transparent); color: var(--text); }
+.smd-ib:disabled { cursor: default; }
+.smd-ib:disabled:not(.is-busy) { opacity: .5; }
+.smd-ib.is-busy { cursor: progress; color: var(--text); animation: smd-ib-busy 1s var(--ease) infinite alternate; }
+@keyframes smd-ib-busy { to { opacity: .35; } }
 
 /* 方向 A：行下展开（0fr → 1fr） */
 .smd-fold { display: grid; grid-template-rows: 0fr; transition: grid-template-rows var(--dur) var(--ease); }

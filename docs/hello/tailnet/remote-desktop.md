@@ -13,7 +13,7 @@ paths:
 
 ## 概要
 
-工具箱 Tailscale 面板设备行「⋯」菜单里的「远程连接」入口。它只负责拉起系统客户端或官方客户端，远程桌面画面不由 Cosyee 自己绘制。
+工具箱 Tailscale 面板设备行「⋯」菜单里的「远程连接」入口，另有服务器下拉行尾的快捷图标（凭据齐了直接连，缺东西转到面板卡片，见 server-menu.md）。它只负责拉起系统客户端或官方客户端，远程桌面画面不由 Cosyee 自己绘制。
 
 - **服务端**：`server/src/tailnet/remote.ts` 中的 `RemoteDesktop`，通过 `TailnetNodes.findById(nodeId)` 找到节点。
   - 路由：`http.ts` 的 `remoteRoutes` 处理 `/api/remote/:nodeId/(check|credential|connect|action|rdp)`。`action` 里 `install-client / update-client / setup-ssh-key / install-host` 走后台任务，`open-accessibility` 同步执行（只 Mac 可用），直接返回结果。
