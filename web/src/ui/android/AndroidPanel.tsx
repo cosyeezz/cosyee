@@ -685,7 +685,6 @@ export default function AndroidPanel({ open, onClose, client = defaultClient, mo
               <span className="cz-an-group__title">副本</span>
               <div className="cz-an-actions">
                 <Button disabled={disabled || a.running} onClick={() => setForm({ name: a.name, kind: 'rename', target: a.name })}>改名</Button>
-                {a.running && <span className="cz-tn-hint">关机后可改名</span>}
                 <button type="button" className="cz-tn-chip" disabled={disabled} onClick={() => setForm({ name: a.name, kind: 'clone', target: `${a.name}_copy` })}>克隆</button>
                 <button type="button" className="cz-tn-chip" disabled={disabled} title={a.running ? '会先安全关机' : undefined} onClick={() => void run(`backup-${a.name}`, () => client.androidBackup(a.name).then(() => `${a.name} 正在备份`))}>备份</button>
                 <button type="button" className="cz-tn-chip is-danger" disabled={disabled} onClick={() => setConfirm({ name: a.name, kind: 'delete' })}>删除</button>
