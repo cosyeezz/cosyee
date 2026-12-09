@@ -201,6 +201,10 @@ describe('多厂商 modelKey 与 requestCost / uncachedCost', () => {
     ['<synthetic>', null],
     ['orch', null],
     ['glm-4.6', null],
+    ['gpt-6.2-astra', 'gpt-6.2-astra'],
+    ['glm-5.2', 'glm-5.2'],
+    ['glm-5.4', 'glm-5.4'],
+    ['glm-5.3-flash', null],
   ])('modelKey(%s) → %s', (raw, want) => {
     expect(modelKey(raw)).toBe(want);
   });

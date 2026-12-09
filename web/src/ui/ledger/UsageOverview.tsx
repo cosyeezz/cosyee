@@ -5,7 +5,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, 
 import { createPortal } from 'react-dom';
 import type { LedgerBackend, LedgerSummary, LedgerSummaryRange } from '@cosyee/shared';
 import { api } from '../../core/api';
-import { formatUsd } from '../context/cost';
+import { formatCredits, formatUsd } from '../context/cost';
 import { BrandIcon } from '../icons/BrandIcon';
 import { Icon } from '../icons/Icon';
 import { IconButton, MeterBar, SegmentedControl } from '../kit';
@@ -31,6 +31,7 @@ import {
   backendKey,
   brandOf,
   cacheHitRate,
+  creditSplit,
   dayLabel,
   EMPTY_TOTALS,
   formatCount,
@@ -532,6 +533,23 @@ function UsageDetail({
   const partsTotal = node.parts.reduce((s, p) => s + p.value, 0);
   const tokenParts = node.level === 'model';
 
+  // CodeBuddy 积分与 Kiro credits 单位不同，分开写
+  const credits = creditSplit(data, node);
+  const creditNote =
+    [
+      credits.codebuddy > 0 ? `${formatCodeBuddyCredits(credits.codebuddy)} ${formatCodeBuddyCny(credits.codebuddy)}` : null,
+      credits.other > 0 ? formatCredits(credits.other) : null,
+    ]
+      .filter(Boolean)
+      .join(' · ') || null;
+  const creditTitle =
+    [
+      credits.codebuddy > 0 ? `CodeBuddy 按积分计费：${formatCodeBuddyCredits(credits.codebuddy)}（${CODEBUDDY_CNY_HINT}）` : null,
+      credits.other > 0 ? `Kiro CLI 按 credits 计量：${formatCredits(credits.other)}（走 Kiro 额度，不折算美元）` : null,
+    ]
+      .filter(Boolean)
+      .join('；') || undefined;
+
   return (
     <div className="cz-uov__detail-inner">
       <div className="cz-uov__hero">
@@ -560,14 +578,8 @@ function UsageDetail({
         <Stat
           label="请求"
           value={formatCount(t.requests)}
-          note={
-            t.credits
-              ? node.backend === 'codebuddy'
-                ? `${formatCodeBuddyCredits(t.credits)} ${formatCodeBuddyCny(t.credits)}`
-                : `${Math.round(t.credits * 100) / 100} credits`
-              : null
-          }
-          title={t.credits && node.backend === 'codebuddy' ? `CodeBuddy 按积分计费（${CODEBUDDY_CNY_HINT}）` : undefined}
+          note={creditNote}
+          title={creditTitle}
         />
         <Stat
           label="Token"
@@ -579,7 +591,10 @@ function UsageDetail({
           label="等效花费"
           value={formatUsd(t.costUsd)}
           note={t.unpricedRequests > 0 ? `${formatCount(t.unpricedRequests)} 次未计价` : null}
-          title={t.unpricedRequests > 0 ? unpricedHint(t) : '按当前价格表折算的等效 API 花费'}
+          title={
+            `按当前价格表折算的等效 API 花费，按积分计费的请求也照模型价折算` +
+            (t.unpricedRequests > 0 ? `；${unpricedHint(t)}` : '')
+          }
         />
         <Stat
           label="缓存命中"

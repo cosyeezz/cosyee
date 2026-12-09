@@ -5,6 +5,7 @@ paths:
   - server/src/accounts/codebuddy.ts
   - server/src/checkin/
   - server/src/delegate/usage/codebuddyUsage.ts
+  - server/src/ledger/service.ts
 ---
 
 ## 概要
@@ -18,9 +19,12 @@ paths:
 - 账号进度条重启后消失 → 观测只在内存，且旧逻辑要求帧带 messageId → 持久化 + 启动读回 + transcript 回填（3b8f779）。
 - 模型额度耗尽后卡片没有该模型 → 只有成功用量帧才记观测 → 6004 按模型分池、解析中文重置时刻并记 100% 观测（aa997d8）。
 - 积分条不出现 → 旧接口无 `CreditGroups` 或组 `total=0`（余额与金额仍显示）；无 `credits`（未登录/接口一直失败）时整块显示「暂无积分信息」（8e44f08）。
+- 总用量「全部」请求卡把 CodeBuddy 积分与 Kiro credits 相加并统一写成「credits」→ `overviewModel.creditSplit` 按后端拆开，CodeBuddy 写「积分 ≈ ¥」、Kiro 写 credits。
+- 总用量 CodeBuddy 等效花费开始记积分后骤降为 $0 → summary 对积分请求强制记 0；改为模型有定价就照价折算，无定价记 0 且不算未计价。
 - 账本无积分明细 → 仅 `cost.amount`/`credit>0` 才记，免费模型 `credit:0`、`original_credit` 不计；无额度快照就没有窗口（8e44f08）。带积分委派一度被当成 Kiro（4c58362）。
 
 ## 关键变更
 
 - 缺 `reset_at` 时账本按北京日零点兜底切窗（8e44f08），真实重置以 `reset_at` 为准。
 - 金额仅按加购价折算，不代表实付（免费积分实付为 0），不折美元（8e44f08）。
+- 总用量面板（`ledger.summary`）的花费是按价格表折算的等效花费，积分请求也照价折算；额度窗口（`windows.ts`）仍按实际计费口径，积分请求不折美元，两处口径有意不同。

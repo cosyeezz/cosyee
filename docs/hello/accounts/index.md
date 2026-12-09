@@ -7,5 +7,5 @@
 - 账号停用：存储、候选池、切换闸门 → disable.md
 - 模型映射、组映射 → model-map.md
 - API 账号类型标签 → api-accounts.md
-- CodeBuddy 用量条、积分明细、金额 → ledger.md
+- CodeBuddy 用量条、积分明细、金额、总用量花费与积分口径 → ledger.md
 - 账号测试连通性、5h/周窗口固定、重置探测、手动/自动探测（全后端） → agy-reset-probe.md

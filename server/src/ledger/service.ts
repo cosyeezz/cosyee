@@ -355,7 +355,10 @@ export function createLedger(opts: LedgerServiceOptions): LedgerService {
 
         const reqCredits = typeof r.credits === 'number' && r.credits > 0 ? r.credits : 0;
         const unfinalized = reqCredits === 0 && isUnfinalizedEstimate(r);
-        const cost = reqCredits > 0 ? 0 : unfinalized ? null : calcRequestCost(prices, r);
+        // 总用量的花费是「按价格表折算的等效花费」：按积分 / credits 计费的请求只要模型有定价也照价折算，
+        // 否则同一模型在开始记积分前后口径不一（前几天有花费、之后突然为 0）；模型无定价时记 0 且不算未计价，
+        // 积分另在 credits 里累计。额度窗口（windows.ts）仍按实际计费口径，积分请求不折美元。
+        const cost = unfinalized ? null : calcRequestCost(prices, r) ?? (reqCredits > 0 ? 0 : null);
 
         addUsageTotals(totals, r, cost, reqCredits);
 

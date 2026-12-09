@@ -3,6 +3,7 @@
 // - Anthropic Claude：https://platform.claude.com/docs/en/about-claude/pricing（2026-11-22 核对，服务端会定期抓取更新）
 // - OpenAI GPT / Codex：https://openai.com/api/pricing 、https://platform.openai.com/docs/pricing（2026-11-27 核对）
 // - Google Gemini：https://aistudio.google.com/docs/pricing（原 ai.google.dev/gemini-api/docs/pricing，2026-12-06 核对）
+// - GPT-6.2 Astra、智谱 GLM-5.x：官方页未直接核对，取第三方价格汇总（2026-12-09，多源一致）
 // 注：OpenAI 与 Google Gemini 采用自动隐式缓存，没有单独的缓存写入加价（未命中缓存的输入按普通 input 价计费），
 // 因此 write5m / write1h 均填为等于 input（实际请求 create = 0 时写费用为 0；冷缓存预估时按 input 价算，与官方计费一致）。
 
@@ -81,6 +82,8 @@ export const BUILTIN_PRICES: PriceTable = {
 
     // OpenAI GPT / Codex（https://openai.com/api/pricing ，2026-11-27 核对）
     // 无单独缓存写价，write5m = write1h = input。
+    // gpt-6.2-astra 官方 >272k 输入另有长上下文价（16 / 60），此处取标准档；价格取自第三方汇总（2026-12-09 核对，多源一致）
+    p('gpt-6.2-astra', 'GPT-6.2 Astra', 8, 8, 8, 0.4, 40),
     p('gpt-6.2-sol', 'GPT-6.2 Sol', 2, 2, 2, 0.1, 10),
     p('gpt-6.1-sol', 'GPT-6.1 Sol', 2, 2, 2, 0.1, 10),
     p('gpt-6.1-terra', 'GPT-6.1 Terra', 1, 1, 1, 0.05, 5),
@@ -126,6 +129,12 @@ export const BUILTIN_PRICES: PriceTable = {
     // deepseek-v4-flash 是旧名，按 deepseek-flash 计费。
     p('deepseek-flash', 'DeepSeek V4.1 Flash', 0.3, 0.3, 0.3, 0.006, 1.2),
     p('deepseek-v4-pro', 'DeepSeek V4 Pro', 1.32, 1.32, 1.32, 0.044, 3.96),
+
+    // 智谱 GLM（Z.ai 标价，第三方汇总 2026-12-09 核对，多源一致）：5.2 / 5.3 / 5.4 同价，无单独缓存写价，write5m = write1h = input。
+    // glm-*-flash 等免费 / 轻量档未收录，按未计价处理。
+    p('glm-5.4', 'GLM-5.4', 1.4, 1.4, 1.4, 0.26, 4.4),
+    p('glm-5.3', 'GLM-5.3', 1.4, 1.4, 1.4, 0.26, 4.4),
+    p('glm-5.2', 'GLM-5.2', 1.4, 1.4, 1.4, 0.26, 4.4),
   ],
 };
 
@@ -164,7 +173,7 @@ export function modelKey(raw: string | null | undefined): string | null {
     .replace(/-(?:low|medium|high|xhigh|max)$/, '')
     .replace(/(?:-(?:preview|exp|latest|chat-latest|00\d|\d{4}-\d{2}-\d{2}|\d{2}-\d{2}|\d{8}))+$/, '');
 
-  const gpt = /^gpt-(\d+(?:\.\d+)?)(?:-(sol|terra|luna|mini|nano|codex))?$/.exec(cleaned);
+  const gpt = /^gpt-(\d+(?:\.\d+)?)(?:-(astra|sol|terra|luna|mini|nano|codex))?$/.exec(cleaned);
   if (gpt) {
     const id = gpt[2] ? `gpt-${gpt[1]}-${gpt[2]}` : `gpt-${gpt[1]}`;
     return MODEL_KEY_ALIASES[id] ?? id;
@@ -172,6 +181,10 @@ export function modelKey(raw: string | null | undefined): string | null {
 
   const deepseek = /^(?:deepseek-(?:official|account)\/)?(deepseek-(?:v\d+(?:\.\d+)?-)?(?:flash|pro))(?:-\d{4})?$/.exec(cleaned);
   if (deepseek) return MODEL_KEY_ALIASES[deepseek[1]] ?? deepseek[1];
+
+  // 只认价格表里收录的 GLM-5.x 主档（glm-5.2 / 5.3 / 5.4），flash 等轻量档与旧版返回 null
+  const glm = /^(?:zai\/|zhipu\/)?(glm-5\.[2-4])$/.exec(cleaned);
+  if (glm) return glm[1]!;
 
   const gemini = /^gemini-(\d+(?:\.\d+)?)-(neon|carbon|argon|hydrogen|pro|flash|flash-lite)$/.exec(cleaned);
   if (gemini) {

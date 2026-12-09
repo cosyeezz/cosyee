@@ -250,7 +250,7 @@ describe('createLedger 服务', () => {
         allocated: true,
       });
 
-      // 6) kirocli / k1：1 次 credits 请求（花费计 0，不计入未计价，累加 credits）
+      // 6) kirocli / k1：1 次 credits 请求（模型有定价照价折算等效花费，不计入未计价，累加 credits）
       svc.sink.record({
         ...baseReq,
         backend: 'kirocli',
@@ -310,7 +310,7 @@ describe('createLedger 服务', () => {
       expect(agyNode.unpricedRequests).toBe(1);
       expect(agyNode.costUsd).toBeGreaterThan(0);
 
-      // kirocli 节点：花费 0、未计价 0、credits 1.25
+      // kirocli 节点：未计价 0、credits 1.25（该请求 token 为 0，照价折算也是 0；积分请求照价折算见下一个用例）
       const kiroNode = s7.tree[2]!;
       expect(kiroNode.costUsd).toBe(0);
       expect(kiroNode.unpricedRequests).toBe(0);
@@ -370,6 +370,52 @@ describe('createLedger 服务', () => {
         daily: [],
         tree: [],
       });
+    } finally {
+      svc.close();
+    }
+  });
+
+  it('summary 积分请求：模型有定价照价折算等效花费，无定价记 0 且不算未计价', () => {
+    const nowLocal = new Date(2026, 11, 9, 15, 0, 0).getTime();
+    const at = new Date(2026, 11, 9, 10, 0, 0).getTime();
+    const svc = createLedger({ path: ':memory:', prices: () => BUILTIN_PRICES, accountInfo: () => null, now: () => nowLocal });
+    const base = {
+      session: 's1',
+      layer: 'delegate' as const,
+      agent: null,
+      toolUseId: null,
+      effort: null,
+      backend: 'codebuddy' as const,
+      account: 'cb1',
+      accountKind: 'subscription' as const,
+      at,
+      input: 1_000_000,
+      create5m: 0,
+      create1h: 0,
+      read: 0,
+      output: 0,
+      reasoning: 0,
+      fast: false,
+      usGeo: false,
+      estimated: false,
+      allocated: false,
+    };
+    try {
+      // 同模型：一条记了积分、一条没记，等效花费相同
+      svc.sink.record({ ...base, id: 'cb_credit', model: 'deepseek-v4.1-flash', credits: 2 });
+      svc.sink.record({ ...base, id: 'cb_plain', model: 'deepseek-v4.1-flash' });
+      // 无定价模型 + 积分：花费 0、不计未计价
+      svc.sink.record({ ...base, id: 'cb_free', model: 'hy4flash-free', credits: 1 });
+
+      const s = svc.summary('1d');
+      const cb = s.tree[0]!;
+      expect(cb.requests).toBe(3);
+      expect(cb.unpricedRequests).toBe(0);
+      expect(cb.credits).toBe(3);
+      const models = Object.fromEntries(cb.accounts[0]!.models.map((m) => [m.model, m]));
+      expect(models['deepseek-v4.1-flash']!.costUsd).toBeCloseTo(0.6, 6); // 2 × 1M × $0.3/M
+      expect(models['hy4flash-free']!.costUsd).toBe(0);
+      expect(models['hy4flash-free']!.unpricedRequests).toBe(0);
     } finally {
       svc.close();
     }

@@ -214,6 +214,29 @@ export function resolveNode(s: LedgerSummary, key: OverviewKey, metric: Overview
   return null;
 }
 
+/**
+ * 节点的积分按口径拆开：CodeBuddy 积分（可折人民币）与其它后端的 credits（Kiro），两者单位不同不能相加。
+ * 全部节点从各后端合计里分别取，其余节点随所属后端。
+ */
+export function creditSplit(s: LedgerSummary, node: Pick<OverviewNode, 'level' | 'backend' | 'totals'>): {
+  codebuddy: number;
+  other: number;
+} {
+  const round = (n: number) => Math.round(n * 100) / 100;
+  if (node.level === 'all') {
+    let codebuddy = 0;
+    let other = 0;
+    for (const b of s.tree) {
+      const c = b.credits ?? 0;
+      if (b.backend === 'codebuddy') codebuddy += c;
+      else other += c;
+    }
+    return { codebuddy: round(codebuddy), other: round(other) };
+  }
+  const c = round(node.totals.credits ?? 0);
+  return node.backend === 'codebuddy' ? { codebuddy: c, other: 0 } : { codebuddy: 0, other: c };
+}
+
 /** 「MM/DD」 */
 export function dayLabel(day: string): string {
   const [, m, d] = day.split('-');

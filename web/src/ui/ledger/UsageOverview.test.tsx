@@ -5,7 +5,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import type { LedgerSummary } from '@cosyee/shared';
 import { api } from '../../core/api';
 import { mockLedgerSummary } from '../../dev/ledger-summary-mock';
-import { ALL_KEY, accountKey, backendKey, cacheHitRate, modelKey, resolveNode } from './overviewModel';
+import { ALL_KEY, accountKey, backendKey, cacheHitRate, creditSplit, modelKey, resolveNode } from './overviewModel';
 import { UsageOverview } from './UsageOverview';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -51,6 +51,14 @@ describe('overviewModel', () => {
     const m = resolveNode(s, modelKey('codebuddy', 'cb-sky', 'deepseek-v4.1-flash'), 'requests')!;
     expect(m.level).toBe('model');
     expect(m.parts.every((p) => p.nodeKey === null)).toBe(true);
+  });
+
+  it('积分按口径拆开：CodeBuddy 积分与 Kiro credits 不相加', () => {
+    const s2 = structuredClone(s);
+    s2.tree.find((b) => b.backend === 'codebuddy')!.credits = 12.5;
+    const kiro = s2.tree.find((b) => b.backend === 'kirocli')?.credits ?? 0;
+    expect(creditSplit(s2, resolveNode(s2, ALL_KEY, 'requests')!)).toEqual({ codebuddy: 12.5, other: Math.round(kiro * 100) / 100 });
+    expect(creditSplit(s2, resolveNode(s2, backendKey('codebuddy'), 'requests')!)).toEqual({ codebuddy: 12.5, other: 0 });
   });
 
   it('不存在的节点返回 null；缓存命中率口径', () => {
