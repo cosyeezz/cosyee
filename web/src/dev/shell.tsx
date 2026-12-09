@@ -462,6 +462,18 @@ const devTools = [
 
 // 会话行账号演示（?acct=switching）：把模拟数据里的账号名换成账号 id，行上显示账号名；switching 时 s1 显示「切换中 → 工作账号」
 const DEV_ACCT_Q = new URLSearchParams(location.search).get('acct');
+/** &evolve=1：侧栏「自我优化」组带几条阶段会话；&evolve=focus：再模拟从 Skill 面板最大化打开其中一条 */
+const DEV_EVOLVE_Q = new URLSearchParams(location.search).get('evolve');
+const devStage = (id: string, title: string, target: string, stage: 'struct' | 'effect' | 'cases', ago: number): SessionSummary => ({
+  id, cwd: `C:/Users/dev/.cosyee/evolve/skill-opt/${target.replace(/:/g, '__')}`, title,
+  lastActiveAt: Date.now() - ago * 60_000, dot: null, pinned: null, hidden: true, skillOpt: { target, stage },
+});
+const DEV_STAGES: SessionSummary[] = DEV_EVOLVE_Q ? [
+  devStage('evo-h1', '/cosyee:evolve skill:skill:cosyee:hello stage:struct', 'skill:cosyee:hello', 'struct', 5),
+  devStage('evo-h2', '补用例', 'skill:cosyee:hello', 'cases', 40),
+  devStage('evo-e1', '/cosyee:evolve skill:skill:cosyee:evolve stage:effect', 'skill:cosyee:evolve', 'effect', 90),
+  devStage('evo-b1', '', 'skill:cosyee:browser', 'struct', 300),
+] : [];
 const DEV_ACCT_IDS: Record<string, string> = { 个人: 'a', 工作: 'b' };
 function withDevAcct(s: SessionSummary): SessionSummary {
   if (!DEV_ACCT_Q || !s.account || !DEV_ACCT_IDS[s.account]) return s;
@@ -485,7 +497,8 @@ export default function ShellDev() {
   }));
   const [pins, setPins] = useState<SessionSummary[]>(() => mockPinned().map(withDevAcct));
   const [deleted, setDeleted] = useState<DeletedSession[]>(mockDeleted);
-  const [currentId, setCurrentId] = useState<string | null>('s1');
+  const [currentId, setCurrentId] = useState<string | null>(DEV_EVOLVE_Q === 'focus' ? 'evo-h1' : 's1');
+  const [devFocus, setDevFocus] = useState<string | null>(DEV_EVOLVE_Q === 'focus' ? 'evo-h1' : null);
   const [collapsed, setCollapsed] = useState(false);
   const [signedIn] = useState(true);
 
@@ -498,7 +511,7 @@ export default function ShellDev() {
   const sessions = sessionsByWs[currentWs] ?? mockSessionsFor(currentWs);
   // 侧栏按工作空间分组，所以给它所有工作空间的会话
   const allSessions = useMemo(
-    () => workspaces.flatMap((w) => sessionsByWs[w.path] ?? mockSessionsFor(w.path)).map(withDevAcct),
+    () => [...workspaces.flatMap((w) => sessionsByWs[w.path] ?? mockSessionsFor(w.path)), ...DEV_STAGES].map(withDevAcct),
     [workspaces, sessionsByWs],
   );
   const current = useMemo(
@@ -516,6 +529,7 @@ export default function ShellDev() {
 
   const selectSession = (id: string) => {
     setCurrentId(id);
+    if (id !== devFocus) setDevFocus(null);
     // 查看后清除蓝点
     updateSessions((l) => l.map((s) => (s.id === id && s.dot === 'unread' ? { ...s, dot: null } : s)));
   };
@@ -670,6 +684,7 @@ export default function ShellDev() {
       sidebarCollapsed={narrow ? drawer !== 'left' : collapsed}
       onToggleSidebar={() => (narrow ? setDrawer('left') : setCollapsed((v) => !v))}
       onNewSession={() => setCurrentId(null)}
+      newSessionDisabled={!!current?.skillOpt}
       contextCollapsed={narrow ? drawer !== 'right' : ctxCollapsed}
       onToggleContext={() => (narrow ? setDrawer('right') : setCtxCollapsed((v) => !v))}
       sidebar={
@@ -679,6 +694,7 @@ export default function ShellDev() {
           pinned={pins}
           deleted={deleted}
           currentSessionId={currentId}
+          evolveFocusId={devFocus}
           account={signedIn ? mockAccount : null}
           onNewSession={() => setCurrentId(null)}
           onCollapse={() => (narrow ? setDrawer(null) : setCollapsed(true))}

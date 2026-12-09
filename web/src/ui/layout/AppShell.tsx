@@ -16,6 +16,8 @@ export interface AppShellProps {
   onToggleSidebar: () => void;
   /** 侧栏收起时顶部左侧的新建会话按钮（在展开按钮右边）；不传就不显示 */
   onNewSession?: () => void;
+  /** 新建会话按钮置灰（自我优化阶段会话里不能新建） */
+  newSessionDisabled?: boolean;
   /** 右侧上下文栏收起（收起按钮在面板里，展开按钮在顶部右侧） */
   contextCollapsed?: boolean;
   onToggleContext?: () => void;
@@ -32,7 +34,7 @@ export interface AppShellProps {
 }
 
 export function AppShell({
-  sidebar, header, main, context, sidebarCollapsed, hideSidebar = false, onToggleSidebar, onNewSession, contextCollapsed = false, onToggleContext,
+  sidebar, header, main, context, sidebarCollapsed, hideSidebar = false, onToggleSidebar, onNewSession, newSessionDisabled = false, contextCollapsed = false, onToggleContext,
   topActions, narrow = false, onDismiss, bottom, lead,
 }: AppShellProps) {
   const centerRef = useRef<HTMLDivElement>(null);
@@ -71,7 +73,8 @@ export function AppShell({
                   type="button"
                   className="cz-shell__expand"
                   onClick={onNewSession}
-                  title="新建会话"
+                  disabled={newSessionDisabled}
+                  title={newSessionDisabled ? '自我优化会话里不能新建会话' : '新建会话'}
                   aria-label="新建会话"
                 >
                   <Icon name="new-chat" size={18} />

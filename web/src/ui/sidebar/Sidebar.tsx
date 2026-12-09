@@ -2,7 +2,7 @@
 // 工作空间的选择在新会话的输入框左下角（WorkspaceMenu），不在侧栏里。
 // 批量操作放在各自区块的标题行上（悬停出现）：工作空间组头 = 删除这一组的全部会话；已删除标题 = 全部恢复 / 全部永久删除。
 // 受控组件，数据与回调全部来自 props；搜索词是纯界面状态，留在组件内。
-import { Fragment, memo, Suspense, useCallback, useEffect, useMemo, useState, type CSSProperties, type ReactNode } from 'react';
+import { Fragment, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import type { Account, ApiModelMap, DeletedSession, SessionSummary, Workspace } from '@cosyee/shared';
 import { useVisibleInterval } from '../../core/visibility';
 import { scheduleIdle } from '../../core/idle';
@@ -20,7 +20,7 @@ import { SearchRow } from './SearchRow';
 import { SessionCardProvider, useSessionCard } from './SessionCard';
 import { SessionRow } from './SessionRow';
 import type { RowAccountMenu } from './SessionRowMenu';
-import { collabGroup, displayTitle, evolveGroup, excludeHidden, excludePinned, filterByTitle, groupByWorkspace, isCollabSession, nestAcross, originChains, relatedCount, relatedDeleteText, samePath, sessionIsRunning, type DeletePreview, type OriginNest, type SubGroup, workspaceName } from './sidebarUtil';
+import { collabGroup, displayTitle, EVOLVE_GROUP_KEY, evolveGroup, evolveSubKeys, excludeHidden, excludePinned, filterByTitle, groupByWorkspace, idsByCwd, isCollabSession, nestAcross, originChains, relatedCount, relatedDeleteText, samePath, sessionIsRunning, type DeletePreview, type OriginNest, type SubGroup, workspaceName } from './sidebarUtil';
 import { usePendingSelect } from './usePendingSelect';
 import { LiquidCapsule } from '../motion/LiquidCapsule';
 import './Sidebar.css';
@@ -44,6 +44,11 @@ export interface SidebarProps {
   remote?: boolean;
   /** 本机跨机协作目录：「跨机协作」组头悬停显示 */
   collabDir?: string | null;
+  /**
+   * 从 Skill 面板最大化打开的阶段会话 id：「自我优化」组只展开到它所在的阶段并选中它，其余分组全部折叠；
+   * 回到普通会话时恢复进入前的折叠状态
+   */
+  evolveFocusId?: string | null;
   onNewSession: () => void;
   onCollapse: () => void;
   onSelectSession: (id: string) => void;
@@ -79,6 +84,7 @@ export const Sidebar = memo(function Sidebar({
   accountVersion = 0,
   remote = false,
   collabDir = null,
+  evolveFocusId = null,
   onNewSession,
   onCollapse,
   onSelectSession,
@@ -95,8 +101,10 @@ export const Sidebar = memo(function Sidebar({
   onPurgeSessions,
 }: SidebarProps) {
   const [query, setQuery] = useState('');
-  /** 被折叠的工作空间分组（路径）；默认全部展开。搜索时一律展开，免得匹配的会话被藏起来 */
-  const [folded, setFolded] = useState<string[]>([]);
+  /** 被折叠的分组（工作空间路径 / 虚拟组键）；默认只折叠「自我优化」，其余展开。搜索时一律展开，免得匹配的会话被藏起来 */
+  const [folded, setFolded] = useState<string[]>([EVOLVE_GROUP_KEY]);
+  /** 「自我优化」里展开的子组键；默认全部折叠，不持久化，刷新后回到折叠 */
+  const [openSubs, setOpenSubs] = useState<string[]>([]);
   const [now, setNow] = useState(() => Date.now());
   useVisibleInterval(() => setNow(Date.now()), TIME_TICK_MS);
 
@@ -162,6 +170,42 @@ export const Sidebar = memo(function Sidebar({
       setFolded((f) => (f.some((p) => samePath(p, path)) ? f.filter((p) => !samePath(p, path)) : [...f, path])),
     [],
   );
+  const toggleSub = useCallback(
+    (key: string) => setOpenSubs((keys) => (keys.includes(key) ? keys.filter((k) => k !== key) : [...keys, key])),
+    [],
+  );
+
+  const stageOf = (id: string | null) => (id ? sessions.find((x) => x.id === id)?.skillOpt ?? null : null);
+  /** 当前是自我优化阶段会话：不能在这里新建会话 */
+  const inStage = !!currentSessionId && (currentSessionId === evolveFocusId || !!stageOf(currentSessionId));
+  // 从 Skill 面板打开阶段会话：只展开「自我优化」到它所在的阶段，其余分组全部折叠；会话列表还没带上它时等列表到了再展开
+  const focusOpt = stageOf(evolveFocusId);
+  const focusKey = focusOpt ? evolveSubKeys(focusOpt).join('|') : null;
+  const groupPaths = useRef<string[]>([]);
+  groupPaths.current = groups.map((g) => g.path);
+  const beforeFocus = useRef<{ folded: string[]; openSubs: string[] } | null>(null);
+  useEffect(() => {
+    if (!focusKey) return;
+    if (!beforeFocus.current) beforeFocus.current = { folded, openSubs };
+    setFolded(groupPaths.current.filter((p) => p !== EVOLVE_GROUP_KEY));
+    setOpenSubs(focusKey.split('|'));
+  }, [focusKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  // 回到普通会话（不再是面板打开的、也不是别的阶段会话）时恢复进入前的折叠状态
+  useEffect(() => {
+    if (inStage || evolveFocusId || !beforeFocus.current) return;
+    setFolded(beforeFocus.current.folded);
+    setOpenSubs(beforeFocus.current.openSubs);
+    beforeFocus.current = null;
+  }, [inStage, evolveFocusId]);
+
+  /** 「自我优化」组与子组批量删除：阶段会话可能分在不同目录，按目录分批调用 */
+  const deleteAcross = (list: SessionSummary[], ids: string[]) => {
+    for (const [cwd, part] of idsByCwd(list, ids)) onDeleteSessions(cwd, part);
+  };
+  const previewAcross = onPreviewDelete && ((list: SessionSummary[]) => async (ids: string[]) => {
+    const parts = await Promise.all(idsByCwd(list, ids).map(([cwd, part]) => onPreviewDelete(cwd, part)));
+    return parts.some((r) => r === null) ? null : { related: parts.reduce((n, r) => n + r!.related, 0) };
+  });
 
   const rowProps = { now, onSelect: selectSession, onTogglePin, onDelete: onDeleteSession, onPreviewDelete, account: rowAccount, onLocate: onLocateSession };
   /** 一行会话 + 展开时收在它下面的原会话链；置顶区传 workspaceLabel */
@@ -200,20 +244,37 @@ export const Sidebar = memo(function Sidebar({
 
   /** 组内子组（「自我优化」逐层：大类 > 对象 > 阶段）：每层下面的内容缩进一级，左侧一条淡缩进线；最下一层列会话 */
   const renderSub = (groupPath: string, sub: SubGroup): ReactNode => {
-    const subOpen = searching || !folded.includes(sub.key);
+    const subOpen = searching || openSubs.includes(sub.key);
+    const canDelete = sub.sessions.length > 0;
     return (
       <div key={sub.key} className="cz-sidebar__sub" role="group" aria-label={sub.name}>
-        <button
-          type="button"
-          className="cz-sidebar__group-head cz-sidebar__sub-head"
-          onClick={() => toggleGroup(sub.key)}
-          aria-expanded={subOpen}
-          title={sub.name}
-        >
-          <span className="cz-sidebar__group-name">{sub.name}</span>
-          <span className="cz-sidebar__sub-count">{sub.sessions.length}</span>
-          <Icon name={subOpen ? 'chevron-down' : 'chevron-right'} size={14} />
-        </button>
+        <div className={`cz-sidebar__group-bar${canDelete ? ' has-actions' : ''}`}>
+          <button
+            type="button"
+            className="cz-sidebar__group-head cz-sidebar__sub-head"
+            onClick={() => toggleSub(sub.key)}
+            aria-expanded={subOpen}
+            title={sub.name}
+          >
+            <span className="cz-sidebar__group-name">{sub.name}</span>
+            <span className="cz-sidebar__sub-count">{sub.sessions.length}</span>
+            <Icon name={subOpen ? 'chevron-down' : 'chevron-right'} size={14} />
+          </button>
+          {canDelete && (
+            <div className="cz-sidebar__actions">
+              <GroupDeleteButton
+                name={sub.name}
+                scope="分组"
+                sessions={sub.sessions}
+                searching={searching}
+                pinnedHere={0}
+                deleteChain={groupDeleteChain}
+                preview={previewAcross?.(sub.sessions)}
+                onConfirm={(ids) => deleteAcross(sub.sessions, ids)}
+              />
+            </div>
+          )}
+        </div>
         {subOpen && (sub.subs
           ? <div className="cz-sidebar__tree">{sub.subs.map((child) => renderSub(groupPath, child))}</div>
           : (
@@ -230,7 +291,13 @@ export const Sidebar = memo(function Sidebar({
       <div className="cz-sidebar">
         {/* 顶部：新建会话 + 收起，同一行 */}
         <div className="cz-sidebar__top">
-          <button type="button" className="cz-sidebar__nav cz-sidebar__nav--new" onClick={onNewSession}>
+          <button
+            type="button"
+            className="cz-sidebar__nav cz-sidebar__nav--new"
+            onClick={onNewSession}
+            disabled={inStage}
+            title={inStage ? '自我优化会话里不能新建会话' : undefined}
+          >
             <Icon name="new-chat" size={16} className="cz-sidebar__new-icon" />
             <span>新建会话</span>
           </button>
@@ -261,7 +328,9 @@ export const Sidebar = memo(function Sidebar({
           groups.map((g) => {
             const open = searching || !folded.some((p) => samePath(p, g.path));
             const deletable = underPinned.size > 0 ? g.sessions.filter((x) => !underPinned.has(x.id)) : g.sessions;
-            const canDelete = !g.virtual && deletable.length > 0;
+            // 虚拟组里只有「自我优化」能整组删（阶段会话不在置顶区，不用去掉置顶）；「跨机协作」不能
+            const evolve = g.path === EVOLVE_GROUP_KEY;
+            const canDelete = (!g.virtual || evolve) && deletable.length > 0;
             return (
               <section key={g.path} className="cz-sidebar__group" aria-label={g.name}>
                 <div className={`cz-sidebar__group-bar${canDelete ? ' has-actions' : ''}`}>
@@ -278,7 +347,18 @@ export const Sidebar = memo(function Sidebar({
                   </button>
                   {canDelete && (
                     <div className="cz-sidebar__actions">
-                      <GroupDeleteButton
+                      {evolve ? (
+                        <GroupDeleteButton
+                          name={g.name}
+                          scope="分组"
+                          sessions={g.sessions}
+                          searching={searching}
+                          pinnedHere={0}
+                          deleteChain={groupDeleteChain}
+                          preview={previewAcross?.(g.sessions)}
+                          onConfirm={(ids) => deleteAcross(g.sessions, ids)}
+                        />
+                      ) : <GroupDeleteButton
                         name={g.name}
                         sessions={deletable}
                         searching={searching}
@@ -288,7 +368,7 @@ export const Sidebar = memo(function Sidebar({
                         onConfirm={(ids) => underPinned.size
                           ? onDeleteSessions(g.path, ids, [...underPinned])
                           : onDeleteSessions(g.path, ids)}
-                      />
+                      />}
                     </div>
                   )}
                 </div>
@@ -421,8 +501,10 @@ function CollapseButton({ onCollapse }: { onCollapse: () => void }) {
  * 工作空间组头上的「删除全部会话」：只删这一组里当前显示的会话（已去掉置顶；搜索时只是匹配的那些），
  * 移到「已删除」可以恢复；执行中的会话跳过。批量操作必须经过气泡确认，不能双击跳过。
  */
-function GroupDeleteButton({ name, sessions, searching, pinnedHere, deleteChain, preview, onConfirm }: {
+function GroupDeleteButton({ name, scope = '工作空间', sessions, searching, pinnedHere, deleteChain, preview, onConfirm }: {
   name: string;
+  /** 提示里怎么称呼这一组：工作空间组头用「工作空间」，「自我优化」及其子组用「分组」 */
+  scope?: '工作空间' | '分组';
   sessions: SessionSummary[];
   searching: boolean;
   /** 这个工作空间被置顶的会话数（不在组里显示，也不会被删） */
@@ -443,7 +525,7 @@ function GroupDeleteButton({ name, sessions, searching, pinnedHere, deleteChain,
   return (
     <ConfirmActionButton
       icon="trash"
-      label={searching ? '删除此工作空间中匹配的会话' : '删除此工作空间的全部会话'}
+      label={searching ? `删除此${scope}中匹配的会话` : `删除此${scope}的全部会话`}
       confirmText={searching ? `删除「${name}」中匹配的 ${ids.length} 个会话？` : `删除「${name}」的全部 ${ids.length} 个会话？`}
       note={notes.join('；')}
       confirmLabel="全部删除"

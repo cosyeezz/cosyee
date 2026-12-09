@@ -2730,6 +2730,10 @@ export function MainApp() {
   if (!stageView && (overlayUsage?.skills || !evolveOpen)) evolveSkillsRef.current = overlayUsage?.skills;
   /** 阶段对话嵌在自我优化面板 Skill 页右栏：会话列渲染进面板，主界面这一块留空 */
   const stageDocked = !!evolveOpen && stageView?.mode === 'dock' && sel?.id === stageView.sessionId;
+  /** 当前打开的是自我优化阶段会话：新建会话按钮置灰 */
+  const inStageSession = !!sel && (stageView?.sessionId === sel.id || !!current?.skillOpt);
+  /** 从 Skill 面板最大化打开的阶段会话：侧栏只展开「自我优化」到它所在的阶段 */
+  const evolveFocusId = stageView?.mode === 'full' && sel?.id === stageView.sessionId ? stageView.sessionId : null;
 
   const main = !cwd ? (
     <div className="cz-app__empty">
@@ -2977,6 +2981,7 @@ export function MainApp() {
           else setCollapsed((v) => !v);
         }}
         onNewSession={newSession}
+        newSessionDisabled={inStageSession}
         contextCollapsed={narrow ? drawer !== 'right' : ctxCollapsed}
         onToggleContext={() => (narrow ? setDrawer((d) => (d === 'right' ? null : 'right')) : setCtxCollapsed((v) => !v))}
         topActions={!hasTitlebar ? (
@@ -3135,6 +3140,7 @@ export function MainApp() {
             accountVersion={accountVersion}
             remote={boot?.remote ?? false}
             collabDir={collabDir}
+            evolveFocusId={evolveFocusId}
             onNewSession={onSidebarNewSession}
             onCollapse={onSidebarCollapse}
             onSelectSession={onSidebarSelectSession}

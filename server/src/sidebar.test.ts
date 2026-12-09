@@ -690,6 +690,18 @@ describe('HTTP 接口', () => {
     expect((await post('/api/sessions/delete-many', { ids: [A] })).status).toBe(400);
   });
 
+  it('批量删除能删自我优化阶段会话（隐藏会话不在 list 里）', async () => {
+    const S = '44444444-5555-4666-8777-888888888888';
+    putSession(S, wsDir);
+    srv.store.setSkillOptSession(S, { target: 'skill:cosyee:hello', stage: 'struct' });
+    expect((await get(`/api/sessions?cwd=${encodeURIComponent(wsDir)}`)).map((s: { id: string }) => s.id)).not.toContain(S);
+    expect(await (await post('/api/sessions/delete-preview', { cwd: wsDir, ids: [S] })).json()).toEqual({ related: 0 });
+    const r = await (await post('/api/sessions/delete-many', { cwd: wsDir, ids: [S] })).json();
+    expect(r).toMatchObject({ deleted: 1, skipped: 0, deletedIds: [S] });
+    expect((await get('/api/deleted')).map((d: { id: string }) => d.id)).toContain(S);
+    await post('/api/deleted/purge', { ids: [S] });
+  });
+
   it('打开文件夹：只接受工作空间列表里的路径', async () => {
     expect((await post('/api/workspaces/reveal', { path: tmp })).status).toBe(404);
     expect(revealed).toEqual([]);

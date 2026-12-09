@@ -151,6 +151,7 @@
 .cz-shell__expand--right { margin-left: 0; margin-right: -4px; }
 .cz-shell__expand[aria-pressed="true"] { background: color-mix(in srgb, var(--text) 10%, transparent); color: var(--text); border-color: var(--border-strong); }
 .cz-shell__expand:hover { background: var(--bg-hover); color: var(--text); border-color: var(--border-strong); }
+.cz-shell__expand:disabled { opacity: .4; cursor: not-allowed; background: var(--bg-elev); color: var(--text-2); border-color: var(--border); }
 .cz-shell__main {
   flex: 1 1 0;
   min-height: 0;

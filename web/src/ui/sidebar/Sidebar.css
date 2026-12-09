@@ -59,6 +59,9 @@
 /* 新建会话图标：默认跟文字同色（白），悬停整行时才变橙 */
 .cz-sidebar__new-icon { color: var(--text); transition: color var(--dur-fast) var(--ease); }
 .cz-sidebar__nav--new:hover .cz-sidebar__new-icon { color: var(--new-chat); }
+/* 自我优化阶段会话里不能新建会话：整行置灰，悬停不再变亮 */
+.cz-sidebar__top .cz-sidebar__nav--new:disabled { color: var(--text-3); opacity: .55; cursor: not-allowed; background: transparent; }
+.cz-sidebar__nav--new:disabled .cz-sidebar__new-icon { color: inherit; }
 .cz-sidebar__nav--input,
 .cz-sidebar__nav--input:hover { background: var(--bg-hover); cursor: text; }
 .cz-sidebar__nav--input:focus-within { box-shadow: inset 0 0 0 1px var(--field-focus-border); }

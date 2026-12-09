@@ -173,6 +173,24 @@ function targetShortName(target: string): string {
   return rest.slice(rest.lastIndexOf(':') + 1) || target;
 }
 
+/** 阶段会话所在的各层子组折叠键：[大类, 对象, 阶段] */
+export function evolveSubKeys(opt: NonNullable<SessionSummary['skillOpt']>): [string, string, string] {
+  const target = EVOLVE_GROUP_KEY + opt.target;
+  return [EVOLVE_GROUP_KEY + opt.target.split(':')[0], target, `${target}#${opt.stage}`];
+}
+
+/** 按 cwd 拆开会话 id：批量删除接口一次只认一个目录，「自我优化」子组里的阶段会话可能分在不同目录 */
+export function idsByCwd(sessions: readonly Pick<SessionSummary, 'id' | 'cwd'>[], ids: readonly string[]): [string, string[]][] {
+  const want = new Set(ids);
+  const out = new Map<string, string[]>();
+  for (const s of sessions) {
+    if (!want.has(s.id)) continue;
+    const key = [...out.keys()].find((k) => samePath(k, s.cwd)) ?? s.cwd;
+    out.set(key, [...(out.get(key) ?? []), s.id]);
+  }
+  return [...out];
+}
+
 /** 按 keyOf 把已排好序的会话分子组，子组顺序 = 子组里最新会话的顺序 */
 function bucket(list: readonly SessionSummary[], keyOf: (s: SessionSummary) => string, nameOf: (s: SessionSummary) => string): SubGroup[] {
   const out: SubGroup[] = [];
@@ -198,13 +216,13 @@ export function evolveGroup(sessions: readonly SessionSummary[], query = ''): Wo
     (a, b) => b.lastActiveAt - a.lastActiveAt,
   );
   const kindOf = (s: SessionSummary) => s.skillOpt!.target.split(':')[0];
-  const subs = bucket(list, (s) => EVOLVE_GROUP_KEY + kindOf(s), (s) => EVOLVE_KIND_LABEL[kindOf(s)] ?? kindOf(s));
+  const subs = bucket(list, (s) => evolveSubKeys(s.skillOpt!)[0], (s) => EVOLVE_KIND_LABEL[kindOf(s)] ?? kindOf(s));
   for (const kind of subs) {
-    kind.subs = bucket(kind.sessions, (s) => EVOLVE_GROUP_KEY + s.skillOpt!.target, (s) => targetShortName(s.skillOpt!.target));
+    kind.subs = bucket(kind.sessions, (s) => evolveSubKeys(s.skillOpt!)[1], (s) => targetShortName(s.skillOpt!.target));
     for (const target of kind.subs) {
       target.subs = bucket(
         target.sessions,
-        (s) => `${target.key}#${s.skillOpt!.stage}`,
+        (s) => evolveSubKeys(s.skillOpt!)[2],
         (s) => SKILL_STAGE_LABEL[s.skillOpt!.stage] ?? s.skillOpt!.stage,
       );
       target.sessions = target.subs.flatMap((g) => g.sessions);

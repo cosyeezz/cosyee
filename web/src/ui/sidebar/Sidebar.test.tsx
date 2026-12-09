@@ -306,25 +306,85 @@ describe('Sidebar', () => {
     expect(document.querySelector('section[aria-label="自我优化"] .cz-sidebar__tree')).toBeNull();
   });
 
-  it('自我优化组逐层显示 Skill > skill 名 > 阶段 > 会话，每层套一层缩进线容器，各层最新的在上、可折叠', () => {
-    const st = (id: string, title: string, target: string, stage: 'struct' | 'effect', at: number) =>
-      s(id, title, { hidden: true, lastActiveAt: at, skillOpt: { target, stage } });
+  const stage = (id: string, title: string, target: string, stg: 'struct' | 'effect', at: number, cwd = 'C:\\evo\\' + id) =>
+    s(id, title, { hidden: true, lastActiveAt: at, cwd, skillOpt: { target, stage: stg } });
+  const evolveSec = () => document.querySelector('section[aria-label="自我优化"]')!;
+  const subHeads = () => [...evolveSec().querySelectorAll('.cz-sidebar__sub-head .cz-sidebar__group-name')].map((n) => n.textContent);
+  const subHead = (name: string) =>
+    [...evolveSec().querySelectorAll<HTMLButtonElement>('.cz-sidebar__sub-head')].find((b) => b.querySelector('.cz-sidebar__group-name')!.textContent === name)!;
+
+  it('自我优化组逐层显示 Skill > skill 名 > 阶段 > 会话，每层套一层缩进线容器，各层最新的在上；默认整组与各子组都折叠', () => {
     mount(<Sidebar {...props({ sessions: [
-      st('a1', '/cosyee:evolve x', 'skill:cosyee:browser', 'struct', 10),
-      st('b1', '讨论', 'skill:user:foo', 'effect', 30),
+      stage('a1', '/cosyee:evolve x', 'skill:cosyee:browser', 'struct', 10),
+      stage('b1', '讨论', 'skill:user:foo', 'effect', 30),
     ] })} />);
-    const sec = document.querySelector('section[aria-label="自我优化"]')!;
-    const heads = () => [...sec.querySelectorAll('.cz-sidebar__sub-head .cz-sidebar__group-name')].map((n) => n.textContent);
-    expect(heads()).toEqual(['Skill', 'foo', '效果评估', 'browser', '结构检查']);
+    const head = evolveSec().querySelector<HTMLButtonElement>('.cz-sidebar__group-head')!;
+    expect(head.getAttribute('aria-expanded')).toBe('false');
+    expect(subHeads()).toEqual([]);
+    click(head);
+    expect(subHeads()).toEqual(['Skill']);
+    click(subHead('Skill'));
+    expect(subHeads()).toEqual(['Skill', 'foo', 'browser']);
+    click(subHead('foo'));
+    click(subHead('browser'));
+    expect(subHeads()).toEqual(['Skill', 'foo', '效果评估', 'browser', '结构检查']);
+    click(subHead('结构检查'));
     // 会话行在四层缩进线容器里：Skill 外一层、skill 名、阶段、会话列表
-    const row = sec.querySelector('[role="group"][aria-label="结构检查"] .cz-sidebar__row')!;
+    const row = evolveSec().querySelector('[role="group"][aria-label="结构检查"] .cz-sidebar__row')!;
     let depth = 0;
-    for (let el: Element | null = row; el && el !== sec; el = el.parentElement) if (el.classList.contains('cz-sidebar__tree')) depth++;
+    for (let el: Element | null = row; el && el !== evolveSec(); el = el.parentElement) if (el.classList.contains('cz-sidebar__tree')) depth++;
     expect(depth).toBe(4);
     expect(row.querySelector('.cz-sidebar__row-title')!.textContent).toBe('结构检查');
-    const browser = [...sec.querySelectorAll<HTMLButtonElement>('.cz-sidebar__sub-head')].find((b) => b.textContent?.startsWith('browser'))!;
-    act(() => browser.click());
-    expect(heads()).toEqual(['Skill', 'foo', '效果评估', 'browser']);
+    click(subHead('browser'));
+    expect(subHeads()).toEqual(['Skill', 'foo', '效果评估', 'browser']);
+  });
+
+  it('自我优化整组和每层子组都能删除本组会话：按目录分批调用，执行中的跳过', () => {
+    const onDeleteSessions = vi.fn();
+    mount(<Sidebar {...props({ onDeleteSessions, sessions: [
+      stage('a1', 'x', 'skill:cosyee:browser', 'struct', 10, 'C:\\evo\\browser'),
+      stage('a2', 'y', 'skill:cosyee:browser', 'effect', 20, 'C:\\evo\\browser'),
+      stage('b1', 'z', 'skill:cosyee:hello', 'struct', 30, 'C:\\evo\\hello'),
+      { ...stage('b2', 'w', 'skill:cosyee:hello', 'effect', 40, 'C:\\evo\\hello'), running: true },
+    ] })} />);
+    const confirm = (btn: Element) => {
+      click(btn);
+      act(() => { vi.advanceTimersByTime(CONFIRM_DELAY_MS + 1); });
+      click(document.querySelector('.cz-sidebar__confirm-btn--danger')!);
+    };
+    confirm(evolveSec().querySelector('.cz-sidebar__group-bar [aria-label="删除此分组的全部会话"]')!);
+    expect(onDeleteSessions.mock.calls).toEqual([['C:\\evo\\hello', ['b1']], ['C:\\evo\\browser', ['a2', 'a1']]]);
+    onDeleteSessions.mockClear();
+    click(evolveSec().querySelector('.cz-sidebar__group-head')!);
+    click(subHead('Skill'));
+    confirm(subHead('browser').parentElement!.querySelector('[aria-label="删除此分组的全部会话"]')!);
+    expect(onDeleteSessions.mock.calls).toEqual([['C:\\evo\\browser', ['a2', 'a1']]]);
+  });
+
+  it('从 Skill 面板打开阶段会话：只展开自我优化到它所在阶段并选中，其余分组折叠；回到普通会话恢复原来的折叠', () => {
+    const sessions = [
+      s('a', 'Alpha'),
+      stage('h1', '/cosyee:evolve hello', 'skill:cosyee:hello', 'struct', 30),
+      stage('e1', 'e', 'skill:cosyee:evolve', 'effect', 20),
+    ];
+    const el = (p: Partial<SidebarProps>) => <Sidebar {...props({ sessions, currentSessionId: 'a', ...p })} />;
+    mount(el({}));
+    expect(listTitles()).toEqual(['Alpha']);
+    act(() => root!.render(el({ currentSessionId: 'h1', evolveFocusId: 'h1' })));
+    expect(subHeads()).toEqual(['Skill', 'hello', '结构检查', 'evolve']);
+    expect(listTitles()).toEqual(['结构检查']);
+    expect(evolveSec().querySelector('.cz-sidebar__row.is-active .cz-sidebar__row-title')!.textContent).toBe('结构检查');
+    const newBtn = document.querySelector<HTMLButtonElement>('.cz-sidebar__nav--new')!;
+    expect(newBtn.disabled).toBe(true);
+    act(() => root!.render(el({ currentSessionId: 'a', evolveFocusId: null })));
+    expect(listTitles()).toEqual(['Alpha']);
+    expect(subHeads()).toEqual([]);
+    expect(newBtn.disabled).toBe(false);
+  });
+
+  it('当前会话是阶段会话时新建会话按钮置灰', () => {
+    mount(<Sidebar {...props({ sessions: [stage('h1', 'x', 'skill:cosyee:hello', 'struct', 1)], currentSessionId: 'h1' })} />);
+    expect(document.querySelector<HTMLButtonElement>('.cz-sidebar__nav--new')!.disabled).toBe(true);
   });
 
   it('跨机组可折叠、搜索时自动展开；置顶的跨机会话只出现在置顶区，副标题同样显示来源机器', () => {

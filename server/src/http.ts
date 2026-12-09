@@ -2537,6 +2537,13 @@ ${body.note.trim()}`;
       const rows = p === '/api/sessions/delete-preview' && body.single === true && ids.length === 1
         ? [await deps.sessions.get(ids[0]!, cwd)].filter((r): r is SessionSummary => r !== null)
         : (await deps.sessions.list(cwd)).filter((r) => selected.has(r.id));
+      // 自我优化阶段会话是隐藏会话，list() 不返回；侧栏「自我优化」组头批量删除时按 id 单独取
+      const found = new Set(rows.map((r) => r.id));
+      for (const id of ids) {
+        if (found.has(id) || !deps.store.getSkillOptSession(id)) continue;
+        const row = await deps.sessions.get(id, cwd);
+        if (row) rows.push(row);
+      }
       const exclude = new Set(body.excludeOrigins === undefined ? [] : needIds(body.excludeOrigins));
       const origins = await deps.trash.loadOrigins(rows, findTrashOrigin, exclude);
       if (p === '/api/sessions/delete-preview') {
