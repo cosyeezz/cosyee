@@ -7,13 +7,17 @@
 //   POST   /api/remote/:nodeId/connect      拉起系统 / 官方客户端；仅本机
 //   POST   /api/remote/:nodeId/action       {action} 安装 / 更新客户端、配置 SSH 密钥（后台任务）；open-accessibility 同步打开 Mac 的辅助功能设置；仅本机
 //   GET    /api/remote/:nodeId/rdp          下载 .rdp（目标是 Windows 时，远程打开页面也可用）
+//   GET    /api/remote/host/sessions        本机作为 Windows 被控端时各 RDP 会话的实时指标（RemoteHostSessions）；
+//                                           本机页面看全部，tailnet 里装了 Cosyee 的对端只看到自己发起的会话
+//   GET    /api/remote/outgoing             本机发起、正在进行的远程桌面会话及对端回报的指标（RemoteOutgoing）；仅本机
 
 /** rdp=远程桌面协议（mstsc / Windows App）；rustdesk=RustDesk 直连；vnc=macOS 屏幕共享；ssh=终端 */
 export type RemoteMethod = 'rdp' | 'rustdesk' | 'vnc' | 'ssh';
 
 /** 可在面板上点的操作 */
 /** open-accessibility：打开 macOS 系统设置 → 辅助功能（同步执行，不是后台任务） */
-export type RemoteAction = 'install-client' | 'update-client' | 'setup-ssh-key' | 'install-host' | 'open-accessibility';
+/** tune-host：Windows 被控端写入远程桌面流畅度优化项（UAC 提权，重启电脑后生效） */
+export type RemoteAction = 'install-client' | 'update-client' | 'setup-ssh-key' | 'install-host' | 'open-accessibility' | 'tune-host';
 
 export interface RemoteIssue {
   /** 机读代码：client-missing / client-outdated / port-closed / offline / credential-missing / ssh-key / not-local / unsupported / host-* */
@@ -49,6 +53,86 @@ export interface RemoteHostStatus {
   native: { name: string; enabled: boolean; port: number };
   /** mac：RustDesk 直连（Windows 连 Mac 需要） */
   rustdesk: { installed: boolean; version: string | null; directPort: boolean } | null;
+  /** windows：远程桌面流畅度优化项（注册表）；其它系统为 null */
+  tuning?: RemoteHostTuning | null;
+}
+
+/** 一项被控端优化：当前注册表值与 Cosyee 推荐值 */
+export interface RemoteTuningItem {
+  /** 注册表值名，如 DWMFRAMEINTERVAL */
+  key: string;
+  /** 展示名，如「帧率上限 60」 */
+  label: string;
+  /** 当前值；未设置为 null */
+  value: number | null;
+  want: number;
+  ok: boolean;
+}
+
+export interface RemoteHostTuning {
+  items: RemoteTuningItem[];
+  /** 全部达标 */
+  ok: boolean;
+  /** 本次进程里写入过、还没重启电脑：写入后值已达标，但要重启才生效 */
+  pendingReboot: boolean;
+}
+
+/** 连接质量等级：good=好 fair=一般 poor=差；idle=画面静止，没有可评估的帧 */
+export type RemoteQuality = 'good' | 'fair' | 'poor' | 'idle';
+
+/** 一个远程桌面会话的实时指标（Windows 被控端 RemoteFX 计数器）；读不到的项为 null */
+export interface RemoteSessionStats {
+  /** 计数器实例名，如 rdp-tcp 0 */
+  id: string;
+  /** 发起端的 Tailscale / 局域网地址；对不上时为 null */
+  clientIp: string | null;
+  /** 客户端请求的分辨率，如 3840x2160 */
+  resolution: string | null;
+  /** 实际输出帧率 */
+  fps: number | null;
+  /** 画面产生的帧率（输出 + 跳过） */
+  inputFps: number | null;
+  /** 因各方资源不足跳过的帧 / 秒 */
+  skipped: { client: number | null; network: number | null; server: number | null };
+  /** 平均编码耗时（毫秒） */
+  encodeMs: number | null;
+  /** 画质（0–100） */
+  frameQuality: number | null;
+  /** UDP 往返（毫秒）；走 TCP 时为 null */
+  rttMs: number | null;
+  /** 估算可用带宽（Kbps） */
+  bandwidthKbps: number | null;
+  /** 丢包率（%） */
+  lossPct: number | null;
+  /** 实际发送速率（Kbps） */
+  sentKbps: number | null;
+  /** 传输：udp / tcp */
+  transport: 'udp' | 'tcp' | null;
+  quality: RemoteQuality;
+  /** 采样时间（毫秒时间戳） */
+  at: number;
+}
+
+export interface RemoteHostSessions {
+  /** 本机能否采样（只有 Windows 被控端有 RemoteFX 计数器） */
+  supported: boolean;
+  sessions: RemoteSessionStats[];
+}
+
+/** 本机发起的一个远程桌面会话 */
+export interface RemoteOutgoingSession {
+  /** 对端 Tailscale 节点 ID；不在 tailnet 里为 null */
+  nodeId: string | null;
+  name: string;
+  host: string;
+  /** 对端回报的指标；对端没装 Cosyee、不是 Windows 或读取失败为 null */
+  stats: RemoteSessionStats | null;
+  /** 没有指标的原因（给悬停详情用） */
+  reason?: string;
+}
+
+export interface RemoteOutgoing {
+  sessions: RemoteOutgoingSession[];
 }
 
 export interface RemoteCheck {

@@ -132,6 +132,7 @@ function remoteActionLabel(action: RemoteAction, clientName?: string | null): st
   if (action === 'install-client') return `安装 ${name}`;
   if (action === 'update-client') return `更新 ${name}`;
   if (action === 'setup-ssh-key') return '配置密钥登录';
+  if (action === 'tune-host') return '开启流畅度优化';
   return '安装 RustDesk';
 }
 
@@ -1034,6 +1035,20 @@ export default function TailnetPanel({
                         {remoteCheck.hostStatus.rustdesk.installed
                           ? `RustDesk：已安装${remoteCheck.hostStatus.rustdesk.version ? ` ${remoteCheck.hostStatus.rustdesk.version}` : ''}，直连 ${remoteCheck.hostStatus.rustdesk.directPort ? '已开启' : '未开启'}`
                           : 'RustDesk：未安装'}
+                      </div>
+                    )}
+                    {remoteCheck.hostStatus.tuning && (
+                      <div className="cz-tn-tune" aria-label="远程桌面流畅度优化">
+                        <span className="cz-tn-tune__k">流畅度优化</span>
+                        {remoteCheck.hostStatus.tuning.items.map((t) => (
+                          <span
+                            key={t.key}
+                            className={`ui-badge${t.ok ? ' ui-badge--ok' : ''}`}
+                            title={`${t.key}：当前 ${t.value ?? '未设置'}，推荐 ${t.want}`}
+                          >
+                            {t.label}
+                          </span>
+                        ))}
                       </div>
                     )}
                   </>

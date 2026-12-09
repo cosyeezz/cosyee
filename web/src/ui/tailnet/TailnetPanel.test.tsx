@@ -911,5 +911,37 @@ describe('TailnetPanel', () => {
       expect(remoteAction).toHaveBeenCalledWith('n-home', 'install-client');
       expect(remoteCheck).toHaveBeenCalledTimes(2);
     });
+
+    it('本机 Windows 被控端显示流畅度优化徽标，点「开启流畅度优化」调用 tune-host', async () => {
+      const item = (key: string, value: number | null, want: number) => ({ key, label: key, value, want, ok: value === want });
+      const remoteCheck = vi.fn(async () =>
+        makeRemoteCheck({
+          hostStatus: {
+            native: { name: '远程桌面', enabled: true, port: 3389 },
+            rustdesk: null,
+            tuning: {
+              items: [item('DWMFRAMEINTERVAL', null, 15), item('ImageQuality', 2, 2)],
+              ok: false,
+              pendingReboot: false,
+            },
+          },
+          issues: [{ code: 'host-tuning', text: '远程桌面没有开启流畅度优化', action: 'tune-host' }],
+        }),
+      );
+      const remoteAction = vi.fn(async () => ({ ok: true as const, message: '正在写入' }));
+      const client = makeMockClient({ remoteCheck, remoteAction });
+      mount(<TailnetPanel open onClose={vi.fn()} client={client} remoteRequest={{ nodeId: 'n-home', name: 'home-server' }} />);
+      await flush();
+      const row = document.body.querySelector('[aria-label="远程桌面流畅度优化"]')!;
+      expect(row).not.toBeNull();
+      const badges = [...row.querySelectorAll('.ui-badge')];
+      expect(badges).toHaveLength(2);
+      expect(badges[0]!.classList.contains('ui-badge--ok')).toBe(false);
+      expect(badges[0]!.getAttribute('title')).toBe('DWMFRAMEINTERVAL：当前 未设置，推荐 15');
+      expect(badges[1]!.classList.contains('ui-badge--ok')).toBe(true);
+      await clickButton('开启流畅度优化');
+      await flush();
+      expect(remoteAction).toHaveBeenCalledWith('n-home', 'tune-host');
+    });
   });
 });

@@ -27,6 +27,11 @@ paths:
   - 远程连接图标（`ServerActionIcon` 的 `remote`）在「⋯」前面，只在非本机、在线、有 `nodeId` 的行显示（含当前选中行），需要 `onRemoteSetup` 回调（`MainApp` 传 `openTailnetRemote`）。
   - 点击先 `remoteCheck`：`ready` 就 `remoteConnect`，结果用下拉内 toast 提示；不 ready 或 connect 返回 `guide: 'accessibility'` 时关下拉，经 `onRemoteSetup` 打开 Tailscale 面板，`TailnetPanel` 的 `remoteRequest` 展开那台机器的远程连接卡片（带 guide 时直接显示授权引导，不再 check）。
   - 「⋯」展开 IP / 域名 / 地址三行复制。安卓、发文件、改名、密钥过期、删除设备不在下拉里：安卓和文件传输从工具箱进（工具箱管选中机器，文件传输可选发送方），设备管理在 Tailscale 面板。
+- **行内会话指标徽标**（`web/src/ui/remote/SessionStatsBadge.tsx`）：
+  - 下拉打开期间每 2 秒调 `remoteOutgoing()`（`GET /api/remote/outgoing`，只有本机能用），按 `nodeId` 或 IP 匹配到行；有当前会话的行在行尾「远程连接」图标前显示质量点 +「60 fps · 2.4 ms」。
+  - 对方没装 Cosyee / 403 / 非 Windows 时显示「远程中」灰点，悬停给出 `reason` 文案。
+  - 格式化在 `web/src/ui/remote/sessionStats.ts`（与标题栏 `titlebar.js` 的 `rsRows` 各一份，规则一致）：帧率与「延迟 · UDP」放前两格放大，跳帧带「网络跟不上」这类原因占整行，分辨率排在编码之后。样式在 `SessionStats.css`（`.rss-meter` / `.rss-pop`，z-index 1300）。
+  - 预览：`?dev=server-menu&scene=stats|stats-poor|stats-none`。
 - **切换与管理**：切换调 `window.__cosyeeGoServer(url)`（带 cz-carry），没有时用 `location.href`。「管理服务器…」调 `__cosyeeOpenServerList`。
 - **图标**：「⋯」用 `ServerActionIcon.tsx` 的 dots-three（Phosphor Regular，MIT）。
 - **标题栏**：已去掉「文件传输」「跨机协同」按钮。有标题栏时，工具箱隐藏这两项的「显示在顶栏」开关。
@@ -42,3 +47,4 @@ paths:
 
 - 下拉改成纯切换器（2026-12-08 用户决定）：机器功能统一回到工具箱，避免同一功能在下拉和工具箱两处入口、作用机器不一致。
 - 2026-12-09 用户要求在行尾「⋯」前加快捷远程连接图标（本机不显示）；补凭据等仍在 Tailscale 面板完成。
+- 2026-12-09 行内加 RDP 会话指标徽标（只在本机作为主控端、连的是 Windows 被控端时出现），详情放悬停弹层，不占常驻空间。

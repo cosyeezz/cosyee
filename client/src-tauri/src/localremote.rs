@@ -68,6 +68,14 @@ pub(crate) fn validate_request(
         return Err("请求体超过 64KB 上限".into());
     }
     let m = method.to_ascii_uppercase();
+    match (m.as_str(), path) {
+        ("GET", "/api/remote/outgoing") => return Ok(("GET", "remote_outgoing")),
+        ("GET", "/api/remote/host/sessions") => return Ok(("GET", "remote_host_sessions")),
+        _ => {}
+    }
+    if path.starts_with("/api/remote/host/") {
+        return Err("请求路径不在允许范围内".into());
+    }
     if let Some(rest) = path.strip_prefix("/api/remote/") {
         let Some((node_id, op)) = rest.split_once('/') else {
             return Err("请求路径不在允许范围内".into());
@@ -449,6 +457,9 @@ mod tests {
         assert!(validate_request("GET", &format!("/api/remote/{max_node}/check"), None).is_ok());
         let max_body = "x".repeat(MAX_BODY);
         assert!(validate_request("POST", "/api/remote/node1/credential", Some(&max_body)).is_ok());
+        assert_eq!(validate_request("GET", "/api/remote/outgoing", None).unwrap(), ("GET", "remote_outgoing"));
+        assert_eq!(validate_request("get", "/api/remote/outgoing", None).unwrap(), ("GET", "remote_outgoing"));
+        assert_eq!(validate_request("GET", "/api/remote/host/sessions", None).unwrap(), ("GET", "remote_host_sessions"));
     }
 
     #[test]
@@ -456,6 +467,13 @@ mod tests {
         // rdp 与其他路径不放行
         assert!(validate_request("GET", "/api/remote/node1/rdp", None).is_err());
         assert!(validate_request("GET", "/api/remote/node1/other", None).is_err());
+        assert!(validate_request("POST", "/api/remote/outgoing", None).is_err());
+        assert!(validate_request("GET", "/api/remote/outgoing?x=1", None).is_err());
+        assert!(validate_request("POST", "/api/remote/host/sessions", None).is_err());
+        assert!(validate_request("GET", "/api/remote/host/sessions?x=1", None).is_err());
+        assert!(validate_request("GET", "/api/remote/host/other", None).is_err());
+        assert!(validate_request("GET", "/api/remote/host/check", None).is_err());
+        assert!(validate_request("GET", "/api/remote/host/sessions/extra", None).is_err());
         assert!(validate_request("GET", "/api/shutdown", None).is_err());
         assert!(validate_request("POST", "/api/remote/node1/check?a=1", None).is_err());
         assert!(validate_request("GET", "/api/remote/node1/check#frag", None).is_err());

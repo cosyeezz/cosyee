@@ -284,6 +284,7 @@
     ':host{all:initial;position:fixed;inset:0 0 auto 0;height:' + H + 'px;z-index:2147483646;display:block;',
     '  --_bg:var(--bg-sidebar,#141210);--_fg:var(--text,#ece9e5);--_fg2:var(--text-2,#bcb8b4);--_fg3:var(--text-3,#99958f);',
     '  --_line:var(--border,#2e2b28);--_hover:var(--bg-hover,#302d2a);--_menu:var(--bg-menu,#2a2723);--_accent:var(--accent,#4a90e2);--_warn:var(--warn,#e5a044);',
+    '  --_ok:var(--ok,#3ddc97);--_danger:var(--danger,#ff5d5d);',
     '  --_g-fill:var(--glass-fill,linear-gradient(180deg,rgb(255 246 236/.095),rgb(255 246 236/.04) 60%,rgb(255 246 236/.055)));',
     '  --_g-edge:var(--glass-edge,rgb(255 244 232/.1));--_g-hi:var(--glass-hi,rgb(255 255 255/.1));--_g-lo:var(--glass-lo,rgb(0 0 0/.28));',
     '  --_shadow:0 1px 2px rgb(0 0 0/.3),0 18px 40px -12px rgb(0 0 0/.6);',
@@ -291,6 +292,7 @@
     '  -webkit-font-smoothing:antialiased;color:var(--_fg);user-select:none;-webkit-user-select:none}',
     ':host([data-tone=light]){--_bg:var(--bg-sidebar,#f2f0eb);--_fg:var(--text,#1f1f1f);--_fg2:var(--text-2,#4b4b4b);--_fg3:var(--text-3,#7a7a7a);',
     '  --_line:var(--border,#e3dfd6);--_hover:var(--bg-hover,#ece9e2);--_menu:var(--bg-menu,#fff);--_accent:var(--accent,#2f6fd1);--_warn:var(--warn,#b56b13);',
+    '  --_ok:var(--ok,#1fa971);--_danger:var(--danger,#dc2f3f);',
     '  --_g-fill:var(--glass-fill,linear-gradient(180deg,rgb(255 255 255/.98),rgb(255 255 255/.78)));',
     '  --_g-edge:var(--glass-edge,rgb(60 40 20/.09));--_g-hi:var(--glass-hi,#fff);--_g-lo:var(--glass-lo,rgb(60 40 20/.05));',
     '  --_shadow:0 1px 2px rgb(60 40 20/.08),0 18px 40px -14px rgb(60 40 20/.28)}',
@@ -335,6 +337,35 @@
     '.nx svg{width:15px;height:15px}',
     '.grow{flex:1;align-self:stretch}',
     '.tools{display:flex;align-items:center;gap:2px;margin-right:' + (mac ? 8 : 4) + 'px}',
+    /* 被远程桌面连着时的指标胶囊：质量点 + 帧率 · 延迟，点开看详情（数据见 initRemoteStats） */
+    '.rs{display:flex;align-items:center;gap:6px;height:24px;margin-right:6px;padding:0 9px 0 8px;border-radius:999px;',
+    '  font-size:11.5px;font-variant-numeric:tabular-nums;white-space:nowrap;color:var(--_fg2);',
+    '  background:color-mix(in srgb,var(--_fg) 7%,transparent);box-shadow:inset 0 0 0 1px var(--_line);',
+    '  transition:background-color .14s,color .14s,transform .12s cubic-bezier(.16,1,.3,1)}',
+    '.rs[hidden]{display:none}',
+    '.rs:hover,.rs[aria-expanded=true]{background:color-mix(in srgb,var(--_fg) 12%,transparent);color:var(--_fg)}',
+    '.rs:active{transform:scale(.96)}',
+    '.rd{flex:none;width:6px;height:6px;border-radius:999px;background:var(--_fg3)}',
+    '.rd.good{background:var(--_ok);box-shadow:0 0 6px color-mix(in srgb,var(--_ok) 60%,transparent)}',
+    '.rd.fair{background:var(--_warn);box-shadow:0 0 6px color-mix(in srgb,var(--_warn) 60%,transparent)}',
+    '.rd.poor{background:var(--_danger);box-shadow:0 0 6px color-mix(in srgb,var(--_danger) 60%,transparent)}',
+    '.rsp{position:absolute;top:' + (H + 4) + 'px;right:8px;width:260px;padding:12px;border-radius:12px;',
+    '  background:color-mix(in srgb,var(--_menu) 88%,transparent);border:1px solid var(--_line);',
+    '  -webkit-backdrop-filter:blur(22px) saturate(1.4);backdrop-filter:blur(22px) saturate(1.4);',
+    '  box-shadow:inset 0 1px 0 var(--_g-hi),var(--_shadow);transform-origin:calc(100% - 40px) 0;',
+    '  opacity:0;transform:translateY(-4px) scale(.97);visibility:hidden;pointer-events:none;',
+    '  transition:opacity .16s cubic-bezier(.16,1,.3,1),transform .22s cubic-bezier(.16,1,.3,1),visibility 0s linear .22s}',
+    '.rsp.open{opacity:1;transform:none;visibility:visible;pointer-events:auto;transition-delay:0s}',
+    '.rsp .hd{display:flex;align-items:center;gap:8px;margin-bottom:12px}',
+    '.rsp .tt{flex:1;min-width:0;font-size:12px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+    '.rsp .gr{display:flex;align-items:center;gap:5px;font-size:11px;color:var(--_fg2)}',
+    '.rsp .gr.good{color:var(--_ok)}.rsp .gr.fair{color:var(--_warn)}.rsp .gr.poor{color:var(--_danger)}',
+    '.rsp dl{display:grid;grid-template-columns:1fr 1fr;gap:8px 12px;margin:0}',
+    '.rsp dl div{min-width:0;display:flex;flex-direction:column;gap:2px}',
+    '.rsp dt{font-size:10.5px;color:var(--_fg3)}',
+    '.rsp dd{margin:0;font-size:13px;font-weight:500;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+    '.rsp dl div:nth-child(-n+2) dd{font-size:16px;font-weight:600;letter-spacing:-.01em}',
+    '.rsp dl div.w{grid-column:1/-1}',
     '.tools[hidden]{display:none}',
     '.ib[aria-pressed=true]{background:color-mix(in srgb,var(--_fg) 12%,transparent);color:var(--_fg);',
     '  box-shadow:inset 0 0 0 1px var(--_line)}',
@@ -438,6 +469,107 @@
   };
   window.__cosyeeOpenServerList = function () { goList(); };
 
+  // ── 远程桌面会话指标胶囊（本机作为 Windows 被控端、正被远程桌面连着时出现）──
+  // 经 __cosyeeLocalRemote 桥读本机 GET /api/remote/host/sessions（RemoteHostSessions，见 shared/src/remote.ts）。
+  // 没有会话时服务端只跑一次 netstat，不起 PowerShell；本机不支持（非 Windows）就停止轮询。
+  // 格式化规则与 web/src/ui/remote/sessionStats.ts 一致。
+  var RS_POLL_MS = 3000;
+  var RS_IDLE_MS = 30000;
+  var RS_LABEL = { good: '好', fair: '一般', poor: '差', idle: '画面静止' };
+  function rsNum(v) { return typeof v === 'number' && isFinite(v); }
+  function rsMs(v) { return !rsNum(v) ? '—' : (v < 10 ? Math.round(v * 10) / 10 : Math.round(v)) + ' ms'; }
+  function rsKbps(v) {
+    if (!rsNum(v)) return '—';
+    if (v >= 1000000) return Math.round(v / 100000) / 10 + ' Gbps';
+    if (v >= 1000) return Math.round(v / 100) / 10 + ' Mbps';
+    return Math.round(v) + ' Kbps';
+  }
+  function rsPct(v) { return !rsNum(v) ? '—' : (v > 0 && v < 0.1 ? '<0.1%' : Math.round(v * 10) / 10 + '%'); }
+  function rsEsc(t) { return String(t).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); }
+  function rsSummary(s) {
+    var rtt = rsNum(s.rttMs) ? rsMs(s.rttMs) : null;
+    if (s.quality === 'idle' || !rsNum(s.fps)) return rtt ? '静止 · ' + rtt : '静止';
+    return Math.round(s.fps) + ' fps' + (rtt ? ' · ' + rtt : '');
+  }
+  function rsRows(s) {
+    var sk = s.skipped || {};
+    var parts = [['客户端', sk.client], ['网络', sk.network], ['被控端', sk.server]].filter(function (p) { return rsNum(p[1]); });
+    var total = parts.length ? parts.reduce(function (a, p) { return a + p[1]; }, 0) : null;
+    var top = parts.filter(function (p) { return p[1] >= 0.5; }).sort(function (a, b) { return b[1] - a[1]; })[0];
+    var rows = [
+      ['帧率', s.quality === 'idle' ? '画面静止' : (rsNum(s.fps) ? Math.round(s.fps) + ' fps' : '—')],
+      [s.transport ? '延迟 · ' + String(s.transport).toUpperCase() : '延迟', rsMs(s.rttMs)],
+      ['带宽', rsKbps(s.bandwidthKbps)],
+      ['发送', rsKbps(s.sentKbps)],
+      ['丢包', rsPct(s.lossPct)],
+      ['画质', rsNum(s.frameQuality) ? String(Math.round(s.frameQuality)) : '—'],
+      ['编码', rsMs(s.encodeMs)]
+    ];
+    if (s.resolution) rows.push(['分辨率', String(s.resolution).replace('x', '×')]);
+    rows.push(['跳帧', rsNum(total) ? Math.round(total) + ' 帧/秒' + (top ? '，' + top[0] + '跟不上' : '') : '—', 'w']);
+    return rows;
+  }
+  function initRemoteStats() {
+    var btn = root.getElementById('rs');
+    var pop = root.querySelector('.rsp');
+    var bridge = window.__cosyeeLocalRemote;
+    if (!btn || !pop || !bridge || OS !== 'windows') return;
+    var timer = null;
+    var last = null;
+    function paint() {
+      var list = last || [];
+      var s = list[0];
+      btn.hidden = !s;
+      if (!s) { setOpen(false); return; }
+      var more = list.length > 1 ? ' +' + (list.length - 1) : '';
+      btn.querySelector('.rd').className = 'rd ' + s.quality;
+      btn.querySelector('.rt').textContent = rsSummary(s) + more;
+      var label = '正被远程桌面连着' + (s.clientIp ? '（来自 ' + s.clientIp + '）' : '') + '：连接质量' + RS_LABEL[s.quality] + '，' + rsSummary(s);
+      btn.setAttribute('aria-label', label);
+      btn.title = label;
+      pop.innerHTML = '<div class="hd"><span class="tt">' + rsEsc('被远程中' + (s.clientIp ? ' · ' + s.clientIp : '')) + '</span>'
+        + '<span class="gr ' + rsEsc(s.quality) + '"><span class="rd ' + rsEsc(s.quality) + '"></span>'
+        + rsEsc(s.quality === 'idle' ? RS_LABEL.idle : '质量' + RS_LABEL[s.quality]) + '</span></div><dl>'
+        + rsRows(s).map(function (r) { return '<div' + (r[2] ? ' class="' + r[2] + '"' : '') + '><dt>' + rsEsc(r[0]) + '</dt><dd>' + rsEsc(r[1]) + '</dd></div>'; }).join('')
+        + '</dl>';
+    }
+    function setOpen(on) {
+      pop.classList.toggle('open', on);
+      btn.setAttribute('aria-expanded', String(on));
+    }
+    function poll() {
+      timer = null;
+      if (document.hidden) { timer = setTimeout(poll, RS_POLL_MS); return; }
+      bridge.request('GET', '/api/remote/host/sessions').then(function (r) {
+        // local_remote 返回 { status, body }（见 localremote.rs LocalRemoteReply）
+        if (!r || r.status < 200 || r.status >= 300) throw new Error('HTTP ' + (r && r.status));
+        var d = JSON.parse(r.body || '{}');
+        if (!d || d.supported === false) { last = null; paint(); return; }
+        last = Array.isArray(d.sessions) ? d.sessions : [];
+        paint();
+        timer = setTimeout(poll, RS_POLL_MS);
+      }).catch(function () {
+        // 旧服务端没有这个接口或本机服务没起：放慢重试
+        last = null;
+        paint();
+        timer = setTimeout(poll, RS_IDLE_MS);
+      });
+    }
+    btn.onclick = function () { setOpen(!pop.classList.contains('open')); };
+    document.addEventListener('pointerdown', function (e) {
+      if (!pop.classList.contains('open')) return;
+      var path = e.composedPath ? e.composedPath() : [];
+      if (path.indexOf(pop) < 0 && path.indexOf(btn) < 0) setOpen(false);
+    }, true);
+    document.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape' && pop.classList.contains('open')) { setOpen(false); btn.focus(); }
+    });
+    document.addEventListener('visibilitychange', function () {
+      if (!document.hidden && timer === null) poll();
+    });
+    poll();
+  }
+
   function build() {
     host = document.createElement('cosyee-titlebar');
     root = host.attachShadow({ mode: 'open' });
@@ -460,6 +592,9 @@
         + '<button class="nx" id="nx" hidden>' + icon('next') + '</button>';
     }
     html += '<div class="grow"></div>';
+    if (!isHome) {
+      html += '<button class="rs" id="rs" hidden aria-haspopup="dialog" aria-expanded="false"><span class="rd"></span><span class="rt"></span></button>';
+    }
     // 右侧工具：两步验证、内置浏览器、每日签到、Tailscale、文件传输、工具箱。页面（cosyee 网页）支持时才显示：页面加载后发 cosyee:browser-ready
     if (!isHome) {
       html += '<div class="tools" hidden>'
@@ -488,7 +623,8 @@
       + '<div class="hr" role="separator"></div>'
       + '<button class="mi danger" role="menuitem" data-a="stop">' + icon('power') + '停止本机服务</button>'
       + '</div>'
-      + '<div class="menu sm" role="menu" aria-label="切换服务器"></div>';
+      + '<div class="menu sm" role="menu" aria-label="切换服务器"></div>'
+      + '<div class="rsp" role="dialog" aria-label="远程桌面会话指标"></div>';
     root.innerHTML = html;
     bar = root.querySelector('.bar');
     menu = root.querySelector('.menu');
@@ -579,6 +715,7 @@
         speechBtn.setAttribute('aria-pressed', String(!!(e.detail && e.detail.open)));
       });
     }
+    initRemoteStats();
     if (checkinBtn) {
       checkinBtn.onclick = function () { window.dispatchEvent(new CustomEvent('cosyee:checkin')); };
       window.addEventListener('cosyee:checkin-state', function (e) {

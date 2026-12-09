@@ -141,6 +141,7 @@ import { ANDROID_SERIAL_RE } from '@cosyee/shared';
 import { MirrorOwners, attachTunnel, tunnelPortAllowed } from './android/share.js';
 import { TailnetApi } from './tailnet/api.js';
 import { TailnetNodes } from './tailnet/nodes.js';
+import { RdpStatsSampler } from './tailnet/rdpStats.js';
 import { TransferService } from './tailnet/transfer.js';
 import { ensureEvolvePlugin, watchSkillAssets } from './evolve/skill.js';
 import { SKILL_NAME_BY_DIR } from './evolve/targets.js';
@@ -663,6 +664,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   const agentApiHost = bindHost === '0.0.0.0' || bindHost === TAILSCALE_MODE ? '127.0.0.1' : bindHost;
   const toolProfiles = new ToolProfiles(store.state, () => store.save());
   const tailnetNodes = new TailnetNodes();
+  const rdpStats = new RdpStatsSampler();
   const collabPeers = new CollabPeers({
     overview: () => tailnetNodes.overview(),
     selfUrl: () => `http://127.0.0.1:${actualPort}`,
@@ -1669,6 +1671,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     evolve,
     network,
     tailnetNodes,
+    rdpStats,
     collabPeers,
     android,
     collabMailbox,
@@ -1883,6 +1886,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       collabPeers.stop();
       setRemoteAgentsProvider(null);
       network.stop();
+      rdpStats.stop();
       transfer.stop();
       checkin?.stop();
       video.dispose();

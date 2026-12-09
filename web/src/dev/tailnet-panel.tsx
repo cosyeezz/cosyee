@@ -1,7 +1,7 @@
 // Tailscale 面板真实组件验收页（?dev=tailnet-panel）
 // 支持 ?theme=dark|light，并排展示「已配置凭据」与「未配置凭据」两态，便于与 draft.html 的 #panel 对比还原度。
 import { useEffect, useLayoutEffect, useMemo, useState } from 'react';
-import type { TailnetAuthKey, TailnetCredInfo, TailnetDevice, TailnetDeviceList } from '@cosyee/shared';
+import type { RemoteCheck, TailnetAuthKey, TailnetCredInfo, TailnetDevice, TailnetDeviceList } from '@cosyee/shared';
 import TailnetPanel, { type TailnetPanelClient } from '../ui/tailnet/TailnetPanel';
 
 const DAY = 86_400_000;
@@ -146,7 +146,54 @@ function makeSampleDevices(): TailnetDevice[] {
   ];
 }
 
-function makeMockClient(initialManaged: boolean): TailnetPanelClient {
+/** 本机作为 Windows 被控端的检测结果：远程桌面已开，流畅度优化 5 项里前 3 项没写（?remote=tuning 时用） */
+function makeHostCheck(partial: boolean): RemoteCheck {
+  const t = (key: string, label: string, value: number | null, want: number) => ({ key, label, value, want, ok: value === want });
+  return {
+    nodeId: 'n-self',
+    name: 'dane-pc',
+    host: '100.127.11.101',
+    dnsName: 'dane-pc.tail1a2b3.ts.net',
+    targetOs: 'Windows',
+    online: true,
+    local: true,
+    method: 'rdp',
+    port: 3389,
+    portOpen: true,
+    client: { name: '远程桌面连接', installed: true, version: null, latest: null, source: 'system' },
+    credential: { needed: true, username: true, password: true, saved: true, savedUser: null },
+    ready: false,
+    issues: partial
+      ? [
+          {
+            code: 'host-tuning',
+            text: '远程桌面没有开启流畅度优化：帧率上限 30、CPU 软件编码，连上后还会自动切到省带宽模式。开启后需重启电脑生效。',
+            action: 'tune-host',
+          },
+        ]
+      : [],
+    notes: [],
+    rdpDownload: true,
+    hostStatus: {
+      native: { name: '远程桌面', enabled: true, port: 3389 },
+      rustdesk: { installed: true, version: '1.3.2', directPort: true },
+      tuning: {
+        items: [
+          t('DWMFRAMEINTERVAL', '帧率上限 60', partial ? null : 15, 15),
+          t('AVC444ModePreferred', 'H.264 4:4:4', partial ? null : 1, 1),
+          t('AVCHardwareEncodePreferred', '硬件编码', partial ? null : 1, 1),
+          t('GraphicsProfile', '可伸缩图形', 1, 1),
+          t('ImageQuality', '高画质', 2, 2),
+        ],
+        ok: !partial,
+        pendingReboot: false,
+      },
+    },
+    job: null,
+  };
+}
+
+function makeMockClient(initialManaged: boolean, hostCheck?: RemoteCheck): TailnetPanelClient {
   let managed = initialManaged;
   let cred: TailnetCredInfo = initialManaged
     ? { configured: true, clientIdHint: 'k123ABC…', tags: ['tag:cosyee'] }
@@ -212,6 +259,14 @@ function makeMockClient(initialManaged: boolean): TailnetPanelClient {
         command: `tailscale up --auth-key=${key}`,
       };
     },
+    ...(hostCheck
+      ? {
+          remoteCheck: async (): Promise<RemoteCheck> => structuredClone(hostCheck),
+          remoteConnect: async () => ({ ok: true as const, message: '已打开远程桌面连接' }),
+          remoteAction: async () => ({ ok: true as const, message: '正在写入注册表（需要管理员授权）' }),
+          remoteRdpUrl: (nodeId: string) => `/api/remote/${encodeURIComponent(nodeId)}/rdp`,
+        }
+      : {}),
   };
 }
 
@@ -241,6 +296,11 @@ export default function TailnetPanelDevPage() {
 
   const managedClient = useMemo(() => makeMockClient(true), []);
   const unconfiguredClient = useMemo(() => makeMockClient(false), []);
+  // ?remote=tuning：本机 Windows 被控端还没开启流畅度优化；?remote=ok：已全部开启
+  const remoteMode = new URLSearchParams(location.search).get('remote');
+  const tuneClient = useMemo(() => makeMockClient(true, makeHostCheck(true)), []);
+  const tunedClient = useMemo(() => makeMockClient(true, makeHostCheck(false)), []);
+  const tuneRequest = useMemo(() => ({ nodeId: 'n-self', name: 'dane-pc' }), []);
 
   return (
     <div className="tn-dev">
@@ -269,14 +329,41 @@ export default function TailnetPanelDevPage() {
       </header>
 
       <main className="tn-dev__grid">
-        <section className="tn-dev__col">
-          <div className="tn-dev__cap">已配置凭据</div>
-          <TailnetPanel open inline onClose={() => {}} client={managedClient} />
-        </section>
-        <section className="tn-dev__col">
-          <div className="tn-dev__cap">未配置凭据</div>
-          <TailnetPanel open inline onClose={() => {}} client={unconfiguredClient} defaultCredFormOpen />
-        </section>
+        {remoteMode ? (
+          <>
+            <section className="tn-dev__col">
+              <div className="tn-dev__cap">本机 Windows 被控端 · {remoteMode === 'ok' ? '5 项优化都已开启' : '3 项未设置，可一键开启'}</div>
+              <TailnetPanel
+                open
+                inline
+                onClose={() => {}}
+                client={remoteMode === 'ok' ? tunedClient : tuneClient}
+                remoteRequest={tuneRequest}
+              />
+            </section>
+            <section className="tn-dev__col">
+              <div className="tn-dev__cap">{remoteMode === 'ok' ? '3 项未设置，可一键开启' : '5 项优化都已开启'}</div>
+              <TailnetPanel
+                open
+                inline
+                onClose={() => {}}
+                client={remoteMode === 'ok' ? tuneClient : tunedClient}
+                remoteRequest={tuneRequest}
+              />
+            </section>
+          </>
+        ) : (
+          <>
+            <section className="tn-dev__col">
+              <div className="tn-dev__cap">已配置凭据</div>
+              <TailnetPanel open inline onClose={() => {}} client={managedClient} />
+            </section>
+            <section className="tn-dev__col">
+              <div className="tn-dev__cap">未配置凭据</div>
+              <TailnetPanel open inline onClose={() => {}} client={unconfiguredClient} defaultCredFormOpen />
+            </section>
+          </>
+        )}
       </main>
     </div>
   );

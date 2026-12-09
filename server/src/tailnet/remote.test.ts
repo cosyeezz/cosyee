@@ -473,6 +473,192 @@ describe('本机作为被控端', () => {
     await expect(rd.connect('me')).rejects.toBeInstanceOf(RemoteError);
     await expect(rd.saveCredential('me', { username: 'a', password: 'b' })).rejects.toBeInstanceOf(RemoteError);
   });
+
+  it('Windows：tuning 读取（未设置 / 部分达标 / 全部达标）与 host-tuning / pendingReboot', async () => {
+    const self = node({ id: 'me', os: 'windows', self: true });
+    const confPath = path.join(dir, 'remote-desktop.json');
+    const makeWithBoot = (sys: RemoteSystem, nowVal: number, bootVal: number) =>
+      new RemoteDesktop({
+        nodes: { findById: async (id) => (id === 'me' ? self : null) },
+        system: sys,
+        confFile: confPath,
+        now: () => nowVal,
+        bootTime: () => bootVal,
+      });
+
+    // 1. 全部未设置，RDP 开启 → host-tuning issue
+    {
+      const { sys } = fakeSystem('win32', {
+        ports: [3389],
+        run: (c) => {
+          if (c.file === 'reg.exe' && c.args.includes('fDenyTSConnections')) {
+            return { code: 0, stdout: '    fDenyTSConnections    REG_DWORD    0x0\r\n', stderr: '' };
+          }
+          return { code: 1, stdout: '', stderr: 'ERROR: not found' };
+        },
+      });
+      const c = await makeWithBoot(sys, 2000, 1000).check('me', true);
+      expect(c.hostStatus?.native.enabled).toBe(true);
+      expect(c.hostStatus?.tuning?.ok).toBe(false);
+      expect(c.hostStatus?.tuning?.items).toHaveLength(5);
+      expect(c.hostStatus?.tuning?.items.every((i) => i.value === null && !i.ok)).toBe(true);
+      expect(c.hostStatus?.tuning?.pendingReboot).toBe(false);
+      const issue = c.issues.find((i) => i.code === 'host-tuning');
+      expect(issue?.action).toBe('tune-host');
+    }
+
+    // 2. 部分达标（仅 DWMFRAMEINTERVAL=15，其余未设置或值不对）
+    {
+      const { sys } = fakeSystem('win32', {
+        ports: [3389],
+        run: (c) => {
+          if (c.file !== 'reg.exe') return undefined;
+          if (c.args.includes('fDenyTSConnections')) return { code: 0, stdout: '    fDenyTSConnections    REG_DWORD    0x0\r\n', stderr: '' };
+          if (c.args[1]?.endsWith('WinStations')) return { code: 0, stdout: '    DWMFRAMEINTERVAL    REG_DWORD    0xf\r\n', stderr: '' };
+          return { code: 0, stdout: '    AVC444ModePreferred    REG_DWORD    0x1\r\n    ImageQuality    REG_DWORD    0x3\r\n', stderr: '' };
+        },
+      });
+      const c = await makeWithBoot(sys, 2000, 1000).check('me', true);
+      const t = c.hostStatus!.tuning!;
+      expect(t.ok).toBe(false);
+      expect(t.items.find((i) => i.key === 'DWMFRAMEINTERVAL')).toMatchObject({ value: 15, want: 15, ok: true });
+      expect(t.items.find((i) => i.key === 'AVC444ModePreferred')).toMatchObject({ value: 1, want: 1, ok: true });
+      expect(t.items.find((i) => i.key === 'ImageQuality')).toMatchObject({ value: 3, want: 2, ok: false });
+      expect(t.items.find((i) => i.key === 'GraphicsProfile')).toMatchObject({ value: null, want: 1, ok: false });
+      expect(c.issues.find((i) => i.code === 'host-tuning')?.action).toBe('tune-host');
+    }
+
+    // 3. 全部达标 + pendingReboot
+    const allTunedRun = (c: Call): RunOutput | undefined => {
+      if (c.file !== 'reg.exe') return undefined;
+      if (c.args.includes('fDenyTSConnections')) return { code: 0, stdout: '    fDenyTSConnections    REG_DWORD    0x0\r\n', stderr: '' };
+      if (c.args[1]?.endsWith('WinStations')) return { code: 0, stdout: '    DWMFRAMEINTERVAL    REG_DWORD    0xf\r\n', stderr: '' };
+      return {
+        code: 0,
+        stdout: [
+          '    AVC444ModePreferred    REG_DWORD    0x1',
+          '    AVCHardwareEncodePreferred    REG_DWORD    0x1',
+          '    GraphicsProfile    REG_DWORD    0x1',
+          '    ImageQuality    REG_DWORD    0x2',
+        ].join('\r\n'),
+        stderr: '',
+      };
+    };
+
+    // 写入时间 1500 > 开机时间 1000 → pendingReboot=true
+    fs.writeFileSync(confPath, JSON.stringify({ version: 1, devices: {}, hostTunedAt: 1500 }));
+    {
+      const { sys } = fakeSystem('win32', { ports: [3389], run: allTunedRun });
+      const c = await makeWithBoot(sys, 2000, 1000).check('me', true);
+      expect(c.hostStatus?.tuning?.ok).toBe(true);
+      expect(c.hostStatus?.tuning?.pendingReboot).toBe(true);
+      expect(c.issues.find((i) => i.code === 'host-tuning')).toBeUndefined();
+      const rebootIssue = c.issues.find((i) => i.code === 'host-tuning-reboot');
+      expect(rebootIssue).toBeDefined();
+      expect(rebootIssue?.action).toBeUndefined();
+    }
+
+    // 重启后开机时间 3000 > 写入时间 1500 → pendingReboot=false
+    {
+      const { sys } = fakeSystem('win32', { ports: [3389], run: allTunedRun });
+      const c = await makeWithBoot(sys, 4000, 3000).check('me', true);
+      expect(c.hostStatus?.tuning?.ok).toBe(true);
+      expect(c.hostStatus?.tuning?.pendingReboot).toBe(false);
+      expect(c.issues).toHaveLength(0);
+    }
+  });
+
+  it('tune-host：非本机 / 非 Windows 拒绝、1223 取消、成功后写 hostTunedAt', async () => {
+    const selfWin = node({ id: 'me', os: 'windows', self: true });
+    const otherWin = node({ id: 'other', os: 'windows', self: false });
+    const waitJob = async (rd: RemoteDesktop, id: string) => {
+      for (let i = 0; i < 40; i++) {
+        const c = await rd.check(id, true);
+        if (c.job && c.job.state !== 'running') return c.job;
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      throw new Error('job timeout');
+    };
+
+    // 非本机拒绝
+    {
+      const rd = make(fakeSystem('win32').sys, [selfWin, otherWin]);
+      rd.startAction('other', 'tune-host');
+      const job = await waitJob(rd, 'other');
+      expect(job.state).toBe('failed');
+      expect(job.message).toContain('只能在被控的 Windows 本机开启');
+    }
+
+    // 非 Windows 拒绝
+    {
+      const selfMac = node({ id: 'me', os: 'macOS', self: true });
+      const rd = make(fakeSystem('darwin').sys, [selfMac]);
+      rd.startAction('me', 'tune-host');
+      const job = await waitJob(rd, 'me');
+      expect(job.state).toBe('failed');
+      expect(job.message).toContain('只能在被控的 Windows 本机开启');
+    }
+
+    // UAC 取消（exit 1223）
+    {
+      const { sys } = fakeSystem('win32', {
+        run: (c) => (c.file.endsWith('powershell.exe') ? { code: 1223, stdout: '', stderr: '' } : { code: 1, stdout: '', stderr: '' }),
+      });
+      const rd = make(sys, [selfWin]);
+      rd.startAction('me', 'tune-host');
+      const job = await waitJob(rd, 'me');
+      expect(job.state).toBe('failed');
+      expect(job.message).toBe('已取消授权');
+    }
+
+    // 成功后校验通过并写 hostTunedAt
+    {
+      let tuned = false;
+      const confPath = path.join(dir, 'tuned-conf.json');
+      const { sys, runs } = fakeSystem('win32', {
+        ports: [3389],
+        run: (c) => {
+          if (c.file.endsWith('powershell.exe')) {
+            tuned = true;
+            return { code: 0, stdout: '', stderr: '' };
+          }
+          if (c.file === 'reg.exe') {
+            if (c.args.includes('fDenyTSConnections')) return { code: 0, stdout: '    fDenyTSConnections    REG_DWORD    0x0\r\n', stderr: '' };
+            if (!tuned) return { code: 1, stdout: '', stderr: '' };
+            if (c.args[1]?.endsWith('WinStations')) return { code: 0, stdout: '    DWMFRAMEINTERVAL    REG_DWORD    0xf\r\n', stderr: '' };
+            return {
+              code: 0,
+              stdout: [
+                '    AVC444ModePreferred    REG_DWORD    0x1',
+                '    AVCHardwareEncodePreferred    REG_DWORD    0x1',
+                '    GraphicsProfile    REG_DWORD    0x1',
+                '    ImageQuality    REG_DWORD    0x2',
+              ].join('\r\n'),
+              stderr: '',
+            };
+          }
+          return { code: 0, stdout: '', stderr: '' };
+        },
+      });
+      const rd = new RemoteDesktop({
+        nodes: { findById: async (id) => (id === 'me' ? selfWin : null) },
+        system: sys,
+        confFile: confPath,
+        now: () => 5000,
+        bootTime: () => 1000,
+      });
+      rd.startAction('me', 'tune-host');
+      const job = await waitJob(rd, 'me');
+      expect(job.state).toBe('done');
+      expect(job.message).toBe('已开启远程桌面流畅度优化，重启电脑后生效');
+      const psCall = runs.find((r) => r.file.endsWith('powershell.exe'));
+      expect(psCall?.env?.CZ_CMD).toContain('DWMFRAMEINTERVAL');
+      expect(psCall?.env?.CZ_CMD).toContain('ImageQuality');
+      expect(psCall?.env?.CZ_CMD).not.toContain('bEnumerateHWBeforeSW');
+      const saved = JSON.parse(fs.readFileSync(confPath, 'utf8')) as { hostTunedAt?: number };
+      expect(saved.hostTunedAt).toBe(5000);
+    }
+  });
 });
 
 it('找不到设备返回 404', async () => {

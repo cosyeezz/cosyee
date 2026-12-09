@@ -76,6 +76,8 @@ import { TailnetApiError, type TailnetApi } from './tailnet/api.js';
 import { ManageCallError, type TailnetNodes } from './tailnet/nodes.js';
 import type { TransferService } from './tailnet/transfer.js';
 import { RemoteDesktop, RemoteError } from './tailnet/remote.js';
+import { RdpStatsSampler } from './tailnet/rdpStats.js';
+import { RdpOutgoingMonitor, resolveHostSessions } from './tailnet/rdpOutgoing.js';
 import { shortMachineName, type CollabPeers } from './collab/peers.js';
 import { parseMailEnvelope, verifyMailSource, type Mailbox } from './collab/mailbox.js';
 import { COMPACT_WINDOW_MAX, COMPACT_WINDOW_MIN, HttpError, SKILL_NAME_RE, TOOL_NAME_RE, AGENT_NAME_RE, parseSubagents, sanitizeCompactWindow } from './workspaces.js';
@@ -182,6 +184,10 @@ export interface HttpDeps {
   transfer?: TransferService;
   /** Tailscale 设备「远程连接」（见 tailnet/remote.ts）；不传时有 tailnetNodes 就按默认创建，都没有则 /api/remote/* 返回 404 */
   remoteDesktop?: RemoteDesktop;
+  /** Windows 被控端 RDP 实时指标采样器（见 tailnet/rdpStats.ts）；不传时按需创建 */
+  rdpStats?: RdpStatsSampler;
+  /** 本机发起的 RDP 会话实时指标监控（见 tailnet/rdpOutgoing.ts）；不传时按默认创建 */
+  rdpOutgoing?: RdpOutgoingMonitor;
   /** 跨机协同机器发现（见 collab/peers.ts）；不传则 /api/collab/peers 返回 404 */
   collabPeers?: CollabPeers;
   /** 跨机协作信箱（见 collab/mailbox.ts）；不传则 /api/collab/mail 返回 404 */
@@ -1660,9 +1666,27 @@ export function createHandler(deps: HttpDeps) {
   }
 
   const remoteDesktop = deps.remoteDesktop ?? (deps.tailnetNodes ? new RemoteDesktop({ nodes: deps.tailnetNodes }) : null);
+  let rdpStatsSampler = deps.rdpStats ?? null;
+  const getRdpStats = () => (rdpStatsSampler ??= new RdpStatsSampler());
+  const rdpOutgoing = deps.rdpOutgoing ?? new RdpOutgoingMonitor({ tailnetNodes: deps.tailnetNodes, collabPeers: deps.collabPeers });
 
   /** 设备行「远程连接」：检测与 .rdp 下载任何已登录页面都能用；保存凭据、拉起客户端、安装只允许本机页面 */
   async function remoteRoutes(req: IncomingMessage, res: ServerResponse, method: string, p: string): Promise<void> {
+    if (method === 'GET' && p === '/api/remote/host/sessions') {
+      const r = await resolveHostSessions({
+        local: fromLocal(req),
+        bindHost: deps.host ?? '127.0.0.1',
+        remoteAddress: req.socket.remoteAddress,
+        peers: deps.collabPeers,
+        sampler: getRdpStats(),
+      });
+      if (!r.ok) throw new HttpError(r.status, r.error);
+      return sendJson(res, 200, r.data);
+    }
+    if (method === 'GET' && p === '/api/remote/outgoing') {
+      if (!fromLocal(req)) throw new HttpError(403, '只能在 Cosyee 所在的电脑上操作');
+      return sendJson(res, 200, await rdpOutgoing.list());
+    }
     const rd = remoteDesktop;
     if (!rd) throw new HttpError(404, '未找到');
     const m = /^\/api\/remote\/([^/]+)\/(check|credential|connect|action|rdp)$/.exec(p);
@@ -1708,7 +1732,7 @@ export function createHandler(deps: HttpDeps) {
         localOnly();
         const body = await readJson(req);
         const action = body.action;
-        if (action !== 'install-client' && action !== 'update-client' && action !== 'setup-ssh-key' && action !== 'install-host' && action !== 'open-accessibility') {
+        if (action !== 'install-client' && action !== 'update-client' && action !== 'setup-ssh-key' && action !== 'install-host' && action !== 'open-accessibility' && action !== 'tune-host') {
           throw new HttpError(400, 'action 不合法');
         }
         if (action === 'open-accessibility') return sendJson(res, 200, await rd.openAccessibility());

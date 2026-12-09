@@ -4,10 +4,14 @@ import { api, shouldUseLocalRemoteBridge } from '../../core/api';
 import { copyText } from '../../core/browser';
 import { Icon } from '../icons/Icon';
 import { ServerActionIcon as G } from '../icons/ServerActionIcon';
+import { SessionStatsBadge } from '../remote/SessionStatsBadge';
+import type { RemoteOutgoingSession } from '@cosyee/shared';
 import { buildRows, groups, visibleRows, type Machine, type Server } from './serverMenuUtil';
 import './ServerMenu.css';
 type Client = Pick<typeof api, 'tailnetDevices' | 'collabPeers' | 'tailnetCred' | 'localNetwork'> &
-  Partial<Pick<typeof api, 'remoteCheck' | 'remoteConnect'>>;
+  Partial<Pick<typeof api, 'remoteCheck' | 'remoteConnect' | 'remoteOutgoing'>>;
+/** 下拉开着时多久拉一次本机发起的远程桌面会话指标 */
+const STATS_POLL_MS = 2000;
 /** 远程连接还缺凭据、客户端或授权时交给 Tailscale 面板的远程连接卡片；guide 为 connect 返回的辅助功能引导文案 */
 export interface RemoteSetup {
   nodeId: string;
@@ -110,6 +114,7 @@ export default function ServerMenu({
     [toast, setToast] = useState('');
   const [revision, refresh] = useState(0);
   const [remoting, setRemoting] = useState<string | null>(null);
+  const [sessions, setSessions] = useState<RemoteOutgoingSession[]>([]);
   const container = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (toast) {
@@ -158,6 +163,24 @@ export default function ServerMenu({
       window.removeEventListener('cosyee:servers', reload);
     };
   }, [revision, client, shell, origin, bridge, cacheKey]);
+  // 本机正连着的远程桌面：下拉开着时轮询指标，行内显示徽标
+  useEffect(() => {
+    const get = client.remoteOutgoing;
+    if (!get) return;
+    let live = true;
+    let timer: number | undefined;
+    const tick = async () => {
+      const r = await get().catch(() => null);
+      if (!live) return;
+      if (r) setSessions(r.sessions);
+      timer = window.setTimeout(() => void tick(), STATS_POLL_MS);
+    };
+    void tick();
+    return () => {
+      live = false;
+      window.clearTimeout(timer);
+    };
+  }, [client]);
   useEffect(() => {
     if (!anchor) return;
     const outside = (e: PointerEvent) => {
@@ -171,7 +194,7 @@ export default function ServerMenu({
         e.clientY <= anchor.bottom
       )
         return;
-      if (e.target instanceof Element && !container.current?.contains(e.target) && !e.target.closest('.smd-crumb'))
+      if (e.target instanceof Element && !container.current?.contains(e.target) && !e.target.closest('.smd-crumb, .rss-pop'))
         onClose();
     };
     const key = (e: KeyboardEvent) => {
@@ -236,6 +259,8 @@ export default function ServerMenu({
     const label = `${m.name} 的地址`;
     const canRemote =
       m.kind !== 'local' && m.online && !!m.device?.nodeId && !!onRemoteSetup && !!client.remoteCheck && !!client.remoteConnect;
+    const session =
+      m.kind !== 'local' ? sessions.find((x) => (x.nodeId && x.nodeId === m.device?.nodeId) || (!!m.ip && x.host === m.ip)) : undefined;
     return (
       <div key={m.id} className={`smd-item${isOpen ? ' is-open' : ''}`}>
         <div
@@ -255,6 +280,7 @@ export default function ServerMenu({
             <span className="smd-row__name">{m.name}</span>
           </button>
           <span className="smd-row__acts">
+            {session && <SessionStatsBadge session={session} touch={touch} />}
             {cur && (
               <span className="smd-row__ck" aria-hidden="true">
                 <Icon name="check" size={14} />

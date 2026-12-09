@@ -24,10 +24,12 @@ import type {
   RemoteCheck,
   RemoteClientInfo,
   RemoteHostStatus,
+  RemoteHostTuning,
   RemoteIssue,
   RemoteJob,
   RemoteMethod,
   RemoteResult,
+  RemoteTuningItem,
   TailnetNode,
 } from '@cosyee/shared';
 import { cosyeeHome } from '../paths.js';
@@ -333,6 +335,42 @@ interface DeviceConf {
 interface ConfFile {
   version: 1;
   devices: Record<string, DeviceConf>;
+  /** 本机最近一次通过 Cosyee 写入远程桌面流畅度优化项的时间（毫秒时间戳） */
+  hostTunedAt?: number;
+}
+
+export interface WinRdpTuningSpec {
+  readonly regKey: string;
+  readonly key: string;
+  readonly label: string;
+  readonly want: number;
+}
+
+const WIN_RDP_WINSTATIONS_KEY = 'HKLM\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server\\WinStations';
+const WIN_RDP_POLICY_KEY = 'HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services';
+
+/**
+ * Windows 被控端远程桌面流畅度优化项（全部为 DWORD，不含 bEnumerateHWBeforeSW）：
+ * - DWMFRAMEINTERVAL=15：帧率上限 60（未设置时系统上限 30）
+ * - AVC444ModePreferred=1：优先 AVC444
+ * - AVCHardwareEncodePreferred=1：GPU 硬件编码
+ * - GraphicsProfile=1：不自动切省带宽（枚举：1=可伸缩性 2=系统选择 3=最低带宽）
+ * - ImageQuality=2：画质：高（枚举：1=无损 2=高 3=中默认 4=低）
+ */
+export const WIN_RDP_TUNING: readonly WinRdpTuningSpec[] = [
+  { regKey: WIN_RDP_WINSTATIONS_KEY, key: 'DWMFRAMEINTERVAL', label: '帧率上限 60', want: 15 },
+  { regKey: WIN_RDP_POLICY_KEY, key: 'AVC444ModePreferred', label: '优先 AVC444', want: 1 },
+  { regKey: WIN_RDP_POLICY_KEY, key: 'AVCHardwareEncodePreferred', label: 'GPU 硬件编码', want: 1 },
+  { regKey: WIN_RDP_POLICY_KEY, key: 'GraphicsProfile', label: '不自动切省带宽', want: 1 },
+  { regKey: WIN_RDP_POLICY_KEY, key: 'ImageQuality', label: '画质：高', want: 2 },
+] as const;
+
+function parseRegDword(stdout: string, name: string): number | null {
+  const re = new RegExp(`^\\s*${name}\\s+REG_DWORD\\s+0x([0-9a-f]+)\\b`, 'im');
+  const m = re.exec(stdout);
+  if (!m) return null;
+  const n = Number.parseInt(m[1]!, 16);
+  return Number.isFinite(n) ? n : null;
 }
 
 // ───────────── 客户端位置与上游版本 ─────────────
@@ -421,6 +459,8 @@ export interface RemoteDesktopOptions {
   system?: RemoteSystem;
   confFile?: string;
   now?: () => number;
+  /** 本次开机时间（毫秒时间戳），默认 now() - os.uptime()*1000；测试可注入 */
+  bootTime?: () => number;
 }
 
 export class RemoteError extends Error {
@@ -437,6 +477,7 @@ export class RemoteDesktop {
   private readonly sys: RemoteSystem;
   private readonly confFileOverride: string | undefined;
   private readonly now: () => number;
+  private readonly bootTime: () => number;
   private readonly latestCache = new Map<string, { at: number; value: { version: string; url?: string; sha256?: string; assets?: Array<{ name: string; url: string }> } | null }>();
   private readonly jobs = new Map<string, RemoteJob>();
 
@@ -445,6 +486,7 @@ export class RemoteDesktop {
     this.sys = o.system ?? realSystem;
     this.confFileOverride = o.confFile;
     this.now = o.now ?? Date.now;
+    this.bootTime = o.bootTime ?? (() => this.now() - os.uptime() * 1000);
   }
 
   get localOs(): LocalOs {
@@ -458,7 +500,11 @@ export class RemoteDesktop {
   private readConf(): ConfFile {
     try {
       const j = JSON.parse(fs.readFileSync(this.confFile(), 'utf8')) as Partial<ConfFile>;
-      if (j && typeof j.devices === 'object' && j.devices) return { version: 1, devices: j.devices };
+      if (j && typeof j.devices === 'object' && j.devices) {
+        const out: ConfFile = { version: 1, devices: j.devices };
+        if (typeof j.hostTunedAt === 'number' && Number.isFinite(j.hostTunedAt)) out.hostTunedAt = j.hostTunedAt;
+        return out;
+      }
     } catch {
       /* 没有或损坏 */
     }
@@ -630,13 +676,35 @@ export class RemoteDesktop {
 
   // ── 本机作为被控端 ──
 
+  private async readWinTuning(): Promise<RemoteHostTuning> {
+    const regKeys = [...new Set(WIN_RDP_TUNING.map((t) => t.regKey))];
+    const outputs = new Map<string, string>();
+    await Promise.all(
+      regKeys.map(async (regKey) => {
+        const r = await this.sys.run('reg.exe', ['query', regKey]);
+        outputs.set(regKey, r.code === 0 ? r.stdout : '');
+      }),
+    );
+    const items: RemoteTuningItem[] = WIN_RDP_TUNING.map((spec) => {
+      const value = parseRegDword(outputs.get(spec.regKey) ?? '', spec.key);
+      return { key: spec.key, label: spec.label, value, want: spec.want, ok: value === spec.want };
+    });
+    const ok = items.every((i) => i.ok);
+    const hostTunedAt = this.readConf().hostTunedAt;
+    const pendingReboot = ok && typeof hostTunedAt === 'number' && hostTunedAt > this.bootTime();
+    return { items, ok, pendingReboot };
+  }
+
   private async hostStatus(): Promise<RemoteHostStatus | null> {
     const lo = this.localOs;
     if (lo === 'windows') {
-      const r = await this.sys.run('reg.exe', ['query', 'HKLM\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server', '/v', 'fDenyTSConnections']);
+      const [r, listening, tuning] = await Promise.all([
+        this.sys.run('reg.exe', ['query', 'HKLM\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server', '/v', 'fDenyTSConnections']),
+        this.sys.probePort('127.0.0.1', 3389, PORT_TIMEOUT_MS),
+        this.readWinTuning(),
+      ]);
       const denied = /fDenyTSConnections\s+REG_DWORD\s+0x1\b/i.test(r.stdout);
-      const listening = await this.sys.probePort('127.0.0.1', 3389, PORT_TIMEOUT_MS);
-      return { native: { name: '远程桌面', enabled: !denied && listening, port: 3389 }, rustdesk: null };
+      return { native: { name: '远程桌面', enabled: !denied && listening, port: 3389 }, rustdesk: null, tuning };
     }
     if (lo === 'macos') {
       const [vnc, direct] = await Promise.all([this.sys.probePort('127.0.0.1', 5900, PORT_TIMEOUT_MS), this.sys.probePort('127.0.0.1', 21118, PORT_TIMEOUT_MS)]);
@@ -644,6 +712,7 @@ export class RemoteDesktop {
       return {
         native: { name: '屏幕共享', enabled: vnc, port: 5900 },
         rustdesk: { installed, version: installed ? await this.macAppVersion(MAC_RUSTDESK) : null, directPort: direct },
+        tuning: null,
       };
     }
     return null;
@@ -651,11 +720,24 @@ export class RemoteDesktop {
 
   private hostIssues(h: RemoteHostStatus): RemoteIssue[] {
     const out: RemoteIssue[] = [];
-    if (this.localOs === 'windows' && !h.native.enabled) {
-      out.push({
-        code: 'host-rdp-off',
-        text: '本机没有开启远程桌面：设置 → 系统 → 远程桌面 → 打开（Windows 家庭版不支持被远程桌面连接）。',
-      });
+    if (this.localOs === 'windows') {
+      if (!h.native.enabled) {
+        out.push({
+          code: 'host-rdp-off',
+          text: '本机没有开启远程桌面：设置 → 系统 → 远程桌面 → 打开（Windows 家庭版不支持被远程桌面连接）。',
+        });
+      } else if (h.tuning && !h.tuning.ok) {
+        out.push({
+          code: 'host-tuning',
+          text: '远程桌面没有开启流畅度优化：帧率上限 30、CPU 软件编码，连上后还会自动切到省带宽模式。开启后需重启电脑生效。',
+          action: 'tune-host',
+        });
+      } else if (h.tuning?.ok && h.tuning.pendingReboot) {
+        out.push({
+          code: 'host-tuning-reboot',
+          text: '流畅度优化已写入，重启电脑后生效。',
+        });
+      }
     }
     if (this.localOs === 'macos') {
       if (!h.native.enabled) {
@@ -1004,6 +1086,10 @@ export class RemoteDesktop {
       if (!n.self || this.localOs !== 'macos') throw new Error('只能在被控 Mac 本机安装 RustDesk');
       return this.installMacRustdesk(progress);
     }
+    if (action === 'tune-host') {
+      if (!n.self || this.localOs !== 'windows') throw new Error('只能在被控的 Windows 本机开启');
+      return this.tuneWinHost(progress);
+    }
     const method = pickMethod(this.localOs, normalizeOs(n.os));
     if (method === 'rdp' && this.localOs === 'macos') return this.installWindowsApp(progress);
     if (method === 'rustdesk') return this.installWinRustdesk(action === 'update-client', progress);
@@ -1047,6 +1133,33 @@ export class RemoteDesktop {
       );
     }
     return '已在终端里发起密钥配置，完成后重新检测';
+  }
+
+  /** Windows 被控端：UAC 提权写入 5 项远程桌面流畅度优化注册表值（全部来自常量，不拼用户输入） */
+  private async tuneWinHost(progress: (m: string) => void): Promise<string> {
+    progress('正在写入远程桌面流畅度优化，请在系统弹窗里授权…');
+    const regCmd = WIN_RDP_TUNING
+      .map((item) => `reg.exe add "${item.regKey}" /v ${item.key} /t REG_DWORD /d ${item.want} /f`)
+      .join(' && ');
+    const r = await this.sys.run(
+      powershellPath(this.sys),
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        `try { $p = Start-Process -FilePath cmd.exe -ArgumentList ('/c ' + $env:CZ_CMD) -Verb RunAs -Wait -PassThru -WindowStyle Hidden; exit $p.ExitCode } catch { exit 1223 }`,
+      ],
+      { env: { ...this.sys.env, CZ_CMD: regCmd }, timeoutMs: 2 * 60_000 },
+    );
+    if (r.code === 1223) throw new Error('已取消授权');
+    if (r.code !== 0) throw new Error(`写入注册表失败（退出码 ${r.code}）`);
+    progress('正在校验写入结果…');
+    const tuning = await this.readWinTuning();
+    if (!tuning.ok) throw new Error('写入后校验未通过');
+    const conf = this.readConf();
+    conf.hostTunedAt = this.now();
+    this.writeConf(conf);
+    return '已开启远程桌面流畅度优化，重启电脑后生效';
   }
 
   /** RustDesk 已不在 winget 源里：从官方 GitHub 发布页下载 MSI，校验 sha256（GitHub digest）与 Authenticode 签名（Purslane）后提权静默安装 */

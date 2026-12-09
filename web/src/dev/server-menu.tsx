@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import type { ComponentProps } from 'react';
-import type { TailnetDevice } from '@cosyee/shared';
+import type { RemoteOutgoingSession, RemoteSessionStats, TailnetDevice } from '@cosyee/shared';
 import ServerMenu from '../ui/servers/ServerMenu';
 import { Icon } from '../ui/icons/Icon';
 import './server-menu.css';
@@ -14,7 +14,42 @@ interface Scene {
   open?: string;
   showOffline?: boolean;
   loading?: boolean;
+  /** 本机正连着 office-pc 的远程桌面：good=流畅；poor=卡；none=对方没装 Cosyee，没有指标 */
+  stats?: 'good' | 'poor' | 'none';
 }
+
+function mockStats(over: Partial<RemoteSessionStats>): RemoteSessionStats {
+  return {
+    id: 'rdp-tcp 0',
+    clientIp: '100.88.4.17',
+    resolution: '3840x2160',
+    fps: 59.6,
+    inputFps: 60,
+    skipped: { client: 0, network: 0, server: 0 },
+    encodeMs: 3.2,
+    frameQuality: 100,
+    rttMs: 2.4,
+    bandwidthKbps: 471759,
+    lossPct: 0,
+    sentKbps: 18400,
+    transport: 'udp',
+    quality: 'good',
+    at: Date.now(),
+    ...over,
+  };
+}
+const SESSIONS: Record<NonNullable<Scene['stats']>, RemoteOutgoingSession[]> = {
+  good: [{ nodeId: '2', name: 'office-pc', host: '100.70.221.9', stats: mockStats({}) }],
+  poor: [
+    {
+      nodeId: '2',
+      name: 'office-pc',
+      host: '100.70.221.9',
+      stats: mockStats({ fps: 14.2, inputFps: 30, skipped: { client: 0, network: 12.6, server: 3.1 }, rttMs: 186, lossPct: 6.3, bandwidthKbps: 4200, sentKbps: 3900, frameQuality: 62, encodeMs: 11.4, transport: 'udp', quality: 'poor' }),
+    },
+  ],
+  none: [{ nodeId: '2', name: 'office-pc', host: '100.70.221.9', stats: null, reason: '对方没有安装 Cosyee，看不到指标' }],
+};
 
 const SCENES: Scene[] = [
   { id: 'local', cap: '① 选中本机：只列服务器列表里的机器，行首是连接方式', sel: 'local', bridge: true },
@@ -25,6 +60,9 @@ const SCENES: Scene[] = [
   { id: 'web', cap: '⑥ 网页 / 手机浏览器（没有服务器列表）：列装了 Cosyee 的机器', sel: 'local', bridge: false },
   { id: 'touch', cap: '⑦ 窄屏 + 触屏：图标放大', sel: 'mac', bridge: true, touch: true, narrow: true, open: 'local' },
   { id: 'loading', cap: '⑧ 首次打开、还没有缓存：占位行', sel: 'local', bridge: true, loading: true },
+  { id: 'stats', cap: '⑨ 正连着 office-pc 的远程桌面：行内帧率 · 延迟，悬停看详情', sel: 'local', bridge: true, stats: 'good' },
+  { id: 'stats-poor', cap: '⑩ 连接质量差：网络跟不上、丢包', sel: 'local', bridge: true, stats: 'poor' },
+  { id: 'stats-none', cap: '⑪ 窄屏 + 触屏，对方没装 Cosyee：点按徽标看原因', sel: 'local', bridge: true, stats: 'none', touch: true, narrow: true },
 ];
 
 type Props = ComponentProps<typeof ServerMenu>;
@@ -66,6 +104,7 @@ function SceneView({ sc }: { sc: Scene }) {
       }),
       // mac-mini 凭据已齐（直接拉起），其他机器转去 Tailscale 面板补凭据
       remoteCheck: async (nodeId: string) => ({ ready: nodeId === '1' }),
+      remoteOutgoing: async () => ({ sessions: sc.stats ? SESSIONS[sc.stats] : [] }),
       remoteConnect: async () => new Promise((r) => setTimeout(() => r({ ok: true, message: '已打开屏幕共享 mac-mini' }), 600)),
     } as unknown as Props['client'];
     return {

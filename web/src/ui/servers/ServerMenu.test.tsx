@@ -121,3 +121,50 @@ describe('服务器下拉的远程连接图标', () => {
     expect(onRemoteSetup).toHaveBeenCalledWith({ nodeId: 'n-mac', name: 'dane-mac', guide: '需要授权' });
   });
 });
+
+describe('服务器下拉的远程桌面会话指标徽标', () => {
+  const stats = {
+    id: 'RDP-Tcp 0',
+    clientIp: '100.1.1.1',
+    resolution: '2560x1440',
+    fps: 59.6,
+    inputFps: 60,
+    skipped: { client: 0, network: 0, server: 0 },
+    encodeMs: 4,
+    frameQuality: 90,
+    rttMs: 12,
+    bandwidthKbps: 80000,
+    lossPct: 0,
+    sentKbps: 3000,
+    transport: 'udp' as const,
+    quality: 'good' as const,
+    at: 1,
+  };
+  const badges = () => [...document.body.querySelectorAll('.rss-meter')];
+
+  it('只在有会话的那一行显示，按 nodeId 匹配，文案为帧率和延迟', async () => {
+    await mount({
+      remoteOutgoing: vi.fn(async () => ({ sessions: [{ nodeId: 'n-home', name: 'home-server', host: '100.2.2.2', stats }] })) as never,
+    });
+    expect(badges()).toHaveLength(1);
+    expect(badges()[0]!.textContent).toContain('60 fps · 12 ms');
+    const acts = remoteButtons().find((b) => b.getAttribute('aria-label') === '远程连接 home-server')!.parentElement!;
+    expect(acts.firstElementChild).toBe(badges()[0]);
+  });
+
+  it('按 IP 匹配；拿不到指标时仍显示徽标', async () => {
+    await mount({
+      remoteOutgoing: vi.fn(async () => ({
+        sessions: [{ nodeId: null, name: '100.3.3.3', host: '100.3.3.3', stats: null, reason: '对方没有安装 Cosyee，看不到指标' }],
+      })) as never,
+    });
+    expect(badges()).toHaveLength(1);
+    const acts = remoteButtons().find((b) => b.getAttribute('aria-label') === '远程连接 dane-mac')!.parentElement!;
+    expect(acts.contains(badges()[0]!)).toBe(true);
+  });
+
+  it('没有 remoteOutgoing 或没有会话时不显示', async () => {
+    await mount();
+    expect(badges()).toHaveLength(0);
+  });
+});

@@ -468,6 +468,12 @@
   line-height: 1.5;
 }
 
+/* 本机被控端：远程桌面流畅度优化各项（达标为绿色徽标） */
+.cz-tn-tune { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-1); margin-top: var(--sp-2); --ui-badge-fs: var(--fs-2xs); }
+.cz-tn-tune__k { margin-right: var(--sp-1); font-size: var(--fs-xs); color: var(--text-3); }
+/* 浅色主题下 --ok 直接当前景色对比度只有 2.75:1，掺一点正文色压深 */
+.cz-tn-tune .ui-badge--ok { color: color-mix(in srgb, var(--ok) 55%, var(--text)); border-color: color-mix(in srgb, var(--ok) 45%, var(--border)); }
+
 .cz-tn-cred__hint code {
   font-family: var(--font-mono);
   font-size: 11px;
