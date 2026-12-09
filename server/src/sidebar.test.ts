@@ -835,4 +835,145 @@ describe('HTTP 接口', () => {
     expect(srv.store.state.handoffOrigins[c]).toBeUndefined();
   });
 
+  it('永久删除清掉 state.json 里该会话的全部键且不影响其他会话', async () => {
+    const target = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+    const other = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
+    putSession(target, wsDir);
+    putSession(other, wsDir);
+
+    const fill = (id: string) => {
+      const st = srv.store.state;
+      st.unread[id] = true;
+      st.pinned[id] = { cwd: wsDir, pinnedAt: 100 };
+      st.autoPinned[id] = { cwd: wsDir, at: 100, since: 100 };
+      st.sessionConfigs[id] = { model: 'sonnet', effort: 'medium' };
+      st.forks[id] = { cwd: wsDir, src: A, at: 100 };
+      st.replies = st.replies ?? {};
+      st.replies[id] = { m1: [{ msgId: 'm0', exact: 'hi' }] };
+      st.sessionProfiles[id] = 'prof-1';
+      st.accounts.sessions[id] = 'acc-1';
+      st.stops[id] = { kind: 'fatal', reason: 'boom', attempts: 0, state: 'stopped', at: 100 };
+      st.inflight[id] = { cwd: wsDir, at: 100 };
+      st.plans[id] = [{
+        promptId: 'p1',
+        toolUseId: 'tu-1',
+        status: 'approved',
+        at: 100,
+      }];
+      st.planOrigins[id] = { sessionId: A, toolUseId: 'tu-1' };
+      st.handoffOrigins[id] = { sessionId: A };
+      st.sendOrigins[id] = { sessionId: A };
+      st.sessionPeers = st.sessionPeers ?? {};
+      st.sessionPeers[id] = { machine: 'm1', sessionId: A, title: 't' };
+      st.sessionCreatedBy = st.sessionCreatedBy ?? {};
+      st.sessionCreatedBy[id] = 'peer-1';
+    };
+    fill(target);
+    fill(other);
+    srv.store.save();
+
+    expect((await post(`/api/sessions/${target}/delete`, { cwd: wsDir })).status).toBe(200);
+    // skillOptSessions 会隐藏会话，软删除后补上以验证永久删除一并清理
+    srv.store.state.skillOptSessions = srv.store.state.skillOptSessions ?? {};
+    srv.store.state.skillOptSessions[target] = { target: 'skill-1', stage: 'improve' };
+    srv.store.state.skillOptSessions[other] = { target: 'skill-1', stage: 'improve' };
+
+    expect((await post(`/api/sessions/${target}/purge`)).status).toBe(200);
+
+    const st = srv.store.state;
+    const maps = [
+      st.unread,
+      st.pinned,
+      st.autoPinned,
+      st.deleted,
+      st.sessionConfigs,
+      st.forks,
+      st.replies!,
+      st.sessionProfiles,
+      st.accounts.sessions,
+      st.stops,
+      st.inflight,
+      st.plans,
+      st.planOrigins,
+      st.handoffOrigins,
+      st.sendOrigins,
+      st.sessionPeers!,
+      st.sessionCreatedBy!,
+      st.skillOptSessions!,
+    ] as Record<string, unknown>[];
+
+    for (const m of maps) expect(m[target]).toBeUndefined();
+    for (const m of maps) {
+      if (m === st.deleted) continue;
+      expect(m[other]).toBeDefined();
+    }
+
+    // 清理 other，避免污染后续共享 srv 的用例
+    srv.manager.forgetSession(other, { notify: false });
+  });
+
+  it('幽灵会话：delete-preview 不报错，单删和 delete-many 清理状态并正常返回，草稿和无记录不误判', async () => {
+    const ghost1 = '12121212-1212-4121-8121-121212121212';
+    const ghost2 = '23232323-2323-4232-8232-232323232323';
+    const realId = '34343434-3434-4343-8343-343434343434';
+    const unknownId = '45454545-4545-4454-8454-454545454545';
+    const draftId = '56565656-5656-4565-8565-565656565656';
+
+    putSession(realId, wsDir);
+    const seedGhost = (id: string) => {
+      const stop = { kind: 'fatal' as const, reason: 'No conversation found', attempts: 0, state: 'stopped' as const, at: 100 };
+      srv.store.state.autoPinned[id] = { cwd: wsDir, at: 100, since: 100 };
+      srv.store.state.stops[id] = stop;
+      srv.store.state.sessionConfigs[id] = { model: 'sonnet', effort: 'medium' };
+      srv.store.state.accounts.sessions[id] = 'acc-1';
+      srv.sessions['dots'].setStop(id, stop);
+    };
+    seedGhost(ghost1);
+    seedGhost(ghost2);
+
+    // 侧栏置顶接口返回幽灵会话占位行
+    const pinsBefore = await get('/api/pins');
+    expect(pinsBefore.map((p: { id: string }) => p.id)).toContain(ghost1);
+
+    // delete-preview 对幽灵 id 不报错
+    expect(await (await post('/api/sessions/delete-preview', { cwd: wsDir, ids: [ghost1], single: true })).json())
+      .toEqual({ related: 0 });
+    expect(await (await post('/api/sessions/delete-preview', { cwd: wsDir, ids: [ghost1, ghost2] })).json())
+      .toEqual({ related: 0 });
+
+    // 单删幽灵会话：不报 404，返回正常删除形状，状态全清且不进回收站
+    const del1 = await post(`/api/sessions/${ghost1}/delete`, { cwd: wsDir });
+    expect(del1.status).toBe(200);
+    expect(await del1.json()).toEqual({ ok: true, deletedIds: [ghost1] });
+    expect(srv.store.state.autoPinned[ghost1]).toBeUndefined();
+    expect(srv.store.state.stops[ghost1]).toBeUndefined();
+    expect(srv.store.state.sessionConfigs[ghost1]).toBeUndefined();
+    expect(srv.store.state.accounts.sessions[ghost1]).toBeUndefined();
+    expect(srv.sessions['dots'].dot(ghost1)).toBeNull();
+    expect((await get('/api/pins')).map((p: { id: string }) => p.id)).not.toContain(ghost1);
+    expect(await get('/api/deleted')).toEqual([]);
+
+    // 批量 delete-many：真实会话进回收站、幽灵会话直接清理并计入 deleted/deletedIds、纯不存在的 id 忽略
+    const delMany = await post('/api/sessions/delete-many', { cwd: wsDir, ids: [realId, ghost2, 'nope'] });
+    expect(delMany.status).toBe(200);
+    const delManyBody = await delMany.json();
+    expect(delManyBody.deleted).toBe(2);
+    expect(delManyBody.skipped).toBe(0);
+    expect(delManyBody.deletedIds).toHaveLength(2);
+    expect(delManyBody.deletedIds).toEqual(expect.arrayContaining([realId, ghost2]));
+    expect(srv.store.state.autoPinned[ghost2]).toBeUndefined();
+    expect(srv.store.state.stops[ghost2]).toBeUndefined();
+    expect((await get('/api/deleted')).map((d: { id: string }) => d.id)).toEqual([realId]);
+
+    // 纯粹不存在且无状态记录的 id 仍返回 404
+    expect((await post(`/api/sessions/${unknownId}/delete`, { cwd: wsDir })).status).toBe(404);
+
+    // 草稿会话（尚无 jsonl）不当作幽灵
+    (srv.manager as unknown as { drafts: Set<string> }).drafts.add(draftId);
+    srv.store.state.sessionConfigs[draftId] = { model: 'sonnet', effort: 'medium' };
+    expect((await post(`/api/sessions/${draftId}/delete`, { cwd: wsDir })).status).toBe(404);
+    expect(srv.store.state.sessionConfigs[draftId]).toBeDefined();
+    (srv.manager as unknown as { drafts: Set<string> }).drafts.delete(draftId);
+  });
+
 });

@@ -471,6 +471,37 @@ export class Sessions {
     return null;
   }
 
+  /** 同步找会话文件：先按 cwd 编码找，再扫 projects 目录；传了额外账号目录时也一并检查其 projects/。 */
+  locateSync(id: string, cwd?: string, accountDir?: string | null): LocatedSession | null {
+    if (!isSafeId(id)) return null;
+    const roots = [projectsDir()];
+    if (accountDir) {
+      const accProjects = path.join(accountDir, 'projects');
+      if (path.resolve(accProjects) !== path.resolve(roots[0]!)) roots.push(accProjects);
+    }
+    for (const root of roots) {
+      if (cwd) {
+        for (const name of encodeCwdCandidates(cwd)) {
+          const d = path.join(root, name);
+          const f = path.join(d, `${id}.jsonl`);
+          if (fs.existsSync(f)) return { file: f, dir: d };
+        }
+      }
+      let names: string[];
+      try {
+        names = fs.readdirSync(root);
+      } catch {
+        continue;
+      }
+      for (const n of names) {
+        const d = path.join(root, n);
+        const f = path.join(d, `${id}.jsonl`);
+        if (fs.existsSync(f)) return { file: f, dir: d };
+      }
+    }
+    return null;
+  }
+
   /** 从会话文件头部读出它记录的 cwd（context refresh 没带 cwd 时用）。 */
   async findCwd(id: string): Promise<string | null> {
     const loc = await this.locate(id);

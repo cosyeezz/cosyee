@@ -206,15 +206,9 @@ export class Trash {
 
   private clearPurged(id: string): void {
     // 文件已经不在了（被外部删掉）时，只清掉记录
-    const st = this.store.state;
-    delete st.deleted[id];
-    delete st.unread[id];
-    delete st.forks[id];
-    if (st.replies) delete st.replies[id];
-    if (st.sessionPeers) delete st.sessionPeers[id];
-    if (st.sessionCreatedBy) delete st.sessionCreatedBy[id];
+    this.dots.viewed(id);
     this.pins.clear(id);
     this.stops?.clear(id);
-    this.store.save();
+    this.store.clearSessionState(id);
   }
 }

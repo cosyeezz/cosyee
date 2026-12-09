@@ -29,3 +29,4 @@ paths:
 
 - 不要在 `groups` 里直接改 `g.sessions` 去掉原会话：整组删除和空组判断都依赖完整列表。
 - 计划「新会话执行」和「交给新会话」开出的新会话会自动置顶（`pins.ts` 的 `autoPin`），空闲 15 分钟才回工作空间列表。只在组内归并的话，正在用的接续会话几乎永远折叠不上，所以必须跨置顶区和组一起算。
+- **幽灵会话（无 jsonl 却一直挂在侧栏、删不掉、发消息报 No conversation found）**：首启进程早退未写出 `<id>.jsonl`，但 `drafts` 已删、`Runner.initArgs.isNew` 已被置为 `false`，后续一律 `--resume` 失败被记入 `stops(fatal)`；`stops` 播种出 `error` 状态点导致 `pins` 认为运行中而永不过期，`/api/pins` 返回占位行，删除接口查不到文件报 404 或跳过。修复：抽统一清理 `StateStore.clearSessionState` 并由 `Manager.forgetSession` / `Trash.clearPurged` 复用，清除 `state.json` 里全部以会话 id 为键的记录；单删 / `delete-many` 对无文件、无活 runner、非草稿、非回收站且有残留状态的幽灵会话直接清理并返回成功；`Runner.spawn` 通过 `Sessions.locateSync` 检查文件是否存在，不存在时回退 `--session-id`；`Manager` 启动时扫描 `stops` 与 `autoPinned` 自动清理幽灵记录（`cwd` 目录不存在时跳过）。

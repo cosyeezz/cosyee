@@ -4,6 +4,9 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SessionConfig } from '@cosyee/shared';
 import { Manager, RESUME_STAGGER_MS, resumePromptText } from './claude/manager.js';
+import { encodeCwd } from './paths.js';
+import { Pins } from './pins.js';
+import { Sessions } from './sessions.js';
 import { DotState } from './state.js';
 import { StopStore } from './stops.js';
 import { StateStore } from './workspaces.js';
@@ -380,5 +383,181 @@ describe('Manager.recoverInterrupted 主会话自动续接', () => {
     await m2.shutdown(100);
     vi.advanceTimersByTime(5_000);
     expect(sent).toEqual([SID1]);
+  });
+});
+
+describe('幽灵会话：启动对账与发消息回退 --session-id', () => {
+  let dir = '';
+
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-ghost-'));
+    vi.stubEnv('CLAUDE_CONFIG_DIR', path.join(dir, 'claude'));
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  function writeJsonl(rootDir: string, cwd: string, id: string) {
+    const p = path.join(rootDir, 'projects', encodeCwd(cwd), `${id}.jsonl`);
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, '{"type":"user","message":{"role":"user","content":"hi"}}\n');
+    return p;
+  }
+
+  it('启动对账清理 stops 和 autoPinned 里的幽灵会话，保留真实会话、cwd 缺失项和非两类来源的记录', async () => {
+    const ws = path.join(dir, 'ws');
+    const missingWs = path.join(dir, 'unmounted-ws');
+    fs.mkdirSync(ws, { recursive: true });
+
+    const ghostStop = '10101010-1010-4101-8101-101010101010';
+    const ghostAutoPin = '20202020-2020-4202-8202-202020202020';
+    const realStop = '30303030-3030-4303-8303-303030303030';
+    const unmountedGhost = '40404040-4040-4404-8404-404040404040';
+    const configOnly = '50505050-5050-4505-8505-505050505050';
+    const deletedStop = '60606060-6060-4606-8606-606060606060';
+
+    writeJsonl(path.join(dir, 'claude'), ws, realStop);
+
+    const store = new StateStore(path.join(dir, 'state.json'));
+    const st = store.state;
+    // 1. stops + autoPinned 幽灵（cwd 存在，无 jsonl）→ 清理
+    st.stops[ghostStop] = { kind: 'fatal', reason: 'No conversation found', attempts: 0, state: 'stopped', at: 100 };
+    st.autoPinned[ghostStop] = { cwd: ws, at: 100, since: 100 };
+    st.sessionConfigs[ghostStop] = CFG;
+    st.accounts.sessions[ghostStop] = 'acc-1';
+    // 2. 仅 autoPinned 幽灵（cwd 存在，无 jsonl）→ 清理
+    st.autoPinned[ghostAutoPin] = { cwd: ws, at: 100, since: 100 };
+    st.sessionConfigs[ghostAutoPin] = CFG;
+    // 3. 有真实 jsonl 的 stop → 保留
+    st.stops[realStop] = { kind: 'fatal', reason: 'err', attempts: 0, state: 'stopped', at: 100 };
+    st.autoPinned[realStop] = { cwd: ws, at: 100, since: 100 };
+    // 4. cwd 目录本身不存在（盘未挂上）→ 跳过不清理
+    st.stops[unmountedGhost] = { kind: 'fatal', reason: 'err', attempts: 0, state: 'stopped', at: 100 };
+    st.autoPinned[unmountedGhost] = { cwd: missingWs, at: 100, since: 100 };
+    // 5. 仅在 sessionConfigs / pinned 里（不在 stops 或 autoPinned）→ 不误删
+    st.sessionConfigs[configOnly] = CFG;
+    st.pinned[configOnly] = { cwd: ws, pinnedAt: 100 };
+    // 6. 已在回收站 deleted 里 → 跳过
+    st.stops[deletedStop] = { kind: 'fatal', reason: 'err', attempts: 0, state: 'stopped', at: 100 };
+    st.deleted[deletedStop] = { cwd: ws, title: 'del', deletedAt: 100 };
+
+    const dots = new DotState(store);
+    const stops = new StopStore(store);
+    const pins = new Pins(store, { hasStatus: (id) => dots.dot(id) !== null });
+    const sessions = new Sessions(dots);
+
+    const m = new Manager({
+      dots,
+      sessions,
+      stops,
+      pins,
+      store,
+      configs: {
+        get: (id) => store.state.sessionConfigs[id] ?? null,
+        set: (id, c) => { store.state.sessionConfigs[id] = c; },
+        delete: (id) => { delete store.state.sessionConfigs[id]; },
+      },
+      retryPollMs: 0,
+    });
+
+    // 两个幽灵被清理
+    expect(st.stops[ghostStop]).toBeUndefined();
+    expect(st.autoPinned[ghostStop]).toBeUndefined();
+    expect(st.sessionConfigs[ghostStop]).toBeUndefined();
+    expect(st.accounts.sessions[ghostStop]).toBeUndefined();
+    expect(dots.dot(ghostStop)).toBeNull();
+
+    expect(st.autoPinned[ghostAutoPin]).toBeUndefined();
+    expect(st.sessionConfigs[ghostAutoPin]).toBeUndefined();
+
+    // 真实会话、未挂载 cwd、仅 config/pinned、已进回收站均保留
+    expect(st.stops[realStop]).toBeDefined();
+    expect(dots.dot(realStop)).toBe('error');
+    expect(st.stops[unmountedGhost]).toBeDefined();
+    expect(st.autoPinned[unmountedGhost]).toBeDefined();
+    expect(st.sessionConfigs[configOnly]).toBeDefined();
+    expect(st.pinned[configOnly]).toBeDefined();
+    expect(st.stops[deletedStop]).toBeDefined();
+    expect(st.deleted[deletedStop]).toBeDefined();
+
+    pins.dispose();
+    await m.shutdown(100);
+  });
+
+  it('createRunner 在 jsonl 不存在时用 --session-id，落在主目录或额外账号目录下时用 --resume', async () => {
+    const ws = path.join(dir, 'ws');
+    const altAccountDir = path.join(dir, 'alt-account');
+    fs.mkdirSync(ws, { recursive: true });
+    fs.mkdirSync(altAccountDir, { recursive: true });
+
+    const logFile = path.join(dir, 'spawns.log');
+    const js = path.join(dir, 'fake.cjs');
+    fs.writeFileSync(
+      js,
+      `const fs = require('fs');\n` +
+        `fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(process.argv.slice(2)) + '\\n');\n` +
+        `process.exit(1);\n`,
+    );
+    let claudePath: string;
+    if (process.platform === 'win32') {
+      claudePath = path.join(dir, 'fake.cmd');
+      fs.writeFileSync(claudePath, `@"${process.execPath}" "${js}" %*\r\n`);
+    } else {
+      claudePath = path.join(dir, 'fake.sh');
+      fs.writeFileSync(claudePath, `#!/bin/sh\nexec "${process.execPath}" "${js}" "$@"\n`, { mode: 0o755 });
+    }
+
+    const store = new StateStore(path.join(dir, 'state.json'));
+    const dots = new DotState(store);
+    const sessions = new Sessions(dots);
+    const m = new Manager({
+      dots,
+      sessions,
+      store,
+      claudePath,
+      accounts: {
+        resolve: (id: string) => (id === SID2 ? { id: 'alt', dir: altAccountDir } : { id: 'default', dir: null }),
+        prepare: () => {},
+        bind: () => {},
+        isKiro: () => false,
+      } as any,
+      configs: {
+        get: () => CFG,
+        set: () => {},
+      },
+      retryPollMs: 0,
+    });
+
+    const waitSpawns = async (count: number) => {
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline) {
+        if (fs.existsSync(logFile)) {
+          const lines = fs.readFileSync(logFile, 'utf8').trim().split('\n').filter(Boolean);
+          if (lines.length >= count) return lines.map((l) => JSON.parse(l) as string[]);
+        }
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      throw new Error(`timeout waiting for ${count} spawns`);
+    };
+
+    const client = { send: () => {} };
+
+    // SID1 无 jsonl，即使 isNew=false 也应 --session-id
+    m.handle(client, { t: 'send', id: '00000000-0000-4000-8000-000000000001', sessionId: SID1, cwd: ws, text: 'hi', isNew: false, config: CFG });
+    let spawns = await waitSpawns(1);
+    expect(spawns[0]).toContain('--session-id');
+    expect(spawns[0]).not.toContain('--resume');
+
+    // SID2 jsonl 在额外账号目录下，应 --resume
+    writeJsonl(altAccountDir, ws, SID2);
+    m.handle(client, { t: 'send', id: '00000000-0000-4000-8000-000000000002', sessionId: SID2, cwd: ws, text: 'hi', isNew: false, config: CFG });
+    spawns = await waitSpawns(2);
+    expect(spawns[1]).toContain('--resume');
+    expect(spawns[1]).not.toContain('--session-id');
+
+    await m.shutdown(100);
   });
 });

@@ -60,7 +60,7 @@ import { stripAdded } from '../transcript.js';
 import type { DotState, InflightPhase } from '../state.js';
 import { MAX_AUTO_RETRIES, RATE_LIMIT_BUFFER_MS, RATE_LIMIT_FALLBACK_MS, type StopStore, transientRetryDelay } from '../stops.js';
 import { ToolProfiles } from '../toolProfiles.js';
-import { AGENT_NAME_RE, HttpError, type PlanRecord, TOOL_NAME_RE, parseSubagents } from '../workspaces.js';
+import { AGENT_NAME_RE, HttpError, type PlanRecord, type StateStore, TOOL_NAME_RE, parseSubagents } from '../workspaces.js';
 import { type AlignAccount, alignSessionConfig, modelAvailable } from './accountAlign.js';
 import { HANDOFF_INSTRUCTION, HANDOFF_PENDING_TTL_MS } from './handoff.js';
 import { AutoTitle } from './autotitle.js';
@@ -105,6 +105,8 @@ export interface Client {
 export interface ManagerOptions {
   dots: DotState;
   sessions: Sessions;
+  /** 持久化状态存储（用于彻底清理会话记录与启动对账）；不传则只清理内存与各子存储（旧测试） */
+  store?: StateStore;
   /** 置顶：会话开始 / 停止执行时自动置顶、顺延到期时间；不传则不做自动置顶（旧测试） */
   pins?: Pins;
   /** 会话因错误停止的记录与自动重试存储；不传则关闭该功能（旧测试） */
@@ -303,6 +305,7 @@ export interface AccountModelSources {
 export interface SessionConfigStore {
   get(sessionId: string): SessionConfig | null;
   set(sessionId: string, config: SessionConfig): void;
+  delete?(sessionId: string): void;
 }
 
 export interface SessionAccounts {
@@ -581,6 +584,7 @@ export class Manager {
   private ctxLive = new Map<string, { timer: NodeJS.Timeout | null; last: number; busy: boolean }>();
   private readonly dots: DotState;
   private readonly sessions: Sessions;
+  private readonly store?: StateStore;
   private readonly pins?: Pins;
   private readonly stops?: StopStore;
   private readonly retryPollMs: number;
@@ -734,6 +738,7 @@ export class Manager {
   constructor(opts: ManagerOptions) {
     this.dots = opts.dots;
     this.sessions = opts.sessions;
+    this.store = opts.store;
     this.pins = opts.pins;
     this.stops = opts.stops;
     this.retryPollMs = opts.retryPollMs ?? DEFAULT_RETRY_POLL_MS;
@@ -828,6 +833,7 @@ export class Manager {
     }
     this.cleanPersistedQueuesOnStartup();
     this.recoverInterrupted();
+    this.reconcileGhostSessions();
     this.wireStatusPins();
   }
 
@@ -2977,11 +2983,16 @@ export class Manager {
       ...(this.onKiroTurnEnd ? { onKiroTurnEnd: this.onKiroTurnEnd } : {}),
       now: this.now,
     });
+    const sessionExists = typeof this.sessions?.locateSync === 'function'
+      ? () => !!this.sessions.locateSync(id, cwd, account?.dir)
+      : undefined;
+    const effectiveNew = isNew || (sessionExists ? !sessionExists() : false);
     const runner: Runner = new Runner({
       sessionId: id,
       cwd,
       account,
-      isNew,
+      isNew: effectiveNew,
+      ...(sessionExists ? { sessionExists } : {}),
       config,
       probe,
       timings: this.timings,
@@ -4432,9 +4443,15 @@ export class Manager {
     return this.runners.has(id);
   }
 
-  /** 永久删除会话时清理委派任务、待送达通知、停止记录与落盘目录；软删除不调用 */
-  forgetSession(id: string): void {
+  /** 是否为尚未发出首条消息的新会话草稿 */
+  isDraft(id: string): boolean {
+    return this.drafts.has(id);
+  }
+
+  /** 永久删除 / 清理幽灵会话时清掉该会话的全部内存、sidecar 与 state.json 状态记录；软删除不调用 */
+  forgetSession(id: string, opts?: { notify?: boolean }): void {
     this.drafts.delete(id);
+    this.cwdOf.delete(id);
     this.advisors.delete(id);
     this.idleWatch.forget(id);
     this.idleTurns.delete(id);
@@ -4457,10 +4474,16 @@ export class Manager {
       this.delegateJobs.delete(id);
     }
     this.stops?.clear(id);
+    this.dots?.setStop?.(id, null);
+    this.dots?.viewed?.(id);
     this.dots?.clearInflight(id);
     this.dots?.setBackground(id, 0, 'delegate');
     this.dots?.setAttention?.(id, false);
     this.dots?.setWaiting?.(id, false);
+    this.pins?.clear(id);
+    this.accounts?.unbind?.(id);
+    if (!this.profiles.unbind(id)) this.profiles.gc();
+    this.configs?.delete?.(id);
     this.waitingOf.delete(id);
     this.persistentOf.delete(id);
     this.lastPlanIds.delete(id);
@@ -4470,6 +4493,8 @@ export class Manager {
     this.promptStore?.delete(id);
     this.translationStore?.delete(id);
     void this.delegateRecord?.deleteSession(id);
+    this.store?.clearSessionState(id);
+    if (opts?.notify !== false) this.notifySidebar();
   }
 
   // ───────────── 错误停止与自动重试 ─────────────
@@ -4704,6 +4729,28 @@ export class Manager {
       timer.unref?.();
       this.resumeTimers.add(timer);
     }
+  }
+
+  /**
+   * 启动对账：清理 stops 与 autoPinned 里残留的幽灵会话（jsonl 从未写出且无活进程 / 草稿 / 回收站记录）。
+   * 只扫描这两类来源避免误删；若记录的 cwd 目录本身不存在（例如盘未挂载）则跳过不清理。
+   */
+  private reconcileGhostSessions(): void {
+    if (!this.store || typeof this.sessions?.locateSync !== 'function') return;
+    const st = this.store.state;
+    const candidates = new Set<string>([...Object.keys(st.stops), ...Object.keys(st.autoPinned)]);
+    if (candidates.size === 0) return;
+    let cleaned = false;
+    for (const id of candidates) {
+      if (st.deleted[id] || this.hasLiveRunner(id) || this.drafts.has(id) || this.pendingResume.has(id)) continue;
+      const cwd = st.autoPinned[id]?.cwd ?? st.stops[id]?.cwd;
+      if (cwd && !dirExists(cwd)) continue;
+      const accountDir = this.accounts?.resolve(id)?.dir ?? null;
+      if (this.sessions.locateSync(id, cwd, accountDir)) continue;
+      this.forgetSession(id, { notify: false });
+      cleaned = true;
+    }
+    if (cleaned) this.notifySidebar();
   }
 
   /** Runner 报告本轮因错误停止或进程异常退出：按规则记录并安排自动重试 */

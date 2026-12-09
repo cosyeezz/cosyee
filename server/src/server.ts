@@ -865,6 +865,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     },
     dots,
     sessions,
+    store,
     pins,
     stops,
     delegateRecord,
@@ -881,6 +882,12 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     },
     configs: {
       get: (id) => store.state.sessionConfigs[id] ?? null,
+      delete: (id) => {
+        if (id in store.state.sessionConfigs) {
+          delete store.state.sessionConfigs[id];
+          store.save();
+        }
+      },
       set: (id, c) => {
         const cur = store.state.sessionConfigs[id];
         if (cur && cur.model === c.model && cur.effort === c.effort && !!cur.ultracode === !!c.ultracode && (cur.permissionMode ?? 'auto') === (c.permissionMode ?? 'auto')) return;

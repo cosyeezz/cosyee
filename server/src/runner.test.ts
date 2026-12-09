@@ -1965,3 +1965,79 @@ describe('limbo waiting 明细、常驻任务与缺陷修复 (a)(b)', () => {
     expect(log.turnOks).toBe(0);
   });
 });
+
+describe('Runner.spawn：会话文件不存在时回退 --session-id', () => {
+  it('首次早退未写 jsonl 时同 runner 重启仍用 --session-id，文件落盘后切回 --resume', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-runner-spawn-'));
+    try {
+      const logFile = path.join(tmp, 'spawns.log');
+      const js = path.join(tmp, 'fake.cjs');
+      fs.writeFileSync(
+        js,
+        `const fs = require('fs');\n` +
+          `fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(process.argv.slice(2)) + '\\n');\n` +
+          `process.exit(1);\n`,
+      );
+      let claudePath: string;
+      if (process.platform === 'win32') {
+        claudePath = path.join(tmp, 'fake.cmd');
+        fs.writeFileSync(claudePath, `@"${process.execPath}" "${js}" %*\r\n`);
+      } else {
+        claudePath = path.join(tmp, 'fake.sh');
+        fs.writeFileSync(claudePath, `#!/bin/sh\nexec "${process.execPath}" "${js}" "$@"\n`, { mode: 0o755 });
+      }
+
+      let exists = false;
+      let exitResolve: (() => void) | null = null;
+      const waitExit = () => new Promise<void>((res) => { exitResolve = res; });
+
+      const r = new Runner({
+        sessionId: U1,
+        cwd: tmp,
+        isNew: true,
+        sessionExists: () => exists,
+        config: { model: 'haiku', effort: 'low' },
+        claudePath,
+        timings: { idleMs: 60_000, limboQuietMs: 1000, limboBusyMs: 5000, interruptKillMs: 500, requestTimeoutMs: 1000 },
+        hooks: {
+          onEvent: () => {},
+          onStatus: () => {},
+          onSettings: () => {},
+          onTurnEnd: () => {},
+          onExit: () => {
+            const fn = exitResolve;
+            exitResolve = null;
+            fn?.();
+          },
+        },
+      });
+
+      // 第 1 次启动：isNew=true，早退未落盘
+      let exited = waitExit();
+      r.send('first', cfg);
+      await exited;
+
+      // 第 2 次同 runner 重启：initArgs.isNew 已被置为 false，但文件仍不存在 → 仍应 --session-id
+      exited = waitExit();
+      r.send('second', cfg);
+      await exited;
+
+      // 第 3 次：文件已存在 → 应 --resume
+      exists = true;
+      exited = waitExit();
+      r.send('third', cfg);
+      await exited;
+
+      const spawns = fs.readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l) as string[]);
+      expect(spawns).toHaveLength(3);
+      expect(spawns[0]).toContain('--session-id');
+      expect(spawns[0]).not.toContain('--resume');
+      expect(spawns[1]).toContain('--session-id');
+      expect(spawns[1]).not.toContain('--resume');
+      expect(spawns[2]).toContain('--resume');
+      expect(spawns[2]).not.toContain('--session-id');
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});

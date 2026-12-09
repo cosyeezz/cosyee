@@ -1340,6 +1340,64 @@ export class StateStore {
     return true;
   }
 
+  /** 检查 state.json 里是否存在以该会话 id 为键的残留记录（不含回收站 deleted） */
+  hasSessionState(id: string): boolean {
+    const st = this.data;
+    const has = (map: Record<string, unknown> | undefined): boolean =>
+      !!map && Object.prototype.hasOwnProperty.call(map, id);
+    return (
+      has(st.unread) ||
+      has(st.pinned) ||
+      has(st.autoPinned) ||
+      has(st.sessionConfigs) ||
+      has(st.forks) ||
+      has(st.replies) ||
+      has(st.sessionProfiles) ||
+      has(st.accounts.sessions) ||
+      has(st.stops) ||
+      has(st.inflight) ||
+      has(st.plans) ||
+      has(st.planOrigins) ||
+      has(st.handoffOrigins) ||
+      has(st.sendOrigins) ||
+      has(st.sessionPeers) ||
+      has(st.sessionCreatedBy) ||
+      has(st.skillOptSessions)
+    );
+  }
+
+  /** 清掉 state.json 里以该会话 id 为键的所有记录；返回是否有改动。 */
+  clearSessionState(id: string): boolean {
+    const st = this.data;
+    let dirty = false;
+    const drop = (map: Record<string, unknown> | undefined): void => {
+      if (map && Object.prototype.hasOwnProperty.call(map, id)) {
+        delete map[id];
+        dirty = true;
+      }
+    };
+    drop(st.unread);
+    drop(st.pinned);
+    drop(st.autoPinned);
+    drop(st.deleted);
+    drop(st.sessionConfigs);
+    drop(st.forks);
+    drop(st.replies);
+    drop(st.sessionProfiles);
+    drop(st.accounts.sessions);
+    drop(st.stops);
+    drop(st.inflight);
+    drop(st.plans);
+    drop(st.planOrigins);
+    drop(st.handoffOrigins);
+    drop(st.sendOrigins);
+    drop(st.sessionPeers);
+    drop(st.sessionCreatedBy);
+    drop(st.skillOptSessions);
+    if (dirty) this.save();
+    return dirty;
+  }
+
   /** 读取跨机协同设置（副本） */
   getCollabSettings(): CollabSettings {
     return { ...(this.data.collab ?? {}) };

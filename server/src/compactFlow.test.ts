@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AUTO_CONTINUE_TEXT, type ContextUsage, type CosyeeUserEvent, type QueueItem, type ServerMsg, type SessionConfig } from '@cosyee/shared';
 import { type Client, Manager } from './claude/manager.js';
 import type { Runner } from './claude/runner.js';
+import { encodeCwd } from './paths.js';
 import { Sessions } from './sessions.js';
 import { DotState } from './state.js';
 import { ToolProfiles } from './toolProfiles.js';
@@ -82,6 +83,12 @@ process.stdin.on('data', (d) => {
         : '';
     const uuid = m.uuid || '';
     fs.appendFileSync(process.env.FAKE_LOG, 'USER ' + pid + ' ' + JSON.stringify({ uuid, text }) + '\n');
+    const sdir = process.env.FAKE_SESSION_DIR;
+    const sid = process.env.COSYEE_SESSION_ID;
+    if (sdir && sid) {
+      fs.mkdirSync(sdir, { recursive: true });
+      fs.appendFileSync(require('path').join(sdir, sid + '.jsonl'), JSON.stringify({ type: 'user', uuid }) + '\n');
+    }
 
     out({ type: 'system', subtype: 'init', tools: ['Bash', 'Read', 'NotebookEdit', 'mcp__cosyee__request_compaction'] });
 
@@ -170,8 +177,11 @@ function makeContextUsage(autoCompactThreshold: number | undefined = 100_000, to
 
 function setup(extraEnv: Record<string, string> = {}, extraOpts: { cavemanPrompt?: () => string } = {}): TestEnv {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-cflow-'));
+  const claudeDir = path.join(tmp, 'claude');
+  vi.stubEnv('CLAUDE_CONFIG_DIR', claudeDir);
   const cwd = path.join(tmp, 'ws');
   fs.mkdirSync(cwd, { recursive: true });
+  const fakeSessionDir = path.join(claudeDir, 'projects', encodeCwd(cwd));
   const logFile = path.join(tmp, 'log.txt');
   const js = path.join(tmp, 'fake.cjs');
   fs.writeFileSync(js, FAKE_CLI);
@@ -225,7 +235,7 @@ function setup(extraEnv: Record<string, string> = {}, extraOpts: { cavemanPrompt
     toolProfiles: profiles,
     claudePath,
     now: () => env.now,
-    extraEnv: () => ({ FAKE_LOG: logFile, ...extraEnv }),
+    extraEnv: () => ({ FAKE_LOG: logFile, FAKE_SESSION_DIR: fakeSessionDir, ...extraEnv }),
     ...(extraOpts.cavemanPrompt ? { cavemanPrompt: extraOpts.cavemanPrompt } : {}),
     timings: { idleMs: 60_000, probeIdleMs: 60_000, interruptKillMs: 2000 },
   });
@@ -253,6 +263,7 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  vi.unstubAllEnvs();
   if (active) {
     await active.manager.shutdown(2000);
     fs.rmSync(active.tmp, { recursive: true, force: true });

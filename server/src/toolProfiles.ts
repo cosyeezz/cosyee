@@ -243,6 +243,15 @@ export class ToolProfiles {
     return { id, profile: this.state.toolProfiles[id] };
   }
 
+  /** 解除会话的快照绑定并回收无引用的快照 */
+  unbind(sessionId: string): boolean {
+    if (!Object.prototype.hasOwnProperty.call(this.state.sessionProfiles, sessionId)) return false;
+    delete this.state.sessionProfiles[sessionId];
+    this.gcInPlace();
+    this.save();
+    return true;
+  }
+
   /** 回收不再被 currentProfile、legacyProfile 或任何 sessionProfiles 引用的快照 */
   gc(): void {
     if (this.gcInPlace()) this.save();

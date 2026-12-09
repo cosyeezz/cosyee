@@ -144,6 +144,8 @@ export interface RunnerInit {
   cwd: string;
   /** true：--session-id（新会话）；false：--resume */
   isNew: boolean;
+  /** 每次 spawn 时同步检查会话记录文件是否已存在；返回 false 时改用 --session-id 按新会话启动 */
+  sessionExists?: () => boolean;
   config: SessionConfig;
   hooks: RunnerHooks;
   /** 仅为读取上下文 / 设置而启动（不发消息），空闲回收更快 */
@@ -590,6 +592,7 @@ export class Runner {
     this.evolveEnabled = init.evolve ? init.evolve.enabled : true;
     this.queueStore = init.queueStore;
     this.promptStore = init.promptStore;
+    this.sessionExists = init.sessionExists;
     if (this.promptStore) {
       this.pendingNotes = [...this.promptStore.read(this.sessionId).notes];
     }
@@ -666,6 +669,7 @@ export class Runner {
   private readonly cavemanPrompt?: () => string;
   private readonly peerPrompt?: () => string;
   private readonly sessionSend?: RunnerInit['sessionSend'];
+  private readonly sessionExists?: () => boolean;
   private _startPeerPrompt: string | null = null;
   private initArgs: { isNew: boolean; flagSettings?: () => Record<string, unknown>; pluginDir?: () => string | null };
   /** API / Kiro 账号这次启动用的私有 settings 文件（含密钥），进程退出后删掉 */
@@ -1248,7 +1252,9 @@ export class Runner {
     // Windows 下 .cmd/.bat 经 cmd.exe 转发，换行会截断命令行（同 claudeBackend.ts）
     const flattenForCmd = (s: string) =>
       process.platform === 'win32' && /\.(cmd|bat)$/i.test(this.claudePath) ? s.replace(/[\r\n]+/g, ' ') : s;
-    const args = buildArgs(this.sessionId, this.initArgs.isNew, this.applied, settings, {
+    // 会话记录文件尚未写出时一律用 --session-id 按新会话启动，避免首启早退后重发 --resume 报 No conversation found
+    const useNew = this.initArgs.isNew || (this.sessionExists ? !this.sessionExists() : false);
+    const args = buildArgs(this.sessionId, useNew, this.applied, settings, {
       delegate,
       delegatePrompt: startDelegatePrompt,
       globalPrompt: flattenForCmd(startGlobalPrompt),

@@ -2531,6 +2531,22 @@ ${body.note.trim()}`;
       const cwd = await deps.manager.cwdOfSession(id) ?? fromCwd;
       return deps.sessions.get(id, cwd);
     };
+    const isGhostSession = async (id: string, cwd?: string): Promise<boolean> => {
+      if (deps.trash.isDeleted(id)) return false;
+      if (deps.manager.hasLiveRunner?.(id)) return false;
+      if (deps.manager.isDraft?.(id)) return false;
+      if (!deps.store.hasSessionState(id)) return false;
+      return !(await deps.sessions.locate(id, cwd));
+    };
+    const clearGhostSession = (id: string, notify: boolean): void => {
+      if (deps.manager.forgetSession) {
+        deps.manager.forgetSession(id, { notify });
+      } else {
+        deps.store.clearSessionState(id);
+        deps.pins.clear(id);
+        if (notify) deps.manager.notifySidebar();
+      }
+    };
     if (method === 'POST' && (p === '/api/sessions/delete-many' || p === '/api/sessions/delete-preview')) {
       const body = await readJson(req);
       const cwd = needCwd(body.cwd);
@@ -2552,8 +2568,18 @@ ${body.note.trim()}`;
         return sendJson(res, 200, { related: deps.trash.relatedDeleteCount(rows, origins, exclude) });
       }
       const r = deps.trash.softDeleteMany(rows, origins, exclude);
-      if (r.deleted.length) deps.manager.notifySidebar();
-      return sendJson(res, 200, { deleted: r.deleted.length, skipped: r.skipped.length, deletedIds: r.deleted });
+      const deletedIds = [...r.deleted];
+      const handled = new Set([...rows.map((row) => row.id), ...deletedIds, ...r.skipped]);
+      for (const id of ids) {
+        if (handled.has(id)) continue;
+        if (await isGhostSession(id, cwd)) {
+          clearGhostSession(id, false);
+          deletedIds.push(id);
+          handled.add(id);
+        }
+      }
+      if (deletedIds.length) deps.manager.notifySidebar();
+      return sendJson(res, 200, { deleted: deletedIds.length, skipped: r.skipped.length, deletedIds });
     }
 
     if (method === 'POST' && p === '/api/deleted/restore') {
@@ -2566,7 +2592,7 @@ ${body.note.trim()}`;
       const r = await deps.trash.purgeMany(
         needIds((await readJson(req)).ids),
         (sid, cwd) => deps.sessions.locate(sid, cwd),
-        (sid) => deps.manager.forgetSession?.(sid),
+        (sid) => deps.manager.forgetSession?.(sid, { notify: false }),
       );
       if (r.purged.length) deps.manager.notifySidebar();
       return sendJson(res, 200, { purged: r.purged.length, failed: r.failed.length, error: r.failed[0]?.error ?? null });
@@ -2586,7 +2612,7 @@ ${body.note.trim()}`;
         try {
           await deps.trash.purge(id, (sid, cwd) => deps.sessions.locate(sid, cwd), (sid) => {
             changed = true;
-            deps.manager.forgetSession?.(sid);
+            deps.manager.forgetSession?.(sid, { notify: false });
           });
         } finally {
           if (changed) deps.manager.notifySidebar();
@@ -2595,7 +2621,13 @@ ${body.note.trim()}`;
       } else {
         const cwd = needCwd(body.cwd);
         const row = await deps.sessions.get(id, cwd);
-        if (!row) throw new HttpError(404, '会话不存在');
+        if (!row) {
+          if (action === 'delete' && await isGhostSession(id, cwd)) {
+            clearGhostSession(id, true);
+            return sendJson(res, 200, { ok: true, deletedIds: [id] });
+          }
+          throw new HttpError(404, '会话不存在');
+        }
         if (action === 'pin') deps.pins.pin(id, cwd);
         else {
           const origins = await deps.trash.loadOrigins([row], findTrashOrigin);
