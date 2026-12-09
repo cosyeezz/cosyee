@@ -3,6 +3,7 @@ paths:
   - server/src/evolve/skillChecks.ts
   - server/src/evolve/skillOpt.ts
   - server/src/evolve/triggerEval.ts
+  - server/src/evolve/triggerConflicts.ts
   - server/src/evolve/upstream.ts
   - server/src/evolve/upstream/
   - server/src/evolve/assets/SKILL.md
@@ -20,10 +21,11 @@ paths:
 Skill 优化五阶段（`struct` → `cases` → `effect` → `improve` → `trigger`）以收录的官方 `skill-creator` 为上游方法论层、`evolve/assets/SKILL.md` 第十一节为薄适配层、服务端做状态持久化与程序化检查。
 
 - **上游层（`upstream.ts`）**：`server/src/evolve/upstream/skill-creator/` 原样收录官方 `anthropics/skills`（基线 `b0cbd3d`）及同级 `meta.json`，打包脚本拷到 `<out>/skill-assets/upstream/`。运行时优先 `<dataHome>/evolve/upstream/skill-creator/`，不存在或契约无效回退到出厂层。每日定时、`GET /api/evolve/upstream`（距上次超 24h 后台触发）与 `POST /api/evolve/upstream/check` 检查更新；校验必需文件、frontmatter `name: skill-creator` 与适配层引用章节标题，通过则原子替换，不通过保留旧版并上报 `sys.upstream_invalid`（网络失败不报）。测试环境由 `COSYEE_NO_UPSTREAM_FETCH=1` 禁网。
-- **程序结构检查（`skillChecks.ts`）**：`runSkillChecks` 产出 9 项 `by: 'program'` 检查（name 格式、description 非空且 ≤1024 无 XML、SKILL.md 正文 ≤500 行、引用只深一层、超 100 行引用带目录、路径正斜杠、脚本在 `scripts/`、MCP 全名启发式、至少 3 个用例）。
+- **程序结构检查（`skillChecks.ts`）**：`runSkillChecks(…, type)` 产出 10 项 `by: 'program'` 检查（`name_format`、`description_valid`、`body_chars`、`ref_chars`、`ref_depth`、`ref_toc`、`forward_slash_paths`、`scripts_location`、`mcp_full_name`、`min_cases`）。字数按 `SKILL_TYPE_LIMITS` 分档（类型取已生效 spec 的 `type`，没有按 `single`），码点计、正文不含 frontmatter：description 100 警告 / 200 拒绝；正文 domain 500/1000、guide 1500/2500、conditional 2000/3000、single 5000/8000；references 单文件 3000 警告。`struct` 写回时服务端按生效 spec 重算程序项，任一为 `false` 强制阶段为 `issue`（仍可进 `improve`）；模型写回的 `pattern` 只是提议，改类型要走 propose 卡片批准后写 `@growth/<target>/spec.json`（见 [structure](structure.md)）。模型项另有 `desc_fit`（正文场景与分流规则是否都写进 description），由 `evolve/assets/SKILL.md` 规定，`trigger` 阶段复查。
 - **五阶段状态（`skillOpt.ts`）**：`SkillOptStore` 存 `<dataHome>/evolve/skill-opt/<对象目录>/state.json`，内容哈希按 `SKILL.md` + `references/**` + `scripts/**` 排序 sha256 计算；哈希变化将 `pass`/`issue` 派生为 `stale`。硬依赖锁：`effect` 需 `cases` 为 `pass`/`stale`，`improve` 需 `struct` 做过或 `effect` 为 `issue`。仅支持 `isEvaluableTarget` 中的内置 / 自装 skill（不支持插件 skill）。
 - **隐藏阶段会话**：`POST /api/evolve/skill-opt/start` 在 `<dataHome>/evolve/skill-opt/<对象目录>/work` 新建会话并发 `/cosyee:evolve skill:<target> stage:<key>`，经 `StateStore.setSkillOptSession` 记入 `skillOptSessions`。`sessions.list()` 过滤隐藏会话，`summarize()` 附 `hidden: true` 与 `skillOpt`；`Pins` 跳过自动置顶、`onSessionCreated` 不加入工作空间列表。会话回到空闲而阶段仍为 `run` 时，`manager.ts` `dots.onChange` 调 `evolve.onStageSessionIdle` 自动标为 `issue`。
-- **触发评估（`triggerEval.ts`）**：`POST /api/evolve/trigger-eval` 复用 `server/src/translate/claudeRunner.ts`（干净空目录、禁用工具/slash/MCP/setting-sources），并发上限 4，输入全部可用 skill 清单（目标 skill 替换为候选 description）判定首加载 skill，返回逐条命中率与总分。
+- **触发评估（`triggerEval.ts`）**：`POST /api/evolve/trigger-eval` 复用 `server/src/translate/claudeRunner.ts`（干净空目录、禁用工具/slash/MCP/setting-sources），并发上限 4，清单取 `manager.listModelVisibleSkills()`（主会话模型实际可见的 skill：优先最近活动的非隐藏会话的 ContextUsage 缓存，没有时按 `skillModes` + 磁盘 + 内置推算，模式非 `on` 与 `BUILTIN_OVERLAP_SKILLS` 强制关的不算；`EvolveService` 延迟注入），目标 skill 替换为候选 description，判定首加载 skill，返回逐条命中率、总分与 `picked`（各 skill 被选次数，`(无)` = 都没选）。`trigger` 阶段把应触发却被别的 skill 选走的写进 `SkillTriggerResult.stolen`（`{ query, by, count, runs }`，最多 50 条），面板在 KPI 下列出。
+- **触发冲突检测（`triggerConflicts.ts`）**：`POST /api/evolve/trigger-conflicts/start` 立即返回 `SkillConflictJob`（已在跑则复用），`GET /api/evolve/trigger-conflicts` 返回进度与 `last`；两条都不在 agent 白名单。先用 sonnet 一次性调用读全部可见 skill 的描述，挑最多 10 对疑似重叠、每对 2–3 句请求并标 `owner`（超时 120s，解析失败重试一次）；再每句路由实测 3 次，两边都被选过、或 `owner` 不为空且没拿到多数，记为 `confirmed`。报告另算描述总字数（`DESC_TOTAL_BUDGET` 2500 警告）与每个 skill 的描述档位，成功结果存 `<dataHome>/evolve/trigger-conflicts/last.json`，失败保留上一次。
 - **CLI 与路由**：`cosyee-evolve` 新增 `stage-result`、`trigger-eval`、`skill-opt`、`upstream`；agent 白名单放行 `/api/evolve/stage-result`、`/api/evolve/trigger-eval`、`/api/evolve/skill-opt`、`/api/evolve/upstream`；`BUILTIN_OVERLAP_SKILLS` 为 `cosyee:evolve` 登记 `skill-creator`。
 
 ## 关键变更

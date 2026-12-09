@@ -2,7 +2,7 @@
 import type {
   AccountTestResult, AccountUsage, ResetProbeStatus, AgyAccountList, AgyResetProbeStatus, AgyTestResult, HandoffChoice, HandoffPrefs, BrowserHistoryItem, BrowserMarks, CodeBuddyAccountList, CodeBuddyLoginMethod, DshAccountList, DshLoginMethod, DelegateAccountGroup, AccountFamily, DelegateBackendId, BrowserHover, BrowserPickResult, BrowserProfileStatus, BrowserStatus, CodexAccountList, CodexLoginMethod, PiAccountList, PiLoginMethod, DelegateModelList, Account, AccountDedupeResult, AccountList, AccountLogin, ApiAuthType, ApiModelListing, ApiModelMap, Bootstrap, CliModelList, BrowseDir, ComponentId, ComponentList, ComponentStatus, ClientMsg, ContextUsage, DeletedSession, ExecResult, ExecStreamMsg, FilePreview, KiroBalance, KiroLoginMethod, KiroStatus, ModelMapOptions, LedgerBackend, LedgerSummary, LedgerSummaryRange, LedgerWindowDetail, LedgerWindowKind, LedgerWindowList, PickedItem, PreviewInfo, PriceTable, ReplyMap, ServerMsg, SessionConfig, SessionDetail, SessionSummary, SessionUsage, SessionActivity as SessionActivitySummary, SkillContent, SkillDetail, SkillMode, SkillSaveResult, SpeechKind, SpeechSettingsPatch, SpeechSettingsView, SpeechStatus, SpeechTestOptions, SpeechTestResult, SpeechUsageKind, SpeechUsageView, SubagentConfig, SubagentMode, SubagentState, ToolProfileApply, ToolProfilePatch, TtsPrepared, SubagentCost, ToolStats, RecentCalls, UsageInfo, VideoSettings, VideoStatus, Workspace,
   EvolveApplyInput, EvolveChange, EvolveGrowthOverview, EvolveIssue, EvolveIssueList, EvolveListResult, EvolveMemoryView, EvolveMetrics, EvolveProposal, EvolveReportInput, EvolveSkillRow, IssueLayer, IssueStatus, MonitorStats, ProposalDecision, NetworkFixPrompt, NetworkStatus, SessionUsageByAccount,
-  SkillOptSessionRef, SkillOptView, SkillStageActionInput, SkillStageStartInput, SkillUpstreamInfo,
+  SkillOptSessionRef, SkillOptView, SkillStageActionInput, SkillStageStartInput, SkillConflictJob, SkillUpstreamInfo,
   TailnetAuthKey, TailnetAuthKeyInput, TailnetCredInfo, TailnetCredInput, TailnetDeviceList, TailnetOpResult, TailnetOverview, TailnetPruneResult, TransferRecord, TransferState, TransferTarget, AndroidRenameRequest, AndroidMirror, AndroidRemoteAvds, AndroidRemoteList, AndroidState, RemoteAction, RemoteCheck, RemoteCredentialInput, RemoteResult,
   CollabInfo, CollabPeersResponse, CollabSettings,
   SystemPromptView,
@@ -784,6 +784,8 @@ export const api = {
   evolveSkillOptSessions: () => req<{ sessions: SessionSummary[] }>('GET', '/api/evolve/skill-opt/sessions'),
   evolveSkillOptSession: (session: string) => req<SkillOptSessionRef>('GET', `/api/evolve/skill-opt/session?${q({ session })}`),
   /** 官方 skill-creator 收录版本 */
+  evolveTriggerConflicts: () => req<SkillConflictJob>('GET', '/api/evolve/trigger-conflicts'),
+  evolveTriggerConflictsStart: () => req<SkillConflictJob>('POST', '/api/evolve/trigger-conflicts/start', {}),
   evolveUpstream: () => req<SkillUpstreamInfo>('GET', '/api/evolve/upstream'),
   /** 立即检查官方 skill-creator 更新 */
   evolveUpstreamCheck: () => req<SkillUpstreamInfo>('POST', '/api/evolve/upstream/check', {}),

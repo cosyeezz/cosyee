@@ -174,8 +174,8 @@ description: 人工发起的内置能力优化、记忆整理与代码问题修�
    - `@hello/<wsKey>/<rel>`：已登记 workspace 的 `docs/hello/` 下 `.md` 文件，允许新建与删除
    - `@memory/<wsKey>/<acct>/<rel>`：已登记 workspace 的 memory 目录下 `.md` 文件（`acct` 为 `main` 或委派账号 id），允许删除；仅 `MEMORY.md` 允许新建
 3. **防膨胀预算**（服务端 `apply` 强校验）：
-   - skill 文件：上限以 `list` 输出为准（有规范配置用其值，否则出厂字数 × 1.15、硬性规则 + 3）。这是软上限：超出时 apply 照常写入并在结果的 `overLimits` 标注，方案里要说明超限项如何处理。硬性规则指含 `必须`、`不要`、`禁止`、`不得`、`务必`、`一律`、`切勿`、`must`、`never`、`do not`、`don't`、`always` 的行，每行最多计 1 条。
-   - 其他 assets 文件：仍按上述数值硬校验，已超限则只减不增。
+   - skill 文件：按类型分档（类型取规范配置 `type`，没有按 `single`），字数按码点计，正文不含 frontmatter，以 `list` 输出为准。description 超 100 字警告、超 200 字拒绝；正文 `domain` 500 / 1000、`guide` 1500 / 2500、`conditional` 2000 / 3000、`single` 5000 / 8000（警告 / 拒绝）；`references/` 单文件超 3000 字警告。超拒绝线且比改前更长时 apply 拒绝整批写入；超警告线照常写入并在 `overLimits` 标注，方案里要说明超限项如何处理。硬性规则指含 `必须`、`不要`、`禁止`、`不得`、`务必`、`一律`、`切勿`、`must`、`never`、`do not`、`don't`、`always` 的行，每行最多计 1 条。
+   - 其他 assets 文件：按出厂字数 × 1.15、硬性规则 + 3 硬校验，已超限则只减不增。
    - `hello/global.md`：全文硬上限 **300 字**。
    - `@hello/<wsKey>/**`：第一层 `index.md` 与第二层 `<domain>/index.md` ≤ **300 字**，叶子 ≤ **1500 字**。
    - `@memory/<wsKey>/**`：**只减不增**（修改后字数不得大于修改前）。
@@ -323,7 +323,9 @@ description: 人工发起的内置能力优化、记忆整理与代码问题修�
 
 - **`struct`（结构检查）**：
   - 读上游 `SKILL.md` 的 `### Skill Writing Guide` 与最佳实践要点，结合 `{{W}} skill-opt --target <target> --json` 里的程序检查项。
-  - 只写回 `by: "model"` 的模型判定项（程序项由服务端自动重算并合并）：第三人称表述、无时效性信息、术语前后一致、不给过多等价选项；同时判定结构模式 `pattern`（`single` / `guide` / `domain` / `conditional`）。
+  - 只写回 `by: "model"` 的模型判定项（程序项由服务端自动重算并合并，任一程序项为 `false` 时阶段记为 `issue`）：第三人称表述、无时效性信息、术语前后一致、不给过多等价选项；同时判定结构模式 `pattern`（`single` / `guide` / `domain` / `conditional`）。
+  - 必含模型项 `desc_fit`（描述与正文契合），逐条对照正文：正文覆盖的场景或能力描述里没写 → `false`；描述承诺了正文没有支撑的能力 → `warn`；正文里的分流规则（某类请求交给别的 skill）描述里没写 → `false`。`value` 列出缺失项。
+  - 判定的 `pattern` 与 `list` 里的规范类型不同（或还没有规范配置）时，用 `{{W}} propose` 提一条写 `@growth/<target>/spec.json`（只填 `type`）的待审批卡片；批准后用 `{{W}} apply` 写入，changes.json 顶层带该卡片的 `proposalId`。批准前仍按原类型检查。
 - **`cases`（准备用例）**：
   - 读上游 `SKILL.md` 的 `### Test Cases`。
   - 优先运行 `{{W}} list --target <target> --json` 从该对象历史上报问题提炼用例（`source: "report"`，附 `issueId`），不足再按上游方法补齐（`source: "official"`），总数至少 3 个。
@@ -335,11 +337,13 @@ description: 人工发起的内置能力优化、记忆整理与代码问题修�
 - **`improve`（改进正文）**：
   - 读上游 `SKILL.md` 的 `## Improving the skill`。
   - **改法约束**：改法顺序遵循「先删 → 再改 → 再移 → 最后加」；每轮只验证一个改法，最多 3 轮。修改正文内容必须有效果评估阶段的失败证据；如果此前只做了结构检查而未做效果评估，只允许修复结构问题。改后体积增长超过 10% 需要有失败用例支撑。
+  - **字数超限必须处理，没有豁免**：description 或正文超拒绝线属于结构问题，本轮必须降到拒绝线以内（先删重复与过细的说明，再把按条件才用的内容移到 `references/` 并在正文留一行指引）；只超警告线的尽量一并处理。瘦身后同样要过留出集验收，留出集不比原版差才算可用；还没有留出集用例时，先完成 `cases` 阶段再瘦身。
   - **留出集验收与判定**：改完后用留出集对比原版与新版（有留出集用例时必须验收并填写 `holdout`）。判定规则：留出集不比原版差（`holdout.passed: true`），且开发集表现更好（或持平且更短）→ `keep: true`；否则 `keep: false` 并在 `reason` 说明原因。
   - 把改动后的完整文件内容填入 `stage-result` 的 `improve`（`path` 相对 skill 根目录，正斜杠；`before` 由服务端自动填充），不直接写磁盘；服务端按 `keep` 与留出集结果自动写入，用户可在面板撤销。
 - **`trigger`（触发评估）**：
   - 读上游 `SKILL.md` 的 `## Description Optimization`。
-  - 设计应触发与不应触发的查询集（训练 60% / 测试 40%），用 `{{W}} trigger-eval` 测基线；测试集准确率 ≥ 0.8 视为通过。低于 0.8 时迭代改写 description（最多 5 轮），按测试集分数选最佳；只有比原 description 更好才设 `keep: true`，否则 `keep: false` 并写 `reason`。通过 `stage-result` 的 `trigger` 写回，服务端按 `keep` 自动写入，用户可在面板撤销。
+  - 先按 struct 的 `desc_fit` 方法重新对照当前正文（正文可能在 improve 阶段改过），列出描述缺失的场景与分流规则：每个缺失场景至少出一条应触发查询，改写 description 时必须覆盖；改写后仍守 100 字警告、200 字拒绝。
+  - 设计应触发与不应触发的查询集（训练 60% / 测试 40%），用 `{{W}} trigger-eval` 测基线；输出里应触发却被别的 skill 选中的查询，按 `{ query, by, count, runs }` 填进写回的 `stolen`，改写时针对抢走它的 skill 写清边界；测试集准确率 ≥ 0.8 视为通过。低于 0.8 时迭代改写 description（最多 5 轮），按测试集分数选最佳；只有比原 description 更好才设 `keep: true`，否则 `keep: false` 并写 `reason`。通过 `stage-result` 的 `trigger` 写回，服务端按 `keep` 自动写入，用户可在面板撤销。
 
 ### 3. `stage-result` 写回格式
 
@@ -349,6 +353,6 @@ description: 人工发起的内置能力优化、记忆整理与代码问题修�
 - `cases`：`"cases": [{ "id": <数字>, "prompt", "expectations": ["…"], "source": "report" | "official" | "user", "split": "dev" | "holdout", "issueId"? }]`
 - `effect`：`"effect": { "model"?, "runsPerCase", "runs": [{ "caseId", "withPass", "basePass", "total", "grading"? }], "withTokens"?, "baseTokens"?, "withSeconds"?, "baseSeconds"?, "blind"?: { "win", "tie", "lose" } }`
 - `improve`：`"improve": { "iteration", "files": [{ "path", "after" }], "keep": true | false, "reason"?, "note"?, "holdout"?: { "pass", "total", "baselinePass"?, "passed": true | false, "note"?, "runs"? } }`
-- `trigger`：`"trigger": { "queries", "train", "test", "runsPerQuery", "threshold", "passBar"?, "passed"?, "baseScore"?, "bestScore"?, "descBefore"?, "descAfter"?, "keep": true | false, "reason"? }`
+- `trigger`：`"trigger": { "queries", "train", "test", "runsPerQuery", "threshold", "passBar"?, "passed"?, "baseScore"?, "bestScore"?, "descBefore"?, "descAfter"?, "keep": true | false, "reason"?, "stolen"?: [{ "query", "by", "count", "runs" }] }`
 
 字段不对时 `stage-result` 会返回具体的校验错误，按提示修正后重试。

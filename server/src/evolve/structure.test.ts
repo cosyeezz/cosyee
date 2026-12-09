@@ -33,14 +33,14 @@ describe('skill 结构度量', () => {
     expect(st.references.find((r) => r.file === 'references/b.md')).toMatchObject({ actual: 2, over: false });
   });
 
-  it('没有 spec：SKILL.md 总字数与规则用出厂 ×1.15 / +3，其余项没有上限；自装 skill 没有出厂则不设限', () => {
+  it('没有 spec 时用 single 分档，规则条数仍保留出厂 +3', () => {
     const factory = 'a'.repeat(100);
     const st = analyzeSkill({ target: 'skill:cosyee:x', files: { 'SKILL.md': 'a'.repeat(120) }, spec: null, factorySkillMd: factory });
     expect(st.hasSpec).toBe(false);
-    expect(st.skillMd).toEqual({ actual: 120, limit: 115, over: true });
+    expect(st.skillMd).toEqual({ actual: 120, limit: 5000, rejectLimit: 8000, over: false });
     expect(st.hardRules).toEqual({ actual: 0, limit: 3, over: false });
-    expect(st.description.limit).toBeUndefined();
-    expect(st.overLimits).toEqual([{ item: 'SKILL.md 字数', actual: 120, limit: 115 }]);
+    expect(st.description.limit).toBe(100);
+    expect(st.overLimits).toEqual([]);
     expect(analyzeSkill({ target: 'skill:user:x', files: { 'SKILL.md': SKILL }, spec: null }).overLimits).toEqual([]);
   });
 });
@@ -48,7 +48,7 @@ describe('skill 结构度量', () => {
 describe('spec.json 校验与分层读取', () => {
   const good = { type: 'guide', descriptionMax: 300, skillMdMax: 4000, sectionMax: 800, referenceMax: 2000, conditionalRatio: 0.5, hardRuleMax: 12 };
 
-  it('parseSpec：字段齐全、类型与范围正确才通过', () => {
+  it('parseSpec：type 必填，覆盖值可选并校验范围', () => {
     expect(parseSpec(good)).toEqual(good);
     expect(parseSpec([])).toMatch(/对象/);
     expect(parseSpec({ ...good, type: 'other' })).toMatch(/type/);
@@ -57,7 +57,7 @@ describe('spec.json 校验与分层读取', () => {
     expect(parseSpec({ ...good, conditionalRatio: 1.2 })).toMatch(/conditionalRatio/);
     expect(parseSpec({ ...good, extra: 1 })).toMatch(/未知字段 extra/);
     const { descriptionMax: _d, ...missing } = good;
-    expect(parseSpec(missing)).toMatch(/descriptionMax/);
+    expect(parseSpec(missing)).toEqual(missing);
   });
 
   it('readSpec：用户层整文件覆盖出厂层，用户层不合法时退回出厂层', () => {

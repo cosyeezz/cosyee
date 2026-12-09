@@ -12,6 +12,7 @@ import {
   type EvolvePointStat,
   type EvolveSkillRow,
   type SkillCheck,
+  type SkillConflictJob,
   type SkillMode,
   type SkillOptView,
   type SkillStageActionInput,
@@ -24,6 +25,7 @@ import { Chevron } from '../context/Fold';
 import { Icon } from '../icons/Icon';
 import { Button, SegmentedControl, Switch } from '../kit';
 import { PointStatRow } from './PointStat';
+import { ConflictView } from './skillopt/ConflictView';
 import { SkillList } from './skillopt/SkillList';
 import { StageRail } from './skillopt/StageRail';
 import { StageResult } from './skillopt/StageResult';
@@ -166,6 +168,35 @@ export function SkillsTab({
 
   const skills = useMemo(() => mergeSkills(contextSkills, rows), [contextSkills, rows]);
 
+  // 触发冲突：打开时中列换成冲突视图、释放右栏；检测中每 3 秒轮询
+  const [conflictsOn, setConflictsOn] = useState(false);
+  const [conflictJob, setConflictJob] = useState<SkillConflictJob | null>(null);
+  const [conflictBusy, setConflictBusy] = useState(false);
+  const loadConflicts = useCallback(() => {
+    api.evolveTriggerConflicts().then(
+      (j) => { if (alive.current && j && typeof j.status === 'string') setConflictJob(j); },
+      () => {},
+    );
+  }, []);
+  useEffect(() => { loadConflicts(); }, [loadConflicts, kick]);
+  const conflictRunning = conflictJob?.status === 'running';
+  useEffect(() => {
+    if (!conflictRunning) return;
+    const timer = window.setInterval(loadConflicts, 3000);
+    return () => window.clearInterval(timer);
+  }, [conflictRunning, loadConflicts]);
+  const startConflicts = useCallback(async () => {
+    setConflictBusy(true);
+    try {
+      const j = await api.evolveTriggerConflictsStart();
+      if (alive.current && j) setConflictJob(j);
+    } catch (e) {
+      if (alive.current) onNotice(`发起冲突检测失败：${errText(e)}`);
+    } finally {
+      if (alive.current) setConflictBusy(false);
+    }
+  }, [onNotice]);
+
   // 响应 initialTarget / focusNonce：跳到对应 skill
   const appliedInitial = useRef<string | null>(null);
   useEffect(() => {
@@ -176,13 +207,17 @@ export function SkillsTab({
     if (matched) {
       appliedInitial.current = key;
       setSelId(matched);
+      setConflictsOn(false);
     }
   }, [initialTarget, focusNonce, skills]);
 
   // 同一个 skill 的 id 随列表来源变（合并上下文时是 cosyee:x，只有 evolve 行时是 skill:cosyee:x）：按 id / target / 名称匹配，
   // 免得右栏接上阶段会话、主界面换会话时上下文短暂为空，选中项跳回第一个，再触发右栏退回 → 选回 → 再接上的来回闪烁
   const effectiveId = matchSkillId(skills, selId) ?? skills[0]?.id ?? null;
-  const sk = useMemo(() => skills.find((s) => s.id === effectiveId) ?? null, [skills, effectiveId]);
+  const sk = useMemo(
+    () => (conflictsOn ? null : skills.find((s) => s.id === effectiveId) ?? null),
+    [skills, effectiveId, conflictsOn],
+  );
 
   // 当前 skill 的五阶段视图
   const [optView, setOptView] = useState<SkillOptView | null>(null);
@@ -260,10 +295,13 @@ export function SkillsTab({
   // 选中阶段（切换 skill 时自动落到首个 进行中/有问题/未做 阶段）
   const [stage, setStage] = useState(0);
   const prevSkillId = useRef<string | null>(null);
+  /** 从冲突视图点进来时直接落到「触发评估」，不按阶段状态挑 */
+  const pendingStage = useRef<number | null>(null);
   useEffect(() => {
     if (!sk || prevSkillId.current === sk.id) return;
     prevSkillId.current = sk.id;
-    setStage(pickInitialStage(stageViews));
+    setStage(pendingStage.current ?? pickInitialStage(stageViews));
+    pendingStage.current = null;
   }, [sk, stageViews]);
 
   const prevStage = useRef(stage);
@@ -477,7 +515,7 @@ export function SkillsTab({
         skills={skills}
         loading={rows === null && !contextSkills?.length && !error}
         selId={effectiveId}
-        onSel={(id) => { setSelId(id); setDrawer(null); }}
+        onSel={(id) => { setSelId(id); setConflictsOn(false); setDrawer(null); }}
         canBatchMode={!!onSkillModes}
         canBatchRemove={!!onSkillRemove}
         onBatchMode={handleBatchMode}
@@ -487,6 +525,12 @@ export function SkillsTab({
         upstream={upstream}
         upstreamBusy={upstreamBusy}
         onCheckUpstream={() => void checkUpstream()}
+        conflict={{
+          confirmed: conflictJob?.last ? conflictJob.last.pairs.filter((p) => p.confirmed).length : null,
+          running: conflictRunning,
+          on: conflictsOn,
+          onOpen: () => { setConflictsOn(true); setDrawer(null); },
+        }}
       />
 
       <div className="so-main" aria-live="polite">
@@ -497,6 +541,26 @@ export function SkillsTab({
             <div className="cz-evolve-state__desc">{error}</div>
             <Button variant="primary" onClick={loadSkills}>重试</Button>
           </div>
+        )}
+
+        {conflictsOn && (
+          <ConflictView
+            job={conflictJob}
+            busy={conflictBusy}
+            onStart={() => void startConflicts()}
+            onPick={(t) => {
+              const id = matchSkillId(skills, t);
+              if (!id) {
+                onNotice(`列表里没有 ${t}`);
+                return;
+              }
+              const trig = SKILL_STAGES.indexOf('trigger');
+              pendingStage.current = id === prevSkillId.current ? null : trig;
+              setStage(trig);
+              setSelId(id);
+              setConflictsOn(false);
+            }}
+          />
         )}
 
         {sk && (

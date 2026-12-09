@@ -28,7 +28,8 @@ import { writeJsonAtomicSync } from '../state.js';
 import { applyChanges, EvolveValidationError, revertChange, type ApprovalHook } from './apply.js';
 import { estimateTokens } from './budget.js';
 import type { IssueStore } from './issues.js';
-import { encodeObjectDir } from './points.js';
+import { readSpec } from './spec.js';
+import { factoryGrowthDir, encodeObjectDir } from './points.js';
 import { runSkillChecks } from './skillChecks.js';
 import {
   EVOLVE_TARGET,
@@ -274,6 +275,11 @@ export class SkillOptStore {
     state.history = [item, ...state.history].slice(0, MAX_HISTORY);
   }
 
+  private checks(target: string, files: Record<string, string>, casesCount: number): SkillCheck[] {
+    const spec = readSpec(target, { factoryDir: factoryGrowthDir(), userDir: path.join(this.opts.dataHome, 'evolve', 'growth') });
+    return runSkillChecks({ files, casesCount, type: spec?.type ?? 'single', spec });
+  }
+
   /** 读取五阶段视图（含当前内容哈希、程序结构检查项、展示态与锁） */
   getView(target: string): SkillOptView {
     assertSkillTarget(target);
@@ -281,7 +287,7 @@ export class SkillOptStore {
     const files = this.readFilesFn(target);
     const hash = computeSkillHash(files);
     const casesCount = state.stages.cases.cases?.length ?? 0;
-    const programChecks = runSkillChecks({ files, casesCount });
+    const programChecks = this.checks(target, files, casesCount);
     return deriveSkillOptView(state, hash, programChecks);
   }
 
@@ -560,7 +566,7 @@ export class SkillOptStore {
 
     if (input.stage === 'struct') {
       const casesCount = state.stages.cases.cases?.length ?? 0;
-      const programChecks = runSkillChecks({ files, casesCount });
+      const programChecks = this.checks(input.target, files, casesCount);
       const modelChecks = (Array.isArray(input.checks) ? input.checks : [])
         .filter((c) => c && typeof c === 'object' && c.by === 'model')
         .map((c): SkillCheck => ({
@@ -571,6 +577,7 @@ export class SkillOptStore {
           value: String(c.value ?? ''),
           ...(typeof c.file === 'string' && c.file ? { file: c.file } : {}),
         }));
+      if (programChecks.some((c) => c.ok === false)) next.status = 'issue';
       next.checks = [...programChecks, ...modelChecks];
     } else if (input.stage === 'cases' && input.cases !== undefined) {
       if (!Array.isArray(input.cases)) throw new EvolveValidationError('cases 必须是数组');
@@ -682,6 +689,9 @@ export class SkillOptStore {
       };
     } else if (input.stage === 'trigger' && input.trigger !== undefined) {
       const trig = input.trigger;
+      if (trig.stolen !== undefined && (!Array.isArray(trig.stolen) || trig.stolen.length > 50 || trig.stolen.some(
+        (s) => !s || typeof s.query !== 'string' || typeof s.by !== 'string' || !Number.isInteger(s.count) || !Number.isInteger(s.runs),
+      ))) throw new EvolveValidationError('stolen 最多 50 条，每条须含 query、by、count、runs');
       // 门槛固定为服务端常量，不接受写回体降低
       const passBar = TRIGGER_PASS_BAR;
 

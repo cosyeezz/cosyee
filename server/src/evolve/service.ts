@@ -1,3 +1,4 @@
+import { TriggerConflicts } from './triggerConflicts.js';
 // 运行监控、问题清单与优化执行服务的统一编排层。
 // 职责：
 // - 持有 Monitor（30s 慢调用扫描）与 IssueStore（去重、阈值推送、自动归档）
@@ -73,7 +74,7 @@ import { listWorkspaces } from './roots.js';
 import { builtinTargets, evaluableExtraTargets, isBuiltinTarget, listUserSkills, targetFiles, targetLabel, userSkillDir, userSkillName } from './targets.js';
 import { pendingUpstream } from './userAssets.js';
 import { SkillOptStore } from './skillOpt.js';
-import { runTriggerEval, type OneShotModelFn } from './triggerEval.js';
+import { skillDisplayName, collectSkillCatalog, type VisibleSkills, runTriggerEval, type OneShotModelFn } from './triggerEval.js';
 import { SkillUpstreamManager, type UpstreamFetcher } from './upstream.js';
 
 export interface EvolveServiceOptions {
@@ -93,6 +94,8 @@ export interface EvolveServiceOptions {
   /** 会话的工作目录（指标页把会话归到工作区用）；缺省时只按 hello 事件归属会话 */
   findCwd?: (sessionId: string) => Promise<string | null>;
   /** 一次性模型调用器（POST /api/evolve/trigger-eval 使用，默认从 server.ts 注入） */
+  visibleSkills?: () => Promise<VisibleSkills>;
+  conflictScan?: OneShotModelFn;
   oneShot?: OneShotModelFn;
   /** 测试注入：上游 skill-creator 拉取器与禁网开关 */
   upstreamFetcher?: UpstreamFetcher;
@@ -245,7 +248,12 @@ export class EvolveService {
   /** cwd → wsKey（helloWsKeyOf 要跑 git，结果缓存） */
   private readonly wsKeyOfCwd = new Map<string, string | null>();
 
+  readonly triggerConflicts: TriggerConflicts;
   constructor(private readonly opts: EvolveServiceOptions) {
+    const model = opts.oneShot ?? (async () => { throw new Error('未配置一次性模型'); });
+    this.triggerConflicts = new TriggerConflicts(opts.dataHome,
+      opts.visibleSkills ?? (async () => ({ source: 'default', catalog: collectSkillCatalog('', '') })),
+      opts.conflictScan ?? model, model);
     this.now = opts.now ?? Date.now;
     this._enabled = opts.initialEnabled ?? true;
     this.changesDir = path.join(opts.dataHome, 'evolve', 'changes');
@@ -454,11 +462,18 @@ export class EvolveService {
   }
 
   /** 自研触发评估（POST /api/evolve/trigger-eval） */
-  triggerEval(input: SkillTriggerEvalInput, signal?: AbortSignal): Promise<SkillTriggerEvalResult> {
+  async triggerEval(input: SkillTriggerEvalInput, signal?: AbortSignal): Promise<SkillTriggerEvalResult> {
     if (!this.opts.oneShot) {
       return Promise.reject(new Error('触发评估不可用：未配置一次性模型调用器'));
     }
-    return runTriggerEval(input, { oneShot: this.opts.oneShot }, signal);
+    const visible = await this.opts.visibleSkills?.();
+    return runTriggerEval(input, { oneShot: this.opts.oneShot, catalog: visible ? (target, description) => {
+      const name = skillDisplayName(target);
+      const candidate = { name, target, description };
+      const catalog = visible.catalog.map(s => s.name === name || s.target === target ? candidate : s);
+      if (!catalog.includes(candidate)) catalog.push(candidate);
+      return catalog;
+    } : undefined }, signal);
   }
 
   /** 阶段会话回到空闲时调用：若阶段仍为 run 且未写回结果，标记为 issue */
@@ -873,6 +888,7 @@ export class EvolveService {
   }
 
   close(): Promise<void> {
+    this.triggerConflicts.close();
     this.closed = true;
     setOverrideIssueReporter(null);
     setApprovalHook(null);
@@ -1172,7 +1188,7 @@ export class EvolveService {
     let hasText = false;
     for (const file of files) {
       if (file.endsWith('.json')) continue;
-      const info = readFileInfo(file, target, EMPTY_UPSTREAM);
+      const info = readFileInfo(file, target, EMPTY_UPSTREAM, { growthDir: this.userGrowthDir });
       if (!info) continue;
       hasText = true;
       current += info.chars;

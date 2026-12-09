@@ -35,6 +35,8 @@ export interface SkillListProps {
   upstream: SkillUpstreamInfo | null;
   upstreamBusy: boolean;
   onCheckUpstream: () => void;
+  /** 「触发冲突」入口：已确认冲突对数（null = 还没检测过）、是否检测中、是否正在看这个视图 */
+  conflict?: { confirmed: number | null; running: boolean; on: boolean; onOpen: () => void } | null;
 }
 
 export function SkillList({
@@ -51,6 +53,7 @@ export function SkillList({
   upstream,
   upstreamBusy,
   onCheckUpstream,
+  conflict,
 }: SkillListProps) {
   const [selecting, setSelecting] = useState(false);
   const [checked, setChecked] = useState<Set<string>>(() => new Set());
@@ -103,11 +106,31 @@ export function SkillList({
         )}
       </div>
       <div className="so-list__scroll">
+        {conflict && skills.length > 0 && !selecting && (
+          <button
+            type="button"
+            className={`so-row cz-spot is-conflict${conflict.on ? ' is-on' : ''}`}
+            onPointerMove={spot}
+            onClick={conflict.onOpen}
+            aria-pressed={conflict.on}
+            title="检查哪些 skill 会抢同一类请求"
+          >
+            <span className="so-row__ic" aria-hidden="true"><Icon name="swap-h" size={12} /></span>
+            <span className="so-row__name">触发冲突</span>
+            {conflict.running ? (
+              <span className="so-row__badge is-run" aria-label="检测中" />
+            ) : conflict.confirmed !== null && (
+              <span className={`so-row__badge${conflict.confirmed > 0 ? ' is-bad' : ''}`} aria-label={`已确认 ${conflict.confirmed} 对`}>
+                {conflict.confirmed}
+              </span>
+            )}
+          </button>
+        )}
         {groups.map((g) => (
           <div key={g.key} className="so-list__grp" data-skill-group={g.key}>
             <div className="so-list__glabel">{g.label}</div>
             {g.items.map((s) => {
-              const on = s.id === selId;
+              const on = s.id === selId && !conflict?.on;
               const ck = validChecked.has(s.id);
               const uiMode = s.mode ? toUiMode(s.mode) : null;
               return (

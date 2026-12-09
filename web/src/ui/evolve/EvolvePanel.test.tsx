@@ -615,7 +615,7 @@ describe('EvolvePanel', () => {
           status: 'pass',
           summary: '官方清单 2 项',
           checks: [
-            { id: 'c1', rule: '正文 ≤ 500 行', by: 'program', ok: true, value: '120 行' },
+            { id: 'body_chars', rule: 'single 档正文超 5000 字警示、超 8000 字拒绝', by: 'program', ok: true, value: '2120 字' },
             { id: 'c2', rule: 'description 第三人称', by: 'model', ok: true, value: '—' },
           ],
         },

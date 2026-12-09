@@ -396,14 +396,14 @@ function printHumanList(data) {
   }
 
   if (Array.isArray(data?.skillStructures) && data.skillStructures.length) {
-    const fmt = (m) => \`\${m.actual}\${m.limit !== undefined ? \` / \${m.limit}\` : ''}\${m.over ? ' [超限]' : ''}\`;
+    const fmt = (m) => \`\${m.actual}\${m.limit !== undefined ? \` / 警示线 \${m.limit}\` : ''}\${m.rejectLimit !== undefined ? \`（拒绝线 \${m.rejectLimit}）\` : ''}\${m.over ? ' [超限]' : ''}\`;
     for (const st of data.skillStructures) {
       console.log('');
-      console.log(\`=== skill 结构 \${st.target}（软上限，超限只标记） ===\`);
-      const spec = st.hasSpec ? \`规范: \${st.specType}\${st.conditionalRatio !== undefined ? \`，按条件内容占比阈值 \${st.conditionalRatio}\` : ''}\` : '规范: 无 spec.json，用全局默认（出厂 ×1.15、规则 +3）';
+      console.log(\`=== skill 结构 \${st.target}（字数分档） ===\`);
+      const spec = st.hasSpec ? \`规范: \${st.specType}\${st.conditionalRatio !== undefined ? \`，按条件内容占比阈值 \${st.conditionalRatio}\` : ''}\` : '规范: single（默认）';
       console.log(spec);
       console.log(\`description 字数: \${fmt(st.description)}\`);
-      console.log(\`SKILL.md 总字数: \${fmt(st.skillMd)}\`);
+      console.log(\`SKILL.md 正文字数: \${fmt(st.skillMd)}\`);
       console.log(\`硬性规则条数: \${fmt(st.hardRules)}\`);
       console.log(\`各节（按 ## 切分，\${st.sections.length} 节）:\`);
       for (const sec of st.sections) console.log(\`  \${sec.name}: \${fmt(sec)}\`);
@@ -856,6 +856,7 @@ async function main() {
     console.log(\`=== 触发评估：\${target}（通过 \${data.passed} / \${data.total}，准确率 \${pct}% · 门槛 \${barPct}%：\${barMark}）===\`);
     for (const r of data.results || []) {
       const mark = r.pass ? 'PASS' : 'FAIL';
+      if (r.shouldTrigger && !r.pass && r.picked) console.log(Object.entries(r.picked).map(([name, n]) => \`\${name} × \${n}\`).join('，'));
       const expect = r.shouldTrigger ? '应触发' : '不应触发';
       console.log(\`[\${mark}] \${r.triggers}/\${r.runs} (\${Math.round(r.rate * 100)}%) | \${expect} | \${r.query}\`);
     }
@@ -882,7 +883,7 @@ async function main() {
       console.log(JSON.stringify(data, null, 2));
       return;
     }
-    console.log(\`=== Skill 优化状态：\${data.target}（hash=\${data.hash}\${data.pattern ? \`，模式=\${data.pattern}\` : ''}）===\`);
+    console.log(\`=== Skill 优化状态：\${data.target}（hash=\${data.hash}\${data.pattern ? \`，提议模式=\${data.pattern}\` : ''}）===\`);
     for (const key of ['struct', 'cases', 'effect', 'improve', 'trigger']) {
       const rec = data.stages?.[key] || {};
       const v = data.view?.[key] || rec.status || 'todo';

@@ -17,14 +17,14 @@ const DEFAULT_THRESHOLD = 0.5;
 const ONE_SHOT_TIMEOUT_MS = 45_000;
 
 export interface SkillEntry {
-  target: string;
+  target?: string;
   name: string;
   description: string;
 }
 
 export type OneShotModelFn = (systemPrompt: string, userPrompt: string, signal: AbortSignal) => Promise<string>;
 
-const SYSTEM_PROMPT = [
+export const SYSTEM_PROMPT = [
   '你是一个请求路由判断器。',
   '你会收到一份可用 skill 清单（每项有 name 和 description）以及一条用户请求。',
   '判断在处理该用户请求时，第一步是否应该加载某个 skill；如果要加载，选出最应该优先加载的那一个 skill 的 name；如果不需要加载任何 skill，返回 null。',
@@ -95,6 +95,7 @@ export function matchesTargetSkill(picked: string | null, target: string): boole
 export function createClaudeOneShot(
   deps: ClaudeTranslateDeps,
   model: string | null = 'haiku',
+  timeoutMs = ONE_SHOT_TIMEOUT_MS,
 ): OneShotModelFn {
   const runOnce = async (
     runDeps: ClaudeTranslateDeps,
@@ -103,11 +104,12 @@ export function createClaudeOneShot(
     userPrompt: string,
     signal: AbortSignal,
   ): Promise<string> => {
+    signal.throwIfAborted();
     const runner = createClaudeRunner(runDeps, route, { systemPrompt, rawMessage: true });
     const ac = new AbortController();
     const onAbort = () => ac.abort();
     signal.addEventListener('abort', onAbort, { once: true });
-    const timer = setTimeout(() => ac.abort(), ONE_SHOT_TIMEOUT_MS);
+    const timer = setTimeout(() => ac.abort(), timeoutMs);
     try {
       const res = await runner.run({ lang: 'zh', text: userPrompt, signal: ac.signal, onDelta: () => {} });
       return res.text;
@@ -138,7 +140,7 @@ export function createClaudeOneShot(
 }
 
 /** 限制最大并发数运行任务列表 */
-async function runWithConcurrency<T>(tasks: (() => Promise<T>)[], limit: number): Promise<T[]> {
+export async function runWithConcurrency<T>(tasks: (() => Promise<T>)[], limit: number): Promise<T[]> {
   const results = new Array<T>(tasks.length);
   let next = 0;
   const worker = async (): Promise<void> => {
@@ -199,17 +201,19 @@ export async function runTriggerEval(
   if (!description) throw new EvolveValidationError('description 不能为空（请传入 description 或确保目标 SKILL.md 含 description）');
 
   const catalog = deps.catalog ? deps.catalog(input.target, description) : collectSkillCatalog(input.target, description, readFiles);
-  const catalogBlock = catalog.map((s) => `- ${s.name}: ${s.description}`).join('\n');
 
+  const picks = input.queries.map((): Record<string, number> => Object.create(null));
   const hitCounts = new Array<number>(input.queries.length).fill(0);
   const tasks: (() => Promise<void>)[] = [];
   for (let qi = 0; qi < input.queries.length; qi++) {
     const query = input.queries[qi]!.query.trim();
-    const userPrompt = `可用 skill 列表：\n${catalogBlock}\n\n用户请求：\n${query}`;
+    const userPrompt = routingPrompt(catalog, query);
     for (let r = 0; r < runs; r++) {
       tasks.push(async () => {
         const reply = await deps.oneShot(SYSTEM_PROMPT, userPrompt, signal);
         const picked = parsePickedSkill(reply);
+        const name = picked ?? '(无)';
+        picks[qi]![name] = (picks[qi]![name] ?? 0) + 1;
         if (matchesTargetSkill(picked, input.target)) hitCounts[qi]! += 1;
       });
     }
@@ -221,11 +225,22 @@ export async function runTriggerEval(
     const triggers = hitCounts[i]!;
     const rate = triggers / runs;
     const pass = (rate >= threshold) === q.shouldTrigger;
-    return { query: q.query.trim(), shouldTrigger: q.shouldTrigger, triggers, runs, rate, pass };
+    return { picked: picks[i]!, query: q.query.trim(), shouldTrigger: q.shouldTrigger, triggers, runs, rate, pass };
   });
   const passed = results.filter((r) => r.pass).length;
   const total = results.length;
   const accuracy = total > 0 ? passed / total : 0;
   const meetsBar = accuracy >= TRIGGER_PASS_BAR;
   return { description, results, passed, total, accuracy, passBar: TRIGGER_PASS_BAR, meetsBar };
+}
+
+export interface VisibleSkills {
+  catalog: SkillEntry[];
+  source: 'session' | 'default';
+  sessionId?: string;
+}
+
+export function routingPrompt(catalog: SkillEntry[], query: string): string {
+  const block = catalog.map(s => `- ${s.name}: ${s.description}`).join('\n');
+  return `可用 skill 列表：\n${block}\n\n用户请求：\n${query}`;
 }

@@ -19,6 +19,7 @@ import {
   type EvolveListResult,
   type EvolveOverLimit,
   type EvolveSkillStructure,
+  type EvolveSkillSpec,
   type EvolveTarget,
   type ReplayArm,
 } from '@cosyee/shared';
@@ -39,9 +40,10 @@ import { budgetLimits, checkBudget, countChars, countRules } from './budget.js';
 import type { IssueStore } from './issues.js';
 import { markCurated } from './memoryScan.js';
 import { factoryGrowthDir, parsePointDecl } from './points.js';
-import { listWorkspaceSummaries, listMdFiles, resolveEvolveFile, type ResolvedFile } from './roots.js';
+import { collectFiles } from '../skillAssets.js';
+import { listWorkspaceSummaries, resolveEvolveFile, type ResolvedFile } from './roots.js';
 import { parseSpec, readSpec } from './spec.js';
-import { analyzeSkill } from './structure.js';
+import { analyzeSkill, splitFrontmatter } from './structure.js';
 import {
   EVOLVE_TARGET,
   OWN_TOOL_NAMES,
@@ -353,7 +355,7 @@ function validateContent(
       }
     }
     const errors: string[] = [];
-    // skill 的字数 / 规则 / token 是软上限（apply 后在 overLimits 里标注），不在这里拒绝；其他对象（delegate 提示词等）仍是硬上限
+    // skill 的结构警示与增长拒绝线在整批内容准备好后检查；其他对象（delegate 提示词等）仍是硬上限
     const softSkill = resolved.budget.factory && Object.hasOwn(SKILL_NAME_BY_DIR, dirOf(file));
     if (opts.checkTextBudget && !softSkill) {
       if (resolved.budget.factory) {
@@ -400,7 +402,7 @@ export function readFileInfo(
   file: string,
   targetOverride?: EvolveTarget,
   upstreamMap?: ReadonlyMap<string, { base: string; next: string }>,
-  readOpts: { includeEvolve?: boolean } = {},
+  readOpts: { includeEvolve?: boolean; growthDir?: string | null } = {},
 ): EvolveFileInfo | null {
   const resolved = resolveEvolveFile(file, readOpts);
   if (!resolved) return null;
@@ -408,6 +410,10 @@ export function readFileInfo(
   const rd = readAbsFile(resolved.abs);
   if (!rd.exists || rd.text === null) return null;
   const content = rd.text;
+  const rel = resolved.kind === 'userskill' ? file.split('/').slice(2).join('/') : file.split('/').slice(1).join('/');
+  const measured = target.startsWith('skill:') && (rel === 'SKILL.md' || rel.startsWith('references/'))
+    ? skillStructureOf(target, { [rel]: content }, readOpts.growthDir ?? null) : null;
+  const metric = rel === 'SKILL.md' ? measured?.skillMd : measured?.references[0];
 
   if (resolved.kind === 'assets' && resolved.budget.factory) {
     const factory = factoryText(file) ?? content;
@@ -420,9 +426,9 @@ export function readFileInfo(
       file,
       path: resolved.abs,
       content,
-      chars: countChars(content),
-      factoryChars: countChars(factory),
-      charLimit: limits.chars,
+      chars: metric?.actual ?? countChars(content),
+      factoryChars: countChars(measured && rel === 'SKILL.md' ? splitFrontmatter(factory).body : factory),
+      charLimit: metric?.limit ?? limits.chars,
       rules: countRules(content),
       factoryRules: countRules(factory),
       ruleLimit: limits.rules,
@@ -430,8 +436,8 @@ export function readFileInfo(
     };
   }
 
-  const chars = countChars(content);
-  const charLimit = resolved.budget.maxChars ?? (resolved.kind === 'memory' ? chars : 0);
+  const chars = metric?.actual ?? countChars(content);
+  const charLimit = metric?.limit ?? resolved.budget.maxChars ?? (resolved.kind === 'memory' ? chars : 0);
   return {
     target,
     file,
@@ -446,16 +452,17 @@ export function readFileInfo(
   };
 }
 
-/** 用户副本里某个内置 skill 的 markdown 文件（SKILL.md 与 references/*.md，相对 skill 根目录 → 内容） */
+/** 用户副本里某个内置 skill 的 markdown 文件（SKILL.md 与 references/ 下的文本，相对 skill 根目录 → 内容） */
 function skillMdFiles(dir: string): Record<string, string> {
   const root = userAssetsRoot();
   const out: Record<string, string> = {};
   if (!root) return out;
   for (const f of userAssetFiles(dir)) {
     const rel = f.slice(dir.length + 1);
-    if (rel !== 'SKILL.md' && !(rel.startsWith('references/') && rel.endsWith('.md'))) continue;
+    if (rel !== 'SKILL.md' && !rel.startsWith('references/')) continue;
     try {
-      out[rel] = normalizeLf(fs.readFileSync(path.join(root, ...f.split('/')), 'utf8'));
+      const rd = readAbsFile(path.join(root, ...f.split('/')));
+      if (rd.exists && rd.text !== null) out[rel] = rd.text;
     } catch {
       /* 读不到就不计 */
     }
@@ -463,16 +470,18 @@ function skillMdFiles(dir: string): Record<string, string> {
   return out;
 }
 
-/** skill 对象当前的文本文件（相对 skill 根目录 → 内容）：内置 / evolve 取用户副本里的 SKILL.md 与 references/*.md，自装 skill 取原件目录下全部 .md */
+/** skill 对象当前的文本文件（相对 skill 根目录 → 内容）：内置 / evolve 取用户副本里的 SKILL.md 与 references/*.md，自装 skill 取原件目录下的正文与引用 */
 export function skillFilesOf(target: string): Record<string, string> {
   const name = userSkillName(target);
   if (name !== null) {
     const dir = userSkillDir(name);
     const out: Record<string, string> = {};
     if (!dir) return out;
-    for (const rel of listMdFiles(dir)) {
+    for (const rel of collectFiles(dir)) {
+      if (rel !== 'SKILL.md' && !rel.startsWith('references/')) continue;
       try {
-        out[rel] = normalizeLf(fs.readFileSync(path.join(dir, ...rel.split('/')), 'utf8'));
+        const rd = readAbsFile(path.join(dir, ...rel.split('/')));
+        if (rd.exists && rd.text !== null) out[rel] = rd.text;
       } catch {
         /* 读不到就不计 */
       }
@@ -483,16 +492,17 @@ export function skillFilesOf(target: string): Record<string, string> {
   return dir ? skillMdFiles(dir) : {};
 }
 
-/** 某 skill 对象的结构度量：有 spec.json 用其上限，否则用全局默认（出厂 ×1.15、规则 +3）；全部是软上限 */
-export function skillStructureOf(target: string, files: Record<string, string>, growthDir: string | null): EvolveSkillStructure {
-  const spec = readSpec(target, { factoryDir: factoryGrowthDir(), userDir: growthDir });
+/** 根据 spec 的类型与覆盖值度量当前 skill */
+export function skillStructureOf(target: string, files: Record<string, string>, growthDir: string | null,
+  spec: EvolveSkillSpec | null = readSpec(target, { factoryDir: factoryGrowthDir(), userDir: growthDir }),
+): EvolveSkillStructure {
   const name = target.startsWith('skill:cosyee:') ? target.slice('skill:cosyee:'.length) : null;
   const dir = target === EVOLVE_TARGET ? 'evolve' : name ? SKILL_DIR_BY_NAME[name] : undefined;
   const factorySkillMd = dir ? (factoryText(`${dir}/SKILL.md`) ?? undefined) : undefined;
   return analyzeSkill({ target, files, spec, ...(factorySkillMd !== undefined ? { factorySkillMd } : {}) });
 }
 
-/** 把本次改动套到当前文件上，按 skill 汇总软上限超限项（不拒绝写入）；多个 skill 时 item 带对象前缀 */
+/** 把本次改动套到当前文件上，写盘前检查硬拒绝线并汇总警示项；多个 skill 时 item 带对象前缀 */
 function skillOverLimits(
   prepared: { file: string; resolved: ResolvedFile; after: string; delete?: boolean }[],
   growthDir: string,
@@ -509,13 +519,23 @@ function skillOverLimits(
   const out: EvolveOverLimit[] = [];
   for (const [target, items] of byTarget) {
     const files = skillFilesOf(target);
+    const previous = skillStructureOf(target, files, growthDir);
     const prefix = target.startsWith('skill:user:') ? '' : `${SKILL_DIR_BY_NAME[target.slice('skill:cosyee:'.length)]}/`;
     for (const item of items) {
       const rel = item.file.startsWith('@userskill/') ? item.file.slice('@userskill/'.length + (userSkillName(target) ?? '').length + 1) : item.file.slice(prefix.length);
       if (item.delete) delete files[rel];
       else files[rel] = item.after;
     }
-    const st = skillStructureOf(target, files, growthDir);
+    const proposed = prepared.find(item => item.file === `@growth/${target}/spec.json`);
+    const spec = proposed ? parseSpec(JSON.parse(proposed.after)) : undefined;
+    if (typeof spec === 'string') throw new EvolveValidationError(spec);
+    const st = skillStructureOf(target, files, growthDir, spec);
+    for (const key of ['description', 'skillMd'] as const) {
+      const { actual, rejectLimit } = st[key];
+      if (rejectLimit !== undefined && actual > rejectLimit && actual > previous[key].actual) {
+        throw new EvolveValidationError(`${target} ${key === 'skillMd' ? 'SKILL.md 正文' : key} ${actual} 字，超过拒绝线 ${rejectLimit} 字`);
+      }
+    }
     out.push(...st.overLimits.map((o) => ({ ...o, item: byTarget.size > 1 ? `${target} ${o.item}` : o.item })));
   }
   return out;
@@ -566,10 +586,10 @@ export function listForCli(issues: IssueStore, target?: string, point?: string, 
 
   const files: EvolveFileInfo[] = [];
   for (const [file, t] of wanted) {
-    const info = readFileInfo(file, t, upstreamMap, { includeEvolve: true });
+    const info = readFileInfo(file, t, upstreamMap, { includeEvolve: true, growthDir: opts.growthDir });
     if (info) files.push(info);
   }
-  // skill 对象：各项实际值与上限（description / SKILL.md / 每节 / references / 硬性规则），软上限，超限只标记
+  // skill 对象：各项实际值与上限（description / SKILL.md / 每节 / references / 硬性规则），正文与 description 另有拒绝线
   const skillStructures =
     target && (target.startsWith('skill:cosyee:') || target.startsWith('skill:user:'))
       ? [skillStructureOf(target, skillFilesOf(target), opts.growthDir ?? null)]
@@ -630,8 +650,8 @@ export function applyChanges(input: EvolveApplyInput, issues: IssueStore, opts: 
       continue;
     }
     // 自装 skill 原件：必须带已批准的待审批卡片 id（第 8 部分接上审批钩子，默认一律未批准）
-    if (resolved.kind === 'userskill' && !(input.proposalId && approved(input.proposalId, resolved.target))) {
-      errors.push(`${file}: 改自装 skill 原件需要已批准的待审批卡片 id`);
+    if ((resolved.kind === 'userskill' || (resolved.kind === 'growth' && file.endsWith('/spec.json'))) && !(input.proposalId && approved(input.proposalId, resolved.target))) {
+      errors.push(`${file}: ${resolved.kind === 'userskill' ? '改自装 skill 原件' : '写入 spec.json'}需要已批准的待审批卡片 id`);
       continue;
     }
 
@@ -712,6 +732,7 @@ export function applyChanges(input: EvolveApplyInput, issues: IssueStore, opts: 
     throw new EvolveValidationError(errors[0]!, errors);
   }
 
+  const overLimits = skillOverLimits(prepared, growthDir);
   const touchedMemoryWs = new Set<string>();
   for (const item of prepared) {
     if (item.delete) {
@@ -727,7 +748,6 @@ export function applyChanges(input: EvolveApplyInput, issues: IssueStore, opts: 
 
   const now = opts.now ?? Date.now;
   const at = now();
-  const overLimits = skillOverLimits(prepared, growthDir);
   const change: EvolveChange = {
     id: `chg_${randomBytes(8).toString('hex')}`,
     at,

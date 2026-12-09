@@ -301,7 +301,7 @@ export interface EvolveTargetSummary {
   severe: boolean;
   /** 达到阈值（count ≥ threshold 或有严重问题） */
   due: boolean;
-  /** 对应用户目录文件的字数 / 出厂字数 / 预算上限（出厂 ×1.15） */
+  /** 对应用户目录文件的字数 / 出厂字数 / 字数警示线 */
   chars?: { current: number; factory: number; limit: number };
   /** 有出厂版本更新待合并的文件（相对 assets 根目录，如 browser/SKILL.md） */
   upstreamPending?: string[];
@@ -341,12 +341,13 @@ export interface EvolveListResult {
   files: EvolveFileInfo[];
   /** 未指定 --target 时列出已登记 workspace（worktree 归并到主仓库），供发现 hello:/memory: 对象 */
   workspaces?: EvolveWorkspaceInfo[];
-  /** skill 对象（内置 / 自装 / evolve 自身）的结构明细：各项实际值与上限（软上限，超限只标记） */
+  /** skill 对象（内置 / 自装 / evolve 自身）的结构明细：各项实际值与警示线，description 与正文另有拒绝线 */
   skillStructures?: EvolveSkillStructure[];
 }
 
 /** 一项可计数的实际值与上限；limit 缺省 = 没有上限 */
 export interface EvolveMetric {
+  rejectLimit?: number;
   actual: number;
   limit?: number;
   over: boolean;
@@ -365,13 +366,16 @@ export type EvolveSkillSpecType = 'single' | 'guide' | 'domain' | 'conditional';
 /** `growth/<对象目录>/spec.json` 规范配置 */
 export interface EvolveSkillSpec {
   type: EvolveSkillSpecType;
-  descriptionMax: number;
-  skillMdMax: number;
-  sectionMax: number;
-  referenceMax: number;
+  descriptionReject?: number;
+  skillMdReject?: number;
+  descriptionMax?: number;
+  /** SKILL.md 正文字数警示线，不含 frontmatter。 */
+  skillMdMax?: number;
+  sectionMax?: number;
+  referenceMax?: number;
   /** 按条件才用内容占比阈值（0–1，人工评估用，程序不判） */
-  conditionalRatio: number;
-  hardRuleMax: number;
+  conditionalRatio?: number;
+  hardRuleMax?: number;
 }
 
 export interface EvolveSkillStructure {
@@ -881,6 +885,21 @@ export type SkillStageStatus = 'todo' | 'run' | 'pass' | 'issue' | 'skip';
 export type SkillStageView = SkillStageStatus | 'stale';
 /** 官方 best-practices 的结构模式 */
 export type SkillPattern = 'single' | 'guide' | 'domain' | 'conditional';
+export interface SkillTypeLimits {
+  descWarn: number;
+  descReject: number;
+  bodyWarn: number;
+  bodyReject: number;
+  refWarn: number;
+}
+export const DESC_TOTAL_BUDGET = 2500;
+const commonLimits = { descWarn: 100, descReject: 200, refWarn: 3000 };
+export const SKILL_TYPE_LIMITS: Record<SkillPattern, SkillTypeLimits> = {
+  domain: { ...commonLimits, bodyWarn: 500, bodyReject: 1000 },
+  guide: { ...commonLimits, bodyWarn: 1500, bodyReject: 2500 },
+  conditional: { ...commonLimits, bodyWarn: 2000, bodyReject: 3000 },
+  single: { ...commonLimits, bodyWarn: 5000, bodyReject: 8000 },
+};
 export const SKILL_PATTERN_LABEL: Record<SkillPattern, string> = {
   single: '单文件型',
   guide: '指引引用型',
@@ -963,6 +982,7 @@ export interface SkillImproveResult {
 export const TRIGGER_PASS_BAR = 0.8;
 
 export interface SkillTriggerResult {
+  stolen?: { query: string; by: string; count: number; runs: number }[];
   queries: number;
   train: number;
   test: number;
@@ -1079,7 +1099,7 @@ export interface SkillTriggerEvalInput {
 }
 export interface SkillTriggerEvalResult {
   description: string;
-  results: { query: string; shouldTrigger: boolean; triggers: number; runs: number; rate: number; pass: boolean }[];
+  results: { query: string; shouldTrigger: boolean; picked?: Record<string, number>; triggers: number; runs: number; rate: number; pass: boolean }[];
   passed: number;
   total: number;
   /** 整体准确率（passed / total） */
@@ -1110,4 +1130,26 @@ export interface SkillOptSessionRef {
   cwd: string;
   /** 会话摘要（标题 / 配置 / 账号）；会话还没写出记录时为 null */
   summary: SessionSummary | null;
+}
+
+export interface SkillConflictReport {
+  at: number;
+  source: 'session' | 'default';
+  sessionId?: string;
+  totalDescChars: number;
+  descBudget: number;
+  totalDescLevel?: 'ok' | 'warn';
+  skills: { name: string; target?: string; descChars: number; level: 'ok' | 'warn' | 'reject' }[];
+  pairs: { a: string; b: string; aTarget?: string; bTarget?: string; reason: string; confirmed: boolean;
+    queries: { query: string; owner: string | null; picks: Record<string, number>; runs: number }[] }[];
+}
+
+export interface SkillConflictJob {
+  status: 'idle' | 'running' | 'failed';
+  done: number;
+  total: number;
+  phase?: 'scan' | 'confirm';
+  startedAt?: number;
+  error?: string;
+  last?: SkillConflictReport;
 }

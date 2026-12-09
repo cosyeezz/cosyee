@@ -1,5 +1,5 @@
 // skill 规范配置 growth/<对象目录>/spec.json：出厂层 server/src/evolve/growth + 用户层 <dataHome>/evolve/growth，
-// 用户层整文件覆盖出厂层。字段全是软上限（超了不拒绝写入，只标记），初值由首次评估提议、人工批准后保存。
+// 用户层整文件覆盖出厂层。type 指定分档，可选数值字段覆盖档位默认值；由人工批准后保存。
 import fs from 'node:fs';
 import path from 'node:path';
 import type { EvolveSkillSpec } from '@cosyee/shared';
@@ -8,11 +8,11 @@ import { encodeObjectDir } from './points.js';
 export const SPEC_TYPES = ['single', 'guide', 'domain', 'conditional'] as const;
 
 /** 数值字段（正整数），conditionalRatio 单独按 0–1 校验 */
-const INT_FIELDS = ['descriptionMax', 'skillMdMax', 'sectionMax', 'referenceMax', 'hardRuleMax'] as const;
+const INT_FIELDS = ['descriptionReject', 'skillMdReject', 'descriptionMax', 'skillMdMax', 'sectionMax', 'referenceMax', 'hardRuleMax'] as const;
 const SPEC_FIELDS = new Set<string>(['type', ...INT_FIELDS, 'conditionalRatio']);
 const INT_MAX = 1_000_000;
 
-/** 校验并规整 spec.json 内容；不合法返回错误文本。要求字段齐全且不允许多余字段 */
+/** 校验并规整 spec.json 内容；不合法返回错误文本。只要求 type，不允许多余字段 */
 export function parseSpec(raw: unknown): EvolveSkillSpec | string {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return 'spec.json 顶层必须是对象';
   const r = raw as Record<string, unknown>;
@@ -20,16 +20,18 @@ export function parseSpec(raw: unknown): EvolveSkillSpec | string {
   if (typeof r.type !== 'string' || !(SPEC_TYPES as readonly string[]).includes(r.type)) {
     return `spec.json type 只能是 ${SPEC_TYPES.join(' / ')}`;
   }
-  const out: Partial<EvolveSkillSpec> = { type: r.type as EvolveSkillSpec['type'] };
+  const out: EvolveSkillSpec = { type: r.type as EvolveSkillSpec['type'] };
   for (const f of INT_FIELDS) {
+    if (!(f in r)) continue;
     const v = r[f];
     if (typeof v !== 'number' || !Number.isInteger(v) || v < 1 || v > INT_MAX) return `spec.json ${f} 必须是 1..${INT_MAX} 的整数`;
     out[f] = v;
   }
+  if (!('conditionalRatio' in r)) return out;
   const ratio = r.conditionalRatio;
   if (typeof ratio !== 'number' || !Number.isFinite(ratio) || ratio < 0 || ratio > 1) return 'spec.json conditionalRatio 必须是 0..1 的数';
   out.conditionalRatio = ratio;
-  return out as EvolveSkillSpec;
+  return out;
 }
 
 function readSpecFile(file: string, log: (m: string) => void): EvolveSkillSpec | null {

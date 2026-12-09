@@ -1063,10 +1063,10 @@ describe('软上限、规范配置、自装 skill 与 @growth', () => {
     setApprovalHook(null);
   });
 
-  it('skill 超限不再拒绝：照常写入，change 与结果带 overLimits（字数 / 规则 / token）', () => {
+  it('skill 超警示线时照常写入，change 与结果带 overLimits（字数 / 规则）', () => {
     const file = 'browser/SKILL.md';
     const before = fs.readFileSync(userFile(file), 'utf8');
-    const after = `# Browser\n${'必须 x\n'.repeat(10)}${'x'.repeat(12_000)}\n`;
+    const after = `# Browser\n${'必须 x\n'.repeat(10)}${'x'.repeat(6000)}\n`;
     const change = applyChanges({ files: [{ file, before, after }], reasons: ['长'], issueIds: [] }, issues, { changesDir });
     expect(fs.readFileSync(userFile(file), 'utf8')).toBe(after);
     const items = (change.overLimits ?? []).map((o) => o.item);
@@ -1079,6 +1079,23 @@ describe('软上限、规范配置、自装 skill 与 @growth', () => {
     expect(small.overLimits).toBeUndefined();
   });
 
+  it('超过拒绝线且变长时整批拒绝，超线缩短时放行', () => {
+    const file = 'browser/SKILL.md';
+    const initial = '---\nname: browser\ndescription: ok\n---\n' + '😀'.repeat(8002);
+    write(userFile(file), initial);
+    const apply = (before: string, after: string) => applyChanges({ files: [{ file, before, after }], reasons: ['预算'], issueIds: [] }, issues, { changesDir });
+    const other = 'video/SKILL.md';
+    const unchanged = fs.readFileSync(userFile(other), 'utf8');
+    expect(() => applyChanges({
+      files: [{ file: other, before: unchanged, after: unchanged + '新' }, { file, before: initial, after: initial + '字' }],
+      reasons: ['整批检查'], issueIds: [],
+    }, issues, { changesDir })).toThrow(/正文 8003 字.*8000/);
+    expect(fs.readFileSync(userFile(other), 'utf8')).toBe(unchanged);
+    expect(() => apply(initial, initial.replace('description: ok', 'description: ' + '字'.repeat(201)))).toThrow(/description 201 字.*200/);
+    expect(fs.readFileSync(userFile(file), 'utf8')).toBe(initial);
+    expect(apply(initial, initial.slice(0, -2)).overLimits).toContainEqual({ item: 'SKILL.md 字数', actual: 8001, limit: 5000 });
+  });
+
   it('有 spec.json 用自己的上限（替代出厂 ×1.15 / +3），list 给出每节字数与上限', () => {
     writeSpec('skill:cosyee:browser', SPEC);
     const file = 'browser/SKILL.md';
@@ -1086,13 +1103,13 @@ describe('软上限、规范配置、自装 skill 与 @growth', () => {
     // spec：skillMdMax=100、description 100、每节 30 字（用 spec 上限，不是出厂 ×1.15）
     const after = `---\nname: b\ndescription: ${'d'.repeat(120)}\n---\n\n## 甲\n${'a'.repeat(40)}\n\n## 乙\n短\n`;
     const change = applyChanges({ files: [{ file, before, after }], reasons: ['spec'], issueIds: [] }, issues, { changesDir });
-    expect(change.overLimits!.map((o) => o.item)).toEqual(['description', 'SKILL.md 字数', '## 甲']);
+    expect(change.overLimits!.map((o) => o.item)).toEqual(['description', '## 甲']);
     expect(change.overLimits![0]).toEqual({ item: 'description', actual: 120, limit: 100 });
 
     const res = listForCli(issues, 'skill:cosyee:browser', undefined, { growthDir: growthDir() });
     const st = res.skillStructures![0]!;
     expect(st).toMatchObject({ target: 'skill:cosyee:browser', hasSpec: true, specType: 'single', conditionalRatio: 0.3 });
-    expect(st.description).toEqual({ actual: 120, limit: 100, over: true });
+    expect(st.description).toEqual({ actual: 120, limit: 100, rejectLimit: 200, over: true });
     expect(st.sections.map((s) => [s.name, s.limit, s.over])).toEqual([
       ['甲', 30, true],
       ['乙', 30, false],
@@ -1101,7 +1118,7 @@ describe('软上限、规范配置、自装 skill 与 @growth', () => {
     // 没有 spec 的对象退回全局默认
     const video = listForCli(issues, 'skill:cosyee:video', undefined, { growthDir: growthDir() }).skillStructures![0]!;
     expect(video.hasSpec).toBe(false);
-    expect(video.skillMd.limit).toBe(Math.ceil(('# Video\nInspect videos safely.\n'.length * 115) / 100));
+    expect(video.skillMd.limit).toBe(5000);
   });
 
   it('list --target skill:cosyee:hello 输出每节字数和上限（hello 出厂 SKILL.md）', () => {
@@ -1185,7 +1202,7 @@ describe('软上限、规范配置、自装 skill 与 @growth', () => {
   it('@growth 写入 points.json / spec.json：合法声明通过，非法声明被拒', () => {
     const point = { id: 'mytool.miss', trigger: '没命中', fields: [{ name: 'query', required: true, validator: 'non_empty' }], dedupe: ['query'], footer: '' };
     const apply = (file: string, after: string, before = '') =>
-      applyChanges({ files: [{ file, before, after }], reasons: ['声明'], issueIds: [] }, issues, { changesDir });
+      applyChanges({ files: [{ file, before, after }], reasons: ['声明'], issueIds: [], proposalId: 'approved' }, issues, { changesDir });
     const pointsFile = '@growth/skill:user:mytool/points.json';
     const c = apply(pointsFile, JSON.stringify({ points: [point] }));
     expect(c.files[0]).toMatchObject({ file: pointsFile, created: true });
@@ -1196,12 +1213,14 @@ describe('软上限、规范配置、自装 skill 与 @growth', () => {
 
     // 非法：未知校验器、sys.* 保留点、顶层结构、JSON 语法
     const bad = (obj: unknown) => JSON.stringify(obj);
-    expect(() => apply('@growth/skill:user:mytool/spec.json', 'nope')).toThrow(/JSON 解析失败/);
+    expect(() => apply('@growth/skill:user:mytool/spec.json', 'nope')).toThrow(/已批准/);
     expect(() => apply(pointsFile, bad({ points: [{ ...point, fields: [{ name: 'query', required: true, validator: 'regex' }] }] }), JSON.stringify({ points: [] }))).toThrow(/未知校验器/);
     expect(() => apply(pointsFile, bad({ points: [{ ...point, id: 'sys.slow_call' }] }), JSON.stringify({ points: [] }))).toThrow(/保留点/);
     expect(() => apply(pointsFile, bad([point]), JSON.stringify({ points: [] }))).toThrow(/points/);
     // spec 校验
     const specFile = '@growth/skill:cosyee:browser/spec.json';
+    expect(() => apply(specFile, bad(SPEC))).toThrow(/已批准/);
+    setApprovalHook((id, target) => id === 'approved' && target === 'skill:cosyee:browser');
     expect(() => apply(specFile, bad({ ...SPEC, type: 'weird' }))).toThrow(/type/);
     expect(() => apply(specFile, bad({ ...SPEC, sectionMax: 'a' }))).toThrow(/sectionMax/);
     apply(specFile, bad(SPEC));
@@ -1210,7 +1229,7 @@ describe('软上限、规范配置、自装 skill 与 @growth', () => {
     expect(resolveEvolveFile('@growth/skill:cosyee:browser/other.json', { growthDir: growthDir() })).toBeNull();
     expect(resolveEvolveFile('@growth/skill:cosyee:nope/spec.json', { growthDir: growthDir() })).toBeNull();
     expect(resolveEvolveFile('@growth/skill:cosyee:browser/spec.json')).toBeNull();
-    expect(() => applyChanges({ files: [{ file: specFile, before: bad(SPEC), after: '', delete: true }], reasons: [], issueIds: [] }, issues, { changesDir })).toThrow(/不允许删除/);
+    expect(() => applyChanges({ files: [{ file: specFile, before: bad(SPEC), after: '', delete: true }], reasons: [], issueIds: [], proposalId: 'approved' }, issues, { changesDir })).toThrow(/不允许删除/);
   });
 
   it('非 skill 对象的硬上限不变：hello/global.md 超 300 字仍被拒，delegate 提示词超预算仍被拒', () => {

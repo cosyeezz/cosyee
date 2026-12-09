@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { Manager } from '../claude/manager.js';
 import { setSourceRepo } from '../skillAssets.js';
 import { EvolveValidationError } from './apply.js';
 import { IssueStore } from './issues.js';
@@ -71,11 +72,54 @@ describe('SkillOptStore 五阶段状态、锁、过期与写回', () => {
   it('初始视图含程序检查项与硬依赖锁；拒绝非 skill 或插件 skill', () => {
     const view = store.getView('skill:cosyee:browser');
     expect(view.view.struct).toBe('todo');
-    expect(view.stages.struct.checks?.length).toBe(9);
+    expect(view.stages.struct.checks?.length).toBe(10);
     expect(view.locks.effect).toBeTruthy();
     expect(view.locks.improve).toBeTruthy();
     expect(() => store.getView('agent:research')).toThrow();
     expect(() => store.getView('skill:plugin:foo')).toThrow();
+  });
+
+  it('可见清单选最近非隐藏缓存，排除关闭、仅手动和短名重叠的 skill', async () => {
+    const manager = Object.create(Manager.prototype) as Manager;
+    const skills = ['cosyee:browser', 'mytool', 'manual', 'plugin:overlap', 'off'].map(name => ({ name, mode: 'on' }));
+    const cwd = dataHome;
+    const external = ['mytool', 'manual', 'plugin:overlap', 'off'].map(name => ({
+      name, dir: path.join(userSkillsRoot, 'skills', 'mytool'), source: 'userSettings',
+    }));
+    Object.assign(manager, {
+      cwdOf: new Map(['hidden', 'new', 'old'].map(id => [id, cwd])),
+      contextCache: new Map(['old', 'new', 'hidden'].map(id => [id, { skills }])),
+      sessions: { get: async (id: string) => ({ id, cwd, lastActiveAt: id === 'hidden' ? 3 : id === 'new' ? 2 : 1, hidden: id === 'hidden' }) },
+      scanDiskSkills: () => external, scanSyncedSkills: () => new Map(),
+      skillModes: () => ({ manual: 'user-invocable-only', off: 'off' }), activeOverlapBases: () => new Set(['overlap']),
+    });
+    const result = await manager.listModelVisibleSkills();
+    expect(result).toMatchObject({ source: 'session', sessionId: 'new', catalog: [
+      { name: 'cosyee:browser', target: 'skill:cosyee:browser' }, { name: 'mytool', target: 'skill:user:mytool' },
+    ] });
+    Object.assign(manager, { contextCache: new Map() });
+    expect(await manager.listModelVisibleSkills()).toMatchObject({ source: 'default', catalog: expect.arrayContaining([{ name: 'cosyee:browser',
+      target: 'skill:cosyee:browser', description: '控制内置浏览器执行页面操作。' }]) });
+  });
+
+  it('程序失败强制 issue，同时解锁 improve；pattern 仅作提议', () => {
+    const target = 'skill:cosyee:browser';
+    const file = path.join(dataHome, 'assets', 'browser', 'SKILL.md');
+    fs.writeFileSync(file, '---\nname: browser\ndescription: ok\n---\n' + 'a'.repeat(5100));
+    const result = store.recordResult({ target, stage: 'struct', status: 'pass', summary: '检查', pattern: 'domain' });
+    expect(result.stages.struct.checks?.find(c => c.id === 'body_chars')).toMatchObject({ ok: 'warn' });
+    expect(result.stages.struct.status).toBe('issue');
+    expect(result.locks.improve).toBeUndefined();
+  });
+
+  it('trigger stolen 校验并持久化', () => {
+    const input = { target: 'skill:cosyee:browser', stage: 'trigger', status: 'pass', summary: '触发统计' } as const;
+    const stats = { queries: 1, train: 0, test: 1, runsPerQuery: 3, threshold: 0.5 };
+    const row = { query: '查看网页', by: 'search', count: 2, runs: 3 };
+    expect(() => store.recordResult({ ...input, trigger: { ...stats, stolen: Array(51).fill(row) } })).toThrow(/stolen/);
+    expect(() => store.recordResult({ ...input, trigger: { ...stats, stolen: [{ ...row, runs: NaN }] } })).toThrow(/stolen/);
+    store.recordResult({ ...input, trigger: { ...stats, stolen: [row] } });
+    expect(store.getView(input.target).stages.trigger.trigger?.stolen).toEqual([row]);
   });
 
   it('依赖锁随阶段状态解锁，文件内容改动后变为 stale', () => {
@@ -114,7 +158,7 @@ describe('SkillOptStore 五阶段状态、锁、过期与写回', () => {
     expect(afterStruct.pattern).toBe('single');
     expect(afterStruct.locks.improve).toBeUndefined();
     const checks = afterStruct.stages.struct.checks!;
-    expect(checks.filter((c) => c.by === 'program')).toHaveLength(9);
+    expect(checks.filter((c) => c.by === 'program')).toHaveLength(10);
     expect(checks.some((c) => c.id === 'fake_prog')).toBe(false);
     expect(checks.find((c) => c.id === 'third_person')).toMatchObject({ by: 'model', ok: true });
     expect(checks.find((c) => c.id === 'min_cases')?.ok).toBe(true);
@@ -446,7 +490,7 @@ describe('SkillOptStore 五阶段状态、锁、过期与写回', () => {
     expect(res.accuracy).toBe(1);
     expect(res.passBar).toBe(0.8);
     expect(res.meetsBar).toBe(true);
-    expect(res.results[0]).toMatchObject({ triggers: 3, runs: 3, rate: 1, pass: true });
-    expect(res.results[1]).toMatchObject({ triggers: 0, runs: 3, rate: 0, pass: true });
+    expect(res.results[0]).toMatchObject({ picked: { 'cosyee:browser': 3 }, triggers: 3, runs: 3, rate: 1, pass: true });
+    expect(res.results[1]).toMatchObject({ picked: { '(无)': 3 }, triggers: 0, runs: 3, rate: 0, pass: true });
   });
 });

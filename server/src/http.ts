@@ -2003,6 +2003,8 @@ ${body.note.trim()}`;
         throw e;
       }
     }
+    if (method === 'POST' && p === '/api/evolve/trigger-conflicts/start') return sendJson(res, 200, evolve.triggerConflicts.start());
+    if (method === 'GET' && p === '/api/evolve/trigger-conflicts') return sendJson(res, 200, evolve.triggerConflicts.status());
     if (method === 'POST' && p === '/api/evolve/trigger-eval') {
       const body = await readJson(req);
       const ac = new AbortController();

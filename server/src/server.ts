@@ -537,8 +537,9 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   }
   let broadcastGlobal: (msg: ServerMsg) => void = () => {};
   let rerenderSkills: () => void = () => {};
+  let conflictScan: OneShotModelFn;
   let oneShotModel: OneShotModelFn = () => Promise.reject(new Error('一次性模型调用器尚未初始化'));
-  const evolve = new EvolveService({
+  const evolve: EvolveService = new EvolveService({
     dataHome: dataHome(),
     sourceMode: () => !!sourceRepo,
     sourceRepo: () => sourceRepo ?? null,
@@ -555,6 +556,8 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       syncUserSkillBlocks();
     },
     findCwd: (id) => sessions.findCwd(id),
+    visibleSkills: () => manager.listModelVisibleSkills(),
+    conflictScan: (...args) => conflictScan(...args),
     oneShot: (sys, prompt, sig) => oneShotModel(sys, prompt, sig),
   });
   // 自装 skill 原件末尾的「上报」区块：纳入状态、开关切换与启动时同步；失败只记日志
@@ -777,6 +780,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     finish: (id: string) => accounts?.syncSubagentBack(id),
     cwd: translateCwd,
   };
+  conflictScan = createClaudeOneShot(claudeOneShotDeps, 'sonnet', 120_000);
   oneShotModel = createClaudeOneShot(claudeOneShotDeps, 'haiku');
   const acpTranslate = new AcpTranslatePools({
     bin: (b) => translateFlavor(b).resolveBin?.() ?? null,

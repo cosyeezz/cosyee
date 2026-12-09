@@ -20,7 +20,11 @@
 
 ## 篇幅
 
-- `/evolve` 以出厂版本为基线：每个文件字数上限为出厂的 115%，规则数上限为出厂 +3。
+- 字数按类型分档（码点计，正文不含 frontmatter），超拒绝线时 `/evolve` 结构检查不通过、写入被拒：
+  - description：100 字警告、200 字拒绝。
+  - 正文：`domain`（正文只放分流，细节在 references）500 / 1000；`guide` 1500 / 2500；`conditional` 2000 / 3000；`single`（工作流一次说清）5000 / 8000。
+  - `references/` 单文件 3000 字警告，超了再拆一层。
+- 新建时在 `server/src/evolve/growth/skill__cosyee__<短名>/spec.json` 写 `{ "type": "<类型>" }`，没写按 `single` 检查。
 - 出厂版本写得越满，后续可优化空间越小：每个文件精炼，避免重复，同一条规律只写一处。
 
 ## 脚本

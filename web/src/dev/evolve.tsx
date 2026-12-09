@@ -234,8 +234,8 @@ function mockSkillOptViews(): Record<string, SkillOptView> {
         summary: '官方清单 12 项 · 2 项问题 · 1 项提醒',
         checks: [
           { id: 'c1', rule: 'name 格式', by: 'program', ok: true, value: 'ui-design' },
-          { id: 'c2', rule: 'description ≤ 1024 字符', by: 'program', ok: true, value: '612' },
-          { id: 'c3', rule: '正文 ≤ 500 行', by: 'program', ok: true, value: '186 行', file: 'SKILL.md' },
+          { id: 'description_valid', rule: 'description 非空、无 XML、≤100 字（超 200 字拒绝）', by: 'program', ok: true, value: '61 字' },
+          { id: 'body_chars', rule: 'single 档正文超 5000 字警示、超 8000 字拒绝', by: 'program', ok: true, value: '2186 字', file: 'SKILL.md' },
           { id: 'c4', rule: '超过 100 行的引用带目录', by: 'program', ok: false, value: 'effect-catalog.md 214 行', file: 'references/effect-catalog.md' },
           { id: 'c5', rule: 'description 第三人称', by: 'model', ok: false, value: '「…时使用」缺主语与触发词' },
           { id: 'c6', rule: '术语前后一致', by: 'model', ok: 'warn', value: '「总览图 / sheet」混用' },
@@ -317,7 +317,7 @@ function mockSkillOptViews(): Record<string, SkillOptView> {
         hash: 'h-br-1',
         summary: '发现 2 项结构问题',
         checks: [
-          { id: 'b1', rule: '正文 ≤ 500 行', by: 'program', ok: false, value: '542 行', file: 'SKILL.md' },
+          { id: 'body_chars', rule: 'single 档正文超 5000 字警示、超 8000 字拒绝', by: 'program', ok: false, value: '8542 字', file: 'SKILL.md' },
           { id: 'b2', rule: 'description 第三人称', by: 'model', ok: false, value: '包含第一人称措辞' },
           { id: 'b3', rule: '路径用正斜杠', by: 'program', ok: true, value: '—' },
         ],
@@ -333,7 +333,7 @@ function mockSkillOptViews(): Record<string, SkillOptView> {
     view: { struct: 'pass', cases: 'pass', effect: 'pass', improve: 'pass', trigger: 'pass' },
     locks: {},
     stages: {
-      struct: { status: 'pass', finishedAt: h(72), hash: 'h-hl-1', summary: '全部 10 项通过', checks: [{ id: 'h1', rule: '正文 ≤ 500 行', by: 'program', ok: true, value: '98 行' }] },
+      struct: { status: 'pass', finishedAt: h(72), hash: 'h-hl-1', summary: '全部 10 项通过', checks: [{ id: 'body_chars', rule: 'single 档正文超 5000 字警示、超 8000 字拒绝', by: 'program', ok: true, value: '1098 字' }] },
       cases: {
         status: 'pass',
         finishedAt: h(71),
@@ -378,6 +378,10 @@ function mockSkillOptViews(): Record<string, SkillOptView> {
           keep: true,
           changeId: 'chg-hl-trig-1',
           decision: 'applied',
+          stolen: [
+            { query: '这个仓库的路由在哪定义的', by: 'cosyee:toolkit', count: 2, runs: 3 },
+            { query: '帮我找一下上次踩过的坑有没有记录', by: 'quant-mastery', count: 3, runs: 3 },
+          ],
         },
       },
     },
@@ -391,7 +395,7 @@ function mockSkillOptViews(): Record<string, SkillOptView> {
     view: { struct: 'stale', cases: 'pass', effect: 'pass', improve: 'pass', trigger: 'pass' },
     locks: {},
     stages: {
-      struct: { status: 'pass', finishedAt: h(120), hash: 'h-tk-1', summary: '内容已变更，建议重新检查', checks: [{ id: 't1', rule: '正文 ≤ 500 行', by: 'program', ok: true, value: '210 行' }] },
+      struct: { status: 'pass', finishedAt: h(120), hash: 'h-tk-1', summary: '内容已变更，建议重新检查', checks: [{ id: 'body_chars', rule: 'single 档正文超 5000 字警示、超 8000 字拒绝', by: 'program', ok: true, value: '2210 字' }] },
       cases: { status: 'pass', finishedAt: h(119), hash: 'h-tk-2', cases: [{ id: 1, source: 'official', split: 'dev', prompt: '列举工具箱功能', expectations: ['不漏项'] }] },
       effect: { status: 'pass', finishedAt: h(118), hash: 'h-tk-2', effect: { runsPerCase: 3, runs: [{ caseId: 1, withPass: 3, basePass: 2, total: 3 }] } },
       improve: {
@@ -420,7 +424,7 @@ function mockSkillOptViews(): Record<string, SkillOptView> {
     locks: { effect: '需先准备用例' },
     stages: {
       ...mkTodo(),
-      struct: { status: 'pass', finishedAt: h(48), hash: 'h-sk-1', checks: [{ id: 's1', rule: '正文 ≤ 500 行', by: 'program', ok: true, value: '90 行' }] },
+      struct: { status: 'pass', finishedAt: h(48), hash: 'h-sk-1', checks: [{ id: 'body_chars', rule: 'single 档正文超 5000 字警示、超 8000 字拒绝', by: 'program', ok: true, value: '1090 字' }] },
       cases: { status: 'skip' },
     },
     history: [],
@@ -605,6 +609,36 @@ function installMock(src: boolean, withBugs: boolean) {
     updatedAt: now - 3 * 86_400_000,
   };
   const proposals = mockProposals();
+  let conflictStarted = 0;
+  const q = (query: string, owner: string | null, picks: Record<string, number>) => ({ query, owner, picks, runs: 3 });
+  const last = {
+    at: now - 40 * 60_000, source: 'session', sessionId: 'mock-main', totalDescChars: 2061, totalDescLevel: 'ok', descBudget: 2500,
+    skills: [
+      { name: 'cosyee:ui-design', target: 'skill:cosyee:ui-design', descChars: 149, level: 'warn' },
+      { name: 'cosyee:browser', target: 'skill:cosyee:browser', descChars: 187, level: 'warn' },
+      { name: 'cosyee:hello', target: 'skill:cosyee:hello', descChars: 57, level: 'ok' },
+      { name: 'cosyee:toolkit', target: 'skill:cosyee:toolkit', descChars: 384, level: 'reject' },
+      { name: 'cosyee:sketch', target: 'skill:cosyee:sketch', descChars: 119, level: 'warn' },
+      { name: 'cosyee:social', target: 'skill:cosyee:social', descChars: 140, level: 'warn' },
+      { name: 'quant-mastery', target: 'skill:user:quant-mastery', descChars: 96, level: 'ok' },
+    ],
+    pairs: [
+      { a: 'cosyee:browser', b: 'cosyee:social', aTarget: 'skill:cosyee:browser', bTarget: 'skill:cosyee:social', confirmed: true,
+        reason: '都能打开社交站点读帖子，browser 描述没排除社交站点',
+        queries: [q('打开小红书看看这条笔记的评论', 'cosyee:social', { 'cosyee:browser': 2, 'cosyee:social': 1 }),
+          q('帮我在 B站 搜一下这个教程', 'cosyee:social', { 'cosyee:social': 3 }),
+          q('登录 X 看下我的收藏', 'cosyee:social', { 'cosyee:browser': 1, 'cosyee:social': 2 })] },
+      { a: 'cosyee:ui-design', b: 'cosyee:sketch', aTarget: 'skill:cosyee:ui-design', bTarget: 'skill:cosyee:sketch', confirmed: true,
+        reason: '画页面布局初稿两边都写了',
+        queries: [q('先画个设置页的布局给我看看', 'cosyee:sketch', { 'cosyee:ui-design': 2, 'cosyee:sketch': 1 }),
+          q('这个弹窗排版太乱了，重新布局一下', 'cosyee:ui-design', { 'cosyee:ui-design': 3 })] },
+      { a: 'cosyee:hello', b: 'cosyee:toolkit', aTarget: 'skill:cosyee:hello', bTarget: 'skill:cosyee:toolkit', confirmed: false,
+        reason: '查找代码入口与查库文档容易混',
+        queries: [q('这个仓库里鉴权逻辑在哪', 'cosyee:hello', { 'cosyee:hello': 3 }),
+          q('React 19 的 use 钩子怎么用', 'cosyee:toolkit', { 'cosyee:toolkit': 3 }),
+          q('改完代码怎么重启服务', null, { 'cosyee:toolkit': 2, '(无)': 1 })] },
+    ],
+  };
   const real = window.fetch.bind(window);
   window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input instanceof Request ? input.url : input);
@@ -663,6 +697,12 @@ function installMock(src: boolean, withBugs: boolean) {
     if (url.includes('/api/evolve/skill-opt')) {
       const target = new URL(url, location.href).searchParams.get('target') ?? '';
       return json(optViews[target] ?? defaultOptView(target));
+    }
+    if (url.includes('/api/evolve/trigger-conflicts')) {
+      if (url.endsWith('/start') && Date.now() - conflictStarted > 6000) conflictStarted = Date.now();
+      const el = Date.now() - conflictStarted;
+      return json(el < 6000 ? { status: 'running', done: Math.min(24, Math.floor(el / 200)), total: 24, phase: el < 1500 ? 'scan' : 'confirm', startedAt: conflictStarted, last }
+        : { status: 'idle', done: 24, total: 24, last });
     }
     if (url.includes('/api/evolve/upstream/check')) {
       upstream = { ...upstream, checkedAt: Date.now() };

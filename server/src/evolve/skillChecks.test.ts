@@ -27,9 +27,21 @@ describe('skillChecks 程序结构检查', () => {
       },
       casesCount: 3,
     });
-    expect(checks).toHaveLength(9);
+    expect(checks).toHaveLength(10);
     expect(checks.every((c) => c.by === 'program' && c.ok === true)).toBe(true);
   });
+
+  it.each([['domain', 500, 1000], ['guide', 1500, 2500], ['conditional', 2000, 3000], ['single', 5000, 8000]] as const)(
+    '%s 档按码点计正文与引用', (type, warn, reject) => {
+      for (const [size, expected] of [[warn, true], [warn + 1, 'warn'], [reject, 'warn'], [reject + 1, false]] as const) {
+        const files = { 'SKILL.md': '---\nname: demo\ndescription: ' + '字'.repeat(101) + '\n---\n' + '😀'.repeat(size),
+          'references/code.txt': '文'.repeat(3001) };
+        const checks = runSkillChecks({ files, type, casesCount: 3 });
+        expect(byId(checks, 'body_chars').ok).toBe(expected);
+        expect(byId(checks, 'description_valid').ok).toBe('warn');
+        expect(byId(checks, 'ref_chars')).toMatchObject({ ok: 'warn', value: 'references/code.txt 3001 字' });
+      }
+    });
 
   it('name 格式：允许模板变量，拒绝大写、超 64 字、保留词、XML 标签', () => {
     expect(byId(runSkillChecks({ files: { 'SKILL.md': '---\nname: {{SKILL_NAME}}\ndescription: ok\n---\n' }, casesCount: 3 }), 'name_format').ok).toBe(true);
@@ -40,15 +52,15 @@ describe('skillChecks 程序结构检查', () => {
     expect(byId(runSkillChecks({ files: { 'SKILL.md': '---\nname: <tag>foo</tag>\ndescription: ok\n---\n' }, casesCount: 3 }), 'name_format').ok).toBe(false);
   });
 
-  it('description：非空、≤1024 字符、无 XML 标签', () => {
+  it('description：非空、超过 200 字拒绝、无 XML 标签', () => {
     expect(byId(runSkillChecks({ files: { 'SKILL.md': '---\nname: ok\n---\n' }, casesCount: 3 }), 'description_valid').ok).toBe(false);
-    expect(byId(runSkillChecks({ files: { 'SKILL.md': `---\nname: ok\ndescription: ${'字'.repeat(1025)}\n---\n` }, casesCount: 3 }), 'description_valid').ok).toBe(false);
+    expect(byId(runSkillChecks({ files: { 'SKILL.md': `---\nname: ok\ndescription: ${'字'.repeat(201)}\n---\n` }, casesCount: 3 }), 'description_valid').ok).toBe(false);
     expect(byId(runSkillChecks({ files: { 'SKILL.md': '---\nname: ok\ndescription: 含 <xml> 标签\n---\n' }, casesCount: 3 }), 'description_valid').ok).toBe(false);
   });
 
-  it('SKILL.md 正文超过 500 行报错', () => {
-    const longBody = `---\nname: ok\ndescription: ok\n---\n${'line\n'.repeat(505)}`;
-    const c = byId(runSkillChecks({ files: { 'SKILL.md': longBody }, casesCount: 3 }), 'body_lines');
+  it('SKILL.md 正文超过 single 拒绝线报错', () => {
+    const longBody = `---\nname: ok\ndescription: ok\n---\n${'line\n'.repeat(1601)}`;
+    const c = byId(runSkillChecks({ files: { 'SKILL.md': longBody }, casesCount: 3 }), 'body_chars');
     expect(c.ok).toBe(false);
     expect(c.file).toBe('SKILL.md');
   });

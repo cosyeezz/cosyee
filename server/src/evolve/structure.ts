@@ -1,5 +1,6 @@
-// skill 对象的结构度量（纯函数）：description / SKILL.md 总量 / 按 `##` 切分的每节 / references 单文件 / 硬性规则条数。
-// 全部是软上限：超限只标记（overLimits），不拒绝写入。有 spec 的用 spec 上限，没有的用全局默认（出厂 ×1.15、规则 +3）。
+// skill 对象的结构度量（纯函数）：description / SKILL.md 正文 / 按 `##` 切分的每节 / references 单文件 / 硬性规则条数。
+// description 和正文分别记录警示线和拒绝线；spec 可覆盖对应类型的默认值。
+import { SKILL_TYPE_LIMITS } from '@cosyee/shared';
 import type { EvolveMetric, EvolveOverLimit, EvolveSkillSpec, EvolveSkillStructure } from '@cosyee/shared';
 import { budgetLimits, countChars, countRules } from './budget.js';
 
@@ -12,8 +13,8 @@ const metric = (actual: number, limit: number | undefined): EvolveMetric => ({
 });
 
 /** frontmatter 与正文拆开；没有 frontmatter 时 front 为 null */
-function splitFrontmatter(text: string): { front: string | null; body: string } {
-  const m = /^---\n([\s\S]*?)\n---[ \t]*(?:\n|$)/.exec(text);
+export function splitFrontmatter(text: string): { front: string | null; body: string } {
+  const m = /^---\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(text);
   if (!m) return { front: null, body: text };
   return { front: m[1]!, body: text.slice(m[0].length) };
 }
@@ -58,7 +59,7 @@ export interface AnalyzeInput {
   /** 相对 skill 根目录的路径 → 内容（SKILL.md、references/*.md 等） */
   files: Record<string, string>;
   spec: EvolveSkillSpec | null;
-  /** 出厂 SKILL.md 原文（无 spec 时用来算全局默认上限；自装 skill 没有） */
+  /** 出厂 SKILL.md 原文（用来计算默认硬性规则数上限；自装 skill 没有） */
   factorySkillMd?: string;
 }
 
@@ -68,14 +69,15 @@ export function analyzeSkill(input: AnalyzeInput): EvolveSkillStructure {
   const skillMd = files['SKILL.md'] ?? '';
   const def = input.factorySkillMd !== undefined ? budgetLimits(input.factorySkillMd) : null;
 
-  const description = metric(countChars(skillDescription(skillMd)), spec?.descriptionMax);
-  const total = metric(countChars(skillMd), spec ? spec.skillMdMax : def?.chars);
+  const limits = SKILL_TYPE_LIMITS[spec?.type ?? 'single'];
+  const description = { ...metric(countChars(skillDescription(skillMd)), spec?.descriptionMax ?? limits.descWarn), rejectLimit: spec?.descriptionReject ?? limits.descReject };
+  const total = { ...metric(countChars(splitFrontmatter(skillMd).body), spec?.skillMdMax ?? limits.bodyWarn), rejectLimit: spec?.skillMdReject ?? limits.bodyReject };
   const sections = splitSections(skillMd).map((s) => ({ name: s.name, ...metric(countChars(s.text), spec?.sectionMax) }));
   const references = Object.keys(files)
-    .filter((f) => f.startsWith('references/') && f.endsWith('.md'))
+    .filter((f) => f.startsWith('references/'))
     .sort()
-    .map((file) => ({ file, ...metric(countChars(files[file]!), spec?.referenceMax) }));
-  const hardRules = metric(countRules(skillMd), spec ? spec.hardRuleMax : def?.rules);
+    .map((file) => ({ file, ...metric(countChars(files[file]!), spec?.referenceMax ?? limits.refWarn) }));
+  const hardRules = metric(countRules(skillMd), spec?.hardRuleMax ?? def?.rules);
 
   const overLimits: EvolveOverLimit[] = [];
   const push = (item: string, m: EvolveMetric): void => {

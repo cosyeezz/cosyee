@@ -1,28 +1,23 @@
 // Skill 结构检查（程序判定项，by: 'program'），对照官方 skill-creator best-practices：
 // 1. name 格式（≤64、小写字母数字连字符、不含保留词 anthropic/claude、无 XML 标签）
-// 2. description 非空且 ≤1024 字符、无 XML 标签
-// 3. SKILL.md 正文 ≤500 行
+// 2. description 非空、按类型字数分档、无 XML 标签
+// 3. SKILL.md 正文按类型字数分档
+// references/ 下每个文本文件超过档位上限时警示。
 // 4. 引用只深一层（SKILL.md 引用的 md 不再引用其它本地 md）
 // 5. 超过 100 行的引用文件开头带目录
 // 6. 路径用正斜杠（无反斜杠相对路径）
 // 7. 脚本放在 scripts/
 // 8. MCP 工具写全名（启发式）
 // 9. 至少 3 个用例
-import type { SkillCheck } from '@cosyee/shared';
+import { SKILL_TYPE_LIMITS, type SkillPattern, type EvolveSkillSpec, type SkillCheck } from '@cosyee/shared';
 import { countChars } from './budget.js';
-import { skillDescription } from './structure.js';
+import { skillDescription, splitFrontmatter } from './structure.js';
 
 const XML_TAG_RE = /<\/?[a-zA-Z][a-zA-Z0-9_-]*(?:\s[^>]*)?>/;
 const RESERVED_NAME_RE = /anthropic|claude/i;
 const VALID_NAME_RE = /^[a-z0-9-]+$/;
 const TEMPLATE_VAR_RE = /^\{\{[A-Z0-9_]+\}\}$/;
 const SCRIPT_EXT_RE = /\.(?:py|js|mjs|cjs|ts|sh|ps1|bat|cmd)$/i;
-
-function splitFrontmatter(text: string): { front: string | null; body: string } {
-  const m = /^---\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(text);
-  if (!m) return { front: null, body: text };
-  return { front: m[1]!, body: text.slice(m[0].length) };
-}
 
 function parseFrontmatterName(text: string): string {
   const { front } = splitFrontmatter(text);
@@ -158,9 +153,11 @@ export interface RunSkillChecksInput {
   files: Record<string, string>;
   /** state 中已准备的测试用例数 */
   casesCount: number;
+  type?: SkillPattern;
+  spec?: EvolveSkillSpec | null;
 }
 
-/** 运行全部程序判定的结构检查（9 项） */
+/** 运行全部程序判定的结构检查（10 项） */
 export function runSkillChecks(input: RunSkillChecksInput): SkillCheck[] {
   const { files, casesCount } = input;
   const skillMd = files['SKILL.md'] ?? '';
@@ -189,32 +186,45 @@ export function runSkillChecks(input: RunSkillChecksInput): SkillCheck[] {
     });
   }
 
-  // 2. description 非空且 ≤1024、无 XML 标签
+  // 2. description 非空、无 XML 标签，按警示与拒绝线判定
   const desc = skillDescription(skillMd);
   const descLen = countChars(desc);
+  const type = input.type ?? 'single';
+  const limits = SKILL_TYPE_LIMITS[type];
+  const descWarn = input.spec?.descriptionMax ?? limits.descWarn;
+  const descReject = input.spec?.descriptionReject ?? limits.descReject;
+  const bodyWarn = input.spec?.skillMdMax ?? limits.bodyWarn;
+  const bodyReject = input.spec?.skillMdReject ?? limits.bodyReject;
+  const refWarn = input.spec?.referenceMax ?? limits.refWarn;
   const descReasons: string[] = [];
   if (!desc) descReasons.push('为空');
-  if (descLen > 1024) descReasons.push(`超过 1024 字符（${descLen}）`);
+  if (descLen > descReject) descReasons.push(`超过 ${descReject} 字（${descLen}）`);
   if (XML_TAG_RE.test(desc)) descReasons.push('含 XML 标签');
   checks.push({
     id: 'description_valid',
-    rule: 'description 非空且 ≤1024 字符',
+    rule: `description 非空、无 XML、≤${descWarn} 字（超 ${descReject} 字拒绝）`,
     by: 'program',
-    ok: descReasons.length === 0,
+    ok: descReasons.length ? false : descLen > descWarn ? 'warn' : true,
     value: descReasons.length === 0 ? `${descLen} 字符` : descReasons.join('，'),
     file: 'SKILL.md',
   });
 
-  // 3. SKILL.md 正文 ≤500 行
+  // 3. SKILL.md 正文按类型字数分档
   const { body } = splitFrontmatter(skillMd);
-  const bodyLines = body.trim() ? body.replace(/\r\n/g, '\n').split('\n').length : 0;
+  const chars = countChars(body);
   checks.push({
-    id: 'body_lines',
-    rule: 'SKILL.md 正文 ≤500 行',
+    id: 'body_chars',
+    rule: `SKILL.md 正文 ${type} 档，超 ${bodyWarn} 字警示、超 ${bodyReject} 字拒绝`,
     by: 'program',
-    ok: bodyLines <= 500,
-    value: `${bodyLines} 行`,
+    ok: chars > bodyReject ? false : chars > bodyWarn ? 'warn' : true,
+    value: `${chars} 字（${type} 档 ${bodyWarn}/${bodyReject}）`,
     file: 'SKILL.md',
+  });
+
+  const longRefs = Object.entries(files).filter(([f, t]) => f.startsWith('references/') && countChars(t) > refWarn);
+  checks.push({
+    id: 'ref_chars', rule: `引用文件 ≤${refWarn} 字`, by: 'program', ok: longRefs.length ? 'warn' : true,
+    value: longRefs.map(([f, t]) => `${f} ${countChars(t)} 字`).join('，') || '均在上限内',
   });
 
   // 4. 引用只深一层

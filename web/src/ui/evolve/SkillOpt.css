@@ -896,3 +896,89 @@
 /* 浅色：绿 / 橙作文字时压暗，保证 ≥ 4.5 对比度（底色仍用原色） */
 :root[data-theme="light"] :is(.so-res__state.is-pass, .so-kpi__d.is-up, .so-decision.is-applied, .so-holdout.is-ok .so-holdout__tag) { color: color-mix(in srgb, var(--ok) 62%, var(--text)); }
 :root[data-theme="light"] :is(.so-kpi__d.is-down, .so-res__state.is-stale, .so-case__src.is-rep, .so-step.is-stale .so-step__meta, .so-check-row.is-warn .so-check-row__ic, .so-check-row.is-warn .so-check-row__val, .so-decision.is-discarded) { color: color-mix(in srgb, var(--warn) 66%, var(--text)); }
+
+/* 触发冲突：列表入口 + 中列视图 */
+.so-row.is-conflict { margin-bottom: var(--sp-1); }
+.so-row.is-conflict .so-row__ic { flex: none; display: inline-flex; color: var(--text-3); }
+.so-row.is-conflict.is-on .so-row__ic { color: var(--accent); }
+.so-row__badge { flex: none; min-width: 18px; padding: 0 5px; border-radius: var(--r-pill); background: color-mix(in srgb, var(--text) 8%, transparent); color: var(--text-2); font-size: var(--fs-2xs); font-weight: 500; line-height: 16px; text-align: center; font-variant-numeric: tabular-nums; }
+.so-row__badge.is-bad { background: color-mix(in srgb, var(--danger) 14%, transparent); color: var(--danger); }
+.so-row__badge.is-run { background: transparent; }
+.so-row__badge.is-run::before { content: ""; display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--accent); vertical-align: middle; animation: so-pulse 1.4s var(--ease) infinite; }
+
+.so-cf-run__track i { right: auto; background: var(--accent); transition: width 400ms var(--ease-out); }
+.so-cf-budget { margin-top: 6px; }
+.so-cf-budget i { background: color-mix(in srgb, var(--text) 40%, transparent); }
+.so-cf-budget.is-over i { background: var(--warn); }
+
+.so-cf-pairs { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--sp-2); }
+.so-cf-rest { margin-top: var(--sp-2); }
+.so-cf-pair {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px solid var(--mat-edge);
+  border-radius: var(--r-md);
+  background: color-mix(in srgb, var(--text) 3%, transparent);
+  animation: so-rise 360ms var(--ease-out) both calc(var(--i, 0) * 40ms + 80ms);
+}
+.so-cf-pair.is-confirmed { border-color: color-mix(in srgb, var(--danger) 26%, transparent); background: linear-gradient(90deg, color-mix(in srgb, var(--danger) 6%, transparent), transparent 70%); }
+.so-cf-pair__top { display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-1) var(--sp-2); color: var(--text-3); }
+.so-cf-pair__why { flex: 1 1 160px; min-width: 0; color: var(--text-2); font-size: var(--fs-xs); line-height: 1.5; }
+.so-cf-name {
+  padding: 1px var(--sp-2);
+  border: 1px solid var(--border);
+  border-radius: var(--r-pill);
+  background: var(--bg-elev);
+  color: var(--text);
+  font: inherit;
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  line-height: 18px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);
+}
+.so-cf-name:hover { border-color: var(--border-strong); background: var(--bg-hover); }
+.so-cf-name:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+.so-cf-qs { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
+.so-cf-q { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(120px, 34%); align-items: center; gap: var(--sp-3); min-height: 30px; padding: 2px 0; font-size: var(--fs-xs); }
+.so-cf-q + .so-cf-q { border-top: 1px dashed var(--border); }
+.so-cf-q__text { min-width: 0; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.so-cf-q__owner { padding: 0 6px; border-radius: var(--r-pill); background: color-mix(in srgb, var(--text) 7%, transparent); color: var(--text-2); font-size: var(--fs-2xs); line-height: 18px; white-space: nowrap; }
+.so-cf-q__owner.is-bad { background: color-mix(in srgb, var(--danger) 14%, transparent); color: var(--danger); }
+.so-cf-q__picks { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.so-cf-q__track { display: flex; gap: 2px; height: 6px; }
+.so-cf-q__track i, .so-cf-legend i { border-radius: var(--r-xs); }
+.so-cf-q__legend { color: var(--text-3); font-size: var(--fs-2xs); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.so-cf-q__legend small { font-size: inherit; }
+:is(.so-cf-q__track, .so-cf-legend) i.is-a { background: var(--accent); }
+:is(.so-cf-q__track, .so-cf-legend) i.is-b { background: color-mix(in srgb, var(--text) 55%, transparent); }
+:is(.so-cf-q__track, .so-cf-legend) i.is-other { background: var(--warn); }
+:is(.so-cf-q__track, .so-cf-legend) i.is-none,
+.so-cf-q__track i.is-gap { background: transparent; box-shadow: inset 0 0 0 1px var(--border-strong); }
+.so-cf-legend span { display: inline-flex; align-items: center; gap: 4px; margin-right: var(--sp-2); }
+.so-cf-legend i { width: 10px; height: 6px; }
+
+/* 被其他 skill 抢走的说法（触发评估阶段） */
+.so-stolen { display: flex; flex-direction: column; gap: 2px; padding: var(--sp-2) var(--sp-3); border: 1px solid color-mix(in srgb, var(--warn) 28%, transparent); border-radius: var(--r-md); background: color-mix(in srgb, var(--warn) 6%, transparent); }
+.so-stolen__t { color: var(--text-2); font-size: var(--fs-xs); font-weight: 600; }
+.so-stolen ul { list-style: none; margin: 0; padding: 0; }
+.so-stolen li { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: var(--sp-3); min-height: 28px; font-size: var(--fs-xs); }
+.so-stolen li + li { border-top: 1px dashed var(--border); }
+.so-stolen__q { min-width: 0; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.so-stolen__by { color: var(--text-2); white-space: nowrap; }
+.so-stolen__n { color: var(--text-3); font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+@container somain (max-width: 780px) {
+  .so-cf-q { grid-template-columns: minmax(0, 1fr) auto; row-gap: 2px; padding: 4px 0; }
+  .so-cf-q__picks { grid-column: 1 / -1; }
+  .so-stolen li { grid-template-columns: minmax(0, 1fr) auto; }
+  .so-stolen__n { display: none; }
+}
+@media (pointer: coarse) {
+  .so-cf-name { padding: 6px var(--sp-3); }
+}
+:root[data-theme="light"] :is(.so-cf-q__track, .so-cf-legend) i.is-other { background: color-mix(in srgb, var(--warn) 80%, var(--text)); }

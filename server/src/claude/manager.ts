@@ -1,3 +1,7 @@
+import { readSkillEffectiveFiles } from '../evolve/skillOpt.js';
+import { SKILL_DIR_BY_NAME, listUserSkills } from '../evolve/targets.js';
+import { skillDescription as effectiveDescription } from '../evolve/structure.js';
+import type { VisibleSkills } from '../evolve/triggerEval.js';
 // 会话进程管理 + WebSocket 订阅分发。一个会话一个 Runner；订阅者按会话分组。
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
@@ -3555,6 +3559,46 @@ export class Manager {
     const st = this.ctxLive.get(id);
     if (st?.timer) clearTimeout(st.timer);
     this.ctxLive.delete(id);
+  }
+
+  async listModelVisibleSkills(): Promise<VisibleSkills> {
+    const summaries = await Promise.all([...this.contextCache.keys()].map(async id => {
+      const cwd = this.cwdOf.get(id) ?? await this.sessions.findCwd(id);
+      return cwd ? this.sessions.get(id, cwd) : null;
+    }));
+    const session = summaries.filter(s => s && !s.hidden).sort((a, b) => b!.lastActiveAt - a!.lastActiveAt)[0];
+    const sid = session?.id ?? '';
+    const cwd = session?.cwd ?? null;
+    const modes = this.skillModes(sid, cwd);
+    const disk = session ? this.scanDiskSkills(sid, cwd) ?? [] : listDiskSkills(baseClaudeHome(), null);
+    const entries = new Map<string, VisibleSkills['catalog'][number]>();
+    for (const short of [...Object.keys(SKILL_DIR_BY_NAME), 'evolve']) {
+      const name = 'cosyee:' + short;
+      const target = 'skill:' + name;
+      const description = effectiveDescription(readSkillEffectiveFiles(target)['SKILL.md'] ?? '');
+      if (description) entries.set(name, { name, target, description });
+    }
+    const userDirs = new Map(listUserSkills().map(s => [s.name, path.resolve(s.dir)]));
+    for (const skill of disk) {
+      if (entries.has(skill.name)) continue;
+      const description = skillDescription(skill.dir);
+      if (description) entries.set(skill.name, { name: skill.name, description,
+        ...(userDirs.get(skill.name) === path.resolve(skill.dir) ? { target: 'skill:user:' + skill.name } : {}) });
+    }
+    for (const [name, dir] of this.scanSyncedSkills(sid)) {
+      if (entries.has(name)) continue;
+      const description = skillDescription(dir);
+      if (description) entries.set(name, { name, description });
+    }
+    const usage = this.getContext(sid);
+    const names = usage?.skills ?? [...entries.keys()].map(name => ({ name, mode: 'on' }));
+    const overlap = this.activeOverlapBases(modes);
+    const catalog = names.flatMap(s => {
+      const entry = entries.get(s.name);
+      const mode = modes[s.name] ?? modes[skillBase(s.name)] ?? s.mode;
+      return entry && mode === 'on' && (isCosyeeSkill(s.name) || !overlap.has(skillBase(s.name))) ? [entry] : [];
+    });
+    return session ? { source: 'session', sessionId: sid, catalog } : { source: 'default', catalog };
   }
 
   getContext(id: string): ContextUsage | null {

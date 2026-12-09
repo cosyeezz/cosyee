@@ -556,6 +556,20 @@ export function StageResult({
               <span className="so-kpi__d">训练 {trig.train} / 测试 {trig.test}</span>
             </div>
           </div>
+          {trig.stolen && trig.stolen.length > 0 && (
+            <div className="so-stolen">
+              <span className="so-stolen__t">被其他 skill 抢走 {trig.stolen.length} 条</span>
+              <ul>
+                {trig.stolen.map((x, i) => (
+                  <li key={`${x.query}-${i}`}>
+                    <span className="so-stolen__q" title={x.query}>{x.query}</span>
+                    <span className="so-stolen__by">→ {x.by.split(':').pop() || x.by}</span>
+                    <span className="so-stolen__n">{x.count} / {x.runs} 次</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
           {hasDescDiff && <SideDiff before={trig.descBefore!} after={trig.descAfter!} />}
         </>
       ) : (
