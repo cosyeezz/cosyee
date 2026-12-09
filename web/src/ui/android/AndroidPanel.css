@@ -1,6 +1,6 @@
 /* 工具箱「安卓模拟器」：外壳与通用按钮沿用 TailnetPanel.css（.cz-tn-*），分区、记录行沿用 FilesPanel.css（.cz-ft-*），这里只放本面板专有的部分 */
 
-.cz-an-pop { width: 412px; }
+.cz-an-pop { width: min(412px, calc(100vw - 24px)); }
 
 /* ───── 设备列表 ───── */
 .cz-an-avds,
@@ -125,7 +125,7 @@
 .cz-an-input {
   flex: 1 1 0;
   min-width: 0;
-  height: 26px;
+  height: var(--ctl-sm);
   padding: 0 8px;
   border: 1px solid var(--border-strong);
   border-radius: var(--r-sm);
@@ -203,7 +203,7 @@
   border-radius: var(--r-md);
   border: 1px solid var(--border);
   object-fit: contain;
-  background: #000;
+  background: var(--bg-sidebar);
 }
 
 .cz-an-shot figcaption {

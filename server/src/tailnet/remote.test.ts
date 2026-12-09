@@ -276,7 +276,22 @@ describe('Mac → Windows', () => {
     reply = { code: 1, stdout: '', stderr: 'execution error: “System Events”遇到一个错误：“osascript”不允许辅助访问。 (-1719)' };
     const denied = await rd.connect('nW');
     expect(denied.message).toContain(`双击「${target.name} (Cosyee)」`);
-    expect(denied.message).toContain('辅助功能');
+    expect(denied.guide).toBe('accessibility');
+    expect(busy.guide).toBeUndefined();
+  });
+
+  it('open-accessibility：macOS 直接 open 系统设置且不建后台任务；非 macOS 报 400', async () => {
+    const mac = fakeSystem('darwin', {});
+    const rd = make(mac.sys, [target]);
+    const r = await rd.openAccessibility();
+    expect(r).toEqual({ ok: true, message: '已打开 系统设置 → 辅助功能' });
+    expect(mac.launches).toEqual([
+      { file: '/usr/bin/open', args: ['x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility'] },
+    ]);
+    expect((rd as unknown as { jobs: Map<string, unknown> }).jobs.size).toBe(0);
+    const win = fakeSystem('win32', {});
+    await expect(make(win.sys, [target]).openAccessibility()).rejects.toMatchObject({ status: 400 });
+    expect(win.launches).toHaveLength(0);
   });
 
   it('保存写 Windows App 书签；没有辅助功能结果时连接退回让用户双击书签（.rdp 不复用书签密码）', async () => {

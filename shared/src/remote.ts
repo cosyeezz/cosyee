@@ -5,14 +5,15 @@
 //   POST   /api/remote/:nodeId/credential   {username, password?} 保存账号（密码只进系统凭据库）；仅本机
 //   DELETE /api/remote/:nodeId/credential   忘记账号与已存密码；仅本机
 //   POST   /api/remote/:nodeId/connect      拉起系统 / 官方客户端；仅本机
-//   POST   /api/remote/:nodeId/action       {action} 安装 / 更新客户端、配置 SSH 密钥；仅本机
+//   POST   /api/remote/:nodeId/action       {action} 安装 / 更新客户端、配置 SSH 密钥（后台任务）；open-accessibility 同步打开 Mac 的辅助功能设置；仅本机
 //   GET    /api/remote/:nodeId/rdp          下载 .rdp（目标是 Windows 时，远程打开页面也可用）
 
 /** rdp=远程桌面协议（mstsc / Windows App）；rustdesk=RustDesk 直连；vnc=macOS 屏幕共享；ssh=终端 */
 export type RemoteMethod = 'rdp' | 'rustdesk' | 'vnc' | 'ssh';
 
 /** 可在面板上点的操作 */
-export type RemoteAction = 'install-client' | 'update-client' | 'setup-ssh-key' | 'install-host';
+/** open-accessibility：打开 macOS 系统设置 → 辅助功能（同步执行，不是后台任务） */
+export type RemoteAction = 'install-client' | 'update-client' | 'setup-ssh-key' | 'install-host' | 'open-accessibility';
 
 export interface RemoteIssue {
   /** 机读代码：client-missing / client-outdated / port-closed / offline / credential-missing / ssh-key / not-local / unsupported / host-* */
@@ -96,4 +97,6 @@ export interface RemoteCredentialInput {
 export interface RemoteResult {
   ok: true;
   message: string;
+  /** accessibility：Mac 本机没有给 Cosyee 辅助功能权限，Windows App 里的书签没能自动按下，前端应展示授权引导 */
+  guide?: 'accessibility';
 }

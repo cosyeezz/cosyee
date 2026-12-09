@@ -595,7 +595,10 @@ export class AndroidService {
     return {
       done: this.background([name], '备份', async () => {
         await this.ensureStopped(name);
-        await backupAvd(this.avdHome(), name, this.backupDir(), { runner: this.runner, env: this.env.env, platform: this.env.platform });
+        const b = await backupAvd(this.avdHome(), name, this.backupDir(), { runner: this.runner, env: this.env.env, platform: this.env.platform });
+        // 号码、运营商、代理存在 android.json，不在 AVD 目录里；旁边另存一份，恢复时带回
+        const a = this.readSettings().avds[name];
+        if (a) fs.writeFileSync(path.join(this.backupDir(), `${b.file}.cosyee.json`), JSON.stringify(a, null, 2));
       }),
     };
   }
@@ -606,6 +609,17 @@ export class AndroidService {
     return {
       done: this.background([target], '恢复', async () => {
         await restoreAvd(this.avdHome(), this.backupDir(), file, target, { runner: this.runner, env: this.env.env, platform: this.env.platform });
+        let saved: AvdSettings | null = null;
+        try {
+          saved = JSON.parse(fs.readFileSync(path.join(this.backupDir(), `${path.basename(file)}.cosyee.json`), 'utf8')) as AvdSettings;
+        } catch {
+          // 老备份（avd-tool 做的）没有这份设置
+        }
+        if (saved && typeof saved === 'object') {
+          const s = this.readSettings();
+          s.avds[target] = saved;
+          this.writeSettings(s);
+        }
       }),
     };
   }

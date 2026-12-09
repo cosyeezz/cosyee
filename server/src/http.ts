@@ -1709,9 +1709,10 @@ export function createHandler(deps: HttpDeps) {
         localOnly();
         const body = await readJson(req);
         const action = body.action;
-        if (action !== 'install-client' && action !== 'update-client' && action !== 'setup-ssh-key' && action !== 'install-host') {
+        if (action !== 'install-client' && action !== 'update-client' && action !== 'setup-ssh-key' && action !== 'install-host' && action !== 'open-accessibility') {
           throw new HttpError(400, 'action 不合法');
         }
+        if (action === 'open-accessibility') return sendJson(res, 200, await rd.openAccessibility());
         return sendJson(res, 200, rd.startAction(nodeId, action));
       }
     } catch (e) {

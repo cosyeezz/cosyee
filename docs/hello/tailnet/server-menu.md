@@ -28,7 +28,7 @@ paths:
   - 装了 Cosyee 的机器：远程连接、安卓、发文件。
   - 其他设备：只有远程连接。
 - **各功能的实现**：
-  - 远程连接：`remoteCheck`，ready 就连接，缺凭据时在行下补填。
+  - 远程连接：`remoteCheck`，ready 就连接；connect 返回 `guide === 'accessibility'` 时在卡片内显示辅助功能授权引导（`AccessibilityGuide`：打开系统设置 / 重试连接 / 关闭），否则关闭卡片并把 `message` 显示成 toast；缺凭据时在行下补填。
   - 安卓：C 用本机服务端代读的 `androidRemoteAvds` / `androidRemoteStart`，投屏走 `androidMirror`；A 用经桥的 `androidLocalState` / `localAndroidStart`。
   - 发文件：本机页面用 `transferSend`；远程页面用桥的 `sendFiles`，即 Tauri `local_send_files`：原生多选框，从 A 流式发出。
   - ⋯：IP / 域名 / 地址复制、改名、密钥过期、删除设备。
@@ -36,9 +36,13 @@ paths:
 - **图标**：行尾四个图标是 Phosphor Regular（MIT）的 monitor / android-logo / paper-plane-tilt / dots-three，单独放在 `ServerActionIcon.tsx`，不混进 Icon.tsx 的 16 网格描边集。
 - **标题栏**：已去掉「文件传输」「跨机协同」按钮。有标题栏时，工具箱隐藏这两项的「显示在顶栏」开关。
 - **标题栏语音用量 `#s`**：显隐跟随 `placement.speech`，红点跟随 `toolbox-state` 的 `speechDot`。点按派发可取消的 `cosyee:speech`，页面收到就切换面板；旧页面不认时退回 `cosyee:speech-usage`，只打开面板。
-- **预览**：`?dev=server-menu`（正式组件 + mock，10 个场景，`?scene=`）。
+- **预览**：`?dev=server-menu`（正式组件 + mock，11 个场景，`?scene=`；`guide` 场景演示辅助功能授权引导）。
 
 ## 踩坑
 
 - **网页无桥时安卓整体置灰**：B 的 `/api/android/remote/*` 只允许本机请求，手机浏览器经 B 列不了 C 的模拟器。这偏离了「只置灰远程连接和投屏」。
+- **点远程连接只打开 Windows App、不进书签，也没有提示**
+  - 症状：Mac 连 Windows 时，卡片一闪就关，Windows App 停在书签列表。
+  - 根因：重新构建 Cosyee.app 后 ad-hoc 签名变了，辅助功能授权失效，connect 返回「双击书签」降级提示；`RemoteCard` 原来丢掉了这个 message。
+  - 修复：connect 在 `guide: 'accessibility'` 时不再当普通成功处理，`RemoteCard` 留在卡片内渲染 `AccessibilityGuide`（「打开辅助功能设置」调 `remoteAction(id, 'open-accessibility')` 同步打开系统设置 → 辅助功能，「重试连接」重新 `remoteConnect`，成功且无 guide 才关闭并 toast message）。授权失效时要在辅助功能里删掉 Cosyee 重新添加，再重启 Cosyee（见 remote-desktop.md）。
 - **代读 C 的模拟器不带令牌**：C 开了 authToken 时，列表返回 error，启动返回 403。沿用投屏共享的访问方式，不放宽鉴权。

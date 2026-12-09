@@ -302,6 +302,7 @@ const MODULE_LABELS: Record<string, string> = {
   layout: '布局',
   toolbox: '工具箱',
   designSystem: '设计系统',
+  android: '安卓模拟器',
 };
 
 const BUCKET_COLORS = ['var(--ctx-1)', 'var(--ctx-2)', 'var(--ctx-3)', 'var(--ctx-other)'] as const;

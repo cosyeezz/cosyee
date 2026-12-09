@@ -20,6 +20,7 @@ import { api } from '../../core/api';
 import { copyText } from '../../core/browser';
 import { startVisibleInterval } from '../../core/visibility';
 import { Icon } from '../icons/Icon';
+import AccessibilityGuide from './AccessibilityGuide';
 import { inertLeaving, useAlwaysPresence } from '../twofa/motion';
 import './TailnetPanel.css';
 
@@ -239,6 +240,8 @@ export default function TailnetPanel({
   // 远程连接
   const [remoteTarget, setRemoteTarget] = useState<{ nodeId: string; name: string } | null>(null);
   const [remoteOpen, setRemoteOpen] = useState(false);
+  /** connect 返回 guide=accessibility 时显示授权引导（值是服务端 message） */
+  const [remoteGuide, setRemoteGuide] = useState<string | null>(null);
   const [remoteChecking, setRemoteChecking] = useState(false);
   const [remoteCheck, setRemoteCheck] = useState<RemoteCheck | null>(null);
   const [remoteUser, setRemoteUser] = useState('');
@@ -368,6 +371,7 @@ export default function TailnetPanel({
   const closeRemote = useCallback(() => {
     remoteSeq.current += 1;
     setRemoteOpen(false);
+    setRemoteGuide(null);
     setRemoteTarget(null);
     setRemoteCheck(null);
     setRemoteChecking(false);
@@ -736,6 +740,7 @@ export default function TailnetPanel({
     const my = ++remoteSeq.current;
     setRemoteTarget({ nodeId: d.nodeId, name: d.name });
     setRemoteOpen(false);
+    setRemoteGuide(null);
     setRemoteCheck(null);
     setRemoteCredEdit(false);
     setRemoteUser('');
@@ -748,7 +753,8 @@ export default function TailnetPanel({
         if (res.ready && client.remoteConnect) {
           const conn = await client.remoteConnect(d.nodeId);
           if (my !== remoteSeq.current) return;
-          setRemoteTarget(null);
+          if (conn.guide === 'accessibility') setRemoteGuide(conn.message);
+          else setRemoteTarget(null);
           return conn.message;
         }
         setRemoteCheck(res);
@@ -767,6 +773,7 @@ export default function TailnetPanel({
     const nodeId = remoteTarget.nodeId;
     void run('remote-connect', async () => {
       const res = await client.remoteConnect!(nodeId);
+      if (res.guide === 'accessibility') setRemoteGuide(res.message);
       return res.message;
     });
   };
@@ -806,7 +813,8 @@ export default function TailnetPanel({
       const next = await refreshRemoteCheck(nodeId);
       if (next?.ready && client.remoteConnect) {
         const conn = await client.remoteConnect(nodeId);
-        closeRemote();
+        if (conn.guide === 'accessibility') setRemoteGuide(conn.message);
+        else closeRemote();
         return conn.message;
       }
     });
@@ -960,8 +968,25 @@ export default function TailnetPanel({
           </section>
         )}
 
+        {/* Mac 辅助功能授权引导：connect 返回 guide 时显示，不自动关闭 */}
+        {remoteGuide !== null && remoteTarget && client.remoteConnect && client.remoteAction && (
+          <section className="cz-tn-cred" aria-label={`辅助功能授权 ${remoteTarget.name}`}>
+            <AccessibilityGuide
+              nodeId={remoteTarget.nodeId}
+              message={remoteGuide}
+              remoteConnect={client.remoteConnect}
+              remoteAction={client.remoteAction}
+              onResolved={(m) => {
+                closeRemote();
+                setToast(m);
+              }}
+              onClose={closeRemote}
+            />
+          </section>
+        )}
+
         {/* 远程连接卡片 */}
-        {remoteOpen && remoteTarget && (
+        {remoteOpen && remoteTarget && remoteGuide === null && (
           <section className="cz-tn-cred" aria-label={`远程连接 ${remoteTarget.name}`}>
             <div className="cz-tn-cred__head">
               <span className="cz-tn-cred__title">远程连接 · {remoteTarget.name}</span>

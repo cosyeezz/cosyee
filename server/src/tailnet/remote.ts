@@ -27,6 +27,7 @@ import type {
   RemoteIssue,
   RemoteJob,
   RemoteMethod,
+  RemoteResult,
   TailnetNode,
 } from '@cosyee/shared';
 import { cosyeeHome } from '../paths.js';
@@ -780,7 +781,7 @@ export class RemoteDesktop {
         '密码保存在 Windows 凭据管理器（TERMSRV/' + host + '）。以下情况仍会要求输入密码：本机开了 Credential Guard、对方组策略要求总是提示密码（fPromptForPassword=1）、对方账户只用 Windows Hello 没有密码。',
       );
     }
-    if (method === 'rdp' && this.localOs === 'macos') base.notes.push('密码保存在 Windows App 的书签「' + macBookmarkName(n.name) + '」里（macOS 钥匙串）；点连接会打开 Windows App 并直接连接这个书签，需要在 系统设置 → 隐私与安全性 → 辅助功能 里允许 Cosyee，没允许时要自己双击书签。首次连接需确认对方证书，在证书弹窗「显示证书」里勾选始终信任后不再询问。' + PASSWORD_ARG_NOTE);
+    if (method === 'rdp' && this.localOs === 'macos') base.notes.push('密码保存在 Windows App 的书签「' + macBookmarkName(n.name) + '」里（macOS 钥匙串）；点连接会打开 Windows App 并直接连接这个书签，需要在 系统设置 → 隐私与安全性 → 辅助功能 里允许 Cosyee，没允许时连接结果带 guide=accessibility，界面会显示授权引导，也可以自己双击书签。首次连接需确认对方证书，在证书弹窗「显示证书」里勾选始终信任后不再询问。' + PASSWORD_ARG_NOTE);
     if (method === 'rustdesk') base.notes.push('密码保存在 Windows 凭据管理器。' + PASSWORD_ARG_NOTE + ' 带密码直连属于 RustDesk 的未写入文档能力，新版本可能变化。');
     if (method === 'vnc') base.notes.push('第一次连接时在系统弹窗输入对方 Mac 的账号密码，并勾选「在我的钥匙串中记住此密码」，之后免密。');
 
@@ -884,7 +885,7 @@ export class RemoteDesktop {
   }
 
   /** Mac → Windows：打开 Windows App 并按下书签。书签在应用运行后才写入时界面不显示，没有远程会话就重启一次应用 */
-  private async connectMacBookmark(name: string, bookmarkId: string): Promise<{ ok: true; message: string }> {
+  private async connectMacBookmark(name: string, bookmarkId: string): Promise<RemoteResult> {
     const label = macBookmarkName(name);
     const press = async (): Promise<{ state: MacBookmarkPress; others: number }> => {
       await this.sys.launch('/usr/bin/open', ['-a', 'Windows App']);
@@ -901,12 +902,12 @@ export class RemoteDesktop {
     }
     if (r.state === 'pressed') return { ok: true, message: `已在 Windows App 连接 ${name}` };
     const manual = `已打开 Windows App，双击「${label}」即可连接（密码已保存）`;
-    if (r.state === 'denied') return { ok: true, message: `${manual}。在 系统设置 → 隐私与安全性 → 辅助功能 里允许 Cosyee 后，点连接会直接进入` };
+    if (r.state === 'denied') return { ok: true, message: `已打开 Windows App，可以先双击「${label}」连接（密码已保存）`, guide: 'accessibility' };
     if (r.state === 'missing' && r.others > 0) return { ok: true, message: `${manual}；没看到这个书签时，先关掉远程窗口并退出 Windows App 再点连接` };
     return { ok: true, message: manual };
   }
 
-  async connect(nodeId: string): Promise<{ ok: true; message: string }> {
+  async connect(nodeId: string): Promise<RemoteResult> {
     const n = await this.node(nodeId);
     if (n.self) throw new RemoteError(400, '不能连接本机');
     const method = pickMethod(this.localOs, normalizeOs(n.os));
@@ -971,6 +972,13 @@ export class RemoteDesktop {
   }
 
   // ── 安装 / 更新 / 配置密钥（后台任务，进度在 check 的 job 里） ──
+
+  /** Mac：打开 系统设置 → 辅助功能，给 Cosyee 授权按书签；同步执行，不建后台任务 */
+  async openAccessibility(): Promise<RemoteResult> {
+    if (this.localOs !== 'macos') throw new RemoteError(400, '只有 Mac 需要辅助功能授权');
+    await this.sys.launch('/usr/bin/open', ['x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility']);
+    return { ok: true, message: '已打开 系统设置 → 辅助功能' };
+  }
 
   startAction(nodeId: string, action: RemoteAction): { ok: true; message: string } {
     const running = [...this.jobs.values()].find((j) => j.state === 'running');

@@ -40,6 +40,13 @@ const SCENES: Scene[] = [
     open: { row: 'office', kind: 'remote' },
   },
   {
+    id: 'guide',
+    cap: '④b 点 office-pc 的「远程连接」，没有辅助功能权限：卡片内显示授权引导',
+    sel: 'local',
+    bridge: true,
+    open: { row: 'office', kind: 'remote' },
+  },
+  {
     id: 'web',
     cap: '⑤ 网页 / 手机浏览器（无本机桥）：远程连接、投屏置灰',
     sel: 'local',
@@ -140,13 +147,17 @@ function SceneView({ sc }: { sc: Scene }) {
         mirror = null;
       },
       remoteCheck: async (id: string) => ({
-        ready: id !== '2' || credential,
+        ready: id !== '2' || credential || sc.id === 'guide',
         credential: { needed: true, password: true, username: true, saved: credential },
         issues: [
           { code: 'credential-missing', text: '首次连接 office-pc 要一次 Windows 账号密码，只存进本机系统凭据库。' },
         ],
       }),
-      remoteConnect: async () => ({ ok: true }),
+      remoteConnect: async () =>
+        sc.id === 'guide'
+          ? { ok: true, message: '已打开 Windows App，可以先双击「office-pc (Cosyee)」连接（密码已保存）', guide: 'accessibility' }
+          : { ok: true },
+      remoteAction: async () => ({ ok: true, message: '已打开 系统设置 → 辅助功能' }),
       remoteSaveCredential: async () => {
         credential = true;
       },

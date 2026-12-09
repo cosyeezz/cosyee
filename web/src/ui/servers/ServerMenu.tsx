@@ -5,6 +5,7 @@ import { api, isRemoteHost, shouldUseLocalRemoteBridge } from '../../core/api';
 import { copyText } from '../../core/browser';
 import { Button, TextField, StatusDot } from '../kit';
 import { Icon } from '../icons/Icon';
+import AccessibilityGuide from '../tailnet/AccessibilityGuide';
 import { ServerActionIcon as G } from '../icons/ServerActionIcon';
 import { buildRows, groups, featsFor, type Machine, type Feat, type Server } from './serverMenuUtil';
 import './ServerMenu.css';
@@ -26,6 +27,7 @@ type Client = Pick<
   | 'androidStopMirror'
   | 'remoteCheck'
   | 'remoteConnect'
+  | 'remoteAction'
   | 'remoteSaveCredential'
   | 'transferSend'
 >;
@@ -266,11 +268,22 @@ function AndroidList({ m, client, more }: { m: Machine; client: Client; more: ()
     </div>
   );
 }
-function RemoteCard({ m, client, done, more }: { m: Machine; client: Client; done: () => void; more: () => void }) {
+function RemoteCard({
+  m,
+  client,
+  done,
+  more,
+}: {
+  m: Machine;
+  client: Client;
+  done: (message?: string) => void;
+  more: () => void;
+}) {
   const id = m.device!.nodeId;
   const [check, setCheck] = useState<RemoteCheck>(),
     [error, setError] = useState(''),
-    [busy, setBusy] = useState(false);
+    [busy, setBusy] = useState(false),
+    [guide, setGuide] = useState<string>();
   const [user, setUser] = useState(''),
     [pass, setPass] = useState('');
   const [revision, refresh] = useState(0);
@@ -283,8 +296,10 @@ function RemoteCard({ m, client, done, more }: { m: Machine; client: Client; don
       .then(async (c) => {
         if (!live) return;
         if (c.ready) {
-          await client.remoteConnect(id);
-          if (live) finish.current();
+          const r = await client.remoteConnect(id);
+          if (!live) return;
+          if (r.guide === 'accessibility') setGuide(r.message);
+          else finish.current(r.message);
         } else {
           setCheck(c);
           setUser(c.credential.savedUser || '');
@@ -303,6 +318,19 @@ function RemoteCard({ m, client, done, more }: { m: Machine; client: Client; don
   }, [id, client, revision]);
   const cred = check?.credential;
   const form = cred?.needed && !cred.saved && check?.issues.every((i) => i.code === 'credential-missing');
+  if (guide !== undefined)
+    return (
+      <div className="smd-sub smd-cred">
+        <AccessibilityGuide
+          nodeId={id}
+          message={guide}
+          remoteConnect={client.remoteConnect}
+          remoteAction={client.remoteAction}
+          onResolved={(message) => done(message)}
+          onClose={() => done()}
+        />
+      </div>
+    );
   return (
     <form
       className="smd-sub smd-cred"
@@ -335,7 +363,7 @@ function RemoteCard({ m, client, done, more }: { m: Machine; client: Client; don
             />
           )}
           <div className="smd-cred__acts">
-            <Button variant="ghost" size="sm" onClick={done}>
+            <Button variant="ghost" size="sm" onClick={() => done()}>
               取消
             </Button>
             <Button size="sm" type="submit" disabled={busy || (cred.username && !user) || (cred.password && !pass)}>
@@ -560,7 +588,10 @@ export default function ServerMenu({
       <RemoteCard
         m={m}
         client={client}
-        done={() => setOpen(null)}
+        done={(message) => {
+          setOpen(null);
+          if (message) setToast(message);
+        }}
         more={() => {
           onClose();
           onTailnet();

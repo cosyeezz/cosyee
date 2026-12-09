@@ -1253,3 +1253,6 @@ button.cz-tn-fchip:active { transform: scale(.96); }
   .cz-tn-card,
   .cz-tn-toast
 ) { animation: none; }
+
+/* Mac 辅助功能授权引导（AccessibilityGuide，工具箱 Tailscale 面板与标题栏服务器下拉共用；标题、提示、按钮沿用 cz-tn-cred__* ） */
+.cz-ag__steps { margin: 8px 0 0; padding-left: 18px; font-size: 12px; line-height: 1.6; color: var(--text-2); }

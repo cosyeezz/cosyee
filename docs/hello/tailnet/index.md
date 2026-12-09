@@ -1,4 +1,4 @@
 - 控制器：10 秒登录链接状态机、单一所有者、守护进程托管、7879 路由、服务端自启与关闭主窗口拦截弹窗 → controller.md
 - 系统级安装与日志：提权脚本分步进度转发、安装/更新/启动/登录过程日志、Windows 占用进程清理与 Copy-Item 重试 → system.md
-- 远程连接：设备行「远程连接」拉起 mstsc / Windows App / RustDesk / 屏幕共享 / SSH，凭据只进系统凭据库，缺什么弹卡片补齐，切换服务器后走本机 → remote-desktop.md
+- 远程连接：设备行「远程连接」拉起 mstsc / Windows App / RustDesk / 屏幕共享 / SSH，凭据只进系统凭据库，缺什么弹卡片补齐，Mac 辅助功能失效时显引导卡片，切换服务器后走本机 → remote-desktop.md
 - 服务器下拉：标题栏触发 React 下拉，行首直连/中继/本机，行尾远程连接/安卓/发文件/⋯，选中机器走工具箱 → server-menu.md

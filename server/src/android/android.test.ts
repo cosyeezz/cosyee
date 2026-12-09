@@ -857,3 +857,32 @@ describe('远程管理、临时投屏授权与开机信号', () => {
     }
   });
 });
+
+describe('备份与恢复', () => {
+  it('号码、运营商、代理随备份带走，恢复成新名字时还原；老备份没有设置也能恢复', async () => {
+    const home = tmp();
+    const avds = path.join(home, 'avd');
+    const svc = new AndroidService({ home, bindHost: '127.0.0.1', backupDir: path.join(home, 'bk'), sdkEnv: { platform: 'linux', env: { ANDROID_AVD_HOME: avds, PATH: process.env.PATH ?? '' }, home } });
+    createAvd(avds, { name: 'A', preset: PRESETS[0]!, sysdir: 'system-images/android-37.0/google_apis_playstore/arm64-v8a/' });
+    fs.writeFileSync(path.join(getAvd(avds, 'A')!.dir, 'userdata-qemu.img'), 'data');
+    svc.setPhone('A', '+86 138 0013 8000');
+    svc.setCarrier('A', '46000');
+    svc.setProxy('A', { enabled: true, url: 'http://127.0.0.1:7890' });
+
+    await (await svc.backup('A')).done;
+    const [b] = (await svc.state()).backups;
+    expect(b?.avd).toBe('A');
+    expect(fs.existsSync(path.join(home, 'bk', `${b!.file}.cosyee.json`))).toBe(true);
+
+    await (await svc.restore('R', b!.file)).done;
+    let r = (await svc.state()).avds.find((x) => x.name === 'R')!;
+    expect(r).toMatchObject({ phoneNumber: '8613800138000', carrier: '46000', proxy: { enabled: true, url: 'http://127.0.0.1:7890' }, lastError: null });
+    expect(fs.readFileSync(path.join(getAvd(avds, 'R')!.dir, 'userdata-qemu.img'), 'utf8')).toBe('data');
+
+    fs.rmSync(path.join(home, 'bk', `${b!.file}.cosyee.json`));
+    await (await svc.restore('R2', b!.file)).done;
+    r = (await svc.state()).avds.find((x) => x.name === 'R2')!;
+    expect(r).toMatchObject({ phoneNumber: null, carrier: null, lastError: null });
+    svc.dispose();
+  });
+});

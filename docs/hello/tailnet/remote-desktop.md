@@ -4,6 +4,7 @@ paths:
   - server/src/tailnet/remote.test.ts
   - shared/src/remote.ts
   - web/src/ui/tailnet/TailnetPanel.tsx
+  - web/src/ui/tailnet/AccessibilityGuide.tsx
   - web/src/core/api.ts
   - server/src/http.ts
   - client/src-tauri/src/localremote.rs
@@ -15,14 +16,14 @@ paths:
 工具箱 Tailscale 面板设备行「⋯」菜单里的「远程连接」入口。它只负责拉起系统客户端或官方客户端，远程桌面画面不由 Cosyee 自己绘制。
 
 - **服务端**：`server/src/tailnet/remote.ts` 中的 `RemoteDesktop`，通过 `TailnetNodes.findById(nodeId)` 找到节点。
-  - 路由：`http.ts` 的 `remoteRoutes` 处理 `/api/remote/:nodeId/(check|credential|connect|action|rdp)`。
-  - 类型定义在 `shared/src/remote.ts`（`RemoteCheck` 等）。
+  - 路由：`http.ts` 的 `remoteRoutes` 处理 `/api/remote/:nodeId/(check|credential|connect|action|rdp)`。`action` 里 `install-client / update-client / setup-ssh-key / install-host` 走后台任务，`open-accessibility` 同步执行（只 Mac 可用），直接返回结果。
+  - 类型定义在 `shared/src/remote.ts`（`RemoteCheck`、`RemoteResult.guide` 等）。
 - **连接方式**：`pickMethod(本机 OS, 目标 OS)` 决定。
 
   | 方向 | 方式 | 拉起与凭据 |
   | --- | --- | --- |
   | Win→Win | rdp | `mstsc.exe /v:host:3389`，凭据为 `TERMSRV/<ip>` 通用凭据 |
-  | Mac→Win | rdp | 保存凭据时用 `Windows App --script bookmark write` 写入书签「<名> (Cosyee)」（含密码）；连接时 `open -a "Windows App"` 后用 osascript JXA（`WINDOWS_APP_JXA`）经 System Events 按下书签；书签不在界面上且没有远程会话窗口时，先从应用菜单退出 Windows App 再打开一次。没有辅助功能权限或找不到书签时，提示用户双击书签；没有书签时退回打开 .rdp |
+  | Mac→Win | rdp | 保存凭据时用 `Windows App --script bookmark write` 写入书签「<名> (Cosyee)」（含密码）；连接时 `open -a "Windows App"` 后用 osascript JXA（`WINDOWS_APP_JXA`）经 System Events 按下书签；书签不在界面上且没有远程会话窗口时，先从应用菜单退出 Windows App 再打开一次。没有辅助功能权限时 connect 返回 `guide: 'accessibility'`，前端显示授权引导卡片（「打开辅助功能设置」调 `open-accessibility` 动作同步打开系统设置 → 辅助功能，「重试连接」重新 connect，「关闭」收起），不自动关闭；找不到书签时提示用户双击书签；没有书签时退回打开 .rdp |
   | Win→Mac | rustdesk | `rustdesk.exe --connect ip:21118 --password`，密码存在凭据管理器 `Cosyee/RustDesk/<nodeId>` |
   | Mac→Mac | vnc | `open vnc://`，密码由钥匙串记住 |
   | →Linux | ssh | 发起端是 Windows / macOS 时生成 .cmd 或 .command 脚本，在终端里打开；发起端是 Linux 时不自动开终端，返回要手动执行的 ssh 命令（`openTerminal`）。可一键生成 ed25519 密钥并推送到 authorized_keys |
@@ -64,7 +65,8 @@ paths:
   - 修复：用辅助功能按下书签直接连接，见下一条。`bookmark list` 每行一条，格式为 `"友好名", UUID`。
 - **Mac 上按书签直接连接**
   - 书签网格在主窗口 `splitterGroups[0].groups[0].scrollAreas[0].lists[0].lists[0]`，每格子元素的 AXDescription 是书签友好名，对它执行 AXPress 就会发起连接，并使用书签里存的密码。侧栏 `scrollAreas[0].tables[0]` 第 2 行是「设备」页（Windows App 11.4 实测）。
-  - 权限：服务端是 `Cosyee --daemon` 的子进程，辅助功能要授给 Cosyee.app。Cosyee 是 ad-hoc 签名，换版本后旧的授权条目可能失效，需要删掉重新添加，并重启 Cosyee。没有权限时 System Events 报 -1719 或「不允许辅助访问」。
+  - 权限：服务端是 `Cosyee --daemon` 的子进程，辅助功能要授给 Cosyee.app。Cosyee 是 ad-hoc 签名，换版本后旧的授权条目可能失效，需要删掉重新添加，并重启 Cosyee。没有权限时 System Events 报 -1719 或「不允许辅助访问」，`connectMacBookmark` 返回 `{ ok: true, message: '已打开 Windows App，可以先双击…', guide: 'accessibility' }`；前端据此显示授权引导卡片，可用 `open-accessibility` 动作打开系统设置、用「重试连接」重新 connect，不再当成普通成功静默关卡片。
+  - 只拨辅助功能开关不管用：重新构建后旧的授权条目指向的签名已变，必须在列表里选中 Cosyee 点「−」删掉，再「+」添加 `/Applications/Cosyee.app`，然后重启 Cosyee。
   - `--script bookmark write` 写入的书签不会出现在已运行的 Windows App 界面里，重启应用后才显示。
   - 首次连接会弹证书确认（自签名证书），在「显示证书」里勾选始终信任后不再询问；bookmark 参数里没有能跳过证书确认的选项。
 - **截图看不到安全对话框**
