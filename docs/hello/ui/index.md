@@ -1,2 +1,3 @@
 - 设计规范：ui-spec、棘轮基线、存量迁移节奏、主题包与外观（白天/黑夜）、cosyee 预设 → design-system.md
 - 工具图标：toolIconName 映射、tool-generic 兜底 → tool-icons.md
+- 工具箱：顶栏托盘、拖动排序、cz-toolbox-layout、标题栏按钮顺序、窄屏顶栏钉住入口 → toolbox.md

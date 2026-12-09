@@ -3,7 +3,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { CheckinAccount, CheckinOverview } from '../core/checkin/types';
 import { hasPendingAutoCheckin } from '../core/checkin/types';
-import type { ToolboxPlacement, ToolboxToolId } from '../core/toolbox/prefs';
+import { defaultToolboxLayout, placementOf, type ToolboxLayout, type ToolboxToolId } from '../core/toolbox/prefs';
 import CheckinPanel, { type CheckinClient } from '../ui/checkin/CheckinPanel';
 import { Icon } from '../ui/icons/Icon';
 import { ToolboxMenu } from '../ui/toolbox/ToolboxMenu';
@@ -224,17 +224,8 @@ export default function CheckinPanelDevPage() {
     };
   }, []);
 
-  const [placement, setPlacement] = useState<ToolboxPlacement>({
-    twofa: true,
-    browser: true,
-    checkin: false,
-    tailnet: false,
-    speech: true,
-    files: false,
-    design: false,
-    collab: false,
-    android: false,
-  });
+  const [layout, setLayout] = useState<ToolboxLayout>(() => defaultToolboxLayout(false));
+  const placement = placementOf(layout);
   const [activeTool, setActiveTool] = useState<ToolboxToolId | null>('checkin');
   const [mixedOverview, setMixedOverview] = useState<CheckinOverview>(() => createMixedOverview());
   const mixedClient = useMemo(() => makeMockClient(createMixedOverview(), 420), []);
@@ -242,10 +233,6 @@ export default function CheckinPanelDevPage() {
   const allSignedInit = useRef(createAllSignedOverview()).current;
 
   const checkinDot = hasPendingAutoCheckin(mixedOverview);
-
-  const handleToggleTopbar = (id: ToolboxToolId, inTopbar: boolean) => {
-    setPlacement((prev) => ({ ...prev, [id]: inTopbar }));
-  };
 
   // ?mode=portal：直接展示真实 Portal 全屏/浮层（390px 移动端验收用）
   if (mode === 'portal') {
@@ -350,8 +337,8 @@ export default function CheckinPanelDevPage() {
               open
               inline
               onClose={() => {}}
-              placement={placement}
-              onToggleTopbar={handleToggleTopbar}
+              layout={layout}
+              onLayoutChange={setLayout}
               onSelectTool={(id) => setActiveTool(id)}
               checkinDot={checkinDot}
               activeTool={activeTool}

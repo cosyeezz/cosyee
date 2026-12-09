@@ -263,8 +263,24 @@
 .cz-shell--narrow.cz-shell--lead .cz-shell__modesw { grid-area: 1 / 2; justify-self: start; }
 .cz-shell--narrow.cz-shell--lead .cz-shell__header { grid-area: 2 / 1 / 3 / 4; }
 /* 第一行只剩「左侧按钮 | 切换 | 右侧按钮」：右列吃掉剩余宽度，按钮组靠右，放不下就在这一列里横向滚动 */
-.cz-shell--narrow.cz-shell--lead .cz-shell__top { grid-template-columns: auto auto minmax(0, 1fr); }
+.cz-shell--narrow.cz-shell--lead .cz-shell__top { grid-template-columns: auto minmax(0, auto) minmax(auto, 1fr); }
+/* 太窄时先压服务器名（省略号），「工作台 | 管家」切换保持完整 */
+.cz-shell--narrow.cz-shell--lead .cz-shell__modesw { min-width: 0; justify-self: stretch; }
+.cz-shell--narrow.cz-shell--lead .cz-shell__modesw > :last-child { flex: none; }
+.cz-shell--narrow.cz-shell--lead .cz-shell__modesw > :first-child { min-width: 30px; overflow: hidden; }
+.cz-shell--narrow.cz-shell--lead .cz-shell__modesw > :first-child > svg { flex: none; }
 .cz-shell--narrow.cz-shell--lead .cz-shell__trail { justify-self: end; max-width: 100%; }
+/* 窄屏顶栏工具多到要横向滚动时，工具箱入口和右栏按钮钉在最右，左侧淡出盖住滚过来的图标 */
+.cz-shell--narrow .cz-shell__trail > [data-toolbox-trigger],
+.cz-shell--narrow .cz-shell__trail > .cz-shell__expand--right {
+  position: sticky;
+  right: 0;
+  z-index: 1;
+  box-shadow: -10px 0 6px -4px var(--bg);
+}
+.cz-shell--narrow .cz-shell__trail:has(> .cz-shell__expand--right) > [data-toolbox-trigger] { right: calc(36px + var(--sp-1)); }
+/* 右列至少留出工具箱 + 右栏两个按钮，其余顶栏工具在它们左边横向滚动 */
+.cz-shell--narrow .cz-shell__trail:has(> [data-toolbox-trigger]):has(> .cz-shell__expand--right) { min-width: calc(72px + var(--sp-1)); }
 
 /* ───── 管家 → 工作台的切换动效 ─────
    切换由 MainApp 的 switchMode 用 View Transitions 驱动，动效期间根上有 data-cz-vt="work"。

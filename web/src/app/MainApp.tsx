@@ -1,5 +1,5 @@
 // 主界面接线：把 api / socket / reducer 与 C3–C5 的组件连起来。组件本身不直接访问后端。
-import { Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { lazyRetry } from '../core/lazyRetry';
 import {
   BUILTIN_PRICES, hasModelMapping, normalizeDisabledAgents,
@@ -65,7 +65,7 @@ import {
   syncInjectedTitlebarState,
 } from '../core/twofa/titlebarCompat';
 import { hasPendingAutoCheckin, type CheckinOverview } from '../core/checkin/types';
-import { useToolboxPlacement, type ToolboxToolId } from '../core/toolbox/prefs';
+import { useToolboxLayout, type ToolboxToolId } from '../core/toolbox/prefs';
 import '../ui/servers/ServerMenu.css';
 import { ToolboxMenu } from '../ui/toolbox/ToolboxMenu';
 
@@ -386,7 +386,7 @@ export function MainApp() {
   const [designLoaded, setDesignLoaded] = useState(false);
 
   const [toolboxOpen, setToolboxOpen] = useState(false);
-  const [toolPlacement, setToolInTopbar] = useToolboxPlacement();
+  const { layout: toolLayout, placement: toolPlacement, setLayout: setToolLayout } = useToolboxLayout();
   const checkinDot = hasPendingAutoCheckin(checkinOverview);
 
   const toggleTwoFa = useCallback(() => {
@@ -743,10 +743,10 @@ export function MainApp() {
     window.dispatchEvent(new CustomEvent('cosyee:android-state', { detail: { open: androidOpen } }));
   }, [androidOpen]);
   useEffect(() => {
-    const detail = { open: toolboxOpen, placement: toolPlacement, checkinDot, speechDot: speechUsageDot };
+    const detail = { open: toolboxOpen, placement: toolPlacement, order: toolLayout.topbar, checkinDot, speechDot: speechUsageDot };
     (window as { __cosyeeToolboxState?: typeof detail }).__cosyeeToolboxState = detail;
     window.dispatchEvent(new CustomEvent('cosyee:toolbox-state', { detail }));
-  }, [toolboxOpen, toolPlacement, checkinDot, speechUsageDot]);
+  }, [toolboxOpen, toolPlacement, toolLayout, checkinDot, speechUsageDot]);
 
   const configs = useRef(new Map<string, SessionConfig>());
   /** 本页已发过消息的会话（决定 isNew） */
@@ -2984,10 +2984,12 @@ export function MainApp() {
         newSessionDisabled={inStageSession}
         contextCollapsed={narrow ? drawer !== 'right' : ctxCollapsed}
         onToggleContext={() => (narrow ? setDrawer((d) => (d === 'right' ? null : 'right')) : setCtxCollapsed((v) => !v))}
-        topActions={!hasTitlebar ? (
-          <>
-            {toolPlacement.twofa && (
+        topActions={!hasTitlebar ? (() => {
+          // 顶栏工具按工具箱里保存的顺序排列（工具箱托盘拖动调整）
+          const toolBtn: Record<ToolboxToolId, ReactNode> = {
+              twofa: (
               <button
+                key="twofa"
                 type="button"
                 className="cz-shell__expand"
                 data-twofa-trigger=""
@@ -2998,9 +3000,10 @@ export function MainApp() {
               >
                 <Icon name="twofa" size={18} />
               </button>
-            )}
-            {toolPlacement.browser && (
+              ),
+              browser: (
               <button
+                key="browser"
                 type="button"
                 className="cz-shell__expand"
                 data-browser-trigger=""
@@ -3011,20 +3014,10 @@ export function MainApp() {
               >
                 <Icon name="globe" size={18} />
               </button>
-            )}
-            <button
-              type="button"
-              className="cz-shell__expand"
-              onClick={() => {
-                if (!openInPanel(GITHUB_URL)) void openExternal(GITHUB_URL);
-              }}
-              title="GitHub 项目主页"
-              aria-label="GitHub"
-            >
-              <Icon name="github" size={18} />
-            </button>
-            {toolPlacement.checkin && (
+              ),
+              checkin: (
               <button
+                key="checkin"
                 type="button"
                 className="cz-shell__expand"
                 data-checkin-trigger=""
@@ -3036,9 +3029,10 @@ export function MainApp() {
                 <Icon name="checkin" size={18} />
                 {checkinDot && <span className="cz-shell__dot" aria-hidden="true" />}
               </button>
-            )}
-            {toolPlacement.tailnet && (
+              ),
+              tailnet: (
               <button
+                key="tailnet"
                 type="button"
                 className="cz-shell__expand"
                 onClick={toggleTailnet}
@@ -3048,9 +3042,10 @@ export function MainApp() {
               >
                 <Icon name="tailnet" size={18} />
               </button>
-            )}
-            {toolPlacement.speech && (
+              ),
+              speech: (
               <button
+                key="speech"
                 type="button"
                 className="cz-shell__expand"
                 onClick={toggleSpeechUsage}
@@ -3062,9 +3057,10 @@ export function MainApp() {
                 <Icon name="waveform" size={18} />
                 {speechUsageDot && <span className="cz-shell__dot" aria-hidden="true" />}
               </button>
-            )}
-            {toolPlacement.files && (
+              ),
+              files: (
               <button
+                key="files"
                 type="button"
                 className="cz-shell__expand"
                 onClick={toggleFiles}
@@ -3074,9 +3070,10 @@ export function MainApp() {
               >
                 <Icon name="transfer" size={18} />
               </button>
-            )}
-            {toolPlacement.collab && (
+              ),
+              collab: (
               <button
+                key="collab"
                 type="button"
                 className="cz-shell__expand"
                 data-collab-trigger=""
@@ -3087,9 +3084,10 @@ export function MainApp() {
               >
                 <Icon name="collab-pc" size={18} />
               </button>
-            )}
-            {toolPlacement.design && (
+              ),
+              design: (
               <button
+                key="design"
                 type="button"
                 className="cz-shell__expand"
                 data-design-trigger=""
@@ -3100,9 +3098,10 @@ export function MainApp() {
               >
                 <Icon name="palette" size={18} />
               </button>
-            )}
-            {toolPlacement.android && (
+              ),
+              android: (
               <button
+                key="android"
                 type="button"
                 className="cz-shell__expand"
                 onClick={toggleAndroid}
@@ -3112,23 +3111,39 @@ export function MainApp() {
               >
                 <Icon name="android" size={18} />
               </button>
-            )}
-            <button
-              type="button"
-              className="cz-shell__expand"
-              data-toolbox-trigger=""
-              onClick={toggleToolbox}
-              title="工具箱"
-              aria-label="工具箱"
-              aria-haspopup="menu"
-              aria-expanded={toolboxOpen}
-              aria-pressed={toolboxOpen}
-            >
-              <Icon name="toolbox" size={18} />
-              {!toolPlacement.checkin && checkinDot && <span className="cz-shell__dot" aria-hidden="true" />}
-            </button>
-          </>
-        ) : undefined}
+              ),
+          };
+          return (
+            <>
+              {toolLayout.topbar.map((id) => toolBtn[id])}
+              <button
+                type="button"
+                className="cz-shell__expand"
+                onClick={() => {
+                  if (!openInPanel(GITHUB_URL)) void openExternal(GITHUB_URL);
+                }}
+                title="GitHub 项目主页"
+                aria-label="GitHub"
+              >
+                <Icon name="github" size={18} />
+              </button>
+              <button
+                type="button"
+                className="cz-shell__expand"
+                data-toolbox-trigger=""
+                onClick={toggleToolbox}
+                title="工具箱"
+                aria-label="工具箱"
+                aria-haspopup="menu"
+                aria-expanded={toolboxOpen}
+                aria-pressed={toolboxOpen}
+              >
+                <Icon name="toolbox" size={18} />
+                {!toolPlacement.checkin && checkinDot && <span className="cz-shell__dot" aria-hidden="true" />}
+              </button>
+            </>
+          );
+        })() : undefined}
         sidebar={
           <Sidebar
             workspaces={wsState.list}
@@ -3234,6 +3249,8 @@ export function MainApp() {
                 dirty: toolDraft.dirty,
                 busy: toolDraft.busy,
                 hasEnable: toolDraft.hasEnable,
+                count: toolDraft.changeCount,
+                changedTools: toolDraft.changedTools,
                 onCommit: onCommitToolDraft,
                 onCancel: toolDraft.cancel,
                 onApplySession: activeSessionId ? onApplySessionProfile : undefined,
@@ -3351,8 +3368,9 @@ export function MainApp() {
         hasTitlebar={hasTitlebar}
         open={toolboxOpen}
         onClose={closeToolbox}
-        placement={toolPlacement}
-        onToggleTopbar={setToolInTopbar}
+        layout={toolLayout}
+        onLayoutChange={setToolLayout}
+        speechDot={speechUsageDot}
         onSelectTool={handleSelectToolboxTool}
         checkinDot={checkinDot}
         activeTool={androidOpen ? 'android' : collabOpen ? 'collab' : designOpen ? 'design' : filesOpen ? 'files' : speechUsageOpen ? 'speech' : tailnetOpen ? 'tailnet' : checkinOpen ? 'checkin' : twoFaOpen ? 'twofa' : browserShown ? 'browser' : null}

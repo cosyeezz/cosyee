@@ -604,6 +604,17 @@
           if (extraBtns.android) extraBtns.android.hidden = !p.android;
           if (speechBtn) speechBtn.hidden = !p.speech;
         }
+        // 顶栏顺序（工具箱托盘拖动调整）：按 order 依次排到 GitHub 按钮之前；旧页面不带 order 时保持原顺序
+        if (Array.isArray(d.order)) {
+          var byId = { twofa: twoFaBtn, browser: browserBtn, checkin: checkinBtn, tailnet: extraBtns.tailnet, design: extraBtns.design, android: extraBtns.android, speech: speechBtn };
+          var ghBtn = root.getElementById('g');
+          if (ghBtn && ghBtn.parentNode) {
+            d.order.forEach(function (id) {
+              var b = byId[id];
+              if (b && b.parentNode === ghBtn.parentNode) ghBtn.parentNode.insertBefore(b, ghBtn);
+            });
+          }
+        }
         if (speechBtn) {
           var speechDotEl = speechBtn.querySelector('.dot');
           speechDotEl.hidden = !d.speechDot;
