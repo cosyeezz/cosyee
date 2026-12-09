@@ -324,4 +324,57 @@ describe('AndroidPanel 模式分流与远程投屏', () => {
     expect(client.androidMirror).not.toHaveBeenCalled();
     expect(document.body.textContent).toContain('等待开机超时');
   });
+
+  it('远程列表：booted=false 显示「开机中」并禁用投屏按钮，随轮询开完机后自动可点且停止额外轮询', async () => {
+    let booted = false;
+    const androidRemotes = vi.fn(async () => ({
+      adbVersion: '37.0.3',
+      remotes: [
+        {
+          machine: 'peer-c',
+          self: false,
+          online: true,
+          error: null,
+          info: {
+            machine: 'peer-c',
+            devices: [{ serial: 'emulator-5554', avd: 'RemoteDev', api: 37, booted }],
+            forwardPort: 27183,
+            adbVersion: '37.0.3',
+          },
+        },
+      ],
+    }));
+    const client = mkClient({
+      androidState: vi.fn(async () => mkState({ avds: [] })),
+      androidRemotes,
+    });
+
+    mount(<AndroidPanel open onClose={() => {}} client={client} mode="local" />);
+    await flush();
+
+    expect(androidRemotes).toHaveBeenCalledTimes(1);
+    const devRow = document.querySelector('.cz-an-remote__dev')!;
+    expect(devRow.textContent).toContain('RemoteDev');
+    expect(devRow.textContent).toContain('开机中');
+    const btn = devRow.querySelector<HTMLButtonElement>('button')!;
+    expect(btn.textContent?.trim()).toBe('投屏');
+    expect(btn.disabled).toBe(true);
+
+    // 轮询期间远程设备开机完成
+    booted = true;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3100);
+    });
+    await flush();
+    expect(androidRemotes).toHaveBeenCalledTimes(2);
+    expect(devRow.textContent).not.toContain('开机中');
+    expect(btn.disabled).toBe(false);
+
+    // 开机完成后不再额外轮询远程列表
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3100);
+    });
+    await flush();
+    expect(androidRemotes).toHaveBeenCalledTimes(2);
+  });
 });

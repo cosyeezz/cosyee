@@ -23,7 +23,8 @@ paths:
   - 远程发起启动时路由传入 `headless: !c.local`，`emulatorArgs` 追加 `-no-window` 且 `windowsHide: true`，不在服务器 B 桌面弹窗。
 - **机器名与开机信号（`shared/src/android.ts` / `service.ts` / `device.ts`）**：
   - `AndroidState.machine` 与 `AndroidShareInfo.machine` 同源（`peers.selfName() ?? 短主机名`）。`mirror()` 查找对端时先按名称不区分大小写匹配，未命中时刷新 peers 并支持按 `peer.url` 主机名兜底。
-  - `AndroidAvd.booted` 基于 `adb -s <serial> shell getprop sys.boot_completed === '1'`，供前端判断开机完成。
+  - `AndroidAvd.booted` 基于 `adb -s <serial> shell getprop sys.boot_completed === '1'`；`AndroidShareDevice.booted?` 由 `shareInfo()` 经 `runningAvdStates()` 判断 adb 状态为 `device` 且 `isBooted` 为真（可选字段兼容旧版对端）。
+  - 跨机投屏等开机：前端远程列表对 `booted === false` 标「开机中」并禁用投屏按钮，面板打开且存在开机中远程设备时随 `POLL_MS` 一并刷新远程列表；`mirror()` 遇到 `booted === false` 在建隧道前每 2 秒 `fetchShare(listOnly)` 最多等 60 秒，对无 `booted` 字段的旧版对端若 scrcpy 输出 `state=offline` 同样每 2 秒重试最多 60 秒（可被 control 断开立即打断），超时均抛「还在开机，稍后再投屏」。
 - **临时投屏授权（`service.ts` / `server.ts`）**：
   - `POST /api/android/share/grant` 在内存中记录 `grantUntil = now + 2 分钟`（不写盘、不改 `AndroidState.share.enabled`）。
   - `shareAllowed() = shareEnabled() || now < grantUntil`，用于 `shareInfo()`、`peerList()` self 与 WS `/api/android/share/tunnel` 校验；每次 tunnel 接入成功续期 2 分钟。

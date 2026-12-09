@@ -176,14 +176,29 @@ export default function AndroidPanel({ open, onClose, client = defaultClient, mo
     };
   }, []);
 
-  // 启动、关机、克隆等在后台跑，打开期间定时刷新本机状态和投屏会话
+  const hasBootingRemoteRef = useRef(false);
+  hasBootingRemoteRef.current = Boolean(
+    remotes?.remotes.some(
+      (r) =>
+        r.machine.toLowerCase() !== state?.machine.toLowerCase() &&
+        r.online &&
+        r.info &&
+        !r.info.disabled &&
+        r.info.devices.some((d) => d.booted === false),
+    ),
+  );
+
+  // 启动、关机、克隆等在后台跑，打开期间定时刷新本机状态和投屏会话；远程列表有开机中设备时一并刷新
   useEffect(() => {
     if (!open) return;
     return startVisibleInterval(() => {
       void loadState();
-      if (mode !== 'remote-no-bridge') void client.androidMirrors().then(setMirrors, () => undefined);
+      if (mode !== 'remote-no-bridge') {
+        if (hasBootingRemoteRef.current) void loadRemotes();
+        else void client.androidMirrors().then(setMirrors, () => undefined);
+      }
     }, POLL_MS);
-  }, [open, loadState, client, mode]);
+  }, [open, loadState, loadRemotes, client, mode]);
 
   // 套件 / scrcpy 安装中：追组件日志，任务结束后刷新
   const jobId = job?.id ?? null;
@@ -747,7 +762,7 @@ export default function AndroidPanel({ open, onClose, client = defaultClient, mo
     r.machine.toLowerCase() !== state?.machine.toLowerCase() && r.online && r.info && !r.info.disabled && r.info.devices.length
       ? [{ machine: r.machine, self: r.self, devices: r.info.devices, adbVersion: r.info.adbVersion }] : []);
   if (state) {
-    const devices = state.avds.flatMap(a => a.running && a.serial ? [{ avd: a.name, serial: a.serial, api: a.api }] : []);
+    const devices = state.avds.flatMap(a => a.running && a.serial ? [{ avd: a.name, serial: a.serial, api: a.api, booted: a.booted }] : []);
     if (devices.length) remoteDevices.unshift({ machine: state.machine, self: mode === 'local', devices, adbVersion: state.sdk.platformToolsVersion });
   }
 
@@ -978,11 +993,12 @@ export default function AndroidPanel({ open, onClose, client = defaultClient, mo
                         {mismatch && <div className="cz-tn-hint is-bad">{mismatch}</div>}
                         {r.devices.map((d) => {
                           const m = mirrors.find((x) => x.machine === r.machine && x.serial === d.serial);
+                          const booting = d.booted === false;
                           return (
                             <div key={d.serial} className="cz-an-remote__dev">
                               <span className="cz-an-avd__text">
                                 <span className="cz-an-avd__name">{d.avd}</span>
-                                <span className="cz-an-avd__sub">{[d.api ? `Android ${d.api}` : null, d.serial, m ? `投屏中 · ${ago(new Date(m.startedAt).toISOString(), now)}` : null].filter(Boolean).join(' · ')}</span>
+                                <span className="cz-an-avd__sub">{[d.api ? `Android ${d.api}` : null, d.serial, booting ? '开机中' : null, m ? `投屏中 · ${ago(new Date(m.startedAt).toISOString(), now)}` : null].filter(Boolean).join(' · ')}</span>
                               </span>
                               {m ? (
                                 <button type="button" className="cz-tn-btn" disabled={opBusy} onClick={() => void run(`unmirror-${m.id}`, async () => {
@@ -992,7 +1008,7 @@ export default function AndroidPanel({ open, onClose, client = defaultClient, mo
                                   停止投屏
                                 </button>
                               ) : (
-                                <button type="button" className="cz-tn-btn is-primary" disabled={opBusy || !scrcpyReady} onClick={() => void run(`mirror-${r.machine}-${d.serial}`, async () => {
+                                <button type="button" className="cz-tn-btn is-primary" disabled={opBusy || !scrcpyReady || booting} title={booting ? '模拟器正在开机' : undefined} onClick={() => void run(`mirror-${r.machine}-${d.serial}`, async () => {
                                   if (r.machine === state?.machine) return mirrorServerAvd(d.avd, d.serial);
                                   const mm = await client.androidMirror(r.machine, d.serial);
                                   setMirrors((xs) => [...xs.filter((x) => x.id !== mm.id), mm]);

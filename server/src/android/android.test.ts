@@ -38,7 +38,7 @@ import {
 } from './sysproxy.js';
 import net from 'node:net';
 import { EventEmitter } from 'node:events';
-import type { WebSocket } from 'ws';
+import { WebSocketServer, type WebSocket } from 'ws';
 import { MirrorOwners, checkAdbFirstRequest, freeForwardPort, tunnelPortAllowed } from './share.js';
 import {
   buildShadowSysdir,
@@ -797,6 +797,282 @@ describe('远程管理、临时投屏授权与开机信号', () => {
     expect(s2.avds[0]).toMatchObject({ name: 'Dev1', running: true, serial: 'emulator-5554', booted: true });
     svc.dispose();
   });
+
+  it('shareInfo() 按 adb 状态与 sys.boot_completed 计算 booted（offline 不再调 getprop）', async () => {
+    const home = tmp();
+    const sdk = path.join(home, 'sdk');
+    const avdDir = path.join(home, '.android', 'avd');
+    fs.mkdirSync(path.join(sdk, 'platform-tools'), { recursive: true });
+    fs.writeFileSync(path.join(sdk, 'platform-tools', 'adb'), '');
+    createAvd(avdDir, { name: 'Ready', preset: PRESETS[0]!, sysdir: 'system-images/android-37.0/google_apis_playstore/arm64-v8a/' });
+    createAvd(avdDir, { name: 'Off', preset: PRESETS[0]!, sysdir: 'system-images/android-37.0/google_apis_playstore/arm64-v8a/' });
+    createAvd(avdDir, { name: 'Booting', preset: PRESETS[0]!, sysdir: 'system-images/android-37.0/google_apis_playstore/arm64-v8a/' });
+
+    const bootChecks: string[] = [];
+    const names: Record<string, string> = {
+      'emulator-5554': 'Ready',
+      'emulator-5556': 'Off',
+      'emulator-5558': 'Booting',
+    };
+    const runner = (async (_cmd: string, args: string[]) => {
+      if (args[0] === 'devices') {
+        return {
+          code: 0,
+          stdout: 'List of devices attached\nemulator-5554\tdevice\nemulator-5556\toffline\nemulator-5558\tdevice\n',
+          stderr: '',
+          timedOut: false,
+        };
+      }
+      if (args.includes('avd') && args.includes('name')) {
+        return { code: 0, stdout: `${names[args[1]!]}\nOK\n`, stderr: '', timedOut: false };
+      }
+      if (args.includes('sys.boot_completed')) {
+        bootChecks.push(args[1]!);
+        return { code: 0, stdout: args[1] === 'emulator-5554' ? '1\n' : '\n', stderr: '', timedOut: false };
+      }
+      if (args[0] === 'version') return { code: 0, stdout: 'Version 37.0.3\n', stderr: '', timedOut: false };
+      return { code: 0, stdout: '', stderr: '', timedOut: false };
+    }) as unknown as Runner;
+
+    const svc = new AndroidService({
+      home,
+      bindHost: 'tailscale',
+      sdkEnv: { platform: 'linux', env: { ANDROID_HOME: sdk, ANDROID_AVD_HOME: avdDir, PATH: '' }, home },
+      runner,
+      peers: mkPeers('box-b'),
+    });
+    svc.grantShare();
+    const info = await svc.shareInfo(false);
+    expect(info.disabled).toBeFalsy();
+    if (!info.disabled) {
+      expect(info.devices).toEqual([
+        { serial: 'emulator-5554', avd: 'Ready', api: 37, booted: true },
+        { serial: 'emulator-5556', avd: 'Off', api: 37, booted: false },
+        { serial: 'emulator-5558', avd: 'Booting', api: 37, booted: false },
+      ]);
+    }
+    expect(bootChecks.sort()).toEqual(['emulator-5554', 'emulator-5558']);
+    svc.dispose();
+  });
+
+  it('mirror() 遇到 booted=false 先轮询等待开机再建隧道；超时抛「还在开机」', async () => {
+    const startWs = async () => {
+      const wss = new WebSocketServer({ port: 0 });
+      await new Promise<void>((r) => wss.once('listening', r));
+      const { port } = wss.address() as net.AddressInfo;
+      const conns: WebSocket[] = [];
+      wss.on('connection', (ws) => conns.push(ws));
+      return {
+        url: `http://127.0.0.1:${port}`,
+        conns,
+        close: () => new Promise<void>((r) => { for (const c of conns) c.terminate(); wss.close(() => r()); }),
+      };
+    };
+
+    const mkFakeChild = () => {
+      const child = Object.assign(new EventEmitter(), {
+        stdout: new EventEmitter(),
+        stderr: new EventEmitter(),
+        kill: vi.fn(),
+        pid: 12345,
+      });
+      return child;
+    };
+
+    const ws = await startWs();
+    try {
+      const home = tmp();
+      const scrcpyDir = path.join(home, 'scrcpy');
+      fs.mkdirSync(scrcpyDir, { recursive: true });
+      fs.writeFileSync(path.join(scrcpyDir, 'scrcpy'), '');
+
+      const peers: PeerSource = {
+        list: () => [{ name: 'box-b', agent: 'box-b', url: ws.url, online: true }],
+        refresh: async () => [],
+        selfName: () => 'box-a',
+        selfPeer: () => ({ name: 'box-a', agent: 'box-a', url: 'http://127.0.0.1:7878', online: true }),
+      };
+
+      // 场景 1：前两次 booted=false，第三次 booted=true，之后建隧道并投屏成功
+      let now = 0;
+      let calls = 0;
+      const urls: string[] = [];
+      let connsBeforeBooted = 0;
+      const fetchFn = (async (input: string | URL) => {
+        const u = String(input);
+        urls.push(u);
+        calls++;
+        const booted = calls >= 3;
+        if (!booted) connsBeforeBooted = ws.conns.length;
+        return new Response(JSON.stringify({
+          machine: 'box-b',
+          devices: [{ serial: 'emulator-5554', avd: 'Dev1', api: 37, booted }],
+          forwardPort: 27183,
+          adbVersion: '37.0.3',
+        }), { status: 200 });
+      }) as unknown as typeof fetch;
+
+      const spawnFn = vi.fn(() => mkFakeChild()) as unknown as typeof import('node:child_process').spawn;
+      const svc = new AndroidService({
+        home,
+        bindHost: '127.0.0.1',
+        sdkEnv: { platform: 'linux', env: { PATH: scrcpyDir }, home },
+        peers,
+        fetch: fetchFn,
+        spawn: spawnFn,
+        now: () => now,
+        sleep: async (ms) => { now += ms; },
+      });
+
+      const mir = await svc.mirror('box-b', 'emulator-5554');
+      expect(mir).toMatchObject({ machine: 'box-b', serial: 'emulator-5554', avd: 'Dev1' });
+      expect(connsBeforeBooted).toBe(0);
+      expect(ws.conns.length).toBe(1);
+      expect(urls[0]).toBe(`${ws.url}/api/android/share`);
+      expect(urls.slice(1)).toEqual([`${ws.url}/api/android/share?list=1`, `${ws.url}/api/android/share?list=1`]);
+      expect(spawnFn).toHaveBeenCalledTimes(1);
+      svc.dispose();
+
+      // 场景 2：一直 booted=false，60 秒超时抛「还在开机」且不建隧道、不拉 scrcpy
+      let now2 = 0;
+      const connsBeforeTimeout = ws.conns.length;
+      const fetchTimeout = (async () =>
+        new Response(JSON.stringify({
+          machine: 'box-b',
+          devices: [{ serial: 'emulator-5554', avd: 'Dev1', api: 37, booted: false }],
+          forwardPort: 27183,
+          adbVersion: '37.0.3',
+        }), { status: 200 })) as unknown as typeof fetch;
+      const spawnTimeout = vi.fn(() => mkFakeChild()) as unknown as typeof import('node:child_process').spawn;
+      const svc2 = new AndroidService({
+        home: tmp(),
+        bindHost: '127.0.0.1',
+        sdkEnv: { platform: 'linux', env: { PATH: scrcpyDir }, home },
+        peers,
+        fetch: fetchTimeout,
+        spawn: spawnTimeout,
+        now: () => now2,
+        sleep: async (ms) => { now2 += ms; },
+      });
+
+      await expect(svc2.mirror('box-b', 'emulator-5554')).rejects.toThrow('box-b 上的 Dev1 还在开机，稍后再投屏');
+      expect(now2).toBe(60_000);
+      expect(ws.conns.length).toBe(connsBeforeTimeout);
+      expect(spawnTimeout).not.toHaveBeenCalled();
+      svc2.dispose();
+    } finally {
+      await ws.close();
+    }
+  }, 15_000);
+
+  it('mirror() 对旧版对端 scrcpy 输出 state=offline 时重试成功、超时抛「还在开机」、control 断开立即可打断', async () => {
+    const wss = new WebSocketServer({ port: 0 });
+    await new Promise<void>((r) => wss.once('listening', r));
+    const { port } = wss.address() as net.AddressInfo;
+    const conns: WebSocket[] = [];
+    wss.on('connection', (ws) => conns.push(ws));
+    const peerUrl = `http://127.0.0.1:${port}`;
+    const peers: PeerSource = {
+      list: () => [{ name: 'box-b', agent: 'box-b', url: peerUrl, online: true }],
+      refresh: async () => [],
+      selfName: () => 'box-a',
+      selfPeer: () => ({ name: 'box-a', agent: 'box-a', url: 'http://127.0.0.1:7878', online: true }),
+    };
+    const fetchOldPeer = (async () =>
+      new Response(JSON.stringify({
+        machine: 'box-b',
+        devices: [{ serial: 'emulator-5554', avd: 'Dev1', api: 37 }],
+        forwardPort: 27183,
+        adbVersion: '37.0.3',
+      }), { status: 200 })) as unknown as typeof fetch;
+
+    const home = tmp();
+    const scrcpyDir = path.join(home, 'scrcpy');
+    fs.mkdirSync(scrcpyDir, { recursive: true });
+    fs.writeFileSync(path.join(scrcpyDir, 'scrcpy'), '');
+
+    const mkOfflineChild = () => {
+      const child = Object.assign(new EventEmitter(), {
+        stdout: new EventEmitter(),
+        stderr: new EventEmitter(),
+        kill: vi.fn(),
+        pid: 12345,
+      });
+      queueMicrotask(() => {
+        child.stderr.emit('data', Buffer.from('ERROR: Device could not be connected (state=offline)\n'));
+        child.emit('close', 1);
+      });
+      return child;
+    };
+    const mkAliveChild = () =>
+      Object.assign(new EventEmitter(), {
+        stdout: new EventEmitter(),
+        stderr: new EventEmitter(),
+        kill: vi.fn(),
+        pid: 12346,
+      });
+
+    try {
+      // 场景 1：前两次 state=offline，第三次成功
+      let now1 = 0;
+      let attempt = 0;
+      const spawn1 = vi.fn(() => {
+        attempt++;
+        return attempt <= 2 ? mkOfflineChild() : mkAliveChild();
+      }) as unknown as typeof import('node:child_process').spawn;
+      const svc1 = new AndroidService({
+        home: tmp(),
+        bindHost: '127.0.0.1',
+        sdkEnv: { platform: 'linux', env: { PATH: scrcpyDir }, home },
+        peers,
+        fetch: fetchOldPeer,
+        spawn: spawn1,
+        now: () => now1,
+        sleep: async (ms) => { now1 += ms; },
+      });
+      const mir = await svc1.mirror('box-b', 'emulator-5554');
+      expect(mir).toMatchObject({ machine: 'box-b', serial: 'emulator-5554', avd: 'Dev1' });
+      expect(spawn1).toHaveBeenCalledTimes(3);
+      expect(now1).toBe(4_000);
+      svc1.dispose();
+
+      // 场景 2：一直 state=offline，60 秒超时抛「还在开机」不抛 scrcpy 原文
+      let now2 = 0;
+      const spawn2 = vi.fn(() => mkOfflineChild()) as unknown as typeof import('node:child_process').spawn;
+      const svc2 = new AndroidService({
+        home: tmp(),
+        bindHost: '127.0.0.1',
+        sdkEnv: { platform: 'linux', env: { PATH: scrcpyDir }, home },
+        peers,
+        fetch: fetchOldPeer,
+        spawn: spawn2,
+        now: () => now2,
+        sleep: async (ms) => { now2 += ms; },
+      });
+      await expect(svc2.mirror('box-b', 'emulator-5554')).rejects.toThrow('box-b 上的 Dev1 还在开机，稍后再投屏');
+      expect(now2).toBe(60_000);
+      svc2.dispose();
+
+      // 场景 3：等待重试期间 control 被对端关闭，立即打断并抛「投屏已被其他设备接管」
+      const svc3 = new AndroidService({
+        home: tmp(),
+        bindHost: '127.0.0.1',
+        sdkEnv: { platform: 'linux', env: { PATH: scrcpyDir }, home },
+        peers,
+        fetch: fetchOldPeer,
+        spawn: vi.fn(() => mkOfflineChild()) as unknown as typeof import('node:child_process').spawn,
+        sleep: async () => {
+          conns.at(-1)?.close();
+          await new Promise(() => {}); // 永不 resolve，验证由 control close 打断
+        },
+      });
+      await expect(svc3.mirror('box-b', 'emulator-5554')).rejects.toThrow('投屏已被其他设备接管');
+      svc3.dispose();
+    } finally {
+      for (const c of conns) c.terminate();
+      await new Promise<void>((r) => wss.close(() => r()));
+    }
+  }, 15_000);
 
   it('代理默认值跟随系统代理，启动前试连不通就拦下并提示系统代理', async () => {
     const home = tmp();

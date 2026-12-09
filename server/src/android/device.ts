@@ -34,9 +34,9 @@ export function parseDevices(out: string): { serial: string; state: string }[] {
   return list;
 }
 
-/** 正在运行的模拟器：AVD 名 → 序列号（adb emu avd name 第一行就是名字） */
-export async function runningAvds(ctx: AdbCtx): Promise<Map<string, string>> {
-  const out = new Map<string, string>();
+/** 正在运行的模拟器：AVD 名 → 序列号与 adb 状态（adb emu avd name 第一行就是名字） */
+export async function runningAvdStates(ctx: AdbCtx): Promise<Map<string, { serial: string; state: string }>> {
+  const out = new Map<string, { serial: string; state: string }>();
   const r = await adbRun(ctx, ['devices']);
   if (r.code !== 0) return out;
   await Promise.all(
@@ -44,10 +44,18 @@ export async function runningAvds(ctx: AdbCtx): Promise<Map<string, string>> {
       try {
         const n = await adbRun(ctx, ['-s', d.serial, 'emu', 'avd', 'name'], 5000);
         const name = n.stdout.split(/\r?\n/)[0]?.trim();
-        if (n.code === 0 && name && name !== 'KO') out.set(name, d.serial);
+        if (n.code === 0 && name && name !== 'KO') out.set(name, { serial: d.serial, state: d.state });
       } catch { /* 刚启动或正在关机 */ }
     }),
   );
+  return out;
+}
+
+/** 正在运行的模拟器：AVD 名 → 序列号 */
+export async function runningAvds(ctx: AdbCtx): Promise<Map<string, string>> {
+  const states = await runningAvdStates(ctx);
+  const out = new Map<string, string>();
+  for (const [name, info] of states) out.set(name, info.serial);
   return out;
 }
 

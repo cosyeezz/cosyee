@@ -135,6 +135,7 @@ export interface AndroidShareDevice {
   serial: string;
   avd: string;
   api: number | null;
+  booted?: boolean;
 }
 
 export type AndroidShareInfo =

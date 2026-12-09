@@ -43,6 +43,7 @@ import {
   isBooted,
   openPage,
   runningAvds,
+  runningAvdStates,
   screenshot,
   sendSms,
   startEmulator,
@@ -102,6 +103,7 @@ export interface AndroidServiceOpts {
   /** 备份目录，默认 ~/AvdBackups（沿用 avd-tool） */
   backupDir?: string;
   now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
   /** 读系统代理（测试注入），默认按平台读注册表 / scutil / gsettings */
   systemProxy?: () => Promise<string | null>;
   /** 试连代理端口（测试注入） */
@@ -111,6 +113,8 @@ export interface AndroidServiceOpts {
 }
 
 const BOOT_WAIT_MS = 4 * 60_000;
+const MIRROR_BOOT_WAIT_MS = 60_000;
+const MIRROR_BOOT_POLL_MS = 2_000;
 const SHARE_PORT_HOLD_MS = 60_000;
 const SHARE_GRANT_MS = 2 * 60_000;
 /** 系统代理读一次缓存多久 */
@@ -159,6 +163,7 @@ export class AndroidService {
   private readonly spawnFn: typeof spawn;
   private readonly fetchFn: typeof fetch;
   private readonly nowFn: () => number;
+  private readonly sleepFn: (ms: number) => Promise<void>;
   private readonly settingsFile: string;
   private readonly busy = new Map<string, string>();
   private readonly errors = new Map<string, string>();
@@ -180,6 +185,7 @@ export class AndroidService {
     this.spawnFn = o.spawn ?? spawn;
     this.fetchFn = o.fetch ?? fetch;
     this.nowFn = o.now ?? Date.now;
+    this.sleepFn = o.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
     this.settingsFile = path.join(o.home, 'android.json');
     this.installer = new AndroidInstaller({
       home: o.home,
@@ -371,6 +377,16 @@ export class AndroidService {
     if (!adb) return new Map();
     try {
       return await runningAvds({ adb, runner: this.runner });
+    } catch {
+      return new Map();
+    }
+  }
+
+  private async runningStates(): Promise<Map<string, { serial: string; state: string }>> {
+    const adb = this.adb();
+    if (!adb) return new Map();
+    try {
+      return await runningAvdStates({ adb, runner: this.runner });
     } catch {
       return new Map();
     }
@@ -767,14 +783,23 @@ export class AndroidService {
     while (port !== null && this.heldPorts.has(port)) port = await freeForwardPort(this.heldPorts.keys());
     if (port === null) throw new Error('本机没有空闲的投屏转发端口（27183–27199）');
     if (reservePort) this.heldPorts.set(port, now);
-    const running = await this.running();
+    const running = await this.runningStates();
     const records = new Map(listAvds(this.avdHome()).map((r) => [r.name, r]));
     const adb = this.adb();
+    const ctx: AdbCtx | null = adb ? { adb, runner: this.runner } : null;
+    const devices = await Promise.all(
+      [...running].map(async ([avd, { serial, state }]) => ({
+        serial,
+        avd,
+        api: records.get(avd) ? apiOf(records.get(avd)!.config) : null,
+        booted: Boolean(ctx && state === 'device' && (await isBooted(ctx, serial))),
+      })),
+    );
     return {
       machine,
-      devices: [...running].map(([avd, serial]) => ({ serial, avd, api: records.get(avd) ? apiOf(records.get(avd)!.config) : null })),
+      devices,
       forwardPort: port,
-      adbVersion: adb ? await adbVersion({ adb, runner: this.runner }) : null,
+      adbVersion: ctx ? await adbVersion(ctx) : null,
     };
   }
 
@@ -905,6 +930,20 @@ export class AndroidService {
     const dup = this.mirrors().find((m) => m.machine === peerName && m.serial === serial);
     if (dup) throw new Error('这台模拟器已经在投屏');
 
+    const bootingErr = () => new Error(`${peerName} 上的 ${device.avd} 还在开机，稍后再投屏`);
+    if (device.booted === false) {
+      const deadline = this.nowFn() + MIRROR_BOOT_WAIT_MS;
+      for (;;) {
+        if (this.nowFn() >= deadline) throw bootingErr();
+        await this.sleepFn(MIRROR_BOOT_POLL_MS);
+        const latest = await this.fetchShare(entry.peer, true);
+        if (latest.disabled) throw new Error(`${peerName} 没有打开「允许其他设备投屏本机模拟器」`);
+        const cur = latest.devices.find((d) => d.serial === serial);
+        if (!cur) throw new Error(`${peerName} 上没有运行中的 ${serial}`);
+        if (cur.booted !== false) break;
+      }
+    }
+
     const wsBase = entry.peer.url.replace(/^http/, 'ws');
     const id = randomUUID();
     const tunnel = `${wsBase}/api/android/share/tunnel?serial=${serial}&session=${id}`;
@@ -942,6 +981,21 @@ export class AndroidService {
       '-s', serial, '--port', String(info.forwardPort), '--tunnel-host=127.0.0.1',
       `--tunnel-port=${videoFwd.port}`, '--window-title', title, '--video-bit-rate', '6M',
     ];
+    const waitRetry = (ms: number): Promise<void> => {
+      if (control.readyState !== WebSocket.OPEN) return Promise.resolve();
+      return new Promise<void>((resolve) => {
+        let settled = false;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          control.off('close', done);
+          resolve();
+        };
+        control.once('close', done);
+        void this.sleepFn(ms).then(done, done);
+      });
+    };
+    let offlineDeadline: number | null = null;
     try {
       for (;;) {
         if (control.readyState !== WebSocket.OPEN) throw new Error('投屏已被其他设备接管');
@@ -965,6 +1019,13 @@ export class AndroidService {
           return m.info;
         }
         control.off('close', stop);
+        if (control.readyState !== WebSocket.OPEN) throw new Error('投屏已被其他设备接管');
+        if (output.includes('state=offline')) {
+          if (offlineDeadline === null) offlineDeadline = this.nowFn() + MIRROR_BOOT_WAIT_MS;
+          if (this.nowFn() >= offlineDeadline) throw bootingErr();
+          await waitRetry(MIRROR_BOOT_POLL_MS);
+          continue;
+        }
         if (output.includes('No default audio device available') && !args.includes('--no-audio')) {
           args.push('--no-audio');
           continue;
