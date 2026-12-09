@@ -5,6 +5,7 @@ paths:
   - web/src/app/MainApp.tsx
   - web/src/ui/flow/FlowSkeleton.tsx
   - server/src/server.ts
+  - server/src/http.ts
 ---
 
 ## 概要
@@ -19,6 +20,8 @@ paths:
 
 - 手机锁屏 / 切后台回来打开会话，骨架屏久不消失 → 初判是 history 请求悬挂（req 无超时）且 WS 无应用层心跳，但未在手机复现；实测 `/history` 6.7ms，怀疑手机走中继加首屏排版开销 → 落地修复为点击即预取历史首页，数据常早于骨架出现（3c53401）。请求超时与应用层心跳至今未加。
 - 断线重连白屏 / 少一轮：自动续轮 replay 不带 cosyee_user，被 `applyReplay` 丢掉最后一轮（`reducer.ts`）→ 重连后台补拉历史、空历史报错、只重开最后一轮（1d86cc0）。
+
+- Skill 面板发起阶段（如结构检查「重新检查」）后右栏显示「加载会话失败：会话不存在」→ 右栏按已有会话打开（`fresh: false`）先拉历史，CLI 进程已起但会话 jsonl 还没写出来，`historyVersioned` 抛 404 → `GET /api/sessions/:id/history` 遇 404 且 `manager.hasLiveRunner(id)` 时返回 `{ entries: [] }`，内容随 WS 实时事件到达。
 
 ## 关键变更
 

@@ -2619,7 +2619,14 @@ ${body.note.trim()}`;
       const limit = parsePosInt(q.get('limit'));
       const before = parsePosInt(q.get('before'));
       const pageOpts = turns !== undefined || limit !== undefined || before !== undefined ? { turns, limit, before } : undefined;
-      return sendJsonMaybeGzip(req, res, 200, await deps.sessions.historyVersioned(decodeURIComponent(m[1]!), needCwd(q.get('cwd')), q.get('since'), pageOpts));
+      const id = decodeURIComponent(m[1]!);
+      try {
+        return sendJsonMaybeGzip(req, res, 200, await deps.sessions.historyVersioned(id, needCwd(q.get('cwd')), q.get('since'), pageOpts));
+      } catch (e) {
+        // 刚新建的会话（如 Skill 阶段会话直接接进右栏）进程已起但会话文件还没写出来：按空历史返回，内容随实时事件到达
+        if (e instanceof HttpError && e.status === 404 && deps.manager.hasLiveRunner?.(id)) return sendJson(res, 200, { entries: [] });
+        throw e;
+      }
     }
 
     if (method === 'GET' && (m = /^\/api\/sessions\/([^/]+)\/detail$/.exec(p))) {

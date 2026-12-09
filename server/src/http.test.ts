@@ -1369,3 +1369,33 @@ describe('视频理解路由与 Agent 令牌范围', () => {
     }
   });
 });
+
+describe('GET /api/sessions/:id/history 会话文件还没写出来', () => {
+  it('进程在跑按空历史返回 200；没有进程仍 404', async () => {
+    const LIVE = 'aaaaaaaa-0000-4000-8000-000000000001';
+    const GONE = 'aaaaaaaa-0000-4000-8000-000000000002';
+    let port = 0;
+    const handler = createHandler({
+      port: () => port,
+      version: '0.0.0',
+      webDist: null,
+      authToken: 'main-token',
+      sessions: { historyVersioned: async () => { throw new HttpError(404, '会话不存在'); } },
+      manager: { hasLiveRunner: (id: string) => id === LIVE },
+    } as unknown as HttpDeps);
+    const server = http.createServer((req, res) => void handler(req, res));
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    port = (server.address() as { port: number }).port;
+    const u = `http://127.0.0.1:${port}`;
+    const cwd = encodeURIComponent(os.tmpdir());
+    const headers = { 'x-cosyee-token': 'main-token' };
+    try {
+      const live = await fetch(`${u}/api/sessions/${LIVE}/history?cwd=${cwd}&turns=20`, { headers });
+      expect(live.status).toBe(200);
+      expect(await live.json()).toEqual({ entries: [] });
+      expect((await fetch(`${u}/api/sessions/${GONE}/history?cwd=${cwd}&turns=20`, { headers })).status).toBe(404);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+});

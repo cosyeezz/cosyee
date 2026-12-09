@@ -4383,6 +4383,11 @@ export class Manager {
     return { sessionId: newId, cwd };
   }
 
+  /** 本进程里是否有这个会话的 CLI 进程（刚新建、会话文件还没写出来时也算） */
+  hasLiveRunner(id: string): boolean {
+    return this.runners.has(id);
+  }
+
   /** 永久删除会话时清理委派任务、待送达通知、停止记录与落盘目录；软删除不调用 */
   forgetSession(id: string): void {
     this.drafts.delete(id);
