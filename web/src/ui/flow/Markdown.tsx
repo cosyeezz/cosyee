@@ -1,7 +1,7 @@
 // Markdown 渲染：remark-gfm + rehype-highlight；代码块带语言标签和复制按钮。
 // 本地路径：链接里的本地文件路径渲染成 FilePathLink（点击打开预览浮窗）；行内代码里的路径保持代码样式，悬停显示完整路径，点击同样打开预览浮窗；
 // 远程链接只放行 http / https / mailto，其它（javascript: 等）退化成纯文本；http(s) 链接默认在内置浏览器面板里打开（ui/browser/links.ts）。
-import { Children, createContext, isValidElement, memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { Children, Fragment, cloneElement, createContext, isValidElement, memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import ReactMarkdown, { defaultUrlTransform, type Components, type UrlTransform } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { getHighlightPlugins, useHighlightVersion } from './highlight';
@@ -396,7 +396,40 @@ export function CodeBlock({ lang, text, children, runnable = false }: { lang?: s
  */
 function MdCodeBlock({ lang, text, children }: { lang?: string; text: string; children: ReactNode }) {
   const baseFile = useContext(BaseFileContext);
-  return <CodeBlock lang={lang} text={text} runnable={!baseFile}>{children}</CodeBlock>;
+  return <CodeBlock lang={lang} text={text} runnable={!baseFile}>{linkifyCode(children)}</CodeBlock>;
+}
+
+/** 代码块里的网址：遇到空白、引号、括号、尖括号就截止，再去掉句末标点 */
+const CODE_URL = /https?:\/\/[^\s"'`<>()[\]{}]+/g;
+const URL_TAIL = /[.,;:!?]+$/;
+
+function linkifyText(text: string): ReactNode {
+  const out: ReactNode[] = [];
+  let last = 0;
+  for (const m of text.matchAll(CODE_URL)) {
+    const url = m[0].replace(URL_TAIL, '');
+    if (url.length <= 'https://'.length) continue;
+    const at = m.index;
+    if (at > last) out.push(text.slice(last, at));
+    out.push(<ExternalLink key={at} href={url}>{url}</ExternalLink>);
+    last = at + url.length;
+  }
+  if (!out.length) return text;
+  if (last < text.length) out.push(text.slice(last));
+  return out;
+}
+
+/**
+ * 围栏代码块内容里的 http(s) 网址渲染成可点击链接（和正文链接一样默认在内置浏览器打开）。
+ * 高亮后的内容是嵌套的 span，逐层替换文本叶子；复制按钮用的是原始文本，不受影响。
+ */
+function linkifyCode(node: ReactNode): ReactNode {
+  if (typeof node === 'string') return node.includes('://') ? linkifyText(node) : node;
+  if (Array.isArray(node)) return node.map((c, i) => <Fragment key={i}>{linkifyCode(c)}</Fragment>);
+  if (isValidElement<{ children?: ReactNode }>(node) && node.type !== 'a' && node.props.children != null) {
+    return cloneElement(node, undefined, linkifyCode(node.props.children));
+  }
+  return node;
 }
 
 const components: Components = {

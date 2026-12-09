@@ -186,9 +186,9 @@ describe('Markdown 行内代码 URL', () => {
     vi.restoreAllMocks();
   });
 
-  it('整段为 http(s) URL 的行内代码渲染成可点链接包裹 <code>，含空格或围栏代码块不变链接', () => {
+  it('整段为 http(s) URL 的行内代码渲染成可点链接包裹 <code>，含空格的不变链接', () => {
     claim = claimBrowserOpen();
-    const el = mount('访问 `https://example.com/docs?a=1` 或 `https://example.com foo`\n\n```\nhttps://example.com/block\n```');
+    const el = mount('访问 `https://example.com/docs?a=1` 或 `https://example.com foo`');
     const links = Array.from(el.querySelectorAll('a'));
     expect(links).toHaveLength(1);
     const a = links[0]!;
@@ -198,6 +198,18 @@ describe('Markdown 行内代码 URL', () => {
 
     expect(clickLink(a)).toBe(true);
     expect(claim.urls).toEqual(['https://example.com/docs?a=1']);
+  });
+
+  it('围栏代码块里的网址渲染成链接，去掉引号和句末标点，复制仍是原文', () => {
+    claim = claimBrowserOpen();
+    const src = 'http://127.0.0.1:5273/?dev=toolbox-draft&theme=dark\ncurl "https://example.com/a?b=1".';
+    const el = mount('```text\n' + src + '\n```\n\n```bash\ncurl "https://example.com/sh"\n```');
+    const hrefs = Array.from(el.querySelectorAll('.cz-flow__code-pre a')).map((a) => a.getAttribute('href'));
+    expect(hrefs).toEqual(['http://127.0.0.1:5273/?dev=toolbox-draft&theme=dark', 'https://example.com/a?b=1', 'https://example.com/sh']);
+    expect(el.querySelector('.cz-flow__code-pre')?.textContent).toBe(src + '\n');
+
+    expect(clickLink(el.querySelector('.cz-flow__code-pre a')!)).toBe(true);
+    expect(claim.urls).toEqual(['http://127.0.0.1:5273/?dev=toolbox-draft&theme=dark']);
   });
 });
 
