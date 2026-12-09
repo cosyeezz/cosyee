@@ -113,7 +113,7 @@ describe('ContextPanel Skills', () => {
     }
   });
 
-  it('去掉前缀后撞名的 skill 显示完整名，不撞名的仍显示短名', () => {
+  it('芯片只显示去掉前缀的短名，撞名的由分组组名区分', () => {
     const usage: ContextUsage = {
       ...mockContextUsage,
       skills: [
@@ -125,7 +125,8 @@ describe('ContextPanel Skills', () => {
     const el = mount2({ usage });
     openFold(el, 'Skills');
     const names = [...el.querySelectorAll('.cz-ctx__skill .cz-ctx__row-label')].map((n) => n.textContent);
-    expect(names).toEqual(['pdf', 'anthropic-skills:skill-creator', 'skill-creator:skill-creator']);
+    expect(names).toEqual(['pdf', 'skill-creator', 'skill-creator']);
+    expect([...el.querySelectorAll('[data-skill-group]')].map((g) => g.getAttribute('data-skill-group'))).toEqual(['plugin:anthropic-skills', 'plugin:skill-creator']);
   });
 
   it('新出现的 skill 在名字后标「新」，其它不标', () => {
@@ -160,7 +161,7 @@ describe('ContextPanel Skills', () => {
     const el = mount2({ usage: initial, onJumpSkill: () => undefined });
     openFold(el, 'Skills');
     expect([...el.querySelectorAll('[data-skill-group]')].map((g) => g.getAttribute('data-skill-group'))).toEqual(['builtin', 'own']);
-    expect(rowNames(el)).toEqual(['cosyee:browser', 'cosyee:2fa', 'alpha', 'beta', 'zeta']);
+    expect(rowNames(el)).toEqual(['browser', '2fa', 'alpha', 'beta', 'zeta']);
 
     // 把 alpha 改成 off：仍在 own 组内，排到 beta 后、zeta 前
     const updated: ContextUsage = {
@@ -170,7 +171,7 @@ describe('ContextPanel Skills', () => {
     act(() => {
       root!.render(<ContextPanel usage={updated} loading={false} onRefresh={() => undefined} onCompact={() => undefined} onJumpSkill={() => undefined} />);
     });
-    expect(rowNames(el)).toEqual(['cosyee:browser', 'cosyee:2fa', 'beta', 'alpha', 'zeta']);
+    expect(rowNames(el)).toEqual(['browser', '2fa', 'beta', 'alpha', 'zeta']);
   });
 
   it('右键芯片回调 onOpenSkill(完整名, 触发元素)', () => {

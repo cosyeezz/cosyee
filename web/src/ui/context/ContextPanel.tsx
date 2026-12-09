@@ -3,7 +3,7 @@
 import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import {
-  BUILTIN_PRICES, compareSkills, isCosyeeSkill,
+  BUILTIN_PRICES, compareSkills,
   type AccountEntry, type CachePoint, type CliModelCost, type CompactMark, type ContextMcpServer, type ContextSkill, type ContextUsage, type EvolveSummary, type PriceTable,
   type SessionUsage, type SkillMode, type SubagentCost, type ToolLoadClass, type ToolLoadEntry, type ToolProfileApply, type ToolStats as ToolStatsData, type ToolTokenEntry, type Turn,
 } from '@cosyee/shared';
@@ -228,17 +228,6 @@ export function ContextPanel({
     () => (toolStats?.skills ? skills.reduce((n, s) => n + (totalSkillCallsOf(toolStats.skills, s.name) ?? 0), 0) : null),
     [skills, toolStats?.skills],
   );
-  // 去掉插件前缀后撞名的 skill 集合：撞名项改用完整名显示以消歧
-  const dupSkillBases = useMemo(() => {
-    const counts = new Map<string, number>();
-    for (const s of skills) {
-      const b = skillLabel(s.name);
-      counts.set(b, (counts.get(b) ?? 0) + 1);
-    }
-    const dup = new Set<string>();
-    for (const [b, n] of counts) if (n > 1) dup.add(b);
-    return dup;
-  }, [skills]);
 
   const refreshBtn = (
     <button
@@ -419,7 +408,6 @@ export function ContextPanel({
                     <SkillChip
                       key={s.name}
                       skill={s}
-                      ambiguous={dupSkillBases.has(skillLabel(s.name))}
                       calls={skillCallsOf(skillCounts, s.name)}
                       total={totalSkillCallsOf(toolStats?.skills, s.name)}
                       onJump={onJumpSkill}
@@ -1088,11 +1076,9 @@ function SkillGroupSection({ groupKey, label, skills, children }: { groupKey: st
  * 点击跳到自我优化 · Skill 页并选中；右键或触屏长按打开详情预览。
  */
 function SkillChip({
-  skill, ambiguous, calls, total, onJump, onOpen,
+  skill, calls, total, onJump, onOpen,
 }: {
   skill: ContextSkill;
-  /** 与列表中其他 skill 去掉前缀后同名：显示完整名消歧 */
-  ambiguous: boolean;
   /** 本会话的加载次数 */
   calls: SkillCalls;
   /** 所有会话累计；取不到为 null */
@@ -1100,11 +1086,8 @@ function SkillChip({
   onJump?: (name: string) => void;
   onOpen?: (name: string, el: HTMLElement | null) => void;
 }) {
-  const builtin = isCosyeeSkill(skill.name);
-  const full = ambiguous || builtin;
-  const label = full ? skill.name : skillLabel(skill.name);
-  const base = skillLabel(skill.name);
-  const prefix = full && label.length > base.length ? label.slice(0, label.length - base.length) : '';
+  // 只显示去掉前缀的短名（cosyee:browser → browser）；来源由所在分组的组名表明
+  const label = skillLabel(skill.name);
   const cur = MODE_INFO[skill.mode];
   const tip = useSkillTip<HTMLButtonElement>(skill, label, calls, total);
   const press = useLongPress((el) => {
@@ -1115,8 +1098,7 @@ function SkillChip({
 
   const name = (
     <span className="cz-ctx__tchip-name cz-ctx__row-label">
-      {prefix && <span className="cz-ctx__schip-prefix">{prefix}</span>}
-      {label.slice(prefix.length)}
+      {label}
     </span>
   );
   const dot = skill.mode !== 'off' && <span className="cz-ctx__tchip-dot" aria-hidden="true" />;

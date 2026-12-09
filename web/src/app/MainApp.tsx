@@ -1,6 +1,7 @@
 // 主界面接线：把 api / socket / reducer 与 C3–C5 的组件连起来。组件本身不直接访问后端。
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { lazyRetry } from '../core/lazyRetry';
+import { freezeShell } from './freezeShell';
 import {
   BUILTIN_PRICES, hasModelMapping, normalizeDisabledAgents,
   type Account, type AccountList, type Attachment, type Bootstrap, type BrowserPickResult, type CachePoint, type CliModelList, type DelegateBackendId, type DelegateJobInfo, type DelegateRunRoute, type DeletedSession, type DrainStateView, type PendingPrompt, type PriceTable, type PromptReply, type QueueMode, type ReplySource,
@@ -1207,6 +1208,15 @@ export function MainApp() {
     return true;
   }, [allSessions, pins, selectSession, narrow, closeDrawer]);
 
+  /** 面板开着、右栏接上阶段会话期间盖在主界面上的静态背景副本；撤掉它的函数 */
+  const unfreezeShell = useRef<(() => void) | null>(null);
+  useEffect(() => {
+    if (evolveOpen) return;
+    unfreezeShell.current?.();
+    unfreezeShell.current = null;
+  }, [evolveOpen]);
+  useEffect(() => () => unfreezeShell.current?.(), []);
+
   /** 进入阶段对话前的会话与布局（只取最外层：dock ↔ full 来回切换时沿用第一次的） */
   const stagePrev = useCallback((cur: { prev: NonNullable<typeof stageView>['prev'] } | null) =>
     cur?.prev ?? { sel: selRef.current, collapsed, ctxCollapsed, config, evolveOpen },
@@ -1264,6 +1274,8 @@ export function MainApp() {
   /** Skill 页右栏要显示的阶段会话变了（换 skill / 换阶段 / 刚开始一个阶段）；null = 没有可显示的，退回原会话 */
   const dockStage = useCallback((ref: { sessionId: string; cwd: string | null } | null) => {
     if (ref) {
+      // 面板是浮窗：切到阶段会话前先把背景冻住，关面板（或最大化）时才撤掉，后面的侧栏、会话流不跟着变
+      if (!unfreezeShell.current && selRef.current?.id !== ref.sessionId) unfreezeShell.current = freezeShell();
       enterStage(ref.sessionId, ref.cwd, 'dock');
       return;
     }

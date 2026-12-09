@@ -5,13 +5,15 @@ export type SwitchSize = 'sm' | 'md';
 
 export interface SwitchProps extends ComponentPropsWithoutRef<typeof RadixSwitch.Root> {
   size?: SwitchSize;
+  /** 开启态底色：默认 accent；ok = 成功绿 */
+  tone?: 'accent' | 'ok';
 }
 
 export const Switch = forwardRef<ElementRef<typeof RadixSwitch.Root>, SwitchProps>(function Switch(
-  { size = 'md', className, ...rest },
+  { size = 'md', tone = 'accent', className, ...rest },
   ref,
 ) {
-  const classes = ['ui-switch', size === 'sm' ? 'ui-switch--sm' : '', className ?? '']
+  const classes = ['ui-switch', size === 'sm' ? 'ui-switch--sm' : '', tone === 'ok' ? 'ui-switch--ok' : '', className ?? '']
     .filter(Boolean)
     .join(' ');
 

@@ -882,10 +882,10 @@ export type SkillStageView = SkillStageStatus | 'stale';
 /** 官方 best-practices 的结构模式 */
 export type SkillPattern = 'single' | 'guide' | 'domain' | 'conditional';
 export const SKILL_PATTERN_LABEL: Record<SkillPattern, string> = {
-  single: '单文件',
-  guide: '高层指引 + 引用',
-  domain: '按领域组织',
-  conditional: '条件细节',
+  single: '单文件型',
+  guide: '指引引用型',
+  domain: '分领域型',
+  conditional: '条件加载型',
 };
 
 /** 结构检查的一项；by=program 由服务端程序判定，by=model 由阶段会话写回 */

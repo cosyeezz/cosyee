@@ -397,11 +397,26 @@ export function SkillsTab({
     }
     const sub = `${check.rule} · ${check.value || check.file}`;
     if (sk && check.file === 'SKILL.md') {
+      // 用 detail 接口读当前 SKILL.md（content 接口只认磁盘上的用户 skill，内置 skill 会 404）；
+      // name / description 两项展示当前字段值，其余（含正文行数）展示正文全文
       try {
-        const res = await api.getSkillContent(sk.name);
-        if (alive.current && res?.body) {
-          setDrawer({ kind: 'text', title: check.file, sub, tok: tokOf(res.body), body: res.body });
-          return;
+        const res = await api.getSkillDetail(sk.name);
+        if (alive.current && res) {
+          const fm = res.frontmatter ?? {};
+          if (check.id === 'name_format') {
+            const v = fm.name ?? '';
+            setDrawer({ kind: 'text', title: 'name', sub, body: v || '（frontmatter 里没有 name）' });
+            return;
+          }
+          if (check.id === 'description_valid') {
+            const v = fm.description ?? '';
+            setDrawer({ kind: 'text', title: 'description', sub, tok: v ? tokOf(v) : undefined, body: v || '（frontmatter 里没有 description）' });
+            return;
+          }
+          if (res.body) {
+            setDrawer({ kind: 'text', title: check.file, sub, tok: tokOf(res.body), body: res.body });
+            return;
+          }
         }
       } catch { /* 读不到文件时退回展示 value */ }
     }
@@ -532,6 +547,7 @@ export function SkillsTab({
                 >
                   <Switch
                     size="sm"
+                    tone="ok"
                     checked={sk.row.included}
                     disabled={!sk.row.candidate || growthBusy}
                     aria-label="纳入成长"

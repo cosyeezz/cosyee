@@ -35,8 +35,6 @@
   box-shadow: inset 0 0 0 1.5px var(--warn);
 }
 /* 内置 / 撞名的前缀淡一级，短名仍是主角 */
-.cz-ctx__schip-prefix { color: var(--text-3); }
-.cz-ctx__schip.is-off .cz-ctx__schip-prefix { opacity: .8; }
 /* 新出现的外部 skill：名字后一枚强调色小标，设置一次后消失 */
 .cz-ctx__schip-new {
   flex: none;

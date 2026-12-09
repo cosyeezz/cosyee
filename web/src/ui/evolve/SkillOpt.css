@@ -848,7 +848,8 @@
   .so-main { padding: var(--sp-3) var(--sp-4) var(--sp-4); }
   .so-pattern__note { margin-left: 0; flex-basis: 100%; }
 }
-@container so (max-width: 639.98px) {
+/* 容器查询改不了容器自身，.so-page 换方向要按外层面板（.cz-evolve，宽度与 .so-page 相同）查询 */
+@container cz-evolve (max-width: 639.98px) {
   .so-page { flex-direction: column; }
   .so-list { width: 100%; max-height: 36%; border-right: 0; border-bottom: 1px solid var(--border); }
 }

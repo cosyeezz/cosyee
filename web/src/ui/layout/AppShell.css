@@ -294,3 +294,7 @@
 :root[data-motion="reduce"] .cz-shell__sidebar,
 :root[data-motion="reduce"] .cz-shell__context,
 :root[data-motion="reduce"] .cz-shell__center { animation: none !important; }
+
+/* 自我优化面板接上阶段会话时盖在原位的背景副本（app/freezeShell.ts）：静止画面，克隆出来的入场动效不重放 */
+.cz-shell--frozen,
+.cz-shell--frozen * { animation: none !important; transition: none !important; }
