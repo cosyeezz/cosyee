@@ -45,7 +45,6 @@ export type OwnToolName = (typeof OWN_TOOL_NAMES)[number];
 
 const DELEGATE_GUIDANCE_FILES: readonly string[] = [
   'delegate/prompts/guidance.md',
-  'delegate/prompts/role.md',
   'delegate/prompts/system-notes.md',
 ];
 const DELEGATE_PROGRESS_FILES: readonly string[] = ['delegate/prompts/progress.md'];

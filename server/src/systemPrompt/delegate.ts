@@ -21,14 +21,14 @@ type Json = Record<string, any>;
 
 export interface DelegatePromptParts {
   backend: string;
-  /** 委派指令开头的角色说明（roleText） */
-  role: string;
+  /** 旧版委派指令开头的角色说明（已弃用，仅保留以兼容旧过程记录读取） */
+  role?: string;
   agentName: string;
   /** 代理类型自己的提示词 */
   agentPrompt: string;
-  /** 系统说明（systemNotesText） */
+  /** 通用说明（systemNotesText） */
   notes: string;
-  /** 子代理全局偏好（readGlobalInjection('sub')），没有则空 */
+  /** 子代理用户偏好（readGlobalInjection('sub')），没有则空 */
   global: string;
   /** 提示词尾部的「问题上报」段（自我优化开启时），没有则不传 */
   report?: string;
@@ -44,7 +44,7 @@ export function delegatePromptEvent(toolUseId: string, p: DelegatePromptParts): 
     subtype: DELEGATE_PROMPT_SUBTYPE,
     parent_tool_use_id: toolUseId,
     backend: p.backend,
-    role: p.role,
+    ...(p.role ? { role: p.role } : {}),
     agent: { name: p.agentName, prompt: p.agentPrompt },
     notes: p.notes,
     ...(p.global ? { global: p.global } : {}),
@@ -65,6 +65,7 @@ const CHANNEL_NOTE: Record<string, { text: string; message: boolean }> = {
   dsh: { text: 'DeepSeek Harness 用 <delegate-instructions> 标签拼在首条消息前', message: true },
   pi: { text: 'Pi 写成文件交给它加载', message: false },
   kirocli: { text: 'Kiro CLI 通过 ACP 的 _meta 传入', message: false },
+  agy: { text: 'Antigravity 通过 ACP _meta.antigravity.systemPrompt.append 传入', message: false },
 };
 
 export const DELEGATE_NONE_NOTE = '这次委派发生在记录功能上线之前';

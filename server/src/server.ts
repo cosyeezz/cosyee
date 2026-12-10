@@ -79,7 +79,6 @@ import { cleanupPreviousChildren, initChildRegistry, removeOwnJournal } from './
 import { officesPack } from './offices/pack.js';
 import { ensureOfficesPlugin } from './offices/skill.js';
 import { createCtx7PartLogin } from './toolkit/ctx7Part.js';
-import { cavemanPrompt } from './toolkit/caveman.js';
 import { toolkitPack } from './toolkit/pack.js';
 import { ensureToolkitPlugin } from './toolkit/skill.js';
 import { SessionActivityService } from './activity.js';
@@ -860,10 +859,10 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       if (!toolkitPackManager.toolEnabled('rtk') || !toolkitPackManager.toolInstalled('rtk')) return null;
       return path.join(toolkitRoot(), 'bin', process.platform === 'win32' ? 'rtk.exe' : 'rtk');
     },
-    cavemanPrompt: () => {
-      if (!toolkitPackManager.toolEnabled('caveman')) return '';
+    cavemanLevel: () => {
+      if (!toolkitPackManager.toolEnabled('caveman')) return null;
       const level = toolkitPackManager.toolLevel('caveman');
-      return cavemanPrompt(level === 'full' ? 'full' : 'lite');
+      return level === 'full' ? 'full' : 'lite';
     },
     dots,
     sessions,

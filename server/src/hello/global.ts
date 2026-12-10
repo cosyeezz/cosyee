@@ -23,7 +23,8 @@ export function parseGlobalInjection(raw: string, who: 'main' | 'sub'): string {
     if (text) items.push(text);
   }
   if (items.length === 0) return '';
-  return `用户全局偏好：\n${items.map((t) => `- ${t}`).join('\n')}`;
+  const head = who === 'main' ? '【用户偏好】' : '用户偏好：';
+  return `${head}\n${items.map((t) => `- ${t}`).join('\n')}`;
 }
 
 /** 读取用户全局注入文件并按主/子渲染；文件不存在或无匹配条目返回 '' */

@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ensureCodexHome } from './accounts/codex-env.js';
 import { setBrowserCallerReleaser } from './browser/caller.js';
 import { BackendError } from './delegate/backend.js';
-import { CodexBackend, DELEGATE_FEATURE_ARGS, DELEGATE_ROLE_INSTRUCTIONS, type CodexAccountRef, type CodexAccountSource, CodexPool, type CodexPoolOptions, type CodexRunOptions } from './delegate/codexAppServer.js';
+import { CodexBackend, DELEGATE_FEATURE_ARGS, type CodexAccountRef, type CodexAccountSource, CodexPool, type CodexPoolOptions, type CodexRunOptions } from './delegate/codexAppServer.js';
 import { codexDefaultAccountHome } from './paths.js';
 
 type Json = Record<string, any>;
@@ -154,7 +154,7 @@ describe('CodexPool 基本流程', () => {
     expect(children[0]!.methods()).toEqual(['initialize', 'initialized', 'model/list', 'thread/start', 'turn/start']);
     expect(children[0]!.msgs[0]!.params).toMatchObject({ clientInfo: { name: 'cosyee' } });
     const ts = children[0]!.msgs[3]!.params;
-    expect(ts).toMatchObject({ cwd: process.cwd(), approvalPolicy: 'never', sandbox: 'read-only', developerInstructions: `${DELEGATE_ROLE_INSTRUCTIONS}\n\nSYS`, model: 'gpt-x' });
+    expect(ts).toMatchObject({ cwd: process.cwd(), approvalPolicy: 'never', sandbox: 'read-only', developerInstructions: 'SYS', model: 'gpt-x' });
     const turn = children[0]!.msgs[4]!.params;
     expect(turn).toMatchObject({
       threadId: 'th1',

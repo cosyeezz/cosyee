@@ -6,6 +6,7 @@ import type { Effort, SubagentTypeInfo } from '@cosyee/shared';
 import { frontmatterDescription, splitFrontmatter } from '../skillsDisk.js';
 import { readGlobalInjection } from '../hello/global.js';
 import { agentPromptText, execIssueText, systemNotesText } from './texts.js';
+import { assembleDelegatePrompt, joinPromptSegments } from '../systemPrompt/assemble.js';
 
 export interface DelegateAgent {
   name: string;
@@ -575,8 +576,18 @@ export function formatAgentList(agents: DelegateAgent[], query?: string): string
 
 /** evolveCli：自我优化开启且包装脚本已生成时传入，末尾追加「问题上报」段（见 execIssueText） */
 export function agentSystemPrompt(agent: DelegateAgent, evolveCli?: string | null): string {
-  const base = `${agent.prompt}\n\n${systemNotesText()}`;
-  const global = readGlobalInjection('sub').trim();
-  const withGlobal = global ? `${base}\n\n${global}` : base;
-  return evolveCli ? `${withGlobal}\n\n${execIssueText('sub', evolveCli)}` : withGlobal;
+  const agentSource =
+    agent.source === 'builtin'
+      ? { kind: 'factory' as const, ref: `delegate/prompts/agents/${agent.name}.md` }
+      : { kind: 'user' as const, ref: agent.path ?? agent.name };
+  return joinPromptSegments(
+    assembleDelegatePrompt({
+      agentName: agent.name,
+      agentPrompt: agent.prompt,
+      agentSource,
+      notes: systemNotesText(),
+      global: readGlobalInjection('sub'),
+      report: evolveCli ? execIssueText('sub', evolveCli) : '',
+    }),
+  );
 }

@@ -4,7 +4,6 @@ import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { BackendError } from './delegate/backend.js';
 import { NATIVE_SUBAGENT_TOOLS } from './delegate/mcp.js';
-import { roleText } from './delegate/texts.js';
 import { claudeModelDisplayName, type ApiModelMap, type CachePoint, type CliModel } from '@cosyee/shared';
 import type { ApiConfig } from './accounts/api-config.js';
 import {
@@ -279,11 +278,9 @@ describe('Claude 委派参数解析', () => {
     expect(a[a.indexOf('--permission-mode') + 1]).toBe('bypassPermissions');
     expect(a[a.indexOf('--model') + 1]).toBe('sonnet');
     expect(a[a.indexOf('--effort') + 1]).toBe('medium');
-    // 追加提示词最前面带执行者角色说明，后接调用方的系统提示
-    const roleHead = roleText().split('\n')[0]!;
+    // 追加提示词直接传调用方的系统提示（不再前置 role）
     const sysArg = a[a.indexOf('--append-system-prompt') + 1]!;
-    expect(sysArg.startsWith(roleHead)).toBe(true);
-    expect(sysArg.endsWith('sys prompt')).toBe(true);
+    expect(sysArg).toBe('sys prompt');
 
     // 只读不切权限模式：照样 bypassPermissions，只靠提示词约束
     const ro = buildClaudeDelegateArgs({ readOnly: true } as never, 'claude');
@@ -293,12 +290,7 @@ describe('Claude 委派参数解析', () => {
     const resume = buildClaudeDelegateArgs({ sessionId: 'sid-9', systemPrompt: 'updated sys' }, 'claude');
     expect(resume).toContain('--disable-slash-commands');
     expect(resume[resume.indexOf('--resume') + 1]).toBe('sid-9');
-    const resumeSp = resume[resume.indexOf('--append-system-prompt') + 1]!;
-    expect(resumeSp.startsWith(roleHead)).toBe(true);
-    expect(resumeSp.endsWith('updated sys')).toBe(true);
-    // 已带角色说明的不再重复
-    const withRole = buildClaudeDelegateArgs({ sessionId: 'sid-9', systemPrompt: sysArg }, 'claude');
-    expect(withRole[withRole.indexOf('--append-system-prompt') + 1]).toBe(sysArg);
+    expect(resume[resume.indexOf('--append-system-prompt') + 1]).toBe('updated sys');
     expect(resume).not.toContain('--model');
 
     const resumeNoPrompt = buildClaudeDelegateArgs({ sessionId: 'sid-9' }, 'claude');

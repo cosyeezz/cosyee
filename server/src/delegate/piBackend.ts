@@ -16,7 +16,6 @@ import { browserCallerEnv } from '../browser/caller.js';
 import { piAccountEnv, ensurePiAgentDir, ensurePiCompactionSettings } from '../accounts/pi-env.js';
 import { isPiAuthError } from '../accounts/pi-status.js';
 import { BackendError, taskIdentityEnv, type BackendCompactOptions, type BackendCompactResult, type BackendResult, type BackendRunOptions, type DelegateBackend } from './backend.js';
-import { delegateInstructions } from './prompts.js';
 import { PI_NOT_LOGGED_IN, piSpawnSpec, resolvePiInfo, type PiInfo } from './pi.js';
 import { PiEventTranslator, type PiCompactionEnd } from './piEvents.js';
 import { PiRpcProcess } from './piRpc.js';
@@ -178,7 +177,7 @@ function promptFileOf(dir: string, sessionId: string): string {
 function writePromptFile(dir: string, sessionId: string, systemPrompt: string | undefined): string {
   const file = promptFileOf(dir, sessionId);
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  fs.writeFileSync(file, delegateInstructions(systemPrompt), { mode: 0o600 });
+  fs.writeFileSync(file, systemPrompt ?? '', { mode: 0o600 });
   return file;
 }
 

@@ -81,7 +81,6 @@ beforeEach(() => {
     'You investigate and report back; you change nothing.\nRead files directly when you know the path.\n',
   );
   write(factoryFile('delegate', 'prompts/guidance.md'), '<!-- section: main -->\nUse mcp__cosyee__delegate.\n');
-  write(factoryFile('delegate', 'prompts/role.md'), 'You are a subagent.\n');
   write(factoryFile('delegate', 'prompts/system-notes.md'), 'Notes:\n- Keep replies concise.\n');
   write(factoryFile('delegate', 'prompts/progress.md'), 'Progress template.\n');
   write(factoryFile('delegate', 'tools.json'), '{}\n');
@@ -152,7 +151,6 @@ describe('targets 白名单与映射', () => {
     expect(targetOfFile('delegate/prompts/agents/research.md')).toBe('agent:research');
     expect(targetOfFile('delegate/prompts/agents/ui-review.md')).toBe('agent:ui-review');
     expect(targetOfFile('delegate/prompts/guidance.md')).toBe('delegate:guidance');
-    expect(targetOfFile('delegate/prompts/role.md')).toBe('delegate:guidance');
     expect(targetOfFile('delegate/prompts/system-notes.md')).toBe('delegate:guidance');
     expect(targetOfFile('delegate/prompts/progress.md')).toBe('delegate:progress');
     expect(targetOfFile('delegate/tools.json')).toBe('tool:delegate');

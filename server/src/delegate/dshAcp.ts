@@ -27,7 +27,6 @@ import {
 } from './acpPool.js';
 import { BackendError, type BackendCompactResult, type BackendResult, type BackendRunOptions } from './backend.js';
 import { RpcError } from './codexProtocol.js';
-import { delegateInstructions } from './prompts.js';
 import { DSH_NOT_LOGGED_IN, dshNodeError, resolveDsh, resolveDshNode } from './dsh.js';
 import { computeDshCompactRatios, dshEffectiveContextWindow, writeDshCompactPatch } from './dshPatch.js';
 import { JsonRpcConnection } from './jsonRpc.js';
@@ -172,10 +171,10 @@ export function isDshAuthError(err: unknown): boolean {
   return typeof err === 'string' && AUTH_RE.test(err);
 }
 
-/** 新会话的第一条 prompt：委派角色说明 + 智能体正文 / 项目规则 + 任务 */
+/** 新会话的第一条 prompt：智能体系统提示 + 任务 */
 export function dshPromptText(text: string, systemPrompt: string | undefined, isNewSession: boolean): string {
-  if (!isNewSession) return text;
-  return `<delegate-instructions>\n${delegateInstructions(systemPrompt)}\n</delegate-instructions>\n\n${text}`;
+  if (!isNewSession || !systemPrompt?.trim()) return text;
+  return `<delegate-instructions>\n${systemPrompt}\n</delegate-instructions>\n\n${text}`;
 }
 
 // ───────────── 宿主按需压缩 ─────────────

@@ -36,7 +36,6 @@ import {
   defaultPermissionResult,
 } from './acpPool.js';
 import type { BackendCompactResult } from './backend.js';
-import { delegateInstructions } from './codexAppServer.js';
 import { nativeCompactTokens } from './compact.js';
 import { resolveKiroCli } from './kirocli.js';
 import { getDelegateTuning } from './tuning.js';
@@ -395,7 +394,7 @@ export const kirocliAcpFlavor: AcpFlavor = {
   // 免得默认模型在这个账号上没有时 session/new 直接失败
   // 压缩百分比按会话将要用的模型算（不指定模型时就是智能体的 auto）
   newSessionParams: ({ systemPrompt, account, runOptions }) => ({
-    _meta: kirocliSessionMeta(delegateInstructions(systemPrompt), 'auto', compactPercentFor(account, runOptions?.defaults?.model || 'auto')),
+    _meta: kirocliSessionMeta(systemPrompt ?? '', 'auto', compactPercentFor(account, runOptions?.defaults?.model || 'auto')),
   }),
 
   // 续聊沿用会话原来的模型；没记到时退到这次的默认模型，再没有就不猜
@@ -403,10 +402,10 @@ export const kirocliAcpFlavor: AcpFlavor = {
   loadSessionParams: ({ sessionId, account, runOptions }) => {
     let prompt: string;
     if (runOptions?.systemPrompt !== undefined) {
-      prompt = delegateInstructions(runOptions.systemPrompt);
+      prompt = runOptions.systemPrompt;
       remember(sessionId, prompt, account?.dir);
     } else {
-      prompt = recall(sessionId, account?.dir) ?? delegateInstructions();
+      prompt = recall(sessionId, account?.dir) ?? '';
     }
     return {
       _meta: kirocliSessionMeta(
@@ -448,7 +447,7 @@ export const kirocliAcpFlavor: AcpFlavor = {
     // 列表是占位的（fresh 为 null）时当前模型照样从 currentValue 读
     const freshCur = sessionResponse ? kiroCliCurrentModel(sessionResponse.configOptions) : null;
     if (isNewSession) {
-      remember(sid, delegateInstructions(o.systemPrompt), session.account?.dir);
+      remember(sid, o.systemPrompt ?? '', session.account?.dir);
       const raw = fresh ?? (getCachedModels()?.raw as KiroCliModelsRaw | undefined) ?? ((await ensureModels())?.raw as KiroCliModelsRaw | undefined);
       const want = wantModelFor(o.defaults?.model, raw);
       const cur = freshCur ?? session.model ?? null;

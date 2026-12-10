@@ -2,8 +2,9 @@
 import fs from 'node:fs';
 import readline from 'node:readline';
 import { createHash } from 'node:crypto';
-import type { SystemPromptView } from '@cosyee/shared';
-import { type AppParts, makeVersion, reconstructAppParts } from './segments.js';
+import type { PromptSegment, SystemPromptView } from '@cosyee/shared';
+import { joinPromptSegments } from './assemble.js';
+import { makeVersion } from './segments.js';
 
 export interface ShapeText {
   hash: string;
@@ -62,7 +63,7 @@ export async function scanShapes(file: string): Promise<ShapeText[]> {
 export const RECONSTRUCTED_NOTE = 'CLI 内置部分要等第一条消息发出后才能看到';
 
 /** file 为 null 或文件里没有形状记录 → 按当前配置重拼 */
-export async function mainSystemPromptView(file: string | null, app: AppParts): Promise<SystemPromptView> {
+export async function mainSystemPromptView(file: string | null, segments: readonly PromptSegment[] = []): Promise<SystemPromptView> {
   let items: ShapeText[] = [];
   if (file) {
     try {
@@ -70,14 +71,14 @@ export async function mainSystemPromptView(file: string | null, app: AppParts): 
     } catch { /* 文件读不了按没有记录处理 */ }
   }
   if (items.length) {
-    return { kind: 'main', status: 'recorded', versions: items.map((i) => makeVersion(i.hash, i.at, i.text, app)) };
+    return { kind: 'main', status: 'recorded', versions: items.map((i) => makeVersion(i.hash, i.at, i.text, segments)) };
   }
-  const full = reconstructAppParts(app);
+  const full = joinPromptSegments(segments);
   const hash = createHash('sha1').update(full).digest('hex').slice(0, 16);
   return {
     kind: 'main',
     status: 'reconstructed',
     note: RECONSTRUCTED_NOTE,
-    versions: full ? [makeVersion(hash, null, full, app)] : [],
+    versions: full ? [makeVersion(hash, null, full, segments)] : [],
   };
 }

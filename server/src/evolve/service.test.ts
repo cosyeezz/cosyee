@@ -41,7 +41,6 @@ beforeEach(() => {
   write(factoryFile('twofa', 'SKILL.md'), '# 2FA\nGet TOTP.\n');
   write(factoryFile('delegate', 'prompts/agents/research.md'), 'You investigate and report back.\n');
   write(factoryFile('delegate', 'prompts/guidance.md'), '<!-- section: main -->\nUse mcp__cosyee__delegate.\n');
-  write(factoryFile('delegate', 'prompts/role.md'), 'Role.\n');
   write(factoryFile('delegate', 'prompts/system-notes.md'), 'Notes.\n');
   write(factoryFile('delegate', 'prompts/progress.md'), 'Progress.\n');
   write(factoryFile('delegate', 'tools.json'), '{}\n');

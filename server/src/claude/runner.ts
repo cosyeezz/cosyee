@@ -52,6 +52,8 @@ import { DelegateJobs } from '../delegate/jobs.js';
 import { sharedAgyBackend } from '../delegate/acp.js';
 import { findDiskAgent, listAgents, resolveAgent } from '../delegate/agents.js';
 import { execIssueText, guidanceTemplate, renderGuidance } from '../delegate/texts.js';
+import { assembleMainPrompt, joinPromptSegments, REPLY_PROMPT, WORK_PROMPT } from '../systemPrompt/assemble.js';
+import type { CavemanLevel } from '../toolkit/caveman.js';
 import type { DelegateBackend } from '../delegate/backend.js';
 import { accountCandidates, delegateAvailability, fallbackRoute, nextChainGroup, resolveRoute, routeAvailability, routeBackendIds, routeDefaults, type RouteDeps } from '../delegate/routes.js';
 import { baseClaudeHome } from '../paths.js';
@@ -164,8 +166,8 @@ export interface RunnerInit {
   extraEnv?: () => Record<string, string>;
   /** 工具包 RTK：已安装且开启时返回 rtk 可执行文件路径，否则 null；启动时决定是否注册 Bash 回调，回调时再查一次 */
   rtkBin?: () => string | null;
-  /** 工具包「回复精简」规则文本（开启时返回对应档位的提示词，关闭时返回空串）；启动时读取一次 */
-  cavemanPrompt?: () => string;
+  /** 工具包「回复精简」档位（开启时返回 lite / full，关闭时返回 null）；启动时读取一次 */
+  cavemanLevel?: () => CavemanLevel | null;
   /** 跨机协同会话的系统提示词（非跨机会话返回空串）；启动时读取一次 */
   peerPrompt?: () => string;
   /** session_send 工具回调：fromSessionId 是本会话；成功返回消息 id，校验失败返回错误文本 */
@@ -373,29 +375,7 @@ export const DRAIN_STOP_REASONS: Record<DrainReason, string> = {
   account: '执行账号即将切换，请在此处停下，切换完成后会自动继续。',
 };
 
-/**
- * 追加到 CLI 系统提示词的路径引用约定（同 axiom2）：模型用 Markdown 链接引用文件，
- * 前端据此把路径渲染成可点击、可预览的文件按钮。正斜杠避免 `\.` 等被 Markdown 当转义吃掉，
- * 含空格的路径用 <> 包住，否则链接目标会在空格处截断。
- * 让用户执行的命令放进带 shell 语言标签的围栏代码块，前端据此显示「运行」按钮。
- */
-export const PATH_PROMPT =
-  'When referencing files, use Markdown links: [filename](path). Prefer absolute paths with forward slashes ' +
-  '(e.g. [runner.ts](F:/repo/src/runner.ts)); append :line for a specific line ([runner.ts](F:/repo/src/runner.ts:42)); ' +
-  'wrap the target in <> when the path contains spaces ([a b.md](<F:/repo/a b.md>)). Do not put file links inside backticks. ' +
-  'Put commands for the user to run in a fenced code block tagged with the shell language (e.g. ```powershell).';
-
-/**
- * 计划模式切换指引（仅在 EnterPlanMode 未被停用时追加到系统提示词，不含品牌名）：
- * 修复类请求直接排查并修复；讨论或开放性问题用普通文字给出判断与推荐，避免每轮结尾都提问；
- * 计划模式里没有向用户提问的工具，进去只能直接出方案，所以不要为了确认而进；先用文字和用户沟通清楚，
- * 方向清楚后直接调用 EnterPlanMode，由宿主弹出确认卡交给用户决定。
- */
-export const MODE_PROMPT =
-  'For fix requests (bugs, errors, test failures, or unexpected behavior), investigate the root cause and fix directly without entering plan mode. ' +
-  'For discussions, open-ended questions, or design trade-offs, discuss in plain text with your assessment and recommendation, and do not end every turn by asking the user questions or requesting confirmation; ' +
-  'plan mode has no tool for asking the user questions — once in it you can only draft and submit the plan, so do not enter it to clarify things; ' +
-  'settle open questions with the user in plain text first, and once the direction is clear, call EnterPlanMode directly — the user will receive a confirmation card to decide whether to enter plan mode.';
+export { REPLY_PROMPT, WORK_PROMPT };
 
 /** flag settings 的 permissions.deny 里是否整条停用了某个工具（不含 Agent(x) 这类带参数的规则） */
 export function isDenied(settings: Record<string, unknown>, tool: string): boolean {
@@ -403,12 +383,12 @@ export function isDenied(settings: Record<string, unknown>, tool: string): boole
   return Array.isArray(deny) && deny.includes(tool);
 }
 
-const DELEGATE_CORE_AGENTS = ['research', 'verify', 'implement', 'ui-review'] as const;
+const DELEGATE_CORE_AGENTS = ['research', 'verify', 'implement'] as const;
 
 /**
- * 有委派时追加：按已启用的核心类型（research / verify / implement / ui-review）拼出分工句；全部关闭时只保留通用部分。
+ * 有委派时追加：按已启用的核心类型（research / verify / implement）拼出分工句；全部关闭时只保留通用部分。
  * 没有可用委派时不追加任何分工提示。模型 / 强度由配置决定，这里不提。
- * 文字在委派资源的 prompts/guidance.md；渲染结果是单行（见 renderGuidance）。
+ * 文字在委派资源的 prompts/guidance.md。
  * template：进程内冻结的那份（CosyeeMcp.guidance）；不传则读当前内容。
  */
 export function delegatePrompt(
@@ -432,27 +412,51 @@ export function buildArgs(
   extraSettings: Record<string, unknown> = {},
   /**
    * delegate：是否注册 cosyee MCP；
-   * delegatePrompt：追加到系统提示词的委派使用约定（空串 = 不追加；缺省时若 delegate 为 true 则用全部核心类型的指引）；
-   * globalPrompt：追加到系统提示词的用户全局注入片段（空串或未传 = 不追加）；
-   * cavemanPrompt：追加到系统提示词的「回复精简」规则片段（空串或未传 = 不追加）；
+   * delegatePrompt：委派指引输入（传对象用指定集合与模板；传 null 明确不追加；缺省时若 delegate 为 true 则用全部核心类型与当前模板）；
+   * intentTools：是否启用意图确认 / 留档工具（当前默认 false）；
+   * globalPrompt：追加到系统提示词的用户偏好片段（空串或未传 = 不追加）；
+   * caveman：回复精简档位（lite / full，未传或 null = 不追加）；
    * peerPrompt：追加到系统提示词的跨机委派角色说明片段（空串或未传 = 不追加）；
    * reportPrompt：追加到系统提示词末尾的「问题上报」段（开启自我优化时，空串或未传 = 不追加）；
+   * flattenSystemPrompt：Windows .cmd/.bat 经 cmd.exe 转发时把 --append-system-prompt 里的换行压成空格；
    * settingsFile：settings 含密钥时把它写进私有文件，返回路径代替命令行里的 JSON；
    * pluginDir：Cosyee 生成的 Claude 插件目录（内置浏览器的 skill）
    */
   opts: {
     delegate?: boolean;
-    delegatePrompt?: string;
+    delegatePrompt?: { enabled: ReadonlySet<string>; template?: string } | null;
+    intentTools?: boolean;
     globalPrompt?: string;
-    cavemanPrompt?: string;
+    caveman?: CavemanLevel | null;
     peerPrompt?: string;
     reportPrompt?: string;
+    flattenSystemPrompt?: boolean;
     settingsFile?: (settings: Record<string, unknown>) => string;
     pluginDir?: string | null;
   } = {},
 ): string[] {
-  const prompt = opts.delegatePrompt !== undefined ? opts.delegatePrompt : opts.delegate ? delegatePrompt(new Set(DELEGATE_CORE_AGENTS)) : '';
-  const modePrompt = isDenied(extraSettings, 'EnterPlanMode') ? '' : MODE_PROMPT;
+  const planMode = !isDenied(extraSettings, 'EnterPlanMode');
+  const intentTools = opts.intentTools ?? false;
+  const delegateInput =
+    opts.delegatePrompt !== undefined
+      ? opts.delegatePrompt
+        ? { enabled: opts.delegatePrompt.enabled, template: opts.delegatePrompt.template ?? guidanceTemplate() }
+        : null
+      : opts.delegate
+        ? { enabled: new Set(DELEGATE_CORE_AGENTS), template: guidanceTemplate() }
+        : null;
+  const rawAppend = joinPromptSegments(
+    assembleMainPrompt({
+      planMode,
+      intentTools,
+      delegate: delegateInput,
+      global: opts.globalPrompt ?? '',
+      caveman: opts.caveman ?? null,
+      peer: opts.peerPrompt ?? '',
+      report: opts.reportPrompt ?? '',
+    }),
+  );
+  const appendSystemPrompt = opts.flattenSystemPrompt ? rawAppend.replace(/[\r\n]+/g, ' ') : rawAppend;
   const args = [
     '-p',
     '--input-format', 'stream-json',
@@ -472,7 +476,7 @@ export function buildArgs(
     '--model', config.model,
     '--effort', config.effort,
     // 每次启动都要带：--resume 不会沿用上次进程的追加提示词
-    '--append-system-prompt', [PATH_PROMPT, modePrompt, prompt, opts.globalPrompt, opts.cavemanPrompt, opts.peerPrompt, opts.reportPrompt].filter(Boolean).join(' '),
+    '--append-system-prompt', appendSystemPrompt,
   ];
   if (opts.pluginDir) args.push('--plugin-dir', opts.pluginDir);
   if (opts.delegate) args.push('--mcp-config', JSON.stringify({ mcpServers: { [MCP_SERVER]: { type: 'sdk', name: MCP_SERVER } } }));
@@ -584,7 +588,7 @@ export class Runner {
     this.initArgs = { isNew: init.isNew, flagSettings: init.flagSettings, pluginDir: init.pluginDir };
     this.extraEnv = init.extraEnv;
     this.rtkBin = init.rtkBin;
-    this.cavemanPrompt = init.cavemanPrompt;
+    this.cavemanLevel = init.cavemanLevel;
     this.peerPrompt = init.peerPrompt;
     this.sessionSend = init.sessionSend;
     this.expandText = init.expandText;
@@ -672,7 +676,7 @@ export class Runner {
   private readonly expandText?: (text: string) => string;
   private readonly extraEnv?: () => Record<string, string>;
   private readonly rtkBin?: () => string | null;
-  private readonly cavemanPrompt?: () => string;
+  private readonly cavemanLevel?: () => CavemanLevel | null;
   private readonly peerPrompt?: () => string;
   private readonly sessionSend?: RunnerInit['sessionSend'];
   private readonly sessionExists?: () => boolean;
@@ -859,8 +863,9 @@ export class Runner {
       { key: 'delegatePrompt', read: () => this.desiredDelegatePrompt },
       { key: 'deny', read: () => JSON.stringify([...new Set(this.desiredBaseDeny)].sort()) },
       { key: 'globalMain', read: () => readGlobalInjection('main') },
-      { key: 'caveman', read: () => this.cavemanPrompt?.() ?? '' },
+      { key: 'caveman', read: () => this.cavemanLevel?.() ?? '' },
       { key: 'peerPrompt', read: () => this.peerPrompt?.() ?? '' },
+      { key: 'report', read: () => reportPrompt(this.evolve ? this.evolve.enabled : true) },
     ];
   }
 
@@ -1219,9 +1224,13 @@ export class Runner {
     const perms = (flags.permissions ?? {}) as { deny?: string[] };
     const baseDeny = (perms.deny ?? []).filter((n) => n !== REQUEST_COMPACTION_TOOL_NAME);
     const startMode = this.effectiveSubagent(baseDeny);
-    const startDelegatePrompt = this.currentDelegatePrompt(startMode);
+    const startDelegateInput =
+      startMode === 'delegate'
+        ? { enabled: this.enabledDelegateCoreAgents(), template: this.mcp?.guidance ?? guidanceTemplate() }
+        : null;
+    const startDelegatePrompt = startDelegateInput ? renderGuidance(startDelegateInput.template, startDelegateInput.enabled) : '';
     const startGlobalPrompt = readGlobalInjection('main');
-    const startCavemanPrompt = this.cavemanPrompt?.() ?? '';
+    const startCaveman = this.cavemanLevel?.() ?? null;
     const startPeerPrompt = this.peerPrompt?.() ?? '';
     const startReportPrompt = reportPrompt(this.evolveEnabled);
     const { agents: startAgents } = splitBaseDeny(baseDeny);
@@ -1263,17 +1272,18 @@ export class Runner {
       pluginDir = this.initArgs.pluginDir?.() ?? null;
     } catch { /* 插件生成失败：不带，不影响启动 */ }
     // Windows 下 .cmd/.bat 经 cmd.exe 转发，换行会截断命令行（同 claudeBackend.ts）
-    const flattenForCmd = (s: string) =>
-      process.platform === 'win32' && /\.(cmd|bat)$/i.test(this.claudePath) ? s.replace(/[\r\n]+/g, ' ') : s;
+    const flattenSystemPrompt = process.platform === 'win32' && /\.(cmd|bat)$/i.test(this.claudePath);
     // 会话记录文件尚未写出时一律用 --session-id 按新会话启动，避免首启早退后重发 --resume 报 No conversation found
     const useNew = this.initArgs.isNew || (this.sessionExists ? !this.sessionExists() : false);
     const args = buildArgs(this.sessionId, useNew, this.applied, settings, {
       delegate,
-      delegatePrompt: startDelegatePrompt,
-      globalPrompt: flattenForCmd(startGlobalPrompt),
-      cavemanPrompt: flattenForCmd(startCavemanPrompt),
-      peerPrompt: flattenForCmd(startPeerPrompt),
-      reportPrompt: flattenForCmd(startReportPrompt),
+      delegatePrompt: startDelegateInput,
+      intentTools: false,
+      globalPrompt: startGlobalPrompt,
+      caveman: startCaveman,
+      peerPrompt: startPeerPrompt,
+      reportPrompt: startReportPrompt,
+      flattenSystemPrompt,
       settingsFile,
       pluginDir,
     });

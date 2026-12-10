@@ -44,11 +44,9 @@ import {
   versionLess,
 } from './codexProtocol.js';
 import { JsonRpcConnection } from './jsonRpc.js';
-import { delegateInstructions } from './prompts.js';
 import { CodexUsageAdapter } from './usage/codexUsage.js';
 
 // 提示词挪到了 prompts.ts；这里保留再导出给还在从本文件 import 的调用方
-export { DELEGATE_ROLE_INSTRUCTIONS, delegateInstructions } from './prompts.js';
 
 // ───────────── 账号来源 ─────────────
 
@@ -1103,7 +1101,9 @@ export class CodexPool {
           approvalPolicy: 'never',
           sandbox: OPEN_SANDBOX,
           ...(choice.model ? { model: choice.model } : {}),
-          developerInstructions: o.developerInstructions ?? delegateInstructions(o.systemPrompt),
+          ...((o.developerInstructions ?? o.systemPrompt)
+            ? { developerInstructions: o.developerInstructions ?? o.systemPrompt }
+            : {}),
           ...threadConfigParam(o, choice.model),
         }, this.sessionTimeoutMs),
       );

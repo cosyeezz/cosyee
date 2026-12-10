@@ -221,7 +221,7 @@ describe('CosyeeMcp', () => {
 
     // 首条新会话带 systemPrompt 与 taskContext
     const callArg = run.mock.calls[0]![0];
-    expect(callArg.systemPrompt).toContain('Notes:');
+    expect(callArg.systemPrompt).toContain('说明：');
     expect(callArg.prompt).toContain('<system-reminder>');
     expect(callArg.prompt.endsWith('\n\ndo work')).toBe(true);
   });

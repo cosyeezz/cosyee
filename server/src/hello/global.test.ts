@@ -53,10 +53,10 @@ describe('hello/global', () => {
     );
 
     expect(readGlobalInjection('main')).toBe(
-      '用户全局偏好：\n- 中文回复，简洁\n- 只给主会话看\n- Windows PowerShell 环境\n- 顺序颠倒也识别',
+      '【用户偏好】\n- 中文回复，简洁\n- 只给主会话看\n- Windows PowerShell 环境\n- 顺序颠倒也识别',
     );
     expect(readGlobalInjection('sub')).toBe(
-      '用户全局偏好：\n- 中文回复，简洁\n- 只给子代理看\n- 顺序颠倒也识别',
+      '用户偏好：\n- 中文回复，简洁\n- 只给子代理看\n- 顺序颠倒也识别',
     );
   });
 

@@ -9,7 +9,9 @@ import type { DelegateBackend } from './delegate/backend.js';
 import { CosyeeMcp, DELEGATE_TOOL_NAMES, NATIVE_SUBAGENT_TOOLS } from './delegate/mcp.js';
 import { DelegateJobs } from './delegate/jobs.js';
 import { removePrivateSettings, writePrivateSettings } from './claude/bin.js';
-import { MODE_PROMPT, PATH_PROMPT, Runner, type RunnerStopInfo, type TurnEndInfo, buildArgs, cliPermissionMode, delegatePrompt, isDenied, validateConfig } from './claude/runner.js';
+import { REPLY_PROMPT, Runner, type RunnerStopInfo, type TurnEndInfo, WORK_PROMPT, buildArgs, cliPermissionMode, delegatePrompt, isDenied, validateConfig } from './claude/runner.js';
+import { assembleMainPrompt, joinPromptSegments } from './systemPrompt/assemble.js';
+import { guidanceTemplate } from './delegate/texts.js';
 
 type Json = Record<string, any>;
 
@@ -144,22 +146,34 @@ describe('buildArgs / validateConfig', () => {
     expect(a.join(' ')).not.toContain('sk-secret');
     expect(got).toEqual({ env: { ANTHROPIC_API_KEY: 'sk-secret' } });
   });
-  it('新建与恢复、任意模型默认追加路径引用与模式切换提示；停用 EnterPlanMode 时不加 MODE_PROMPT', () => {
+  it('新建与恢复、任意模型默认追加【回复】与【工作方式】；停用 EnterPlanMode 时工作方式不含计划模式与方案格式', () => {
+    const baseExpected = joinPromptSegments(
+      assembleMainPrompt({ planMode: true, intentTools: false, delegate: null, global: '', caveman: null, peer: '', report: '' }),
+    );
     for (const isNew of [true, false]) {
       for (const model of ['opus', 'sonnet', 'claude-haiku-5-5']) {
         const a = buildArgs('sid', isNew, { model, effort: 'low' });
         const p = a[a.indexOf('--append-system-prompt') + 1]!;
-        expect(p).toBe(`${PATH_PROMPT} ${MODE_PROMPT}`);
-        expect(p).not.toMatch(/[\r\n]/); // .cmd 经 cmd.exe 转发时换行会截断命令行
+        expect(p).toBe(baseExpected);
       }
     }
     const denied = buildArgs('sid', true, { model: 'sonnet', effort: 'low' }, { permissions: { deny: ['EnterPlanMode'] } });
-    expect(denied[denied.indexOf('--append-system-prompt') + 1]).toBe(PATH_PROMPT);
-    expect(PATH_PROMPT).toContain('[filename](path)');
-    expect(PATH_PROMPT).toContain('```powershell');
-    expect(PATH_PROMPT).not.toMatch(/delegat|subagent|sonnet/i);
-    expect(MODE_PROMPT).toContain('EnterPlanMode');
-    expect(MODE_PROMPT).not.toMatch(/[\r\n]|cosyee/i);
+    const deniedPrompt = denied[denied.indexOf('--append-system-prompt') + 1]!;
+    expect(deniedPrompt).toBe(
+      joinPromptSegments(
+        assembleMainPrompt({ planMode: false, intentTools: false, delegate: null, global: '', caveman: null, peer: '', report: '' }),
+      ),
+    );
+    expect(deniedPrompt).not.toContain('计划模式');
+    expect(deniedPrompt).not.toContain('方案格式');
+    expect(REPLY_PROMPT).toContain('[文件名](路径)');
+    expect(REPLY_PROMPT).toContain('```powershell');
+    expect(REPLY_PROMPT).not.toMatch(/delegat|subagent|sonnet/i);
+    expect(WORK_PROMPT.planNoIntent).toContain('计划模式');
+    expect(WORK_PROMPT.planNoIntent).not.toMatch(/cosyee/i);
+    // flattenSystemPrompt=true 时换行全部压成空格（Windows .cmd/.bat 兜底）
+    const flat = buildArgs('sid', true, { model: 'sonnet', effort: 'low' }, {}, { flattenSystemPrompt: true });
+    expect(flat[flat.indexOf('--append-system-prompt') + 1]!).not.toMatch(/[\r\n]/);
   });
   it('权限模式：缺省 / auto 为 bypassPermissions，plan 为 plan；始终带 --permission-prompt-tool stdio', () => {
     const val = (a: string[], f: string) => a[a.indexOf(f) + 1];
@@ -1233,59 +1247,48 @@ ${HANDOFF_BLOCK}`);
 });
 
 describe('delegate（cosyee MCP）', () => {
-  it('buildArgs delegate：带 --mcp-config 与追加提示词；delegatePrompt 为空串时只挂 MCP 不加委派提示词；默认不带', () => {
-    const full = delegatePrompt(new Set(['research', 'verify', 'implement', 'ui-review']));
+  it('buildArgs delegate：带 --mcp-config 与追加提示词；delegatePrompt 为 null 时只挂 MCP 不加委派提示词；默认不带', () => {
+    const full = delegatePrompt(new Set(['research', 'verify', 'implement']));
+    const base = joinPromptSegments(
+      assembleMainPrompt({ planMode: true, intentTools: false, delegate: null, global: '', caveman: null, peer: '', report: '' }),
+    );
     const a = buildArgs('sid', true, cfg, {}, { delegate: true });
     expect(JSON.parse(a[a.indexOf('--mcp-config') + 1]!)).toEqual({ mcpServers: { cosyee: { type: 'sdk', name: 'cosyee' } } });
     const p = a[a.indexOf('--append-system-prompt') + 1]!;
-    expect(p).toBe(`${PATH_PROMPT} ${MODE_PROMPT} ${full}`);
-    expect(p).not.toContain('\n');
-    const b = buildArgs('sid', true, cfg, {}, { delegate: true, delegatePrompt: '' });
+    expect(p).toBe(`${base}\n\n${full}`);
+    const b = buildArgs('sid', true, cfg, {}, { delegate: true, delegatePrompt: null });
     expect(b).toContain('--mcp-config');
-    expect(b[b.indexOf('--append-system-prompt') + 1]).toBe(`${PATH_PROMPT} ${MODE_PROMPT}`);
+    expect(b[b.indexOf('--append-system-prompt') + 1]).toBe(base);
     expect(buildArgs('sid', true, cfg)).not.toContain('--mcp-config');
   });
-  it('delegatePrompt：按启用类型生成分工句，单行、无禁止词', () => {
-    const full = delegatePrompt(new Set(['research', 'verify', 'implement', 'ui-review']));
-    expect(full).not.toMatch(/[\r\n]/);
+  it('delegatePrompt：按启用类型生成中文分工句，无禁止词', () => {
+    const full = delegatePrompt(new Set(['research', 'verify', 'implement']));
+    expect(full).toContain('【委派】');
     expect(full).toContain('mcp__cosyee__delegate');
-    expect(full).toContain('without waiting for the user to ask');
-    expect(full).toContain('Investigation goes to agent research, running and checking to verify, changes to implement; before dispatching implement, establish the facts with research and put its file:line findings into the implement task.');
-    expect(full).toContain('Do visual UI work yourself following the ui-design skill');
-    expect(full).toContain('Agent ui-review is optional');
+    expect(full).toContain(
+      '- 分派：主动用 mcp__cosyee__delegate；调研派 research，运行检查派 verify，改动派 implement；派 implement 前把 research 的 file:line 结论写进任务；互不依赖的并行。',
+    );
+    expect(full).toContain('ui-design skill');
     expect(full).not.toMatch(/Antigravity|Gemini|\bagy\b|Claude|subagent|sonnet|opus|haiku|effort/i);
     expect(full).not.toMatch(/delegate_(result|stop|status|agents)|result_id|conversation_id|background/);
     expect(buildArgs('sid', true, cfg, {}, { delegate: true }).join(' ').length).toBeLessThan(8191);
 
-    const coreThree = delegatePrompt(new Set(['research', 'verify', 'implement']));
-    expect(coreThree).not.toMatch(/delegate_(send|result|stop|status|agents)|result_id|conversation_id|background/);
-    expect(coreThree).toContain('Do visual UI work yourself following the ui-design skill');
-    expect(coreThree).not.toContain('ui-review');
-
     const noResearch = delegatePrompt(new Set(['verify', 'implement']));
-    expect(noResearch).toContain('Running and checking go to agent verify, changes to implement.');
-    expect(noResearch).not.toContain('before dispatching implement');
-    expect(noResearch).not.toMatch(/[\r\n]/);
+    expect(noResearch).toContain('运行检查派 verify，改动派 implement；互不依赖的并行。');
+    expect(noResearch).not.toContain('派 implement 前');
 
     const noImpl = delegatePrompt(new Set(['research', 'verify']));
-    expect(noImpl).toContain('Investigation goes to agent research, running and checking to verify.');
-    expect(noImpl).not.toContain('before dispatching implement');
+    expect(noImpl).toContain('调研派 research，运行检查派 verify；互不依赖的并行。');
+    expect(noImpl).not.toContain('派 implement 前');
 
     const onlyImpl = delegatePrompt(new Set(['implement']));
-    expect(onlyImpl).toContain('Changes go to agent implement.');
-    expect(onlyImpl).not.toContain('before dispatching implement');
-
-    const onlyUiReview = delegatePrompt(new Set(['ui-review']));
-    expect(onlyUiReview).toContain('Do visual UI work yourself following the ui-design skill');
-    expect(onlyUiReview).toContain('Agent ui-review is optional');
-    expect(onlyUiReview).not.toMatch(/[\r\n]/);
+    expect(onlyImpl).toContain('改动派 implement；互不依赖的并行。');
+    expect(onlyImpl).not.toContain('派 implement 前');
 
     const none = delegatePrompt(new Set());
-    expect(none).not.toContain('Investigation goes to');
-    expect(none).not.toContain('before dispatching implement');
-    expect(none).not.toContain('ui-review');
-    expect(none).toContain('You keep all final judgments.');
-    expect(none).not.toMatch(/[\r\n]/);
+    expect(none).toContain('- 分派：主动用 mcp__cosyee__delegate；互不依赖的并行。');
+    expect(none).not.toContain('调研派 research');
+    expect(none).not.toContain('派 implement 前');
   });
   it('委派模式下关闭 research 后 desiredDelegatePrompt 变化触发 resetPending', async () => {
     let delegateDisabled: string[] = [];
@@ -1300,7 +1303,7 @@ describe('delegate（cosyee MCP）', () => {
     anyR.disabledAgents = (m: string) => (m === 'delegate' ? delegateDisabled : []);
     anyR.request = async () => ({});
     const { captureInputs } = await import('./claude/startInputs.js');
-    const startPrompt = delegatePrompt(new Set(['research', 'verify', 'implement', 'ui-review']));
+    const startPrompt = delegatePrompt(new Set(['research', 'verify', 'implement']));
     anyR.startBaseDeny = [];
     anyR.startMode = 'delegate';
     anyR.startDelegatePrompt = startPrompt;
@@ -1314,46 +1317,63 @@ describe('delegate（cosyee MCP）', () => {
     delegateDisabled = ['research'];
     await r.liveApply([], 'p1');
     expect(r.resetPending).toBe(true);
-    expect(anyR.desiredDelegatePrompt).toBe(delegatePrompt(new Set(['verify', 'implement', 'ui-review'])));
+    expect(anyR.desiredDelegatePrompt).toBe(delegatePrompt(new Set(['verify', 'implement'])));
   });
 
   it('buildArgs 拼接 globalPrompt；未传或空串时保持原样', () => {
     const cfg = { model: 'sonnet', effort: 'medium' } as const;
+    const baseExpected = joinPromptSegments(
+      assembleMainPrompt({ planMode: true, intentTools: false, delegate: null, global: '', caveman: null, peer: '', report: '' }),
+    );
     const base = buildArgs('sid', true, cfg);
-    const basePrompt = base[base.indexOf('--append-system-prompt') + 1];
-    expect(basePrompt).toBe(`${PATH_PROMPT} ${MODE_PROMPT}`);
+    expect(base[base.indexOf('--append-system-prompt') + 1]).toBe(baseExpected);
 
-    const withGlobal = buildArgs('sid', true, cfg, {}, { globalPrompt: '用户全局偏好：\n- 简洁回复' });
-    expect(withGlobal[withGlobal.indexOf('--append-system-prompt') + 1]).toBe(`${PATH_PROMPT} ${MODE_PROMPT} 用户全局偏好：\n- 简洁回复`);
+    const withGlobal = buildArgs('sid', true, cfg, {}, { globalPrompt: '【用户偏好】\n- 简洁回复' });
+    expect(withGlobal[withGlobal.indexOf('--append-system-prompt') + 1]).toBe(`${baseExpected}\n\n【用户偏好】\n- 简洁回复`);
 
-    const withBoth = buildArgs('sid', true, cfg, {}, { delegate: true, delegatePrompt: 'DEL', globalPrompt: 'GLOB' });
-    expect(withBoth[withBoth.indexOf('--append-system-prompt') + 1]).toBe(`${PATH_PROMPT} ${MODE_PROMPT} DEL GLOB`);
+    const delSet = new Set(['research']);
+    const withBoth = buildArgs('sid', true, cfg, {}, { delegate: true, delegatePrompt: { enabled: delSet, template: guidanceTemplate() }, globalPrompt: 'GLOB' });
+    expect(withBoth[withBoth.indexOf('--append-system-prompt') + 1]).toBe(
+      `${baseExpected}\n\n${delegatePrompt(delSet)}\n\nGLOB`,
+    );
 
     const withEmpty = buildArgs('sid', true, cfg, {}, { globalPrompt: '' });
-    expect(withEmpty[withEmpty.indexOf('--append-system-prompt') + 1]).toBe(`${PATH_PROMPT} ${MODE_PROMPT}`);
+    expect(withEmpty[withEmpty.indexOf('--append-system-prompt') + 1]).toBe(baseExpected);
   });
 
-  it('buildArgs 拼接 cavemanPrompt：关闭/空串不追加，lite/full 追加在 globalPrompt 之后', async () => {
-    const { cavemanPrompt } = await import('./toolkit/caveman.js');
+  it('buildArgs 拼接 caveman：关闭/null 不追加，lite/full 并入【回复】块', async () => {
+    const { cavemanLine } = await import('./toolkit/caveman.js');
     const cfg = { model: 'sonnet', effort: 'medium' } as const;
-    const off = buildArgs('sid', true, cfg, {}, { cavemanPrompt: '' });
-    expect(off[off.indexOf('--append-system-prompt') + 1]).toBe(`${PATH_PROMPT} ${MODE_PROMPT}`);
+    const baseExpected = joinPromptSegments(
+      assembleMainPrompt({ planMode: true, intentTools: false, delegate: null, global: '', caveman: null, peer: '', report: '' }),
+    );
+    const off = buildArgs('sid', true, cfg, {}, { caveman: null });
+    expect(off[off.indexOf('--append-system-prompt') + 1]).toBe(baseExpected);
 
-    const lite = buildArgs('sid', true, cfg, {}, { globalPrompt: 'GLOB', cavemanPrompt: cavemanPrompt('lite') });
-    expect(lite[lite.indexOf('--append-system-prompt') + 1]).toBe(`${PATH_PROMPT} ${MODE_PROMPT} GLOB ${cavemanPrompt('lite')}`);
+    const lite = buildArgs('sid', true, cfg, {}, { globalPrompt: 'GLOB', caveman: 'lite' });
+    const litePrompt = lite[lite.indexOf('--append-system-prompt') + 1]!;
+    expect(litePrompt).toContain(`${REPLY_PROMPT}\n${cavemanLine('lite')}`);
+    expect(litePrompt.endsWith('\n\nGLOB')).toBe(true);
 
-    const full = buildArgs('sid', true, cfg, {}, { cavemanPrompt: cavemanPrompt('full') });
-    expect(full[full.indexOf('--append-system-prompt') + 1]).toBe(`${PATH_PROMPT} ${MODE_PROMPT} ${cavemanPrompt('full')}`);
+    const full = buildArgs('sid', true, cfg, {}, { caveman: 'full' });
+    expect(full[full.indexOf('--append-system-prompt') + 1]).toContain(`${REPLY_PROMPT}\n${cavemanLine('full')}`);
   });
 
-  it('buildArgs 拼接 peerPrompt：空串不追加，非空追加在 --append-system-prompt 末尾', () => {
+  it('buildArgs 拼接 peerPrompt：空串不追加，非空追加在用户偏好之后', () => {
     const cfg = { model: 'sonnet', effort: 'medium' } as const;
+    const baseExpected = joinPromptSegments(
+      assembleMainPrompt({ planMode: true, intentTools: false, delegate: null, global: '', caveman: null, peer: '', report: '' }),
+    );
     const off = buildArgs('sid', true, cfg, {}, { peerPrompt: '' });
-    expect(off[off.indexOf('--append-system-prompt') + 1]).toBe(`${PATH_PROMPT} ${MODE_PROMPT}`);
+    expect(off[off.indexOf('--append-system-prompt') + 1]).toBe(baseExpected);
 
     const peerText = '本会话的消息来自 mac-a 上的 agent 委派，不是本机用户直接输入；你每一轮的最后一条回复会自动作为结果送回对方，请在结尾给出完整结论。';
-    const on = buildArgs('sid', true, cfg, {}, { globalPrompt: 'GLOB', cavemanPrompt: 'CAVE', peerPrompt: peerText });
-    expect(on[on.indexOf('--append-system-prompt') + 1]).toBe(`${PATH_PROMPT} ${MODE_PROMPT} GLOB CAVE ${peerText}`);
+    const on = buildArgs('sid', true, cfg, {}, { globalPrompt: 'GLOB', caveman: 'lite', peerPrompt: peerText });
+    expect(on[on.indexOf('--append-system-prompt') + 1]).toBe(
+      joinPromptSegments(
+        assembleMainPrompt({ planMode: true, intentTools: false, delegate: null, global: 'GLOB', caveman: 'lite', peer: peerText, report: '' }),
+      ),
+    );
   });
 
   it('global.md 改动后 resetPending 为真，markInputsChanged 更新 liveChangedAt', async () => {

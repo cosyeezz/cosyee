@@ -13,7 +13,7 @@ import { Sessions } from './sessions.js';
 import { DotState } from './state.js';
 import { ToolProfiles } from './toolProfiles.js';
 import { setUserAssetsRoot } from './evolve/userAssets.js';
-import { cavemanPrompt } from './toolkit/caveman.js';
+import type { CavemanLevel } from './toolkit/caveman.js';
 import { StateStore } from './workspaces.js';
 
 const CFG: SessionConfig = { model: 'sonnet', effort: 'medium' };
@@ -175,7 +175,7 @@ function makeContextUsage(autoCompactThreshold: number | undefined = 100_000, to
   };
 }
 
-function setup(extraEnv: Record<string, string> = {}, extraOpts: { cavemanPrompt?: () => string } = {}): TestEnv {
+function setup(extraEnv: Record<string, string> = {}, extraOpts: { cavemanLevel?: () => CavemanLevel | null } = {}): TestEnv {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-cflow-'));
   const claudeDir = path.join(tmp, 'claude');
   vi.stubEnv('CLAUDE_CONFIG_DIR', claudeDir);
@@ -236,7 +236,7 @@ function setup(extraEnv: Record<string, string> = {}, extraOpts: { cavemanPrompt
     claudePath,
     now: () => env.now,
     extraEnv: () => ({ FAKE_LOG: logFile, FAKE_SESSION_DIR: fakeSessionDir, ...extraEnv }),
-    ...(extraOpts.cavemanPrompt ? { cavemanPrompt: extraOpts.cavemanPrompt } : {}),
+    ...(extraOpts.cavemanLevel ? { cavemanLevel: extraOpts.cavemanLevel } : {}),
     timings: { idleMs: 60_000, probeIdleMs: 60_000, interruptKillMs: 2000 },
   });
   env.manager.addClient(env.client);
@@ -727,7 +727,7 @@ describe('动态压缩流水线（Step 6）', () => {
       const secondAppendIdx = second.argv.indexOf('--append-system-prompt');
       expect(secondAppendIdx).toBeGreaterThan(-1);
       const secondAppend = second.argv[secondAppendIdx + 1]!;
-      expect(secondAppend).toContain('用户全局偏好：');
+      expect(secondAppend).toContain('【用户偏好】');
       expect(secondAppend).toContain('- 全局偏好新规则');
       expect(secondAppend).not.toContain('仅子代理可见');
     } finally {
@@ -739,7 +739,7 @@ describe('动态压缩流水线（Step 6）', () => {
   it('回复精简（caveman）切换 → onGlobalInjectionChanged 标记 resetPending → 压缩后重建带上新档位规则', async () => {
     let enabled = false;
     let level: 'lite' | 'full' = 'lite';
-    const env = (active = setup({}, { cavemanPrompt: () => (enabled ? cavemanPrompt(level) : '') }));
+    const env = (active = setup({}, { cavemanLevel: () => (enabled ? level : null) }));
     const sid = randomUUID();
     const mgr = env.manager as unknown as {
       contextCache: Map<string, ContextUsage>;
@@ -763,7 +763,8 @@ describe('动态压缩流水线（Step 6）', () => {
     expect(env.spawnLogs()).toHaveLength(1);
     const first = env.spawnLogs()[0]!;
     const firstAppend = first.argv[first.argv.indexOf('--append-system-prompt') + 1]!;
-    expect(firstAppend).not.toContain('回复精简模式');
+    expect(firstAppend).not.toContain('- 精简：');
+    expect(firstAppend).not.toContain('- 极简：');
 
     // 开启 caveman（full 档）并通知 manager → resetPending = true，不立即重启
     env.now += 1000;
@@ -797,8 +798,8 @@ describe('动态压缩流水线（Step 6）', () => {
     expect(second.pid).not.toBe(first.pid);
     expect(second.argv).toContain('--resume');
     const secondAppend = second.argv[second.argv.indexOf('--append-system-prompt') + 1]!;
-    expect(secondAppend).toContain('回复精简模式（full）：');
-    expect(secondAppend).toContain('用短句；上下文清楚时可省略主语，可用碎句。');
+    expect(secondAppend).toContain('- 极简：');
+    expect(secondAppend).toContain('用短句，上下文清楚时可省略主语、可用碎句');
   }, 15_000);
 
   it('resetAll / stopAccounts / forgetSession 清理 advisors、announced 与 compactFlows', async () => {

@@ -7,7 +7,7 @@ import { PassThrough } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { PackManager } from '../pack/manager.js';
 import { createCtx7PartLogin, readCtx7Credentials, resolveCtx7Entry } from './ctx7Part.js';
-import { cavemanPrompt } from './caveman.js';
+import { cavemanLine } from './caveman.js';
 import { toolkitPack, transformFindDocs } from './pack.js';
 import { ensureToolkitPlugin } from './skill.js';
 
@@ -92,11 +92,11 @@ describe('toolkitPack 与 find-docs transform', () => {
     expect(toolkitPack.commands).toEqual({ ctx7: { npm: ['ctx7'] } });
   });
 
-  it('cavemanPrompt 返回 lite / full 对应规则', () => {
-    expect(cavemanPrompt('lite')).toContain('回复精简模式（lite）：');
-    expect(cavemanPrompt('lite')).toContain('句子保持完整，主语和指代清楚。');
-    expect(cavemanPrompt('full')).toContain('回复精简模式（full）：');
-    expect(cavemanPrompt('full')).toContain('用短句；上下文清楚时可省略主语，可用碎句。');
+  it('cavemanLine 返回 lite / full 对应规则行', () => {
+    expect(cavemanLine('lite')).toMatch(/^- 精简：/);
+    expect(cavemanLine('lite')).toContain('句子完整，指代清楚');
+    expect(cavemanLine('full')).toMatch(/^- 极简：/);
+    expect(cavemanLine('full')).toContain('用短句，上下文清楚时可省略主语、可用碎句');
   });
 
   it('改写 npx ctx7@latest / npx ctx7，删掉全局安装段落，替换 login 指引', () => {

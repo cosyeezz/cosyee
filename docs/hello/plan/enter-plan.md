@@ -13,7 +13,7 @@ paths:
 
 主会话在 `auto`（CLI `bypassPermissions`）下，模型主动调用 `EnterPlanMode` 时的确认与模式同步链路：
 
-- **系统提示（`runner.ts`）**：导出 `MODE_PROMPT`，仅当 `EnterPlanMode` 未在 `extraSettings.permissions.deny` 中停用时，在 `buildArgs` 中紧跟 `PATH_PROMPT` 追加进 `--append-system-prompt`。指导模型：修复类请求直接排查并修复；讨论与开放性问题用普通文字给出判断和推荐，避免每轮结尾都向用户提问；并告知计划模式里没有向用户提问的工具、进去只能直接出方案，需确认的点先用文字沟通清楚，方向清楚后直接调用 `EnterPlanMode`（evolve skill 第三节同此要求）。
+- **系统提示（`assemble.ts` / `runner.ts`）**：`assembleMainPrompt` 的【工作方式】块（`WORK_PROMPT`）按 `planMode = !isDenied(extraSettings, 'EnterPlanMode')` 与 `intentTools` 开关拼接计划模式与方案格式行，经 `buildArgs` 传入 `--append-system-prompt`。指导模型：改代码/配置工作（含修复）直接进入计划模式写方案（几行以内的小改跳过），不为澄清而进入，方案被打回还在讨论时先文字讨论再重新提交。
 - **PreToolUse 钩子（`runner.ts`）**：启动时注册匹配 `EnterPlanMode` 的 `ENTER_PLAN_HOOK_ID`（`enter-plan-confirm`）。主线程在非 `plan` 模式、未排空且未被 gate 拦截时，返回 `permissionDecision: 'ask'`，促使 CLI 在 `bypassPermissions` 下发出 `can_use_tool`；子代理、已是 `plan`、排空中或被 gate 停用时返回 `{}` 不干预。
 - **确认与状态同步（`runner.ts` / `promptStore.ts` / `manager.ts`）**：
   - `onCanUseTool` 将 `EnterPlanMode` 转为 `PendingPrompt` 的 `kind: 'enterPlan'`，持久化到 `PromptStore`（重启后恢复为 `stale: true` 并由 `formatStalePromptReply` 续接）。

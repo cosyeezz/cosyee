@@ -62,3 +62,14 @@ export interface SystemPromptView {
   /** 按时间先后，最后一个是当前版本 */
   versions: SystemPromptVersion[];
 }
+
+export type PromptSourceKind = 'factory' | 'user' | 'code' | 'backend';
+export type PromptEditable = 'evolve' | 'direct' | 'code' | 'backend';
+export interface PromptSegment {
+  id: string;
+  title: string;
+  text: string;
+  source: { kind: PromptSourceKind; ref: string };
+  condition?: string;
+  editable: PromptEditable;
+}

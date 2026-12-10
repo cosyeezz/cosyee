@@ -1,12 +1,6 @@
-// 主会话系统提示词切段：先按已知的本应用追加段定位，剩余部分是 CLI 内置，按行首「# 」一级标题切。
-import type { SpSegment, SystemPromptVersion } from '@cosyee/shared';
+// 主会话系统提示词切段：先按 assembleMainPrompt 产出的各段定位，剩余部分是 CLI 内置，按行首「# 」一级标题切。
+import type { PromptSegment, SpSegment, SpSource, SystemPromptVersion } from '@cosyee/shared';
 import {
-  APP_GUIDANCE_DESC,
-  APP_MODE_DESC,
-  APP_PATH_DESC,
-  APP_PEER_DESC,
-  APP_REPORT_DESC,
-  APP_REPORT_TITLE,
   CLI_HEADINGS,
   CLI_INTRO,
   langOf,
@@ -15,19 +9,7 @@ import {
   USER_GLOBAL_TITLE,
 } from './describe.js';
 
-/** 本应用当前会追加到系统提示的各段原文（空串 = 未启用） */
-export interface AppParts {
-  path?: string;
-  mode?: string;
-  guidance?: string;
-  global?: string;
-  caveman?: string;
-  peer?: string;
-  /** 提示词尾部的问题上报段（开启自我优化时） */
-  report?: string;
-}
-
-const GLOBAL_MARK = '用户全局偏好：';
+const GLOBAL_MARKS = ['【用户偏好】', '用户全局偏好：'] as const;
 const CAVEMAN_MARK = '回复精简模式';
 
 interface Hit {
@@ -36,20 +18,20 @@ interface Hit {
   seg: Omit<SpSegment, 'text' | 'start'>;
 }
 
-const APP_DEFS: Array<{
-  key: keyof AppParts;
-  seg: Omit<SpSegment, 'text' | 'lang' | 'start'>;
-  /** 精确子串找不到时，用开头标志定位到段尾 */
-  mark?: string;
-}> = [
-  { key: 'path', seg: { id: 'app:path', title: '文件引用约定', source: 'app', channel: 'system', descZh: APP_PATH_DESC } },
-  { key: 'mode', seg: { id: 'app:mode', title: '计划模式约定', source: 'app', channel: 'system', descZh: APP_MODE_DESC } },
-  { key: 'guidance', seg: { id: 'app:guidance', title: '委派指引', source: 'app', channel: 'system', descZh: APP_GUIDANCE_DESC } },
-  { key: 'global', mark: GLOBAL_MARK, seg: { id: 'user:global', title: USER_GLOBAL_TITLE, source: 'user', channel: 'system' } },
-  { key: 'caveman', mark: CAVEMAN_MARK, seg: { id: 'user:caveman', title: USER_CAVEMAN_TITLE, source: 'user', channel: 'system' } },
-  { key: 'peer', seg: { id: 'app:peer', title: '跨机委派说明', source: 'app', channel: 'system', descZh: APP_PEER_DESC } },
-  { key: 'report', seg: { id: 'app:report', title: APP_REPORT_TITLE, source: 'app', channel: 'system', descZh: APP_REPORT_DESC } },
-];
+const SEG_ID_MAP: Readonly<Record<string, string>> = {
+  'main:reply': 'app:reply',
+  'main:work': 'app:work',
+  'main:delegate': 'app:guidance',
+  'main:global': 'user:global',
+  'main:peer': 'app:peer',
+  'main:report': 'app:report',
+};
+
+function spMetaOf(seg: PromptSegment): Omit<SpSegment, 'text' | 'lang' | 'start'> {
+  const source: SpSource = seg.source.kind === 'user' ? 'user' : 'app';
+  const id = SEG_ID_MAP[seg.id] ?? seg.id;
+  return { id, title: seg.title, source, channel: 'system' };
+}
 
 /** Windows 下 .cmd 转发会把换行压成空格，两种形态都试 */
 function findPart(full: string, part: string): [number, number] | null {
@@ -60,26 +42,49 @@ function findPart(full: string, part: string): [number, number] | null {
   return null;
 }
 
-function locateApp(full: string, app: AppParts): Hit[] {
+function findFirstMark(full: string, marks: readonly string[]): number {
+  let best = -1;
+  for (const m of marks) {
+    const i = full.indexOf(m);
+    if (i >= 0 && (best < 0 || i < best)) best = i;
+  }
+  return best;
+}
+
+function locateApp(full: string, app: readonly PromptSegment[]): Hit[] {
   const hits: Hit[] = [];
-  const pending: Array<{ def: (typeof APP_DEFS)[number]; start: number }> = [];
-  for (const def of APP_DEFS) {
-    const part = app[def.key];
-    const exact = part ? findPart(full, part) : null;
+  const pending: Array<{ seg: Omit<SpSegment, 'text' | 'lang' | 'start'>; start: number }> = [];
+  let globalHit = false;
+  for (const item of app) {
+    if (!item.text) continue;
+    const meta = spMetaOf(item);
+    const exact = findPart(full, item.text);
     if (exact) {
-      hits.push({ start: exact[0], end: exact[1], seg: { ...def.seg, lang: langOf(full.slice(exact[0], exact[1])) } });
-    } else if (def.mark) {
-      // 当前值与当时值不同：按开头标志定位，段尾待定
-      const i = full.indexOf(def.mark);
-      if (i >= 0) pending.push({ def, start: i });
+      if (item.id === 'main:global') globalHit = true;
+      hits.push({ start: exact[0], end: exact[1], seg: { ...meta, lang: langOf(full.slice(exact[0], exact[1])) } });
+    } else if (item.id === 'main:global') {
+      const i = findFirstMark(full, GLOBAL_MARKS);
+      if (i >= 0) {
+        globalHit = true;
+        pending.push({ seg: meta, start: i });
+      }
     }
+  }
+  // 历史记录里有全局偏好或旧版独立精简模式段，即使当前配置已关闭也尽量按开头标志切出
+  if (!globalHit) {
+    const gi = findFirstMark(full, GLOBAL_MARKS);
+    if (gi >= 0) pending.push({ seg: { id: 'user:global', title: USER_GLOBAL_TITLE, source: 'user', channel: 'system' }, start: gi });
+  }
+  const ci = full.indexOf(CAVEMAN_MARK);
+  if (ci >= 0) {
+    pending.push({ seg: { id: 'user:caveman', title: USER_CAVEMAN_TITLE, source: 'user', channel: 'system' }, start: ci });
   }
   const starts = [...hits.map((h) => h.start), ...pending.map((p) => p.start)].sort((a, b) => a - b);
   for (const p of pending) {
     if (hits.some((h) => p.start >= h.start && p.start < h.end)) continue;
     const next = starts.find((s) => s > p.start);
     const end = next ?? full.length;
-    hits.push({ start: p.start, end, seg: { ...p.def.seg, lang: 'zh' } });
+    hits.push({ start: p.start, end, seg: { ...p.seg, lang: 'zh' } });
   }
   hits.sort((a, b) => a.start - b.start);
   // 去掉重叠（保留先出现的）
@@ -112,7 +117,7 @@ function slug(s: string): string {
  * 把一份完整系统提示词切成段。app 里的各段按精确子串查找，找不到就跳过；
  * 余下部分是 CLI 内置：第一个标题之前是开场段，之后每个一级标题一段。
  */
-export function splitSystemPrompt(full: string, app: AppParts = {}): SpSegment[] {
+export function splitSystemPrompt(full: string, app: readonly PromptSegment[] = []): SpSegment[] {
   const hits = locateApp(full, app);
   const segs: Array<Omit<SpSegment, 'start'>> = [];
   const used = new Set<string>();
@@ -177,11 +182,6 @@ export function withStarts(full: string, segs: Array<Omit<SpSegment, 'start'>>):
   });
 }
 
-export function makeVersion(hash: string, at: number | null, full: string, app: AppParts): SystemPromptVersion {
+export function makeVersion(hash: string, at: number | null, full: string, app: readonly PromptSegment[]): SystemPromptVersion {
   return { hash, at, segments: splitSystemPrompt(full, app), text: full, chars: full.length };
-}
-
-/** 没有落盘记录时，按当前配置重拼本应用追加的段（顺序同 runner buildArgs） */
-export function reconstructAppParts(app: AppParts): string {
-  return [app.path, app.mode, app.guidance, app.global, app.caveman, app.peer, app.report].filter(Boolean).join(' ');
 }

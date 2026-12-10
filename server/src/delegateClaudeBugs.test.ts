@@ -89,9 +89,8 @@ process.stdin.on('end', () => {
     const parsed = JSON.parse(res.response) as { args: string[] };
     const idx = parsed.args.indexOf('--append-system-prompt');
     expect(idx).toBeGreaterThanOrEqual(0);
-    // 子代理角色说明拼在前面（cmd 下换行压平），危险字符原样保留在末尾
-    expect(parsed.args[idx + 1]!.endsWith(dangerousPrompt)).toBe(true);
-    expect(parsed.args[idx + 1]!.length).toBeGreaterThan(dangerousPrompt.length);
+    // 危险字符原样保留且不触发命令注入
+    expect(parsed.args[idx + 1]).toBe(dangerousPrompt);
   });
 
   it('Bug 1b: findClaude 在 Windows PATH 条目带双引号时仍能找到 claude', () => {

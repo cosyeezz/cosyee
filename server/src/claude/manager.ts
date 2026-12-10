@@ -75,8 +75,11 @@ import { type Announced, PLAN_APPROVED_NOTE } from './notices.js';
 import { type PersistedPrompt, PromptStore, sanitizeQuestions, toPendingPrompt } from './promptStore.js';
 import { TranslationStore } from '../translate/store.js';
 import { QueueStore, toQueueItems, type QueuedMessage } from './queueStore.js';
-import { type AgentDefaults, type DrainReason, delegatePrompt, isDenied, MODE_PROMPT, PATH_PROMPT, reportPrompt, Runner, type RunnerStopInfo, type RunnerTimings, type TurnEndInfo, validateConfig } from './runner.js';
-import type { AppParts } from '../systemPrompt/segments.js';
+import { type AgentDefaults, type DrainReason, isDenied, reportPrompt, Runner, type RunnerStopInfo, type RunnerTimings, type TurnEndInfo, validateConfig } from './runner.js';
+import type { PromptSegment } from '@cosyee/shared';
+import { guidanceTemplate } from '../delegate/texts.js';
+import { assembleMainPrompt } from '../systemPrompt/assemble.js';
+import type { CavemanLevel } from '../toolkit/caveman.js';
 import { readGlobalInjection } from '../hello/global.js';
 
 /** 宿主暂存、等压缩完成后再投递的用户消息 */
@@ -170,7 +173,7 @@ export interface ManagerOptions {
   /** 工具包 RTK 可执行文件（已安装且开启时），主会话 Bash 用它改写命令 */
   rtkBin?: () => string | null;
   /** 工具包「回复精简」规则文本（开启时返回对应档位的提示词，关闭时返回空串） */
-  cavemanPrompt?: () => string;
+  cavemanLevel?: () => CavemanLevel | null;
   /** Kiro 账号每轮结束回调（账本用，内部节流查余额，不阻塞） */
   onKiroTurnEnd?: (accountId: string) => void;
   /** 查询 Codex 账号计费类型（账本用；不传默认 'subscription'） */
@@ -730,7 +733,7 @@ export class Manager {
   private readonly sourceMode: boolean;
   private readonly extraEnv: (() => Record<string, string>) | undefined;
   private readonly rtkBin: (() => string | null) | undefined;
-  private readonly cavemanPrompt: (() => string) | undefined;
+  private readonly cavemanLevel: (() => CavemanLevel | null) | undefined;
   private readonly onKiroTurnEnd: ((accountId: string) => void) | undefined;
   private readonly codexAccountKind: ((accountId: string) => LedgerAccountKind) | undefined;
   private readonly piAccountKind: ((accountId: string) => LedgerAccountKind) | undefined;
@@ -810,7 +813,7 @@ export class Manager {
     this.sourceMode = !!opts.sourceMode;
     this.extraEnv = opts.extraEnv;
     this.rtkBin = opts.rtkBin;
-    this.cavemanPrompt = opts.cavemanPrompt;
+    this.cavemanLevel = opts.cavemanLevel;
     this.queueStore = opts.queues ?? (opts.dots?.stateDir ? new QueueStore(opts.dots.stateDir) : undefined);
     this.promptStore = opts.prompts ?? (opts.dots?.stateDir ? new PromptStore(opts.dots.stateDir) : undefined);
     this.translationStore = opts.translations ?? (opts.dots?.stateDir ? new TranslationStore(opts.dots.stateDir) : undefined);
@@ -2937,24 +2940,24 @@ export class Manager {
    * 本应用当前会追加到系统提示词的各段（按当前配置计算，供系统提示词查看切段、无记录时重拼）。
    * 与 runner 启动时的取值可能不同（启动后改过设置），切段时找不到的段会被跳过。
    */
-  appPromptParts(id: string): AppParts {
+  appPromptParts(id: string): PromptSegment[] {
     const profile = this.profileOf(id);
-    const mode = isDenied(this.toolFlagSettings(id), 'EnterPlanMode') ? '' : MODE_PROMPT;
-    let guidance = '';
+    const planMode = !isDenied(this.toolFlagSettings(id), 'EnterPlanMode');
+    let delegate: { enabled: ReadonlySet<string>; template: string } | null = null;
     if (profile.subagents.mode !== 'native') {
       const disabled = new Set(profile.disabledAgents.delegate ?? []);
-      const core = ['research', 'verify', 'implement', 'ui-review'].filter((n) => !disabled.has(n));
-      guidance = delegatePrompt(new Set(core));
+      const core = ['research', 'verify', 'implement'].filter((n) => !disabled.has(n));
+      delegate = { enabled: new Set(core), template: guidanceTemplate() };
     }
-    return {
-      path: PATH_PROMPT,
-      mode,
-      guidance,
+    return assembleMainPrompt({
+      planMode,
+      intentTools: false,
+      delegate,
       global: readGlobalInjection('main'),
-      caveman: this.cavemanPrompt?.() ?? '',
+      caveman: this.cavemanLevel?.() ?? null,
       peer: this.peerPromptOf(id),
       report: reportPrompt(this.evolve ? this.evolve.enabled : true),
-    };
+    });
   }
 
   private peerPromptOf(id: string): string {
@@ -3032,7 +3035,7 @@ export class Manager {
       ...(this.pluginDir ? { pluginDir: this.pluginDir } : {}),
       extraEnv: () => ({ ...(this.extraEnv?.() ?? {}), COSYEE_SESSION_ID: id }),
       ...(this.rtkBin ? { rtkBin: this.rtkBin } : {}),
-      ...(this.cavemanPrompt ? { cavemanPrompt: this.cavemanPrompt } : {}),
+      ...(this.cavemanLevel ? { cavemanLevel: this.cavemanLevel } : {}),
       peerPrompt: () => this.peerPromptOf(id),
       sessionSend: (fromId, args) =>
         this.sessionSender ? this.sessionSender(fromId, args) : Promise.resolve({ ok: false as const, error: '会话间消息暂不可用' }),

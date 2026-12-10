@@ -43,8 +43,6 @@ import { safePush } from './usage/index.js';
 import { getDelegateTuning } from './tuning.js';
 import { NATIVE_SUBAGENT_TOOLS } from './mcp.js';
 import { browserCallerEnv } from '../browser/caller.js';
-import { delegateInstructions } from './prompts.js';
-import { roleText } from './texts.js';
 import { ClaudeUsageAdapter } from './usage/claudeUsage.js';
 
 const isWin = process.platform === 'win32';
@@ -469,10 +467,7 @@ export function buildClaudeDelegateArgs(
   if (effort) args.push('--effort', effort);
   if (o.systemPrompt) {
     // 续聊也要带：--resume 不会沿用上次进程的追加提示词；Windows 下 .cmd/.bat 经 cmd.exe 转发，换行会截断命令行
-    // 与其他后端一样在最前面带上执行者角色说明（delegateInstructions）；已经带了就不重复
-    const role = roleText();
-    const full = role && !o.systemPrompt.includes(role) ? delegateInstructions(o.systemPrompt) : o.systemPrompt;
-    const sp = isWin && /\.(cmd|bat)$/i.test(claudePath) ? full.replace(/[\r\n]+/g, ' ') : full;
+    const sp = isWin && /\.(cmd|bat)$/i.test(claudePath) ? o.systemPrompt.replace(/[\r\n]+/g, ' ') : o.systemPrompt;
     args.push('--append-system-prompt', sp);
   }
   if (settingsFile) args.push('--settings', settingsFile);

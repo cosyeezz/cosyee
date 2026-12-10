@@ -7,7 +7,6 @@ import { delegatePrompt } from '../claude/runner.js';
 import { agentSystemPrompt, BUILTIN_AGENTS } from './agents.js';
 import { DelegateJobs, formatProgressText } from './jobs.js';
 import { CosyeeMcp, DELEGATE_TOOLS, delegateTool, REQUEST_COMPACTION_TOOL } from './mcp.js';
-import { delegateInstructions } from './prompts.js';
 import {
   agentPromptText,
   evolveConfig,
@@ -18,7 +17,6 @@ import {
   progressTemplate,
   execIssueText,
   renderGuidance,
-  roleText,
   setOverrideIssueReporter,
   systemNotesText,
   toolOverrides,
@@ -77,7 +75,6 @@ describe('出厂文件与内置常量', () => {
   it('出厂内容全部通过加载校验，模型可见文本不含品牌名', () => {
     for (const a of BUILTIN_AGENTS) expect(`${a.prompt}\n`).toBe(readFactory(`prompts/agents/${a.name}.md`));
     systemNotesText();
-    roleText();
     guidanceTemplate();
     progressTemplate();
     toolOverrides();
@@ -87,34 +84,28 @@ describe('出厂文件与内置常量', () => {
   });
 });
 
-/** 外置之前 runner.ts 里 delegatePrompt() 的实现（更新为包含 ui-work 指引句作对照） */
-const UI_WORK_SENTENCE =
-  'Do visual UI work yourself following the ui-design skill: start with sketch wireframes so the user can pick a layout, then build direction drafts, and implement from the chosen draft; delegate screenshots, checks, and regression diffs to verify, and dispatch implement with the draft files when porting is large.';
-
-const UI_REVIEW_SENTENCE =
-  'Agent ui-review is optional: run at most one round before delivering a major redesign, passing only the target description, overview sheet path, and checklist path, and fix only broken issues and gaps you agree with.';
-
-function legacyDelegatePrompt(enabled: ReadonlySet<string>): string {
-  const head =
-    'Delegation: use mcp__cosyee__delegate proactively, without waiting for the user to ask, for research that takes more than a ' +
-    'few lookups (including tracing a bug), for running tests, builds or other checks, and for implementation you can specify up front; ' +
-    'split such work into independent tasks first. Do yourself only one- or two-call lookups, edits of a few lines, ' +
-    'and decisions that cannot be specified in advance.';
+function expectedGuidance(enabled: ReadonlySet<string>): string {
   const parts: string[] = [];
-  if (enabled.has('research')) parts.push(parts.length === 0 ? 'Investigation goes to agent research' : 'investigation to research');
-  if (enabled.has('verify')) parts.push(parts.length === 0 ? 'Running and checking go to agent verify' : 'running and checking to verify');
-  if (enabled.has('implement')) parts.push(parts.length === 0 ? 'Changes go to agent implement' : 'changes to implement');
-  const sentences: string[] = [];
+  if (enabled.has('research')) parts.push('调研派 research');
+  if (enabled.has('verify')) parts.push('运行检查派 verify');
+  if (enabled.has('implement')) parts.push('改动派 implement');
+  let routing = '';
   if (parts.length > 0) {
-    let routing = parts.join(', ');
+    let core = parts.join('，');
     if (enabled.has('research') && enabled.has('implement')) {
-      routing += '; before dispatching implement, establish the facts with research and put its file:line findings into the implement task';
+      core += '；派 implement 前把 research 的 file:line 结论写进任务';
     }
-    sentences.push(`${routing}.`);
+    routing = `${core}；`;
   }
-  sentences.push(UI_WORK_SENTENCE);
-  if (enabled.has('ui-review')) sentences.push(UI_REVIEW_SENTENCE);
-  return `${head} ${sentences.join(' ')} You keep all final judgments.`;
+  return [
+    '【委派】',
+    '你是编排者：理解意图、定方向和验收标准、分派、验收；执行交给子代理。',
+    `- 分派：主动用 mcp__cosyee__delegate；${routing}互不依赖的并行。`,
+    '- 任务：一次只问一个问题，写清交付物、验收标准（含性能等非功能要求）、停止条件。',
+    '- 自己做：一两次调用能查清的事、几行改动、需要用户拍板的决定；界面相关的活按 ui-design skill 自己做。',
+    '- 验收：对照验收标准看汇报和 diff，抽查关键处，不重做；不合格用 delegate_send 在原会话纠正。',
+    '- 纠偏：执行中收到用户纠正，先用 delegate_send 转给正在运行的相关子代理。',
+  ].join('\n');
 }
 
 const CLI = '/data/bin/cosyee-evolve';
@@ -123,12 +114,12 @@ describe('委派指引', () => {
   const names = ['research', 'verify', 'implement'];
   const subsets = Array.from({ length: 8 }, (_, m) => new Set(names.filter((_, i) => m & (1 << i))));
 
-  it('八种启用组合都与改动前逐字一致，不含问题上报句；工作区 CRLF 也一样', () => {
+  it('八种启用组合都按定稿多行渲染，不含问题上报句；工作区 CRLF 也一样', () => {
     const tpl = FACTORY_TEXTS['prompts/guidance.md']!;
     expect(tpl).not.toContain('report-issue');
     expect(tpl).not.toContain('REPORT_ISSUE');
     for (const s of subsets) {
-      const expected = legacyDelegatePrompt(s);
+      const expected = expectedGuidance(s);
       expect(renderGuidance(tpl, s)).toBe(expected);
       expect(renderGuidance(tpl.replaceAll('\n', '\r\n'), s)).toBe(expected);
       expect(expected).not.toContain(' report --');
@@ -138,28 +129,29 @@ describe('委派指引', () => {
 
   it('旧版覆盖文件里的 report-issue 分节与 {{REPORT_ISSUE}} 占位符被忽略，不让覆盖失效', () => {
     const old = readFactory('prompts/guidance.md')
-      .replace('You keep all final judgments.', 'You make the final call.\n{{REPORT_ISSUE}}')
-      .replace(/(<!-- section: ui-work -->)/, '<!-- section: report-issue -->\nRecord it with {{EVOLVE_CLI}} report.\n$1');
+      .replace('不重做；不合格用 delegate_send 在原会话纠正。', '不全部重做；不合格用 delegate_send 在原会话纠正。\n{{REPORT_ISSUE}}')
+      .replace(/(<!-- section: research -->)/, '<!-- section: report-issue -->\nRecord it with {{EVOLVE_CLI}} report.\n$1');
     write('prompts/guidance.md', old);
     const rendered = renderGuidance(guidanceTemplate(), new Set(names));
     expect(issues).toEqual([]);
-    expect(rendered).toContain('You make the final call.');
+    expect(rendered).toContain('不全部重做');
     expect(rendered).not.toContain('report');
     expect(rendered).not.toContain('{{');
   });
 
-  it('execIssueText：子代理与主会话各一版，带包装脚本路径（含空格时加引号）', () => {
+  it('execIssueText：子代理与主会话各一版，主会话首行【问题上报】、子代理首行 ## 问题上报，带包装脚本路径（含空格时加引号）', () => {
     const sub = execIssueText('sub', CLI);
     expect(sub.startsWith('## 问题上报\n')).toBe(true);
     expect(sub).toContain(`${CLI} report --point exec_issue --target <对象> --what "<现象>" --evidence "<命令与输出，或规则原文与出处>"`);
     expect(sub).toContain('对象填 skill:cosyee:<名>、tool:<工具名> 或 agent:<你的代理类型>；填错会返回可选列表。');
     expect(sub).not.toContain('delegate:guidance');
     const main = execIssueText('main', '/a b/cosyee-evolve');
+    expect(main.startsWith('【问题上报】\n')).toBe(true);
     expect(main).toContain("'/a b/cosyee-evolve' report --point exec_issue");
     expect(main).toContain('delegate:guidance，或 agent:<代理类型>（委派结果核验不通过时用它）');
   });
 
-  it('agentSystemPrompt：开关开启（传脚本路径）时末尾追加问题上报段，否则不追加；系统说明不再含「问题反馈」', () => {
+  it('agentSystemPrompt：开关开启（传脚本路径）时末尾追加问题上报段，否则不追加；通用说明不再含「问题反馈」', () => {
     const research = BUILTIN_AGENTS.find((a) => a.name === 'research')!;
     const off = agentSystemPrompt(research);
     expect(off).not.toContain('问题反馈');
@@ -170,89 +162,43 @@ describe('委派指引', () => {
     expect(FACTORY_TEXTS['prompts/system-notes.md']).not.toContain('问题反馈');
   });
 
-  it('ui-work 始终输出且单行；ui-review 开启时拼在其后', () => {
-    const tpl = FACTORY_TEXTS['prompts/guidance.md']!;
-
-    const coreWithReview = renderGuidance(tpl, new Set(['research', 'verify', 'implement', 'ui-review']));
-    expect(coreWithReview).toBe(legacyDelegatePrompt(new Set(['research', 'verify', 'implement', 'ui-review'])));
-    expect(coreWithReview).not.toMatch(/[\r\n]/);
-
-    const onlyUiReview = renderGuidance(tpl, new Set(['ui-review']));
-    expect(onlyUiReview).toBe(legacyDelegatePrompt(new Set(['ui-review'])));
-    expect(onlyUiReview).not.toMatch(/[\r\n]/);
-
-    const coreOnly = renderGuidance(tpl, new Set(['research', 'verify', 'implement']));
-    expect(coreOnly).toContain(UI_WORK_SENTENCE);
-    expect(coreOnly).not.toContain(UI_REVIEW_SENTENCE);
+  it('旧版 guidance.md（含 research-first 等旧分节）静默回退出厂默认且不上报', () => {
+    const legacy = [
+      '<!-- section: main -->',
+      'Delegation: use mcp__cosyee__delegate. {{ROUTING}}',
+      '<!-- section: research-first -->',
+      'Investigation goes to agent research',
+      '<!-- section: research-next -->',
+      'investigation to research',
+    ].join('\n');
+    write('prompts/guidance.md', `${legacy}\n`);
+    expect(guidanceTemplate()).toBe(FACTORY_TEXTS['prompts/guidance.md']);
     expect(issues).toEqual([]);
-  });
-
-  it('旧版 guidance.md 覆盖缺少 ui-work / ui-review 或仍含已废弃 ui-build 分节时校验通过并用出厂文本兜底', () => {
-    const legacyOverride = readFactory('prompts/guidance.md')
-      .replace(/\n<!-- section: ui-work -->[\s\S]*$/, '\n')
-      .replace('You keep all final judgments.', 'You make the final call.');
-    expect(legacyOverride).not.toContain('<!-- section: ui-work -->');
-    expect(legacyOverride).not.toContain('<!-- section: ui-review -->');
-
-    write('prompts/guidance.md', legacyOverride);
-    const loaded = guidanceTemplate();
-    expect(loaded).toBe(legacyOverride.replace(/\n+$/, ''));
-    expect(issues).toEqual([]);
-
-    const rendered = delegatePrompt(new Set(['research', 'verify', 'implement', 'ui-review']));
-    expect(rendered).toContain('You make the final call.');
-    expect(rendered).toContain('Do visual UI work yourself following the ui-design skill');
-    expect(rendered).toContain('Agent ui-review is optional');
-    expect(rendered).not.toMatch(/[\r\n]/);
-
-    // 旧覆盖里残留已废弃的 ui-build 分节时静默忽略，不报错，仍用出厂 ui-work / ui-review 兜底
-    const withDeprecated = `${legacyOverride}<!-- section: ui-build -->\nOld ui-build rule.\n`;
-    write('prompts/guidance.md', withDeprecated);
-    expect(guidanceTemplate()).toBe(withDeprecated.replace(/\n+$/, ''));
-    expect(issues).toEqual([]);
-    const deprecatedRendered = delegatePrompt(new Set(['ui-review']));
-    expect(deprecatedRendered).not.toContain('Old ui-build rule.');
-    expect(deprecatedRendered).toContain('Do visual UI work yourself following the ui-design skill');
-    expect(deprecatedRendered).toContain('Agent ui-review is optional');
-
-    // 只写 ui-work、缺 ui-review 时保留自定义的 ui-work，ui-review 用出厂兜底
-    const partialOverride = `${legacyOverride}<!-- section: ui-work -->\nCustom ui-work rule.\n`;
-    write('prompts/guidance.md', partialOverride);
-    expect(guidanceTemplate()).toBe(partialOverride.replace(/\n+$/, ''));
-    expect(issues).toEqual([]);
-    const partialRendered = delegatePrompt(new Set(['ui-review']));
-    expect(partialRendered).toContain('Custom ui-work rule.');
-    expect(partialRendered).toContain('Agent ui-review is optional');
+    expect(renderGuidance(legacy, new Set(names))).toBe(expectedGuidance(new Set(names)));
   });
 
   it('新版出厂文件里新增、本版本还不认识的分节整节忽略，覆盖仍生效且不上报', () => {
     const newer = readFactory('prompts/guidance.md')
-      .replace('You keep all final judgments.', 'You make the final call.')
-      .replace('<!-- section: ui-work -->', '<!-- section: future-rule -->\nRule from a newer version.\n<!-- section: ui-work -->');
+      .replace('不重做', '不全部重做')
+      .replace('<!-- section: research -->', '<!-- section: future-rule -->\nRule from a newer version.\n<!-- section: research -->');
     write('prompts/guidance.md', newer);
     expect(guidanceTemplate()).toBe(newer.replace(/\n+$/, ''));
     expect(issues).toEqual([]);
     const rendered = delegatePrompt(new Set(names));
-    expect(rendered).toContain('You make the final call.');
+    expect(rendered).toContain('不全部重做');
     expect(rendered).not.toContain('Rule from a newer version.');
-    expect(rendered).toContain('Do visual UI work yourself following the ui-design skill');
   });
 
-  it('覆盖生效且仍是单行；缺占位符或分节时退回默认并上报', () => {
-    write('prompts/guidance.md', readFactory('prompts/guidance.md').replace('You keep all final judgments.', 'You decide.\nAlways.'));
+  it('覆盖生效且 main 保留换行；缺占位符或分节时退回默认并上报', () => {
+    write('prompts/guidance.md', readFactory('prompts/guidance.md').replace('不重做', '不全部重做\n补充一行'));
     const text = delegatePrompt(new Set(names));
-    expect(text).toContain('You decide. Always.');
-    expect(text).not.toMatch(/[\r\n]/);
+    expect(text).toContain('不全部重做\n补充一行');
     expect(issues).toEqual([]);
 
     for (const bad of [
       readFactory('prompts/guidance.md').replace('{{ROUTING}}', ''),
       readFactory('prompts/guidance.md').replace('{{ROUTING}}', '{{ROUTING}} {{OTHER}}'),
-      readFactory('prompts/guidance.md').replace('<!-- section: verify-next -->', ''),
-      readFactory('prompts/guidance.md').replace(
-        /<!-- section: ui-work -->\n[^\n]+/,
-        '<!-- section: ui-work -->',
-      ),
+      readFactory('prompts/guidance.md').replace('<!-- section: verify -->', ''),
     ]) {
       issues.length = 0;
       write('prompts/guidance.md', bad);
@@ -270,9 +216,6 @@ describe('加载器', () => {
     write('prompts/system-notes.md', 'new notes\n');
     expect(research.prompt).toBe('new body\nsecond');
     expect(agentSystemPrompt(research)).toBe('new body\nsecond\n\nnew notes');
-    write('prompts/role.md', 'new role\n');
-    expect(delegateInstructions('SYS')).toBe('new role\n\nSYS');
-    expect(delegateInstructions()).toBe('new role');
     expect(issues).toEqual([]);
   });
 
@@ -294,13 +237,13 @@ describe('加载器', () => {
 
   it('回调晚注册时下次读取补报；回调抛错不影响读取', () => {
     setOverrideIssueReporter(null);
-    write('prompts/role.md', '\n');
-    expect(roleText()).toBe(FACTORY_TEXTS['prompts/role.md']);
+    write('prompts/system-notes.md', '\n');
+    expect(systemNotesText()).toBe(FACTORY_TEXTS['prompts/system-notes.md']);
     setOverrideIssueReporter((i) => {
       issues.push(i);
       throw new Error('boom');
     });
-    expect(roleText()).toBe(FACTORY_TEXTS['prompts/role.md']);
+    expect(systemNotesText()).toBe(FACTORY_TEXTS['prompts/system-notes.md']);
     expect(issues).toHaveLength(1);
   });
 
@@ -448,7 +391,7 @@ describe('CosyeeMcp 冻结', () => {
         request_compaction: { description: 'Compact now.' },
       }),
     );
-    write('prompts/guidance.md', readFactory('prompts/guidance.md').replace('You keep all final judgments.', 'You decide.'));
+    write('prompts/guidance.md', readFactory('prompts/guidance.md').replace('不重做', '不全部重做'));
     expect(JSON.stringify(await list(before))).toBe(listed);
     expect(before.guidance).toBe(FACTORY_TEXTS['prompts/guidance.md']);
 
@@ -459,7 +402,7 @@ describe('CosyeeMcp 冻结', () => {
     expect(agentDesc).not.toContain('{{');
     expect(tools[1].description).toBe('Send a follow-up.');
     expect(tools.at(-1).description).toBe('Compact now.');
-    expect(after.guidance).toContain('You decide.');
+    expect(after.guidance).toContain('不全部重做');
     expect(issues).toEqual([]);
     // 出厂常量没被改
     expect(REQUEST_COMPACTION_TOOL.description).toContain('Compact this conversation');

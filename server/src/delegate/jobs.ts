@@ -71,7 +71,7 @@ import { releaseBrowserCaller, releaseBrowserCallerId } from '../browser/caller.
 import { HELLO_FULL_SKILL } from '../hello/skill.js';
 import { readGlobalInjection } from '../hello/global.js';
 import { delegatePromptEvent } from '../systemPrompt/delegate.js';
-import { evolveConfig, execIssueText, progressTemplate, renderProgress, roleText, systemNotesText } from './texts.js';
+import { evolveConfig, execIssueText, progressTemplate, renderProgress, systemNotesText } from './texts.js';
 
 /** 一次委派选用的后端 / 账号 / 默认值 */
 export interface DelegateRouteChoice {
@@ -3262,7 +3262,6 @@ export class DelegateJobs {
               emit([
                 delegatePromptEvent(toolUseId, {
                   backend: activeBackendId,
-                  role: roleText(),
                   agentName: job.agent.name,
                   agentPrompt: job.agent.prompt,
                   notes: systemNotesText(),
