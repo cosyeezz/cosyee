@@ -26,6 +26,7 @@ import { addQuote, type QuoteReply } from '../core/quote';
 import { uuid } from '../core/browser';
 import { readLayout, saveLayout } from '../core/layoutPrefs';
 import { readLastSession, saveLastSession } from '../core/lastSession';
+import { forgetNewDraftId, newDraftId, setNewDraftId } from '../core/newDraftId';
 import { readTerminalPrefs, saveTerminalPrefs } from '../core/terminalPrefs';
 import { expandLabels } from '../core/composer';
 import { delegateRouteFromHistory, recordFuller, rewindTo, subagentEffortFromHistory, subagentHistoryFromHistory, subagentModelFromHistory, withRecord } from '../core/reducer';
@@ -131,8 +132,11 @@ const NO_TURNS: Turn[] = [];
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
-/** 新会话草稿：先分配好会话 id，右侧面板据此拉起探测进程（可在发第一条消息前调整 skill / MCP），第一条消息复用它 */
-const draftSel = (cwd: string) => ({ id: uuid(), cwd, fresh: true });
+/**
+ * 新会话草稿：先分配好会话 id，右侧面板据此拉起探测进程（可在发第一条消息前调整 skill / MCP），第一条消息复用它。
+ * 同一工作空间还没发出的新会话沿用同一个 id（见 newDraftId），切走再新建 / 刷新后输入框草稿还在。
+ */
+const draftSel = (cwd: string) => ({ id: newDraftId(cwd, uuid), cwd, fresh: true });
 
 /** 会话列表按工作空间缓存时用的键（与 samePath 同一套规则：不区分大小写、忽略末尾分隔符） */
 const pathKey = (p: string) => p.replace(/[\\/]+$/, '').toLowerCase();
@@ -1521,6 +1525,7 @@ export function MainApp() {
     // 任何方式发出消息，立刻停止正在进行的朗读（含手动朗读）并清空队列
     call.onUserTextSent();
     sentIds.current.add(target.id);
+    if (target.isNew) forgetNewDraftId(target.id); // 发出后不再作为该工作空间的新会话沿用
     if (!target.hidden) saveLastSession({ id: target.id, cwd: target.cwd, draft: false }); // 草稿发出首条消息后就是真会话了
     configs.current.set(target.id, cfg); // 这个会话此刻显示的配置就是实际执行的配置
     // 消息 id 由前端生成：CLI 以它作为 user 消息的 uuid，也是之后 rewind / 撤回 / 立即发送的目标
@@ -1836,8 +1841,12 @@ export function MainApp() {
       // 会话目录不是已打开的工作空间（委派 / 跨机协作指定的目录）时，新会话开在当前工作空间
       const d = draftDir(dir, wsListRef.current, cwdRef.current);
       if (!d) return;
-      const next = draftSel(d);
-      if (prefill) writeSessionDraft(next.id, { text: prefill });
+      // 预填原文时另起一个 id（不覆盖该工作空间新会话里已有的草稿），并记为它的新会话
+      const next = prefill ? { id: uuid(), cwd: d, fresh: true } : draftSel(d);
+      if (prefill) {
+        writeSessionDraft(next.id, { text: prefill });
+        setNewDraftId(d, next.id);
+      }
       autoPick.current = false;
       setSel(next);
       setOpenSub(null);

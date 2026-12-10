@@ -6,3 +6,4 @@
 - 选中翻译：待命进程、译文、用量 → translate.md
 - 接续会话软链接、运行状态、级联删除、回收站与幽灵会话清理（origin）→ origin-nest.md
 - 闲置预压缩 → idle-compact.md
+- 输入框草稿：按会话存、新建会话未发出时沿用 id → composer-draft.md
