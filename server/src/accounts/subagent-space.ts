@@ -513,8 +513,8 @@ function syncCredDirection(
 
 /**
  * 启动子代理进程前准备子代理配置空间：
- * 1. 创建目录并链接共享配置项（agents / commands / plugins / output-styles / hooks / settings.json / CLAUDE.md / keybindings.json），
- *    并清理旧版残留的 skills 符号链接/junction（仅删链接本身，真实目录不动）；
+ * 1. 创建目录并链接共享配置项（agents / commands / settings.json / keybindings.json），
+ *    并清理旧版残留的 skills / plugins / output-styles / hooks / CLAUDE.md 链接（仅删链接本身，真实目录与文件不动）；
  * 2. 同步 .claude.json 必要字段（oauthAccount / 跳过首次引导字段 / mcpServers）；
  * 3. 订阅账号同步凭据（主 → 子，较新者胜）；API / Kiro 账号跳过凭据复制。
  * 返回子代理配置空间路径。

@@ -757,17 +757,17 @@ process.stdin.on('end', () => {
 
       // 未知模型：不覆盖 CLAUDE_CODE_AUTO_COMPACT_WINDOW，沿用 CLI 默认
       const subDefault = await run(null);
-      expect(subDefault.settings).toEqual({ autoCompactEnabled: true });
+      expect(subDefault.settings).toEqual({ env: { CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1' }, autoCompactEnabled: true, autoMemoryEnabled: false, outputStyle: 'default' });
       expect(fs.existsSync(subDefault.settingsFile)).toBe(false);
 
       // 1M 模型：触发点 = 900k，CLAUDE_CODE_AUTO_COMPACT_WINDOW = 933000
       const sub1m = await run(null, { model: 'sonnet', effort: null });
-      expect(sub1m.settings).toEqual({ env: { CLAUDE_CODE_AUTO_COMPACT_WINDOW: '933000' }, autoCompactEnabled: true });
+      expect(sub1m.settings).toEqual({ env: { CLAUDE_CODE_AUTO_COMPACT_WINDOW: '933000', CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1' }, autoCompactEnabled: true, autoMemoryEnabled: false, outputStyle: 'default' });
       expect(fs.existsSync(sub1m.settingsFile)).toBe(false);
 
       // 200k 模型：190k + 33k >= 200k，不覆盖沿用 CLI 默认
       const sub200k = await run(null, { model: 'claude-sonnet-4-5', effort: null });
-      expect(sub200k.settings).toEqual({ autoCompactEnabled: true });
+      expect(sub200k.settings).toEqual({ env: { CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1' }, autoCompactEnabled: true, autoMemoryEnabled: false, outputStyle: 'default' });
 
       // API 账号：合并接入环境变量，1M 模型同时带兜底窗口
       const api = await run(apiDir, { model: 'sonnet', effort: null });

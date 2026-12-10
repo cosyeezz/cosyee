@@ -25,20 +25,20 @@ export const SHARED_DIRS = [
 /** 共享文件：设置、全局 CLAUDE.md、输入历史、快捷键 */
 export const SHARED_FILES = ['settings.json', 'CLAUDE.md', 'history.jsonl', 'keybindings.json'] as const;
 
-/** 子代理配置空间共享的目录（隔离 projects / file-history / todos / plans / tasks / session-env / paste-cache / skills） */
+/**
+ * 子代理配置空间共享的目录（隔离 projects / file-history / todos / plans / tasks / session-env / paste-cache / skills）。
+ * 用户级插件、输出风格、hooks 不进子代理：子代理只带项目级指令（另见 claudeBackend 的 --setting-sources project,local）
+ */
 export const SUBAGENT_SHARED_DIRS = [
   'agents',
   'commands',
-  'plugins',
-  'output-styles',
-  'hooks',
 ] as const;
 
-/** 旧版子代理空间曾共享、现已取消共享的目录（准备子代理空间时若残留符号链接/junction 则仅移除链接本身） */
-export const SUBAGENT_UNLINK_DIRS = ['skills'] as const;
+/** 旧版子代理空间曾共享、现已取消共享的条目（准备子代理空间时若残留符号链接/junction 则仅移除链接本身） */
+export const SUBAGENT_UNLINK_DIRS = ['skills', 'plugins', 'output-styles', 'hooks', 'CLAUDE.md'] as const;
 
-/** 子代理配置空间共享的文件（隔离 history.jsonl） */
-export const SUBAGENT_SHARED_FILES = ['settings.json', 'CLAUDE.md', 'keybindings.json'] as const;
+/** 子代理配置空间共享的文件（隔离 history.jsonl；用户级 CLAUDE.md 不共享） */
+export const SUBAGENT_SHARED_FILES = ['settings.json', 'keybindings.json'] as const;
 
 /** 基础目录里没有时要先建出来的文件（其余的没有就不链接） */
 const CREATE_IF_MISSING: Record<string, string> = {

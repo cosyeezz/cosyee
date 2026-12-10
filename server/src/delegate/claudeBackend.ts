@@ -450,6 +450,8 @@ export function buildClaudeDelegateArgs(
     '--verbose',
     '--include-partial-messages',
     ...(opts?.allowSlashCommands ? [] : ['--disable-slash-commands']),
+    // 只读项目级设置与 CLAUDE.md（project / local），不读用户级 CLAUDE.md、hooks、插件、输出风格；--settings 文件照常生效
+    '--setting-sources', 'project,local',
     // 禁止递归委派、原生子代理 / Agent Teams 与委派不会调用的噪声工具（以及智能体 frontmatter 禁用的工具）；子进程也不注册 cosyee MCP
     '--disallowedTools', disallowed.join(','),
   ];
@@ -823,11 +825,15 @@ export class ClaudeBackend implements DelegateBackend {
     const compactWindow = claudeNativeCompactWindow(opts.model, opts.apiCfg?.models);
     const settingsEnv: Record<string, string> = {
       ...(compactWindow !== null ? { CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(compactWindow) } : {}),
+      CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1',
       ...apiEnv,
     };
     const settingsFile = writePrivateSettings(`delegate-${randomUUID()}`, {
       ...(Object.keys(settingsEnv).length ? { env: settingsEnv } : {}),
       autoCompactEnabled: true,
+      // 子代理不用用户的自动记忆与输出风格（local 设置里可能带用户选的风格，这里强制默认）
+      autoMemoryEnabled: false,
+      outputStyle: 'default',
     });
     return { env, settingsFile };
   }
