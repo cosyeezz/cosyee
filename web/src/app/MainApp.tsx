@@ -68,6 +68,7 @@ import {
 } from '../core/twofa/titlebarCompat';
 import { hasPendingAutoCheckin, type CheckinOverview } from '../core/checkin/types';
 import { useToolboxLayout, type ToolboxToolId } from '../core/toolbox/prefs';
+import { useClientToolbox } from '../core/toolbox/clientToolbox';
 import '../ui/servers/ServerMenu.css';
 import { ToolboxMenu } from '../ui/toolbox/ToolboxMenu';
 
@@ -846,11 +847,31 @@ export function MainApp() {
   useEffect(() => {
     window.dispatchEvent(new CustomEvent('cosyee:android-state', { detail: { open: androidOpen } }));
   }, [androidOpen]);
+  const clientToolbox = useClientToolbox({
+    initialLayout: toolLayout,
+    onSelectTool: handleSelectToolboxTool,
+    active: {
+      twofa: twoFaOpen,
+      browser: browserShown,
+      checkin: checkinOpen,
+      tailnet: tailnetOpen,
+      speech: speechUsageOpen,
+      files: filesOpen,
+      design: designOpen,
+      collab: collabOpen,
+      android: androidOpen,
+      mail: mailOpen,
+      address: addressOpen,
+    },
+    checkinDot,
+    speechDot: speechUsageDot,
+  });
   useEffect(() => {
+    if (clientToolbox) return;
     const detail = { open: toolboxOpen, placement: toolPlacement, order: toolLayout.topbar, checkinDot, speechDot: speechUsageDot };
     (window as { __cosyeeToolboxState?: typeof detail }).__cosyeeToolboxState = detail;
     window.dispatchEvent(new CustomEvent('cosyee:toolbox-state', { detail }));
-  }, [toolboxOpen, toolPlacement, toolLayout, checkinDot, speechUsageDot]);
+  }, [clientToolbox, toolboxOpen, toolPlacement, toolLayout, checkinDot, speechUsageDot]);
 
   const configs = useRef(new Map<string, SessionConfig>());
   /** 本页已发过消息的会话（决定 isNew） */
@@ -3541,17 +3562,19 @@ export function MainApp() {
           <ServerMenu anchor={serverAnchor} onClose={closeServers} onRemoteSetup={openTailnetRemote} />
         </Suspense>
       )}
-      <ToolboxMenu
-        hasTitlebar={hasTitlebar}
-        open={toolboxOpen}
-        onClose={closeToolbox}
-        layout={toolLayout}
-        onLayoutChange={setToolLayout}
-        speechDot={speechUsageDot}
-        onSelectTool={handleSelectToolboxTool}
-        checkinDot={checkinDot}
-        activeTool={addressOpen ? 'address' : mailOpen ? 'mail' : androidOpen ? 'android' : collabOpen ? 'collab' : designOpen ? 'design' : filesOpen ? 'files' : speechUsageOpen ? 'speech' : tailnetOpen ? 'tailnet' : checkinOpen ? 'checkin' : twoFaOpen ? 'twofa' : browserShown ? 'browser' : null}
-      />
+      {!clientToolbox && (
+        <ToolboxMenu
+          hasTitlebar={hasTitlebar}
+          open={toolboxOpen}
+          onClose={closeToolbox}
+          layout={toolLayout}
+          onLayoutChange={setToolLayout}
+          speechDot={speechUsageDot}
+          onSelectTool={handleSelectToolboxTool}
+          checkinDot={checkinDot}
+          activeTool={addressOpen ? 'address' : mailOpen ? 'mail' : androidOpen ? 'android' : collabOpen ? 'collab' : designOpen ? 'design' : filesOpen ? 'files' : speechUsageOpen ? 'speech' : tailnetOpen ? 'tailnet' : checkinOpen ? 'checkin' : twoFaOpen ? 'twofa' : browserShown ? 'browser' : null}
+        />
+      )}
       {twoFaLoaded && (
         <Suspense fallback={null}>
           <TwoFactorPanel open={twoFaOpen} onClose={closeTwoFa} />

@@ -74,6 +74,8 @@
     "allow-remote-manage",
     "allow-get-close-pref",
     "allow-set-close-pref",
-    "allow-window-close-decide"
+    "allow-window-close-decide",
+    "allow-toolbox-layout-get",
+    "allow-toolbox-layout-set"
   ]
 }

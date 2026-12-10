@@ -27,6 +27,8 @@
     "allow-browser-window",
     "allow-open-external",
     "allow-local-remote",
-    "allow-local-send-files"
+    "allow-local-send-files",
+    "allow-toolbox-layout-get",
+    "allow-toolbox-layout-set"
   ]
 }

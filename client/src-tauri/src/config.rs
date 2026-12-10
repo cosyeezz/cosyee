@@ -78,6 +78,54 @@ pub struct SourceConfig {
     pub branch: String,
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ToolboxLayout {
+    #[serde(default)]
+    pub topbar: Vec<String>,
+    #[serde(default)]
+    pub menu: Vec<String>,
+}
+
+pub const TOOLBOX_MAX_TOPBAR: usize = 5;
+pub const TOOLBOX_MAX_LIST: usize = 64;
+
+pub fn is_valid_tool_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 32
+        && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+impl ToolboxLayout {
+    /// 校验并归一化工具箱布局：id 仅允许 `[a-z0-9-]{1,32}`，去重，topbar ≤ 5，topbar/menu 各 ≤ 64。
+    pub fn validate_and_normalize(self) -> Result<Self, String> {
+        if self.topbar.len() > TOOLBOX_MAX_LIST || self.menu.len() > TOOLBOX_MAX_LIST {
+            return Err(format!("工具数量不能超过 {TOOLBOX_MAX_LIST} 个"));
+        }
+        let mut topbar = Vec::with_capacity(self.topbar.len());
+        for id in self.topbar {
+            if !is_valid_tool_id(&id) {
+                return Err(format!("无效的工具 ID：{id}"));
+            }
+            if !topbar.contains(&id) {
+                topbar.push(id);
+            }
+        }
+        if topbar.len() > TOOLBOX_MAX_TOPBAR {
+            return Err(format!("顶栏最多放 {TOOLBOX_MAX_TOPBAR} 个工具"));
+        }
+        let mut menu = Vec::with_capacity(self.menu.len());
+        for id in self.menu {
+            if !is_valid_tool_id(&id) {
+                return Err(format!("无效的工具 ID：{id}"));
+            }
+            if !menu.contains(&id) {
+                menu.push(id);
+            }
+        }
+        Ok(ToolboxLayout { topbar, menu })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostConfig {
     /// None：从没记录过（服务端不是客户端启动的，也没在设置里选过）
@@ -86,6 +134,7 @@ pub struct HostConfig {
     pub source: SourceConfig,
     pub remote: bool,
     pub close_tailscale: CloseTailscale,
+    pub toolbox: Option<ToolboxLayout>,
 }
 
 pub fn default_source_path(home: &Path) -> String {
@@ -126,6 +175,10 @@ pub fn parse_config(text: &str, home: &Path) -> HostConfig {
         close_tailscale: CloseTailscale::parse_or_default(
             o.get("close_tailscale").and_then(Value::as_str),
         ),
+        toolbox: o
+            .get("toolbox")
+            .and_then(|v| serde_json::from_value::<ToolboxLayout>(v.clone()).ok())
+            .and_then(|l| l.validate_and_normalize().ok()),
     }
 }
 
@@ -177,6 +230,18 @@ pub fn set_close_tailscale_at(home: &Path, pref: CloseTailscale) -> Result<(), S
 
 pub fn set_close_tailscale(pref: CloseTailscale) -> Result<(), String> {
     set_close_tailscale_at(&cosyee_home(), pref)
+}
+
+pub fn set_toolbox_at(home: &Path, layout: ToolboxLayout) -> Result<(), String> {
+    let clean = layout.validate_and_normalize()?;
+    let val = serde_json::to_value(&clean).map_err(|e| format!("序列化工具箱布局失败：{e}"))?;
+    update_at(home, |o| {
+        o.insert("toolbox".into(), val);
+    })
+}
+
+pub fn set_toolbox(layout: ToolboxLayout) -> Result<(), String> {
+    set_toolbox_at(&cosyee_home(), layout)
 }
 
 // ───────────── 跨进程互斥锁 ─────────────
@@ -358,5 +423,96 @@ mod tests {
         assert_eq!(load_from(&t.0).close_tailscale, CloseTailscale::Stop);
         set_close_tailscale_at(&t.0, CloseTailscale::Ask).unwrap();
         assert_eq!(load_from(&t.0).close_tailscale, CloseTailscale::Ask);
+    }
+
+    #[test]
+    fn toolbox_layout_validates_dedups_and_persists() {
+        let t = TempDir::new("toolbox-layout");
+        // 先写一个其他字段，确认 set_toolbox_at 会保留
+        std::fs::write(config_file(&t.0), r#"{"tailnet":true,"mode":"source"}"#).unwrap();
+        assert_eq!(load_from(&t.0).toolbox, None);
+
+        // 去重 + 正常保存
+        set_toolbox_at(
+            &t.0,
+            ToolboxLayout {
+                topbar: vec!["twofa".into(), "browser".into(), "twofa".into()],
+                menu: vec!["twofa".into(), "browser".into(), "mail".into(), "mail".into()],
+            },
+        )
+        .unwrap();
+        let cfg = load_from(&t.0);
+        assert_eq!(cfg.tailnet, Some(true));
+        assert_eq!(cfg.mode, Mode::Source);
+        assert_eq!(
+            cfg.toolbox,
+            Some(ToolboxLayout {
+                topbar: vec!["twofa".into(), "browser".into()],
+                menu: vec!["twofa".into(), "browser".into(), "mail".into()],
+            })
+        );
+    }
+
+    #[test]
+    fn toolbox_layout_rejects_invalid_without_writing() {
+        let t = TempDir::new("toolbox-invalid");
+        let file = config_file(&t.0);
+        let original = r#"{"tailnet":true}"#;
+        std::fs::write(&file, original).unwrap();
+
+        // 非法 id（大写、下划线、空格、空串、超长）
+        for bad in ["", "TwoFa", "two_fa", "a b", "a/b", &"a".repeat(33)] {
+            let err = set_toolbox_at(
+                &t.0,
+                ToolboxLayout { topbar: vec![bad.into()], menu: vec![] },
+            );
+            assert!(err.is_err(), "应当拒绝非法 id: {bad:?}");
+        }
+        // topbar 超过 5 个
+        let err = set_toolbox_at(
+            &t.0,
+            ToolboxLayout {
+                topbar: (0..6).map(|i| format!("tool-{i}")).collect(),
+                menu: vec![],
+            },
+        );
+        assert!(err.is_err(), "topbar 超过 5 个应当拒绝");
+        // menu 超过 64 个
+        let err = set_toolbox_at(
+            &t.0,
+            ToolboxLayout {
+                topbar: vec![],
+                menu: (0..65).map(|i| format!("tool-{i}")).collect(),
+            },
+        );
+        assert!(err.is_err(), "menu 超过 64 个应当拒绝");
+
+        // 校验失败时不得改动原文件
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+    }
+
+    #[test]
+    fn parse_config_ignores_invalid_toolbox_field() {
+        let home = Path::new("/h");
+        assert_eq!(parse_config(r#"{"toolbox":"bad"}"#, home).toolbox, None);
+        assert_eq!(
+            parse_config(r#"{"toolbox":{"topbar":["INVALID"],"menu":[]}}"#, home).toolbox,
+            None
+        );
+        assert_eq!(
+            parse_config(
+                r#"{"toolbox":{"topbar":["a","b","c","d","e","f"],"menu":[]}}"#,
+                home
+            )
+            .toolbox,
+            None
+        );
+        assert_eq!(
+            parse_config(r#"{"toolbox":{"topbar":["a","b"],"menu":["a","b","c"]}}"#, home).toolbox,
+            Some(ToolboxLayout {
+                topbar: vec!["a".into(), "b".into()],
+                menu: vec!["a".into(), "b".into(), "c".into()],
+            })
+        );
     }
 }

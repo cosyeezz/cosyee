@@ -93,6 +93,9 @@ function plainText(rec: AddressRecord): string {
   return lines.join('\n');
 }
 
+/** 打开本面板的按钮所在处：按下时不当作点外部 */
+const TRIGGERS = 'cosyee-titlebar, [data-toolbox-trigger], .cz-shell__expand';
+
 export default function AddressPanel({ open, onClose, client = defaultClient }: AddressPanelProps) {
   const panelRef = useRef<HTMLDivElement>(null);
   const { mounted, leaving } = useAlwaysPresence(open, panelRef, 140);
@@ -118,7 +121,7 @@ export default function AddressPanel({ open, onClose, client = defaultClient }: 
   const seq = useRef(0);
 
   useFocusTrap(panelRef, open && !leaving);
-  useDismiss(open && !leaving, panelRef, onClose);
+  useDismiss(open && !leaving, panelRef, onClose, { ignore: TRIGGERS });
 
   // 打开时拉国家表（失败只提示，不阻塞表单：也能直接手输国家名）
   useEffect(() => {

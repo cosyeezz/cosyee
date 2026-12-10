@@ -68,6 +68,9 @@ type ListState = {
 
 const EMPTY_LIST: ListState = { items: [], total: 0, hasMore: false, unread: {}, errors: [] };
 
+/** 打开本面板的按钮所在处：按下时不当作点外部 */
+const TRIGGERS = 'cosyee-titlebar, [data-toolbox-trigger], .cz-shell__expand';
+
 export default function MailPanel({ open, onClose, client = defaultClient }: MailPanelProps) {
   const panelRef = useRef<HTMLDivElement>(null);
   const { mounted, leaving } = useAlwaysPresence(open, panelRef, 140);
@@ -95,7 +98,7 @@ export default function MailPanel({ open, onClose, client = defaultClient }: Mai
   const msgSeq = useRef(0);
 
   useFocusTrap(panelRef, open && !leaving);
-  useDismiss(open && !leaving, panelRef, onClose);
+  useDismiss(open && !leaving, panelRef, onClose, { ignore: TRIGGERS });
 
   const loadAccounts = useCallback(async () => {
     try {

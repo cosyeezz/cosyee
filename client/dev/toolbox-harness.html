@@ -1,0 +1,282 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Cosyee 客户端工具箱验证页</title>
+  <link rel="stylesheet" href="/tokens.css" />
+  <script src="/shell.js"></script>
+  <style>
+    :root {
+      color-scheme: dark;
+    }
+    :root[data-theme="light"] {
+      color-scheme: light;
+    }
+    html, body {
+      margin: 0;
+      min-height: 100vh;
+      background: var(--bg, #1c1917);
+      color: var(--text, #ece9e5);
+      font: 13px/1.5 Inter, "Noto Sans SC", "Microsoft YaHei UI", system-ui, sans-serif;
+    }
+    .wrap {
+      max-width: 920px;
+      margin: 0 auto;
+      padding: 24px 20px 48px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+    .card {
+      background: var(--bg-elev, #25221f);
+      border: 1px solid var(--border, #332f2b);
+      border-radius: var(--r-md, 10px);
+      padding: 16px;
+    }
+    h1 {
+      margin: 0 0 6px;
+      font-size: 16px;
+      font-weight: 600;
+    }
+    p {
+      margin: 0;
+      color: var(--text-2, #bcb8b4);
+      font-size: 12.5px;
+    }
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 12px;
+    }
+    button.btn {
+      height: 30px;
+      padding: 0 12px;
+      border-radius: var(--r-sm, 6px);
+      border: 1px solid var(--border-strong, #44403b);
+      background: var(--bg-hover, #302d2a);
+      color: var(--text, #ece9e5);
+      font: inherit;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    button.btn:hover {
+      border-color: var(--accent, #4a90e2);
+    }
+    button.btn.active {
+      background: color-mix(in srgb, var(--accent, #4a90e2) 22%, var(--bg-hover, #302d2a));
+      border-color: var(--accent, #4a90e2);
+    }
+    .status-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      margin-top: 12px;
+      font-size: 12px;
+      color: var(--text-2, #bcb8b4);
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: color-mix(in srgb, var(--text, #fff) 8%, transparent);
+    }
+    .log {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      line-height: 1.5;
+      max-height: 220px;
+      overflow: auto;
+      padding: 10px 12px;
+      border-radius: var(--r-sm, 6px);
+      background: var(--bg, #141210);
+      border: 1px solid var(--border, #2e2b28);
+      color: var(--text-2, #bcb8b4);
+      white-space: pre-wrap;
+    }
+  </style>
+</head>
+<body>
+  <main class="wrap">
+    <section class="card">
+      <h1>Cosyee 客户端工具箱外壳验证页</h1>
+      <p>直接注入 <code>toolbox.js</code> + <code>titlebar.js</code>（<code>__OS__=windows</code>），无 <code>__TAURI__</code> 时布局存 <code>localStorage['cz-client-toolbox-layout']</code>。</p>
+      <div class="controls">
+        <button class="btn" id="btn-theme">切换深/浅主题</button>
+        <button class="btn" id="btn-open">打开/关闭工具箱</button>
+        <button class="btn" id="btn-fill5">填满 5 个顶栏</button>
+        <button class="btn" id="btn-dots">切换提示点（warn/info）</button>
+        <button class="btn" id="btn-reset">重置布局并刷新</button>
+        <button class="btn" id="btn-compat">模拟旧网页模式</button>
+      </div>
+      <div class="status-row">
+        <span class="badge" id="badge-mode">模式：注册模式</span>
+        <span class="badge" id="badge-api">__cosyeeToolbox：检查中…</span>
+        <span class="badge" id="badge-layout">布局：—</span>
+      </div>
+    </section>
+
+    <section class="card">
+      <h1>事件与操作日志</h1>
+      <div class="log" id="log"></div>
+    </section>
+  </main>
+
+  <script>
+    (function () {
+      var qs = new URLSearchParams(location.search);
+      var compatMode = qs.get('compat') === '1';
+      var themeParam = qs.get('theme');
+      if (themeParam === 'light' || themeParam === 'dark') {
+        document.documentElement.setAttribute('data-theme', themeParam);
+      }
+
+      var logEl = document.getElementById('log');
+      function log(msg) {
+        var line = '[' + new Date().toLocaleTimeString('zh-CN', { hour12: false }) + '] ' + msg;
+        logEl.textContent = (logEl.textContent ? logEl.textContent + '\n' : '') + line;
+        logEl.scrollTop = logEl.scrollHeight;
+      }
+
+      function svg(body) {
+        return '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">' + body + '</svg>';
+      }
+
+      var TOOLS = [
+        { id: 'twofa', label: '两步验证', defaultTopbar: true, icon: svg('<path d="M12 3.2 5.2 6v5.2c0 4.5 2.9 7.8 6.8 9.3 3.9-1.5 6.8-4.8 6.8-9.3V6z"/><circle cx="12" cy="10" r="2"/><path d="M12 12v4.2M12 14.5h1.8"/>') },
+        { id: 'browser', label: '内置浏览器', defaultTopbar: true, icon: svg('<circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c2.6 2.4 3.9 5.2 3.9 8.5s-1.3 6.1-3.9 8.5c-2.6-2.4-3.9-5.2-3.9-8.5S9.4 5.9 12 3.5z"/>') },
+        { id: 'checkin', label: '每日签到', icon: svg('<rect x="3.75" y="5.25" width="16.5" height="15" rx="2.7"/><path d="M8.25 3.15v3.75M15.75 3.15v3.75M3.75 10.5h16.5"/><path d="M8.7 15.3l2.25 2.25 4.35-4.5"/>') },
+        { id: 'tailnet', label: 'Tailscale', icon: svg('<g fill="currentColor" stroke="none"><circle cx="4.5" cy="4.5" r="2.78" fill-opacity=".32"/><circle cx="12" cy="4.5" r="2.78" fill-opacity=".32"/><circle cx="19.5" cy="4.5" r="2.78" fill-opacity=".32"/><circle cx="4.5" cy="12" r="2.78"/><circle cx="12" cy="12" r="2.78"/><circle cx="19.5" cy="12" r="2.78"/><circle cx="4.5" cy="19.5" r="2.78" fill-opacity=".32"/><circle cx="12" cy="19.5" r="2.78"/><circle cx="19.5" cy="19.5" r="2.78" fill-opacity=".32"/></g>') },
+        { id: 'speech', label: '语音用量', defaultTopbar: true, icon: svg('<path d="M3.75 10.5v3M7.9 6.75v10.5M12 3.75v16.5M16.1 7.5v9M20.25 10.2v3.6"/>') },
+        { id: 'files', label: '文件传输', icon: svg('<path d="M7 7h11l-3-3M17 17H6l3 3"/>') },
+        { id: 'design', label: '设计系统', icon: svg('<path d="M12 3.3a8.7 8.7 0 1 0 0 17.4h1.2a2.1 2.1 0 0 0 2.1-2.1c0-.6-.2-1.1-.6-1.5a2 2 0 0 1 1.5-3.2h1.6A2.9 2.9 0 0 0 20.7 11c0-4.4-3.9-7.7-8.7-7.7z"/><circle cx="8.1" cy="9.9" r="1.05" fill="currentColor" stroke="none"/><circle cx="12" cy="7.65" r="1.05" fill="currentColor" stroke="none"/><circle cx="15.9" cy="9.9" r="1.05" fill="currentColor" stroke="none"/><circle cx="8.25" cy="14.4" r="1.05" fill="currentColor" stroke="none"/>') },
+        { id: 'collab', label: '跨机协同', icon: svg('<rect x="3" y="4.5" width="12" height="9" rx="1.8"/><rect x="9" y="10.5" width="12" height="9" rx="1.8"/>') },
+        { id: 'android', label: '安卓模拟器', icon: svg('<rect x="6.4" y="2.6" width="11.2" height="18.8" rx="2.4"/><path d="M10.5 5.8h3"/><circle cx="12" cy="17.9" r=".7" fill="currentColor" stroke="none"/>') },
+        { id: 'mail', label: '邮件', icon: svg('<rect x="3.5" y="5.5" width="17" height="13" rx="2.2"/><path d="M4.2 6.3 12 12l7.8-5.7"/>') },
+        { id: 'address', label: '测试地址', icon: svg('<path d="M12 2.7c-3.75 0-6.6 2.85-6.6 6.6 0 4.95 6.6 12 6.6 12s6.6-7.05 6.6-12c0-3.75-2.85-6.6-6.6-6.6Z"/><circle cx="12" cy="9.3" r="2.33"/>') }
+      ];
+
+      var activeState = {};
+      var dotsOn = true;
+      var api = window.__cosyeeToolbox;
+      document.getElementById('badge-api').textContent = '__cosyeeToolbox：' + (api ? 'v' + api.version : '未挂载');
+      document.getElementById('badge-mode').textContent = '模式：' + (compatMode ? '模拟旧网页（兼容层，3 秒后生效）' : '注册模式（11 个工具）');
+
+      var compatBtn = document.getElementById('btn-compat');
+      compatBtn.classList.toggle('active', compatMode);
+      compatBtn.textContent = compatMode ? '切回注册模式' : '模拟旧网页模式';
+      compatBtn.onclick = function () {
+        var next = new URLSearchParams(location.search);
+        if (compatMode) next.delete('compat');
+        else next.set('compat', '1');
+        location.search = next.toString();
+      };
+
+      function refreshLayoutBadge() {
+        var raw = localStorage.getItem('cz-client-toolbox-layout');
+        document.getElementById('badge-layout').textContent = 'localStorage：' + (raw || '（空，使用默认）');
+      }
+      refreshLayoutBadge();
+      setInterval(refreshLayoutBadge, 500);
+
+      document.getElementById('btn-theme').onclick = function () {
+        var cur = document.documentElement.getAttribute('data-theme') === 'light' ? 'dark' : 'light';
+        document.documentElement.setAttribute('data-theme', cur);
+        log('切换主题 → ' + cur);
+      };
+
+      var popOpen = false;
+      document.getElementById('btn-open').onclick = function () {
+        popOpen = !popOpen;
+        if (api && api.setOpen) api.setOpen(popOpen);
+        log('setOpen(' + popOpen + ')');
+      };
+
+      document.getElementById('btn-fill5').onclick = function () {
+        var next = {
+          topbar: ['twofa', 'browser', 'speech', 'checkin', 'tailnet'],
+          menu: TOOLS.map(function (t) { return t.id; })
+        };
+        localStorage.setItem('cz-client-toolbox-layout', JSON.stringify(next));
+        location.reload();
+      };
+
+      document.getElementById('btn-dots').onclick = function () {
+        dotsOn = !dotsOn;
+        if (api && !compatMode) {
+          api.setState('checkin', { dot: dotsOn ? 'warn' : null });
+          api.setState('mail', { dot: dotsOn ? 'info' : null });
+          log('切换提示点：checkin=' + (dotsOn ? 'warn' : 'null') + ', mail=' + (dotsOn ? 'info' : 'null'));
+        }
+      };
+
+      document.getElementById('btn-reset').onclick = function () {
+        localStorage.removeItem('cz-client-toolbox-layout');
+        location.reload();
+      };
+
+      if (compatMode) {
+        log('旧网页模式：不调用 register，派发 cosyee:browser-ready 和 cosyee:toolbox-state（等待 3 秒兼容层启用）');
+        window.__cosyeeBrowserReady = true;
+        window.dispatchEvent(new CustomEvent('cosyee:browser-ready'));
+        var legacyState = {
+          open: false,
+          placement: { twofa: true, browser: true, checkin: false, tailnet: true, design: false, android: false, speech: true, mail: false, address: false },
+          order: ['twofa', 'browser', 'speech', 'tailnet'],
+          speechDot: true,
+          checkinDot: true
+        };
+        window.__cosyeeToolboxState = legacyState;
+        window.dispatchEvent(new CustomEvent('cosyee:toolbox-state', { detail: legacyState }));
+
+        var legacyEvents = [
+          ['twofa', 'cosyee:2fa', 'cosyee:2fa-state'],
+          ['browser', 'cosyee:browser', 'cosyee:browser-state'],
+          ['checkin', 'cosyee:checkin', 'cosyee:checkin-state'],
+          ['tailnet', 'cosyee:tailnet', 'cosyee:tailnet-state'],
+          ['design', 'cosyee:design', 'cosyee:design-state'],
+          ['android', 'cosyee:android', 'cosyee:android-state'],
+          ['speech', 'cosyee:speech', 'cosyee:speech-state'],
+          ['mail', 'cosyee:mail', 'cosyee:mail-state'],
+          ['address', 'cosyee:address', 'cosyee:address-state']
+        ];
+        legacyEvents.forEach(function (pair) {
+          var id = pair[0], ev = pair[1], stEv = pair[2];
+          window.addEventListener(ev, function (e) {
+            if (id === 'speech') e.preventDefault();
+            activeState[id] = !activeState[id];
+            window.dispatchEvent(new CustomEvent(stEv, { detail: { open: activeState[id] } }));
+            log('收到旧事件 ' + ev + ' → 回报 ' + stEv + ' open=' + activeState[id]);
+          });
+        });
+        window.addEventListener('cosyee:toolbox', function () {
+          legacyState.open = !legacyState.open;
+          window.dispatchEvent(new CustomEvent('cosyee:toolbox-state', { detail: legacyState }));
+          log('收到旧事件 cosyee:toolbox → 模拟旧网页切换 ToolboxMenu open=' + legacyState.open);
+        });
+      } else if (api) {
+        var registerList = TOOLS.map(function (t) {
+          return {
+            id: t.id,
+            label: t.label,
+            icon: t.icon,
+            defaultTopbar: !!t.defaultTopbar,
+            onSelect: function () {
+              activeState[t.id] = !activeState[t.id];
+              api.setState(t.id, { active: activeState[t.id] });
+              log('onSelect(' + t.id + ') → active=' + activeState[t.id]);
+            }
+          };
+        });
+        api.register(registerList);
+        api.setState('checkin', { dot: 'warn' });
+        api.setState('mail', { dot: 'info' });
+        log('已通过 window.__cosyeeToolbox.register 登记 11 个工具（checkin=warn 点，mail=info 点）');
+      }
+    })();
+  </script>
+</body>
+</html>

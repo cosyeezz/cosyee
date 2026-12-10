@@ -79,7 +79,9 @@ fn shell_script() -> String {
     } else {
         "linux"
     };
-    include_str!("titlebar.js").replace("__HOME__", HOME).replace("__OS__", os)
+    format!("{}\n{}", include_str!("toolbox.js"), include_str!("titlebar.js"))
+        .replace("__HOME__", HOME)
+        .replace("__OS__", os)
 }
 
 /// 连接前探测服务端端口是否可达（纯 TCP 连接，3 秒超时）。
@@ -111,6 +113,20 @@ fn open_external(app: tauri::AppHandle, url: String) -> Result<(), String> {
     app.opener()
         .open_url(parsed.as_str(), None::<&str>)
         .map_err(|e| format!("无法打开浏览器：{e}"))
+}
+
+/// 读取客户端保存的工具箱布局（仅桌面；服务端网页切换服务器时共用同一套布局）。
+#[cfg(desktop)]
+#[tauri::command]
+fn toolbox_layout_get() -> Option<config::ToolboxLayout> {
+    config::load().toolbox
+}
+
+/// 保存客户端工具箱布局（仅桌面；带严格白名单与数量上限校验，不涉及其他配置字段）。
+#[cfg(desktop)]
+#[tauri::command]
+fn toolbox_layout_set(layout: config::ToolboxLayout) -> Result<(), String> {
+    config::set_toolbox(layout)
 }
 
 /// 服务器列表（JSON 数组字符串）。真正的列表存在本地页面的 localStorage 里，服务端网页读不到，
@@ -479,7 +495,9 @@ pub fn run() {
         remote::remote_manage,
         get_close_pref,
         set_close_pref,
-        window_close_decide
+        window_close_decide,
+        toolbox_layout_get,
+        toolbox_layout_set
     ]);
     #[cfg(mobile)]
     let builder = builder.invoke_handler(tauri::generate_handler![

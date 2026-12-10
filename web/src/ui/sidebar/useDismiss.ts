@@ -26,13 +26,14 @@ if (typeof window !== 'undefined') {
  * modal：这一层是 modal 的 Radix 菜单这类会把 body 设成 pointer-events:none 的弹层——它开着时点哪里目标都是 <html>，
  * 下层分不清点在不在自己里面，所以 modal 层压着时下层一概不响应点击，只由它自己关掉。
  */
-export function useDismiss(open: boolean, ref: Refs, onDismiss: () => void, opts?: { modal?: boolean }): void {
+export function useDismiss(open: boolean, ref: Refs, onDismiss: () => void, opts?: { modal?: boolean; ignore?: string }): void {
   // 放在 ref 里：调用方每次渲染传新函数也不会重新入栈、打乱层序
   const latest = useRef({ ref, onDismiss });
   useEffect(() => {
     latest.current = { ref, onDismiss };
   });
   const modal = !!opts?.modal;
+  const ignore = opts?.ignore;
   useEffect(() => {
     if (!open) return;
     const refs = () => (Array.isArray(latest.current.ref) ? latest.current.ref : [latest.current.ref]);
@@ -45,6 +46,8 @@ export function useDismiss(open: boolean, ref: Refs, onDismiss: () => void, opts
       const upper = stack.slice(i);
       if (upper.slice(1).some((l) => l.modal)) return;
       if (upper.some((l) => l.inside(e.target as Node))) return;
+      // ignore：自己的开关按钮（如客户端标题栏、工具箱入口）——按下时不先关，交给按钮的 click 去切换
+      if (ignore && e.target instanceof Element && e.target.closest(ignore)) return;
       latest.current.onDismiss();
     };
     const onKey = (e: KeyboardEvent) => {
@@ -59,7 +62,7 @@ export function useDismiss(open: boolean, ref: Refs, onDismiss: () => void, opts
       document.removeEventListener('mousedown', onDown);
       document.removeEventListener('keydown', onKey);
     };
-  }, [open, modal]);
+  }, [open, modal, ignore]);
 }
 
 const handled = new WeakSet<Event>();

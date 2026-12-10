@@ -11,6 +11,9 @@
   if (window.__cosyeeShell || window.top !== window) return;
   window.__cosyeeShell = true;
 
+  var createToolbox = window.__cosyeeCreateToolbox;
+  try { delete window.__cosyeeCreateToolbox; } catch (e) { window.__cosyeeCreateToolbox = undefined; }
+
   var HOME = '__HOME__';
   var OS = '__OS__';
   var H = 38;
@@ -257,14 +260,6 @@
     copy: '<rect x="8.5" y="8.5" width="11" height="11" rx="2"/><path d="M15.5 8.5V6.5a2 2 0 0 0-2-2h-7a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h2"/>',
     globe: '<circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c2.6 2.4 3.9 5.2 3.9 8.5s-1.3 6.1-3.9 8.5c-2.6-2.4-3.9-5.2-3.9-8.5S9.4 5.9 12 3.5z"/>',
     github: '<path d="M15 22v-4a4.8 4.8 0 0 0-1-3.5c3 0 6-2 6-5.5.08-1.25-.27-2.48-1-3.5.28-1.15.28-2.35 0-3.5 0 0-1 0-3 1.5-2.64-.5-5.36-.5-8 0C6 2 5 2 5 3.5c-.3 1.15-.3 2.35 0 3.5A5.4 5.4 0 0 0 4 9c0 3.5 3 5.5 6 5.5-.39.49-.68 1.05-.85 1.65-.17.6-.22 1.23-.15 1.85v4"/><path d="M9 18c-4.51 2-5-2-7-2"/>',
-    twofa: '<path d="M12 3.2 5.2 6v5.2c0 4.5 2.9 7.8 6.8 9.3 3.9-1.5 6.8-4.8 6.8-9.3V6z"/><circle cx="12" cy="10" r="2"/><path d="M12 12v4.2M12 14.5h1.8"/>',
-    checkin: '<rect x="3.75" y="5.25" width="16.5" height="15" rx="2.7"/><path d="M8.25 3.15v3.75M15.75 3.15v3.75M3.75 10.5h16.5"/><path d="M8.7 15.3l2.25 2.25 4.35-4.5"/>',
-    tailnet: '<g fill="currentColor" stroke="none"><circle cx="4.5" cy="4.5" r="2.78" fill-opacity=".32"/><circle cx="12" cy="4.5" r="2.78" fill-opacity=".32"/><circle cx="19.5" cy="4.5" r="2.78" fill-opacity=".32"/><circle cx="4.5" cy="12" r="2.78" fill-opacity="1"/><circle cx="12" cy="12" r="2.78" fill-opacity="1"/><circle cx="19.5" cy="12" r="2.78" fill-opacity="1"/><circle cx="4.5" cy="19.5" r="2.78" fill-opacity=".32"/><circle cx="12" cy="19.5" r="2.78" fill-opacity="1"/><circle cx="19.5" cy="19.5" r="2.78" fill-opacity=".32"/></g>',
-    android: '<rect x="6.4" y="2.6" width="11.2" height="18.8" rx="2.4"/><path d="M10.5 5.8h3"/><circle cx="12" cy="17.9" r=".7" fill="currentColor" stroke="none"/>',
-    waveform: '<path d="M3.75 10.5v3M7.9 6.75v10.5M12 3.75v16.5M16.1 7.5v9M20.25 10.2v3.6"/>',
-    palette: '<path d="M12 3.3a8.7 8.7 0 1 0 0 17.4h1.2a2.1 2.1 0 0 0 2.1-2.1c0-.6-.2-1.1-.6-1.5a2 2 0 0 1 1.5-3.2h1.6A2.9 2.9 0 0 0 20.7 11c0-4.4-3.9-7.7-8.7-7.7z"/><circle cx="8.1" cy="9.9" r="1.05" fill="currentColor" stroke="none"/><circle cx="12" cy="7.65" r="1.05" fill="currentColor" stroke="none"/><circle cx="15.9" cy="9.9" r="1.05" fill="currentColor" stroke="none"/><circle cx="8.25" cy="14.4" r="1.05" fill="currentColor" stroke="none"/>',
-    mail: '<rect x="3.5" y="5.5" width="17" height="13" rx="2.2"/><path d="M4.2 6.3 12 12l7.8-5.7"/>',
-    address: '<path d="M12 2.7c-3.75 0-6.6 2.85-6.6 6.6 0 4.95 6.6 12 6.6 12s6.6-7.05 6.6-12c0-3.75-2.85-6.6-6.6-6.6Z"/><circle cx="12" cy="9.3" r="2.33"/>',
     toolbox: '<rect x="3.3" y="7.8" width="17.4" height="12" rx="2.4"/><path d="M9 7.8V5.7a1.5 1.5 0 0 1 1.5-1.5h3a1.5 1.5 0 0 1 1.5 1.5v2.1"/><path d="M3.3 12.9h6.6M14.1 12.9h6.6"/><rect x="9.9" y="11.4" width="4.2" height="3" rx=".9"/>'
   };
   function icon(name) {
@@ -421,7 +416,27 @@
     '@media (prefers-reduced-motion:reduce){.menu,.cap,.mode .pill{transition:none}}'
   ].join('\n');
 
-  var host, root, bar, menu, smenu, cap, maxBtn, hot = -1, items = [];
+  var host, root, bar, menu, smenu, cap, maxBtn, toolboxCtrl = null, hot = -1, items = [];
+  var toolboxQueue = [];
+
+  // 桌面端且非 HOME 页立即暴露 window.__cosyeeToolbox；若此时 DOM 尚未就绪则暂存调用，build() 后重放
+  if (!isHome && typeof createToolbox === 'function') {
+    window.__cosyeeToolbox = {
+      version: 1,
+      register: function (tools, opts) {
+        if (toolboxCtrl) toolboxCtrl.api.register(tools, opts);
+        else toolboxQueue.push(['register', tools, opts]);
+      },
+      setState: function (id, state) {
+        if (toolboxCtrl) toolboxCtrl.api.setState(id, state);
+        else toolboxQueue.push(['setState', id, state]);
+      },
+      setOpen: function (open) {
+        if (toolboxCtrl) toolboxCtrl.api.setOpen(open);
+        else toolboxQueue.push(['setOpen', open]);
+      }
+    };
+  }
 
   // 当前模式（工作台 / 管家），与 web/src/core/hubMode.ts 同键同义；页面稍后会派发 cosyee:mode-state 校正
   function readMode() {
@@ -597,19 +612,10 @@
     if (!isHome) {
       html += '<button class="rs" id="rs" hidden aria-haspopup="dialog" aria-expanded="false"><span class="rd"></span><span class="rt"></span></button>';
     }
-    // 右侧工具：两步验证、内置浏览器、每日签到、Tailscale、设计系统、安卓模拟器、语音用量、邮件、工具箱。页面（cosyee 网页）支持时才显示：页面加载后发 cosyee:browser-ready
+    // 右侧工具区：固定保留 GitHub (#g) 与工具箱入口 (#x)；其余工具按钮由 window.__cosyeeToolbox.register 动态渲染（旧网页走兼容层）
     if (!isHome) {
       html += '<div class="tools" hidden>'
-        + '<button class="ib" id="t" aria-label="两步验证" aria-pressed="false" title="两步验证">' + icon('twofa') + '</button>'
-        + '<button class="ib" id="b" aria-label="内置浏览器" aria-pressed="false" title="内置浏览器 ' + BROWSER_KEY + '">' + icon('globe') + '</button>'
         + '<button class="ib" id="g" aria-label="GitHub" title="GitHub 项目主页">' + icon('github') + '</button>'
-        + '<button class="ib" id="k" aria-label="每日签到" aria-pressed="false" title="每日签到" hidden>' + icon('checkin') + '<span class="dot" hidden></span></button>'
-        + '<button class="ib" id="n" aria-label="Tailscale" aria-pressed="false" title="Tailscale" hidden>' + icon('tailnet') + '</button>'
-        + '<button class="ib" id="d" aria-label="设计系统" aria-pressed="false" title="设计系统" hidden>' + icon('palette') + '</button>'
-        + '<button class="ib" id="a" aria-label="安卓模拟器" aria-pressed="false" title="安卓模拟器" hidden>' + icon('android') + '</button>'
-        + '<button class="ib" id="s" aria-label="语音用量" aria-pressed="false" aria-haspopup="dialog" title="语音用量" hidden>' + icon('waveform') + '<span class="dot" hidden></span></button>'
-        + '<button class="ib" id="l" aria-label="邮件" aria-pressed="false" aria-haspopup="dialog" title="邮件" hidden>' + icon('mail') + '</button>'
-        + '<button class="ib" id="r" aria-label="测试地址" aria-pressed="false" aria-haspopup="dialog" title="测试地址" hidden>' + icon('address') + '</button>'
         + '<button class="ib" id="x" aria-label="工具箱" aria-pressed="false" aria-haspopup="menu" aria-expanded="false" title="工具箱">' + icon('toolbox') + '<span class="dot" hidden></span></button>'
         + '</div>';
     }
@@ -671,23 +677,6 @@
         if (m === 'work' || m === 'hub') paintMode(m);
       });
     }
-    var twoFaBtn = root.getElementById('t');
-    if (twoFaBtn) {
-      twoFaBtn.onclick = function () { window.dispatchEvent(new CustomEvent('cosyee:2fa')); };
-      window.addEventListener('cosyee:2fa-state', function (e) {
-        twoFaBtn.setAttribute('aria-pressed', String(!!(e.detail && e.detail.open)));
-      });
-    }
-    var browserBtn = root.getElementById('b');
-    if (browserBtn) {
-      browserBtn.onclick = function () { window.dispatchEvent(new CustomEvent('cosyee:browser')); };
-      var showTools = function () { browserBtn.parentNode.hidden = false; };
-      if (window.__cosyeeBrowserReady) showTools();
-      window.addEventListener('cosyee:browser-ready', showTools);
-      window.addEventListener('cosyee:browser-state', function (e) {
-        browserBtn.setAttribute('aria-pressed', String(!!(e.detail && e.detail.open)));
-      });
-    }
     // GitHub（g）：在内置浏览器面板打开项目主页（页面收下 cosyee:browser-open），没人收下时用系统浏览器
     var githubBtn = root.getElementById('g');
     if (githubBtn) {
@@ -697,95 +686,32 @@
         if (window.dispatchEvent(ev) && typeof window.__cosyeeOpenExternal === 'function') window.__cosyeeOpenExternal(url);
       };
     }
-    var checkinBtn = root.getElementById('k');
     var toolboxBtn = root.getElementById('x');
-    // Tailscale（n）、设计系统（d）与安卓模拟器（a）：点按派发事件，页面回报打开状态
-    var extraBtns = { tailnet: root.getElementById('n'), design: root.getElementById('d'), android: root.getElementById('a') };
-    Object.keys(extraBtns).forEach(function (id) {
-      var btn = extraBtns[id];
-      if (!btn) return;
-      btn.onclick = function () { window.dispatchEvent(new CustomEvent('cosyee:' + id)); };
-      window.addEventListener('cosyee:' + id + '-state', function (e) {
-        btn.setAttribute('aria-pressed', String(!!(e.detail && e.detail.open)));
-      });
-    });
-    // 语音用量（s）：页面收下 cosyee:speech 就切换面板；旧页面不认这个事件时退回 cosyee:speech-usage（只打开）
-    var speechBtn = root.getElementById('s');
-    if (speechBtn) {
-      speechBtn.onclick = function () {
-        if (window.dispatchEvent(new CustomEvent('cosyee:speech', { cancelable: true }))) window.dispatchEvent(new CustomEvent('cosyee:speech-usage'));
-      };
-      window.addEventListener('cosyee:speech-state', function (e) {
-        speechBtn.setAttribute('aria-pressed', String(!!(e.detail && e.detail.open)));
-      });
-    }
-    // 邮件（l）：页面收下 cosyee:mail 就切换面板
-    var mailBtn = root.getElementById('l');
-    if (mailBtn) {
-      mailBtn.onclick = function () { window.dispatchEvent(new CustomEvent('cosyee:mail')); };
-      window.addEventListener('cosyee:mail-state', function (e) {
-        mailBtn.setAttribute('aria-pressed', String(!!(e.detail && e.detail.open)));
-      });
-    }
-    // 测试地址（r）：页面收下 cosyee:address 就切换面板
-    var addressBtn = root.getElementById('r');
-    if (addressBtn) {
-      addressBtn.onclick = function () { window.dispatchEvent(new CustomEvent('cosyee:address')); };
-      window.addEventListener('cosyee:address-state', function (e) {
-        addressBtn.setAttribute('aria-pressed', String(!!(e.detail && e.detail.open)));
-      });
-    }
+    var toolsEl = root.querySelector('.tools');
     initRemoteStats();
-    if (checkinBtn) {
-      checkinBtn.onclick = function () { window.dispatchEvent(new CustomEvent('cosyee:checkin')); };
-      window.addEventListener('cosyee:checkin-state', function (e) {
-        checkinBtn.setAttribute('aria-pressed', String(!!(e.detail && e.detail.open)));
+    if (!isHome && toolboxBtn && toolsEl && githubBtn && typeof createToolbox === 'function') {
+      toolboxCtrl = createToolbox({
+        host: host,
+        root: root,
+        toolsEl: toolsEl,
+        ghBtn: githubBtn,
+        tbBtn: toolboxBtn,
+        browserKey: BROWSER_KEY,
+        closeOtherMenus: function () {
+          if (menu && isOpen()) toggle(false);
+          if (smenu && srvOpen()) toggleServers(false);
+        }
       });
-    }
-    if (toolboxBtn) {
-      var checkinDotEl = checkinBtn ? checkinBtn.querySelector('.dot') : null;
-      var toolboxDotEl = toolboxBtn.querySelector('.dot');
-      toolboxBtn.onclick = function () { window.dispatchEvent(new CustomEvent('cosyee:toolbox')); };
-      var applyToolboxState = function (d) {
-        if (!d) return;
-        var isOpen = !!d.open;
-        toolboxBtn.setAttribute('aria-pressed', String(isOpen));
-        toolboxBtn.setAttribute('aria-expanded', String(isOpen));
-        var p = d.placement;
-        if (p) {
-          if (twoFaBtn) twoFaBtn.hidden = !p.twofa;
-          if (browserBtn) browserBtn.hidden = !p.browser;
-          if (checkinBtn) checkinBtn.hidden = !p.checkin;
-          if (extraBtns.tailnet) extraBtns.tailnet.hidden = !p.tailnet;
-          if (extraBtns.design) extraBtns.design.hidden = !p.design;
-          if (extraBtns.android) extraBtns.android.hidden = !p.android;
-          if (speechBtn) speechBtn.hidden = !p.speech;
-          if (mailBtn) mailBtn.hidden = !p.mail;
-          if (addressBtn) addressBtn.hidden = !p.address;
+      if (toolboxQueue.length) {
+        var q = toolboxQueue;
+        toolboxQueue = [];
+        for (var qi = 0; qi < q.length; qi++) {
+          var call = q[qi];
+          if (call[0] === 'register') toolboxCtrl.api.register(call[1], call[2]);
+          else if (call[0] === 'setState') toolboxCtrl.api.setState(call[1], call[2]);
+          else if (call[0] === 'setOpen') toolboxCtrl.api.setOpen(call[1]);
         }
-        // 顶栏顺序（工具箱托盘拖动调整）：按 order 依次排到 GitHub 按钮之前；旧页面不带 order 时保持原顺序
-        if (Array.isArray(d.order)) {
-          var byId = { twofa: twoFaBtn, browser: browserBtn, checkin: checkinBtn, tailnet: extraBtns.tailnet, design: extraBtns.design, android: extraBtns.android, speech: speechBtn, mail: mailBtn, address: addressBtn };
-          var ghBtn = root.getElementById('g');
-          if (ghBtn && ghBtn.parentNode) {
-            d.order.forEach(function (id) {
-              var b = byId[id];
-              if (b && b.parentNode === ghBtn.parentNode) ghBtn.parentNode.insertBefore(b, ghBtn);
-            });
-          }
-        }
-        if (speechBtn) {
-          var speechDotEl = speechBtn.querySelector('.dot');
-          speechDotEl.hidden = !d.speechDot;
-          speechBtn.title = d.speechDot ? '语音用量（有云端额度已停用）' : '语音用量';
-        }
-        var hasDot = !!d.checkinDot;
-        var checkinInTop = !!(p && p.checkin);
-        if (checkinDotEl) checkinDotEl.hidden = !(hasDot && checkinInTop);
-        if (toolboxDotEl) toolboxDotEl.hidden = !(hasDot && !checkinInTop);
-      };
-      if (window.__cosyeeToolboxState) applyToolboxState(window.__cosyeeToolboxState);
-      window.addEventListener('cosyee:toolbox-state', function (e) { applyToolboxState(e.detail); });
+      }
     }
     items.forEach(function (b, i) {
       b.addEventListener('pointerenter', function () { setHot(i); });
@@ -830,6 +756,7 @@
   function toggle(force) {
     var open = force === undefined ? !isOpen() : force;
     if (open && smenu) toggleServers(false);
+    if (open && toolboxCtrl) toolboxCtrl.close();
     menu.classList.toggle('open', open);
     root.getElementById('m').setAttribute('aria-expanded', String(open));
     if (open) { setHot(0, true); items[0].focus({ preventScroll: true }); }
@@ -955,6 +882,7 @@
     var open = force === undefined ? !srvOpen() : force;
     if (open) {
       toggle(false);
+      if (toolboxCtrl) toolboxCtrl.close();
       renderServers();
       var r = c.getBoundingClientRect();
       smenu.style.left = Math.max(6, r.left) + 'px';

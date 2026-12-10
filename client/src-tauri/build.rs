@@ -85,6 +85,9 @@ fn main() {
         "get_close_pref",
         "set_close_pref",
         "window_close_decide",
+        // 标题栏工具箱布局持久化（仅桌面，供客户端外壳脚本在服务端页面读写）
+        "toolbox_layout_get",
+        "toolbox_layout_set",
     ];
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(tauri_build::AppManifest::new().commands(COMMANDS)))
         .expect("tauri-build 失败");

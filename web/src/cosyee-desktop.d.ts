@@ -30,10 +30,38 @@ interface CosyeeLocalRemoteBridge {
   request(method: string, path: string, body?: string): Promise<CosyeeLocalRemoteReply>;
 }
 
+/** 桌面客户端标题栏注入的工具箱注册接口（titlebar.js） */
+interface CosyeeToolboxToolDesc {
+  id: string;
+  label: string;
+  /** 完整 <svg> 外层 HTML，currentColor 着色 */
+  icon: string;
+  onSelect: () => void;
+  defaultTopbar?: boolean;
+}
+
+interface CosyeeToolboxLayoutInit {
+  topbar: string[];
+  menu: string[];
+}
+
+interface CosyeeToolboxState {
+  active?: boolean;
+  dot?: 'warn' | 'info' | null;
+}
+
+interface CosyeeToolboxBridge {
+  version: number;
+  register(tools: CosyeeToolboxToolDesc[], opts?: { initialLayout?: CosyeeToolboxLayoutInit }): void;
+  setState(id: string, state: CosyeeToolboxState): void;
+  setOpen?(open: boolean): void;
+}
+
 interface Window {
   cosyeeDesktop?: CosyeeDesktop;
   CosyeeNative?: CosyeeNative;
   __cosyeeBrowserWindow?: CosyeeBrowserWindow;
   __cosyeeOpenExternal?: (url: string) => Promise<unknown>;
   __cosyeeLocalRemote?: CosyeeLocalRemoteBridge;
+  __cosyeeToolbox?: CosyeeToolboxBridge;
 }

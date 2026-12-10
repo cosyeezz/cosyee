@@ -4,7 +4,8 @@
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { TOOLBOX_MAX_TOPBAR, type ToolboxLayout, type ToolboxToolId } from '../../core/toolbox/prefs';
-import { Icon, type IconName } from '../icons/Icon';
+import { TOOL_DEF_BY_ID } from '../../core/toolbox/registry';
+import { Icon } from '../icons/Icon';
 import { Menu, type MenuEntry } from '../menus/Menu';
 import { inertLeaving, useAlwaysPresence } from '../twofa/motion';
 import './ToolboxMenu.css';
@@ -28,27 +29,6 @@ export interface ToolboxMenuProps {
   /** 禁止点击外部自动关闭（dev 页调试用） */
   disableOutsideClose?: boolean;
 }
-
-interface ToolDef {
-  id: ToolboxToolId;
-  name: string;
-  icon: IconName;
-}
-
-const TOOLS: ToolDef[] = [
-  { id: 'twofa', name: '两步验证', icon: 'twofa' },
-  { id: 'browser', name: '内置浏览器', icon: 'globe' },
-  { id: 'checkin', name: '每日签到', icon: 'checkin' },
-  { id: 'tailnet', name: 'Tailscale', icon: 'tailnet' },
-  { id: 'speech', name: '语音用量', icon: 'waveform' },
-  { id: 'files', name: '文件传输', icon: 'transfer' },
-  { id: 'design', name: '设计系统', icon: 'palette' },
-  { id: 'collab', name: '跨机协同', icon: 'collab-pc' },
-  { id: 'android', name: '安卓模拟器', icon: 'android' },
-  { id: 'mail', name: '邮件', icon: 'mail' },
-  { id: 'address', name: '测试地址', icon: 'address' },
-];
-const TOOL_BY_ID = new Map(TOOLS.map((t) => [t.id, t]));
 
 type Zone = 'tray' | 'grid';
 const PH = '__ph' as const;
@@ -384,14 +364,14 @@ export function ToolboxMenu({
 
   if (!inline && !mounted) return null;
 
-  const dragTool = drag ? TOOL_BY_ID.get(drag.id)! : null;
+  const dragTool = drag ? TOOL_DEF_BY_ID.get(drag.id)! : null;
   const trayBlocked = !!drag && drag.from === 'grid' && !canEnterTray(drag);
   const emptySlots = Math.max(0, TOOLBOX_MAX_TOPBAR - trayIds.length);
   const dotOf = (id: ToolboxToolId) => (id === 'checkin' && checkinDot) || (id === 'speech' && speechDot);
 
   const ctxItems: MenuEntry[] = ctx
     ? [
-        { key: 'open', label: '打开', icon: TOOL_BY_ID.get(ctx.id)!.icon, onSelect: () => { onSelectTool(ctx.id); if (!inline) onClose(); } },
+        { key: 'open', label: '打开', icon: TOOL_DEF_BY_ID.get(ctx.id)!.iconName, onSelect: () => { onSelectTool(ctx.id); if (!inline) onClose(); } },
         topbar.includes(ctx.id)
           ? { key: 'out', label: '移出顶栏', onSelect: () => moveTo(ctx.id, 'grid') }
           : isFixed(ctx.id)
@@ -422,7 +402,7 @@ export function ToolboxMenu({
         <div className="cz-tbox-tray__icons">
           {trayIds.map((id) => {
             if (id === PH) return <span key={PH} data-toolbox-slot={PH} className="cz-tbox-slot is-ph" aria-hidden="true" />;
-            const t = TOOL_BY_ID.get(id)!;
+            const t = TOOL_DEF_BY_ID.get(id)!;
             return (
               <button
                 key={id}
@@ -438,7 +418,7 @@ export function ToolboxMenu({
                 onContextMenu={(e) => openCtx(e, id)}
                 onKeyDown={(e) => onItemKey(e, id)}
               >
-                <Icon name={t.icon} size={15} />
+                <Icon name={t.iconName} size={15} />
                 {dotOf(id) && <span className="cz-tbox-dot" aria-hidden="true" />}
               </button>
             );
@@ -459,7 +439,7 @@ export function ToolboxMenu({
               </div>
             );
           }
-          const t = TOOL_BY_ID.get(id)!;
+          const t = TOOL_DEF_BY_ID.get(id)!;
           const showDot = dotOf(id);
           return (
             <div
@@ -477,7 +457,7 @@ export function ToolboxMenu({
               onKeyDown={(e) => onItemKey(e, id)}
             >
               <span className="cz-tbox-tile">
-                <Icon name={t.icon} size={18} />
+                <Icon name={t.iconName} size={18} />
                 {showDot && (
                   <span className="cz-tbox-dot" aria-label={id === 'checkin' ? '今日有待签到账号' : '有云端额度已停用'} />
                 )}
@@ -499,7 +479,7 @@ export function ToolboxMenu({
           style={{ left: drag.x, top: drag.y }}
           aria-hidden="true"
         >
-          <Icon name={dragTool.icon} size={effTarget === 'tray' ? 15 : 18} />
+          <Icon name={dragTool.iconName} size={effTarget === 'tray' ? 15 : 18} />
         </div>,
         document.body,
       )}
