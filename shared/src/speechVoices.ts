@@ -245,7 +245,19 @@ export const SPEECH_VOICES_2: readonly SpeechVoiceInfo[] = [
   { id: 'en_female_zendaya_p1_uranus_bigtts', name: 'Zendaya', gender: 'f', desc: '美式女声', group: 'en' },
 ];
 
-export function findSpeechVoice(engine: 'tts3' | 'tts2', id: string): SpeechVoiceInfo | undefined {
-  const list = engine === 'tts3' ? SPEECH_VOICES_3 : SPEECH_VOICES_2;
+/** 微软 Edge 免费朗读中文音色 */
+export const SPEECH_VOICES_EDGE: readonly SpeechVoiceInfo[] = [
+  { id: 'zh-CN-XiaoxiaoNeural', name: '晓晓', gender: 'f', desc: '温暖自然', group: 'general' },
+  { id: 'zh-CN-XiaoyiNeural', name: '晓伊', gender: 'f', desc: '活泼亲切', group: 'general' },
+  { id: 'zh-CN-YunjianNeural', name: '云健', gender: 'm', desc: '沉稳解说', group: 'general' },
+  { id: 'zh-CN-YunxiNeural', name: '云希', gender: 'm', desc: '阳光清朗', group: 'general' },
+  { id: 'zh-CN-YunxiaNeural', name: '云夏', gender: 'm', desc: '少年童声', group: 'role' },
+  { id: 'zh-CN-YunyangNeural', name: '云扬', gender: 'm', desc: '专业新闻', group: 'general' },
+  { id: 'zh-CN-liaoning-XiaobeiNeural', name: '晓北', gender: 'f', desc: '东北方言', group: 'dialect' },
+  { id: 'zh-CN-shaanxi-XiaoniNeural', name: '晓妮', gender: 'f', desc: '陕西方言', group: 'dialect' },
+];
+
+export function findSpeechVoice(engine: 'edge' | 'tts3' | 'tts2', id: string): SpeechVoiceInfo | undefined {
+  const list = engine === 'edge' ? SPEECH_VOICES_EDGE : engine === 'tts3' ? SPEECH_VOICES_3 : SPEECH_VOICES_2;
   return list.find((voice) => voice.id === id);
 }

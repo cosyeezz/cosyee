@@ -247,6 +247,7 @@ describe('Speech 门面回退、状态、设置与缓存 id', () => {
       doubao3,
       warn: (m) => warnings.push(m),
     });
+    speech.updateSettings({ edgeEnabled: false });
 
     // 云端初始有 key 且未出错时，status 直接报 ready（即使本机未下载）
     vi.spyOn(local, 'status').mockReturnValue({ tts: { phase: 'missing' }, stt: { phase: 'missing' } });
@@ -356,6 +357,8 @@ describe('Speech 门面回退、状态、设置与缓存 id', () => {
     const store2 = new StateStore(stateFile);
     expect(store2.getSpeechSettings()).toEqual({
       provider: 'doubao',
+      edgeEnabled: true,
+      edgeVoice: 'zh-CN-XiaoxiaoNeural',
       voice3: 'multi_female_xiaohe_taiwan_v3_uranus_bigtts',
       voice: 'zh_female_shuangkuaisisi_uranus_bigtts',
       speed: 1.25,

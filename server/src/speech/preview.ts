@@ -7,14 +7,16 @@ import type {
 } from '@cosyee/shared';
 import { DoubaoError, type DoubaoSpeech } from './doubao.js';
 import type { Doubao3Speech } from './doubao3.js';
+import type { EdgeSpeech } from './edge.js';
 import type { SpeechSegment } from './text.js';
 import { type SpeechUsageStore, countTts2Chars, countTts3Chars } from './usage.js';
 
-export type PreviewEngine = 'tts3' | 'tts2';
+export type PreviewEngine = 'edge' | 'tts3' | 'tts2';
 
 export interface PreviewSpeechDeps {
   getSettings(): SpeechSettings;
   getApiKey(): string | null;
+  edge: Pick<EdgeSpeech, 'synthesizeMp3'>;
   doubao: Pick<DoubaoSpeech, 'synthesizeWav'>;
   doubao3: Pick<Doubao3Speech, 'synthesizeWav'>;
   usage: Pick<SpeechUsageStore, 'view' | 'record'>;
@@ -41,7 +43,7 @@ export function hasPreviewOverride(
   opts?: SpeechTestOptions,
 ): opts is SpeechTestOptions & { engine: PreviewEngine; voice: string } {
   return (
-    (opts?.engine === 'tts3' || opts?.engine === 'tts2') &&
+    (opts?.engine === 'edge' || opts?.engine === 'tts3' || opts?.engine === 'tts2') &&
     typeof opts.voice === 'string' &&
     opts.voice.trim().length > 0
   );
@@ -57,7 +59,11 @@ export function classifyPreviewError(engine: PreviewEngine, err: unknown): Previ
   const rawMessage = err instanceof Error ? err.message : String(err ?? '');
 
   let code: SpeechTestErrorCode = 'other';
-  if (engine === 'tts3') {
+  if (engine === 'edge') {
+    if (/not-found|no-audio|未返回音频/i.test(rawMessage)) {
+      code = 'not-found';
+    }
+  } else if (engine === 'tts3') {
     if (reasonKey === 'tts3:voice_access_denied' || httpStatus === 403) {
       code = 'denied';
     } else if (reasonKey === 'tts3:voice_not_found' || httpStatus === 404) {
@@ -93,7 +99,7 @@ export function classifyPreviewError(engine: PreviewEngine, err: unknown): Previ
   return { code, error, ...(logid ? { logid } : {}) };
 }
 
-/** 使用临时指定的引擎、音色与语速合成试听音频（data:audio/wav;base64,...） */
+/** 使用临时指定的引擎、音色与语速合成试听音频（data:audio/wav;base64,... 或 data:audio/mpeg;base64,...） */
 export async function runSpeechPreview(
   deps: PreviewSpeechDeps,
   opts: SpeechTestOptions & { engine: PreviewEngine; voice: string },
@@ -101,6 +107,40 @@ export async function runSpeechPreview(
   const engine = opts.engine;
   const voice = opts.voice.trim();
   const settings = deps.getSettings();
+
+  const rawSpeed =
+    typeof opts.speed === 'number' && Number.isFinite(opts.speed) ? opts.speed : settings.speed;
+  const speed = Math.max(0.5, Math.min(2.0, rawSpeed));
+  const rawText = typeof opts.text === 'string' ? opts.text.trim() : '';
+  const clipped = (rawText.length > 0 ? rawText : deps.defaultText).slice(0, MAX_PREVIEW_TEXT_LEN);
+  // 不带句末标点的极短句（如「你好」）豆包会报「No readable text」，补一个句号
+  const text = /[。！？.!?]$/.test(clipped) ? clipped : `${clipped}。`;
+
+  if (engine === 'edge') {
+    try {
+      const mp3 = await deps.edge.synthesizeMp3(text, {
+        voice,
+        speed,
+        pronunciation: settings.pronunciation,
+      });
+      return {
+        ok: true,
+        provider: 'doubao',
+        engine: 'edge',
+        audio: `data:audio/mpeg;base64,${mp3.toString('base64')}`,
+      };
+    } catch (e) {
+      const info = classifyPreviewError('edge', e);
+      return {
+        ok: false,
+        provider: 'doubao',
+        engine: 'edge',
+        code: info.code,
+        error: info.error,
+      };
+    }
+  }
+
   const apiKey = deps.getApiKey();
   if (!apiKey) {
     return {
@@ -123,13 +163,6 @@ export async function runSpeechPreview(
     };
   }
 
-  const rawSpeed =
-    typeof opts.speed === 'number' && Number.isFinite(opts.speed) ? opts.speed : settings.speed;
-  const speed = Math.max(0.5, Math.min(2.0, rawSpeed));
-  const rawText = typeof opts.text === 'string' ? opts.text.trim() : '';
-  const clipped = (rawText.length > 0 ? rawText : deps.defaultText).slice(0, MAX_PREVIEW_TEXT_LEN);
-  // 不带句末标点的极短句（如「你好」）豆包会报「No readable text」，补一个句号
-  const text = /[。！？.!?]$/.test(clipped) ? clipped : `${clipped}。`;
   const seg: SpeechSegment = { text, pause: 'sentence' };
 
   try {

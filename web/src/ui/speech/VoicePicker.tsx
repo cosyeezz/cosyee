@@ -8,7 +8,7 @@ import {
   type CSSProperties,
   type KeyboardEvent,
 } from 'react';
-import { SPEECH_VOICES_2, SPEECH_VOICES_3, type SpeechVoiceInfo } from '@cosyee/shared';
+import { SPEECH_VOICES_2, SPEECH_VOICES_3, SPEECH_VOICES_EDGE, type SpeechVoiceInfo } from '@cosyee/shared';
 import { api } from '../../core/api';
 import { previewVoice, stopPreview, subscribePreview, type PreviewState } from '../../core/speech/preview';
 import { Icon } from '../icons/Icon';
@@ -24,7 +24,7 @@ import {
 import { probeKey, type ProbeClassification, type VoiceProbeEngine, type VoiceProbeMap } from './voiceProbe';
 import './VoicePicker.css';
 
-export type VoiceSlot = 'main' | 'backup';
+export type VoiceSlot = 'edge' | 'main' | 'backup';
 type FilterId = 'all' | 'f' | 'm' | 'special';
 
 const FILTERS: readonly SegmentedItem<FilterId>[] = [
@@ -68,7 +68,7 @@ export function VoicePicker(props: VoicePickerProps) {
       sideOffset={6}
       collisionPadding={8}
       className="cz-vp"
-      aria-label={props.slot === 'main' ? '选择主音色' : '选择备用音色'}
+      aria-label={props.slot === 'edge' ? '选择 Edge 音色' : props.slot === 'main' ? '选择主音色' : '选择备用音色'}
       onOpenAutoFocus={(e) => e.preventDefault()}
     >
       <VoicePickerBody {...props} />
@@ -85,8 +85,8 @@ function VoicePickerBody({
   onApply,
   onClose,
 }: VoicePickerProps) {
-  const engine: VoiceProbeEngine = slot === 'main' ? 'tts3' : 'tts2';
-  const list = slot === 'main' ? SPEECH_VOICES_3 : SPEECH_VOICES_2;
+  const engine: VoiceProbeEngine = slot === 'edge' ? 'edge' : slot === 'main' ? 'tts3' : 'tts2';
+  const list = slot === 'edge' ? SPEECH_VOICES_EDGE : slot === 'main' ? SPEECH_VOICES_3 : SPEECH_VOICES_2;
 
   const listRef = useRef<HTMLDivElement>(null);
   const batchAbortRef = useRef(false);
@@ -272,7 +272,9 @@ function VoicePickerBody({
     <>
       <div className="cz-vp__head">
         <div className="cz-vp__title">
-          <span className="cz-vp__title-main">{slot === 'main' ? '主音色 · 豆包 3.0' : '备用音色 · 豆包 2.0'}</span>
+          <span className="cz-vp__title-main">
+            {slot === 'edge' ? 'Edge 朗读音色' : slot === 'main' ? '主音色 · 豆包 3.0' : '备用音色 · 豆包 2.0'}
+          </span>
           <span className="cz-vp__sub">内置 {list.length} 个 · 已确认可用 {okCount} 个</span>
         </div>
         <Button
@@ -425,7 +427,13 @@ function VoicePickerBody({
               <TextField
                 type="text"
                 className="cz-vp__custom-field"
-                placeholder={slot === 'main' ? 'voice_id，如 multi_female_…' : 'speaker ID，如 zh_male_…'}
+                placeholder={
+                  slot === 'edge'
+                    ? '音色名，如 zh-CN-XiaoxiaoNeural'
+                    : slot === 'main'
+                      ? 'voice_id，如 multi_female_…'
+                      : 'speaker ID，如 zh_male_…'
+                }
                 value={customId}
                 spellCheck={false}
                 autoFocus

@@ -1,6 +1,6 @@
-// 语音服务门面：豆包云端优先（3.0 → 2.0）、本机 sherpa-onnx 兜底。
-// - provider='doubao' 且有密钥时，朗读按 3.0（小何 3.0）→ 2.0（爽快思思）→ 本机顺序回退；
-//   云端失败（无 key、网络、鉴权、额度、限流、超时）或达到免费/月度上限时自动切换下一级，同类原因只记一次警告。
+// 语音服务门面：Edge 免费首选，豆包云端（3.0 → 2.0）备用，本机 sherpa-onnx 兜底。
+// - provider='doubao'（云端）且 edgeEnabled 时，朗读按 Edge → 豆包 3.0 → 豆包 2.0 → 本机顺序回退；
+//   Edge 失败后熔断 10 分钟并降级到豆包/本机，不计豆包额度；豆包失败或达上限时切下一级。
 // - 视频转写（transcribeSamples / ensureStt）仍固定走本机。
 import crypto from 'node:crypto';
 import {
@@ -25,6 +25,7 @@ import { MODELS } from './assets.js';
 import { DEFAULT_HOTWORDS, doubaoConfigPath, doubaoKeyHint, readDoubaoConfig, writeDoubaoApiKey } from './config.js';
 import { DOUBAO_TTS_MAX_SEG, DoubaoError, DoubaoSpeech, type DoubaoWebSocketLike } from './doubao.js';
 import { DOUBAO3_TTS_MAX_SEG, Doubao3BidiTtsClient, Doubao3Speech } from './doubao3.js';
+import { EDGE_TTS_MAX_SEG, EdgeError, EdgeSpeech } from './edge.js';
 import { LocalSpeech, MAX_STT_SECONDS, SpeechNotReady, type TranscriptSegment, resolveLocalTtsSpeed } from './local.js';
 import { hasPreviewOverride, runSpeechPreview } from './preview.js';
 import {
@@ -43,6 +44,8 @@ export {
   DoubaoError,
   DoubaoSpeech,
   DoubaoSttStreamSession,
+  EdgeError,
+  EdgeSpeech,
   LocalSpeech,
   MAX_STT_SECONDS,
   SpeechNotReady,
@@ -58,6 +61,8 @@ const MAX_TEXT = 20_000;
 const AUDIO_CACHE = 80;
 const PREPARED_CACHE = 50;
 const TEST_SAMPLE_TEXT = '你好，语音服务已就绪。';
+/** Edge 失败后熔断时长（10 分钟内跳过 Edge，直接走豆包/本机） */
+export const EDGE_CIRCUIT_MS = 10 * 60 * 1000;
 
 /** 简单的 LRU：Map 保持插入顺序，命中时挪到末尾 */
 function lruGet<K, V>(m: Map<K, V>, k: K): V | undefined {
@@ -77,6 +82,7 @@ function lruSet<K, V>(m: Map<K, V>, k: K, v: V, max: number): void {
 interface PreparedEntry {
   segs: SpeechSegment[];
   engine: SpeechTtsEngine;
+  edgeVoice: string;
   voice3: string;
   voice2: string;
   speed: number;
@@ -95,11 +101,14 @@ export interface SpeechOptions {
   /** 用量记录文件路径（默认 ~/.cosyee/speech/usage.json，测试可覆盖） */
   usageFile?: string;
   local?: LocalSpeech;
+  edge?: EdgeSpeech;
   doubao?: DoubaoSpeech;
   doubao3?: Doubao3Speech;
   usage?: SpeechUsageStore;
   /** 警告输出函数（测试可注入） */
   warn?: (msg: string) => void;
+  /** 当前时间戳（毫秒，测试可注入用于验证熔断） */
+  now?: () => number;
 }
 
 function cloneSettings(s: SpeechSettings): SpeechSettings {
@@ -147,30 +156,39 @@ export function computeTtsCacheId(
 
 export class Speech {
   readonly local: LocalSpeech;
+  readonly edge: EdgeSpeech;
   readonly doubao: DoubaoSpeech;
   readonly doubao3: Doubao3Speech;
   readonly usage: SpeechUsageStore;
   private readonly settingsStore: SpeechSettingsStore;
   private readonly keyFile: string;
   private readonly warnLog: (msg: string) => void;
+  private readonly nowFn: () => number;
 
   private prepared = new Map<string, PreparedEntry>();
   private audio = new Map<string, Promise<Buffer>>();
   private cloudError: string | null = null;
+  private edgeBlockedUntil = 0;
   private warnedReasons = new Set<string>();
 
   constructor(opts: SpeechOptions = {}) {
     this.local = opts.local ?? new LocalSpeech();
+    this.edge = opts.edge ?? new EdgeSpeech();
     this.doubao = opts.doubao ?? new DoubaoSpeech();
     this.doubao3 = opts.doubao3 ?? new Doubao3Speech();
     this.usage = opts.usage ?? new SpeechUsageStore(opts.usageFile ? { file: opts.usageFile } : {});
     this.settingsStore = opts.settings ?? createMemorySettings();
     this.keyFile = opts.keyFile ?? doubaoConfigPath();
     this.warnLog = opts.warn ?? ((msg) => console.warn(msg));
+    this.nowFn = opts.now ?? (() => Date.now());
   }
 
   private getApiKey(): string | null {
     return readDoubaoConfig(this.keyFile)?.apiKey ?? null;
+  }
+
+  private isEdgeAvailable(settings: SpeechSettings): boolean {
+    return settings.provider === 'doubao' && settings.edgeEnabled && this.nowFn() >= this.edgeBlockedUntil;
   }
 
   private cloudState(): SpeechCloudState {
@@ -179,10 +197,17 @@ export class Speech {
     return 'ok';
   }
 
-  private warnOnce(reasonKey: string, detail: string): void {
+  private warnOnce(reasonKey: string, detail: string, prefix = '[speech] 豆包云端不可用，已回退本机语音'): void {
     if (this.warnedReasons.has(reasonKey)) return;
     this.warnedReasons.add(reasonKey);
-    this.warnLog(`[speech] 豆包云端不可用，已回退本机语音（${detail}）`);
+    this.warnLog(`${prefix}（${detail}）`);
+  }
+
+  private recordEdgeFailure(err: unknown): void {
+    this.edgeBlockedUntil = this.nowFn() + EDGE_CIRCUIT_MS;
+    const msg = err instanceof Error ? err.message : String(err);
+    const reasonKey = err instanceof EdgeError ? err.reasonKey : `edge:${msg.slice(0, 60)}`;
+    this.warnOnce(reasonKey, msg, '[speech] Edge 朗读暂不可用，已回退');
   }
 
   private recordCloudFailure(err: unknown): void {
@@ -198,7 +223,9 @@ export class Speech {
   }
 
   private resolveTtsEngine(settings: SpeechSettings, hasKey: boolean, usageView: SpeechUsageView): SpeechTtsEngine {
-    if (settings.provider !== 'doubao' || !hasKey) return 'local';
+    if (settings.provider !== 'doubao') return 'local';
+    if (this.isEdgeAvailable(settings)) return 'edge';
+    if (!hasKey) return 'local';
     if (!usageView.items.tts3.stopped) return 'tts3';
     if (!usageView.items.tts2.stopped) return 'tts2';
     return 'local';
@@ -216,14 +243,18 @@ export class Speech {
       asr: usageView.items.asr.stopped,
     };
 
-    const engine: SpeechTtsEngine =
-      cloud === 'ok' ? this.resolveTtsEngine(settings, hasKey, usageView) : 'local';
-    const ttsCloudReady = settings.provider === 'doubao' && cloud === 'ok' && engine !== 'local';
+    const edgeReady = this.isEdgeAvailable(settings);
+    const engine: SpeechTtsEngine = edgeReady
+      ? 'edge'
+      : cloud === 'ok'
+        ? this.resolveTtsEngine(settings, hasKey, usageView)
+        : 'local';
+    const ttsCloudReady = engine !== 'local';
     const sttCloudReady = settings.provider === 'doubao' && cloud === 'ok' && !stopped.asr;
     const quotaExhausted = settings.provider === 'doubao' && (usageView.ttsStopped || usageView.asrStopped);
     const tts3Reason = usageView.items.tts3.stopReason;
     const quotaNotice =
-      settings.provider !== 'doubao'
+      settings.provider !== 'doubao' || engine === 'edge'
         ? undefined
         : usageView.ttsStopped
           ? settings.billing === 'allow-paid'
@@ -278,6 +309,12 @@ export class Speech {
     if (next.provider === 'doubao') {
       this.cloudError = null;
     }
+    if (patch.edgeEnabled === true || patch.edgeVoice !== undefined) {
+      this.edgeBlockedUntil = 0;
+      for (const k of [...this.warnedReasons]) {
+        if (k.startsWith('edge')) this.warnedReasons.delete(k);
+      }
+    }
     if (patch.billing !== undefined || patch.monthlyCapYuan !== undefined) {
       this.warnedReasons.delete('quota-tts-all');
       this.warnedReasons.delete('quota-asr');
@@ -298,13 +335,14 @@ export class Speech {
     return this.getUsage();
   }
 
-  /** 用当前配置合成一句短文本校验（按 3.0 → 2.0 链路，不回退本机，用于设置页自检）；带 engine+voice 时走临时试听并返回 WAV */
+  /** 用当前配置合成一句短文本校验（按 Edge → 3.0 → 2.0 链路，不回退本机，用于设置页自检）；带 engine+voice 时走临时试听 */
   async test(opts?: SpeechTestOptions): Promise<SpeechTestResult> {
     if (hasPreviewOverride(opts)) {
       return runSpeechPreview(
         {
           getSettings: () => this.settingsStore.get(),
           getApiKey: () => this.getApiKey(),
+          edge: this.edge,
           doubao: this.doubao,
           doubao3: this.doubao3,
           usage: this.usage,
@@ -316,16 +354,46 @@ export class Speech {
 
     const settings = this.settingsStore.get();
     if (settings.provider === 'doubao') {
+      let lastErr: unknown = null;
+      if (settings.edgeEnabled) {
+        try {
+          await this.edge.synthesizeMp3(TEST_SAMPLE_TEXT, {
+            voice: settings.edgeVoice,
+            speed: settings.speed,
+            pronunciation: settings.pronunciation,
+          });
+          this.edgeBlockedUntil = 0;
+          return { ok: true, provider: 'doubao', engine: 'edge' };
+        } catch (e) {
+          lastErr = e;
+        }
+      }
+
       const apiKey = this.getApiKey();
       if (!apiKey) {
+        if (lastErr) {
+          return {
+            ok: false,
+            provider: 'doubao',
+            engine: 'edge',
+            error: lastErr instanceof Error ? lastErr.message : String(lastErr),
+          };
+        }
         return { ok: false, provider: 'doubao', error: '未配置豆包 API Key' };
       }
       const usageView = this.usage.view(settings);
       if (usageView.ttsStopped) {
+        if (lastErr) {
+          return {
+            ok: false,
+            provider: 'doubao',
+            engine: 'edge',
+            error: lastErr instanceof Error ? lastErr.message : String(lastErr),
+          };
+        }
         return { ok: false, provider: 'doubao', error: '豆包云端朗读额度已用完' };
       }
 
-      let lastErr: unknown = null;
       if (!usageView.items.tts3.stopped) {
         try {
           const res = await this.doubao3.synthesizePcm(TEST_SAMPLE_TEXT, {
@@ -382,7 +450,9 @@ export class Speech {
 
     let engine: SpeechTtsEngine = 'local';
     if (settings.provider === 'doubao') {
-      if (!hasKey) {
+      if (this.isEdgeAvailable(settings)) {
+        engine = 'edge';
+      } else if (!hasKey) {
         this.warnOnce('no-key', '未配置豆包 API Key');
       } else if (!usageView.items.tts3.stopped) {
         engine = 'tts3';
@@ -398,14 +468,26 @@ export class Speech {
     }
 
     const maxSeg =
-      engine === 'tts3' ? DOUBAO3_TTS_MAX_SEG : engine === 'tts2' ? DOUBAO_TTS_MAX_SEG : undefined;
+      engine === 'edge'
+        ? EDGE_TTS_MAX_SEG
+        : engine === 'tts3'
+          ? DOUBAO3_TTS_MAX_SEG
+          : engine === 'tts2'
+            ? DOUBAO_TTS_MAX_SEG
+            : undefined;
     const segs = speechSegments(markdown.slice(0, MAX_TEXT), maxSeg);
     if (!segs.length) return { id: '', count: 0 };
 
     const speed = engine === 'local' ? resolveLocalTtsSpeed(settings.speed) : settings.speed;
     const voice =
-      engine === 'tts3' ? settings.voice3 : engine === 'tts2' ? settings.voice : MODELS.tts.name;
-    const pronunciation = engine === 'tts3' ? settings.pronunciation : [];
+      engine === 'edge'
+        ? settings.edgeVoice
+        : engine === 'tts3'
+          ? settings.voice3
+          : engine === 'tts2'
+            ? settings.voice
+            : MODELS.tts.name;
+    const pronunciation = engine === 'edge' || engine === 'tts3' ? settings.pronunciation : [];
     const id = computeTtsCacheId(engine, voice, speed, segs, pronunciation);
 
     lruSet(
@@ -414,6 +496,7 @@ export class Speech {
       {
         segs,
         engine,
+        edgeVoice: settings.edgeVoice,
         voice3: settings.voice3,
         voice2: settings.voice,
         speed,
@@ -449,6 +532,57 @@ export class Speech {
 
   private async synthesizeSegment(entry: PreparedEntry, seg: SpeechSegment): Promise<Buffer> {
     if (entry.engine === 'local') {
+      return this.local.synthesizeSegment(seg, entry.speed);
+    }
+
+    if (entry.engine === 'edge') {
+      if (this.nowFn() >= this.edgeBlockedUntil) {
+        try {
+          return await this.edge.synthesizeMp3(seg.text, {
+            voice: entry.edgeVoice,
+            speed: entry.speed,
+            pronunciation: entry.pronunciation,
+          });
+        } catch (e) {
+          this.recordEdgeFailure(e);
+        }
+      }
+      // Edge 失败或已熔断：同段依次尝试豆包 3.0 → 2.0 → 本机
+      const apiKey = this.getApiKey();
+      if (apiKey) {
+        const settings = this.settingsStore.get();
+        for (const eng of ['tts3', 'tts2'] as const) {
+          if (this.usage.isStopped(eng, settings)) continue;
+          if (eng === 'tts3') {
+            try {
+              const res = await this.doubao3.synthesizeWav(seg, {
+                apiKey,
+                voice: entry.voice3,
+                speed: entry.speed,
+                pronunciation: entry.pronunciation,
+              });
+              this.usage.record('tts3', countTts3Chars(seg.text));
+              this.cloudError = null;
+              return res.wav;
+            } catch (e) {
+              this.recordCloudFailure(e);
+            }
+          } else {
+            try {
+              const res = await this.doubao.synthesizeWav(seg, {
+                apiKey,
+                voice: entry.voice2,
+                speed: entry.speed,
+              });
+              this.usage.record('tts2', countTts2Chars(seg.text));
+              this.cloudError = null;
+              return res.wav;
+            } catch (e) {
+              this.recordCloudFailure(e);
+            }
+          }
+        }
+      }
       return this.local.synthesizeSegment(seg, entry.speed);
     }
 

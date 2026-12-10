@@ -1079,9 +1079,13 @@ export function createHandler(deps: HttpDeps) {
       if (method === 'GET' && m) {
         const job = speech.ttsAudio(m[1]!, Number(m[2]));
         if (!job) throw new HttpError(404, '朗读内容已过期，请重新点击朗读');
-        const wav = await job;
-        res.writeHead(200, { 'content-type': 'audio/wav', 'content-length': wav.length, 'cache-control': 'private, max-age=3600' });
-        res.end(wav);
+        const audio = await job;
+        res.writeHead(200, {
+          'content-type': ttsAudioContentType(audio),
+          'content-length': audio.length,
+          'cache-control': 'private, max-age=3600',
+        });
+        res.end(audio);
         return;
       }
       if (method === 'POST' && p === '/api/stt') {
@@ -4129,6 +4133,13 @@ export function parseVideoTime(v: unknown): number | null {
   if (nums.some((n) => !Number.isFinite(n) || n < 0)) return null;
   if (parts.length === 2) return nums[0]! * 60 + nums[1]!;
   return nums[0]! * 3600 + nums[1]! * 60 + nums[2]!;
+}
+
+/** 根据音频魔数判定 MIME：RIFF 开头为 WAV，否则为 MP3（Edge TTS 输出） */
+export function ttsAudioContentType(buf: Buffer): 'audio/wav' | 'audio/mpeg' {
+  return buf.length >= 4 && buf[0] === 0x52 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x46
+    ? 'audio/wav'
+    : 'audio/mpeg';
 }
 
 function videoFailureStatus(code: VideoErrorCode): number {

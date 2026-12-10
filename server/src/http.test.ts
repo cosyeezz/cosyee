@@ -6,7 +6,7 @@ import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import zlib from 'node:zlib';
 import { WebSocket } from 'ws';
-import { createHandler, parseRange, parseVideoTime, sendJsonMaybeGzip } from './http.js';
+import { createHandler, parseRange, parseVideoTime, sendJsonMaybeGzip, ttsAudioContentType } from './http.js';
 import type { HttpDeps } from './http.js';
 import { VideoFailure, type VideoApi } from './video/api.js';
 import { PlatformGate } from './video/gate.js';
@@ -915,12 +915,33 @@ describe('语音接口（未下载模型）', () => {
   const post = (p: string, body: BodyInit, type = 'application/json') =>
     fetch(`${base}${p}`, { method: 'POST', headers: { ...auth, 'content-type': type }, body });
 
-  it('状态是 missing，合成 / 识别返回 409，不会触发下载', async () => {
-    const s = (await (await fetch(`${base}/api/speech/status`, { headers: auth })).json()) as Record<string, { phase: string }>;
-    expect(s.tts!.phase).toBe('missing');
-    expect(s.stt!.phase).toBe('missing');
-    expect((await post('/api/tts', JSON.stringify({ text: '你好。' }))).status).toBe(409);
-    expect((await post('/api/stt?rate=16000', new Uint8Array(32000), 'application/octet-stream')).status).toBe(409);
+  it('默认 Edge 朗读就绪，关闭 Edge 后状态是 missing 且合成 / 识别返回 409', async () => {
+    const s0 = (await (await fetch(`${base}/api/speech/status`, { headers: auth })).json()) as {
+      tts: { phase: string };
+      stt: { phase: string };
+      engine: string;
+    };
+    expect(s0.tts.phase).toBe('ready');
+    expect(s0.engine).toBe('edge');
+    expect(s0.stt.phase).toBe('missing');
+
+    await post('/api/speech/settings', JSON.stringify({ edgeEnabled: false }));
+    try {
+      const s = (await (await fetch(`${base}/api/speech/status`, { headers: auth })).json()) as Record<string, { phase: string }>;
+      expect(s.tts!.phase).toBe('missing');
+      expect(s.stt!.phase).toBe('missing');
+      expect((await post('/api/tts', JSON.stringify({ text: '你好。' }))).status).toBe(409);
+      expect((await post('/api/stt?rate=16000', new Uint8Array(32000), 'application/octet-stream')).status).toBe(409);
+    } finally {
+      await post('/api/speech/settings', JSON.stringify({ edgeEnabled: true }));
+    }
+  });
+
+  it('ttsAudioContentType 按魔数判定 WAV 或 MP3', () => {
+    expect(ttsAudioContentType(Buffer.from('RIFF\x24\x00\x00\x00WAVE', 'binary'))).toBe('audio/wav');
+    expect(ttsAudioContentType(Buffer.from([0x49, 0x44, 0x33, 0x03]))).toBe('audio/mpeg');
+    expect(ttsAudioContentType(Buffer.from([0xff, 0xf3, 0x44, 0xc4]))).toBe('audio/mpeg');
+    expect(ttsAudioContentType(Buffer.alloc(2))).toBe('audio/mpeg');
   });
 
   it('参数校验', async () => {

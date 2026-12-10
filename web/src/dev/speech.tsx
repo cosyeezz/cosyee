@@ -141,6 +141,8 @@ function buildFixtures(state: DevState): { settings: SpeechSettingsView; status:
     return {
       settings: {
         provider: 'doubao',
+        edgeEnabled: false,
+        edgeVoice: 'zh-CN-XiaoxiaoNeural',
         voice3: DEFAULT_SPEECH_VOICE3,
         voice: DEFAULT_SPEECH_VOICE,
         speed: 1.0,
@@ -169,6 +171,8 @@ function buildFixtures(state: DevState): { settings: SpeechSettingsView; status:
   return {
     settings: {
       provider: isLocal ? 'local' : 'doubao',
+      edgeEnabled: true,
+      edgeVoice: 'zh-CN-XiaoxiaoNeural',
       voice3: DEFAULT_SPEECH_VOICE3,
       voice: DEFAULT_SPEECH_VOICE,
       speed: 1.1,

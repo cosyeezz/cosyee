@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { isLockedTool, DEFAULT_SPEECH_END_SILENCE_MS, DEFAULT_SPEECH_MONTHLY_CAP_YUAN, DEFAULT_SPEECH_SETTINGS, DEFAULT_SPEECH_VOICE, DEFAULT_SPEECH_VOICE3, DEFAULT_SUBAGENTS, DEFAULT_TRANSLATE_CONFIG, DEFAULT_VIDEO_SETTINGS, copyTranslateConfig, isTranslateLang, ACCOUNT_FAMILIES, isAccountFamily, DELEGATE_ACCOUNT_GROUPS, DELEGATE_BACKEND_IDS, DELEGATE_EFFORTS, MODEL_ALIASES, SKILL_MODES, SKILL_STAGES, SUBAGENT_MODES, backendForGroup, isDelegateAccountGroup, isDelegateBackendId, sanitizeDelegateTuning, type AccountFamily, type CollabSettings, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateProbeRecord, type DelegateProbeStale, type DelegateTuning, type Effort, type HandoffChoice, type HandoffPref, type ModelAlias, type PeerOrigin, type PlanStatus, type ReplyMap, type SessionConfig, type SkillMode, type SkillStageKey, type SpeechBillingPolicy, type SpeechPronunciationRule, type SpeechProvider, type SpeechSettings, type StopInfo, type StopKind, type StopState, type SubagentConfig, type SubagentMode, type SubagentRoute, type SubagentRouteStep, type SubagentTypeOverrides, type ToolProfile, type TranslateConfig, type VideoSettings, type Workspace } from '@cosyee/shared';
+import { isLockedTool, DEFAULT_SPEECH_EDGE_VOICE, DEFAULT_SPEECH_END_SILENCE_MS, DEFAULT_SPEECH_MONTHLY_CAP_YUAN, DEFAULT_SPEECH_SETTINGS, DEFAULT_SPEECH_VOICE, DEFAULT_SPEECH_VOICE3, DEFAULT_SUBAGENTS, DEFAULT_TRANSLATE_CONFIG, DEFAULT_VIDEO_SETTINGS, copyTranslateConfig, isTranslateLang, ACCOUNT_FAMILIES, isAccountFamily, DELEGATE_ACCOUNT_GROUPS, DELEGATE_BACKEND_IDS, DELEGATE_EFFORTS, MODEL_ALIASES, SKILL_MODES, SKILL_STAGES, SUBAGENT_MODES, backendForGroup, isDelegateAccountGroup, isDelegateBackendId, sanitizeDelegateTuning, type AccountFamily, type CollabSettings, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateProbeRecord, type DelegateProbeStale, type DelegateTuning, type Effort, type HandoffChoice, type HandoffPref, type ModelAlias, type PeerOrigin, type PlanStatus, type ReplyMap, type SessionConfig, type SkillMode, type SkillStageKey, type SpeechBillingPolicy, type SpeechPronunciationRule, type SpeechProvider, type SpeechSettings, type StopInfo, type StopKind, type StopState, type SubagentConfig, type SubagentMode, type SubagentRoute, type SubagentRouteStep, type SubagentTypeOverrides, type ToolProfile, type TranslateConfig, type VideoSettings, type Workspace } from '@cosyee/shared';
 import { sanitizeIdleCompact, DEFAULT_DELEGATE_MAX_RUNS, DELEGATE_MAX_RUNS_LIMIT, DEFAULT_PROMPT_COUNTDOWN, type IdleCompactSettings, type PromptCountdownSettings, type SessionOrigin } from '@cosyee/shared';
 import { readApiConfig } from './accounts/api-config.js';
 import { cosyeeHome, defaultCollabWorkspace, isSafeId, normalizeDir, pathKey } from './paths.js';
@@ -374,11 +374,17 @@ function validSpeechMonthlyCap(v: unknown): number | null {
   return Math.round(v * 100) / 100;
 }
 
+function validSpeechBool(v: unknown): boolean | null {
+  return typeof v === 'boolean' ? v : null;
+}
+
 /** 校验并合并语音设置；未提供的字段沿用 current，非法值回落默认（兼容旧版 state.json 迁移） */
 export function sanitizeSpeechSettings(patch: unknown, current: SpeechSettings = DEFAULT_SPEECH_SETTINGS): SpeechSettings {
   const cur = current as Partial<SpeechSettings> | undefined;
   const base: SpeechSettings = {
     provider: validSpeechProvider(cur?.provider) ?? DEFAULT_SPEECH_SETTINGS.provider,
+    edgeEnabled: validSpeechBool(cur?.edgeEnabled) ?? DEFAULT_SPEECH_SETTINGS.edgeEnabled,
+    edgeVoice: validSpeechVoice(cur?.edgeVoice) ?? DEFAULT_SPEECH_EDGE_VOICE,
     voice3: validSpeechVoice(cur?.voice3) ?? DEFAULT_SPEECH_VOICE3,
     voice: validSpeechVoice(cur?.voice) ?? DEFAULT_SPEECH_VOICE,
     speed: validSpeechSpeed(cur?.speed) ?? DEFAULT_SPEECH_SETTINGS.speed,
@@ -391,6 +397,8 @@ export function sanitizeSpeechSettings(patch: unknown, current: SpeechSettings =
   if (!isPlainObj(patch)) return base;
   return {
     provider: patch.provider === undefined ? base.provider : (validSpeechProvider(patch.provider) ?? DEFAULT_SPEECH_SETTINGS.provider),
+    edgeEnabled: patch.edgeEnabled === undefined ? base.edgeEnabled : (validSpeechBool(patch.edgeEnabled) ?? DEFAULT_SPEECH_SETTINGS.edgeEnabled),
+    edgeVoice: patch.edgeVoice === undefined ? base.edgeVoice : (validSpeechVoice(patch.edgeVoice) ?? DEFAULT_SPEECH_EDGE_VOICE),
     voice3: patch.voice3 === undefined ? base.voice3 : (validSpeechVoice(patch.voice3) ?? DEFAULT_SPEECH_VOICE3),
     voice: patch.voice === undefined ? base.voice : (validSpeechVoice(patch.voice) ?? DEFAULT_SPEECH_VOICE),
     speed: patch.speed === undefined ? base.speed : (validSpeechSpeed(patch.speed) ?? DEFAULT_SPEECH_SETTINGS.speed),

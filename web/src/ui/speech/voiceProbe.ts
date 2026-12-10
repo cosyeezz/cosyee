@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { SpeechTestResult } from '@cosyee/shared';
 
-export type VoiceProbeEngine = 'tts3' | 'tts2';
+export type VoiceProbeEngine = 'edge' | 'tts3' | 'tts2';
 export type VoiceProbeStatus = 'ok' | 'denied' | 'not-found';
 export type VoiceProbeMap = Record<string, VoiceProbeStatus>;
 
@@ -15,6 +15,7 @@ export interface ProbeClassification {
 }
 
 const STORAGE_KEY = 'cosyee.speech.voiceProbe.v1';
+const EDGE_BUCKET = '__edge__';
 
 type StorageShape = Record<string, VoiceProbeMap>;
 
@@ -43,10 +44,19 @@ function writeStore(store: StorageShape): void {
 }
 
 function readBucket(keyHint: string): VoiceProbeMap {
-  if (!keyHint) return {};
-  const bucket = readStore()[keyHint];
-  if (!bucket || typeof bucket !== 'object' || Array.isArray(bucket)) return {};
-  return { ...bucket };
+  const store = readStore();
+  const out: VoiceProbeMap = {};
+  const edgeBucket = store[EDGE_BUCKET];
+  if (edgeBucket && typeof edgeBucket === 'object' && !Array.isArray(edgeBucket)) {
+    Object.assign(out, edgeBucket);
+  }
+  if (keyHint) {
+    const bucket = store[keyHint];
+    if (bucket && typeof bucket === 'object' && !Array.isArray(bucket)) {
+      Object.assign(out, bucket);
+    }
+  }
+  return out;
 }
 
 function notifyAll(): void {
@@ -88,11 +98,12 @@ export function useVoiceProbe(keyHint: string) {
   }, [keyHint]);
 
   const set = useCallback((engine: VoiceProbeEngine, id: string, status: VoiceProbeStatus) => {
-    if (!keyHint) return;
+    const bucketKey = engine === 'edge' ? EDGE_BUCKET : keyHint;
+    if (!bucketKey) return;
     const k = probeKey(engine, id);
     const store = readStore();
-    const bucket = { ...(store[keyHint] ?? {}), [k]: status };
-    store[keyHint] = bucket;
+    const bucket = { ...(store[bucketKey] ?? {}), [k]: status };
+    store[bucketKey] = bucket;
     writeStore(store);
     notifyAll();
   }, [keyHint]);

@@ -2,7 +2,7 @@ import EventEmitter from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DEFAULT_SPEECH_SETTINGS, DEFAULT_SPEECH_VOICE, DEFAULT_SPEECH_VOICE3 } from '@cosyee/shared';
+import { DEFAULT_SPEECH_EDGE_VOICE, DEFAULT_SPEECH_SETTINGS, DEFAULT_SPEECH_VOICE, DEFAULT_SPEECH_VOICE3 } from '@cosyee/shared';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import WebSocket from 'ws';
 import { StateStore, sanitizeSpeechSettings } from '../workspaces.js';
@@ -470,6 +470,7 @@ describe('引擎链切换（3.0 → 2.0 → 本机）与缓存 id', () => {
       doubao3,
       warn: (m) => warnings.push(m),
     });
+    speech.updateSettings({ edgeEnabled: false });
 
     // 1. 初始走 3.0
     expect(speech.status().engine).toBe('tts3');
@@ -649,6 +650,8 @@ describe('旧版 SpeechSettings 兼容迁移与新字段校验', () => {
     const store = new StateStore(stateFile);
     expect(store.getSpeechSettings()).toEqual({
       provider: 'doubao',
+      edgeEnabled: true,
+      edgeVoice: DEFAULT_SPEECH_EDGE_VOICE,
       voice3: DEFAULT_SPEECH_VOICE3,
       voice: 'custom_2_voice',
       speed: 1.3,

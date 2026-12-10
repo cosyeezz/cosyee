@@ -2312,17 +2312,17 @@ export interface Bootstrap {
 //   GET  /api/speech/usage             → SpeechUsageView（各项已用/免费额度/剩余/今日用量/近 30 天按天数组/本月估算费用/当前是否停用）
 //   POST /api/speech/usage/calibrate   → SpeechUsageView（{ kind, remaining } 按控制台剩余量校准偏移）
 //   POST /api/tts { text }             → TtsPrepared（未就绪 409；text 是交付文字原文 Markdown，服务端清洗、分句）
-//   GET  /api/tts/:id/:i               → 第 i 段音频（audio/wav）
+//   GET  /api/tts/:id/:i               → 第 i 段音频（audio/wav 或 audio/mpeg）
 //   POST /api/stt?rate=16000           → { text }（请求体：单声道 16 位小端 PCM，application/octet-stream；未就绪 409）
 
 export type SpeechKind = 'tts' | 'stt';
 export type SpeechProvider = 'doubao' | 'local';
 export type SpeechCloudState = 'ok' | 'no-key' | 'error';
-export type SpeechTtsEngine = 'tts3' | 'tts2' | 'local';
+export type SpeechTtsEngine = 'edge' | 'tts3' | 'tts2' | 'local';
 export type SpeechUsageKind = 'tts3' | 'tts2' | 'asr';
 export type SpeechBillingPolicy = 'free-only' | 'allow-paid';
 
-/** 3.0 发音词典条目（原词 → 发音修正或替换文本，仅 3.0 生效） */
+/** 发音词典条目（原词 → 发音修正或替换文本，Edge 与豆包 3.0 生效） */
 export interface SpeechPronunciationRule {
   word: string;
   say: string;
@@ -2346,7 +2346,7 @@ export interface SpeechStatus {
   cloud: SpeechCloudState;
   /** cloud = error 时的简要错误说明（不含密钥） */
   cloudError?: string;
-  /** 当前实际使用的朗读引擎（按 3.0 → 2.0 → 本机 链路解析） */
+  /** 当前实际使用的朗读引擎（按 Edge → 3.0 → 2.0 → 本机 链路解析） */
   engine: SpeechTtsEngine;
   /** 云端免费额度或月度上限是否已触发停用 */
   quotaExhausted: boolean;
@@ -2358,6 +2358,10 @@ export interface SpeechStatus {
 
 export interface SpeechSettings {
   provider: SpeechProvider;
+  /** 是否首选微软 Edge 免费朗读（provider='doubao' 时优先于豆包，不消耗豆包额度） */
+  edgeEnabled: boolean;
+  /** Edge 朗读音色（默认 zh-CN-XiaoxiaoNeural） */
+  edgeVoice: string;
   /** 豆包 3.0 主音色 voice_id（默认小何 3.0） */
   voice3: string;
   /** 豆包 2.0 备用音色 speaker ID（默认爽快思思） */
@@ -2366,7 +2370,7 @@ export interface SpeechSettings {
   speed: number;
   /** 用户自定义识别热词列表 */
   hotwords: string[];
-  /** 3.0 发音词典（仅 3.0 生效） */
+  /** 发音词典（Edge 与豆包 3.0 生效） */
   pronunciation: SpeechPronunciationRule[];
   /** 说完后等待静默时长（毫秒，500–5000，默认 3000；供后续流式识别使用） */
   endSilenceMs: number;
@@ -2376,6 +2380,7 @@ export interface SpeechSettings {
   monthlyCapYuan: number;
 }
 
+export const DEFAULT_SPEECH_EDGE_VOICE = 'zh-CN-XiaoxiaoNeural';
 export const DEFAULT_SPEECH_VOICE3 = 'multi_female_xiaohe_taiwan_v3_uranus_bigtts';
 export const DEFAULT_SPEECH_VOICE = 'zh_female_shuangkuaisisi_uranus_bigtts';
 export const DEFAULT_SPEECH_END_SILENCE_MS = 3000;
@@ -2383,6 +2388,8 @@ export const DEFAULT_SPEECH_MONTHLY_CAP_YUAN = 30;
 
 export const DEFAULT_SPEECH_SETTINGS: SpeechSettings = {
   provider: 'doubao',
+  edgeEnabled: true,
+  edgeVoice: DEFAULT_SPEECH_EDGE_VOICE,
   voice3: DEFAULT_SPEECH_VOICE3,
   voice: DEFAULT_SPEECH_VOICE,
   speed: 1.0,
@@ -2409,7 +2416,7 @@ export interface SpeechSettingsPatch extends Partial<SpeechSettings> {
 export type SpeechTestErrorCode = 'denied' | 'not-found' | 'key' | 'quota' | 'other';
 
 export interface SpeechTestOptions {
-  engine?: 'tts3' | 'tts2';
+  engine?: 'edge' | 'tts3' | 'tts2';
   voice?: string;
   speed?: number;
   text?: string;
@@ -2423,7 +2430,7 @@ export interface SpeechTestResult {
   logid?: string;
   error?: string;
   code?: SpeechTestErrorCode;
-  /** data:audio/wav;base64,...，仅带覆盖参数时返回 */
+  /** data:audio/wav;base64,... 或 data:audio/mpeg;base64,...，仅带覆盖参数时返回 */
   audio?: string;
 }
 

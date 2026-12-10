@@ -29,6 +29,7 @@ import {
   PopoverTrigger,
   SegmentedControl,
   StatusDot,
+  Switch,
   TextField,
   type SegmentedItem,
 } from '../kit';
@@ -43,6 +44,10 @@ const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 function foldExtra(settings: SpeechSettingsView | null, status: SpeechStatus | null): string | undefined {
   if (!settings) return undefined;
   if (settings.provider === 'local') return '本机';
+  if (status?.engine === 'edge' || (!status && settings.edgeEnabled)) {
+    const name = findSpeechVoice('edge', settings.edgeVoice)?.name ?? '自定义音色';
+    return `Edge · ${name}`;
+  }
   const cloud = status?.cloud ?? (settings.hasKey ? 'ok' : 'no-key');
   if (cloud === 'no-key') return '本机（未配置密钥）';
   if (cloud === 'error') return '豆包出错，已用本机';
@@ -57,6 +62,7 @@ function foldExtra(settings: SpeechSettingsView | null, status: SpeechStatus | n
 
 function foldTone(settings: SpeechSettingsView | null, status: SpeechStatus | null): 'on' | 'warn' {
   if (!settings || settings.provider === 'local') return 'on';
+  if (status?.engine === 'edge' || (!status && settings.edgeEnabled)) return 'on';
   const cloud = status?.cloud ?? (settings.hasKey ? 'ok' : 'no-key');
   return cloud === 'ok' && status?.engine !== 'local' && !status?.stopped?.tts3 ? 'on' : 'warn';
 }
@@ -157,8 +163,10 @@ export function SpeechSection() {
             previewErr={previewErr}
             onPickerOpenChange={handlePickerOpenChange}
             onProbeResult={recordResult}
+            onToggleEdge={(edgeEnabled) => saveQuiet({ edgeEnabled })}
             onApplyVoice={(slot, id, speed) => {
-              if (slot === 'main') saveQuiet({ voice3: id, speed });
+              if (slot === 'edge') saveQuiet({ edgeVoice: id, speed });
+              else if (slot === 'main') saveQuiet({ voice3: id, speed });
               else saveQuiet({ voice: id, speed });
             }}
             onSaveSpeed={(speed) => saveQuiet({ speed })}
@@ -213,8 +221,12 @@ function HeroCard({ settings, status, onProvider, onSaveKey }: {
   const inputRef = useRef<HTMLInputElement>(null);
 
   const cloud = status?.cloud ?? (settings.hasKey ? null : 'no-key');
-  const isWarn = settings.provider === 'doubao' && (cloud === 'error' || cloud === 'no-key' || status?.engine === 'local' || !!status?.stopped?.tts3);
-  const showKeyInput = editingKey || !settings.hasKey;
+  const isEdge = settings.provider === 'doubao' && (status?.engine === 'edge' || (!status && settings.edgeEnabled));
+  const isWarn =
+    settings.provider === 'doubao' &&
+    !isEdge &&
+    (cloud === 'error' || cloud === 'no-key' || status?.engine === 'local' || !!status?.stopped?.tts3);
+  const showKeyInput = editingKey || (!settings.hasKey && !isEdge);
 
   const beginEdit = () => {
     setEditingKey(true);
@@ -254,9 +266,13 @@ function HeroCard({ settings, status, onProvider, onSaveKey }: {
         <span className="cz-sset__hero-big">
           {settings.provider === 'local'
             ? '本机'
-            : status?.engine === 'tts2'
-              ? <>豆包 <em>2.0</em></>
-              : <>豆包 <em>3.0</em></>}
+            : isEdge
+              ? <>Edge <em>免费</em></>
+              : status?.engine === 'tts2'
+                ? <>豆包 <em>2.0</em></>
+                : status?.engine === 'local'
+                  ? '本机'
+                  : <>豆包 <em>3.0</em></>}
         </span>
         <SegmentedControl
           size="md"
@@ -268,7 +284,7 @@ function HeroCard({ settings, status, onProvider, onSaveKey }: {
         />
       </div>
 
-      {cloud === 'error' ? (
+      {!isEdge && cloud === 'error' ? (
         <>
           <p className="cz-sset__cloud-err" title={cloudErrorMsg}>
             <StatusDot tone="warn" className="cz-sset__dot" />
@@ -291,13 +307,19 @@ function HeroCard({ settings, status, onProvider, onSaveKey }: {
       ) : (
         <div className="cz-sset__hero-meta">
           <StatusDot
-            tone={cloud === 'ok' ? 'ok' : cloud === 'no-key' ? 'warn' : 'muted'}
+            tone={isEdge || cloud === 'ok' ? 'ok' : cloud === 'no-key' ? 'warn' : 'muted'}
             className="cz-sset__dot"
           />
           <span>
-            {!cloud ? '读取云端状态…' : cloud === 'ok' ? '云端正常' : '未配置密钥，使用本机模型'}
+            {isEdge
+              ? 'Edge 朗读已就绪'
+              : !cloud
+                ? '读取云端状态…'
+                : cloud === 'ok'
+                  ? '云端正常'
+                  : '未配置密钥，使用本机模型'}
           </span>
-          {settings.hasKey && (
+          {settings.hasKey ? (
             <>
               <span className="cz-sset__sep" aria-hidden="true">·</span>
               <span className="cz-sset__mono" title={`已配置，末 4 位 ${settings.keyHint}`}>····{settings.keyHint}</span>
@@ -305,7 +327,14 @@ function HeroCard({ settings, status, onProvider, onSaveKey }: {
                 {editingKey ? '取消' : '更换'}
               </button>
             </>
-          )}
+          ) : isEdge ? (
+            <>
+              <span className="cz-sset__sep" aria-hidden="true">·</span>
+              <button type="button" className="cz-sset__link" onClick={editingKey ? cancelEdit : beginEdit}>
+                {editingKey ? '取消' : '配置豆包密钥'}
+              </button>
+            </>
+          ) : null}
           <button type="button" className="cz-sset__link cz-sset__usage-link" onClick={openUsage}>
             用量<Icon name="chevron-right" size={12} />
           </button>
@@ -359,6 +388,7 @@ function ReadingGroup({
   previewErr,
   onPickerOpenChange,
   onProbeResult,
+  onToggleEdge,
   onApplyVoice,
   onSaveSpeed,
   onPreview,
@@ -371,6 +401,7 @@ function ReadingGroup({
   previewErr: string;
   onPickerOpenChange: (slot: VoiceSlot, open: boolean) => void;
   onProbeResult: (engine: VoiceProbeEngine, id: string, res: Awaited<ReturnType<typeof api.speechTest>>) => ProbeClassification;
+  onToggleEdge: (enabled: boolean) => void;
   onApplyVoice: (slot: VoiceSlot, id: string, speed: number) => void;
   onSaveSpeed: (speed: number) => void;
   onPreview: (engine: VoiceProbeEngine, voice: string, speed: number) => void;
@@ -382,17 +413,25 @@ function ReadingGroup({
     if (Math.abs(speedDraft - settings.speed) > 1e-6) onSaveSpeed(speedDraft);
   };
 
+  const edgeInfo = findSpeechVoice('edge', settings.edgeVoice);
   const mainInfo = findSpeechVoice('tts3', settings.voice3);
   const backupInfo = findSpeechVoice('tts2', settings.voice);
   const mainProbe = probeMap[probeKey('tts3', settings.voice3)];
   const backupProbe = probeMap[probeKey('tts2', settings.voice)];
+  const edgeActive = settings.provider === 'doubao' && settings.edgeEnabled && status?.engine === 'edge';
   const mainStopped = settings.provider === 'doubao' && !!status?.stopped?.tts3;
   const backupStopped = settings.provider === 'doubao' && !!status?.stopped?.tts2;
   const mainUnavail = mainStopped || mainProbe === 'denied' || mainProbe === 'not-found';
   const backupUnavail = backupStopped || backupProbe === 'denied' || backupProbe === 'not-found';
 
-  const previewEngine: VoiceProbeEngine = status?.engine === 'tts2' ? 'tts2' : 'tts3';
-  const previewVoiceId = previewEngine === 'tts2' ? settings.voice : settings.voice3;
+  const previewEngine: VoiceProbeEngine =
+    status?.engine === 'edge' || (settings.provider === 'doubao' && settings.edgeEnabled && status?.engine !== 'tts3' && status?.engine !== 'tts2')
+      ? 'edge'
+      : status?.engine === 'tts2'
+        ? 'tts2'
+        : 'tts3';
+  const previewVoiceId =
+    previewEngine === 'edge' ? settings.edgeVoice : previewEngine === 'tts2' ? settings.voice : settings.voice3;
   const isPlaying = preview.key === SECTION_PREVIEW_KEY && preview.phase === 'playing';
   const isLoading = preview.key === SECTION_PREVIEW_KEY && preview.phase === 'loading';
   const pct = ((speedDraft - 0.5) / 1.5) * 100;
@@ -400,7 +439,46 @@ function ReadingGroup({
   return (
     <section className="cz-sset__group">
       <h4 className="cz-sset__label">朗读</h4>
+      {settings.provider === 'doubao' && (
+        <div className="cz-sset__row">
+          <span className="cz-sset__row-label">Edge 朗读（免费，首选）</span>
+          <span className="cz-sset__grow" />
+          <Switch
+            size="sm"
+            tone="ok"
+            checked={settings.edgeEnabled}
+            aria-label="Edge 朗读（免费，首选）"
+            onCheckedChange={onToggleEdge}
+          />
+        </div>
+      )}
       <div className="cz-sset__voices">
+        <Popover
+          open={pickerSlot === 'edge'}
+          onOpenChange={(o) => onPickerOpenChange('edge', o)}
+        >
+          <PopoverTrigger asChild>
+            <Chip
+              className="cz-sset__voice"
+              title={`Edge 朗读音色（免费）：${edgeInfo?.name ?? settings.edgeVoice}${!settings.edgeEnabled ? '（已关闭）' : ''}`}
+            >
+              {edgeActive && <StatusDot tone="ok" className="cz-sset__dot" />}
+              <span className="cz-sset__slot">Edge</span>
+              <span className={settings.edgeEnabled ? 'cz-sset__name' : 'cz-sset__dim'}>{edgeInfo?.name ?? '自定义'}</span>
+              <Icon name="chevron-down" size={12} />
+            </Chip>
+          </PopoverTrigger>
+          <VoicePicker
+            slot="edge"
+            applied={settings.edgeVoice}
+            appliedSpeed={settings.speed}
+            probeMap={probeMap}
+            onProbeResult={onProbeResult}
+            onApply={(id, speed) => onApplyVoice('edge', id, speed)}
+            onClose={() => onPickerOpenChange('edge', false)}
+          />
+        </Popover>
+
         <Popover
           open={pickerSlot === 'main'}
           onOpenChange={(o) => onPickerOpenChange('main', o)}
@@ -410,9 +488,9 @@ function ReadingGroup({
               className="cz-sset__voice"
               title={`主音色（豆包 3.0）：${mainInfo?.name ?? settings.voice3}${mainStopped ? '（额度已停用）' : ''}`}
             >
-              <StatusDot tone={mainUnavail ? 'warn' : 'ok'} className="cz-sset__dot" />
+              {!edgeActive && <StatusDot tone={mainUnavail ? 'warn' : 'ok'} className="cz-sset__dot" />}
               <span className="cz-sset__slot">主</span>
-              <span className={mainStopped ? 'cz-sset__dim' : 'cz-sset__name'}>{mainInfo?.name ?? '自定义'}</span>
+              <span className={!edgeActive && !mainStopped ? 'cz-sset__name' : 'cz-sset__dim'}>{mainInfo?.name ?? '自定义'}</span>
               {mainStopped && <span className="cz-sset__off">已停用</span>}
               <Icon name="chevron-down" size={12} />
             </Chip>
@@ -599,7 +677,7 @@ function PronunciationGroup({ value, onSave }: {
   return (
     <section className="cz-sset__group">
       <h4 className="cz-sset__label">
-        发音词典<span className="cz-sset__label-note">仅 3.0</span>
+        发音词典<span className="cz-sset__label-note">Edge 与 3.0</span>
       </h4>
       <div className="cz-sset__flow">
         {value.map((r, idx) =>
