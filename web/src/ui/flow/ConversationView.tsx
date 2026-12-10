@@ -22,16 +22,20 @@ import { UserMessage } from './UserMessage';
 import { useStickToBottom } from './useStickToBottom';
 import './flow.css';
 
-/** 停止提示条上「交给新会话」相关的操作（由 useSessionAccount 提供） */
+/** 停止提示条上「交给新会话 / 切换账号」相关的操作（由 useSessionAccount 提供） */
 export interface StopHandoff {
   /** 打开交接设置（停止提示条「设置」） */
   onOpen: () => void;
   /** 按交接设置立即整理到新会话执行；失败时 reject */
   onRunNow?: () => Promise<void>;
+  /** 打开切换账号框（传了才出现「切换账号执行」选项） */
+  onSwitchNow?: () => void;
   /** 额度等待中改「到点后」的动作 */
   onResetAction: (action: ResetAction) => Promise<void> | void;
   /** 选「整理到新会话执行」时的说明小字 */
   summary?: string | null;
+  /** 选「切换账号执行」时的说明小字 */
+  switchSummary?: string | null;
 }
 
 export interface ConversationViewProps {
@@ -196,7 +200,7 @@ const TurnItem = memo(function TurnItem({
         ),
       )}
       <TurnView turn={displayTurn} dividers={dividers} onForkAfter={onForkAfter} />
-      {showStop && stop && <StopNotice stop={stop} onRetryNow={onRetryNow} onRetryCancel={onRetryCancel} onHandoff={stopHandoff?.onOpen} onHandoffNow={stopHandoff?.onRunNow} onResetAction={stopHandoff?.onResetAction} handoffSummary={stopHandoff?.summary} />}
+      {showStop && stop && <StopNotice stop={stop} onRetryNow={onRetryNow} onRetryCancel={onRetryCancel} onHandoff={stopHandoff?.onOpen} onHandoffNow={stopHandoff?.onRunNow} onSwitchNow={stopHandoff?.onSwitchNow} onResetAction={stopHandoff?.onResetAction} handoffSummary={stopHandoff?.summary} switchSummary={stopHandoff?.switchSummary} />}
     </section>
   );
 });

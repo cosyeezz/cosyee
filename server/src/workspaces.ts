@@ -1227,7 +1227,7 @@ function sanitize(raw: unknown): PersistedState {
       if (sg && typeof sg === 'object' && typeof sg.account === 'string' && sg.account.length > 0 && typeof sg.remainPct === 'number' && Number.isFinite(sg.remainPct)) {
         info.suggest = { account: sg.account, remainPct: sg.remainPct };
       }
-      if (e.onReset === 'handoff') info.onReset = 'handoff';
+      if (e.onReset === 'retry' || e.onReset === 'handoff' || e.onReset === 'switch') info.onReset = e.onReset;
       s.stops[sid] = info;
     }
   }

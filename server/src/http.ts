@@ -2988,12 +2988,12 @@ export function createHandler(deps: HttpDeps) {
       return sendJson(res, 202, { ok: true });
     }
 
-    // 额度重置到点后的动作：retry（自动重试，缺省）/ handoff（原账号开新会话继续）；只在 rate_limit 且 waiting 时允许
+    // 额度重置到点后的动作：retry（自动重试，缺省）/ switch（切到剩余额度最多的账号重跑原请求）/ handoff（原账号开新会话继续）；只在 rate_limit 且 waiting 时允许
     if (method === 'POST' && (m = /^\/api\/sessions\/([^/]+)\/retry-action$/.exec(p))) {
       const id = decodeURIComponent(m[1]!);
       if (!isSafe(id)) throw new HttpError(400, '会话 id 不合法');
       const body = await readJson(req);
-      if (body.action !== 'retry' && body.action !== 'handoff') throw new HttpError(400, 'action 不合法');
+      if (body.action !== 'retry' && body.action !== 'handoff' && body.action !== 'switch') throw new HttpError(400, 'action 不合法');
       const r = deps.manager.setStopOnReset(id, body.action);
       if (!r.ok) return sendJson(res, r.code, { error: r.error });
       return sendJson(res, 200, { ok: true });

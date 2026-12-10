@@ -1725,6 +1725,9 @@ export class Manager {
     const r = this.runners.get(id);
     const status = r ? r.status : 'idle';
     this.safeSend(client, { t: 'status', sessionId: id, status });
+    // 模式快照：t:'mode' 只推一次，重连 / 刷新 / 重新打开时靠这条恢复输入框模式标签
+    const mode = this.configs?.get(id)?.permissionMode ?? r?.config?.permissionMode;
+    if (mode) this.safeSend(client, { t: 'mode', sessionId: id, permissionMode: mode });
     const waiting = this.waitingOf.get(id) ?? r?.waitingDetail?.() ?? null;
     if (waiting) this.safeSend(client, { t: 'waiting', sessionId: id, waiting });
     // 停止记录快照（紧跟 status；没有记录发 null）
@@ -3156,6 +3159,9 @@ export class Manager {
           const cur = this.configs?.get(id) ?? runner.config;
           if (cur) this.configs?.set(id, { ...cur, permissionMode });
           this.emit(id, { t: 'mode', sessionId: id, permissionMode });
+          // 会话列表 / 阶段会话摘要里的 config 同步刷新
+          const cwdOfSession = this.cwdOf.get(id) ?? runner.cwd;
+          if (cwdOfSession) this.changed(cwdOfSession);
         },
         onBackgroundTasks: (count) => {
           const wasRunning = this.dots.isRunning(id);
@@ -4951,6 +4957,10 @@ export class Manager {
         await this.executeResetHandoff(sessionId, info);
         continue;
       }
+      if (info.kind === 'rate_limit' && info.onReset === 'switch') {
+        await this.executeResetSwitch(sessionId, info);
+        continue;
+      }
       await this.executeRetry(sessionId, info);
     }
   }
@@ -5276,17 +5286,59 @@ export class Manager {
     }
   }
 
+  /** 额度重置到点、用户选了「切换账号执行」：切到剩余额度最多的账号并重跑原请求；失败时 stop 转为 stopped 并写明原因 */
+  private async executeResetSwitch(id: string, expected: StopInfo): Promise<void> {
+    if (this.retrying.has(id) || this.activeAccountSwitches.has(id) || !this.stops) return;
+    const latest = this.stops.get(id);
+    if (!latest || latest.state !== 'waiting' || latest.onReset !== 'switch') return;
+    const fromAccount = latest.account ?? expected.account ?? this.accounts?.resolve(id).id ?? 'default';
+    const markFailed = (error: string): void => {
+      const now = this.stops?.get(id) ?? latest;
+      this.stops?.set(id, {
+        kind: now.kind,
+        reason: `切换账号失败：${error}`,
+        ...(now.cwd ? { cwd: now.cwd } : {}),
+        ...(now.account ? { account: now.account } : {}),
+        ...(now.resetsAt !== undefined ? { resetsAt: now.resetsAt } : {}),
+        attempts: now.attempts,
+        state: 'stopped',
+        at: this.now(),
+      });
+    };
+    const pick = this.suggestAccount?.(fromAccount) ?? null;
+    if (!pick) {
+      markFailed('没有其它可用账号');
+      return;
+    }
+    let error: string | null = null;
+    try {
+      const conf = this.defaultConfigForAccount(id, pick.account);
+      const r = await this.switchSessionAccount(id, pick.account, {
+        model: conf.model,
+        effort: conf.effort,
+        run: true,
+      });
+      if (!r.ok) error = r.error;
+    } catch (e) {
+      error = e instanceof Error ? e.message : String(e);
+    }
+    if (error === null && !this.retrying.has(id) && this.stops.get(id)?.state === 'waiting') {
+      error = '会话当前无法立即执行';
+    }
+    if (error !== null) markFailed(error);
+  }
+
   /**
-   * 设置额度到点后的动作：retry = 自动重试（缺省）、handoff = 原账号开新会话继续。
+   * 设置额度到点后的动作：retry = 自动重试（缺省）、switch = 切到剩余额度最多的账号重跑原请求、handoff = 原账号开新会话继续。
    * 只在 rate_limit 且 waiting 时允许，否则 400；设置后随 stop 更新广播并落盘。
    */
-  setStopOnReset(id: string, action: 'retry' | 'handoff'): { ok: true } | { ok: false; error: string; code: 400 } {
+  setStopOnReset(id: string, action: 'retry' | 'handoff' | 'switch'): { ok: true } | { ok: false; error: string; code: 400 } {
     const info = this.stops?.get(id);
     if (!info || info.kind !== 'rate_limit' || info.state !== 'waiting') {
       return { ok: false, error: '只有等待额度重置的会话可以设置到点后的动作', code: 400 };
     }
     const { onReset: _old, ...rest } = info;
-    this.stops!.set(id, action === 'handoff' ? { ...rest, onReset: 'handoff' } : rest);
+    this.stops!.set(id, action === 'retry' ? rest : { ...rest, onReset: action });
     return { ok: true };
   }
 

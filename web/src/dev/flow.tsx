@@ -274,7 +274,7 @@ const SIM_ANSWER =
   Array.from({ length: 8 }, (_, i) => `${i + 1}. 第 ${i + 1} 条结论：模拟文字不断追加，列表会越来越长。`).join('\n') +
   '\n\n```ts\nconst done = true;\nconsole.log("流式结束");\n```\n\n以上。';
 
-type StopPreset = 'none' | 'waiting' | 'rate_limit' | 'rate_limit_handoff' | 'quota_stopped' | 'retrying' | 'reconnected';
+type StopPreset = 'none' | 'waiting' | 'rate_limit' | 'rate_limit_switch' | 'rate_limit_handoff' | 'quota_stopped' | 'retrying' | 'reconnected';
 type PromptPreset = 'none' | 'stale-plan' | 'stale-question';
 
 function makeStopPreset(preset: StopPreset): StopInfo | null {
@@ -298,6 +298,16 @@ function makeStopPreset(preset: StopPreset): StopInfo | null {
         retryAt: now + 45 * 60_000 + 20_000,
         attempts: 0,
         state: 'waiting',
+        at: now - 10_000,
+      };
+    case 'rate_limit_switch':
+      return {
+        kind: 'rate_limit',
+        reason: "You've hit your 5-hour limit",
+        retryAt: now + 45 * 60_000 + 20_000,
+        attempts: 0,
+        state: 'waiting',
+        onReset: 'switch',
         at: now - 10_000,
       };
     case 'rate_limit_handoff':
@@ -380,7 +390,7 @@ function initialRecoveryParams(): { stop: StopPreset; prompt: PromptPreset; queu
   const p = sp.get('prompt');
   const q = sp.get('queue');
   const stop: StopPreset =
-    s === 'none' || s === 'waiting' || s === 'rate_limit' || s === 'rate_limit_handoff' || s === 'quota_stopped' || s === 'retrying' || s === 'reconnected' ? s : 'waiting';
+    s === 'none' || s === 'waiting' || s === 'rate_limit' || s === 'rate_limit_switch' || s === 'rate_limit_handoff' || s === 'quota_stopped' || s === 'retrying' || s === 'reconnected' ? s : 'waiting';
   const prompt: PromptPreset =
     p === 'none' || p === 'stale-plan' || p === 'stale-question' ? p : 'stale-plan';
   const queue = q === '0' || q === 'false' ? false : true;
@@ -593,6 +603,7 @@ export default function FlowDev() {
             ['none', '无'],
             ['waiting', '倒计时中'],
             ['rate_limit', '额度倒计时'],
+            ['rate_limit_switch', '额度倒计时·到点切号'],
             ['rate_limit_handoff', '额度倒计时·到点交接'],
             ['quota_stopped', '额度停止'],
             ['retrying', '正在自动重试'],
@@ -660,15 +671,17 @@ export default function FlowDev() {
               setRecoveryLog('立即整理到新会话执行');
               return Promise.resolve();
             },
+            onSwitchNow: () => setRecoveryLog('打开切换账号框'),
             onResetAction: (action) => {
               setStopInfo((prev) => {
                 if (!prev) return prev;
                 const { onReset: _old, ...rest } = prev;
-                return action === 'handoff' ? { ...rest, onReset: 'handoff' } : rest;
+                return action === 'retry' ? rest : { ...rest, onReset: action };
               });
-              setRecoveryLog(`到点后：${action === 'handoff' ? '原账号开新会话继续' : '自动重试'}`);
+              setRecoveryLog(`到点后：${action === 'handoff' ? '原账号开新会话继续' : action === 'switch' ? '切换账号执行' : '自动重试'}`);
             },
             summary: '整理 团队 Pro·Opus 4.8 → 新会话 团队 Pro·Sonnet 4.6',
+            switchSummary: '切换 个人 Pro·Sonnet 4.6',
           }}
         />
       </div>

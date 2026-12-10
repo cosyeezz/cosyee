@@ -74,7 +74,12 @@ function userText(frame: Json): string {
   return '';
 }
 
-function makeHarness(opts: { now?: () => number; prefs?: Record<string, HandoffPref>; sessionDefaults?: SessionConfig | null } = {}) {
+function makeHarness(opts: {
+  now?: () => number;
+  prefs?: Record<string, HandoffPref>;
+  sessionDefaults?: SessionConfig | null;
+  suggestAccount?: (excludeAccount: string) => { account: string; remainPct: number } | null;
+} = {}) {
   const store = new StateStore(path.join(dir, 'state.json'));
   const dots = new DotState(store);
   const queues = new QueueStore(dir);
@@ -130,6 +135,7 @@ function makeHarness(opts: { now?: () => number; prefs?: Record<string, HandoffP
     stops,
     plans: { upsert: () => {}, get: () => undefined, setOrigin: () => {}, setHandoffOrigin: (n, f) => { handoffOrigins[n] = f; }, setSendOrigin: (n, f) => { sendOrigins[n] = f; }, forget: () => {} },
     ...(opts.now ? { now: opts.now } : {}),
+    ...(opts.suggestAccount ? { suggestAccount: opts.suggestAccount } : {}),
     sessionDefaults: () => (opts.sessionDefaults === undefined ? { model: 'sonnet', effort: 'medium' } : opts.sessionDefaults),
     accountModels: { remembered: () => null, defaults: () => ({ model: 'opus', effort: 'high' }) },
     handoffPrefOf: (a) => prefs[a] ?? null,
@@ -461,6 +467,45 @@ describe('到点后的动作：retry-action 校验与到点交接', () => {
     expect(stop.onReset).toBeUndefined();
     expect(h.manager.takePendingHandoff(SID)).toBeNull();
   });
+
+  it('setStopOnReset(switch) 落盘并可切回 retry 去掉', () => {
+    const h = makeHarness();
+    h.stops.set(SID, h.waitingStop());
+    expect(h.manager.setStopOnReset(SID, 'switch')).toEqual({ ok: true });
+    expect(h.stops.get(SID)?.onReset).toBe('switch');
+    expect(h.store.state.stops[SID]?.onReset).toBe('switch');
+    expect(h.manager.setStopOnReset(SID, 'retry')).toEqual({ ok: true });
+    expect(h.stops.get(SID)?.onReset).toBeUndefined();
+    expect(h.store.state.stops[SID]?.onReset).toBeUndefined();
+  });
+
+  it('到点且 onReset=switch：切到建议账号并触发重跑', async () => {
+    const now = 1_000_000;
+    const h = makeHarness({
+      now: () => now,
+      suggestAccount: () => ({ account: 'acc-c', remainPct: 80 }),
+    });
+    h.startSession(SID, '第一条').handleMessage(resultOk);
+    h.stops.set(SID, h.waitingStop({ retryAt: now - 1, onReset: 'switch' }));
+    await h.manager.pollRetries();
+    expect(h.accounts.boundAccount(SID)).toBe('acc-c');
+    expect(h.stops.get(SID)?.state).toBe('retrying');
+  });
+
+  it('到点且 onReset=switch 但没有其它可用账号：stop 转为 stopped 并写明切换账号失败', async () => {
+    const now = 1_000_000;
+    const h = makeHarness({
+      now: () => now,
+      suggestAccount: () => null,
+    });
+    h.startSession(SID, '第一条').handleMessage(resultOk);
+    h.stops.set(SID, h.waitingStop({ retryAt: now - 1, onReset: 'switch' }));
+    await h.manager.pollRetries();
+    const stop = h.stops.get(SID)!;
+    expect(stop.state).toBe('stopped');
+    expect(stop.reason).toContain('切换账号失败');
+    expect(stop.onReset).toBeUndefined();
+  });
 });
 
 describe('HTTP：handoff / handoff-prefs / retry-action', () => {
@@ -526,6 +571,8 @@ describe('HTTP：handoff / handoff-prefs / retry-action', () => {
       h.stops.set(SID, h.waitingStop());
       expect((await srv.post(`/api/sessions/${SID}/retry-action`, { action: 'handoff' })).status).toBe(200);
       expect(h.stops.get(SID)?.onReset).toBe('handoff');
+      expect((await srv.post(`/api/sessions/${SID}/retry-action`, { action: 'switch' })).status).toBe(200);
+      expect(h.stops.get(SID)?.onReset).toBe('switch');
     } finally {
       await srv.close();
     }

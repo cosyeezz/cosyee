@@ -293,4 +293,46 @@ describe('StopNotice 重试 / 整理到新会话执行', () => {
     expect(nextTrig()).toBeNull();
     expect(texts()).toEqual(['立即重试', '取消']);
   });
+
+  it('传了 onSwitchNow：下拉三项，选「切换账号执行」显示小字无设置按钮，立即执行调 onSwitchNow', async () => {
+    const onRetryNow = vi.fn();
+    const onHandoffNow = vi.fn();
+    const onSwitchNow = vi.fn();
+    const onResetAction = vi.fn();
+    await mount({
+      stop: waiting,
+      onRetryNow,
+      onRetryCancel: vi.fn(),
+      onHandoff: vi.fn(),
+      onHandoffNow,
+      onSwitchNow,
+      onResetAction,
+      handoffSummary: '整理 A·Opus → 新会话 A·Sonnet',
+      switchSummary: '切换 个人 Pro·Sonnet 4.6',
+      now,
+    });
+    expect(await openSelect(resetTrig()!)).toEqual(['自动重试', '切换账号执行', '整理到新会话执行']);
+    await pickSelect(resetTrig()!, 'switch');
+    expect(onResetAction).toHaveBeenCalledWith('switch');
+    expect(texts()).toEqual(['立即执行', '取消']);
+    expect(host!.querySelector('.cz-flow__stop-sub')?.textContent).toBe('切换 个人 Pro·Sonnet 4.6');
+    await click(btn('立即执行'));
+    expect(onSwitchNow).toHaveBeenCalledTimes(1);
+    expect(onRetryNow).not.toHaveBeenCalled();
+    expect(onHandoffNow).not.toHaveBeenCalled();
+
+    // 已停止场景下拉首项仍为「重试」
+    act(() => root?.unmount());
+    host?.remove();
+    await mount({
+      stop: stopped,
+      onRetryNow,
+      onHandoff: vi.fn(),
+      onHandoffNow,
+      onSwitchNow,
+      switchSummary: '换到剩余额度最多的账号',
+      now,
+    });
+    expect(await openSelect(nextTrig()!)).toEqual(['重试', '切换账号执行', '整理到新会话执行']);
+  });
 });

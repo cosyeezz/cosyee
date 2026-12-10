@@ -104,7 +104,7 @@ function cloneStop(info: StopInfo): StopInfo {
   if (info.suggest && typeof info.suggest.account === 'string' && info.suggest.account.length > 0 && typeof info.suggest.remainPct === 'number' && Number.isFinite(info.suggest.remainPct)) {
     out.suggest = { account: info.suggest.account, remainPct: info.suggest.remainPct };
   }
-  if (info.onReset === 'handoff') out.onReset = 'handoff';
+  if (info.onReset === 'retry' || info.onReset === 'handoff' || info.onReset === 'switch') out.onReset = info.onReset;
   return out;
 }
 

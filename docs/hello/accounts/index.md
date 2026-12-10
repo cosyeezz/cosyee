@@ -1,6 +1,6 @@
 - 会话绑定账号、换号、新会话默认、失效账号弹框（accountMissing） → session-switch.md
 - 额度接口 → quota.md
-- 交给新会话、交接设置、到点交接 → handoff.md
+- 交给新会话、交接设置、到点交接、切换账号执行 → handoff.md
 - MCP 同步补漏 → mcp-sync.md
 - 账户菜单白屏防护 → account-menu.md
 - 额度看板、眼睛开关、管理账号、账号移除与占用确认、隐藏本机账号 → quota-panel.md

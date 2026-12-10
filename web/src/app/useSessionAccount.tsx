@@ -8,7 +8,7 @@ import type { RowAccountMenu } from '../ui/sidebar/SessionRowMenu';
 import type { HeaderAccountMark } from '../ui/header/SessionHeader';
 import type { PlanAccountMenu } from '../ui/prompt/PromptPanel';
 import type { DraftAccountMenu } from '../ui/composer/DraftAccountPicker';
-import { SwitchAccountDialog, type AccountModelSource } from '../ui/header/SwitchAccountDialog';
+import { SwitchAccountDialog, defaultModelConfig, type AccountModelSource } from '../ui/header/SwitchAccountDialog';
 import { HandoffDialog } from '../ui/header/HandoffDialog';
 import { handoffSummaryText, resetHandoffChoices } from '../ui/header/handoffDefaults';
 import { NO_MODEL_SOURCE } from '../ui/header/modelPick';
@@ -202,14 +202,16 @@ export function useSessionAccount({ accounts, current, view, running, pricing, m
   const curAccount = current ? current.account ?? activeId ?? null : null;
   const onHandoff = useMemo(() => (current && list ? () => openHandoff(current) : undefined), [current, list, openHandoff]);
 
-  // 有停止记录时：读交接设置与原账号的模型列表，算出「整理到新会话执行」实际用的两组与说明小字
+  // 有停止记录时：读交接设置与原账号 / 推荐账号的模型列表，算出「整理到新会话执行」与「切换账号执行」的说明小字
   const resetFrom = stop && stop.state !== 'retrying' ? stop.account ?? curAccount : null;
+  const suggestAccount = stop?.suggest?.account ?? null;
   useEffect(() => {
     if (!resetFrom) return;
     void loadPrefs();
     loadModels?.(resetFrom);
+    if (suggestAccount) loadModels?.(suggestAccount);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [resetFrom, loadPrefs]);
+  }, [resetFrom, suggestAccount, loadPrefs]);
   const modelLabel = useCallback((acct: string, m: string) => {
     const src = models?.[acct] ?? NO_MODEL_SOURCE;
     return menuModelLabel(m, src.list, src.map);
@@ -219,6 +221,12 @@ export function useSessionAccount({ accounts, current, view, running, pricing, m
     return resetHandoffChoices({ from: resetFrom, pref: prefs?.[resetFrom] ?? null, session: config, memory: accountConfigs, defaults: defaults ?? FALLBACK_DEFAULTS, models });
   }, [resetFrom, prefs, config, accountConfigs, defaults, models]);
   const summary = useMemo(() => (resetChoices ? handoffSummaryText(resetChoices, labelOf, modelLabel) : null), [resetChoices, labelOf, modelLabel]);
+  const switchSummary = useMemo(() => {
+    if (!resetFrom) return null;
+    if (!suggestAccount) return '换到剩余额度最多的账号';
+    const conf = defaultModelConfig(suggestAccount, accountConfigs, defaults ?? FALLBACK_DEFAULTS, models?.[suggestAccount] ?? NO_MODEL_SOURCE);
+    return `切换 ${labelOf(suggestAccount)}·${modelLabel(suggestAccount, conf.model)}`;
+  }, [resetFrom, suggestAccount, accountConfigs, defaults, models, labelOf, modelLabel]);
   const stopHandoff = useMemo<StopHandoff | null>(() => {
     if (!current || !list || !stop || stop.state === 'retrying') return null;
     const id = current.id;
@@ -229,10 +237,12 @@ export function useSessionAccount({ accounts, current, view, running, pricing, m
         await api.handoffSession(id, resetChoices);
         void loadPrefs();
       },
+      onSwitchNow: multi ? () => openDialog(current, stop.suggest?.account ?? null) : undefined,
       onResetAction: (action) => api.setRetryAction(id, action).then(() => {}),
       summary,
+      switchSummary,
     };
-  }, [current, list, stop, openHandoff, resetChoices, loadPrefs, summary]);
+  }, [current, list, stop, multi, openDialog, openHandoff, resetChoices, loadPrefs, summary, switchSummary]);
 
   // 账号轨迹：切会话、切换完成、一轮结束后重读
   const [trail, setTrail] = useState<{ id: string; segments: SessionAccountUsageSegment[] } | null>(null);

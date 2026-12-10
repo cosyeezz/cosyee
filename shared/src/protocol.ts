@@ -2612,8 +2612,8 @@ export interface StopInfo {
   account?: string;
   /** rate_limit 时建议切换的其它可用账号（剩余额度最多的） */
   suggest?: { account: string; remainPct: number };
-  /** rate_limit 且 waiting 时，到点后做什么：retry = 自动重试（缺省）；handoff = 原账号整理后交给新会话 */
-  onReset?: 'retry' | 'handoff';
+  /** rate_limit 且 waiting 时，到点后做什么：retry = 自动重试（缺省）；handoff = 原账号整理后交给新会话；switch = 切到剩余额度最多的账号重跑原请求 */
+  onReset?: 'retry' | 'handoff' | 'switch';
 }
 
 /** 交接时一组账号 / 模型 / 思考程度的选择 */
