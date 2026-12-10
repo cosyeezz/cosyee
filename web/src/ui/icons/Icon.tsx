@@ -65,6 +65,8 @@ export type IconName =
   | 'toolbox' | 'checkin'
   // 工具箱：Tailscale 节点管理、文件传输、设计系统、安卓模拟器（手机外框，不是通话听筒 phone）
   | 'tailnet' | 'transfer' | 'palette' | 'android'
+  // 工具箱：邮件聚合（信封）、附件（回形针）
+  | 'mail' | 'paperclip'
   // 顶栏：语音用量（声波）
   | 'waveform'
   // 自我优化：解决 bug、修复提交
@@ -265,6 +267,15 @@ const SIMPLE: Record<string, JSX.Element> = {
       <circle cx="8" cy="11.9" r=".45" fill="currentColor" stroke="none" />
     </>
   ),
+  // 信封：邮件聚合
+  mail: (
+    <>
+      <rect x="2" y="3.5" width="12" height="9" rx="1.6" />
+      <path d="M2.6 4.6L8 8.6l5.4-4" />
+    </>
+  ),
+  // 回形针：附件
+  paperclip: <path d="M10.6 5.2L6 9.8a1.3 1.3 0 0 0 1.8 1.8l4.8-4.8a2.6 2.6 0 0 0-3.7-3.7L4 8a3.9 3.9 0 0 0 5.5 5.5l4-4" />,
   // 调色板：设计系统
   palette: (
     <>

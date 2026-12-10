@@ -1,0 +1,91 @@
+// 邮件聚合模块内部类型与公共类型再导出
+import type { ImapFlowOptions } from 'imapflow';
+import type {
+  MailAccount,
+  MailAccountInput,
+  MailAddress,
+  MailAttachment,
+  MailListError,
+  MailListResponse,
+  MailMessage,
+  MailPreset,
+  MailProxy,
+  MailSummary,
+  MailTestResult,
+} from '@cosyee/shared';
+
+export type {
+  MailAccount,
+  MailAccountInput,
+  MailAddress,
+  MailAttachment,
+  MailListError,
+  MailListResponse,
+  MailMessage,
+  MailPreset,
+  MailProxy,
+  MailSummary,
+  MailTestResult,
+};
+
+/** AES-256-GCM 加密后的密码密文（各字段均为标准 Base64） */
+export interface EncryptedSecret {
+  iv: string;
+  tag: string;
+  data: string;
+}
+
+/** 落盘的邮箱账号记录（密码仅以密文存放） */
+export interface StoredMailAccount extends MailAccount {
+  secret: EncryptedSecret;
+}
+
+/** 运行时已解密密码的账号对象（仅在服务端内存使用，永不对外返回） */
+export interface ResolvedMailAccount extends MailAccount {
+  password: string;
+}
+
+/** 解析后的邮件 id：`${accountId}:${uidValidity}:${uid}` */
+export interface ParsedMailId {
+  accountId: string;
+  uidValidity: string;
+  uid: number;
+}
+
+/** 列表查询参数 */
+export interface MailListQuery {
+  account?: string;
+  q?: string;
+  offset?: number;
+  limit?: number;
+  refresh?: boolean;
+  more?: boolean;
+}
+
+/** 测试账号连接的输入：带 id 且 password 留空时，复用已存密码 */
+export interface MailAccountTestInput extends MailAccountInput {
+  id?: string;
+}
+
+/** ImapFlow 最小客户端接口（便于单测注入假实现） */
+export interface ImapClientLike {
+  usable: boolean;
+  capabilities?: Map<string, boolean | number>;
+  mailbox: { exists?: number; uidValidity?: bigint | number } | false;
+  connect(): Promise<void>;
+  logout(): Promise<void>;
+  close(): void;
+  getMailboxLock(path: string, options?: { readOnly?: boolean }): Promise<{ release(): void }>;
+  status(
+    path: string,
+    query: { messages?: boolean; unseen?: boolean; uidValidity?: boolean },
+  ): Promise<{ messages?: number; unseen?: number; uidValidity?: bigint | number }>;
+  fetch(range: string | number[], query: Record<string, unknown>, options?: { uid?: boolean }): AsyncIterable<any>;
+  fetchOne(seq: string | number, query: Record<string, unknown>, options?: { uid?: boolean }): Promise<any>;
+  search(query: Record<string, unknown>, options?: { uid?: boolean }): Promise<number[] | false>;
+  messageFlagsAdd(range: string | number, flags: string[], options?: { uid?: boolean }): Promise<boolean>;
+  messageFlagsRemove(range: string | number, flags: string[], options?: { uid?: boolean }): Promise<boolean>;
+  on?(event: string, listener: (...args: any[]) => void): any;
+}
+
+export type ImapClientFactory = (opts: ImapFlowOptions) => ImapClientLike;

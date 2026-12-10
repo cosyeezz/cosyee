@@ -14,9 +14,12 @@
   "dependencies": {
     "@cosyee/shared": "*",
     "https-proxy-agent": "^9.1.0",
+    "imapflow": "^2.12.2",
+    "mailparser": "^3.15.4",
     "ws": "^8.18.0"
   },
   "devDependencies": {
+    "@types/mailparser": "^3.9.0",
     "@types/node": "^22.10.0",
     "@types/ws": "^8.5.13",
     "esbuild": "^0.28.2",

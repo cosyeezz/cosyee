@@ -48,6 +48,7 @@ describe('cosyee:evolve 插件', () => {
       'cosyee:builtin-skill-creator',
       'cosyee:delegate-probe',
       'cosyee:hello',
+      'cosyee:mail',
       'cosyee:offices',
       'cosyee:ship',
       'cosyee:sketch',

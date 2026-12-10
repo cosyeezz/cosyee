@@ -45,6 +45,7 @@ const TOOLS: ToolDef[] = [
   { id: 'design', name: '设计系统', icon: 'palette' },
   { id: 'collab', name: '跨机协同', icon: 'collab-pc' },
   { id: 'android', name: '安卓模拟器', icon: 'android' },
+  { id: 'mail', name: '邮件', icon: 'mail' },
 ];
 const TOOL_BY_ID = new Map(TOOLS.map((t) => [t.id, t]));
 

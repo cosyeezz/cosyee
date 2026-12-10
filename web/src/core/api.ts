@@ -33,6 +33,7 @@ import type {
   TwoFaUsage,
 } from './twofa/types';
 import type { CheckinAccount, CheckinOverview } from './checkin/types';
+import type { MailAccount, MailAccountInput, MailListResponse, MailMessage, MailPreset, MailTestResult } from '@cosyee/shared';
 import { HISTORY_PAGE_TURNS } from './historyCache';
 
 export { HISTORY_PAGE_TURNS };
@@ -545,6 +546,28 @@ export const api = {
     reqDetailed<CheckinAccount>('POST', '/api/checkin/claim', { id }),
   checkinAuto: (id: string, auto: boolean) =>
     req<{ ok: true }>('POST', '/api/checkin/auto', { id, auto }),
+  /** 邮件聚合：账号管理（不回密码）、聚合收件箱、正文、标已读 */
+  mailAccounts: () => req<MailAccount[]>('GET', '/api/mail/accounts'),
+  mailPresets: () => req<MailPreset[]>('GET', '/api/mail/presets'),
+  mailAddAccount: (input: MailAccountInput) => req<MailAccount>('POST', '/api/mail/accounts', input),
+  mailUpdateAccount: (id: string, input: Partial<MailAccountInput>) =>
+    req<MailAccount>('PUT', `/api/mail/accounts/${encodeURIComponent(id)}`, input),
+  mailRemoveAccount: (id: string) => req<{ ok: true }>('DELETE', `/api/mail/accounts/${encodeURIComponent(id)}`),
+  mailTestAccount: (input: MailAccountInput & { id?: string }) => req<MailTestResult>('POST', '/api/mail/accounts/test', input),
+  mailList: (o: { account?: string; q?: string; offset?: number; limit?: number; refresh?: boolean; more?: boolean } = {}) => {
+    const p: Record<string, string> = {};
+    if (o.account) p.account = o.account;
+    if (o.q) p.q = o.q;
+    if (o.offset) p.offset = String(o.offset);
+    if (o.limit) p.limit = String(o.limit);
+    if (o.refresh) p.refresh = '1';
+    if (o.more) p.more = '1';
+    const qs = q(p);
+    return req<MailListResponse>('GET', `/api/mail/messages${qs ? `?${qs}` : ''}`);
+  },
+  mailMessage: (id: string) => req<MailMessage>('GET', `/api/mail/messages/${encodeURIComponent(id)}`),
+  mailSetSeen: (id: string, seen: boolean) =>
+    req<{ ok: true }>('POST', `/api/mail/messages/${encodeURIComponent(id)}/seen`, { seen }),
   /** 本机组件：列表 / 安装或更新（内置浏览器面板里装 agent-browser 用；POST 仅本机连接，非本机 403） */
   components: () => req<ComponentList>('GET', '/api/components'),
   updateComponent: (id: ComponentId) => reqDetailed<ComponentStatus>('POST', `/api/components/${id}/update`),

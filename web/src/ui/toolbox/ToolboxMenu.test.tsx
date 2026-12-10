@@ -38,7 +38,7 @@ describe('ToolboxMenu', () => {
   it('每个工具只出现一处：顶栏的在托盘，其余在格子', () => {
     render(defaultToolboxLayout(false));
     expect(slots()).toEqual(['twofa', 'browser', 'speech']);
-    expect(cells()).toEqual(['checkin', 'tailnet', 'files', 'design', 'collab', 'android']);
+    expect(cells()).toEqual(['checkin', 'tailnet', 'files', 'design', 'collab', 'android', 'mail']);
     expect(document.querySelectorAll('.cz-tbox-slot.is-empty').length).toBe(2);
   });
 

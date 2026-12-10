@@ -28,3 +28,4 @@ export * from './translate.ts';
 export * from './idleCompact.ts';
 export * from './remote.ts';
 export * from './android.ts';
+export * from './mail.ts';

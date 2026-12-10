@@ -6,9 +6,9 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useMediaQuery } from '../../ui/layout/useMediaQuery';
 
-export type ToolboxToolId = 'twofa' | 'browser' | 'checkin' | 'tailnet' | 'speech' | 'files' | 'design' | 'collab' | 'android';
+export type ToolboxToolId = 'twofa' | 'browser' | 'checkin' | 'tailnet' | 'speech' | 'files' | 'design' | 'collab' | 'android' | 'mail';
 
-export const TOOLBOX_TOOL_IDS: readonly ToolboxToolId[] = ['twofa', 'browser', 'checkin', 'tailnet', 'speech', 'files', 'design', 'collab', 'android'];
+export const TOOLBOX_TOOL_IDS: readonly ToolboxToolId[] = ['twofa', 'browser', 'checkin', 'tailnet', 'speech', 'files', 'design', 'collab', 'android', 'mail'];
 
 /** 顶栏最多放几个工具（旧存档超出时保留，只是不能再加） */
 export const TOOLBOX_MAX_TOPBAR = 5;

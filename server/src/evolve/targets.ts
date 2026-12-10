@@ -23,6 +23,7 @@ export const SKILL_DIR_BY_NAME: Readonly<Record<string, string>> = {
   'ui-design': 'uiDesign',
   sketch: 'sketchSkill',
   hello: 'hello',
+  mail: 'mail',
 };
 
 /** assets 目录名 → 内置 skill 名 */

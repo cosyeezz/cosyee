@@ -10,6 +10,7 @@ import { EXEC_CODE_LIMIT, ISSUE_LAYERS, SKILL_MODES, SUBAGENT_MODES, isAccountFa
 import type { AgyAccounts } from './accounts/agy.js';
 import type { CodeBuddyAccounts } from './accounts/codebuddy.js';
 import type { CheckinService } from './checkin/index.js';
+import type { MailService } from './mail/index.js';
 import type { DshAccounts } from './accounts/dsh.js';
 import type { CodexAccounts } from './accounts/codex.js';
 import type { PiAccounts } from './accounts/pi.js';
@@ -167,6 +168,8 @@ export interface HttpDeps {
   translate?: Pick<TranslateService, 'state' | 'setConfig' | 'handle' | 'removeEntry'>;
   /** 2FA 保管库与 GitHub 同步（见 twofa/）；不传则 /api/2fa 接口 404 */
   twoFa?: TwoFaService;
+  /** 邮件聚合只读服务（见 mail/）；不传则 /api/mail 接口 404 */
+  mail?: MailService;
   /** 视频理解服务（见 video/）；不传则 /api/video/* 返回 503 */
   video?: VideoApi;
   /** 管理包（见 pack/），键是包 id；不传则 /api/offices/agent/*、/api/toolkit/agent/* 返回 503 */
@@ -724,6 +727,72 @@ export function createHandler(deps: HttpDeps) {
       if (typeof body.auto !== 'boolean') throw new HttpError(400, 'auto 必须是布尔值');
       svc.setAuto(body.id, body.auto);
       return sendJson(res, 200, { ok: true });
+    }
+    throw new HttpError(404, '未找到');
+  }
+
+  async function mailRoutes(req: IncomingMessage, res: ServerResponse, method: string, p: string, q: URLSearchParams): Promise<void> {
+    const svc = deps.mail;
+    if (!svc) throw new HttpError(404, '未找到');
+    const parseListQuery = () => ({
+      account: q.get('account') || undefined,
+      q: q.get('q') || undefined,
+      offset: q.has('offset') ? Number(q.get('offset')) : undefined,
+      limit: q.has('limit') ? Number(q.get('limit')) : undefined,
+      refresh: q.get('refresh') === '1',
+      more: q.get('more') === '1',
+    });
+
+    if (method === 'GET' && p === '/api/mail/presets') {
+      return sendJson(res, 200, svc.listPresets());
+    }
+    if (method === 'GET' && p === '/api/mail/accounts') {
+      return sendJson(res, 200, svc.listAccounts());
+    }
+    if (method === 'POST' && p === '/api/mail/accounts/test') {
+      const body = await readJson(req);
+      return sendJson(res, 200, await svc.testAccount(body as never));
+    }
+    if (method === 'POST' && p === '/api/mail/accounts') {
+      const body = await readJson(req);
+      return sendJson(res, 200, await svc.createAccount(body as never));
+    }
+    let m: RegExpExecArray | null;
+    if ((m = /^\/api\/mail\/accounts\/([^/]+)$/.exec(p))) {
+      const id = decodeURIComponent(m[1]!);
+      if (method === 'PUT') {
+        const body = await readJson(req);
+        return sendJson(res, 200, await svc.updateAccount(id, body as never));
+      }
+      if (method === 'DELETE') {
+        await svc.deleteAccount(id);
+        return sendJson(res, 200, { ok: true });
+      }
+    }
+    if (method === 'GET' && p === '/api/mail/messages') {
+      return sendJson(res, 200, await svc.listMessages(parseListQuery()));
+    }
+    if (method === 'POST' && (m = /^\/api\/mail\/messages\/([^/]+)\/seen$/.exec(p))) {
+      const id = decodeURIComponent(m[1]!);
+      const body = await readJson(req);
+      if (typeof body.seen !== 'boolean') throw new HttpError(400, 'seen 必须是布尔值');
+      await svc.setSeen(id, body.seen);
+      return sendJson(res, 200, { ok: true });
+    }
+    if (method === 'GET' && (m = /^\/api\/mail\/messages\/([^/]+)$/.exec(p))) {
+      const id = decodeURIComponent(m[1]!);
+      return sendJson(res, 200, await svc.readMessage(id));
+    }
+    if (method === 'GET' && p === '/api/mail/agent/accounts') {
+      return sendJson(res, 200, svc.listAccounts());
+    }
+    if (method === 'GET' && p === '/api/mail/agent/list') {
+      return sendJson(res, 200, await svc.listMessages(parseListQuery()));
+    }
+    if (method === 'GET' && p === '/api/mail/agent/read') {
+      const id = q.get('id')?.trim() || '';
+      if (!id) throw new HttpError(400, '缺少 id');
+      return sendJson(res, 200, await svc.readMessage(id));
     }
     throw new HttpError(404, '未找到');
   }
@@ -2969,6 +3038,7 @@ ${body.note.trim()}`;
     if (p === '/api/codebuddy/gateway' || p.startsWith('/api/codebuddy/gateway/')) return codebuddyGatewayRoutes(req, res, method, p, q);
     if (deps.browser && (p === '/api/browser' || p.startsWith('/api/browser/'))) return browserRoutes(req, res, method, p, deps.browser);
     if (p === '/api/2fa' || p.startsWith('/api/2fa/')) return twoFaRoutes(req, res, method, p, q);
+    if (p === '/api/mail' || p.startsWith('/api/mail/')) return mailRoutes(req, res, method, p, q);
 
     if (method === 'GET' && p === '/api/usage') {
       const mode = q.get('cached') === '1' ? 'cached' : q.get('turn') === '1' ? 'turn' : q.get('refresh') === '1' ? 'refresh' : 'normal';
@@ -3956,7 +4026,7 @@ ${body.note.trim()}`;
         return gw.handle(req, res, url.pathname.slice(CODEBUDDY_GATEWAY_PREFIX.length));
       }
       // 令牌放最前面：没带令牌的请求不暴露任何其它信息（请求头或 cookie 任一匹配即可）。
-      // Agent 令牌（x-cosyee-agent-token）只允许访问 /api/2fa/agent/*、/api/video/agent/*、/api/browser/agent/*、/api/delegate/agent/*、/api/offices/agent/*、/api/toolkit/agent/* 、草图自检渲染与 evolve 包装脚本路由，不能用于其它路由。
+      // Agent 令牌（x-cosyee-agent-token）只允许访问 /api/2fa/agent/*、/api/mail/agent/*、/api/video/agent/*、/api/browser/agent/*、/api/delegate/agent/*、/api/offices/agent/*、/api/toolkit/agent/* 、草图自检渲染与 evolve 包装脚本路由，不能用于其它路由。
       const isAgentRoute =
         AGENT_ROUTE_PREFIXES.some((prefix) => url.pathname.startsWith(prefix)) ||
         AGENT_EXACT_ROUTES.has(url.pathname);
@@ -3996,7 +4066,7 @@ function isSafe(id: string): boolean {
 }
 
 const PACK_AGENT_PREFIXES = ['/api/offices/agent/', '/api/toolkit/agent/'] as const;
-const AGENT_ROUTE_PREFIXES = ['/api/2fa/agent/', '/api/video/agent/', '/api/browser/agent/', '/api/delegate/agent/', '/api/evolve/trace/', ...PACK_AGENT_PREFIXES] as const;
+const AGENT_ROUTE_PREFIXES = ['/api/2fa/agent/', '/api/mail/agent/', '/api/video/agent/', '/api/browser/agent/', '/api/delegate/agent/', '/api/evolve/trace/', ...PACK_AGENT_PREFIXES] as const;
 const AGENT_EXACT_ROUTES: ReadonlySet<string> = new Set([
   '/api/sketch/check',
   '/api/sketch/svg',

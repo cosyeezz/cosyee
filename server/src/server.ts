@@ -13,6 +13,7 @@ import { AccountProvider } from './account.js';
 import { AgyAccounts } from './accounts/agy.js';
 import { CodeBuddyAccounts } from './accounts/codebuddy.js';
 import { CheckinService } from './checkin/index.js';
+import { MailService, ensureMailPlugin } from './mail/index.js';
 import { DshAccounts } from './accounts/dsh.js';
 import { CodexAccounts } from './accounts/codex.js';
 import { PiAccounts } from './accounts/pi.js';
@@ -637,6 +638,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
         ensureBuiltinSkillCreatorPlugin({ pluginDir, evolveFooter: evolveFooterFor('cosyee:builtin-skill-creator') }),
       );
       renderSafely('hello', () => ensureHelloPlugin({ pluginDir, evolveFooter: evolveFooterFor('cosyee:hello') }));
+      renderSafely('mail', () => ensureMailPlugin({ pluginDir, evolveFooter: evolveFooterFor('cosyee:mail') }));
       renderSafely('evolve', () => ensureEvolvePlugin({ pluginDir }));
     } finally {
       setProjectSectionWrapper(null);
@@ -1386,6 +1388,9 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     listAccounts: () => codebuddyAccounts?.listRaw() ?? [],
     file: path.join(opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), 'checkin.json'),
   });
+  const mail = new MailService({
+    dataDir: path.join(opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), 'mail'),
+  });
   dshAccounts = new DshAccounts({
     store,
     running: (id) => dshPool.runningCount(id),
@@ -1637,6 +1642,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     codexAccounts,
     codebuddyAccounts,
     checkin,
+    mail,
     dshAccounts,
     piAccounts,
     components,
@@ -1890,6 +1896,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       rdpStats.stop();
       transfer.stop();
       checkin?.stop();
+      await mail.stop();
       video.dispose();
       pins.dispose();
       accounts?.dispose();
