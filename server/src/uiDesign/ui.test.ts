@@ -110,6 +110,68 @@ const PAGES: Record<string, string> = {
   <div id="ellipsis-clipped">这是一段会被省略号真正截断的长文本内容</div>
 </body></html>`,
 
+  '/align-cases': `<!doctype html>
+<html><head><meta charset="utf-8"><style>
+  body { margin: 0; padding: 20px; background: #ffffff; color: #111111; font: 14px/1.4 system-ui, sans-serif; }
+  .right-col { width: 240px; display: flex; flex-direction: column; align-items: flex-end; gap: 4px; }
+  .right-col .r-a { width: 120px; text-align: right; }
+  .right-col .r-b { width: 160px; text-align: right; margin-right: 2px; }
+  .inline-row { margin-top: 16px; display: flex; align-items: center; gap: 6px; }
+  .inline-row .ico { width: 16px; height: 16px; margin-top: 2px; background: #111; }
+  .inline-row .lbl { font-size: 14px; line-height: 20px; height: 20px; }
+  .cards { margin-top: 16px; display: flex; gap: 12px; }
+  .card { box-sizing: border-box; width: 140px; height: 60px; padding: 10px; border: 1px solid #ccc; }
+  .card .title { font-weight: 600; }
+  .btns { margin-top: 16px; display: flex; gap: 12px; }
+  .btn { display: inline-flex; align-items: center; justify-content: center; width: 36px; height: 36px; padding: 0; border: 1px solid #ccc; background: #fff; }
+</style></head>
+<body>
+  <div class="right-col">
+    <div class="r-a">右对齐项一</div>
+    <div class="r-b">右对齐项二偏2px</div>
+  </div>
+  <div class="inline-row">
+    <span class="ico"></span>
+    <span class="lbl">行内文字标签</span>
+  </div>
+  <div class="cards">
+    <div class="card"><div class="title">卡片标题一</div></div>
+    <div class="card" style="height: 63px; padding-left: 12px;"><div class="title">卡片标题二</div></div>
+  </div>
+  <div class="btns">
+    <button class="btn"><svg width="24" height="24" viewBox="0 0 24 24"><rect x="2" y="2" width="20" height="20" fill="#111"/></svg></button>
+    <button class="btn"><svg width="24" height="24" viewBox="0 0 24 24"><rect x="8" y="4" width="12" height="12" fill="#111"/></svg></button>
+  </div>
+</body></html>`,
+
+  '/align-clean': `<!doctype html>
+<html><head><meta charset="utf-8"><style>
+  body { margin: 0; padding: 20px; background: #ffffff; color: #111111; font: 14px/1.4 system-ui, sans-serif; }
+  .cards { display: flex; gap: 12px; }
+  .card { box-sizing: border-box; width: 140px; height: 60px; padding: 10px; border: 1px solid #ccc; display: flex; align-items: center; gap: 8px; }
+  .wrap-cards { margin-top: 16px; display: flex; align-items: flex-start; gap: 12px; }
+  .wrap-card { box-sizing: border-box; width: 120px; padding: 10px; border: 1px solid #ccc; line-height: 20px; }
+  .tree { margin-top: 16px; }
+  .tree-row { width: 160px; height: 24px; line-height: 24px; }
+  .tree-row.lvl1 { margin-left: 16px; }
+  .tree-row.lvl2 { margin-left: 32px; }
+</style></head>
+<body>
+  <div class="cards">
+    <div class="card"><svg width="20" height="20" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" fill="#111"/></svg><span>对齐卡片一</span></div>
+    <div class="card"><svg width="20" height="20" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" fill="#111"/></svg><span>对齐卡片二</span></div>
+  </div>
+  <div class="wrap-cards">
+    <div class="wrap-card">单行内容</div>
+    <div class="wrap-card">这是一段会自动换行导致高度明显不同的多行内容</div>
+  </div>
+  <div class="tree">
+    <div class="tree-row">根节点</div>
+    <div class="tree-row lvl1">一级子节点</div>
+    <div class="tree-row lvl2">二级子节点</div>
+  </div>
+</body></html>`,
+
   '/attr-sel': `<!doctype html>
 <html><head><meta charset="utf-8"><style>
   body { margin: 0; padding: 32px; background: #141414; color: #f5f5f5; font: 14px/1.4 system-ui, sans-serif; }
@@ -310,6 +372,53 @@ describe.skipIf(!hasBrowser)('ui.mjs 实机集成测试', () => {
     expect(res.checks.counts.clipped).toBe(1);
     expect(clippedIssues).toHaveLength(1);
     expect(clippedIssues[0].selector).toBe('div#ellipsis-clipped');
+  }, 60_000);
+
+  it('check 能检出右边缘/行内居中/同类模块位置与高度/图标偏心五类对齐偏差', async () => {
+    const res = await runUi([
+      'check', `${baseUrl}/align-cases`,
+      '--widths', '800',
+      '--height', '600',
+      '--wait', '100',
+    ]);
+
+    expect(res.cmd).toBe('check');
+    expect(res.checks.counts['misalign-right']).toBeGreaterThanOrEqual(1);
+    expect(res.checks.counts['misalign-center']).toBeGreaterThanOrEqual(1);
+    expect(res.checks.counts['module-offset']).toBeGreaterThanOrEqual(1);
+    expect(res.checks.counts['height-mismatch']).toBeGreaterThanOrEqual(1);
+    expect(res.checks.counts['icon-offset']).toBeGreaterThanOrEqual(1);
+
+    const modIssue = res.checks.issues.find((i: any) => i.kind === 'module-offset');
+    expect(modIssue).toBeTruthy();
+    expect(modIssue.axis).toBe('x');
+    expect(modIssue.delta).toBe(2);
+
+    const iconIssue = res.checks.issues.find((i: any) => i.kind === 'icon-offset');
+    expect(iconIssue).toBeTruthy();
+    expect(Math.max(iconIssue.dx, iconIssue.dy)).toBeGreaterThanOrEqual(1);
+  }, 60_000);
+
+  it('check 对完全对齐卡片、换行高度差>=14px 与 16px 树形缩进不误报对齐偏差', async () => {
+    const res = await runUi([
+      'check', `${baseUrl}/align-clean`,
+      '--widths', '800',
+      '--height', '600',
+      '--wait', '100',
+    ]);
+
+    expect(res.cmd).toBe('check');
+    const alignKinds = [
+      'misalign',
+      'misalign-right',
+      'misalign-center',
+      'module-offset',
+      'height-mismatch',
+      'icon-offset',
+    ];
+    for (const kind of alignKinds) {
+      expect(res.checks.counts[kind] ?? 0, `expected 0 for ${kind}`).toBe(0);
+    }
   }, 60_000);
 
   it('shot 的 --sel 支持属性选择器 [data-block=x] 裁剪', async () => {

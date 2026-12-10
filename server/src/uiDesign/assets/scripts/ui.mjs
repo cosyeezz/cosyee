@@ -29,7 +29,7 @@ const HELP_TEXT = `用法: node ui.mjs <子命令> [参数...]
       --clip <expr>       裁剪区域，可传裸选择器、返回 {x,y,width,height}/元素/选择器的 JS 或 null
       --pad <px>          裁剪留白像素数（--sel 默认 16，--clip 默认 0）
       --sheet[=bool]      是否拼总览图，默认开启（--sheet=false 关闭）
-      --check             检查截断/溢出/重叠/低对比度/1-3px 错位（--overflow 为别名）
+      --check             检查截断/溢出/重叠/低对比度/对齐偏差（左右边缘、行内居中、同类模块位置与高度、图标偏心）（--overflow 为别名）
       --full              截取完整页面高度
       --wait <ms>         页面加载后额外等待毫秒数，默认 1500
       --reduce            启用 prefers-reduced-motion: reduce（默认 no-preference）
@@ -657,11 +657,12 @@ const CHECK_SCRIPT = `(() => {
     }
   }
 
-  // 4. 同一父元素下兄弟元素矩形重叠 & 5. 左边缘 1-3px 错位
+  // 4. 同一父元素下兄弟元素矩形重叠 & 5. 左右边缘/行内居中对齐偏差
   const parents = [document.body, ...all];
   for (const parent of parents) {
     if (issues.length >= MAX) break;
     if (!parent || isSvgChild(parent)) continue;
+    const parentBaseline = (getComputedStyle(parent).alignItems || '').includes('baseline');
     const children = [];
     for (const ch of parent.children) {
       if (isSvgChild(ch)) continue;
@@ -685,11 +686,167 @@ const CHECK_SCRIPT = `(() => {
       if (i > 0) {
         const prev = children[i - 1].r;
         const cur = children[i].r;
+        const prevSel = shortSel(children[i - 1].el);
         const verticallyStacked = Math.min(prev.bottom, cur.bottom) <= Math.max(prev.top, cur.top) + 1;
         if (verticallyStacked) {
-          const delta = Math.abs(cur.left - prev.left);
-          if (delta >= 0.8 && delta <= 3.2) {
-            pushIssue('misalign', children[i].el, cur, shortSel(children[i - 1].el), { delta: round1(delta) });
+          const deltaLeft = Math.abs(cur.left - prev.left);
+          if (deltaLeft >= 0.8 && deltaLeft <= 6) {
+            pushIssue('misalign', children[i].el, cur, prevSel, { delta: round1(deltaLeft) });
+          } else if (deltaLeft > 6) {
+            const deltaRight = Math.abs(cur.right - prev.right);
+            if (deltaRight >= 0.8 && deltaRight <= 6) {
+              pushIssue('misalign-right', children[i].el, cur, prevSel, { delta: round1(deltaRight) });
+            }
+          }
+        } else {
+          const horizontallySeparate = Math.min(prev.right, cur.right) <= Math.max(prev.left, cur.left) + 1;
+          if (!parentBaseline && horizontallySeparate && prev.height <= 64 && cur.height <= 64) {
+            const prevCy = (prev.top + prev.bottom) / 2;
+            const curCy = (cur.top + cur.bottom) / 2;
+            const deltaCy = Math.abs(curCy - prevCy);
+            if (
+              deltaCy >= 0.8
+              && deltaCy <= 6
+              && Math.abs(cur.top - prev.top) > 0.5
+              && Math.abs(cur.bottom - prev.bottom) > 0.5
+            ) {
+              pushIssue('misalign-center', children[i].el, cur, prevSel, { delta: round1(deltaCy) });
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // 6. 同类分组：高度差、同类模块内部位置偏差、图标偏心
+  const STATE_CLASS_RE = /^(is-|has-)|active|selected|open|disabled|hover|focus|checked|current|expanded/;
+  const elemSig = (el) => {
+    const tag = el.tagName ? el.tagName.toLowerCase() : 'el';
+    const cls = el.classList
+      ? Array.from(el.classList).filter((c) => !STATE_CLASS_RE.test(c)).sort().join('.')
+      : '';
+    return cls ? tag + '.' + cls : tag;
+  };
+  const collectDescendants = (root) => {
+    const map = new Map();
+    const walk = (node, prefix, depth) => {
+      if (depth > 4 || map.size >= 40) return;
+      const sigCounts = new Map();
+      for (const ch of node.children) {
+        if (map.size >= 40) break;
+        if (isSvgChild(ch)) continue;
+        const cs = getComputedStyle(ch);
+        if (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') continue;
+        const r = ch.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) continue;
+        const sig = elemSig(ch);
+        const idx = sigCounts.get(sig) || 0;
+        sigCounts.set(sig, idx + 1);
+        const pKey = prefix ? prefix + '/' + sig + '#' + idx : sig + '#' + idx;
+        map.set(pKey, { el: ch, r });
+        if (ch.tagName && ch.tagName.toLowerCase() !== 'svg' && depth < 4) {
+          walk(ch, pKey, depth + 1);
+        }
+      }
+    };
+    walk(root, '', 1);
+    return map;
+  };
+  const svgCenterOffset = (svg, r) => {
+    if (!svg || !svg.tagName || svg.tagName.toLowerCase() !== 'svg') return null;
+    if (isSvgChild(svg)) return null;
+    if (r.width <= 0 || r.height <= 0 || r.width > 48 || r.height > 48) return null;
+    let bb;
+    try {
+      bb = svg.getBBox();
+    } catch {
+      return null;
+    }
+    if (!bb || bb.width <= 0 || bb.height <= 0) return null;
+    const vb = svg.viewBox && svg.viewBox.baseVal;
+    const hasVb = vb && vb.width > 0 && vb.height > 0;
+    const vbX = hasVb ? vb.x : 0;
+    const vbY = hasVb ? vb.y : 0;
+    const vbW = hasVb ? vb.width : r.width;
+    const vbH = hasVb ? vb.height : r.height;
+    const scaleX = r.width / vbW;
+    const scaleY = r.height / vbH;
+    return {
+      x: ((bb.x + bb.width / 2) - (vbX + vbW / 2)) * scaleX,
+      y: ((bb.y + bb.height / 2) - (vbY + vbH / 2)) * scaleY,
+    };
+  };
+
+  const MAX_GROUPS = 60;
+  let groupsChecked = 0;
+  for (const parent of parents) {
+    if (issues.length >= MAX || groupsChecked >= MAX_GROUPS) break;
+    if (!parent || isSvgChild(parent)) continue;
+    const groups = new Map();
+    for (const ch of parent.children) {
+      if (isSvgChild(ch)) continue;
+      const cs = getComputedStyle(ch);
+      if (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') continue;
+      if (cs.position === 'absolute' || cs.position === 'fixed') continue;
+      const r = ch.getBoundingClientRect();
+      if (r.width < 8 || r.height < 8) continue;
+      const sig = elemSig(ch);
+      let list = groups.get(sig);
+      if (!list) {
+        list = [];
+        groups.set(sig, list);
+      }
+      list.push({ el: ch, r });
+    }
+    for (const members of groups.values()) {
+      if (members.length < 2) continue;
+      if (issues.length >= MAX || groupsChecked >= MAX_GROUPS) break;
+      groupsChecked++;
+      const ref = members[0];
+      const refSel = shortSel(ref.el);
+      const refDesc = ref.el.children.length > 0 ? collectDescendants(ref.el) : null;
+      const refSvgCache = new Map();
+      for (let i = 1; i < members.length && issues.length < MAX; i++) {
+        const m = members[i];
+        const dh = Math.abs(m.r.height - ref.r.height);
+        if (dh >= 0.8 && dh <= 6) {
+          pushIssue('height-mismatch', m.el, m.r, refSel, { delta: round1(dh), ref: refSel });
+        }
+        if (refDesc && refDesc.size > 0 && m.el.children.length > 0) {
+          const mDesc = collectDescendants(m.el);
+          for (const [pKey, md] of mDesc) {
+            if (issues.length >= MAX) break;
+            const rd = refDesc.get(pKey);
+            if (!rd) continue;
+            const dx = Math.abs((md.r.left - m.r.left) - (rd.r.left - ref.r.left));
+            const dy = Math.abs((md.r.top - m.r.top) - (rd.r.top - ref.r.top));
+            if (dx >= 0.8 && dx <= 6) {
+              pushIssue('module-offset', md.el, md.r, 'x|' + pKey, { axis: 'x', delta: round1(dx), ref: refSel });
+            }
+            if (dy >= 0.8 && dy <= 6) {
+              pushIssue('module-offset', md.el, md.r, 'y|' + pKey, { axis: 'y', delta: round1(dy), ref: refSel });
+            }
+            const ddh = Math.abs(md.r.height - rd.r.height);
+            if (ddh >= 0.8 && ddh <= 6) {
+              pushIssue('height-mismatch', md.el, md.r, pKey, { delta: round1(ddh), ref: refSel });
+            }
+            if (md.el.tagName && md.el.tagName.toLowerCase() === 'svg') {
+              let rOff = refSvgCache.get(pKey);
+              if (rOff === undefined) {
+                rOff = svgCenterOffset(rd.el, rd.r);
+                refSvgCache.set(pKey, rOff);
+              }
+              if (rOff) {
+                const mOff = svgCenterOffset(md.el, md.r);
+                if (mOff) {
+                  const idx = Math.abs(mOff.x - rOff.x);
+                  const idy = Math.abs(mOff.y - rOff.y);
+                  if (idx >= 0.8 || idy >= 0.8) {
+                    pushIssue('icon-offset', md.el, md.r, pKey, { dx: round1(idx), dy: round1(idy), ref: refSel });
+                  }
+                }
+              }
+            }
           }
         }
       }
@@ -701,13 +858,35 @@ const CHECK_SCRIPT = `(() => {
 
 function summarizeChecks(allIssues) {
   const counts = {};
+  const byKind = new Map();
   for (const item of allIssues) {
     counts[item.kind] = (counts[item.kind] || 0) + 1;
+    let bucket = byKind.get(item.kind);
+    if (!bucket) {
+      bucket = [];
+      byKind.set(item.kind, bucket);
+    }
+    bucket.push(item);
+  }
+  const sampled = [];
+  const buckets = Array.from(byKind.values());
+  let idx = 0;
+  while (sampled.length < 20) {
+    let added = false;
+    for (const bucket of buckets) {
+      if (idx < bucket.length) {
+        sampled.push(bucket[idx]);
+        added = true;
+        if (sampled.length >= 20) break;
+      }
+    }
+    if (!added) break;
+    idx++;
   }
   return {
     counts,
     total: allIssues.length,
-    issues: allIssues.slice(0, 20),
+    issues: sampled,
   };
 }
 
