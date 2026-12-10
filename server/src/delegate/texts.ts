@@ -374,9 +374,10 @@ const cache = new Map<string, Source & Parsed<unknown>>();
 function load<T>(rel: string, target: string, parse: (raw: string) => Parsed<T>, fallback: T): { value: T; source: Source } {
   let source: Source = { file: rel, stamp: 'missing' };
   let parsed: Parsed<T>;
+  const root = assetDir('delegate');
+  // 没登记资源目录（测试、协作工作区等）是环境问题，不是覆盖文件不合法：直接用内置默认，不上报
+  if (!root) return { value: fallback, source };
   try {
-    const root = assetDir('delegate');
-    if (!root) throw new Error('找不到 delegate 资源目录');
     const file = path.join(root, ...rel.split('/'));
     source = { file, stamp: 'missing' };
     const st = fs.statSync(file);

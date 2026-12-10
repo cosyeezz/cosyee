@@ -309,6 +309,7 @@ describe('加载器', () => {
     expect(guidanceTemplate()).toBe(FACTORY_TEXTS['prompts/guidance.md']);
     expect(evolveConfig()).toEqual(FACTORY_CONFIG);
     expect(toolOverrides()).toEqual({});
+    expect(issues).toEqual([]);
   });
 });
 
