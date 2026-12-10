@@ -27,6 +27,7 @@ import type {
   HelloEventInput,
   OrphanProcess,
   ServerMsg,
+  SkillStageKey,
   SkillTriggerEvalInput,
   SkillTriggerEvalResult,
   SkillUpstreamInfo,
@@ -471,6 +472,16 @@ export class EvolveService {
     this.skillOpt.onSessionIdle(sessionId);
   }
 
+  /** 阶段会话派生接续会话时，把阶段指针与活跃跟踪切到新会话 */
+  onStageSessionContinued(
+    fromId: string,
+    toId: string,
+    mark: { target: string; stage: SkillStageKey },
+    cwd: string,
+  ): boolean {
+    return this.skillOpt.adoptContinuedSession(fromId, toId, mark, cwd);
+  }
+
   /** hello CLI check 命令发现索引超字数：服务端内部记 sys.index_overflow（hello CLI 不能直接上报 sys.*） */
   reportIndexOverflow(wsKey: string, items: { rel: string; chars: number }[], limit: number, sessionId?: string): void {
     if (!this._enabled) return;
@@ -748,6 +759,7 @@ export class EvolveService {
         tokens: opt.tokens,
         stages: opt.stages,
         stageAt: opt.stageAt,
+        ...(opt.staleBy ? { staleBy: opt.staleBy } : {}),
         ...(opt.pattern ? { pattern: opt.pattern } : {}),
       });
     }

@@ -768,6 +768,8 @@ export interface EvolveSkillRow {
   stages: SkillStageView[];
   /** 五阶段的完成时间（毫秒；未完成为 null） */
   stageAt: (number | null)[];
+  /** 因后续阶段（improve / trigger）已采用改动导致的待复评来源 */
+  staleBy?: Partial<Record<SkillStageKey, SkillStageKey>>;
   /** 结构模式（结构检查阶段由模型判定后写回；没判过不带） */
   pattern?: SkillPattern;
 }
@@ -871,6 +873,8 @@ export interface SkillCheck {
   value: string;
   /** 相关文件（相对 skill 目录，正斜杠），抽屉里展示全文 */
   file?: string;
+  /** struct 阶段已过期时，服务端给 by=model 的检查项标 true，面板降级显示「待重新检查」 */
+  stale?: boolean;
 }
 export interface SkillCase {
   id: number;
@@ -965,8 +969,12 @@ export interface SkillStageRecord {
   status: SkillStageStatus;
   startedAt?: number;
   finishedAt?: number;
-  /** 完成时的 skill 内容哈希（SKILL.md + references + scripts） */
+  /** 兼容旧记录的整体内容哈希（根 SKILL.md + 顶层 references + scripts） */
   hash?: string;
+  /** 完成时的正文哈希（去 description 后的 SKILL.md + 任意层级 SKILL.md + 路径段含 references/scripts 的文件） */
+  bodyHash?: string;
+  /** 完成时的 description 哈希（规范化后的 frontmatter description） */
+  descHash?: string;
   /** 阶段会话（隐藏，不进左侧会话列表） */
   sessionId?: string;
   sessionCwd?: string;
@@ -974,6 +982,8 @@ export interface SkillStageRecord {
   checks?: SkillCheck[];
   cases?: SkillCase[];
   effect?: SkillEffectResult;
+  /** 上一轮正文版本的效果评估结果（重跑 effect 且 bodyHash 变化时保留，用于前后对比） */
+  prevEffect?: SkillEffectResult;
   improve?: SkillImproveResult;
   trigger?: SkillTriggerResult;
 }
@@ -996,9 +1006,15 @@ export interface SkillOptState {
 }
 /** GET /api/evolve/skill-opt：存盘 + 派生的展示状态与依赖锁 */
 export interface SkillOptView extends SkillOptState {
-  /** 当前 skill 内容哈希 */
+  /** 当前 skill 整体内容哈希（兼容旧记录） */
   hash: string;
+  /** 当前 skill 正文哈希 */
+  bodyHash: string;
+  /** 当前 skill description 哈希 */
+  descHash: string;
   view: Record<SkillStageKey, SkillStageView>;
+  /** 某阶段为 stale 且其后有 improve / trigger 已采用改动（finishedAt 晚于该阶段），记为被该阶段更新 */
+  staleBy?: Partial<Record<SkillStageKey, SkillStageKey>>;
   /** 硬依赖未满足时的说明：effect 需 cases 通过（或已过期）；improve 需 struct 做过（通过 / 有问题 / 已过期）或 effect 有问题 */
   locks: Partial<Record<SkillStageKey, string>>;
 }

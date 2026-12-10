@@ -2,18 +2,19 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { SkillStageKey, SkillStageView } from '@cosyee/shared';
 import { Icon } from '../../icons/Icon';
-import { fmtStageTime, isReducedMotion, spot, ST_TEXT, STAGE_LIST, vars } from './types';
+import { fmtStageTime, isReducedMotion, RECHECK_TEXT, spot, ST_TEXT, STAGE_LIST, vars } from './types';
 
 export interface StageRailProps {
   skillKey: string;
   views: Record<SkillStageKey, SkillStageView>;
   stageAt: Record<SkillStageKey, number | null>;
+  staleBy?: Partial<Record<SkillStageKey, SkillStageKey>>;
   locks: Partial<Record<SkillStageKey, string>>;
   stage: number;
   onSelect: (index: number) => void;
 }
 
-export function StageRail({ skillKey, views, stageAt, locks, stage, onSelect }: StageRailProps) {
+export function StageRail({ skillKey, views, stageAt, staleBy, locks, stage, onSelect }: StageRailProps) {
   const ref = useRef<HTMLDivElement>(null);
   const pillRef = useRef<HTMLSpanElement>(null);
   const prevX = useRef<number | null>(null);
@@ -54,47 +55,59 @@ export function StageRail({ skillKey, views, stageAt, locks, stage, onSelect }: 
     return () => window.removeEventListener('resize', f);
   }, []);
 
-  const done = STAGE_LIST.filter((s) => views[s.key] === 'pass' || views[s.key] === 'skip').length;
+  const recheck = STAGE_LIST.filter((s) => views[s.key] === 'stale' && !!staleBy?.[s.key]).length;
+  const done = STAGE_LIST.filter(
+    (s) => views[s.key] === 'pass' || views[s.key] === 'skip' || (views[s.key] === 'stale' && !!staleBy?.[s.key]),
+  ).length;
+  const progressText = recheck > 0 ? `已完成 ${done}/5，${recheck} 个待复评` : `已完成 ${done}/5`;
 
   return (
-    <div ref={ref} className="so-rail" role="tablist" aria-label={`优化阶段，已完成 ${done}/5`}>
-      <span ref={pillRef} className="so-rail__pill" aria-hidden="true" />
-      {STAGE_LIST.map((s, i) => {
-        const st = views[s.key];
-        const at = fmtStageTime(stageAt[s.key]);
-        const lock = st === 'todo' ? locks[s.key] ?? null : null;
-        return (
-          <button
-            key={s.key}
-            type="button"
-            role="tab"
-            aria-selected={i === stage}
-            style={vars({ '--i': i })}
-            className={`so-step cz-spot is-${st}${i === stage ? ' is-cur' : ''}${lock ? ' is-locked' : ''}`}
-            onClick={() => onSelect(i)}
-            onPointerMove={spot}
-          >
-            {st === 'run' && <span className="cz-beam is-on so-step__beam" aria-hidden="true" />}
-            <span className="so-step__top">
-              <i className={`so-step__dot is-${st}`} aria-hidden="true">
-                {st === 'pass' && <Icon name="check" size={9} />}
-                {st === 'issue' && '!'}
-                {lock && <Icon name="lock" size={8} />}
-              </i>
-              <span className="so-step__label">{s.label}</span>
-            </span>
-            <span className="so-step__meta" title={lock ?? (st === 'todo' ? '未做' : st === 'run' ? '进行中…' : `${ST_TEXT[st]}${at && st !== 'skip' ? ` · ${at}` : ''}`)}>
-              <span className="so-step__st">
-                {lock ?? (st === 'todo' ? '未做' : st === 'run' ? '进行中…' : ST_TEXT[st])}
+    <div className="so-rail-wrap">
+      <div className="so-rail__progress">
+        <span>{progressText}</span>
+      </div>
+      <div ref={ref} className="so-rail" role="tablist" aria-label={`优化阶段，${progressText}`}>
+        <span ref={pillRef} className="so-rail__pill" aria-hidden="true" />
+        {STAGE_LIST.map((s, i) => {
+          const st = views[s.key];
+          const isRecheck = st === 'stale' && !!staleBy?.[s.key];
+          const cls = isRecheck ? 'recheck' : st;
+          const at = fmtStageTime(stageAt[s.key]);
+          const lock = st === 'todo' ? locks[s.key] ?? null : null;
+          const stLabel = isRecheck ? RECHECK_TEXT : st === 'todo' ? '未做' : st === 'run' ? '进行中…' : ST_TEXT[st];
+          return (
+            <button
+              key={s.key}
+              type="button"
+              role="tab"
+              aria-selected={i === stage}
+              style={vars({ '--i': i })}
+              className={`so-step cz-spot is-${cls}${i === stage ? ' is-cur' : ''}${lock ? ' is-locked' : ''}`}
+              onClick={() => onSelect(i)}
+              onPointerMove={spot}
+            >
+              {st === 'run' && <span className="cz-beam is-on so-step__beam" aria-hidden="true" />}
+              <span className="so-step__top">
+                <i className={`so-step__dot is-${cls}`} aria-hidden="true">
+                  {st === 'pass' && <Icon name="check" size={9} />}
+                  {st === 'issue' && '!'}
+                  {lock && <Icon name="lock" size={8} />}
+                </i>
+                <span className="so-step__label">{s.label}</span>
               </span>
-              {!lock && at && st !== 'todo' && st !== 'run' && st !== 'skip' && (
-                <span className="so-step__at"> · {at}</span>
-              )}
-            </span>
-            <span className={`so-step__bar is-${st}`} aria-hidden="true"><i /></span>
-          </button>
-        );
-      })}
+              <span className="so-step__meta" title={lock ?? (st === 'todo' ? '未做' : st === 'run' ? '进行中…' : `${stLabel}${at && st !== 'skip' ? ` · ${at}` : ''}`)}>
+                <span className="so-step__st">
+                  {lock ?? stLabel}
+                </span>
+                {!lock && at && st !== 'todo' && st !== 'run' && st !== 'skip' && (
+                  <span className="so-step__at"> · {at}</span>
+                )}
+              </span>
+              <span className={`so-step__bar is-${cls}`} aria-hidden="true"><i /></span>
+            </button>
+          );
+        })}
+      </div>
     </div>
   );
 }

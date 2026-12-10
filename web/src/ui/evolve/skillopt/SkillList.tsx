@@ -1,18 +1,36 @@
 // Skill 页左列：按来源分组的 Skill 列表 + 批量模式/移除 + 撤销提示 + 官方上游版本。
 import { useMemo, useState } from 'react';
-import type { SkillMode, SkillStageView, SkillUpstreamInfo } from '@cosyee/shared';
+import type { SkillMode, SkillStageKey, SkillStageView, SkillUpstreamInfo } from '@cosyee/shared';
 import { Icon } from '../../icons/Icon';
 import { Button } from '../../kit';
 import { groupSkillsBySource } from '../../context/skillGrouping';
-import { fmtStageTime, fromUiMode, MODE_TEXT, spot, ST_TEXT, STAGE_LIST, toUiMode, type MergedSkill, type UiMode } from './types';
+import { fmtStageTime, fromUiMode, MODE_TEXT, RECHECK_TEXT, spot, ST_TEXT, STAGE_LIST, toUiMode, type MergedSkill, type UiMode } from './types';
 
-function Pips({ st, compact }: { st: SkillStageView[]; compact?: boolean }) {
+function Pips({
+  st,
+  staleBy,
+  compact,
+}: {
+  st: SkillStageView[];
+  staleBy?: Partial<Record<SkillStageKey, SkillStageKey>>;
+  compact?: boolean;
+}) {
   return (
     <span
       className={`so-pips${compact ? ' is-compact' : ''}`}
-      aria-label={st.map((x, i) => `${STAGE_LIST[i]?.short ?? ''}${ST_TEXT[x]}`).join('，')}
+      aria-label={st
+        .map((x, i) => {
+          const item = STAGE_LIST[i];
+          const isRecheck = x === 'stale' && !!item && !!staleBy?.[item.key];
+          return `${item?.short ?? ''}${isRecheck ? RECHECK_TEXT : ST_TEXT[x]}`;
+        })
+        .join('，')}
     >
-      {st.map((x, i) => <i key={i} className={`so-pip is-${x}`} />)}
+      {st.map((x, i) => {
+        const key = STAGE_LIST[i]?.key;
+        const isRecheck = x === 'stale' && !!key && !!staleBy?.[key];
+        return <i key={i} className={`so-pip is-${isRecheck ? 'recheck' : x}`} />;
+      })}
     </span>
   );
 }
@@ -161,7 +179,7 @@ export function SkillList({
                     uiMode && <ModeDot mode={uiMode} />
                   )}
                   <span className="so-row__name">{s.short}</span>
-                  {!s.isPlugin && !s.isProject && s.row && <Pips st={s.stages} compact />}
+                  {!s.isPlugin && !s.isProject && s.row && <Pips st={s.stages} staleBy={s.staleBy} compact />}
                 </button>
               );
             })}

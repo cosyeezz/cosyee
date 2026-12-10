@@ -325,6 +325,7 @@ description: 人工发起的内置能力优化、记忆整理与代码问题修�
   - 只写回 `by: "model"` 的模型判定项（程序项由服务端自动重算并合并，任一程序项为 `false` 时阶段记为 `issue`）：第三人称表述、无时效性信息、术语前后一致、不给过多等价选项；同时判定结构模式 `pattern`（`single` / `guide` / `domain` / `conditional`）。
   - 必含模型项 `desc_fit`（描述与正文契合），逐条对照正文：正文覆盖的场景或能力描述里没写 → `false`；描述承诺了正文没有支撑的能力 → `warn`；正文里的分流规则（某类请求交给别的 skill）描述里没写 → `false`。`value` 列出缺失项。
   - 判定的 `pattern` 与 `list` 里的规范类型不同（或还没有规范配置）时，在对话里说明拟改的规范类型，用户确认后用 `{{W}} apply` 写 `@growth/<target>/spec.json`（只填 `type`）。确认前仍按原类型检查。
+  - 补充说明为「自动复检」时，只按当前文件重新判定模型检查项与 `pattern` 并写回 `struct`，不重复服务端已重算的程序项，不改文件、不做说明以外的改动。
 - **`cases`（准备用例）**：
   - 读上游 `SKILL.md` 的 `### Test Cases`。
   - 优先运行 `{{W}} list --target <target> --json` 从该对象历史上报问题提炼用例（`source: "report"`，附 `issueId`），不足再按上游方法补齐（`source: "official"`），总数至少 3 个。

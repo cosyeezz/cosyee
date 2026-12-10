@@ -26,6 +26,7 @@ import { Icon } from '../icons/Icon';
 import { Button, SegmentedControl, Switch } from '../kit';
 import { PointStatRow } from './PointStat';
 import { ConflictView } from './skillopt/ConflictView';
+import { RoundSummary } from './skillopt/RoundSummary';
 import { SkillIssues } from './skillopt/SkillIssues';
 import { SkillList } from './skillopt/SkillList';
 import { StageRail } from './skillopt/StageRail';
@@ -430,7 +431,7 @@ export function SkillsTab({
       setDrawer({
         kind: 'text',
         title: check.rule,
-        sub: `${check.by === 'program' ? '程序检查' : '模型检查'} · ${check.ok === true ? '通过' : check.ok === 'warn' ? '提醒' : '问题'}`,
+        sub: `${check.by === 'program' ? '程序检查' : '模型检查'} · ${check.stale ? '待重新检查' : check.ok === true ? '通过' : check.ok === 'warn' ? '提醒' : '问题'}`,
         body: check.value || '无更多说明',
       });
       return;
@@ -662,10 +663,20 @@ export function SkillsTab({
                   skillKey={sk.id}
                   views={stageViews}
                   stageAt={stageAtMap}
+                  staleBy={optView && optView.target === optTarget ? optView.staleBy : sk.staleBy}
                   locks={locks}
                   stage={stage}
                   onSelect={setStage}
                 />
+
+                {optView && optView.target === optTarget && (optView.view.trigger === 'pass' || optView.view.trigger === 'issue') && (
+                  <RoundSummary
+                    optView={optView}
+                    busy={stageBusy}
+                    onSelectStage={setStage}
+                    onStartEffect={(note) => void handleStageStart('effect', { note })}
+                  />
+                )}
 
                 <div className="so-work is-solo">
                   <div key={`res-${sk.id}-${stage}`} className="so-swap" style={vars({ '--so-dx': dx })}>

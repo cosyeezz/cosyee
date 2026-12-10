@@ -15,7 +15,7 @@ import { Icon } from '../../icons/Icon';
 import { Button, Switch } from '../../kit';
 import { SideDiff } from '../DiffView';
 import { diffLines, diffStat } from '../model';
-import { fmtTok, Num, spot, ST_TEXT, STAGE_LIST, tokOf, vars, type DrawerState } from './types';
+import { fmtTok, Num, RECHECK_TEXT, spot, ST_TEXT, STAGE_LIST, tokOf, vars, type DrawerState } from './types';
 
 const CASE_SRC_LABEL: Record<SkillCase['source'], { text: string; cls: string }> = {
   report: { text: '上报', cls: 'is-rep' },
@@ -73,9 +73,10 @@ export function StageResult({
     setCaseNote('');
   }, [optView?.target, key]);
 
+  const isRecheck = stageView === 'stale' && !!optView?.staleBy?.[key];
   const head = (summary: ReactNode, actions: ReactNode) => (
     <div className="so-res__head">
-      <span className={`so-res__state is-${stageView}`}><i />{ST_TEXT[stageView]}</span>
+      <span className={`so-res__state is-${isRecheck ? 'recheck' : stageView}`}><i />{isRecheck ? RECHECK_TEXT : ST_TEXT[stageView]}</span>
       <span className="so-res__sum">{summary}</span>
       <span className="so-res__acts">{actions}</span>
     </div>
@@ -149,8 +150,9 @@ export function StageResult({
   // 2. 结构检查
   if (key === 'struct') {
     const checks = record?.checks ?? [];
-    const bad = checks.filter((c) => c.ok === false).length;
-    const warn = checks.filter((c) => c.ok === 'warn').length;
+    const bad = checks.filter((c) => !c.stale && c.ok === false).length;
+    const warn = checks.filter((c) => !c.stale && c.ok === 'warn').length;
+    const staleCount = checks.filter((c) => c.stale).length;
     const patternLabel = optView?.pattern ? SKILL_PATTERN_LABEL[optView.pattern] : null;
     return (
       <div className="so-res">
@@ -160,6 +162,7 @@ export function StageResult({
               官方清单 {checks.length} 项
               {bad > 0 && <> · <em className="is-bad">{bad} 项问题</em></>}
               {warn > 0 && <> · {warn} 项提醒</>}
+              {staleCount > 0 && <> · {staleCount} 项待重新检查</>}
             </>
           ),
           <>
@@ -176,21 +179,38 @@ export function StageResult({
         )}
         {checks.length > 0 ? (
           <ul className="so-checks">
-            {checks.map((c, i) => (
-              <li key={c.id || c.rule} style={vars({ '--i': i })}>
-                <button
-                  type="button"
-                  className={`so-check-row is-${c.ok === true ? 'ok' : c.ok === false ? 'bad' : 'warn'}`}
-                  onPointerMove={spot}
-                  onClick={() => onOpenCheckFile(c)}
-                >
-                  <i className="so-check-row__ic">{c.ok === true ? <Icon name="check" size={10} /> : '!'}</i>
-                  <span className="so-check-row__rule">{c.rule}</span>
-                  <span className="so-check-row__by">{c.by === 'program' ? '程序' : '模型'}</span>
-                  <span className="so-check-row__val">{c.value || '—'}</span>
-                </button>
-              </li>
-            ))}
+            {checks.map((c, i) => {
+              const rowCls = c.stale ? 'stale' : c.ok === true ? 'ok' : c.ok === false ? 'bad' : 'warn';
+              return (
+                <li key={c.id || c.rule} style={vars({ '--i': i })}>
+                  <button
+                    type="button"
+                    className={`so-check-row is-${rowCls}`}
+                    onPointerMove={spot}
+                    onClick={() => onOpenCheckFile(c)}
+                  >
+                    <i className="so-check-row__ic">
+                      {c.stale ? '·' : c.ok === true ? <Icon name="check" size={10} /> : '!'}
+                    </i>
+                    <span className="so-check-row__rule">{c.rule}</span>
+                    <span className="so-check-row__by">{c.by === 'program' ? '程序' : '模型'}</span>
+                    <span
+                      className="so-check-row__val"
+                      title={c.stale ? (c.value ? `待重新检查 · ${c.value}` : '待重新检查') : (c.value || '—')}
+                    >
+                      {c.stale ? (
+                        <>
+                          <span className="so-check-row__stale-tag">待重新检查</span>
+                          {c.value ? ` · ${c.value}` : ''}
+                        </>
+                      ) : (
+                        c.value || '—'
+                      )}
+                    </span>
+                  </button>
+                </li>
+              );
+            })}
           </ul>
         ) : (
           <p className="so-empty">{running ? '正在执行结构检查…' : STAGE_INTRO.struct}</p>
@@ -297,6 +317,10 @@ export function StageResult({
     const totalOf = runs.reduce((a, r) => a + r.total, 0);
     const pw = totalOf > 0 ? Math.round((totalW / totalOf) * 100) : 0;
     const pb = totalOf > 0 ? Math.round((totalB / totalOf) * 100) : 0;
+    const prevRuns = record?.prevEffect?.runs ?? [];
+    const prevW = prevRuns.reduce((a, r) => a + r.withPass, 0);
+    const prevOf = prevRuns.reduce((a, r) => a + r.total, 0);
+    const prevPw = prevOf > 0 ? Math.round((prevW / prevOf) * 100) : null;
     const tokDiffPct = eff?.withTokens !== undefined && eff?.baseTokens && eff.baseTokens > 0
       ? Math.round(((eff.withTokens - eff.baseTokens) / eff.baseTokens) * 100)
       : null;
@@ -323,6 +347,11 @@ export function StageResult({
                 <span className={`so-kpi__d${pw >= pb ? ' is-up' : ' is-down'}`}>
                   对照 {pb}% · {pw >= pb ? `+${pw - pb}` : `${pw - pb}`}
                 </span>
+                {prevPw !== null && (
+                  <span className={`so-kpi__d is-prev${pw >= prevPw ? ' is-up' : ' is-down'}`}>
+                    带 skill 通过率 {prevPw}% → {pw}%
+                  </span>
+                )}
               </div>
               {eff.withTokens !== undefined && (
                 <div className="so-kpi" style={vars({ '--i': 1 })}>

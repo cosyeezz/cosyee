@@ -2035,43 +2035,56 @@ export function createHandler(deps: HttpDeps) {
       const sessions = rows.filter((r): r is SessionSummary => r !== null).sort((a, b) => b.lastActiveAt - a.lastActiveAt);
       return sendJson(res, 200, { sessions });
     }
+    const startSkillOptStage = async (input: {
+      target: string;
+      stage: import('@cosyee/shared').SkillStageKey;
+      note?: string;
+      blind?: boolean;
+    }) => {
+      const lock = evolve.skillOpt.checkCanStart(input.target, input.stage);
+      if (lock) throw new EvolveValidationError(lock);
+      const sessionId = randomUUID();
+      const workDir = evolve.skillOpt.workDirOf(input.target);
+      deps.store.setSkillOptSession(sessionId, { target: input.target, stage: input.stage });
+      let text = `/cosyee:evolve skill:${input.target} stage:${input.stage}`;
+      if (input.blind === true) text += ' blind:true';
+      if (typeof input.note === 'string' && input.note.trim()) text += `\n${input.note.trim()}`;
+      let delivered: Awaited<ReturnType<typeof deps.manager.deliverSessionMessage>>;
+      try {
+        delivered = await deps.manager.deliverSessionMessage({
+          toId: sessionId,
+          text,
+          msgId: randomUUID(),
+          mode: 'next',
+          source: 'system',
+          createCwd: workDir,
+        });
+      } catch (e) {
+        deps.store.deleteSkillOptSession(sessionId);
+        throw e;
+      }
+      if (delivered !== 'ok') {
+        deps.store.deleteSkillOptSession(sessionId);
+        throw new EvolveValidationError(`启动阶段会话失败: ${delivered}`, undefined, 500);
+      }
+      const view = evolve.skillOpt.markStarted(input.target, input.stage, sessionId, workDir);
+      return { ok: true as const, view, sessionId, sessionCwd: workDir };
+    };
     if (method === 'POST' && p === '/api/evolve/skill-opt/start') {
       const body = await readJson(req);
       const target = typeof body.target === 'string' ? body.target.trim() : '';
       if (!target) return sendJson(res, 400, { error: '缺少 target' });
       if (!isSkillStageKey(body.stage)) return sendJson(res, 400, { error: `未知阶段: ${String(body.stage ?? '')}` });
       try {
-        const lock = evolve.skillOpt.checkCanStart(target, body.stage);
-        if (lock) return sendJson(res, 400, { error: lock });
-        const sessionId = randomUUID();
-        const workDir = evolve.skillOpt.workDirOf(target);
-        deps.store.setSkillOptSession(sessionId, { target, stage: body.stage });
-        let text = `/cosyee:evolve skill:${target} stage:${body.stage}`;
-        if (body.blind === true) text += ' blind:true';
-        if (typeof body.note === 'string' && body.note.trim()) text += `
-${body.note.trim()}`;
-        let delivered: Awaited<ReturnType<typeof deps.manager.deliverSessionMessage>>;
-        try {
-          delivered = await deps.manager.deliverSessionMessage({
-            toId: sessionId,
-            text,
-            msgId: randomUUID(),
-            mode: 'next',
-            source: 'system',
-            createCwd: workDir,
-          });
-        } catch (e) {
-          deps.store.deleteSkillOptSession(sessionId);
-          throw e;
-        }
-        if (delivered !== 'ok') {
-          deps.store.deleteSkillOptSession(sessionId);
-          return sendJson(res, 500, { error: `启动阶段会话失败: ${delivered}` });
-        }
-        const view = evolve.skillOpt.markStarted(target, body.stage, sessionId, workDir);
-        return sendJson(res, 200, { ok: true, view, sessionId, sessionCwd: workDir });
+        const result = await startSkillOptStage({
+          target,
+          stage: body.stage,
+          blind: body.blind === true,
+          note: typeof body.note === 'string' ? body.note : undefined,
+        });
+        return sendJson(res, 200, result);
       } catch (e) {
-        if (e instanceof EvolveValidationError) return sendJson(res, 400, { error: e.message });
+        if (e instanceof EvolveValidationError) return sendJson(res, e.status ?? 400, { error: e.message });
         throw e;
       }
     }
@@ -2095,8 +2108,15 @@ ${body.note.trim()}`;
     if (method === 'POST' && p === '/api/evolve/stage-result') {
       const body = await readJson(req);
       try {
-        const view = evolve.skillOpt.recordResult(body as unknown as import('@cosyee/shared').SkillStageResultInput);
-        return sendJson(res, 200, { ok: true, view });
+        const input = body as unknown as import('@cosyee/shared').SkillStageResultInput;
+        const view = evolve.skillOpt.recordResult(input);
+        const started = await evolve.skillOpt.maybeAutoRecheckStruct(
+          input.target,
+          input.stage,
+          view,
+          (req) => startSkillOptStage(req),
+        );
+        return sendJson(res, 200, { ok: true, view: started ? evolve.skillOpt.getView(input.target) : view });
       } catch (e) {
         if (e instanceof EvolveValidationError) return sendJson(res, 400, { error: e.message });
         throw e;

@@ -87,6 +87,7 @@
 .so-pip.is-run { background: var(--accent); animation: so-pulse 1.4s var(--ease) infinite; }
 .so-pip.is-issue { background: var(--danger); }
 .so-pip.is-stale { background: var(--warn); }
+.so-pip.is-recheck { background: color-mix(in srgb, var(--accent) 28%, transparent); box-shadow: inset 0 0 0 1.25px var(--accent); }
 .so-pip.is-skip { background: transparent; box-shadow: inset 0 0 0 1px var(--text-3); }
 @keyframes so-pulse { 50% { opacity: .35; } }
 
@@ -210,6 +211,8 @@
 .so-inline-switch { display: inline-flex; align-items: center; gap: 6px; color: var(--text-2); font-size: var(--fs-xs); white-space: nowrap; cursor: pointer; }
 
 /* ═════════ 阶段条（B：玻璃分段 + 滑动胶囊） ═════════ */
+.so-rail-wrap { display: flex; flex-direction: column; gap: var(--sp-1); }
+.so-rail__progress { display: flex; align-items: center; justify-content: flex-end; padding: 0 2px; color: var(--text-3); font-size: var(--fs-2xs); font-variant-numeric: tabular-nums; }
 .so-rail {
   position: relative;
   display: grid;
@@ -250,6 +253,7 @@
 .so-step__st, .so-step__at { white-space: nowrap; }
 .so-step.is-issue .so-step__meta { color: var(--danger); }
 .so-step.is-stale .so-step__meta { color: var(--warn); }
+.so-step.is-recheck .so-step__meta { color: var(--accent); }
 .so-step.is-run .so-step__meta { color: var(--text-2); }
 
 .so-step__dot {
@@ -300,6 +304,7 @@
 }
 @keyframes so-breathe { from { opacity: .35; } to { opacity: 1; } }
 .so-step__dot.is-stale { border-color: var(--warn); background: color-mix(in srgb, var(--warn) 22%, transparent); }
+.so-step__dot.is-recheck { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 18%, transparent); }
 .so-step__dot.is-skip { border-style: dashed; border-color: var(--text-3); }
 .so-step.is-locked .so-step__label, .so-step.is-locked .so-step__meta { color: var(--text-3); }
 .so-step.is-locked .so-step__dot { border-style: dotted; color: var(--text-3); }
@@ -350,6 +355,7 @@
 .so-step__bar.is-pass i { transform: scaleX(1); background: var(--ok); }
 .so-step__bar.is-issue i { transform: scaleX(1); background: var(--danger); }
 .so-step__bar.is-stale i { transform: scaleX(1); background: repeating-linear-gradient(90deg, var(--warn) 0 4px, transparent 4px 7px); }
+.so-step__bar.is-recheck i { transform: scaleX(1); background: repeating-linear-gradient(90deg, var(--accent) 0 5px, transparent 5px 8px); opacity: .8; }
 .so-step__bar.is-skip i { transform: scaleX(1); background: repeating-linear-gradient(90deg, var(--text-3) 0 2px, transparent 2px 6px); opacity: .7; }
 .so-step__bar.is-run i {
   transform: none;
@@ -401,6 +407,8 @@
 .so-res__state.is-issue i { background: var(--danger); }
 .so-res__state.is-stale { background: color-mix(in srgb, var(--warn) 14%, transparent); color: var(--warn); }
 .so-res__state.is-stale i { background: var(--warn); }
+.so-res__state.is-recheck { background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent); }
+.so-res__state.is-recheck i { background: var(--accent); }
 .so-res__state.is-run { color: var(--text); }
 .so-res__state.is-run i { background: var(--accent); animation: so-pulse 1.4s var(--ease) infinite; }
 .so-res__state.is-skip i { background: transparent; box-shadow: inset 0 0 0 1px var(--text-3); }
@@ -485,6 +493,7 @@
 .so-check-row.is-ok .so-check-row__ic { background: color-mix(in srgb, var(--ok) 18%, transparent); color: var(--ok); }
 .so-check-row.is-bad .so-check-row__ic { background: color-mix(in srgb, var(--danger) 18%, transparent); color: var(--danger); }
 .so-check-row.is-warn .so-check-row__ic { background: color-mix(in srgb, var(--warn) 18%, transparent); color: var(--warn); }
+.so-check-row.is-stale .so-check-row__ic { background: color-mix(in srgb, var(--text) 10%, transparent); color: var(--text-3); }
 .so-check-row.is-bad { background: linear-gradient(90deg, color-mix(in srgb, var(--danger) 7%, transparent), transparent 70%); }
 .so-check-row.is-warn { background: linear-gradient(90deg, color-mix(in srgb, var(--warn) 6%, transparent), transparent 70%); }
 .so-check-row__rule { min-width: 0; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -492,6 +501,8 @@
 .so-check-row__val { min-width: 0; color: var(--text-3); font-size: var(--fs-xs); text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .so-check-row.is-bad .so-check-row__val { color: var(--danger); }
 .so-check-row.is-warn .so-check-row__val { color: var(--warn); }
+.so-check-row.is-stale .so-check-row__rule { color: var(--text-2); }
+.so-check-row__stale-tag { display: inline-block; padding: 0 5px; border-radius: var(--r-pill); background: color-mix(in srgb, var(--text) 9%, transparent); color: var(--text-2); font-size: var(--fs-3xs); line-height: 16px; }
 
 .so-case { grid-template-columns: 20px minmax(0, 1fr) auto auto auto; }
 .so-case__id {
@@ -982,3 +993,110 @@
   .so-cf-name { padding: 6px var(--sp-3); }
 }
 :root[data-theme="light"] :is(.so-cf-q__track, .so-cf-legend) i.is-other { background: color-mix(in srgb, var(--warn) 80%, var(--text)); }
+
+/* ═════════ 本轮优化汇总卡 ═════════ */
+.so-round {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--mat-edge);
+  border-radius: var(--r-lg);
+  background: var(--mat-card);
+  backdrop-filter: var(--mat-blur);
+  box-shadow: var(--mat-hi);
+}
+.so-round__head {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: var(--sp-2) var(--sp-3);
+}
+.so-round__toggle {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+  padding: 2px var(--sp-1);
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.so-round__toggle:hover { background: var(--bg-hover); }
+.so-round__title { font-weight: 600; font-size: var(--fs-sm); white-space: nowrap; }
+.so-round__hint { color: var(--accent); font-size: var(--fs-xs); white-space: nowrap; }
+.so-round__body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+  padding: var(--sp-3) var(--sp-4) var(--sp-4);
+  border-top: 1px solid var(--border);
+}
+.so-round__changes {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--sp-2) var(--sp-3);
+  font-size: var(--fs-xs);
+}
+.so-round__ck, .so-round__rk { color: var(--text-3); font-size: var(--fs-xs); white-space: nowrap; }
+.so-round__citems { display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-2) var(--sp-4); min-width: 0; }
+.so-round__citem { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.so-round__clabel { color: var(--text-2); font-weight: 500; }
+.so-round__cdim { color: var(--text-3); }
+.so-round__cid {
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: color-mix(in srgb, var(--text) 4%, transparent);
+  color: var(--text-2);
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+}
+.so-kpi__d.is-prev { white-space: normal; overflow: visible; text-overflow: clip; line-height: 1.35; }
+.so-round__kpis { grid-template-columns: repeat(auto-fit, minmax(132px, 1fr)); }
+.so-round__v { font-size: var(--fs-lg); }
+.so-round__recheck {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: var(--sp-2) var(--sp-3);
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px solid color-mix(in srgb, var(--accent) 26%, transparent);
+  border-radius: var(--r-md);
+  background: color-mix(in srgb, var(--accent) 6%, transparent);
+  font-size: var(--fs-xs);
+}
+.so-round__rlist {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-1) var(--sp-4);
+}
+.so-round__ritem { display: inline-flex; align-items: baseline; flex-wrap: wrap; gap: 4px; color: var(--text-2); }
+.so-round__link {
+  padding: 0 2px;
+  border: 0;
+  border-radius: var(--r-xs);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-weight: 600;
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+.so-round__link:hover { color: var(--accent); }
+.so-round__rwhy { color: var(--text-3); }
+
+@container somain (max-width: 600px) {
+  .so-round__body { padding: var(--sp-3); }
+  .so-round__kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}

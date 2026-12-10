@@ -30,6 +30,19 @@ export const ST_TEXT: Record<SkillStageView, string> = {
   stale: '已过期',
 };
 
+export const RECHECK_TEXT = '已更新·待复评';
+
+/** 去掉 frontmatter 取正文 */
+export function stripFrontmatterBody(md: string): string {
+  const m = /^---\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/.exec(md);
+  return m ? md.slice(m[0].length) : md;
+}
+
+/** 按 Unicode 码点计数（与服务端 countChars 一致） */
+export function codepointLen(s: string): number {
+  return Array.from(s).length;
+}
+
 export const MODE_TEXT: Record<UiMode, string> = {
   on: '开',
   manual: '手动',
@@ -69,6 +82,7 @@ export interface MergedSkill {
   /** 五阶段展示状态（用于列表小点与初始展示） */
   stages: SkillStageView[];
   stageAt: (number | null)[];
+  staleBy?: Partial<Record<SkillStageKey, SkillStageKey>>;
   pattern?: SkillPattern;
 }
 
@@ -129,6 +143,7 @@ export function mergeSkills(
       ctx,
       stages: row?.stages && row.stages.length === SKILL_STAGES.length ? row.stages : DEFAULT_STAGES,
       stageAt: row?.stageAt && row.stageAt.length === SKILL_STAGES.length ? row.stageAt : DEFAULT_STAGE_AT,
+      staleBy: row?.staleBy,
       pattern: row?.pattern,
     });
   }
@@ -152,6 +167,7 @@ export function mergeSkills(
       ctx: null,
       stages: row.stages && row.stages.length === SKILL_STAGES.length ? row.stages : DEFAULT_STAGES,
       stageAt: row.stageAt && row.stageAt.length === SKILL_STAGES.length ? row.stageAt : DEFAULT_STAGE_AT,
+      staleBy: row.staleBy,
       pattern: row.pattern,
     });
   }

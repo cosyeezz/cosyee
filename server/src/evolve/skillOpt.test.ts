@@ -7,7 +7,14 @@ import { setSourceRepo } from '../skillAssets.js';
 import { EvolveValidationError } from './apply.js';
 import { IssueStore } from './issues.js';
 import { PointRegistry } from './points.js';
-import { replaceFrontmatterDescription, SkillOptStore } from './skillOpt.js';
+import {
+  AUTO_RECHECK_STRUCT_NOTE,
+  computeSkillHash,
+  computeSkillHashes,
+  deriveSkillOptView,
+  replaceFrontmatterDescription,
+  SkillOptStore,
+} from './skillOpt.js';
 import { isBuiltinTarget, setUserSkillConfigDir } from './targets.js';
 import { runTriggerEval, TRIGGER_PASS_BAR } from './triggerEval.js';
 import { setUserAssetsRoot, syncUserAssets } from './userAssets.js';
@@ -492,5 +499,223 @@ describe('SkillOptStore 五阶段状态、锁、过期与写回', () => {
     expect(res.meetsBar).toBe(true);
     expect(res.results[0]).toMatchObject({ picked: { 'cosyee:browser': 3 }, triggers: 3, runs: 3, rate: 1, pass: true });
     expect(res.results[1]).toMatchObject({ picked: { '(无)': 3 }, triggers: 0, runs: 3, rate: 0, pass: true });
+  });
+
+  it('双维 hash：只改 description 时 improve/effect/cases 不 stale，struct/trigger stale；改子技能文件全 stale', () => {
+    const target = 'skill:cosyee:browser';
+    const browserDir = path.join(dataHome, 'assets', 'browser');
+    const skillFile = path.join(browserDir, 'SKILL.md');
+    write(path.join(browserDir, 'mobile', 'references', 'x.md'), '# Mobile Ref\n旧内容\n');
+
+    // 完成全部 5 个阶段（先录 cases 再录 struct，保证 min_cases 程序项通过）
+    nowVal += 1000;
+    store.recordResult({
+      target,
+      stage: 'cases',
+      status: 'pass',
+      summary: '用例完成',
+      cases: [
+        { id: 1, prompt: 'p1', expectations: ['e1'], source: 'official', split: 'dev' },
+        { id: 2, prompt: 'p2', expectations: ['e2'], source: 'official', split: 'dev' },
+        { id: 3, prompt: 'p3', expectations: ['e3'], source: 'official', split: 'dev' },
+      ],
+    });
+    nowVal += 1000;
+    store.recordResult({
+      target,
+      stage: 'struct',
+      status: 'pass',
+      summary: '结构通过',
+      checks: [{ id: 'desc_fit', rule: '描述与正文契合', by: 'model', ok: true, value: '契合' }],
+    });
+    nowVal += 1000;
+    store.recordResult({
+      target,
+      stage: 'effect',
+      status: 'pass',
+      summary: '效果评估完成',
+      effect: { runsPerCase: 1, runs: [{ caseId: 1, withPass: 1, basePass: 0, total: 1 }] },
+    });
+    nowVal += 1000;
+    store.recordResult({
+      target,
+      stage: 'improve',
+      status: 'pass',
+      summary: '不保留',
+      improve: { iteration: 1, keep: false, files: [{ path: 'SKILL.md', after: fs.readFileSync(skillFile, 'utf8') }] },
+    });
+    nowVal += 1000;
+    store.recordResult({
+      target,
+      stage: 'trigger',
+      status: 'pass',
+      summary: '触发达标',
+      trigger: { queries: 4, train: 2, test: 2, runsPerQuery: 3, threshold: 0.5, baseScore: 0.9, keep: false },
+    });
+
+    // 只改 description：cases/effect/improve 不 stale；struct/trigger 变 stale，且 struct 模型项带 stale: true
+    const origMd = fs.readFileSync(skillFile, 'utf8');
+    fs.writeFileSync(skillFile, replaceFrontmatterDescription(origMd, '仅修改后的新描述文本。'), 'utf8');
+    const afterDesc = store.getView(target);
+    expect(afterDesc.view.cases).toBe('pass');
+    expect(afterDesc.view.effect).toBe('pass');
+    expect(afterDesc.view.improve).toBe('pass');
+    expect(afterDesc.view.struct).toBe('stale');
+    expect(afterDesc.view.trigger).toBe('stale');
+    const modelCheck = afterDesc.stages.struct.checks?.find((c) => c.id === 'desc_fit');
+    expect(modelCheck?.stale).toBe(true);
+    expect(afterDesc.stages.struct.checks?.filter((c) => c.by === 'program').every((c) => !c.stale)).toBe(true);
+
+    // 还原 description 后恢复非 stale，再修改子技能文件 mobile/references/x.md → 全部 5 阶段 stale
+    fs.writeFileSync(skillFile, origMd, 'utf8');
+    expect(store.getView(target).view.struct).toBe('pass');
+    write(path.join(browserDir, 'mobile', 'references', 'x.md'), '# Mobile Ref\n新内容\n');
+    const afterSub = store.getView(target);
+    expect(afterSub.view).toEqual({
+      struct: 'stale',
+      cases: 'stale',
+      effect: 'stale',
+      improve: 'stale',
+      trigger: 'stale',
+    });
+  });
+
+  it('旧记录只有 hash（无 bodyHash）时退回整体 hash 比较', () => {
+    const oldFiles = { 'SKILL.md': '---\nname: x\ndescription: old\n---\n# Body\n' };
+    const newFiles = { 'SKILL.md': '---\nname: x\ndescription: new\n---\n# Body\n' };
+    const oldHash = computeSkillHash(oldFiles);
+    const state = {
+      target: 'skill:cosyee:browser',
+      stages: {
+        struct: { status: 'pass' as const, hash: oldHash },
+        cases: { status: 'pass' as const, hash: oldHash },
+        effect: { status: 'pass' as const, hash: oldHash },
+        improve: { status: 'pass' as const, hash: oldHash },
+        trigger: { status: 'pass' as const, hash: oldHash },
+      },
+      history: [],
+    };
+    // 相同内容不 stale
+    const same = deriveSkillOptView(state, computeSkillHashes(oldFiles));
+    expect(same.view.cases).toBe('pass');
+    expect(same.view.improve).toBe('pass');
+    // 改 description 时因为旧记录没有 bodyHash，退回整体 hash 比较，全部 stale
+    const changed = deriveSkillOptView(state, computeSkillHashes(newFiles));
+    expect(changed.view.cases).toBe('stale');
+    expect(changed.view.improve).toBe('stale');
+    expect(changed.view.struct).toBe('stale');
+  });
+
+  it('staleBy 计算、effect 重跑保存 prevEffect 与 trigger 自动复检回调', async () => {
+    const target = 'skill:user:mytool';
+    const skillPath = path.join(userSkillsRoot, 'skills', 'mytool', 'SKILL.md');
+    const orig = fs.readFileSync(skillPath, 'utf8').replace(/\r\n/g, '\n');
+
+    // 1. struct → cases → effect
+    nowVal += 1000;
+    store.recordResult({
+      target,
+      stage: 'struct',
+      status: 'pass',
+      summary: '结构检查通过',
+      checks: [{ id: 'desc_fit', rule: '描述与正文契合', by: 'model', ok: false, value: '旧问题' }],
+    });
+    nowVal += 1000;
+    store.recordResult({
+      target,
+      stage: 'cases',
+      status: 'pass',
+      summary: '用例完成',
+      cases: [{ id: 1, prompt: 'p1', expectations: ['e1'], source: 'official', split: 'dev' }],
+    });
+    nowVal += 1000;
+    const eff1 = { runsPerCase: 3, runs: [{ caseId: 1, withPass: 1, basePass: 1, total: 3 }] };
+    store.recordResult({ target, stage: 'effect', status: 'issue', summary: '首次评估', effect: eff1 });
+
+    // 2. improve 自动应用正文改动 → cases / effect / struct 变 stale，staleBy 指向 improve
+    nowVal += 1000;
+    const vImp = store.recordResult({
+      target,
+      stage: 'improve',
+      status: 'pass',
+      summary: '改进正文',
+      improve: { iteration: 1, keep: true, files: [{ path: 'SKILL.md', after: orig + '\n新规则。\n' }] },
+    });
+    expect(vImp.view.cases).toBe('stale');
+    expect(vImp.view.effect).toBe('stale');
+    expect(vImp.view.struct).toBe('stale');
+    expect(vImp.staleBy).toEqual({ struct: 'improve', cases: 'improve', effect: 'improve' });
+
+    // 3. trigger 自动应用 description 改动 → improve 仍为 pass（bodyHash 未变），struct staleBy 更新为 trigger
+    nowVal += 1000;
+    const vTrig = store.recordResult({
+      target,
+      stage: 'trigger',
+      status: 'pass',
+      summary: '触发达标',
+      trigger: {
+        queries: 4,
+        train: 2,
+        test: 2,
+        runsPerQuery: 3,
+        threshold: 0.5,
+        baseScore: 0.5,
+        bestScore: 1,
+        descBefore: '自装工具说明。',
+        descAfter: '运行自装工具处理常见任务时使用。',
+        keep: true,
+      },
+    });
+    expect(vTrig.view.improve).toBe('pass');
+    expect(vTrig.view.trigger).toBe('pass');
+    expect(vTrig.view.struct).toBe('stale');
+    expect(vTrig.staleBy).toEqual({ struct: 'trigger', cases: 'improve', effect: 'improve' });
+
+    // 4. trigger 写回后满足条件调用自动复检回调，并记入历史；struct 写回不会触发
+    const calls: { target: string; stage: 'struct'; note: string }[] = [];
+    const triggered = await store.maybeAutoRecheckStruct(target, 'trigger', vTrig, async (req) => {
+      calls.push(req);
+      store.markStarted(req.target, req.stage, 'auto-struct-1', store.workDirOf(req.target));
+    });
+    expect(triggered).toBe(true);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toEqual({ target, stage: 'struct', note: AUTO_RECHECK_STRUCT_NOTE });
+    const afterAuto = store.getView(target);
+    expect(afterAuto.view.struct).toBe('run');
+    expect(afterAuto.history[0]).toMatchObject({ stage: 'struct', text: '本轮结束，已自动发起结构复检' });
+
+    // struct 已在 run 时不再重复触发；struct 写回自身也不触发
+    const triggeredAgain = await store.maybeAutoRecheckStruct(target, 'trigger', afterAuto, async (req) => {
+      calls.push(req);
+    });
+    expect(triggeredAgain).toBe(false);
+    const vStructDone = store.recordResult({ target, stage: 'struct', status: 'pass', summary: '复检通过' });
+    const fromStruct = await store.maybeAutoRecheckStruct(target, 'struct', vStructDone, async (req) => {
+      calls.push(req);
+    });
+    expect(fromStruct).toBe(false);
+    expect(calls).toHaveLength(1);
+
+    // 回调抛错时只记日志返回 false，不抛出
+    fs.writeFileSync(skillPath, replaceFrontmatterDescription(fs.readFileSync(skillPath, 'utf8'), '再改描述'), 'utf8');
+    const vStaleAgain = store.getView(target);
+    expect(vStaleAgain.view.struct).toBe('stale');
+    const failedAuto = await store.maybeAutoRecheckStruct(target, 'trigger', vStaleAgain, async () => {
+      throw new Error('模拟启动失败');
+    });
+    expect(failedAuto).toBe(false);
+
+    // 5. effect 重跑（bodyHash 与首次不同）保存 prevEffect；同 bodyHash 再跑不覆盖 prevEffect
+    nowVal += 1000;
+    const eff2 = { runsPerCase: 3, runs: [{ caseId: 1, withPass: 3, basePass: 1, total: 3 }] };
+    const vEff2 = store.recordResult({ target, stage: 'effect', status: 'pass', summary: '复评通过', effect: eff2 });
+    expect(vEff2.stages.effect.prevEffect).toEqual(eff1);
+    expect(vEff2.stages.effect.effect).toEqual(eff2);
+
+    nowVal += 1000;
+    const eff3 = { runsPerCase: 3, runs: [{ caseId: 1, withPass: 2, basePass: 1, total: 3 }] };
+    const vEff3 = store.recordResult({ target, stage: 'effect', status: 'pass', summary: '同版本再评', effect: eff3 });
+    expect(vEff3.stages.effect.prevEffect).toEqual(eff1);
+    expect(vEff3.stages.effect.effect).toEqual(eff3);
   });
 });

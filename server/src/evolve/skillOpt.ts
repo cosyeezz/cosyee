@@ -31,6 +31,7 @@ import type { IssueStore } from './issues.js';
 import { readSpec } from './spec.js';
 import { factoryGrowthDir, encodeObjectDir } from './points.js';
 import { runSkillChecks } from './skillChecks.js';
+import { skillDescription } from './structure.js';
 import {
   EVOLVE_TARGET,
   SKILL_DIR_BY_NAME,
@@ -42,8 +43,12 @@ import {
 import { syncUserAssets, userAssetsRoot } from './userAssets.js';
 
 const STAGE_SET: ReadonlySet<string> = new Set(SKILL_STAGES);
+const BODY_ONLY_STAGES: ReadonlySet<SkillStageKey> = new Set(['cases', 'effect', 'improve']);
 const PATTERN_SET: ReadonlySet<string> = new Set<SkillPattern>(['single', 'guide', 'domain', 'conditional']);
 const MAX_HISTORY = 50;
+
+export const AUTO_RECHECK_STRUCT_NOTE =
+  '自动复检：本轮优化已改动文件，按当前文件重新判定模型检查项；只写回 struct 结果，不改文件、不做说明以外的改动。';
 
 const normalizeLf = (text: string): string => text.replace(/\r\n/g, '\n');
 
@@ -109,7 +114,7 @@ export function readSkillEffectiveFiles(target: string): Record<string, string> 
   return out;
 }
 
-/** skill 内容哈希：生效的 SKILL.md + references/** + scripts/** 按路径排序后 sha256 */
+/** 旧版整体内容哈希（兼容旧记录）：根 SKILL.md + 顶层 references/** + scripts/** 按路径排序后 sha256 前 16 位 */
 export function computeSkillHash(files: Record<string, string>): string {
   const h = createHash('sha256');
   const keys = Object.keys(files)
@@ -121,6 +126,59 @@ export function computeSkillHash(files: Record<string, string>): string {
     h.update('\0');
   }
   return h.digest('hex').slice(0, 16);
+}
+
+/** 去掉 SKILL.md frontmatter 中的 description 行（含缩进续行），用于正文哈希计算 */
+export function stripFrontmatterDescription(skillMd: string): string {
+  const normalized = normalizeLf(skillMd);
+  const m = /^---\n([\s\S]*?)\n---([ \t]*(?:\n|$))/.exec(normalized);
+  if (!m) return normalized;
+  const lines = m[1]!.split('\n');
+  const idx = lines.findIndex((l) => /^description\s*:/.test(l));
+  if (idx < 0) return normalized;
+  let end = idx + 1;
+  while (end < lines.length && /^[ \t]/.test(lines[end]!)) end++;
+  lines.splice(idx, end - idx);
+  return `---\n${lines.join('\n')}\n---${m[2]}${normalized.slice(m[0].length)}`;
+}
+
+function isBodyHashFile(relPath: string): boolean {
+  const segs = relPath.split('/');
+  return segs[segs.length - 1] === 'SKILL.md' || segs.slice(0, -1).some((s) => s === 'references' || s === 'scripts');
+}
+
+/** 正文哈希：去掉 description 行后的根 SKILL.md + 任意层级的 SKILL.md + 路径段含 references/scripts 目录的文件，排序后 sha256 前 16 位 */
+export function computeSkillBodyHash(files: Record<string, string>): string {
+  const h = createHash('sha256');
+  const keys = Object.keys(files).filter(isBodyHashFile).sort();
+  for (const k of keys) {
+    h.update(k + '\0');
+    const content = k === 'SKILL.md' ? stripFrontmatterDescription(files[k]!) : normalizeLf(files[k]!);
+    h.update(content);
+    h.update('\0');
+  }
+  return h.digest('hex').slice(0, 16);
+}
+
+/** 描述哈希：规范化后的根 SKILL.md frontmatter description 值，sha256 前 16 位 */
+export function computeSkillDescHash(files: Record<string, string>): string {
+  const desc = skillDescription(normalizeLf(files['SKILL.md'] ?? ''));
+  return createHash('sha256').update(desc).digest('hex').slice(0, 16);
+}
+
+export interface SkillHashes {
+  hash: string;
+  bodyHash: string;
+  descHash: string;
+}
+
+/** 同时计算整体哈希（兼容旧记录）、正文哈希与描述哈希 */
+export function computeSkillHashes(files: Record<string, string>): SkillHashes {
+  return {
+    hash: computeSkillHash(files),
+    bodyHash: computeSkillBodyHash(files),
+    descHash: computeSkillDescHash(files),
+  };
 }
 
 /** 估算 SKILL.md 正文 token（读不到文件时返回 null） */
@@ -169,17 +227,54 @@ export function replaceFrontmatterDescription(skillMd: string, newDesc: string):
   return `---\n${lines.join('\n')}\n---${m[2]}${normalized.slice(m[0].length)}`;
 }
 
-/** 派生展示状态与依赖锁 */
-export function deriveSkillOptView(state: SkillOptState, currentHash: string, programChecks?: SkillCheck[]): SkillOptView {
+/** 派生展示状态、staleBy、struct 模型项降级与依赖锁 */
+export function deriveSkillOptView(
+  state: SkillOptState,
+  current: SkillHashes,
+  programChecks?: SkillCheck[],
+): SkillOptView {
   const view = {} as Record<SkillStageKey, SkillStageView>;
   for (const k of SKILL_STAGES) {
     const rec = state.stages[k];
-    if ((rec.status === 'pass' || rec.status === 'issue') && rec.hash && currentHash && rec.hash !== currentHash) {
-      view[k] = 'stale';
+    if (rec.status === 'pass' || rec.status === 'issue') {
+      if (rec.bodyHash !== undefined) {
+        const bodyChanged = Boolean(current.bodyHash && rec.bodyHash !== current.bodyHash);
+        const descChanged = Boolean(rec.descHash !== undefined && current.descHash && rec.descHash !== current.descHash);
+        const isStale = BODY_ONLY_STAGES.has(k) ? bodyChanged : (bodyChanged || descChanged);
+        view[k] = isStale ? 'stale' : rec.status;
+      } else if (rec.hash && current.hash && rec.hash !== current.hash) {
+        view[k] = 'stale';
+      } else {
+        view[k] = rec.status;
+      }
     } else {
       view[k] = rec.status;
     }
   }
+
+  const staleBy: Partial<Record<SkillStageKey, SkillStageKey>> = {};
+  for (const k of SKILL_STAGES) {
+    if (view[k] !== 'stale') continue;
+    const stageAt = state.stages[k].finishedAt;
+    if (stageAt === undefined) continue;
+    const candidates: SkillStageKey[] = BODY_ONLY_STAGES.has(k) ? ['improve'] : ['improve', 'trigger'];
+    let picked: SkillStageKey | undefined;
+    let pickedAt = -1;
+    for (const c of candidates) {
+      if (c === k) continue;
+      const applied =
+        c === 'improve'
+          ? state.stages.improve.improve?.decision === 'applied'
+          : state.stages.trigger.trigger?.decision === 'applied';
+      const cAt = state.stages[c].finishedAt;
+      if (applied && cAt !== undefined && cAt > stageAt && cAt > pickedAt) {
+        picked = c;
+        pickedAt = cAt;
+      }
+    }
+    if (picked) staleBy[k] = picked;
+  }
+
   const locks: Partial<Record<SkillStageKey, string>> = {};
   if (view.cases !== 'pass' && view.cases !== 'stale') {
     locks.effect = '需要先完成「准备用例」';
@@ -187,23 +282,31 @@ export function deriveSkillOptView(state: SkillOptState, currentHash: string, pr
   if (view.struct !== 'pass' && view.struct !== 'issue' && view.struct !== 'stale' && view.effect !== 'issue') {
     locks.improve = '需要先完成「结构检查」，或在「效果评估」中发现问题';
   }
-  const stages: Record<SkillStageKey, SkillStageRecord> = {
-    ...state.stages,
-    struct: programChecks
+  const structStale = view.struct === 'stale';
+  const rawStructChecks = state.stages.struct.checks ?? [];
+  const modelChecks = rawStructChecks
+    .filter((c) => c.by === 'model')
+    .map((c) => (structStale ? { ...c, stale: true } : c));
+  const structRecord: SkillStageRecord = programChecks
+    ? { ...state.stages.struct, checks: [...programChecks, ...modelChecks] }
+    : state.stages.struct.checks
       ? {
           ...state.stages.struct,
-          checks: [
-            ...programChecks,
-            ...(state.stages.struct.checks ?? []).filter((c) => c.by === 'model'),
-          ],
+          checks: [...rawStructChecks.filter((c) => c.by !== 'model'), ...modelChecks],
         }
-      : state.stages.struct,
+      : state.stages.struct;
+  const stages: Record<SkillStageKey, SkillStageRecord> = {
+    ...state.stages,
+    struct: structRecord,
   };
   return {
     ...state,
     stages,
-    hash: currentHash,
+    hash: current.hash,
+    bodyHash: current.bodyHash,
+    descHash: current.descHash,
     view,
+    ...(Object.keys(staleBy).length > 0 ? { staleBy } : {}),
     locks,
   };
 }
@@ -285,29 +388,31 @@ export class SkillOptStore {
     assertSkillTarget(target);
     const state = this.readState(target);
     const files = this.readFilesFn(target);
-    const hash = computeSkillHash(files);
+    const hashes = computeSkillHashes(files);
     const casesCount = state.stages.cases.cases?.length ?? 0;
     const programChecks = this.checks(target, files, casesCount);
-    return deriveSkillOptView(state, hash, programChecks);
+    return deriveSkillOptView(state, hashes, programChecks);
   }
 
-  /** 列表页摘要（不抛错）：tokens、五阶段展示态、完成时间、结构模式 */
+  /** 列表页摘要（不抛错）：tokens、五阶段展示态、完成时间、待复评来源、结构模式 */
   summaryForRow(target: string): {
     tokens: number | null;
     stages: SkillStageView[];
     stageAt: (number | null)[];
+    staleBy?: Partial<Record<SkillStageKey, SkillStageKey>>;
     pattern?: SkillPattern;
   } {
     try {
       const files = this.readFilesFn(target);
       const tokens = skillBodyTokens(files);
       const state = this.readState(target);
-      const hash = computeSkillHash(files);
-      const v = deriveSkillOptView(state, hash);
+      const hashes = computeSkillHashes(files);
+      const v = deriveSkillOptView(state, hashes);
       return {
         tokens,
         stages: SKILL_STAGES.map((k) => v.view[k]),
         stageAt: SKILL_STAGES.map((k) => state.stages[k].finishedAt ?? null),
+        ...(v.staleBy ? { staleBy: v.staleBy } : {}),
         ...(state.pattern ? { pattern: state.pattern } : {}),
       };
     } catch {
@@ -361,6 +466,32 @@ export class SkillOptStore {
     return true;
   }
 
+  /** 阶段会话派生接续会话（plan handoff / handoff / send 新建）时把阶段指针与活跃跟踪切到新会话 */
+  adoptContinuedSession(
+    fromId: string,
+    toId: string,
+    mark: { target: string; stage: SkillStageKey },
+    toCwd: string,
+  ): boolean {
+    if (fromId === toId) return false;
+    let changed = false;
+    const tracked = this.activeSessions.get(fromId);
+    if (tracked) {
+      this.activeSessions.delete(fromId);
+      this.activeSessions.set(toId, tracked);
+      changed = true;
+    }
+    const state = this.readState(mark.target);
+    const rec = state.stages[mark.stage];
+    if (rec && rec.sessionId === fromId) {
+      rec.sessionId = toId;
+      rec.sessionCwd = toCwd;
+      this.writeState(state);
+      changed = true;
+    }
+    return changed;
+  }
+
   /** 面板操作：skip / reset / apply / discard / revert */
   stageAction(input: SkillStageActionInput): SkillOptView {
     assertSkillTarget(input.target);
@@ -405,7 +536,7 @@ export class SkillOptStore {
           );
           rec.improve.decision = 'applied';
           rec.improve.changeId = change.id;
-          rec.hash = computeSkillHash(this.readFilesFn(input.target));
+          Object.assign(rec, computeSkillHashes(this.readFilesFn(input.target)));
           this.appendHistory(state, {
             at: now,
             stage: 'improve',
@@ -426,7 +557,7 @@ export class SkillOptStore {
           const change = this.applySkillFiles(input.target, [{ path: 'SKILL.md', before, after }], ['Skill 优化（触发评估更新 description）']);
           rec.trigger.decision = 'applied';
           rec.trigger.changeId = change.id;
-          rec.hash = computeSkillHash(this.readFilesFn(input.target));
+          Object.assign(rec, computeSkillHashes(this.readFilesFn(input.target)));
           const delta =
             rec.trigger.baseScore !== undefined && rec.trigger.bestScore !== undefined
               ? `触发准确率 ${Math.round(rec.trigger.baseScore * 100)}% → ${Math.round(rec.trigger.bestScore * 100)}%`
@@ -451,7 +582,7 @@ export class SkillOptStore {
           }
           this.revertSkillChange(rec.improve.changeId);
           rec.improve.decision = 'reverted';
-          rec.hash = computeSkillHash(this.readFilesFn(input.target));
+          Object.assign(rec, computeSkillHashes(this.readFilesFn(input.target)));
           this.appendHistory(state, {
             at: now,
             stage: 'improve',
@@ -468,7 +599,7 @@ export class SkillOptStore {
           }
           this.revertSkillChange(rec.trigger.changeId);
           rec.trigger.decision = 'reverted';
-          rec.hash = computeSkillHash(this.readFilesFn(input.target));
+          Object.assign(rec, computeSkillHashes(this.readFilesFn(input.target)));
           this.appendHistory(state, {
             at: now,
             stage: 'trigger',
@@ -546,14 +677,16 @@ export class SkillOptStore {
     const state = this.readState(input.target);
     const prev = state.stages[input.stage];
     const files = this.readFilesFn(input.target);
-    const hash = computeSkillHash(files);
+    const hashes = computeSkillHashes(files);
     const now = this.now();
 
     const next: SkillStageRecord = {
       ...prev,
       status: input.status,
       finishedAt: now,
-      hash,
+      hash: hashes.hash,
+      bodyHash: hashes.bodyHash,
+      descHash: hashes.descHash,
       summary: input.summary.trim(),
     };
 
@@ -601,6 +734,13 @@ export class SkillOptStore {
             throw new EvolveValidationError(`效果评估不能引用留出集用例（caseId: ${r.caseId}）`);
           }
         }
+      }
+      if (
+        prev.effect &&
+        ((prev.bodyHash && prev.bodyHash !== hashes.bodyHash) ||
+          (!prev.bodyHash && prev.hash && prev.hash !== hashes.hash))
+      ) {
+        next.prevEffect = prev.effect;
       }
       next.effect = input.effect;
     } else if (input.stage === 'improve' && input.improve !== undefined) {
@@ -657,7 +797,7 @@ export class SkillOptStore {
           ]);
           decision = 'applied';
           changeId = change.id;
-          next.hash = computeSkillHash(this.readFilesFn(input.target));
+          Object.assign(next, computeSkillHashes(this.readFilesFn(input.target)));
           if (!historyText) {
             historyText = `已自动采用正文改动（${improveFiles.length} 个文件）${note ? `：${note}` : ''}`;
           }
@@ -729,7 +869,7 @@ export class SkillOptStore {
           );
           decision = 'applied';
           changeId = change.id;
-          next.hash = computeSkillHash(this.readFilesFn(input.target));
+          Object.assign(next, computeSkillHashes(this.readFilesFn(input.target)));
           if (!historyText) historyText = '已自动采用新的 description';
         }
       } else if (trig.keep === false) {
@@ -765,5 +905,33 @@ export class SkillOptStore {
 
     this.writeState(state);
     return this.getView(input.target);
+  }
+
+  /**
+   * trigger 写回后若 struct 派生为 stale 且当前非 run，调用回调自动发起结构复检并记入历史；
+   * 失败只记日志，不影响 stage-result 返回。struct 写回永不触发，避免循环。
+   */
+  async maybeAutoRecheckStruct(
+    target: string,
+    stage: SkillStageKey,
+    view: SkillOptView,
+    startStage: (req: { target: string; stage: 'struct'; note: string }) => unknown | Promise<unknown>,
+  ): Promise<boolean> {
+    if (stage !== 'trigger') return false;
+    if (view.view.struct !== 'stale' || view.stages.struct.status === 'run') return false;
+    try {
+      await startStage({ target, stage: 'struct', note: AUTO_RECHECK_STRUCT_NOTE });
+      const state = this.readState(target);
+      this.appendHistory(state, {
+        at: this.now(),
+        stage: 'struct',
+        text: '本轮结束，已自动发起结构复检',
+      });
+      this.writeState(state);
+      return true;
+    } catch (e) {
+      console.warn(`[skill-opt] 自动复检 struct 失败 (${target}):`, e instanceof Error ? e.message : String(e));
+      return false;
+    }
   }
 }
