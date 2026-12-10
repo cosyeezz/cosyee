@@ -1,0 +1,1 @@
+- 通用加密存储 vault：本地加密 vault.db、恢复码与 DPAPI 密钥库、字段级 CRDT 合并、GitHub 私有仓库同步、tailscale whois 来源核对与新设备加入、2FA 与邮箱迁入 vault 及应急解密脚本 → storage.md

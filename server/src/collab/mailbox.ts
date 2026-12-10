@@ -8,6 +8,9 @@ export const MAIL_BACKOFF_MS: readonly number[] = [1_000, 2_000, 5_000, 15_000, 
 export const MAIL_OLD_VERSION_ERROR = '对方版本过旧，不支持跨机信箱';
 /** 对端 400：信封校验不过，多半是对方版本不认识这类邮件（如 session.msg），重试也不会成功 */
 export const MAIL_REJECTED_ERROR = '对方拒收（HTTP 400），可能版本过旧，不支持这类消息';
+/** vault.* 邮件在发件箱里最多保留 7 天，过期后不再重试（后续由 GitHub 补齐） */
+export const VAULT_MAIL_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+export const MAIL_VAULT_EXPIRED_ERROR = 'vault 同步邮件超过 7 天已过期';
 const DEFAULT_SEND_TIMEOUT_MS = 10_000;
 
 const VALID_MAIL_TYPES: ReadonlySet<string> = new Set<MailType>([
@@ -18,6 +21,9 @@ const VALID_MAIL_TYPES: ReadonlySet<string> = new Set<MailType>([
   'task.result',
   'session.msg',
   'session.msg.failed',
+  'vault.change',
+  'vault.key.request',
+  'vault.key.grant',
 ]);
 
 export interface MailEnvelope {
@@ -467,6 +473,14 @@ export class Mailbox {
   private async deliverOne(
     row: MailOutRow,
   ): Promise<{ kind: 'acked' } | { kind: 'failed'; error: string } | { kind: 'retry'; error: string }> {
+    if (row.type.startsWith('vault.')) {
+      if (this.now() - row.created_at > VAULT_MAIL_TTL_MS) {
+        return { kind: 'failed', error: MAIL_VAULT_EXPIRED_ERROR };
+      }
+      if (this.isSelfPeer(row.peer)) {
+        return { kind: 'failed', error: '本机不自投 vault 邮件' };
+      }
+    }
     if (this.isSelfPeer(row.peer)) {
       // 本机目标：直接入本机收件箱（与远端收件同一 receive），不走 HTTP / 来源 IP 校验
       let local: Record<string, unknown> = {};

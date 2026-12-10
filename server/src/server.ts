@@ -118,6 +118,7 @@ import { routeFactory, TranslateService } from './translate/service.js';
 import { TranslationStore } from './translate/store.js';
 import { resolvePiInfo } from './delegate/pi.js';
 import { Trash } from './trash.js';
+import { VaultService } from './vault/index.js';
 import { StopStore } from './stops.js';
 import { ToolProfiles } from './toolProfiles.js';
 import { ToolStatsStore } from './toolStats.js';
@@ -1390,8 +1391,15 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     listAccounts: () => codebuddyAccounts?.listRaw() ?? [],
     file: path.join(opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), 'checkin.json'),
   });
+  const vault = new VaultService({
+    dir: () => path.join(dataHome(), 'vault'),
+    mailbox: collabMailbox,
+    collabPeers,
+    broadcast: (msg) => broadcastGlobal(msg),
+  });
   const mail = new MailService({
     dataDir: path.join(opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), 'mail'),
+    vault,
   });
   // 工具箱「测试地址」：调插件目录里渲染出来的 address.py
   const address = new AddressService({
@@ -1589,6 +1597,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     fetch: opts.twoFaFetch,
     getToken: opts.twoFaGetToken,
     onChange: () => manager.notifyTwoFa(),
+    vault,
   });
   const terminals = new TerminalManager({ workspaces, dataDir: dataHome });
   const sessionActivity = new SessionActivityService({
@@ -1694,6 +1703,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     transfer,
     tailnetApi: new TailnetApi(),
     twoFa,
+    vault,
     httpsUrl: opts.httpsUrl,
     tailnetDns: opts.tailnetDns,
   });
@@ -1878,6 +1888,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   } catch (e) {
     console.warn('写入 agent-api.json 失败', e);
   }
+  void vault.start();
   twoFa.start();
   checkin.start();
   collabPeers.start();
@@ -1894,6 +1905,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       stopSkillWatcher?.();
       // 先优雅停主会话与委派（abortAll 置 closing 并 silent abort，保留磁盘上的 running 状态），再销毁各进程池
       await manager.shutdown(5000);
+      vault.dispose();
       twoFa.dispose();
       collabExecutor.stop();
       remoteBackend.dispose();

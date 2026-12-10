@@ -6,12 +6,15 @@
 - 账号密码 / 纯备忘条目（会话 A「账号密码备忘功能」的设计，用户已认可）；
 - 现有 2FA 模块 `server/src/twofa`；
 - 会话 B「谷歌浏览器标签页堆积」需要的通用加密同步能力（tabs 扩展只在这里定同步层接口和两条约束，tabs 自己的实施方案见 `docs/tabs-plan.md`，由 B 会话编写）。
+- 邮箱 IMAP 授权码（`server/src/mail`，现在只存本机、不同步）也接入同一个同步层（用户在「Chrome 标签页整理扩展设计」会话里新定，下称 C 会话）。
 
-已定（三方讨论一致）：
+已定（三方讨论一致，2026-12-10 按用户新定的存储方案修订）：
+- 通用加密同步层 `server/src/syncrepo/` 统一承载 2FA、tabs、邮箱凭据和账号密码。信任根改为「设备持有的密钥」：一把统一的数据密钥 K_data 按设备各封装一份，GitHub 上只有密文。原来明文放在 `cosyee-2fa-key` 仓库里的 K_sync 作废（D13–D17、第五节）。
+- 新建两个私有仓库：`cosyee-vault` 存密文数据，`cosyee-vault-keys` 存设备名单和封装后的密钥。旧的两个仓库要等全部设备升级完、并问过用户后再删（D7、4.2）。
 - 账号密码放进现有 2FA 模块和 `2fa.db`，存储分表、界面统一。
-- 秘密字段单独用主密码保护的密钥加密，2FA 种子保持现有的同步密钥级别。
 - 模型通过 4 个延迟加载的 MCP 工具录入和查找条目，拿不到秘密值。唯一例外是用户已接受的拍照录入。
-- 抽出通用的「加密同步仓库」层，按命名空间分文件，沿用 `cosyee-2fa-vault` 仓库。
+
+**待用户定**：账号密码备忘（memo）和主密码密钥 K_memo 是否还在本期范围内，由 C 会话问用户。本文先保留 memo 的全部设计（D1–D5、D8–D12、5.7–5.9、第七到九节、P1–P6），并在相关处标注「待定」。信任根改了以后，K_memo 这一层的作用跟着变了，见 D2 的补充。
 
 下文每个关键选择按「备选 / 选择 / 原因」写。
 
@@ -34,6 +37,8 @@
 | Tauri 主窗口加载的是服务端网页（远程页面），只能调用 `capabilities/remote.json` 里列出的命令；现在没有剪贴板命令，网页复制走 `navigator.clipboard` 或 `execCommand('copy')`。Rust 侧已依赖 `windows` 0.62 | `client/src-tauri/capabilities/remote.json`；`client/src-tauri/src/titlebar.js:712-715`；`client/src-tauri/Cargo.toml` |
 | cosyee MCP 工具在 runner 里注册，`_meta: {'anthropic/alwaysLoad': true}` 表示直接加载；不加就是延迟加载（例：`delegate_agents`） | `server/src/delegate/mcp.ts:17`、`:173-183`；`server/src/claude/runner.ts:1189` |
 | 用户消息的图片附件以路径形式出现（`kind:'img'`） | `shared/src/view.ts:112-118` |
+| 邮箱凭据只存本机：`dataHome()` 下的邮箱目录里有随机 256 位密钥文件 `key`（0600）和 `accounts.json`，密码或授权码用 AES-256-GCM 加密成 `{iv, tag, data}`，不同步。账号记录只有 `createdAt`，没有 updatedAt / version / deletedAt；`proxy` 字段是各机器自己的代理配置 | `server/src/mail/store.ts:1`、`:80-109`、`:202`；`server/src/mail/crypto.ts:17` |
+| GitHub 令牌：优先读环境变量 `GH_TOKEN` / `GITHUB_TOKEN`，否则执行 `gh auth token`（不带 `--user`，取的是 gh 当前活动账号）。sync_state 记录首次配置时的 `ghLogin` | `server/src/twofa/github.ts:101-130`；`index.ts:340` |
 | 服务端 Node v24.19；server 只有 3 个依赖，没有原生模块；应急脚本 `scripts/cosyee-2fa-decrypt.mjs` 承诺零依赖、Node 18+ 可跑 | `server/package.json:14-18`、`index.ts:120` |
 
 ## 二、总体架构
@@ -49,15 +54,19 @@
  └─────────────────────────────────┬───────────────────────────────────────────────┘
                                    ▼
                server/src/syncrepo（通用加密同步层，新）
-     命名空间：2fa → vault.json（v2 信封，不变）  memo → memo.json + memo-key.json + memo-att/*
-               tabs → tabs/<hmac16>/*（B 会话接入）
+   设备密钥（本机 DPAPI / 0600）→ 解开本设备的 wrap → K_data（只在进程内存）
+     命名空间：2fa → 2fa.json   mail → mail.json（server/src/mail 接入）
+               memo（待定）→ memo.json + memo-key.json + memo-att/*   tabs → tabs/<hmac16>/*（B 会话接入）
                                    ▼
-          GitHub：cosyee-2fa-vault（所有密文）   cosyee-2fa-key（K_sync，不变）
+   GitHub：cosyee-vault（全部数据密文）   cosyee-vault-keys（设备名单、wrap 文件、加入请求、重置标记）
+   旧仓库 cosyee-2fa-vault / cosyee-2fa-key：过渡期继续镜像 2FA，全部设备升级并经用户同意后删除
 ```
 
-密钥只有两把：
-- **K_sync**：现有的 32 字节同步密钥，不变。用于 vault.json、memo.json 外层、tabs。
-- **K_memo**：新的 32 字节数据密钥，只用来加密账号密码的秘密字段和照片附件。它由主密码派生的 KEK 包裹，解锁后只存在服务端进程内存里。
+密钥：
+- **K_dev（每台设备一对 X25519 密钥）**：私钥在本机，Windows 用 DPAPI 加密后落盘，Linux 用 0600 文件；公钥写进设备名单。只用来解开本设备那份 K_data 封装。
+- **K_data**：统一的 32 字节数据密钥，加密 `cosyee-vault` 里所有文件和设备名单，取代原来的 K_sync。它只以封装形式存在 keys 仓库里，运行时只存在服务端进程内存里。
+- **K_rec（恢复密钥，X25519）**：首次设置时生成，私钥让用户离线保存，公钥写进名单。全部设备丢失时用它恢复。
+- **K_memo（待定）**：只加密账号密码的秘密字段和照片附件，由主密码派生的 KEK 包裹，解锁后只存在服务端进程内存里。
 
 ## 三、关键选择
 
@@ -71,6 +80,7 @@
 - 选择：③。
 - 原因：①锁定时没法合并、同步和搜索，memo_search 必须先解锁，模型搜索和 tabs 排除名单都会失效。②在 GitHub 被攻破时会把密码和 2FA 种子一起泄露，攻击者两个因素都拿到。③锁定时元数据照常同步和搜索；本地 SQLite 和远端都只存秘密字段的密文，偷走本地磁盘或攻破 GitHub 都拿不到密码。
 - 代价：标题、网址、账号、正文在 GitHub 被攻破时会泄露，这和现有 2FA 的 issuer / account 是同一级别。
+- 补充（信任根改为设备密钥后）：K_data 不在 GitHub 上，只泄露 GitHub 账号已经解不开任何数据，③原来的主要理由「GitHub 被攻破时保住密码」不再成立。K_memo 剩下的作用是：①本机其他代码和 tailnet 上的设备能调用接口、读到 K_data 层的数据，但拿不到密码，因为 reveal 要求解锁会话令牌（D10）；②被吊销或丢失的设备即使解开了 K_data，也拿不到密码；③模型调用工具时永远碰不到密码明文。memo 是否保留、K_memo 是否保留，由 C 会话问用户。如果去掉 K_memo，秘密字段和 2FA 种子一样只受 K_data 保护，第 5.7–5.8 节和 D4、D5、D10 整体删除。
 
 ### D3 正文算不算秘密字段
 - 备选：①正文整体算秘密；②正文算非秘密，命中关键词时只提示；③正文算非秘密，命中关键词时默认自动挪进秘密字段，用户可以撤销。
@@ -86,12 +96,12 @@
 ### D5 解锁状态缓存
 - 备选：①每次查看都输主密码；②解锁后 K_memo 存进程内存，闲置自动锁；③DPAPI 加密后落盘，「记住本机」；④Windows Hello。
 - 选择：第一阶段做②，闲置 15 分钟自动锁（可设置），服务重启也锁。解锁状态按客户端会话区分，见 D10：哪个页面输了主密码，哪个页面才算解锁。①作为可选的「严格模式」设置，默认关闭。④放到后续阶段（P6，只做 Tauri 客户端），实现前先调研。不做③。
-- 原因：模型的 Bash / PowerShell 工具和服务端以同一个 Windows 用户身份运行，DPAPI 数据一条 PowerShell 命令就能解开，③等于把 K_memo 交给本机任何代码。②里 K_memo 只在内存里，一般的读文件拿不到。④可以每次要求用户本人确认（对固定挑战签名再派生 KEK），这才是模型绕不过去的用户在场校验。
+- 原因：模型的 Bash / PowerShell 工具和服务端以同一个 Windows 用户身份运行，DPAPI 数据一条 PowerShell 命令就能解开，③等于把 K_memo 交给本机任何代码。设备私钥 K_dev 用 DPAPI（D14）并不矛盾：K_dev 只保护 K_data，K_data 本来就在本机服务端内存里、本机代码可以经接口间接读到它保护的数据；K_memo 要防的恰恰是本机代码。②里 K_memo 只在内存里，一般的读文件拿不到。④可以每次要求用户本人确认（对固定挑战签名再派生 KEK），这才是模型绕不过去的用户在场校验。
 
 ### D6 2FA 种子要不要升级到主密码保护
 - 备选：①升级到 K_memo；②保持 K_sync。
-- 选择：②。
-- 原因：密码受主密码保护、2FA 种子不受时，GitHub 被攻破也只泄露第二因素，攻击者拿不全两个因素。而且 ① 会让 `cosyee-2fa code` 无人值守取码、在内置浏览器里自动填验证码这些现有能力在锁定时全部失效。本地种子明文和前端拿到全部种子这两个问题记进风险（第十二节），作为可选的后续加固，不在本方案里改。
+- 选择：②，2FA 种子只受 K_data 保护（原 K_sync 级别）。
+- 原因：密码受主密码保护、2FA 种子不受时，本机代码或丢失设备最多拿到第二因素，凑不齐两个因素。而且 ① 会让 `cosyee-2fa code` 无人值守取码、在内置浏览器里自动填验证码这些现有能力在锁定时全部失效。本地种子明文和前端拿到全部种子这两个问题记进风险（第十二节），作为可选的后续加固，不在本方案里改。
 
 ### D7 同步层是否通用化、文件怎么分
 - 备选：①继续只用一个 vault.json，把 memo 和 tabs 都塞进去；②每个命名空间建一个新仓库；③沿用 `cosyee-2fa-vault` 仓库，按命名空间分文件。

@@ -20,9 +20,11 @@ export class ShaConflictError extends Error {
 }
 
 export class GitHubAuthError extends Error {
-  constructor(message: string) {
+  readonly code?: 'gh_missing' | 'gh_logged_out';
+  constructor(message: string, code?: 'gh_missing' | 'gh_logged_out') {
     super(message);
     this.name = 'GitHubAuthError';
+    this.code = code;
   }
 }
 
@@ -116,7 +118,7 @@ export async function defaultGetGhToken(): Promise<string> {
       foundBinary = true;
       const tok = stdout.trim();
       if (tok) return tok;
-      throw new GitHubAuthError(`gh 未登录，${ghLoginHint(bin)}`);
+      throw new GitHubAuthError(`gh 未登录，${ghLoginHint(bin)}`, 'gh_logged_out');
     } catch (e) {
       if (e instanceof GitHubAuthError) throw e;
       const err = e as NodeJS.ErrnoException;
@@ -125,14 +127,14 @@ export async function defaultGetGhToken(): Promise<string> {
         continue;
       }
       foundBinary = true;
-      throw new GitHubAuthError(`gh 未登录，${ghLoginHint(bin)}`);
+      throw new GitHubAuthError(`gh 未登录，${ghLoginHint(bin)}`, 'gh_logged_out');
     }
   }
 
   if (!foundBinary && lastErr?.code === 'ENOENT') {
-    throw new GitHubAuthError(`gh 未安装，${GH_INSTALL_HINT}`);
+    throw new GitHubAuthError(`gh 未安装，${GH_INSTALL_HINT}`, 'gh_missing');
   }
-  throw new GitHubAuthError(`gh 未登录，${ghLoginHint()}`);
+  throw new GitHubAuthError(`gh 未登录，${ghLoginHint()}`, 'gh_logged_out');
 }
 
 export interface RemoteFile {
@@ -165,7 +167,7 @@ export class GitHubClient {
     if (!forceRefresh && this.cachedToken) return this.cachedToken;
     const getter = this.opts.getToken ?? defaultGetGhToken;
     const tok = (await getter()).trim();
-    if (!tok) throw new GitHubAuthError(`gh 未登录，${ghLoginHint()}`);
+    if (!tok) throw new GitHubAuthError(`gh 未登录，${ghLoginHint()}`, 'gh_logged_out');
     this.cachedToken = tok;
     return tok;
   }
@@ -206,17 +208,47 @@ export class GitHubClient {
     return { res, token: tok };
   }
 
-  async getUser(): Promise<{ login: string }> {
+  async getUser(): Promise<{ login: string; avatarUrl?: string }> {
     const { res, token } = await this.request(`${GITHUB_API}/user`, { method: 'GET' });
     if (!res.ok) {
       const detail = await readGitHubDetail(res);
+      if (res.status === 401) {
+        throw new GitHubAuthError(sanitizeGitHubError(githubStatusMessage(res.status, 'user', detail), token), 'gh_logged_out');
+      }
       throw new Error(sanitizeGitHubError(githubStatusMessage(res.status, 'user', detail), token));
     }
-    const j = (await res.json()) as { login?: unknown };
+    const j = (await res.json()) as { login?: unknown; avatar_url?: unknown };
     if (!j || typeof j.login !== 'string' || !j.login.trim()) {
       throw new Error('无法获取 GitHub 用户名');
     }
-    return { login: j.login.trim() };
+    const avatarUrl = typeof j.avatar_url === 'string' && j.avatar_url.trim() ? j.avatar_url.trim() : undefined;
+    return avatarUrl ? { login: j.login.trim(), avatarUrl } : { login: j.login.trim() };
+  }
+
+  /** 列出仓库目录内容（仓库为空或路径不存在时返回 null） */
+  async listContents(
+    fullName: string,
+    dirPath = '',
+  ): Promise<Array<{ name: string; path: string; type: string; sha: string }> | null> {
+    const suffix = dirPath ? `/${encodeContentsPath(dirPath)}` : '';
+    const url = `${GITHUB_API}/repos/${fullName}/contents${suffix}`;
+    const { res, token } = await this.request(url, { method: 'GET' });
+    if (res.status === 404) return null;
+    if (!res.ok) {
+      const detail = await readGitHubDetail(res);
+      throw new Error(sanitizeGitHubError(githubStatusMessage(res.status, 'contents', detail), token));
+    }
+    const j = (await res.json()) as unknown;
+    if (!Array.isArray(j)) return null;
+    const out: Array<{ name: string; path: string; type: string; sha: string }> = [];
+    for (const item of j) {
+      if (!item || typeof item !== 'object') continue;
+      const o = item as Record<string, unknown>;
+      if (typeof o.name === 'string' && typeof o.path === 'string' && typeof o.type === 'string' && typeof o.sha === 'string') {
+        out.push({ name: o.name, path: o.path, type: o.type, sha: o.sha });
+      }
+    }
+    return out;
   }
 
   async getRepo(fullName: string): Promise<RepoInfo | null> {

@@ -1,5 +1,8 @@
 // 邮件聚合核心服务：账号管理、聚合列表缓存与分页、搜索、正文解析与已读标记
+import fs from 'node:fs';
+import path from 'node:path';
 import { simpleParser, type AddressObject } from 'mailparser';
+import { formatHlc, type VaultService } from '../vault/index.js';
 import { HttpError } from '../workspaces.js';
 import {
   ImapPool,
@@ -12,7 +15,8 @@ import {
   toMailAddress,
   type ImapPoolOptions,
 } from './imap.js';
-import { MailStore } from './store.js';
+import { MailStore, type MailAccountStore } from './store.js';
+import { VAULT_CAT_MAIL_ACCOUNT, VaultMailStore } from './vaultStore.js';
 import type {
   ImapClientLike,
   MailAccount,
@@ -48,6 +52,8 @@ interface AccountCache {
 export interface MailServiceOptions extends ImapPoolOptions {
   dataDir: string;
   now?: () => number;
+  /** 可选通用加密存储 VaultService；启用后自动迁移并切换至 vault 后端 */
+  vault?: VaultService;
 }
 
 function parseAddressList(obj: AddressObject | AddressObject[] | undefined): MailAddress[] {
@@ -100,19 +106,119 @@ function isGmailAccount(account: ResolvedMailAccount, client: ImapClientLike): b
 }
 
 export class MailService {
-  readonly store: MailStore;
+  private readonly dataDir: string;
+  private readonly legacyStore: MailStore;
+  private _store: MailAccountStore;
+  private readonly vault: VaultService | null;
   private readonly pool: ImapPool;
   private readonly now: () => number;
   private readonly caches = new Map<string, AccountCache>();
+  private unsubVaultEnabled: (() => void) | null = null;
+  private unsubVaultChange: (() => void) | null = null;
+  private migrationPromise: Promise<void> | null = null;
 
   constructor(opts: MailServiceOptions) {
-    this.store = new MailStore(opts.dataDir);
+    this.dataDir = opts.dataDir;
+    this.legacyStore = new MailStore(opts.dataDir);
+    this._store = this.legacyStore;
+    this.vault = opts.vault ?? null;
     this.pool = new ImapPool({
       factory: opts.factory,
       idleTimeoutMs: opts.idleTimeoutMs,
       resolveProxy: opts.resolveProxy,
     });
     this.now = opts.now ?? (() => Date.now());
+
+    if (this.vault) {
+      this.unsubVaultEnabled = this.vault.onEnabled(() => this.onVaultEnabled());
+      this.unsubVaultChange = this.vault.onChange((cat, ids, origin) => {
+        if (cat !== VAULT_CAT_MAIL_ACCOUNT || origin !== 'remote') return;
+        for (const id of ids) {
+          this.caches.delete(id);
+          void this.pool.closeAccount(id).catch(() => {});
+        }
+      });
+    }
+  }
+
+  get store(): MailAccountStore {
+    return this._store;
+  }
+
+  /** vault 首次进入 enabled 时的迁移与切换（幂等、串行防重入） */
+  private onVaultEnabled(): Promise<void> {
+    if (!this.vault || !this.vault.isEnabled()) return Promise.resolve();
+    if (this._store instanceof VaultMailStore) return Promise.resolve();
+    if (this.migrationPromise) return this.migrationPromise;
+    this.migrationPromise = this.migrateAndSwitchToVault().finally(() => {
+      this.migrationPromise = null;
+    });
+    return this.migrationPromise;
+  }
+
+  private async migrateAndSwitchToVault(): Promise<void> {
+    const vault = this.vault;
+    if (!vault || !vault.isEnabled()) return;
+
+    if (!vault.getMeta('migrated_mail')) {
+      const accountsFile = path.join(this.dataDir, 'accounts.json');
+      const backupFile = `${accountsFile}.pre-vault`;
+      if (fs.existsSync(accountsFile) && !fs.existsSync(backupFile)) {
+        try {
+          fs.copyFileSync(accountsFile, backupFile);
+        } catch {
+          // 备份失败不阻塞切换
+        }
+      }
+
+      let legacyAccounts: ResolvedMailAccount[] = [];
+      try {
+        legacyAccounts = this.legacyStore.listResolved();
+      } catch {
+        legacyAccounts = [];
+      }
+
+      const existingAll = vault.list(VAULT_CAT_MAIL_ACCOUNT, { includeDeleted: true });
+      const existingIds = new Set(existingAll.map((r) => r.id));
+      const existingEmails = new Set<string>();
+      for (const r of existingAll) {
+        if (r.deleted) continue;
+        const em = typeof r.fields.email === 'string' ? r.fields.email.trim().toLowerCase() : '';
+        if (em) existingEmails.add(em);
+      }
+
+      for (const acc of legacyAccounts) {
+        if (existingIds.has(acc.id)) continue;
+        const normEmail = acc.email.trim().toLowerCase();
+        if (normEmail && existingEmails.has(normEmail)) continue;
+        if (normEmail) existingEmails.add(normEmail);
+        const ts = Number.isFinite(acc.createdAt) && acc.createdAt > 0 ? acc.createdAt : this.now();
+        vault.put(
+          VAULT_CAT_MAIL_ACCOUNT,
+          acc.id,
+          {
+            label: acc.label,
+            email: acc.email,
+            host: acc.host,
+            port: acc.port,
+            secure: acc.secure,
+            user: acc.user,
+            color: acc.color,
+            mailbox: acc.mailbox,
+            createdAt: acc.createdAt,
+            password: acc.password,
+          },
+          {
+            localFields: { proxy: acc.proxy },
+            hlcOverride: formatHlc(ts, 0, 'legacy'),
+          },
+        );
+      }
+
+      vault.setMeta('migrated_mail', new Date(this.now()).toISOString());
+    }
+
+    this._store = new VaultMailStore(vault);
   }
 
   /** 常见邮箱预设列表 */
@@ -486,6 +592,10 @@ export class MailService {
 
   /** 关闭所有 IMAP 连接 */
   async stop(): Promise<void> {
+    this.unsubVaultEnabled?.();
+    this.unsubVaultEnabled = null;
+    this.unsubVaultChange?.();
+    this.unsubVaultChange = null;
     await this.pool.closeAll();
   }
 }

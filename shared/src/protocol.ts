@@ -7,6 +7,7 @@ import type { EvolveSummary } from './evolve.ts';
 import type { TransferRecord } from './transfer.ts';
 import type { TailnetRemoteStatus } from './tailnet.ts';
 import type { TranslateState } from './translate.ts';
+import type { VaultChangedEvent } from './vault.ts';
 
 // ───────────── 基础数据 ─────────────
 
@@ -131,6 +132,8 @@ export interface CollabInfo {
   os?: string;
   /** 跨机协作信箱协议版本（支持信箱时为 1） */
   mailbox?: number;
+  /** 支持通用加密存储 vault 跨机同步与密钥下发时为 1 */
+  vault?: 1;
 }
 
 /** GET /api/collab/peers：可协同的机器 */
@@ -145,6 +148,8 @@ export interface CollabPeer {
   version?: string;
   workspace?: string;
   online: boolean;
+  /** 对端支持 vault 跨机同步时为 1 */
+  vault?: 1;
 }
 
 export interface CollabPeersResponse {
@@ -3112,6 +3117,8 @@ export type ServerMsg =
   | { t: 'translate.state'; state: TranslateState }
   /** 2FA 条目 / 分组 / 标签 / 同步状态变化：前端重新 GET /api/2fa/data */
   | { t: '2fa.changed' }
+  /** 通用加密存储 vault 数据或同步状态变化 */
+  | VaultChangedEvent
   | { t: 'context'; sessionId: string; usage: ContextUsage }
   /** 会话实际生效的设置（来自 control_request get_settings 的 applied）。ultracodeAvailable 为 true 时前端才显示 Ultracode 开关 */
   | { t: 'settings'; sessionId: string; applied: AppliedSettings }

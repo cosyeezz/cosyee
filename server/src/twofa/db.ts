@@ -5,6 +5,15 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import type { DatabaseSync as DatabaseSyncInstance } from 'node:sqlite';
 import { HttpError } from '../workspaces.js';
+import {
+  ENTRY_SORT_STEP,
+  parseTwoFaOptionalString as parseOptionalString,
+  parseTwoFaRequiredString as parseRequiredString,
+  parseTwoFaTagColor as parseTagColor,
+  parseTwoFaVersion as parseVersion,
+  twoFaDedupKey as dedupKey,
+  type TwoFaStore,
+} from './store.js';
 
 // 用 createRequire 加载 node:sqlite：兼容 Node 24、Vitest 2（Vite 5 未把 node:sqlite 列入内置表）以及 esbuild 打包
 const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite');
@@ -149,45 +158,7 @@ function rowToSnapshotTag(r: TagRow): SnapshotTag {
   return { ...rowToTag(r), deletedAt: r.deleted_at };
 }
 
-function parseVersion(raw: unknown): number {
-  const n = typeof raw === 'number' ? raw : typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : NaN;
-  if (!Number.isInteger(n) || n < 1) throw new HttpError(400, '缺少或非法的 version');
-  return n;
-}
-
-function parseTagColor(raw: unknown): TwoFaTagColor {
-  if (raw === undefined || raw === null || raw === '') return 'slate';
-  if (typeof raw === 'string' && (TWOFA_TAG_COLORS as readonly string[]).includes(raw)) {
-    return raw as TwoFaTagColor;
-  }
-  throw new HttpError(400, `不支持的标签颜色：${String(raw)}`);
-}
-
-function parseRequiredString(raw: unknown, label: string, maxLen: number): string {
-  if (typeof raw !== 'string') throw new HttpError(400, `缺少 ${label}`);
-  const s = raw.trim();
-  if (!s) throw new HttpError(400, `${label} 不能为空`);
-  if (s.length > maxLen) throw new HttpError(400, `${label} 不能超过 ${maxLen} 个字符`);
-  return s;
-}
-
-function parseOptionalString(raw: unknown, label: string, maxLen: number): string {
-  if (raw === undefined || raw === null) return '';
-  if (typeof raw !== 'string') throw new HttpError(400, `${label} 必须是字符串`);
-  const s = raw.trim();
-  if (s.length > maxLen) throw new HttpError(400, `${label} 不能超过 ${maxLen} 个字符`);
-  return s;
-}
-
-/** 条目手动排序的默认步长 */
-const ENTRY_SORT_STEP = 1024;
-
-/** 导入去重键：同 secret + issuer + account 视为重复（正式导入与预览共用） */
-function dedupKey(e: { secret: string; issuer: string; account: string }): string {
-  return `${e.secret}\0${e.issuer}\0${e.account}`;
-}
-
-export class TwoFaDb {
+export class TwoFaDb implements TwoFaStore {
   private readonly db: DatabaseSyncInstance;
   private closed = false;
 
@@ -307,6 +278,16 @@ export class TwoFaDb {
         // 忽略回滚失败
       }
       throw e;
+    }
+  }
+
+  /** 将 WAL 刷回主库文件，便于迁移前安全备份 2fa.db */
+  checkpoint(): void {
+    if (this.closed) return;
+    try {
+      this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+    } catch {
+      // 忽略 checkpoint 失败（如只读场景）
     }
   }
 

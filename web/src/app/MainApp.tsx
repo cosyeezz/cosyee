@@ -102,6 +102,7 @@ import { writeSessionDraft } from '../ui/composer/draft';
 import { rewriteEvolve, withLocalCommands } from '../ui/composer/slash';
 import { carrySketchEdits } from '../ui/sketch/sketchEdits';
 import { TransferNotice } from '../ui/transfer/TransferNotice';
+import { VaultHost } from '../ui/vault/VaultHost';
 import { useEvolveFeed } from '../ui/evolve/useEvolveFeed';
 import { BootSkeleton, ContextSkeleton } from './BootSkeleton';
 import { draftDir, runStartInNewSession } from './startInNewSession';
@@ -3642,6 +3643,7 @@ export function MainApp() {
         </Suspense>
       )}
       <TransferNotice suppressed={filesOpen} onOpen={openFiles} />
+      <VaultHost />
     </DelegateContext.Provider>
     </FlowMetaContext.Provider>
     </FilesContext.Provider>

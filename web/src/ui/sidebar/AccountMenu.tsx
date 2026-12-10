@@ -28,9 +28,12 @@ import { ModelMapDialog, type ModelMapDialogProps } from './ModelMapDialog';
 import { AccountManager, type AddDialogKind } from './AccountManager';
 import type { KiroBalanceState, QuotaState } from './AccountQuota';
 import {
-  agyTitle, Avatar, claudeKind, claudeUsable, codebuddyTitle, codexPlan, codexTitle, dshTitle, entryTitle, piPlan, piTitle, loginPending, msg, type ClaudeKind,
+  agyTitle, claudeKind, claudeUsable, codebuddyTitle, codexPlan, codexTitle, dshTitle, entryTitle, piPlan, piTitle, loginPending, msg, type ClaudeKind,
 } from './accountParts';
-import { QuotaBoard, QuotaBoardFoot } from './QuotaBoard';
+import { AccountFace } from './AccountFace';
+import { QuotaBoard, QuotaBoardFoot, VaultBoardFoot } from './QuotaBoard';
+import { openVaultDialog, useVaultStatus } from '../../core/vault/store';
+import { vaultTone } from '../vault/vaultTone';
 import { boardUpdatedAt, buildBoard } from './quotaBoardData';
 import { useDismiss } from './useDismiss';
 
@@ -77,6 +80,7 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
   const [open, setOpen] = useState(initialOpen);
   /** 管理账号面板 */
   const [manage, setManage] = useState(false);
+  const vaultStatus = useVaultStatus();
   const [data, setData] = useState<AccountList | null>(null);
   const [agyData, setAgyData] = useState<AgyAccountList | null>(null);
   const [codexData, setCodexData] = useState<CodexAccountList | null>(null);
@@ -954,6 +958,7 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
     codebuddy: codebuddyData?.installed ? codebuddyList : null,
     dsh: dshData?.installed ? dshList : null,
   });
+  const vaultRow = vaultStatus ? vaultTone(vaultStatus) : null;
   const hasAnyAccount = list.length + agyList.length + codexList.length + codebuddyList.length + dshList.length + piList.length > 0;
   const openManage = () => {
     close();
@@ -1004,20 +1009,7 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
         aria-haspopup="true"
         aria-expanded={open}
       >
-        {account ? (
-          <>
-            <Avatar title={account.name} loggedIn />
-            <span className="cz-sidebar__account-text">
-              <span className="cz-sidebar__account-name">{account.name}</span>
-              {account.plan && <span className="cz-sidebar__account-plan">{account.plan}</span>}
-            </span>
-          </>
-        ) : (
-          <>
-            <Avatar title="" loggedIn={false} />
-            <span className="cz-sidebar__account-text cz-sidebar__account-text--muted">未登录</span>
-          </>
-        )}
+        <AccountFace account={account} />
         <span className={`cz-sidebar__account-chev${open ? ' is-open' : ''}`} aria-hidden="true">
           <Icon name="chevron-up" size={14} />
         </span>
@@ -1054,7 +1046,21 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
                 </div>
               )
             }
-            footer={<QuotaBoardFoot onClick={openManage} />}
+            footer={
+              <>
+                {vaultRow && (
+                  <VaultBoardFoot
+                    tone={vaultRow.tone}
+                    state={vaultRow.short}
+                    onClick={() => {
+                      close();
+                      openVaultDialog();
+                    }}
+                  />
+                )}
+                <QuotaBoardFoot onClick={openManage} />
+              </>
+            }
           />
         </div>
       )}

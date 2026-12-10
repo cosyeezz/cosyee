@@ -6,6 +6,8 @@ import {
   MailService,
   MailStore,
   MAIL_COLOR_PALETTE,
+  VaultMailStore,
+  VAULT_CAT_MAIL_ACCOUNT,
   decodeMessageId,
   decryptString,
   encodeMessageId,
@@ -17,6 +19,9 @@ import {
   resolveMailProxy,
   type ImapClientLike,
 } from './index.js';
+import { VaultService } from '../vault/service.js';
+import { MemoryVaultKeystore } from '../vault/keystore.js';
+import { FakeVaultGitHub } from '../vault/testHelpers.js';
 
 let tmpDir: string;
 
@@ -480,5 +485,186 @@ describe('MailService (假 IMAP 客户端)', () => {
     expect(testSpy).not.toHaveBeenCalled();
 
     await svc.stop();
+  });
+});
+
+describe('VaultMailStore & MailService vault 迁移', () => {
+  async function createEnabledVault(dir: string, gh: FakeVaultGitHub, deviceId = 'devA'): Promise<VaultService> {
+    const vault = new VaultService({
+      dir: () => path.join(dir, 'vault'),
+      deviceId,
+      keystore: new MemoryVaultKeystore(),
+      fetch: gh.fetch,
+      getToken: async () => 'gho_test_mail_vault',
+      intervalMs: 0,
+      debounceMs: 10,
+      snapshotIntervalMs: 0,
+    });
+    await vault.start();
+    await vault.setupBegin();
+    await vault.setupConfirm(true);
+    return vault;
+  }
+
+  it('VaultMailStore CRUD、留空密码保持原值、proxy 存 localFields', async () => {
+    const gh = new FakeVaultGitHub();
+    const vault = await createEnabledVault(tmpDir, gh);
+    try {
+      const store = new VaultMailStore(vault);
+      const a1 = await store.create({
+        email: 'alice@gmail.com',
+        host: 'imap.gmail.com',
+        port: 993,
+        secure: true,
+        password: 'secret-pw-1',
+        proxy: 'http://127.0.0.1:7890',
+      });
+      expect(a1.color).toBe(MAIL_COLOR_PALETTE[0]);
+      expect(a1.proxy).toBe('http://127.0.0.1:7890');
+      expect((a1 as any).password).toBeUndefined();
+
+      // 验证 proxy 存在 localFields，而不是同步 fields 里
+      const raw = vault.get(VAULT_CAT_MAIL_ACCOUNT, a1.id)!;
+      expect(raw.localFields.proxy).toBe('http://127.0.0.1:7890');
+      expect(raw.fields.proxy).toBeUndefined();
+      expect(raw.fields.password).toBe('secret-pw-1');
+
+      // 读出明文密码
+      expect(store.getResolved(a1.id)?.password).toBe('secret-pw-1');
+
+      // 更新 label 且密码留空，保留旧密码；修改 proxy
+      await store.update(a1.id, { label: '工作邮箱', password: '', proxy: 'none' });
+      expect(store.get(a1.id)?.label).toBe('工作邮箱');
+      expect(store.get(a1.id)?.proxy).toBe('none');
+      expect(store.getResolved(a1.id)?.password).toBe('secret-pw-1');
+
+      // 删除
+      expect(await store.remove(a1.id)).toBe(true);
+      expect(store.list()).toHaveLength(0);
+    } finally {
+      vault.dispose();
+    }
+  });
+
+  it('MailService 在 vault 启用时备份 accounts.json、迁移明文到 vault、幂等且响应远端变更清缓存关连接', async () => {
+    const gh = new FakeVaultGitHub();
+    const mailDir = path.join(tmpDir, 'mail');
+
+    // 先用旧 MailStore 写入加密账号
+    const legacy = new MailStore(mailDir);
+    const oldAcc = await legacy.create({
+      email: 'legacy@qq.com',
+      label: '旧QQ',
+      host: 'imap.qq.com',
+      port: 993,
+      secure: true,
+      password: 'legacy-auth-code',
+      proxy: 'http://127.0.0.1:1080',
+    });
+
+    const keystoreA = new MemoryVaultKeystore();
+    const vault = new VaultService({
+      dir: () => path.join(tmpDir, 'vault'),
+      deviceId: 'devA',
+      keystore: keystoreA,
+      fetch: gh.fetch,
+      getToken: async () => 'gho_test_mail_migrate',
+      intervalMs: 0,
+      debounceMs: 10,
+      snapshotIntervalMs: 0,
+    });
+    await vault.start();
+
+    let createdClients = 0;
+    const svc = new MailService({
+      dataDir: mailDir,
+      vault,
+      resolveProxy: async () => undefined,
+      factory: () => {
+        createdClients++;
+        return new FakeImapClient({
+          uidValidity: 30n,
+          messages: [
+            { uid: 1, subject: 'Hello', from: { name: 'X', address: 'x@x.com' }, date: new Date('2026-01-01T00:00:00Z'), flags: new Set(), size: 100 },
+          ],
+        });
+      },
+    });
+
+    try {
+      // 启用 vault 触发迁移
+      await vault.setupBegin();
+      await vault.setupConfirm(true);
+      // 等待 onEnabled 异步回调完成迁移
+      for (let i = 0; i < 50 && !vault.getMeta('migrated_mail'); i++) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+
+      // 备份文件存在，原文件未删
+      expect(fs.existsSync(path.join(mailDir, 'accounts.json.pre-vault'))).toBe(true);
+      expect(fs.existsSync(path.join(mailDir, 'accounts.json'))).toBe(true);
+      expect(vault.getMeta('migrated_mail')).toBeTruthy();
+
+      // 数据已迁入 vault 且密码为明文字段（由 vault 加密）
+      const rec = vault.get(VAULT_CAT_MAIL_ACCOUNT, oldAcc.id);
+      expect(rec).not.toBeNull();
+      expect(rec!.fields.email).toBe('legacy@qq.com');
+      expect(rec!.fields.password).toBe('legacy-auth-code');
+      expect(rec!.localFields.proxy).toBe('http://127.0.0.1:1080');
+
+      // 列表走 vault 后端，且建立缓存与连接
+      expect(svc.listAccounts()).toHaveLength(1);
+      const list1 = await svc.listMessages();
+      expect(list1.items).toHaveLength(1);
+      expect(createdClients).toBe(1);
+
+      // 模拟远端推送更新同一账号 -> 触发 onChange(origin='remote') 清缓存并关闭旧连接
+      const wire = vault.list(VAULT_CAT_MAIL_ACCOUNT);
+      expect(wire).toHaveLength(1);
+      // 构造一条更新的远端记录通过 vault 合并进去（通过第二个设备 B 或直接同步）
+      const keyBuf = (await keystoreA.load())!;
+      const keystoreB = new MemoryVaultKeystore();
+      await keystoreB.save(keyBuf);
+      const vaultB = new VaultService({
+        dir: () => path.join(tmpDir, 'vault-b'),
+        deviceId: 'devB',
+        keystore: keystoreB,
+        fetch: gh.fetch,
+        getToken: async () => 'gho_test_mail_migrate',
+        intervalMs: 0,
+        debounceMs: 10,
+        snapshotIntervalMs: 0,
+      });
+      await vaultB.start();
+      await vaultB.syncNow();
+      vaultB.put(VAULT_CAT_MAIL_ACCOUNT, oldAcc.id, {
+        ...rec!.fields,
+        label: '远端改名',
+      });
+      await vaultB.syncNow();
+      vaultB.dispose();
+
+      // A 拉取远端更新 -> 触发 onChange(origin='remote') -> 缓存失效 + 连接关闭
+      await vault.syncNow();
+      expect(svc.listAccounts()[0]!.label).toBe('远端改名');
+
+      // 再次拉取列表，因为缓存被清空且连接被关闭，会重新建立 IMAP 客户端
+      await svc.listMessages();
+      expect(createdClients).toBe(2);
+
+      // 幂等性：重新构造 MailService，不重复导入
+      const svc2 = new MailService({
+        dataDir: mailDir,
+        vault,
+        resolveProxy: async () => undefined,
+        factory: () => new FakeImapClient({ uidValidity: 30n, messages: [] }),
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      expect(svc2.listAccounts()).toHaveLength(1);
+      await svc2.stop();
+    } finally {
+      await svc.stop();
+      vault.dispose();
+    }
   });
 });

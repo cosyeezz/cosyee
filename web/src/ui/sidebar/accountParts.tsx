@@ -142,15 +142,22 @@ export function claudeUsable(a: AccountEntry, now: number): boolean {
   return !(claudeKind(a) === 'claude' && a.loginExpiresAt != null && a.loginExpiresAt <= now);
 }
 
-/** 头像：名字首字母 + 由名字算出的渐变底色；没登录是虚线空圈 */
-export function Avatar({ title, loggedIn, size = 'md' }: { title: string; loggedIn: boolean; size?: 'xs' | 'sm' | 'md' }) {
+/**
+ * 头像：名字首字母 + 由名字算出的渐变底色；没登录是虚线空圈。
+ * imageUrl：有图时盖在首字母上（加载失败退回首字母）；dot：右下角红点（如保险箱同步连续失败）。
+ */
+export function Avatar({ title, loggedIn, size = 'md', imageUrl, dot }: { title: string; loggedIn: boolean; size?: 'xs' | 'sm' | 'md'; imageUrl?: string; dot?: boolean }) {
+  const [broken, setBroken] = useState<string | null>(null);
+  const showImg = loggedIn && !!imageUrl && broken !== imageUrl;
   return (
     <span
-      className={`cz-sidebar__avatar cz-sidebar__avatar--${size}${loggedIn ? '' : ' cz-sidebar__avatar--empty'}`}
+      className={`cz-sidebar__avatar cz-sidebar__avatar--${size}${loggedIn ? '' : ' cz-sidebar__avatar--empty'}${showImg ? ' has-img' : ''}`}
       style={loggedIn ? ({ '--av': avatarColor(title) } as CSSProperties) : undefined}
       aria-hidden="true"
     >
       {loggedIn ? avatarInitial(title) : '?'}
+      {showImg && <img className="cz-sidebar__avatar-img" src={imageUrl} alt="" draggable={false} onError={() => setBroken(imageUrl!)} />}
+      {dot && <span className="cz-sidebar__avatar-dot" />}
     </span>
   );
 }

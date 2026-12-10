@@ -1,0 +1,142 @@
+/* 保险箱对话框：沿用账号对话框外壳（cz-acct-dlg），这里只补标题区、恢复码、概况与文件列表 */
+.cz-vault-dlg { gap: var(--sp-4); }
+
+/* 标题区：圆角图标块 + 标题 + 一行状态（点 + 文字） */
+.cz-vault-head { display: flex; align-items: center; gap: var(--sp-3); }
+.cz-vault-head__ic {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border-radius: var(--r-md);
+  background: color-mix(in srgb, var(--accent) 10%, var(--bg-elev));
+  box-shadow: inset 0 0 0 1px var(--border), var(--mat-hi);
+  color: var(--text);
+}
+.cz-vault-head__text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.cz-vault-head__state {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--fs-xs);
+  color: var(--text-3);
+  min-width: 0;
+}
+.cz-vault-head__state > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.cz-vault-body { display: flex; flex-direction: column; gap: var(--sp-3); animation: cz-vault-swap 160ms var(--ease-out); }
+@keyframes cz-vault-swap { from { opacity: 0; transform: translateY(2px); } }
+.cz-vault-body b { color: var(--text); font-weight: 600; }
+
+/* 恢复码：等宽字体分组，4 组一行；最后一组是校验码，字色略淡 */
+.cz-vault-codebox {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  padding: var(--sp-3);
+  border-radius: var(--r-md);
+  background: var(--bg-input);
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+.cz-vault-code {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px var(--sp-2);
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: var(--fs-md);
+  letter-spacing: .08em;
+  color: var(--text);
+  user-select: all;
+}
+.cz-vault-code__g { text-align: center; }
+.cz-vault-code__g.is-check { color: var(--text-3); }
+.cz-vault-codebox__foot { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2); }
+.cz-vault-codebox__note { font-size: var(--fs-xs); color: var(--text-3); }
+
+.cz-vault-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: var(--ctl-sm);
+  padding: 0 var(--sp-2);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-pill);
+  background: var(--bg-elev);
+  color: var(--text-2);
+  font: inherit;
+  font-size: var(--fs-xs);
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), transform 120ms var(--ease-out);
+}
+.cz-vault-copy:hover { background: var(--bg-hover); color: var(--text); }
+.cz-vault-copy:active { transform: scale(.96); }
+
+.cz-vault-saved { align-self: flex-start; }
+
+.cz-vault-input { flex: none; font-family: var(--font-mono, ui-monospace, monospace); letter-spacing: .04em; }
+
+/* gh 安装 / 登录引导：命令放在等宽块里，右下角复制 */
+.cz-vault-hint {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: var(--sp-2);
+  padding: var(--sp-2) var(--sp-3);
+  border-radius: var(--r-md);
+  background: var(--bg-input);
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+.cz-vault-hint__text {
+  align-self: stretch;
+  margin: 0;
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: var(--fs-xs);
+  line-height: 1.6;
+  color: var(--text-2);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* 键值概况：左键名淡色，右值可省略 */
+.cz-vault-facts { margin: 0; display: flex; flex-direction: column; gap: var(--sp-1); }
+.cz-vault-facts__row { display: flex; gap: var(--sp-3); font-size: var(--fs-sm); min-width: 0; }
+.cz-vault-facts__row dt { flex: none; width: 5em; color: var(--text-3); }
+.cz-vault-facts__row dd { margin: 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
+
+/* 同步文件：一行一个，点 + 名称 + 右侧时间或错误 */
+.cz-vault-files { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
+.cz-vault-file {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  height: var(--ctl-lg);
+  padding: 0 var(--sp-2);
+  border-radius: var(--r-sm);
+  background: color-mix(in srgb, var(--bg-elev) 60%, transparent);
+  font-size: var(--fs-sm);
+}
+.cz-vault-file__name { flex: none; color: var(--text); }
+.cz-vault-file__meta { flex: 1 1 auto; min-width: 0; text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-3); font-size: var(--fs-xs); }
+
+/* 文字链接式次要入口（输入恢复码） */
+.cz-vault-link {
+  align-self: flex-start;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text-2);
+  font: inherit;
+  font-size: var(--fs-sm);
+  text-decoration: underline;
+  text-decoration-color: var(--border-strong);
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+.cz-vault-link:hover { color: var(--text); text-decoration-color: currentColor; }
+
+/* 主按钮里图标 + 文字 */
+.cz-vault-primary { display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
+.cz-vault-spin { animation: cz-vault-spin 900ms linear infinite; }
+@keyframes cz-vault-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .cz-vault-spin, .cz-vault-body { animation: none; } }

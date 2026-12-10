@@ -6,6 +6,7 @@ import type { CSSProperties, PointerEvent, ReactNode } from 'react';
 import { BrandIcon } from '../icons/BrandIcon';
 import { Icon } from '../icons/Icon';
 import { IconButton } from '../kit/IconButton';
+import { StatusDot, type StatusDotTone } from '../kit/StatusDot';
 import { remainTone } from './AccountQuota';
 import { formatAbsoluteTime, formatRelativeTime } from './formatTime';
 import { ActiveMark, planChip } from './accountParts';
@@ -141,6 +142,21 @@ export function QuotaBoardFoot({ onClick }: { onClick: () => void }) {
     <button type="button" className="cz-qb-foot cz-acct-manage" onPointerMove={spot} onClick={onClick}>
       <Icon name="users" size={15} />
       <span>管理账号</span>
+      <Icon name="chevron-right" size={14} />
+    </button>
+  );
+}
+
+/** 底部「保险箱」行：右侧一个状态点 + 短状态，点开保险箱对话框 */
+export function VaultBoardFoot({ tone, state, onClick }: { tone: StatusDotTone; state: string; onClick: () => void }) {
+  return (
+    <button type="button" className="cz-qb-foot cz-qb-foot--vault" onPointerMove={spot} onClick={onClick}>
+      <Icon name="lock" size={15} />
+      <span>保险箱</span>
+      <em className="cz-qb-foot__state">
+        <StatusDot tone={tone} />
+        {state}
+      </em>
       <Icon name="chevron-right" size={14} />
     </button>
   );

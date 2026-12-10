@@ -1,0 +1,6 @@
+/* 保险箱同步告警提示：沿用 EvolveToast，位置在文件提示之上，图标换成危险色 */
+.cz-evolve-toast.cz-vault-notice { bottom: 104px; }
+.cz-vault-notice__ico.cz-evolve-toast__ico {
+  background: color-mix(in srgb, var(--danger) 16%, transparent);
+  color: var(--danger);
+}

@@ -57,6 +57,7 @@ import { TranslateInputError, type TranslateService } from './translate/service.
 import { MAX_STT_SECONDS, SpeechNotReady } from './speech/index.js';
 import type { Trash } from './trash.js';
 import { TWOFA_IMPORT_BODY_LIMIT, TwoFaConflictError, type TwoFaService } from './twofa/index.js';
+import { handleVaultRoute, type VaultService } from './vault/index.js';
 import { VideoFailure, type FrameMode, type InspectOptions, type VideoApi, type ZoomRequest } from './video/api.js';
 import type { PlatformGate } from './video/gate.js';
 import { ACCOUNT_ID_RE, ROUTE_ACCOUNT_RE, type StateStore, type Workspaces } from './workspaces.js';
@@ -170,6 +171,8 @@ export interface HttpDeps {
   translate?: Pick<TranslateService, 'state' | 'setConfig' | 'handle' | 'removeEntry'>;
   /** 2FA 保管库与 GitHub 同步（见 twofa/）；不传则 /api/2fa 接口 404 */
   twoFa?: TwoFaService;
+  /** 通用加密存储 vault（见 vault/）；不传则 /api/vault 接口 404 */
+  vault?: VaultService;
   /** 邮件聚合只读服务（见 mail/）；不传则 /api/mail 接口 404 */
   mail?: MailService;
   /** 工具箱测试地址服务（见 address/）；不传则 /api/address 接口 404 */
@@ -2522,6 +2525,7 @@ export function createHandler(deps: HttpDeps) {
         defaults: deps.store.state.defaults ?? { model: 'sonnet', effort: 'medium' },
         os: collabPlatformOs(),
         mailbox: 1,
+        vault: 1,
       };
       return sendJson(res, 200, info);
     }
@@ -2532,6 +2536,11 @@ export function createHandler(deps: HttpDeps) {
       if (!env) throw new HttpError(400, '邮件格式无效');
       const allowed = await verifyMailSource(req.socket.remoteAddress, env.from, deps.collabPeers);
       if (!allowed) throw new HttpError(403, '来源机器 IP 校验未通过');
+      if (env.type.startsWith('vault.')) {
+        if (!deps.vault) throw new HttpError(403, '未启用 vault 来源核对');
+        const whoisOk = await deps.vault.verifyMailWhois(req.socket.remoteAddress);
+        if (!whoisOk) throw new HttpError(403, 'vault 邮件来源 whois 核对未通过');
+      }
       const out = deps.collabMailbox.receive(env);
       return sendJson(res, 200, out.dup ? { ok: true, dup: true } : { ok: true });
     }
@@ -3113,6 +3122,9 @@ export function createHandler(deps: HttpDeps) {
     if (p === '/api/codebuddy/gateway' || p.startsWith('/api/codebuddy/gateway/')) return codebuddyGatewayRoutes(req, res, method, p, q);
     if (deps.browser && (p === '/api/browser' || p.startsWith('/api/browser/'))) return browserRoutes(req, res, method, p, deps.browser);
     if (p === '/api/2fa' || p.startsWith('/api/2fa/')) return twoFaRoutes(req, res, method, p, q);
+    if (p === '/api/vault' || p.startsWith('/api/vault/')) {
+      return handleVaultRoute(req, res, method, p, deps.vault, { readJson, sendJson });
+    }
     if (p === '/api/mail' || p.startsWith('/api/mail/')) return mailRoutes(req, res, method, p, q);
     if (p === '/api/address' || p.startsWith('/api/address/')) return addressRoutes(req, res, method, p, q);
 

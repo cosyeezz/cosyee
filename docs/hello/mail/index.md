@@ -1,1 +1,1 @@
-- 多邮箱 IMAP 聚合只读：凭据 AES-256-GCM 加密落盘、ImapFlow 懒连接池与代理、聚合列表/搜索/正文/已读标记、HTTP 与 Agent 接口、内置技能 `cosyee:mail` → inbox.md；工具箱「邮件」面板（三栏聚合收件箱、沙箱正文、账号管理）→ inbox.md
+- 多邮箱 IMAP 聚合只读：凭据 AES-256-GCM 加密落盘及 vault 迁移同步、ImapFlow 懒连接池与本机代理隔离、聚合列表/搜索/正文/已读标记、HTTP 与 Agent 接口、内置技能 `cosyee:mail` → inbox.md；工具箱「邮件」面板（三栏聚合收件箱、沙箱正文、账号管理）→ inbox.md

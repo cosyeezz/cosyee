@@ -9,7 +9,7 @@ import { scheduleIdle } from '../../core/idle';
 import { lazyRetry } from '../../core/lazyRetry';
 import { ErrorBoundary } from '../kit';
 import { Icon } from '../icons/Icon';
-import { avatarColor, avatarInitial } from './avatar';
+import { AccountFace } from './AccountFace';
 import { ConfirmActionButton, useDeletePreview } from './ActionButtons';
 
 const loadAccountMenu = () => import('./AccountMenu');
@@ -428,32 +428,7 @@ function LazyAccountMenu({ account, version, remote }: { account: Account | null
         aria-haspopup="true"
         aria-expanded={false}
       >
-        {account ? (
-          <>
-            <span
-              className="cz-sidebar__avatar cz-sidebar__avatar--md"
-              style={{ '--av': avatarColor(account.name) } as CSSProperties}
-              aria-hidden="true"
-            >
-              {avatarInitial(account.name)}
-            </span>
-            <span className="cz-sidebar__account-text">
-              <span className="cz-sidebar__account-name">{account.name}</span>
-              {failed ? (
-                <span className="cz-sidebar__account-plan cz-sidebar__account-plan--error">加载失败，点击重试</span>
-              ) : (
-                account.plan && <span className="cz-sidebar__account-plan">{account.plan}</span>
-              )}
-            </span>
-          </>
-        ) : (
-          <>
-            <span className="cz-sidebar__avatar cz-sidebar__avatar--md cz-sidebar__avatar--empty" aria-hidden="true">?</span>
-            <span className="cz-sidebar__account-text cz-sidebar__account-text--muted">
-              {failed ? <span className="cz-sidebar__account-plan--error">加载失败，点击重试</span> : '未登录'}
-            </span>
-          </>
-        )}
+        <AccountFace account={account} failed={!!failed} />
         <span className="cz-sidebar__account-chev" aria-hidden="true">
           <Icon name="chevron-up" size={14} />
         </span>

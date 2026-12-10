@@ -68,7 +68,18 @@ function generateId(): string {
   return crypto.randomBytes(6).toString('base64url');
 }
 
-export class MailStore {
+/** 邮箱账号存储接口：旧实现为 MailStore（accounts.json + 本机密钥），新实现为 VaultMailStore（加密 vault） */
+export interface MailAccountStore {
+  list(): MailAccount[];
+  get(id: string): MailAccount | null;
+  getResolved(id: string): ResolvedMailAccount | null;
+  listResolved(): ResolvedMailAccount[];
+  create(input: MailAccountInput): Promise<MailAccount>;
+  update(id: string, patch: Partial<MailAccountInput>): Promise<MailAccount>;
+  remove(id: string): Promise<boolean>;
+}
+
+export class MailStore implements MailAccountStore {
   private readonly dir: string;
   private readonly keyFile: string;
   private readonly accountsFile: string;

@@ -11,7 +11,10 @@ export type MailType =
   | 'task.status'
   | 'task.result'
   | 'session.msg'
-  | 'session.msg.failed';
+  | 'session.msg.failed'
+  | 'vault.change'
+  | 'vault.key.request'
+  | 'vault.key.grant';
 export type CollabRole = 'out' | 'in';
 export type TurnState = 'sent' | 'queued' | 'running' | 'done' | 'error' | 'cancelled';
 

@@ -24,7 +24,8 @@ paths:
 - **信箱核心**（`server/src/collab/mailbox.ts`）：
   - 发件箱按对端机器一条 FIFO 串行 `POST /api/collab/mail`，保证 `task.new → task.append → task.cancel` 不乱序；失败按 `1/2/5/15/30/60s` 封顶无限退避；`CollabPeers.onPeerOnline` 上线回调和启动时立即冲刷；对方回 404 标永久失败并报错「对方版本过旧，不支持跨机信箱」；回 400（信封校验不过，多半是旧版不认识新邮件类型）也标永久失败，报「对方拒收（HTTP 400）…」。
   - 收件箱按 `POST /api/collab/mail` 校验来源 IP（tailnet 或本机回环，且匹配 `from` 机器在 `CollabPeers` 解析出的 IP，未命中/不匹配强制刷新一次，否则 403），`INSERT OR IGNORE` 写盘成功才回 200（重复带 `dup: true`），再串行异步分发；启动时重分发 `processed_at` 为空的邮件。
-  - `/api/collab/info` 暴露 `mailbox: 1` 能力标记。
+  - `/api/collab/info` 暴露 `mailbox: 1` 与 `vault: 1` 能力标记（`CollabPeer` 同步透传 `vault?: 1`）。
+  - `vault.*` 邮件（`vault.change`、`vault.key.request`、`vault.key.grant`）：`POST /api/collab/mail` 在 `verifyMailSource` 之后额外做 tailscale whois 核对（不通过回 403）；发件箱超过 7 天直接 `markMailOutFailed`（由 GitHub 兜底）；禁止本机自投。
   - 处理器可返回 `'retry'` 表示临时失败：邮件保持未处理，30s 后（`redispatchMs`）或下次分发 / 启动时重试。`receiveLocal` 让本机发给本机的邮件走同一套入箱去重；`enqueue` 可传固定邮件 id。
   - 会话间消息类型 `session.msg` / `session.msg.failed` 由 `server/src/collab/sessionMsg.ts` 处理，404 / 400 永久失败经 `onDeliveryFailed` 给发送方会话插入失败通知，见 session-send.md。
 - **B 侧执行器**（`server/src/collab/executor.ts`）：消费 `task.new` / `task.append` / `task.cancel`；消息正文直传不拼信封头；调用 `Manager.startPeerTurn`（内部以 `source: 'peer'` 发出 `cosyee_user`） / `cancelPeerTurn` 并挂 `setPeerTurnListener`（只对 peer 会话触发）；角色说明由 `Runner` 通过 `--append-system-prompt` 注入（`peerPrompt` 不一致且进程空闲时自动重建）；历史接口由 `collab_turn.msg_id` 经 `peerMsgIds` 标记跨机轮次（前端 `Turn.fromPeer` + 会话 `peer` 渲染跨机气泡，旧消息仍用 `parsePeerHeader` 兼容）；轮结束从 `sessions.detail(..., { full: true })` 取 `lastReplyFull`、用 `ClaudeUsageAdapter` 汇总用量并回发 `task.result`；启动扫描补发已空闲 `running` 轮的结果并调用 `deliverPeerQueue` 补投 `queued` 轮。

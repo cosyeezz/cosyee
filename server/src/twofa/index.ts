@@ -3,11 +3,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { cosyeeHome } from '../paths.js';
+import { defaultCategories, formatHlc, type VaultService } from '../vault/index.js';
 import { HttpError } from '../workspaces.js';
 import { decryptSnapshot, decodeKey, encodeKey, encryptSnapshot, generateKey } from './crypto.js';
 import { TwoFaDb } from './db.js';
 import { GitHubClient, ShaConflictError, sanitizeGitHubError } from './github.js';
 import { mergeSnapshots } from './merge.js';
+import type { TwoFaStore } from './store.js';
 import { generateTotp, parseImportText } from './totp.js';
 import {
   TwoFaConflictError,
@@ -20,6 +22,12 @@ import {
   type TwoFaTag,
   type TwoFaUsage,
 } from './types.js';
+import {
+  VAULT_CAT_2FA_ENTRY,
+  VAULT_CAT_2FA_GROUP,
+  VAULT_CAT_2FA_TAG,
+  VaultTwoFaStore,
+} from './vaultStore.js';
 
 export { TwoFaConflictError } from './types.js';
 export type {
@@ -40,6 +48,8 @@ export { mergeSnapshots, snapshotsEqual } from './merge.js';
 export { base32Decode, generateTotp, normalizeBase32Secret, parseImportText } from './totp.js';
 export { GitHubClient, ShaConflictError, sanitizeGitHubError } from './github.js';
 export { TwoFaDb } from './db.js';
+export type { TwoFaStore } from './store.js';
+export { VaultTwoFaStore } from './vaultStore.js';
 
 /** 置顶在前，其余按手动排序值升序（listEntries 已按 sort 排序，Array.sort 稳定） */
 function byPinnedThenSort(entries: TwoFaEntry[]): TwoFaEntry[] {
@@ -174,6 +184,8 @@ export interface TwoFaServiceOptions {
   intervalMs?: number;
   /** 是否允许在本地全空时启动自动探测远端仓库恢复（默认非测试环境启用） */
   autoDiscover?: boolean;
+  /** 可选通用加密存储 VaultService；启用后自动迁移并切换至 vault 后端 */
+  vault?: VaultService;
 }
 
 export interface AgentCodeMatch {
@@ -195,11 +207,19 @@ export interface AgentSetupResult {
 
 export class TwoFaService {
   private readonly db: TwoFaDb;
+  private readonly dbPath: string;
   private readonly gh: GitHubClient;
+  private readonly vault: VaultService | null;
   private readonly nowFn: () => Date;
   private readonly debounceMs: number;
   private readonly intervalMs: number;
   private readonly autoDiscover: boolean;
+
+  private vaultStore: VaultTwoFaStore | null = null;
+  private useVault = false;
+  private unsubVaultEnabled: (() => void) | null = null;
+  private unsubVaultChange: (() => void) | null = null;
+  private migrationPromise: Promise<void> | null = null;
 
   private syncChain: Promise<void> = Promise.resolve();
   private syncing = false;
@@ -212,8 +232,182 @@ export class TwoFaService {
     this.debounceMs = opts.debounceMs ?? DEFAULT_DEBOUNCE_MS;
     this.intervalMs = opts.intervalMs ?? DEFAULT_SYNC_INTERVAL_MS;
     this.autoDiscover = opts.autoDiscover ?? (!process.env.VITEST || Boolean(opts.getToken && opts.fetch));
-    this.db = new TwoFaDb(path.join(this.dir(), '2fa.db'), this.nowFn);
+    this.dbPath = path.join(this.dir(), '2fa.db');
+    this.db = new TwoFaDb(this.dbPath, this.nowFn);
     this.gh = new GitHubClient({ fetch: opts.fetch, getToken: opts.getToken });
+    this.vault = opts.vault ?? null;
+    if (this.vault) {
+      this.unsubVaultEnabled = this.vault.onEnabled(() => this.onVaultEnabled());
+      this.unsubVaultChange = this.vault.onChange((cat, _ids, origin) => {
+        if (cat.startsWith('2fa.') && origin === 'remote') {
+          this.notify();
+        }
+      });
+    }
+  }
+
+  private activeStore(): TwoFaStore {
+    return this.useVault && this.vaultStore ? this.vaultStore : this.db;
+  }
+
+  private legacyHlc(iso: string | null | undefined, count = 0): string {
+    const parsed = iso ? Date.parse(iso) : NaN;
+    const ms = Number.isFinite(parsed) && parsed > 0 ? parsed : this.nowFn().getTime();
+    return formatHlc(ms, count, 'legacy');
+  }
+
+  /** vault 首次进入 enabled 时的迁移与切换（幂等、串行防重入） */
+  private onVaultEnabled(): Promise<void> {
+    if (this.disposed || !this.vault || !this.vault.isEnabled()) return Promise.resolve();
+    if (this.useVault) return Promise.resolve();
+    if (this.migrationPromise) return this.migrationPromise;
+    this.migrationPromise = this.migrateAndSwitchToVault().finally(() => {
+      this.migrationPromise = null;
+    });
+    return this.migrationPromise;
+  }
+
+  private async migrateAndSwitchToVault(): Promise<void> {
+    const vault = this.vault;
+    if (!vault || !vault.isEnabled() || this.disposed) return;
+
+    // 停掉旧的防抖与定时同步，旧仓库停止写入
+    if (this.debounceTimer) {
+      clearTimeout(this.debounceTimer);
+      this.debounceTimer = null;
+    }
+    if (this.intervalTimer) {
+      clearInterval(this.intervalTimer);
+      this.intervalTimer = null;
+    }
+
+    if (!vault.getMeta('migrated_2fa')) {
+      // 1. WAL checkpoint 后复制 2fa.db 为 2fa.db.pre-vault（不删原文件，不覆盖已有备份）
+      this.db.checkpoint();
+      const backupPath = `${this.dbPath}.pre-vault`;
+      if (fs.existsSync(this.dbPath) && !fs.existsSync(backupPath)) {
+        try {
+          fs.copyFileSync(this.dbPath, backupPath);
+        } catch {
+          // 备份失败不阻塞切换
+        }
+      }
+
+      // 2. 若配置过旧同步且能拿到旧密钥，先只读拉取一次旧仓库合并到本地（绝不回写旧仓库）
+      await this.pullLegacyRemoteReadOnly();
+
+      // 3. 将本地快照与使用计数写入 vault（幂等：跳过同 id 或同自然键的已有条目）
+      const snap = this.db.exportSnapshot();
+      const usageMap = this.db.getUsageMap();
+      const entryCat = defaultCategories.get(VAULT_CAT_2FA_ENTRY);
+
+      const existingGroupIds = new Set(vault.list(VAULT_CAT_2FA_GROUP, { includeDeleted: true }).map((r) => r.id));
+      for (const g of snap.groups) {
+        if (existingGroupIds.has(g.id)) continue;
+        const updatedHlc = this.legacyHlc(g.updatedAt, 0);
+        vault.put(
+          VAULT_CAT_2FA_GROUP,
+          g.id,
+          { parentId: g.parentId, name: g.name, sort: g.sort, updatedAt: g.updatedAt },
+          { hlcOverride: updatedHlc },
+        );
+        if (g.deletedAt) {
+          const delMs = Math.max(Date.parse(g.deletedAt) || 0, Date.parse(g.updatedAt) || 0);
+          const delHlc = formatHlc(delMs > 0 ? delMs : this.nowFn().getTime(), 1, 'legacy');
+          vault.delete(VAULT_CAT_2FA_GROUP, g.id, { hlcOverride: delHlc });
+        }
+      }
+
+      const existingTagIds = new Set(vault.list(VAULT_CAT_2FA_TAG, { includeDeleted: true }).map((r) => r.id));
+      for (const t of snap.tags) {
+        if (existingTagIds.has(t.id)) continue;
+        const updatedHlc = this.legacyHlc(t.updatedAt, 0);
+        vault.put(
+          VAULT_CAT_2FA_TAG,
+          t.id,
+          { name: t.name, color: t.color, updatedAt: t.updatedAt },
+          { hlcOverride: updatedHlc },
+        );
+        if (t.deletedAt) {
+          const delMs = Math.max(Date.parse(t.deletedAt) || 0, Date.parse(t.updatedAt) || 0);
+          const delHlc = formatHlc(delMs > 0 ? delMs : this.nowFn().getTime(), 1, 'legacy');
+          vault.delete(VAULT_CAT_2FA_TAG, t.id, { hlcOverride: delHlc });
+        }
+      }
+
+      const existingEntriesAll = vault.list(VAULT_CAT_2FA_ENTRY, { includeDeleted: true });
+      const existingEntryIds = new Set(existingEntriesAll.map((r) => r.id));
+      const existingEntryNks = new Set<string>();
+      for (const r of existingEntriesAll) {
+        if (r.deleted) continue;
+        const nk = entryCat?.naturalKey?.(r.fields);
+        if (nk) existingEntryNks.add(nk);
+      }
+
+      for (const e of snap.entries) {
+        if (existingEntryIds.has(e.id)) continue;
+        const fields: Record<string, unknown> = {
+          issuer: e.issuer,
+          account: e.account,
+          secret: e.secret,
+          algorithm: e.algorithm,
+          digits: e.digits,
+          period: e.period,
+          groupId: e.groupId,
+          pinned: e.pinned,
+          tags: e.tags,
+          note: e.note ?? null,
+          sort: e.sort,
+          createdAt: e.createdAt,
+          updatedAt: e.updatedAt,
+        };
+        const usage = usageMap[e.id];
+        if (usage?.lastUsedAt) {
+          fields.lastUsedAt = usage.lastUsedAt;
+        }
+        if (!e.deletedAt) {
+          const nk = entryCat?.naturalKey?.(fields);
+          if (nk && existingEntryNks.has(nk)) continue;
+          if (nk) existingEntryNks.add(nk);
+        }
+        const updatedHlc = this.legacyHlc(e.updatedAt, 0);
+        vault.put(VAULT_CAT_2FA_ENTRY, e.id, fields, { hlcOverride: updatedHlc });
+        if (!e.deletedAt && usage && usage.count > 0) {
+          vault.incrementCounter(VAULT_CAT_2FA_ENTRY, e.id, 'uses', usage.count);
+        }
+        if (e.deletedAt) {
+          const delMs = Math.max(Date.parse(e.deletedAt) || 0, Date.parse(e.updatedAt) || 0);
+          const delHlc = formatHlc(delMs > 0 ? delMs : this.nowFn().getTime(), 1, 'legacy');
+          vault.delete(VAULT_CAT_2FA_ENTRY, e.id, { hlcOverride: delHlc });
+        }
+      }
+
+      vault.setMeta('migrated_2fa', this.nowIso());
+    }
+
+    this.vaultStore = new VaultTwoFaStore(vault, this.nowFn);
+    this.useVault = true;
+    this.notify();
+  }
+
+  /** 迁移前若配置过旧仓库且能拿到旧密钥，只读拉取一次并合并到本地 2fa.db（绝不写入旧仓库） */
+  private async pullLegacyRemoteReadOnly(): Promise<void> {
+    const state = this.db.getSyncState();
+    if (!state.repo || !state.keyRepo) return;
+    try {
+      const key = await this.ensureKey(state);
+      const remoteFile = await this.gh.getContents(state.repo, VAULT_FILE_PATH);
+      if (!remoteFile) return;
+      const parsedEnv = JSON.parse(remoteFile.content.toString('utf8')) as unknown;
+      const remoteSnap = decryptSnapshot(parsedEnv, key);
+      const localSnap = this.db.exportSnapshot();
+      const { merged, changedLocal } = mergeSnapshots(localSnap, remoteSnap);
+      if (changedLocal) {
+        this.db.applySnapshot(merged);
+      }
+    } catch {
+      // 旧仓库离线或不可读时不阻塞迁移，直接迁移本地已有数据
+    }
   }
 
   private dir(): string {
@@ -240,6 +434,7 @@ export class TwoFaService {
   /** 启动时调用：如果已配置同步，触发一次同步；如果本地全空且允许自动探测，尝试从远端自动恢复；启动每小时定时同步 */
   start(): void {
     if (this.disposed) return;
+    if (this.useVault || this.vault?.isEnabled()) return;
     const st = this.db.getSyncState();
     if (st.repo && st.keyRepo) {
       void this.syncNow().catch(() => {});
@@ -249,7 +444,7 @@ export class TwoFaService {
 
     if (!this.intervalTimer && this.intervalMs > 0) {
       this.intervalTimer = setInterval(() => {
-        if (this.disposed) return;
+        if (this.disposed || this.useVault) return;
         const cur = this.db.getSyncState();
         if (cur.repo && cur.keyRepo) {
           void this.syncNow().catch(() => {});
@@ -263,6 +458,10 @@ export class TwoFaService {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.unsubVaultEnabled?.();
+    this.unsubVaultEnabled = null;
+    this.unsubVaultChange?.();
+    this.unsubVaultChange = null;
     if (this.debounceTimer) {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
@@ -358,17 +557,28 @@ export class TwoFaService {
   }
 
   getSyncStatus(): TwoFaSync {
+    if (this.useVault && this.vault) {
+      const vs = this.vault.getStatus();
+      return {
+        configured: true,
+        ...(vs.repo ? { repo: vs.repo } : {}),
+        ...(vs.gh?.login ? { ghLogin: vs.gh.login } : {}),
+        syncing: vs.syncing,
+        ...(vs.lastSyncAt ? { lastSyncAt: vs.lastSyncAt } : {}),
+        ...(vs.lastError ? { lastError: vs.lastError } : {}),
+      };
+    }
     return this.toSyncDto(this.db.getSyncState());
   }
 
   private scheduleDebouncedSync(): void {
-    if (this.disposed) return;
+    if (this.disposed || this.useVault) return;
     const st = this.db.getSyncState();
     if (!st.repo || !st.keyRepo) return;
     if (this.debounceTimer) clearTimeout(this.debounceTimer);
     this.debounceTimer = setTimeout(() => {
       this.debounceTimer = null;
-      if (this.disposed) return;
+      if (this.disposed || this.useVault) return;
       void this.syncNow().catch(() => {});
     }, this.debounceMs);
     this.debounceTimer.unref();
@@ -376,7 +586,9 @@ export class TwoFaService {
 
   private onLocalMutation(): void {
     this.notify();
-    this.scheduleDebouncedSync();
+    if (!this.useVault) {
+      this.scheduleDebouncedSync();
+    }
   }
 
   private serializeSync<T>(fn: () => Promise<T>): Promise<T> {
@@ -390,7 +602,15 @@ export class TwoFaService {
 
   /** 立即执行一次双向合并同步（未配置同步时抛 400） */
   async syncNow(): Promise<TwoFaSync> {
+    if (this.useVault && this.vault) {
+      await this.vault.syncNow();
+      return this.getSyncStatus();
+    }
     return this.serializeSync(async () => {
+      if (this.useVault && this.vault) {
+        await this.vault.syncNow();
+        return this.getSyncStatus();
+      }
       const state = this.db.getSyncState();
       if (!state.repo || !state.keyRepo) {
         throw new HttpError(400, '尚未配置 GitHub 同步');
@@ -509,76 +729,77 @@ export class TwoFaService {
   // ───────────── REST 数据操作 ─────────────
 
   getData(): TwoFaDataResponse {
+    const store = this.activeStore();
     return {
-      entries: this.db.listEntries(),
-      groups: this.db.listGroups(),
-      tags: this.db.listTags(),
-      usage: this.db.getUsageMap(),
+      entries: store.listEntries(),
+      groups: store.listGroups(),
+      tags: store.listTags(),
+      usage: store.getUsageMap(),
       sync: this.getSyncStatus(),
     };
   }
 
   createEntry(body: Record<string, unknown>): TwoFaEntry {
-    const entry = this.db.createEntry(body);
+    const entry = this.activeStore().createEntry(body);
     this.onLocalMutation();
     return entry;
   }
 
   updateEntry(id: string, body: Record<string, unknown>): TwoFaEntry {
-    const entry = this.db.updateEntry(id, body);
+    const entry = this.activeStore().updateEntry(id, body);
     this.onLocalMutation();
     return entry;
   }
 
   deleteEntry(id: string, version: unknown): void {
-    this.db.deleteEntry(id, version);
+    this.activeStore().deleteEntry(id, version);
     this.onLocalMutation();
   }
 
   createGroup(body: Record<string, unknown>): TwoFaGroup {
-    const group = this.db.createGroup(body);
+    const group = this.activeStore().createGroup(body);
     this.onLocalMutation();
     return group;
   }
 
   updateGroup(id: string, body: Record<string, unknown>): TwoFaGroup {
-    const group = this.db.updateGroup(id, body);
+    const group = this.activeStore().updateGroup(id, body);
     this.onLocalMutation();
     return group;
   }
 
   deleteGroup(id: string, mode: unknown, version: unknown): void {
-    this.db.deleteGroup(id, mode, version);
+    this.activeStore().deleteGroup(id, mode, version);
     this.onLocalMutation();
   }
 
   createTag(body: Record<string, unknown>): TwoFaTag {
-    const tag = this.db.createTag(body);
+    const tag = this.activeStore().createTag(body);
     this.onLocalMutation();
     return tag;
   }
 
   updateTag(id: string, body: Record<string, unknown>): TwoFaTag {
-    const tag = this.db.updateTag(id, body);
+    const tag = this.activeStore().updateTag(id, body);
     this.onLocalMutation();
     return tag;
   }
 
   deleteTag(id: string, version: unknown): void {
-    this.db.deleteTag(id, version);
+    this.activeStore().deleteTag(id, version);
     this.onLocalMutation();
   }
 
-  /** 记录一次使用（仅本机，不触发同步） */
+  /** 记录一次使用（旧模式仅本机；vault 模式下计入 uses 计数器） */
   bumpUsage(entryId: string): TwoFaUsage {
-    return this.db.bumpUsage(entryId);
+    return this.activeStore().bumpUsage(entryId);
   }
 
   /** 导入预览：只返回元信息与重复标记，绝不返回 secret */
   previewImport(body: Record<string, unknown>): TwoFaImportPreviewResult {
     if (typeof body.text !== 'string') throw new HttpError(400, '缺少导入文本 text');
     const parsed = parseImportText(body.text);
-    const dups = this.db.previewImport(parsed.entries);
+    const dups = this.activeStore().previewImport(parsed.entries);
     return {
       items: parsed.entries.map((e, index) => ({
         index,
@@ -605,7 +826,7 @@ export class TwoFaService {
       exclude = new Set(body.exclude as number[]);
     }
     const parsed = parseImportText(body.text);
-    const { added, skipped } = this.db.importEntries(parsed.entries, {
+    const { added, skipped } = this.activeStore().importEntries(parsed.entries, {
       groupId: body.groupId as string | null | undefined,
       tags: body.tags,
       exclude,
@@ -621,13 +842,14 @@ export class TwoFaService {
     const q = params.q?.trim() || '';
     if (!id && !q) throw new HttpError(400, '请提供查询关键词 q 或条目 id');
 
-    const groups = this.db.listGroups();
+    const store = this.activeStore();
+    const groups = store.listGroups();
 
     if (id) {
-      const entry = this.db.getEntry(id);
+      const entry = store.getEntry(id);
       if (!entry) throw new HttpError(404, '未找到对应的 2FA 条目');
       const { code, remaining, period } = generateTotp(entry, this.nowFn().getTime());
-      this.db.bumpUsage(entry.id);
+      store.bumpUsage(entry.id);
       return {
         issuer: entry.issuer,
         account: entry.account,
@@ -638,8 +860,8 @@ export class TwoFaService {
       };
     }
 
-    const entries = byPinnedThenSort(this.db.listEntries());
-    const tags = this.db.listTags();
+    const entries = byPinnedThenSort(store.listEntries());
+    const tags = store.listTags();
     const tagNameById = new Map<string, string>(tags.map((t) => [t.id, t.name]));
     const tokens = q.toLowerCase().split(/\s+/).filter(Boolean);
 
@@ -662,7 +884,7 @@ export class TwoFaService {
     if (matched.length === 1) {
       const { entry, path: groupPath } = matched[0]!;
       const { code, remaining, period } = generateTotp(entry, this.nowFn().getTime());
-      this.db.bumpUsage(entry.id);
+      store.bumpUsage(entry.id);
       return {
         issuer: entry.issuer,
         account: entry.account,
@@ -685,9 +907,10 @@ export class TwoFaService {
 
   /** 只返回名称、路径、标签（绝不返回 secret） */
   agentList(): { entries: Array<{ id: string; issuer: string; account: string; path: string; tags: string[]; pinned: boolean }> } {
-    const entries = byPinnedThenSort(this.db.listEntries());
-    const groups = this.db.listGroups();
-    const tags = this.db.listTags();
+    const store = this.activeStore();
+    const entries = byPinnedThenSort(store.listEntries());
+    const groups = store.listGroups();
+    const tags = store.listTags();
     const tagNameById = new Map<string, string>(tags.map((t) => [t.id, t.name]));
 
     return {
@@ -704,6 +927,49 @@ export class TwoFaService {
 
   /** 初始化 / 换机恢复 GitHub 私有仓库同步 */
   async agentSetup(): Promise<AgentSetupResult> {
+    if (this.vault) {
+      if (this.useVault || this.vault.isEnabled()) {
+        await this.onVaultEnabled();
+        await this.vault.syncNow();
+        return {
+          sync: this.getSyncStatus(),
+          created: { vault: false, key: false },
+          steps: ['已启用通用保险箱，已完成同步'],
+        };
+      }
+      if (this.vault.getState() === 'awaiting_key') {
+        return {
+          sync: this.getSyncStatus(),
+          created: { vault: false, key: false },
+          steps: ['远端已存在保险箱，正在向其他在线设备请求密钥；也可在侧栏账户菜单「保险箱」中输入恢复码加入'],
+        };
+      }
+      // 未传入旧同步测试 fetch 时，引导用户在界面开启保险箱（恢复码需本人确认，agent 不能代办）
+      if (!this.opts.fetch) {
+        const st = await this.vault.probeState().catch(() => this.vault!.getStatus());
+        if (st.state === 'enabled') {
+          await this.onVaultEnabled();
+          await this.vault.syncNow();
+          return {
+            sync: this.getSyncStatus(),
+            created: { vault: false, key: false },
+            steps: ['已启用通用保险箱，已完成同步'],
+          };
+        }
+        if (st.state === 'awaiting_key') {
+          return {
+            sync: this.getSyncStatus(),
+            created: { vault: false, key: false },
+            steps: ['远端已存在保险箱，正在向其他在线设备请求密钥；也可在侧栏账户菜单「保险箱」中输入恢复码加入'],
+          };
+        }
+        return {
+          sync: this.getSyncStatus(),
+          created: { vault: false, key: false },
+          steps: ['请在侧栏账户菜单「保险箱」里开启加密保险箱（首次启用需要本人离线保存并确认恢复码，Agent 无法代办）'],
+        };
+      }
+    }
     return this.serializeSync(async () => {
       const steps: string[] = [];
       const created = { vault: false, key: false };

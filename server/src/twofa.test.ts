@@ -15,13 +15,21 @@ import {
   generateTotp,
   mergeSnapshots,
   parseImportText,
+  TwoFaConflictError,
   TwoFaDb,
+  TwoFaService,
+  VaultTwoFaStore,
   type TwoFaEntry,
   type TwoFaGroup,
   type TwoFaSnapshot,
+  type TwoFaStore,
   type TwoFaTag,
   type VaultEnvelopeV2,
 } from './twofa/index.js';
+import { HttpError } from './workspaces.js';
+import { VaultService } from './vault/service.js';
+import { MemoryVaultKeystore } from './vault/keystore.js';
+import { FakeVaultGitHub } from './vault/testHelpers.js';
 import { ensureTwoFaPlugin, twoFaSkillMarkdown } from './twofa/skill.js';
 
 // Vitest 2 不识别 node:sqlite，用 createRequire 加载（同 twofa/db.ts）
@@ -1077,5 +1085,377 @@ describe('TwoFa HTTP: sort PATCH, import preview and exclude', () => {
     // 再次预览：Third 现在也是重复
     const again = (await (await post('/api/2fa/import/preview', { text })).json()) as { items: Array<{ issuer: string; duplicate: boolean }> };
     expect(again.items.map((i) => [i.issuer, i.duplicate])).toEqual([['GitHub', true], ['Other', false], ['Third', true]]);
+  });
+});
+
+// ───────────── 5. TwoFaStore 参数化契约测试（SQLite vs Vault） ─────────────
+
+describe.each(['sqlite', 'vault'] as const)('TwoFaStore 契约测试 (%s)', (backend) => {
+  let tmp: string;
+  let store: TwoFaStore;
+  let cleanup: () => void;
+
+  beforeEach(async () => {
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), `cosyee-2fa-store-${backend}-`));
+    if (backend === 'sqlite') {
+      const db = new TwoFaDb(path.join(tmp, '2fa.db'));
+      store = db;
+      cleanup = () => db.close();
+    } else {
+      const gh = new FakeVaultGitHub();
+      const vault = new VaultService({
+        dir: () => path.join(tmp, 'vault'),
+        deviceId: 'devA',
+        keystore: new MemoryVaultKeystore(),
+        fetch: gh.fetch,
+        getToken: async () => 'gho_test_2fa_store',
+        intervalMs: 0,
+        debounceMs: 10,
+        snapshotIntervalMs: 0,
+      });
+      await vault.start();
+      await vault.setupBegin();
+      await vault.setupConfirm(true);
+      store = new VaultTwoFaStore(vault);
+      cleanup = () => vault.dispose();
+    }
+  });
+
+  afterEach(() => {
+    cleanup?.();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  it('条目/分组/标签 CRUD、乐观锁 409、防环、deleteGroup(lift/all)、标签重名 409 与级联、sort 步长 1024、bumpUsage、import 去重', () => {
+    expect(store.hasAnyData()).toBe(false);
+
+    // 1. 分组树与防环
+    const rootG = store.createGroup({ name: '工作' });
+    const childG = store.createGroup({ name: '云服务', parentId: rootG.id });
+    const grandG = store.createGroup({ name: 'AWS', parentId: childG.id });
+    expect(store.hasAnyData()).toBe(true);
+
+    // 不能移到自己或后代下
+    expect(() => store.updateGroup(rootG.id, { version: rootG.version, parentId: rootG.id })).toThrow(HttpError);
+    expect(() => store.updateGroup(rootG.id, { version: rootG.version, parentId: grandG.id })).toThrow(HttpError);
+
+    // 分组乐观锁冲突
+    const renamedRoot = store.updateGroup(rootG.id, { version: rootG.version, name: '工作区' });
+    expect(renamedRoot.version).toBe(2);
+    expect(() => store.updateGroup(rootG.id, { version: 1, name: '旧版本' })).toThrow(TwoFaConflictError);
+
+    // 2. 标签重名校验（大小写不敏感 409）
+    const tagProd = store.createTag({ name: 'Prod', color: 'red' });
+    expect(() => store.createTag({ name: 'prod', color: 'blue' })).toThrow(HttpError);
+    try {
+      store.createTag({ name: 'prod', color: 'blue' });
+    } catch (e) {
+      expect((e as HttpError).status).toBe(409);
+    }
+    const tagOps = store.createTag({ name: 'Ops', color: 'blue' });
+    expect(() => store.updateTag(tagOps.id, { version: tagOps.version, name: 'PROD' })).toThrow(HttpError);
+
+    // 3. 条目 CRUD、sort 步长 1024 与乐观锁
+    const e1 = store.createEntry({
+      issuer: 'GitHub',
+      account: 'alice',
+      secret: 'jbsw y3dp ehpk 3pxp===',
+      groupId: childG.id,
+      tags: [tagProd.id, tagOps.id],
+    });
+    expect(e1.secret).toBe('JBSWY3DPEHPK3PXP');
+    expect(e1.sort).toBe(0);
+    expect(e1.version).toBe(1);
+
+    const e2 = store.createEntry({
+      issuer: 'AWS',
+      account: 'root',
+      secret: 'MFRGGZDFMZTWQ2LK',
+      groupId: grandG.id,
+      tags: [tagProd.id],
+    });
+    expect(e2.sort).toBe(1024);
+
+    const e1v2 = store.updateEntry(e1.id, { version: 1, pinned: true });
+    expect(e1v2.version).toBe(2);
+    expect(e1v2.pinned).toBe(true);
+    expect(() => store.updateEntry(e1.id, { version: 1, note: 'stale' })).toThrow(TwoFaConflictError);
+
+    // 4. bumpUsage
+    store.bumpUsage(e1.id);
+    store.bumpUsage(e1.id);
+    const usage = store.getUsageMap();
+    expect(usage[e1.id]?.count).toBe(2);
+    expect(usage[e1.id]?.lastUsedAt).toBeTruthy();
+
+    // 5. 删除标签级联从条目移除
+    store.deleteTag(tagProd.id, tagProd.version);
+    expect(store.listTags().map((t) => t.id)).toEqual([tagOps.id]);
+    expect(store.getEntry(e1.id)?.tags).toEqual([tagOps.id]);
+    expect(store.getEntry(e2.id)?.tags).toEqual([]);
+
+    // 6. deleteGroup mode='lift'：子分组和条目上移到父分组
+    store.deleteGroup(childG.id, 'lift', childG.version);
+    expect(store.listGroups().find((g) => g.id === grandG.id)?.parentId).toBe(rootG.id);
+    expect(store.getEntry(e1.id)?.groupId).toBe(rootG.id);
+
+    // 7. deleteGroup mode='all'：递归删子树及条目
+    const latestGrandG = store.listGroups().find((g) => g.id === grandG.id)!;
+    store.deleteGroup(grandG.id, 'all', latestGrandG.version);
+    expect(store.listGroups().some((g) => g.id === grandG.id)).toBe(false);
+    expect(store.getEntry(e2.id)).toBeNull();
+
+    // 删除条目后新建条目，sort 仍从含墓碑在内的 MAX + 1024 递增
+    const e3 = store.createEntry({ issuer: 'Cloudflare', account: 'ops', secret: 'JBSWY3DPEHPK3PXQ' });
+    expect(e3.sort).toBe(2048);
+
+    // 8. previewImport & importEntries 去重
+    const candidates = [
+      { issuer: 'GitHub', account: 'alice', secret: 'JBSWY3DPEHPK3PXP', algorithm: 'SHA1' as const, digits: 6 as const, period: 30 }, // 与 e1 重复
+      { issuer: 'Stripe', account: 'billing', secret: 'JBSWY3DPEHPK3PXR', algorithm: 'SHA1' as const, digits: 6 as const, period: 30 },
+    ];
+    const preview = store.previewImport(candidates);
+    expect(preview[0]?.duplicate).toBe(true);
+    expect(preview[0]?.duplicateOf).toBe(e1.id);
+    expect(preview[1]?.duplicate).toBe(false);
+
+    const imp = store.importEntries(candidates);
+    expect(imp).toEqual({ added: 1, skipped: 1 });
+    expect(store.listEntries().find((x) => x.issuer === 'Stripe')?.sort).toBe(3072);
+
+    // 9. exportSnapshot 包含墓碑
+    const snap = store.exportSnapshot();
+    expect(snap.schema).toBe(2);
+    expect(snap.entries.some((x) => x.id === e2.id && x.deletedAt !== null)).toBe(true);
+  });
+});
+
+// ───────────── 6. TwoFaService vault 模式与迁移 ─────────────
+
+describe('TwoFaService vault 迁移与模式切换', () => {
+  let tmp: string;
+
+  beforeEach(() => {
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-2fa-vault-svc-'));
+  });
+
+  afterEach(() => {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  it('启用 vault 时备份 2fa.db.pre-vault、只读拉取旧仓库、迁移写入 vault、幂等且映射状态与通知', async () => {
+    const legacyGh = new FakeGitHub();
+    const vaultGh = new FakeVaultGitHub();
+    const twoFaDir = path.join(tmp, 'twofa');
+
+    // 先在旧 TwoFaDb 写入本地条目、分组、标签和用量
+    const legacyDb = new TwoFaDb(path.join(twoFaDir, '2fa.db'));
+    const g1 = legacyDb.createGroup({ name: '工作' });
+    const t1 = legacyDb.createTag({ name: 'Prod', color: 'red' });
+    const localE = legacyDb.createEntry({
+      issuer: 'GitHub',
+      account: 'alice',
+      secret: 'JBSWY3DPEHPK3PXP',
+      groupId: g1.id,
+      tags: [t1.id],
+    });
+    legacyDb.bumpUsage(localE.id);
+    legacyDb.bumpUsage(localE.id);
+
+    // 准备旧仓库远端快照（含一条远端独有条目）并配置旧 sync 状态，验证迁移时会先只读拉取且不写回旧仓库
+    const legacyKey = generateKey();
+    const legacyKeyPath = path.join(twoFaDir, 'key');
+    fs.writeFileSync(legacyKeyPath, encodeKey(legacyKey), 'utf8');
+    legacyGh.addRepo('alice/cosyee-2fa-vault', true);
+    const remoteSnap: TwoFaSnapshot = {
+      schema: 2,
+      entries: [
+        {
+          id: 'remote-only-entry',
+          issuer: 'Cloudflare',
+          account: 'ops',
+          secret: 'MFRGGZDFMZTWQ2LK',
+          algorithm: 'SHA1',
+          digits: 6,
+          period: 30,
+          groupId: null,
+          tags: [],
+          note: 'from legacy remote',
+          pinned: false,
+          sort: 1024,
+          createdAt: '2026-01-01T00:00:00.000Z',
+          updatedAt: '2026-01-02T00:00:00.000Z',
+          deletedAt: null,
+          version: 1,
+        },
+      ],
+      groups: [],
+      tags: [],
+    };
+    const remoteEnv = encryptSnapshot(remoteSnap, legacyKey);
+    legacyGh.setFile('alice/cosyee-2fa-vault', 'vault.json', JSON.stringify(remoteEnv));
+    legacyDb.updateSyncState({ repo: 'alice/cosyee-2fa-vault', keyRepo: 'alice/cosyee-2fa-key' });
+    legacyDb.close();
+
+    // 拦截对旧仓库的 PUT 写入，确认迁移期间不会写旧仓库
+    let legacyPutCalls = 0;
+    const guardedLegacyFetch: typeof fetch = async (input, init) => {
+      if ((init?.method ?? 'GET').toUpperCase() === 'PUT') legacyPutCalls++;
+      return legacyGh.fetch(input, init);
+    };
+
+    const keystoreA = new MemoryVaultKeystore();
+    const vault = new VaultService({
+      dir: () => path.join(tmp, 'vault'),
+      deviceId: 'devA',
+      keystore: keystoreA,
+      fetch: vaultGh.fetch,
+      getToken: async () => 'gho_test_vault',
+      intervalMs: 0,
+      debounceMs: 10,
+      snapshotIntervalMs: 0,
+    });
+    await vault.start();
+
+    let changeCount = 0;
+    const svc = new TwoFaService({
+      dir: () => twoFaDir,
+      vault,
+      fetch: guardedLegacyFetch,
+      getToken: async () => 'gho_test_legacy',
+      onChange: () => { changeCount++; },
+    });
+
+    try {
+      // 启用 vault 触发迁移
+      await vault.setupBegin();
+      await vault.setupConfirm(true);
+      for (let i = 0; i < 50 && !vault.getMeta('migrated_2fa'); i++) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+
+      // 备份文件存在，原文件未删，旧仓库未被写入
+      expect(fs.existsSync(path.join(twoFaDir, '2fa.db.pre-vault'))).toBe(true);
+      expect(fs.existsSync(path.join(twoFaDir, '2fa.db'))).toBe(true);
+      expect(legacyPutCalls).toBe(0);
+      expect(vault.getMeta('migrated_2fa')).toBeTruthy();
+
+      // 本地条目和旧远端条目都已迁入 vault，且 usage 转为 uses 计数器
+      const data = svc.getData();
+      expect(data.entries.map((e) => e.issuer).sort()).toEqual(['Cloudflare', 'GitHub']);
+      expect(data.groups).toHaveLength(1);
+      expect(data.tags).toHaveLength(1);
+      expect(data.usage[localE.id]?.count).toBe(2);
+
+      // TwoFaSync 映射到 vault 状态
+      const syncStatus = svc.getSyncStatus();
+      expect(syncStatus.configured).toBe(true);
+      expect(syncStatus.repo).toBe('alice/cosyee-vault');
+      expect(syncStatus.keyRepo).toBeUndefined();
+
+      // agentSetup 在 enabled 时走 vault.syncNow()
+      const setupRes = await svc.agentSetup();
+      expect(setupRes.sync.repo).toBe('alice/cosyee-vault');
+      expect(setupRes.sync.configured).toBe(true);
+
+      // 远端变更触发 TwoFaService onChange 通知
+      const prevChanges = changeCount;
+      const keyBuf = (await keystoreA.load())!;
+      const keystoreB = new MemoryVaultKeystore();
+      await keystoreB.save(keyBuf);
+      const vaultB = new VaultService({
+        dir: () => path.join(tmp, 'vault-b'),
+        deviceId: 'devB',
+        keystore: keystoreB,
+        fetch: vaultGh.fetch,
+        getToken: async () => 'gho_test_vault',
+        intervalMs: 0,
+        debounceMs: 10,
+        snapshotIntervalMs: 0,
+      });
+      await vaultB.start();
+      await vaultB.syncNow();
+      vaultB.put('2fa.entry', 'from-b', {
+        issuer: 'Linear',
+        account: 'alice',
+        secret: 'JBSWY3DPEHPK3PXS',
+        algorithm: 'SHA1',
+        digits: 6,
+        period: 30,
+        groupId: null,
+        tags: [],
+        note: '',
+        pinned: false,
+        sort: 2048,
+      });
+      await vaultB.syncNow();
+      vaultB.dispose();
+
+      await svc.syncNow();
+      expect(changeCount).toBeGreaterThan(prevChanges);
+      expect(svc.getData().entries.some((e) => e.issuer === 'Linear')).toBe(true);
+
+      // 幂等性：重新构造 TwoFaService 不重复导入
+      const svc2 = new TwoFaService({
+        dir: () => twoFaDir,
+        vault,
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      expect(svc2.getData().entries).toHaveLength(3);
+      svc2.dispose();
+    } finally {
+      svc.dispose();
+      vault.dispose();
+    }
+  });
+
+  it('agentSetup 在 vault 未启用和 awaiting_key 时返回正确指引（无 opts.fetch）', async () => {
+    const vaultGh = new FakeVaultGitHub();
+    const vaultA = new VaultService({
+      dir: () => path.join(tmp, 'vault-a'),
+      deviceId: 'devA',
+      keystore: new MemoryVaultKeystore(),
+      fetch: vaultGh.fetch,
+      getToken: async () => 'gho_test_vault',
+      intervalMs: 0,
+      debounceMs: 10,
+      snapshotIntervalMs: 0,
+    });
+    await vaultA.start();
+
+    const svcDisabled = new TwoFaService({
+      dir: () => path.join(tmp, 'twofa-disabled'),
+      vault: vaultA,
+    });
+    const disabledRes = await svcDisabled.agentSetup();
+    expect(disabledRes.steps.join(' ')).toMatch(/保险箱/);
+    svcDisabled.dispose();
+
+    // A 启用后，B（无本地密钥）处于 awaiting_key
+    await vaultA.setupBegin();
+    await vaultA.setupConfirm(true);
+    const vaultB = new VaultService({
+      dir: () => path.join(tmp, 'vault-b'),
+      deviceId: 'devB',
+      keystore: new MemoryVaultKeystore(),
+      fetch: vaultGh.fetch,
+      getToken: async () => 'gho_test_vault',
+      intervalMs: 0,
+      debounceMs: 10,
+      snapshotIntervalMs: 0,
+    });
+    await vaultB.start();
+    expect(vaultB.getState()).toBe('awaiting_key');
+
+    const svcAwaiting = new TwoFaService({
+      dir: () => path.join(tmp, 'twofa-awaiting'),
+      vault: vaultB,
+    });
+    const awaitingRes = await svcAwaiting.agentSetup();
+    expect(awaitingRes.steps.join(' ')).toMatch(/恢复码/);
+
+    svcAwaiting.dispose();
+    vaultB.dispose();
+    vaultA.dispose();
   });
 });

@@ -13,6 +13,7 @@ import type {
   DesignApplyResult, DesignBoardData, DesignBoardFile, DesignBoardList, DesignBoardPutResult, DesignCheckResult, DesignCodegenResult, DesignData, DesignOverview, DesignPutResult,
 } from '@cosyee/shared';
 import { localPathHref } from '@cosyee/shared';
+import type { VaultSetupBeginResponse, VaultStatus } from '@cosyee/shared';
 import type {
   TwoFaCreateEntryInput,
   TwoFaCreateGroupInput,
@@ -802,6 +803,13 @@ export const api = {
     reqDetailed<TwoFaImportPreviewResult>('POST', '/api/2fa/import/preview', input),
   twoFaSync: () => reqDetailed<{ sync: TwoFaSync }>('POST', '/api/2fa/sync', {}),
   twoFaStatus: () => req<{ sync: TwoFaSync }>('GET', '/api/2fa/status'),
+  /** 通用加密存储 vault（契约见 shared/src/vault.ts）；推送走 socket 的 t:'vault.changed' */
+  vaultStatus: () => req<VaultStatus>('GET', '/api/vault/status'),
+  vaultSetupBegin: () => req<VaultSetupBeginResponse>('POST', '/api/vault/setup/begin', {}),
+  vaultSetupConfirm: () => req<VaultStatus>('POST', '/api/vault/setup/confirm', { saved: true }),
+  vaultJoinRecovery: (code: string) => req<VaultStatus>('POST', '/api/vault/join/recovery', { code }),
+  /** 已启用时立即同步全部文件；其他状态下重新检测 gh 与远端 */
+  vaultSync: () => req<VaultStatus>('POST', '/api/vault/sync', {}),
   /** 内置能力自我优化（接口见 shared/src/evolve.ts）：开关设置、问题清单、变更记录与回退、出厂版本合并 / 回写。推送走 socket 的 t:'evolve' */
   evolveSettings: () => req<{ enabled: boolean }>('GET', '/api/evolve/settings'),
   setEvolveSettings: (enabled: boolean) => req<{ ok: true; enabled: boolean }>('POST', '/api/evolve/settings', { enabled }),
