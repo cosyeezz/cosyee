@@ -32,6 +32,7 @@ import { readSkillContent } from './skillsDisk.js';
 import { checkSketch, sketchToSvg } from '@cosyee/shared/sketch';
 import { IDLE_COMPACT_MIN_TOKENS_MAX, IDLE_COMPACT_MIN_TOKENS_MIN, sanitizeIdleCompactTokens, type PromptCountdownSettings } from '@cosyee/shared';
 import { SkillConflictError } from './skillDetail.js';
+import { listAllAgentsAsync } from './delegate/agents.js';
 import { setDelegateTuning } from './delegate/tuning.js';
 import { delegateTuningView } from './delegate/tuningView.js';
 import { PASTE_LIMIT, PasteTypeError, pasteTarget, savePaste } from './pastes.js';
@@ -47,6 +48,7 @@ import { SessionActivityService } from './activity.js';
 import type { Sessions } from './sessions.js';
 import { delegateSystemPromptView } from './systemPrompt/delegate.js';
 import { mainSystemPromptView } from './systemPrompt/main.js';
+import { PromptPreviewError, delegatePromptPreview, globalPreview, mainPromptPreview } from './systemPrompt/preview.js';
 import type { Speech } from './speech/index.js';
 import { TranslateInputError, type TranslateService } from './translate/service.js';
 import { MAX_STT_SECONDS, SpeechNotReady } from './speech/index.js';
@@ -2289,6 +2291,48 @@ ${body.note.trim()}`;
 
     if (method === 'GET' && p === '/api/evolve/metrics') {
       return sendJson(res, 200, await evolve.metrics(q.get('force') === '1'));
+    }
+
+    if (method === 'GET' && p === '/api/evolve/prompt-preview') {
+      const view = (q.get('view') ?? '').trim();
+      if (view === 'main') {
+        const rawSid = q.get('sessionId');
+        if (rawSid !== null && rawSid !== '' && !isSafe(rawSid)) {
+          throw new HttpError(400, 'sessionId 不合法');
+        }
+        return sendJson(
+          res,
+          200,
+          mainPromptPreview({ appPromptParts: (sid) => deps.manager.appPromptParts(sid) }, rawSid || null),
+        );
+      }
+      if (view === 'sub') {
+        const backend = (q.get('backend') ?? '').trim() || 'claude';
+        if (!isDelegateBackendId(backend)) {
+          throw new HttpError(400, `未知委派后端: ${backend}`);
+        }
+        const agent = (q.get('agent') ?? '').trim() || 'research';
+        const configDir = deps.accounts?.activeDir?.() ?? baseClaudeHome();
+        const agents = await listAllAgentsAsync({ configDir, cwd: '' });
+        try {
+          return sendJson(
+            res,
+            200,
+            delegatePromptPreview(
+              { listAgents: () => agents, evolveEnabled: () => evolve.enabled },
+              backend,
+              agent,
+            ),
+          );
+        } catch (e) {
+          if (e instanceof PromptPreviewError) throw new HttpError(400, e.message);
+          throw e;
+        }
+      }
+      if (view === 'pref') {
+        return sendJson(res, 200, globalPreview());
+      }
+      throw new HttpError(400, 'view 必须是 main、sub 或 pref');
     }
 
     if (method === 'GET' && p === '/api/monitor/stats') {

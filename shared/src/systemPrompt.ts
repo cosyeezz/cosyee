@@ -73,3 +73,44 @@ export interface PromptSegment {
   condition?: string;
   editable: PromptEditable;
 }
+
+/* ───── 自我优化面板「Prompt」页预览（GET /api/evolve/prompt-preview） ───── */
+
+/** 预览段：在拼装段之上附所属的自我优化对象（有对象的段可看上报问题、发起优化） */
+export interface PreviewSegment extends PromptSegment {
+  target?: string;
+}
+/** 主会话里本应用注册的 MCP 工具描述 */
+export interface PreviewTool {
+  name: string;
+  description: string;
+  target: string;
+  condition?: string;
+}
+export interface MainPromptPreview {
+  view: 'main';
+  /** 后端自带部分只写一句说明 */
+  backendNote: string;
+  segments: PreviewSegment[];
+  tools: PreviewTool[];
+}
+export interface DelegatePromptPreview {
+  view: 'sub';
+  backend: string;
+  agent: string;
+  /** 系统提示走哪条通道；message=true 时拼在首条消息前 */
+  channel: { text: string; message: boolean };
+  segments: PreviewSegment[];
+  /** 首条消息的组成（只列结构不填内容） */
+  firstMessage: { id: string; title: string; note?: string }[];
+  backends: string[];
+  agents: { name: string; description: string }[];
+}
+export interface GlobalPromptPreview {
+  view: 'pref';
+  /** 主会话收到的用户偏好块（readGlobalInjection('main')） */
+  main: string;
+  /** 子代理收到的用户偏好块（readGlobalInjection('sub')） */
+  sub: string;
+}
+export type PromptPreview = MainPromptPreview | DelegatePromptPreview | GlobalPromptPreview;

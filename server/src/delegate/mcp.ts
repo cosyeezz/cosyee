@@ -91,7 +91,7 @@ const AGENT_DESC_PLAIN =
   'Which agent runs it, by name. Required for a new task (no default); omit when continuing with conversation_id to keep its agent. See delegate_agents for the available agents.';
 
 /** delegate 的出厂定义（agent 描述是带占位符的模板）：覆盖按它校验 */
-const DELEGATE_TOOL_BASE = {
+export const DELEGATE_TOOL_BASE = {
   name: 'delegate',
   description: [
     'Launch a delegate agent on a self-contained task in the same directory. It can read and edit files and run commands there.',

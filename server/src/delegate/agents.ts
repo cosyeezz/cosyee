@@ -2,7 +2,7 @@
 // 智能体正文只注入后端会话的系统提示词，不进主会话。读取 name / description / body / model / effort / tools / disallowedTools / omitClaudeMd。
 import fs from 'node:fs';
 import path from 'node:path';
-import type { Effort, SubagentTypeInfo } from '@cosyee/shared';
+import type { Effort, PromptSegment, SubagentTypeInfo } from '@cosyee/shared';
 import { frontmatterDescription, splitFrontmatter } from '../skillsDisk.js';
 import { readGlobalInjection } from '../hello/global.js';
 import { agentPromptText, execIssueText, systemNotesText } from './texts.js';
@@ -574,20 +574,24 @@ export function formatAgentList(agents: DelegateAgent[], query?: string): string
   return list.map((a) => `- ${a.name}: ${collapseDesc(a.description)}`).join('\n');
 }
 
-/** evolveCli：自我优化开启且包装脚本已生成时传入，末尾追加「问题上报」段（见 execIssueText） */
-export function agentSystemPrompt(agent: DelegateAgent, evolveCli?: string | null): string {
+/** evolveCli：自我优化开启且包装脚本已生成时传入，末尾追加「问题上报」段（见 execIssueText）；backend 仅面板预览时传入（如 'agy'） */
+export function agentPromptSegments(agent: DelegateAgent, evolveCli?: string | null, backend?: string): PromptSegment[] {
   const agentSource =
     agent.source === 'builtin'
       ? { kind: 'factory' as const, ref: `delegate/prompts/agents/${agent.name}.md` }
       : { kind: 'user' as const, ref: agent.path ?? agent.name };
-  return joinPromptSegments(
-    assembleDelegatePrompt({
-      agentName: agent.name,
-      agentPrompt: agent.prompt,
-      agentSource,
-      notes: systemNotesText(),
-      global: readGlobalInjection('sub'),
-      report: evolveCli ? execIssueText('sub', evolveCli) : '',
-    }),
-  );
+  return assembleDelegatePrompt({
+    agentName: agent.name,
+    agentPrompt: agent.prompt,
+    agentSource,
+    notes: systemNotesText(),
+    global: readGlobalInjection('sub'),
+    report: evolveCli ? execIssueText('sub', evolveCli) : '',
+    ...(backend ? { backend } : {}),
+  });
+}
+
+/** evolveCli：自我优化开启且包装脚本已生成时传入，末尾追加「问题上报」段（见 execIssueText） */
+export function agentSystemPrompt(agent: DelegateAgent, evolveCli?: string | null): string {
+  return joinPromptSegments(agentPromptSegments(agent, evolveCli));
 }

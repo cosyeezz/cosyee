@@ -17,6 +17,7 @@ paths:
 - 中文说明表：`server/src/systemPrompt/describe.ts`。没收录的 CLI 标题写「暂无中文说明」；中文应用段不附 `descZh`。
 - 没有形状记录时 status='reconstructed'，用 `joinPromptSegments` 重拼本应用段。
 - 委派：`GET /api/sessions/:id/subagent/:toolUseId/system-prompt` → `delegateSystemPromptView`（`server/src/systemPrompt/delegate.ts`）。新会话首轮在 `jobs.ts` 的 `emitRoute()` 之后发出 `cosyee_delegate_prompt` 事件，各段原文分开存（新记录不再写 `role`，旧记录含 `role` 仍可显示），由 `job.promptRecorded` 保证回退重试也只写一次。`DelegateRecorder.write` 把这条事件落盘，`read()` 把它过滤掉，不进过程渲染；`readPrompt()` 只供接口读取。codebuddy/dsh 的系统提示段 channel='message'。旧记录 status='none'。
+- 自我优化 Prompt 页预览：`GET /api/evolve/prompt-preview?view=main|sub|pref` → `server/src/systemPrompt/preview.ts`（`mainPromptPreview` / `delegatePromptPreview` / `globalPreview`），复用 `Manager.appPromptParts`、`agentPromptSegments`（`server/src/delegate/agents.ts`）与 `delegateChannelNote`（`server/src/systemPrompt/delegate.ts`）。
 
 ## 踩坑
 - 切段用的是**当前**配置，和会话启动时的取值可能不同：精确查找不到的段会留在相邻的 CLI 段里，不报错。

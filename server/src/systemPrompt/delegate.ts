@@ -68,6 +68,11 @@ const CHANNEL_NOTE: Record<string, { text: string; message: boolean }> = {
   agy: { text: 'Antigravity 通过 ACP _meta.antigravity.systemPrompt.append 传入', message: false },
 };
 
+/** 查询指定委派后端的系统提示发送通道说明 */
+export function delegateChannelNote(backend: string): { text: string; message: boolean } {
+  return CHANNEL_NOTE[backend] ?? { text: `${backend || '未知后端'} 系统提示通道未登记`, message: false };
+}
+
 export const DELEGATE_NONE_NOTE = '这次委派发生在记录功能上线之前';
 
 type Draft = Omit<SpSegment, 'start'>;
