@@ -29,7 +29,7 @@
 /* ───── 右列 ───── */
 .cz-pp-main { gap: 8px; scroll-padding-top: 8px; }
 .cz-pp-pick { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
-.cz-pp-pick__f { display: inline-flex; align-items: center; gap: 6px; color: var(--text-3); font-size: var(--fs-xs); }
+.cz-pp-pick__f { display: inline-flex; align-items: center; gap: 6px; color: var(--text-3); font-size: var(--fs-xs); white-space: nowrap; }
 .cz-pp-lead {
   display: flex;
   align-items: flex-start;
