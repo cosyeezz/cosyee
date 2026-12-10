@@ -148,6 +148,110 @@ describe('useSessionStream 历史缓存', () => {
     await show(SID);
     expect(last!.replies).toEqual(r2);
   });
+
+  it('缓存命中时首次提交即 loading=false 且 conv 为缓存内容；校验 unchanged 时不替换且不额外触发渲染', async () => {
+    h.history.mockResolvedValueOnce({ version: 'v1', entries });
+    await show(SID);
+    const cachedConv = last!.conv;
+    await show(null);
+
+    let resolveValidate!: (v: unknown) => void;
+    h.history.mockReturnValueOnce(new Promise((r) => (resolveValidate = r)));
+
+    const snapshots: Array<{ loading: boolean; conv: SessionView['conv'] }> = [];
+    function Recorder({ id }: { id: string | null }) {
+      const res = useSessionStream(id, CWD, false);
+      if (res.view) snapshots.push({ loading: res.view.loading, conv: res.view.conv });
+      last = res.view;
+      return null;
+    }
+
+    await act(async () => root!.render(<Recorder id={SID} />));
+    // 校验尚未返回：首次提交就已经是 loading=false 且 conv 直接命中缓存
+    expect(snapshots.length).toBeGreaterThanOrEqual(1);
+    expect(snapshots[0]!.loading).toBe(false);
+    expect(snapshots[0]!.conv).toBe(cachedConv);
+    expect(snapshots.every((s) => !s.loading)).toBe(true);
+
+    const countBeforeValidate = snapshots.length;
+    await act(async () => {
+      resolveValidate({ version: 'v1', unchanged: true });
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    // unchanged 且无 replies/translations 变更：不替换 conv，也不触发多余提交
+    expect(last!.conv).toBe(cachedConv);
+    expect(snapshots.length).toBe(countBeforeValidate);
+  });
+
+  it('缓存命中后后台校验 changed：静默替换且整个过程 loading 一直不为 true', async () => {
+    h.history.mockResolvedValueOnce({ version: 'v1', entries });
+    await show(SID);
+    const cachedConv = last!.conv;
+    await show(null);
+
+    let resolveValidate!: (v: unknown) => void;
+    h.history.mockReturnValueOnce(new Promise((r) => (resolveValidate = r)));
+
+    const loadingHistory: boolean[] = [];
+    function Recorder({ id }: { id: string | null }) {
+      const res = useSessionStream(id, CWD, false);
+      if (res.view) loadingHistory.push(res.view.loading);
+      last = res.view;
+      return null;
+    }
+
+    await act(async () => root!.render(<Recorder id={SID} />));
+    expect(last!.loading).toBe(false);
+    expect(last!.conv).toBe(cachedConv);
+
+    const updated = [
+      ...entries,
+      { type: 'user', uuid: 'u2', parentUuid: 'a1', message: { role: 'user', content: '新问题' } },
+      { type: 'assistant', uuid: 'a2', parentUuid: 'u2', message: { id: 'm2', role: 'assistant', content: [{ type: 'text', text: '新回答' }] } },
+    ];
+    await act(async () => {
+      resolveValidate({ version: 'v2', entries: updated });
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(loadingHistory.every((v) => v === false)).toBe(true);
+    expect(last!.conv).not.toBe(cachedConv);
+    expect(last!.conv.turns).toHaveLength(2);
+    expect(last!.conv.turns[1]!.answer).toBe('新回答');
+  });
+
+  it('超大 pending replay 分片应用后与一次性应用结果完全一致，且先提交 loading=false', async () => {
+    let resolveHist!: (v: unknown) => void;
+    h.history.mockReturnValueOnce(new Promise((r) => (resolveHist = r)));
+    await show(SID);
+    expect(last!.loading).toBe(true);
+
+    // 构造超过 200 条事件的 replay（250 个 text_delta）
+    const deltaCount = 250;
+    const replayEvents: unknown[] = [
+      { type: 'cosyee_user', id: 'u2', text: '长输出' },
+      { type: 'stream_event', event: { type: 'message_start', message: { id: 'm-long' } } },
+      { type: 'stream_event', event: { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } } },
+      ...Array.from({ length: deltaCount }, (_, i) => ({
+        type: 'stream_event',
+        event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: `${i},` } },
+      })),
+    ];
+    emit({ t: 'replay', sessionId: SID, events: replayEvents, status: 'running' } as ServerMsg);
+
+    await act(async () => {
+      resolveHist({ version: 'v1', entries });
+      await Promise.resolve();
+    });
+    // 分片让出后全部完成
+    await act(async () => {
+      for (let i = 0; i < 6; i++) await new Promise((r) => setTimeout(r, 0));
+    });
+    const expectedAnswer = Array.from({ length: deltaCount }, (_, i) => `${i},`).join('');
+    expect(last!.loading).toBe(false);
+    expect(last!.conv.turns).toHaveLength(2);
+    expect(last!.conv.turns[1]!.answer).toBe(expectedAnswer);
+    expect(last!.status).toBe('running');
+  });
 });
 
 describe('useSessionStream 分页加载与 rAF 流式合并', () => {

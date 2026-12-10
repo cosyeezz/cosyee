@@ -2,7 +2,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { Markdown } from './Markdown';
+import { Markdown, clearMarkdownCache, getMarkdownCacheStats } from './Markdown';
 import { BROWSER_OPEN_EVENT, type BrowserOpenDetail } from '../browser/links';
 import { FilesContext, type FilesApi } from '../files/FileContext';
 
@@ -366,5 +366,34 @@ describe('代码块运行按钮', () => {
     await act(async () => runBtn(el)!.click());
     act(() => root?.unmount());
     expect(signal?.aborted).toBe(true);
+  });
+});
+
+describe('Markdown 模块级 LRU 解析缓存', () => {
+  const unmount = () => {
+    act(() => root?.unmount());
+    host?.remove();
+    root = host = null;
+  };
+
+  it('重挂载相同内容时命中缓存，不同 baseFile 模式独立缓存', () => {
+    clearMarkdownCache();
+    const md = '# 标题\n\n一段正文与 `inline` 和 **粗体**。\n\n```ts\nconst x = 1;\n```';
+    const el1 = mount(md);
+    const html1 = el1.innerHTML;
+    expect(getMarkdownCacheStats()).toMatchObject({ size: 1, hits: 0, misses: 1 });
+
+    // 卸载后重新挂载（模拟切换会话回来）：直接命中缓存
+    unmount();
+
+    const el2 = mount(md);
+    expect(el2.innerHTML).toBe(html1);
+    expect(getMarkdownCacheStats()).toMatchObject({ size: 1, hits: 1, misses: 1 });
+
+    // 传入 baseFile（预览模式 remarkPlugins 不同）：走独立缓存键
+    unmount();
+
+    mount(md, makeFiles(), 'F:\\proj\\README.md');
+    expect(getMarkdownCacheStats()).toMatchObject({ size: 2, hits: 1, misses: 2 });
   });
 });

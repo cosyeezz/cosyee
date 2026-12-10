@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { BUILTIN_PRICES, requestCost, uncachedCost, addCost, ZERO_COST } from '@cosyee/shared';
 import { encodeCwd, encodeCwdCandidates, isSafeId } from './paths.js';
 import { Sessions } from './sessions.js';
@@ -648,5 +648,210 @@ describe('detail', () => {
     const reloaded = new Sessions(new DotState(new StateStore(path.join(tmp, 'st-talk2.json'))), null, cacheFile);
     expect((await reloaded.get(bigId, CWD))?.talk).toBe(true);
     expect((await reloaded.get(plainId, CWD))?.talk).toBeUndefined();
+  });
+
+  it('增量解析：追加、截断、半行、头部改写结果均与整份重读完全一致，且超上限会话照常返回', async () => {
+    const dir = path.join(tmp, 'projects', encodeCwd(CWD));
+    fs.mkdirSync(dir, { recursive: true });
+    const sid = 'aaaaaaaa-0000-4000-8000-000000000099';
+    const file = path.join(dir, `${sid}.jsonl`);
+
+    const makeTurn = (i: number, parentUuid: string | null, padLen = 0): { lines: string[]; lastUuid: string } => {
+      const u = `u_${i}`;
+      const a = `a_${i}`;
+      const pad = padLen > 0 ? ' ' + 'p'.repeat(padLen) : '';
+      return {
+        lines: [
+          JSON.stringify({
+            type: 'user',
+            uuid: u,
+            parentUuid,
+            timestamp: new Date(1_700_000_000_000 + i * 2000).toISOString(),
+            message: { role: 'user', content: `问题 ${i}${pad}` },
+          }),
+          JSON.stringify({
+            type: 'assistant',
+            uuid: a,
+            parentUuid: u,
+            timestamp: new Date(1_700_000_000_000 + i * 2000 + 500).toISOString(),
+            message: {
+              id: `m_${i}`,
+              role: 'assistant',
+              model: 'claude-sonnet-4-6',
+              usage: { input_tokens: 10 + i, cache_creation_input_tokens: 0, cache_read_input_tokens: 100, output_tokens: 20 },
+              content: [{ type: 'text', text: `回答 ${i}${pad}` }],
+            },
+          }),
+        ],
+        lastUuid: a,
+      };
+    };
+
+    const sess = new Sessions(new DotState(new StateStore(path.join(tmp, 'st-inc.json'))));
+    const freshCheck = async () => {
+      const fresh = new Sessions(new DotState(new StateStore(path.join(tmp, 'st-inc-fresh.json'))));
+      const [got, expected] = await Promise.all([
+        sess.historyVersioned(sid, CWD, null, { turns: 'all' }),
+        fresh.historyVersioned(sid, CWD, null, { turns: 'all' }),
+      ]);
+      expect(got).toEqual(expected);
+      expect(await sess.parsedHistory(file)).toEqual(await fresh.parsedHistory(file));
+      return got;
+    };
+
+    // 1) 初始写入（< 4KB）后追加并跨过 4KB 头部指纹边界
+    const t0 = makeTurn(0, null, 200);
+    fs.writeFileSync(file, t0.lines.join('\n') + '\n');
+    const r0 = await freshCheck();
+    expect(r0.entries).toHaveLength(2);
+
+    await new Promise((r) => setTimeout(r, 15));
+    const t1 = makeTurn(1, t0.lastUuid, 3000);
+    fs.appendFileSync(file, t1.lines.join('\n') + '\n');
+    const r1 = await freshCheck();
+    expect(r1.entries).toHaveLength(4);
+
+    // 2) 半行（末尾无换行且 JSON 未写完）→ 再补齐后半行 + 换行
+    await new Promise((r) => setTimeout(r, 15));
+    const t2 = makeTurn(2, t1.lastUuid);
+    const halfCut = Math.floor(t2.lines[0]!.length / 2);
+    fs.appendFileSync(file, t2.lines[0]!.slice(0, halfCut));
+    const rHalf = await freshCheck();
+    expect(rHalf.entries).toHaveLength(4); // 半行未提交
+
+    await new Promise((r) => setTimeout(r, 15));
+    fs.appendFileSync(file, t2.lines[0]!.slice(halfCut) + '\n' + t2.lines[1]!); // 末尾是完整 JSON 但无换行
+    const rNoNl = await freshCheck();
+    expect(rNoNl.entries).toHaveLength(6);
+
+    await new Promise((r) => setTimeout(r, 15));
+    const t3 = makeTurn(3, t2.lastUuid);
+    fs.appendFileSync(file, '\n' + t3.lines.join('\n') + '\n');
+    const r3 = await freshCheck();
+    expect(r3.entries).toHaveLength(8);
+
+    // 3) 头部改写（文件整体变大，但前 4KB 内容变化 → 必须退回整份重读）
+    await new Promise((r) => setTimeout(r, 15));
+    const t0Edited = makeTurn(0, null, 260); // 首行内容变化且更长
+    const rewritten = [
+      ...t0Edited.lines,
+      ...t1.lines,
+      ...t2.lines,
+      ...t3.lines,
+    ].join('\n') + '\n';
+    expect(Buffer.byteLength(rewritten)).toBeGreaterThan(fs.statSync(file).size);
+    fs.writeFileSync(file, rewritten);
+    const rHead = await freshCheck();
+    expect(rHead.entries).toHaveLength(8);
+
+    // 4) 截断（文件变小 → 必须退回整份重读）
+    await new Promise((r) => setTimeout(r, 15));
+    fs.writeFileSync(file, t0.lines.join('\n') + '\n');
+    const rTrunc = await freshCheck();
+    expect(rTrunc.entries).toHaveLength(2);
+
+    // 5) 单会话超过字节上限时照常返回（不缓存、不报错）
+    const tinySess = new Sessions(new DotState(new StateStore(path.join(tmp, 'st-tiny.json'))), null, null, {
+      pagedHistoryCacheMaxBytes: 1,
+    });
+    const rTiny = await tinySess.historyVersioned(sid, CWD, null, { turns: 'all' });
+    expect(rTiny.entries).toHaveLength(2);
+  });
+
+  it('竞态：解析进行中文件又追加时，后续并发请求不会拿旧 inflight 结果贴新 version', async () => {
+    const dir = path.join(tmp, 'projects', encodeCwd(CWD));
+    fs.mkdirSync(dir, { recursive: true });
+    const sid = 'aaaaaaaa-0000-4000-8000-00000000009a';
+    const file = path.join(dir, `${sid}.jsonl`);
+
+    const lineU0 = JSON.stringify({
+      type: 'user',
+      uuid: 'u_0',
+      parentUuid: null,
+      timestamp: '2026-01-01T00:00:00.000Z',
+      message: { role: 'user', content: '第一轮' },
+    });
+    const lineA0 = JSON.stringify({
+      type: 'assistant',
+      uuid: 'a_0',
+      parentUuid: 'u_0',
+      timestamp: '2026-01-01T00:00:01.000Z',
+      message: { id: 'm_0', role: 'assistant', content: [{ type: 'text', text: '回答 0' }] },
+    });
+    const lineU1 = JSON.stringify({
+      type: 'user',
+      uuid: 'u_1',
+      parentUuid: 'a_0',
+      timestamp: '2026-01-01T00:00:02.000Z',
+      message: { role: 'user', content: '第二轮追加' },
+    });
+    const lineA1 = JSON.stringify({
+      type: 'assistant',
+      uuid: 'a_1',
+      parentUuid: 'u_1',
+      timestamp: '2026-01-01T00:00:03.000Z',
+      message: { id: 'm_1', role: 'assistant', content: [{ type: 'text', text: '回答 1' }] },
+    });
+    fs.writeFileSync(file, [lineU0, lineA0].join('\n') + '\n');
+
+    const sess = new Sessions(new DotState(new StateStore(path.join(tmp, 'st-race.json'))));
+
+    // 拦截第一次 open：在 fh.stat() 捕获旧 size 后的首次 read 处暂停，制造「解析进行中文件又追加」窗口
+    let signalFirstRead!: () => void;
+    const firstReadStarted = new Promise<void>((r) => {
+      signalFirstRead = r;
+    });
+    let releaseFirstRead!: () => void;
+    const gate = new Promise<void>((r) => {
+      releaseFirstRead = r;
+    });
+
+    const origOpen = fs.promises.open.bind(fs.promises);
+    let intercepted = false;
+    const openSpy = vi.spyOn(fs.promises, 'open').mockImplementation(async (p, ...rest) => {
+      const fh = await origOpen(p, ...(rest as Parameters<typeof fs.promises.open> extends [unknown, ...infer R] ? R : never));
+      if (!intercepted && String(p) === file) {
+        intercepted = true;
+        const origRead = fh.read.bind(fh);
+        let pausedOnce = false;
+        fh.read = (async (...args: Parameters<typeof fh.read>) => {
+          if (!pausedOnce) {
+            pausedOnce = true;
+            signalFirstRead();
+            await gate;
+          }
+          return origRead(...args);
+        }) as typeof fh.read;
+      }
+      return fh;
+    });
+
+    try {
+      const pA = sess.historyVersioned(sid, CWD, null, { turns: 'all' });
+      await firstReadStarted;
+
+      // 在 A 的 inflight 仍在进行时追加新轮次
+      await new Promise((r) => setTimeout(r, 20));
+      fs.appendFileSync(file, [lineU1, lineA1].join('\n') + '\n');
+      const stAfter = fs.statSync(file);
+
+      // B 带着新 stat 并发进入，会先命中 A 的 inflight
+      const pB = sess.historyVersioned(sid, CWD, null, { turns: 'all' });
+      // 给 B 一点时间挂到 inflight 上再放行 A
+      await new Promise((r) => setTimeout(r, 15));
+      releaseFirstRead();
+
+      const [resA, resB] = await Promise.all([pA, pB]);
+      expect(resA.entries).toHaveLength(2);
+      expect(resB.version).toBe(`6.${stAfter.size}.${stAfter.mtimeMs}`);
+      expect(resB.entries).toHaveLength(4);
+      expect(resB.entries![3]).toMatchObject({ uuid: 'a_1' });
+
+      // 下一次带 B 的 version 请求返回 unchanged，且 B 已包含完整 4 条，不会永久漏掉追加内容
+      const resSince = await sess.historyVersioned(sid, CWD, resB.version, { turns: 'all' });
+      expect(resSince.unchanged).toBe(true);
+    } finally {
+      openSpy.mockRestore();
+    }
   });
 });

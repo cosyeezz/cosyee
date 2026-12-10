@@ -1005,6 +1005,7 @@ export class DelegateJobs {
   private readonly silentAborted = new WeakSet<Gen>();
   private persistTimer: ReturnType<typeof setTimeout> | null = null;
   private lastPersistP: Promise<void> = Promise.resolve();
+  private lastIndexJson: string | null = null;
   private readonly now: () => number;
   private readonly maxJobMs: number;
   private readonly warnTokens: number;
@@ -1750,7 +1751,17 @@ export class DelegateJobs {
     const tasks: Promise<void>[] = [this.o.persist.save(this.snapshotPersisted()).catch(() => {})];
     if (this.o.persist.upsertIndex) {
       const entries = this.indexSnapshot();
-      if (entries.length > 0) tasks.push(this.o.persist.upsertIndex(entries).catch(() => {}));
+      if (entries.length > 0) {
+        const serialized = JSON.stringify(entries);
+        if (serialized !== this.lastIndexJson) {
+          this.lastIndexJson = serialized;
+          tasks.push(
+            this.o.persist.upsertIndex(entries).catch(() => {
+              if (this.lastIndexJson === serialized) this.lastIndexJson = null;
+            }),
+          );
+        }
+      }
     }
     this.lastPersistP = tasks.length === 1 ? tasks[0]! : Promise.all(tasks).then(() => undefined);
   }

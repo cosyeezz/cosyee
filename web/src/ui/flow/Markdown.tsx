@@ -492,16 +492,78 @@ const components: Components = {
   },
 };
 
+/** 模块级 Markdown 解析结果 LRU：切回已看过的会话或重挂载时直接命中，跳过 remark/rehype 同步解析 */
+const MD_CACHE_MAX_ENTRIES = 500;
+const MD_CACHE_MAX_CHARS = 2_000_000;
+const mdCache = new Map<string, { el: ReactNode; chars: number }>();
+let mdCacheChars = 0;
+let mdCacheHits = 0;
+let mdCacheMisses = 0;
+
+/** 测试用：清空 Markdown 解析缓存 */
+export function clearMarkdownCache(): void {
+  mdCache.clear();
+  mdCacheChars = 0;
+  mdCacheHits = 0;
+  mdCacheMisses = 0;
+}
+
+/** 测试用：读取 Markdown 解析缓存统计 */
+export function getMarkdownCacheStats(): { size: number; chars: number; hits: number; misses: number } {
+  return { size: mdCache.size, chars: mdCacheChars, hits: mdCacheHits, misses: mdCacheMisses };
+}
+
+function renderMarkdownCached(
+  text: string,
+  hasBaseFile: boolean,
+  hlVer: number,
+  rehypePlugins: ReturnType<typeof getHighlightPlugins>,
+): ReactNode {
+  const source = hideOpenSketch(text);
+  const key = `${hasBaseFile ? '1' : '0'}:${hlVer}\0${source}`;
+  const hit = mdCache.get(key);
+  if (hit) {
+    mdCacheHits++;
+    mdCache.delete(key);
+    mdCache.set(key, hit);
+    return hit.el;
+  }
+  mdCacheMisses++;
+  const el = ReactMarkdown({
+    remarkPlugins: hasBaseFile ? remarkPlugins : flowRemarkPlugins,
+    rehypePlugins,
+    components,
+    urlTransform,
+    children: source,
+  });
+  const chars = source.length;
+  if (chars <= MD_CACHE_MAX_CHARS) {
+    mdCache.set(key, { el, chars });
+    mdCacheChars += chars;
+    while (mdCache.size > MD_CACHE_MAX_ENTRIES || mdCacheChars > MD_CACHE_MAX_CHARS) {
+      const oldestKey = mdCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = mdCache.get(oldestKey)!;
+      mdCache.delete(oldestKey);
+      mdCacheChars -= oldest.chars;
+    }
+  }
+  return el;
+}
+
 export const Markdown = memo(function Markdown({ text, className, baseFile }: { text: string; className?: string; baseFile?: string }) {
   const hasFence = text.includes('```') || text.includes('~~~');
   const hlVer = useHighlightVersion(hasFence);
   const rehypePlugins = useMemo(() => getHighlightPlugins(hlVer), [hlVer]);
+  const hasBaseFile = Boolean(baseFile);
+  const rendered = useMemo(
+    () => renderMarkdownCached(text, hasBaseFile, hlVer, rehypePlugins),
+    [text, hasBaseFile, hlVer, rehypePlugins],
+  );
   return (
     <div className={`cz-flow__md${className ? ' ' + className : ''}`}>
       <BaseFileContext.Provider value={baseFile}>
-        <ReactMarkdown remarkPlugins={baseFile ? remarkPlugins : flowRemarkPlugins} rehypePlugins={rehypePlugins} components={components} urlTransform={urlTransform}>
-          {hideOpenSketch(text)}
-        </ReactMarkdown>
+        {rendered}
       </BaseFileContext.Provider>
     </div>
   );

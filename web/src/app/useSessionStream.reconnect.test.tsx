@@ -245,6 +245,23 @@ describe('useSessionStream 自动续轮与断线重连回归测试', () => {
       expect(last!.loadError).toBeUndefined();
       expect(visibleTurns(last)).toEqual(before);
     });
+
+    it('运行中重连时已知会话在跑：直接不带 since 拉历史，不触发串行二次请求', async () => {
+      h.history.mockResolvedValueOnce({ version: 'v1', entries: oneTurnEntries });
+      await show(SID);
+      // 此时缓存里有 v1，随后会话进入 running 状态
+      subscribeBurst(SID, [initEvent]);
+      expect(last!.status).toBe('running');
+
+      h.history.mockResolvedValueOnce({ version: 'v2', entries: twoTurnEntries });
+      triggerReconnect();
+      await flush();
+
+      expect(h.history).toHaveBeenCalledTimes(2);
+      const secondOpts = h.history.mock.calls[1]![2] as { since?: string; turns?: number } | undefined;
+      expect(secondOpts?.since).toBeUndefined();
+      expect(visibleTurns(last)).toHaveLength(2);
+    });
   });
 
   describe('3. 其余时序矩阵回归检查', () => {

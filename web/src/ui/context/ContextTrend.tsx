@@ -3,7 +3,7 @@
 // 2. 细分割线 + 「缓存命中」标题行与命中率折线（creditsOnly / 无命中率时隐藏）；
 // 3. 细分割线 + 「上下文」标题行（「最大增长」按钮）与三段堆叠柱；
 // 折线与堆叠柱由 ContextCacheChart split 模式渲染，共享横轴几何、悬停竖线与明细气泡。
-import { useMemo, useRef, type ReactNode } from 'react';
+import { memo, useMemo, useRef, type ReactNode } from 'react';
 import type { CachePoint, CompactMark, Turn } from '@cosyee/shared';
 import { CountUp } from '../motion/CountUp';
 import { cacheChartSummary, ContextCacheChart, type ContextCacheChartHandle } from './ContextCacheChart';
@@ -28,7 +28,7 @@ export interface ContextTrendProps {
 
 const pctInt = (n: number) => `${Math.round(n)}%`;
 
-export function ContextTrend({
+export const ContextTrend = memo(function ContextTrend({
   used,
   window: windowTokens,
   percent = null,
@@ -45,7 +45,7 @@ export function ContextTrend({
   const chartRef = useRef<ContextCacheChartHandle>(null);
   const summary = useMemo(() => cacheChartSummary(points, creditsOnly), [points, creditsOnly]);
 
-  const rateCaption = (
+  const rateCaption = useMemo(() => (
     <div className="cz-ctx__trend-cap">
       <span className="cz-ctx__trend-cap-label">缓存命中</span>
       {summary.lastRate !== null && (
@@ -60,9 +60,9 @@ export function ContextTrend({
         />
       )}
     </div>
-  );
+  ), [summary.lastRate, intro]);
 
-  const barCaption = (
+  const barCaption = useMemo(() => (
     <div className="cz-ctx__trend-cap">
       <span className="cz-ctx__trend-cap-label">上下文</span>
       {summary.topIndex > 0 && (
@@ -75,7 +75,7 @@ export function ContextTrend({
         </button>
       )}
     </div>
-  );
+  ), [summary.topIndex, summary.topDelta]);
 
   return (
     <div className={`cz-ctx__trend${compact ? ' is-compact' : ''}`}>
@@ -124,4 +124,4 @@ export function ContextTrend({
       />
     </div>
   );
-}
+});

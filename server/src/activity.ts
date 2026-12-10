@@ -29,6 +29,17 @@ const HISTORY_FORMAT = 5;
 const FORK_CHAIN_MAX = 20;
 const CONCURRENCY = 16;
 const DEFAULT_CACHE_MAX = 64;
+const NATIVE_SUBAGENT_CACHE_MAX = 512;
+
+interface NativeSubagentCacheEntry {
+  jsonlMtimeMs: number;
+  jsonlSize: number;
+  metaMtimeMs: number;
+  metaSize: number;
+  data: NativeSubagentData;
+}
+
+const nativeSubagentCache = new Map<string, NativeSubagentCacheEntry>();
 
 const COSYEE_TOOL_PREFIX = 'mcp__cosyee__';
 const DELEGATE_TOOL = 'mcp__cosyee__delegate';
@@ -121,12 +132,32 @@ export interface NativeSubagentData {
   skillCalls: Record<string, number>;
 }
 
-/** 读取一个原生子代理的 meta.json 与 jsonl（流式扫描，提取首末时间戳、实际模型、工具与技能次数） */
+/** 读取一个原生子代理的 meta.json 与 jsonl（流式扫描，提取首末时间戳、实际模型、工具与技能次数）；按 mtime+size 缓存 */
 export async function readNativeSubagentData(subDir: string, agentId: string): Promise<NativeSubagentData> {
+  const file = path.join(subDir, `agent-${agentId}.jsonl`);
+  const metaFile = path.join(subDir, `agent-${agentId}.meta.json`);
+  const [stJsonl, stMeta] = await Promise.all([
+    fs.promises.stat(file).catch(() => null),
+    fs.promises.stat(metaFile).catch(() => null),
+  ]);
+  const jMtime = stJsonl ? stJsonl.mtimeMs : -1;
+  const jSize = stJsonl ? stJsonl.size : -1;
+  const mMtime = stMeta ? stMeta.mtimeMs : -1;
+  const mSize = stMeta ? stMeta.size : -1;
+
+  const hit = nativeSubagentCache.get(file);
+  if (hit && hit.jsonlMtimeMs === jMtime && hit.jsonlSize === jSize && hit.metaMtimeMs === mMtime && hit.metaSize === mSize) {
+    nativeSubagentCache.delete(file);
+    nativeSubagentCache.set(file, hit);
+    return hit.data;
+  }
+
   let meta: Json = {};
-  try {
-    meta = JSON.parse(await fs.promises.readFile(path.join(subDir, `agent-${agentId}.meta.json`), 'utf8')) as Json;
-  } catch { /* 老会话没有 meta 或坏文件 */ }
+  if (stMeta) {
+    try {
+      meta = JSON.parse(await fs.promises.readFile(metaFile, 'utf8')) as Json;
+    } catch { /* 老会话没有 meta 或坏文件 */ }
+  }
 
   const toolCalls: Record<string, number> = {};
   const seenTools = new Set<string>();
@@ -136,53 +167,54 @@ export async function readNativeSubagentData(subDir: string, agentId: string): P
   let model: string | undefined;
   let effort: string | undefined;
 
-  const file = path.join(subDir, `agent-${agentId}.jsonl`);
-  const rl = readline.createInterface({ input: fs.createReadStream(file, { encoding: 'utf8' }), crlfDelay: Infinity });
-  try {
-    for await (const line of rl) {
-      if (!line) continue;
-      const e = parseLine(line);
-      if (!e || typeof e !== 'object') continue;
-      if (typeof e.timestamp === 'string') {
-        const ts = Date.parse(e.timestamp);
-        if (Number.isFinite(ts) && ts > 0) {
-          if (firstTs === undefined) firstTs = ts;
-          lastTs = ts;
-        }
-      }
-      if (e.type === 'assistant') {
-        const msg = e.message;
-        if (isObj(msg)) {
-          if (typeof msg.model === 'string' && msg.model && !msg.model.startsWith('<')) model = msg.model;
-          if (typeof e.effort === 'string' && e.effort) effort = e.effort;
-          const content = Array.isArray(msg.content) ? msg.content : [];
-          for (const b of content) {
-            if (!isObj(b) || b.type !== 'tool_use') continue;
-            const id = str(b.id);
-            const name = str(b.name);
-            if (!name) continue;
-            if (id) {
-              if (seenTools.has(id)) continue;
-              seenTools.add(id);
-            }
-            toolCalls[name] = (toolCalls[name] ?? 0) + 1;
-            if (name === 'Skill' && id) {
-              const skillName = isObj(b.input) ? str(b.input.skill) : '';
-              skillById.set(id, { name: skillName, error: false });
-            }
+  if (stJsonl) {
+    const rl = readline.createInterface({ input: fs.createReadStream(file, { encoding: 'utf8' }), crlfDelay: Infinity });
+    try {
+      for await (const line of rl) {
+        if (!line) continue;
+        const e = parseLine(line);
+        if (!e || typeof e !== 'object') continue;
+        if (typeof e.timestamp === 'string') {
+          const ts = Date.parse(e.timestamp);
+          if (Number.isFinite(ts) && ts > 0) {
+            if (firstTs === undefined) firstTs = ts;
+            lastTs = ts;
           }
         }
-      } else if (e.type === 'user' && isObj(e.message) && Array.isArray(e.message.content)) {
-        for (const b of e.message.content) {
-          if (!isObj(b) || b.type !== 'tool_result' || b.is_error !== true) continue;
-          const id = str(b.tool_use_id);
-          const sk = id ? skillById.get(id) : undefined;
-          if (sk) sk.error = true;
+        if (e.type === 'assistant') {
+          const msg = e.message;
+          if (isObj(msg)) {
+            if (typeof msg.model === 'string' && msg.model && !msg.model.startsWith('<')) model = msg.model;
+            if (typeof e.effort === 'string' && e.effort) effort = e.effort;
+            const content = Array.isArray(msg.content) ? msg.content : [];
+            for (const b of content) {
+              if (!isObj(b) || b.type !== 'tool_use') continue;
+              const id = str(b.id);
+              const name = str(b.name);
+              if (!name) continue;
+              if (id) {
+                if (seenTools.has(id)) continue;
+                seenTools.add(id);
+              }
+              toolCalls[name] = (toolCalls[name] ?? 0) + 1;
+              if (name === 'Skill' && id) {
+                const skillName = isObj(b.input) ? str(b.input.skill) : '';
+                skillById.set(id, { name: skillName, error: false });
+              }
+            }
+          }
+        } else if (e.type === 'user' && isObj(e.message) && Array.isArray(e.message.content)) {
+          for (const b of e.message.content) {
+            if (!isObj(b) || b.type !== 'tool_result' || b.is_error !== true) continue;
+            const id = str(b.tool_use_id);
+            const sk = id ? skillById.get(id) : undefined;
+            if (sk) sk.error = true;
+          }
         }
       }
+    } catch { /* 文件不存在或读失败 */ } finally {
+      rl.close();
     }
-  } catch { /* 文件不存在或读失败 */ } finally {
-    rl.close();
   }
 
   const skillCalls: Record<string, number> = {};
@@ -190,7 +222,7 @@ export async function readNativeSubagentData(subDir: string, agentId: string): P
     if (!sk.error && sk.name) skillCalls[sk.name] = (skillCalls[sk.name] ?? 0) + 1;
   }
 
-  return {
+  const data: NativeSubagentData = {
     agentId,
     ...(typeof meta.toolUseId === 'string' && meta.toolUseId ? { toolUseId: meta.toolUseId } : {}),
     ...(typeof meta.agentType === 'string' && meta.agentType ? { agentType: meta.agentType } : {}),
@@ -205,6 +237,15 @@ export async function readNativeSubagentData(subDir: string, agentId: string): P
     toolCalls,
     skillCalls,
   };
+  if (stJsonl || stMeta) {
+    nativeSubagentCache.delete(file);
+    nativeSubagentCache.set(file, { jsonlMtimeMs: jMtime, jsonlSize: jSize, metaMtimeMs: mMtime, metaSize: mSize, data });
+    if (nativeSubagentCache.size > NATIVE_SUBAGENT_CACHE_MAX) {
+      const oldest = nativeSubagentCache.keys().next().value;
+      if (oldest !== undefined) nativeSubagentCache.delete(oldest);
+    }
+  }
+  return data;
 }
 
 function mapDelegateState(state: DelegateJobState): { status: 'running' | 'done' | 'error'; delegateState?: 'resuming' | 'paused' } {
@@ -735,7 +776,7 @@ async function collectNativeSubagents(loc: LocatedSession, chain: readonly strin
 }
 
 export interface SessionActivityDeps {
-  sessions: Pick<Sessions, 'locate'>;
+  sessions: Pick<Sessions, 'locate'> & Partial<Pick<Sessions, 'parsedHistory'>>;
   forkSrcOf?: (id: string) => string | null;
   delegateRecord?: Pick<DelegateRecorder, 'readIndex' | 'indexMtime'>;
   liveDelegateIndex?: (id: string) => DelegateIndexEntry[];
@@ -810,13 +851,16 @@ export class SessionActivityService {
       return overlayLiveDelegates(hit.activity, live);
     }
 
-    const pending = this.inflight.get(cacheKey + '\0' + loc.file);
+    const inflightKey = `${id}\0${cwd}`;
+    const pending = this.inflight.get(inflightKey);
     if (pending) return overlayLiveDelegates(await pending, live);
 
-    const inflightKey = cacheKey + '\0' + loc.file;
     const job = (async (): Promise<SessionActivity> => {
+      const readMain = this.deps.sessions.parsedHistory
+        ? this.deps.sessions.parsedHistory(loc.file, st)
+        : readParsedMainFile(loc.file);
       const [parsed, nativeTargets, delegateIndex] = await Promise.all([
-        readParsedMainFile(loc.file),
+        readMain,
         collectNativeSubagents(loc, chain),
         this.collectDelegateIndex(chain),
       ]);

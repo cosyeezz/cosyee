@@ -3,7 +3,7 @@
 // 下区：每次 API 请求一根三段堆叠柱（底：读缓存、中：写缓存、顶：未命中），柱高 = 上下文大小，左上角叠放竖排图例；
 // 两区共用横向格子中心 PAD_X + slot * (i + 0.5)，悬停竖线与压缩竖虚线贯穿两区；
 // 悬停或键盘左右键切换时在提示框内一并展示增长来源（最多前 3 条），「最大增长」按钮直接高亮对应柱子并显示提示。
-import { forwardRef, useEffect, useId, useImperativeHandle, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent, type ReactNode } from 'react';
+import { forwardRef, memo, useEffect, useId, useImperativeHandle, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent, type ReactNode } from 'react';
 import type { CachePoint, CompactMark, Turn } from '@cosyee/shared';
 import { prettyModel } from '../flow/format';
 import { CountUp } from '../motion/CountUp';
@@ -127,7 +127,7 @@ export interface ContextCacheChartProps {
   barCaption?: ReactNode;
 }
 
-export const ContextCacheChart = forwardRef<ContextCacheChartHandle, ContextCacheChartProps>(function ContextCacheChart({
+export const ContextCacheChart = memo(forwardRef<ContextCacheChartHandle, ContextCacheChartProps>(function ContextCacheChart({
   points,
   turns,
   compactions,
@@ -780,4 +780,4 @@ export const ContextCacheChart = forwardRef<ContextCacheChartHandle, ContextCach
       </div>
     </div>
   );
-});
+}));

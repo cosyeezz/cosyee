@@ -791,6 +791,32 @@ export function sliceHistoryPage(parsed: ParsedHistory, opts: HistorySliceOption
   return page;
 }
 
+/** 粗略估算已过滤 JSON 条目占用的内存字节数（用于历史解析缓存的字节上限 LRU）。 */
+function estimateJsonBytes(v: unknown): number {
+  if (v === null || v === undefined) return 8;
+  switch (typeof v) {
+    case 'string':
+      return v.length * 2 + 16;
+    case 'number':
+    case 'boolean':
+      return 8;
+    case 'object': {
+      if (Array.isArray(v)) {
+        let sum = 32;
+        for (let i = 0; i < v.length; i++) sum += estimateJsonBytes(v[i]);
+        return sum;
+      }
+      let sum = 64;
+      for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
+        sum += k.length * 2 + 16 + estimateJsonBytes(val);
+      }
+      return sum;
+    }
+    default:
+      return 8;
+  }
+}
+
 /** 累积器：逐行喂入，得到过滤后的条目（标题类只保留每种最后一条，放在末尾）。 */
 export class HistoryFilter {
   private entries: IndexedEntry[] = [];
@@ -799,9 +825,16 @@ export class HistoryFilter {
   private tools = new Map<string, string>();
   private toolName = (id: string): string | undefined => this.tools.get(id);
   private lineSeq = 0;
+  private _estimatedBytes = 0;
+
+  /** 估算当前累积条目占用的内存字节数（供缓存 LRU 计费） */
+  get estimatedBytes(): number {
+    return this._estimatedBytes;
+  }
 
   push(line: string, lineNo?: number): void {
     const ln = lineNo ?? ++this.lineSeq;
+    if (lineNo !== undefined && lineNo > this.lineSeq) this.lineSeq = lineNo;
     // 元数据行以 {"type":" 开头，可以不解析就判断类型，省掉大行的 JSON.parse
     const m = /^\{"type":"([A-Za-z0-9_-]+)"/.exec(line);
     if (m && !KEEP_CHAIN.has(m[1]!) && !TITLE_TYPES.includes(m[1]!) && !(m[1] === 'attachment' && line.includes('"queued_command"'))) return;
@@ -819,7 +852,10 @@ export class HistoryFilter {
       for (const c of e.message.content) if (c?.type === 'tool_use' && typeof c.id === 'string') this.tools.set(c.id, String(c.name));
     }
     const f = filterEntry(e, this.toolName);
-    if (f) this.entries.push({ line: ln, entry: f });
+    if (f) {
+      this.entries.push({ line: ln, entry: f });
+      this._estimatedBytes += estimateJsonBytes(f) + 32;
+    }
   }
 
   result(): Json[] {
@@ -829,6 +865,32 @@ export class HistoryFilter {
   /** 分页用：基于全量执行活跃分支裁剪并计算全量 meta（cache / compactions） */
   parsed(): ParsedHistory {
     const active = filterActiveBranch(this.entries.filter((x) => x.entry.isSidechain !== true));
+    return analyzeActive(active);
+  }
+
+  /**
+   * 增量解析专用：文件末尾没有换行符的未提交行（可能是半行，也可能是无尾换行的完整 JSON）。
+   * 不修改内部状态（由下次追加时从上次换行偏移重读），只在本次返回值里临时纳入有效行。
+   */
+  parsedWithTrailingLine(trailingLine: string | null, nextLineNo: number): ParsedHistory {
+    if (!trailingLine) return this.parsed();
+    const m = /^\{"type":"([A-Za-z0-9_-]+)"/.exec(trailingLine);
+    if (m && !KEEP_CHAIN.has(m[1]!) && !TITLE_TYPES.includes(m[1]!) && !(m[1] === 'attachment' && trailingLine.includes('"queued_command"'))) {
+      return this.parsed();
+    }
+    const e = parseLine(trailingLine);
+    if (!e || TITLE_TYPES.includes(e.type)) return this.parsed();
+    let toolName = this.toolName;
+    if (e.type === 'assistant' && Array.isArray(e.message?.content)) {
+      const extra = new Map<string, string>();
+      for (const c of e.message.content) if (c?.type === 'tool_use' && typeof c.id === 'string') extra.set(c.id, String(c.name));
+      if (extra.size > 0) toolName = (id: string) => extra.get(id) ?? this.tools.get(id);
+    }
+    const f = filterEntry(e, toolName);
+    if (!f || f.isSidechain === true) return this.parsed();
+    const base = this.entries.filter((x) => x.entry.isSidechain !== true);
+    base.push({ line: nextLineNo, entry: f });
+    const active = filterActiveBranch(base);
     return analyzeActive(active);
   }
 }

@@ -26,6 +26,65 @@ import { ACCOUNT_ID_RE } from '../workspaces.js';
 import { DELEGATE_PROMPT_SUBTYPE } from '../systemPrompt/delegate.js';
 import { DELEGATE_WARN_SUBTYPE } from './mcp.js';
 
+const DELEGATE_USAGE_CACHE_MAX = 512;
+const DELEGATE_USAGE_CONCURRENCY = 16;
+const INDEX_FILE_CACHE_MAX = 256;
+const JOBS_FILE_CACHE_MAX = 256;
+
+const delegateUsageFileCache = new Map<string, { mtimeMs: number; size: number; points: CachePoint[] }>();
+const indexFileCache = new Map<string, { mtimeMs: number; size: number; entries: DelegateIndexEntry[] }>();
+const jobsFileCache = new Map<string, { mtimeMs: number; size: number; data: PersistedJobs | null }>();
+
+function lruSet<V>(map: Map<string, V>, key: string, value: V, max: number): void {
+  map.delete(key);
+  map.set(key, value);
+  if (map.size > max) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+}
+
+async function mapLimit<T, R>(items: readonly T[], limit: number, fn: (x: T) => Promise<R>): Promise<R[]> {
+  const out: R[] = new Array(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const i = next++;
+      out[i] = await fn(items[i]!);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  return out;
+}
+
+async function readDelegateUsagePoints(file: string): Promise<CachePoint[]> {
+  let st: fs.Stats;
+  try {
+    st = await fs.promises.stat(file);
+  } catch {
+    return [];
+  }
+  const hit = delegateUsageFileCache.get(file);
+  if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
+    lruSet(delegateUsageFileCache, file, hit, DELEGATE_USAGE_CACHE_MAX);
+    return hit.points;
+  }
+  let raw: string;
+  try {
+    raw = await fs.promises.readFile(file, 'utf8');
+  } catch {
+    return [];
+  }
+  const points: CachePoint[] = [];
+  for (const line of raw.split('\n')) {
+    if (!line || !line.includes(COSYEE_USAGE_SUBTYPE)) continue;
+    const e = parseLine(line);
+    if (isCosyeeUsageEvent(e)) pushCachePoint(points, e.point);
+  }
+  lruSet(delegateUsageFileCache, file, { mtimeMs: st.mtimeMs, size: st.size, points }, DELEGATE_USAGE_CACHE_MAX);
+  return points;
+}
+
 export interface DelegateIdRecord {
   backend: string;
   /** 账号类型（group）；旧记录缺失时按 backend / 账号推断 */
@@ -447,42 +506,30 @@ export class DelegateRecorder {
       .sort();
     if (toolUseIds.length === 0) return [];
 
-    const persisted = this.readJobs(sessionId);
+    const persisted = await this.readJobsAsync(sessionId);
     const jobByTool = new Map<string, PersistedJob>();
     if (persisted) {
       for (const j of persisted.jobs) jobByTool.set(j.toolUseId, j);
     }
 
-    const out: DelegateUsageRecord[] = [];
-    for (const toolUseId of toolUseIds) {
-      let raw: string;
-      try {
-        raw = await fs.promises.readFile(path.join(sessionDir, `${toolUseId}.jsonl`), 'utf8');
-      } catch {
-        continue;
-      }
-      const points: CachePoint[] = [];
-      for (const line of raw.split('\n')) {
-        if (!line || !line.includes(COSYEE_USAGE_SUBTYPE)) continue;
-        const e = parseLine(line);
-        if (isCosyeeUsageEvent(e)) pushCachePoint(points, e.point);
-      }
-      if (points.length === 0) continue;
+    const records = await mapLimit(toolUseIds, DELEGATE_USAGE_CONCURRENCY, async (toolUseId): Promise<DelegateUsageRecord | null> => {
+      const points = await readDelegateUsagePoints(path.join(sessionDir, `${toolUseId}.jsonl`));
+      if (points.length === 0) return null;
 
       const job = jobByTool.get(toolUseId);
       const idRec = job ? await this.readId(job.conversationId) : null;
       const agentId = job?.conversationId ?? toolUseId;
       const agentType = job?.agent || idRec?.agent || undefined;
       const source = asDelegateSource(idRec?.backend) ?? inferSourceFromPoints(points);
-      out.push({
+      return {
         agentId,
         toolUseId,
         ...(agentType ? { agentType } : {}),
         ...(source ? { source } : {}),
         points,
-      });
-    }
-    return out;
+      };
+    });
+    return records.filter((r): r is DelegateUsageRecord => r !== null);
   }
 
   /** 存一份任务结果。放在各会话之外：分支会话也能凭 id 取到来源会话里的结果 */
@@ -569,9 +616,20 @@ export class DelegateRecorder {
     return next;
   }
 
-  private readIndexFileSync(file: string): DelegateIndexEntry[] | null {
+  private async readIndexFile(file: string): Promise<DelegateIndexEntry[] | null> {
+    let st: fs.Stats;
     try {
-      const raw = JSON.parse(fs.readFileSync(file, 'utf8')) as { entries?: unknown } | unknown[] | null;
+      st = await fs.promises.stat(file);
+    } catch {
+      return null;
+    }
+    const hit = indexFileCache.get(file);
+    if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
+      lruSet(indexFileCache, file, hit, INDEX_FILE_CACHE_MAX);
+      return hit.entries;
+    }
+    try {
+      const raw = JSON.parse(await fs.promises.readFile(file, 'utf8')) as { entries?: unknown } | unknown[] | null;
       const list = Array.isArray(raw) ? raw : raw && typeof raw === 'object' && Array.isArray(raw.entries) ? raw.entries : null;
       if (!list) return null;
       const out: DelegateIndexEntry[] = [];
@@ -579,6 +637,7 @@ export class DelegateRecorder {
         const parsed = parseIndexEntry(item);
         if (parsed) out.push(parsed);
       }
+      lruSet(indexFileCache, file, { mtimeMs: st.mtimeMs, size: st.size, entries: out }, INDEX_FILE_CACHE_MAX);
       return out;
     } catch {
       return null;
@@ -612,7 +671,7 @@ export class DelegateRecorder {
     } catch {
       return null;
     }
-    const persisted = this.readJobs(sessionId);
+    const persisted = await this.readJobsAsync(sessionId);
     const toolUseIds = names
       .filter((n) => n.endsWith('.jsonl'))
       .map((n) => n.slice(0, -'.jsonl'.length))
@@ -676,7 +735,8 @@ export class DelegateRecorder {
     const next = prev
       .then(async () => {
         const file = path.join(this.dir, sessionId, 'index.json');
-        const existing = this.readIndexFileSync(file) ?? (await this.backfillIndex(sessionId)) ?? [];
+        const diskExisting = await this.readIndexFile(file);
+        const existing = diskExisting ?? (await this.backfillIndex(sessionId)) ?? [];
         const map = new Map<string, DelegateIndexEntry>();
         for (const e of existing) map.set(e.toolUseId, e);
         for (const raw of incoming) {
@@ -698,7 +758,11 @@ export class DelegateRecorder {
             ...(raw.wasForeground || prevEntry?.wasForeground ? { wasForeground: true } : {}),
           });
         }
-        await this.writeIndexAtomic(sessionId, [...map.values()]);
+        const nextEntries = [...map.values()];
+        if (diskExisting !== null && JSON.stringify({ entries: nextEntries }) === JSON.stringify({ entries: existing })) {
+          return;
+        }
+        await this.writeIndexAtomic(sessionId, nextEntries);
       })
       .catch(() => {});
     this.indexChains.set(sessionId, next);
@@ -712,14 +776,14 @@ export class DelegateRecorder {
     if (pending) await pending.catch(() => {});
 
     const file = path.join(this.dir, sessionId, 'index.json');
-    const existing = this.readIndexFileSync(file);
+    const existing = await this.readIndexFile(file);
     if (existing) return existing;
 
     let result: DelegateIndexEntry[] = [];
     const prev = this.indexChains.get(sessionId) ?? Promise.resolve();
     const next = prev
       .then(async () => {
-        const again = this.readIndexFileSync(file);
+        const again = await this.readIndexFile(file);
         if (again) {
           result = again;
           return;
@@ -750,12 +814,9 @@ export class DelegateRecorder {
     return 0;
   }
 
-  /** 同步读取会话的委派任务快照；文件不存在或损坏返回 null */
-  readJobs(sessionId: string): PersistedJobs | null {
-    if (!isSafeId(sessionId)) return null;
-    const file = path.join(this.dir, sessionId, 'jobs.json');
+  private parseJobsText(text: string): PersistedJobs | null {
     try {
-      const raw = JSON.parse(fs.readFileSync(file, 'utf8')) as Partial<PersistedJobs> | null;
+      const raw = JSON.parse(text) as Partial<PersistedJobs> | null;
       if (!raw || !Array.isArray(raw.jobs)) return null;
       const jobs: PersistedJob[] = [];
       for (const j of raw.jobs) {
@@ -837,6 +898,41 @@ export class DelegateRecorder {
         pendingNotifications,
         ...(unreadNotifications.length ? { unreadNotifications } : {}),
       };
+    } catch {
+      return null;
+    }
+  }
+
+  /** 异步读取会话的委派任务快照（带 mtime+size 内存缓存，供请求路径使用） */
+  private async readJobsAsync(sessionId: string): Promise<PersistedJobs | null> {
+    if (!isSafeId(sessionId)) return null;
+    const file = path.join(this.dir, sessionId, 'jobs.json');
+    let st: fs.Stats;
+    try {
+      st = await fs.promises.stat(file);
+    } catch {
+      return null;
+    }
+    const hit = jobsFileCache.get(file);
+    if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
+      lruSet(jobsFileCache, file, hit, JOBS_FILE_CACHE_MAX);
+      return hit.data;
+    }
+    try {
+      const data = this.parseJobsText(await fs.promises.readFile(file, 'utf8'));
+      lruSet(jobsFileCache, file, { mtimeMs: st.mtimeMs, size: st.size, data }, JOBS_FILE_CACHE_MAX);
+      return data;
+    } catch {
+      return null;
+    }
+  }
+
+  /** 同步读取会话的委派任务快照；文件不存在或损坏返回 null */
+  readJobs(sessionId: string): PersistedJobs | null {
+    if (!isSafeId(sessionId)) return null;
+    const file = path.join(this.dir, sessionId, 'jobs.json');
+    try {
+      return this.parseJobsText(fs.readFileSync(file, 'utf8'));
     } catch {
       return null;
     }

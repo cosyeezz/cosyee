@@ -1,7 +1,7 @@
 // 当前打开的会话：订阅 WS、加载历史、把实时事件交给 reducer。
 // 时序：先挂监听再 subscribe（后端先发 status，若本轮未结束再发 replay），同时拉历史；
 // 历史回来之前收到的 event / replay / status 先排队，历史载入后按顺序应用，避免与历史重复或丢失。
-import { startTransition, useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { AppliedSettings, ContextUsage, DelegateJobInfo, PendingPrompt, QueueItem, ReplyMap, RunStatus, TranslationMap, ServerMsg, StopInfo, WaitingDetail } from '@cosyee/shared';
 import { api, socket } from '../core/api';
 import { dropHistory, getHistory, HISTORY_PAGE_TURNS, putHistory } from '../core/historyCache';
@@ -76,6 +76,21 @@ export function keepOlderTurns(prev: ConvState, next: ConvState, pageStart: numb
     : { turns, meta: next.meta, book: next.book };
 }
 
+const PENDING_CHUNK_THRESHOLD = 200;
+const PENDING_CHUNK_SIZE = 100;
+
+const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null;
+const isTurnStart = (e: unknown): boolean =>
+  isObj(e) && ((e.type === 'system' && e.subtype === 'init') || e.type === 'stream_event' || e.type === 'assistant');
+
+const countPendingEvents = (msgs: readonly SessionMsg[]): number => {
+  let total = 0;
+  for (const m of msgs) total += m.t === 'replay' ? m.events.length : 1;
+  return total;
+};
+
+const yieldMainThread = () => new Promise<void>((r) => { setTimeout(r, 0); });
+
 export function useSessionStream(sessionId: string | null, cwd: string | null, fresh: boolean) {
   const [view, setView] = useState<SessionView | null>(null);
   const curRef = useRef<SessionView | null>(null);
@@ -90,13 +105,35 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
       setView(null);
       return;
     }
+    const cached = !fresh ? getHistory(cwd, sessionId) : undefined;
     let alive = true;
-    let loaded = fresh;
+    let loaded = fresh || !!cached;
+    let validating = false;
     let pending: SessionMsg[] = [];
-    let historyVersion: string | undefined;
+    let validationBuf: SessionMsg[] = [];
+    let historyVersion: string | undefined = cached?.version;
     let olderInflight: Promise<boolean> | null = null;
     const cur: SessionView = {
-      id: sessionId, conv: initState(), status: null, applied: null, context: null, contextChecked: fresh, queue: [], prompts: [], delegates: [], delegatesKnown: false, waiting: null, stop: null, accountSwitch: null, replies: {}, translations: {}, loading: !fresh, hasMore: false, loadingMore: false, startLine: 0, delegateNotes: [],
+      id: sessionId,
+      conv: cached ? cached.conv : initState(),
+      status: null,
+      applied: null,
+      context: null,
+      contextChecked: fresh,
+      queue: [],
+      prompts: [],
+      delegates: [],
+      delegatesKnown: false,
+      waiting: null,
+      stop: null,
+      accountSwitch: null,
+      replies: {},
+      translations: {},
+      loading: !fresh && !cached,
+      hasMore: cached ? cached.hasMore : false,
+      loadingMore: false,
+      startLine: cached ? cached.startLine : 0,
+      delegateNotes: cached ? cached.delegateNotes : [],
     };
     curRef.current = cur;
     const commit = () => { if (alive) setView({ ...cur }); };
@@ -192,6 +229,10 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
         if (m.t === 'replay') cur.status = m.status;
         return;
       }
+      // 缓存命中后台校验期间：loaded=true 直接应用，同时留一份副本，若校验替换了 conv 则按原序重放
+      if (validating && (m.t === 'event' || m.t === 'replay' || m.t === 'status')) {
+        validationBuf.push(m);
+      }
       if (m.t === 'event') {
         streamQueue.push(m);
         scheduleStreamFlush();
@@ -254,33 +295,126 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
     loadOlderRef.current = loadOlder;
     loadAllOlderRef.current = loadAllOlder;
 
+    const applyMsgListSync = (msgs: SessionMsg[]) => {
+      batch(() => { for (const m of msgs) apply(m); });
+    };
+
+    /** 分片应用大 replay（与一次性 applyReplay 结果完全一致），每片之间让出主线程 */
+    const applyReplayChunked = async (
+      m: Extract<SessionMsg, { t: 'replay' }>,
+      stale: () => boolean,
+    ): Promise<boolean> => {
+      const events = m.events;
+      if (events.length <= PENDING_CHUNK_SIZE) {
+        apply(m);
+        return true;
+      }
+      const cuIdx = events.findIndex((e) => isObj(e) && e.type === 'cosyee_user');
+      // 无 cosyee_user 且含开轮事件、且已有历史轮：applyReplay 仅 O(1) 重新打开最后一轮，无需分片
+      if (cuIdx < 0 && cur.conv.turns.length > 0 && events.some(isTurnStart)) {
+        apply(m);
+        return true;
+      }
+      // 含 cosyee_user 时首片包含该事件，使 applyReplay 的裁剪判定与一次性调用完全等价
+      const headEnd = cuIdx >= 0 ? Math.max(PENDING_CHUNK_SIZE, cuIdx + 1) : PENDING_CHUNK_SIZE;
+      cur.conv = applyReplay(cur.conv, events.slice(0, headEnd));
+      for (let i = headEnd; i < events.length; i += PENDING_CHUNK_SIZE) {
+        await yieldMainThread();
+        if (stale()) return false;
+        const slice = events.slice(i, i + PENDING_CHUNK_SIZE);
+        batch(() => {
+          const now = Date.now();
+          for (const e of slice) cur.conv = applyEvent(cur.conv, e, now);
+        });
+      }
+      cur.status = m.status;
+      applyJobs();
+      return true;
+    };
+
+    const finishQueuedChunked = async (initial: SessionMsg[], stale: () => boolean, shouldApplyJobs: boolean) => {
+      // 先以普通优先级提交 loading=false，历史正文立即可见
+      commit();
+      let queue = initial;
+      while (queue.length > 0) {
+        let idx = 0;
+        while (idx < queue.length) {
+          const m = queue[idx]!;
+          if (m.t === 'replay' && m.events.length > PENDING_CHUNK_SIZE) {
+            const cont = await applyReplayChunked(m, stale);
+            if (!cont) return;
+            idx++;
+          } else {
+            const start = idx;
+            let count = 0;
+            while (idx < queue.length && count < PENDING_CHUNK_SIZE) {
+              const item = queue[idx]!;
+              if (item.t === 'replay' && item.events.length > PENDING_CHUNK_SIZE) break;
+              count += item.t === 'replay' ? item.events.length : 1;
+              idx++;
+            }
+            applyMsgListSync(queue.slice(start, idx));
+          }
+          if (idx < queue.length) {
+            await yieldMainThread();
+            if (stale()) return;
+          }
+        }
+        // 分片让出期间新到达的消息继续按序排空
+        if (pending.length === 0) break;
+        queue = pending;
+        pending = [];
+        await yieldMainThread();
+        if (stale()) return;
+      }
+      if (stale()) return;
+      loaded = true;
+      if (shouldApplyJobs) applyJobs();
+      commit();
+    };
+
     /** 拉历史并重建会话流，期间到达的 event / replay / status 排队，载入后按顺序应用 */
     let loadSeq = 0;
-    const loadHistory = (quiet: boolean) => {
+    const loadHistory = (quiet: boolean, validateCache = false) => {
       const seq = ++loadSeq;
       const stale = () => !alive || seq !== loadSeq;
-      const hit = getHistory(cwd, sessionId);
-      let ok = false;
-      api.history(sessionId, cwd, { since: hit?.version, turns: HISTORY_PAGE_TURNS })
+      const runningAtStart = isRunning();
+      const hit = runningAtStart ? undefined : getHistory(cwd, sessionId);
+      if (validateCache) {
+        validating = true;
+        validationBuf = [];
+      }
+      let replaced = false;
+      let updatedMeta = false;
+      let reportError = !quiet;
+      const reqOpts = runningAtStart
+        ? { turns: HISTORY_PAGE_TURNS }
+        : { since: hit?.version, turns: HISTORY_PAGE_TURNS };
+      api.history(sessionId, cwd, reqOpts)
         .then(async (r) => {
           if (stale()) return;
-          if (r.replies) cur.replies = r.replies;
-          if (r.translations) cur.translations = r.translations;
+          if (r.replies) { cur.replies = r.replies; updatedMeta = true; }
+          if (r.translations) { cur.translations = r.translations; updatedMeta = true; }
           // 没变且进程不在跑：直接复用上次构建好的状态（含已加载页范围）
           if (r.unchanged && hit && !isRunning()) {
-            cur.conv = hit.conv;
-            cur.hasMore = hit.hasMore;
-            cur.startLine = hit.startLine;
-            cur.delegateNotes = hit.delegateNotes;
+            if (!validateCache) {
+              cur.conv = hit.conv;
+              cur.hasMore = hit.hasMore;
+              cur.startLine = hit.startLine;
+              cur.delegateNotes = hit.delegateNotes;
+              replaced = true;
+            }
             historyVersion = r.version ?? hit.version;
-            ok = true;
             return;
           }
           // 没变但进程在跑（缓存是按「已结束」构建的，最后一轮要保持未结束）：重新拉首页
-          if (!r.entries) r = await api.history(sessionId, cwd, { turns: HISTORY_PAGE_TURNS });
+          if (!r.entries) {
+            if (validateCache) reportError = true;
+            r = await api.history(sessionId, cwd, { turns: HISTORY_PAGE_TURNS });
+          }
           if (stale()) return;
-          if (r.replies) cur.replies = r.replies;
-          if (r.translations) cur.translations = r.translations;
+          if (r.replies) { cur.replies = r.replies; updatedMeta = true; }
+          if (r.translations) { cur.translations = r.translations; updatedMeta = true; }
           if (!r.entries) throw new Error('历史记录为空');
           const running = isRunning();
           const notes: DelegateNoteAt[] = [];
@@ -295,7 +429,7 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
           const nextStartLine = r.range?.startLine ?? 0;
           const kept = quiet ? keepOlderTurns(cur.conv, next, pageStart) : null;
           if (kept) {
-            // 重连补拉：只替换最新一页，之前向上翻过的更早轮次保留（翻页位置也保留）
+            // 重连补拉 / 缓存校验更新：只替换最新一页，之前向上翻过的更早轮次保留（翻页位置也保留）
             cur.conv = kept;
             const seenNote = new Set(notes.map((x) => `${x.n.toolUseId}:${x.at}`));
             cur.delegateNotes = [...cur.delegateNotes.filter((x) => !seenNote.has(`${x.n.toolUseId}:${x.at}`)), ...notes];
@@ -306,7 +440,7 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
             cur.startLine = nextStartLine;
           }
           historyVersion = r.version;
-          ok = true;
+          replaced = true;
           if (r.version && !running) {
             putHistory(cwd, sessionId, r.version, cur.conv, { hasMore: cur.hasMore, startLine: cur.startLine, delegateNotes: cur.delegateNotes });
           } else {
@@ -314,21 +448,47 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
           }
         })
         .catch((err: unknown) => {
-          // 重连后的补拉失败：保留当前会话流，只把排队的事件照旧应用上去
-          if (!stale() && !quiet) cur.loadError = err instanceof Error ? err.message : String(err);
+          // 重连后的补拉 / 后台校验失败：保留当前会话流，只把排队的事件照旧应用上去
+          if (!stale() && reportError) {
+            cur.loadError = err instanceof Error ? err.message : String(err);
+            updatedMeta = true;
+          }
         })
         .finally(() => {
           if (stale()) return;
-          loaded = true;
+          if (validateCache) {
+            validating = false;
+            const buf = validationBuf;
+            validationBuf = [];
+            if (!replaced) {
+              if (updatedMeta) commit();
+              return;
+            }
+            cancelScheduledFlush();
+            streamQueue = [];
+            if (countPendingEvents(buf) > PENDING_CHUNK_THRESHOLD) {
+              loaded = false;
+              pending = [];
+              void finishQueuedChunked(buf, stale, true);
+              return;
+            }
+            if (buf.length > 0) applyMsgListSync(buf);
+            applyJobs();
+            commit();
+            return;
+          }
           cur.loading = false;
-          // 加载期间排队的事件一次性应用（共享草稿，避免逐个克隆）
+          // 加载期间排队的事件按阈值决定同步或分片应用
           const queued = pending;
           pending = [];
-          batch(() => { for (const m of queued) apply(m); });
-          if (ok) applyJobs(); // 历史载入前就到了的委派快照（会话流被整体替换过，要重放一遍）
-          // 整段历史挂载很重（Markdown 解析）：用 transition 分片渲染，期间旧对话的淡出、胶囊流动不掉帧。
-          // 每次 commit 都是完整快照，之后到达的实时事件即使抢先提交也不会丢数据
-          startTransition(commit);
+          if (countPendingEvents(queued) > PENDING_CHUNK_THRESHOLD) {
+            void finishQueuedChunked(queued, stale, replaced);
+            return;
+          }
+          loaded = true;
+          if (queued.length > 0) applyMsgListSync(queued);
+          if (replaced) applyJobs(); // 历史载入前就到了的委派快照（会话流被整体替换过，要重放一遍）
+          commit();
         });
     };
 
@@ -339,13 +499,15 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
       flushStream(false);
       // 首次加载还没完成时重连：照常按首次加载处理（失败要报错，否则会停在空白）
       const quiet = !cur.loading;
+      validating = false;
+      validationBuf = [];
       loaded = false;
       pending = []; // 断线前排队的 status / replay 已过时，服务端会随重新订阅再发一遍
       loadHistory(quiet);
     });
 
     if (!fresh) {
-      loadHistory(false);
+      loadHistory(!!cached, !!cached);
       api.context(sessionId)
         .then((u) => { if (alive && u && !cur.context) cur.context = u; })
         .catch(() => { /* 没有缓存就算了 */ })
@@ -354,6 +516,7 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
 
     return () => {
       alive = false;
+      validating = false;
       cancelScheduledFlush();
       off();
       offReconnect();

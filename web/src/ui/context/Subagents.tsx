@@ -2,7 +2,7 @@
 // 原生 = Claude 自带 Agent 工具（跟随主会话账号，按别名设默认模型 / 强度及按类型覆盖）；
 // 委派 = 自定义委派工具（默认路线 + 每个代理类型可单独指定账号、模型与思考强度）。
 // 全局设置（GET / POST /api/subagents），改动对运行中的会话立即生效。
-import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import {
   DELEGATE_EFFORTS, EFFORTS, SUBAGENT_MODES, backendForGroup, claudeModelDisplayName, clampEffort, effortsFor, menuModelLabel, menuModels, normalizeDisabledAgents,
@@ -727,7 +727,7 @@ interface AgentView {
   noMcp: boolean;
 }
 
-export function Subagents({
+export const Subagents = memo(function Subagents({
   state, onChange, modelList, modelMap, claudeModels, onLoadClaudeModels, delegateModels, onLoadDelegateModels,
   sessionAgents, fallbackDisabledAgents, onToggleAgent, onStartInNewSession, cwd, defaultOpen = false,
 }: SubagentsProps) {
@@ -859,7 +859,7 @@ export function Subagents({
   };
 
   // 隐藏的代理类型（两种模式共用一份名单）：只是不在列表里占位，开关状态不变
-  const hiddenSet = new Set(config.hiddenAgents ?? []);
+  const hiddenSet = useMemo(() => new Set(config.hiddenAgents ?? []), [config.hiddenAgents]);
   const setAgentHidden = (name: string, hide: boolean) => {
     const next = new Set(hiddenSet);
     if (hide) next.add(name);
@@ -973,9 +973,12 @@ export function Subagents({
 
   // 代理类型与开关状态：已启用排在已关闭之前（组内保序）。
   // 面板展开期间冻结排序所用的停用名单，拨动开关时不跳动；切模式、类型集合变化或下次重新展开时再重排。
-  const agentTypes = resolveAgentTypes(state.agents, sessionAgents, config.mode);
-  const disabledSet = new Set(normalizeDisabledAgents(state.disabledAgents ?? fallbackDisabledAgents)[config.mode]);
-  const typeNamesKey = agentTypes.map((a) => a.name).sort().join('\0');
+  const agentTypes = useMemo(() => resolveAgentTypes(state.agents, sessionAgents, config.mode), [state.agents, sessionAgents, config.mode]);
+  const disabledSet = useMemo(
+    () => new Set(normalizeDisabledAgents(state.disabledAgents ?? fallbackDisabledAgents)[config.mode]),
+    [state.disabledAgents, fallbackDisabledAgents, config.mode],
+  );
+  const typeNamesKey = useMemo(() => agentTypes.map((a) => a.name).sort().join('\0'), [agentTypes]);
   const prevOpenRef = useRef(open);
   const sortSnapRef = useRef<{ mode: SubagentMode; namesKey: string; disabled: ReadonlySet<string> } | null>(null);
   const justOpened = open && !prevOpenRef.current;
@@ -992,8 +995,8 @@ export function Subagents({
     sortSnapRef.current = { mode: config.mode, namesKey: typeNamesKey, disabled: new Set(disabledSet) };
   }
   const sortDisabled = sortSnapRef.current?.mode === config.mode ? sortSnapRef.current.disabled : disabledSet;
-  const orderedAgentTypes = sortAgentTypes(agentTypes, sortDisabled);
-  const offTypesCount = agentTypes.filter((a) => disabledSet.has(a.name)).length;
+  const orderedAgentTypes = useMemo(() => sortAgentTypes(agentTypes, sortDisabled), [agentTypes, sortDisabled]);
+  const offTypesCount = useMemo(() => agentTypes.filter((a) => disabledSet.has(a.name)).length, [agentTypes, disabledSet]);
 
   const viewOf = (agent: SubagentTypeInfo): AgentView => {
     const base = {
@@ -1023,9 +1026,15 @@ export function Subagents({
       noMcp: !!route && status?.mcp === false,
     };
   };
-  const views = orderedAgentTypes.map(viewOf);
-  const shownViews = views.filter((v) => !v.hidden);
-  const hiddenViews = views.filter((v) => v.hidden);
+  const { views, shownViews, hiddenViews } = useMemo(() => {
+    const nextViews = orderedAgentTypes.map(viewOf);
+    return {
+      views: nextViews,
+      shownViews: nextViews.filter((v) => !v.hidden),
+      hiddenViews: nextViews.filter((v) => v.hidden),
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [orderedAgentTypes, config, state.routeStatus, accounts, defaultAccounts, claudeModels, delegateModels, modelList, modelMap, routeFallbacks, defaultDown, disabledSet, hiddenSet]);
   const detailView = detail ? views.find((v) => v.agent.name === detail) ?? null : null;
   // 收回动画播完才清掉；期间又点开了别的类型就不动它
   const closeDetail = (name: string) => setDetail((cur) => (cur === name ? null : cur));
@@ -1303,7 +1312,7 @@ export function Subagents({
       )}
     </Fold>
   );
-}
+});
 
 /** 原生代理类型单独设置的摘要（「Haiku 5.5 · 低」「默认 · 高」）；没单独设置为空 */
 function nativeOverrideSummary(

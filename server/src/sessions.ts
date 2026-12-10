@@ -1,6 +1,6 @@
 // 会话列表 / 历史 / 子代理 / 改名 / 分支：读 ~/.claude/projects 下的 jsonl。
 // 写入只有两处：改名往末尾追加两行；分支写出一份新的 <新id>.jsonl（源记录始终只读）。
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
@@ -68,7 +68,18 @@ function parseTimestamp(v: unknown): number | undefined {
  * 流式扫描一个 jsonl 记录文件，提取所有带 usage 的 assistant 请求并按 message.id 去重合并。
  * 不受前端 MAX_CACHE_POINTS 上限限制；同 id 跨行合并 tools、output / at 取较大值。
  */
-export async function readJsonlPoints(file: string, opts: { skipSidechain?: boolean } = {}): Promise<CachePoint[]> {
+const JSONL_POINTS_CACHE_MAX = 512;
+
+interface JsonlPointsCacheEntry {
+  mtimeMs: number;
+  size: number;
+  points: CachePoint[];
+}
+
+const jsonlPointsCache = new Map<string, JsonlPointsCacheEntry>();
+const jsonlPointsInflight = new Map<string, Promise<CachePoint[]>>();
+
+async function readJsonlPointsUncached(file: string, opts: { skipSidechain?: boolean } = {}): Promise<CachePoint[]> {
   const points: CachePoint[] = [];
   const byId = new Map<string, number>();
   const pendingTools = new Map<string, string[]>();
@@ -142,6 +153,41 @@ export async function readJsonlPoints(file: string, opts: { skipSidechain?: bool
     rl.close();
   }
   return points;
+}
+
+/**
+ * 流式扫描一个 jsonl 记录文件，提取所有带 usage 的 assistant 请求并按 message.id 去重合并。
+ * 不受前端 MAX_CACHE_POINTS 上限限制；同 id 跨行合并 tools、output / at 取较大值。
+ * 按单个文件的 mtimeMs + size 做模块级有上限 LRU 缓存，避免重复全量读取原生子代理等 jsonl。
+ */
+export async function readJsonlPoints(file: string, opts: { skipSidechain?: boolean } = {}): Promise<CachePoint[]> {
+  const st = await fs.promises.stat(file);
+  const cacheKey = `${file}\0${opts.skipSidechain ? 1 : 0}`;
+  const hit = jsonlPointsCache.get(cacheKey);
+  if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
+    jsonlPointsCache.delete(cacheKey);
+    jsonlPointsCache.set(cacheKey, hit);
+    return hit.points;
+  }
+  const inflightKey = `${cacheKey}\0${st.mtimeMs}\0${st.size}`;
+  const pending = jsonlPointsInflight.get(inflightKey);
+  if (pending) return pending;
+
+  const job = readJsonlPointsUncached(file, opts)
+    .then((points) => {
+      jsonlPointsCache.delete(cacheKey);
+      jsonlPointsCache.set(cacheKey, { mtimeMs: st.mtimeMs, size: st.size, points });
+      if (jsonlPointsCache.size > JSONL_POINTS_CACHE_MAX) {
+        const oldest = jsonlPointsCache.keys().next().value;
+        if (oldest !== undefined) jsonlPointsCache.delete(oldest);
+      }
+      return points;
+    })
+    .finally(() => {
+      jsonlPointsInflight.delete(inflightKey);
+    });
+  jsonlPointsInflight.set(inflightKey, job);
+  return job;
 }
 
 /** 按模型汇总一组 CachePoint 的 token 用量，models 按 input+create+read+output 降序排 */
@@ -252,8 +298,12 @@ async function mapLimit<T, R>(items: T[], limit: number, fn: (x: T) => Promise<R
 
 /** 历史过滤规则 / 分页格式变化时递增，让前端缓存的旧结果失效 */
 const HISTORY_FORMAT = 6;
-/** 分页历史的解析结果 LRU 上限（翻页时免重复读盘与解析） */
-const PAGED_HISTORY_CACHE_MAX = 4;
+/** 分页历史的解析结果 LRU 总字节上限（约 300MB，按估算内存计费；单会话超过上限时不缓存） */
+export const PAGED_HISTORY_CACHE_MAX_BYTES = 300 * 1024 * 1024;
+/** 增量解析校验文件头部的字节数 */
+const HEAD_FINGERPRINT_BYTES = 4096;
+/** 增量解析单次块读大小 */
+const HISTORY_READ_CHUNK_BYTES = 256 * 1024;
 const DEFAULT_HISTORY_PAGE_LIMIT = 120;
 const MAX_HISTORY_PAGE_LIMIT = 2000;
 const MAX_HISTORY_PAGE_TURNS = 200;
@@ -330,6 +380,25 @@ export interface SessionFlags {
   hiddenOf?(id: string): NonNullable<SessionSummary['skillOpt']> | null | undefined;
 }
 
+interface PagedHistoryResult {
+  mtimeMs: number;
+  size: number;
+  parsed: ParsedHistory;
+}
+
+interface PagedHistoryCacheEntry extends PagedHistoryResult {
+  offset: number;
+  lineNo: number;
+  headLen: number;
+  headHash: string;
+  filter: HistoryFilter;
+  estimatedBytes: number;
+}
+
+function sha1Hex(buf: Buffer): string {
+  return createHash('sha1').update(buf).digest('hex');
+}
+
 export class Sessions {
   private cache = new Map<string, CacheEntry>();
   private scanCacheLoaded: Promise<void> | null = null;
@@ -341,14 +410,19 @@ export class Sessions {
   private detailInflight = new Map<string, Promise<SessionDetail>>();
   private mainUsageCache = new Map<string, MainUsageCacheEntry>();
   private mainUsageInflight = new Map<string, Promise<TokenUsageSide>>();
-  private pagedHistoryCache = new Map<string, { mtimeMs: number; size: number; parsed: ParsedHistory }>();
-  private pagedHistoryInflight = new Map<string, Promise<ParsedHistory>>();
+  private pagedHistoryCache = new Map<string, PagedHistoryCacheEntry>();
+  private pagedHistoryCacheBytes = 0;
+  private pagedHistoryInflight = new Map<string, Promise<PagedHistoryResult>>();
+  private readonly pagedHistoryCacheMaxBytes: number;
 
   constructor(
     private readonly dots: DotState,
     private flags: SessionFlags | null = null,
     private readonly scanCacheFile: string | null = null,
-  ) {}
+    opts?: { pagedHistoryCacheMaxBytes?: number },
+  ) {
+    this.pagedHistoryCacheMaxBytes = opts?.pagedHistoryCacheMaxBytes ?? PAGED_HISTORY_CACHE_MAX_BYTES;
+  }
 
   private ensureScanCacheLoaded(): Promise<void> {
     if (!this.scanCacheFile) return Promise.resolve();
@@ -739,47 +813,180 @@ export class Sessions {
     return f.result();
   }
 
-  private async readParsedHistory(file: string): Promise<ParsedHistory> {
-    const f = new HistoryFilter();
-    const rl = readline.createInterface({ input: fs.createReadStream(file, { encoding: 'utf8' }), crlfDelay: Infinity });
-    let lineNo = 0;
-    try {
-      for await (const line of rl) {
+  private async scanHistoryFromOffset(
+    fh: fs.promises.FileHandle,
+    filter: HistoryFilter,
+    startOffset: number,
+    startLineNo: number,
+    limitSize: number,
+  ): Promise<{ offset: number; lineNo: number; trailingLine: string | null; endPos: number }> {
+    const buf = Buffer.allocUnsafe(HISTORY_READ_CHUNK_BYTES);
+    let pos = startOffset;
+    let committedOffset = startOffset;
+    let lineNo = startLineNo;
+    let carryChunks: Buffer[] = [];
+
+    while (pos < limitSize) {
+      const toRead = Math.min(HISTORY_READ_CHUNK_BYTES, limitSize - pos);
+      const { bytesRead } = await fh.read(buf, 0, toRead, pos);
+      if (bytesRead === 0) break;
+      const chunk = buf.subarray(0, bytesRead);
+      let sliceStart = 0;
+      for (;;) {
+        const nlIdx = chunk.indexOf(0x0a, sliceStart);
+        if (nlIdx === -1) break;
+        let lineBuf: Buffer;
+        if (carryChunks.length > 0) {
+          carryChunks.push(chunk.subarray(sliceStart, nlIdx));
+          lineBuf = Buffer.concat(carryChunks);
+          carryChunks = [];
+        } else {
+          lineBuf = chunk.subarray(sliceStart, nlIdx);
+        }
+        if (lineBuf.length > 0 && lineBuf[lineBuf.length - 1] === 0x0d) {
+          lineBuf = lineBuf.subarray(0, lineBuf.length - 1);
+        }
         lineNo++;
-        if (line) f.push(line, lineNo);
+        if (lineBuf.length > 0) filter.push(lineBuf.toString('utf8'), lineNo);
+        committedOffset = pos + nlIdx + 1;
+        sliceStart = nlIdx + 1;
       }
-    } finally {
-      rl.close();
+      if (sliceStart < bytesRead) {
+        carryChunks.push(Buffer.from(chunk.subarray(sliceStart, bytesRead)));
+      }
+      pos += bytesRead;
     }
-    return f.parsed();
+
+    let trailingLine: string | null = null;
+    if (carryChunks.length > 0) {
+      let tailBuf = carryChunks.length === 1 ? carryChunks[0]! : Buffer.concat(carryChunks);
+      if (tailBuf.length > 0 && tailBuf[tailBuf.length - 1] === 0x0d) {
+        tailBuf = tailBuf.subarray(0, tailBuf.length - 1);
+      }
+      if (tailBuf.length > 0) trailingLine = tailBuf.toString('utf8');
+    }
+    return { offset: committedOffset, lineNo, trailingLine, endPos: pos };
+  }
+
+  private async parseHistoryIncremental(file: string, prev: PagedHistoryCacheEntry | undefined): Promise<PagedHistoryCacheEntry> {
+    const fh = await fs.promises.open(file, 'r');
+    try {
+      const fhSt = await fh.stat();
+      const headWant = Math.min(HEAD_FINGERPRINT_BYTES, fhSt.size);
+      const headBuf = headWant > 0 ? Buffer.allocUnsafe(headWant) : Buffer.alloc(0);
+      let headRead = 0;
+      while (headRead < headWant) {
+        const { bytesRead } = await fh.read(headBuf, headRead, headWant - headRead, headRead);
+        if (bytesRead === 0) break;
+        headRead += bytesRead;
+      }
+      const headSlice = headBuf.subarray(0, headRead);
+      const headHash = headRead > 0 ? sha1Hex(headSlice) : '';
+
+      const canResume =
+        prev !== undefined &&
+        fhSt.size > prev.size &&
+        fhSt.size >= prev.offset &&
+        prev.headLen <= headRead &&
+        (prev.headLen === 0 || sha1Hex(headSlice.subarray(0, prev.headLen)) === prev.headHash);
+
+      const filter = canResume ? prev.filter : new HistoryFilter();
+      const startOffset = canResume ? prev.offset : 0;
+      const startLineNo = canResume ? prev.lineNo : 0;
+      // 仅读到本次 fstat 的 fhSt.size，保证实际读到的字节范围与记录的 size / mtimeMs 严格一致
+      const { offset, lineNo, trailingLine, endPos } = await this.scanHistoryFromOffset(fh, filter, startOffset, startLineNo, fhSt.size);
+      const parsed = trailingLine !== null ? filter.parsedWithTrailingLine(trailingLine, lineNo + 1) : filter.parsed();
+
+      // 若读取过程中文件被截断导致提前 EOF，重取 fstat 并按实际读到的字节数记账
+      const actualMtimeMs = endPos < fhSt.size ? (await fh.stat()).mtimeMs : fhSt.mtimeMs;
+      const actualSize = endPos;
+
+      return {
+        mtimeMs: actualMtimeMs,
+        size: actualSize,
+        offset,
+        lineNo,
+        headLen: headRead,
+        headHash,
+        filter,
+        parsed,
+        estimatedBytes: filter.estimatedBytes,
+      };
+    } finally {
+      await fh.close();
+    }
+  }
+
+  private deletePagedHistoryCache(file: string): void {
+    const old = this.pagedHistoryCache.get(file);
+    if (!old) return;
+    this.pagedHistoryCache.delete(file);
+    this.pagedHistoryCacheBytes = Math.max(0, this.pagedHistoryCacheBytes - old.estimatedBytes);
+  }
+
+  private putPagedHistoryCache(file: string, entry: PagedHistoryCacheEntry): void {
+    this.deletePagedHistoryCache(file);
+    if (entry.estimatedBytes > this.pagedHistoryCacheMaxBytes) return;
+    this.pagedHistoryCache.set(file, entry);
+    this.pagedHistoryCacheBytes += entry.estimatedBytes;
+    while (this.pagedHistoryCacheBytes > this.pagedHistoryCacheMaxBytes && this.pagedHistoryCache.size > 0) {
+      const oldest = this.pagedHistoryCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.deletePagedHistoryCache(oldest);
+    }
+  }
+
+  private coversStats(res: { size: number; mtimeMs: number }, st: fs.Stats): boolean {
+    if (res.size === st.size && res.mtimeMs === st.mtimeMs) return true;
+    return res.size > st.size && res.mtimeMs >= st.mtimeMs;
+  }
+
+  private runParsedHistoryJob(file: string): Promise<PagedHistoryResult> {
+    return (async (): Promise<PagedHistoryResult> => {
+      const prev = this.pagedHistoryCache.get(file);
+      let next: PagedHistoryCacheEntry;
+      try {
+        next = await this.parseHistoryIncremental(file, prev);
+      } catch (err) {
+        if (!prev) throw err;
+        // 增量解析中途抛错时 prev.filter 可能已被部分推进，先丢弃缓存再以全新 HistoryFilter 整份重读
+        this.deletePagedHistoryCache(file);
+        next = await this.parseHistoryIncremental(file, undefined);
+      }
+      this.putPagedHistoryCache(file, next);
+      return { mtimeMs: next.mtimeMs, size: next.size, parsed: next.parsed };
+    })();
   }
 
   private async getParsedHistory(file: string, st: fs.Stats): Promise<ParsedHistory> {
-    const hit = this.pagedHistoryCache.get(file);
-    if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
-      this.pagedHistoryCache.delete(file);
-      this.pagedHistoryCache.set(file, hit);
-      return hit.parsed;
-    }
-    const key = `${file}\0${st.mtimeMs}\0${st.size}`;
-    const pending = this.pagedHistoryInflight.get(key);
-    if (pending) return pending;
-
-    const job = this.readParsedHistory(file)
-      .then((parsed) => {
+    for (;;) {
+      const hit = this.pagedHistoryCache.get(file);
+      if (hit && this.coversStats(hit, st)) {
         this.pagedHistoryCache.delete(file);
-        this.pagedHistoryCache.set(file, { mtimeMs: st.mtimeMs, size: st.size, parsed });
-        if (this.pagedHistoryCache.size > PAGED_HISTORY_CACHE_MAX) {
-          const oldest = this.pagedHistoryCache.keys().next().value;
-          if (oldest !== undefined) this.pagedHistoryCache.delete(oldest);
-        }
-        return parsed;
-      })
-      .finally(() => {
-        this.pagedHistoryInflight.delete(key);
+        this.pagedHistoryCache.set(file, hit);
+        return hit.parsed;
+      }
+      const pending = this.pagedHistoryInflight.get(file);
+      if (pending) {
+        const res = await pending;
+        if (this.coversStats(res, st)) return res.parsed;
+        // inflight 结果旧于调用方 st（如解析期间文件又追加），回到循环在串行队列上续解析
+        continue;
+      }
+
+      const job = this.runParsedHistoryJob(file).finally(() => {
+        if (this.pagedHistoryInflight.get(file) === job) this.pagedHistoryInflight.delete(file);
       });
-    this.pagedHistoryInflight.set(key, job);
-    return job;
+      this.pagedHistoryInflight.set(file, job);
+      const res = await job;
+      return res.parsed;
+    }
+  }
+
+  /** 共享增量解析缓存入口（供 SessionActivityService 等复用，避免重复全量读主转录） */
+  async parsedHistory(file: string, st?: fs.Stats): Promise<ParsedHistory> {
+    const stat = st ?? (await fs.promises.stat(file));
+    return this.getParsedHistory(file, stat);
   }
 
   private async readDetail(file: string, full = false): Promise<SessionDetail> {

@@ -110,11 +110,35 @@ export function useSubagents(
   const enabled = opts?.enabled ?? true;
   const defer = opts?.defer ?? false;
   const [subagents, setSubagents] = useState<SubagentState | null>(null);
+  const cacheRef = useRef<Map<string, { state: SubagentState; sig: string }>>(new Map());
+  const cacheKey = `${cwd ?? ''}\0${sessionId ?? ''}`;
+  const cacheKeyRef = useRef(cacheKey);
+  cacheKeyRef.current = cacheKey;
   const seqRef = useRef(0);
   /** 本窗口正在进行的保存 / 开关请求数：进行中时忽略外部广播触发的刷新，避免旧值盖掉乐观更新或废掉在途保存 */
   const pendingSavesRef = useRef(0);
   const confirmedRef = useRef<SubagentState | null>(null);
   const aliveRef = useRef(true);
+
+  const storeCache = useCallback((key: string, norm: SubagentState, clearOthers = false): SubagentState => {
+    const cache = cacheRef.current;
+    if (clearOthers) cache.clear();
+    const sig = JSON.stringify(norm);
+    const prev = cache.get(key);
+    if (prev && prev.sig === sig) {
+      cache.delete(key);
+      cache.set(key, prev);
+      return prev.state;
+    }
+    cache.delete(key);
+    cache.set(key, { state: norm, sig });
+    while (cache.size > 12) {
+      const oldest = cache.keys().next().value;
+      if (oldest === undefined) break;
+      cache.delete(oldest);
+    }
+    return norm;
+  }, []);
 
   useEffect(() => {
     aliveRef.current = true;
@@ -131,17 +155,18 @@ export function useSubagents(
 
   const fetchSubagents = useCallback(() => {
     const seq = ++seqRef.current;
+    const key = cacheKeyRef.current;
     querySubagents()
       .then((s) => {
         if (!aliveRef.current || seq !== seqRef.current) return;
         if (isSubagentState(s)) {
-          const norm = normalizeState(s);
-          confirmedRef.current = norm;
-          setSubagents(norm);
+          const stable = storeCache(key, normalizeState(s));
+          confirmedRef.current = stable;
+          setSubagents((prev) => (prev === stable ? prev : stable));
         }
       })
       .catch(() => {});
-  }, [querySubagents]);
+  }, [querySubagents, storeCache]);
 
   const refreshSubagents = useCallback(() => {
     if (pendingSavesRef.current > 0) return;
@@ -151,20 +176,27 @@ export function useSubagents(
   /** 由外部提交（如 useToolDraft.commit）拿到最新服务端状态时直接写入，避免额外往返 */
   const applySubagentState = useCallback((s: SubagentState) => {
     if (!isSubagentState(s)) return;
-    const norm = normalizeState(s);
+    const stable = storeCache(cacheKeyRef.current, normalizeState(s), true);
     ++seqRef.current;
-    confirmedRef.current = norm;
-    setSubagents(norm);
-  }, []);
+    confirmedRef.current = stable;
+    setSubagents((prev) => (prev === stable ? prev : stable));
+  }, [storeCache]);
 
   useEffect(() => {
     if (!enabled) return;
+    const hit = cacheRef.current.get(cacheKey);
+    if (hit) {
+      cacheRef.current.delete(cacheKey);
+      cacheRef.current.set(cacheKey, hit);
+      confirmedRef.current = hit.state;
+      setSubagents((prev) => (prev === hit.state ? prev : hit.state));
+    }
     if (!defer) {
       fetchSubagents();
       return;
     }
-    return scheduleIdle(fetchSubagents, { delayMs: 250, timeoutMs: 1800 });
-  }, [fetchSubagents, enabled, defer]);
+    return scheduleIdle(fetchSubagents, { delayMs: hit ? 60 : 250, timeoutMs: hit ? 800 : 1800 });
+  }, [fetchSubagents, enabled, defer, cacheKey]);
 
   const rollback = useCallback((seq: number) => {
     querySubagents()
@@ -193,9 +225,9 @@ export function useSubagents(
         pendingSavesRef.current = Math.max(0, pendingSavesRef.current - 1);
         if (!aliveRef.current || seq !== seqRef.current) return;
         if (isSubagentState(r?.state)) {
-          const norm = normalizeState(r.state);
-          confirmedRef.current = norm;
-          setSubagents(norm);
+          const stable = storeCache(cacheKeyRef.current, normalizeState(r.state), true);
+          confirmedRef.current = stable;
+          setSubagents((prev) => (prev === stable ? prev : stable));
         } else {
           fetchSubagents();
         }

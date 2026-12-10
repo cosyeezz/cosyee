@@ -11,7 +11,7 @@ import type { ContextSkill, SpeechUsageView, TranslationMap } from '@cosyee/shar
 import { api, isTransientDisconnectError, socket } from '../core/api';
 import { getHistory } from '../core/historyCache';
 import { SystemPromptCapsule } from '../ui/flow/systemPrompt/SystemPrompt';
-import { clearActivitySummary, keepActivitySummaryFor, setActivitySummary, useActivitySummary } from '../core/activitySummary';
+import { hasActivitySummary, keepActivitySummaryFor, setActiveActivitySession, setActivitySummary, useActivitySummary } from '../core/activitySummary';
 import { scheduleIdle } from '../core/idle';
 import { isPageVisible, startVisibleInterval, useVisibleInterval } from '../core/visibility';
 import { DrainContext, IDLE_DRAIN_STATE, normalizeDrainState } from '../core/drain';
@@ -142,6 +142,79 @@ const draftSel = (cwd: string) => ({ id: newDraftId(cwd, uuid), cwd, fresh: true
 
 /** 会话列表按工作空间缓存时用的键（与 samePath 同一套规则：不区分大小写、忽略末尾分隔符） */
 const pathKey = (p: string) => p.replace(/[\\/]+$/, '').toLowerCase();
+
+const SESSION_CACHE_MAX = 12;
+
+function upsertLru<V>(map: Map<string, { value: V; sig: string }>, key: string, value: V, sig: string): boolean {
+  const prev = map.get(key);
+  if (prev && prev.sig === sig) {
+    map.delete(key);
+    map.set(key, prev);
+    return false;
+  }
+  map.delete(key);
+  map.set(key, { value, sig });
+  while (map.size > SESSION_CACHE_MAX) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+  return true;
+}
+
+/** 流式期间把传给右栏的 turns 节流到约 1s 一次；非运行或切会话立即返回最新 turns，轮结束时立刻算准 */
+function useThrottledTurns(turns: Turn[] | undefined, running: boolean, sessionId: string | null): Turn[] | undefined {
+  const [throttled, setThrottled] = useState<Turn[] | undefined>(turns);
+  const stateRef = useRef<{ sessionId: string | null; lastAt: number; latest: Turn[] | undefined; timer: number | null }>({
+    sessionId,
+    lastAt: 0,
+    latest: turns,
+    timer: null,
+  });
+  stateRef.current.latest = turns;
+
+  const immediate = !running || stateRef.current.sessionId !== sessionId;
+  useEffect(() => {
+    const st = stateRef.current;
+    if (!running || st.sessionId !== sessionId) {
+      st.sessionId = sessionId;
+      st.lastAt = Date.now();
+      if (st.timer !== null) {
+        window.clearTimeout(st.timer);
+        st.timer = null;
+      }
+      setThrottled(turns);
+      return;
+    }
+    const now = Date.now();
+    const elapsed = now - st.lastAt;
+    if (elapsed >= 1000) {
+      st.lastAt = now;
+      if (st.timer !== null) {
+        window.clearTimeout(st.timer);
+        st.timer = null;
+      }
+      setThrottled(turns);
+      return;
+    }
+    if (st.timer === null) {
+      st.timer = window.setTimeout(() => {
+        st.timer = null;
+        st.lastAt = Date.now();
+        setThrottled(st.latest);
+      }, 1000 - elapsed);
+    }
+  }, [turns, running, sessionId]);
+
+  useEffect(() => () => {
+    if (stateRef.current.timer !== null) {
+      window.clearTimeout(stateRef.current.timer);
+      stateRef.current.timer = null;
+    }
+  }, []);
+
+  return immediate ? turns : throttled;
+}
 
 export function MainApp() {
   const [boot, setBoot] = useState<Bootstrap | null>(null);
@@ -1127,13 +1200,44 @@ export function MainApp() {
     loadDeleted();
   }, [loadSessions, loadPins, loadDeleted, loadStageSessions]);
 
+  // sessions.changed 尾部防抖（150ms）：同一批实时更新里按 cwd 合并 loadSessions，并合并 loadPins
+  const sessionsChangedCwdsRef = useRef<Map<string, string>>(new Map());
+  const sessionsChangedPinsRef = useRef(false);
+  const sessionsChangedStageRef = useRef(false);
+  const sessionsChangedTimerRef = useRef<number | null>(null);
+  const sessionsChangedLoadersRef = useRef({ loadSessions, loadPins, loadStageSessions });
+  sessionsChangedLoadersRef.current = { loadSessions, loadPins, loadStageSessions };
+  useEffect(() => () => {
+    if (sessionsChangedTimerRef.current !== null) {
+      window.clearTimeout(sessionsChangedTimerRef.current);
+      sessionsChangedTimerRef.current = null;
+    }
+  }, []);
+  const [reconnectEpoch, setReconnectEpoch] = useState(0);
+
   // 全局消息：会话列表刷新（任何工作空间的变化都可能影响置顶里的行）、侧栏整体刷新、账号切换、错误提示
   useEffect(() => socket.on((m) => {
     if (m.t === 'sessions.changed') {
-      // 侧栏显示所有工作空间的会话：列表里任何一个工作空间有变化都要重读
-      if (samePath(m.cwd, cwd) || wsListRef.current.some((w) => samePath(w.path, m.cwd)) || (collabDirRef.current && samePath(m.cwd, collabDirRef.current))) loadSessions(m.cwd);
-      if (isStageDir(m.cwd)) loadStageSessions();
-      loadPins();
+      // 侧栏显示所有工作空间的会话：列表里任何一个工作空间有变化都要重读（150ms 尾部防抖合并）
+      if (samePath(m.cwd, cwd) || wsListRef.current.some((w) => samePath(w.path, m.cwd)) || (collabDirRef.current && samePath(m.cwd, collabDirRef.current))) {
+        sessionsChangedCwdsRef.current.set(pathKey(m.cwd), m.cwd);
+      }
+      if (isStageDir(m.cwd)) sessionsChangedStageRef.current = true;
+      sessionsChangedPinsRef.current = true;
+      if (sessionsChangedTimerRef.current !== null) window.clearTimeout(sessionsChangedTimerRef.current);
+      sessionsChangedTimerRef.current = window.setTimeout(() => {
+        sessionsChangedTimerRef.current = null;
+        const cwds = [...sessionsChangedCwdsRef.current.values()];
+        sessionsChangedCwdsRef.current.clear();
+        const doPins = sessionsChangedPinsRef.current;
+        sessionsChangedPinsRef.current = false;
+        const doStage = sessionsChangedStageRef.current;
+        sessionsChangedStageRef.current = false;
+        const loaders = sessionsChangedLoadersRef.current;
+        for (const dir of cwds) void loaders.loadSessions(dir);
+        if (doStage) loaders.loadStageSessions();
+        if (doPins) loaders.loadPins();
+      }, 150);
     } else if (m.t === 'sidebar.changed') {
       refreshSidebar();
     } else if (m.t === 'account-switch') {
@@ -1182,6 +1286,7 @@ export function MainApp() {
     ctxAutoTried.current = null;
     refreshSidebar();
     refreshSubagents();
+    setReconnectEpoch((n) => n + 1);
   }), [refreshSidebar, refreshSubagents]);
 
   // WebSocket 连接状态（断线时在界面上提示，避免消息默默排队、用户以为发不了；断线后排空横幅由断线提示接管）
@@ -1283,8 +1388,8 @@ export function MainApp() {
     const hit = found ?? allSessions.find((s) => s.id === id) ?? pins.find((s) => s.id === id);
     const dir = hit?.cwd ?? dirHint ?? cwd;
     if (!dir) return;
-    // 本地没有这个会话的历史缓存：点击当下就发首页请求，不等渲染提交 + useSessionStream 的 effect（useSessionStream 首次读取时复用）
-    if (id !== selIdRef.current && !getHistory(dir, id)) api.prefetchHistory(id, dir);
+    // 切换会话：点击当下就发首页或增量校验请求，不等渲染提交 + useSessionStream 的 effect（useSessionStream 首次读取时复用）
+    if (id !== selIdRef.current) api.prefetchHistory(id, dir, getHistory(dir, id)?.version);
     // 阶段对话里切到别的会话（侧栏 / 会话坞等）：退出阶段视图，之后就是普通地打开那个会话
     setStageView((cur) => (!cur || cur.sessionId === id ? cur : null));
     setSel({ id, cwd: dir, fresh: false });
@@ -1971,45 +2076,100 @@ export function MainApp() {
       api.getPricing().then(setPricing).catch(() => {});
     }, { delayMs: 400, timeoutMs: 2000 });
   }, [boot]);
-  // 子代理的花费与完整 token 用量快照由服务端读记录算好：换会话、一轮结束时重取（记下是哪个会话的，切走后不串到别的会话上）；
-  // 等会话历史加载完并在空闲后拉取，不与 /api/history 抢首屏带宽
-  const [subCosts, setSubCosts] = useState<{ id: string; items: SubagentCost[] } | null>(null);
-  const [sessionUsage, setSessionUsage] = useState<{ id: string; data: SessionUsage | null } | null>(null);
+  // 子代理的花费与完整 token 用量快照由服务端读记录算好：按会话 LRU 缓存（最多 12 条），
+  // 切回有缓存的会话立即显示旧值并在让出首帧后后台刷新；内容不变不换引用、不触发重渲染
+  const subCostsCacheRef = useRef<Map<string, { value: SubagentCost[]; sig: string }>>(new Map());
+  const sessionUsageCacheRef = useRef<Map<string, { value: SessionUsage | null; sig: string }>>(new Map());
+  const [, setSubCostTick] = useState(0);
   const subCostSeq = useRef(0);
   const subCostCwd = sel && !isDraft(sel) ? sel.cwd : null;
+  const subCostHasCache = !!(selKey && (subCostsCacheRef.current.has(selKey) || sessionUsageCacheRef.current.has(selKey)));
+  const subCostWaitHistory = !subCostHasCache && viewLoading;
   useEffect(() => {
-    if (!boot || !selKey || !subCostCwd || running || viewLoading) return;
+    if (!boot || !selKey || !subCostCwd || running || subCostWaitHistory) return;
     const seq = ++subCostSeq.current;
+    const delayMs = subCostHasCache ? 50 : 200;
+    const timeoutMs = subCostHasCache ? 600 : 1500;
     return scheduleIdle(() => {
       api.subagentCosts(selKey, subCostCwd)
-        .then((r) => { if (seq === subCostSeq.current) setSubCosts({ id: selKey, items: r.items }); })
-        .catch(() => { if (seq === subCostSeq.current) setSubCosts({ id: selKey, items: [] }); });
+        .then((r) => {
+          if (seq !== subCostSeq.current) return;
+          if (upsertLru(subCostsCacheRef.current, selKey, r.items, JSON.stringify(r.items))) {
+            setSubCostTick((n) => n + 1);
+          }
+        })
+        .catch(() => {
+          if (seq !== subCostSeq.current || subCostsCacheRef.current.has(selKey)) return;
+          if (upsertLru(subCostsCacheRef.current, selKey, [], '[]')) setSubCostTick((n) => n + 1);
+        });
       api.sessionUsage(selKey, subCostCwd)
-        .then((data) => { if (seq === subCostSeq.current) setSessionUsage({ id: selKey, data }); })
-        .catch(() => { if (seq === subCostSeq.current) setSessionUsage({ id: selKey, data: null }); });
-    }, { delayMs: 200, timeoutMs: 1500 });
-  }, [boot, selKey, subCostCwd, running, viewLoading]);
+        .then((data) => {
+          if (seq !== subCostSeq.current) return;
+          if (upsertLru(sessionUsageCacheRef.current, selKey, data, JSON.stringify(data))) {
+            setSubCostTick((n) => n + 1);
+          }
+        })
+        .catch(() => {
+          if (seq !== subCostSeq.current || sessionUsageCacheRef.current.has(selKey)) return;
+          if (upsertLru(sessionUsageCacheRef.current, selKey, null, 'null')) setSubCostTick((n) => n + 1);
+        });
+    }, { delayMs, timeoutMs });
+  }, [boot, selKey, subCostCwd, running, subCostWaitHistory, subCostHasCache]);
   // 会话活动汇总（子代理 / 技能 / MCP / 调用次数）：历史按轮懒加载后前端只有部分轮次，以服务端汇总为准。
-  // 首载、重连（重新加载历史）、一轮结束、委派任务快照变化时重取；内容没变不触发重渲染（见 activitySummary）
+  // 只在首载 / 切换会话、轮结束（running true → false）、委派状态变化、重连时拉取；轮开始不拉；内容不变不触发重渲染
   const activitySeq = useRef(0);
   const delegatesKey = useMemo(
     () => (view?.delegates ?? []).map((j) => `${j.toolUseId}:${j.state}`).join(','),
     [view?.delegates],
   );
+  const activityHasCache = !!(selKey && hasActivitySummary(selKey));
+  const activityWaitHistory = !activityHasCache && viewLoading;
+  const prevActivityRef = useRef<{
+    selKey: string | null;
+    cwd: string | null;
+    running: boolean;
+    delegatesKey: string;
+    reconnectEpoch: number;
+    fetched: boolean;
+  }>({ selKey: null, cwd: null, running: false, delegatesKey: '', reconnectEpoch: 0, fetched: false });
   useEffect(() => {
     if (!selKey || !subCostCwd) {
-      clearActivitySummary();
+      setActiveActivitySession(null);
+      prevActivityRef.current = { selKey: null, cwd: null, running, delegatesKey, reconnectEpoch, fetched: false };
       return;
     }
     keepActivitySummaryFor(selKey);
-    if (!boot || viewLoading) return;
+    if (!boot || activityWaitHistory) return;
+
+    const prev = prevActivityRef.current;
+    const sessionChanged = prev.selKey !== selKey || prev.cwd !== subCostCwd;
+    const turnEnded = !sessionChanged && prev.running && !running;
+    const turnStarted = !sessionChanged && !prev.running && running;
+    const delegatesChanged = !sessionChanged && prev.delegatesKey !== delegatesKey;
+    const reconnected = !sessionChanged && prev.reconnectEpoch !== reconnectEpoch;
+    const needInitialFetch = !prev.fetched;
+
+    // 轮开始不拉；非四种触发时机不拉
+    if (turnStarted && !delegatesChanged && !reconnected && !needInitialFetch) {
+      prevActivityRef.current = { ...prev, running };
+      return;
+    }
+    if (!sessionChanged && !needInitialFetch && !turnEnded && !delegatesChanged && !reconnected) {
+      prevActivityRef.current = { ...prev, running };
+      return;
+    }
+
+    prevActivityRef.current = { selKey, cwd: subCostCwd, running, delegatesKey, reconnectEpoch, fetched: false };
     const seq = ++activitySeq.current;
+    const delayMs = activityHasCache ? 50 : 150;
+    const timeoutMs = activityHasCache ? 600 : 1200;
     return scheduleIdle(() => {
+      prevActivityRef.current.fetched = true;
       api.sessionActivity(selKey, subCostCwd)
         .then((data) => { if (seq === activitySeq.current) setActivitySummary(selKey, data); })
         .catch(() => { /* 取不到时各处退回本地统计 */ });
-    }, { delayMs: 150, timeoutMs: 1200 });
-  }, [boot, selKey, subCostCwd, running, viewLoading, delegatesKey]);
+    }, { delayMs, timeoutMs });
+  }, [boot, selKey, subCostCwd, running, activityWaitHistory, activityHasCache, delegatesKey, reconnectEpoch]);
   // 计费方式：会话用的账号是 API 账号（官方 / 第三方地址）还是订阅账号；首屏推迟到空闲后拉取，后续账号变更立即重读
   const [accounts, setAccounts] = useState<AccountList | null>(null);
   useEffect(() => {
@@ -2871,6 +3031,54 @@ export function MainApp() {
     [turns, dockSummary],
   );
 
+  // ContextPanel props 稳定化（确保 React.memo 生效）+ 流式期间 turns 节流 1s
+  const liveCtxTurns = sel && view?.id === sel.id ? view.conv.turns : undefined;
+  const ctxTurns = useThrottledTurns(liveCtxTurns, running, sel?.id ?? null);
+  const collapseCtx = useCallback(() => setCtxCollapsed(true), []);
+  const onJumpSkill = useCallback((name?: string) => openEvolve(name ?? null, 'skills'), [openEvolve]);
+  const onOpenEvolveRoot = useCallback(() => openEvolve(), [openEvolve]);
+  const sessionAgents = sel && view?.id === sel.id ? view.conv.meta.agents : undefined;
+  const ctxSubagents = useMemo(
+    () => (toolDraft.overlayState ? {
+      state: toolDraft.overlayState,
+      onChange: toolDraft.setSubagents,
+      modelList,
+      modelMap,
+      claudeModels: claudeSubagentModels,
+      onLoadClaudeModels: loadClaudeModels,
+      delegateModels,
+      onLoadDelegateModels: loadDelegateModels,
+      sessionAgents,
+      onToggleAgent: toggleAgent,
+      onStartInNewSession: startInNewSession,
+      cwd,
+    } : null),
+    [toolDraft.overlayState, toolDraft.setSubagents, modelList, modelMap, claudeSubagentModels, loadClaudeModels, delegateModels, loadDelegateModels, sessionAgents, toggleAgent, startInNewSession, cwd],
+  );
+  const ctxToolDraft = useMemo(
+    () => ({
+      dirty: toolDraft.dirty,
+      busy: toolDraft.busy,
+      hasEnable: toolDraft.hasEnable,
+      count: toolDraft.changeCount,
+      changedTools: toolDraft.changedTools,
+      onCommit: onCommitToolDraft,
+      onCancel: toolDraft.cancel,
+      onApplySession: activeSessionId ? onApplySessionProfile : undefined,
+    }),
+    [toolDraft.dirty, toolDraft.busy, toolDraft.hasEnable, toolDraft.changeCount, toolDraft.changedTools, onCommitToolDraft, toolDraft.cancel, activeSessionId, onApplySessionProfile],
+  );
+  const ctxEvolve = useMemo(
+    () => ({
+      summary: evolveFeed.summary,
+      onOpen: onOpenEvolveRoot,
+      onToggle: toggleEvolve,
+    }),
+    [evolveFeed.summary, onOpenEvolveRoot, toggleEvolve],
+  );
+  const curSubCosts = sel ? subCostsCacheRef.current.get(sel.id)?.value ?? null : null;
+  const curSessionUsage = sel ? sessionUsageCacheRef.current.get(sel.id)?.value ?? null : null;
+
   // ───────────── 渲染 ─────────────
 
   if (fatal) {
@@ -2988,9 +3196,9 @@ export function MainApp() {
             open={ctxCollapsed && !narrow}
             usage={overlayUsage}
             cache={sel && view?.id === sel.id ? view.conv.meta.cache : undefined}
-            turns={sel && view?.id === sel.id ? view.conv.turns : undefined}
+            turns={ctxTurns}
             compactions={sel && view?.id === sel.id ? view.conv.meta.compactions : undefined}
-            subCosts={sel && subCosts?.id === sel.id ? subCosts.items : null}
+            subCosts={curSubCosts}
             subagents={subagents?.config ?? null}
             subagentAccounts={subagents?.accounts}
             accounts={accounts?.list}
@@ -3105,8 +3313,8 @@ export function MainApp() {
         compactions: meta?.compactions,
         cliCost: meta?.cliCost,
         model: meta?.model,
-        subCosts: sel && subCosts?.id === sel.id ? subCosts.items : null,
-        sessionUsage: sel && sessionUsage?.id === sel.id ? sessionUsage.data : null,
+        subCosts: curSubCosts,
+        sessionUsage: curSessionUsage,
         pricing,
         billing,
         accounts: accounts?.list,
@@ -3399,10 +3607,11 @@ export function MainApp() {
         context={ctxLoaded ? (
           <Suspense fallback={<ContextSkeleton />}>
             <ContextPanel
+              hidden={!ctxVisible}
               sessionId={sel?.id ?? null}
               usage={overlayUsage}
               cache={sel && view?.id === sel.id ? view.conv.meta.cache : undefined}
-              turns={sel && view?.id === sel.id ? view.conv.turns : undefined}
+              turns={ctxTurns}
               toolStats={toolStats}
               loading={ctxLoading}
               onRefresh={onRefreshContext}
@@ -3410,8 +3619,8 @@ export function MainApp() {
               onCompactWindow={setCompactWindow}
               onIdleCompact={setIdleCompact}
               compactDisabled={!sel || isDraft(sel) || running}
-              onCollapse={narrow ? closeDrawer : () => setCtxCollapsed(true)}
-              onJumpSkill={(name) => openEvolve(name ?? null, 'skills')}
+              onCollapse={narrow ? closeDrawer : collapseCtx}
+              onJumpSkill={onJumpSkill}
               onOpenSkill={onOpenSkill}
               tools={sel && view?.id === sel.id ? view.conv.meta.tools : undefined}
               onToolToggle={toggleTool}
@@ -3421,43 +3630,17 @@ export function MainApp() {
               compactions={sel && view?.id === sel.id ? view.conv.meta.compactions : undefined}
               cliCost={sel && view?.id === sel.id ? view.conv.meta.cliCost : undefined}
               model={sel && view?.id === sel.id ? view.conv.meta.model : undefined}
-              subCosts={sel && subCosts?.id === sel.id ? subCosts.items : null}
-              sessionUsage={sel && sessionUsage?.id === sel.id ? sessionUsage.data : null}
+              subCosts={curSubCosts}
+              sessionUsage={curSessionUsage}
               pricing={pricing}
               billing={billing}
               accounts={accounts?.list}
               accountTrail={acctUi.trail}
               onJumpTurn={jumpToTurn}
               onOpenSubagent={onOpenSubagent}
-              subagents={toolDraft.overlayState && {
-                state: toolDraft.overlayState,
-                onChange: toolDraft.setSubagents,
-                modelList,
-                modelMap,
-                claudeModels: claudeSubagentModels,
-                onLoadClaudeModels: loadClaudeModels,
-                delegateModels,
-                onLoadDelegateModels: loadDelegateModels,
-                sessionAgents: sel && view?.id === sel.id ? view.conv.meta.agents : undefined,
-                onToggleAgent: toggleAgent,
-                onStartInNewSession: startInNewSession,
-                cwd,
-              }}
-              toolDraft={{
-                dirty: toolDraft.dirty,
-                busy: toolDraft.busy,
-                hasEnable: toolDraft.hasEnable,
-                count: toolDraft.changeCount,
-                changedTools: toolDraft.changedTools,
-                onCommit: onCommitToolDraft,
-                onCancel: toolDraft.cancel,
-                onApplySession: activeSessionId ? onApplySessionProfile : undefined,
-              }}
-              evolve={{
-                summary: evolveFeed.summary,
-                onOpen: () => openEvolve(),
-                onToggle: toggleEvolve,
-              }}
+              subagents={ctxSubagents}
+              toolDraft={ctxToolDraft}
+              evolve={ctxEvolve}
             />
           </Suspense>
         ) : null}

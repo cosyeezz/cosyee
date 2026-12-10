@@ -101,14 +101,30 @@ const FILL_SLACK = 48;
 const TOP_LOAD_MARGIN = 200;
 
 function revealVisible(scroll: HTMLElement, column: HTMLElement) {
-  // 先贴到底（useStickToBottom 也会做，但它在 useEffect 里，晚于这里），再挑出视口里的块
-  scroll.scrollTop = scroll.scrollHeight;
+  // 读写分离：先集中读一次几何尺寸并推算贴底后的视口范围，倒序扫出最多 REVEAL_MAX 个可见块（避免读屏外节点），最后统一写 scrollTop 与动画
+  const scrollHeight = scroll.scrollHeight;
+  const clientHeight = scroll.clientHeight;
+  const shift = Math.max(0, scrollHeight - clientHeight) - scroll.scrollTop;
   const view = scroll.getBoundingClientRect();
-  const blocks = Array.from(column.querySelectorAll<HTMLElement>(REVEAL_BLOCKS)).filter((el) => {
+  const all = column.querySelectorAll<HTMLElement>(REVEAL_BLOCKS);
+  const visible: HTMLElement[] = [];
+  for (let i = all.length - 1; i >= 0; i--) {
+    const el = all[i]!;
     const r = el.getBoundingClientRect();
-    return r.height > 0 && r.bottom > view.top && r.top < view.bottom;
-  });
-  blocks.slice(-REVEAL_MAX).forEach((el, i) => {
+    if (r.height <= 0) continue;
+    const bottom = r.bottom - shift;
+    const top = r.top - shift;
+    if (bottom <= view.top) break;
+    if (top < view.bottom) {
+      visible.push(el);
+      if (visible.length >= REVEAL_MAX) break;
+    }
+  }
+  visible.reverse();
+
+  // 统一写入阶段：先贴底（useStickToBottom 也会做，但它在 useEffect 里，晚于这里），再启动浮现动画
+  scroll.scrollTop = scrollHeight;
+  visible.forEach((el, i) => {
     el.animate([{ opacity: 0, transform: 'translateY(8px)' }, { opacity: 1, transform: 'none' }], {
       duration: 380,
       delay: i * REVEAL_STEP,
@@ -405,26 +421,34 @@ export function ConversationView({
     }
   }, [firstLoadedId, loadingMore, pinToBottom]);
 
+  const revealedOnMountRef = useRef(false);
   useLayoutEffect(() => {
     const sc = scrollRef.current;
     const col = contentRef.current;
-    if (reveal && sc && col && canAnimate(col)) revealVisible(sc, col);
+    if (reveal && sc && col && canAnimate(col)) {
+      revealVisible(sc, col);
+      revealedOnMountRef.current = true;
+    }
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // 内容变化时（流式文本增长等）若处于贴底态且高度实际变化，绘制前同步贴底
-  useLayoutEffect(() => {
-    if (!prependSnapRef.current) followIfStuck();
-  }, [turns, stop, footer, followIfStuck]);
-
-  // 出现新的一轮（用户刚发出消息）：滚到底并恢复跟随
+  // 合并首屏贴底 / 新轮跳底 / 流式跟随到同一次 layout effect，避免同帧内读写交替触发多次强制布局
   const lastId = turns[turns.length - 1]?.id;
   const prevLastId = useRef(lastId);
   useLayoutEffect(() => {
+    if (revealedOnMountRef.current) {
+      revealedOnMountRef.current = false;
+      prevLastId.current = lastId;
+      return;
+    }
     if (lastId !== prevLastId.current) {
       prevLastId.current = lastId;
-      if (lastId !== undefined) pinToBottom('auto');
+      if (lastId !== undefined) {
+        pinToBottom('auto');
+        return;
+      }
     }
-  }, [lastId, pinToBottom]);
+    if (!prependSnapRef.current) followIfStuck();
+  }, [turns, stop, footer, lastId, pinToBottom, followIfStuck]);
 
   // 回调稳定化，避免父组件每次传新函数导致所有轮重渲染
   const replyRef = useRef(onReply);

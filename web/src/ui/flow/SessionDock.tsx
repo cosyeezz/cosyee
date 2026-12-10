@@ -1,6 +1,6 @@
 // 会话级活动区：放在会话流末尾（随内容滚动），依次以独立面板展示整个会话的会话往来（session_send）、子代理、技能与 MCP。
 // 每个面板各自：进行中展开，交付后收起成标题行（点标题行可再开合）；切换会话（sessionKey 变化）时通过 key 复位。
-import { memo, useId, useMemo, useState, type ReactNode } from 'react';
+import { memo, useDeferredValue, useId, useMemo, useState, type ReactNode } from 'react';
 import type { DelegateJobInfo, Turn } from '@cosyee/shared';
 import { useActivitySummary } from '../../core/activitySummary';
 import { resolveDelegateState } from '../../core/delegateState';
@@ -64,25 +64,27 @@ function DockPanel({ className, icon, busy, label, live, children }: {
 
 export const SessionDock = memo(function SessionDock({ turns, sessionKey, onOpenSubagent, turnOffset = 0, delegates }: SessionDockProps) {
   const { mcpServers } = useFlowMeta();
-  // 以服务端汇总为准（懒加载下已加载轮次不全）：已加载轮的实时数据优先，没加载的用汇总补齐
+  // 以服务端汇总为准（懒加载下已加载轮次不全）：已加载轮的实时数据优先，没加载的用汇总补齐；
+  // 流式期间用 deferredTurns 让出主线程，避免每帧重扫全部轮次
+  const deferredTurns = useDeferredValue(turns);
   const summary = useActivitySummary(sessionKey);
-  const local = useMemo(() => collectActivity(turns, mcpServers), [turns, mcpServers]);
+  const local = useMemo(() => collectActivity(deferredTurns, mcpServers), [deferredTurns, mcpServers]);
   const activity = useMemo(
-    () => mergeActivitySummary(local, turns, summary, { turnOffset, mcpServers, delegates }),
-    [local, turns, summary, turnOffset, mcpServers, delegates],
+    () => mergeActivitySummary(local, deferredTurns, summary, { turnOffset, mcpServers, delegates }),
+    [local, deferredTurns, summary, turnOffset, mcpServers, delegates],
   );
   const skillGroups = useMemo(() => groupSkills(activity.skills), [activity.skills]);
   const subProg = useMemo(() => subagentProgress(activity.runs.map((a) => a.run)), [activity.runs]);
-  const localTalk = useMemo(() => collectSessionMsgs(turns, turnOffset), [turns, turnOffset]);
+  const localTalk = useMemo(() => collectSessionMsgs(deferredTurns, turnOffset), [deferredTurns, turnOffset]);
   const talkMsgs = useMemo(() => mergeSessionMsgs(localTalk, summary, turnOffset), [localTalk, summary, turnOffset]);
   const threads = useMemo(() => groupTalkThreads(talkMsgs), [talkMsgs]);
   // 进行中：有消息正在发送，或进行中的轮里收发过消息
   const talkLive = useMemo(() => {
     if (talkMsgs.some((m) => m.status === 'sending')) return true;
     const activeTurns = new Set<number>();
-    turns.forEach((t, i) => { if (isTurnActive(t)) activeTurns.add(turnOffset + i); });
+    deferredTurns.forEach((t, i) => { if (isTurnActive(t)) activeTurns.add(turnOffset + i); });
     return activeTurns.size > 0 && talkMsgs.some((m) => activeTurns.has(m.turn));
-  }, [talkMsgs, turns, turnOffset]);
+  }, [talkMsgs, deferredTurns, turnOffset]);
 
   const hasTalk = threads.length > 0;
   const hasRuns = activity.runs.length > 0;

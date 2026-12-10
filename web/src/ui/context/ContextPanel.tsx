@@ -1,6 +1,6 @@
 // 右侧上下文面板：已用占比 / 分段条 / 分类明细 / deferred / Skills（三态）/ MCP（按服务器开关）/ 子代理 / 压缩。
 // 约定：ContextUsage.percent 与 categories[].percent 均按 0–100 解释（22.6 表示 22.6%）。
-import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode, type RefObject } from 'react';
+import { Fragment, memo, useCallback, useDeferredValue, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import {
   BUILTIN_PRICES, compareSkills,
@@ -104,6 +104,8 @@ export interface ContextPanelProps {
     onOpen?: () => void;
     onToggle?: (enabled: boolean) => void | Promise<void>;
   };
+  /** 面板处于收起隐藏态：保持 DOM 供收起/展开动画，但跳过重渲染与重计算；展开时立即更新到最新数据 */
+  hidden?: boolean;
 }
 
 export interface ToolDraftProps {
@@ -160,7 +162,19 @@ function categoryColor(name: string): string {
 
 const isFree = (name: string) => name.toLowerCase().includes('free');
 
-export function ContextPanel({
+function shallowEqualProps(a: ContextPanelProps, b: ContextPanelProps): boolean {
+  if (Object.is(a, b)) return true;
+  const keysA = Object.keys(a) as (keyof ContextPanelProps)[];
+  const keysB = Object.keys(b) as (keyof ContextPanelProps)[];
+  if (keysA.length !== keysB.length) return false;
+  for (let i = 0; i < keysA.length; i++) {
+    const k = keysA[i]!;
+    if (!Object.prototype.hasOwnProperty.call(b, k) || !Object.is(a[k], b[k])) return false;
+  }
+  return true;
+}
+
+export const ContextPanel = memo(function ContextPanel({
   usage: liveUsage, loading, onRefresh, onCompact, onJumpSkill, onOpenSkill, onMcpToggle, mcpBusy = null, tools: liveTools, onToolToggle, onOpenTool, cache: liveCache, turns: liveTurns, toolStats = null, compactDisabled = false, onCompactWindow, onIdleCompact, onCollapse,
   compactions: liveCompactions, pricing = BUILTIN_PRICES, subCosts: liveSubCosts = null, sessionUsage: liveSessionUsage = null, cliCost: liveCliCost, model: liveModel, billing = 'api', onJumpTurn, onOpenSubagent, accounts, subagents, toolDraft, evolve, accountTrail, sessionId,
 }: ContextPanelProps) {
@@ -215,10 +229,17 @@ export function ContextPanel({
   }, []);
   // 数据第一次到达时：数字滚动、条形擦出、走势描出、各块依次出现
   const waking = useWake(!!usage);
+  // 流式期间让出主线程；外层已按 running 节流，这里再加一层 useDeferredValue 兜底
+  const deferredTurns = useDeferredValue(turns);
   // 每个工具在本会话里的调用次数：以服务端汇总为准（历史懒加载，已加载轮次不全），叠加进行中轮次的本地增量
-  const activitySummary = useActivitySummary();
-  const callCounts = useMemo(() => sessionToolCallCounts(turns, activitySummary), [turns, activitySummary]);
-  const skillCounts = useMemo(() => sessionSkillCallCounts(turns, activitySummary), [turns, activitySummary]);
+  const activitySummary = useActivitySummary(sessionId);
+  const callCounts = useMemo(() => sessionToolCallCounts(deferredTurns, activitySummary), [deferredTurns, activitySummary]);
+  const skillCounts = useMemo(() => sessionSkillCallCounts(deferredTurns, activitySummary), [deferredTurns, activitySummary]);
+  const denom = usage ? usageDenom(usage) : 1;
+  const breakdownBar = useMemo(
+    () => (usage ? <Breakdown usage={usage} denom={denom} /> : null),
+    [usage, denom],
+  );
   const skills = useMemo(() => [...(usage?.skills ?? [])].sort(compareSkills), [usage?.skills]);
   const skillGroups = useMemo(() => groupSkillsBySource(skills), [skills]);
   // Skills 头部：本会话 / 所有会话累计的加载次数
@@ -271,7 +292,6 @@ export function ContextPanel({
     );
   }
 
-  const denom = usageDenom(usage);
   // Cosyee 自带的 MCP 服务器不在这里列：它的工具（delegate 等）归到「工具」一节，按工具开关
   const servers = (usage.mcpServers ?? []).filter((s) => s.name !== COSYEE_MCP_SERVER);
   // 本会话收到过 init 就用它；没收到（探测进程不发消息 / 页面重开错过了 init）用服务端记下的
@@ -345,10 +365,10 @@ export function ContextPanel({
             window={usage.totalTokens}
             percent={usage.percent}
             points={cache}
-            turns={turns}
+            turns={deferredTurns}
             compactions={compactions}
             intro={waking}
-            bar={<Breakdown usage={usage} denom={denom} />}
+            bar={breakdownBar}
           />
         </section>
 
@@ -356,7 +376,7 @@ export function ContextPanel({
         <UsageSection
           snapshot={sessionUsage}
           points={cache}
-          turns={turns}
+          turns={deferredTurns}
           compactions={compactions}
           subs={subCosts}
           table={pricing}
@@ -599,7 +619,7 @@ export function ContextPanel({
     </div>
     </FoldGroupContext.Provider>
   );
-}
+}, (prev, next) => (prev.hidden && next.hidden ? true : shallowEqualProps(prev, next)));
 
 /** 分段条的分母：通常是总量；若分类合计超过总量（数据不一致）就按合计，避免条溢出 */
 export function usageDenom(usage: ContextUsage): number {

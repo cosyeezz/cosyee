@@ -3,7 +3,7 @@
 // - 主数字：总花费 + 总处理量；
 // - 下方：每轮花费柱状图 + 可下钻的花费构成视图（面包屑 + 堆叠占比条 + 无缩进多行图例；主会话点击滚到顶部走势，有子级则下钻，单次调用点击内联展开 ContextTrend）。
 // 数据来自 usageTree.ts；estimated > 0 的 token 数字前加「≈」；credits 单独显示，不折算美元、不计入 token 合计。
-import { useEffect, useId, useMemo, useRef, useState, type RefObject } from 'react';
+import { memo, useDeferredValue, useEffect, useId, useMemo, useRef, useState, type RefObject } from 'react';
 import {
   cliCostMismatches, costTotal,
   type AccountEntry, type CachePoint, type CliModelCost, type CompactMark, type PriceTable, type SessionUsage,
@@ -444,7 +444,7 @@ function DrillRow({
   );
 }
 
-export function UsageSection({
+export const UsageSection = memo(function UsageSection({
   snapshot,
   points,
   turns,
@@ -467,6 +467,8 @@ export function UsageSection({
   const [openRuns, setOpenRuns] = useState<ReadonlySet<string>>(() => new Set());
   const [hotKey, setHotKey] = useState<string | null>(null);
 
+  const deferredTurns = useDeferredValue(turns);
+
   // 服务端活动汇总：补上还没有用量、或所在轮没加载的子代理
   const activity = useActivitySummary();
   const tree = useMemo(
@@ -474,7 +476,7 @@ export function UsageSection({
       computeUsageTree({
         snapshot,
         points,
-        turns,
+        turns: deferredTurns,
         subs,
         table,
         fallbackModel,
@@ -484,14 +486,14 @@ export function UsageSection({
         billing,
         activity,
       }),
-    [snapshot, points, turns, subs, table, fallbackModel, subagents, subagentAccounts, accounts, billing, activity],
+    [snapshot, points, deferredTurns, subs, table, fallbackModel, subagents, subagentAccounts, accounts, billing, activity],
   );
   const mismatches = useMemo(() => (cliCost?.length ? cliCostMismatches(table, cliCost) : []), [table, cliCost]);
 
   // 按 toolUseId 关联子代理的缓存走势点与上下文窗口（优先 SubagentRun.cache，退回 SubagentCost.points）
   const trendByTool = useMemo(() => {
     const runByTool = new Map<string, SubagentRun>();
-    for (const t of turns ?? []) {
+    for (const t of deferredTurns ?? []) {
       for (const r of t.subagents) {
         runByTool.set(r.toolUseId, r);
       }
@@ -520,12 +522,12 @@ export function UsageSection({
       out.set(id, { points: pts, window: windowTokens, model });
     }
     return out;
-  }, [turns, subs, cliCost, fallbackModel]);
+  }, [deferredTurns, subs, cliCost, fallbackModel]);
 
   // 调用节点没带模型时的推断，优先级：服务端记录的实际模型 > 按子代理设置推断（同子代理列表）
   const modelByTool = useMemo(() => {
     const out = new Map<string, string>();
-    for (const t of turns ?? []) {
+    for (const t of deferredTurns ?? []) {
       for (const r of t.subagents) {
         const m = runParams(r, subagents).model;
         if (m) out.set(r.toolUseId, m);
@@ -536,9 +538,9 @@ export function UsageSection({
       if (s.toolUseId && m) out.set(s.toolUseId, m);
     }
     return out;
-  }, [turns, subs, subagents]);
+  }, [deferredTurns, subs, subagents]);
 
-  const turnsArr = useMemo(() => (turns ? [...turns] : undefined), [turns]);
+  const turnsArr = useMemo(() => (deferredTurns ? [...deferredTurns] : undefined), [deferredTurns]);
 
   // 根据当前 path 解析面包屑与展示的子节点；节点消失（如切换会话）时立刻回退到根层级
   const resolved = useMemo(() => {
@@ -805,4 +807,4 @@ export function UsageSection({
       ))}
     </section>
   );
-}
+});

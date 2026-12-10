@@ -244,21 +244,50 @@ export function useSessionAccount({ accounts, current, view, running, pricing, m
     };
   }, [current, list, stop, multi, openDialog, openHandoff, resetChoices, loadPrefs, summary, switchSummary]);
 
-  // 账号轨迹：切会话、切换完成、一轮结束后重读
-  const [trail, setTrail] = useState<{ id: string; segments: SessionAccountUsageSegment[] } | null>(null);
+  // 账号轨迹：按会话 LRU 缓存（最多 12 条），切回已缓存会话立即显示旧值，再在空闲 / 切换完成 / 一轮结束后后台刷新；内容不变不换引用
+  const trailCacheRef = useRef<Map<string, { segments: SessionAccountUsageSegment[]; sig: string }>>(new Map());
+  const [, setTrailTick] = useState(0);
   const curId = current?.id ?? null;
   const switchDone = sw === null && !summarySwitching;
   useEffect(() => {
     if (!curId || running || !switchDone) return;
     let alive = true;
     api.sessionUsageByAccount(curId)
-      .then((r) => { if (alive) setTrail({ id: curId, segments: r.segments }); })
-      .catch(() => { if (alive) setTrail({ id: curId, segments: [] }); });
+      .then((r) => {
+        if (!alive) return;
+        const cache = trailCacheRef.current;
+        const sig = JSON.stringify(r.segments);
+        const prev = cache.get(curId);
+        if (prev && prev.sig === sig) {
+          cache.delete(curId);
+          cache.set(curId, prev);
+          return;
+        }
+        cache.delete(curId);
+        cache.set(curId, { segments: r.segments, sig });
+        while (cache.size > 12) {
+          const oldest = cache.keys().next().value;
+          if (oldest === undefined) break;
+          cache.delete(oldest);
+        }
+        setTrailTick((n) => n + 1);
+      })
+      .catch(() => {
+        if (!alive) return;
+        const cache = trailCacheRef.current;
+        if (cache.has(curId)) return;
+        cache.set(curId, { segments: [], sig: '[]' });
+        setTrailTick((n) => n + 1);
+      });
     return () => { alive = false; };
   }, [curId, running, switchDone]);
-  const trailNode = trail && trail.id === curId && trail.segments.length > 0
-    ? <AccountTrail segments={trail.segments} labelOf={labelOf} />
-    : null;
+  const curTrailSegments = curId ? trailCacheRef.current.get(curId)?.segments ?? null : null;
+  const trailNode = useMemo(
+    () => (curTrailSegments && curTrailSegments.length > 0
+      ? <AccountTrail segments={curTrailSegments} labelOf={labelOf} />
+      : null),
+    [curTrailSegments, labelOf],
+  );
 
   let dialogNode: ReactNode = null;
   if (dialog) {

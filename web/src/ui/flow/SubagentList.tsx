@@ -175,6 +175,12 @@ export const SubagentList = memo(function SubagentList({
 }) {
   const delegate = useDelegateActions();
   const { subagentConfig, pricing, delegates } = useFlowMeta();
+  const delegateByTool = useMemo(() => {
+    if (!delegates || delegates.length === 0) return null;
+    const map = new Map<string, DelegateJobInfo>();
+    for (const j of delegates) map.set(j.toolUseId, j);
+    return map;
+  }, [delegates]);
   return (
     <ul className="cz-flow__agents-list">
       {runs.map(({ turnId, run }) => (
@@ -184,7 +190,7 @@ export const SubagentList = memo(function SubagentList({
           run={run}
           cfg={subagentConfig}
           pricing={pricing}
-          job={run.delegate === true ? delegates?.find((j) => j.toolUseId === run.toolUseId) : undefined}
+          job={run.delegate === true ? delegateByTool?.get(run.toolUseId) : undefined}
           onOpenSubagent={onOpenSubagent}
           onStop={delegate?.stop}
         />

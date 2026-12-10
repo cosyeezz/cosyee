@@ -89,11 +89,17 @@ export function isTransientDisconnectError(err: unknown, wsConnected = true): bo
   return TRANSIENT_HTTP_RE.test(msg) || NETWORK_ERR_RE.test(msg);
 }
 
-async function req<T>(method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE', url: string, body?: unknown): Promise<T> {
+async function req<T>(
+  method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
+  url: string,
+  body?: unknown,
+  signal?: AbortSignal,
+): Promise<T> {
   const res = await fetch(url, {
     method,
     headers: { 'content-type': 'application/json' },
     body: body === undefined ? undefined : JSON.stringify(body),
+    ...(signal ? { signal } : {}),
   });
   const raw = await res.json().catch(() => ({}));
   if (!res.ok) {
@@ -178,11 +184,27 @@ export interface HistoryOptions {
   before?: number;
 }
 
-/** 启动时为上次会话预拉的 history（一次性消费 + 短 TTL，让 useSessionStream 直接复用在途请求） */
-let prefetchedHistory: { key: string; promise: Promise<HistoryResp>; at: number } | null = null;
+/** 启动期 / 切换前预拉的 history（按 cwd+id 多槽 LRU、一次性消费 + 15s TTL，让 useSessionStream 直接复用在途请求） */
+interface PrefetchedHistory {
+  since: string | undefined;
+  turns: number | 'all';
+  limit: number | undefined;
+  promise: Promise<HistoryResp>;
+  at: number;
+  cancel: () => void;
+  disarmTimeout: () => void;
+}
 const PREFETCH_HISTORY_TTL_MS = 15_000;
-const historyPrefetchKey = (id: string, cwd: string, turns?: number | 'all', limit?: number) =>
-  `${cwd.replace(/[\\/]+$/, '').toLowerCase()}\n${id}\n${turns ?? ''}\n${limit ?? ''}`;
+const PREFETCH_HISTORY_MAX = 8;
+const prefetchedHistory = new Map<string, PrefetchedHistory>();
+const historyPrefetchSlotKey = (id: string, cwd: string) =>
+  `${cwd.replace(/[\\/]+$/, '').toLowerCase()}\n${id}`;
+
+/** 测试用：清空并中止所有未消费的 history 预取 */
+export function clearHistoryPrefetch(): void {
+  for (const entry of prefetchedHistory.values()) entry.cancel();
+  prefetchedHistory.clear();
+}
 
 export const api = {
   bootstrap: () => req<Bootstrap>('GET', '/api/bootstrap'),
@@ -241,27 +263,87 @@ export const api = {
     req<{ purged: number; failed: number; error: string | null }>('POST', '/api/deleted/purge', { ids }),
   sessions: (cwd: string) => req<SessionSummary[]>('GET', `/api/sessions?${q({ cwd })}`),
   sessionDetail: (id: string, cwd: string) => req<SessionDetail>('GET', `/api/sessions/${id}/detail?${q({ cwd })}`),
-  /** 启动期提前发起上次会话的 history 第一页请求（与 bootstrap / workspaces / sessions 并行），useSessionStream 首次读取时自动复用 */
-  prefetchHistory: (id: string, cwd: string, turns: number | 'all' = HISTORY_PAGE_TURNS) => {
-    const key = historyPrefetchKey(id, cwd, turns);
-    if (prefetchedHistory && prefetchedHistory.key === key && Date.now() - prefetchedHistory.at < PREFETCH_HISTORY_TTL_MS) {
-      return;
+  /** 启动期或点击会话前提前发起 history 第一页请求，useSessionStream 首次读取时自动复用 */
+  prefetchHistory: (id: string, cwd: string, since?: string): void => {
+    const now = Date.now();
+    const turns: number | 'all' = HISTORY_PAGE_TURNS;
+    const slot = historyPrefetchSlotKey(id, cwd);
+    const existing = prefetchedHistory.get(slot);
+    if (existing) {
+      if (
+        (existing.since || undefined) === (since || undefined)
+        && existing.turns === turns
+        && existing.limit === undefined
+        && now - existing.at < PREFETCH_HISTORY_TTL_MS
+      ) {
+        prefetchedHistory.delete(slot);
+        prefetchedHistory.set(slot, existing);
+        return;
+      }
+      existing.cancel();
+      prefetchedHistory.delete(slot);
     }
     const params: Record<string, string> = { cwd };
-    if (turns === 'all' || turns > 0) params.turns = String(turns);
-    const promise = req<HistoryResp>('GET', `/api/sessions/${id}/history?${q(params)}`);
-    promise.catch(() => { /* 若启动校验发现该会话已不存在，忽略预拉错误避免未捕获拒绝 */ });
-    prefetchedHistory = { key, promise, at: Date.now() };
+    if (since) params.since = since;
+    params.turns = String(turns);
+
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : undefined;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const disarmTimeout = () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    };
+    const cancel = () => {
+      disarmTimeout();
+      controller?.abort();
+    };
+
+    const promise = req<HistoryResp>('GET', `/api/sessions/${id}/history?${q(params)}`, undefined, controller?.signal);
+    const entry: PrefetchedHistory = { since, turns, limit: undefined, promise, at: now, cancel, disarmTimeout };
+    if (controller) {
+      timer = setTimeout(() => {
+        timer = null;
+        if (prefetchedHistory.get(slot) === entry) prefetchedHistory.delete(slot);
+        controller.abort();
+      }, PREFETCH_HISTORY_TTL_MS);
+    }
+    promise.then(
+      () => { disarmTimeout(); },
+      () => {
+        disarmTimeout();
+        if (prefetchedHistory.get(slot) === entry) prefetchedHistory.delete(slot);
+      },
+    );
+
+    prefetchedHistory.set(slot, entry);
+    while (prefetchedHistory.size > PREFETCH_HISTORY_MAX) {
+      const oldestKey = prefetchedHistory.keys().next().value!;
+      const oldest = prefetchedHistory.get(oldestKey);
+      prefetchedHistory.delete(oldestKey);
+      oldest?.cancel();
+    }
   },
   history: (id: string, cwd: string, opts?: string | HistoryOptions) => {
     const o: HistoryOptions = typeof opts === 'string' ? { since: opts } : (opts ?? {});
-    if (!o.since && o.before === undefined && prefetchedHistory) {
-      const hit = prefetchedHistory;
-      if (hit.key === historyPrefetchKey(id, cwd, o.turns, o.limit) && Date.now() - hit.at < PREFETCH_HISTORY_TTL_MS) {
-        prefetchedHistory = null;
-        return hit.promise;
+    if (o.before === undefined) {
+      const slot = historyPrefetchSlotKey(id, cwd);
+      const hit = prefetchedHistory.get(slot);
+      if (hit) {
+        if (Date.now() - hit.at >= PREFETCH_HISTORY_TTL_MS) {
+          hit.cancel();
+          prefetchedHistory.delete(slot);
+        } else if (
+          (o.since || undefined) === (hit.since || undefined)
+          && o.turns === hit.turns
+          && o.limit === hit.limit
+        ) {
+          prefetchedHistory.delete(slot);
+          hit.disarmTimeout();
+          return hit.promise;
+        }
       }
-      if (Date.now() - hit.at >= PREFETCH_HISTORY_TTL_MS) prefetchedHistory = null;
     }
     const params: Record<string, string> = { cwd };
     if (o.since) params.since = o.since;

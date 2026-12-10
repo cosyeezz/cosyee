@@ -1,9 +1,13 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { COSYEE_USAGE_SUBTYPE } from '@cosyee/shared';
+import type { BackendRunOptions, DelegateBackend } from './delegate/backend.js';
+import type { GitRunner } from './delegate/context.js';
+import { DelegateJobs } from './delegate/jobs.js';
 import { AcpProgress } from './delegate/progress.js';
-import { DelegateRecorder } from './delegate/record.js';
+import { DelegateRecorder, type DelegateIndexEntry } from './delegate/record.js';
 
 let dir: string;
 beforeEach(() => { dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-rec-')); });
@@ -266,5 +270,108 @@ describe('DelegateRecorder', () => {
     const loaded = rec.readJobs(SID);
     expect(loaded?.jobs[0]).toMatchObject({ toolCalls: 7, wasForeground: true });
     expect(loaded?.pendingNotifications[0]).toMatchObject({ error: '上游断开' });
+  });
+
+  it('listUsage 按单个 jsonl 文件 mtime+size 缓存并在文件更新后失效', async () => {
+    const rec = new DelegateRecorder(dir);
+    const sidDir = path.join(dir, SID);
+    fs.mkdirSync(sidDir, { recursive: true });
+    const file = path.join(sidDir, 'toolu_u1.jsonl');
+    const line1 = JSON.stringify({
+      type: 'system',
+      subtype: COSYEE_USAGE_SUBTYPE,
+      parent_tool_use_id: 'toolu_u1',
+      point: { id: 'p1', turn: 0, model: 'gpt-5.4', input: 100, create: 0, read: 50, rate: 33, output: 30 },
+    });
+    fs.writeFileSync(file, line1 + '\n');
+
+    const spy = vi.spyOn(fs.promises, 'readFile');
+    try {
+      const r1 = await rec.listUsage(SID);
+      expect(r1).toHaveLength(1);
+      expect(r1[0]!.points).toHaveLength(1);
+      const readsAfterFirst = spy.mock.calls.filter((c) => String(c[0]) === file).length;
+      expect(readsAfterFirst).toBe(1);
+
+      // 未变动时再次读取命中缓存，不再读盘
+      const r2 = await rec.listUsage(SID);
+      expect(r2).toEqual(r1);
+      const readsAfterSecond = spy.mock.calls.filter((c) => String(c[0]) === file).length;
+      expect(readsAfterSecond).toBe(1);
+
+      // 追加新 usage 行后缓存失效，重新读盘并包含新点
+      await new Promise((r) => setTimeout(r, 20));
+      const line2 = JSON.stringify({
+        type: 'system',
+        subtype: COSYEE_USAGE_SUBTYPE,
+        parent_tool_use_id: 'toolu_u1',
+        point: { id: 'p2', turn: 1, model: 'gpt-5.4', input: 200, create: 0, read: 80, rate: 28, output: 40 },
+      });
+      fs.appendFileSync(file, line2 + '\n');
+      const r3 = await rec.listUsage(SID);
+      expect(r3[0]!.points).toHaveLength(2);
+      const readsAfterThird = spy.mock.calls.filter((c) => String(c[0]) === file).length;
+      expect(readsAfterThird).toBe(2);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('index.json 内容不变时不写盘（DelegateRecorder.upsertIndex 与 DelegateJobs.writePersist 均跳过）', async () => {
+    const rec = new DelegateRecorder(dir);
+    const entry: DelegateIndexEntry = {
+      toolUseId: 'toolu_same_1',
+      conversationId: `dlg_${'c'.repeat(24)}`,
+      description: '不变的任务',
+      agent: 'Explore',
+      background: true,
+      state: 'running',
+      startedAt: 12345,
+    };
+    await rec.upsertIndex(SID, [entry]);
+    const indexPath = path.join(dir, SID, 'index.json');
+    const mtime1 = fs.statSync(indexPath).mtimeMs;
+
+    await new Promise((r) => setTimeout(r, 25));
+    await rec.upsertIndex(SID, [entry]);
+    const mtime2 = fs.statSync(indexPath).mtimeMs;
+    expect(mtime2).toBe(mtime1);
+
+    // DelegateJobs 多次落盘但 index 内容不变时只调用一次 upsertIndex
+    let upsertCalls = 0;
+    const backend = {
+      id: 'codex',
+      label: 'Codex',
+      run: async (_opts: BackendRunOptions) => ({
+        sessionId: 'b_sess',
+        text: 'done',
+        stopReason: 'end_turn',
+      }),
+      models: async () => ({ models: [], at: 0 }),
+    } as unknown as DelegateBackend;
+    const jobs = new DelegateJobs({
+      sessionId: SID,
+      git: (async () => { throw new Error('no git'); }) as GitRunner,
+      persist: {
+        save: (d) => rec.saveJobs(SID, d),
+        load: () => rec.readJobs(SID),
+        upsertIndex: async (entries) => {
+          upsertCalls++;
+          await rec.upsertIndex(SID, entries);
+        },
+      },
+    });
+    await jobs.callTool(
+      'delegate',
+      { description: 'once', prompt: 'hi', agent: 'Explore', run_in_background: false },
+      { cwd: dir, backend, agents: { cwd: dir, configDir: dir, disabled: [] } },
+      'toolu_jobs_dedup',
+      new AbortController().signal,
+    );
+    await jobs.flushPersist();
+    const callsAfterRun = upsertCalls;
+    // 再次触发 flushPersist（无任何状态变化）不应再调用 upsertIndex
+    await jobs.flushPersist();
+    expect(upsertCalls).toBe(callsAfterRun);
   });
 });
