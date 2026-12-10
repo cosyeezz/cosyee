@@ -6,15 +6,21 @@ paths:
   - web/src/ui/flow/FlowSkeleton.tsx
   - server/src/server.ts
   - server/src/http.ts
+  - server/src/sessions.ts
+  - server/src/transcript.ts
+  - web/src/ui/flow/Markdown.tsx
 ---
 
 ## 概要
 
-- 打开会话：`useSessionStream` 先 `socket.on` 挂监听（未载入时 event/replay/status 排队），再 `socket.send` subscribe，同时 `loadHistory` 调 `api.history` 拉首页；finally 置 `loading=false`。
+- 打开会话：`useSessionStream` 先 `socket.on` 挂监听（未载入时 event/replay/status 排队），再 `socket.send` subscribe，同时 `loadHistory` 调 `api.history` 拉首页；finally 以普通优先级提交 `loading=false`，pending 超过 200 条时分片（100 条一片、setTimeout 让出）应用。
+- 缓存命中即显示：`historyCache` 命中时首次提交就用缓存 conv、`loading=false`，再带 `since` 后台校验；unchanged 不动，changed 按 `keepOlderTurns` 静默替换并重放校验期间的 `validationBuf` 与 `applyJobs`；校验中发现会话在跑则补一次不带 since 的拉取（不出骨架）。已知在跑时请求不带 since，避免串行两次。
+- 服务端历史增量解析：`sessions.ts` `getParsedHistory` 缓存 offset / lineNo / 头 4KB 指纹 / `HistoryFilter` 实例，文件只追加时从 offset 续读（256KB 块按换行切，半行留到下次），截断或头部变化整份重读；按估算字节 300MB LRU；同文件串行，inflight 结果须覆盖调用方 stat（`coversStats`），否则续解析——防止旧内容贴新 version。`parsedHistory()` 供 activity 复用。
+- Markdown：`renderMarkdownCached` 模块级 LRU（500 条 / 2M 字符），键含 hasBaseFile、hlVer 和文本，重挂载直接命中。
 - 骨架：`MainApp` 以 `view.loading` 驱动 `useFlowSkeleton`，phase 只由 loading 推导；`FlowSkeleton.tsx`。
-- 预取：`selectSession` 点击即 `api.prefetchHistory`，单次消费、15s TTL，点当前会话不预取（`api.ts`）。
+- 预取：`selectSession` 点击即 `api.prefetchHistory(id, cwd, since?)`，有缓存时带缓存 version；按 cwd+id 多槽（最多 8，15s TTL 到期 abort），since/turns/limit 一致才单次消费，点当前会话不预取（`api.ts`）。
 - WS：`Socket.connect` 只在 onclose 后指数退避重连，`onReconnect` 触发 `loadHistory(quiet)` 后台补拉；服务端 `HEARTBEAT_MS=30_000` 每 30s ping，上轮无 pong 即 terminate（`server.ts`）。
-- 客户端 `req` 是裸 fetch，没有超时；也没有应用层心跳。
+- 客户端 `req` 是 fetch，支持可选 signal，只有预取有超时；没有应用层心跳。
 
 ## 踩坑
 
@@ -27,3 +33,4 @@ paths:
 
 - 3c53401：预取放在 `selectSession`，不等渲染提交与订阅 effect，模拟手机点击到内容 1670ms → 909ms。
 - a676f4e：历史首页只取一页，是 `loadHistory` 分页的基础。
+- 4c5b545e：切换提速。调研结论：瓶颈不在网络 / WS（每次切换 WS 仅约 7 条），而在缓存命中仍等往返、服务端每次 miss 整份重读 jsonl（60MB≈0.3–0.4s 同步 JSON.parse）、多接口重复全量扫描。60MB 会话追加后 history 249→14ms、activity 274→5ms。骨架时长（280ms 延迟淡入、360ms 淡出）刻意未改。

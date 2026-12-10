@@ -9,7 +9,10 @@
 - `turn` 是全量活跃分支里从 0 开始的绝对轮序号，和 history 分页的 `range.startTurn`、前端 `turnOffset` 一致。rewind 后废弃的分支不计入；fork 会话沿 `forkSrcOf` 链合并源会话。
 
 ## 缓存与版本
-- 缓存键 = 转录文件 `size.mtime` + 链上各会话委派 `index.json` 的 mtime，命中就不重算；LRU 默认若干会话。
+- 缓存键 = 转录文件 `size.mtime` + 链上各会话委派 `index.json` 的 mtime（index 缺失回退 `jobs.json`），命中就不重算；LRU 默认若干会话；inflight 按 `id+cwd` 复用。
+- 主转录解析复用 `Sessions.parsedHistory`（与 history 共享增量解析缓存）；原生子代理 jsonl+meta 按 mtime+size 模块级缓存（`NATIVE_SUBAGENT_CACHE_MAX`）。
+- `DelegateJobs.writePersist` 约 200ms 一次，index 快照序列化没变就不调 `upsertIndex`；`upsertIndex` 合并后与盘上内容相同也不写——保持 index.json mtime 稳定，否则运行中会话 activity 缓存次次失效。
+- `listUsage` 按单个 `<toolUseId>.jsonl` mtime+size 缓存、并发 16；`readIndexFile` / `readJobsAsync` 异步带缓存（同步版仅留给启动恢复）。
 - 内存中实时委派状态（`Manager.liveDelegateIndex` → `DelegateJobs.indexSnapshot`）在返回前叠加，**不改变 `version`**。前端判断是否变化时不能只比 `version`。
 
 ## 委派不淘汰索引
@@ -18,7 +21,9 @@
 - 代码在 `server/src/delegate/record.ts`（`readIndex`、`upsertIndex`、`indexMtime`）。
 
 ## 前端
-- 汇总放在 `web/src/core/activitySummary.ts` 这个小 store 里（`useActivitySummary`、`setActivitySummary`）。`web/src/app/MainApp.tsx` 在首载、一轮结束、委派快照变化时拉取（搜 `sessionActivity`）；重连不触发拉取。内容整体比较，没变化就不替换引用。
+- 汇总放在 `web/src/core/activitySummary.ts`：按 sessionId 的 12 条 LRU + `activeId` 指针（`setActiveActivitySession` / `keepActivitySummaryFor` 只切指针，不清其他会话），切回立即显示缓存再后台刷新；比较用 `version + delegateOverlayKey`，没变化不替换引用。`web/src/app/MainApp.tsx` 只在首载 / 切会话、轮结束（running true→false，轮开始不拉）、委派快照变化、重连（`reconnectEpoch`）时拉取（搜 `sessionActivity`）。
+- 右栏其他数据同样按会话 12 条缓存：subCosts / sessionUsage（MainApp）、DecisionsSection、账号轨迹（useSessionAccount）、useSubagents。`sessions.changed` 触发的 loadSessions / loadPins 150ms 尾部防抖。
+- 右栏渲染：ContextPanel 等 memo；`useThrottledTurns` 在运行中把 turns 节流到约 1s；`ContextPanel hidden` 收起时自定义比较器跳过重渲染，展开立即更新。
 - 会话流 SessionDock：`web/src/ui/flow/sessionActivity.ts` 的 `mergeActivitySummary` 处理三类数据：
   - 子代理按汇总顺序排列。未加载轮建占位行（`turnId = t<turn>`、`placeholder`），点开时 MainApp 的 `onOpenSubagent` 先 `ensureLoaded` 到那一轮。
   - 已加载的委派行缺 `route` 时（`withSummaryRoute`）用汇总里的 route / model / effort / 类型补上。路线事件 `cosyee_delegate_route` 只随实时流推送、不写进主会话 jsonl，重开会话后从历史还原的委派没有 route，SubagentList 会判为路线未定、行首画通用 `tool-agent` 图标（d028d7d9）。
