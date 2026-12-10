@@ -263,4 +263,47 @@ describe('FilePreview', () => {
     expect(el.querySelector('.cz-fp__bar [aria-label="下载到本设备"]')).toBeNull();
     expect(el.querySelector('[role="alert"] a')).toBeNull();
   });
+
+  it('从目录进入图片：同目录上一张 / 下一张（按钮与方向键），关闭按钮与 Esc 先逐层退回目录再关闭', async () => {
+    const dir: FilePreviewData = {
+      name: 'shots',
+      path: 'F:\\proj\\shots',
+      size: 0,
+      mtime: 0,
+      kind: 'directory',
+      entries: [
+        { name: 'sub', isDir: true },
+        { name: 'a.png', isDir: false },
+        { name: 'notes.md', isDir: false },
+        { name: 'b.jpg', isDir: false },
+      ],
+    } as FilePreviewData;
+    const img = (name: string): FilePreviewData => ({ name, path: `F:\\proj\\shots\\${name}`, size: 1, mtime: 0, kind: 'image' }) as FilePreviewData;
+    filePreview.mockImplementation(async (req: { path: string }) => (/\.(png|jpg)$/.test(req.path) ? img(req.path.split(/[\\/]/).pop()!) : dir));
+    const { el, onClose } = await mount(vi.fn(), { path: 'shots' });
+    const entry = [...el.querySelectorAll<HTMLButtonElement>('.cz-fp__entry')].find((b) => b.textContent === 'a.png')!;
+    await act(async () => entry.click());
+    expect(el.querySelector('.cz-fp__name')!.textContent).toBe('a.png');
+    expect(el.querySelector('.cz-fp__nav-count')!.textContent).toBe('1 / 2');
+    expect(el.querySelector<HTMLButtonElement>('[aria-label="上一张"]')!.disabled).toBe(true);
+
+    await act(async () => el.querySelector<HTMLButtonElement>('[aria-label="下一张"]')!.click());
+    expect(el.querySelector('.cz-fp__name')!.textContent).toBe('b.jpg');
+    expect(el.querySelector('.cz-fp__nav-count')!.textContent).toBe('2 / 2');
+
+    const panel = el.querySelector<HTMLElement>('.cz-fp')!;
+    await act(async () => void panel.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true })));
+    expect(el.querySelector('.cz-fp__name')!.textContent).toBe('a.png');
+
+    // 关闭按钮：回到目录，不关窗口；同目录切换不进来路
+    const close = el.querySelector<HTMLButtonElement>('[aria-label="返回上一层"]')!;
+    await act(async () => close.click());
+    expect(el.querySelector('.cz-fp__name')!.textContent).toBe('shots');
+    expect(onClose).not.toHaveBeenCalled();
+    expect(el.querySelector('.cz-fp__nav')).toBeNull();
+
+    // 退空后再关才真正关闭
+    act(() => void window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
+    expect(onClose).toHaveBeenCalledWith(true);
+  });
 });

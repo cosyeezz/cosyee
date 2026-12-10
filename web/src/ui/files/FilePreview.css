@@ -87,6 +87,10 @@ a.cz-fp__btn:hover,
 .cz-fp__modes { display: inline-flex; padding: 2px; gap: 2px; background: var(--bg-elev); border: 1px solid var(--border); border-radius: var(--r-md); }
 .cz-fp__mode { height: 24px; padding: 0 var(--sp-3); }
 .cz-fp__mode.is-on { background: var(--bg-active); color: var(--text); }
+/* 同目录图片切换：‹ 3 / 12 › */
+.cz-fp__nav { display: inline-flex; align-items: center; gap: 2px; }
+.cz-fp__nav .cz-fp__icon-btn:disabled { opacity: .35; cursor: default; background: none; }
+.cz-fp__nav-count { min-width: 4.5em; text-align: center; font-size: var(--fs-xs); color: var(--text-3); font-variant-numeric: tabular-nums; }
 
 /* 主体：自己滚动 */
 .cz-fp__body { flex: 1; min-height: 0; overflow: auto; position: relative; }

@@ -1,6 +1,6 @@
 // 本地文件预览浮窗：非模态的悬浮窗口（不遮挡、不替换右侧上下文栏），Esc / 点击窗口外关闭，可最大化。
 // 内容由服务端 /api/files/preview 返回（本地文件不限目录）；这里只负责展示，不做编辑 / 保存。
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import { getHighlightPlugins, useHighlightVersion } from '../flow/highlight';
 import type { FilePreview as FilePreviewData } from '@cosyee/shared';
@@ -10,6 +10,7 @@ import { Icon } from '../icons/Icon';
 import { formatSize } from '../composer/ChipPreview';
 import { Markdown } from '../flow/Markdown';
 import { useFiles } from './FileContext';
+import { isImagePath } from './ImageThumbs';
 import { LocalPath } from './PathActions';
 import { splitHighlightedLines, splitPlainLines } from './codeLines';
 import { useMorph } from '../motion/morph';
@@ -118,6 +119,19 @@ function joinPath(dir: string, name: string): string {
 
 const normKey = (p: string): string => p.replace(/[\\/]+/g, '/').replace(/\/$/, '').toLowerCase();
 
+/** 上一级目录；已是根（`F:\`、`/`）时返回自身 */
+function parentDir(p: string): string {
+  const trimmed = p.replace(/[\\/]+$/, '');
+  const cut = trimmed.replace(/[\\/][^\\/]*$/, '');
+  if (cut === trimmed) return p;
+  return /^[A-Za-z]:$/.test(cut) ? cut + (p.includes('\\') ? '\\' : '/') : cut || '/';
+}
+
+interface Target {
+  path: string;
+  line?: number;
+}
+
 function DirView({ data, atRoot, onGo }: { data: FilePreviewData; atRoot: boolean; onGo: (path: string) => void }) {
   const entries = data.entries ?? [];
   return (
@@ -165,24 +179,42 @@ export function FilePreview({ session, cwd, path, line, nonce, onClose }: FilePr
   // 点击窗口外是「顺手去做别的事」（可能正是点了另一个文件链接），直接关，不等动画
   const { requestClose } = useMorph(panelRef);
   const closeAnimated = useCallback(() => requestClose(() => onClose(true)), [requestClose, onClose]);
-  const [target, setTarget] = useState({ path, line });
+  const [target, setTarget] = useState<Target>({ path, line });
+  // 窗口内逐层进入（目录 → 子目录 → 文件）留下的来路；关闭按钮 / Esc 先逐层退回，退空了才真正关闭
+  const [history, setHistory] = useState<Target[]>([]);
   const [seenNonce, setSeenNonce] = useState(nonce);
   const [mode, setMode] = useState<Mode | null>(null);
   const [wrap, setWrap] = useState(false);
   const [maximized, setMaximized] = useState(false);
   const [reloadN, setReloadN] = useState(0);
   const [state, setState] = useState<{ data: FilePreviewData | null; error: string | null; loading: boolean }>({ data: null, error: null, loading: true });
+  // 当前图片所在目录里的全部图片（按目录列表顺序），用于上一张 / 下一张
+  const [siblings, setSiblings] = useState<{ dir: string; paths: string[] } | null>(null);
 
-  // 外部再次打开（点了另一个链接）：跳到新文件，模式回到默认（渲染期调整，避免多一帧旧内容）
+  // 外部再次打开（点了另一个链接）：跳到新文件，模式回到默认，来路清空（渲染期调整，避免多一帧旧内容）
   if (seenNonce !== nonce) {
     setSeenNonce(nonce);
     setTarget({ path, line });
+    setHistory([]);
     setMode(null);
   }
-  const go = useCallback((p: string) => {
-    setTarget({ path: p, line: undefined });
+  const go = useCallback(
+    (p: string) => {
+      setHistory((h) => [...h, target]);
+      setTarget({ path: p, line: undefined });
+      setMode(null);
+    },
+    [target],
+  );
+  const back = useCallback(() => {
+    if (history.length === 0) {
+      closeAnimated();
+      return;
+    }
+    setTarget(history[history.length - 1]!);
+    setHistory(history.slice(0, -1));
     setMode(null);
-  }, []);
+  }, [history, closeAnimated]);
 
   const req = useMemo<FileTarget>(() => ({ session, cwd, path: target.path, line: target.line }), [session, cwd, target.path, target.line]);
 
@@ -213,11 +245,11 @@ export function FilePreview({ session, cwd, path, line, nonce, onClose }: FilePr
       if (e.key !== 'Escape' || e.isComposing) return;
       e.stopImmediatePropagation();
       e.preventDefault();
-      closeAnimated();
+      back();
     };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
-  }, [closeAnimated]);
+  }, [back]);
 
   // 点击窗口外关闭（非模态：窗口外的界面照常可用，输入框里的草稿不受影响）
   useEffect(() => {
@@ -240,6 +272,41 @@ export function FilePreview({ session, cwd, path, line, nonce, onClose }: FilePr
   const lineCount = useMemo(() => (isText ? splitPlainLines(text).length : 0), [isText, text]);
   const atRoot = !!files?.cwd && !!data && normKey(data.path) === normKey(files.cwd);
   const downloadHref = files?.downloadUrl && data && !error && data.kind !== 'directory' ? files.downloadUrl(shownPath) : null;
+
+  // 图片：取所在目录的列表，算出同目录的图片序列（同一目录只取一次）
+  const imageDir = data?.kind === 'image' ? parentDir(data.path) : null;
+  useEffect(() => {
+    if (!imageDir || siblings?.dir === imageDir) return;
+    let cancelled = false;
+    api
+      .filePreview({ session, cwd, path: imageDir })
+      .then((d) => {
+        if (cancelled || d.kind !== 'directory') return;
+        const paths = (d.entries ?? []).filter((e) => !e.isDir && isImagePath(e.name)).map((e) => joinPath(d.path, e.name));
+        setSiblings({ dir: imageDir, paths });
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [imageDir, siblings?.dir, session, cwd]);
+  const imgList = imageDir && siblings?.dir === imageDir ? siblings.paths : [];
+  const imgIndex = data ? imgList.findIndex((p) => normKey(p) === normKey(data.path)) : -1;
+  const showImgNav = imgIndex >= 0 && imgList.length > 1;
+  // 同目录切换是平级移动：替换当前项，不进来路（关闭按钮仍回到进入图片前的那一层）
+  const stepImage = (delta: number) => {
+    const next = imgList[imgIndex + delta];
+    if (!showImgNav || !next) return;
+    setTarget({ path: next, line: undefined });
+  };
+  const onPanelKey = (e: ReactKeyboardEvent) => {
+    if (!showImgNav || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+    if (e.target instanceof HTMLElement && e.target.closest('input, textarea, [contenteditable="true"]')) return;
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+      e.preventDefault();
+      stepImage(e.key === 'ArrowLeft' ? -1 : 1);
+    }
+  };
 
   const source = data && (
     <CodeView text={text} language={data.language ?? (data.kind === 'markdown' ? 'markdown' : undefined)} line={data.line ?? target.line} wrap={wrap} />
@@ -346,6 +413,7 @@ export function FilePreview({ session, cwd, path, line, nonce, onClose }: FilePr
       role="dialog"
       aria-modal="false"
       aria-label={`文件预览：${name}`}
+      onKeyDown={onPanelKey}
     >
       <header className="cz-fp__head">
         <div className="cz-fp__title">
@@ -363,7 +431,13 @@ export function FilePreview({ session, cwd, path, line, nonce, onClose }: FilePr
         >
           <Icon name={maximized ? 'window-restore' : 'maximize'} size={16} />
         </button>
-        <button type="button" className="cz-fp__icon-btn" aria-label="关闭" title="关闭 (Esc)" onClick={closeAnimated}>
+        <button
+          type="button"
+          className="cz-fp__icon-btn"
+          aria-label={history.length > 0 ? '返回上一层' : '关闭'}
+          title={history.length > 0 ? `返回 ${pathBasename(history[history.length - 1]!.path) || '上一层'} (Esc)` : '关闭 (Esc)'}
+          onClick={back}
+        >
           <Icon name="close" size={16} />
         </button>
         <LocalPath path={shownPath} className="cz-fp__path" />
@@ -376,6 +450,26 @@ export function FilePreview({ session, cwd, path, line, nonce, onClose }: FilePr
                 {MODE_LABEL[m]}
               </button>
             ))}
+          </div>
+        )}
+        {showImgNav && (
+          <div className="cz-fp__nav" role="group" aria-label="同目录图片">
+            <button type="button" className="cz-fp__icon-btn" aria-label="上一张" title="上一张 (←)" disabled={imgIndex === 0} onClick={() => stepImage(-1)}>
+              <Icon name="chevron-left" size={16} />
+            </button>
+            <span className="cz-fp__nav-count" aria-live="polite">
+              {imgIndex + 1} / {imgList.length}
+            </span>
+            <button
+              type="button"
+              className="cz-fp__icon-btn"
+              aria-label="下一张"
+              title="下一张 (→)"
+              disabled={imgIndex >= imgList.length - 1}
+              onClick={() => stepImage(1)}
+            >
+              <Icon name="chevron-right" size={16} />
+            </button>
           </div>
         )}
         <span className="cz-fp__spacer" />
