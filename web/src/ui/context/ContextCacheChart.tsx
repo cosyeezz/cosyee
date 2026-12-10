@@ -18,9 +18,9 @@ const PAD_TOP = 10;
 const PAD_BOTTOM = 8;
 /** 独立分区时的上下内边距（折线 / 堆叠柱拆成两个 SVG 时使用） */
 const SPLIT_RATE_PAD_TOP = 6;
-const SPLIT_RATE_PAD_BOTTOM = 6;
+const SPLIT_RATE_PAD_BOTTOM = 2;
 const SPLIT_BAR_PAD_TOP = 6;
-const SPLIT_BAR_PAD_BOTTOM = 4;
+const SPLIT_BAR_PAD_BOTTOM = 1;
 /** 堆叠柱绘图区高度（普通 / 紧凑） */
 const BAR_H_FULL = 72;
 const BAR_H_COMPACT = 54;

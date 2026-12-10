@@ -1,6 +1,8 @@
 /* 概览（UsageBoard rail 仍复用 .cz-ctx__overview；主面板首节与子代理 dock 使用 .cz-ctx__trend） */
 .cz-ctx__overview { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--sp-2); }
 .cz-ctx__overview-sec { gap: var(--sp-2); border-radius: var(--r-sm); }
+/* 首节以柱图基线收尾：抵掉面板各节之间的 --sp-3，只留 --sp-1 到下一节分割线 */
+.cz-ctx__overview-sec:has(.cz-ctx__cc.is-split) { margin-bottom: calc(var(--sp-1) - var(--sp-3)); }
 .cz-ctx__overview-sec.is-flash { animation: cz-ctx-focus-flash 1200ms var(--ease-out); }
 @keyframes cz-ctx-focus-flash {
   0% {

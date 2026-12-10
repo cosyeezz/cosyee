@@ -55,7 +55,7 @@
 .cz-ctx__cc-rate-val { font-size: 16px; font-weight: 600; line-height: 1.2; font-variant-numeric: tabular-nums; color: var(--text-2); }
 .cz-ctx__cc.is-compact .cz-ctx__cache-now { font-size: 19px; }
 .cz-ctx__cc.is-compact .cz-ctx__cc-rate-val { font-size: 14px; }
-.cz-ctx__cc.is-split { gap: var(--sp-3); }
+.cz-ctx__cc.is-split { gap: var(--sp-1); }
 .cz-ctx__cc-band {
   display: flex;
   flex-direction: column;
