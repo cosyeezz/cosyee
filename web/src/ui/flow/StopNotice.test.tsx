@@ -294,7 +294,7 @@ describe('StopNotice 重试 / 整理到新会话执行', () => {
     expect(texts()).toEqual(['立即重试', '取消']);
   });
 
-  it('传了 onSwitchNow：下拉三项，选「切换账号执行」显示小字无设置按钮，立即执行调 onSwitchNow', async () => {
+  it('传了 onSwitchNow：下拉三项，到点后选「切换账号执行」只记动作，不弹框', async () => {
     const onRetryNow = vi.fn();
     const onHandoffNow = vi.fn();
     const onSwitchNow = vi.fn();
@@ -314,6 +314,7 @@ describe('StopNotice 重试 / 整理到新会话执行', () => {
     expect(await openSelect(resetTrig()!)).toEqual(['自动重试', '切换账号执行', '整理到新会话执行']);
     await pickSelect(resetTrig()!, 'switch');
     expect(onResetAction).toHaveBeenCalledWith('switch');
+    expect(onSwitchNow).not.toHaveBeenCalled();
     expect(texts()).toEqual(['立即执行', '取消']);
     expect(host!.querySelector('.cz-flow__stop-sub')?.textContent).toBe('切换 个人 Pro·Sonnet 4.6');
     await click(btn('立即执行'));
@@ -321,7 +322,7 @@ describe('StopNotice 重试 / 整理到新会话执行', () => {
     expect(onRetryNow).not.toHaveBeenCalled();
     expect(onHandoffNow).not.toHaveBeenCalled();
 
-    // 已停止场景下拉首项仍为「重试」
+    // 已停止场景：选中即打开切换账号框，按钮改为「切换账号…」，不用再点一次立即执行
     act(() => root?.unmount());
     host?.remove();
     await mount({
@@ -333,6 +334,21 @@ describe('StopNotice 重试 / 整理到新会话执行', () => {
       switchSummary: '换到剩余额度最多的账号',
       now,
     });
+    onSwitchNow.mockClear();
     expect(await openSelect(nextTrig()!)).toEqual(['重试', '切换账号执行', '整理到新会话执行']);
+    expect(onSwitchNow).not.toHaveBeenCalled();
+    await pickSelect(nextTrig()!, 'switch');
+    // 选中「切换账号执行」直接打开切换账号框，按钮随之改成「切换账号…」
+    expect(onSwitchNow).toHaveBeenCalledTimes(1);
+    expect(texts()).toEqual(['切换账号…']);
+    expect(host!.querySelector('.cz-flow__stop-sub')?.textContent).toBe('换到剩余额度最多的账号');
+    await click(btn('切换账号…'));
+    expect(onSwitchNow).toHaveBeenCalledTimes(2);
+    expect(onRetryNow).not.toHaveBeenCalled();
+    // 切回重试：按钮回到「立即执行」，再点走立即重试
+    await pickSelect(nextTrig()!, 'retry');
+    expect(texts()).toEqual(['立即执行']);
+    await click(btn('立即执行'));
+    expect(onRetryNow).toHaveBeenCalledTimes(1);
   });
 });

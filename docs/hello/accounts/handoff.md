@@ -38,7 +38,7 @@ paths:
   - `onReset==='switch'` 走 `executeResetSwitch`：用 `suggestAccount(fromAccount)` 选剩余额度最多的其它可用账号，取 `defaultConfigForAccount(id, pick.account)`，调 `switchSessionAccount(id, pick.account, {model, effort, run: true})` 切号并重跑原请求，不改交接设置；无可用账号、切换失败或返回后 stop 仍为 `waiting` 时转 `stopped`（清 `onReset`），原因「切换账号失败：…」。靠 `activeAccountSwitches` 防止跨轮询重复进入。
 - **停止提示条** `StopNotice.tsx`：传了 `onHandoff` + `onHandoffNow` 时，额度等待、请求异常等待、stopped、gave_up 用同一套操作：[下拉 重试 /（传了 `onSwitchNow` 时）切换账号执行 / 整理到新会话执行][立即执行]，选「整理到新会话执行」时多出 [设置]，waiting 时末尾保留 [取消]。
   - rate_limit + waiting + 有 retryAt + 有 `onResetAction`：文案「已达额度上限 · {倒计时}后重置」，下拉前写「到点后」，选项「自动重试 / 切换账号执行 / 整理到新会话执行」；当前值取 `stop.onReset ?? 'retry'`，改动先本地生效再调 `api.setRetryAction`，失败退回；到点由服务端执行。选整理时下方小字「整理 {账号}·{模型} → 新会话 {账号}·{模型}」（`resetHandoffChoices` + `handoffSummaryText`）；选切换账号执行时下方小字 `switchSummary`（有 `stop.suggest` 时「切换 {账号}·{模型}」，否则「换到剩余额度最多的账号」）。
-  - 其余状态下拉只在本地生效，选项「重试 / 切换账号执行 / 整理到新会话执行」。
+  - 其余状态下拉只在本地生效，选项「重试 / 切换账号执行 / 整理到新会话执行」；选中「切换账号执行」当场调 `onSwitchNow` 打开切换账号框（与侧栏「切换账号」同一能力，框内默认选中 `stop.suggest` 账号、可改选、可改模型 / 思考程度），主按钮随之变成「切换账号…」，再点一次也能打开框。
   - 「立即执行」：选重试调 `onRetryNow`；选切换账号执行调 `onSwitchNow`（打开切换账号框，不进入异步 busy）；选整理等 `onHandoffNow`，进行中按钮「正在交接…」并禁用，失败原因显示在提示条下方（`.cz-flow__stop-sub--error`）。
   - 没有 `onHandoffNow` 时退回旧按钮（waiting [立即重试][取消]；stopped [重试]）。retrying 不显示按钮。提示条 `flex-wrap`，窄屏折行不溢出。
 - **预览**：`/?dev=shell&handoff=1`（无记忆）、`&handoff=saved`（有记忆）、`&handoff=running`（执行中）；`/?dev=flow&stop=rate_limit`（额度倒计时）、`&stop=rate_limit_switch`（到点切号 + 小字）、`&stop=rate_limit_handoff`（到点交接 + 小字）、`&stop=quota_stopped`（额度停止）。

@@ -112,8 +112,13 @@ export const StopNotice = memo(function StopNotice({ stop, onRetryNow, onRetryCa
   // 不在「到点后」时下拉只在本地生效
   const [localAction, setLocalAction] = useState<ResetAction>('retry');
   const cur: ResetAction = resetPick ? action : localAction;
-  const pickAction = resetPick ? changeAction : setLocalAction;
   const canSwitch = !!onSwitchNow;
+  // 手动选「切换账号执行」：选中即打开切换账号框（到点场景只记动作，到点由服务端自动切）
+  const setLocal = (next: ResetAction) => {
+    setLocalAction(next);
+    if (next === 'switch') onSwitchNow?.();
+  };
+  const pickAction = resetPick ? changeAction : setLocal;
   const options = [
     { value: 'retry' as const, label: resetPick ? RESET_ACTION_LABELS.retry : '重试' },
     ...(canSwitch ? [{ value: 'switch' as const, label: RESET_ACTION_LABELS.switch }] : []),
@@ -177,7 +182,7 @@ export const StopNotice = memo(function StopNotice({ stop, onRetryNow, onRetryCa
                 disabled={runBusy || (cur === 'retry' && !onRetryNow) || (cur === 'switch' && !onSwitchNow)}
                 onClick={() => void runNow()}
               >
-                {runBusy ? '正在交接…' : '立即执行'}
+                {runBusy ? '正在交接…' : cur === 'switch' && !resetPick ? '切换账号…' : '立即执行'}
               </button>
               {cur === 'handoff' && (
                 <button type="button" className="cz-flow__stop-btn" onClick={onHandoff} disabled={runBusy}>
