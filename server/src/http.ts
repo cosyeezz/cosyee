@@ -11,6 +11,8 @@ import type { AgyAccounts } from './accounts/agy.js';
 import type { CodeBuddyAccounts } from './accounts/codebuddy.js';
 import type { CheckinService } from './checkin/index.js';
 import type { MailService } from './mail/index.js';
+import type { AddressService } from './address/index.js';
+import { AddressError } from './address/index.js';
 import type { DshAccounts } from './accounts/dsh.js';
 import type { CodexAccounts } from './accounts/codex.js';
 import type { PiAccounts } from './accounts/pi.js';
@@ -170,6 +172,8 @@ export interface HttpDeps {
   twoFa?: TwoFaService;
   /** 邮件聚合只读服务（见 mail/）；不传则 /api/mail 接口 404 */
   mail?: MailService;
+  /** 工具箱测试地址服务（见 address/）；不传则 /api/address 接口 404 */
+  address?: AddressService;
   /** 视频理解服务（见 video/）；不传则 /api/video/* 返回 503 */
   video?: VideoApi;
   /** 管理包（见 pack/），键是包 id；不传则 /api/offices/agent/*、/api/toolkit/agent/* 返回 503 */
@@ -795,6 +799,45 @@ export function createHandler(deps: HttpDeps) {
       return sendJson(res, 200, await svc.readMessage(id));
     }
     throw new HttpError(404, '未找到');
+  }
+
+  /** 工具箱「测试地址」：调内置 toolkit 的 address.py（失败时 error 已可直接展示，hint 作为补充） */
+  async function addressRoutes(req: IncomingMessage, res: ServerResponse, method: string, p: string): Promise<void> {
+    const svc = deps.address;
+    if (!svc) throw new HttpError(404, '未找到');
+    try {
+      if (method === 'GET' && p === '/api/address/countries') {
+        return sendJson(res, 200, await svc.countries());
+      }
+      if (method === 'POST' && p === '/api/address/generate') {
+        const body = await readJson(req);
+        const input = body as {
+          country?: unknown; region?: unknown; city?: unknown; count?: unknown;
+          phone?: unknown; email?: unknown; gender?: unknown; name?: unknown;
+        };
+        if (typeof input.country !== 'string' || !input.country.trim()) throw new HttpError(400, 'country 必须是非空字符串');
+        const str = (v: unknown, max: number): string | undefined =>
+          typeof v === 'string' && v.trim() ? v.trim().slice(0, max) : undefined;
+        const gender = input.gender === 'male' || input.gender === 'female' ? input.gender : undefined;
+        const items = await svc.generate({
+          country: input.country.trim().slice(0, 80),
+          region: str(input.region, 80),
+          city: str(input.city, 80),
+          count: typeof input.count === 'number' ? input.count : undefined,
+          phone: input.phone === false ? false : undefined,
+          email: input.email === false ? false : undefined,
+          gender,
+          name: str(input.name, 60),
+        });
+        return sendJson(res, 200, { ok: true, items });
+      }
+      throw new HttpError(404, '未找到');
+    } catch (e) {
+      if (e instanceof AddressError) {
+        return sendJson(res, e.status, { error: e.message, ...(e.hint ? { hint: e.hint } : {}) });
+      }
+      throw e;
+    }
   }
 
   async function dshAccountRoutes(req: IncomingMessage, res: ServerResponse, method: string, p: string): Promise<void> {
@@ -3059,6 +3102,7 @@ export function createHandler(deps: HttpDeps) {
     if (deps.browser && (p === '/api/browser' || p.startsWith('/api/browser/'))) return browserRoutes(req, res, method, p, deps.browser);
     if (p === '/api/2fa' || p.startsWith('/api/2fa/')) return twoFaRoutes(req, res, method, p, q);
     if (p === '/api/mail' || p.startsWith('/api/mail/')) return mailRoutes(req, res, method, p, q);
+    if (p === '/api/address' || p.startsWith('/api/address/')) return addressRoutes(req, res, method, p);
 
     if (method === 'GET' && p === '/api/usage') {
       const mode = q.get('cached') === '1' ? 'cached' : q.get('turn') === '1' ? 'turn' : q.get('refresh') === '1' ? 'refresh' : 'normal';

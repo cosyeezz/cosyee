@@ -1,11 +1,12 @@
 # 测试地址获取（address）
 
-为地址检测 / 校验表单提供**真实存在的私人住址**（不是商户、酒店、医院、学校等公共建筑）：按国家与地区从 OpenStreetMap Nominatim 取一条或多条，按固定字段输出（地址 / 街道 / 区县 / 城市 / 州 / 州全称 / 邮编 / 电话号码 / 临时邮箱），并可选开一个 `mail.tm` 临时邮箱。
+为地址检测 / 校验表单提供**真实存在的私人住址**（不是商户、酒店、医院、学校等公共建筑）：按国家与地区从 OpenStreetMap Nominatim 取一条或多条，按固定字段输出（姓名 / 地址 / 街道 / 区县 / 城市 / 州 / 州全称 / 邮编 / 电话号码 / 临时邮箱），并可选开一个 `mail.tm` 临时邮箱。姓名、地址、邮箱前缀属于同一个测试身份，姓名按地址所在国家的常见习惯生成（虚构，不对应真实个人）。
 
 ## 目录
 
 - [命令与参数](#命令与参数)
 - [地址怎么选](#地址怎么选)
+- [姓名怎么来](#姓名怎么来)
 - [字段来源与缺失说明](#字段来源与缺失说明)
 - [临时邮箱查收件箱](#临时邮箱查收件箱)
 - [何时用内置浏览器补数据](#何时用内置浏览器补数据)
@@ -22,6 +23,8 @@
 | `python3 -I "{{TOOLKIT_DIR}}/scripts/address.py" --country 中国 --region 上海 --city 静安区 --no-email` | 取中国住宅地址（用中文住宅检索词，常无门牌，会明确提示） |
 | `python3 -I "{{TOOLKIT_DIR}}/scripts/address.py" --country 日本 --region 東京都 --city 中央区 --lang en` | 英文字段名输出日本地址 |
 | `python3 -I "{{TOOLKIT_DIR}}/scripts/address.py" --country 美国 --region California --city "San Francisco" --count 3` | 同区域去重取 3 条（上限 5 条） |
+| `python3 -I "{{TOOLKIT_DIR}}/scripts/address.py" --country 中国 --region 上海 --city 静安区 --name "张三" --gender male` | 手动指定姓名（不再随机） |
+| `python3 -I "{{TOOLKIT_DIR}}/scripts/address.py" --list-countries` | 打印内置国家表 JSON（不联网，面板下拉用） |
 
 参数说明：
 
@@ -34,6 +37,9 @@
 - `--json`：输出结构化 JSON（单条为 `{ok, kind, fields, mailbox, source, coords, warnings, phoneKind, phoneMobileOnly}`）。
 - `--lang zh|en`（默认 `zh`）：文本输出标签语言。
 - `--timeout`（默认 `25`）：单次 HTTP 请求超时秒数。
+- `--name`（选填）：手动指定姓名，指定后不再随机；临时邮箱前缀按它的拉丁字母部分生成。
+- `--gender male|female`（选填）：姓名性别，默认随机。
+- `--list-countries`：只输出内置国家表 `[{ iso2, name, aliases }]`，不发起任何网络请求。
 
 ## 地址怎么选
 
@@ -49,10 +55,18 @@
 - 中国、日本、韩国、台湾：OSM 常只有「小区 / 住宅楼名 + 道路」而无门牌号。脚本仍会输出，并在 `warnings` 写「OSM 无门牌号」，此时地址只能精确到路名，不适合测「门牌不存在」类校验。
 - 中国 OSM 部分路名为英文音译（如 `Little Pumpkin Street`），此时 `warnings` 标 `street.translit: true`，取值前先核对。
 
+## 姓名怎么来
+
+- 姓名按**语言区**而非国家堆表：中/台/港、日、韩、英（美/英/澳）、德、法、西、葡（巴西）、意、荷、波、俄、土、阿拉伯、印、泰、越、印尼。未收录的国家退回通用英文名，并在 `warnings` 写「姓名用了通用英文名」。
+- 每个语言区取「常见名 + 常见姓」随机组合，**虚构占位**，不对应任何真实个人；顺序按当地习惯（中/日/韩/越姓在前，西文名在前）。
+- 非拉丁姓名同时给拉丁拼写（如 `吴伟 / Wei Wu`、`小林 萌 / Moe Kobayashi`）；`--json` 里 `fields.name` 是本地写法，`fields.nameLatin` 是拉丁拼写，`fields.gender` 是性别。
+- 临时邮箱前缀用姓名的拉丁部分（`weiwu4821@…`），让姓名、地址、邮箱属于同一个测试身份；`--name` 指定的中文名无法转拉丁时前缀退回 `user` + 数字。
+
 ## 字段来源与缺失说明
 
 | 字段（zh / en） | 数据来源 | 缺失与边界处理 |
 |---|---|---|
+| 姓名 / `name` | 内置姓名库按地址所在语言区随机组合（`--name` 可覆盖） | 非拉丁姓名另给 `nameLatin`；无专用库的国家退回英文名并 warning |
 | 地址 / `address` | Nominatim `display_name` | 原始完整地址串 |
 | 街道 / `street` | `house_number + ' ' + road`（缺失时对坐标做 `reverse?zoom=18` 补查） | 无门牌时取 `road`（中国附小区/社区名），并写「OSM 无门牌号」warning |
 | 区县 / `county` | 结果自带 `address.county` → `reverse?zoom=12` 行政区回查 → 市即县映射（旧金山 → San Francisco County）→ `suburb` / `city_district` / 街区名 | 只取到街区名时标 `weak` 提示不是行政县；全无则留空 + warning |

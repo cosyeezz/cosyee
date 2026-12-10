@@ -34,6 +34,7 @@ import type {
 } from './twofa/types';
 import type { CheckinAccount, CheckinOverview } from './checkin/types';
 import type { MailAccount, MailAccountInput, MailListResponse, MailMessage, MailPreset, MailTestResult } from '@cosyee/shared';
+import type { AddressCountry, AddressGenerateInput, AddressRecord } from '@cosyee/shared';
 import { HISTORY_PAGE_TURNS } from './historyCache';
 
 export { HISTORY_PAGE_TURNS };
@@ -553,6 +554,11 @@ export const api = {
   mailUpdateAccount: (id: string, input: Partial<MailAccountInput>) =>
     req<MailAccount>('PUT', `/api/mail/accounts/${encodeURIComponent(id)}`, input),
   mailRemoveAccount: (id: string) => req<{ ok: true }>('DELETE', `/api/mail/accounts/${encodeURIComponent(id)}`),
+  /** 工具箱「测试地址」：国家下拉（脚本内置表） */
+  addressCountries: () => req<AddressCountry[]>('GET', '/api/address/countries'),
+  /** 工具箱「测试地址」：生成 1..3 条真实住宅地址 + 同地域风格姓名 + 可选临时邮箱 */
+  addressGenerate: (input: AddressGenerateInput) =>
+    req<{ ok: true; items: AddressRecord[] }>('POST', '/api/address/generate', input),
   mailTestAccount: (input: MailAccountInput & { id?: string }) => req<MailTestResult>('POST', '/api/mail/accounts/test', input),
   mailList: (o: { account?: string; q?: string; offset?: number; limit?: number; refresh?: boolean; more?: boolean } = {}) => {
     const p: Record<string, string> = {};

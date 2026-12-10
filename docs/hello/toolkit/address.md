@@ -4,11 +4,17 @@ paths:
   - server/src/toolkit/assets/scripts/address.py
   - server/src/toolkit/assets/SKILL.md
   - server/src/toolkit/pack.test.ts
+  - server/src/address/
+  - web/src/ui/address/
+  - shared/src/address.ts
 ---
 
 ## 概要
 
-- 定位：内置工具包（`toolkit`）子技能 `address`，用于为地址检测 / 校验服务提供**真实存在的私人住址**（排除商户、酒店、医院、学校等公共建筑），并可选创建 `mail.tm` 临时邮箱。
+- 定位：内置工具包（`toolkit`）子技能 `address`，用于为地址检测 / 校验服务提供**真实存在的私人住址**（排除商户、酒店、医院、学校等公共建筑）+ 同地域风格虚构姓名，并可选创建 `mail.tm` 临时邮箱。
+- 两个入口共用同一脚本：
+  - 模型命令行：`address.py`（下详）。
+  - 顶栏工具箱「测试地址」面板 `web/src/ui/address/AddressPanel.tsx` → `POST /api/address/generate` → `server/src/address/service.ts` 调同一脚本 `--json`；国家表 `GET /api/address/countries` 来自脚本 `--list-countries`。`AddressService` 串行排队（Nominatim 1.1s 限速），Python 按 Windows `py -3` → `python3` → `python` 探测并缓存。
 - 入口命令：
   - 源码资产：`server/src/toolkit/assets/scripts/address.py`（零第三方依赖，仅 Python 标准库，强制 UTF-8 输出）。
   - 渲染路径：`<pluginDir>/skills/toolkit/scripts/address.py`，文档在 `<pluginDir>/skills/toolkit/address/SKILL.md`，由 `ensureToolkitPlugin`（`server/src/toolkit/skill.ts`）随工具包一并渲染。
@@ -24,6 +30,7 @@ paths:
 
 | 输出字段 | 来源 | 说明 |
 |---|---|---|
+| `name` / `nameLatin` / `gender` | `NAME_BANKS` 按语言区（`LOCALE_BY_ISO2`）随机组合 | 虚构常见姓名，不指向真人；中/日/韩等非拉丁名同时给拉丁拼写。`--name` 手动指定，`--gender male\|female` 限定性别；未收录国家退回通用英文名并写 warning |
 | `street` | `house_number + ' ' + road` | 缺门牌时 `reverse?zoom=18` 补查；中国无门牌取 `road`（附小区名），标「OSM 无门牌号」；路名无汉字时标 `street.translit: true` |
 | `county` | 结果自带 `county` → `reverse?zoom=12` 回查 → `suburb`/`city_district` | 市即县（旧金山市=县）时不重复输出；`zoom=10` 不可靠，不用 |
 | `city` | `city` / `town` / `village` / `municipality` | 中国区级落在 `city` 时照实输出 |
@@ -31,7 +38,7 @@ paths:
 | `stateFull` | `state`/`province`/`region`，缺失时用 `--region` | 只有两位代码（德国 `BE`）且补不上时留空 |
 | `postcode` | `address.postcode` | 缺失时 `reverse?zoom=18` 补查，仍无则留空 + warning |
 | `phone` | **个人手机号格式的占位号** | 美/加用 ITU 保留段 `555-01xx` 并按州选区域码；中/日/英/澳等按国家手机号格式生成；输出与 JSON 均标 `phoneMobileOnly`/`phoneKind: personal`，不冒充真人号 |
-| `email` | `mail.tm` 动态建号 | 附 `{api, account, token}` 供 `GET /messages` 查收 |
+| `email` | `mail.tm` 动态建号，前缀取姓名拉丁拼写 | 附 `{api, account, token}` 供 `GET /messages` 查收；前缀只能字母数字（含点会被 422 拒绝），后缀 4 位随机数字 |
 
 ## 踩坑
 
@@ -46,3 +53,4 @@ paths:
 
 - 放弃 Google Maps 抓取（需登录、DOM 易变、占用内置浏览器面板）、Overpass API（公共实例频繁 502/HTML 错页）、1secmail（证书主机名不匹配）与 guerrillamail（域名屏蔽收信），统一采用 Nominatim + mail.tm。
 - 首版按商户 POI 取址；用户要求「号码要个人号码，不要选公共建筑」后，改为只取私人住宅、电话改为个人手机号格式占位号。
+- 用户要求「为地址配一个符合地域风格的名字」：新增语言区姓名库与拉丁拼写，邮箱前缀与姓名一致，让一套地址成为完整身份；同时在工具箱里加「测试地址」面板，`address.py` 的 `--list-countries` 兼作面板国家下拉数据。

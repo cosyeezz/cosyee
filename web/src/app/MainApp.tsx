@@ -91,6 +91,7 @@ const SpeechUsagePanel = lazyRetry(() => import('../ui/speech/SpeechUsagePanel')
 const FilesPanel = lazyRetry(() => import('../ui/transfer/FilesPanel'), 'files-panel');
 const AndroidPanel = lazyRetry(() => import('../ui/android/AndroidPanel'), 'android-panel');
 const MailPanel = lazyRetry(() => import('../ui/mail/MailPanel'), 'mail-panel');
+const AddressPanel = lazyRetry(() => import('../ui/address/AddressPanel'), 'address-panel');
 const DesignSystemPanel = lazyRetry(() => import('../ui/designSystem/DesignSystemPanel'), 'design-system-panel');
 import type { EntityTarget } from '../ui/preview/EntityPreview';
 const EntityPreview = lazyRetry(() => import('../ui/preview/EntityPreview').then((m) => ({ default: m.EntityPreview })), 'entity-preview');
@@ -390,6 +391,9 @@ export function MainApp() {
   const [mailOpen, setMailOpen] = useState(false);
   const [mailLoaded, setMailLoaded] = useState(false);
 
+  const [addressOpen, setAddressOpen] = useState(false);
+  const [addressLoaded, setAddressLoaded] = useState(false);
+
   const [toolboxOpen, setToolboxOpen] = useState(false);
   const { layout: toolLayout, placement: toolPlacement, setLayout: setToolLayout } = useToolboxLayout();
   const checkinDot = hasPendingAutoCheckin(checkinOverview);
@@ -403,6 +407,7 @@ export function MainApp() {
         setAndroidOpen(false);
         setCheckinOpen(false);
         setMailOpen(false);
+        setAddressOpen(false);
         setTailnetOpen(false);
         setCollabOpen(false);
         setFilesOpen(false);
@@ -420,6 +425,7 @@ export function MainApp() {
       if (next) {
         setToolboxOpen(false);
         setMailOpen(false);
+        setAddressOpen(false);
         setAndroidOpen(false);
         setTwoFaOpen(false);
         setTailnetOpen(false);
@@ -441,6 +447,7 @@ export function MainApp() {
         setAndroidOpen(false);
         setTwoFaOpen(false);
         setCheckinOpen(false);
+        setAddressOpen(false);
         setTailnetOpen(false);
         setCollabOpen(false);
         setSpeechUsageOpen(false);
@@ -452,6 +459,27 @@ export function MainApp() {
   }, []);
   const closeMail = useCallback(() => setMailOpen(false), []);
 
+  const toggleAddress = useCallback(() => {
+    setAddressLoaded(true);
+    setAddressOpen((o) => {
+      const next = !o;
+      if (next) {
+        setToolboxOpen(false);
+        setAndroidOpen(false);
+        setTwoFaOpen(false);
+        setCheckinOpen(false);
+        setMailOpen(false);
+        setTailnetOpen(false);
+        setCollabOpen(false);
+        setSpeechUsageOpen(false);
+        setFilesOpen(false);
+        setDesignOpen(false);
+      }
+      return next;
+    });
+  }, []);
+  const closeAddress = useCallback(() => setAddressOpen(false), []);
+
   const toggleTailnet = useCallback(() => {
     setTailnetLoaded(true);
     setTailnetOpen((o) => {
@@ -462,6 +490,7 @@ export function MainApp() {
         setTwoFaOpen(false);
         setCheckinOpen(false);
         setMailOpen(false);
+        setAddressOpen(false);
         setFilesOpen(false);
         setDesignOpen(false);
       }
@@ -497,6 +526,7 @@ export function MainApp() {
         setTwoFaOpen(false);
         setCheckinOpen(false);
         setMailOpen(false);
+        setAddressOpen(false);
         setTailnetOpen(false);
         setSpeechUsageOpen(false);
         setFilesOpen(false);
@@ -521,6 +551,7 @@ export function MainApp() {
         setTwoFaOpen(false);
         setCheckinOpen(false);
         setMailOpen(false);
+        setAddressOpen(false);
         setTailnetOpen(false);
         setCollabOpen(false);
         setFilesOpen(false);
@@ -579,6 +610,7 @@ export function MainApp() {
         setTwoFaOpen(false);
         setCheckinOpen(false);
         setMailOpen(false);
+        setAddressOpen(false);
         setTailnetOpen(false);
         setCollabOpen(false);
         setDesignOpen(false);
@@ -610,6 +642,7 @@ export function MainApp() {
         setTwoFaOpen(false);
         setCheckinOpen(false);
         setMailOpen(false);
+        setAddressOpen(false);
         setTailnetOpen(false);
         setCollabOpen(false);
         setSpeechUsageOpen(false);
@@ -629,6 +662,7 @@ export function MainApp() {
         setTwoFaOpen(false);
         setCheckinOpen(false);
         setMailOpen(false);
+        setAddressOpen(false);
         setTailnetOpen(false);
         setCollabOpen(false);
         setSpeechUsageOpen(false);
@@ -667,9 +701,11 @@ export function MainApp() {
         toggleAndroid();
       } else if (id === 'mail') {
         toggleMail();
+      } else if (id === 'address') {
+        toggleAddress();
       }
     },
-    [toggleTwoFa, toggleCheckin, toggleTailnet, toggleSpeechUsage, toggleFiles, toggleDesign, toggleCollab, toggleAndroid, toggleMail],
+    [toggleTwoFa, toggleCheckin, toggleTailnet, toggleSpeechUsage, toggleFiles, toggleDesign, toggleCollab, toggleAndroid, toggleMail, toggleAddress],
   );
 
   // 启动空闲后静默拉一次签到缓存状态，用于顶栏 / 工具箱上的未签警告点（不占首屏关键路径）
@@ -715,9 +751,9 @@ export function MainApp() {
   }, [serverAnchor]);
   useEffect(() => {
     if (toolboxOpen || twoFaOpen || checkinOpen || tailnetOpen || collabOpen ||
-        filesOpen || designOpen || androidOpen || speechUsageOpen || mailOpen) closeServers();
+        filesOpen || designOpen || androidOpen || speechUsageOpen || mailOpen || addressOpen) closeServers();
   }, [toolboxOpen, twoFaOpen, checkinOpen, tailnetOpen, collabOpen, filesOpen,
-      designOpen, androidOpen, speechUsageOpen, mailOpen, closeServers]);
+      designOpen, androidOpen, speechUsageOpen, mailOpen, addressOpen, closeServers]);
   const [hasTitlebar, setHasTitlebar] = useState(() => hasCosyeeTitlebar());
   // 工作台 / 管家：标题栏（或浏览器顶栏）派发 cosyee:mode，这里统一切换并回报 cosyee:mode-state
   const [mode, setMode] = useState<AppMode>(readMode);
@@ -761,6 +797,7 @@ export function MainApp() {
     window.addEventListener('cosyee:collab', toggleCollab);
     window.addEventListener('cosyee:android', toggleAndroid);
     window.addEventListener('cosyee:mail', toggleMail);
+    window.addEventListener('cosyee:address', toggleAddress);
     window.addEventListener('cosyee:toolbox', toggleToolbox);
     const stopCompat = installTitlebarTwoFaCompat(setHasTitlebar, () => twoFaOpenRef.current);
     return () => {
@@ -772,6 +809,7 @@ export function MainApp() {
       window.removeEventListener('cosyee:collab', toggleCollab);
       window.removeEventListener('cosyee:android', toggleAndroid);
       window.removeEventListener('cosyee:mail', toggleMail);
+      window.removeEventListener('cosyee:address', toggleAddress);
       window.removeEventListener('cosyee:toolbox', toggleToolbox);
       stopCompat();
     };
@@ -798,6 +836,9 @@ export function MainApp() {
   useEffect(() => {
     window.dispatchEvent(new CustomEvent('cosyee:mail-state', { detail: { open: mailOpen } }));
   }, [mailOpen]);
+  useEffect(() => {
+    window.dispatchEvent(new CustomEvent('cosyee:address-state', { detail: { open: addressOpen } }));
+  }, [addressOpen]);
   useEffect(() => {
     window.dispatchEvent(new CustomEvent('cosyee:android-state', { detail: { open: androidOpen } }));
   }, [androidOpen]);
@@ -3222,6 +3263,20 @@ export function MainApp() {
                 <Icon name="mail" size={18} />
               </button>
               ),
+              address: (
+              <button
+                key="address"
+                type="button"
+                className="cz-shell__expand"
+                onClick={toggleAddress}
+                title="测试地址"
+                aria-label="测试地址"
+                aria-haspopup="dialog"
+                aria-pressed={addressOpen}
+              >
+                <Icon name="address" size={18} />
+              </button>
+              ),
           };
           return (
             <>
@@ -3486,7 +3541,7 @@ export function MainApp() {
         speechDot={speechUsageDot}
         onSelectTool={handleSelectToolboxTool}
         checkinDot={checkinDot}
-        activeTool={mailOpen ? 'mail' : androidOpen ? 'android' : collabOpen ? 'collab' : designOpen ? 'design' : filesOpen ? 'files' : speechUsageOpen ? 'speech' : tailnetOpen ? 'tailnet' : checkinOpen ? 'checkin' : twoFaOpen ? 'twofa' : browserShown ? 'browser' : null}
+        activeTool={addressOpen ? 'address' : mailOpen ? 'mail' : androidOpen ? 'android' : collabOpen ? 'collab' : designOpen ? 'design' : filesOpen ? 'files' : speechUsageOpen ? 'speech' : tailnetOpen ? 'tailnet' : checkinOpen ? 'checkin' : twoFaOpen ? 'twofa' : browserShown ? 'browser' : null}
       />
       {twoFaLoaded && (
         <Suspense fallback={null}>
@@ -3536,6 +3591,11 @@ export function MainApp() {
       {mailLoaded && (
         <Suspense fallback={null}>
           <MailPanel open={mailOpen} onClose={closeMail} />
+        </Suspense>
+      )}
+      {addressLoaded && (
+        <Suspense fallback={null}>
+          <AddressPanel open={addressOpen} onClose={closeAddress} />
         </Suspense>
       )}
       {designLoaded && (

@@ -14,6 +14,7 @@ import { AgyAccounts } from './accounts/agy.js';
 import { CodeBuddyAccounts } from './accounts/codebuddy.js';
 import { CheckinService } from './checkin/index.js';
 import { MailService, ensureMailPlugin } from './mail/index.js';
+import { AddressService } from './address/index.js';
 import { DshAccounts } from './accounts/dsh.js';
 import { CodexAccounts } from './accounts/codex.js';
 import { PiAccounts } from './accounts/pi.js';
@@ -1392,6 +1393,10 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   const mail = new MailService({
     dataDir: path.join(opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), 'mail'),
   });
+  // 工具箱「测试地址」：调插件目录里渲染出来的 address.py
+  const address = new AddressService({
+    scriptPath: () => path.join(dataHome(), 'claude-plugin', 'skills', 'toolkit', 'scripts', 'address.py'),
+  });
   dshAccounts = new DshAccounts({
     store,
     running: (id) => dshPool.runningCount(id),
@@ -1644,6 +1649,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     codebuddyAccounts,
     checkin,
     mail,
+    address,
     dshAccounts,
     piAccounts,
     components,

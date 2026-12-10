@@ -10,6 +10,7 @@ import re
 import string
 import sys
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -367,7 +368,7 @@ def synthetic_phone(country_info, state_code="", real=""):
     return phone, "personal"
 
 
-def create_mail_tm(timeout):
+def create_mail_tm(timeout, prefix=None):
     def _req(method, path, payload=None):
         url = f"{MAIL_TM_BASE}{path}"
         data = json.dumps(payload).encode("utf-8") if payload is not None else None
@@ -398,7 +399,7 @@ def create_mail_tm(timeout):
     if not domain:
         raise RuntimeError("mail.tm 无可用域名")
 
-    local = "".join(random.choices(string.ascii_lowercase + string.digits, k=10))
+    local = prefix or "".join(random.choices(string.ascii_lowercase + string.digits, k=10))
     alphabet = string.ascii_letters + string.digits
     password = "".join(random.choices(alphabet, k=16))
     address = f"{local}@{domain}"
@@ -475,6 +476,296 @@ RESIDENTIAL_TERMS = {
     "hk": (["住宅", "屋邨"], {"building", "place", "landuse"}),
 }
 DEFAULT_RESIDENTIAL_TERMS = (["house", "apartments", "residential"], {"building", "place", "landuse"})
+
+# 姓名库：按语言区存放常见「名 + 姓」，只用于生成测试身份，不指向任何真实个人。
+# 每项是 (本地写法, 拉丁拼写)；拉丁语系两者相同。order = "last-first" 时输出「姓 名」，否则「名 姓」。
+NAME_BANKS = {
+    "zh_cn": {
+        "order": "last-first",
+        "male": [("建国", "Jianguo"), ("志强", "Zhiqiang"), ("伟", "Wei"), ("磊", "Lei"), ("俊杰", "Junjie"),
+                 ("浩然", "Haoran"), ("宇航", "Yuhang"), ("子轩", "Zixuan"), ("明", "Ming"), ("涛", "Tao"),
+                 ("文博", "Wenbo"), ("嘉豪", "Jiahao")],
+        "female": [("秀英", "Xiuying"), ("丽", "Li"), ("静", "Jing"), ("敏", "Min"), ("婷婷", "Tingting"),
+                   ("雅琴", "Yaqin"), ("欣然", "Xinran"), ("梦洁", "Mengjie"), ("思雨", "Siyu"), ("晓燕", "Xiaoyan"),
+                   ("佳怡", "Jiayi"), ("欣怡", "Xinyi")],
+        "last": [("王", "Wang"), ("李", "Li"), ("张", "Zhang"), ("刘", "Liu"), ("陈", "Chen"), ("杨", "Yang"),
+                 ("黄", "Huang"), ("赵", "Zhao"), ("吴", "Wu"), ("周", "Zhou"), ("徐", "Xu"), ("孙", "Sun"),
+                 ("马", "Ma"), ("朱", "Zhu"), ("胡", "Hu"), ("郭", "Guo"), ("何", "He"), ("林", "Lin")],
+    },
+    "zh_tw": {
+        "order": "last-first",
+        "male": [("志豪", "Zhihao"), ("冠宇", "Guanyu"), ("家豪", "Jiahao"), ("俊宏", "Junhong"), ("柏霖", "Bolin"),
+                 ("承翰", "Chenghan"), ("立群", "Liqun"), ("偉成", "Weicheng"), ("宗翰", "Zonghan"), ("育誠", "Yucheng")],
+        "female": [("怡君", "Yijun"), ("雅婷", "Yating"), ("淑芬", "Shufen"), ("美玲", "Meiling"), ("心怡", "Xinyi"),
+                   ("佩珊", "Peishan"), ("雅雯", "Yawen"), ("佳蓉", "Jiarong"), ("詩涵", "Shihan"), ("宛庭", "Wanting")],
+        "last": [("陳", "Chen"), ("林", "Lin"), ("黃", "Huang"), ("張", "Chang"), ("李", "Lee"), ("王", "Wang"),
+                 ("吳", "Wu"), ("劉", "Liu"), ("蔡", "Tsai"), ("楊", "Yang"), ("許", "Hsu"), ("鄭", "Cheng"),
+                 ("謝", "Hsieh"), ("洪", "Hung"), ("邱", "Chiu")],
+    },
+    "zh_hk": {
+        "order": "last-first",
+        "male": [("家俊", "Jiajun"), ("志明", "Zhiming"), ("國強", "Guoqiang"), ("俊傑", "Junjie"), ("浩然", "Haoran"),
+                 ("子豪", "Zihao"), ("永康", "Yongkang"), ("嘉倫", "Jialun"), ("偉業", "Weiye"), ("天佑", "Tianyou")],
+        "female": [("嘉欣", "Jiaxin"), ("美琪", "Meiqi"), ("雅雯", "Yawen"), ("詠恩", "Yongen"), ("曉彤", "Xiaotong"),
+                   ("佩玲", "Peiling"), ("秀雯", "Xiuwen"), ("靜怡", "Jingyi"), ("若琳", "Ruolin"), ("凱琪", "Kaiqi")],
+        "last": [("陳", "Chan"), ("黃", "Wong"), ("李", "Lee"), ("梁", "Leung"), ("張", "Cheung"), ("劉", "Lau"),
+                 ("何", "Ho"), ("林", "Lam"), ("吳", "Ng"), ("蔡", "Choi"), ("周", "Chow"), ("鄧", "Tang"),
+                 ("葉", "Yip"), ("鄭", "Cheng"), ("許", "Hui")],
+    },
+    "ja": {
+        "order": "last-first",
+        "male": [("太郎", "Taro"), ("翔太", "Shota"), ("健太", "Kenta"), ("大輔", "Daisuke"), ("拓也", "Takuya"),
+                 ("直樹", "Naoki"), ("悠斗", "Yuto"), ("蓮", "Ren"), ("陽介", "Yosuke"), ("達也", "Tatsuya"),
+                 ("和也", "Kazuya"), ("隼人", "Hayato")],
+        "female": [("さくら", "Sakura"), ("美咲", "Misaki"), ("結衣", "Yui"), ("陽菜", "Hina"), ("葵", "Aoi"),
+                   ("真由美", "Mayumi"), ("恵子", "Keiko"), ("千夏", "Chinatsu"), ("優香", "Yuka"), ("彩", "Aya"),
+                   ("萌", "Moe"), ("梨花", "Rika")],
+        "last": [("佐藤", "Sato"), ("鈴木", "Suzuki"), ("高橋", "Takahashi"), ("田中", "Tanaka"), ("伊藤", "Ito"),
+                 ("渡辺", "Watanabe"), ("山本", "Yamamoto"), ("中村", "Nakamura"), ("小林", "Kobayashi"), ("加藤", "Kato"),
+                 ("吉田", "Yoshida"), ("山田", "Yamada"), ("佐々木", "Sasaki"), ("松本", "Matsumoto"), ("井上", "Inoue")],
+    },
+    "ko": {
+        "order": "last-first",
+        "male": [("민준", "Minjun"), ("서준", "Seojun"), ("지훈", "Jihoon"), ("도윤", "Doyun"), ("현우", "Hyunwoo"),
+                 ("성민", "Sungmin"), ("재현", "Jaehyun"), ("동현", "Donghyun"), ("준서", "Junseo"), ("태현", "Taehyun")],
+        "female": [("서연", "Seoyeon"), ("지우", "Jiwoo"), ("하은", "Haeun"), ("민서", "Minseo"), ("수빈", "Subin"),
+                   ("지은", "Jieun"), ("유진", "Yujin"), ("소연", "Soyeon"), ("예린", "Yerin"), ("하늘", "Haneul")],
+        "last": [("김", "Kim"), ("이", "Lee"), ("박", "Park"), ("최", "Choi"), ("정", "Jung"), ("강", "Kang"),
+                 ("조", "Cho"), ("윤", "Yoon"), ("장", "Jang"), ("임", "Lim"), ("한", "Han"), ("오", "Oh"),
+                 ("서", "Seo"), ("신", "Shin"), ("권", "Kwon")],
+    },
+    "en_us": {
+        "order": "first-last",
+        "male": ["Michael", "James", "Christopher", "Daniel", "Matthew", "Joshua", "Andrew", "David", "Ethan", "Ryan",
+                 "Jacob", "William", "Noah", "Benjamin", "Tyler"],
+        "female": ["Emily", "Sarah", "Jessica", "Ashley", "Olivia", "Emma", "Sophia", "Madison", "Abigail", "Hannah",
+                   "Grace", "Chloe", "Rachel", "Laura", "Megan"],
+        "last": ["Johnson", "Smith", "Williams", "Brown", "Jones", "Garcia", "Miller", "Davis", "Rodriguez", "Martinez",
+                 "Wilson", "Anderson", "Thomas", "Taylor", "Moore", "Jackson", "Martin", "Lee", "Thompson", "White"],
+    },
+    "en_gb": {
+        "order": "first-last",
+        "male": ["Oliver", "Harry", "Jack", "George", "Charlie", "Thomas", "Jacob", "William", "James", "Henry",
+                 "Alfie", "Freddie", "Arthur", "Leo", "Oscar"],
+        "female": ["Olivia", "Amelia", "Isla", "Emily", "Sophie", "Grace", "Lily", "Freya", "Jessica", "Charlotte",
+                   "Alice", "Ella", "Florence", "Evie", "Poppy"],
+        "last": ["Smith", "Jones", "Taylor", "Brown", "Williams", "Wilson", "Davies", "Evans", "Thomas", "Roberts",
+                 "Walker", "Wright", "Robinson", "Thompson", "Hughes", "Edwards", "Green", "Hall", "Wood", "Harris"],
+    },
+    "en_au": {
+        "order": "first-last",
+        "male": ["Jack", "Oliver", "Liam", "Noah", "William", "Cooper", "Mason", "Lucas", "Hunter", "Ethan",
+                 "Harrison", "Flynn", "Archie", "Max", "Charlie"],
+        "female": ["Charlotte", "Olivia", "Isla", "Ruby", "Matilda", "Chloe", "Ava", "Mia", "Grace", "Ella",
+                   "Willow", "Harper", "Amelia", "Ivy", "Sienna"],
+        "last": ["Smith", "Jones", "Williams", "Brown", "Taylor", "Wilson", "Walker", "Harris", "Martin", "Thompson",
+                 "White", "Anderson", "Ryan", "Murphy", "Kelly", "King", "Campbell", "Stewart", "Ward", "Bennett"],
+    },
+    "de": {
+        "order": "first-last",
+        "male": ["Lukas", "Maximilian", "Jonas", "Felix", "Leon", "Paul", "Ben", "Elias", "Noah", "Finn",
+                 "Julian", "Moritz", "Niklas", "Tobias", "Sebastian"],
+        "female": ["Anna", "Sophie", "Marie", "Lena", "Laura", "Lea", "Emma", "Mia", "Hannah", "Johanna",
+                   "Julia", "Katharina", "Christina", "Sabine", "Nina"],
+        "last": ["Müller", "Schmidt", "Schneider", "Fischer", "Weber", "Meyer", "Wagner", "Becker", "Schulz", "Hoffmann",
+                 "Koch", "Richter", "Klein", "Wolf", "Schröder", "Neumann", "Krüger", "Braun", "Zimmermann", "Hartmann"],
+    },
+    "fr": {
+        "order": "first-last",
+        "male": ["Lucas", "Hugo", "Thomas", "Antoine", "Nicolas", "Julien", "Maxime", "Alexandre", "Louis", "Gabriel",
+                 "Mathieu", "Pierre", "Romain", "Baptiste", "Étienne"],
+        "female": ["Camille", "Léa", "Chloé", "Manon", "Julie", "Émilie", "Sophie", "Claire", "Inès", "Jade",
+                   "Louise", "Marion", "Anaïs", "Sarah", "Aurélie"],
+        "last": ["Martin", "Bernard", "Dubois", "Thomas", "Robert", "Richard", "Petit", "Durand", "Leroy", "Moreau",
+                 "Simon", "Laurent", "Lefebvre", "Michel", "Garcia", "Roux", "Fournier", "Girard", "Lambert", "Faure"],
+    },
+    "es": {
+        "order": "first-last",
+        "male": ["Daniel", "Alejandro", "Pablo", "Javier", "Sergio", "Carlos", "Adrián", "Álvaro", "Diego", "Miguel",
+                 "Jorge", "Raúl", "Fernando", "Rubén", "Iván"],
+        "female": ["Lucía", "María", "Sofía", "Marta", "Elena", "Carmen", "Laura", "Paula", "Claudia", "Ana",
+                   "Isabel", "Nuria", "Beatriz", "Silvia", "Rosa"],
+        "last": ["García", "Rodríguez", "González", "Fernández", "López", "Martínez", "Sánchez", "Pérez", "Gómez", "Martín",
+                 "Jiménez", "Ruiz", "Hernández", "Díaz", "Moreno", "Álvarez", "Muñoz", "Romero", "Alonso", "Gutiérrez"],
+    },
+    "pt_br": {
+        "order": "first-last",
+        "male": ["João", "Pedro", "Lucas", "Gabriel", "Rafael", "Mateus", "Bruno", "Felipe", "Thiago", "Gustavo",
+                 "Marcos", "André", "Diego", "Rodrigo", "Vinícius"],
+        "female": ["Ana", "Maria", "Juliana", "Camila", "Fernanda", "Beatriz", "Larissa", "Mariana", "Gabriela", "Letícia",
+                   "Patrícia", "Carla", "Bruna", "Isabela", "Renata"],
+        "last": ["Silva", "Santos", "Oliveira", "Souza", "Rodrigues", "Ferreira", "Alves", "Pereira", "Lima", "Gomes",
+                 "Costa", "Ribeiro", "Martins", "Carvalho", "Almeida", "Lopes", "Soares", "Fernandes", "Vieira", "Barbosa"],
+    },
+    "it": {
+        "order": "first-last",
+        "male": ["Luca", "Marco", "Andrea", "Matteo", "Alessandro", "Francesco", "Giuseppe", "Davide", "Simone", "Stefano",
+                 "Riccardo", "Lorenzo", "Gabriele", "Paolo", "Fabio"],
+        "female": ["Giulia", "Sofia", "Chiara", "Francesca", "Martina", "Alessia", "Sara", "Elena", "Valentina", "Federica",
+                   "Giorgia", "Laura", "Elisa", "Anna", "Silvia"],
+        "last": ["Rossi", "Russo", "Ferrari", "Esposito", "Bianchi", "Romano", "Colombo", "Ricci", "Marino", "Greco",
+                 "Bruno", "Gallo", "Conti", "De Luca", "Mancini", "Costa", "Giordano", "Rizzo", "Lombardi", "Moretti"],
+    },
+    "nl": {
+        "order": "first-last",
+        "male": ["Daan", "Sem", "Lucas", "Milan", "Bram", "Thijs", "Jesse", "Tim", "Ruben", "Stijn",
+                 "Jeroen", "Bas", "Sander", "Koen", "Niels"],
+        "female": ["Emma", "Julia", "Sophie", "Anna", "Lotte", "Fleur", "Sanne", "Eva", "Mila", "Sara",
+                   "Femke", "Lieke", "Iris", "Noa", "Anouk"],
+        "last": ["De Jong", "Jansen", "De Vries", "Van den Berg", "Van Dijk", "Bakker", "Janssen", "Visser", "Smit", "Meijer",
+                 "De Boer", "Mulder", "De Groot", "Bos", "Vos", "Peters", "Hendriks", "Van Leeuwen", "Dekker", "Brouwer"],
+    },
+    "pl": {
+        "order": "first-last",
+        "male": ["Jakub", "Jan", "Piotr", "Paweł", "Michał", "Krzysztof", "Tomasz", "Marcin", "Łukasz", "Mateusz",
+                 "Adam", "Kamil", "Bartosz", "Maciej", "Grzegorz"],
+        "female": ["Anna", "Maria", "Katarzyna", "Małgorzata", "Agnieszka", "Ewa", "Zofia", "Joanna", "Magdalena", "Monika",
+                   "Aleksandra", "Natalia", "Karolina", "Julia", "Zuzanna"],
+        "last": ["Nowak", "Kowalski", "Wiśniewski", "Wójcik", "Kowalczyk", "Kamiński", "Lewandowski", "Zieliński", "Szymański", "Woźniak",
+                 "Dąbrowski", "Kozłowski", "Jankowski", "Mazur", "Kwiatkowski", "Krawczyk", "Piotrowski", "Grabowski", "Nowakowski", "Pawlak"],
+    },
+    "ru": {
+        "order": "first-last",
+        "male": ["Александр", "Дмитрий", "Максим", "Сергей", "Андрей", "Алексей", "Артём", "Илья", "Кирилл", "Никита",
+                 "Михаил", "Иван", "Егор", "Павел", "Владимир"],
+        "female": ["Анна", "Мария", "Елена", "Ольга", "Наталья", "Татьяна", "Ирина", "Екатерина", "Юлия", "Светлана",
+                   "Дарья", "Алиса", "Полина", "София", "Ксения"],
+        "last": ["Иванов", "Смирнов", "Кузнецов", "Попов", "Васильев", "Петров", "Соколов", "Михайлов", "Новиков", "Фёдоров",
+                 "Морозов", "Волков", "Алексеев", "Лебедев", "Семёнов", "Егоров", "Павлов", "Козлов", "Степанов", "Николаев"],
+    },
+    "tr": {
+        "order": "first-last",
+        "male": ["Mehmet", "Mustafa", "Ahmet", "Ali", "Emre", "Burak", "Yusuf", "Murat", "Can", "Kemal",
+                 "Hakan", "Serkan", "Okan", "Deniz", "Eren"],
+        "female": ["Ayşe", "Fatma", "Zeynep", "Elif", "Emine", "Merve", "Esra", "Büşra", "Selin", "Gizem",
+                   "Derya", "İrem", "Ceren", "Melis", "Defne"],
+        "last": ["Yılmaz", "Kaya", "Demir", "Şahin", "Çelik", "Yıldız", "Yıldırım", "Öztürk", "Aydın", "Özdemir",
+                 "Arslan", "Doğan", "Kılıç", "Aslan", "Çetin", "Kara", "Koç", "Kurt", "Özkan", "Şimşek"],
+    },
+    "hi": {
+        "order": "first-last",
+        "male": ["Rahul", "Amit", "Sanjay", "Vikram", "Arjun", "Rohit", "Aditya", "Karan", "Manish", "Suresh",
+                 "Ajay", "Nikhil", "Rajesh", "Harsh", "Ankit"],
+        "female": ["Priya", "Neha", "Anjali", "Pooja", "Kavita", "Sneha", "Riya", "Divya", "Meera", "Shruti",
+                   "Ananya", "Nisha", "Sunita", "Isha", "Tanvi"],
+        "last": ["Sharma", "Verma", "Gupta", "Singh", "Patel", "Kumar", "Mehta", "Joshi", "Nair", "Reddy",
+                 "Iyer", "Chopra", "Malhotra", "Bansal", "Agarwal", "Rao", "Desai", "Kulkarni", "Mishra", "Pandey"],
+    },
+    "th": {
+        "order": "first-last",
+        "male": [("สมชาย", "Somchai"), ("วิชัย", "Wichai"), ("ณัฐพล", "Nattapon"), ("ธนวัฒน์", "Thanawat"), ("อนุชา", "Anucha"),
+                 ("พิทักษ์", "Pitak"), ("กิตติศักดิ์", "Kittisak"), ("ชัยวัฒน์", "Chaiwat"), ("ภาณุ", "Panu"), ("สุรชัย", "Surachai")],
+        "female": [("สุดา", "Suda"), ("มาลี", "Malee"), ("อรุณี", "Arunee"), ("ศิริพร", "Siriporn"), ("นภา", "Napa"),
+                   ("ปรียา", "Preeya"), ("กมล", "Kamon"), ("รัตนา", "Rattana"), ("จันทร์เพ็ญ", "Janpen"), ("วิไล", "Wilai")],
+        "last": [("สมิทธิ์", "Smith"), ("ใจดี", "Jaidee"), ("ศรีสุข", "Srisuk"), ("วัฒนกุล", "Wattanakul"), ("บุญมา", "Boonma"),
+                 ("แสงทอง", "Saengthong"), ("พรหมมา", "Promma"), ("จันทร์ดี", "Jandee"), ("ทองดี", "Thongdee"), ("อินทร์ทอง", "Inthong")],
+    },
+    "vi": {
+        "order": "last-first",
+        "male": [("Văn An", "Van An"), ("Minh Tuấn", "Minh Tuan"), ("Quốc Hùng", "Quoc Hung"), ("Đức Thịnh", "Duc Thinh"),
+                 ("Hoàng Nam", "Hoang Nam"), ("Thanh Sơn", "Thanh Son"), ("Bảo Long", "Bao Long"), ("Trung Hiếu", "Trung Hieu"),
+                 ("Xuân Phúc", "Xuan Phuc"), ("Hải Đăng", "Hai Dang")],
+        "female": [("Thị Lan", "Thi Lan"), ("Ngọc Anh", "Ngoc Anh"), ("Thu Hà", "Thu Ha"), ("Minh Thư", "Minh Thu"),
+                   ("Phương Thảo", "Phuong Thao"), ("Kim Chi", "Kim Chi"), ("Bích Ngọc", "Bich Ngoc"), ("Thanh Hằng", "Thanh Hang"),
+                   ("Diệu Linh", "Dieu Linh"), ("Hồng Nhung", "Hong Nhung")],
+        "last": [("Nguyễn", "Nguyen"), ("Trần", "Tran"), ("Lê", "Le"), ("Phạm", "Pham"), ("Hoàng", "Hoang"),
+                 ("Huỳnh", "Huynh"), ("Vũ", "Vu"), ("Võ", "Vo"), ("Đặng", "Dang"), ("Bùi", "Bui"),
+                 ("Đỗ", "Do"), ("Hồ", "Ho"), ("Ngô", "Ngo"), ("Dương", "Duong"), ("Lý", "Ly")],
+    },
+    "id": {
+        "order": "first-last",
+        "male": ["Budi", "Agus", "Adi", "Dedi", "Rizky", "Fajar", "Hendra", "Iwan", "Joko", "Rudi",
+                 "Bayu", "Dimas", "Eko", "Gilang", "Yusuf"],
+        "female": ["Siti", "Dewi", "Rina", "Ayu", "Indah", "Putri", "Lestari", "Maya", "Nur", "Sri",
+                   "Fitri", "Wulan", "Intan", "Rani", "Yuni"],
+        "last": ["Santoso", "Wijaya", "Saputra", "Hidayat", "Nugroho", "Setiawan", "Pratama", "Kusuma", "Siregar", "Halim",
+                 "Gunawan", "Firmansyah", "Rahmawati", "Utami", "Lubis", "Simanjuntak", "Hartono", "Susanto", "Ramadhan", "Purnama"],
+    },
+    "ar": {
+        "order": "first-last",
+        "male": [("محمد", "Mohammed"), ("أحمد", "Ahmed"), ("علي", "Ali"), ("خالد", "Khalid"), ("عمر", "Omar"),
+                 ("يوسف", "Yousef"), ("سامي", "Sami"), ("فهد", "Fahd"), ("سلطان", "Sultan"), ("راشد", "Rashid")],
+        "female": [("فاطمة", "Fatima"), ("عائشة", "Aisha"), ("مريم", "Maryam"), ("نورة", "Noura"), ("ليلى", "Layla"),
+                   ("سارة", "Sara"), ("هند", "Hind"), ("أمل", "Amal"), ("ريم", "Reem"), ("دانة", "Dana")],
+        "last": [("العتيبي", "Al-Otaibi"), ("القحطاني", "Al-Qahtani"), ("الشمري", "Al-Shammari"), ("الحربي", "Al-Harbi"),
+                 ("المطيري", "Al-Mutairi"), ("الدوسري", "Al-Dosari"), ("الغامدي", "Al-Ghamdi"), ("الزهراني", "Al-Zahrani"),
+                 ("العلي", "Al-Ali"), ("الهاشمي", "Al-Hashimi"), ("النجار", "Al-Najjar"), ("الخطيب", "Al-Khatib")],
+    },
+}
+
+# 国家 → 语言区；未收录的国家退回通用英文名并在 warnings 里说明
+LOCALE_BY_ISO2 = {
+    "us": "en_us", "ca": "en_us", "ph": "en_us",
+    "gb": "en_gb", "ie": "en_gb", "sg": "en_gb", "za": "en_gb",
+    "au": "en_au", "nz": "en_au",
+    "cn": "zh_cn", "hk": "zh_hk", "mo": "zh_hk", "tw": "zh_tw",
+    "jp": "ja", "kr": "ko",
+    "de": "de", "at": "de", "ch": "de",
+    "fr": "fr", "be": "fr",
+    "es": "es", "mx": "es", "ar": "es", "cl": "es",
+    "pt": "pt_br", "br": "pt_br",
+    "it": "it", "nl": "nl", "pl": "pl", "ru": "ru", "tr": "tr",
+    "ae": "ar", "sa": "ar", "eg": "ar",
+    "in": "hi", "th": "th", "vn": "vi", "id": "id", "my": "id",
+}
+
+
+def _ascii(text):
+    """去掉变音符号，得到邮箱前缀可用的拉丁字符（中文等非拉丁文字无法转换，返回空串）。"""
+    folded = unicodedata.normalize("NFKD", text)
+    return "".join(c for c in folded if not unicodedata.combining(c) and ord(c) < 128)
+
+
+def _entry(pair):
+    """姓名库条目：拉丁语系是纯字符串，非拉丁语系是 (本地写法, 拉丁拼写)。"""
+    if isinstance(pair, tuple):
+        return pair[0], pair[1]
+    return pair, pair
+
+
+def pick_name(country_info, gender="", override="", warnings=None):
+    """生成一个符合该国常见习惯的虚构姓名。返回 {name, nameLatin, gender, locale, givenLatin, lastLatin}。"""
+    if override:
+        name = override.strip()
+        latin = _ascii(name)
+        return {"name": name, "nameLatin": latin, "gender": gender, "locale": "custom",
+                "givenLatin": latin, "lastLatin": ""}
+    iso2 = country_info.get("iso2") or ""
+    locale = LOCALE_BY_ISO2.get(iso2, "en_us")
+    if locale == "en_us" and iso2 not in ("us", "ca", "ph") and warnings is not None:
+        warnings.append("姓名用了通用英文名（该国暂无专用姓名库）")
+    bank = NAME_BANKS[locale]
+    g = gender if gender in ("male", "female") else random.choice(["male", "female"])
+    given_local, given_latin = _entry(random.choice(bank[g]))
+    last_local, last_latin = _entry(random.choice(bank["last"]))
+    if bank["order"] == "last-first":
+        joiner = "" if locale.startswith("zh") else " "
+        name = f"{last_local}{joiner}{given_local}"
+        name_latin = f"{given_latin} {last_latin}"
+    else:
+        name = f"{given_local} {last_local}"
+        name_latin = f"{given_latin} {last_latin}"
+    return {"name": name, "nameLatin": name_latin, "gender": g, "locale": locale,
+            "givenLatin": given_latin, "lastLatin": last_latin}
+
+
+def name_display(person):
+    """文本输出用：非拉丁姓名同时给拉丁拼写，拉丁姓名只给一次。"""
+    name = person.get("name") or ""
+    latin = person.get("nameLatin") or ""
+    if latin and latin != name:
+        return f"{name} / {latin}"
+    return name
+
+
+def email_prefix(person):
+    """临时邮箱前缀：名字 + 姓的拉丁小写 + 4 位随机数字（mail.tm 用户名只收字母数字且要短）。"""
+    given = _ascii(person.get("givenLatin") or "")
+    last = _ascii(person.get("lastLatin") or "")
+    parts = [re.sub(r"[^a-z]", "", p.lower()) for p in (given, last)]
+    base = "".join(p for p in parts if p) or "user"
+    return f"{base[:12]}{random.randint(1000, 9999)}"
+
 
 # 门牌/路名不全时可以接受的地区（靠住宅楼名 + 路名定位）
 PARTIAL_ADDRESS_COUNTRIES = ("cn", "jp", "kr", "tw", "hk")
@@ -653,7 +944,7 @@ def resolve_county(addr, place_addr, timeout):
     return "", "none"
 
 
-def assemble_record(item, country_info, want_phone, want_email, base_warnings, timeout, place_addr=None, region_hint=""):
+def assemble_record(item, country_info, want_phone, want_email, base_warnings, timeout, place_addr=None, region_hint="", person=None):
     warnings = list(base_warnings)
     orig_addr = dict(item.get("address") or {})
     extra = dict(item.get("extratags") or {})
@@ -747,12 +1038,12 @@ def assemble_record(item, country_info, want_phone, want_email, base_warnings, t
         warnings.append("phone: personal-placeholder（个人手机号格式的占位号，非真实号码）")
     phone_mobile_only = phone_kind == "personal"
 
-    # 临时邮箱
+    # 临时邮箱（前缀用姓名，让地址、姓名、邮箱属于同一个测试身份）
     email = None
     mailbox = None
     if want_email:
         try:
-            email, mailbox = create_mail_tm(timeout)
+            email, mailbox = create_mail_tm(timeout, prefix=email_prefix(person) if person else None)
         except Exception as e:
             warnings.append(f"mail.tm 临时邮箱创建失败: {e}")
 
@@ -780,6 +1071,10 @@ def assemble_record(item, country_info, want_phone, want_email, base_warnings, t
     }
     if want_email:
         fields["email"] = email
+    if person:
+        fields["name"] = person.get("name") or ""
+        fields["nameLatin"] = person.get("nameLatin") or ""
+        fields["gender"] = person.get("gender") or ""
 
     rec = {
         "ok": True,
@@ -808,8 +1103,12 @@ def phone_display(record, lang):
 def format_text(record, lang):
     f = record["fields"]
     has_email = "email" in f
+    has_name = bool(f.get("name"))
     if lang == "en":
-        rows = [
+        rows = []
+        if has_name:
+            rows.append(("name", f.get("nameLatin") or f["name"]))
+        rows += [
             ("address", f["address"]),
             ("street", f["street"]),
             ("county", f["county"]),
@@ -824,7 +1123,12 @@ def format_text(record, lang):
         meta_labels = ("mailbox", "source", "coords", "warnings")
         pad = 12
     else:
-        rows = [
+        rows = []
+        if has_name:
+            local = f["name"]
+            latin = f.get("nameLatin") or ""
+            rows.append(("姓名", f"{local} / {latin}" if latin and latin != local else local))
+        rows += [
             ("地址", f["address"]),
             ("街道", f["street"]),
             ("区县", f["county"]),
@@ -857,7 +1161,7 @@ def format_text(record, lang):
 
 def parse_args(argv):
     p = argparse.ArgumentParser(description="按国家/地区从 OpenStreetMap 获取真实测试地址")
-    p.add_argument("--country", required=True, help="国家名（中文 / 英文 / ISO2 / ISO3）")
+    p.add_argument("--country", default="", help="国家名（中文 / 英文 / ISO2 / ISO3）；--list-countries 时可省略")
     p.add_argument("--region", default="", help="州 / 省 / 都道府县")
     p.add_argument("--city", default="", help="城市 / 区")
     p.add_argument("--count", type=int, default=1, help="返回条数（1..5，默认 1）")
@@ -868,6 +1172,9 @@ def parse_args(argv):
     p.add_argument("--json", dest="as_json", action="store_true", help="输出 JSON")
     p.add_argument("--lang", choices=["zh", "en"], default="zh", help="文本输出语言（默认 zh）")
     p.add_argument("--timeout", type=float, default=25.0, help="单次请求超时秒数（默认 25）")
+    p.add_argument("--name", default="", help="手动指定姓名（不给则按国家随机生成虚构常见姓名）")
+    p.add_argument("--gender", choices=["male", "female"], default="", help="姓名性别（默认随机）")
+    p.add_argument("--list-countries", action="store_true", help="只打印内置国家表 JSON，不请求网络")
     return p.parse_args(argv)
 
 
@@ -886,6 +1193,12 @@ def fail(msg, as_json, hint=None):
 
 def main(argv=None):
     args = parse_args(argv if argv is not None else sys.argv[1:])
+    if args.list_countries:
+        table = [{"iso2": c[0], "name": c[2], "aliases": c[3]} for c in COUNTRIES]
+        print(json.dumps(table, ensure_ascii=False, indent=2))
+        return 0
+    if not args.country.strip():
+        return fail("缺少 --country（或用 --list-countries 查看内置国家表）", args.as_json)
     if args.count < 1 or args.count > 5:
         return fail("--count 必须在 1..5 之间（Nominatim 公共实例禁止批量抓取）", args.as_json)
 
@@ -924,6 +1237,7 @@ def main(argv=None):
         for idx, poi in enumerate(targets):
             if idx > 0 and args.email:
                 time.sleep(0.3)
+            person = pick_name(country_info, args.gender, args.name, base_warnings)
             rec = assemble_record(
                 poi,
                 country_info,
@@ -933,6 +1247,7 @@ def main(argv=None):
                 args.timeout,
                 place_addr=place_addr,
                 region_hint=args.region,
+                person=person,
             )
             if not rec["fields"]["street"] or rec["fields"].get("kind") == "poi":
                 continue

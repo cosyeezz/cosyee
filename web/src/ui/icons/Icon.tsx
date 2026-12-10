@@ -67,6 +67,8 @@ export type IconName =
   | 'tailnet' | 'transfer' | 'palette' | 'android'
   // 工具箱：邮件聚合（信封）、附件（回形针）
   | 'mail' | 'paperclip'
+  // 工具箱：测试地址（定位针）
+  | 'address'
   // 顶栏：语音用量（声波）
   | 'waveform'
   // 自我优化：解决 bug、修复提交
@@ -276,6 +278,13 @@ const SIMPLE: Record<string, JSX.Element> = {
   ),
   // 回形针：附件
   paperclip: <path d="M10.6 5.2L6 9.8a1.3 1.3 0 0 0 1.8 1.8l4.8-4.8a2.6 2.6 0 0 0-3.7-3.7L4 8a3.9 3.9 0 0 0 5.5 5.5l4-4" />,
+  // 定位针：测试地址
+  address: (
+    <>
+      <path d="M8 1.8c-2.5 0-4.4 1.9-4.4 4.4 0 3.3 4.4 8 4.4 8s4.4-4.7 4.4-8c0-2.5-1.9-4.4-4.4-4.4Z" />
+      <circle cx="8" cy="6.2" r="1.55" />
+    </>
+  ),
   // 调色板：设计系统
   palette: (
     <>

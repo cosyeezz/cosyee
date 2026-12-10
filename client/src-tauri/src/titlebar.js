@@ -264,6 +264,7 @@
     waveform: '<path d="M3.75 10.5v3M7.9 6.75v10.5M12 3.75v16.5M16.1 7.5v9M20.25 10.2v3.6"/>',
     palette: '<path d="M12 3.3a8.7 8.7 0 1 0 0 17.4h1.2a2.1 2.1 0 0 0 2.1-2.1c0-.6-.2-1.1-.6-1.5a2 2 0 0 1 1.5-3.2h1.6A2.9 2.9 0 0 0 20.7 11c0-4.4-3.9-7.7-8.7-7.7z"/><circle cx="8.1" cy="9.9" r="1.05" fill="currentColor" stroke="none"/><circle cx="12" cy="7.65" r="1.05" fill="currentColor" stroke="none"/><circle cx="15.9" cy="9.9" r="1.05" fill="currentColor" stroke="none"/><circle cx="8.25" cy="14.4" r="1.05" fill="currentColor" stroke="none"/>',
     mail: '<rect x="3.5" y="5.5" width="17" height="13" rx="2.2"/><path d="M4.2 6.3 12 12l7.8-5.7"/>',
+    address: '<path d="M12 2.7c-3.75 0-6.6 2.85-6.6 6.6 0 4.95 6.6 12 6.6 12s6.6-7.05 6.6-12c0-3.75-2.85-6.6-6.6-6.6Z"/><circle cx="12" cy="9.3" r="2.33"/>',
     toolbox: '<rect x="3.3" y="7.8" width="17.4" height="12" rx="2.4"/><path d="M9 7.8V5.7a1.5 1.5 0 0 1 1.5-1.5h3a1.5 1.5 0 0 1 1.5 1.5v2.1"/><path d="M3.3 12.9h6.6M14.1 12.9h6.6"/><rect x="9.9" y="11.4" width="4.2" height="3" rx=".9"/>'
   };
   function icon(name) {
@@ -608,6 +609,7 @@
         + '<button class="ib" id="a" aria-label="安卓模拟器" aria-pressed="false" title="安卓模拟器" hidden>' + icon('android') + '</button>'
         + '<button class="ib" id="s" aria-label="语音用量" aria-pressed="false" aria-haspopup="dialog" title="语音用量" hidden>' + icon('waveform') + '<span class="dot" hidden></span></button>'
         + '<button class="ib" id="l" aria-label="邮件" aria-pressed="false" aria-haspopup="dialog" title="邮件" hidden>' + icon('mail') + '</button>'
+        + '<button class="ib" id="r" aria-label="测试地址" aria-pressed="false" aria-haspopup="dialog" title="测试地址" hidden>' + icon('address') + '</button>'
         + '<button class="ib" id="x" aria-label="工具箱" aria-pressed="false" aria-haspopup="menu" aria-expanded="false" title="工具箱">' + icon('toolbox') + '<span class="dot" hidden></span></button>'
         + '</div>';
     }
@@ -725,6 +727,14 @@
         mailBtn.setAttribute('aria-pressed', String(!!(e.detail && e.detail.open)));
       });
     }
+    // 测试地址（r）：页面收下 cosyee:address 就切换面板
+    var addressBtn = root.getElementById('r');
+    if (addressBtn) {
+      addressBtn.onclick = function () { window.dispatchEvent(new CustomEvent('cosyee:address')); };
+      window.addEventListener('cosyee:address-state', function (e) {
+        addressBtn.setAttribute('aria-pressed', String(!!(e.detail && e.detail.open)));
+      });
+    }
     initRemoteStats();
     if (checkinBtn) {
       checkinBtn.onclick = function () { window.dispatchEvent(new CustomEvent('cosyee:checkin')); };
@@ -751,10 +761,11 @@
           if (extraBtns.android) extraBtns.android.hidden = !p.android;
           if (speechBtn) speechBtn.hidden = !p.speech;
           if (mailBtn) mailBtn.hidden = !p.mail;
+          if (addressBtn) addressBtn.hidden = !p.address;
         }
         // 顶栏顺序（工具箱托盘拖动调整）：按 order 依次排到 GitHub 按钮之前；旧页面不带 order 时保持原顺序
         if (Array.isArray(d.order)) {
-          var byId = { twofa: twoFaBtn, browser: browserBtn, checkin: checkinBtn, tailnet: extraBtns.tailnet, design: extraBtns.design, android: extraBtns.android, speech: speechBtn, mail: mailBtn };
+          var byId = { twofa: twoFaBtn, browser: browserBtn, checkin: checkinBtn, tailnet: extraBtns.tailnet, design: extraBtns.design, android: extraBtns.android, speech: speechBtn, mail: mailBtn, address: addressBtn };
           var ghBtn = root.getElementById('g');
           if (ghBtn && ghBtn.parentNode) {
             d.order.forEach(function (id) {
