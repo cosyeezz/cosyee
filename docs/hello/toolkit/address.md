@@ -48,6 +48,7 @@ paths:
 - **中国/日本 OSM 缺门牌**：多数条目只有「住宅楼名 + 道路」，脚本照实输出并明确提示只能精确到路名；测「门牌不存在」请用美/英/澳。
 - **Windows 控制台 GBK 编码**：脚本开头必须 `sys.stdout`/`sys.stderr`.reconfigure(utf-8)，否则中文输出直接 `UnicodeEncodeError`。
 - **mail.tm `/domains` 返回数组**，不是 Hydra 对象（兼容两种写法）。
+- **mail.tm 会以 422 拒绝用户名**：像真人名（`jason`、`abigailthomas`）报 `not valid`，已占用报 `already used`，同一 IP 连续建号还会 429。`create_mail_tm` 因此按「姓名前缀 → 姓名前缀换数字 ×2 → 纯随机 ×2」逐次重试，429 先等 3 秒再试一次；走到随机前缀时写 warning「邮箱前缀未能用姓名」。
 
 ## 关键变更
 

@@ -383,6 +383,24 @@ def create_mail_tm(timeout, prefix=None):
             raw = resp.read().decode("utf-8", errors="replace")
             return json.loads(raw) if raw.strip() else {}
 
+    def _create(local, password):
+        """建号：422「not valid」/「already used」与 429 限流都算这次前缀不能用。"""
+        address = f"{local}@{domain}"
+        try:
+            _req("POST", "/accounts", {"address": address, "password": password})
+            return address, None
+        except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8", errors="replace")
+            if e.code == 429:
+                time.sleep(3)
+                try:
+                    _req("POST", "/accounts", {"address": address, "password": password})
+                    return address, None
+                except urllib.error.HTTPError as e2:
+                    body = e2.read().decode("utf-8", errors="replace")
+                    return None, f"HTTP {e2.code}: {body[:200]}"
+            return None, f"HTTP {e.code}: {body[:200]}"
+
     domains_resp = _req("GET", "/domains")
     if isinstance(domains_resp, list):
         domains = domains_resp
@@ -399,17 +417,28 @@ def create_mail_tm(timeout, prefix=None):
     if not domain:
         raise RuntimeError("mail.tm 无可用域名")
 
-    local = prefix or "".join(random.choices(string.ascii_lowercase + string.digits, k=10))
     alphabet = string.ascii_letters + string.digits
     password = "".join(random.choices(alphabet, k=16))
-    address = f"{local}@{domain}"
+    # mail.tm 会拒绝像真人名/已被占用的用户名（422 not valid / already used），
+    # 先试姓名前缀（换几组随机数字），仍不行再退回纯随机串，尽量保住「邮箱前缀与姓名一致」
+    candidates = []
+    if prefix:
+        base = re.sub(r"\d+$", "", prefix) or prefix
+        candidates.append(prefix)
+        candidates.extend(f"{base}{random.randint(1000, 9999)}" for _ in range(2))
+    candidates.extend("".join(random.choices(string.ascii_lowercase + string.digits, k=10)) for _ in range(2))
+    last_error = ""
+    for local in candidates:
+        address, err = _create(local, password)
+        if address:
+            tok_resp = _req("POST", "/token", {"address": address, "password": password})
+            token = tok_resp.get("token")
+            if not token:
+                raise RuntimeError("mail.tm 未返回 token")
+            return address, {"api": "mail.tm", "account": address, "token": token}
+        last_error = err or last_error
+    raise RuntimeError(f"mail.tm 建号失败: {last_error}")
 
-    _req("POST", "/accounts", {"address": address, "password": password})
-    tok_resp = _req("POST", "/token", {"address": address, "password": password})
-    token = tok_resp.get("token")
-    if not token:
-        raise RuntimeError("mail.tm 未返回 token")
-    return address, {"api": "mail.tm", "account": address, "token": token}
 
 
 def _same_admin(iso_lvl4, place_lvl4):
@@ -758,13 +787,27 @@ def name_display(person):
     return name
 
 
-def email_prefix(person):
-    """临时邮箱前缀：名字 + 姓的拉丁小写 + 4 位随机数字（mail.tm 用户名只收字母数字且要短）。"""
+def email_prefix_base(person):
+    """姓名的拉丁拼写转成邮箱前缀字样（小写字母数字，截到 12 位）。"""
     given = _ascii(person.get("givenLatin") or "")
     last = _ascii(person.get("lastLatin") or "")
     parts = [re.sub(r"[^a-z]", "", p.lower()) for p in (given, last)]
-    base = "".join(p for p in parts if p) or "user"
-    return f"{base[:12]}{random.randint(1000, 9999)}"
+    return ("".join(p for p in parts if p) or "user")[:12]
+
+
+def email_prefix(person):
+    """临时邮箱前缀：名字 + 姓的拉丁小写 + 4 位随机数字（mail.tm 用户名只收字母数字且要短）。"""
+    return f"{email_prefix_base(person)}{random.randint(1000, 9999)}"
+
+
+def email_prefix_matches(email, person):
+    """邮箱前缀是否由姓名拼成（去尾数字后是姓名拉丁拼写的开头）。"""
+    if not email or "@" not in email:
+        return False
+    base = re.sub(r"[^a-z]", "", (email.split("@", 1)[0] or "").lower())
+    base = re.sub(r"\d+$", "", base)
+    expected = re.sub(r"[^a-z]", "", email_prefix_base(person))
+    return bool(base) and bool(expected) and base == expected[: len(base)]
 
 
 # 门牌/路名不全时可以接受的地区（靠住宅楼名 + 路名定位）
@@ -1044,6 +1087,8 @@ def assemble_record(item, country_info, want_phone, want_email, base_warnings, t
     if want_email:
         try:
             email, mailbox = create_mail_tm(timeout, prefix=email_prefix(person) if person else None)
+            if person and email_prefix_matches(email, person) is False:
+                warnings.append("邮箱前缀未能用姓名（mail.tm 拒绝该用户名），已改用随机前缀")
         except Exception as e:
             warnings.append(f"mail.tm 临时邮箱创建失败: {e}")
 
