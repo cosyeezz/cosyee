@@ -216,6 +216,134 @@ function useThrottledTurns(turns: Turn[] | undefined, running: boolean, sessionI
   return immediate ? turns : throttled;
 }
 
+/**
+ * 子代理花费与完整 token 用量快照：按会话 LRU 缓存（最多 12 条）。
+ * 依赖中不包含派生自结果的“是否有缓存”标志，避免首次结果写回缓存后自触发重拉；
+ * 仅在 effect 内部读取 ref 决定延迟时长。
+ */
+export function useSessionCostsAndUsage(args: {
+  boot: boolean;
+  selKey: string | null;
+  cwd: string | null;
+  running: boolean;
+  viewLoading: boolean;
+}) {
+  const { boot, selKey, cwd, running, viewLoading } = args;
+  const subCostsCacheRef = useRef<Map<string, { value: SubagentCost[]; sig: string }>>(new Map());
+  const sessionUsageCacheRef = useRef<Map<string, { value: SessionUsage | null; sig: string }>>(new Map());
+  const [, setSubCostTick] = useState(0);
+  const subCostSeq = useRef(0);
+  const waitHistory = !(selKey && (subCostsCacheRef.current.has(selKey) || sessionUsageCacheRef.current.has(selKey))) && viewLoading;
+
+  useEffect(() => {
+    if (!boot || !selKey || !cwd || running || waitHistory) return;
+    const seq = ++subCostSeq.current;
+    const hasCache = subCostsCacheRef.current.has(selKey) || sessionUsageCacheRef.current.has(selKey);
+    const delayMs = hasCache ? 50 : 200;
+    const timeoutMs = hasCache ? 600 : 1500;
+    return scheduleIdle(() => {
+      api.subagentCosts(selKey, cwd)
+        .then((r) => {
+          if (seq !== subCostSeq.current) return;
+          if (upsertLru(subCostsCacheRef.current, selKey, r.items, JSON.stringify(r.items))) {
+            setSubCostTick((n) => n + 1);
+          }
+        })
+        .catch(() => {
+          if (seq !== subCostSeq.current || subCostsCacheRef.current.has(selKey)) return;
+          if (upsertLru(subCostsCacheRef.current, selKey, [], '[]')) setSubCostTick((n) => n + 1);
+        });
+      api.sessionUsage(selKey, cwd)
+        .then((data) => {
+          if (seq !== subCostSeq.current) return;
+          if (upsertLru(sessionUsageCacheRef.current, selKey, data, JSON.stringify(data))) {
+            setSubCostTick((n) => n + 1);
+          }
+        })
+        .catch(() => {
+          if (seq !== subCostSeq.current || sessionUsageCacheRef.current.has(selKey)) return;
+          if (upsertLru(sessionUsageCacheRef.current, selKey, null, 'null')) setSubCostTick((n) => n + 1);
+        });
+    }, { delayMs, timeoutMs });
+  }, [boot, selKey, cwd, running, waitHistory]);
+
+  return {
+    subCosts: selKey ? subCostsCacheRef.current.get(selKey)?.value ?? null : null,
+    sessionUsage: selKey ? sessionUsageCacheRef.current.get(selKey)?.value ?? null : null,
+  };
+}
+
+/**
+ * 会话活动汇总同步：只在首载 / 切会话、轮结束（running true → false）、委派状态变化、重连时拉取；
+ * 轮开始不拉；依赖中不放 hasCache 避免首次写回缓存时重复触发 effect。
+ */
+export function useSessionActivitySync(args: {
+  boot: boolean;
+  selKey: string | null;
+  cwd: string | null;
+  running: boolean;
+  viewLoading: boolean;
+  delegatesKey: string;
+  reconnectEpoch: number;
+}) {
+  const { boot, selKey, cwd, running, viewLoading, delegatesKey, reconnectEpoch } = args;
+  const activitySeq = useRef(0);
+  const waitHistory = !(selKey && hasActivitySummary(selKey)) && viewLoading;
+  const prevActivityRef = useRef<{
+    selKey: string | null;
+    cwd: string | null;
+    running: boolean;
+    delegatesKey: string;
+    reconnectEpoch: number;
+    fetched: boolean;
+  }>({ selKey: null, cwd: null, running: false, delegatesKey: '', reconnectEpoch: 0, fetched: false });
+
+  useEffect(() => {
+    if (!selKey || !cwd) {
+      setActiveActivitySession(null);
+      prevActivityRef.current = { selKey: null, cwd: null, running, delegatesKey, reconnectEpoch, fetched: false };
+      return;
+    }
+    keepActivitySummaryFor(selKey);
+    if (!boot || waitHistory) {
+      if (prevActivityRef.current.selKey !== selKey || prevActivityRef.current.cwd !== cwd) {
+        prevActivityRef.current = { selKey, cwd, running, delegatesKey, reconnectEpoch, fetched: false };
+      }
+      return;
+    }
+
+    const prev = prevActivityRef.current;
+    const sessionChanged = prev.selKey !== selKey || prev.cwd !== cwd;
+    const turnEnded = !sessionChanged && prev.running && !running;
+    const turnStarted = !sessionChanged && !prev.running && running;
+    const delegatesChanged = !sessionChanged && prev.delegatesKey !== delegatesKey;
+    const reconnected = !sessionChanged && prev.reconnectEpoch !== reconnectEpoch;
+    const needInitialFetch = !prev.fetched;
+
+    // 轮开始不拉；非四种触发时机不拉
+    if (turnStarted && !delegatesChanged && !reconnected && !needInitialFetch) {
+      prevActivityRef.current = { ...prev, running };
+      return;
+    }
+    if (!sessionChanged && !needInitialFetch && !turnEnded && !delegatesChanged && !reconnected) {
+      prevActivityRef.current = { ...prev, running };
+      return;
+    }
+
+    prevActivityRef.current = { selKey, cwd, running, delegatesKey, reconnectEpoch, fetched: false };
+    const seq = ++activitySeq.current;
+    const hasCache = hasActivitySummary(selKey);
+    const delayMs = hasCache ? 50 : 150;
+    const timeoutMs = hasCache ? 600 : 1200;
+    return scheduleIdle(() => {
+      prevActivityRef.current.fetched = true;
+      api.sessionActivity(selKey, cwd)
+        .then((data) => { if (seq === activitySeq.current) setActivitySummary(selKey, data); })
+        .catch(() => { /* 取不到时各处退回本地统计 */ });
+    }, { delayMs, timeoutMs });
+  }, [boot, selKey, cwd, running, waitHistory, delegatesKey, reconnectEpoch]);
+}
+
 export function MainApp() {
   const [boot, setBoot] = useState<Bootstrap | null>(null);
   // 远程连接：服务端桌面上的窗口（系统选择对话框、文件管理器、终端）远程设备看不到。
@@ -2078,98 +2206,29 @@ export function MainApp() {
   }, [boot]);
   // 子代理的花费与完整 token 用量快照由服务端读记录算好：按会话 LRU 缓存（最多 12 条），
   // 切回有缓存的会话立即显示旧值并在让出首帧后后台刷新；内容不变不换引用、不触发重渲染
-  const subCostsCacheRef = useRef<Map<string, { value: SubagentCost[]; sig: string }>>(new Map());
-  const sessionUsageCacheRef = useRef<Map<string, { value: SessionUsage | null; sig: string }>>(new Map());
-  const [, setSubCostTick] = useState(0);
-  const subCostSeq = useRef(0);
   const subCostCwd = sel && !isDraft(sel) ? sel.cwd : null;
-  const subCostHasCache = !!(selKey && (subCostsCacheRef.current.has(selKey) || sessionUsageCacheRef.current.has(selKey)));
-  const subCostWaitHistory = !subCostHasCache && viewLoading;
-  useEffect(() => {
-    if (!boot || !selKey || !subCostCwd || running || subCostWaitHistory) return;
-    const seq = ++subCostSeq.current;
-    const delayMs = subCostHasCache ? 50 : 200;
-    const timeoutMs = subCostHasCache ? 600 : 1500;
-    return scheduleIdle(() => {
-      api.subagentCosts(selKey, subCostCwd)
-        .then((r) => {
-          if (seq !== subCostSeq.current) return;
-          if (upsertLru(subCostsCacheRef.current, selKey, r.items, JSON.stringify(r.items))) {
-            setSubCostTick((n) => n + 1);
-          }
-        })
-        .catch(() => {
-          if (seq !== subCostSeq.current || subCostsCacheRef.current.has(selKey)) return;
-          if (upsertLru(subCostsCacheRef.current, selKey, [], '[]')) setSubCostTick((n) => n + 1);
-        });
-      api.sessionUsage(selKey, subCostCwd)
-        .then((data) => {
-          if (seq !== subCostSeq.current) return;
-          if (upsertLru(sessionUsageCacheRef.current, selKey, data, JSON.stringify(data))) {
-            setSubCostTick((n) => n + 1);
-          }
-        })
-        .catch(() => {
-          if (seq !== subCostSeq.current || sessionUsageCacheRef.current.has(selKey)) return;
-          if (upsertLru(sessionUsageCacheRef.current, selKey, null, 'null')) setSubCostTick((n) => n + 1);
-        });
-    }, { delayMs, timeoutMs });
-  }, [boot, selKey, subCostCwd, running, subCostWaitHistory, subCostHasCache]);
+  const { subCosts: curSubCosts, sessionUsage: curSessionUsage } = useSessionCostsAndUsage({
+    boot: !!boot,
+    selKey,
+    cwd: subCostCwd,
+    running,
+    viewLoading,
+  });
   // 会话活动汇总（子代理 / 技能 / MCP / 调用次数）：历史按轮懒加载后前端只有部分轮次，以服务端汇总为准。
   // 只在首载 / 切换会话、轮结束（running true → false）、委派状态变化、重连时拉取；轮开始不拉；内容不变不触发重渲染
-  const activitySeq = useRef(0);
   const delegatesKey = useMemo(
     () => (view?.delegates ?? []).map((j) => `${j.toolUseId}:${j.state}`).join(','),
     [view?.delegates],
   );
-  const activityHasCache = !!(selKey && hasActivitySummary(selKey));
-  const activityWaitHistory = !activityHasCache && viewLoading;
-  const prevActivityRef = useRef<{
-    selKey: string | null;
-    cwd: string | null;
-    running: boolean;
-    delegatesKey: string;
-    reconnectEpoch: number;
-    fetched: boolean;
-  }>({ selKey: null, cwd: null, running: false, delegatesKey: '', reconnectEpoch: 0, fetched: false });
-  useEffect(() => {
-    if (!selKey || !subCostCwd) {
-      setActiveActivitySession(null);
-      prevActivityRef.current = { selKey: null, cwd: null, running, delegatesKey, reconnectEpoch, fetched: false };
-      return;
-    }
-    keepActivitySummaryFor(selKey);
-    if (!boot || activityWaitHistory) return;
-
-    const prev = prevActivityRef.current;
-    const sessionChanged = prev.selKey !== selKey || prev.cwd !== subCostCwd;
-    const turnEnded = !sessionChanged && prev.running && !running;
-    const turnStarted = !sessionChanged && !prev.running && running;
-    const delegatesChanged = !sessionChanged && prev.delegatesKey !== delegatesKey;
-    const reconnected = !sessionChanged && prev.reconnectEpoch !== reconnectEpoch;
-    const needInitialFetch = !prev.fetched;
-
-    // 轮开始不拉；非四种触发时机不拉
-    if (turnStarted && !delegatesChanged && !reconnected && !needInitialFetch) {
-      prevActivityRef.current = { ...prev, running };
-      return;
-    }
-    if (!sessionChanged && !needInitialFetch && !turnEnded && !delegatesChanged && !reconnected) {
-      prevActivityRef.current = { ...prev, running };
-      return;
-    }
-
-    prevActivityRef.current = { selKey, cwd: subCostCwd, running, delegatesKey, reconnectEpoch, fetched: false };
-    const seq = ++activitySeq.current;
-    const delayMs = activityHasCache ? 50 : 150;
-    const timeoutMs = activityHasCache ? 600 : 1200;
-    return scheduleIdle(() => {
-      prevActivityRef.current.fetched = true;
-      api.sessionActivity(selKey, subCostCwd)
-        .then((data) => { if (seq === activitySeq.current) setActivitySummary(selKey, data); })
-        .catch(() => { /* 取不到时各处退回本地统计 */ });
-    }, { delayMs, timeoutMs });
-  }, [boot, selKey, subCostCwd, running, activityWaitHistory, activityHasCache, delegatesKey, reconnectEpoch]);
+  useSessionActivitySync({
+    boot: !!boot,
+    selKey,
+    cwd: subCostCwd,
+    running,
+    viewLoading,
+    delegatesKey,
+    reconnectEpoch,
+  });
   // 计费方式：会话用的账号是 API 账号（官方 / 第三方地址）还是订阅账号；首屏推迟到空闲后拉取，后续账号变更立即重读
   const [accounts, setAccounts] = useState<AccountList | null>(null);
   useEffect(() => {
@@ -3076,8 +3135,6 @@ export function MainApp() {
     }),
     [evolveFeed.summary, onOpenEvolveRoot, toggleEvolve],
   );
-  const curSubCosts = sel ? subCostsCacheRef.current.get(sel.id)?.value ?? null : null;
-  const curSessionUsage = sel ? sessionUsageCacheRef.current.get(sel.id)?.value ?? null : null;
 
   // ───────────── 渲染 ─────────────
 
