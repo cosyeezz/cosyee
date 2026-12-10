@@ -349,11 +349,11 @@ describe('Runner：confirm_intent / record_decision / 计划卡倒计时 / Enter
     try {
       callMcpTool(r, 'rd_1', 'record_decision', { decision: '用 SQLite', reason: '单机免运维' });
       await flushMicrotasks();
-      expect(mcpResultOf(writes, 'rd_1')?.content?.[0]?.text).toBe('已记录 #1');
+      expect(mcpResultOf(writes, 'rd_1')?.content?.[0]?.text).toBe('已记录 #1。接着写回复，不必提及记录。');
 
       callMcpTool(r, 'rd_2', 'record_decision', { decision: '改用 JSON', reason: '更轻量', replaces: 1 });
       await flushMicrotasks();
-      expect(mcpResultOf(writes, 'rd_2')?.content?.[0]?.text).toBe('已记录 #2');
+      expect(mcpResultOf(writes, 'rd_2')?.content?.[0]?.text).toBe('已记录 #2。接着写回复，不必提及记录。');
 
       callMcpTool(r, 'rd_bad', 'record_decision', { decision: '坏取代', reason: '无', replaces: 99 });
       await flushMicrotasks();

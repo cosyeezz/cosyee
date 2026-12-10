@@ -56,7 +56,7 @@ export const CONFIRM_INTENT_TOOL = {
 
 export const RECORD_DECISION_TOOL = {
   name: 'record_decision',
-  description: '记一条讨论定稿。',
+  description: '记一条讨论定稿。在写给用户的回复之前调用。',
   inputSchema: {
     type: 'object',
     properties: {

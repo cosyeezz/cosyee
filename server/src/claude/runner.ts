@@ -2069,7 +2069,7 @@ export class Runner {
     if (!res.ok) {
       return { content: [{ type: 'text', text: res.error }], isError: true };
     }
-    return { content: [{ type: 'text', text: `已记录 #${res.item.n}` }] };
+    return { content: [{ type: 'text', text: `已记录 #${res.item.n}。接着写回复，不必提及记录。` }] };
   }
 
   /** 写 can_use_tool 的 control_response（进程已不在则忽略） */
