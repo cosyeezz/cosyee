@@ -1,0 +1,1 @@
+- address：按国家/地区从 OpenStreetMap Nominatim 抓取真实测试地址与 mail.tm 临时邮箱 → address.md

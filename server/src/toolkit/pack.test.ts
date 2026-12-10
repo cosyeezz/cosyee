@@ -313,3 +313,26 @@ describe('ensureToolkitPlugin：tailnet 子技能', () => {
     expect(fs.readFileSync(savePy, 'utf8')).not.toMatch(/\{\{[A-Z0-9_]+\}\}/);
   });
 });
+
+describe('ensureToolkitPlugin：address 子技能', () => {
+  it('子技能文档与脚本渲染出绝对路径，无残留模板变量与品牌名', () => {
+    const pluginDir = path.join(tmp, 'plugin-address');
+    ensureToolkitPlugin({ pluginDir, platform: 'darwin' });
+    const dir = path.join(pluginDir, 'skills', 'toolkit');
+    const brand = (t: string) => t.split(pluginDir).join('').replace(/cosyee:[a-z-]+|cosyee-[a-z-]+|claude-plugin/g, '');
+
+    const top = fs.readFileSync(path.join(dir, 'SKILL.md'), 'utf8');
+    expect(top).not.toContain('{{');
+    expect(top).toContain(`${dir}/address/SKILL.md`);
+
+    const md = fs.readFileSync(path.join(dir, 'address', 'SKILL.md'), 'utf8');
+    expect(md).not.toContain('{{');
+    expect(md).toContain(`${dir}/scripts/address.py`);
+    expect(brand(md)).not.toMatch(/Cosyee|Claude|Anthropic|Kiro/i);
+
+    const pyPath = path.join(dir, 'scripts', 'address.py');
+    expect(fs.existsSync(pyPath)).toBe(true);
+    const py = fs.readFileSync(pyPath, 'utf8');
+    expect(brand(py)).not.toMatch(/Cosyee|Claude|Anthropic|Kiro/i);
+  });
+});
