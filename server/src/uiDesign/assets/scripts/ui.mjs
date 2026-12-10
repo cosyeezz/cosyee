@@ -778,6 +778,7 @@ const CHECK_SCRIPT = `(() => {
   };
 
   const MAX_GROUPS = 60;
+  const SEMANTIC_GROUP_TAGS = new Set(['li', 'tr', 'td', 'th', 'button', 'a', 'label']);
   let groupsChecked = 0;
   for (const parent of parents) {
     if (issues.length >= MAX || groupsChecked >= MAX_GROUPS) break;
@@ -791,6 +792,7 @@ const CHECK_SCRIPT = `(() => {
       const r = ch.getBoundingClientRect();
       if (r.width < 8 || r.height < 8) continue;
       const sig = elemSig(ch);
+      if (!sig.includes('.') && !SEMANTIC_GROUP_TAGS.has(sig)) continue;
       let list = groups.get(sig);
       if (!list) {
         list = [];
@@ -819,14 +821,61 @@ const CHECK_SCRIPT = `(() => {
             const rd = refDesc.get(pKey);
             if (!rd) continue;
             const dx = Math.abs((md.r.left - m.r.left) - (rd.r.left - ref.r.left));
-            const dy = Math.abs((md.r.top - m.r.top) - (rd.r.top - ref.r.top));
             if (dx >= 0.8 && dx <= 6) {
-              pushIssue('module-offset', md.el, md.r, 'x|' + pKey, { axis: 'x', delta: round1(dx), ref: refSel });
-            }
-            if (dy >= 0.8 && dy <= 6) {
-              pushIssue('module-offset', md.el, md.r, 'y|' + pKey, { axis: 'y', delta: round1(dy), ref: refSel });
+              const dxRight = Math.abs((m.r.right - md.r.right) - (ref.r.right - rd.r.right));
+              const isRightAligned = dxRight < 0.8 && (md.r.left - m.r.left) > m.r.width * 0.3;
+              let sameAsParentX = false;
+              if (md.el.parentElement && md.el.parentElement !== m.el && rd.el.parentElement && rd.el.parentElement !== ref.el) {
+                const mpr = md.el.parentElement.getBoundingClientRect();
+                const rpr = rd.el.parentElement.getBoundingClientRect();
+                if (Math.abs((md.r.left - mpr.left) - (rd.r.left - rpr.left)) < 0.8) sameAsParentX = true;
+              }
+              let samePrevGapX = false;
+              const mp = md.el.previousElementSibling;
+              const rp = rd.el.previousElementSibling;
+              if (mp && rp) {
+                const mpr = mp.getBoundingClientRect();
+                const rpr = rp.getBoundingClientRect();
+                const horizM = Math.min(mpr.bottom, md.r.bottom) > Math.max(mpr.top, md.r.top) + 1 && mpr.right <= md.r.left + 1;
+                const horizR = Math.min(rpr.bottom, rd.r.bottom) > Math.max(rpr.top, rd.r.top) + 1 && rpr.right <= rd.r.left + 1;
+                if (horizM && horizR && Math.abs((md.r.left - mpr.right) - (rd.r.left - rpr.right)) < 0.8) {
+                  samePrevGapX = true;
+                }
+              }
+              if (!isRightAligned && !sameAsParentX && !samePrevGapX) {
+                pushIssue('module-offset', md.el, md.r, 'x|' + pKey, { axis: 'x', delta: round1(dx), ref: refSel });
+              }
             }
             const ddh = Math.abs(md.r.height - rd.r.height);
+            if (dh < 0.8 && ddh < 0.8) {
+              const dy = Math.abs((md.r.top - m.r.top) - (rd.r.top - ref.r.top));
+              if (dy >= 0.8 && dy <= 6) {
+                let skipY = false;
+                if (md.el.parentElement && md.el.parentElement !== m.el && rd.el.parentElement && rd.el.parentElement !== ref.el) {
+                  const mpr = md.el.parentElement.getBoundingClientRect();
+                  const rpr = rd.el.parentElement.getBoundingClientRect();
+                  if (Math.abs(mpr.height - rpr.height) >= 0.8 || Math.abs((md.r.top - mpr.top) - (rd.r.top - rpr.top)) < 0.8) {
+                    skipY = true;
+                  }
+                }
+                if (!skipY) {
+                  const mp = md.el.previousElementSibling;
+                  const rp = rd.el.previousElementSibling;
+                  if (mp && rp) {
+                    const mpr = mp.getBoundingClientRect();
+                    const rpr = rp.getBoundingClientRect();
+                    const stackM = Math.min(mpr.bottom, md.r.bottom) <= Math.max(mpr.top, md.r.top) + 1 && mpr.bottom <= md.r.top + 1;
+                    const stackR = Math.min(rpr.bottom, rd.r.bottom) <= Math.max(rpr.top, rd.r.top) + 1 && rpr.bottom <= rd.r.top + 1;
+                    if (stackM && stackR && Math.abs((md.r.top - mpr.bottom) - (rd.r.top - rpr.bottom)) < 0.8) {
+                      skipY = true;
+                    }
+                  }
+                }
+                if (!skipY) {
+                  pushIssue('module-offset', md.el, md.r, 'y|' + pKey, { axis: 'y', delta: round1(dy), ref: refSel });
+                }
+              }
+            }
             if (ddh >= 0.8 && ddh <= 6) {
               pushIssue('height-mismatch', md.el, md.r, pKey, { delta: round1(ddh), ref: refSel });
             }
