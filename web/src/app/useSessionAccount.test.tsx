@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import type { AccountList, PriceTable, SessionSummary } from '@cosyee/shared';
+import type { AccountList, PriceTable, SessionSummary, StopInfo } from '@cosyee/shared';
 import { useSessionAccount, type UseSessionAccountArgs } from './useSessionAccount';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -129,6 +129,46 @@ describe('useSessionAccount: accountMissing 自动弹框与拦截重开', () => 
     render({ ...baseArgs, current: missing });
     await flush();
     expect(document.querySelector('[role="dialog"]')).not.toBeNull();
+  });
+
+  it('停止提示条选「切换账号执行」后点立即执行：弹出切换账号框并默认选中建议账号', async () => {
+    const accounts = sampleAccounts([
+      { id: 'default', name: 'Main', active: true },
+      { id: 'b1', name: 'Backup' },
+    ]);
+    const stop: StopInfo = {
+      kind: 'rate_limit',
+      reason: 'limit',
+      attempts: 0,
+      state: 'waiting',
+      retryAt: Date.now() + 600_000,
+      at: Date.now(),
+      account: 'default',
+      suggest: { account: 'b1', remainPct: 80 },
+      onReset: 'switch',
+    };
+    const cur = sampleSession({ id: 's1', account: 'default' });
+    render({
+      accounts,
+      current: cur,
+      view: { id: 's1', accountSwitch: null, stop },
+      running: false,
+      pricing: emptyPricing,
+      findSession: () => cur,
+    });
+    await flush();
+    expect(latestApi!.stopHandoff?.onSwitchNow).toBeTruthy();
+    expect(latestApi!.stopHandoff?.switchSummary).toContain('Backup');
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    act(() => { latestApi!.stopHandoff!.onSwitchNow!(); });
+    await flush();
+    const dlg = document.querySelector('[role="dialog"]');
+    expect(dlg).not.toBeNull();
+    expect(dlg!.textContent).toContain('切换执行账号');
+    // 建议账号排在最前且已选中，框里能直接点「立即执行」换号重跑
+    const picked = dlg!.querySelector('.cz-swacct__opt.is-selected');
+    expect(picked?.textContent).toContain('Backup');
+    expect([...dlg!.querySelectorAll('button')].some((b) => b.textContent === '立即执行')).toBe(true);
   });
 
   it('隐藏后的 default 被绑定时也显示「已移除的账号」而非「默认账号」', async () => {
