@@ -223,6 +223,54 @@ describe('Runner 回合状态机', () => {
     expect(r.status).toBe('idle');
     expect(log.events).toHaveLength(3);
     expect(r.snapshot().events).toHaveLength(0);
+    // 同时按 CLI 实际模式兜底同步
+    expect(log.modes).toEqual(['plan']);
+  });
+
+  it('CLI system/status.permissionMode 兜底同步：plan 只触发一次，退出 plan 回 auto', () => {
+    const { r, anyR, log } = make();
+    r.handleMessage(init);
+    const status = (mode: string, extra: Json = {}) => ({ type: 'system', subtype: 'status', status: null, permissionMode: mode, ...extra });
+    r.handleMessage(status('plan'));
+    expect(anyR.applied.permissionMode).toBe('plan');
+    expect(anyR.handoffNoted).toBe(true);
+    expect(log.modes).toEqual(['plan']);
+    r.handleMessage(status('plan'));
+    expect(log.modes).toEqual(['plan']);
+    r.handleMessage(status('bypassPermissions'));
+    expect(anyR.applied.permissionMode).toBe('auto');
+    expect(anyR.handoffNoted).toBe(false);
+    expect(log.modes).toEqual(['plan', 'auto']);
+    // 已是 auto 时 default / acceptEdits 不再触发
+    r.handleMessage(status('default'));
+    r.handleMessage(status('acceptEdits'));
+    expect(log.modes).toEqual(['plan', 'auto']);
+  });
+
+  it('CLI status 同步忽略子代理 status、缺字段的 status 和 set_permission_mode 回显', async () => {
+    const { r, anyR, writes, log } = make();
+    r.handleMessage(init);
+    r.handleMessage({ type: 'system', subtype: 'status', status: null, permissionMode: 'plan', parent_tool_use_id: 'tu_p' });
+    r.handleMessage({ type: 'system', subtype: 'status', status: 'compacting' });
+    expect(log.modes).toEqual([]);
+    // 手动切 plan：请求进行中收到回显不处理，回应后 applied=plan，也不发 onMode
+    r.setConfig({ ...cfg, permissionMode: 'plan' });
+    await flush();
+    expect(writes.at(-1)).toMatchObject({ request: { subtype: 'set_permission_mode', mode: 'plan' } });
+    r.handleMessage({ type: 'system', subtype: 'status', status: null, permissionMode: 'plan' });
+    expect(log.modes).toEqual([]);
+    respond(r, writes, 'set_permission_mode', { mode: 'plan' });
+    await flush();
+    expect(anyR.applied.permissionMode).toBe('plan');
+    expect(anyR.modeRequests).toBe(0);
+    // 手动切回 auto：回显 bypassPermissions 同样不处理
+    r.setConfig({ ...cfg, permissionMode: 'auto' });
+    await flush();
+    r.handleMessage({ type: 'system', subtype: 'status', status: null, permissionMode: 'bypassPermissions' });
+    respond(r, writes, 'set_permission_mode', { mode: 'bypassPermissions' });
+    await flush();
+    expect(anyR.applied.permissionMode).toBe('auto');
+    expect(log.modes).toEqual([]);
   });
 
   it('starting 状态下第一个事件切到 running', () => {

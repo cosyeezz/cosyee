@@ -19,7 +19,9 @@ paths:
   - `onCanUseTool` 将 `EnterPlanMode` 转为 `PendingPrompt` 的 `kind: 'enterPlan'`，持久化到 `PromptStore`（重启后恢复为 `stale: true` 并由 `formatStalePromptReply` 续接）。
   - 用户确认（`PromptReply` `{ kind: 'enterPlan' }`）：`runner.reply` 返回 `allow`，设置 `applied.permissionMode = 'plan'`、`handoffNoted = true`、`addPendingNote(HANDOFF_BLOCK)`（同轮 `PostToolUse` 注入交接要求），并触发 `hooks.onMode('plan')`。
   - 用户拒绝（`{ kind: 'declinePlan', feedback? }`）：返回 `deny` 与英文提示让模型继续普通文字讨论；带 `feedback` 时原话附在拒绝消息里（含 `@"路径"` 时提示模型自己读）；stale 时 `feedback` 直接作为续接消息。主会话中断时与其它待回应请求一样自动拒绝。
-  - `manager` 收到 `onMode`（或 stale `enterPlan` 确认）后更新 `configs` 并向订阅客户端广播 `{ t: 'mode', sessionId, permissionMode }`。
+  - `manager` 收到 `onMode`（或 stale `enterPlan` 确认）后更新 `configs` 并向订阅客户端广播 `{ t: 'mode', sessionId, permissionMode }`，同时 `changed(cwd)` 广播 `sessions.changed`，让会话列表 / 阶段会话摘要里的 `config` 同步刷新。
+  - **模式兜底同步**：`runner.handleMessage` 读取 CLI 主线程 `system/status.permissionMode`（`syncCliMode`），与 `applied` 不一致时同步：`plan` 走 `enterPlanMode()`，其它值（`bypassPermissions` / `default` / `acceptEdits`）在当前为 plan 时切回 auto 并 `onMode('auto')`。自己发起的 `set_permission_mode`（`applyConfig` 与批准计划后的切换）期间用 `modeRequests` 计数屏蔽回显；带 `parent_tool_use_id` 的子代理 status 忽略。
+  - **订阅快照补发 mode**：`manager.subscribe` 在 `status` 之后补发 `{ t: 'mode' }`（取 `configs` 或 runner 配置，无记录不发），刷新 / 重连 / 第二个窗口 / 重新打开会话时恢复输入框模式标签。
 - **前端（`MainApp.tsx` / `sessionConfig.ts` / `PromptPanel.tsx`）**：
   - `MainApp` 收到 `t: 'mode'` 调用 `applyServerMode` 更新当前会话输入框 `config` 或其它会话的 `configs.current` 缓存（不回发 `t: 'config'`）。
   - `PromptPanel` 复用计划卡/提问卡样式渲染 `EnterPlanCard`（「进入计划模式？」+ 可选说明 +「继续讨论」/「进入计划模式」），600px 以下沿用 `.cz-prompt__btns` 等分不换行。

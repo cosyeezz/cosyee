@@ -109,7 +109,25 @@ describe('Manager prompt.reply 回执', () => {
     (runner as any).hooks.onMode('plan');
 
     expect(configs.get(SID)?.permissionMode).toBe('plan');
-    expect(received).toEqual([{ t: 'mode', sessionId: SID, permissionMode: 'plan' }]);
-    expect(otherReceived).toEqual([]);
+    // 订阅者收到 mode；所有客户端收到 sessions.changed（会话列表 / 阶段摘要里的 config 同步刷新）
+    expect(received).toEqual([
+      { t: 'mode', sessionId: SID, permissionMode: 'plan' },
+      { t: 'sessions.changed', cwd: dir },
+    ]);
+    expect(otherReceived).toEqual([{ t: 'sessions.changed', cwd: dir }]);
+  });
+
+  it('订阅快照：服务端有模式记录时补发 { t: mode }，没有记录时不发', async () => {
+    const { m, client, received, configs } = setup({ hasRunner: false });
+    m.handle(client, { t: 'subscribe', sessionId: SID });
+    await vi.waitFor(() => expect(received.some((x) => x.t === 'prompts')).toBe(true));
+    const idx = received.findIndex((x) => x.t === 'status');
+    expect(received[idx + 1]).toEqual({ t: 'mode', sessionId: SID, permissionMode: 'plan' });
+
+    received.length = 0;
+    configs.delete(SID);
+    m.handle(client, { t: 'subscribe', sessionId: SID });
+    await vi.waitFor(() => expect(received.some((x) => x.t === 'prompts')).toBe(true));
+    expect(received.some((x) => x.t === 'mode')).toBe(false);
   });
 });

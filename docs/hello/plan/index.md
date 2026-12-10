@@ -1,2 +1,2 @@
-- 模型主动进入计划模式：PreToolUse(EnterPlanMode) 确认卡、模式同步与交接提示注入 → enter-plan.md
+- 模型主动进入计划模式：PreToolUse(EnterPlanMode) 确认卡、模式同步（含 CLI status 模式兜底同步、订阅快照补发 mode）与交接提示注入 → enter-plan.md
 - 意图确认、讨论定稿与计划卡倒计时：confirm_intent、record_decision、DecisionStore、prompt.hold 与自动通过 → intent-and-decisions.md

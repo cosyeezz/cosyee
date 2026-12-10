@@ -636,6 +636,8 @@ export class Runner {
   private readonly promptCountdown?: () => PromptCountdownSettings;
   /** 本用户轮是否已通过一次 confirm_intent（confirmed / timeout / corrected）；收到新用户消息时清零 */
   private intentPassedThisTurn = false;
+  /** 进行中的 set_permission_mode 请求数；>0 时忽略 CLI 回显的 system/status.permissionMode */
+  private modeRequests = 0;
   /** 等待用户确认/纠正/超时/中断的 confirm_intent 调用 */
   private intentWaiters = new Map<
     string,
@@ -1754,8 +1756,13 @@ export class Runner {
       changed = true;
     }
     if ((config.permissionMode ?? 'auto') !== (cur.permissionMode ?? 'auto')) {
-      await this.control.request('set_permission_mode', { mode: cliPermissionMode(config.permissionMode) });
-      cur.permissionMode = config.permissionMode;
+      this.modeRequests++;
+      try {
+        await this.control.request('set_permission_mode', { mode: cliPermissionMode(config.permissionMode) });
+        cur.permissionMode = config.permissionMode;
+      } finally {
+        this.modeRequests--;
+      }
     }
     const flags: Json = {};
     if (config.effort !== cur.effort) flags.effortLevel = config.effort;
@@ -1930,6 +1937,21 @@ export class Runner {
     for (const [id, waiter] of entries) {
       this.clearPromptCountdown(id);
       waiter({ outcome: 'cancelled' });
+    }
+  }
+
+  /**
+   * 以 CLI 主线程 system/status.permissionMode 为准兜底同步模式：覆盖钩子之外进入 / 退出 plan 的路径。
+   * 自己发起的 set_permission_mode 进行中时不处理（那是回显，applied 由请求方负责更新）。
+   */
+  private syncCliMode(cliMode: unknown): void {
+    if (typeof cliMode !== 'string' || this.modeRequests > 0) return;
+    if (cliMode === 'plan') {
+      this.enterPlanMode();
+    } else if ((this.applied.permissionMode ?? 'auto') === 'plan') {
+      this.applied.permissionMode = 'auto';
+      this.handoffNoted = false;
+      this.hooks.onMode?.('auto');
     }
   }
 
@@ -2429,7 +2451,15 @@ export class Runner {
       this.handoffNoted = false;
       this.addPendingNote(PLAN_APPROVED_NOTE);
       this.chain = this.chain
-        .then(() => (this.alive ? this.control.request('set_permission_mode', { mode: 'bypassPermissions' }).then(() => undefined) : undefined))
+        .then(async () => {
+          if (!this.alive) return;
+          this.modeRequests++;
+          try {
+            await this.control.request('set_permission_mode', { mode: 'bypassPermissions' });
+          } finally {
+            this.modeRequests--;
+          }
+        })
         .catch((e) => console.warn(`[runner ${this.sessionId.slice(0, 8)}] 切换权限模式失败:`, e instanceof Error ? e.message : e));
     } else if (switchToPlan) {
       this.enterPlanMode();
@@ -2689,6 +2719,8 @@ export class Runner {
         this._compactedAt = this.now();
         this.turnCompacted = true;
         this.advisor?.observeCompact();
+      } else if (msg.subtype === 'status' && !msg.parent_tool_use_id) {
+        this.syncCliMode(msg.permissionMode);
       }
       this.trackTasks(msg);
     }
