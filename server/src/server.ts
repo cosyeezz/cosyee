@@ -246,6 +246,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   const webDist = opts.webDist === undefined ? findWebDist() : opts.webDist;
 
   const store = new StateStore(opts.stateFile);
+  store.inheritStageOrigins();
   setDelegateTuning(store.getDelegateTuning());
   const setMessageOrigin = (origins: typeof store.state.sendOrigins, newId: string, fromId: string) => {
     delete origins[newId];

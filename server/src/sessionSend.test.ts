@@ -123,4 +123,41 @@ describe('Manager.deliverSessionMessage', () => {
     expect(await manager.cwdOfSession('../x')).toBeNull();
     expect(await manager.cwdOfSession('77777777-7777-4777-8777-777777777777')).toBeNull();
   });
+
+  it('源会话已登记为 Skill 阶段会话时，send 新建继承登记并切阶段指针，且在 onSessionCreated 之前生效', async () => {
+    const store2 = new StateStore(path.join(dir, 'state-stage-send.json'));
+    const mark = { target: 'skill:cosyee:ui-design', stage: 'struct' as const };
+    store2.setSkillOptSession(TO, mark);
+    const dots2 = new DotState(store2);
+    const onStageSessionContinued = vi.fn(() => true);
+    const addedWorkspaces: string[] = [];
+    const mgr = new Manager({
+      dots: dots2,
+      store: store2,
+      sessions: new Sessions(dots2),
+      claudePath: 'node',
+      plans: { upsert: () => {}, get: () => undefined, setOrigin: () => {}, setSendOrigin: () => {}, forget: () => {} },
+      evolve: { onStageSessionContinued } as any,
+      onSessionCreated: (id, cwd) => {
+        // 模拟 server.ts：已登记为阶段会话时跳过加入工作区
+        if (store2.getSkillOptSession(id)) return;
+        addedWorkspaces.push(cwd);
+      },
+    });
+    vi.spyOn(mgr as unknown as { sendInternal: (...a: unknown[]) => void }, 'sendInternal').mockImplementation(() => {});
+
+    const newId = '88888888-8888-4888-8888-888888888888';
+    const res = await mgr.deliverSessionMessage({
+      toId: newId,
+      text: '继续执行',
+      msgId: randomUUID(),
+      mode: 'next',
+      createCwd: dir,
+      sendFrom: TO,
+    });
+    expect(res).toBe('ok');
+    expect(store2.getSkillOptSession(newId)).toEqual(mark);
+    expect(onStageSessionContinued).toHaveBeenCalledWith(TO, newId, mark, dir);
+    expect(addedWorkspaces).toEqual([]);
+  });
 });

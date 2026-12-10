@@ -1833,6 +1833,7 @@ export class Manager {
       if (from && isSafeId(from) && from !== p.toId) {
         if (p.handoff) this.plans?.setHandoffOrigin?.(p.toId, from);
         else this.plans?.setSendOrigin?.(p.toId, from);
+        this.inheritStageSession(from, p.toId, cwd!, true);
       }
       try {
         this.onSessionCreated?.(p.toId, cwd!);
@@ -4395,6 +4396,15 @@ export class Manager {
     if (this.dots.viewed(id)) this.changed(normalizeDir(cwd));
   }
 
+  /** 源会话是自我优化 Skill 阶段会话时，让派生会话继承隐藏标记；movePointer=true 时把阶段指针与活跃跟踪切到新会话 */
+  private inheritStageSession(fromId: string, toId: string, cwd: string, movePointer: boolean): boolean {
+    const mark = this.store?.getSkillOptSession(fromId);
+    if (!mark) return false;
+    this.store!.setSkillOptSession(toId, mark);
+    if (movePointer) this.evolve?.onStageSessionContinued(fromId, toId, mark, cwd);
+    return true;
+  }
+
   // ───────────── 分支（fork） ─────────────
 
   /**
@@ -4408,6 +4418,7 @@ export class Manager {
     const srcAccountId = this.runners.get(id)?.accountId ?? this.accounts?.resolve(id).id ?? null;
     const res = await this.sessions.fork(id, dir, targetId);
     this.forks?.set(res.sessionId, dir, id);
+    this.inheritStageSession(id, res.sessionId, dir, false);
     this.profiles.bind(res.sessionId, srcProfileId);
     if (this.accounts && srcAccountId) this.accounts.bind(res.sessionId, srcAccountId);
     // 新开的分支会话自动置顶
@@ -4483,6 +4494,7 @@ export class Manager {
       sessionId: id,
       ...(prompt.toolUseId ? { toolUseId: prompt.toolUseId } : {}),
     });
+    this.inheritStageSession(id, newId, cwd, true);
     this.dots.clearInflight(id);
     const unpinned = !!this.pins && this.pins.kind(id) !== 'manual';
     if (unpinned) this.pins!.clear(id);

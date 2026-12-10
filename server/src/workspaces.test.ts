@@ -435,4 +435,45 @@ describe('账号级委派并发上限清洗与存储', () => {
       }),
     ).toBeNull();
   });
+
+  it('StateStore.inheritStageOrigins：按 planOrigins / handoffOrigins / sendOrigins 链式补登记并落盘', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-stage-origins-'));
+    try {
+      const file = path.join(dir, 'state-stage-origins.json');
+      const a = '11111111-1111-4111-8111-111111111111';
+      const b = '22222222-2222-4222-8222-222222222222';
+      const c = '33333333-3333-4333-8333-333333333333';
+      const d = '44444444-4444-4444-8444-444444444444';
+      const e = '55555555-5555-4555-8555-555555555555';
+      const other = '66666666-6666-4666-8666-666666666666';
+      const mark = { target: 'skill:cosyee:ui-design', stage: 'struct' as const };
+      fs.writeFileSync(
+        file,
+        JSON.stringify({
+          skillOptSessions: { [a]: mark },
+          planOrigins: { [b]: { sessionId: a } },
+          handoffOrigins: { [c]: { sessionId: b } },
+          sendOrigins: { [d]: { sessionId: c }, [e]: { sessionId: other } },
+        }),
+      );
+
+      const store = new StateStore(file);
+      expect(store.inheritStageOrigins()).toBe(3);
+      expect(store.getSkillOptSession(b)).toEqual(mark);
+      expect(store.getSkillOptSession(c)).toEqual(mark);
+      expect(store.getSkillOptSession(d)).toEqual(mark);
+      expect(store.getSkillOptSession(e)).toBeUndefined();
+      // 幂等：再跑不再新增
+      expect(store.inheritStageOrigins()).toBe(0);
+      await store.idle();
+
+      const reloaded = new StateStore(file);
+      expect(reloaded.getSkillOptSession(b)).toEqual(mark);
+      expect(reloaded.getSkillOptSession(c)).toEqual(mark);
+      expect(reloaded.getSkillOptSession(d)).toEqual(mark);
+      expect(reloaded.getSkillOptSession(e)).toBeUndefined();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

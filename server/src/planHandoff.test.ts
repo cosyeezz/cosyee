@@ -337,6 +337,74 @@ describe('Manager 计划记录与 planHandoff 状态/置顶联动', () => {
     pins.dispose();
   });
 
+  it('planHandoff / fork：源会话为 Skill 阶段会话时继承登记且不 autoPin，planHandoff 切指针而 fork 不切', async () => {
+    const stateStore = new StateStore(path.join(dir, 'state-stage.json'));
+    const mark = { target: 'skill:cosyee:ui-design', stage: 'struct' as const };
+    stateStore.setSkillOptSession(SID, mark);
+    const dots = new DotState(stateStore);
+    const pins = new Pins(stateStore, {
+      now: () => now,
+      hasStatus: (id) => dots.dot(id) !== null,
+      isPeer: (id) => !!stateStore.getSkillOptSession(id),
+    });
+    const planMem = createPlanStore();
+    const order: string[] = [];
+    const continued: Array<{ from: string; to: string; mark: typeof mark; cwd: string }> = [];
+    const forkedId = '99999999-9999-4999-8999-999999999999';
+    const m = new Manager({
+      dots,
+      store: stateStore,
+      pins,
+      plans: planMem.store,
+      evolve: {
+        onStageSessionContinued: (from: string, to: string, mk: typeof mark, cwd: string) => {
+          order.push('continued');
+          continued.push({ from, to, mark: mk, cwd });
+          return true;
+        },
+      } as any,
+      now: () => now,
+      sessions: {
+        findCwd: async () => dir,
+        locate: async () => ({ file: path.join(dir, 's.jsonl') }),
+        fork: async () => ({ sessionId: forkedId }),
+      } as any,
+    } as any);
+    const anyM = m as any;
+    const planPrompt: PendingPrompt = { kind: 'plan', id: 'req_stage', toolUseId: 'tu_s', at: 1, plan: '# 阶段计划' };
+    let prompts = [planPrompt];
+    const fake = {
+      sessionId: SID,
+      cwd: dir,
+      accountId: 'acc1',
+      status: 'running',
+      alive: true,
+      config: { model: 'opus', effort: 'high', permissionMode: 'plan' },
+      promptItems: () => prompts,
+      interrupt() {
+        order.push('interrupt');
+        prompts = [];
+      },
+    };
+    anyM.runners.set(SID, fake);
+    anyM.cwdOf.set(SID, dir);
+    anyM.sendInternal = () => {};
+
+    const { sessionId: newId } = await m.planHandoff(SID, 'req_stage');
+    expect(stateStore.getSkillOptSession(newId)).toEqual(mark);
+    expect(pins.kind(newId)).toBeNull();
+    expect(continued).toEqual([{ from: SID, to: newId, mark, cwd: dir }]);
+    expect(order).toEqual(['continued', 'interrupt']);
+
+    // fork 同样继承阶段登记且不 autoPin，但不切阶段指针
+    const forkRes = await m.fork(SID, dir);
+    expect(forkRes.sessionId).toBe(forkedId);
+    expect(stateStore.getSkillOptSession(forkedId)).toEqual(mark);
+    expect(pins.kind(forkedId)).toBeNull();
+    expect(continued).toHaveLength(1);
+    pins.dispose();
+  });
+
   it('Sessions.placeholder 透出 plan / planHandoffs / planFrom / persistent，为空时不带字段', () => {
     const stateStore = new StateStore(path.join(dir, 'state-sess.json'));
     const dots = new DotState(stateStore);

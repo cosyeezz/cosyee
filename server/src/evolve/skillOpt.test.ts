@@ -718,4 +718,21 @@ describe('SkillOptStore 五阶段状态、锁、过期与写回', () => {
     expect(vEff3.stages.effect.prevEffect).toEqual(eff1);
     expect(vEff3.stages.effect.effect).toEqual(eff3);
   });
+
+  it('adoptContinuedSession：切换活跃跟踪与阶段会话指针，原会话空闲不误标 issue，新会话空闲才标', () => {
+    const target = 'skill:cosyee:browser';
+    store.markStarted(target, 'struct', 'sess-a', '/dir/a');
+    expect(store.adoptContinuedSession('sess-a', 'sess-b', { target, stage: 'struct' }, '/dir/b')).toBe(true);
+
+    // 原会话被中断回空闲时不误标 issue
+    expect(store.onSessionIdle('sess-a')).toBe(false);
+    const mid = store.getView(target);
+    expect(mid.view.struct).toBe('run');
+    expect(mid.stages.struct.sessionId).toBe('sess-b');
+    expect(mid.stages.struct.sessionCwd).toBe('/dir/b');
+
+    // 新会话未写回结果即空闲时才标 issue
+    expect(store.onSessionIdle('sess-b')).toBe(true);
+    expect(store.getView(target).view.struct).toBe('issue');
+  });
 });

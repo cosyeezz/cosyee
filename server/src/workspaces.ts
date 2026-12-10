@@ -1426,6 +1426,31 @@ export class StateStore {
     return true;
   }
 
+  /** 启动补登记：按 planOrigins / handoffOrigins / sendOrigins 链式补齐从阶段会话派生的隐藏会话（不动阶段指针） */
+  inheritStageOrigins(): number {
+    const map = this.data.skillOptSessions;
+    if (!map) return 0;
+    const origins = [this.data.planOrigins, this.data.handoffOrigins, this.data.sendOrigins];
+    let added = 0;
+    let progress = true;
+    while (progress) {
+      progress = false;
+      for (const table of origins) {
+        if (!table) continue;
+        for (const [newId, rec] of Object.entries(table)) {
+          if (!rec || map[newId] || !isSafeId(newId)) continue;
+          const mark = map[rec.sessionId];
+          if (!mark) continue;
+          map[newId] = { target: mark.target, stage: mark.stage };
+          added++;
+          progress = true;
+        }
+      }
+    }
+    if (added > 0) this.save();
+    return added;
+  }
+
   /** 检查 state.json 里是否存在以该会话 id 为键的残留记录（不含回收站 deleted） */
   hasSessionState(id: string): boolean {
     const st = this.data;
