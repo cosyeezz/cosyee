@@ -34,7 +34,7 @@ import type {
 } from './twofa/types';
 import type { CheckinAccount, CheckinOverview } from './checkin/types';
 import type { MailAccount, MailAccountInput, MailListResponse, MailMessage, MailPreset, MailTestResult } from '@cosyee/shared';
-import type { AddressCountry, AddressGenerateInput, AddressRecord } from '@cosyee/shared';
+import type { AddressCountry, AddressGenerateInput, AddressPlaceList, AddressRecord } from '@cosyee/shared';
 import { HISTORY_PAGE_TURNS } from './historyCache';
 
 export { HISTORY_PAGE_TURNS };
@@ -556,6 +556,12 @@ export const api = {
   mailRemoveAccount: (id: string) => req<{ ok: true }>('DELETE', `/api/mail/accounts/${encodeURIComponent(id)}`),
   /** 工具箱「测试地址」：国家下拉（脚本内置表） */
   addressCountries: () => req<AddressCountry[]>('GET', '/api/address/countries'),
+  /** 工具箱「测试地址」：离线地名表的地区列表（美国带免税标记）；给 region 时附带该地区城市 */
+  addressPlaces: (iso2: string, region?: string) => {
+    const p: Record<string, string> = { iso2 };
+    if (region) p.region = region;
+    return req<AddressPlaceList>('GET', `/api/address/places?${new URLSearchParams(p).toString()}`);
+  },
   /** 工具箱「测试地址」：生成 1..3 条真实住宅地址 + 同地域风格姓名 + 可选临时邮箱 */
   addressGenerate: (input: AddressGenerateInput) =>
     req<{ ok: true; items: AddressRecord[] }>('POST', '/api/address/generate', input),

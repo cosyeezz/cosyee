@@ -4,11 +4,14 @@
 只使用 Python 标准库。所有输出强制 UTF-8（兼容 Windows 控制台）。
 """
 import argparse
+import hashlib
 import json
+import os
 import random
 import re
 import string
 import sys
+import tempfile
 import time
 import unicodedata
 import urllib.error
@@ -108,6 +111,9 @@ def _nominatim_wait():
 
 
 def nominatim_get(path, params, timeout):
+    cached = _cache_read(path, params)
+    if cached is not None:
+        return cached
     url = f"{NOMINATIM_BASE}{path}?{urllib.parse.urlencode(params)}"
     last_err = None
     for attempt in range(3):
@@ -122,7 +128,9 @@ def nominatim_get(path, params, timeout):
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 raw = resp.read().decode("utf-8", errors="replace")
-                return json.loads(raw)
+                data = json.loads(raw)
+                _cache_write(path, params, data)
+                return data
         except urllib.error.HTTPError as e:
             last_err = f"HTTP {e.code}"
             if e.code in (429, 500, 502, 503, 504) and attempt < 2:
@@ -142,8 +150,101 @@ def nominatim_get(path, params, timeout):
     raise RuntimeError(f"Nominatim 请求失败 ({last_err})")
 
 
+# ───── 本地缓存：Nominatim 的结果落一份到磁盘，同样的查询不再重复联网 ─────
+# 公共实例限速 1 req/s，且数据变化很慢；默认 30 天过期。
+CACHE_TTL_S = 30 * 24 * 3600
+CACHE_DIR = os.environ.get("ADDRESS_CACHE_DIR", "").strip()
+CACHE_OFF = False
+
+# 离线地名表：默认取脚本同目录的 places.json.gz，服务端用 --places / 环境变量指到随包数据
+PLACES_PATH = os.environ.get("ADDRESS_PLACES", "").strip() or os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "places.json.gz"
+)
+
+
+def _cache_path(path, params):
+    sig = json.dumps([path, sorted((k, v) for k, v in params.items())], ensure_ascii=False, sort_keys=True)
+    name = hashlib.sha1(sig.encode("utf-8")).hexdigest()[:32]
+    return os.path.join(CACHE_DIR, name + ".json")
+
+
+def _cache_read(path, params):
+    if CACHE_OFF or not CACHE_DIR:
+        return None
+    try:
+        with open(_cache_path(path, params), "r", encoding="utf-8") as f:
+            item = json.load(f)
+        if time.time() - float(item.get("at") or 0) > CACHE_TTL_S:
+            return None
+        return item.get("data")
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def _cache_write(path, params, data):
+    if CACHE_OFF or not CACHE_DIR:
+        return
+    try:
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        full = _cache_path(path, params)
+        fd, tmp = tempfile.mkstemp(dir=CACHE_DIR, prefix=".tmp-", suffix=".json")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump({"at": time.time(), "data": data}, f, ensure_ascii=False)
+        os.replace(tmp, full)
+    except (OSError, ValueError):
+        try:
+            os.remove(tmp)
+        except (OSError, NameError):
+            pass
+
+
 def _has_cjk(text):
     return bool(re.search(r"[\u4e00-\u9fff\u3040-\u30ff]", text or ""))
+
+
+# ───── 离线地名表（places.json.gz）：只选国家时从这里自动挑地区 + 城市 ─────
+def _load_places():
+    """\u8fd4\u56de {countries: {iso2: {regions: {code: name}, cities: [[code, name, pop, aliases], ...]}}} \u6216 None\u3002"""
+    if not PLACES_PATH:
+        return None
+    try:
+        import gzip
+
+        with gzip.open(PLACES_PATH, "rt", encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError, ImportError):
+        return None
+
+
+def auto_place(country_info, seed=None):
+    """\u56fd\u5bb6\u6ca1\u7ed9\u5730\u533a\u4e5f\u6ca1\u7ed9\u57ce\u5e02\u65f6\uff0c\u4ece\u79bb\u7ebf\u8868\u6311\u4e00\u4e2a\u4eba\u53e3\u6700\u591a\u7684\u5730\u533a\u53ca\u5176\u6700\u5927\u57ce\u5e02\u3002
+    \u8fd4\u56de (region, city)\uff1b\u6ca1\u6709\u6570\u636e\u8fd4\u56de ("", "")\u3002"""
+    data = _load_places()
+    entry = (data or {}).get("countries", {}).get(country_info.get("iso2") or "")
+    if not entry:
+        return "", ""
+    regions = entry.get("regions") or {}
+    cities = entry.get("cities") or []
+    by_code = {}
+    for item in cities:
+        try:
+            code, name = str(item[0]), str(item[1])
+            pop = int(item[2] or 0)
+        except (IndexError, TypeError, ValueError):
+            continue
+        if code and name and code not in by_code:
+            by_code[code] = (name, pop)
+    # \u53ea\u6311\u6709\u4eba\u53e3\u57ce\u5e02\u7684\u4e00\u7ea7\u884c\u653f\u533a\uff0c\u6309\u8be5\u533a\u6700\u5927\u57ce\u5e02\u7684\u4eba\u53e3\u6392\u5e8f\uff0c\u968f\u673a\u5728\u524d\u51e0\u91cc\u9009\uff0c\u907f\u514d\u6bcf\u6b21\u90fd\u662f\u540c\u4e00\u4e2a\u5dde
+    candidates = sorted(
+        ((name, by_code[code][0], by_code[code][1]) for code, name in regions.items() if code in by_code),
+        key=lambda x: x[2],
+        reverse=True,
+    )
+    if not candidates:
+        return "", ""
+    top = candidates[:3]
+    name, city, _ = (seed or random).choice(top)
+    return name, city
 
 
 def _country_query_token(country_info, region, city):
@@ -207,32 +308,44 @@ def _is_country_feature(item, iso2):
     return not any(addr.get(k) for k in ("city", "town", "village", "state", "province", "county", "suburb"))
 
 
+CITY_ADDRESSTYPES = {"city", "town", "village", "municipality", "administrative"}
+
+
 def resolve_place(country_info, region, city, timeout):
     c_tok = _country_query_token(country_info, region, city)
-    queries = []
+    c_struct = country_info["en"] if country_info["matched"] else country_info["raw"]
+
+    # 按顺序构造查询：(params_dict, has_city_for_viewbox)
+    # 注意 Nominatim 不允许 q 与结构化参数（city/state/country）混用。
+    attempts = []
     if city and region:
-        queries.append(f"{city} {region} {c_tok}")
+        attempts.append(({"city": city, "state": region, "country": c_struct}, True))
+    if region and not city:
+        attempts.append(({"state": region, "country": c_struct}, False))
+    if city and region:
+        attempts.append(({"q": f"{city} {region} {c_tok}"}, True))
     if city:
-        queries.append(f"{city} {c_tok}")
+        attempts.append(({"q": f"{city} {c_tok}"}, True))
+    if region and city:
+        attempts.append(({"state": region, "country": c_struct}, False))
     if region:
-        queries.append(f"{region} {c_tok}")
-    if not queries:
-        queries.append(c_tok)
-    else:
-        queries.append(c_tok)
+        attempts.append(({"q": f"{region} {c_tok}"}, False))
+    attempts.append(({"q": c_tok}, False))
 
     seen = set()
     accept_codes = country_codes_accept(country_info["iso2"])
-    for q in queries:
-        q = q.strip()
-        if not q or q in seen:
+    reg_low = region.strip().lower() if region else ""
+    for base_params, has_city in attempts:
+        cleaned = {k: v.strip() for k, v in base_params.items() if v and v.strip()}
+        if not cleaned:
             continue
-        seen.add(q)
-        results = nominatim_get(
-            "/search",
-            {"q": q, "format": "jsonv2", "addressdetails": "1", "limit": "3"},
-            timeout,
-        )
+        sig = tuple(sorted(cleaned.items()))
+        if sig in seen:
+            continue
+        seen.add(sig)
+        params = dict(cleaned)
+        params.update({"format": "jsonv2", "addressdetails": "1", "limit": "5"})
+        results = nominatim_get("/search", params, timeout)
         if not isinstance(results, list):
             continue
         for item in results:
@@ -249,10 +362,29 @@ def resolve_place(country_info, region, city, timeout):
             cat = (item.get("category") or "").lower()
             if cat in ("amenity", "shop", "tourism", "office", "leisure", "healthcare", "craft", "historic"):
                 continue
-            # 请求了城市/州时，要求结果里的 state 与 region 对得上，避免同名地名（如拉斯维加斯的 New York 酒店）
-            if region and addr.get("state") and region.strip().lower() not in str(addr.get("state")).lower() and str(addr.get("state")).lower() not in region.strip().lower():
-                continue
-            return item, _build_viewbox(item, has_city=bool(city))
+            # 请求了州/省时校验 state；若 display_name 包含 region，或是同国家城市级行政区（如德国 Bayern vs Bavaria、英国 England vs Cambridgeshire），也接受
+            if reg_low:
+                state_val = str(addr.get("state") or "").lower()
+                display_low = str(item.get("display_name") or "").lower()
+                addresstype = (item.get("addresstype") or "").lower()
+                try:
+                    place_rank = int(item.get("place_rank") or 0)
+                except (TypeError, ValueError):
+                    place_rank = 0
+                state_ok = (
+                    not state_val
+                    or reg_low in state_val
+                    or state_val in reg_low
+                    or reg_low in display_low
+                    or (
+                        addresstype in CITY_ADDRESSTYPES
+                        and place_rank >= 10
+                        and (not accept_codes or not cc or cc in accept_codes)
+                    )
+                )
+                if not state_ok:
+                    continue
+            return item, _build_viewbox(item, has_city=has_city)
     return None, None
 
 
@@ -875,15 +1007,32 @@ def sample_residentials(place, bbox, count, timeout, tokens=(), iso2="", city_to
     picked = []
     taken = set()
 
+    place_addr = place.get("address") or {}
+    place_city = (
+        place_addr.get("city")
+        or place_addr.get("town")
+        or place_addr.get("municipality")
+        or (place.get("name") if city_token else "")
+        or ""
+    ).strip()
+    strict_tokens = []
+    for t in (city_token, place_city):
+        if t and t.lower() not in [x.lower() for x in strict_tokens]:
+            strict_tokens.append(t)
+    area_tokens = list(tokens)
+    for t in (place_city, (place_addr.get("state") or "").strip()):
+        if t and t.lower() not in area_tokens:
+            area_tokens.append(t.lower())
+
     def strict_ok(item):
-        return not city_token or _matches_area(item, [city_token], want_state=city_token)
+        return not strict_tokens or _matches_area(item, strict_tokens, want_state=city_token or place_city)
 
     # 先按严格匹配搜（要求地址里出现完整城市/区名），不够再放宽
     for strict in (True, False):
         for term in terms:
             if len(picked) >= count:
                 break
-            for item in _pick_from_search(term, bbox, want_cc, allowed_cats, tokens if not strict else [], taken, timeout=timeout):
+            for item in _pick_from_search(term, bbox, want_cc, allowed_cats, area_tokens if not strict else [], taken, timeout=timeout):
                 if strict and not strict_ok(item):
                     continue
                 addr = item.get("address") or {}
@@ -1220,6 +1369,9 @@ def parse_args(argv):
     p.add_argument("--name", default="", help="手动指定姓名（不给则按国家随机生成虚构常见姓名）")
     p.add_argument("--gender", choices=["male", "female"], default="", help="姓名性别（默认随机）")
     p.add_argument("--list-countries", action="store_true", help="只打印内置国家表 JSON，不请求网络")
+    p.add_argument("--cache-dir", default="", help="Nominatim 结果本地缓存目录（默认用环境变量 ADDRESS_CACHE_DIR；都为空则缓存到系统临时目录）")
+    p.add_argument("--no-cache", action="store_true", help="不读写本地缓存，每次都联网")
+    p.add_argument("--places", default="", help="离线地名表 places.json.gz 路径（默认用环境变量 ADDRESS_PLACES 或脚本同目录）")
     return p.parse_args(argv)
 
 
@@ -1237,7 +1389,17 @@ def fail(msg, as_json, hint=None):
 
 
 def main(argv=None):
+    global CACHE_DIR, CACHE_OFF, PLACES_PATH
     args = parse_args(argv if argv is not None else sys.argv[1:])
+    if args.cache_dir.strip():
+        CACHE_DIR = args.cache_dir.strip()
+    elif not CACHE_DIR:
+        # 没指定就缓存到系统临时目录的固定子目录：至少同一台机器上的重复查询不用再联网
+        CACHE_DIR = os.path.join(tempfile.gettempdir(), "cosyee-address-cache")
+    if args.no_cache:
+        CACHE_OFF = True
+    if args.places.strip():
+        PLACES_PATH = args.places.strip()
     if args.list_countries:
         table = [{"iso2": c[0], "name": c[2], "aliases": c[3]} for c in COUNTRIES]
         print(json.dumps(table, ensure_ascii=False, indent=2))
@@ -1253,6 +1415,14 @@ def main(argv=None):
         base_warnings.append(f"国家名未在内置表中识别，已按原值交给 Nominatim 尝试: {country_info['raw']}")
 
     try:
+        # 只给国家时先从离线表挑一个地区 + 城市：整国查询 Nominatim 既慢又几乎取不到私人门牌
+        if not args.region.strip() and not args.city.strip():
+            auto_region, auto_city = auto_place(country_info)
+            if auto_region:
+                args.region = auto_region
+                args.city = auto_city
+                base_warnings.append(f"未指定地区，已从离线地名表选取 {auto_region} / {auto_city}")
+
         place, viewbox = resolve_place(country_info, args.region.strip(), args.city.strip(), args.timeout)
         if not place or not viewbox:
             return fail(

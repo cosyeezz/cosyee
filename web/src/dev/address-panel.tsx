@@ -1,7 +1,7 @@
 // 测试地址面板真实组件验收页（?dev=address-panel）
 // 假数据客户端：?scene=ready|slow|error 切换场景，?theme=dark|light 切换主题。
 import { useLayoutEffect, useMemo, useState } from 'react';
-import type { AddressCountry, AddressGenerateInput, AddressRecord } from '@cosyee/shared';
+import type { AddressCountry, AddressGenerateInput, AddressPlaceList, AddressRecord } from '@cosyee/shared';
 import AddressPanel, { type AddressClient } from '../ui/address/AddressPanel';
 
 type Scene = 'ready' | 'result' | 'slow' | 'error';
@@ -20,6 +20,45 @@ const COUNTRIES: AddressCountry[] = [
   { iso2: 'br', name: 'Brazil', aliases: ['巴西'] },
   { iso2: 'ae', name: 'United Arab Emirates', aliases: ['阿联酋'] },
 ];
+
+/** 假地名表：美国覆盖免税州，其余国家只给两三个地区，够验收级联和搜索 */
+const PLACES: Record<string, AddressPlaceList> = {
+  us: {
+    regions: [
+      { code: 'AK', name: 'Alaska', taxFree: true },
+      { code: 'CA', name: 'California' },
+      { code: 'DE', name: 'Delaware', taxFree: true },
+      { code: 'MT', name: 'Montana', taxFree: true },
+      { code: 'NH', name: 'New Hampshire', taxFree: true },
+      { code: 'NY', name: 'New York' },
+      { code: 'OR', name: 'Oregon', taxFree: true },
+      { code: 'TX', name: 'Texas' },
+    ],
+    cities: [],
+  },
+  cn: { regions: [{ code: '11', name: 'Beijing' }, { code: '30', name: 'Guangdong' }, { code: '23', name: 'Shanghai' }], cities: [] },
+  jp: { regions: [{ code: '13', name: 'Tokyo' }, { code: '27', name: 'Osaka' }], cities: [] },
+  de: { regions: [{ code: 'BY', name: 'Bavaria' }, { code: 'BE', name: 'Berlin' }], cities: [] },
+  br: { regions: [{ code: 'SP', name: 'São Paulo' }, { code: 'RJ', name: 'Rio de Janeiro' }], cities: [] },
+  ae: { regions: [{ code: 'DU', name: 'Dubai' }, { code: 'AZ', name: 'Abu Dhabi' }], cities: [] },
+};
+
+const CITIES: Record<string, string[]> = {
+  Texas: ['Houston', 'San Antonio', 'Dallas', 'Austin', 'Fort Worth', 'El Paso'],
+  California: ['Los Angeles', 'San Diego', 'San Jose', 'San Francisco', 'Fresno', 'Sacramento'],
+  'New York': ['New York City', 'Buffalo', 'Rochester', 'Yonkers', 'Syracuse'],
+  Alaska: ['Anchorage', 'Fairbanks', 'Juneau'],
+  Delaware: ['Wilmington', 'Dover', 'Newark'],
+  Montana: ['Billings', 'Missoula', 'Great Falls'],
+  'New Hampshire': ['Manchester', 'Nashua', 'Concord'],
+  Oregon: ['Portland', 'Eugene', 'Salem'],
+  Guangdong: ['Guangzhou', 'Shenzhen', 'Dongguan', 'Foshan'],
+  Beijing: ['Beijing', 'Chaoyang', 'Haidian'],
+  Shanghai: ['Shanghai', 'Pudong', 'Xuhui'],
+  Tokyo: ['Tokyo', 'Shibuya', 'Shinjuku'],
+  Osaka: ['Osaka', 'Sakai', 'Higashiosaka'],
+  Bavaria: ['Munich', 'Nuremberg', 'Augsburg'],
+};
 
 const SAMPLES: Record<string, Partial<AddressRecord['fields']> & { warnings?: string[] }> = {
   'United States': {
@@ -71,6 +110,11 @@ function makeRecord(input: AddressGenerateInput, i: number): AddressRecord {
 function makeClient(scene: Scene): AddressClient {
   return {
     countries: async () => { await sleep(120); return COUNTRIES; },
+    places: async ({ iso2, region }) => {
+      await sleep(60);
+      const base = PLACES[iso2] ?? { regions: [], cities: [] };
+      return { regions: base.regions, cities: region ? CITIES[region] ?? [] : [] };
+    },
     generate: async (input) => {
       // 验收截图会冻结计时器，结果场景必须同步出数据
       if (scene !== 'result') await sleep(scene === 'slow' ? 9000 : 1400);

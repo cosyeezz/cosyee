@@ -9,6 +9,22 @@ export interface AddressCountry {
   name: string;
   /** 中文名等别名，展示用 */
   aliases: string[];
+  /** 是否免州级销售税（如美国五州；国家维度预留） */
+  taxFree?: boolean;
+}
+
+/** 离线地名表：州 / 省 / 一级行政区 */
+export interface AddressRegion {
+  code: string;
+  name: string;
+  /** 无州级销售税标记（美国 AK/DE/MT/NH/OR） */
+  taxFree?: boolean;
+}
+
+/** 离线地名表级联查询结果 */
+export interface AddressPlaceList {
+  regions: AddressRegion[];
+  cities: string[];
 }
 
 export type AddressGender = 'male' | 'female';

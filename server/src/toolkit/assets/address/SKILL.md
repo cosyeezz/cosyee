@@ -40,6 +40,11 @@
 - `--name`（选填）：手动指定姓名，指定后不再随机；临时邮箱前缀按它的拉丁字母部分生成。
 - `--gender male|female`（选填）：姓名性别，默认随机。
 - `--list-countries`：只输出内置国家表 `[{ iso2, name, aliases }]`，不发起任何网络请求。
+- `--cache-dir <目录>`（选填）：Nominatim 结果的本地缓存目录；默认用环境变量 `ADDRESS_CACHE_DIR`，都没有时用系统临时目录下的 `cosyee-address-cache`。同样的查询 30 天内直接读本地缓存，不再联网。
+- `--no-cache`：关闭本地缓存，每次都联网（排查数据是否过期时用）。
+- `--places <places.json.gz>`（选填）：离线地名表路径（默认取环境变量 `ADDRESS_PLACES`，或脚本同目录的 `places.json.gz`）。只给 `--country` 时从这里自动选一个地区 + 城市，不再把整国丢给 Nominatim。
+
+地区 / 城市候选（级联下拉）来自随包离线 GeoNames 地名表（45 国的一级行政区与人口 ≥1 万城镇，含中日韩别名），不联网；美属免税州（AK / DE / MT / NH / OR）在面板里可筛选。
 
 ## 地址怎么选
 

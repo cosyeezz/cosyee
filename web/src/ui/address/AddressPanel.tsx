@@ -1,9 +1,10 @@
 // 工具箱「测试地址」：按国家 / 地区 / 城市生成真实住宅地址 + 同地域风格虚构姓名 + 可选临时邮箱。
 // 数据来源是内置 toolkit 的 address.py（OpenStreetMap Nominatim + mail.tm），生成一次要几秒到十几秒。
+// 地区 / 城市用离线地名表做级联下拉（GET /api/address/places），也能直接手输任意地名，手输值优先。
 // 每个字段都能单独复制，底部可一次复制成套身份；邮箱 token 单独一行，方便去 mail.tm 查验证邮件。
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import type { AddressCountry, AddressGenerateInput, AddressRecord } from '@cosyee/shared';
+import type { AddressCountry, AddressGenerateInput, AddressPlaceList, AddressRecord, AddressRegion } from '@cosyee/shared';
 import { api } from '../../core/api';
 import { copyText } from '../../core/browser';
 import { Icon } from '../icons/Icon';
@@ -11,15 +12,18 @@ import { Button, IconButton, SegmentedControl, Select, Switch, TextField } from 
 import { useFocusTrap } from '../sidebar/useFocusTrap';
 import { useDismiss } from '../sidebar/useDismiss';
 import { inertLeaving, useAlwaysPresence } from '../twofa/motion';
+import { PlaceCombo, type PlaceComboOption } from './PlaceCombo';
 import './AddressPanel.css';
 
 export interface AddressClient {
   countries(): Promise<AddressCountry[]>;
+  places(input: { iso2: string; region?: string }): Promise<AddressPlaceList>;
   generate(input: AddressGenerateInput): Promise<{ ok: true; items: AddressRecord[] }>;
 }
 
 const defaultClient: AddressClient = {
   countries: () => api.addressCountries(),
+  places: (input) => api.addressPlaces(input.iso2, input.region),
   generate: (input) => api.addressGenerate(input),
 };
 
@@ -29,6 +33,9 @@ export interface AddressPanelProps {
   client?: AddressClient;
 }
 
+/** 美国没有州级销售税的州（地区下拉里的「只看免税州」用） */
+const US_TAX_FREE = new Set(['AK', 'DE', 'MT', 'NH', 'OR']);
+
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 /** 国家下拉展示「中文名（English）」，没有中文别名时只显示英文名 */
@@ -36,6 +43,8 @@ const countryLabel = (c: AddressCountry): string => {
   const zh = c.aliases.find((a) => /[一-鿿]/.test(a));
   return zh && zh !== c.name ? `${zh}（${c.name}）` : c.name;
 };
+
+const sameText = (a: string, b: string) => a.trim().toLowerCase() === b.trim().toLowerCase();
 
 interface Row {
   key: keyof AddressRecord['fields'] | 'token';
@@ -92,6 +101,9 @@ export default function AddressPanel({ open, onClose, client = defaultClient }: 
   const [country, setCountry] = useState('');
   const [region, setRegion] = useState('');
   const [city, setCity] = useState('');
+  const [places, setPlaces] = useState<AddressPlaceList>({ regions: [], cities: [] });
+  const [placesErr, setPlacesErr] = useState<string | null>(null);
+  const [taxFreeOnly, setTaxFreeOnly] = useState(false);
   const [count, setCount] = useState<'1' | '2' | '3'>('1');
   const [phone, setPhone] = useState(true);
   const [email, setEmail] = useState(true);
@@ -127,6 +139,46 @@ export default function AddressPanel({ open, onClose, client = defaultClient }: 
   useEffect(() => () => {
     if (copyTimer.current) window.clearTimeout(copyTimer.current);
   }, []);
+
+  const iso2 = (countries.find((c) => c.name === country)?.iso2 || '').toLowerCase();
+  const isUS = iso2 === 'us';
+
+  // 国家变了：地区 / 城市清空，重新拉该国的地区表
+  const prevIso = useRef('');
+  useEffect(() => {
+    if (!iso2 || iso2 === prevIso.current) return;
+    prevIso.current = iso2;
+    setRegion('');
+    setCity('');
+    setPlaces({ regions: [], cities: [] });
+    setPlacesErr(null);
+    let active = true;
+    client.places({ iso2 })
+      .then((p) => { if (active) setPlaces(p); })
+      .catch((e) => { if (active) setPlacesErr(errText(e)); });
+    return () => { active = false; };
+  }, [client, iso2]);
+
+  // 地区变了：按地区拉城市（手输时防抖；拉取期间先清空，避免留住上一个地区的城市）
+  const prevRegion = useRef('');
+  useEffect(() => {
+    if (!iso2) return;
+    const r = region.trim();
+    if (r === prevRegion.current) return;
+    prevRegion.current = r;
+    setCity('');
+    if (!r) {
+      setPlaces((p) => ({ regions: p.regions, cities: [] }));
+      return;
+    }
+    let active = true;
+    const timer = window.setTimeout(() => {
+      client.places({ iso2, region: r })
+        .then((p) => { if (active) setPlaces((cur) => ({ regions: cur.regions, cities: p.cities })); })
+        .catch(() => { if (active) setPlaces((p) => ({ regions: p.regions, cities: [] })); });
+    }, 250);
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [client, iso2, region]);
 
   const flash = (key: string) => {
     setCopied(key);
@@ -174,6 +226,15 @@ export default function AddressPanel({ open, onClose, client = defaultClient }: 
   if (!mounted) return null;
 
   const countryOptions = countries.map((c) => ({ value: c.name, label: countryLabel(c) }));
+  const regionOptions: PlaceComboOption[] = places.regions
+    .filter((r) => !isUS || !taxFreeOnly || r.taxFree || US_TAX_FREE.has(r.code))
+    .map((r: AddressRegion) => ({ value: r.name, note: r.taxFree ? '免税' : undefined }));
+  const cityOptions: PlaceComboOption[] = places.cities.map((c) => ({ value: c }));
+  const placesHint = placesErr
+    ? `地名表不可用（${placesErr}），地区 / 城市可以直接手输`
+    : iso2
+      ? '可手输任意地名；不填则按国家随机挑一个城市'
+      : undefined;
 
   return createPortal(
     <div className={`cz-addr-scrim${leaving ? ' is-leaving' : ''}`}>
@@ -226,23 +287,36 @@ export default function AddressPanel({ open, onClose, client = defaultClient }: 
 
             <div className="cz-addr-field">
               <label className="cz-addr-label" htmlFor="cz-addr-region">地区</label>
-              <TextField
+              <PlaceCombo
                 id="cz-addr-region"
                 value={region}
-                onChange={(e) => setRegion(e.target.value)}
-                placeholder="州 / 省 / 都道府县，如 Texas"
+                onChange={setRegion}
+                options={regionOptions}
+                placeholder={isUS ? '如 Texas' : '州 / 省 / 都道府县'}
+                ariaLabel="地区"
                 disabled={busy}
+                hint={placesHint}
+                emptyText={placesErr ? '地名表不可用，直接输入地名' : '没有匹配的地区'}
+                toolbar={isUS ? (
+                  <label className="cz-addr-combo__toggle">
+                    <Switch checked={taxFreeOnly} onCheckedChange={setTaxFreeOnly} size="sm" aria-label="只看免税州" />
+                    只看免税州
+                  </label>
+                ) : undefined}
               />
             </div>
 
             <div className="cz-addr-field">
               <label className="cz-addr-label" htmlFor="cz-addr-city">城市</label>
-              <TextField
+              <PlaceCombo
                 id="cz-addr-city"
                 value={city}
-                onChange={(e) => setCity(e.target.value)}
-                placeholder="如 Austin"
+                onChange={setCity}
+                options={cityOptions}
+                placeholder={region.trim() ? '如 Austin' : '先选地区，或手输城市'}
+                ariaLabel="城市"
                 disabled={busy}
+                emptyText={region.trim() ? '没有匹配的城市，直接输入城市名' : '先选地区，再从这里挑城市'}
               />
             </div>
 
@@ -335,9 +409,9 @@ export default function AddressPanel({ open, onClose, client = defaultClient }: 
             )}
 
             {items?.map((rec, i) => (
-              <section className="cz-addr-card" key={`${i}-${rec.source}`} aria-label={`地址 ${i + 1}`}>
-                <div className="cz-addr-card__head">
-                  <span className="cz-addr-card__n">{items.length > 1 ? `${i + 1}/${items.length}` : '结果'}</span>
+              <section className="cz-addr-item" key={`${i}-${rec.source}`} aria-label={`地址 ${i + 1}`}>
+                <div className="cz-addr-item__head">
+                  <span className="cz-addr-item__n">{items.length > 1 ? `${i + 1}/${items.length}` : '结果'}</span>
                   <a className="cz-addr-src" href={rec.source} target="_blank" rel="noreferrer">OSM 来源</a>
                   <Button size="sm" variant="neutral" onClick={() => void copy(`all-${i}`, plainText(rec))}>
                     {copied === `all-${i}` ? '已复制' : '复制全部'}

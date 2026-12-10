@@ -802,12 +802,24 @@ export function createHandler(deps: HttpDeps) {
   }
 
   /** 工具箱「测试地址」：调内置 toolkit 的 address.py（失败时 error 已可直接展示，hint 作为补充） */
-  async function addressRoutes(req: IncomingMessage, res: ServerResponse, method: string, p: string): Promise<void> {
+  async function addressRoutes(req: IncomingMessage, res: ServerResponse, method: string, p: string, q: URLSearchParams): Promise<void> {
     const svc = deps.address;
     if (!svc) throw new HttpError(404, '未找到');
     try {
       if (method === 'GET' && p === '/api/address/countries') {
         return sendJson(res, 200, await svc.countries());
+      }
+      if (method === 'GET' && p === '/api/address/places') {
+        const str = (v: string | null, max: number): string | undefined =>
+          v && v.trim() ? v.trim().slice(0, max) : undefined;
+        return sendJson(
+          res,
+          200,
+          await svc.places({
+            iso2: str(q.get('iso2'), 80),
+            region: str(q.get('region'), 80),
+          }),
+        );
       }
       if (method === 'POST' && p === '/api/address/generate') {
         const body = await readJson(req);
@@ -3102,7 +3114,7 @@ export function createHandler(deps: HttpDeps) {
     if (deps.browser && (p === '/api/browser' || p.startsWith('/api/browser/'))) return browserRoutes(req, res, method, p, deps.browser);
     if (p === '/api/2fa' || p.startsWith('/api/2fa/')) return twoFaRoutes(req, res, method, p, q);
     if (p === '/api/mail' || p.startsWith('/api/mail/')) return mailRoutes(req, res, method, p, q);
-    if (p === '/api/address' || p.startsWith('/api/address/')) return addressRoutes(req, res, method, p);
+    if (p === '/api/address' || p.startsWith('/api/address/')) return addressRoutes(req, res, method, p, q);
 
     if (method === 'GET' && p === '/api/usage') {
       const mode = q.get('cached') === '1' ? 'cached' : q.get('turn') === '1' ? 'turn' : q.get('refresh') === '1' ? 'refresh' : 'normal';

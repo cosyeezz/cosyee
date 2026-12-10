@@ -1,12 +1,27 @@
 // 工具箱「测试地址」服务：调内置 toolkit 的 address.py（仅标准库 Python），把 JSON 结果交给面板。
 // Nominatim 公共实例限速 1 req/s，所以所有请求串行排队；Python 解释器首次探测后缓存。
 import fs from 'node:fs';
-import type { AddressCountry, AddressGenerateInput, AddressRecord } from '@cosyee/shared';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import type { AddressCountry, AddressGenerateInput, AddressPlaceList, AddressRecord } from '@cosyee/shared';
+import { factoryDir } from '../skillAssets.js';
 import { runProcess, type ProcResult } from '../video/proc.js';
+import { PlaceIndex } from './places.js';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+
+function defaultPlacesPath(): string {
+  const dir = factoryDir('address');
+  return path.join(dir ?? path.join(HERE, 'assets'), 'places.json.gz');
+}
 
 export interface AddressServiceOptions {
   /** 渲染后的 script 绝对路径：<数据目录>/claude-plugin/skills/toolkit/scripts/address.py */
   scriptPath: () => string;
+  /** 离线地名表 places.json.gz 路径（默认从出厂 assets 目录定位；测试可注入） */
+  placesPath?: () => string;
+  /** Nominatim 结果本地缓存目录（默认 <数据目录>/cache/address；测试可注入） */
+  cacheDir?: () => string;
   /** 测试替换用 */
   runner?: (cmd: string, args: string[], o: { timeoutMs?: number; env?: NodeJS.ProcessEnv }) => Promise<ProcResult>;
   platform?: NodeJS.Platform;
@@ -38,12 +53,14 @@ export class AddressService {
   private countriesCache: { at: number; items: AddressCountry[] } | null = null;
   private readonly run: NonNullable<AddressServiceOptions['runner']>;
   private readonly platform: NodeJS.Platform;
+  private readonly placeIndex: PlaceIndex;
 
   constructor(private readonly o: AddressServiceOptions) {
     this.run =
       o.runner ??
       ((cmd, args, opt) => runProcess(cmd, args, { timeoutMs: opt.timeoutMs, env: opt.env }));
     this.platform = o.platform ?? process.platform;
+    this.placeIndex = new PlaceIndex(o.placesPath ?? defaultPlacesPath);
   }
 
   /** 生成 1..N 条地址（内部串行，并发调用排队） */
@@ -80,6 +97,12 @@ export class AddressService {
       const city = (input.city || '').trim();
       if (region) args.push('--region', region);
       if (city) args.push('--city', city);
+      // 联网取到的 Nominatim 结果在本地留一份，同样的查询 30 天内不再联网
+      const cacheDir = this.o.cacheDir?.();
+      if (cacheDir) args.push('--cache-dir', cacheDir);
+      // 只选国家时脚本从离线表自动挑地区 + 城市，需要把随包地名表路径告诉它
+      const placesPath = this.o.placesPath ? this.o.placesPath() : defaultPlacesPath();
+      if (placesPath && fs.existsSync(placesPath)) args.push('--places', placesPath);
       if (input.phone === false) args.push('--no-phone');
       if (input.email === false) args.push('--no-email');
       if (input.gender) args.push('--gender', input.gender);
@@ -122,6 +145,24 @@ export class AddressService {
       }
     };
     return runIt();
+  }
+
+  /** 离线地名表级联查询（州/省 + 城市，不联网，首次读取后内存缓存） */
+  async places(input: { iso2?: string; region?: string }): Promise<AddressPlaceList> {
+    const iso2 = (input.iso2 || '').trim().toLowerCase();
+    if (!iso2) return { regions: [], cities: [] };
+    try {
+      if (!(await this.placeIndex.hasCountry(iso2))) {
+        throw new AddressError(404, '没有该国家的地名数据');
+      }
+      const regions = await this.placeIndex.regions(iso2);
+      const region = (input.region || '').trim();
+      const cities = region ? await this.placeIndex.cities(iso2, region) : [];
+      return { regions, cities };
+    } catch (err) {
+      if (err instanceof AddressError) throw err;
+      throw new AddressError(500, err instanceof Error ? err.message : '离线地名数据加载失败');
+    }
   }
 
   private parseRun(r: ProcResult): AddressRecord[] {

@@ -1396,6 +1396,8 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   // 工具箱「测试地址」：调插件目录里渲染出来的 address.py
   const address = new AddressService({
     scriptPath: () => path.join(dataHome(), 'claude-plugin', 'skills', 'toolkit', 'scripts', 'address.py'),
+    // Nominatim 结果本地缓存（免费接口限速，重复查询直接用本地那份）
+    cacheDir: () => path.join(dataHome(), 'cache', 'address'),
   });
   dshAccounts = new DshAccounts({
     store,
