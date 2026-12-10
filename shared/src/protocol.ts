@@ -2039,8 +2039,35 @@ export interface AskQuestion {
  */
 export type PendingPrompt =
   | { kind: 'question'; id: string; toolUseId?: string; questions: AskQuestion[]; at: number; stale?: boolean }
-  | { kind: 'plan'; id: string; toolUseId?: string; plan: string; planFilePath?: string; at: number; stale?: boolean }
-  | { kind: 'enterPlan'; id: string; toolUseId?: string; reason?: string; at: number; stale?: boolean };
+  | {
+      kind: 'plan';
+      id: string;
+      toolUseId?: string;
+      plan: string;
+      planFilePath?: string;
+      at: number;
+      stale?: boolean;
+      /** 倒计时总秒数（0 或未设 = 不倒计时） */
+      seconds?: number;
+      /** 自动批准截止毫秒时间戳；暂停或不倒计时时为 null */
+      deadline?: number | null;
+      /** 是否已暂停倒计时 */
+      held?: boolean;
+    }
+  | { kind: 'enterPlan'; id: string; toolUseId?: string; reason?: string; at: number; stale?: boolean }
+  | {
+      kind: 'intent';
+      id: string;
+      toolUseId?: string;
+      understanding: string;
+      at: number;
+      /** 倒计时总秒数（0 = 不倒计时） */
+      seconds: number;
+      /** 自动通过截止毫秒时间戳；暂停或不倒计时时为 null */
+      deadline: number | null;
+      /** 是否已暂停倒计时 */
+      held: boolean;
+    };
 
 /**
  * 对一个 PendingPrompt 的回应：
@@ -2051,6 +2078,8 @@ export type PendingPrompt =
  * - enterPlan：确认进入计划模式，放行 EnterPlanMode 并把会话切到 plan 模式
  * - declinePlan：暂不进入计划模式，拒绝 EnterPlanMode，模型继续用普通文字讨论；
  *   feedback = 确认卡待处理时用户在主输入框里发的话（还要继续讨论的内容），可带 `@"路径"`
+ * - intentConfirm：确认意图理解，继续执行
+ * - intentCorrect：纠正意图理解，附纠正内容，并自动记一条讨论定稿
  */
 export type PromptReply =
   | { kind: 'answer'; answers: Record<string, string> }
@@ -2058,7 +2087,33 @@ export type PromptReply =
   | { kind: 'approve' }
   | { kind: 'revise'; feedback: string }
   | { kind: 'enterPlan' }
-  | { kind: 'declinePlan'; feedback?: string };
+  | { kind: 'declinePlan'; feedback?: string }
+  | { kind: 'intentConfirm' }
+  | { kind: 'intentCorrect'; text: string };
+
+/** 意图确认卡与计划卡的倒计时设置（10–1800 整数；0 = 不倒计时） */
+export interface PromptCountdownSettings {
+  intentSeconds: number;
+  planSeconds: number;
+}
+
+export const DEFAULT_PROMPT_COUNTDOWN: PromptCountdownSettings = {
+  intentSeconds: 60,
+  planSeconds: 180,
+};
+
+export type DecisionSource = 'model' | 'correction' | 'user';
+
+/** 讨论定稿条目（每会话持久化于 ~/.cosyee/decisions/<sessionId>.json，压缩后自动重注入） */
+export interface Decision {
+  n: number;
+  at: number;
+  decision: string;
+  reason: string;
+  replaces?: number;
+  source: DecisionSource;
+  edited?: boolean;
+}
 
 export type UsageSeverity = 'normal' | 'warning' | 'critical';
 
@@ -2243,6 +2298,8 @@ export interface Bootstrap {
    * 浏览器只在 HTTPS / 本机页面里允许用麦克风：经 http 远程访问时网页自动跳到这里。没有时 null。
    */
   httpsUrl?: string | null;
+  /** 意图确认卡与计划卡的倒计时设置 */
+  promptCountdown?: PromptCountdownSettings;
 }
 
 // ───────────── 语音：朗读交付文字（TTS）/ 语音输入（STT），支持豆包云端（3.0 → 2.0）与本机兜底 ─────────────
@@ -2508,6 +2565,8 @@ export type ClientMsg =
   | { t: 'config'; sessionId: string; config: SessionConfig }
   /** 回应一个待处理的请求（id = PendingPrompt.id）。reqId 可选，用于前端对应 prompt.reply.result */
   | { t: 'prompt.reply'; sessionId: string; id: string; reply: PromptReply; reqId?: string }
+  /** 暂停或恢复待处理请求（意图确认卡 / 计划卡）的倒计时 */
+  | { t: 'prompt.hold'; sessionId: string; id: string; hold: boolean }
   /** 停止一个委派任务（toolUseId = DelegateJobInfo.toolUseId）。前台任务的工具调用返回「用户已停止」 */
   | { t: 'delegate.stop'; sessionId: string; toolUseId: string }
   /** 给委派任务追加消息：steer=打断当前 prompt 立即带上这条重新执行（缺省）；queue=当前 prompt 结束后再执行 */
@@ -3005,6 +3064,10 @@ export type ServerMsg =
    * 前端批准时自己把输入框的 config.permissionMode 改成 auto
    */
   | { t: 'prompts'; sessionId: string; items: PendingPrompt[] }
+  /** 会话讨论定稿（完整快照），变更时广播 */
+  | { t: 'decisions'; sessionId: string; items: Decision[] }
+  /** 意图确认卡 / 计划卡倒计时设置变更（全局广播） */
+  | { t: 'promptCountdown'; value: PromptCountdownSettings }
   /** 会话权限模式由服务端主动变更（如模型调用 EnterPlanMode 经用户确认后切到 plan）：前端同步输入框与会话缓存 */
   | { t: 'mode'; sessionId: string; permissionMode: PermissionMode }
   /** 会话的模型 / 强度由服务端改了（换账号后原模型在新账号不可用，已对齐到新账号的模型）：前端以它为准更新输入框与会话缓存 */

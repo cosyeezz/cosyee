@@ -26,10 +26,12 @@ import {
 import type { DelegateAgent } from '../delegate/agents.js';
 import {
   AGENT_LIST_PLACEHOLDER,
+  CONFIRM_INTENT_TOOL,
   DELEGATE_AGENTS_TOOL,
   DELEGATE_RESULT_TOOL,
   DELEGATE_SEND_TOOL,
   DELEGATE_STOP_TOOL,
+  RECORD_DECISION_TOOL,
   REQUEST_COMPACTION_TOOL,
   delegateTool,
 } from '../delegate/mcp.js';
@@ -177,6 +179,8 @@ function ownToolBaseDefs(): Record<string, { def: ToolDef; placeholders?: string
     delegate_result: { def: DELEGATE_RESULT_TOOL as unknown as ToolDef },
     delegate_agents: { def: DELEGATE_AGENTS_TOOL as unknown as ToolDef },
     request_compaction: { def: REQUEST_COMPACTION_TOOL as unknown as ToolDef },
+    confirm_intent: { def: CONFIRM_INTENT_TOOL as unknown as ToolDef },
+    record_decision: { def: RECORD_DECISION_TOOL as unknown as ToolDef },
   };
 }
 

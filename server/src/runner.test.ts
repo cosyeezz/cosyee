@@ -1249,16 +1249,16 @@ ${HANDOFF_BLOCK}`);
 describe('delegate（cosyee MCP）', () => {
   it('buildArgs delegate：带 --mcp-config 与追加提示词；delegatePrompt 为 null 时只挂 MCP 不加委派提示词；默认不带', () => {
     const full = delegatePrompt(new Set(['research', 'verify', 'implement']));
-    const base = joinPromptSegments(
-      assembleMainPrompt({ planMode: true, intentTools: false, delegate: null, global: '', caveman: null, peer: '', report: '' }),
+    const baseWithIntent = joinPromptSegments(
+      assembleMainPrompt({ planMode: true, intentTools: true, delegate: null, global: '', caveman: null, peer: '', report: '' }),
     );
     const a = buildArgs('sid', true, cfg, {}, { delegate: true });
     expect(JSON.parse(a[a.indexOf('--mcp-config') + 1]!)).toEqual({ mcpServers: { cosyee: { type: 'sdk', name: 'cosyee' } } });
     const p = a[a.indexOf('--append-system-prompt') + 1]!;
-    expect(p).toBe(`${base}\n\n${full}`);
+    expect(p).toBe(`${baseWithIntent}\n\n${full}`);
     const b = buildArgs('sid', true, cfg, {}, { delegate: true, delegatePrompt: null });
     expect(b).toContain('--mcp-config');
-    expect(b[b.indexOf('--append-system-prompt') + 1]).toBe(base);
+    expect(b[b.indexOf('--append-system-prompt') + 1]).toBe(baseWithIntent);
     expect(buildArgs('sid', true, cfg)).not.toContain('--mcp-config');
   });
   it('delegatePrompt：按启用类型生成中文分工句，无禁止词', () => {
@@ -1332,9 +1332,12 @@ describe('delegate（cosyee MCP）', () => {
     expect(withGlobal[withGlobal.indexOf('--append-system-prompt') + 1]).toBe(`${baseExpected}\n\n【用户偏好】\n- 简洁回复`);
 
     const delSet = new Set(['research']);
+    const baseWithIntent = joinPromptSegments(
+      assembleMainPrompt({ planMode: true, intentTools: true, delegate: null, global: '', caveman: null, peer: '', report: '' }),
+    );
     const withBoth = buildArgs('sid', true, cfg, {}, { delegate: true, delegatePrompt: { enabled: delSet, template: guidanceTemplate() }, globalPrompt: 'GLOB' });
     expect(withBoth[withBoth.indexOf('--append-system-prompt') + 1]).toBe(
-      `${baseExpected}\n\n${delegatePrompt(delSet)}\n\nGLOB`,
+      `${baseWithIntent}\n\n${delegatePrompt(delSet)}\n\nGLOB`,
     );
 
     const withEmpty = buildArgs('sid', true, cfg, {}, { globalPrompt: '' });

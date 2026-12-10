@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { isLockedTool, DEFAULT_SPEECH_END_SILENCE_MS, DEFAULT_SPEECH_MONTHLY_CAP_YUAN, DEFAULT_SPEECH_SETTINGS, DEFAULT_SPEECH_VOICE, DEFAULT_SPEECH_VOICE3, DEFAULT_SUBAGENTS, DEFAULT_TRANSLATE_CONFIG, DEFAULT_VIDEO_SETTINGS, copyTranslateConfig, isTranslateLang, ACCOUNT_FAMILIES, isAccountFamily, DELEGATE_ACCOUNT_GROUPS, DELEGATE_BACKEND_IDS, DELEGATE_EFFORTS, MODEL_ALIASES, SKILL_MODES, SKILL_STAGES, SUBAGENT_MODES, backendForGroup, isDelegateAccountGroup, isDelegateBackendId, sanitizeDelegateTuning, type AccountFamily, type CollabSettings, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateProbeRecord, type DelegateProbeStale, type DelegateTuning, type Effort, type HandoffChoice, type HandoffPref, type ModelAlias, type PeerOrigin, type PlanStatus, type ReplyMap, type SessionConfig, type SkillMode, type SkillStageKey, type SpeechBillingPolicy, type SpeechPronunciationRule, type SpeechProvider, type SpeechSettings, type StopInfo, type StopKind, type StopState, type SubagentConfig, type SubagentMode, type SubagentRoute, type SubagentRouteStep, type SubagentTypeOverrides, type ToolProfile, type TranslateConfig, type VideoSettings, type Workspace } from '@cosyee/shared';
-import { sanitizeIdleCompact, DEFAULT_DELEGATE_MAX_RUNS, DELEGATE_MAX_RUNS_LIMIT, type IdleCompactSettings, type SessionOrigin } from '@cosyee/shared';
+import { sanitizeIdleCompact, DEFAULT_DELEGATE_MAX_RUNS, DELEGATE_MAX_RUNS_LIMIT, DEFAULT_PROMPT_COUNTDOWN, type IdleCompactSettings, type PromptCountdownSettings, type SessionOrigin } from '@cosyee/shared';
 import { readApiConfig } from './accounts/api-config.js';
 import { cosyeeHome, defaultCollabWorkspace, isSafeId, normalizeDir, pathKey } from './paths.js';
 import { sanitizeReplies } from './replies.js';
@@ -126,6 +126,8 @@ export interface PersistedState {
   inflight: Record<string, { cwd: string; at: number }>;
   /** 视频理解设置（代理、时长上限、每日上限） */
   video?: VideoSettings;
+  /** 意图确认卡与计划卡的倒计时秒数（10–1800 整数；0 = 不倒计时） */
+  promptCountdown?: PromptCountdownSettings;
   /** 语音设置（提供方、音色、语速、自定义热词） */
   speech?: SpeechSettings;
   /** 选中翻译设置（翻译子代理路线 + 是否常驻热进程） */
@@ -256,6 +258,34 @@ export function sanitizeCollabSettings(v: unknown): CollabSettings {
     if (ws) return { workspace: ws };
   }
   return {};
+}
+
+/** 校验并合并倒计时设置（10–1800 的整数，或 0 表示不倒计时）；未提供字段沿用 current，非法值回落默认 */
+function validCountdownSeconds(v: unknown): number | null {
+  if (typeof v !== 'number' || !Number.isInteger(v)) return null;
+  if (v === 0 || (v >= 10 && v <= 1800)) return v;
+  return null;
+}
+
+export function sanitizePromptCountdown(
+  patch: unknown,
+  current: PromptCountdownSettings = DEFAULT_PROMPT_COUNTDOWN,
+): PromptCountdownSettings {
+  const base: PromptCountdownSettings = {
+    intentSeconds: validCountdownSeconds(current?.intentSeconds) ?? DEFAULT_PROMPT_COUNTDOWN.intentSeconds,
+    planSeconds: validCountdownSeconds(current?.planSeconds) ?? DEFAULT_PROMPT_COUNTDOWN.planSeconds,
+  };
+  if (!isPlainObj(patch)) return base;
+  return {
+    intentSeconds:
+      patch.intentSeconds === undefined
+        ? base.intentSeconds
+        : (validCountdownSeconds(patch.intentSeconds) ?? DEFAULT_PROMPT_COUNTDOWN.intentSeconds),
+    planSeconds:
+      patch.planSeconds === undefined
+        ? base.planSeconds
+        : (validCountdownSeconds(patch.planSeconds) ?? DEFAULT_PROMPT_COUNTDOWN.planSeconds),
+  };
 }
 
 /** 校验并合并视频理解设置；未提供的字段沿用 current，非法值回落默认 */
@@ -1023,6 +1053,7 @@ function sanitize(raw: unknown): PersistedState {
   s.disabledTools = [...curProf.disabledTools];
   s.disabledAgents = [...curProf.disabledAgents[curProf.subagents.mode]];
   s.video = sanitizeVideoSettings(o.video, DEFAULT_VIDEO_SETTINGS);
+  s.promptCountdown = sanitizePromptCountdown(o.promptCountdown, DEFAULT_PROMPT_COUNTDOWN);
   s.speech = sanitizeSpeechSettings(o.speech, DEFAULT_SPEECH_SETTINGS);
   s.translate = sanitizeTranslateConfig(o.translate) ?? copyTranslateConfig(DEFAULT_TRANSLATE_CONFIG);
   s.delegateTuning = sanitizeDelegateTuning(o.delegateTuning);
@@ -1278,6 +1309,19 @@ export class StateStore {
   setVideoSettings(patch: Partial<VideoSettings>): VideoSettings {
     const next = sanitizeVideoSettings(patch, this.getVideoSettings());
     this.data.video = next;
+    this.save();
+    return { ...next };
+  }
+
+  /** 读取意图确认卡与计划卡的倒计时设置（副本） */
+  getPromptCountdown(): PromptCountdownSettings {
+    return sanitizePromptCountdown(this.data.promptCountdown, DEFAULT_PROMPT_COUNTDOWN);
+  }
+
+  /** 更新意图确认卡与计划卡的倒计时设置（局部补丁，校验后原子落盘） */
+  setPromptCountdown(patch: Partial<PromptCountdownSettings>): PromptCountdownSettings {
+    const next = sanitizePromptCountdown(patch, this.getPromptCountdown());
+    this.data.promptCountdown = next;
     this.save();
     return { ...next };
   }

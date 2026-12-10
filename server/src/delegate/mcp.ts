@@ -12,6 +12,8 @@ import { guidanceTemplate, reportInvalidToolOverride, toolOverrides } from './te
 export const MCP_SERVER = 'cosyee';
 export const DELEGATE_TOOL_NAME = 'mcp__cosyee__delegate';
 export const REQUEST_COMPACTION_TOOL_NAME = 'mcp__cosyee__request_compaction';
+export const CONFIRM_INTENT_TOOL_NAME = 'mcp__cosyee__confirm_intent';
+export const RECORD_DECISION_TOOL_NAME = 'mcp__cosyee__record_decision';
 
 /** 直接加载，不经 ToolSearch */
 const ALWAYS_LOAD = { 'anthropic/alwaysLoad': true };
@@ -30,6 +32,48 @@ export const REQUEST_COMPACTION_TOOL = {
       },
     },
     required: ['focus'],
+  },
+  _meta: ALWAYS_LOAD,
+};
+
+export const CONFIRM_INTENT_TOOL = {
+  name: 'confirm_intent',
+  description:
+    '开始执行前向用户复述你对需求的理解，等待确认或纠正。\n返回：confirmed（用户确认）、timeout（超时，按原理解执行）或 corrected（附纠正内容，按纠正执行）。',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      understanding: {
+        type: 'string',
+        description:
+          '用直白的话、从用户视角把理解说清楚，不追求简短。先写一行目标，再按方面分组、分行列出，每条只讲一件事；只讲功能层面（要什么、做完是什么样），不写改哪里、怎么改；用户提过的限制单独成条；你推断而用户没说的放在最后一组「我猜你还希望」。',
+      },
+    },
+    required: ['understanding'],
+  },
+  _meta: ALWAYS_LOAD,
+};
+
+export const RECORD_DECISION_TOOL = {
+  name: 'record_decision',
+  description: '记一条讨论定稿。',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      decision: {
+        type: 'string',
+        description: '结论',
+      },
+      reason: {
+        type: 'string',
+        description: '一句理由',
+      },
+      replaces: {
+        type: 'integer',
+        description: '取代的条目编号',
+      },
+    },
+    required: ['decision', 'reason'],
   },
   _meta: ALWAYS_LOAD,
 };

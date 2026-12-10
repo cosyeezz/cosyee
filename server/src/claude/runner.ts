@@ -7,6 +7,7 @@ import path from 'node:path';
 import {
   classifyBackgroundTask,
   DEFAULT_DELEGATE_MAX_RUNS,
+  DEFAULT_PROMPT_COUNTDOWN,
   DEFAULT_SUBAGENTS,
   DELEGATE_BACKEND_IDS,
   isAccountFamily,
@@ -14,10 +15,13 @@ import {
   type AppliedSettings,
   type BackgroundTaskKind,
   type CosyeeUserEvent,
+  type Decision,
+  type DecisionSource,
   type DelegateAccountGroup,
   type DelegateBackendId,
   type PendingPrompt,
   type PermissionMode,
+  type PromptCountdownSettings,
   type PromptReply,
   type QueueItem,
   type QueueMode,
@@ -37,11 +41,13 @@ import type { InflightPhase } from '../state.js';
 import { classifyStop, type RateLimitHint } from '../stops.js';
 import {
   agentParamsEvent,
+  CONFIRM_INTENT_TOOL,
   CosyeeMcp,
   DELEGATE_TOOL_NAME,
   DELEGATE_TOOL_NAMES,
   MCP_SERVER,
   NATIVE_SUBAGENT_TOOLS,
+  RECORD_DECISION_TOOL,
   REQUEST_COMPACTION_TOOL,
   REQUEST_COMPACTION_TOOL_NAME,
 } from '../delegate/mcp.js';
@@ -62,6 +68,7 @@ import { apiFlagEnv, claudeEnv, killTree, killTreeSync, removePrivateSettings, r
 import type { CompactAdvisor } from './compactAdvisor.js';
 import { ControlTracker } from './control.js';
 import { type Announced, changeNotice, gateReason, PLAN_APPROVED_NOTE, stateNote } from './notices.js';
+import { type AddDecisionResult, type DecisionStore, renderDecisions } from './decisionStore.js';
 import { extractEnterPlanReason, type PromptStore, sanitizeQuestions } from './promptStore.js';
 import type { QueueStore } from './queueStore.js';
 import { captureInputs, changedInputs, type StartInputSource } from './startInputs.js';
@@ -105,8 +112,12 @@ export interface RunnerHooks {
   onTurnOk?(): void;
   /** 排队消息列表变了（完整快照）：新排入、开始执行、被撤回、进程退出 */
   onQueue?(items: QueueItem[]): void;
-  /** 待用户回应的请求（AskUserQuestion / ExitPlanMode / EnterPlanMode）变了（完整快照） */
+  /** 待用户回应的请求（AskUserQuestion / ExitPlanMode / EnterPlanMode / confirm_intent）变了（完整快照） */
   onPrompts?(items: PendingPrompt[]): void;
+  /** 会话讨论定稿列表变了（完整快照） */
+  onDecisions?(items: Decision[]): void;
+  /** 计划卡倒计时到点自动批准前触发（供 manager 提前记计划结局为 approved，避免 emitPrompts diff 误判 dropped） */
+  onPlanAutoApproved?(promptId: string, toolUseId?: string): void;
   /** 会话权限模式由进程内触发变化（如 EnterPlanMode 经用户确认进入 plan） */
   onMode?(permissionMode: PermissionMode): void;
   /** Claude 后台任务（子代理 / 后台命令）数量变化 */
@@ -206,6 +217,10 @@ export interface RunnerInit {
   queueStore?: QueueStore;
   /** 待回应请求与待送达提示持久化存储（可选；不传则仅内存） */
   promptStore?: PromptStore;
+  /** 讨论定稿持久化存储（可选） */
+  decisionStore?: DecisionStore;
+  /** 意图确认卡与计划卡的倒计时设置（每次创建确认卡时读取） */
+  promptCountdown?: () => PromptCountdownSettings;
 }
 
 export interface RunnerStartSnapshot {
@@ -436,7 +451,7 @@ export function buildArgs(
   } = {},
 ): string[] {
   const planMode = !isDenied(extraSettings, 'EnterPlanMode');
-  const intentTools = opts.intentTools ?? false;
+  const intentTools = opts.intentTools ?? Boolean(opts.delegate);
   const delegateInput =
     opts.delegatePrompt !== undefined
       ? opts.delegatePrompt
@@ -602,6 +617,8 @@ export class Runner {
     this.evolveEnabled = init.evolve ? init.evolve.enabled : true;
     this.queueStore = init.queueStore;
     this.promptStore = init.promptStore;
+    this.decisionStore = init.decisionStore;
+    this.promptCountdown = init.promptCountdown;
     this.sessionExists = init.sessionExists;
     if (this.promptStore) {
       this.pendingNotes = [...this.promptStore.read(this.sessionId).notes];
@@ -615,6 +632,26 @@ export class Runner {
   private readonly evolve?: EvolveService;
   private readonly queueStore?: QueueStore;
   private readonly promptStore?: PromptStore;
+  private readonly decisionStore?: DecisionStore;
+  private readonly promptCountdown?: () => PromptCountdownSettings;
+  /** 本用户轮是否已通过一次 confirm_intent（confirmed / timeout / corrected）；收到新用户消息时清零 */
+  private intentPassedThisTurn = false;
+  /** 等待用户确认/纠正/超时/中断的 confirm_intent 调用 */
+  private intentWaiters = new Map<
+    string,
+    (outcome: { outcome: 'confirmed' | 'timeout' | 'cancelled' } | { outcome: 'corrected'; text: string }) => void
+  >();
+  /** 进行中的确认卡倒计时（intent / plan 共用） */
+  private promptCountdowns = new Map<
+    string,
+    {
+      timer: ReturnType<typeof setTimeout> | null;
+      remainingMs: number;
+      deadline: number | null;
+      held: boolean;
+      onExpire: () => void;
+    }
+  >();
   /** 排空重启开关：打开后新收到的用户消息存为 held(restart) 落盘，不写 CLI stdin */
   private _holdForRestart = false;
   /** 排空模式：打开后 PreToolUse 拒绝并停止、PostToolUse 返回停止、onResult 不进入 limbo 续轮 */
@@ -1217,6 +1254,14 @@ export class Runner {
               : { content: [{ type: 'text', text: res.error }], isError: true };
           },
         },
+        {
+          def: CONFIRM_INTENT_TOOL,
+          call: (args, meta) => this.handleConfirmIntent(args ?? {}, meta),
+        },
+        {
+          def: RECORD_DECISION_TOOL,
+          call: async (args, meta) => this.handleRecordDecision(args ?? {}, meta),
+        },
       ],
     });
     this.mcp = mcp;
@@ -1278,7 +1323,7 @@ export class Runner {
     const args = buildArgs(this.sessionId, useNew, this.applied, settings, {
       delegate,
       delegatePrompt: startDelegateInput,
-      intentTools: false,
+      intentTools: delegate,
       globalPrompt: startGlobalPrompt,
       caveman: startCaveman,
       peerPrompt: startPeerPrompt,
@@ -1417,9 +1462,11 @@ export class Runner {
 
     if (this._status === 'idle' && !fresh) {
       // 新一轮
+      if (!isCompactCmd) this.intentPassedThisTurn = false;
       this.beginTurn();
       this.setStatus('running');
     } else if (fresh) {
+      if (!isCompactCmd) this.intentPassedThisTurn = false;
       this.beginTurn();
     } else {
       // 运行中：先同步落盘为 pending，再更新内存队列并立即写 CLI stdin
@@ -1622,6 +1669,7 @@ export class Runner {
     this.queueStore?.updateState(this.sessionId, id, 'started');
     const item = this.takeQueued(id);
     if (!item) return;
+    this.intentPassedThisTurn = false;
     if (this._status === 'idle' || this.limbo) {
       this.beginTurn();
       this.clearIdle();
@@ -1765,17 +1813,21 @@ export class Runner {
   }
 
   private clearPrompts(opts: { persist?: boolean } = {}): void {
+    this.clearAllPromptCountdowns();
     if (this.prompts.length === 0) return;
     const prev = this.prompts;
     this.prompts = [];
     this.promptInputs.clear();
     if (opts.persist !== false && this.promptStore) {
-      for (const p of prev) this.promptStore.removePrompt(this.sessionId, p.id);
+      for (const p of prev) {
+        if (p.kind !== 'intent') this.promptStore.removePrompt(this.sessionId, p.id);
+      }
     }
     this.notifyPrompts();
   }
 
   private dropPrompt(id: string, opts: { persist?: boolean } = {}): void {
+    this.clearPromptCountdown(id);
     const i = this.prompts.findIndex((p) => p.id === id);
     if (opts.persist !== false) this.promptStore?.removePrompt(this.sessionId, id);
     if (i < 0) return;
@@ -1785,6 +1837,217 @@ export class Runner {
     if (!this.closed && (this._status === 'running' || this._status === 'starting')) {
       this.syncPhase();
     }
+  }
+
+  private startPromptCountdown(
+    id: string,
+    seconds: number,
+    onExpire: () => void,
+  ): { seconds: number; deadline: number | null; held: boolean } {
+    this.clearPromptCountdown(id);
+    if (seconds <= 0) return { seconds: 0, deadline: null, held: false };
+    const ms = seconds * 1000;
+    const deadline = this.now() + ms;
+    const timer = setTimeout(() => {
+      const cur = this.promptCountdowns.get(id);
+      if (!cur || cur.held) return;
+      this.promptCountdowns.delete(id);
+      onExpire();
+    }, ms);
+    this.promptCountdowns.set(id, { timer, remainingMs: ms, deadline, held: false, onExpire });
+    return { seconds, deadline, held: false };
+  }
+
+  private clearPromptCountdown(id: string): void {
+    const entry = this.promptCountdowns.get(id);
+    if (!entry) return;
+    if (entry.timer) clearTimeout(entry.timer);
+    this.promptCountdowns.delete(id);
+  }
+
+  private clearAllPromptCountdowns(): void {
+    for (const entry of this.promptCountdowns.values()) {
+      if (entry.timer) clearTimeout(entry.timer);
+    }
+    this.promptCountdowns.clear();
+  }
+
+  /** 暂停或恢复待处理确认卡（intent / plan）的倒计时；无倒计时或不存在返回 false */
+  holdPrompt(id: string, hold: boolean): boolean {
+    const idx = this.prompts.findIndex((p) => p.id === id && (p.kind === 'intent' || p.kind === 'plan'));
+    if (idx < 0) return false;
+    const entry = this.promptCountdowns.get(id);
+    if (!entry) return false;
+    if (hold) {
+      if (entry.held) return true;
+      if (entry.timer) clearTimeout(entry.timer);
+      entry.timer = null;
+      entry.remainingMs = Math.max(0, (entry.deadline ?? this.now()) - this.now());
+      entry.deadline = null;
+      entry.held = true;
+      const cur = this.prompts[idx]!;
+      const next = this.prompts.slice();
+      next[idx] = { ...cur, held: true, deadline: null } as PendingPrompt;
+      this.prompts = next;
+      this.notifyPrompts();
+      return true;
+    }
+    if (!entry.held) return true;
+    const ms = Math.max(0, entry.remainingMs);
+    const deadline = this.now() + ms;
+    entry.held = false;
+    entry.deadline = deadline;
+    entry.timer = setTimeout(() => {
+      const cur = this.promptCountdowns.get(id);
+      if (!cur || cur.held) return;
+      this.promptCountdowns.delete(id);
+      entry.onExpire();
+    }, ms);
+    const cur = this.prompts[idx]!;
+    const next = this.prompts.slice();
+    next[idx] = { ...cur, held: false, deadline } as PendingPrompt;
+    this.prompts = next;
+    this.notifyPrompts();
+    return true;
+  }
+
+  private resolveIntent(
+    id: string,
+    outcome: { outcome: 'confirmed' | 'timeout' | 'cancelled' } | { outcome: 'corrected'; text: string },
+  ): boolean {
+    const waiter = this.intentWaiters.get(id);
+    if (!waiter) return false;
+    this.intentWaiters.delete(id);
+    this.dropPrompt(id, { persist: false });
+    waiter(outcome);
+    return true;
+  }
+
+  private cancelAllIntents(): void {
+    if (this.intentWaiters.size === 0) return;
+    const entries = [...this.intentWaiters.entries()];
+    this.intentWaiters.clear();
+    for (const [id, waiter] of entries) {
+      this.clearPromptCountdown(id);
+      waiter({ outcome: 'cancelled' });
+    }
+  }
+
+  private enterPlanMode(): void {
+    if ((this.applied.permissionMode ?? 'auto') === 'plan') return;
+    this.applied.permissionMode = 'plan';
+    this.handoffNoted = true;
+    this.addPendingNote(HANDOFF_BLOCK);
+    this.hooks.onMode?.('plan');
+  }
+
+  private addDecision(input: {
+    decision: string;
+    reason: string;
+    replaces?: number;
+    source: DecisionSource;
+    requireReason?: boolean;
+  }): AddDecisionResult {
+    if (!this.decisionStore) return { ok: false, error: '讨论定稿存储不可用' };
+    const res = this.decisionStore.add(this.sessionId, { ...input, at: this.now() });
+    if (res.ok) this.hooks.onDecisions?.(res.items);
+    return res;
+  }
+
+  private async handleConfirmIntent(args: Json, meta: { toolUseId: string | undefined }): Promise<Json> {
+    const tu = meta.toolUseId ? this.toolUses.get(meta.toolUseId) : undefined;
+    if (tu && !tu.mainThread) {
+      return {
+        content: [{ type: 'text', text: 'confirm_intent 只能在主会话调用，不能在子代理中调用。' }],
+        isError: true,
+      };
+    }
+    const understanding = typeof args?.understanding === 'string' ? args.understanding.trim() : '';
+    if (!understanding) {
+      return {
+        content: [{ type: 'text', text: 'understanding 不能为空。' }],
+        isError: true,
+      };
+    }
+    if (this.closed || this.interrupting) {
+      return { content: [{ type: 'text', text: 'cancelled：本轮已中断。' }] };
+    }
+    const id = randomUUID();
+    const seconds = this.promptCountdown?.().intentSeconds ?? DEFAULT_PROMPT_COUNTDOWN.intentSeconds;
+    const outcomePromise = new Promise<
+      { outcome: 'confirmed' | 'timeout' | 'cancelled' } | { outcome: 'corrected'; text: string }
+    >((resolve) => {
+      this.intentWaiters.set(id, resolve);
+    });
+    const countdown = this.startPromptCountdown(id, seconds, () => {
+      this.resolveIntent(id, { outcome: 'timeout' });
+    });
+    const prompt: PendingPrompt = {
+      kind: 'intent',
+      id,
+      ...(meta.toolUseId ? { toolUseId: meta.toolUseId } : {}),
+      understanding,
+      at: this.now(),
+      seconds: countdown.seconds,
+      deadline: countdown.deadline,
+      held: countdown.held,
+    };
+    this.prompts = [...this.prompts, prompt];
+    this.notifyPrompts();
+    this.syncPhase();
+
+    const result = await outcomePromise;
+    if (result.outcome === 'cancelled') {
+      return { content: [{ type: 'text', text: 'cancelled：本轮已中断。' }] };
+    }
+    this.intentPassedThisTurn = true;
+    if (result.outcome === 'confirmed') {
+      return { content: [{ type: 'text', text: 'confirmed：用户确认，按以上理解执行。' }] };
+    }
+    if (result.outcome === 'timeout') {
+      return { content: [{ type: 'text', text: 'timeout：倒计时结束用户未反馈，按以上理解执行。' }] };
+    }
+    if (result.outcome === 'corrected') {
+      const correctedText = result.text.trim();
+      if (correctedText && this.decisionStore) {
+        this.addDecision({
+          decision: correctedText.slice(0, 500),
+          reason: '意图确认时用户纠正',
+          source: 'correction',
+        });
+      }
+      return {
+        content: [{ type: 'text', text: `corrected：用户纠正如下，按纠正执行：\n${result.text}` }],
+      };
+    }
+    return { content: [{ type: 'text', text: 'cancelled：本轮已中断。' }] };
+  }
+
+  private handleRecordDecision(args: Json, meta: { toolUseId: string | undefined }): Json {
+    const tu = meta.toolUseId ? this.toolUses.get(meta.toolUseId) : undefined;
+    if (tu && !tu.mainThread) {
+      return {
+        content: [{ type: 'text', text: 'record_decision 只能在主会话调用，不能在子代理中调用。' }],
+        isError: true,
+      };
+    }
+    const decision = typeof args?.decision === 'string' ? args.decision : '';
+    const reason = typeof args?.reason === 'string' ? args.reason : '';
+    const replaces = args?.replaces;
+    if (replaces !== undefined && (typeof replaces !== 'number' || !Number.isInteger(replaces))) {
+      return { content: [{ type: 'text', text: 'replaces 必须是整数' }], isError: true };
+    }
+    const res = this.addDecision({
+      decision,
+      reason,
+      ...(replaces !== undefined ? { replaces } : {}),
+      source: 'model',
+      requireReason: true,
+    });
+    if (!res.ok) {
+      return { content: [{ type: 'text', text: res.error }], isError: true };
+    }
+    return { content: [{ type: 'text', text: `已记录 #${res.item.n}` }] };
   }
 
   /** 写 can_use_tool 的 control_response（进程已不在则忽略） */
@@ -2014,6 +2277,10 @@ export class Runner {
         if (stNote) parts.push(stNote);
       }
       if ((this.applied.permissionMode ?? 'auto') === 'plan') parts.push(HANDOFF_BLOCK);
+      if (this.decisionStore) {
+        const decNote = renderDecisions(this.decisionStore.list(this.sessionId));
+        if (decNote) parts.push(decNote);
+      }
       if (parts.length) response = { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: parts.join('\n\n') } };
     } catch { /* 出错就不介入 */ }
     try {
@@ -2043,24 +2310,42 @@ export class Runner {
     let prompt: PendingPrompt | null = null;
     if (req.tool_name === 'AskUserQuestion' && Array.isArray(input.questions)) {
       const questions = sanitizeQuestions(input.questions);
-      if (questions.length > 0) prompt = { kind: 'question', id, toolUseId, questions, at: Date.now() };
+      if (questions.length > 0) prompt = { kind: 'question', id, toolUseId, questions, at: this.now() };
     } else if (req.tool_name === 'ExitPlanMode') {
+      const planSeconds = this.promptCountdown?.().planSeconds ?? DEFAULT_PROMPT_COUNTDOWN.planSeconds;
+      const countdown =
+        planSeconds > 0
+          ? this.startPromptCountdown(id, planSeconds, () => {
+              const cur = this.prompts.find((x) => x.id === id && x.kind === 'plan');
+              if (!cur) return;
+              this.hooks.onPlanAutoApproved?.(id, cur.toolUseId);
+              if (this.reply(id, { kind: 'approve' })) {
+                this.hooks.onMode?.('auto');
+              }
+            })
+          : null;
       prompt = {
         kind: 'plan',
         id,
         toolUseId,
         plan: typeof input.plan === 'string' ? input.plan : '',
         planFilePath: typeof input.planFilePath === 'string' ? input.planFilePath : undefined,
-        at: Date.now(),
+        at: this.now(),
+        ...(countdown ? countdown : {}),
       };
     } else if (req.tool_name === 'EnterPlanMode' && (this.applied.permissionMode ?? 'auto') !== 'plan') {
+      if (this.intentPassedThisTurn) {
+        this.respondPrompt(id, { behavior: 'allow', updatedInput: input });
+        this.enterPlanMode();
+        return;
+      }
       const reason = extractEnterPlanReason(input);
       prompt = {
         kind: 'enterPlan',
         id,
         toolUseId,
         ...(reason ? { reason } : {}),
-        at: Date.now(),
+        at: this.now(),
       };
     }
     if (!prompt) {
@@ -2088,6 +2373,15 @@ export class Runner {
   reply(id: string, reply: PromptReply): boolean {
     const p = this.prompts.find((x) => x.id === id);
     if (!p || !reply || typeof reply !== 'object') return false;
+    if (p.kind === 'intent') {
+      if (reply.kind === 'intentConfirm') {
+        return this.resolveIntent(id, { outcome: 'confirmed' });
+      }
+      if (reply.kind === 'intentCorrect' && typeof reply.text === 'string') {
+        return this.resolveIntent(id, { outcome: 'corrected', text: reply.text });
+      }
+      return false;
+    }
     const orig = this.promptInputs.get(id) ?? {};
     let response: Json;
     let switchToAuto = false;
@@ -2137,11 +2431,8 @@ export class Runner {
       this.chain = this.chain
         .then(() => (this.alive ? this.control.request('set_permission_mode', { mode: 'bypassPermissions' }).then(() => undefined) : undefined))
         .catch((e) => console.warn(`[runner ${this.sessionId.slice(0, 8)}] 切换权限模式失败:`, e instanceof Error ? e.message : e));
-    } else if (switchToPlan && (this.applied.permissionMode ?? 'auto') !== 'plan') {
-      this.applied.permissionMode = 'plan';
-      this.handoffNoted = true;
-      this.addPendingNote(HANDOFF_BLOCK);
-      this.hooks.onMode?.('plan');
+    } else if (switchToPlan) {
+      this.enterPlanMode();
     }
     return true;
   }
@@ -2156,7 +2447,10 @@ export class Runner {
     this.advisor?.cancelRequest();
     this.evolve?.monitor.cancelOpen({ sessionId: this.sessionId, scope: 'main' });
     // 卡在等用户回应的工具先拒掉，CLI 才能顺利走中断流程
-    for (const p of this.prompts) this.respondPrompt(p.id, { behavior: 'deny', message: 'The user interrupted.' });
+    this.cancelAllIntents();
+    for (const p of this.prompts) {
+      if (p.kind !== 'intent') this.respondPrompt(p.id, { behavior: 'deny', message: 'The user interrupted.' });
+    }
     this.clearPrompts();
     const seq = this.turnSeq;
     this.control
@@ -2261,12 +2555,16 @@ export class Runner {
   /** 优雅关闭：先对挂起的待回应请求写 deny 收尾（保留磁盘记录待重启恢复），再关 stdin，宽限期后强杀。 */
   shutdown(graceMs = 2000): void {
     this.intentional = true;
+    this.cancelAllIntents();
     this.clearTimers();
     const proc = this.proc;
-    if (!proc || this.closed) return;
+    if (!proc || this.closed) {
+      this.clearPrompts({ persist: false });
+      return;
+    }
     if (this.prompts.length > 0) {
       for (const p of this.prompts) {
-        this.respondPrompt(p.id, { behavior: 'deny', message: SHUTDOWN_PROMPT_DENY_MESSAGE });
+        if (p.kind !== 'intent') this.respondPrompt(p.id, { behavior: 'deny', message: SHUTDOWN_PROMPT_DENY_MESSAGE });
       }
       this.clearPrompts({ persist: false });
     }
@@ -2806,6 +3104,7 @@ export class Runner {
   private clearTimers(): void {
     this.clearIdle();
     this.clearLimbo();
+    this.clearAllPromptCountdowns();
     if (this.killTimer) clearTimeout(this.killTimer);
     this.killTimer = null;
   }
@@ -2833,6 +3132,7 @@ export class Runner {
     this.expectNext = false;
     this.notifyTasks();
     this.emitWaiting();
+    this.cancelAllIntents();
     this.clearPrompts({ persist: false }); // 进程退出只清内存，保留磁盘记录供重启后恢复
     this.clearTimers();
     this.proc = null;

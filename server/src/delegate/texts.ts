@@ -284,6 +284,8 @@ const OVERRIDABLE_TOOLS = new Set([
   'delegate_result',
   'delegate_agents',
   'request_compaction',
+  'confirm_intent',
+  'record_decision',
 ]);
 
 /** 出厂文件（相对 delegate 资源目录）应有的内容，不含末尾换行 */
