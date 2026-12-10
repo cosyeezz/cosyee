@@ -178,6 +178,12 @@ export function createLedger(opts: LedgerServiceOptions): LedgerService {
     }
   };
 
+  const summaryCache = new Map<
+    LedgerSummaryRange,
+    { at: number; writeSeq: number; dayKey: string; result: LedgerSummary }
+  >();
+  const SUMMARY_CACHE_TTL_MS = 5_000;
+
   return {
     sink: store,
 
@@ -310,6 +316,12 @@ export function createLedger(opts: LedgerServiceOptions): LedgerService {
       const y = endDate.getFullYear();
       const m = endDate.getMonth();
       const d = endDate.getDate();
+      const todayKey = formatLocalDay(endDate);
+      const seq = store.writeSeq();
+      const hit = summaryCache.get(range);
+      if (hit && hit.writeSeq === seq && hit.dayKey === todayKey && untilAt >= hit.at && untilAt - hit.at < SUMMARY_CACHE_TTL_MS) {
+        return hit.result;
+      }
 
       const daily: LedgerSummaryDay[] = [];
       const dayMap = new Map<string, LedgerSummaryDay>();
@@ -444,7 +456,7 @@ export function createLedger(opts: LedgerServiceOptions): LedgerService {
         (a, b) => b.requests - a.requests || b.costUsd - a.costUsd || a.backend.localeCompare(b.backend),
       );
 
-      return {
+      const result: LedgerSummary = {
         enabled: store.enabled(),
         range,
         sinceAt,
@@ -453,6 +465,8 @@ export function createLedger(opts: LedgerServiceOptions): LedgerService {
         daily,
         tree,
       };
+      summaryCache.set(range, { at: untilAt, writeSeq: seq, dayKey: todayKey, result });
+      return result;
     },
 
     sessionRequests(sessionId: string): LedgerRequest[] {

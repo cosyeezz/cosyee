@@ -108,6 +108,8 @@ interface CompactFlow {
 /** 一个 WebSocket 连接的抽象，便于测试。 */
 export interface Client {
   send(msg: ServerMsg): void;
+  /** 可选：广播 / 多端推送时直接发已序列化好的 JSON 字符串，避免每个客户端重复 JSON.stringify */
+  sendRaw?(raw: string): void;
 }
 
 export interface ManagerOptions {
@@ -1378,12 +1380,31 @@ export class Manager {
   }
 
   private broadcast(m: ServerMsg): void {
-    for (const c of this.clients) this.safeSend(c, m);
+    this.sendToSet(this.clients, m);
   }
 
   private emit(sessionId: string, m: ServerMsg): void {
     const set = this.subs.get(sessionId);
-    if (set) for (const c of set) this.safeSend(c, m);
+    if (set) this.sendToSet(set, m);
+  }
+
+  private sendToSet(set: ReadonlySet<Client>, m: ServerMsg): void {
+    if (set.size === 0) return;
+    if (set.size === 1) {
+      for (const c of set) this.safeSend(c, m);
+      return;
+    }
+    let raw: string | null = null;
+    for (const c of set) {
+      if (c.sendRaw) {
+        if (raw === null) raw = JSON.stringify(m);
+        try {
+          c.sendRaw(raw);
+        } catch { /* 连接已断，由 removeClient 清理 */ }
+      } else {
+        this.safeSend(c, m);
+      }
+    }
   }
 
   private safeSend(c: Client, m: ServerMsg): void {

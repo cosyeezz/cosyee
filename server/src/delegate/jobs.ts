@@ -251,21 +251,42 @@ function gitOutSync(args: string[], cwd: string): string | null {
   }
 }
 
-/** 任务 cwd（或所属 git 主仓库根 / worktree 根）下是否存在 docs/hello/index.md */
+const HELLO_INDEX_CACHE_MAX = 256;
+const HELLO_INDEX_CACHE_TTL_MS = 60_000;
+const helloIndexCache = new Map<string, { at: number; value: boolean }>();
+
+/** 任务 cwd（或所属 git 主仓库根 / worktree 根）下是否存在 docs/hello/index.md（带短 TTL 缓存，避免每次同步 spawn git） */
 function hasHelloIndex(cwd: string): boolean {
   if (!cwd) return false;
   if (isExistingFile(path.join(cwd, 'docs', 'hello', 'index.md'))) return true;
-  if (!fs.existsSync(cwd)) return false;
-  const commonRaw =
-    gitOutSync(['rev-parse', '--path-format=absolute', '--git-common-dir'], cwd) ??
-    gitOutSync(['rev-parse', '--git-common-dir'], cwd);
-  if (commonRaw) {
-    const mainRoot = path.dirname(path.resolve(cwd, commonRaw));
-    if (isExistingFile(path.join(mainRoot, 'docs', 'hello', 'index.md'))) return true;
+  const now = Date.now();
+  const hit = helloIndexCache.get(cwd);
+  if (hit && now - hit.at < HELLO_INDEX_CACHE_TTL_MS) {
+    helloIndexCache.delete(cwd);
+    helloIndexCache.set(cwd, hit);
+    return hit.value;
   }
-  const topLevel = gitOutSync(['rev-parse', '--show-toplevel'], cwd);
-  if (topLevel && isExistingFile(path.join(topLevel, 'docs', 'hello', 'index.md'))) return true;
-  return false;
+  let value = false;
+  if (fs.existsSync(cwd)) {
+    const commonRaw =
+      gitOutSync(['rev-parse', '--path-format=absolute', '--git-common-dir'], cwd) ??
+      gitOutSync(['rev-parse', '--git-common-dir'], cwd);
+    if (commonRaw) {
+      const mainRoot = path.dirname(path.resolve(cwd, commonRaw));
+      if (isExistingFile(path.join(mainRoot, 'docs', 'hello', 'index.md'))) value = true;
+    }
+    if (!value) {
+      const topLevel = gitOutSync(['rev-parse', '--show-toplevel'], cwd);
+      if (topLevel && isExistingFile(path.join(topLevel, 'docs', 'hello', 'index.md'))) value = true;
+    }
+  }
+  helloIndexCache.delete(cwd);
+  helloIndexCache.set(cwd, { at: now, value });
+  if (helloIndexCache.size > HELLO_INDEX_CACHE_MAX) {
+    const oldest = helloIndexCache.keys().next().value;
+    if (oldest !== undefined) helloIndexCache.delete(oldest);
+  }
+  return value;
 }
 
 let defaultPluginDir: (() => string) | undefined;

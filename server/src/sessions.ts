@@ -781,11 +781,16 @@ export class Sessions {
     const stream = fs.createReadStream(file, { encoding: 'utf8', ...(start > 0 ? { start } : {}) });
     const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
     let skipFirst = start > 0;
+    let linesSinceYield = 0;
     try {
       for await (const line of rl) {
         if (skipFirst) {
           skipFirst = false;
           continue;
+        }
+        if (++linesSinceYield >= 2000) {
+          linesSinceYield = 0;
+          await new Promise<void>((r) => setImmediate(r));
         }
         if (!line.includes('mcp__cosyee__session_send') && !line.includes('⟦会话间消息｜')) continue;
         const e = parseLine(line);
@@ -855,6 +860,10 @@ export class Sessions {
         carryChunks.push(Buffer.from(chunk.subarray(sliceStart, bytesRead)));
       }
       pos += bytesRead;
+      // 大文件或一次追加较多字节时，在 256KB 块之间让出事件循环，避免饿死并发 HTTP 请求与定时器
+      if (pos < limitSize) {
+        await new Promise<void>((r) => setImmediate(r));
+      }
     }
 
     let trailingLine: string | null = null;

@@ -180,6 +180,7 @@ export class LedgerStore implements LedgerSink {
   private _enabled = false;
   private warned = false;
   private closed = false;
+  private _writeSeq = 0;
   private flushTimer: NodeJS.Timeout | null = null;
   private pruneTimer: NodeJS.Timeout | null = null;
   private immediateScheduled = false;
@@ -228,6 +229,11 @@ export class LedgerStore implements LedgerSink {
 
   enabled(): boolean {
     return this._enabled && !this.closed;
+  }
+
+  /** 每次落盘提交或清理后递增，供上层查询缓存判断是否失效 */
+  writeSeq(): number {
+    return this._writeSeq;
   }
 
   record(r: LedgerRequest): void {
@@ -318,6 +324,7 @@ export class LedgerStore implements LedgerSink {
         }
         db.exec('COMMIT');
         inTx = false;
+        this._writeSeq++;
       } catch (e) {
         if (inTx) {
           try {

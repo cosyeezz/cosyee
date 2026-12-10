@@ -41,19 +41,46 @@ function hostMatches(hostKey: string, domain: string): boolean {
   return d === domain || d.endsWith(`.${domain}`);
 }
 
-/** 读 Cookies 库（复制到临时目录后只读打开）；失败返回 null */
-function readCookieFile(profileDir: string): Record<SocialPlatform, boolean | null> | null {
+type ParsedCookie = { domain: string; name: string; value: string; expires: number };
+const COOKIE_FILE_CACHE_MAX = 32;
+const cookieFileCache = new Map<string, { mtimeMs: number; size: number; cookies: ParsedCookie[] }>();
+
+function statesFromParsedCookies(cookies: readonly ParsedCookie[]): Record<SocialPlatform, boolean | null> {
+  const out = emptyStates();
+  for (const s of LOGIN_SITES) {
+    out[s.platform] = loggedInFrom(
+      cookies.filter((c) => hostMatches(c.domain, s.cookieDomain)),
+      s.platform,
+    );
+  }
+  return out;
+}
+
+/** 读 Cookies 库（异步复制到临时目录后只读打开，按 mtime+size 缓存解析出的 cookie 列表）；失败返回 null */
+async function readCookieFile(profileDir: string): Promise<Record<SocialPlatform, boolean | null> | null> {
   const file = path.join(profileDir, 'Default', 'Network', 'Cookies');
   const mod = loadSqlite();
-  if (!mod || !fs.existsSync(file)) return null;
+  if (!mod) return null;
+  let st: fs.Stats;
+  try {
+    st = await fs.promises.stat(file);
+  } catch {
+    return null;
+  }
+  const hit = cookieFileCache.get(file);
+  if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
+    cookieFileCache.delete(file);
+    cookieFileCache.set(file, hit);
+    return statesFromParsedCookies(hit.cookies);
+  }
   const names = [...new Set(LOGIN_SITES.flatMap((s) => s.loginCookies))];
   if (names.length === 0) return null;
   let tmp: string | null = null;
   try {
-    tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-cookies-'));
+    tmp = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'cosyee-cookies-'));
     const copy = path.join(tmp, 'Cookies');
-    fs.copyFileSync(file, copy);
-    fs.chmodSync(copy, 0o600);
+    await fs.promises.copyFile(file, copy);
+    await fs.promises.chmod(copy, 0o600);
     const db = new mod.DatabaseSync(copy, { readOnly: true });
     let rows: Record<string, unknown>[];
     try {
@@ -65,7 +92,7 @@ function readCookieFile(profileDir: string): Record<SocialPlatform, boolean | nu
     } finally {
       db.close();
     }
-    const cookies = rows.map((r) => {
+    const cookies: ParsedCookie[] = rows.map((r) => {
       // 微秒值超过 2^53，node:sqlite 读不出来，所以在 SQL 里除成秒再读
       const exp = Number(r.exp_s) || 0;
       return {
@@ -77,18 +104,17 @@ function readCookieFile(profileDir: string): Record<SocialPlatform, boolean | nu
         expires: exp > 0 ? exp - CHROME_EPOCH_OFFSET_S : -1,
       };
     });
-    const out = emptyStates();
-    for (const s of LOGIN_SITES) {
-      out[s.platform] = loggedInFrom(
-        cookies.filter((c) => hostMatches(c.domain, s.cookieDomain)),
-        s.platform,
-      );
+    cookieFileCache.delete(file);
+    cookieFileCache.set(file, { mtimeMs: st.mtimeMs, size: st.size, cookies });
+    if (cookieFileCache.size > COOKIE_FILE_CACHE_MAX) {
+      const oldest = cookieFileCache.keys().next().value;
+      if (oldest !== undefined) cookieFileCache.delete(oldest);
     }
-    return out;
+    return statesFromParsedCookies(cookies);
   } catch {
     return null;
   } finally {
-    if (tmp) fs.rmSync(tmp, { recursive: true, force: true });
+    if (tmp) await fs.promises.rm(tmp, { recursive: true, force: true }).catch(() => {});
   }
 }
 
@@ -103,47 +129,50 @@ type Cached = { states: Record<SocialPlatform, boolean | null>; checkedAt: numbe
 export function createLoginStates(opts: LoginStateOptions): (profile: string) => Promise<LoginStateResult> {
   const now = opts.now ?? (() => Date.now());
   const last = new Map<string, Cached>();
-  let diskLoaded = false;
+  const inflight = new Map<string, Promise<LoginStateResult>>();
+  let diskLoadP: Promise<void> | null = null;
 
-  const loadDisk = (): void => {
-    if (diskLoaded) return;
-    diskLoaded = true;
-    try {
-      const j = JSON.parse(fs.readFileSync(opts.cacheFile, 'utf8')) as { profiles?: Record<string, Cached> };
-      for (const [id, v] of Object.entries(j.profiles ?? {})) {
-        if (!v || typeof v !== 'object' || typeof v.checkedAt !== 'number' || !v.states) continue;
-        const states = emptyStates();
-        for (const p of Object.keys(states) as SocialPlatform[]) {
-          const x = (v.states as Partial<Record<SocialPlatform, unknown>>)[p];
-          states[p] = typeof x === 'boolean' ? x : null;
+  const loadDisk = (): Promise<void> => {
+    diskLoadP ??= (async () => {
+      try {
+        const raw = await fs.promises.readFile(opts.cacheFile, 'utf8');
+        const j = JSON.parse(raw) as { profiles?: Record<string, Cached> };
+        for (const [id, v] of Object.entries(j.profiles ?? {})) {
+          if (!v || typeof v !== 'object' || typeof v.checkedAt !== 'number' || !v.states) continue;
+          const states = emptyStates();
+          for (const p of Object.keys(states) as SocialPlatform[]) {
+            const x = (v.states as Partial<Record<SocialPlatform, unknown>>)[p];
+            states[p] = typeof x === 'boolean' ? x : null;
+          }
+          last.set(id, { states, checkedAt: v.checkedAt });
         }
-        last.set(id, { states, checkedAt: v.checkedAt });
-      }
-    } catch { /* 没有缓存文件 */ }
+      } catch { /* 没有缓存文件 */ }
+    })();
+    return diskLoadP;
   };
 
-  const saveDisk = (): void => {
+  const saveDisk = async (): Promise<void> => {
     try {
-      fs.mkdirSync(path.dirname(opts.cacheFile), { recursive: true });
+      await fs.promises.mkdir(path.dirname(opts.cacheFile), { recursive: true });
       const profiles = Object.fromEntries(last);
-      fs.writeFileSync(opts.cacheFile, JSON.stringify({ version: 1, profiles }, null, 2), 'utf8');
+      await fs.promises.writeFile(opts.cacheFile, JSON.stringify({ version: 1, profiles }, null, 2), 'utf8');
     } catch { /* 缓存写不了不影响结果 */ }
   };
 
   // 面板展开时每 5 秒查一次：登录态没变时最多 10 分钟落一次盘
   let savedAt = 0;
-  const remember = (profile: string, states: Record<SocialPlatform, boolean | null>, at: number): void => {
+  const remember = async (profile: string, states: Record<SocialPlatform, boolean | null>, at: number): Promise<void> => {
     const prev = last.get(profile);
     const changed = !prev || JSON.stringify(prev.states) !== JSON.stringify(states);
     last.set(profile, { states, checkedAt: at });
     if (changed || at - savedAt >= 10 * 60_000) {
       savedAt = at;
-      saveDisk();
+      await saveDisk();
     }
   };
 
-  return async (profile) => {
-    loadDisk();
+  const runProfile = async (profile: string): Promise<LoginStateResult> => {
+    await loadDisk();
     const session = opts.session(profile);
     let running = false;
     try {
@@ -153,18 +182,28 @@ export function createLoginStates(opts: LoginStateOptions): (profile: string) =>
       try {
         const states = fromCookies(await session.cookies());
         const at = now();
-        remember(profile, states, at);
+        await remember(profile, states, at);
         return { states, checkedAt: at, source: 'cdp' };
       } catch { /* 落到文件 */ }
     }
-    const fromFile = readCookieFile(opts.profileDir(profile));
+    const fromFile = await readCookieFile(opts.profileDir(profile));
     if (fromFile) {
       const at = now();
-      remember(profile, fromFile, at);
+      await remember(profile, fromFile, at);
       return { states: fromFile, checkedAt: at, source: 'file' };
     }
     const hit = last.get(profile);
     if (hit) return { states: { ...hit.states }, checkedAt: hit.checkedAt, source: 'cache' };
     return { states: emptyStates(), checkedAt: null, source: 'none' };
+  };
+
+  return (profile) => {
+    const cur = inflight.get(profile);
+    if (cur) return cur;
+    const p = runProfile(profile).finally(() => {
+      if (inflight.get(profile) === p) inflight.delete(profile);
+    });
+    inflight.set(profile, p);
+    return p;
   };
 }

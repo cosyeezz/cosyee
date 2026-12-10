@@ -54,8 +54,16 @@ const WIN_ZH_LCID: Record<string, string> = {
   '1404': 'zh-MO',
 };
 
-/** Windows 下部分中文用户使用英文界面 + 中文系统区域（Intl 返回 en-US）：读一次系统区域 LCID 兜底 */
+let cachedWinLocale: { at: number; value: string | null } | null = null;
+const WIN_LOCALE_CACHE_MS = 5 * 60_000;
+
+/** Windows 下部分中文用户使用英文界面 + 中文系统区域（Intl 返回 en-US）：读一次系统区域 LCID 兜底（带缓存，避免每次同步 spawn reg.exe） */
 function readWindowsSystemLocale(): string | null {
+  const now = Date.now();
+  if (cachedWinLocale && now - cachedWinLocale.at < WIN_LOCALE_CACHE_MS) {
+    return cachedWinLocale.value;
+  }
+  let value: string | null = null;
   try {
     const out = execFileSync(
       'reg',
@@ -63,10 +71,12 @@ function readWindowsSystemLocale(): string | null {
       { encoding: 'utf8', timeout: 2_000, windowsHide: true },
     );
     const m = /\bDefault\s+REG_SZ\s+([0-9a-fA-F]{4})\b/.exec(out);
-    return m ? (WIN_ZH_LCID[m[1]!.toLowerCase()] ?? null) : null;
+    value = m ? (WIN_ZH_LCID[m[1]!.toLowerCase()] ?? null) : null;
   } catch {
-    return null;
+    value = null;
   }
+  cachedWinLocale = { at: now, value };
+  return value;
 }
 
 function normalizeLocale(raw: string): string | null {

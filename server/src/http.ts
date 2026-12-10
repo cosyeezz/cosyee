@@ -38,6 +38,7 @@ import { SkillConflictError } from './skillDetail.js';
 import { listAllAgentsAsync } from './delegate/agents.js';
 import { setDelegateTuning } from './delegate/tuning.js';
 import { delegateTuningView } from './delegate/tuningView.js';
+import { parsePerfLogConfig, logSlowHttp } from './perfLog.js';
 import { PASTE_LIMIT, PasteTypeError, pasteTarget, savePaste } from './pastes.js';
 import { saveUpload, uploadTarget } from './uploads.js';
 import { type PickMode, pick, supportsMixed } from './picker/index.js';
@@ -4073,11 +4074,16 @@ export function createHandler(deps: HttpDeps) {
     stream.pipe(res);
   }
 
+  const perfCfg = parsePerfLogConfig();
+
   return async function handler(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const perfStart = perfCfg.enabled ? performance.now() : 0;
+    let perfPath = req.url ?? '/';
     try {
       const port = deps.port();
       const bindHost = deps.host ?? '127.0.0.1';
       const url = new URL(req.url ?? '/', `http://127.0.0.1:${port}`);
+      perfPath = url.pathname;
       // 浏览器登录：GET /?token=<t>（或 /auth?token=<t>）校验通过后写 cookie 并 302 到去掉查询参数的地址。
       // Host 校验仍然先做；令牌错误一律 403，不区分原因。
       if (deps.authToken && req.method === 'GET' && (url.pathname === '/' || url.pathname === '/auth') && url.searchParams.has('token')) {
@@ -4145,6 +4151,13 @@ export function createHandler(deps: HttpDeps) {
       const message = e instanceof Error ? e.message : String(e);
       if (!res.headersSent) sendJson(res, status, { error: message });
       else res.destroy();
+    } finally {
+      if (perfCfg.enabled) {
+        const dur = performance.now() - perfStart;
+        if (dur >= perfCfg.slowMs) {
+          logSlowHttp(req.method ?? 'GET', perfPath, res.statusCode || 0, dur);
+        }
+      }
     }
   };
 }

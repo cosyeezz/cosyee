@@ -109,6 +109,43 @@ class Mutex {
 
 export { loggedInFrom } from '../browser/sites.js';
 
+async function dirSizeAsync(dir: string): Promise<number> {
+  const dirs = [dir];
+  const files: string[] = [];
+  while (dirs.length > 0) {
+    const batch = dirs.splice(0, 16);
+    const lists = await Promise.all(
+      batch.map(async (cur) => {
+        try {
+          return { cur, list: await fs.promises.readdir(cur, { withFileTypes: true }) };
+        } catch {
+          return { cur, list: [] as fs.Dirent[] };
+        }
+      }),
+    );
+    for (const { cur, list } of lists) {
+      for (const d of list) {
+        const p = path.join(cur, d.name);
+        if (d.isDirectory()) dirs.push(p);
+        else files.push(p);
+      }
+    }
+  }
+  let total = 0;
+  let idx = 0;
+  const workers = Array.from({ length: Math.min(16, files.length) }, async () => {
+    while (idx < files.length) {
+      const f = files[idx++]!;
+      try {
+        const st = await fs.promises.stat(f);
+        total += st.size;
+      } catch { /* 忽略 */ }
+    }
+  });
+  await Promise.all(workers);
+  return total;
+}
+
 function dirSize(dir: string): number {
   let total = 0;
   let list: fs.Dirent[];
@@ -151,6 +188,8 @@ export class VideoService implements VideoApi {
   private readonly fetchers: Record<Platform, Fetcher>;
   private aliases: Record<string, string> = {};
   private sizeCache: { at: number; bytes: number } | null = null;
+  private sizeInflight: Promise<number> | null = null;
+  private sizeGen = 0;
   private sweepTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(private readonly o: VideoServiceOptions) {
@@ -352,7 +391,7 @@ export class VideoService implements VideoApi {
 
       const meta = await this.local.run(() => this.processLocal(job, key, platform, src, fetched, mode, transcript, tools, maxSeconds));
       job.result = this.resultOf(meta);
-      this.sizeCache = null;
+      this.invalidateSizeCache();
       this.update(job, { stage: 'done', pct: undefined, detail: undefined, waitMs: undefined }, true);
     } catch (e) {
       const f = toFailure(e);
@@ -639,7 +678,7 @@ export class VideoService implements VideoApi {
       fs.rmSync(e.dir, { recursive: true, force: true });
       total -= e.size;
     }
-    this.sizeCache = null;
+    this.invalidateSizeCache();
   }
 
   async clearCache(): Promise<void> {
@@ -650,7 +689,7 @@ export class VideoService implements VideoApi {
     for (const n of names) if (!active.has(n)) fs.rmSync(path.join(root, n), { recursive: true, force: true });
     this.aliases = {};
     this.saveAliases();
-    this.sizeCache = null;
+    this.invalidateSizeCache();
   }
 
   // ───────────── 放大 ─────────────
@@ -669,24 +708,43 @@ export class VideoService implements VideoApi {
     const r = await this.local.run(() => zoomFrames(tools, m.videoPath!, req, duration, out));
     m.lastUsed = this.now();
     try { fs.writeFileSync(path.join(path.dirname(m.indexPath), 'meta.json'), JSON.stringify(m, null, 2)); } catch { /* 忽略 */ }
-    this.sizeCache = null;
+    this.invalidateSizeCache();
     return r;
   }
 
   // ───────────── 状态 ─────────────
 
-  private cacheBytes(): number {
+  private invalidateSizeCache(): void {
+    this.sizeCache = null;
+    this.sizeInflight = null;
+    this.sizeGen++;
+  }
+
+  private async cacheBytesAsync(): Promise<number> {
     const t = this.now();
-    if (this.sizeCache && t - this.sizeCache.at < 10_000) return this.sizeCache.bytes;
-    const bytes = dirSize(path.join(this.o.cacheDir, 'entries'));
-    this.sizeCache = { at: t, bytes };
-    return bytes;
+    if (this.sizeCache && t - this.sizeCache.at < 60_000) return this.sizeCache.bytes;
+    if (this.sizeInflight) return this.sizeInflight;
+    const gen = this.sizeGen;
+    const p = dirSizeAsync(path.join(this.o.cacheDir, 'entries')).then((bytes) => {
+      if (this.sizeGen === gen) {
+        this.sizeCache = { at: this.now(), bytes };
+      }
+      if (this.sizeInflight === p) this.sizeInflight = null;
+      return bytes;
+    });
+    this.sizeInflight = p;
+    return p;
   }
 
   async status(): Promise<VideoStatus> {
     const gate = this.gate.status();
-    // 登录态由注入的检测给出（不启动浏览器）；没有注入时显示为未知
-    const login = await this.o.loginStates?.('default').catch(() => null);
+    // 登录态、组件探测与缓存体积并行异步查询，避免阻塞事件循环
+    const [login, ff, yt, cacheBytes] = await Promise.all([
+      this.o.loginStates?.('default').catch(() => null) ?? Promise.resolve(null),
+      this.o.ffmpeg.locate().catch(() => null),
+      this.o.ytdlp.locate().catch(() => null),
+      this.cacheBytesAsync(),
+    ]);
     const platforms: VideoPlatformStatus[] = ALL_PLATFORMS.map((p) => ({
       platform: p,
       cooldownUntil: gate[p].cooldownUntil,
@@ -713,17 +771,13 @@ export class VideoService implements VideoApi {
         source: login?.source ?? 'none',
       };
     });
-    const [ff, yt] = await Promise.all([
-      this.o.ffmpeg.locate().catch(() => null),
-      this.o.ytdlp.locate().catch(() => null),
-    ]);
     const cutoff = this.now() - FINISHED_KEEP_MS;
     return {
       settings: this.settings(),
       platforms,
       sites,
       components: { ffmpeg: !!ff, ytdlp: !!yt },
-      cacheBytes: this.cacheBytes(),
+      cacheBytes,
       jobs: [...this.jobs.values()].map((j) => j.view).filter((v) => !isFinished(v.stage) || v.updatedAt >= cutoff),
     };
   }

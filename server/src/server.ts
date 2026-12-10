@@ -149,6 +149,7 @@ import { ensureEvolvePlugin, watchSkillAssets } from './evolve/skill.js';
 import { SKILL_NAME_BY_DIR } from './evolve/targets.js';
 import { readGlobalInjection } from './hello/global.js';
 import { ensureHelloPlugin, helloWrapperPath } from './hello/skill.js';
+import { parsePerfLogConfig, startEventLoopMonitor } from './perfLog.js';
 import { TerminalManager } from './terminal/index.js';
 
 /** state.json 里最多保留多少个会话的配置记录（超出丢最久没用的） */
@@ -271,7 +272,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   const stops = new StopStore(store);
   const replies = new Replies(store);
   const trash = new Trash(store, dots, pins, undefined, stops);
-  const toolStats = new ToolStatsStore();
+  const toolStats = new ToolStatsStore(undefined, undefined, 5_000);
   const compactStats = new CompactStatsStore();
   // 多账号：manager / sessions 与 accounts 互相需要，同样用闭包延后取
   let accounts: Accounts | null = null;
@@ -1836,6 +1837,9 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       send(msg: ServerMsg): void {
         if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
       },
+      sendRaw(raw: string): void {
+        if (ws.readyState === WebSocket.OPEN) ws.send(raw);
+      },
     };
     manager.addClient(client);
     ws.on('message', (data) => {
@@ -1853,6 +1857,10 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   }
 
   // 心跳：每 30s 发 ping；上一轮没回 pong 的连接直接终止
+  const perfCfg = parsePerfLogConfig();
+  const perfMonitor = perfCfg.enabled
+    ? startEventLoopMonitor({ resolution: 10, reportIntervalMs: perfCfg.reportIntervalMs, slowMs: perfCfg.slowMs })
+    : null;
   const heartbeat = setInterval(() => {
     for (const set of [wss.clients, terminalWss.clients, speechWss.clients, sttWss.clients]) {
       for (const ws of set) {
@@ -1901,6 +1909,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   let stopping: Promise<void> | null = null;
   const stop = (): Promise<void> => {
     stopping ??= (async () => {
+      perfMonitor?.stop();
       clearInterval(heartbeat);
       stopSkillWatcher?.();
       // 先优雅停主会话与委派（abortAll 置 closing 并 silent abort，保留磁盘上的 running 状态），再销毁各进程池

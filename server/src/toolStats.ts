@@ -36,7 +36,8 @@ interface CacheFile {
   files: Record<string, FileEntry>;
 }
 
-const CHUNK = 4 * 1024 * 1024;
+const CHUNK = 256 * 1024;
+const SCAN_CONCURRENCY = 16;
 const NL = 0x0a;
 const RECENT_PER_FILE = 5;
 const SUMMARY_MAX = 120;
@@ -219,43 +220,73 @@ async function scanFrom(
   }
 }
 
+async function mapLimit<T, R>(items: readonly T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  const out = new Array<R>(items.length);
+  let i = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (i < items.length) {
+      const idx = i++;
+      out[idx] = await fn(items[idx]!);
+    }
+  });
+  await Promise.all(workers);
+  return out;
+}
+
 /** projects 下所有会话记录：<项目>/<会话>.jsonl 与 <项目>/<会话>/subagents/agent-*.jsonl */
 async function listTranscripts(root: string): Promise<{ files: string[]; sessions: number }> {
   const files: string[] = [];
   let sessions = 0;
   const dirs = await fs.promises.readdir(root, { withFileTypes: true }).catch(() => []);
-  for (const d of dirs) {
-    if (!d.isDirectory()) continue;
-    const proj = path.join(root, d.name);
+  const projDirs = dirs.filter((d) => d.isDirectory()).map((d) => path.join(root, d.name));
+  const subDirs: string[] = [];
+
+  await mapLimit(projDirs, SCAN_CONCURRENCY, async (proj) => {
     const items = await fs.promises.readdir(proj, { withFileTypes: true }).catch(() => []);
     for (const it of items) {
       if (it.isFile() && it.name.endsWith('.jsonl')) {
         files.push(path.join(proj, it.name));
         sessions++;
       } else if (it.isDirectory()) {
-        const sub = path.join(proj, it.name, 'subagents');
-        const agents = await fs.promises.readdir(sub).catch(() => [] as string[]);
-        for (const a of agents) if (a.startsWith('agent-') && a.endsWith('.jsonl')) files.push(path.join(sub, a));
+        subDirs.push(path.join(proj, it.name, 'subagents'));
       }
     }
-  }
+  });
+
+  await mapLimit(subDirs, SCAN_CONCURRENCY, async (sub) => {
+    const agents = await fs.promises.readdir(sub).catch(() => [] as string[]);
+    for (const a of agents) {
+      if (a.startsWith('agent-') && a.endsWith('.jsonl')) files.push(path.join(sub, a));
+    }
+  });
+
   return { files, sessions };
 }
 
 export class ToolStatsStore {
   private cache: CacheFile | null = null;
   private running: Promise<ToolStats> | null = null;
+  private lastResult: { at: number; stats: ToolStats } | null = null;
 
   constructor(
     private readonly root: () => string = projectsDir,
     private readonly cacheFile: string = path.join(cosyeeHome(), 'tool-stats.json'),
+    private readonly ttlMs: number = 0,
   ) {}
 
   /** 增量扫描并返回合计；同时只跑一次，并发请求共用结果 */
   get(): Promise<ToolStats> {
-    this.running ??= this.scan().finally(() => {
-      this.running = null;
-    });
+    if (this.ttlMs > 0 && this.lastResult && Date.now() - this.lastResult.at < this.ttlMs) {
+      return Promise.resolve(this.lastResult.stats);
+    }
+    this.running ??= this.scan()
+      .then((stats) => {
+        this.lastResult = { at: Date.now(), stats };
+        return stats;
+      })
+      .finally(() => {
+        this.running = null;
+      });
     return this.running;
   }
 
@@ -304,9 +335,9 @@ export class ToolStatsStore {
     const { files, sessions } = await listTranscripts(this.root());
     const next: Record<string, FileEntry> = {};
     let changed = files.length !== Object.keys(cache.files).length;
-    for (const f of files) {
+    await mapLimit(files, SCAN_CONCURRENCY, async (f) => {
       const st = await fs.promises.stat(f).catch(() => null);
-      if (!st) continue;
+      if (!st) return;
       let ent = cache.files[f];
       if (!ent || st.size < ent.offset) {
         ent = { offset: 0, counts: {}, skills: {}, recent: { tools: {}, skills: {} } };
@@ -329,7 +360,7 @@ export class ToolStatsStore {
         }
       }
       next[f] = ent;
-    }
+    });
     cache.files = next;
     if (changed) await this.save(cache);
 
