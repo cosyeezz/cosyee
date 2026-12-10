@@ -891,11 +891,12 @@ describe('DelegateJobs.drain / cancelDrain', () => {
     });
 
     // 排队等待名额期间一直保持 resuming，且未拉起后端
-    await tick(30);
+    await vi.waitFor(() => {
+      const queued = jobs.list().find((j) => j.conversationId === cid);
+      expect(queued?.state).toBe('resuming');
+      expect(queued?.tail).toContain('排队中');
+    });
     expect(runOpts).toBeNull();
-    const queued = jobs.list().find((j) => j.conversationId === cid);
-    expect(queued?.state).toBe('resuming');
-    expect(queued?.tail).toContain('排队中');
     await jobs.flushPersist();
     expect(rec.readJobs(sid)?.jobs.find((j) => j.conversationId === cid)?.state).toBe('resuming');
 

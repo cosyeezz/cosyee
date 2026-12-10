@@ -13,7 +13,7 @@ import { codexMcpConfig } from './mcpSync.js';
 import { codexDefaultAccountHome } from '../paths.js';
 import type { Json } from '../transcript.js';
 import { CRASH_RETRY_PREFIX } from './acp.js';
-import { BackendError, taskIdentityEnv, type BackendCompactOptions, type BackendCompactResult, type BackendResult, type BackendRunOptions, type DelegateBackend } from './backend.js';
+import { BackendError, stripInheritedIdentity, taskIdentityEnv, type BackendCompactOptions, type BackendCompactResult, type BackendResult, type BackendRunOptions, type DelegateBackend } from './backend.js';
 import { safePush } from './usage/index.js';
 import { getDelegateTuning } from './tuning.js';
 import { CODEX_NOT_LOGGED_IN, type CodexInfo, probeCodexVersion, resolveCodexInfo } from './codex.js';
@@ -375,7 +375,7 @@ export class CodexProc {
     try {
       this.proc = ctx.spawn(spec.command, spec.args, {
         cwd,
-        env: codexAccountEnv(account.dir, ctx.baseEnv),
+        env: stripInheritedIdentity(codexAccountEnv(account.dir, ctx.baseEnv)),
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
         windowsVerbatimArguments: spec.verbatim,

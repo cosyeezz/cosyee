@@ -12,8 +12,11 @@ function findSh(): string | null {
   for (const p of ['C:\\Program Files\\Git\\bin\\sh.exe', 'C:\\Program Files\\Git\\usr\\bin\\sh.exe']) {
     if (fs.existsSync(p)) return p;
   }
-  return null;
+  const probe = spawnSync('sh', ['-c', ':'], { encoding: 'utf8' });
+  return probe.status === 0 ? 'sh' : null;
 }
+
+const SH_PATH = findSh();
 
 let dir: string;
 beforeEach(() => {
@@ -51,7 +54,9 @@ function gen(bin: string | null) {
   ensureBrowserPlugin({ pluginDir, dataDir, install: install(bin), platform: 'darwin' });
   const wrapper = path.join(pluginDir, 'bin', 'cosyee-browser');
   const run = (...args: string[]) =>
-    spawnSync(wrapper, args, { encoding: 'utf8', env: { ...process.env, COSYEE_BROWSER_CALLER: '', FAKE_NO_CDP: '' } });
+    process.platform === 'win32'
+      ? spawnSync(SH_PATH ?? 'sh', [wrapper, ...args], { encoding: 'utf8', env: { ...process.env, COSYEE_BROWSER_CALLER: '', FAKE_NO_CDP: '' } })
+      : spawnSync(wrapper, args, { encoding: 'utf8', env: { ...process.env, COSYEE_BROWSER_CALLER: '', FAKE_NO_CDP: '' } });
   const calls = () =>
     fs
       .readFileSync(path.join(dir, 'args.log'), 'utf8')
@@ -79,8 +84,10 @@ describe('cosyee:browser 插件', () => {
     expect(md).toContain(`'${wrapper}' snapshot -i`);
     expect(md).toContain('skills get core');
     expect(md).toContain('⇧⌘P');
-    expect(fs.statSync(wrapper).mode & 0o777).toBe(0o755);
-    execFileSync('sh', ['-n', wrapper]);
+    if (process.platform !== 'win32') {
+      expect(fs.statSync(wrapper).mode & 0o777).toBe(0o755);
+    }
+    if (SH_PATH) execFileSync(SH_PATH, ['-n', wrapper]);
   });
 
   it('内容没变不重写', () => {
@@ -102,29 +109,31 @@ describe('cosyee:browser 插件', () => {
     expect(w).not.toContain('\\a');
   });
 
-  it('没装时提示去面板安装', () => {
+  it.skipIf(!SH_PATH)('没装时提示去面板安装', () => {
     const r = gen(null).run('open', 'https://example.com');
     expect(r.status).toBe(3);
     expect(r.stderr).toContain('还没有安装');
   });
 
-  it('带上和面板一致的启动参数；首次自动写 UA；--profile 选身份', () => {
+  it.skipIf(!SH_PATH)('带上和面板一致的启动参数；首次自动写 UA；--profile 选身份', () => {
     const { run, calls, dataDir } = gen(fakeBin());
     expect(run('get', 'url').status).toBe(0);
     expect(fs.readFileSync(path.join(dataDir, 'ua.txt'), 'utf8')).toBe('Mozilla/5.0 Chrome/158.0.0.0 Safari/537.36\n');
     const [boot, first] = calls();
-    expect(boot).toEqual(['AGENT_BROWSER_SKILLS_DIR=', '--json', '--namespace', 'cosyee', '--session', 'cosyee', '--profile', path.join(dataDir, 'profile'), '--idle-timeout', '1h', '--args', CHROME_ARGS, 'eval', 'navigator.userAgent']);
-    expect(first).toEqual(['AGENT_BROWSER_SKILLS_DIR=', '--namespace', 'cosyee', '--session', 'cosyee', '--profile', path.join(dataDir, 'profile'), '--idle-timeout', '1h', '--args', chromeArgs('Mozilla/5.0 Chrome/158.0.0.0 Safari/537.36'), '--input-mode', 'human', 'get', 'url']);
+    expect(boot).toEqual(['AGENT_BROWSER_SKILLS_DIR=', '--json', '--namespace', 'cosyee', '--session', 'cosyee', '--profile', `${dataDir}/profile`, '--idle-timeout', '1h', '--args', CHROME_ARGS, 'eval', 'navigator.userAgent']);
+    expect(first).toEqual(['AGENT_BROWSER_SKILLS_DIR=', '--namespace', 'cosyee', '--session', 'cosyee', '--profile', `${dataDir}/profile`, '--idle-timeout', '1h', '--args', chromeArgs('Mozilla/5.0 Chrome/158.0.0.0 Safari/537.36'), '--input-mode', 'human', 'get', 'url']);
     expect(run('--profile', 'deadbeef', 'hover', '#a b').status).toBe(0);
     expect(run('--profile=deadbeef', 'get', 'url').status).toBe(0);
     const c = calls();
-    expect(c[2]!.slice(1, 11)).toEqual(['--namespace', 'cosyee', '--session', 'cosyee-deadbeef', '--profile', path.join(dataDir, 'profiles', 'deadbeef'), '--idle-timeout', '1h', '--args', chromeArgs('Mozilla/5.0 Chrome/158.0.0.0 Safari/537.36')]);
+    expect(c[2]!.slice(1, 11)).toEqual(['--namespace', 'cosyee', '--session', 'cosyee-deadbeef', '--profile', `${dataDir}/profiles/deadbeef`, '--idle-timeout', '1h', '--args', chromeArgs('Mozilla/5.0 Chrome/158.0.0.0 Safari/537.36')]);
     expect(c[2]!.slice(-2)).toEqual(['hover', '#a b']);
     expect(c[3]!.slice(-2)).toEqual(['get', 'url']);
-    expect(fs.statSync(path.join(dataDir, 'profiles', 'deadbeef')).mode & 0o777).toBe(0o700);
+    if (process.platform !== 'win32') {
+      expect(fs.statSync(path.join(dataDir, 'profiles', 'deadbeef')).mode & 0o777).toBe(0o700);
+    }
   });
 
-  it('有官方文档时设 AGENT_BROWSER_SKILLS_DIR；skills 直接转给程序', () => {
+  it.skipIf(!SH_PATH)('有官方文档时设 AGENT_BROWSER_SKILLS_DIR；skills 直接转给程序', () => {
     fs.mkdirSync(path.join(dir, 'skill-data', 'core'), { recursive: true });
     fs.writeFileSync(path.join(dir, 'skill-data', 'core', 'SKILL.md'), '# core');
     const { run, calls } = gen(fakeBin());
@@ -132,7 +141,7 @@ describe('cosyee:browser 插件', () => {
     expect(calls()[0]).toEqual([`AGENT_BROWSER_SKILLS_DIR=${path.join(dir, 'skill-data')}`, 'skills', 'get', 'core']);
   });
 
-  it('拒绝：未知身份、关闭、安装、自带启动参数', () => {
+  it.skipIf(!SH_PATH)('拒绝：未知身份、关闭、安装、自带启动参数', () => {
     const { run } = gen(fakeBin());
     for (const [args, text] of [
       [['--profile', '12345678', 'get', 'url'], '没有这个身份：12345678（'],
@@ -156,7 +165,7 @@ describe('cosyee:browser 插件', () => {
     expect(JSON.parse(run('profiles').stdout).profiles).toHaveLength(2);
   });
 
-  it('身份在登录窗口里时不启动浏览器（退出码 4），其他身份照常', () => {
+  it.skipIf(!SH_PATH)('身份在登录窗口里时不启动浏览器（退出码 4），其他身份照常', () => {
     const { run, dataDir } = gen(fakeBin());
     fs.mkdirSync(path.join(dataDir, 'profile'), { recursive: true });
     fs.writeFileSync(path.join(dataDir, 'profile', 'CosyeeWindow'), '1\n');

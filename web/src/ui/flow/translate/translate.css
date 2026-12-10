@@ -88,7 +88,7 @@
   height: 1em;
   margin-left: 2px;
   vertical-align: -0.15em;
-  border-radius: 1px;
+  border-radius: var(--r-xs);
   background: var(--text-2);
   animation: cz-tr-caret 1s steps(1) infinite;
 }

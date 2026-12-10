@@ -41,7 +41,9 @@ describe('收藏夹和固定的标签页', () => {
     expect(s2.search('', 3)).toEqual([]);
     s2.removeBookmark(m.bookmarks[0]!.id);
     expect(s2.search('example', 3)).toEqual([]);
-    expect((fs.statSync(path.join(dir, MARKS_FILE)).mode & 0o777).toString(8)).toBe('600');
+    if (process.platform !== 'win32') {
+      expect((fs.statSync(path.join(dir, MARKS_FILE)).mode & 0o777).toString(8)).toBe('600');
+    }
   });
 
   it('固定标签页：重复固定无效，跟着推流更新地址和标题，非 http 地址不记', () => {

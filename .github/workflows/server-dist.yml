@@ -83,4 +83,15 @@ jobs:
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git tag -a "$TAG" -m "Cosyee 服务端 ${TAG#server-v}" "$GITHUB_SHA"
-          git push origin "refs/tags/$TAG"
+          for attempt in 1 2 3; do
+            if [ -n "$(git ls-remote --tags origin "refs/tags/$TAG" || true)" ]; then
+              exit 0
+            fi
+            if git push origin "refs/tags/$TAG"; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              sleep 10
+            fi
+          done
+          exit 1

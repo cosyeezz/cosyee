@@ -201,7 +201,7 @@
 .cz-evolve-tag.is-effective { background: color-mix(in srgb, var(--ok) 15%, transparent); color: var(--ok); }
 .cz-evolve-tag.is-regressed { background: color-mix(in srgb, var(--danger) 15%, transparent); color: var(--danger); }
 .cz-evolve-tag.is-pending { background: color-mix(in srgb, var(--accent) 15%, transparent); color: var(--accent); }
-.cz-evolve-change__rates { display: flex; flex-wrap: wrap; gap: 4px 14px; color: var(--text-3); font-size: 11.5px; }
+.cz-evolve-change__rates { display: flex; flex-wrap: wrap; gap: 4px 14px; color: var(--text-3); font-size: var(--fs-2xs); }
 .cz-evolve-change__rates .is-bad { color: var(--danger); }
 .cz-evolve-dim { color: var(--text-3); }
 
@@ -538,7 +538,7 @@
 }
 .cz-evolve-pfile__head:hover { background: var(--bg-hover); }
 .cz-evolve-pfile__name { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 550; }
-.cz-evolve-pfile__n { margin-left: auto; flex: none; color: var(--text-3); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+.cz-evolve-pfile__n { margin-left: auto; flex: none; color: var(--text-3); font-size: var(--fs-2xs); font-variant-numeric: tabular-nums; }
 .cz-evolve-pfile__body {
   margin: 0;
   max-height: 360px;
@@ -546,7 +546,7 @@
   padding: 10px 12px;
   border-top: 1px solid var(--border);
   font-family: var(--font-mono);
-  font-size: 11.5px;
+  font-size: var(--fs-2xs);
   line-height: 1.55;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -659,7 +659,7 @@ dd.cz-evolve-net__cands { margin-top: 0; }
 .cz-evolve-mem__warn > .icon { flex: none; margin-top: 2px; color: var(--warn); }
 .cz-evolve-mem__groups { display: flex; flex-direction: column; gap: 10px; }
 .cz-evolve-mem__group { display: flex; flex-direction: column; }
-.cz-evolve-mem__desc { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11.5px; color: var(--text-2); }
+.cz-evolve-mem__desc { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-2xs); color: var(--text-2); }
 .cz-evolve-mem__file { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); font-size: 10.5px; color: var(--text-3); }
 
 /* ───── 窄宽度：对象列表变成顶部横排标签 ───── */

@@ -193,8 +193,8 @@ function deleteEnvIgnoreCase(env: NodeJS.ProcessEnv, name: string): void {
  */
 export function agyAccountEnv(dir: string | null, base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const env = cleanEnv(base);
+  deleteEnvIgnoreCase(env, 'AGY_CLI_FORCE_FILE_TOKEN_STORAGE');
   if (dir !== null) {
-    deleteEnvIgnoreCase(env, 'AGY_CLI_FORCE_FILE_TOKEN_STORAGE');
     env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = '1';
   }
   return env;

@@ -15,7 +15,7 @@ import type { Json } from '../transcript.js';
 import { browserCallerEnv } from '../browser/caller.js';
 import { piAccountEnv, ensurePiAgentDir, ensurePiCompactionSettings } from '../accounts/pi-env.js';
 import { isPiAuthError } from '../accounts/pi-status.js';
-import { BackendError, taskIdentityEnv, type BackendCompactOptions, type BackendCompactResult, type BackendResult, type BackendRunOptions, type DelegateBackend } from './backend.js';
+import { BackendError, stripInheritedIdentity, taskIdentityEnv, type BackendCompactOptions, type BackendCompactResult, type BackendResult, type BackendRunOptions, type DelegateBackend } from './backend.js';
 import { PI_NOT_LOGGED_IN, piSpawnSpec, resolvePiInfo, type PiInfo } from './pi.js';
 import { PiEventTranslator, type PiCompactionEnd } from './piEvents.js';
 import { PiRpcProcess } from './piRpc.js';
@@ -307,7 +307,7 @@ export class PiBackend implements DelegateBackend {
     ensurePiAgentDir(account.dir);
     const spec = piSpawnSpec(info, args);
     const proc = new PiRpcProcess(
-      { command: spec.command, args: spec.args, verbatim: spec.verbatim, cwd, env: { ...piAccountEnv(account.dir), ...extraEnv } },
+      { command: spec.command, args: spec.args, verbatim: spec.verbatim, cwd, env: { ...stripInheritedIdentity(piAccountEnv(account.dir)), ...extraEnv } },
       { ...(this.spawnFn ? { spawn: this.spawnFn } : {}), ...(this.killFn ? { kill: this.killFn } : {}), onEvent },
     );
     this.live.add(proc);

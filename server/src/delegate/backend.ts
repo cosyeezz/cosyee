@@ -2,6 +2,7 @@
 // 第一个实现是 Antigravity（acp.ts，agy acp 常驻进程池）；以后接别的后端只需再实现一个 DelegateBackend。
 // 后端名（label）只给界面用，永远不进工具说明、提示词或返回给模型的文字。
 import type { CachePoint, DelegateEffort, DelegateModelList, Effort, SubagentAvailability, SubagentTypeOverrides } from '@cosyee/shared';
+import { BROWSER_CALLER_ENV } from '../browser/caller.js';
 import type { Json } from '../transcript.js';
 import type { SyncedMcp } from './mcpSync.js';
 
@@ -67,6 +68,18 @@ export interface BackendRunOptions {
   taskId?: string;
   /** 重启恢复模式：只等待远端结果与订阅进度，不重新发信 */
   attach?: boolean;
+}
+
+const INHERITED_IDENTITY_KEYS = new Set(['COSYEE_TASK_ID', 'COSYEE_SESSION_ID', BROWSER_CALLER_ENV]);
+
+/** 剥离可能从父进程继承的 Cosyee 会话 / 任务 / 浏览器调用方身份，避免委派子进程未传时冒用父身份 */
+export function stripInheritedIdentity(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = {};
+  for (const [k, v] of Object.entries(env)) {
+    if (INHERITED_IDENTITY_KEYS.has(k.toUpperCase())) continue;
+    out[k] = v;
+  }
+  return out;
 }
 
 /** 注入子进程的会话身份环境变量：COSYEE_SESSION_ID = 父会话 id，COSYEE_TASK_ID = 委派任务 id（conversationId）；cosyee-evolve / cosyee-hello 上报时带上 */

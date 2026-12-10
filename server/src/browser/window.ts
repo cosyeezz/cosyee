@@ -24,8 +24,8 @@ export function findChrome(platform: NodeJS.Platform = process.platform, env: No
   const list: string[] = [];
   if (platform === 'darwin') {
     const app = 'Google Chrome.app/Contents/MacOS/Google Chrome';
-    list.push(path.join('/Applications', app));
-    if (env.HOME) list.push(path.join(env.HOME, 'Applications', app));
+    list.push(path.posix.join('/Applications', app));
+    if (env.HOME) list.push(path.posix.join(env.HOME, 'Applications', app));
   } else if (platform === 'win32') {
     for (const k of ['PROGRAMFILES', 'PROGRAMFILES(X86)', 'LOCALAPPDATA']) {
       const base = env[k];

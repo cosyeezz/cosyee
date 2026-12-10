@@ -57,7 +57,7 @@ beforeAll(() => {
 });
 afterAll(() => {
   for (const p of pools) p.dispose(true);
-  rmSync(dir, { recursive: true, force: true });
+  rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
 });
 
 function mk(opts: ConstructorParameters<typeof CodexPool>[0] = {}) {

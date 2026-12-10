@@ -9,7 +9,7 @@
   --cz-ctx-agents: color-mix(in srgb, var(--ctx-2) 50%, var(--ctx-1));
   --cz-ctx-dsh: color-mix(in srgb, var(--ctx-3) 50%, var(--ctx-1));
   --cz-ctx-kirocli: color-mix(in srgb, var(--ctx-1) 45%, #8b5cf6);
-  --cz-ctx-translate: color-mix(in srgb, var(--ctx-3) 45%, #f59e0b);
+  --cz-ctx-translate: color-mix(in srgb, var(--ctx-3) 45%, var(--warn));
   --cz-ctx-buffer: var(--ctx-buffer);
   --cz-ctx-free: var(--ctx-free);
   --cz-ctx-other: var(--ctx-other);

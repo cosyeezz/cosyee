@@ -185,7 +185,9 @@ describe('REST', () => {
     expect(jNew.disabledAgents.delegate).not.toContain('Explore');
     expect(jNew.state.sessionStale).toBe(true);
 
-    const subStale = (await (await fetch(`${base}/api/subagents?sessionId=${sid}`, { headers: auth })).json()) as { sessionStale?: boolean };
+    const rSubStale = await fetch(`${base}/api/subagents?sessionId=${sid}`, { headers: auth });
+    expect(rSubStale.status).toBe(200);
+    const subStale = (await rSubStale.json()) as { sessionStale?: boolean };
     expect(subStale.sessionStale).toBe(true);
 
     const rSess = await post({ patch: {}, apply: 'session', sessionId: sid });

@@ -16,12 +16,12 @@
   --cz-vset-danger-ink: color-mix(in srgb, var(--danger) 78%, var(--text));
   --cz-vset-need-bg: color-mix(in srgb, var(--accent) 18%, transparent);
   --cz-vset-ok: var(--dot-running);
-  --cz-vset-glass-bg: rgb(255 255 255 / .07);
-  --cz-vset-glass-edge: rgb(255 255 255 / .1);
-  --cz-vset-glass-hi: rgb(255 255 255 / .08);
-  --cz-vset-glass-shadow: 0 0 #0000;
-  --cz-vset-off-edge: rgb(255 255 255 / .16);
-  --cz-vset-track: rgb(255 255 255 / .08);
+  --cz-vset-glass-bg: color-mix(in srgb, var(--text) 7%, transparent);
+  --cz-vset-glass-edge: color-mix(in srgb, var(--text) 10%, transparent);
+  --cz-vset-glass-hi: color-mix(in srgb, var(--text) 8%, transparent);
+  --cz-vset-glass-shadow: 0 0 transparent;
+  --cz-vset-off-edge: color-mix(in srgb, var(--text) 16%, transparent);
+  --cz-vset-track: color-mix(in srgb, var(--text) 8%, transparent);
   --cz-vset-tile-l: .36;
   --cz-vset-tile-c: .05;
   --cz-vset-tile-fg-l: .86;
@@ -36,13 +36,13 @@
   --cz-vset-dim: color-mix(in srgb, var(--text-3) 78%, var(--text));
   --cz-vset-warn-ink: color-mix(in srgb, var(--warn) 62%, var(--text));
   --cz-vset-need-bg: color-mix(in srgb, var(--accent) 14%, transparent);
-  --cz-vset-ok: #1fa971;
+  --cz-vset-ok: var(--ok);
   --cz-vset-glass-bg: var(--glass-sheen), var(--glass-fill);
   --cz-vset-glass-edge: var(--glass-edge);
   --cz-vset-glass-hi: var(--glass-hi);
   --cz-vset-glass-shadow: var(--glass-shadow);
-  --cz-vset-off-edge: rgb(60 40 20 / .22);
-  --cz-vset-track: rgb(60 40 20 / .09);
+  --cz-vset-off-edge: color-mix(in srgb, var(--text) 22%, transparent);
+  --cz-vset-track: color-mix(in srgb, var(--text) 9%, transparent);
   --cz-vset-tile-l: .93;
   --cz-vset-tile-c: .035;
   --cz-vset-tile-fg-l: .5;
@@ -240,12 +240,12 @@
   gap: 8px;
   padding: 12px 12px 10px;
   border: 1px solid var(--cz-vset-glass-edge);
-  border-radius: 12px;
+  border-radius: var(--r-md);
   background: var(--cz-vset-glass-bg);
   box-shadow: inset 0 1px 0 var(--cz-vset-glass-hi), var(--cz-vset-glass-shadow);
 }
 .cz-vset__hero { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
-.cz-vset__num { color: var(--text); font-size: 28px; font-weight: 600; line-height: 1; letter-spacing: -.02em; font-variant-numeric: tabular-nums; }
+.cz-vset__num { color: var(--text); font-size: var(--fs-xl); font-weight: 600; line-height: 1; letter-spacing: -.02em; font-variant-numeric: tabular-nums; }
 .cz-vset__of { min-width: 0; color: var(--text-2); font-size: var(--fs-sm); }
 .cz-vset__meter { display: flex; gap: 2px; height: 4px; overflow: hidden; border-radius: 999px; background: var(--cz-vset-track); }
 .cz-vset__meter i { flex-basis: 0; border-radius: 999px; background: var(--cz-vset-ok); transition: flex-grow 420ms cubic-bezier(.16, 1, .3, 1); }
@@ -292,10 +292,10 @@
   place-items: center;
   width: 24px;
   height: 24px;
-  border-radius: 7px;
+  border-radius: var(--r-sm);
   background: oklch(var(--cz-vset-tile-l) var(--cz-vset-tile-c) var(--h, 250));
   color: oklch(var(--cz-vset-tile-fg-l) var(--cz-vset-tile-fg-c) var(--h, 250));
-  box-shadow: inset 0 1px 0 rgb(255 255 255 / .08), inset 0 0 0 .5px rgb(255 255 255 / .06);
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--text) 8%, transparent), inset 0 0 0 .5px color-mix(in srgb, var(--text) 6%, transparent);
   font-size: 11px;
   font-weight: 700;
   line-height: 1;

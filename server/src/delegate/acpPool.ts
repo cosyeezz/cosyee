@@ -9,7 +9,7 @@ import { killTree, killTreeSync, spawnSpec } from '../claude/bin.js';
 import { formatSpawnCmd, recordChild } from '../childRegistry.js';
 import { type Json, LineSplitter } from '../transcript.js';
 import { redactSecrets } from './jsonRpc.js';
-import { BackendError, type BackendCompactOptions, type BackendCompactResult, type BackendResult, type BackendRunOptions, type DelegateBackend } from './backend.js';
+import { BackendError, stripInheritedIdentity, type BackendCompactOptions, type BackendCompactResult, type BackendResult, type BackendRunOptions, type DelegateBackend } from './backend.js';
 import { type UsageAdapter, safePush } from './usage/index.js';
 import { acpMcpServers, type SyncedMcp } from './mcpSync.js';
 import { BROWSER_CALLER_ENV, newProcessCaller, releaseBrowserCallerId } from '../browser/caller.js';
@@ -512,7 +512,7 @@ class AcpProc {
     try {
       this.proc = ctx.spawn(spec.command, spec.args, {
         cwd,
-        env: { ...(flavor.spawnEnv ? flavor.spawnEnv(account, variant) : process.env), [BROWSER_CALLER_ENV]: this.browserCaller },
+        env: { ...stripInheritedIdentity(flavor.spawnEnv ? flavor.spawnEnv(account, variant) : process.env), [BROWSER_CALLER_ENV]: this.browserCaller },
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
         windowsVerbatimArguments: spec.verbatim,
@@ -2015,7 +2015,7 @@ export class AcpPool {
           const baseArgs = this.flavor.spawnArgs(account, proc.variant);
           const args = extraArgs?.length ? [...baseArgs, ...extraArgs] : baseArgs;
           const spec = this.flavor.spawnCommand ? this.flavor.spawnCommand(o.binPath, args) : spawnSpec(o.binPath, args);
-          const env = { ...(this.flavor.spawnEnv ? this.flavor.spawnEnv(account, proc.variant) : process.env) };
+          const env = stripInheritedIdentity(this.flavor.spawnEnv ? this.flavor.spawnEnv(account, proc.variant) : process.env);
           return { command: spec.command, args: spec.args, env, verbatim: spec.verbatim };
         },
         onUpdate: o.onUpdate

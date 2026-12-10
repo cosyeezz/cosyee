@@ -131,7 +131,9 @@ describe('KiroEngine（预编译包）', () => {
     const bin = path.join(root, 'bin', 'v0.9.9', 'kiro-rs');
     expect(engine.binaryPath()).toBe(bin);
     expect(fs.readFileSync(bin, 'utf8')).toBe('bin-v0.9.9');
-    expect(fs.statSync(bin).mode & 0o111).toBeGreaterThan(0);
+    if (process.platform !== 'win32') {
+      expect(fs.statSync(bin).mode & 0o111).toBeGreaterThan(0);
+    }
     expect(commands).toHaveLength(1);
     expect(commands[0]).toMatch(/^tar -xzf .*kiro-rs-0\.9\.9-macOS-arm64\.tar\.gz -C /);
     expect(onUpgraded).toHaveBeenCalledTimes(1);

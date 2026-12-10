@@ -31,6 +31,7 @@ import { recordClaudeRateLimitEvent } from '../ledger/collect/claudeSnapshots.js
 import { type Json, LineSplitter, parseLine } from '../transcript.js';
 import {
   BackendError,
+  stripInheritedIdentity,
   taskIdentityEnv,
   type BackendCompactOptions,
   type BackendCompactResult,
@@ -817,7 +818,7 @@ export class ClaudeBackend implements DelegateBackend {
   ): { env: NodeJS.ProcessEnv; settingsFile: string } {
     // 子代理空间与主代理共用凭据存储（同一份令牌、同一把刷新锁），不再各持一份 refresh token 互相踢掉
     const sharedCred = account.dir !== account.mainDir ? credStorageDirFor(account.mainDir) : undefined;
-    const env = claudeEnv(account.dir, account.mainDir, sharedCred);
+    const env = stripInheritedIdentity(claudeEnv(account.dir, account.mainDir, sharedCred));
     Object.assign(env, taskIdentityEnv(opts), browserCallerEnv(opts.taskId));
     const apiEnv = apiFlagEnv(account.mainDir);
     // 原生自动压缩仅作兜底（约窗口 90%，窗口未知时不覆盖用 CLI 默认）。走 flag settings 而不是进程环境变量：

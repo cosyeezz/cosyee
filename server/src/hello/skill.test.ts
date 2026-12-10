@@ -194,7 +194,7 @@ beforeEach(() => {
   tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'hello-skill-'));
 });
 afterEach(() => {
-  fs.rmSync(tmpRoot, { recursive: true, force: true });
+  fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
 });
 
 describe('cosyee:hello 插件渲染与包装脚本', () => {
@@ -453,7 +453,7 @@ describe('cosyee-hello CLI 子命令', () => {
     } finally {
       await mock.close();
     }
-  }, 15_000);
+  }, 30_000);
 
   it('环境变量令牌过期返回 403 时回退读 agent-api.json 重试；HOME 指向别处时通过 COSYEE_AGENT_API_FILE 找到文件', async () => {
     const pluginDir = path.join(tmpRoot, 'plugin-retry');
