@@ -39,7 +39,8 @@ afterEach(() => {
     if (v === undefined) delete process.env[k];
     else process.env[k] = v;
   }
-  fs.rmSync(tmp, { recursive: true, force: true });
+  // 账号落盘是异步的，删目录遇 ENOTEMPTY 重试
+  fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
 
 const writeJson = (f: string, j: unknown) => {

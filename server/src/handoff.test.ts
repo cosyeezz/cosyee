@@ -33,7 +33,8 @@ beforeEach(() => {
 afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
-  fs.rmSync(dir, { recursive: true, force: true });
+  // 服务关闭后可能还有异步落盘在收尾，删目录遇 ENOTEMPTY 重试
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
 
 function makeAccounts() {
