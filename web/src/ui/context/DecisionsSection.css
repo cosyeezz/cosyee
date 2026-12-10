@@ -1,0 +1,105 @@
+/* 上下文面板「讨论定稿」（DecisionsSection.tsx）。类名以 cz-dec 开头，只在本组件使用。 */
+
+.cz-dec { display: flex; flex-direction: column; gap: 8px; font-size: var(--fs-xs); }
+.cz-dec__hint, .cz-dec__empty { margin: 0; color: var(--text-3); line-height: 1.5; }
+.cz-dec__list { display: flex; flex-direction: column; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.cz-dec__item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: color-mix(in srgb, var(--text) 2%, transparent);
+}
+.cz-dec__item.is-replaced { opacity: .55; }
+.cz-dec__item.is-replaced .cz-dec__text { text-decoration: line-through; text-decoration-color: var(--text-3); }
+.cz-dec__top { display: flex; align-items: center; gap: 6px; min-height: 24px; }
+.cz-dec__n { color: var(--text-3); font-variant-numeric: tabular-nums; font-weight: 600; }
+.cz-dec__src {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: var(--r-xs);
+  border: 1px solid var(--border);
+  color: var(--text-3);
+  font-size: var(--fs-3xs);
+  white-space: nowrap;
+}
+.cz-dec__src.is-correction { border-color: color-mix(in srgb, var(--warn) 45%, var(--border)); color: var(--text-2); }
+.cz-dec__src.is-user { border-color: color-mix(in srgb, var(--ok) 45%, var(--border)); color: var(--text-2); }
+.cz-dec__meta { color: var(--text-3); font-size: var(--fs-2xs); white-space: nowrap; }
+.cz-dec__acts { display: inline-flex; align-items: center; gap: 2px; margin-left: auto; }
+.cz-dec__icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-3);
+  cursor: pointer;
+}
+.cz-dec__icon:hover { background: var(--bg-hover); color: var(--text); }
+.cz-dec__text { color: var(--text); line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
+.cz-dec__reason { color: var(--text-3); line-height: 1.5; overflow-wrap: anywhere; }
+.cz-dec__err { margin: 0; color: var(--danger); overflow-wrap: anywhere; }
+
+.cz-dec__add {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  cursor: pointer;
+}
+.cz-dec__add:hover { background: var(--bg-hover); color: var(--text); }
+
+.cz-dec__form { display: flex; flex-direction: column; gap: 6px; }
+.cz-dec__input {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 30px;
+  padding: 5px 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-sm);
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+}
+.cz-dec__input.is-area { resize: vertical; min-height: 64px; }
+.cz-dec__input:focus { outline: none; border-color: var(--text-3); }
+.cz-dec__form-foot { display: flex; align-items: center; gap: 6px; }
+.cz-dec__count { margin-right: auto; color: var(--text-3); font-size: var(--fs-2xs); font-variant-numeric: tabular-nums; }
+.cz-dec__count.is-over { color: var(--danger); }
+.cz-dec__btn {
+  height: 28px;
+  padding: 0 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  cursor: pointer;
+}
+.cz-dec__btn:hover:not(:disabled) { background: var(--bg-hover); color: var(--text); }
+.cz-dec__btn.is-primary { background: var(--bg-elev); color: var(--text); font-weight: 600; }
+.cz-dec__btn:disabled { opacity: .5; cursor: default; }
+
+/* 触屏：操作热区放大到 36px */
+@media (pointer: coarse) {
+  .cz-dec__icon { width: 36px; height: 36px; }
+  .cz-dec__btn, .cz-dec__add { height: 36px; }
+}

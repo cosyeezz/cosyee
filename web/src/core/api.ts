@@ -6,6 +6,10 @@ import type {
   TailnetAuthKey, TailnetAuthKeyInput, TailnetCredInfo, TailnetCredInput, TailnetDeviceList, TailnetOpResult, TailnetOverview, TailnetPruneResult, TransferRecord, TransferState, TransferTarget, AndroidRenameRequest, AndroidMirror, AndroidRemoteAvds, AndroidRemoteList, AndroidState, RemoteAction, RemoteCheck, RemoteCredentialInput, RemoteHostSessions, RemoteOutgoing, RemoteResult,
   CollabInfo, CollabPeersResponse, CollabSettings,
   SystemPromptView,
+  MainPromptPreview,
+  DelegatePromptPreview,
+  GlobalPromptPreview,
+  Decision, PromptCountdownSettings,
   DesignApplyResult, DesignBoardData, DesignBoardFile, DesignBoardList, DesignBoardPutResult, DesignCheckResult, DesignCodegenResult, DesignData, DesignOverview, DesignPutResult,
 } from '@cosyee/shared';
 import { localPathHref } from '@cosyee/shared';
@@ -771,7 +775,24 @@ export const api = {
     req<EvolveIssue>('POST', `/api/evolve/issues/${encodeURIComponent(id)}`, patch),
   evolveReport: (input: EvolveReportInput) => req<{ ok: true; issue?: EvolveIssue; ignored?: true }>('POST', '/api/evolve/report', input),
   evolveList: (target?: string) => req<EvolveListResult>('GET', `/api/evolve/list${target ? `?${q({ target })}` : ''}`),
-  evolveApply: (input: EvolveApplyInput) => req<{ ok: true; change: EvolveChange }>('POST', '/api/evolve/apply', input),
+  /** 意图确认卡 / 计划卡倒计时（秒；0 = 不倒计时，否则 10–1800） */
+  promptCountdown: () => req<PromptCountdownSettings>('GET', '/api/prompt-countdown'),
+  setPromptCountdown: (patch: Partial<PromptCountdownSettings>) => req<PromptCountdownSettings>('POST', '/api/prompt-countdown', patch),
+  /** 会话讨论定稿（record_decision 记的、纠正意图时自动记的、用户手动加的） */
+  decisions: (sessionId: string) => req<{ items: Decision[] }>('GET', `/api/sessions/${encodeURIComponent(sessionId)}/decisions`),
+  addDecision: (sessionId: string, body: { decision: string; reason: string }) =>
+    req<{ items: Decision[] }>('POST', `/api/sessions/${encodeURIComponent(sessionId)}/decisions`, body),
+  editDecision: (sessionId: string, n: number, body: { decision?: string; reason?: string }) =>
+    req<{ items: Decision[] }>('PUT', `/api/sessions/${encodeURIComponent(sessionId)}/decisions/${n}`, body),
+  deleteDecision: (sessionId: string, n: number) =>
+    req<{ items: Decision[] }>('DELETE', `/api/sessions/${encodeURIComponent(sessionId)}/decisions/${n}`),
+  evolveApply: (input: EvolveApplyInput) => req<{ ok: true; change: EvolveChange; warnings?: string[] }>('POST', '/api/evolve/apply', input),
+  /** Prompt 页预览：与运行时同一组拼装函数产出的最终提示词（主会话 / 子代理 / 用户偏好） */
+  evolvePromptMain: (sessionId?: string | null) =>
+    req<MainPromptPreview>('GET', `/api/evolve/prompt-preview?${q({ view: 'main', ...(sessionId ? { sessionId } : {}) })}`),
+  evolvePromptSub: (backend: string, agent: string) =>
+    req<DelegatePromptPreview>('GET', `/api/evolve/prompt-preview?${q({ view: 'sub', backend, agent })}`),
+  evolvePromptPref: () => req<GlobalPromptPreview>('GET', `/api/evolve/prompt-preview?${q({ view: 'pref' })}`),
   evolveRevert: (changeId: string) => req<{ ok: true }>('POST', '/api/evolve/revert', { changeId }),
   evolveMerge: (file: string, content: string) => req<{ ok: true }>('POST', '/api/evolve/merge', { file, content }),
   /** 仅源码模式：用户副本回写为仓库里的出厂版本 */

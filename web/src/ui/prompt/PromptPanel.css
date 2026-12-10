@@ -187,3 +187,36 @@
 @keyframes cz-prompt-swap { from { opacity: .35; transform: translateY(4px); } } /* 不从 0 开始：旧卡片是直接换掉的，从 0 起会闪一帧空白 */
 @keyframes cz-prompt-opt { from { opacity: 0; transform: translateY(6px); } }
 :root[data-motion="reduce"] :is(.cz-prompt, .cz-prompt__card, .cz-prompt__opt) { transition: none; animation: none; }
+
+/* ───── 倒计时（意图确认卡 / 计划卡） ───── */
+.cz-prompt__count {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-3);
+  font-size: var(--fs-2xs);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.cz-prompt__count-bar {
+  width: 36px;
+  height: 3px;
+  border-radius: var(--r-pill);
+  background: color-mix(in srgb, var(--text) 10%, transparent);
+  overflow: hidden;
+}
+.cz-prompt__count-bar > i {
+  display: block;
+  width: var(--pct);
+  height: 100%;
+  border-radius: inherit;
+  background: var(--text-3);
+  transition: width 1s linear;
+}
+.cz-prompt__count.is-held { color: var(--text-2); }
+.cz-prompt__intent { max-height: 30vh; }
+@media (prefers-reduced-motion: reduce) {
+  .cz-prompt__count-bar > i { transition: none; }
+}

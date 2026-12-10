@@ -147,6 +147,8 @@ export interface ComposerProps {
   placeholder?: string;
   /** 计划待审批：这里输入的内容作为修改意见发出（由外部 onSend 处理）；输入框加边缘流光 + 呼吸光晕 */
   planReview?: boolean;
+  /** 输入框从空变有字、或从有字变空时通知（意图确认卡 / 计划卡据此暂停倒计时） */
+  onEmptyChange?: (empty: boolean) => void;
   /** 可选：读取当前会话最近对话上下文（用于提升流式语音识别准确率） */
   getSttContext?: () => string[];
 }
@@ -207,6 +209,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const composing = useRef(false);
   const picking = useRef(false);
   const [empty, setEmpty] = useState(true);
+  const onEmptyChange = props.onEmptyChange;
+  useEffect(() => { onEmptyChange?.(empty); }, [empty, onEmptyChange]);
   // 全是空白的引用等同于没有；下标仍对应 props.quotes（移除时回传）
   const quoteItems = useMemo(
     () => (props.quotes ?? []).map((q, index) => ({ ...q, index })).filter((q) => q.quote.trim()),

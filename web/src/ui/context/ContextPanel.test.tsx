@@ -1102,7 +1102,7 @@ describe('ContextPanel 工具', () => {
     const el = render(<ContextPanel usage={mockContextUsage} loading={false} onRefresh={() => undefined} onCompact={() => undefined} />);
     const titles = [...el.querySelectorAll('.cz-ctx__fold-title')].map((t) => t.textContent);
     expect(titles).not.toContain('智能体');
-    expect(titles).toEqual(['Skills', '工具', 'MCP', '社交', '语音', '自我优化']);
+    expect(titles).toEqual(['Skills', '工具', 'MCP', '社交', '语音', '确认倒计时', '自我优化']);
   });
 });
 

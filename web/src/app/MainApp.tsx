@@ -1507,6 +1507,25 @@ export function MainApp() {
   const reviewPlanId = view?.prompts?.[0]?.kind === 'plan' ? view.prompts[0].id : undefined;
   // 进入计划模式确认卡待处理（队首）时，主输入框发出的内容 = 还要继续讨论：拒绝进入，原话交给模型
   const enterPlanId = view?.prompts?.[0]?.kind === 'enterPlan' ? view.prompts[0].id : undefined;
+  // 意图确认卡待处理（队首）时，主输入框发出的内容 = 对理解的纠正（服务端同时记一条讨论定稿）
+  const intentId = view?.prompts?.[0]?.kind === 'intent' ? view.prompts[0].id : undefined;
+  // 倒计时暂停：输入框有字或计划卡在选账号时请服务端暂停队首卡片的倒计时，清空 / 选完后恢复
+  const [composerEmpty, setComposerEmpty] = useState(true);
+  const [promptCardHold, setPromptCardHold] = useState(false);
+  const headPrompt = view?.prompts?.[0];
+  const countdownId = headPrompt && (headPrompt.kind === 'intent' || headPrompt.kind === 'plan') && headPrompt.seconds ? headPrompt.id : undefined;
+  const wantHold = !composerEmpty || promptCardHold;
+  const sentHold = useRef<{ id: string; hold: boolean } | null>(null);
+  useEffect(() => {
+    if (!sel || !countdownId || headPrompt?.kind === 'question' || headPrompt?.kind === 'enterPlan') return;
+    const last = sentHold.current;
+    const current = last?.id === countdownId ? last.hold : !!headPrompt?.held;
+    if (current === wantHold) return;
+    sentHold.current = { id: countdownId, hold: wantHold };
+    socket.send({ t: 'prompt.hold', sessionId: sel.id, id: countdownId, hold: wantHold });
+    // headPrompt.held 只在换卡时读一次初值，之后以本端发出的为准，避免和服务端回推互相打架
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sel?.id, countdownId, wantHold]);
   const onSend = useCallback((text: string, _attachments: Attachment[], mode?: QueueMode, replyTo?: ReplySource[]) => {
     if (reviewPlanId && sel) {
       const feedback = text.trim();
@@ -1518,8 +1537,13 @@ export function MainApp() {
       if (feedback) promptRepliesRef.current!.send(sel.id, enterPlanId, { kind: 'declinePlan', feedback });
       return undefined;
     }
+    if (intentId && sel) {
+      const correction = text.trim();
+      if (correction) promptRepliesRef.current!.send(sel.id, intentId, { kind: 'intentCorrect', text: correction });
+      return undefined;
+    }
     return sendText(carrySketchEdits(current?.id, rewriteEvolve(text)), mode, replyTo);
-  }, [sendText, reviewPlanId, enterPlanId, sel, current?.id]);
+  }, [sendText, reviewPlanId, enterPlanId, intentId, sel, current?.id]);
 
   const onQueueSendNow = useCallback((id: string) => {
     if (sel) socket.send({ t: 'queue.sendNow', sessionId: sel.id, id });
@@ -2876,6 +2900,7 @@ export function MainApp() {
               onHandoff={onPlanHandoff}
               accountMenu={acctUi.planAccounts}
               onSwitchApprove={onPlanSwitchApprove}
+              onCardHold={setPromptCardHold}
             />
           </Suspense>
         )}
@@ -2896,8 +2921,9 @@ export function MainApp() {
           onRestoreQuotes={onRestoreQuotes}
           beforeSend={beforeSend}
           onSend={onSend}
-          planReview={!!reviewPlanId || !!enterPlanId}
-          placeholder={reviewPlanId ? '继续完善：说说计划哪里要改（Enter 发送）' : enterPlanId ? '继续讨论：直接说还要聊什么（Enter 发送）' : undefined}
+          planReview={!!reviewPlanId || !!enterPlanId || !!intentId}
+          onEmptyChange={setComposerEmpty}
+          placeholder={reviewPlanId ? '继续完善：说说计划哪里要改（Enter 发送）' : enterPlanId ? '继续讨论：直接说还要聊什么（Enter 发送）' : intentId ? '纠正理解：直接说哪里不对（Enter 发送）' : undefined}
           queue={view?.queue}
           onQueueSendNow={onQueueSendNow}
           onQueueCancel={onQueueCancel}
@@ -3231,6 +3257,7 @@ export function MainApp() {
         context={ctxLoaded ? (
           <Suspense fallback={<ContextSkeleton />}>
             <ContextPanel
+              sessionId={sel?.id ?? null}
               usage={overlayUsage}
               cache={sel && view?.id === sel.id ? view.conv.meta.cache : undefined}
               turns={sel && view?.id === sel.id ? view.conv.turns : undefined}
@@ -3370,6 +3397,7 @@ export function MainApp() {
         <Suspense fallback={null}>
           <EvolvePanel
             summary={evolveFeed.summary}
+            sessionId={sel?.id ?? null}
             rev={evolveFeed.rev}
             focusTarget={evolveOpen.target}
             initialTab={evolveOpen.tab}

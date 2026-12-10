@@ -269,3 +269,33 @@ describe('PromptPanel 进入计划模式确认', () => {
     expect(m.host.querySelector('.cz-prompt__stale')?.textContent).toBe('重启前未确认');
   });
 });
+
+describe('PromptPanel 意图确认与倒计时', () => {
+  const intent = (over: Partial<Extract<PendingPrompt, { kind: 'intent' }>> = {}): PendingPrompt => ({
+    kind: 'intent', id: 'i1', understanding: '要做的是：**把列表改成卡片**', at: 1, seconds: 60, deadline: Date.now() + 42_000, held: false, ...over,
+  });
+
+  it('显示理解与倒计时；点「对，继续」回传 intentConfirm；纠正提示指向主输入框', () => {
+    const { onReply, btn, click, host } = mount([intent()]);
+    expect(host.querySelector('[aria-label="意图确认"]')).toBeTruthy();
+    expect(host.textContent).toContain('把列表改成卡片');
+    expect(host.querySelector('.cz-prompt__count')?.textContent).toMatch(/4[12] 秒后自动确认/);
+    expect(host.textContent).toContain('直接在下方输入框纠正');
+    click(btn('对，继续'));
+    expect(onReply).toHaveBeenCalledWith('i1', { kind: 'intentConfirm' });
+  });
+
+  it('暂停时显示「输入中，已暂停」；seconds 为 0 时不显示倒计时', () => {
+    const a = mount([intent({ held: true, deadline: null })]);
+    expect(a.host.querySelector('.cz-prompt__count.is-held')?.textContent).toBe('输入中，已暂停');
+    act(() => root?.unmount());
+    host?.remove();
+    const b = mount([intent({ seconds: 0, deadline: null })]);
+    expect(b.host.querySelector('.cz-prompt__count')).toBeNull();
+  });
+
+  it('计划卡带倒计时：超过一分钟按 分:秒 显示「后自动批准」', () => {
+    const { host } = mount([{ kind: 'plan', id: 'p1', plan: '# 计划', at: 1, seconds: 180, deadline: Date.now() + 125_000, held: false }]);
+    expect(host.querySelector('.cz-prompt__count')?.textContent).toMatch(/2:0[45]后自动批准/);
+  });
+});

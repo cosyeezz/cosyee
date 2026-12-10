@@ -117,7 +117,7 @@ describe('子代理 · 原生与委派切换', () => {
     const kids = [...group.children];
     expect(kids[0].textContent).toBe('全局设置');
     expect(kids[0].getAttribute('title')).toBe('对所有会话生效；派发子代理时点名的模型优先');
-    expect(kids.slice(1).map((k) => k.querySelector('.cz-ctx__fold-title')?.textContent)).toEqual(['子代理', '翻译', '社交', '语音', '自我优化']);
+    expect(kids.slice(1).map((k) => k.querySelector('.cz-ctx__fold-title')?.textContent)).toEqual(['子代理', '翻译', '社交', '语音', '确认倒计时', '自我优化']);
     expect(group.previousElementSibling!.lastElementChild!.textContent).toContain('MCP');
     expect(fold().getAttribute('aria-expanded')).toBe('false');
     expect(fold().textContent).toBe('子代理Sonnet 5.5');

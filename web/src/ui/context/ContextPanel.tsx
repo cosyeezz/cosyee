@@ -22,6 +22,8 @@ import { CountBadge, GhostButton, MeterBar, SettingRow, Switch } from '../panel'
 import { EvolveSection } from '../evolve/EvolveSection';
 import { VideoSection } from '../video/VideoSection';
 import { SpeechSection } from '../speech/SpeechSection';
+import { DecisionsSection } from './DecisionsSection';
+import { PromptCountdownSection } from './PromptCountdownSection';
 import { toolInfo } from './toolCatalog';
 import { IDLE_COMPACT_DEFAULT, IDLE_COMPACT_MIN_TOKENS_MAX, IDLE_COMPACT_MIN_TOKENS_MIN, isLockedTool } from '@cosyee/shared';
 import { COSYEE_TOOL_PREFIX, isCosyeeTool } from '../../core/reducer/util';
@@ -42,6 +44,8 @@ export interface ContextPanelProps {
   loading: boolean;
   onRefresh: () => void;
   onCompact: () => void;
+  /** 当前会话 id：「讨论定稿」按它读写；没有会话时不显示 */
+  sessionId?: string | null;
   /** 点击 skill 芯片或标题栏魔棒图标：跳到自我优化 · Skill 页（带 name 时选中该 skill） */
   onJumpSkill?: (name?: string) => void;
   /** 右键或长按 skill 芯片打开详情预览浮窗 */
@@ -158,7 +162,7 @@ const isFree = (name: string) => name.toLowerCase().includes('free');
 
 export function ContextPanel({
   usage: liveUsage, loading, onRefresh, onCompact, onJumpSkill, onOpenSkill, onMcpToggle, mcpBusy = null, tools: liveTools, onToolToggle, onOpenTool, cache: liveCache, turns: liveTurns, toolStats = null, compactDisabled = false, onCompactWindow, onIdleCompact, onCollapse,
-  compactions: liveCompactions, pricing = BUILTIN_PRICES, subCosts: liveSubCosts = null, sessionUsage: liveSessionUsage = null, cliCost: liveCliCost, model: liveModel, billing = 'api', onJumpTurn, onOpenSubagent, accounts, subagents, toolDraft, evolve, accountTrail,
+  compactions: liveCompactions, pricing = BUILTIN_PRICES, subCosts: liveSubCosts = null, sessionUsage: liveSessionUsage = null, cliCost: liveCliCost, model: liveModel, billing = 'api', onJumpTurn, onOpenSubagent, accounts, subagents, toolDraft, evolve, accountTrail, sessionId,
 }: ContextPanelProps) {
   // 切换会话时新会话的上下文要晚到一点：这期间留着上一份（变淡），不闪成空态，也不从 0 重新滚一遍
   const live = useMemo(
@@ -373,6 +377,8 @@ export function ContextPanel({
         {/* 本会话：Skills / 工具 / MCP */}
         <div className="cz-ctx__fgroup" role="group" aria-label="本会话">
           <p className="cz-ctx__fgroup-label" aria-hidden="true">本会话</p>
+          {/* 可展开：讨论定稿（record_decision / 纠正意图时自动记 / 手动加；压缩后重注入） */}
+          <DecisionsSection sessionId={sessionId ?? null} />
           {/* 可展开：Skills（只展示；按来源分组，组内 开 → 手动 → 关；点芯片或标题栏魔棒跳到自我优化 · Skill 页） */}
           <Fold
             title="Skills"
@@ -519,6 +525,9 @@ export function ContextPanel({
 
           {/* 可展开：语音服务、朗读与识别设置（全局，不随会话变） */}
           <SpeechSection />
+
+          {/* 可展开：意图确认卡 / 计划卡倒计时（全局） */}
+          <PromptCountdownSection />
 
           {/* 可展开：内置能力自我优化（全局，不随会话变） */}
           <EvolveSection

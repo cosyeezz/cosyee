@@ -1,4 +1,5 @@
-// 等用户回应的请求（AskUserQuestion 提问 / ExitPlanMode 计划审批）：显示在输入框上方。
+// 等用户回应的请求（AskUserQuestion 提问 / ExitPlanMode 计划审批 / confirm_intent 意图确认）：显示在输入框上方。
+// 意图卡与计划卡带倒计时（截止时间由服务端给，到点服务端自动放行；输入框有字时服务端暂停，见 MainApp 的 prompt.hold）。
 // 只显示队首一项；换项时用 key 重置内部状态。
 // 动效：整块从输入框上沿浮起；换到下一项时卡片交叉淡入；全部回应完先下沉淡出再卸载。
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
@@ -19,6 +20,8 @@ export interface PromptPanelProps {
   accountMenu?: PlanAccountMenu;
   /** 所选账号 → 当前窗口批准：本会话切到 account 并固定，然后批准计划。失败时 reject */
   onSwitchApprove?: (id: string, account: string) => Promise<void>;
+  /** 卡片自身要求暂停倒计时（计划卡正在选账号 / 换账号执行中）；和输入框有字一起决定 prompt.hold */
+  onCardHold?: (hold: boolean) => void;
 }
 
 /** 计划卡「选择账号」的数据：选择框与会话切换框共用同一份账号信息 */
@@ -35,7 +38,7 @@ export interface PlanAccountMenu {
 
 const noop = () => {};
 
-export function PromptPanel({ items, onReply, onHandoff, accountMenu, onSwitchApprove }: PromptPanelProps) {
+export function PromptPanel({ items, onReply, onHandoff, accountMenu, onSwitchApprove, onCardHold }: PromptPanelProps) {
   const ref = useRef<HTMLElement>(null);
   // 退场期间 items 已经空了：继续显示最后一份
   const last = useRef(items);
@@ -63,15 +66,17 @@ export function PromptPanel({ items, onReply, onHandoff, accountMenu, onSwitchAp
       ref={ref}
       className={`cz-prompt${leaving ? ' is-leaving' : ''}`}
       role="dialog"
-      aria-label={cur.kind === 'question' ? 'Claude 的提问' : cur.kind === 'enterPlan' ? '进入计划模式确认' : '计划审批'}
+      aria-label={cur.kind === 'question' ? 'Claude 的提问' : cur.kind === 'enterPlan' ? '进入计划模式确认' : cur.kind === 'intent' ? '意图确认' : '计划审批'}
       {...leavingProps(leaving)}
     >
       {cur.kind === 'question' ? (
         <QuestionCard key={cur.id} id={cur.id} questions={cur.questions} stale={cur.stale} onReply={reply} cls={cardCls} />
       ) : cur.kind === 'enterPlan' ? (
         <EnterPlanCard key={cur.id} id={cur.id} reason={cur.reason} stale={cur.stale} onReply={reply} cls={cardCls} />
+      ) : cur.kind === 'intent' ? (
+        <IntentCard key={cur.id} id={cur.id} understanding={cur.understanding} seconds={cur.seconds} deadline={cur.deadline} held={cur.held} onReply={reply} cls={cardCls} />
       ) : (
-        <PlanCard key={cur.id} id={cur.id} plan={cur.plan} planFilePath={cur.planFilePath} stale={cur.stale} onReply={reply} onHandoff={handoff} accountMenu={acctMenu} onSwitchApprove={switchApprove} cls={cardCls} />
+        <PlanCard key={cur.id} id={cur.id} plan={cur.plan} planFilePath={cur.planFilePath} stale={cur.stale} seconds={cur.seconds} deadline={cur.deadline} held={cur.held} onCardHold={onCardHold} onReply={reply} onHandoff={handoff} accountMenu={acctMenu} onSwitchApprove={switchApprove} cls={cardCls} />
       )}
       {more > 0 && <div className="cz-prompt__more">还有 {more} 个待处理</div>}
     </section>
@@ -227,6 +232,71 @@ function QuestionCard({ id, questions, stale, onReply, cls }: { id: string; ques
   );
 }
 
+// ───────────── 倒计时 ─────────────
+
+/** 剩余秒数（每秒刷新）；不倒计时或已暂停时为 null */
+function useRemaining(deadline: number | null | undefined): number | null {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!deadline) return;
+    setNow(Date.now());
+    const t = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, [deadline]);
+  return deadline ? Math.max(0, Math.ceil((deadline - now) / 1000)) : null;
+}
+
+const fmtSecs = (n: number) => (n >= 60 ? `${Math.floor(n / 60)}:${String(n % 60).padStart(2, '0')}` : `${n} 秒`);
+
+/** 标题右侧的倒计时：「58 秒后自动继续」/「输入中，已暂停」；进度条随剩余时间缩短 */
+function Countdown({ seconds, deadline, held, verb }: { seconds?: number; deadline?: number | null; held?: boolean; verb: string }) {
+  const left = useRemaining(held ? null : deadline);
+  if (!seconds) return null;
+  if (held || left === null) {
+    return <span className="cz-prompt__count is-held" title="输入框清空后继续倒计时">输入中，已暂停</span>;
+  }
+  const pct = Math.max(0, Math.min(100, (left / seconds) * 100));
+  return (
+    <span className="cz-prompt__count" role="timer" aria-live="off" title={`倒计时结束后${verb}；在下方输入框打字会暂停`}>
+      <span className="cz-prompt__count-bar" aria-hidden="true"><i style={{ '--pct': `${pct}%` } as CSSProperties} /></span>
+      {fmtSecs(left)}后{verb}
+    </span>
+  );
+}
+
+// ───────────── 意图确认 ─────────────
+
+// 纠正内容不在卡片里填：直接写在下方的主输入框（占位提示「纠正理解…」，发送即作为纠正回给模型，见 MainApp）
+function IntentCard({ id, understanding, seconds, deadline, held, onReply, cls }: {
+  id: string;
+  understanding: string;
+  seconds: number;
+  deadline: number | null;
+  held: boolean;
+  onReply: PromptPanelProps['onReply'];
+  cls: string;
+}) {
+  return (
+    <div className={`cz-prompt__card${cls}`}>
+      <div className="cz-prompt__title">
+        <span>我的理解对吗？</span>
+        <Countdown seconds={seconds} deadline={deadline} held={held} verb="自动确认" />
+      </div>
+      <div className="cz-prompt__plan cz-prompt__intent">
+        <Markdown text={understanding} className="cz-flow__md--small" />
+      </div>
+      <div className="cz-prompt__actions">
+        <span className="cz-prompt__tip">理解有偏差，直接在下方输入框纠正</span>
+        <span className="cz-prompt__btns">
+          <button type="button" className="cz-prompt__btn cz-prompt__btn--primary" onClick={() => onReply(id, { kind: 'intentConfirm' })}>
+            对，继续
+          </button>
+        </span>
+      </div>
+    </div>
+  );
+}
+
 // ───────────── 进入计划模式确认 ─────────────
 
 function EnterPlanCard({ id, reason, stale, onReply, cls }: { id: string; reason?: string; stale?: boolean; onReply: PromptPanelProps['onReply']; cls: string }) {
@@ -258,6 +328,10 @@ interface PlanCardProps {
   plan: string;
   planFilePath?: string;
   stale?: boolean;
+  seconds?: number;
+  deadline?: number | null;
+  held?: boolean;
+  onCardHold?: PromptPanelProps['onCardHold'];
   onReply: PromptPanelProps['onReply'];
   onHandoff?: PromptPanelProps['onHandoff'];
   accountMenu?: PlanAccountMenu;
@@ -266,7 +340,7 @@ interface PlanCardProps {
 }
 
 // 修改意见不在卡片里填：直接写在下方的主输入框（占位提示「继续完善…」，发送即作为意见回给模型，见 MainApp）
-function PlanCard({ id, plan, planFilePath, stale, onReply, onHandoff, accountMenu, onSwitchApprove, cls }: PlanCardProps) {
+function PlanCard({ id, plan, planFilePath, stale, seconds, deadline, held, onCardHold, onReply, onHandoff, accountMenu, onSwitchApprove, cls }: PlanCardProps) {
   // 进行中的操作：新会话执行 / 批准并执行（所选账号时为换账号）；期间所有按钮禁用，被点的按钮转圈
   const [handing, setHanding] = useState<'handoff' | 'switch' | null>(null);
   const [error, setError] = useState('');
@@ -309,11 +383,19 @@ function PlanCard({ id, plan, planFilePath, stale, onReply, onHandoff, accountMe
     setPickOpen(true);
   };
   const busy = handing !== null;
+  // 选账号 / 换账号执行期间暂停倒计时，免得服务端在用户操作时自动批准
+  const cardHold = busy || pickOpen;
+  useEffect(() => {
+    if (!seconds) return;
+    onCardHold?.(cardHold);
+  }, [cardHold, seconds, onCardHold]);
+  useEffect(() => () => onCardHold?.(false), [onCardHold]);
   return (
     <div className={`cz-prompt__card${cls}`}>
       <div className="cz-prompt__title">
         <span>计划已就绪，等你批准</span>
         {stale && <span className="cz-prompt__stale">重启前未确认</span>}
+        {!stale && <Countdown seconds={seconds} deadline={deadline} held={held || cardHold} verb="自动批准" />}
       </div>
       <div className="cz-prompt__plan">
         <Markdown text={plan} className="cz-flow__md--small" />

@@ -48,6 +48,8 @@ import './EvolvePanel.css';
 export interface EvolvePanelProps {
   /** 最新的摘要（来自启动读取与推送） */
   summary: EvolveSummary | null;
+  /** 当前会话：Prompt 页「主会话」按它的配置拼提示词 */
+  sessionId?: string | null;
   /** 服务端每推送一次加一：静默刷新当前页 */
   rev: number;
   /** 打开后定位到这个对象（点轻提示或右侧栏 Skill 芯片进来时） */
@@ -103,7 +105,7 @@ interface Entry {
 }
 
 export function EvolvePanel({
-  summary: summaryProp, rev, focusTarget, initialTab, focusNonce = 0,
+  summary: summaryProp, sessionId, rev, focusTarget, initialTab, focusNonce = 0,
   contextSkills, onSkillMode, onSkillModes, onSkillRemove, onSkillReveal, onOpenStageSession, onStageDock, stageDock,
   onClose, onJumpSession, onStartInNewSession,
 }: EvolvePanelProps) {
@@ -146,7 +148,7 @@ export function EvolvePanel({
     return () => { alive.current = false; };
   }, []);
 
-  // 一级 tab：Skill / Prompt / 自成长 / 记忆 / 运行 / 问题；Prompt 下分主代理 / 子代理 / 工具，「问题」下按状态筛选，「运行」下分指标 / 监控 / 网络
+  // 一级 tab：Skill / Prompt / 自成长 / 记忆 / 运行 / 问题；Prompt 下分主会话 / 子代理 / 用户偏好，「问题」下按状态筛选，「运行」下分指标 / 监控 / 网络
   const [top, setTop] = useState<EvolveTab>(initialTab ?? tabForTarget(focusTarget));
   const [promptTab, setPromptTab] = useState<PromptSection>((focusTarget && promptSection(focusTarget)) || 'main');
   const [issueStatus, setIssueStatus] = useState<ListStatus>('open'); // focusTarget 打开时落在「问题 / 待处理」
@@ -502,6 +504,7 @@ export function EvolvePanel({
             summary={summary}
             rev={rev}
             kick={promptKick}
+            sessionId={sessionId}
             focusTarget={focusTarget}
             focusNonce={focusNonce}
             onNotice={flash}
@@ -510,6 +513,7 @@ export function EvolvePanel({
               onStartInNewSession(text);
               close();
             }}
+            onSection={setPromptTab}
           />
         ) : top === 'skills' ? (
           <SkillsTab

@@ -105,15 +105,16 @@ describe('页签与记忆分组', () => {
     expect(RUN_TAB.map((t) => RUN_TAB_LABEL[t])).toEqual(['指标', '监控', '网络']);
   });
 
-  it('上报对象按所属部分归页：skill → Skill，主代理 / 子代理 / 工具 → Prompt 对应子页，其他 → 问题', () => {
-    expect(PROMPT_TAB.map((t) => PROMPT_TAB_LABEL[t])).toEqual(['主代理', '子代理', '工具']);
+  it('上报对象按所属部分归页：skill → Skill，主会话 / 子代理 / 用户偏好 → Prompt 对应子页，其他 → 问题', () => {
+    expect(PROMPT_TAB.map((t) => PROMPT_TAB_LABEL[t])).toEqual(['主会话', '子代理', '用户偏好']);
     expect(tabForTarget(null)).toBe('skills');
     expect(tabForTarget('skill:cosyee:browser')).toBe('skills');
     expect(tabForTarget('delegate:guidance')).toBe('prompt');
     expect(promptSection('delegate:guidance')).toBe('main');
-    expect(promptSection('global:injection')).toBe('main');
+    expect(promptSection('global:injection')).toBe('pref');
     expect(promptSection('agent:research')).toBe('sub');
-    expect(promptSection('tool:delegate')).toBe('tool');
+    expect(promptSection('tool:delegate')).toBe('main');
+    expect(promptSection('delegate:progress')).toBe('main');
     expect(promptSection('hello:abc')).toBeNull();
     expect(tabForTarget('hello:abc')).toBe('issues');
     expect(tabForTarget('memory:abc:main')).toBe('issues');

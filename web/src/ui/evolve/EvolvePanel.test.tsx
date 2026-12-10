@@ -510,54 +510,68 @@ describe('EvolvePanel', () => {
     expect(document.querySelector('.cz-evolve')!.className).toBe('cz-evolve cz-modal');
   });
 
-  it('「Prompt」页：子页 主代理 / 子代理 / 工具，对象各自的上报与文件，「优化」新建会话发 /cosyee:evolve <对象>', async () => {
+  const seg = (id: string, title: string, text: string, extra: Record<string, unknown> = {}) => ({
+    id, title, text, source: { kind: 'factory' as const, ref: `${id}.md` }, editable: 'evolve' as const, ...extra,
+  });
+  const mainView = {
+    view: 'main', backendNote: '后端自带的系统提示',
+    segments: [
+      seg('mode', '回复模式', '直接给结论', { editable: 'code', source: { kind: 'code', ref: 'texts.ts' } }),
+      seg('guidance', '委派指引', '调研交给 research', { target: 'delegate:guidance' }),
+    ],
+    tools: [{ name: 'delegate', description: '派发子代理', target: 'tool:delegate' }],
+  };
+  const subView = {
+    view: 'sub', backend: 'claude', agent: 'research', channel: { text: '经 --append-system-prompt 传入', message: false },
+    segments: [seg('agent', '代理正文', '只读调研', { target: 'agent:research' })],
+    firstMessage: [{ id: 'task', title: '任务描述' }],
+    backends: ['claude', 'codex'], agents: [{ name: 'research', description: '调研' }, { name: 'verify', description: '验证' }],
+  };
+  const promptFetch = (issues: EvolveIssue[]) => (url: string) => {
+    if (url.includes('/api/evolve/issues')) return { ok: true, status: 200, body: { issues, summary } };
+    if (url.includes('/api/evolve/prompt-preview')) {
+      const v = new URL(url, 'http://x').searchParams.get('view');
+      return { ok: true, status: 200, body: v === 'sub' ? subView : mainView };
+    }
+    if (url.includes('/api/evolve/list')) return { ok: true, status: 200, body: { issues: [], files: [] } };
+    return { ok: true, status: 200, body: { changes: [] } };
+  };
+  const segHead = (title: string) => q('.cz-pp-seg__head').find((b) => b.querySelector('.cz-pp-seg__title')?.textContent === title)!;
+
+  it('「Prompt」页：子页 主会话 / 子代理 / 用户偏好，按注入顺序列段，「优化」新建会话发 /cosyee:evolve <对象>', async () => {
     const pIssue: EvolveIssue = { ...issue, id: 'p1', target: 'delegate:guidance', title: '委派指引没写清何时用 verify' };
-    const aIssue: EvolveIssue = { ...issue, id: 'p2', target: 'agent:research', title: '同一个文件反复读取' };
-    const listed: string[] = [];
-    stubFetch((url) => {
-      if (url.includes('/api/evolve/issues')) return { ok: true, status: 200, body: { issues: [issue, pIssue, aIssue], summary } };
-      if (url.includes('/api/evolve/list')) {
-        const t = new URL(url, 'http://x').searchParams.get('target')!;
-        listed.push(t);
-        return { ok: true, status: 200, body: { issues: [], files: [{ target: t, file: `${t}.md`, path: `/a/${t}.md`, content: `正文 ${t}`, chars: 20, factoryChars: 18, charLimit: 100, rules: 1, factoryRules: 1, ruleLimit: 10 }] } };
-      }
-      return { ok: true, status: 200, body: { changes: [] } };
-    });
+    stubFetch(promptFetch([issue, pIssue]));
     const p = props();
     mount(<EvolvePanel summary={summary} {...p} initialTab="prompt" />);
     await flush();
-    expect(q('.cz-evolve-subbar .ui-seg__item').map((b) => b.textContent)).toEqual(['主代理', '子代理', '工具']);
-    // 主代理：默认选中第一个对象，只列它自己的上报
-    expect(document.querySelector('.cz-evolve-target code')!.textContent).toBe('delegate:guidance');
-    const main = document.querySelector('.cz-evolve__main')!.textContent!;
-    expect(main).toContain('委派指引没写清何时用 verify');
-    expect(main).not.toContain('重复执行同一条命令');
-    expect(listed).toContain('delegate:guidance');
-    // 文件卡片默认折叠，展开看到正文
-    const head = document.querySelector<HTMLButtonElement>('.cz-evolve-pfile__head')!;
-    expect(head.textContent).toContain('已改动');
-    act(() => { head.click(); });
-    expect(document.querySelector('.cz-evolve-pfile__body')!.textContent).toBe('正文 delegate:guidance');
-    // 子代理子页
+    expect(q('.cz-evolve-subbar .ui-seg__item').map((b) => b.textContent)).toEqual(['主会话', '子代理', '用户偏好']);
+    // 主会话：段按注入顺序编号，工具与其他对象另起一组
+    const titles = q('.cz-pp-seg__title').map((t) => t.textContent);
+    expect(titles.slice(0, 3)).toEqual(['回复模式', '委派指引', 'delegate']);
+    expect(segHead('回复模式').textContent).toContain('代码常量');
+    // 选中可优化的段才能发起优化
+    act(() => { segHead('回复模式').click(); });
+    const btn = () => q('.cz-evolve__foot .cz-evolve-btn').find((b) => b.textContent?.startsWith('优化'))!;
+    expect(btn().disabled).toBe(true);
+    act(() => { segHead('委派指引').click(); });
+    await flush();
+    expect(document.querySelector('[data-key="guidance"].is-open .cz-pp-seg__text')!.textContent).toBe('调研交给 research');
+    expect(btn().disabled).toBe(false);
+    act(() => { btn().click(); });
+    expect(p.onStartInNewSession).toHaveBeenCalledWith('/cosyee:evolve delegate:guidance');
+    // 子代理：按所选后端与代理拼
     act(() => { q('.cz-evolve-subbar .ui-seg__item').find((b) => b.textContent === '子代理')!.click(); });
     await flush();
-    expect(document.querySelector('.cz-evolve-target code')!.textContent).toBe('agent:research');
-    expect(document.querySelector('.cz-evolve__main')!.textContent).toContain('同一个文件反复读取');
-    // 「优化」：新建会话并关闭面板
-    const btn = q('.cz-evolve__foot .cz-evolve-btn').find((b) => b.textContent?.startsWith('优化'))!;
-    act(() => { btn.click(); });
-    expect(p.onStartInNewSession).toHaveBeenCalledWith('/cosyee:evolve agent:research');
+    expect(q('.cz-pp-seg__title').map((t) => t.textContent)).toEqual(['代理正文', '任务描述']);
+    expect(document.querySelector('.cz-evolve__main')!.textContent).toContain('经 --append-system-prompt 传入');
   });
 
   it('按对象打开：提示词类对象落到 Prompt 对应子页，其他对象落到「问题」', async () => {
-    stubFetch((url) => (url.includes('/api/evolve/issues')
-      ? { ok: true, status: 200, body: { issues: [], summary } }
-      : url.includes('/api/evolve/list') ? { ok: true, status: 200, body: { issues: [], files: [] } } : { ok: true, status: 200, body: { changes: [] } }));
-    mount(<EvolvePanel summary={summary} {...props()} initialTab={undefined} focusTarget="tool:delegate" />);
+    stubFetch(promptFetch([]));
+    mount(<EvolvePanel summary={summary} {...props()} initialTab={undefined} focusTarget="agent:verify" />);
     await flush();
     expect(topTab('Prompt').getAttribute('aria-selected')).toBe('true');
-    expect(q('.cz-evolve-subbar .ui-seg__item').find((b) => b.getAttribute('data-state') === 'on')!.textContent).toBe('工具');
-    expect(document.querySelector('.cz-evolve-target code')!.textContent).toBe('tool:delegate');
+    expect(q('.cz-evolve-subbar .ui-seg__item').find((b) => b.getAttribute('data-state') === 'on')!.textContent).toBe('子代理');
     act(() => root!.unmount());
     host!.remove();
     mount(<EvolvePanel summary={summary} {...props()} initialTab={undefined} focusTarget="hello:abc" />);
