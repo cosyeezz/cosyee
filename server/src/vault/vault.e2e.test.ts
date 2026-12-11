@@ -1,18 +1,19 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { CollabPeer } from '@cosyee/shared';
+import type { CollabPeer, VaultChangedEvent } from '@cosyee/shared';
 import { afterEach, describe, expect, it } from 'vitest';
 import { CollabDb } from '../collab/db.js';
 import { Mailbox, parseMailEnvelope, type MailboxPeers } from '../collab/mailbox.js';
-import { computeKid, decryptRemoteEnvelope } from './crypto.js';
+import { MailService, MailStore } from '../mail/index.js';
+import { TwoFaDb, TwoFaService } from '../twofa/index.js';
+import { computeKid, decryptRemoteEnvelope, type VaultItemsPlaintext } from './crypto.js';
 import { MemoryVaultKeystore } from './keystore.js';
 import type { VaultWhoisVerifier } from './peers.js';
 import { VAULT_REPO_NAME } from './remote.js';
 import { VaultService } from './service.js';
 import { FakeVaultGitHub } from './testHelpers.js';
-import { TwoFaDb, TwoFaService } from '../twofa/index.js';
-import { MailService, MailStore } from '../mail/index.js';
+import { DEFAULT_VAULT_SHARDS, computeItemShard, shardFileName } from './types.js';
 
 const tmpDirs: string[] = [];
 function makeTmpDir(prefix: string): string {
@@ -23,10 +24,10 @@ function makeTmpDir(prefix: string): string {
 
 const cleanups: Array<() => void> = [];
 
-afterEach(() => {
+afterEach(async () => {
   while (cleanups.length > 0) {
     try {
-      cleanups.pop()!();
+      await cleanups.pop()!();
     } catch {
       // ignore
     }
@@ -46,27 +47,33 @@ async function waitFor(cond: () => boolean, timeoutMs = 4000): Promise<void> {
   }
 }
 
-interface TestNode {
+interface E2eNode {
   name: string;
   ip: string;
+  vaultVersion: 1 | 2;
   online: boolean;
+  receivedVaultMailTypes: string[];
+  dir: string;
+  twoFaDir: string;
+  mailDir: string;
   db: CollabDb;
   mailbox: Mailbox;
-  vault: VaultService;
   keystore: MemoryVaultKeystore;
-  enabledHookCount: number;
+  vault: VaultService;
+  twoFa: TwoFaService;
+  mail: MailService;
 }
 
-describe('vault 两实例端到端集成测试', () => {
-  it('A 首次设置 → B 自动加入拿到密钥 → 双向写删并发收敛 → B 离线补齐 → 远端回退修复 → whois 不通过被拒', async () => {
+describe('vault 第二版两实例端到端集成测试', () => {
+  it('A 设置 → B 自动加入并迁移旧 2FA → 双向修改收敛（同条目一边改密码一边加标签）→ B 离线补齐 → 远端回退修复 → whois 拒绝 → vault:1 对端收不到邮件', async () => {
     const gh = new FakeVaultGitHub();
-    const allowedIps = new Set<string>(['100.64.0.1', '100.64.0.2']);
+    const allowedIps = new Set<string>(['100.64.0.1', '100.64.0.2', '100.64.0.4']);
     const fakeWhois: VaultWhoisVerifier = {
       verify: async (addr) => Boolean(addr && allowedIps.has(addr)),
       clearCache: () => {},
     };
 
-    const nodes = new Map<string, TestNode>();
+    const nodes = new Map<string, E2eNode>();
 
     /** 模拟真实 HTTP /api/collab/mail 投递（包含来源 IP + vault.* whois 核对） */
     const makeNodeFetch = (senderIp: string): typeof globalThis.fetch => {
@@ -83,6 +90,7 @@ describe('vault 两实例端到端集成测试', () => {
             return new Response(JSON.stringify({ error: 'bad envelope' }), { status: 400 });
           }
           if (env.type.startsWith('vault.')) {
+            target.receivedVaultMailTypes.push(env.type);
             const ok = await target.vault.verifyMailWhois(senderIp);
             if (!ok) {
               return new Response(JSON.stringify({ error: 'whois denied' }), { status: 403 });
@@ -105,7 +113,7 @@ describe('vault 两实例端到端集成测试', () => {
             agent: n.name,
             url: `http://${n.ip}:7878`,
             online: n.online,
-            vault: 1 as const,
+            vault: n.vaultVersion,
           })),
       resolve: (name) => {
         const n = nodes.get(name);
@@ -115,165 +123,249 @@ describe('vault 两实例端到端集成测试', () => {
           agent: n.name,
           url: `http://${n.ip}:7878`,
           online: n.online,
-          vault: 1 as const,
+          vault: n.vaultVersion,
         };
       },
       refresh: async () => [],
     });
 
-    const createNode = (name: string, ip: string): TestNode => {
-      const dir = makeTmpDir(`cosyee-vault-e2e-${name}-`);
-      const collabDb = new CollabDb(path.join(dir, 'collab.db'));
-      const peers = makePeersAdapter(name);
-      const mailbox = new Mailbox({
-        db: collabDb,
-        peers,
-        fetch: makeNodeFetch(ip),
-        backoffMs: [30, 60, 120],
-      });
-      const keystore = new MemoryVaultKeystore();
-      const node: TestNode = {
-        name,
-        ip,
-        online: true,
-        db: collabDb,
-        mailbox,
-        keystore,
-        vault: null as unknown as VaultService,
-        enabledHookCount: 0,
-      };
-      node.vault = new VaultService({
-        dir: () => path.join(dir, 'vault'),
-        keystore,
-        fetch: gh.fetch,
-        getToken: async () => 'tok',
-        mailbox,
-        collabPeers: peers,
-        whois: fakeWhois,
-        debounceMs: 50,
-        mailChangeDebounceMs: 30,
-        keyRequestIntervalMs: 100,
-        intervalMs: 0,
-        snapshotIntervalMs: 0,
-        deviceId: name,
-      });
-      node.vault.onEnabled(() => {
-        node.enabledHookCount++;
-      });
-      nodes.set(name, node);
-      cleanups.push(() => {
-        node.vault.dispose();
-        node.mailbox.stop();
-        node.db.close();
-      });
-      return node;
-    };
+    const createNode = (
+      name: string,
+      ip: string,
+      opts: { vaultVersion?: 1 | 2; seedLegacy?: (twoFaDir: string, mailDir: string) => Promise<void> | void } = {},
+    ): Promise<E2eNode> =>
+      (async () => {
+        const dir = makeTmpDir(`cosyee-vault-e2e-${name}-`);
+        const twoFaDir = path.join(dir, '2fa');
+        const mailDir = path.join(dir, 'mail');
+        fs.mkdirSync(twoFaDir, { recursive: true });
+        fs.mkdirSync(mailDir, { recursive: true });
+        if (opts.seedLegacy) {
+          await opts.seedLegacy(twoFaDir, mailDir);
+        }
 
-    // 1. 启动 A，执行首次设置
-    const nodeA = createNode('devA', '100.64.0.1');
+        const collabDb = new CollabDb(path.join(dir, 'collab.db'));
+        const peers = makePeersAdapter(name);
+        const mailbox = new Mailbox({
+          db: collabDb,
+          peers,
+          fetch: makeNodeFetch(ip),
+          backoffMs: [25, 50, 100],
+        });
+        const keystore = new MemoryVaultKeystore();
+        const vault = new VaultService({
+          dir: () => path.join(dir, 'vault'),
+          keystore,
+          fetch: gh.fetch,
+          getToken: async () => 'gho_e2e_token',
+          mailbox,
+          collabPeers: peers,
+          whois: fakeWhois,
+          debounceMs: 40,
+          mailChangeDebounceMs: 25,
+          keyRequestIntervalMs: 80,
+          intervalMs: 0,
+          snapshotIntervalMs: 0,
+          deviceId: name,
+        });
+        const twoFa = new TwoFaService({ dir: () => twoFaDir, vault });
+        const mail = new MailService({ dataDir: mailDir, vault });
+
+        const node: E2eNode = {
+          name,
+          ip,
+          vaultVersion: opts.vaultVersion ?? 2,
+          online: true,
+          receivedVaultMailTypes: [],
+          dir,
+          twoFaDir,
+          mailDir,
+          db: collabDb,
+          mailbox,
+          keystore,
+          vault,
+          twoFa,
+          mail,
+        };
+        nodes.set(name, node);
+        cleanups.push(async () => {
+          await mail.stop();
+          twoFa.dispose();
+          vault.dispose();
+          mailbox.stop();
+          collabDb.close();
+        });
+        return node;
+      })();
+
+    // 注册一个旧版 vault:1 的对端 D（模拟尚未升级的设备，应完全收不到任何 vault.* 邮件）
+    const nodeV1 = await createNode('legacyV1', '100.64.0.4', { vaultVersion: 1 });
+    nodeV1.mailbox.start();
+
+    // 1. 节点 A 带旧 2FA 与旧邮箱数据启动并执行首次设置
+    let sharedEntryIdA = '';
+    const nodeA = await createNode('devA', '100.64.0.1', {
+      seedLegacy: async (twoFaDir, mailDir) => {
+        const db = new TwoFaDb(path.join(twoFaDir, '2fa.db'));
+        const g = db.createGroup({ name: '工作' });
+        const e = db.createEntry({
+          issuer: 'GitHub',
+          account: 'alice@example.com',
+          secret: 'JBSWY3DPEHPK3PXP',
+          groupId: g.id,
+          note: 'from-A',
+        });
+        sharedEntryIdA = e.id;
+        db.close();
+
+        const ms = new MailStore(mailDir);
+        await ms.create({
+          email: 'alice@example.com',
+          label: '主力邮箱',
+          host: 'imap.example.com',
+          port: 993,
+          secure: true,
+          password: 'mail-password-A',
+          proxy: 'http://127.0.0.1:7890',
+        });
+      },
+    });
     nodeA.mailbox.start();
     await nodeA.vault.start();
     expect(nodeA.vault.getState()).toBe('disabled');
 
     const begin = await nodeA.vault.setupBegin();
-    expect(begin.recoveryCode.split('-').length).toBe(14);
+    expect(begin.recoveryCode.split('-')).toHaveLength(14);
     const stA = await nodeA.vault.setupConfirm(true);
     expect(stA.state).toBe('enabled');
-    expect(nodeA.enabledHookCount).toBe(1);
 
-    // A 写入初始数据并同步到 GitHub
-    nodeA.vault.put('2fa.entry', 'e1', {
-      issuer: 'GitHub',
-      account: 'alice',
-      secret: 'JBSWY3DPEHPK3PXP',
-      note: 'init',
-    });
+    await waitFor(() => Boolean(nodeA.vault.getMeta('migrated_2fa') && nodeA.vault.getMeta('migrated_mail')));
     await nodeA.vault.syncNow();
+    expect(nodeA.twoFa.getData().entries.some((e) => e.issuer === 'GitHub')).toBe(true);
 
-    // 2. 启动 B（本地无密钥）：自动进入 awaiting_key -> 广播 vault.key.request -> A 核对 whois 后发 vault.key.grant -> B 自动解锁进入 enabled
-    const nodeB = createNode('devB', '100.64.0.2');
+    // 2. 节点 B 带自己的旧 2FA 数据（含与 A 同种子的条目 + B 独有条目），无本地密钥启动 → 自动加入并迁移去重
+    const nodeB = await createNode('devB', '100.64.0.2', {
+      seedLegacy: (twoFaDir) => {
+        const db = new TwoFaDb(path.join(twoFaDir, '2fa.db'));
+        // 与 A 同种子（自然键相同，迁移同步后应去重为 1 条）
+        db.createEntry({
+          issuer: 'GitHub',
+          account: 'alice@example.com',
+          secret: 'JBSWY3DPEHPK3PXP',
+        });
+        // B 独有条目
+        db.createEntry({
+          issuer: 'Cloudflare',
+          account: 'ops@example.com',
+          secret: 'NB2HI4DTHIXS633P',
+        });
+        db.close();
+      },
+    });
     nodeB.mailbox.start();
     await nodeB.vault.start();
 
     await waitFor(() => nodeB.vault.getState() === 'enabled');
-    expect(nodeB.enabledHookCount).toBe(1);
+    await waitFor(() => Boolean(nodeB.vault.getMeta('migrated_2fa')));
+
     const keyA = (await nodeA.keystore.load())!;
     const keyB = (await nodeB.keystore.load())!;
     expect(computeKid(keyA)).toBe(computeKid(keyB));
-    expect(nodeB.vault.get('2fa.entry', 'e1')?.fields.issuer).toBe('GitHub');
 
-    // 3. 双向写入、删除、并发修改同一字段 -> 两端收敛一致且 GitHub 一致
-    nodeA.vault.put('2fa.entry', 'e1', { note: 'edited-by-A' });
-    nodeB.vault.put('2fa.entry', 'e1', { note: 'edited-by-B' });
-    nodeB.vault.put('2fa.entry', 'e2', {
-      issuer: 'Google',
-      account: 'alice',
-      secret: 'NB2HI4DTHIXS633P',
-    });
-    nodeA.vault.put('mail.account', 'm1', {
-      email: 'alice@example.com',
-      password: 'secret-mail-password',
-      proxy: 'http://127.0.0.1:7890',
-    });
-
-    await waitFor(() => Boolean(nodeA.vault.get('2fa.entry', 'e2') && nodeB.vault.get('mail.account', 'm1')));
-    await nodeA.vault.syncNow();
     await nodeB.vault.syncNow();
-    await nodeA.vault.syncNow();
-
-    const aNote = nodeA.vault.get('2fa.entry', 'e1')?.fields.note;
-    const bNote = nodeB.vault.get('2fa.entry', 'e1')?.fields.note;
-    expect(aNote).toBe(bNote);
-    // 本机字段 proxy 不同步到 B
-    expect(nodeA.vault.get('mail.account', 'm1')?.localFields.proxy).toBe('http://127.0.0.1:7890');
-    expect(nodeB.vault.get('mail.account', 'm1')?.localFields.proxy).toBeUndefined();
-
-    // B 删除 e2 -> A 收敛为已删除
-    nodeB.vault.delete('2fa.entry', 'e2');
-    await waitFor(() => nodeA.vault.get('2fa.entry', 'e2') === null);
     await nodeA.vault.syncNow();
     await nodeB.vault.syncNow();
 
-    // 校验 GitHub 上的密文与两端一致
-    const repoName = `alice/${VAULT_REPO_NAME}`;
-    const gh2fa = decryptRemoteEnvelope(keyA, '2fa', gh.getFile(repoName, '2fa.json')!.content);
-    const ghE1 = gh2fa.cats['2fa.entry']!.find((r) => r.id === 'e1')!;
-    expect(ghE1.f.note![0]).toBe(aNote);
+    // 两端 2FA 去重收敛：GitHub（去重为 1 条）+ Cloudflare = 2 条
+    const aIssuers = nodeA.twoFa.getData().entries.map((e) => e.issuer).sort();
+    const bIssuers = nodeB.twoFa.getData().entries.map((e) => e.issuer).sort();
+    expect(aIssuers).toEqual(['Cloudflare', 'GitHub']);
+    expect(bIssuers).toEqual(['Cloudflare', 'GitHub']);
 
-    // 4. B 离线期间 A 修改 -> B 上线后经信箱 / GitHub 补齐
+    // 邮箱已同步到 B，但 A 的本机 proxy 不会同步到 B
+    const mailItemA = nodeA.vault.listItems({ type: 'mail' })[0]!;
+    const mailItemB = nodeB.vault.listItems({ type: 'mail' })[0]!;
+    expect(mailItemA.local.proxy).toBe('http://127.0.0.1:7890');
+    expect(mailItemB.local.proxy).toBeUndefined();
+    expect(nodeB.vault.revealParam(mailItemB.id, 'mail.password')).toBe('mail-password-A');
+
+    // 3. 双向并发修改同一条目：A 改 login.password（🔒），B 给同一条目加标签「重要」→ 两端收敛同时保留密码和标签
+    const targetId = nodeA.twoFa.getData().entries.find((e) => e.issuer === 'GitHub')!.id;
+    expect(targetId).toBeTruthy();
+    expect(sharedEntryIdA).toBeTruthy();
+    nodeA.vault.putItem(targetId, {}, { secrets: { 'login.password': 'P@ssFromA!' } });
+    nodeB.vault.putItem(targetId, { g: { 重要: 1 } });
+
+    await waitFor(
+      () =>
+        nodeA.vault.getItem(targetId)?.tags.includes('重要') === true &&
+        nodeB.vault.revealParam(targetId, 'login.password') === 'P@ssFromA!',
+    );
+    expect(nodeA.vault.revealParam(targetId, 'login.password')).toBe('P@ssFromA!');
+    expect(nodeB.vault.getItem(targetId)?.tags).toContain('重要');
+
+    // 4. B 离线期间 A 写入新条目并同步到 GitHub → B 上线后补齐
     nodeB.online = false;
-    nodeA.vault.put('2fa.entry', 'e3', {
-      issuer: 'Cloudflare',
-      account: 'alice',
-      secret: 'MFRGGZDFMZTWQ2LK',
-    });
+    nodeA.vault.putItem(
+      'item-offline-1',
+      {
+        f: { title: 'Linear', note: 'offline created' },
+        t: { login: 1, otp: 1 },
+        p: { 'login.username': 'alice', 'otp.algorithm': 'SHA1', 'otp.digits': 6, 'otp.period': 30 },
+      },
+      { secrets: { 'otp.seed': 'MFRGGZDFMZTWQ2LK' } },
+    );
     await nodeA.vault.syncNow();
-    expect(nodeB.vault.get('2fa.entry', 'e3')).toBeNull();
+    expect(nodeB.vault.getItem('item-offline-1')).toBeNull();
 
     nodeB.online = true;
     await nodeB.vault.syncNow();
-    expect(nodeB.vault.get('2fa.entry', 'e3')?.fields.issuer).toBe('Cloudflare');
+    expect(nodeB.vault.getItem('item-offline-1')?.title).toBe('Linear');
+    expect(nodeB.vault.revealParam('item-offline-1', 'otp.seed')).toBe('MFRGGZDFMZTWQ2LK');
 
-    // 5. 远端 GitHub 回退 -> 自动修复写回
-    const staleBuf = gh.getFile(repoName, '2fa.json')!.content;
-    nodeA.vault.put('2fa.entry', 'e4', {
-      issuer: 'Stripe',
-      account: 'alice',
-      secret: 'JBSWY3DPEHPK3PXQ',
-    });
-    await nodeA.vault.syncNow();
-    // 强制回退远端到不含 e4 的旧快照
-    gh.setFile(repoName, '2fa.json', staleBuf);
-    await nodeA.vault.syncNow();
-    const repaired = decryptRemoteEnvelope(keyA, '2fa', gh.getFile(repoName, '2fa.json')!.content);
-    expect(repaired.cats['2fa.entry']!.some((r) => r.id === 'e4')).toBe(true);
+    // 5. 远端 GitHub 分片文件回退 → 自动修复写回
+    const repoName = `alice/${VAULT_REPO_NAME}`;
+    const newId = 'item-rollback-repair';
+    const shardFile = shardFileName(computeItemShard(newId, DEFAULT_VAULT_SHARDS));
+    const shardPath = `${shardFile}.json`;
+    const beforeRollbackBuf = gh.getFile(repoName, shardPath)?.content ?? null;
 
-    // 6. whois 不通过的陌生节点 C 发起加入请求 -> 被 403 拒绝，拿不到密钥
-    const nodeC = createNode('strangerC', '100.64.0.99'); // 不在 allowedIps 中
+    nodeA.vault.putItem(
+      newId,
+      {
+        f: { title: 'Stripe', note: 'must survive rollback' },
+        t: { login: 1 },
+        p: { 'login.username': 'billing@example.com' },
+      },
+      { secrets: { 'login.password': 'stripe-secret' } },
+    );
+    await nodeA.vault.syncNow();
+    expect(gh.getFile(repoName, shardPath)).toBeTruthy();
+
+    // 模拟远端该分片回退到不含 newId 的旧状态（若原本无此分片则写入空分片旧快照）
+    if (beforeRollbackBuf) {
+      gh.setFile(repoName, shardPath, beforeRollbackBuf);
+    } else {
+      // 写一个合法的旧空 items 分片信封以触发远端 SHA 变化并回退
+      const { encryptRemoteEnvelope } = await import('./crypto.js');
+      const emptyEnv = encryptRemoteEnvelope(keyA, shardFile, { schema: 2, items: [] });
+      gh.setFile(repoName, shardPath, JSON.stringify(emptyEnv));
+    }
+
+    await nodeA.vault.syncNow();
+    const repaired = decryptRemoteEnvelope(
+      keyA,
+      shardFile,
+      gh.getFile(repoName, shardPath)!.content,
+    ) as VaultItemsPlaintext;
+    expect(repaired.items.some((r) => r.id === newId)).toBe(true);
+
+    // 6. whois 不通过的陌生节点 C 发起加入请求 → 403 拒绝，拿不到密钥
+    const nodeC = await createNode('strangerC', '100.64.0.99'); // 不在 allowedIps 中
     nodeC.mailbox.start();
     await nodeC.vault.start();
     expect(nodeC.vault.getState()).toBe('awaiting_key');
-    // 手动触发一次请求（即使直接发往 A 也会被 A 的 whois 403 拒收）
+
     const res = await makeNodeFetch('100.64.0.99')('http://100.64.0.1:7878/api/collab/mail', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -290,213 +382,86 @@ describe('vault 两实例端到端集成测试', () => {
     expect(res.status).toBe(403);
     expect(await nodeC.keystore.load()).toBeNull();
     expect(nodeC.vault.getState()).toBe('awaiting_key');
+
+    // 7. vault:1 的对端在整个过程中完全收不到任何 vault.* 邮件
+    expect(nodeV1.receivedVaultMailTypes).toEqual([]);
   });
 
-  it('阶段 B 全链路：A 迁移旧 2FA/邮箱 -> B 跨机加入并迁移去重 -> 双向增删改收敛 -> B 的 proxy 不影响 A', async () => {
+  it('连续同步失败满 24 小时只在首次满足条件时广播一次 notify:true，恢复后清门闩可再次触发', async () => {
     const gh = new FakeVaultGitHub();
-    const allowedIps = new Set<string>(['100.64.0.1', '100.64.0.2']);
-    const fakeWhois: VaultWhoisVerifier = {
-      verify: async (addr) => Boolean(addr && allowedIps.has(addr)),
-      clearCache: () => {},
+    let failRemote = false;
+    const flakyFetch: typeof globalThis.fetch = async (input, init) => {
+      if (failRemote) {
+        return new Response('internal error', { status: 500 });
+      }
+      return gh.fetch(input, init);
     };
 
-    interface BizNode {
-      name: string;
-      ip: string;
-      dir: string;
-      twoFaDir: string;
-      mailDir: string;
-      db: CollabDb;
-      mailbox: Mailbox;
-      keystore: MemoryVaultKeystore;
-      vault: VaultService;
-      twoFa: TwoFaService;
-      mail: MailService;
-    }
-    const nodes = new Map<string, BizNode>();
+    let nowMs = Date.parse('2026-06-01T00:00:00.000Z');
+    const dir = makeTmpDir('cosyee-vault-e2e-24h-');
+    const events: VaultChangedEvent[] = [];
 
-    const makeNodeFetch = (senderIp: string): typeof globalThis.fetch => {
-      return async (input, init) => {
-        const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url);
-        const target = [...nodes.values()].find((n) => n.ip === url.hostname);
-        if (!target) throw new Error('ECONNREFUSED');
-        if (url.pathname === '/api/collab/mail' && (init?.method ?? 'GET').toUpperCase() === 'POST') {
-          const raw = JSON.parse(String(init?.body ?? '{}'));
-          const env = parseMailEnvelope(raw);
-          if (!env) return new Response(JSON.stringify({ error: 'bad envelope' }), { status: 400 });
-          if (env.type.startsWith('vault.')) {
-            const ok = await target.vault.verifyMailWhois(senderIp);
-            if (!ok) return new Response(JSON.stringify({ error: 'whois denied' }), { status: 403 });
-          }
-          const out = target.mailbox.receive(env);
-          return new Response(JSON.stringify(out), { status: 200, headers: { 'content-type': 'application/json' } });
-        }
-        return new Response('not found', { status: 404 });
-      };
-    };
-
-    const makePeersAdapter = (selfName: string): MailboxPeers & { list(): CollabPeer[] } => ({
-      selfName: () => selfName,
-      list: () =>
-        [...nodes.values()]
-          .filter((n) => n.name !== selfName)
-          .map((n) => ({
-            name: n.name,
-            agent: n.name,
-            url: `http://${n.ip}:7878`,
-            online: true,
-            vault: 1 as const,
-          })),
-      resolve: (name) => {
-        const n = nodes.get(name);
-        if (!n) return undefined;
-        return {
-          name: n.name,
-          agent: n.name,
-          url: `http://${n.ip}:7878`,
-          online: true,
-          vault: 1 as const,
-        };
+    const vault = new VaultService({
+      dir: () => path.join(dir, 'vault'),
+      keystore: new MemoryVaultKeystore(),
+      fetch: flakyFetch,
+      getToken: async () => 'gho_24h_test',
+      now: () => new Date(nowMs),
+      debounceMs: 0,
+      intervalMs: 0,
+      snapshotIntervalMs: 0,
+      deviceId: 'dev24h',
+      broadcast: (ev) => {
+        events.push(ev);
       },
-      refresh: async () => [],
     });
+    cleanups.push(() => vault.dispose());
 
-    const createBizNode = (name: string, ip: string, dir: string): BizNode => {
-      const twoFaDir = path.join(dir, 'twofa');
-      const mailDir = path.join(dir, 'mail');
-      const collabDb = new CollabDb(path.join(dir, 'collab.db'));
-      const peers = makePeersAdapter(name);
-      const mailbox = new Mailbox({
-        db: collabDb,
-        peers,
-        fetch: makeNodeFetch(ip),
-        backoffMs: [30, 60, 120],
-      });
-      const keystore = new MemoryVaultKeystore();
-      const vault = new VaultService({
-        dir: () => path.join(dir, 'vault'),
-        deviceId: name,
-        keystore,
-        fetch: gh.fetch,
-        getToken: async () => 'tok',
-        mailbox,
-        collabPeers: peers,
-        whois: fakeWhois,
-        debounceMs: 20,
-        mailChangeDebounceMs: 20,
-        intervalMs: 0,
-        snapshotIntervalMs: 0,
-        keyRequestIntervalMs: 80,
-      });
-      const twoFa = new TwoFaService({ dir: () => twoFaDir, vault });
-      const mail = new MailService({
-        dataDir: mailDir,
-        vault,
-        resolveProxy: async () => undefined,
-        factory: () => ({
-          usable: true,
-          capabilities: new Map<string, number | boolean>(),
-          mailbox: { uidValidity: 1n },
-          connect: async () => {},
-          logout: async () => {},
-          close: () => {},
-          getMailboxLock: async () => ({ release: () => {} }),
-          status: async () => ({ unseen: 0 }),
-          search: async () => [],
-          fetch: async function* () {},
-          fetchOne: async () => false,
-          messageFlagsAdd: async () => true,
-          messageFlagsRemove: async () => true,
-        }),
-      });
-      const node: BizNode = { name, ip, dir, twoFaDir, mailDir, db: collabDb, mailbox, keystore, vault, twoFa, mail };
-      nodes.set(name, node);
-      cleanups.push(() => {
-        twoFa.dispose();
-        void mail.stop();
-        vault.dispose();
-        mailbox.stop();
-        collabDb.close();
-      });
-      return node;
-    };
+    await vault.start();
+    await vault.setupBegin();
+    await vault.setupConfirm(true);
+    vault.putItem('item-1', { f: { title: 'Test' }, t: { note: 1 } });
+    await vault.syncNow();
+    events.length = 0;
 
-    // 1. 预先在 A 和 B 写入旧 2FA 与旧邮箱数据
-    const dirA = makeTmpDir('cosyee-vault-e2e-b-nodeA-');
-    const legacyTwoFaA = new TwoFaDb(path.join(dirA, 'twofa', '2fa.db'));
-    legacyTwoFaA.createEntry({ issuer: 'GitHub', account: 'alice', secret: 'JBSWY3DPEHPK3PXP', note: 'A-note' });
-    legacyTwoFaA.createEntry({ issuer: 'A-Only', account: 'alice', secret: 'MFRGGZDFMZTWQ2LK' });
-    legacyTwoFaA.close();
-    const legacyMailA = new MailStore(path.join(dirA, 'mail'));
-    await legacyMailA.create({
-      email: 'alice@example.com',
-      label: 'Alice Mail',
-      host: 'imap.example.com',
-      port: 993,
-      secure: true,
-      password: 'alice-secret-password',
-      proxy: 'http://proxy-a:7890',
-    });
+    // 触发连续失败：t = 0h
+    failRemote = true;
+    vault.putItem('item-1', { f: { title: 'Test-dirty' } });
+    await vault.syncNow();
+    expect(vault.getStatus().alert).toBe(false);
+    expect(events.filter((e) => e.notify === true)).toHaveLength(0);
 
-    const dirB = makeTmpDir('cosyee-vault-e2e-b-nodeB-');
-    const legacyTwoFaB = new TwoFaDb(path.join(dirB, 'twofa', '2fa.db'));
-    // 与 A 相同的自然键（不同 id），迁移后应自动去重
-    legacyTwoFaB.createEntry({ issuer: 'GitHub', account: 'alice', secret: 'JBSWY3DPEHPK3PXP', note: 'B-dup' });
-    legacyTwoFaB.createEntry({ issuer: 'B-Only', account: 'bob', secret: 'JBSWY3DPEHPK3PXQ' });
-    legacyTwoFaB.close();
+    // t = 23h：未满 24h，不触发 alert/notify
+    nowMs += 23 * 60 * 60 * 1000;
+    await vault.syncNow();
+    expect(vault.getStatus().alert).toBe(false);
+    expect(events.filter((e) => e.notify === true)).toHaveLength(0);
 
-    // 2. 启动 A 并 setup vault -> 迁移旧 2FA 和邮箱
-    const nodeA = createBizNode('nodeA', '100.64.0.1', dirA);
-    const nodeB = createBizNode('nodeB', '100.64.0.2', dirB);
-    nodeA.mailbox.start();
-    nodeB.mailbox.start();
+    // t = 24h + 1m：首次满 24h，alert=true 且广播一次 notify:true
+    nowMs += 61 * 60 * 1000;
+    await vault.syncNow();
+    expect(vault.getStatus().alert).toBe(true);
+    expect(events.filter((e) => e.notify === true)).toHaveLength(1);
 
-    await nodeA.vault.start();
-    await nodeA.vault.setupBegin();
-    await nodeA.vault.setupConfirm(true);
-    await waitFor(() => Boolean(nodeA.vault.getMeta('migrated_2fa')) && Boolean(nodeA.vault.getMeta('migrated_mail')));
-    await nodeA.vault.syncNow();
+    // t = 26h：同一次连续失败继续失败，仍 alert=true，但不再重复发 notify:true
+    nowMs += 2 * 60 * 60 * 1000;
+    await vault.syncNow();
+    expect(vault.getStatus().alert).toBe(true);
+    expect(events.filter((e) => e.notify === true)).toHaveLength(1);
 
-    expect(fs.existsSync(path.join(nodeA.twoFaDir, '2fa.db.pre-vault'))).toBe(true);
-    expect(fs.existsSync(path.join(nodeA.mailDir, 'accounts.json.pre-vault'))).toBe(true);
-    expect(nodeA.twoFa.getData().entries.map((e) => e.issuer).sort()).toEqual(['A-Only', 'GitHub']);
-    expect(nodeA.mail.listAccounts()).toHaveLength(1);
-    expect(nodeA.mail.listAccounts()[0]!.proxy).toBe('http://proxy-a:7890');
+    // 恢复成功：清除 alert 与门闩
+    failRemote = false;
+    nowMs += 5 * 60 * 1000;
+    await vault.syncNow();
+    expect(vault.getStatus().alert).toBe(false);
 
-    // 3. B 启动 -> awaiting_key -> 经 key.grant 加入 -> B 的旧 2FA 迁移并与 A 按自然键去重
-    await nodeB.vault.start();
-    await waitFor(() => nodeB.vault.getState() === 'enabled');
-    await waitFor(() => Boolean(nodeB.vault.getMeta('migrated_2fa')) && Boolean(nodeB.vault.getMeta('migrated_mail')));
-    await nodeB.vault.syncNow();
-    await nodeA.vault.syncNow();
-
-    expect(nodeA.twoFa.getData().entries.map((e) => e.issuer).sort()).toEqual(['A-Only', 'B-Only', 'GitHub']);
-    expect(nodeB.twoFa.getData().entries.map((e) => e.issuer).sort()).toEqual(['A-Only', 'B-Only', 'GitHub']);
-
-    // 4. 双向增删改 2FA 条目收敛
-    const addedOnB = nodeB.twoFa.createEntry({ issuer: 'Stripe', account: 'ops', secret: 'JBSWY3DPEHPK3PXR' });
-    const aOnly = nodeA.twoFa.getData().entries.find((e) => e.issuer === 'A-Only')!;
-    nodeA.twoFa.deleteEntry(aOnly.id, aOnly.version);
-    await nodeB.vault.syncNow();
-    await nodeA.vault.syncNow();
-    await nodeB.vault.syncNow();
-
-    expect(nodeA.twoFa.getData().entries.map((e) => e.issuer).sort()).toEqual(['B-Only', 'GitHub', 'Stripe']);
-    expect(nodeB.twoFa.getData().entries.map((e) => e.issuer).sort()).toEqual(['B-Only', 'GitHub', 'Stripe']);
-    expect(nodeA.twoFa.getData().entries.find((e) => e.id === addedOnB.id)?.issuer).toBe('Stripe');
-
-    // 5. 邮箱账号收敛，且 B 修改本机 proxy 不影响 A
-    const mailOnB = nodeB.mail.listAccounts()[0]!;
-    expect(mailOnB.email).toBe('alice@example.com');
-    expect(mailOnB.proxy).toBe('auto');
-
-    await nodeB.mail.store.update(mailOnB.id, { label: 'Alice Shared', proxy: 'http://proxy-b:8080' });
-    await nodeB.vault.syncNow();
-    await nodeA.vault.syncNow();
-
-    const mailOnA = nodeA.mail.listAccounts()[0]!;
-    expect(mailOnA.label).toBe('Alice Shared');
-    expect(mailOnA.proxy).toBe('http://proxy-a:7890');
-    expect(nodeB.mail.listAccounts()[0]!.proxy).toBe('http://proxy-b:8080');
+    // 新一轮连续失败满 24h：再次触发一次 notify:true
+    failRemote = true;
+    vault.putItem('item-1', { f: { title: 'Test-dirty-2' } });
+    await vault.syncNow();
+    nowMs += 24 * 60 * 60 * 1000 + 1000;
+    await vault.syncNow();
+    expect(vault.getStatus().alert).toBe(true);
+    expect(events.filter((e) => e.notify === true)).toHaveLength(2);
   });
 });

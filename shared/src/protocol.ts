@@ -132,8 +132,8 @@ export interface CollabInfo {
   os?: string;
   /** 跨机协作信箱协议版本（支持信箱时为 1） */
   mailbox?: number;
-  /** 支持通用加密存储 vault 跨机同步与密钥下发时为 1 */
-  vault?: 1;
+  /** 支持通用加密存储 vault 跨机同步与密钥下发时的协议版本（1 或 2） */
+  vault?: 1 | 2;
 }
 
 /** GET /api/collab/peers：可协同的机器 */
@@ -148,8 +148,8 @@ export interface CollabPeer {
   version?: string;
   workspace?: string;
   online: boolean;
-  /** 对端支持 vault 跨机同步时为 1 */
-  vault?: 1;
+  /** 对端支持 vault 跨机同步时的协议版本（1 或 2） */
+  vault?: 1 | 2;
 }
 
 export interface CollabPeersResponse {

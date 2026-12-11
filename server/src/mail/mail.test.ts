@@ -7,7 +7,7 @@ import {
   MailStore,
   MAIL_COLOR_PALETTE,
   VaultMailStore,
-  VAULT_CAT_MAIL_ACCOUNT,
+  VAULT_TYPE_MAIL,
   decodeMessageId,
   decryptString,
   encodeMessageId,
@@ -523,11 +523,12 @@ describe('VaultMailStore & MailService vault 迁移', () => {
       expect(a1.proxy).toBe('http://127.0.0.1:7890');
       expect((a1 as any).password).toBeUndefined();
 
-      // 验证 proxy 存在 localFields，而不是同步 fields 里
-      const raw = vault.get(VAULT_CAT_MAIL_ACCOUNT, a1.id)!;
-      expect(raw.localFields.proxy).toBe('http://127.0.0.1:7890');
-      expect(raw.fields.proxy).toBeUndefined();
-      expect(raw.fields.password).toBe('secret-pw-1');
+      // 验证 proxy 存在 localFields，而不是同步字段里；密码通过字段级加密密封，list/get 不含明文
+      const raw = vault.getItem(a1.id)!;
+      expect(raw.local.proxy).toBe('http://127.0.0.1:7890');
+      expect(raw.params.proxy).toBeUndefined();
+      expect(raw.params['mail.password']).toEqual({ has: true });
+      expect(vault.revealParam(a1.id, 'mail.password')).toBe('secret-pw-1');
 
       // 读出明文密码
       expect(store.getResolved(a1.id)?.password).toBe('secret-pw-1');
@@ -605,12 +606,14 @@ describe('VaultMailStore & MailService vault 迁移', () => {
       expect(fs.existsSync(path.join(mailDir, 'accounts.json'))).toBe(true);
       expect(vault.getMeta('migrated_mail')).toBeTruthy();
 
-      // 数据已迁入 vault 且密码为明文字段（由 vault 加密）
-      const rec = vault.get(VAULT_CAT_MAIL_ACCOUNT, oldAcc.id);
+      // 数据已迁入 vault，密码经字段级加密密封，只能通过 revealParam 读取
+      const rec = vault.getItem(oldAcc.id);
       expect(rec).not.toBeNull();
-      expect(rec!.fields.email).toBe('legacy@qq.com');
-      expect(rec!.fields.password).toBe('legacy-auth-code');
-      expect(rec!.localFields.proxy).toBe('http://127.0.0.1:1080');
+      expect(rec!.types).toContain(VAULT_TYPE_MAIL);
+      expect(rec!.params['mail.address']).toBe('legacy@qq.com');
+      expect(rec!.params['mail.password']).toEqual({ has: true });
+      expect(vault.revealParam(oldAcc.id, 'mail.password')).toBe('legacy-auth-code');
+      expect(rec!.local.proxy).toBe('http://127.0.0.1:1080');
 
       // 列表走 vault 后端，且建立缓存与连接
       expect(svc.listAccounts()).toHaveLength(1);
@@ -619,7 +622,7 @@ describe('VaultMailStore & MailService vault 迁移', () => {
       expect(createdClients).toBe(1);
 
       // 模拟远端推送更新同一账号 -> 触发 onChange(origin='remote') 清缓存并关闭旧连接
-      const wire = vault.list(VAULT_CAT_MAIL_ACCOUNT);
+      const wire = vault.listItems({ type: VAULT_TYPE_MAIL });
       expect(wire).toHaveLength(1);
       // 构造一条更新的远端记录通过 vault 合并进去（通过第二个设备 B 或直接同步）
       const keyBuf = (await keystoreA.load())!;
@@ -635,12 +638,10 @@ describe('VaultMailStore & MailService vault 迁移', () => {
         debounceMs: 10,
         snapshotIntervalMs: 0,
       });
+      await vault.syncNow();
       await vaultB.start();
       await vaultB.syncNow();
-      vaultB.put(VAULT_CAT_MAIL_ACCOUNT, oldAcc.id, {
-        ...rec!.fields,
-        label: '远端改名',
-      });
+      vaultB.putItem(oldAcc.id, { f: { title: '远端改名' } });
       await vaultB.syncNow();
       vaultB.dispose();
 

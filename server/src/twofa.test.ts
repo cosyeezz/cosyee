@@ -1375,19 +1375,21 @@ describe('TwoFaService vault 迁移与模式切换', () => {
       });
       await vaultB.start();
       await vaultB.syncNow();
-      vaultB.put('2fa.entry', 'from-b', {
-        issuer: 'Linear',
-        account: 'alice',
-        secret: 'JBSWY3DPEHPK3PXS',
-        algorithm: 'SHA1',
-        digits: 6,
-        period: 30,
-        groupId: null,
-        tags: [],
-        note: '',
-        pinned: false,
-        sort: 2048,
-      });
+      vaultB.putItem(
+        'from-b',
+        {
+          f: { title: 'Linear', note: '' },
+          t: { login: 1, otp: 1 },
+          p: {
+            'login.username': 'alice',
+            'otp.algorithm': 'SHA1',
+            'otp.digits': 6,
+            'otp.period': 30,
+          },
+          u: { pinned: false, sort: 2048 },
+        },
+        { secrets: { 'otp.seed': 'JBSWY3DPEHPK3PXS' } },
+      );
       await vaultB.syncNow();
       vaultB.dispose();
 
@@ -1457,5 +1459,196 @@ describe('TwoFaService vault 迁移与模式切换', () => {
     svcAwaiting.dispose();
     vaultB.dispose();
     vaultA.dispose();
+  });
+
+  it('迁移前后 /api/2fa/* 与 agent 接口返回逐字段一致（含多级分组、转义路径、标签颜色、置顶、排序、usage、version）且孤立路径标签放根目录', async () => {
+    const vaultGh = new FakeVaultGitHub();
+    const twoFaDir = path.join(tmp, 'twofa-parity');
+    const fixedNow = new Date('2026-06-01T12:00:00.000Z');
+
+    // 在旧 SQLite 中构造丰富的 2FA 数据
+    let gRoot!: TwoFaGroup;
+    let gSub!: TwoFaGroup;
+    let gEmpty!: TwoFaGroup;
+    let e1!: TwoFaEntry;
+    let e2!: TwoFaEntry;
+    let beforeData!: ReturnType<TwoFaService['getData']>;
+    let beforeAgentList!: ReturnType<TwoFaService['agentList']>;
+    let beforeAgentCode!: ReturnType<TwoFaService['agentCode']>;
+    const preSvc = new TwoFaService({
+      dir: () => twoFaDir,
+      now: () => fixedNow,
+    });
+    try {
+      gRoot = preSvc.createGroup({ name: '工作', sort: 1 });
+      gSub = preSvc.createGroup({ name: '云/服务\\测试', parentId: gRoot.id, sort: 2 });
+      gEmpty = preSvc.createGroup({ name: '空分组', sort: 3 });
+      const gRootV2 = preSvc.updateGroup(gRoot.id, { sort: 10, version: gRoot.version });
+      expect(gRootV2.version).toBe(2);
+
+      const tProd = preSvc.createTag({ name: '生产', color: 'red' });
+      const tPersonal = preSvc.createTag({ name: '个人', color: 'green' });
+      const tProdV2 = preSvc.updateTag(tProd.id, { color: 'amber', version: tProd.version });
+      expect(tProdV2.version).toBe(2);
+
+      e1 = preSvc.createEntry({
+        issuer: 'GitHub',
+        account: 'alice@example.com',
+        secret: 'JBSWY3DPEHPK3PXP',
+        algorithm: 'SHA256',
+        digits: 8,
+        period: 60,
+        groupId: gSub.id,
+        pinned: true,
+        tags: [tProd.id, tPersonal.id],
+        note: '主账号备注',
+      });
+      const e1V2 = preSvc.updateEntry(e1.id, { sort: 512, version: e1.version });
+      expect(e1V2.version).toBe(2);
+      preSvc.bumpUsage(e1.id);
+      preSvc.bumpUsage(e1.id);
+      preSvc.bumpUsage(e1.id);
+
+      e2 = preSvc.createEntry({
+        issuer: 'Cloudflare',
+        account: 'ops@example.com',
+        secret: 'JBSWY3DPEHPK3PXQ',
+        groupId: null,
+        pinned: false,
+        tags: [tPersonal.id],
+      });
+
+      // 记录迁移前的完整视图与 agent 输出（先调 agentCode 再采快照，避免 agentCode 自增 usage 计数）
+      beforeAgentCode = preSvc.agentCode({ q: 'GitHub' });
+      expect('code' in beforeAgentCode).toBe(true);
+      beforeAgentList = preSvc.agentList();
+      beforeData = preSvc.getData();
+    } finally {
+      preSvc.dispose();
+    }
+
+    // 启用 vault 触发迁移
+    const vault = new VaultService({
+      dir: () => path.join(tmp, 'vault-parity'),
+      deviceId: 'devParity',
+      keystore: new MemoryVaultKeystore(),
+      fetch: vaultGh.fetch,
+      getToken: async () => 'gho_test_parity',
+      intervalMs: 0,
+      debounceMs: 10,
+      snapshotIntervalMs: 0,
+      now: () => fixedNow,
+    });
+    await vault.start();
+
+    const postSvc = new TwoFaService({
+      dir: () => twoFaDir,
+      vault,
+      now: () => fixedNow,
+    });
+
+    try {
+      await vault.setupBegin();
+      await vault.setupConfirm(true);
+      for (let i = 0; i < 50 && !vault.getMeta('migrated_2fa'); i++) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(vault.getMeta('migrated_2fa')).toBeTruthy();
+
+      const afterData = postSvc.getData();
+      // 逐字段比对 entries / groups / tags / usage（均含 id / version / updatedAt / sort / color 等全部字段；
+      // vault_items.g 按集合存标签，逐字段比对前仅对 entry.tags 集合排序）
+      const normEntries = (list: TwoFaEntry[]) => list.map((e) => ({ ...e, tags: [...e.tags].sort() }));
+      expect(normEntries(afterData.entries)).toEqual(normEntries(beforeData.entries));
+      expect(afterData.groups).toEqual(beforeData.groups);
+      expect(afterData.tags).toEqual(beforeData.tags);
+      expect(afterData.usage).toEqual(beforeData.usage);
+      expect(afterData.groups.some((g) => g.id === gEmpty.id)).toBe(true);
+
+      // agentList / agentCode 返回与迁移前完全一致（仍返回 6/8 位码，不含种子）
+      const normAgentList = (r: ReturnType<TwoFaService['agentList']>) => ({
+        entries: r.entries.map((e) => ({ ...e, tags: [...e.tags].sort() })),
+      });
+      expect(normAgentList(postSvc.agentList())).toEqual(normAgentList(beforeAgentList));
+      expect(postSvc.agentCode({ q: 'GitHub' })).toEqual(beforeAgentCode);
+
+      // 确认 vault 内部 otp.seed 已密封（listItems 不返回明文种子）
+      const rawItem = vault.getItem(e1.id)!;
+      expect(rawItem.types).toEqual(['login', 'otp']);
+      expect(rawItem.params['otp.seed']).toEqual({ has: true });
+
+      // 验证分组改名会级联改写子孙分组路径与受影响条目
+      const curRoot = postSvc.getData().groups.find((g) => g.id === gRoot.id)!;
+      const renamedRoot = postSvc.updateGroup(gRoot.id, { name: '公司', version: curRoot.version });
+      expect(renamedRoot.version).toBe(curRoot.version + 1);
+      expect(postSvc.getData().entries.find((e) => e.id === e1.id)?.groupId).toBe(gSub.id);
+      const updatedItem = vault.getItem(e1.id)!;
+      expect(updatedItem.tags).toContain('公司/云\\/服务\\\\测试');
+      expect(updatedItem.tags).not.toContain('工作/云\\/服务\\\\测试');
+
+      // 验证孤立路径标签：直接给 e2 挂一个不存在对应分组定义的路径标签
+      vault.putItem(e2.id, { g: { '不存在的分组/子级': 1 } });
+      expect(postSvc.getData().entries.find((e) => e.id === e2.id)?.groupId).toBeNull();
+      expect(vault.getItem(e2.id)!.tags).toContain('不存在的分组/子级');
+    } finally {
+      postSvc.dispose();
+      vault.dispose();
+    }
+  });
+
+  it('迁移时普通标签与分组路径同名：普通标签改名为「<名>（标签）」，保留原 id、颜色与条目关联', async () => {
+    const vaultGh = new FakeVaultGitHub();
+    const twoFaDir = path.join(tmp, 'twofa-collision');
+
+    const preSvc = new TwoFaService({ dir: () => twoFaDir });
+    const grp = preSvc.createGroup({ name: '工作', sort: 0 });
+    const tag = preSvc.createTag({ name: '工作', color: 'blue' });
+    const entry = preSvc.createEntry({
+      issuer: 'AWS',
+      account: 'root@example.com',
+      secret: 'JBSWY3DPEHPK3PXR',
+      groupId: grp.id,
+      tags: [tag.id],
+    });
+    preSvc.dispose();
+
+    const vault = new VaultService({
+      dir: () => path.join(tmp, 'vault-collision'),
+      deviceId: 'devCollision',
+      keystore: new MemoryVaultKeystore(),
+      fetch: vaultGh.fetch,
+      getToken: async () => 'gho_test_collision',
+      intervalMs: 0,
+      debounceMs: 10,
+      snapshotIntervalMs: 0,
+    });
+    await vault.start();
+
+    const postSvc = new TwoFaService({ dir: () => twoFaDir, vault });
+    try {
+      await vault.setupBegin();
+      await vault.setupConfirm(true);
+      for (let i = 0; i < 50 && !vault.getMeta('migrated_2fa'); i++) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+
+      const data = postSvc.getData();
+      expect(data.groups).toHaveLength(1);
+      expect(data.groups[0]!.id).toBe(grp.id);
+      expect(data.groups[0]!.name).toBe('工作');
+
+      expect(data.tags).toHaveLength(1);
+      expect(data.tags[0]!.id).toBe(tag.id);
+      expect(data.tags[0]!.name).toBe('工作（标签）');
+      expect(data.tags[0]!.color).toBe('blue');
+
+      expect(data.entries).toHaveLength(1);
+      expect(data.entries[0]!.id).toBe(entry.id);
+      expect(data.entries[0]!.groupId).toBe(grp.id);
+      expect(data.entries[0]!.tags).toEqual([tag.id]);
+    } finally {
+      postSvc.dispose();
+      vault.dispose();
+    }
   });
 });

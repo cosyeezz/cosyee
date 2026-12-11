@@ -1,5 +1,5 @@
 // 保险箱状态的文字与语气：账户菜单行、对话框标题共用（不放进对话框分块，菜单不用等它加载）
-import type { VaultStatus } from '@cosyee/shared';
+import type { VaultFileStatus, VaultStatus } from '@cosyee/shared';
 import type { StatusDotTone } from '../kit';
 
 export function relTime(iso: string | undefined, now = Date.now()): string {
@@ -36,3 +36,46 @@ export function vaultTone(s: VaultStatus): { tone: StatusDotTone; label: string;
   }
 }
 
+const DAY_MS = 86_400_000;
+
+export interface FileSummaryRow {
+  key: string;
+  label: string;
+  tone: StatusDotTone;
+  meta: string;
+  title?: string;
+}
+
+/** 同步状态汇总：类型表单独一行，条目分片（items-NN）合成「N 个分片」一行，不逐个列出 */
+export function summarizeVaultFiles(files: readonly VaultFileStatus[], now: number): FileSummaryRow[] {
+  const toneOf = (f: VaultFileStatus): StatusDotTone =>
+    f.lastError ? (f.failSince && now - new Date(f.failSince).getTime() >= DAY_MS ? 'danger' : 'warn') : f.dirty ? 'accent' : 'ok';
+  const rank: Record<StatusDotTone, number> = { danger: 4, warn: 3, accent: 2, ok: 1, muted: 0 };
+  const rows: FileSummaryRow[] = [];
+  const types = files.find((f) => f.file === 'types');
+  if (types) {
+    rows.push({
+      key: 'types',
+      label: '类型表',
+      tone: toneOf(types),
+      meta: types.lastError ? types.lastError : types.dirty ? '待上传' : relTime(types.lastOkAt, now),
+      title: types.lastError,
+    });
+  }
+  const shards = files.filter((f) => f.file !== 'types');
+  if (shards.length > 0) {
+    const failed = shards.filter((f) => f.lastError);
+    const dirty = shards.filter((f) => !f.lastError && f.dirty);
+    const tone = shards.map(toneOf).reduce<StatusDotTone>((a, b) => (rank[b] > rank[a] ? b : a), 'ok');
+    let meta: string;
+    if (failed.length > 0) meta = `${failed.length} 个失败：${failed[0].lastError}`;
+    else if (dirty.length > 0) meta = `${dirty.length} 个待上传`;
+    else {
+      // 取最早的一次成功时间：表示所有分片至少在这之后都同步过
+      const oks = shards.map((f) => f.lastOkAt).filter((x): x is string => !!x).sort();
+      meta = relTime(oks[0], now);
+    }
+    rows.push({ key: 'items', label: `条目 · ${shards.length} 个分片`, tone, meta, title: failed.map((f) => `${f.file}：${f.lastError}`).join('\n') || undefined });
+  }
+  return rows;
+}

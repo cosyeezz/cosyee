@@ -57,9 +57,9 @@ export function ensureTitlebarTwoFaButton(isOpen: boolean, doc: Document = docum
   btn.className = 'ib';
   btn.id = 't';
   btn.type = 'button';
-  btn.setAttribute('aria-label', '两步验证');
+  btn.setAttribute('aria-label', '动态验证码');
   btn.setAttribute('aria-pressed', String(isOpen));
-  btn.title = '两步验证';
+  btn.title = '动态验证码';
   btn.setAttribute('data-cosyee-injected', '1');
   btn.innerHTML = TWOFA_TITLEBAR_SVG;
   btn.onclick = () => {

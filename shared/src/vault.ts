@@ -17,7 +17,7 @@ export interface VaultGhAccount {
 }
 
 export interface VaultFileStatus {
-  /** 远端文件名（不带扩展名），如 '2fa'、'mail' */
+  /** 远端文件名（不带扩展名），如 'types'、'items-00' */
   file: string;
   dirty: boolean;
   lastOkAt?: string;
@@ -66,9 +66,10 @@ export interface VaultJoinRecoveryRequest {
 }
 
 export interface VaultTrashItem {
-  cat: string;
   id: string;
-  /** 便于识别的标题（如 2FA 的 issuer / 邮箱地址），不含秘密值 */
+  /** 条目所属类型键列表 */
+  types: string[];
+  /** 便于识别的标题（不含秘密值） */
   label: string;
   deletedAt: string;
   /** 回收站到期时间（删除后 30 天） */
@@ -86,4 +87,6 @@ export interface VaultHistoryItem {
 export interface VaultChangedEvent {
   t: 'vault.changed';
   alert: boolean;
+  /** 同一次连续失败满 24 小时后仅在首次触发时为 true，前端据此弹提示条 */
+  notify?: true;
 }

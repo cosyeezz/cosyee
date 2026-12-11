@@ -1010,7 +1010,7 @@ export default function TwoFactorPanel({
         ref={panelRef}
         className={`cz-2fa-pop${leaving ? ' is-leaving' : ''}${forceNarrow ? ' is-narrow' : ''}${dragging ? ' is-dragging' : ''}${dragging && (drag?.intoGroupId != null || drag?.crumbId !== undefined) ? ' is-into' : ''}`}
         role="dialog"
-        aria-label="两步验证"
+        aria-label="动态验证码"
         {...inertLeaving(leaving)}
       >
         {mode.kind === 'import' ? (
@@ -1116,7 +1116,7 @@ export default function TwoFactorPanel({
               <button
                 type="button"
                 className="cz-2fa-ib cz-2fa-close-narrow"
-                aria-label="关闭两步验证"
+                aria-label="关闭动态验证码"
                 title="关闭"
                 onClick={onClose}
               >
@@ -1209,7 +1209,7 @@ export default function TwoFactorPanel({
                     <span className="cz-2fa-empty__badge">
                       <Icon name="twofa" size={22} />
                     </span>
-                    <div className="cz-2fa-empty__title">还没有两步验证码</div>
+                    <div className="cz-2fa-empty__title">还没有动态验证码</div>
                     <div className="cz-2fa-empty__desc">扫描二维码、手动输入，或从其他验证器导入备份</div>
                     <div className="cz-2fa-empty__acts">
                       <button type="button" className="cz-2fa-btn is-primary" onClick={() => setAddOpen(true)}>

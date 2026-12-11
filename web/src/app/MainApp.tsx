@@ -3427,8 +3427,8 @@ export function MainApp() {
                 className="cz-shell__expand"
                 data-twofa-trigger=""
                 onClick={toggleTwoFa}
-                title="两步验证"
-                aria-label="两步验证"
+                title="动态验证码"
+                aria-label="动态验证码"
                 aria-pressed={twoFaOpen}
               >
                 <Icon name="twofa" size={18} />

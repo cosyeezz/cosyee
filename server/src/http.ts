@@ -2526,7 +2526,7 @@ export function createHandler(deps: HttpDeps) {
         defaults: deps.store.state.defaults ?? { model: 'sonnet', effort: 'medium' },
         os: collabPlatformOs(),
         mailbox: 1,
-        vault: 1,
+        vault: 2,
       };
       return sendJson(res, 200, info);
     }
@@ -3124,7 +3124,7 @@ export function createHandler(deps: HttpDeps) {
     if (deps.browser && (p === '/api/browser' || p.startsWith('/api/browser/'))) return browserRoutes(req, res, method, p, deps.browser);
     if (p === '/api/2fa' || p.startsWith('/api/2fa/')) return twoFaRoutes(req, res, method, p, q);
     if (p === '/api/vault' || p.startsWith('/api/vault/')) {
-      return handleVaultRoute(req, res, method, p, deps.vault, { readJson, sendJson });
+      return handleVaultRoute(req, res, method, p, q, deps.vault, { readJson, sendJson });
     }
     if (p === '/api/mail' || p.startsWith('/api/mail/')) return mailRoutes(req, res, method, p, q);
     if (p === '/api/address' || p.startsWith('/api/address/')) return addressRoutes(req, res, method, p, q);
@@ -4125,15 +4125,21 @@ export function createHandler(deps: HttpDeps) {
         AGENT_ROUTE_PREFIXES.some((prefix) => url.pathname.startsWith(prefix)) ||
         AGENT_EXACT_ROUTES.has(url.pathname);
       const agentHeader = req.headers['x-cosyee-agent-token'];
+      const agentOk = Boolean(deps.agentToken && tokenOk(agentHeader, deps.agentToken));
+      const authedReq = req as IncomingMessage & { authKind?: 'session' | 'agent' };
       if (isAgentRoute) {
-        const agentOk = Boolean(deps.agentToken && tokenOk(agentHeader, deps.agentToken));
         if (agentHeader !== undefined) {
           if (!agentOk) throw new HttpError(403, '缺少或错误的代理访问令牌');
+          authedReq.authKind = 'agent';
         } else if (deps.authToken && !requestAuthorized(req.headers, port, deps.authToken)) {
           throw new HttpError(403, '缺少或错误的访问令牌');
+        } else {
+          authedReq.authKind = 'session';
         }
       } else {
         if (deps.authToken && !requestAuthorized(req.headers, port, deps.authToken)) throw new HttpError(403, '缺少或错误的访问令牌');
+        // 非 agent 路由若带了合法 x-cosyee-agent-token 仍标记为 agent，防止网页模式下绕过敏感操作鉴权
+        authedReq.authKind = agentOk ? 'agent' : 'session';
       }
       if (!hostAllowed(req.headers.host, port, bindHost)) throw new HttpError(403, 'Host 不允许');
       const origin = req.headers.origin;

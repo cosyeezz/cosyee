@@ -1,10 +1,10 @@
 // 保险箱常驻宿主：挂在主界面，负责
-// 1) 同步连续失败满 24 小时（status.alert 由 false 变 true）时右下角提示「保险箱同步失败」，可「查看」；
+// 1) 同步连续失败满 24 小时时右下角提示「保险箱同步失败」，可「查看」——只响应服务端的一次性 notify 事件，刷新不重弹；
 // 2) 渲染保险箱对话框（账户菜单、提示、2FA 卡片通过 openVaultDialog() 打开）。
 // 对话框分块按需加载，提示样式沿用 EvolveToast。
-import { lazy, Suspense, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { onOpenVaultDialog, useVaultStatus } from '../../core/vault/store';
+import { onOpenVaultDialog, onVaultAlertNotify, useVaultStatus } from '../../core/vault/store';
 import { Icon } from '../icons/Icon';
 import '../evolve/EvolveToast.css';
 import './VaultNotice.css';
@@ -15,17 +15,13 @@ export function VaultHost() {
   const status = useVaultStatus();
   const [open, setOpen] = useState(false);
   const [notice, setNotice] = useState(false);
-  const prevAlert = useRef<boolean | null>(null);
 
   useEffect(() => onOpenVaultDialog(() => { setNotice(false); setOpen(true); }), []);
+  useEffect(() => onVaultAlertNotify(() => setNotice(true)), []);
 
-  // 只在告警从无到有时提示一次；首次加载就已告警也提示（头像红点常驻，提示可关）
+  // 恢复同步后收起提示（头像红点按 status.alert 常驻，不依赖这条提示）
   useEffect(() => {
-    if (!status) return;
-    const was = prevAlert.current;
-    prevAlert.current = status.alert;
-    if (status.alert && was !== true) setNotice(true);
-    if (!status.alert) setNotice(false);
+    if (status && !status.alert) setNotice(false);
   }, [status]);
 
   return (

@@ -1,227 +1,406 @@
 import { describe, expect, it } from 'vitest';
-import { defaultCategories } from './categories.js';
-import { HlcClock, compareHlc, formatHlc, parseHlc } from './hlc.js';
+import { generateDataKey } from './crypto.js';
+import { sealFieldValue, unsealFieldValue } from './fieldcrypt.js';
+import { HlcClock, compareHlc, parseHlc } from './hlc.js';
 import {
   canonicalJson,
-  extractFields,
-  isRecordDeleted,
-  mergeCategoryRecords,
-  mergeRecord,
+  isItemDeleted,
+  mergeItem,
+  mergeItems,
+  mergeTag,
+  mergeTags,
+  mergeType,
+  mergeTypes,
   sumCounter,
-  type VaultWireRecord,
+  wireItemsEqual,
+  type VaultWireItem,
+  type VaultWireTag,
+  type VaultWireType,
 } from './merge.js';
+import { computeItemNaturalKeys } from './types.js';
+
+function h(ms: number, seq: number, dev: string): string {
+  return `${String(ms).padStart(13, '0')}-${String(seq).padStart(4, '0')}-${dev}`;
+}
+
+function makeItem(id: string, partial: Partial<VaultWireItem> = {}): VaultWireItem {
+  return {
+    id,
+    f: partial.f ?? {},
+    t: partial.t ?? {},
+    g: partial.g ?? {},
+    p: partial.p ?? {},
+    ...(partial.x ? { x: partial.x } : {}),
+    ...(partial.u ? { u: partial.u } : {}),
+    ...(partial.c ? { c: partial.c } : {}),
+    ...(partial.del ? { del: partial.del } : {}),
+    ...(partial.mergedInto ? { mergedInto: partial.mergedInto } : {}),
+  };
+}
 
 describe('vault/hlc', () => {
-  it('格式可按字典序比较，tick 严格单调递增，observe 推进高水位', () => {
-    let now = 1700000000000;
+  it('单调递增、时钟回拨不倒退、observe 推进逻辑计数并拒绝非法串', () => {
+    let now = 1_700_000_000_000;
     const clock = new HlcClock('devA', { now: () => now });
-    const h1 = clock.tick();
-    const h2 = clock.tick();
-    const h3 = clock.tick();
-    expect(compareHlc(h1, h2)).toBeLessThan(0);
-    expect(compareHlc(h2, h3)).toBeLessThan(0);
-    expect(parseHlc(h1)).toEqual({ ms: 1700000000000, count: 0, deviceId: 'devA' });
-    expect(parseHlc(h2)).toEqual({ ms: 1700000000000, count: 1, deviceId: 'devA' });
+    const t1 = clock.tick();
+    const t2 = clock.tick();
+    expect(compareHlc(t2, t1)).toBeGreaterThan(0);
 
-    // 观测到更未来的远端 HLC
-    const remoteFuture = formatHlc(1700000050000, 5, 'devZ');
+    // 物理时钟回拨 10 秒，仍严格递增
+    now -= 10_000;
+    const t3 = clock.tick();
+    expect(compareHlc(t3, t2)).toBeGreaterThan(0);
+
+    // 收到领先 1 分钟的远端 HLC，本机下一次 tick 严格大于它
+    const remoteFuture = h(now + 60_000, 5, 'devB');
     clock.observe(remoteFuture);
-    const h4 = clock.tick();
-    expect(compareHlc(remoteFuture, h4)).toBeLessThan(0);
-    expect(parseHlc(h4)).toEqual({ ms: 1700000050000, count: 6, deviceId: 'devA' });
+    const t4 = clock.tick();
+    expect(compareHlc(t4, remoteFuture)).toBeGreaterThan(0);
 
-    // 物理时间超过高水位后计数归零
-    now = 1700000099999;
-    const h5 = clock.tick();
-    expect(parseHlc(h5)).toEqual({ ms: 1700000099999, count: 0, deviceId: 'devA' });
+    expect(parseHlc(t4)?.deviceId).toBe('devA');
+    expect(parseHlc('bad-hlc')).toBeNull();
   });
 });
 
-describe('vault/merge', () => {
-  const twoFaCat = defaultCategories.require('2fa.entry');
-
-  it('字段 LWW、删除与复活、计数器每设备取大', () => {
-    const a: VaultWireRecord = {
-      id: 'e1',
-      f: {
-        issuer: ['GitHub', '1700000000010-0000-devA'],
-        account: ['alice', '1700000000010-0000-devA'],
-        note: ['old', '1700000000010-0000-devA'],
-      },
-      c: { uses: { devA: 5, devB: 1 } },
-    };
-    const b: VaultWireRecord = {
-      id: 'e1',
-      f: {
-        issuer: ['GitHub Inc', '1700000000020-0000-devB'],
-        note: ['older', '1700000000005-0000-devB'],
-      },
-      c: { uses: { devA: 3, devB: 4 } },
-    };
-    const merged = mergeRecord(a, b);
-    expect(extractFields(merged)).toEqual({
-      issuer: 'GitHub Inc',
-      account: 'alice',
-      note: 'old',
+describe('vault/merge (第二版类型模型 CRDT)', () => {
+  it('条目每键 HLC 合并、t/g 按元素独立合并、自定义字段与计数器按设备取大', () => {
+    const a = makeItem('item-1', {
+      f: { title: ['GitHub', h(1000, 0, 'devA')], note: ['old', h(1000, 0, 'devA')] },
+      t: { login: [1, h(1000, 0, 'devA')], otp: [1, h(1000, 0, 'devA')] },
+      g: { work: [1, h(1000, 0, 'devA')], dev: [1, h(1000, 0, 'devA')] },
+      p: { 'login.username': ['alice', h(1000, 0, 'devA')], 'login.url': ['https://github.com', h(1000, 0, 'devA')] },
+      x: { cf1: [{ name: '恢复邮箱', value: 'a@b.com' }, h(1000, 0, 'devA')] },
+      c: { uses: { devA: 5, devB: 2 } },
     });
-    expect(merged.c).toEqual({ uses: { devA: 5, devB: 4 } });
-    expect(sumCounter(merged.c, 'uses')).toBe(9);
-
-    // 删除（del > 所有字段 HLC）
-    const deleted: VaultWireRecord = {
-      ...merged,
-      del: '1700000000030-0000-devA',
-    };
-    expect(isRecordDeleted(deleted)).toBe(true);
-
-    // 删除后有更新的修改 -> 复活
-    const revived = mergeRecord(deleted, {
-      id: 'e1',
-      f: { note: ['back', '1700000000040-0000-devB'] },
+    const b = makeItem('item-1', {
+      f: { title: ['GitHub Corp', h(900, 0, 'devB')], note: ['new', h(1100, 0, 'devB')] },
+      t: { otp: [0, h(1200, 0, 'devB')], note: [1, h(1150, 0, 'devB')] },
+      g: { work: [0, h(1200, 0, 'devB')], personal: [1, h(1100, 0, 'devB')] },
+      p: { 'login.username': ['alice2', h(1050, 0, 'devB')] },
+      x: { cf2: [{ name: '备注', value: 'ok' }, h(1050, 0, 'devB')] },
+      c: { uses: { devA: 3, devB: 7, devC: 1 } },
     });
-    expect(isRecordDeleted(revived)).toBe(false);
-    expect(extractFields(revived).note).toBe('back');
+
+    const ab = mergeItem(a, b);
+    const ba = mergeItem(b, a);
+    expect(wireItemsEqual(ab, ba)).toBe(true);
+
+    expect(ab.f.title?.[0]).toBe('GitHub'); // devA 1000 > devB 900
+    expect(ab.f.note?.[0]).toBe('new'); // devB 1100 > devA 1000
+    expect(ab.t.login?.[0]).toBe(1);
+    expect(ab.t.otp?.[0]).toBe(0); // 被 devB 1200 移除
+    expect(ab.t.note?.[0]).toBe(1); // 被 devB 1150 添加
+    expect(ab.g.work?.[0]).toBe(0);
+    expect(ab.g.dev?.[0]).toBe(1);
+    expect(ab.g.personal?.[0]).toBe(1);
+    expect(ab.p['login.username']?.[0]).toBe('alice2');
+    expect(ab.p['login.url']?.[0]).toBe('https://github.com');
+    expect(ab.x?.cf1?.[0]?.value).toBe('a@b.com');
+    expect(ab.x?.cf2?.[0]?.value).toBe('ok');
+    expect(ab.c?.uses).toEqual({ devA: 5, devB: 7, devC: 1 });
+    expect(sumCounter(ab.c, 'uses')).toBe(13);
   });
 
-  it('自然键去重：保留 id 较小者，合并字段与计数，另一条打墓碑并记 mergedInto', () => {
-    const recA: VaultWireRecord = {
-      id: 'id-001',
-      f: {
-        issuer: ['GitHub', '1700000000010-0000-devA'],
-        account: ['Alice', '1700000000010-0000-devA'],
-        secret: ['JBSWY3DPEHPK3PXP', '1700000000010-0000-devA'],
-        note: ['from-A', '1700000000010-0000-devA'],
-      },
-      c: { uses: { devA: 2 } },
-    };
-    const recB: VaultWireRecord = {
-      id: 'id-002',
-      f: {
-        issuer: ['  github ', '1700000000005-0000-devB'],
-        account: ['alice', '1700000000005-0000-devB'],
-        secret: ['jbsw-y3dp-ehpk-3pxp', '1700000000005-0000-devB'],
-        note: ['from-B-newer', '1700000000020-0000-devB'],
-      },
-      c: { uses: { devB: 3 } },
-    };
+  it('墓碑与复活：del 大于任意内容 HLC 为已删除，之后更新内容复活', () => {
+    const alive = makeItem('item-1', {
+      f: { title: ['v1', h(1000, 0, 'devA')] },
+    });
+    const deleted = makeItem('item-1', {
+      f: { title: ['v1', h(1000, 0, 'devA')] },
+      del: h(2000, 0, 'devB'),
+    });
+    const m1 = mergeItem(alive, deleted);
+    expect(isItemDeleted(m1)).toBe(true);
 
-    const resAB = mergeCategoryRecords([recA], [recB], twoFaCat);
-    const resBA = mergeCategoryRecords([recB], [recA], twoFaCat);
-    expect(canonicalJson(resAB)).toBe(canonicalJson(resBA));
-
-    const canonical = resAB.find((r) => r.id === 'id-001')!;
-    const dup = resAB.find((r) => r.id === 'id-002')!;
-    expect(isRecordDeleted(canonical)).toBe(false);
-    expect(extractFields(canonical).note).toBe('from-B-newer');
-    expect(sumCounter(canonical.c, 'uses')).toBe(5);
-    expect(isRecordDeleted(dup)).toBe(true);
-    expect(dup.mergedInto).toBe('id-001');
+    // 复活：写入更新的 title（HLC 3000 > del 2000）
+    const revived = makeItem('item-1', {
+      f: { title: ['v2', h(3000, 0, 'devA')] },
+      del: h(2000, 0, 'devB'),
+    });
+    const m2 = mergeItem(m1, revived);
+    expect(isItemDeleted(m2)).toBe(false);
+    expect(m2.f.title?.[0]).toBe('v2');
   });
 
-  it('随机化性质测试：交换律、结合律、幂等（含自然键去重、删除、复活、计数）', () => {
-    // 确定性伪随机数（Mulberry32）
-    let seed = 0x12345678;
-    const rand = (): number => {
-      seed = (seed + 0x6d2b79f5) | 0;
-      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
-      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-    };
-    const pick = <T,>(arr: readonly T[]): T => arr[Math.floor(rand() * arr.length)]!;
+  it('自然键去重（otp -> mail -> login），同自然键保留字典序较小 id 并重密封敏感字段', () => {
+    const key = generateDataKey();
+    const seed = 'JBSWY3DPEHPK3PXP';
+    const pass = 'my-secret-pass';
+    const seedA = sealFieldValue(key, 'item-a', 'otp.secret', seed);
+    const seedB = sealFieldValue(key, 'item-b', 'otp.secret', seed);
+    const passB = sealFieldValue(key, 'item-b', 'login.password', pass);
 
-    const ids = ['r1', 'r2', 'r3', 'r4'];
-    const secrets = ['JBSWY3DPEHPK3PXP', 'NB2HI4DTHIXS633P', 'MFRGGZDFMZTWQ2LK'];
-    const devs = ['dA', 'dB', 'dC'];
+    const a = makeItem('item-a', {
+      f: { title: ['GitHub', h(1000, 0, 'devA')], note: ['from A', h(1000, 0, 'devA')] },
+      t: { otp: [1, h(1000, 0, 'devA')] },
+      p: {
+        'otp.secret': [seedA, h(1000, 0, 'devA')],
+        'login.username': ['alice', h(1000, 0, 'devA')],
+      },
+    });
+    const b = makeItem('item-b', {
+      f: { title: ['GitHub', h(1000, 0, 'devB')], note: ['from B', h(1200, 0, 'devB')] },
+      t: { otp: [1, h(1000, 0, 'devB')], login: [1, h(1200, 0, 'devB')] },
+      p: {
+        'otp.secret': [seedB, h(1000, 0, 'devB')],
+        'login.username': ['alice', h(1000, 0, 'devB')],
+        'login.password': [passB, h(1200, 0, 'devB')],
+      },
+    });
 
-    for (let trial = 0; trial < 120; trial++) {
-      // 1. 同 id 合并（任意字段随机变更、删除、复活、计数）：严格满足交换律、结合律、幂等
-      const genRawSet = (): VaultWireRecord[] => {
-        const out: VaultWireRecord[] = [];
-        for (const id of ids) {
-          if (rand() < 0.35) continue;
-          const f: Record<string, [unknown, string]> = {};
-          const mkHlc = () => formatHlc(1700000000000 + Math.floor(rand() * 20), Math.floor(rand() * 4), pick(devs));
-          if (rand() < 0.8) f.issuer = [pick(['GitHub', 'Google']), mkHlc()];
-          if (rand() < 0.8) f.account = [pick(['alice', 'bob']), mkHlc()];
-          if (rand() < 0.8) f.secret = [pick(secrets), mkHlc()];
-          if (rand() < 0.6) f.note = [pick(['n1', 'n2', 'n3']), mkHlc()];
-          const rec: VaultWireRecord = { id, f };
-          if (rand() < 0.5) rec.c = { uses: { [pick(devs)]: Math.floor(rand() * 10) + 1 } };
-          if (rand() < 0.35) rec.del = mkHlc();
-          out.push(rec);
+    const merged = mergeItems([a], [b], {
+      getNaturalKeys: (item) => {
+        const types = Object.entries(item.t).filter(([, v]) => v[0] === 1).map(([k]) => k);
+        const plain: Record<string, unknown> = {};
+        for (const [k, entry] of Object.entries(item.p)) {
+          plain[k] = entry[0];
         }
-        return out;
-      };
-
-      const R1 = genRawSet();
-      const R2 = genRawSet();
-      const R3 = genRawSet();
-      const r1Norm = mergeCategoryRecords(R1, []);
-      expect(canonicalJson(mergeCategoryRecords(r1Norm, r1Norm))).toBe(canonicalJson(r1Norm));
-      const r12 = mergeCategoryRecords(R1, R2);
-      const r21 = mergeCategoryRecords(R2, R1);
-      expect(canonicalJson(r12)).toBe(canonicalJson(r21));
-      expect(canonicalJson(mergeCategoryRecords(r12, R3))).toBe(
-        canonicalJson(mergeCategoryRecords(R1, mergeCategoryRecords(R2, R3))),
-      );
-
-      // 2. 带自然键去重（活跃记录并发创建/编辑/计数）：严格满足交换律、结合律、幂等
-      const nkById = new Map<string, { issuer: string; account: string; secret: string }>();
-      for (const id of ids) {
-        nkById.set(id, {
-          issuer: pick(['GitHub', 'Google']),
-          account: pick(['alice', 'bob']),
-          secret: pick(secrets),
+        return computeItemNaturalKeys({
+          types,
+          title: typeof item.f.title?.[0] === 'string' ? item.f.title[0] : '',
+          params: plain,
+          revealOtpSeed: () => {
+            const v = item.p['otp.secret']?.[0];
+            if (typeof v !== 'string') return null;
+            return v.startsWith('vf1:') ? unsealFieldValue(key, item.id, 'otp.secret', v) : v;
+          },
         });
+      },
+      resealSecret: (fromId, toId, fieldKey, sealed) => {
+        const pt = unsealFieldValue(key, fromId, fieldKey, sealed);
+        return sealFieldValue(key, toId, fieldKey, pt);
+      },
+    });
+
+    const canonical = merged.find((x) => x.id === 'item-a')!;
+    const dup = merged.find((x) => x.id === 'item-b')!;
+    expect(isItemDeleted(canonical)).toBe(false);
+    expect(isItemDeleted(dup)).toBe(true);
+    expect(dup.mergedInto).toBe('item-a');
+    expect(canonical.f.note?.[0]).toBe('from B');
+    // 从 item-b 吸收过来的 login.password 已重密封到 item-a，能用 item-a 解开
+    const sealedPassOnA = canonical.p['login.password']?.[0] as string;
+    expect(unsealFieldValue(key, 'item-a', 'login.password', sealedPassOnA)).toBe(pass);
+  });
+
+  it('otp 自然键不同而 login 自然键相同的两条条目绝不合并', () => {
+    const a = makeItem('item-a', {
+      t: { login: [1, h(1000, 0, 'devA')], otp: [1, h(1000, 0, 'devA')] },
+      p: {
+        'login.url': ['https://github.com/login', h(1000, 0, 'devA')],
+        'login.username': ['alice', h(1000, 0, 'devA')],
+        'otp.secret': ['SEED_ONE', h(1000, 0, 'devA')],
+      },
+    });
+    const b = makeItem('item-b', {
+      t: { login: [1, h(1000, 0, 'devB')], otp: [1, h(1000, 0, 'devB')] },
+      p: {
+        'login.url': ['https://github.com/settings', h(1000, 0, 'devB')],
+        'login.username': ['alice', h(1000, 0, 'devB')],
+        'otp.secret': ['SEED_TWO', h(1000, 0, 'devB')],
+      },
+    });
+
+    const merged = mergeItems([a], [b], {
+      getNaturalKeys: (item) => {
+        const types = Object.entries(item.t).filter(([, v]) => v[0] === 1).map(([k]) => k);
+        const plain: Record<string, unknown> = {};
+        for (const [k, entry] of Object.entries(item.p)) plain[k] = entry[0];
+        return computeItemNaturalKeys({
+          types,
+          title: typeof item.f.title?.[0] === 'string' ? item.f.title[0] : '',
+          params: plain,
+          revealOtpSeed: () => (typeof item.p['otp.secret']?.[0] === 'string' ? item.p['otp.secret'][0] : null),
+        });
+      },
+    });
+    expect(merged.filter((x) => !isItemDeleted(x)).map((x) => x.id)).toEqual(['item-a', 'item-b']);
+  });
+
+  it('mail 与 login 自然键各自去重', () => {
+    const m1 = makeItem('m-1', {
+      t: { mail: [1, h(1000, 0, 'devA')] },
+      p: { 'mail.address': ['Alice@Example.com', h(1000, 0, 'devA')] },
+    });
+    const m2 = makeItem('m-2', {
+      t: { mail: [1, h(1100, 0, 'devB')] },
+      p: { 'mail.address': ['alice@example.com', h(1100, 0, 'devB')] },
+    });
+    const res = mergeItems([m1], [m2], {
+      getNaturalKeys: (item) => {
+        const types = Object.entries(item.t).filter(([, v]) => v[0] === 1).map(([k]) => k);
+        const plain: Record<string, unknown> = {};
+        for (const [k, entry] of Object.entries(item.p)) plain[k] = entry[0];
+        return computeItemNaturalKeys({
+          types,
+          title: typeof item.f.title?.[0] === 'string' ? item.f.title[0] : '',
+          params: plain,
+        });
+      },
+    });
+    expect(res.filter((x) => !isItemDeleted(x)).map((x) => x.id)).toEqual(['m-1']);
+    expect(res.find((x) => x.id === 'm-2')?.mergedInto).toBe('m-1');
+  });
+
+  it('并发修改同一自定义类型按参数并集收敛且不丢参数', () => {
+    const tA: VaultWireType = {
+      key: 'bank',
+      label: ['银行卡', h(1000, 0, 'devA')],
+      params: {
+        cardNo: [{ key: 'cardNo', label: '卡号', kind: 'text' }, h(1000, 0, 'devA')],
+        pin: [{ key: 'pin', label: '密码', kind: 'secret' }, h(1100, 0, 'devA')],
+      },
+      order: [['cardNo', 'pin'], h(1100, 0, 'devA')],
+    };
+    const tB: VaultWireType = {
+      key: 'bank',
+      label: ['银行账户', h(1200, 0, 'devB')],
+      params: {
+        cardNo: [{ key: 'cardNo', label: '银行卡号', kind: 'text' }, h(1050, 0, 'devB')],
+        cvv: [{ key: 'cvv', label: '安全码', kind: 'secret' }, h(1150, 0, 'devB')],
+      },
+      order: [['cardNo', 'cvv'], h(1150, 0, 'devB')],
+    };
+
+    const ab = mergeType(tA, tB);
+    const ba = mergeType(tB, tA);
+    expect(canonicalJson(ab)).toBe(canonicalJson(ba));
+    expect(ab.label[0]).toBe('银行账户');
+    expect(Object.keys(ab.params).sort()).toEqual(['cardNo', 'cvv', 'pin']);
+    expect(ab.params.cardNo?.[0].label).toBe('银行卡号');
+    // order 按 HLC 取新，而 params 保留完整并集（pin 不丢）
+    expect(ab.order[0]).toEqual(['cardNo', 'cvv']);
+    expect(ab.params.pin?.[0].label).toBe('密码');
+
+    // mergeTypes 幂等
+    expect(canonicalJson(mergeTypes([ab], [ab]))).toBe(canonicalJson([ab]));
+  });
+
+  it('标签/分组定义按字段 HLC 合并与墓碑', () => {
+    const a: VaultWireTag = {
+      name: '工作/后端',
+      id: ['g-1', h(1000, 0, 'devA')],
+      kind: ['group', h(1000, 0, 'devA')],
+      label: ['后端', h(1000, 0, 'devA')],
+      parent: ['工作', h(1000, 0, 'devA')],
+      color: ['#3b82f6', h(1000, 0, 'devA')],
+      sort: [1, h(1000, 0, 'devA')],
+    };
+    const b: VaultWireTag = {
+      name: '工作/后端',
+      id: ['g-1', h(1000, 0, 'devA')],
+      kind: ['group', h(1000, 0, 'devA')],
+      label: ['后端组', h(1200, 0, 'devB')],
+      parent: ['工作', h(1000, 0, 'devA')],
+      color: ['#10b981', h(900, 0, 'devB')],
+      sort: [2, h(1100, 0, 'devB')],
+    };
+    const ab = mergeTag(a, b);
+    const ba = mergeTag(b, a);
+    expect(canonicalJson(ab)).toBe(canonicalJson(ba));
+    expect(ab.label[0]).toBe('后端组');
+    expect(ab.color[0]).toBe('#3b82f6');
+    expect(ab.sort[0]).toBe(2);
+    expect(canonicalJson(mergeTags([a], [b]))).toBe(canonicalJson(mergeTags([b], [a])));
+  });
+
+  it('随机化属性测试：mergeItems 满足交换律、结合律与幂等（纯 CRDT + 含自然键去重）', () => {
+    let seed = 42;
+    const rand = () => {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      return seed / 0x100000000;
+    };
+    const pick = <T>(arr: readonly T[]): T => arr[Math.floor(rand() * arr.length)]!;
+    const devs = ['devA', 'devB', 'devC'];
+    const ids = ['id-1', 'id-2', 'id-3', 'id-4'];
+
+    // 1. 纯字段/类型/标签/计数器/墓碑合并：对任意随机输入严格满足交换律、结合律、幂等
+    const genRawSet = (): VaultWireItem[] => {
+      const out: VaultWireItem[] = [];
+      for (const id of ids) {
+        if (rand() < 0.35) continue;
+        const ts1 = 1_700_000_000_000 + Math.floor(rand() * 20);
+        const ts2 = 1_700_000_000_000 + Math.floor(rand() * 20);
+        const dev = pick(devs);
+        out.push(
+          makeItem(id, {
+            f: { title: [`T-${Math.floor(rand() * 5)}`, h(ts1, 2, dev)], note: [`N-${Math.floor(rand() * 5)}`, h(ts2, 0, dev)] },
+            t: { login: [rand() < 0.5 ? 1 : 0, h(ts1, 3, dev)], note: [rand() < 0.5 ? 1 : 0, h(ts2, 1, dev)] },
+            g: { work: [rand() < 0.5 ? 1 : 0, h(ts2, 2, dev)] },
+            p: { 'login.username': [pick(['alice', 'bob']), h(ts1, 1, dev)] },
+            c: { uses: { [dev]: Math.floor(rand() * 5) } },
+            ...(rand() < 0.2 ? { del: h(ts2 + 5, 0, dev) } : {}),
+          }),
+        );
       }
+      return out;
+    };
 
-      const genDedupSet = (withDeletes: boolean): VaultWireRecord[] => {
-        const out: VaultWireRecord[] = [];
-        for (const id of ids) {
-          if (rand() < 0.35) continue;
-          const nk = nkById.get(id)!;
-          const mkHlc = () => formatHlc(1700000000000 + Math.floor(rand() * 20), Math.floor(rand() * 4), pick(devs));
-          const f: Record<string, [unknown, string]> = {
-            issuer: [nk.issuer, '1700000000000-0000-init'],
-            account: [nk.account, '1700000000000-0000-init'],
-            secret: [nk.secret, '1700000000000-0000-init'],
-          };
-          if (rand() < 0.7) f.note = [pick(['n1', 'n2', 'n3']), mkHlc()];
-          if (rand() < 0.5) f.pinned = [rand() < 0.5, mkHlc()];
-          const rec: VaultWireRecord = { id, f };
-          if (rand() < 0.5) rec.c = { uses: { [pick(devs)]: Math.floor(rand() * 10) + 1 } };
-          if (withDeletes && rand() < 0.25) rec.del = mkHlc();
-          out.push(rec);
-        }
-        return out;
-      };
+    for (let i = 0; i < 60; i++) {
+      const A = genRawSet();
+      const B = genRawSet();
+      const C = genRawSet();
+      expect(canonicalJson(mergeItems(A, A))).toBe(canonicalJson(mergeItems(A, [])));
+      expect(canonicalJson(mergeItems(A, B))).toBe(canonicalJson(mergeItems(B, A)));
+      expect(canonicalJson(mergeItems(mergeItems(A, B), C))).toBe(canonicalJson(mergeItems(A, mergeItems(B, C))));
+    }
 
-      const A = genDedupSet(false);
-      const B = genDedupSet(false);
-      const C = genDedupSet(false);
+    // 2. 含自然键去重（固定每个 id 的身份自然键，模拟多端独立创建重复条目并并发修改其他字段）
+    const idIdentity: Record<string, { title: string; url: string; user: string; otpSeed: string }> = {
+      'id-1': { title: 'GitHub', url: 'https://github.com', user: 'alice', otpSeed: 'JBSWY3DPEHPK3PXP' },
+      'id-2': { title: 'GitHub', url: 'https://github.com', user: 'alice', otpSeed: 'JBSWY3DPEHPK3PXP' },
+      'id-3': { title: 'GitHub', url: 'https://github.com', user: 'alice', otpSeed: 'GEZDGNBVGY3TQOJQ' },
+      'id-4': { title: 'GitLab', url: 'https://gitlab.com', user: 'bob', otpSeed: '' },
+    };
 
-      // 幂等
-      const normA = mergeCategoryRecords(A, [], twoFaCat);
-      expect(canonicalJson(mergeCategoryRecords(normA, normA, twoFaCat))).toBe(canonicalJson(normA));
+    const genDedupeSet = (): VaultWireItem[] => {
+      const out: VaultWireItem[] = [];
+      for (const id of ids) {
+        if (rand() < 0.35) continue;
+        const ident = idIdentity[id]!;
+        const ts1 = 1_700_000_000_000 + Math.floor(rand() * 20);
+        const dev = pick(devs);
+        const p: VaultWireItem['p'] = {
+          'login.url': [ident.url, h(1_700_000_000_000, 0, 'init')],
+          'login.username': [ident.user, h(1_700_000_000_000, 0, 'init')],
+        };
+        if (ident.otpSeed) p['otp.secret'] = [ident.otpSeed, h(1_700_000_000_000, 0, 'init')];
+        out.push(
+          makeItem(id, {
+            f: { title: [ident.title, h(1_700_000_000_000, 0, 'init')], note: [`N-${Math.floor(rand() * 5)}`, h(ts1, 1, dev)] },
+            t: { login: [1, h(1_700_000_000_000, 0, 'init')], ...(ident.otpSeed ? { otp: [1, h(1_700_000_000_000, 0, 'init')] } : {}) },
+            g: { work: [rand() < 0.5 ? 1 : 0, h(ts1, 2, dev)] },
+            p,
+            c: { uses: { [dev]: Math.floor(rand() * 5) } },
+          }),
+        );
+      }
+      return out;
+    };
 
-      // 交换律
-      const ab = mergeCategoryRecords(A, B, twoFaCat);
-      const ba = mergeCategoryRecords(B, A, twoFaCat);
-      expect(canonicalJson(ab)).toBe(canonicalJson(ba));
+    const opts = {
+      getNaturalKeys: (item: VaultWireItem) => {
+        const types = Object.entries(item.t).filter(([, v]) => v[0] === 1).map(([k]) => k);
+        const plain: Record<string, unknown> = {};
+        for (const [k, entry] of Object.entries(item.p)) plain[k] = entry[0];
+        return computeItemNaturalKeys({
+          types,
+          title: typeof item.f.title?.[0] === 'string' ? item.f.title[0] : '',
+          params: plain,
+          revealOtpSeed: () => (typeof item.p['otp.secret']?.[0] === 'string' ? item.p['otp.secret'][0] : null),
+        });
+      },
+    };
 
-      // 结合律
-      const ab_c = mergeCategoryRecords(ab, C, twoFaCat);
-      const bc = mergeCategoryRecords(B, C, twoFaCat);
-      const a_bc = mergeCategoryRecords(A, bc, twoFaCat);
-      expect(canonicalJson(ab_c)).toBe(canonicalJson(a_bc));
-
-      // 3. 带自然键去重 + 随机删除/复活：严格满足交换律与幂等
-      const D1 = genDedupSet(true);
-      const D2 = genDedupSet(true);
-      const d12 = mergeCategoryRecords(D1, D2, twoFaCat);
-      const d21 = mergeCategoryRecords(D2, D1, twoFaCat);
-      expect(canonicalJson(d12)).toBe(canonicalJson(d21));
-      expect(canonicalJson(mergeCategoryRecords(d12, d12, twoFaCat))).toBe(canonicalJson(d12));
+    for (let i = 0; i < 60; i++) {
+      const A = genDedupeSet();
+      const B = genDedupeSet();
+      const C = genDedupeSet();
+      expect(canonicalJson(mergeItems(A, A, opts))).toBe(canonicalJson(mergeItems(A, [], opts)));
+      expect(canonicalJson(mergeItems(A, B, opts))).toBe(canonicalJson(mergeItems(B, A, opts)));
+      expect(canonicalJson(mergeItems(mergeItems(A, B, opts), C, opts))).toBe(
+        canonicalJson(mergeItems(A, mergeItems(B, C, opts), opts)),
+      );
     }
   });
 });

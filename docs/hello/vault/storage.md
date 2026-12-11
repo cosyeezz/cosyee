@@ -9,28 +9,44 @@ paths:
   - server/src/server.ts
 ---
 
-# 通用加密存储 vault
+# 通用加密存储 vault（第二版：类型模型）
 
 ## 概要
 
-提供零原生依赖的通用加密存储层（`server/src/vault/`），按类别注册表管理敏感数据（首期注册 `2fa.entry`、`2fa.group`、`2fa.tag`、`mail.account`），支持离线加密落盘、GitHub 单私有仓库（`cosyee-vault`）同步以及 tailnet 跨机实时同步与新设备自动加入。
+提供零原生依赖的通用加密存储层（`server/src/vault/`），以「类型模型」管理多类型敏感数据（内置 `login` / `otp` / `note` / `mail`，支持自定义类型与条目多类型叠加），提供两层加密（整行加密 + 字段级密封）、分片远端同步（GitHub 私有仓库 `cosyee-vault`）与 tailnet 跨机实时同步。
 
-- **加密与密钥**（`crypto.ts`、`keystore.ts`）：32 字节随机数据密钥 `K`（永不上传 GitHub），`kid = HMAC-SHA256(K, "cosyee-vault-kid")` 前 8 字节十六进制；恢复码为 `K` 的 RFC 4648 Base32（13 组 × 4 + 1 组 `SHA-256(K)` 校验码）。Windows 经 `powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass` 调 DPAPI `ProtectedData` 存 `<dataHome>/vault/key.dpapi`（stdin 传 Base64）；其他平台存 0600 权限的 `key`。
-- **本地存储**（`db.ts`）：`<dataHome>/vault/vault.db`（WAL），表 `records`/`history`/`sync_files`/`meta`。`body` 用 AES-256-GCM 加密（AAD `vault|<cat>|<id>`），进程启动后全量解密缓存内存，读不碰盘；每条记录保留最近 10 个加密历史快照（接口仅返回变化字段名与时间）；软删除入回收站 30 天后清空字段仅留墓碑；启动及每 6 小时执行 `VACUUM INTO` 每日快照并清理 30 天前快照。
-- **合并与时钟**（`hlc.ts`、`merge.ts`、`categories.ts`）：HLC `<13位毫秒>-<4位hex计数>-<deviceId>` 字典序可比；字段 LWW、墓碑/复活、自然键去重（保留较小 `id`，其余合入并标 `mergedInto`）、计数器按设备取大求和；纯函数合并满足交换律、结合律与幂等。
-- **远端同步**（`remote.ts`）：私有仓库 `<login>/cosyee-vault`，每个 `file` 单独串行、本地改动防抖 2s、启动与每小时同步、SHA 冲突重试 3 次、远端缺失/回退/同 kid 损坏自动覆盖修复、不同 kid 报错绝不覆盖、仓库被删重建私有、公开仓库中止、提交信息固定 `sync <file>`、单文件 900 KB 限制；任一文件（含 gh 未登录）连续失败满 24h 置 `alert: true`。
-- **跨机同步与加入**（`peers.ts`）：`TailscaleWhoisVerifier` 调 `tailscale status --json` 与 `tailscale whois --json <ip>`（跳过 `Warning:` 前缀行从第一个 `{` 解析，按 IP 缓存 60s），校验同 `LoginName`、`Node.Tags` 为空、`Node.Sharer` 为空/0、拒绝回环地址。支持 `vault.change`（500ms 防抖批量加密推送）、`vault.key.request` / `vault.key.grant`（X25519 + HKDF-SHA256 + AES-GCM 封装 `K`）。
-- **服务与路由**（`service.ts`、`routes.ts`）：状态机 `gh_missing` / `gh_logged_out` / `disabled` / `awaiting_key` / `enabled` / `error`；暴露 `list/get/put/delete/restore/incrementCounter/listTrash/getHistory/onChange/onEnabled/syncNow` 供上层业务适配；路由 `/api/vault/*` 不加入 agent 令牌白名单，状态/数据变化广播 `{ t: 'vault.changed', alert }`。
-- **2FA 与邮箱业务接入（阶段 B）**：
-  - `server/src/twofa/store.ts` 抽出 `TwoFaStore` 接口，`TwoFaDb` 与 `VaultTwoFaStore`（`vaultStore.ts`，映射 `2fa.entry`/`2fa.group`/`2fa.tag`，`rev` 作乐观锁 `version`，`uses` 计数器记使用次数）共同实现；`TwoFaService` 订阅 `vault.onEnabled` 自动执行幂等迁移（`checkpoint` → 备份 `2fa.db.pre-vault` → 旧仓库只读拉取一次合并 → 按原 `updatedAt` 的 `hlcOverride` 写入 vault，写 `meta.migrated_2fa` → 切换至 `VaultTwoFaStore` 并停用旧仓库写入），`vault.onChange(origin='remote')` 触发 `2fa.changed` 通知。
-  - `server/src/mail/store.ts` 抽出 `MailAccountStore` 接口，`MailStore` 与 `VaultMailStore`（`vaultStore.ts`，类别 `mail.account`，密码存普通字段由 vault 加密，`proxy` 存本机字段 `localFields`）共同实现；`MailService` 在 `vault.onEnabled` 时备份 `accounts.json.pre-vault`、解出明文迁入 vault 并写 `meta.migrated_mail`，收到远端 `mail.account` 变更时清理缓存并关闭对应 IMAP 连接。
-  - **应急解密脚本**（`scripts/cosyee-vault-decrypt.mjs`）：零依赖 Node 18+，支持以参数或 stdin 传入 14 组恢复码解密 vault v1 信封并输出明文 JSON，同时兼容旧版 `cosyee-2fa-vault` v2；`VaultRemote` 上传为仓库 `decrypt.mjs`，`server/scripts/bundle.mjs` 与 `desktop/scripts/build.mjs` 打包时同步复制（保留旧脚本）。
+- **类型模型与标签定义**（`types.ts`、`db.ts`）：
+  - 本地 `<dataHome>/vault/vault.db`（WAL，`meta.schema === '2'`，非 2 或含旧 `records` 表启动报 `VaultSchemaError` 进入 `error` 状态不做自动转换），表结构为 `vault_types`、`vault_items`、`vault_tags`（含 `rev` 乐观锁列）、`history`、`sync_files`、`meta`。
+  - 内置类型 `login`（`login.url`/`login.username`/`login.password`🔒）、`otp`（别名 `2FA`/`TOTP`/`两步验证`；`otp.seed`🔒/`otp.algorithm`/`otp.digits`/`otp.period`）、`note`（`note.body`）、`mail`（`mail.address`/`mail.host`/`mail.port`/`mail.secure`/`mail.user`/`mail.password`🔒/`mail.mailbox`）；每次启动按参数并集升级，禁止删参数或改 key，未知参数 `kind` 按 `text` 处理。
+  - `vault_tags` 存放普通标签（`kind='tag'`）与分组树（`kind='group'`），字段按 HLC 合并、删除走墓碑，随 `types.json` 同步；分组路径用 `/` 拼接，段内 `\`→`\\`、`/`→`\/`（`joinTagPath`/`splitTagPath`）。
+- **加密与字段级密封**（`crypto.ts`、`fieldcrypt.ts`、`keystore.ts`）：
+  - 32 字节随机数据密钥 `K`（永不上传 GitHub），`kid = HMAC-SHA256(K, "cosyee-vault-kid")` 前 8 字节十六进制；恢复码为 14 组 × 4（Base32 + 4 字符 `SHA-256(K)` 校验码）。Windows 经 DPAPI 存 `key.dpapi`，其他平台存 0600 `key`。
+  - 两层加密：SQLite 行 `body` 用 `K` 做 AES-256-GCM 加密；敏感参数（`secret` 与 `otp-seed`）与敏感自定义字段写入前另以 `K_field = HKDF-SHA256(K, info="cosyee-vault-field")` 密封为 `"vf1:" + base64url(iv‖ct‖tag)`，AAD 绑定 `vault-field|<itemId>|<fieldKey>`。内存缓存、历史、信箱载荷与远端密文里均只存密封串，列表/详情接口对 🔒 只返回 `{ has: boolean }`，仅 `VaultService.revealParam(id, key)` 能解封。
+- **合并与自然键去重**（`hlc.ts`、`merge.ts`）：
+  - HLC `<13位毫秒>-<4位hex计数>-<deviceId>` 字典序可比；条目 `f`/`p`/`x`/`u` 逐键 LWW，`t`/`g` 逐元素 0/1 LWW，计数器每设备取大求和，`l` 本机字段不同步；类型 `params` 按并集收敛；删除与复活按 `del` 与内容最大 HLC 比较。
+  - 自然键去重按 `otp → mail → login` 顺序，`nk` 存 HKDF 子密钥 HMAC；`otp` 键不同而 `login` 键相同绝不合并；合入规范条目时重密封 `vf1:` 绑定新 `itemId`。
+- **分片远端同步与 24h 通知门闩**（`remote.ts`、`service.ts`）：
+  - 私有仓库 `<login>/cosyee-vault` 布局：`manifest.json`（明文 `{ format: 'cosyee-vault', schema: 2, shards: 16 }`）+ `types.json` + `items-00.json`…`items-15.json`（分片号 = `SHA-256(id)[0] mod shards`，空分片不建文件）+ `README.md` + `decrypt.mjs`。
+  - 同步先 `listContents` 只拉 SHA 变化或本地标脏的文件，提交信息 `sync <file>`；保留 SHA 冲突重试 3 次、损坏覆盖、不同 `kid` 报错不覆盖、900 KB 上限、仓库重建、公开仓库中止。
+  - 任一文件（含 `gh` 未登录）连续失败满 24h 置 `alert: true`；服务端用 `meta.alert_notified_since` 门闩保证同一次连续失败只在首次满足时广播 `{ t: 'vault.changed', alert: true, notify: true }`，恢复成功后清门闩。
+- **跨机同步与协议版本**（`peers.ts`、`server/src/collab/peers.ts`、`server/src/http.ts`）：
+  - `/api/collab/info` 与 `CollabPeers.selfPeer` 的 `vault` 升为 `2`；`vault.*` 邮件与密钥下发只面向 `vault === 2` 的对端；`vault.change` 按文件（`types` / `items-NN`）打包并用 `K` 加密（AAD `vault-mail|<file>|<kid>`）；`vault.*` 发件箱 7 天过期。
+  - `TailscaleWhoisVerifier` 校验同 `LoginName`、`Node.Tags` 为空、`Node.Sharer` 为空/0、拒绝回环地址，按 IP 缓存 60s。
+- **鉴权与路由**（`routes.ts`、`server/src/http.ts`）：
+  - `/api/vault/*` 绝不加入 `AGENT_ROUTE_PREFIXES`。`http.ts` 令牌闸门给 `req` 打 `authKind: 'session' | 'agent'`；`POST /api/vault/items/:id/reveal` 及任何写入 🔒 值的请求要求 `authKind === 'session'`、无 `x-cosyee-agent-token` 且 `Sec-Fetch-Site: same-origin`，否则 403。
+  - `GET /api/vault/items?type=&tag=&q=` 的 `q` 覆盖标题、备注、标签、非敏感参数及类型名/别名（搜 `2FA` 命中 `otp` 条目）。
+- **2FA 与邮箱接入迁移**（`server/src/twofa/vaultStore.ts`、`twofa/index.ts`、`server/src/mail/vaultStore.ts`、`mail/service.ts`）：
+  - 2FA：`VaultTwoFaStore` 实现 `TwoFaStore`（接口不变），条目映射为 `login`+`otp`（`otp.seed` 🔒），分组存 `vault_tags(kind='group')`、标签存 `vault_tags(kind='tag')` 并保留原 `id`/颜色/排序/`version`（`rev`）；分组改名/移动通过 `renameTag` 级联改写子孙分组与条目，孤立路径标签在 2FA 视图放根目录但保留在条目上。迁移前备份 `2fa.db.pre-vault`、只读拉取旧仓库一次合并后停写、普通标签与分组路径同名改名为 `<名>（标签）`、HLC 用 `updatedAt` + `legacy`、`initialRev` 承接原 `version`，完成后 `dedupeLocalItems()` 并写 `meta.migrated_2fa`。
+  - 邮箱：`VaultMailStore` 实现 `MailAccountStore`（接口不变），条目类型 `mail`，`mail.password` 🔒 仅 IMAP 登录时 `revealParam` 取用，`proxy` 存本机字段 `l.proxy`。迁移前备份 `accounts.json.pre-vault`、写 `meta.migrated_mail`；`onChange(kind, ids, origin)` 收到远端变更时清缓存关连接。
+- **应急解密脚本**（`scripts/cosyee-vault-decrypt.mjs`）：零依赖 Node 18+，支持 `manifest.json` / `types.json` / `items-NN.json` 多文件解密，自动解封 `vf1:` 密封串并为 `otp` 条目输出 `otpauth://` 与当前 TOTP 验证码，同时兼容旧版 `cosyee-2fa-vault` v2。
 
 ## 踩坑
 
 - `tailscale` CLI 在客户端与守护进程版本不一致时会在 JSON 前输出 `Warning:` 行，解析前必须定位到第一个 `{`。
 - `VaultService` 在 `VITEST` 环境下默认不自动探测本机 `gh`（除非同时注入 `fetch` 与 `getToken`），避免单测触碰真实环境。
+- `VaultRemote.syncAll` 跳过 SHA 未变化的分片时，若该文件之前存在过期 `fail_since`/`last_error`，必须显式清理（`markFileSyncOk`），否则 24h 失败告警门闩在恢复后不会重置。
+- 2FA 祖先分组改名触发子孙分组 `renameTag` 改写路径，以及 `bumpUsage` 更新计数器/`lastUsedAt` 时，必须保持子孙分组与条目的 `rev` 不变（`keepRev: true`），否则会破坏 2FA 客户端持有的乐观锁 `version`。
 
 ## 关键变更
 
-- 采用单一私有仓库 `cosyee-vault` 且数据密钥不上传，配合跨机 X25519 密钥下发与恢复码兜底，替代旧 2FA 的双仓库方案。
+- 第二版从「类别模型」重写为「类型模型」，引入字段级密封（`vf1:`）、`vault_tags` 独立同步、`manifest + types + 16 分片` 远端布局及 `vault: 2` 跨机协议隔离，不兼容第一版 `schema=1` 本地库。

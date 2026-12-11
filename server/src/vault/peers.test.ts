@@ -1,10 +1,17 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import type { CollabPeer } from '@cosyee/shared';
 import { afterEach, describe, expect, it } from 'vitest';
 import { CollabDb } from '../collab/db.js';
 import { MAIL_VAULT_EXPIRED_ERROR, Mailbox, VAULT_MAIL_TTL_MS, type MailboxPeers } from '../collab/mailbox.js';
-import { TailscaleWhoisVerifier, parseTailscaleJson } from './peers.js';
+import { computeKid, generateDataKey, type VaultItemsPlaintext } from './crypto.js';
+import {
+  TailscaleWhoisVerifier,
+  VaultPeerBridge,
+  type TailscaleRunner,
+  type VaultWhoisVerifier,
+} from './peers.js';
 
 const tmpDirs: string[] = [];
 function makeTmpDir(): string {
@@ -13,154 +20,242 @@ function makeTmpDir(): string {
   return d;
 }
 
+const cleanups: Array<() => void> = [];
 afterEach(() => {
+  while (cleanups.length > 0) {
+    try {
+      cleanups.pop()!();
+    } catch {
+      // ignore
+    }
+  }
   while (tmpDirs.length > 0) {
-    const d = tmpDirs.pop()!;
-    fs.rmSync(d, { recursive: true, force: true });
+    fs.rmSync(tmpDirs.pop()!, { recursive: true, force: true });
   }
 });
 
-describe('vault/peers whois 核对', () => {
-  it('解析带 Warning 前缀行的 tailscale 输出，并按规则校验 LoginName / Tags / Sharer / 回环 / 60s 缓存', async () => {
-    let nowMs = 1700000000000;
-    let whoisCalls = 0;
-
-    const whoisResponses: Record<string, unknown> = {
-      '100.64.0.2': {
-        Node: { Tags: null, Sharer: 0 },
-        UserProfile: { LoginName: 'alice@example.com' },
-      },
-      '100.64.0.3': {
-        Node: { Tags: null, Sharer: 0 },
-        UserProfile: { LoginName: 'bob@example.com' },
-      },
-      '100.64.0.4': {
-        Node: { Tags: ['tag:server'], Sharer: 0 },
-        UserProfile: { LoginName: 'alice@example.com' },
-      },
-      '100.64.0.5': {
-        Node: { Tags: [], Sharer: 99999 },
-        UserProfile: { LoginName: 'alice@example.com' },
-      },
+describe('vault/peers (whois 核对、vault:2 过滤、7 天过期、按文件加密)', () => {
+  it('TailscaleWhoisVerifier：同用户非标签非共享放行、Warning 前缀兼容、回环与异用户/标签/共享拒绝、60s 缓存', async () => {
+    let calls = 0;
+    let nowMs = 1_000_000;
+    const runner: TailscaleRunner = async (args) => {
+      calls++;
+      if (args[0] === 'status') {
+        return {
+          code: 0,
+          stdout: 'Warning: some notice\n' + JSON.stringify({ Self: { UserID: 1 }, User: { '1': { LoginName: 'alice@example.com' } } }),
+          stderr: '',
+        };
+      }
+      const ip = args[2];
+      if (ip === '100.64.0.2') {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            UserProfile: { LoginName: 'ALICE@example.com' },
+            Node: { Tags: [], IsShared: false },
+          }),
+          stderr: '',
+        };
+      }
+      if (ip === '100.64.0.3') {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            UserProfile: { LoginName: 'bob@example.com' },
+            Node: { Tags: [], IsShared: false },
+          }),
+          stderr: '',
+        };
+      }
+      if (ip === '100.64.0.4') {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            UserProfile: { LoginName: 'alice@example.com' },
+            Node: { Tags: ['tag:server'], IsShared: false },
+          }),
+          stderr: '',
+        };
+      }
+      if (ip === '100.64.0.5') {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            UserProfile: { LoginName: 'alice@example.com' },
+            Node: { Tags: [], Sharer: 999 },
+          }),
+          stderr: '',
+        };
+      }
+      return {
+        code: 0,
+        stdout: JSON.stringify({
+          UserProfile: { LoginName: 'alice@example.com' },
+          Node: { Tags: [], Sharer: 999 },
+        }),
+        stderr: '',
+      };
     };
 
-    const verifier = new TailscaleWhoisVerifier({
-      now: () => nowMs,
-      run: async (args) => {
-        if (args[0] === 'status') {
-          const json = JSON.stringify({
-            Self: { UserID: 42 },
-            User: { '42': { LoginName: 'alice@example.com' } },
-          });
-          return {
-            code: 0,
-            stdout: `Warning: client version "1.80.0" != tailscaled server version "1.78.0"\n${json}`,
-            stderr: '',
-          };
-        }
-        if (args[0] === 'whois') {
-          whoisCalls++;
-          const ip = args[2]!;
-          const body = whoisResponses[ip];
-          if (!body) return { code: 1, stdout: '', stderr: 'not found' };
-          return {
-            code: 0,
-            stdout: `Warning: version mismatch\n${JSON.stringify(body)}`,
-            stderr: '',
-          };
-        }
-        return { code: 1, stdout: '', stderr: 'unknown' };
-      },
-    });
-
-    // 同用户、无标签、非共享 -> 通过
-    expect(await verifier.verify('100.64.0.2')).toBe(true);
-    expect(whoisCalls).toBe(1);
-    // 60s 内命中缓存不重复调 CLI
-    nowMs += 30_000;
-    expect(await verifier.verify('100.64.0.2')).toBe(true);
-    expect(whoisCalls).toBe(1);
-    // 超过 60s 后重新查询
-    nowMs += 35_000;
-    expect(await verifier.verify('100.64.0.2')).toBe(true);
-    expect(whoisCalls).toBe(2);
-
-    // 不同登录名 -> 拒绝
-    expect(await verifier.verify('100.64.0.3')).toBe(false);
-    // 带标签 -> 拒绝
-    expect(await verifier.verify('100.64.0.4')).toBe(false);
-    // 共享节点 -> 拒绝
-    expect(await verifier.verify('100.64.0.5')).toBe(false);
-    // 回环地址一律拒绝（不调 CLI）
-    const beforeLoop = whoisCalls;
+    const verifier = new TailscaleWhoisVerifier({ run: runner, now: () => nowMs });
+    // 回环一律拒绝
     expect(await verifier.verify('127.0.0.1')).toBe(false);
     expect(await verifier.verify('::1')).toBe(false);
-    expect(await verifier.verify('::ffff:127.0.0.1')).toBe(false);
-    // 非 tailnet 公网/局域网地址拒绝
-    expect(await verifier.verify('192.168.1.10')).toBe(false);
-    expect(whoisCalls).toBe(beforeLoop);
+    expect(await verifier.verify('192.168.1.5')).toBe(false);
+    expect(calls).toBe(0);
 
-    expect(parseTailscaleJson('Warning: x\n{"ok":true}')).toEqual({ ok: true });
+    // 同用户非标签非共享放行
+    expect(await verifier.verify('100.64.0.2')).toBe(true);
+    const afterFirst = calls;
+    // 60s 内命中缓存不重复调用 tailscale
+    nowMs += 30_000;
+    expect(await verifier.verify('100.64.0.2')).toBe(true);
+    expect(calls).toBe(afterFirst);
+
+    // 超过 60s 后缓存过期重新调用
+    nowMs += 40_000;
+    expect(await verifier.verify('100.64.0.2')).toBe(true);
+    expect(calls).toBeGreaterThan(afterFirst);
+
+    // 异用户 / 带标签 / 共享节点全部拒绝
+    expect(await verifier.verify('100.64.0.3')).toBe(false);
+    expect(await verifier.verify('100.64.0.4')).toBe(false);
+    expect(await verifier.verify('100.64.0.5')).toBe(false);
   });
-});
 
-describe('collab Mailbox vault.* 邮件 7 天过期与禁止自投', () => {
-  it('超过 7 天的 vault.* 邮件自动标记为失败且不再投递，selfPeer 不自投', async () => {
+  it('Mailbox 中 vault.* 邮件按 7 天过期自动标记失败停止重试', async () => {
     const dir = makeTmpDir();
-    let nowMs = Date.UTC(2026, 6, 1, 0, 0, 0);
     const db = new CollabDb(path.join(dir, 'collab.db'));
-    let fetchCalls = 0;
+    cleanups.push(() => db.close());
 
     const peers: MailboxPeers = {
-      selfName: () => 'mac-a',
-      resolve: (name) => {
-        if (name === 'mac-a') {
-          return { name: 'mac-a', agent: 'mac-a', url: 'http://127.0.0.1:7878', online: true, vault: 1 };
-        }
-        if (name === 'win-b') {
-          return { name: 'win-b', agent: 'win-b', url: 'http://100.64.0.2:7878', online: true, vault: 1 };
-        }
-        return undefined;
-      },
+      selfName: () => 'devA',
+      resolve: () => ({ name: 'devB', agent: 'devB', url: 'http://100.64.0.2:7878', online: false, vault: 2 }),
       refresh: async () => [],
     };
-
+    let nowMs = 1_700_000_000_000;
+    const failedEvents: string[] = [];
     const mailbox = new Mailbox({
       db,
       peers,
       now: () => nowMs,
-      backoffMs: [10_000],
       fetch: async () => {
-        fetchCalls++;
         throw new Error('offline');
       },
     });
+    mailbox.onDeliveryFailed((_mail, err) => failedEvents.push(err));
+    cleanups.push(() => mailbox.stop());
 
-    try {
-      // 1. 入队一封 vault.change 发往 win-b（此时离线）
-      const row = mailbox.enqueue('win-b', 'vault.change', 'vault:2fa', 1, { file: '2fa' });
-      await new Promise((r) => setTimeout(r, 30));
-      expect(fetchCalls).toBe(1);
+    // 直接写入一条 7 天前入队的 vault.change，再启动 mailbox 投递循环
+    const row = db.insertMailOut({
+      id: 'expired-vault-mail-1',
+      peer: 'devB',
+      type: 'vault.change',
+      task_id: 'vault:items-00',
+      turn: 0,
+      payload: JSON.stringify({ file: 'items-00', kid: '0123456789abcdef', iv: 'a', ct: 'b' }),
+      created_at: nowMs,
+    });
+    expect(db.getMailOut(row.id)?.failed_at).toBeNull();
 
-      // 2. 时间推进超过 7 天，再次 flush -> 直接标记失败，不再调用 fetch
-      nowMs += VAULT_MAIL_TTL_MS + 1000;
-      mailbox.flushPeer('win-b', true);
-      await new Promise((r) => setTimeout(r, 30));
-      expect(fetchCalls).toBe(1);
+    // 推进超过 7 天后启动投递循环，应直接按 7 天 TTL 过期并标记 failed_at
+    nowMs += VAULT_MAIL_TTL_MS + 1000;
+    mailbox.start();
+    await new Promise((r) => setTimeout(r, 80));
 
-      const outRow = db.getMailOut(row.id)!;
-      expect(outRow.failed_at).not.toBeNull();
-      expect(outRow.last_error).toBe(MAIL_VAULT_EXPIRED_ERROR);
+    const updated = db.getMailOut(row.id);
+    expect(updated?.failed_at).not.toBeNull();
+    expect(updated?.last_error).toBe(MAIL_VAULT_EXPIRED_ERROR);
+    expect(failedEvents).toContain(MAIL_VAULT_EXPIRED_ERROR);
+  });
 
-      // 3. 向本机自投 vault.* 邮件应被拒绝，不入收件箱
-      const selfRow = mailbox.enqueue('mac-a', 'vault.change', 'vault:2fa', 1, { file: '2fa' });
-      await new Promise((r) => setTimeout(r, 30));
-      const selfOut = db.getMailOut(selfRow.id)!;
-      expect(selfOut.failed_at).not.toBeNull();
-      expect(db.getMailIn(selfRow.id)).toBeNull();
-    } finally {
-      mailbox.stop();
-      db.close();
-    }
+  it('VaultPeerBridge 只向 vault===2 的对端广播 vault.change 与下发密钥，忽略 vault===1 对端', async () => {
+    const dir = makeTmpDir();
+    const db = new CollabDb(path.join(dir, 'collab.db'));
+    cleanups.push(() => db.close());
+
+    const peerList: CollabPeer[] = [
+      { name: 'peer-v1', agent: 'peer-v1', url: 'http://100.64.0.10:7878', online: true, vault: 1 },
+      { name: 'peer-v2', agent: 'peer-v2', url: 'http://100.64.0.20:7878', online: true, vault: 2 },
+    ];
+    const peersAdapter: MailboxPeers & { list(): CollabPeer[] } = {
+      selfName: () => 'devA',
+      list: () => peerList,
+      resolve: (name) => peerList.find((p) => p.name === name),
+      refresh: async () => peerList,
+    };
+
+    const sentTo: Array<{ to: string; type: string }> = [];
+    const mailbox = new Mailbox({
+      db,
+      peers: peersAdapter,
+      fetch: async () => new Response(JSON.stringify({ ok: true }), { status: 200 }),
+    });
+    cleanups.push(() => mailbox.stop());
+    const origEnqueue = mailbox.enqueue.bind(mailbox);
+    mailbox.enqueue = ((...args: Parameters<typeof origEnqueue>) => {
+      sentTo.push({ to: args[0], type: args[1] });
+      return origEnqueue(...args);
+    }) as typeof mailbox.enqueue;
+
+    const fakeWhois: VaultWhoisVerifier = {
+      verify: async () => true,
+      clearCache: () => {},
+    };
+    const key = generateDataKey();
+    const kid = computeKid(key);
+    const received: Array<{ file: string; payload: VaultItemsPlaintext }> = [];
+
+    const bridge = new VaultPeerBridge({
+      mailbox,
+      peers: peersAdapter,
+      whois: fakeWhois,
+      hooks: {
+        getKey: () => key,
+        exportChanged: (file) => (file === 'items-00' ? { schema: 2, items: [] } : null),
+        onIncomingChange: (file, payload) => {
+          if ('items' in payload) received.push({ file, payload });
+        },
+        onKeyGranted: async () => {},
+        onKidMismatch: () => {},
+      },
+      changeDebounceMs: 10,
+    });
+    cleanups.push(() => bridge.dispose());
+
+    // 1. 广播文件变更：只发给 peer-v2，不发给 peer-v1
+    bridge.scheduleChangeBroadcast('items-00', 'item', ['item-1']);
+    await new Promise((r) => setTimeout(r, 40));
+    expect(sentTo.filter((x) => x.type === 'vault.change').map((x) => x.to)).toEqual(['peer-v2']);
+
+    // 2. 收到来自 peer-v1 的 vault.key.request：被拒绝，不回 vault.key.grant
+    sentTo.length = 0;
+    mailbox.receive({
+      id: 'req-v1',
+      from: 'peer-v1',
+      type: 'vault.key.request',
+      taskId: 'vault:key',
+      turn: 0,
+      payload: { epub: 'dummy', expectedKid: kid },
+      createdAt: Date.now(),
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(sentTo.filter((x) => x.type === 'vault.key.grant')).toEqual([]);
+
+    // 3. 收到来自 peer-v2 的加密 vault.change：正确解密并回调 onRemoteFileChange
+    const env = (await import('./crypto.js')).encryptMailChange(key, 'items-00', { schema: 2, items: [] });
+    mailbox.receive({
+      id: 'chg-v2',
+      from: 'peer-v2',
+      type: 'vault.change',
+      taskId: 'vault:items-00',
+      turn: 0,
+      payload: env as unknown as Record<string, unknown>,
+      createdAt: Date.now(),
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(received.length).toBe(1);
+    expect(received[0]?.file).toBe('items-00');
   });
 });

@@ -21,6 +21,8 @@ export class FakeVaultGitHub {
   avatarBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
   repos = new Map<string, { private: boolean; files: Map<string, { sha: string; content: Buffer }> }>();
   commits: FakeGitHubCommit[] = [];
+  /** 记录每次 GET /repos/:owner/:repo/contents/:path 的文件路径，用于验证只拉 SHA 变化的文件 */
+  getContentsCalls: string[] = [];
   failNextPutsWithConflict: Array<{ repo: string; path: string; injectRemote?: Buffer }> = [];
   /** 可选：下次 GET 返回失败状态码 */
   failAllRequestsStatus: number | null = null;
@@ -119,6 +121,7 @@ export class FakeVaultGitHub {
       if (!repo) return jsonResponse({ message: 'Not Found' }, 404);
 
       if (method === 'GET') {
+        this.getContentsCalls.push(filePath);
         const f = repo.files.get(filePath);
         if (!f) return jsonResponse({ message: 'Not Found' }, 404);
         return jsonResponse({

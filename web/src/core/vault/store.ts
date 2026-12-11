@@ -36,7 +36,11 @@ function subscribe(fn: () => void) {
   if (listeners.size === 1) {
     void refreshVault();
     const offMsg = socket.on((m) => {
-      if ((m as { t?: string })?.t === 'vault.changed') void refreshVault();
+      const ev = m as { t?: string; notify?: boolean };
+      if (ev?.t !== 'vault.changed') return;
+      void refreshVault();
+      // 服务端只在「同一次连续失败首次满 24 小时」时带 notify，刷新页面不会重弹
+      if (ev.notify === true) for (const n of notifiers) n();
     });
     const offRe = socket.onReconnect(() => void refreshVault());
     offSocket = () => {
@@ -62,6 +66,13 @@ export function __setVaultStatusForTest(next: VaultStatus | null) {
   seq++;
   current = next;
   emit();
+}
+
+// 同步失败满 24 小时的一次性通知（服务端门闩保证同一次连续失败只发一次）
+const notifiers = new Set<() => void>();
+export function onVaultAlertNotify(fn: () => void): () => void {
+  notifiers.add(fn);
+  return () => notifiers.delete(fn);
 }
 
 // 「打开保险箱对话框」的全局请求：账户菜单、告警提示、2FA 同步卡片都能打开，对话框由主界面常驻的 VaultHost 渲染

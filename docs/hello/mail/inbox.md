@@ -12,7 +12,7 @@ paths:
 - 类型契约：`shared/src/mail.ts` 定义 `MailAccount`、`MailAccountInput`、`MailPreset`、`MailSummary`、`MailListResponse`、`MailMessage`、`MailTestResult` 等前后端共用类型。
 - 存储与加密（`server/src/mail/crypto.ts`、`store.ts`、`vaultStore.ts`）：
   - `MailAccountStore` 抽象接口由本地 `MailStore` 与 `VaultMailStore` 共同实现；vault 未启用时使用本地 `MailStore`，目录 `<根>/mail/`（根同 `checkin`，优先 `path.dirname(opts.stateFile)` 否则 `cosyeeHome()`），文件 `key`（32 字节 Base64，0600）与 `accounts.json`（密码以 AES-256-GCM 加密为 `{ iv, tag, data }`）。
-  - vault 启用后（`vault.onEnabled`），`MailService` 自动将 `accounts.json` 备份为 `accounts.json.pre-vault`，解出明文迁入 vault `mail.account`（幂等记录 `meta.migrated_mail`）并切换至 `VaultMailStore`；密码等凭据存同步字段由 vault 统一加密，`proxy` 存 `localFields` 仅本机生效不同步；收到远端 `mail.account` 变更时清理受影响账号缓存并关闭旧 IMAP 连接。
+  - vault 启用后（`vault.onEnabled`），`MailService` 自动将 `accounts.json` 备份为 `accounts.json.pre-vault`，解出明文迁入 vault `mail` 类型条目（`mail.password` 经字段级密封 🔒，IMAP 登录时通过 `revealParam` 取用，`proxy` 存本机字段 `l.proxy` 不同步，幂等记录 `meta.migrated_mail`）并切换至 `VaultMailStore`；`vault.onChange(kind, ids, origin)` 收到远端条目变更时清理受影响账号缓存并关闭旧 IMAP 连接。
   - 对外接口永不返回 `password` / `secret`；更新账号时 `password` 留空保持原密码不变。颜色未传时按 `MAIL_COLOR_PALETTE` 顺序分配。
 - IMAP 连接池（`server/src/mail/imap.ts`）：
   - `ImapPool` 为每账号维护懒连接 `ImapFlow`（`logger: false`，发 `clientInfo` 兼容 163），空闲 5 分钟自动退出，断线下次请求重连，同账号操作通过 `getMailboxLock` 串行；支持注入 `factory` 供单测使用假客户端。

@@ -1,4 +1,5 @@
-// 通用加密存储 vault 跨机通信：tailscale whois 来源核对，以及 vault.change / vault.key.request / vault.key.grant 邮件收发
+// 通用加密存储 vault 第二版跨机通信：tailscale whois 来源核对，
+// 以及 vault.change（按文件打包加密）/ vault.key.request / vault.key.grant 邮件收发（只与 vault: 2 对端互通）
 import type { CollabPeer } from '@cosyee/shared';
 import type { Mailbox } from '../collab/mailbox.js';
 import type { CollabPeers } from '../collab/peers.js';
@@ -15,8 +16,8 @@ import {
   type EphemeralKeyPair,
   type VaultKeyGrantPayload,
   type VaultMailEnvelope,
+  type VaultRemotePlaintext,
 } from './crypto.js';
-import type { VaultWireRecord } from './merge.js';
 
 export const WHOIS_CACHE_TTL_MS = 60_000;
 export const MAIL_CHANGE_DEBOUNCE_MS = 500;
@@ -141,13 +142,17 @@ function extractIpFromPeerUrl(urlStr: string): string | null {
   }
 }
 
+export type PendingFileChange =
+  | { file: 'types'; typeKeys: Set<string>; tagNames: Set<string> }
+  | { file: string; itemIds: Set<string> };
+
 export interface VaultPeerBridgeHooks {
   /** 返回当前数据密钥（仅在 enabled 状态返回 Buffer，否则 null） */
   getKey(): Buffer | null;
-  /** 导出某文件中指定变更记录（用于发送 vault.change） */
-  exportChanged(file: string, catIds: Map<string, Set<string>>): Record<string, VaultWireRecord[]>;
+  /** 导出某文件的本次变更载荷（格式同远端明文，只含改动行；空返回 null） */
+  exportChanged(file: string, pending: { typeKeys?: Set<string>; tagNames?: Set<string>; itemIds?: Set<string> }): VaultRemotePlaintext | null;
   /** 收到对端 vault.change 并解密成功后合并进本地 */
-  onIncomingChange(file: string, cats: Record<string, VaultWireRecord[]>): void;
+  onIncomingChange(file: string, payload: VaultRemotePlaintext): void;
   /** 收到对端 vault.change 但 kid 不匹配时记录错误 */
   onKidMismatch(reason: string): void;
   /** 新设备收到有效的 vault.key.grant 并解封得到 K 后回调 */
@@ -176,8 +181,8 @@ export class VaultPeerBridge {
   private readonly keyRequestMaxDurationMs: number;
   private readonly now: () => number;
 
-  /** 按 file 聚合待发送的变更：file -> cat -> Set<id> */
-  private readonly pendingChanges = new Map<string, Map<string, Set<string>>>();
+  /** 按 file 聚合待发送的变更 */
+  private readonly pendingByFile = new Map<string, { typeKeys: Set<string>; tagNames: Set<string>; itemIds: Set<string> }>();
   private readonly changeTimers = new Map<string, NodeJS.Timeout>();
 
   /** 新设备加入流程状态 */
@@ -211,11 +216,11 @@ export class VaultPeerBridge {
     });
   }
 
-  /** 选出所有在线、支持 vault:1 且通过 whois 核对的远端机器（永不包含本机） */
+  /** 选出所有在线、支持 vault:2 且通过 whois 核对的远端机器（永不包含本机） */
   async eligiblePeers(): Promise<CollabPeer[]> {
     const selfLower = this.peers.selfName().toLowerCase();
     const candidates = this.peers.list().filter(
-      (p) => p.online && p.vault === 1 && p.name.toLowerCase() !== selfLower,
+      (p) => p.online && p.vault === 2 && p.name.toLowerCase() !== selfLower,
     );
     const out: CollabPeer[] = [];
     for (const p of candidates) {
@@ -228,20 +233,16 @@ export class VaultPeerBridge {
     return out;
   }
 
-  /** 本地有记录变更时调用：按文件防抖 500ms 批量发送 vault.change */
-  scheduleChangeBroadcast(file: string, cat: string, ids: readonly string[]): void {
+  /** 本地有变更时调用：按文件防抖 500ms 批量发送 vault.change */
+  scheduleChangeBroadcast(file: string, kind: 'item' | 'type' | 'tag', ids: readonly string[]): void {
     if (this.disposed || ids.length === 0) return;
-    let catMap = this.pendingChanges.get(file);
-    if (!catMap) {
-      catMap = new Map();
-      this.pendingChanges.set(file, catMap);
+    let bucket = this.pendingByFile.get(file);
+    if (!bucket) {
+      bucket = { typeKeys: new Set(), tagNames: new Set(), itemIds: new Set() };
+      this.pendingByFile.set(file, bucket);
     }
-    let idSet = catMap.get(cat);
-    if (!idSet) {
-      idSet = new Set();
-      catMap.set(cat, idSet);
-    }
-    for (const id of ids) idSet.add(id);
+    const targetSet = kind === 'type' ? bucket.typeKeys : kind === 'tag' ? bucket.tagNames : bucket.itemIds;
+    for (const id of ids) targetSet.add(id);
 
     const prevTimer = this.changeTimers.get(file);
     if (prevTimer) clearTimeout(prevTimer);
@@ -255,23 +256,34 @@ export class VaultPeerBridge {
 
   async flushChangeBroadcast(file: string): Promise<void> {
     if (this.disposed) return;
-    const catMap = this.pendingChanges.get(file);
-    if (!catMap || catMap.size === 0) return;
-    this.pendingChanges.delete(file);
+    const bucket = this.pendingByFile.get(file);
+    if (!bucket) return;
+    this.pendingByFile.delete(file);
 
     const key = this.hooks.getKey();
     if (!key) return;
 
-    const cats = this.hooks.exportChanged(file, catMap);
-    const hasAny = Object.values(cats).some((list) => list.length > 0);
-    if (!hasAny) return;
+    const payload = this.hooks.exportChanged(file, bucket);
+    if (!payload) return;
 
     const peers = await this.eligiblePeers();
     if (peers.length === 0) return;
 
-    const env = encryptMailChange(key, file, { schema: 1, cats });
+    const env = encryptMailChange(key, file, payload);
     for (const peer of peers) {
       this.mailbox.enqueue(peer.name, 'vault.change', `vault:${file}`, 1, env as unknown as Record<string, unknown>);
+    }
+  }
+
+  async flushAllPending(): Promise<void> {
+    const files = [...this.pendingByFile.keys()];
+    for (const file of files) {
+      const timer = this.changeTimers.get(file);
+      if (timer) {
+        clearTimeout(timer);
+        this.changeTimers.delete(file);
+      }
+      await this.flushChangeBroadcast(file);
     }
   }
 
@@ -294,7 +306,7 @@ export class VaultPeerBridge {
     };
     try {
       const plain = decryptMailChange(key, env);
-      this.hooks.onIncomingChange(env.file, plain.cats);
+      this.hooks.onIncomingChange(env.file, plain);
     } catch (e) {
       if (e instanceof VaultKidMismatchError) {
         this.hooks.onKidMismatch(e.message);
@@ -328,7 +340,7 @@ export class VaultPeerBridge {
     }
   }
 
-  /** 立即再发一轮密钥请求（如测试或手动触发） */
+  /** 立即再发一轮密钥请求 */
   async sendKeyRequestOnce(): Promise<number> {
     if (this.disposed || !this.joining) return 0;
     const { kid, pair } = this.joining;
@@ -358,9 +370,9 @@ export class VaultPeerBridge {
     if (!pub || !kid) return;
     if (computeKid(key) !== kid) return;
 
-    // 确认回发目标对端也通过 whois
+    // 方案 9.4：只给 vault === 2 且通过 whois 核对的对端下发密钥
     const peer = this.peers.resolve(fromPeer);
-    if (!peer?.url) return;
+    if (!peer?.url || peer.vault !== 2) return;
     const ip = extractIpFromPeerUrl(peer.url);
     if (!ip || !(await this.whois.verify(ip))) return;
 
@@ -404,6 +416,6 @@ export class VaultPeerBridge {
       clearTimeout(timer);
     }
     this.changeTimers.clear();
-    this.pendingChanges.clear();
+    this.pendingByFile.clear();
   }
 }

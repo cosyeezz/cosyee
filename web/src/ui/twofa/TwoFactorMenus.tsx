@@ -85,7 +85,7 @@ export function ManageMenu({
       className={`cz-2fa-menu cz-2fa-menu--manage${leaving ? ' is-leaving' : ''}`}
       style={{ left: pos.left, top: pos.top }}
       role="menu"
-      aria-label="两步验证管理菜单"
+      aria-label="动态验证码管理菜单"
       {...inertLeaving(leaving)}
     >
       <button type="button" className="cz-2fa-mi" role="menuitem" onClick={() => { onClose(); onManageTags(); }}>

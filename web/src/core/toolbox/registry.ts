@@ -9,7 +9,7 @@ export interface ToolDef {
 }
 
 export const TOOL_DEFS: readonly ToolDef[] = [
-  { id: 'twofa', name: '两步验证', iconName: 'twofa' },
+  { id: 'twofa', name: '动态验证码', iconName: 'twofa' },
   { id: 'browser', name: '内置浏览器', iconName: 'globe' },
   { id: 'checkin', name: '每日签到', iconName: 'checkin' },
   { id: 'tailnet', name: 'Tailscale', iconName: 'tailnet' },

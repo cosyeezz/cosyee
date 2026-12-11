@@ -1,20 +1,171 @@
-// 通用加密存储 vault HTTP 路由处理（/api/vault/*），契约见 shared/src/vault.ts
+// 通用加密存储 vault 第二版 HTTP 路由处理（/api/vault/*），按方案第十、十八节实现
+import crypto from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { HttpError } from '../workspaces.js';
-import { VaultConflictError } from './db.js';
+import { VaultConflictError, type VaultItemPatch, type VaultPutItemOptions, type VaultTagPatch } from './db.js';
 import type { VaultService } from './service.js';
+import type { VaultParamDef } from './types.js';
+
+export type RequestAuthKind = 'session' | 'agent';
+
+export type AuthedRequest = IncomingMessage & {
+  authKind?: RequestAuthKind;
+};
 
 export interface VaultRouteHelpers {
   readJson(req: IncomingMessage, maxBytes?: number): Promise<Record<string, unknown>>;
   sendJson(res: ServerResponse, status: number, body: unknown): void;
 }
 
-/** 处理 /api/vault/* 路由（不进入 agent 令牌白名单） */
+/**
+ * 校验敏感值操作（reveal 与写入 🔒 值）：
+ * 要求 authKind === 'session'、不带 x-cosyee-agent-token 头、且 Sec-Fetch-Site 为 same-origin，否则 403。
+ */
+export function assertVaultSessionOnly(req: AuthedRequest): void {
+  if (req.authKind !== 'session') {
+    throw new HttpError(403, '仅允许界面会话执行敏感值操作');
+  }
+  if (req.headers['x-cosyee-agent-token'] !== undefined) {
+    throw new HttpError(403, '代理令牌不允许访问或写入敏感值');
+  }
+  const fetchSite = req.headers['sec-fetch-site'];
+  const siteStr = Array.isArray(fetchSite) ? fetchSite[0] : fetchSite;
+  if (typeof siteStr !== 'string' || siteStr.toLowerCase() !== 'same-origin') {
+    throw new HttpError(403, '敏感值操作仅接受同源界面请求');
+  }
+}
+
+function parseOptionalRev(raw: unknown): number | undefined {
+  if (raw === undefined || raw === null || raw === '') return undefined;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 1) {
+    throw new HttpError(400, 'rev 参数无效');
+  }
+  return n;
+}
+
+function parseItemPatchBody(body: Record<string, unknown>): {
+  patch: VaultItemPatch;
+  opts: VaultPutItemOptions;
+  hasSecretWrite: boolean;
+} {
+  const patch: VaultItemPatch = {};
+  const opts: VaultPutItemOptions = {};
+  let hasSecretWrite = false;
+
+  // 支持简写 title / note 或 f: { title, note }
+  const fObj: { title?: string; note?: string } = {};
+  if (body.f && typeof body.f === 'object' && !Array.isArray(body.f)) {
+    const f = body.f as Record<string, unknown>;
+    if (typeof f.title === 'string') fObj.title = f.title;
+    if (typeof f.note === 'string') fObj.note = f.note;
+  }
+  if (typeof body.title === 'string') fObj.title = body.title;
+  if (typeof body.note === 'string') fObj.note = body.note;
+  if (Object.keys(fObj).length > 0) patch.f = fObj;
+
+  if (body.t && typeof body.t === 'object' && !Array.isArray(body.t)) {
+    patch.t = body.t as Record<string, boolean | 0 | 1>;
+  } else if (Array.isArray(body.types)) {
+    const t: Record<string, 1> = {};
+    for (const k of body.types) {
+      if (typeof k === 'string' && k.trim()) t[k.trim()] = 1;
+    }
+    patch.t = t;
+  }
+
+  if (body.g && typeof body.g === 'object' && !Array.isArray(body.g)) {
+    patch.g = body.g as Record<string, boolean | 0 | 1>;
+  } else if (Array.isArray(body.tags)) {
+    const g: Record<string, 1> = {};
+    for (const k of body.tags) {
+      if (typeof k === 'string' && k.trim()) g[k.trim()] = 1;
+    }
+    patch.g = g;
+  }
+
+  const rawParams =
+    body.p && typeof body.p === 'object' && !Array.isArray(body.p)
+      ? (body.p as Record<string, unknown>)
+      : body.params && typeof body.params === 'object' && !Array.isArray(body.params)
+        ? (body.params as Record<string, unknown>)
+        : undefined;
+  if (rawParams) patch.p = rawParams;
+
+  const rawCustom =
+    body.x && typeof body.x === 'object' && !Array.isArray(body.x)
+      ? (body.x as Record<string, unknown>)
+      : body.custom && typeof body.custom === 'object' && !Array.isArray(body.custom)
+        ? (body.custom as Record<string, unknown>)
+        : undefined;
+  if (rawCustom) {
+    const x: Record<string, { name: string; value?: string; sensitive?: boolean } | null> = {};
+    for (const [xid, spec] of Object.entries(rawCustom)) {
+      if (spec === null) {
+        x[xid] = null;
+      } else if (spec && typeof spec === 'object' && !Array.isArray(spec)) {
+        const s = spec as Record<string, unknown>;
+        if (typeof s.name !== 'string') throw new HttpError(400, `自定义字段 ${xid} 缺少 name`);
+        const sensitive = Boolean(s.sensitive);
+        if (sensitive && typeof s.value === 'string' && s.value.length > 0) {
+          // 防止通过 custom.value 绕过 secrets 鉴权
+          hasSecretWrite = true;
+          opts.secrets = opts.secrets ?? {};
+          opts.secrets[xid] = s.value;
+          x[xid] = { name: s.name, sensitive: true };
+        } else {
+          x[xid] = {
+            name: s.name,
+            ...(typeof s.value === 'string' ? { value: s.value } : {}),
+            ...(sensitive ? { sensitive: true } : {}),
+          };
+        }
+      }
+    }
+    patch.x = x;
+  }
+
+  const rawUi =
+    body.u && typeof body.u === 'object' && !Array.isArray(body.u)
+      ? (body.u as Record<string, unknown>)
+      : body.ui && typeof body.ui === 'object' && !Array.isArray(body.ui)
+        ? (body.ui as Record<string, unknown>)
+        : undefined;
+  if (rawUi) patch.u = rawUi;
+
+  if (body.secrets && typeof body.secrets === 'object' && !Array.isArray(body.secrets)) {
+    const secrets: Record<string, string | null> = opts.secrets ?? {};
+    for (const [k, v] of Object.entries(body.secrets as Record<string, unknown>)) {
+      if (v === null) {
+        secrets[k] = null;
+        hasSecretWrite = true;
+      } else if (typeof v === 'string') {
+        secrets[k] = v;
+        hasSecretWrite = true;
+      } else if (v !== undefined) {
+        throw new HttpError(400, `敏感参数 ${k} 必须为字符串或 null`);
+      }
+    }
+    if (Object.keys(secrets).length > 0) opts.secrets = secrets;
+  }
+
+  if (body.local && typeof body.local === 'object' && !Array.isArray(body.local)) {
+    opts.local = body.local as Record<string, unknown>;
+  }
+
+  const rev = parseOptionalRev(body.rev ?? body.expectedRev);
+  if (rev !== undefined) opts.expectedRev = rev;
+
+  return { patch, opts, hasSecretWrite };
+}
+
+/** 处理 /api/vault/* 路由（绝不进入 agent 令牌白名单） */
 export async function handleVaultRoute(
-  req: IncomingMessage,
+  req: AuthedRequest,
   res: ServerResponse,
   method: string,
   p: string,
+  q: URLSearchParams,
   vault: VaultService | undefined,
   helpers: VaultRouteHelpers,
 ): Promise<void> {
@@ -22,6 +173,7 @@ export async function handleVaultRoute(
   const { readJson, sendJson } = helpers;
 
   try {
+    // ── 状态与设置 ──
     if (method === 'GET' && p === '/api/vault/status') {
       return sendJson(res, 200, vault.getStatus());
     }
@@ -39,21 +191,6 @@ export async function handleVaultRoute(
     if (method === 'POST' && p === '/api/vault/sync') {
       return sendJson(res, 200, await vault.syncNow());
     }
-    if (method === 'GET' && p === '/api/vault/trash') {
-      return sendJson(res, 200, { items: vault.listTrash() });
-    }
-    let m: RegExpExecArray | null;
-    if (method === 'POST' && (m = /^\/api\/vault\/trash\/([^/]+)\/([^/]+)\/restore$/.exec(p))) {
-      const cat = decodeURIComponent(m[1]!);
-      const id = decodeURIComponent(m[2]!);
-      const record = vault.restore(cat, id);
-      return sendJson(res, 200, { ok: true, record });
-    }
-    if (method === 'GET' && (m = /^\/api\/vault\/history\/([^/]+)\/([^/]+)$/.exec(p))) {
-      const cat = decodeURIComponent(m[1]!);
-      const id = decodeURIComponent(m[2]!);
-      return sendJson(res, 200, { items: vault.getHistory(cat, id) });
-    }
     if (method === 'GET' && p === '/api/vault/avatar') {
       const avatar = await vault.getAvatar();
       if (!avatar) throw new HttpError(404, '未找到头像');
@@ -65,9 +202,153 @@ export async function handleVaultRoute(
       res.end(avatar.data);
       return;
     }
+
+    // ── 类型 ──
+    if (method === 'GET' && p === '/api/vault/types') {
+      return sendJson(res, 200, { types: vault.listTypes() });
+    }
+    if (method === 'POST' && p === '/api/vault/types') {
+      const body = await readJson(req);
+      if (typeof body.key !== 'string' || typeof body.label !== 'string') {
+        throw new HttpError(400, '缺少类型 key 或 label');
+      }
+      const params = Array.isArray(body.params) ? (body.params as VaultParamDef[]) : [];
+      const created = vault.putType({ key: body.key, label: body.label, params });
+      return sendJson(res, 201, { type: created });
+    }
+    let m: RegExpExecArray | null;
+    if (method === 'PATCH' && (m = /^\/api\/vault\/types\/([^/]+)$/.exec(p))) {
+      const key = decodeURIComponent(m[1]!);
+      const body = await readJson(req);
+      if (body.key !== undefined && body.key !== key) {
+        throw new HttpError(400, '不能修改类型 key');
+      }
+      if (body.deleteParams !== undefined || body.removeParams !== undefined) {
+        throw new HttpError(400, '不能删除已有参数');
+      }
+      const updated = vault.patchType(key, {
+        ...(typeof body.label === 'string' ? { label: body.label } : {}),
+        ...(Array.isArray(body.addParams) ? { addParams: body.addParams as VaultParamDef[] } : {}),
+        ...(body.renameParams && typeof body.renameParams === 'object' && !Array.isArray(body.renameParams)
+          ? { renameParams: body.renameParams as Record<string, string> }
+          : {}),
+        ...(Array.isArray(body.order) ? { order: body.order as string[] } : {}),
+      });
+      return sendJson(res, 200, { type: updated });
+    }
+
+    // ── 条目 ──
+    if (method === 'GET' && p === '/api/vault/items') {
+      const items = vault.listItems({
+        ...(q.get('type') ? { type: q.get('type')! } : {}),
+        ...(q.get('tag') ? { tag: q.get('tag')! } : {}),
+        ...(q.get('q') ? { q: q.get('q')! } : {}),
+      });
+      return sendJson(res, 200, { items });
+    }
+    if (method === 'POST' && p === '/api/vault/items') {
+      const body = await readJson(req);
+      const { patch, opts, hasSecretWrite } = parseItemPatchBody(body);
+      if (hasSecretWrite) {
+        assertVaultSessionOnly(req);
+      }
+      const id = typeof body.id === 'string' && body.id.trim() ? body.id.trim() : crypto.randomUUID();
+      const item = vault.putItem(id, patch, opts);
+      return sendJson(res, 201, { item });
+    }
+    if (method === 'POST' && (m = /^\/api\/vault\/items\/([^/]+)\/reveal$/.exec(p))) {
+      assertVaultSessionOnly(req);
+      const id = decodeURIComponent(m[1]!);
+      const body = await readJson(req);
+      const key = typeof body.key === 'string' ? body.key.trim() : '';
+      if (!key) throw new HttpError(400, '缺少参数键 key');
+      const existing = vault.getItem(id);
+      if (!existing) throw new HttpError(404, '未找到条目');
+      const value = vault.revealParam(id, key);
+      return sendJson(res, 200, { id, key, value });
+    }
+    if (method === 'GET' && (m = /^\/api\/vault\/items\/([^/]+)$/.exec(p))) {
+      const id = decodeURIComponent(m[1]!);
+      const item = vault.getItem(id);
+      if (!item) throw new HttpError(404, '未找到条目');
+      return sendJson(res, 200, { item });
+    }
+    if (method === 'PATCH' && (m = /^\/api\/vault\/items\/([^/]+)$/.exec(p))) {
+      const id = decodeURIComponent(m[1]!);
+      const body = await readJson(req);
+      const { patch, opts, hasSecretWrite } = parseItemPatchBody(body);
+      if (hasSecretWrite) {
+        assertVaultSessionOnly(req);
+      }
+      const item = vault.putItem(id, patch, opts);
+      return sendJson(res, 200, { item });
+    }
+    if (method === 'DELETE' && (m = /^\/api\/vault\/items\/([^/]+)$/.exec(p))) {
+      const id = decodeURIComponent(m[1]!);
+      let expectedRev = parseOptionalRev(q.get('rev'));
+      if (expectedRev === undefined) {
+        try {
+          const body = await readJson(req);
+          expectedRev = parseOptionalRev(body.rev ?? body.expectedRev);
+        } catch {
+          // 无请求体时允许忽略
+        }
+      }
+      const item = vault.deleteItem(id, expectedRev !== undefined ? { expectedRev } : {});
+      return sendJson(res, 200, { ok: true, item });
+    }
+
+    // ── 标签/分组定义 ──
+    if (method === 'GET' && p === '/api/vault/tags') {
+      const kind = q.get('kind');
+      const tags = vault.listTags(
+        kind === 'tag' || kind === 'group' ? { kind } : {},
+      );
+      return sendJson(res, 200, { tags });
+    }
+    if (method === 'PUT' && (m = /^\/api\/vault\/tags\/(.+)$/.exec(p))) {
+      const name = decodeURIComponent(m[1]!);
+      const body = await readJson(req);
+      const patch: VaultTagPatch = {};
+      if (typeof body.id === 'string') patch.id = body.id;
+      if (body.kind === 'tag' || body.kind === 'group') patch.kind = body.kind;
+      if (typeof body.label === 'string') patch.label = body.label;
+      if (body.parent === null || typeof body.parent === 'string') patch.parent = body.parent;
+      if (body.color === null || typeof body.color === 'string') patch.color = body.color;
+      if (typeof body.sort === 'number' && Number.isFinite(body.sort)) patch.sort = body.sort;
+      const expectedRev = parseOptionalRev(body.rev ?? body.expectedRev);
+      const tag = vault.putTag(name, patch, expectedRev !== undefined ? { expectedRev } : {});
+      return sendJson(res, 200, { tag });
+    }
+    if (method === 'DELETE' && (m = /^\/api\/vault\/tags\/(.+)$/.exec(p))) {
+      const name = decodeURIComponent(m[1]!);
+      const expectedRev = parseOptionalRev(q.get('rev'));
+      const tag = vault.deleteTag(name, expectedRev !== undefined ? { expectedRev } : {});
+      return sendJson(res, 200, { ok: true, tag });
+    }
+
+    // ── 回收站与历史 ──
+    if (method === 'GET' && p === '/api/vault/trash') {
+      return sendJson(res, 200, { items: vault.listTrash() });
+    }
+    if (method === 'POST' && (m = /^\/api\/vault\/trash\/([^/]+)\/restore$/.exec(p))) {
+      const id = decodeURIComponent(m[1]!);
+      const item = vault.restoreItem(id);
+      return sendJson(res, 200, { ok: true, item });
+    }
+    if (method === 'GET' && (m = /^\/api\/vault\/history\/([^/]+)$/.exec(p))) {
+      const id = decodeURIComponent(m[1]!);
+      return sendJson(res, 200, { items: vault.getHistory(id) });
+    }
   } catch (e) {
     if (e instanceof VaultConflictError) {
       return sendJson(res, 409, { error: 'conflict', current: e.current });
+    }
+    if (e instanceof HttpError) {
+      throw e;
+    }
+    if (e instanceof Error) {
+      throw new HttpError(400, e.message);
     }
     throw e;
   }

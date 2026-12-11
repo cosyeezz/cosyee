@@ -1,16 +1,24 @@
 // 通用加密存储 vault 加密原语：数据密钥、kid、恢复码、AES-256-GCM 信封、自然键 HMAC、X25519+HKDF 密钥封装
 import crypto from 'node:crypto';
-import type { VaultWireRecord } from './merge.js';
+import type { VaultWireItem, VaultWireTag, VaultWireType } from './merge.js';
 
 export const VAULT_KEY_BYTES = 32;
 const GCM_IV_BYTES = 12;
 const GCM_TAG_BYTES = 16;
 const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
 
-export interface VaultRemotePlaintext {
-  schema: 1;
-  cats: Record<string, VaultWireRecord[]>;
+export interface VaultTypesPlaintext {
+  schema: 2;
+  types: VaultWireType[];
+  tags: VaultWireTag[];
 }
+
+export interface VaultItemsPlaintext {
+  schema: 2;
+  items: VaultWireItem[];
+}
+
+export type VaultRemotePlaintext = VaultTypesPlaintext | VaultItemsPlaintext;
 
 export interface VaultRemoteEnvelope {
   format: 'cosyee-vault';
@@ -206,11 +214,11 @@ export function decryptDbBody(key: Buffer, cat: string, id: string, blob: Buffer
   return gcmDecrypt(key, iv, ctWithTag, `vault|${cat}|${id}`).toString('utf8');
 }
 
-/** 自然键 HMAC（HKDF 派生子密钥），用于 vault.db 的 nk 列 */
-export function computeNaturalKeyHmac(key: Buffer, cat: string, naturalKey: string): string {
+/** 自然键 HMAC（HKDF 派生子密钥），用于 vault_items.nk 列 */
+export function computeNaturalKeyHmac(key: Buffer, naturalKey: string): string {
   assertKey(key);
   const subKey = Buffer.from(crypto.hkdfSync('sha256', key, Buffer.alloc(0), 'cosyee-vault-nk', 32));
-  return crypto.createHmac('sha256', subKey).update(`${cat}|${naturalKey}`, 'utf8').digest('hex');
+  return crypto.createHmac('sha256', subKey).update(naturalKey, 'utf8').digest('hex');
 }
 
 // ───────────── 远端文件信封 ─────────────
@@ -265,6 +273,33 @@ export function parseRemoteEnvelope(raw: Buffer | string): VaultRemoteEnvelope {
   };
 }
 
+function validatePlaintext(file: string, parsed: unknown, sourceLabel: string): VaultRemotePlaintext {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new VaultCorruptError(`${sourceLabel}结构无效`);
+  }
+  const p = parsed as Record<string, unknown>;
+  if (p.schema !== 2) {
+    throw new VaultCorruptError(`${sourceLabel} schema 无效（期望 2）`);
+  }
+  if (file === 'types') {
+    if (!Array.isArray(p.types) || !Array.isArray(p.tags)) {
+      throw new VaultCorruptError(`${sourceLabel}缺少 types 或 tags`);
+    }
+    return {
+      schema: 2,
+      types: p.types as VaultWireType[],
+      tags: p.tags as VaultWireTag[],
+    };
+  }
+  if (!Array.isArray(p.items)) {
+    throw new VaultCorruptError(`${sourceLabel}缺少 items`);
+  }
+  return {
+    schema: 2,
+    items: p.items as VaultWireItem[],
+  };
+}
+
 /** 解密远端文件信封：kid 不一致抛 VaultKidMismatchError；结构/GCM 失败抛 VaultCorruptError */
 export function decryptRemoteEnvelope(key: Buffer, expectedFile: string, raw: Buffer | string): VaultRemotePlaintext {
   assertKey(key);
@@ -286,17 +321,7 @@ export function decryptRemoteEnvelope(key: Buffer, expectedFile: string, raw: Bu
   } catch {
     throw new VaultCorruptError('远端明文 JSON 损坏');
   }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new VaultCorruptError('远端明文结构无效');
-  }
-  const p = parsed as Record<string, unknown>;
-  if (p.schema !== 1 || !p.cats || typeof p.cats !== 'object' || Array.isArray(p.cats)) {
-    throw new VaultCorruptError('远端明文缺少 schema 或 cats');
-  }
-  return {
-    schema: 1,
-    cats: p.cats as Record<string, VaultWireRecord[]>,
-  };
+  return validatePlaintext(env.file, parsed, '远端明文');
 }
 
 // ───────────── 跨机邮件 vault.change 加密 ─────────────
@@ -332,17 +357,7 @@ export function decryptMailChange(key: Buffer, env: VaultMailEnvelope): VaultRem
   } catch {
     throw new VaultCorruptError('同步邮件明文 JSON 损坏');
   }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new VaultCorruptError('同步邮件明文结构无效');
-  }
-  const p = parsed as Record<string, unknown>;
-  if (p.schema !== 1 || !p.cats || typeof p.cats !== 'object' || Array.isArray(p.cats)) {
-    throw new VaultCorruptError('同步邮件明文缺少 schema 或 cats');
-  }
-  return {
-    schema: 1,
-    cats: p.cats as Record<string, VaultWireRecord[]>,
-  };
+  return validatePlaintext(env.file, parsed, '同步邮件明文');
 }
 
 // ───────────── 新设备加入：X25519 + HKDF-SHA256 密钥封装 ─────────────

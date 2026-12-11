@@ -1,11 +1,14 @@
-// 基于通用加密存储 VaultService 的邮箱账号存储实现（mail.account，proxy 存本机 localFields）
+// 基于通用加密存储 VaultService（第二版类型模型）的邮箱账号存储实现：
+// 条目类型 mail；label -> f.title；email/host/port/secure/user/mailbox -> p['mail.*']；
+// password -> secrets['mail.password']（🔒字段级加密，仅 IMAP 登录时通过 revealParam 读取）；
+// color/createdAt -> u；proxy -> l.proxy（本机字段，不同步）。
 import crypto from 'node:crypto';
-import type { VaultRecordView, VaultService } from '../vault/index.js';
+import { hlcMs, type VaultItemView, type VaultService } from '../vault/index.js';
 import { HttpError } from '../workspaces.js';
 import { MAIL_COLOR_PALETTE, type MailAccountStore } from './store.js';
 import type { MailAccount, MailAccountInput, ResolvedMailAccount } from './types.js';
 
-export const VAULT_CAT_MAIL_ACCOUNT = 'mail.account';
+export const VAULT_TYPE_MAIL = 'mail';
 
 const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
 
@@ -17,30 +20,35 @@ function cmpStr(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-function viewToAccount(v: VaultRecordView): MailAccount {
-  const f = v.fields;
-  const email = typeof f.email === 'string' ? f.email : '';
-  const proxyRaw = v.localFields.proxy;
+function viewToAccount(v: VaultItemView): MailAccount {
+  const p = v.params;
+  const u = v.ui;
+  const email = typeof p['mail.address'] === 'string' ? p['mail.address'] : '';
+  const proxyRaw = v.local.proxy;
   const proxy = typeof proxyRaw === 'string' && proxyRaw.trim() ? proxyRaw.trim() : 'auto';
+  const portRaw = p['mail.port'];
+  const port = typeof portRaw === 'number' && Number.isInteger(portRaw) ? portRaw : 993;
+  const secureRaw = p['mail.secure'];
+  const secure = secureRaw !== false && secureRaw !== 0;
+  const colorRaw = u.color;
+  const createdRaw = u.createdAt;
+  const createdAt =
+    typeof createdRaw === 'number' && Number.isFinite(createdRaw)
+      ? createdRaw
+      : hlcMs(v.createdHlc);
   return {
     id: v.id,
-    label: typeof f.label === 'string' && f.label ? f.label : email,
+    label: v.title || email,
     email,
-    host: typeof f.host === 'string' ? f.host : '',
-    port: typeof f.port === 'number' && Number.isInteger(f.port) ? f.port : 993,
-    secure: f.secure !== false,
-    user: typeof f.user === 'string' && f.user ? f.user : email,
-    color: typeof f.color === 'string' && HEX_COLOR_RE.test(f.color) ? f.color : MAIL_COLOR_PALETTE[0]!,
+    host: typeof p['mail.host'] === 'string' ? p['mail.host'] : '',
+    port,
+    secure,
+    user: typeof p['mail.user'] === 'string' && p['mail.user'] ? p['mail.user'] : email,
+    color: typeof colorRaw === 'string' && HEX_COLOR_RE.test(colorRaw) ? colorRaw : MAIL_COLOR_PALETTE[0]!,
     proxy,
-    mailbox: typeof f.mailbox === 'string' && f.mailbox ? f.mailbox : 'INBOX',
-    createdAt: typeof f.createdAt === 'number' && Number.isFinite(f.createdAt) ? f.createdAt : 0,
+    mailbox: typeof p['mail.mailbox'] === 'string' && p['mail.mailbox'] ? p['mail.mailbox'] : 'INBOX',
+    createdAt,
   };
-}
-
-function viewToResolved(v: VaultRecordView): ResolvedMailAccount {
-  const acc = viewToAccount(v);
-  const password = typeof v.fields.password === 'string' ? v.fields.password : '';
-  return { ...acc, password };
 }
 
 export class VaultMailStore implements MailAccountStore {
@@ -50,35 +58,43 @@ export class VaultMailStore implements MailAccountStore {
     return MAIL_COLOR_PALETTE[existingCount % MAIL_COLOR_PALETTE.length]!;
   }
 
+  private viewToResolved(v: VaultItemView): ResolvedMailAccount {
+    const acc = viewToAccount(v);
+    const password = this.vault.revealParam(v.id, 'mail.password') ?? '';
+    return { ...acc, password };
+  }
+
   /** 对外账号列表（不含密码与密文） */
   list(): MailAccount[] {
     return this.vault
-      .list(VAULT_CAT_MAIL_ACCOUNT)
+      .listItems({ type: VAULT_TYPE_MAIL })
       .map(viewToAccount)
       .sort((a, b) => a.createdAt - b.createdAt || cmpStr(a.id, b.id));
   }
 
   /** 读取单个对外账号 */
   get(id: string): MailAccount | null {
-    const v = this.vault.get(VAULT_CAT_MAIL_ACCOUNT, id);
-    return v ? viewToAccount(v) : null;
+    const v = this.vault.getItem(id);
+    if (!v || !v.types.includes(VAULT_TYPE_MAIL)) return null;
+    return viewToAccount(v);
   }
 
-  /** 读取单个已解密密码的账号（仅服务端内部使用） */
+  /** 读取单个已解密密码的账号（仅服务端内部 IMAP 登录使用） */
   getResolved(id: string): ResolvedMailAccount | null {
-    const v = this.vault.get(VAULT_CAT_MAIL_ACCOUNT, id);
-    return v ? viewToResolved(v) : null;
+    const v = this.vault.getItem(id);
+    if (!v || !v.types.includes(VAULT_TYPE_MAIL)) return null;
+    return this.viewToResolved(v);
   }
 
   /** 读取所有已解密密码的账号（仅服务端内部使用） */
   listResolved(): ResolvedMailAccount[] {
     return this.vault
-      .list(VAULT_CAT_MAIL_ACCOUNT)
-      .map(viewToResolved)
+      .listItems({ type: VAULT_TYPE_MAIL })
+      .map((v) => this.viewToResolved(v))
       .sort((a, b) => a.createdAt - b.createdAt || cmpStr(a.id, b.id));
   }
 
-  /** 新增账号（密码存 vault 普通字段，由 vault 加密；proxy 存本机 localFields） */
+  /** 新增账号（密码走 secrets 字段级加密；proxy 存本机 local） */
   async create(input: MailAccountInput): Promise<MailAccount> {
     const email = input.email?.trim() ?? '';
     const host = input.host?.trim() ?? '';
@@ -89,37 +105,45 @@ export class VaultMailStore implements MailAccountStore {
     if (!Number.isInteger(port) || port < 1 || port > 65535) throw new HttpError(400, '端口号无效');
     if (!password) throw new HttpError(400, '缺少密码或授权码');
 
-    const existing = this.vault.list(VAULT_CAT_MAIL_ACCOUNT);
+    const existing = this.vault.listItems({ type: VAULT_TYPE_MAIL });
     const rawColor = input.color?.trim() ?? '';
     const color = HEX_COLOR_RE.test(rawColor) ? rawColor : this.pickColor(existing.length);
 
     const id = generateId();
     const proxy = input.proxy?.trim() || 'auto';
-    const view = this.vault.put(
-      VAULT_CAT_MAIL_ACCOUNT,
+    const view = this.vault.putItem(
       id,
       {
-        label: input.label?.trim() || email,
-        email,
-        host,
-        port,
-        secure: Boolean(input.secure),
-        user: input.user?.trim() || email,
-        color,
-        mailbox: 'INBOX',
-        createdAt: Date.now(),
-        password,
+        f: { title: input.label?.trim() || email },
+        t: { [VAULT_TYPE_MAIL]: 1 },
+        p: {
+          'mail.address': email,
+          'mail.host': host,
+          'mail.port': port,
+          'mail.secure': Boolean(input.secure),
+          'mail.user': input.user?.trim() || email,
+          'mail.mailbox': 'INBOX',
+        },
+        u: {
+          color,
+          createdAt: Date.now(),
+        },
       },
-      { localFields: { proxy } },
+      {
+        secrets: { 'mail.password': password },
+        local: { proxy },
+      },
     );
     return viewToAccount(view);
   }
 
   /** 部分更新账号；password 留空或未传时保持原密码不变 */
   async update(id: string, patch: Partial<MailAccountInput>): Promise<MailAccount> {
-    const curView = this.vault.get(VAULT_CAT_MAIL_ACCOUNT, id);
-    if (!curView) throw new HttpError(404, '未找到该邮箱账号');
-    const cur = viewToResolved(curView);
+    const curView = this.vault.getItem(id);
+    if (!curView || !curView.types.includes(VAULT_TYPE_MAIL)) {
+      throw new HttpError(404, '未找到该邮箱账号');
+    }
+    const cur = viewToAccount(curView);
 
     const nextEmail = patch.email !== undefined ? patch.email.trim() : cur.email;
     const nextHost = patch.host !== undefined ? patch.host.trim() : cur.host;
@@ -133,34 +157,40 @@ export class VaultMailStore implements MailAccountStore {
         ? patch.color.trim()
         : cur.color;
 
-    const nextPassword = typeof patch.password === 'string' && patch.password.length > 0 ? patch.password : cur.password;
+    const hasNewPassword = typeof patch.password === 'string' && patch.password.length > 0;
     const nextProxy = patch.proxy !== undefined ? patch.proxy.trim() || 'auto' : cur.proxy;
 
-    const view = this.vault.put(
-      VAULT_CAT_MAIL_ACCOUNT,
+    const view = this.vault.putItem(
       id,
       {
-        label: patch.label !== undefined ? patch.label.trim() || nextEmail : cur.label,
-        email: nextEmail,
-        host: nextHost,
-        port: nextPort,
-        secure: patch.secure !== undefined ? Boolean(patch.secure) : cur.secure,
-        user: patch.user !== undefined ? patch.user.trim() || nextEmail : cur.user,
-        color: nextColor,
-        mailbox: cur.mailbox,
-        createdAt: cur.createdAt,
-        password: nextPassword,
+        f: { title: patch.label !== undefined ? patch.label.trim() || nextEmail : cur.label },
+        t: { [VAULT_TYPE_MAIL]: 1 },
+        p: {
+          'mail.address': nextEmail,
+          'mail.host': nextHost,
+          'mail.port': nextPort,
+          'mail.secure': patch.secure !== undefined ? Boolean(patch.secure) : cur.secure,
+          'mail.user': patch.user !== undefined ? patch.user.trim() || nextEmail : cur.user,
+          'mail.mailbox': cur.mailbox,
+        },
+        u: {
+          color: nextColor,
+          createdAt: cur.createdAt,
+        },
       },
-      { localFields: { proxy: nextProxy } },
+      {
+        ...(hasNewPassword ? { secrets: { 'mail.password': patch.password! } } : {}),
+        local: { proxy: nextProxy },
+      },
     );
     return viewToAccount(view);
   }
 
   /** 删除账号 */
   async remove(id: string): Promise<boolean> {
-    const existing = this.vault.get(VAULT_CAT_MAIL_ACCOUNT, id);
-    if (!existing) return false;
-    this.vault.delete(VAULT_CAT_MAIL_ACCOUNT, id);
+    const existing = this.vault.getItem(id);
+    if (!existing || !existing.types.includes(VAULT_TYPE_MAIL)) return false;
+    this.vault.deleteItem(id);
     return true;
   }
 }

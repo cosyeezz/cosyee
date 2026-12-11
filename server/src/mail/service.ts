@@ -16,7 +16,7 @@ import {
   type ImapPoolOptions,
 } from './imap.js';
 import { MailStore, type MailAccountStore } from './store.js';
-import { VAULT_CAT_MAIL_ACCOUNT, VaultMailStore } from './vaultStore.js';
+import { VAULT_TYPE_MAIL, VaultMailStore } from './vaultStore.js';
 import type {
   ImapClientLike,
   MailAccount,
@@ -131,8 +131,8 @@ export class MailService {
 
     if (this.vault) {
       this.unsubVaultEnabled = this.vault.onEnabled(() => this.onVaultEnabled());
-      this.unsubVaultChange = this.vault.onChange((cat, ids, origin) => {
-        if (cat !== VAULT_CAT_MAIL_ACCOUNT || origin !== 'remote') return;
+      this.unsubVaultChange = this.vault.onChange((kind, ids, origin) => {
+        if (kind !== 'item' || origin !== 'remote') return;
         for (const id of ids) {
           this.caches.delete(id);
           void this.pool.closeAccount(id).catch(() => {});
@@ -178,12 +178,12 @@ export class MailService {
         legacyAccounts = [];
       }
 
-      const existingAll = vault.list(VAULT_CAT_MAIL_ACCOUNT, { includeDeleted: true });
+      const existingAll = vault.listItems({ type: VAULT_TYPE_MAIL, includeDeleted: true });
       const existingIds = new Set(existingAll.map((r) => r.id));
       const existingEmails = new Set<string>();
       for (const r of existingAll) {
-        if (r.deleted) continue;
-        const em = typeof r.fields.email === 'string' ? r.fields.email.trim().toLowerCase() : '';
+        if (r.del) continue;
+        const em = typeof r.params['mail.address'] === 'string' ? r.params['mail.address'].trim().toLowerCase() : '';
         if (em) existingEmails.add(em);
       }
 
@@ -193,28 +193,33 @@ export class MailService {
         if (normEmail && existingEmails.has(normEmail)) continue;
         if (normEmail) existingEmails.add(normEmail);
         const ts = Number.isFinite(acc.createdAt) && acc.createdAt > 0 ? acc.createdAt : this.now();
-        vault.put(
-          VAULT_CAT_MAIL_ACCOUNT,
+        vault.putItem(
           acc.id,
           {
-            label: acc.label,
-            email: acc.email,
-            host: acc.host,
-            port: acc.port,
-            secure: acc.secure,
-            user: acc.user,
-            color: acc.color,
-            mailbox: acc.mailbox,
-            createdAt: acc.createdAt,
-            password: acc.password,
+            f: { title: acc.label || acc.email },
+            t: { [VAULT_TYPE_MAIL]: 1 },
+            p: {
+              'mail.address': acc.email,
+              'mail.host': acc.host,
+              'mail.port': acc.port,
+              'mail.secure': acc.secure,
+              'mail.user': acc.user,
+              'mail.mailbox': acc.mailbox,
+            },
+            u: {
+              color: acc.color,
+              createdAt: acc.createdAt,
+            },
           },
           {
-            localFields: { proxy: acc.proxy },
+            ...(acc.password ? { secrets: { 'mail.password': acc.password } } : {}),
+            local: { proxy: acc.proxy },
             hlcOverride: formatHlc(ts, 0, 'legacy'),
           },
         );
       }
 
+      vault.dedupeLocalItems();
       vault.setMeta('migrated_mail', new Date(this.now()).toISOString());
     }
 

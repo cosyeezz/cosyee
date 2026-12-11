@@ -115,7 +115,7 @@ export class CollabPeers {
       url: this.selfUrlFn().replace(/\/+$/, ''),
       os: process.platform,
       online: true,
-      vault: 1,
+      vault: 2,
     };
   }
 
@@ -205,7 +205,7 @@ export class CollabPeers {
         defaults: o.defaults as CollabInfo['defaults'],
         ...(typeof o.os === 'string' && o.os ? { os: o.os } : {}),
         ...(typeof o.mailbox === 'number' ? { mailbox: o.mailbox } : {}),
-        ...(o.vault === 1 ? { vault: 1 as const } : {}),
+        ...(o.vault === 1 || o.vault === 2 ? { vault: o.vault } : {}),
       };
     } catch {
       return null;
@@ -232,7 +232,7 @@ export class CollabPeers {
             version: info.version,
             workspace: info.workspace,
             online: true,
-            ...(info.vault === 1 ? { vault: 1 as const } : {}),
+            ...(info.vault === 1 || info.vault === 2 ? { vault: info.vault } : {}),
           };
         }),
       );
@@ -275,7 +275,7 @@ export class CollabPeers {
           version: info.version,
           workspace: info.workspace,
           online: true,
-          ...(info.vault === 1 ? { vault: 1 as const } : {}),
+          ...(info.vault === 1 || info.vault === 2 ? { vault: info.vault } : {}),
         };
       }),
     );

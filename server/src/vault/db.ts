@@ -1,26 +1,65 @@
-// 通用加密存储 vault 本地 SQLite 存储层（node:sqlite，WAL 模式，全量内存缓存，AES-256-GCM 行加密）
+// 通用加密存储 vault 第二版（类型模型）本地 SQLite 存储层：
+// node:sqlite + WAL 模式 + 全量内存缓存 + 两层加密（整行 AES-256-GCM + 敏感参数 vf1: 字段级密封）
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import type { VaultFileStatus, VaultHistoryItem, VaultTrashItem } from '@cosyee/shared';
-import type { VaultCategory, VaultCategoryRegistry } from './categories.js';
 import { computeNaturalKeyHmac, decryptDbBody, encryptDbBody } from './crypto.js';
+import { isSealedValue, sealFieldValue, unsealFieldValue } from './fieldcrypt.js';
 import { HlcClock, hlcMs, maxHlc } from './hlc.js';
 import {
   canonicalJson,
-  cloneWireRecord,
-  extractFields,
-  isRecordDeleted,
-  mergeCategoryRecords,
-  recordMaxHlc,
+  cloneWireItem,
+  cloneWireTag,
+  cloneWireType,
+  extractActiveTags,
+  extractActiveTypes,
+  extractRawParams,
+  isItemDeleted,
+  isTagDeleted,
+  isTypeDeleted,
+  itemMaxHlc,
+  itemMinHlc,
+  mergeItems,
+  mergeTags,
+  mergeTypes,
   sumCounter,
-  wireRecordsEqual,
+  tagMaxHlc,
+  typeMaxHlc,
+  wireItemsEqual,
+  wireTagsEqual,
+  wireTypesEqual,
+  type CustomFieldValue,
   type FieldEntry,
-  type VaultWireRecord,
+  type FlagEntry,
+  type VaultWireItem,
+  type VaultWireTag,
+  type VaultWireType,
 } from './merge.js';
+import {
+  BUILTIN_TYPES,
+  BUILTIN_TYPE_MAP,
+  DEFAULT_VAULT_SHARDS,
+  computeItemNaturalKeys,
+  computeItemShard,
+  isParamKeySensitive,
+  isSensitiveParam,
+  isValidParamKey,
+  isValidTypeKey,
+  joinTagPath,
+  normalizeOtpSeed,
+  normalizeParamDef,
+  normalizeParamKind,
+  shardFileName,
+  splitTagPath,
+  type ItemNaturalKeys,
+  type VaultParamDef,
+  type VaultTypeDef,
+} from './types.js';
 
-const MAX_HISTORY_PER_RECORD = 10;
+export const VAULT_SCHEMA_VERSION = 2;
+const MAX_HISTORY_PER_ITEM = 10;
 export const TRASH_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 export const SNAPSHOT_RETENTION_DAYS = 30;
 
@@ -53,55 +92,123 @@ function loadSqlite(): SqliteModule {
   return sqliteMod;
 }
 
-/** 加密后落盘到 records.body 与 history.body 的 JSON 结构 */
-export interface VaultStoredBody {
-  f: Record<string, FieldEntry>;
-  c?: Record<string, Record<string, number>>;
-  l?: Record<string, unknown>;
-  mergedInto?: string | null;
-}
-
-/** 内存缓存中的完整记录状态 */
-export interface VaultRecordInternal {
-  cat: string;
-  id: string;
-  f: Record<string, FieldEntry>;
-  c?: Record<string, Record<string, number>>;
-  l?: Record<string, unknown>;
-  del: string | null;
-  mergedInto: string | null;
-  nk: string | null;
-  rev: number;
-  updated: string;
-}
-
-/** 暴露给上层业务（2FA / 邮箱适配层等）的只读视图 */
-export interface VaultRecordView {
-  cat: string;
-  id: string;
-  /** 合并后的明文字段（不含 localFields） */
-  fields: Record<string, unknown>;
-  /** 本机专属字段（不参与同步） */
-  localFields: Record<string, unknown>;
-  /** 计数字段总和（各设备之和） */
-  counters: Record<string, number>;
-  /** 本地修订号（用于乐观锁 version） */
-  rev: number;
-  /** 最大 HLC */
-  updated: string;
-  /** 墓碑 HLC（null 表示未删除） */
-  deleted: string | null;
+/** 本地数据库 schema 不兼容错误（如存在第一版 vault.db） */
+export class VaultSchemaError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'VaultSchemaError';
+  }
 }
 
 /** 乐观锁冲突错误 */
 export class VaultConflictError extends Error {
   constructor(
-    public readonly current: VaultRecordView | null,
+    public readonly current: unknown,
     message = '记录版本已过期，请刷新后重试',
   ) {
     super(message);
     this.name = 'VaultConflictError';
   }
+}
+
+export interface VaultCustomFieldView {
+  name: string;
+  /** 非敏感自定义字段返回明文；敏感自定义字段不返回此键 */
+  value?: string;
+  sensitive: boolean;
+  /** 敏感自定义字段仅返回是否有值 */
+  has?: boolean;
+}
+
+/** 对外暴露的条目视图：敏感参数（🔒）一律返回 { has: boolean }，绝不返回明文或密封串 */
+export interface VaultItemView {
+  id: string;
+  rev: number;
+  title: string;
+  note: string;
+  types: string[];
+  tags: string[];
+  params: Record<string, unknown>;
+  custom: Record<string, VaultCustomFieldView>;
+  ui: Record<string, unknown>;
+  uses: number;
+  local: Record<string, unknown>;
+  del: string | null;
+  mergedInto: string | null;
+  createdHlc: string;
+  updatedHlc: string;
+}
+
+export interface VaultTypeView extends VaultTypeDef {
+  builtin: boolean;
+  rev: number;
+  updated: string;
+}
+
+export interface VaultTagView {
+  name: string;
+  id: string;
+  kind: 'tag' | 'group';
+  label: string;
+  parent: string | null;
+  color: string | null;
+  sort: number;
+  rev: number;
+  updated: string;
+  del: string | null;
+}
+
+export interface VaultItemPatch {
+  f?: { title?: string; note?: string };
+  t?: Record<string, boolean | 0 | 1>;
+  g?: Record<string, boolean | 0 | 1>;
+  p?: Record<string, unknown>;
+  x?: Record<string, { name: string; value?: string; sensitive?: boolean } | null>;
+  u?: Record<string, unknown>;
+}
+
+export interface VaultPutItemOptions {
+  expectedRev?: number;
+  /** 敏感参数或敏感自定义字段的明文值（写入前立即用 vf1: 密封）；传 null 清空 */
+  secrets?: Record<string, string | null>;
+  /** 本机专属字段（不参与同步、不进远端） */
+  local?: Record<string, unknown>;
+  /** 迁移时覆盖 HLC（如 legacy HLC） */
+  hlcOverride?: string;
+  /** 新建条目时指定初始 rev（迁移沿用 2FA 原 version） */
+  initialRev?: number;
+  /** 仅更新使用统计等辅助字段时保持 rev 不变（避免破坏 2FA 乐观锁 version） */
+  keepRev?: boolean;
+}
+
+export interface VaultItemFilter {
+  type?: string;
+  tag?: string;
+  q?: string;
+  includeDeleted?: boolean;
+}
+
+export interface VaultTagPatch {
+  id?: string;
+  kind?: 'tag' | 'group';
+  label?: string;
+  parent?: string | null;
+  color?: string | null;
+  sort?: number;
+}
+
+export interface VaultPutTagOptions {
+  expectedRev?: number;
+  hlcOverride?: string;
+  initialRev?: number;
+  forceBump?: boolean;
+}
+
+export interface VaultPatchTypeInput {
+  label?: string;
+  addParams?: VaultParamDef[];
+  renameParams?: Record<string, string>;
+  order?: string[];
 }
 
 export interface SyncFileRow {
@@ -113,26 +220,87 @@ export interface SyncFileRow {
   failSince: string | null;
 }
 
+interface StoredItemBody {
+  f: Record<string, FieldEntry>;
+  t: Record<string, FlagEntry>;
+  g: Record<string, FlagEntry>;
+  p: Record<string, FieldEntry>;
+  x?: Record<string, FieldEntry<CustomFieldValue | null>>;
+  u?: Record<string, FieldEntry>;
+  c?: Record<string, Record<string, number>>;
+  l?: Record<string, unknown>;
+  mergedInto?: string | null;
+}
+
+interface ItemInternal extends VaultWireItem {
+  l?: Record<string, unknown>;
+  nk: string | null;
+  shard: number;
+  rev: number;
+  updated: string;
+}
+
+interface StoredTypeBody {
+  label: FieldEntry<string>;
+  params: Record<string, FieldEntry<VaultParamDef>>;
+  order: FieldEntry<string[]>;
+}
+
+interface TypeInternal extends VaultWireType {
+  builtin: boolean;
+  rev: number;
+  updated: string;
+}
+
+interface StoredTagBody {
+  id: FieldEntry<string>;
+  kind: FieldEntry<'tag' | 'group'>;
+  label: FieldEntry<string>;
+  parent: FieldEntry<string | null>;
+  color: FieldEntry<string | null>;
+  sort: FieldEntry<number>;
+}
+
+interface TagInternal extends VaultWireTag {
+  rev: number;
+  updated: string;
+}
+
 const SCHEMA_SQL = `
-CREATE TABLE IF NOT EXISTS records (
-  cat TEXT NOT NULL,
-  id TEXT NOT NULL,
+CREATE TABLE IF NOT EXISTS vault_types (
+  key TEXT PRIMARY KEY,
+  builtin INTEGER NOT NULL DEFAULT 0,
+  body BLOB NOT NULL,
+  del TEXT,
+  rev INTEGER NOT NULL DEFAULT 1,
+  updated TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS vault_items (
+  id TEXT PRIMARY KEY,
   body BLOB NOT NULL,
   del TEXT,
   nk TEXT,
+  shard INTEGER NOT NULL,
   rev INTEGER NOT NULL DEFAULT 1,
-  updated TEXT NOT NULL DEFAULT '',
-  PRIMARY KEY (cat, id)
+  updated TEXT NOT NULL DEFAULT ''
 );
-CREATE INDEX IF NOT EXISTS idx_records_cat_nk ON records(cat, nk);
+CREATE INDEX IF NOT EXISTS idx_vault_items_shard ON vault_items(shard);
+
+CREATE TABLE IF NOT EXISTS vault_tags (
+  name TEXT PRIMARY KEY,
+  body BLOB NOT NULL,
+  del TEXT,
+  rev INTEGER NOT NULL DEFAULT 1,
+  updated TEXT NOT NULL DEFAULT ''
+);
 
 CREATE TABLE IF NOT EXISTS history (
-  cat TEXT NOT NULL,
   id TEXT NOT NULL,
   seq INTEGER NOT NULL,
   body BLOB NOT NULL,
   at TEXT NOT NULL,
-  PRIMARY KEY (cat, id, seq)
+  PRIMARY KEY (id, seq)
 );
 
 CREATE TABLE IF NOT EXISTS sync_files (
@@ -150,42 +318,6 @@ CREATE TABLE IF NOT EXISTS meta (
 );
 `;
 
-function toWire(rec: VaultRecordInternal): VaultWireRecord {
-  const w: VaultWireRecord = { id: rec.id, f: rec.f };
-  if (rec.c && Object.keys(rec.c).length > 0) w.c = rec.c;
-  if (rec.del) w.del = rec.del;
-  if (rec.mergedInto) w.mergedInto = rec.mergedInto;
-  return cloneWireRecord(w);
-}
-
-function toStoredBody(rec: VaultRecordInternal): VaultStoredBody {
-  const b: VaultStoredBody = { f: rec.f };
-  if (rec.c && Object.keys(rec.c).length > 0) b.c = rec.c;
-  if (rec.l && Object.keys(rec.l).length > 0) b.l = rec.l;
-  if (rec.mergedInto) b.mergedInto = rec.mergedInto;
-  return b;
-}
-
-function toView(rec: VaultRecordInternal, category?: VaultCategory): VaultRecordView {
-  const fields = extractFields(rec);
-  const localFields = rec.l ? structuredClone(rec.l) : {};
-  const counters: Record<string, number> = {};
-  const counterNames = new Set<string>([...(category?.counters ?? []), ...Object.keys(rec.c ?? {})]);
-  for (const name of counterNames) {
-    counters[name] = sumCounter(rec.c, name);
-  }
-  return {
-    cat: rec.cat,
-    id: rec.id,
-    fields,
-    localFields,
-    counters,
-    rev: rec.rev,
-    updated: rec.updated,
-    deleted: isRecordDeleted(rec) ? rec.del : null,
-  };
-}
-
 function formatUtcDate(d: Date): string {
   return d.toISOString().slice(0, 10);
 }
@@ -196,29 +328,152 @@ function parseUtcDateMs(ymd: string): number | null {
   return Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
 }
 
+function toWireItem(rec: ItemInternal): VaultWireItem {
+  const w: VaultWireItem = {
+    id: rec.id,
+    f: rec.f,
+    t: rec.t,
+    g: rec.g,
+    p: rec.p,
+  };
+  if (rec.x && Object.keys(rec.x).length > 0) w.x = rec.x;
+  if (rec.u && Object.keys(rec.u).length > 0) w.u = rec.u;
+  if (rec.c && Object.keys(rec.c).length > 0) w.c = rec.c;
+  if (rec.del) w.del = rec.del;
+  if (rec.mergedInto) w.mergedInto = rec.mergedInto;
+  return cloneWireItem(w);
+}
+
+function toStoredItemBody(rec: ItemInternal): StoredItemBody {
+  const b: StoredItemBody = {
+    f: rec.f,
+    t: rec.t,
+    g: rec.g,
+    p: rec.p,
+  };
+  if (rec.x && Object.keys(rec.x).length > 0) b.x = rec.x;
+  if (rec.u && Object.keys(rec.u).length > 0) b.u = rec.u;
+  if (rec.c && Object.keys(rec.c).length > 0) b.c = rec.c;
+  if (rec.l && Object.keys(rec.l).length > 0) b.l = rec.l;
+  if (rec.mergedInto) b.mergedInto = rec.mergedInto;
+  return b;
+}
+
+function toWireType(rec: TypeInternal): VaultWireType {
+  return cloneWireType({
+    key: rec.key,
+    builtin: rec.builtin,
+    label: rec.label,
+    params: rec.params,
+    order: rec.order,
+    del: rec.del ?? null,
+  });
+}
+
+function toStoredTypeBody(rec: TypeInternal): StoredTypeBody {
+  return {
+    label: rec.label,
+    params: rec.params,
+    order: rec.order,
+  };
+}
+
+function toWireTag(rec: TagInternal): VaultWireTag {
+  return cloneWireTag({
+    name: rec.name,
+    id: rec.id,
+    kind: rec.kind,
+    label: rec.label,
+    parent: rec.parent,
+    color: rec.color,
+    sort: rec.sort,
+    del: rec.del ?? null,
+  });
+}
+
+function toStoredTagBody(rec: TagInternal): StoredTagBody {
+  return {
+    id: rec.id,
+    kind: rec.kind,
+    label: rec.label,
+    parent: rec.parent,
+    color: rec.color,
+    sort: rec.sort,
+  };
+}
+
+function toTypeView(rec: TypeInternal): VaultTypeView {
+  const orderedKeys: string[] = [];
+  const seen = new Set<string>();
+  for (const k of rec.order[0] ?? []) {
+    if (rec.params[k] && !seen.has(k)) {
+      orderedKeys.push(k);
+      seen.add(k);
+    }
+  }
+  for (const k of Object.keys(rec.params).sort()) {
+    if (!seen.has(k)) {
+      orderedKeys.push(k);
+      seen.add(k);
+    }
+  }
+  const params: VaultParamDef[] = orderedKeys.map((k) => {
+    const def = rec.params[k]![0];
+    return normalizeParamDef(def);
+  });
+  const builtinDef = BUILTIN_TYPE_MAP.get(rec.key);
+  const view: VaultTypeView = {
+    key: rec.key,
+    label: rec.label[0],
+    params,
+    builtin: rec.builtin,
+    rev: rec.rev,
+    updated: rec.updated,
+  };
+  if (builtinDef?.aliases && builtinDef.aliases.length > 0) {
+    view.aliases = [...builtinDef.aliases];
+  }
+  return view;
+}
+
+function toTagView(rec: TagInternal): VaultTagView {
+  return {
+    name: rec.name,
+    id: rec.id[0],
+    kind: rec.kind[0],
+    label: rec.label[0],
+    parent: rec.parent[0],
+    color: rec.color[0],
+    sort: rec.sort[0],
+    rev: rec.rev,
+    updated: rec.updated,
+    del: isTagDeleted(rec) ? (rec.del ?? null) : null,
+  };
+}
+
 export class VaultDb {
   private readonly db: SqliteDb;
   private readonly key: Buffer;
-  private readonly categories: VaultCategoryRegistry;
   private readonly nowFn: () => Date;
   private readonly dbPath: string;
   readonly clock: HlcClock;
   readonly deviceId: string;
 
-  /** 全量内存缓存：cat -> id -> VaultRecordInternal */
-  private readonly cache = new Map<string, Map<string, VaultRecordInternal>>();
+  private shards = DEFAULT_VAULT_SHARDS;
+  private readonly typesCache = new Map<string, TypeInternal>();
+  private readonly itemsCache = new Map<string, ItemInternal>();
+  private readonly tagsCache = new Map<string, TagInternal>();
   private closed = false;
 
   constructor(opts: {
     dbPath: string;
     key: Buffer;
-    categories: VaultCategoryRegistry;
     now?: () => Date;
     deviceId?: string;
+    shards?: number;
   }) {
     this.dbPath = opts.dbPath;
     this.key = Buffer.from(opts.key);
-    this.categories = opts.categories;
     this.nowFn = opts.now ?? (() => new Date());
 
     const dir = path.dirname(opts.dbPath);
@@ -233,33 +488,98 @@ export class VaultDb {
 
     const { DatabaseSync } = loadSqlite();
     this.db = new DatabaseSync(opts.dbPath);
-    this.db.exec('PRAGMA journal_mode = WAL;');
-    this.db.exec('PRAGMA busy_timeout = 5000;');
-    this.db.exec(SCHEMA_SQL);
+    try {
+      this.db.exec('PRAGMA journal_mode = WAL;');
+      this.db.exec('PRAGMA busy_timeout = 5000;');
+      this.checkSchemaVersionBeforeInit();
+      this.db.exec(SCHEMA_SQL);
 
-    let devId = this.getMeta('device_id');
-    if (!devId) {
-      devId = opts.deviceId ?? crypto.randomBytes(4).toString('hex');
-      this.setMeta('device_id', devId);
+      if (!this.getMeta('schema')) {
+        this.setMeta('schema', String(VAULT_SCHEMA_VERSION));
+      }
+      const storedShards = Number(this.getMeta('shards'));
+      if (Number.isInteger(storedShards) && storedShards >= 1 && storedShards <= 256) {
+        this.shards = storedShards;
+      } else {
+        this.shards = Math.max(1, Math.min(256, Math.floor(opts.shards ?? DEFAULT_VAULT_SHARDS)));
+        this.setMeta('shards', String(this.shards));
+      }
+
+      let devId = this.getMeta('device_id');
+      if (!devId) {
+        devId = opts.deviceId ?? crypto.randomBytes(4).toString('hex');
+        this.setMeta('device_id', devId);
+      }
+      this.deviceId = devId;
+
+      const hlcHigh = this.getMeta('hlc_high');
+      this.clock = new HlcClock(this.deviceId, {
+        initial: hlcHigh,
+        now: () => this.nowFn().getTime(),
+      });
+
+      this.db.prepare("INSERT OR IGNORE INTO sync_files (file, dirty) VALUES ('types', 0)").run();
+
+      this.loadAllIntoCache();
+      this.ensureBuiltinTypes();
+    } catch (e) {
+      this.closed = true;
+      try {
+        this.db.close();
+      } catch {
+        // 忽略关闭失败
+      }
+      throw e;
     }
-    this.deviceId = devId;
+  }
 
-    const hlcHigh = this.getMeta('hlc_high');
-    this.clock = new HlcClock(this.deviceId, {
-      initial: hlcHigh,
-      now: () => this.nowFn().getTime(),
-    });
+  /** 启动前校验 schema：若本地存在非 schema=2 的旧版 vault.db（含第一版 records 表），直接报错不做转换 */
+  private checkSchemaVersionBeforeInit(): void {
+    const tables = this.db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+      .all() as Array<{ name: string }>;
+    const tableNames = new Set(tables.map((t) => t.name));
 
-    // 确保所有已注册文件在 sync_files 中都有行
-    for (const file of this.categories.files()) {
-      this.db.prepare('INSERT OR IGNORE INTO sync_files (file, dirty) VALUES (?, 0)').run(file);
+    if (tableNames.has('records') && !tableNames.has('vault_items')) {
+      throw new VaultSchemaError('检测到第一版保险箱数据库，当前版本不支持自动转换，请备份或移除旧 vault.db 后重新启用');
     }
-
-    this.loadAllIntoCache();
+    if (tableNames.has('meta')) {
+      const row = this.db.prepare("SELECT v FROM meta WHERE k = 'schema'").get() as { v: string } | undefined;
+      if (row && row.v !== String(VAULT_SCHEMA_VERSION)) {
+        throw new VaultSchemaError(`不支持的保险箱数据库版本（schema=${row.v}，期望 ${VAULT_SCHEMA_VERSION}）`);
+      }
+      // 存在旧 meta 但无 schema 且有旧表时同样拒绝
+      if (!row && tableNames.has('records')) {
+        throw new VaultSchemaError('检测到不兼容的旧版保险箱数据库（缺少 schema=2 标记）');
+      }
+    }
   }
 
   get isClosed(): boolean {
     return this.closed;
+  }
+
+  getShards(): number {
+    return this.shards;
+  }
+
+  /** 按远端 manifest 更新分片数并重算所有条目的 shard 列 */
+  setShards(nextShards: number): void {
+    const n = Math.max(1, Math.min(256, Math.floor(nextShards)));
+    if (n === this.shards) return;
+    this.tx(() => {
+      this.shards = n;
+      this.setMeta('shards', String(n));
+      const stmt = this.db.prepare('UPDATE vault_items SET shard = ? WHERE id = ?');
+      for (const item of this.itemsCache.values()) {
+        const s = computeItemShard(item.id, n);
+        if (item.shard !== s) {
+          item.shard = s;
+          stmt.run(s, item.id);
+          this.markFileDirtyTx(shardFileName(s));
+        }
+      }
+    });
   }
 
   private nowIso(): string {
@@ -282,98 +602,359 @@ export class VaultDb {
     }
   }
 
-  private catMap(cat: string): Map<string, VaultRecordInternal> {
-    let m = this.cache.get(cat);
-    if (!m) {
-      m = new Map();
-      this.cache.set(cat, m);
-    }
-    return m;
-  }
-
   private loadAllIntoCache(): void {
-    const rows = this.db
-      .prepare('SELECT cat, id, body, del, nk, rev, updated FROM records')
+    // 1. vault_types
+    const typeRows = this.db
+      .prepare('SELECT key, builtin, body, del, rev, updated FROM vault_types')
       .all() as Array<{
-      cat: string;
+      key: string;
+      builtin: number;
+      body: Uint8Array;
+      del: string | null;
+      rev: number;
+      updated: string;
+    }>;
+    for (const row of typeRows) {
+      const buf = Buffer.isBuffer(row.body) ? row.body : Buffer.from(row.body);
+      const parsed = JSON.parse(decryptDbBody(this.key, 'type', row.key, buf)) as StoredTypeBody;
+      const rec: TypeInternal = {
+        key: row.key,
+        builtin: row.builtin === 1 || BUILTIN_TYPE_MAP.has(row.key),
+        label: parsed.label,
+        params: parsed.params ?? {},
+        order: parsed.order ?? [Object.keys(parsed.params ?? {}), ''],
+        del: row.del ?? null,
+        rev: Number(row.rev) || 1,
+        updated: row.updated ?? '',
+      };
+      this.typesCache.set(row.key, rec);
+      const m = typeMaxHlc(rec);
+      if (m) this.clock.observe(m);
+    }
+
+    // 2. vault_tags
+    const tagRows = this.db
+      .prepare('SELECT name, body, del, rev, updated FROM vault_tags')
+      .all() as Array<{
+      name: string;
+      body: Uint8Array;
+      del: string | null;
+      rev: number;
+      updated: string;
+    }>;
+    for (const row of tagRows) {
+      const buf = Buffer.isBuffer(row.body) ? row.body : Buffer.from(row.body);
+      const parsed = JSON.parse(decryptDbBody(this.key, 'tag', row.name, buf)) as StoredTagBody;
+      const rec: TagInternal = {
+        name: row.name,
+        id: parsed.id,
+        kind: parsed.kind,
+        label: parsed.label,
+        parent: parsed.parent,
+        color: parsed.color,
+        sort: parsed.sort,
+        del: row.del ?? null,
+        rev: Number(row.rev) || 1,
+        updated: row.updated ?? '',
+      };
+      this.tagsCache.set(row.name, rec);
+      const m = tagMaxHlc(rec);
+      if (m) this.clock.observe(m);
+    }
+
+    // 3. vault_items
+    const itemRows = this.db
+      .prepare('SELECT id, body, del, nk, shard, rev, updated FROM vault_items')
+      .all() as Array<{
       id: string;
       body: Uint8Array;
       del: string | null;
       nk: string | null;
+      shard: number;
       rev: number;
       updated: string;
     }>;
-
-    for (const row of rows) {
+    for (const row of itemRows) {
       const buf = Buffer.isBuffer(row.body) ? row.body : Buffer.from(row.body);
-      const plain = decryptDbBody(this.key, row.cat, row.id, buf);
-      const parsed = JSON.parse(plain) as VaultStoredBody;
-      const rec: VaultRecordInternal = {
-        cat: row.cat,
+      const parsed = JSON.parse(decryptDbBody(this.key, 'item', row.id, buf)) as StoredItemBody;
+      const rec: ItemInternal = {
         id: row.id,
         f: parsed.f ?? {},
+        t: parsed.t ?? {},
+        g: parsed.g ?? {},
+        p: parsed.p ?? {},
+        ...(parsed.x ? { x: parsed.x } : {}),
+        ...(parsed.u ? { u: parsed.u } : {}),
         ...(parsed.c ? { c: parsed.c } : {}),
         ...(parsed.l ? { l: parsed.l } : {}),
         del: row.del ?? null,
         mergedInto: parsed.mergedInto ?? null,
         nk: row.nk ?? null,
+        shard: Number.isInteger(row.shard) ? row.shard : computeItemShard(row.id, this.shards),
         rev: Number(row.rev) || 1,
         updated: row.updated ?? '',
       };
-      this.catMap(row.cat).set(row.id, rec);
-      if (rec.updated) this.clock.observe(rec.updated);
-      if (rec.del) this.clock.observe(rec.del);
+      this.itemsCache.set(row.id, rec);
+      const m = itemMaxHlc(rec);
+      if (m) this.clock.observe(m);
     }
   }
 
-  private computeNk(cat: string, rec: Pick<VaultRecordInternal, 'f' | 'del' | 'mergedInto'>): string | null {
-    if (rec.mergedInto || isRecordDeleted(rec)) return null;
-    const category = this.categories.get(cat);
-    if (!category?.naturalKey) return null;
-    const nkPlain = category.naturalKey(extractFields(rec));
-    if (!nkPlain) return null;
-    return computeNaturalKeyHmac(this.key, cat, nkPlain);
+  /** 启动时按参数并集写入或补齐全部内置类型（builtin=1），旧参数永不删除 */
+  ensureBuiltinTypes(defs: readonly VaultTypeDef[] = BUILTIN_TYPES): void {
+    const toPersist: TypeInternal[] = [];
+    for (const def of defs) {
+      const existing = this.typesCache.get(def.key);
+      if (!existing) {
+        const hlc = this.clock.tick();
+        const params: Record<string, FieldEntry<VaultParamDef>> = {};
+        const orderKeys: string[] = [];
+        for (const p of def.params) {
+          params[p.key] = [normalizeParamDef(p), hlc];
+          orderKeys.push(p.key);
+        }
+        const rec: TypeInternal = {
+          key: def.key,
+          builtin: true,
+          label: [def.label, hlc],
+          params,
+          order: [orderKeys, hlc],
+          del: null,
+          rev: 1,
+          updated: hlc,
+        };
+        toPersist.push(rec);
+      } else {
+        let changed = !existing.builtin || Boolean(existing.del);
+        const nextParams: Record<string, FieldEntry<VaultParamDef>> = structuredClone(existing.params);
+        const nextOrder = [...(existing.order[0] ?? [])];
+        let hlc: string | null = null;
+        const getHlc = () => {
+          if (!hlc) hlc = this.clock.tick();
+          return hlc;
+        };
+
+        for (const p of def.params) {
+          if (!nextParams[p.key]) {
+            nextParams[p.key] = [normalizeParamDef(p), getHlc()];
+            if (!nextOrder.includes(p.key)) nextOrder.push(p.key);
+            changed = true;
+          }
+        }
+        if (changed) {
+          const h = getHlc();
+          const rec: TypeInternal = {
+            ...structuredClone(existing),
+            builtin: true,
+            params: nextParams,
+            order: [nextOrder, h],
+            del: null,
+            rev: existing.rev + 1,
+            updated: maxHlc(existing.updated, h) ?? h,
+          };
+          toPersist.push(rec);
+        }
+      }
+    }
+
+    if (toPersist.length === 0) return;
+    this.tx(() => {
+      for (const rec of toPersist) {
+        this.persistTypeTx(rec);
+        this.typesCache.set(rec.key, rec);
+      }
+    });
   }
 
-  private persistRecordTx(rec: VaultRecordInternal, previousForHistory: VaultRecordInternal | null): void {
-    if (previousForHistory) {
-      this.appendHistoryTx(previousForHistory);
+  private typeDefMap(): Map<string, VaultTypeDef> {
+    const out = new Map<string, VaultTypeDef>();
+    for (const rec of this.typesCache.values()) {
+      if (isTypeDeleted(rec)) continue;
+      out.set(rec.key, toTypeView(rec));
     }
-    const bodyBlob = encryptDbBody(this.key, rec.cat, rec.id, JSON.stringify(toStoredBody(rec)));
+    return out;
+  }
+
+  private computeNaturalKeysForWire(item: VaultWireItem): ItemNaturalKeys {
+    if (item.mergedInto || isItemDeleted(item)) return {};
+    const types = extractActiveTypes(item);
+    const title = typeof item.f.title?.[0] === 'string' ? item.f.title[0] : '';
+    const rawParams = extractRawParams(item);
+    return computeItemNaturalKeys({
+      types,
+      title,
+      params: rawParams,
+      revealOtpSeed: () => {
+        const v = rawParams['otp.seed'];
+        if (typeof v !== 'string' || !v) return null;
+        if (isSealedValue(v)) {
+          try {
+            return unsealFieldValue(this.key, item.id, 'otp.seed', v);
+          } catch {
+            return null;
+          }
+        }
+        return v;
+      },
+    });
+  }
+
+  private computeNkColumn(item: VaultWireItem): string | null {
+    const nks = this.computeNaturalKeysForWire(item);
+    const list = [nks.otp, nks.mail, nks.login].filter((x): x is string => Boolean(x));
+    if (list.length === 0) return null;
+    return list.map((nk) => computeNaturalKeyHmac(this.key, nk)).join(' ');
+  }
+
+  private resealForMerge = (
+    fromItemId: string,
+    toItemId: string,
+    fieldKey: string,
+    sealedValue: string,
+  ): string => {
+    const plain = unsealFieldValue(this.key, fromItemId, fieldKey, sealedValue);
+    return sealFieldValue(this.key, toItemId, fieldKey, plain);
+  };
+
+  private toItemView(rec: ItemInternal): VaultItemView {
+    const typeMap = this.typeDefMap();
+    const types = extractActiveTypes(rec);
+    const tags = extractActiveTags(rec);
+    const title = typeof rec.f.title?.[0] === 'string' ? rec.f.title[0] : '';
+    const note = typeof rec.f.note?.[0] === 'string' ? rec.f.note[0] : '';
+
+    const params: Record<string, unknown> = {};
+    for (const [pkey, entry] of Object.entries(rec.p)) {
+      if (!entry) continue;
+      const val = entry[0];
+      if (isParamKeySensitive(pkey, typeMap) || isSealedValue(val)) {
+        params[pkey] = { has: typeof val === 'string' && val.length > 0 };
+      } else if (val !== undefined && val !== null) {
+        params[pkey] = structuredClone(val);
+      }
+    }
+
+    const custom: Record<string, VaultCustomFieldView> = {};
+    if (rec.x) {
+      for (const [xid, entry] of Object.entries(rec.x)) {
+        const val = entry?.[0];
+        if (!val) continue;
+        if (val.sensitive || isSealedValue(val.value)) {
+          custom[xid] = {
+            name: val.name,
+            sensitive: true,
+            has: typeof val.value === 'string' && val.value.length > 0,
+          };
+        } else {
+          custom[xid] = {
+            name: val.name,
+            value: val.value,
+            sensitive: false,
+          };
+        }
+      }
+    }
+
+    const ui: Record<string, unknown> = {};
+    if (rec.u) {
+      for (const [k, entry] of Object.entries(rec.u)) {
+        if (entry && entry[0] !== undefined) {
+          ui[k] = structuredClone(entry[0]);
+        }
+      }
+    }
+
+    return {
+      id: rec.id,
+      rev: rec.rev,
+      title,
+      note,
+      types,
+      tags,
+      params,
+      custom,
+      ui,
+      uses: sumCounter(rec.c, 'uses'),
+      local: rec.l ? structuredClone(rec.l) : {},
+      del: isItemDeleted(rec) ? (rec.del ?? null) : null,
+      mergedInto: rec.mergedInto ?? null,
+      createdHlc: itemMinHlc(rec),
+      updatedHlc: rec.updated,
+    };
+  }
+
+  private persistTypeTx(rec: TypeInternal): void {
+    const blob = encryptDbBody(this.key, 'type', rec.key, JSON.stringify(toStoredTypeBody(rec)));
     this.db
       .prepare(
-        `INSERT INTO records (cat, id, body, del, nk, rev, updated)
-         VALUES (?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(cat, id) DO UPDATE SET
+        `INSERT INTO vault_types (key, builtin, body, del, rev, updated)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET
+           builtin = excluded.builtin,
            body = excluded.body,
            del = excluded.del,
-           nk = excluded.nk,
            rev = excluded.rev,
            updated = excluded.updated`,
       )
-      .run(rec.cat, rec.id, bodyBlob, rec.del, rec.nk, rec.rev, rec.updated);
+      .run(rec.key, rec.builtin ? 1 : 0, blob, rec.del ?? null, rec.rev, rec.updated);
     this.setMeta('hlc_high', this.clock.current());
   }
 
-  private appendHistoryTx(oldRec: VaultRecordInternal): void {
-    const maxRow = this.db
-      .prepare('SELECT MAX(seq) AS m FROM history WHERE cat = ? AND id = ?')
-      .get(oldRec.cat, oldRec.id) as { m: number | null } | undefined;
-    const nextSeq = (maxRow?.m ?? 0) + 1;
-    const blob = encryptDbBody(this.key, oldRec.cat, oldRec.id, JSON.stringify(toStoredBody(oldRec)));
+  private persistTagTx(rec: TagInternal): void {
+    const blob = encryptDbBody(this.key, 'tag', rec.name, JSON.stringify(toStoredTagBody(rec)));
     this.db
-      .prepare('INSERT INTO history (cat, id, seq, body, at) VALUES (?, ?, ?, ?, ?)')
-      .run(oldRec.cat, oldRec.id, nextSeq, blob, this.nowIso());
-    // 每条记录最多保留 10 个历史版本
+      .prepare(
+        `INSERT INTO vault_tags (name, body, del, rev, updated)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(name) DO UPDATE SET
+           body = excluded.body,
+           del = excluded.del,
+           rev = excluded.rev,
+           updated = excluded.updated`,
+      )
+      .run(rec.name, blob, rec.del ?? null, rec.rev, rec.updated);
+    this.setMeta('hlc_high', this.clock.current());
+  }
+
+  private persistItemTx(rec: ItemInternal, previousForHistory: ItemInternal | null): void {
+    if (previousForHistory) {
+      this.appendHistoryTx(previousForHistory);
+    }
+    const blob = encryptDbBody(this.key, 'item', rec.id, JSON.stringify(toStoredItemBody(rec)));
+    this.db
+      .prepare(
+        `INSERT INTO vault_items (id, body, del, nk, shard, rev, updated)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           body = excluded.body,
+           del = excluded.del,
+           nk = excluded.nk,
+           shard = excluded.shard,
+           rev = excluded.rev,
+           updated = excluded.updated`,
+      )
+      .run(rec.id, blob, rec.del ?? null, rec.nk, rec.shard, rec.rev, rec.updated);
+    this.setMeta('hlc_high', this.clock.current());
+  }
+
+  private appendHistoryTx(oldRec: ItemInternal): void {
+    const maxRow = this.db
+      .prepare('SELECT MAX(seq) AS m FROM history WHERE id = ?')
+      .get(oldRec.id) as { m: number | null } | undefined;
+    const nextSeq = (maxRow?.m ?? 0) + 1;
+    const blob = encryptDbBody(this.key, 'item', oldRec.id, JSON.stringify(toStoredItemBody(oldRec)));
+    this.db
+      .prepare('INSERT INTO history (id, seq, body, at) VALUES (?, ?, ?, ?)')
+      .run(oldRec.id, nextSeq, blob, this.nowIso());
     this.db
       .prepare(
         `DELETE FROM history
-         WHERE cat = ? AND id = ?
+         WHERE id = ?
            AND seq NOT IN (
-             SELECT seq FROM history WHERE cat = ? AND id = ? ORDER BY seq DESC LIMIT ?
+             SELECT seq FROM history WHERE id = ? ORDER BY seq DESC LIMIT ?
            )`,
       )
-      .run(oldRec.cat, oldRec.id, oldRec.cat, oldRec.id, MAX_HISTORY_PER_RECORD);
+      .run(oldRec.id, oldRec.id, MAX_HISTORY_PER_ITEM);
   }
 
   private markFileDirtyTx(file: string): void {
@@ -398,84 +979,203 @@ export class VaultDb {
       .run(k, v);
   }
 
-  // ───────────── 读操作（全走内存缓存，不访问磁盘） ─────────────
+  deleteMeta(k: string): void {
+    this.db.prepare('DELETE FROM meta WHERE k = ?').run(k);
+  }
 
-  /** 列出指定类别的记录（默认只返回未删除记录） */
-  list(cat: string, opts: { includeDeleted?: boolean } = {}): VaultRecordView[] {
-    const category = this.categories.get(cat);
-    const map = this.cache.get(cat);
-    if (!map) return [];
-    const out: VaultRecordView[] = [];
-    for (const rec of map.values()) {
-      if (!opts.includeDeleted && (rec.mergedInto || isRecordDeleted(rec))) continue;
-      out.push(toView(rec, category));
+  // ───────────── 类型（vault_types）读写 ─────────────
+
+  listTypes(): VaultTypeView[] {
+    const out: VaultTypeView[] = [];
+    for (const rec of this.typesCache.values()) {
+      if (isTypeDeleted(rec)) continue;
+      out.push(toTypeView(rec));
     }
+    out.sort((a, b) => {
+      if (a.builtin !== b.builtin) return a.builtin ? -1 : 1;
+      return a.key.localeCompare(b.key);
+    });
     return out;
   }
 
-  /** 读取单条记录（默认已删除返回 null） */
-  get(cat: string, id: string, opts: { includeDeleted?: boolean } = {}): VaultRecordView | null {
-    const rec = this.cache.get(cat)?.get(id);
-    if (!rec) return null;
-    if (!opts.includeDeleted && (rec.mergedInto || isRecordDeleted(rec))) return null;
-    return toView(rec, this.categories.get(cat));
+  getType(key: string): VaultTypeView | null {
+    const rec = this.typesCache.get(key);
+    if (!rec || isTypeDeleted(rec)) return null;
+    return toTypeView(rec);
   }
 
-  /** 导出指定远端文件包含的全部类别记录（用于上传 GitHub） */
-  exportFile(file: string): Record<string, VaultWireRecord[]> {
-    const cats = this.categories.categoriesForFile(file);
-    const out: Record<string, VaultWireRecord[]> = {};
-    for (const c of cats) {
-      const map = this.cache.get(c.cat);
-      const list = map ? [...map.values()].map(toWire).sort((a, b) => a.id.localeCompare(b.id)) : [];
-      out[c.cat] = list;
+  putType(def: { key: string; label: string; params?: VaultParamDef[] }): VaultTypeView {
+    const key = def.key.trim();
+    if (!isValidTypeKey(key)) {
+      throw new Error(`类型 key 格式无效：${def.key}`);
     }
-    return out;
-  }
-
-  /** 导出指定记录集合（用于构造 vault.change 增量邮件） */
-  exportWireRecords(cat: string, ids: readonly string[]): VaultWireRecord[] {
-    const map = this.cache.get(cat);
-    if (!map) return [];
-    const out: VaultWireRecord[] = [];
-    for (const id of ids) {
-      const rec = map.get(id);
-      if (rec) out.push(toWire(rec));
+    const label = def.label.trim();
+    if (!label) {
+      throw new Error('类型名称不能为空');
     }
-    return out;
+    if (this.typesCache.has(key) && !isTypeDeleted(this.typesCache.get(key)!)) {
+      throw new VaultConflictError(toTypeView(this.typesCache.get(key)!), `类型 ${key} 已存在`);
+    }
+
+    const hlc = this.clock.tick();
+    const params: Record<string, FieldEntry<VaultParamDef>> = {};
+    const orderKeys: string[] = [];
+    for (const raw of def.params ?? []) {
+      if (!isValidParamKey(raw.key)) {
+        throw new Error(`参数 key 格式无效：${raw.key}`);
+      }
+      if (params[raw.key]) {
+        throw new Error(`参数 key 重复：${raw.key}`);
+      }
+      params[raw.key] = [normalizeParamDef(raw), hlc];
+      orderKeys.push(raw.key);
+    }
+
+    const existing = this.typesCache.get(key);
+    const rec: TypeInternal = {
+      key,
+      builtin: BUILTIN_TYPE_MAP.has(key),
+      label: [label, hlc],
+      params,
+      order: [orderKeys, hlc],
+      del: null,
+      rev: (existing?.rev ?? 0) + 1,
+      updated: hlc,
+    };
+
+    this.tx(() => {
+      this.persistTypeTx(rec);
+      this.markFileDirtyTx('types');
+    });
+    this.typesCache.set(key, rec);
+    return toTypeView(rec);
   }
 
-  // ───────────── 写操作（事务落盘 + 更新内存缓存） ─────────────
+  /** 修改类型名称、新增参数、改参数显示名或顺序；不能删参数、不能改 key、不能改已有参数的 kind */
+  patchType(key: string, patch: VaultPatchTypeInput): VaultTypeView {
+    const existing = this.typesCache.get(key);
+    if (!existing || isTypeDeleted(existing)) {
+      throw new Error(`类型不存在：${key}`);
+    }
 
-  /**
-   * 写入或更新一条记录：
-   * - fields 中的字段按 localFields 拆分为同步字段与本机字段；
-   * - 若指定 expectedRev 且与当前 rev 不符，抛出 VaultConflictError；
-   * - 仅改动同步字段或删除态时写入 history 并标脏 sync_files。
-   */
-  put(
-    cat: string,
-    id: string,
-    fields: Record<string, unknown>,
-    opts: { expectedRev?: number; localFields?: Record<string, unknown>; hlcOverride?: string } = {},
-  ): { record: VaultRecordView; syncedChanged: boolean } {
-    const category = this.categories.require(cat);
-    const localSet = new Set<string>(category.localFields ?? []);
-    const existing = this.cache.get(cat)?.get(id) ?? null;
+    const next = structuredClone(existing);
+    let changed = false;
+    let hlc: string | null = null;
+    const getHlc = () => {
+      if (!hlc) hlc = this.clock.tick();
+      return hlc;
+    };
 
-    if (opts.expectedRev !== undefined) {
-      if (!existing || existing.rev !== opts.expectedRev) {
-        throw new VaultConflictError(existing ? toView(existing, category) : null);
+    if (patch.label !== undefined) {
+      const label = patch.label.trim();
+      if (!label) throw new Error('类型名称不能为空');
+      if (label !== next.label[0]) {
+        next.label = [label, getHlc()];
+        changed = true;
       }
     }
 
-    const prevCopy: VaultRecordInternal | null = existing ? structuredClone(existing) : null;
-    const nextF: Record<string, FieldEntry> = existing ? structuredClone(existing.f) : {};
-    const nextL: Record<string, unknown> = existing?.l ? structuredClone(existing.l) : {};
-    let syncedChanged = !existing;
-    let hlcUsed: string | null = null;
+    const nextOrder = [...(next.order[0] ?? [])];
 
-    const getHlc = (): string => {
+    if (patch.addParams && patch.addParams.length > 0) {
+      for (const raw of patch.addParams) {
+        if (!isValidParamKey(raw.key)) {
+          throw new Error(`参数 key 格式无效：${raw.key}`);
+        }
+        if (next.params[raw.key]) {
+          throw new Error(`参数 ${raw.key} 已存在，不能修改其 key 或类型`);
+        }
+        next.params[raw.key] = [normalizeParamDef(raw), getHlc()];
+        if (!nextOrder.includes(raw.key)) nextOrder.push(raw.key);
+        changed = true;
+      }
+    }
+
+    if (patch.renameParams) {
+      for (const [pk, newLabelRaw] of Object.entries(patch.renameParams)) {
+        const entry = next.params[pk];
+        if (!entry) throw new Error(`参数不存在：${pk}`);
+        const newLabel = newLabelRaw.trim();
+        if (!newLabel) throw new Error(`参数 ${pk} 名称不能为空`);
+        if (entry[0].label !== newLabel) {
+          next.params[pk] = [{ ...entry[0], label: newLabel }, getHlc()];
+          changed = true;
+        }
+      }
+    }
+
+    if (patch.order !== undefined) {
+      const existingKeys = new Set(Object.keys(next.params));
+      const given = new Set(patch.order);
+      for (const k of existingKeys) {
+        if (!given.has(k)) {
+          throw new Error(`不能删除已有参数：${k}`);
+        }
+      }
+      for (const k of patch.order) {
+        if (!existingKeys.has(k)) {
+          throw new Error(`排序包含未知参数：${k}`);
+        }
+      }
+      if (canonicalJson(patch.order) !== canonicalJson(nextOrder)) {
+        next.order = [[...patch.order], getHlc()];
+        changed = true;
+      }
+    } else if (patch.addParams && patch.addParams.length > 0) {
+      next.order = [nextOrder, getHlc()];
+    }
+
+    if (!changed) return toTypeView(existing);
+
+    const h = getHlc();
+    next.rev = existing.rev + 1;
+    next.updated = maxHlc(existing.updated, h) ?? h;
+
+    this.tx(() => {
+      this.persistTypeTx(next);
+      this.markFileDirtyTx('types');
+    });
+    this.typesCache.set(key, next);
+    return toTypeView(next);
+  }
+
+  // ───────────── 标签/分组定义（vault_tags）读写 ─────────────
+
+  listTags(opts: { kind?: 'tag' | 'group'; includeDeleted?: boolean } = {}): VaultTagView[] {
+    const out: VaultTagView[] = [];
+    for (const rec of this.tagsCache.values()) {
+      if (!opts.includeDeleted && isTagDeleted(rec)) continue;
+      if (opts.kind && rec.kind[0] !== opts.kind) continue;
+      out.push(toTagView(rec));
+    }
+    out.sort((a, b) => a.sort - b.sort || a.name.localeCompare(b.name));
+    return out;
+  }
+
+  getTag(name: string, opts: { includeDeleted?: boolean } = {}): VaultTagView | null {
+    const rec = this.tagsCache.get(name);
+    if (!rec) return null;
+    if (!opts.includeDeleted && isTagDeleted(rec)) return null;
+    return toTagView(rec);
+  }
+
+  putTag(
+    name: string,
+    patch: VaultTagPatch,
+    opts: VaultPutTagOptions = {},
+  ): { tag: VaultTagView; changed: boolean } {
+    const trimmed = name.trim();
+    if (!trimmed) throw new Error('标签名不能为空');
+    const existing = this.tagsCache.get(trimmed) ?? null;
+
+    if (opts.expectedRev !== undefined) {
+      if (!existing || existing.rev !== opts.expectedRev) {
+        throw new VaultConflictError(existing ? toTagView(existing) : null);
+      }
+    }
+
+    let hlcUsed: string | null = null;
+    const getHlc = () => {
       if (!hlcUsed) {
         hlcUsed = opts.hlcOverride ?? this.clock.tick();
         if (opts.hlcOverride) this.clock.observe(opts.hlcOverride);
@@ -483,78 +1183,563 @@ export class VaultDb {
       return hlcUsed;
     };
 
-    for (const [k, v] of Object.entries(fields)) {
-      if (localSet.has(k)) {
-        if (v === undefined) delete nextL[k];
-        else nextL[k] = structuredClone(v);
-        continue;
+    const segments = splitTagPath(trimmed);
+    const defaultLabel = segments[segments.length - 1] || trimmed;
+    const defaultParent = segments.length > 1 ? joinTagPath(segments.slice(0, -1)) : null;
+
+    let changed = !existing || isTagDeleted(existing);
+    const h0 = existing ? null : getHlc();
+
+    const next: TagInternal = existing
+      ? structuredClone(existing)
+      : {
+          name: trimmed,
+          id: [patch.id ?? crypto.randomUUID(), h0!],
+          kind: [patch.kind ?? 'tag', h0!],
+          label: [patch.label ?? defaultLabel, h0!],
+          parent: [patch.parent !== undefined ? patch.parent : (patch.kind === 'group' ? defaultParent : null), h0!],
+          color: [patch.color ?? null, h0!],
+          sort: [patch.sort ?? 0, h0!],
+          del: null,
+          rev: opts.initialRev ?? 1,
+          updated: h0!,
+        };
+
+    if (existing) {
+      if (patch.id !== undefined && patch.id !== next.id[0]) {
+        next.id = [patch.id, getHlc()];
+        changed = true;
       }
-      const prevEntry = nextF[k];
-      if (!prevEntry || canonicalJson(prevEntry[0]) !== canonicalJson(v)) {
-        nextF[k] = [structuredClone(v), getHlc()];
-        syncedChanged = true;
+      if (patch.kind !== undefined && patch.kind !== next.kind[0]) {
+        next.kind = [patch.kind, getHlc()];
+        changed = true;
+      }
+      if (patch.label !== undefined && patch.label !== next.label[0]) {
+        next.label = [patch.label, getHlc()];
+        changed = true;
+      }
+      if (patch.parent !== undefined && patch.parent !== next.parent[0]) {
+        next.parent = [patch.parent, getHlc()];
+        changed = true;
+      }
+      if (patch.color !== undefined && patch.color !== next.color[0]) {
+        next.color = [patch.color, getHlc()];
+        changed = true;
+      }
+      if (patch.sort !== undefined && patch.sort !== next.sort[0]) {
+        next.sort = [patch.sort, getHlc()];
+        changed = true;
+      }
+
+      // 若之前已删除且本次有写入，推进所有字段 HLC 以复活
+      if (isTagDeleted(existing) && changed) {
+        const h = getHlc();
+        next.id = [next.id[0], h];
+        next.kind = [next.kind[0], h];
+        next.label = [next.label[0], h];
+        next.parent = [next.parent[0], h];
+        next.color = [next.color[0], h];
+        next.sort = [next.sort[0], h];
+      }
+
+      if (!changed && !opts.forceBump) {
+        return { tag: toTagView(existing), changed: false };
+      }
+
+      if (!changed && opts.forceBump) {
+        const h = getHlc();
+        next.label = [next.label[0], h];
+        changed = true;
+      }
+
+      next.rev = existing.rev + 1;
+      next.updated = tagMaxHlc(next) ?? getHlc();
+    }
+
+    this.tx(() => {
+      this.persistTagTx(next);
+      this.markFileDirtyTx('types');
+    });
+    this.tagsCache.set(trimmed, next);
+    return { tag: toTagView(next), changed: true };
+  }
+
+  deleteTag(name: string, opts: { expectedRev?: number; hlcOverride?: string } = {}): VaultTagView {
+    const existing = this.tagsCache.get(name) ?? null;
+    if (!existing || isTagDeleted(existing)) {
+      if (opts.expectedRev !== undefined) {
+        throw new VaultConflictError(existing ? toTagView(existing) : null);
+      }
+      throw new Error(`标签不存在：${name}`);
+    }
+    if (opts.expectedRev !== undefined && existing.rev !== opts.expectedRev) {
+      throw new VaultConflictError(toTagView(existing));
+    }
+
+    const delHlc = opts.hlcOverride ?? this.clock.tick();
+    if (opts.hlcOverride) this.clock.observe(opts.hlcOverride);
+    const next: TagInternal = {
+      ...structuredClone(existing),
+      del: delHlc,
+      rev: existing.rev + 1,
+      updated: maxHlc(existing.updated, delHlc) ?? delHlc,
+    };
+
+    this.tx(() => {
+      this.persistTagTx(next);
+      this.markFileDirtyTx('types');
+    });
+    this.tagsCache.set(name, next);
+    return toTagView(next);
+  }
+
+  /** 重命名标签（含更新所有携带旧标签的活跃条目，用于 2FA 分组/标签改名） */
+  renameTag(
+    oldName: string,
+    newName: string,
+    opts: { expectedRev?: number; label?: string; parent?: string | null; color?: string | null; sort?: number; keepRev?: boolean } = {},
+  ): { tag: VaultTagView; updatedItemIds: string[]; affectedShards: number[] } {
+    const trimmedNew = newName.trim();
+    if (!trimmedNew) throw new Error('新标签名不能为空');
+    const existing = this.tagsCache.get(oldName) ?? null;
+    if (!existing || isTagDeleted(existing)) {
+      throw new Error(`标签不存在：${oldName}`);
+    }
+    if (opts.expectedRev !== undefined && existing.rev !== opts.expectedRev) {
+      throw new VaultConflictError(toTagView(existing));
+    }
+    if (oldName === trimmedNew) {
+      return { tag: toTagView(existing), updatedItemIds: [], affectedShards: [] };
+    }
+    const collision = this.tagsCache.get(trimmedNew);
+    if (collision && !isTagDeleted(collision)) {
+      throw new VaultConflictError(toTagView(collision), `目标标签已存在：${trimmedNew}`);
+    }
+
+    const hlc = this.clock.tick();
+    const segments = splitTagPath(trimmedNew);
+    const nextLabel = opts.label ?? segments[segments.length - 1] ?? trimmedNew;
+    const nextParent = opts.parent !== undefined
+      ? opts.parent
+      : existing.kind[0] === 'group'
+        ? (segments.length > 1 ? joinTagPath(segments.slice(0, -1)) : null)
+        : null;
+
+    const deletedOld: TagInternal = {
+      ...structuredClone(existing),
+      del: hlc,
+      rev: existing.rev + 1,
+      updated: maxHlc(existing.updated, hlc) ?? hlc,
+    };
+
+    const createdNew: TagInternal = {
+      name: trimmedNew,
+      id: [existing.id[0], hlc],
+      kind: [existing.kind[0], hlc],
+      label: [nextLabel, hlc],
+      parent: [nextParent, hlc],
+      color: [opts.color !== undefined ? opts.color : existing.color[0], hlc],
+      sort: [opts.sort !== undefined ? opts.sort : existing.sort[0], hlc],
+      del: null,
+      rev: opts.keepRev ? existing.rev : Math.max(existing.rev, collision?.rev ?? 0) + 1,
+      updated: hlc,
+    };
+
+    const updatedItemIds: string[] = [];
+    const affectedShardSet = new Set<number>();
+
+    this.tx(() => {
+      this.persistTagTx(deletedOld);
+      this.persistTagTx(createdNew);
+      this.markFileDirtyTx('types');
+
+      for (const item of this.itemsCache.values()) {
+        if (item.mergedInto || isItemDeleted(item)) continue;
+        if (item.g[oldName]?.[0] !== 1) continue;
+        const prevCopy = structuredClone(item);
+        const nextItem = structuredClone(item);
+        nextItem.g[oldName] = [0, hlc];
+        nextItem.g[trimmedNew] = [1, hlc];
+        nextItem.rev = item.rev + 1;
+        nextItem.updated = maxHlc(item.updated, hlc) ?? hlc;
+        this.persistItemTx(nextItem, prevCopy);
+        this.markFileDirtyTx(shardFileName(nextItem.shard));
+        this.itemsCache.set(nextItem.id, nextItem);
+        updatedItemIds.push(nextItem.id);
+        affectedShardSet.add(nextItem.shard);
+      }
+    });
+
+    this.tagsCache.set(oldName, deletedOld);
+    this.tagsCache.set(trimmedNew, createdNew);
+    return {
+      tag: toTagView(createdNew),
+      updatedItemIds,
+      affectedShards: [...affectedShardSet].sort((a, b) => a - b),
+    };
+  }
+
+  // ───────────── 条目（vault_items）读写 ─────────────
+
+  /** 列出条目（支持 type / tag / q 过滤；🔒 参数只返回 { has: boolean }） */
+  listItems(filter: VaultItemFilter = {}): VaultItemView[] {
+    const typeMap = this.typeDefMap();
+    const qLower = filter.q?.trim().toLowerCase() ?? '';
+    const out: VaultItemView[] = [];
+
+    for (const rec of this.itemsCache.values()) {
+      if (!filter.includeDeleted && (rec.mergedInto || isItemDeleted(rec))) continue;
+      const view = this.toItemView(rec);
+      if (filter.type && !view.types.includes(filter.type)) continue;
+      if (filter.tag && !view.tags.includes(filter.tag)) continue;
+      if (qLower && !this.matchesQuery(view, qLower, typeMap)) continue;
+      out.push(view);
+    }
+    return out;
+  }
+
+  private matchesQuery(view: VaultItemView, qLower: string, typeMap: Map<string, VaultTypeDef>): boolean {
+    if (view.title.toLowerCase().includes(qLower)) return true;
+    if (view.note.toLowerCase().includes(qLower)) return true;
+    for (const tag of view.tags) {
+      if (tag.toLowerCase().includes(qLower)) return true;
+    }
+    for (const typeKey of view.types) {
+      if (typeKey.toLowerCase().includes(qLower)) return true;
+      const def = typeMap.get(typeKey);
+      if (def?.label.toLowerCase().includes(qLower)) return true;
+      if (def?.aliases) {
+        for (const alias of def.aliases) {
+          if (alias.toLowerCase().includes(qLower)) return true;
+        }
+      }
+    }
+    for (const [pkey, val] of Object.entries(view.params)) {
+      if (isParamKeySensitive(pkey, typeMap)) continue;
+      if (val && typeof val === 'object' && !Array.isArray(val)) continue;
+      if (Array.isArray(val)) {
+        for (const item of val) {
+          if (String(item ?? '').toLowerCase().includes(qLower)) return true;
+        }
+      } else if (val !== undefined && val !== null) {
+        if (String(val).toLowerCase().includes(qLower)) return true;
+      }
+    }
+    for (const cf of Object.values(view.custom)) {
+      if (cf.name.toLowerCase().includes(qLower)) return true;
+      if (!cf.sensitive && typeof cf.value === 'string' && cf.value.toLowerCase().includes(qLower)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  getItem(id: string, opts: { includeDeleted?: boolean } = {}): VaultItemView | null {
+    const rec = this.itemsCache.get(id);
+    if (!rec) return null;
+    if (!opts.includeDeleted && (rec.mergedInto || isItemDeleted(rec))) return null;
+    return this.toItemView(rec);
+  }
+
+  getItemShard(id: string): number {
+    return this.itemsCache.get(id)?.shard ?? computeItemShard(id, this.shards);
+  }
+
+  /**
+   * 仅限内部入口调用：解封某条目的单个敏感参数或敏感自定义字段，用完即弃。
+   * 对非敏感参数也返回其字符串值（找不到返回 null）。
+   */
+  revealParam(id: string, key: string): string | null {
+    const rec = this.itemsCache.get(id);
+    if (!rec || rec.mergedInto || isItemDeleted(rec)) return null;
+    const pEntry = rec.p[key];
+    if (pEntry !== undefined) {
+      const val = pEntry[0];
+      if (val === null || val === undefined) return null;
+      if (typeof val === 'string' && isSealedValue(val)) {
+        return unsealFieldValue(this.key, id, key, val);
+      }
+      return String(val);
+    }
+    const xEntry = rec.x?.[key];
+    if (xEntry?.[0]) {
+      const cf = xEntry[0];
+      if (!cf.value) return null;
+      if (cf.sensitive || isSealedValue(cf.value)) {
+        return unsealFieldValue(this.key, id, key, cf.value);
+      }
+      return cf.value;
+    }
+    return null;
+  }
+
+  /**
+   * 写入或更新一条条目：
+   * - 敏感参数必须经 opts.secrets 传入，写入前立即用 vf1: 密封；
+   * - 支持 expectedRev 乐观锁、hlcOverride、initialRev、local 本机字段。
+   */
+  putItem(
+    id: string,
+    patch: VaultItemPatch,
+    opts: VaultPutItemOptions = {},
+  ): { item: VaultItemView; syncedChanged: boolean; shard: number } {
+    if (!id.trim()) throw new Error('条目 id 不能为空');
+    const existing = this.itemsCache.get(id) ?? null;
+
+    if (opts.expectedRev !== undefined) {
+      if (!existing || existing.rev !== opts.expectedRev) {
+        throw new VaultConflictError(existing ? this.toItemView(existing) : null);
       }
     }
 
-    if (opts.localFields) {
-      for (const [k, v] of Object.entries(opts.localFields)) {
-        if (v === undefined) delete nextL[k];
-        else nextL[k] = structuredClone(v);
-      }
-    }
+    const typeMap = this.typeDefMap();
+    const prevCopy: ItemInternal | null = existing ? structuredClone(existing) : null;
+    const nextF: Record<string, FieldEntry> = existing ? structuredClone(existing.f) : {};
+    const nextT: Record<string, FlagEntry> = existing ? structuredClone(existing.t) : {};
+    const nextG: Record<string, FlagEntry> = existing ? structuredClone(existing.g) : {};
+    const nextP: Record<string, FieldEntry> = existing ? structuredClone(existing.p) : {};
+    const nextX: Record<string, FieldEntry<CustomFieldValue | null>> = existing?.x ? structuredClone(existing.x) : {};
+    const nextU: Record<string, FieldEntry> = existing?.u ? structuredClone(existing.u) : {};
+    const nextL: Record<string, unknown> = existing?.l ? structuredClone(existing.l) : {};
 
-    // 如果之前处于已删除状态且本次有写入，需要保证至少有一个字段 HLC > del 才能复活
-    if (existing && isRecordDeleted(existing) && syncedChanged) {
-      const h = getHlc();
-      for (const k of Object.keys(nextF)) {
-        if (nextF[k] && nextF[k]![1] < h) {
-          nextF[k] = [nextF[k]![0], h];
+    let syncedChanged = !existing;
+    let hlcUsed: string | null = null;
+    const getHlc = () => {
+      if (!hlcUsed) {
+        hlcUsed = opts.hlcOverride ?? this.clock.tick();
+        if (opts.hlcOverride) this.clock.observe(opts.hlcOverride);
+      }
+      return hlcUsed;
+    };
+
+    // 1. 基础字段 f（title / note）
+    if (patch.f) {
+      for (const [k, v] of Object.entries(patch.f)) {
+        if (k !== 'title' && k !== 'note') continue;
+        if (v === undefined) continue;
+        const prev = nextF[k];
+        if (!prev || canonicalJson(prev[0]) !== canonicalJson(v)) {
+          nextF[k] = [v, getHlc()];
+          syncedChanged = true;
         }
       }
     }
 
-    const updated = recordMaxHlc({ f: nextF, del: existing?.del ?? null }) ?? getHlc();
-    const nextRec: VaultRecordInternal = {
-      cat,
+    // 2. 类型集合 t
+    if (patch.t) {
+      for (const [k, v] of Object.entries(patch.t)) {
+        const flag: 0 | 1 = v ? 1 : 0;
+        const prev = nextT[k];
+        if (!prev || prev[0] !== flag) {
+          nextT[k] = [flag, getHlc()];
+          syncedChanged = true;
+        }
+      }
+    }
+
+    // 3. 标签集合 g
+    if (patch.g) {
+      for (const [k, v] of Object.entries(patch.g)) {
+        const flag: 0 | 1 = v ? 1 : 0;
+        const prev = nextG[k];
+        if (!prev || prev[0] !== flag) {
+          nextG[k] = [flag, getHlc()];
+          syncedChanged = true;
+        }
+      }
+    }
+
+    // 4. 非敏感参数 p
+    if (patch.p) {
+      for (const [pkey, val] of Object.entries(patch.p)) {
+        if (val === undefined) continue;
+        if (isParamKeySensitive(pkey, typeMap)) {
+          throw new Error(`敏感参数 ${pkey} 必须通过 secrets 通道写入`);
+        }
+        const prev = nextP[pkey];
+        if (!prev || canonicalJson(prev[0]) !== canonicalJson(val)) {
+          nextP[pkey] = [structuredClone(val), getHlc()];
+          syncedChanged = true;
+        }
+      }
+    }
+
+    // 5. 自定义字段 x
+    const consumedSecrets = new Set<string>();
+    if (patch.x) {
+      for (const [xid, spec] of Object.entries(patch.x)) {
+        if (spec === null) {
+          const prev = nextX[xid];
+          if (prev && prev[0] !== null) {
+            nextX[xid] = [null, getHlc()];
+            syncedChanged = true;
+          }
+          continue;
+        }
+        const prevVal = nextX[xid]?.[0] ?? null;
+        const sensitive = Boolean(spec.sensitive ?? prevVal?.sensitive);
+        let storedValue: string;
+        if (sensitive) {
+          if (opts.secrets && Object.prototype.hasOwnProperty.call(opts.secrets, xid)) {
+            consumedSecrets.add(xid);
+            const rawSecret = opts.secrets[xid];
+            storedValue = rawSecret ? sealFieldValue(this.key, id, xid, rawSecret) : '';
+          } else if (prevVal?.sensitive && isSealedValue(prevVal.value)) {
+            storedValue = prevVal.value;
+          } else if (spec.value !== undefined && spec.value !== '') {
+            throw new Error(`敏感自定义字段 ${xid} 必须通过 secrets 通道写入`);
+          } else {
+            storedValue = '';
+          }
+        } else {
+          storedValue = spec.value ?? prevVal?.value ?? '';
+        }
+        const nextVal: CustomFieldValue = sensitive
+          ? { name: spec.name, value: storedValue, sensitive: true }
+          : { name: spec.name, value: storedValue };
+        if (!prevVal || canonicalJson(prevVal) !== canonicalJson(nextVal)) {
+          nextX[xid] = [nextVal, getHlc()];
+          syncedChanged = true;
+        }
+      }
+    }
+
+    // 6. 敏感值通道 opts.secrets（参数或已有敏感自定义字段）
+    if (opts.secrets) {
+      for (const [skey, plain] of Object.entries(opts.secrets)) {
+        if (consumedSecrets.has(skey)) continue;
+        if (plain === undefined) continue;
+
+        // 若是已有自定义字段
+        if (nextX[skey]?.[0]) {
+          const prevCf = nextX[skey]![0]!;
+          const sealed = plain ? sealFieldValue(this.key, id, skey, plain) : '';
+          nextX[skey] = [{ name: prevCf.name, value: sealed, sensitive: true }, getHlc()];
+          syncedChanged = true;
+          continue;
+        }
+
+        // 参数键
+        if (plain === null || plain === '') {
+          const prev = nextP[skey];
+          if (!prev || prev[0] !== null) {
+            nextP[skey] = [null, getHlc()];
+            syncedChanged = true;
+          }
+        } else {
+          const normalized = skey === 'otp.seed' ? normalizeOtpSeed(plain) : plain;
+          // 如果与已有解封明文相同则跳过，避免无意义重密封与写历史
+          let unchanged = false;
+          const prev = nextP[skey];
+          if (prev && typeof prev[0] === 'string' && isSealedValue(prev[0])) {
+            try {
+              if (unsealFieldValue(this.key, id, skey, prev[0]) === normalized) {
+                unchanged = true;
+              }
+            } catch {
+              // 原值损坏则重密封覆盖
+            }
+          }
+          if (!unchanged) {
+            nextP[skey] = [sealFieldValue(this.key, id, skey, normalized), getHlc()];
+            syncedChanged = true;
+          }
+        }
+      }
+    }
+
+    // 7. 界面字段 u
+    if (patch.u) {
+      for (const [k, v] of Object.entries(patch.u)) {
+        if (v === undefined) continue;
+        const prev = nextU[k];
+        if (!prev || canonicalJson(prev[0]) !== canonicalJson(v)) {
+          nextU[k] = [structuredClone(v), getHlc()];
+          syncedChanged = true;
+        }
+      }
+    }
+
+    // 8. 本机字段 l（不标脏、不写历史）
+    if (opts.local) {
+      for (const [k, v] of Object.entries(opts.local)) {
+        if (v === undefined) delete nextL[k];
+        else nextL[k] = structuredClone(v);
+      }
+    }
+
+    // 如果之前已删除且本次有同步字段变更，推进全部内容 HLC 使条目复活
+    if (existing && isItemDeleted(existing) && syncedChanged) {
+      const h = getHlc();
+      const bump = <T,>(m: Record<string, FieldEntry<T>>) => {
+        for (const k of Object.keys(m)) {
+          if (m[k] && m[k]![1] < h) m[k] = [m[k]![0], h];
+        }
+      };
+      bump(nextF);
+      bump(nextT);
+      bump(nextG);
+      bump(nextP);
+      bump(nextX);
+      bump(nextU);
+    }
+
+    const shard = existing?.shard ?? computeItemShard(id, this.shards);
+    const updated = itemMaxHlc({
+      f: nextF,
+      t: nextT,
+      g: nextG,
+      p: nextP,
+      x: nextX,
+      u: nextU,
+      del: existing?.del ?? null,
+    }) ?? getHlc();
+
+    const nextRec: ItemInternal = {
       id,
       f: nextF,
+      t: nextT,
+      g: nextG,
+      p: nextP,
+      ...(Object.keys(nextX).length > 0 ? { x: nextX } : {}),
+      ...(Object.keys(nextU).length > 0 ? { u: nextU } : {}),
       ...(existing?.c ? { c: structuredClone(existing.c) } : {}),
       ...(Object.keys(nextL).length > 0 ? { l: nextL } : {}),
       del: existing?.del ?? null,
       mergedInto: null,
       nk: null,
-      rev: (existing?.rev ?? 0) + 1,
+      shard,
+      rev: existing ? (opts.keepRev ? existing.rev : existing.rev + 1) : (opts.initialRev ?? 1),
       updated,
     };
-    nextRec.nk = this.computeNk(cat, nextRec);
+    nextRec.nk = this.computeNkColumn(nextRec);
 
     this.tx(() => {
-      this.persistRecordTx(nextRec, syncedChanged ? prevCopy : null);
-      if (syncedChanged) this.markFileDirtyTx(category.file);
+      this.persistItemTx(nextRec, syncedChanged ? prevCopy : null);
+      if (syncedChanged) this.markFileDirtyTx(shardFileName(shard));
     });
-    this.catMap(cat).set(id, nextRec);
+    this.itemsCache.set(id, nextRec);
 
-    return { record: toView(nextRec, category), syncedChanged };
+    return { item: this.toItemView(nextRec), syncedChanged, shard };
   }
 
-  /** 软删除（打墓碑进入回收站） */
-  delete(cat: string, id: string, opts: { expectedRev?: number; hlcOverride?: string } = {}): VaultRecordView {
-    const category = this.categories.require(cat);
-    const existing = this.cache.get(cat)?.get(id) ?? null;
-    if (!existing || existing.mergedInto || isRecordDeleted(existing)) {
+  /** 软删除条目（打墓碑进入回收站） */
+  deleteItem(id: string, opts: { expectedRev?: number; hlcOverride?: string } = {}): { item: VaultItemView; shard: number } {
+    const existing = this.itemsCache.get(id) ?? null;
+    if (!existing || existing.mergedInto || isItemDeleted(existing)) {
       if (opts.expectedRev !== undefined) {
-        throw new VaultConflictError(existing ? toView(existing, category) : null);
+        throw new VaultConflictError(existing ? this.toItemView(existing) : null);
       }
-      throw new Error(`记录不存在：${cat}/${id}`);
+      throw new Error(`条目不存在：${id}`);
     }
     if (opts.expectedRev !== undefined && existing.rev !== opts.expectedRev) {
-      throw new VaultConflictError(toView(existing, category));
+      throw new VaultConflictError(this.toItemView(existing));
     }
 
     const prevCopy = structuredClone(existing);
     const delHlc = opts.hlcOverride ?? this.clock.tick();
     if (opts.hlcOverride) this.clock.observe(opts.hlcOverride);
-    const nextRec: VaultRecordInternal = {
+    const nextRec: ItemInternal = {
       ...structuredClone(existing),
       del: delHlc,
       nk: null,
@@ -563,206 +1748,371 @@ export class VaultDb {
     };
 
     this.tx(() => {
-      this.persistRecordTx(nextRec, prevCopy);
-      this.markFileDirtyTx(category.file);
+      this.persistItemTx(nextRec, prevCopy);
+      this.markFileDirtyTx(shardFileName(nextRec.shard));
     });
-    this.catMap(cat).set(id, nextRec);
+    this.itemsCache.set(id, nextRec);
 
-    return toView(nextRec, category);
+    return { item: this.toItemView(nextRec), shard: nextRec.shard };
   }
 
-  /** 从回收站恢复：用新的 HLC 重写全部字段 */
-  restore(cat: string, id: string): VaultRecordView {
-    const category = this.categories.require(cat);
-    const existing = this.cache.get(cat)?.get(id) ?? null;
-    if (!existing || !isRecordDeleted(existing)) {
-      throw new Error(`回收站中未找到记录：${cat}/${id}`);
+  /** 从回收站恢复条目：用新 HLC 重写全部内容字段 */
+  restoreItem(id: string): { item: VaultItemView; shard: number } {
+    const existing = this.itemsCache.get(id) ?? null;
+    if (!existing || !isItemDeleted(existing)) {
+      throw new Error(`回收站中未找到条目：${id}`);
     }
-    if (existing.mergedInto || Object.keys(existing.f).length === 0) {
-      throw new Error('该记录已过期清理或已去重合并，无法恢复');
+    const hasContent =
+      Object.keys(existing.f).length > 0 ||
+      Object.keys(existing.t).length > 0 ||
+      Object.keys(existing.p).length > 0;
+    if (existing.mergedInto || !hasContent) {
+      throw new Error('该条目已过期清理或已去重合并，无法恢复');
     }
 
     const prevCopy = structuredClone(existing);
     const hlc = this.clock.tick();
-    const nextF: Record<string, FieldEntry> = {};
-    for (const [k, entry] of Object.entries(existing.f)) {
-      nextF[k] = [structuredClone(entry[0]), hlc];
-    }
-    const nextRec: VaultRecordInternal = {
+    const rewrite = <T,>(m?: Record<string, FieldEntry<T>>): Record<string, FieldEntry<T>> => {
+      const out: Record<string, FieldEntry<T>> = {};
+      if (!m) return out;
+      for (const [k, e] of Object.entries(m)) {
+        if (e) out[k] = [structuredClone(e[0]), hlc];
+      }
+      return out;
+    };
+
+    const nextX = rewrite(existing.x);
+    const nextU = rewrite(existing.u);
+    const nextRec: ItemInternal = {
       ...structuredClone(existing),
-      f: nextF,
+      f: rewrite(existing.f),
+      t: rewrite(existing.t),
+      g: rewrite(existing.g),
+      p: rewrite(existing.p),
+      ...(Object.keys(nextX).length > 0 ? { x: nextX } : {}),
+      ...(Object.keys(nextU).length > 0 ? { u: nextU } : {}),
       nk: null,
       rev: existing.rev + 1,
       updated: maxHlc(existing.updated, hlc) ?? hlc,
     };
-    nextRec.nk = this.computeNk(cat, nextRec);
+    nextRec.nk = this.computeNkColumn(nextRec);
 
     this.tx(() => {
-      this.persistRecordTx(nextRec, prevCopy);
-      this.markFileDirtyTx(category.file);
+      this.persistItemTx(nextRec, prevCopy);
+      this.markFileDirtyTx(shardFileName(nextRec.shard));
     });
-    this.catMap(cat).set(id, nextRec);
+    this.itemsCache.set(id, nextRec);
 
-    return toView(nextRec, category);
+    return { item: this.toItemView(nextRec), shard: nextRec.shard };
   }
 
-  /** 增加计数字段（写入当前设备的计数器桶，合并时各设备取较大值） */
-  incrementCounter(cat: string, id: string, counterField: string, delta = 1): VaultRecordView {
-    const category = this.categories.require(cat);
-    const existing = this.cache.get(cat)?.get(id);
-    if (!existing || existing.mergedInto || isRecordDeleted(existing)) {
-      throw new Error(`记录不存在：${cat}/${id}`);
+  /** 增加使用计数器（c.uses[deviceId] += delta） */
+  incrementCounter(id: string, delta = 1, opts: { keepRev?: boolean } = {}): { item: VaultItemView; shard: number } {
+    const existing = this.itemsCache.get(id);
+    if (!existing || existing.mergedInto || isItemDeleted(existing)) {
+      throw new Error(`条目不存在：${id}`);
     }
     const inc = Math.max(0, Math.floor(delta));
-    if (inc === 0) return toView(existing, category);
+    if (inc === 0) return { item: this.toItemView(existing), shard: existing.shard };
 
     const prevCopy = structuredClone(existing);
     const nextC = existing.c ? structuredClone(existing.c) : {};
-    const bucket = nextC[counterField] ?? {};
+    const bucket = nextC.uses ?? {};
     bucket[this.deviceId] = (bucket[this.deviceId] ?? 0) + inc;
-    nextC[counterField] = bucket;
+    nextC.uses = bucket;
 
-    const nextRec: VaultRecordInternal = {
+    const nextRec: ItemInternal = {
       ...structuredClone(existing),
       c: nextC,
-      rev: existing.rev + 1,
+      rev: opts.keepRev ? existing.rev : existing.rev + 1,
     };
 
     this.tx(() => {
-      this.persistRecordTx(nextRec, prevCopy);
-      this.markFileDirtyTx(category.file);
+      this.persistItemTx(nextRec, prevCopy);
+      this.markFileDirtyTx(shardFileName(nextRec.shard));
     });
-    this.catMap(cat).set(id, nextRec);
+    this.itemsCache.set(id, nextRec);
 
-    return toView(nextRec, category);
+    return { item: this.toItemView(nextRec), shard: nextRec.shard };
   }
 
-  /**
-   * 将远端/对端传入的某类别记录与本地记录合并落盘：
-   * - 推进 HLC 高水位；
-   * - 保留本地 localFields；
-   * - 发生变化的记录写入 history 并递增 rev；
-   * - 返回合并后的完整 wire 列表及本机发生变更的 id 列表。
-   */
-  applyRemoteCategory(
-    cat: string,
-    remoteRecords: readonly VaultWireRecord[],
-    opts: { markDirtyIfLocalDiffers?: boolean } = {},
-  ): { merged: VaultWireRecord[]; changedIds: string[] } {
-    const category = this.categories.require(cat);
-    for (const r of remoteRecords) {
-      const m = recordMaxHlc(r);
+  // ───────────── 导出与远端合并 ─────────────
+
+  exportTypesFile(): { types: VaultWireType[]; tags: VaultWireTag[] } {
+    const types = [...this.typesCache.values()]
+      .map(toWireType)
+      .sort((a, b) => a.key.localeCompare(b.key));
+    const tags = [...this.tagsCache.values()]
+      .map(toWireTag)
+      .sort((a, b) => a.name.localeCompare(b.name));
+    return { types, tags };
+  }
+
+  exportTypesByKeys(typeKeys: readonly string[], tagNames: readonly string[]): { types: VaultWireType[]; tags: VaultWireTag[] } {
+    const types: VaultWireType[] = [];
+    for (const k of typeKeys) {
+      const rec = this.typesCache.get(k);
+      if (rec) types.push(toWireType(rec));
+    }
+    const tags: VaultWireTag[] = [];
+    for (const n of tagNames) {
+      const rec = this.tagsCache.get(n);
+      if (rec) tags.push(toWireTag(rec));
+    }
+    return { types, tags };
+  }
+
+  exportShardItems(shard: number): VaultWireItem[] {
+    const out: VaultWireItem[] = [];
+    for (const rec of this.itemsCache.values()) {
+      if (rec.shard === shard) out.push(toWireItem(rec));
+    }
+    out.sort((a, b) => a.id.localeCompare(b.id));
+    return out;
+  }
+
+  exportItemsByIds(ids: readonly string[]): VaultWireItem[] {
+    const out: VaultWireItem[] = [];
+    for (const id of ids) {
+      const rec = this.itemsCache.get(id);
+      if (rec) out.push(toWireItem(rec));
+    }
+    return out;
+  }
+
+  /** 返回当前非空分片号列表（升序） */
+  nonEmptyShards(): number[] {
+    const set = new Set<number>();
+    for (const rec of this.itemsCache.values()) {
+      set.add(rec.shard);
+    }
+    return [...set].sort((a, b) => a - b);
+  }
+
+  /** 将远端/对端的 types 与 tags 合并进本地 */
+  applyRemoteTypesAndTags(
+    remoteTypes: readonly VaultWireType[],
+    remoteTags: readonly VaultWireTag[],
+  ): {
+    mergedTypes: VaultWireType[];
+    mergedTags: VaultWireTag[];
+    changedTypeKeys: string[];
+    changedTagNames: string[];
+  } {
+    for (const t of remoteTypes) {
+      const m = typeMaxHlc(t);
+      if (m) this.clock.observe(m);
+    }
+    for (const tag of remoteTags) {
+      const m = tagMaxHlc(tag);
       if (m) this.clock.observe(m);
     }
 
-    const map = this.catMap(cat);
-    const localWire = [...map.values()].map(toWire);
-    const merged = mergeCategoryRecords(localWire, remoteRecords, category);
-    const changedIds: string[] = [];
+    const localTypes = [...this.typesCache.values()].map(toWireType);
+    const localTags = [...this.tagsCache.values()].map(toWireTag);
+    const mergedTypes = mergeTypes(localTypes, remoteTypes);
+    const mergedTags = mergeTags(localTags, remoteTags);
+
+    const changedTypeKeys: string[] = [];
+    const changedTagNames: string[] = [];
 
     this.tx(() => {
-      for (const wire of merged) {
-        const existing = map.get(wire.id) ?? null;
-        if (existing && wireRecordsEqual(toWire(existing), wire)) {
-          continue;
-        }
-        changedIds.push(wire.id);
-        const updated = recordMaxHlc(wire) ?? existing?.updated ?? '';
-        const nextRec: VaultRecordInternal = {
-          cat,
-          id: wire.id,
-          f: structuredClone(wire.f),
-          ...(wire.c ? { c: structuredClone(wire.c) } : {}),
-          ...(existing?.l ? { l: structuredClone(existing.l) } : {}),
-          del: wire.del ?? null,
-          mergedInto: wire.mergedInto ?? null,
-          nk: null,
+      for (const wire of mergedTypes) {
+        const existing = this.typesCache.get(wire.key) ?? null;
+        if (existing && wireTypesEqual(toWireType(existing), wire)) continue;
+        changedTypeKeys.push(wire.key);
+        const next: TypeInternal = {
+          ...cloneWireType(wire),
+          builtin: Boolean(wire.builtin || existing?.builtin || BUILTIN_TYPE_MAP.has(wire.key)),
           rev: (existing?.rev ?? 0) + 1,
-          updated,
+          updated: typeMaxHlc(wire) ?? existing?.updated ?? '',
         };
-        nextRec.nk = this.computeNk(cat, nextRec);
-        this.persistRecordTx(nextRec, existing ? structuredClone(existing) : null);
-        map.set(wire.id, nextRec);
+        this.persistTypeTx(next);
+        this.typesCache.set(wire.key, next);
       }
-      if (opts.markDirtyIfLocalDiffers && changedIds.length > 0) {
-        this.markFileDirtyTx(category.file);
+
+      for (const wire of mergedTags) {
+        const existing = this.tagsCache.get(wire.name) ?? null;
+        if (existing && wireTagsEqual(toWireTag(existing), wire)) continue;
+        changedTagNames.push(wire.name);
+        const next: TagInternal = {
+          ...cloneWireTag(wire),
+          rev: (existing?.rev ?? 0) + 1,
+          updated: tagMaxHlc(wire) ?? existing?.updated ?? '',
+        };
+        this.persistTagTx(next);
+        this.tagsCache.set(wire.name, next);
       }
     });
 
-    return { merged, changedIds };
+    // 确保内置类型始终保有最新参数并集
+    this.ensureBuiltinTypes();
+
+    return {
+      mergedTypes: this.exportTypesFile().types,
+      mergedTags: this.exportTypesFile().tags,
+      changedTypeKeys,
+      changedTagNames,
+    };
+  }
+
+  /**
+   * 将远端/对端的条目集合与本地全量条目合并（含跨分片自然键去重）：
+   * 保留本机字段 l，发生变化的条目写 history 并递增 rev。
+   */
+  applyRemoteItems(
+    remoteItems: readonly VaultWireItem[],
+    opts: { markDirtyIfLocalDiffers?: boolean } = {},
+  ): { changedIds: string[]; affectedShards: number[] } {
+    for (const r of remoteItems) {
+      const m = itemMaxHlc(r);
+      if (m) this.clock.observe(m);
+    }
+
+    const localAll = [...this.itemsCache.values()].map(toWireItem);
+    const mergedAll = mergeItems(localAll, remoteItems, {
+      getNaturalKeys: (item) => this.computeNaturalKeysForWire(item),
+      resealSecret: this.resealForMerge,
+    });
+
+    const changedIds: string[] = [];
+    const affectedShardSet = new Set<number>();
+
+    this.tx(() => {
+      for (const wire of mergedAll) {
+        const existing = this.itemsCache.get(wire.id) ?? null;
+        if (existing && wireItemsEqual(toWireItem(existing), wire)) continue;
+        changedIds.push(wire.id);
+        const shard = existing?.shard ?? computeItemShard(wire.id, this.shards);
+        affectedShardSet.add(shard);
+        const nextRec: ItemInternal = {
+          ...cloneWireItem(wire),
+          ...(existing?.l ? { l: structuredClone(existing.l) } : {}),
+          nk: null,
+          shard,
+          rev: (existing?.rev ?? 0) + 1,
+          updated: itemMaxHlc(wire) ?? existing?.updated ?? '',
+        };
+        nextRec.nk = this.computeNkColumn(nextRec);
+        this.persistItemTx(nextRec, existing ? structuredClone(existing) : null);
+        this.itemsCache.set(wire.id, nextRec);
+        if (opts.markDirtyIfLocalDiffers) {
+          this.markFileDirtyTx(shardFileName(shard));
+        }
+      }
+    });
+
+    return {
+      changedIds,
+      affectedShards: [...affectedShardSet].sort((a, b) => a - b),
+    };
+  }
+
+  /** 对本地全部活跃条目执行一次自然键去重（如批量迁移完成后调用） */
+  dedupeLocalItems(): { changedIds: string[]; affectedShards: number[] } {
+    return this.applyRemoteItems([], { markDirtyIfLocalDiffers: true });
   }
 
   // ───────────── 历史与回收站 ─────────────
 
-  /** 获取某条记录的历史版本列表（只返回变化的字段名和时间，绝不返回秘密值） */
-  getHistory(cat: string, id: string): VaultHistoryItem[] {
+  /** 获取某条目的历史版本（只返回变化的字段名和时间，绝不返回任何值） */
+  getHistory(id: string): VaultHistoryItem[] {
     const rows = this.db
-      .prepare('SELECT seq, body, at FROM history WHERE cat = ? AND id = ? ORDER BY seq ASC')
-      .all(cat, id) as Array<{ seq: number; body: Uint8Array; at: string }>;
+      .prepare('SELECT seq, body, at FROM history WHERE id = ? ORDER BY seq ASC')
+      .all(id) as Array<{ seq: number; body: Uint8Array; at: string }>;
 
-    let prevFields: Record<string, FieldEntry> = {};
+    const snapshotMap = (body: StoredItemBody): Record<string, unknown> => {
+      const flat: Record<string, unknown> = {};
+      for (const [k, e] of Object.entries(body.f ?? {})) flat[k] = e?.[0];
+      for (const [k, e] of Object.entries(body.t ?? {})) flat[`type:${k}`] = e?.[0];
+      for (const [k, e] of Object.entries(body.g ?? {})) flat[`tag:${k}`] = e?.[0];
+      for (const [k, e] of Object.entries(body.p ?? {})) flat[k] = e?.[0];
+      for (const [k, e] of Object.entries(body.x ?? {})) flat[`custom:${k}`] = e?.[0];
+      for (const [k, e] of Object.entries(body.u ?? {})) flat[`ui:${k}`] = e?.[0];
+      if (body.c) flat.uses = sumCounter(body.c, 'uses');
+      return flat;
+    };
+
+    let prevFlat: Record<string, unknown> = {};
     const asc: VaultHistoryItem[] = [];
     for (const row of rows) {
       const buf = Buffer.isBuffer(row.body) ? row.body : Buffer.from(row.body);
-      const parsed = JSON.parse(decryptDbBody(this.key, cat, id, buf)) as VaultStoredBody;
-      const curFields = parsed.f ?? {};
-      const keys = new Set<string>([...Object.keys(prevFields), ...Object.keys(curFields)]);
+      const parsed = JSON.parse(decryptDbBody(this.key, 'item', id, buf)) as StoredItemBody;
+      const curFlat = snapshotMap(parsed);
+      const keys = new Set<string>([...Object.keys(prevFlat), ...Object.keys(curFlat)]);
       const changed: string[] = [];
       for (const k of [...keys].sort()) {
-        const a = prevFields[k];
-        const b = curFields[k];
-        if (!a || !b || canonicalJson(a[0]) !== canonicalJson(b[0])) {
+        if (canonicalJson(prevFlat[k]) !== canonicalJson(curFlat[k])) {
           changed.push(k);
         }
       }
       asc.push({ seq: Number(row.seq), at: row.at, fields: changed });
-      prevFields = curFields;
+      prevFlat = curFlat;
     }
     return asc.reverse();
   }
 
-  /** 列出回收站中的记录（已软删除、未过 30 天清理、非去重合并墓碑） */
+  /** 列出回收站条目（已软删除、未过 30 天清理、非去重合并墓碑） */
   listTrash(): VaultTrashItem[] {
     const items: VaultTrashItem[] = [];
-    for (const [cat, map] of this.cache.entries()) {
-      const category = this.categories.get(cat);
-      for (const rec of map.values()) {
-        if (!isRecordDeleted(rec) || rec.mergedInto) continue;
-        if (Object.keys(rec.f).length === 0) continue;
-        const delMs = hlcMs(rec.del);
-        const deletedAt = delMs > 0 ? new Date(delMs).toISOString() : '';
-        const purgeAt = delMs > 0 ? new Date(delMs + TRASH_RETENTION_MS).toISOString() : '';
-        const fields = extractFields(rec);
-        const label = category?.label ? category.label(fields) : rec.id;
-        items.push({ cat, id: rec.id, label, deletedAt, purgeAt });
-      }
+    for (const rec of this.itemsCache.values()) {
+      if (!isItemDeleted(rec) || rec.mergedInto) continue;
+      const hasContent =
+        Object.keys(rec.f).length > 0 ||
+        Object.keys(rec.t).length > 0 ||
+        Object.keys(rec.p).length > 0;
+      if (!hasContent) continue;
+      const delMs = hlcMs(rec.del);
+      const deletedAt = delMs > 0 ? new Date(delMs).toISOString() : '';
+      const purgeAt = delMs > 0 ? new Date(delMs + TRASH_RETENTION_MS).toISOString() : '';
+      const title = typeof rec.f.title?.[0] === 'string' && rec.f.title[0].trim() ? rec.f.title[0].trim() : rec.id;
+      items.push({
+        id: rec.id,
+        types: extractActiveTypes(rec),
+        label: title,
+        deletedAt,
+        purgeAt,
+      });
     }
     items.sort((a, b) => b.deletedAt.localeCompare(a.deletedAt));
     return items;
   }
 
-  /** 清理超过 30 天的回收站记录：清空字段与本机字段，只保留墓碑（id 和 del） */
+  /** 清理超过 30 天的回收站条目：清空所有字段只留墓碑（id 和 del） */
   purgeExpiredTrash(nowMs: number = this.nowFn().getTime()): number {
     let purged = 0;
     this.tx(() => {
-      for (const map of this.cache.values()) {
-        for (const rec of map.values()) {
-          if (!isRecordDeleted(rec)) continue;
-          if (Object.keys(rec.f).length === 0 && !rec.c && !rec.l) continue;
-          const delMs = hlcMs(rec.del);
-          if (delMs <= 0 || nowMs - delMs < TRASH_RETENTION_MS) continue;
-          const nextRec: VaultRecordInternal = {
-            ...rec,
-            f: {},
-            nk: null,
-            rev: rec.rev + 1,
-          };
-          delete nextRec.c;
-          delete nextRec.l;
-          this.persistRecordTx(nextRec, null);
-          map.set(rec.id, nextRec);
-          purged++;
-        }
+      for (const rec of this.itemsCache.values()) {
+        if (!isItemDeleted(rec)) continue;
+        const hasAny =
+          Object.keys(rec.f).length > 0 ||
+          Object.keys(rec.t).length > 0 ||
+          Object.keys(rec.g).length > 0 ||
+          Object.keys(rec.p).length > 0 ||
+          Boolean(rec.x && Object.keys(rec.x).length > 0) ||
+          Boolean(rec.u && Object.keys(rec.u).length > 0) ||
+          Boolean(rec.c) ||
+          Boolean(rec.l);
+        if (!hasAny) continue;
+        const delMs = hlcMs(rec.del);
+        if (delMs <= 0 || nowMs - delMs < TRASH_RETENTION_MS) continue;
+
+        const nextRec: ItemInternal = {
+          id: rec.id,
+          f: {},
+          t: {},
+          g: {},
+          p: {},
+          del: rec.del,
+          mergedInto: rec.mergedInto ?? null,
+          nk: null,
+          shard: rec.shard,
+          rev: rec.rev + 1,
+          updated: rec.updated,
+        };
+        this.persistItemTx(nextRec, null);
+        this.itemsCache.set(rec.id, nextRec);
+        purged++;
       }
     });
     return purged;
@@ -796,9 +2146,24 @@ export class VaultDb {
     };
   }
 
+  /** 返回所有需要展示的文件状态：'types' + 已存在记录的 'items-NN'（含 sync_files 中已跟踪的分片） */
   listSyncFiles(): VaultFileStatus[] {
-    const files = this.categories.files();
-    return files.map((file) => {
+    const fileSet = new Set<string>(['types']);
+    for (const s of this.nonEmptyShards()) {
+      fileSet.add(shardFileName(s));
+    }
+    const rows = this.db.prepare('SELECT file FROM sync_files').all() as Array<{ file: string }>;
+    for (const r of rows) {
+      fileSet.add(r.file);
+    }
+
+    const ordered = [...fileSet].sort((a, b) => {
+      if (a === 'types') return -1;
+      if (b === 'types') return 1;
+      return a.localeCompare(b);
+    });
+
+    return ordered.map((file) => {
       const row = this.getSyncFile(file);
       return {
         file,
@@ -841,15 +2206,19 @@ export class VaultDb {
 
   markAllFilesDirty(): void {
     this.tx(() => {
-      for (const file of this.categories.files()) {
-        this.markFileDirtyTx(file);
+      this.markFileDirtyTx('types');
+      for (const s of this.nonEmptyShards()) {
+        this.markFileDirtyTx(shardFileName(s));
+      }
+      const rows = this.db.prepare('SELECT file FROM sync_files').all() as Array<{ file: string }>;
+      for (const r of rows) {
+        this.markFileDirtyTx(r.file);
       }
     });
   }
 
   // ───────────── 每日快照（VACUUM INTO，保留 30 天） ─────────────
 
-  /** 检查并创建当日加密快照，同时清理超过 30 天的旧快照 */
   ensureDailySnapshot(nowDate: Date = this.nowFn()): { created: boolean; path: string; pruned: number } {
     const today = formatUtcDate(nowDate);
     const snapshotsDir = path.join(path.dirname(this.dbPath), 'snapshots');
@@ -867,7 +2236,6 @@ export class VaultDb {
       created = true;
     }
 
-    // 删除超过 30 天的快照
     const todayMs = parseUtcDateMs(today) ?? nowDate.getTime();
     const cutoffMs = todayMs - SNAPSHOT_RETENTION_DAYS * 24 * 60 * 60 * 1000;
     let pruned = 0;
@@ -894,3 +2262,5 @@ export class VaultDb {
     this.db.close();
   }
 }
+
+export { normalizeParamKind };

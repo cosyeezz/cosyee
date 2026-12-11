@@ -102,7 +102,7 @@ export function useTwoFaStore({
       setSyncing(!!next.sync.syncing);
     } catch (e) {
       if (seq !== seqRef.current) return;
-      setError(e instanceof Error ? e.message : '加载两步验证数据失败');
+      setError(e instanceof Error ? e.message : '加载动态验证码数据失败');
     } finally {
       if (seq === seqRef.current) setLoading(false);
     }

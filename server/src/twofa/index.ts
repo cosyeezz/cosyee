@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { cosyeeHome } from '../paths.js';
-import { defaultCategories, formatHlc, type VaultService } from '../vault/index.js';
+import { formatHlc, joinTagPath, type VaultService } from '../vault/index.js';
 import { HttpError } from '../workspaces.js';
 import { decryptSnapshot, decodeKey, encodeKey, encryptSnapshot, generateKey } from './crypto.js';
 import { TwoFaDb } from './db.js';
@@ -23,9 +23,8 @@ import {
   type TwoFaUsage,
 } from './types.js';
 import {
-  VAULT_CAT_2FA_ENTRY,
-  VAULT_CAT_2FA_GROUP,
-  VAULT_CAT_2FA_TAG,
+  VAULT_TYPE_LOGIN,
+  VAULT_TYPE_OTP,
   VaultTwoFaStore,
 } from './vaultStore.js';
 
@@ -238,8 +237,8 @@ export class TwoFaService {
     this.vault = opts.vault ?? null;
     if (this.vault) {
       this.unsubVaultEnabled = this.vault.onEnabled(() => this.onVaultEnabled());
-      this.unsubVaultChange = this.vault.onChange((cat, _ids, origin) => {
-        if (cat.startsWith('2fa.') && origin === 'remote') {
+      this.unsubVaultChange = this.vault.onChange((kind, _ids, origin) => {
+        if ((kind === 'item' || kind === 'tag') && origin === 'remote') {
           this.notify();
         }
       });
@@ -296,91 +295,177 @@ export class TwoFaService {
       // 2. 若配置过旧同步且能拿到旧密钥，先只读拉取一次旧仓库合并到本地（绝不回写旧仓库）
       await this.pullLegacyRemoteReadOnly();
 
-      // 3. 将本地快照与使用计数写入 vault（幂等：跳过同 id 或同自然键的已有条目）
+      // 3. 将本地快照与使用计数写入 vault（按类型模型映射：login+otp 条目 + vault_tags 分组/标签）
       const snap = this.db.exportSnapshot();
       const usageMap = this.db.getUsageMap();
-      const entryCat = defaultCategories.get(VAULT_CAT_2FA_ENTRY);
 
-      const existingGroupIds = new Set(vault.list(VAULT_CAT_2FA_GROUP, { includeDeleted: true }).map((r) => r.id));
-      for (const g of snap.groups) {
+      const existingVaultTags = vault.listTags({ includeDeleted: true });
+      const existingGroupIds = new Set<string>();
+      const existingTagIds = new Set<string>();
+      const existingActiveByName = new Map<string, { id: string; kind: 'tag' | 'group' }>();
+      const allGroupPaths = new Set<string>();
+      const tagNameById = new Map<string, string>();
+      for (const vt of existingVaultTags) {
+        if (vt.kind === 'group') {
+          existingGroupIds.add(vt.id);
+          if (!vt.del) allGroupPaths.add(vt.name);
+        } else {
+          existingTagIds.add(vt.id);
+          tagNameById.set(vt.id, vt.name);
+        }
+        if (!vt.del) {
+          existingActiveByName.set(vt.name, { id: vt.id, kind: vt.kind });
+        }
+      }
+
+      // 3.1 迁移分组：按祖先到后代拓扑顺序计算转义路径并写入 vault_tags(kind='group')
+      const legacyGroupById = new Map(snap.groups.map((g) => [g.id, g]));
+      const computeLegacyGroupSegments = (groupId: string): string[] => {
+        const segs: string[] = [];
+        const seen = new Set<string>();
+        let cur: string | null = groupId;
+        while (cur && !seen.has(cur)) {
+          seen.add(cur);
+          const g = legacyGroupById.get(cur);
+          if (!g) break;
+          segs.unshift(g.name);
+          cur = g.parentId;
+        }
+        return segs;
+      };
+      const sortedGroups = [...snap.groups].sort(
+        (a, b) => computeLegacyGroupSegments(a.id).length - computeLegacyGroupSegments(b.id).length,
+      );
+
+      const groupPathById = new Map<string, string>();
+      for (const g of sortedGroups) {
+        const segs = computeLegacyGroupSegments(g.id);
+        const groupPath = joinTagPath(segs.length > 0 ? segs : [g.name]);
+        const parentPath = segs.length > 1 ? joinTagPath(segs.slice(0, -1)) : null;
+        groupPathById.set(g.id, groupPath);
+        if (!g.deletedAt) allGroupPaths.add(groupPath);
+
         if (existingGroupIds.has(g.id)) continue;
+        // 若远端已存在同名活跃分组，复用该分组路径避免覆盖更新的远端定义
+        const hit = existingActiveByName.get(groupPath);
+        if (hit && hit.kind === 'group') continue;
+
         const updatedHlc = this.legacyHlc(g.updatedAt, 0);
-        vault.put(
-          VAULT_CAT_2FA_GROUP,
-          g.id,
-          { parentId: g.parentId, name: g.name, sort: g.sort, updatedAt: g.updatedAt },
-          { hlcOverride: updatedHlc },
+        vault.putTag(
+          groupPath,
+          {
+            id: g.id,
+            kind: 'group',
+            label: g.name,
+            parent: parentPath,
+            color: null,
+            sort: g.sort,
+          },
+          { hlcOverride: updatedHlc, initialRev: g.version },
         );
+        if (!g.deletedAt) {
+          existingActiveByName.set(groupPath, { id: g.id, kind: 'group' });
+        }
         if (g.deletedAt) {
           const delMs = Math.max(Date.parse(g.deletedAt) || 0, Date.parse(g.updatedAt) || 0);
           const delHlc = formatHlc(delMs > 0 ? delMs : this.nowFn().getTime(), 1, 'legacy');
-          vault.delete(VAULT_CAT_2FA_GROUP, g.id, { hlcOverride: delHlc });
+          vault.deleteTag(groupPath, { hlcOverride: delHlc });
         }
       }
 
-      const existingTagIds = new Set(vault.list(VAULT_CAT_2FA_TAG, { includeDeleted: true }).map((r) => r.id));
+      // 3.2 迁移标签：若普通标签与任一分组路径同名，改名为「<名>（标签）」，保留原 id 与颜色
       for (const t of snap.tags) {
         if (existingTagIds.has(t.id)) continue;
+        let targetName = t.name;
+        if (allGroupPaths.has(targetName)) {
+          targetName = `${t.name}（标签）`;
+        }
+        tagNameById.set(t.id, targetName);
+
+        const hit = existingActiveByName.get(targetName);
+        if (hit && hit.kind === 'tag') continue;
+
         const updatedHlc = this.legacyHlc(t.updatedAt, 0);
-        vault.put(
-          VAULT_CAT_2FA_TAG,
-          t.id,
-          { name: t.name, color: t.color, updatedAt: t.updatedAt },
-          { hlcOverride: updatedHlc },
+        vault.putTag(
+          targetName,
+          {
+            id: t.id,
+            kind: 'tag',
+            label: targetName,
+            parent: null,
+            color: t.color,
+            sort: 0,
+          },
+          { hlcOverride: updatedHlc, initialRev: t.version },
         );
+        if (!t.deletedAt) {
+          existingActiveByName.set(targetName, { id: t.id, kind: 'tag' });
+        }
         if (t.deletedAt) {
           const delMs = Math.max(Date.parse(t.deletedAt) || 0, Date.parse(t.updatedAt) || 0);
           const delHlc = formatHlc(delMs > 0 ? delMs : this.nowFn().getTime(), 1, 'legacy');
-          vault.delete(VAULT_CAT_2FA_TAG, t.id, { hlcOverride: delHlc });
+          vault.deleteTag(targetName, { hlcOverride: delHlc });
         }
       }
 
-      const existingEntriesAll = vault.list(VAULT_CAT_2FA_ENTRY, { includeDeleted: true });
-      const existingEntryIds = new Set(existingEntriesAll.map((r) => r.id));
-      const existingEntryNks = new Set<string>();
-      for (const r of existingEntriesAll) {
-        if (r.deleted) continue;
-        const nk = entryCat?.naturalKey?.(r.fields);
-        if (nk) existingEntryNks.add(nk);
-      }
-
+      // 3.3 迁移条目：每个条目写入为 login + otp，otp.seed 走 secrets 密封，rev 承接原 version
+      const existingEntryIds = new Set(
+        vault.listItems({ type: VAULT_TYPE_OTP, includeDeleted: true }).map((r) => r.id),
+      );
       for (const e of snap.entries) {
         if (existingEntryIds.has(e.id)) continue;
-        const fields: Record<string, unknown> = {
-          issuer: e.issuer,
-          account: e.account,
-          secret: e.secret,
-          algorithm: e.algorithm,
-          digits: e.digits,
-          period: e.period,
-          groupId: e.groupId,
+        const gMap: Record<string, 0 | 1> = {};
+        if (e.groupId) {
+          const gp = groupPathById.get(e.groupId);
+          if (gp) gMap[gp] = 1;
+        }
+        for (const tid of e.tags) {
+          const tn = tagNameById.get(tid);
+          if (tn) gMap[tn] = 1;
+        }
+        const usage = usageMap[e.id];
+        const uiFields: Record<string, unknown> = {
           pinned: e.pinned,
-          tags: e.tags,
-          note: e.note ?? null,
           sort: e.sort,
           createdAt: e.createdAt,
           updatedAt: e.updatedAt,
         };
-        const usage = usageMap[e.id];
         if (usage?.lastUsedAt) {
-          fields.lastUsedAt = usage.lastUsedAt;
-        }
-        if (!e.deletedAt) {
-          const nk = entryCat?.naturalKey?.(fields);
-          if (nk && existingEntryNks.has(nk)) continue;
-          if (nk) existingEntryNks.add(nk);
+          uiFields.lastUsedAt = usage.lastUsedAt;
         }
         const updatedHlc = this.legacyHlc(e.updatedAt, 0);
-        vault.put(VAULT_CAT_2FA_ENTRY, e.id, fields, { hlcOverride: updatedHlc });
+        vault.putItem(
+          e.id,
+          {
+            f: { title: e.issuer, note: e.note ?? '' },
+            t: { [VAULT_TYPE_LOGIN]: 1, [VAULT_TYPE_OTP]: 1 },
+            g: gMap,
+            p: {
+              'login.username': e.account,
+              'otp.algorithm': e.algorithm,
+              'otp.digits': e.digits,
+              'otp.period': e.period,
+            },
+            u: uiFields,
+          },
+          {
+            secrets: { 'otp.seed': e.secret },
+            hlcOverride: updatedHlc,
+            initialRev: e.version,
+          },
+        );
         if (!e.deletedAt && usage && usage.count > 0) {
-          vault.incrementCounter(VAULT_CAT_2FA_ENTRY, e.id, 'uses', usage.count);
+          vault.incrementCounter(e.id, usage.count, { keepRev: true });
         }
         if (e.deletedAt) {
           const delMs = Math.max(Date.parse(e.deletedAt) || 0, Date.parse(e.updatedAt) || 0);
           const delHlc = formatHlc(delMs > 0 ? delMs : this.nowFn().getTime(), 1, 'legacy');
-          vault.delete(VAULT_CAT_2FA_ENTRY, e.id, { hlcOverride: delHlc });
+          vault.deleteItem(e.id, { hlcOverride: delHlc });
         }
       }
+
+      // 迁移完成后按自然键执行一次本地去重（合并跨设备重复迁移的同种子条目）
+      vault.dedupeLocalItems();
 
       vault.setMeta('migrated_2fa', this.nowIso());
     }

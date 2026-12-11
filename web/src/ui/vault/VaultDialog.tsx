@@ -10,13 +10,12 @@ import { useMorph } from '../motion/morph';
 import { useFocusTrap } from '../sidebar/useFocusTrap';
 import { Icon } from '../icons/Icon';
 import { StatusDot, type StatusDotTone } from '../kit';
-import { relTime, vaultTone } from './vaultTone';
+import { relTime, summarizeVaultFiles, vaultTone } from './vaultTone';
 import './VaultDialog.css';
 
 const msg = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 /** 远端文件名 → 显示名 */
-const FILE_LABELS: Record<string, string> = { '2fa': '两步验证', mail: '邮箱账号' };
 
 /** 恢复码按 '-' 分组显示，4 组一行 */
 function CodeGrid({ code }: { code: string }) {
@@ -222,7 +221,7 @@ export function VaultDialog({ onClose, status: statusProp, initialView = 'main',
         body = (
           <>
             <p className="cz-acct-dlg__text">
-              开启后，两步验证和邮箱登录信息会加密同步到 GitHub 私有仓库 <b>cosyee-vault</b>。密钥只存在本机，GitHub 上只有密文；同一 Tailscale 账号下的其他设备会自动加入。
+              开启后，动态验证码和邮箱登录信息会加密同步到 GitHub 私有仓库 <b>cosyee-vault</b>。密钥只存在本机，GitHub 上只有密文；同一 Tailscale 账号下的其他设备会自动加入。
             </p>
             {status.gh && <Facts rows={[['GitHub 账号', status.gh.login]]} />}
           </>
@@ -275,18 +274,13 @@ export function VaultDialog({ onClose, status: statusProp, initialView = 'main',
           <>
             {rows.length > 0 && <Facts rows={rows} />}
             <ul className="cz-vault-files" aria-label="同步文件">
-              {status.files.map((f) => {
-                const tone: StatusDotTone = f.lastError ? (f.failSince && now - new Date(f.failSince).getTime() >= 86_400_000 ? 'danger' : 'warn') : f.dirty ? 'accent' : 'ok';
-                return (
-                  <li key={f.file} className="cz-vault-file">
-                    <StatusDot tone={tone} />
-                    <span className="cz-vault-file__name">{FILE_LABELS[f.file] ?? f.file}</span>
-                    <span className="cz-vault-file__meta" title={f.lastError}>
-                      {f.lastError ? f.lastError : f.dirty ? '待上传' : relTime(f.lastOkAt, now)}
-                    </span>
-                  </li>
-                );
-              })}
+              {summarizeVaultFiles(status.files, now).map((r) => (
+                <li key={r.key} className="cz-vault-file">
+                  <StatusDot tone={r.tone} />
+                  <span className="cz-vault-file__name">{r.label}</span>
+                  <span className="cz-vault-file__meta" title={r.title}>{r.meta}</span>
+                </li>
+              ))}
             </ul>
           </>
         );
