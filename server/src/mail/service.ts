@@ -8,6 +8,7 @@ import { formatHlc, type VaultService } from '../vault/index.js';
 import { copyMailSettings, HttpError, sanitizeMailSettings } from '../workspaces.js';
 import { MailAi, type MailAiOptions } from './ai.js';
 import { MailCache, matchesCategory } from './cache.js';
+import { MailDigest } from './digest.js';
 import {
   ImapPool,
   MAIL_PRESETS,
@@ -29,8 +30,15 @@ import type {
   MailAccountInput,
   MailAccountTestInput,
   MailAddress,
+  MailArchivedListResponse,
   MailAttachment,
   MailAttachmentDownload,
+  MailBatchRequest,
+  MailBatchResult,
+  MailDigestDetail,
+  MailDigestEvent,
+  MailDigestKind,
+  MailDigestSummary,
   MailListError,
   MailListQuery,
   MailListResponse,
@@ -40,7 +48,9 @@ import type {
   MailOAuthStart,
   MailPreset,
   MailProxy,
+  MailRevealField,
   MailSettings,
+  MailSettingsPatch,
   MailSummary,
   MailTestResult,
   ResolvedMailAccount,
@@ -78,6 +88,8 @@ export interface MailServiceOptions extends ImapPoolOptions {
   sync?: MailSync | null;
   /** 可选外部注入 AI 整理器 */
   ai?: MailAi | null;
+  /** 可选外部注入定期整理器 */
+  digest?: MailDigest | null;
   /** 模型整理依赖（未显式传 ai 时用于自动构造 MailAi） */
   aiDeps?: ClaudeTranslateDeps;
   aiFactory?: MailAiOptions['factory'];
@@ -85,13 +97,15 @@ export interface MailServiceOptions extends ImapPoolOptions {
   aiAccountKind?: MailAiOptions['accountKind'];
   /** 读写全局设置（state.json 的 mail 字段） */
   getSettings?: () => MailSettings;
-  setSettings?: (patch: Partial<MailSettings>) => MailSettings;
+  setSettings?: (patch: MailSettingsPatch) => MailSettings;
   /** 账号同步完成回调（用于 WS 广播 mail.synced） */
   onSynced?: (accountId: string, added: number) => void;
   /** 新通知回调（用于 WS 广播 mail.notify） */
   onNotice?: (notice: MailNotice) => void;
   /** 通知列表变更回调（用于 WS 广播 mail.notices） */
   onNoticesChanged?: () => void;
+  /** 定期整理生成回调（用于 WS 广播 mail.digest） */
+  onDigest?: (digest: MailDigestEvent) => void;
   /** 禁用持久化 SQLite 缓存（退回纯内存行为） */
   disableCache?: boolean;
 }
@@ -158,6 +172,7 @@ export class MailService {
   private _cache: MailCache | null = null;
   private _sync: MailSync | null = null;
   private _ai: MailAi | null = null;
+  private _digest: MailDigest | null = null;
   private localSettings: MailSettings = copyMailSettings(DEFAULT_MAIL_SETTINGS);
   private unsubVaultEnabled: (() => void) | null = null;
   private unsubVaultChange: (() => void) | null = null;
@@ -220,6 +235,7 @@ export class MailService {
       this._cache = null;
       this._ai = this.opts.ai ?? null;
       this._sync = this.opts.sync ?? null;
+      this._digest = this.opts.digest ?? null;
       return;
     }
 
@@ -266,6 +282,20 @@ export class MailService {
     } else {
       this._sync = null;
     }
+
+    if (this.opts.digest !== undefined) {
+      this._digest = this.opts.digest;
+    } else if (this._cache) {
+      this._digest = new MailDigest({
+        cache: this._cache,
+        ai: this._ai,
+        getSettings: () => this.getSettings(),
+        onDigest: this.opts.onDigest,
+        now: this.now,
+      });
+    } else {
+      this._digest = null;
+    }
   }
 
   /** 若 cache 曾被 stop() 关闭，按需重新打开（保证测试或重启后不崩） */
@@ -289,10 +319,15 @@ export class MailService {
     return this._ai;
   }
 
-  /** 启动后台增量同步 */
+  get digest(): MailDigest | null {
+    return this._digest;
+  }
+
+  /** 启动后台增量同步与定期整理 */
   start(): void {
     this.ensureCache();
     this._sync?.start();
+    this._digest?.start();
   }
 
   /** 读取邮件设置 */
@@ -301,8 +336,8 @@ export class MailService {
     return copyMailSettings(this.localSettings);
   }
 
-  /** 更新邮件设置并立即重新排期后台同步 */
-  updateSettings(patch: Partial<MailSettings>): MailSettings {
+  /** 更新邮件设置并立即重新排期后台同步与定期整理 */
+  updateSettings(patch: MailSettingsPatch): MailSettings {
     const next = this.opts.setSettings
       ? this.opts.setSettings(patch)
       : (this.localSettings = sanitizeMailSettings(
@@ -310,10 +345,12 @@ export class MailService {
             ...this.localSettings,
             ...patch,
             ...(patch.ai ? { ai: { ...this.localSettings.ai, ...patch.ai } } : {}),
+            ...(patch.digest ? { digest: { ...this.localSettings.digest, ...patch.digest } } : {}),
           },
           this.localSettings,
         ));
     this._sync?.reschedule();
+    this._digest?.reschedule();
     return next;
   }
 
@@ -392,26 +429,43 @@ export class MailService {
         if (normEmail && existingEmails.has(normEmail)) continue;
         if (normEmail) existingEmails.add(normEmail);
         const ts = Number.isFinite(acc.createdAt) && acc.createdAt > 0 ? acc.createdAt : this.now();
+        const secrets: Record<string, string> = {};
+        if (acc.password) secrets['mail.password'] = acc.password;
+        if (acc.refreshToken) secrets['mail.refreshToken'] = acc.refreshToken;
+        const webPassword = await this.legacyStore.revealField(acc.id, 'webPassword');
+        if (webPassword) secrets['mail.webPassword'] = webPassword;
+        const recoveryCodes = await this.legacyStore.revealField(acc.id, 'recoveryCodes');
+        if (recoveryCodes) secrets['mail.recoveryCodes'] = recoveryCodes;
+
+        const p: Record<string, unknown> = {
+          'mail.address': acc.email,
+          'mail.host': acc.host,
+          'mail.port': acc.port,
+          'mail.secure': acc.secure,
+          'mail.user': acc.user,
+          'mail.mailbox': acc.mailbox,
+          'mail.authType': acc.authType === 'oauth-ms' ? 'oauth-ms' : 'password',
+          'mail.needsReauth': Boolean(acc.needsReauth),
+        };
+        if (acc.webLoginUrl) p['mail.webLoginUrl'] = acc.webLoginUrl;
+        if (acc.otpItemId) p['mail.otpItemId'] = acc.otpItemId;
+        if (acc.auxEmails && acc.auxEmails.length > 0) p['mail.auxEmails'] = JSON.stringify(acc.auxEmails);
+        if (acc.recoveryEmail) p['mail.recoveryEmail'] = acc.recoveryEmail;
+        if (acc.keepLogin !== undefined) p['mail.keepLogin'] = Boolean(acc.keepLogin);
+
         vault.putItem(
           acc.id,
           {
             f: { title: acc.label || acc.email },
             t: { [VAULT_TYPE_MAIL]: 1 },
-            p: {
-              'mail.address': acc.email,
-              'mail.host': acc.host,
-              'mail.port': acc.port,
-              'mail.secure': acc.secure,
-              'mail.user': acc.user,
-              'mail.mailbox': acc.mailbox,
-            },
+            p,
             u: {
               color: acc.color,
               createdAt: acc.createdAt,
             },
           },
           {
-            ...(acc.password ? { secrets: { 'mail.password': acc.password } } : {}),
+            ...(Object.keys(secrets).length > 0 ? { secrets } : {}),
             local: { proxy: acc.proxy },
             hlcOverride: formatHlc(ts, 0, 'legacy'),
           },
@@ -437,6 +491,21 @@ export class MailService {
   /** 对外账号列表（不含密码） */
   listAccounts(): MailAccount[] {
     return this.store.list();
+  }
+
+  /** 读取单个对外账号（不含密码） */
+  getAccount(id: string): MailAccount | null {
+    return this.store.get(id);
+  }
+
+  /** 解密读取单个账号的网页凭据字段（仅 session-only 接口调用） */
+  async revealAccountField(id: string, field: MailRevealField): Promise<string | null> {
+    if (field !== 'webPassword' && field !== 'recoveryCodes') {
+      throw new HttpError(400, '不支持的凭据字段');
+    }
+    const acc = this.store.get(id);
+    if (!acc) throw new HttpError(404, '未找到该邮箱账号');
+    return this.store.revealField(id, field);
   }
 
   /** 测试连接（不保存；带 id 且 password 留空时使用已存密码） */
@@ -758,6 +827,7 @@ export class MailService {
           try {
             const res = await this.searchAccount(acc, q);
             for (const item of res.items) {
+              if (cache.isArchived(item.id)) continue;
               if (!byId.has(item.id)) {
                 const cached = cache.getMessage(item.id);
                 if (cached) {
@@ -789,6 +859,7 @@ export class MailService {
         errors,
         counts: cache.getCounts(targetIds, q),
         syncedAt,
+        archivedCount: cache.archivedCount(targetIds),
       };
     }
 
@@ -829,7 +900,8 @@ export class MailService {
         targets.map(async (acc) => {
           const st = cache.getSyncState(acc.id);
           const stats = cache.getAccountMessageStats(acc.id);
-          if (st && st.totalExists > stats.count && st.minUid > 1) {
+          const knownCount = stats.count + cache.archivedCount(acc.id);
+          if (st && st.totalExists > knownCount && st.minUid > 1) {
             try {
               const added = await sync.fetchOlder(acc);
               if (added > 0) fetchedAny = true;
@@ -856,7 +928,8 @@ export class MailService {
     for (const st of states) {
       if (st.lastSyncAt > 0) syncedAt[st.accountId] = st.lastSyncAt;
       const stats = cache.getAccountMessageStats(st.accountId);
-      if (st.totalExists > stats.count && st.minUid > 1) {
+      const knownCount = stats.count + cache.archivedCount(st.accountId);
+      if (st.totalExists > knownCount && st.minUid > 1) {
         anyAccountHasMore = true;
       }
     }
@@ -869,6 +942,7 @@ export class MailService {
       errors,
       counts: cache.getCounts(targetIds),
       syncedAt,
+      archivedCount: cache.archivedCount(targetIds),
     };
   }
 
@@ -957,6 +1031,9 @@ export class MailService {
 
     const cache = this.ensureCache();
     if (cache) {
+      if (cache.isArchived(rawId)) {
+        throw new HttpError(410, '已归档');
+      }
       const st = cache.getSyncState(account.id);
       if (st?.uidValidity && st.uidValidity !== parsed.uidValidity) {
         throw new HttpError(404, '邮件已失效（邮箱 UIDVALIDITY 已变更）');
@@ -1034,6 +1111,9 @@ export class MailService {
 
       let ai = undefined;
       if (cache && !cache.isClosed) {
+        if (cache.isArchived(rawId)) {
+          throw new HttpError(410, '已归档');
+        }
         cache.putBody({
           id: rawId,
           accountId: account.id,
@@ -1156,6 +1236,11 @@ export class MailService {
     const account = this.store.getResolved(parsed.accountId);
     if (!account) throw new HttpError(404, '未找到该邮箱账号');
 
+    const cache = this.ensureCache();
+    if (cache && cache.isArchived(rawId)) {
+      throw new HttpError(410, '已归档');
+    }
+
     return this.pool.withMailboxLock(account, async (client, mb) => {
       if (mb.uidValidity !== parsed.uidValidity) {
         this.caches.delete(account.id);
@@ -1180,12 +1265,161 @@ export class MailService {
     });
   }
 
-  /** 停止后台同步与 AI 队列，关闭所有 IMAP 连接和本地缓存数据库 */
+  // ───────────── 归档、批量操作与定期整理 ─────────────
+
+  /** 分页列出本地已归档邮件墓碑 */
+  listArchived(opts: { account?: string; limit?: number; offset?: number } = {}): MailArchivedListResponse {
+    const cache = this.ensureCache();
+    if (!cache) return { items: [], total: 0 };
+    return cache.listArchived({
+      accountId: opts.account?.trim() || undefined,
+      limit: opts.limit,
+      offset: opts.offset,
+    });
+  }
+
+  /** 批量操作：archive / unarchive（纯本地）与 seen / unseen（按账号分组一次 IMAP 锁传 UID 数组） */
+  async batchMessages(req: MailBatchRequest): Promise<MailBatchResult> {
+    const action = req?.action;
+    if (action !== 'archive' && action !== 'seen' && action !== 'unseen' && action !== 'unarchive') {
+      throw new HttpError(400, '不支持的批量操作');
+    }
+
+    const cache = this.ensureCache();
+    const hasIds = Array.isArray(req.ids);
+    const hasFilter = req.filter !== undefined && req.filter !== null && typeof req.filter === 'object';
+    if (!hasIds && !hasFilter) {
+      throw new HttpError(400, '缺少 ids 或 filter');
+    }
+
+    let targetIds: string[];
+    if (hasIds) {
+      const seen = new Set<string>();
+      targetIds = [];
+      for (const id of req.ids!) {
+        if (typeof id === 'string' && id.trim() && !seen.has(id.trim())) {
+          seen.add(id.trim());
+          targetIds.push(id.trim());
+        }
+      }
+    } else if (action === 'unarchive') {
+      if (!cache) {
+        targetIds = [];
+      } else {
+        const res = cache.listArchived({
+          accountId: req.filter!.accountId?.trim() || undefined,
+          limit: 200,
+          offset: 0,
+        });
+        targetIds = res.items.map((it) => it.id);
+      }
+    } else {
+      targetIds = cache ? cache.queryMessageIds(req.filter!) : [];
+    }
+
+    const matched = targetIds.length;
+    if (req.dryRun || matched === 0) {
+      return { matched, done: 0, errors: [] };
+    }
+
+    if (action === 'archive') {
+      if (!cache) throw new HttpError(503, '本地邮件缓存未启用');
+      const done = cache.archiveMessages(targetIds, this.now());
+      for (const accCache of this.caches.values()) {
+        const drop = new Set(targetIds);
+        accCache.items = accCache.items.filter((it) => !drop.has(it.id));
+      }
+      this.opts.onNoticesChanged?.();
+      return { matched, done, errors: [] };
+    }
+
+    if (action === 'unarchive') {
+      if (!cache) throw new HttpError(503, '本地邮件缓存未启用');
+      const done = cache.unarchive(targetIds);
+      return { matched, done, errors: [] };
+    }
+
+    // seen / unseen：按账号分组，在单次 withMailboxLock 中批量传 UID 数组
+    const seen = action === 'seen';
+    const byAccount = new Map<string, Array<{ id: string; uidValidity: string; uid: number }>>();
+    const errors: MailListError[] = [];
+    for (const id of targetIds) {
+      const parsed = decodeMessageId(id);
+      if (!parsed) continue;
+      let list = byAccount.get(parsed.accountId);
+      if (!list) {
+        list = [];
+        byAccount.set(parsed.accountId, list);
+      }
+      list.push({ id, uidValidity: parsed.uidValidity, uid: parsed.uid });
+    }
+
+    let done = 0;
+    for (const [accountId, items] of byAccount) {
+      const account = this.store.getResolved(accountId);
+      if (!account) {
+        errors.push({ accountId, message: '未找到该邮箱账号' });
+        continue;
+      }
+      try {
+        await this.pool.withMailboxLock(account, async (client, mb) => {
+          const valid = items.filter((it) => it.uidValidity === mb.uidValidity);
+          if (valid.length === 0) {
+            throw new Error('邮件已失效（邮箱 UIDVALIDITY 已变更）');
+          }
+          const uids = valid.map((it) => it.uid);
+          if (seen) {
+            await client.messageFlagsAdd(uids, ['\\Seen'], { uid: true });
+          } else {
+            await client.messageFlagsRemove(uids, ['\\Seen'], { uid: true });
+          }
+          const validIds = valid.map((it) => it.id);
+          for (const id of validIds) {
+            this.updateCacheSeen(accountId, id, seen);
+          }
+          if (cache && !cache.isClosed) {
+            cache.setSeenBatch(validIds, seen);
+          }
+          done += valid.length;
+        });
+      } catch (err) {
+        errors.push({ accountId, message: formatImapError(err) });
+      }
+    }
+
+    return { matched, done, errors };
+  }
+
+  /** 列出历史定期整理摘要 */
+  listDigests(limit?: number, offset?: number): MailDigestSummary[] {
+    const cache = this.ensureCache();
+    if (!cache) return [];
+    return cache.listDigests(limit, offset);
+  }
+
+  /** 获取单份定期整理详情（含实时归档状态） */
+  getDigest(id: string): MailDigestDetail {
+    const cache = this.ensureCache();
+    if (!cache) throw new HttpError(404, '未找到该整理记录');
+    const detail = cache.getDigest(id);
+    if (!detail) throw new HttpError(404, '未找到该整理记录');
+    return detail;
+  }
+
+  /** 手动立即触发一次定期整理 */
+  async runDigestNow(kind: MailDigestKind = 'daily'): Promise<MailDigestDetail> {
+    this.ensureCache();
+    if (!this._digest) throw new HttpError(503, '定期整理服务未启用');
+    return this._digest.runNow(kind);
+  }
+
+  /** 停止后台同步、定期整理与 AI 队列，关闭所有 IMAP 连接和本地缓存数据库 */
   async stop(): Promise<void> {
     this.unsubVaultEnabled?.();
     this.unsubVaultEnabled = null;
     this.unsubVaultChange?.();
     this.unsubVaultChange = null;
+    this._digest?.stop();
     this._sync?.stop();
     this._ai?.stop();
     this.oauth.dispose();

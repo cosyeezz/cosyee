@@ -1,1 +1,2 @@
-- 多邮箱 IMAP 聚合只读：凭据与 Outlook OAuth2 加密落盘及 vault 同步、本地 SQLite 缓存与 LRU 正文库、后台增量同步、模型整理与验证码通知、设置与账本入账、内置技能 `cosyee:mail`、工具箱「邮件」面板 → inbox.md
+- 多邮箱 IMAP 聚合只读：凭据与 Outlook OAuth2 加密落盘及 vault 同步、本地 SQLite 缓存与 LRU 正文库、后台增量同步、本地归档墓碑与批量操作、模型整理与定期整理（日报/周报）及验证码通知、设置与账本入账、内置技能 `cosyee:mail`、工具箱「邮件」面板 → inbox.md
+- 邮箱凭据保管：网页密码与恢复码加密存储、关联 2FA 与倒计时环、session-only 查看与填入内置浏览器、按服务商分组 → credentials.md

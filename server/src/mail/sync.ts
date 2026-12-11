@@ -304,13 +304,16 @@ export class MailSync {
       const outcome = await this.pool.withMailboxLock(account, async (client, mb) => {
         const prev = this.cache.getSyncState(account.id);
         let isInitial = !prev || !prev.lastSyncAt;
+        let sameValidityPrevUidNext = prev?.uidNext ?? 0;
 
         if (prev && prev.uidValidity && prev.uidValidity !== mb.uidValidity) {
           this.cache.clearAccountData(account.id);
           isInitial = true;
+          sameValidityPrevUidNext = 0;
         }
 
         const fetchedNew: CachedMessageInput[] = [];
+        let maxFetchedUid = 0;
 
         if (isInitial) {
           // 首次同步：SEARCH 出最近 initialLimit（200）封 UID
@@ -328,13 +331,25 @@ export class MailSync {
 
           let rawMsgs: any[] = [];
           if (uids.length > 0) {
-            rawMsgs = await this.fetchHeadersWithSnippet(client, uids, { uid: true });
+            for (const u of uids) {
+              if (u > maxFetchedUid) maxFetchedUid = u;
+            }
+            const unarchivedUids = uids.filter(
+              (u) => !this.cache.isArchived(encodeMessageId(account.id, mb.uidValidity, u)),
+            );
+            if (unarchivedUids.length > 0) {
+              rawMsgs = await this.fetchHeadersWithSnippet(client, unarchivedUids, { uid: true });
+            }
           } else if (mb.exists > 0) {
             const start = Math.max(1, mb.exists - this.initialLimit + 1);
             rawMsgs = await this.fetchHeadersWithSnippet(client, `${start}:${mb.exists}`);
           }
 
           for (const msg of rawMsgs) {
+            const uid = Number(msg.uid);
+            if (uid > maxFetchedUid) maxFetchedUid = uid;
+            const id = encodeMessageId(account.id, mb.uidValidity, uid);
+            if (this.cache.isArchived(id)) continue;
             fetchedNew.push(buildCachedInput(account.id, mb.uidValidity, msg));
           }
         } else {
@@ -344,7 +359,10 @@ export class MailSync {
             const rawNew = await this.fetchHeadersWithSnippet(client, `${prevUidNext}:*`, { uid: true });
             for (const msg of rawNew) {
               const uid = Number(msg.uid);
+              if (uid > maxFetchedUid) maxFetchedUid = uid;
               if (uid >= prevUidNext) {
+                const id = encodeMessageId(account.id, mb.uidValidity, uid);
+                if (this.cache.isArchived(id)) continue;
                 fetchedNew.push(buildCachedInput(account.id, mb.uidValidity, msg));
               }
             }
@@ -393,13 +411,14 @@ export class MailSync {
 
         const insertedCount = this.cache.upsertMessages(fetchedNew);
         const stats = this.cache.getAccountMessageStats(account.id);
-        const nextUid = mb.uidNext ?? (stats.maxUid > 0 ? stats.maxUid + 1 : prev?.uidNext ?? 1);
+        const maxObservedUid = Math.max(stats.maxUid, maxFetchedUid);
+        const nextUid = mb.uidNext ?? (maxObservedUid > 0 ? maxObservedUid + 1 : sameValidityPrevUidNext || 1);
         const highestModseq = mb.highestModseq ?? prev?.highestModseq ?? null;
 
         this.cache.upsertSyncState({
           accountId: account.id,
           uidValidity: mb.uidValidity,
-          uidNext: Math.max(nextUid, stats.maxUid + 1),
+          uidNext: Math.max(nextUid, maxObservedUid + 1, sameValidityPrevUidNext),
           highestModseq,
           totalExists: mb.exists,
           minUid: stats.minUid,
@@ -409,7 +428,7 @@ export class MailSync {
 
         return {
           added: insertedCount,
-          newIds: fetchedNew.map((m) => m.id),
+          newIds: this.cache.filterArchived(fetchedNew.map((m) => m.id)),
         };
       });
 
@@ -464,14 +483,25 @@ export class MailSync {
       }
       if (uids.length === 0) return 0;
 
-      const rawMsgs = await this.fetchHeadersWithSnippet(client, uids, { uid: true });
-      const items = rawMsgs.map((m) => buildCachedInput(account.id, mb.uidValidity, m));
-      const added = this.cache.upsertMessages(items);
+      const lowestCandidateUid = Math.min(...uids);
+      const unarchivedUids = uids.filter(
+        (u) => !this.cache.isArchived(encodeMessageId(account.id, mb.uidValidity, u)),
+      );
+      let added = 0;
+      if (unarchivedUids.length > 0) {
+        const rawMsgs = await this.fetchHeadersWithSnippet(client, unarchivedUids, { uid: true });
+        const items = rawMsgs
+          .filter((m) => !this.cache.isArchived(encodeMessageId(account.id, mb.uidValidity, Number(m.uid))))
+          .map((m) => buildCachedInput(account.id, mb.uidValidity, m));
+        added = this.cache.upsertMessages(items);
+      }
       const stats = this.cache.getAccountMessageStats(account.id);
+      const nextMinUid =
+        stats.minUid > 0 ? Math.min(stats.minUid, lowestCandidateUid) : Math.min(state.minUid, lowestCandidateUid);
       this.cache.upsertSyncState({
         ...state,
         totalExists: mb.exists,
-        minUid: stats.minUid,
+        minUid: nextMinUid,
       });
       return added;
     });
@@ -489,9 +519,10 @@ export class MailSync {
   private async prefetchBodiesAndEnqueueAi(account: ResolvedMailAccount, messageIds: string[]): Promise<void> {
     if (this.stopped || this.cache.isClosed) return;
 
-    // 过滤出尚未缓存正文的邮件
+    // 过滤出尚未缓存正文且未归档的邮件
     const missing: Array<{ id: string; uid: number; uidValidity: string }> = [];
     for (const id of messageIds) {
+      if (this.cache.isArchived(id)) continue;
       if (this.cache.hasBody(id)) continue;
       const row = this.cache.getMessage(id);
       if (row) missing.push({ id: row.id, uid: row.uid, uidValidity: row.uidValidity });
@@ -499,7 +530,7 @@ export class MailSync {
 
     if (missing.length > 0) {
       const tasks = missing.map((item) => async () => {
-        if (this.stopped || this.cache.isClosed) return;
+        if (this.stopped || this.cache.isClosed || this.cache.isArchived(item.id)) return;
         try {
           await this.pool.withMailboxLock(account, async (client, mb) => {
             if (mb.uidValidity !== item.uidValidity) return;
@@ -517,7 +548,7 @@ export class MailSync {
                 size: typeof a.size === 'number' ? a.size : (a.content?.length ?? 0),
                 contentType: a.contentType || 'application/octet-stream',
               }));
-            if (this.cache.isClosed) return;
+            if (this.cache.isClosed || this.cache.isArchived(item.id)) return;
             this.cache.putBody({
               id: item.id,
               accountId: account.id,
@@ -537,7 +568,10 @@ export class MailSync {
     }
 
     if (!this.stopped && !this.cache.isClosed && this.ai) {
-      this.ai.enqueue(messageIds);
+      const activeIds = this.cache.filterArchived(messageIds);
+      if (activeIds.length > 0) {
+        this.ai.enqueue(activeIds);
+      }
     }
   }
 

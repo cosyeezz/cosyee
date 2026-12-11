@@ -5,8 +5,8 @@
 import crypto from 'node:crypto';
 import { hlcMs, type VaultItemView, type VaultService } from '../vault/index.js';
 import { HttpError } from '../workspaces.js';
-import { MAIL_COLOR_PALETTE, type MailAccountStore } from './store.js';
-import type { MailAccount, MailAccountInput, MailAuthType, ResolvedMailAccount } from './types.js';
+import { MAIL_COLOR_PALETTE, normalizeAuxEmails, type MailAccountStore } from './store.js';
+import type { MailAccount, MailAccountInput, MailAuthType, MailRevealField, ResolvedMailAccount } from './types.js';
 
 export const VAULT_TYPE_MAIL = 'mail';
 
@@ -18,6 +18,29 @@ function generateId(): string {
 
 function cmpStr(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function hasSecretParam(val: unknown): boolean {
+  return Boolean(val && typeof val === 'object' && (val as { has?: unknown }).has === true);
+}
+
+function normalizeOptionalString(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  return trimmed ? trimmed : undefined;
+}
+
+function parseAuxEmailsParam(raw: unknown): string[] | undefined {
+  if (Array.isArray(raw)) return normalizeAuxEmails(raw);
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  try {
+    const parsed = JSON.parse(trimmed);
+    return normalizeAuxEmails(parsed);
+  } catch {
+    return undefined;
+  }
 }
 
 function viewToAccount(v: VaultItemView): MailAccount {
@@ -38,6 +61,19 @@ function viewToAccount(v: VaultItemView): MailAccount {
       : hlcMs(v.createdHlc);
   const authType: MailAuthType = p['mail.authType'] === 'oauth-ms' ? 'oauth-ms' : 'password';
   const needsReauth = p['mail.needsReauth'] === true || p['mail.needsReauth'] === 1;
+  const hasWebPassword = hasSecretParam(p['mail.webPassword']);
+  const hasRecoveryCodes = hasSecretParam(p['mail.recoveryCodes']);
+  const webLoginUrl = normalizeOptionalString(p['mail.webLoginUrl']);
+  const otpItemId = normalizeOptionalString(p['mail.otpItemId']);
+  const auxEmails = parseAuxEmailsParam(p['mail.auxEmails']);
+  const recoveryEmail = normalizeOptionalString(p['mail.recoveryEmail']);
+  const keepLoginRaw = p['mail.keepLogin'];
+  const keepLogin =
+    keepLoginRaw === true || keepLoginRaw === 1
+      ? true
+      : keepLoginRaw === false || keepLoginRaw === 0
+        ? false
+        : undefined;
   return {
     id: v.id,
     label: v.title || email,
@@ -52,6 +88,13 @@ function viewToAccount(v: VaultItemView): MailAccount {
     createdAt,
     authType,
     needsReauth,
+    hasWebPassword,
+    hasRecoveryCodes,
+    ...(webLoginUrl ? { webLoginUrl } : {}),
+    ...(otpItemId ? { otpItemId } : {}),
+    ...(auxEmails ? { auxEmails } : {}),
+    ...(recoveryEmail ? { recoveryEmail } : {}),
+    ...(keepLogin !== undefined ? { keepLogin } : {}),
   };
 }
 
@@ -117,24 +160,41 @@ export class VaultMailStore implements MailAccountStore {
 
     const id = generateId();
     const proxy = input.proxy?.trim() || 'auto';
-    const secrets: Record<string, string> = {};
+    const secrets: Record<string, string | null> = {};
     if (password) secrets['mail.password'] = password;
     if (extra?.refreshToken) secrets['mail.refreshToken'] = extra.refreshToken;
+    if (typeof input.webPassword === 'string' && input.webPassword.length > 0) {
+      secrets['mail.webPassword'] = input.webPassword;
+    }
+    if (typeof input.recoveryCodes === 'string' && input.recoveryCodes.length > 0) {
+      secrets['mail.recoveryCodes'] = input.recoveryCodes;
+    }
+    const webLoginUrl = normalizeOptionalString(input.webLoginUrl);
+    const otpItemId = normalizeOptionalString(input.otpItemId);
+    const auxEmails = normalizeAuxEmails(input.auxEmails);
+    const recoveryEmail = normalizeOptionalString(input.recoveryEmail);
+    const params: Record<string, unknown> = {
+      'mail.address': email,
+      'mail.host': host,
+      'mail.port': port,
+      'mail.secure': Boolean(input.secure),
+      'mail.user': input.user?.trim() || email,
+      'mail.mailbox': 'INBOX',
+      'mail.authType': authType,
+      'mail.needsReauth': false,
+    };
+    if (webLoginUrl) params['mail.webLoginUrl'] = webLoginUrl;
+    if (otpItemId) params['mail.otpItemId'] = otpItemId;
+    if (auxEmails) params['mail.auxEmails'] = JSON.stringify(auxEmails);
+    if (recoveryEmail) params['mail.recoveryEmail'] = recoveryEmail;
+    if (input.keepLogin !== undefined) params['mail.keepLogin'] = Boolean(input.keepLogin);
+
     const view = this.vault.putItem(
       id,
       {
         f: { title: input.label?.trim() || email },
         t: { [VAULT_TYPE_MAIL]: 1 },
-        p: {
-          'mail.address': email,
-          'mail.host': host,
-          'mail.port': port,
-          'mail.secure': Boolean(input.secure),
-          'mail.user': input.user?.trim() || email,
-          'mail.mailbox': 'INBOX',
-          'mail.authType': authType,
-          'mail.needsReauth': false,
-        },
+        p: params,
         u: {
           color,
           createdAt: Date.now(),
@@ -168,7 +228,21 @@ export class VaultMailStore implements MailAccountStore {
         ? patch.color.trim()
         : cur.color;
 
-    const hasNewPassword = typeof patch.password === 'string' && patch.password.length > 0;
+    const secrets: Record<string, string | null> = {};
+    if (typeof patch.password === 'string' && patch.password.length > 0) {
+      secrets['mail.password'] = patch.password;
+    }
+    if (patch.webPassword === null) {
+      secrets['mail.webPassword'] = null;
+    } else if (typeof patch.webPassword === 'string' && patch.webPassword.length > 0) {
+      secrets['mail.webPassword'] = patch.webPassword;
+    }
+    if (patch.recoveryCodes === null) {
+      secrets['mail.recoveryCodes'] = null;
+    } else if (typeof patch.recoveryCodes === 'string' && patch.recoveryCodes.length > 0) {
+      secrets['mail.recoveryCodes'] = patch.recoveryCodes;
+    }
+
     const nextProxy = patch.proxy !== undefined ? patch.proxy.trim() || 'auto' : cur.proxy;
     const nextAuthType: MailAuthType =
       patch.authType === 'oauth-ms'
@@ -177,28 +251,46 @@ export class VaultMailStore implements MailAccountStore {
           ? 'password'
           : (cur.authType ?? 'password');
 
+    const params: Record<string, unknown> = {
+      'mail.address': nextEmail,
+      'mail.host': nextHost,
+      'mail.port': nextPort,
+      'mail.secure': patch.secure !== undefined ? Boolean(patch.secure) : cur.secure,
+      'mail.user': patch.user !== undefined ? patch.user.trim() || nextEmail : cur.user,
+      'mail.mailbox': cur.mailbox,
+      'mail.authType': nextAuthType,
+      'mail.needsReauth': Boolean(cur.needsReauth),
+    };
+    if (patch.webLoginUrl !== undefined) {
+      params['mail.webLoginUrl'] = normalizeOptionalString(patch.webLoginUrl) ?? null;
+    }
+    if (patch.otpItemId !== undefined) {
+      params['mail.otpItemId'] = normalizeOptionalString(patch.otpItemId) ?? null;
+    }
+    if (patch.auxEmails !== undefined) {
+      const nextAux = normalizeAuxEmails(patch.auxEmails);
+      params['mail.auxEmails'] = nextAux ? JSON.stringify(nextAux) : null;
+    }
+    if (patch.recoveryEmail !== undefined) {
+      params['mail.recoveryEmail'] = normalizeOptionalString(patch.recoveryEmail) ?? null;
+    }
+    if (patch.keepLogin !== undefined) {
+      params['mail.keepLogin'] = Boolean(patch.keepLogin);
+    }
+
     const view = this.vault.putItem(
       id,
       {
         f: { title: patch.label !== undefined ? patch.label.trim() || nextEmail : cur.label },
         t: { [VAULT_TYPE_MAIL]: 1 },
-        p: {
-          'mail.address': nextEmail,
-          'mail.host': nextHost,
-          'mail.port': nextPort,
-          'mail.secure': patch.secure !== undefined ? Boolean(patch.secure) : cur.secure,
-          'mail.user': patch.user !== undefined ? patch.user.trim() || nextEmail : cur.user,
-          'mail.mailbox': cur.mailbox,
-          'mail.authType': nextAuthType,
-          'mail.needsReauth': Boolean(cur.needsReauth),
-        },
+        p: params,
         u: {
           color: nextColor,
           createdAt: cur.createdAt,
         },
       },
       {
-        ...(hasNewPassword ? { secrets: { 'mail.password': patch.password! } } : {}),
+        ...(Object.keys(secrets).length > 0 ? { secrets } : {}),
         local: { proxy: nextProxy },
       },
     );
@@ -268,6 +360,15 @@ export class VaultMailStore implements MailAccountStore {
         local: { proxy: cur.proxy },
       },
     );
+  }
+
+  /** 解密读取单个网页凭据字段（仅服务端 session-only 接口使用） */
+  async revealField(id: string, field: MailRevealField): Promise<string | null> {
+    const existing = this.vault.getItem(id);
+    if (!existing || !existing.types.includes(VAULT_TYPE_MAIL)) return null;
+    const key = field === 'webPassword' ? 'mail.webPassword' : 'mail.recoveryCodes';
+    const val = this.vault.revealParam(id, key);
+    return typeof val === 'string' && val.length > 0 ? val : null;
   }
 
   /** 删除账号 */

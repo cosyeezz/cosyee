@@ -28,7 +28,7 @@ import { HttpError } from '../workspaces.js';
 import type { BrowserInstall } from './install.js';
 import { elementText, toElement, type RawPick } from './elements.js';
 import { CHILD_INFIX } from './caller.js';
-import { cdpCall, isBackgroundTarget } from './cdpTab.js';
+import { cdpCall, isBackgroundTarget, listBackgroundTargetIds } from './cdpTab.js';
 import { classifyOwned, pagesOf, shownChildTabs, tabsOfSession, targetInfosOf, type ChildTab, type RawTab } from './children.js';
 import { ChromeProcess, type ChromeProcessDeps, isHeadlessHost } from './chrome.js';
 import { Cast, type CastTabItem, type StreamView } from './cast.js';
@@ -1084,6 +1084,68 @@ export class BrowserSession {
     });
   }
 
+  /**
+   * 把文本直接填入当前活动标签页的焦点输入框（直连 CDP Input.insertText）。
+   * 仅由界面会话按钮触发；未运行或无活动标签页时抛 409，绝不自动启动 Chrome；
+   * 日志与错误信息绝不含要填入的文本。
+   */
+  insertTextAtFocus(text: string): Promise<{ host: string }> {
+    return this.serial(async () => {
+      if (!this.status().running) {
+        throw new HttpError(409, '先打开内置浏览器并点中输入框');
+      }
+      const cdp = this.chrome.cdp();
+      const targetId = this.cast.currentTargetId();
+      if (!cdp?.isOpen() || !targetId) {
+        throw new HttpError(409, '先打开内置浏览器并点中输入框');
+      }
+      const { sessionId } = await cdp.send<{ sessionId: string }>('Target.attachToTarget', {
+        targetId,
+        flatten: true,
+      });
+      try {
+        const evalRes = await cdp.send<{
+          result?: { value?: { ok?: boolean; reason?: string; host?: string } };
+          exceptionDetails?: unknown;
+        }>(
+          'Runtime.evaluate',
+          {
+            expression: `(() => {
+              const el = document.activeElement;
+              if (!el) return { ok: false, reason: 'no_focus' };
+              const tag = (el.tagName || '').toUpperCase();
+              if (tag === 'IFRAME' || tag === 'FRAME') return { ok: false, reason: 'iframe' };
+              const nonTextInput = new Set(['button', 'submit', 'reset', 'checkbox', 'radio', 'file', 'image', 'hidden', 'range', 'color']);
+              const isInput = tag === 'INPUT' && !nonTextInput.has((el.type || '').toLowerCase());
+              const isTextArea = tag === 'TEXTAREA';
+              if ((!isInput && !isTextArea) || el.disabled || el.readOnly) {
+                return { ok: false, reason: 'not_input' };
+              }
+              return { ok: true, host: location.hostname || location.host || '' };
+            })()`,
+            returnByValue: true,
+          },
+          sessionId,
+        );
+        const val = evalRes?.result?.value;
+        if (evalRes?.exceptionDetails || !val || !val.ok) {
+          if (val?.reason === 'iframe') {
+            throw new HttpError(409, '当前焦点在 iframe 内，请复制后手动粘贴');
+          }
+          throw new HttpError(409, '先打开内置浏览器并点中输入框');
+        }
+        try {
+          await cdp.send('Input.insertText', { text }, sessionId);
+        } catch {
+          throw new HttpError(502, '向浏览器输入框填入文本失败');
+        }
+        return { host: typeof val.host === 'string' ? val.host : '' };
+      } finally {
+        await cdp.send('Target.detachFromTarget', { sessionId }).catch(() => {});
+      }
+    });
+  }
+
   /** 远程悬停抓取（直连 CDP Runtime.evaluate） */
   hover(x: number, y: number): Promise<BrowserHover | null> {
     return new Promise((resolve) => {
@@ -1383,7 +1445,12 @@ export class BrowserSession {
       this.cast.closeAllClients(1001, 'closing');
     }
     this.cast.unbind();
-    await this.chrome.close();
+    const extraTargets = new Set<string>(this.owned.keys());
+    for (const set of this.relayChildTargets.values()) {
+      for (const id of set) extraTargets.add(id);
+    }
+    for (const id of listBackgroundTargetIds()) extraTargets.add(id);
+    await this.chrome.close([...extraTargets]);
     if (opts?.keepClients) {
       this.cast.broadcast({ type: 'tabs', tabs: [] }, false);
       this.broadcastState();
@@ -1666,6 +1733,17 @@ export class BrowserManager {
 
   binPath(): string | null {
     return this.opts.install.binPath();
+  }
+
+  /** 把文本填入指定身份（默认身份）当前焦点输入框；未运行时抛 409，绝不自动启动 Chrome */
+  insertTextAtFocus(text: string, profile?: string): Promise<{ host: string }> {
+    const id = profile?.trim() || DEFAULT_PROFILE;
+    this.find(id);
+    const s = this.sessions.get(id);
+    if (!s || !s.status().running) {
+      return Promise.reject(new HttpError(409, '先打开内置浏览器并点中输入框'));
+    }
+    return s.insertTextAtFocus(text);
   }
 
   /** 正在看画面的窗口数（组件面板「使用中」） */

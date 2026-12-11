@@ -473,6 +473,18 @@ export class MailAi {
     if (this.running) await this.running;
   }
 
+  /** 供定期整理等任务复用模型调用（含换号、超时与 mail 层记账） */
+  async runText(
+    systemPrompt: string,
+    userPrompt: string,
+    route: MailAiRoute | null,
+    signal?: AbortSignal,
+  ): Promise<string> {
+    if (this.stopped) throw new Error('已取消');
+    const effSignal = signal ? AbortSignal.any([this.abortCtrl.signal, signal]) : this.abortCtrl.signal;
+    return this.invokeModel(systemPrompt, userPrompt, effSignal, route);
+  }
+
   stop(): void {
     this.stopped = true;
     this.queue.clear();

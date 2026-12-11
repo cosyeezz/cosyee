@@ -537,6 +537,32 @@ span.cz-mail-spin { display: inline-flex; }
   overflow-wrap: anywhere;
 }
 
+/* 邮件阅读页：该邮箱关联 2FA 动态码条 */
+.cz-mail-otp {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  margin: 0 var(--sp-5) var(--sp-3);
+  padding: var(--sp-1) var(--sp-1) var(--sp-1) var(--sp-3);
+  border-radius: var(--r-md);
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--text) 4%, transparent);
+  min-width: 0;
+}
+.cz-mail-otp__ic { flex: none; color: var(--accent); }
+.cz-mail-otp__label { flex: none; font-size: var(--fs-xs); color: var(--text-2); }
+.cz-mail-otp__code {
+  font-family: var(--font-mono);
+  font-size: var(--fs-md);
+  font-weight: 600;
+  letter-spacing: .08em;
+  font-variant-numeric: tabular-nums;
+  user-select: all;
+}
+.cz-mail-otp__err { font-size: var(--fs-xs); color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cz-mail-otp > .ui-btn { flex: none; margin-left: auto; }
+
 .cz-mail-reader__note {
   flex: none;
   display: flex;
@@ -648,7 +674,19 @@ span.cz-mail-spin { display: inline-flex; }
 }
 
 /* ───── 账号管理 ───── */
-.cz-mail-accts { display: flex; flex-direction: column; gap: var(--sp-4); padding: var(--sp-4) var(--sp-5) var(--sp-5); }
+.cz-mail-accts {
+  --cz-ctx-foldh: var(--ctl-lg);
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-4);
+  padding: var(--sp-4) var(--sp-5) var(--sp-5);
+}
+.cz-mail-groups { display: flex; flex-direction: column; gap: var(--sp-2); }
+.cz-mail-group.cz-ctx__section.is-open > .cz-ctx__fold {
+  position: static;
+  background: color-mix(in srgb, var(--text) 4%, transparent);
+}
+.cz-mail-group .cz-ctx__fold-title { font-size: var(--fs-xs); color: var(--text-2); }
 .cz-mail-accts__list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
 .cz-mail-acct-row {
   display: flex;
@@ -658,6 +696,7 @@ span.cz-mail-spin { display: inline-flex; }
   padding: var(--sp-2) var(--sp-2) var(--sp-2) var(--sp-3);
   border-radius: var(--r-md);
 }
+.cz-mail-acct-row:hover { background: color-mix(in srgb, var(--text) 3%, transparent); }
 .cz-mail-acct-row.is-editing { background: var(--bg-active); }
 .cz-mail-acct-row__info { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .cz-mail-acct-row__name {
@@ -671,10 +710,169 @@ span.cz-mail-spin { display: inline-flex; }
 .cz-mail-acct-row__label { min-width: 0; overflow-wrap: anywhere; }
 .cz-mail-acct-row__sub { font-size: var(--fs-xs); color: var(--text-3); overflow-wrap: anywhere; }
 .cz-mail-acct-row__ops { flex: none; display: flex; align-items: center; gap: var(--sp-1); }
+
+/* 保持登录状态点 */
+.cz-mail-kl-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: var(--r-pill);
+  background: var(--text-3);
+}
+.cz-mail-kl-dot.is-ok { background: var(--ok); }
+.cz-mail-kl-dot.is-danger { background: var(--danger); }
+.cz-mail-kl-dot.is-warn { background: var(--warn); }
+.cz-mail-kl-dot.is-muted { background: var(--text-3); opacity: .6; }
+
+/* 主行动态码胶囊（点击复制） */
+.cz-mail-otp-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  height: var(--ctl-sm);
+  padding: 0 var(--sp-2);
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--text) 4%, transparent);
+  color: var(--text);
+  font: inherit;
+  font-size: var(--fs-xs);
+  cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
+}
+.cz-mail-otp-trigger:hover:not(:disabled) { background: var(--bg-hover); border-color: var(--border-strong); }
+.cz-mail-otp-trigger:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.cz-mail-otp-trigger:disabled { opacity: .5; cursor: default; }
+.cz-mail-otp-trigger.is-copied { border-color: var(--ok); color: var(--ok); }
+.cz-mail-otp-trigger__code {
+  font-family: var(--font-mono);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: .04em;
+  white-space: nowrap;
+}
+
+/* 网页登录表单扩展控件 */
+.cz-mail-field-head { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2); }
+.cz-mail-clear-link {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--text-3);
+  font: inherit;
+  font-size: var(--fs-2xs);
+  cursor: pointer;
+}
+.cz-mail-clear-link:hover { color: var(--danger); }
+.cz-mail-pwd-wrap { position: relative; display: flex; align-items: center; }
+.cz-mail-pwd-wrap > .ui-input { padding-right: calc(var(--ctl-sm) + var(--sp-2)); }
+.cz-mail-pwd-eye { position: absolute; right: var(--sp-1); }
+.cz-mail-recovery-ta {
+  width: 100%;
+  min-width: 0;
+  resize: vertical;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+}
+.cz-mail-form__switch-hint { margin-left: var(--sp-1); font-size: var(--fs-2xs); color: var(--text-3); }
+
+/* 辅助邮箱列表 */
+.cz-mail-aux-list { display: flex; flex-wrap: wrap; gap: var(--sp-1); }
+.cz-mail-aux-item {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  height: var(--ctl-xs);
+  padding: 0 var(--sp-1) 0 var(--sp-2);
+  border-radius: var(--r-pill);
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--text) 5%, transparent);
+  color: var(--text-2);
+  font-size: var(--fs-2xs);
+}
+.cz-mail-aux-item > button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--ctl-xs);
+  height: var(--ctl-xs);
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-pill);
+  background: transparent;
+  color: var(--text-3);
+  cursor: pointer;
+}
+.cz-mail-aux-item > button:hover { background: var(--bg-hover); color: var(--text); }
+.cz-mail-aux-add { display: flex; align-items: center; gap: var(--sp-2); }
+.cz-mail-aux-add > .ui-input { flex: 1 1 auto; min-width: 0; }
+.cz-mail-aux-add > button { flex: none; }
+
+/* 2FA 可搜索关联选择器 */
+.cz-mail-2fa-pick { position: relative; }
+.cz-mail-2fa-pick__row { display: flex; align-items: center; gap: var(--sp-1); }
+.cz-mail-2fa-pick__btn {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: var(--ctl-lg);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  text-align: left;
+  border: 1px solid var(--border);
+  background: transparent;
+  cursor: pointer;
+}
+.cz-mail-2fa-pick__val { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
+.cz-mail-2fa-pick__ph { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-3); }
+.cz-mail-2fa-pick__pop {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: calc(100% + var(--sp-1));
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+  padding: var(--sp-2);
+  border-radius: var(--r-md);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-menu);
+  box-shadow: var(--mat-hi), var(--shadow);
+}
+.cz-mail-2fa-pick__list { max-height: 200px; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; }
+.cz-mail-2fa-pick__opt {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  width: 100%;
+  padding: var(--sp-1) var(--sp-2);
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: var(--fs-xs);
+  text-align: left;
+  cursor: pointer;
+}
+.cz-mail-2fa-pick__opt:hover,
+.cz-mail-2fa-pick__opt.is-active { background: var(--bg-hover); }
+.cz-mail-2fa-pick__issuer { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cz-mail-2fa-pick__acct { flex: 0 1 auto; color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cz-mail-2fa-pick__empty { padding: var(--sp-2); text-align: center; font-size: var(--fs-xs); color: var(--text-3); }
+
+/* 查看密码 / 恢复码弹窗 */
+.cz-mail-reveal-dlg { display: flex; flex-direction: column; gap: var(--sp-3); }
+.cz-mail-reveal-dlg__acct { font-size: var(--fs-xs); color: var(--text-2); }
 .cz-mail-accts__add { display: flex; flex-direction: column; align-items: flex-start; gap: var(--sp-2); }
 .cz-mail-accts__hint { margin: 0; font-size: var(--fs-xs); color: var(--text-3); line-height: 1.55; }
 
 .cz-mail-form { display: flex; flex-direction: column; gap: var(--sp-3); }
+.cz-mail-groups + .cz-mail-form,
 .cz-mail-accts__list + .cz-mail-form {
   padding-top: var(--sp-4);
   border-top: 1px solid color-mix(in srgb, var(--border) 65%, transparent);
@@ -799,10 +997,13 @@ span.cz-mail-spin { display: inline-flex; }
   .cz-mail-reader__head { padding: var(--sp-2) var(--sp-4) var(--sp-3); }
   .cz-mail-reader__top > .ui-icon-btn { margin: 0 0 0 calc(-1 * var(--sp-2)); }
   .cz-mail-ai { margin: 0 var(--sp-3) var(--sp-2); }
+  .cz-mail-otp { margin: 0 var(--sp-3) var(--sp-2); }
   .cz-mail-reader__note { margin: 0 var(--sp-3) var(--sp-2); }
   .cz-mail-reader__body { padding: 0 var(--sp-2) var(--sp-2); }
   .cz-mail-reader__files { padding: var(--sp-2) var(--sp-4) var(--sp-3); }
   .cz-mail-accts, .cz-mail-set { padding: var(--sp-3) var(--sp-4) var(--sp-5); }
+  .cz-mail-acct-row { flex-wrap: wrap; gap: var(--sp-2); }
+  .cz-mail-acct-row__ops { margin-left: auto; }
   .cz-mail-body--page > .cz-mail-banner { margin: var(--sp-3) var(--sp-4) 0; }
   .cz-mail-form__row { flex-direction: column; }
   .cz-mail-form__port { flex: none; }

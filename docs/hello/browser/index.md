@@ -1,3 +1,4 @@
 - 委派子代理的浏览器会话：经 `/api/browser/agent/cdp` 拿本机中转地址、`--pin-tab` 独立会话、子代理独立隐藏窗口与目标隔离、用户操作中 409 退出码 7、面板「子代理」标签直切推流、结束清理（含 ACP / Codex 进程级 caller）→ children.md
 - 浏览器进程托管与状态接管：服务端直管真实 Chrome 进程、`<dataDir>/chrome/<profileId>.json` 持久化、服务重启按 PID 与 `/json/version` 自动接管、`display`/`owner` 状态管理与空闲关闭 → native-chrome.md
 - 真实有界面 Chrome、CDP 中转与直连推流：服务端直接启动有界面 Chrome（无界面 Linux 兜底 `--headless=new`）、Windows 透明后台窗口助手（`winHelper.ts`/`win-window.ps1`）、本机回环 CDP 中转（`relay.ts`，`force:0.5`/用户操作拦截/子代理独立窗）、直连推流与不可见原生 UI 接管（`cast.ts`，`view=full|state`、本机抓取、文件上传、`GET /api/browser/agent/cdp`）→ native-chrome.md
+- 登录态保持与自动续期：`Preferences` 原子写 `restore_on_startup=1` 与关闭前清理非主窗口、`KeepLoginService` 后台标签定时续期/掉线判定/风控退避/去重通知与邮箱同步、`/api/browser/keep-login*` → keep-login.md

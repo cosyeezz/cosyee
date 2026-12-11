@@ -17,7 +17,7 @@ paths:
 
 - **类型模型与标签定义**（`types.ts`、`db.ts`）：
   - 本地 `<dataHome>/vault/vault.db`（WAL，`meta.schema === '2'`，非 2 或含旧 `records` 表启动报 `VaultSchemaError` 进入 `error` 状态不做自动转换），表结构为 `vault_types`、`vault_items`、`vault_tags`（含 `rev` 乐观锁列）、`history`、`sync_files`、`meta`。
-  - 内置类型 `login`（`login.url`/`login.username`/`login.password`🔒）、`otp`（别名 `2FA`/`TOTP`/`两步验证`；`otp.seed`🔒/`otp.algorithm`/`otp.digits`/`otp.period`）、`note`（`note.body`）、`mail`（`mail.address`/`mail.host`/`mail.port`/`mail.secure`/`mail.user`/`mail.password`🔒/`mail.mailbox`）；每次启动按参数并集升级，禁止删参数或改 key，未知参数 `kind` 按 `text` 处理。
+  - 内置类型 `login`（`login.url`/`login.username`/`login.password`🔒）、`otp`（别名 `2FA`/`TOTP`/`两步验证`；`otp.seed`🔒/`otp.algorithm`/`otp.digits`/`otp.period`）、`note`（`note.body`）、`mail`（`mail.address`/`mail.host`/`mail.port`/`mail.secure`/`mail.user`/`mail.password`🔒/`mail.mailbox`/`mail.webPassword`🔒/`mail.recoveryCodes`🔒/`mail.webLoginUrl`/`mail.otpItemId`/`mail.auxEmails`/`mail.recoveryEmail`/`mail.keepLogin`）；每次启动按参数并集升级，禁止删参数或改 key，未知参数 `kind` 按 `text` 处理。
   - `vault_tags` 存放普通标签（`kind='tag'`）与分组树（`kind='group'`），字段按 HLC 合并、删除走墓碑，随 `types.json` 同步；分组路径用 `/` 拼接，段内 `\`→`\\`、`/`→`\/`（`joinTagPath`/`splitTagPath`）。
 - **加密与字段级密封**（`crypto.ts`、`fieldcrypt.ts`、`keystore.ts`）：
   - 32 字节随机数据密钥 `K`（永不上传 GitHub），`kid = HMAC-SHA256(K, "cosyee-vault-kid")` 前 8 字节十六进制；恢复码为 14 组 × 4（Base32 + 4 字符 `SHA-256(K)` 校验码）。Windows 经 DPAPI 存 `key.dpapi`，其他平台存 0600 `key`。
@@ -36,8 +36,8 @@ paths:
   - `/api/vault/*` 绝不加入 `AGENT_ROUTE_PREFIXES`。`http.ts` 令牌闸门给 `req` 打 `authKind: 'session' | 'agent'`；`POST /api/vault/items/:id/reveal` 及任何写入 🔒 值的请求要求 `authKind === 'session'`、无 `x-cosyee-agent-token` 且 `Sec-Fetch-Site: same-origin`，否则 403。
   - `GET /api/vault/items?type=&tag=&q=` 的 `q` 覆盖标题、备注、标签、非敏感参数及类型名/别名（搜 `2FA` 命中 `otp` 条目）。
 - **2FA 与邮箱接入迁移**（`server/src/twofa/vaultStore.ts`、`twofa/index.ts`、`server/src/mail/vaultStore.ts`、`mail/service.ts`）：
-  - 2FA：`VaultTwoFaStore` 实现 `TwoFaStore`（接口不变），条目映射为 `login`+`otp`（`otp.seed` 🔒），分组存 `vault_tags(kind='group')`、标签存 `vault_tags(kind='tag')` 并保留原 `id`/颜色/排序/`version`（`rev`）；分组改名/移动通过 `renameTag` 级联改写子孙分组与条目，孤立路径标签在 2FA 视图放根目录但保留在条目上。迁移前备份 `2fa.db.pre-vault`、只读拉取旧仓库一次合并后停写、普通标签与分组路径同名改名为 `<名>（标签）`、HLC 用 `updatedAt` + `legacy`、`initialRev` 承接原 `version`，完成后 `dedupeLocalItems()` 并写 `meta.migrated_2fa`。
-  - 邮箱：`VaultMailStore` 实现 `MailAccountStore`（接口不变），条目类型 `mail`，`mail.password` 🔒 仅 IMAP 登录时 `revealParam` 取用，`proxy` 存本机字段 `l.proxy`。迁移前备份 `accounts.json.pre-vault`、写 `meta.migrated_mail`；`onChange(kind, ids, origin)` 收到远端变更时清缓存关连接。
+  - 2FA：`VaultTwoFaStore` 实现 `TwoFaStore`（接口不变），条目映射为 `login`+`otp`（`otp.seed` 🔒），分组存 `vault_tags(kind='group')`、标签存 `vault_tags(kind='tag')` 并保留原 `id`/颜色/排序/`version`（`rev`）；分组改名/移动通过 `renameTag` 级联改写子孙分组与条目，孤立路径标签在 2FA 视图放根目录但保留在条目上。迁移前备份 `2fa.db.pre-vault`、只读拉取旧仓库一次合并后停写、普通标签与分组路径同名改名为 `<名>（标签）`、HLC 用 `updatedAt` + `legacy`、`initialRev` 承接原 `version`，完成后 `dedupeLocalItems()` 并写 `meta.migrated_2fa`。新增 session-only 接口 `GET /api/2fa/entries/:id/code`（`TwoFaService.getCode`，不计使用次数），`TwoFactorPanel` 反显关联邮箱。
+  - 邮箱：`VaultMailStore` 实现 `MailAccountStore`（接口不变），条目类型 `mail`，`mail.password` / `mail.webPassword` / `mail.recoveryCodes` 🔒 仅服务端 `revealParam` 取用，`otpItemId` 引用 2FA 条目（不叠加 `login`/`otp` 类型避免自然键去重吞条目），`proxy` 存本机字段 `l.proxy`。迁移前备份 `accounts.json.pre-vault`、写 `meta.migrated_mail`；`onChange(kind, ids, origin)` 收到远端变更时清缓存关连接。
 - **应急解密脚本**（`scripts/cosyee-vault-decrypt.mjs`）：零依赖 Node 18+，支持 `manifest.json` / `types.json` / `items-NN.json` 多文件解密，自动解封 `vf1:` 密封串并为 `otp` 条目输出 `otpauth://` 与当前 TOTP 验证码，同时兼容旧版 `cosyee-2fa-vault` v2。
 
 ## 踩坑

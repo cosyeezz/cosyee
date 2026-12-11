@@ -4,7 +4,43 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { HttpError } from '../workspaces.js';
 import { decodeKey, decryptString, encodeKey, encryptString, generateKey } from './crypto.js';
-import type { MailAccount, MailAccountInput, MailAuthType, ResolvedMailAccount, StoredMailAccount } from './types.js';
+import type {
+  EncryptedSecret,
+  MailAccount,
+  MailAccountInput,
+  MailAuthType,
+  MailRevealField,
+  ResolvedMailAccount,
+  StoredMailAccount,
+} from './types.js';
+
+interface WebSecretPayload {
+  password?: string;
+  recoveryCodes?: string;
+}
+
+/** 规范化辅助邮箱列表：去空白、去空项、保序去重；空时返回 undefined */
+export function normalizeAuxEmails(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(trimmed);
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function normalizeOptionalString(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  return trimmed ? trimmed : undefined;
+}
 
 /** 默认账号颜色调色板 */
 export const MAIL_COLOR_PALETTE: readonly string[] = [
@@ -49,6 +85,10 @@ async function writeFileAtomic(file: string, content: string): Promise<void> {
 }
 
 function stripSecret(rec: StoredMailAccount): MailAccount {
+  const auxEmails = normalizeAuxEmails(rec.auxEmails);
+  const webLoginUrl = normalizeOptionalString(rec.webLoginUrl);
+  const otpItemId = normalizeOptionalString(rec.otpItemId);
+  const recoveryEmail = normalizeOptionalString(rec.recoveryEmail);
   return {
     id: rec.id,
     label: rec.label,
@@ -63,6 +103,13 @@ function stripSecret(rec: StoredMailAccount): MailAccount {
     createdAt: rec.createdAt,
     authType: rec.authType === 'oauth-ms' ? 'oauth-ms' : 'password',
     needsReauth: Boolean(rec.needsReauth),
+    hasWebPassword: Boolean(rec.hasWebPassword),
+    hasRecoveryCodes: Boolean(rec.hasRecoveryCodes),
+    ...(webLoginUrl ? { webLoginUrl } : {}),
+    ...(otpItemId ? { otpItemId } : {}),
+    ...(auxEmails ? { auxEmails } : {}),
+    ...(recoveryEmail ? { recoveryEmail } : {}),
+    ...(rec.keepLogin !== undefined ? { keepLogin: Boolean(rec.keepLogin) } : {}),
   };
 }
 
@@ -80,6 +127,7 @@ export interface MailAccountStore {
   update(id: string, patch: Partial<MailAccountInput>): Promise<MailAccount>;
   setRefreshToken(id: string, refreshToken: string): Promise<MailAccount | null>;
   setNeedsReauth(id: string, needsReauth: boolean): Promise<void>;
+  revealField(id: string, field: MailRevealField): Promise<string | null>;
   remove(id: string): Promise<boolean>;
 }
 
@@ -153,6 +201,49 @@ export class MailStore implements MailAccountStore {
     return MAIL_COLOR_PALETTE[existing.length % MAIL_COLOR_PALETTE.length]!;
   }
 
+  private readWebSecret(rec: StoredMailAccount): WebSecretPayload {
+    if (!rec.webSecret) return {};
+    const key = this.ensureKeySync();
+    try {
+      const raw = decryptString(rec.webSecret, key);
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      const out: WebSecretPayload = {};
+      if (typeof parsed.password === 'string' && parsed.password.length > 0) {
+        out.password = parsed.password;
+      }
+      if (typeof parsed.recoveryCodes === 'string' && parsed.recoveryCodes.length > 0) {
+        out.recoveryCodes = parsed.recoveryCodes;
+      }
+      return out;
+    } catch {
+      return {};
+    }
+  }
+
+  private encodeWebSecret(payload: WebSecretPayload, key: Buffer): {
+    webSecret?: EncryptedSecret;
+    hasWebPassword: boolean;
+    hasRecoveryCodes: boolean;
+  } {
+    const clean: WebSecretPayload = {};
+    if (typeof payload.password === 'string' && payload.password.length > 0) {
+      clean.password = payload.password;
+    }
+    if (typeof payload.recoveryCodes === 'string' && payload.recoveryCodes.length > 0) {
+      clean.recoveryCodes = payload.recoveryCodes;
+    }
+    const hasWebPassword = Boolean(clean.password);
+    const hasRecoveryCodes = Boolean(clean.recoveryCodes);
+    if (!hasWebPassword && !hasRecoveryCodes) {
+      return { hasWebPassword: false, hasRecoveryCodes: false };
+    }
+    return {
+      webSecret: encryptString(JSON.stringify(clean), key),
+      hasWebPassword,
+      hasRecoveryCodes,
+    };
+  }
+
   /** 对外账号列表（不含密码与密文） */
   list(): MailAccount[] {
     return this.loadAccounts().map(stripSecret);
@@ -205,6 +296,19 @@ export class MailStore implements MailAccountStore {
     const rawColor = input.color?.trim() ?? '';
     const color = HEX_COLOR_RE.test(rawColor) ? rawColor : this.pickColor(list);
 
+    const webPayload: WebSecretPayload = {};
+    if (typeof input.webPassword === 'string' && input.webPassword.length > 0) {
+      webPayload.password = input.webPassword;
+    }
+    if (typeof input.recoveryCodes === 'string' && input.recoveryCodes.length > 0) {
+      webPayload.recoveryCodes = input.recoveryCodes;
+    }
+    const encodedWeb = this.encodeWebSecret(webPayload, key);
+    const webLoginUrl = normalizeOptionalString(input.webLoginUrl);
+    const otpItemId = normalizeOptionalString(input.otpItemId);
+    const auxEmails = normalizeAuxEmails(input.auxEmails);
+    const recoveryEmail = normalizeOptionalString(input.recoveryEmail);
+
     const record: StoredMailAccount = {
       id: generateId(),
       label: input.label?.trim() || email,
@@ -219,8 +323,16 @@ export class MailStore implements MailAccountStore {
       createdAt: Date.now(),
       authType,
       needsReauth: false,
+      hasWebPassword: encodedWeb.hasWebPassword,
+      hasRecoveryCodes: encodedWeb.hasRecoveryCodes,
+      ...(webLoginUrl ? { webLoginUrl } : {}),
+      ...(otpItemId ? { otpItemId } : {}),
+      ...(auxEmails ? { auxEmails } : {}),
+      ...(recoveryEmail ? { recoveryEmail } : {}),
+      ...(input.keepLogin !== undefined ? { keepLogin: Boolean(input.keepLogin) } : {}),
       ...(password ? { secret: encryptString(password, key) } : {}),
       ...(extra?.refreshToken ? { refreshTokenSecret: encryptString(extra.refreshToken, key) } : {}),
+      ...(encodedWeb.webSecret ? { webSecret: encodedWeb.webSecret } : {}),
     };
     list.push(record);
     await this.saveAccounts(list);
@@ -261,8 +373,46 @@ export class MailStore implements MailAccountStore {
             ? 'oauth-ms'
             : 'password';
 
+    let nextWebSecret = cur.webSecret;
+    let nextHasWebPassword = Boolean(cur.hasWebPassword);
+    let nextHasRecoveryCodes = Boolean(cur.hasRecoveryCodes);
+    const webPasswordTouched =
+      patch.webPassword === null || (typeof patch.webPassword === 'string' && patch.webPassword.length > 0);
+    const recoveryCodesTouched =
+      patch.recoveryCodes === null || (typeof patch.recoveryCodes === 'string' && patch.recoveryCodes.length > 0);
+    if (webPasswordTouched || recoveryCodesTouched) {
+      const payload = this.readWebSecret(cur);
+      if (patch.webPassword === null) {
+        delete payload.password;
+      } else if (typeof patch.webPassword === 'string' && patch.webPassword.length > 0) {
+        payload.password = patch.webPassword;
+      }
+      if (patch.recoveryCodes === null) {
+        delete payload.recoveryCodes;
+      } else if (typeof patch.recoveryCodes === 'string' && patch.recoveryCodes.length > 0) {
+        payload.recoveryCodes = patch.recoveryCodes;
+      }
+      const key = this.ensureKeySync();
+      const encodedWeb = this.encodeWebSecret(payload, key);
+      nextWebSecret = encodedWeb.webSecret;
+      nextHasWebPassword = encodedWeb.hasWebPassword;
+      nextHasRecoveryCodes = encodedWeb.hasRecoveryCodes;
+    }
+
+    const nextWebLoginUrl =
+      patch.webLoginUrl !== undefined ? normalizeOptionalString(patch.webLoginUrl) : normalizeOptionalString(cur.webLoginUrl);
+    const nextOtpItemId =
+      patch.otpItemId !== undefined ? normalizeOptionalString(patch.otpItemId) : normalizeOptionalString(cur.otpItemId);
+    const nextAuxEmails =
+      patch.auxEmails !== undefined ? normalizeAuxEmails(patch.auxEmails) : normalizeAuxEmails(cur.auxEmails);
+    const nextRecoveryEmail =
+      patch.recoveryEmail !== undefined
+        ? normalizeOptionalString(patch.recoveryEmail)
+        : normalizeOptionalString(cur.recoveryEmail);
+    const nextKeepLogin = patch.keepLogin !== undefined ? Boolean(patch.keepLogin) : cur.keepLogin;
+
     const updated: StoredMailAccount = {
-      ...cur,
+      id: cur.id,
       label: patch.label !== undefined ? patch.label.trim() || nextEmail : cur.label,
       email: nextEmail,
       host: nextHost,
@@ -271,8 +421,20 @@ export class MailStore implements MailAccountStore {
       user: patch.user !== undefined ? patch.user.trim() || nextEmail : cur.user,
       color: nextColor,
       proxy: patch.proxy !== undefined ? patch.proxy.trim() || 'auto' : cur.proxy,
+      mailbox: cur.mailbox,
+      createdAt: cur.createdAt,
       authType: nextAuthType,
+      needsReauth: Boolean(cur.needsReauth),
+      hasWebPassword: nextHasWebPassword,
+      hasRecoveryCodes: nextHasRecoveryCodes,
+      ...(nextWebLoginUrl ? { webLoginUrl: nextWebLoginUrl } : {}),
+      ...(nextOtpItemId ? { otpItemId: nextOtpItemId } : {}),
+      ...(nextAuxEmails ? { auxEmails: nextAuxEmails } : {}),
+      ...(nextRecoveryEmail ? { recoveryEmail: nextRecoveryEmail } : {}),
+      ...(nextKeepLogin !== undefined ? { keepLogin: nextKeepLogin } : {}),
       ...(nextSecret ? { secret: nextSecret } : {}),
+      ...(cur.refreshTokenSecret ? { refreshTokenSecret: cur.refreshTokenSecret } : {}),
+      ...(nextWebSecret ? { webSecret: nextWebSecret } : {}),
     };
     list[idx] = updated;
     await this.saveAccounts(list);
@@ -306,6 +468,15 @@ export class MailStore implements MailAccountStore {
     if (Boolean(cur.needsReauth) === needsReauth) return;
     list[idx] = { ...cur, needsReauth };
     await this.saveAccounts(list);
+  }
+
+  /** 解密读取单个网页凭据字段（仅服务端 session-only 接口使用） */
+  async revealField(id: string, field: MailRevealField): Promise<string | null> {
+    const rec = this.loadAccounts().find((a) => a.id === id);
+    if (!rec) return null;
+    const payload = this.readWebSecret(rec);
+    const val = field === 'webPassword' ? payload.password : payload.recoveryCodes;
+    return typeof val === 'string' && val.length > 0 ? val : null;
   }
 
   /** 删除账号 */

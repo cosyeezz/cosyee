@@ -26,6 +26,7 @@ export const MAIL_PRESETS: readonly MailPreset[] = [
     authType: 'password',
     note: '需开启两步验证后生成 16 位应用密码；Google Workspace 账号可能被管理员禁用 IMAP/应用密码',
     helpUrl: 'https://myaccount.google.com/apppasswords',
+    webLoginUrl: 'https://mail.google.com/',
     guide: [
       { text: '开启两步验证', url: 'https://myaccount.google.com/signinoptions/two-step-verification' },
       { text: '生成应用密码', url: 'https://myaccount.google.com/apppasswords' },
@@ -43,6 +44,7 @@ export const MAIL_PRESETS: readonly MailPreset[] = [
     authType: 'password',
     note: '在 QQ 邮箱设置 → 账号与安全（或「账户」）→ 开启 IMAP/SMTP 服务后生成授权码',
     helpUrl: 'https://mail.qq.com/',
+    webLoginUrl: 'https://mail.qq.com/',
     guide: [
       { text: '登录 QQ 邮箱网页版', url: 'https://mail.qq.com/' },
       { text: '设置 → 账号与安全（或「账户」）→ 开启 IMAP/SMTP 服务' },
@@ -60,6 +62,7 @@ export const MAIL_PRESETS: readonly MailPreset[] = [
     authType: 'password',
     note: '在网易邮箱设置 → POP3/SMTP/IMAP 中开启 IMAP/SMTP 服务并获取授权码',
     helpUrl: 'https://mail.163.com/',
+    webLoginUrl: 'https://mail.163.com/',
     guide: [
       { text: '登录网易 163 邮箱网页版', url: 'https://mail.163.com/' },
       { text: '设置 → POP3/SMTP/IMAP → 开启 IMAP/SMTP 服务' },
@@ -76,6 +79,7 @@ export const MAIL_PRESETS: readonly MailPreset[] = [
     authType: 'oauth-ms',
     note: '使用微软账号 OAuth2 设备码登录，需先在 Outlook 网页版开启 IMAP',
     helpUrl: 'https://outlook.live.com/mail/0/options/mail/forwarding',
+    webLoginUrl: 'https://outlook.live.com/mail/',
     guide: [
       {
         text: '在网页版打开「转发和 IMAP」，开启「允许设备和应用使用 IMAP」',

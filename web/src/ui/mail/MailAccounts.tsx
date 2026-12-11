@@ -1,12 +1,45 @@
-// 邮箱账号管理：已添加账号列表（编辑 / 删除 / 重新登录）+ 添加 / 编辑表单（预设、接入指引、应用密码、服务器、代理），保存前先测连接。
+// 邮箱账号管理：按服务商分组折叠的账号列表（凭据快捷操作 + 保持登录状态点 + 更多菜单）
+// + 添加 / 编辑表单（预设、接入指引、应用密码、服务器与代理、网页登录凭据区），保存前先测连接。
 // Outlook（authType oauth-ms）不填密码：设备码登录 → 显示验证网址和代码（可复制）→ 轮询登录任务 → 成功后自动添加。
-import { useEffect, useMemo, useRef, useState } from 'react';
-import type { MailAccount, MailAccountInput, MailAuthType, MailOAuthStart, MailPreset } from '@cosyee/shared';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type {
+  KeepLoginItem,
+  MailAccount,
+  MailAccountInput,
+  MailAuthType,
+  MailFillField,
+  MailOAuthStart,
+  MailPreset,
+  MailRevealField,
+} from '@cosyee/shared';
+import { ApiError } from '../../core/api';
+import { copyText } from '../../core/browser';
+import { formatTotpCode } from '../../core/twofa/totp';
+import { Fold, useFoldOpen } from '../context/Fold';
+import '../context/styles/section-fold.css';
 import { Icon } from '../icons/Icon';
-import { Badge, Button, IconButton, Select, Switch, TextField, type SelectOption } from '../kit';
+import {
+  Badge,
+  Button,
+  Dialog,
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+  IconButton,
+  Select,
+  Switch,
+  TextField,
+  type SelectOption,
+} from '../kit';
+import { SecretField } from '../kit/SecretField';
+import { CountdownRing } from '../twofa/CountdownRing';
 import { CopyButton } from './MailCopy';
 import { presetForEmail } from './mailFormat';
+import { groupMailAccounts, type MailAccountGroup } from './mailGroup';
 import type { MailClient } from './MailPanel';
+import { useAccountOtp, type TwoFaCodeFetcher } from './useAccountOtp';
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -16,6 +49,14 @@ const PROXY_OPTIONS: SelectOption<ProxyMode>[] = [
   { value: 'none', label: '直连' },
   { value: 'custom', label: '自定义代理' },
 ];
+
+const SECURITY_HINT = '密码和凭据只加密保存在这台电脑；AI 读不到；邮件只读，不会代你发信。';
+
+interface TwoFaOption {
+  id: string;
+  issuer: string;
+  account: string;
+}
 
 interface Draft {
   preset: string;
@@ -27,6 +68,15 @@ interface Draft {
   secure: boolean;
   proxyMode: ProxyMode;
   proxyUrl: string;
+  webPassword: string;
+  clearWebPassword: boolean;
+  webLoginUrl: string;
+  otpItemId: string;
+  auxEmails: string[];
+  recoveryEmail: string;
+  recoveryCodes: string;
+  clearRecoveryCodes: boolean;
+  keepLogin: boolean;
 }
 
 const authOf = (p: MailPreset | undefined): MailAuthType => p?.authType ?? 'password';
@@ -48,6 +98,208 @@ function GuideLink({ url }: { url: string }) {
   );
 }
 
+/** 保持登录状态点：正常 / 需登录 / 风控 / 未检查 */
+function KeepLoginDot({ item }: { item?: KeepLoginItem }) {
+  const state = item?.lastResult ?? 'unchecked';
+  const map: Record<string, { cls: string; text: string }> = {
+    ok: { cls: 'is-ok', text: '保持登录：正常' },
+    logged_out: { cls: 'is-danger', text: '保持登录：需登录' },
+    risk: { cls: 'is-warn', text: '保持登录：风控退避' },
+    error: { cls: 'is-muted', text: item?.error ? `保持登录：${item.error}` : '保持登录：检查失败' },
+    unchecked: { cls: 'is-muted', text: '保持登录：未检查' },
+  };
+  const info = map[state] ?? map.unchecked;
+  return <span className={`cz-mail-kl-dot ${info.cls}`} title={info.text} aria-label={info.text} />;
+}
+
+/** 主行「复制密码」按钮：按需调用 reveal，不预取 */
+function CopyPasswordBtn({ onCopy }: { onCopy: () => Promise<boolean> }) {
+  const [busy, setBusy] = useState(false);
+  const [done, setDone] = useState(false);
+  useEffect(() => {
+    if (!done) return;
+    const t = window.setTimeout(() => setDone(false), 1500);
+    return () => window.clearTimeout(t);
+  }, [done]);
+  const click = async (e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (busy) return;
+    setBusy(true);
+    try {
+      if (await onCopy()) setDone(true);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Button size="sm" variant="neutral" disabled={busy} onClick={(e) => void click(e)} aria-label="复制网页密码">
+      <Icon name={done ? 'check' : 'copy'} size={13} />
+      {done ? '已复制' : '复制密码'}
+    </Button>
+  );
+}
+
+/** 主行关联 2FA 动态码胶囊：显示动态码 + 倒计时环，点击即复制 */
+function AccountOtpPill({ otpItemId, fetcher }: { otpItemId: string; fetcher: TwoFaCodeFetcher }) {
+  const { data } = useAccountOtp(otpItemId, fetcher);
+  const [done, setDone] = useState(false);
+  useEffect(() => {
+    if (!done) return;
+    const t = window.setTimeout(() => setDone(false), 1500);
+    return () => window.clearTimeout(t);
+  }, [done]);
+
+  const copy = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (!data?.code) return;
+    void copyText(data.code).then((ok) => { if (ok) setDone(true); });
+  };
+
+  return (
+    <button
+      type="button"
+      className={`cz-mail-otp-trigger${done ? ' is-copied' : ''}`}
+      onClick={copy}
+      disabled={!data}
+      title={done ? '已复制动态码' : '点击复制动态码'}
+      aria-label={data ? `复制动态码 ${data.code}` : '正在加载动态码'}
+    >
+      <span className="cz-mail-otp-trigger__code">{done ? '已复制' : data ? formatTotpCode(data.code) : '------'}</span>
+      {data && !done && <CountdownRing period={data.period} size={18} />}
+    </button>
+  );
+}
+
+/** 服务商分组折叠块：每组独立展开状态，默认展开 */
+function AccountGroupFold({
+  group,
+  children,
+}: {
+  group: MailAccountGroup;
+  children: React.ReactNode;
+}) {
+  const [open, toggle] = useFoldOpen(`mail-group:${group.id}`, true);
+  return (
+    <Fold
+      title={`${group.name} · ${group.accounts.length}`}
+      open={open}
+      onToggle={toggle}
+      className="cz-mail-group"
+    >
+      <ul className="cz-mail-accts__list" aria-label={group.name}>
+        {children}
+      </ul>
+    </Fold>
+  );
+}
+
+/** 可搜索的 2FA 关联选择器 */
+function TwoFaPicker({
+  value,
+  entries,
+  loading,
+  onChange,
+}: {
+  value: string;
+  entries: TwoFaOption[];
+  loading: boolean;
+  onChange: (id: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [q, setQ] = useState('');
+  const wrapRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: MouseEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) setOpen(false);
+    };
+    document.addEventListener('mousedown', onDown);
+    return () => document.removeEventListener('mousedown', onDown);
+  }, [open]);
+
+  const selected = entries.find((e) => e.id === value);
+  const filtered = useMemo(() => {
+    const kw = q.trim().toLowerCase();
+    if (!kw) return entries;
+    return entries.filter((e) => `${e.issuer} ${e.account}`.toLowerCase().includes(kw));
+  }, [entries, q]);
+
+  const label = selected
+    ? `${selected.issuer}${selected.account ? ` (${selected.account})` : ''}`
+    : value
+      ? `已关联 (${value})`
+      : '';
+
+  return (
+    <div className="cz-mail-2fa-pick" ref={wrapRef}>
+      <div className="cz-mail-2fa-pick__row">
+        <button
+          type="button"
+          className="ui-select-btn cz-mail-2fa-pick__btn"
+          aria-expanded={open}
+          aria-haspopup="listbox"
+          onClick={() => setOpen((v) => !v)}
+        >
+          <span className={label ? 'cz-mail-2fa-pick__val' : 'cz-mail-2fa-pick__ph'}>
+            {label || (loading ? '正在加载 2FA 条目…' : '选择关联的 2FA 条目（可选）')}
+          </span>
+          <Icon name="chevron-down" size={12} />
+        </button>
+        {value && (
+          <IconButton
+            size="sm"
+            onClick={() => { onChange(''); setOpen(false); }}
+            title="清除关联 2FA"
+            aria-label="清除关联 2FA"
+          >
+            <Icon name="close" size={13} />
+          </IconButton>
+        )}
+      </div>
+      {open && (
+        <div className="cz-mail-2fa-pick__pop" role="listbox" aria-label="2FA 条目列表">
+          <div className="cz-mail-2fa-pick__search">
+            <TextField
+              size="sm"
+              placeholder="搜索服务名或账号…"
+              value={q}
+              onChange={(e) => setQ(e.target.value)}
+              autoFocus
+            />
+          </div>
+          <div className="cz-mail-2fa-pick__list">
+            {filtered.length === 0 ? (
+              <div className="cz-mail-2fa-pick__empty">{entries.length === 0 ? '暂无 2FA 条目' : '无匹配条目'}</div>
+            ) : (
+              filtered.map((e) => {
+                const active = e.id === value;
+                return (
+                  <button
+                    key={e.id}
+                    type="button"
+                    role="option"
+                    aria-selected={active}
+                    className={`cz-mail-2fa-pick__opt${active ? ' is-active' : ''}`}
+                    onClick={() => {
+                      onChange(e.id);
+                      setOpen(false);
+                      setQ('');
+                    }}
+                  >
+                    <span className="cz-mail-2fa-pick__issuer">{e.issuer || '未命名'}</span>
+                    {e.account && <span className="cz-mail-2fa-pick__acct">{e.account}</span>}
+                  </button>
+                );
+              })
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 const emptyDraft = (presets: readonly MailPreset[]): Draft => {
   const p = presets.find((x) => x.id === 'gmail') ?? presets[0];
   return {
@@ -60,11 +312,22 @@ const emptyDraft = (presets: readonly MailPreset[]): Draft => {
     secure: p?.secure ?? true,
     proxyMode: 'auto',
     proxyUrl: '',
+    webPassword: '',
+    clearWebPassword: false,
+    webLoginUrl: p?.webLoginUrl ?? '',
+    otpItemId: '',
+    auxEmails: [],
+    recoveryEmail: '',
+    recoveryCodes: '',
+    clearRecoveryCodes: false,
+    keepLogin: false,
   };
 };
 
 const draftOf = (a: MailAccount, presets: readonly MailPreset[]): Draft => {
-  const p = presets.find((x) => x.host === a.host && x.id !== 'custom');
+  const host = a.host.trim().toLowerCase();
+  const p = presets.find((x) => x.id !== 'custom' && x.host.trim().toLowerCase() === host)
+    ?? (a.authType === 'oauth-ms' ? presets.find((x) => x.id === 'outlook') : undefined);
   const proxyMode: ProxyMode = a.proxy === 'auto' || a.proxy === 'none' ? a.proxy : 'custom';
   return {
     preset: p?.id ?? 'custom',
@@ -76,6 +339,15 @@ const draftOf = (a: MailAccount, presets: readonly MailPreset[]): Draft => {
     secure: a.secure,
     proxyMode,
     proxyUrl: proxyMode === 'custom' ? a.proxy : '',
+    webPassword: '',
+    clearWebPassword: false,
+    webLoginUrl: a.webLoginUrl ?? p?.webLoginUrl ?? '',
+    otpItemId: a.otpItemId ?? '',
+    auxEmails: a.auxEmails ? [...a.auxEmails] : [],
+    recoveryEmail: a.recoveryEmail ?? '',
+    recoveryCodes: '',
+    clearRecoveryCodes: false,
+    keepLogin: Boolean(a.keepLogin),
   };
 };
 
@@ -95,7 +367,11 @@ export function MailAccounts({ client, accounts, presets, startAdding, reauthId,
   const [editing, setEditing] = useState<string | null>(startAdding || accounts.length === 0 ? '' : null);
   const [draft, setDraft] = useState<Draft>(() => emptyDraft(presets));
   const [presetTouched, setPresetTouched] = useState(false);
+  const [urlTouched, setUrlTouched] = useState(false);
   const [advanced, setAdvanced] = useState(false);
+  const [webLoginOpen, setWebLoginOpen] = useState(false);
+  const [showWebPwd, setShowWebPwd] = useState(false);
+  const [auxInput, setAuxInput] = useState('');
   const [busy, setBusy] = useState<'test' | 'save' | null>(null);
   const [result, setResult] = useState<{ ok: boolean; text: string } | null>(null);
   const [confirmDel, setConfirmDel] = useState<string | null>(null);
@@ -106,18 +382,82 @@ export function MailAccounts({ client, accounts, presets, startAdding, reauthId,
   const flowFor = useRef<string>('');
   const flowSeq = useRef(0);
   const flowRef = useRef<HTMLDivElement>(null);
+  const [now, setNow] = useState(() => Date.now());
+
+  // 凭据查看弹窗 & 填入浏览器反馈
+  const [revealTarget, setRevealTarget] = useState<{ account: MailAccount; field: MailRevealField } | null>(null);
+  const [actionMsg, setActionMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const actionTimer = useRef<number>(0);
+
+  // 保持登录状态表（按 mailAccountId 索引）
+  const [keepLoginItems, setKeepLoginItems] = useState<KeepLoginItem[]>([]);
+  // 2FA 条目列表（表单关联选择器用）
+  const [twoFaEntries, setTwoFaEntries] = useState<TwoFaOption[]>([]);
+  const [twoFaLoading, setTwoFaLoading] = useState(false);
+
+  const flashAction = useCallback((ok: boolean, text: string) => {
+    setActionMsg({ ok, text });
+    window.clearTimeout(actionTimer.current);
+    actionTimer.current = window.setTimeout(() => setActionMsg(null), 3500);
+  }, []);
+
+  useEffect(() => () => window.clearTimeout(actionTimer.current), []);
+
+  // 加载保持登录状态并订阅 browser.login.changed
+  const loadKeepLogin = useCallback(async () => {
+    try {
+      const r = await client.keepLoginList();
+      setKeepLoginItems(r.items ?? []);
+    } catch {
+      /* 静默降级 */
+    }
+  }, [client]);
+
+  useEffect(() => {
+    void loadKeepLogin();
+    return client.subscribe((m) => {
+      if (m.t === 'browser.login.changed' || m.t === 'browser.login') {
+        void loadKeepLogin();
+      }
+    });
+  }, [client, loadKeepLogin]);
+
+  const keepLoginByAccount = useMemo(() => {
+    const map = new Map<string, KeepLoginItem>();
+    for (const item of keepLoginItems) {
+      if (item.source === 'mail' && item.mailAccountId) {
+        map.set(item.mailAccountId, item);
+      }
+    }
+    return map;
+  }, [keepLoginItems]);
+
+  // 展开「网页登录」表单时按需加载 2FA 列表
+  useEffect(() => {
+    if (editing === null || !webLoginOpen) return;
+    let cancelled = false;
+    setTwoFaLoading(true);
+    void client.twoFaEntries().then(
+      (list) => { if (!cancelled) setTwoFaEntries(list); },
+      () => { if (!cancelled) setTwoFaEntries([]); },
+    ).finally(() => {
+      if (!cancelled) setTwoFaLoading(false);
+    });
+    return () => { cancelled = true; };
+  }, [client, editing, webLoginOpen]);
+
   // 登录流程开始（尤其是从账号行点「重新登录」）时，把设备码块滚进视野
   const flowPhase = flow?.phase;
   useEffect(() => {
     if (flowPhase) flowRef.current?.scrollIntoView({ block: 'nearest' });
   }, [flowPhase]);
-  const [now, setNow] = useState(() => Date.now());
 
-  // 预设晚于组件加载到达时，补上默认服务器
+  // 预设晚于组件加载到达时，补上默认服务器与登录页
   useEffect(() => {
     if (editing === '' && !draft.host && presets.length) setDraft(emptyDraft(presets));
   }, [presets]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  const groups = useMemo(() => groupMailAccounts(accounts, presets), [accounts, presets]);
   const preset = presets.find((p) => p.id === draft.preset);
   const editingAcct = editing ? accounts.find((a) => a.id === editing) : undefined;
   const isOAuth = editingAcct ? editingAcct.authType === 'oauth-ms' : authOf(preset) === 'oauth-ms';
@@ -132,7 +472,12 @@ export function MailAccounts({ client, accounts, presets, startAdding, reauthId,
 
   const applyPreset = (id: string) => {
     const p = presets.find((x) => x.id === id);
-    setDraft((d) => ({ ...d, preset: id, ...(p && p.id !== 'custom' ? { host: p.host, port: String(p.port), secure: p.secure } : {}) }));
+    setDraft((d) => ({
+      ...d,
+      preset: id,
+      ...(p && p.id !== 'custom' ? { host: p.host, port: String(p.port), secure: p.secure } : {}),
+      ...(!urlTouched ? { webLoginUrl: p?.webLoginUrl ?? '' } : {}),
+    }));
     setResult(null);
   };
 
@@ -144,6 +489,7 @@ export function MailAccounts({ client, accounts, presets, startAdding, reauthId,
         if (p && p.id !== d.preset) {
           next.preset = p.id;
           if (p.id !== 'custom') Object.assign(next, { host: p.host, port: String(p.port), secure: p.secure });
+          if (!urlTouched) next.webLoginUrl = p.webLoginUrl ?? '';
         }
       }
       return next;
@@ -161,7 +507,11 @@ export function MailAccounts({ client, accounts, presets, startAdding, reauthId,
     setEditing('');
     setDraft(emptyDraft(presets));
     setPresetTouched(false);
+    setUrlTouched(false);
     setAdvanced(false);
+    setWebLoginOpen(false);
+    setShowWebPwd(false);
+    setAuxInput('');
     setResult(null);
   };
 
@@ -170,8 +520,25 @@ export function MailAccounts({ client, accounts, presets, startAdding, reauthId,
     setEditing(a.id);
     setDraft(draftOf(a, presets));
     setPresetTouched(true);
+    setUrlTouched(Boolean(a.webLoginUrl));
     setAdvanced(false);
+    setWebLoginOpen(Boolean(a.hasWebPassword || a.hasRecoveryCodes || a.otpItemId || a.keepLogin || a.auxEmails?.length || a.recoveryEmail));
+    setShowWebPwd(false);
+    setAuxInput('');
     setResult(null);
+  };
+
+  const addAuxEmail = () => {
+    const v = auxInput.trim();
+    if (!v) return;
+    if (!draft.auxEmails.includes(v)) {
+      set('auxEmails', [...draft.auxEmails, v]);
+    }
+    setAuxInput('');
+  };
+
+  const removeAuxEmail = (email: string) => {
+    set('auxEmails', draft.auxEmails.filter((x) => x !== email));
   };
 
   const input = (): MailAccountInput | string => {
@@ -184,7 +551,13 @@ export function MailAccounts({ client, accounts, presets, startAdding, reauthId,
     if (!Number.isInteger(port) || port <= 0 || port > 65535) return '端口应为 1–65535 的整数';
     const proxy = draft.proxyMode === 'custom' ? draft.proxyUrl.trim() : draft.proxyMode;
     if (draft.proxyMode === 'custom' && !/^(https?|socks[45]?h?):\/\//i.test(proxy)) return '代理地址应以 http:// 或 socks5:// 开头';
-    return {
+    const webLoginUrl = draft.webLoginUrl.trim();
+    const pendingAux = auxInput.trim();
+    const auxEmails = pendingAux && !draft.auxEmails.includes(pendingAux)
+      ? [...draft.auxEmails, pendingAux]
+      : draft.auxEmails;
+    const recoveryEmail = draft.recoveryEmail.trim();
+    const out: MailAccountInput = {
       email,
       label: draft.label.trim(),
       host,
@@ -194,7 +567,17 @@ export function MailAccounts({ client, accounts, presets, startAdding, reauthId,
       password: isOAuth ? undefined : draft.password || undefined,
       proxy,
       ...(isOAuth ? { authType: 'oauth-ms' as const } : {}),
+      webLoginUrl: webLoginUrl || undefined,
+      otpItemId: draft.otpItemId ? draft.otpItemId : (editing ? null : undefined),
+      auxEmails: auxEmails.length > 0 || editing ? auxEmails : undefined,
+      recoveryEmail: recoveryEmail || (editing ? '' : undefined),
+      keepLogin: Boolean(webLoginUrl) && draft.keepLogin,
     };
+    if (draft.clearWebPassword) out.webPassword = null;
+    else if (draft.webPassword) out.webPassword = draft.webPassword;
+    if (draft.clearRecoveryCodes) out.recoveryCodes = null;
+    else if (draft.recoveryCodes) out.recoveryCodes = draft.recoveryCodes;
+    return out;
   };
 
   /** 微软设备码登录；accountId 有值时为重新登录已有账号 */
@@ -303,47 +686,139 @@ export function MailAccounts({ client, accounts, presets, startAdding, reauthId,
     }
   };
 
+  const handleCopyPassword = async (a: MailAccount): Promise<boolean> => {
+    try {
+      const { value } = await client.reveal(a.id, 'webPassword');
+      return await copyText(value);
+    } catch (e) {
+      flashAction(false, errText(e));
+      return false;
+    }
+  };
+
+  const handleFill = async (a: MailAccount, field: MailFillField) => {
+    try {
+      const r = await client.fill(a.id, field);
+      flashAction(true, `已填入浏览器${r.host ? `（${r.host}）` : ''}`);
+    } catch (e) {
+      const is409 = (e instanceof ApiError && e.status === 409) || (e as { status?: number })?.status === 409;
+      flashAction(false, is409 ? '先打开内置浏览器并点中输入框' : errText(e));
+    }
+  };
+
+  const handleOpenLogin = async (url: string) => {
+    try {
+      await client.openLoginPage(url);
+    } catch (e) {
+      flashAction(false, errText(e));
+    }
+  };
+
+  const renderRow = (a: MailAccount) => {
+    const keepItem = keepLoginByAccount.get(a.id);
+    const hasCredMenu = a.hasWebPassword || Boolean(a.webLoginUrl) || Boolean(a.otpItemId) || a.hasRecoveryCodes;
+
+    return (
+      <li
+        key={a.id}
+        className={`cz-mail-acct-row${editing === a.id ? ' is-editing' : ''}`}
+        style={{ '--acct': a.color } as React.CSSProperties}
+      >
+        <span className="cz-mail-acct__dot" aria-hidden="true" />
+        <div className="cz-mail-acct-row__info">
+          <div className="cz-mail-acct-row__name">
+            <span className="cz-mail-acct-row__label">{a.label || a.email}</span>
+            {(a.keepLogin || keepItem) && <KeepLoginDot item={keepItem} />}
+            {a.authType === 'oauth-ms' && <Badge variant="neutral">微软登录</Badge>}
+            {a.needsReauth && <Badge variant="warn">登录已失效</Badge>}
+          </div>
+          <div className="cz-mail-acct-row__sub">
+            {a.label ? `${a.email} · ` : ''}{a.host}{a.proxy === 'none' ? ' · 直连' : a.proxy === 'auto' ? '' : ' · 自定义代理'}
+          </div>
+          {confirmDel === a.id && delErr && <div className="cz-mail-err">{delErr}</div>}
+        </div>
+
+        {confirmDel === a.id ? (
+          <div className="cz-mail-acct-row__ops">
+            <Button size="sm" variant="ghost" onClick={() => setConfirmDel(null)} disabled={delBusy}>取消</Button>
+            <Button size="sm" variant="danger" loading={delBusy} onClick={() => void remove(a.id)}>删除账号</Button>
+          </div>
+        ) : (
+          <div className="cz-mail-acct-row__ops">
+            {a.needsReauth && (
+              <Button size="sm" variant="neutral" onClick={() => { startEdit(a); void startOAuth(a.id); }}>重新登录</Button>
+            )}
+            {a.hasWebPassword && <CopyPasswordBtn onCopy={() => handleCopyPassword(a)} />}
+            {a.otpItemId && <AccountOtpPill otpItemId={a.otpItemId} fetcher={client.twoFaCode} />}
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <IconButton size="sm" title="更多操作" aria-label={`${a.email} 更多操作`}>
+                  <Icon name="more" size={14} />
+                </IconButton>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end">
+                {a.hasWebPassword && (
+                  <DropdownMenuItem onSelect={() => setRevealTarget({ account: a, field: 'webPassword' })}>
+                    <Icon name="eye" size={13} />查看密码
+                  </DropdownMenuItem>
+                )}
+                {a.webLoginUrl && (
+                  <DropdownMenuItem onSelect={() => void handleOpenLogin(a.webLoginUrl!)}>
+                    <Icon name="globe" size={13} />打开登录页
+                  </DropdownMenuItem>
+                )}
+                {a.hasWebPassword && (
+                  <DropdownMenuItem onSelect={() => void handleFill(a, 'webPassword')}>
+                    <Icon name="key" size={13} />填入浏览器 · 密码
+                  </DropdownMenuItem>
+                )}
+                {a.otpItemId && (
+                  <DropdownMenuItem onSelect={() => void handleFill(a, 'otp')}>
+                    <Icon name="twofa" size={13} />填入浏览器 · 动态码
+                  </DropdownMenuItem>
+                )}
+                {a.hasRecoveryCodes && (
+                  <DropdownMenuItem onSelect={() => setRevealTarget({ account: a, field: 'recoveryCodes' })}>
+                    <Icon name="lock" size={13} />查看 / 复制恢复码
+                  </DropdownMenuItem>
+                )}
+                {hasCredMenu && <DropdownMenuSeparator />}
+                <DropdownMenuItem onSelect={() => startEdit(a)}>
+                  <Icon name="pencil" size={13} />编辑
+                </DropdownMenuItem>
+                <DropdownMenuItem onSelect={() => { setConfirmDel(a.id); setDelErr(null); }}>
+                  <Icon name="trash" size={13} />删除
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+          </div>
+        )}
+      </li>
+    );
+  };
+
   return (
     <div className="cz-mail-accts">
-      {accounts.length > 0 && (
-        <ul className="cz-mail-accts__list" aria-label="已添加的邮箱">
-          {accounts.map((a) => (
-            <li key={a.id} className={`cz-mail-acct-row${editing === a.id ? ' is-editing' : ''}`} style={{ '--acct': a.color } as React.CSSProperties}>
-              <span className="cz-mail-acct__dot" aria-hidden="true" />
-              <div className="cz-mail-acct-row__info">
-                <div className="cz-mail-acct-row__name">
-                  <span className="cz-mail-acct-row__label">{a.label || a.email}</span>
-                  {a.authType === 'oauth-ms' && <Badge variant="neutral">微软登录</Badge>}
-                  {a.needsReauth && <Badge variant="warn">登录已失效</Badge>}
-                </div>
-                <div className="cz-mail-acct-row__sub">
-                  {a.label ? `${a.email} · ` : ''}{a.host}{a.proxy === 'none' ? ' · 直连' : a.proxy === 'auto' ? '' : ' · 自定义代理'}
-                </div>
-                {confirmDel === a.id && delErr && <div className="cz-mail-err">{delErr}</div>}
-              </div>
-              {confirmDel === a.id ? (
-                <div className="cz-mail-acct-row__ops">
-                  <Button size="sm" variant="ghost" onClick={() => setConfirmDel(null)} disabled={delBusy}>取消</Button>
-                  <Button size="sm" variant="danger" loading={delBusy} onClick={() => void remove(a.id)}>删除账号</Button>
-                </div>
-              ) : (
-                <div className="cz-mail-acct-row__ops">
-                  {a.needsReauth && (
-                    <Button size="sm" variant="neutral" onClick={() => { startEdit(a); void startOAuth(a.id); }}>重新登录</Button>
-                  )}
-                  <IconButton size="sm" onClick={() => startEdit(a)} title="编辑" aria-label={`编辑 ${a.email}`}><Icon name="pencil" size={14} /></IconButton>
-                  <IconButton size="sm" onClick={() => { setConfirmDel(a.id); setDelErr(null); }} title="删除" aria-label={`删除 ${a.email}`}><Icon name="trash" size={14} /></IconButton>
-                </div>
-              )}
-            </li>
+      {actionMsg && (
+        <div className={actionMsg.ok ? 'cz-mail-ok' : 'cz-mail-err'} role={actionMsg.ok ? 'status' : 'alert'}>
+          {actionMsg.text}
+        </div>
+      )}
+
+      {groups.length > 0 && (
+        <div className="cz-mail-groups" aria-label="已添加的邮箱">
+          {groups.map((g) => (
+            <AccountGroupFold key={g.id} group={g}>
+              {g.accounts.map(renderRow)}
+            </AccountGroupFold>
           ))}
-        </ul>
+        </div>
       )}
 
       {editing === null ? (
         <div className="cz-mail-accts__add">
           <Button variant="neutral" onClick={startAdd}><Icon name="plus" size={14} />添加邮箱</Button>
-          <p className="cz-mail-accts__hint">密码和登录凭据只加密保存在这台电脑上；邮件只读，不会代你发信。</p>
+          <p className="cz-mail-accts__hint">{SECURITY_HINT}</p>
         </div>
       ) : (
         <form
@@ -356,7 +831,7 @@ export function MailAccounts({ client, accounts, presets, startAdding, reauthId,
         >
           <div className="cz-mail-form__title">{editing ? '编辑邮箱' : '添加邮箱'}</div>
           {accounts.length === 0 && (
-            <p className="cz-mail-accts__hint">密码和登录凭据只加密保存在这台电脑上；邮件只读，不会代你发信。</p>
+            <p className="cz-mail-accts__hint">{SECURITY_HINT}</p>
           )}
 
           <label className="ui-field">
@@ -404,22 +879,195 @@ export function MailAccounts({ client, accounts, presets, startAdding, reauthId,
           ) : null}
 
           {!isOAuth && (
-          <label className="ui-field">
-            <span className="ui-field__label">{draft.preset === 'gmail' ? '应用密码' : '密码 / 授权码'}</span>
-            <TextField
-              type="password"
-              autoComplete="new-password"
-              placeholder={editing ? '留空表示不修改' : draft.preset === 'gmail' ? '16 位应用密码，不是登录密码' : '应用密码或授权码'}
-              value={draft.password}
-              onChange={(e) => set('password', e.target.value)}
-            />
-          </label>
+            <label className="ui-field">
+              <span className="ui-field__label">{draft.preset === 'gmail' ? '应用密码' : '密码 / 授权码'}</span>
+              <TextField
+                type="password"
+                autoComplete="new-password"
+                placeholder={editing ? '留空表示不修改' : draft.preset === 'gmail' ? '16 位应用密码，不是登录密码' : '应用密码或授权码'}
+                value={draft.password}
+                onChange={(e) => set('password', e.target.value)}
+              />
+            </label>
           )}
 
           <label className="ui-field">
             <span className="ui-field__label">显示名称</span>
             <TextField placeholder="可选，例如「工作」" value={draft.label} onChange={(e) => set('label', e.target.value)} />
           </label>
+
+          {/* 折叠区：网页登录（凭据保管 + 2FA 关联 + 保持登录） */}
+          <button
+            type="button"
+            className="cz-mail-form__more"
+            aria-expanded={webLoginOpen}
+            onClick={() => setWebLoginOpen((v) => !v)}
+          >
+            <Icon name="chevron-right" size={12} />
+            网页登录
+          </button>
+
+          {webLoginOpen && (
+            <div className="cz-mail-form__adv">
+              <div className="ui-field">
+                <div className="cz-mail-field-head">
+                  <span className="ui-field__label">登录密码</span>
+                  {editingAcct?.hasWebPassword && (
+                    <button
+                      type="button"
+                      className="cz-mail-clear-link"
+                      onClick={() => {
+                        set('clearWebPassword', !draft.clearWebPassword);
+                        if (!draft.clearWebPassword) set('webPassword', '');
+                      }}
+                    >
+                      {draft.clearWebPassword ? '撤销清除' : '清除'}
+                    </button>
+                  )}
+                </div>
+                <div className="cz-mail-pwd-wrap">
+                  <TextField
+                    type={showWebPwd ? 'text' : 'password'}
+                    autoComplete="new-password"
+                    disabled={draft.clearWebPassword}
+                    placeholder={
+                      draft.clearWebPassword
+                        ? '保存后将清除已保存的密码'
+                        : editingAcct?.hasWebPassword
+                          ? '已保存，留空不改'
+                          : '网页版登录密码（加密保存在本机）'
+                    }
+                    value={draft.webPassword}
+                    onChange={(e) => set('webPassword', e.target.value)}
+                  />
+                  <IconButton
+                    size="sm"
+                    className="cz-mail-pwd-eye"
+                    onClick={() => setShowWebPwd((v) => !v)}
+                    disabled={draft.clearWebPassword}
+                    title={showWebPwd ? '隐藏密码' : '显示密码'}
+                    aria-label={showWebPwd ? '隐藏密码' : '显示密码'}
+                  >
+                    <Icon name={showWebPwd ? 'eye-off' : 'eye'} size={14} />
+                  </IconButton>
+                </div>
+              </div>
+
+              <label className="ui-field">
+                <span className="ui-field__label">登录页地址</span>
+                <TextField
+                  type="url"
+                  placeholder="https://mail.google.com/"
+                  value={draft.webLoginUrl}
+                  onChange={(e) => {
+                    setUrlTouched(true);
+                    set('webLoginUrl', e.target.value);
+                  }}
+                />
+              </label>
+
+              <div className="ui-field">
+                <span className="ui-field__label">关联 2FA</span>
+                <TwoFaPicker
+                  value={draft.otpItemId}
+                  entries={twoFaEntries}
+                  loading={twoFaLoading}
+                  onChange={(id) => set('otpItemId', id)}
+                />
+              </div>
+
+              <div className="ui-field">
+                <span className="ui-field__label">辅助邮箱</span>
+                {draft.auxEmails.length > 0 && (
+                  <div className="cz-mail-aux-list">
+                    {draft.auxEmails.map((em) => (
+                      <span key={em} className="cz-mail-aux-item">
+                        <span>{em}</span>
+                        <button type="button" onClick={() => removeAuxEmail(em)} aria-label={`移除 ${em}`}>
+                          <Icon name="close" size={11} />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+                <div className="cz-mail-aux-add">
+                  <TextField
+                    type="email"
+                    placeholder="输入辅助邮箱后点添加"
+                    value={auxInput}
+                    onChange={(e) => setAuxInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        addAuxEmail();
+                      }
+                    }}
+                  />
+                  <Button type="button" size="sm" variant="neutral" onClick={addAuxEmail} disabled={!auxInput.trim()}>
+                    添加
+                  </Button>
+                </div>
+              </div>
+
+              <label className="ui-field">
+                <span className="ui-field__label">恢复邮箱</span>
+                <TextField
+                  type="email"
+                  placeholder="可选，用于找回账号"
+                  value={draft.recoveryEmail}
+                  onChange={(e) => set('recoveryEmail', e.target.value)}
+                />
+              </label>
+
+              <div className="ui-field">
+                <div className="cz-mail-field-head">
+                  <span className="ui-field__label">恢复码</span>
+                  {editingAcct?.hasRecoveryCodes && (
+                    <button
+                      type="button"
+                      className="cz-mail-clear-link"
+                      onClick={() => {
+                        set('clearRecoveryCodes', !draft.clearRecoveryCodes);
+                        if (!draft.clearRecoveryCodes) set('recoveryCodes', '');
+                      }}
+                    >
+                      {draft.clearRecoveryCodes ? '撤销清除' : '清除'}
+                    </button>
+                  )}
+                </div>
+                <textarea
+                  className="ui-textarea cz-mail-recovery-ta"
+                  rows={3}
+                  disabled={draft.clearRecoveryCodes}
+                  placeholder={
+                    draft.clearRecoveryCodes
+                      ? '保存后将清除已保存的恢复码'
+                      : editingAcct?.hasRecoveryCodes
+                        ? '已保存，留空不改'
+                        : '每行一个备份恢复码（加密保存在本机）'
+                  }
+                  value={draft.recoveryCodes}
+                  onChange={(e) => set('recoveryCodes', e.target.value)}
+                />
+              </div>
+
+              <label className="cz-mail-form__switch">
+                <span>
+                  保持登录
+                  {!draft.webLoginUrl.trim() && (
+                    <span className="cz-mail-form__switch-hint">（需先填写登录页地址）</span>
+                  )}
+                </span>
+                <Switch
+                  size="sm"
+                  checked={Boolean(draft.webLoginUrl.trim()) && draft.keepLogin}
+                  disabled={!draft.webLoginUrl.trim()}
+                  onCheckedChange={(v) => set('keepLogin', v)}
+                  aria-label="保持登录"
+                />
+              </label>
+            </div>
+          )}
 
           {!isCustom && (
             <button type="button" className="cz-mail-form__more" aria-expanded={showAdvanced} onClick={() => setAdvanced((v) => !v)}>
@@ -516,6 +1164,26 @@ export function MailAccounts({ client, accounts, presets, startAdding, reauthId,
             )}
           </div>
         </form>
+      )}
+
+      {revealTarget && (
+        <Dialog
+          title={revealTarget.field === 'webPassword' ? '网页登录密码' : '恢复码'}
+          size="sm"
+          dismiss="outside"
+          onClose={() => setRevealTarget(null)}
+        >
+          <div className="cz-mail-reveal-dlg">
+            <div className="cz-mail-reveal-dlg__acct">{revealTarget.account.label || revealTarget.account.email}</div>
+            <SecretField
+              autoReveal
+              multiline={revealTarget.field === 'recoveryCodes'}
+              what={revealTarget.field === 'webPassword' ? '网页密码' : '恢复码'}
+              onReveal={() => client.reveal(revealTarget.account.id, revealTarget.field).then((r) => r.value)}
+            />
+            <p className="cz-mail-accts__hint">明文显示 30 秒后自动收起。</p>
+          </div>
+        </Dialog>
       )}
     </div>
   );

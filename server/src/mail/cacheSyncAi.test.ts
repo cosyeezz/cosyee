@@ -196,6 +196,8 @@ function makeAccount(id: string, host = 'imap.test'): ResolvedMailAccount {
     proxy: 'none',
     mailbox: 'INBOX',
     createdAt: 1,
+    hasWebPassword: false,
+    hasRecoveryCodes: false,
   };
 }
 
@@ -842,6 +844,7 @@ describe('sanitizeMailSettings 校验', () => {
       syncMinutes: 15,
       remoteImages: false,
       ai: { enabled: true, route: { backend: 'claude', group: 'claude', model: 'haiku', effort: null } },
+      digest: DEFAULT_MAIL_SETTINGS.digest,
       msClientId: '12345678-1234-1234-1234-123456789abc',
       msTenant: 'organizations',
     });

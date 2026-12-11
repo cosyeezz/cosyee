@@ -8,6 +8,7 @@
 import { useLayoutEffect, useMemo, useState } from 'react';
 import {
   DEFAULT_MAIL_SETTINGS,
+  type KeepLoginItem,
   type MailAccount,
   type MailAiInfo,
   type MailCategoryFilter,
@@ -19,12 +20,13 @@ import {
   type MailSummary,
   type ServerMsg,
 } from '@cosyee/shared';
+import type { TwoFaEntry } from '../core/twofa/types';
 import MailPanel, { type MailClient } from '../ui/mail/MailPanel';
 import { MailNotice, type MailNoticeClient } from '../ui/mail/MailNotice';
 
 type Scene = 'ready' | 'empty' | 'error' | 'outlook' | 'notice';
 const SCENES: { id: Scene; name: string }[] = [
-  { id: 'ready', name: '四个邮箱' },
+  { id: 'ready', name: '五个邮箱' },
   { id: 'empty', name: '未添加' },
   { id: 'error', name: '有账号连不上' },
   { id: 'outlook', name: 'Outlook 登录' },
@@ -36,6 +38,7 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const PRESETS: MailPreset[] = [
   {
     id: 'gmail', name: 'Gmail', host: 'imap.gmail.com', port: 993, secure: true, domains: ['gmail.com', 'googlemail.com'], authType: 'password',
+    webLoginUrl: 'https://mail.google.com/',
     guide: [
       { text: '开启两步验证', url: 'https://myaccount.google.com/signinoptions/two-step-verification' },
       { text: '生成应用密码', url: 'https://myaccount.google.com/apppasswords' },
@@ -45,6 +48,7 @@ const PRESETS: MailPreset[] = [
   },
   {
     id: 'qq', name: 'QQ 邮箱', host: 'imap.qq.com', port: 993, secure: true, domains: ['qq.com', 'foxmail.com'], authType: 'password',
+    webLoginUrl: 'https://mail.qq.com/',
     guide: [
       { text: '登录 QQ 邮箱网页版', url: 'https://mail.qq.com/' },
       { text: '设置 → 账号与安全（或「账户」）→ 开启 IMAP/SMTP 服务' },
@@ -54,6 +58,7 @@ const PRESETS: MailPreset[] = [
   },
   {
     id: '163', name: '163 邮箱', host: 'imap.163.com', port: 993, secure: true, domains: ['163.com'], authType: 'password',
+    webLoginUrl: 'https://mail.163.com/',
     guide: [
       { text: '登录网易 163 邮箱网页版', url: 'https://mail.163.com/' },
       { text: '设置 → POP3/SMTP/IMAP → 开启 IMAP/SMTP 服务' },
@@ -62,6 +67,7 @@ const PRESETS: MailPreset[] = [
   },
   {
     id: 'outlook', name: 'Outlook / Hotmail', host: 'outlook.office365.com', port: 993, secure: true, domains: ['outlook.com', 'hotmail.com', 'live.com', 'msn.com', 'outlook.cn'], authType: 'oauth-ms',
+    webLoginUrl: 'https://outlook.live.com/mail/',
     helpUrl: 'https://outlook.live.com/mail/0/options/mail/forwarding',
     guide: [
       { text: '在网页版打开「转发和 IMAP」，开启「允许设备和应用使用 IMAP」', url: 'https://outlook.live.com/mail/0/options/mail/forwarding' },
@@ -75,11 +81,51 @@ const PRESETS: MailPreset[] = [
 ];
 
 const ACCOUNTS: MailAccount[] = [
-  { id: 'a1', label: '个人', email: 'lin.personal@gmail.com', host: 'imap.gmail.com', port: 993, secure: true, user: 'lin.personal@gmail.com', color: '#4f8cff', proxy: 'auto', mailbox: 'INBOX', createdAt: 0 },
-  { id: 'a2', label: '工作', email: 'lin.work.longaddress@gmail.com', host: 'imap.gmail.com', port: 993, secure: true, user: 'lin.work.longaddress@gmail.com', color: '#e0803a', proxy: 'socks5://127.0.0.1:7890', mailbox: 'INBOX', createdAt: 0 },
-  { id: 'a3', label: '', email: '10086@qq.com', host: 'imap.qq.com', port: 993, secure: true, user: '10086@qq.com', color: '#3bb37a', proxy: 'none', mailbox: 'INBOX', createdAt: 0 },
-  { id: 'a4', label: 'Outlook', email: 'lin.demo@outlook.com', host: 'outlook.office365.com', port: 993, secure: true, user: 'lin.demo@outlook.com', color: '#a070e0', proxy: 'auto', mailbox: 'INBOX', createdAt: 0, authType: 'oauth-ms' },
+  {
+    id: 'a1', label: '个人', email: 'lin.personal@gmail.com', host: 'imap.gmail.com', port: 993, secure: true, user: 'lin.personal@gmail.com',
+    color: '#4f8cff', proxy: 'auto', mailbox: 'INBOX', createdAt: 0,
+    hasWebPassword: true, hasRecoveryCodes: true, webLoginUrl: 'https://mail.google.com/',
+    otpItemId: 'otp-gmail-1', auxEmails: ['lin.alias@gmail.com'], recoveryEmail: 'backup@example.org', keepLogin: true,
+  },
+  {
+    id: 'a2', label: '工作', email: 'lin.work.longaddress@gmail.com', host: 'imap.gmail.com', port: 993, secure: true, user: 'lin.work.longaddress@gmail.com',
+    color: '#e0803a', proxy: 'socks5://127.0.0.1:7890', mailbox: 'INBOX', createdAt: 0,
+    hasWebPassword: true, hasRecoveryCodes: false, webLoginUrl: 'https://mail.google.com/', keepLogin: true,
+  },
+  {
+    id: 'a3', label: '', email: '10086@qq.com', host: 'imap.qq.com', port: 993, secure: true, user: '10086@qq.com',
+    color: '#3bb37a', proxy: 'none', mailbox: 'INBOX', createdAt: 0,
+    hasWebPassword: true, hasRecoveryCodes: false, webLoginUrl: 'https://mail.qq.com/', keepLogin: true,
+  },
+  {
+    id: 'a4', label: 'Outlook', email: 'lin.demo@outlook.com', host: 'outlook.office365.com', port: 993, secure: true, user: 'lin.demo@outlook.com',
+    color: '#a070e0', proxy: 'auto', mailbox: 'INBOX', createdAt: 0, authType: 'oauth-ms',
+    hasWebPassword: false, hasRecoveryCodes: true, webLoginUrl: 'https://outlook.live.com/mail/',
+    otpItemId: 'otp-ms-1', keepLogin: true,
+  },
+  {
+    id: 'a5', label: '企业邮', email: 'dev@corp.example.dev', host: 'imap.corp.example.dev', port: 993, secure: true, user: 'dev@corp.example.dev',
+    color: '#e05a7a', proxy: 'none', mailbox: 'INBOX', createdAt: 0,
+    hasWebPassword: true, hasRecoveryCodes: true, webLoginUrl: 'https://webmail.corp.example.dev/', keepLogin: true,
+  },
 ];
+
+const MOCK_2FA: TwoFaEntry[] = [
+  { id: 'otp-gmail-1', issuer: 'Google', account: 'lin.personal@gmail.com', secret: 'JBSWY3DPEHPK3PXP', algorithm: 'SHA1', digits: 6, period: 30, groupId: null, pinned: false, tags: [], sort: 1, createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z', version: 1 },
+  { id: 'otp-ms-1', issuer: 'Microsoft', account: 'lin.demo@outlook.com', secret: 'JBSWY3DPEHPK3PXQ', algorithm: 'SHA1', digits: 6, period: 30, groupId: null, pinned: false, tags: [], sort: 2, createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z', version: 1 },
+  { id: 'otp-gh-1', issuer: 'GitHub', account: 'lin-dev', secret: 'JBSWY3DPEHPK3PXR', algorithm: 'SHA1', digits: 6, period: 30, groupId: null, pinned: false, tags: [], sort: 3, createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z', version: 1 },
+];
+
+function makeKeepLoginItems(): KeepLoginItem[] {
+  const now = Date.now();
+  return [
+    { id: 'kl-a1', name: 'Gmail 个人', url: 'https://mail.google.com/', expectHost: 'mail.google.com', logoutHosts: [], profile: 'default', intervalHours: 24, enabled: true, source: 'mail', mailAccountId: 'a1', lastResult: 'ok', lastCheckAt: now - 12 * 60_000, cookieExpiresAt: now + 14 * 86400_000 },
+    { id: 'kl-a2', name: 'Gmail 工作', url: 'https://mail.google.com/', expectHost: 'mail.google.com', logoutHosts: [], profile: 'default', intervalHours: 24, enabled: true, source: 'mail', mailAccountId: 'a2', lastResult: 'logged_out', lastCheckAt: now - 25 * 60_000 },
+    { id: 'kl-a3', name: 'QQ 邮箱', url: 'https://mail.qq.com/', expectHost: 'mail.qq.com', logoutHosts: [], profile: 'default', intervalHours: 24, enabled: true, source: 'mail', mailAccountId: 'a3', lastResult: 'risk', lastCheckAt: now - 40 * 60_000 },
+    { id: 'kl-a4', name: 'Outlook', url: 'https://outlook.live.com/mail/', expectHost: 'outlook.live.com', logoutHosts: [], profile: 'default', intervalHours: 24, enabled: true, source: 'mail', mailAccountId: 'a4', lastResult: 'ok', lastCheckAt: now - 5 * 60_000, cookieExpiresAt: now + 30 * 86400_000 },
+    { id: 'kl-a5', name: '企业邮', url: 'https://webmail.corp.example.dev/', expectHost: 'webmail.corp.example.dev', logoutHosts: [], profile: 'default', intervalHours: 24, enabled: true, source: 'mail', mailAccountId: 'a5' },
+  ];
+}
 
 type Seed = [name: string, address: string, subject: string, ai: MailAiInfo | null];
 const ai = (category: MailAiInfo['category'], summary: string, extra: Partial<MailAiInfo> = {}): MailAiInfo => ({
@@ -157,13 +203,25 @@ function makeClient(scene: Scene): MailClient {
     add: async (i) => {
       await sleep(900);
       if (i.password === 'bad') throw new Error('AUTHENTICATIONFAILED: [AUTHENTICATIONFAILED] Invalid credentials (Failure)');
-      const a: MailAccount = { id: `n${accounts.length}`, label: i.label ?? '', email: i.email, host: i.host, port: i.port, secure: i.secure, user: i.email, color: '#a070e0', proxy: i.proxy ?? 'auto', mailbox: 'INBOX', createdAt: Date.now(), authType: i.authType };
+      const a: MailAccount = {
+        id: `n${accounts.length}`, label: i.label ?? '', email: i.email, host: i.host, port: i.port, secure: i.secure,
+        user: i.email, color: '#a070e0', proxy: i.proxy ?? 'auto', mailbox: 'INBOX', createdAt: Date.now(), authType: i.authType,
+        hasWebPassword: Boolean(i.webPassword), hasRecoveryCodes: Boolean(i.recoveryCodes),
+        webLoginUrl: i.webLoginUrl || undefined, otpItemId: i.otpItemId || undefined,
+        auxEmails: i.auxEmails, recoveryEmail: i.recoveryEmail || undefined, keepLogin: i.keepLogin,
+      };
       accounts.push(a);
       return a;
     },
     update: async (id, i) => {
       await sleep(600);
-      accounts = accounts.map((a) => (a.id === id ? { ...a, ...i, password: undefined } as MailAccount : a));
+      accounts = accounts.map((a) => {
+        if (a.id !== id) return a;
+        const hasWebPassword = i.webPassword === null ? false : i.webPassword ? true : a.hasWebPassword;
+        const hasRecoveryCodes = i.recoveryCodes === null ? false : i.recoveryCodes ? true : a.hasRecoveryCodes;
+        const otpItemId = i.otpItemId === null ? undefined : i.otpItemId !== undefined ? i.otpItemId : a.otpItemId;
+        return { ...a, ...i, password: undefined, webPassword: undefined, recoveryCodes: undefined, hasWebPassword, hasRecoveryCodes, otpItemId } as MailAccount;
+      });
       return accounts.find((a) => a.id === id)!;
     },
     remove: async (id) => { await sleep(300); accounts = accounts.filter((a) => a.id !== id); return { ok: true }; },
@@ -240,6 +298,31 @@ function makeClient(scene: Scene): MailClient {
     },
     attachmentUrl: () => 'data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 width=%2240%22 height=%2240%22%3E%3Crect width=%2240%22 height=%2240%22 fill=%22%2388a%22/%3E%3C/svg%3E',
     subscribe: () => () => {},
+    reveal: async (id, field) => {
+      await sleep(80);
+      if (field === 'recoveryCodes') return { value: 'ABCD-1234-EFGH\n5678-IJKL-9012\nMNOP-3456-QRST' };
+      return { value: `mock-web-pass-${id}!` };
+    },
+    fill: async (id, field) => {
+      await sleep(120);
+      if (id === 'a2') {
+        const err = new Error('先打开内置浏览器并点中输入框') as Error & { status?: number };
+        err.status = 409;
+        throw err;
+      }
+      const acct = accounts.find((a) => a.id === id);
+      const host = acct?.webLoginUrl ? new URL(acct.webLoginUrl).host : 'mail.example.com';
+      return { ok: true, host: `${host} (${field})` };
+    },
+    twoFaCode: async (id) => {
+      const period = 30;
+      const nowSec = Math.floor(Date.now() / 1000);
+      const remaining = period - (nowSec % period);
+      return { code: id === 'otp-ms-1' ? '731642' : '482913', remaining, period };
+    },
+    twoFaEntries: async () => MOCK_2FA,
+    keepLoginList: async () => ({ items: scene === 'empty' || scene === 'outlook' ? [] : makeKeepLoginItems() }),
+    openLoginPage: async () => {},
   };
 }
 
@@ -269,6 +352,8 @@ function makeNoticeClient(flash: boolean): MailNoticeClient {
 export default function MailDevPage() {
   const params = new URLSearchParams(location.search);
   const isWindow = params.get('window') === '1';
+  const rawView = params.get('view');
+  const initialView = rawView === 'accounts' || rawView === 'settings' || rawView === 'inbox' ? rawView : undefined;
   const [scene, setScene] = useState<Scene>(() => (SCENES.some((s) => s.id === params.get('scene')) ? (params.get('scene') as Scene) : 'ready'));
   const [theme, setTheme] = useState<'dark' | 'light'>(() => (params.get('theme') === 'light' ? 'light' : 'dark'));
   useLayoutEffect(() => {
@@ -283,6 +368,7 @@ export default function MailDevPage() {
         key={scene}
         open
         mode="window"
+        initialView={initialView}
         onClose={() => undefined}
         onDock={() => undefined}
         client={client}
@@ -296,7 +382,7 @@ export default function MailDevPage() {
         <button key={s.id} type="button" aria-pressed={scene === s.id} onClick={() => setScene(s.id)}>{s.name}</button>
       ))}
       <button type="button" onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}>{theme === 'dark' ? '浅色' : '深色'}</button>
-      <MailPanel key={scene} open={scene !== 'notice'} onClose={() => undefined} onPopout={() => undefined} client={client} />
+      <MailPanel key={scene} open={scene !== 'notice'} initialView={initialView} onClose={() => undefined} onPopout={() => undefined} client={client} />
       {scene === 'notice' && <MailNotice key={scene} suppressed={false} onOpen={() => undefined} client={noticeClient} />}
     </div>
   );

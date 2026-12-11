@@ -2,10 +2,13 @@
 // 固定宽度的营销邮件：加载后测内容宽度，超出阅读区就整体等比缩放（zoom），不改邮件自身排版。
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { MailAccount, MailAttachment, MailMessage } from '@cosyee/shared';
+import { formatTotpCode } from '../../core/twofa/totp';
 import { Icon } from '../icons/Icon';
 import { Badge, Button, IconButton } from '../kit';
+import { CountdownRing } from '../twofa/CountdownRing';
 import { CopyButton } from './MailCopy';
 import { CATEGORY_META, addrText, buildMailDoc, formatSize, fullDate, hasRemoteContent, senderName } from './mailFormat';
+import { useAccountOtp, type TwoFaCodeFetcher } from './useAccountOtp';
 
 export interface MailReaderProps {
   message: MailMessage | null;
@@ -15,6 +18,8 @@ export interface MailReaderProps {
   /** 设置里「默认加载远程图片」 */
   remoteDefault: boolean;
   attachmentUrl: (id: string, index: number, download?: boolean) => string;
+  /** 获取关联 2FA 条目当前动态码 */
+  twoFaCode?: TwoFaCodeFetcher;
   /** 窄屏两级视图：显示返回按钮 */
   onBack?: () => void;
   onToggleSeen: (seen: boolean) => void;
@@ -24,9 +29,10 @@ export interface MailReaderProps {
 
 const isImage = (a: MailAttachment) => /^image\//i.test(a.contentType);
 
-export function MailReader({ message, loading, error, account, remoteDefault, attachmentUrl, onBack, onToggleSeen, seenBusy, onRetry }: MailReaderProps) {
+export function MailReader({ message, loading, error, account, remoteDefault, attachmentUrl, twoFaCode, onBack, onToggleSeen, seenBusy, onRetry }: MailReaderProps) {
   const [remoteFor, setRemoteFor] = useState<string | null>(null);
   const [preview, setPreview] = useState<number | null>(null);
+  const otp = useAccountOtp(message ? account?.otpItemId : undefined, twoFaCode);
   const remote = !!message && (remoteDefault || remoteFor === message.id);
   const blocked = useMemo(() => !!message?.html && hasRemoteContent(message.html), [message]);
   const doc = useMemo(() => (message?.html ? buildMailDoc(message.html, remote) : ''), [message, remote]);
@@ -146,6 +152,22 @@ export function MailReader({ message, loading, error, account, remoteDefault, at
                 </div>
               ))}
             </dl>
+          )}
+        </section>
+      )}
+
+      {account?.otpItemId && (
+        <section className="cz-mail-otp" aria-label="该邮箱动态码">
+          <Icon name="key" size={13} className="cz-mail-otp__ic" />
+          <span className="cz-mail-otp__label">该邮箱动态码</span>
+          {otp.error ? (
+            <span className="cz-mail-otp__err">{otp.error}</span>
+          ) : (
+            <>
+              <span className="cz-mail-otp__code">{otp.data ? formatTotpCode(otp.data.code) : '------'}</span>
+              {otp.data && <CountdownRing period={otp.data.period} size={20} />}
+              <CopyButton value={otp.data?.code ?? ''} what="动态码" disabled={!otp.data} />
+            </>
           )}
         </section>
       )}

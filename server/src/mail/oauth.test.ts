@@ -300,6 +300,8 @@ describe('MsOAuthManager 设备码、刷新与 client_id 优先级', () => {
       mailbox: 'INBOX',
       createdAt: nowMs,
       authType: 'oauth-ms' as const,
+      hasWebPassword: false,
+      hasRecoveryCodes: false,
       password: '',
       refreshToken: 'rt-1',
     };
@@ -717,6 +719,8 @@ describe('OAuth 存储、账号创建/重授权、连接池 token 过期重连�
       mailbox: 'INBOX',
       createdAt: nowMs,
       authType: 'oauth-ms' as const,
+      hasWebPassword: false,
+      hasRecoveryCodes: false,
       password: '',
       refreshToken: 'rt',
     };

@@ -19,9 +19,11 @@ export interface ProfileMenuProps {
   /** 列表有变化：重新读状态 */
   onChanged: () => void;
   onError: (message: string) => void;
+  /** 打开当前身份的「保持登录」管理弹窗 */
+  onOpenKeepLogin?: () => void;
 }
 
-export function ProfileMenu({ profiles, current, disabled, onSelect, onCreated, onChanged, onError }: ProfileMenuProps) {
+export function ProfileMenu({ profiles, current, disabled, onSelect, onCreated, onChanged, onError, onOpenKeepLogin }: ProfileMenuProps) {
   const [open, setOpen] = useState(false);
   /** 正在改名的身份（'new' = 新建） */
   const [edit, setEdit] = useState<{ id: string; value: string } | null>(null);
@@ -193,6 +195,24 @@ export function ProfileMenu({ profiles, current, disabled, onSelect, onCreated, 
               <Icon name="plus" size={14} />
               新建身份
             </button>
+          )}
+          {onOpenKeepLogin && (
+            <>
+              <div className="cz-brp__hr" role="separator" />
+              <button
+                type="button"
+                role="menuitem"
+                className="cz-brp__new"
+                disabled={busy}
+                onClick={() => {
+                  close();
+                  onOpenKeepLogin();
+                }}
+              >
+                <Icon name="key" size={14} />
+                保持登录…
+              </button>
+            </>
           )}
         </div>
       )}

@@ -44,6 +44,7 @@ import { PiCli } from './delegate/piCli.js';
 import { accountCandidates, setDefaultRouteDeps } from './delegate/routes.js';
 import { BrowserInstall } from './browser/install.js';
 import { createLoginStates } from './browser/loginState.js';
+import { KeepLoginService } from './browser/keepLogin.js';
 import { setBrowserCallerReleaser } from './browser/caller.js';
 import { BrowserManager } from './browser/manager.js';
 import { ensureBrowserPlugin } from './browser/skill.js';
@@ -1427,6 +1428,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     onSynced: (accountId, added) => broadcastGlobal({ t: 'mail.synced', accountId, added }),
     onNotice: (notice) => broadcastGlobal({ t: 'mail.notify', notice }),
     onNoticesChanged: () => broadcastGlobal({ t: 'mail.notices' }),
+    onDigest: (digest) => broadcastGlobal({ t: 'mail.digest', digest }),
   });
   // 工具箱「测试地址」：调插件目录里渲染出来的 address.py
   const address = new AddressService({
@@ -1527,6 +1529,40 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     session: (id) => browser.session(id),
     cacheFile: path.join(dataHome(), 'browser', 'login-cache.json'),
   });
+  const keepLogin = new KeepLoginService({
+    file: path.join(dataHome(), 'browser', 'keep-login.json'),
+    getSession: (profile) => browser.session(profile),
+    onLoggedOut: (item) => broadcastGlobal({ t: 'browser.login', item }),
+    onChanged: () => broadcastGlobal({ t: 'browser.login.changed' }),
+  });
+  const syncMailKeepLogin = () => {
+    try {
+      const list = mail.listAccounts() as Array<{ id: string; email: string; webLoginUrl?: string; keepLogin?: boolean }>;
+      keepLogin.syncFromMail(list);
+    } catch (e) {
+      console.warn('[keep-login] 同步邮箱保持登录条目失败:', e);
+    }
+  };
+  syncMailKeepLogin();
+  const origMailCreate = mail.createAccount.bind(mail);
+  mail.createAccount = async (...args) => {
+    const out = await origMailCreate(...args);
+    syncMailKeepLogin();
+    return out;
+  };
+  const origMailUpdate = mail.updateAccount.bind(mail);
+  mail.updateAccount = async (...args) => {
+    const out = await origMailUpdate(...args);
+    syncMailKeepLogin();
+    return out;
+  };
+  const origMailDelete = mail.deleteAccount.bind(mail);
+  mail.deleteAccount = async (...args) => {
+    const out = await origMailDelete(...args);
+    syncMailKeepLogin();
+    return out;
+  };
+  keepLogin.start();
   const componentHome = () => (opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome());
   const ffmpegEngine = new FfmpegEngine({ rootDir: () => path.join(componentHome(), 'ffmpeg') });
   const ytdlpEngine = new YtdlpEngine({ rootDir: () => path.join(componentHome(), 'yt-dlp') });
@@ -1698,6 +1734,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     piAccounts,
     components,
     browser,
+    keepLogin,
     kiro,
     codebuddyGateway: () => codebuddyGateway,
     codebuddyKeys,
@@ -1983,6 +2020,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       components.stop();
       officesPackManager.dispose();
       toolkitPackManager.dispose();
+      keepLogin.stop();
       await browser.close().catch(() => {});
       browser.dispose();
       browserWss.close();

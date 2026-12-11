@@ -10,6 +10,12 @@ export type MailProxy = 'auto' | 'none' | string;
 /** 认证方式：password = 应用密码 / 授权码；oauth-ms = 微软 OAuth2（XOAUTH2，设备码登录） */
 export type MailAuthType = 'password' | 'oauth-ms';
 
+/** 邮箱凭据查看字段白名单 */
+export type MailRevealField = 'webPassword' | 'recoveryCodes';
+
+/** 邮箱凭据填入浏览器字段白名单 */
+export type MailFillField = 'webPassword' | 'otp';
+
 /** 对外的账号信息（不含密码） */
 export interface MailAccount {
   id: string;
@@ -28,9 +34,23 @@ export interface MailAccount {
   authType?: MailAuthType;
   /** OAuth 账号的 refresh token 失效，需要重新登录 */
   needsReauth?: boolean;
+  /** 是否已保存网页登录密码 */
+  hasWebPassword: boolean;
+  /** 是否已保存恢复码 */
+  hasRecoveryCodes: boolean;
+  /** 网页登录页地址 */
+  webLoginUrl?: string;
+  /** 关联的 2FA 条目 id */
+  otpItemId?: string;
+  /** 辅助邮箱列表 */
+  auxEmails?: string[];
+  /** 恢复邮箱 */
+  recoveryEmail?: string;
+  /** 是否开启浏览器保持登录 */
+  keepLogin?: boolean;
 }
 
-/** 新增 / 测试账号的输入；更新时 password 留空表示不改 */
+/** 新增 / 测试账号的输入；更新时 password / webPassword / recoveryCodes 留空表示不改，null 表示清除 */
 export interface MailAccountInput {
   label?: string;
   email: string;
@@ -39,6 +59,7 @@ export interface MailAccountInput {
   secure: boolean;
   /** 留空时用 email */
   user?: string;
+  /** IMAP 应用密码 / 授权码 */
   password?: string;
   color?: string;
   proxy?: MailProxy;
@@ -46,6 +67,20 @@ export interface MailAccountInput {
   authType?: MailAuthType;
   /** oauth-ms 新建账号时：设备码登录成功后的任务 id（服务端据此取出 refresh token） */
   oauthJobId?: string;
+  /** 网页登录密码：缺省或空串表示不改，null 表示清除 */
+  webPassword?: string | null;
+  /** 恢复码：缺省或空串表示不改，null 表示清除 */
+  recoveryCodes?: string | null;
+  /** 网页登录页地址 */
+  webLoginUrl?: string;
+  /** 关联的 2FA 条目 id；null 或空串表示清除 */
+  otpItemId?: string | null;
+  /** 辅助邮箱列表 */
+  auxEmails?: string[];
+  /** 恢复邮箱 */
+  recoveryEmail?: string;
+  /** 是否开启浏览器保持登录 */
+  keepLogin?: boolean;
 }
 
 /** 接入指引的一步；带 url 时前端显示「打开」「复制」 */
@@ -66,6 +101,8 @@ export interface MailPreset {
   note?: string;
   /** 获取应用密码 / 授权码的帮助链接 */
   helpUrl?: string;
+  /** 网页登录页默认地址 */
+  webLoginUrl?: string;
   /** 缺省 password */
   authType?: MailAuthType;
   /** 分步接入指引 */
@@ -149,6 +186,8 @@ export interface MailListResponse {
   counts?: Partial<Record<MailCategoryFilter, number>>;
   /** 各账号最近一次同步完成时间（毫秒） */
   syncedAt?: Record<string, number>;
+  /** 本地已归档邮件数（供侧栏「已归档（N）」展示） */
+  archivedCount?: number;
 }
 
 export interface MailAttachment {
@@ -229,6 +268,24 @@ export interface MailAiConfig {
   route: MailAiRoute | null;
 }
 
+/** 定期整理频率 */
+export type MailDigestFrequency = 'off' | 'daily' | 'weekly';
+
+/** 定期整理类型 */
+export type MailDigestKind = 'daily' | 'weekly';
+
+/** 邮件定期整理配置（按北京时间排期）。route null = 自动（Haiku，不开思考） */
+export interface MailDigestConfig {
+  frequency: MailDigestFrequency;
+  /** 北京时间小时（0-23），默认 8 */
+  hour: number;
+  /** 分钟（0-59），默认 0 */
+  minute: number;
+  /** 每周几（0=周一 .. 6=周日），默认 0 */
+  weekday: number;
+  route: MailAiRoute | null;
+}
+
 export const MAIL_SYNC_CHOICES = [0, 1, 5, 15, 30] as const;
 
 /**
@@ -241,16 +298,24 @@ export interface MailSettings {
   /** 默认加载远程图片（默认开） */
   remoteImages: boolean;
   ai: MailAiConfig;
+  digest: MailDigestConfig;
   /** 微软 OAuth 自定义应用（工作 / 学校邮箱）；空 = 用 Cosyee 统一应用 */
   msClientId: string;
   /** 空 = consumers */
   msTenant: string;
 }
 
+/** 更新邮件设置的部分补丁（支持 ai / digest 嵌套局部更新） */
+export type MailSettingsPatch = Partial<Omit<MailSettings, 'ai' | 'digest'>> & {
+  ai?: Partial<MailAiConfig>;
+  digest?: Partial<MailDigestConfig>;
+};
+
 export const DEFAULT_MAIL_SETTINGS: MailSettings = {
   syncMinutes: 5,
   remoteImages: true,
   ai: { enabled: true, route: null },
+  digest: { frequency: 'off', hour: 8, minute: 0, weekday: 0, route: null },
   msClientId: '',
   msTenant: '',
 };
@@ -280,4 +345,120 @@ export interface MailOAuthJob {
 export interface MailSyncedEvent {
   accountId: string;
   added: number;
+}
+
+// ───────────── 本地归档 & 批量操作 ─────────────
+
+/** 本地归档墓碑快照条目（GET /api/mail/archived） */
+export interface MailArchivedItem {
+  id: string;
+  accountId: string;
+  uidValidity: string;
+  uid: number;
+  archivedAt: number;
+  subject: string;
+  from: MailAddress | null;
+  date: number;
+}
+
+export interface MailArchivedListResponse {
+  items: MailArchivedItem[];
+  total: number;
+}
+
+export type MailBatchAction = 'archive' | 'seen' | 'unseen' | 'unarchive';
+
+export interface MailBatchFilter {
+  category?: MailCategoryFilter;
+  accountId?: string;
+  fromAddr?: string;
+  /** 毫秒时间戳，匹配 date < before */
+  before?: number;
+  q?: string;
+}
+
+export interface MailBatchRequest {
+  action: MailBatchAction;
+  ids?: string[];
+  filter?: MailBatchFilter;
+  dryRun?: boolean;
+}
+
+export interface MailBatchResult {
+  matched: number;
+  done: number;
+  errors: MailListError[];
+}
+
+// ───────────── 定期整理（Digest） ─────────────
+
+export type MailDigestStatus = 'ready' | 'empty' | 'error';
+
+export interface MailDigestHighlight {
+  text: string;
+  messageIds: string[];
+}
+
+export interface MailDigestGroupItem {
+  messageId: string;
+  line: string;
+}
+
+export interface MailDigestGroup {
+  title: string;
+  items: MailDigestGroupItem[];
+}
+
+export interface MailDigestStats {
+  total: number;
+  included: number;
+  filtered: number;
+  byCategory?: Partial<Record<MailCategory, number>>;
+}
+
+export interface MailDigestContent {
+  overview: string;
+  highlights: MailDigestHighlight[];
+  groups: MailDigestGroup[];
+  stats: MailDigestStats;
+}
+
+export interface MailDigestSummary {
+  id: string;
+  kind: MailDigestKind;
+  periodKey: string;
+  periodStart: number;
+  periodEnd: number;
+  createdAt: number;
+  status: MailDigestStatus;
+  title: string;
+  overview: string;
+  model: string | null;
+  error: string | null;
+  messageCount: number;
+}
+
+export interface MailDigestEntry {
+  ord: number;
+  messageId: string;
+  accountId: string;
+  subject: string;
+  from: MailAddress | null;
+  date: number;
+  category: MailCategory | null;
+  importance: number;
+  summary: string;
+  /** 实时按 archived_messages 墓碑判断 */
+  archived: boolean;
+}
+
+export interface MailDigestDetail extends MailDigestSummary {
+  content: MailDigestContent | null;
+  entries: MailDigestEntry[];
+}
+
+export interface MailDigestEvent {
+  id: string;
+  title: string;
+  kind: MailDigestKind;
 }

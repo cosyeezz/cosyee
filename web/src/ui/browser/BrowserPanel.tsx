@@ -14,6 +14,7 @@ import { NARROW_QUERY, useMediaQuery } from '../layout/useMediaQuery';
 import { BrowserStrip } from './BrowserStrip';
 import { BrowserTabs, useBrowserMarks } from './BrowserTabs';
 import { BrowserView } from './BrowserView';
+import { KeepLoginDialog } from './KeepLoginDialog';
 import type { BrowserLink } from './links';
 import { ProfileMenu } from './ProfileMenu';
 import { RemoteOverlays } from './RemoteOverlays';
@@ -79,6 +80,7 @@ export function BrowserPanel({ mode = 'panel', onClose, onPick, link, onPopout, 
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<{ text: string; error: boolean } | null>(null);
+  const [keepLoginOpen, setKeepLoginOpen] = useState(false);
   const [profile, setProfileState] = useState(() => localStorage.getItem(PROFILE_KEY) || DEFAULT_PROFILE);
   const setProfile = useCallback((id: string) => {
     setProfileState(id);
@@ -330,8 +332,26 @@ export function BrowserPanel({ mode = 'panel', onClose, onPick, link, onPopout, 
 
   const profileMenu =
     installed && status ? (
-      <ProfileMenu profiles={status.profiles} current={profile} onSelect={setProfile} onCreated={onCreated} onChanged={loadStatus} onError={onError} />
+      <ProfileMenu
+        profiles={status.profiles}
+        current={profile}
+        onSelect={setProfile}
+        onCreated={onCreated}
+        onChanged={loadStatus}
+        onError={onError}
+        onOpenKeepLogin={() => setKeepLoginOpen(true)}
+      />
     ) : null;
+  const keepLoginDialog = keepLoginOpen ? (
+    <KeepLoginDialog
+      profile={profile}
+      onClose={() => setKeepLoginOpen(false)}
+      onOpenUrl={(u) => {
+        setKeepLoginOpen(false);
+        void open(u);
+      }}
+    />
+  ) : null;
   const toast = notice && (
     <div className={`cz-br__toast${notice.error ? ' is-error' : ''}`} role="status">
       {notice.text}
@@ -372,6 +392,7 @@ export function BrowserPanel({ mode = 'panel', onClose, onPick, link, onPopout, 
           onClose={() => onClose?.()}
         />
         {toast && <div className="cz-brs__toast-wrap">{toast}</div>}
+        {keepLoginDialog}
       </>
     );
   }
@@ -603,6 +624,7 @@ export function BrowserPanel({ mode = 'panel', onClose, onPick, link, onPopout, 
         )}
         {toast}
       </div>
+      {keepLoginDialog}
       {narrow && (
         <nav className="cz-br__dock" aria-label="浏览器操作">
           {navBtns}

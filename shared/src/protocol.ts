@@ -8,7 +8,8 @@ import type { TransferRecord } from './transfer.ts';
 import type { TailnetRemoteStatus } from './tailnet.ts';
 import type { TranslateState } from './translate.ts';
 import type { VaultChangedEvent } from './vault.ts';
-import type { MailNotice } from './mail.ts';
+import type { MailDigestEvent, MailNotice } from './mail.ts';
+import type { KeepLoginItem } from './keepLogin.ts';
 
 // ───────────── 基础数据 ─────────────
 
@@ -3286,6 +3287,12 @@ export type ServerMsg =
   | { t: 'mail.notify'; notice: MailNotice }
   /** 通知列表变化（已读 / 过期清理），前端静默刷新 */
   | { t: 'mail.notices' }
+  /** 定期邮件整理已生成 */
+  | { t: 'mail.digest'; digest: MailDigestEvent }
+  /** 内置浏览器登录态掉线提醒（同一次掉线只推一次） */
+  | { t: 'browser.login'; item: KeepLoginItem }
+  /** 内置浏览器登录态保持条目或检查结果变化，前端静默刷新 */
+  | { t: 'browser.login.changed' }
   | { t: 'error'; message: string };
 
 // ───────────── Tailscale 官方 API v2（OAuth 凭据管理） ─────────────

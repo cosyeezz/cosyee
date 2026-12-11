@@ -920,6 +920,16 @@ export class TwoFaService {
     return { added, skipped, unsupported: parsed.unsupported, errors: parsed.errors };
   }
 
+  /** 计算指定条目的当前 TOTP（供界面会话接口调用，不改动使用统计） */
+  getCode(id: string): { code: string; remaining: number; period: number } {
+    const trimmed = id.trim();
+    if (!trimmed) throw new HttpError(400, '缺少条目 id');
+    const store = this.activeStore();
+    const entry = store.getEntry(trimmed);
+    if (!entry) throw new HttpError(404, '未找到对应的 2FA 条目');
+    return generateTotp(entry, this.nowFn().getTime());
+  }
+
   // ───────────── Agent 专用接口 ─────────────
 
   agentCode(params: { q?: string | null; id?: string | null }): AgentCodeResult {

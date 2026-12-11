@@ -33,7 +33,7 @@ import { gitBranch } from './git.js';
 import { baseClaudeHome, isSafeId, normalizeDir, pathKey } from './paths.js';
 import { readSkillContent } from './skillsDisk.js';
 import { checkSketch, sketchToSvg } from '@cosyee/shared/sketch';
-import { IDLE_COMPACT_MIN_TOKENS_MAX, IDLE_COMPACT_MIN_TOKENS_MIN, sanitizeIdleCompactTokens, type PromptCountdownSettings } from '@cosyee/shared';
+import { IDLE_COMPACT_MIN_TOKENS_MAX, IDLE_COMPACT_MIN_TOKENS_MIN, sanitizeIdleCompactTokens, type KeepLoginInput, type PromptCountdownSettings } from '@cosyee/shared';
 import { SkillConflictError } from './skillDetail.js';
 import { listAllAgentsAsync } from './delegate/agents.js';
 import { setDelegateTuning } from './delegate/tuning.js';
@@ -58,11 +58,12 @@ import { TranslateInputError, type TranslateService } from './translate/service.
 import { MAX_STT_SECONDS, SpeechNotReady } from './speech/index.js';
 import type { Trash } from './trash.js';
 import { TWOFA_IMPORT_BODY_LIMIT, TwoFaConflictError, type TwoFaService } from './twofa/index.js';
-import { handleVaultRoute, type VaultService } from './vault/index.js';
+import { assertVaultSessionOnly, handleVaultRoute, type AuthedRequest, type VaultService } from './vault/index.js';
 import { VideoFailure, type FrameMode, type InspectOptions, type VideoApi, type ZoomRequest } from './video/api.js';
 import type { PlatformGate } from './video/gate.js';
 import { ACCOUNT_ID_RE, ROUTE_ACCOUNT_RE, type StateStore, type Workspaces } from './workspaces.js';
 import { type ComponentUpdater, componentRoutes } from './components/updater.js';
+import type { KeepLoginService } from './browser/keepLogin.js';
 import { setAccountMaxRuns } from './accountMaxRunsRoute.js';
 import { setQuotaPanelAccount } from './quotaPanelRoute.js';
 import { packAgentRoutes } from './pack/api.js';
@@ -126,6 +127,8 @@ export interface HttpDeps {
   components?: ComponentUpdater;
   /** 内置浏览器（agent-browser）；不传则 /api/browser 接口返回 404（旧测试） */
   browser?: BrowserManager;
+  /** 内置浏览器登录态保持与自动续期；不传则 /api/browser/keep-login 接口返回 404 */
+  keepLogin?: KeepLoginService;
   /** Kiro 账号与 kiro.rs 引擎 / 代理；不传则 /api/kiro 接口返回 404（旧测试） */
   kiro?: KiroService;
   /** CodeBuddy 网关（/codebuddy/v1/*）；不传则 /codebuddy 与 /api/codebuddy/gateway 返回 404（旧测试） */
@@ -773,6 +776,43 @@ export function createHandler(deps: HttpDeps) {
       return sendJson(res, 200, await svc.createAccount(body as never));
     }
     let m: RegExpExecArray | null;
+    if (method === 'POST' && (m = /^\/api\/mail\/accounts\/([^/]+)\/reveal$/.exec(p))) {
+      assertVaultSessionOnly(req as AuthedRequest);
+      const id = decodeURIComponent(m[1]!);
+      const body = await readJson(req);
+      const field = body.field;
+      if (field !== 'webPassword' && field !== 'recoveryCodes') {
+        throw new HttpError(400, 'field 仅支持 webPassword 或 recoveryCodes');
+      }
+      const value = await svc.revealAccountField(id, field);
+      if (value === null) throw new HttpError(404, '未保存该凭据');
+      return sendJson(res, 200, { value });
+    }
+    if (method === 'POST' && (m = /^\/api\/mail\/accounts\/([^/]+)\/fill$/.exec(p))) {
+      assertVaultSessionOnly(req as AuthedRequest);
+      const id = decodeURIComponent(m[1]!);
+      const body = await readJson(req);
+      const field = body.field;
+      if (field !== 'webPassword' && field !== 'otp') {
+        throw new HttpError(400, 'field 仅支持 webPassword 或 otp');
+      }
+      const profile = typeof body.profile === 'string' && body.profile.trim() ? body.profile.trim() : undefined;
+      if (!deps.browser) throw new HttpError(409, '先打开内置浏览器并点中输入框');
+      let text: string;
+      if (field === 'webPassword') {
+        const value = await svc.revealAccountField(id, 'webPassword');
+        if (value === null) throw new HttpError(404, '未保存网页密码');
+        text = value;
+      } else {
+        const acc = svc.getAccount(id);
+        if (!acc) throw new HttpError(404, '未找到该邮箱账号');
+        if (!acc.otpItemId) throw new HttpError(404, '该邮箱未关联 2FA 条目');
+        if (!deps.twoFa) throw new HttpError(404, '2FA 服务未启用');
+        text = deps.twoFa.getCode(acc.otpItemId).code;
+      }
+      const { host } = await deps.browser.insertTextAtFocus(text, profile);
+      return sendJson(res, 200, { ok: true, host });
+    }
     if ((m = /^\/api\/mail\/accounts\/([^/]+)$/.exec(p))) {
       const id = decodeURIComponent(m[1]!);
       if (method === 'PUT') {
@@ -833,6 +873,35 @@ export function createHandler(deps: HttpDeps) {
     }
     if (method === 'GET' && p === '/api/mail/messages') {
       return sendJson(res, 200, await svc.listMessages(parseListQuery()));
+    }
+    if (method === 'POST' && p === '/api/mail/messages/batch') {
+      const body = await readJson(req);
+      return sendJson(res, 200, await svc.batchMessages(body as never));
+    }
+    if (method === 'GET' && p === '/api/mail/archived') {
+      return sendJson(
+        res,
+        200,
+        svc.listArchived({
+          account: q.get('account') || undefined,
+          limit: q.has('limit') ? Number(q.get('limit')) : undefined,
+          offset: q.has('offset') ? Number(q.get('offset')) : undefined,
+        }),
+      );
+    }
+    if (method === 'GET' && p === '/api/mail/digests') {
+      const limit = q.has('limit') ? Number(q.get('limit')) : undefined;
+      const offset = q.has('offset') ? Number(q.get('offset')) : undefined;
+      return sendJson(res, 200, svc.listDigests(limit, offset));
+    }
+    if (method === 'POST' && p === '/api/mail/digests/run') {
+      const body = await readJson(req);
+      const kind = body.kind === 'weekly' ? 'weekly' : 'daily';
+      return sendJson(res, 200, await svc.runDigestNow(kind));
+    }
+    if (method === 'GET' && (m = /^\/api\/mail\/digests\/([^/]+)$/.exec(p))) {
+      const id = decodeURIComponent(m[1]!);
+      return sendJson(res, 200, svc.getDigest(id));
     }
     if (method === 'POST' && (m = /^\/api\/mail\/messages\/([^/]+)\/seen$/.exec(p))) {
       const id = decodeURIComponent(m[1]!);
@@ -1467,6 +1536,28 @@ export function createHandler(deps: HttpDeps) {
       const b = await readJson(req);
       return sendJson(res, 200, await browser.openPin(profileOf(b), b.id));
     }
+    // 登录态保持与自动续期（普通 session 路由，不暴露给 agent）
+    if (method === 'GET' && p === '/api/browser/keep-login') {
+      if (!deps.keepLogin) throw new HttpError(404, '未找到');
+      const q = new URL(req.url ?? '/', 'http://x').searchParams;
+      return sendJson(res, 200, { items: deps.keepLogin.list(q.get('profile') || undefined) });
+    }
+    if (method === 'POST' && p === '/api/browser/keep-login') {
+      if (!deps.keepLogin) throw new HttpError(404, '未找到');
+      const b = await readJson(req);
+      return sendJson(res, 200, deps.keepLogin.upsert(b as unknown as KeepLoginInput));
+    }
+    if (method === 'POST' && p === '/api/browser/keep-login/delete') {
+      if (!deps.keepLogin) throw new HttpError(404, '未找到');
+      const b = await readJson(req);
+      const removed = deps.keepLogin.remove(typeof b.id === 'string' ? b.id : '');
+      return sendJson(res, 200, { ok: true, removed });
+    }
+    if (method === 'POST' && p === '/api/browser/keep-login/check') {
+      if (!deps.keepLogin) throw new HttpError(404, '未找到');
+      const b = await readJson(req);
+      return sendJson(res, 200, await deps.keepLogin.checkNow(typeof b.id === 'string' ? b.id : ''));
+    }
     if (method === 'POST' && p === '/api/browser/nav') {
       const b = await readJson(req);
       const action = b.action;
@@ -1583,6 +1674,11 @@ export function createHandler(deps: HttpDeps) {
 
       if (method === 'POST' && p === '/api/2fa/entries') {
         return sendJson(res, 200, { entry: twoFa.createEntry(await readJson(req)) });
+      }
+      if (method === 'GET' && (m = /^\/api\/2fa\/entries\/([^/]+)\/code$/.exec(p))) {
+        assertVaultSessionOnly(req as AuthedRequest);
+        const id = decodeURIComponent(m[1]!);
+        return sendJson(res, 200, twoFa.getCode(id));
       }
       if ((m = /^\/api\/2fa\/entries\/([^/]+)$/.exec(p))) {
         const id = decodeURIComponent(m[1]!);

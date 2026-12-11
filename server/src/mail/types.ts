@@ -6,12 +6,33 @@ import type {
   MailAddress,
   MailAiConfig,
   MailAiInfo,
+  MailAiRoute,
+  MailArchivedItem,
+  MailArchivedListResponse,
   MailAttachment,
   MailAuthType,
+  MailBatchAction,
+  MailBatchFilter,
+  MailBatchRequest,
+  MailBatchResult,
   MailCategory,
   MailCategoryFilter,
   MailCode,
+  MailDigestConfig,
+  MailDigestContent,
+  MailDigestDetail,
+  MailDigestEntry,
+  MailDigestEvent,
+  MailDigestFrequency,
+  MailDigestGroup,
+  MailDigestGroupItem,
+  MailDigestHighlight,
+  MailDigestKind,
+  MailDigestStats,
+  MailDigestStatus,
+  MailDigestSummary,
   MailFact,
+  MailFillField,
   MailGuideStep,
   MailListError,
   MailListResponse,
@@ -22,7 +43,9 @@ import type {
   MailOAuthStart,
   MailPreset,
   MailProxy,
+  MailRevealField,
   MailSettings,
+  MailSettingsPatch,
   MailSummary,
   MailTestResult,
 } from '@cosyee/shared';
@@ -33,12 +56,33 @@ export type {
   MailAddress,
   MailAiConfig,
   MailAiInfo,
+  MailAiRoute,
+  MailArchivedItem,
+  MailArchivedListResponse,
   MailAttachment,
   MailAuthType,
+  MailBatchAction,
+  MailBatchFilter,
+  MailBatchRequest,
+  MailBatchResult,
   MailCategory,
   MailCategoryFilter,
   MailCode,
+  MailDigestConfig,
+  MailDigestContent,
+  MailDigestDetail,
+  MailDigestEntry,
+  MailDigestEvent,
+  MailDigestFrequency,
+  MailDigestGroup,
+  MailDigestGroupItem,
+  MailDigestHighlight,
+  MailDigestKind,
+  MailDigestStats,
+  MailDigestStatus,
+  MailDigestSummary,
   MailFact,
+  MailFillField,
   MailGuideStep,
   MailListError,
   MailListResponse,
@@ -49,7 +93,9 @@ export type {
   MailOAuthStart,
   MailPreset,
   MailProxy,
+  MailRevealField,
   MailSettings,
+  MailSettingsPatch,
   MailSummary,
   MailTestResult,
 };
@@ -61,10 +107,12 @@ export interface EncryptedSecret {
   data: string;
 }
 
-/** 落盘的邮箱账号记录（密码 / refresh token 仅以密文存放） */
+/** 落盘的邮箱账号记录（密码 / refresh token / 网页凭据仅以密文存放） */
 export interface StoredMailAccount extends MailAccount {
   secret?: EncryptedSecret;
   refreshTokenSecret?: EncryptedSecret;
+  /** 加密后的 JSON：{ password?, recoveryCodes? } */
+  webSecret?: EncryptedSecret;
 }
 
 /** 运行时已解密凭据的账号对象（仅在服务端内存使用，永不对外返回） */
@@ -120,8 +168,8 @@ export interface ImapClientLike {
   fetch(range: string | number[], query: Record<string, unknown>, options?: { uid?: boolean; changedSince?: bigint }): AsyncIterable<any>;
   fetchOne(seq: string | number, query: Record<string, unknown>, options?: { uid?: boolean }): Promise<any>;
   search(query: Record<string, unknown>, options?: { uid?: boolean }): Promise<number[] | false>;
-  messageFlagsAdd(range: string | number, flags: string[], options?: { uid?: boolean }): Promise<boolean>;
-  messageFlagsRemove(range: string | number, flags: string[], options?: { uid?: boolean }): Promise<boolean>;
+  messageFlagsAdd(range: string | number | number[], flags: string[], options?: { uid?: boolean }): Promise<boolean>;
+  messageFlagsRemove(range: string | number | number[], flags: string[], options?: { uid?: boolean }): Promise<boolean>;
   on?(event: string, listener: (...args: any[]) => void): any;
 }
 

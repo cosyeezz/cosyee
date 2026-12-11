@@ -1,0 +1,100 @@
+/* 浏览器「保持登录」管理弹窗：只用规范变量 */
+.cz-kldlg {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+}
+.cz-kldlg__hint {
+  margin: 0;
+  font-size: var(--fs-xs);
+  color: var(--text-3);
+  line-height: 1.5;
+}
+.cz-kldlg__add {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+}
+.cz-kldlg__url { flex: 2 1 180px; min-width: 0; }
+.cz-kldlg__name { flex: 1 1 110px; min-width: 0; }
+.cz-kldlg__err {
+  font-size: var(--fs-xs);
+  color: var(--danger);
+}
+.cz-kldlg__empty {
+  padding: var(--sp-4) var(--sp-3);
+  text-align: center;
+  font-size: var(--fs-xs);
+  color: var(--text-3);
+}
+.cz-kldlg__list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+}
+.cz-kldlg__row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: var(--sp-2);
+  border-radius: var(--r-md);
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--text) 2%, transparent);
+}
+.cz-kldlg__dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: var(--r-pill);
+  background: var(--text-3);
+}
+.cz-kldlg__dot.is-ok { background: var(--ok); }
+.cz-kldlg__dot.is-danger { background: var(--danger); }
+.cz-kldlg__dot.is-warn { background: var(--warn); }
+.cz-kldlg__dot.is-muted { background: var(--text-3); opacity: .6; }
+.cz-kldlg__info {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.cz-kldlg__top {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  min-width: 0;
+}
+.cz-kldlg__link {
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.cz-kldlg__link:hover { color: var(--accent); text-decoration: underline; }
+.cz-kldlg__sub,
+.cz-kldlg__meta {
+  font-size: var(--fs-2xs);
+  color: var(--text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cz-kldlg__ops {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+}

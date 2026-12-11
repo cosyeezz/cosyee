@@ -43,6 +43,10 @@ export function hasBackgroundTargets(): boolean {
   return backgroundTargets.size > 0;
 }
 
+export function listBackgroundTargetIds(): string[] {
+  return [...backgroundTargets];
+}
+
 /** 模块级互斥锁：同一时刻只有一个 withBackgroundTab 在跑 */
 let lockTail: Promise<void> = Promise.resolve();
 

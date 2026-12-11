@@ -55,6 +55,7 @@ import { flashToolElement, hasToolStep } from '../ui/flow/toolJump';
 import { DelegateContext, type DelegateActions } from '../ui/flow/delegateContext';
 import { FilesContext, type FileOpenRequest, type FilesApi, type ImageOpenRequest } from '../ui/files/FileContext';
 import { isBrowserToggle } from '../ui/browser/input';
+import { KeepLoginNotice } from '../ui/browser/KeepLoginNotice';
 import { BROWSER_OPEN_EVENT, openExternal, openInPanel, type BrowserLink, type BrowserOpenDetail } from '../ui/browser/links';
 
 /** 顶栏 GitHub 图标打开的项目主页（桌面端标题栏 client/src-tauri/src/titlebar.js 里有同一地址） */
@@ -3974,6 +3975,7 @@ export function MainApp() {
       )}
       <TransferNotice suppressed={filesOpen} onOpen={openFiles} />
       <MailNotice suppressed={mailOpen} onOpen={openMailAt} />
+      <KeepLoginNotice />
       <VaultHost />
     </DelegateContext.Provider>
     </FlowMetaContext.Provider>

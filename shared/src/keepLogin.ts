@@ -1,0 +1,68 @@
+// 内置浏览器登录态保持与自动续期（keep-login）的前后端共用类型。
+// 服务端只存条目元数据与检测结果，绝不持久化 cookie 值或页面正文。
+
+export type KeepLoginSource = 'mail' | 'manual';
+
+export type KeepLoginResult = 'ok' | 'logged_out' | 'risk' | 'error';
+
+export interface KeepLoginItem {
+  id: string;
+  /** 浏览器身份 id，默认 'default' */
+  profile: string;
+  /** 展示名称（邮箱地址或站点名） */
+  name: string;
+  /** 定期访问的目标地址（http/https） */
+  url: string;
+  /** 期望停留的主机名（支持子域匹配，如 mail.google.com） */
+  expectHost: string;
+  /** 额外的登录页主机名（落到这些 host 时判定为已掉线） */
+  logoutHosts: string[];
+  /** 检查间隔（小时），默认 24 */
+  intervalHours: number;
+  /** 是否启用定期检查 */
+  enabled: boolean;
+  /** 来源：mail = 邮箱账号自动同步，manual = 浏览器面板手动添加 */
+  source: KeepLoginSource;
+  /** source === 'mail' 时对应的邮箱账号 id */
+  mailAccountId?: string;
+  /** 最近一次完成检查的时间戳（ms）；因条件跳过时不更新 */
+  lastCheckAt?: number;
+  /** 最近一次有效检查的结果；error 不覆盖之前的 ok/logged_out */
+  lastResult?: KeepLoginResult;
+  /** 最近一次访问的最终 URL */
+  finalUrl?: string;
+  /** 最近一次访问的页面标题 */
+  title?: string;
+  /** 该域未过期持久 cookie 中最早的过期时间（ms），辅助展示 */
+  cookieExpiresAt?: number;
+  /** 最近一次错误信息（超时、导航失败或风控原因） */
+  error?: string;
+  /** 同一次掉线已广播提醒的时间戳（ms），用于去重 */
+  notifiedAt?: number;
+  /** 风控退避截止时间戳（ms），未到不跑 */
+  backoffUntil?: number;
+  /** 下次计划检查时间戳（ms，含 0–2h 随机抖动） */
+  nextDueAt?: number;
+}
+
+/** 新增或更新登录态保持条目的输入 */
+export interface KeepLoginInput {
+  id?: string;
+  profile?: string;
+  name?: string;
+  url: string;
+  expectHost?: string;
+  logoutHosts?: string[];
+  intervalHours?: number;
+  enabled?: boolean;
+  source?: KeepLoginSource;
+  mailAccountId?: string;
+}
+
+/** 从邮箱账号列表同步 keep-login 条目时用到的最小字段集 */
+export interface KeepLoginMailSyncAccount {
+  id: string;
+  email: string;
+  webLoginUrl?: string;
+  keepLogin?: boolean;
+}

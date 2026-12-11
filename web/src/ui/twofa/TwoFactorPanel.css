@@ -610,6 +610,30 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.cz-2fa-mail-link {
+  flex: 0 1 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  max-width: 150px;
+  min-width: 0;
+  padding: 0 var(--sp-1);
+  border-radius: var(--r-pill);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--text-2);
+  font-size: var(--fs-3xs);
+  line-height: 16px;
+}
+.cz-2fa-mail-link > svg {
+  flex: none;
+  color: var(--accent);
+}
+.cz-2fa-mail-link__text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .cz-2fa-row__path {
   /* 路径不参与压缩（最多占 45%），账号优先省略，避免路径被挤成「· 工…」 */
   flex: 0 0 auto;

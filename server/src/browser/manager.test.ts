@@ -384,3 +384,112 @@ describe('agentBrowserEnv / 21 错误判定 / readDaemonPid / 外来进程筛选
     expect(res.chromePids).toEqual([201, 301]);
   });
 });
+
+describe('BrowserManager.insertTextAtFocus', () => {
+  let dir: string;
+  const managers: BrowserManager[] = [];
+  const make = (headless = true) => {
+    const m = new BrowserManager({
+      install: { binPath: () => null } as unknown as BrowserInstall,
+      dataDir: () => dir,
+      headless,
+      winHelper: null,
+    });
+    managers.push(m);
+    return m;
+  };
+
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cz-browser-fill-'));
+  });
+
+  afterEach(() => {
+    for (const m of managers.splice(0)) m.dispose();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('浏览器未运行时返回 409 且绝不调用启动', async () => {
+    const ensureSpy = vi.fn();
+    const m = new BrowserManager({
+      install: { binPath: () => null } as unknown as BrowserInstall,
+      dataDir: () => dir,
+      headless: true,
+      winHelper: null,
+      chromeDeps: {
+        spawn: ensureSpy as never,
+      },
+    });
+    managers.push(m);
+
+    // 尚未创建 session 时直接 409，不启动 Chrome
+    await expect(m.insertTextAtFocus('super-secret-value')).rejects.toMatchObject({
+      status: 409,
+      message: expect.stringContaining('先打开内置浏览器'),
+    });
+    expect(ensureSpy).not.toHaveBeenCalled();
+
+    // 已创建 session 但未运行时同样 409，且错误不含明文
+    const sess = m.session(DEFAULT_PROFILE);
+    const startSpy = vi.spyOn(sess, 'ensureStarted');
+    try {
+      await m.insertTextAtFocus('super-secret-value');
+      expect.unreachable('should reject');
+    } catch (e: any) {
+      expect(e.status).toBe(409);
+      expect(String(e.message)).not.toContain('super-secret-value');
+    }
+    expect(startSpy).not.toHaveBeenCalled();
+    expect(ensureSpy).not.toHaveBeenCalled();
+  });
+
+  it('insertTextAtFocus：无活动标签/iframe/非输入框返回 409，正常输入框调用 Input.insertText 并返回 host', async () => {
+    const m = make(true);
+    const sess = m.session(DEFAULT_PROFILE) as any;
+
+    let currentTarget: string | null = null;
+    let evalResult: unknown = { ok: true, host: 'accounts.google.com' };
+    const sent: Array<{ method: string; params: Record<string, unknown>; sessionId?: string }> = [];
+    const fakeCdp = {
+      isOpen: () => true,
+      send: vi.fn(async (method: string, params: Record<string, unknown> = {}, sessionId?: string) => {
+        sent.push({ method, params, sessionId });
+        if (method === 'Target.attachToTarget') return { sessionId: 'sid-1' };
+        if (method === 'Runtime.evaluate') return { result: { value: evalResult } };
+        if (method === 'Input.insertText') return {};
+        if (method === 'Target.detachFromTarget') return {};
+        return {};
+      }),
+    };
+
+    sess.chrome = { running: () => true, display: () => 'back', cdp: () => fakeCdp, dispose: () => {} };
+    sess.cast = { currentTargetId: () => currentTarget, clientCount: () => 0, closeAllClients: () => {}, unbind: () => {} };
+
+    // 无活动标签页 -> 409
+    await expect(m.insertTextAtFocus('pw-123')).rejects.toMatchObject({ status: 409 });
+
+    // iframe 焦点 -> 409 且不调用 Input.insertText
+    currentTarget = 'TARGET1';
+    evalResult = { ok: false, reason: 'iframe' };
+    await expect(m.insertTextAtFocus('pw-123')).rejects.toMatchObject({ status: 409 });
+    expect(sent.some((c) => c.method === 'Input.insertText')).toBe(false);
+    expect(sent.some((c) => c.method === 'Target.detachFromTarget')).toBe(true);
+
+    // 非输入框 -> 409
+    sent.length = 0;
+    evalResult = { ok: false, reason: 'not_input' };
+    await expect(m.insertTextAtFocus('pw-123')).rejects.toMatchObject({ status: 409 });
+    expect(sent.some((c) => c.method === 'Input.insertText')).toBe(false);
+
+    // 正常输入框 -> Input.insertText + 返回 host
+    sent.length = 0;
+    evalResult = { ok: true, host: 'accounts.google.com' };
+    const r = await m.insertTextAtFocus('pw-123');
+    expect(r).toEqual({ host: 'accounts.google.com' });
+    expect(sent.find((c) => c.method === 'Input.insertText')).toEqual({
+      method: 'Input.insertText',
+      params: { text: 'pw-123' },
+      sessionId: 'sid-1',
+    });
+    expect(sent.some((c) => c.method === 'Target.detachFromTarget')).toBe(true);
+  });
+});

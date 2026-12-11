@@ -1,0 +1,72 @@
+/* 浏览器登录态掉线全局横幅：顶部居中，风格与 MailNotice 一致，只用规范变量 */
+.cz-klnotice {
+  position: fixed;
+  top: calc(var(--cosyee-titlebar-h, 0px) + var(--cosyee-inset-top, 0px) + var(--sp-2));
+  left: 50%;
+  z-index: 955;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--sp-2);
+  width: min(460px, calc(100vw - var(--sp-4)));
+  transform: translateX(-50%);
+  color: var(--text);
+  font-size: var(--fs-sm);
+}
+.cz-klnotice__bar {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  width: 100%;
+  padding: var(--sp-2) var(--sp-2) var(--sp-2) var(--sp-3);
+  border-radius: var(--r-lg);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-menu);
+  box-shadow: var(--mat-hi), var(--shadow);
+  animation: cz-klnotice-in 240ms var(--ease-out);
+}
+@keyframes cz-klnotice-in {
+  from { opacity: 0; transform: translateY(-12px) scale(.98); }
+}
+.cz-klnotice__ic {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: var(--ctl-md);
+  height: var(--ctl-md);
+  border-radius: var(--r-pill);
+  background: color-mix(in srgb, var(--warn) 16%, transparent);
+  color: var(--warn);
+}
+.cz-klnotice__text {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.cz-klnotice__title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  color: var(--text);
+}
+.cz-klnotice__sub {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-xs);
+  color: var(--text-3);
+}
+.cz-klnotice__ops {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cz-klnotice__bar { animation: none; }
+}

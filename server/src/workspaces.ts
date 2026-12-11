@@ -642,6 +642,7 @@ const MAIL_DOMAIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-
 const MAIL_TENANT_NAMED = new Set(['consumers', 'organizations', 'common']);
 
 export function copyMailSettings(c: MailSettings): MailSettings {
+  const digest = c.digest ?? DEFAULT_MAIL_SETTINGS.digest;
   return {
     syncMinutes: c.syncMinutes,
     remoteImages: c.remoteImages,
@@ -649,10 +650,19 @@ export function copyMailSettings(c: MailSettings): MailSettings {
       enabled: c.ai.enabled,
       route: c.ai.route ? { ...c.ai.route } : null,
     },
+    digest: {
+      frequency: digest.frequency,
+      hour: digest.hour,
+      minute: digest.minute,
+      weekday: digest.weekday,
+      route: digest.route ? { ...digest.route } : null,
+    },
     msClientId: c.msClientId,
     msTenant: c.msTenant,
   };
 }
+
+const MAIL_DIGEST_FREQS = new Set(['off', 'daily', 'weekly']);
 
 /** 邮件设置校验：非法字段落回 base（默认 DEFAULT_MAIL_SETTINGS） */
 export function sanitizeMailSettings(v: unknown, base: MailSettings = DEFAULT_MAIL_SETTINGS): MailSettings {
@@ -674,6 +684,28 @@ export function sanitizeMailSettings(v: unknown, base: MailSettings = DEFAULT_MA
     } else if (v.ai.route !== undefined) {
       const r = sanitizeRoute(v.ai.route, { noFallbacks: true });
       out.ai.route = r && MAIL_AI_BACKENDS.includes(r.backend)
+        ? { backend: r.backend, group: r.group, model: r.model, effort: r.effort }
+        : null;
+    }
+  }
+  if (isPlainObj(v.digest)) {
+    if (typeof v.digest.frequency === 'string' && MAIL_DIGEST_FREQS.has(v.digest.frequency)) {
+      out.digest.frequency = v.digest.frequency as MailSettings['digest']['frequency'];
+    }
+    if (typeof v.digest.hour === 'number' && Number.isInteger(v.digest.hour) && v.digest.hour >= 0 && v.digest.hour <= 23) {
+      out.digest.hour = v.digest.hour;
+    }
+    if (typeof v.digest.minute === 'number' && Number.isInteger(v.digest.minute) && v.digest.minute >= 0 && v.digest.minute <= 59) {
+      out.digest.minute = v.digest.minute;
+    }
+    if (typeof v.digest.weekday === 'number' && Number.isInteger(v.digest.weekday) && v.digest.weekday >= 0 && v.digest.weekday <= 6) {
+      out.digest.weekday = v.digest.weekday;
+    }
+    if (v.digest.route === null) {
+      out.digest.route = null;
+    } else if (v.digest.route !== undefined) {
+      const r = sanitizeRoute(v.digest.route, { noFallbacks: true });
+      out.digest.route = r && MAIL_AI_BACKENDS.includes(r.backend)
         ? { backend: r.backend, group: r.group, model: r.model, effort: r.effort }
         : null;
     }
@@ -1619,11 +1651,14 @@ export class StateStore {
   }
 
   /** 更新邮件设置（支持部分字段补丁，校验后落盘） */
-  setMailSettings(patch: Partial<MailSettings>): MailSettings {
+  setMailSettings(patch: import('@cosyee/shared').MailSettingsPatch): MailSettings {
     const cur = this.getMailSettings();
     const merged: Record<string, unknown> = { ...cur, ...patch };
     if (patch.ai !== undefined && isPlainObj(patch.ai)) {
       merged.ai = { ...cur.ai, ...patch.ai };
+    }
+    if (patch.digest !== undefined && isPlainObj(patch.digest)) {
+      merged.digest = { ...cur.digest, ...patch.digest };
     }
     this.data.mail = sanitizeMailSettings(merged, cur);
     this.save();

@@ -34,8 +34,8 @@ import type {
   TwoFaUsage,
 } from './twofa/types';
 import type { CheckinAccount, CheckinOverview } from './checkin/types';
-import type { MailAccount, MailAccountInput, MailCategoryFilter, MailListResponse, MailMessage, MailNotice, MailOAuthJob, MailOAuthStart, MailPreset, MailSettings, MailTestResult } from '@cosyee/shared';
-import type { AddressCountry, AddressGenerateInput, AddressPlaceList, AddressRecord } from '@cosyee/shared';
+import type { MailAccount, MailAccountInput, MailArchivedListResponse, MailBatchRequest, MailBatchResult, MailCategoryFilter, MailDigestDetail, MailDigestKind, MailDigestSummary, MailFillField, MailListResponse, MailMessage, MailNotice, MailOAuthJob, MailOAuthStart, MailPreset, MailRevealField, MailSettings, MailSettingsPatch, MailTestResult } from '@cosyee/shared';
+import type { AddressCountry, AddressGenerateInput, AddressPlaceList, AddressRecord, KeepLoginInput, KeepLoginItem } from '@cosyee/shared';
 import { HISTORY_PAGE_TURNS } from './historyCache';
 
 export { HISTORY_PAGE_TURNS };
@@ -637,6 +637,13 @@ export const api = {
   mailUpdateAccount: (id: string, input: Partial<MailAccountInput>) =>
     req<MailAccount>('PUT', `/api/mail/accounts/${encodeURIComponent(id)}`, input),
   mailRemoveAccount: (id: string) => req<{ ok: true }>('DELETE', `/api/mail/accounts/${encodeURIComponent(id)}`),
+  mailReveal: (id: string, field: MailRevealField) =>
+    req<{ value: string }>('POST', `/api/mail/accounts/${encodeURIComponent(id)}/reveal`, { field }),
+  mailFill: (id: string, field: MailFillField, profile?: string) =>
+    req<{ ok: true; host: string }>('POST', `/api/mail/accounts/${encodeURIComponent(id)}/fill`, {
+      field,
+      ...(profile ? { profile } : {}),
+    }),
   /** 工具箱「测试地址」：国家下拉（脚本内置表） */
   addressCountries: () => req<AddressCountry[]>('GET', '/api/address/countries'),
   /** 工具箱「测试地址」：离线地名表的地区列表（美国带免税标记）；给 region 时附带该地区城市 */
@@ -673,7 +680,29 @@ export const api = {
   /** 立即同步（不等完成；完成后推送 mail.synced） */
   mailSync: (account?: string) => req<{ ok: true }>('POST', '/api/mail/sync', account ? { account } : {}),
   mailSettings: () => req<MailSettings>('GET', '/api/mail/settings'),
-  mailSaveSettings: (patch: Partial<MailSettings>) => req<MailSettings>('POST', '/api/mail/settings', patch),
+  mailSaveSettings: (patch: MailSettingsPatch) => req<MailSettings>('POST', '/api/mail/settings', patch),
+  /** 批量操作（归档 / 取消归档 / 标已读 / 标未读，支持 ids 或 filter + dryRun） */
+  mailBatch: (input: MailBatchRequest) => req<MailBatchResult>('POST', '/api/mail/messages/batch', input),
+  /** 分页列出本地已归档邮件墓碑 */
+  mailArchivedList: (o: { account?: string; limit?: number; offset?: number } = {}) => {
+    const p: Record<string, string> = {};
+    if (o.account) p.account = o.account;
+    if (o.limit) p.limit = String(o.limit);
+    if (o.offset) p.offset = String(o.offset);
+    const qs = q(p);
+    return req<MailArchivedListResponse>('GET', `/api/mail/archived${qs ? `?${qs}` : ''}`);
+  },
+  /** 定期整理列表 / 详情 / 立即整理 */
+  mailDigests: (o: { limit?: number; offset?: number } = {}) => {
+    const p: Record<string, string> = {};
+    if (o.limit) p.limit = String(o.limit);
+    if (o.offset) p.offset = String(o.offset);
+    const qs = q(p);
+    return req<MailDigestSummary[]>('GET', `/api/mail/digests${qs ? `?${qs}` : ''}`);
+  },
+  mailDigest: (id: string) => req<MailDigestDetail>('GET', `/api/mail/digests/${encodeURIComponent(id)}`),
+  mailDigestRun: (kind: MailDigestKind = 'daily') =>
+    req<MailDigestDetail>('POST', '/api/mail/digests/run', { kind }),
   /** 微软设备码登录：开始 / 轮询 */
   mailOAuthStart: (input: { email: string; accountId?: string; proxy?: string }) => req<MailOAuthStart>('POST', '/api/mail/oauth/start', input),
   mailOAuthJob: (jobId: string) => req<MailOAuthJob>('GET', `/api/mail/oauth/${encodeURIComponent(jobId)}`),
@@ -769,6 +798,15 @@ export const api = {
   browserAddPin: (profile: string, targetId: string, url: string, title: string) => req<BrowserMarks>('POST', '/api/browser/pins', { profile, targetId, url, title }),
   browserRemovePin: (profile: string, id: string) => req<BrowserMarks>('POST', '/api/browser/pins/delete', { profile, id }),
   browserOpenPin: (profile: string, id: string) => req<BrowserMarks>('POST', '/api/browser/pins/open', { profile, id }),
+  /** 登录态保持与自动续期 */
+  keepLoginList: (profile?: string) =>
+    req<{ items: KeepLoginItem[] }>(
+      'GET',
+      profile ? `/api/browser/keep-login?profile=${encodeURIComponent(profile)}` : '/api/browser/keep-login',
+    ),
+  keepLoginUpsert: (input: KeepLoginInput) => req<KeepLoginItem>('POST', '/api/browser/keep-login', input),
+  keepLoginDelete: (id: string) => req<{ ok: true; removed: boolean }>('POST', '/api/browser/keep-login/delete', { id }),
+  keepLoginCheck: (id: string) => req<KeepLoginItem>('POST', '/api/browser/keep-login/check', { id }),
   /** view=state 不推画面，只推状态和标签（本机窄栏用） */
   browserStreamUrl: (profile: string, view: 'full' | 'state' = 'full') =>
     `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/browser/stream?profile=${encodeURIComponent(profile)}&view=${view}`,
@@ -922,6 +960,8 @@ export const api = {
     reqDetailed<TwoFaImportPreviewResult>('POST', '/api/2fa/import/preview', input),
   twoFaSync: () => reqDetailed<{ sync: TwoFaSync }>('POST', '/api/2fa/sync', {}),
   twoFaStatus: () => req<{ sync: TwoFaSync }>('GET', '/api/2fa/status'),
+  twoFaCode: (id: string) =>
+    req<{ code: string; remaining: number; period: number }>('GET', `/api/2fa/entries/${encodeURIComponent(id)}/code`),
   /** 通用加密存储 vault（契约见 shared/src/vault.ts）；推送走 socket 的 t:'vault.changed' */
   vaultStatus: () => req<VaultStatus>('GET', '/api/vault/status'),
   vaultSetupBegin: () => req<VaultSetupBeginResponse>('POST', '/api/vault/setup/begin', {}),

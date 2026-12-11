@@ -5,14 +5,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type {
+  KeepLoginItem,
   MailAccount,
   MailAccountInput,
   MailCategoryFilter,
+  MailFillField,
   MailListResponse,
   MailMessage,
   MailOAuthJob,
   MailOAuthStart,
   MailPreset,
+  MailRevealField,
   MailSettings,
   MailSummary,
   MailTestResult,
@@ -20,6 +23,7 @@ import type {
 } from '@cosyee/shared';
 import { DEFAULT_MAIL_SETTINGS } from '@cosyee/shared';
 import { api, socket } from '../../core/api';
+import { openInPanel } from '../browser/links';
 import { Icon, type IconName } from '../icons/Icon';
 import { Badge, Button, Chip, IconButton, Select, TextField } from '../kit';
 import { useMediaQuery } from '../layout/useMediaQuery';
@@ -80,7 +84,19 @@ export interface MailClient {
   oauthStart(input: { email: string; accountId?: string; proxy?: string }): Promise<MailOAuthStart>;
   oauthJob(jobId: string): Promise<MailOAuthJob>;
   attachmentUrl(id: string, index: number, download?: boolean): string;
-  /** 订阅服务端推送（mail.synced 等）；返回取消函数 */
+  /** 查看加密凭据（按需调用，不预取） */
+  reveal(id: string, field: MailRevealField): Promise<{ value: string }>;
+  /** 填入内置浏览器当前焦点输入框 */
+  fill(id: string, field: MailFillField, profile?: string): Promise<{ ok: true; host: string }>;
+  /** 读取关联 2FA 条目当前动态码 */
+  twoFaCode(id: string): Promise<{ code: string; remaining: number; period: number }>;
+  /** 列出可关联的 2FA 条目（仅元数据） */
+  twoFaEntries(): Promise<Array<{ id: string; issuer: string; account: string }>>;
+  /** 读取保持登录条目列表 */
+  keepLoginList(profile?: string): Promise<{ items: KeepLoginItem[] }>;
+  /** 在内置浏览器中打开登录页 */
+  openLoginPage(url: string): Promise<void>;
+  /** 订阅服务端推送（mail.synced / browser.login.changed 等）；返回取消函数 */
   subscribe(l: (m: ServerMsg) => void): () => void;
 }
 
@@ -100,6 +116,15 @@ const defaultClient: MailClient = {
   oauthStart: (i) => api.mailOAuthStart(i),
   oauthJob: (id) => api.mailOAuthJob(id),
   attachmentUrl: (id, index, download) => api.mailAttachmentUrl(id, index, download),
+  reveal: (id, field) => api.mailReveal(id, field),
+  fill: (id, field, profile) => api.mailFill(id, field, profile),
+  twoFaCode: (id) => api.twoFaCode(id),
+  twoFaEntries: () =>
+    api.twoFaData().then((d) => d.entries.map((e) => ({ id: e.id, issuer: e.issuer, account: e.account }))),
+  keepLoginList: (profile) => api.keepLoginList(profile),
+  openLoginPage: async (url) => {
+    if (!openInPanel(url)) await api.browserOpen('default', url);
+  },
   subscribe: (l) => socket.on(l),
 };
 
@@ -109,6 +134,8 @@ export interface MailPanelProps {
   client?: MailClient;
   /** 打开后直接阅读这封（通知浮窗跳转） */
   initialMessageId?: string | null;
+  /** 初始子视图（用于调试预览） */
+  initialView?: View;
   /** modal：居中大模态（默认）；window：铺满独立窗口 */
   mode?: 'modal' | 'window';
   /** 模态模式下点「在独立窗口打开」（仅桌面客户端传入） */
@@ -152,6 +179,7 @@ export default function MailPanel({
   onClose,
   client = defaultClient,
   initialMessageId,
+  initialView = 'inbox',
   mode = 'modal',
   onPopout,
   onDock,
@@ -165,7 +193,7 @@ export default function MailPanel({
   const [presets, setPresets] = useState<MailPreset[]>([]);
   const [settings, setSettings] = useState<MailSettings>(DEFAULT_MAIL_SETTINGS);
   const [acctErr, setAcctErr] = useState<string | null>(null);
-  const [view, setView] = useState<View>('inbox');
+  const [view, setView] = useState<View>(initialView);
   const [reauthId, setReauthId] = useState<string | null>(null);
 
   const [acctFilter, setAcctFilter] = useState('');
@@ -705,6 +733,7 @@ export default function MailPanel({
                 account={msg ? acctById.get(msg.accountId) : undefined}
                 remoteDefault={settings.remoteImages}
                 attachmentUrl={client.attachmentUrl}
+                twoFaCode={client.twoFaCode}
                 onBack={twoLevel ? closeReader : undefined}
                 onToggleSeen={(s) => void toggleSeen(s)}
                 seenBusy={seenBusy}

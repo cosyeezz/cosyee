@@ -221,6 +221,63 @@ export async function waitUnlocked(profileDir: string, sleep: (ms: number) => Pr
   }
 }
 
+/**
+ * 仅在 Chrome 未运行时调用：确保 <profileDir>/Default/Preferences 的
+ * session.restore_on_startup = 1，配合 --restore-last-session 跨重启保留会话 Cookie。
+ * 文件不存在则创建；JSON 解析失败时放弃不覆盖并记日志。
+ */
+export function ensureRestoreOnStartup(profileDir: string): boolean {
+  const defaultDir = path.join(profileDir, 'Default');
+  const prefPath = path.join(defaultDir, 'Preferences');
+  let data: Record<string, unknown> = {};
+  if (fs.existsSync(prefPath)) {
+    let raw: string;
+    try {
+      raw = fs.readFileSync(prefPath, 'utf8');
+    } catch (e) {
+      console.warn('[browser] 读取 Preferences 失败，跳过写入 restore_on_startup:', prefPath, e);
+      return false;
+    }
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        console.warn('[browser] Preferences 顶层不是 JSON 对象，跳过写入 restore_on_startup:', prefPath);
+        return false;
+      }
+      data = parsed as Record<string, unknown>;
+    } catch (e) {
+      console.warn('[browser] Preferences JSON 解析失败，跳过写入 restore_on_startup:', prefPath, e);
+      return false;
+    }
+  } else {
+    try {
+      fs.mkdirSync(defaultDir, { recursive: true, mode: 0o700 });
+    } catch (e) {
+      console.warn('[browser] 创建 Default 目录失败，跳过写入 restore_on_startup:', defaultDir, e);
+      return false;
+    }
+  }
+
+  const existingSession = data.session;
+  const sessionObj: Record<string, unknown> =
+    existingSession && typeof existingSession === 'object' && !Array.isArray(existingSession)
+      ? { ...(existingSession as Record<string, unknown>) }
+      : {};
+  sessionObj.restore_on_startup = 1;
+  data.session = sessionObj;
+
+  const tmp = `${prefPath}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(data), { mode: 0o600 });
+    fs.renameSync(tmp, prefPath);
+    return true;
+  } catch (e) {
+    console.warn('[browser] 写入 Preferences 失败:', prefPath, e);
+    try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+    return false;
+  }
+}
+
 /** 等 Chrome 调试端口就绪，返回 browser 级 WebSocket 地址 */
 export async function waitReady(
   port: number,
@@ -432,6 +489,7 @@ export class ChromeProcess {
     fs.mkdirSync(this.opts.profileDir, { recursive: true, mode: 0o700 });
     await this.opts.deps?.cleanupForeignProfile?.().catch(() => false);
     await waitUnlocked(this.opts.profileDir, (ms) => this.sleep(ms));
+    ensureRestoreOnStartup(this.opts.profileDir);
 
     const port = await (this.opts.deps?.freePort ?? freePort)();
     let headlessUa: string | null = null;
@@ -888,6 +946,7 @@ export class ChromeProcess {
     this.conn = null;
     await this.opts.helper?.quit().catch(() => {});
     this.handleExit();
+    ensureRestoreOnStartup(this.opts.profileDir);
   }
 
   private killProcess(): void {

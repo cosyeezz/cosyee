@@ -10,9 +10,11 @@ import {
   type MouseEvent as ReactMouseEvent,
 } from 'react';
 import { createPortal } from 'react-dom';
+import type { MailAccount } from '@cosyee/shared';
+import { api } from '../../core/api';
 import { copyText } from '../../core/browser';
 import { useTwoFaStore, type TwoFaClient } from '../../core/twofa/store';
-import { formatTotpCode, generateTotp, totpRemaining } from '../../core/twofa/totp';
+import { formatTotpCode, generateTotp } from '../../core/twofa/totp';
 import {
   buildRecursiveCounts,
   buildViewModel,
@@ -35,6 +37,7 @@ import type {
   TwoFaTagColor,
 } from '../../core/twofa/types';
 import { Icon } from '../icons/Icon';
+import { CountdownRing } from './CountdownRing';
 import { EntryForm } from './TwoFactorForms';
 import { TwoFactorImportView, type TwoFaImportMethod } from './TwoFactorImport';
 import {
@@ -56,8 +59,6 @@ import { useTwoFaDrag, type DragKind, type DragResult } from './useTwoFaDrag';
 import './TwoFactorPanel.css';
 
 const SETUP_CMD = '/cosyee:2fa 第一次使用，请帮我配置 2FA 同步';
-const RING_R = 9.5;
-const RING_C = 2 * Math.PI * RING_R;
 /** 排序值步长：新增 / 追加 / 重排时的间距，给后续中点插入留足空间 */
 const SORT_STEP = 1024;
 /** 全局倒计时对应的标准周期 */
@@ -83,6 +84,8 @@ export interface TwoFactorPanelProps {
   disableOutsideClose?: boolean;
   /** 可选初始打开「添加方式」气泡（仅调试/截图演示用） */
   initialAddMenuOpen?: boolean;
+  /** 可选注入邮箱账号列表（用于反显关联邮箱；未传时打开面板自动拉取） */
+  mailAccounts?: MailAccount[];
 }
 
 type PanelMode =
@@ -160,74 +163,6 @@ function planSorts(order: string[], id: string, sorts: Map<string, number>, inte
   return out;
 }
 
-/** 倒计时环：用 rAF 直接更新 stroke-dashoffset，避免整面板每秒 60 次重渲染。inline 时数字写在环右侧（顶栏总倒计时用） */
-function CountdownRing({
-  period,
-  fixedNowMs,
-  size = 22,
-  inline = false,
-}: {
-  period: number;
-  fixedNowMs?: number;
-  size?: number;
-  inline?: boolean;
-}) {
-  const circleRef = useRef<SVGCircleElement>(null);
-  const p = period > 0 ? period : STD_PERIOD;
-  const initial = totpRemaining(p, fixedNowMs ?? Date.now());
-  const [remaining, setRemaining] = useState(initial.remaining);
-
-  useEffect(() => {
-    if (fixedNowMs !== undefined) {
-      const r = totpRemaining(p, fixedNowMs);
-      setRemaining(r.remaining);
-      if (circleRef.current) {
-        circleRef.current.style.strokeDashoffset = String(RING_C * (1 - r.progress));
-      }
-      return;
-    }
-    let rafId = 0;
-    let lastSec = -1;
-    const tick = () => {
-      const r = totpRemaining(p, Date.now());
-      if (circleRef.current) {
-        circleRef.current.style.strokeDashoffset = String(RING_C * (1 - r.progress));
-      }
-      if (r.remaining !== lastSec) {
-        lastSec = r.remaining;
-        setRemaining(r.remaining);
-      }
-      rafId = requestAnimationFrame(tick);
-    };
-    rafId = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(rafId);
-  }, [p, fixedNowMs]);
-
-  const warn = remaining <= 5;
-  const initialOffset = RING_C * (1 - initial.progress);
-
-  return (
-    <span
-      className={`cz-2fa-ring${inline ? ' is-inline' : ''}${warn ? ' is-warn' : ''}`}
-      title={`验证码剩余 ${remaining} 秒`}
-    >
-      <svg viewBox="0 0 24 24" width={size} height={size} aria-hidden="true">
-        <circle className="cz-2fa-ring__track" cx="12" cy="12" r={RING_R} />
-        <circle
-          ref={circleRef}
-          className="cz-2fa-ring__arc"
-          cx="12"
-          cy="12"
-          r={RING_R}
-          strokeDasharray={RING_C}
-          strokeDashoffset={initialOffset}
-        />
-      </svg>
-      <span className="cz-2fa-ring__num">{inline ? `${remaining}s` : remaining}</span>
-    </span>
-  );
-}
-
 export default function TwoFactorPanel({
   open,
   onClose,
@@ -239,6 +174,7 @@ export default function TwoFactorPanel({
   forceNarrow = false,
   disableOutsideClose = false,
   initialAddMenuOpen = false,
+  mailAccounts: mailAccountsProp,
 }: TwoFactorPanelProps) {
   const panelRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
@@ -268,6 +204,30 @@ export default function TwoFactorPanel({
   });
   const storeRef = useRef(store);
   storeRef.current = store;
+
+  // 反查关联到 2FA 条目的邮箱账号
+  const [fetchedMails, setFetchedMails] = useState<MailAccount[]>([]);
+  useEffect(() => {
+    if (!open || mailAccountsProp !== undefined || client) return;
+    let cancelled = false;
+    void api.mailAccounts().then(
+      (list) => { if (!cancelled) setFetchedMails(list); },
+      () => { /* 邮件模块未配置或不可用时静默忽略 */ },
+    );
+    return () => { cancelled = true; };
+  }, [open, mailAccountsProp, client]);
+
+  const mailByOtpId = useMemo(() => {
+    const map = new Map<string, MailAccount[]>();
+    const list = mailAccountsProp ?? fetchedMails;
+    for (const a of list) {
+      if (!a.otpItemId) continue;
+      const arr = map.get(a.otpItemId);
+      if (arr) arr.push(a);
+      else map.set(a.otpItemId, [a]);
+    }
+    return map;
+  }, [mailAccountsProp, fetchedMails]);
 
   // 导航与筛选状态
   const [mode, setMode] = useState<PanelMode>({ kind: 'list' });
@@ -804,6 +764,7 @@ export default function TwoFactorPanel({
     const avColor = issuerColorKey(entry.issuer || entry.account);
     const initial = issuerInitial(entry.issuer, entry.account);
     const entryTags = entry.tags.map((id) => tagMap.get(id)).filter((t): t is TwoFaTag => !!t);
+    const linkedMails = mailByOtpId.get(entry.id) ?? [];
     const dragProps = section ? { 'data-drag-id': entry.id, ...rowHandlers('entry', entry.id, section) } : {};
 
     return (
@@ -841,9 +802,21 @@ export default function TwoFactorPanel({
             {entry.account && (
               <span className="cz-2fa-row__account" title={entry.account}>{entry.account}</span>
             )}
+            {linkedMails.length > 0 && (
+              <span
+                className="cz-2fa-mail-link"
+                title={`关联邮箱：${linkedMails.map((m) => m.email).join('、')}`}
+              >
+                <Icon name="mail" size={11} />
+                <span className="cz-2fa-mail-link__text">
+                  {linkedMails[0].label || linkedMails[0].email}
+                  {linkedMails.length > 1 ? ` +${linkedMails.length - 1}` : ''}
+                </span>
+              </span>
+            )}
             {showPath && groupPath && (
               <span className="cz-2fa-row__path" title={groupPath}>
-                {entry.account ? '· ' : ''}{groupPath}
+                {entry.account || linkedMails.length > 0 ? '· ' : ''}{groupPath}
               </span>
             )}
           </div>
