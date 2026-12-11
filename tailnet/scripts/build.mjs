@@ -174,8 +174,8 @@ function systemLdflags(version) {
   return `-s -w -X tailscale.com/version.longStamp=${ts}-cosyee${version} -X tailscale.com/version.shortStamp=${ts}`;
 }
 
-function buildSystem(opts, version, pkg, goos, goarch, out, withCli) {
-  const args = ['build', '-trimpath'];
+function buildSystem(opts, version, pkg, goos, goarch, out, withCli, extraArgs = []) {
+  const args = ['build', '-trimpath', ...extraArgs];
   if (withCli) args.push('-tags', 'ts_include_cli');
   args.push('-ldflags', systemLdflags(version), '-o', out, pkg);
   run(opts.goBin, args, { GOOS: goos, GOARCH: goarch, CGO_ENABLED: '0' }, SYSTEM_DIR);
@@ -204,10 +204,23 @@ async function fetchWintunDll(outPath) {
 
 // Windows：tailscaled.exe（服务）+ tailscale.exe（CLI，Windows 上按 argv0 切 CLI 不可靠，单独编）+ wintun.dll
 async function buildSystemWindowsX64(opts, version) {
-  buildSystem(opts, version, 'tailscale.com/cmd/tailscaled', 'windows', 'amd64',
-    path.join(opts.outDir, `cosyee-tailscaled_${version}_windows_x64.exe`), false);
-  buildSystem(opts, version, 'tailscale.com/cmd/tailscale', 'windows', 'amd64',
-    path.join(opts.outDir, `cosyee-tailscale_${version}_windows_x64.exe`), false);
+  const overlayDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-tailscale-overlay-'));
+  try {
+    const overlayFile = path.join(overlayDir, 'overlay.json');
+    run(
+      opts.goBin,
+      ['run', './patch', '-out', overlayDir, '-overlay', overlayFile, '-go', opts.goBin],
+      {},
+      SYSTEM_DIR,
+    );
+    const overlayArgs = ['-modfile', path.join(overlayDir, 'cosyee-build.mod'), '-overlay', overlayFile];
+    buildSystem(opts, version, 'tailscale.com/cmd/tailscaled', 'windows', 'amd64',
+      path.join(opts.outDir, `cosyee-tailscaled_${version}_windows_x64.exe`), false, overlayArgs);
+    buildSystem(opts, version, 'tailscale.com/cmd/tailscale', 'windows', 'amd64',
+      path.join(opts.outDir, `cosyee-tailscale_${version}_windows_x64.exe`), false, overlayArgs);
+  } finally {
+    fs.rmSync(overlayDir, { recursive: true, force: true });
+  }
   await fetchWintunDll(path.join(opts.outDir, `wintun_${version}_windows_x64.dll`));
 }
 

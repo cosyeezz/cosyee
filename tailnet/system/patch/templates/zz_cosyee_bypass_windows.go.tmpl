@@ -1,0 +1,53 @@
+//go:build windows
+
+package netns
+
+import (
+	"strings"
+	"sync/atomic"
+	"syscall"
+
+	"tailscale.com/net/netmon"
+	"tailscale.com/types/logger"
+)
+
+var cosyeeBindErrLogged atomic.Bool
+
+func cosyeeShouldBypassTun(network, address string) bool {
+	if isLocalhost(address) {
+		return false
+	}
+	if network == "udp4" {
+		return true
+	}
+	if strings.HasPrefix(network, "tcp") && network != "tcp6" {
+		addr, err := parseAddress(address)
+		if err != nil {
+			return false
+		}
+		addr = addr.Unmap()
+		return addr.Is4() && addr.IsPrivate() && !addr.IsLoopback()
+	}
+	return false
+}
+
+func controlC(logf logger.Logf, netMon *netmon.Monitor, network, address string, c syscall.RawConn) (err error) {
+	err = controlCUpstream(logf, netMon, network, address, c)
+	if err != nil {
+		return err
+	}
+	if !netmon.CosyeeBypassEnabled() {
+		return nil
+	}
+	if !cosyeeShouldBypassTun(network, address) {
+		return nil
+	}
+	if idx, ok := netmon.CosyeePhysicalDefaultV4(); ok {
+		if bindErr := bindSocket4(c, idx); bindErr != nil {
+			if logf != nil && cosyeeBindErrLogged.CompareAndSwap(false, true) {
+				logf("netns: cosyee bypass bindSocket4(%d) failed (keeping upstream binding): %v", idx, bindErr)
+			}
+		}
+	}
+	return nil
+}

@@ -1,0 +1,272 @@
+# 上游 Tailscale（tailnet/system）自动升级与补丁回归流水线
+#
+# 触发条件：
+#   - 每周一 UTC 03:00 定时检查
+#   - 手动触发（workflow_dispatch）
+#
+# 流程：
+#   1. 在 tailnet/system 下升级 tailscale.com@latest + go mod tidy，无变化直接退出
+#   2. 在 windows-latest 上校验 overlay 补丁生成、补丁单测与 system-windows-x64 构建
+#   3. 在 macos-latest 上校验 system-macos-universal 构建
+#   4. 全部通过：bump tailnet/VERSION patch 位，提交并推送到 main，dispatch tailnet.yml 触发发版
+#   5. 验证失败时保留 main，失败时创建 GitHub Issue 附目标版本和日志
+name: tailnet-upstream
+
+on:
+  schedule:
+    - cron: '0 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+  actions: write
+
+concurrency:
+  group: tailnet-upstream
+  cancel-in-progress: false
+
+env:
+  NODE_VERSION: '24'
+
+jobs:
+  check-update:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      has_update: ${{ steps.upgrade.outputs.has_update }}
+      old_version: ${{ steps.upgrade.outputs.old_version }}
+      new_version: ${{ steps.upgrade.outputs.new_version }}
+      base_sha: ${{ steps.upgrade.outputs.base_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tailnet/system/go.mod
+          cache-dependency-path: tailnet/system/go.sum
+      - name: 更新 Tailscale tool 所属模块
+        id: upgrade
+        working-directory: tailnet/system
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "base_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          old_ver="$(go list -m -f '{{.Version}}' tailscale.com)"
+          echo "old_version=$old_ver" >> "$GITHUB_OUTPUT"
+          candidate="$(go list -m -f '{{.Version}}' tailscale.com@latest)"
+          echo "new_version=$candidate" >> "$GITHUB_OUTPUT"
+
+          # Both existing tool entries share this module requirement.
+          go get tailscale.com@latest
+          new_ver="$(go list -m -f '{{.Version}}' tailscale.com)"
+          echo "new_version=$new_ver" >> "$GITHUB_OUTPUT"
+          go mod tidy
+
+          if [ -n "$(git status --porcelain -- go.mod go.sum)" ]; then
+            echo "has_update=true" >> "$GITHUB_OUTPUT"
+            echo "Module files updated ($old_ver -> $new_ver)."
+          else
+            echo "has_update=false" >> "$GITHUB_OUTPUT"
+            echo "Module files unchanged ($old_ver)."
+          fi
+      - if: steps.upgrade.outputs.has_update == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: updated-system-mod
+          path: |
+            tailnet/system/go.mod
+            tailnet/system/go.sum
+          if-no-files-found: error
+
+  verify-windows:
+    needs: check-update
+    if: needs.check-update.outputs.has_update == 'true'
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.check-update.outputs.base_sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: updated-system-mod
+          path: tailnet/system
+      - uses: actions/setup-node@v4
+        with: { node-version: '${{ env.NODE_VERSION }}' }
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tailnet/system/go.mod
+          cache-dependency-path: tailnet/system/go.sum
+      - name: 运行 overlay 补丁工具
+        working-directory: tailnet/system
+        run: |
+          $tmp = Join-Path $env:RUNNER_TEMP "cosyee-overlay-check"
+          go run ./patch -out "$tmp"
+      - name: 运行补丁 vet 与单测
+        working-directory: tailnet/system
+        env:
+          GOOS: windows
+        run: |
+          go vet ./patch/...
+          go test -v ./patch/...
+      - name: 构建 system-windows-x64
+        run: node tailnet/scripts/build.mjs --target system-windows-x64 --out-dir out
+      - name: 校验构建产物
+        run: |
+          $ver = (Get-Content tailnet/VERSION -Raw).Trim()
+          $daemon = (& ".\out\cosyee-tailscaled_${ver}_windows_x64.exe" --version) -join "`n"
+          if ($LASTEXITCODE -ne 0 -or $daemon -notlike "*-cosyee${ver}*") { throw "Unexpected tailscaled version: $daemon" }
+          $cli = (& ".\out\cosyee-tailscale_${ver}_windows_x64.exe" version) -join "`n"
+          if ($LASTEXITCODE -ne 0 -or $cli -notlike "*-cosyee${ver}*") { throw "Unexpected tailscale version: $cli" }
+          Write-Output $daemon, $cli
+
+  verify-macos:
+    needs: check-update
+    if: needs.check-update.outputs.has_update == 'true'
+    runs-on: macos-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.check-update.outputs.base_sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: updated-system-mod
+          path: tailnet/system
+      - uses: actions/setup-node@v4
+        with: { node-version: '${{ env.NODE_VERSION }}' }
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tailnet/system/go.mod
+          cache-dependency-path: tailnet/system/go.sum
+      - name: 构建 system-macos-universal
+        run: node tailnet/scripts/build.mjs --target system-macos-universal --out-dir out
+      - name: 校验通用二进制
+        run: |
+          ver="$(tr -d '\r\n' < tailnet/VERSION)"
+          bin="out/cosyee-tailscaled_${ver}_macos_universal"
+          lipo -info "$bin"
+          codesign -v "$bin"
+          "$bin" --version
+
+  commit-and-release:
+    needs: [check-update, verify-windows, verify-macos]
+    if: needs.check-update.outputs.has_update == 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      pushed_sha: ${{ steps.push.outputs.pushed_sha }}
+    env:
+      OLD_VER: ${{ needs.check-update.outputs.old_version }}
+      NEW_VER: ${{ needs.check-update.outputs.new_version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.check-update.outputs.base_sha }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: updated-system-mod
+          path: tailnet/system
+      - name: Bump tailnet/VERSION patch 位并推送 main
+        id: push
+        shell: bash
+        run: |
+          set -euo pipefail
+          state="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/tailnet.yml" --jq .state)"
+          test "$state" = active
+          git fetch origin refs/heads/main
+          test "$(git rev-parse FETCH_HEAD)" = "$(git rev-parse HEAD)"
+          cur="$(tr -d '\r\n' < tailnet/VERSION)"
+          [[ "$cur" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          IFS='.' read -r major minor patch <<< "$cur"
+          next="${major}.${minor}.$((patch + 1))"
+          printf '%s\n' "$next" > tailnet/VERSION
+          echo "Bumped tailnet/VERSION: ${cur} -> ${next}"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add tailnet/system/go.mod tailnet/system/go.sum tailnet/VERSION
+          git commit -m "chore(tailnet): upgrade tailscale.com ${OLD_VER} -> ${NEW_VER} (cosyee-tailnet v${next})"
+          git push origin HEAD:main
+          echo "pushed_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: 触发 tailnet.yml 发版流水线
+        env:
+          RELEASE_SHA: ${{ steps.push.outputs.pushed_sha }}
+        run: |
+          for delay in 0 2 5; do
+            sleep "$delay"
+            if gh workflow run tailnet.yml --ref main --repo "$GITHUB_REPOSITORY" -f "expected_sha=$RELEASE_SHA"; then
+              exit 0
+            fi
+          done
+          exit 1
+
+  report-failure:
+    needs: [check-update, verify-windows, verify-macos, commit-and-release]
+    if: >-
+      always() && (
+        needs.check-update.result == 'failure' ||
+        needs.verify-windows.result == 'failure' ||
+        needs.verify-macos.result == 'failure' ||
+        needs.commit-and-release.result == 'failure'
+      )
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      OLD_VER: ${{ needs.check-update.outputs.old_version }}
+      NEW_VER: ${{ needs.check-update.outputs.new_version }}
+      RES_CHECK: ${{ needs.check-update.result }}
+      RES_WIN: ${{ needs.verify-windows.result }}
+      RES_MAC: ${{ needs.verify-macos.result }}
+      RES_REL: ${{ needs.commit-and-release.result }}
+      PUSHED_SHA: ${{ needs.commit-and-release.outputs.pushed_sha }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: 创建失败告警 Issue
+        shell: bash
+        run: |
+          set -euo pipefail
+          ver_label="${NEW_VER:-版本未知}"
+          failed=()
+          [ "$RES_CHECK" = "failure" ] && failed+=("check-update")
+          [ "$RES_WIN" = "failure" ] && failed+=("verify-windows")
+          [ "$RES_MAC" = "failure" ] && failed+=("verify-macos")
+          [ "$RES_REL" = "failure" ] && failed+=("commit-and-release")
+          failed_str="${failed[*]}"
+          failed_steps="$(gh run view "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --json jobs \
+            --jq '.jobs[] | select(.conclusion == "failure") | . as $job | .steps[] | select(.conclusion == "failure") | "- \($job.name) / \(.name) — \($job.url)"' || true)"
+          if [[ -n "$PUSHED_SHA" ]]; then
+            main_status="已推送 \`$PUSHED_SHA\` 到 main，发版触发失败。"
+          else
+            main_status="升级流程未确认推送到 main。"
+          fi
+
+          body=$(cat <<EOF
+          Tailscale 上游自动升级流水线执行失败。$main_status
+
+          - 当前版本：\`${OLD_VER:-版本未知}\`
+          - 目标版本：\`${ver_label}\`
+          - 失败阶段：\`${failed_str}\`
+          - 各阶段结果：
+            - \`check-update\`: ${RES_CHECK}
+            - \`verify-windows\`: ${RES_WIN}
+            - \`verify-macos\`: ${RES_MAC}
+            - \`commit-and-release\`: ${RES_REL}
+          - 运行日志：${RUN_URL}
+
+          ${failed_steps}
+          EOF
+          )
+
+          gh issue create \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "tailnet: Tailscale ${ver_label} 自动升级失败" \
+            --body "$body"

@@ -1,0 +1,268 @@
+//go:build windows
+
+package netmon
+
+import (
+	"net/netip"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"golang.org/x/sys/windows"
+	"golang.zx2c4.com/wireguard/windows/tunnel/winipcfg"
+)
+
+const cosyeeCacheTTL = 5 * time.Second
+
+type cosyeeRouteEntry struct {
+	LUID         uint64
+	PrefixLen    uint8
+	DestAddr     netip.Addr
+	NextHop      netip.Addr
+	Loopback     bool
+	RouteMetric  uint32
+	IfaceMetric  uint32
+	HasIfaceInfo bool
+}
+
+type cosyeeIfaceEntry struct {
+	Index           uint32
+	Type            winipcfg.IfType
+	OperStatus      winipcfg.IfOperStatus
+	GUID            windows.GUID
+	PhysicalAddress []byte
+}
+
+type cosyeePhysicalV4 struct {
+	LUID    uint64
+	Index   uint32
+	Gateway netip.Addr
+	SelfIP  netip.Addr
+	OK      bool
+}
+
+var (
+	cosyeeBypassMu    sync.Mutex
+	cosyeeBypassAt    time.Time
+	cosyeeBypassValue bool
+
+	cosyeePhysMu    sync.Mutex
+	cosyeePhysAt    time.Time
+	cosyeePhysValue cosyeePhysicalV4
+)
+
+func init() {
+	up := likelyHomeRouterIP
+	likelyHomeRouterIP = func() (netip.Addr, netip.Addr, bool) {
+		if CosyeeBypassEnabled() {
+			if gw, self, ok := cosyeePhysicalGatewayV4(); ok {
+				return gw, self, true
+			}
+		}
+		if up != nil {
+			return up()
+		}
+		return netip.Addr{}, netip.Addr{}, false
+	}
+}
+
+func cosyeeBypassConfigPath() string {
+	pd := os.Getenv("ProgramData")
+	if pd == "" {
+		pd = `C:\ProgramData`
+	}
+	return filepath.Join(pd, "Cosyee", "tailscale", "bypass-tun")
+}
+
+func cosyeeParseBypassConfig(data []byte, err error) bool {
+	if err != nil {
+		return true
+	}
+	return strings.TrimSpace(string(data)) != "0"
+}
+
+// CosyeeBypassEnabled reports whether bypassing third-party proxy TUN
+// interfaces for direct UDP and private LAN TCP/UPnP traffic is enabled.
+// Enabled by default unless %ProgramData%\Cosyee\tailscale\bypass-tun
+// contains "0" (after trimming whitespace). Cached for 5 seconds.
+func CosyeeBypassEnabled() bool {
+	cosyeeBypassMu.Lock()
+	defer cosyeeBypassMu.Unlock()
+
+	now := time.Now()
+	if !cosyeeBypassAt.IsZero() && now.Sub(cosyeeBypassAt) < cosyeeCacheTTL {
+		return cosyeeBypassValue
+	}
+	data, err := os.ReadFile(cosyeeBypassConfigPath())
+	cosyeeBypassValue = cosyeeParseBypassConfig(data, err)
+	cosyeeBypassAt = now
+	return cosyeeBypassValue
+}
+
+func cosyeeIsTunnelIface(iface cosyeeIfaceEntry, tsGUID windows.GUID) bool {
+	if iface.Type == winipcfg.IfTypeSoftwareLoopback {
+		return true
+	}
+	if iface.GUID == tsGUID {
+		return true
+	}
+	if iface.Type == winipcfg.IfTypePropVirtual && len(iface.PhysicalAddress) == 0 {
+		return true
+	}
+	return false
+}
+
+func cosyeeSelectPhysicalV4(routes []cosyeeRouteEntry, ifaces map[uint64]cosyeeIfaceEntry, tsGUID windows.GUID) cosyeePhysicalV4 {
+	v4unspec := netip.IPv4Unspecified()
+	var (
+		best       cosyeePhysicalV4
+		bestMetric = ^uint64(0)
+	)
+	for _, r := range routes {
+		if r.Loopback || r.PrefixLen != 0 || !r.HasIfaceInfo {
+			continue
+		}
+		if r.DestAddr.Unmap() != v4unspec {
+			continue
+		}
+		iface, ok := ifaces[r.LUID]
+		if !ok || iface.Index == 0 || iface.OperStatus != winipcfg.IfOperStatusUp {
+			continue
+		}
+		if cosyeeIsTunnelIface(iface, tsGUID) {
+			continue
+		}
+
+		metric := uint64(r.RouteMetric) + uint64(r.IfaceMetric)
+		if metric < bestMetric {
+			bestMetric = metric
+			best = cosyeePhysicalV4{
+				LUID:    r.LUID,
+				Index:   iface.Index,
+				Gateway: r.NextHop.Unmap(),
+				OK:      true,
+			}
+		}
+	}
+	return best
+}
+
+func cosyeePickSelfIPv4(addrs []netip.Prefix, gw netip.Addr) netip.Addr {
+	for _, pfx := range addrs {
+		ip := pfx.Addr()
+		if ip.IsGlobalUnicast() && ip.Is4() && pfx.Contains(gw) {
+			return ip
+		}
+	}
+	return netip.Addr{}
+}
+
+func cosyeeQueryPhysicalV4() cosyeePhysicalV4 {
+	routes, err := winipcfg.GetIPForwardTable2(windows.AF_INET)
+	if err != nil {
+		return cosyeePhysicalV4{}
+	}
+
+	ipifCache := make(map[winipcfg.LUID]*winipcfg.MibIPInterfaceRow)
+	ifCache := make(map[uint64]cosyeeIfaceEntry)
+	entries := make([]cosyeeRouteEntry, 0, len(routes))
+
+	for i := range routes {
+		r := &routes[i]
+		if r.Loopback || r.DestinationPrefix.PrefixLength != 0 {
+			continue
+		}
+		luid := r.InterfaceLUID
+		ipif, seen := ipifCache[luid]
+		if !seen {
+			ipif, err = luid.IPInterface(windows.AF_INET)
+			if err != nil {
+				ipif = nil
+			}
+			ipifCache[luid] = ipif
+		}
+		if ipif == nil {
+			continue
+		}
+
+		luidKey := uint64(luid)
+		if _, ok := ifCache[luidKey]; !ok {
+			if row, err := luid.Interface(); err == nil && row != nil {
+				ifCache[luidKey] = cosyeeIfaceEntry{
+					Index:           row.InterfaceIndex,
+					Type:            row.Type,
+					OperStatus:      row.OperStatus,
+					GUID:            row.InterfaceGUID,
+					PhysicalAddress: row.PhysicalAddress(),
+				}
+			}
+		}
+
+		entries = append(entries, cosyeeRouteEntry{
+			LUID:         luidKey,
+			PrefixLen:    r.DestinationPrefix.PrefixLength,
+			DestAddr:     r.DestinationPrefix.Prefix().Addr().Unmap(),
+			NextHop:      r.NextHop.Addr().Unmap(),
+			Loopback:     r.Loopback,
+			RouteMetric:  r.Metric,
+			IfaceMetric:  ipif.Metric,
+			HasIfaceInfo: true,
+		})
+	}
+
+	best := cosyeeSelectPhysicalV4(entries, ifCache, wintunInterfaceGUID)
+	if !best.OK || !best.Gateway.Is4() || !best.Gateway.IsPrivate() {
+		return best
+	}
+
+	if rows, err := winipcfg.GetUnicastIPAddressTable(windows.AF_INET); err == nil {
+		var prefixes []netip.Prefix
+		for i := range rows {
+			row := &rows[i]
+			if uint64(row.InterfaceLUID) != best.LUID || row.SkipAsSource ||
+				(row.DadState != winipcfg.DadStatePreferred && row.DadState != winipcfg.DadStateDeprecated) {
+				continue
+			}
+			ip := row.Address.Addr().Unmap()
+			if !ip.Is4() || row.OnLinkPrefixLength > 32 {
+				continue
+			}
+			prefixes = append(prefixes, netip.PrefixFrom(ip, int(row.OnLinkPrefixLength)))
+		}
+		best.SelfIP = cosyeePickSelfIPv4(prefixes, best.Gateway)
+	}
+	return best
+}
+
+func cosyeeCachedPhysicalV4() cosyeePhysicalV4 {
+	cosyeePhysMu.Lock()
+	defer cosyeePhysMu.Unlock()
+
+	now := time.Now()
+	if !cosyeePhysAt.IsZero() && now.Sub(cosyeePhysAt) < cosyeeCacheTTL {
+		return cosyeePhysValue
+	}
+	cosyeePhysValue = cosyeeQueryPhysicalV4()
+	cosyeePhysAt = now
+	return cosyeePhysValue
+}
+
+// CosyeePhysicalDefaultV4 returns the interface index of the best non-tunnel
+// IPv4 default-route physical interface, cached for 5 seconds.
+func CosyeePhysicalDefaultV4() (idx uint32, ok bool) {
+	v := cosyeeCachedPhysicalV4()
+	if !v.OK {
+		return 0, false
+	}
+	return v.Index, true
+}
+
+func cosyeePhysicalGatewayV4() (gw, self netip.Addr, ok bool) {
+	v := cosyeeCachedPhysicalV4()
+	if !v.SelfIP.IsValid() {
+		return netip.Addr{}, netip.Addr{}, false
+	}
+	return v.Gateway, v.SelfIP, true
+}

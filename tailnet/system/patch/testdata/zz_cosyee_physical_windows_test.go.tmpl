@@ -1,0 +1,220 @@
+//go:build windows
+
+package netmon
+
+import (
+	"errors"
+	"net/netip"
+	"os"
+	"reflect"
+	"runtime"
+	"strings"
+	"testing"
+
+	"golang.org/x/sys/windows"
+	"golang.zx2c4.com/wireguard/windows/tunnel/winipcfg"
+)
+
+func TestCosyeeParseBypassConfig(t *testing.T) {
+	cases := []struct {
+		name string
+		data []byte
+		err  error
+		want bool
+	}{
+		{name: "not_exist", err: os.ErrNotExist, want: true},
+		{name: "other_error", err: errors.New("boom"), want: true},
+		{name: "zero", data: []byte("0"), want: false},
+		{name: "zero_with_whitespace", data: []byte("  0 \r\n"), want: false},
+		{name: "one", data: []byte("1"), want: true},
+		{name: "empty", data: []byte(""), want: true},
+		{name: "other_text", data: []byte("true\n"), want: true},
+		{name: "zero_zero", data: []byte("00"), want: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := cosyeeParseBypassConfig(tc.data, tc.err)
+			if got != tc.want {
+				t.Fatalf("cosyeeParseBypassConfig(%q, %v) = %v, want %v", string(tc.data), tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCosyeeIsTunnelIface(t *testing.T) {
+	tsGUID := windows.GUID{Data1: 0x11111111}
+	otherGUID := windows.GUID{Data1: 0x22222222}
+
+	cases := []struct {
+		name  string
+		iface cosyeeIfaceEntry
+		want  bool
+	}{
+		{
+			name: "tailscale_wintun_guid",
+			iface: cosyeeIfaceEntry{
+				Type:            winipcfg.IfTypePropVirtual,
+				GUID:            tsGUID,
+				PhysicalAddress: []byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x01},
+			},
+			want: true,
+		},
+		{
+			name: "singbox_tun_prop_virtual_no_mac",
+			iface: cosyeeIfaceEntry{
+				Type:            winipcfg.IfTypePropVirtual,
+				GUID:            otherGUID,
+				PhysicalAddress: nil,
+			},
+			want: true,
+		},
+		{
+			name: "prop_virtual_with_mac_kept",
+			iface: cosyeeIfaceEntry{
+				Type:            winipcfg.IfTypePropVirtual,
+				GUID:            otherGUID,
+				PhysicalAddress: []byte{0x00, 0x15, 0x5d, 0x01, 0x02, 0x03},
+			},
+			want: false,
+		},
+		{
+			name: "loopback_skipped",
+			iface: cosyeeIfaceEntry{
+				Type: winipcfg.IfTypeSoftwareLoopback,
+				GUID: otherGUID,
+			},
+			want: true,
+		},
+		{
+			name: "physical_ethernet_kept",
+			iface: cosyeeIfaceEntry{
+				Type:            winipcfg.IfTypeEthernetCSMACD,
+				GUID:            otherGUID,
+				PhysicalAddress: []byte{0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff},
+			},
+			want: false,
+		},
+		{
+			name: "physical_wifi_kept",
+			iface: cosyeeIfaceEntry{
+				Type:            winipcfg.IfTypeIEEE80211,
+				GUID:            otherGUID,
+				PhysicalAddress: []byte{0x11, 0x22, 0x33, 0x44, 0x55, 0x66},
+			},
+			want: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := cosyeeIsTunnelIface(tc.iface, tsGUID); got != tc.want {
+				t.Fatalf("cosyeeIsTunnelIface(%+v) = %v, want %v", tc.iface, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCosyeeSelectPhysicalV4(t *testing.T) {
+	tsGUID := windows.GUID{Data1: 0xaaaaaaaa}
+	tunGUID := windows.GUID{Data1: 0xbbbbbbbb}
+	ethGUID := windows.GUID{Data1: 0xcccccccc}
+	wifiGUID := windows.GUID{Data1: 0xdddddddd}
+
+	ifaces := map[uint64]cosyeeIfaceEntry{
+		1: {
+			Index:           10,
+			Type:            winipcfg.IfTypePropVirtual,
+			OperStatus:      winipcfg.IfOperStatusUp,
+			GUID:            tunGUID,
+			PhysicalAddress: nil, // singbox_tun
+		},
+		2: {
+			Index:           20,
+			Type:            winipcfg.IfTypePropVirtual,
+			OperStatus:      winipcfg.IfOperStatusUp,
+			GUID:            tsGUID,
+			PhysicalAddress: nil, // Tailscale wintun
+		},
+		3: {
+			Index:           30,
+			Type:            winipcfg.IfTypeEthernetCSMACD,
+			OperStatus:      winipcfg.IfOperStatusUp,
+			GUID:            ethGUID,
+			PhysicalAddress: []byte{0xaa, 0xbb, 0xcc, 0x01, 0x02, 0x03},
+		},
+		4: {
+			Index:           40,
+			Type:            winipcfg.IfTypeIEEE80211,
+			OperStatus:      winipcfg.IfOperStatusUp,
+			GUID:            wifiGUID,
+			PhysicalAddress: []byte{0x11, 0x22, 0x33, 0x01, 0x02, 0x03},
+		},
+		5: {
+			Index:           50,
+			Type:            winipcfg.IfTypeEthernetCSMACD,
+			OperStatus:      winipcfg.IfOperStatusDown,
+			GUID:            ethGUID,
+			PhysicalAddress: []byte{0x99, 0x88, 0x77, 0x01, 0x02, 0x03},
+		},
+	}
+
+	routes := []cosyeeRouteEntry{
+		// singbox_tun default route with metric 0 (must be skipped)
+		{LUID: 1, PrefixLen: 0, DestAddr: netip.IPv4Unspecified(), NextHop: netip.MustParseAddr("172.18.0.2"), RouteMetric: 0, IfaceMetric: 0, HasIfaceInfo: true},
+		// Tailscale wintun default route with metric 5 (must be skipped)
+		{LUID: 2, PrefixLen: 0, DestAddr: netip.IPv4Unspecified(), NextHop: netip.MustParseAddr("0.0.0.0"), RouteMetric: 0, IfaceMetric: 5, HasIfaceInfo: true},
+		// Down Ethernet with metric 1 (must be skipped)
+		{LUID: 5, PrefixLen: 0, DestAddr: netip.IPv4Unspecified(), NextHop: netip.MustParseAddr("192.168.1.1"), RouteMetric: 1, IfaceMetric: 0, HasIfaceInfo: true},
+		// Wi-Fi with effective metric 50
+		{LUID: 4, PrefixLen: 0, DestAddr: netip.IPv4Unspecified(), NextHop: netip.MustParseAddr("192.168.1.1"), RouteMetric: 20, IfaceMetric: 30, HasIfaceInfo: true},
+		// Ethernet with effective metric 25 (must win)
+		{LUID: 3, PrefixLen: 0, DestAddr: netip.IPv4Unspecified(), NextHop: netip.MustParseAddr("192.168.1.1"), RouteMetric: 0, IfaceMetric: 25, HasIfaceInfo: true},
+		// Non-default route on Ethernet with lower metric (must be ignored)
+		{LUID: 4, PrefixLen: 24, DestAddr: netip.MustParseAddr("192.168.1.0"), NextHop: netip.MustParseAddr("192.168.1.1"), RouteMetric: 0, IfaceMetric: 1, HasIfaceInfo: true},
+	}
+
+	got := cosyeeSelectPhysicalV4(routes, ifaces, tsGUID)
+	if !got.OK {
+		t.Fatalf("expected physical interface, got OK=false")
+	}
+	if got.Index != 30 {
+		t.Fatalf("got Index=%d, want 30", got.Index)
+	}
+	if got.Gateway != netip.MustParseAddr("192.168.1.1") {
+		t.Fatalf("got Gateway=%v, want 192.168.1.1", got.Gateway)
+	}
+	if got.LUID != 3 {
+		t.Fatalf("got LUID=%d, want 3", got.LUID)
+	}
+
+	// Only TUN routes -> OK=false
+	onlyTun := cosyeeSelectPhysicalV4(routes[:2], ifaces, tsGUID)
+	if onlyTun.OK {
+		t.Fatalf("expected OK=false when only TUN routes exist, got %+v", onlyTun)
+	}
+}
+
+func TestCosyeePickSelfIPv4(t *testing.T) {
+	gw := netip.MustParseAddr("192.168.1.1")
+	addrs := []netip.Prefix{
+		netip.MustParsePrefix("10.0.0.5/24"),
+		netip.MustParsePrefix("192.168.1.42/24"),
+	}
+	if got := cosyeePickSelfIPv4(addrs, gw); got != netip.MustParseAddr("192.168.1.42") {
+		t.Fatalf("got %v, want 192.168.1.42", got)
+	}
+	if got := cosyeePickSelfIPv4(addrs[:1], gw); got.IsValid() {
+		t.Fatalf("got %v for a gateway outside the local prefixes", got)
+	}
+}
+
+func TestCosyeeInitWrappedLikelyHomeRouterIP(t *testing.T) {
+	if likelyHomeRouterIP == nil {
+		t.Fatal("likelyHomeRouterIP should be non-nil after init")
+	}
+	pc := reflect.ValueOf(likelyHomeRouterIP).Pointer()
+	file, _ := runtime.FuncForPC(pc).FileLine(pc)
+	if !strings.HasSuffix(file, "zz_cosyee_physical_windows.go") {
+		t.Fatalf("likelyHomeRouterIP was initialized from %s", file)
+	}
+}
