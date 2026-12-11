@@ -22,10 +22,10 @@ function emptyActive(): Record<ToolboxToolId, boolean> {
 }
 
 describe('工具箱注册表（registry）', () => {
-  it('包含全部 11 个工具，与 TOOLBOX_TOOL_IDS 一一对应', () => {
-    expect(TOOL_DEFS).toHaveLength(11);
+  it('包含全部 12 个工具，与 TOOLBOX_TOOL_IDS 一一对应', () => {
+    expect(TOOL_DEFS).toHaveLength(12);
     expect(TOOL_DEFS.map((t) => t.id)).toEqual([...TOOLBOX_TOOL_IDS]);
-    expect(TOOL_DEF_BY_ID.size).toBe(11);
+    expect(TOOL_DEF_BY_ID.size).toBe(12);
     for (const t of TOOL_DEFS) {
       expect(t.name.length).toBeGreaterThan(0);
       expect(t.iconName.length).toBeGreaterThan(0);
@@ -52,13 +52,13 @@ describe('客户端工具箱模式判定与数据构造', () => {
     expect(getClientToolbox()).toBe(window.__cosyeeToolbox);
   });
 
-  it('buildClientToolDescs 生成 11 个工具，icon 以 <svg 开头且含图形元素并缓存，defaultTopbar 与桌面默认一致', () => {
+  it('buildClientToolDescs 生成全部工具，icon 以 <svg 开头且含图形元素并缓存，defaultTopbar 与桌面默认一致', () => {
     const onSelect = vi.fn();
     let descs: CosyeeToolboxToolDesc[] = [];
     act(() => {
       descs = buildClientToolDescs(onSelect);
     });
-    expect(descs).toHaveLength(11);
+    expect(descs).toHaveLength(TOOLBOX_TOOL_IDS.length);
 
     const expectedTopbar = new Set(defaultToolboxLayout(false).topbar);
     for (const d of descs) {
@@ -74,8 +74,10 @@ describe('客户端工具箱模式判定与数据构造', () => {
     // onSelect 调到对应 id
     descs.find((d) => d.id === 'checkin')!.onSelect();
     descs.find((d) => d.id === 'address')!.onSelect();
+    descs.find((d) => d.id === 'tasks')!.onSelect();
     expect(onSelect).toHaveBeenNthCalledWith(1, 'checkin');
     expect(onSelect).toHaveBeenNthCalledWith(2, 'address');
+    expect(onSelect).toHaveBeenNthCalledWith(3, 'tasks');
   });
 });
 
@@ -120,7 +122,7 @@ describe('useClientToolbox hook', () => {
     expect(result).toBe(false);
   });
 
-  it('推迟到生命周期外 register 11 个工具，register 前不发 setState，register 后补发并同步状态且无 React 警告', () => {
+  it('推迟到生命周期外 register 全部工具，register 前不发 setState，register 后补发并同步状态且无 React 警告', () => {
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
     const register = vi.fn();
     const setState = vi.fn();
@@ -166,7 +168,7 @@ describe('useClientToolbox hook', () => {
       CosyeeToolboxToolDesc[],
       { initialLayout?: { topbar: string[]; menu: string[] } },
     ];
-    expect(registeredTools).toHaveLength(11);
+    expect(registeredTools).toHaveLength(TOOLBOX_TOOL_IDS.length);
     for (const t of registeredTools) {
       expect(t.icon.startsWith('<svg')).toBe(true);
       expect(SVG_SHAPE_RE.test(t.icon)).toBe(true);

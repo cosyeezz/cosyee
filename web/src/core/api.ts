@@ -36,6 +36,7 @@ import type {
 import type { CheckinAccount, CheckinOverview } from './checkin/types';
 import type { MailAccount, MailAccountInput, MailArchivedListResponse, MailBatchRequest, MailBatchResult, MailCategoryFilter, MailDigestDetail, MailDigestKind, MailDigestSummary, MailFillField, MailListResponse, MailMessage, MailNotice, MailOAuthJob, MailOAuthStart, MailPreset, MailRevealField, MailSettings, MailSettingsPatch, MailTestResult } from '@cosyee/shared';
 import type { AddressCountry, AddressGenerateInput, AddressPlaceList, AddressRecord, KeepLoginInput, KeepLoginItem } from '@cosyee/shared';
+import type { ScheduleJobSnapshot, ScheduleRunRecord, ScheduleTask, ScheduleTaskRun, ScheduleTaskSpec } from '@cosyee/shared';
 import { HISTORY_PAGE_TURNS } from './historyCache';
 
 export { HISTORY_PAGE_TURNS };
@@ -104,7 +105,9 @@ async function req<T>(
   const raw = await res.json().catch(() => ({}));
   if (!res.ok) {
     const data = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
-    throw new ApiError(typeof data.error === 'string' ? data.error : `HTTP ${res.status}`, res.status, data);
+    const error = data.error;
+    const message = error && typeof error === 'object' && 'message' in error ? error.message : error;
+    throw new ApiError(typeof message === 'string' ? message : `HTTP ${res.status}`, res.status, data);
   }
   return raw as T;
 }
@@ -706,6 +709,40 @@ export const api = {
   /** 微软设备码登录：开始 / 轮询 */
   mailOAuthStart: (input: { email: string; accountId?: string; proxy?: string }) => req<MailOAuthStart>('POST', '/api/mail/oauth/start', input),
   mailOAuthJob: (jobId: string) => req<MailOAuthJob>('GET', `/api/mail/oauth/${encodeURIComponent(jobId)}`),
+  /** 定时任务与内部调度作业 */
+  scheduleTasks: async (): Promise<ScheduleTask[]> =>
+    (await req<{ tasks: ScheduleTask[] }>('GET', '/api/schedule/tasks')).tasks,
+  scheduleCreate: async (spec: ScheduleTaskSpec): Promise<ScheduleTask> =>
+    (await req<{ task: ScheduleTask }>('POST', '/api/schedule/tasks', { spec })).task,
+  scheduleGet: async (id: string): Promise<ScheduleTask> =>
+    (await req<{ task: ScheduleTask }>('GET', `/api/schedule/tasks/${encodeURIComponent(id)}`)).task,
+  scheduleUpdate: async (id: string, spec: ScheduleTaskSpec): Promise<ScheduleTask> =>
+    (await req<{ task: ScheduleTask }>('PUT', `/api/schedule/tasks/${encodeURIComponent(id)}`, { spec })).task,
+  scheduleDelete: async (id: string): Promise<void> => {
+    await req('DELETE', `/api/schedule/tasks/${encodeURIComponent(id)}`);
+  },
+  schedulePause: async (id: string): Promise<void> => {
+    await req('POST', `/api/schedule/tasks/${encodeURIComponent(id)}/pause`);
+  },
+  scheduleResume: async (id: string): Promise<void> => {
+    await req('POST', `/api/schedule/tasks/${encodeURIComponent(id)}/resume`);
+  },
+  scheduleRunNow: async (id: string): Promise<void> => {
+    await req('POST', `/api/schedule/tasks/${encodeURIComponent(id)}/run`);
+  },
+  scheduleRuns: async (id: string, limit = 50): Promise<ScheduleTaskRun[]> =>
+    (await req<{ runs: ScheduleTaskRun[] }>('GET', `/api/schedule/tasks/${encodeURIComponent(id)}/runs?${q({ limit: String(limit) })}`)).runs,
+  scheduleRunDetail: async (runId: string): Promise<ScheduleTaskRun> =>
+    (await req<{ run: ScheduleTaskRun }>('GET', `/api/schedule/runs/${encodeURIComponent(runId)}`)).run,
+  scheduleCronPreview: async (expr: string, n = 3): Promise<number[]> =>
+    (await req<{ times: number[] }>('POST', '/api/schedule/cron/preview', { expr, n })).times,
+  scheduleInternal: async (): Promise<ScheduleJobSnapshot[]> =>
+    (await req<{ jobs: ScheduleJobSnapshot[] }>('GET', '/api/schedule/internal')).jobs,
+  scheduleInternalHistory: async (id: string): Promise<ScheduleRunRecord[]> =>
+    (await req<{ history: ScheduleRunRecord[] }>('GET', `/api/schedule/internal/${encodeURIComponent(id)}/history`)).history,
+  scheduleInternalAction: async (id: string, action: 'pause' | 'resume' | 'run'): Promise<void> => {
+    await req('POST', `/api/schedule/internal/${encodeURIComponent(id)}/${action}`);
+  },
   /** 本机组件：列表 / 安装或更新（内置浏览器面板里装 agent-browser 用；POST 仅本机连接，非本机 403） */
   components: () => req<ComponentList>('GET', '/api/components'),
   updateComponent: (id: ComponentId) => reqDetailed<ComponentStatus>('POST', `/api/components/${id}/update`),

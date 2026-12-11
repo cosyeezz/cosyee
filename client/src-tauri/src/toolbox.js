@@ -181,7 +181,7 @@
     } catch (e) { /* 忽略 */ }
   }
 
-  // 旧网页兼容层用的 9 个内置工具（与原 titlebar.js 一致）
+  // 旧网页兼容层用的内置工具
   var LEGACY_ICONS = {
     twofa: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.2 5.2 6v5.2c0 4.5 2.9 7.8 6.8 9.3 3.9-1.5 6.8-4.8 6.8-9.3V6z"/><circle cx="12" cy="10" r="2"/><path d="M12 12v4.2M12 14.5h1.8"/></svg>',
     browser: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c2.6 2.4 3.9 5.2 3.9 8.5s-1.3 6.1-3.9 8.5c-2.6-2.4-3.9-5.2-3.9-8.5S9.4 5.9 12 3.5z"/></svg>',
@@ -191,7 +191,8 @@
     android: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6.4" y="2.6" width="11.2" height="18.8" rx="2.4"/><path d="M10.5 5.8h3"/><circle cx="12" cy="17.9" r=".7" fill="currentColor" stroke="none"/></svg>',
     speech: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.75 10.5v3M7.9 6.75v10.5M12 3.75v16.5M16.1 7.5v9M20.25 10.2v3.6"/></svg>',
     mail: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="5.5" width="17" height="13" rx="2.2"/><path d="M4.2 6.3 12 12l7.8-5.7"/></svg>',
-    address: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2.7c-3.75 0-6.6 2.85-6.6 6.6 0 4.95 6.6 12 6.6 12s6.6-7.05 6.6-12c0-3.75-2.85-6.6-6.6-6.6Z"/><circle cx="12" cy="9.3" r="2.33"/></svg>'
+    address: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2.7c-3.75 0-6.6 2.85-6.6 6.6 0 4.95 6.6 12 6.6 12s6.6-7.05 6.6-12c0-3.75-2.85-6.6-6.6-6.6Z"/><circle cx="12" cy="9.3" r="2.33"/></svg>',
+    tasks: '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.4a5.6 5.6 0 105.1 3.3"/><path d="M13.6 2.9v2.9h-2.9M8 5.2V8l2 1.2"/></svg>'
   };
 
   var LEGACY_TOOLS = [
@@ -203,7 +204,8 @@
     { id: 'android', label: '安卓模拟器', event: 'cosyee:android', stateEvent: 'cosyee:android-state', defaultVisible: false },
     { id: 'speech', label: '语音用量', event: 'cosyee:speech', stateEvent: 'cosyee:speech-state', defaultVisible: false },
     { id: 'mail', label: '邮件', event: 'cosyee:mail', stateEvent: 'cosyee:mail-state', defaultVisible: false },
-    { id: 'address', label: '测试地址', event: 'cosyee:address', stateEvent: 'cosyee:address-state', defaultVisible: false }
+    { id: 'address', label: '测试地址', event: 'cosyee:address', stateEvent: 'cosyee:address-state', defaultVisible: false },
+    { id: 'tasks', label: '定时任务', event: 'cosyee:tasks', stateEvent: 'cosyee:tasks-state', defaultVisible: false }
   ];
 
   // Shadow DOM 内工具箱下拉 + 右键菜单 + 拖影样式（对齐 web/src/ui/toolbox/ToolboxMenu.css）

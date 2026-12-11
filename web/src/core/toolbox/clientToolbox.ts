@@ -63,7 +63,7 @@ export interface ClientToolboxSyncOptions {
 }
 
 /**
- * 检测客户端工具箱模式；启用时自动登记 11 个工具并同步各工具的打开态和提示点。
+ * 检测客户端工具箱模式；启用时自动登记全部工具并同步各工具的打开态和提示点。
  * 返回是否处于客户端工具箱模式。
  */
 export function useClientToolbox(opts: ClientToolboxSyncOptions): boolean {

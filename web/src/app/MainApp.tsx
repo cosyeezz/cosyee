@@ -34,7 +34,7 @@ import { delegateRouteFromHistory, recordFuller, rewindTo, subagentEffortFromHis
 import { AppShell } from '../ui/layout/AppShell';
 import { PinnedRail } from '../ui/sidebar/PinnedRail';
 import { Sidebar } from '../ui/sidebar/Sidebar';
-import { excludeHidden, excludePinned, samePath } from '../ui/sidebar/sidebarUtil';
+import { displayTitle, excludeHidden, excludePinned, samePath } from '../ui/sidebar/sidebarUtil';
 import { WorkspaceMenu } from '../ui/sidebar/WorkspaceMenu';
 import { SessionHeader } from '../ui/header/SessionHeader';
 import { useSessionAccount } from './useSessionAccount';
@@ -75,6 +75,7 @@ import { useToolboxLayout, type ToolboxToolId } from '../core/toolbox/prefs';
 import { useClientToolbox } from '../core/toolbox/clientToolbox';
 import '../ui/servers/ServerMenu.css';
 import { ToolboxMenu } from '../ui/toolbox/ToolboxMenu';
+import type { TaskSessionOption } from '../ui/tasks/types';
 
 const ServerMenu = lazyRetry(() => import('../ui/servers/ServerMenu'), 'servers-menu');
 const ContextPanel = lazyRetry(() => import('../ui/context/ContextPanel').then((m) => ({ default: m.ContextPanel })), 'context-panel');
@@ -99,6 +100,7 @@ const FilesPanel = lazyRetry(() => import('../ui/transfer/FilesPanel'), 'files-p
 const AndroidPanel = lazyRetry(() => import('../ui/android/AndroidPanel'), 'android-panel');
 const MailPanel = lazyRetry(() => import('../ui/mail/MailPanel'), 'mail-panel');
 const AddressPanel = lazyRetry(() => import('../ui/address/AddressPanel'), 'address-panel');
+const TasksPanel = lazyRetry(() => import('../ui/tasks/TasksPanel'), 'tasks-panel');
 const DesignSystemPanel = lazyRetry(() => import('../ui/designSystem/DesignSystemPanel'), 'design-system-panel');
 import type { EntityTarget } from '../ui/preview/EntityPreview';
 const EntityPreview = lazyRetry(() => import('../ui/preview/EntityPreview').then((m) => ({ default: m.EntityPreview })), 'entity-preview');
@@ -139,6 +141,8 @@ const NO_ACCOUNT_CONFIGS: Record<string, SessionConfig> = {};
 const NO_PROMPTS: PendingPrompt[] = [];
 const NO_JOBS: DelegateJobInfo[] = [];
 const NO_TURNS: Turn[] = [];
+
+type NoticeTone = 'neutral' | 'ok' | 'warn' | 'danger';
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -405,7 +409,7 @@ export function MainApp() {
     };
   } | null>(null);
   const [fatal, setFatal] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [notice, setNotice] = useState<{ message: string; tone?: NoticeTone } | null>(null);
   const [wsConnected, setWsConnected] = useState(true);
   const wsConnectedRef = useRef(wsConnected);
   wsConnectedRef.current = wsConnected;
@@ -620,6 +624,9 @@ export function MainApp() {
   const [addressOpen, setAddressOpen] = useState(false);
   const [addressLoaded, setAddressLoaded] = useState(false);
 
+  const [tasksOpen, setTasksOpen] = useState(false);
+  const [tasksLoaded, setTasksLoaded] = useState(false);
+
   const [toolboxOpen, setToolboxOpen] = useState(false);
   const { layout: toolLayout, placement: toolPlacement, setLayout: setToolLayout } = useToolboxLayout();
   const checkinDot = hasPendingAutoCheckin(checkinOverview);
@@ -634,6 +641,7 @@ export function MainApp() {
         setCheckinOpen(false);
         setMailOpen(false);
         setAddressOpen(false);
+        setTasksOpen(false);
         setTailnetOpen(false);
         setCollabOpen(false);
         setFilesOpen(false);
@@ -652,6 +660,7 @@ export function MainApp() {
         setToolboxOpen(false);
         setMailOpen(false);
         setAddressOpen(false);
+        setTasksOpen(false);
         setAndroidOpen(false);
         setTwoFaOpen(false);
         setTailnetOpen(false);
@@ -681,6 +690,7 @@ export function MainApp() {
         setTwoFaOpen(false);
         setCheckinOpen(false);
         setAddressOpen(false);
+        setTasksOpen(false);
         setTailnetOpen(false);
         setCollabOpen(false);
         setSpeechUsageOpen(false);
@@ -745,6 +755,7 @@ export function MainApp() {
         setTwoFaOpen(false);
         setCheckinOpen(false);
         setMailOpen(false);
+        setTasksOpen(false);
         setTailnetOpen(false);
         setCollabOpen(false);
         setSpeechUsageOpen(false);
@@ -755,6 +766,27 @@ export function MainApp() {
     });
   }, []);
   const closeAddress = useCallback(() => setAddressOpen(false), []);
+
+  const openTasks = useCallback(() => {
+    setTasksLoaded(true);
+    setTasksOpen(true);
+    setToolboxOpen(false);
+    setAndroidOpen(false);
+    setTwoFaOpen(false);
+    setCheckinOpen(false);
+    setMailOpen(false);
+    setAddressOpen(false);
+    setTailnetOpen(false);
+    setCollabOpen(false);
+    setSpeechUsageOpen(false);
+    setFilesOpen(false);
+    setDesignOpen(false);
+  }, []);
+  const closeTasks = useCallback(() => setTasksOpen(false), []);
+  const toggleTasks = useCallback(() => {
+    if (tasksOpen) closeTasks();
+    else openTasks();
+  }, [tasksOpen, closeTasks, openTasks]);
 
   const toggleTailnet = useCallback(() => {
     setTailnetLoaded(true);
@@ -767,6 +799,7 @@ export function MainApp() {
         setCheckinOpen(false);
         setMailOpen(false);
         setAddressOpen(false);
+        setTasksOpen(false);
         setFilesOpen(false);
         setDesignOpen(false);
       }
@@ -803,6 +836,7 @@ export function MainApp() {
         setCheckinOpen(false);
         setMailOpen(false);
         setAddressOpen(false);
+        setTasksOpen(false);
         setTailnetOpen(false);
         setSpeechUsageOpen(false);
         setFilesOpen(false);
@@ -828,6 +862,7 @@ export function MainApp() {
         setCheckinOpen(false);
         setMailOpen(false);
         setAddressOpen(false);
+        setTasksOpen(false);
         setTailnetOpen(false);
         setCollabOpen(false);
         setFilesOpen(false);
@@ -887,6 +922,7 @@ export function MainApp() {
         setCheckinOpen(false);
         setMailOpen(false);
         setAddressOpen(false);
+        setTasksOpen(false);
         setTailnetOpen(false);
         setCollabOpen(false);
         setDesignOpen(false);
@@ -919,6 +955,7 @@ export function MainApp() {
         setCheckinOpen(false);
         setMailOpen(false);
         setAddressOpen(false);
+        setTasksOpen(false);
         setTailnetOpen(false);
         setCollabOpen(false);
         setSpeechUsageOpen(false);
@@ -939,6 +976,7 @@ export function MainApp() {
         setCheckinOpen(false);
         setMailOpen(false);
         setAddressOpen(false);
+        setTasksOpen(false);
         setTailnetOpen(false);
         setCollabOpen(false);
         setSpeechUsageOpen(false);
@@ -979,9 +1017,11 @@ export function MainApp() {
         toggleMail();
       } else if (id === 'address') {
         toggleAddress();
+      } else if (id === 'tasks') {
+        toggleTasks();
       }
     },
-    [toggleTwoFa, toggleCheckin, toggleTailnet, toggleSpeechUsage, toggleFiles, toggleDesign, toggleCollab, toggleAndroid, toggleMail, toggleAddress],
+    [toggleTwoFa, toggleCheckin, toggleTailnet, toggleSpeechUsage, toggleFiles, toggleDesign, toggleCollab, toggleAndroid, toggleMail, toggleAddress, toggleTasks],
   );
 
   // 启动空闲后静默拉一次签到缓存状态，用于顶栏 / 工具箱上的未签警告点（不占首屏关键路径）
@@ -1027,9 +1067,9 @@ export function MainApp() {
   }, [serverAnchor]);
   useEffect(() => {
     if (toolboxOpen || twoFaOpen || checkinOpen || tailnetOpen || collabOpen ||
-        filesOpen || designOpen || androidOpen || speechUsageOpen || mailOpen || addressOpen) closeServers();
+        filesOpen || designOpen || androidOpen || speechUsageOpen || mailOpen || addressOpen || tasksOpen) closeServers();
   }, [toolboxOpen, twoFaOpen, checkinOpen, tailnetOpen, collabOpen, filesOpen,
-      designOpen, androidOpen, speechUsageOpen, mailOpen, addressOpen, closeServers]);
+      designOpen, androidOpen, speechUsageOpen, mailOpen, addressOpen, tasksOpen, closeServers]);
   const [hasTitlebar, setHasTitlebar] = useState(() => hasCosyeeTitlebar());
   // 工作台 / 管家：标题栏（或浏览器顶栏）派发 cosyee:mode，这里统一切换并回报 cosyee:mode-state
   const [mode, setMode] = useState<AppMode>(readMode);
@@ -1074,6 +1114,7 @@ export function MainApp() {
     window.addEventListener('cosyee:android', toggleAndroid);
     window.addEventListener('cosyee:mail', toggleMail);
     window.addEventListener('cosyee:address', toggleAddress);
+    window.addEventListener('cosyee:tasks', toggleTasks);
     window.addEventListener('cosyee:toolbox', toggleToolbox);
     const stopCompat = installTitlebarTwoFaCompat(setHasTitlebar, () => twoFaOpenRef.current);
     return () => {
@@ -1086,10 +1127,11 @@ export function MainApp() {
       window.removeEventListener('cosyee:android', toggleAndroid);
       window.removeEventListener('cosyee:mail', toggleMail);
       window.removeEventListener('cosyee:address', toggleAddress);
+      window.removeEventListener('cosyee:tasks', toggleTasks);
       window.removeEventListener('cosyee:toolbox', toggleToolbox);
       stopCompat();
     };
-  }, [toggleTwoFa, toggleCheckin, toggleTailnet, toggleFiles, toggleDesign, toggleCollab, toggleAndroid, toggleMail, toggleToolbox]);
+  }, [toggleTwoFa, toggleCheckin, toggleTailnet, toggleFiles, toggleDesign, toggleCollab, toggleAndroid, toggleMail, toggleAddress, toggleTasks, toggleToolbox]);
   useEffect(() => {
     syncInjectedTitlebarState(twoFaOpen);
     window.dispatchEvent(new CustomEvent('cosyee:2fa-state', { detail: { open: twoFaOpen } }));
@@ -1116,6 +1158,9 @@ export function MainApp() {
     window.dispatchEvent(new CustomEvent('cosyee:address-state', { detail: { open: addressOpen } }));
   }, [addressOpen]);
   useEffect(() => {
+    window.dispatchEvent(new CustomEvent('cosyee:tasks-state', { detail: { open: tasksOpen } }));
+  }, [tasksOpen]);
+  useEffect(() => {
     window.dispatchEvent(new CustomEvent('cosyee:android-state', { detail: { open: androidOpen } }));
   }, [androidOpen]);
   const clientToolbox = useClientToolbox({
@@ -1133,6 +1178,7 @@ export function MainApp() {
       android: androidOpen,
       mail: mailShown,
       address: addressOpen,
+      tasks: tasksOpen,
     },
     checkinDot,
     speechDot: speechUsageDot,
@@ -1171,6 +1217,12 @@ export function MainApp() {
     const seen = new Set(out.map((s) => s.id));
     return [...out, ...stageSessions.filter((s) => !seen.has(s.id))];
   }, [sessionMap, wsState.list, cwd, collabDir, stageSessions]);
+  const taskSessions = useMemo<TaskSessionOption[]>(
+    () => [...allSessions]
+      .sort((a, b) => b.lastActiveAt - a.lastActiveAt)
+      .map(({ id, title, cwd, lastActiveAt }) => ({ id, title: displayTitle(title), cwd, updatedAt: lastActiveAt })),
+    [allSessions],
+  );
   /** 对每个工作空间缓存的会话列表做同一个改动（比如清掉蓝点、改标题） */
   const mapSessions = useCallback((fn: (l: SessionSummary[]) => SessionSummary[]) => {
     setSessionMap((m) => Object.fromEntries(Object.entries(m).map(([k, l]) => [k, fn(l)])));
@@ -1230,10 +1282,42 @@ export function MainApp() {
   const onClearQuotes = useCallback(() => setQuotes((q) => (q.length ? [] : q)), []);
   const onFocusDraftQuote = useCallback((index: number) => composerRef.current?.focusQuote(index), []);
 
-  const flash = useCallback((msg: string) => {
-    setNotice(msg);
-    window.setTimeout(() => setNotice((n) => (n === msg ? null : n)), 4000);
+  const flash = useCallback((message: string, tone?: NoticeTone) => {
+    const next = { message, tone };
+    setNotice(next);
+    window.setTimeout(() => setNotice((n) => (n === next ? null : n)), 4000);
   }, []);
+
+  const scheduleNotificationPermission = useRef<Promise<NotificationPermission> | null>(null);
+  useEffect(() => {
+    let active = true;
+    const stop = socket.on((m) => {
+      if (m.t !== 'schedule.notify') return;
+      if (m.channels.includes('app')) {
+        const tone = { info: 'neutral', ok: 'ok', warn: 'warn', error: 'danger' } as const;
+        flash(m.body ? `${m.title}：${m.body}` : m.title, tone[m.level]);
+      }
+      if (!m.channels.includes('system') || typeof Notification === 'undefined') return;
+      void (async () => {
+        let permission = Notification.permission;
+        if (permission === 'default') {
+          scheduleNotificationPermission.current ??= Promise.resolve().then(() => Notification.requestPermission());
+          permission = await scheduleNotificationPermission.current;
+        }
+        if (!active || permission !== 'granted') return;
+        const notification = new Notification(m.title, { body: m.body });
+        notification.onclick = () => {
+          window.focus();
+          openTasks();
+          notification.close();
+        };
+      })().catch(() => { /* 系统通知不可用时保留应用内提示 */ });
+    });
+    return () => {
+      active = false;
+      stop();
+    };
+  }, [flash, openTasks]);
 
   // 子代理（全局 + 按当前工作区读取项目级代理类型 + 带当前会话 id 判断是否仍用旧设置）：
   // 等首屏启动选会话完成并在空闲后再拉，避免启动前用 cwd=null 多打一次请求且不占首屏关键路径
@@ -3262,6 +3346,16 @@ export function MainApp() {
   /** 从 Skill 面板最大化打开的阶段会话：侧栏只展开「自我优化」到它所在的阶段 */
   const evolveFocusId = stageView?.mode === 'full' && sel?.id === stageView.sessionId ? stageView.sessionId : null;
 
+  const noticeColor = notice?.tone && notice.tone !== 'neutral' ? `var(--${notice.tone})` : undefined;
+  const noticeView = notice && (
+    <div
+      className="cz-app__notice"
+      role="status"
+      style={notice.tone && { position: 'fixed', zIndex: 950, color: noticeColor, borderColor: noticeColor }}
+    >
+      {notice.message}
+    </div>
+  );
   const main = !cwd ? (
     <div className="cz-app__empty">
       <p>先打开一个文件夹作为工作空间</p>
@@ -3364,7 +3458,7 @@ export function MainApp() {
       )}
       <DrainBanner state={drainState} hidden={!wsConnected} />
       {!wsConnected && <div className="cz-app__notice cz-app__notice--warn" role="status">连接已断开，正在重连…</div>}
-      {notice && <div className="cz-app__notice" role="status">{notice}</div>}
+      {!notice?.tone && noticeView}
       <div className="cz-app__composer" ref={composerWrapRef}>
         {/* 首次出现待处理请求后再加载并保持挂载：intent / plan 走操作条 PromptBar，question / compact 走弹窗卡 PromptPanel */}
         {promptLoaded && (
@@ -3679,6 +3773,20 @@ export function MainApp() {
                 <Icon name="address" size={18} />
               </button>
               ),
+              tasks: (
+                <button
+                  key="tasks"
+                  type="button"
+                  className="cz-shell__expand"
+                  onClick={toggleTasks}
+                  title="定时任务"
+                  aria-label="定时任务"
+                  aria-haspopup="dialog"
+                  aria-pressed={tasksOpen}
+                >
+                  <Icon name="schedule" size={18} />
+                </button>
+              ),
           };
           return (
             <>
@@ -3919,7 +4027,7 @@ export function MainApp() {
           speechDot={speechUsageDot}
           onSelectTool={handleSelectToolboxTool}
           checkinDot={checkinDot}
-          activeTool={addressOpen ? 'address' : mailShown ? 'mail' : androidOpen ? 'android' : collabOpen ? 'collab' : designOpen ? 'design' : filesOpen ? 'files' : speechUsageOpen ? 'speech' : tailnetOpen ? 'tailnet' : checkinOpen ? 'checkin' : twoFaOpen ? 'twofa' : browserShown ? 'browser' : null}
+          activeTool={tasksOpen ? 'tasks' : addressOpen ? 'address' : mailShown ? 'mail' : androidOpen ? 'android' : collabOpen ? 'collab' : designOpen ? 'design' : filesOpen ? 'files' : speechUsageOpen ? 'speech' : tailnetOpen ? 'tailnet' : checkinOpen ? 'checkin' : twoFaOpen ? 'twofa' : browserShown ? 'browser' : null}
         />
       )}
       {twoFaLoaded && (
@@ -3983,6 +4091,11 @@ export function MainApp() {
           <AddressPanel open={addressOpen} onClose={closeAddress} />
         </Suspense>
       )}
+      {tasksLoaded && (
+        <Suspense fallback={null}>
+          <TasksPanel open={tasksOpen} onClose={closeTasks} sessions={taskSessions} onOpenSession={jumpToSession} />
+        </Suspense>
+      )}
       {designLoaded && (
         <Suspense fallback={null}>
           <DesignSystemPanel
@@ -3997,6 +4110,7 @@ export function MainApp() {
       <TransferNotice suppressed={filesOpen} onOpen={openFiles} />
       <MailNotice suppressed={mailOpen} onOpen={openMailAt} onOpenDigest={openMailDigest} />
       <KeepLoginNotice />
+      {notice?.tone && noticeView}
       <VaultHost />
     </DelegateContext.Provider>
     </FlowMetaContext.Provider>
