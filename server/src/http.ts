@@ -2943,6 +2943,11 @@ export function createHandler(deps: HttpDeps) {
         service: deps.scheduler, method, path: p.slice(schedulePrefix.length), query: q,
         body: () => readJson(req), toolkit: schedulePrefix === TOOLKIT_SCHEDULE_PREFIX,
       });
+      // toolkit CLI 的 callApi 只认 {ok, data} / {ok:false, error} 信封；面板直接用业务对象
+      if (schedulePrefix === TOOLKIT_SCHEDULE_PREFIX) {
+        const ok = result.status >= 200 && result.status < 300;
+        return sendJson(res, result.status, ok ? { ok: true, data: result.body } : { ok: false, ...(result.body as object) });
+      }
       return sendJson(res, result.status, result.body);
     }
     if (p.startsWith('/api/android/')) {
