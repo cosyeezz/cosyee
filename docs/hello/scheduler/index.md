@@ -1,3 +1,4 @@
 - 统一调度引擎：单一 setTimeout 最小堆调度、5 段 cron 解析、车道并发与退避、共享契约与 server 接线 → engine.md
 - 用户任务：SQLite、触发/停止/补跑、脚本/提醒/智能体、判定/通知、REST、跨机信箱 → tasks.md
 - 工具包：schedule CLI、懒加载子技能、Vault 引用与运行汇报 → toolkit.md
+- 内部任务：已收编后台定时器清单、收编约定与踩坑 → internal-jobs.md
