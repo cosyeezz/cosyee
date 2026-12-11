@@ -1262,9 +1262,7 @@ pub async fn tailnet_unified_status() -> Result<UnifiedStatus, String> {
                     busy,
                 };
             };
-            let update_available = latest
-                .as_deref()
-                .is_some_and(|lat| manifest::is_newer_version(lat, &version));
+            let update_available = system::needs_upgrade(&l, Some(&version), latest.as_deref());
 
             // 单一所有者规则：7879 守护进程在线时只读守护进程的控制器状态，不本地跑 tick；否则本地跑 tick。
             let ctl = match controller::resolve_owner(crate::daemon::daemon_running()) {
@@ -1503,10 +1501,7 @@ pub async fn tailnet_unified_check() -> Result<UnifiedCheckResp, String> {
             if let Some(err) = info.error {
                 return Err(err);
             }
-            let has_update = match (&info.installed, &info.latest) {
-                (Some(cur), Some(lat)) => manifest::is_newer_version(lat, cur),
-                _ => false,
-            };
+            let has_update = info.installed.is_some() && info.update_available;
             Ok(UnifiedCheckResp {
                 current: info.installed,
                 latest: info.latest,

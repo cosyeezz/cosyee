@@ -306,6 +306,20 @@ fn classify_win_sc_stop(code: Option<i32>, stdout: &str, stderr: &str) -> Result
     }
 }
 
+#[cfg(windows)]
+pub(super) fn stop_windows_service_unprivileged() -> Result<(), String> {
+    let out = system::run_capture(
+        std::process::Command::new("sc.exe").args(["stop", system::WIN_SERVICE]),
+        Duration::from_secs(15),
+    )
+    .ok_or_else(|| "调用 sc.exe stop 超时或无法运行".to_string())?;
+    classify_win_sc_stop(
+        out.status.code(),
+        &String::from_utf8_lossy(&out.stdout),
+        &String::from_utf8_lossy(&out.stderr),
+    )
+}
+
 fn stop_with(l: &Layout, mgr: Option<&Arc<TailnetManager>>) -> Result<(), String> {
     system::kill_active_login();
     if system::installed_version(l).is_none() {
@@ -319,16 +333,7 @@ fn stop_with(l: &Layout, mgr: Option<&Arc<TailnetManager>>) -> Result<(), String
     let res = {
         #[cfg(windows)]
         {
-            let out = system::run_capture(
-                std::process::Command::new("sc.exe").args(["stop", system::WIN_SERVICE]),
-                Duration::from_secs(15),
-            )
-            .ok_or_else(|| "调用 sc.exe stop 超时或无法运行".to_string())?;
-            classify_win_sc_stop(
-                out.status.code(),
-                &String::from_utf8_lossy(&out.stdout),
-                &String::from_utf8_lossy(&out.stderr),
-            )
+            stop_windows_service_unprivileged()
         }
 
         #[cfg(target_os = "macos")]

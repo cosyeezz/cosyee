@@ -268,6 +268,7 @@ pub enum Route {
     TailnetRename,
     TailnetRestart,
     TailnetRelay,
+    TailnetBypassTun,
     TailnetUpgrade,
     TailnetVersion,
     /// Tailscale 控制器状态、启停与登录（由守护进程或本机持有）
@@ -344,6 +345,7 @@ pub fn parse_route(method: &str, path: &str) -> Result<Route, ApiErr> {
         ["tailnet", "rename"] => vec![("POST", Route::TailnetRename)],
         ["tailnet", "restart"] => vec![("POST", Route::TailnetRestart)],
         ["tailnet", "relay"] => vec![("POST", Route::TailnetRelay)],
+        ["tailnet", "bypass-tun"] => vec![("POST", Route::TailnetBypassTun)],
         ["tailnet", "upgrade"] => vec![("POST", Route::TailnetUpgrade)],
         ["tailnet", "version"] => vec![("GET", Route::TailnetVersion)],
         ["tailnet", "controller", "status"] => vec![("GET", Route::TailnetCtlStatus)],
@@ -611,6 +613,14 @@ fn handle(route: Route, body: &Value, ctx: Ctx) -> Result<Value, ApiErr> {
             let port = system::node_relay(enabled).map_err(ApiErr::conflict)?;
             Ok(json!({ "relayPort": port }))
         }
+        Route::TailnetBypassTun => {
+            let enabled = body
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| ApiErr::invalid("缺少 enabled（true 或 false）"))?;
+            let enabled = system::node_bypass_tun(enabled).map_err(ApiErr::conflict)?;
+            Ok(json!({ "bypassTun": enabled }))
+        }
         Route::TailnetUpgrade => {
             let resp = system::upgrade_remote().map_err(|e| {
                 if e.contains("正在进行") {
@@ -724,6 +734,7 @@ mod tests {
             ("POST", "/tailnet/rename", Route::TailnetRename),
             ("POST", "/tailnet/restart", Route::TailnetRestart),
             ("POST", "/tailnet/relay", Route::TailnetRelay),
+            ("POST", "/tailnet/bypass-tun", Route::TailnetBypassTun),
             ("POST", "/tailnet/upgrade", Route::TailnetUpgrade),
             ("GET", "/tailnet/version", Route::TailnetVersion),
             ("GET", "/tailnet/controller/status", Route::TailnetCtlStatus),
@@ -751,6 +762,7 @@ mod tests {
         assert_eq!(parse_route("GET", "/tailnet/start").unwrap_err().status, 405);
         assert_eq!(parse_route("GET", "/tailnet/stop").unwrap_err().status, 405);
         assert_eq!(parse_route("GET", "/tailnet/login").unwrap_err().status, 405);
+        assert_eq!(parse_route("GET", "/tailnet/bypass-tun").unwrap_err().status, 405);
     }
 
     #[test]

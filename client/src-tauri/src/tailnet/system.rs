@@ -105,6 +105,69 @@ pub fn installed_version(l: &Layout) -> Option<String> {
     (!v.is_empty()).then_some(v)
 }
 
+/// 从 `tailscaled --version` / `tailscale --version` 输出中提取 cosyee 版本号
+/// （例如 `long version: 1.106.1-cosyee1.2.1` → `1.2.1`）。
+fn parse_cosyee_version(output: &str) -> Option<String> {
+    let extract = |line: &str| -> Option<String> {
+        let lower = line.to_ascii_lowercase();
+        let idx = lower.find("-cosyee")?;
+        let rest = &line[idx + "-cosyee".len()..];
+        let rest = rest.trim_start_matches(['-', 'v', 'V']);
+        let ver: String = rest
+            .chars()
+            .take_while(|c| !c.is_whitespace() && !matches!(c, '+' | '(' | ')' | ',' | ';'))
+            .collect();
+        if ver.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
+            Some(ver)
+        } else {
+            None
+        }
+    };
+    output
+        .lines()
+        .find(|l| l.to_ascii_lowercase().contains("long version"))
+        .and_then(extract)
+        .or_else(|| output.lines().find_map(extract))
+}
+
+/// 有新版或已安装的任一二进制版本与 version.txt 不一致时需要升级。
+fn upgrade_needed(
+    installed: Option<&str>,
+    latest: Option<&str>,
+    daemon_cosyee_ver: Option<&str>,
+    cli_cosyee_ver: Option<&str>,
+) -> bool {
+    let Some(cur) = installed else {
+        return false;
+    };
+    manifest_update_available(cur, latest)
+        || [daemon_cosyee_ver, cli_cosyee_ver].into_iter().flatten().any(|v| v != cur)
+}
+
+fn manifest_update_available(current: &str, latest: Option<&str>) -> bool {
+    latest.is_some_and(|latest| manifest::is_newer_version(latest, current))
+}
+
+fn binary_cosyee_version(bin: &Path) -> Option<String> {
+    if !bin.exists() {
+        return None;
+    }
+    let out = run_capture(Command::new(bin).arg("--version"), Duration::from_secs(2))?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_cosyee_version(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// 判断已安装的系统级组件是否需要升级：有更新版本，或检测到本地二进制与 version.txt 版本不一致。
+pub fn needs_upgrade(l: &Layout, installed: Option<&str>, latest: Option<&str>) -> bool {
+    let mut versions = (None, None);
+    if cfg!(windows) && installed.is_some_and(|cur| !manifest_update_available(cur, latest)) {
+        versions = (binary_cosyee_version(&l.daemon), binary_cosyee_version(&l.cli));
+    }
+    upgrade_needed(installed, latest, versions.0.as_deref(), versions.1.as_deref())
+}
+
 /// 优先使用本机布局里的 CLI，不存在时回退到 find_cli()。
 pub fn resolve_cli(l: &Layout) -> Option<PathBuf> {
     if l.cli.exists() {
@@ -462,8 +525,49 @@ fn windows_service_config_snippet(svc_quoted: &str) -> String {
       if ($LASTEXITCODE -ne 0) {{ throw "设置 Tailscale 服务权限失败（退出码 $LASTEXITCODE）" }}
     }}
   }}
+  Step '已配置系统服务自动启动与权限'
 "#
     )
+}
+
+/// PowerShell 片段：创建 `%ProgramData%\Cosyee\tailscale` 并授予 BUILTIN\Users（S-1-5-32-545）修改权限，
+/// 使普通用户切换 bypass-tun 开关时无需 UAC。
+fn windows_bypass_tun_dir_snippet() -> &'static str {
+    r#"  Step '配置 bypass-tun 目录权限'
+  $cfgDir = Join-Path $env:ProgramData 'Cosyee\tailscale'
+  foreach ($p in @((Split-Path -Parent $cfgDir), $cfgDir)) {
+    $item = Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
+    if ($item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+      throw "bypass-tun 配置目录包含重解析点：$p"
+    }
+  }
+  New-Item -ItemType Directory -Force -Path $cfgDir | Out-Null
+  & icacls.exe $cfgDir /grant '*S-1-5-32-545:(OI)(CI)M' /L | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw "设置 $cfgDir 权限失败（退出码 $LASTEXITCODE）" }
+  Step '已配置 bypass-tun 目录权限'
+"#
+}
+
+fn windows_old_file_cleanup() -> &'static str {
+    r#"function Remove-StaleOldFiles {
+  Get-ChildItem -LiteralPath $dir -Filter '*.old*' -File -Force -ErrorAction SilentlyContinue |
+    ForEach-Object {
+      if ($_.Name -match '^(.*)\.old(?:\.\d+)?$') {
+        $original = Join-Path $dir $Matches[1]
+        if (Test-Path -LiteralPath $original -PathType Leaf) {
+          try {
+            Remove-Item -Force -LiteralPath $_.FullName -ErrorAction Stop
+            Step "已清理 $($_.Name)"
+          } catch {
+            Step "暂留旧备份：$($_.Exception.Message)"
+          }
+        } else {
+          Step "保留 $($_.Name)，目标文件缺失"
+        }
+      }
+    }
+}
+"#
 }
 
 /// PowerShell 片段：结束 / 查询 ExecutablePath 位于 `$dirPrefix`（末尾含 `\`）下的所有进程，避免误杀同前缀其他目录。
@@ -489,7 +593,8 @@ function Get-DirProcessNames {
 "#
 }
 
-/// Windows 安装 / 升级脚本：停服务 → 清理占用进程 → 复制程序（失败重试最多 5 次）→ 首次注册服务 → 设自动启动与用户启停权限 → 防火墙规则 → 启动。结果写进 done_file，分步进度追加到 progress_file。
+/// Windows 安装 / 升级脚本：逐个备份并替换文件，服务启动后写入版本号。
+/// 后续步骤失败时恢复旧文件并尝试启动旧服务。
 pub fn windows_install_script(
     staged: &[(PathBuf, &str)],
     l: &Layout,
@@ -502,6 +607,8 @@ pub fn windows_install_script(
     let progress = ps_quote(&progress_file.to_string_lossy());
     let svc = ps_quote(WIN_SERVICE);
     let svc_cfg = windows_service_config_snippet(&svc);
+    let bypass_dir_cfg = windows_bypass_tun_dir_snippet();
+    let old_file_cleanup = windows_old_file_cleanup();
     let proc_helpers = windows_dir_process_helpers();
     let rule = ps_quote(FIREWALL_RULE);
     let relay_rule = ps_quote(FIREWALL_RULE_RELAY);
@@ -521,26 +628,60 @@ $done = {done}
 $progress = {progress}
 $dir = {dir}
 $dirPrefix = ($dir.TrimEnd('\') + '\').ToLower()
+$versionFile = Join-Path $dir 'version.txt'
+$script:backups = @()
+$script:copied = @()
+$ownedService = $false
+$startAttempted = $false
 function Step([string]$m) {{ Add-Content -LiteralPath $progress -Value $m -Encoding utf8 -ErrorAction SilentlyContinue }}
-{proc_helpers}function Copy-WithRetry([string]$src, [string]$dst, [string]$name) {{
+{proc_helpers}{old_file_cleanup}function Pick-BackupPath([string]$dst) {{
+  $bak = "$dst.old"
+  for ($n = 1; Test-Path -LiteralPath $bak; $n++) {{
+    if (Test-Path -LiteralPath $bak -PathType Leaf) {{
+      Remove-Item -Force -LiteralPath $bak -ErrorAction SilentlyContinue
+    }}
+    if (-not (Test-Path -LiteralPath $bak)) {{ break }}
+    $bak = "$dst.old.$n"
+  }}
+  return $bak
+}}
+function Invoke-FileStep([string]$name, [scriptblock]$action) {{
   $maxRetries = 5
   for ($attempt = 0; $attempt -le $maxRetries; $attempt++) {{
     try {{
-      Copy-Item -Force -LiteralPath $src -Destination $dst
+      & $action
+      Step "${{name}}成功"
       return
     }} catch {{
       if ($attempt -ge $maxRetries) {{
         $holders = Get-DirProcessNames
         if ($holders) {{
-          throw "复制 $($name) 失败（已重试 $($maxRetries) 次，仍被占用：$($holders)）：$($_.Exception.Message)"
+          throw "$name 失败（已重试 $maxRetries 次，仍被占用：$holders）：$($_.Exception.Message)"
         }}
-        throw "复制 $($name) 失败（已重试 $($maxRetries) 次）：$($_.Exception.Message)"
+        throw "$name 失败（已重试 $maxRetries 次）：$($_.Exception.Message)"
       }}
       $next = $attempt + 1
-      Step "复制 $($name) 受阻，正在清理占用进程并重试（$($next)/$($maxRetries)）..."
+      Step "$name 受阻，正在清理占用进程并重试（$next/$maxRetries）..."
       Start-Sleep -Seconds 1
       Stop-DirProcesses
     }}
+  }}
+}}
+function Backup-Target([string]$dst, [string]$name) {{
+  if (Test-Path -LiteralPath $dst) {{
+    $bak = Pick-BackupPath $dst
+    Invoke-FileStep "备份 $name" {{
+      Rename-Item -LiteralPath $dst -NewName (Split-Path -Leaf $bak)
+    }}
+    $script:backups += @{{ Orig = $dst; Backup = $bak }}
+  }}
+}}
+function Copy-WithRetry([string]$src, [string]$dst, [string]$name) {{
+  Backup-Target $dst $name
+  # 复制失败时也可能留下不完整的目标文件。
+  $script:copied += $dst
+  Invoke-FileStep "复制 $name" {{
+    Copy-Item -Force -LiteralPath $src -Destination $dst
   }}
 }}
 try {{
@@ -552,71 +693,152 @@ try {{
     if (-not $path.Trim('"').ToLower().StartsWith($dirPrefix)) {{
       throw "Tailscale 服务属于官方客户端（$path），请先卸载官方客户端"
     }}
+    $ownedService = $true
+  }}
+  Step '清理上次残留的旧备份文件'
+  Remove-StaleOldFiles
+  if ($svc) {{
     if ($svc.Status -ne 'Stopped') {{
       Step '停止 Tailscale 服务'
       Stop-Service -Name {svc} -Force
       $svc.WaitForStatus('Stopped', '00:00:30')
+      Step 'Tailscale 服务已停止'
     }}
   }}
   Step '结束占用目录的残留进程'
   Stop-DirProcesses
-{copies}  Set-Content -LiteralPath (Join-Path $dir 'version.txt') -Value {ver} -Encoding ascii
-  if (-not $svc) {{
+{copies}  if (-not $svc) {{
     Step '注册系统服务'
     & (Join-Path $dir 'tailscaled.exe') install-system-daemon
     if ($LASTEXITCODE -ne 0) {{ throw "install-system-daemon 失败（退出码 $LASTEXITCODE）" }}
+    $ownedService = $true
+    Step '已注册系统服务'
   }}
-{svc_cfg}  Step '配置防火墙规则'
+{svc_cfg}{bypass_dir_cfg}  Step '配置防火墙规则'
   if (-not (Get-NetFirewallRule -DisplayName {rule} -ErrorAction SilentlyContinue)) {{
     New-NetFirewallRule -DisplayName {rule} -Direction Inbound -Action Allow -Protocol UDP -LocalPort {UDP_PORT} | Out-Null
   }}
   if (-not (Get-NetFirewallRule -DisplayName {relay_rule} -ErrorAction SilentlyContinue)) {{
     New-NetFirewallRule -DisplayName {relay_rule} -Direction Inbound -Action Allow -Protocol UDP -LocalPort {RELAY_PORT} | Out-Null
   }}
+  Step '已配置防火墙规则'
   Step '启动 Tailscale 服务'
+  $startAttempted = $true
   Start-Service -Name {svc}
+  Step 'Tailscale 服务已启动'
+  Backup-Target $versionFile 'version.txt'
+  $script:copied += $versionFile
+  Set-Content -LiteralPath $versionFile -Value {ver} -Encoding ascii
+  Step '已写入 version.txt'
   Set-Content -LiteralPath $done -Value 'ok' -Encoding utf8
 }} catch {{
-  Step ('执行失败：' + $_.Exception.Message)
-  Set-Content -LiteralPath $done -Value ('error: ' + $_.Exception.Message) -Encoding utf8
+  $errMsg = $_.Exception.Message
+  Step ('执行失败：' + $errMsg)
+  $rollbackErrors = @()
+  if ($startAttempted) {{
+    try {{
+      Stop-Service -Name {svc} -Force
+      (Get-Service -Name {svc}).WaitForStatus('Stopped', '00:00:30')
+    }} catch {{
+      $rollbackErrors += "回滚前停止服务失败：$($_.Exception.Message)"
+    }}
+  }}
+  if ($script:copied.Count -gt 0 -or $script:backups.Count -gt 0) {{
+    Step '安装/升级失败，正在回滚文件...'
+    foreach ($p in $script:copied) {{
+      try {{
+        Invoke-FileStep "移除新文件 $p" {{
+          if (Test-Path -LiteralPath $p) {{ Remove-Item -Force -LiteralPath $p }}
+        }}
+      }} catch {{
+        $rollbackErrors += $_.Exception.Message
+      }}
+    }}
+    foreach ($b in $script:backups) {{
+      try {{
+        Invoke-FileStep "恢复 $($b.Orig)" {{
+          Rename-Item -LiteralPath $b.Backup -NewName (Split-Path -Leaf $b.Orig)
+        }}
+      }} catch {{
+        $rollbackErrors += $_.Exception.Message
+      }}
+    }}
+  }}
+  if ($ownedService) {{
+    Step '尝试恢复启动 Tailscale 服务'
+    try {{
+      Start-Service -Name {svc}
+      Step 'Tailscale 服务已恢复启动'
+    }} catch {{
+      $rollbackErrors += "恢复启动 Tailscale 服务失败：$($_.Exception.Message)"
+    }}
+  }}
+  foreach ($failure in $rollbackErrors) {{ Step $failure }}
+  if ($rollbackErrors.Count -gt 0) {{ $errMsg += '；' + ($rollbackErrors -join '；') }}
+  Set-Content -LiteralPath $done -Value ('error: ' + $errMsg) -Encoding utf8
+  return
 }}
+Step '清理旧备份文件'
+Remove-StaleOldFiles
 "#,
         ver = ps_quote(version),
     )
 }
 
-/// Windows 提权启动与修复脚本：校验服务归属（若缺失则注册）→ 设自动启动与普通用户启停 ACE → 启动服务。
+/// Windows 提权启动与修复脚本：清理残留 *.old* → 校验服务归属（若缺失则注册）→ 设自动启动与普通用户启停 ACE → 配 bypass-tun 目录权限 → 启动服务。
 pub fn windows_start_service_script(l: &Layout, done_file: &Path, progress_file: &Path) -> String {
     let dir = ps_quote(&l.dir.to_string_lossy());
     let done = ps_quote(&done_file.to_string_lossy());
     let progress = ps_quote(&progress_file.to_string_lossy());
     let svc = ps_quote(WIN_SERVICE);
     let svc_cfg = windows_service_config_snippet(&svc);
+    let bypass_dir_cfg = windows_bypass_tun_dir_snippet();
+    let old_file_cleanup = windows_old_file_cleanup();
     format!(
         r#"$ErrorActionPreference = 'Stop'
 $done = {done}
 $progress = {progress}
+$dir = {dir}
+$dirPrefix = ($dir.TrimEnd('\') + '\').ToLower()
+$ownedService = $false
 function Step([string]$m) {{ Add-Content -LiteralPath $progress -Value $m -Encoding utf8 -ErrorAction SilentlyContinue }}
-try {{
-  $dir = {dir}
+{old_file_cleanup}try {{
   Step '检查 Tailscale 服务状态'
   $svc = Get-Service -Name {svc} -ErrorAction SilentlyContinue
   if ($svc) {{
     $path = (Get-CimInstance Win32_Service -Filter "Name='{WIN_SERVICE}'").PathName
-    if (-not $path.Trim('"').ToLower().StartsWith(($dir + '\').ToLower())) {{
+    if (-not $path.Trim('"').ToLower().StartsWith($dirPrefix)) {{
       throw "Tailscale 服务属于官方客户端（$path），请先卸载官方客户端"
     }}
-  }} else {{
+    $ownedService = $true
+  }}
+  Step '清理残留的旧备份文件'
+  Remove-StaleOldFiles
+  if (-not $svc) {{
     Step '注册系统服务'
     & (Join-Path $dir 'tailscaled.exe') install-system-daemon
     if ($LASTEXITCODE -ne 0) {{ throw "install-system-daemon 失败（退出码 $LASTEXITCODE）" }}
+    $ownedService = $true
+    Step '已注册系统服务'
   }}
-{svc_cfg}  Step '启动 Tailscale 服务'
+{svc_cfg}{bypass_dir_cfg}  Step '启动 Tailscale 服务'
   Start-Service -Name {svc}
+  Step 'Tailscale 服务已启动'
   Set-Content -LiteralPath $done -Value 'ok' -Encoding utf8
 }} catch {{
-  Step ('执行失败：' + $_.Exception.Message)
-  Set-Content -LiteralPath $done -Value ('error: ' + $_.Exception.Message) -Encoding utf8
+  $errMsg = $_.Exception.Message
+  Step ('执行失败：' + $errMsg)
+  if ($ownedService) {{
+    try {{
+      Start-Service -Name {svc}
+      Step 'Tailscale 服务已恢复启动'
+    }} catch {{
+      $detail = "恢复启动 Tailscale 服务失败：$($_.Exception.Message)"
+      Step $detail
+      $errMsg += '；' + $detail
+    }}
+  }}
+  Set-Content -LiteralPath $done -Value ('error: ' + $errMsg) -Encoding utf8
 }}
 "#
     )
@@ -1050,6 +1272,21 @@ fn classify_win_sc_start(code: Option<i32>, stdout: &str, stderr: &str) -> ScSta
     })
 }
 
+#[cfg(windows)]
+fn start_windows_service_unprivileged() -> ScStartClass {
+    match run_capture(
+        Command::new("sc.exe").args(["start", WIN_SERVICE]),
+        Duration::from_secs(10),
+    ) {
+        Some(out) => classify_win_sc_start(
+            out.status.code(),
+            &String::from_utf8_lossy(&out.stdout),
+            &String::from_utf8_lossy(&out.stderr),
+        ),
+        None => ScStartClass::Failed("调用 sc.exe start 超时或失败".into()),
+    }
+}
+
 /// 分类 macOS `launchctl kickstart system/...` 的返回结果（纯函数，便于跨平台单测）。
 fn classify_macos_kickstart(success: bool, stdout: &str, stderr: &str) -> ScStartClass {
     if success {
@@ -1084,17 +1321,7 @@ pub fn try_start_service_unprivileged(l: &Layout) -> EnsureRunningOutcome {
     }
 
     #[cfg(windows)]
-    let cls = match run_capture(
-        Command::new("sc.exe").args(["start", WIN_SERVICE]),
-        Duration::from_secs(10),
-    ) {
-        Some(out) => classify_win_sc_start(
-            out.status.code(),
-            &String::from_utf8_lossy(&out.stdout),
-            &String::from_utf8_lossy(&out.stderr),
-        ),
-        None => ScStartClass::Failed("调用 sc.exe start 超时或失败".into()),
-    };
+    let cls = start_windows_service_unprivileged();
 
     #[cfg(target_os = "macos")]
     let cls = match run_capture(
@@ -1163,10 +1390,12 @@ pub fn maybe_spawn_unprivileged_start(mgr: &Arc<TailnetManager>) {
     if AUTO_START_IN_FLIGHT.swap(true, Ordering::SeqCst) {
         return;
     }
-    LAST_AUTO_START_MS.store(now, Ordering::SeqCst);
     let mgr_bg = mgr.clone();
     std::thread::spawn(move || {
         let _g = AutoStartGuard;
+        #[cfg(windows)]
+        let Ok(_sys_guard) = take_system_install_busy() else { return };
+        LAST_AUTO_START_MS.store(now, Ordering::SeqCst);
         match try_start_service_unprivileged(&l) {
             EnsureRunningOutcome::Running => {
                 AUTO_START_NEEDS_ELEVATION.store(false, Ordering::SeqCst);
@@ -1215,6 +1444,8 @@ fn ensure_running_inner(
         log("系统级 Tailscale 服务已在运行");
         return Ok(());
     }
+    #[cfg(windows)]
+    let _sys_guard = take_system_install_busy()?;
     log("正在尝试启动系统级 Tailscale 服务...");
     match try_start_service_unprivileged(&l) {
         EnsureRunningOutcome::Running => {
@@ -1240,6 +1471,7 @@ fn ensure_running_inner(
         }
     }
 
+    #[cfg(not(windows))]
     let _sys_guard = take_system_install_busy()?;
     if daemon_status(&l).is_some() {
         clear_auto_start_elevation_flag();
@@ -1250,6 +1482,13 @@ fn ensure_running_inner(
         .map(|m| m.install_dir.join("system"))
         .unwrap_or_else(|| std::env::temp_dir().join("cosyee-tailnet-system"));
     let work = work_dir(&work_base)?;
+    let log_path = cfg!(windows).then(|| install_log_path(mgr));
+    let log = |line: &str| {
+        log(line);
+        if let Some(path) = &log_path {
+            append_install_log_with_limit(path, line, INSTALL_LOG_MAX_BYTES);
+        }
+    };
     log("请在弹出的系统授权框里确认启动系统级 Tailscale 服务（只需一次）...");
     let progress = work.join(PROGRESS_FILE);
     let script = if cfg!(windows) {
@@ -1257,7 +1496,7 @@ fn ensure_running_inner(
     } else {
         macos_start_service_script(&progress)
     };
-    let r = run_elevated(&script, &work, |line| log(line));
+    let r = run_elevated(&script, &work, &log);
     let _ = std::fs::remove_dir_all(&work);
     r?;
     log("等待 Tailscale 服务就绪...");
@@ -1466,7 +1705,7 @@ pub fn login_outcome(st: Option<&DaemonStatus>, exited: bool, out: &[String]) ->
 }
 
 // ───────────────────── 节点管理（7879 /manage/v1/tailnet/*） ─────────────────────
-// 工具箱「Tailscale」经 tailnet 调对方机器的这些接口：改名、重新连接、开关对端中继。
+// 工具箱「Tailscale」经 tailnet 调对方机器的这些接口：改名、重新连接、开关对端中继与绕开代理 TUN。
 // 只操作本机 tailscaled 的偏好，不需要管理员权限（macOS 安装时已设 operator，Windows 允许已登录用户写）。
 
 /// 本机可用的 tailscale 命令行：内置版优先，其次官方客户端 / homebrew。
@@ -1523,6 +1762,68 @@ fn need_cli() -> Result<PathBuf, String> {
     find_cli().ok_or_else(|| "这台机器没有安装 Tailscale".to_string())
 }
 
+pub const BYPASS_TUN_NEED_REINSTALL_MSG: &str = "需要重新安装 Tailscale 组件以启用开关";
+
+/// 给定 ProgramData 根目录，返回 `%ProgramData%\Cosyee\tailscale` 目录路径。
+pub fn bypass_tun_dir(program_data: &Path) -> PathBuf {
+    program_data.join("Cosyee").join("tailscale")
+}
+
+/// 给定 ProgramData 根目录，返回 `%ProgramData%\Cosyee\tailscale\bypass-tun` 开关文件路径。
+pub fn bypass_tun_path(program_data: &Path) -> PathBuf {
+    bypass_tun_dir(program_data).join("bypass-tun")
+}
+
+#[cfg(windows)]
+fn windows_bypass_tun_path() -> PathBuf {
+    let pd = std::env::var_os("ProgramData")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+    bypass_tun_path(&pd)
+}
+
+/// 解析 bypass-tun 开关文件内容：内容（去空白后）为 `"0"` 表示关，文件不存在或其他内容均表示开（默认开）。
+pub fn parse_bypass_tun_content(content: Option<&str>) -> bool {
+    match content {
+        Some(s) => s.trim() != "0",
+        None => true,
+    }
+}
+
+/// 读取指定路径的 bypass-tun 开关状态（文件不存在或读取失败时默认开）。
+pub fn read_bypass_tun_at(path: &Path) -> bool {
+    let content = std::fs::read_to_string(path).ok();
+    parse_bypass_tun_content(content.as_deref())
+}
+
+/// 写入或删除 bypass-tun 开关文件（关=写 `"0"`，开=删除文件）。
+/// 若父目录不存在则尝试创建，创建或写删因权限不足失败时返回明确提示。
+pub fn write_bypass_tun_at(path: &Path, enabled: bool) -> Result<(), String> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| BYPASS_TUN_NEED_REINSTALL_MSG.to_string())?;
+    std::fs::create_dir_all(dir).map_err(|_| BYPASS_TUN_NEED_REINSTALL_MSG.to_string())?;
+    if enabled {
+        match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                Err(BYPASS_TUN_NEED_REINSTALL_MSG.to_string())
+            }
+            Err(e) => Err(format!("删除 bypass-tun 开关文件失败：{e}")),
+        }
+    } else {
+        std::fs::write(path, "0").map_err(|e| {
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                BYPASS_TUN_NEED_REINSTALL_MSG.to_string()
+            } else {
+                format!("写入 bypass-tun 开关失败：{e}")
+            }
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct NodeStatus {
     /// Cosyee 内置的系统级版本；官方客户端时为 None
@@ -1532,6 +1833,8 @@ pub struct NodeStatus {
     pub daemon: Option<DaemonStatus>,
     #[serde(rename = "relayPort")]
     pub relay_port: Option<u16>,
+    #[serde(rename = "bypassTun")]
+    pub bypass_tun: Option<bool>,
     pub os: &'static str,
 }
 
@@ -1549,7 +1852,11 @@ pub fn node_status() -> NodeStatus {
         }
         None => (None, None),
     };
-    NodeStatus { builtin, cli: cli.is_some(), daemon, relay_port, os: std::env::consts::OS }
+    #[cfg(windows)]
+    let bypass_tun = Some(read_bypass_tun_at(&windows_bypass_tun_path()));
+    #[cfg(not(windows))]
+    let bypass_tun = None;
+    NodeStatus { builtin, cli: cli.is_some(), daemon, relay_port, bypass_tun, os: std::env::consts::OS }
 }
 
 pub fn node_rename(name: &str) -> Result<(), String> {
@@ -1579,6 +1886,74 @@ pub fn node_relay(enabled: bool) -> Result<Option<u16>, String> {
     let arg = if enabled { format!("--relay-server-port={RELAY_PORT}") } else { "--relay-server-port=".to_string() };
     run_cli(&cli, &["set", &arg], Duration::from_secs(15))?;
     Ok(enabled.then_some(RELAY_PORT))
+}
+
+#[cfg(windows)]
+fn restart_service_unprivileged(l: &Layout) -> Result<(), String> {
+    super::controller::stop_windows_service_unprivileged()?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let stopped = run_capture(
+            Command::new("sc.exe").args(["query", WIN_SERVICE]),
+            Duration::from_secs(2),
+        )
+        .filter(|o| o.status.success())
+        .is_some_and(|o| sc_service_stopped(&String::from_utf8_lossy(&o.stdout)));
+        if stopped {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err("等待 Tailscale 服务停止超时".into());
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    match start_windows_service_unprivileged() {
+        ScStartClass::Started => {
+            if wait_daemon_status(l, 20, Duration::from_millis(400)).is_some() {
+                Ok(())
+            } else {
+                Err("Tailscale 服务已重启，但守护进程尚未就绪".into())
+            }
+        }
+        ScStartClass::NeedsElevation(msg) | ScStartClass::Failed(msg) => Err(msg),
+    }
+}
+
+fn sc_service_stopped(output: &str) -> bool {
+    output.lines().any(|line| {
+        line.split_once(':').is_some_and(|(field, value)| {
+            field.trim() == "STATE" && value.split_whitespace().next() == Some("1")
+        })
+    })
+}
+
+/// 开关 Windows「绕开代理 TUN」：写/删 `%ProgramData%\Cosyee\tailscale\bypass-tun`，
+/// 优先执行 `tailscale debug rebind` 立即生效；失败时无提权 `sc.exe stop/start Tailscale` 并等待就绪。
+pub fn node_bypass_tun(enabled: bool) -> Result<bool, String> {
+    #[cfg(not(windows))]
+    {
+        let _ = enabled;
+        Err("仅 Windows 支持绕开代理 TUN 开关".into())
+    }
+    #[cfg(windows)]
+    {
+        let _guard = take_system_install_busy()?;
+        let l = layout().ok_or_else(|| "当前平台不支持系统级 Tailscale".to_string())?;
+        let service_path = run_capture(
+            Command::new("sc.exe").args(["qc", WIN_SERVICE]),
+            Duration::from_secs(5),
+        )
+        .filter(|o| o.status.success())
+        .and_then(|o| parse_sc_binary_path(&String::from_utf8_lossy(&o.stdout)));
+        if !service_path.is_some_and(|path| service_path_is_ours(&path, &l.dir)) {
+            return Err("找不到 Cosyee 安装的 Tailscale 服务".into());
+        }
+        write_bypass_tun_at(&windows_bypass_tun_path(), enabled)?;
+        if run_cli(&l.cli, &["debug", "rebind"], Duration::from_secs(10)).is_err() {
+            restart_service_unprivileged(&l)?;
+        }
+        Ok(enabled)
+    }
 }
 
 // ───────────────────── Tauri 命令（仅桌面） ─────────────────────
@@ -1704,10 +2079,7 @@ pub async fn tailnet_system_status() -> Result<SystemStatusResp, String> {
         let official = detect_official(&l);
         let blocked = !blocking_conflicts(&official).is_empty();
         let latest = mgr.check_cache.lock().ok().and_then(|c| c.latest.clone());
-        let update_available = match (&installed, &latest) {
-            (Some(cur), Some(lat)) => manifest::is_newer_version(lat, cur),
-            _ => false,
-        };
+        let update_available = needs_upgrade(&l, installed.as_deref(), latest.as_deref());
         SystemStatusResp {
             supported: true,
             unsupported_reason: None,
@@ -1769,10 +2141,8 @@ pub fn version_info() -> VersionInfo {
                     c.checked_at = Some(super::now_millis());
                 }
             }
-            let update_available = match &installed {
-                Some(cur) => manifest::is_newer_version(&m.version, cur),
-                None => true,
-            };
+            let update_available =
+                installed.is_none() || needs_upgrade(&l, installed.as_deref(), Some(&m.version));
             VersionInfo {
                 supported: true,
                 installed,
@@ -1785,10 +2155,7 @@ pub fn version_info() -> VersionInfo {
             let cached = MANAGER
                 .get()
                 .and_then(|mgr| mgr.check_cache.lock().ok().and_then(|c| c.latest.clone()));
-            let update_available = match (&installed, &cached) {
-                (Some(cur), Some(lat)) => manifest::is_newer_version(lat, cur),
-                _ => false,
-            };
+            let update_available = needs_upgrade(&l, installed.as_deref(), cached.as_deref());
             VersionInfo {
                 supported: true,
                 installed,
@@ -1800,26 +2167,106 @@ pub fn version_info() -> VersionInfo {
     }
 }
 
-struct SystemBusyGuard;
+struct SystemBusyGuard {
+    #[cfg(windows)]
+    lock: Option<std::fs::File>,
+}
+
 impl Drop for SystemBusyGuard {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        drop(self.lock.take());
         SYSTEM_INSTALL_BUSY.store(false, Ordering::SeqCst);
     }
 }
 
 fn take_system_install_busy() -> Result<SystemBusyGuard, String> {
+    const BUSY: &str = "另一个系统级 Tailscale 操作正在进行";
     if SYSTEM_INSTALL_BUSY.swap(true, Ordering::SeqCst) {
-        return Err("另一个系统级 Tailscale 安装或升级操作正在进行".into());
+        return Err(BUSY.into());
     }
-    Ok(SystemBusyGuard)
+    let guard = SystemBusyGuard {
+        #[cfg(windows)]
+        lock: None,
+    };
+    #[cfg(windows)]
+    {
+        let mut guard = guard;
+        // 桌面端和 7879 守护进程共用同一把锁，避免并行替换系统文件。
+        let dir = crate::config::cosyee_home().join("tailnet");
+        std::fs::create_dir_all(&dir).map_err(|e| format!("创建 Tailscale 操作锁目录失败：{e}"))?;
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join("system.lock"))
+            .map_err(|e| format!("打开 Tailscale 操作锁失败：{e}"))?;
+        match lock.try_lock() {
+            Ok(()) => guard.lock = Some(lock),
+            Err(std::fs::TryLockError::WouldBlock) => return Err(BUSY.into()),
+            Err(e) => return Err(format!("获取 Tailscale 操作锁失败：{e}")),
+        }
+        Ok(guard)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(guard)
+    }
+}
+
+const INSTALL_LOG_MAX_BYTES: usize = 200 * 1024;
+static INSTALL_LOG_LOCK: Mutex<()> = Mutex::new(());
+
+/// 追加一行到安装日志文件，超过 `max_bytes` 时从头部按换行边界截断保留尾部最近内容。
+fn append_install_log_with_limit(path: &Path, line: &str, max_bytes: usize) {
+    use std::io::Write;
+    let _g = INSTALL_LOG_LOCK.lock();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let now = chrono::Utc::now();
+    let entry = format!("[{}] {}\n", now.format("%Y-%m-%d %H:%M:%SZ"), line.trim_end());
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = f.write_all(entry.as_bytes());
+    }
+    let Ok(meta) = std::fs::metadata(path) else {
+        return;
+    };
+    if meta.len() as usize <= max_bytes {
+        return;
+    }
+    let Ok(bytes) = std::fs::read(path) else {
+        return;
+    };
+    if bytes.len() <= max_bytes {
+        return;
+    }
+    let cut = bytes.len() - max_bytes;
+    let start = if bytes[cut - 1] == b'\n' {
+        cut
+    } else {
+        bytes[cut..].iter().position(|&b| b == b'\n')
+            .map_or(bytes.len(), |p| cut + p + 1)
+    };
+    let _ = std::fs::write(path, &bytes[start..]);
+}
+
+fn install_log_path(mgr: Option<&Arc<TailnetManager>>) -> PathBuf {
+    match mgr {
+        Some(m) => m.install_dir.join("install.log"),
+        None => crate::config::cosyee_home().join("tailnet").join("install.log"),
+    }
 }
 
 /// 安装或升级的核心阻塞流程（Tauri 命令与远程管理 POST /tailnet/upgrade 共用）。
 pub fn install_or_upgrade_blocking(mgr: Option<&Arc<TailnetManager>>) -> Result<SystemInstallResp, String> {
+    let log_path = install_log_path(mgr);
     let log = |msg: &str| {
         if let Some(m) = mgr {
             m.log(msg);
         }
+        append_install_log_with_limit(&log_path, msg, INSTALL_LOG_MAX_BYTES);
     };
     let is_upgrade = layout().as_ref().and_then(installed_version).is_some();
     let action = if is_upgrade { "更新" } else { "安装" };
@@ -1856,12 +2303,7 @@ fn install_or_upgrade_inner(
     }
 
     log("正在获取并校验组件清单（Ed25519）...");
-    let mgr_opt = mgr.cloned();
-    let m = manifest::fetch_verified_manifest_with_log(move |line| {
-        if let Some(m) = &mgr_opt {
-            m.log(line);
-        }
-    })?;
+    let m = manifest::fetch_verified_manifest_with_log(|line| log(&line))?;
     match &current {
         Some(cur) => log(&format!("开始更新系统级 Tailscale（{cur} → {}）", m.version)),
         None => log(&format!("开始安装系统级 Tailscale（未安装 → {}）", m.version)),
@@ -1884,12 +2326,9 @@ fn install_or_upgrade_inner(
     let result = (|| -> Result<(), String> {
         let mut staged = Vec::new();
         for (k, name) in &plan {
-            let mgr_opt = mgr.cloned();
-            let file = manifest::download_and_install_asset(&work, k, &m.version, &m.assets[*k], move |line| {
-                if let Some(m) = &mgr_opt {
-                    m.log(line);
-                }
-            })?;
+            let file = manifest::download_and_install_asset(
+                &work, k, &m.version, &m.assets[*k], |line| log(&line),
+            )?;
             staged.push((work.join(file), *name));
         }
         if kill_active_login_if_any() {
@@ -1942,6 +2381,8 @@ pub async fn tailnet_system_uninstall(keep_state: bool) -> Result<OkResp, String
     let guard = take_busy(&mgr)?;
     tauri::async_runtime::spawn_blocking(move || {
         let _g = guard;
+        #[cfg(windows)]
+        let _sys_guard = take_system_install_busy()?;
         let (_, l) = support()?;
         if installed_version(&l).is_none() {
             return Err("系统级 Tailscale 未安装".into());
@@ -2278,24 +2719,46 @@ mod tests {
         assert!(s.contains("install-system-daemon"));
         assert!(s.contains("-DisplayName 'Cosyee Tailscale UDP 41641' -Direction Inbound -Action Allow -Protocol UDP -LocalPort 41641"));
         assert!(s.contains("-Value '1.2.0'"));
-        // try 主体执行顺序：Stop-Service → 清理占用进程 → Copy-WithRetry → 自动启动 → sdset → Start-Service
-        let (_, body) = s.split_once("\ntry {\n").unwrap();
+        let (body, remainder) = s.split_once("\n} catch {\n").unwrap();
+        let (catch_block, cleanup) = remainder.split_once("\n}\nStep '清理旧备份文件'").unwrap();
+        let (_, body) = body.split_once("\ntry {\n").unwrap();
+        let clean_stale = body.find("Remove-StaleOldFiles").unwrap();
         let stop = body.find("Stop-Service").unwrap();
         let kill_step = body.find("Step '结束占用目录的残留进程'").unwrap();
         let kill_call = body.find("Stop-DirProcesses").unwrap();
-        let copy = body.find("Copy-WithRetry").unwrap();
+        let copy_first = body.find("Copy-WithRetry").unwrap();
+        let copy_last = body.rfind("Copy-WithRetry").unwrap();
+        let backup_ver = body.find("Backup-Target $versionFile 'version.txt'").unwrap();
+        let write_ver = body.find("Set-Content -LiteralPath $versionFile").unwrap();
+        let write_ok = body.find("Set-Content -LiteralPath $done -Value 'ok'").unwrap();
         let auto = body.find("Set-Service -Name 'Tailscale' -StartupType Automatic").unwrap();
         let sdset = body.find("& sc.exe sdset 'Tailscale' $newSddl").unwrap();
+        let icacls = body.find("& icacls.exe $cfgDir /grant '*S-1-5-32-545:(OI)(CI)M'").unwrap();
         let start = body.find("Start-Service").unwrap();
-        assert!(stop < kill_step && kill_step < kill_call && kill_call < copy);
-        assert!(copy < auto && auto < sdset && sdset < start);
+        assert!(clean_stale < stop && stop < kill_step && kill_step < kill_call && kill_call < copy_first);
+        assert!(copy_last < auto && start < backup_ver && backup_ver < write_ver && write_ver < write_ok);
+        assert!(auto < sdset && sdset < icacls && icacls < start);
+        assert_eq!(cleanup.trim(), "Remove-StaleOldFiles");
+        assert!(s.contains("Rename-Item -LiteralPath $dst -NewName (Split-Path -Leaf $bak)"));
+        let fn_body = s.split("function Copy-WithRetry").nth(1).unwrap();
+        let backup_pos = fn_body.find("Backup-Target $dst $name").unwrap();
+        let copy_item_pos = fn_body.find("Copy-Item -Force -LiteralPath $src -Destination $dst").unwrap();
+        assert!(backup_pos < copy_item_pos);
+        assert!(s.contains(r#"$bak = "$dst.old""#));
+        assert!(s.contains(r#"$bak = "$dst.old.$n""#));
+        // catch 块：删除已复制新文件 → 恢复 .old → 尝试 Start-Service → 写 done.txt=error
+        let rm_copied = catch_block.find("Remove-Item -Force -LiteralPath $p").unwrap();
+        let restore_old = catch_block.find("Rename-Item -LiteralPath $b.Backup").unwrap();
+        let restart_svc = catch_block.find("Start-Service -Name 'Tailscale'").unwrap();
+        let write_err = catch_block.find("Set-Content -LiteralPath $done -Value ('error: ' + $errMsg)").unwrap();
+        assert!(rm_copied < restore_old && restore_old < restart_svc && restart_svc < write_err);
         // 官方服务时拒绝
         assert!(s.contains("请先卸载官方客户端"));
         // 设自动启动与普通用户启停 ACE
         assert!(s.contains("'(A;;RPWPLCRC;;;AU)'"));
         assert!(s.contains("& sc.exe sdshow 'Tailscale'"));
         // catch 块同样记录失败进度
-        assert!(s.contains("Step ('执行失败：' + $_.Exception.Message)"));
+        assert!(catch_block.contains("Step ('执行失败：' + $errMsg)"));
     }
 
     #[test]
@@ -2307,6 +2770,9 @@ mod tests {
             Path::new(r"C:\tmp\progress.txt"),
         );
         assert!(s.contains(r"$progress = 'C:\tmp\progress.txt'"));
+        assert!(s.contains(r"$dirPrefix = ($dir.TrimEnd('\') + '\').ToLower()"));
+        assert!(s.contains("Step '清理残留的旧备份文件'"));
+        assert!(s.contains("-Filter '*.old*'"));
         assert!(s.contains("Step '检查 Tailscale 服务状态'"));
         assert!(s.contains("Step '启动 Tailscale 服务'"));
         assert!(s.contains("请先卸载官方客户端"));
@@ -2315,10 +2781,122 @@ mod tests {
         assert!(s.contains("'(A;;RPWPLCRC;;;AU)'"));
         assert!(s.contains("& sc.exe sdshow 'Tailscale'"));
         assert!(s.contains("& sc.exe sdset 'Tailscale' $newSddl"));
+        assert!(s.contains("& icacls.exe $cfgDir /grant '*S-1-5-32-545:(OI)(CI)M'"));
         let auto = s.find("StartupType Automatic").unwrap();
         let sdset = s.find("sc.exe sdset").unwrap();
+        let icacls = s.find("icacls.exe $cfgDir").unwrap();
         let start = s.find("Start-Service -Name 'Tailscale'").unwrap();
-        assert!(auto < sdset && sdset < start);
+        assert!(auto < sdset && sdset < icacls && icacls < start);
+    }
+
+    #[test]
+    fn parses_cosyee_versions() {
+        let out_121 = "1.106.1\n  long version: 1.106.1-cosyee1.2.1\n  go version: go1.27.4\n";
+        let out_120 = "1.106.1\n  long version: 1.106.1-cosyee1.2.0\n  go version: go1.27.4\n";
+        let out_official = "1.82.0\n  tailscale commit: abcdef\n  go version: go1.24.0\n";
+        assert_eq!(parse_cosyee_version(out_121).as_deref(), Some("1.2.1"));
+        assert_eq!(parse_cosyee_version(out_120).as_deref(), Some("1.2.0"));
+        assert_eq!(parse_cosyee_version("1.106.1-cosyee-1.2.3-rc.1"), Some("1.2.3-rc.1".into()));
+        assert_eq!(parse_cosyee_version(out_official), None);
+
+    }
+
+    #[test]
+    fn needs_upgrade_checks_manifest_and_each_binary() {
+        let v120 = Some("1.2.0");
+        let v121 = Some("1.2.1");
+        let cases = [
+            (None, v121, None, None, false),
+            (v120, v121, v120, v120, true),
+            (v121, v121, v121, v121, false),
+            (v121, v120, v121, v121, false),
+            (v120, v120, v121, v120, true),
+            (v121, v121, v121, v120, true),
+            (v120, None, v121, v121, true),
+            (v120, None, v121, None, true),
+            (v120, None, None, v121, true),
+            (v120, None, None, v120, false),
+            (v120, None, None, None, false),
+        ];
+        for (installed, latest, daemon, cli, expected) in cases {
+            assert_eq!(upgrade_needed(installed, latest, daemon, cli), expected,
+                "installed={installed:?}, latest={latest:?}, daemon={daemon:?}, cli={cli:?}");
+        }
+        assert!(!needs_upgrade(&win(), None, v121));
+        assert!(needs_upgrade(&win(), v120, v121));
+    }
+
+    #[test]
+    fn sc_stopped_uses_service_state_code() {
+        assert!(sc_service_stopped("        STATE : 1  STOPPED"));
+        assert!(!sc_service_stopped("        STATE : 3  STOP_PENDING"));
+        assert!(!sc_service_stopped("        WIN32_EXIT_CODE : 1  (0x1)"));
+    }
+
+    #[test]
+    fn install_log_appends_and_rotates() {
+        let dir = std::env::temp_dir().join(format!("cosyee-install-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let log_file = dir.join("tailnet").join("install.log");
+        for i in 0..40 {
+            append_install_log_with_limit(&log_file, &format!("step-{i:02}: {}", "x".repeat(40)), 512);
+        }
+        let content = std::fs::read_to_string(&log_file).unwrap();
+        assert!(content.len() <= 512, "rotated len={}", content.len());
+        assert!(content.contains("step-39:"), "latest entry preserved");
+        assert!(!content.contains("step-00:"), "oldest entry trimmed");
+        assert!(content.starts_with('['), "trimmed on line boundary: {content}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bypass_tun_parse_read_and_write() {
+        // 解析规则："0" => false，不存在或其他内容 => true
+        assert!(parse_bypass_tun_content(None));
+        assert!(!parse_bypass_tun_content(Some("0")));
+        assert!(!parse_bypass_tun_content(Some(" 0\r\n")));
+        assert!(parse_bypass_tun_content(Some("1")));
+        assert!(parse_bypass_tun_content(Some("")));
+        assert!(parse_bypass_tun_content(Some("true")));
+
+        let dir = std::env::temp_dir().join(format!("cosyee-bypass-tun-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = bypass_tun_path(&dir);
+        assert_eq!(path, dir.join("Cosyee").join("tailscale").join("bypass-tun"));
+        // 文件不存在默认开
+        assert!(read_bypass_tun_at(&path));
+        // 关：自动创建目录并写入 "0"
+        write_bypass_tun_at(&path, false).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "0");
+        assert!(!read_bypass_tun_at(&path));
+        // 开：删除文件，读回为 true
+        write_bypass_tun_at(&path, true).unwrap();
+        assert!(!path.exists());
+        assert!(read_bypass_tun_at(&path));
+        // 再次开（幂等）
+        write_bypass_tun_at(&path, true).unwrap();
+        assert!(read_bypass_tun_at(&path));
+        std::fs::write(&path, "file blocks directory creation").unwrap();
+        assert_eq!(
+            write_bypass_tun_at(&path.join("child"), false),
+            Err(BYPASS_TUN_NEED_REINSTALL_MSG.to_string())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn node_status_serializes_bypass_tun() {
+        for value in [Some(true), Some(false), None] {
+            let json = serde_json::to_value(NodeStatus {
+                builtin: None,
+                cli: false,
+                daemon: None,
+                relay_port: None,
+                bypass_tun: value,
+                os: std::env::consts::OS,
+            }).unwrap();
+            assert_eq!(json.get("bypassTun"), Some(&serde_json::json!(value)));
+        }
     }
 
     #[test]
@@ -2444,6 +3022,97 @@ if (-not ($hit1 -and $hit2 -and (-not $miss1) -and (-not $miss2))) { exit 1 }
         .expect("powershell prefix check failed to launch");
         assert!(out.status.success(), "$dirPrefix 前缀匹配断言失败");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_upgrade_rolls_back_copy_and_version_write_failures() {
+        let root = work_dir(&std::env::temp_dir()).unwrap();
+        for failure in ["copy", "version", "none"] {
+            let work = root.join(failure);
+            let l = windows_layout(&work.join("programs"));
+            std::fs::create_dir_all(&l.dir).unwrap();
+            std::fs::create_dir_all(work.join("staged")).unwrap();
+            let mut staged = Vec::new();
+            for name in ["tailscaled.exe", "tailscale.exe", "wintun.dll"] {
+                std::fs::write(l.dir.join(name), format!("old {name}")).unwrap();
+                let src = work.join("staged").join(name);
+                std::fs::write(&src, format!("new {name}")).unwrap();
+                staged.push((src, name));
+            }
+            std::fs::write(&l.version_file, "1.2.0").unwrap();
+            std::fs::write(l.dir.join("tailscaled.exe.old.2"), "stale").unwrap();
+            let done = work.join("done.txt");
+            let progress = work.join("progress.txt");
+            let prelude = format!(r#"
+$env:ProgramData = {program_data}
+$testServicePath = {service_path}
+$testFailure = '{failure}'
+function Get-Service {{
+  $service = [PSCustomObject]@{{ Status = 'Running' }}
+  $service | Add-Member -MemberType ScriptMethod -Name WaitForStatus -Value {{}}
+  return $service
+}}
+function Get-CimInstance {{ if ($args[0] -eq 'Win32_Service') {{ @{{ PathName = $testServicePath }} }} }}
+function Stop-Process {{ throw 'unexpected process stop' }}
+function Start-Sleep {{}}
+function Set-Service {{}}
+function Stop-Service {{ Step 'mock service stop' }}
+function Start-Service {{ Step 'mock service start' }}
+function Get-NetFirewallRule {{ $true }}
+function New-NetFirewallRule {{ throw 'unexpected firewall change' }}
+function sc.exe {{ $global:LASTEXITCODE = 0; if ($args[0] -eq 'sdshow') {{ 'D:(A;;GA;;;SY)' }} }}
+function icacls.exe {{ $global:LASTEXITCODE = 0 }}
+function Copy-Item($LiteralPath, $Destination, [switch]$Force) {{
+  Microsoft.PowerShell.Management\Copy-Item -LiteralPath $LiteralPath -Destination $Destination -Force:$Force
+  if ($testFailure -eq 'copy' -and (Split-Path -Leaf $Destination) -eq 'tailscale.exe') {{
+    throw 'injected copy failure'
+  }}
+}}
+function Set-Content($LiteralPath, $Value, $Encoding) {{
+  Microsoft.PowerShell.Management\Set-Content -LiteralPath $LiteralPath -Value $Value -Encoding $Encoding
+  if ($testFailure -eq 'version' -and (Split-Path -Leaf $LiteralPath) -eq 'version.txt') {{
+    throw 'injected version failure'
+  }}
+}}
+"#,
+                program_data = ps_quote(&work.join("data").to_string_lossy()),
+                service_path = ps_quote(&l.daemon.to_string_lossy()),
+            );
+            let ps1 = work.join("test.ps1");
+            let script = windows_install_script(&staged, &l, "1.2.1", &done, &progress);
+            std::fs::write(&ps1, format!("\u{feff}{prelude}{script}")).unwrap();
+            let out = run_capture(
+                Command::new("powershell.exe")
+                    .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
+                    .arg(ps1),
+                Duration::from_secs(15),
+            ).expect("PowerShell failed to launch");
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            let done = std::fs::read_to_string(done).unwrap();
+            let done = done.trim_start_matches('\u{feff}').trim();
+            let progress = std::fs::read_to_string(progress).unwrap();
+            let expected = if failure == "none" {
+                assert_eq!(done, "ok", "{progress}");
+                assert_eq!(progress.matches("mock service start").count(), 1);
+                assert_eq!(std::fs::read_to_string(&l.version_file).unwrap().trim(), "1.2.1");
+                "new"
+            } else {
+                assert!(done.starts_with("error: "), "{done}\n{progress}");
+                assert!(done.contains(&format!("injected {failure} failure")), "{done}\n{progress}");
+                assert!(progress.contains("Tailscale 服务已恢复启动"), "{progress}");
+                assert_eq!(progress.matches("mock service start").count(), if failure == "copy" { 1 } else { 2 });
+                assert_eq!(std::fs::read_to_string(&l.version_file).unwrap().trim(), "1.2.0");
+                "old"
+            };
+            for (_, name) in &staged {
+                assert_eq!(std::fs::read_to_string(l.dir.join(name)).unwrap(), format!("{expected} {name}"));
+            }
+            assert!(std::fs::read_dir(&l.dir).unwrap().all(|entry| {
+                !entry.unwrap().file_name().to_string_lossy().contains(".old")
+            }));
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
