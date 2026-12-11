@@ -762,7 +762,8 @@ export const api = {
     req<{ items: BrowserHistoryItem[] }>('GET', `/api/browser/history?profile=${encodeURIComponent(profile)}&q=${encodeURIComponent(q)}`),
   browserNav: (profile: string, action: 'back' | 'forward' | 'reload') => req<{ ok: true }>('POST', '/api/browser/nav', { profile, action }),
   /** 本机：把 Chrome 窗口调到前台 / 收到后台（没运行时 front 会启动它） */
-  browserDisplay: (profile: string, action: 'front' | 'hide') => req<{ ok: true }>('POST', '/api/browser/display', { profile, action }),
+  browserDisplay: (profile: string, action: 'front' | 'hide', targetId?: string) =>
+    req<{ ok: true }>('POST', '/api/browser/display', { profile, action, targetId }),
   /** 我来操作（user：暂停当前页签 AI 输入）/ 交还（ai）；targetId 缺省为当前查看页签 */
   browserControl: (profile: string, owner: 'user' | 'ai', targetId?: string) =>
     req<{ ok: true }>('POST', '/api/browser/control', { profile, owner, ...(targetId ? { targetId } : {}) }),

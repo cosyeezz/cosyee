@@ -185,6 +185,8 @@ export function useBrowserStream(canvasRef: RefObject<HTMLCanvasElement>, profil
   pickedRef.current = opts.onPicked;
   const sessionIdRef = useRef(opts.sessionId ?? null);
   sessionIdRef.current = opts.sessionId ?? null;
+  // 已告诉服务端的会话：只在首次连接（或换身份后）随地址带上；断线重连不再带，免得把用户手动切到的页签又切回去
+  const toldRef = useRef<{ profile: string; session: string | null } | null>(null);
   const attemptRef = useRef(0);
 
   // 换身份 / 换视图：旧画面、地址、弹层不再属于当前身份
@@ -207,8 +209,9 @@ export function useBrowserStream(canvasRef: RefObject<HTMLCanvasElement>, profil
     setState('connecting');
     setRetryIn(null);
     setError(null);
-    const initialSession = sessionIdRef.current;
-    const ws = new WebSocket(api.browserStreamUrl(profile, view, initialSession));
+    const first = toldRef.current?.profile !== profile;
+    const ws = new WebSocket(api.browserStreamUrl(profile, view, first ? sessionIdRef.current : null));
+    if (first) toldRef.current = { profile, session: sessionIdRef.current };
     wsRef.current = ws;
     let drawing = Promise.resolve();
 
@@ -237,8 +240,10 @@ export function useBrowserStream(canvasRef: RefObject<HTMLCanvasElement>, profil
       if (!alive) return;
       attemptRef.current = 0;
       setState('open');
-      if (sessionIdRef.current !== initialSession) {
+      // 断线期间换了会话：补告一次
+      if (toldRef.current && sessionIdRef.current !== toldRef.current.session) {
         ws.send(JSON.stringify({ type: 'session_context', sessionId: sessionIdRef.current }));
+        toldRef.current = { profile, session: sessionIdRef.current };
       }
     };
     ws.onclose = () => {
@@ -326,8 +331,10 @@ export function useBrowserStream(canvasRef: RefObject<HTMLCanvasElement>, profil
 
   useEffect(() => {
     const ws = wsRef.current;
-    if (ws?.readyState === WebSocket.OPEN) {
+    const told = toldRef.current;
+    if (ws?.readyState === WebSocket.OPEN && told && told.session !== sessionIdRef.current) {
       ws.send(JSON.stringify({ type: 'session_context', sessionId: sessionIdRef.current }));
+      toldRef.current = { profile: told.profile, session: sessionIdRef.current };
     }
   }, [opts.sessionId]);
 
