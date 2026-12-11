@@ -1,0 +1,207 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import type { ScheduleTaskPayload } from '@cosyee/shared';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { BackendError, type DelegateBackend } from '../../delegate/backend.js';
+import { executeAgent, type AgentDeps } from './agent.js';
+import { executeReminder } from './remind.js';
+import { executeScript } from './script.js';
+
+type Script = Extract<ScheduleTaskPayload, { kind: 'script' }>;
+type Agent = Extract<ScheduleTaskPayload, { kind: 'agent' }>;
+
+const dirs: string[] = [];
+afterEach(() => {
+  for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+});
+const tmp = () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-sched-exec-'));
+  dirs.push(dir);
+  return dir;
+};
+const never = new AbortController().signal;
+const bash = (command: string, extra: Partial<Script> = {}): Script => ({ kind: 'script', shell: 'bash', command, ...extra });
+
+describe('executeScript', () => {
+  it('真实执行 echo：退出码 0 判 ok，输出被收集', async () => {
+    const result = await executeScript(bash('echo hello-sched', { cwd: tmp() }), { revealParam: vi.fn() }, never);
+    expect(result.status).toBe('ok');
+    expect(result.exitCode).toBe(0);
+    expect(result.output).toContain('hello-sched');
+    expect(result.summary).toBe('退出码 0');
+  });
+
+  it('非零退出码判 fail，stderr 也进入输出', async () => {
+    const result = await executeScript(bash('echo oops 1>&2; exit 3', { cwd: tmp() }), { revealParam: vi.fn() }, never);
+    expect(result).toMatchObject({ status: 'fail', exitCode: 3, summary: '退出码 3' });
+    expect(result.output).toContain('oops');
+  });
+
+  it('自定义环境变量传入子进程', async () => {
+    const result = await executeScript(bash('echo "v=$MY_VAR"', { cwd: tmp(), env: { MY_VAR: 'xyz' } }), { revealParam: vi.fn() }, never);
+    expect(result.output).toContain('v=xyz');
+  });
+
+  it('vault 引用注入环境变量，输出与摘要中明文被掩码', async () => {
+    const secret = 'S3cr3t-Pa55word!';
+    const revealParam = vi.fn(() => secret);
+    const result = await executeScript(
+      bash('echo "token=$MY_SECRET"; echo "again $MY_SECRET" 1>&2; test "$MY_SECRET" = "' + secret + '"', {
+        cwd: tmp(), vaultRefs: [{ itemId: 'item1', key: 'password', env: 'MY_SECRET' }],
+      }), { revealParam }, never);
+    expect(revealParam).toHaveBeenCalledWith('item1', 'password');
+    expect(result.status).toBe('ok'); // 子进程确实拿到了明文
+    expect(result.output).toContain('token=***');
+    expect(JSON.stringify(result)).not.toContain(secret);
+  });
+
+  it('revealParam 返回 null 判失败，且不启动子进程', async () => {
+    const marker = path.join(tmp(), 'ran');
+    const result = await executeScript(
+      bash('touch ' + JSON.stringify(marker.replace(/\\/g, '/')), { vaultRefs: [{ itemId: 'gone', key: 'k', env: 'X' }] }),
+      { revealParam: () => null }, never);
+    expect(result.status).toBe('fail');
+    expect(result.summary).toContain('Vault');
+    expect(result.summary).toContain('gone/k');
+    expect(fs.existsSync(marker)).toBe(false);
+  });
+
+  it('revealParam 抛错同样判失败', async () => {
+    const result = await executeScript(
+      bash('echo x', { vaultRefs: [{ itemId: 'i', key: 'k', env: 'X' }] }),
+      { revealParam: () => { throw new Error('locked'); } }, never);
+    expect(result.status).toBe('fail');
+    expect(result.summary).not.toContain('locked');
+  });
+
+  it('abort 信号终止子进程并抛出原因', async () => {
+    const controller = new AbortController();
+    const pending = executeScript(bash('sleep 30', { cwd: tmp() }), { revealParam: vi.fn() }, controller.signal);
+    setTimeout(() => controller.abort(new Error('stop')), 300);
+    await expect(pending).rejects.toThrow('stop');
+  });
+});
+
+describe('executeReminder', () => {
+  it('发送成功判 ok', async () => {
+    const sendNotice = vi.fn(async () => true);
+    const result = await executeReminder({ kind: 'remind', sessionId: 's1', text: '喝水' }, { sendNotice });
+    expect(sendNotice).toHaveBeenCalledWith('s1', '喝水');
+    expect(result).toMatchObject({ status: 'ok', sessionId: 's1' });
+  });
+
+  it('会话不存在判 fail', async () => {
+    const result = await executeReminder({ kind: 'remind', sessionId: 's1', text: 'x' }, { sendNotice: async () => false });
+    expect(result.status).toBe('fail');
+  });
+});
+
+const claude: Agent = { kind: 'agent', prompt: '检查一下', cwd: '/work', backend: 'claude', session: 'new', model: 'm1', effort: 'high' };
+
+function claudeDeps(overrides: Record<string, unknown> = {}) {
+  let turnEnd: ((r: { ok: boolean; error?: string; lastText?: string; msgId?: string }) => void) | undefined;
+  const manager = {
+    deliverSessionMessage: vi.fn(async () => 'ok' as const),
+    onTurnEnd: vi.fn((_id: string, cb: typeof turnEnd) => { turnEnd = cb; return () => { turnEnd = undefined; }; }),
+    cancelScheduledMessage: vi.fn(async () => true),
+    defaultConfigForAccount: vi.fn(() => ({ model: 'default-model' })),
+    ...overrides,
+  };
+  const deps = { manager, backendFor: vi.fn(), defaultClaudeAccount: () => 'acc-default', toolkitCommand: 'cosyee-toolkit' } as unknown as AgentDeps;
+  return { manager, deps, endTurn: (r: Parameters<NonNullable<typeof turnEnd>>[0]) => turnEnd?.(r) };
+}
+const runOf = (extra: Record<string, unknown> = {}) => ({
+  id: 'run1', taskName: '巡检', number: 4, signal: never, onSession: vi.fn(), ...extra,
+});
+
+describe('executeAgent：claude 后端走 deliverSessionMessage', () => {
+  it('投递带汇报指令的提示词，回合结束后返回 ok', async () => {
+    const { manager, deps, endTurn } = claudeDeps();
+    const run = runOf();
+    const pending = executeAgent(claude, run, deps);
+    await vi.waitFor(() => expect(manager.deliverSessionMessage).toHaveBeenCalled());
+    const arg = (manager.deliverSessionMessage.mock.calls[0] as unknown as [Record<string, unknown>])[0];
+    expect(arg).toMatchObject({
+      msgId: 'run1', mode: 'later', source: 'system', createCwd: '/work', permissionMode: 'auto',
+      handoff: { account: 'acc-default', model: 'm1', effort: 'high' },
+    });
+    expect(String(arg.text)).toContain('检查一下');
+    expect(String(arg.text)).toContain('schedule report --run run1');
+    expect(String(arg.text)).toContain('第 4 次');
+    endTurn({ ok: true, lastText: '一切正常', msgId: 'other' }); // 其它消息的回合结束被忽略
+    endTurn({ ok: true, lastText: '一切正常', msgId: 'run1' });
+    const result = await pending;
+    expect(result).toMatchObject({ status: 'ok', summary: '一切正常', output: '一切正常' });
+    expect(result.sessionId).toBe(arg.toId);
+    expect(run.onSession).toHaveBeenCalledWith(arg.toId);
+  });
+
+  it('回合失败判 fail；reuse 复用既有会话 ID 且无模型时取账号默认模型', async () => {
+    const { manager, deps, endTurn } = claudeDeps();
+    const pending = executeAgent({ ...claude, session: 'reuse', sessionId: 'existing', model: undefined }, runOf(), deps);
+    await vi.waitFor(() => expect(manager.deliverSessionMessage).toHaveBeenCalled());
+    const arg = (manager.deliverSessionMessage.mock.calls[0] as unknown as [Record<string, unknown>])[0];
+    expect(arg.toId).toBe('existing');
+    expect(arg.handoff).toMatchObject({ model: 'default-model' });
+    endTurn({ ok: false, error: '额度不足', msgId: 'run1' });
+    expect(await pending).toMatchObject({ status: 'fail', summary: '额度不足', sessionId: 'existing' });
+  });
+
+  it('目标不可用（bad_cwd / 会话不存在）判 fail', async () => {
+    const bad = claudeDeps({ deliverSessionMessage: vi.fn(async () => 'bad_cwd') });
+    expect(await executeAgent(claude, runOf(), bad.deps)).toMatchObject({ status: 'fail', summary: '会话工作目录不可用' });
+    const missing = claudeDeps({ deliverSessionMessage: vi.fn(async () => 'not_found') });
+    expect(await executeAgent(claude, runOf(), missing.deps)).toMatchObject({ status: 'fail', summary: '目标会话不存在' });
+  });
+
+  it('abort 时取消已排队消息并抛出原因', async () => {
+    const { manager, deps } = claudeDeps({ deliverSessionMessage: vi.fn(() => new Promise(() => {})) });
+    const controller = new AbortController();
+    const pending = executeAgent(claude, runOf({ signal: controller.signal }), deps);
+    controller.abort(new Error('超时'));
+    await expect(pending).rejects.toThrow('超时');
+    expect(manager.cancelScheduledMessage).toHaveBeenCalledWith(expect.any(String), 'run1');
+  });
+});
+
+describe('executeAgent：其它后端走委派后端', () => {
+  function backendDeps(run: DelegateBackend['run']) {
+    const backend = { run: vi.fn(run) } as unknown as DelegateBackend;
+    const deps = { manager: {}, backendFor: vi.fn(() => backend), defaultClaudeAccount: () => 'x', toolkitCommand: 'tk' } as unknown as AgentDeps;
+    return { backend, deps };
+  }
+  const codex: Agent = { kind: 'agent', prompt: 'go', cwd: '/w', backend: 'codex', session: 'reuse', sessionId: 'bs1', account: 'route1' };
+
+  it('end_turn 判 ok，并透传会话与账号', async () => {
+    const { backend, deps } = backendDeps(async () => ({ response: '完成了', stopReason: 'end_turn', sessionId: 'bs1', accountId: 'acc9' }) as never);
+    const result = await executeAgent(codex, runOf({ backendAccount: 'bound' }), deps);
+    expect(result).toMatchObject({ status: 'ok', summary: '完成了', output: '完成了', sessionId: 'bs1', accountId: 'acc9' });
+    expect(deps.backendFor).toHaveBeenCalledWith('codex');
+    expect((backend.run as ReturnType<typeof vi.fn>).mock.calls[0]![0]).toMatchObject({
+      cwd: '/w', cwdExplicit: true, sessionId: 'bs1', accountId: 'bound', routeAccountId: 'route1', taskId: 'run1',
+    });
+  });
+
+  it('其它 stopReason 判 fail', async () => {
+    const { deps } = backendDeps(async () => ({ response: '', stopReason: 'refusal', sessionId: 's' }) as never);
+    const result = await executeAgent(codex, runOf(), deps);
+    expect(result.status).toBe('fail');
+    expect(result.summary).toContain('refusal');
+  });
+
+  it('BackendError 保留会话信息；普通异常判 fail', async () => {
+    const withSession = backendDeps(async () => { throw new BackendError('后端炸了', 'bs2', 'a2'); });
+    expect(await executeAgent(codex, runOf(), withSession.deps)).toMatchObject({ status: 'fail', summary: '后端炸了', sessionId: 'bs2', accountId: 'a2' });
+    const plain = backendDeps(async () => { throw new Error('网络断了'); });
+    expect(await executeAgent(codex, runOf(), plain.deps)).toMatchObject({ status: 'fail', summary: '网络断了' });
+  });
+
+  it('已 abort 时直接抛出，不调用后端', async () => {
+    const { backend, deps } = backendDeps(async () => ({}) as never);
+    const controller = new AbortController();
+    controller.abort(new Error('已取消'));
+    await expect(executeAgent(codex, runOf({ signal: controller.signal }), deps)).rejects.toThrow('已取消');
+    expect(backend.run).not.toHaveBeenCalled();
+  });
+});

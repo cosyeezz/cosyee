@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { CollabPeer } from '@cosyee/shared';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { scheduler } from '../scheduler/index.js';
 import { CollabDb } from './db.js';
 import {
   MAIL_OLD_VERSION_ERROR,
@@ -57,7 +58,8 @@ async function waitUntil(cond: () => boolean, timeoutMs = 2000): Promise<void> {
   }
 }
 
-afterEach(() => {
+afterEach(async () => {
+  await scheduler.shutdown();
   for (const dir of tmpDirs.splice(0)) {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -146,6 +148,7 @@ describe('Mailbox', () => {
       backoffMs: [15, 25],
     });
     mb.start();
+    scheduler.startForTest();
 
     mb.enqueue('mac-b', 'task.new', 't1', 1, { prompt: 'p1' });
     mb.enqueue('mac-b', 'task.append', 't1', 2, { text: 'p2' });

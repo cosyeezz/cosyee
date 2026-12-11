@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DEFAULT_MAIL_SETTINGS, type MailDigestEvent } from '@cosyee/shared';
+import { scheduler } from '../scheduler/index.js';
 import { sanitizeMailSettings } from '../workspaces.js';
 import {
   DEFAULT_AI_DIGEST_PROMPT,
@@ -28,7 +29,8 @@ beforeEach(() => {
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-mail-abd-'));
 });
 
-afterEach(() => {
+afterEach(async () => {
+  await scheduler.shutdown();
   vi.useRealTimers();
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
@@ -653,6 +655,7 @@ describe('mail periodic digest', () => {
     });
 
     digest.start();
+    scheduler.startForTest();
     // 2 秒补做定时器触发，只补做最近一个周期 daily:2026-12-11
     await vi.advanceTimersByTimeAsync(2500);
     expect(modelCalls).toBe(1);
