@@ -1,5 +1,5 @@
 // 内置浏览器的画面区（远程与无界面主机）：canvas 显示推流帧，鼠标 / 键盘 / 触屏转发给页面；抓取模式下悬停高亮元素、点击抓取。
-// 画面只缩放，不改 Chrome 窗口大小。键盘输入走一个透明 textarea：普通按键转成 keyDown / keyUp，输入法上屏和粘贴的文字整句发 input_text。
+// 面板内容区尺寸防抖上报服务端，由服务端调整 Chrome 窗口使视口跟随面板比例；画面仍按比例缩放兜底。键盘输入走一个透明 textarea：普通按键转成 keyDown / keyUp，输入法上屏和粘贴的文字整句发 input_text。
 // 触屏：点按 = 点击；单指滑动 = 滚动；按住约 0.35 秒再拖 = 拖动（滑块）；双指 = 放大和平移画面。点画面不弹键盘，键盘由外面的按钮聚焦 imeRef。
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode, type RefObject } from 'react';
 import type { BrowserHover, BrowserPickResult } from '@cosyee/shared';
@@ -12,6 +12,7 @@ const DOUBLE_CLICK_MS = 400;
 const LONG_PRESS_MS = 350;
 const TAP_SLOP = 8;
 const MAX_ZOOM = 4;
+const PANEL_SIZE_DEBOUNCE_MS = 250;
 const NO_MODS = { altKey: false, ctrlKey: false, metaKey: false, shiftKey: false };
 
 /** 手机上默认放大到铺满高度：缩放 = clamp(铺满, 1, 2.2) */
@@ -58,22 +59,56 @@ export function BrowserView({ profile, canvasRef, imeRef, stream, capture, touch
   const [picking, setPicking] = useState(false);
   const [focused, setFocused] = useState(false);
   const [zoom, setZoom] = useState<{ z: number; x: number; y: number } | null>(null);
-  const { page, send } = stream;
+  const { page, send, state: streamState } = stream;
   const captureRef = useRef(capture);
   captureRef.current = capture;
   const pageRef = useRef(page);
   pageRef.current = page;
 
+  const reportPanelSize = useCallback((width?: number, height?: number) => {
+    const el = stageRef.current;
+    const w = Math.round(width ?? el?.getBoundingClientRect().width ?? 0);
+    const h = Math.round(height ?? el?.getBoundingClientRect().height ?? 0);
+    if (w < 100 || h < 100) return;
+    send({ type: 'panel_size', width: w, height: h });
+  }, [send]);
+
   useEffect(() => {
     const el = stageRef.current;
     if (!el || typeof ResizeObserver === 'undefined') return;
+    let timer: ReturnType<typeof setTimeout> | null = null;
     const ro = new ResizeObserver(([e]) => {
       const r = e!.contentRect;
       setStage((s) => (s && s.width === Math.floor(r.width) && s.height === Math.floor(r.height) ? s : { width: Math.floor(r.width), height: Math.floor(r.height) }));
+      const w = Math.round(r.width);
+      const h = Math.round(r.height);
+      if (w >= 100 && h >= 100) {
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(() => {
+          timer = null;
+          reportPanelSize(w, h);
+        }, PANEL_SIZE_DEBOUNCE_MS);
+      }
     });
     ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
+    return () => {
+      if (timer) clearTimeout(timer);
+      ro.disconnect();
+    };
+  }, [reportPanelSize]);
+
+  // 连接（含重连）成功、页面重新可见时补报一次当前面板尺寸
+  useEffect(() => {
+    if (streamState === 'open') reportPanelSize();
+  }, [streamState, reportPanelSize]);
+
+  useEffect(() => {
+    const onVis = () => {
+      if (document.visibilityState === 'visible') reportPanelSize();
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => document.removeEventListener('visibilitychange', onVis);
+  }, [reportPanelSize]);
 
   useEffect(() => {
     if (!capture) setHover(null);

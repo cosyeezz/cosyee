@@ -255,6 +255,46 @@ describe('BrowserSession 控制权、上传与 CDP 读取', () => {
       await new Promise<void>((r) => clientWss.close(() => r()));
     }
   });
+
+  it('display=front 时不跟随 panel_size；hide 后重新套用；最后一个 full 断开触发 stopFollow', async () => {
+    const bm = make();
+    const s = bm.session();
+    let curDisplay: 'hidden' | 'front' = 'front';
+    vi.spyOn(s, 'ensureStarted').mockResolvedValue();
+    vi.spyOn(s.chrome, 'running').mockReturnValue(true);
+    vi.spyOn(s.chrome, 'display').mockImplementation(() => curDisplay);
+    const followSpy = vi.spyOn(s.chrome, 'followViewport').mockResolvedValue();
+    const stopFollowSpy = vi.spyOn(s.chrome, 'stopFollow').mockResolvedValue();
+    vi.spyOn(s.chrome, 'hide').mockImplementation(async () => { curDisplay = 'hidden'; });
+
+    const clientWss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+    await new Promise<void>((r) => clientWss.once('listening', r));
+    try {
+      const srvReady = new Promise<import('ws').WebSocket>((r) => clientWss.once('connection', r));
+      const { WebSocket: WsClient } = await import('ws');
+      const client = new WsClient(`ws://127.0.0.1:${(clientWss.address() as AddressInfo).port}`);
+      const [serverWs] = await Promise.all([srvReady, new Promise<void>((r) => client.once('open', r))]);
+
+      await bm.attach(serverWs, 'default', 'full');
+
+      // display=front 时发送 panel_size，不应触发 followViewport
+      client.send(JSON.stringify({ type: 'panel_size', width: 420, height: 820 }));
+      await new Promise((r) => setTimeout(r, 260));
+      expect(followSpy).not.toHaveBeenCalled();
+
+      // hide 后切回 hidden，应自动重新套用面板尺寸
+      await s.display('hide');
+      await new Promise((r) => setTimeout(r, 260));
+      expect(followSpy).toHaveBeenCalledWith(420, 820, null);
+
+      // 最后一个 full 客户端断开，触发 stopFollow 恢复 savedBounds
+      client.close();
+      await new Promise((r) => setTimeout(r, 40));
+      expect(stopFollowSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      await new Promise<void>((r) => clientWss.close(() => r()));
+    }
+  });
 });
 
 describe('agentProfilePath', () => {

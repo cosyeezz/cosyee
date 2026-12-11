@@ -262,6 +262,7 @@ export class ChromeProcess {
   private closing: Promise<void> | null = null;
   private tabSnapshot: string[] = [];
   private savedBounds: ChromeBounds = { ...DEFAULT_BOUNDS };
+  private following = false;
   private exitListeners = new Set<() => void>();
   private displayListeners = new Set<(d: BrowserDisplay) => void>();
   private helperUnsub: (() => void) | null = null;
@@ -355,6 +356,10 @@ export class ChromeProcess {
     return this._mainWindowId;
   }
 
+  isFollowing(): boolean {
+    return this.following;
+  }
+
   cdp(): CdpConn | null {
     return this.conn && this.conn.isOpen() ? this.conn : null;
   }
@@ -392,6 +397,7 @@ export class ChromeProcess {
     } else if (ev.event === 'mainClosed') {
       this._mainWindowId = null;
       this._mainHwnd = 0;
+      this.following = false;
       this.setDisplay('closed');
     } else if (ev.event === 'stoleFocus') {
       this.stoleFocusCount++;
@@ -729,10 +735,89 @@ export class ChromeProcess {
     }
   }
 
+  private async resolveMainWindowId(conn: CdpConn): Promise<number | null> {
+    if (this._mainWindowId !== null) return this._mainWindowId;
+    const pages = (await this.getPageTargets(conn)).filter((p) => p.targetId !== this._keepaliveTargetId);
+    const first = pages[0];
+    if (!first) return null;
+    const w = await conn.send<{ windowId?: number }>('Browser.getWindowForTarget', { targetId: first.targetId }).catch(() => null);
+    if (typeof w?.windowId === 'number') this._mainWindowId = w.windowId;
+    return this._mainWindowId;
+  }
+
+  /** 让 Chrome 主窗口视口跟随前端面板内容区尺寸（不修改 savedBounds） */
+  async followViewport(
+    width: number,
+    height: number,
+    inner: { width: number; height: number } | null,
+  ): Promise<void> {
+    const conn = this.cdp();
+    if (!conn) return;
+    const windowId = await this.resolveMainWindowId(conn);
+    if (windowId === null) return;
+
+    const cur = await conn
+      .send<{ bounds?: { left?: number; top?: number; width?: number; height?: number; windowState?: string } }>(
+        'Browser.getWindowBounds',
+        { windowId },
+      )
+      .catch(() => null);
+    const b = cur?.bounds;
+    if (b?.windowState && b.windowState !== 'normal') {
+      await conn.send('Browser.setWindowBounds', {
+        windowId,
+        bounds: { windowState: 'normal' },
+      }).catch(() => {});
+    }
+
+    let dx = 0;
+    let dy = 0;
+    if (inner && inner.width > 0 && inner.height > 0 && typeof b?.width === 'number' && typeof b?.height === 'number') {
+      dx = Math.max(0, b.width - inner.width);
+      dy = Math.max(0, b.height - inner.height);
+    }
+    const nextW = Math.max(100, Math.round(width + dx));
+    const nextH = Math.max(100, Math.round(height + dy));
+
+    this.following = true;
+    await conn.send('Browser.setWindowBounds', {
+      windowId,
+      bounds: {
+        left: this.savedBounds.left,
+        top: this.savedBounds.top,
+        width: nextW,
+        height: nextH,
+        windowState: 'normal',
+      },
+    }).catch(() => {});
+  }
+
+  /** 停止跟随面板尺寸，恢复用户保存的窗口尺寸 */
+  async stopFollow(): Promise<void> {
+    if (!this.following) return;
+    this.following = false;
+    const conn = this.cdp();
+    if (!conn || this._mainWindowId === null) return;
+    const cur = await conn
+      .send<{ bounds?: { windowState?: string } }>('Browser.getWindowBounds', { windowId: this._mainWindowId })
+      .catch(() => null);
+    if (cur?.bounds?.windowState && cur.bounds.windowState !== 'normal') {
+      await conn.send('Browser.setWindowBounds', {
+        windowId: this._mainWindowId,
+        bounds: { windowState: 'normal' },
+      }).catch(() => {});
+    }
+    await conn.send('Browser.setWindowBounds', {
+      windowId: this._mainWindowId,
+      bounds: { ...this.savedBounds, windowState: 'normal' },
+    }).catch(() => {});
+  }
+
   /** 调到前台显示 */
   async front(): Promise<void> {
     if (this.opts.headless) return;
     await this.ensureMainWindow();
+    await this.stopFollow();
     if (!this.opts.helper || !this.pid) {
       this.setDisplay('normal');
       return;
@@ -746,8 +831,8 @@ export class ChromeProcess {
   async hide(): Promise<void> {
     if (this.opts.headless || !this.running()) return;
     if (!this.opts.helper || !this.pid) return;
-    // 收起前记下窗口位置，下次重启保持位置
-    if (this._mainWindowId !== null && this.conn?.isOpen()) {
+    // 收起前记下窗口位置，下次重启保持位置；跟随面板尺寸期间不覆盖用户保存的窗口尺寸
+    if (!this.following && this._mainWindowId !== null && this.conn?.isOpen()) {
       const b = await this.conn.send<{ bounds?: { left?: number; top?: number; width?: number; height?: number } }>('Browser.getWindowBounds', {
         windowId: this._mainWindowId,
       }).catch(() => null);
@@ -829,6 +914,7 @@ export class ChromeProcess {
     this._keepaliveTargetId = null;
     this._mainWindowId = null;
     this._mainHwnd = 0;
+    this.following = false;
     this.setDisplay(this.opts.headless ? 'headless' : 'closed');
     if (wasRunning) {
       for (const cb of [...this.exitListeners]) {

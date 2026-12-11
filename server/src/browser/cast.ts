@@ -39,6 +39,9 @@ export interface CastHost {
   cleanupUpload: (id: string) => void;
   onTabsChanged?: (tabs: CastTabItem[]) => void;
   onUrlChanged?: (url: string, targetId: string) => void;
+  onPanelSize?: (width: number, height: number) => void;
+  onPanelGone?: () => void;
+  onFrameViewport?: (width: number, height: number) => void;
 }
 
 interface TargetMeta {
@@ -204,6 +207,8 @@ export class Cast {
   private cdp: CdpConn | null = null;
   private cdpUnsubs: Array<() => void> = [];
   private clients = new Map<WebSocket, StreamView>();
+  private panelSizes = new Map<WebSocket, { width: number; height: number }>();
+  private lastViewport: { width: number; height: number } | null = null;
   private targets = new Map<string, TargetMeta>();
   private popupOpener = new Map<string, string>();
   private activeTargetId: string | null = null;
@@ -268,6 +273,7 @@ export class Cast {
     this.activeTargetId = null;
     this.overrideTargetId = null;
     this.targets.clear();
+    this.lastViewport = null;
     this.screencastOn = false;
     this.fetchOn = false;
     this.fileInterceptOn = false;
@@ -286,6 +292,10 @@ export class Cast {
 
   clientCount(): number {
     return this.clients.size;
+  }
+
+  lastFrameViewport(): { width: number; height: number } | null {
+    return this.lastViewport ? { ...this.lastViewport } : null;
   }
 
   currentTargetId(): string | null {
@@ -316,8 +326,13 @@ export class Cast {
   addClient(ws: WebSocket, view: StreamView): () => void {
     this.clients.set(ws, view);
     const cleanup = (): void => {
+      const wasFull = this.clients.get(ws) === 'full';
       if (!this.clients.delete(ws)) return;
+      this.panelSizes.delete(ws);
       void this.syncCapabilities();
+      if (wasFull && this.fullViewerCount() === 0) {
+        this.host.onPanelGone?.();
+      }
     };
     ws.once('close', cleanup);
     ws.once('error', cleanup);
@@ -334,7 +349,7 @@ export class Cast {
           return;
         }
         if (!m || typeof m !== 'object') return;
-        void this.handleClientMessage(m);
+        void this.handleClientMessage(m, ws);
       });
     }
 
@@ -373,6 +388,7 @@ export class Cast {
       } catch { /* ignore */ }
     }
     this.clients.clear();
+    this.panelSizes.clear();
   }
 
   /** 切换当前推流目标（null 回到主窗口活动标签；子代理目标时传入 childTargetId） */
@@ -629,6 +645,14 @@ export class Cast {
     const metadata = params.metadata ?? {};
     if (frameSessionId === null) return;
 
+    const meta = (metadata && typeof metadata === 'object' ? metadata : {}) as Record<string, unknown>;
+    const dw = Number(meta.deviceWidth);
+    const dh = Number(meta.deviceHeight);
+    if (Number.isFinite(dw) && Number.isFinite(dh) && dw > 0 && dh > 0) {
+      this.lastViewport = { width: Math.round(dw), height: Math.round(dh) };
+      this.host.onFrameViewport?.(this.lastViewport.width, this.lastViewport.height);
+    }
+
     if (this.fullViewerCount() === 0) {
       void this.cdp?.send('Page.screencastFrameAck', { sessionId: frameSessionId }, sid).catch(() => {});
       return;
@@ -844,10 +868,20 @@ export class Cast {
 
   // ───── 前端输入消息分发 ─────
 
-  private async handleClientMessage(m: Record<string, unknown>): Promise<void> {
+  private async handleClientMessage(m: Record<string, unknown>, ws: WebSocket): Promise<void> {
     const type = String(m.type ?? '');
     if (type === 'ack') {
       this.flushAck();
+      return;
+    }
+    if (type === 'panel_size') {
+      const w = Math.round(Number(m.width));
+      const h = Math.round(Number(m.height));
+      if (!Number.isFinite(w) || !Number.isFinite(h) || w < 100 || h < 100) return;
+      const width = Math.min(w, 7680);
+      const height = Math.min(h, 4320);
+      this.panelSizes.set(ws, { width, height });
+      this.host.onPanelSize?.(width, height);
       return;
     }
     const cdp = this.cdp;

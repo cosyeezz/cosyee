@@ -12,10 +12,16 @@ describe('Cast 推流与不可见原生界面处理', () => {
   let cdpSocket: WebSocket | null = null;
   let evalHandler: ((expr: string) => unknown) | null = null;
   let cast: Cast;
+  let panelSizes: Array<{ width: number; height: number }>;
+  let panelGoneCount: number;
+  let frameViewports: Array<{ width: number; height: number }>;
 
   beforeEach(async () => {
     serverSent = [];
     evalHandler = null;
+    panelSizes = [];
+    panelGoneCount = 0;
+    frameViewports = [];
     cdpWss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
     await new Promise<void>((r) => cdpWss.once('listening', r));
     cdpWss.on('connection', (ws) => {
@@ -48,6 +54,9 @@ describe('Cast 推流与不可见原生界面处理', () => {
       shouldInterceptFiles: () => true,
       consumeUploadFiles: () => ['C:/tmp/a.txt'],
       cleanupUpload: () => {},
+      onPanelSize: (width, height) => panelSizes.push({ width, height }),
+      onPanelGone: () => { panelGoneCount++; },
+      onFrameViewport: (width, height) => frameViewports.push({ width, height }),
     });
     await cast.bind(cdpConn);
   });
@@ -183,5 +192,47 @@ describe('Cast 推流与不可见原生界面处理', () => {
     expect(msgs.some((m) => m.type === 'cosyee_dismiss' && m.id === id3)).toBe(true);
 
     client.close();
+  });
+
+  it('state 客户端发 panel_size 无效；full 客户端上报触发 onPanelSize，最后一个 full 断开触发 onPanelGone', async () => {
+    const stateConn = await connectViewer('state');
+    stateConn.client.send(JSON.stringify({ type: 'panel_size', width: 420, height: 800 }));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(panelSizes).toEqual([]);
+
+    const full1 = await connectViewer('full');
+    const full2 = await connectViewer('full');
+
+    // 小于 100 忽略
+    full1.client.send(JSON.stringify({ type: 'panel_size', width: 80, height: 800 }));
+    // 合法尺寸触发回调（四舍五入）
+    full1.client.send(JSON.stringify({ type: 'panel_size', width: 420.4, height: 810.6 }));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(panelSizes).toEqual([{ width: 420, height: 811 }]);
+
+    // screencast 帧记录 lastFrameViewport 并回调 onFrameViewport
+    cdpSocket!.send(JSON.stringify({
+      method: 'Page.screencastFrame',
+      sessionId: 'S1',
+      params: { sessionId: 1, data: '', metadata: { deviceWidth: 484, deviceHeight: 811 } },
+    }));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(cast.lastFrameViewport()).toEqual({ width: 484, height: 811 });
+    expect(frameViewports).toEqual([{ width: 484, height: 811 }]);
+
+    // 断开第一个 full：还有另一个 full，不触发 onPanelGone
+    full1.client.close();
+    await new Promise((r) => setTimeout(r, 30));
+    expect(panelGoneCount).toBe(0);
+
+    // 断开最后一个 full：触发 onPanelGone（即使 state 还在）
+    full2.client.close();
+    await new Promise((r) => setTimeout(r, 30));
+    expect(panelGoneCount).toBe(1);
+
+    // 断开 state 不重复触发 onPanelGone
+    stateConn.client.close();
+    await new Promise((r) => setTimeout(r, 30));
+    expect(panelGoneCount).toBe(1);
   });
 });

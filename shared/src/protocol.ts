@@ -1131,7 +1131,9 @@ export type BrowserClientMsg =
   /** 取消选文件 */
   | { type: 'answer_file'; id: string; cancel: true }
   /** 选中的文件已逐个 POST /api/browser/file?profile=&id=&name= 上传完，服务端把这个 id 下的文件一起交给页面 */
-  | { type: 'answer_file'; id: string; done: true };
+  | { type: 'answer_file'; id: string; done: true }
+  /** 面板内容区尺寸（CSS px），服务端调整真实 Chrome 窗口使视口跟随 */
+  | { type: 'panel_size'; width: number; height: number };
 
 /** 抓取模式里鼠标悬停的元素（只用于画高亮框） */
 export interface BrowserHover {

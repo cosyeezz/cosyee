@@ -433,6 +433,11 @@ export class BrowserSession {
   private childBusy = false;
   private childAgain = false;
 
+  /** 前端 full 面板上报的最新内容区尺寸与跟随防抖/校准状态 */
+  private panelSize: { width: number; height: number } | null = null;
+  private panelSizeTimer: NodeJS.Timeout | null = null;
+  private pendingCalibrate: { width: number; height: number } | null = null;
+
   /** 文件上传暂存（按 fileChooser id 隔离，1 小时后自动清理） */
   private uploads = new Map<string, UploadEntry>();
 
@@ -449,11 +454,17 @@ export class BrowserSession {
       },
     });
 
-    this.chrome.onDisplayChange(() => {
+    this.chrome.onDisplayChange((d) => {
       this.broadcastState();
       void this.cast.syncFileIntercept();
+      if (d === 'front' || d === 'closed') {
+        this.cancelPanelFollowTimer();
+      } else if (this.panelSize && this.cast.fullViewerCount() > 0) {
+        this.schedulePanelFollow();
+      }
     });
     this.chrome.onExit(() => {
+      this.cancelPanelFollowTimer();
       this.cast.unbind();
       this.opts.disconnectRelay();
       if (this.picking) {
@@ -476,6 +487,9 @@ export class BrowserSession {
           this.opts.marks.track([{ targetId, url, title: this.last.title ?? '' }]);
         } catch { /* 写盘失败忽略 */ }
       },
+      onPanelSize: (w, h) => this.onPanelSize(w, h),
+      onPanelGone: () => this.onPanelGone(),
+      onFrameViewport: (w, h) => this.onFrameViewport(w, h),
     });
   }
 
@@ -604,16 +618,73 @@ export class BrowserSession {
     this.cast.broadcast(this.stateMessage(), false);
   }
 
+  private canFollowPanel(): boolean {
+    const d = this.chrome.display();
+    return d === 'hidden' || d === 'normal' || d === 'headless';
+  }
+
+  private cancelPanelFollowTimer(): void {
+    this.pendingCalibrate = null;
+    if (this.panelSizeTimer) {
+      clearTimeout(this.panelSizeTimer);
+      this.panelSizeTimer = null;
+    }
+  }
+
+  private onPanelSize(width: number, height: number): void {
+    this.panelSize = { width, height };
+    this.pendingCalibrate = null;
+    if (!this.canFollowPanel()) return;
+    this.schedulePanelFollow();
+  }
+
+  private schedulePanelFollow(delayMs = 200): void {
+    if (this.panelSizeTimer) clearTimeout(this.panelSizeTimer);
+    this.panelSizeTimer = setTimeout(() => {
+      this.panelSizeTimer = null;
+      void this.applyPanelSize();
+    }, delayMs);
+    this.panelSizeTimer.unref?.();
+  }
+
+  private async applyPanelSize(): Promise<void> {
+    const target = this.panelSize;
+    if (!target || this.cast.fullViewerCount() === 0 || !this.canFollowPanel() || !this.chrome.running()) return;
+    await this.chrome.followViewport(target.width, target.height, this.cast.lastFrameViewport()).catch(() => {});
+    if (this.panelSize === target && this.canFollowPanel() && this.cast.fullViewerCount() > 0) {
+      this.pendingCalibrate = { width: target.width, height: target.height };
+    }
+  }
+
+  private onFrameViewport(vw: number, vh: number): void {
+    const target = this.pendingCalibrate;
+    if (!target) return;
+    this.pendingCalibrate = null;
+    if (this.cast.fullViewerCount() === 0 || !this.canFollowPanel() || !this.chrome.running()) return;
+    if (Math.abs(vw - target.width) <= 2 && Math.abs(vh - target.height) <= 2) return;
+    void this.chrome.followViewport(target.width, target.height, { width: vw, height: vh }).catch(() => {});
+  }
+
+  private onPanelGone(): void {
+    this.panelSize = null;
+    this.cancelPanelFollowTimer();
+    void this.chrome.stopFollow().catch(() => {});
+  }
+
   /** 切换 Chrome 窗口前后台（仅本机允许） */
   async display(action: 'front' | 'hide'): Promise<void> {
     if (this.opts.headless) {
       throw new HttpError(409, '当前主机没有桌面环境，只能以无界面模式运行');
     }
     if (action === 'front') {
+      this.cancelPanelFollowTimer();
       await this.ensureStarted();
       await this.chrome.front();
     } else {
       if (this.chrome.running()) await this.chrome.hide();
+      if (this.panelSize && this.cast.fullViewerCount() > 0 && this.canFollowPanel()) {
+        this.schedulePanelFollow();
+      }
     }
     this.broadcastState();
     await this.cast.syncFileIntercept();
@@ -1298,6 +1369,8 @@ export class BrowserSession {
     this.aiCaller = undefined;
     this.picking = false;
     this.pickPrevDisplay = null;
+    this.cancelPanelFollowTimer();
+    if (!opts?.keepClients) this.panelSize = null;
     this.stopChildPoll();
 
     // 唤醒所有等待控制权的 AI 请求

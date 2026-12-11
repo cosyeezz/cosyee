@@ -260,4 +260,116 @@ describe('ChromeProcess', () => {
 
     await cp.close();
   });
+
+  it('followViewport 跟随期间 hide() 不污染 savedBounds，front() 先恢复 savedBounds 再调前台', async () => {
+    wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+    await new Promise<void>((r) => wss!.once('listening', r));
+    const port = (wss.address() as AddressInfo).port;
+    const wsUrl = `ws://127.0.0.1:${port}/devtools/browser/follow-bounds`;
+
+    const proc = new EventEmitter() as ChildProcess & { pid: number; kill: () => boolean };
+    proc.pid = 54322;
+    proc.kill = () => { proc.emit('exit', 0, null); return true; };
+
+    let curBounds = { left: 100, top: 80, width: 1280, height: 860, windowState: 'normal' };
+    const events: string[] = [];
+    const setBoundsCalls: Array<Record<string, unknown>> = [];
+
+    wss.on('connection', (ws) => {
+      ws.on('message', (data) => {
+        const m = JSON.parse(String(data)) as { id: number; method: string; params?: Record<string, unknown> };
+        if (m.method === 'Target.getTargets') {
+          ws.send(JSON.stringify({ id: m.id, result: { targetInfos: [{ targetId: 'T1', type: 'page', url: 'about:blank' }] } }));
+        } else if (m.method === 'Browser.getWindowForTarget') {
+          ws.send(JSON.stringify({ id: m.id, result: { windowId: 1, bounds: curBounds } }));
+        } else if (m.method === 'Browser.getWindowBounds') {
+          ws.send(JSON.stringify({ id: m.id, result: { bounds: curBounds } }));
+        } else if (m.method === 'Browser.setWindowBounds') {
+          const b = (m.params?.bounds ?? {}) as Record<string, unknown>;
+          setBoundsCalls.push(b);
+          events.push(`setBounds:${b.width ?? ''}x${b.height ?? ''}`);
+          curBounds = {
+            left: typeof b.left === 'number' ? b.left : curBounds.left,
+            top: typeof b.top === 'number' ? b.top : curBounds.top,
+            width: typeof b.width === 'number' ? b.width : curBounds.width,
+            height: typeof b.height === 'number' ? b.height : curBounds.height,
+            windowState: typeof b.windowState === 'string' ? b.windowState : curBounds.windowState,
+          };
+          ws.send(JSON.stringify({ id: m.id, result: {} }));
+        } else if (m.method === 'Target.createTarget') {
+          ws.send(JSON.stringify({ id: m.id, result: { targetId: 'KEEPALIVE1' } }));
+        } else if (m.method === 'Browser.close') {
+          ws.send(JSON.stringify({ id: m.id, result: {} }));
+          setTimeout(() => proc.emit('exit', 0, null), 10);
+        } else {
+          ws.send(JSON.stringify({ id: m.id, result: {} }));
+        }
+      });
+    });
+
+    const base = mockHelper();
+    const helper: WindowHelperLike = {
+      ...base.helper,
+      front: async (pid, hwnd) => {
+        events.push('helper.front');
+        return base.helper.front(pid, hwnd);
+      },
+      hide: async (pid) => {
+        events.push('helper.hide');
+        return base.helper.hide(pid);
+      },
+    };
+
+    cp = new ChromeProcess({
+      profileId: 'default',
+      profileDir: path.join(dir, 'p-follow'),
+      dataDir: dir,
+      helper,
+      headless: false,
+      deps: {
+        findChrome: () => 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+        freePort: async () => port,
+        spawn: (() => proc) as unknown as typeof import('node:child_process').spawn,
+        fetch: vi.fn(async () => ({ ok: true, json: async () => ({ webSocketDebuggerUrl: wsUrl }) })) as unknown as typeof fetch,
+        platform: 'win32',
+        sleep: async () => {},
+        readChromeVersion: () => '140.0.0.0',
+      },
+    });
+
+    await cp.ensure();
+    const statePath = path.join(dir, 'chrome', 'default.json');
+    const savedBefore = JSON.parse(fs.readFileSync(statePath, 'utf8')).bounds;
+    expect(savedBefore).toEqual({ left: 100, top: 80, width: 1280, height: 860 });
+
+    // 跟随竖屏面板：外框 1280x860，视口 1264x772 → dx=16, dy=88 → 目标外框 416x888
+    await cp.followViewport(400, 800, { width: 1264, height: 772 });
+    expect(cp.isFollowing()).toBe(true);
+    expect(curBounds.width).toBe(416);
+    expect(curBounds.height).toBe(888);
+
+    // 跟随期间 hide() 不应把 416x888 写进 savedBounds
+    await cp.hide();
+    const savedAfterHide = JSON.parse(fs.readFileSync(statePath, 'utf8')).bounds;
+    expect(savedAfterHide).toEqual({ left: 100, top: 80, width: 1280, height: 860 });
+
+    // front() 应先恢复 savedBounds (1280x860) 再调 helper.front
+    events.length = 0;
+    await cp.front();
+    expect(cp.isFollowing()).toBe(false);
+    expect(curBounds.width).toBe(1280);
+    expect(curBounds.height).toBe(860);
+    const restoreIdx = events.indexOf('setBounds:1280x860');
+    const frontIdx = events.indexOf('helper.front');
+    expect(restoreIdx).toBeGreaterThanOrEqual(0);
+    expect(frontIdx).toBeGreaterThan(restoreIdx);
+
+    // 停止跟随后，用户自己在前台调整窗口并 hide()，应保存新尺寸
+    curBounds = { left: 120, top: 90, width: 1100, height: 750, windowState: 'normal' };
+    await cp.hide();
+    const savedAfterUserHide = JSON.parse(fs.readFileSync(statePath, 'utf8')).bounds;
+    expect(savedAfterUserHide).toEqual({ left: 120, top: 90, width: 1100, height: 750 });
+
+    await cp.close();
+  });
 });
