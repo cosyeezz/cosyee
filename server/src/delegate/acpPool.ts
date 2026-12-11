@@ -3,6 +3,7 @@
 // 各 CLI 差异通过 AcpFlavor 注入（启动参数/env、session/new 附加参数、会话配置钩子、权限应答、模型解析、用量适配器、认证/重试判定等）。
 import { type ChildProcess, spawn as nodeSpawn } from 'node:child_process';
 import path from 'node:path';
+import { scheduler } from '../scheduler/index.js';
 import type { CachePoint, DelegateModelList, SubagentAvailability } from '@cosyee/shared';
 import { DEFAULT_ID } from '../accounts/index.js';
 import { killTree, killTreeSync, spawnSpec } from '../claude/bin.js';
@@ -805,12 +806,15 @@ type PromptOutcome =
   | { kind: 'stuck'; returned: boolean; reason: WatchdogReason; toolCalls: number; rejected: string[] }
   | { kind: 'crashed'; error: Error; toolCalls: number };
 
+let poolSequence = 0;
+
 export class AcpPool {
   readonly flavor: AcpFlavor;
   private readonly buckets = new Map<string, CwdPool>();
   /** 按 cwd（不含账号）统计的保活引用计数：切账号后新账号的桶也被保活，旧账号的桶按空闲时间正常回收 */
   private readonly cwdHolds = new Map<string, number>();
-  private timer: ReturnType<typeof setInterval> | null = null;
+  private readonly poolSequence = ++poolSequence;
+  private sweepJob: string | null = null;
   private readonly spawn: typeof nodeSpawn;
   private readonly kill: (pid: number) => void;
   private readonly now: () => number;
@@ -1143,15 +1147,24 @@ export class AcpPool {
   }
 
   private startTimer(): void {
-    if (this.timer) return;
-    this.timer = setInterval(() => this.sweep(), this.sweepMs);
-    this.timer.unref?.();
+    if (this.sweepJob) return;
+    const pool = `${this.flavor.id}-${this.poolSequence}`;
+    this.sweepJob = scheduler.upsertKeyed({
+      id: 'delegate.acp.pool-sweep',
+      owner: `pool:${pool}`,
+      title: `${this.flavor.label} 委派进程池回收`,
+      group: 'delegate',
+      lane: 'memory',
+      cost: 'low',
+      schedule: { kind: 'interval', everyMs: this.sweepMs },
+      run: () => this.sweep(),
+    }, pool);
   }
 
   private stopTimer(): void {
-    if (!this.timer) return;
-    clearInterval(this.timer);
-    this.timer = null;
+    if (!this.sweepJob) return;
+    scheduler.unregister(this.sweepJob);
+    this.sweepJob = null;
   }
 
   /** 读进程内已缓存的模型列表（不起进程不联网） */
@@ -1538,6 +1551,7 @@ export class AcpPool {
         : null;
     let gotFirst = false;
     let wdTimer: ReturnType<typeof setTimeout> | undefined;
+    const watchdogId = `delegate.acp.watchdog:${this.poolSequence}:${sid}`;
     let fireWd!: (reason: WatchdogReason) => void;
     const wdPromise = new Promise<{ t: 'stuck'; reason: WatchdogReason }>((r) => {
       fireWd = (reason) => r({ t: 'stuck', reason });
@@ -1546,12 +1560,21 @@ export class AcpPool {
       if (wdTimer !== undefined) {
         clearTimeout(wdTimer);
         wdTimer = undefined;
+        scheduler.unobserve(watchdogId);
       }
     };
     const armWd = (ms: number, reason: WatchdogReason) => {
       clearWd();
+      scheduler.observe({
+        id: watchdogId,
+        owner: `session:${sid}`,
+        title: `${this.flavor.label} 委派运行看门狗`,
+        group: 'delegate',
+        note: '首包、输出与工具停滞超时，停服排空时继续生效',
+      });
       wdTimer = setTimeout(() => {
         wdTimer = undefined;
+        scheduler.unobserve(watchdogId);
         fireWd(reason);
       }, ms);
     };

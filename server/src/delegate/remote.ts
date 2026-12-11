@@ -2,6 +2,7 @@
 // A 侧通过 Mailbox 向 B 投递 task.new / task.append / task.cancel，等待 B 通过信箱回传 task.status / task.result；
 // 拿到 B 的 sessionId / msgId 后用现有 WS 订阅 + ClaudeStreamTranslator 尽力而为推送实时进度（断线不影响结果）。
 import { randomUUID } from 'node:crypto';
+import { scheduler } from '../scheduler/index.js';
 import type { ClientMsg, CollabInfo, DelegateModelList, ServerMsg } from '@cosyee/shared';
 import { WebSocket, type RawData } from 'ws';
 import {
@@ -335,16 +336,16 @@ export class RemoteBackend implements DelegateBackend {
       let turnStarted = false;
       let reportedModel = false;
       let ws: WebSocket | null = null;
-      let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+      let reconnectJob: string | null = null;
       let reconnectAttempt = 0;
 
       let translator = new ClaudeStreamTranslator();
       const usage = o.onUsage ? new ClaudeUsageAdapter() : null;
 
       const clearTimers = () => {
-        if (reconnectTimer) {
-          clearTimeout(reconnectTimer);
-          reconnectTimer = null;
+        if (reconnectJob) {
+          scheduler.unregister(reconnectJob);
+          reconnectJob = null;
         }
       };
 
@@ -474,11 +475,19 @@ export class RemoteBackend implements DelegateBackend {
         if (settled || !sessionId) return;
         const delay = this.backoffMs[Math.min(reconnectAttempt, this.backoffMs.length - 1)] ?? 60_000;
         reconnectAttempt += 1;
-        reconnectTimer = setTimeout(() => {
-          reconnectTimer = null;
-          if (!settled) ensureProgressWs();
-        }, delay);
-        reconnectTimer.unref?.();
+        reconnectJob = scheduler.upsertKeyed({
+          id: 'delegate.remote.ws-reconnect',
+          owner: `delegate:${taskId}`,
+          title: '远端委派进度连接重连',
+          group: 'delegate',
+          lane: 'network',
+          cost: 'low',
+          schedule: { kind: 'delay', delayMs: Math.max(1, delay) },
+          run: () => {
+            clearTimers();
+            if (!settled) ensureProgressWs();
+          },
+        }, key);
       };
 
       const ensureProgressWs = () => {

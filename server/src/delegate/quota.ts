@@ -22,6 +22,8 @@
 // 记录有变化（含到期失效）会通知订阅者，server.ts 据此广播 subagents.changed 让界面刷新。
 import type { AgyQuota } from '@cosyee/shared';
 
+import { scheduler } from '../scheduler/index.js';
+
 /** 整个账号 */
 export const WHOLE_ACCOUNT = '*';
 /** 解析不出重置时间时记录多久失效 */
@@ -124,6 +126,8 @@ export interface QuotaMemoryOptions {
   now?: () => number;
 }
 
+let quotaScheduleSequence = 0;
+
 export class QuotaMemory {
   private readonly now: () => number;
   private readonly entries = new Map<string, QuotaEntry>();
@@ -134,7 +138,7 @@ export class QuotaMemory {
   /** agy 各池最近一次成功跑完的时间：不比它晚采集的额度快照不能再把这个池记成用完 */
   private readonly successAt = new Map<string, number>();
   private readonly listeners = new Set<() => void>();
-  private expiryTimer: NodeJS.Timeout | null = null;
+  private readonly expiryJobId = `delegate.quota-expiry:${++quotaScheduleSequence}`;
 
   constructor(opts: QuotaMemoryOptions = {}) {
     this.now = opts.now ?? Date.now;
@@ -178,17 +182,25 @@ export class QuotaMemory {
 
   /** 有订阅者时给最早到期的记录定个时：到点没人查询也能通知界面 */
   private armExpiry(): void {
-    if (this.expiryTimer) clearTimeout(this.expiryTimer);
-    this.expiryTimer = null;
-    if (!this.listeners.size || !this.entries.size) return;
+    if (!this.listeners.size || !this.entries.size) {
+      scheduler.unregister(this.expiryJobId);
+      return;
+    }
     let next = Infinity;
     for (const e of this.entries.values()) next = Math.min(next, e.expiresAt);
     const delay = Math.min(2_147_000_000, Math.max(1000, next - this.now()));
-    this.expiryTimer = setTimeout(() => {
-      this.expiryTimer = null;
-      if (!this.prune()) this.armExpiry();
-    }, delay);
-    this.expiryTimer.unref?.();
+    scheduler.register({
+      id: this.expiryJobId,
+      owner: 'delegate:quota',
+      title: '委派额度记录到期',
+      group: 'delegate',
+      lane: 'memory',
+      cost: 'low',
+      schedule: { kind: 'once', at: Date.now() + delay },
+      run: () => {
+        if (!this.prune()) this.armExpiry();
+      },
+    });
   }
 
   /** 删掉到期的记录；删了返回 true（并通知订阅者） */

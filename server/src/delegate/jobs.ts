@@ -65,6 +65,7 @@ import { type DelegateIdRecord, type DelegateIndexEntry, extractTranscriptSummar
 import { isErrorReply } from './replyCheck.js';
 import { accountCandidates, groupLabel, modelForAccount, type RouteDeps } from './routes.js';
 import type { MentionedSkill } from '../skillMention.js';
+import { scheduler } from '../scheduler/index.js';
 import { mcpServersFor, readMainMcpServers, type SyncedMcp } from './mcpSync.js';
 import { injectSkills, missingMcp, resolveDelegateSkills, syncedMcpNames } from './skillInject.js';
 import {
@@ -914,6 +915,7 @@ interface Job {
   warned: Set<DelegateWarnKind>;
   /** 拿到工作区名额、开始运行的时间 */
   runningSince: number;
+  watchdogObservation?: string;
   warnTimer: ReturnType<typeof setTimeout> | null;
   longJobTimer: ReturnType<typeof setTimeout> | null;
   silentTimer: ReturnType<typeof setTimeout> | null;
@@ -2612,6 +2614,14 @@ export class DelegateJobs {
         job.maxTimer = setTimeout(() => this.stopJob(job, 'timeout'), this.maxJobMs);
         job.maxTimer.unref?.();
       }
+      job.watchdogObservation = `delegate.job.watchdog:${job.toolUseId}`;
+      scheduler.observe({
+        id: job.watchdogObservation,
+        owner: `delegate:${job.conversationId || job.toolUseId}`,
+        title: '委派任务运行与收尾看门狗',
+        group: 'delegate',
+        note: '运行时限、无输出告警和收尾倒计时在停服排空期间继续生效',
+      });
       job.runningSince = this.now();
       job.warnTimer = setTimeout(() => {
         job.warnTimer = null;
@@ -4516,6 +4526,10 @@ export class DelegateJobs {
   }
 
   private clearTimers(job: Job): void {
+    if (job.watchdogObservation) {
+      scheduler.unobserve(job.watchdogObservation);
+      job.watchdogObservation = undefined;
+    }
     if (job.maxTimer) clearTimeout(job.maxTimer);
     if (job.tailTimer) clearTimeout(job.tailTimer);
     if (job.steerTimer) clearTimeout(job.steerTimer);

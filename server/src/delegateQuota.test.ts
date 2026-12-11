@@ -1,5 +1,6 @@
 // 委派路线的额度记忆：报错 / 事件 / 快照解析、失效、agy 模型族分池，以及路线选择据此跳过类型自己的路线。
 import { describe, expect, it, vi } from 'vitest';
+import { scheduler } from './scheduler/index.js';
 import { DEFAULT_SUBAGENTS, type AgyQuota, type SubagentAvailability, type SubagentConfig } from '@cosyee/shared';
 import type { DelegateBackend } from './delegate/backend.js';
 import {
@@ -353,8 +354,9 @@ describe('QuotaMemory', () => {
     expect(gemini()).not.toBeNull();
   });
 
-  it('subscribe：有实质变化才通知并按间隔合并；重复记录不通知；到期自动通知；退订后不再回调', () => {
+  it('subscribe：有实质变化才通知并按间隔合并；重复记录不通知；到期自动通知；退订后不再回调', async () => {
     vi.useFakeTimers({ now: T0 });
+    scheduler.startForTest();
     try {
       const q = new QuotaMemory();
       let n = 0;
@@ -380,6 +382,7 @@ describe('QuotaMemory', () => {
       vi.advanceTimersByTime(QUOTA_UNKNOWN_RESET_MS + 2000);
       expect(n).toBe(3);
     } finally {
+      await scheduler.shutdown();
       vi.useRealTimers();
     }
   });

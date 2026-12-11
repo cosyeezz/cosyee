@@ -5,6 +5,7 @@
 import { redactSecrets } from './jsonRpc.js';
 import { spawn as nodeSpawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { scheduler } from '../scheduler/index.js';
 import {
   ALIAS_ORDER,
   claudeModelDisplayName,
@@ -897,7 +898,10 @@ export class ClaudeBackend implements DelegateBackend {
       let reportedModel = false;
       let exitGraceTimer: ReturnType<typeof setTimeout> | null = null;
       let resultGraceTimer: ReturnType<typeof setTimeout> | null = null;
-      let idleTimer: ReturnType<typeof setTimeout> | null = null;
+      const runKey = o.taskId ?? o.sessionId ?? randomUUID();
+      let idleJob: string | null = null;
+      let idleDeadline = 0;
+      let idleWithTools = false;
       const runningTools = new Set<string>();
       let proc: ReturnType<typeof nodeSpawn> | null = null;
       const translator = new ClaudeStreamTranslator();
@@ -942,9 +946,9 @@ export class ClaudeBackend implements DelegateBackend {
           clearTimeout(resultGraceTimer);
           resultGraceTimer = null;
         }
-        if (idleTimer) {
-          clearTimeout(idleTimer);
-          idleTimer = null;
+        if (idleJob) {
+          scheduler.unregister(idleJob);
+          idleJob = null;
         }
         removePrivateSettings(settingsFile);
         settingsFile = null;
@@ -1011,27 +1015,41 @@ export class ClaudeBackend implements DelegateBackend {
       /** 有输出就重新计时：长时间没有任何输出（API 重试也会有 system 事件）就杀掉进程按无响应结束 */
       const armIdle = () => {
         if (settled) return;
-        if (idleTimer) clearTimeout(idleTimer);
-        const tools = runningTools.size > 0;
-        const ms = tools ? Math.max(this.toolIdleMs, this.idleOutputMs) : this.idleOutputMs;
-        idleTimer = setTimeout(() => {
-          idleTimer = null;
-          if (settled) return;
-          if (proc?.pid) {
-            try {
-              this.killFn(proc.pid);
-            } catch { /* ignore */ }
-          }
-          finishAccountOnce();
-          const span = ms >= 60_000 ? `${Math.round(ms / 60_000)} 分钟内` : `${Math.max(1, Math.round(ms / 1000))}s 内`;
-          const sid = translator.sessionId ?? o.sessionId;
-          done(() =>
-            reject(
-              new BackendError(`委派任务无响应（${tools ? '有工具调用一直没结束，' : ''}${span}没有任何输出），可以用 conversation_id 重试`, sid || undefined, account.id),
-            ),
-          );
-        }, ms);
-        idleTimer.unref?.();
+        idleWithTools = runningTools.size > 0;
+        const ms = idleWithTools ? Math.max(this.toolIdleMs, this.idleOutputMs) : this.idleOutputMs;
+        const delayMs = Math.max(1, ms);
+        idleDeadline = Date.now() + delayMs;
+        if (idleJob) {
+          scheduler.reschedule(idleJob, { kind: 'delay', delayMs });
+          return;
+        }
+        idleJob = scheduler.upsertKeyed({
+          id: 'delegate.claude.run.watchdog',
+          owner: `delegate:${runKey}`,
+          title: 'Claude 委派运行看门狗',
+          group: 'delegate',
+          lane: 'memory',
+          cost: 'low',
+          critical: true,
+          schedule: { kind: 'delay', delayMs },
+          run: (ctx) => {
+            if (settled || ctx.now() < idleDeadline) return;
+            if (proc?.pid) {
+              try {
+                this.killFn(proc.pid);
+              } catch { /* ignore */ }
+            }
+            finishAccountOnce();
+            const ms = idleWithTools ? Math.max(this.toolIdleMs, this.idleOutputMs) : this.idleOutputMs;
+            const span = ms >= 60_000 ? `${Math.round(ms / 60_000)} 分钟内` : `${Math.max(1, Math.round(ms / 1000))}s 内`;
+            const sid = translator.sessionId ?? o.sessionId;
+            done(() =>
+              reject(
+                new BackendError(`委派任务无响应（${idleWithTools ? '有工具调用一直没结束，' : ''}${span}没有任何输出），可以用 conversation_id 重试`, sid || undefined, account.id),
+              ),
+            );
+          },
+        }, `${runKey}:${randomUUID()}`);
       };
 
       const armResultGrace = (reason: string) => {
@@ -1229,7 +1247,9 @@ export class ClaudeBackend implements DelegateBackend {
       let resultText = '';
       let exitGraceTimer: ReturnType<typeof setTimeout> | null = null;
       let resultGraceTimer: ReturnType<typeof setTimeout> | null = null;
-      let idleTimer: ReturnType<typeof setTimeout> | null = null;
+      const runKey = o.sessionId;
+      let idleJob: string | null = null;
+      let idleDeadline = 0;
       let proc: ReturnType<typeof nodeSpawn> | null = null;
       const splitter = new LineSplitter();
 
@@ -1272,9 +1292,9 @@ export class ClaudeBackend implements DelegateBackend {
           clearTimeout(resultGraceTimer);
           resultGraceTimer = null;
         }
-        if (idleTimer) {
-          clearTimeout(idleTimer);
-          idleTimer = null;
+        if (idleJob) {
+          scheduler.unregister(idleJob);
+          idleJob = null;
         }
         removePrivateSettings(settingsFile);
         settingsFile = null;
@@ -1326,21 +1346,34 @@ export class ClaudeBackend implements DelegateBackend {
 
       const armIdle = () => {
         if (settled) return;
-        if (idleTimer) clearTimeout(idleTimer);
         const ms = this.idleOutputMs;
-        idleTimer = setTimeout(() => {
-          idleTimer = null;
-          if (settled) return;
-          if (proc?.pid) {
-            try {
-              this.killFn(proc.pid);
-            } catch { /* ignore */ }
-          }
-          finishAccountOnce();
-          const span = ms >= 60_000 ? `${Math.round(ms / 60_000)} 分钟内` : `${Math.max(1, Math.round(ms / 1000))}s 内`;
-          done(() => resolve({ ok: false, detail: `Claude 压缩无响应（${span}没有任何输出）` }));
-        }, ms);
-        idleTimer.unref?.();
+        const delayMs = Math.max(1, ms);
+        idleDeadline = Date.now() + delayMs;
+        if (idleJob) {
+          scheduler.reschedule(idleJob, { kind: 'delay', delayMs });
+          return;
+        }
+        idleJob = scheduler.upsertKeyed({
+          id: 'delegate.claude.compact.watchdog',
+          owner: `session:${runKey}`,
+          title: 'Claude 委派压缩看门狗',
+          group: 'delegate',
+          lane: 'memory',
+          cost: 'low',
+          critical: true,
+          schedule: { kind: 'delay', delayMs },
+          run: (ctx) => {
+            if (settled || ctx.now() < idleDeadline) return;
+            if (proc?.pid) {
+              try {
+                this.killFn(proc.pid);
+              } catch { /* ignore */ }
+            }
+            finishAccountOnce();
+            const span = ms >= 60_000 ? `${Math.round(ms / 60_000)} 分钟内` : `${Math.max(1, Math.round(ms / 1000))}s 内`;
+            done(() => resolve({ ok: false, detail: `Claude 压缩无响应（${span}没有任何输出）` }));
+          },
+        }, `${runKey}:${randomUUID()}`);
       };
 
       const armResultGrace = (reason: string) => {

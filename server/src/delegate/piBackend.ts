@@ -9,6 +9,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { scheduler } from '../scheduler/index.js';
 import type { spawn as nodeSpawn } from 'node:child_process';
 import { DELEGATE_EFFORTS, type DelegateEffort, type DelegateModel, type DelegateModelList, type SubagentAvailability } from '@cosyee/shared';
 import type { Json } from '../transcript.js';
@@ -559,7 +560,7 @@ export class PiBackend implements DelegateBackend {
       }, this.abortGraceMs);
       abortTimer.unref?.();
     };
-    let idleTimer: NodeJS.Timeout | null = null;
+    let idleJob: string | null = null;
     // 发 prompt 之前被停止：不用等 get_state 超时
     let rejectEarly: ((e: Error) => void) | null = null;
     const earlyAbort = new Promise<never>((_, rej) => (rejectEarly = rej));
@@ -612,12 +613,21 @@ export class PiBackend implements DelegateBackend {
       }
 
       if (this.idleTimeoutMs > 0) {
-        idleTimer = setInterval(() => {
-          if (this.now() - lastActivity > this.idleTimeoutMs) {
-            proc.dispose();
-          }
-        }, Math.min(30_000, this.idleTimeoutMs));
-        idleTimer.unref?.();
+        const period = Math.min(30_000, this.idleTimeoutMs);
+        idleJob = scheduler.upsertKeyed({
+          id: 'delegate.pi.idle-watchdog',
+          owner: `session:${sessionId}`,
+          title: 'Pi 委派运行看门狗',
+          group: 'delegate',
+          lane: 'memory',
+          cost: 'low',
+          critical: true,
+          schedule: { kind: 'delay', delayMs: period },
+          run: (ctx) => {
+            if (this.now() - lastActivity > this.idleTimeoutMs) proc.dispose();
+            ctx.setNextAt(ctx.now() + period);
+          },
+        }, `${sessionId}:${randomUUID()}`);
       }
       const exit = proc.exited.then(() => 'exit' as const);
       const which = await Promise.race([settled.then(() => 'settled' as const), exit, abortGiveUp]);
@@ -681,7 +691,7 @@ export class PiBackend implements DelegateBackend {
         if (set.size === 0) this.activeAborters.delete(account.id);
       }
       if (abortTimer) clearTimeout(abortTimer);
-      if (idleTimer) clearInterval(idleTimer);
+      if (idleJob) scheduler.unregister(idleJob);
       proc.dispose();
       release();
     }

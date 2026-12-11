@@ -3,6 +3,7 @@
 // 用「首次输出看门狗 + 空闲看门狗 + 崩溃重试一次」兜底。线路层是 jsonRpc.ts，事件翻译是 codexEvents.ts。
 import { type ChildProcess, spawn as nodeSpawn } from 'node:child_process';
 import path from 'node:path';
+import { scheduler } from '../scheduler/index.js';
 import { EMPTY_DELEGATE_TUNING, contextWindowOf, tunedDenyList, type DelegateModelList, type DelegateTuning, type SubagentAvailability } from '@cosyee/shared';
 import { BROWSER_CALLER_ENV, browserCallerOf, newProcessCaller, releaseBrowserCallerId } from '../browser/caller.js';
 import { codexAccountArgs, codexAccountEnv, ensureCodexHome } from '../accounts/codex-env.js';
@@ -653,10 +654,13 @@ interface Choice {
 
 // ───────────── 池 ─────────────
 
+let poolSequence = 0;
+
 export class CodexPool {
   private readonly buckets = new Map<string, CwdPool>();
   private readonly cwdHolds = new Map<string, number>();
-  private timer: ReturnType<typeof setInterval> | null = null;
+  private readonly poolSequence = ++poolSequence;
+  private sweepJob: string | null = null;
   private readonly spawn: typeof nodeSpawn;
   private readonly kill: (pid: number) => void;
   private readonly now: () => number;
@@ -950,15 +954,24 @@ export class CodexPool {
   }
 
   private startTimer(): void {
-    if (this.timer) return;
-    this.timer = setInterval(() => this.sweep(), this.sweepMs);
-    this.timer.unref?.();
+    if (this.sweepJob) return;
+    const pool = `codex-${this.poolSequence}`;
+    this.sweepJob = scheduler.upsertKeyed({
+      id: 'delegate.codex.pool-sweep',
+      owner: `pool:${pool}`,
+      title: 'Codex 委派进程池回收',
+      group: 'delegate',
+      lane: 'memory',
+      cost: 'low',
+      schedule: { kind: 'interval', everyMs: this.sweepMs },
+      run: () => this.sweep(),
+    }, pool);
   }
 
   private stopTimer(): void {
-    if (!this.timer) return;
-    clearInterval(this.timer);
-    this.timer = null;
+    if (!this.sweepJob) return;
+    scheduler.unregister(this.sweepJob);
+    this.sweepJob = null;
   }
 
   // ── 模型 / 账号读取 ──
@@ -1260,6 +1273,7 @@ export class CodexPool {
 
     let gotFirst = false;
     let wdTimer: ReturnType<typeof setTimeout> | undefined;
+    const watchdogId = `delegate.codex.watchdog:${this.poolSequence}:${tid}`;
     let fireWd!: (reason: WatchdogReason) => void;
     const wdPromise = new Promise<{ t: 'stuck'; reason: WatchdogReason }>((r) => {
       fireWd = (reason) => r({ t: 'stuck', reason });
@@ -1268,12 +1282,21 @@ export class CodexPool {
       if (wdTimer !== undefined) {
         clearTimeout(wdTimer);
         wdTimer = undefined;
+        scheduler.unobserve(watchdogId);
       }
     };
     const armWd = (ms: number, reason: WatchdogReason) => {
       clearWd();
+      scheduler.observe({
+        id: watchdogId,
+        owner: `session:${tid}`,
+        title: 'Codex 委派运行看门狗',
+        group: 'delegate',
+        note: '首包、输出与工具停滞超时，停服排空时继续生效',
+      });
       wdTimer = setTimeout(() => {
         wdTimer = undefined;
+        scheduler.unobserve(watchdogId);
         fireWd(reason);
       }, ms);
     };
