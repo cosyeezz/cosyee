@@ -1,0 +1,249 @@
+/* 输入框上方的「讨论定稿」横条：与 PromptPanel / CallBar 同层，体量轻，不抢输入框注意力。
+ * 胶囊薄玻璃底 + 发丝边，来源用行首圆点区分（模型中性 / 纠正琥珀 / 手动绿）；
+ * 展开卡片是 portal 到 body 的 fixed 浮层，不挤压布局。动效只认 data-motion="reduce"。 */
+
+.cz-dstrip {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--sp-2);
+  margin: 0 0 var(--sp-2);
+  min-width: 0;
+}
+
+/* 行首说明：一个小圆点 + 「定稿」二字，弱到不抢视线 */
+.cz-dstrip__lead {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  white-space: nowrap;
+  user-select: none;
+}
+.cz-dstrip__lead-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: currentColor;
+  opacity: .7;
+}
+
+/* 两行流式排列；换掉默认的 ol 缩进 */
+.cz-dstrip__list {
+  /* 按内容宽度收缩：条数少时「还有 N 条」紧跟在最后一行末尾，不甩到最右 */
+  flex: 0 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-content: flex-start;
+  gap: 4px 6px;
+  max-height: calc(26px * 2 + 6px);
+  overflow: hidden;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.cz-dstrip__list.is-expanded {
+  max-height: min(30vh, 220px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.cz-dstrip__chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  height: 26px;
+  padding: 0 10px 0 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-pill);
+  background: color-mix(in srgb, var(--mat-pop) 70%, transparent);
+  -webkit-backdrop-filter: var(--mat-blur);
+  backdrop-filter: var(--mat-blur);
+  color: var(--text-2);
+  font: inherit;
+  font-size: var(--fs-xs);
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+.cz-dstrip__chip:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
+  color: var(--text);
+}
+.cz-dstrip__chip.is-open {
+  border-color: var(--border-strong);
+  background: var(--bg-active);
+  color: var(--text);
+}
+.cz-dstrip__chip:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+/* 来源圆点 */
+.cz-dstrip__dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--text-3);
+}
+.cz-dstrip__chip.is-correction .cz-dstrip__dot { background: var(--warn); }
+.cz-dstrip__chip.is-user .cz-dstrip__dot { background: var(--ok); }
+
+.cz-dstrip__n {
+  flex: none;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+.cz-dstrip__chip:hover .cz-dstrip__n,
+.cz-dstrip__chip.is-open .cz-dstrip__n { color: var(--text-3); }
+
+.cz-dstrip__text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 320px;
+}
+
+/* 「还有 N 条」/「收起」 */
+.cz-dstrip__more {
+  flex: none;
+  height: 26px;
+  padding: 0 var(--sp-2);
+  border: 0;
+  border-radius: var(--r-pill);
+  background: transparent;
+  color: var(--text-3);
+  font: inherit;
+  font-size: var(--fs-xs);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.cz-dstrip__more:hover { color: var(--text); background: var(--bg-hover); }
+.cz-dstrip__more:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
+
+/* 触屏：热区提到 36px（视觉仍小，用透明边框撑开） */
+@media (pointer: coarse) {
+  .cz-dstrip__chip,
+  .cz-dstrip__more {
+    height: 36px;
+  }
+  .cz-dstrip__list {
+    max-height: calc(36px * 2 + 6px);
+  }
+  .cz-dstrip__lead {
+    height: 36px;
+  }
+}
+
+/* ───── 展开卡片（portal + fixed） ───── */
+.cz-dstrip__card {
+  position: fixed;
+  z-index: 1000;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-md);
+  background: var(--mat-pop);
+  -webkit-backdrop-filter: var(--mat-blur);
+  backdrop-filter: var(--mat-blur);
+  box-shadow: var(--mat-hi), var(--shadow);
+  color: var(--text);
+  font-size: var(--fs-sm);
+  transition: opacity 180ms var(--ease-out), transform 180ms var(--ease-out);
+}
+@starting-style {
+  .cz-dstrip__card { opacity: 0; transform: translateY(4px) scale(.98); }
+}
+.cz-dstrip__card.is-leaving {
+  opacity: 0;
+  transform: translateY(3px);
+  transition-duration: 130ms;
+  transition-timing-function: cubic-bezier(.4, 0, 1, 1);
+  pointer-events: none;
+}
+
+.cz-dstrip__card-head {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+  padding: var(--sp-2) var(--sp-2) var(--sp-2) var(--sp-3);
+  border-bottom: 1px solid var(--border);
+}
+.cz-dstrip__card-n {
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--text-3);
+}
+.cz-dstrip__src {
+  padding: 0 6px;
+  border-radius: var(--r-pill);
+  background: var(--bg-active);
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+  line-height: 18px;
+}
+.cz-dstrip__src.is-correction { color: var(--warn); background: color-mix(in srgb, var(--warn) 12%, transparent); }
+.cz-dstrip__src.is-user { color: var(--ok); background: color-mix(in srgb, var(--ok) 12%, transparent); }
+.cz-dstrip__card-meta,
+.cz-dstrip__card-time {
+  font-size: var(--fs-xs);
+  color: var(--text-3);
+}
+.cz-dstrip__card-time { margin-left: auto; font-variant-numeric: tabular-nums; }
+.cz-dstrip__card-x {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-3);
+  cursor: pointer;
+}
+.cz-dstrip__card-x:hover { background: var(--bg-hover); color: var(--text); }
+.cz-dstrip__card-x:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
+/* 头部有关闭按钮时，时间不再吃掉整行 */
+.cz-dstrip__card-head .cz-dstrip__card-time { margin-left: auto; }
+
+.cz-dstrip__card-body {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: var(--sp-3);
+}
+.cz-dstrip__card-reason {
+  margin-top: var(--sp-2);
+  padding-top: var(--sp-2);
+  border-top: 1px dashed var(--border);
+  color: var(--text-2);
+}
+.cz-dstrip__card-foot {
+  flex: none;
+  padding: 6px var(--sp-3) var(--sp-2);
+  border-top: 1px solid var(--border);
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+}
+
+:root[data-motion="reduce"] .cz-dstrip__card { transition: none; }
+:root[data-motion="reduce"] .cz-dstrip__chip { transition: none; }
+
+/* 窄屏：正文限宽更小，胶囊文字上限收窄 */
+@media (max-width: 600px) {
+  .cz-dstrip__text { max-width: 180px; }
+}

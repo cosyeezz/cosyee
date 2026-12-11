@@ -1,0 +1,5 @@
+/* 调试页：横条贴在真机位置（输入框正上方），点开的卡片浮在横条上方。
+ * 量外观时隐藏调试按钮并给足纵向空间，让卡片完整落在画面里。 */
+.dev-pad { padding-top: 320px; }
+.dev-pad.is-many { padding-top: 380px; }
+.dev-page[data-bare] .dev-tools { visibility: hidden; }

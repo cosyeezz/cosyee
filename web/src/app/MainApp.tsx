@@ -37,6 +37,8 @@ import { excludeHidden, excludePinned, samePath } from '../ui/sidebar/sidebarUti
 import { WorkspaceMenu } from '../ui/sidebar/WorkspaceMenu';
 import { SessionHeader } from '../ui/header/SessionHeader';
 import { useSessionAccount } from './useSessionAccount';
+import { useDecisionsSync } from './useDecisionsSync';
+import { DecisionStrip } from '../ui/composer/DecisionStrip';
 import { draftModelAccount, draftPreselect, useDraftModelMemory } from './useDraftModelMemory';
 import { DraftAccountPicker } from '../ui/composer/DraftAccountPicker';
 import type { ClaudeAccountModels, DelegateModelsEntry } from '../ui/context/Subagents';
@@ -2229,6 +2231,9 @@ export function MainApp() {
     delegatesKey,
     reconnectEpoch,
   });
+  // 讨论定稿：首载 / 切会话 / 轮结束 / 重连时读一次，之后跟随 ws { t: 'decisions' } 快照；
+  // 与右侧面板共用 core/decisions 的缓存，横条只读
+  useDecisionsSync({ boot: !!boot, selKey: activeSessionId, running, reconnectEpoch });
   // 计费方式：会话用的账号是 API 账号（官方 / 第三方地址）还是订阅账号；首屏推迟到空闲后拉取，后续账号变更立即重读
   const [accounts, setAccounts] = useState<AccountList | null>(null);
   useEffect(() => {
@@ -3291,6 +3296,7 @@ export function MainApp() {
           onSkip={call.skipSpeaking}
           onInterrupt={onInterrupt}
         />
+        <DecisionStrip sessionId={activeSessionId} />
         <Composer
           ref={composerRef}
           quotes={quotes}

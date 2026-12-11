@@ -1,9 +1,10 @@
 // 上下文面板「本会话」组的「讨论定稿」：模型用 record_decision 记的、纠正意图理解时自动记的、用户手动加的结论。
 // 按会话存在服务端，压缩后整份重新注入给模型；这里可查看、修改、删除、手动新增。
-// 数据：挂载 / 换会话时 GET 一次，之后跟随 WebSocket { t: 'decisions' } 的完整快照。
+// 数据：与输入框上方的定稿横条共用 core/decisions 的按会话缓存——挂载时确保已读一次，之后跟随 WebSocket `{ t: 'decisions' }` 的完整快照。
 import { memo, useCallback, useEffect, useRef, useState } from 'react';
 import type { Decision, DecisionSource } from '@cosyee/shared';
 import { api, socket } from '../../core/api';
+import { applyDecisionResult, ensureDecisions, liveDecisions, setDecisions, useDecisions } from '../../core/decisions';
 import { Icon } from '../icons/Icon';
 import { ConfirmActionButton } from '../sidebar/ActionButtons';
 import { Fold, useFoldOpen } from './Fold';
@@ -17,80 +18,37 @@ const SOURCE_TITLE: Record<DecisionSource, string> = {
 };
 const DECISION_MAX = 1000;
 const REASON_MAX = 300;
-const DECISIONS_CACHE_MAX = 12;
-const decisionsCache = new Map<string, { items: Decision[]; sig: string }>();
-
-function readDecisionsCache(id: string): Decision[] | null {
-  const hit = decisionsCache.get(id);
-  if (!hit) return null;
-  decisionsCache.delete(id);
-  decisionsCache.set(id, hit);
-  return hit.items;
-}
-
-function writeDecisionsCache(id: string, items: Decision[]): Decision[] {
-  const sig = JSON.stringify(items);
-  const prev = decisionsCache.get(id);
-  if (prev && prev.sig === sig) {
-    decisionsCache.delete(id);
-    decisionsCache.set(id, prev);
-    return prev.items;
-  }
-  decisionsCache.delete(id);
-  decisionsCache.set(id, { items, sig });
-  while (decisionsCache.size > DECISIONS_CACHE_MAX) {
-    const oldest = decisionsCache.keys().next().value;
-    if (oldest === undefined) break;
-    decisionsCache.delete(oldest);
-  }
-  return items;
-}
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 export const DecisionsSection = memo(function DecisionsSection({ sessionId }: { sessionId: string | null }) {
   const [open, toggleOpen] = useFoldOpen('decisions');
-  const [items, setItems] = useState<Decision[] | null>(() => (sessionId ? readDecisionsCache(sessionId) : null));
+  const items = useDecisions(sessionId);
   const [error, setError] = useState<string | null>(null);
   const [editing, setEditing] = useState<number | 'new' | null>(null);
   const sid = useRef(sessionId);
   sid.current = sessionId;
 
   useEffect(() => {
-    const cached = sessionId ? readDecisionsCache(sessionId) : null;
-    setItems(cached);
     setError(null);
     setEditing(null);
     if (!sessionId) return;
     let alive = true;
-    api.decisions(sessionId).then(
-      (r) => {
-        if (!alive) return;
-        const stable = writeDecisionsCache(sessionId, r.items);
-        setItems((prev) => (prev === stable ? prev : stable));
-      },
-      (e) => { if (alive) setError(errText(e)); },
-    );
+    ensureDecisions(sessionId).catch((e) => { if (alive) setError(errText(e)); });
     const off = socket.on((m) => {
-      if (m.t === 'decisions' && m.sessionId === sessionId) {
-        const stable = writeDecisionsCache(sessionId, m.items);
-        setItems((prev) => (prev === stable ? prev : stable));
-      }
+      if (m.t === 'decisions' && m.sessionId === sessionId) setDecisions(sessionId, m.items);
     });
     return () => { alive = false; off(); };
   }, [sessionId]);
 
   /** 被后来条目取代的编号：列表里淡显 */
   const replaced = new Set((items ?? []).map((d) => d.replaces).filter((n): n is number => typeof n === 'number'));
-  const live = (items ?? []).filter((d) => !replaced.has(d.n)).length;
+  const live = items ? liveDecisions(items).length : 0;
 
   const run = useCallback(async (task: () => Promise<{ items: Decision[] }>) => {
     const at = sid.current;
     const r = await task();
-    if (at && sid.current === at) {
-      const stable = writeDecisionsCache(at, r.items);
-      setItems((prev) => (prev === stable ? prev : stable));
-    }
+    if (at && sid.current === at) applyDecisionResult(at, r.items);
   }, []);
 
   if (!sessionId) return null;
