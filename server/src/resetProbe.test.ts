@@ -50,6 +50,7 @@ import {
   type ProbeWindowSnapshot,
 } from './accounts/reset-probe.js';
 import { createHandler } from './http.js';
+import { scheduler as sharedScheduler } from './scheduler/index.js';
 import { StateStore, Workspaces } from './workspaces.js';
 
 class FakeClock {
@@ -207,6 +208,49 @@ describe('ResetProbeScheduler 与窗口适配器', () => {
     expect(st.state).toBe('waiting');
     expect(st.nextAt).toBe(lockedReset + AFTER_RESET_DELAY_MS);
     scheduler.dispose();
+  });
+
+  it('统一调度器按账号登记，检查态每 60 秒读取，关闭开关后注销', async () => {
+    const now = 1_700_000_000_000;
+    const resetsAt = now + FIVE_HOURS_MS;
+    vi.useFakeTimers({ now });
+    sharedScheduler.startForTest();
+    const fixedWindow = (): ProbeWindowSnapshot => ({
+      window: '5h', hasBucket: true, resetsAt, windowMs: FIVE_HOURS_MS, at: Date.now(),
+    });
+    const testAccount = vi.fn(async (): Promise<AccountTestResult> => ({
+      ok: true, model: 'claude-haiku-4-5', ms: 400, reply: 'OK',
+    }));
+    const readWindow = vi.fn(async () => fixedWindow());
+    const probe = new ResetProbeScheduler({
+      backend: 'claude',
+      testAccount,
+      getCachedWindow: () => null,
+      readWindow,
+      extractWindow: fixedWindow,
+    });
+    const findJob = () => sharedScheduler.snapshot().find((job) => job.id === 'account.claude.reset-probe:default');
+
+    try {
+      probe.setEnabled('default', true);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(findJob()).toMatchObject({ owner: 'account:default', lane: 'process', nextAt: now + CHECK_INTERVAL_MS });
+      expect(readWindow).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(CHECK_INTERVAL_MS - 1);
+      expect(readWindow).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(readWindow).toHaveBeenCalledTimes(2);
+      expect(findJob()).toMatchObject({ nextAt: resetsAt + AFTER_RESET_DELAY_MS, runCount: 1 });
+
+      probe.setEnabled('default', false);
+      expect(findJob()).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(FIVE_HOURS_MS + AFTER_RESET_DELAY_MS);
+      expect(testAccount).toHaveBeenCalledTimes(1);
+    } finally {
+      probe.dispose();
+      await sharedScheduler.shutdown();
+      vi.useRealTimers();
+    }
   });
 });
 

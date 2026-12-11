@@ -433,6 +433,7 @@ export class Accounts {
       },
       getCachedWindow: (id) => claudeUsageToSnapshot(this.usageCache.get(id), this.now()),
       extractWindow: (res, at) => claudeUsageToSnapshot(res.usage, at),
+      backend: 'claude',
       defaultWindow: '5h',
       onChanged: () => {
         if (!this.disposed) this.deps.onChanged({ notify: 'refresh' });

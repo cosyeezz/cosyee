@@ -2,6 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { cosyeeHome } from '../paths.js';
+import { scheduler } from '../scheduler/index.js';
 import { writeJsonAtomicSync } from '../state.js';
 import { HttpError } from '../workspaces.js';
 import {
@@ -313,6 +314,8 @@ function loadStore(file: string): CheckinStoreData {
   }
 }
 
+let checkinScheduleSequence = 0;
+
 export class CheckinService {
   private readonly file: string;
   private readonly fetchFn: typeof fetch;
@@ -339,7 +342,8 @@ export class CheckinService {
   private started = false;
   private disposed = false;
   private autoRunning = false;
-  private timer: ReturnType<typeof setTimeout> | null = null;
+  private readonly scheduleId = `account.checkin:${++checkinScheduleSequence}`;
+  private nextAutoAt: number | null = null;
   private sleepAbort: AbortController | null = null;
   private queueDate: string | null = null;
   private queue: string[] = [];
@@ -936,6 +940,16 @@ export class CheckinService {
     if (this.disposed || this.started) return;
     this.started = true;
     this.sleepAbort = new AbortController();
+    scheduler.register({
+      id: this.scheduleId,
+      owner: 'account:checkin',
+      title: '每日自动签到',
+      group: 'account',
+      lane: 'network',
+      cost: 'low',
+      schedule: { kind: 'nextAt', nextAt: () => this.nextAutoAt },
+      run: () => this.onTimerFire(),
+    });
     this.planSchedule('start');
   }
 
@@ -945,25 +959,16 @@ export class CheckinService {
     this.started = false;
     this.scheduledRun = null;
     this.queue = [];
-    this.clearTimer();
+    scheduler.unregister(this.scheduleId);
+    this.nextAutoAt = null;
     this.sleepAbort?.abort();
     this.sleepAbort = null;
   }
 
-  private clearTimer(): void {
-    if (this.timer) {
-      clearTimeout(this.timer);
-      this.timer = null;
-    }
-  }
-
   private armTimer(delayMs: number): void {
-    this.clearTimer();
-    const wait = Math.max(0, Math.min(Math.round(delayMs), MAX_TIMEOUT_MS));
-    this.timer = setTimeout(() => {
-      void this.onTimerFire();
-    }, wait);
-    this.timer.unref?.();
+    const wait = Math.max(1, Math.min(Math.round(delayMs), MAX_TIMEOUT_MS));
+    this.nextAutoAt = Date.now() + wait;
+    scheduler.wake(this.scheduleId);
   }
 
   /** 账号是否满足今天自动签到的条件 */
@@ -1062,7 +1067,7 @@ export class CheckinService {
 
   private async onTimerFire(): Promise<void> {
     if (!this.started || this.disposed || this.autoRunning) return;
-    this.timer = null;
+    this.nextAutoAt = null;
 
     const ts = this.now();
     const today = beijingDateKey(ts);

@@ -4,6 +4,7 @@ import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { scheduler } from './scheduler/index.js';
 import { CODEBUDDY_CRED_FILE, credFileIn } from './accounts/codebuddy-env.js';
 import {
   ACCOUNT_INTERVAL_MIN_MS,
@@ -45,8 +46,9 @@ beforeEach(() => {
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-checkin-'));
 });
 
-afterEach(() => {
+afterEach(async () => {
   for (const s of services.splice(0)) s.stop();
+  await scheduler.shutdown();
   vi.useRealTimers();
   fs.rmSync(tmp, { recursive: true, force: true });
 });
@@ -533,6 +535,7 @@ describe('CheckinService 核心行为与安全规则', () => {
 describe('CheckinService 自动调度与重启安全', () => {
   it('按随机窗口启动、每账号查状态→等 2–5s→签到，账号间隔 10–15 分钟，已签账号跳过不发签到', async () => {
     vi.useFakeTimers();
+    scheduler.startForTest();
     const startTs = bjMs(2026, 12, 1, 7, 30, 0); // 北京 07:30（早于 08:00–10:00 窗口）
     vi.setSystemTime(startTs);
 
@@ -602,6 +605,7 @@ describe('CheckinService 自动调度与重启安全', () => {
 
   it('自动签到失败绝不自动重试；重启后遵守 10 分钟间隔约束且不重复已签/已失败账号', async () => {
     vi.useFakeTimers();
+    scheduler.startForTest();
     const startTs = bjMs(2026, 12, 1, 11, 0, 0); // 已过 08:00–10:00 窗口
     vi.setSystemTime(startTs);
 
@@ -691,6 +695,7 @@ describe('CheckinService 自动调度与重启安全', () => {
 
   it('北京时间跨日后：昨日已签与昨日失败状态全部重置，次日 08:00–10:00 重新调度', async () => {
     vi.useFakeTimers();
+    scheduler.startForTest();
     const day1Late = bjMs(2026, 12, 1, 23, 50, 0);
     vi.setSystemTime(day1Late);
 
@@ -745,6 +750,7 @@ describe('CheckinService 自动调度与重启安全', () => {
 
   it('自动签到 1001 视为已签；HTTP 401 标为 expired；手动签到或关闭 auto 立即更新 nextRun', async () => {
     vi.useFakeTimers();
+    scheduler.startForTest();
     const startTs = bjMs(2026, 12, 1, 7, 30, 0);
     vi.setSystemTime(startTs);
 

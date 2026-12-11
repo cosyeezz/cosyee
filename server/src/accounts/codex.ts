@@ -245,6 +245,7 @@ export class CodexAccounts implements CodexAccountSource {
       },
       getCachedWindow: (id) => codexQuotaToSnapshot(this.cache.get(id)?.quota ?? null, this.now()),
       extractWindow: (res, at) => codexQuotaToSnapshot(res.quota, at),
+      backend: 'codex',
       defaultWindow: '5h',
       onChanged: () => this.notify(),
       now: this.now,

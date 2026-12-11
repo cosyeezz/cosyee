@@ -14,6 +14,8 @@ paths:
 - 积分明细：委派 `usage_update` 的 `cost.amount`/`_meta.usage.credit(s)` → `CodeBuddyUsageAdapter` 写 `CachePoint.credits` → `recordDelegateUsage`/`ledger.windows` → `GET /api/ledger/windows` → `WindowRow`/`BreakdownTable`。仅委派入账，主代理经网关按 Claude 记、无 credits。
 - 金额：`CODEBUDDY_CNY_PER_CREDIT`（¥0.05/积分）→ `formatCodeBuddyCny`/`cny` → 账本「N 积分 ≈ ¥x」、卡片与总览。
 
+- WorkBuddy 自动签到由统一调度器串行唤醒。北京时间 08:00–10:00 内随机开始，发出请求后按账号间隔重排，午夜后按新的一天重新规划。
+
 ## 踩坑
 
 - 账号进度条重启后消失 → 观测只在内存，且旧逻辑要求帧带 messageId → 持久化 + 启动读回 + transcript 回填（3b8f779）。

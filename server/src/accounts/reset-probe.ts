@@ -24,6 +24,7 @@ import {
 } from '@cosyee/shared';
 import type { CodeBuddyModel } from '../delegate/codebuddyAcp.js';
 import type { PiModelInfo } from '../delegate/piBackend.js';
+import { scheduler } from '../scheduler/index.js';
 import { lstat } from './fs.js';
 
 export const TEST_PROMPT = 'Hi! Please reply with just "OK".';
@@ -142,6 +143,7 @@ export interface ResetProbeSchedulerDeps<TResult extends AccountTestResult = Acc
   /** 从 testAccount 返回值提取窗口快照（若 testAccount 顺带回读了额度） */
   extractWindow?: (res: TResult, now: number) => ProbeWindowSnapshot | null;
   defaultWindow?: ResetProbeWindow;
+  backend?: 'claude' | 'codex' | 'agy';
   onChanged?: () => void;
   now?: () => number;
   setTimer?: (fn: () => void, ms: number) => unknown;
@@ -157,7 +159,7 @@ interface AccountProbeEntry {
   warning?: string;
   lastTest?: AccountLastTest;
   lastRun?: ResetProbeStatus['lastRun'];
-  timer: unknown | null;
+  cancelScheduled?: () => void;
   /** 每次开关 / 取消 / 恢复递增，早于当前代的异步回调自动丢弃 */
   runId: number;
   /** 本轮是否由 runNow() 手动触发（关闭开关时不打断进行中的手动检测） */
@@ -178,14 +180,10 @@ export class ResetProbeScheduler<TResult extends AccountTestResult = AccountTest
   private readonly entries = new Map<string, AccountProbeEntry>();
   private disposed = false;
   private readonly now: () => number;
-  private readonly setTimer: (fn: () => void, ms: number) => unknown;
-  private readonly clearTimer: (handle: unknown) => void;
   private readonly defaultWindow: ResetProbeWindow;
 
   constructor(private readonly deps: ResetProbeSchedulerDeps<TResult>) {
     this.now = deps.now ?? Date.now;
-    this.setTimer = deps.setTimer ?? defaultSetTimer;
-    this.clearTimer = deps.clearTimer ?? defaultClearTimer;
     this.defaultWindow = deps.defaultWindow ?? '5h';
   }
 
@@ -197,17 +195,15 @@ export class ResetProbeScheduler<TResult extends AccountTestResult = AccountTest
   private getOrCreate(id: string): AccountProbeEntry {
     let e = this.entries.get(id);
     if (!e) {
-      e = { enabled: false, state: 'idle', window: this.resolveCachedWindow(id), timer: null, runId: 0 };
+      e = { enabled: false, state: 'idle', window: this.resolveCachedWindow(id), runId: 0 };
       this.entries.set(id, e);
     }
     return e;
   }
 
   private cancelTimer(e: AccountProbeEntry): void {
-    if (e.timer !== null) {
-      this.clearTimer(e.timer);
-      e.timer = null;
-    }
+    e.cancelScheduled?.();
+    e.cancelScheduled = undefined;
   }
 
   private isRunAlive(e: AccountProbeEntry, runId: number, manual: boolean): boolean {
@@ -215,30 +211,52 @@ export class ResetProbeScheduler<TResult extends AccountTestResult = AccountTest
     return manual || e.enabled;
   }
 
-  /** 按目标绝对时间戳定时（超出 32 位上限时分段接续） */
+  /** 按窗口目标时间安排下一步 */
   private scheduleAt(
     id: string,
     e: AccountProbeEntry,
     runId: number,
     targetAt: number,
-    fn: () => void,
+    fn: () => Promise<void>,
     manual = false,
   ): void {
-    this.cancelTimer(e);
+    if (!this.isRunAlive(e, runId, manual)) return;
     const delay = Math.max(0, Math.round(targetAt - this.now()));
-    if (delay > MAX_TIMER_MS) {
-      e.timer = this.setTimer(() => {
-        e.timer = null;
+    if (this.deps.setTimer || this.deps.clearTimer) {
+      this.cancelTimer(e);
+      const handle = (this.deps.setTimer ?? defaultSetTimer)(() => {
+        e.cancelScheduled = undefined;
         if (!this.isRunAlive(e, runId, manual)) return;
-        this.scheduleAt(id, e, runId, targetAt, fn, manual);
-      }, MAX_TIMER_MS);
+        if (delay > MAX_TIMER_MS) {
+          this.scheduleAt(id, e, runId, targetAt, fn, manual);
+        } else {
+          void fn();
+        }
+      }, Math.min(delay, MAX_TIMER_MS));
+      e.cancelScheduled = () => (this.deps.clearTimer ?? defaultClearTimer)(handle);
       return;
     }
-    e.timer = this.setTimer(() => {
-      e.timer = null;
-      if (!this.isRunAlive(e, runId, manual)) return;
-      fn();
-    }, delay);
+    const backend = this.deps.backend;
+    const label = backend === 'claude' ? 'Claude ' : backend === 'codex' ? 'Codex ' : backend === 'agy' ? 'Antigravity ' : '';
+    const jobId = scheduler.upsertKeyed({
+      id: backend ? `account.${backend}.reset-probe` : 'account.reset-probe',
+      owner: `account:${id}`,
+      title: `${label}额度重置探测`,
+      group: 'account',
+      lane: 'process',
+      cost: 'medium',
+      schedule: { kind: 'once', at: Date.now() + Math.max(1, delay) },
+      run: async () => {
+        if (!this.isRunAlive(e, runId, manual)) return;
+        try {
+          await fn();
+        } finally {
+          if (!e.enabled && e.cancelScheduled === cancel && !e.manualActive) this.cancelTimer(e);
+        }
+      },
+    }, id);
+    const cancel = () => { scheduler.unregister(jobId); };
+    e.cancelScheduled = cancel;
   }
 
   /** 读取账号的重置探测状态；未开启时也返回 idle 与当前解析出的目标窗口 */
@@ -384,7 +402,7 @@ export class ResetProbeScheduler<TResult extends AccountTestResult = AccountTest
       e.checks = undefined;
       e.warning = undefined;
       this.deps.onChanged?.();
-      this.scheduleAt(id, e, runId, target, () => void this.evaluate(id, e, runId));
+      this.scheduleAt(id, e, runId, target, () => this.evaluate(id, e, runId));
       return;
     }
 
@@ -397,7 +415,7 @@ export class ResetProbeScheduler<TResult extends AccountTestResult = AccountTest
         e.checks = undefined;
         e.warning = undefined;
         this.deps.onChanged?.();
-        this.scheduleAt(id, e, runId, target, () => void this.sendAndCheck(id, e, runId));
+        this.scheduleAt(id, e, runId, target, () => this.sendAndCheck(id, e, runId));
         return;
       }
     }
@@ -423,7 +441,7 @@ export class ResetProbeScheduler<TResult extends AccountTestResult = AccountTest
         e.checks = undefined;
         e.warning = undefined;
         this.deps.onChanged?.();
-        this.scheduleAt(id, e, runId, target, () => void this.evaluate(id, e, runId));
+        this.scheduleAt(id, e, runId, target, () => this.evaluate(id, e, runId));
         return;
       }
 
@@ -489,7 +507,7 @@ export class ResetProbeScheduler<TResult extends AccountTestResult = AccountTest
     e.nextAt = nextCheckAt;
     e.warning = undefined;
     this.deps.onChanged?.();
-    this.scheduleAt(id, e, runId, nextCheckAt, () => void this.runCheck(id, e, runId, 1, baseline, manual), manual);
+    this.scheduleAt(id, e, runId, nextCheckAt, () => this.runCheck(id, e, runId, 1, baseline, manual), manual);
   }
 
   private async runCheck(
@@ -534,7 +552,7 @@ export class ResetProbeScheduler<TResult extends AccountTestResult = AccountTest
           e.checks = undefined;
           e.warning = undefined;
           this.deps.onChanged?.();
-          this.scheduleAt(id, e, runId, snap.blocked.resetsAt, () => void this.evaluate(id, e, runId));
+          this.scheduleAt(id, e, runId, snap.blocked.resetsAt, () => this.evaluate(id, e, runId));
           return;
         }
         const target = snap.resetsAt + AFTER_RESET_DELAY_MS;
@@ -543,7 +561,7 @@ export class ResetProbeScheduler<TResult extends AccountTestResult = AccountTest
         e.checks = undefined;
         e.warning = undefined;
         this.deps.onChanged?.();
-        this.scheduleAt(id, e, runId, target, () => void this.sendAndCheck(id, e, runId));
+        this.scheduleAt(id, e, runId, target, () => this.sendAndCheck(id, e, runId));
         return;
       }
     }
@@ -583,7 +601,7 @@ export class ResetProbeScheduler<TResult extends AccountTestResult = AccountTest
       e,
       runId,
       nextCheckAt,
-      () => void this.runCheck(id, e, runId, checkNum + 1, nextPrev, manual),
+      () => this.runCheck(id, e, runId, checkNum + 1, nextPrev, manual),
       manual,
     );
   }

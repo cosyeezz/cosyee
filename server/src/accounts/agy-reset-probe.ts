@@ -197,6 +197,7 @@ export class AgyResetProbeScheduler {
         ? (id) => agyQuotaToSnapshot(deps.getCachedQuota!(id), now())
         : undefined,
       extractWindow: (res, at) => agyQuotaToSnapshot(res.quota, at),
+      backend: 'agy',
       defaultWindow: '5h',
       onChanged: deps.onChanged,
       now,
