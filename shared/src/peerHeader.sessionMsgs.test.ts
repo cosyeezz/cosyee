@@ -46,7 +46,7 @@ describe('交接任务的说明行', () => {
     expect(handoff).toHaveLength(2);
     expect(handoff[0]).toBe(normal[0]);
     expect(handoff[1]).toBe(SESSION_MSG_HANDOFF_NOTE);
-    expect(handoff[1]).toBe('这是从其他会话交接过来的任务，不是正在与你对话的用户输入。按说明继续完成，不需要回复原会话。');
+    expect(handoff[1]).toContain('除非用户明确要求，不要给原会话发任何消息');
     expect(handoff[1]).not.toContain('session_send');
   });
   it('appendSessionMsgFooter 带 handoff', () => {
@@ -67,5 +67,11 @@ describe('交接任务的说明行', () => {
     expect(isSessionMsgNoteLine(SESSION_MSG_HANDOFF_NOTE)).toBe(true);
     expect(isSessionMsgNoteLine('请调用 session_send 工具回复')).toBe(true);
     expect(isSessionMsgNoteLine('别的行')).toBe(false);
+  });
+  it('旧版交接说明行仍能识别', () => {
+    const legacy = '这是从其他会话交接过来的任务，不是正在与你对话的用户输入。按说明继续完成，不需要回复原会话。';
+    expect(isSessionMsgNoteLine(legacy)).toBe(true);
+    const footerLine = buildSessionMsgFooter(A).split('\n')[0];
+    expect(parseSessionMsgFooter(`交接说明\n\n${footerLine}\n${legacy}`)).toEqual({ ...A, body: '交接说明' });
   });
 });

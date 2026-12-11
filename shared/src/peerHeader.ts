@@ -51,8 +51,15 @@ export function sanitizeSessionMsgTitle(title: string): string {
   return Array.from(flat).slice(0, SESSION_MSG_TITLE_MAX).join('').trim();
 }
 
-/** 交接任务的说明行：新会话首条消息来自「整理后交给新会话」，不是用户输入，也不需要回复原会话 */
+/**
+ * 交接任务的说明行：新会话首条消息来自「整理后交给新会话」，不是用户输入。
+ * 原会话多半是上下文过大、缓存过期才交接的，之后一切以新会话为准；模型常主动给原会话发进度通知，这里明确禁止。
+ */
 export const SESSION_MSG_HANDOFF_NOTE =
+  '这是从其他会话交接过来的任务，不是正在与你对话的用户输入。原会话已停止工作，之后一切以本会话为准；按说明继续完成。除非用户明确要求，不要给原会话发任何消息（包括进度、状态和完成通知）。';
+
+/** 旧版交接说明行：历史记录里还存着，解析时仍要认出来 */
+const SESSION_MSG_HANDOFF_NOTE_LEGACY =
   '这是从其他会话交接过来的任务，不是正在与你对话的用户输入。按说明继续完成，不需要回复原会话。';
 
 export interface SessionMsgFooterOptions {
@@ -63,7 +70,7 @@ export interface SessionMsgFooterOptions {
 /** 说明行（来源行后面那行）：普通会话间消息（调用 session_send 工具）或交接任务 */
 export function isSessionMsgNoteLine(line: string): boolean {
   const t = line.replace(/\r$/, '');
-  return t.includes('调用 session_send 工具') || t === SESSION_MSG_HANDOFF_NOTE;
+  return t.includes('调用 session_send 工具') || t === SESSION_MSG_HANDOFF_NOTE || t === SESSION_MSG_HANDOFF_NOTE_LEGACY;
 }
 
 export function buildSessionMsgFooter(origin: SessionMsgOrigin, opts: SessionMsgFooterOptions = {}): string {
