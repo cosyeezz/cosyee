@@ -12,6 +12,7 @@ paths:
   - server/src/tailnet/api.ts
   - server/src/http.ts
   - web/src/ui/evolve/NetworkTab.tsx
+  - web/src/dev/network.tsx
 ---
 
 ## 概要
