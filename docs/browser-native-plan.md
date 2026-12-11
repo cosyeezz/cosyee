@@ -116,6 +116,25 @@
 - airspace：Cosyee 前端里的弹层，结构上不可能盖住嵌入的 Chrome。要么做成原生窗口，要么在打开弹层时把 Chrome 移开，用截图占位。实际遮挡情况等人工确认，脚本是 `tauri/manual-tauri.ps1`。
 - 人工确认（用户）：在 Cosyee 输入框和嵌入的 Chrome 之间来回切换，中英文输入都落在正确位置，没有复现焦点抢占。自动化里看到的抢占发生在 select 下拉框关闭之后，实施时要专门处理并做回归测试。窗口移动跟随属于系统层面的父子窗口行为，与 Cosyee 的代码版本无关，模拟宿主里已经验证过，这里不再重复测。
 
+### 屏幕外 Chrome 推流给远程用户：可行（2026-12-11）
+
+产物：`cosyee-spike/cast/`。本机回环测试，未叠加公网延迟。全程没有调用 Runtime.enable；推流期间 webdriver=false、visibilityState=visible、hasFocus()=true。
+
+- 推流：屏幕外与屏幕内基本一致。动画约 32 fps（单帧约 35 KB），滚动约 12.5 fps，静止时不出帧；点击到画面变化中位 37 ms；连续 2 分钟不中断。后台标签不出帧，切回后自动恢复，不用重启推流。
+- 坐标：不改窗口和视口，只缩放画面，在 1280×800 和 390×700 两种查看尺寸下点 20px 目标都是 25/25 命中。
+- 输入：逐字按键、insertText、退格、Tab、回车、1100 字长文本都正常，isTrusted=true。中文用 imeSetComposition 加 insertText，事件齐全，但 compositionend 的 isTrusted=false；直接 insertText 提交整句没有这个问题，推荐后者。
+- 拖滑块能通过本地测试页。与真实鼠标相比有两处不同：按下和拖动时 pressure 为 0（真实鼠标 0.5）；screenX 为负数（窗口在屏幕外）。**screenX 为负对 AI 的所有后台操作都成立，不只是滑块**，需要处理。
+- 画面里看不到、必须单独处理的原生界面：
+
+| 内容 | 处理办法（均实测有效） |
+|---|---|
+| select 下拉列表 | 读出选项，由 Cosyee 显示列表；或用键盘方向键加回车选择 |
+| alert / confirm | Page.javascriptDialogOpening → Page.handleJavaScriptDialog。不处理时页面会卡住 |
+| 文件选择 | Page.setInterceptFileChooserDialog → 上传到服务端 → DOM.setFileInputFiles |
+| HTTP Basic 登录框 | Fetch.enable(handleAuthRequests) → Fetch.continueWithAuth。不处理时一直白屏 |
+| window.open 弹窗（第三方登录常见） | Target.targetCreated 按 openerId 识别 → 移到屏幕外 → 作为单独目标推流和输入 |
+| 浏览器原生右键菜单 | 没有 CDP 事件，不支持；网页自己画的右键菜单正常 |
+
 ### localhost 转回服务端：有条件可行（2026-12-11）
 
 > 只适用于 R1，已不采用，留作备查（见 D4、D8）。
