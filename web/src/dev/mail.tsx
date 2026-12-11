@@ -65,7 +65,6 @@ const PRESETS: MailPreset[] = [
     guide: [
       { text: '先在网页版开启 IMAP，把「让设备和应用使用 IMAP」设为「是」', url: 'https://outlook.live.com/mail/0/options/mail/accounts/popImap' },
       { text: '点下方「用微软账号登录」，打开设备登录页并输入显示的代码', url: 'https://microsoft.com/devicelogin' },
-      { text: '工作或学校邮箱需要管理员登记应用，然后在「邮件设置 → 微软账号（高级）」里填写 client_id 和租户' },
     ],
   },
   {

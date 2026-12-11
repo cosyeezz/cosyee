@@ -21,7 +21,7 @@ import type {
 import { DEFAULT_MAIL_SETTINGS } from '@cosyee/shared';
 import { api, socket } from '../../core/api';
 import { Icon, type IconName } from '../icons/Icon';
-import { Badge, Button, Chip, IconButton, TextField } from '../kit';
+import { Badge, Button, Chip, IconButton, Select, TextField } from '../kit';
 import { useMediaQuery } from '../layout/useMediaQuery';
 import { useDismiss } from '../sidebar/useDismiss';
 import { useFocusTrap } from '../sidebar/useFocusTrap';
@@ -31,6 +31,9 @@ import { MailReader } from './MailReader';
 import { MailSettingsView } from './MailSettings';
 import { CATEGORY_META, listDate, senderName, syncedText } from './mailFormat';
 import './MailPanel.css';
+
+/** 窄屏邮箱下拉里「所有邮箱」的取值（下拉不接受空字符串） */
+const ALL_ACCTS = '__all';
 
 export interface MailListQuery {
   account?: string;
@@ -419,7 +422,19 @@ export default function MailPanel({ open, onClose, client = defaultClient, initi
               <Icon name="refresh" size={15} />
             </IconButton>
           )}
-          <IconButton onClick={onClose} title="关闭" aria-label="关闭邮件"><Icon name="close" size={16} /></IconButton>
+          {view === 'inbox' && hasAccounts && (
+            <>
+              {/* 宽屏在侧栏底部；窄屏侧栏收起，入口放到头部 */}
+              <IconButton className="cz-mail-head__narrow" onClick={() => setView('accounts')} title="管理邮箱" aria-label="管理邮箱"><Icon name="users" size={15} /></IconButton>
+              <IconButton className="cz-mail-head__narrow" onClick={() => setView('settings')} title="邮件设置" aria-label="邮件设置"><Icon name="settings" size={15} /></IconButton>
+            </>
+          )}
+          {/* 子页（邮箱账号 / 设置）的关闭只退回收件箱，不关整个邮件面板 */}
+          {view !== 'inbox' && hasAccounts ? (
+            <IconButton onClick={() => setView('inbox')} title="返回收件箱" aria-label="关闭并返回收件箱"><Icon name="close" size={16} /></IconButton>
+          ) : (
+            <IconButton onClick={onClose} title="关闭" aria-label="关闭邮件"><Icon name="close" size={16} /></IconButton>
+          )}
         </header>
 
         {view === 'settings' ? (
@@ -508,28 +523,21 @@ export default function MailPanel({ open, onClose, client = defaultClient, initi
             {showList && (
               <section className="cz-mail-list" aria-label="邮件列表" aria-busy={listLoading}>
                 <div className="cz-mail-chips" role="toolbar" aria-label="邮件筛选">
+                  <Select
+                    size="sm"
+                    className="cz-mail-chips__acct"
+                    aria-label="按邮箱筛选"
+                    value={acctFilter || ALL_ACCTS}
+                    options={[{ value: ALL_ACCTS, label: '所有邮箱' }, ...accountRows.map((f) => ({ value: f.id, label: f.name }))]}
+                    onValueChange={(v) => pickAcct(v === ALL_ACCTS ? '' : v)}
+                  />
+                  <span className="cz-mail-chips__sep" aria-hidden="true" />
                   {CATEGORIES.map((c) => (
                     <Chip key={c.id} size="sm" selected={category === c.id} aria-pressed={category === c.id} onClick={() => pickCategory(c.id)}>
                       {c.name}
                       {!!list.counts[c.id] && <span className="cz-mail-nav__n">{list.counts[c.id]}</span>}
                     </Chip>
                   ))}
-                  <span className="cz-mail-chips__sep" aria-hidden="true" />
-                  {accountRows.map((f) => (
-                    <Chip
-                      key={f.id}
-                      size="sm"
-                      selected={acctFilter === f.id}
-                      aria-pressed={acctFilter === f.id}
-                      onClick={() => pickAcct(acctFilter === f.id ? '' : f.id)}
-                      style={{ '--acct': f.color } as React.CSSProperties}
-                    >
-                      <span className="cz-mail-acct__dot" aria-hidden="true" />
-                      {f.name}
-                    </Chip>
-                  ))}
-                  <IconButton size="sm" onClick={() => setView('accounts')} title="管理邮箱" aria-label="管理邮箱"><Icon name="users" size={14} /></IconButton>
-                  <IconButton size="sm" onClick={() => setView('settings')} title="邮件设置" aria-label="邮件设置"><Icon name="settings" size={14} /></IconButton>
                 </div>
 
                 {reauthAccounts.length > 0 && (

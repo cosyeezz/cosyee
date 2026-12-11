@@ -1,8 +1,8 @@
-// 邮件面板「设置」视图：后台同步间隔、远程图片、模型整理（开关 + 模型）、微软 OAuth 自定义应用。
-// 每项改完立即保存（POST /api/mail/settings 返回完整设置）；client_id / tenant 失焦时保存。
-import { useEffect, useState } from 'react';
+// 邮件面板「设置」视图：后台同步间隔、远程图片、模型整理（开关 + 模型）。每项改完立即保存（POST /api/mail/settings 返回完整设置）。
+// Outlook 一律用 Cosyee 通用应用（client_id 由 remote/mail-oauth.json 下发），界面不提供覆盖；后端的 msClientId/msTenant 字段保留，仅供手工改配置排障。
+import { useState } from 'react';
 import type { MailSettings, TranslateRoute } from '@cosyee/shared';
-import { Select, SegmentedControl, SettingRow, Switch, TextField } from '../kit';
+import { Select, SegmentedControl, SettingRow, Switch } from '../kit';
 
 export interface MailSettingsViewProps {
   settings: MailSettings;
@@ -38,11 +38,6 @@ const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 export function MailSettingsView({ settings, onSave }: MailSettingsViewProps) {
   const [busy, setBusy] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
-  const [clientId, setClientId] = useState(settings.msClientId);
-  const [tenant, setTenant] = useState(settings.msTenant);
-
-  useEffect(() => setClientId(settings.msClientId), [settings.msClientId]);
-  useEffect(() => setTenant(settings.msTenant), [settings.msTenant]);
 
   const save = async (key: string, patch: Partial<MailSettings>) => {
     setBusy(key);
@@ -121,34 +116,6 @@ export function MailSettingsView({ settings, onSave }: MailSettingsViewProps) {
         </p>
       </section>
 
-      <section className="cz-mail-set__sec" aria-labelledby="mail-set-ms">
-        <h3 id="mail-set-ms" className="cz-mail-set__title">微软账号（高级）</h3>
-        <p className="cz-mail-set__hint">
-          个人 Outlook / Hotmail 邮箱无需填写。工作或学校邮箱需要管理员在 Microsoft Entra 登记应用后，填入它的 client_id 和租户。
-        </p>
-        <SettingRow label="client_id">
-          <TextField
-            size="sm"
-            aria-label="微软应用 client_id"
-            placeholder="留空使用 Cosyee 内置应用"
-            value={clientId}
-            spellCheck={false}
-            onChange={(e) => setClientId(e.target.value)}
-            onBlur={() => clientId.trim() !== settings.msClientId && void save('ms', { msClientId: clientId.trim() })}
-          />
-        </SettingRow>
-        <SettingRow label="租户">
-          <TextField
-            size="sm"
-            aria-label="微软租户"
-            placeholder="consumers"
-            value={tenant}
-            spellCheck={false}
-            onChange={(e) => setTenant(e.target.value)}
-            onBlur={() => tenant.trim() !== settings.msTenant && void save('ms', { msTenant: tenant.trim() })}
-          />
-        </SettingRow>
-      </section>
     </div>
   );
 }

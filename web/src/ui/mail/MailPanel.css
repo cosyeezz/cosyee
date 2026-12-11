@@ -198,17 +198,18 @@ span.cz-mail-spin { display: inline-flex; }
   border-right: 1px solid color-mix(in srgb, var(--border) 65%, transparent);
 }
 
-/* 窄屏才出现的芯片行：分类 | 邮箱 | 管理 设置 */
+/* 窄屏才出现的筛选行：邮箱下拉 | 分类芯片（换行而不横向滚动，避免入口被挤出视野） */
 .cz-mail-chips {
   flex: none;
   display: none;
   align-items: center;
+  flex-wrap: wrap;
   gap: var(--sp-1);
   padding: var(--sp-2) var(--sp-3);
-  overflow-x: auto;
-  scrollbar-width: none;
 }
-.cz-mail-chips::-webkit-scrollbar { display: none; }
+.cz-mail-chips > .cz-mail-chips__acct { flex: none; max-width: 180px; }
+/* 管理邮箱 / 设置：宽屏在侧栏底部，窄屏放到头部 */
+.cz-mail-head__narrow { display: none; }
 .cz-mail-chips > .ui-chip { flex: none; max-width: 180px; }
 .cz-mail-chips .cz-mail-nav__n { margin-left: 2px; }
 .cz-mail-chips__sep {
@@ -723,12 +724,15 @@ span.cz-mail-spin { display: inline-flex; }
   .cz-mail-body { grid-template-columns: minmax(0, 340px) minmax(0, 1fr); }
   .cz-mail-side { display: none; }
   .cz-mail-chips { display: flex; }
+  .cz-mail-head > .cz-mail-head__narrow { display: inline-flex; }
 }
 
 @media (max-width: 720px) {
   .cz-mail-body { grid-template-columns: minmax(0, 1fr); }
   .cz-mail-list { border-right: 0; }
   .cz-mail-head { flex-wrap: wrap; }
+  /* 换行容器里按内容宽度会先把按钮挤到下一行；基准 0 让标题区先收缩、副标题省略 */
+  .cz-mail-head__info { flex-basis: 0; }
   .cz-mail-head__search { order: 10; flex: 1 1 100%; width: auto; min-width: 0; }
   .cz-mail-reader__head { padding: var(--sp-2) var(--sp-4) var(--sp-3); }
   .cz-mail-reader__top > .ui-icon-btn { margin: 0 0 0 calc(-1 * var(--sp-2)); }

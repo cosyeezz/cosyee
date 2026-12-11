@@ -34,10 +34,10 @@ paths:
 - 内置技能 `cosyee:mail`（`server/src/mail/skill.ts`、`assets/SKILL.md`）：
   - 生成 `bin/cosyee-mail`、`bin/cosyee-mail.mjs`（零依赖）、`skills/mail/SKILL.md`。支持 `accounts`、`list`、`read <id>`（无 text 时 HTML 粗转纯文本，超 20000 字截断）。默认开启（已登记 `BUILTIN_SKILLS`、`ASSET_DIRS`、`SKILL_DIR_BY_NAME`、`EVOLVE_SKILL_DIRS`）。
 - 前端：`web/src/ui/mail/`，工具箱 id `'mail'`（`prefs.ts`、`ToolboxMenu.tsx`、`MainApp.tsx` 的 `toggleMail`、事件 `cosyee:mail`），接口方法 `api.mail*`（`web/src/core/api.ts`），类型在 `shared/src/mail.ts`。
-  - `MailPanel.tsx`：居中大模态；宽屏三栏（侧栏分类「全部/重要/验证码/账单/订阅/已过滤」+ 邮箱筛选 + 底部「管理邮箱/设置」 / 列表 / 正文），≤1023px 侧栏改成列表上方芯片行，≤720px 列表与正文两级切换，≤600px 全屏。列表走本地缓存（`counts`/`syncedAt` 显示在标题副行），条目带 AI 分类徽标、验证码与摘要；`initialMessageId` 打开即定位到指定邮件。数据源可注入 `MailClient`。
+  - `MailPanel.tsx`：居中大模态；宽屏三栏（侧栏分类「全部/重要/验证码/账单/订阅/已过滤」+ 邮箱筛选 + 底部「管理邮箱/设置」 / 列表 / 正文），≤1023px 侧栏收起：「管理邮箱 / 设置」移到头部，列表上方是换行的筛选行（邮箱下拉 + 分类芯片，不横向滚动，竖屏窗口也能看到入口），≤720px 列表与正文两级切换，≤600px 全屏。列表走本地缓存（`counts`/`syncedAt` 显示在标题副行），条目带 AI 分类徽标、验证码与摘要；`initialMessageId` 打开即定位到指定邮件。数据源可注入 `MailClient`。
   - `MailReader.tsx`：顶部 AI 卡片（分类、摘要、可复制的大号验证码、账单等事实网格）；正文放 `sandbox` iframe（不许脚本）+ `srcdoc`，CSP 默认拦远程图片，「显示图片」后放开；固定宽度的邮件由阅读区按容器宽度整体缩放；附件可预览图片或下载。`mailFormat.ts` 管 srcdoc、远程图片判定、日期、分类文案。
   - `MailAccounts.tsx`：账号列表与添加 / 编辑表单（预设下拉、按邮箱后缀自动选预设、分步接入指引与可复制链接、服务器与代理折叠、测试连接，错误原文直出）；Outlook 走设备码块（显示代码 + 打开验证页 + 轮询 `oauth/:jobId`，出现后自动滚入视野），`needsReauth` 账号显示「重新登录」。
-  - `MailSettings.tsx`：自动拉取间隔、自动加载远程图片、整理新邮件开关与模型、微软账号高级项（`client_id`/租户覆盖）；提示词在「自我优化」里调。`MailCopy.tsx` 是带反馈的复制按钮。
+  - `MailSettings.tsx`：自动拉取间隔、自动加载远程图片、整理新邮件开关与模型（Outlook 固定用通用 client_id，界面不提供覆盖）；提示词在「自我优化」里调。`MailCopy.tsx` 是带反馈的复制按钮。
   - `MailNotice.tsx`（挂在 `MainApp.tsx`，面板打开时 `suppressed`）：订阅 `mail.notify`，新通知在顶部居中横幅停留 6 秒（`FLASH_MS`）；收起态是贴顶边约 10px 的小拉手（避开标题栏按钮），悬停/键盘聚焦展开为「N 条邮件提醒」胶囊，点开列表最多 10 条，验证码可直接复制，点条目经 `openMailAt` 打开面板定位到该邮件。
   - 预览页 `?dev=mail`（`web/src/dev/mail.tsx`，假数据，`scene=ready|empty|error|outlook|notice`；`notice=pill` 不弹新通知横幅、只看收起态，`oauth=done` 让设备码登录成功）。
 
