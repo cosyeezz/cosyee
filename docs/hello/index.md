@@ -16,4 +16,4 @@
 - mail：多邮箱 IMAP 聚合只读、凭据加密存储、内置邮件技能
 - toolkit：按国家/地区取真实测试地址、mail.tm 临时邮箱 → toolkit/index.md
 - vault：通用加密存储、密钥与恢复码、GitHub 同步、跨机实时同步与 whois 核对 → vault/index.md
-- scheduler：统一定时任务调度引擎、cron 解析与共享契约 → scheduler/index.md
+- scheduler：定时任务（脚本/提醒/智能体、cron/间隔/单次）、统一调度引擎与后台定时器收编、工具箱「定时任务」面板、toolkit schedule 子技能 → scheduler/index.md
