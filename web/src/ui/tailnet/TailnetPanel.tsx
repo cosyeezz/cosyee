@@ -110,7 +110,7 @@ const CRED_POLL_MS = 4_000;
 const REMOTE_JOB_POLL_MS = 2_000;
 const CONTROLLER_LOGIN_AFTER_SECS = 10;
 const AI_SETUP_PROMPT =
-  '/cosyee:toolkit 配置 Tailscale OAuth 凭据：用内置浏览器在 Tailscale 后台创建并保存（devices:core + auth_keys，tag:cosyee）';
+  '/cosyee:toolkit 配置 Tailscale OAuth 凭据：用内置浏览器在 Tailscale 后台创建并保存（devices:core + auth_keys + policy_file，tag:cosyee）';
 
 export function controllerAuthUrl(controller: TailnetControllerStatus | null | undefined): string | null {
   if (!controller) return null;
@@ -1221,7 +1221,7 @@ export default function TailnetPanel({
               >
                 <Icon name="key" size={14} className="cz-tn-cred-bar__ic" />
                 <span className="cz-tn-cred-bar__title">填入 OAuth 客户端</span>
-                <span className="cz-tn-cred-bar__sub">devices:core · auth_keys</span>
+                <span className="cz-tn-cred-bar__sub">devices:core · auth_keys · policy_file</span>
                 <Icon name="chevron-right" size={14} className="cz-tn-cred-bar__chev" />
               </button>
               {onStartInNewSession && (
@@ -1242,7 +1242,7 @@ export default function TailnetPanel({
                 <div className="cz-tn-cred__title">连接管理权限</div>
                 <div className="cz-tn-cred__hint">
                   填入 Tailscale OAuth 客户端后，可在这里改名、删除、生成授权密钥。所需权限：
-                  <code>devices:core</code>、<code>auth_keys</code>。凭据只保存在本机。
+                  <code>devices:core</code>、<code>auth_keys</code>；勾上 <code>policy_file</code> 后，开启对端中继时会自动写入访问策略授权。凭据只保存在本机。
                   {onStartInNewSession && '也可以点「让 AI 配置」，登录 Tailscale 后自动创建并填好。'}
                 </div>
                 <label className="cz-tn-field">

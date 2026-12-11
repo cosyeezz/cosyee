@@ -15,6 +15,7 @@ import type {
   TailnetPruneResult,
   TailnetRelayGrantResult,
 } from '@cosyee/shared';
+import { relayGrantText } from '@cosyee/shared';
 import { cosyeeHome } from '../paths.js';
 import { validHostname, type TailnetControllerStatus, type TailnetNodes, type TailnetOverviewWithController } from './nodes.js';
 
@@ -32,9 +33,7 @@ const ZERO_TIME = /^0001-01-01/;
 const TAG_RE = /^tag:[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
 export const RELAY_GRANT_MARK = '// cosyee-relay';
 
-export function relayGrantText(ip: string): string {
-  return `{"src": ["autogroup:member"], "dst": [${JSON.stringify(ip)}], "app": {"tailscale.com/cap/relay": []}}`;
-}
+export { relayGrantText };
 
 export function relayGrantLine(ip: string): string {
   return `${relayGrantText(ip)}, ${RELAY_GRANT_MARK}`;

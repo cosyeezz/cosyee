@@ -46,6 +46,52 @@ function stub(handler: (url: string, init?: RequestInit) => unknown) {
 }
 
 describe('NetworkTab', () => {
+
+  it('Windows 显示绕开代理 TUN 开关与自动回退提示，DERP 节点列出中继候选', async () => {
+    const st: NetworkStatus = {
+      ...status,
+      self: { ...status.self!, bypassTun: false },
+      bypassAutoOff: { at: 2, reason: '开启绕开代理 TUN 时 UDP 探测失败' },
+      netcheck: { udp: true, portMapping: [], at: 1 },
+      peers: [
+        status.peers[0]!,
+        { ...status.peers[1]!, diagnosis: { ...status.peers[1]!.diagnosis, relayCandidates: [
+          { id: 'a', name: 'home-server', ip: '100.64.0.2', curAddr: '183.15.4.230:41641', os: 'windows', mode: 'managed', grantText: 'G-A' },
+          { id: 'c', name: 'hs-hn', ip: '100.64.0.9', curAddr: '1.2.3.4:41641', os: 'linux', mode: 'manual',
+            command: 'tailscale set --relay-server-port=41642', hint: '放行 UDP 41642', grantText: 'G-C' },
+        ] } },
+      ],
+    };
+    const f = stub((url) => (url.endsWith('/relay') ? { ok: true, relayPort: 41642, grant: 'no_permission', grantText: 'G-A' } : st));
+    const onNotice = vi.fn();
+    mount(<NetworkTab active kick={0} onNotice={onNotice} onFix={vi.fn()} />);
+    await flush();
+    let text = host!.textContent!;
+    expect(text).toContain('绕开代理 TUN');
+    expect(text).toContain('已自动关闭');
+    expect(text).toContain('UDP 探测失败');
+    expect(text).toContain('路由器端口映射：无');
+    const row = [...host!.querySelectorAll<HTMLButtonElement>('.cz-evolve-peer__main')].find((b) => b.textContent!.includes('far'))!;
+    await act(async () => { row.click(); });
+    text = host!.textContent!;
+    expect(text).toContain('tailscale set --relay-server-port=41642');
+    expect(text).toContain('G-C');
+    expect(text).not.toContain('G-A');
+    const on = [...host!.querySelectorAll('button')].find((b) => b.textContent === '开启中继')!;
+    await act(async () => { on.click(); });
+    await flush();
+    const call = f.mock.calls.find(([u]) => String(u).endsWith('/relay'))!;
+    expect(JSON.parse(String(call[1]!.body))).toEqual({ target: '100.64.0.2', enabled: true });
+    expect(onNotice).toHaveBeenCalledWith(expect.stringContaining('policy_file'));
+    expect(host!.textContent).toContain('G-A');
+  });
+
+  it('非 Windows（bypassTun 为空）不显示绕开开关', async () => {
+    stub(() => status);
+    mount(<NetworkTab active kick={0} onNotice={vi.fn()} onFix={vi.fn()} />);
+    await flush();
+    expect(host!.textContent).not.toContain('绕开代理 TUN');
+  });
   it('列出节点路径与结论，本机问题可交给模型修复', async () => {
     stub((url) => (url.endsWith('/fix') ? { text: '修复提示' } : status));
     const onFix = vi.fn();

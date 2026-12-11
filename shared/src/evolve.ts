@@ -590,6 +590,8 @@ export interface NetRelayCandidate {
   mode: 'managed' | 'manual';
   command?: string;
   hint?: string;
+  /** 授权该节点当中继的 ACL grant，没有 policy_file 权限时让用户自己粘贴 */
+  grantText: string;
 }
 
 export interface NetBypassAutoOff {

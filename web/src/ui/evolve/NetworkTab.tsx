@@ -1,13 +1,16 @@
 // 网络页：本机 tailscaled 到每个节点走的路径（直连 / 对端中继 / DERP）、诊断结论与处置建议。
 // 「优化」= 对节点做一轮 disco ping 触发打洞；问题在本机时可以「交给模型修复」（新会话，按工具包 tailnet 子技能改本机代理配置）。
 // 「直连保活」开关：后台每 25 秒 ping 一次，让打通的直连不因闲置掉回中继，并统计近 1 小时的路径切换。
+// 「绕开代理 TUN」开关（仅 Windows）：Tailscale 的 UDP 与访问路由器的请求走物理网卡；开着打不通时服务端会自动关掉并在这里提示。
+// DERP 节点展开后列出可当对端中继的公网节点：装了 Cosyee 的一键开启，其余给命令和 ACL grant。
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { NetDiagnosis, NetPathKind, NetPeerPath, NetworkStatus } from '@cosyee/shared';
+import type { NetDiagnosis, NetPathKind, NetPeerPath, NetRelayCandidate, NetworkStatus, TailnetOpResult } from '@cosyee/shared';
 import { api } from '../../core/api';
 import { startVisibleInterval } from '../../core/visibility';
 import { Icon } from '../icons/Icon';
 import { formatAbsoluteTime } from '../sidebar/formatTime';
 import { Switch } from '../kit';
+import { CopyButton } from '../files/PathActions';
 
 const POLL_MS = 15_000;
 
@@ -53,6 +56,23 @@ export function fmtSince(ms: number): string {
 }
 
 /** 行内显示的路径细节：直连地址 / 中继区域 / 闲置上次端点 / 最近一次 ping */
+/** 一段可复制的命令 / 规则文本 */
+function CopyLine({ text, label }: { text: string; label: string }) {
+  return (
+    <div className="cz-evolve-relay__copyline">
+      <code>{text}</code>
+      <CopyButton text={text} label={label} className="cz-pathact cz-evolve-relay__copy" />
+    </div>
+  );
+}
+
+function grantNotice(name: string, r: TailnetOpResult): string {
+  if (r.grant === 'added' || r.grant === 'exists') return `${name} 已开启中继，访问策略已授权。稍后对该节点点「优化」`;
+  if (r.grant === 'no_permission') return `${name} 已开启中继；OAuth 凭据没有 policy_file 权限，请手动添加下方授权规则`;
+  if (r.grant === 'no_credential') return `${name} 已开启中继；未配置 OAuth 凭据，请手动添加下方授权规则`;
+  return `${name} 已开启中继`;
+}
+
 function pathDetail(p: Peer): string {
   const lat = p.probe?.latencyMs != null ? ` · ${Math.round(p.probe.latencyMs)} ms` : '';
   if (p.path === 'direct') return `${p.curAddr}${lat}`;
@@ -77,6 +97,9 @@ export function NetworkTab({ active, kick, onNotice, onFix }: NetworkTabProps) {
   const [fixing, setFixing] = useState(false);
   const [exitsDraft, setExitsDraft] = useState<string | null>(null);
   const [savingKeep, setSavingKeep] = useState(false);
+  const [savingBypass, setSavingBypass] = useState(false);
+  /** 中继开启结果，按候选节点 IP 记 */
+  const [relayDone, setRelayDone] = useState<Record<string, TailnetOpResult>>({});
   const alive = useRef(true);
   useEffect(() => {
     alive.current = true;
@@ -163,6 +186,33 @@ export function NetworkTab({ active, kick, onNotice, onFix }: NetworkTabProps) {
     }
   };
 
+  const toggleBypass = async (on: boolean) => {
+    setSavingBypass(true);
+    try {
+      await api.tailnetBypassTun('self', on);
+      onNotice(on ? '已开启绕开代理 TUN，正在重新打洞' : '已关闭绕开代理 TUN');
+      load();
+    } catch (e) {
+      onNotice(`切换失败：${errText(e)}`);
+    } finally {
+      if (alive.current) setSavingBypass(false);
+    }
+  };
+
+  const enableRelay = async (c: NetRelayCandidate) => {
+    const key = `relay:${c.ip}`;
+    setPending((s) => new Set(s).add(key));
+    try {
+      const r = await api.tailnetRelay(c.ip, true);
+      if (alive.current) setRelayDone((m) => ({ ...m, [c.ip]: r }));
+      onNotice(grantNotice(c.name, r));
+    } catch (e) {
+      onNotice(`开启中继失败：${errText(e)}`);
+    } finally {
+      if (alive.current) setPending((s) => { const n = new Set(s); n.delete(key); return n; });
+    }
+  };
+
   if (!st) {
     return (
       <div className="cz-evolve-net">
@@ -226,6 +276,11 @@ export function NetworkTab({ active, kick, onNotice, onFix }: NetworkTabProps) {
         <div className="cz-evolve-net__hint">
           {online} 个节点在线，{direct} 个已直连
           {st.proxyProcs.length > 0 && <> · 本机代理软件：{st.proxyProcs.join('、')}</>}
+          {st.netcheck && (
+            <span title="路由器为本机 Tailscale 打开的端口（UPnP / NAT-PMP / PCP）。对端在对称 NAT（如手机流量）后面时，需要它才能直连">
+              {' · '}路由器端口映射：{st.netcheck.portMapping.length ? st.netcheck.portMapping.join(' / ') : '无'}
+            </span>
+          )}
           {st.watchedAt ? <> · 上次巡检 {formatAbsoluteTime(st.watchedAt)}</> : st.watching ? <> · 后台巡检即将开始首轮</> : <> · 后台巡检未开启</>}
         </div>
       </section>
@@ -286,6 +341,49 @@ export function NetworkTab({ active, kick, onNotice, onFix }: NetworkTabProps) {
                           {p.diagnosis.advice.map((a) => <li key={a}>{a}</li>)}
                         </ol>
                       )}
+                      {(p.diagnosis.relayCandidates?.length ?? 0) > 0 && (
+                        <div className="cz-evolve-relay">
+                          <div className="cz-evolve-relay__title">借公网节点转发（对端中继）</div>
+                          <div className="cz-evolve-relay__desc">两端打不通时，由一台公网直连的节点转发，通常比 DERP 快。开启后还要在 Tailscale 访问策略的 grants 里授权：OAuth 凭据有 policy_file 权限时自动写入，否则复制下面的授权规则手动添加。</div>
+                          {p.diagnosis.relayCandidates!.map((c) => {
+                            const done = relayDone[c.ip];
+                            const busyRelay = pending.has(`relay:${c.ip}`);
+                            const needGrant = c.mode === 'manual' || (done && done.grant !== 'added' && done.grant !== 'exists');
+                            return (
+                              <div className="cz-evolve-relay__item" key={c.id}>
+                                <div className="cz-evolve-relay__head">
+                                  <span className="cz-evolve-relay__name">{c.name}</span>
+                                  <span className="cz-evolve-net__mono">{c.ip}</span>
+                                  <span className="cz-evolve-dim">{c.os} · 直连 {c.curAddr}</span>
+                                  {c.mode === 'managed' && (
+                                    <button
+                                      type="button"
+                                      className="cz-evolve-btn is-small"
+                                      disabled={busyRelay || !!done}
+                                      onClick={() => void enableRelay(c)}
+                                    >
+                                      {busyRelay ? '开启中…' : done ? '已开启' : '开启中继'}
+                                    </button>
+                                  )}
+                                </div>
+                                {c.mode === 'manual' && c.command && (
+                                  <>
+                                    <div className="cz-evolve-relay__step">这台没装 Cosyee 客户端，在它上面运行：</div>
+                                    <CopyLine text={c.command} label="复制命令" />
+                                    {c.hint && <div className="cz-evolve-relay__step is-dim">{c.hint}</div>}
+                                  </>
+                                )}
+                                {needGrant && (
+                                  <>
+                                    <div className="cz-evolve-relay__step">授权规则：</div>
+                                    <CopyLine text={done?.grantText ?? c.grantText} label="复制授权规则" />
+                                  </>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
                       <dl className="cz-evolve-peer__kv">
                         <dt>地址</dt><dd className="cz-evolve-net__mono">{p.ip}{p.os ? ` · ${p.os}` : ''}</dd>
                         <dt>候选</dt>
@@ -316,6 +414,30 @@ export function NetworkTab({ active, kick, onNotice, onFix }: NetworkTabProps) {
           </div>
         )}
       </section>
+
+      {typeof self.bypassTun === 'boolean' && (
+        <section className="cz-evolve-sec">
+          <h3 className="cz-evolve-sec__title">绕开代理 TUN</h3>
+          <div className="cz-evolve-net__exits">
+            <Switch
+              size="sm"
+              aria-label="绕开代理 TUN"
+              checked={self.bypassTun}
+              disabled={savingBypass}
+              onCheckedChange={(v) => void toggleBypass(v)}
+            />
+            <span>{self.bypassTun ? '已开启' : st.bypassAutoOff ? '已自动关闭' : '已关闭'}</span>
+          </div>
+          {!self.bypassTun && st.bypassAutoOff && (
+            <div className="cz-evolve-net__hint is-warn" role="status">
+              {formatAbsoluteTime(st.bypassAutoOff.at)} {st.bypassAutoOff.reason}，已改回经代理发送。换网络后会自动再试一次。
+            </div>
+          )}
+          <div className="cz-evolve-net__hint">
+            开着时，Tailscale 打洞用的 UDP 和访问路由器的请求直接走物理网卡，不经过代理软件的 TUN 网卡：端口不被改写，路由器端口映射也能用上。登录和 DERP 中继仍走代理；只影响 Tailscale 自己的流量，内容端到端加密。
+          </div>
+        </section>
+      )}
 
       <section className="cz-evolve-sec">
         <h3 className="cz-evolve-sec__title">直连保活</h3>

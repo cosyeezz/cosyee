@@ -53,6 +53,11 @@ export interface TailnetOverview {
   error?: string;
 }
 
+/** 授权节点当对端中继的 ACL grant 规则（可直接粘到 Tailscale 访问策略的 grants 数组里） */
+export function relayGrantText(ip: string): string {
+  return `{"src": ["autogroup:member"], "dst": [${JSON.stringify(ip)}], "app": {"tailscale.com/cap/relay": []}}`;
+}
+
 export type TailnetRelayGrantStatus = 'added' | 'exists' | 'removed' | 'no_permission' | 'no_credential';
 
 export interface TailnetRelayGrantResult {

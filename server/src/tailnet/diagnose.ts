@@ -4,6 +4,7 @@
 // 判定顺序：离线 → key 过期 → 直连不稳定（保活观察到频繁切换）→ 已直连（局域网 / 公网）→ 对端中继 → 闲置未测 → 本机的重复节点 →
 // 对端没有公网候选 → 对端候选是代理出口 → 同公网出口对照 → 同机实例出口对照 → 对端对称 NAT → 本机 UDP 被代理接管 → 其他。
 import type { NetcheckInfo, NetDiagnosis, NetPeerPath, NetProbeKind, NetRelayCandidate, NetSelfInfo } from '@cosyee/shared';
+import { relayGrantText } from '@cosyee/shared';
 import { supportsBypassTun } from './cli.js';
 
 export type AddrClass = 'skip' | 'private' | 'cgnat' | 'public' | 'v6' | 'v6-public';
@@ -111,7 +112,7 @@ export function buildRelayCandidates(p: NetPeerPath, inp: DiagnoseInput): NetRel
     const managed = inp.managedPeerIps?.has(q.ip) ?? false;
     out.push(
       managed
-        ? { id: q.id, name: q.name, ip: q.ip, curAddr: q.curAddr, os: q.os, mode: 'managed' }
+        ? { id: q.id, name: q.name, ip: q.ip, curAddr: q.curAddr, os: q.os, mode: 'managed', grantText: relayGrantText(q.ip) }
         : {
             id: q.id,
             name: q.name,
@@ -121,6 +122,7 @@ export function buildRelayCandidates(p: NetPeerPath, inp: DiagnoseInput): NetRel
             mode: 'manual',
             command: MANUAL_RELAY_CMD,
             hint: MANUAL_RELAY_HINT,
+            grantText: relayGrantText(q.ip),
           },
     );
   }
