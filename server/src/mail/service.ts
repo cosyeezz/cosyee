@@ -7,7 +7,7 @@ import type { ClaudeTranslateDeps } from '../translate/claudeRunner.js';
 import { formatHlc, type VaultService } from '../vault/index.js';
 import { copyMailSettings, HttpError, sanitizeMailSettings } from '../workspaces.js';
 import { MailAi } from './ai.js';
-import { MailCache } from './cache.js';
+import { MailCache, matchesCategory } from './cache.js';
 import {
   ImapPool,
   MAIL_PRESETS,
@@ -754,7 +754,13 @@ export class MailService {
             for (const item of res.items) {
               if (!byId.has(item.id)) {
                 const cached = cache.getMessage(item.id);
-                byId.set(item.id, cached ?? item);
+                if (cached) {
+                  if (matchesCategory(cached.ai?.category, query.category)) {
+                    byId.set(item.id, cached);
+                  }
+                } else if (!query.category || query.category === 'all') {
+                  byId.set(item.id, item);
+                }
               }
             }
           } catch (err) {
@@ -775,7 +781,7 @@ export class MailService {
         hasMore: offset + paged.length < merged.length,
         unread: cache.getUnreadCounts(targetIds),
         errors,
-        counts: cache.getCounts(targetIds),
+        counts: cache.getCounts(targetIds, q),
         syncedAt,
       };
     }

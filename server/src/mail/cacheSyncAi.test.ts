@@ -4,6 +4,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DEFAULT_MAIL_SETTINGS, MAIL_CODE_TTL_MS } from '@cosyee/shared';
 import { sanitizeMailSettings } from '../workspaces.js';
+import { matchesCategory } from './cache.js';
 import {
   ImapPool,
   MailAi,
@@ -240,6 +241,151 @@ describe('MailCache', () => {
       expect(cache.listMessages({ accountIds: ['a'], limit: 20 }).total).toBe(0);
     } finally {
       cache.close();
+    }
+  });
+
+  it('getCounts 支持按搜索词 q 统计且转义 LIKE 通配符', () => {
+    const cache = new MailCache(':memory:');
+    try {
+      const base = 1_700_000_000_000;
+      cache.upsertMessages([
+        { id: 'a:1:1', accountId: 'a', uid: 1, uidValidity: '1', subject: '100% 电费账单', from: { name: 'Power', address: 'bill@power.com' }, date: base + 1000, seen: false, flagged: false, size: 100, hasAttachments: false, snippet: '请支付本月电费' },
+        { id: 'a:1:2', accountId: 'a', uid: 2, uidValidity: '1', subject: '普通通知', from: { name: 'Alice', address: 'alice@x.com' }, date: base + 2000, seen: false, flagged: false, size: 100, hasAttachments: false, snippet: 'hello' },
+        { id: 'a:1:3', accountId: 'a', uid: 3, uidValidity: '1', subject: '账单促销活动', from: { name: 'Shop', address: 'ad@shop.com' }, date: base + 3000, seen: false, flagged: false, size: 100, hasAttachments: false, snippet: '返现' },
+        { id: 'a:1:4', accountId: 'a', uid: 4, uidValidity: '1', subject: '未分类账单邮件', from: { name: 'Bob', address: 'bob@x.com' }, date: base + 4000, seen: false, flagged: false, size: 100, hasAttachments: false, snippet: 'pending' },
+        { id: 'b:1:1', accountId: 'b', uid: 1, uidValidity: '1', subject: '其他账号账单', from: { name: 'Bank', address: 'bank@b.com' }, date: base + 5000, seen: false, flagged: false, size: 100, hasAttachments: false, snippet: '明细' },
+      ]);
+      cache.updateAiResult('a:1:1', { category: 'bill', summary: '电费账单', importance: 2, codes: [], facts: [], notify: false, aiAt: base });
+      cache.updateAiResult('a:1:2', { category: 'important', summary: '账单核对说明', importance: 3, codes: [], facts: [], notify: true, aiAt: base });
+      cache.updateAiResult('a:1:3', { category: 'promo', summary: '促销广告', importance: 0, codes: [], facts: [], notify: false, aiAt: base });
+      cache.updateAiResult('b:1:1', { category: 'bill', summary: '银行账单', importance: 2, codes: [], facts: [], notify: false, aiAt: base });
+
+      // 按账号 a + 搜索词 "账单"：命中 a:1:1(subject/summary)、a:1:2(summary)、a:1:3(promo)、a:1:4(未分类)
+      expect(cache.getCounts(['a'], '账单')).toEqual({
+        all: 3,
+        important: 1,
+        code: 0,
+        bill: 1,
+        subscription: 0,
+        filtered: 1,
+      });
+
+      // 不限账号 + 搜索词 "账单"：额外包含 b:1:1
+      expect(cache.getCounts(undefined, '账单')).toEqual({
+        all: 4,
+        important: 1,
+        code: 0,
+        bill: 2,
+        subscription: 0,
+        filtered: 1,
+      });
+
+      // LIKE 通配符 % 按字面量转义，只命中 a:1:1
+      expect(cache.getCounts(['a'], '100%')).toEqual({
+        all: 1,
+        important: 0,
+        code: 0,
+        bill: 1,
+        subscription: 0,
+        filtered: 0,
+      });
+
+      // 空白 q 等同不带 q
+      expect(cache.getCounts(['a'], '   ')).toEqual(cache.getCounts(['a']));
+    } finally {
+      cache.close();
+    }
+  });
+
+  it('matchesCategory 各分类筛选口径与 listMessages 一致', () => {
+    // all / undefined：不含 promo 和 spam，包含 null / undefined / 其余分类
+    for (const filter of [undefined, 'all'] as const) {
+      expect(matchesCategory(null, filter)).toBe(true);
+      expect(matchesCategory(undefined, filter)).toBe(true);
+      expect(matchesCategory('important', filter)).toBe(true);
+      expect(matchesCategory('bill', filter)).toBe(true);
+      expect(matchesCategory('social', filter)).toBe(true);
+      expect(matchesCategory('promo', filter)).toBe(false);
+      expect(matchesCategory('spam', filter)).toBe(false);
+    }
+
+    // filtered：仅命中 promo 和 spam
+    expect(matchesCategory('promo', 'filtered')).toBe(true);
+    expect(matchesCategory('spam', 'filtered')).toBe(true);
+    expect(matchesCategory(null, 'filtered')).toBe(false);
+    expect(matchesCategory(undefined, 'filtered')).toBe(false);
+    expect(matchesCategory('bill', 'filtered')).toBe(false);
+
+    // 具体分类：严格等值匹配
+    expect(matchesCategory('bill', 'bill')).toBe(true);
+    expect(matchesCategory('important', 'bill')).toBe(false);
+    expect(matchesCategory('promo', 'bill')).toBe(false);
+    expect(matchesCategory(null, 'bill')).toBe(false);
+    expect(matchesCategory(undefined, 'bill')).toBe(false);
+    expect(matchesCategory('code', 'code')).toBe(true);
+    expect(matchesCategory('subscription', 'subscription')).toBe(true);
+  });
+
+  it('MailService 搜索合并 IMAP 结果时按分类过滤，且 counts 仅统计匹配搜索词的缓存邮件', async () => {
+    const base = 1_700_000_000_000;
+    const client = new MockSyncImapClient({
+      uidValidity: 1n,
+      messages: [
+        { uid: 1, subject: '正文命中账单的归档邮件', from: { name: 'Util', address: 'u@x.com' }, date: new Date(base + 1000), flags: new Set(), size: 100 },
+        { uid: 2, subject: '三月电费账单', from: { name: 'Power', address: 'p@x.com' }, date: new Date(base + 2000), flags: new Set(), size: 100 },
+        { uid: 3, subject: '账单审批提醒', from: { name: 'Boss', address: 'b@x.com' }, date: new Date(base + 3000), flags: new Set(), size: 100 },
+        { uid: 4, subject: '账单分期广告', from: { name: 'Ad', address: 'ad@x.com' }, date: new Date(base + 4000), flags: new Set(), size: 100 },
+        { uid: 5, subject: '未分类账单', from: { name: 'New', address: 'n@x.com' }, date: new Date(base + 5000), flags: new Set(), size: 100 },
+      ],
+    });
+    const cache = new MailCache(':memory:');
+    const svc = new MailService({
+      dataDir: tmpDir,
+      cache,
+      resolveProxy: async () => undefined,
+      factory: () => client,
+    });
+    try {
+      const acc = await svc.createAccount({ email: 'search@test.com', host: 'imap.test', port: 993, secure: true, password: 'p' });
+      // 首次同步将 uid 1..5 写入本地缓存
+      await svc.listMessages({ limit: 50 });
+
+      const id = (uid: number) => encodeMessageId(acc.id, '1', uid);
+      // uid 1 的 subject 不含 "电费"，仅靠 IMAP search 返回；将其标为 bill
+      cache.updateAiResult(id(1), { category: 'bill', summary: '水费记录', importance: 2, codes: [], facts: [], notify: false, aiAt: base });
+      cache.updateAiResult(id(2), { category: 'bill', summary: '电费账单', importance: 2, codes: [], facts: [], notify: false, aiAt: base });
+      cache.updateAiResult(id(3), { category: 'important', summary: '电费审批', importance: 3, codes: [], facts: [], notify: true, aiAt: base });
+      cache.updateAiResult(id(4), { category: 'promo', summary: '电费满减', importance: 0, codes: [], facts: [], notify: false, aiAt: base });
+      // uid 5 保持未分类（category = NULL）
+
+      // 追加一封仅在 IMAP 存在、未入本地缓存的邮件 uid 6
+      client.messages.push({
+        uid: 6,
+        subject: '未缓存电费邮件',
+        from: { name: 'Remote', address: 'r@x.com' },
+        date: new Date(base + 6000),
+        flags: new Set(),
+        size: 100,
+      });
+
+      // category=bill：保留本地命中的 bill(uid 2) 和 IMAP 补充的已缓存 bill(uid 1)；
+      // 过滤掉 important(uid 3)、promo(uid 4)、已缓存未分类(uid 5) 以及未缓存(uid 6)
+      const billRes = await svc.listMessages({ q: '电费', category: 'bill' });
+      expect(billRes.items.map((i) => i.id)).toEqual([id(2), id(1)]);
+      expect(billRes.counts).toEqual({
+        all: 2, // 本地命中 "电费" 的 uid 2(bill) + uid 3(important)
+        important: 1,
+        code: 0,
+        bill: 1,
+        subscription: 0,
+        filtered: 1, // 本地命中 "电费" 的 uid 4(promo)
+      });
+
+      // category=all：允许未缓存的 IMAP 结果(uid 6)与未分类缓存(uid 5)加入，仍排除 promo(uid 4)
+      const allRes = await svc.listMessages({ q: '电费', category: 'all' });
+      expect(allRes.items.map((i) => i.id)).toEqual([id(6), id(5), id(3), id(2), id(1)]);
+    } finally {
+      await svc.stop();
     }
   });
 

@@ -221,6 +221,31 @@ function escapeLike(s: string): string {
   return s.replace(/[\\%_]/g, (c) => `\\${c}`);
 }
 
+function appendSearchQueryCond(conds: string[], params: unknown[], q: string | undefined): void {
+  const trimmed = q?.trim();
+  if (!trimmed) return;
+  const pat = `%${escapeLike(trimmed)}%`;
+  conds.push(
+    `(subject LIKE ? ESCAPE '\\' OR from_name LIKE ? ESCAPE '\\' OR from_addr LIKE ? ESCAPE '\\' OR snippet LIKE ? ESCAPE '\\' OR COALESCE(summary, '') LIKE ? ESCAPE '\\')`,
+  );
+  params.push(pat, pat, pat, pat, pat);
+}
+
+/** 判定邮件分类是否命中筛选条件，口径与 listMessages SQL 条件保持一致 */
+export function matchesCategory(
+  cat: string | null | undefined,
+  filter: MailCategoryFilter | undefined,
+): boolean {
+  const target = filter ?? 'all';
+  if (target === 'all') {
+    return cat !== 'promo' && cat !== 'spam';
+  }
+  if (target === 'filtered') {
+    return cat === 'promo' || cat === 'spam';
+  }
+  return cat === target;
+}
+
 function rowToAi(r: Record<string, unknown>): MailAiInfo | undefined {
   const cat = asNullableStr(r.category);
   if (!cat || !VALID_CATEGORIES.has(cat)) return undefined;
@@ -543,14 +568,7 @@ export class MailCache {
       params.push(cat);
     }
 
-    const q = query.q?.trim();
-    if (q) {
-      const pat = `%${escapeLike(q)}%`;
-      conds.push(
-        `(subject LIKE ? ESCAPE '\\' OR from_name LIKE ? ESCAPE '\\' OR from_addr LIKE ? ESCAPE '\\' OR snippet LIKE ? ESCAPE '\\' OR COALESCE(summary, '') LIKE ? ESCAPE '\\')`,
-      );
-      params.push(pat, pat, pat, pat, pat);
-    }
+    appendSearchQueryCond(conds, params, query.q);
 
     const where = conds.length > 0 ? `WHERE ${conds.join(' AND ')}` : '';
     const countRow = this.db.prepare(`SELECT COUNT(*) AS cnt FROM messages ${where}`).get(...params);
@@ -576,8 +594,8 @@ export class MailCache {
     };
   }
 
-  /** 分类计数：all 不含 promo 和 spam；filtered = promo + spam */
-  getCounts(accountIds?: string[]): Record<MailCategoryFilter, number> {
+  /** 分类计数：all 不含 promo 和 spam；filtered = promo + spam；传入 q 时仅统计命中搜索词的行 */
+  getCounts(accountIds?: string[], q?: string): Record<MailCategoryFilter, number> {
     const counts: Record<MailCategoryFilter, number> = {
       all: 0,
       important: 0,
@@ -586,14 +604,16 @@ export class MailCache {
       subscription: 0,
       filtered: 0,
     };
-    let sql = 'SELECT category, COUNT(*) AS cnt FROM messages';
+    const conds: string[] = [];
     const params: unknown[] = [];
     if (accountIds && accountIds.length > 0) {
       const ph = accountIds.map(() => '?').join(', ');
-      sql += ` WHERE account_id IN (${ph})`;
+      conds.push(`account_id IN (${ph})`);
       params.push(...accountIds);
     }
-    sql += ' GROUP BY category';
+    appendSearchQueryCond(conds, params, q);
+    const where = conds.length > 0 ? ` WHERE ${conds.join(' AND ')}` : '';
+    const sql = `SELECT category, COUNT(*) AS cnt FROM messages${where} GROUP BY category`;
     const rows = this.db.prepare(sql).all(...params);
     for (const r of rows) {
       const cat = asNullableStr(r.category);

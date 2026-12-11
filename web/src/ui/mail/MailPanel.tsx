@@ -35,6 +35,25 @@ import './MailPanel.css';
 /** 窄屏邮箱下拉里「所有邮箱」的取值（下拉不接受空字符串） */
 const ALL_ACCTS = '__all';
 
+/** 把文本里与搜索词相同（不区分大小写）的片段包进 <mark>；无搜索词原样返回 */
+function highlight(text: string, q: string): React.ReactNode {
+  if (!q || !text) return text;
+  const lower = text.toLowerCase();
+  const needle = q.toLowerCase();
+  const out: React.ReactNode[] = [];
+  let from = 0;
+  let at = lower.indexOf(needle);
+  if (at < 0) return text;
+  while (at >= 0) {
+    if (at > from) out.push(text.slice(from, at));
+    out.push(<mark key={at} className="cz-mail-hl">{text.slice(at, at + needle.length)}</mark>);
+    from = at + needle.length;
+    at = lower.indexOf(needle, from);
+  }
+  if (from < text.length) out.push(text.slice(from));
+  return out;
+}
+
 export interface MailListQuery {
   account?: string;
   category?: MailCategoryFilter;
@@ -278,6 +297,11 @@ export default function MailPanel({
     return () => window.clearTimeout(t);
   }, [queryDraft]);
 
+  const clearSearch = useCallback(() => {
+    setQueryDraft('');
+    setQuery('');
+  }, []);
+
   const openMessage = useCallback(
     async (id: string) => {
       const seq = ++msgSeq.current;
@@ -427,6 +451,12 @@ export default function MailPanel({
                 onChange={(e) => setQueryDraft(e.target.value)}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') setQuery(queryDraft.trim());
+                  // Esc 先清空搜索；框已空时才交给面板关闭
+                  if (e.key === 'Escape' && (queryDraft || query)) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    clearSearch();
+                  }
                 }}
                 prefix={<Icon name="search" size={14} />}
               />
@@ -584,6 +614,20 @@ export default function MailPanel({
                   </div>
                 )}
 
+                {query && (
+                  <div className="cz-mail-searchbar" role="status" aria-live="polite">
+                    <Icon name={listLoading ? 'refresh' : 'search'} size={13} className={listLoading ? 'cz-mail-spin' : undefined} />
+                    <span className="cz-mail-searchbar__text">
+                      {listLoading ? (
+                        <>正在搜索「<b>{query}</b>」…</>
+                      ) : (
+                        <>「<b>{query}</b>」的结果 · {list.total} 封{list.errors.length > 0 ? '（部分邮箱未能搜索）' : ''}</>
+                      )}
+                    </span>
+                    <Button size="sm" variant="ghost" onClick={clearSearch}>清除搜索</Button>
+                  </div>
+                )}
+
                 <div className="cz-mail-list__scroll">
                   {listErr ? (
                     <div className="cz-mail-blank" role="alert">
@@ -609,7 +653,7 @@ export default function MailPanel({
                       </div>
                     </div>
                   ) : (
-                    <ul className="cz-mail-items">
+                    <ul className={`cz-mail-items${listLoading && query ? ' is-stale' : ''}`}>
                       {list.items.map((it) => {
                         const a = acctById.get(it.accountId);
                         const cat = it.ai ? CATEGORY_META[it.ai.category] : null;
@@ -625,16 +669,16 @@ export default function MailPanel({
                             >
                               <span className="cz-mail-item__row">
                                 <span className="cz-mail-acct__dot" title={a ? a.label || a.email : undefined} aria-hidden="true" />
-                                <span className="cz-mail-item__from">{senderName(it.from)}</span>
+                                <span className="cz-mail-item__from">{highlight(senderName(it.from), query)}</span>
                                 {it.hasAttachments && <Icon name="paperclip" size={12} className="cz-mail-item__clip" />}
                                 <span className="cz-mail-item__date">{listDate(it.date)}</span>
                               </span>
-                              <span className="cz-mail-item__subject">{it.subject || '（无主题）'}</span>
+                              <span className="cz-mail-item__subject">{it.subject ? highlight(it.subject, query) : '（无主题）'}</span>
                               {(line || cat?.tag) && (
                                 <span className="cz-mail-item__row cz-mail-item__row--ai">
                                   {cat?.tag && <Badge variant={cat.tone}>{cat.name}</Badge>}
                                   {it.ai?.codes[0] && <span className="cz-mail-item__code">{it.ai.codes[0].value}</span>}
-                                  {line && <span className="cz-mail-item__sum">{line}</span>}
+                                  {line && <span className="cz-mail-item__sum">{highlight(line, query)}</span>}
                                 </span>
                               )}
                               {!it.seen && <span className="cz-mail-sr">未读</span>}

@@ -178,10 +178,14 @@ function makeClient(scene: Scene): MailClient {
       const errors = scene === 'error' ? [{ accountId: 'a2', message: 'Connection timed out after 15000ms (connect ETIMEDOUT 142.250.157.108:993)' }] : [];
       if (scene === 'error') pool = pool.filter((m) => m.accountId !== 'a2');
       if (o.account) pool = pool.filter((m) => m.accountId === o.account);
+      if (o.q) {
+        const ql = o.q.toLowerCase();
+        pool = pool.filter((m) => [m.subject, m.from?.name, m.from?.address, m.snippet, m.ai?.summary].some((t) => t?.toLowerCase().includes(ql)));
+        await sleep(600);
+      }
       const counts: Partial<Record<MailCategoryFilter, number>> = {};
       for (const c of ['all', 'important', 'code', 'bill', 'subscription', 'filtered'] as const) counts[c] = pool.filter((m) => inCategory(m, c) && (c === 'all' || c === 'filtered' || !m.seen)).length;
       pool = pool.filter((m) => inCategory(m, o.category));
-      if (o.q) pool = pool.filter((m) => m.subject.includes(o.q!) || m.from?.name.includes(o.q!));
       const capped = pool.slice(0, Math.min(pool.length, window * (o.account ? 1 : 3)));
       const unread: Record<string, number> = {};
       for (const a of accounts) unread[a.id] = items.filter((m) => m.accountId === a.id && !m.seen && inCategory(m, 'all')).length;
