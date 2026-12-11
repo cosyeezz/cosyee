@@ -1,0 +1,565 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { DEFAULT_MAIL_SETTINGS, MAIL_CODE_TTL_MS } from '@cosyee/shared';
+import { sanitizeMailSettings } from '../workspaces.js';
+import {
+  ImapPool,
+  MailAi,
+  MailCache,
+  MailService,
+  MailSync,
+  computeImapIdleTimeoutMs,
+  encodeMessageId,
+  extractLocalCodes,
+  loadAiTriagePrompt,
+  parseAiTriageResponse,
+  type ImapClientLike,
+  type MailNotice,
+  type ResolvedMailAccount,
+} from './index.js';
+
+let tmpDir: string;
+
+beforeEach(() => {
+  tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-mail-csa-'));
+});
+
+afterEach(() => {
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+interface MockMsg {
+  uid: number;
+  subject: string;
+  from: { name: string; address: string };
+  date: Date;
+  flags: Set<string>;
+  size: number;
+  snippetText?: string;
+  source?: Buffer;
+  modseq?: bigint;
+}
+
+class MockSyncImapClient implements ImapClientLike {
+  usable = true;
+  capabilities = new Map<string, boolean | number>();
+  mailbox: { exists: number; uidValidity: bigint; uidNext?: number; highestModseq?: bigint } | false = false;
+  uidValidity: bigint;
+  uidNext?: number;
+  highestModseq?: bigint;
+  messages: MockMsg[];
+  fetchCalls: Array<{ range: string | number[]; query: Record<string, unknown>; options?: { uid?: boolean; changedSince?: bigint } }> = [];
+  searchCalls = 0;
+  connectError: Error | null = null;
+
+  constructor(opts: {
+    uidValidity?: bigint;
+    uidNext?: number;
+    highestModseq?: bigint;
+    messages?: MockMsg[];
+    capabilities?: string[];
+    connectError?: Error | null;
+  } = {}) {
+    this.uidValidity = opts.uidValidity ?? 100n;
+    this.uidNext = opts.uidNext;
+    this.highestModseq = opts.highestModseq;
+    this.messages = opts.messages ?? [];
+    for (const c of opts.capabilities ?? []) this.capabilities.set(c, true);
+    this.connectError = opts.connectError ?? null;
+  }
+
+  async connect(): Promise<void> {
+    if (this.connectError) throw this.connectError;
+    this.usable = true;
+  }
+
+  async logout(): Promise<void> {
+    this.usable = false;
+  }
+
+  close(): void {
+    this.usable = false;
+  }
+
+  async getMailboxLock(): Promise<{ release(): void }> {
+    const maxUid = this.messages.reduce((m, x) => Math.max(m, x.uid), 0);
+    this.mailbox = {
+      exists: this.messages.length,
+      uidValidity: this.uidValidity,
+      uidNext: this.uidNext ?? (maxUid > 0 ? maxUid + 1 : 1),
+      ...(this.highestModseq !== undefined ? { highestModseq: this.highestModseq } : {}),
+    };
+    return { release: () => {} };
+  }
+
+  async status(): Promise<{ messages: number; unseen: number; uidValidity: bigint }> {
+    const unseen = this.messages.filter((m) => !m.flags.has('\\Seen')).length;
+    return { messages: this.messages.length, unseen, uidValidity: this.uidValidity };
+  }
+
+  async *fetch(
+    range: string | number[],
+    query: Record<string, unknown>,
+    options?: { uid?: boolean; changedSince?: bigint },
+  ): AsyncIterable<any> {
+    this.fetchCalls.push({ range, query, options });
+    let selected: MockMsg[] = [];
+    if (Array.isArray(range)) {
+      const set = new Set(range);
+      selected = this.messages.filter((m) => set.has(m.uid));
+    } else if (typeof range === 'string') {
+      const [sRaw, eRaw] = range.split(':');
+      const s = Number(sRaw);
+      const e = eRaw === '*' ? Number.MAX_SAFE_INTEGER : Number(eRaw);
+      if (options?.uid) {
+        selected = this.messages.filter((m) => m.uid >= s && m.uid <= e);
+        // IMAP N:* 语义：即使没有 >= N 的邮件，也会返回最大 UID
+        if (selected.length === 0 && eRaw === '*' && this.messages.length > 0) {
+          const maxMsg = this.messages.reduce((a, b) => (a.uid >= b.uid ? a : b));
+          selected = [maxMsg];
+        }
+      } else {
+        selected = this.messages.slice(Math.max(0, s - 1), e);
+      }
+    }
+    if (options?.changedSince !== undefined) {
+      selected = selected.filter((m) => (m.modseq ?? 0n) > options.changedSince!);
+    }
+    for (const m of selected) {
+      yield {
+        uid: m.uid,
+        envelope: { subject: m.subject, from: [m.from], date: m.date },
+        flags: new Set(m.flags),
+        internalDate: m.date,
+        size: m.size,
+        bodyStructure: { type: 'text/plain' },
+        ...(m.snippetText ? { bodyParts: new Map([['TEXT', Buffer.from(m.snippetText, 'utf8')]]) } : {}),
+      };
+    }
+  }
+
+  async fetchOne(seq: string | number, _query: Record<string, unknown>, options?: { uid?: boolean }): Promise<any> {
+    const n = Number(seq);
+    const m = options?.uid ? this.messages.find((x) => x.uid === n) : this.messages[n - 1];
+    if (!m) return false;
+    return {
+      uid: m.uid,
+      flags: new Set(m.flags),
+      internalDate: m.date,
+      source:
+        m.source ??
+        Buffer.from(
+          [
+            `From: ${m.from.name} <${m.from.address}>`,
+            'To: Me <me@example.com>',
+            `Subject: ${m.subject}`,
+            `Date: ${m.date.toUTCString()}`,
+            'Content-Type: text/plain; charset=utf-8',
+            '',
+            m.snippetText ?? `Body for ${m.subject}`,
+          ].join('\r\n'),
+          'utf8',
+        ),
+    };
+  }
+
+  async search(): Promise<number[]> {
+    this.searchCalls++;
+    return this.messages.map((m) => m.uid);
+  }
+
+  async messageFlagsAdd(): Promise<boolean> {
+    return true;
+  }
+
+  async messageFlagsRemove(): Promise<boolean> {
+    return true;
+  }
+}
+
+function makeAccount(id: string, host = 'imap.test'): ResolvedMailAccount {
+  return {
+    id,
+    label: id,
+    email: `${id}@test.com`,
+    host,
+    port: 993,
+    secure: true,
+    user: `${id}@test.com`,
+    password: 'pw',
+    color: '#000000',
+    proxy: 'none',
+    mailbox: 'INBOX',
+    createdAt: 1,
+  };
+}
+
+describe('MailCache', () => {
+  it('读写、分类计数、all 不含 promo/spam、搜索与 uidValidity 变更清理', () => {
+    const cache = new MailCache(':memory:');
+    try {
+      const base = 1_700_000_000_000;
+      const added = cache.upsertMessages([
+        { id: 'a:1:1', accountId: 'a', uid: 1, uidValidity: '1', subject: '重要通知', from: { name: 'Alice', address: 'a@x.com' }, date: base + 1000, seen: false, flagged: false, size: 100, hasAttachments: false, snippet: '请确认合同' },
+        { id: 'a:1:2', accountId: 'a', uid: 2, uidValidity: '1', subject: '登录验证码', from: { name: 'GitHub', address: 'no@gh.com' }, date: base + 2000, seen: false, flagged: false, size: 100, hasAttachments: false, snippet: '验证码 123456' },
+        { id: 'a:1:3', accountId: 'a', uid: 3, uidValidity: '1', subject: '双十一大促', from: { name: 'Shop', address: 'ad@shop.com' }, date: base + 3000, seen: false, flagged: false, size: 100, hasAttachments: false, snippet: '全场五折' },
+        { id: 'a:1:4', accountId: 'a', uid: 4, uidValidity: '1', subject: '中奖通知', from: { name: 'Scam', address: 'scam@bad.com' }, date: base + 4000, seen: true, flagged: false, size: 100, hasAttachments: false, snippet: '点击领奖' },
+        { id: 'a:1:5', accountId: 'a', uid: 5, uidValidity: '1', subject: '未整理邮件', from: { name: 'Bob', address: 'bob@x.com' }, date: base + 5000, seen: false, flagged: false, size: 100, hasAttachments: false, snippet: 'hello' },
+      ]);
+      expect(added).toBe(5);
+
+      cache.updateAiResult('a:1:1', { category: 'important', summary: '合同确认', importance: 3, codes: [], facts: [], notify: true, aiAt: base });
+      cache.updateAiResult('a:1:2', { category: 'code', summary: 'GitHub 验证码', importance: 3, codes: [{ value: '123456' }], facts: [], notify: true, aiAt: base });
+      cache.updateAiResult('a:1:3', { category: 'promo', summary: '促销广告', importance: 0, codes: [], facts: [], notify: false, aiAt: base });
+      cache.updateAiResult('a:1:4', { category: 'spam', summary: '诈骗邮件', importance: 0, codes: [], facts: [], notify: false, aiAt: base });
+
+      const counts = cache.getCounts(['a']);
+      expect(counts).toEqual({
+        all: 3, // important + code + uncategorized（不含 promo/spam）
+        important: 1,
+        code: 1,
+        bill: 0,
+        subscription: 0,
+        filtered: 2, // promo + spam
+      });
+
+      const allRes = cache.listMessages({ accountIds: ['a'], category: 'all', limit: 20 });
+      expect(allRes.items.map((i) => i.id)).toEqual(['a:1:5', 'a:1:2', 'a:1:1']);
+
+      const filteredRes = cache.listMessages({ accountIds: ['a'], category: 'filtered', limit: 20 });
+      expect(filteredRes.items.map((i) => i.id)).toEqual(['a:1:4', 'a:1:3']);
+
+      // 本地搜索命中 summary 与 snippet
+      const qSummary = cache.listMessages({ accountIds: ['a'], q: '合同确认', limit: 20 });
+      expect(qSummary.items.map((i) => i.id)).toEqual(['a:1:1']);
+
+      // uidValidity 变更清理该账号数据
+      cache.clearAccountData('a');
+      expect(cache.listMessages({ accountIds: ['a'], limit: 20 }).total).toBe(0);
+    } finally {
+      cache.close();
+    }
+  });
+
+  it('bodies LRU 淘汰：超出数量上限与字节上限时按 fetchedAt 淘汰最旧记录', () => {
+    const cache = new MailCache(':memory:', { maxBodyCount: 3, maxBodyBytes: 500 });
+    try {
+      cache.putBody({ id: 'm1', accountId: 'a', html: '', text: 'a'.repeat(50), to: [], cc: [], attachments: [], fetchedAt: 100 });
+      cache.putBody({ id: 'm2', accountId: 'a', html: '', text: 'b'.repeat(50), to: [], cc: [], attachments: [], fetchedAt: 200 });
+      cache.putBody({ id: 'm3', accountId: 'a', html: '', text: 'c'.repeat(50), to: [], cc: [], attachments: [], fetchedAt: 300 });
+      // 访问 m1 刷新其 fetchedAt，使 m2 成为最旧
+      cache.getBody('m1', 350);
+      cache.putBody({ id: 'm4', accountId: 'a', html: '', text: 'd'.repeat(50), to: [], cc: [], attachments: [], fetchedAt: 400 });
+
+      expect(cache.hasBody('m2')).toBe(false);
+      expect(cache.hasBody('m1')).toBe(true);
+      expect(cache.hasBody('m3')).toBe(true);
+      expect(cache.hasBody('m4')).toBe(true);
+
+      // 写入超大正文触发字节上限淘汰
+      cache.putBody({ id: 'm5', accountId: 'a', html: '', text: 'e'.repeat(420), to: [], cc: [], attachments: [], fetchedAt: 500 });
+      expect(cache.getBodyStats().bytes).toBeLessThanOrEqual(500);
+      expect(cache.hasBody('m5')).toBe(true);
+      expect(cache.hasBody('m3')).toBe(false);
+    } finally {
+      cache.close();
+    }
+  });
+
+  it('200 封规模缓存命中时 listMessages 在 50ms 内返回', async () => {
+    const msgs: MockMsg[] = Array.from({ length: 200 }, (_, i) => ({
+      uid: i + 1,
+      subject: `Message #${i + 1}`,
+      from: { name: 'Sender', address: `s${i}@example.com` },
+      date: new Date(1_700_000_000_000 + i * 60_000),
+      flags: new Set(i % 2 === 0 ? ['\\Seen'] : []),
+      size: 512,
+    }));
+    const client = new MockSyncImapClient({ uidValidity: 1n, messages: msgs });
+    const svc = new MailService({
+      dataDir: tmpDir,
+      resolveProxy: async () => undefined,
+      factory: () => client,
+    });
+    try {
+      await svc.createAccount({ email: 'perf@test.com', host: 'imap.test', port: 993, secure: true, password: 'p' });
+      // 首次同步入库
+      await svc.listMessages({ limit: 50 });
+
+      const t0 = performance.now();
+      const res = await svc.listMessages({ limit: 50, offset: 0 });
+      const elapsedMs = performance.now() - t0;
+
+      expect(res.items).toHaveLength(50);
+      expect(res.total).toBe(200);
+      expect(elapsedMs).toBeLessThan(50);
+    } finally {
+      await svc.stop();
+    }
+  });
+});
+
+describe('MailSync 增量同步', () => {
+  it('覆盖首次同步、uidNext 增量拉新、CONDSTORE flags 刷新、uidValidity 变更重建与去重', async () => {
+    const cache = new MailCache(':memory:');
+    const client = new MockSyncImapClient({
+      uidValidity: 100n,
+      highestModseq: 10n,
+      capabilities: ['CONDSTORE'],
+      messages: [
+        { uid: 1, subject: 'First', from: { name: 'A', address: 'a@x.com' }, date: new Date('2026-12-01T00:00:00Z'), flags: new Set(), size: 100, snippetText: 'Hello snippet one', modseq: 5n },
+        { uid: 2, subject: 'Second', from: { name: 'B', address: 'b@x.com' }, date: new Date('2026-12-02T00:00:00Z'), flags: new Set(), size: 100, snippetText: '<p>HTML <b>snippet</b></p>', modseq: 10n },
+      ],
+    });
+    const pool = new ImapPool({ factory: () => client, resolveProxy: async () => undefined });
+    const acc = makeAccount('acc1');
+    const syncedEvents: Array<{ accountId: string; added: number }> = [];
+    const sync = new MailSync({
+      cache,
+      pool,
+      getAccounts: () => [acc],
+      getSettings: () => ({ ...DEFAULT_MAIL_SETTINGS, syncMinutes: 15 }),
+      onSynced: (accountId, added) => syncedEvents.push({ accountId, added }),
+      enablePrefetch: false,
+    });
+
+    try {
+      // 1. 首次同步
+      const r1 = await sync.syncNow('acc1');
+      expect(r1).toEqual([{ accountId: 'acc1', added: 2 }]);
+      expect(syncedEvents).toEqual([{ accountId: 'acc1', added: 2 }]);
+      expect(cache.getMessage('acc1:100:1')?.snippet).toBe('Hello snippet one');
+      expect(cache.getMessage('acc1:100:2')?.snippet).toBe('HTML snippet');
+      expect(cache.getSyncState('acc1')?.uidNext).toBe(3);
+
+      // IMAP 空闲超时应为 max(5min, 15+1min) = 16min
+      sync.reschedule();
+      expect(pool.getIdleTimeoutMs()).toBe(16 * 60_000);
+      expect(computeImapIdleTimeoutMs(1)).toBe(5 * 60_000);
+
+      // 2. 增量同步：新增 uid 3，并把 uid 1 标为已读（modseq=15 > 10）
+      client.messages[0]!.flags.add('\\Seen');
+      client.messages[0]!.modseq = 15n;
+      client.messages.push({
+        uid: 3,
+        subject: 'Third',
+        from: { name: 'C', address: 'c@x.com' },
+        date: new Date('2026-12-03T00:00:00Z'),
+        flags: new Set(),
+        size: 120,
+        modseq: 16n,
+      });
+      client.highestModseq = 16n;
+      client.fetchCalls = [];
+
+      const r2 = await sync.syncNow('acc1');
+      expect(r2).toEqual([{ accountId: 'acc1', added: 1 }]);
+      expect(client.fetchCalls.some((c) => c.range === '3:*' && c.options?.uid === true)).toBe(true);
+      expect(client.fetchCalls.some((c) => c.options?.changedSince === 10n)).toBe(true);
+      expect(cache.getMessage('acc1:100:1')?.seen).toBe(true);
+      expect(cache.getMessage('acc1:100:3')?.subject).toBe('Third');
+
+      // 3. uidValidity 变更：清旧数据并重新首次同步
+      client.uidValidity = 200n;
+      client.messages = [
+        { uid: 1, subject: 'Reset Msg', from: { name: 'R', address: 'r@x.com' }, date: new Date('2026-12-05T00:00:00Z'), flags: new Set(), size: 80 },
+      ];
+      const r3 = await sync.syncNow('acc1');
+      expect(r3).toEqual([{ accountId: 'acc1', added: 1 }]);
+      expect(cache.getMessage('acc1:100:1')).toBeNull();
+      expect(cache.getMessage('acc1:200:1')?.subject).toBe('Reset Msg');
+    } finally {
+      sync.stop();
+      await pool.closeAll();
+      cache.close();
+    }
+  });
+});
+
+describe('MailAi 解析、本地验证码规则、通知去重与 24 小时规则', () => {
+  it('loadAiTriagePrompt 读取 references/ai-triage.md 且不含大写占位符', () => {
+    const prompt = loadAiTriagePrompt();
+    expect(prompt.length).toBeGreaterThan(100);
+    expect(prompt.length).toBeLessThanOrEqual(3000);
+    expect(prompt).not.toMatch(/\{\{[A-Z0-9_]+\}\}/);
+  });
+
+  it('JSON 容错解析：支持代码块、尾逗号，单封缺失或非法不影响同批其他邮件', () => {
+    const raw = [
+      '以下是整理结果：',
+      '```json',
+      '[',
+      '  { "id": "m1", "category": "bill", "summary": "电费账单到期", "importance": 2, "notify": true, "codes": [], "facts": [{ "label": "金额", "value": "¥120" }], },',
+      '  { "id": "m2", "category": "invalid_cat", "summary": "坏分类", "importance": 1, "notify": false },',
+      '  { "id": "m3", "category": "promo", "summary": "广告", "importance": 9, "notify": false, "codes": [], "facts": [] },',
+      ']',
+      '```',
+    ].join('\n');
+
+    const parsed = parseAiTriageResponse(raw, ['m1', 'm2', 'm3', 'm4']);
+    expect(parsed.results.get('m1')).toEqual({
+      id: 'm1',
+      category: 'bill',
+      summary: '电费账单到期',
+      importance: 2,
+      notify: true,
+      codes: [],
+      facts: [{ label: '金额', value: '¥120' }],
+    });
+    // importance 钳制在 0-3
+    expect(parsed.results.get('m3')?.importance).toBe(3);
+    // m2 分类非法、m4 缺失 -> 写入 errors
+    expect(parsed.errors.has('m2')).toBe(true);
+    expect(parsed.errors.has('m4')).toBe(true);
+    expect(parsed.errors.has('m1')).toBe(false);
+  });
+
+  it('本地验证码规则：中英文各 3 个正例 + 3 个反例（订单号/年份/电话号码）', () => {
+    // 中文 3 个正例
+    expect(extractLocalCodes('登录提醒', '您的登录验证码是 482910，请在 10 分钟内输入。').map((c) => c.value)).toContain('482910');
+    expect(extractLocalCodes('动态码通知', '本次操作动态码：A3B9K2，请勿泄露给他人。').map((c) => c.value)).toContain('A3B9K2');
+    expect(extractLocalCodes('【某云】安全校验', '您的校验码 839201 正在用于绑定手机。').map((c) => c.value)).toContain('839201');
+
+    // 英文 3 个正例
+    expect(extractLocalCodes('GitHub Sign-in', 'Your verification code is 739104. It expires in 15 minutes.').map((c) => c.value)).toContain('739104');
+    expect(extractLocalCodes('One-time password', 'Use OTP 9K4M2X to complete your login.').map((c) => c.value)).toContain('9K4M2X');
+    expect(extractLocalCodes('Security alert', 'Enter security code: 5518 to verify your device.').map((c) => c.value)).toContain('5518');
+
+    // 3 个反例：订单号、年份、电话号码绝不能误识别
+    expect(extractLocalCodes('发货通知', '您的订单号：20261234 已发货，感谢购买。')).toEqual([]);
+    expect(extractLocalCodes('年度总结', '2026年年度账单已生成，欢迎回顾 2025-12-31 的精彩瞬间。')).toEqual([]);
+    expect(extractLocalCodes('客服回访', '如有任何问题请致电客服电话 400-800-1234 或手机 138-1234-5678。')).toEqual([]);
+  });
+
+  it('通知去重、24 小时规则、验证码过期过滤、模型关闭兜底与失败仅重试一次', async () => {
+    const cache = new MailCache(':memory:');
+    const nowMs = Date.UTC(2026, 11, 10, 12, 0, 0);
+    const notices: MailNotice[] = [];
+
+    cache.upsertMessages([
+      {
+        id: 'a:1:1',
+        accountId: 'a',
+        uid: 1,
+        uidValidity: '1',
+        subject: '登录验证码',
+        from: { name: 'GitHub', address: 'no@gh.com' },
+        date: nowMs - 5 * 60_000, // 5 分钟前（24 小时内，未过期）
+        seen: false,
+        flagged: false,
+        size: 100,
+        hasAttachments: false,
+        snippet: 'Your verification code is 654321',
+      },
+      {
+        id: 'a:1:2',
+        accountId: 'a',
+        uid: 2,
+        uidValidity: '1',
+        subject: '历史验证码',
+        from: { name: 'Old', address: 'old@x.com' },
+        date: nowMs - 30 * 60 * 60_000, // 30 小时前（超过 24 小时，不通知）
+        seen: false,
+        flagged: false,
+        size: 100,
+        hasAttachments: false,
+        snippet: '验证码 112233',
+      },
+      {
+        id: 'a:1:3',
+        accountId: 'a',
+        uid: 3,
+        uidValidity: '1',
+        subject: '已过期验证码',
+        from: { name: 'Auth', address: 'auth@x.com' },
+        date: nowMs - 2 * 60 * 60_000, // 2 小时前（24 小时内，但超过 15 分钟 TTL）
+        seen: false,
+        flagged: false,
+        size: 100,
+        hasAttachments: false,
+        snippet: '验证码 998877',
+      },
+    ]);
+
+    try {
+      // 1. 模型关闭时仍走本地验证码规则兜底
+      const aiOff = new MailAi({
+        cache,
+        getConfig: () => ({ enabled: false, route: null }),
+        onNotice: (n) => notices.push(n),
+        now: () => nowMs,
+      });
+      await aiOff.processMessages(['a:1:1', 'a:1:2', 'a:1:3']);
+      // a:1:2 超过 24 小时不通知；a:1:1 和 a:1:3 触发通知
+      expect(notices.map((n) => n.messageId)).toEqual(['a:1:1', 'a:1:3']);
+      expect(notices[0]!.kind).toBe('code');
+      expect(notices[0]!.code).toBe('654321');
+      expect(notices[0]!.expiresAt).toBe(nowMs - 5 * 60_000 + MAIL_CODE_TTL_MS);
+
+      // 再次处理同一封邮件：去重，不重复回调
+      await aiOff.processMessages(['a:1:1']);
+      expect(notices).toHaveLength(2);
+
+      // listNotices 过滤掉已过期的验证码通知（a:1:3）
+      const active = cache.listNotices(nowMs);
+      expect(active.map((n) => n.messageId)).toEqual(['a:1:1']);
+
+      // 2. 模型失败时最多重试一次
+      const failRun = vi.fn(async () => {
+        throw new Error('rate limit');
+      });
+      const aiFail = new MailAi({
+        cache,
+        getConfig: () => ({ enabled: true, route: null }),
+        runModel: failRun,
+        now: () => nowMs,
+      });
+      await aiFail.processMessages(['a:1:1']);
+      expect(cache.getMessage('a:1:1')?.aiAttempts).toBe(1);
+      await aiFail.processMessages(['a:1:1']);
+      expect(cache.getMessage('a:1:1')?.aiAttempts).toBe(2);
+      // 第三次不再重试
+      await aiFail.processMessages(['a:1:1']);
+      expect(failRun).toHaveBeenCalledTimes(2);
+    } finally {
+      cache.close();
+    }
+  });
+});
+
+describe('sanitizeMailSettings 校验', () => {
+  it('校验 syncMinutes、ai.route、msClientId 与 msTenant', () => {
+    const clean = sanitizeMailSettings({
+      syncMinutes: 15,
+      remoteImages: false,
+      ai: { enabled: true, route: { backend: 'claude', group: 'claude', model: 'haiku' } },
+      msClientId: '  12345678-1234-1234-1234-123456789abc  ',
+      msTenant: '  Organizations ',
+    });
+    expect(clean).toEqual({
+      syncMinutes: 15,
+      remoteImages: false,
+      ai: { enabled: true, route: { backend: 'claude', group: 'claude', model: 'haiku' } },
+      msClientId: '12345678-1234-1234-1234-123456789abc',
+      msTenant: 'organizations',
+    });
+
+    // 非法值回退默认
+    const invalid = sanitizeMailSettings({
+      syncMinutes: 7, // 不在 MAIL_SYNC_CHOICES 中
+      ai: { enabled: false, route: { backend: 'codex', group: 'claude', model: 'haiku' } }, // backend 与 group 不一致
+      msClientId: 'not-a-guid',
+      msTenant: 'invalid tenant!',
+    });
+    expect(invalid.syncMinutes).toBe(DEFAULT_MAIL_SETTINGS.syncMinutes);
+    expect(invalid.ai.enabled).toBe(false);
+    expect(invalid.ai.route).toBeNull();
+    expect(invalid.msClientId).toBe('');
+    expect(invalid.msTenant).toBe('');
+
+    // 域名 tenant 合法
+    expect(sanitizeMailSettings({ msTenant: 'contoso.onmicrosoft.com' }).msTenant).toBe('contoso.onmicrosoft.com');
+  });
+});

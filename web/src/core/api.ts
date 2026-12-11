@@ -34,7 +34,7 @@ import type {
   TwoFaUsage,
 } from './twofa/types';
 import type { CheckinAccount, CheckinOverview } from './checkin/types';
-import type { MailAccount, MailAccountInput, MailListResponse, MailMessage, MailPreset, MailTestResult } from '@cosyee/shared';
+import type { MailAccount, MailAccountInput, MailCategoryFilter, MailListResponse, MailMessage, MailNotice, MailOAuthJob, MailOAuthStart, MailPreset, MailSettings, MailTestResult } from '@cosyee/shared';
 import type { AddressCountry, AddressGenerateInput, AddressPlaceList, AddressRecord } from '@cosyee/shared';
 import { HISTORY_PAGE_TURNS } from './historyCache';
 
@@ -649,9 +649,10 @@ export const api = {
   addressGenerate: (input: AddressGenerateInput) =>
     req<{ ok: true; items: AddressRecord[] }>('POST', '/api/address/generate', input),
   mailTestAccount: (input: MailAccountInput & { id?: string }) => req<MailTestResult>('POST', '/api/mail/accounts/test', input),
-  mailList: (o: { account?: string; q?: string; offset?: number; limit?: number; refresh?: boolean; more?: boolean } = {}) => {
+  mailList: (o: { account?: string; category?: MailCategoryFilter; q?: string; offset?: number; limit?: number; refresh?: boolean; more?: boolean } = {}) => {
     const p: Record<string, string> = {};
     if (o.account) p.account = o.account;
+    if (o.category && o.category !== 'all') p.category = o.category;
     if (o.q) p.q = o.q;
     if (o.offset) p.offset = String(o.offset);
     if (o.limit) p.limit = String(o.limit);
@@ -663,6 +664,19 @@ export const api = {
   mailMessage: (id: string) => req<MailMessage>('GET', `/api/mail/messages/${encodeURIComponent(id)}`),
   mailSetSeen: (id: string, seen: boolean) =>
     req<{ ok: true }>('POST', `/api/mail/messages/${encodeURIComponent(id)}/seen`, { seen }),
+  /** 附件地址：图片 inline 预览；download=true 时以附件下载 */
+  mailAttachmentUrl: (id: string, index: number, download = false) =>
+    `/api/mail/messages/${encodeURIComponent(id)}/attachments/${index}${download ? '?download=1' : ''}`,
+  /** 重要邮件通知（浮窗）：最近 ≤10 条；标已读（不传 ids = 全部） */
+  mailNotices: () => req<MailNotice[]>('GET', '/api/mail/notices'),
+  mailNoticesRead: (ids?: string[]) => req<{ ok: true }>('POST', '/api/mail/notices/read', ids ? { ids } : {}),
+  /** 立即同步（不等完成；完成后推送 mail.synced） */
+  mailSync: (account?: string) => req<{ ok: true }>('POST', '/api/mail/sync', account ? { account } : {}),
+  mailSettings: () => req<MailSettings>('GET', '/api/mail/settings'),
+  mailSaveSettings: (patch: Partial<MailSettings>) => req<MailSettings>('POST', '/api/mail/settings', patch),
+  /** 微软设备码登录：开始 / 轮询 */
+  mailOAuthStart: (input: { email: string; accountId?: string; proxy?: string }) => req<MailOAuthStart>('POST', '/api/mail/oauth/start', input),
+  mailOAuthJob: (jobId: string) => req<MailOAuthJob>('GET', `/api/mail/oauth/${encodeURIComponent(jobId)}`),
   /** 本机组件：列表 / 安装或更新（内置浏览器面板里装 agent-browser 用；POST 仅本机连接，非本机 403） */
   components: () => req<ComponentList>('GET', '/api/components'),
   updateComponent: (id: ComponentId) => reqDetailed<ComponentStatus>('POST', `/api/components/${id}/update`),

@@ -1401,6 +1401,16 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   const mail = new MailService({
     dataDir: path.join(opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), 'mail'),
     vault,
+    getMsOverride: () => {
+      const s = store.getMailSettings();
+      return { clientId: s.msClientId, tenant: s.msTenant };
+    },
+    getSettings: () => store.getMailSettings(),
+    setSettings: (patch) => store.setMailSettings(patch),
+    aiDeps: claudeOneShotDeps,
+    onSynced: (accountId, added) => broadcastGlobal({ t: 'mail.synced', accountId, added }),
+    onNotice: (notice) => broadcastGlobal({ t: 'mail.notify', notice }),
+    onNoticesChanged: () => broadcastGlobal({ t: 'mail.notices' }),
   });
   // 工具箱「测试地址」：调插件目录里渲染出来的 address.py
   const address = new AddressService({
@@ -1902,6 +1912,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   collabPeers.start();
   // 按持久化的翻译设置起待命进程（放在 broadcastGlobal 赋值之后，状态变化能推给前端）
   translate.start();
+  mail.start();
   collabMailbox.start();
   void collabExecutor.scanOnStartup().catch(() => {});
   void rebuild.deliverStartupNoticeIfNotResuming();

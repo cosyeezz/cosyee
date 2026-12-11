@@ -6,7 +6,7 @@ import crypto from 'node:crypto';
 import { hlcMs, type VaultItemView, type VaultService } from '../vault/index.js';
 import { HttpError } from '../workspaces.js';
 import { MAIL_COLOR_PALETTE, type MailAccountStore } from './store.js';
-import type { MailAccount, MailAccountInput, ResolvedMailAccount } from './types.js';
+import type { MailAccount, MailAccountInput, MailAuthType, ResolvedMailAccount } from './types.js';
 
 export const VAULT_TYPE_MAIL = 'mail';
 
@@ -36,6 +36,8 @@ function viewToAccount(v: VaultItemView): MailAccount {
     typeof createdRaw === 'number' && Number.isFinite(createdRaw)
       ? createdRaw
       : hlcMs(v.createdHlc);
+  const authType: MailAuthType = p['mail.authType'] === 'oauth-ms' ? 'oauth-ms' : 'password';
+  const needsReauth = p['mail.needsReauth'] === true || p['mail.needsReauth'] === 1;
   return {
     id: v.id,
     label: v.title || email,
@@ -48,6 +50,8 @@ function viewToAccount(v: VaultItemView): MailAccount {
     proxy,
     mailbox: typeof p['mail.mailbox'] === 'string' && p['mail.mailbox'] ? p['mail.mailbox'] : 'INBOX',
     createdAt,
+    authType,
+    needsReauth,
   };
 }
 
@@ -61,7 +65,8 @@ export class VaultMailStore implements MailAccountStore {
   private viewToResolved(v: VaultItemView): ResolvedMailAccount {
     const acc = viewToAccount(v);
     const password = this.vault.revealParam(v.id, 'mail.password') ?? '';
-    return { ...acc, password };
+    const refreshToken = this.vault.revealParam(v.id, 'mail.refreshToken') ?? undefined;
+    return { ...acc, password, ...(refreshToken ? { refreshToken } : {}) };
   }
 
   /** 对外账号列表（不含密码与密文） */
@@ -94,16 +99,17 @@ export class VaultMailStore implements MailAccountStore {
       .sort((a, b) => a.createdAt - b.createdAt || cmpStr(a.id, b.id));
   }
 
-  /** 新增账号（密码走 secrets 字段级加密；proxy 存本机 local） */
-  async create(input: MailAccountInput): Promise<MailAccount> {
+  /** 新增账号（密码 / refresh token 走 secrets 字段级加密；proxy 存本机 local） */
+  async create(input: MailAccountInput, extra?: { refreshToken?: string }): Promise<MailAccount> {
     const email = input.email?.trim() ?? '';
     const host = input.host?.trim() ?? '';
     const port = Number(input.port);
+    const authType: MailAuthType = input.authType === 'oauth-ms' ? 'oauth-ms' : 'password';
     const password = input.password ?? '';
     if (!email) throw new HttpError(400, '缺少邮箱地址');
     if (!host) throw new HttpError(400, '缺少 IMAP 服务器地址');
     if (!Number.isInteger(port) || port < 1 || port > 65535) throw new HttpError(400, '端口号无效');
-    if (!password) throw new HttpError(400, '缺少密码或授权码');
+    if (authType !== 'oauth-ms' && !password) throw new HttpError(400, '缺少密码或授权码');
 
     const existing = this.vault.listItems({ type: VAULT_TYPE_MAIL });
     const rawColor = input.color?.trim() ?? '';
@@ -111,6 +117,9 @@ export class VaultMailStore implements MailAccountStore {
 
     const id = generateId();
     const proxy = input.proxy?.trim() || 'auto';
+    const secrets: Record<string, string> = {};
+    if (password) secrets['mail.password'] = password;
+    if (extra?.refreshToken) secrets['mail.refreshToken'] = extra.refreshToken;
     const view = this.vault.putItem(
       id,
       {
@@ -123,6 +132,8 @@ export class VaultMailStore implements MailAccountStore {
           'mail.secure': Boolean(input.secure),
           'mail.user': input.user?.trim() || email,
           'mail.mailbox': 'INBOX',
+          'mail.authType': authType,
+          'mail.needsReauth': false,
         },
         u: {
           color,
@@ -130,7 +141,7 @@ export class VaultMailStore implements MailAccountStore {
         },
       },
       {
-        secrets: { 'mail.password': password },
+        ...(Object.keys(secrets).length > 0 ? { secrets } : {}),
         local: { proxy },
       },
     );
@@ -159,6 +170,12 @@ export class VaultMailStore implements MailAccountStore {
 
     const hasNewPassword = typeof patch.password === 'string' && patch.password.length > 0;
     const nextProxy = patch.proxy !== undefined ? patch.proxy.trim() || 'auto' : cur.proxy;
+    const nextAuthType: MailAuthType =
+      patch.authType === 'oauth-ms'
+        ? 'oauth-ms'
+        : patch.authType === 'password'
+          ? 'password'
+          : (cur.authType ?? 'password');
 
     const view = this.vault.putItem(
       id,
@@ -172,6 +189,8 @@ export class VaultMailStore implements MailAccountStore {
           'mail.secure': patch.secure !== undefined ? Boolean(patch.secure) : cur.secure,
           'mail.user': patch.user !== undefined ? patch.user.trim() || nextEmail : cur.user,
           'mail.mailbox': cur.mailbox,
+          'mail.authType': nextAuthType,
+          'mail.needsReauth': Boolean(cur.needsReauth),
         },
         u: {
           color: nextColor,
@@ -184,6 +203,71 @@ export class VaultMailStore implements MailAccountStore {
       },
     );
     return viewToAccount(view);
+  }
+
+  /** 更新 OAuth refresh token 并清除 needsReauth 标记 */
+  async setRefreshToken(id: string, refreshToken: string): Promise<MailAccount | null> {
+    const curView = this.vault.getItem(id);
+    if (!curView || !curView.types.includes(VAULT_TYPE_MAIL)) return null;
+    const cur = viewToAccount(curView);
+    const view = this.vault.putItem(
+      id,
+      {
+        f: { title: cur.label },
+        t: { [VAULT_TYPE_MAIL]: 1 },
+        p: {
+          'mail.address': cur.email,
+          'mail.host': cur.host,
+          'mail.port': cur.port,
+          'mail.secure': cur.secure,
+          'mail.user': cur.user,
+          'mail.mailbox': cur.mailbox,
+          'mail.authType': 'oauth-ms',
+          'mail.needsReauth': false,
+        },
+        u: {
+          color: cur.color,
+          createdAt: cur.createdAt,
+        },
+      },
+      {
+        secrets: { 'mail.refreshToken': refreshToken },
+        local: { proxy: cur.proxy },
+      },
+    );
+    return viewToAccount(view);
+  }
+
+  /** 更新账号的 needsReauth 状态 */
+  async setNeedsReauth(id: string, needsReauth: boolean): Promise<void> {
+    const curView = this.vault.getItem(id);
+    if (!curView || !curView.types.includes(VAULT_TYPE_MAIL)) return;
+    const cur = viewToAccount(curView);
+    if (Boolean(cur.needsReauth) === needsReauth) return;
+    this.vault.putItem(
+      id,
+      {
+        f: { title: cur.label },
+        t: { [VAULT_TYPE_MAIL]: 1 },
+        p: {
+          'mail.address': cur.email,
+          'mail.host': cur.host,
+          'mail.port': cur.port,
+          'mail.secure': cur.secure,
+          'mail.user': cur.user,
+          'mail.mailbox': cur.mailbox,
+          'mail.authType': cur.authType ?? 'password',
+          'mail.needsReauth': needsReauth,
+        },
+        u: {
+          color: cur.color,
+          createdAt: cur.createdAt,
+        },
+      },
+      {
+        local: { proxy: cur.proxy },
+      },
+    );
   }
 
   /** 删除账号 */

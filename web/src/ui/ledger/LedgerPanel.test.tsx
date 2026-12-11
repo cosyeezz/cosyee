@@ -124,6 +124,7 @@ describe('ledger/format', () => {
       delegate: '委派',
       internal: '内部调用',
       translate: '翻译',
+      mail: '邮件整理',
     });
   });
 

@@ -9,12 +9,19 @@ describe('mailFormat', () => {
     expect(hasRemoteContent('<img src=//cdn.example.com/a.png>')).toBe(true);
     expect(hasRemoteContent('<td style="background:url(\'http://x/y.png\')">')).toBe(true);
     expect(hasRemoteContent('<a href="https://example.com">link</a>')).toBe(false);
+    expect(hasRemoteContent('<img srcset="a.png 1x, https://x.example/b.png 2x">')).toBe(true);
+    expect(hasRemoteContent('<table background="https://x.example/bg.jpg">')).toBe(true);
+    expect(hasRemoteContent('<style>@import url(https://x.example/a.css)</style>')).toBe(true);
+    expect(hasRemoteContent('<img src="data:image/png;base64,AA//BB">')).toBe(false);
   });
 
-  it('CSP 默认拦远程图片，显示图片后放开', () => {
+  it('CSP 默认拦远程内容，放开后允许图片、外链样式与字体', () => {
     expect(buildMailDoc('<b>x</b>', false)).toContain("img-src data: cid:;");
     expect(buildMailDoc('<b>x</b>', false)).not.toContain('https:');
-    expect(buildMailDoc('<b>x</b>', true)).toContain('img-src data: cid: https: http:');
+    expect(buildMailDoc('<b>x</b>', true)).toContain('img-src data: cid: http: https:');
+    expect(buildMailDoc('<b>x</b>', true)).toContain("style-src 'unsafe-inline' http: https:");
+    expect(buildMailDoc('<b>x</b>', true)).toContain('font-src data: http: https:');
+    expect(buildMailDoc('<b>x</b>', true)).not.toContain('table{');
     expect(buildMailDoc('<b>x</b>', true)).toContain("default-src 'none'");
     expect(buildMailDoc('<b>x</b>', true)).toContain('<base target="_blank">');
   });

@@ -25,6 +25,7 @@ export const LAYER_LABEL: Record<LedgerLayer, string> = {
   delegate: '委派',
   internal: '内部调用',
   translate: '翻译',
+  mail: '邮件整理',
 };
 
 export type TokenUnitMode = 'auto' | 'M' | 'B' | 'full';

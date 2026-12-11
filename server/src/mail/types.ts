@@ -4,12 +4,25 @@ import type {
   MailAccount,
   MailAccountInput,
   MailAddress,
+  MailAiConfig,
+  MailAiInfo,
   MailAttachment,
+  MailAuthType,
+  MailCategory,
+  MailCategoryFilter,
+  MailCode,
+  MailFact,
+  MailGuideStep,
   MailListError,
   MailListResponse,
   MailMessage,
+  MailNotice,
+  MailNoticeKind,
+  MailOAuthJob,
+  MailOAuthStart,
   MailPreset,
   MailProxy,
+  MailSettings,
   MailSummary,
   MailTestResult,
 } from '@cosyee/shared';
@@ -18,12 +31,25 @@ export type {
   MailAccount,
   MailAccountInput,
   MailAddress,
+  MailAiConfig,
+  MailAiInfo,
   MailAttachment,
+  MailAuthType,
+  MailCategory,
+  MailCategoryFilter,
+  MailCode,
+  MailFact,
+  MailGuideStep,
   MailListError,
   MailListResponse,
   MailMessage,
+  MailNotice,
+  MailNoticeKind,
+  MailOAuthJob,
+  MailOAuthStart,
   MailPreset,
   MailProxy,
+  MailSettings,
   MailSummary,
   MailTestResult,
 };
@@ -35,14 +61,23 @@ export interface EncryptedSecret {
   data: string;
 }
 
-/** 落盘的邮箱账号记录（密码仅以密文存放） */
+/** 落盘的邮箱账号记录（密码 / refresh token 仅以密文存放） */
 export interface StoredMailAccount extends MailAccount {
-  secret: EncryptedSecret;
+  secret?: EncryptedSecret;
+  refreshTokenSecret?: EncryptedSecret;
 }
 
-/** 运行时已解密密码的账号对象（仅在服务端内存使用，永不对外返回） */
+/** 运行时已解密凭据的账号对象（仅在服务端内存使用，永不对外返回） */
 export interface ResolvedMailAccount extends MailAccount {
   password: string;
+  refreshToken?: string;
+}
+
+/** 附件下载结果 */
+export interface MailAttachmentDownload {
+  filename: string;
+  contentType: string;
+  content: Buffer;
 }
 
 /** 解析后的邮件 id：`${accountId}:${uidValidity}:${uid}` */
@@ -55,9 +90,11 @@ export interface ParsedMailId {
 /** 列表查询参数 */
 export interface MailListQuery {
   account?: string;
+  category?: MailCategoryFilter;
   q?: string;
   offset?: number;
   limit?: number;
+  before?: number;
   refresh?: boolean;
   more?: boolean;
 }
@@ -71,16 +108,16 @@ export interface MailAccountTestInput extends MailAccountInput {
 export interface ImapClientLike {
   usable: boolean;
   capabilities?: Map<string, boolean | number>;
-  mailbox: { exists?: number; uidValidity?: bigint | number } | false;
+  mailbox: { exists?: number; uidValidity?: bigint | number; uidNext?: number; highestModseq?: bigint | number | string } | false;
   connect(): Promise<void>;
   logout(): Promise<void>;
   close(): void;
   getMailboxLock(path: string, options?: { readOnly?: boolean }): Promise<{ release(): void }>;
   status(
     path: string,
-    query: { messages?: boolean; unseen?: boolean; uidValidity?: boolean },
-  ): Promise<{ messages?: number; unseen?: number; uidValidity?: bigint | number }>;
-  fetch(range: string | number[], query: Record<string, unknown>, options?: { uid?: boolean }): AsyncIterable<any>;
+    query: { messages?: boolean; unseen?: boolean; uidValidity?: boolean; uidNext?: boolean; highestModseq?: boolean },
+  ): Promise<{ messages?: number; unseen?: number; uidValidity?: bigint | number; uidNext?: number; highestModseq?: bigint | number }>;
+  fetch(range: string | number[], query: Record<string, unknown>, options?: { uid?: boolean; changedSince?: bigint }): AsyncIterable<any>;
   fetchOne(seq: string | number, query: Record<string, unknown>, options?: { uid?: boolean }): Promise<any>;
   search(query: Record<string, unknown>, options?: { uid?: boolean }): Promise<number[] | false>;
   messageFlagsAdd(range: string | number, flags: string[], options?: { uid?: boolean }): Promise<boolean>;

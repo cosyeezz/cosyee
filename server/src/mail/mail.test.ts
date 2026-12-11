@@ -370,16 +370,18 @@ describe('MailService (假 IMAP 客户端)', () => {
     expect(resPage2.hasMore).toBe(false);
     expect(clientA.fetchCount).toBe(fetchBefore);
 
-    // 模拟 B 账号故障 + refresh=1，A 正常返回，B 进入 errors
+    // 模拟 B 账号故障 + refresh=1，A 正常返回，B 保留本地已缓存邮件并进入 errors
     failB = true;
     await svc.stop(); // 断开旧连接以触发重连
-    const resErr = await svc.listMessages({ refresh: true });
-    expect(resErr.items.map((i) => i.subject)).toEqual(['New A', 'Old A']);
-    expect(resErr.errors).toHaveLength(1);
-    expect(resErr.errors[0]!.accountId).toBe(accB.id);
-    expect(resErr.errors[0]!.message).toContain('ETIMEDOUT');
-
-    await svc.stop();
+    try {
+      const resErr = await svc.listMessages({ refresh: true });
+      expect(resErr.items.map((i) => i.subject)).toEqual(['New A', 'Mid B', 'Old A']);
+      expect(resErr.errors).toHaveLength(1);
+      expect(resErr.errors[0]!.accountId).toBe(accB.id);
+      expect(resErr.errors[0]!.message).toContain('ETIMEDOUT');
+    } finally {
+      await svc.stop();
+    }
   });
 
   it('搜索：Gmail 用 gmraw，其他用 or；正文解析含 cid 内嵌图并同步更新已读与未读数', async () => {

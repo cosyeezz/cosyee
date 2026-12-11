@@ -1,0 +1,225 @@
+/* 重要邮件通知浮窗：顶部居中，避开桌面客户端标题栏与手机壳系统栏。只用规范变量。 */
+.cz-mnotice {
+  position: fixed;
+  top: calc(var(--cosyee-titlebar-h, 0px) + var(--cosyee-inset-top, 0px) + var(--sp-2));
+  left: 50%;
+  z-index: 950;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--sp-2);
+  width: max-content;
+  max-width: calc(100vw - var(--sp-4));
+  transform: translateX(-50%);
+  color: var(--text);
+  font-size: var(--fs-sm);
+}
+
+/* 共用浮层材质 */
+.cz-mnotice__flash,
+.cz-mnotice__pill,
+.cz-mnotice__panel {
+  border: 1px solid var(--border-strong);
+  background: var(--bg-menu);
+  box-shadow: var(--mat-hi), var(--shadow);
+}
+
+/* 新通知横幅：从上方滑入 */
+.cz-mnotice__flash {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  width: min(440px, calc(100vw - var(--sp-4)));
+  padding: var(--sp-1) var(--sp-2) var(--sp-1) var(--sp-1);
+  border-radius: var(--r-lg);
+  animation: cz-mnotice-in 260ms var(--ease-out);
+}
+@keyframes cz-mnotice-in {
+  from { opacity: 0; transform: translateY(-14px) scale(.97); }
+}
+
+/* 收起后的小胶囊 */
+.cz-mnotice__pill {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  height: var(--ctl-sm);
+  padding: 0 var(--sp-3);
+  border-radius: var(--r-pill);
+  color: var(--text-2);
+  font: inherit;
+  font-size: var(--fs-xs);
+  cursor: pointer;
+  animation: cz-mnotice-in 200ms var(--ease-out);
+  transition: background-color 120ms var(--ease-out), color 120ms var(--ease-out);
+}
+.cz-mnotice__pill:hover,
+.cz-mnotice__pill[aria-expanded='true'] { background: var(--bg-hover); color: var(--text); }
+.cz-mnotice__pill:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* 收起态：贴顶边的小拉手（高 10px），不压住主界面头部按钮；悬停 / 键盘聚焦时展开成胶囊 */
+.cz-mnotice[data-state='pill'] { top: calc(var(--cosyee-titlebar-h, 0px) + var(--cosyee-inset-top, 0px)); }
+.cz-mnotice[data-state='pill'] .cz-mnotice__pill {
+  position: relative;
+  height: 10px;
+  padding: 0 var(--sp-6);
+  border-top: 0;
+  border-radius: 0 0 var(--r-sm) var(--r-sm);
+  overflow: hidden;
+  animation: cz-mnotice-tuck 260ms var(--ease-out);
+  transition: height 180ms var(--ease-out), padding 180ms var(--ease-out), border-radius 180ms var(--ease-out), background-color 120ms var(--ease-out);
+}
+.cz-mnotice[data-state='pill'] .cz-mnotice__pill > * { opacity: 0; transition: opacity 120ms var(--ease-out); }
+.cz-mnotice[data-state='pill'] .cz-mnotice__pill::after {
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: 3px;
+  width: 24px;
+  height: 4px;
+  border-radius: var(--r-pill);
+  background: var(--accent);
+  transform: translateX(-50%);
+  transition: opacity 120ms var(--ease-out);
+}
+.cz-mnotice[data-state='pill'] .cz-mnotice__pill:hover,
+.cz-mnotice[data-state='pill'] .cz-mnotice__pill:focus-visible {
+  height: var(--ctl-sm);
+  padding: 0 var(--sp-3);
+  border-radius: 0 0 var(--r-md) var(--r-md);
+}
+.cz-mnotice[data-state='pill'] .cz-mnotice__pill:is(:hover, :focus-visible) > * { opacity: 1; }
+.cz-mnotice[data-state='pill'] .cz-mnotice__pill:is(:hover, :focus-visible)::after { opacity: 0; }
+@keyframes cz-mnotice-tuck {
+  from { transform: translateY(-100%); }
+}
+@media (pointer: coarse) {
+  .cz-mnotice[data-state='pill'] .cz-mnotice__pill { height: 12px; padding: 0 var(--sp-6); }
+}
+
+/* 展开的列表 */
+.cz-mnotice__panel {
+  display: flex;
+  flex-direction: column;
+  width: min(420px, calc(100vw - var(--sp-4)));
+  max-height: min(70vh, 560px);
+  padding: var(--sp-1);
+  border-radius: var(--r-lg);
+  animation: cz-mnotice-in 200ms var(--ease-out);
+}
+.cz-mnotice__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  min-height: var(--ctl-lg);
+  padding: 0 var(--sp-1) 0 var(--sp-2);
+}
+.cz-mnotice__htitle { font-size: var(--fs-sm); font-weight: 600; }
+.cz-mnotice__list {
+  flex: 1 1 auto;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+.cz-mnotice__row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  padding-right: var(--sp-1);
+  border-radius: var(--r-md);
+}
+.cz-mnotice__row:hover { background: var(--bg-hover); }
+.cz-mnotice__empty,
+.cz-mnotice__err {
+  padding: var(--sp-4) var(--sp-3);
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+  text-align: center;
+}
+.cz-mnotice__err { padding: var(--sp-2) var(--sp-3); color: var(--danger); text-align: left; }
+
+/* 一条通知：图标 + 发件人 / 摘要，整块可点 */
+.cz-mnotice__main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: var(--sp-2);
+  border: 0;
+  border-radius: var(--r-md);
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.cz-mnotice__flash .cz-mnotice__main { padding: var(--sp-1) var(--sp-2) var(--sp-1) var(--sp-1); }
+.cz-mnotice__flash .cz-mnotice__main:hover { background: var(--bg-hover); }
+.cz-mnotice__main:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+
+.cz-mnotice__ic {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: var(--ctl-md);
+  height: var(--ctl-md);
+  border-radius: var(--r-pill);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--text-2);
+}
+.cz-mnotice__ic[data-kind='code'] { background: color-mix(in srgb, var(--ok) 16%, transparent); color: var(--ok); }
+.cz-mnotice__ic[data-kind='important'] { background: color-mix(in srgb, var(--warn) 16%, transparent); color: var(--warn); }
+
+.cz-mnotice__text { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.cz-mnotice__meta { display: flex; align-items: baseline; gap: var(--sp-2); min-width: 0; }
+.cz-mnotice__from {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cz-mnotice__time { flex: none; color: var(--text-3); font-size: var(--fs-2xs); font-variant-numeric: tabular-nums; }
+.cz-mnotice__title {
+  overflow: hidden;
+  color: var(--text);
+  font-size: var(--fs-sm);
+  line-height: 1.4;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cz-mnotice__panel .cz-mnotice__title {
+  display: -webkit-box;
+  white-space: normal;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+.cz-mnotice__row:not(.is-unread) .cz-mnotice__title { color: var(--text-2); }
+.cz-mnotice__row.is-unread .cz-mnotice__from { color: var(--text); font-weight: 600; }
+
+/* 验证码 + 复制 */
+.cz-mnotice__code { flex: none; display: inline-flex; align-items: center; gap: 2px; }
+.cz-mnotice__codev {
+  padding: 0 var(--sp-1);
+  font-family: var(--font-mono);
+  font-size: var(--fs-md);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: .06em;
+  user-select: all;
+}
+.cz-mnotice__code.is-expired .cz-mnotice__codev { color: var(--text-3); text-decoration: line-through; user-select: none; }
+.cz-mnotice__codex { color: var(--text-3); font-size: var(--fs-2xs); }
+
+@media (prefers-reduced-motion: reduce) {
+  .cz-mnotice__flash,
+  .cz-mnotice__pill,
+  .cz-mnotice__panel,
+  .cz-mnotice[data-state='pill'] .cz-mnotice__pill { animation: none; transition: none; }
+}

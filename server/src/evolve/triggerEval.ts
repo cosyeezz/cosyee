@@ -4,6 +4,7 @@
 // 问处理该用户请求时第一个会加载哪个 skill（或不加载），按 JSON 解析；并发限 4。
 import { TRIGGER_PASS_BAR, type SkillTriggerEvalInput, type SkillTriggerEvalResult, type TranslateRoute } from '@cosyee/shared';
 import { createClaudeRunner, type ClaudeTranslateDeps } from '../translate/claudeRunner.js';
+import type { TranslateRun } from '../translate/engine.js';
 import { EvolveValidationError } from './apply.js';
 import { isEvaluableSkillTarget, readSkillEffectiveFiles } from './skillOpt.js';
 import { skillDescription } from './structure.js';
@@ -96,6 +97,7 @@ export function createClaudeOneShot(
   deps: ClaudeTranslateDeps,
   model: string | null = 'haiku',
   timeoutMs = ONE_SHOT_TIMEOUT_MS,
+  onUsage?: TranslateRun['onUsage'],
 ): OneShotModelFn {
   const runOnce = async (
     runDeps: ClaudeTranslateDeps,
@@ -111,7 +113,13 @@ export function createClaudeOneShot(
     signal.addEventListener('abort', onAbort, { once: true });
     const timer = setTimeout(() => ac.abort(), timeoutMs);
     try {
-      const res = await runner.run({ lang: 'zh', text: userPrompt, signal: ac.signal, onDelta: () => {} });
+      const res = await runner.run({
+        lang: 'zh',
+        text: userPrompt,
+        signal: ac.signal,
+        onDelta: () => {},
+        ...(onUsage ? { onUsage } : {}),
+      });
       return res.text;
     } catch (e) {
       runner.dispose();

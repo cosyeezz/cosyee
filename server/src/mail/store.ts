@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { HttpError } from '../workspaces.js';
 import { decodeKey, decryptString, encodeKey, encryptString, generateKey } from './crypto.js';
-import type { MailAccount, MailAccountInput, ResolvedMailAccount, StoredMailAccount } from './types.js';
+import type { MailAccount, MailAccountInput, MailAuthType, ResolvedMailAccount, StoredMailAccount } from './types.js';
 
 /** 默认账号颜色调色板 */
 export const MAIL_COLOR_PALETTE: readonly string[] = [
@@ -61,6 +61,8 @@ function stripSecret(rec: StoredMailAccount): MailAccount {
     proxy: rec.proxy,
     mailbox: rec.mailbox,
     createdAt: rec.createdAt,
+    authType: rec.authType === 'oauth-ms' ? 'oauth-ms' : 'password',
+    needsReauth: Boolean(rec.needsReauth),
   };
 }
 
@@ -74,8 +76,10 @@ export interface MailAccountStore {
   get(id: string): MailAccount | null;
   getResolved(id: string): ResolvedMailAccount | null;
   listResolved(): ResolvedMailAccount[];
-  create(input: MailAccountInput): Promise<MailAccount>;
+  create(input: MailAccountInput, extra?: { refreshToken?: string }): Promise<MailAccount>;
   update(id: string, patch: Partial<MailAccountInput>): Promise<MailAccount>;
+  setRefreshToken(id: string, refreshToken: string): Promise<MailAccount | null>;
+  setNeedsReauth(id: string, needsReauth: boolean): Promise<void>;
   remove(id: string): Promise<boolean>;
 }
 
@@ -160,38 +164,41 @@ export class MailStore implements MailAccountStore {
     return rec ? stripSecret(rec) : null;
   }
 
-  /** 读取单个已解密密码的账号（仅服务端内部使用） */
+  /** 读取单个已解密凭据的账号（仅服务端内部使用） */
   getResolved(id: string): ResolvedMailAccount | null {
     const rec = this.loadAccounts().find((a) => a.id === id);
     if (!rec) return null;
     const key = this.ensureKeySync();
     return {
       ...stripSecret(rec),
-      password: decryptString(rec.secret, key),
+      password: rec.secret ? decryptString(rec.secret, key) : '',
+      ...(rec.refreshTokenSecret ? { refreshToken: decryptString(rec.refreshTokenSecret, key) } : {}),
     };
   }
 
-  /** 读取所有已解密密码的账号（仅服务端内部使用） */
+  /** 读取所有已解密凭据的账号（仅服务端内部使用） */
   listResolved(): ResolvedMailAccount[] {
     const list = this.loadAccounts();
     if (list.length === 0) return [];
     const key = this.ensureKeySync();
     return list.map((rec) => ({
       ...stripSecret(rec),
-      password: decryptString(rec.secret, key),
+      password: rec.secret ? decryptString(rec.secret, key) : '',
+      ...(rec.refreshTokenSecret ? { refreshToken: decryptString(rec.refreshTokenSecret, key) } : {}),
     }));
   }
 
   /** 新增账号并加密落盘 */
-  async create(input: MailAccountInput): Promise<MailAccount> {
+  async create(input: MailAccountInput, extra?: { refreshToken?: string }): Promise<MailAccount> {
     const email = input.email?.trim() ?? '';
     const host = input.host?.trim() ?? '';
     const port = Number(input.port);
+    const authType: MailAuthType = input.authType === 'oauth-ms' ? 'oauth-ms' : 'password';
     const password = input.password ?? '';
     if (!email) throw new HttpError(400, '缺少邮箱地址');
     if (!host) throw new HttpError(400, '缺少 IMAP 服务器地址');
     if (!Number.isInteger(port) || port < 1 || port > 65535) throw new HttpError(400, '端口号无效');
-    if (!password) throw new HttpError(400, '缺少密码或授权码');
+    if (authType !== 'oauth-ms' && !password) throw new HttpError(400, '缺少密码或授权码');
 
     const key = this.ensureKeySync();
     const list = [...this.loadAccounts()];
@@ -210,7 +217,10 @@ export class MailStore implements MailAccountStore {
       proxy: input.proxy?.trim() || 'auto',
       mailbox: 'INBOX',
       createdAt: Date.now(),
-      secret: encryptString(password, key),
+      authType,
+      needsReauth: false,
+      ...(password ? { secret: encryptString(password, key) } : {}),
+      ...(extra?.refreshToken ? { refreshTokenSecret: encryptString(extra.refreshToken, key) } : {}),
     };
     list.push(record);
     await this.saveAccounts(list);
@@ -242,6 +252,15 @@ export class MailStore implements MailAccountStore {
       nextSecret = encryptString(patch.password, key);
     }
 
+    const nextAuthType: MailAuthType =
+      patch.authType === 'oauth-ms'
+        ? 'oauth-ms'
+        : patch.authType === 'password'
+          ? 'password'
+          : cur.authType === 'oauth-ms'
+            ? 'oauth-ms'
+            : 'password';
+
     const updated: StoredMailAccount = {
       ...cur,
       label: patch.label !== undefined ? patch.label.trim() || nextEmail : cur.label,
@@ -252,11 +271,41 @@ export class MailStore implements MailAccountStore {
       user: patch.user !== undefined ? patch.user.trim() || nextEmail : cur.user,
       color: nextColor,
       proxy: patch.proxy !== undefined ? patch.proxy.trim() || 'auto' : cur.proxy,
-      secret: nextSecret,
+      authType: nextAuthType,
+      ...(nextSecret ? { secret: nextSecret } : {}),
     };
     list[idx] = updated;
     await this.saveAccounts(list);
     return stripSecret(updated);
+  }
+
+  /** 更新 OAuth refresh token 并清除 needsReauth 标记 */
+  async setRefreshToken(id: string, refreshToken: string): Promise<MailAccount | null> {
+    const list = [...this.loadAccounts()];
+    const idx = list.findIndex((a) => a.id === id);
+    if (idx < 0) return null;
+    const key = this.ensureKeySync();
+    const cur = list[idx]!;
+    const updated: StoredMailAccount = {
+      ...cur,
+      authType: 'oauth-ms',
+      needsReauth: false,
+      refreshTokenSecret: encryptString(refreshToken, key),
+    };
+    list[idx] = updated;
+    await this.saveAccounts(list);
+    return stripSecret(updated);
+  }
+
+  /** 更新账号的 needsReauth 状态 */
+  async setNeedsReauth(id: string, needsReauth: boolean): Promise<void> {
+    const list = [...this.loadAccounts()];
+    const idx = list.findIndex((a) => a.id === id);
+    if (idx < 0) return;
+    const cur = list[idx]!;
+    if (Boolean(cur.needsReauth) === needsReauth) return;
+    list[idx] = { ...cur, needsReauth };
+    await this.saveAccounts(list);
   }
 
   /** 删除账号 */

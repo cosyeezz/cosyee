@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { isLockedTool, DEFAULT_SPEECH_EDGE_VOICE, DEFAULT_SPEECH_END_SILENCE_MS, DEFAULT_SPEECH_MONTHLY_CAP_YUAN, DEFAULT_SPEECH_SETTINGS, DEFAULT_SPEECH_VOICE, DEFAULT_SPEECH_VOICE3, DEFAULT_SUBAGENTS, DEFAULT_TRANSLATE_CONFIG, DEFAULT_VIDEO_SETTINGS, copyTranslateConfig, isTranslateLang, ACCOUNT_FAMILIES, isAccountFamily, DELEGATE_ACCOUNT_GROUPS, DELEGATE_BACKEND_IDS, DELEGATE_EFFORTS, MODEL_ALIASES, SKILL_MODES, SKILL_STAGES, SUBAGENT_MODES, backendForGroup, isDelegateAccountGroup, isDelegateBackendId, sanitizeDelegateTuning, type AccountFamily, type CollabSettings, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateProbeRecord, type DelegateProbeStale, type DelegateTuning, type Effort, type HandoffChoice, type HandoffPref, type ModelAlias, type PeerOrigin, type PlanStatus, type ReplyMap, type SessionConfig, type SkillMode, type SkillStageKey, type SpeechBillingPolicy, type SpeechPronunciationRule, type SpeechProvider, type SpeechSettings, type StopInfo, type StopKind, type StopState, type SubagentConfig, type SubagentMode, type SubagentRoute, type SubagentRouteStep, type SubagentTypeOverrides, type ToolProfile, type TranslateConfig, type VideoSettings, type Workspace } from '@cosyee/shared';
-import { sanitizeIdleCompact, DEFAULT_DELEGATE_MAX_RUNS, DELEGATE_MAX_RUNS_LIMIT, DEFAULT_PROMPT_COUNTDOWN, type IdleCompactSettings, type PromptCountdownSettings, type SessionOrigin } from '@cosyee/shared';
+import { sanitizeIdleCompact, DEFAULT_DELEGATE_MAX_RUNS, DELEGATE_MAX_RUNS_LIMIT, DEFAULT_MAIL_SETTINGS, DEFAULT_PROMPT_COUNTDOWN, MAIL_SYNC_CHOICES, type IdleCompactSettings, type MailSettings, type PromptCountdownSettings, type SessionOrigin } from '@cosyee/shared';
 import { readApiConfig } from './accounts/api-config.js';
 import { cosyeeHome, defaultCollabWorkspace, isSafeId, normalizeDir, pathKey } from './paths.js';
 import { sanitizeReplies } from './replies.js';
@@ -132,6 +132,8 @@ export interface PersistedState {
   speech?: SpeechSettings;
   /** 选中翻译设置（翻译子代理路线 + 是否常驻热进程） */
   translate?: TranslateConfig;
+  /** 邮件模块设置（后台同步间隔、远程图片、AI 整理、微软 OAuth 自定义应用） */
+  mail?: MailSettings;
   /** 委派各后端禁用名单的覆盖（默认在代码里；最终 = 默认 ∪ extraDenied − allowed） */
   delegateTuning?: DelegateTuning;
   /** 各委派后端上次探测启动成本时的 CLI 版本；第一次见到某个后端时直接记下当前版本当基线 */
@@ -634,6 +636,69 @@ export function sanitizeTranslateConfig(v: unknown): TranslateConfig | null {
   };
 }
 
+const MAIL_GUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const MAIL_DOMAIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
+const MAIL_TENANT_NAMED = new Set(['consumers', 'organizations', 'common']);
+
+export function copyMailSettings(c: MailSettings): MailSettings {
+  return {
+    syncMinutes: c.syncMinutes,
+    remoteImages: c.remoteImages,
+    ai: {
+      enabled: c.ai.enabled,
+      route: c.ai.route ? { ...c.ai.route } : null,
+    },
+    msClientId: c.msClientId,
+    msTenant: c.msTenant,
+  };
+}
+
+/** 邮件设置校验：非法字段落回 base（默认 DEFAULT_MAIL_SETTINGS） */
+export function sanitizeMailSettings(v: unknown, base: MailSettings = DEFAULT_MAIL_SETTINGS): MailSettings {
+  const out = copyMailSettings(base);
+  if (!isPlainObj(v)) return out;
+
+  if (typeof v.syncMinutes === 'number' && (MAIL_SYNC_CHOICES as readonly number[]).includes(v.syncMinutes)) {
+    out.syncMinutes = v.syncMinutes;
+  }
+  if (typeof v.remoteImages === 'boolean') {
+    out.remoteImages = v.remoteImages;
+  }
+  if (isPlainObj(v.ai)) {
+    if (typeof v.ai.enabled === 'boolean') {
+      out.ai.enabled = v.ai.enabled;
+    }
+    if (v.ai.route === null) {
+      out.ai.route = null;
+    } else if (v.ai.route !== undefined) {
+      const r = isPlainObj(v.ai.route) ? v.ai.route : null;
+      if (r && isDelegateAccountGroup(r.group) && r.backend === backendForGroup(r.group)) {
+        out.ai.route = {
+          backend: backendForGroup(r.group),
+          group: r.group,
+          model: typeof r.model === 'string' && DELEGATE_MODEL_RE.test(r.model) ? r.model : null,
+        };
+      } else {
+        out.ai.route = null;
+      }
+    }
+  }
+  if (typeof v.msClientId === 'string') {
+    const trimmed = v.msClientId.trim();
+    if (trimmed === '' || MAIL_GUID_RE.test(trimmed)) {
+      out.msClientId = trimmed;
+    }
+  }
+  if (typeof v.msTenant === 'string') {
+    const trimmed = v.msTenant.trim();
+    const lower = trimmed.toLowerCase();
+    if (trimmed === '' || MAIL_TENANT_NAMED.has(lower) || MAIL_GUID_RE.test(trimmed) || MAIL_DOMAIN_RE.test(trimmed)) {
+      out.msTenant = MAIL_TENANT_NAMED.has(lower) ? lower : trimmed;
+    }
+  }
+  return out;
+}
+
 /** 子代理配置：非法的字段落回默认值；agents 内的非法项或全 null 项直接丢弃 */
 export function sanitizeSubagents(v: unknown, opts?: RouteSanitizeOptions): SubagentConfig {
   const obj = (x: unknown): Record<string, unknown> => (isPlainObj(x) ? x : {});
@@ -764,7 +829,7 @@ function applySubagentPresetsV2(cfg: SubagentConfig): void {
 function emptyState(): PersistedState {
   const subagents = structuredClone(DEFAULT_SUBAGENTS);
   const profiles = ToolProfiles.migrate({ subagents, disabledTools: [], disabledAgents: [] });
-  return { workspaces: [], current: null, unread: {}, defaults: null, accountConfigs: {}, handoffPrefs: {}, pinned: {}, autoPinned: {}, deleted: {}, skillOverrides: {}, evolveEnabled: true, sessionConfigs: {}, forks: {}, replies: {}, disabledTools: [], knownTools: [], knownDeferredTools: [], disabledAgents: [], subagentPresets: 2, compactWindow: null, subagents, ...profiles, accounts: { list: [], active: null, sessions: {} }, delegateDefaultAccounts: {}, disabledAccounts: {}, agyAccounts: { list: [], active: null }, codexAccounts: { list: [], active: null }, codebuddyAccounts: { list: [], active: null }, dshAccounts: { list: [], active: null }, piAccounts: { list: [], active: null }, stops: {}, inflight: {}, video: { ...DEFAULT_VIDEO_SETTINGS }, speech: { ...DEFAULT_SPEECH_SETTINGS, hotwords: [] }, translate: copyTranslateConfig(DEFAULT_TRANSLATE_CONFIG), delegateTuning: { extraDenied: {}, allowed: {} }, delegateProbe: {}, plans: {}, planOrigins: {}, handoffOrigins: {}, sendOrigins: {}, sessionPeers: {}, sessionCreatedBy: {}, skillOptSessions: {}, collab: {} };
+  return { workspaces: [], current: null, unread: {}, defaults: null, accountConfigs: {}, handoffPrefs: {}, pinned: {}, autoPinned: {}, deleted: {}, skillOverrides: {}, evolveEnabled: true, sessionConfigs: {}, forks: {}, replies: {}, disabledTools: [], knownTools: [], knownDeferredTools: [], disabledAgents: [], subagentPresets: 2, compactWindow: null, subagents, ...profiles, accounts: { list: [], active: null, sessions: {} }, delegateDefaultAccounts: {}, disabledAccounts: {}, agyAccounts: { list: [], active: null }, codexAccounts: { list: [], active: null }, codebuddyAccounts: { list: [], active: null }, dshAccounts: { list: [], active: null }, piAccounts: { list: [], active: null }, stops: {}, inflight: {}, video: { ...DEFAULT_VIDEO_SETTINGS }, speech: { ...DEFAULT_SPEECH_SETTINGS, hotwords: [] }, translate: copyTranslateConfig(DEFAULT_TRANSLATE_CONFIG), mail: copyMailSettings(DEFAULT_MAIL_SETTINGS), delegateTuning: { extraDenied: {}, allowed: {} }, delegateProbe: {}, plans: {}, planOrigins: {}, handoffOrigins: {}, sendOrigins: {}, sessionPeers: {}, sessionCreatedBy: {}, skillOptSessions: {}, collab: {} };
 }
 
 function entries(v: unknown): [string, Record<string, unknown>][] {
@@ -1064,6 +1129,7 @@ function sanitize(raw: unknown): PersistedState {
   s.promptCountdown = sanitizePromptCountdown(o.promptCountdown, DEFAULT_PROMPT_COUNTDOWN);
   s.speech = sanitizeSpeechSettings(o.speech, DEFAULT_SPEECH_SETTINGS);
   s.translate = sanitizeTranslateConfig(o.translate) ?? copyTranslateConfig(DEFAULT_TRANSLATE_CONFIG);
+  s.mail = sanitizeMailSettings(o.mail, DEFAULT_MAIL_SETTINGS);
   s.delegateTuning = sanitizeDelegateTuning(o.delegateTuning);
   s.delegateProbe = sanitizeDelegateProbe(o.delegateProbe);
   s.collab = sanitizeCollabSettings(o.collab);
@@ -1549,6 +1615,23 @@ export class StateStore {
     this.data.translate = copyTranslateConfig(c);
     this.save();
     return this.getTranslateConfig();
+  }
+
+  /** 读取邮件设置（副本） */
+  getMailSettings(): MailSettings {
+    return copyMailSettings(this.data.mail ?? DEFAULT_MAIL_SETTINGS);
+  }
+
+  /** 更新邮件设置（支持部分字段补丁，校验后落盘） */
+  setMailSettings(patch: Partial<MailSettings>): MailSettings {
+    const cur = this.getMailSettings();
+    const merged: Record<string, unknown> = { ...cur, ...patch };
+    if (patch.ai !== undefined && isPlainObj(patch.ai)) {
+      merged.ai = { ...cur.ai, ...patch.ai };
+    }
+    this.data.mail = sanitizeMailSettings(merged, cur);
+    this.save();
+    return this.getMailSettings();
   }
 
   /** 读取语音设置（副本） */

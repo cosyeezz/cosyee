@@ -104,6 +104,7 @@ import { writeSessionDraft } from '../ui/composer/draft';
 import { rewriteEvolve, withLocalCommands } from '../ui/composer/slash';
 import { carrySketchEdits } from '../ui/sketch/sketchEdits';
 import { TransferNotice } from '../ui/transfer/TransferNotice';
+import { MailNotice } from '../ui/mail/MailNotice';
 import { VaultHost } from '../ui/vault/VaultHost';
 import { useEvolveFeed } from '../ui/evolve/useEvolveFeed';
 import { BootSkeleton, ContextSkeleton } from './BootSkeleton';
@@ -667,6 +668,18 @@ export function MainApp() {
     });
   }, []);
   const closeMail = useCallback(() => setMailOpen(false), []);
+  /** 通知浮窗跳转：打开邮件面板并直接阅读这封 */
+  const [mailTarget, setMailTarget] = useState<string | null>(null);
+  const openMailAt = useCallback(
+    (messageId: string) => {
+      setMailTarget(messageId);
+      if (!mailOpen) toggleMail();
+    },
+    [mailOpen, toggleMail],
+  );
+  useEffect(() => {
+    if (!mailOpen) setMailTarget(null);
+  }, [mailOpen]);
 
   const toggleAddress = useCallback(() => {
     setAddressLoaded(true);
@@ -3869,7 +3882,7 @@ export function MainApp() {
       )}
       {mailLoaded && (
         <Suspense fallback={null}>
-          <MailPanel open={mailOpen} onClose={closeMail} />
+          <MailPanel open={mailOpen} onClose={closeMail} initialMessageId={mailTarget} />
         </Suspense>
       )}
       {addressLoaded && (
@@ -3889,6 +3902,7 @@ export function MainApp() {
         </Suspense>
       )}
       <TransferNotice suppressed={filesOpen} onOpen={openFiles} />
+      <MailNotice suppressed={mailOpen} onOpen={openMailAt} />
       <VaultHost />
     </DelegateContext.Provider>
     </FlowMetaContext.Provider>

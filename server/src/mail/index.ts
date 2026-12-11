@@ -1,5 +1,42 @@
 // 邮件聚合模块入口导出
 export { MailService, MAIL_CACHE_TTL_MS, MAIL_DEFAULT_WINDOW, MAIL_MAX_WINDOW, MAIL_WINDOW_STEP, type MailServiceOptions } from './service.js';
+export {
+  MailCache,
+  DEFAULT_MAX_BODY_BYTES,
+  DEFAULT_MAX_BODY_COUNT,
+  MAX_STORED_NOTICES,
+  type CachedBody,
+  type CachedMessageInput,
+  type CachedMessageRow,
+  type MailCacheOptions,
+  type MailCacheQuery,
+  type SyncStateRow,
+} from './cache.js';
+export {
+  MailSync,
+  MAIL_SYNC_FLAGS_LIMIT,
+  MAIL_SYNC_INITIAL_LIMIT,
+  MAIL_SYNC_PREFETCH_CONCURRENCY,
+  computeImapIdleTimeoutMs,
+  extractSnippetFromParts,
+  type MailSyncOptions,
+  type MailSyncResult,
+} from './sync.js';
+export {
+  MailAi,
+  DEFAULT_AI_TRIAGE_PROMPT,
+  MAIL_AI_BATCH_SIZE,
+  MAIL_AI_BODY_MAX_CHARS,
+  MAIL_AI_CONCURRENCY,
+  MAIL_NOTICE_MAX_AGE_MS,
+  extractLocalCodes,
+  htmlToPlainText,
+  loadAiTriagePrompt,
+  parseAiTriageResponse,
+  type MailAiOptions,
+  type ParsedAiBatch,
+  type ParsedAiItem,
+} from './ai.js';
 export { MailStore, MAIL_COLOR_PALETTE, type MailAccountStore } from './store.js';
 export { VAULT_TYPE_MAIL, VaultMailStore } from './vaultStore.js';
 export {
@@ -10,9 +47,21 @@ export {
   formatImapError,
   hasAttachments,
   inlineCidImages,
+  mailAttachmentDisposition,
   resolveMailProxy,
   type ImapPoolOptions,
 } from './imap.js';
+export {
+  MsOAuthManager,
+  DEFAULT_MS_CLIENT_ID,
+  DEFAULT_MS_TENANT,
+  MS_IMAP_SCOPE,
+  MS_REAUTH_MESSAGE,
+  REMOTE_OAUTH_CONFIG_URL,
+  type MsOAuthConfig,
+  type MsOAuthManagerOptions,
+  type MsOAuthTokens,
+} from './oauth.js';
 export { decryptString, encryptString, decodeKey, encodeKey, generateKey, GCM_TAG_BYTES, IV_BYTES, KEY_BYTES } from './crypto.js';
 export { ensureMailPlugin, mailCliSource, mailSkillMarkdown, mailWrapperScript, MAIL_FULL_SKILL, MAIL_SKILL_NAME, type MailPluginOptions } from './skill.js';
 export type {
@@ -23,13 +72,27 @@ export type {
   MailAccountInput,
   MailAccountTestInput,
   MailAddress,
+  MailAiConfig,
+  MailAiInfo,
   MailAttachment,
+  MailAttachmentDownload,
+  MailAuthType,
+  MailCategory,
+  MailCategoryFilter,
+  MailCode,
+  MailFact,
+  MailGuideStep,
   MailListError,
   MailListQuery,
   MailListResponse,
   MailMessage,
+  MailNotice,
+  MailNoticeKind,
+  MailOAuthJob,
+  MailOAuthStart,
   MailPreset,
   MailProxy,
+  MailSettings,
   MailSummary,
   MailTestResult,
   ParsedMailId,

@@ -23,8 +23,15 @@ export const MAIL_PRESETS: readonly MailPreset[] = [
     port: 993,
     secure: true,
     domains: ['gmail.com', 'googlemail.com'],
-    note: '需开启两步验证后在 https://myaccount.google.com/apppasswords 生成应用密码；Google Workspace 账号可能被管理员禁用 IMAP/应用密码',
+    authType: 'password',
+    note: '需开启两步验证后生成 16 位应用密码；Google Workspace 账号可能被管理员禁用 IMAP/应用密码',
     helpUrl: 'https://myaccount.google.com/apppasswords',
+    guide: [
+      { text: '开启两步验证', url: 'https://myaccount.google.com/signinoptions/two-step-verification' },
+      { text: '生成应用密码', url: 'https://myaccount.google.com/apppasswords' },
+      { text: '把 16 位应用密码填进来（不要带空格）' },
+      { text: 'IMAP 在 Gmail 中默认开启，如果被关了，去「设置 → 转发和 POP/IMAP」打开' },
+    ],
   },
   {
     id: 'qq',
@@ -33,7 +40,15 @@ export const MAIL_PRESETS: readonly MailPreset[] = [
     port: 993,
     secure: true,
     domains: ['qq.com', 'foxmail.com'],
-    note: '在 QQ 邮箱设置 → 账户 → 开启 IMAP 服务后生成授权码',
+    authType: 'password',
+    note: '在 QQ 邮箱设置 → 账号与安全（或「账户」）→ 开启 IMAP/SMTP 服务后生成授权码',
+    helpUrl: 'https://mail.qq.com/',
+    guide: [
+      { text: '登录 QQ 邮箱网页版', url: 'https://mail.qq.com/' },
+      { text: '设置 → 账号与安全（或「账户」）→ 开启 IMAP/SMTP 服务' },
+      { text: '按提示发短信，获取授权码' },
+      { text: '把授权码填进来' },
+    ],
   },
   {
     id: '163',
@@ -42,7 +57,14 @@ export const MAIL_PRESETS: readonly MailPreset[] = [
     port: 993,
     secure: true,
     domains: ['163.com'],
-    note: '在网易邮箱设置 → POP3/SMTP/IMAP 中开启 IMAP 并生成客户端授权密码',
+    authType: 'password',
+    note: '在网易邮箱设置 → POP3/SMTP/IMAP 中开启 IMAP/SMTP 服务并获取授权码',
+    helpUrl: 'https://mail.163.com/',
+    guide: [
+      { text: '登录网易 163 邮箱网页版', url: 'https://mail.163.com/' },
+      { text: '设置 → POP3/SMTP/IMAP → 开启 IMAP/SMTP 服务' },
+      { text: '获取并填写授权码' },
+    ],
   },
   {
     id: 'outlook',
@@ -50,8 +72,23 @@ export const MAIL_PRESETS: readonly MailPreset[] = [
     host: 'outlook.office365.com',
     port: 993,
     secure: true,
-    domains: ['outlook.com', 'hotmail.com', 'live.com'],
-    note: '个人 Outlook.com 已停用基本认证，可能不支持',
+    domains: ['outlook.com', 'hotmail.com', 'live.com', 'msn.com', 'outlook.cn'],
+    authType: 'oauth-ms',
+    note: '使用微软账号 OAuth2 设备码登录，需先在 Outlook 网页版开启 IMAP',
+    helpUrl: 'https://outlook.live.com/mail/0/options/mail/accounts/popImap',
+    guide: [
+      {
+        text: '先在网页版开启 IMAP，把「让设备和应用使用 IMAP」设为「是」',
+        url: 'https://outlook.live.com/mail/0/options/mail/accounts/popImap',
+      },
+      {
+        text: '点下方「用微软账号登录」，打开设备登录页并输入显示的代码',
+        url: 'https://microsoft.com/devicelogin',
+      },
+      {
+        text: '工作或学校邮箱需要管理员登记应用，然后在「邮件设置 → 微软账号（高级）」里填写 client_id 和租户',
+      },
+    ],
   },
   {
     id: 'custom',
@@ -60,10 +97,15 @@ export const MAIL_PRESETS: readonly MailPreset[] = [
     port: 993,
     secure: true,
     domains: [],
+    authType: 'password',
+    guide: [
+      { text: '在邮箱服务商的设置里开启 IMAP' },
+      { text: '填写 IMAP 服务器、端口（一般为 993 SSL）以及应用密码或授权码' },
+    ],
   },
 ];
 
-const DEFAULT_IDLE_TIMEOUT_MS = 5 * 60_000;
+export const DEFAULT_IDLE_TIMEOUT_MS = 5 * 60_000;
 const TEST_CONNECT_TIMEOUT_MS = 20_000;
 
 /** 拼装消息 id：`${accountId}:${uidValidity}:${uid}` */
@@ -82,12 +124,13 @@ export function decodeMessageId(raw: string): ParsedMailId | null {
   return { accountId, uidValidity: uidValidity!, uid };
 }
 
-/** 提取 IMAP / 代理 / 网络错误原文（同时保留 responseText 与 message） */
-export function formatImapError(err: unknown): string {
+/** 提取 IMAP / 代理 / 网络错误原文（同时保留 response、responseText 与 message） */
+export function formatImapError(err: unknown, opts?: { isOAuth?: boolean }): string {
   if (!err || typeof err !== 'object') return String(err ?? '未知错误');
   const e = err as {
     message?: unknown;
     responseText?: unknown;
+    response?: unknown;
     _err?: { message?: unknown };
   };
   const parts: string[] = [];
@@ -98,10 +141,18 @@ export function formatImapError(err: unknown): string {
   };
   push(e.message);
   push(e.responseText);
+  push(e.response);
   if (e._err && typeof e._err === 'object') {
     push(e._err.message);
   }
-  return parts.join(' — ') || String(err);
+  const raw = parts.join(' — ') || String(err);
+  if (/user is authenticated but not connected/i.test(raw)) {
+    return '已登录但未开启 IMAP：请在 Outlook.com → 设置 → 邮件 → 转发和 IMAP 中开启“让设备和应用使用 IMAP”';
+  }
+  if (opts?.isOAuth && /authenticate\s+failed/i.test(raw)) {
+    return 'Outlook 授权已失效，请在账号设置里重新登录';
+  }
+  return raw;
 }
 
 /** 解析邮箱账号的代理设置 */
@@ -163,7 +214,7 @@ export function inlineCidImages(html: string, attachments: ParsedMail['attachmen
   }
   if (byCid.size === 0) return html;
 
-  return html.replace(/(["'=])cid:([^"'\s>)]+)/gi, (full, prefix: string, cid: string) => {
+  return html.replace(/(["'=]|url\(\s*)cid:(<[^"'\s>)]+>|[^"'\s>)]+)/gi, (full, prefix: string, cid: string) => {
     const cleaned = decodeURIComponentSafe(cid).replace(/^<|>$/g, '').trim().toLowerCase();
     const dataUri = byCid.get(cleaned);
     return dataUri ? `${prefix}${dataUri}` : full;
@@ -187,24 +238,58 @@ export function toMailAddress(raw: { name?: string; address?: string } | undefin
   return { name, address };
 }
 
+/** 构造邮件附件下载响应的 Content-Disposition（forceDownload 时强制 attachment，否则非 SVG 图片 inline，HTML/SVG 强制 attachment 防 XSS，文件名按 RFC 5987 编码） */
+export function mailAttachmentDisposition(
+  filename: string,
+  contentType: string,
+  opts?: { forceDownload?: boolean },
+): string {
+  const mime = (contentType || 'application/octet-stream').split(';')[0]!.trim().toLowerCase();
+  const isHtml = mime === 'text/html' || mime === 'application/xhtml+xml';
+  const isSvg = mime === 'image/svg+xml' || mime.includes('svg');
+  const isInlineImage = mime.startsWith('image/') && !isSvg && !isHtml;
+  const mode = !opts?.forceDownload && isInlineImage ? 'inline' : 'attachment';
+
+  const raw = filename || 'attachment';
+  const fallback = raw.replace(/[^\x20-\x7e]|["\\%]/g, '_') || 'attachment';
+  const wellFormed = raw.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '\uFFFD');
+  const encoded = encodeURIComponent(wellFormed).replace(
+    /['()*]/g,
+    (ch) => '%' + ch.charCodeAt(0).toString(16).toUpperCase(),
+  );
+  return `${mode}; filename="${fallback}"; filename*=UTF-8''${encoded}`;
+}
+
 export interface ImapPoolOptions {
   factory?: ImapClientFactory;
   idleTimeoutMs?: number;
   resolveProxy?: (proxy: MailProxy) => Promise<string | undefined>;
+  resolveAccessToken?: (account: ResolvedMailAccount) => Promise<{ accessToken: string; expiresAt: number }>;
+  now?: () => number;
 }
 
 interface PoolEntry {
   client: ImapClientLike;
   idleTimer: ReturnType<typeof setTimeout> | null;
+  tokenExpiresAt?: number;
 }
 
+const TOKEN_RECONNECT_BUFFER_MS = 5 * 60_000;
 const defaultFactory: ImapClientFactory = (opts) => new ImapFlow(opts) as unknown as ImapClientLike;
+
+type ImapBuildAccount = Pick<ResolvedMailAccount, 'host' | 'port' | 'secure' | 'user' | 'password' | 'proxy' | 'authType'> & {
+  id?: string;
+  refreshToken?: string;
+  accessToken?: string;
+};
 
 /** 每账号懒连接 IMAP 池：空闲自动断开、断线自动重连、同账号通过 getMailboxLock 串行 */
 export class ImapPool {
   private readonly factory: ImapClientFactory;
-  private readonly idleTimeoutMs: number;
+  private idleTimeoutMs: number;
   private readonly resolveProxyFn: (proxy: MailProxy) => Promise<string | undefined>;
+  private readonly resolveAccessTokenFn?: (account: ResolvedMailAccount) => Promise<{ accessToken: string; expiresAt: number }>;
+  private readonly now: () => number;
   private readonly entries = new Map<string, PoolEntry>();
   private readonly connecting = new Map<string, Promise<PoolEntry>>();
 
@@ -212,21 +297,54 @@ export class ImapPool {
     this.factory = opts.factory ?? defaultFactory;
     this.idleTimeoutMs = opts.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
     this.resolveProxyFn = opts.resolveProxy ?? ((p) => resolveMailProxy(p));
+    this.resolveAccessTokenFn = opts.resolveAccessToken;
+    this.now = opts.now ?? (() => Date.now());
+  }
+
+  /** 动态调整空闲断开时间（同步间隔变更时由 MailSync 调用） */
+  setIdleTimeoutMs(ms: number): void {
+    this.idleTimeoutMs = Math.max(DEFAULT_IDLE_TIMEOUT_MS, ms);
+    for (const [accountId, entry] of this.entries) {
+      this.resetIdleTimer(accountId, entry);
+    }
+  }
+
+  getIdleTimeoutMs(): number {
+    return this.idleTimeoutMs;
   }
 
   private async buildOptions(
-    account: Pick<ResolvedMailAccount, 'host' | 'port' | 'secure' | 'user' | 'password' | 'proxy'>,
+    account: ImapBuildAccount,
     extra?: Partial<ImapFlowOptions>,
-  ): Promise<ImapFlowOptions> {
+  ): Promise<{ opts: ImapFlowOptions; tokenExpiresAt?: number }> {
     const proxy = await this.resolveProxyFn(account.proxy);
+    let auth: ImapFlowOptions['auth'];
+    let tokenExpiresAt: number | undefined;
+    if (account.authType === 'oauth-ms') {
+      let accessToken = account.accessToken;
+      if (!accessToken) {
+        if (!this.resolveAccessTokenFn || !account.id) {
+          throw new Error('缺少 OAuth 访问令牌');
+        }
+        const resolved = await this.resolveAccessTokenFn(account as ResolvedMailAccount);
+        accessToken = resolved.accessToken;
+        tokenExpiresAt = resolved.expiresAt;
+      }
+      auth = {
+        user: account.user,
+        accessToken,
+      };
+    } else {
+      auth = {
+        user: account.user,
+        pass: account.password,
+      };
+    }
     const opts: ImapFlowOptions = {
       host: account.host,
       port: account.port,
       secure: account.secure,
-      auth: {
-        user: account.user,
-        pass: account.password,
-      },
+      auth,
       logger: false,
       clientInfo: {
         name: 'Cosyee',
@@ -235,7 +353,7 @@ export class ImapPool {
       ...extra,
     };
     if (proxy) opts.proxy = proxy;
-    return opts;
+    return { opts, tokenExpiresAt };
   }
 
   private resetIdleTimer(accountId: string, entry: PoolEntry): void {
@@ -249,19 +367,25 @@ export class ImapPool {
 
   private async getConnectedEntry(account: ResolvedMailAccount): Promise<PoolEntry> {
     const existing = this.entries.get(account.id);
-    if (existing && existing.client.usable) {
+    const tokenExpiring =
+      existing?.tokenExpiresAt !== undefined && this.now() >= existing.tokenExpiresAt - TOKEN_RECONNECT_BUFFER_MS;
+    if (existing && existing.client.usable && !tokenExpiring) {
       this.resetIdleTimer(account.id, existing);
       return existing;
     }
     if (existing) {
-      this.dropEntry(account.id, existing);
+      if (tokenExpiring) {
+        await this.closeAccount(account.id);
+      } else {
+        this.dropEntry(account.id, existing);
+      }
     }
 
     const inflight = this.connecting.get(account.id);
     if (inflight) return inflight;
 
     const promise = (async (): Promise<PoolEntry> => {
-      const opts = await this.buildOptions(account);
+      const { opts, tokenExpiresAt } = await this.buildOptions(account);
       const client = this.factory(opts);
       // 防止底层的未捕获 error 事件导致进程崩溃
       client.on?.('error', () => {});
@@ -271,8 +395,15 @@ export class ImapPool {
           this.dropEntry(account.id, cur);
         }
       });
-      await client.connect();
-      const entry: PoolEntry = { client, idleTimer: null };
+      try {
+        await client.connect();
+      } catch (err) {
+        if (account.authType === 'oauth-ms') {
+          throw new Error(formatImapError(err, { isOAuth: true }));
+        }
+        throw err;
+      }
+      const entry: PoolEntry = { client, idleTimer: null, tokenExpiresAt };
       this.entries.set(account.id, entry);
       this.resetIdleTimer(account.id, entry);
       return entry;
@@ -301,7 +432,10 @@ export class ImapPool {
   /** 在该账号的邮箱锁内串行执行操作 */
   async withMailboxLock<T>(
     account: ResolvedMailAccount,
-    fn: (client: ImapClientLike, mailbox: { exists: number; uidValidity: string }) => Promise<T>,
+    fn: (
+      client: ImapClientLike,
+      mailbox: { exists: number; uidValidity: string; uidNext?: number; highestModseq?: string },
+    ) => Promise<T>,
   ): Promise<T> {
     const entry = await this.getConnectedEntry(account);
     const mailboxPath = account.mailbox || 'INBOX';
@@ -311,7 +445,9 @@ export class ImapPool {
       const mb = entry.client.mailbox;
       const exists = mb && typeof mb.exists === 'number' ? mb.exists : 0;
       const uidValidity = mb && mb.uidValidity !== undefined ? String(mb.uidValidity) : '0';
-      return await fn(entry.client, { exists, uidValidity });
+      const uidNext = mb && typeof mb.uidNext === 'number' ? mb.uidNext : undefined;
+      const highestModseq = mb && mb.highestModseq !== undefined ? String(mb.highestModseq) : undefined;
+      return await fn(entry.client, { exists, uidValidity, uidNext, highestModseq });
     } catch (err) {
       if (!entry.client.usable) {
         this.dropEntry(account.id, entry);
@@ -327,20 +463,20 @@ export class ImapPool {
 
   /** 测试连接并校验 INBOX 可访问（不入池，测完立即退出） */
   async testConnection(
-    account: Pick<ResolvedMailAccount, 'host' | 'port' | 'secure' | 'user' | 'password' | 'proxy'> & {
+    account: ImapBuildAccount & {
       mailbox?: string;
     },
   ): Promise<MailTestResult> {
     let client: ImapClientLike | null = null;
     try {
-      const opts = await this.buildOptions(account, { connectionTimeout: TEST_CONNECT_TIMEOUT_MS });
+      const { opts } = await this.buildOptions(account, { connectionTimeout: TEST_CONNECT_TIMEOUT_MS });
       client = this.factory(opts);
       client.on?.('error', () => {});
       await client.connect();
       await client.status(account.mailbox || 'INBOX', { messages: true });
       return { ok: true };
     } catch (err) {
-      return { ok: false, message: formatImapError(err) };
+      return { ok: false, message: formatImapError(err, { isOAuth: account.authType === 'oauth-ms' }) };
     } finally {
       if (client) {
         try {

@@ -37,7 +37,7 @@ description: 只读查看、汇总与搜索用户已配置的邮箱（Gmail、QQ
    - **Gmail**：需先开启 Google 账号两步验证，再到 `https://myaccount.google.com/apppasswords` 生成 16 位应用密码；注意企业/学校 Google Workspace 账号可能被管理员禁用了 IMAP 或应用密码。
    - **QQ 邮箱**：在网页端「设置 → 账户 → 开启 IMAP/SMTP 服务」生成授权码。
    - **163 邮箱**：在网页端「设置 → POP3/SMTP/IMAP」开启 IMAP 并生成客户端授权密码。
-   - **Outlook**：个人 Outlook.com 已停用基本认证，可能无法通过密码连接。
+   - **Outlook**：用微软账号 OAuth 登录（设备码），需先在网页版开启 IMAP。
 3. **国内访问 Gmail 需代理**：账号代理默认选「自动」（读取环境变量或系统代理），若仍连不上，可在账号设置里填写自定义代理地址（如 `http://127.0.0.1:7890` 或 `socks5://127.0.0.1:7890`）。
 
 ## 三、注意事项

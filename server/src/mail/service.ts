@@ -1,9 +1,13 @@
-// 邮件聚合核心服务：账号管理、聚合列表缓存与分页、搜索、正文解析与已读标记
+// 邮件聚合核心服务：账号管理、本地 SQLite 缓存与分页、后台增量同步、AI 整理与通知、正文解析与已读标记
 import fs from 'node:fs';
 import path from 'node:path';
+import { DEFAULT_MAIL_SETTINGS } from '@cosyee/shared';
 import { simpleParser, type AddressObject } from 'mailparser';
+import type { ClaudeTranslateDeps } from '../translate/claudeRunner.js';
 import { formatHlc, type VaultService } from '../vault/index.js';
-import { HttpError } from '../workspaces.js';
+import { copyMailSettings, HttpError, sanitizeMailSettings } from '../workspaces.js';
+import { MailAi } from './ai.js';
+import { MailCache } from './cache.js';
 import {
   ImapPool,
   MAIL_PRESETS,
@@ -15,7 +19,9 @@ import {
   toMailAddress,
   type ImapPoolOptions,
 } from './imap.js';
+import { MsOAuthManager } from './oauth.js';
 import { MailStore, type MailAccountStore } from './store.js';
+import { MailSync } from './sync.js';
 import { VAULT_TYPE_MAIL, VaultMailStore } from './vaultStore.js';
 import type {
   ImapClientLike,
@@ -24,11 +30,17 @@ import type {
   MailAccountTestInput,
   MailAddress,
   MailAttachment,
+  MailAttachmentDownload,
   MailListError,
   MailListQuery,
   MailListResponse,
   MailMessage,
+  MailNotice,
+  MailOAuthJob,
+  MailOAuthStart,
   MailPreset,
+  MailProxy,
+  MailSettings,
   MailSummary,
   MailTestResult,
   ResolvedMailAccount,
@@ -54,6 +66,31 @@ export interface MailServiceOptions extends ImapPoolOptions {
   now?: () => number;
   /** 可选通用加密存储 VaultService；启用后自动迁移并切换至 vault 后端 */
   vault?: VaultService;
+  /** 可选微软 OAuth 自定义 clientId / tenant 覆盖（从邮件设置读取） */
+  getMsOverride?: () => { clientId?: string; tenant?: string } | null | undefined;
+  /** 可选自定义 fetch（测试注入） */
+  fetchFn?: typeof globalThis.fetch;
+  /** 可选设备码轮询等待函数（测试注入） */
+  oauthPollDelayMs?: (intervalSec: number) => number;
+  /** 可选外部注入 SQLite 缓存（传 null 强制退回内存缓存） */
+  cache?: MailCache | null;
+  /** 可选外部注入后台同步器 */
+  sync?: MailSync | null;
+  /** 可选外部注入 AI 整理器 */
+  ai?: MailAi | null;
+  /** 模型整理依赖（未显式传 ai 时用于自动构造 MailAi） */
+  aiDeps?: ClaudeTranslateDeps;
+  /** 读写全局设置（state.json 的 mail 字段） */
+  getSettings?: () => MailSettings;
+  setSettings?: (patch: Partial<MailSettings>) => MailSettings;
+  /** 账号同步完成回调（用于 WS 广播 mail.synced） */
+  onSynced?: (accountId: string, added: number) => void;
+  /** 新通知回调（用于 WS 广播 mail.notify） */
+  onNotice?: (notice: MailNotice) => void;
+  /** 通知列表变更回调（用于 WS 广播 mail.notices） */
+  onNoticesChanged?: () => void;
+  /** 禁用持久化 SQLite 缓存（退回纯内存行为） */
+  disableCache?: boolean;
 }
 
 function parseAddressList(obj: AddressObject | AddressObject[] | undefined): MailAddress[] {
@@ -111,23 +148,52 @@ export class MailService {
   private _store: MailAccountStore;
   private readonly vault: VaultService | null;
   private readonly pool: ImapPool;
+  private readonly oauth: MsOAuthManager;
   private readonly now: () => number;
   private readonly caches = new Map<string, AccountCache>();
+  private readonly opts: MailServiceOptions;
+  private _cache: MailCache | null = null;
+  private _sync: MailSync | null = null;
+  private _ai: MailAi | null = null;
+  private localSettings: MailSettings = copyMailSettings(DEFAULT_MAIL_SETTINGS);
   private unsubVaultEnabled: (() => void) | null = null;
   private unsubVaultChange: (() => void) | null = null;
   private migrationPromise: Promise<void> | null = null;
 
   constructor(opts: MailServiceOptions) {
+    this.opts = opts;
     this.dataDir = opts.dataDir;
     this.legacyStore = new MailStore(opts.dataDir);
     this._store = this.legacyStore;
     this.vault = opts.vault ?? null;
+    this.now = opts.now ?? (() => Date.now());
+    this.oauth = new MsOAuthManager({
+      getMsOverride:
+        opts.getMsOverride ??
+        (() => {
+          const s = this.getSettings();
+          return { clientId: s.msClientId, tenant: s.msTenant };
+        }),
+      resolveProxy: opts.resolveProxy,
+      fetchFn: opts.fetchFn,
+      now: this.now,
+      pollDelayMs: opts.oauthPollDelayMs,
+      onRefreshTokenRotated: async (accountId, refreshToken) => {
+        await this.store.setRefreshToken(accountId, refreshToken);
+      },
+      onNeedsReauth: async (accountId) => {
+        await this.store.setNeedsReauth(accountId, true);
+      },
+    });
     this.pool = new ImapPool({
       factory: opts.factory,
       idleTimeoutMs: opts.idleTimeoutMs,
       resolveProxy: opts.resolveProxy,
+      resolveAccessToken: (acc) => this.oauth.getAccessToken(acc),
+      now: this.now,
     });
-    this.now = opts.now ?? (() => Date.now());
+
+    this.initCacheAndWorkers();
 
     if (this.vault) {
       this.unsubVaultEnabled = this.vault.onEnabled(() => this.onVaultEnabled());
@@ -135,10 +201,137 @@ export class MailService {
         if (kind !== 'item' || origin !== 'remote') return;
         for (const id of ids) {
           this.caches.delete(id);
+          if (this._cache && !this._cache.isClosed) {
+            try {
+              this._cache.clearAccount(id);
+            } catch { /* ignore */ }
+          }
           void this.pool.closeAccount(id).catch(() => {});
         }
       });
     }
+  }
+
+  private initCacheAndWorkers(): void {
+    if (this.opts.disableCache || this.opts.cache === null) {
+      this._cache = null;
+      this._ai = this.opts.ai ?? null;
+      this._sync = this.opts.sync ?? null;
+      return;
+    }
+
+    if (this.opts.cache) {
+      this._cache = this.opts.cache;
+    } else {
+      try {
+        this._cache = new MailCache(path.join(this.dataDir, 'cache.db'));
+      } catch (err) {
+        console.warn('[mail] 打开本地缓存数据库失败，退回内存模式：', err instanceof Error ? err.message : String(err));
+        this._cache = null;
+      }
+    }
+
+    if (this.opts.ai !== undefined) {
+      this._ai = this.opts.ai;
+    } else if (this._cache && this.opts.aiDeps) {
+      this._ai = new MailAi({
+        cache: this._cache,
+        getConfig: () => this.getSettings().ai,
+        claudeDeps: this.opts.aiDeps,
+        onNotice: this.opts.onNotice,
+        now: this.now,
+      });
+    } else {
+      this._ai = null;
+    }
+
+    if (this.opts.sync !== undefined) {
+      this._sync = this.opts.sync;
+    } else if (this._cache) {
+      this._sync = new MailSync({
+        cache: this._cache,
+        pool: this.pool,
+        getAccounts: () => this.store.listResolved(),
+        getSettings: () => this.getSettings(),
+        ai: this._ai,
+        onSynced: this.opts.onSynced,
+        now: this.now,
+      });
+    } else {
+      this._sync = null;
+    }
+  }
+
+  /** 若 cache 曾被 stop() 关闭，按需重新打开（保证测试或重启后不崩） */
+  private ensureCache(): MailCache | null {
+    if (this.opts.disableCache || this.opts.cache === null) return null;
+    if (this._cache && !this._cache.isClosed) return this._cache;
+    if (this.opts.cache) return null;
+    this.initCacheAndWorkers();
+    return this._cache;
+  }
+
+  get cache(): MailCache | null {
+    return this._cache && !this._cache.isClosed ? this._cache : null;
+  }
+
+  get sync(): MailSync | null {
+    return this._sync;
+  }
+
+  get ai(): MailAi | null {
+    return this._ai;
+  }
+
+  /** 启动后台增量同步 */
+  start(): void {
+    this.ensureCache();
+    this._sync?.start();
+  }
+
+  /** 读取邮件设置 */
+  getSettings(): MailSettings {
+    if (this.opts.getSettings) return this.opts.getSettings();
+    return copyMailSettings(this.localSettings);
+  }
+
+  /** 更新邮件设置并立即重新排期后台同步 */
+  updateSettings(patch: Partial<MailSettings>): MailSettings {
+    const next = this.opts.setSettings
+      ? this.opts.setSettings(patch)
+      : (this.localSettings = sanitizeMailSettings(
+          {
+            ...this.localSettings,
+            ...patch,
+            ...(patch.ai ? { ai: { ...this.localSettings.ai, ...patch.ai } } : {}),
+          },
+          this.localSettings,
+        ));
+    this._sync?.reschedule();
+    return next;
+  }
+
+  /** 立即触发同步（指定 accountId 或全部账号），等待完成 */
+  async syncNow(accountId?: string): Promise<void> {
+    this.ensureCache();
+    if (this._sync) {
+      await this._sync.syncNow(accountId);
+    }
+  }
+
+  /** 获取最近 ≤10 条未过期的通知 */
+  listNotices(): MailNotice[] {
+    const cache = this.ensureCache();
+    if (!cache) return [];
+    return cache.listNotices(this.now());
+  }
+
+  /** 标记通知已读（不传 ids 表示全部已读），并触发广播回调 */
+  markNoticesRead(ids?: string[]): void {
+    const cache = this.ensureCache();
+    if (!cache) return;
+    cache.markNoticesRead(ids);
+    this.opts.onNoticesChanged?.();
   }
 
   get store(): MailAccountStore {
@@ -228,7 +421,11 @@ export class MailService {
 
   /** 常见邮箱预设列表 */
   listPresets(): MailPreset[] {
-    return MAIL_PRESETS.map((p) => ({ ...p, domains: [...p.domains] }));
+    return MAIL_PRESETS.map((p) => ({
+      ...p,
+      domains: [...p.domains],
+      ...(p.guide ? { guide: p.guide.map((s) => ({ ...s })) } : {}),
+    }));
   }
 
   /** 对外账号列表（不含密码） */
@@ -244,13 +441,49 @@ export class MailService {
       if (!existing) throw new HttpError(404, '未找到该邮箱账号');
     }
 
+    const authType = input.authType ?? existing?.authType ?? 'password';
     const email = (input.email ?? existing?.email ?? '').trim();
     const host = (input.host ?? existing?.host ?? '').trim();
     const port = input.port !== undefined ? Number(input.port) : (existing?.port ?? 993);
     const secure = input.secure !== undefined ? Boolean(input.secure) : (existing?.secure ?? true);
     const user = (input.user?.trim() || existing?.user || email).trim();
-    const password = input.password && input.password.length > 0 ? input.password : (existing?.password ?? '');
     const proxy = input.proxy?.trim() || existing?.proxy || 'auto';
+
+    if (authType === 'oauth-ms') {
+      const oauthJobId = input.oauthJobId?.trim() ?? '';
+      if (!oauthJobId && !existing) {
+        return { ok: false, message: '请用微软登录' };
+      }
+      if (!host) throw new HttpError(400, '缺少 IMAP 服务器地址');
+      if (!Number.isInteger(port) || port < 1 || port > 65535) throw new HttpError(400, '端口号无效');
+      if (!user) throw new HttpError(400, '缺少用户名或邮箱地址');
+      if (oauthJobId) {
+        const accessToken = this.oauth.peekJobAccessToken(oauthJobId);
+        return this.pool.testConnection({
+          host,
+          port,
+          secure,
+          user,
+          password: '',
+          proxy,
+          authType: 'oauth-ms',
+          accessToken,
+        });
+      }
+      return this.pool.testConnection({
+        id: existing!.id,
+        host,
+        port,
+        secure,
+        user,
+        password: '',
+        proxy,
+        authType: 'oauth-ms',
+        refreshToken: existing!.refreshToken,
+      });
+    }
+
+    const password = input.password && input.password.length > 0 ? input.password : (existing?.password ?? '');
 
     if (!host) throw new HttpError(400, '缺少 IMAP 服务器地址');
     if (!Number.isInteger(port) || port < 1 || port > 65535) throw new HttpError(400, '端口号无效');
@@ -265,14 +498,39 @@ export class MailService {
     const email = input.email?.trim() ?? '';
     const host = input.host?.trim() ?? '';
     const port = Number(input.port);
-    const password = input.password ?? '';
+    const authType = input.authType === 'oauth-ms' ? 'oauth-ms' : 'password';
+    const user = input.user?.trim() || email;
+    const proxy = input.proxy?.trim() || 'auto';
+
     if (!email) throw new HttpError(400, '缺少邮箱地址');
     if (!host) throw new HttpError(400, '缺少 IMAP 服务器地址');
     if (!Number.isInteger(port) || port < 1 || port > 65535) throw new HttpError(400, '端口号无效');
+
+    if (authType === 'oauth-ms') {
+      const oauthJobId = input.oauthJobId?.trim() ?? '';
+      if (!oauthJobId) throw new HttpError(400, '请先完成微软账号登录');
+      const tokens = this.oauth.consumeJobTokens(oauthJobId);
+      const testRes = await this.pool.testConnection({
+        host,
+        port,
+        secure: Boolean(input.secure),
+        user,
+        password: '',
+        proxy,
+        authType: 'oauth-ms',
+        accessToken: tokens.accessToken,
+      });
+      if (!testRes.ok) {
+        throw new HttpError(400, testRes.message || 'IMAP 连接测试失败');
+      }
+      const created = await this.store.create({ ...input, authType: 'oauth-ms' }, { refreshToken: tokens.refreshToken });
+      this.oauth.cacheAccessToken(created.id, tokens.accessToken, tokens.expiresAt);
+      return created;
+    }
+
+    const password = input.password ?? '';
     if (!password) throw new HttpError(400, '缺少密码或授权码');
 
-    const user = input.user?.trim() || email;
-    const proxy = input.proxy?.trim() || 'auto';
     const testRes = await this.pool.testConnection({
       host,
       port,
@@ -298,7 +556,8 @@ export class MailService {
     const nextSecure = patch.secure !== undefined ? Boolean(patch.secure) : existing.secure;
     const nextUser = patch.user !== undefined ? patch.user.trim() || nextEmail : existing.user;
     const nextProxy = patch.proxy !== undefined ? patch.proxy.trim() || 'auto' : existing.proxy;
-    const passwordChanged = typeof patch.password === 'string' && patch.password.length > 0;
+    const nextAuthType = patch.authType ?? existing.authType ?? 'password';
+    const passwordChanged = nextAuthType !== 'oauth-ms' && typeof patch.password === 'string' && patch.password.length > 0;
     const nextPassword = passwordChanged ? patch.password! : existing.password;
 
     const connChanged =
@@ -311,12 +570,15 @@ export class MailService {
 
     if (connChanged) {
       const testRes = await this.pool.testConnection({
+        id: existing.id,
         host: nextHost,
         port: nextPort,
         secure: nextSecure,
         user: nextUser,
         password: nextPassword,
         proxy: nextProxy,
+        authType: nextAuthType,
+        refreshToken: existing.refreshToken,
       });
       if (!testRes.ok) {
         throw new HttpError(400, testRes.message || 'IMAP 连接测试失败');
@@ -337,6 +599,10 @@ export class MailService {
     if (!removed) throw new HttpError(404, '未找到该邮箱账号');
     await this.pool.closeAccount(id);
     this.caches.delete(id);
+    if (this._cache && !this._cache.isClosed) {
+      this._cache.clearAccount(id);
+    }
+    this._sync?.reschedule();
   }
 
   /** 拉取或刷新单个账号的 INBOX 缓存 */
@@ -446,6 +712,160 @@ export class MailService {
       return { items: [], total: 0, hasMore: false, unread: {}, errors: [] };
     }
 
+    const cache = this.ensureCache();
+    if (cache && this._sync) {
+      return this.listMessagesFromCache(cache, this._sync, targets, query, offset, limit);
+    }
+
+    return this.listMessagesLegacy(targets, query, offset, limit);
+  }
+
+  private async listMessagesFromCache(
+    cache: MailCache,
+    sync: MailSync,
+    targets: ResolvedMailAccount[],
+    query: MailListQuery,
+    offset: number,
+    limit: number,
+  ): Promise<MailListResponse> {
+    const targetIds = targets.map((a) => a.id);
+    const q = query.q?.trim() || '';
+    const errors: MailListError[] = [];
+
+    if (q) {
+      // 先在本地缓存搜索（subject / from / snippet / summary）
+      const localRes = cache.listMessages({
+        accountIds: targetIds,
+        category: query.category,
+        q,
+        limit: 200,
+        offset: 0,
+      });
+      const byId = new Map<string, MailSummary>();
+      for (const item of localRes.items) {
+        byId.set(item.id, item);
+      }
+
+      // 保留原有的 IMAP 搜索作为补充
+      await Promise.all(
+        targets.map(async (acc) => {
+          try {
+            const res = await this.searchAccount(acc, q);
+            for (const item of res.items) {
+              if (!byId.has(item.id)) {
+                const cached = cache.getMessage(item.id);
+                byId.set(item.id, cached ?? item);
+              }
+            }
+          } catch (err) {
+            errors.push({ accountId: acc.id, message: formatImapError(err) });
+          }
+        }),
+      );
+
+      const merged = [...byId.values()].sort((a, b) => b.date - a.date);
+      const paged = merged.slice(offset, offset + limit);
+      const syncedAt: Record<string, number> = {};
+      for (const st of cache.listSyncStates(targetIds)) {
+        if (st.lastSyncAt > 0) syncedAt[st.accountId] = st.lastSyncAt;
+      }
+      return {
+        items: paged,
+        total: merged.length,
+        hasMore: offset + paged.length < merged.length,
+        unread: cache.getUnreadCounts(targetIds),
+        errors,
+        counts: cache.getCounts(targetIds),
+        syncedAt,
+      };
+    }
+
+    const refresh = Boolean(query.refresh);
+    const more = Boolean(query.more);
+
+    if (refresh) {
+      const results = await Promise.all(targets.map((acc) => sync.syncNow(acc.id).then((r) => r[0])));
+      for (const r of results) {
+        if (r?.error) errors.push({ accountId: r.accountId, message: r.error });
+      }
+    } else {
+      // 从未同步过的账号等待首次同步
+      const unsynced = targets.filter((acc) => {
+        const st = cache.getSyncState(acc.id);
+        return !st || !st.lastSyncAt;
+      });
+      if (unsynced.length > 0) {
+        const results = await Promise.all(unsynced.map((acc) => sync.syncNow(acc.id).then((r) => r[0])));
+        for (const r of results) {
+          if (r?.error) errors.push({ accountId: r.accountId, message: r.error });
+        }
+      }
+    }
+
+    // 缓存分页；加载更多且缓存不够时再向 IMAP 补拉更早邮件
+    let page = cache.listMessages({
+      accountIds: targetIds,
+      category: query.category,
+      limit,
+      offset,
+      before: query.before,
+    });
+
+    if (more && offset + page.items.length >= page.total) {
+      let fetchedAny = false;
+      await Promise.all(
+        targets.map(async (acc) => {
+          const st = cache.getSyncState(acc.id);
+          const stats = cache.getAccountMessageStats(acc.id);
+          if (st && st.totalExists > stats.count && st.minUid > 1) {
+            try {
+              const added = await sync.fetchOlder(acc);
+              if (added > 0) fetchedAny = true;
+            } catch (err) {
+              errors.push({ accountId: acc.id, message: formatImapError(err) });
+            }
+          }
+        }),
+      );
+      if (fetchedAny) {
+        page = cache.listMessages({
+          accountIds: targetIds,
+          category: query.category,
+          limit,
+          offset,
+          before: query.before,
+        });
+      }
+    }
+
+    const states = cache.listSyncStates(targetIds);
+    const syncedAt: Record<string, number> = {};
+    let anyAccountHasMore = false;
+    for (const st of states) {
+      if (st.lastSyncAt > 0) syncedAt[st.accountId] = st.lastSyncAt;
+      const stats = cache.getAccountMessageStats(st.accountId);
+      if (st.totalExists > stats.count && st.minUid > 1) {
+        anyAccountHasMore = true;
+      }
+    }
+
+    return {
+      items: page.items,
+      total: page.total,
+      hasMore: offset + page.items.length < page.total || anyAccountHasMore,
+      unread: cache.getUnreadCounts(targetIds),
+      errors,
+      counts: cache.getCounts(targetIds),
+      syncedAt,
+    };
+  }
+
+  private async listMessagesLegacy(
+    targets: ResolvedMailAccount[],
+    query: MailListQuery,
+    offset: number,
+    limit: number,
+  ): Promise<MailListResponse> {
     const q = query.q?.trim() || '';
     const errors: MailListError[] = [];
     const unread: Record<string, number> = {};
@@ -516,16 +936,54 @@ export class MailService {
     }
   }
 
-  /** 读取单封邮件正文（同时标为已读） */
+  /** 读取单封邮件正文（命中本地 bodies 缓存直接返回；未命中时拉取并写入缓存，同时标为已读） */
   async readMessage(rawId: string): Promise<MailMessage> {
     const parsed = decodeMessageId(rawId);
     if (!parsed) throw new HttpError(400, '邮件 id 格式无效');
     const account = this.store.getResolved(parsed.accountId);
     if (!account) throw new HttpError(404, '未找到该邮箱账号');
 
+    const cache = this.ensureCache();
+    if (cache) {
+      const st = cache.getSyncState(account.id);
+      if (st?.uidValidity && st.uidValidity !== parsed.uidValidity) {
+        throw new HttpError(404, '邮件已失效（邮箱 UIDVALIDITY 已变更）');
+      }
+      const cachedBody = cache.getBody(rawId, this.now());
+      const cachedMsg = cache.getMessage(rawId);
+      if (cachedBody && cachedMsg) {
+        if (!cachedMsg.seen) {
+          cache.setSeen(rawId, true);
+          this.updateCacheSeen(account.id, rawId, true);
+          void this.pool
+            .withMailboxLock(account, async (client, mb) => {
+              if (mb.uidValidity === parsed.uidValidity) {
+                await client.messageFlagsAdd(parsed.uid, ['\\Seen'], { uid: true });
+              }
+            })
+            .catch(() => {});
+        }
+        return {
+          id: rawId,
+          accountId: account.id,
+          subject: cachedMsg.subject,
+          from: cachedMsg.from,
+          to: cachedBody.to,
+          cc: cachedBody.cc,
+          date: cachedMsg.date,
+          seen: true,
+          html: cachedBody.html,
+          text: cachedBody.text,
+          attachments: cachedBody.attachments,
+          ...(cachedMsg.ai ? { ai: cachedMsg.ai } : {}),
+        };
+      }
+    }
+
     return this.pool.withMailboxLock(account, async (client, mb) => {
       if (mb.uidValidity !== parsed.uidValidity) {
         this.caches.delete(account.id);
+        if (cache && !cache.isClosed) cache.clearAccountData(account.id);
         throw new HttpError(404, '邮件已失效（邮箱 UIDVALIDITY 已变更）');
       }
 
@@ -551,25 +1009,46 @@ export class MailService {
       const text = typeof mail.text === 'string' ? mail.text : '';
       const attachments: MailAttachment[] = (mail.attachments ?? [])
         .filter((a) => !a.related)
-        .map((a) => ({
+        .map((a, index) => ({
+          index,
           filename: a.filename || 'attachment',
           size: typeof a.size === 'number' ? a.size : (a.content?.length ?? 0),
           contentType: a.contentType || 'application/octet-stream',
         }));
 
       const fromList = parseAddressList(mail.from);
+      const to = parseAddressList(mail.to);
+      const cc = parseAddressList(mail.cc);
+
+      let ai = undefined;
+      if (cache && !cache.isClosed) {
+        cache.putBody({
+          id: rawId,
+          accountId: account.id,
+          html,
+          text,
+          to,
+          cc,
+          attachments,
+          fetchedAt: this.now(),
+        });
+        cache.setSeen(rawId, true);
+        ai = cache.getMessage(rawId)?.ai;
+      }
+
       return {
         id: rawId,
         accountId: account.id,
         subject: typeof mail.subject === 'string' ? mail.subject : '',
         from: fromList[0] ?? null,
-        to: parseAddressList(mail.to),
-        cc: parseAddressList(mail.cc),
+        to,
+        cc,
         date: toTimestamp(mail.date) || toTimestamp(fetched.internalDate),
         seen: true,
         html,
         text,
         attachments,
+        ...(ai ? { ai } : {}),
       };
     });
   }
@@ -581,9 +1060,11 @@ export class MailService {
     const account = this.store.getResolved(parsed.accountId);
     if (!account) throw new HttpError(404, '未找到该邮箱账号');
 
+    const cache = this.ensureCache();
     await this.pool.withMailboxLock(account, async (client, mb) => {
       if (mb.uidValidity !== parsed.uidValidity) {
         this.caches.delete(account.id);
+        if (cache && !cache.isClosed) cache.clearAccountData(account.id);
         throw new HttpError(404, '邮件已失效（邮箱 UIDVALIDITY 已变更）');
       }
       if (seen) {
@@ -592,15 +1073,113 @@ export class MailService {
         await client.messageFlagsRemove(parsed.uid, ['\\Seen'], { uid: true });
       }
       this.updateCacheSeen(account.id, rawId, seen);
+      if (cache && !cache.isClosed) {
+        cache.setSeen(rawId, seen);
+      }
     });
   }
 
-  /** 关闭所有 IMAP 连接 */
+  /** 启动微软 OAuth2 设备码登录（新增账号或已有账号重新授权） */
+  async startMsOAuth(input: { email?: string; accountId?: string; proxy?: MailProxy }): Promise<MailOAuthStart> {
+    const accountId = input.accountId?.trim() || undefined;
+    let existing: ResolvedMailAccount | null = null;
+    if (accountId) {
+      existing = this.store.getResolved(accountId);
+      if (!existing) throw new HttpError(404, '未找到该邮箱账号');
+    }
+
+    const email = (input.email?.trim() || existing?.email || '').trim();
+    if (!email) throw new HttpError(400, '缺少邮箱地址');
+    const host = existing?.host || 'outlook.office365.com';
+    const port = existing?.port || 993;
+    const secure = existing?.secure ?? true;
+    const user = existing?.user || email;
+    const proxy = input.proxy?.trim() || existing?.proxy || 'auto';
+
+    return this.oauth.startDeviceLogin({
+      email,
+      proxy,
+      verifyImap: async (accessToken) => {
+        const res = await this.pool.testConnection({
+          host,
+          port,
+          secure,
+          user,
+          password: '',
+          proxy,
+          authType: 'oauth-ms',
+          accessToken,
+        });
+        if (!res.ok) {
+          throw new Error(res.message || 'IMAP 连接验证失败');
+        }
+      },
+      onReauthSuccess: accountId
+        ? async (tokens) => {
+            const updated = await this.store.setRefreshToken(accountId, tokens.refreshToken);
+            if (!updated) throw new HttpError(404, '未找到该邮箱账号');
+            this.oauth.cacheAccessToken(accountId, tokens.accessToken, tokens.expiresAt);
+            await this.pool.closeAccount(accountId);
+            this.caches.delete(accountId);
+            return updated;
+          }
+        : undefined,
+    });
+  }
+
+  /** 查询微软 OAuth2 设备码登录任务状态 */
+  getMsOAuthJob(jobId: string): MailOAuthJob {
+    const id = jobId?.trim() ?? '';
+    if (!id) throw new HttpError(400, '缺少 jobId');
+    const job = this.oauth.getJob(id);
+    if (!job) throw new HttpError(404, '登录任务不存在或已过期');
+    return job;
+  }
+
+  /** 读取单封邮件的第 index 个附件（按非 related 附件顺序，与 readMessage 一致） */
+  async getAttachment(rawId: string, index: number): Promise<MailAttachmentDownload> {
+    const parsed = decodeMessageId(rawId);
+    if (!parsed) throw new HttpError(400, '邮件 id 格式无效');
+    if (!Number.isInteger(index) || index < 0) throw new HttpError(400, '附件序号无效');
+    const account = this.store.getResolved(parsed.accountId);
+    if (!account) throw new HttpError(404, '未找到该邮箱账号');
+
+    return this.pool.withMailboxLock(account, async (client, mb) => {
+      if (mb.uidValidity !== parsed.uidValidity) {
+        this.caches.delete(account.id);
+        throw new HttpError(404, '邮件已失效（邮箱 UIDVALIDITY 已变更）');
+      }
+      const fetched = await client.fetchOne(parsed.uid, { source: true }, { uid: true });
+      if (!fetched || !fetched.source) {
+        throw new HttpError(404, '未找到该邮件');
+      }
+      const mail = await simpleParser(fetched.source);
+      const list = (mail.attachments ?? []).filter((a) => !a.related);
+      const att = list[index];
+      if (!att) {
+        throw new HttpError(404, '未找到该附件');
+      }
+      const content = Buffer.isBuffer(att.content) ? att.content : Buffer.from(att.content ?? []);
+      return {
+        filename: att.filename || 'attachment',
+        contentType: att.contentType || 'application/octet-stream',
+        content,
+      };
+    });
+  }
+
+  /** 停止后台同步与 AI 队列，关闭所有 IMAP 连接和本地缓存数据库 */
   async stop(): Promise<void> {
     this.unsubVaultEnabled?.();
     this.unsubVaultEnabled = null;
     this.unsubVaultChange?.();
     this.unsubVaultChange = null;
+    this._sync?.stop();
+    this._ai?.stop();
+    this.oauth.dispose();
     await this.pool.closeAll();
+    if (this._cache && !this._cache.isClosed && !this.opts.cache) {
+      this._cache.close();
+    }
   }
 }

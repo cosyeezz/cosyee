@@ -1,23 +1,40 @@
-// 工具箱「邮件」：多个 IMAP 账号聚合只读阅读。
-// 宽屏三栏（账号筛选 / 列表 / 正文）；≤1023px 账号筛选收成列表上方的芯片行；≤720px 列表与正文两级切换。
-// 账号管理在面板内切换视图（MailAccounts）。数据源可注入（?dev=mail 预览页用假数据）。
+// 工具箱「邮件」：多个 IMAP 账号聚合只读阅读，数据来自服务端本地缓存（后台定时增量同步 + 模型整理）。
+// 宽屏三栏：左栏智能分类 + 邮箱 + 底部管理 / 设置；中栏列表（AI 摘要、分类标签）；右栏正文（AI 卡片在上）。
+// ≤1023px 左栏收成列表上方的芯片行；≤720px 列表与正文两级切换；≤600px 全屏。
+// 数据源可注入（?dev=mail 预览页用假数据）。
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import type { MailAccount, MailAccountInput, MailListResponse, MailMessage, MailPreset, MailSummary, MailTestResult } from '@cosyee/shared';
-import { api } from '../../core/api';
-import { Icon } from '../icons/Icon';
-import { Button, IconButton, TextField } from '../kit';
+import type {
+  MailAccount,
+  MailAccountInput,
+  MailCategoryFilter,
+  MailListResponse,
+  MailMessage,
+  MailOAuthJob,
+  MailOAuthStart,
+  MailPreset,
+  MailSettings,
+  MailSummary,
+  MailTestResult,
+  ServerMsg,
+} from '@cosyee/shared';
+import { DEFAULT_MAIL_SETTINGS } from '@cosyee/shared';
+import { api, socket } from '../../core/api';
+import { Icon, type IconName } from '../icons/Icon';
+import { Badge, Button, Chip, IconButton, TextField } from '../kit';
 import { useMediaQuery } from '../layout/useMediaQuery';
 import { useDismiss } from '../sidebar/useDismiss';
 import { useFocusTrap } from '../sidebar/useFocusTrap';
 import { inertLeaving, useAlwaysPresence } from '../twofa/motion';
 import { MailAccounts } from './MailAccounts';
 import { MailReader } from './MailReader';
-import { listDate, senderName } from './mailFormat';
+import { MailSettingsView } from './MailSettings';
+import { CATEGORY_META, listDate, senderName, syncedText } from './mailFormat';
 import './MailPanel.css';
 
 export interface MailListQuery {
   account?: string;
+  category?: MailCategoryFilter;
   q?: string;
   offset?: number;
   limit?: number;
@@ -35,6 +52,14 @@ export interface MailClient {
   list(o: MailListQuery): Promise<MailListResponse>;
   message(id: string): Promise<MailMessage>;
   setSeen(id: string, seen: boolean): Promise<unknown>;
+  sync(account?: string): Promise<unknown>;
+  settings(): Promise<MailSettings>;
+  saveSettings(patch: Partial<MailSettings>): Promise<MailSettings>;
+  oauthStart(input: { email: string; accountId?: string; proxy?: string }): Promise<MailOAuthStart>;
+  oauthJob(jobId: string): Promise<MailOAuthJob>;
+  attachmentUrl(id: string, index: number, download?: boolean): string;
+  /** 订阅服务端推送（mail.synced 等）；返回取消函数 */
+  subscribe(l: (m: ServerMsg) => void): () => void;
 }
 
 const defaultClient: MailClient = {
@@ -47,15 +72,25 @@ const defaultClient: MailClient = {
   list: (o) => api.mailList(o),
   message: (id) => api.mailMessage(id),
   setSeen: (id, seen) => api.mailSetSeen(id, seen),
+  sync: (account) => api.mailSync(account),
+  settings: () => api.mailSettings(),
+  saveSettings: (p) => api.mailSaveSettings(p),
+  oauthStart: (i) => api.mailOAuthStart(i),
+  oauthJob: (id) => api.mailOAuthJob(id),
+  attachmentUrl: (id, index, download) => api.mailAttachmentUrl(id, index, download),
+  subscribe: (l) => socket.on(l),
 };
 
 export interface MailPanelProps {
   open: boolean;
   onClose: () => void;
   client?: MailClient;
+  /** 打开后直接阅读这封（通知浮窗跳转） */
+  initialMessageId?: string | null;
 }
 
 const PAGE = 50;
+const SYNC_WAIT_MS = 30_000;
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 type ListState = {
@@ -64,31 +99,51 @@ type ListState = {
   hasMore: boolean;
   unread: Record<string, number>;
   errors: MailListResponse['errors'];
+  counts: Partial<Record<MailCategoryFilter, number>>;
+  syncedAt: Record<string, number>;
 };
 
-const EMPTY_LIST: ListState = { items: [], total: 0, hasMore: false, unread: {}, errors: [] };
+const EMPTY_LIST: ListState = { items: [], total: 0, hasMore: false, unread: {}, errors: [], counts: {}, syncedAt: {} };
+
+const CATEGORIES: { id: MailCategoryFilter; name: string; icon: IconName }[] = [
+  { id: 'all', name: '全部', icon: 'inbox' },
+  { id: 'important', name: '重要', icon: 'star' },
+  { id: 'code', name: '验证码', icon: 'key' },
+  { id: 'bill', name: '账单', icon: 'file' },
+  { id: 'subscription', name: '订阅', icon: 'bookmark' },
+  { id: 'filtered', name: '已过滤', icon: 'eye-off' },
+];
 
 /** 打开本面板的按钮所在处：按下时不当作点外部 */
-const TRIGGERS = 'cosyee-titlebar, [data-toolbox-trigger], .cz-shell__expand';
+const TRIGGERS = 'cosyee-titlebar, [data-toolbox-trigger], .cz-shell__expand, .cz-mnotice';
 
-export default function MailPanel({ open, onClose, client = defaultClient }: MailPanelProps) {
+type View = 'inbox' | 'accounts' | 'settings';
+
+export default function MailPanel({ open, onClose, client = defaultClient, initialMessageId }: MailPanelProps) {
   const panelRef = useRef<HTMLDivElement>(null);
   const { mounted, leaving } = useAlwaysPresence(open, panelRef, 140);
   const twoLevel = useMediaQuery('(max-width: 720px)');
 
   const [accounts, setAccounts] = useState<MailAccount[] | null>(null);
   const [presets, setPresets] = useState<MailPreset[]>([]);
+  const [settings, setSettings] = useState<MailSettings>(DEFAULT_MAIL_SETTINGS);
   const [acctErr, setAcctErr] = useState<string | null>(null);
-  const [view, setView] = useState<'inbox' | 'accounts'>('inbox');
+  const [view, setView] = useState<View>('inbox');
+  const [reauthId, setReauthId] = useState<string | null>(null);
 
-  const [filter, setFilter] = useState('');
+  const [acctFilter, setAcctFilter] = useState('');
+  const [category, setCategory] = useState<MailCategoryFilter>('all');
   const [queryDraft, setQueryDraft] = useState('');
   const [query, setQuery] = useState('');
   const [list, setList] = useState<ListState>(EMPTY_LIST);
   const [listLoading, setListLoading] = useState(false);
   const [listErr, setListErr] = useState<string | null>(null);
   const [moreBusy, setMoreBusy] = useState(false);
+  const [syncing, setSyncing] = useState(false);
   const reqSeq = useRef(0);
+  /** 关着时收到同步完成：下次打开再读 */
+  const stale = useRef(true);
+  const loaded = useRef(false);
 
   const [selId, setSelId] = useState<string | null>(null);
   const [msg, setMsg] = useState<MailMessage | null>(null);
@@ -114,22 +169,34 @@ export default function MailPanel({ open, onClose, client = defaultClient }: Mai
     }
   }, [client]);
 
+  const listLimit = useRef(PAGE);
   const loadList = useCallback(
-    async (o: { refresh?: boolean; more?: boolean; limit?: number } = {}) => {
+    async (o: { more?: boolean; limit?: number; quiet?: boolean } = {}) => {
       const seq = ++reqSeq.current;
+      const limit = o.limit ?? PAGE;
+      listLimit.current = limit;
       if (o.more) setMoreBusy(true);
-      else setListLoading(true);
+      else if (!o.quiet) setListLoading(true);
       setListErr(null);
       try {
         const r = await client.list({
-          account: filter || undefined,
+          account: acctFilter || undefined,
+          category,
           q: query || undefined,
-          limit: o.limit ?? PAGE,
-          refresh: o.refresh,
+          limit,
           more: o.more,
         });
         if (seq !== reqSeq.current) return;
-        setList({ items: r.items, total: r.total, hasMore: r.hasMore, unread: r.unread, errors: r.errors });
+        stale.current = false;
+        setList({
+          items: r.items,
+          total: r.total,
+          hasMore: r.hasMore,
+          unread: r.unread,
+          errors: r.errors,
+          counts: r.counts ?? {},
+          syncedAt: r.syncedAt ?? {},
+        });
       } catch (e) {
         if (seq === reqSeq.current) setListErr(errText(e));
       } finally {
@@ -139,22 +206,53 @@ export default function MailPanel({ open, onClose, client = defaultClient }: Mai
         }
       }
     },
-    [client, filter, query],
+    [client, acctFilter, category, query],
   );
 
-  // 打开面板：读账号；没有账号直接进账号管理
+  // 打开面板：账号、预设、设置、列表并行读；已读过的不再重复请求
   useEffect(() => {
     if (!open) return;
-    void loadAccounts().then((a) => {
-      if (a && a.length === 0) setView('accounts');
-    });
-  }, [open, loadAccounts]);
+    if (!loaded.current) {
+      loaded.current = true;
+      void loadAccounts().then((a) => {
+        if (a && a.length === 0) setView('accounts');
+      });
+      void client.settings().then(setSettings, () => undefined);
+    }
+    if (stale.current) void loadList({ quiet: list.items.length > 0 });
+  }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // 筛选 / 搜索变化时重读列表
+  // 筛选 / 搜索变化时重读列表（首次由上面的打开流程负责）
+  const firstFilter = useRef(true);
   useEffect(() => {
-    if (!open || view !== 'inbox' || !accounts?.length) return;
-    void loadList();
-  }, [open, view, accounts, loadList]);
+    if (firstFilter.current) {
+      firstFilter.current = false;
+      return;
+    }
+    if (open) void loadList();
+  }, [acctFilter, category, query]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // 服务端推送：同步完成后刷新列表（关着时记下，打开再读）
+  const openRef = useRef(open);
+  openRef.current = open;
+  const loadListRef = useRef(loadList);
+  loadListRef.current = loadList;
+  useEffect(
+    () =>
+      client.subscribe((m) => {
+        if (m.t !== 'mail.synced') return;
+        setSyncing(false);
+        if (openRef.current) void loadListRef.current({ quiet: true, limit: listLimit.current });
+        else stale.current = true;
+      }),
+    [client],
+  );
+
+  useEffect(() => {
+    if (!syncing) return;
+    const t = window.setTimeout(() => setSyncing(false), SYNC_WAIT_MS);
+    return () => window.clearTimeout(t);
+  }, [syncing]);
 
   // 搜索框停止输入 400ms 后生效
   useEffect(() => {
@@ -190,6 +288,13 @@ export default function MailPanel({ open, onClose, client = defaultClient }: Mai
     [client],
   );
 
+  // 通知浮窗跳转：打开指定邮件
+  useEffect(() => {
+    if (!open || !initialMessageId) return;
+    setView('inbox');
+    void openMessage(initialMessageId);
+  }, [open, initialMessageId, openMessage]);
+
   const toggleSeen = useCallback(
     async (seen: boolean) => {
       if (!msg) return;
@@ -212,8 +317,19 @@ export default function MailPanel({ open, onClose, client = defaultClient }: Mai
     [client, msg],
   );
 
+  const syncNow = async () => {
+    setSyncing(true);
+    try {
+      await client.sync(acctFilter || undefined);
+    } catch (e) {
+      setSyncing(false);
+      setListErr(errText(e));
+    }
+  };
+
   const acctById = useMemo(() => new Map((accounts ?? []).map((a) => [a.id, a])), [accounts]);
   const totalUnread = useMemo(() => Object.values(list.unread).reduce((s, n) => s + n, 0), [list.unread]);
+  const lastSync = useMemo(() => Math.max(0, ...Object.values(list.syncedAt)), [list.syncedAt]);
   const canMore = !query && (list.items.length < list.total || list.hasMore);
   const loadMore = () => void loadList({ limit: list.items.length + PAGE, more: list.items.length >= list.total });
 
@@ -225,23 +341,41 @@ export default function MailPanel({ open, onClose, client = defaultClient }: Mai
     setMsgLoading(false);
   };
 
-  const pickFilter = (id: string) => {
-    if (id === filter) return;
-    setFilter(id);
-    setList(EMPTY_LIST);
+  const pickAcct = (id: string) => {
+    if (id === acctFilter) return;
+    setAcctFilter(id);
+    setList((l) => ({ ...l, items: [] }));
+  };
+  const pickCategory = (id: MailCategoryFilter) => {
+    if (id === category) return;
+    setCategory(id);
+    setList((l) => ({ ...l, items: [] }));
+  };
+
+  const saveSettings = async (patch: Partial<MailSettings>) => {
+    const next = await client.saveSettings(patch);
+    setSettings(next);
+    return next;
   };
 
   if (!mounted) return null;
 
+  const hasAccounts = !!accounts && accounts.length > 0;
   const showReader = !twoLevel || !!selId;
   const showList = !twoLevel || !selId;
   const subtitle = accounts == null
     ? '读取中…'
     : accounts.length === 0
       ? '还没有添加邮箱'
-      : `${accounts.length} 个邮箱${totalUnread ? ` · ${totalUnread} 封未读` : ''}`;
+      : [
+          `${accounts.length} 个邮箱`,
+          totalUnread ? `${totalUnread} 封未读` : '',
+          syncing ? '正在同步…' : lastSync ? syncedText(lastSync) : '',
+        ].filter(Boolean).join(' · ');
+  const title = view === 'accounts' ? '邮箱账号' : view === 'settings' ? '邮件设置' : '邮件';
+  const reauthAccounts = (accounts ?? []).filter((a) => a.needsReauth);
 
-  const filters = [{ id: '', name: '全部', color: '', unread: totalUnread }, ...(accounts ?? []).map((a) => ({ id: a.id, name: a.label || a.email, color: a.color, unread: list.unread[a.id] ?? 0 }))];
+  const accountRows = (accounts ?? []).map((a) => ({ id: a.id, name: a.label || a.email, color: a.color, unread: list.unread[a.id] ?? 0, warn: !!a.needsReauth || list.errors.some((e) => e.accountId === a.id) }));
 
   return createPortal(
     <div className={`cz-mail-scrim${leaving ? ' is-leaving' : ''}`}>
@@ -255,16 +389,16 @@ export default function MailPanel({ open, onClose, client = defaultClient }: Mai
         {...inertLeaving(leaving)}
       >
         <header className="cz-mail-head">
-          {view === 'accounts' && accounts && accounts.length > 0 ? (
+          {view !== 'inbox' && hasAccounts ? (
             <IconButton onClick={() => setView('inbox')} title="返回收件箱" aria-label="返回收件箱"><Icon name="arrow-left" size={16} /></IconButton>
           ) : (
-            <span className="cz-mail-head__ic"><Icon name="mail" size={18} /></span>
+            <span className="cz-mail-head__ic" aria-hidden="true"><Icon name="mail" size={18} /></span>
           )}
           <div className="cz-mail-head__info">
-            <div className="cz-mail-head__title">{view === 'accounts' ? '邮箱账号' : '邮件'}</div>
-            <div className="cz-mail-head__sub">{subtitle}</div>
+            <div className="cz-mail-head__title">{title}</div>
+            {view === 'inbox' && <div className="cz-mail-head__sub">{subtitle}</div>}
           </div>
-          {view === 'inbox' && accounts && accounts.length > 0 && (
+          {view === 'inbox' && hasAccounts && (
             <div className="cz-mail-head__search">
               <TextField
                 size="sm"
@@ -280,21 +414,20 @@ export default function MailPanel({ open, onClose, client = defaultClient }: Mai
               />
             </div>
           )}
-          {view === 'inbox' && accounts && accounts.length > 0 && (
-            <>
-              <IconButton onClick={() => void loadList({ refresh: true, limit: Math.max(PAGE, list.items.length) })} title="刷新" aria-label="刷新" disabled={listLoading}>
-                <Icon name="refresh" size={15} />
-              </IconButton>
-              <IconButton onClick={() => setView('accounts')} title="管理邮箱" aria-label="管理邮箱">
-                <Icon name="settings" size={15} />
-              </IconButton>
-            </>
+          {view === 'inbox' && hasAccounts && (
+            <IconButton onClick={() => void syncNow()} title="立即同步" aria-label="立即同步" disabled={syncing} className={syncing ? 'cz-mail-spin' : undefined}>
+              <Icon name="refresh" size={15} />
+            </IconButton>
           )}
           <IconButton onClick={onClose} title="关闭" aria-label="关闭邮件"><Icon name="close" size={16} /></IconButton>
         </header>
 
-        {view === 'accounts' || !accounts ? (
-          <div className="cz-mail-body cz-mail-body--accts">
+        {view === 'settings' ? (
+          <div className="cz-mail-body cz-mail-body--page">
+            <MailSettingsView settings={settings} onSave={saveSettings} />
+          </div>
+        ) : view === 'accounts' || !accounts ? (
+          <div className="cz-mail-body cz-mail-body--page">
             {acctErr && <div className="cz-mail-err cz-mail-banner" role="alert">{acctErr}</div>}
             {accounts && (
               <MailAccounts
@@ -302,10 +435,13 @@ export default function MailPanel({ open, onClose, client = defaultClient }: Mai
                 accounts={accounts}
                 presets={presets}
                 startAdding={accounts.length === 0}
+                reauthId={reauthId}
                 onChanged={() => {
+                  setReauthId(null);
                   void loadAccounts().then((a) => {
                     if (a && a.length > 0) {
-                      setList(EMPTY_LIST);
+                      stale.current = true;
+                      void loadList();
                       setView('inbox');
                     }
                   });
@@ -315,45 +451,96 @@ export default function MailPanel({ open, onClose, client = defaultClient }: Mai
           </div>
         ) : (
           <div className={`cz-mail-body${twoLevel && selId ? ' is-reading' : ''}`}>
-            <nav className="cz-mail-side" aria-label="按邮箱筛选">
-              {filters.map((f) => (
-                <button
-                  key={f.id || 'all'}
-                  type="button"
-                  className="cz-mail-side__item"
-                  aria-pressed={filter === f.id}
-                  onClick={() => pickFilter(f.id)}
-                  style={f.color ? ({ '--acct': f.color } as React.CSSProperties) : undefined}
-                >
-                  {f.color ? <span className="cz-mail-acct__dot" aria-hidden="true" /> : <Icon name="inbox" size={14} />}
-                  <span className="cz-mail-side__name">{f.name}</span>
-                  {f.unread > 0 && <span className="cz-mail-side__n">{f.unread}</span>}
+            <nav className="cz-mail-side" aria-label="邮件筛选">
+              <div className="cz-mail-side__group" role="group" aria-label="智能分类">
+                {CATEGORIES.map((c) => {
+                  const n = list.counts[c.id];
+                  return (
+                    <button
+                      key={c.id}
+                      type="button"
+                      className="cz-mail-nav"
+                      aria-pressed={category === c.id}
+                      data-cat={c.id}
+                      onClick={() => pickCategory(c.id)}
+                    >
+                      <span className="cz-mail-nav__ic" aria-hidden="true"><Icon name={c.icon} size={14} /></span>
+                      <span className="cz-mail-nav__name">{c.name}</span>
+                      {!!n && <span className="cz-mail-nav__n">{n}</span>}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="cz-mail-side__label">邮箱</div>
+              <div className="cz-mail-side__group" role="group" aria-label="按邮箱筛选">
+                {[{ id: '', name: '所有邮箱', color: '', unread: totalUnread, warn: false }, ...accountRows].map((f) => (
+                  <button
+                    key={f.id || 'any'}
+                    type="button"
+                    className="cz-mail-nav"
+                    aria-pressed={acctFilter === f.id}
+                    onClick={() => pickAcct(f.id)}
+                    style={f.color ? ({ '--acct': f.color } as React.CSSProperties) : undefined}
+                    title={f.warn ? '连接异常' : undefined}
+                  >
+                    <span className="cz-mail-nav__ic" aria-hidden="true">
+                      {f.color ? <span className="cz-mail-acct__dot" /> : <Icon name="mail" size={14} />}
+                    </span>
+                    <span className="cz-mail-nav__name">{f.name}</span>
+                    {f.warn ? <span className="ui-status-dot ui-status-dot--warn" aria-label="连接异常" /> : f.unread > 0 && <span className="cz-mail-nav__n">{f.unread}</span>}
+                  </button>
+                ))}
+              </div>
+
+              <div className="cz-mail-side__foot">
+                <button type="button" className="cz-mail-nav" onClick={() => setView('accounts')}>
+                  <span className="cz-mail-nav__ic" aria-hidden="true"><Icon name="users" size={14} /></span>
+                  <span className="cz-mail-nav__name">管理邮箱</span>
                 </button>
-              ))}
+                <button type="button" className="cz-mail-nav" onClick={() => setView('settings')}>
+                  <span className="cz-mail-nav__ic" aria-hidden="true"><Icon name="settings" size={14} /></span>
+                  <span className="cz-mail-nav__name">设置</span>
+                </button>
+              </div>
             </nav>
 
             {showList && (
               <section className="cz-mail-list" aria-label="邮件列表" aria-busy={listLoading}>
-                <div className="cz-mail-chips" role="toolbar" aria-label="按邮箱筛选">
-                  {filters.map((f) => (
-                    <button
-                      key={f.id || 'all'}
-                      type="button"
-                      className="cz-mail-chips__item"
-                      aria-pressed={filter === f.id}
-                      onClick={() => pickFilter(f.id)}
-                      style={f.color ? ({ '--acct': f.color } as React.CSSProperties) : undefined}
-                    >
-                      {f.color && <span className="cz-mail-acct__dot" aria-hidden="true" />}
-                      <span className="cz-mail-chips__name">{f.name}</span>
-                      {f.unread > 0 && <span className="cz-mail-side__n">{f.unread}</span>}
-                    </button>
+                <div className="cz-mail-chips" role="toolbar" aria-label="邮件筛选">
+                  {CATEGORIES.map((c) => (
+                    <Chip key={c.id} size="sm" selected={category === c.id} aria-pressed={category === c.id} onClick={() => pickCategory(c.id)}>
+                      {c.name}
+                      {!!list.counts[c.id] && <span className="cz-mail-nav__n">{list.counts[c.id]}</span>}
+                    </Chip>
                   ))}
+                  <span className="cz-mail-chips__sep" aria-hidden="true" />
+                  {accountRows.map((f) => (
+                    <Chip
+                      key={f.id}
+                      size="sm"
+                      selected={acctFilter === f.id}
+                      aria-pressed={acctFilter === f.id}
+                      onClick={() => pickAcct(acctFilter === f.id ? '' : f.id)}
+                      style={{ '--acct': f.color } as React.CSSProperties}
+                    >
+                      <span className="cz-mail-acct__dot" aria-hidden="true" />
+                      {f.name}
+                    </Chip>
+                  ))}
+                  <IconButton size="sm" onClick={() => setView('accounts')} title="管理邮箱" aria-label="管理邮箱"><Icon name="users" size={14} /></IconButton>
+                  <IconButton size="sm" onClick={() => setView('settings')} title="邮件设置" aria-label="邮件设置"><Icon name="settings" size={14} /></IconButton>
                 </div>
 
-                {list.errors.length > 0 && (
+                {reauthAccounts.length > 0 && (
+                  <div className="cz-mail-banner cz-mail-banner--warn" role="alert">
+                    <span>{reauthAccounts.map((a) => a.label || a.email).join('、')} 的微软登录已失效</span>
+                    <Button size="sm" variant="ghost" onClick={() => { setReauthId(reauthAccounts[0].id); setView('accounts'); }}>重新登录</Button>
+                  </div>
+                )}
+                {list.errors.filter((er) => !acctById.get(er.accountId)?.needsReauth).length > 0 && (
                   <div className="cz-mail-banner" role="alert">
-                    {list.errors.map((er) => (
+                    {list.errors.filter((er) => !acctById.get(er.accountId)?.needsReauth).map((er) => (
                       <div key={er.accountId} className="cz-mail-err">
                         <b>{acctById.get(er.accountId)?.label || acctById.get(er.accountId)?.email || er.accountId}</b>：{er.message}
                       </div>
@@ -374,18 +561,23 @@ export default function MailPanel({ open, onClose, client = defaultClient }: Mai
                         <div key={i} className="cz-mail-skelrow">
                           <span className="ui-skeleton cz-mail-skel--from" />
                           <span className="ui-skeleton cz-mail-skel--line" />
+                          <span className="ui-skeleton cz-mail-skel--short" />
                         </div>
                       ))}
                     </div>
                   ) : list.items.length === 0 ? (
                     <div className="cz-mail-blank">
-                      <span className="cz-mail-blank__ic"><Icon name={query ? 'search' : 'inbox'} size={22} /></span>
-                      <div className="cz-mail-blank__sub">{query ? `没有找到「${query}」相关的邮件` : '收件箱是空的'}</div>
+                      <span className="cz-mail-blank__ic"><Icon name={query ? 'search' : CATEGORIES.find((c) => c.id === category)?.icon ?? 'inbox'} size={22} /></span>
+                      <div className="cz-mail-blank__sub">
+                        {query ? `没有找到「${query}」相关的邮件` : category === 'all' ? '收件箱是空的' : `没有${CATEGORIES.find((c) => c.id === category)?.name}邮件`}
+                      </div>
                     </div>
                   ) : (
                     <ul className="cz-mail-items">
                       {list.items.map((it) => {
                         const a = acctById.get(it.accountId);
+                        const cat = it.ai ? CATEGORY_META[it.ai.category] : null;
+                        const line = it.ai?.summary || it.snippet;
                         return (
                           <li key={it.id}>
                             <button
@@ -402,6 +594,13 @@ export default function MailPanel({ open, onClose, client = defaultClient }: Mai
                                 <span className="cz-mail-item__date">{listDate(it.date)}</span>
                               </span>
                               <span className="cz-mail-item__subject">{it.subject || '（无主题）'}</span>
+                              {(line || cat?.tag) && (
+                                <span className="cz-mail-item__row cz-mail-item__row--ai">
+                                  {cat?.tag && <Badge variant={cat.tone}>{cat.name}</Badge>}
+                                  {it.ai?.codes[0] && <span className="cz-mail-item__code">{it.ai.codes[0].value}</span>}
+                                  {line && <span className="cz-mail-item__sum">{line}</span>}
+                                </span>
+                              )}
                               {!it.seen && <span className="cz-mail-sr">未读</span>}
                             </button>
                           </li>
@@ -424,6 +623,8 @@ export default function MailPanel({ open, onClose, client = defaultClient }: Mai
                 loading={msgLoading}
                 error={msgErr}
                 account={msg ? acctById.get(msg.accountId) : undefined}
+                remoteDefault={settings.remoteImages}
+                attachmentUrl={client.attachmentUrl}
                 onBack={twoLevel ? closeReader : undefined}
                 onToggleSeen={(s) => void toggleSeen(s)}
                 seenBusy={seenBusy}

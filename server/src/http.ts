@@ -10,7 +10,7 @@ import { EXEC_CODE_LIMIT, ISSUE_LAYERS, SKILL_MODES, SUBAGENT_MODES, isAccountFa
 import type { AgyAccounts } from './accounts/agy.js';
 import type { CodeBuddyAccounts } from './accounts/codebuddy.js';
 import type { CheckinService } from './checkin/index.js';
-import type { MailService } from './mail/index.js';
+import { mailAttachmentDisposition, type MailService } from './mail/index.js';
 import type { AddressService } from './address/index.js';
 import { AddressError } from './address/index.js';
 import type { DshAccounts } from './accounts/dsh.js';
@@ -742,14 +742,21 @@ export function createHandler(deps: HttpDeps) {
   async function mailRoutes(req: IncomingMessage, res: ServerResponse, method: string, p: string, q: URLSearchParams): Promise<void> {
     const svc = deps.mail;
     if (!svc) throw new HttpError(404, '未找到');
-    const parseListQuery = () => ({
-      account: q.get('account') || undefined,
-      q: q.get('q') || undefined,
-      offset: q.has('offset') ? Number(q.get('offset')) : undefined,
-      limit: q.has('limit') ? Number(q.get('limit')) : undefined,
-      refresh: q.get('refresh') === '1',
-      more: q.get('more') === '1',
-    });
+    const VALID_MAIL_CATS = new Set(['all', 'important', 'code', 'bill', 'subscription', 'filtered']);
+    const parseListQuery = () => {
+      const rawCat = q.get('category') || undefined;
+      const category = rawCat && VALID_MAIL_CATS.has(rawCat) ? (rawCat as import('@cosyee/shared').MailCategoryFilter) : undefined;
+      return {
+        account: q.get('account') || undefined,
+        category,
+        q: q.get('q') || undefined,
+        offset: q.has('offset') ? Number(q.get('offset')) : undefined,
+        limit: q.has('limit') ? Number(q.get('limit')) : undefined,
+        before: q.has('before') ? Number(q.get('before')) : undefined,
+        refresh: q.get('refresh') === '1',
+        more: q.get('more') === '1',
+      };
+    };
 
     if (method === 'GET' && p === '/api/mail/presets') {
       return sendJson(res, 200, svc.listPresets());
@@ -776,6 +783,53 @@ export function createHandler(deps: HttpDeps) {
         await svc.deleteAccount(id);
         return sendJson(res, 200, { ok: true });
       }
+    }
+    if (method === 'POST' && p === '/api/mail/oauth/start') {
+      const body = await readJson(req);
+      return sendJson(res, 200, await svc.startMsOAuth(body as never));
+    }
+    if (method === 'GET' && (m = /^\/api\/mail\/oauth\/([^/]+)$/.exec(p))) {
+      const jobId = decodeURIComponent(m[1]!);
+      return sendJson(res, 200, svc.getMsOAuthJob(jobId));
+    }
+    if (method === 'GET' && (m = /^\/api\/mail\/messages\/([^/]+)\/attachments\/([^/]+)$/.exec(p))) {
+      const id = decodeURIComponent(m[1]!);
+      const idxRaw = m[2]!;
+      if (!/^\d+$/.test(idxRaw)) throw new HttpError(400, '附件序号无效');
+      const att = await svc.getAttachment(id, Number(idxRaw));
+      const forceDownload = q.get('download') === '1';
+      res.writeHead(200, {
+        'Content-Type': att.contentType || 'application/octet-stream',
+        'Content-Length': String(att.content.length),
+        'Content-Disposition': mailAttachmentDisposition(att.filename, att.contentType, { forceDownload }),
+        'X-Content-Type-Options': 'nosniff',
+        'Cache-Control': 'private, no-store',
+      });
+      res.end(att.content);
+      return;
+    }
+    if (method === 'GET' && p === '/api/mail/notices') {
+      return sendJson(res, 200, svc.listNotices());
+    }
+    if (method === 'POST' && p === '/api/mail/notices/read') {
+      const body = await readJson(req);
+      const ids = Array.isArray(body.ids) ? body.ids.filter((x: unknown): x is string => typeof x === 'string') : undefined;
+      svc.markNoticesRead(ids);
+      return sendJson(res, 200, { ok: true });
+    }
+    if (method === 'POST' && p === '/api/mail/sync') {
+      const body = await readJson(req);
+      const rawAccount = typeof body.account === 'string' ? body.account : (typeof body.accountId === 'string' ? body.accountId : '');
+      const accountId = rawAccount.trim() || undefined;
+      void svc.syncNow(accountId).catch(() => {});
+      return sendJson(res, 200, { ok: true });
+    }
+    if (method === 'GET' && p === '/api/mail/settings') {
+      return sendJson(res, 200, svc.getSettings());
+    }
+    if (method === 'POST' && p === '/api/mail/settings') {
+      const body = await readJson(req);
+      return sendJson(res, 200, svc.updateSettings(body as never));
     }
     if (method === 'GET' && p === '/api/mail/messages') {
       return sendJson(res, 200, await svc.listMessages(parseListQuery()));

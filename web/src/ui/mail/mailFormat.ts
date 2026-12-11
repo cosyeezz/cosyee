@@ -1,32 +1,54 @@
-// 邮件面板的纯函数：正文沙箱文档、远程图片判定、日期与发件人显示、按邮箱后缀匹配预设。
-import type { MailAddress, MailPreset } from '@cosyee/shared';
+// 邮件面板的纯函数：正文沙箱文档、远程资源判定、日期与发件人显示、分类元信息、按邮箱后缀匹配预设。
+import type { MailAddress, MailCategory, MailPreset } from '@cosyee/shared';
+import type { BadgeVariant } from '../kit';
 
-/** HTML 正文里是否引用了远程资源（图片、背景图、外链样式） */
+/** HTML 正文里是否引用了远程资源（图片、srcset、背景图、外链样式、视频封面） */
 export function hasRemoteContent(html: string): boolean {
-  return /<img\b[^>]*\bsrc\s*=\s*["']?\s*(?:https?:)?\/\//i.test(html)
+  return /\b(?:src|background|poster)\s*=\s*["']?\s*(?:https?:)?\/\//i.test(html)
+    || /\bsrcset\s*=\s*["'][^"']*https?:\/\//i.test(html)
     || /url\(\s*["']?\s*(?:https?:)?\/\//i.test(html)
-    || /<link\b[^>]*\bhref\s*=\s*["']?\s*(?:https?:)?\/\//i.test(html)
-    || /\bbackground\s*=\s*["']?\s*(?:https?:)?\/\//i.test(html);
+    || /@import\s+(?:url\()?\s*["']?\s*(?:https?:)?\/\//i.test(html)
+    || /<link\b[^>]*\bhref\s*=\s*["']?\s*(?:https?:)?\/\//i.test(html);
 }
 
 /**
  * 正文 iframe 的 srcdoc：
- * - CSP 禁止一切脚本与网络请求；remote=true 时只放开 http(s) 图片（「显示图片」）
+ * - CSP 禁止一切脚本；remote=true 时放开 http(s) 图片、外链样式与字体
  * - <base target="_blank">：链接在新窗口打开（iframe sandbox 允许 popups）
- * - 邮件按白底设计，正文区固定浅色，不跟随深色主题，避免反色后看不清
+ * - 不改写邮件自身排版：只去掉 body 外边距、给没写样式的邮件一个可读的默认字体；
+ *   邮件按白底设计，正文区固定浅色。固定宽度的邮件由阅读区按容器宽度整体缩放（见 MailReader）。
  */
 export function buildMailDoc(html: string, remote: boolean): string {
-  const img = remote ? "img-src data: cid: https: http:" : 'img-src data: cid:';
-  const csp = `default-src 'none'; ${img}; style-src 'unsafe-inline'; font-src data:; media-src data:`;
+  const net = remote ? ' http: https:' : '';
+  const csp = `default-src 'none'; img-src data: cid:${net}; style-src 'unsafe-inline'${net}; font-src data:${net}; media-src data:`;
   const base = [
-    'html{color-scheme:light}',
-    'body{margin:0;padding:16px 20px;font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;color:#1d1c1a;background:#fff;overflow-wrap:anywhere}',
+    'html{color-scheme:light;background:#fff}',
+    'body{margin:0;padding:16px 20px;font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;color:#1d1c1a;overflow-wrap:break-word}',
     'img{max-width:100%;height:auto}',
-    'table{max-width:100%}',
     'pre{white-space:pre-wrap}',
-    'a{color:#1a5fb4}',
   ].join('');
-  return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${csp}"><base target="_blank"><style>${base}</style></head><body>${html}</body></html>`;
+  return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${csp}"><meta name="referrer" content="no-referrer"><base target="_blank"><style>${base}</style></head><body>${html}</body></html>`;
+}
+
+/** 分类的显示名与语气；tag=false 的分类在列表里不打标签 */
+export const CATEGORY_META: Record<MailCategory, { name: string; tone: BadgeVariant; tag: boolean }> = {
+  important: { name: '重要', tone: 'warn', tag: true },
+  code: { name: '验证码', tone: 'ok', tag: true },
+  bill: { name: '账单', tone: 'accent', tag: true },
+  subscription: { name: '订阅', tone: 'accent', tag: true },
+  social: { name: '社交', tone: 'neutral', tag: false },
+  notification: { name: '通知', tone: 'neutral', tag: false },
+  promo: { name: '推广', tone: 'neutral', tag: true },
+  spam: { name: '垃圾', tone: 'danger', tag: true },
+};
+
+/** 头部副标题里的同步时间 */
+export function syncedText(ts: number, now = Date.now()): string {
+  const min = Math.floor((now - ts) / 60_000);
+  if (min < 1) return '刚刚同步';
+  if (min < 60) return `${min} 分钟前同步`;
+  const d = new Date(ts);
+  return `${pad(d.getHours())}:${pad(d.getMinutes())} 同步`;
 }
 
 const pad = (n: number) => String(n).padStart(2, '0');

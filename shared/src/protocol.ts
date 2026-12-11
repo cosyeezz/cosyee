@@ -8,6 +8,7 @@ import type { TransferRecord } from './transfer.ts';
 import type { TailnetRemoteStatus } from './tailnet.ts';
 import type { TranslateState } from './translate.ts';
 import type { VaultChangedEvent } from './vault.ts';
+import type { MailNotice } from './mail.ts';
 
 // ───────────── 基础数据 ─────────────
 
@@ -3133,6 +3134,12 @@ export type ServerMsg =
   | { t: 'evolve'; summary: EvolveSummary }
   /** 文件传输记录有变化；received 是刚收到的文件（用于弹出提示） */
   | { t: 'transfer.changed'; received?: TransferRecord }
+  /** 邮件后台同步完成（面板打开时据此从缓存刷新列表）；added = 新到邮件数 */
+  | { t: 'mail.synced'; accountId: string; added: number }
+  /** 新的重要邮件通知（弹出浮窗） */
+  | { t: 'mail.notify'; notice: MailNotice }
+  /** 通知列表变化（已读 / 过期清理），前端静默刷新 */
+  | { t: 'mail.notices' }
   | { t: 'error'; message: string };
 
 // ───────────── Tailscale 官方 API v2（OAuth 凭据管理） ─────────────
