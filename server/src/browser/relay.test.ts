@@ -3,7 +3,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import type { AddressInfo } from 'node:net';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WebSocket, WebSocketServer } from 'ws';
 import { createRelay, loadRelayTokenSync, type CdpRelay } from './relay.js';
 
@@ -44,6 +44,7 @@ describe('CDP 中转 relay', () => {
       ws.on('message', (data) => {
         const m = JSON.parse(String(data)) as { id: number; method: string; params?: Record<string, unknown> };
         upstreamSeen.push({ method: m.method, params: m.params });
+        if (m.method === 'Runtime.evaluate' && m.params?.expression === 'hold') return;
         if (m.method === 'Target.createTarget') {
           ws.send(JSON.stringify({ id: m.id, result: { targetId: 'CHILD_T1' } }));
         } else if (m.method === 'Target.attachToTarget') {
@@ -71,16 +72,18 @@ describe('CDP 中转 relay', () => {
         wsUrl: upstreamUrl,
         headless,
         keepaliveTargetId: 'KEEPALIVE',
-        userControl,
+        isPaused: (targetId) => userControl && targetId === 'MAIN_T1',
         canSeeTarget: (callerId, targetId) => (ownedBy.get(targetId) ?? 'main') === callerId,
         onChildTargetCreated: (callerId, targetId, url) => {
           ownedBy.set(targetId, callerId);
           childCreated.push({ callerId, targetId, url });
         },
-        onTargetInherited: (targetId, openerId, url) => {
-          const owner = ownedBy.get(openerId);
-          if (owner) ownedBy.set(targetId, owner);
-          inherited.push({ targetId, openerId, url });
+        onTargetSeen: (targetId, openerId, url) => {
+          if (openerId) {
+            const owner = ownedBy.get(openerId);
+            if (owner) ownedBy.set(targetId, owner);
+            inherited.push({ targetId, openerId, url });
+          }
         },
         onCommandTarget: (callerId, targetId) => {
           commandTargets.push({ callerId, targetId });
@@ -103,7 +106,7 @@ describe('CDP 中转 relay', () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  function sendRpc(ws: WebSocket, id: number, method: string, params: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
+  function sendRpc(ws: WebSocket, id: number, method: string, params: Record<string, unknown> = {}, sessionId?: string): Promise<Record<string, unknown>> {
     return new Promise((resolve) => {
       const onMsg = (d: WebSocket.RawData) => {
         const m = JSON.parse(String(d)) as Record<string, unknown>;
@@ -113,7 +116,7 @@ describe('CDP 中转 relay', () => {
         }
       };
       ws.on('message', onMsg);
-      ws.send(JSON.stringify({ id, method, params }));
+      ws.send(JSON.stringify({ id, method, params, sessionId }));
     });
   }
 
@@ -150,13 +153,57 @@ describe('CDP 中转 relay', () => {
     expect((r5.result as { targetInfos: Array<{ targetId: string }> }).targetInfos.map((t) => t.targetId)).toEqual(['MAIN_T1']);
 
     // 5. 用户操作期间拦截 Input.*，但放行 mouseReleased
+    await sendRpc(ws, 10, 'Target.attachToTarget', { targetId: 'MAIN_T1', flatten: true });
     userControl = true;
-    const r6 = await sendRpc(ws, 6, 'Input.dispatchMouseEvent', { type: 'mousePressed', x: 5, y: 5 });
+    const r6 = await sendRpc(ws, 6, 'Input.dispatchMouseEvent', { type: 'mousePressed', x: 5, y: 5 }, 'SESS_1');
     expect(r6.error).toBeTruthy();
-    const r7 = await sendRpc(ws, 7, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x: 5, y: 5 });
+    const r7 = await sendRpc(ws, 7, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x: 5, y: 5 }, 'SESS_1');
     expect(r7.result).toEqual({ ok: true });
+    for (const [i, method] of ['Page.navigate', 'Page.reload', 'Page.navigateToHistoryEntry', 'Target.closeTarget'].entries()) {
+      expect((await sendRpc(ws, 20 + i, method, { targetId: 'MAIN_T1' }, 'SESS_1')).error).toBeTruthy();
+      expect((await sendRpc(ws, 30 + i, method, { targetId: 'OTHER' })).result).toEqual({ ok: true });
+    }
 
     ws.close();
+  });
+
+  it('封锁等待该页签的 Chrome 回包，超时先明确拒绝再 detach，并丢弃迟到回包', async () => {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/api/browser/cdp/${token}/default/main`);
+    const to = new WebSocket(`ws://127.0.0.1:${port}/api/browser/cdp/${token}/default/sub-b`);
+    await Promise.all([ws, to].map((socket) => new Promise<void>((r) => socket.once('open', r))));
+    await sendRpc(ws, 1, 'Target.attachToTarget', { targetId: 'MAIN_T1', flatten: true });
+    const messages: Array<Record<string, unknown>> = [];
+    ws.on('message', (d) => messages.push(JSON.parse(String(d))));
+    const first = sendRpc(ws, 2, 'Runtime.evaluate', { expression: 'hold' }, 'SESS_1');
+    await vi.waitFor(() => expect(upstreamSeen.at(-1)?.method).toBe('Runtime.evaluate'));
+    const seal = relay.sealTarget('default', 'MAIN_T1', 500);
+    let drained = false;
+    void seal.then(() => { drained = true; });
+    expect((await sendRpc(ws, 3, 'Page.reload', {}, 'SESS_1')).error).toMatchObject({ message: 'Target is being transferred' });
+    expect(drained).toBe(false);
+    upstreamSockets[0]!.send(JSON.stringify({ id: 2, result: { ok: true } }));
+    expect((await first).result).toEqual({ ok: true });
+    (await seal)();
+
+    const second = sendRpc(ws, 4, 'Runtime.evaluate', { expression: 'hold' }, 'SESS_1');
+    void sendRpc(ws, 5, 'Runtime.evaluate', { expression: 'hold', targetId: 'OTHER' });
+    await vi.waitFor(() => expect(upstreamSeen.filter((m) => m.method === 'Runtime.evaluate')).toHaveLength(3));
+    const release = await relay.sealTarget('default', 'MAIN_T1', 25);
+    expect((await second).error).toMatchObject({ message: 'Target was transferred' });
+    ownedBy.set('MAIN_T1', 'sub-b');
+    const created = new Promise<void>((r) => to.on('message', (d) => {
+      if (JSON.parse(String(d)).method === 'Target.targetCreated') r();
+    }));
+    await relay.notifyTransfer('default', { targetId: 'MAIN_T1', type: 'page' }, 'main', 'sub-b');
+    await created;
+    upstreamSockets[0]!.send(JSON.stringify({ id: 4, result: { late: true } }));
+    expect((await sendRpc(ws, 6, 'Target.getTargets')).result).toBeTruthy();
+    expect(messages.filter((m) => m.id === 4)).toHaveLength(1);
+    expect(messages.map((m) => m.method ?? m.id).slice(-4)).toEqual([4, 'Target.detachedFromTarget', 'Target.targetDestroyed', 6]);
+    expect(upstreamSeen).toContainEqual({ method: 'Target.detachFromTarget', params: { sessionId: 'SESS_1' } });
+    release();
+    ws.close();
+    to.close();
   });
 
   it('子代理 Target.createTarget 强制 newWindow:true, background:true 并通知 onChildTargetCreated', async () => {

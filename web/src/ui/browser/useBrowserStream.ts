@@ -1,12 +1,12 @@
 // 内置浏览器画面：连 /api/browser/stream（服务端直连 Chrome 推流），把 JPEG 帧画到 canvas，每画完一帧回 ack。
 // 推流消息：tabs（标签页，可带 favicon / loading）、url（主框架跳转）、frame（base64 JPEG + 页面尺寸）、
-// cosyee_titles（服务端取的真标题）、cosyee_children（子代理标签页）、cosyee_error（服务端错误）、
-// cosyee_state（窗口显示状态 / 谁在操作 / AI 是否在操作 / 本机抓取）、cosyee_picked（本机抓取结果），
+// cosyee_titles（服务端取的真标题）、cosyee_tabs（全量页签与归属/暂停/AI 活跃态）、cosyee_error（服务端错误）、
+// cosyee_state（窗口显示状态 / 当前查看页签与暂停态 / AI 是否在操作 / 本机抓取）、cosyee_picked（本机抓取结果），
 // 以及远程画面里看不到的 Chrome 原生界面：cosyee_dialog / cosyee_select / cosyee_file / cosyee_auth，cosyee_dismiss 按 id 收起。
 // view=state 不推画面（本机窄栏）。断线自动重连：1、2、4、8 秒，之后每 15 秒。
 import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { api } from '../../core/api';
-import type { BrowserAuthMsg, BrowserDialogMsg, BrowserFileMsg, BrowserPickResult, BrowserSelectMsg, BrowserStateMsg } from '@cosyee/shared';
+import type { BrowserAuthMsg, BrowserDialogMsg, BrowserFileMsg, BrowserPickResult, BrowserSelectMsg, BrowserStateMsg, BrowserTabOwner } from '@cosyee/shared';
 import type { PageSize } from './input';
 
 /** reconnecting = 断线后在等下一次自动重连 */
@@ -27,35 +27,72 @@ export interface StreamTab {
   favicon?: string;
   /** 正在加载 */
   loading?: boolean;
-  /** 委派子代理的浏览器会话开的标签页（面板上标成「子代理」）；点它只切换看的画面，不动子代理自己的标签页 */
+  /** 页签归属（用户 / 主会话 / 子代理） */
+  owner?: BrowserTabOwner;
+  /** 该页签是否正被用户暂停 */
+  paused?: boolean;
+  /** 该页签 3 秒内是否有 AI 指令 */
+  ai?: boolean;
+  /** 非用户页签的来源摘要（供现有标签栏区分样式） */
   child?: { session: string; caller: string };
 }
 
-/** 服务端 cosyee_children 消息：子代理的标签页；viewing = 面板正在看的子会话；main = 看子会话时主会话自己的标签页（推流不再带它） */
-export interface ChildrenState {
+/** 服务端 cosyee_tabs 消息：全部可见页签与当前查看页签 */
+export interface ServerTabsState {
   viewing: string | null;
   tabs: StreamTab[];
-  main: StreamTab[] | null;
 }
 
-const NO_CHILDREN: ChildrenState = { viewing: null, tabs: [], main: null };
+const NO_SERVER_TABS: ServerTabsState = { viewing: null, tabs: [] };
 
-export function parseChildren(m: Record<string, unknown>): ChildrenState {
+function parseOwner(raw: unknown): BrowserTabOwner | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const o = raw as Record<string, unknown>;
+  if (o.kind !== 'user' && o.kind !== 'session' && o.kind !== 'delegate') return undefined;
+  if (typeof o.caller !== 'string' || typeof o.label !== 'string') return undefined;
+  return {
+    kind: o.kind,
+    caller: o.caller,
+    label: o.label,
+    ...(typeof o.sessionId === 'string' ? { sessionId: o.sessionId } : {}),
+  };
+}
+
+export function parseServerTabs(m: Record<string, unknown>): ServerTabsState {
   const tabs = Array.isArray(m.tabs)
-    ? (m.tabs as Record<string, unknown>[]).flatMap((t) =>
-        t && typeof t.targetId === 'string' && TARGET_ID.test(t.targetId) && typeof t.session === 'string'
-          ? [{ ...parseTabs([t])[0]!, child: { session: t.session, caller: typeof t.caller === 'string' ? t.caller : '' } }]
-          : [],
-      )
+    ? (m.tabs as Record<string, unknown>[]).flatMap((t) => {
+        if (!t || typeof t.targetId !== 'string' || !TARGET_ID.test(t.targetId)) return [];
+        const base = parseTabs([t])[0];
+        if (!base) return [];
+        const owner = parseOwner(t.owner);
+        const child = owner && owner.kind !== 'user' ? { session: owner.caller, caller: owner.caller } : undefined;
+        return [
+          {
+            ...base,
+            ...(owner ? { owner } : {}),
+            paused: t.paused === true,
+            ai: t.ai === true,
+            ...(child ? { child } : {}),
+          },
+        ];
+      })
     : [];
-  return { viewing: typeof m.viewing === 'string' ? m.viewing : null, tabs, main: Array.isArray(m.main) ? parseTabs(m.main.map((t) => ({ type: 'page', ...(t as object) }))) : null };
+  return { viewing: typeof m.viewing === 'string' ? m.viewing : null, tabs };
 }
 
-/** 推流的主会话标签页 + 子代理标签页 → 标签栏用的列表（看子会话时主会话的标签页都不是活动页） */
-export function mergeChildTabs(main: StreamTab[], c: ChildrenState): StreamTab[] {
-  if (!c.tabs.length) return main;
-  const base = c.viewing ? (c.main ?? main).map((t) => (t.active ? { ...t, active: false } : t)) : main;
-  return [...base, ...c.tabs];
+/** 把 cosyee_tabs 全量列表与推流 tabs 的 favicon/loading 合并 */
+export function mergeServerTabs(main: StreamTab[], s: ServerTabsState): StreamTab[] {
+  if (!s.tabs.length) return main;
+  const byId = new Map(main.map((t) => [t.targetId, t]));
+  return s.tabs.map((t) => {
+    const extra = byId.get(t.targetId);
+    if (!extra) return t;
+    return {
+      ...t,
+      ...(t.favicon ?? extra.favicon ? { favicon: t.favicon ?? extra.favicon } : {}),
+      ...(extra.loading ? { loading: true } : {}),
+    };
+  });
 }
 
 const TARGET_ID = /^[0-9A-F]{32}$/i;
@@ -122,6 +159,8 @@ function decodeBase64(s: string): Uint8Array<ArrayBuffer> {
 export interface StreamOptions {
   /** state = 不要画面（本机窄栏） */
   view?: 'full' | 'state';
+  /** 当前主会话 id（首次打开面板优先显示该会话的当前页签） */
+  sessionId?: string | null;
   /** 本机抓取元素的结果 */
   onPicked?: (r: BrowserPickResult) => void;
 }
@@ -136,7 +175,7 @@ export function useBrowserStream(canvasRef: RefObject<HTMLCanvasElement>, profil
   const [page, setPage] = useState<PageSize | null>(null);
   const [tab, setTab] = useState<{ url: string; title: string } | null>(null);
   const [tabs, setTabs] = useState<StreamTab[]>([]);
-  const [children, setChildren] = useState<ChildrenState>(NO_CHILDREN);
+  const [serverTabs, setServerTabs] = useState<ServerTabsState>(NO_SERVER_TABS);
   const [status, setStatus] = useState<Omit<BrowserStateMsg, 'type'> | null>(null);
   const [overlays, setOverlays] = useState<BrowserOverlay[]>([]);
   const [nonce, setNonce] = useState(0);
@@ -144,6 +183,8 @@ export function useBrowserStream(canvasRef: RefObject<HTMLCanvasElement>, profil
   const titlesRef = useRef<TitleMap>(new Map());
   const pickedRef = useRef(opts.onPicked);
   pickedRef.current = opts.onPicked;
+  const sessionIdRef = useRef(opts.sessionId ?? null);
+  sessionIdRef.current = opts.sessionId ?? null;
   const attemptRef = useRef(0);
 
   // 换身份 / 换视图：旧画面、地址、弹层不再属于当前身份
@@ -152,7 +193,7 @@ export function useBrowserStream(canvasRef: RefObject<HTMLCanvasElement>, profil
     setPage(null);
     setTab(null);
     setTabs([]);
-    setChildren(NO_CHILDREN);
+    setServerTabs(NO_SERVER_TABS);
     setStatus(null);
     setOverlays([]);
     titlesRef.current = new Map();
@@ -166,7 +207,8 @@ export function useBrowserStream(canvasRef: RefObject<HTMLCanvasElement>, profil
     setState('connecting');
     setRetryIn(null);
     setError(null);
-    const ws = new WebSocket(api.browserStreamUrl(profile, view));
+    const initialSession = sessionIdRef.current;
+    const ws = new WebSocket(api.browserStreamUrl(profile, view, initialSession));
     wsRef.current = ws;
     let drawing = Promise.resolve();
 
@@ -195,6 +237,9 @@ export function useBrowserStream(canvasRef: RefObject<HTMLCanvasElement>, profil
       if (!alive) return;
       attemptRef.current = 0;
       setState('open');
+      if (sessionIdRef.current !== initialSession) {
+        ws.send(JSON.stringify({ type: 'session_context', sessionId: sessionIdRef.current }));
+      }
     };
     ws.onclose = () => {
       if (!alive) return;
@@ -237,8 +282,8 @@ export function useBrowserStream(canvasRef: RefObject<HTMLCanvasElement>, profil
         const map: TitleMap = new Map(parseTabs(m.tabs).map((t) => [t.targetId, { url: t.url, title: t.title, ...(t.favicon ? { favicon: t.favicon } : {}) }]));
         titlesRef.current = map;
         setTabs((list) => applyTitles(list, map));
-      } else if (m.type === 'cosyee_children') {
-        setChildren(parseChildren(m));
+      } else if (m.type === 'cosyee_tabs') {
+        setServerTabs(parseServerTabs(m));
       } else if (m.type === 'cosyee_state') {
         const { type: _t, ...rest } = m as unknown as BrowserStateMsg;
         setStatus(rest);
@@ -279,11 +324,18 @@ export function useBrowserStream(canvasRef: RefObject<HTMLCanvasElement>, profil
   }, []);
   const dropOverlay = useCallback((id: string) => setOverlays((list) => list.filter((x) => x.id !== id)), []);
 
-  const allTabs = useMemo(() => mergeChildTabs(tabs, children), [tabs, children]);
+  useEffect(() => {
+    const ws = wsRef.current;
+    if (ws?.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'session_context', sessionId: sessionIdRef.current }));
+    }
+  }, [opts.sessionId]);
+
+  const allTabs = useMemo(() => applyTitles(mergeServerTabs(tabs, serverTabs), titlesRef.current), [tabs, serverTabs]);
   const shownTab = useMemo(() => {
-    const a = children.viewing ? children.tabs.find((t) => t.active) : null;
+    const a = serverTabs.tabs.find((t) => t.active);
     return a ? { url: a.url, title: a.title } : tab;
-  }, [tab, children]);
+  }, [tab, serverTabs]);
 
   return { state, retryIn, error, page, tab: shownTab, tabs: allTabs, status, overlays, dropOverlay, send, reconnect };
 }

@@ -198,7 +198,7 @@ if [ -z "\${COSYEE_ENV_INNER:-}" ] && [ -f "$ENV_JS" ]; then
   case "$_ECMD" in --profile) _ECMD=\${3:-} ;; --profile=*) _ECMD=\${2:-} ;; esac
   case "$_ECMD" in
     notes|note) [ "$_ECMD" = "\${1:-}" ] || { echo "notes / note 不带 --profile" >&2; exit 2; }; _envn "$@"; exit $? ;;
-    ''|-h|--help|profiles|sites|skills|close|quit|exit|install|upgrade) ;;
+    ''|-h|--help|profiles|sites|tabs|skills|close|quit|exit|install|upgrade) ;;
     *)
       _ET0=$(_envn pre -- "$@"); _ER=$?
       [ "$_ER" -eq 6 ] && exit 6
@@ -410,6 +410,7 @@ export function wrapperScript(p: WrapperPaths): string {
 #   cosyee-browser profiles                                     列出身份（id 和名称）
 #   cosyee-browser [--profile <身份 id>] sites                  查看社交平台登录态与风控冷却
 #   cosyee-browser sites block <平台> <原因…>                   标记平台触发风控（进入冷却）
+#   cosyee-browser [--profile <身份 id>] tabs list|give|take|view  查看、移交或只读查看标签页
 #   cosyee-browser skills get core [--ref commands | --full]    官方 agent-browser 文档
 BIN=${p.bin ? shq(p.bin) : "''"}
 DATA=${shq(p.dataDir)}
@@ -506,6 +507,94 @@ case "$1" in
     else
       echo "用法：cosyee-browser [--profile <身份 id>] sites | cosyee-browser sites block <平台> <原因…>" >&2; exit 2
     fi
+    if [ "$_CURL_RC" -ne 0 ]; then
+      rm -f "$_API_BODY"
+      exit "$_CURL_RC"
+    fi
+    case "$_HTTP_CODE" in
+      2??) cat "$_API_BODY"; rm -f "$_API_BODY"; exit 0 ;;
+      *) cat "$_API_BODY" >&2; rm -f "$_API_BODY"; exit 22 ;;
+    esac ;;
+  tabs)
+    shift
+    _TCALLER=$(printf '%s' "\${COSYEE_BROWSER_CALLER:-}" | tr -cd 'A-Za-z0-9_-' | cut -c1-24)
+    [ -n "$_TCALLER" ] || _TCALLER=main
+    _json_esc() { { printf '%s' "$1" | tr '\\r\\n\\t' '   '; printf '\\n'; } | sed 's/\\\\/\\\\\\\\/g; s/"/\\\\"/g'; }
+    _TPROF=$(_json_esc "$PROFILE")
+    _TCALLER_ESC=$(_json_esc "$_TCALLER")
+    case "$1" in
+      list)
+        shift
+        _TFMT=text
+        if [ "$1" = --json ]; then _TFMT=json; shift; fi
+        if [ $# -ne 0 ]; then
+          echo "用法：cosyee-browser [--profile <身份 id>] tabs list [--json]" >&2; exit 2
+        fi
+        _api /api/browser/agent/tabs -G --data-urlencode "profile=$PROFILE" --data-urlencode "caller=$_TCALLER" --data-urlencode "format=$_TFMT"
+        ;;
+      give)
+        shift
+        _TID=$1; _TTO=$2
+        if [ -z "$_TID" ] || [ -z "$_TTO" ] || [ $# -ne 2 ]; then
+          echo "用法：cosyee-browser [--profile <身份 id>] tabs give <targetId> <目标(主会话id|委派id|parent|user)>" >&2; exit 2
+        fi
+        _TID_ESC=$(_json_esc "$_TID")
+        _TTO_ESC=$(_json_esc "$_TTO")
+        _REQ_BODY=$(mktemp 2>/dev/null || printf '%s' "\${TMPDIR:-/tmp}/cosyee-browser-req-$$.in")
+        printf '{"profile":"%s","caller":"%s","targetId":"%s","to":"%s"}' "$_TPROF" "$_TCALLER_ESC" "$_TID_ESC" "$_TTO_ESC" > "$_REQ_BODY"
+        _api /api/browser/agent/tabs/give -X POST -H 'content-type: application/json' --data-binary "@$_REQ_BODY"
+        rm -f "$_REQ_BODY"
+        ;;
+      take)
+        shift
+        _TID=$1
+        if [ -z "$_TID" ] || [ $# -ne 1 ]; then
+          echo "用法：cosyee-browser [--profile <身份 id>] tabs take <targetId>" >&2; exit 2
+        fi
+        _TID_ESC=$(_json_esc "$_TID")
+        _REQ_BODY=$(mktemp 2>/dev/null || printf '%s' "\${TMPDIR:-/tmp}/cosyee-browser-req-$$.in")
+        printf '{"profile":"%s","caller":"%s","targetId":"%s"}' "$_TPROF" "$_TCALLER_ESC" "$_TID_ESC" > "$_REQ_BODY"
+        _api /api/browser/agent/tabs/take -X POST -H 'content-type: application/json' --data-binary "@$_REQ_BODY"
+        rm -f "$_REQ_BODY"
+        ;;
+      view)
+        shift
+        _TID=$1
+        [ -n "$_TID" ] || { echo "用法：cosyee-browser [--profile <身份 id>] tabs view <targetId> [text|snapshot|screenshot] [路径]" >&2; exit 2; }
+        shift
+        _TMODE=\${1:-text}
+        case "$_TMODE" in text|snapshot|screenshot) ;; *) echo "view 模式必须是 text、snapshot 或 screenshot" >&2; exit 2 ;; esac
+        [ $# -gt 0 ] && shift
+        _TPATH=\${1:-}
+        if [ $# -gt 1 ]; then
+          echo "用法：cosyee-browser [--profile <身份 id>] tabs view <targetId> [text|snapshot|screenshot] [路径]" >&2; exit 2
+        fi
+        if [ -n "$_TPATH" ]; then
+          if [ "$_TMODE" != screenshot ]; then
+            echo "只有 screenshot 支持输出路径" >&2; exit 2
+          fi
+          if command -v cygpath >/dev/null 2>&1; then
+            _TPATH=$(cygpath -am -- "$_TPATH") || exit 2
+          else
+            case "$_TPATH" in /*) ;; *) _TPATH="$(pwd -P)/$_TPATH" ;; esac
+          fi
+        fi
+        _TID_ESC=$(_json_esc "$_TID")
+        _TMODE_ESC=$(_json_esc "$_TMODE")
+        _REQ_BODY=$(mktemp 2>/dev/null || printf '%s' "\${TMPDIR:-/tmp}/cosyee-browser-req-$$.in")
+        if [ -n "$_TPATH" ]; then
+          _TPATH_ESC=$(_json_esc "$_TPATH")
+          printf '{"profile":"%s","caller":"%s","targetId":"%s","mode":"%s","path":"%s"}' "$_TPROF" "$_TCALLER_ESC" "$_TID_ESC" "$_TMODE_ESC" "$_TPATH_ESC" > "$_REQ_BODY"
+        else
+          printf '{"profile":"%s","caller":"%s","targetId":"%s","mode":"%s"}' "$_TPROF" "$_TCALLER_ESC" "$_TID_ESC" "$_TMODE_ESC" > "$_REQ_BODY"
+        fi
+        _api /api/browser/agent/tabs/view -X POST -H 'content-type: application/json' --data-binary "@$_REQ_BODY"
+        rm -f "$_REQ_BODY"
+        ;;
+      *)
+        echo "用法：cosyee-browser [--profile <身份 id>] tabs <list|give|take|view> …" >&2; exit 2
+        ;;
+    esac
     if [ "$_CURL_RC" -ne 0 ]; then
       rm -f "$_API_BODY"
       exit "$_CURL_RC"

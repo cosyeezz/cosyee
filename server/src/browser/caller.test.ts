@@ -8,6 +8,7 @@ import {
   findBrowserCaller,
   isSessionCaller,
   listBrowserCallers,
+  listTransferTargets,
   newProcessCaller,
   registerBrowserCaller,
   releaseBrowserCaller,
@@ -122,6 +123,23 @@ describe('browserCallerInfo / registerBrowserCaller / findBrowserCaller', () => 
 
     unregisterBrowserCaller(taskCaller);
     expect(findBrowserCaller('conv-123')).toBeNull();
+  });
+
+  it('移交目标包含活主会话和活委派，排除历史会话并去重池化委派', () => {
+    const parent = sessionCallerOf('running');
+    setBrowserSessionLookup({
+      titleOf: (id) => id === 'running' ? '活会话' : '历史会话',
+      sessionIds: () => ['running', 'history'],
+      liveSessionIds: () => ['running'],
+    });
+    registerBrowserCaller({ caller: sessionCallerOf('history'), kind: 'session', sessionId: 'history', label: '历史会话' });
+    registerBrowserCaller({ caller: 'task', kind: 'delegate', label: '委派', parentCaller: parent, conversationId: 'conv' });
+    registerBrowserCaller({ caller: 'proc', kind: 'delegate', label: '委派', parentCaller: parent, conversationId: 'conv' });
+    expect(listTransferTargets()).toEqual([
+      { caller: 'main', kind: 'user', label: '用户' },
+      { caller: parent, kind: 'session', sessionId: 'running', label: '活会话' },
+      { caller: 'proc', kind: 'delegate', label: '委派', parentCaller: parent, conversationId: 'conv' },
+    ]);
   });
 });
 

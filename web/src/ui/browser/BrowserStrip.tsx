@@ -44,7 +44,7 @@ export function BrowserStrip({ tab, state, display, busy, profileMenu, notice, o
     return () => root.classList.remove('cz-browser-strip');
   }, []);
   const shown = (state?.display ?? display) === 'front';
-  const mine = state?.owner === 'user';
+  const mine = Boolean(state?.paused);
   const picking = !!state?.picking;
   const ai = mine ? { tone: 'is-paused', text: '你在操作，AI 已暂停' } : state?.ai.active ? { tone: 'is-busy', text: state.ai.caller ? '子代理正在操作' : 'AI 正在操作' } : null;
   const url = tab?.url ?? '';

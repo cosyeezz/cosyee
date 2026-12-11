@@ -1527,6 +1527,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   setBrowserSessionLookup({
     titleOf: (id) => sessions.cachedTitle(id),
     sessionIds: () => sessions.cachedIds(),
+    liveSessionIds: () => manager.liveSessionIds(),
   });
   const loginStates = createLoginStates({
     profileDir: (id) => browser.profileDir(id),
@@ -1870,7 +1871,8 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       }
       if (url.pathname === '/api/browser/stream') {
         const view = url.searchParams.get('view') === 'state' ? 'state' : 'full';
-        browserWss.handleUpgrade(req, socket, head, (ws) => void browser.attach(ws, url.searchParams.get('profile'), view));
+        const sessionId = url.searchParams.get('session');
+        browserWss.handleUpgrade(req, socket, head, (ws) => void browser.attach(ws, url.searchParams.get('profile'), view, sessionId));
         return;
       }
       if (url.pathname === '/api/terminal/ws') {

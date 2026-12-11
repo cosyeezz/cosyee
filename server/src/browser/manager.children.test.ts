@@ -2,12 +2,16 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { AddressInfo } from 'node:net';
+import { EventEmitter } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { WebSocketServer } from 'ws';
-import { sessionCallerOf } from './caller.js';
+import { WebSocket, WebSocketServer } from 'ws';
+import { registerBrowserCaller, sessionCallerOf, unregisterBrowserCaller } from './caller.js';
 import { CdpConn } from './cdpConn.js';
 import { BrowserManager, filterStreamTabsMessage, type BrowserExecDeps } from './manager.js';
 import type { BrowserInstall } from './install.js';
+import type { CdpRelay } from './relay.js';
+import { TabOwnership } from './ownership.js';
+import type { BrowserTabsMsg } from '@cosyee/shared';
 
 const id = (n: number) => n.toString(16).toUpperCase().padStart(32, '0');
 const MAIN = id(1);
@@ -93,10 +97,11 @@ describe('BrowserSession.releaseCaller：直连 CDP 关掉子代理标签页及�
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  function makeManager() {
+  function makeManager(assignSession = true, failCommand?: (args: readonly string[]) => boolean) {
     const execFile: NonNullable<BrowserExecDeps['execFile']> = (_f, args, _o, cb) => {
       cmds.push([...args]);
-      cb(null, JSON.stringify({ success: true, data: {} }));
+      if (failCommand?.(args)) cb(new Error('bind failed'), '', 'bind failed');
+      else cb(null, JSON.stringify({ success: true, data: {} }));
     };
     const m = new BrowserManager({
       install: { binPath: () => '/fake/agent-browser' } as unknown as BrowserInstall,
@@ -108,10 +113,11 @@ describe('BrowserSession.releaseCaller：直连 CDP 关掉子代理标签页及�
       execDeps: { execFile },
     });
     managers.push(m);
-    const s = m.session();
+    const relay = (m as unknown as { relay: CdpRelay }).relay;
+    const s = m.session(assignSession ? 'default' : m.createProfile('other').id);
     vi.spyOn(s.chrome, 'cdp').mockReturnValue(cdpConn);
     vi.spyOn(s.chrome, 'running').mockReturnValue(true);
-    return { m, s };
+    return { m, s, relay };
   }
 
   it('关掉该调用方创建的标签页与它弹出的派生页（不碰主会话和别的调用方），并关闭对应子会话', async () => {
@@ -136,12 +142,12 @@ describe('BrowserSession.releaseCaller：直连 CDP 关掉子代理标签页及�
     expect(cmds).toEqual([]);
   });
 
-  it('用户操作期间（isUserControl=true）refreshChildren 直接跳过，不发 Target.getTargets', async () => {
+  it('按页签暂停期间 refreshChildren 照常刷新（不阻塞页签列表同步）', async () => {
     const { s } = makeManager();
-    await s.setOwner('user');
+    await s.setOwner('user', MAIN);
     const sendSpy = vi.spyOn(cdpConn!, 'send');
     await (s as unknown as { refreshChildren(): Promise<void> }).refreshChildren();
-    expect(sendSpy).not.toHaveBeenCalled();
+    expect(sendSpy).toHaveBeenCalledWith('Target.getTargets');
   });
 
   it('两个主会话 caller 互相看不到对方页签，且都看不到用户页签；用户也看不到主会话页签', () => {
@@ -151,7 +157,7 @@ describe('BrowserSession.releaseCaller：直连 CDP 关掉子代理标签页及�
     const view = s.relayView();
     view.onChildTargetCreated?.(sA, CHILD, 'https://a.test');
     view.onChildTargetCreated?.(sB, OTHER_CHILD, 'https://b.test');
-    view.onTargetInherited?.(POP, CHILD, 'https://pop.test');
+    view.onTargetSeen?.(POP, CHILD, 'https://pop.test');
 
     // A 只看到自己的页和弹窗，看不到 B 和用户
     expect(view.canSeeTarget(sA, CHILD)).toBe(true);
@@ -174,17 +180,213 @@ describe('BrowserSession.releaseCaller：直连 CDP 关掉子代理标签页及�
   it('同一调用方有多个页签时，refreshChildren 面板消息列出全部页签', async () => {
     const { s } = makeManager();
     const sA = sessionCallerOf('session-multi');
-    const broadcasts: string[] = [];
+    const broadcasts: BrowserTabsMsg[] = [];
     vi.spyOn(s.cast, 'broadcast').mockImplementation((msg) => {
-      if (typeof msg === 'string') broadcasts.push(msg);
+      if ((msg as BrowserTabsMsg)?.type === 'cosyee_tabs') broadcasts.push(msg as BrowserTabsMsg);
     });
     s.ownership.claim(CHILD, sA, 'https://child.test');
     s.ownership.inherit(POP, CHILD, 'https://pop.test');
 
     await (s as unknown as { refreshChildren(): Promise<void> }).refreshChildren();
-    const last = JSON.parse(broadcasts.at(-1)!) as { type: string; tabs: Array<{ targetId: string; caller: string }> };
-    expect(last.type).toBe('cosyee_children');
-    expect(last.tabs.filter((t) => t.caller === sA).map((t) => t.targetId).sort()).toEqual([CHILD, POP].sort());
+    const last = broadcasts.at(-1)!;
+    expect(last.tabs.filter((t) => t.owner.caller === sA).map((t) => t.targetId).sort()).toEqual([CHILD, POP].sort());
+  });
+
+  it.each([
+    { warm: false, multi: false }, { warm: false, multi: true },
+    { warm: true, multi: false }, { warm: true, multi: true },
+  ])('移交 warm=$warm multi=$multi：原主人松手，接收方按需绑定', async ({ warm, multi }) => {
+    const { s, relay } = makeManager();
+    vi.spyOn(s, 'ensureStarted').mockResolvedValue();
+    const from = sessionCallerOf('s-from');
+    const to = sessionCallerOf('s-to');
+    // 使用无 opener 的测试页，分别构造单页与多页。
+    const keep = liveTargets.find((t) => t.targetId === POP)!;
+    delete keep.openerId;
+    if (multi) s.ownership.claim(POP, from);
+    s.ownership.claim(CHILD, from);
+    if (warm) s.ownership.claim(OTHER_CHILD, to);
+    const transitions: string[] = [];
+    vi.spyOn(relay, 'hasCaller').mockImplementation((_p, c) => c === from || (warm && c === to));
+    vi.spyOn(relay, 'sealTarget').mockImplementation(async () => {
+      transitions.push('seal');
+      let sealed = true;
+      return () => { if (sealed) transitions.push('unseal'); sealed = false; };
+    });
+    vi.spyOn(relay, 'notifyTransfer').mockImplementation(async () => {
+      transitions.push('notify');
+      expect(s.ownership.ownerOf(CHILD)).toBe(to);
+      expect(cmds[0]!.slice(-2)).toEqual(multi ? ['tab', POP] : [`cosyee-c-${from}`, 'close']);
+    });
+    expect(await s.handoff(CHILD, to, from)).toEqual({ targetId: CHILD, from, to, changed: true, bound: !warm });
+    expect(transitions).toEqual(['seal', 'notify', 'unseal']);
+    if (!warm) {
+      expect(cmds[1]).toEqual(expect.arrayContaining(['--no-pin-tab', 'tab', CHILD]));
+      expect(cmds[2]!.slice(-3)).toEqual(['--pin-tab', 'tab', 'list']);
+    } else expect(cmds).toHaveLength(1);
+    expect(s.ownership.currentOf(to)).toBe(warm ? OTHER_CHILD : CHILD);
+  });
+
+  it('有活连接的接收方主动 take 时切走自己的当前页', async () => {
+    const { s, relay } = makeManager();
+    vi.spyOn(s, 'ensureStarted').mockResolvedValue();
+    const to = sessionCallerOf('receiver');
+    s.ownership.claim(CHILD, to);
+    vi.spyOn(relay, 'hasCaller').mockImplementation((_p, caller) => caller === to);
+    expect(await s.handoff(MAIN, to, to, { action: 'take', viaAgent: true }))
+      .toMatchObject({ to, bound: true });
+    expect(cmds).toEqual([['--namespace', 'cosyee', '--session', `cosyee-c-${to}`, 'tab', MAIN]]);
+    expect(s.ownership.currentOf(to)).toBe(MAIN);
+  });
+
+  it('封锁期间开始暂停时重新校验代理移交权限，并解除封锁', async () => {
+    const { s, relay } = makeManager();
+    vi.spyOn(s, 'ensureStarted').mockResolvedValue();
+    const to = sessionCallerOf('receiver');
+    const unseal = vi.fn();
+    vi.spyOn(relay, 'sealTarget').mockImplementationOnce(async () => {
+      await s.setOwner('user', MAIN);
+      return unseal;
+    });
+    await expect(s.handoff(MAIN, to, 'main', { viaAgent: true })).rejects.toMatchObject({ status: 403 });
+    expect(s.ownership.ownerOf(MAIN)).toBe('main');
+    expect(unseal).toHaveBeenCalled();
+    expect(cmds).toEqual([]);
+  });
+
+  it('第二个 full 连接保留当前画面；显式会话切换受当前页暂停保护', async () => {
+    const { s } = makeManager();
+    vi.spyOn(s, 'ensureStarted').mockResolvedValue();
+    const target = vi.spyOn(s.cast, 'setTarget').mockResolvedValue();
+    s.ownership.claim(CHILD, sessionCallerOf('session-a'));
+    s.ownership.claim(OTHER_CHILD, sessionCallerOf('session-b'));
+    const client = () => Object.assign(new EventEmitter(), {
+      readyState: WebSocket.OPEN, send: vi.fn(), close: vi.fn(),
+    });
+    const first = client();
+    const second = client();
+    await s.attach(first as unknown as WebSocket, 'full', 'session-a');
+    expect(s.viewingTargetId()).toBe(CHILD);
+    await s.attach(second as unknown as WebSocket, 'full', 'session-b');
+    expect(s.viewingTargetId()).toBe(CHILD);
+    await s.setOwner('user', CHILD);
+    second.emit('message', JSON.stringify({ type: 'session_context', sessionId: 'session-b' }), false);
+    // 让第三个 attach 排在 session_context 的串行任务之后。
+    const reader = client();
+    vi.spyOn(s.cast, 'bind').mockResolvedValue();
+    await s.attach(reader as unknown as WebSocket, 'state');
+    expect(target).toHaveBeenCalledTimes(1);
+    expect(s.stateMessage()).toMatchObject({ viewing: CHILD, paused: true, tabOwner: { caller: sessionCallerOf('session-a') } });
+    await s.setOwner('ai', CHILD);
+    second.emit('message', JSON.stringify({ type: 'session_context', sessionId: 'session-b' }), false);
+    await vi.waitFor(() => expect(s.viewingTargetId()).toBe(OTHER_CHILD));
+    for (const socket of [first, second, reader]) socket.emit('close');
+  });
+
+  it('原主人中转断开但登记残留时，先尽力 close 再移交', async () => {
+    const { s } = makeManager(true, (args) => args.includes('close'));
+    vi.spyOn(s, 'ensureStarted').mockResolvedValue();
+    const from = sessionCallerOf('stale-owner');
+    s.ownership.claim(CHILD, from);
+    fs.writeFileSync(path.join(dir, 'callers', `cosyee-c-${from}`), '');
+    expect(await s.handoff(CHILD, 'main', 'main')).toMatchObject({ from, to: 'main', bound: false });
+    expect(cmds).toEqual([['--namespace', 'cosyee', '--session', `cosyee-c-${from}`, 'close']]);
+  });
+
+  it('接收方绑定失败时恢复双方当前页和 origin，并反向通知中转', async () => {
+    const receiver = sessionCallerOf('takeover');
+    const { s, relay } = makeManager(true, (args) => args.includes(`cosyee-c-${receiver}`) && args.includes('tab'));
+    vi.spyOn(s, 'ensureStarted').mockResolvedValue();
+    const from = 'borrower';
+    registerBrowserCaller({ caller: from, kind: 'delegate', parentCaller: receiver, label: '借用方' });
+    s.ownership.claim(CHILD, 'lender');
+    s.ownership.transfer(CHILD, from, { recordOrigin: true });
+    s.ownership.inherit(POP, CHILD);
+    s.ownership.claim(OTHER_CHILD, receiver);
+    const unseal = vi.fn();
+    vi.spyOn(relay, 'sealTarget').mockResolvedValue(unseal);
+    vi.spyOn(relay, 'hasCaller').mockReturnValue(true);
+    const notified = vi.spyOn(relay, 'notifyTransfer').mockResolvedValue();
+    try {
+      await expect(s.handoff(CHILD, receiver, receiver, { action: 'take' })).rejects.toThrow('bind failed');
+    } finally {
+      unregisterBrowserCaller(from);
+    }
+    expect(s.ownership.recordOf(CHILD)).toMatchObject({ owner: from, origin: 'lender' });
+    expect(s.ownership.currentOf(from)).toBe(CHILD);
+    expect(s.ownership.currentOf(receiver)).toBe(OTHER_CHILD);
+    expect(notified.mock.calls.map(([, , a, b]) => [a, b])).toEqual([[from, receiver], [receiver, from]]);
+    expect(unseal).toHaveBeenCalled();
+  });
+
+  it('释放时借来的归还，原主人消失时归用户，已交给用户的弹窗保留，自己开的关闭', async () => {
+    const { m, s, relay } = makeManager();
+    const from = 'borrower';
+    const parent = sessionCallerOf('living-parent');
+    registerBrowserCaller({ caller: parent, kind: 'session', label: '父会话', sessionId: 'living-parent' });
+    vi.spyOn(relay, 'hasCaller').mockReturnValue(false);
+    const notified = vi.spyOn(relay, 'notifyTransfer').mockResolvedValue();
+    try {
+      s.ownership.claim(CHILD, from);
+      s.ownership.inherit(POP, CHILD);
+      s.ownership.transfer(POP, 'main');
+      s.ownership.claim(MAIN, parent);
+      s.ownership.transfer(MAIN, from, { recordOrigin: true });
+      s.ownership.claim(OTHER_CHILD, 'gone');
+      s.ownership.transfer(OTHER_CHILD, from, { recordOrigin: true });
+      await m.releaseCaller(from);
+      expect(closedTargets).toEqual([CHILD]);
+      expect(s.ownership.ownerOf(POP)).toBe('main');
+      expect(s.ownership.ownerOf(OTHER_CHILD)).toBe('main');
+      expect(s.ownership.recordOf(MAIN)).toMatchObject({ owner: parent });
+      expect(s.ownership.recordOf(MAIN)?.origin).toBeUndefined();
+      expect(notified.mock.calls.map(([, , , to]) => to)).toEqual([parent, 'main']);
+      expect(cmds).toEqual([]);
+      vi.spyOn(s, 'ensureStarted').mockResolvedValue();
+      await Promise.all([s.agentCdpUrl(parent), s.agentCdpUrl(parent)]);
+      expect(cmds).toHaveLength(2);
+      expect(cmds[0]).toEqual(expect.arrayContaining(['--no-pin-tab', 'tab', MAIN]));
+      expect(cmds[1]!.slice(-3)).toEqual(['--pin-tab', 'tab', 'list']);
+    } finally {
+      unregisterBrowserCaller(parent);
+    }
+  });
+
+  it('没有实例化默认身份且 Chrome 未启动时，永久删除会话也清除磁盘恢复网址', async () => {
+    const { m } = makeManager(false);
+    const filePath = path.join(dir, 'owners', 'default.json');
+    const deleted = sessionCallerOf('deleted');
+    const kept = sessionCallerOf('kept');
+    const store = new TabOwnership({ filePath });
+    store.claim(MAIN, deleted, 'https://deleted.test');
+    store.claim(CHILD, kept, 'https://kept.test');
+    store.snapshotSessionUrls();
+    store.forget(MAIN);
+    store.forget(CHILD);
+    store.saveSync();
+    await m.releaseCaller(deleted);
+    store.load();
+    expect(store.pendingRestoreUrls(deleted)).toEqual([]);
+    expect(store.pendingRestoreUrls(kept)).toEqual(['https://kept.test']);
+  });
+
+  it.each(['poll', 'list'])('%s 旧 CDP 快照保留同时登记的新页、暂停与 AI 状态', async (kind) => {
+    const { s } = makeManager();
+    vi.spyOn(s, 'ensureStarted').mockResolvedValue();
+    const send = cdpConn!.send.bind(cdpConn);
+    const newPage = id(99);
+    vi.spyOn(cdpConn!, 'send').mockImplementation((method, params, session) => {
+      if (method !== 'Target.getTargets') return send(method, params, session);
+      s.ownership.claim(newPage, 'new-caller');
+      void s.setOwner('user', newPage);
+      s.onRelayCommand({ profileId: 'default', callerId: 'new-caller', targetId: newPage, method: 'Input.insertText', at: Date.now() });
+      return send(method, params, session);
+    });
+    if (kind === 'list') await s.agentListTabs('main');
+    else await (s as unknown as { refreshChildren(): Promise<void> }).refreshChildren();
+    expect(s.ownership.ownerOf(newPage)).toBe('new-caller');
+    expect(s.isTabPaused(newPage)).toBe(true);
+    expect(s.isCallerAllPaused('new-caller')).toBe(true);
   });
 
   it('Chrome 换新实例后主会话并发调 agentCdpUrl：只重建一次（最多 5 个 http/https，--no-pin-tab 绑定），委派页签不重建', async () => {

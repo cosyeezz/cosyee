@@ -14,8 +14,10 @@ const remote = q.get('remote') === '1';
 const kase = q.get('case') ?? '';
 const state = {
   display: q.get('headless') === '1' ? 'headless' : (q.get('display') ?? 'front'),
-  owner: q.get('owner') === 'user' ? 'user' : 'ai',
-  ai: { active: !!q.get('ai'), ...(q.get('ai') === 'child' ? { caller: 'dlg_1' } : {}) },
+  viewing: String(1).padStart(32, '0'),
+  paused: q.get('owner') === 'user',
+  tabOwner: { kind: 'user' as const, caller: 'main', label: '用户' },
+  ai: { active: !!q.get('ai'), ...(q.get('ai') === 'child' ? { caller: 'dlg_1', label: '子代理' } : {}) },
   picking: q.get('picking') === '1',
 };
 const PAGE = { w: 1280, h: 800 };
@@ -92,7 +94,16 @@ class MockSocket extends EventTarget {
       this.push({ type: 'cosyee_state', ...state });
       this.push({ type: 'tabs', tabs });
       this.push({ type: 'cosyee_titles', tabs });
-      if (kase !== 'blank') this.push({ type: 'cosyee_children', viewing: null, tabs: children, main: null });
+      if (kase !== 'blank') {
+        this.push({
+          type: 'cosyee_tabs',
+          viewing: state.viewing,
+          tabs: [
+            ...tabs.map((t) => ({ targetId: t.targetId, url: t.url, title: t.title, owner: { kind: 'user', caller: 'main', label: '用户' }, paused: state.paused && t.active, ai: false, active: t.active })),
+            ...children.map((c) => ({ targetId: c.targetId, url: c.url, title: c.title, owner: { kind: 'delegate', caller: c.caller, label: '子代理' }, paused: false, ai: state.ai.active, active: false })),
+          ],
+        });
+      }
       if (!url.includes('view=state')) this.push({ type: 'frame', seq: 1, data: drawPage(), metadata: { deviceWidth: PAGE.w, deviceHeight: PAGE.h } });
       const p = PROMPTS[kase];
       if (p) setTimeout(() => this.push(p), 120);
@@ -125,7 +136,7 @@ window.fetch = async (input, init) => {
   }
   if (u.pathname === '/api/browser/history') return json({ items: [{ url: 'https://shop.example.com/orders', title: '我的订单', bookmark: true }, { url: 'https://shop.example.com/cart', title: '购物车' }] });
   if (u.pathname === '/api/browser/display') state.display = body.action === 'front' ? 'front' : 'hidden';
-  if (u.pathname === '/api/browser/control') state.owner = body.owner as 'ai' | 'user';
+  if (u.pathname === '/api/browser/control') state.paused = body.owner === 'user';
   if (u.pathname === '/api/browser/pick-mode') state.picking = body.on === true;
   live?.push({ type: 'cosyee_state', ...state });
   return json({ ok: true });

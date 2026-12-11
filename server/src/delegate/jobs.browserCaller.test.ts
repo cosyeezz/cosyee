@@ -86,6 +86,56 @@ describe('委派结束时释放浏览器调用方', () => {
     expect(released.length).toBeGreaterThanOrEqual(1);
   });
 
+  it('上一代迟到的 finally 不释放新版的任务级和进程级 caller；清理期间保留父会话登记', async () => {
+    const procCaller = 'p1234567890';
+    const finish: Array<(result: BackendResult) => void> = [];
+    const run = (o: BackendRunOptions) => {
+      o.onSession?.('bs-1');
+      return new Promise<BackendResult>((resolve) => finish.push(resolve));
+    };
+    const parent = sessionCallerOf('parent-session-race');
+    const ctx = ctxOf(run);
+    ctx.backend.processFor = () => ({ pid: 999, activeSessions: 1, exclusive: true, browserCaller: procCaller });
+    const jobs = new DelegateJobs({
+      sessionId: 'parent-session-race', git: noGit, limiter: new WorkspaceLimiter(), prevRunWaitMs: 10,
+    });
+    const signal = new AbortController().signal;
+    const go = (tool: string, input: object, id: string) => jobs.callTool(tool, input, ctx, id, signal);
+    const loops = () => (jobs as unknown as { jobs: { loopP: Promise<void> }[] }).jobs[0]!.loopP;
+    const released: string[] = [];
+    let finishCleanup!: () => void;
+    const cleanup = new Promise<void>((resolve) => { finishCleanup = resolve; });
+    setBrowserCallerReleaser((c) => {
+      released.push(c);
+      expect(browserCallerInfo(c)?.parentCaller).toBe(parent);
+      return cleanup;
+    });
+
+    await go('delegate', { ...args, run_in_background: true }, 'old');
+    await vi.waitFor(() => expect(finish).toHaveLength(1));
+    const previous = loops();
+    const cid = jobs.list()[0]!.conversationId;
+    const taskCaller = browserCallerOf(cid);
+    await go('delegate_stop', { conversation_id: cid }, 'stop');
+    await go('delegate_send', { conversation_id: cid, message: '继续' }, 'second');
+    await vi.waitFor(() => expect(finish).toHaveLength(2));
+    finish[0]!(ok);
+    await previous;
+    expect(released).toEqual([]);
+    expect(browserCallerInfo(taskCaller)?.parentCaller).toBe(parent);
+    expect(browserCallerInfo(procCaller)?.parentCaller).toBe(parent);
+
+    const previousSecond = loops();
+    finish[1]!(ok);
+    await vi.waitFor(() => expect(released).toEqual([taskCaller, procCaller]));
+    expect(browserCallerInfo(taskCaller)?.parentCaller).toBe(parent);
+    expect(browserCallerInfo(procCaller)?.parentCaller).toBe(parent);
+    finishCleanup();
+    await previousSecond;
+    expect(browserCallerInfo(taskCaller)).toBeNull();
+    expect(browserCallerInfo(procCaller)).toBeNull();
+  });
+
   it('任务开始登记调用方信息（含 parentCaller 与 label），池化后端拿到进程后登记进程级 caller，结束时注销', async () => {
     const released: string[] = [];
     setBrowserCallerReleaser((c) => void released.push(c));

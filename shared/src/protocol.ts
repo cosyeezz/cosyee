@@ -1043,13 +1043,121 @@ export type BrowserOwner = 'ai' | 'user';
 // view=state 不推画面，只推 cosyee_state / cosyee_picked / tabs / cosyee_titles 等，给本机窄栏用。
 // agent-browser 原有的 frame / tabs / url 消息格式不变（tabs 里的项可带 favicon、loading）。
 
-/** 服务端 → 前端：窗口与操作权状态，连上时先发一次，之后变化就发 */
+/** 页签归属方（用户 / 主会话 / 委派子代理） */
+export interface BrowserTabOwner {
+  kind: 'user' | 'session' | 'delegate';
+  caller: string;
+  label: string;
+  sessionId?: string;
+}
+
+/** 面板可移交目标列表项（GET /api/browser/targets） */
+export interface BrowserTransferTarget extends BrowserTabOwner {
+  conversationId?: string;
+  parentCaller?: string;
+}
+
+export interface BrowserControlRequest {
+  profile?: string;
+  owner: BrowserOwner;
+  targetId?: string;
+}
+
+export type BrowserTabRequest =
+  | { profile?: string; action: 'new'; url?: string }
+  | { profile?: string; action: 'switch' | 'close'; targetId: string }
+  | { profile?: string; action: 'give'; targetId: string; to: string };
+
+export interface BrowserTransferTargetsResponse {
+  targets: BrowserTransferTarget[];
+}
+
+export interface BrowserHandoffResult {
+  targetId: string;
+  from: string;
+  to: string;
+  changed: boolean;
+  bound: boolean;
+}
+
+export interface BrowserHandoffResponse extends BrowserHandoffResult {
+  ok: true;
+  hint?: string;
+}
+
+export interface BrowserAgentTabRequest {
+  profile?: string;
+  caller?: string;
+  targetId: string;
+}
+
+export interface BrowserAgentGiveRequest extends BrowserAgentTabRequest {
+  to: string;
+}
+
+export type BrowserTabViewMode = 'text' | 'snapshot' | 'screenshot';
+
+export interface BrowserAgentViewRequest extends BrowserAgentTabRequest {
+  mode?: BrowserTabViewMode;
+  path?: string;
+}
+
+export type BrowserTabViewResult = { targetId: string } & (
+  | { mode: 'text' | 'snapshot'; url: string; title: string; content: string; truncated: boolean; totalChars: number }
+  | { mode: 'screenshot'; path: string; bytes: number }
+);
+
+export type BrowserAgentViewResponse = { ok: true } & BrowserTabViewResult;
+
+export type BrowserAgentTabItem = Pick<BrowserTabItem, 'targetId' | 'url' | 'title' | 'owner' | 'paused' | 'active'> & {
+  mine: boolean;
+};
+
+export interface BrowserAgentTabsResponse {
+  profile: string;
+  caller: string;
+  tabs: BrowserAgentTabItem[];
+}
+
+/** 服务端 cosyee_tabs 里的单个页签 */
+export interface BrowserTabItem {
+  targetId: string;
+  url: string;
+  title: string;
+  owner: BrowserTabOwner;
+  /** 该页签是否正被用户暂停（「我来操作」） */
+  paused: boolean;
+  /** 该页签最近 3 秒内有 AI 指令 */
+  ai: boolean;
+  /** 是否为面板当前正在查看的页签 */
+  active: boolean;
+  favicon?: string;
+  loading?: boolean;
+  pinned?: boolean;
+}
+
+/** 服务端 → 前端：当前身份的全部页签（含用户、主会话与子代理），取代旧的 cosyee_children */
+export interface BrowserTabsMsg {
+  type: 'cosyee_tabs';
+  /** 当前推流 / 面板正在查看的页签 targetId（无页签时为 null） */
+  viewing: string | null;
+  tabs: BrowserTabItem[];
+  /** 当前身份的固定标签页（供前端标签栏展示） */
+  pinned?: BrowserPin[];
+}
+
+/** 服务端 → 前端：窗口与当前查看页签的状态，连上时先发一次，之后变化就发 */
 export interface BrowserStateMsg {
   type: 'cosyee_state';
   display: BrowserDisplay;
-  owner: BrowserOwner;
-  /** AI 最近 3 秒内有指令；caller = 发指令的子代理 id，主会话为空 */
-  ai: { active: boolean; caller?: string };
+  /** 当前面板正在查看的页签 targetId（无页签时为 null） */
+  viewing: string | null;
+  /** 当前查看的页签是否被你暂停（「我来操作」） */
+  paused: boolean;
+  /** 当前查看的页签归属（无页签时为 null） */
+  tabOwner: BrowserTabOwner | null;
+  /** 当前查看的页签最近 3 秒内有 AI 指令；若归属为代理则附带 caller 与 label */
+  ai: { active: boolean; caller?: string; label?: string };
   /** 本机抓取元素进行中（Esc 取消、点中后服务端置 false） */
   picking?: boolean;
 }
@@ -1113,6 +1221,7 @@ export interface BrowserPickedMsg {
 
 export type BrowserServerMsg =
   | BrowserStateMsg
+  | BrowserTabsMsg
   | BrowserDialogMsg
   | BrowserSelectMsg
   | BrowserFileMsg
@@ -1134,7 +1243,9 @@ export type BrowserClientMsg =
   /** 选中的文件已逐个 POST /api/browser/file?profile=&id=&name= 上传完，服务端把这个 id 下的文件一起交给页面 */
   | { type: 'answer_file'; id: string; done: true }
   /** 面板内容区尺寸（CSS px），服务端调整真实 Chrome 窗口使视口跟随 */
-  | { type: 'panel_size'; width: number; height: number };
+  | { type: 'panel_size'; width: number; height: number }
+  /** 前端告知当前所在主会话 id（打开或切换会话后发送），服务端据此优先切到该会话当前页 */
+  | { type: 'session_context'; sessionId: string | null };
 
 /** 抓取模式里鼠标悬停的元素（只用于画高亮框） */
 export interface BrowserHover {

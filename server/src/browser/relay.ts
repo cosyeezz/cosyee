@@ -10,7 +10,6 @@ import path from 'node:path';
 import { WebSocket, WebSocketServer } from 'ws';
 
 const MAX_PAYLOAD = 64 * 1024 * 1024;
-const INSPECT_LIMIT = 256 * 1024;
 const PREFIX = '/api/browser/cdp/';
 const OVERRIDES = new Set([
   'Emulation.setDeviceMetricsOverride',
@@ -23,6 +22,7 @@ export interface RelayCommandObservation {
   profileId: string;
   callerId: string;
   method: string;
+  targetId?: string;
   at: number;
 }
 
@@ -30,12 +30,13 @@ export interface RelayProfileView {
   wsUrl: string | null;
   headless: boolean;
   keepaliveTargetId: string | null;
-  userControl: boolean;
+  /** 指定页签是否正被用户暂停（按页签暂停，不影响其他页签） */
+  isPaused?: (targetId: string) => boolean;
   canSeeTarget?: (callerId: string, targetId: string, info?: Record<string, unknown>) => boolean;
   beforeMainCreate?: (params: Record<string, unknown>) => Promise<void> | void;
   onChildTargetCreated?: (callerId: string, targetId: string, url?: string) => void;
-  /** 收到 Target.targetCreated / Target.attachedToTarget 且带 openerId 时同步登记继承归属 */
-  onTargetInherited?: (targetId: string, openerId: string, url?: string) => void;
+  /** 收到 Target.targetCreated / Target.attachedToTarget 时同步登记已见过与弹窗继承归属 */
+  onTargetSeen?: (targetId: string, openerId?: string, url?: string) => void;
   /** 每条带 targetId 的命令更新该调用方的当前页（纯内存查表） */
   onCommandTarget?: (callerId: string, targetId: string) => void;
 }
@@ -50,6 +51,12 @@ export interface RelayOptions {
 export interface CdpRelay {
   handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): boolean;
   lastCommand(profileId: string): RelayCommandObservation | null;
+  /** 指定调用方在某身份下是否有活跃的中转连接（agent-browser 守护进程在线） */
+  hasCaller(profileId: string, callerId: string): boolean;
+  /** 移交前封住指定 targetId 并等待在途命令排空（最多 timeoutMs，默认 2 秒）；返回解除封锁函数 */
+  sealTarget(profileId: string, targetId: string, timeoutMs?: number): Promise<() => void>;
+  /** 归属切换后：向原主人连接合成 detached + targetDestroyed 并从 Chrome 侧 detach，向新主人连接合成 targetCreated */
+  notifyTransfer(profileId: string, targetInfo: Record<string, unknown>, fromCaller: string, toCaller: string): Promise<void>;
   disconnectProfile(profileId: string): void;
   close(): void;
 }
@@ -84,10 +91,27 @@ export function createRelay(opts: RelayOptions): CdpRelay {
   }
   const expected = Buffer.from(opts.token, 'hex');
   const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_PAYLOAD, perMessageDeflate: false });
-  const connections = new Map<() => void, string>();
+  interface ConnRecord {
+    profileId: string;
+    callerId: string;
+    sessionTargets: Map<string, string>;
+    hiddenSessions: Set<string>;
+    disconnect: () => void;
+    detach: (sessionId: string) => Promise<void>;
+    rejectPending: (targetId: string) => void;
+    emitDownstream: (msg: Record<string, unknown>) => void;
+    hasPending: (targetId: string) => boolean;
+  }
+
+  const connections = new Map<() => void, ConnRecord>();
+  const sealedTargets = new Map<string, number>(); // key = `${profileId}\0${targetId}` -> refcount
+  let internalCmdId = -2;
   const lastCommands = new Map<string, RelayCommandObservation>();
   const mainCreateQueues = new Map<string, Promise<void>>();
   let closed = false;
+
+  const sealKey = (profileId: string, targetId: string): string => `${profileId}\0${targetId}`;
+  const isSealed = (profileId: string, targetId: string): boolean => (sealedTargets.get(sealKey(profileId, targetId)) ?? 0) > 0;
 
   function serializeMainCreate(profileId: string, fn: () => Promise<void>): Promise<void> {
     const prev = mainCreateQueues.get(profileId) ?? Promise.resolve();
@@ -128,6 +152,10 @@ export function createRelay(opts: RelayOptions): CdpRelay {
     let downstream: WebSocket | null = null;
     const sessionTargets = new Map<string, string>();
     const pendingAttach = new Map<number, string>();
+    const pending = new Map<number, { targetId: string; sessionId?: string }>();
+    const discarded = new Set<number>();
+    const internalReplies = new Map<number, (error?: string) => void>();
+    const sessionParents = new Map<string, string>();
     const pendingChildCreate = new Map<number, string>();
     const hiddenSessions = new Set<string>();
     let queue = Promise.resolve();
@@ -138,12 +166,12 @@ export function createRelay(opts: RelayOptions): CdpRelay {
       if (disconnected) return;
       disconnected = true;
       connections.delete(disconnect);
+      for (const settle of internalReplies.values()) settle();
       if (upstream.readyState !== WebSocket.CLOSED) upstream.terminate();
       if (downstream) downstream.terminate();
       else rejectSocket(socket, '503 Service Unavailable');
     };
 
-    connections.set(disconnect, profileId);
     socket.once('close', disconnect);
     socket.once('error', disconnect);
     upstream.once('close', disconnect);
@@ -159,6 +187,40 @@ export function createRelay(opts: RelayOptions): CdpRelay {
         if (err) disconnect();
       });
     };
+
+    connections.set(disconnect, {
+      profileId,
+      callerId,
+      sessionTargets,
+      hiddenSessions,
+      disconnect,
+      detach: (sessionId) => new Promise<void>((resolve, reject) => {
+        const id = internalCmdId--;
+        const settle = (error?: string): void => {
+          clearTimeout(timer);
+          internalReplies.delete(id);
+          if (error && !/session with given id not found/i.test(error)) reject(new Error(error));
+          else resolve();
+        };
+        const timer = setTimeout(() => settle('Chrome detach timed out'), 2_000);
+        internalReplies.set(id, settle);
+        const parent = sessionParents.get(sessionId);
+        send(upstream, JSON.stringify({
+          id, method: 'Target.detachFromTarget', params: { sessionId },
+          ...(parent ? { sessionId: parent } : {}),
+        }));
+      }),
+      rejectPending: (targetId) => {
+        for (const [id, cmd] of pending) {
+          if (cmd.targetId !== targetId) continue;
+          reply({ id, sessionId: cmd.sessionId }, 'Target was transferred');
+          pending.delete(id);
+          discarded.add(id);
+        }
+      },
+      emitDownstream: (m) => send(downstream, JSON.stringify(m)),
+      hasPending: (targetId) => [...pending.values()].some((cmd) => cmd.targetId === targetId),
+    });
 
     const reply = (msg: { id?: number; sessionId?: string }, error: string | null, result: Record<string, unknown> = {}): void => {
       if (msg.id === undefined) return;
@@ -187,16 +249,19 @@ export function createRelay(opts: RelayOptions): CdpRelay {
       const method = msg.method;
       if (typeof method !== 'string') return reply(msg, 'CDP method required');
       const params = (msg.params ??= {});
-      const obs: RelayCommandObservation = { profileId, callerId, method, at: Date.now() };
-      lastCommands.set(profileId, obs);
-      opts.onCommand?.(obs);
-
       const targetId = typeof params.targetId === 'string' ? params.targetId : msg.sessionId ? sessionTargets.get(msg.sessionId) : undefined;
+      const obs: RelayCommandObservation = {
+        profileId,
+        callerId,
+        method,
+        ...(targetId ? { targetId } : {}),
+        at: Date.now(),
+      };
+      if (targetId && isSealed(profileId, targetId) && method !== 'Target.detachFromTarget') {
+        return reply(msg, 'Target is being transferred');
+      }
       if (!visible(targetId) || (msg.sessionId && hiddenSessions.has(msg.sessionId))) {
         return reply(msg, 'Target is unavailable');
-      }
-      if (targetId) {
-        cur.onCommandTarget?.(callerId, targetId);
       }
       if (method === 'Target.sendMessageToTarget') {
         return reply(msg, 'Use flattened CDP sessions');
@@ -204,14 +269,21 @@ export function createRelay(opts: RelayOptions): CdpRelay {
       if (method === 'Browser.close' || method === 'Browser.crash') {
         return reply(msg, 'Browser lifecycle is managed by the server');
       }
-      if (
-        cur.userControl &&
-        method.startsWith('Input.') &&
-        !(method === 'Input.dispatchMouseEvent' && params.type === 'mouseReleased') &&
-        !(method === 'Input.dispatchKeyEvent' && params.type === 'keyUp')
-      ) {
+      const isPauseBlocked =
+        (method.startsWith('Input.') &&
+          !(method === 'Input.dispatchMouseEvent' && params.type === 'mouseReleased') &&
+          !(method === 'Input.dispatchKeyEvent' && params.type === 'keyUp') &&
+          !(method === 'Input.dispatchTouchEvent' && (params.type === 'touchEnd' || params.type === 'touchCancel'))) ||
+        method === 'Page.navigate' ||
+        method === 'Page.reload' ||
+        method === 'Page.navigateToHistoryEntry' ||
+        method === 'Target.closeTarget';
+      if (targetId && isPauseBlocked && cur.isPaused?.(targetId)) {
         return reply(msg, 'The user is operating the browser');
       }
+      lastCommands.set(profileId, obs);
+      opts.onCommand?.(obs);
+      if (targetId) cur.onCommandTarget?.(callerId, targetId);
       if (OVERRIDES.has(method) && !(cur.headless && method === 'Emulation.setDeviceMetricsOverride')) {
         return reply(msg, null);
       }
@@ -236,28 +308,32 @@ export function createRelay(opts: RelayOptions): CdpRelay {
       if (method === 'Target.attachToTarget' && typeof targetId === 'string' && typeof msg.id === 'number') {
         pendingAttach.set(msg.id, targetId);
       }
+      if (targetId && typeof msg.id === 'number') pending.set(msg.id, { targetId, sessionId: msg.sessionId });
       send(upstream, JSON.stringify(msg), binary);
     };
 
     upstream.on('message', (data, binary) => {
       if (!downstream || disconnected) return;
-      const len = Buffer.isBuffer(data) ? data.length : Array.isArray(data) ? data.reduce((a, b) => a + b.length, 0) : data.byteLength;
-      if (len > INSPECT_LIMIT) {
-        send(downstream, data, binary);
-        return;
-      }
       let msg: {
         id?: number;
         method?: string;
         sessionId?: string;
         params?: Record<string, unknown>;
         result?: Record<string, unknown>;
+        error?: { message?: string };
       };
       try {
         msg = JSON.parse(String(data)) as typeof msg;
       } catch {
         disconnect();
         return;
+      }
+      if (typeof msg.id === 'number') {
+        if (msg.id < 0) {
+          internalReplies.get(msg.id)?.(msg.error?.message);
+          return;
+        }
+        pending.delete(msg.id);
       }
       const params = msg.params;
       const targetInfo = (params?.targetInfo ?? msg.result?.targetInfo) as Record<string, unknown> | undefined;
@@ -271,8 +347,17 @@ export function createRelay(opts: RelayOptions): CdpRelay {
       if (typeof msg.id === 'number' && pendingAttach.has(msg.id)) {
         const attached = pendingAttach.get(msg.id)!;
         pendingAttach.delete(msg.id);
-        if (typeof msg.result?.sessionId === 'string') sessionTargets.set(msg.result.sessionId, attached);
+        if (typeof msg.result?.sessionId === 'string') {
+          const sid = msg.result.sessionId;
+          if (discarded.has(msg.id) || !visible(attached)) {
+            hiddenSessions.add(sid);
+            send(upstream, JSON.stringify({ id: internalCmdId--, method: 'Target.detachFromTarget', params: { sessionId: sid } }));
+          } else {
+            sessionTargets.set(sid, attached);
+          }
+        }
       }
+      if (typeof msg.id === 'number' && discarded.delete(msg.id)) return;
       if (typeof msg.id === 'number' && pendingChildCreate.has(msg.id)) {
         const createdUrl = pendingChildCreate.get(msg.id) ?? '';
         pendingChildCreate.delete(msg.id);
@@ -288,21 +373,22 @@ export function createRelay(opts: RelayOptions): CdpRelay {
       ) {
         const tid = typeof targetInfo.targetId === 'string' ? targetInfo.targetId : undefined;
         const openerId = typeof targetInfo.openerId === 'string' && targetInfo.openerId ? targetInfo.openerId : undefined;
-        if (tid && openerId) {
+        if (tid && (targetInfo.type === undefined || targetInfo.type === 'page')) {
           try {
-            currentProfile().onTargetInherited?.(tid, openerId, typeof targetInfo.url === 'string' ? targetInfo.url : undefined);
+            currentProfile().onTargetSeen?.(tid, openerId, typeof targetInfo.url === 'string' ? targetInfo.url : undefined);
           } catch { /* ignore */ }
         }
       }
       if (msg.method === 'Target.attachedToTarget' && typeof params?.sessionId === 'string' && targetInfo) {
         const tid = typeof targetInfo.targetId === 'string' ? targetInfo.targetId : undefined;
         if (tid) sessionTargets.set(params.sessionId, tid);
+        if (msg.sessionId) sessionParents.set(params.sessionId, msg.sessionId);
         if (!visible(tid, targetInfo)) {
           hiddenSessions.add(params.sessionId);
           send(
             upstream,
             JSON.stringify({
-              id: -1,
+              id: internalCmdId--,
               method: 'Target.detachFromTarget',
               params: { sessionId: params.sessionId },
               ...(msg.sessionId ? { sessionId: msg.sessionId } : {}),
@@ -311,9 +397,9 @@ export function createRelay(opts: RelayOptions): CdpRelay {
           return;
         }
       }
-      if (msg.id === -1) return;
       if (msg.method === 'Target.detachedFromTarget' && typeof params?.sessionId === 'string') {
         sessionTargets.delete(params.sessionId);
+        sessionParents.delete(params.sessionId);
         if (hiddenSessions.delete(params.sessionId)) return;
       }
       if (!visible(targetId, targetInfo) || (msg.sessionId && hiddenSessions.has(msg.sessionId))) return;
@@ -355,15 +441,67 @@ export function createRelay(opts: RelayOptions): CdpRelay {
     lastCommand(profileId: string) {
       return lastCommands.get(profileId) ?? null;
     },
+    hasCaller(profileId: string, callerId: string) {
+      for (const c of connections.values()) {
+        if (c.profileId === profileId && c.callerId === callerId) return true;
+      }
+      return false;
+    },
+    async sealTarget(profileId: string, targetId: string, timeoutMs = 2_000) {
+      const key = sealKey(profileId, targetId);
+      sealedTargets.set(key, (sealedTargets.get(key) ?? 0) + 1);
+      let released = false;
+      const unseal = (): void => {
+        if (released) return;
+        released = true;
+        const n = (sealedTargets.get(key) ?? 1) - 1;
+        if (n <= 0) sealedTargets.delete(key);
+        else sealedTargets.set(key, n);
+      };
+      const deadline = Date.now() + timeoutMs;
+      while ([...connections.values()].some((c) => c.profileId === profileId && c.hasPending(targetId))) {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) break;
+        await new Promise<void>((resolve) => setTimeout(resolve, Math.min(10, remaining)));
+      }
+      // 先唤醒可能阻塞在旧指令上的守护进程，之后的 tab / close 才能执行。
+      for (const c of connections.values()) {
+        if (c.profileId === profileId) c.rejectPending(targetId);
+      }
+      return unseal;
+    },
+    async notifyTransfer(profileId: string, targetInfo: Record<string, unknown>, fromCaller: string, toCaller: string) {
+      const tid = typeof targetInfo.targetId === 'string' ? targetInfo.targetId : '';
+      if (!tid) return;
+      const detaches: Promise<void>[] = [];
+      for (const c of connections.values()) {
+        if (c.profileId !== profileId || c.callerId !== fromCaller) continue;
+        c.rejectPending(tid);
+        for (const [sid, mappedTid] of [...c.sessionTargets.entries()]) {
+          if (mappedTid !== tid) continue;
+          c.sessionTargets.delete(sid);
+          c.hiddenSessions.add(sid);
+          c.emitDownstream({ method: 'Target.detachedFromTarget', params: { sessionId: sid, targetId: tid } });
+          detaches.push(c.detach(sid));
+        }
+        c.emitDownstream({ method: 'Target.targetDestroyed', params: { targetId: tid } });
+      }
+      await Promise.all(detaches);
+      for (const c of connections.values()) {
+        if (c.profileId !== profileId || c.callerId !== toCaller) continue;
+        c.emitDownstream({ method: 'Target.targetCreated', params: { targetInfo } });
+      }
+    },
     disconnectProfile(profileId: string) {
-      for (const [disc, pid] of [...connections.entries()]) {
-        if (pid === profileId) disc();
+      for (const [disc, rec] of [...connections.entries()]) {
+        if (rec.profileId === profileId) disc();
       }
     },
     close() {
       closed = true;
       for (const disc of [...connections.keys()]) disc();
       connections.clear();
+      sealedTargets.clear();
       wss.close();
     },
   };

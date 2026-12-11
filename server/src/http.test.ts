@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import zlib from 'node:zlib';
 import { WebSocket } from 'ws';
 import { createHandler, parseRange, parseVideoTime, sendJsonMaybeGzip, ttsAudioContentType } from './http.js';
@@ -13,6 +13,7 @@ import { PlatformGate } from './video/gate.js';
 import type { BrowserCookie, BrowserManager } from './browser/manager.js';
 import type { VideoJobView, VideoSettings, VideoStatus } from '@cosyee/shared';
 import { DEFAULT_SUBAGENTS, DEFAULT_VIDEO_SETTINGS } from '@cosyee/shared';
+import { registerBrowserCaller, unregisterBrowserCaller } from './browser/caller.js';
 import { createLoginStates } from './browser/loginState.js';
 import { type Command, revealFileCommand } from './reveal.js';
 import { type RunningServer, startServer } from './server.js';
@@ -1231,6 +1232,56 @@ describe('视频理解路由与 Agent 令牌范围', () => {
       expect(cleared).toBe(1);
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('浏览器 tabs 路由验证代理令牌并隔离面板移交权限', async () => {
+    const auth = { 'x-cosyee-token': 'panel-test' };
+    const agent = { 'x-cosyee-agent-token': 'agent-test' };
+    const targetId = 'A'.repeat(32);
+    const to = 'tabs-test-recipient';
+    registerBrowserCaller({ caller: to, kind: 'delegate', label: '接收方', conversationId: 'tabs-conv' });
+    const setOwner = vi.fn(async () => {});
+    const closeTab = vi.fn(async () => {});
+    const agentListTabs = vi.fn(async () => []);
+    const handoff = vi.fn(async () => ({ targetId, from: 'main', to, changed: true, bound: false }));
+    const agentViewTab = vi.fn(async () => ({ targetId, mode: 'text', content: 'page' }));
+    let port = 0;
+    const handler = createHandler({
+      port: () => port, version: '0.0.0', webDist: null, authToken: auth['x-cosyee-token'], agentToken: agent['x-cosyee-agent-token'],
+      browser: { session: () => ({ setOwner, closeTab, agentListTabs, handoff, agentViewTab }) },
+    } as unknown as HttpDeps);
+    const httpServer = http.createServer((req, res) => void handler(req, res));
+    await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', resolve));
+    port = (httpServer.address() as { port: number }).port;
+    const get = (p: string, headers?: Record<string, string>) => fetch(`http://127.0.0.1:${port}/api/browser/${p}`, { headers });
+    const post = (p: string, headers: Record<string, string>, body: object) =>
+      fetch(`http://127.0.0.1:${port}/api/browser/${p}`, {
+        method: 'POST', headers: { ...headers, 'content-type': 'application/json' }, body: JSON.stringify(body),
+      });
+    try {
+      expect((await get('agent/tabs')).status).toBe(403);
+      expect((await get('agent/tabs', auth)).status).toBe(403);
+      expect((await get('agent/tabs', { 'x-cosyee-agent-token': 'wrong' })).status).toBe(403);
+      expect(await (await get('agent/tabs', agent)).json()).toEqual({ profile: 'default', caller: 'main', tabs: [] });
+      expect(agentListTabs).toHaveBeenCalledWith('main');
+      expect((await post('tab', { ...auth, ...agent }, { action: 'give', targetId, to })).status).toBe(403);
+      const give = await (await post('agent/tabs/give', agent, { targetId, to: 'tabs-conv' })).json();
+      expect(give).toMatchObject({ ok: true, targetId, to, bound: false, hint: expect.stringContaining(`cosyee-browser tab ${targetId}`) });
+      expect(handoff).toHaveBeenLastCalledWith(targetId, to, 'main', { action: 'give', viaAgent: true });
+      expect((await post('agent/tabs/take', agent, { targetId })).status).toBe(200);
+      expect(handoff).toHaveBeenLastCalledWith(targetId, 'main', 'main', { action: 'take', viaAgent: true });
+      expect((await post('tab', auth, { action: 'give', targetId, to })).status).toBe(200);
+      expect(handoff).toHaveBeenLastCalledWith(targetId, to, 'main', { action: 'give' });
+      expect((await post('tab', auth, { action: 'close', targetId })).status).toBe(200);
+      expect(closeTab).toHaveBeenCalledWith(targetId);
+      expect((await post('control', auth, { targetId, owner: 'user' })).status).toBe(200);
+      expect(setOwner).toHaveBeenCalledWith('user', targetId);
+      expect((await post('agent/tabs/view', agent, { targetId })).status).toBe(200);
+      expect(agentViewTab).toHaveBeenCalledWith('main', targetId, 'text', undefined);
+    } finally {
+      unregisterBrowserCaller(to);
+      await new Promise<void>((resolve) => httpServer.close(() => resolve()));
     }
   });
 

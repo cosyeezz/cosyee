@@ -108,6 +108,60 @@ describe('TabOwnership', () => {
     expect(o.currentOf(USER_BROWSER_CALLER)).toBe(T2);
   });
 
+  it('见过的弹窗移交给用户后，重启前后均不再继承代理归属', () => {
+    const filePath = path.join(dir, 'agent-popup.json');
+    const o = new TabOwnership({ filePath });
+    o.claim(T1, 'agent');
+    o.inherit(POP1, T1);
+    o.transfer(POP1, USER_BROWSER_CALLER);
+    const targets = [{ targetId: T1 }, { targetId: POP1, openerId: T1 }];
+    o.inheritFromTargets(targets);
+    expect(o.ownerOf(POP1)).toBe(USER_BROWSER_CALLER);
+    o.saveSync();
+    const restored = new TabOwnership({ filePath });
+    restored.load();
+    restored.inheritFromTargets(targets);
+    expect(restored.ownerOf(POP1)).toBe(USER_BROWSER_CALLER);
+    restored.forget(POP1);
+    expect(restored.hasSeen(POP1)).toBe(false);
+    restored.dispose();
+  });
+
+  it('用户页签移交给代理后，旧用户弹窗重启前后仍归用户', () => {
+    const filePath = path.join(dir, 'user-popup.json');
+    const o = new TabOwnership({ filePath });
+    const targets = [{ targetId: T1 }, { targetId: POP1, openerId: T1 }];
+    o.inheritFromTargets(targets);
+    o.transfer(T1, 'agent');
+    o.inheritFromTargets(targets);
+    expect(o.ownerOf(POP1)).toBe(USER_BROWSER_CALLER);
+    o.saveSync();
+    const restored = new TabOwnership({ filePath });
+    restored.load();
+    restored.inheritFromTargets(targets);
+    expect(restored.ownerOf(POP1)).toBe(USER_BROWSER_CALLER);
+    restored.prune(new Set([T1]));
+    expect(restored.hasSeen(POP1)).toBe(false);
+    restored.dispose();
+  });
+
+  it('旧快照不删除后来 claim、inherit 或 transfer 的记录与已见状态', () => {
+    const o = new TabOwnership();
+    o.claim(T1, 'agent');
+    o.claim(T2, 'agent');
+    o.markSeen(POP3);
+    const revision = o.snapshotRevision();
+    o.claim(T3, 'agent');
+    o.inherit(POP1, T3);
+    o.transfer(T2, 'main');
+    o.prune(new Set(), revision);
+    expect(o.hasSeen(T1)).toBe(false);
+    expect(o.hasSeen(POP3)).toBe(false);
+    expect(o.hasSeen(T2)).toBe(true);
+    expect(o.ownerOf(T3)).toBe('agent');
+    expect(o.ownerOf(POP1)).toBe('agent');
+  });
+
   it('落盘恢复：同一 Chrome 实例按 targetId 完整恢复，换新 Chrome 仅保留主会话网址清单（最多 5 条 http/https）', () => {
     const file = path.join(dir, 'owners', 'default.json');
     const sA = sessionCallerOf('session-a');

@@ -27,6 +27,8 @@ export interface BrowserSessionLookup {
   titleOf: (sessionId: string) => string;
   /** 可选：列举已知主会话 id，供重启后按 caller 查主会话或按 sessionId 反查 caller */
   sessionIds?: () => Iterable<string>;
+  /** 可选：列举正在运行（有活进程）的主会话 id，供面板「移交给…」列表使用，避免列出大量历史会话 */
+  liveSessionIds?: () => Iterable<string>;
 }
 
 const SESSION_CALLER_RE = /^s[0-9a-f]{14}$/;
@@ -57,7 +59,12 @@ export function newProcessCaller(): string {
   return `p${crypto.randomBytes(5).toString('hex')}`;
 }
 
-const callerRegistry = new Map<string, BrowserCallerInfo>();
+interface CallerEntry {
+  info: BrowserCallerInfo;
+  token: symbol;
+}
+
+const callerRegistry = new Map<string, CallerEntry>();
 let sessionLookup: BrowserSessionLookup | null = null;
 
 /** server 启动时注入主会话标题与会话列表查询函数，避免标题缓存过时 */
@@ -65,17 +72,26 @@ export function setBrowserSessionLookup(lookup: BrowserSessionLookup | null): vo
   sessionLookup = lookup;
 }
 
-/** 登记调用方信息（同 caller 重复登记会覆盖并移至最新） */
-export function registerBrowserCaller(info: BrowserCallerInfo): void {
-  if (!info.caller) return;
+/** 登记调用方信息（同 caller 重复登记会覆盖并移至最新），返回本次登记的凭据供注销时核对代次 */
+export function registerBrowserCaller(info: BrowserCallerInfo): symbol {
+  const token = Symbol(info.caller || 'caller');
+  if (!info.caller) return token;
   callerRegistry.delete(info.caller);
-  callerRegistry.set(info.caller, { ...info });
+  callerRegistry.set(info.caller, { info: { ...info }, token });
+  return token;
 }
 
-/** 注销调用方信息 */
-export function unregisterBrowserCaller(caller: string | undefined): void {
-  if (!caller) return;
-  callerRegistry.delete(caller);
+export function isBrowserCallerRegistration(caller: string, token?: symbol): boolean {
+  return token !== undefined && callerRegistry.get(caller)?.token === token;
+}
+
+/** 注销调用方信息；传入 token 时只注销对应那次登记，避免旧一代误清新一代 */
+export function unregisterBrowserCaller(caller: string | undefined, token?: symbol): boolean {
+  if (!caller) return false;
+  if (token !== undefined) {
+    if (!isBrowserCallerRegistration(caller, token)) return false;
+  }
+  return callerRegistry.delete(caller);
 }
 
 /** 仅测试清理用：清空所有已登记的调用方信息 */
@@ -98,8 +114,9 @@ export function browserCallerInfo(caller: string): BrowserCallerInfo | null {
   if (caller === USER_BROWSER_CALLER) {
     return { caller: USER_BROWSER_CALLER, kind: 'user', label: '用户' };
   }
-  const reg = callerRegistry.get(caller);
-  if (reg) {
+  const entry = callerRegistry.get(caller);
+  if (entry) {
+    const reg = entry.info;
     if (reg.kind === 'session' && reg.sessionId) {
       return { ...reg, label: resolveSessionTitle(reg.sessionId, reg.label) };
     }
@@ -128,7 +145,7 @@ export function findBrowserCaller(id: string): string | null {
   // 1. 委派 conversationId 匹配：同一任务有进程级 caller 覆盖登记时，取最新登记的那个
   let convMatch: string | null = null;
   let sessionMatch: string | null = null;
-  for (const info of callerRegistry.values()) {
+  for (const { info } of callerRegistry.values()) {
     if (info.conversationId === id) convMatch = info.caller;
     if (info.kind === 'session' && info.sessionId === id) sessionMatch = info.caller;
   }
@@ -153,7 +170,7 @@ export function findBrowserCaller(id: string): string | null {
 /** 列出当前已知的全部调用方（含注入查询里尚未显式登记的主会话） */
 export function listBrowserCallers(): BrowserCallerInfo[] {
   const out = new Map<string, BrowserCallerInfo>();
-  for (const [caller, info] of callerRegistry) {
+  for (const [caller, { info }] of callerRegistry) {
     if (info.kind === 'session' && info.sessionId) {
       out.set(caller, { ...info, label: resolveSessionTitle(info.sessionId, info.label) });
     } else {
@@ -179,6 +196,69 @@ export function listBrowserCallers(): BrowserCallerInfo[] {
   return [...out.values()];
 }
 
+/** 列出面板可移交目标：用户 + 正在运行的主会话 + 活跃委派子代理（不列历史会话） */
+export function listTransferTargets(): BrowserCallerInfo[] {
+  const out = new Map<string, BrowserCallerInfo>();
+  out.set(USER_BROWSER_CALLER, { caller: USER_BROWSER_CALLER, kind: 'user', label: '用户' });
+
+  const liveSessions = sessionLookup?.liveSessionIds ? new Set<string>(sessionLookup.liveSessionIds()) : null;
+  if (liveSessions) {
+    for (const sid of liveSessions) {
+      if (!sid) continue;
+      const caller = sessionCallerOf(sid);
+      const reg = callerRegistry.get(caller)?.info;
+      out.set(caller, {
+        caller,
+        kind: 'session',
+        sessionId: sid,
+        label: resolveSessionTitle(sid, reg?.label),
+      });
+    }
+  }
+
+  // 活跃委派按 conversationId 去重（同一委派同时登记任务级和进程级 caller 时保留最新登记的那个）
+  const delegatesByConv = new Map<string, BrowserCallerInfo>();
+  const delegatesNoConv: BrowserCallerInfo[] = [];
+
+  for (const [caller, { info }] of callerRegistry) {
+    if (info.kind === 'session') {
+      if (liveSessions && info.sessionId && !liveSessions.has(info.sessionId)) continue;
+      if (!out.has(caller)) {
+        out.set(caller, {
+          ...info,
+          label: info.sessionId ? resolveSessionTitle(info.sessionId, info.label) : info.label,
+        });
+      }
+    } else if (info.kind === 'delegate') {
+      if (info.conversationId) {
+        delegatesByConv.set(info.conversationId, { ...info });
+      } else {
+        delegatesNoConv.push({ ...info });
+      }
+    }
+  }
+
+  for (const d of delegatesByConv.values()) out.set(d.caller, d);
+  for (const d of delegatesNoConv) out.set(d.caller, d);
+  return [...out.values()];
+}
+
+/** 把命令或面板里的目标参数解析为 caller（支持 user/main、parent、sessionId、conversationId、原始 caller） */
+export function resolveTransferTarget(rawTarget: string, actorCaller?: string): string | null {
+  const t = rawTarget.trim();
+  if (!t) return null;
+  if (t === 'user' || t === USER_BROWSER_CALLER) return USER_BROWSER_CALLER;
+  if (t === 'parent') {
+    if (!actorCaller) return null;
+    const actor = browserCallerInfo(actorCaller);
+    return actor?.parentCaller ?? null;
+  }
+  const byId = findBrowserCaller(t);
+  if (byId) return byId;
+  if (browserCallerInfo(t)) return t;
+  return null;
+}
+
 let releaser: ((caller: string) => void | Promise<void>) | null = null;
 
 /** server 启动时接上浏览器管理器；委派任务一轮运行结束时据此关掉该调用方的标签页和会话 */
@@ -186,18 +266,24 @@ export function setBrowserCallerReleaser(fn: ((caller: string) => void | Promise
   releaser = fn;
 }
 
-/** 释放一个调用方的浏览器会话（尽力而为，永不抛错） */
-export function releaseBrowserCaller(taskId: string | undefined): void {
+/** 释放一个调用方的浏览器会话（尽力而为，永不抛错；若 releaser 异步则返回 Promise，便于调用方在释放后再注销登记） */
+export function releaseBrowserCaller(taskId: string | undefined): Promise<void> | void {
   if (!taskId || !releaser) return;
   try {
-    void Promise.resolve(releaser(browserCallerOf(taskId))).catch(() => { /* 清理失败：空闲 1 小时后自己退出 */ });
+    const res = releaser(browserCallerOf(taskId));
+    if (res && typeof (res as PromiseLike<void>).then === 'function') {
+      return Promise.resolve(res).catch(() => { /* 清理失败：空闲 1 小时后自己退出 */ });
+    }
   } catch { /* ignore */ }
 }
 
 /** 释放一个已经是调用方标识的会话（进程级 caller：不再做 taskId 清洗；永不抛错） */
-export function releaseBrowserCallerId(caller: string | undefined): void {
+export function releaseBrowserCallerId(caller: string | undefined): Promise<void> | void {
   if (!caller || !releaser) return;
   try {
-    void Promise.resolve(releaser(caller)).catch(() => { /* 清理失败：空闲 1 小时后自己退出 */ });
+    const res = releaser(caller);
+    if (res && typeof (res as PromiseLike<void>).then === 'function') {
+      return Promise.resolve(res).catch(() => { /* 清理失败：空闲 1 小时后自己退出 */ });
+    }
   } catch { /* ignore */ }
 }

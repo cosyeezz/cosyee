@@ -3878,7 +3878,7 @@ export function MainApp() {
       )}
       {browserOpen && (
         <Suspense fallback={null}>
-          <BrowserPanel onClose={closeBrowser} onPick={onBrowserPick} link={browserLink} onPopout={browserBridge ? popOut : undefined} remote={!!boot?.remote} toggleSeq={browserToggle} />
+          <BrowserPanel sessionId={activeSessionId} onClose={closeBrowser} onPick={onBrowserPick} link={browserLink} onPopout={browserBridge ? popOut : undefined} remote={!!boot?.remote} toggleSeq={browserToggle} />
         </Suspense>
       )}
       {evolveOpen && (

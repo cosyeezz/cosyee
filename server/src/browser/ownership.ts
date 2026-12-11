@@ -32,6 +32,7 @@ interface PersistedOwners {
   tabs: Record<string, TabRecord>;
   current: Record<string, string>;
   sessionUrls: Record<string, string[]>;
+  seen?: string[];
 }
 
 /** 只有 http/https 网址允许在 Chrome 重启后为主会话重建 */
@@ -46,6 +47,9 @@ export class TabOwnership {
   private tabs = new Map<string, TabRecord>();
   private current = new Map<string, string>();
   private sessionUrls = new Map<string, string[]>();
+  /** 已经见过的 targetId 集合：弹窗继承只作用于从未见过的 targetId，避免移交后被轮询误判回原主人 */
+  private seen = new Map<string, number>();
+  private revision = 0;
   private saveTimer: NodeJS.Timeout | null = null;
 
   constructor(opts: TabOwnershipOptions = {}) {
@@ -69,9 +73,26 @@ export class TabOwnership {
     return this.tabs.has(targetId);
   }
 
+  snapshotRevision(): number {
+    return this.revision;
+  }
+
+  /** 标记页签已见过（不改变归属）；已见过的页签后续不再触发按 openerId 继承 */
+  markSeen(targetId: string): void {
+    if (!targetId || this.seen.has(targetId)) return;
+    this.seen.set(targetId, ++this.revision);
+    this.scheduleSave();
+  }
+
+  /** 是否已见过该页签 */
+  hasSeen(targetId: string): boolean {
+    return this.seen.has(targetId);
+  }
+
   /** 登记新页签归属 */
   claim(targetId: string, owner: string, url = ''): void {
     if (!targetId || !owner) return;
+    this.seen.set(targetId, ++this.revision);
     if (owner === USER_BROWSER_CALLER) {
       this.tabs.delete(targetId);
       this.current.set(USER_BROWSER_CALLER, targetId);
@@ -83,13 +104,28 @@ export class TabOwnership {
     this.scheduleSave();
   }
 
-  /** 弹窗按 openerId 继承归属；已有归属或 opener 归用户时不变动；返回继承后的 owner（归用户或未继承时返回 null） */
+  /** 弹窗按 openerId 继承归属；只对从未见过的 targetId 继承；已有归属或已见过时不变动；返回继承后的 owner（归用户或未继承时返回 null） */
   inherit(targetId: string, openerId: string | undefined, url = ''): string | null {
-    if (!targetId || !openerId) return null;
+    if (!targetId) return null;
     const existing = this.tabs.get(targetId);
-    if (existing) return existing.owner;
+    if (existing) {
+      if (!this.seen.has(targetId)) {
+        this.seen.set(targetId, ++this.revision);
+        this.scheduleSave();
+      }
+      return existing.owner;
+    }
+    if (this.seen.has(targetId)) return null;
+    this.seen.set(targetId, ++this.revision);
+    if (!openerId) {
+      this.scheduleSave();
+      return null;
+    }
     const parent = this.tabs.get(openerId);
-    if (!parent) return null;
+    if (!parent) {
+      this.scheduleSave();
+      return null;
+    }
     this.tabs.set(targetId, { owner: parent.owner, url });
     if (!this.current.has(parent.owner)) {
       this.current.set(parent.owner, targetId);
@@ -98,25 +134,37 @@ export class TabOwnership {
     return parent.owner;
   }
 
-  /** 按目标列表迭代补齐多级弹窗归属（弹窗里再弹窗）；返回是否有新增继承 */
+  /** 按目标列表迭代补齐多级弹窗归属（弹窗里再弹窗）；只对本次调用前从未见过的 targetId 继承；返回是否有新增继承 */
   inheritFromTargets(targets: ReadonlyArray<{ targetId: string; openerId?: string; url?: string }>): boolean {
+    const unseen = new Set<string>();
+    let seenChanged = false;
+    for (const t of targets) {
+      if (!t.targetId) continue;
+      if (!this.seen.has(t.targetId)) {
+        this.seen.set(t.targetId, ++this.revision);
+        seenChanged = true;
+        if (!this.tabs.has(t.targetId)) unseen.add(t.targetId);
+      }
+    }
     let changed = false;
-    for (let grew = true; grew; ) {
-      grew = false;
-      for (const t of targets) {
-        if (this.tabs.has(t.targetId) || !t.openerId) continue;
-        const parent = this.tabs.get(t.openerId);
-        if (parent) {
-          this.tabs.set(t.targetId, { owner: parent.owner, url: t.url ?? '' });
-          if (!this.current.has(parent.owner)) {
-            this.current.set(parent.owner, t.targetId);
+    if (unseen.size > 0) {
+      for (let grew = true; grew; ) {
+        grew = false;
+        for (const t of targets) {
+          if (!unseen.has(t.targetId) || this.tabs.has(t.targetId) || !t.openerId) continue;
+          const parent = this.tabs.get(t.openerId);
+          if (parent) {
+            this.tabs.set(t.targetId, { owner: parent.owner, url: t.url ?? '' });
+            if (!this.current.has(parent.owner)) {
+              this.current.set(parent.owner, t.targetId);
+            }
+            grew = true;
+            changed = true;
           }
-          grew = true;
-          changed = true;
         }
       }
     }
-    if (changed) this.scheduleSave();
+    if (changed || seenChanged) this.scheduleSave();
     return changed;
   }
 
@@ -124,18 +172,19 @@ export class TabOwnership {
   transfer(
     targetId: string,
     toOwner: string,
-    opts?: { recordOrigin?: boolean; url?: string },
+    opts?: { recordOrigin?: boolean; url?: string; keepCurrent?: boolean },
   ): { from: string; to: string; origin?: string } {
     const from = this.ownerOf(targetId);
     const prev = this.tabs.get(targetId);
     const url = opts?.url ?? prev?.url ?? '';
+    this.seen.set(targetId, ++this.revision);
 
     if (toOwner === USER_BROWSER_CALLER) {
       this.tabs.delete(targetId);
       if (from !== USER_BROWSER_CALLER && this.current.get(from) === targetId) {
         this.repairCurrent(from);
       }
-      this.current.set(USER_BROWSER_CALLER, targetId);
+      if (!opts?.keepCurrent) this.current.set(USER_BROWSER_CALLER, targetId);
       this.scheduleSave();
       return { from, to: USER_BROWSER_CALLER };
     }
@@ -145,9 +194,38 @@ export class TabOwnership {
     if (from !== toOwner && this.current.get(from) === targetId) {
       this.repairCurrent(from);
     }
-    this.current.set(toOwner, targetId);
+    if (!opts?.keepCurrent) this.current.set(toOwner, targetId);
     this.scheduleSave();
     return { from, to: toOwner, ...(origin ? { origin } : {}) };
+  }
+
+  /** 恢复移交失败前的单条页签归属记录（含 origin） */
+  restoreRecord(targetId: string, prev: TabRecord | null, currents?: {
+    from: string; fromCurrent: string | null; to: string; toCurrent: string | null;
+  }): void {
+    if (!targetId) return;
+    this.seen.set(targetId, ++this.revision);
+    const cur = this.tabs.get(targetId);
+    if (!prev) {
+      this.tabs.delete(targetId);
+      if (cur && this.current.get(cur.owner) === targetId) {
+        this.repairCurrent(cur.owner);
+      }
+      this.current.set(USER_BROWSER_CALLER, targetId);
+    } else {
+      this.tabs.set(targetId, { ...prev });
+      if (cur && cur.owner !== prev.owner && this.current.get(cur.owner) === targetId) {
+        this.repairCurrent(cur.owner);
+      }
+      this.current.set(prev.owner, targetId);
+    }
+    if (currents) {
+      for (const [owner, current] of [[currents.from, currents.fromCurrent], [currents.to, currents.toCurrent]] as const) {
+        if (current) this.current.set(owner, current);
+        else this.current.delete(owner);
+      }
+    }
+    this.scheduleSave();
   }
 
   /** 更新调用方的当前页（中转每条带 targetId 的命令调用：无变化时纯内存 O(1) 返回，不触发写盘） */
@@ -155,6 +233,10 @@ export class TabOwnership {
     if (!caller || !targetId) return;
     if (this.ownerOf(targetId) !== caller) return;
     let changed = false;
+    if (!this.seen.has(targetId)) {
+      this.seen.set(targetId, ++this.revision);
+      changed = true;
+    }
     if (this.current.get(caller) !== targetId) {
       this.current.set(caller, targetId);
       changed = true;
@@ -239,6 +321,9 @@ export class TabOwnership {
         this.repairCurrent(rec.owner);
       }
     }
+    if (this.seen.delete(targetId)) {
+      changed = true;
+    }
     if (this.current.get(USER_BROWSER_CALLER) === targetId) {
       this.current.delete(USER_BROWSER_CALLER);
       changed = true;
@@ -248,25 +333,31 @@ export class TabOwnership {
   }
 
   /** 按当前存活的 targetId 集合清理已消失的页签，返回被移除的 targetId 列表 */
-  prune(liveTargetIds: ReadonlySet<string>): string[] {
+  prune(liveTargetIds: ReadonlySet<string>, revision = this.revision): string[] {
+    const missing = (tid: string): boolean => !liveTargetIds.has(tid) && (this.seen.get(tid) ?? 0) <= revision;
     const removed: string[] = [];
     const affectedOwners = new Set<string>();
     for (const [tid, rec] of [...this.tabs.entries()]) {
-      if (!liveTargetIds.has(tid)) {
+      if (missing(tid)) {
         this.tabs.delete(tid);
         removed.push(tid);
         affectedOwners.add(rec.owner);
+      }
+    }
+    let seenRemoved = false;
+    const mainCur = this.current.get(USER_BROWSER_CALLER);
+    if (mainCur && missing(mainCur)) this.current.delete(USER_BROWSER_CALLER);
+    for (const tid of this.seen.keys()) {
+      if (missing(tid)) {
+        this.seen.delete(tid);
+        seenRemoved = true;
       }
     }
     for (const owner of affectedOwners) {
       const cur = this.current.get(owner);
       if (cur && !this.tabs.has(cur)) this.repairCurrent(owner);
     }
-    const mainCur = this.current.get(USER_BROWSER_CALLER);
-    if (mainCur && !liveTargetIds.has(mainCur)) {
-      this.current.delete(USER_BROWSER_CALLER);
-    }
-    if (removed.length > 0) this.scheduleSave();
+    if (removed.length > 0 || seenRemoved) this.scheduleSave();
     return removed;
   }
 
@@ -330,10 +421,11 @@ export class TabOwnership {
     if (!instanceId) return 'same';
     if (this.chromeInstanceId === instanceId) return 'same';
     const hadPrev = this.chromeInstanceId !== null || this.tabs.size > 0;
-    if (this.tabs.size > 0) {
+    if (this.tabs.size > 0 || this.seen.size > 0) {
       this.snapshotSessionUrls();
       this.tabs.clear();
       this.current.clear();
+      this.seen.clear();
     }
     this.chromeInstanceId = instanceId;
     this.saveSync();
@@ -362,6 +454,7 @@ export class TabOwnership {
     this.tabs.clear();
     this.current.clear();
     this.sessionUrls.clear();
+    this.seen.clear();
     this.chromeInstanceId = null;
     if (!this.filePath) return;
     let raw: unknown;
@@ -375,6 +468,11 @@ export class TabOwnership {
     if (typeof obj.chromeInstance === 'string' && obj.chromeInstance) {
       this.chromeInstanceId = obj.chromeInstance;
     }
+    if (Array.isArray(obj.seen)) {
+      for (const tid of obj.seen) {
+        if (typeof tid === 'string' && tid) this.seen.set(tid, ++this.revision);
+      }
+    }
     if (obj.tabs && typeof obj.tabs === 'object' && !Array.isArray(obj.tabs)) {
       for (const [tid, rec] of Object.entries(obj.tabs)) {
         if (!tid || !rec || typeof rec !== 'object') continue;
@@ -385,6 +483,7 @@ export class TabOwnership {
           ...(typeof r.origin === 'string' && r.origin ? { origin: r.origin } : {}),
           url: typeof r.url === 'string' ? r.url : '',
         });
+        this.seen.set(tid, ++this.revision);
       }
     }
     if (obj.current && typeof obj.current === 'object' && !Array.isArray(obj.current)) {
@@ -428,6 +527,7 @@ export class TabOwnership {
       tabs: Object.fromEntries(this.tabs.entries()),
       current: Object.fromEntries(this.current.entries()),
       sessionUrls: Object.fromEntries(this.sessionUrls.entries()),
+      seen: [...this.seen.keys()],
     };
     try {
       fs.mkdirSync(path.dirname(this.filePath), { recursive: true, mode: 0o700 });

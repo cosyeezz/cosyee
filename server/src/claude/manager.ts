@@ -57,7 +57,7 @@ import { delegateQuota } from '../delegate/quota.js';
 import { accountCandidates, delegateAvailability, fallbackRoute, nextChainGroup, resolveRoute, routeDefaults, routeFallbacks, routeStatus, type RouteDeps } from '../delegate/routes.js';
 import type { DelegateIndexEntry, DelegateRecorder, PersistedJob } from '../delegate/record.js';
 import { baseClaudeHome, claudeJsonPath, cosyeeHome, isExistingDir, isSafeId, isSessionUuid, normalizeDir } from '../paths.js';
-import { BROWSER_CALLER_ENV, registerBrowserCaller, sessionCallerOf } from '../browser/caller.js';
+import { BROWSER_CALLER_ENV, registerBrowserCaller, releaseBrowserCallerId, sessionCallerOf, unregisterBrowserCaller } from '../browser/caller.js';
 import type { SessionSendResult } from '../collab/sessionMsg.js';
 import type { Pins } from '../pins.js';
 import { sanitizeReplySources } from '../replies.js';
@@ -5051,6 +5051,11 @@ export class Manager {
     return this.runners.has(id);
   }
 
+  /** 本进程里所有正在运行的主会话 id */
+  liveSessionIds(): string[] {
+    return [...this.runners.keys()];
+  }
+
   /** 是否为尚未发出首条消息的新会话草稿 */
   isDraft(id: string): boolean {
     return this.drafts.has(id);
@@ -5083,6 +5088,14 @@ export class Manager {
     if (jobs) {
       jobs.forget();
       this.delegateJobs.delete(id);
+    }
+    // 会话彻底删除：释放其浏览器页签与恢复清单，再注销 caller 登记
+    const browserCaller = sessionCallerOf(id);
+    const rel = releaseBrowserCallerId(browserCaller);
+    if (rel && typeof (rel as PromiseLike<void>).then === 'function') {
+      void Promise.resolve(rel).finally(() => unregisterBrowserCaller(browserCaller));
+    } else {
+      unregisterBrowserCaller(browserCaller);
     }
     this.stops?.clear(id);
     this.dots?.setStop?.(id, null);

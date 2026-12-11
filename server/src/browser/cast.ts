@@ -42,6 +42,8 @@ export interface CastHost {
   onPanelSize?: (width: number, height: number) => void;
   onPanelGone?: () => void;
   onFrameViewport?: (width: number, height: number) => void;
+  onSessionContext?: (sessionId: string | null) => void;
+  onTargetDestroyed?: (targetId: string) => void;
 }
 
 interface TargetMeta {
@@ -302,6 +304,11 @@ export class Cast {
     return this.overrideTargetId ?? this.activeTargetId;
   }
 
+  targetMeta(targetId: string): { favicon?: string; loading: boolean } | null {
+    const t = this.targets.get(targetId);
+    return t ? { ...(t.favicon ? { favicon: t.favicon } : {}), loading: t.loading } : null;
+  }
+
   tabs(): CastTabItem[] {
     const active = this.currentTargetId();
     const out: CastTabItem[] = [];
@@ -337,21 +344,26 @@ export class Cast {
     ws.once('close', cleanup);
     ws.once('error', cleanup);
 
-    if (view === 'full') {
-      ws.on('message', (data, isBinary) => {
-        if (isBinary) return;
-        const s = String(data);
-        if (s.length > CLIENT_MSG_MAX) return;
-        let m: Record<string, unknown>;
-        try {
-          m = JSON.parse(s) as Record<string, unknown>;
-        } catch {
-          return;
-        }
-        if (!m || typeof m !== 'object') return;
+    ws.on('message', (data, isBinary) => {
+      if (isBinary) return;
+      const s = String(data);
+      if (s.length > CLIENT_MSG_MAX) return;
+      let m: Record<string, unknown>;
+      try {
+        m = JSON.parse(s) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+      if (!m || typeof m !== 'object') return;
+      if (m.type === 'session_context') {
+        const sid = typeof m.sessionId === 'string' && m.sessionId.trim() ? m.sessionId.trim() : null;
+        this.host.onSessionContext?.(sid);
+        return;
+      }
+      if (view === 'full') {
         void this.handleClientMessage(m, ws);
-      });
-    }
+      }
+    });
 
     // 立即发送当前标签列表与地址
     const list = this.tabs();
@@ -546,6 +558,7 @@ export class Cast {
     const tid = typeof params.targetId === 'string' ? params.targetId : '';
     if (!tid) return;
     this.targets.delete(tid);
+    this.host.onTargetDestroyed?.(tid);
     const opener = this.popupOpener.get(tid);
     this.popupOpener.delete(tid);
     if (this.overrideTargetId === tid) {

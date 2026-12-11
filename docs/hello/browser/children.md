@@ -1,30 +1,28 @@
 ---
 paths:
   - server/src/browser/caller.ts
-  - server/src/delegate/acpPool.ts
-  - server/src/delegate/codexAppServer.ts
-  - server/src/browser/children.ts
-  - server/src/browser/relay.ts
-  - server/src/browser/chrome.ts
-  - server/src/browser/cast.ts
+  - server/src/browser/ownership.ts
+  - server/src/browser/permissions.ts
   - server/src/browser/manager.ts
   - server/src/browser/skill.ts
+  - server/src/browser/tabView.ts
+  - server/src/delegate/jobs.ts
+  - server/src/delegate/acpPool.ts
+  - server/src/delegate/codexAppServer.ts
   - web/src/ui/browser/useBrowserStream.ts
-  - web/src/ui/browser/BrowserTabs.tsx
 ---
 
 ## 概要
 
-- 问题：并行子代理共用主会话（`--session cosyee`）的一个活动标签页和一份 @eN ref 表，按键串页、ref 互相作废；单会话加锁也不行（`batch "tab X" "press"` 都会串）。
-- 调用方标识：`caller.ts` 的 `browserCallerOf(taskId)`，taskId = 委派的 conversation_id（`BackendRunOptions.taskId`），非法字符 / 超 24 字符就哈希成 `t<14 位 hex>`；`browserCallerEnv` 生成 `COSYEE_BROWSER_CALLER`。已注入：Claude 后端（`claudeBackend.ts`）、Pi 后端（`piBackend.ts`，只注入跑委派的进程）。ACP 池（agy / codebuddy / dsh / kirocli）：每个后端进程 spawn 时生成进程级 caller（`newProcessCaller()`，`p` + 10 位 hex），注入该进程环境的 `COSYEE_BROWSER_CALLER`（`acpPool.ts`）；codebuddy / dsh / kirocli 每进程一个会话（maxPromptsPerProc=1），等同按任务隔离，agy（默认 4 个会话共进程）和同进程内并发的任务仍共享同一个 caller。Codex app-server：codex 的 shell 只继承 `shell_environment_policy`，进程环境变量到不了命令里（实测），所以进程级值用启动参数 `-c shell_environment_policy.set.COSYEE_BROWSER_CALLER="p…"` 传；另外 thread/start、thread/resume 的线程级 config 里按任务传入同名键（`browserCallerConfigParam`，实测线程级覆盖进程级），Codex 因此按任务精确隔离，进程级值只是没有 taskId 时的兜底。释放：`jobs.ts` finally 先 `releaseBrowserCaller(conversationId)`，再对池化后端用 `processFor().browserCaller` 释放进程级 caller——仅当本任务独占该进程（exclusive）才释放；ACP / Codex 进程退出或空闲回收（shutdown）时也释放。限制：Codex 的 userShell 路径已实测，模型自己发起的 shell 命令因额度耗尽未能实测，按同一策略推断；agy 同进程并发任务共享标签页。主会话不设。
-- 包装脚本与拿中转地址（`skill.ts` `wrapperScript`）：不再问主会话 `get cdp-url` 也不读 `DevToolsActivePort`。除 `profiles` / `sites` / `skills` / `install` 外，先清洗 `COSYEE_BROWSER_CALLER`（仅保留 `[A-Za-z0-9_-]`、截断 24 字符），统一向服务端请求 `GET /api/browser/agent/cdp?profile=<id>&caller=<caller>`（`x-cosyee-agent-token` 鉴权，401/403 重读 `agent-api.json` 重试一次）。只接受 `ws://127.0.0.1:*` / `ws://localhost:*` 地址，其他非 200 或连接失败以退出码 5 报错。`CALLER` 非空时 `exec $BIN --namespace cosyee --session "$SESSION-c-$CALLER" --cdp "$CDP" --pin-tab --idle-timeout 1h --input-mode human "$@"` 并在 `<数据目录>/callers/<子会话名>`（`umask 077`）登记；主会话（无 `CALLER`）走同一中转接口但不带 `--pin-tab`。
-- 用户操作期间的表现：服务端 `agentCdpUrl(caller)` 先 `waitForAiControl(30_000)`，30 秒内用户未交还控制权则返回 HTTP 409 与提示正文，包装脚本把正文输出到 stderr 并以**退出码 7**退出。对已建立的中转连接，`userControl=true` 期间中转直接拦截所有 `Input.*`（放行 `mouseReleased` / `keyUp` 防按键卡住），返回 CDP 错误 `The user is operating the browser`。
-- 独立隐藏窗口与目标隔离（`relay.ts`、`manager.ts`、`chrome.ts`）：中转路径为 `/api/browser/cdp/<token>/<profileId>/<callerId>`。子代理（`callerId !== 'main'`）调用 `Target.createTarget` 时，中转强制改写为 `{ newWindow: true, background: true }`，拿到 `targetId` 后回调 `noteRelayChildTarget` 登记到 `relayChildTargets` 与 `owned`，并调 `chrome.excludeExtraWindows()` 把非主窗口加入 Windows 助手排除列表以保持透明隐藏、不抢焦点。主会话建页前由 `beforeMainCreate` 串行激活主窗口活动标签，确保新标签落在主窗口。中转按 `canSeeTarget` 过滤 `Target.getTargets` / `Target.attachedToTarget` 等事件：主会话看不到保活页、后台页和子代理页，子代理只能看到自己的页。
-- 标签归属与面板切换查看（`children.ts`、`manager.ts`、`cast.ts`、`useBrowserStream.ts`、`BrowserTabs.tsx`）：有推流客户端时 `startChildPoll` 每 2 秒调一次 `refreshChildren`（无客户端且无活跃子代理时停表），经浏览器级 CDP `Target.getTargets` 与 `classifyOwned`（结合 `relayChildTargets`、粘性归属、`openerId` 追子代理弹窗与 `mainKeep = lastMain`）算出 `childTabs` 和 `mainTabs`，向面板广播 `cosyee_children`。前端 `mergeChildTabs` 合并主标签与子代理标签，子代理页签显示「子代理」徽标、无关闭按钮、禁中键与右键菜单。点击子代理页签走 `switchTab(targetId)`：设 `viewingChild` 并直接 `cast.setTarget(targetId)` 切换服务端 `Cast` 推流目标，不向 Chrome 发 `Target.activateTarget`；切回主标签时清 `viewingChild` 再 `Target.activateTarget`。
-- 清理（`manager.ts` `releaseCaller`）：`jobs.ts` 一轮 `backend.run` 的 finally 调 `releaseBrowserCaller(conversationId)` → `server.ts` 接的 `BrowserManager.releaseCaller` → 对该 caller 在各身份的子会话：先经浏览器级 CDP `Target.getTargets` 沿 `openerId` 追齐它创建的页和派生弹窗，逐个调 `Target.closeTarget` 关闭，再运行 `agent-browser --namespace ... --session <childSession> close`（5 秒超时）结束附着会话，最后删除 `<数据目录>/callers/<childSession>` 登记文件。
+- 主会话用 `sessionCallerOf(sessionId)`，委派用 `browserCallerOf(conversation_id)`，均以 `COSYEE_BROWSER_CALLER` 注入。ACP 池与 Codex app-server 有进程级 caller。Codex 通过 `shell_environment_policy.set` 注入，线程级任务标识覆盖进程级标识。agy 同进程并行任务仍共用进程级 caller。无标识的旧进程和外部命令使用 `main`。
+- `ownership.ts` 每个身份保存页签所有者、借出方 `origin`、各调用方当前页、已见 targetId 及主会话待恢复网址。无归属记录的页签归用户。仅首次见到的弹窗沿 `openerId` 继承归属。CDP 快照清理以请求发起时的序号为界，保护随后登记的页签和当前页。
+- `manager.ts` 同一身份串行移交。中转按目标排空在途命令（最多 2 秒），原会话切到保留页或 `close`，改归属后旧连接收到 detach/destroy，新连接收到 create。失败恢复归属和当前页并反向通知。`take` 主动切页。`give`、面板分配和自动归还保留已有活跃页的接收方当前页。自动归还给离线会话后，下次拿 CDP 地址时合并并发请求，用 `--no-pin-tab tab <id>` 绑定原页。
+- `cosyee-browser tabs list|give|take|view` 走 `/api/browser/agent/tabs`，使用 `x-cosyee-agent-token`。`give` 接受主会话 id、委派 conversation_id、`parent`、`user`，`bound: false` 时接收方可手动 `cosyee-browser tab <targetId>`。`view` 支持 text、snapshot、screenshot，临时直连 CDP 附着，结束即分离，文本最多约 5 万字。截图路径以命令调用目录解析，Git Bash 用 `cygpath` 转原生路径。列表和操作入口均排除保活和后台内部页。
+- `permissions.ts` 区分面板和代理接口。面板用户可移交全部页签，代理接口的 `main` 只能给出自己的未暂停页。主会话可分配自己、用户和自己的委派的页。委派只能将自己的页给父会话或同父委派。各方均可只读查看其他页。
+- `delegate/jobs.ts` 按代次核对登记后释放委派及独占进程的 caller，归还完成再注销。借页沿用最初 `origin`，归还时原主人已不存在就交给用户。自己开的页关闭，已交出去的页保留。主会话永久删除才释放，Chrome 未运行时也清理落盘待恢复网址。
 
 ## 踩坑
 
-- 对附着会话执行 `agent-browser close` 只结束守护进程会话，不会关闭它打开的 Chrome 标签页，清理时必须先经 CDP `Target.closeTarget` 关页再 `close` 会话。
-- `--pin-tab` 会话首条命令若不是 `open` 或 `tab new`，会自己开一张新空白页；对已不存在的会话发命令会重新拉起它，所以清理与轮询不能盲目向死会话发命令。
-- 子代理页面里触发的 `window.open` / `target=_blank` 弹窗不会走子代理的 `Target.createTarget` 指令，必须依赖 `Target.getTargets` 的 `openerId` 沿祖先链追回归属，才能在面板正确归类并在 `releaseCaller` 时一并关掉。
+- `agent-browser close` 会结束附着守护进程，Chrome 页签仍在。仅断 CDP 会留下旧守护进程的页签绑定。旧登记文件仍在时，移交前尽力向断连守护进程发 `close`。
+- 默认 `--pin-tab` 在冷启动时可能创建空白页。先用 `--no-pin-tab tab <id>` 绑定存活页，再用 `--pin-tab tab list` 恢复固定模式，避免发现新页时切走当前页。合成事件触发的自动附着和初始化指令也不更新服务端记录的当前页。
+- 弹窗移交后仍带原 openerId。持久化已见集合，防止轮询和重启后重新继承。清理委派不能凭 openerId 关闭已交给用户的页。

@@ -70,6 +70,7 @@ import { injectSkills, missingMcp, resolveDelegateSkills, syncedMcpNames } from 
 import {
   browserCallerOf,
   registerBrowserCaller,
+  isBrowserCallerRegistration,
   releaseBrowserCaller,
   releaseBrowserCallerId,
   sessionCallerOf,
@@ -934,6 +935,7 @@ interface Job {
   steered: WeakSet<AbortController>;
   gen: Gen;
   loopP: Promise<void>;
+  browserRelease?: Promise<void>;
   maxTimer: ReturnType<typeof setTimeout> | null;
   tailTimer: ReturnType<typeof setTimeout> | null;
   lastTailEmit: number;
@@ -2419,6 +2421,8 @@ export class DelegateJobs {
       }),
     ]);
     if (waitTimer) clearTimeout(waitTimer);
+    // 后端退场可以超时跳过，已开始的浏览器清理须先结束。
+    await job.browserRelease;
     if (!this.live(job, gen)) {
       if (this.closing) this.stopJob(job, 'abort', true);
       return;
@@ -3223,13 +3227,15 @@ export class DelegateJobs {
         let runner = baseBackend;
         let activeGroup = this.inferGroup(activeBackendId, tried.accountId, routed?.group ?? rec?.group);
         let registeredTaskCaller: string | null = null;
+        let taskCallerToken: symbol | undefined;
         let registeredProcCaller: string | null = null;
+        let procCallerToken: symbol | undefined;
         const parentBrowserCaller = this.o.sessionId ? sessionCallerOf(this.o.sessionId) : undefined;
         const callerLabel = (job.description || job.agent.name || '').trim() || '委派';
         try {
           if (job.conversationId) {
             registeredTaskCaller = browserCallerOf(job.conversationId);
-            registerBrowserCaller({
+            taskCallerToken = registerBrowserCaller({
               caller: registeredTaskCaller,
               kind: 'delegate',
               conversationId: job.conversationId,
@@ -3388,7 +3394,7 @@ export class DelegateJobs {
                 const pInfo = runner.processFor?.(backendSessionId, accountId || tried.accountId || undefined);
                 if (pInfo?.browserCaller && pInfo.browserCaller !== registeredTaskCaller) {
                   if (registeredProcCaller && registeredProcCaller !== pInfo.browserCaller) {
-                    unregisterBrowserCaller(registeredProcCaller);
+                    unregisterBrowserCaller(registeredProcCaller, procCallerToken);
                   }
                   registeredProcCaller = pInfo.browserCaller;
                   const procEntry = {
@@ -3398,10 +3404,10 @@ export class DelegateJobs {
                     ...(parentBrowserCaller ? { parentCaller: parentBrowserCaller } : {}),
                     label: callerLabel,
                   };
-                  registerBrowserCaller(procEntry);
+                  procCallerToken = registerBrowserCaller(procEntry);
                   if (activeBackendId === 'codex' && registeredTaskCaller && job.conversationId) {
                     // Codex 有 taskId 时实际生效的是任务级 caller，重新置顶保证按 conversationId 反查返回任务级 caller
-                    registerBrowserCaller({
+                    taskCallerToken = registerBrowserCaller({
                       caller: registeredTaskCaller,
                       kind: 'delegate',
                       conversationId: job.conversationId,
@@ -3917,10 +3923,29 @@ export class DelegateJobs {
           this.endGen(job, gen, { state: 'error', response: '', error, conv, ...(stale ? { stale } : {}) });
           return;
         } finally {
-          releaseBrowserCaller(job.conversationId); // 关掉这个委派开的浏览器标签页和会话
-          this.releaseProcessBrowserCaller(gen); // ACP / Codex：本任务独占所在进程时，连进程级 caller 一起关
-          if (registeredProcCaller) unregisterBrowserCaller(registeredProcCaller);
-          if (registeredTaskCaller) unregisterBrowserCaller(registeredTaskCaller);
+          const unregisterCallers = (): void => {
+            if (registeredProcCaller) unregisterBrowserCaller(registeredProcCaller, procCallerToken);
+            if (registeredTaskCaller) unregisterBrowserCaller(registeredTaskCaller, taskCallerToken);
+          };
+          const pendingReleases: Promise<void>[] = [];
+          // 新一代已在运行时，旧一代不释放任务级 caller，避免把新一代正在用的页签关掉
+          if (job.gen === gen) {
+            if (registeredTaskCaller && isBrowserCallerRegistration(registeredTaskCaller, taskCallerToken)) {
+              const r1 = releaseBrowserCaller(job.conversationId);
+              if (r1) pendingReleases.push(r1);
+            }
+            const r2 = this.releaseProcessBrowserCaller(gen, procCallerToken);
+            if (r2) pendingReleases.push(r2);
+          }
+          // 异步释放完成再注销，确保释放期间归还页签仍能查到调用方（origin / parentCaller）信息
+          if (pendingReleases.length > 0) {
+            const cleanup = Promise.all(pendingReleases).then(unregisterCallers);
+            job.browserRelease = cleanup;
+            await cleanup;
+            if (job.browserRelease === cleanup) delete job.browserRelease;
+          } else {
+            unregisterCallers();
+          }
           // 只收拾自己这次的：被停止后迟迟才返回的旧一代不能清掉新一代正在用的控制器 / 工具记录
           if (job.cur === ctl) {
             job.cur = null;
@@ -4146,14 +4171,14 @@ export class DelegateJobs {
   }
 
   /** 池化后端（ACP / Codex）的进程级浏览器 caller：仅当本任务独占该进程（没有其他活跃会话）才释放，别关掉同进程别的任务在用的标签页 */
-  private releaseProcessBrowserCaller(gen: Gen): void {
+  private releaseProcessBrowserCaller(gen: Gen, registration?: symbol): Promise<void> | void {
     try {
       const runner = gen.activeRunner;
       if (!runner?.processFor || !gen.activeBackendSessionId) return;
       const info = runner.processFor(gen.activeBackendSessionId, gen.activeAccountId || undefined);
-      if (!info?.browserCaller) return;
+      if (!info?.browserCaller || !isBrowserCallerRegistration(info.browserCaller, registration)) return;
       const isExclusive = info.exclusive !== undefined ? info.exclusive : info.activeSessions <= 1;
-      if (isExclusive) releaseBrowserCallerId(info.browserCaller);
+      if (isExclusive) return releaseBrowserCallerId(info.browserCaller);
     } catch { /* 清理尽力而为 */ }
   }
 

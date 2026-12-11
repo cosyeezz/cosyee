@@ -58,13 +58,14 @@ export interface BrowserPanelProps {
   onDock?: () => Promise<boolean>;
   /** 当前页面连的是别的机器（bootstrap.remote）：浏览器跑在那台机器上，只能看推流画面，安装也只能在那台机器上做 */
   remote?: boolean;
+  sessionId?: string | null;
   /** 顶栏地球按钮在面板已打开时又按了一次（值变了才算）：本机按前后台切换，远程直接关闭 */
   toggleSeq?: number;
 }
 
 const REMOTE_ONLY = '浏览器装在这个页面所连的机器上，只能在那台机器上安装';
 
-export function BrowserPanel({ mode = 'panel', onClose, onPick, link, onPopout, onDock, remote = false, toggleSeq }: BrowserPanelProps) {
+export function BrowserPanel({ mode = 'panel', onClose, onPick, link, onPopout, onDock, remote = false, toggleSeq, sessionId }: BrowserPanelProps) {
   const isWindow = mode === 'window';
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const imeRef = useRef<HTMLTextAreaElement>(null);
@@ -144,14 +145,13 @@ export function BrowserPanel({ mode = 'panel', onClose, onPick, link, onPopout, 
     [onPick, say, isWindow],
   );
 
-  const stream = useBrowserStream(canvasRef, profile, installed, { view: strip ? 'state' : 'full', onPicked });
+  const stream = useBrowserStream(canvasRef, profile, installed, { view: strip ? 'state' : 'full', onPicked, sessionId });
   const { tab } = stream;
   const [marks, setMarks] = useBrowserMarks(profile, installed && !strip);
   const urlRef = useRef<HTMLInputElement>(null);
   const focusUrl = useCallback(() => urlRef.current?.focus(), []);
   const activeTab = stream.tabs.find((t) => t.active) ?? null;
-  const owner = stream.status?.owner ?? profileStatus?.owner ?? 'ai';
-  const mine = owner === 'user';
+  const mine = stream.status ? stream.status.paused : (profileStatus?.owner === 'user');
   const display = stream.status?.display ?? profileStatus?.display ?? null;
   const front = display === 'front';
 
@@ -175,7 +175,10 @@ export function BrowserPanel({ mode = 'panel', onClose, onPick, link, onPopout, 
   );
   const showChrome = useCallback(() => void act(() => api.browserDisplay(profile, 'front')), [act, profile]);
   const hideChrome = useCallback(() => void act(() => api.browserDisplay(profile, 'hide')), [act, profile]);
-  const toggleOwner = useCallback(() => void act(() => api.browserControl(profile, mine ? 'ai' : 'user')), [act, profile, mine]);
+  const toggleOwner = useCallback(
+    () => void act(() => api.browserControl(profile, mine ? 'ai' : 'user', activeTab?.targetId)),
+    [act, profile, mine, activeTab?.targetId],
+  );
 
   // 本机：窄栏打开（或换了身份）就把这个身份的 Chrome 调到前台；关掉窄栏 / 换走时收回后台（进程和登录都留着）
   const stripReady = strip && installed && !!profileStatus;

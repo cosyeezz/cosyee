@@ -457,13 +457,14 @@ describe('DelegateJobs', () => {
 
     // 只读的 Explore：不附提示（自己只读，也不算别人的写冲突）
     const rx = await s.tool('delegate', { description: 'look', prompt: 'find', agent: 'Explore' }, 'toolu_x');
+    expect(rx.isError).toBeUndefined();
     expect(text(rx)).not.toContain('already running in this same working directory');
 
     // 不同 cwd 起后台任务：不附同目录提示
     const r3 = await s.bg('toolu_3', makeCtx({ cwd: '/other' }));
     expect(text(r3)).not.toContain('already running in this same working directory');
 
-    await until(() => s.calls.length === 3);
+    await until(() => s.calls.length === 4);
     s.calls[0]!.emitSession();
     s.calls[0]!.finish('全部完成', 'end_turn', 3);
     await until(() => s.finished.length === 1);

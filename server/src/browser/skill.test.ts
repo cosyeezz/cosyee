@@ -60,9 +60,10 @@ function spawnShAsync(
   wrapper: string,
   args: string[],
   env: NodeJS.ProcessEnv,
+  cwd?: string,
 ): Promise<{ status: number | null; stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
-    const child = spawn(sh, [wrapper, ...args], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(sh, [wrapper, ...args], { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
     let stdout = '';
     let stderr = '';
     child.stdout.setEncoding('utf8');
@@ -498,6 +499,57 @@ esac
     expect([...fm![2]!].length).toBeLessThan(8000);
   });
 
+  it('tabs list/give/take/view 使用代理令牌；截图路径按调用方目录转换', async () => {
+    if (!SH_PATH) return;
+    const { wrapper } = gen(fakeBin());
+    const bodies: unknown[] = [];
+    const srv = await startCdpServer((req, res) => {
+      let body = '';
+      req.setEncoding('utf8');
+      req.on('data', (chunk) => { body += chunk; });
+      req.on('end', () => {
+        bodies.push(body ? JSON.parse(body) : null);
+        res.setHeader('Content-Type', 'application/json');
+        res.end('{"ok":true}');
+      });
+    });
+    const cwd = path.join(dir, 'caller cwd');
+    fs.mkdirSync(cwd);
+    const env = { ...process.env, COSYEE_API_URL: srv.url, COSYEE_AGENT_TOKEN: 'tabs-test', COSYEE_BROWSER_CALLER: 'task-1' };
+    const abs = (p: string) => process.platform === 'win32'
+      ? execFileSync(SH_PATH, ['-c', 'cygpath -am -- "$1"', 'sh', p], { cwd, encoding: 'utf8' }).trim()
+      : path.resolve(cwd, p);
+    const paths = ['shots/screen with spaces.png', '/tmp/cosyee-tab-view-test.png'];
+    if (process.platform === 'win32') paths.push('/c/Temp/cosyee-tab-view.png');
+    const cases = [
+      ['list'], ['give', 'T1', 'parent'], ['take', 'T2'], ['view', 'T3'],
+      ['view', 'T4', 'snapshot'], ...paths.map((p) => ['view', 'T5', 'screenshot', p]),
+    ];
+    try {
+      for (const args of cases) {
+        const res = await spawnShAsync(SH_PATH, wrapper, ['--profile', 'deadbeef', 'tabs', ...args], env, cwd);
+        expect(res.status, res.stderr).toBe(0);
+      }
+      expect(srv.requests.map((r) => r.token)).toEqual(cases.map(() => 'tabs-test'));
+      expect(srv.requests.map((r) => r.url)).toEqual([
+        '/api/browser/agent/tabs?profile=deadbeef&caller=task-1&format=text',
+        '/api/browser/agent/tabs/give', '/api/browser/agent/tabs/take',
+        ...cases.slice(3).map(() => '/api/browser/agent/tabs/view'),
+      ]);
+      expect(bodies).toEqual([
+        null,
+        { profile: 'deadbeef', caller: 'task-1', targetId: 'T1', to: 'parent' },
+        { profile: 'deadbeef', caller: 'task-1', targetId: 'T2' },
+        { profile: 'deadbeef', caller: 'task-1', targetId: 'T3', mode: 'text' },
+        { profile: 'deadbeef', caller: 'task-1', targetId: 'T4', mode: 'snapshot' },
+        ...paths.map((p) => ({ profile: 'deadbeef', caller: 'task-1', targetId: 'T5', mode: 'screenshot', path: abs(p) })),
+      ]);
+      expect(fs.existsSync(path.join(dir, 'args.log'))).toBe(false);
+    } finally {
+      await srv.close();
+    }
+  }, 60_000);
+
   it('sites 与 sites block 子命令：鉴权、profile 传递、JSON 转义与错误提示', async () => {
     const sh = findSh();
     if (!sh) return;
@@ -534,6 +586,7 @@ esac
     const cleanEnv: NodeJS.ProcessEnv = { ...process.env, HOME: emptyHome, USERPROFILE: emptyHome };
     delete cleanEnv.COSYEE_API_URL;
     delete cleanEnv.COSYEE_AGENT_TOKEN;
+    delete cleanEnv.COSYEE_HOME;
     const noEnv = await runSh(['sites'], cleanEnv);
     expect(noEnv.status).toBe(2);
     expect(noEnv.stderr).toContain('未找到本机服务（agent-api.json）');

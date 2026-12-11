@@ -69,6 +69,8 @@ import { setQuotaPanelAccount } from './quotaPanelRoute.js';
 import { packAgentRoutes } from './pack/api.js';
 import type { PackManager } from './pack/manager.js';
 import { UPLOAD_MAX_BYTES, type BrowserManager } from './browser/manager.js';
+import { listTransferTargets, resolveTransferTarget, USER_BROWSER_CALLER } from './browser/caller.js';
+import type { BrowserHandoffResult, BrowserHandoffResponse } from '@cosyee/shared';
 import { elementTarget, elementText, toElement } from './browser/elements.js';
 import type { LoginStateResult } from './browser/loginState.js';
 import { SOCIAL_SITES, isSocialPlatform } from './browser/sites.js';
@@ -420,6 +422,13 @@ function parseHandoffChoice(v: unknown, name: string): HandoffChoice {
     throw new HttpError(400, e instanceof Error ? e.message : String(e));
   }
   return { account: o.account, model: o.model, ...(typeof o.effort === 'string' ? { effort: o.effort as Effort } : {}) };
+}
+
+function browserHandoffResponse(result: BrowserHandoffResult): BrowserHandoffResponse {
+  const hint = result.changed && !result.bound
+    ? `接收方可执行 cosyee-browser tab ${result.targetId} 切换到该页签`
+    : undefined;
+  return { ok: true as const, ...result, ...(hint ? { hint } : {}) };
 }
 
 export function createHandler(deps: HttpDeps) {
@@ -1471,11 +1480,12 @@ export function createHandler(deps: HttpDeps) {
       await session(b).display(b.action);
       return sendJson(res, 200, { ok: true });
     }
-    // 操作权切换：user（我来操作，暂停 AI 输入）/ ai（交还给 AI）
+    // 操作权切换：user（我来操作，按页签暂停 AI 输入）/ ai（交还给 AI）；targetId 缺省为面板当前查看的页签
     if (method === 'POST' && p === '/api/browser/control') {
       const b = await readJson(req);
       if (b.owner !== 'user' && b.owner !== 'ai') throw new HttpError(400, 'owner 不合法');
-      await session(b).setOwner(b.owner);
+      if (b.targetId !== undefined && typeof b.targetId !== 'string') throw new HttpError(400, 'targetId 不合法');
+      await session(b).setOwner(b.owner, typeof b.targetId === 'string' ? b.targetId : undefined);
       return sendJson(res, 200, { ok: true });
     }
     // 本机抓取元素开关：调 Chrome 到前台并注入高亮点选层，点中后经推流回传 cosyee_picked
@@ -1497,7 +1507,7 @@ export function createHandler(deps: HttpDeps) {
       browser.session(profile).saveUploadFile(id, name, buf);
       return sendJson(res, 200, { ok: true });
     }
-    // 标签页：新建（可带地址）/ 切换 / 关闭；标签页列表本身走画面推流
+    // 标签页：新建（可带地址）/ 切换 / 关闭 / 移交；标签页列表本身走画面推流
     if (method === 'POST' && p === '/api/browser/tab') {
       const b = await readJson(req);
       const s = session(b);
@@ -1506,10 +1516,29 @@ export function createHandler(deps: HttpDeps) {
         return sendJson(res, 200, { targetId: await s.newTab(b.url || undefined) });
       }
       if (typeof b.targetId !== 'string') throw new HttpError(400, '缺少 targetId');
-      if (b.action === 'switch') await s.switchTab(b.targetId);
-      else if (b.action === 'close') await s.closeTab(b.targetId);
-      else throw new HttpError(400, 'action 不合法');
-      return sendJson(res, 200, { ok: true });
+      if (b.action === 'switch') {
+        await s.switchTab(b.targetId);
+        return sendJson(res, 200, { ok: true });
+      }
+      if (b.action === 'close') {
+        await s.closeTab(b.targetId);
+        return sendJson(res, 200, { ok: true });
+      }
+      if (b.action === 'give') {
+        if ((req as IncomingMessage & { authKind?: string }).authKind === 'agent') {
+          throw new HttpError(403, '请在浏览器面板中移交');
+        }
+        if (typeof b.to !== 'string' || !b.to.trim()) throw new HttpError(400, '缺少移交目标 to');
+        const toCaller = resolveTransferTarget(b.to, USER_BROWSER_CALLER);
+        if (!toCaller) throw new HttpError(400, `无效的移交目标：${b.to}`);
+        const result = await s.handoff(b.targetId, toCaller, USER_BROWSER_CALLER, { action: 'give' });
+        return sendJson(res, 200, browserHandoffResponse(result));
+      }
+      throw new HttpError(400, 'action 不合法');
+    }
+    // 可移交目标列表：用户 + 正在运行的主会话及其子代理
+    if (method === 'GET' && p === '/api/browser/targets') {
+      return sendJson(res, 200, { targets: listTransferTargets() });
     }
     // 收藏夹和固定的标签页（每个身份一份）；改动都返回改完的整份
     if (method === 'GET' && p === '/api/browser/marks') {
@@ -1613,6 +1642,62 @@ export function createHandler(deps: HttpDeps) {
         throw e;
       }
       return;
+    }
+    if (method === 'GET' && p === '/api/browser/agent/tabs') {
+      const q = new URL(req.url ?? '/', 'http://x').searchParams;
+      const profile = q.get('profile') || 'default';
+      const caller = q.get('caller') || USER_BROWSER_CALLER;
+      const format = q.get('format') || 'json';
+      const tabs = await browser.session(profile).agentListTabs(caller);
+      if (format === 'text') {
+        const lines = tabs.length === 0
+          ? ['(无可见标签页)']
+          : tabs.map((t) => {
+              const flags: string[] = [t.owner.label];
+              if (t.mine) flags.push('我的');
+              if (t.paused) flags.push('暂停');
+              const title = (t.title || '(无标题)').replace(/\s+/g, ' ').trim();
+              return `${t.targetId} [${flags.join('·')}] ${title} — ${t.url}`;
+            });
+        res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
+        res.end(lines.join('\n') + '\n');
+        return;
+      }
+      return sendJson(res, 200, { profile, caller, tabs });
+    }
+    if (method === 'POST' && p === '/api/browser/agent/tabs/give') {
+      const b = await readJson(req);
+      const caller = typeof b.caller === 'string' && b.caller.trim() ? b.caller.trim() : USER_BROWSER_CALLER;
+      if (typeof b.targetId !== 'string' || !b.targetId.trim()) throw new HttpError(400, '缺少 targetId');
+      if (typeof b.to !== 'string' || !b.to.trim()) throw new HttpError(400, '缺少移交目标 to');
+      const toCaller = resolveTransferTarget(b.to, caller);
+      if (!toCaller) throw new HttpError(400, `找不到移交目标：${b.to}`);
+      const result = await session(b).handoff(b.targetId.trim(), toCaller, caller, { action: 'give', viaAgent: true });
+      return sendJson(res, 200, browserHandoffResponse(result));
+    }
+    if (method === 'POST' && p === '/api/browser/agent/tabs/take') {
+      const b = await readJson(req);
+      const caller = typeof b.caller === 'string' && b.caller.trim() ? b.caller.trim() : USER_BROWSER_CALLER;
+      if (typeof b.targetId !== 'string' || !b.targetId.trim()) throw new HttpError(400, '缺少 targetId');
+      const result = await session(b).handoff(b.targetId.trim(), caller, caller, { action: 'take', viaAgent: true });
+      return sendJson(res, 200, { ok: true, ...result });
+    }
+    if (method === 'POST' && p === '/api/browser/agent/tabs/view') {
+      const b = await readJson(req);
+      const caller = typeof b.caller === 'string' && b.caller.trim() ? b.caller.trim() : USER_BROWSER_CALLER;
+      if (typeof b.targetId !== 'string' || !b.targetId.trim()) throw new HttpError(400, '缺少 targetId');
+      const rawMode = b.mode === undefined ? 'text' : b.mode;
+      if (rawMode !== 'text' && rawMode !== 'snapshot' && rawMode !== 'screenshot') {
+        throw new HttpError(400, 'mode 必须是 text、snapshot 或 screenshot');
+      }
+      if (b.path !== undefined && typeof b.path !== 'string') throw new HttpError(400, 'path 不合法');
+      const out = await session(b).agentViewTab(
+        caller,
+        b.targetId.trim(),
+        rawMode,
+        typeof b.path === 'string' && b.path.trim() ? b.path.trim() : undefined,
+      );
+      return sendJson(res, 200, { ok: true, ...out });
     }
     if (method === 'GET' && p === '/api/browser/agent/sites') {
       const q = new URL(req.url ?? '/', 'http://x').searchParams;
@@ -4289,6 +4374,8 @@ export function createHandler(deps: HttpDeps) {
         if (agentHeader !== undefined) {
           if (!agentOk) throw new HttpError(403, '缺少或错误的代理访问令牌');
           authedReq.authKind = 'agent';
+        } else if (/^\/api\/browser\/agent\/tabs(?:\/|$)/.test(url.pathname)) {
+          throw new HttpError(403, '缺少或错误的代理访问令牌');
         } else if (deps.authToken && !requestAuthorized(req.headers, port, deps.authToken)) {
           throw new HttpError(403, '缺少或错误的访问令牌');
         } else {

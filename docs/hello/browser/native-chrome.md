@@ -18,17 +18,18 @@ paths:
 - 本机回环 CDP 中转（`relay.ts`）：WebSocket 路径 `/api/browser/cdp/<token>/<profile>/<caller>`（在 `server.ts` `upgrade` 中先于全局 `authToken` 校验拦截，自校验回环地址与 32 字节随机 token）。职责：
   - `Input.dispatchMouseEvent`（`mousePressed` / 按住拖动）补 `force: 0.5`；
   - 短路 `Emulation.setUserAgentOverride`、`Network.setUserAgentOverride`，以及非无界面模式下的 `Emulation.setDeviceMetricsOverride`，直接返回 `{}`；
-  - 「我来操作」（`userControl=true`）期间拦截 `Input.*`（放行 `mouseReleased` / `keyUp`）并返回 CDP error；
+  - 「我来操作」按 `targetId` 暂停，拦截 `Input.*`（放行松开事件）、跳转、刷新、历史跳转和关闭；移交封锁只等目标页签的 CDP 回包，最多 2 秒，超时回复 `Target was transferred` 并丢弃迟到回包；
   - 子代理（`caller !== 'main'`）创建标签强制改写 `newWindow: true, background: true` 并登记 `onChildTargetCreated`；主会话创建前串行激活主标签使新标签落在主窗口；
-  - 256 KB 以上消息透传、maxPayload 64 MB；`onCommand` 驱动 `ai.active` 3 秒活跃状态。
+  - WebSocket 消息上限 64 MB；`onCommand` 驱动每个页签 3 秒 AI 活跃状态。
 - 服务端直连推流与不可见原生界面（`cast.ts`）：支持 `/api/browser/stream?profile=&view=full|state`（`state` 不启动 screencast）。`full` 走 `Page.startScreencast`（JPEG q80 + ack 节流），同时接管原生 `<select>`、`javascriptDialog`、隐藏/无界面下的 `fileChooser`（配合 `POST /api/browser/file` 上传到 `<dataDir>/uploads/<id>/`，上限 200 MB，1h 清理）、`Fetch.enable(Document, handleAuthRequests)`（凭据绝不写日志）、`window.open` 弹窗追踪；本机抓取（`POST /api/browser/pick-mode`）前台高亮点选后推 `cosyee_picked` 并恢复前后台状态。
+- 推流用 `cosyee_tabs` 带全体可操作页签的归属、暂停和活跃状态，用 `cosyee_state` 带当前查看页状态。首个 `full` 面板可传 `session` 选当前会话的页，已有 `full` 时新连接沿用共享画面。面板可发 `session_context` 显式切换，当前页暂停时保留画面。页签轮询在暂停期间继续。
 - 编排与接口（`manager.ts`、`http.ts`、`server.ts`）：
   - `GET /api/browser` 返回 `headless` 及每个身份的 `display`（`'closed'|'hidden'|'front'|'normal'|'headless'`）与 `owner`（`'ai'|'user'`）；`POST /api/browser/profiles/:id/stop` 停止 Chrome 时保持现有推流连接不自动拉起；
-  - `POST /api/browser/display`（onlyLocal）、`POST /api/browser/control`、`POST /api/browser/pick-mode`（onlyLocal）、`POST /api/browser/file`、`GET /api/browser/agent/cdp?profile=&caller=`（200 纯文本 ws 地址，用户操作中等待满 30 秒返回 409 纯文本提示）。
+  - `POST /api/browser/control` 可带 `targetId`，默认当前查看页。`POST /api/browser/tab` 可移交、关闭代理页签，`GET /api/browser/targets` 列出可移交的活跃调用方。`GET /api/browser/agent/cdp?profile=&caller=` 返回纯文本 ws 地址，调用方有页且全部暂停时等待最多 30 秒，超时返回 409，包装脚本退出码为 7。
 
 ## 踩坑
 
-- `relay.ts` 必须在每条命令处理时动态读取 `opts.getProfile(profileId)`，不能缓存建连时的快照，否则同一条 WebSocket 连接中途切换 `userControl` 不会即时生效。
+- `relay.ts` 每条命令动态读取身份状态。同一条 WebSocket 连接内，归属和暂停变化即时生效。
 - `chrome.ts` 在 `headlessHost=true` 且进程未启动时，`display()` 必须返回 `'closed'` 而非 `'headless'`。
 - Windows 有界面 Chrome 启动需 `windowsHide: false`，先在屏幕外启动设透明再移回工作区，可避免首次弹出白框闪屏或抢焦点；关闭前须先清保活窗与子窗再 `Browser.close`。
 - `web/src/ui/browser/input.ts` 拖动鼠标时只发 `button` 不发 `buttons`，`cast.ts` 需根据按下状态推导 `heldButtons` 并补 `force: 0.5`。

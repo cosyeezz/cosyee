@@ -136,6 +136,9 @@ describe('BrowserSession 控制权、上传与 CDP 读取', () => {
     expect(s.isUserControl()).toBe(false);
     expect(await s.waitForAiControl(50)).toBe(true);
 
+    const targetId = 'A'.repeat(32);
+    vi.spyOn(s.cast, 'currentTargetId').mockReturnValue(targetId);
+    vi.spyOn(s.cast, 'tabs').mockReturnValue([{ targetId, url: '', title: '', active: true }]);
     await s.setOwner('user');
     expect(s.isUserControl()).toBe(true);
     expect(await s.waitForAiControl(30)).toBe(false);

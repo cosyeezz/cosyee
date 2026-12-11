@@ -13,7 +13,7 @@ import type {
   DesignApplyResult, DesignBoardData, DesignBoardFile, DesignBoardList, DesignBoardPutResult, DesignCheckResult, DesignCodegenResult, DesignData, DesignOverview, DesignPutResult,
 } from '@cosyee/shared';
 import { localPathHref } from '@cosyee/shared';
-import type { VaultSetupBeginResponse, VaultStatus } from '@cosyee/shared';
+import type { BrowserHandoffResponse, BrowserTransferTargetsResponse, VaultSetupBeginResponse, VaultStatus } from '@cosyee/shared';
 import type {
   TwoFaCreateEntryInput,
   TwoFaCreateGroupInput,
@@ -763,8 +763,9 @@ export const api = {
   browserNav: (profile: string, action: 'back' | 'forward' | 'reload') => req<{ ok: true }>('POST', '/api/browser/nav', { profile, action }),
   /** 本机：把 Chrome 窗口调到前台 / 收到后台（没运行时 front 会启动它） */
   browserDisplay: (profile: string, action: 'front' | 'hide') => req<{ ok: true }>('POST', '/api/browser/display', { profile, action }),
-  /** 我来操作（user：暂停 AI 的点击和按键）/ 交还（ai） */
-  browserControl: (profile: string, owner: 'user' | 'ai') => req<{ ok: true }>('POST', '/api/browser/control', { profile, owner }),
+  /** 我来操作（user：暂停当前页签 AI 输入）/ 交还（ai）；targetId 缺省为当前查看页签 */
+  browserControl: (profile: string, owner: 'user' | 'ai', targetId?: string) =>
+    req<{ ok: true }>('POST', '/api/browser/control', { profile, owner, ...(targetId ? { targetId } : {}) }),
   /** 本机抓取元素：开 = Chrome 调到前台进入点选；结果走推流 cosyee_picked */
   browserPickMode: (profile: string, on: boolean) => req<{ ok: true }>('POST', '/api/browser/pick-mode', { profile, on }),
   /** 页面要选文件时上传一个文件（原始正文）；全部传完后在推流上发 answer_file {done:true} */
@@ -788,9 +789,14 @@ export const api = {
     }),
   browserHover: (profile: string, x: number, y: number) => req<BrowserHover | null>('POST', '/api/browser/hover', { profile, x, y }),
   browserPick: (profile: string, x: number, y: number) => req<BrowserPickResult>('POST', '/api/browser/pick', { profile, x, y }),
-  /** 标签页：新建（可带地址）/ 切换 / 关闭 */
+  /** 标签页：新建（可带地址）/ 切换 / 关闭 / 移交 */
   browserTabNew: (profile: string, url?: string) => req<{ targetId: string }>('POST', '/api/browser/tab', { profile, action: 'new', url }),
-  browserTab: (profile: string, action: 'switch' | 'close', targetId: string) => req<{ ok: true }>('POST', '/api/browser/tab', { profile, action, targetId }),
+  browserTab: (profile: string, action: 'switch' | 'close', targetId: string) =>
+    req<{ ok: true }>('POST', '/api/browser/tab', { profile, action, targetId }),
+  browserTabGive: (profile: string, targetId: string, to: string) =>
+    req<BrowserHandoffResponse>('POST', '/api/browser/tab', { profile, action: 'give', targetId, to }),
+  /** 可移交目标列表（用户 + 正在运行的主会话及其子代理） */
+  browserTargets: () => req<BrowserTransferTargetsResponse>('GET', '/api/browser/targets'),
   /** 收藏夹和固定的标签页（每个身份一份；改动都返回改完的整份） */
   browserMarks: (profile: string) => req<BrowserMarks>('GET', `/api/browser/marks?profile=${encodeURIComponent(profile)}`),
   browserAddBookmark: (profile: string, url: string, title: string) => req<BrowserMarks>('POST', '/api/browser/bookmarks', { profile, url, title }),
@@ -807,9 +813,9 @@ export const api = {
   keepLoginUpsert: (input: KeepLoginInput) => req<KeepLoginItem>('POST', '/api/browser/keep-login', input),
   keepLoginDelete: (id: string) => req<{ ok: true; removed: boolean }>('POST', '/api/browser/keep-login/delete', { id }),
   keepLoginCheck: (id: string) => req<KeepLoginItem>('POST', '/api/browser/keep-login/check', { id }),
-  /** view=state 不推画面，只推状态和标签（本机窄栏用） */
-  browserStreamUrl: (profile: string, view: 'full' | 'state' = 'full') =>
-    `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/browser/stream?profile=${encodeURIComponent(profile)}&view=${view}`,
+  /** view=state 不推画面，只推状态和标签（本机窄栏用）；可带当前会话 id */
+  browserStreamUrl: (profile: string, view: 'full' | 'state' = 'full', sessionId?: string | null) =>
+    `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/browser/stream?profile=${encodeURIComponent(profile)}&view=${view}${sessionId ? `&session=${encodeURIComponent(sessionId)}` : ''}`,
   /** 按文件名读抓取的元素（会话流里历史标签用）；name 是 element-….md / element-….png */
   elementInfo: (name: string) => req<PreviewInfo>('GET', `/api/browser/elements/${encodeURIComponent(name)}/info`),
   elementRawUrl: (name: string) => `/api/browser/elements/${encodeURIComponent(name)}/raw`,
