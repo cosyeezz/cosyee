@@ -99,6 +99,17 @@
   - 150% 物理缩放屏的清晰度。
   - 放进真实 Tauri（WebView2）窗口后：应用自己的弹层能否盖住浏览器面板（airspace 问题）、WebView2 与 Chrome 之间的焦点切换。
 
+### 嵌入真实 Cosyee（Tauri）窗口
+
+产物位置：`cosyee-spike/tauri/`。
+
+- 窗口结构：`Tauri Window` → `WRY_WEBVIEW`（窗口化子 HWND，不带 WS_CLIPSIBLINGS）→ msedgewebview2。主窗口是 Per-Monitor V2 DPI 感知。
+- 嵌入：用 SetParent 挂到 Tauri 顶层窗口，HWND_TOP 置顶后显示在 WebView2 上方，不会被盖住；DPR 与窗口 DPI 一致。
+- 能正常用的操作：点击、英文输入、滚轮、右键菜单；拆回屏幕外后台 2 轮，CDP 都正常；拆下来以后 Cosyee 画面完全恢复。
+- **焦点抢占（关键问题）**：Tauri 窗口一被激活（例如 select 下拉框关闭后，或者点进 Chrome 区域），WRY 会把 Win32 键盘焦点交回 msedgewebview2。结果是 Chrome 页面上看起来已经获得焦点，实际按键却会打进 Cosyee。处理办法是在 Tauri 侧拦截 WM_SETFOCUS/WM_ACTIVATE：焦点应该在 Chrome 时，不让 WRY 抢回去。select 下拉框打开期间，焦点为空，方向键无效。
+- **宿主退出会连带关掉 Chrome**：无论宿主是正常关闭还是被强杀，父窗口销毁时 Chrome 窗口都会被销毁，Chrome 随之退出，CDP 断开。正常退出前先拆回屏幕外，Chrome 可以存活。崩溃的情况需要另想办法，比如常驻一个保活窗口，或者由独立的守护进程负责拆离。
+- airspace：Cosyee 前端里的弹层，结构上不可能盖住嵌入的 Chrome。要么做成原生窗口，要么在打开弹层时把 Chrome 移开，用截图占位。实际遮挡情况等人工确认，脚本是 `tauri/manual-tauri.ps1`。
+
 ## 待讨论议题（逐项定）
 
 1. 呈现方式：Chrome 用独立窗口，还是嵌进应用面板。
