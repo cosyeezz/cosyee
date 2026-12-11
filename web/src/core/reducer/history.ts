@@ -102,7 +102,15 @@ function closeCur(ctx: Ctx, running: boolean): void {
 
 function openTurn(ctx: Ctx, text: string, at: number, extra?: { userId?: string; steer?: boolean; fromPeer?: boolean }): void {
   closeCur(ctx, false);
-  ctx.cur = { turn: makeTurn(ctx.turnOffset + ctx.turns.length, text, at, extra), book: newBook(at), now: at };
+  const prevTurn = ctx.turns[ctx.turns.length - 1];
+  ctx.cur = {
+    turn: makeTurn(ctx.turnOffset + ctx.turns.length, text, at, {
+      ...extra,
+      afterCompactCheck: prevTurn?.note === 'compact-check',
+    }),
+    book: newBook(at),
+    now: at,
+  };
 }
 
 /** 这条条目是不是真实的用户输入（会开新轮的 user 文本） */

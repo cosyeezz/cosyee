@@ -128,7 +128,17 @@ export class CompactAdvisor {
     if (!lim) return false;
     const base = lim.autoAt ?? lim.window;
     if (base <= 0) return false;
-    return this._used >= firstThreshold(base) && this.lastAt > 0 && (this.now() - this.lastAt > this._ttlMs || resetPending);
+    return this._used >= firstThreshold(base) && this.lastAt > 0 && (this.cacheExpired || resetPending);
+  }
+
+  /** 最近一次 assistant 响应距今是否已超过缓存 TTL */
+  get cacheExpired(): boolean {
+    return this.lastAt > 0 && this.now() - this.lastAt > this._ttlMs;
+  }
+
+  /** 当前上下文窗口与自动压缩线（可能为 null） */
+  currentLimits(): CompactLimits | null {
+    return this.limits();
   }
 
   get used(): number {

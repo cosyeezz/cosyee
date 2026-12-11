@@ -224,6 +224,14 @@ export class PromptStore {
     this.write(sessionId, cur);
   }
 
+  /** 移除指定内容的一条待送达一次性提示并同步落盘（prompts 与 notes 均空时删文件） */
+  removeNote(sessionId: string, note: string): void {
+    if (!isSafeId(sessionId) || !note) return;
+    const cur = this.read(sessionId);
+    if (!cur.notes.includes(note)) return;
+    this.write(sessionId, { prompts: cur.prompts, notes: cur.notes.filter((n) => n !== note) });
+  }
+
   /** 整体替换该会话的待送达一次性提示并同步落盘（prompts 与 notes 均空时删文件） */
   setNotes(sessionId: string, notes: readonly string[]): void {
     if (!isSafeId(sessionId)) return;

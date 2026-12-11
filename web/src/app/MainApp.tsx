@@ -1898,7 +1898,10 @@ export function MainApp() {
   const [composerEmpty, setComposerEmpty] = useState(true);
   const [promptCardHold, setPromptCardHold] = useState(false);
   const headPrompt = view?.prompts?.[0];
-  const countdownId = headPrompt && (headPrompt.kind === 'intent' || headPrompt.kind === 'plan') && headPrompt.seconds ? headPrompt.id : undefined;
+  const countdownId =
+    headPrompt && (headPrompt.kind === 'intent' || headPrompt.kind === 'plan' || headPrompt.kind === 'compact') && headPrompt.seconds
+      ? headPrompt.id
+      : undefined;
   const wantHold = !composerEmpty || promptCardHold;
   const sentHold = useRef<{ id: string; hold: boolean } | null>(null);
   useEffect(() => {

@@ -272,4 +272,82 @@ describe('PromptPanel 意图确认与倒计时', () => {
     const { host } = mount([{ kind: 'plan', id: 'p1', plan: '# 计划', at: 1, seconds: 180, deadline: Date.now() + 125_000, held: false }]);
     expect(host.querySelector('.cz-prompt__count')?.textContent).toMatch(/2:0[45]后自动批准/);
   });
+
+  it('发送前压缩卡：订阅百分比、订阅兜底按 API 折算、API 美元与无 handoff 时隐藏「新会话执行」', () => {
+    const sub = mount([
+      {
+        kind: 'compact',
+        id: 'c1',
+        at: 1,
+        seconds: 45,
+        deadline: Date.now() + 30_000,
+        held: false,
+        usedTokens: 142_000,
+        billing: 'subscription',
+        options: {
+          check: { usd: 0.92, percent: 6.4, window: 'session' },
+          direct: { usd: 0.78, percent: 5.4, window: 'session' },
+          handoff: { usd: 0.72, percent: 5.0, window: 'session' },
+        },
+      },
+    ]);
+    expect(sub.host.querySelector('[aria-label="发送前压缩选择"]')).toBeTruthy();
+    expect(sub.host.textContent).toContain('缓存已过期，压缩前选一下');
+    expect(sub.host.textContent).toContain('上下文约 14.2 万，压缩需要重读一遍');
+    expect(sub.host.textContent).toContain('约 6.4%');
+    expect(sub.host.textContent).toContain('约 5.4%');
+    expect(sub.host.textContent).toContain('约 5%');
+    expect(sub.host.textContent).not.toContain('按 API 价折算');
+    sub.click(sub.btn('先整理再压缩'));
+    expect(sub.onReply).toHaveBeenCalledWith('c1', { kind: 'compactChoice', choice: 'check' });
+    sub.click(sub.btn('直接压缩'));
+    expect(sub.onReply).toHaveBeenCalledWith('c1', { kind: 'compactChoice', choice: 'direct' });
+    sub.click(sub.btn('新会话执行'));
+    expect(sub.onReply).toHaveBeenCalledWith('c1', { kind: 'compactChoice', choice: 'handoff' });
+
+    act(() => root?.unmount());
+    host?.remove();
+
+    const fallback = mount([
+      {
+        kind: 'compact',
+        id: 'c2',
+        at: 1,
+        seconds: 0,
+        deadline: null,
+        held: false,
+        usedTokens: 100_000,
+        billing: 'subscription',
+        options: {
+          check: { usd: 0.85, percent: null },
+          direct: { usd: 0.71, percent: null },
+        },
+      },
+    ]);
+    expect(fallback.host.textContent).toContain('按 API 价折算');
+    expect(fallback.host.textContent).toContain('约 $0.85');
+    expect(fallback.host.textContent).not.toContain('新会话执行');
+
+    act(() => root?.unmount());
+    host?.remove();
+
+    const kiro = mount([
+      {
+        kind: 'compact',
+        id: 'c3',
+        at: 1,
+        seconds: 0,
+        deadline: null,
+        held: false,
+        usedTokens: 80_000,
+        billing: 'other',
+        options: {
+          check: { usd: null, percent: null },
+          direct: { usd: null, percent: null },
+        },
+      },
+    ]);
+    expect(kiro.host.textContent).toContain('—');
+    expect(kiro.host.textContent).not.toContain('按 API 价折算');
+  });
 });

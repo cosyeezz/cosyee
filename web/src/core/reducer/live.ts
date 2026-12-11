@@ -66,7 +66,14 @@ export function startTurn(
     turns = [...turns.slice(0, -1), c];
   }
   const offset = s.turnOffset ?? 0;
-  const turn = makeTurn(offset + turns.length, text, at, { userId: opts.id, steer: opts.steer, origin: opts.origin, fromPeer: opts.fromPeer });
+  const prevTurn = turns[turns.length - 1];
+  const turn = makeTurn(offset + turns.length, text, at, {
+    userId: opts.id,
+    steer: opts.steer,
+    origin: opts.origin,
+    fromPeer: opts.fromPeer,
+    afterCompactCheck: prevTurn?.note === 'compact-check',
+  });
   // 用户输入「/技能名 参数」：CLI 实时不回传正文，只记一条没有 body 的手动加载
   const cmd = /^\/(\S+)(?:\s+([\s\S]*))?$/.exec(text.trim());
   if (cmd && s.meta.skills?.includes(cmd[1]!)) addUserSkill(turn, cmd[1]!, (cmd[2] ?? '').trim());
@@ -448,7 +455,11 @@ export function applyLive(s: ConvState, e: unknown, now: number): ConvState {
   switch (e.type) {
     case 'cosyee_user': {
       const origin =
-        e.origin === 'compact-request' || e.origin === 'compact-presend' || e.origin === 'continue' || e.origin === 'idle-check'
+        e.origin === 'compact-request' ||
+        e.origin === 'compact-presend' ||
+        e.origin === 'compact-check' ||
+        e.origin === 'continue' ||
+        e.origin === 'idle-check'
           ? e.origin
           : undefined;
       return startTurn(s, str(e.text), typeof e.at === 'number' ? e.at : now, {

@@ -65,6 +65,7 @@ import { baseClaudeHome } from '../paths.js';
 import { formatSpawnCmd, recordChild } from '../childRegistry.js';
 import { apiFlagEnv, claudeEnv, killTree, killTreeSync, removePrivateSettings, resolveClaude, spawnSpec, writePrivateSettings } from './bin.js';
 import type { CompactAdvisor } from './compactAdvisor.js';
+import { cleanCompactFocus, precompactChecklist } from './compactChecklist.js';
 import { ControlTracker } from './control.js';
 import { type Announced, changeNotice, gateReason, PLAN_APPROVED_NOTE, stateNote } from './notices.js';
 import { type DecisionStore, renderDecisions } from './decisionStore.js';
@@ -246,6 +247,10 @@ const PROMPT_HOOK_ID = 'prompt-notice';
 const POST_TOOL_HOOK_ID = 'post-tool-notice';
 /** SessionStart(compact) hook 的回调 id：压缩后补回委派状态、当前工具限制、计划模式交接要求 */
 const COMPACT_HOOK_ID = 'delegate-compact';
+/** PreCompact(auto) hook 的回调 id：拦住 CLI 自动压缩，先让模型执行压缩前清单 */
+const PRECOMPACT_HOOK_ID = 'pre-compact';
+/** PreCompact 放行余量：已超过 autoAt + 18k 时不再拦截，避免逼近窗口硬上限 */
+const PRECOMPACT_OVERFLOW_MARGIN = 18_000;
 /** PreToolUse(Bash) hook：工具包 RTK 改写命令以压缩输出 */
 const RTK_HOOK_ID = 'rtk-rewrite';
 
@@ -571,6 +576,14 @@ export class Runner {
   private turnCompactPipeline = false;
   /** 本轮是否被用户中断或回退 */
   private turnInterrupted = false;
+  /** 本压缩周期（上次 compact_boundary 之后）是否已下发过压缩前清单 */
+  private checklistIssued = false;
+  /** 本压缩周期 PreCompact(auto) 是否已拦截过（清单只随首次拦截下发） */
+  private preCompactBlocked = false;
+  /** PreCompact 拦截时写入的待送达清单 note（compact_boundary 时若未消费则移除） */
+  private preCompactNote: string | null = null;
+  /** 最近一次 compact_boundary 之后是否已收到过主线程 assistant 响应（判断重建时是否需补发压缩带回内容） */
+  private _postCompactAssistant = false;
 
   private idleTimer: NodeJS.Timeout | null = null;
   private limboTimer: NodeJS.Timeout | null = null;
@@ -874,6 +887,10 @@ export class Runner {
   /** 本进程最近一次主线程压缩的时间戳（ms，未发生过为 0） */
   get compactedAt(): number {
     return this._compactedAt;
+  }
+
+  get hasPostCompactAssistant(): boolean {
+    return this._postCompactAssistant;
   }
 
   /** 本进程最近一次运行中变更（liveApply / 外部启动输入变更）的时间戳（ms，未发生过为 0） */
@@ -1227,21 +1244,7 @@ export class Runner {
       extra: [
         {
           def: REQUEST_COMPACTION_TOOL,
-          call: async (args, meta) => {
-            const tu = meta.toolUseId ? this.toolUses.get(meta.toolUseId) : undefined;
-            if (tu && !tu.mainThread) {
-              return {
-                content: [{ type: 'text', text: 'request_compaction can only be called from the main conversation, not from a subagent.' }],
-                isError: true,
-              };
-            }
-            const focus = typeof args?.focus === 'string' ? args.focus.trim() : '';
-            this.turnCompactRequested = true;
-            this.advisor?.request(focus);
-            return {
-              content: [{ type: 'text', text: 'Compaction scheduled. End your turn now with a one-line status.' }],
-            };
-          },
+          call: async (args, meta) => this.handleRequestCompaction(args ?? {}, meta),
         },
         {
           def: SESSION_SEND_TOOL,
@@ -1381,6 +1384,7 @@ export class Runner {
       UserPromptSubmit: [{ hookCallbackIds: [PROMPT_HOOK_ID] }],
       PostToolUse: [{ hookCallbackIds: [POST_TOOL_HOOK_ID] }],
       SessionStart: [{ matcher: 'compact', hookCallbackIds: [COMPACT_HOOK_ID] }],
+      PreCompact: [{ matcher: 'auto', hookCallbackIds: [PRECOMPACT_HOOK_ID] }],
     };
     init.hooks = hooks;
     // 没有要注册的也发一次：响应里的 commands / agents 带描述原文（上下文面板展开显示系统提示词里的那段）
@@ -1454,10 +1458,12 @@ export class Runner {
     const eff = this.runningSubagent();
     if (eff !== 'native') this.prewarmRoutes();
     const uuid = id || randomUUID();
-    // /compact 命令不经 skill 展开或计划交接拼接
+    // /compact 命令与压缩前清单不经 skill 展开或计划交接拼接
     const isCompactCmd = origin === 'compact-request' || origin === 'compact-presend';
-    const isCompactTurn = isCompactCmd || /^\/compact(?:\s|$)/i.test(text.trim());
-    const wire = isCompactCmd ? text : this.wireText(text, config);
+    const isCompactCheck = origin === 'compact-check';
+    if (isCompactCheck) this.checklistIssued = true;
+    const isCompactTurn = isCompactCmd || isCompactCheck || /^\/compact(?:\s|$)/i.test(text.trim());
+    const wire = isCompactCmd || isCompactCheck ? text : this.wireText(text, config);
 
     if (this._status === 'idle' && !fresh) {
       // 新一轮
@@ -1611,6 +1617,7 @@ export class Runner {
     this.turnCompacted = false;
     this.turnCompactRequested = false;
     this.turnCompactPipeline = false;
+    if (this.turnInterrupted) this.checklistIssued = false;
     this.turnInterrupted = false;
     this._drainStoppedInTurn = false;
     this.activeToolUses.clear();
@@ -1805,6 +1812,23 @@ export class Runner {
     if (!note) return;
     if (!this.pendingNotes.includes(note)) this.pendingNotes.push(note);
     this.promptStore?.addNote(this.sessionId, note);
+  }
+
+  /** 移除一条尚未送达的一次性系统提示（内存与磁盘同步移除） */
+  private removePendingNote(note: string): void {
+    if (!note) return;
+    if (this.pendingNotes.includes(note)) {
+      this.pendingNotes = this.pendingNotes.filter((n) => n !== note);
+    }
+    this.promptStore?.removeNote(this.sessionId, note);
+  }
+
+  /** 清理 PreCompact 拦截写入但尚未送达的清单提示 */
+  private clearPreCompactNote(): void {
+    if (!this.preCompactNote) return;
+    const note = this.preCompactNote;
+    this.preCompactNote = null;
+    this.removePendingNote(note);
   }
 
   /** 待回应列表（拷贝）：订阅时补发快照用 */
@@ -2251,25 +2275,88 @@ export class Runner {
   }
 
   /**
-   * 压缩后（SessionStart compact）：把在跑的委派与未读结果、当前工具/子代理限制、计划模式交接要求作为 additionalContext 补给模型。
+   * 构造压缩后应带回给模型的上下文段落（在跑委派、工具限制、计划交接要求、纪要）。
+   * 供 SessionStart(compact) hook 与压缩后重建（maybeResetRunner）共用。
+   */
+  buildCompactNote(opts?: { includeState?: boolean }): string | null {
+    const parts: string[] = [];
+    const note = this.mcp ? (this.delegateJobs ?? this.localJobs)?.compactNote() : null;
+    if (note) parts.push(note);
+    if (opts?.includeState !== false && this._startSnapshot) {
+      const stNote = stateNote(this.currentAnnounced(), this._wireTools);
+      if (stNote) parts.push(stNote);
+    }
+    if ((this.applied.permissionMode ?? 'auto') === 'plan') parts.push(HANDOFF_BLOCK);
+    if (this.decisionStore) {
+      const decNote = renderDecisions(this.decisionStore.list(this.sessionId));
+      if (decNote) parts.push(decNote);
+    }
+    return parts.length ? parts.join('\n\n') : null;
+  }
+
+  /**
+   * 压缩后（SessionStart compact）：把在跑的委派与未读结果、当前工具/子代理限制、计划模式交接要求、纪要作为 additionalContext 补给模型。
    */
   private onCompactHook(requestId: string): void {
     let response: Json = {};
     try {
-      const parts: string[] = [];
-      const note = this.mcp ? (this.delegateJobs ?? this.localJobs)?.compactNote() : null;
-      if (note) parts.push(note);
-      if (this._startSnapshot) {
-        const stNote = stateNote(this.currentAnnounced(), this._wireTools);
-        if (stNote) parts.push(stNote);
-      }
-      if ((this.applied.permissionMode ?? 'auto') === 'plan') parts.push(HANDOFF_BLOCK);
-      if (this.decisionStore) {
-        const decNote = renderDecisions(this.decisionStore.list(this.sessionId));
-        if (decNote) parts.push(decNote);
-      }
-      if (parts.length) response = { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: parts.join('\n\n') } };
+      const text = this.buildCompactNote();
+      if (text) response = { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: text } };
     } catch { /* 出错就不介入 */ }
+    try {
+      this.writeLine({ type: 'control_response', response: { subtype: 'success', request_id: requestId, response } });
+    } catch { /* 进程已退出 */ }
+  }
+
+  /** request_compaction：记下 focus，轮末执行 /compact；每个压缩周期首次调用时返回压缩前清单 */
+  private handleRequestCompaction(args: Record<string, unknown>, meta: { toolUseId?: string }) {
+    const tu = meta.toolUseId ? this.toolUses.get(meta.toolUseId) : undefined;
+    if (tu && !tu.mainThread) {
+      return {
+        content: [{ type: 'text', text: 'request_compaction can only be called from the main conversation, not from a subagent.' }],
+        isError: true,
+      };
+    }
+    const focus = typeof args?.focus === 'string' ? cleanCompactFocus(args.focus) : '';
+    this.turnCompactRequested = true;
+    this.advisor?.request(focus);
+    if (!this.checklistIssued) {
+      this.checklistIssued = true;
+      const items = this.decisionStore ? this.decisionStore.list(this.sessionId) : [];
+      return {
+        content: [{ type: 'text', text: `${precompactChecklist(items)}\n\n完成后以一行状态结束本轮。` }],
+      };
+    }
+    return {
+      content: [{ type: 'text', text: 'Compaction scheduled. End your turn now with a one-line status.' }],
+    };
+  }
+
+  /**
+   * PreCompact(auto) hook：CLI 每次请求模型前都会重新判断自动压缩，所以在 autoAt + 18k 之前一直拦，
+   * 给模型留出执行清单的步数；清单每周期只经 pendingNote 下发一次。超过放行线、或拿不到放行线时已拦过一次，就放行。
+   */
+  private onPreCompactHook(requestId: string): void {
+    let response: Json = {};
+    try {
+      if (this.advisor) {
+        const autoAt = this.advisor.currentLimits()?.autoAt;
+        const block = autoAt != null ? this.advisor.used < autoAt + PRECOMPACT_OVERFLOW_MARGIN : !this.preCompactBlocked;
+        if (block) {
+          if (!this.preCompactBlocked) {
+            this.preCompactBlocked = true;
+            this.checklistIssued = true;
+            const items = this.decisionStore ? this.decisionStore.list(this.sessionId) : [];
+            const note = `${precompactChecklist(items)}
+
+上下文已到压缩线，先执行清单，然后立刻调用 request_compaction 并结束本轮。`;
+            this.preCompactNote = note;
+            this.addPendingNote(note);
+          }
+          response = { decision: 'block', reason: 'host will compact after checklist' };
+        }
+      }
+    } catch { /* 出错就放行 */ }
     try {
       this.writeLine({ type: 'control_response', response: { subtype: 'success', request_id: requestId, response } });
     } catch { /* 进程已退出 */ }
@@ -2304,7 +2391,7 @@ export class Runner {
         planSeconds > 0
           ? this.startPromptCountdown(id, planSeconds, () => {
               const cur = this.prompts.find((x) => x.id === id && x.kind === 'plan');
-              if (!cur) return;
+              if (!cur || cur.kind !== 'plan') return;
               this.hooks.onPlanAutoApproved?.(id, cur.toolUseId);
               if (this.reply(id, { kind: 'approve' })) {
                 this.hooks.onMode?.('auto');
@@ -2414,6 +2501,7 @@ export class Runner {
     this.turnInterrupted = true;
     this.turnCompactRequested = false;
     this.turnCompactPipeline = false;
+    this.checklistIssued = false;
     this.advisor?.cancelRequest();
     this.evolve?.monitor.cancelOpen({ sessionId: this.sessionId, scope: 'main' });
     // 卡在等用户回应的工具先拒掉，CLI 才能顺利走中断流程
@@ -2591,6 +2679,8 @@ export class Runner {
           this.onPostToolHook(id, msg.request.input ?? {});
         } else if (typeof id === 'string' && msg.request?.subtype === 'hook_callback' && msg.request.callback_id === COMPACT_HOOK_ID) {
           this.onCompactHook(id);
+        } else if (typeof id === 'string' && msg.request?.subtype === 'hook_callback' && msg.request.callback_id === PRECOMPACT_HOOK_ID) {
+          this.onPreCompactHook(id);
         } else if (typeof id === 'string' && msg.request?.subtype === 'hook_callback' && msg.request.callback_id === RTK_HOOK_ID) {
           void this.onRtkHook(id, msg.request.input ?? {});
         } else if (typeof id === 'string') {
@@ -2645,6 +2735,9 @@ export class Runner {
       if (!addedTool && !msg.parent_tool_use_id && msg.isReplay !== true && this._phase === 'tool-boundary' && this.prompts.length === 0 && this.activeToolUses.size === 0) {
         this.setPhase('generating');
       }
+      if (!msg.parent_tool_use_id && msg.isReplay !== true && this._compactedAt > 0) {
+        this._postCompactAssistant = true;
+      }
       if (!msg.parent_tool_use_id && msg.message?.usage && typeof msg.message.usage === 'object') {
         this.advisor?.observeAssistant(msg.message.usage as Json);
       }
@@ -2656,7 +2749,11 @@ export class Runner {
         this._wireTools = new Set(msg.tools.filter((x): x is string => typeof x === 'string'));
       } else if (msg.subtype === 'compact_boundary' && !msg.parent_tool_use_id) {
         this._compactedAt = this.now();
+        this._postCompactAssistant = false;
         this.turnCompacted = true;
+        this.checklistIssued = false;
+        this.preCompactBlocked = false;
+        this.clearPreCompactNote();
         this.advisor?.observeCompact();
       } else if (msg.subtype === 'status' && !msg.parent_tool_use_id) {
         this.syncCliMode(msg.permissionMode);
@@ -2981,6 +3078,7 @@ export class Runner {
     this.turnCompacted = false;
     this.turnCompactRequested = false;
     this.turnCompactPipeline = false;
+    if (this.turnInterrupted) this.checklistIssued = false;
     this.turnInterrupted = false;
     this._drainStoppedInTurn = false;
     this.lastRateLimit = null;
@@ -3130,6 +3228,7 @@ export class Runner {
     this.turnCompacted = false;
     this.turnCompactRequested = false;
     this.turnCompactPipeline = false;
+    if (this.turnInterrupted) this.checklistIssued = false;
     this.turnInterrupted = false;
     this._drainStoppedInTurn = false;
     this.stdinQueued.clear();

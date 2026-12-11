@@ -15,7 +15,7 @@ export function idleCheckText(ttlMs: number = IDLE_TTL_1H_MS, leadMs: number = I
   const leadMin = Math.round(leadMs / 60000);
   return (
     `${IDLE_CHECK_PREFIX}会话已空闲约 ${idleMin} 分钟，提示缓存约 ${leadMin} 分钟后失效，之后续接要为整段上下文重新计费。请判断：最初的任务是否尚未完成、之后还会继续？\n` +
-    `- 会继续：把后续需要的状态（目标、已完成、待办、关键文件与决定、待用户确认的问题）整理好，较长或需长期保留的内容写入文件，然后调用 request_compaction，focus 里写清这些要点。不要继续推进任务本身。\n` +
+    `- 会继续：调用 request_compaction，不要继续推进任务本身。\n` +
     `- 已完成或不会继续：只回复「无需压缩」，不做其他操作。`
   );
 }

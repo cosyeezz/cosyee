@@ -22,7 +22,7 @@ const READ_ONLY = { readOnlyHint: true };
 export const REQUEST_COMPACTION_TOOL = {
   name: 'request_compaction',
   description:
-    'Compact this conversation into a summary to free context. After calling, end your turn with a one-line status; you will be prompted to continue from the summary.',
+    'Compact this conversation into a summary to free context. Compaction runs when your turn ends; end your turn with a one-line status.',
   inputSchema: {
     type: 'object',
     properties: {

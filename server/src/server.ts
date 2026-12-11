@@ -1490,6 +1490,10 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     console.warn('[ledger] 初始化失败，已停用账本（不影响服务启动）:', e);
     ledger = null;
   }
+  manager.setCompactPricing({
+    priceTable: () => pricing.table(),
+    ledgerWindows: ledger ? (f) => ledger!.list(f) : undefined,
+  });
   const stopUploadSweeper = startUploadSweeper();
 
   // COSYEE_BROWSER_NAMESPACE：只给测试用（另起一个服务时用另一套 agent-browser 后台进程，不碰正在用的浏览器）

@@ -1077,7 +1077,7 @@ describe('delegate 委派按子代理展示', () => {
 });
 
 describe('动态压缩与续接事件（Part C）', () => {
-  it('cosyee_user origin=compact-request / compact-presend 生成 local 轮并带对应状态文案', () => {
+  it('cosyee_user origin=compact-check / compact-request / compact-presend 生成对应状态文案，历史回放一致', () => {
     const s1 = applyEvents(
       initState(),
       [{ type: 'cosyee_user', text: '/compact keep goal', at: 1000, origin: 'compact-request' }],
@@ -1090,7 +1090,32 @@ describe('动态压缩与续接事件（Part C）', () => {
       [{ type: 'cosyee_user', text: '/compact', at: 2000, origin: 'compact-presend' }],
       2000,
     );
-    expect(s2.turns[0]).toMatchObject({ local: true, status: 'understanding', statusText: '发送前先压缩上下文' });
+    expect(s2.turns[0]).toMatchObject({ local: true, status: 'understanding', statusText: '正在压缩上下文…' });
+
+    // 清单轮 → 紧跟压缩轮：1/2 整理纪要 → 2/2 生成摘要
+    const s3 = applyEvents(
+      initState(),
+      [
+        { type: 'cosyee_user', text: '【压缩前清单】压缩前先做两件事', at: 1000, origin: 'compact-check' },
+        { type: 'result', subtype: 'success', is_error: false },
+        { type: 'cosyee_user', text: '/compact keep goal', at: 2000, origin: 'compact-request' },
+      ],
+      2000,
+    );
+    expect(s3.turns[0]).toMatchObject({ note: 'compact-check', statusText: '压缩 1/2：整理纪要' });
+    expect(s3.turns[1]).toMatchObject({ local: true, status: 'understanding', statusText: '压缩 2/2：生成摘要' });
+
+    // 历史回放：同样识别 compact-check 且不显示为用户气泡，后续 /compact 带 2/2 文案
+    const hist = fromHistory(
+      [
+        { type: 'user', uuid: 'u1', timestamp: '2026-01-01T00:00:01Z', message: { role: 'user', content: '【压缩前清单】压缩前先做两件事' } },
+        { type: 'assistant', uuid: 'a1', parentUuid: 'u1', timestamp: '2026-01-01T00:00:02Z', message: { id: 'm1', role: 'assistant', content: [{ type: 'text', text: '已整理' }] } },
+        { type: 'user', uuid: 'u2', parentUuid: 'a1', timestamp: '2026-01-01T00:00:03Z', message: { role: 'user', content: '<command-name>/compact</command-name>' } },
+      ],
+      { running: true },
+    );
+    expect(hist.turns[0]).toMatchObject({ note: 'compact-check' });
+    expect(hist.turns[1]).toMatchObject({ local: true, statusText: '压缩 2/2：生成摘要' });
   });
 
   it('实时：进行中的 /compact 轮收到主线程 compact_boundary 后标记 compacted=true 并保留 meta 记录', () => {

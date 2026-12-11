@@ -254,17 +254,20 @@ describe('ConversationView：模型切换与上下文压缩分隔提示', () => 
     expect(stepsEl.querySelector('[role="separator"]')!.textContent).toBe('已自动压缩上下文 · 182k → 24k · 12 秒');
   });
 
-  it('进行中的压缩轮显示「正在压缩上下文…」/「发送前先压缩上下文」；continue 轮渲染系统提示而非用户气泡', async () => {
+  it('进行中的压缩轮显示「正在压缩上下文…」/「压缩 2/2：生成摘要」；compact-check 与 continue 轮渲染系统提示而非用户气泡', async () => {
     const turns = [
       makeTurn('t0', { local: true, userText: '/compact focus', status: 'understanding', statusText: '正在压缩上下文…', answer: '' }),
-      makeTurn('t1', { local: true, userText: '/compact', status: 'running', statusText: '发送前先压缩上下文', answer: '' }),
-      makeTurn('t2', { note: 'continue', userText: 'The conversation was compacted at your request. Continue the task from the summary.', answer: '继续处理' }),
+      makeTurn('t1', { note: 'compact-check', userText: '【压缩前清单】压缩前先做两件事', status: 'done', answer: '已整理纪要' }),
+      makeTurn('t2', { local: true, userText: '/compact', status: 'running', statusText: '压缩 2/2：生成摘要', answer: '' }),
+      makeTurn('t3', { note: 'continue', userText: 'The conversation was compacted at your request. Continue the task from the summary.', answer: '继续处理' }),
     ];
     await mount({ turns });
 
     const compacting = Array.from(host!.querySelectorAll('[data-kind="compacting"]')).map((el) => el.textContent);
-    expect(compacting).toEqual(['正在压缩上下文…', '发送前先压缩上下文']);
+    expect(compacting).toEqual(['正在压缩上下文…', '压缩 2/2：生成摘要']);
 
+    const check = host!.querySelector('[data-kind="compact-check"]');
+    expect(check?.textContent).toBe('压缩前整理纪要');
     const cont = host!.querySelector('[data-kind="continue"]');
     expect(cont?.textContent).toBe('已按模型请求压缩上下文，继续任务');
     // 不会渲染任何用户气泡

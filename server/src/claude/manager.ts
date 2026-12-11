@@ -8,7 +8,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   AUTO_CONTINUE_TEXT,
+  BUILTIN_PRICES,
   DEFAULT_DELEGATE_MAX_RUNS,
+  DEFAULT_PROMPT_COUNTDOWN,
   DELEGATE_ACCOUNT_GROUPS,
   DELEGATE_BACKEND_IDS,
   isAccountFamily,
@@ -17,7 +19,10 @@ import {
   type DelegateAccountGroup,
   type DelegateBackendId,
   type DelegateNotification,
+  type LedgerWindowKind,
+  type LedgerWindowList,
   type ModelAlias,
+  type PriceTable,
   type SubagentAccountOption,
   type SubagentAgentPromptResponse,
   type SubagentConfig,
@@ -66,13 +71,15 @@ import { MAX_AUTO_RETRIES, RATE_LIMIT_BUFFER_MS, RATE_LIMIT_FALLBACK_MS, type St
 import { ToolProfiles } from '../toolProfiles.js';
 import { AGENT_NAME_RE, HttpError, type PlanRecord, type StateStore, TOOL_NAME_RE, parseSubagents } from '../workspaces.js';
 import { type AlignAccount, alignSessionConfig, modelAvailable } from './accountAlign.js';
-import { HANDOFF_INSTRUCTION, HANDOFF_PENDING_TTL_MS } from './handoff.js';
+import { buildHandoffInstruction, HANDOFF_PENDING_TTL_MS } from './handoff.js';
 import { AutoTitle } from './autotitle.js';
 import { CompactAdvisor, type CompactLimits } from './compactAdvisor.js';
+import { cleanCompactFocus, precompactChecklist } from './compactChecklist.js';
+import { estimateCompactCosts, pickSubscriptionUsdPer100 } from './compactCost.js';
 import { IdleCompactWatch, idleCheckText } from './idleCompact.js';
 import { IDLE_COMPACT_DEFAULT, sanitizeIdleCompact, type IdleCompactSettings } from '@cosyee/shared';
 import { type Announced, PLAN_APPROVED_NOTE } from './notices.js';
-import { DecisionStore } from './decisionStore.js';
+import { DecisionStore, renderDecisions } from './decisionStore.js';
 import { type PersistedPrompt, PromptStore, sanitizeQuestions, toPendingPrompt } from './promptStore.js';
 import { TranslationStore } from '../translate/store.js';
 import { QueueStore, toQueueItems, type QueuedMessage } from './queueStore.js';
@@ -96,13 +103,39 @@ interface HeldMessage {
 
 /** 进行中的动态压缩流水线（按会话） */
 interface CompactFlow {
-  origin: 'request' | 'presend' | 'idle';
+  origin: 'request' | 'presend' | 'idle' | 'manual';
+  /** check = 压缩前清单整理轮；compact = /compact 生成摘要轮 */
+  stage: 'check' | 'compact';
+  /** 手动 /compact 附带的用户 focus，在清单轮结束后拼在模型 focus 后面 */
+  userFocus?: string;
   /** 闲置预压缩的压缩轮：收尾保持安静（用户插话后置 false） */
   quiet?: boolean;
   startedAt: number;
   cwd: string;
   config: SessionConfig;
   held: HeldMessage[];
+}
+
+/** 内存中的发送前压缩卡（不落 promptStore；服务重启时不恢复卡片，held 消息留在 queueStore） */
+interface CompactPromptEntry {
+  prompt: Extract<PendingPrompt, { kind: 'compact' }>;
+  held: HeldMessage[];
+  cwd: string;
+  config: SessionConfig;
+  isNew?: boolean;
+  timer: NodeJS.Timeout | null;
+  remainingMs: number;
+}
+
+/** 会话运行中收到的手动 /compact：先排队，等当前轮结束出队后再走「清单轮 → 压缩轮」 */
+interface PendingManualCompact {
+  id: string;
+  text: string;
+  userFocus: string;
+  cwd: string;
+  config: SessionConfig;
+  mode: QueueMode;
+  at: number;
 }
 
 /** 一个 WebSocket 连接的抽象，便于测试。 */
@@ -216,6 +249,10 @@ export interface ManagerOptions {
   handoffPrefOf?: (account: string) => HandoffPref | null;
   /** 用户发起交接时记下本次设置（key = 原会话交接前的账号），由 server 接到 StateStore.setHandoffPref */
   onHandoffStarted?: (fromAccount: string, pref: HandoffPref) => void;
+  /** 获取当前价格表（发送前压缩卡费用估算用；不传退回内置价格表） */
+  priceTable?: () => PriceTable;
+  /** 查询订阅账本窗口列表（发送前压缩卡换算额度百分比用；不传则按 API 价折算） */
+  ledgerWindows?: (filter: { backend: LedgerBackend; account: string; kind: LedgerWindowKind }) => LedgerWindowList | null;
 }
 
 /** 会话级账号切换状态事件 */
@@ -623,6 +660,16 @@ export class Manager {
   private announced = new Map<string, Announced>();
   /** 进行中的动态压缩流水线（含宿主暂存的待发送用户消息） */
   private compactFlows = new Map<string, CompactFlow>();
+  /** 发送前压缩卡（内存态，不写 promptStore） */
+  private compactPrompts = new Map<string, CompactPromptEntry>();
+  /** 会话运行中排队的手动 /compact，出队时再走「清单轮 → 压缩轮」 */
+  private pendingManualCompacts = new Map<string, PendingManualCompact>();
+  /** 无 promptStore 时给新 runner 注入的一次性 pendingNote 队列 */
+  private pendingInitNotes = new Map<string, string[]>();
+  /** 已为某次 compact_boundary 补发过重建带回 note 的时间戳（避免重复送达） */
+  private lastRebuildCompactedAt = new Map<string, number>();
+  private priceTable: () => PriceTable = () => BUILTIN_PRICES;
+  private ledgerWindows?: (filter: { backend: LedgerBackend; account: string; kind: LedgerWindowKind }) => LedgerWindowList | null;
   private readonly accounts?: SessionAccounts;
   private readonly configs?: SessionConfigStore;
   private readonly accountModels?: AccountModelSources;
@@ -821,6 +868,8 @@ export class Manager {
     this.promptStore = opts.prompts ?? (opts.dots?.stateDir ? new PromptStore(opts.dots.stateDir) : undefined);
     this.decisionStore = opts.decisions ?? (opts.dots?.stateDir ? new DecisionStore(opts.dots.stateDir) : undefined);
     this.promptCountdown = opts.promptCountdown;
+    if (opts.priceTable) this.priceTable = opts.priceTable;
+    this.ledgerWindows = opts.ledgerWindows;
     this.translationStore = opts.translations ?? (opts.dots?.stateDir ? new TranslationStore(opts.dots.stateDir) : undefined);
     this.switchLog = opts.switchLog ?? (opts.dots?.stateDir ? new AccountSwitchLog(opts.dots.stateDir) : undefined);
     this.autoTitle = new AutoTitle({
@@ -887,6 +936,15 @@ export class Manager {
         if (this.promptStore.read(id).prompts.length > 0) this.dots.setAttention?.(id, true);
       }
     }
+  }
+
+  /** 注入发送前压缩卡用的价格表与订阅账本查询（由 server 在初始化完 pricing/ledger 后调用） */
+  setCompactPricing(opts: {
+    priceTable?: () => PriceTable;
+    ledgerWindows?: (filter: { backend: LedgerBackend; account: string; kind: LedgerWindowKind }) => LedgerWindowList | null;
+  }): void {
+    if (opts.priceTable) this.priceTable = opts.priceTable;
+    if ('ledgerWindows' in opts) this.ledgerWindows = opts.ledgerWindows;
   }
 
   /** 某会话当前正在运行的常驻后台任务数（0 表示无） */
@@ -1472,7 +1530,9 @@ export class Manager {
           this.requireId(msg.sessionId);
           if (typeof msg.id !== 'string' || !msg.id) throw new Error('请求 id 不合法');
           if (typeof msg.hold !== 'boolean') throw new Error('hold 不合法');
-          this.runners.get(msg.sessionId)?.holdPrompt(msg.id, msg.hold);
+          if (!this.holdCompactPrompt(msg.sessionId, msg.id, msg.hold)) {
+            this.runners.get(msg.sessionId)?.holdPrompt(msg.id, msg.hold);
+          }
           break;
         case 'delegate.stop':
           this.requireId(msg.sessionId);
@@ -1511,11 +1571,16 @@ export class Manager {
     if (!isSessionUuid(id)) throw new Error('消息 id 不合法');
   }
 
-  /** 合并活跃 runner 内存中的待回应请求与磁盘上重启残留的请求（磁盘残留项带 stale: true） */
+  /** 合并活跃 runner 内存中的待回应请求、发送前压缩卡与磁盘上重启残留的请求（磁盘残留项带 stale: true） */
   private mergedPromptItems(id: string, runnerItems?: PendingPrompt[]): PendingPrompt[] {
     const live = runnerItems ?? (this.runners.get(id)?.promptItems?.() ?? []);
     const out: PendingPrompt[] = live.map((p) => ({ ...p }));
     const liveIds = new Set(out.map((p) => p.id));
+    const compact = this.compactPrompts.get(id);
+    if (compact && !liveIds.has(compact.prompt.id)) {
+      liveIds.add(compact.prompt.id);
+      out.push({ ...compact.prompt });
+    }
     if (this.promptStore) {
       for (const persisted of this.promptStore.read(id).prompts) {
         if (liveIds.has(persisted.id)) continue;
@@ -1593,12 +1658,28 @@ export class Manager {
       case 'intentCorrect':
         if (typeof rp.text !== 'string') throw new Error('text 不合法');
         break;
+      case 'compactChoice':
+        if (rp.choice !== 'check' && rp.choice !== 'direct' && rp.choice !== 'handoff') {
+          throw new Error('choice 不合法');
+        }
+        break;
       case 'skip':
       case 'approve':
       case 'intentConfirm':
         break;
       default:
         throw new Error('回应类型不合法');
+    }
+    const reqId = msg.reqId !== undefined ? { reqId: msg.reqId } : {};
+    const compactEntry = this.compactPrompts.get(msg.sessionId);
+    if (compactEntry && compactEntry.prompt.id === msg.id) {
+      if (msg.reply.kind !== 'compactChoice') {
+        this.safeSend(client, { t: 'prompt.reply.result', sessionId: msg.sessionId, id: msg.id, ...reqId, ok: false, reason: 'stale' });
+        return;
+      }
+      this.resolveCompactPrompt(msg.sessionId, msg.reply.choice);
+      this.safeSend(client, { t: 'prompt.reply.result', sessionId: msg.sessionId, id: msg.id, ...reqId, ok: true });
+      return;
     }
     // 在 runner.reply（会同步触发 emitPrompts）前先写计划结局，防止被 emitPrompts 快照 diff 误判为 dropped
     const planTarget = this.mergedPromptItems(msg.sessionId).find((p) => p.id === msg.id);
@@ -1614,7 +1695,6 @@ export class Manager {
       if (cwd) this.changed(cwd);
     }
     const ok = this.runners.get(msg.sessionId)?.reply(msg.id, msg.reply) === true;
-    const reqId = msg.reqId !== undefined ? { reqId: msg.reqId } : {};
     if (ok) {
       if (msg.reply.kind === 'approve') {
         // 批准计划后会话已切到 auto：记下，刷新页面后据此还原
@@ -1756,6 +1836,7 @@ export class Manager {
       !this.isHolding(id) &&
       !this.pendingResume.has(id) &&
       !this.compactFlows.has(id) &&
+      !this.compactPrompts.has(id) &&
       (!r || r.status === 'idle') &&
       this.hasUndeliveredPersistedQueue(id)
     ) {
@@ -1827,6 +1908,14 @@ export class Manager {
     let config =
       (creating ? null : (this.configs?.get(p.toId) ?? null)) ?? this.sessionDefaults() ?? { model: 'sonnet', effort: 'medium' };
     if (creating && p.handoff) config = this.applyHandoffTarget(p.toId, p.handoff, config);
+    // 交接新建会话：复制原会话的纪要，广播给横条并通过首轮 pendingNote（additionalContext）带入上下文
+    if (creating && p.handoff && p.handoffFrom && isSafeId(p.handoffFrom) && p.handoffFrom !== p.toId && this.decisionStore) {
+      const copied = this.decisionStore.copy(p.handoffFrom, p.toId);
+      if (copied.length > 0) {
+        this.emit(p.toId, { t: 'decisions', sessionId: p.toId, items: copied });
+        this.queueInitNote(p.toId, renderDecisions(copied, 'handoff'));
+      }
+    }
     this.sendInternal(p.toId, cwd!, p.text, config, {
       isNew: creating,
       msgId: p.msgId,
@@ -2070,6 +2159,29 @@ export class Manager {
       return;
     }
     if (!opts.origin && !opts.skipCompactCheck) {
+      const compactPrompt = this.compactPrompts.get(id);
+      if (compactPrompt) {
+        const heldId = opts.msgId || randomUUID();
+        const mode: QueueMode = opts.mode ?? 'later';
+        const at = this.now();
+        const entry: HeldMessage = { id: heldId, text, cwd, config, mode, at, ...(opts.source ? { source: opts.source } : {}) };
+        const existingIdx = compactPrompt.held.findIndex((h) => h.id === heldId);
+        if (existingIdx >= 0) compactPrompt.held[existingIdx] = entry;
+        else compactPrompt.held.push(entry);
+        this.queueStore?.upsert(id, {
+          id: heldId,
+          text,
+          mode,
+          createdAt: at,
+          state: 'held',
+          heldReason: 'compact',
+          ...(opts.source ? { source: opts.source } : {}),
+        });
+        this.emitQueue(id);
+        this.configs?.set(id, config);
+        this.cwdOf.set(id, cwd);
+        return;
+      }
       const active = this.compactFlows.get(id);
       if (active) {
         const heldId = opts.msgId || randomUUID();
@@ -2093,22 +2205,45 @@ export class Manager {
         this.cwdOf.set(id, cwd);
         return;
       }
+      const manualMatch = /^\/compact(?:\s+([\s\S]*))?$/.exec(text.trim());
+      if (manualMatch) {
+        const userFocus = cleanCompactFocus(manualMatch[1] ?? '');
+        const existing = this.runners.get(id);
+        if (!existing || existing.status === 'idle') {
+          this.startCompactCheck(id, cwd, config, { origin: 'manual', held: [], userFocus, isNew: opts.isNew });
+          return;
+        }
+        // 会话在跑时先排队，当前轮结束后出队再走「清单轮 → 压缩轮」
+        const msgId = opts.msgId || randomUUID();
+        const mode: QueueMode = opts.mode ?? 'later';
+        const at = this.now();
+        const prev = this.pendingManualCompacts.get(id);
+        if (prev) this.queueStore?.remove(id, prev.id);
+        this.pendingManualCompacts.set(id, { id: msgId, text, userFocus, cwd, config, mode, at });
+        this.queueStore?.upsert(id, {
+          id: msgId,
+          text,
+          mode,
+          createdAt: at,
+          state: 'held',
+          heldReason: 'compact',
+          ...(opts.source ? { source: opts.source } : {}),
+        });
+        this.configs?.set(id, config);
+        this.cwdOf.set(id, cwd);
+        this.emitQueue(id);
+        return;
+      }
       if (!text.trimStart().startsWith('/')) {
         const existing = this.runners.get(id);
         if (!existing || existing.status === 'idle') {
           const resetPending = existing?.resetPending === true;
-          if (this.advisors.get(id)?.shouldPreCompact(resetPending)) {
+          const advisor = this.advisors.get(id);
+          if (advisor?.shouldPreCompact(resetPending)) {
             const heldId = opts.msgId || randomUUID();
             const mode: QueueMode = opts.mode ?? 'later';
             const at = this.now();
-            const flow: CompactFlow = {
-              origin: 'presend',
-              startedAt: at,
-              cwd,
-              config,
-              held: [{ id: heldId, text, cwd, config, mode, at, ...(opts.source ? { source: opts.source } : {}) }],
-            };
-            this.compactFlows.set(id, flow);
+            const heldMsg: HeldMessage = { id: heldId, text, cwd, config, mode, at, ...(opts.source ? { source: opts.source } : {}) };
             this.queueStore?.upsert(id, {
               id: heldId,
               text,
@@ -2118,17 +2253,15 @@ export class Manager {
               heldReason: 'compact',
               ...(opts.source ? { source: opts.source } : {}),
             });
-            this.emitQueue(id);
-            try {
-              this.sendToRunner(id, cwd, '/compact', config, { isNew: opts.isNew, origin: 'compact-presend' });
-            } catch (e) {
-              if (this.compactFlows.get(id) === flow) {
-                this.compactFlows.delete(id);
-                this.queueStore?.remove(id, heldId);
-                this.emitQueue(id);
-              }
-              throw e;
+            this.configs?.set(id, config);
+            this.cwdOf.set(id, cwd);
+            if (advisor.cacheExpired) {
+              this.openCompactPrompt(id, cwd, config, heldMsg, advisor, opts.isNew);
+              this.emitQueue(id);
+              return;
             }
+            // resetPending 且缓存未过期：直接走「清单轮 → 压缩轮」
+            this.startCompactCheck(id, cwd, config, { origin: 'presend', held: [heldMsg], isNew: opts.isNew });
             return;
           }
         }
@@ -2164,6 +2297,7 @@ export class Manager {
       !this.resumingSession.has(id) &&
       !this.deliveringQueue.has(id) &&
       !this.compactFlows.has(id) &&
+      !this.compactPrompts.has(id) &&
       !this.runners.get(id) &&
       this.hasUndeliveredPersistedQueue(id)
     ) {
@@ -2251,9 +2385,20 @@ export class Manager {
   // ───────────── 排队消息 / 回退 ─────────────
 
   private heldQueueItems(id: string): QueueItem[] {
+    const out: QueueItem[] = [];
+    const compactPrompt = this.compactPrompts.get(id);
+    if (compactPrompt) {
+      for (const h of compactPrompt.held) out.push({ id: h.id, text: h.text, mode: h.mode, at: h.at, held: 'compact' as const });
+    }
     const flow = this.compactFlows.get(id);
-    if (!flow || flow.held.length === 0) return [];
-    return flow.held.map((h) => ({ id: h.id, text: h.text, mode: h.mode, at: h.at, held: 'compact' as const }));
+    if (flow) {
+      for (const h of flow.held) out.push({ id: h.id, text: h.text, mode: h.mode, at: h.at, held: 'compact' as const });
+    }
+    const manual = this.pendingManualCompacts.get(id);
+    if (manual) {
+      out.push({ id: manual.id, text: manual.text, mode: manual.mode, at: manual.at, held: 'compact' as const });
+    }
+    return out;
   }
 
   private mergedQueueItems(id: string, runnerItems?: QueueItem[]): QueueItem[] {
@@ -2279,6 +2424,26 @@ export class Manager {
 
   /** 撤回一条排队消息：先查宿主暂存的压缩等待项，再查 CLI 队列，最后查磁盘持久化队列（如 restart held / 重启未投递项）；text 是原文，前端填回输入框 */
   private async queueCancel(client: Client, sessionId: string, id: string): Promise<void> {
+    const compactPrompt = this.compactPrompts.get(sessionId);
+    if (compactPrompt) {
+      const idx = compactPrompt.held.findIndex((h) => h.id === id);
+      if (idx >= 0) {
+        const [removed] = compactPrompt.held.splice(idx, 1);
+        this.queueStore?.remove(sessionId, id);
+        if (compactPrompt.held.length === 0) this.dismissCompactPrompt(sessionId);
+        this.emitQueue(sessionId);
+        this.safeSend(client, { t: 'queue.cancelled', sessionId, id, ok: true, text: removed!.text });
+        return;
+      }
+    }
+    const manual = this.pendingManualCompacts.get(sessionId);
+    if (manual && manual.id === id) {
+      this.pendingManualCompacts.delete(sessionId);
+      this.queueStore?.remove(sessionId, id);
+      this.emitQueue(sessionId);
+      this.safeSend(client, { t: 'queue.cancelled', sessionId, id, ok: true, text: manual.text });
+      return;
+    }
     const flow = this.compactFlows.get(sessionId);
     if (flow) {
       const idx = flow.held.findIndex((h) => h.id === id);
@@ -2322,7 +2487,11 @@ export class Manager {
 
   /** 立即发送一条排队消息：中断当前轮并马上执行它。失败（已不在排队 / 处于 held）时重发一次队列快照让前端对齐 */
   private async queueSendNow(client: Client, sessionId: string, id: string): Promise<void> {
-    if (this.compactFlows.get(sessionId)?.held.some((h) => h.id === id)) {
+    if (
+      this.compactPrompts.get(sessionId)?.held.some((h) => h.id === id) ||
+      this.pendingManualCompacts.get(sessionId)?.id === id ||
+      this.compactFlows.get(sessionId)?.held.some((h) => h.id === id)
+    ) {
       this.safeSend(client, { t: 'queue', sessionId, items: this.mergedQueueItems(sessionId) });
       return;
     }
@@ -2412,7 +2581,13 @@ export class Manager {
     const r = this.runners.get(id);
     if (!r || !r.alive || r.status !== 'idle') return false;
     if (this.shuttingDown || this.isDraining(id) || this.isHolding(id)) return false;
-    if (this.compactFlows.has(id) || this.replacingRunner.has(id) || this.resumingSession.has(id)) return false;
+    if (
+      this.compactFlows.has(id) ||
+      this.compactPrompts.has(id) ||
+      this.pendingManualCompacts.has(id) ||
+      this.replacingRunner.has(id) ||
+      this.resumingSession.has(id)
+    ) return false;
     if (this.promptStore && this.promptStore.read(id).prompts.length > 0) return false;
     if (r.queueItems().length > 0) return false;
     if (this.queueStore && toQueueItems(this.queueStore.read(id)).length > 0) return false;
@@ -2457,19 +2632,305 @@ export class Manager {
     };
   }
 
+  /** 给即将启动（或已存活）的 runner 排队一条一次性 pendingNote，经首轮 UserPromptSubmit additionalContext 注入 */
+  private queueInitNote(id: string, note: string): void {
+    const trimmed = note.trim();
+    if (!trimmed) return;
+    const r = this.runners.get(id);
+    if (r?.alive) {
+      r.addPendingNote(trimmed);
+      return;
+    }
+    if (this.promptStore) {
+      this.promptStore.addNote(id, trimmed);
+      return;
+    }
+    let list = this.pendingInitNotes.get(id);
+    if (!list) this.pendingInitNotes.set(id, (list = []));
+    if (!list.includes(trimmed)) list.push(trimmed);
+  }
+
+  /** 启动「清单轮 → 压缩轮」流水线的第一阶段（清单轮） */
+  private startCompactCheck(
+    id: string,
+    cwd: string,
+    config: SessionConfig,
+    opts: { origin: 'presend' | 'manual'; held: HeldMessage[]; userFocus?: string; isNew?: boolean; keepHeldOnError?: boolean },
+  ): void {
+    const at = this.now();
+    const flow: CompactFlow = {
+      origin: opts.origin,
+      stage: 'check',
+      ...(opts.userFocus ? { userFocus: opts.userFocus } : {}),
+      startedAt: at,
+      cwd,
+      config,
+      held: [...opts.held],
+    };
+    this.compactFlows.set(id, flow);
+    if (opts.held.length > 0) this.emitQueue(id);
+    const items = this.decisionStore?.list(id) ?? [];
+    const checkText = precompactChecklist(items);
+    try {
+      this.sendToRunner(id, cwd, checkText, config, { isNew: opts.isNew, origin: 'compact-check', source: 'system' });
+    } catch (e) {
+      if (this.compactFlows.get(id) === flow) {
+        this.compactFlows.delete(id);
+        if (!opts.keepHeldOnError && opts.held.length > 0) {
+          this.queueStore?.removeMany(id, new Set(opts.held.map((h) => h.id)));
+          this.emitQueue(id);
+        }
+      }
+      throw e;
+    }
+  }
+
+  /** 按当前账号与价格表估算发送前压缩卡三个选项的费用 */
+  private estimateCompactCard(
+    id: string,
+    config: SessionConfig,
+    advisor: CompactAdvisor,
+  ): ReturnType<typeof estimateCompactCosts> {
+    const accountId = this.runners.get(id)?.accountId ?? this.accounts?.resolve(id).id ?? DEFAULT_ID;
+    const isKiro = this.accounts?.isKiro?.(accountId) === true;
+    const isApi = this.accounts?.isApi?.(accountId) === true;
+    const accountKind: LedgerAccountKind = isKiro ? 'kiro' : isApi ? 'api' : 'subscription';
+    const usdPer100 =
+      accountKind === 'subscription' && this.ledgerWindows
+        ? pickSubscriptionUsdPer100(
+            this.ledgerWindows({ backend: 'claude', account: accountId, kind: 'session' }),
+            this.ledgerWindows({ backend: 'claude', account: accountId, kind: 'weekly' }),
+          )
+        : null;
+    return estimateCompactCosts({
+      table: this.priceTable(),
+      model: config.model,
+      usedTokens: advisor.used,
+      ttlMs: advisor.ttlMs,
+      accountKind,
+      usdPer100,
+      allowHandoff: Boolean(this.accounts),
+    });
+  }
+
+  /** 缓存过期触发 presend 时弹出内存态压缩卡，并启动倒计时（到点默认走「先整理再压缩」） */
+  private openCompactPrompt(
+    id: string,
+    cwd: string,
+    config: SessionConfig,
+    heldMsg: HeldMessage,
+    advisor: CompactAdvisor,
+    isNew?: boolean,
+  ): void {
+    this.dismissCompactPrompt(id, false);
+    const est = this.estimateCompactCard(id, config, advisor);
+    const seconds = this.promptCountdown?.().intentSeconds ?? DEFAULT_PROMPT_COUNTDOWN.intentSeconds;
+    const remainingMs = Math.max(0, Math.round(seconds * 1000));
+    const now = this.now();
+    const promptId = randomUUID();
+    const prompt: Extract<PendingPrompt, { kind: 'compact' }> = {
+      id: promptId,
+      kind: 'compact',
+      at: now,
+      seconds: remainingMs > 0 ? Math.round(remainingMs / 1000) : 0,
+      deadline: remainingMs > 0 ? now + remainingMs : null,
+      held: false,
+      usedTokens: advisor.used,
+      billing: est.billing,
+      options: est.options,
+    };
+    const entry: CompactPromptEntry = {
+      prompt,
+      held: [heldMsg],
+      cwd,
+      config,
+      ...(isNew !== undefined ? { isNew } : {}),
+      timer: null,
+      remainingMs,
+    };
+    this.compactPrompts.set(id, entry);
+    this.armCompactPromptTimer(id, entry);
+    this.emitPrompts(id);
+  }
+
+  private clearCompactPromptTimer(entry: CompactPromptEntry): void {
+    if (entry.timer) {
+      clearTimeout(entry.timer);
+      entry.timer = null;
+    }
+  }
+
+  private armCompactPromptTimer(id: string, entry: CompactPromptEntry): void {
+    this.clearCompactPromptTimer(entry);
+    if (entry.remainingMs <= 0) {
+      entry.prompt.deadline = null;
+      entry.prompt.held = false;
+      return;
+    }
+    const delay = entry.remainingMs;
+    entry.prompt.deadline = this.now() + delay;
+    entry.prompt.held = false;
+    entry.timer = setTimeout(() => {
+      if (this.compactPrompts.get(id) !== entry) return;
+      entry.timer = null;
+      this.resolveCompactPrompt(id, 'check');
+    }, delay);
+    entry.timer.unref?.();
+  }
+
+  private holdCompactPrompt(id: string, promptId: string, hold: boolean): boolean {
+    const entry = this.compactPrompts.get(id);
+    if (!entry || entry.prompt.id !== promptId) return false;
+    if (hold) {
+      if (entry.timer) {
+        this.clearCompactPromptTimer(entry);
+        const left = entry.prompt.deadline ? Math.max(0, entry.prompt.deadline - this.now()) : entry.remainingMs;
+        entry.remainingMs = left;
+        entry.prompt.deadline = null;
+        entry.prompt.held = true;
+        this.emitPrompts(id);
+      }
+    } else if (!entry.timer && entry.remainingMs > 0) {
+      this.armCompactPromptTimer(id, entry);
+      this.emitPrompts(id);
+    }
+    return true;
+  }
+
+  private dismissCompactPrompt(id: string, emit = true): CompactPromptEntry | undefined {
+    const entry = this.compactPrompts.get(id);
+    if (!entry) return undefined;
+    this.clearCompactPromptTimer(entry);
+    this.compactPrompts.delete(id);
+    if (emit) this.emitPrompts(id);
+    return entry;
+  }
+
+  /** 将暂存的用户消息按原顺序直接投递给 runner（并从 queueStore 移除） */
+  private deliverHeldMessages(id: string, held: HeldMessage[]): void {
+    if (held.length === 0) return;
+    this.queueStore?.removeMany(id, new Set(held.map((h) => h.id)));
+    this.emitQueue(id);
+    const cur = this.runners.get(id);
+    if (cur && !cur.alive) this.runners.delete(id);
+    for (const h of held) {
+      try {
+        this.sendToRunner(id, h.cwd, h.text, h.config, { msgId: h.id, mode: h.mode, ...(h.source ? { source: h.source } : {}) });
+      } catch (e) {
+        this.emit(id, { t: 'error', message: e instanceof Error ? e.message : String(e) });
+      }
+    }
+  }
+
+  /** 处理发送前压缩卡的三个分支：先整理再压缩 / 直接压缩 / 新会话执行 */
+  private resolveCompactPrompt(id: string, choice: 'check' | 'direct' | 'handoff'): void {
+    const entry = this.dismissCompactPrompt(id, true);
+    if (!entry) return;
+    if (this.shuttingDown) return;
+    if (this.isHolding(id) || this.isDraining(id)) {
+      for (const h of entry.held) {
+        this.queueStore?.upsert(id, {
+          id: h.id,
+          text: h.text,
+          mode: h.mode,
+          createdAt: h.at,
+          state: 'held',
+          heldReason: 'restart',
+          ...(h.source ? { source: h.source } : {}),
+        });
+      }
+      if (entry.held.length > 0) this.emitQueue(id);
+      return;
+    }
+
+    if (choice === 'handoff') {
+      void this.executeCompactHandoff(id, entry);
+      return;
+    }
+
+    if (choice === 'direct') {
+      const flow: CompactFlow = {
+        origin: 'presend',
+        stage: 'compact',
+        startedAt: this.now(),
+        cwd: entry.cwd,
+        config: entry.config,
+        held: [...entry.held],
+      };
+      this.compactFlows.set(id, flow);
+      try {
+        this.sendToRunner(id, entry.cwd, '/compact', entry.config, { isNew: entry.isNew, origin: 'compact-presend' });
+      } catch (e) {
+        if (this.compactFlows.get(id) === flow) this.compactFlows.delete(id);
+        this.emit(id, { t: 'error', message: e instanceof Error ? e.message : String(e) });
+        this.deliverHeldMessages(id, entry.held);
+      }
+      return;
+    }
+
+    // choice === 'check'（默认）
+    try {
+      this.startCompactCheck(id, entry.cwd, entry.config, {
+        origin: 'presend',
+        held: entry.held,
+        isNew: entry.isNew,
+        keepHeldOnError: true,
+      });
+    } catch (e) {
+      this.emit(id, { t: 'error', message: e instanceof Error ? e.message : String(e) });
+      this.deliverHeldMessages(id, entry.held);
+    }
+  }
+
+  /** 发送前压缩卡选「新会话执行」：启动交接并在交接成功启动后移除 held 队列；失败则报错并退回正常发送 */
+  private async executeCompactHandoff(id: string, entry: CompactPromptEntry): Promise<void> {
+    const account = this.runners.get(id)?.accountId ?? this.accounts?.resolve(id).id ?? DEFAULT_ID;
+    const heldTexts = entry.held.map((h) => h.text);
+    let errMsg: string | null = null;
+    try {
+      const res = await this.handoffSession(id, this.resetHandoffRequest(id, account), {
+        record: false,
+        heldTexts,
+      });
+      if (!res.ok) errMsg = res.error;
+    } catch (e) {
+      errMsg = e instanceof Error ? e.message : String(e);
+    }
+    if (errMsg) {
+      this.emit(id, { t: 'error', message: `新会话交接启动失败，改为直接发送：${errMsg}` });
+      this.deliverHeldMessages(id, entry.held);
+      return;
+    }
+    if (entry.held.length > 0) {
+      this.queueStore?.removeMany(id, new Set(entry.held.map((h) => h.id)));
+      this.emitQueue(id);
+    }
+  }
+
   /** 满足压缩后重建条件时关闭旧进程；有订阅者且非紧接着发消息时用新探测进程刷新上下文 */
   private maybeResetRunner(id: string, r: Runner, cwd: string, opts?: { skipRefresh?: boolean }): boolean {
     if (this.runners.get(id) !== r) return false;
     if (!r.resetPending || r.compactedAt <= r.liveChangedAt || !r.canReset()) return false;
-    this.runners.delete(id);
-    r.shutdown(2000);
+    // 压缩刚完成且尚未进入压缩后的首轮对话就重建：新进程以 --resume 启动时 SessionStart source='resume'，
+    // 不会触发 compact hook，导致委派状态、计划交接块与纪要丢失。这里用 pendingNote 补发同款内容（不含 stateNote，
+    // 因新进程的 --settings/--append-system-prompt 已自带新配置），并按 compactedAt 去重避免重复送达。
+    if (!r.hasPostCompactAssistant && this.lastRebuildCompactedAt.get(id) !== r.compactedAt) {
+      const note = r.buildCompactNote({ includeState: false });
+      this.lastRebuildCompactedAt.set(id, r.compactedAt);
+      this.runners.delete(id);
+      r.shutdown(2000);
+      if (note) this.queueInitNote(id, note);
+    } else {
+      this.runners.delete(id);
+      r.shutdown(2000);
+    }
     if (!opts?.skipRefresh && this.hasSubscribers(id)) {
       void this.refreshContext(id, cwd, false).catch(() => {});
     }
     return true;
   }
 
-  /** 回合结束编排：排空收尾 → 动态压缩流水线 → 自动压缩满足请求 → 发起模型请求的压缩 → 正常收尾与按需重建 */
+  /** 回合结束编排：排空收尾 → 动态压缩流水线 → 自动压缩满足请求 → 发起模型请求的压缩 → 排队手动压缩 → 正常收尾与按需重建 */
   private onRunnerTurnEnd(id: string, runner: Runner, cwd: string, info?: TurnEndInfo): void {
     this.cancelLiveContext(id);
 
@@ -2488,15 +2949,17 @@ export class Manager {
     if (idleEntry) this.idleTurns.delete(id);
     const idleTurn = idleEntry && idleEntry.runner === runner ? idleEntry : undefined;
 
-    // 1. 刚结束的是宿主发起的 /compact 流水线轮
+    // 1. 刚结束的是宿主发起的压缩流水线轮（清单轮或压缩轮）
     const flow = this.compactFlows.get(id);
     if (flow) {
-      this.compactFlows.delete(id);
-      const held = flow.held;
-      if (this.shuttingDown) return;
+      if (this.shuttingDown) {
+        this.compactFlows.delete(id);
+        return;
+      }
       if (this.isHolding(id) || this.isDraining(id)) {
+        this.compactFlows.delete(id);
         // 压缩刚结束时已进入排空重启模式：把暂存消息转为 held(restart) 留在磁盘，不写 stdin
-        for (const h of held) {
+        for (const h of flow.held) {
           this.queueStore?.upsert(id, {
             id: h.id,
             text: h.text,
@@ -2507,9 +2970,49 @@ export class Manager {
             ...(h.source ? { source: h.source } : {}),
           });
         }
-        if (held.length > 0) this.emitQueue(id);
+        if (flow.held.length > 0) this.emitQueue(id);
         return;
       }
+
+      // 1a. 清单轮结束：转入 /compact 压缩轮；若出错/被中断/进程已死则不能卡住，held 照常投递
+      if (flow.stage === 'check') {
+        const modelFocus = cleanCompactFocus(this.advisors.get(id)?.takeRequest() ?? '');
+        const userFocus = cleanCompactFocus(flow.userFocus ?? '');
+        const combinedFocus = [modelFocus, userFocus].filter(Boolean).join(' ');
+        const checkFailed = info?.ok === false || info?.interrupted === true || !runner.alive;
+        if (!checkFailed && !info?.compactedInTurn) {
+          flow.stage = 'compact';
+          const cmd = combinedFocus ? `/compact ${combinedFocus}` : '/compact';
+          const origin: CosyeeUserEvent['origin'] = flow.origin === 'presend' ? 'compact-presend' : 'compact-request';
+          try {
+            this.sendToRunner(id, flow.cwd, cmd, flow.config, { origin });
+            return;
+          } catch (e) {
+            this.emit(id, { t: 'error', message: e instanceof Error ? e.message : String(e) });
+            // 发送 /compact 失败：退化为收尾并投递 held，绝不丢消息
+          }
+        }
+        // 清单轮失败 / 被中断 / 本轮内 CLI 已自动压缩 / 发送 /compact 失败：结束流水线，照常投递 held
+        this.compactFlows.delete(id);
+        const held = flow.held;
+        if (held.length > 0) {
+          this.maybeResetRunner(id, runner, cwd, { skipRefresh: true });
+          this.deliverHeldMessages(id, held);
+          return;
+        }
+        const reset = this.maybeResetRunner(id, runner, cwd);
+        this.dots.turnFinished(id, this.hasSubscribers(id));
+        this.pins?.touch(id);
+        this.changed(cwd);
+        this.notifyPeerTurnEnd(id, info);
+        if (!reset && runner.alive) void this.fetchContext(runner).catch(() => {});
+        if (!reset && runner.alive) void this.autoTitle.ensure(runner, cwd);
+        return;
+      }
+
+      // 1b. /compact 压缩轮结束
+      this.compactFlows.delete(id);
+      const held = flow.held;
       if (held.length > 0) {
         this.queueStore?.removeMany(id, new Set(held.map((h) => h.id)));
         this.emitQueue(id);
@@ -2561,7 +3064,8 @@ export class Manager {
     // 2. 普通回合结束：检查模型是否通过 request_compaction 请求了压缩（排空期间不开续轮）
     if (!this.shuttingDown && !this.isDraining(id) && !this.isHolding(id)) {
       const advisor = this.advisors.get(id);
-      const req = advisor?.takeRequest() ?? null;
+      const rawReq = advisor?.takeRequest() ?? null;
+      const req = rawReq !== null ? cleanCompactFocus(rawReq) : null;
       const requested = req !== null || info?.compactRequestedInTurn === true;
       if (requested && !info?.interrupted) {
         const config = this.configs?.get(id) ?? runner.config ?? { model: 'sonnet', effort: 'medium' };
@@ -2581,6 +3085,7 @@ export class Manager {
         if (!(idleTurn && info?.compactedInTurn) && info?.ok !== false && req !== null && runner.alive) {
           const nextFlow: CompactFlow = {
             origin: idleTurn ? 'idle' : 'request',
+            stage: 'compact',
             ...(idleTurn ? { quiet: idleTurn.quiet } : {}),
             startedAt: this.now(),
             cwd,
@@ -2597,6 +3102,24 @@ export class Manager {
             return;
           }
           return;
+        }
+      }
+
+      // 2b. 若运行中排队了手动 /compact，当前轮结束后出队并走「清单轮 → 压缩轮」
+      const pendingManual = this.pendingManualCompacts.get(id);
+      if (pendingManual && !info?.interrupted) {
+        this.pendingManualCompacts.delete(id);
+        this.queueStore?.remove(id, pendingManual.id);
+        this.emitQueue(id);
+        try {
+          this.startCompactCheck(id, pendingManual.cwd, pendingManual.config, {
+            origin: 'manual',
+            held: [],
+            userFocus: pendingManual.userFocus,
+          });
+          return;
+        } catch (e) {
+          this.emit(id, { t: 'error', message: e instanceof Error ? e.message : String(e) });
         }
       }
     }
@@ -3244,6 +3767,11 @@ export class Manager {
     });
     if (this.isHolding(id)) runner.setHoldForRestart(true);
     if (this.isDraining(id)) runner.setDraining(true, this.drainReasonOf(id));
+    const initNotes = this.pendingInitNotes.get(id);
+    if (initNotes && initNotes.length > 0) {
+      this.pendingInitNotes.delete(id);
+      for (const note of initNotes) runner.addPendingNote(note);
+    }
     return runner;
   }
 
@@ -4551,6 +5079,10 @@ export class Manager {
     this.learnedToolTokens.delete(id);
     this.announced.delete(id);
     this.compactFlows.delete(id);
+    this.dismissCompactPrompt(id, false);
+    this.pendingManualCompacts.delete(id);
+    this.pendingInitNotes.delete(id);
+    this.lastRebuildCompactedAt.delete(id);
     this.holdingSessions.delete(id);
     this.drainingSessions.delete(id);
     const activeSessionDrain = this.activeSessionDrains.get(id);
@@ -5067,6 +5599,11 @@ export class Manager {
     for (const t of this.resumeTimers) clearTimeout(t);
     this.resumeTimers.clear();
     this.pendingResume.clear();
+    for (const entry of this.compactPrompts.values()) this.clearCompactPromptTimer(entry);
+    this.compactPrompts.clear();
+    this.pendingManualCompacts.clear();
+    this.pendingInitNotes.clear();
+    this.lastRebuildCompactedAt.clear();
     this.unsubStops?.();
     this.unsubStops = null;
     try {
@@ -5145,7 +5682,11 @@ export class Manager {
 
   /** 检查单个主会话是否存在待用户回应的 prompt */
   hasPendingPrompt(id: string): boolean {
-    return (this.runners.get(id)?.promptItems().length ?? 0) > 0 || (this.promptStore?.read(id).prompts.length ?? 0) > 0;
+    return (
+      this.compactPrompts.has(id) ||
+      (this.runners.get(id)?.promptItems().length ?? 0) > 0 ||
+      (this.promptStore?.read(id).prompts.length ?? 0) > 0
+    );
   }
 
   /** 清理单个会话与账号相关的内存缓存（换号后下次启动重新采集） */
@@ -5164,6 +5705,9 @@ export class Manager {
     this.learnedToolTokens.delete(id);
     this.announced.delete(id);
     this.compactFlows.delete(id);
+    this.dismissCompactPrompt(id, false);
+    this.pendingManualCompacts.delete(id);
+    this.lastRebuildCompactedAt.delete(id);
   }
 
   /** 目标账号的模型来源：订阅账号 api=false；API / Kiro / CodeBuddy 带生效映射 */
@@ -5194,7 +5738,7 @@ export class Manager {
   async handoffSession(
     id: string,
     req: HandoffPref,
-    opts: { record?: boolean } = {},
+    opts: { record?: boolean; heldTexts?: readonly string[] } = {},
   ): Promise<SwitchAccountResult> {
     if (!this.accounts) return { ok: false, error: '多账号未启用', code: 400 };
     if (this.shuttingDown || this.isDraining(id) || this.isHolding(id)) return { ok: false, error: '服务正在关闭', code: 409 };
@@ -5225,8 +5769,9 @@ export class Manager {
     this.cwdOf.set(id, cwd);
     this.pendingHandoffs.set(id, { target: { ...req.target }, at: this.now() });
     const config = this.configs?.get(id) ?? this.runners.get(id)?.config ?? this.sessionDefaults() ?? { model: org.model, effort: org.effort ?? 'medium' };
+    const handoffText = buildHandoffInstruction(this.decisionStore?.list(id) ?? [], opts.heldTexts);
     try {
-      this.sendInternal(id, cwd, HANDOFF_INSTRUCTION, config, { source: 'system', skipCompactCheck: true });
+      this.sendInternal(id, cwd, handoffText, config, { source: 'system', skipCompactCheck: true });
     } catch (e) {
       this.pendingHandoffs.delete(id);
       return { ok: false, error: e instanceof Error ? e.message : String(e), code: 409 };
@@ -5661,6 +6206,11 @@ export class Manager {
    */
   async resetAll(timeoutMs = 5000): Promise<void> {
     this.compactFlows.clear();
+    for (const entry of this.compactPrompts.values()) this.clearCompactPromptTimer(entry);
+    this.compactPrompts.clear();
+    this.pendingManualCompacts.clear();
+    this.pendingInitNotes.clear();
+    this.lastRebuildCompactedAt.clear();
     await this.stopRunners(timeoutMs);
     for (const id of [...this.ctxLive.keys()]) this.cancelLiveContext(id);
     for (const id of [...this.mcpRetry.keys()]) this.cancelMcpRetry(id);
@@ -5688,6 +6238,8 @@ export class Manager {
     if (!rs.length) return;
     for (const r of rs) {
       this.compactFlows.delete(r.sessionId);
+      this.dismissCompactPrompt(r.sessionId, false);
+      this.pendingManualCompacts.delete(r.sessionId);
       r.shutdown(Math.min(2000, timeoutMs));
     }
     const deadline = Date.now() + timeoutMs;

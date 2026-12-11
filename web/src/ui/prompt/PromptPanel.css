@@ -217,6 +217,29 @@
 }
 .cz-prompt__count.is-held { color: var(--text-2); }
 .cz-prompt__intent { max-height: 30vh; }
+.cz-prompt__compact-body {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+  padding: var(--sp-2) 0;
+  font-size: var(--fs-sm);
+  color: var(--text-2);
+  line-height: 1.5;
+}
+.cz-prompt__compact-note {
+  font-size: var(--fs-xs);
+  color: var(--text-3);
+}
+.cz-prompt__actions--compact {
+  justify-content: flex-end;
+}
+.cz-prompt__btn-cost {
+  margin-left: var(--sp-1);
+  font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums;
+  opacity: 0.78;
+}
 @media (prefers-reduced-motion: reduce) {
   .cz-prompt__count-bar > i { transition: none; }
 }

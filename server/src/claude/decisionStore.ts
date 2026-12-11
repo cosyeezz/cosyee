@@ -114,13 +114,17 @@ function readLegacyJson(file: string): Decision[] {
 }
 
 /**
- * 将纪要渲染为压缩后重注入的上下文段落。
+ * 将纪要渲染为压缩后或交接后重注入的上下文段落。
  * 没有条目时返回空串。
  */
-export function renderDecisions(items: readonly Decision[]): string {
+export function renderDecisions(items: readonly Decision[], mode: 'compact' | 'handoff' = 'compact'): string {
   if (items.length === 0) return '';
+  const header =
+    mode === 'handoff'
+      ? '【纪要】（交接前记录的信息；后面的与前面冲突时以后面为准）'
+      : '【纪要】（压缩前记录的信息；后面的与前面冲突时以后面为准）';
   const lines = items.map((item) => `- ${item.text}`);
-  return ['【纪要】（压缩前记录的信息；后面的与前面冲突时以后面为准）', ...lines].join('\n');
+  return [header, ...lines].join('\n');
 }
 
 export type AppendDecisionResult =
@@ -231,6 +235,16 @@ export class DecisionStore {
     const next: Decision[] = parsed.map((text) => ({ text, at }));
     this.write(sessionId, next);
     return { ok: true, count: next.length, items: next };
+  }
+
+  /** 将一个会话的纪要原样复制到另一个会话（原会话保留不动）；源会话无纪要时返回空数组 */
+  copy(fromSessionId: string, toSessionId: string): Decision[] {
+    if (!isSafeId(fromSessionId) || !isSafeId(toSessionId) || fromSessionId === toSessionId) return [];
+    const src = this.list(fromSessionId);
+    if (src.length === 0) return [];
+    const copied = src.map((x) => ({ ...x }));
+    this.write(toSessionId, copied);
+    return copied;
   }
 
   delete(sessionId: string): void {

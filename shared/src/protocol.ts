@@ -2038,9 +2038,19 @@ export interface AskQuestion {
   options: { label: string; description?: string }[];
 }
 
+/** 发送前压缩卡单个选项的费用估算 */
+export interface CompactOptionCost {
+  /** 估算美元；无法计价（如 Kiro / 第三方模型）时为 null */
+  usd: number | null;
+  /** 订阅账号按账本 usdPer100 折算的额度百分比；无法折算或非订阅账号时为 null */
+  percent: number | null;
+  /** 折算百分比所用的账本窗口类型 */
+  window?: 'session' | 'weekly';
+}
+
 /**
- * CLI 发来的 can_use_tool 中需要用户回应的那几种（其余工具一律自动放行）。
- * id = control_request 的 request_id；toolUseId = 对应 assistant tool_use 块的 id（前端可据此关联流里的工具步骤）。
+ * CLI 发来的 can_use_tool 中需要用户回应的那几种（其余工具一律自动放行），以及宿主弹出的发送前压缩卡。
+ * id = control_request 的 request_id（或宿主生成的卡片 id）；toolUseId = 对应 assistant tool_use 块的 id（前端可据此关联流里的工具步骤）。
  * stale = 服务重启后从磁盘恢复的待回应请求（原 CLI 进程已退出，回应时由服务端用 --resume 续接处理）。
  */
 export type PendingPrompt =
@@ -2072,6 +2082,25 @@ export type PendingPrompt =
       deadline: number | null;
       /** 是否已暂停倒计时 */
       held: boolean;
+    }
+  | {
+      kind: 'compact';
+      id: string;
+      at: number;
+      /** 倒计时总秒数（0 = 不倒计时） */
+      seconds: number;
+      /** 到点自动执行「先整理再压缩」的截止毫秒时间戳；暂停或不倒计时时为 null */
+      deadline: number | null;
+      /** 是否已暂停倒计时 */
+      held: boolean;
+      /** 当前上下文估算用量（token） */
+      usedTokens: number;
+      billing: 'api' | 'subscription' | 'other';
+      options: {
+        check: CompactOptionCost;
+        direct: CompactOptionCost;
+        handoff?: CompactOptionCost;
+      };
     };
 
 /**
@@ -2082,6 +2111,7 @@ export type PendingPrompt =
  * - revise：不批准，带上修改意见，模型留在计划模式继续完善
  * - intentConfirm：确认意图理解，继续执行
  * - intentCorrect：纠正意图理解，附纠正内容
+ * - compactChoice：发送前压缩卡选项（先整理再压缩 / 直接压缩 / 新会话执行）
  */
 export type PromptReply =
   | { kind: 'answer'; answers: Record<string, string> }
@@ -2089,7 +2119,8 @@ export type PromptReply =
   | { kind: 'approve' }
   | { kind: 'revise'; feedback: string }
   | { kind: 'intentConfirm' }
-  | { kind: 'intentCorrect'; text: string };
+  | { kind: 'intentCorrect'; text: string }
+  | { kind: 'compactChoice'; choice: 'check' | 'direct' | 'handoff' };
 
 /** 意图确认卡与计划卡的倒计时设置（10–1800 整数；0 = 不倒计时） */
 export interface PromptCountdownSettings {
@@ -2655,10 +2686,11 @@ export interface CosyeeUserEvent {
   mode?: 'start' | QueueMode;
   /**
    * 宿主自动发出的消息：compact-request = 模型请求的压缩（/compact）；compact-presend = 用户发消息前先压缩；
+   * compact-check = 压缩前清单整理轮（前端渲染成系统提示，不显示成用户气泡）；
    * continue = 压缩后的续接消息（前端渲染成系统提示，不显示成用户气泡）；
    * idle-check = 闲置预压缩：缓存即将过期时请模型判断是否预先压缩（前端渲染成分隔线）。用户自己发的没有
    */
-  origin?: 'compact-request' | 'compact-presend' | 'continue' | 'idle-check';
+  origin?: 'compact-request' | 'compact-presend' | 'compact-check' | 'continue' | 'idle-check';
   /**
    * 消息来源：'system' 表示宿主以用户身份代发、非用户意图（如自动 / 手动重试、重启或换账号续接、内部系统通知，不当用户输入、不作标题素材）；
    * 'peer' 表示跨机 agent 委派发来的消息（作标题素材，前端渲染跨机样式）；

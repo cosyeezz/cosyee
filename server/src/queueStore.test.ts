@@ -411,6 +411,17 @@ describe('Manager CompactFlow 并入、排空、重启恢复、订阅快照与 f
       id: msgId,
     });
 
+    // 缓存过期时先弹发送前压缩卡，同时 held 已落盘；选「直接压缩」后进入 /compact
+    const promptMsg = [...msgs]
+      .reverse()
+      .find((m): m is Extract<ServerMsg, { t: 'prompts' }> => m.t === 'prompts' && m.sessionId === SID1);
+    const card = promptMsg?.items.find((it) => it.kind === 'compact');
+    expect(card).toBeTruthy();
+    expect(qs.read(SID1)).toEqual([
+      expect.objectContaining({ id: msgId, text: '压缩后发送 AUTO_FINISH', state: 'held', heldReason: 'compact' }),
+    ]);
+    manager.handle(client, { t: 'prompt.reply', sessionId: SID1, id: card!.id, reply: { kind: 'compactChoice', choice: 'direct' } });
+
     await vi.waitFor(() => {
       expect(readUserLogs(logFile).map((u) => u.text)).toEqual(['/compact']);
     }, { timeout: 5000 });

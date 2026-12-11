@@ -2,13 +2,19 @@
 paths:
   - server/src/claude/idleCompact.ts
   - server/src/claude/idleCompact.test.ts
+  - server/src/claude/compactChecklist.ts
+  - server/src/claude/compactCost.ts
   - server/src/claude/manager.ts
+  - server/src/claude/runner.ts
   - server/src/claude/compactAdvisor.ts
   - server/src/compactFlow.test.ts
+  - server/src/compactChecklistCost.test.ts
   - shared/src/idleCompact.ts
   - shared/src/idleCompact.test.ts
   - web/src/ui/context/ContextPanel.tsx
   - web/src/ui/flow/ConversationView.tsx
+  - web/src/ui/prompt/PromptPanel.tsx
+  - web/src/dev/compact-card.tsx
 ---
 
 # 闲置预压缩
@@ -20,6 +26,20 @@ paths:
 - 接线（`manager.ts`）：`onRunnerTurnEnd` 步骤 3 常规收尾处 `idleWatch.schedule`；`sendToRunner` 开头对非 `idle-check` 的发送 `idleWatch.cancel`；`fireIdleCheck` 以 `origin: 'idle-check', source: 'system'` 发消息；`idleQuiescent` 做到点校验（runner 空闲、无压缩流水线 / 排空 / 暂存、无待回应提问或计划卡、队列无待发）；到点还要满足已开启、`used >= minTokens`、距上次响应不足一个 TTL、本空闲期未检查过。每个空闲期最多检查一次，有新消息才重置。
 - 看门狗回合结束：模型请求了压缩 → `CompactFlow.origin = 'idle'`，仍发 `/compact <focus>`（origin `compact-request`）；压缩完成后不发 `AUTO_CONTINUE_TEXT`。`idleTurns` 按回合精确消费标记。
 - 前端：`origin: 'idle-check'` 的轮 `note = 'idle-check'`（`web/src/core/reducer/core.ts`，历史回放按 `IDLE_CHECK_PREFIX` 识别），`ConversationView` 渲染成分隔线「缓存即将过期，已请模型判断是否预先压缩」，不进用户消息导航（MainApp 过滤 `!t.note`）。
+
+- **统一压缩前清单（`compactChecklist.ts` / `runner.ts` / `manager.ts`）**：
+  - `precompactChecklist(items)` 生成【压缩前清单】（先整理纪要再用 `record_decision(all=…)` 写回，再调 `request_compaction` 写 focus），`cleanCompactFocus` 在拼 `/compact <focus>` 前把 `\s+` 折成单空格。
+  - `Runner` 按压缩周期（上次 `compact_boundary` 之后）用 `checklistIssued` 保证清单最多下发一次（`compact_boundary` 和中断重置）：首次调 `request_compaction` 返回清单 +「完成后以一行状态结束本轮」，再调返回短文案且以最后一次 focus 为准。
+  - `PreCompact(auto)` hook（`PRECOMPACT_HOOK_ID`，仅主会话注册）：`used < autoAt + 18_000` 期间一直返回 `{ decision: 'block', reason: 'host will compact after checklist' }`（不带 `SessionStart` hookEventName）（CLI 每次请求模型前都会重新触发，只拦一次等于没拦），清单 pending note 每周期只追加一次；到放行线后放行 `{}`。`compact_boundary` 清标记并移除未送达的这条 note。
+  - 手动 `/compact [focus]`：空闲时走 `CompactFlow` 两段（`stage: 'check' → 'compact'`，`origin: 'manual'`），清单轮结束后把用户 focus 拼在模型 focus 后；运行中先入 `pendingManualCompacts`，当前轮结束后出队再走两段。清单轮失败或被中断时不卡住，释放并投递暂存的 `held` 消息。
+  - `idleCheckText` 去掉自带整理说明，统一交给清单；看门狗回合仍走 `origin: 'idle'`（不续接）。
+- **发送前压缩卡（`compactCost.ts` / `manager.ts` / `PromptPanel.tsx`）**：
+  - `presend` 拆分：`resetPending` 且缓存未过期 → 直接走「清单轮 → 压缩轮」；缓存已过期 → 仅内存创建 `PendingPrompt(kind: 'compact')`（不落 `PromptStore`，服务重启不恢复，但暂存消息在 `QueueStore` 中以 `heldReason: 'compact'` 落盘保留）。
+  - 倒计时复用 `promptCountdown.intentSeconds`，到点默认执行 `check`（「先整理再压缩」）；卡片等待中用户再发消息进入 `held` 按序处理，输入时通过 `prompt.hold` 暂停倒计时。
+  - 三个选项：「先整理再压缩」（`check`）、「直接压缩」（`direct`）、「新会话执行」（`handoff`，无多账号能力时隐藏；把 `held` 原文追加到交接指令末尾，交接启动成功后才移除 `held`，失败则报错并恢复直接发送）。
+  - 费用估算（`estimateCompactCosts` / `pickSubscriptionUsdPer100`）：订阅账号优先用账本当前窗口 `usdPer100`（session 优先于 weekly）折算百分比，取不到时显示美元并标「按 API 价折算」；API 显示美元；kiro 和未知第三方模型显示「—」。预览页 `/?dev=compact-card`。
+- **配置变更重建带回（`manager.maybeResetRunner` / `runner.buildCompactNote`）**：压缩刚结束就 `--resume` 重建时，新进程 `SessionStart` 来源是 `resume` 而非 `compact`，若尚无压缩后模型轮（`!r.hasPostCompactAssistant`），重建前通过 `queueInitNote` 补发一次 `buildCompactNote({ includeState: false })`（委派状态 + 计划交接块 + 纪要），按 `compactedAt` 去重避免重复送达。
+- **前端状态行与历史回放（`reducer/core.ts` / `live.ts` / `history.ts` / `format.ts` / `ConversationView.tsx`）**：`origin: 'compact-check'`（历史按 `COMPACT_CHECK_PREFIX` 识别）记 `note = 'compact-check'`，渲染成分隔线而不进用户消息气泡；进行中状态行显示「压缩 1/2：整理纪要」，随后的 `/compact` 显示「压缩 2/2：生成摘要」，未经清单的直接压缩仍显示「正在压缩上下文…」。
 
 ## 关键变更
 - 为何只对 1h TTL 生效：5 分钟 TTL 的缓存在 50 分钟时早已过期，此时压缩省不了钱；`ttlMs` 由 `usage.cache_creation` 推断，服务重启后顾问为空（lastAt=0）自然不调度，所以定时器不持久化。

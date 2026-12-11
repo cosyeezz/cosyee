@@ -276,6 +276,16 @@ describe('getStatusLine', () => {
     expect(getStatusLine(t, 5_000).meta).toBe('5 秒 · 子代理 2/3');
     expect(getStatusLine({ ...t, subagents: [sub('done')] }, 5_000).meta).toBe('5 秒');
   });
+  it('进行中：压缩前清单轮显示「压缩 1/2：整理纪要」，随后压缩轮显示「压缩 2/2：生成摘要」，直接压缩仍为「正在压缩上下文…」', () => {
+    const checkTurn = { ...baseTurn, note: 'compact-check' as const, statusText: '压缩 1/2：整理纪要', answer: '正在整理…' };
+    expect(getStatusLine(checkTurn, 3_000)).toMatchObject({ kind: 'active', phase: 'understanding', text: '压缩 1/2：整理纪要' });
+
+    const compact2 = { ...baseTurn, local: true, userText: '/compact', statusText: '压缩 2/2：生成摘要' };
+    expect(getStatusLine(compact2, 4_000)).toMatchObject({ kind: 'active', phase: 'understanding', text: '压缩 2/2：生成摘要' });
+
+    const directCompact = { ...baseTurn, local: true, userText: '/compact', statusText: '正在压缩上下文…' };
+    expect(getStatusLine(directCompact, 4_000)).toMatchObject({ kind: 'active', phase: 'understanding', text: '正在压缩上下文…' });
+  });
   it('已完成：具体时间 · 步数 · 用时；非今天带日期', () => {
     const start = new Date(2026, 5, 15, 14, 29, 42).getTime();
     const end = start + 18_000;

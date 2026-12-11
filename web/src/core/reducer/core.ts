@@ -2,7 +2,7 @@
 // 约定：对外的 applyXxx 都是不可变更新——先 openDraft 克隆最后一轮，在草稿上随意改，再 commit 生成新状态。
 // 簿记只服务当前这一轮，开新轮时整体重置，所以克隆的开销不随会话长度增长。
 
-import { AUTO_CONTINUE_TEXT, DELEGATE_BG_MARKER, IDLE_CHECK_PREFIX } from '@cosyee/shared';
+import { AUTO_CONTINUE_TEXT, COMPACT_CHECK_PREFIX, DELEGATE_BG_MARKER, IDLE_CHECK_PREFIX } from '@cosyee/shared';
 import type { BackgroundTaskInfo, CosyeeUserEvent, SessionMeta, SkillLoad, Step, SubagentRun, ThinkingStep, ToolStep, Turn, TurnStatus } from '@cosyee/shared';
 import { arr, DELEGATE_TOOL, isLocalCommand, isSubagentTool, isObj, peekJsonString, statusLine, str, textOf, toolSummary, tryParse } from './util';
 import { normalizeForeignTool } from './foreignTool';
@@ -169,26 +169,37 @@ export function makeTurn(
   index: number,
   text: string,
   at: number,
-  extra?: { userId?: string; steer?: boolean; origin?: CosyeeUserEvent['origin']; fromPeer?: boolean },
+  extra?: { userId?: string; steer?: boolean; origin?: CosyeeUserEvent['origin']; fromPeer?: boolean; afterCompactCheck?: boolean },
 ): Turn {
   const { userText, attachments } = parseUserText(text);
   const origin = extra?.origin;
   const isContinue = origin === 'continue' || userText.trim() === AUTO_CONTINUE_TEXT;
+  const isCompactCheck = origin === 'compact-check' || userText.startsWith(COMPACT_CHECK_PREFIX);
+  const isIdleCheck = !isCompactCheck && (origin === 'idle-check' || userText.startsWith(IDLE_CHECK_PREFIX));
   const isCompactOrigin = origin === 'compact-request' || origin === 'compact-presend';
   const local = isCompactOrigin || isLocalCommand(text);
-  const statusText =
-    origin === 'compact-presend'
-      ? '发送前先压缩上下文'
-      : origin === 'compact-request'
-        ? '正在压缩上下文…'
-        : '正在理解问题';
+  const isCompactTurn = isCompactOrigin || (local && /^\/compact(?:\s|$)/i.test(userText.trim()));
+  const statusText = isCompactCheck
+    ? '压缩 1/2：整理纪要'
+    : isCompactTurn
+      ? extra?.afterCompactCheck
+        ? '压缩 2/2：生成摘要'
+        : '正在压缩上下文…'
+      : '正在理解问题';
+  const note: Turn['note'] = isContinue
+    ? 'continue'
+    : isCompactCheck
+      ? 'compact-check'
+      : isIdleCheck
+        ? 'idle-check'
+        : undefined;
   return {
     id: `t${index}`,
     ...(extra?.userId ? { userId: extra.userId } : {}),
     ...(extra?.fromPeer ? { fromPeer: true } : {}),
     ...(extra?.steer ? { steer: true } : {}),
     ...(local ? { local: true } : {}),
-    ...(isContinue ? { note: 'continue' as const } : origin === 'idle-check' || userText.startsWith(IDLE_CHECK_PREFIX) ? { note: 'idle-check' as const } : {}),
+    ...(note ? { note } : {}),
     userText,
     attachments,
     status: 'understanding',

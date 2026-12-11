@@ -256,6 +256,24 @@ function queueSnapshots(msgs: ServerMsg[], sid: string): QueueItem[][] {
     .map((m) => m.items);
 }
 
+async function replyCompactCard(env: TestEnv, sid: string, choice: 'check' | 'direct' | 'handoff'): Promise<void> {
+  let promptId = '';
+  await vi.waitFor(() => {
+    const p = [...env.msgs]
+      .reverse()
+      .find((m): m is Extract<ServerMsg, { t: 'prompts' }> => m.t === 'prompts' && m.sessionId === sid);
+    const card = p?.items.find((it) => it.kind === 'compact');
+    expect(card).toBeTruthy();
+    promptId = card!.id;
+  }, { timeout: 10_000 });
+  env.manager.handle(env.client, {
+    t: 'prompt.reply',
+    sessionId: sid,
+    id: promptId,
+    reply: { kind: 'compactChoice', choice },
+  });
+}
+
 let active: TestEnv | null = null;
 
 beforeEach(() => {
@@ -272,7 +290,7 @@ afterEach(async () => {
 });
 
 describe('动态压缩流水线（Step 6）', () => {
-  it('request flow：模型调用 request_compaction 后自动发 /compact <focus>（保留换行）并在压缩完成后发续接消息', async () => {
+  it('request flow：模型调用 request_compaction 后自动发 /compact <focus>（空白折成单空格）并在压缩完成后发续接消息', async () => {
     const env = (active = setup());
     const sid = randomUUID();
 
@@ -289,7 +307,7 @@ describe('动态压缩流水线（Step 6）', () => {
     await vi.waitFor(() => {
       expect(env.userLogs().map((u) => u.text)).toEqual([
         'TRIGGER_REQUEST_COMPACT',
-        '/compact keep plan\nnext: step B',
+        '/compact keep plan next: step B',
         AUTO_CONTINUE_TEXT,
       ]);
     }, { timeout: 10_000 });
@@ -297,7 +315,7 @@ describe('动态压缩流水线（Step 6）', () => {
     const evs = userEvents(env.msgs, sid);
     expect(evs.map((e) => ({ text: e.text, origin: e.origin }))).toEqual([
       { text: 'TRIGGER_REQUEST_COMPACT', origin: undefined },
-      { text: '/compact keep plan\nnext: step B', origin: 'compact-request' },
+      { text: '/compact keep plan next: step B', origin: 'compact-request' },
       { text: AUTO_CONTINUE_TEXT, origin: 'continue' },
     ]);
   }, 15_000);
@@ -317,7 +335,7 @@ describe('动态压缩流水线（Step 6）', () => {
       expect(texts.length).toBe(3);
       expect(texts[0]).toBe('hello');
       expect(texts[1]).toContain('【缓存即将过期】');
-      expect(texts[2]).toBe('/compact keep plan\nnext: step B');
+      expect(texts[2]).toBe('/compact keep plan next: step B');
     }, { timeout: 10_000 });
     // 留出时间确认没有续接消息
     await new Promise((r) => setTimeout(r, 800));
@@ -404,6 +422,9 @@ describe('动态压缩流水线（Step 6）', () => {
       id: msg1Id,
     });
 
+    // 缓存过期弹出发送前压缩卡，选「直接压缩」
+    await replyCompactCard(env, sid, 'direct');
+
     // CLI 收到 /compact，同时前端队列收到 held: 'compact'
     await vi.waitFor(() => {
       expect(env.userLogs().map((u) => u.text)).toEqual(['/help', '/compact']);
@@ -486,6 +507,7 @@ describe('动态压缩流水线（Step 6）', () => {
       config: CFG,
       id: msgId,
     });
+    await replyCompactCard(env, sid, 'direct');
     await vi.waitFor(() => {
       expect(env.userLogs().map((u) => u.text)).toEqual(['/compact']);
     }, { timeout: 10_000 });
@@ -527,6 +549,7 @@ describe('动态压缩流水线（Step 6）', () => {
       config: CFG,
       id: heldId,
     });
+    await replyCompactCard(envFail, sid1, 'direct');
 
     await vi.waitFor(() => {
       expect(envFail.userLogs().map((u) => u.text)).toEqual(['/compact', '压缩失败也不能丢']);
@@ -556,6 +579,7 @@ describe('动态压缩流水线（Step 6）', () => {
       config: CFG,
       id: randomUUID(),
     });
+    await replyCompactCard(envInt, sid2, 'direct');
     await vi.waitFor(() => {
       expect(envInt.userLogs().map((u) => u.text)).toEqual(['/compact']);
     }, { timeout: 10_000 });
@@ -639,9 +663,14 @@ describe('动态压缩流水线（Step 6）', () => {
       id: randomUUID(),
     });
 
-    // 预期：老进程跑 /compact → 重建出第二个进程（--resume + deny 含 NotebookEdit）→ 新进程跑「压缩并重建后执行」
+    // 预期：老进程先跑压缩前清单，再跑 /compact → 重建出第二个进程（--resume + deny 含 NotebookEdit）→ 新进程跑「压缩并重建后执行」
     await vi.waitFor(() => {
-      expect(env.userLogs().map((u) => u.text)).toEqual(['hello', '/compact', '压缩并重建后执行']);
+      expect(env.userLogs().map((u) => u.text)).toEqual([
+        'hello',
+        expect.stringMatching(/^【压缩前清单】/),
+        '/compact',
+        '压缩并重建后执行',
+      ]);
     }, { timeout: 10_000 });
 
     expect(env.spawnLogs()).toHaveLength(2);
@@ -653,9 +682,9 @@ describe('动态压缩流水线（Step 6）', () => {
     const settings = JSON.parse(second.argv[settingsIdx + 1]!) as { permissions?: { deny?: string[] } };
     expect(settings.permissions?.deny).toContain('NotebookEdit');
 
-    // /compact 在第一个进程执行，暂存消息在重建后的第二个进程执行
-    expect(env.userLogs()[1]!.pid).toBe(firstPid);
-    expect(env.userLogs()[2]!.pid).toBe(second.pid);
+    // 清单与 /compact 在第一个进程执行，暂存消息在重建后的第二个进程执行
+    expect(env.userLogs()[2]!.pid).toBe(firstPid);
+    expect(env.userLogs()[3]!.pid).toBe(second.pid);
   }, 15_000);
 
   it('全局注入 global.md 改动 → onGlobalInjectionChanged 标记 resetPending → 压缩后以 --resume 重建且 --append-system-prompt 含新文本', async () => {
@@ -717,7 +746,12 @@ describe('动态压缩流水线（Step 6）', () => {
       });
 
       await vi.waitFor(() => {
-        expect(env.userLogs().map((u) => u.text)).toEqual(['hello', '/compact', '全局注入生效后执行']);
+        expect(env.userLogs().map((u) => u.text)).toEqual([
+          'hello',
+          expect.stringMatching(/^【压缩前清单】/),
+          '/compact',
+          '全局注入生效后执行',
+        ]);
       }, { timeout: 10_000 });
 
       expect(env.spawnLogs()).toHaveLength(2);
@@ -790,7 +824,12 @@ describe('动态压缩流水线（Step 6）', () => {
     });
 
     await vi.waitFor(() => {
-      expect(env.userLogs().map((u) => u.text)).toEqual(['hello', '/compact', '切换后执行']);
+      expect(env.userLogs().map((u) => u.text)).toEqual([
+        'hello',
+        expect.stringMatching(/^【压缩前清单】/),
+        '/compact',
+        '切换后执行',
+      ]);
     }, { timeout: 10_000 });
 
     expect(env.spawnLogs()).toHaveLength(2);
@@ -830,6 +869,7 @@ describe('动态压缩流水线（Step 6）', () => {
         config: CFG,
         id: randomUUID(),
       });
+      await replyCompactCard(env, sid, 'direct');
     }
     await vi.waitFor(() => {
       expect(mgr.compactFlows.size).toBe(2);
@@ -880,7 +920,7 @@ describe('动态压缩流水线（Step 6）', () => {
       await vi.waitFor(() => {
         expect(env.userLogs().map((u) => u.text)).toEqual([
           'TRIGGER_REQUEST_COMPACT',
-          '/compact keep plan\nnext: step B',
+          '/compact keep plan next: step B',
           AUTO_CONTINUE_TEXT,
         ]);
       }, { timeout: 4_000 });
@@ -888,7 +928,7 @@ describe('动态压缩流水线（Step 6）', () => {
       const evs = userEvents(env.msgs, sid);
       expect(evs.map((e) => ({ text: e.text, origin: e.origin }))).toEqual([
         { text: 'TRIGGER_REQUEST_COMPACT', origin: undefined },
-        { text: '/compact keep plan\nnext: step B', origin: 'compact-request' },
+        { text: '/compact keep plan next: step B', origin: 'compact-request' },
         { text: AUTO_CONTINUE_TEXT, origin: 'continue' },
       ]);
       // 续接轮接棒等待后台委派
@@ -921,6 +961,7 @@ describe('动态压缩流水线（Step 6）', () => {
         config: CFG,
         id: heldId,
       });
+      await replyCompactCard(env, sid, 'direct');
 
       await vi.waitFor(() => {
         expect(env.userLogs().map((u) => u.text)).toEqual(['/compact', '后台委派运行中也要投递']);
@@ -950,7 +991,10 @@ describe('动态压缩流水线（Step 6）', () => {
       });
 
       await vi.waitFor(() => {
-        expect(env.userLogs().map((u) => u.text)).toEqual(['/compact focus manually']);
+        expect(env.userLogs().map((u) => u.text)).toEqual([
+          expect.stringMatching(/^【压缩前清单】/),
+          '/compact focus manually',
+        ]);
         expect(mgr.runners.get(sid)?.status).toBe('idle');
       }, { timeout: 4_000 });
 
@@ -966,7 +1010,12 @@ describe('动态压缩流水线（Step 6）', () => {
       });
 
       await vi.waitFor(() => {
-        expect(env.userLogs().map((u) => u.text)).toEqual(['/compact focus manually', '  /compact']);
+        expect(env.userLogs().map((u) => u.text)).toEqual([
+          expect.stringMatching(/^【压缩前清单】/),
+          '/compact focus manually',
+          expect.stringMatching(/^【压缩前清单】/),
+          '/compact',
+        ]);
         expect(mgr.runners.get(sid)?.status).toBe('idle');
       }, { timeout: 4_000 });
     }, 15_000);

@@ -205,6 +205,15 @@ export function getStatusLine(turn: Turn, now: number = Date.now()): StatusLine 
           meta: parts.join(' · '),
         };
       }
+      // 进行中的压缩前整理轮：显示「压缩 1/2：整理纪要」
+      if (turn.note === 'compact-check') {
+        return {
+          kind: 'active',
+          phase: 'understanding',
+          text: '压缩 1/2：整理纪要',
+          meta: parts.join(' · '),
+        };
+      }
       // 委派子代理（Agent 工具调用）与文字同等对待：显示最新的那个，同样用文字图标
       const line = latestOutputLine(turn);
       return line
@@ -275,9 +284,9 @@ export function isActiveCompactTurn(
   );
 }
 
-/** 进行中的压缩轮文案：发送前压缩显示「发送前先压缩上下文」，其余显示「正在压缩上下文…」 */
+/** 进行中的压缩轮文案：清单轮之后的压缩显示「压缩 2/2：生成摘要」，其余直接压缩显示「正在压缩上下文…」 */
 export function compactTurnLabel(turn: Pick<Turn, 'statusText'>): string {
-  return turn.statusText === '发送前先压缩上下文' ? '发送前先压缩上下文' : '正在压缩上下文…';
+  return turn.statusText === '压缩 2/2：生成摘要' ? '压缩 2/2：生成摘要' : '正在压缩上下文…';
 }
 
 /**

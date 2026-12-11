@@ -3,7 +3,7 @@
 // 只显示队首一项；换项时用 key 重置内部状态。
 // 动效：整块从输入框上沿浮起；换到下一项时卡片交叉淡入；全部回应完先下沉淡出再卸载。
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
-import type { AskQuestion, PendingPrompt, PromptReply } from '@cosyee/shared';
+import type { AskQuestion, CompactOptionCost, PendingPrompt, PromptReply } from '@cosyee/shared';
 import { Markdown } from '../flow/Markdown';
 import { SwitchAccountDialog, type SwitchAccountTarget } from '../header/SwitchAccountDialog';
 import { leavingProps, usePresence } from '../motion/usePresence';
@@ -66,13 +66,34 @@ export function PromptPanel({ items, onReply, onHandoff, accountMenu, onSwitchAp
       ref={ref}
       className={`cz-prompt${leaving ? ' is-leaving' : ''}`}
       role="dialog"
-      aria-label={cur.kind === 'question' ? 'Claude 的提问' : cur.kind === 'intent' ? '意图确认' : '计划审批'}
+      aria-label={
+        cur.kind === 'question'
+          ? 'Claude 的提问'
+          : cur.kind === 'intent'
+            ? '意图确认'
+            : cur.kind === 'compact'
+              ? '发送前压缩选择'
+              : '计划审批'
+      }
       {...leavingProps(leaving)}
     >
       {cur.kind === 'question' ? (
         <QuestionCard key={cur.id} id={cur.id} questions={cur.questions} stale={cur.stale} onReply={reply} cls={cardCls} />
       ) : cur.kind === 'intent' ? (
         <IntentCard key={cur.id} id={cur.id} understanding={cur.understanding} seconds={cur.seconds} deadline={cur.deadline} held={cur.held} onReply={reply} cls={cardCls} />
+      ) : cur.kind === 'compact' ? (
+        <CompactCard
+          key={cur.id}
+          id={cur.id}
+          usedTokens={cur.usedTokens}
+          billing={cur.billing}
+          options={cur.options}
+          seconds={cur.seconds}
+          deadline={cur.deadline}
+          held={cur.held}
+          onReply={reply}
+          cls={cardCls}
+        />
       ) : (
         <PlanCard key={cur.id} id={cur.id} plan={cur.plan} planFilePath={cur.planFilePath} stale={cur.stale} seconds={cur.seconds} deadline={cur.deadline} held={cur.held} onCardHold={onCardHold} onReply={reply} onHandoff={handoff} accountMenu={acctMenu} onSwitchApprove={switchApprove} cls={cardCls} />
       )}
@@ -289,6 +310,102 @@ function IntentCard({ id, understanding, seconds, deadline, held, onReply, cls }
           <button type="button" className="cz-prompt__btn cz-prompt__btn--primary" onClick={() => onReply(id, { kind: 'intentConfirm' })}>
             对，继续
           </button>
+        </span>
+      </div>
+    </div>
+  );
+}
+
+// ───────────── 发送前压缩选择 ─────────────
+
+export function formatCompactTokens(tokens: number): string {
+  if (!Number.isFinite(tokens) || tokens <= 0) return '0';
+  if (tokens >= 10_000) return `${Number((tokens / 10_000).toFixed(1))} 万`;
+  return `${Math.round(tokens)}`;
+}
+
+export function formatCompactCost(cost: CompactOptionCost, billing: 'api' | 'subscription' | 'other'): string {
+  if (billing === 'subscription' && cost.percent !== null) {
+    if (cost.percent < 0.1) return '约 <0.1%';
+    if (cost.percent >= 10) return `约 ${Math.round(cost.percent)}%`;
+    return `约 ${Number(cost.percent.toFixed(1))}%`;
+  }
+  if (cost.usd !== null) {
+    if (cost.usd < 0.01) return '约 <$0.01';
+    return `约 $${cost.usd.toFixed(2)}`;
+  }
+  return '—';
+}
+
+function CompactCard({
+  id,
+  usedTokens,
+  billing,
+  options,
+  seconds,
+  deadline,
+  held,
+  onReply,
+  cls,
+}: {
+  id: string;
+  usedTokens: number;
+  billing: 'api' | 'subscription' | 'other';
+  options: {
+    check: CompactOptionCost;
+    direct: CompactOptionCost;
+    handoff?: CompactOptionCost;
+  };
+  seconds: number;
+  deadline: number | null;
+  held: boolean;
+  onReply: PromptPanelProps['onReply'];
+  cls: string;
+}) {
+  const apiFallback = billing === 'subscription' && options.check.percent === null && options.check.usd !== null;
+  const quotaWindow =
+    billing === 'subscription' && options.check.percent !== null
+      ? options.check.window === 'weekly' ? '每周' : ' 5 小时'
+      : null;
+  return (
+    <div className={`cz-prompt__card${cls}`}>
+      <div className="cz-prompt__title">
+        <span>缓存已过期，压缩前选一下</span>
+        <Countdown seconds={seconds} deadline={deadline} held={held} verb="自动整理并压缩" />
+      </div>
+      <div className="cz-prompt__compact-body">
+        <span>上下文约 {formatCompactTokens(usedTokens)}，压缩需要重读一遍</span>
+        {apiFallback && <span className="cz-prompt__compact-note">按 API 价折算</span>}
+        {quotaWindow && <span className="cz-prompt__compact-note">百分比为占{quotaWindow}额度</span>}
+      </div>
+      <div className="cz-prompt__actions cz-prompt__actions--compact">
+        <span className="cz-prompt__btns">
+          <button
+            type="button"
+            className="cz-prompt__btn cz-prompt__btn--primary"
+            onClick={() => onReply(id, { kind: 'compactChoice', choice: 'check' })}
+          >
+            <span>先整理再压缩</span>
+            <span className="cz-prompt__btn-cost">{formatCompactCost(options.check, billing)}</span>
+          </button>
+          <button
+            type="button"
+            className="cz-prompt__btn"
+            onClick={() => onReply(id, { kind: 'compactChoice', choice: 'direct' })}
+          >
+            <span>直接压缩</span>
+            <span className="cz-prompt__btn-cost">{formatCompactCost(options.direct, billing)}</span>
+          </button>
+          {options.handoff && (
+            <button
+              type="button"
+              className="cz-prompt__btn"
+              onClick={() => onReply(id, { kind: 'compactChoice', choice: 'handoff' })}
+            >
+              <span>新会话执行</span>
+              <span className="cz-prompt__btn-cost">{formatCompactCost(options.handoff, billing)}</span>
+            </button>
+          )}
         </span>
       </div>
     </div>

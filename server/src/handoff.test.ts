@@ -270,7 +270,7 @@ describe('Manager.handoffSession', () => {
     next.handleMessage(initFrame);
     await new Promise((res2) => setTimeout(res2, 20));
     const texts = h.writesBySession.get(SID)!.filter((w) => w.type === 'user').map(userText);
-    expect(texts.some((t) => t === HANDOFF_INSTRUCTION)).toBe(true);
+    expect(texts.some((t) => t.startsWith(HANDOFF_INSTRUCTION) && t.includes('当前纪要：无'))).toBe(true);
     expect(texts.some((t) => t.includes('自动重试'))).toBe(false);
     // 设置记忆用交接前的账号作 key
     expect(h.started).toEqual([{ from: 'default', pref: PREF }]);
@@ -358,6 +358,58 @@ describe('deliverSessionMessage：新会话按交接设置绑号设模型', () =
     expect(h.accounts.boundAccount(NEW_SID)).toBe('default');
     expect(h.configs.get(NEW_SID)).toMatchObject({ model: 'sonnet', effort: 'medium' });
   });
+
+  it('交接新建会话复制原会话纪要并广播、通过 pendingNote 注入首轮；普通 session_send 不复制；原会话纪要不动', async () => {
+    const h = makeHarness();
+    const decisions = (h.manager as any).decisionStore as { append(sid: string, text: string): unknown; list(sid: string): Array<{ text: string }> };
+    decisions.append(SID, '必须用 npm，不用 pnpm。\n统一叫纪要。');
+
+    const received: Array<{ t: string; sessionId?: string; items?: unknown[] }> = [];
+    const client = { send: (m: any) => received.push(m) };
+    h.manager.addClient(client);
+    h.manager.handle(client, { t: 'subscribe', sessionId: NEW_SID });
+
+    await h.manager.deliverSessionMessage({
+      toId: NEW_SID,
+      text: '交接说明',
+      msgId: MSG,
+      mode: 'next',
+      source: 'peer',
+      createCwd: dir,
+      handoff: { account: 'acc-c', model: 'opus' },
+      handoffFrom: SID,
+    });
+
+    // 原会话纪要保持不变
+    expect(decisions.list(SID).map((d) => d.text)).toEqual(['必须用 npm，不用 pnpm。', '统一叫纪要。']);
+    // 新会话已复制纪要并广播给订阅客户端
+    expect(decisions.list(NEW_SID).map((d) => d.text)).toEqual(['必须用 npm，不用 pnpm。', '统一叫纪要。']);
+    expect(received.some((m) => m.t === 'decisions' && m.sessionId === NEW_SID && Array.isArray(m.items) && m.items.length === 2)).toBe(true);
+
+    // 纪要通过 pendingNote（UserPromptSubmit additionalContext）带入，不拼进用户可见消息文本
+    const newRunner = h.runnersBySession.get(NEW_SID)!;
+    newRunner.handleMessage(initFrame);
+    await new Promise((res) => setTimeout(res, 20));
+    const userWrites = h.writesBySession.get(NEW_SID)!.filter((w) => w.type === 'user').map(userText);
+    expect(userWrites).toEqual(['交接说明']);
+    const promptStore = (h.manager as any).promptStore as { read(sid: string): { notes: string[] } };
+    const notes = promptStore.read(NEW_SID).notes;
+    expect(notes.some((n) => n.includes('【纪要】（交接前记录的信息；后面的与前面冲突时以后面为准）') && n.includes('必须用 npm，不用 pnpm。'))).toBe(true);
+
+    // 普通 session_send 新建会话不复制纪要
+    const NEW2 = '88888888-8888-4888-8888-888888888888';
+    await h.manager.deliverSessionMessage({
+      toId: NEW2,
+      text: '普通消息',
+      msgId: '99999999-9999-4999-8999-999999999999',
+      mode: 'next',
+      source: 'peer',
+      createCwd: dir,
+      sendFrom: SID,
+    });
+    expect(decisions.list(NEW2)).toEqual([]);
+    expect(promptStore.read(NEW2).notes).toEqual([]);
+  });
 });
 
 describe('到点后的动作：retry-action 校验与到点交接', () => {
@@ -415,7 +467,7 @@ describe('到点后的动作：retry-action 校验与到点交接', () => {
     next.handleMessage(initFrame);
     await new Promise((res) => setTimeout(res, 20));
     const texts = h.writesBySession.get(SID)!.filter((w) => w.type === 'user').map(userText);
-    expect(texts).toContain(HANDOFF_INSTRUCTION);
+    expect(texts.some((t) => t.startsWith(HANDOFF_INSTRUCTION))).toBe(true);
     expect(texts.some((t) => t.includes('自动重试'))).toBe(false);
   });
 

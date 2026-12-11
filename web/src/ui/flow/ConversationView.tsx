@@ -187,7 +187,12 @@ const TurnItem = memo(function TurnItem({
     // 合并的组带上全部轮 id：花费图按原来的轮跳转，用 ~= 匹配
     <section className="cz-flow__item" data-turn-id={parts.map((p) => p.id).join(' ')}>
       {parts.map((p, i) =>
-        p.note === 'idle-check' ? (
+        p.note === 'compact-check' ? (
+          // 压缩前清单整理轮：宿主代发，不显示成用户气泡
+          <div key={p.id} className="cz-flow__divider cz-flow__divider--note" role="note" data-kind="compact-check">
+            <span>压缩前整理纪要</span>
+          </div>
+        ) : p.note === 'idle-check' ? (
           // 闲置预压缩的看门狗消息：宿主代发，不显示成用户气泡；模型的回答照常显示在下面
           <div key={p.id} className="cz-flow__divider cz-flow__divider--note" role="note" data-kind="idle-check">
             <span>缓存即将过期，已请模型判断是否预先压缩</span>
