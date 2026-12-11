@@ -1,7 +1,7 @@
 // 全双工通话模式：像两个人打电话一样和会话对话。
 //   - 麦克风与 VAD 全程运行，任何阶段都不丢帧；识别在途时继续收音并排队识别。
 //   - 状态拆分为两维：agent（idle / working / speaking）与 user（silent / talking / recognizing）。
-//   - 朗读中用户开口立即打断（barge-in），朗读期间 VAD 启用严格开始判定抗回声。
+//   - 朗读中用户开口不立即停播，待流式识别出现非噪音文字（或整段识别有效）再打断（barge-in）；朗读期间 VAD 启用严格开始判定抗回声。
 //   - 执行中用户说话 = 打断：页面按「立即发送」处理（中断当前这一轮，马上执行这句话）；简短停止指令则只中断执行并停播。
 //   - 边做边说：每完成一个文本块即加入朗读队列，去重不重复念，整轮无文本时念兜底，权限确认时提醒。
 //   - 全应用单例，与 React 无关；页面（MainApp）通过 syncSession 把当前会话状态同步进来。
@@ -72,6 +72,38 @@ export function isStopCommand(text: string): boolean {
   return STOP_CMD_RE.test(norm);
 }
 
+const FILLER_ONLY_RE = /^[嗯恩啊阿哦噢喔呃额唔哼嘿哈呀哎诶欸咦唉嘛呢吧]+$/;
+const SINGLE_HAN_ALLOW = new Set(['好', '对', '行', '是', '不', '要', '可', '没', '停']);
+const EN_FILLER_SET = new Set(['uh', 'um', 'umm', 'hmm', 'hm', 'ah', 'oh', 'eh', 'the', 'a', 'i', 'you', 'yeah']);
+const HALLUCINATION_PHRASES = [
+  '谢谢观看',
+  '感谢观看',
+  '谢谢大家',
+  '谢谢收看',
+  '请不吝点赞',
+  '点赞订阅',
+  '字幕由',
+  '字幕提供',
+  'thankyouforwatching',
+  'thanksforwatching',
+];
+
+/** 判定识别文本是否为无意义噪音（语气词 / 非白名单单字 / 英文填充词 / 常见幻听句） */
+export function isNoiseText(text: string): boolean {
+  if (isStopCommand(text)) return false;
+  const norm = text
+    .trim()
+    .replace(/^[\p{P}\s]+|[\p{P}\s]+$/gu, '')
+    .replace(/[，,、\s]+/g, '')
+    .toLowerCase();
+  if (!norm) return true;
+  if (FILLER_ONLY_RE.test(norm)) return true;
+  if (/^\p{Script=Han}$/u.test(norm) && !SINGLE_HAN_ALLOW.has(norm)) return true;
+  if (/^[a-z]+$/.test(norm) && EN_FILLER_SET.has(norm)) return true;
+  if (norm.length <= 20 && HALLUCINATION_PHRASES.some((p) => norm.includes(p))) return true;
+  return false;
+}
+
 const isTurnActive = (t: Pick<Turn, 'status'>): boolean =>
   t.status === 'understanding' || t.status === 'running';
 
@@ -117,6 +149,7 @@ interface ActiveStt {
   session: SttStreamSession;
   chunker: Pcm16kChunker;
   bargeIn: boolean;
+  bargeInFired: boolean;
   rate: number;
   text: string;
   lastDefinite: boolean;
@@ -501,7 +534,12 @@ function handleStreamError(block: StreamDelivery, reason: string, message: strin
 
 function deliverRecognizedText(rawText: string, bargeIn: boolean): void {
   const t = rawText.trim();
-  if (!t || /^[\p{P}\s]*$/u.test(t)) return;
+  if (!t || isNoiseText(t)) {
+    if (!activeStt && state.partial !== undefined) {
+      patch({ partial: undefined });
+    }
+    return;
+  }
   const working = sessionRunning || !!deps?.running();
   const clearPartial = activeStt ? {} : { partial: undefined };
   if (isStopCommand(t) && (working || bargeIn)) {
@@ -657,6 +695,11 @@ function startActiveStt(initialFrames: Float32Array[], rate: number, bargeIn: bo
           if (activeStt === stRef) {
             patch({ partial: text || undefined });
           }
+          if (stRef.bargeIn && !stRef.bargeInFired && !isNoiseText(text)) {
+            stRef.bargeInFired = true;
+            stopAllPlayback(true);
+            syncDerived();
+          }
         }
       },
       onDefinite: (text) => {
@@ -665,6 +708,11 @@ function startActiveStt(initialFrames: Float32Array[], rate: number, bargeIn: bo
         stRef.lastDefinite = true;
         if (activeStt === stRef) {
           patch({ partial: text || undefined });
+        }
+        if (stRef.bargeIn && !stRef.bargeInFired && !isNoiseText(text)) {
+          stRef.bargeInFired = true;
+          stopAllPlayback(true);
+          syncDerived();
         }
         if (!stRef.ending && activeStt === stRef && vad && vad.active && vad.quietDurationMs >= endSilenceMs) {
           finalizeActiveStt(stRef, my, true);
@@ -724,6 +772,7 @@ function startActiveStt(initialFrames: Float32Array[], rate: number, bargeIn: bo
     session,
     chunker,
     bargeIn,
+    bargeInFired: false,
     rate,
     text: '',
     lastDefinite: false,
@@ -754,9 +803,8 @@ function onFrame(f: Float32Array): void {
   const utt = vad.push(f, { strict });
 
   if (!wasActive && vad.active) {
-    // 刚越过开始阈值：如果正在朗读，立刻停播并清空队列（barge-in）
+    // 刚越过开始阈值：记录 bargeIn，延后到识别出有效文字时再停播
     currentUtteranceBargeIn = strict;
-    if (strict) stopAllPlayback(true);
     if (!sttDisabledForCall && sttStream.isSupported()) {
       startActiveStt(vad.getBuffer(), mic?.rate ?? TARGET_RATE, currentUtteranceBargeIn, gen);
     }

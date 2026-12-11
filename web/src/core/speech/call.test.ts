@@ -237,7 +237,7 @@ describe('全双工通话模式', () => {
     expect(h.close).toHaveBeenCalled();
   });
 
-  it('朗读中用户开口打断（barge-in）：立即停播并照常识别发送；中等回声不误打断', async () => {
+  it('朗读中用户开口打断（barge-in）：开口时不停播，识别出有效文字发送后才停播；中等回声不误打断', async () => {
     const send = vi.fn(() => true);
     await call.start({ send, interrupt: vi.fn(), running: () => false });
     h.setPlayer({ key: 's1:t0:text:0', phase: 'playing', owner: 'call' });
@@ -247,13 +247,14 @@ describe('全双工通话模式', () => {
     for (let i = 0; i < 6; i++) h.onFrame!(frame(0.025));
     expect(h.stop).not.toHaveBeenCalled();
 
-    // 用户真实开口（高音量持续 ≥250ms）：立刻停播，再说完后识别发送
+    // 用户真实开口（高音量持续 ≥250ms）：HTTP 兜底路径开口时不立即停播，识别发送时才停播
     h.stt.mockResolvedValueOnce({ text: '等下，改成用 vitest' });
     for (let i = 0; i < 4; i++) h.onFrame!(frame(0.3));
-    expect(h.stop).toHaveBeenCalledTimes(1);
+    expect(h.stop).not.toHaveBeenCalled();
     expect(call.getState().user).toBe('talking');
     for (let i = 0; i < 51; i++) h.onFrame!(frame(0.002)); // 结尾静音 5.1s，越过 5s 断句
     await flush();
+    expect(h.stop).toHaveBeenCalledTimes(1);
     expect(send).toHaveBeenCalledWith('等下，改成用 vitest');
   });
 
@@ -417,18 +418,27 @@ describe('全双工通话模式', () => {
     expect(h.enqueue).not.toHaveBeenCalled();
   });
 
-  it('流式朗读中用户开口 barge-in 立即 cancel，且后续同块快照不再重启流式朗读', async () => {
+  it('流式朗读中用户开口 barge-in 等流式识别给出有效 partial 才 cancel，且后续同块快照不再重启流式朗读', async () => {
     h.setStreamSupported(true);
+    h.sttStreamSupported = true;
     await call.start({ send: () => true, interrupt: vi.fn(), running: () => false });
     call.syncSession({ sessionId: 's1', loading: false, running: false, turns: [], answerStreaming: false, prompts: [] });
 
     const t0 = mkTurn({ id: 't0', status: 'running', answer: '正在讲解原理' });
     call.syncSession({ sessionId: 's1', loading: false, running: true, turns: [t0], answerStreaming: true, prompts: [] });
     expect(call.getState().agent).toBe('speaking');
+    h.streamCancel.mockClear();
 
-    // 用户开口高音量打断
+    // 用户开口高音量：尚未识别出有效文字前不 cancel
     for (let i = 0; i < 4; i++) h.onFrame!(frame(0.3));
-    expect(h.streamCancel).toHaveBeenCalled();
+    expect(h.streamCancel).not.toHaveBeenCalled();
+    expect(h.sttSessions.length).toBe(1);
+
+    // 流式识别先吐出噪音 partial 不 cancel，吐出有效 partial 后才 cancel
+    h.sttSessions[0]!.callbacks.onPartial?.('嗯', '');
+    expect(h.streamCancel).not.toHaveBeenCalled();
+    h.sttSessions[0]!.callbacks.onPartial?.('等一下换个方案', '');
+    expect(h.streamCancel).toHaveBeenCalledTimes(1);
 
     // 同一个被中断的块继续收到快照不会重开 startTurn
     h.streamStartTurn.mockClear();
@@ -816,5 +826,68 @@ describe('全双工通话模式', () => {
     } finally {
       warnSpy.mockRestore();
     }
+  });
+
+  it('isNoiseText：正确区分语气词/非白名单单字/英文填充词/幻听句与有效内容', () => {
+    for (const noise of ['嗯', '啊啊', '。', '的', '谢谢观看', 'Yeah', '  ', '嗯嗯。', 'Thank you for watching!']) {
+      expect(call.isNoiseText(noise), `应判为噪音: ${noise}`).toBe(true);
+    }
+    for (const valid of ['好', '对', '停', '改成用 vitest', '谢谢你帮我改完了这个文件很好']) {
+      expect(call.isNoiseText(valid), `不应判为噪音: ${valid}`).toBe(false);
+    }
+  });
+
+  it('执行中识别出「嗯」：不 send、不 interrupt、不停播', async () => {
+    const send = vi.fn(() => true);
+    const interrupt = vi.fn();
+    await call.start({ send, interrupt, running: () => true });
+    h.stt.mockResolvedValueOnce({ text: '嗯' });
+
+    say();
+    await flush();
+
+    expect(send).not.toHaveBeenCalled();
+    expect(interrupt).not.toHaveBeenCalled();
+    expect(h.stop).not.toHaveBeenCalled();
+    expect(h.streamCancel).not.toHaveBeenCalled();
+  });
+
+  it('朗读中高音量噪音帧识别为「啊」：不停播且不 send', async () => {
+    const send = vi.fn(() => true);
+    await call.start({ send, interrupt: vi.fn(), running: () => false });
+    h.setPlayer({ key: 's1:t0:text:0', phase: 'playing', owner: 'call' });
+    h.stt.mockResolvedValueOnce({ text: '啊' });
+
+    for (let i = 0; i < 4; i++) h.onFrame!(frame(0.3));
+    expect(h.stop).not.toHaveBeenCalled();
+    for (let i = 0; i < 51; i++) h.onFrame!(frame(0.002));
+    await flush();
+
+    expect(h.stop).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('流式识别 barge-in：噪音 partial 不停播，有效 partial 才停播且只停播一次', async () => {
+    h.sttStreamSupported = true;
+    const send = vi.fn(() => true);
+    await call.start({ send, interrupt: vi.fn(), running: () => false });
+    h.setPlayer({ key: 's1:t0:text:0', phase: 'playing', owner: 'call' });
+
+    for (let i = 0; i < 4; i++) h.onFrame!(frame(0.3));
+    expect(h.stop).not.toHaveBeenCalled();
+    expect(h.sttSessions.length).toBe(1);
+    const sess = h.sttSessions[0]!;
+
+    sess.callbacks.onPartial?.('嗯', '');
+    sess.callbacks.onPartial?.('啊啊', '');
+    expect(h.stop).not.toHaveBeenCalled();
+
+    sess.callbacks.onPartial?.('改成用 vitest', '');
+    expect(h.stop).toHaveBeenCalledTimes(1);
+
+    // 后续更多 partial / definite 不重复停播
+    sess.callbacks.onPartial?.('改成用 vitest 跑', '');
+    sess.callbacks.onDefinite?.('改成用 vitest 跑一下', '改成用 vitest 跑一下');
+    expect(h.stop).toHaveBeenCalledTimes(1);
   });
 });
