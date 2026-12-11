@@ -20,6 +20,8 @@ paths:
 
 自我优化的问题清单存在 `<数据目录>/evolve/issues.json`，由 `IssueStore`（`issues.ts`）维护。每次优化结束，每条问题都要有去向，不能一直留在待处理里没人管。
 
+- 开启自我优化时，统一调度器每 30 秒运行 `evolve.monitor` 检查调用时长，每小时运行 `evolve.memory-scan` 扫描记忆收件箱、归档问题和重算变更结论。启用时立即执行一次记忆扫描，关闭自我优化或停止服务时注销任务。
+
 ## 计数与到期
 
 - 每次出现往 `hits` 追加时间戳（最多 200 条）；`count` 是累计次数，只做展示。
@@ -41,7 +43,7 @@ paths:
 ## 变更效果结论
 
 - 变更记录（`<数据目录>/evolve/changes/<id>.json`）带 `verdict`、`regressions`、`rates`。apply 时写 `pending`；老记录在 `listChanges` 里补 `pending`。
-- `updateChangeVerdicts`（`apply.ts`）在每小时定时器（`EvolveService.runMemoryScan`）里重算验证期和出现率窗口没过完的变更，已回退的跳过：
+- `updateChangeVerdicts`（`apply.ts`）随 `EvolveService.runMemoryScan` 重算验证期和出现率窗口没过完的变更，已回退的跳过：
   - `regressed`：有 regressions；`pending`：验证期未满；
   - 期满：关联对象验证期内活动量 ≥ `VERDICT_MIN_ACTIVITY`（10）为 `effective`，否则 `insufficient`；对象都不计活动量时只看复发，判 `effective`。
 - 活动量 `EvolveService.activity(target, from, to)`：`agent:X` = monitor 里 agent=X 的任务数（`jobsSince`）；`skill:Y` = 主会话归因到该 skill 的调用数（`callsSince` + `skillTargetFromSummary`）；`hello:ws` = 该工作区 hello 查询事件数（`helloEvents.since`）；其它对象 null（不计）。

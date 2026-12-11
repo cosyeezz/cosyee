@@ -15,6 +15,7 @@ import {
   componentRoutes,
 } from './components/updater.js';
 import { runComponentsCli } from './components/cli.js';
+import { scheduler } from './scheduler/index.js';
 import { type RunningServer, startServer } from './server.js';
 
 const H = 60 * 60_000;
@@ -369,10 +370,16 @@ describe('调度', () => {
 
   it('start：5 分钟后第一次，之后每小时一次；stop 后不再调度', async () => {
     vi.useFakeTimers();
+    const f = fake('claude');
+    f.useClock(() => Date.now());
+    const u = new ComponentUpdater({ adapters: [f.adapter], home: () => tmp });
+    const tick = u.tick.bind(u);
+    const tickSpy = vi.spyOn(u, 'tick').mockImplementationOnce(async () => {
+      await tick();
+      await new Promise((resolve) => setTimeout(resolve, 1_000));
+    });
+    scheduler.startForTest();
     try {
-      const f = fake('claude');
-      f.useClock(() => Date.now());
-      const u = new ComponentUpdater({ adapters: [f.adapter], home: () => tmp });
       u.start();
       await vi.advanceTimersByTimeAsync(5 * 60_000 - 1);
       expect(f.st.checks).toBe(0);
@@ -380,11 +387,17 @@ describe('调度', () => {
       expect(f.st.checks).toBe(1);
       await u.waitForJobs();
       await vi.advanceTimersByTimeAsync(H);
+      expect(tickSpy).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(tickSpy).toHaveBeenCalledTimes(2);
       expect(f.st.checks).toBe(1); // 不满 24h
       u.stop();
       await vi.advanceTimersByTimeAsync(48 * H);
+      expect(tickSpy).toHaveBeenCalledTimes(2);
       expect(f.st.checks).toBe(1);
     } finally {
+      u.stop();
+      await scheduler.shutdown();
       vi.useRealTimers();
     }
   });
@@ -872,6 +885,8 @@ describe('分组、并行探测、短时缓存与快照概览', () => {
 
   it('start：延迟后台预热 agent-cli（不触发 check），stop 取消尚未触发的预热', async () => {
     vi.useFakeTimers();
+    scheduler.startForTest();
+    let u: ComponentUpdater | undefined;
     try {
       let claudeProbes = 0;
       let kiroProbes = 0;
@@ -888,7 +903,7 @@ describe('分组、并行探测、短时缓存与快照概览', () => {
         return kInfo();
       };
 
-      const u = new ComponentUpdater({
+      u = new ComponentUpdater({
         adapters: [c.adapter, k.adapter],
         home: () => tmp,
         warmupDelayMs: 3_000,
@@ -916,6 +931,8 @@ describe('分组、并行探测、短时缓存与快照概览', () => {
       await vi.advanceTimersByTimeAsync(5_000);
       expect(probes2).toBe(0);
     } finally {
+      u?.stop();
+      await scheduler.shutdown();
       vi.useRealTimers();
     }
   });

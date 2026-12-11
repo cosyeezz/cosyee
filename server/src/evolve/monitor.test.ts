@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { JobRecord, ToolCallRecord } from '@cosyee/shared';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { scheduler } from '../scheduler/index.js';
 import { Monitor, type MonitorSignal } from './monitor.js';
 
 let dir: string;
@@ -178,17 +179,23 @@ describe('Monitor 慢调用', () => {
     expect(ofType('stuck')).toHaveLength(0);
   });
 
-  it('定时器按间隔扫描，可停止', () => {
+  it('定时器按间隔扫描，可停止', async () => {
     vi.useFakeTimers();
-    monitor.startTimer(100);
-    start('a');
-    now += 2000;
-    vi.advanceTimersByTime(100);
-    expect(ofType('slow')).toHaveLength(1);
-    monitor.stopTimer();
-    now += 5000;
-    vi.advanceTimersByTime(1000);
-    expect(ofType('stuck')).toHaveLength(0);
+    scheduler.startForTest();
+    try {
+      monitor.startTimer(100);
+      start('a');
+      now += 2000;
+      vi.advanceTimersByTime(100);
+      expect(ofType('slow')).toHaveLength(1);
+      monitor.stopTimer();
+      now += 5000;
+      vi.advanceTimersByTime(1000);
+      expect(ofType('stuck')).toHaveLength(0);
+    } finally {
+      monitor.stopTimer();
+      await scheduler.shutdown();
+    }
   });
 });
 

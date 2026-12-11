@@ -10,6 +10,7 @@ import path from 'node:path';
 import type { DatabaseSync, SQLInputValue, StatementSync } from 'node:sqlite';
 import type { LedgerAccountKind, LedgerBackend, LedgerLayer, LedgerWindowKind } from '@cosyee/shared';
 import { cosyeeHome } from '../paths.js';
+import { scheduler } from '../scheduler/index.js';
 import type { LedgerRequest, LedgerSink, LedgerSnapshot } from './sink.js';
 
 const require = createRequire(import.meta.url);
@@ -23,6 +24,7 @@ const DAY_MS = 24 * 3600_000;
 const DEFAULT_FLUSH_INTERVAL_MS = 2000;
 const DEFAULT_BATCH_SIZE = 200;
 const DEFAULT_MAX_QUEUE = 5000;
+let nextStoreId = 0;
 /** 进程退出时尽力 flush 的时间预算（毫秒），避免拖慢退出 */
 const EXIT_FLUSH_BUDGET_MS = 100;
 
@@ -170,6 +172,8 @@ function nonNegInt(n: number): number {
 }
 
 export class LedgerStore implements LedgerSink {
+  private readonly schedulerKey = String(++nextStoreId);
+  private readonly schedulerOwner = `ledger:${this.schedulerKey}`;
   private readonly now: () => number;
   private readonly batchSize: number;
   private readonly maxQueue: number;
@@ -181,8 +185,6 @@ export class LedgerStore implements LedgerSink {
   private warned = false;
   private closed = false;
   private _writeSeq = 0;
-  private flushTimer: NodeJS.Timeout | null = null;
-  private pruneTimer: NodeJS.Timeout | null = null;
   private immediateScheduled = false;
   private readonly onProcessExit: () => void;
 
@@ -214,12 +216,29 @@ export class LedgerStore implements LedgerSink {
       this._enabled = true;
 
       this.prune();
+      if (!this.enabled()) return;
 
-      this.flushTimer = setInterval(() => this.flush(), flushIntervalMs);
-      this.flushTimer.unref();
-
-      this.pruneTimer = setInterval(() => this.prune(), DAY_MS);
-      this.pruneTimer.unref();
+      scheduler.upsertKeyed({
+        id: 'ledger.flush',
+        owner: this.schedulerOwner,
+        title: '用量账本批量落盘',
+        group: 'infra',
+        lane: 'disk',
+        cost: 'low',
+        critical: true,
+        schedule: { kind: 'interval', everyMs: flushIntervalMs },
+        run: () => this.flush(),
+      }, this.schedulerKey);
+      scheduler.upsertKeyed({
+        id: 'ledger.prune',
+        owner: this.schedulerOwner,
+        title: '清理过期用量账本',
+        group: 'infra',
+        lane: 'disk',
+        cost: 'low',
+        schedule: { kind: 'interval', everyMs: DAY_MS },
+        run: () => this.prune(),
+      }, this.schedulerKey);
 
       process.once('exit', this.onProcessExit);
     } catch (e) {
@@ -499,14 +518,7 @@ export class LedgerStore implements LedgerSink {
 
   private cleanupResources(): void {
     process.off('exit', this.onProcessExit);
-    if (this.flushTimer) {
-      clearInterval(this.flushTimer);
-      this.flushTimer = null;
-    }
-    if (this.pruneTimer) {
-      clearInterval(this.pruneTimer);
-      this.pruneTimer = null;
-    }
+    scheduler.disposeOwner(this.schedulerOwner);
     this.upsertReqStmt = null;
     this.insertSnapStmt = null;
     if (this.db) {

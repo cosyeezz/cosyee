@@ -4,10 +4,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { BUILTIN_PRICES, type ModelPrice, type PriceTable, type TokenPrices } from '@cosyee/shared';
 import { cosyeeHome } from './paths.js';
+import { scheduler } from './scheduler/index.js';
 
 export const PRICING_URL = 'https://platform.claude.com/docs/en/about-claude/pricing.md';
 const DAY_MS = 24 * 60 * 60 * 1000;
 const FETCH_TIMEOUT_MS = 15_000;
+let nextPricingId = 0;
 
 /** 单元格里的价格：「$5 / MTok」「$0.20 / MTok<sup>1</sup>」「$16 USD / MTok」 */
 function parsePrice(cell: string): number | null {
@@ -143,7 +145,8 @@ export class PricingService {
   private readonly now: () => number;
   private readonly intervalMs: number;
   private current: PriceTable = BUILTIN_PRICES;
-  private timer: NodeJS.Timeout | null = null;
+  private readonly schedulerKey = String(++nextPricingId);
+  private refreshJobId: string | null = null;
 
   constructor(opts: PricingOptions) {
     this.file = opts.file;
@@ -200,16 +203,24 @@ export class PricingService {
 
   /** 启动定时更新：缓存还新鲜就先不抓；COSYEE_NO_PRICING_FETCH=1 时什么也不做 */
   start(): void {
-    if (process.env.COSYEE_NO_PRICING_FETCH === '1' || this.timer) return;
+    if (process.env.COSYEE_NO_PRICING_FETCH === '1' || this.refreshJobId !== null) return;
     const age = this.current.fetchedAt === null ? Infinity : this.now() - this.current.fetchedAt;
     if (age >= this.intervalMs) void this.refresh();
-    this.timer = setInterval(() => void this.refresh(), this.intervalMs);
-    this.timer.unref();
+    this.refreshJobId = scheduler.upsertKeyed({
+      id: 'pricing.refresh',
+      owner: `pricing:${this.schedulerKey}`,
+      title: '刷新官方价格表',
+      group: 'infra',
+      lane: 'network',
+      cost: 'low',
+      schedule: { kind: 'interval', everyMs: this.intervalMs },
+      run: () => this.refresh(),
+    }, this.schedulerKey);
   }
 
   stop(): void {
-    if (this.timer) clearInterval(this.timer);
-    this.timer = null;
+    if (this.refreshJobId !== null) scheduler.unregister(this.refreshJobId);
+    this.refreshJobId = null;
   }
 }
 

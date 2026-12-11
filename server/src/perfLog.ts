@@ -1,6 +1,7 @@
 // 环境变量开关的事件循环延迟与慢 HTTP handler 诊断日志（默认关闭）。
 // 启用方式：COSYEE_PERF_LOG=1（默认慢请求阈值 50ms），或 COSYEE_PERF_LOG=30（自定义阈值 ms）。
 import { monitorEventLoopDelay, type IntervalHistogram } from 'node:perf_hooks';
+import { scheduler } from './scheduler/index.js';
 
 export interface PerfLogConfig {
   enabled: boolean;
@@ -25,6 +26,7 @@ export interface EventLoopMonitorHandle {
 }
 
 const NS_TO_MS = 1e-6;
+let nextMonitorId = 0;
 
 export function parsePerfLogConfig(env: NodeJS.ProcessEnv = process.env): PerfLogConfig {
   const raw = env.COSYEE_PERF_LOG?.trim();
@@ -66,7 +68,8 @@ export function startEventLoopMonitor(opts?: {
   const slowMs = opts?.slowMs ?? 50;
   const intervalMs = opts?.reportIntervalMs ?? 0;
   let timer: ReturnType<typeof setInterval> | null = null;
-  if (intervalMs > 0) {
+  const observeId = intervalMs > 0 ? `perf.event-loop:${++nextMonitorId}` : null;
+  if (observeId !== null) {
     timer = setInterval(() => {
       const snap = readHistogram(h);
       h.reset();
@@ -77,6 +80,14 @@ export function startEventLoopMonitor(opts?: {
       }
     }, intervalMs);
     timer.unref?.();
+    scheduler.observe({
+      id: observeId,
+      owner: 'perfLog',
+      title: '事件循环延迟监控',
+      group: 'infra',
+      intervalMs,
+      note: '使用原生定时器独立上报，避免调度器影响观测频率',
+    });
   }
   return {
     snapshot: () => readHistogram(h),
@@ -85,6 +96,7 @@ export function startEventLoopMonitor(opts?: {
       if (timer) {
         clearInterval(timer);
         timer = null;
+        if (observeId !== null) scheduler.unobserve(observeId);
       }
       h.disable();
     },

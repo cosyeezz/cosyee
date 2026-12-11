@@ -14,6 +14,7 @@ import {
 } from '@cosyee/shared';
 import { writeFileAtomic } from '../kiro/sanitize.js';
 import { cosyeeHome } from '../paths.js';
+import { scheduler } from '../scheduler/index.js';
 import { RunningError } from '../accounts/index.js';
 import { HttpError } from '../workspaces.js';
 import { type AdapterInfo, type ComponentAdapter, type PartLoginStatus, errText } from './common.js';
@@ -30,6 +31,7 @@ export const LIST_CACHE_TTL_MS = 10_000;
 export const LIST_REFRESH_CONCURRENCY = 2;
 /** 服务启动后延迟预热 agent-cli 版本的等待时间 */
 export const WARMUP_DELAY_MS = 3_000;
+let nextScheduleId = 0;
 
 export function isComponentId(v: string): v is ComponentId {
   return (COMPONENT_IDS as readonly string[]).includes(v);
@@ -75,17 +77,11 @@ export class ComponentSettings {
   }
 }
 
-export interface Timers {
-  setTimeout(fn: () => void, ms: number): unknown;
-  clearTimeout(h: unknown): void;
-}
-
 export interface ComponentUpdaterOptions {
   adapters: ComponentAdapter[];
   /** cosyee 数据目录，默认 cosyeeHome()；测试注入 */
   home?: () => string;
   now?: () => number;
-  timers?: Timers;
   firstTickMs?: number;
   tickIntervalMs?: number;
   /** 启动后延迟预热 agent-cli 的时间（ms）；0 表示不自动预热 */
@@ -129,7 +125,6 @@ export class ComponentUpdater {
   private readonly adapters = new Map<ComponentId, ComponentAdapter>();
   private readonly settings: ComponentSettings;
   private readonly now: () => number;
-  private readonly timers: Timers;
   private readonly firstTickMs: number;
   private readonly tickIntervalMs: number;
   private readonly warmupDelayMs: number;
@@ -145,10 +140,8 @@ export class ComponentUpdater {
   private readonly bgQueued = new Set<ComponentId>();
   private readonly bgRefreshes = new Set<Promise<void>>();
   private snapshotCache: SnapshotFile | null | undefined = undefined;
-  private timer: unknown = null;
-  private warmupTimer: unknown = null;
+  private schedulerOwner: string | null = null;
   private ticking: Promise<void> | null = null;
-  private stopped = true;
   private readonly home: () => string;
   private readonly onUpdated?: (id: ComponentId) => void;
 
@@ -158,14 +151,6 @@ export class ComponentUpdater {
     this.onUpdated = opts.onUpdated;
     this.settings = new ComponentSettings(this.home);
     this.now = opts.now ?? Date.now;
-    this.timers = opts.timers ?? {
-      setTimeout: (fn, ms) => {
-        const t = setTimeout(fn, ms);
-        t.unref?.();
-        return t;
-      },
-      clearTimeout: (h) => clearTimeout(h as ReturnType<typeof setTimeout>),
-    };
     this.firstTickMs = opts.firstTickMs ?? FIRST_TICK_MS;
     this.tickIntervalMs = opts.tickIntervalMs ?? TICK_INTERVAL_MS;
     this.warmupDelayMs = opts.warmupDelayMs ?? WARMUP_DELAY_MS;
@@ -276,36 +261,44 @@ export class ComponentUpdater {
     }
   }
 
-  /** 启动定时器：几秒后后台预热 agent-cli 版本；5 分钟后第一次自动检查，之后每小时一次 */
+  /** 启动后台预热和自动检查，检查间隔从上一轮结束起算 */
   start(): void {
-    if (!this.stopped) return;
-    this.stopped = false;
-    this.schedule(this.firstTickMs);
+    if (this.schedulerOwner !== null) return;
+    const key = String(++nextScheduleId);
+    const owner = `components:${key}`;
+    this.schedulerOwner = owner;
+    scheduler.upsertKeyed({
+      id: 'components.check',
+      owner,
+      title: '自动检查和更新组件',
+      group: 'infra',
+      lane: 'process',
+      cost: 'medium',
+      schedule: {
+        kind: 'nextAt',
+        nextAt: ({ now, lastRunAt }) => now + (lastRunAt === null ? this.firstTickMs : this.tickIntervalMs),
+      },
+      run: () => this.tick(),
+    }, key);
     if (this.warmupDelayMs > 0) {
-      this.warmupTimer = this.timers.setTimeout(() => {
-        this.warmupTimer = null;
-        if (!this.stopped) void this.warmup('agent-cli');
-      }, this.warmupDelayMs);
+      scheduler.upsertKeyed({
+        id: 'components.warmup',
+        owner,
+        title: '预热代理命令行组件',
+        group: 'infra',
+        lane: 'process',
+        cost: 'medium',
+        schedule: { kind: 'delay', delayMs: this.warmupDelayMs },
+        run: () => this.warmup('agent-cli'),
+      }, key);
     }
   }
 
-  /** 停止定时器。不终止正在执行的更新（中途强杀可能留下半装的程序） */
+  /** 停止排程，已开始的更新继续完成，避免留下半装的程序 */
   stop(): void {
-    this.stopped = true;
-    if (this.timer !== null) this.timers.clearTimeout(this.timer);
-    this.timer = null;
-    if (this.warmupTimer !== null) this.timers.clearTimeout(this.warmupTimer);
-    this.warmupTimer = null;
+    if (this.schedulerOwner !== null) scheduler.disposeOwner(this.schedulerOwner);
+    this.schedulerOwner = null;
     for (const a of this.adapters.values()) a.dispose?.();
-  }
-
-  private schedule(ms: number): void {
-    this.timer = this.timers.setTimeout(() => {
-      this.timer = null;
-      void this.tick().finally(() => {
-        if (!this.stopped) this.schedule(this.tickIntervalMs);
-      });
-    }, ms);
   }
 
   private adapter(id: string): ComponentAdapter {

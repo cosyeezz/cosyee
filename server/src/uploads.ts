@@ -9,6 +9,7 @@ import { pipeline } from 'node:stream/promises';
 import { type PasteKind, sniffImage } from './pastes.js';
 import { sniffMedia } from './files.js';
 import { cosyeeHome } from './paths.js';
+import { scheduler } from './scheduler/index.js';
 import { HttpError } from './workspaces.js';
 
 /** 单个文件的大小上限（非视频） */
@@ -25,6 +26,7 @@ const TOO_BIG_VIDEO = '视频文件超过 2GB';
 const GONE = '文件已清理或不存在';
 const NAME_MAX_BYTES = 180;
 const SWEEP_EVERY = 3600 * 1000;
+let nextSweeperId = 0;
 
 export function uploadLimitFor(rawName: string): number {
   return VIDEO_EXT.has(path.extname(rawName).toLowerCase()) ? VIDEO_UPLOAD_LIMIT : UPLOAD_LIMIT;
@@ -148,9 +150,22 @@ export async function sweepUploads(now = Date.now()): Promise<number> {
 
 /** 启动时清一次，之后每小时清一次；返回停止函数 */
 export function startUploadSweeper(): () => void {
-  const run = () => void sweepUploads().catch(() => {});
-  run();
-  const timer = setInterval(run, SWEEP_EVERY);
-  timer.unref();
-  return () => clearInterval(timer);
+  const run = async () => {
+    try {
+      await sweepUploads();
+    } catch { /* 清理失败不影响上传 */ }
+  };
+  void run();
+  const key = String(++nextSweeperId);
+  const id = scheduler.upsertKeyed({
+    id: 'uploads.sweep',
+    owner: `uploads:${key}`,
+    title: '清理过期上传文件',
+    group: 'infra',
+    lane: 'disk',
+    cost: 'low',
+    schedule: { kind: 'interval', everyMs: SWEEP_EVERY },
+    run,
+  }, key);
+  return () => { scheduler.unregister(id); };
 }

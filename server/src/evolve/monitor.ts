@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { JobRecord, MonitorStats, MonitorToolStat, OrphanProcess, ToolCallRecord, ToolCallStatus } from '@cosyee/shared';
 import { isSafeId } from '../paths.js';
+import { scheduler } from '../scheduler/index.js';
 
 export type MonitorSignal =
   /** 超过 slowCallMs，每条调用一次 */
@@ -52,6 +53,7 @@ const ERROR_SIG_CHARS = 120;
 const PROMPT_CHARS = 400;
 const SIMILARITY = 0.8;
 const DAY_MS = 24 * 60 * 60_000;
+let nextMonitorId = 0;
 const EXPIRE_DAYS = 30;
 /** 命令行类工具：前台约 2 分钟就超时，用单独的阈值 */
 export const SHELL_TOOL_RE = /^(?:Bash|Shell|PowerShell|run_command|execute_command)$/i;
@@ -176,7 +178,8 @@ export class Monitor {
   private readonly lineCounts = new Map<string, number>();
   private readonly cache = new Map<string, CachedFile>();
   private readonly now: () => number;
-  private timer: ReturnType<typeof setInterval> | null = null;
+  private readonly schedulerKey = String(++nextMonitorId);
+  private scanJobId: string | null = null;
 
   constructor(private readonly opts: MonitorOptions) {
     this.now = opts.now ?? Date.now;
@@ -324,13 +327,22 @@ export class Monitor {
 
   startTimer(intervalMs = 30_000): void {
     this.stopTimer();
-    this.timer = setInterval(() => this.tick(), intervalMs);
-    this.timer.unref?.();
+    this.scanJobId = scheduler.upsertKeyed({
+      id: 'evolve.monitor',
+      owner: `evolve.monitor:${this.schedulerKey}`,
+      title: '扫描自我优化运行信号',
+      group: 'infra',
+      lane: 'memory',
+      cost: 'low',
+      enabled: () => this.isEnabled(),
+      schedule: { kind: 'interval', everyMs: intervalMs },
+      run: () => this.tick(),
+    }, this.schedulerKey);
   }
 
   stopTimer(): void {
-    if (this.timer) clearInterval(this.timer);
-    this.timer = null;
+    if (this.scanJobId !== null) scheduler.unregister(this.scanJobId);
+    this.scanJobId = null;
   }
 
   noteDelegateStart(sessionId: string, jobId: string, prompt: string, agent?: string, conversationId?: string): void {

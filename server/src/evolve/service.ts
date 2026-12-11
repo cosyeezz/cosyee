@@ -59,6 +59,7 @@ import { IssueStore } from './issues.js';
 import { anchorFromMonitorCall, resolveAnchor } from './anchor.js';
 import { traceIssue, type IssueTrace } from './trace.js';
 import { cosyeeHome } from '../paths.js';
+import { scheduler } from '../scheduler/index.js';
 import type { TabConflictInfo } from '../browser/manager.js';
 import { helloWsKeyOf } from './helloWsKey.js';
 import { decodeObjectDir, factoryGrowthDir, footerPoints, PointRegistry, readGrowthConfig, userGrowthDir, writeGrowthConfig } from './points.js';
@@ -156,6 +157,7 @@ const EMPTY_UPSTREAM = new Map<string, { base: string; next: string }>();
 const MEMORY_SCAN_INTERVAL_MS = 60 * 60_000;
 const METRICS_TTL_MS = 5 * 60_000;
 const DAY_MS = 86_400_000;
+let nextServiceId = 0;
 
 /** 委派类系统信号的定位点：父会话 + 任务自有 id（conversationId，与 COSYEE_TASK_ID 一致；取不到时不填 taskId；没有具体调用，toolUseId 缺省） */
 function delegateAnchor(sessionId: string, conversationId?: string): IssueAnchor {
@@ -235,8 +237,8 @@ export class EvolveService {
   readonly changesDir: string;
   private readonly memoryStateFile: string;
   private readonly now: () => number;
-  private memoryScanTimer: ReturnType<typeof setInterval> | null = null;
-  private upstreamTimer: ReturnType<typeof setInterval> | null = null;
+  private readonly schedulerKey = String(++nextServiceId);
+  private readonly schedulerOwner = `evolve:${this.schedulerKey}`;
   private _enabled: boolean;
   private closed = false;
   readonly helloEvents: HelloEventStore;
@@ -321,8 +323,7 @@ export class EvolveService {
 
     if (this._enabled) {
       this.monitor.startTimer();
-      this.startMemoryScan();
-      this.startUpstreamTimer();
+      this.startMaintenance();
     }
   }
 
@@ -339,12 +340,10 @@ export class EvolveService {
     if (!next) {
       this.monitor.stopTimer();
       this.monitor.discardOpen();
-      this.stopMemoryScan();
-      this.stopUpstreamTimer();
+      scheduler.disposeOwner(this.schedulerOwner);
     } else if (!this.closed) {
       this.monitor.startTimer();
-      this.startMemoryScan();
-      this.startUpstreamTimer();
+      this.startMaintenance();
     }
     this.opts.onEnabledChange?.(next);
     this.opts.broadcast({ t: 'evolve', summary: this.issues.summary() });
@@ -894,8 +893,7 @@ export class EvolveService {
     this.closed = true;
     setOverrideIssueReporter(null);
     this.monitor.stopTimer();
-    this.stopMemoryScan();
-    this.stopUpstreamTimer();
+    scheduler.disposeOwner(this.schedulerOwner);
     return this.issues.flush();
   }
 
@@ -1028,30 +1026,30 @@ export class EvolveService {
     return git(['cat-file', '-e', `${hash}^{commit}`]);
   }
 
-  private startMemoryScan(): void {
-    this.stopMemoryScan();
+  private startMaintenance(): void {
     this.runMemoryScan();
-    this.memoryScanTimer = setInterval(() => this.runMemoryScan(), MEMORY_SCAN_INTERVAL_MS);
-    this.memoryScanTimer.unref?.();
-  }
-
-  private stopMemoryScan(): void {
-    if (this.memoryScanTimer) clearInterval(this.memoryScanTimer);
-    this.memoryScanTimer = null;
-  }
-
-  private startUpstreamTimer(): void {
-    this.stopUpstreamTimer();
+    scheduler.upsertKeyed({
+      id: 'evolve.memory-scan',
+      owner: this.schedulerOwner,
+      title: '扫描记忆收件箱和优化记录',
+      group: 'infra',
+      lane: 'disk',
+      cost: 'medium',
+      schedule: { kind: 'interval', everyMs: MEMORY_SCAN_INTERVAL_MS },
+      run: () => this.runMemoryScan(),
+    }, this.schedulerKey);
     this.upstream.maybeCheckInBackground();
-    this.upstreamTimer = setInterval(() => {
-      if (!this.closed && this._enabled) void this.upstream.checkNow().catch(() => {});
-    }, DAY_MS);
-    this.upstreamTimer.unref?.();
-  }
-
-  private stopUpstreamTimer(): void {
-    if (this.upstreamTimer) clearInterval(this.upstreamTimer);
-    this.upstreamTimer = null;
+    scheduler.upsertKeyed({
+      id: 'evolve.upstream-check',
+      owner: this.schedulerOwner,
+      title: '检查官方技能上游更新',
+      group: 'infra',
+      lane: 'network',
+      cost: 'low',
+      enabled: () => !this.closed && this._enabled,
+      schedule: { kind: 'interval', everyMs: DAY_MS },
+      run: async () => { await this.upstream.checkNow().catch(() => {}); },
+    }, this.schedulerKey);
   }
 
   private onSignal(s: MonitorSignal): void {

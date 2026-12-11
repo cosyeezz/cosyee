@@ -7,6 +7,7 @@ import type { SocialSiteStatus, VideoJobStage, VideoJobView, VideoPlatformStatus
 import { DEFAULT_VIDEO_SETTINGS } from '@cosyee/shared';
 import type { LoginStateResult } from '../browser/loginState.js';
 import { SOCIAL_SITES, loggedInFrom } from '../browser/sites.js';
+import { scheduler } from '../scheduler/index.js';
 import { VideoFailure, type InspectOptions, type VideoApi, type VideoResult, type ZoomRequest, type ZoomResult } from './api.js';
 import type { BrowserCookie } from './cookies.js';
 import type { FfmpegEngine, FfmpegPair } from './ffmpegEngine.js';
@@ -26,6 +27,7 @@ const DAY = 24 * 60 * 60 * 1000;
 const CACHE_TTL_MS = 7 * DAY;
 const CACHE_MAX_BYTES = 5 * 1024 ** 3;
 const SWEEP_EVERY_MS = 6 * 60 * 60 * 1000;
+let nextServiceId = 0;
 /** 结束的任务在内存里保留多久（供 wait / 界面补拉） */
 const FINISHED_KEEP_MS = 60 * 60 * 1000;
 const MAX_JOBS = 50;
@@ -190,7 +192,8 @@ export class VideoService implements VideoApi {
   private sizeCache: { at: number; bytes: number } | null = null;
   private sizeInflight: Promise<number> | null = null;
   private sizeGen = 0;
-  private sweepTimer: ReturnType<typeof setInterval> | null = null;
+  private readonly schedulerKey = String(++nextServiceId);
+  private readonly schedulerOwner = `video:${this.schedulerKey}`;
 
   constructor(private readonly o: VideoServiceOptions) {
     this.now = o.now ?? Date.now;
@@ -210,13 +213,30 @@ export class VideoService implements VideoApi {
     } catch { /* 没有别名表 */ }
     // 清掉上次异常退出留下的 cookies 临时文件
     try { fs.rmSync(this.tmpDir, { recursive: true, force: true }); } catch { /* 忽略 */ }
-    setTimeout(() => this.sweep(), 30_000).unref?.();
-    this.sweepTimer = setInterval(() => this.sweep(), SWEEP_EVERY_MS);
-    this.sweepTimer.unref?.();
+    scheduler.upsertKeyed({
+      id: 'video.startup-sweep',
+      owner: this.schedulerOwner,
+      title: '启动后清理过期视频缓存',
+      group: 'infra',
+      lane: 'disk',
+      cost: 'medium',
+      schedule: { kind: 'delay', delayMs: 30_000 },
+      run: () => this.sweep(),
+    }, this.schedulerKey);
+    scheduler.upsertKeyed({
+      id: 'video.sweep',
+      owner: this.schedulerOwner,
+      title: '定期清理过期视频缓存',
+      group: 'infra',
+      lane: 'disk',
+      cost: 'medium',
+      schedule: { kind: 'interval', everyMs: SWEEP_EVERY_MS },
+      run: () => this.sweep(),
+    }, this.schedulerKey);
   }
 
   dispose(): void {
-    if (this.sweepTimer) clearInterval(this.sweepTimer);
+    scheduler.disposeOwner(this.schedulerOwner);
     for (const j of this.jobs.values()) if (!isFinished(j.view.stage)) j.ac.abort();
   }
 
