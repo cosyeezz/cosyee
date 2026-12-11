@@ -679,7 +679,7 @@ export class Manager {
   private readonly peers?: PeerStore;
   private readonly getPendingRemoteTask?: (conversationId: string) => { peer: string; sessionId: string | null } | null;
   private peerTurnListener: PeerTurnListener | null = null;
-  private readonly turnEndListeners = new Map<string, Set<(r: { ok: boolean; error?: string; lastText?: string }) => void>>();
+  private readonly turnEndListeners = new Map<string, Set<(r: { ok: boolean; error?: string; lastText?: string; msgId?: string }) => void>>();
   private peerSessions = new Set<string>();
   /** 会话间消息（session_send）发送入口，由 server 装配后注入（Runner 的 session_send 工具回调用） */
   private sessionSender: ((fromId: string, args: Record<string, unknown>) => Promise<SessionSendResult>) | null = null;
@@ -1853,7 +1853,7 @@ export class Manager {
   }
 
   /** 订阅单个会话的回合结束事件（供定时任务等内部模块使用），返回取消订阅函数 */
-  onTurnEnd(sessionId: string, cb: (r: { ok: boolean; error?: string; lastText?: string }) => void): () => void {
+  onTurnEnd(sessionId: string, cb: (r: { ok: boolean; error?: string; lastText?: string; msgId?: string }) => void): () => void {
     let set = this.turnEndListeners.get(sessionId);
     if (!set) {
       set = new Set();
@@ -1874,21 +1874,27 @@ export class Manager {
     const ok = info ? info.ok && !info.interrupted : true;
     const error = ok ? undefined : info?.interrupted ? '回合被中断' : '回合执行失败';
     let lastText: string | undefined;
+    let msgId: string | undefined;
     try {
       const events = runner.snapshot().events;
       for (let i = events.length - 1; i >= 0; i--) {
         const ev = events[i] as Record<string, unknown> | null;
         if (!ev || typeof ev !== 'object') continue;
+        if (ev.type === 'cosyee_user') {
+          if (typeof ev.id === 'string') msgId = ev.id;
+          break;
+        }
+        if (lastText !== undefined) continue;
         if (ev.type === 'result' && typeof ev.result === 'string' && ev.result.trim()) {
           lastText = ev.result.trim();
-          break;
+          continue;
         }
         if (ev.type === 'assistant') {
           const msg = ev.message as { content?: unknown } | undefined;
           const content = msg?.content;
           if (typeof content === 'string' && content.trim()) {
             lastText = content.trim();
-            break;
+            continue;
           }
           if (Array.isArray(content)) {
             const texts = content
@@ -1898,18 +1904,32 @@ export class Manager {
               .filter(Boolean);
             if (texts.length > 0) {
               lastText = texts.join('\n');
-              break;
             }
           }
         }
       }
     } catch { /* 快照读取失败不阻断回调 */ }
-    const payload = { ok, ...(error !== undefined ? { error } : {}), ...(lastText !== undefined ? { lastText } : {}) };
+    const payload = { ok, error, lastText, msgId };
     for (const cb of Array.from(listeners)) {
       try {
         cb(payload);
       } catch { /* 订阅方异常不影响主流程 */ }
     }
+  }
+
+  /** 只撤回指定消息或中断正在执行该消息的回合。 */
+  async cancelScheduledMessage(sessionId: string, msgId: string): Promise<void> {
+    const runner = this.runners.get(sessionId);
+    if (runner?.queueItems().some((item) => item.id === msgId)) {
+      if ((await runner.cancelQueued(msgId)).ok) return;
+    } else if (this.queueStore?.read(sessionId).some((item) => item.id === msgId && item.state !== 'started')) {
+      this.queueStore.remove(sessionId, msgId);
+      this.emitQueue(sessionId);
+      return;
+    }
+    if (runner?.status !== 'running' && runner?.status !== 'starting') return;
+    const latest = runner.snapshot().events.slice().reverse().find((event) => (event as { type?: string } | null)?.type === 'cosyee_user');
+    if ((latest as { id?: string } | undefined)?.id === msgId) runner.interrupt();
   }
 
   /** 注入会话间消息发送入口（session_send 工具） */
@@ -1949,6 +1969,9 @@ export class Manager {
     handoffFrom?: string;
     /** 普通本机新建的发送方会话 id */
     sendFrom?: string;
+    /** 持久化定时任务使用 auto，并在查找目录期间响应取消。 */
+    permissionMode?: 'auto';
+    signal?: AbortSignal;
   }): Promise<'ok' | 'not_found' | 'bad_cwd'> {
     this.requireId(p.toId);
     this.requireMsgId(p.msgId);
@@ -1961,6 +1984,7 @@ export class Manager {
       return 'ok';
     }
     let cwd = this.cwdOf.get(p.toId) ?? (await this.sessions.findCwd(p.toId));
+    p.signal?.throwIfAborted();
     const creating = !cwd && typeof p.createCwd === 'string' && p.createCwd.trim() !== '';
     if (!cwd && !creating) return 'not_found';
     if (creating) {
@@ -1971,6 +1995,7 @@ export class Manager {
     let config =
       (creating ? null : (this.configs?.get(p.toId) ?? null)) ?? this.sessionDefaults() ?? { model: 'sonnet', effort: 'medium' };
     if (creating && p.handoff) config = this.applyHandoffTarget(p.toId, p.handoff, config);
+    if (p.permissionMode) config = { ...config, permissionMode: p.permissionMode };
     // 交接新建会话：复制原会话的纪要，广播给横条并通过首轮 pendingNote（additionalContext）带入上下文
     if (creating && p.handoff && p.handoffFrom && isSafeId(p.handoffFrom) && p.handoffFrom !== p.toId && this.decisionStore) {
       const copied = this.decisionStore.copy(p.handoffFrom, p.toId);
