@@ -1,6 +1,6 @@
 # 内置浏览器改用真实 Chrome：问题清单与方案讨论
 
-状态：问题已记录，方案逐项讨论中（2026-12-10 起）。
+状态：已实施（2026-12-11），实现细节见 `docs/hello/browser/native-chrome.md`。
 
 ## 已定结论
 
@@ -19,7 +19,7 @@
 | D11 | 用户和 AI 抢操作：按「我来操作」后 AI 暂停操作浏览器，「交还」后继续 | 避免两边同时点同一个页面 |
 | D12 | 远程看画面只缩放，不改服务端 Chrome 的窗口大小 | 尺寸反复变化容易被识别 |
 
-## 现状架构
+## 现状架构（改造前）
 
 - 服务端用 agent-browser 0.45.0（`C:/Users/dane/.cosyee/agent-browser/`）起 `--headless=new` 的 Chrome。
 - 画面：CDP `Page.startScreencast` → JPEG 帧 → WebSocket（base64 + JSON）→ 前端 canvas。
@@ -210,18 +210,26 @@ AI 看浏览器内容的方式：一直是经 CDP 一问一答地取数据（截
 | AI 的操作方式（最高） | 鼠标无轨迹直接点中、按下→松开只有 1ms 量级、文字一次性整段出现 | 模拟真人：移动轨迹、按住时长、逐字输入带随机间隔 |
 | 页面内自动化标记 | navigator.webdriver | 实测为 false，保持不使用 --enable-automation、不用 0 端口（端口 0 会让 webdriver 变 true） |
 | 调试功能可被页面察觉 | 经典检测手法（console.debug getter 等） | Chrome 158 实测 0 命中；只开必要的域，避免常开 Runtime.enable（P3.6） |
-| 网站扫描本机调试端口 | 网页尝试连 127.0.0.1 上的调试口 | 改成管道连接可彻底关闭端口，需实测 webdriver 是否变 true |
-| 事件细节 | CDP 点击 isTrusted=true，但压力值、移动距离等可能与真鼠标有差别 | 未实测，实施时补测 |
-| 网络出口 | 登录与 AI 操作是否同一 IP | R1 天然一致；R2 下 AI 与服务端同 IP，与用户本机登录可能不同 |
+| 网站扫描本机调试端口 | 网页尝试连 127.0.0.1 上的调试口 | 未做（仍使用 `127.0.0.1` 随机空闲端口 `--remote-debugging-port=<port>`） |
+| 事件细节 | CDP 点击 isTrusted=true，但压力值、移动距离等可能与真鼠标有差别 | 已做：中转与推流层对 `Input.dispatchMouseEvent`（按下及按住拖动）补 `force: 0.5`，与真鼠标 pressure 一致 |
+| 网络出口 | 登录与 AI 操作是否同一 IP | 已选 R2：AI 与服务端同 IP，与用户远程本机登录可能不同（机房 IP 出口属网络层问题，未做） |
 
-另：UA 覆盖方式改运行时 setUserAgentOverride 并带完整 userAgentMetadata（P3.1）、UA 随 Chrome 版本刷新（P3.2）、启动加 --deny-permission-prompts（实测必要）、屏幕尺寸取真实值（P3.4）、去掉 --hide-scrollbars（P3.5）、修正 social skill 的 --human 参数解析（P3.7）。
+另：
+- UA 覆盖与版本刷新（P3.1、P3.2）：有界面模式不再覆盖 UA、不传 `--user-agent`，中转层还会短路 `Emulation.setUserAgentOverride` 和 `Network.setUserAgentOverride` 返回 `{}`；仅无桌面 Linux 兜底 `--headless=new` 时按当前 Chrome 版本动态生成 UA（不再写 `ua.txt`）。
+- 启动加 `--deny-permission-prompts`：已做。
+- 屏幕尺寸取真实值（P3.4）：已做，有界面模式不传 `--screen-info`，且中转在非无界面模式下短路 `Emulation.setDeviceMetricsOverride`。
+- 去掉 `--hide-scrollbars`（P3.5）：已做，有界面与无界面兜底均不再传入。
+- 避免常开 `Runtime.enable`（P3.6）：已做，常驻连接、推流与后台标签均不调用 `Runtime.enable`。
+- 修正 social skill 的 `--human` 参数解析（P3.7）：已做，包装脚本剥离 `--human` 标志并默认对 `click`/`fill`/`type`/`press`/`hover`/`scroll` 做拟人化 batch 执行，两份 SKILL.md 说法已统一。
+- 管道连接替代调试端口：未做。
+- 机房 IP 出口（P3.8）：未做（程序无法解决）。
 
 ## 待讨论议题（逐项定）
 
-1. 呈现方式：Chrome 用独立窗口，还是嵌进应用面板。
-2. 远程场景：客户端和服务端不在同一台机器时怎么办。
-3. agent 的控制通道：继续用 agent-browser CLI 连有界面 Chrome，还是常驻 CDP 直连。
-4. 应用内面板的去留和改版（对应 P1）。
-5. 抓取元素、截图、标记等现有功能迁移。
-6. 风控遗留项：P3.2、P3.6、P3.7、P3.8。
-7. 无显示器的主机（例如 Linux 服务器）是否保留无界面模式作为兜底。
+1. 呈现方式：Chrome 用独立窗口，还是嵌进应用面板。—— 已定（D2：不嵌入，独立窗口后台透明运行，按需调到前台）。
+2. 远程场景：客户端和服务端不在同一台机器时怎么办。—— 已定（D4、D5、D6、D8：选 R2，Chrome 留在服务端，远程客户端走推流画面）。
+3. agent 的控制通道：继续用 agent-browser CLI 连有界面 Chrome，还是常驻 CDP 直连。—— 已定（D9：agent 继续用 `agent-browser` CLI，经服务端本机回环 CDP 中转连接有界面 Chrome；服务端面板与推流改用常驻浏览器级 CDP 直连）。
+4. 应用内面板的去留和改版（对应 P1）。—— 已定（D3、D12：本机保留窄栏、去掉自绘收藏栏，远程叠加推流画面与导航栏，远程画面只缩放不改窗口大小）。
+5. 抓取元素、截图、标记等现有功能迁移。—— 已定（D10：本机点选调前台后在当前页注入高亮层并推 `cosyee_picked`，远程保留 hover/pick 改为直连 CDP `Runtime.evaluate`，截图与标记保留）。
+6. 风控遗留项：P3.2、P3.6、P3.7、P3.8。—— 已处理：P3.2（有界面不覆盖 UA，无界面兜底随 Chrome 版本动态生成）、P3.6（移除 `Runtime.enable`）、P3.7（修复 `--human` 剥离并统一拟人化输入，中转与推流补 `force: 0.5`）均已落地；P3.8（机房 IP 出口）与管道连接替代调试端口未做。
+7. 无显示器的主机（例如 Linux 服务器）是否保留无界面模式作为兜底。—— 已定（D6：保留，无 `DISPLAY`/`WAYLAND_DISPLAY` 时自动走 `--headless=new` 兜底，可推流和操作）。
