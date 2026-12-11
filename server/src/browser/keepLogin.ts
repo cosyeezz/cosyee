@@ -12,12 +12,14 @@ import type {
   KeepLoginResult,
   KeepLoginSource,
 } from '@cosyee/shared';
+import { scheduler } from '../scheduler/index.js';
 import { HttpError } from '../workspaces.js';
 import { detectRisk } from '../video/risk.js';
 import { withBackgroundTab } from './cdpTab.js';
 import { isHeadlessHost as defaultIsHeadlessHost } from './chrome.js';
 import type { BrowserCookie } from './manager.js';
 
+const KEEP_LOGIN_JOB = 'browser.keepLogin.scan';
 const SCAN_INTERVAL_MS = 5 * 60_000;
 const DEFAULT_INTERVAL_HOURS = 24;
 const MIN_INTERVAL_HOURS = 1;
@@ -263,7 +265,7 @@ async function defaultVisitTab(
 export class KeepLoginService {
   private readonly opts: KeepLoginOptions;
   private items: StoredKeepLoginItem[] = [];
-  private timer: NodeJS.Timeout | null = null;
+  private started = false;
   private stopped = false;
   private checkChain: Promise<void> = Promise.resolve();
   private tickRunning = false;
@@ -501,22 +503,27 @@ export class KeepLoginService {
 
   /** 启动 5 分钟定时扫描 */
   start(): void {
-    if (this.timer) return;
+    if (this.started) return;
+    this.started = true;
     this.stopped = false;
-    const ms = this.opts.scanIntervalMs ?? SCAN_INTERVAL_MS;
-    this.timer = setInterval(() => {
-      void this.runDueOnce();
-    }, ms);
-    this.timer.unref?.();
+    scheduler.register({
+      id: KEEP_LOGIN_JOB,
+      owner: 'browser.keepLogin',
+      title: '扫描到期的登录态续期',
+      group: 'browser',
+      lane: 'network',
+      cost: 'medium',
+      schedule: { kind: 'interval', everyMs: this.opts.scanIntervalMs ?? SCAN_INTERVAL_MS },
+      run: async () => { await this.runDueOnce(); },
+    });
   }
 
   /** 停止定时扫描 */
   stop(): void {
     this.stopped = true;
-    if (this.timer) {
-      clearInterval(this.timer);
-      this.timer = null;
-    }
+    if (!this.started) return;
+    this.started = false;
+    scheduler.unregister(KEEP_LOGIN_JOB);
   }
 
   /** 串行化单次检查，确保同一时刻只跑一个 */

@@ -31,6 +31,7 @@ import type {
 } from '@cosyee/shared';
 import { killTree, listProcesses, type ProcessInfo } from '../claude/bin.js';
 import { cosyeeHome } from '../paths.js';
+import { scheduler } from '../scheduler/index.js';
 import { HttpError } from '../workspaces.js';
 import type { BrowserInstall } from './install.js';
 import { elementText, toElement, type RawPick } from './elements.js';
@@ -62,6 +63,8 @@ export const UPLOAD_MAX_BYTES = 200 * 1024 * 1024;
 const PROFILE_CLEANUP_POLL_MS = 200;
 const PROFILE_CLEANUP_TIMEOUT_MS = 5_000;
 const CHILD_POLL_MS = 2_000;
+const BROWSER_IDLE_JOB = 'browser.idle';
+const BROWSER_UPLOAD_JOB = 'browser.upload.cleanup';
 const USER_CONTROL_BUSY = '用户正在操作浏览器，等用户点「交还」后再继续';
 
 export type ExecFileFn = (
@@ -383,7 +386,6 @@ export interface BrowserCookie {
 interface UploadEntry {
   dir: string;
   files: string[];
-  timer: NodeJS.Timeout;
 }
 
 interface SessionOptions {
@@ -428,7 +430,6 @@ export class BrowserSession {
   /** 按页签记录 3 秒内 AI 指令活跃态 */
   private targetAiActive = new Set<string>();
   private targetAiTimers = new Map<string, NodeJS.Timeout>();
-  private idleTimer: NodeJS.Timeout | null = null;
   private pauseWaiters = new Set<() => void>();
   private hoverBusy = false;
   private hoverNext: { x: number; y: number; resolve: (v: BrowserHover | null) => void } | null = null;
@@ -566,19 +567,26 @@ export class BrowserSession {
   }
 
   private touchIdle(): void {
-    if (this.idleTimer) clearTimeout(this.idleTimer);
-    if (!this.chrome.running()) {
-      this.idleTimer = null;
-      return;
-    }
-    this.idleTimer = setTimeout(() => {
-      this.idleTimer = null;
-      if (this.cast.clientCount() > 0) return this.touchIdle();
-      if (this.pausedTargets.size > 0) return this.touchIdle();
-      if (this.chrome.display() === 'front') return this.touchIdle();
-      void this.close().catch(() => {});
-    }, this.opts.idleTimeoutMs);
-    this.idleTimer.unref?.();
+    const profileId = this.opts.profileId;
+    const id = `${BROWSER_IDLE_JOB}:${profileId}`;
+    scheduler.unregister(id);
+    if (!this.chrome.running()) return;
+    scheduler.upsertKeyed({
+      id: BROWSER_IDLE_JOB,
+      owner: `browser:${profileId}`,
+      title: '关闭空闲浏览器',
+      group: 'browser',
+      lane: 'process',
+      cost: 'medium',
+      schedule: { kind: 'once', at: Date.now() + this.opts.idleTimeoutMs },
+      run: () => {
+        if (this.cast.clientCount() > 0 || this.pausedTargets.size > 0 || this.chrome.display() === 'front') {
+          this.touchIdle();
+          return;
+        }
+        return this.close();
+      },
+    }, profileId);
   }
 
   /** 确保 Chrome 已启动且 Cast 已绑定 CDP 连接 */
@@ -1070,16 +1078,25 @@ export class BrowserSession {
     const filePath = path.join(dir, base);
     fs.writeFileSync(filePath, data, { mode: 0o600 });
 
-    let entry = this.uploads.get(id);
+    const entry = this.uploads.get(id);
     if (entry) {
-      clearTimeout(entry.timer);
       if (!entry.files.includes(filePath)) entry.files.push(filePath);
     } else {
-      entry = { dir, files: [filePath], timer: setTimeout(() => {}, 0) };
-      this.uploads.set(id, entry);
+      this.uploads.set(id, { dir, files: [filePath] });
     }
-    entry.timer = setTimeout(() => this.cleanupUpload(id), UPLOAD_TTL_MS);
-    entry.timer.unref?.();
+    const profileId = this.opts.profileId;
+    const key = `${profileId}:${id}`;
+    scheduler.unregister(`${BROWSER_UPLOAD_JOB}:${key}`);
+    scheduler.upsertKeyed({
+      id: BROWSER_UPLOAD_JOB,
+      owner: `browser:${profileId}`,
+      title: '清理过期上传文件',
+      group: 'browser',
+      lane: 'disk',
+      cost: 'low',
+      schedule: { kind: 'once', at: Date.now() + UPLOAD_TTL_MS },
+      run: () => this.cleanupUpload(id),
+    }, key);
     return filePath;
   }
 
@@ -1090,7 +1107,7 @@ export class BrowserSession {
   cleanupUpload(id: string): void {
     const entry = this.uploads.get(id);
     if (!entry) return;
-    clearTimeout(entry.timer);
+    scheduler.unregister(`${BROWSER_UPLOAD_JOB}:${this.opts.profileId}:${id}`);
     this.uploads.delete(id);
     try {
       fs.rmSync(entry.dir, { recursive: true, force: true });
@@ -1530,12 +1547,22 @@ export class BrowserSession {
     if (this.childTimer) return;
     this.childTimer = setInterval(() => void this.refreshChildren(), CHILD_POLL_MS);
     this.childTimer.unref?.();
+    scheduler.observe({
+      id: `browser.children.poll:${this.opts.profileId}`,
+      title: '浏览器子进程和标签轮询',
+      group: 'browser',
+      intervalMs: CHILD_POLL_MS,
+      note: '未收编：强实时轮询',
+      owner: `browser:${this.opts.profileId}`,
+    });
     void this.refreshChildren();
   }
 
   private stopChildPoll(): void {
-    if (this.childTimer) clearInterval(this.childTimer);
+    if (!this.childTimer) return;
+    clearInterval(this.childTimer);
     this.childTimer = null;
+    scheduler.unobserve(`browser.children.poll:${this.opts.profileId}`);
   }
 
   /** 刷新标签页存活状态、标题与网址变化并广播面板（暂停期间照常刷新）；归属由归属表唯一维护 */
@@ -1923,8 +1950,7 @@ export class BrowserSession {
   /** 关闭浏览器（更新程序前、停止或删除身份、服务退出时调用） */
   async close(opts?: { keepClients?: boolean; userStopped?: boolean }): Promise<void> {
     if (opts?.userStopped) this.stoppedByUser = true;
-    if (this.idleTimer) clearTimeout(this.idleTimer);
-    this.idleTimer = null;
+    scheduler.unregister(`${BROWSER_IDLE_JOB}:${this.opts.profileId}`);
     this.clearAllAiTimers();
     this.pausedTargets.clear();
     this.picking = false;
@@ -1971,8 +1997,7 @@ export class BrowserSession {
   }
 
   dispose(): void {
-    if (this.idleTimer) clearTimeout(this.idleTimer);
-    this.idleTimer = null;
+    scheduler.unregister(`${BROWSER_IDLE_JOB}:${this.opts.profileId}`);
     this.clearAllAiTimers();
     this.pausedTargets.clear();
     this.pauseWaiters.clear();

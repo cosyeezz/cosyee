@@ -4,11 +4,14 @@ import os from 'node:os';
 import { TAILSCALE_MODE, devPort, setTailscaleNames, tailscaleAddrs } from './security.js';
 import { runComponentsCli } from './components/cli.js';
 import { installProcessLog, logShutdownRequest } from './processLog.js';
+import { scheduler } from './scheduler/index.js';
 import { startServer } from './server.js';
 import { createTailnetIdentity, type TailnetIdentity } from './tailscaleHttps.js';
 
 /** 打包时由 esbuild 注入；用 tsx 跑源码时没有（startServer 自己读 package.json） */
 declare const __COSYEE_VERSION__: string | undefined;
+
+const TAILNET_IDENTITY_JOB = 'tailnet.identity.refresh';
 
 async function main(): Promise<void> {
   // 默认 Tailscale 模式（本机 + tailnet 内设备可访问）；只给本机用时设 COSYEE_HOST=127.0.0.1（或 cosyee-server --local）。
@@ -43,10 +46,16 @@ async function main(): Promise<void> {
       console.log(`Cosyee（MagicDNS）: http://${os.hostname().toLowerCase().replace(/\.local$/, '')}:${srv.port}/`);
     }
     console.log('只接受本机和 tailnet 内设备的连接，不需要令牌。');
-    const timer = setInterval(() => {
-      void refreshTailnetIdentity();
-    }, 30_000);
-    timer.unref();
+    scheduler.register({
+      id: TAILNET_IDENTITY_JOB,
+      owner: 'tailnet.identity',
+      title: '刷新本机 Tailscale 身份',
+      group: 'tailnet',
+      lane: 'process',
+      cost: 'low',
+      schedule: { kind: 'interval', everyMs: 30_000 },
+      run: refreshTailnetIdentity,
+    });
   } else if (bindHost !== '127.0.0.1') {
     console.log(`Cosyee: http://${bindHost === '0.0.0.0' ? '<本机局域网 IP>' : bindHost}:${srv.port}/`);
     console.warn(`警告：监听 ${bindHost}，且没有访问令牌——同一网络里的任何人都能在本机执行任意命令。跨设备访问请改用 COSYEE_HOST=tailscale。`);
@@ -56,6 +65,7 @@ async function main(): Promise<void> {
   const shutdown = (sig: string) => {
     if (closing) return;
     closing = true;
+    scheduler.unregister(TAILNET_IDENTITY_JOB);
     logShutdownRequest(sig);
     console.log(`收到 ${sig}，正在关闭…`);
     const force = setTimeout(() => process.exit(1), 10_000);

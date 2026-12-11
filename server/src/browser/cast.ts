@@ -11,6 +11,7 @@ import type {
   BrowserSelectMsg,
   BrowserSelectOption,
 } from '@cosyee/shared';
+import { scheduler } from '../scheduler/index.js';
 import type { CdpConn } from './cdpConn.js';
 import { isBackgroundTarget } from './cdpTab.js';
 import { parseRawPick, pickScript, type RawPick } from './elements.js';
@@ -229,6 +230,8 @@ export class Cast {
   private auths = new Map<string, PendingAuth>();
   private lastTabsSig = '';
 
+  private readonly visibilityJobId = `browser.cast.visibility:${crypto.randomUUID()}`;
+
   constructor(private readonly host: CastHost) {}
 
   /** 绑定（或重新绑定）浏览器级 CDP 连接 */
@@ -259,14 +262,17 @@ export class Cast {
     await cdp.send('Target.setDiscoverTargets', { discover: true }).catch(() => {});
     await this.syncTargets();
     await this.ensureAttached();
-    this.startVisibilityPoll();
+    if (this.cdp === cdp) this.startVisibilityPoll();
   }
 
   unbind(): void {
     for (const u of this.cdpUnsubs) u();
     this.cdpUnsubs = [];
-    if (this.visibilityTimer) clearInterval(this.visibilityTimer);
-    this.visibilityTimer = null;
+    if (this.visibilityTimer) {
+      clearInterval(this.visibilityTimer);
+      this.visibilityTimer = null;
+      scheduler.unobserve(this.visibilityJobId);
+    }
     if (this.ackTimer) clearTimeout(this.ackTimer);
     this.ackTimer = null;
     this.cdp = null;
@@ -708,6 +714,13 @@ export class Cast {
       if (visibleTabs.length > 1) void this.detectVisibleTab();
     }, VISIBILITY_POLL_MS);
     this.visibilityTimer.unref?.();
+    scheduler.observe({
+      id: this.visibilityJobId,
+      title: '浏览器可见标签轮询',
+      group: 'browser',
+      intervalMs: VISIBILITY_POLL_MS,
+      note: '未收编：强实时轮询',
+    });
   }
 
   /** 通过 document.visibilityState 找主窗口当前活动标签 */

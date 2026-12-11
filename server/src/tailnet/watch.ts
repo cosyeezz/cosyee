@@ -8,6 +8,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { NetLastProbe, NetPeerPath, NetProbeKind, NetworkFixPrompt, NetworkStatus } from '@cosyee/shared';
+import { scheduler } from '../scheduler/index.js';
 import { NetworkProbe, type NetworkProbeOptions } from './bypassWatch.js';
 import { pingPeer, readStatus, supportsBypassTun, tailscaleCli, type PingResult } from './cli.js';
 import { diagnoseAll } from './diagnose.js';
@@ -17,6 +18,12 @@ import type { TailnetNodes } from './nodes.js';
 export const WATCH_INTERVAL_MS = 10 * 60_000;
 export const IDLE_PROBE_MIN_INTERVAL_MS = 2 * 60_000;
 const PING_CONCURRENCY = 4;
+const WATCH_OWNER = 'tailnet.watch';
+const WATCH_JOB = 'tailnet.watch';
+const NETCHECK_JOB = 'tailnet.netcheck';
+const KEEPALIVE_JOB = 'tailnet.keepalive';
+const IDLE_PROBE_JOB = 'tailnet.idleProbe';
+let idleProbeSequence = 0;
 const VALID_PROBE_KINDS = new Set<NetProbeKind>(['direct', 'derp', 'peer-relay', 'timeout']);
 
 function isExpired(p: NetPeerPath, now: number): boolean {
@@ -82,13 +89,12 @@ export class NetworkService {
   private readonly relayRounds = new Map<string, number>();
   private readonly optimizing = new Set<string>();
   private readonly tracks = new Map<string, PathTrack>();
-  private timer: ReturnType<typeof setInterval> | null = null;
-  private keepTimer: ReturnType<typeof setInterval> | null = null;
-  private netcheckTimer: ReturnType<typeof setInterval> | null = null;
+  private started = false;
+  private stopped = false;
+  private keepAliveScheduled = false;
   private readonly networkProbe: NetworkProbe;
   private keepTicking = false;
   private peerList: { at: number; peers: NetPeerPath[] } | null = null;
-  private firstTimer: ReturnType<typeof setTimeout> | null = null;
   private watchedAt: number | null = null;
   private ticking = false;
   private settings: NetworkSettings;
@@ -155,7 +161,7 @@ export class NetworkService {
   setKeepAlive(v: unknown): void {
     if (typeof v !== 'boolean') throw new Error('keepAlive 必须是布尔值');
     this.save({ ...this.load(), keepAlive: v });
-    if (this.timer && v) this.startKeepAlive();
+    if (this.started && v) this.startKeepAlive();
     else this.stopKeepAlive();
   }
 
@@ -165,7 +171,7 @@ export class NetworkService {
   }
 
   get keepingAlive(): boolean {
-    return this.keepTimer !== null;
+    return this.keepAliveScheduled;
   }
 
   get proxyExits(): string[] {
@@ -175,46 +181,78 @@ export class NetworkService {
   }
 
   start(): void {
-    if (this.timer) return;
-    const every = this.opts.intervalMs ?? WATCH_INTERVAL_MS;
-    // 启动后先等一会儿，避开服务刚起来时 tailscaled 还在建连
-    this.firstTimer = setTimeout(() => void this.tick(), Math.min(60_000, every));
-    this.firstTimer.unref?.();
-    this.timer = setInterval(() => void this.tick(), every);
-    this.timer.unref?.();
+    if (this.started) return;
+    this.started = true;
+    this.stopped = false;
+    const every = Math.max(1, this.opts.intervalMs ?? WATCH_INTERVAL_MS);
+    const startedAt = Date.now();
+    // 首轮等 tailscaled 建连，后续仍从启动时间计算周期。
+    const firstAt = startedAt + Math.min(60_000, every);
+    const nextRoundAt = (now: number) => now < firstAt
+      ? firstAt
+      : startedAt + (Math.floor((now - startedAt) / every) + 1) * every;
+    scheduler.register({
+      id: WATCH_JOB,
+      owner: WATCH_OWNER,
+      title: '巡检 Tailnet 节点连接',
+      group: 'tailnet',
+      lane: 'process',
+      cost: 'high',
+      schedule: {
+        kind: 'nextAt',
+        nextAt: ({ now, lastRunAt }) => lastRunAt === null ? firstAt : nextRoundAt(now),
+      },
+      run: async ({ now, setNextAt }) => {
+        await this.tick();
+        setNextAt(nextRoundAt(now()));
+      },
+    });
     if (process.platform === 'win32' && !this.opts.collect) {
-      this.netcheckTimer = setInterval(() => {
-        void readStatus().then(async (st) => {
+      scheduler.register({
+        id: NETCHECK_JOB,
+        owner: WATCH_OWNER,
+        title: '检测绕开代理 TUN 的网络状态',
+        group: 'tailnet',
+        lane: 'process',
+        cost: 'medium',
+        schedule: { kind: 'interval', everyMs: 60_000 },
+        run: async () => {
+          const st = await readStatus();
           if (st.BackendState === 'Running' && supportsBypassTun(st.Version ?? '')) {
             await this.networkProbe.observe(st.Version ?? '', true);
           }
-        }).catch(() => undefined);
-      }, 60_000);
-      this.netcheckTimer.unref?.();
+        },
+      });
     }
     if (this.keepAliveSetting) this.startKeepAlive();
   }
 
   stop(): void {
-    if (this.firstTimer) clearTimeout(this.firstTimer);
-    if (this.timer) clearInterval(this.timer);
-    if (this.netcheckTimer) clearInterval(this.netcheckTimer);
-    this.firstTimer = null;
-    this.timer = null;
-    this.netcheckTimer = null;
+    this.started = false;
+    this.stopped = true;
+    scheduler.disposeOwner(WATCH_OWNER);
     this.watchedAt = null;
     this.stopKeepAlive();
   }
 
   private startKeepAlive(): void {
-    if (this.keepTimer) return;
-    this.keepTimer = setInterval(() => void this.keepAliveTick(), this.opts.keepAliveMs ?? KEEPALIVE_MS);
-    this.keepTimer.unref?.();
+    if (this.keepAliveScheduled) return;
+    this.keepAliveScheduled = true;
+    scheduler.register({
+      id: KEEPALIVE_JOB,
+      owner: WATCH_OWNER,
+      title: '保持 Tailnet 节点直连',
+      group: 'tailnet',
+      lane: 'process',
+      cost: 'high',
+      schedule: { kind: 'interval', everyMs: this.opts.keepAliveMs ?? KEEPALIVE_MS },
+      run: () => this.keepAliveTick(),
+    });
   }
 
   private stopKeepAlive(): void {
-    if (this.keepTimer) clearInterval(this.keepTimer);
-    this.keepTimer = null;
+    scheduler.unregister(KEEPALIVE_JOB);
+    this.keepAliveScheduled = false;
     // 停了就看不到切换，旧的统计不再可信
     this.tracks.clear();
     this.peerList = null;
@@ -276,7 +314,7 @@ export class NetworkService {
   }
 
   get watching(): boolean {
-    return this.timer !== null;
+    return this.started;
   }
 
   private collect(): Promise<Collected> {
@@ -314,6 +352,7 @@ export class NetworkService {
 
   /** 对没有新鲜探测结果的在线闲置节点发起后台探测（单飞 + 最小间隔去重，不阻塞 status） */
   private triggerIdleProbes(peers: NetPeerPath[], now: number): void {
+    if (this.stopped) return;
     const list = peers.filter((p) => {
       if (!p.online || isExpired(p, now) || !p.ip || p.path !== 'idle') return false;
       if (this.optimizing.has(p.id)) return false;
@@ -325,7 +364,17 @@ export class NetworkService {
     });
     if (list.length === 0) return;
     for (const p of list) this.lastProbeAttempt.set(p.id, now);
-    void this.probeAll(list);
+    const id = scheduler.upsertKeyed({
+      id: IDLE_PROBE_JOB,
+      owner: WATCH_OWNER,
+      title: '探测闲置 Tailnet 节点',
+      group: 'tailnet',
+      lane: 'process',
+      cost: 'high',
+      schedule: { kind: 'nextAt', nextAt: () => null },
+      run: async () => { await this.probeAll(list); },
+    }, String(++idleProbeSequence));
+    void scheduler.runNow(id).finally(() => scheduler.unregister(id));
   }
 
   setLocalBypassTun<T>(enabled: boolean, apply: () => Promise<T>): Promise<T> {

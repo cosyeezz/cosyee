@@ -22,7 +22,7 @@ paths:
   - 子代理（`caller !== 'main'`）创建标签强制改写 `newWindow: true, background: true` 并登记 `onChildTargetCreated`；主会话创建前串行激活主标签使新标签落在主窗口；
   - WebSocket 消息上限 64 MB；`onCommand` 驱动每个页签 3 秒 AI 活跃状态。
 - 服务端直连推流与不可见原生界面（`cast.ts`）：支持 `/api/browser/stream?profile=&view=full|state`（`state` 不启动 screencast）。`full` 走 `Page.startScreencast`（JPEG q80 + ack 节流），同时接管原生 `<select>`、`javascriptDialog`、隐藏/无界面下的 `fileChooser`（配合 `POST /api/browser/file` 上传到 `<dataDir>/uploads/<id>/`，上限 200 MB，1h 清理）、`Fetch.enable(Document, handleAuthRequests)`（凭据绝不写日志）、`window.open` 弹窗追踪；本机抓取（`POST /api/browser/pick-mode`）前台高亮点选后推 `cosyee_picked` 并恢复前后台状态。
-- 推流用 `cosyee_tabs` 带全体可操作页签的归属、暂停和活跃状态，用 `cosyee_state` 带当前查看页状态。首个 `full` 面板可传 `session` 选当前会话的页，已有 `full` 时新连接沿用共享画面。面板可发 `session_context` 显式切换，当前页暂停时保留画面。页签轮询在暂停期间继续。
+- 推流用 `cosyee_tabs` 带全体可操作页签的归属、暂停和活跃状态，用 `cosyee_state` 带当前查看页状态。首个 `full` 面板可传 `session` 选当前会话的页，已有 `full` 时新连接沿用共享画面。面板可发 `session_context` 显式切换，当前页暂停时保留画面。页签轮询在暂停期间继续。可见标签 1 秒轮询和子进程/标签 2 秒轮询在调度面板只读登记。`browser.idle` 按身份排程空闲关闭，`browser.upload.cleanup` 按身份和上传批次排程临时目录清理。
 - 编排与接口（`manager.ts`、`http.ts`、`server.ts`）：
   - `GET /api/browser` 返回 `headless` 及每个身份的 `display`（`'closed'|'hidden'|'front'|'normal'|'headless'`）与 `owner`（`'ai'|'user'`）；`POST /api/browser/profiles/:id/stop` 停止 Chrome 时保持现有推流连接不自动拉起；
   - `POST /api/browser/control` 可带 `targetId`，默认当前查看页。`POST /api/browser/tab` 可移交、关闭代理页签，`GET /api/browser/targets` 列出可移交的活跃调用方。`GET /api/browser/agent/cdp?profile=&caller=` 返回纯文本 ws 地址，调用方有页且全部暂停时等待最多 30 秒，超时返回 409，包装脚本退出码为 7。

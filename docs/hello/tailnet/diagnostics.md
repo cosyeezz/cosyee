@@ -20,7 +20,8 @@ paths:
 Tailscale 直连诊断可从「自我优化 → 运行 → 网络」查看，也可用工具包脚本排查。
 
 - **网络页诊断**。`server/src/tailnet/cli.ts` 采集本机 `tailscale netcheck`，优先用 JSON，必要时回退到文本。`watch.ts` 的 `status` 汇总采样和节点路径，交给 `diagnose.ts` 的 `diagnoseAll`。对端同一公网 IP 出现多个候选端口时，可判为 `peer_symmetric_nat`，并结合本机端口映射给出建议。`relayCandidates` 推荐在线、公网直连的非移动端节点，`watch.ts` 探测候选的管理可达性后区分可托管与手动配置。
-- **绕开代理 TUN 自动回退**。`watch.ts` 在支持绕行的 Windows 服务运行时定时调用 `bypassWatch.ts` 的 `NetworkProbe`。开启绕行后若 `netcheck` 显示 UDP 不通或缺少 IPv4 映射，会试关开关并执行 `debug rebind`（失败时尝试重启服务），只有复测恢复 UDP 和 IPv4 映射才保持关闭。自动关闭后换网会重试开启。服务端在 `<dataHome>/tailnet/bypass-tun.json` 记录自动关闭和本机手动选择，手动关闭会持久化，换网也保持关闭。
+- **后台巡检与保活**。`tailnet.watch` 启动后默认 60 秒首巡，此后每 10 分钟巡检。`tailnet.keepalive` 默认开启时每 25 秒保活。网络状态请求发起的闲置节点探测也走进程车道。每批 ping 最多并发 4 个节点。服务入口先读取本机身份，再由 `tailnet.identity.refresh` 每 30 秒更新 MagicDNS 和 HTTPS 入口。
+- **绕开代理 TUN 自动回退**。`watch.ts` 在支持绕行的 Windows 服务运行时由 `tailnet.netcheck` 每 60 秒检查并调用 `bypassWatch.ts` 的 `NetworkProbe`。开启绕行后若 `netcheck` 显示 UDP 不通或缺少 IPv4 映射，会试关开关并执行 `debug rebind`（失败时尝试重启服务），只有复测恢复 UDP 和 IPv4 映射才保持关闭。自动关闭后换网会重试开启。服务端在 `<dataHome>/tailnet/bypass-tun.json` 记录自动关闭和本机手动选择，手动关闭会持久化，换网也保持关闭。
 - **接口**。`GET /api/evolve/network` 在状态可用时返回 `netcheck`、`self.bypassTun`、`bypassAutoOff`（自动关闭的时间与原因）。`POST /api/tailnet/bypass-tun` 切换目标节点开关。`POST /api/tailnet/relay` 切换节点中继端口，由 `server/src/tailnet/api.ts` 使用 OAuth `policy_file` 权限在 HuJSON 策略中增删对端中继 grant，写回时以 `If-Match` 防并发覆盖。未配置凭据或缺少权限时，返回可手动添加的 grant 文本。
 - `server/src/toolkit/assets/scripts/tailnet/stun_split.py` 复用同一本地 UDP 源端口探测国内外 STUN。`analyze(entries, local_port, exits)` 比较各目标的公网 IP 和映射端口，代理出口以 `{{NET_CONFIG}}`（`network.json`）中的 `proxyExits` 为准。
 - `server/src/toolkit/assets/scripts/tailnet/tsnet.py` 采集本机 `tailscale status --json` 与 `debug netmap`，用 `diagnose(p, me, peers, exits, procs, port_mapping)` 生成单节点诊断。对端同一公网 IP 至少有两个不同候选端口时，`has_port_mapping` 优先读取 `tailscale netcheck --format=json` 中的 `UPnP`、`PMP`、`PCP`，必要时回退到文本 `PortMapping:` 行。
