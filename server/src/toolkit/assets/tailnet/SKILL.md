@@ -2,7 +2,7 @@
 
 Tailscale 节点之间优先打洞直连；打不通时走 DERP 中继（延迟高、限速）或 tailnet 内的对端中继。本页用来查清某个节点为什么没直连，并在问题出在**本机**时修好它。
 
-应用的「自我优化 → 网络」页用的是同一套判定，页面上点「交给模型修复」时会带着诊断结论打开本页。
+应用的「自我优化 → 网络」页点「交给模型修复」时会带着诊断结论打开本页，可用下列脚本复核。
 
 - **配置 Tailscale OAuth 凭据（面板管理设备用）** → 读 `{{TOOLKIT_DIR}}/tailnet/references/oauth-setup.md`
 
@@ -15,7 +15,7 @@ Tailscale 节点之间优先打洞直连；打不通时走 DERP 中继（延迟�
 
 ## 脚本
 
-都在本机跑，只和本机 tailscaled 通信，不查 IP 归属、不把地址发给第三方。macOS / Linux 用 `python3 -I <脚本>`，Windows 用 `py -3 -I <脚本>`（没有 py 启动器时用 `python -I`，Windows 上的 python3 可能是应用商店占位程序）。
+脚本都在本机跑。STUN 和 `tailscale netcheck` 会向探测目标发送网络探测包。macOS / Linux 用 `python3 -I <脚本>`，Windows 用 `py -3 -I <脚本>`（没有 py 启动器时用 `python -I`，Windows 上的 python3 可能是应用商店占位程序）。
 
 | 命令 | 作用 |
 |---|---|
@@ -23,7 +23,7 @@ Tailscale 节点之间优先打洞直连；打不通时走 DERP 中继（延迟�
 | `python3 -I "{{TOOLKIT_DIR}}/scripts/tailnet/tsnet.py" diag <节点名>` | 单节点：先 `tailscale ping` 触发打洞，再按候选给根因和处置 |
 | `python3 -I "{{TOOLKIT_DIR}}/scripts/tailnet/tsnet.py" watch <节点名> [间隔秒]` | 持续采样，直连和中继切换时打时间戳。查「时好时坏」用，Ctrl-C 结束 |
 | `python3 -I "{{TOOLKIT_DIR}}/scripts/tailnet/tsnet.py" exits [IP ...]` | 查看或覆盖登记的代理出口 |
-| `python3 -I "{{TOOLKIT_DIR}}/scripts/tailnet/stun_split.py"` | 同一个本地 UDP 端口对国内、海外 STUN 探测，区分真对称 NAT 和代理分流造成的多出口假象 |
+| `python3 -I "{{TOOLKIT_DIR}}/scripts/tailnet/stun_split.py"` | 用同一个本地 UDP 端口探测国内外 STUN，对照各目标的公网 IP 和映射端口，识别端点无关映射、对称 NAT 和按目标分流 |
 | `python3 -I "{{TOOLKIT_DIR}}/scripts/tailnet/save_cred.py" [--status]` | 从 stdin 读 Tailscale OAuth 凭据 JSON 写回本机服务并验证权限（兼容 `cosyee-browser eval` 输出，不打印 Secret）；`--status` 查现状 |
 
 代理出口登记在 `{{NET_CONFIG}}` 的 `proxyExits`。用户说过「某某 IP 是我的代理节点」时用 `exits` 记下来，之后节点候选里出现它就能直接判定。
@@ -39,14 +39,17 @@ Tailscale 节点之间优先打洞直连；打不通时走 DERP 中继（延迟�
 5. **对端候选里有代理出口**：对端把 Tailscale 的 UDP 交给了代理，代理出口上没有反向映射，打洞必败。在对端按下面「代理软件」一节改规则。
 6. **另一个节点从同一公网出口直连成功**：本机侧、对端 NAT 都已排除，问题在对端这个实例自己，查它的防火墙入站、是否 userspace-networking、是否和另一实例共用 state 目录。
 7. **同一台机器的另一节点从公网直连，这个实例的公网出口却不同**：这个实例的 UDP 被代理或另一条线路接走了。问那个 IP 是不是用户的代理节点，是就用 `exits` 登记，再在那台机器上按「代理软件」一节改。
-8. **本机候选里有代理出口，或本机在跑代理软件**：本机的 UDP 被接走了，按「代理软件」一节改本机。
-9. **其他**：跑 `stun_split.py`。映射端口被改写是真对称 NAT，去路由器开 UPnP 或给 UDP 41641 做静态端口映射；端口没被改写只是多出口，回去查对端。
+8. **对端对称 NAT（同一公网 IP 出现 ≥2 个不同端口）**：对端是端点相关映射（常见于蜂窝网 / 运营商级 NAT）。结合本机 `tailscale netcheck` 的 `PortMapping` 行：为空（UPnP / NAT-PMP / PCP 均未生效）时打洞基本必败。处置：① 本机路由器开 UPnP 或手动转发 UDP 41641 到本机；② 本机若开代理 TUN，升级 Cosyee 的 Tailscale 组件（新版会自动让打洞流量绕开 TUN）；③ 或在 tailnet 内选一台公网可直连的节点开对端中继（`tailscale set --relay-server-port=41642`，放行 UDP 41642，访问策略加 grant `tailscale.com/cap/relay`）。
+9. **本机可能被代理接管**。本机候选命中已登记的代理出口时可直接判定。代理进程只是线索，先检查本机是否已与其他节点公网直连。有公网直连时继续查对端，否则可按「代理软件」一节核对本机代理配置。
+10. **其他情况跑 `stun_split.py`**。至少需要两个目标响应才能比较映射。同一公网 IP 和端口表示端点无关映射（锥形 NAT），本地端口可以被 TUN／代理或路由器 PAT 改写。映射端口随目标变化提示对称 NAT，可开 UPnP 或静态转发 UDP 41641。国内外出口 IP 集合有差异时提示分流，两组出口互不重叠且各组端口稳定时，端口差异可由分流解释。同出口表示本次未观察到国内外分流，命中已登记的 `proxyExits` 才判相应 UDP 流量被代理接管。
 
-`tailscale netcheck` 报 `MappingVariesByDestIP: true` 不一定是对称 NAT：代理按目标国内 / 海外分流 UDP 时也会出现。以 `stun_split.py` 的结论为准。
+`tailscale netcheck` 的 `MappingVariesByDestIP: true` 也会在 UDP 分流时出现，结合 `stun_split.py` 的出口和端口对照判断。对端同一公网 IP 出现至少两个不同端口、本机 `PortMapping` 为空时按第 8 条处置。探测失败时端口映射状态为未知。如已手动转发 UDP 41641，要另行确认该转发是否可用。
 
 ## 代理软件
 
-打洞走的是 tailscaled 自己的 UDP（Cosyee 内置版固定 41641 端口），它**不读** `HTTPS_PROXY` / `ALL_PROXY`。代理软件只有在 TUN 模式或系统级 UDP 规则把它接走时才会影响直连，修法是让它直连。
+打洞走的是 tailscaled 自己的 UDP（Cosyee 内置版固定 41641 端口），它**不读** `HTTPS_PROXY` / `ALL_PROXY`。代理软件只有在 TUN 模式或系统级 UDP 规则把它接走时才会影响直连，修法是让它直连或绕开 TUN。
+
+Cosyee 新版 Tailscale 组件在 Windows 上会自动让打洞 UDP 与 UPnP 绕开第三方代理 TUN（开关文件 `%ProgramData%\Cosyee\tailscale\bypass-tun`，内容为 `0` 即关闭）。注意：在代理软件里单加 `PROCESS-NAME` / `process_name` 的 `DIRECT` 规则**无法保住 41641 端口**（例如 sing-box 的 `direct` 出站会用新 socket 重发 UDP，源端口会被改写）；Windows 下优先升级 Cosyee 的 Tailscale 组件走 TUN 绕行，或配合代理软件把进程排除出 TUN（如 mihomo 的 `exclude-process`）。
 
 ### 识别
 
@@ -126,4 +129,4 @@ DEST-PORT,41641,DIRECT
 - 不要给 tailscaled 套代理来「绕开」中继。代理设置只影响控制面和 DERP 的 TCP 回落，打洞的 UDP 不受影响，套上去只会让 DERP 绕远。
 - 自建 DERP 是海外对端的兜底，即使打洞成功也不要删。
 - derper 不响应外部构造的 STUN binding request，`stun_split.py --derp` 显示「无响应」不代表 DERP 坏了。DERP 是否正常只看 `tailscale netcheck` 的延迟表，延迟单次波动很大，看多次。
-- 公共 STUN 服务器会单个失联，`stun_split.py` 每组放了冗余，国内、海外各有一个响应就能下结论。
+- 公共 STUN 服务器可能无响应。`stun_split.py` 每组放了多个目标，国内、海外各至少一个响应时才能比较两组出口。

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""本机 tailscaled 的直连诊断（与应用「自我优化 → 网络」页同一套判定）。只用标准库，只和本机 tailscaled 通信。
+"""本机 tailscaled 的直连诊断。只用标准库，通过本机 tailscale CLI 获取诊断数据。
 
 用法:
   python3 -I "{{TOOLKIT_DIR}}/scripts/tailnet/tsnet.py" status [--probe]          每个节点走直连 / 对端中继 / DERP，以及对端候选；--probe 先对未直连的在线节点各 ping 一轮
@@ -10,6 +10,7 @@
 已知代理出口登记在 network.json 的 proxyExits 里；节点候选出现这些 IP，就说明那台机器的 Tailscale UDP 被代理接走了。
 """
 import datetime
+import ipaddress
 import json
 import os
 import re
@@ -92,6 +93,74 @@ def public_ips(eps):
         if addr_class(e) == "public" and strip_port(e) not in out:
             out.append(strip_port(e))
     return out
+
+
+def public_ip_ports(eps):
+    """按公网 IP 保留去重后的候选端口。"""
+    by_ip = {}
+    for endpoint in eps:
+        host, sep, port = endpoint.strip().rpartition(":")
+        if not sep or not port.isascii() or not port.isdecimal():
+            continue
+        if ":" in host:
+            if not (host.startswith("[") and host.endswith("]")):
+                continue
+            host = host[1:-1]
+        try:
+            ip = ipaddress.ip_address(host)
+            port = int(port)
+        except ValueError:
+            continue
+        if not ip.is_global or ip.is_multicast or not 0 < port <= 65535:
+            continue
+        by_ip.setdefault(str(ip), set()).add(port)
+    return by_ip
+
+
+def peer_symmetric_nat(eps):
+    """同一公网 IP 出现 ≥2 个不同端口，返回 [(ip, [ports...]), ...]"""
+    return [(ip, sorted(ports)) for ip, ports in public_ip_ports(eps).items() if len(ports) >= 2]
+
+
+def parse_netcheck_json(text):
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    values = [data.get(k) for k in ("UPnP", "PMP", "PCP")]
+    if any(value is True for value in values):
+        return True
+    if all(value is False for value in values):
+        return False
+    return None
+
+
+def parse_netcheck_text(text):
+    for line in text.splitlines():
+        m = re.match(r"^\s*\*?\s*PortMapping:\s*(.*)$", line)
+        if m:
+            value = m.group(1).strip()
+            if not value:
+                return False
+            if {"UPnP", "NAT-PMP", "PCP"}.intersection(part.strip() for part in value.split(",")):
+                return True
+            return None
+    return None
+
+
+def has_port_mapping():
+    """探测本机自动端口映射协议的可用性，优先 JSON，失败回退文本。"""
+    code, out, _ = run(["netcheck", "--format=json"], timeout=25)
+    if code == 0 and out:
+        pm = parse_netcheck_json(out)
+        if pm is not None:
+            return pm
+    code, out, _ = run(["netcheck"], timeout=25)
+    if code == 0 and out:
+        return parse_netcheck_text(out)
+    return None
 
 
 def machine_lan(eps):
@@ -212,7 +281,12 @@ def apply_probe(p, kind, via):
         p["path"] = "derp"
 
 
-# ───────── 判定（与 server/src/tailnet/diagnose.ts 同序）─────────
+# ───────── 判定顺序 ─────────
+# 1.离线 2.key过期 3.已直连/对端中继/闲置 4.与本机重复 5.对端无公网候选
+# 6.对端命中代理出口 7.同公网IP另一节点直连 8.同机另一节点异出口直连
+# 9.对端对称NAT（同一公网IP≥2端口，结合本机netcheck PortMapping）
+# 10.本机命中代理出口 或 (本机跑代理且无其他节点公网直连反证)
+# 11.本机已有其他节点公网直连（反证本机侧正常） 12.兜底
 
 def expired(p):
     if p["expired"]:
@@ -226,7 +300,7 @@ def expired(p):
         return False
 
 
-def diagnose(p, me, peers, exits, procs):
+def diagnose(p, me, peers, exits, procs, port_mapping=None):
     """返回 (结论, 依据, 建议列表, 问题在哪台：local / peer / none)"""
     if not p["online"]:
         return "节点离线", "最后在线 %s" % (p["last_seen"] or "未知"), ["确认那台机器开机且 tailscaled 在运行"], "peer"
@@ -274,13 +348,41 @@ def diagnose(p, me, peers, exits, procs):
             "如果 %s 是代理节点的出口，用 exits 登记" % "、".join(pubs),
             "在那台机器的代理软件里让这个实例的 tailscaled 直连（见 SKILL.md「代理软件」一节）",
         ] + twin_adv, "peer"
-    self_hits = [ip for ip in public_ips(me["addrs"]) if ip in exits]
-    if self_hits or procs:
-        why = ("本机候选里有代理出口 %s" % "、".join(self_hits)) if self_hits else \
-            ("本机正在运行代理软件（%s），TUN 模式或 UDP 规则可能接走了 tailscaled 的流量" % "、".join(procs))
-        return "本机 UDP 可能被代理接管", why, ["按 SKILL.md「代理软件」一节改本机代理配置"] + twin_adv, "local"
+    sym = peer_symmetric_nat(p["eps"])
+    if sym:
+        sym_desc = "；".join("%s 出现 %d 个端口（%s）" % (ip, len(ports), "、".join(map(str, ports[:5]))) for ip, ports in sym)
+        sym_adv = [
+            "本机路由器开 UPnP，或手动转发 UDP 41641 到本机",
+            "本机若开代理 TUN，升级 Cosyee 的 Tailscale 组件（新版会自动让打洞流量绕开 TUN）",
+            "或在 tailnet 内选一台公网可直连的节点开对端中继（tailscale set --relay-server-port=41642，放行 UDP 41642，访问策略加 grant tailscale.com/cap/relay）",
+        ] + twin_adv
+        if port_mapping is False:
+            return (
+                "对端对称 NAT，本机无端口映射（UPnP/NAT-PMP/PCP 均未生效），打洞基本必败",
+                "对端候选 %s（端点相关映射）。本机 netcheck 未探测到自动端口映射协议，手动转发需另行核对。" % sym_desc,
+                sym_adv,
+                "local",
+            )
+        if port_mapping is True:
+            return (
+                "对端对称 NAT，本机检测到端口映射协议但仍未打通",
+                "对端候选 %s（端点相关映射）。本机 netcheck 检测到自动端口映射协议，可检查 UDP 41641 的实际映射。" % sym_desc,
+                sym_adv,
+                "local",
+            )
+        return (
+            "对端对称 NAT（本机端口映射状态未知）",
+            "对端候选 %s（端点相关映射）；未能获取本机 netcheck 的 PortMapping 状态" % sym_desc,
+            ["先在本机运行 tailscale netcheck 确认 PortMapping 是否为空"] + sym_adv,
+            "local",
+        )
     wan_ok = next((q for q in peers if q["id"] != p["id"] and q["online"] and q["path"] == "direct"
-                   and addr_class(q["cur"]) == "public"), None)
+                   and addr_class(q["cur"]) in ("public", "v6-public")), None)
+    self_hits = [ip for ip in public_ips(me["addrs"]) if ip in exits]
+    if self_hits or (procs and not wan_ok):
+        why = ("本机候选里有代理出口 %s" % "、".join(self_hits)) if self_hits else \
+            ("本机正在运行代理软件（%s），且没有其他节点公网直连作反证，TUN 模式或 UDP 规则可能接走了 tailscaled 的流量" % "、".join(procs))
+        return "本机 UDP 可能被代理接管", why, ["按 SKILL.md「代理软件」一节改本机代理配置"] + twin_adv, "local"
     if wan_ok:
         return "对端有公网候选但没打通", "对端候选 %s。本机已和 %s（%s）公网直连，本机侧能打洞，问题多半在对端" % (
             "、".join(pubs) or "IPv6", wan_ok["name"], wan_ok["cur"]), [
@@ -314,6 +416,8 @@ def cmd_status(args):
                 kind, via, _, _ = ping(p["ip"])
                 apply_probe(p, kind, via)
     exits, procs = load_exits(), proxy_procs()
+    need_pm = any(p["online"] and p["path"] == "derp" and not expired(p) and peer_symmetric_nat(p["eps"]) for p in peers)
+    pm = has_port_mapping() if need_pm else None
     print("本机 %s %s  DERP %s" % (me["name"], me["ip"], me["derp"] or "-"))
     print("本机候选：%s" % (", ".join(me["addrs"]) or "无"))
     if procs:
@@ -323,7 +427,7 @@ def cmd_status(args):
     print("-" * 90)
     for p in peers:
         where = p["cur"] or p["peer_relay"] or (p["relay"] if p["path"] == "derp" else "")
-        title, _, _, scope = diagnose(p, me, peers, exits, procs)
+        title, _, _, scope = diagnose(p, me, peers, exits, procs, port_mapping=pm)
         print("%-24s %-10s %-28s %s%s" % (p["name"], PATH_LABEL[p["path"]], where, title, "  ← 本机" if scope == "local" else ""))
     if "--probe" not in args and any(p["path"] == "idle" for p in peers):
         print("\n闲置节点的路径要主动探测才准：加 --probe")
@@ -343,7 +447,8 @@ def cmd_diag(args):
         print("\n".join(lines[-3:]) or "（无输出）")
         apply_probe(p, kind, via)
         print()
-    title, detail, advice, scope = diagnose(p, me, peers, load_exits(), proxy_procs())
+    pm = has_port_mapping() if (p["online"] and p["path"] == "derp" and not expired(p) and peer_symmetric_nat(p["eps"])) else None
+    title, detail, advice, scope = diagnose(p, me, peers, load_exits(), proxy_procs(), port_mapping=pm)
     print("结论：%s" % title)
     print("依据：%s" % detail)
     print("对端候选：%s" % (", ".join(p["eps"]) or "无"))

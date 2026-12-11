@@ -1,0 +1,27 @@
+---
+paths:
+  - server/src/toolkit/assets/scripts/tailnet/stun_split.py
+  - server/src/toolkit/assets/scripts/tailnet/tsnet.py
+  - server/src/toolkit/assets/tailnet/SKILL.md
+  - docs/tailnet-direct-troubleshooting.md
+---
+
+## 概要
+
+Tailscale 直连诊断由工具包内两个只依赖标准库的 Python 脚本及对应子技能文档组成：
+
+- `server/src/toolkit/assets/scripts/tailnet/stun_split.py` 复用同一本地 UDP 源端口探测国内外 STUN。`analyze(entries, local_port, exits)` 比较各目标的公网 IP 和映射端口，代理出口以 `{{NET_CONFIG}}`（`network.json`）中的 `proxyExits` 为准。
+- `server/src/toolkit/assets/scripts/tailnet/tsnet.py` 采集本机 `tailscale status --json` 与 `debug netmap`，用 `diagnose(p, me, peers, exits, procs, port_mapping)` 生成单节点诊断。对端同一公网 IP 至少有两个不同候选端口时，`has_port_mapping` 优先读取 `tailscale netcheck --format=json` 中的 `UPnP`、`PMP`、`PCP`，必要时回退到文本 `PortMapping:` 行。
+- `server/src/toolkit/assets/tailnet/SKILL.md` 与 `docs/tailnet-direct-troubleshooting.md`：记录判定顺序、代理软件配置及 Windows 下 Cosyee 新版 Tailscale 组件自动绕开第三方代理 TUN（开关 `%ProgramData%\Cosyee\tailscale\bypass-tun`，内容 `0` 关闭）的机制。
+
+## 踩坑
+
+- **端口改写被误判为对称 NAT**。同一源端口对 4 个国内外 STUN 都映射到同一 IP:端口时，判端点无关映射。两个出口组内端口分别稳定时，组间的端口差异可由分流解释。
+- **国内外同出口被误判为代理全量接管 UDP**。国内外 STUN 的出口 IP 集合有差异时提示分流，部分重叠也可能出现。只有命中登记的 `proxyExits` 才判相应流量被代理接管。
+- **本机跑代理进程压过公网直连反证与对端对称 NAT**。优先看对端同一公网 IP 的候选端口，再结合本机 `PortMapping`。本机已有其他节点公网直连时，代理进程仅作线索。本机候选命中登记出口仍可作为接管证据。
+- **端口映射状态读错**。`netcheck` 探测自动映射协议，手动转发需另外检查。JSON 中只有明确的布尔值用于判定，文本中空的 `PortMapping:` 表示未探测到协议，未检测或输出不可识别时保留未知状态。
+- **代理软件 `PROCESS-NAME DIRECT` 无法保住 41641 端口**：如 sing-box 的 `direct` 出站会重发 UDP 改写源端口；Windows 需升级 Cosyee Tailscale 组件使用 TUN 绕行或在代理中排除进程出 TUN。
+
+## 关键变更
+
+- `stun_split.py` 与 `tsnet.py` 将核心判定收敛为可单测纯函数（`analyze`、`diagnose`），`has_port_mapping` 仅在存在 `derp` 且命中对端多端口的节点时按需调用 `tailscale netcheck`，避免拖慢常规 `status`。

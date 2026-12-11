@@ -12,7 +12,7 @@
 
 | 段 | 要求 | 不满足时的表现 |
 |---|---|---|
-| ① 本机 UDP 出口 | UDP 不被代理接走，从真实宽带出口出去 | 本机候选里出现代理出口 IP，或 `MappingVariesByDestIP: true` |
+| ① 本机 UDP 出口 | UDP 能通过公网出口打洞 | 候选命中已登记的代理出口。国内外 STUN 出口有差异时另查分流 |
 | ② 本机 NAT 网关 | 映射端口稳定（锥形 NAT，最好端口保留） | `stun_split.py` 显示映射端口随目标变化（真对称 NAT） |
 | ③ 对端 NAT 网关 / 防火墙 | 对端映射稳定，入站 UDP 不被安全组或主机防火墙丢弃 | 对端有公网候选，但 ping 一直 `via DERP` |
 | ④ 对端 UDP 出口 | 对端的 UDP 同样不被它自己的代理接走 | 对端候选里只有代理出口 IP |
@@ -39,9 +39,9 @@ python3 -I stun_split.py
 
 用同一个本地端口向国内、海外 STUN 服务器各发一轮，看本机被看到的地址：
 
-- 所有目标看到的 IP 一样：UDP 只有一个出口，这一段没问题。
-- 国内目标和海外目标看到的 IP 分成两组：代理按目标分流 UDP。对端出口在国内的能打洞，在海外的只能走 DERP。
-- 两组重叠到同一个代理 IP：代理全量劫持了 UDP，要在本机代理软件里让 tailscaled 直连（规则写法见 SKILL.md「代理软件」一节）。
+- 国内外 STUN 看到同一个出口，表示本次未观察到国内外分流。只有出口命中 `network.json` 中登记的 `proxyExits`，才判定相应 STUN 流量被代理接管。
+- 国内外出口 IP 集合不同，即使只有部分不同，也提示按目标分流。是否走代理要核对出口，能否直连要看对端实际路径。
+- 本机已有其他节点公网直连时，单凭代理进程只能作为线索。若本机候选命中登记的代理出口，仍可判定代理接管了该路径。
 
 > 参考：本机的公司代理按目标分流 UDP。去国内直连，出口 `14.155.235.142`（偶尔 `14.155.183.233`，都是 CHINANET-GD）；去海外走新加坡 `203.117.118.133`。TCP 不论目标都去新加坡。本机没有运行代理软件，系统代理三项都关，代理在公司网关上，本机改不了。这种情况下国内对端可以打洞，本机这一段不用动。
 
@@ -49,12 +49,12 @@ python3 -I stun_split.py
 
 还是看 `stun_split.py` 的输出：
 
-- 映射端口始终等于本地端口：端口保留的锥形 NAT，对打洞友好。
-- 映射端口随目标变化：真对称 NAT。去路由器开 UPnP，或给 UDP 41641 做静态端口映射。
+- 至少两个响应目标都看到同一 IP:端口，表示端点无关映射（锥形 NAT）。映射端口等于本地端口时称为端口保留，端口改写可能由本机 TUN／代理或路由器 PAT 造成。
+- 不同目标看到不同映射端口，提示对称 NAT（端点相关映射）。若国内外两组出口互不重叠且各组映射端口稳定，分流即可解释端口差异。确认对称 NAT 时，可在路由器开 UPnP 或静态转发 UDP 41641。
 
-`tailscale netcheck` 里的 `MappingVariesByDestIP: true` 不能单独作为对称 NAT 的证据，第 1 步的多出口也会造成它，以 `stun_split.py` 为准。
+`tailscale netcheck` 的 `MappingVariesByDestIP: true` 也会出现在多出口环境里，结合 `stun_split.py` 的出口和端口对照判断。只有一个 STUN 响应，或映射 IP 有变化但端口相同，均不足以判定 NAT 类型。
 
-> 参考：本机 7 个 STUN 目标的映射端口全部等于本地端口，是端口保留锥形 NAT。`MappingVariesByDestIP: true` 来自国内、新加坡两个出口并存。`PortMapping` 为空（UPnP / NAT-PMP / PCP 都没拿到），在路由器上开 UPnP 可以多一条退路，但不是必需的。
+> 参考：本机 7 个 STUN 目标看到国内、新加坡两个出口，映射端口都等于本地端口。两个出口并存会触发 `MappingVariesByDestIP: true`。当时 `PortMapping` 为空，已有可直连路径，开 UPnP 可以多一条退路。
 
 第 1、2 步都通过，说明本机侧没问题，接下来查对端。
 
@@ -66,9 +66,12 @@ python3 -I tsnet.py diag <节点名>
 
 看「对端候选」里的公网地址：
 
+- 同一公网 IP 出现至少两个不同端口，按**对端对称 NAT**（端点相关映射）诊断。本机 `tailscale netcheck` 的 `PortMapping` 为空时，表示未探测到 UPnP、NAT-PMP 或 PCP。如也没有手动转发，打洞基本必败。可在本机路由器开 UPnP 或静态转发 UDP 41641。本机有代理 TUN 时，可升级 Cosyee 的 Tailscale 组件启用绕行。也可选一台公网可直连节点，用 `tailscale set --relay-server-port=41642` 开对端中继、放行 UDP 41642，并在访问策略添加 `tailscale.com/cap/relay` grant。[Tailscale 对端中继文档](https://tailscale.com/docs/features/peer-relay)
 - 没有公网候选：对端 UDP 出站被阻断，在对端跑 `tailscale netcheck` 看是否 `UDP: false`。
 - 候选是代理出口（已用 `tsnet.py exits` 登记的 IP 会直接识别）：对端把 tailscaled 的 UDP 交给了代理，在对端的代理软件里改成直连。
-- 候选是海外 IP：本机去海外的 UDP 走新加坡代理，这条路打不通，只能靠 DERP。
+- 候选是海外 IP 时，结合第 1 步核对本机到该目标的出口，再用对端实际路径验证。
+
+Windows 上，新版 Cosyee Tailscale 组件默认让打洞 UDP 和 UPnP 绕开第三方代理 TUN。`%ProgramData%\Cosyee\tailscale\bypass-tun` 内容为 `0` 时关闭绕行。只加 `PROCESS-NAME DIRECT` 规则无法保住源端口 41641，例如 sing-box 的 `direct` 出站会用新 socket 重发 UDP。
 
 > 参考：`cosyee-desktop-3q5541l`（DESKTOP-3Q5541L 上的内置 tsnet 实例）起初唯一的公网候选是 `192.255.136.61`，这是用户自己代理链的 US 出口。那台 Windows 的代理把这个实例的 UDP 端口分流到了美国，同机的 home-server 用 41641 落进了国内直连规则，所以一个通一个不通。`192.255.136.61` 已登记在 `~/.cosyee/tailnet/network.json` 的 `proxyExits`。
 
@@ -119,7 +122,10 @@ python3 -I tsnet.py watch <节点名> 5   # 时好时坏时用，看切换的时
 
 | 误判 | 实际 |
 |---|---|
-| 看到 `MappingVariesByDestIP: true` 就认定对称 NAT，去网关加 UDP 白名单 | 本机是端口保留锥形 NAT，这个标志来自代理分流造成的两个出口 |
+| 看到 `MappingVariesByDestIP: true` 就认定对称 NAT，去网关加 UDP 白名单 | 多出口也会触发该标志，用 `stun_split.py` 比较各目标的出口和映射端口 |
+| `stun_split.py` 映射端口 ≠ 本地端口就认定对称 NAT | 先比较各目标看到的公网 IP 和端口。都映射到同一 IP:端口时属于端点无关映射，本地端口可以被改写 |
+| 国内外 STUN 出口相同就认定代理全量劫持 UDP | 相同出口表示这次未观察到国内外分流。只有命中已登记的 `proxyExits` 才判相应流量被代理接管 |
+| 本机检测到代理进程就认定本机 UDP 被代理接管 | 代理进程只是线索；本机已有其他节点公网直连即构成反证，问题多半在对端（如对端对称 NAT + 本机无 PortMapping） |
 | 本机套一层国内代理，让 Tailscale 不走新加坡 | tailscaled 的 UDP 不读代理环境变量，套了只会让 DERP 绕远 |
 | 同一台 Windows 上的两个节点是两台机器 | 看 `tailscale debug netmap` 里的 HostName 和内网候选，相同就是同一台 |
 | `stun_split.py --derp` 无响应，判定 DERP 坏了 | derper 不响应外部构造的 binding request，官方节点也一样。DERP 是否正常只看 `netcheck` 延迟表 |

@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
 """用同一个本地 UDP 端口对多个 STUN 服务器做 binding request，
-看本机的 UDP 公网映射是否随目标变化，从而区分三种情况:
-
-  1. 映射 IP/端口恒定            -> 端口保留锥形 NAT，打洞友好
-  2. 映射 IP 分成国内/海外两组   -> 代理层按目标分流（不是对称 NAT）
-  3. 映射端口随目标变化          -> 真对称 NAT，打洞困难
+对照各目标看到的 UDP 公网映射。同一 IP:端口表示端点无关映射（锥形 NAT），
+映射端口随目标变化提示对称 NAT。国内外出口不同时单独报告分流，
+区分各组端口稳定的多出口与映射端口随目标变化的情况。
 
 必须复用同一个本地端口，否则看不出映射是否随目标变化，所以请求是批量发出、
 统一按 transaction id 收回的，不能用多线程各开 socket。
@@ -25,6 +23,15 @@ import sys
 import time
 
 MAGIC = 0x2112A442
+CONFIG = os.environ.get("COSYEE_NET_CONFIG") or "{{NET_CONFIG}}"
+
+
+def load_exits():
+    try:
+        with open(CONFIG, encoding="utf-8") as f:
+            return set(json.load(f).get("proxyExits") or [])
+    except (OSError, ValueError):
+        return set()
 
 
 def _find_ts():
@@ -43,8 +50,7 @@ def _find_ts():
 
 TS = _find_ts()
 
-# 公共 STUN 服务器经常单个失联，所以每组都放了几个冗余，只要每组各有一个
-# 响应就能下判定。单个「无响应」是那台服务器的问题，不是本机网络的问题。
+# 每组有多个公共 STUN 服务器，单个无响应时仍可用其余响应作对照。
 DEFAULT_TARGETS = [
     ("stun.chat.bilibili.com", 3478, "CN"),
     ("stun.hitv.com", 3478, "CN"),
@@ -147,6 +153,81 @@ def derp_targets(only_custom=True):
     return out
 
 
+def analyze(entries, local_port, exits=None):
+    """纯函数判定：entries 为 [(tag, ip, mapped_port), ...]，返回结构化判定 dict。"""
+    exits = set(exits or ())
+    if not entries:
+        return {
+            "nat": "none",
+            "nat_text": "所有 STUN 都无响应，UDP 可能被完全阻断。先跑 tailscale netcheck 看 UDP 那一行。",
+            "ips": [],
+            "ports": [],
+            "split": "none",
+            "split_lines": [],
+        }
+
+    ips = sorted({ip for _, ip, _ in entries})
+    ports = sorted({p for _, _, p in entries})
+    cn = {ip for tag, ip, _ in entries if tag == "CN"}
+    ov = {ip for tag, ip, _ in entries if tag == "海外"}
+    cn_ports = {p for tag, _, p in entries if tag == "CN"}
+    ov_ports = {p for tag, _, p in entries if tag == "海外"}
+
+    if len(entries) == 1:
+        nat = "unknown"
+        nat_text = "只有一个 STUN 目标响应，无法判断映射是否随目标变化。"
+    elif len(ips) == len(ports) == 1:
+        if ports[0] == local_port:
+            nat = "eim_preserved"
+            nat_text = "端点无关映射（端口保留）：各响应目标看到同一 IP:端口，映射端口等于本地端口。"
+        else:
+            nat = "eim_rewritten"
+            nat_text = (
+                "端点无关映射（端口被改写）：各响应目标看到同一 IP:端口。"
+                "本地端口 %d 映射为 %d，可能由本机 TUN/代理或路由器 PAT 改写。"
+            ) % (local_port, ports[0])
+    elif len(ports) == 1:
+        nat = "unknown"
+        nat_text = "映射 IP 有变化，各响应目标看到的端口相同。当前结果不足以判定 NAT 类型。"
+    elif cn and ov and cn.isdisjoint(ov) and len(cn_ports) == len(ov_ports) == 1 and set(ports) == cn_ports | ov_ports:
+        nat = "unknown"
+        nat_text = "国内外出口不同，各组映射端口稳定。端口差异可由分流解释，当前结果不足以判定对称 NAT。"
+    else:
+        nat = "symmetric"
+        nat_text = "不同目标映射到不同端口（%s）-> 真对称 NAT（端点相关映射），打洞成功率低，需要端口映射或 UPnP 兜底。" % (
+            ", ".join(str(p) for p in ports)
+        )
+
+    split_lines = []
+    if not cn:
+        split = "no_cn"
+        split_lines.append("国内 STUN 全部无响应，这次测不出国内出口。换个时间重跑再信结论。")
+    elif not ov:
+        split = "no_ov"
+        split_lines.append("海外 STUN 全部无响应，无法对照，只能确认国内出口是 %s。" % ", ".join(sorted(cn)))
+    elif cn == ov:
+        split = "same_exit_proxy" if cn & exits else "same_exit"
+        split_lines.append("国内外 STUN 出口相同（%s），未观察到按国内外目标分流。" % ", ".join(sorted(cn)))
+    else:
+        split = "split"
+        split_lines.append("国内外 STUN 出口不同，提示 UDP 按目标分流。")
+        split_lines.append("  国内目标的出口: %s" % ", ".join(sorted(cn)))
+        split_lines.append("  海外目标的出口: %s" % ", ".join(sorted(ov)))
+
+    proxy_hits = sorted(set(ips) & exits)
+    if proxy_hits:
+        split_lines.append("出口 %s 命中登记的代理出口，表示代理接管了这些 STUN 流量。" % ", ".join(proxy_hits))
+
+    return {
+        "nat": nat,
+        "nat_text": nat_text,
+        "ips": ips,
+        "ports": ports,
+        "split": split,
+        "split_lines": split_lines,
+    }
+
+
 def main():
     args = sys.argv[1:]
     bind_port = int(args[args.index("--port") + 1]) if "--port" in args else 0
@@ -180,7 +261,7 @@ def main():
     print("%-34s %-11s %s" % ("STUN 目标", "区域", "本机被看到的地址"))
     print("-" * 74)
 
-    seen = {}
+    entries = []
     for host, port, tag, addr in resolved:
         label = "%s:%d" % (host, port)
         if addr is None:
@@ -192,45 +273,22 @@ def main():
             continue
         ip, p = m
         print("%-34s %-11s %s:%d%s" % (
-            label, tag, ip, p, "" if p == local_port else "   <- 端口被改写"))
-        seen.setdefault((ip, p == local_port), []).append(tag)
+            label, tag, ip, p, "" if p == local_port else "   (端口相对本地端口被改写)"))
+        entries.append((tag, ip, p))
 
     print()
-    if not seen:
-        print("判定: 所有 STUN 都无响应，UDP 可能被完全阻断。先跑 tailscale netcheck 看 UDP 那一行。")
+    verdict = analyze(entries, local_port, exits=load_exits())
+    if verdict["nat"] == "none":
+        print("判定: %s" % verdict["nat_text"])
         return 1
 
-    ips = sorted({ip for ip, _ in seen})
-    preserved = all(ok for _, ok in seen)
     print("=== 判定 ===")
-    print("映射 IP 共 %d 个: %s" % (len(ips), ", ".join(ips)))
-    if preserved:
-        print("映射端口始终等于本地端口 -> 端口保留锥形 NAT，对打洞友好。")
-    else:
-        print("映射端口被改写 -> 真对称 NAT，打洞成功率低，需要端口映射或 UPnP 兜底。")
-
-    # 按「国内组 / 海外组」分，而不是按 IP 个数。同一组里出现多个 IP 很正常
-    # （出口 IP 本身随目标变化），只要两组不重叠，分流前提就成立。
-    cn = {ip for (ip, _), tags in seen.items() if "CN" in tags}
-    ov = {ip for (ip, _), tags in seen.items() if "海外" in tags}
-    print()
-    if not cn:
-        print("国内 STUN 全部无响应，这次测不出国内出口。换个时间重跑再信结论。")
-    elif not ov:
-        print("海外 STUN 全部无响应，无法对照，只能确认国内出口是 %s。" % ", ".join(sorted(cn)))
-    elif cn & ov:
-        print("国内和海外目标映射到同一个出口: %s" % ", ".join(sorted(cn & ov)))
-        print("代理层在全量劫持 UDP，「对端在国内就能直连」这个前提不成立，")
-        print("所有 peer 都只能走 DERP。要恢复打洞，得在代理上给 tailscaled 的 UDP 端口放直连。")
-    else:
-        print("UDP 按目标分流，两组出口不重叠:")
-        print("  国内直连出口: %s" % ", ".join(sorted(cn)))
-        print("  海外代理出口: %s" % ", ".join(sorted(ov)))
-        if preserved:
-            print("netcheck 的 MappingVariesByDestIP=true 是这两组并存造成的假象，不是对称 NAT。")
+    print("映射 IP 共 %d 个: %s" % (len(verdict["ips"]), ", ".join(verdict["ips"])))
+    print(verdict["nat_text"])
+    if verdict["split_lines"]:
         print()
-        print("结论: 对端公网出口落在「国内直连」那一组时可以打洞；")
-        print("      出口被代理接管的 peer 永远只能走 DERP。")
+        for line in verdict["split_lines"]:
+            print(line)
     return 0
 
 

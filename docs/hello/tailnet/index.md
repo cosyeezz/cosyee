@@ -2,3 +2,4 @@
 - 系统级安装与日志：提权分步进度、安装/更新/启动日志、Windows 占用进程清理 → system.md
 - 远程连接：拉起 mstsc / Windows App / RustDesk / 屏幕共享 / SSH；Windows 被控端流畅度优化与 RDP 实时指标 → remote-desktop.md
 - 服务器下拉：只列服务器列表里的机器，行尾远程连接图标与会话指标徽标，缓存秒开 → server-menu.md
+- 直连诊断：STUN 映射端口与出口分流、proxyExits、公网直连反证、对端对称 NAT 与本机 PortMapping、Windows TUN 绕行 → diagnostics.md
