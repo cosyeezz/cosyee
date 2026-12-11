@@ -13,7 +13,7 @@
 | D5 | 登录状态每台电脑各一份，不同步 Cookie；切到没登录过的浏览器时 AI 停下来请用户登录 | 复制 Cookie 到另一台机器容易被网站当成盗号 |
 | D6 | 手机、网页客户端和无显示器主机保留现有推流画面作为备用，能看能点，不再投入优化（议题 7 一并定下） | 扫码、过验证码需要能点击；一套备用画面覆盖三种场景 |
 | D7 | Mac 客户端不嵌入：Chrome 用独立窗口，默认在后台，可以调到前台；Cosyee 里只留窄栏 | SetParent 只有 Windows 能用。Mac 上后台隐藏运行尚未实测 |
-| D8 | 远程用客户端 Chrome 时，localhost 请求转回服务端，地址栏不变；上传、下载的文件在两台机器间自动传递 | 否则客户端 Chrome 打开的是客户端自己的 localhost。转发可行性待实测 |
+| D8 | 远程用客户端 Chrome 时，localhost 请求转回服务端，地址栏不变；上传、下载的文件在两台机器间自动传递 | 否则客户端 Chrome 打开的是客户端自己的 localhost。转发已实测，见「localhost 转回服务端」 |
 
 ## 现状架构
 
@@ -115,6 +115,19 @@
 - **宿主退出会连带关掉 Chrome**：无论宿主是正常关闭还是被强杀，父窗口销毁时 Chrome 窗口都会被销毁，Chrome 随之退出，CDP 断开。正常退出前先拆回屏幕外，Chrome 可以存活。崩溃的情况需要另想办法，比如常驻一个保活窗口，或者由独立的守护进程负责拆离。
 - airspace：Cosyee 前端里的弹层，结构上不可能盖住嵌入的 Chrome。要么做成原生窗口，要么在打开弹层时把 Chrome 移开，用截图占位。实际遮挡情况等人工确认，脚本是 `tauri/manual-tauri.ps1`。
 - 人工确认（用户）：在 Cosyee 输入框和嵌入的 Chrome 之间来回切换，中英文输入都落在正确位置，没有复现焦点抢占。自动化里看到的抢占发生在 select 下拉框关闭之后，实施时要专门处理并做回归测试。窗口移动跟随属于系统层面的父子窗口行为，与 Cosyee 的代码版本无关，模拟宿主里已经验证过，这里不再重复测。
+
+### localhost 转回服务端：有条件可行（2026-12-11）
+
+产物：`cosyee-spike/localhost/`。用两个回环地址在一台机器上模拟客户端和服务端，尚未跨真实机器验证。
+
+- 有效做法：`--proxy-server` 指向客户端程序提供的本地代理，并用 `--proxy-bypass-list` 带上 `<-loopback>`。localhost、127.0.0.1、[::1]、foo.localhost 都转到服务端；POST、SSE、WebSocket、Vite 热更新、Service Worker 正常；origin、isSecureContext 与直连一致，webdriver 为 false。自签名 https 与直连一样会报证书错误。
+- 无效做法：`--proxy-pac-url`。Chrome 158 在执行 PAC 之前就绕过了回环地址。
+- **`--proxy-server` 会覆盖系统代理**。本机系统代理 127.0.0.1:10808 处于启用状态，直接覆盖会让依赖代理的网站打不开。两种参数：
+  - 系统没有代理：`--proxy-server=socks5://127.0.0.1:<端口>` 加 `--proxy-bypass-list=*;<-loopback>`。外网不经过本地代理，本地代理停掉只影响 localhost。
+  - 系统有代理：`--proxy-server=http://127.0.0.1:<端口>` 加 `--proxy-bypass-list=<-loopback>`。本地代理把回环转到服务端，其余转给系统代理。代价：本地代理停掉时这个 Chrome 的所有网页都打不开（推断）。系统代理用自动配置脚本（AutoConfigURL）的情况未测。
+- 本地代理停掉时，localhost 报 `ERR_PROXY_CONNECTION_FAILED`，不会误开客户端自己的服务；同端口恢复后刷新即可。
+- 运行中切换转发目标不用重启 Chrome，但必须同时断开已有的回环连接，否则会复用旧连接。
+- 只有远程使用客户端 Chrome 时才加这些参数；服务端本机的 Chrome 不加，照常使用系统代理。
 
 ## 远程场景（议题 2，已定：见 D4-D8）
 
