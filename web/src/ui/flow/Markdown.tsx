@@ -4,6 +4,8 @@
 import { Children, Fragment, cloneElement, createContext, isValidElement, memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import ReactMarkdown, { defaultUrlTransform, type Components, type UrlTransform } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
+import remarkCjkFriendly from 'remark-cjk-friendly';
+import remarkCjkFriendlyGfmStrikethrough from 'remark-cjk-friendly-gfm-strikethrough';
 import { getHighlightPlugins, useHighlightVersion } from './highlight';
 import { type ExecResult, SHELL_LABEL, guessSnippetLang, isLocalPath, localFileLink, localPathHref, pathBasename, pathRelativeToFile, resolveAgainst, snippetShell } from '@cosyee/shared';
 import { copyText } from '../../core/browser';
@@ -15,9 +17,14 @@ import { SketchFence } from '../sketch/LazySketch';
 import { hideOpenSketch } from '../sketch/sketchEdits';
 import { remarkSessionRefs, sessionRefComponents } from './remarkSessionRefs';
 
-const remarkPlugins = [remarkGfm];
+/**
+ * CommonMark 规定结尾的 ** 前是标点、后紧跟文字时不算闭合，中文「**标题。**正文」会原样露出星号；
+ * remark-cjk-friendly（及删除线版）放宽中日韩文字旁的这条规则，其它文字不受影响。
+ */
+export const CJK_REMARK_PLUGINS = [remarkCjkFriendly, remarkCjkFriendlyGfmStrikethrough];
+const remarkPlugins = [remarkGfm, ...CJK_REMARK_PLUGINS];
 /** 会话消息里本机已知会话的 id 显示成会话标识（预览浮窗里的 .md 文件不转换） */
-const flowRemarkPlugins = [remarkGfm, remarkSessionRefs];
+const flowRemarkPlugins = [remarkGfm, ...CJK_REMARK_PLUGINS, remarkSessionRefs];
 
 /**
  * 默认的 urlTransform 会把 `F:\a.md`、`file:///…` 这类「未知协议」的 href 清空：

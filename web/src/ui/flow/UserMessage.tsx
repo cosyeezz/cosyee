@@ -20,7 +20,7 @@ import { displayTitle } from '../sidebar/sidebarUtil';
 import { useFlowMeta } from './flowContext';
 import { ForkButton } from './ForkButton';
 import { useFlowZoom } from './flowZoom';
-import { CodeBlock, copyText, nodeText } from './Markdown';
+import { CJK_REMARK_PLUGINS, CodeBlock, copyText, nodeText } from './Markdown';
 import { attachmentIndex, prepareUserMarkdown } from './userMarkdown';
 import { remarkSessionRefs, sessionRefComponents } from './remarkSessionRefs';
 import { SessionRef, useSessionTitleLookup } from './SessionRef';
@@ -127,7 +127,7 @@ export const AttachmentTag = memo(function AttachmentTag({ attachment }: { attac
   );
 });
 
-const remarkPlugins = [remarkGfm, remarkSessionRefs];
+const remarkPlugins = [remarkGfm, ...CJK_REMARK_PLUGINS, remarkSessionRefs];
 
 const INLINE_URL = /^https?:\/\/\S+$/i;
 

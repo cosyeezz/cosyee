@@ -33,6 +33,21 @@ afterEach(() => {
   root = host = null;
 });
 
+describe('Markdown 中日韩标点旁的强调', () => {
+  it('加粗以中文标点结尾、后面紧跟正文时仍能闭合；删除线同理', () => {
+    const el = mount('- **③ 发送前压缩要不要先执行清单。**走到这一步时缓存已经过期\n\n~~旧方案。~~改用新方案');
+    expect(el.querySelector('strong')?.textContent).toBe('③ 发送前压缩要不要先执行清单。');
+    expect(el.querySelector('del')?.textContent).toBe('旧方案。');
+    expect(el.textContent).not.toContain('**');
+  });
+
+  it('英文强调规则不变', () => {
+    const el = mount('a**b**c and **x.**y');
+    expect(el.querySelectorAll('strong')).toHaveLength(1);
+    expect(el.textContent).toContain('**x.**y');
+  });
+});
+
 describe('Markdown 本地路径链接', () => {
   it('本地链接渲染成按钮（文件图标 + 文字，tooltip 是完整路径），点击通过 context 打开预览', () => {
     const files = makeFiles();
