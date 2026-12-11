@@ -21,6 +21,15 @@ export interface Machine {
   canRename?: boolean;
   /** 在桌面客户端的服务器列表里 */
   saved?: boolean;
+  /** Tailscale 节点 StableID；缓存行没有 device 时靠它判断能否远程连接 */
+  nodeId?: string;
+  /** 最近一次 disco ping 延迟与时间 */
+  latencyMs?: number;
+  latencyAt?: number;
+}
+export interface Latency {
+  ms: number;
+  at: number;
 }
 /** 有已保存服务器列表（桌面客户端）时只列加进列表的机器和当前机器；网页端没有列表，列装了 Cosyee 的机器。 */
 export function visibleRows(rows: Machine[], hasSaved: boolean) {
@@ -55,6 +64,7 @@ export function buildRows(
   origin: string,
   paths: Map<string, string>,
   managed: boolean,
+  latency?: Map<string, Latency>,
 ) {
   const used = new Set<Server>();
   const seenPeers = new Set<CollabPeer>();
@@ -64,10 +74,16 @@ export function buildRows(
     saved.forEach((s) => used.add(s));
     const peer = collab.find((p) => matches(hostname(p.url), d, local) || matches(p.name, d, local));
     if (peer) seenPeers.add(peer);
-    const lead = !d.online ? '离线' : local ? '本机' : linkLabel(paths.get(d.nodeId));
+    // 本机走回环，算直连
+    const lead = !d.online ? '离线' : local ? '直连' : linkLabel(paths.get(d.nodeId));
+    const lat = local ? undefined : latency?.get(d.nodeId);
     return {
       id: d.id,
-      name: d.name,
+      // 和管理页一致：用保存的服务器名，没保存才用设备名
+      name: saved[0]?.name || d.name,
+      nodeId: d.nodeId,
+      latencyMs: lat?.ms,
+      latencyAt: lat?.at,
       online: d.online,
       selected: matches(hostname(origin), d, d.self),
       kind: local ? 'local' : (d.cosyee || peer) && (saved.length || peer?.url) ? 'cosyee' : 'device',

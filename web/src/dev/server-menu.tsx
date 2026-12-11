@@ -52,8 +52,8 @@ const SESSIONS: Record<NonNullable<Scene['stats']>, RemoteOutgoingSession[]> = {
 };
 
 const SCENES: Scene[] = [
-  { id: 'local', cap: '① 选中本机：只列服务器列表里的机器，行首是连接方式', sel: 'local', bridge: true },
-  { id: 'remote', cap: '② 选中远程 mac-mini', sel: 'mac', bridge: true },
+  { id: 'local', cap: '① 选中本机：名称同管理页，行首直连 / 中继，行尾延迟；office-pc 打开后补测', sel: 'local', bridge: true },
+  { id: 'remote', cap: '② 选中远程「书房 Mac」：光带沿边框绕行', sel: 'mac', bridge: true },
   { id: 'info', cap: '③ 点 mac-mini 的「⋯」：IP、域名、地址', sel: 'local', bridge: true, open: 'mac' },
   { id: 'self', cap: '④ 选中行也有「⋯」', sel: 'mac', bridge: true, open: 'mac' },
   { id: 'offline', cap: '⑤ 展开离线：build-box 离线', sel: 'local', bridge: true, showOffline: true },
@@ -91,17 +91,27 @@ function SceneView({ sc }: { sc: Scene }) {
   );
   const current = devices.find((d) => d.id === selected) ?? devices[0];
   const props = useMemo(() => {
+    // 管理页里 mac-mini 改名成「书房 Mac」：下拉显示同名
     const servers = devices
       .filter((_, i) => [0, 1, 2, 5].includes(i))
-      .map((d) => ({ id: d.id, name: d.name, url: 'http://' + d.addresses[0] + ':7878' }));
+      .map((d) => ({ id: d.id, name: d.id === 'mac' ? '书房 Mac' : d.name, url: 'http://' + d.addresses[0] + ':7878' }));
     const saved = [...servers, { id: 'manual', name: 'office.example.com', url: 'https://office.example.com' }];
     const client = {
       tailnetDevices: async () => sc.loading ? new Promise<never>(() => {}) : ({ devices: devices.map((d) => ({ ...d, self: d === current })), managed: true }),
       tailnetCred: async () => ({ configured: true }),
       collabPeers: async () => ({ self: current.name, peers: servers }),
+      // office-pc 还没有探测结果，打开下拉后补测（走中继，186 ms 标警示色）
       localNetwork: async () => ({
-        peers: devices.map((d, i) => ({ id: d.nodeId, path: i === 2 ? 'derp' : 'direct' })),
+        peers: devices.map((d, i) => ({
+          id: d.nodeId,
+          path: i === 2 ? 'derp' : 'direct',
+          probe: [undefined, 3.1, undefined, undefined, 8, undefined][i] === undefined
+            ? undefined
+            : { at: Date.now(), kind: i === 2 ? 'derp' : 'direct', via: '', latencyMs: [0, 3.1, 48, 0, 8, 0][i] },
+        })),
       }),
+      localNetworkProbe: async (id: string) =>
+        new Promise((r) => setTimeout(() => r({ peers: [{ id, probe: { at: Date.now(), kind: 'derp', via: '', latencyMs: 186 } }] }), 600)),
       // mac-mini 凭据已齐（直接拉起），其他机器转去 Tailscale 面板补凭据
       remoteCheck: async (nodeId: string) => ({ ready: nodeId === '1' }),
       remoteOutgoing: async () => ({ sessions: sc.stats ? SESSIONS[sc.stats] : [] }),

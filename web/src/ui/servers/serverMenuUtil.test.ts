@@ -48,8 +48,18 @@ describe('服务器下拉', () => {
       new Map(),
       true,
     );
-    expect(visibleRows(saved, true).map((x) => x.name)).toEqual(['work', 'office']);
-    expect(visibleRows(saved, false).map((x) => x.name)).toEqual(['work', 'office']);
+    // 名称和管理页一致：本机保存名是「本机」；行首写直连，不再写本机
+    expect(visibleRows(saved, true).map((x) => x.name)).toEqual(['本机', 'office']);
+    expect(visibleRows(saved, false).map((x) => x.name)).toEqual(['本机', 'office']);
+    expect(saved.find((x) => x.kind === 'local')?.lead).toBe('直连');
+  });
+  it('带上探测延迟，本机不带', () => {
+    const r = buildRows([a, b], [], [], a.addresses, a.addresses[0], new Map(), true, new Map([
+      [a.nodeId, { ms: 1, at: 1 }],
+      [b.nodeId, { ms: 12.5, at: 2 }],
+    ]));
+    expect(r.find((x) => x.nodeId === b.nodeId)).toMatchObject({ latencyMs: 12.5, latencyAt: 2 });
+    expect(r.find((x) => x.nodeId === a.nodeId)?.latencyMs).toBeUndefined();
   });
   it('映射链路且保留未知状态为空', () => {
     expect(['direct', 'derp', 'peer-relay', 'idle', 'unknown'].map(linkLabel)).toEqual([

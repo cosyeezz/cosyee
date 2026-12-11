@@ -168,3 +168,34 @@ describe('服务器下拉的远程桌面会话指标徽标', () => {
     expect(badges()).toHaveLength(0);
   });
 });
+
+describe('服务器下拉的行首、延迟与选中', () => {
+  const lats = () => [...document.body.querySelectorAll('.smd-lat')].map((e) => e.textContent);
+
+  it('本机行首写直连；远程机器行尾显示探测延迟；选中行有光带、没有对勾', async () => {
+    await mount({
+      localNetwork: async () => ({
+        peers: devices.map((d, i) => ({
+          id: d.nodeId,
+          path: 'direct',
+          probe: { at: Date.now(), kind: 'direct', via: '', latencyMs: [1, 12, 3.1][i] },
+        })),
+      }),
+    } as never);
+    expect([...document.body.querySelectorAll('.smd-lead')].map((e) => e.textContent)).not.toContain('本机');
+    // 本机不显示延迟，按名称排序：dane-mac、home-server
+    expect(lats()).toEqual(['3.1 ms', '12 ms']);
+    const cur = document.body.querySelector('.smd-row.is-cur')!;
+    expect(cur.querySelector('.smd-beam')).not.toBeNull();
+    expect(document.body.querySelector('.smd-row__ck')).toBeNull();
+  });
+
+  it('没有探测结果的机器打开后补测一次', async () => {
+    const localNetworkProbe = vi.fn(async (id: string) => ({ peers: [{ id, probe: { at: Date.now(), kind: 'derp', via: '', latencyMs: 186 } }] }));
+    await mount({ localNetworkProbe } as never);
+    await flush();
+    expect(localNetworkProbe.mock.calls.map((c) => c[0]).sort()).toEqual(['n-home', 'n-mac']);
+    expect(lats()).toEqual(['186 ms', '186 ms']);
+    expect(document.body.querySelector('.smd-lat.is-slow')).not.toBeNull();
+  });
+});

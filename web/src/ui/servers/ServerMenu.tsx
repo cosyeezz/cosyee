@@ -5,13 +5,18 @@ import { copyText } from '../../core/browser';
 import { Icon } from '../icons/Icon';
 import { ServerActionIcon as G } from '../icons/ServerActionIcon';
 import { SessionStatsBadge } from '../remote/SessionStatsBadge';
+import { fmtMs } from '../remote/sessionStats';
 import type { RemoteOutgoingSession } from '@cosyee/shared';
-import { buildRows, groups, visibleRows, type Machine, type Server } from './serverMenuUtil';
+import { buildRows, groups, visibleRows, type Latency, type Machine, type Server } from './serverMenuUtil';
 import './ServerMenu.css';
 type Client = Pick<typeof api, 'tailnetDevices' | 'collabPeers' | 'tailnetCred' | 'localNetwork'> &
-  Partial<Pick<typeof api, 'remoteCheck' | 'remoteConnect' | 'remoteOutgoing'>>;
+  Partial<Pick<typeof api, 'remoteCheck' | 'remoteConnect' | 'remoteOutgoing' | 'localNetworkProbe'>>;
 /** 下拉开着时多久拉一次本机发起的远程桌面会话指标 */
 const STATS_POLL_MS = 2000;
+/** 探测结果超过这么久就在打开下拉时重测一次延迟 */
+const LATENCY_STALE_MS = 10 * 60_000;
+/** 延迟达到这个值标成警示色 */
+const LATENCY_SLOW_MS = 150;
 /** 远程连接还缺凭据、客户端或授权时交给 Tailscale 面板的远程连接卡片；guide 为 connect 返回的辅助功能引导文案 */
 export interface RemoteSetup {
   nodeId: string;
@@ -115,6 +120,9 @@ export default function ServerMenu({
   const [revision, refresh] = useState(0);
   const [remoting, setRemoting] = useState<string | null>(null);
   const [sessions, setSessions] = useState<RemoteOutgoingSession[]>([]);
+  // 打开下拉后补测回来的延迟，按 nodeId 覆盖行里的旧值
+  const [probed, setProbed] = useState<Record<string, number>>({});
+  const probing = useRef(new Set<string>());
   const container = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (toast) {
@@ -143,6 +151,11 @@ export default function ServerMenu({
         origin,
         new Map(network?.peers.map((p) => [p.id, p.path])),
         !!(cred?.configured || data.managed),
+        new Map(
+          (network?.peers ?? []).flatMap((p): Array<[string, Latency]> =>
+            typeof p.probe?.latencyMs === 'number' ? [[p.id, { ms: p.probe.latencyMs, at: p.probe.at }]] : [],
+          ),
+        ),
       );
       if (!live) return;
       const next = visibleRows(all, shell.__cosyeeServers !== undefined);
@@ -163,6 +176,37 @@ export default function ServerMenu({
       window.removeEventListener('cosyee:servers', reload);
     };
   }, [revision, client, shell, origin, bridge, cacheKey]);
+  // 没有延迟或延迟太旧的在线远程机器：打开下拉后各 ping 一次（最多 3 台并发），每台每次打开只测一次
+  useEffect(() => {
+    const ping = client.localNetworkProbe;
+    if (!loaded || !ping) return;
+    const now = Date.now();
+    const todo = rows.filter(
+      (m) =>
+        m.online &&
+        m.kind !== 'local' &&
+        m.kind !== 'manual' &&
+        !!m.nodeId &&
+        !probing.current.has(m.nodeId) &&
+        (m.latencyMs === undefined || now - (m.latencyAt ?? 0) > LATENCY_STALE_MS),
+    );
+    if (!todo.length) return;
+    todo.forEach((m) => probing.current.add(m.nodeId!));
+    let live = true;
+    let i = 0;
+    const worker = async () => {
+      while (i < todo.length) {
+        const id = todo[i++].nodeId!;
+        const res = await ping(id).catch(() => null);
+        const ms = res?.peers.find((p) => p.id === id)?.probe?.latencyMs;
+        if (live && typeof ms === 'number') setProbed((x) => ({ ...x, [id]: ms }));
+      }
+    };
+    for (let k = 0; k < Math.min(3, todo.length); k++) void worker();
+    return () => {
+      live = false;
+    };
+  }, [loaded, rows, client]);
   // 本机正连着的远程桌面：下拉开着时轮询指标，行内显示徽标
   useEffect(() => {
     const get = client.remoteOutgoing;
@@ -257,10 +301,12 @@ export default function ServerMenu({
     const lead = m.lead;
     const switchable = m.online && !!m.url && m.kind !== 'device';
     const label = `${m.name} 的地址`;
+    const nodeId = m.nodeId ?? m.device?.nodeId;
     const canRemote =
-      m.kind !== 'local' && m.online && !!m.device?.nodeId && !!onRemoteSetup && !!client.remoteCheck && !!client.remoteConnect;
+      m.kind !== 'local' && m.online && !!nodeId && !!onRemoteSetup && !!client.remoteCheck && !!client.remoteConnect;
     const session =
-      m.kind !== 'local' ? sessions.find((x) => (x.nodeId && x.nodeId === m.device?.nodeId) || (!!m.ip && x.host === m.ip)) : undefined;
+      m.kind !== 'local' ? sessions.find((x) => (x.nodeId && x.nodeId === nodeId) || (!!m.ip && x.host === m.ip)) : undefined;
+    const latency = m.online && m.kind !== 'local' ? ((nodeId ? probed[nodeId] : undefined) ?? m.latencyMs) : undefined;
     return (
       <div key={m.id} className={`smd-item${isOpen ? ' is-open' : ''}`}>
         <div
@@ -278,14 +324,15 @@ export default function ServerMenu({
           >
             <span className={`smd-lead${lead === '中继' && m.online ? ' is-relay' : ''}`}>{lead}</span>
             <span className="smd-row__name">{m.name}</span>
-          </button>
-          <span className="smd-row__acts">
-            {session && <SessionStatsBadge session={session} touch={touch} />}
-            {cur && (
-              <span className="smd-row__ck" aria-hidden="true">
-                <Icon name="check" size={14} />
+            {!session && latency !== undefined && (
+              <span className={`smd-lat${latency >= LATENCY_SLOW_MS ? ' is-slow' : ''}`} title="Tailscale 延迟">
+                {fmtMs(latency)}
               </span>
             )}
+          </button>
+          {cur && <span className="smd-beam" aria-hidden="true" />}
+          <span className="smd-row__acts">
+            {session && <SessionStatsBadge session={session} touch={touch} />}
             {canRemote && (
               <button
                 type="button"
@@ -401,7 +448,7 @@ export default function ServerMenu({
           >
             <Icon name="settings" size={14} />
             <span>管理服务器…</span>
-            <span className="smd-kbd">Ctrl+Shift+S</span>
+            <span className="smd-kbd">Ctrl+Shift+L</span>
           </button>
         </>
       )}

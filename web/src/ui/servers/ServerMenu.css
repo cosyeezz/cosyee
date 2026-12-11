@@ -28,8 +28,8 @@
 /* 机器行：点主体 = 切换，行尾图标操作那台机器 */
 .smd-item { border-radius: var(--r-sm); transition: background-color var(--dur) var(--ease); }
 .smd-item.is-open { background: color-mix(in srgb, var(--text) 4%, transparent); }
-.smd-row { display: flex; align-items: center; min-height: 32px; border-radius: var(--r-sm); transition: background-color var(--dur-fast) var(--ease); }
-/* 悬停整行变色（含行尾「⋯」），当前服务器不铺底色，只靠勾和加粗区分，避免两种灰混在一起 */
+.smd-row { position: relative; display: flex; align-items: center; min-height: 32px; border-radius: var(--r-sm); transition: background-color var(--dur-fast) var(--ease); }
+/* 悬停整行变色（含行尾「⋯」）；当前服务器见下方「选中光带」 */
 .smd-row:not(.smd-skel):hover { background: var(--bg-hover); }
 .smd-row.is-touch { min-height: 44px; }
 .smd-row__main {
@@ -44,20 +44,18 @@
 .smd-row__main:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .smd-row__main:disabled { cursor: default; }
 .smd-row.is-cur .smd-row__name { font-weight: 600; }
-.smd-row.is-cur .smd-row__ck { color: var(--text); }
 .smd-row__name { font-size: var(--fs-sm); font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 0 1 auto; min-width: 0; }
 .smd-row__tag { flex: none; margin-left: auto; padding-right: var(--sp-1); min-width: 0; font-size: var(--fs-2xs); color: var(--text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .smd-row__tag.is-busy { color: var(--text-2); }
 .smd-row.is-dev .smd-row__name { color: var(--text-2); }
 .smd-row.is-off .smd-row__name { color: var(--text-3); font-weight: 400; }
-.smd-row__ck { flex: none; display: inline-flex; padding: 0 var(--sp-2); color: var(--text-2); }
 .smd-row__acts { flex: none; display: flex; align-items: center; gap: 1px; padding-right: 2px; }
 
 .smd-ib-wrap { position: relative; display: inline-flex; }
 .smd-ib {
   width: 28px; height: 28px;
   display: inline-flex; align-items: center; justify-content: center;
-  border: 0; border-radius: var(--r-sm); background: none; color: var(--text-3);
+  border: 0; border-radius: var(--r-sm); background: none; color: var(--text-2);
   cursor: pointer; -webkit-touch-callout: none; user-select: none;
   transition: background-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease);
 }
@@ -125,6 +123,37 @@
 @media(prefers-reduced-motion:reduce){.smd-pop *{transition:none!important;animation:none!important}}
 .smd-lead { flex: none; width: 2.4em; font-size: var(--fs-2xs); color: var(--text-3); letter-spacing: .02em; }
 .smd-row.is-cur .smd-lead { color: var(--text-2); }
+.smd-lead.is-relay, .smd-row.is-cur .smd-lead.is-relay { color: color-mix(in srgb, var(--warn) 72%, var(--text)); }
+
+/* 行尾延迟：等宽数字、右对齐成一列，贴在名字后面的空白里 */
+.smd-lat {
+  flex: none; margin-left: auto; min-width: 4.2em; text-align: right;
+  font-size: var(--fs-2xs); color: var(--text-3); font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.smd-lat.is-slow { color: color-mix(in srgb, var(--warn) 72%, var(--text)); }
+
+/* 选中光带：极淡强调底 + 1px 发丝边，一颗光斑沿圆角边框匀速绕行（offset-path 保证长短边同速） */
+.smd-row.is-cur { background: color-mix(in srgb, var(--accent) 7%, transparent); }
+.smd-row.is-cur:hover { background: color-mix(in srgb, var(--accent) 11%, transparent); }
+.smd-row.is-cur::after {
+  content: ''; position: absolute; inset: 0; border-radius: inherit; pointer-events: none;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 26%, transparent);
+}
+.smd-beam {
+  position: absolute; inset: 0; border-radius: inherit; padding: 1px; pointer-events: none; overflow: hidden;
+  -webkit-mask: linear-gradient(var(--text) 0 0) content-box, linear-gradient(var(--text) 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(var(--text) 0 0) content-box exclude, linear-gradient(var(--text) 0 0);
+}
+.smd-beam::before {
+  content: ''; position: absolute; left: 0; top: 0; width: 72px; height: 72px;
+  background: radial-gradient(closest-side, var(--accent), color-mix(in srgb, var(--accent) 45%, transparent) 45%, transparent);
+  offset-path: inset(0 round var(--r-sm)); offset-rotate: 0deg; offset-anchor: center;
+  animation: smd-beam 3.6s linear infinite;
+}
+@keyframes smd-beam { from { offset-distance: 0%; } to { offset-distance: 100%; } }
+@supports not (offset-path: inset(0)) { .smd-beam { display: none; } }
+@media (prefers-reduced-motion: reduce) { .smd-beam { display: none; } }
 
 /* 「⋯」信息区 */
 .smd-info { gap: 1px; padding-left: calc(var(--sp-2) + 2.4em * 11 / 13 + var(--sp-2)); padding-right: var(--sp-1); }
