@@ -570,6 +570,8 @@ export class Runner {
   private turnCompacted = false;
   /** 本轮内主线程是否调用过 request_compaction */
   private turnCompactRequested = false;
+  /** 本轮是 /compact 命令轮，压缩完即收尾，不等后台委派，等待交给续接轮 */
+  private turnCompactPipeline = false;
   /** 本轮是否被用户中断或回退 */
   private turnInterrupted = false;
 
@@ -1460,16 +1462,19 @@ export class Runner {
     const uuid = id || randomUUID();
     // /compact 命令不经 skill 展开或计划交接拼接
     const isCompactCmd = origin === 'compact-request' || origin === 'compact-presend';
+    const isCompactTurn = isCompactCmd || /^\/compact(?:\s|$)/i.test(text.trim());
     const wire = isCompactCmd ? text : this.wireText(text, config);
 
     if (this._status === 'idle' && !fresh) {
       // 新一轮
       if (!isCompactCmd) this.intentPassedThisTurn = false;
       this.beginTurn();
+      if (isCompactTurn) this.turnCompactPipeline = true;
       this.setStatus('running');
     } else if (fresh) {
       if (!isCompactCmd) this.intentPassedThisTurn = false;
       this.beginTurn();
+      if (isCompactTurn) this.turnCompactPipeline = true;
     } else {
       // 运行中：先同步落盘为 pending，再更新内存队列并立即写 CLI stdin
       const m: QueueMode = mode === 'later' ? 'later' : 'next';
@@ -1613,6 +1618,7 @@ export class Runner {
     this.pendingTurnOk = false;
     this.turnCompacted = false;
     this.turnCompactRequested = false;
+    this.turnCompactPipeline = false;
     this.turnInterrupted = false;
     this._drainStoppedInTurn = false;
     this.activeToolUses.clear();
@@ -2474,6 +2480,7 @@ export class Runner {
     this.interrupting = true;
     this.turnInterrupted = true;
     this.turnCompactRequested = false;
+    this.turnCompactPipeline = false;
     this.advisor?.cancelRequest();
     this.evolve?.monitor.cancelOpen({ sessionId: this.sessionId, scope: 'main' });
     // 卡在等用户回应的工具先拒掉，CLI 才能顺利走中断流程
@@ -2551,6 +2558,7 @@ export class Runner {
       if (r.rewound === true) {
         this.turnInterrupted = true;
         this.turnCompactRequested = false;
+        this.turnCompactPipeline = false;
         this.advisor?.cancelRequest();
         this.queueStore?.removeWhere(this.sessionId, (m) => m.state !== 'held' || m.heldReason !== 'restart');
         this.stdinQueued.clear();
@@ -2991,10 +2999,10 @@ export class Runner {
 
   /**
    * 是否在等后台委派：有运行中的后台委派，结束时会注入完成通知让 CLI 续轮，本轮保持进行中、只交付一次。
-   * 例外：本轮模型请求过压缩——照常收尾让压缩流程走，压缩后的续接轮再接着等。
+   * 例外：本轮模型请求过压缩，或本轮是 /compact 命令轮——照常收尾让压缩流程走，压缩后的续接轮再接着等。
    */
   private awaitingDelegates(): boolean {
-    if (this.turnCompactRequested) return false;
+    if (this.turnCompactRequested || this.turnCompactPipeline) return false;
     return (this.delegateJobs ?? this.localJobs)?.hasBackground() === true;
   }
 
@@ -3041,6 +3049,7 @@ export class Runner {
     this.pendingTurnOk = false;
     this.turnCompacted = false;
     this.turnCompactRequested = false;
+    this.turnCompactPipeline = false;
     this.turnInterrupted = false;
     this._drainStoppedInTurn = false;
     this.lastRateLimit = null;
@@ -3189,6 +3198,7 @@ export class Runner {
     };
     this.turnCompacted = false;
     this.turnCompactRequested = false;
+    this.turnCompactPipeline = false;
     this.turnInterrupted = false;
     this._drainStoppedInTurn = false;
     this.stdinQueued.clear();

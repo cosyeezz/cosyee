@@ -1089,6 +1089,54 @@ describe('动态压缩与续接事件（Part C）', () => {
     expect(s2.turns[0]).toMatchObject({ local: true, status: 'understanding', statusText: '发送前先压缩上下文' });
   });
 
+  it('实时：进行中的 /compact 轮收到主线程 compact_boundary 后标记 compacted=true 并保留 meta 记录', () => {
+    const s = applyEvents(
+      initState(),
+      [
+        { type: 'cosyee_user', text: '/compact keep goal', at: 1000, origin: 'compact-request' },
+        // 子代理的 compact_boundary 不影响主轮
+        { type: 'system', subtype: 'compact_boundary', parent_tool_use_id: 'sub1', compact_metadata: { trigger: 'auto', pre_tokens: 50_000 } },
+      ],
+      1000,
+    );
+    expect(s.turns[0]!.compacted).toBeUndefined();
+
+    const s2 = applyEvents(
+      s,
+      [{ type: 'system', subtype: 'compact_boundary', uuid: 'cb1', compact_metadata: { trigger: 'manual', pre_tokens: 120_000 } }],
+      2000,
+    );
+    expect(s2.turns[0]).toMatchObject({ local: true, status: 'understanding', compacted: true });
+    expect(s2.meta.compactions).toHaveLength(1);
+    expect(s2.meta.compactions?.[0]).toMatchObject({ id: 'cb1', trigger: 'manual', pre: 120_000 });
+  });
+
+  it('历史：/compact 命令后收到 Compacted 输出且 running=true 时，最后一轮标记 compacted=true', () => {
+    const hist = fromHistory(
+      [
+        {
+          type: 'user',
+          uuid: 'u1',
+          parentUuid: null,
+          timestamp: '2026-12-01T10:00:00.000Z',
+          sessionId: 'S',
+          message: { role: 'user', content: '<command-name>/compact</command-name>\n<command-args>keep plan</command-args>' },
+        },
+        {
+          type: 'user',
+          uuid: 'u2',
+          parentUuid: 'u1',
+          timestamp: '2026-12-01T10:00:05.000Z',
+          sessionId: 'S',
+          message: { role: 'user', content: '<local-command-stdout>Compacted </local-command-stdout>' },
+        },
+      ],
+      { running: true },
+    );
+    expect(hist.turns).toHaveLength(1);
+    expect(hist.turns[0]).toMatchObject({ local: true, userText: '/compact keep plan', status: 'understanding', compacted: true });
+  });
+
   it('cosyee_user origin=idle-check 以及历史回放中以看门狗开头的消息标为 note=idle-check', () => {
     const text = '【缓存即将过期】会话已空闲约 50 分钟';
     const live = applyEvents(initState(), [{ type: 'cosyee_user', text, at: 1000, origin: 'idle-check', source: 'system' }], 1000);

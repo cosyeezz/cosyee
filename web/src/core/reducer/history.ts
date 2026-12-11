@@ -285,6 +285,15 @@ function processEntries(
           if (!ctx.cur && text.trim()) openTurn(ctx, text, at);
           break;
         }
+        if (
+          ctx.cur &&
+          ctx.cur.turn.local === true &&
+          /^\/compact(?:\s|$)/i.test(ctx.cur.turn.userText.trim()) &&
+          /^\s*<local-command-stdout>\s*Compacted/.test(text)
+        ) {
+          ctx.cur.turn.compacted = true;
+          break;
+        }
         const real = realUserText(text);
         if (real !== null) {
           const userId = str(raw.uuid) || undefined;

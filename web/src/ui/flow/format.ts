@@ -260,11 +260,17 @@ export function getLiveText(turn: Pick<Turn, 'answer' | 'steps' | 'status'>, exp
   return '';
 }
 
-/** 进行中的 /compact 轮（模型请求压缩、发送前压缩或手动 /compact） */
-export function isActiveCompactTurn(turn: Pick<Turn, 'local' | 'status' | 'userText'>): boolean {
+/** 进行中的 /compact 轮（模型请求压缩、发送前压缩或手动 /compact）；压缩已完成或本轮已有模型内容时不再视作压缩占位 */
+export function isActiveCompactTurn(
+  turn: Pick<Turn, 'local' | 'status' | 'userText'> & Partial<Pick<Turn, 'compacted' | 'steps' | 'answer' | 'subagents'>>,
+): boolean {
   return (
     turn.local === true &&
     isTurnActive(turn) &&
+    !turn.compacted &&
+    !turn.steps?.length &&
+    !turn.answer &&
+    !turn.subagents?.length &&
     /^\/compact(?:\s|$)/i.test(turn.userText.trim())
   );
 }
@@ -279,13 +285,21 @@ export function compactTurnLabel(turn: Pick<Turn, 'statusText'>): string {
  * 且确认没有产生任何模型内容。带内容、进行中的压缩轮、以及续接系统提示轮一律不隐藏。
  */
 export function isHiddenTurn(
-  turn: Pick<Turn, 'local' | 'steps' | 'answer' | 'subagents' | 'skills'> & Partial<Pick<Turn, 'status' | 'userText' | 'note'>>,
+  turn: Pick<Turn, 'local' | 'steps' | 'answer' | 'subagents' | 'skills'> & Partial<Pick<Turn, 'status' | 'userText' | 'note' | 'compacted'>>,
 ): boolean {
   if (turn.note === 'continue') return false;
   if (
     turn.status !== undefined &&
     turn.userText !== undefined &&
-    isActiveCompactTurn({ local: turn.local, status: turn.status, userText: turn.userText })
+    isActiveCompactTurn({
+      local: turn.local,
+      status: turn.status,
+      userText: turn.userText,
+      compacted: turn.compacted,
+      steps: turn.steps,
+      answer: turn.answer,
+      subagents: turn.subagents,
+    })
   ) {
     return false;
   }

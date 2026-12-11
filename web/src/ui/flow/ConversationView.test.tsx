@@ -272,6 +272,32 @@ describe('ConversationView：模型切换与上下文压缩分隔提示', () => 
     expect(host!.textContent).toContain('继续处理');
   });
 
+  it('进行中的压缩轮已 compacted 或已有 steps 时不再显示「正在压缩上下文…」，未完成的仍显示', async () => {
+    const turns = [
+      makeTurn('t0', { local: true, userText: '/compact', status: 'running', statusText: '正在压缩上下文…', compacted: true, answer: '' }),
+      makeTurn('t1', {
+        local: true,
+        userText: '/compact focus',
+        status: 'running',
+        statusText: '正在压缩上下文…',
+        steps: [{ kind: 'text', text: '后台任务完成后继续输出' }],
+        answer: '',
+      }),
+      makeTurn('t2', { local: true, userText: '/compact', status: 'understanding', statusText: '正在压缩上下文…', answer: '' }),
+    ];
+    await mount({ turns });
+
+    const compacting = Array.from(host!.querySelectorAll('[data-kind="compacting"]')).map((el) => el.textContent);
+    expect(compacting).toEqual(['正在压缩上下文…']);
+    // t0 已 compacted 且无内容 → 被隐藏
+    expect(host!.querySelector('[data-turn-id="t0"]')).toBeNull();
+    // t1 已有 steps → 按普通轮渲染且无用户气泡
+    expect(host!.querySelector('[data-turn-id="t1"] .cz-flow__turn')).not.toBeNull();
+    expect(host!.querySelectorAll('.cz-flow__bubble')).toHaveLength(0);
+    // t2 未完成且无内容 → 仍显示压缩占位
+    expect(host!.querySelector('[data-turn-id="t2"] [data-kind="compacting"]')?.textContent).toBe('正在压缩上下文…');
+  });
+
   it('idle-check 轮渲染成分隔线而非用户气泡，模型的回答照常显示', async () => {
     const turns = [
       makeTurn('t0', { userText: '正常问题', answer: '正常回答' }),

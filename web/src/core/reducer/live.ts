@@ -210,7 +210,16 @@ function applySystem(s: ConvState, e: Record<string, unknown>, now: number): Con
       // 会话压缩：只记主线程（子代理自己的压缩不算）
       if (e.parent_tool_use_id) return s;
       const meta = recordCompact(s.meta, e, (s.turnOffset ?? 0) + Math.max(0, s.turns.length - 1), now);
-      return meta === s.meta ? s : { ...s, meta };
+      const next = meta === s.meta ? s : { ...s, meta };
+      const last = next.turns[next.turns.length - 1];
+      if (last && last.local === true && isActive(last) && !last.compacted && /^\/compact(?:\s|$)/i.test(last.userText.trim())) {
+        const d = openDraft(next, now);
+        if (d) {
+          d.turn.compacted = true;
+          return commit(next, d);
+        }
+      }
+      return next;
     }
     case 'background_tasks_changed': {
       const d = openDraft(s, now);

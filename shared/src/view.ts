@@ -133,6 +133,8 @@ export interface Turn {
    * 仍然建一轮（后续事件落在它上面，不污染上一轮），但确认没有任何模型内容时整轮不渲染（见 web 的 isHiddenTurn）。
    */
   local?: boolean;
+  /** 本地 /compact 轮的压缩已完成（收到 compact_boundary / Compacted 输出）；轮可能因等后台任务仍未结束，但不再显示「正在压缩」 */
+  compacted?: true;
   /** continue = 压缩后宿主自动发出的续接消息；idle-check = 闲置预压缩的看门狗消息：都渲染成系统提示，不显示成用户气泡 */
   note?: 'continue' | 'idle-check';
   /** 用户消息正文（标签处为占位名，例如「比较 file1 和 folder1」） */

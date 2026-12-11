@@ -16,6 +16,7 @@ import {
   formatStamp,
   getLiveText,
   getStatusLine,
+  isActiveCompactTurn,
   isHiddenTurn,
   latestTextLine,
   plainFirstLine,
@@ -369,6 +370,18 @@ describe('isHiddenTurn', () => {
     expect(isHiddenTurn({ ...local, answer: '文字' })).toBe(false);
     expect(isHiddenTurn({ ...local, steps: [{ kind: 'text', text: 'x' }] })).toBe(false);
     expect(isHiddenTurn({ ...local, skills: [{ id: 'k', name: 's', source: 'user', status: 'loaded', afterStep: 0 }] })).toBe(false);
+  });
+  it('进行中的 /compact 轮：未完成且无内容时显示占位，已 compacted 且无内容时隐藏，已有内容时按普通轮显示', () => {
+    const activeCompact = { ...baseTurn, local: true as const, userText: '/compact', status: 'running' as const, answer: '' };
+    expect(isActiveCompactTurn(activeCompact)).toBe(true);
+    expect(isHiddenTurn(activeCompact)).toBe(false);
+
+    expect(isActiveCompactTurn({ ...activeCompact, compacted: true })).toBe(false);
+    expect(isHiddenTurn({ ...activeCompact, compacted: true })).toBe(true);
+
+    const withStep = { ...activeCompact, steps: [{ kind: 'text' as const, text: '续轮内容' }] };
+    expect(isActiveCompactTurn(withStep)).toBe(false);
+    expect(isHiddenTurn(withStep)).toBe(false);
   });
 });
 

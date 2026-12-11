@@ -856,4 +856,145 @@ describe('动态压缩流水线（Step 6）', () => {
     expect(mgr.announced.size).toBe(0);
     expect(mgr.compactFlows.size).toBe(0);
   }, 15_000);
+
+  describe('有运行中后台委派时的 /compact 收尾', () => {
+    it('request flow：有后台委派时，/compact 轮不进 limbo，收尾并自动发出续接消息', async () => {
+      const env = (active = setup());
+      const sid = randomUUID();
+      const mgr = env.manager as unknown as {
+        jobsFor(id: string): { hasBackground(): boolean };
+        runners: Map<string, Runner>;
+      };
+      vi.spyOn(mgr.jobsFor(sid), 'hasBackground').mockReturnValue(true);
+
+      env.manager.handle(env.client, {
+        t: 'send',
+        sessionId: sid,
+        cwd: env.cwd,
+        isNew: true,
+        text: 'TRIGGER_REQUEST_COMPACT',
+        config: CFG,
+        id: randomUUID(),
+      });
+
+      await vi.waitFor(() => {
+        expect(env.userLogs().map((u) => u.text)).toEqual([
+          'TRIGGER_REQUEST_COMPACT',
+          '/compact keep plan\nnext: step B',
+          AUTO_CONTINUE_TEXT,
+        ]);
+      }, { timeout: 4_000 });
+
+      const evs = userEvents(env.msgs, sid);
+      expect(evs.map((e) => ({ text: e.text, origin: e.origin }))).toEqual([
+        { text: 'TRIGGER_REQUEST_COMPACT', origin: undefined },
+        { text: '/compact keep plan\nnext: step B', origin: 'compact-request' },
+        { text: AUTO_CONTINUE_TEXT, origin: 'continue' },
+      ]);
+      // 续接轮接棒等待后台委派
+      await vi.waitFor(() => {
+        expect((mgr.runners.get(sid) as unknown as { limbo: boolean })?.limbo).toBe(true);
+      }, { timeout: 4_000 });
+      expect(mgr.runners.get(sid)?.status).toBe('running');
+    }, 15_000);
+
+    it('presend flow：有后台委派时，/compact 轮收尾后立即投递暂存的用户消息', async () => {
+      const env = (active = setup());
+      const sid = randomUUID();
+      const mgr = env.manager as unknown as {
+        contextCache: Map<string, ContextUsage>;
+        advisorFor(id: string): { observeAssistant(u: Record<string, unknown>): void };
+        jobsFor(id: string): { hasBackground(): boolean };
+      };
+      vi.spyOn(mgr.jobsFor(sid), 'hasBackground').mockReturnValue(true);
+      mgr.contextCache.set(sid, makeContextUsage(100_000, 200_000));
+      mgr.advisorFor(sid).observeAssistant({ input_tokens: 75_000 });
+      env.now += 6 * 60 * 1000;
+
+      const heldId = randomUUID();
+      env.manager.handle(env.client, {
+        t: 'send',
+        sessionId: sid,
+        cwd: env.cwd,
+        isNew: true,
+        text: '后台委派运行中也要投递',
+        config: CFG,
+        id: heldId,
+      });
+
+      await vi.waitFor(() => {
+        expect(env.userLogs().map((u) => u.text)).toEqual(['/compact', '后台委派运行中也要投递']);
+      }, { timeout: 4_000 });
+      expect(env.userLogs()[1]!.uuid).toBe(heldId);
+      expect(queueSnapshots(env.msgs, sid).at(-1)).toEqual([]);
+    }, 15_000);
+
+    it('手动 /compact（无 origin）在有后台委派时也能正常收尾回 idle', async () => {
+      const env = (active = setup());
+      const sid = randomUUID();
+      const mgr = env.manager as unknown as {
+        jobsFor(id: string): { hasBackground(): boolean };
+        runners: Map<string, Runner>;
+      };
+      vi.spyOn(mgr.jobsFor(sid), 'hasBackground').mockReturnValue(true);
+
+      // fresh 分支手动 /compact
+      env.manager.handle(env.client, {
+        t: 'send',
+        sessionId: sid,
+        cwd: env.cwd,
+        isNew: true,
+        text: '/compact focus manually',
+        config: CFG,
+        id: randomUUID(),
+      });
+
+      await vi.waitFor(() => {
+        expect(env.userLogs().map((u) => u.text)).toEqual(['/compact focus manually']);
+        expect(mgr.runners.get(sid)?.status).toBe('idle');
+      }, { timeout: 4_000 });
+
+      // idle 分支再次手动 /compact
+      env.manager.handle(env.client, {
+        t: 'send',
+        sessionId: sid,
+        cwd: env.cwd,
+        isNew: false,
+        text: '  /compact',
+        config: CFG,
+        id: randomUUID(),
+      });
+
+      await vi.waitFor(() => {
+        expect(env.userLogs().map((u) => u.text)).toEqual(['/compact focus manually', '  /compact']);
+        expect(mgr.runners.get(sid)?.status).toBe('idle');
+      }, { timeout: 4_000 });
+    }, 15_000);
+
+    it('对照：普通轮有后台委派时仍进入 limbo 不回 idle', async () => {
+      const env = (active = setup());
+      const sid = randomUUID();
+      const mgr = env.manager as unknown as {
+        jobsFor(id: string): { hasBackground(): boolean };
+        runners: Map<string, Runner>;
+      };
+      vi.spyOn(mgr.jobsFor(sid), 'hasBackground').mockReturnValue(true);
+
+      env.manager.handle(env.client, {
+        t: 'send',
+        sessionId: sid,
+        cwd: env.cwd,
+        isNew: true,
+        text: 'normal turn with delegate',
+        config: CFG,
+        id: randomUUID(),
+      });
+
+      await vi.waitFor(() => {
+        expect(env.userLogs().map((u) => u.text)).toEqual(['normal turn with delegate']);
+        expect((mgr.runners.get(sid) as unknown as { limbo: boolean })?.limbo).toBe(true);
+      }, { timeout: 4_000 });
+      expect(mgr.runners.get(sid)?.status).toBe('running');
+    }, 15_000);
+  });
 });
