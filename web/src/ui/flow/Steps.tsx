@@ -8,8 +8,9 @@ import { toolIconName } from './toolIcon';
 import { toolLabel } from '../../core/reducer/util';
 import { useFiles } from '../files/FileContext';
 import { useFlowMeta } from './flowContext';
-import { describeToolInput, parseAskAnswers, parseAskQuestions, planOf, planVerdict, toolContentToText, toolFilePath, toolLine, truncateText } from './format';
+import { describeToolInput, parseAskAnswers, parseAskQuestions, toolContentToText, toolFilePath, toolLine, truncateText } from './format';
 import { hasThinkingText, thinkingFirstLine, thinkingTokensLabel } from './thinking';
+import { isPromptToolStep, PromptBlock, resolvePromptStep } from '../prompt/PromptBlock';
 import './flow.css';
 
 const OUTPUT_LIMIT = 2000;
@@ -153,27 +154,48 @@ function AskBody({ step, output, turnActive }: { step: ToolStep; output: string;
   );
 }
 
-/** ExitPlanMode 展开区：计划用 Markdown 渲染，结果压成一行状态 */
-function PlanBody({ step, output, turnActive, handedOff }: { step: ToolStep; output: string; turnActive: boolean; handedOff?: boolean }) {
-  const plan = planOf(step.input);
-  const verdict = step.result && !handedOff ? planVerdict(output, !!step.result.isError) : null;
+/** confirm_intent / ExitPlanMode 流内块：待处理始终展开并流光；已处理时最后一轮展开、非最后一轮默认折叠 */
+const PromptStepBlock = memo(function PromptStepBlock({
+  step,
+  turnActive,
+  isLastTurn,
+  forceOpen,
+}: {
+  step: ToolStep;
+  turnActive: boolean;
+  isLastTurn: boolean;
+  forceOpen?: boolean;
+}) {
+  const flowMeta = useFlowMeta();
+  const resolved = resolvePromptStep(step, {
+    pendingPrompts: flowMeta.pendingPrompts,
+    planHandoffs: flowMeta.planHandoffs,
+    planBrief: flowMeta.planBrief,
+    turnActive,
+  });
+  const pending = resolved.status === 'pending' || resolved.status === 'stale';
+  const [userFolded, setUserFolded] = useState<boolean | null>(() => (forceOpen ? false : null));
+  const folded = pending ? false : (userFolded ?? !isLastTurn);
+  const toggle = pending ? undefined : () => setUserFolded((v) => !(v ?? !isLastTurn));
   return (
-    <div className="cz-flow__tool-body cz-flow__plan">
-      {plan ? <Markdown text={plan} className="cz-flow__md--small" /> : <div className="cz-flow__io-empty">（空）</div>}
-      <div className={`cz-flow__plan-status${verdict && !verdict.approved ? ' is-no' : ''}`}>
-        {handedOff ? '已转新会话执行' : verdict ? (verdict.approved ? '已批准' : `未批准${verdict.feedback ? `：${verdict.feedback}` : ''}`) : step.result ? '（无结果）' : turnActive ? '等待批准…' : '（无结果）'}
-      </div>
-    </div>
+    <PromptBlock
+      kind={resolved.kind}
+      status={resolved.status}
+      text={resolved.text}
+      note={resolved.note}
+      planFilePath={resolved.planFilePath}
+      folded={folded}
+      onToggle={toggle}
+      toolUseId={step.id}
+      promptId={resolved.pendingPrompt?.id}
+    />
   );
-}
+});
 
 const ToolRow = memo(function ToolRow({ step, turnActive }: { step: ToolStep; turnActive: boolean }) {
   const [open, setOpen] = useState(false);
-  const flowMeta = useFlowMeta();
-  const handoff = step.name === 'ExitPlanMode' ? flowMeta.planHandoffs?.find((h) => h.toolUseId === step.id) : undefined;
-  // 转新会话执行时原会话被中断，工具结果是 error，但这是转交的正常结果，不按失败显示
-  const isError = !!step.result?.isError && !handoff;
-  const running = !!step.streaming || (!step.result && turnActive && !handoff);
+  const isError = !!step.result?.isError;
+  const running = !!step.streaming || (!step.result && turnActive);
   const input = useMemo(() => (open ? describeToolInput(step) : null), [open, step]);
   const output = useMemo(() => (open && step.result ? toolContentToText(step.result.content) : ''), [open, step.result]);
   const files = useFiles();
@@ -183,7 +205,7 @@ const ToolRow = memo(function ToolRow({ step, turnActive }: { step: ToolStep; tu
   const prefix = `${label}: `;
   const pathLabel = step.summary?.startsWith(prefix) && step.summary.length > prefix.length ? step.summary.slice(prefix.length) : filePath;
   const line = toolLine(step);
-  const interactive = step.name === 'AskUserQuestion' || step.name === 'ExitPlanMode';
+  const interactive = step.name === 'AskUserQuestion';
   const toggle = () => setOpen((v) => !v);
   const icon = <Icon name={toolIconName(step.name, isError)} size={16} running={running} className="cz-flow__tool-icon" />;
   return (
@@ -217,7 +239,7 @@ const ToolRow = memo(function ToolRow({ step, turnActive }: { step: ToolStep; tu
           {isError && <span className="cz-flow__badge">失败</span>}
         </button>
       )}
-      {open && interactive && (step.name === 'AskUserQuestion' ? <AskBody step={step} output={output} turnActive={turnActive} /> : <PlanBody step={step} output={output} turnActive={turnActive} handedOff={!!handoff} />)}
+      {open && interactive && <AskBody step={step} output={output} turnActive={turnActive} />}
       {open && !interactive && input && (
         <div className="cz-flow__tool-body">
           <div className="cz-flow__io-label">输入</div>
@@ -238,13 +260,26 @@ const ToolRow = memo(function ToolRow({ step, turnActive }: { step: ToolStep; tu
   );
 });
 
-export const StepView = memo(function StepView({ step, turnActive }: { step: Step; turnActive: boolean }) {
+export const StepView = memo(function StepView({
+  step,
+  turnActive,
+  isLastTurn = true,
+  forceOpenPromptId,
+}: {
+  step: Step;
+  turnActive: boolean;
+  isLastTurn?: boolean;
+  forceOpenPromptId?: string | null;
+}) {
   switch (step.kind) {
     case 'thinking':
       return <ThinkingRow step={step} />;
     case 'text':
       return <TextRow step={step} />;
     case 'tool':
+      if (isPromptToolStep(step)) {
+        return <PromptStepBlock step={step} turnActive={turnActive} isLastTurn={isLastTurn} forceOpen={step.id === forceOpenPromptId} />;
+      }
       return <ToolRow step={step} turnActive={turnActive} />;
   }
 });

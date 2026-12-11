@@ -119,14 +119,16 @@
 :root[data-motion="reduce"] .cz-flow__zoom { transition: none; }
 /* 从上下文面板（花费图）跳过来：这一轮的用户消息短暂描一圈强调色；计划定位跳到工具行同样高亮 */
 .cz-flow__item.is-flash .cz-flow__bubble,
-.cz-flow__tool.is-flash { animation: cz-flow-flash 1400ms var(--ease-out); }
+.cz-flow__tool.is-flash,
+.cz-prompt-block.is-flash { animation: cz-flow-flash 1400ms var(--ease-out); }
 .cz-flow__tool.is-flash { border-radius: var(--r-sm); }
 @keyframes cz-flow-flash {
   0%, 40% { box-shadow: 0 0 0 2px var(--accent); }
   100% { box-shadow: 0 0 0 2px transparent; }
 }
 :root[data-motion="reduce"] .cz-flow__item.is-flash .cz-flow__bubble,
-:root[data-motion="reduce"] .cz-flow__tool.is-flash { animation: none; background: var(--focus-fill); }
+:root[data-motion="reduce"] .cz-flow__tool.is-flash,
+:root[data-motion="reduce"] .cz-prompt-block.is-flash { animation: none; background: var(--focus-fill); }
 
 /* ---------- 用户消息 ---------- */
 .cz-flow__user {

@@ -7,6 +7,7 @@ import { SessionDock } from '../ui/flow/SessionDock';
 import { SubagentOverlay } from '../ui/flow/SubagentOverlay';
 import { Composer, type ComposerHandle } from '../ui/composer/Composer';
 import { PromptPanel } from '../ui/prompt/PromptPanel';
+import { PromptBar } from '../ui/prompt/PromptBar';
 import { FilesContext, type FilesApi, type ImageOpenRequest } from '../ui/files/FileContext';
 import { FlowMetaContext, type FlowMeta } from '../ui/flow/flowContext';
 import { FilePreview } from '../ui/files/FilePreview';
@@ -687,17 +688,28 @@ export default function FlowDev() {
       </div>
       <div style={{ maxWidth: 'var(--content-max)', width: '100%', margin: '0 auto', padding: '0 var(--sp-4) var(--sp-3)', boxSizing: 'border-box', display: 'flex', flexDirection: 'column', gap: 'var(--sp-2)' }}>
         <SessionDock turns={viewTurns} sessionKey="dev" onOpenSubagent={onOpen} />
-        <PromptPanel
-          items={prompts}
-          onReply={(_id, reply) => {
-            setRecoveryLog(`已回应卡片：${reply.kind}`);
-            setPromptPreset('none');
-          }}
-          onHandoff={async () => {
-            setRecoveryLog('已触发新会话执行');
-            setPromptPreset('none');
-          }}
-        />
+        {prompts[0] && (prompts[0].kind === 'plan' || prompts[0].kind === 'intent') ? (
+          <PromptBar
+            prompt={prompts[0]}
+            more={prompts.length - 1}
+            onReply={(_id, reply) => {
+              setRecoveryLog(`已回应卡片：${reply.kind}`);
+              setPromptPreset('none');
+            }}
+            onHandoff={async () => {
+              setRecoveryLog('已触发新会话执行');
+              setPromptPreset('none');
+            }}
+          />
+        ) : (
+          <PromptPanel
+            items={prompts}
+            onReply={(_id, reply) => {
+              setRecoveryLog(`已回应卡片：${reply.kind}`);
+              setPromptPreset('none');
+            }}
+          />
+        )}
         <Composer
           ref={composerRef}
           running={false}

@@ -15,6 +15,7 @@ export interface PlanRecord {
   status: PlanStatus;
   at: number;
   handoffTo?: string;
+  auto?: boolean;
 }
 
 export const MAX_PLAN_SESSIONS = 2000;
@@ -919,6 +920,7 @@ function sanitize(raw: unknown): PersistedState {
         };
         if (typeof r.toolUseId === 'string' && r.toolUseId.length > 0) rec.toolUseId = r.toolUseId;
         if (typeof r.handoffTo === 'string' && isSafeId(r.handoffTo)) rec.handoffTo = r.handoffTo;
+        if (r.auto === true) rec.auto = true;
         list.push(rec);
       }
       if (list.length > 0) s.plans[sid] = list.slice(-20);

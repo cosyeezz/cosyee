@@ -147,6 +147,7 @@ const TurnItem = memo(function TurnItem({
   dividers,
   replies,
   onJumpSource,
+  isLast,
 }: {
   group: TurnGroup;
   /** 组里每条用户消息（含插话）各自的分支回调；不传或返回 undefined 则不显示分支按钮 */
@@ -163,6 +164,7 @@ const TurnItem = memo(function TurnItem({
   stopHandoff?: StopHandoff | null;
   replies?: ReplyMap;
   onJumpSource?: (source: ReplySource) => void;
+  isLast: boolean;
 }) {
   const flowMeta = useFlowMeta();
   const { parts, turn } = group;
@@ -220,7 +222,7 @@ const TurnItem = memo(function TurnItem({
           />
         ),
       )}
-      <TurnView turn={displayTurn} dividers={dividers} onForkAfter={onForkAfter} />
+      <TurnView turn={displayTurn} dividers={dividers} onForkAfter={onForkAfter} isLast={isLast} />
       {showStop && stop && <StopNotice stop={stop} onRetryNow={onRetryNow} onRetryCancel={onRetryCancel} onHandoff={stopHandoff?.onOpen} onHandoffNow={stopHandoff?.onRunNow} onSwitchNow={stopHandoff?.onSwitchNow} onResetAction={stopHandoff?.onResetAction} handoffSummary={stopHandoff?.summary} switchSummary={stopHandoff?.switchSummary} />}
     </section>
   );
@@ -585,6 +587,7 @@ export function ConversationView({
                   dividers={inlineFor(g.turn.id, placedDividers.inGroup[i])}
                   replies={replies}
                   onJumpSource={onJumpSource}
+                  isLast={isLast}
                 />
                 {after && after.length > 0 && after.map((d) => <FlowDivider key={d.key} item={d} />)}
               </Fragment>

@@ -22,6 +22,7 @@ import { buildSttContext } from '../core/speech/sttStream';
 import { CallBar } from '../ui/call/CallBar';
 import { applyServerMode, resolveSessionConfig } from '../core/sessionConfig';
 import { createPromptReplyTracker } from '../core/promptReply';
+import { wantPromptAutoHold } from '../ui/prompt/PromptBar';
 import { addQuote, type QuoteReply } from '../core/quote';
 import { uuid } from '../core/browser';
 import { readLayout, saveLayout } from '../core/layoutPrefs';
@@ -87,6 +88,7 @@ const TerminalPanel = lazyRetry(() => import('../ui/terminal/TerminalPanel').the
 const PickerDialog = lazyRetry(() => import('../ui/files/PickerDialog').then((m) => ({ default: m.PickerDialog })), 'picker-dialog');
 const EvolvePanel = lazyRetry(() => import('../ui/evolve/EvolvePanel').then((m) => ({ default: m.EvolvePanel })), 'evolve-panel');
 const PromptPanel = lazyRetry(() => import('../ui/prompt/PromptPanel').then((m) => ({ default: m.PromptPanel })), 'prompt-panel');
+const PromptBar = lazyRetry(() => import('../ui/prompt/PromptBar').then((m) => ({ default: m.PromptBar })), 'prompt-bar');
 const TwoFactorPanel = lazyRetry(() => import('../ui/twofa/TwoFactorPanel'), 'two-factor-panel');
 const CheckinPanel = lazyRetry(() => import('../ui/checkin/CheckinPanel'), 'checkin-panel');
 const TailnetPanel = lazyRetry(() => import('../ui/tailnet/TailnetPanel'), 'tailnet-panel');
@@ -1894,7 +1896,7 @@ export function MainApp() {
   const reviewPlanId = view?.prompts?.[0]?.kind === 'plan' ? view.prompts[0].id : undefined;
   // 意图确认卡待处理（队首）时，主输入框发出的内容 = 对理解的纠正
   const intentId = view?.prompts?.[0]?.kind === 'intent' ? view.prompts[0].id : undefined;
-  // 倒计时暂停：输入框有字或计划卡在选账号时请服务端暂停队首卡片的倒计时，清空 / 选完后恢复
+  // 倒计时暂停：compact 仍随输入框有字暂停；intent / plan 不再随打字暂停，只看卡内 hold（选账号 / 换账号执行中）
   const [composerEmpty, setComposerEmpty] = useState(true);
   const [promptCardHold, setPromptCardHold] = useState(false);
   const headPrompt = view?.prompts?.[0];
@@ -1902,18 +1904,23 @@ export function MainApp() {
     headPrompt && (headPrompt.kind === 'intent' || headPrompt.kind === 'plan' || headPrompt.kind === 'compact') && headPrompt.seconds
       ? headPrompt.id
       : undefined;
-  const wantHold = !composerEmpty || promptCardHold;
+  const wantHold = wantPromptAutoHold(headPrompt?.kind, composerEmpty, promptCardHold);
   const sentHold = useRef<{ id: string; hold: boolean } | null>(null);
   useEffect(() => {
     if (!sel || !countdownId || headPrompt?.kind === 'question') return;
     const last = sentHold.current;
-    const current = last?.id === countdownId ? last.hold : !!headPrompt?.held;
+    const serverCardHeld = headPrompt?.kind === 'compact' ? !!headPrompt.held : (!!headPrompt?.held && !headPrompt?.paused);
+    const current = last?.id === countdownId ? last.hold : serverCardHeld;
     if (current === wantHold) return;
     sentHold.current = { id: countdownId, hold: wantHold };
     socket.send({ t: 'prompt.hold', sessionId: sel.id, id: countdownId, hold: wantHold });
     // headPrompt.held 只在换卡时读一次初值，之后以本端发出的为准，避免和服务端回推互相打架
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sel?.id, countdownId, wantHold]);
+  const onPromptPauseToggle = useCallback((id: string, paused: boolean) => {
+    if (!sel) return;
+    socket.send({ t: 'prompt.hold', sessionId: sel.id, id, hold: paused, manual: true });
+  }, [sel]);
   const onSend = useCallback((text: string, _attachments: Attachment[], mode?: QueueMode, replyTo?: ReplySource[]) => {
     if (reviewPlanId && sel) {
       const feedback = text.trim();
@@ -3069,8 +3076,26 @@ export function MainApp() {
     };
   }, [selId, selDir, openPreview, openImage, flash, remote, boot?.platform]);
 
+  const onLocatePrompt = useCallback((p: { id: string; toolUseId?: string }) => {
+    if (p.toolUseId) {
+      scrollAndFlashTool(p.toolUseId);
+      return;
+    }
+    const el = document.querySelector<HTMLElement>(`.cz-app__flow [data-prompt-id="${CSS.escape(p.id)}"]`);
+    el?.scrollIntoView({ block: 'start', behavior: scrollBehavior() });
+  }, [scrollAndFlashTool]);
+
   // 技能 / MCP 面板用：MCP 服务器名（解析 mcp__ 工具名）
   const mcpKey = JSON.stringify(meta?.mcpServers?.map((m) => m.name) ?? []);
+  const pendingPrompts = useMemo(() => {
+    const list = view?.prompts;
+    if (!list?.length) return undefined;
+    const m = new Map<string, PendingPrompt>();
+    for (const p of list) {
+      if ((p.kind === 'intent' || p.kind === 'plan') && p.toolUseId) m.set(p.toolUseId, p);
+    }
+    return m.size > 0 ? m : undefined;
+  }, [view?.prompts]);
   const flowMeta = useMemo<FlowMeta>(
     () => ({
       mcpServers: JSON.parse(mcpKey) as string[],
@@ -3079,6 +3104,8 @@ export function MainApp() {
       pricing,
       delegates: view?.delegates ?? NO_JOBS,
       planHandoffs: current?.planHandoffs,
+      planBrief: current?.plan,
+      pendingPrompts,
       planFrom: current?.planFrom,
       peer: current?.peer,
       sessionId: current?.id,
@@ -3086,7 +3113,7 @@ export function MainApp() {
       onJumpSession,
       focusTool,
     }),
-    [mcpKey, subagents?.config, pricing, view?.delegates, current?.planHandoffs, current?.planFrom, current?.peer, current?.id, findSession, onJumpSession, focusTool],
+    [mcpKey, subagents?.config, pricing, view?.delegates, current?.planHandoffs, current?.plan, pendingPrompts, current?.planFrom, current?.peer, current?.id, findSession, onJumpSession, focusTool],
   );
 
   // 输入框是浮在会话流上的磨砂卡片：量出它的高度，会话流底部按 --composer-h 让出位置
@@ -3313,16 +3340,25 @@ export function MainApp() {
       {!wsConnected && <div className="cz-app__notice cz-app__notice--warn" role="status">连接已断开，正在重连…</div>}
       {notice && <div className="cz-app__notice" role="status">{notice}</div>}
       <div className="cz-app__composer" ref={composerWrapRef}>
-        {/* 首次出现待处理请求后再加载并保持挂载，空了以后自己先播完退场再消失 */}
+        {/* 首次出现待处理请求后再加载并保持挂载：intent / plan 走操作条 PromptBar，question / compact 走弹窗卡 PromptPanel */}
         {promptLoaded && (
           <Suspense fallback={null}>
+            {headPrompt && (headPrompt.kind === 'intent' || headPrompt.kind === 'plan') && (
+              <PromptBar
+                prompt={headPrompt}
+                more={(view?.prompts?.length ?? 1) - 1}
+                onReply={onPromptReply}
+                onPauseToggle={onPromptPauseToggle}
+                onLocate={onLocatePrompt}
+                onHandoff={onPlanHandoff}
+                accountMenu={acctUi.planAccounts}
+                onSwitchApprove={onPlanSwitchApprove}
+                onCardHold={setPromptCardHold}
+              />
+            )}
             <PromptPanel
-              items={view?.prompts ?? NO_PROMPTS}
+              items={headPrompt && (headPrompt.kind === 'intent' || headPrompt.kind === 'plan') ? NO_PROMPTS : (view?.prompts ?? NO_PROMPTS)}
               onReply={onPromptReply}
-              onHandoff={onPlanHandoff}
-              accountMenu={acctUi.planAccounts}
-              onSwitchApprove={onPlanSwitchApprove}
-              onCardHold={setPromptCardHold}
             />
           </Suspense>
         )}

@@ -337,7 +337,7 @@ export type PeerTurnEvent =
 export type PeerTurnListener = (sessionId: string, ev: PeerTurnEvent) => void;
 
 export interface PlanStore {
-  upsert(sessionId: string, rec: { promptId: string; toolUseId?: string; status: PlanStatus; at: number; handoffTo?: string }): void;
+  upsert(sessionId: string, rec: { promptId: string; toolUseId?: string; status: PlanStatus; at: number; handoffTo?: string; auto?: boolean }): void;
   get(sessionId: string, promptId: string): PlanRecord | undefined;
   setOrigin(newId: string, origin: { sessionId: string; toolUseId?: string }): void;
   /** 交给新会话新建的会话：记 新会话 → 原会话 */
@@ -1529,8 +1529,9 @@ export class Manager {
           this.requireId(msg.sessionId);
           if (typeof msg.id !== 'string' || !msg.id) throw new Error('请求 id 不合法');
           if (typeof msg.hold !== 'boolean') throw new Error('hold 不合法');
+          if (msg.manual !== undefined && typeof msg.manual !== 'boolean') throw new Error('manual 不合法');
           if (!this.holdCompactPrompt(msg.sessionId, msg.id, msg.hold)) {
-            this.runners.get(msg.sessionId)?.holdPrompt(msg.id, msg.hold);
+            this.runners.get(msg.sessionId)?.holdPrompt(msg.id, msg.hold, msg.manual === true);
           }
           break;
         case 'delegate.stop':
@@ -3659,16 +3660,7 @@ export class Manager {
         onQueue: (items) => this.emitQueue(id, items),
         onPrompts: (items) => this.emitPrompts(id, items),
         onDecisions: (items) => this.emit(id, { t: 'decisions', sessionId: id, items }),
-        onPlanAutoApproved: (promptId, toolUseId) => {
-          this.plans?.upsert(id, {
-            promptId,
-            ...(toolUseId ? { toolUseId } : {}),
-            status: 'approved',
-            at: this.now(),
-          });
-          const cwdOfSession = this.cwdOf.get(id) ?? this.runners.get(id)?.cwd;
-          if (cwdOfSession) this.changed(cwdOfSession);
-        },
+        onPlanAutoApproved: (promptId, toolUseId) => this.recordPlanAutoApproved(id, promptId, toolUseId),
         onMode: (permissionMode) => {
           const other = this.runners.get(id);
           if (other && other !== runner) return;
@@ -5573,6 +5565,18 @@ export class Manager {
     } finally {
       this.retrying.delete(id);
     }
+  }
+
+  private recordPlanAutoApproved(id: string, promptId: string, toolUseId?: string): void {
+    this.plans?.upsert(id, {
+      promptId,
+      ...(toolUseId ? { toolUseId } : {}),
+      status: 'approved',
+      auto: true,
+      at: this.now(),
+    });
+    const cwdOfSession = this.cwdOf.get(id) ?? this.runners.get(id)?.cwd;
+    if (cwdOfSession) this.changed(cwdOfSession);
   }
 
   // ───────────── 关闭 ─────────────

@@ -513,6 +513,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
             status: last.status,
             ...(last.toolUseId ? { toolUseId: last.toolUseId } : {}),
             ...(last.handoffTo ? { handoffTo: last.handoffTo } : {}),
+            ...(last.auto ? { auto: true } : {}),
             at: last.at,
           }
         : undefined;
@@ -1039,6 +1040,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
           status: rec.status,
           at: rec.at,
           ...(rec.handoffTo ? { handoffTo: rec.handoffTo } : {}),
+          ...(rec.auto ? { auto: true } : {}),
         };
         if (idx >= 0) {
           next[idx] = {

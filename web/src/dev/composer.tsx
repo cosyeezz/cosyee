@@ -5,14 +5,14 @@ import '../styles/tokens.css';
 import { parseUserText } from '../core/composer';
 import { addQuote, type QuoteReply } from '../core/quote';
 import { Composer, type ComposerHandle } from '../ui/composer/Composer';
-import { PromptPanel } from '../ui/prompt/PromptPanel';
+import { PromptBar, type InlinePrompt } from '../ui/prompt/PromptBar';
 import {
   MOCK_SKILLS, MOCK_SLASH_COMMANDS, mockPick, mockPreviewInfo, mockPreviewRawUrl, mockUpload,
 } from '../mock/composer';
 
 interface Sent { text: string; attachments: Attachment[] }
 
-const PLAN: PendingPrompt = {
+const PLAN: InlinePrompt = {
   kind: 'plan', id: 'dev-plan', at: 0, planFilePath: 'C:/Users/me/.claude/plans/demo-plan.md',
   plan: ['# 委派子代理按读写拆分', '', '## Context', '', '委派模式下新增三个按职责划分的内置类型，agent 参数必须显式填写。', '', '- 类型开关按模式分开记住', '- 去掉 API 账号的子代理模型环境变量'].join(String.fromCharCode(10)),
 };
@@ -65,7 +65,7 @@ export default function ComposerDev() {
         <div>事件日志</div>
         <pre style={pre}>{log.join('\n')}</pre>
       </div>
-      <PromptPanel items={review ? [PLAN] : []} onReply={(_id, r) => { setLog((l) => [...l.slice(-9), `prompt.reply ${JSON.stringify(r)}`]); setReview(false); }} onHandoff={async () => {}} />
+      {review && <PromptBar prompt={PLAN} onReply={(_id, r) => { setLog((l) => [...l.slice(-9), `prompt.reply ${JSON.stringify(r)}`]); setReview(false); }} onHandoff={async () => {}} />}
       <Composer
         ref={composerRef}
         planReview={review}

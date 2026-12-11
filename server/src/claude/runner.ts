@@ -658,14 +658,15 @@ export class Runner {
     string,
     (outcome: { outcome: 'confirmed' | 'timeout' | 'cancelled' } | { outcome: 'corrected'; text: string }) => void
   >();
-  /** 进行中的确认卡倒计时（intent / plan 共用） */
+  /** 进行中的确认卡倒计时（intent / plan 共用）；cardHeld（卡内选账号）与 paused（手动暂停）独立存储，任一为真即停表 */
   private promptCountdowns = new Map<
     string,
     {
       timer: ReturnType<typeof setTimeout> | null;
       remainingMs: number;
       deadline: number | null;
-      held: boolean;
+      cardHeld: boolean;
+      paused: boolean;
       onExpire: () => void;
     }
   >();
@@ -1877,19 +1878,19 @@ export class Runner {
     id: string,
     seconds: number,
     onExpire: () => void,
-  ): { seconds: number; deadline: number | null; held: boolean } {
+  ): { seconds: number; deadline: number | null; held: boolean; paused: boolean } {
     this.clearPromptCountdown(id);
-    if (seconds <= 0) return { seconds: 0, deadline: null, held: false };
+    if (seconds <= 0) return { seconds: 0, deadline: null, held: false, paused: false };
     const ms = seconds * 1000;
     const deadline = this.now() + ms;
     const timer = setTimeout(() => {
       const cur = this.promptCountdowns.get(id);
-      if (!cur || cur.held) return;
+      if (!cur || cur.cardHeld || cur.paused) return;
       this.promptCountdowns.delete(id);
       onExpire();
     }, ms);
-    this.promptCountdowns.set(id, { timer, remainingMs: ms, deadline, held: false, onExpire });
-    return { seconds, deadline, held: false };
+    this.promptCountdowns.set(id, { timer, remainingMs: ms, deadline, cardHeld: false, paused: false, onExpire });
+    return { seconds, deadline, held: false, paused: false };
   }
 
   private clearPromptCountdown(id: string): void {
@@ -1906,40 +1907,43 @@ export class Runner {
     this.promptCountdowns.clear();
   }
 
-  /** 暂停或恢复待处理确认卡（intent / plan）的倒计时；无倒计时或不存在返回 false */
-  holdPrompt(id: string, hold: boolean): boolean {
+  /** 暂停或恢复待处理确认卡（intent / plan）的倒计时；manual=true 改手动暂停，否则改卡内 hold；无倒计时或不存在返回 false */
+  holdPrompt(id: string, hold: boolean, manual = false): boolean {
     const idx = this.prompts.findIndex((p) => p.id === id && (p.kind === 'intent' || p.kind === 'plan'));
     if (idx < 0) return false;
     const entry = this.promptCountdowns.get(id);
     if (!entry) return false;
-    if (hold) {
-      if (entry.held) return true;
+    const prevHeld = entry.cardHeld || entry.paused;
+    const prevPaused = entry.paused;
+    const prevCardHeld = entry.cardHeld;
+    if (manual) entry.paused = hold;
+    else entry.cardHeld = hold;
+    if (entry.paused === prevPaused && entry.cardHeld === prevCardHeld) return true;
+    const nowHeld = entry.cardHeld || entry.paused;
+    if (!prevHeld && nowHeld) {
       if (entry.timer) clearTimeout(entry.timer);
       entry.timer = null;
       entry.remainingMs = Math.max(0, (entry.deadline ?? this.now()) - this.now());
       entry.deadline = null;
-      entry.held = true;
-      const cur = this.prompts[idx]!;
-      const next = this.prompts.slice();
-      next[idx] = { ...cur, held: true, deadline: null } as PendingPrompt;
-      this.prompts = next;
-      this.notifyPrompts();
-      return true;
+    } else if (prevHeld && !nowHeld) {
+      const ms = Math.max(0, entry.remainingMs);
+      const deadline = this.now() + ms;
+      entry.deadline = deadline;
+      entry.timer = setTimeout(() => {
+        const cur = this.promptCountdowns.get(id);
+        if (!cur || cur.cardHeld || cur.paused) return;
+        this.promptCountdowns.delete(id);
+        entry.onExpire();
+      }, ms);
     }
-    if (!entry.held) return true;
-    const ms = Math.max(0, entry.remainingMs);
-    const deadline = this.now() + ms;
-    entry.held = false;
-    entry.deadline = deadline;
-    entry.timer = setTimeout(() => {
-      const cur = this.promptCountdowns.get(id);
-      if (!cur || cur.held) return;
-      this.promptCountdowns.delete(id);
-      entry.onExpire();
-    }, ms);
     const cur = this.prompts[idx]!;
     const next = this.prompts.slice();
-    next[idx] = { ...cur, held: false, deadline } as PendingPrompt;
+    if (nowHeld) {
+      next[idx] = { ...cur, held: true, paused: entry.paused, deadline: null, remainingMs: entry.remainingMs } as PendingPrompt;
+    } else {
+      const { remainingMs: _drop, ...rest } = cur as PendingPrompt & { remainingMs?: number };
+      next[idx] = { ...rest, held: false, paused: false, deadline: entry.deadline } as PendingPrompt;
+    }
     this.prompts = next;
     this.notifyPrompts();
     return true;

@@ -1,0 +1,65 @@
+/* 会话流里的意图确认 / 计划审批块：无底色，靠边框圈出范围；待处理时一段流光沿边框绕圈 */
+.cz-prompt-block {
+  --beam-radius: var(--r-lg);
+  --beam-size: 160px;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: var(--sp-2);
+  padding: var(--sp-3) var(--sp-4) var(--sp-4);
+  border: 1px solid var(--border);
+  border-radius: var(--r-lg);
+  transition: border-color 480ms var(--ease-out);
+}
+.cz-prompt-block.is-pending { border-color: var(--beam-rest); }
+.cz-prompt-block.is-folded { padding-bottom: var(--sp-3); }
+.cz-prompt-block__beam::after { aspect-ratio: auto; height: 24px; }
+
+.cz-prompt-block__head {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  width: 100%;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text-2);
+  font: inherit;
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+.cz-prompt-block__head:disabled { cursor: default; }
+.cz-prompt-block__head:not(:disabled):hover .cz-prompt-block__title { color: var(--text); }
+.cz-prompt-block__head:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; border-radius: var(--r-xs); }
+.cz-prompt-block__title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cz-prompt-block__badge { margin-left: auto; flex: 0 0 auto; font-weight: 500; }
+.cz-prompt-block__chev { flex: 0 0 auto; color: var(--text-3); }
+
+/* 正文：会话正文字号与颜色，不限高 */
+.cz-prompt-block__md { color: var(--text); }
+
+/* 纠正 / 修改意见：块底引用一段，只出现一次 */
+.cz-prompt-block__note {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: var(--sp-1);
+  padding-left: var(--sp-3);
+  border-left: 2px solid color-mix(in srgb, var(--warn) 55%, transparent);
+}
+.cz-prompt-block__note-k { font-size: var(--fs-xs); color: var(--text-3); }
+.cz-prompt-block__note-v { font-size: var(--fs-md); color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; }
+.cz-prompt-block__path {
+  overflow: hidden;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--text-3);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+:root[data-motion="reduce"] .cz-prompt-block { transition: none; }

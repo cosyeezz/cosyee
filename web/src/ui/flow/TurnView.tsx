@@ -17,6 +17,7 @@ import { DoneIcon, ErrorIcon, OrbitIcon, StoppedIcon, WaitingIcon } from './Stat
 import { StepView } from './Steps';
 import { useFlowMeta } from './flowContext';
 import { getLiveText, getStatusLine, isTurnActive, type StatusLine } from './format';
+import { isPromptToolStep, PromptBlock, resolvePromptStep } from '../prompt/PromptBlock';
 import './flow.css';
 import './status.css';
 
@@ -126,13 +127,21 @@ export interface TurnViewProps {
   dividers?: readonly InlineDivider[];
   /** 从这条回复之后分支：stay=true 表示分支完留在当前会话 */
   onForkAfter?: (stay: boolean) => void;
+  /** 是否会话里的最后一轮（已处理的意图/计划块：最后一轮默认展开，非最后一轮默认折叠） */
+  isLast?: boolean;
 }
 
 const NO_DIVIDERS: readonly InlineDivider[] = [];
 
-export const TurnView = memo(function TurnView({ turn, dividers = NO_DIVIDERS, onForkAfter }: TurnViewProps) {
-  const [expanded, setExpanded] = useState(false);
-  const { focusTool, planHandoffs } = useFlowMeta();
+export const TurnView = memo(function TurnView({ turn, dividers = NO_DIVIDERS, onForkAfter, isLast = true }: TurnViewProps) {
+  const { focusTool, planHandoffs, planBrief, pendingPrompts } = useFlowMeta();
+  const promptSteps = useMemo(() => turn.steps.filter(isPromptToolStep), [turn.steps]);
+  const hasPendingPrompt = useMemo(
+    () => !!pendingPrompts?.size && promptSteps.some((s) => pendingPrompts.has(s.id)),
+    [pendingPrompts, promptSteps],
+  );
+  const [expanded, setExpanded] = useState(() => hasPendingPrompt);
+  const [forceOpenPromptId, setForceOpenPromptId] = useState<string | null>(null);
   const handoffs = useMemo(() => turnPlanHandoffs(turn, planHandoffs), [turn, planHandoffs]);
   const rootRef = useRef<HTMLDivElement>(null);
   const rowRef = useRef<HTMLElement>(null);
@@ -144,6 +153,9 @@ export const TurnView = memo(function TurnView({ turn, dividers = NO_DIVIDERS, o
       setExpanded(true);
     }
   }, [focusTool, turn.steps]);
+  useEffect(() => {
+    if (hasPendingPrompt) setExpanded(true);
+  }, [hasPendingPrompt]);
   const open = expandable && expanded;
   const openRef = useRef(open);
   openRef.current = open;
@@ -180,7 +192,7 @@ export const TurnView = memo(function TurnView({ turn, dividers = NO_DIVIDERS, o
           {turn.steps.map((s, i) => (
             <Fragment key={s.kind === 'tool' ? s.id : i}>
               {dividers.map((d) => (d.at === i ? <FlowDivider key={d.item.key} item={d.item} /> : null))}
-              <StepView step={s} turnActive={active} />
+              <StepView step={s} turnActive={active} isLastTurn={isLast} forceOpenPromptId={forceOpenPromptId} />
             </Fragment>
           ))}
           {dividers.map((d) => (d.at >= turn.steps.length ? <FlowDivider key={d.item.key} item={d.item} /> : null))}
@@ -190,6 +202,27 @@ export const TurnView = memo(function TurnView({ turn, dividers = NO_DIVIDERS, o
       ) : (
         dividers.map((d) => (d.item.kind === 'compact' ? null : <FlowDivider key={d.item.key} item={d.item} />))
       )}
+
+      {!open && promptSteps.map((s) => {
+        const resolved = resolvePromptStep(s, { pendingPrompts, planHandoffs, planBrief, turnActive: active });
+        return (
+          <PromptBlock
+            key={s.id}
+            kind={resolved.kind}
+            status={resolved.status}
+            text={resolved.text}
+            note={resolved.note}
+            planFilePath={resolved.planFilePath}
+            folded
+            onToggle={() => {
+              setForceOpenPromptId(s.id);
+              setExpanded(true);
+            }}
+            toolUseId={s.id}
+            promptId={resolved.pendingPrompt?.id}
+          />
+        );
+      })}
 
       {handoffs.map((h) => (
         <PlanHandoffNote key={h.toolUseId} to={h.to} />

@@ -1,0 +1,50 @@
+/* 意图确认 / 计划审批进会话流预览页布局（dev/prompt-inline.tsx，组件本身走 PromptBlock.css / PromptBar.css） */
+.pi-page {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  background: var(--bg);
+  color: var(--text);
+}
+
+/* 预览控制条：不属于设计稿 */
+.pi-ctl {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-2) var(--sp-4);
+  padding: var(--sp-2) var(--sp-4);
+  border-bottom: 1px dashed var(--border);
+  font-size: var(--fs-xs);
+}
+.pi-ctl__group { display: inline-flex; flex-wrap: wrap; gap: var(--sp-1); }
+.pi-ctl button {
+  height: var(--ctl-sm);
+  padding: 0 var(--sp-2);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  cursor: pointer;
+}
+.pi-ctl button.is-on { background: var(--bg-active); border-color: var(--border-strong); color: var(--text); }
+
+.pi-stage {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  width: min(var(--pi-w), 100%);
+  margin: 0 auto;
+  border-inline: 1px dashed var(--border);
+}
+.pi-scroll { flex: 1; min-height: 0; overflow-y: auto; }
+.pi-column { gap: var(--sp-4); }
+.pi-input {
+  width: 100%;
+  max-width: var(--content-max);
+  margin: 0 auto;
+  padding: 0 var(--sp-4) var(--sp-3);
+  box-sizing: border-box;
+}

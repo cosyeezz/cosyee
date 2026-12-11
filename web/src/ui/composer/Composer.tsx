@@ -145,7 +145,7 @@ export interface ComposerProps {
   footLeft?: ReactNode;
   /** 覆盖默认的占位提示 */
   placeholder?: string;
-  /** 计划待审批：这里输入的内容作为修改意见发出（由外部 onSend 处理）；输入框加边缘流光 + 呼吸光晕 */
+  /** 计划 / 意图待确认：这里输入的内容作为修改/纠正意见发出（由外部 onSend 处理） */
   planReview?: boolean;
   /** 输入框从空变有字、或从有字变空时通知（意图确认卡 / 计划卡据此暂停倒计时） */
   onEmptyChange?: (empty: boolean) => void;
@@ -1216,7 +1216,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         />
       )}
       <div
-        className={`cz-composer__box${disabled ? ' is-disabled' : ''}${dragging ? ' is-dragging' : ''}${props.planReview ? ' is-review' : ''}`}
+        className={`cz-composer__box${disabled ? ' is-disabled' : ''}${dragging ? ' is-dragging' : ''}`}
         onDragEnter={onDragEnter}
         onDragOver={onDragOver}
         onDragLeave={onDragLeave}
@@ -1224,9 +1224,6 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       >
         {/* 磨砂玻璃底（单独一层） */}
         <span className="cz-composer__glass" aria-hidden="true" />
-        {/* 等用户回应：呼吸光晕 + 沿边框绕圈的流光；常驻挂载，靠 is-on 淡入淡出 */}
-        <span className={`cz-composer__halo${props.planReview ? ' is-on' : ''}`} aria-hidden="true" />
-        <span className={`cz-beam cz-composer__beam${props.planReview ? ' is-on' : ''}`} aria-hidden="true" />
         {dragging && (
           <div className="cz-composer__drop" aria-hidden="true">
             <Icon name="upload" size={16} />

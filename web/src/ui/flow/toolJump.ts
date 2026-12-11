@@ -13,7 +13,9 @@ export function flashToolElement(
 ): boolean {
   const root = opts?.root ?? document;
   const id = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(toolUseId) : toolUseId.replace(/["\\]/g, '\\$&');
-  const el = root.querySelector<HTMLElement>(`.cz-flow__tool[data-tool-use-id="${id}"]`);
+  const el = root.querySelector<HTMLElement>(
+    `.cz-flow__tool[data-tool-use-id="${id}"], .cz-prompt-block[data-tool-use-id="${id}"]`,
+  );
   if (!el) return false;
   el.scrollIntoView?.({ block: 'center', behavior: opts?.behavior ?? 'smooth' });
   el.classList.remove('is-flash');

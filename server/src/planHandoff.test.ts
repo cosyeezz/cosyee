@@ -451,4 +451,34 @@ describe('Manager 计划记录与 planHandoff 状态/置顶联动', () => {
     expect(received).toContainEqual({ t: 'waiting', sessionId: SID, waiting: detail });
     pins.dispose();
   });
+
+  it('onPlanAutoApproved 写入 auto: true，StateStore 持久化重载后保留 auto', async () => {
+    const { anyM, planMem, pins } = setupFull();
+    const p1: PendingPrompt = { kind: 'plan', id: 'req_auto', toolUseId: 'tu_auto', at: 1, plan: '# 自动批准计划' };
+    anyM.emitPrompts(SID, [p1]);
+    now = 12_000;
+    anyM.recordPlanAutoApproved(SID, 'req_auto', 'tu_auto');
+    expect(planMem.store.get(SID, 'req_auto')).toEqual({
+      promptId: 'req_auto',
+      toolUseId: 'tu_auto',
+      status: 'approved',
+      auto: true,
+      at: 12_000,
+    });
+
+    const stateFile = path.join(dir, 'state-auto.json');
+    fs.writeFileSync(
+      stateFile,
+      JSON.stringify({
+        plans: {
+          [SID]: [{ promptId: 'req_auto', toolUseId: 'tu_auto', status: 'approved', auto: true, at: 12_000 }],
+        },
+      }),
+    );
+    const st = new StateStore(stateFile);
+    expect(st.state.plans[SID]).toEqual([
+      { promptId: 'req_auto', toolUseId: 'tu_auto', status: 'approved', auto: true, at: 12_000 },
+    ]);
+    pins.dispose();
+  });
 });

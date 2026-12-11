@@ -105,16 +105,19 @@ describe('交互工具的展示', () => {
     expect(el.textContent).toContain('说明');
   });
 
-  it('ExitPlanMode：渲染 Markdown 计划与批准状态', () => {
+  it('ExitPlanMode：以流内块渲染 Markdown 计划与批准状态', () => {
     const step: ToolStep = {
       kind: 'tool', id: 'p1', name: 'ExitPlanMode', summary: 'ExitPlanMode',
       input: { plan: '# 方案\n\n- 第一步' },
       result: { content: 'User has approved your plan.', isError: false },
     };
     const el = mount(step, null);
-    expect(el.querySelector('.cz-flow__tool-summary')!.textContent).toBe('计划：方案');
-    act(() => el.querySelector<HTMLButtonElement>('.cz-flow__row-btn')!.click());
-    expect(el.querySelector('.cz-flow__plan li')!.textContent).toContain('第一步');
-    expect(el.querySelector('.cz-flow__plan-status')!.textContent).toBe('已批准');
+    const block = el.querySelector<HTMLElement>('.cz-prompt-block[data-tool-use-id="p1"]');
+    expect(block).not.toBeNull();
+    expect(block!.querySelector('.cz-prompt-block__title')!.textContent).toBe('执行计划');
+    expect(block!.querySelector('.cz-prompt-block__badge')!.textContent).toBe('已批准');
+    expect(block!.querySelector('.cz-prompt-block__md li')!.textContent).toContain('第一步');
+    act(() => block!.querySelector<HTMLButtonElement>('.cz-prompt-block__head')!.click());
+    expect(block!.querySelector('.cz-prompt-block__md')).toBeNull();
   });
 });

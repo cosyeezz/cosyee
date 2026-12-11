@@ -157,7 +157,7 @@ describe('原会话计划块行尾链接与 tool 定位', () => {
     expect(onJumpSession).toHaveBeenCalledWith('exec-1');
   });
 
-  it('展开后工具行带 data-tool-use-id，提醒不在工具行里重复', () => {
+  it('展开后计划块带 data-tool-use-id，提醒不在块里重复', () => {
     const el = mount(
       <FlowMetaContext.Provider
         value={{ ...baseMeta, planHandoffs: [{ toolUseId: 'toolu_exit_1', to: 'exec-1' }], focusTool: { id: 'toolu_exit_1', seq: 1 } }}
@@ -165,13 +165,13 @@ describe('原会话计划块行尾链接与 tool 定位', () => {
         <TurnView turn={planTurn} />
       </FlowMetaContext.Provider>,
     );
-    const toolEl = el.querySelector<HTMLElement>('.cz-flow__tool[data-tool-use-id="toolu_exit_1"]');
-    expect(toolEl).not.toBeNull();
-    expect(toolEl!.querySelector('.cz-flow__plan-handoff')).toBeNull();
+    const blockEl = el.querySelector<HTMLElement>('.cz-prompt-block[data-tool-use-id="toolu_exit_1"]');
+    expect(blockEl).not.toBeNull();
+    expect(blockEl!.querySelector('.cz-flow__plan-handoff')).toBeNull();
     expect(el.querySelectorAll('.cz-flow__plan-handoff')).toHaveLength(1);
   });
 
-  it('转交后原会话的计划工具结果是中断错误，但不按失败显示', () => {
+  it('转交后原会话的计划工具结果是中断错误，块显示「已转新会话执行」而非失败', () => {
     const interrupted: Turn = {
       ...planTurn,
       steps: [{ ...planTurn.steps[0]!, result: { content: 'interrupted', isError: true } } as Turn['steps'][number]],
@@ -183,12 +183,13 @@ describe('原会话计划块行尾链接与 tool 定位', () => {
         <TurnView turn={interrupted} />
       </FlowMetaContext.Provider>,
     );
-    const toolEl = el.querySelector<HTMLElement>('.cz-flow__tool[data-tool-use-id="toolu_exit_1"]')!;
-    expect(toolEl.classList.contains('is-error')).toBe(false);
-    expect(toolEl.querySelector('.cz-flow__badge')).toBeNull();
+    const blockEl = el.querySelector<HTMLElement>('.cz-prompt-block[data-tool-use-id="toolu_exit_1"]')!;
+    expect(blockEl).not.toBeNull();
+    expect(blockEl.classList.contains('is-error')).toBe(false);
+    expect(blockEl.querySelector('.cz-prompt-block__badge')?.textContent).toBe('已转新会话执行');
   });
 
-  it('hasToolStep 与 flashToolElement 能正确定位、滚动并短暂高亮工具行', () => {
+  it('hasToolStep 与 flashToolElement 能正确定位、滚动并短暂高亮计划块', () => {
     vi.useFakeTimers();
     expect(hasToolStep([planTurn], 'toolu_exit_1')).toBe(true);
     expect(hasToolStep([planTurn], 'missing')).toBe(false);
@@ -198,16 +199,16 @@ describe('原会话计划块行尾链接与 tool 定位', () => {
         <TurnView turn={planTurn} />
       </FlowMetaContext.Provider>,
     );
-    const toolEl = el.querySelector<HTMLElement>('.cz-flow__tool[data-tool-use-id="toolu_exit_1"]')!;
+    const blockEl = el.querySelector<HTMLElement>('.cz-prompt-block[data-tool-use-id="toolu_exit_1"]')!;
     const scrollSpy = vi.fn();
-    toolEl.scrollIntoView = scrollSpy;
+    blockEl.scrollIntoView = scrollSpy;
 
     expect(flashToolElement('missing', { root: el })).toBe(false);
     expect(flashToolElement('toolu_exit_1', { root: el, behavior: 'auto', durationMs: 1400 })).toBe(true);
     expect(scrollSpy).toHaveBeenCalledWith({ block: 'center', behavior: 'auto' });
-    expect(toolEl.classList.contains('is-flash')).toBe(true);
+    expect(blockEl.classList.contains('is-flash')).toBe(true);
 
     vi.advanceTimersByTime(1400);
-    expect(toolEl.classList.contains('is-flash')).toBe(false);
+    expect(blockEl.classList.contains('is-flash')).toBe(false);
   });
 });

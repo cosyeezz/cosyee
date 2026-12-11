@@ -2,8 +2,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import type { SessionMeta, StopInfo, Turn } from '@cosyee/shared';
+import type { PendingPrompt, SessionMeta, StopInfo, Turn } from '@cosyee/shared';
 import { ConversationView, type ConversationViewProps } from './ConversationView';
+import { defaultSkillLoader, FlowMetaContext, type FlowMeta } from './flowContext';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 (globalThis as { ResizeObserver?: unknown }).ResizeObserver ??= class {
@@ -38,11 +39,18 @@ afterEach(() => {
   root = host = null;
 });
 
-async function mount(props: ConversationViewProps) {
+async function mount(props: ConversationViewProps, flowMeta?: Partial<FlowMeta>) {
   host = document.createElement('div');
   document.body.appendChild(host);
   root = createRoot(host);
-  await act(async () => root!.render(<ConversationView {...props} />));
+  const el = flowMeta
+    ? (
+        <FlowMetaContext.Provider value={{ mcpServers: [], loadSkill: defaultSkillLoader, ...flowMeta }}>
+          <ConversationView {...props} />
+        </FlowMetaContext.Provider>
+      )
+    : <ConversationView {...props} />;
+  await act(async () => root!.render(el));
 }
 
 const interruptedStop: StopInfo = {
@@ -479,5 +487,168 @@ describe('ConversationView：分页哨兵、自动补满一屏与 prepend 滚动
     } finally {
       globalThis.IntersectionObserver = origIO;
     }
+  });
+});
+
+describe('ConversationView：流内 PromptBlock（意图确认与计划审批）', () => {
+  const intentStep = (id: string, understanding: string, result?: string) => ({
+    kind: 'tool' as const,
+    id,
+    name: 'mcp__cosyee__confirm_intent',
+    input: { understanding },
+    summary: 'confirm_intent',
+    ...(result !== undefined ? { result: { content: result, isError: false } } : {}),
+  });
+
+  const planStep = (id: string, plan: string, result?: string) => ({
+    kind: 'tool' as const,
+    id,
+    name: 'ExitPlanMode',
+    input: { plan },
+    summary: 'ExitPlanMode',
+    ...(result !== undefined ? { result: { content: result, isError: false } } : {}),
+  });
+
+  it('待处理意图确认：按 toolUseId 挂载 PromptBlock 取代工具行、带流光、强制展开轮次', async () => {
+    const prompt: PendingPrompt = {
+      kind: 'intent',
+      id: 'p_intent',
+      toolUseId: 'tu_i1',
+      at: 1,
+      understanding: '先把审批搬进会话流',
+      seconds: 60,
+      deadline: Date.now() + 60_000,
+      held: false,
+    };
+    const turn = makeTurn('t1', {
+      status: 'running',
+      endedAt: undefined,
+      steps: [intentStep('tu_i1', '先把审批搬进会话流')],
+    });
+    await mount(
+      { turns: [turn] },
+      { pendingPrompts: new Map([['tu_i1', prompt]]) },
+    );
+
+    const block = host!.querySelector<HTMLElement>('.cz-prompt-block[data-tool-use-id="tu_i1"]');
+    expect(block).not.toBeNull();
+    expect(block!.querySelector('.cz-beam.is-on')).not.toBeNull();
+    expect(block!.textContent).toContain('我的理解');
+    expect(block!.textContent).toContain('先把审批搬进会话流');
+    // 不再渲染通用工具行
+    expect(host!.querySelector('.cz-tool')).toBeNull();
+  });
+
+  it('重启前未确认的计划（stale）显示「重启前未确认」且无流光', async () => {
+    const prompt: PendingPrompt = {
+      kind: 'plan',
+      id: 'p_stale',
+      toolUseId: 'tu_p_stale',
+      at: 1,
+      plan: '# 重启前计划',
+      stale: true,
+    };
+    const turn = makeTurn('t1', {
+      steps: [planStep('tu_p_stale', '# 重启前计划')],
+    });
+    await mount(
+      { turns: [turn] },
+      { pendingPrompts: new Map([['tu_p_stale', prompt]]) },
+    );
+
+    const block = host!.querySelector<HTMLElement>('.cz-prompt-block[data-tool-use-id="tu_p_stale"]');
+    expect(block).not.toBeNull();
+    expect(block!.classList.contains('is-on')).toBe(false);
+    expect(block!.textContent).toContain('重启前未确认');
+    expect(block!.textContent).toContain('重启前计划');
+  });
+
+  it('意图确认各结果状态：已确认 / 超时自动确认 / 已纠正（纠正意见只在块底出现一次）', async () => {
+    const turn = makeTurn('t1', {
+      steps: [
+        intentStep('tu_c1', '理解一', 'confirmed：用户已确认你的理解，开始执行。'),
+        intentStep('tu_c2', '理解二', 'timeout：用户未在限定时间内提出异议，视为确认，开始执行。'),
+        intentStep('tu_c3', '理解三', 'corrected：改用方案 B 而不是 A'),
+      ],
+    });
+    await mount({ turns: [turn] });
+
+    // 点击展开轮次查看全部三个块（最后一轮已处理块默认展开）
+    await act(async () => {
+      host!.querySelector<HTMLButtonElement>('.cz-flow__status')!.click();
+    });
+
+    const b1 = host!.querySelector('[data-tool-use-id="tu_c1"]')!;
+    const b2 = host!.querySelector('[data-tool-use-id="tu_c2"]')!;
+    const b3 = host!.querySelector('[data-tool-use-id="tu_c3"]')!;
+    expect(b1.textContent).toContain('已确认');
+    expect(b2.textContent).toContain('超时自动确认');
+    expect(b3.textContent).toContain('已纠正');
+    expect(b3.querySelector('.cz-prompt-block__note')?.textContent).toContain('改用方案 B 而不是 A');
+    // 纠正意见只出现一次
+    expect(b3.textContent!.split('改用方案 B 而不是 A').length - 1).toBe(1);
+  });
+
+  it('计划结果状态：超时自动批准（planBrief.auto 匹配 toolUseId）、不匹配退化为已批准、打回修改、已转新会话执行', async () => {
+    const tAuto = makeTurn('t1', {
+      steps: [
+        planStep('tu_auto', '# 计划 A', 'User has approved your plan. You can now start coding.'),
+        planStep('tu_other', '# 计划 B', 'User has approved your plan. You can now start coding.'),
+        planStep('tu_rev', '# 计划 C', 'User rejected the plan: 补上单元测试'),
+        planStep('tu_ho', '# 计划 D', 'Interrupted by user'),
+      ],
+    });
+    await mount(
+      { turns: [tAuto] },
+      {
+        planBrief: { status: 'approved', toolUseId: 'tu_auto', at: 100, auto: true },
+        planHandoffs: [{ toolUseId: 'tu_ho', to: '22222222-2222-4222-8222-222222222222' }],
+      },
+    );
+
+    await act(async () => {
+      host!.querySelector<HTMLButtonElement>('.cz-flow__status')!.click();
+    });
+
+    expect(host!.querySelector('[data-tool-use-id="tu_auto"]')?.textContent).toContain('超时自动批准');
+    expect(host!.querySelector('[data-tool-use-id="tu_other"]')?.textContent).toContain('已批准');
+    expect(host!.querySelector('[data-tool-use-id="tu_other"]')?.textContent).not.toContain('超时自动批准');
+    const rev = host!.querySelector('[data-tool-use-id="tu_rev"]')!;
+    expect(rev.textContent).toContain('已打回修改');
+    expect(rev.querySelector('.cz-prompt-block__note')?.textContent).toContain('补上单元测试');
+    expect(host!.querySelector('[data-tool-use-id="tu_ho"]')?.textContent).toContain('已转新会话执行');
+  });
+
+  it('非最后一轮默认折叠成一行头部；轮次收起时下方显示块头，点击后展开轮次和块', async () => {
+    const t1 = makeTurn('t1', {
+      answer: '第一轮答复',
+      steps: [intentStep('tu_old', '旧轮次的理解内容', 'confirmed：ok')],
+    });
+    const t2 = makeTurn('t2', {
+      answer: '第二轮答复',
+      steps: [intentStep('tu_new', '最后一轮的理解内容', 'confirmed：ok')],
+    });
+    await mount({ turns: [t1, t2] });
+
+    // t1 收起时仍能看到一行折叠块头
+    const t1Wrap = host!.querySelector('[data-turn-id="t1"]')!;
+    const collapsedHead = t1Wrap.querySelector<HTMLButtonElement>('.cz-prompt-block.is-folded .cz-prompt-block__head');
+    expect(collapsedHead).not.toBeNull();
+    expect(collapsedHead!.textContent).toContain('我的理解');
+    expect(collapsedHead!.textContent).toContain('已确认');
+    expect(t1Wrap.textContent).not.toContain('旧轮次的理解内容');
+
+    // 点击收起态的块头 → 展开轮次并展开该块
+    await act(async () => {
+      collapsedHead!.click();
+    });
+    expect(t1Wrap.textContent).toContain('旧轮次的理解内容');
+
+    // t2（最后一轮）展开轮次后，已处理块默认保持展开
+    const t2Wrap = host!.querySelector('[data-turn-id="t2"]')!;
+    await act(async () => {
+      t2Wrap.querySelector<HTMLButtonElement>('.cz-flow__status')!.click();
+    });
+    expect(t2Wrap.textContent).toContain('最后一轮的理解内容');
   });
 });

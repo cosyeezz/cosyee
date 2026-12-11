@@ -1,0 +1,92 @@
+/* 输入框上方的意图确认 / 计划审批操作条：一行倒计时 + 暂停 + 确认；顶沿 2px 细进度线 */
+.cz-prompt-bar-wrap {
+  container-type: inline-size;
+  margin-bottom: var(--sp-2);
+}
+
+.cz-prompt-bar {
+  position: relative;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: var(--sp-1) var(--sp-1) var(--sp-1) var(--sp-3);
+  min-height: var(--ctl-xl);
+  box-sizing: border-box;
+  overflow: hidden;
+  background: var(--bg-input);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-lg);
+  transition: opacity 200ms var(--ease-out), transform 200ms var(--ease-out);
+}
+@starting-style { .cz-prompt-bar { opacity: 0; transform: translateY(6px); } }
+
+.cz-prompt-bar__track {
+  position: absolute;
+  inset: 0 0 auto;
+  height: 2px;
+  background: var(--border);
+}
+.cz-prompt-bar__track > i {
+  display: block;
+  width: var(--pct);
+  height: 100%;
+  background: var(--accent);
+  transition: width 1000ms linear, background-color 200ms var(--ease-out);
+}
+.cz-prompt-bar.is-paused .cz-prompt-bar__track > i { background: var(--text-3); }
+
+.cz-prompt-bar__label {
+  display: inline-flex;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text-2);
+  font: inherit;
+  font-size: var(--fs-sm);
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.cz-prompt-bar__label:disabled { cursor: default; }
+.cz-prompt-bar__label:not(:disabled):hover .cz-prompt-bar__kind { text-decoration: underline; text-underline-offset: 3px; }
+.cz-prompt-bar__label:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; border-radius: var(--r-xs); }
+.cz-prompt-bar__kind { font-weight: 600; color: var(--text); }
+.cz-prompt-bar__time { overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
+.cz-prompt-bar.is-paused .cz-prompt-bar__time { color: var(--warn); }
+.cz-prompt-bar__more { color: var(--text-3); flex: 0 0 auto; }
+
+.cz-prompt-bar__acts {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: var(--sp-1);
+  margin-left: auto;
+}
+.cz-prompt-bar__acct {
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.cz-prompt-bar__more-btn { display: none; }
+
+.cz-prompt-bar__error {
+  flex: 1 1 100%;
+  font-size: var(--fs-xs);
+  color: var(--danger);
+  padding-bottom: var(--sp-1);
+}
+
+/* 窄屏（容器 <600px）：说明一行、按钮一行；「选择账号」收进「更多」下拉 */
+@container (max-width: 599px) {
+  .cz-prompt-bar { padding: var(--sp-2) var(--sp-2) var(--sp-2) var(--sp-3); }
+  .cz-prompt-bar__acts { width: 100%; justify-content: flex-end; }
+  .cz-prompt-bar__acct { display: none; }
+  .cz-prompt-bar__more-btn { display: inline-flex; }
+}
+
+:root[data-motion="reduce"] :is(.cz-prompt-bar, .cz-prompt-bar__track > i) { transition: none; }

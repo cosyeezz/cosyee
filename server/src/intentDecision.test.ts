@@ -582,6 +582,68 @@ describe('Runner：confirm_intent / record_decision / 计划卡倒计时 / Enter
       fs.rmSync(stateDir, { recursive: true, force: true });
     }
   });
+
+  it('holdPrompt：手动暂停（paused）与卡内 hold（cardHeld）独立互不覆盖，恢复从剩余时间继续', async () => {
+    vi.useFakeTimers();
+    const { r, log, writes, stateDir } = makeRunner({ countdown: () => ({ intentSeconds: 20, planSeconds: 180 }) });
+    try {
+      callMcpTool(r, 'mcp_hold', 'confirm_intent', { understanding: '测试暂停' }, 'tu_hold');
+      await flushMicrotasks();
+
+      const p0 = log.prompts.at(-1)![0]!;
+      expect(p0.kind).toBe('intent');
+      if (p0.kind !== 'intent') return;
+      expect(p0.held).toBe(false);
+      expect(p0.paused).toBeFalsy();
+
+      // 走 5 秒后手动暂停
+      vi.advanceTimersByTime(5_000);
+      expect(r.holdPrompt(p0.id, true, true)).toBe(true);
+      const pPaused = log.prompts.at(-1)![0]!;
+      expect(pPaused.kind === 'intent' && pPaused.paused).toBe(true);
+      expect(pPaused.kind === 'intent' && pPaused.held).toBe(true);
+      expect(pPaused.kind === 'intent' && pPaused.deadline).toBeNull();
+      expect(pPaused.kind === 'intent' && pPaused.remainingMs).toBeGreaterThanOrEqual(14_000);
+      expect(pPaused.kind === 'intent' && pPaused.remainingMs).toBeLessThanOrEqual(15_500);
+
+      // 非手动的 hold=false（如前端挂载重置或关闭选账号面板）不得清除手动暂停
+      r.holdPrompt(p0.id, false, false);
+      const pStillPaused = log.prompts.at(-1)![0]!;
+      expect(pStillPaused.kind === 'intent' && pStillPaused.paused).toBe(true);
+      expect(pStillPaused.kind === 'intent' && pStillPaused.held).toBe(true);
+
+      // 长时间推进仍不会超时自动确认
+      vi.advanceTimersByTime(60_000);
+      await flushMicrotasks();
+      expect(writes).toHaveLength(0);
+
+      // 卡内 hold 与手动暂停叠加：先打开卡内 hold，再解除手动暂停，应仍保持 held 但 paused=false
+      r.holdPrompt(p0.id, true, false);
+      r.holdPrompt(p0.id, false, true);
+      const pCardOnly = log.prompts.at(-1)![0]!;
+      expect(pCardOnly.kind === 'intent' && pCardOnly.paused).toBe(false);
+      expect(pCardOnly.kind === 'intent' && pCardOnly.held).toBe(true);
+
+      // 释放卡内 hold → 从剩余 ~15s 继续倒计时
+      r.holdPrompt(p0.id, false, false);
+      const pResumed = log.prompts.at(-1)![0]!;
+      expect(pResumed.kind === 'intent' && pResumed.paused).toBe(false);
+      expect(pResumed.kind === 'intent' && pResumed.held).toBe(false);
+      expect(pResumed.kind === 'intent' && typeof pResumed.deadline).toBe('number');
+
+      // 推进 10s 尚未到点，再推进 6s 超时自动确认
+      vi.advanceTimersByTime(10_000);
+      await flushMicrotasks();
+      expect(writes).toHaveLength(0);
+      vi.advanceTimersByTime(6_000);
+      await flushMicrotasks();
+      expect(writes).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+      r.shutdown();
+      fs.rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('HTTP REST 与 WS prompt.reply / prompt.hold', () => {
@@ -653,12 +715,14 @@ describe('HTTP REST 与 WS prompt.reply / prompt.hold', () => {
       ws.send(JSON.stringify({ t: 'prompt.reply', sessionId: SID, id: 'p2', reply: { kind: 'intentCorrect', text: '改一下' }, reqId: 'r2' }));
       ws.send(JSON.stringify({ t: 'prompt.reply', sessionId: SID, id: 'p3', reply: { kind: 'intentCorrect', text: 123 }, reqId: 'r3' }));
       ws.send(JSON.stringify({ t: 'prompt.hold', sessionId: SID, id: 'p1', hold: 'yes' }));
+      ws.send(JSON.stringify({ t: 'prompt.hold', sessionId: SID, id: 'p1', hold: true, manual: 'yes' }));
 
       await new Promise((r) => setTimeout(r, 50));
       expect(wsMsgs.some((m) => m.t === 'prompt.reply.result' && m.reqId === 'r1' && m.ok === false && m.reason === 'stale')).toBe(true);
       expect(wsMsgs.some((m) => m.t === 'prompt.reply.result' && m.reqId === 'r2' && m.ok === false && m.reason === 'stale')).toBe(true);
       expect(wsMsgs.some((m) => m.t === 'error' && m.message === 'text 不合法')).toBe(true);
       expect(wsMsgs.some((m) => m.t === 'error' && m.message === 'hold 不合法')).toBe(true);
+      expect(wsMsgs.some((m) => m.t === 'error' && m.message === 'manual 不合法')).toBe(true);
 
       ws.close();
     } finally {

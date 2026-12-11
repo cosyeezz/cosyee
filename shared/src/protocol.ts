@@ -46,6 +46,8 @@ export interface PlanBrief {
   toolUseId?: string;
   /** status=handoff 时，执行计划的新会话 id */
   handoffTo?: string;
+  /** status=approved 时，是否倒计时超时自动批准 */
+  auto?: boolean;
   at: number;
 }
 
@@ -2069,6 +2071,10 @@ export type PendingPrompt =
       deadline?: number | null;
       /** 是否已暂停倒计时 */
       held?: boolean;
+      /** 是否用户手动暂停倒计时（与卡内临时 hold 分开存，跨刷新/多端保持） */
+      paused?: boolean;
+      /** 暂停时的剩余毫秒数（仅 held 时有值，供刷新/多端展示剩余时间） */
+      remainingMs?: number;
     }
   | {
       kind: 'intent';
@@ -2082,6 +2088,10 @@ export type PendingPrompt =
       deadline: number | null;
       /** 是否已暂停倒计时 */
       held: boolean;
+      /** 是否用户手动暂停倒计时（与卡内临时 hold 分开存，跨刷新/多端保持） */
+      paused?: boolean;
+      /** 暂停时的剩余毫秒数（仅 held 时有值，供刷新/多端展示剩余时间） */
+      remainingMs?: number;
     }
   | {
       kind: 'compact';
@@ -2596,8 +2606,8 @@ export type ClientMsg =
   | { t: 'config'; sessionId: string; config: SessionConfig }
   /** 回应一个待处理的请求（id = PendingPrompt.id）。reqId 可选，用于前端对应 prompt.reply.result */
   | { t: 'prompt.reply'; sessionId: string; id: string; reply: PromptReply; reqId?: string }
-  /** 暂停或恢复待处理请求（意图确认卡 / 计划卡）的倒计时 */
-  | { t: 'prompt.hold'; sessionId: string; id: string; hold: boolean }
+  /** 暂停或恢复待处理请求（意图确认卡 / 计划卡 / 压缩卡）的倒计时；manual=true 表示用户手动暂停/继续 */
+  | { t: 'prompt.hold'; sessionId: string; id: string; hold: boolean; manual?: boolean }
   /** 停止一个委派任务（toolUseId = DelegateJobInfo.toolUseId）。前台任务的工具调用返回「用户已停止」 */
   | { t: 'delegate.stop'; sessionId: string; toolUseId: string }
   /** 给委派任务追加消息：steer=打断当前 prompt 立即带上这条重新执行（缺省）；queue=当前 prompt 结束后再执行 */
