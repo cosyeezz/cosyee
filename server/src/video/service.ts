@@ -37,7 +37,7 @@ const META_VERSION = 1;
 /** 内置浏览器（默认身份）需要的能力 */
 export interface VideoBrowser {
   running(): boolean;
-  isWindowMode(): boolean;
+  isUserControl(): boolean;
   cdpUrl(): Promise<string>;
   cookies(): Promise<BrowserCookie[]>;
   userAgent(): Promise<string | null>;
@@ -457,7 +457,7 @@ export class VideoService implements VideoApi {
         report: (stage, pct, detail) => this.progress(job, stage, pct, detail),
         cookies: () => this.o.browser.cookies(),
         cdpUrl: () => this.o.browser.cdpUrl(),
-        browserBusy: () => this.o.browser.isWindowMode(),
+        browserBusy: () => this.o.browser.isUserControl(),
         ytdlp: () => this.o.ytdlp.ensure((pct, detail) => this.progress(job, 'installing', pct, detail || '安装 yt-dlp'), signal),
         ffmpeg: () => this.o.ffmpeg.ensure(undefined, signal),
       };

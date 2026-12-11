@@ -472,6 +472,10 @@ export function MainApp() {
   /** 点链接要在面板里打开的地址；面板关掉就作废，免得下次打开面板又跳一次 */
   const [browserLink, setBrowserLink] = useState<BrowserLink | null>(null);
   const closeBrowser = useCallback(() => setBrowserOpen(false), []);
+  /** 面板开着时又按了开关：交给面板决定（本机窄栏：Chrome 在后台就调到前台，已在前台就收起；远程直接关） */
+  const [browserToggle, setBrowserToggle] = useState(0);
+  const browserOpenRef = useRef(false);
+  browserOpenRef.current = browserOpen;
   useEffect(() => {
     if (!browserOpen) setBrowserLink(null);
   }, [browserOpen]);
@@ -538,7 +542,8 @@ export function MainApp() {
     const mac = /Mac|iPhone|iPad/.test(navigator.platform);
     const toggle = () => {
       if (poppedRef.current) openPopout(null);
-      else setBrowserOpen((o) => !o);
+      else if (browserOpenRef.current) setBrowserToggle((n) => n + 1);
+      else setBrowserOpen(true);
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.repeat || !isBrowserToggle(e, mac)) return;
@@ -3852,7 +3857,7 @@ export function MainApp() {
       )}
       {browserOpen && (
         <Suspense fallback={null}>
-          <BrowserPanel onClose={closeBrowser} onPick={onBrowserPick} link={browserLink} onPopout={browserBridge ? popOut : undefined} remote={!!boot?.remote} />
+          <BrowserPanel onClose={closeBrowser} onPick={onBrowserPick} link={browserLink} onPopout={browserBridge ? popOut : undefined} remote={!!boot?.remote} toggleSeq={browserToggle} />
         </Suspense>
       )}
       {evolveOpen && (

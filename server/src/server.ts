@@ -84,7 +84,7 @@ import { createCtx7PartLogin } from './toolkit/ctx7Part.js';
 import { toolkitPack } from './toolkit/pack.js';
 import { ensureToolkitPlugin } from './toolkit/skill.js';
 import { SessionActivityService } from './activity.js';
-import { createHandler, hostAllowed } from './http.js';
+import { createHandler, fromLocal, hostAllowed } from './http.js';
 import { KiroService } from './kiro/index.js';
 import { createLedger, type LedgerService } from './ledger/service.js';
 import { setLedgerSink } from './ledger/sink.js';
@@ -1517,6 +1517,8 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     install: browserInstall,
     dataDir: () => path.join(dataHome(), 'browser'),
     namespace: process.env.COSYEE_BROWSER_NAMESPACE || undefined,
+    serverPort: () => actualPort,
+    fromLocal,
     onTabConflict: (info) => evolve.reportTabConflict(info),
   });
   setBrowserCallerReleaser((caller) => browser.releaseCaller(caller));
@@ -1613,7 +1615,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     ytdlp: ytdlpEngine,
     browser: {
       running: () => browser.session().status().running,
-      isWindowMode: () => browser.session().isWindowMode(),
+      isUserControl: () => browser.session().isUserControl(),
       cdpUrl: () => browser.session().cdpUrl(),
       cookies: () => browser.session().cookies(),
       userAgent: () => browser.session().userAgent(),
@@ -1788,6 +1790,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       socket.destroy();
     };
     try {
+      if (browser.handleRelayUpgrade(req, socket, head)) return;
       const url = new URL(req.url ?? '/', `http://127.0.0.1:${actualPort}`);
       if (opts.authToken && !requestAuthorized(req.headers, actualPort, opts.authToken)) return reject(403, 'Forbidden');
       if (
@@ -1825,7 +1828,8 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
         return;
       }
       if (url.pathname === '/api/browser/stream') {
-        browserWss.handleUpgrade(req, socket, head, (ws) => void browser.attach(ws, url.searchParams.get('profile')));
+        const view = url.searchParams.get('view') === 'state' ? 'state' : 'full';
+        browserWss.handleUpgrade(req, socket, head, (ws) => void browser.attach(ws, url.searchParams.get('profile'), view));
         return;
       }
       if (url.pathname === '/api/terminal/ws') {
@@ -1979,6 +1983,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       components.stop();
       officesPackManager.dispose();
       toolkitPackManager.dispose();
+      await browser.close().catch(() => {});
       browser.dispose();
       browserWss.close();
       for (const ws of terminalWss.clients) ws.terminate();

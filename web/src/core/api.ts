@@ -722,20 +722,41 @@ export const api = {
   /** 按「子目录 / 文件名」读上传的文件（会话流里历史标签用）；已清理时抛 ApiError(404) */
   uploadInfo: (dir: string, name: string) => reqDetailed<PreviewInfo>('GET', `/api/uploads/${encodeURIComponent(dir)}/${encodeURIComponent(name)}/info`),
   uploadRawUrl: (dir: string, name: string) => `/api/uploads/${encodeURIComponent(dir)}/${encodeURIComponent(name)}/raw`,
-  /** 内置浏览器（agent-browser）：状态 / 身份管理 / 打开地址 / 前进后退刷新 / 视口 / 抓取模式悬停与抓取（profile 是身份 id） */
+  /** 内置浏览器（服务端的真实 Chrome）：状态 / 身份管理 / 打开地址 / 前进后退刷新 / 抓取模式悬停与抓取（profile 是身份 id） */
   browserStatus: () => req<BrowserStatus>('GET', '/api/browser'),
   browserCreateProfile: (name: string) => req<BrowserProfileStatus>('POST', '/api/browser/profiles', { name }),
   browserRenameProfile: (id: string, name: string) => req<BrowserProfileStatus>('POST', `/api/browser/profiles/${encodeURIComponent(id)}/rename`, { name }),
   browserDeleteProfile: (id: string) => req<{ ok: true }>('POST', `/api/browser/profiles/${encodeURIComponent(id)}/delete`),
   browserStopProfile: (id: string) => req<{ ok: true }>('POST', `/api/browser/profiles/${encodeURIComponent(id)}/stop`),
   browserOpen: (profile: string, url: string) => req<{ url: string | null; title: string | null }>('POST', '/api/browser/open', { profile, url }),
-  /** 登录窗口：open 在本机桌面用同一个身份打开有界面 Chrome（Google 等拦截内置浏览器的登录），close 关掉它回到内置 */
   browserHistory: (profile: string, q: string) =>
     req<{ items: BrowserHistoryItem[] }>('GET', `/api/browser/history?profile=${encodeURIComponent(profile)}&q=${encodeURIComponent(q)}`),
-  browserWindow: (profile: string, action: 'open' | 'close') => req<{ ok: true }>('POST', '/api/browser/window', { profile, action }),
   browserNav: (profile: string, action: 'back' | 'forward' | 'reload') => req<{ ok: true }>('POST', '/api/browser/nav', { profile, action }),
-  browserViewport: (profile: string, width: number, height: number, scale: number) =>
-    req<{ ok: true }>('POST', '/api/browser/viewport', { profile, width, height, scale }),
+  /** 本机：把 Chrome 窗口调到前台 / 收到后台（没运行时 front 会启动它） */
+  browserDisplay: (profile: string, action: 'front' | 'hide') => req<{ ok: true }>('POST', '/api/browser/display', { profile, action }),
+  /** 我来操作（user：暂停 AI 的点击和按键）/ 交还（ai） */
+  browserControl: (profile: string, owner: 'user' | 'ai') => req<{ ok: true }>('POST', '/api/browser/control', { profile, owner }),
+  /** 本机抓取元素：开 = Chrome 调到前台进入点选；结果走推流 cosyee_picked */
+  browserPickMode: (profile: string, on: boolean) => req<{ ok: true }>('POST', '/api/browser/pick-mode', { profile, on }),
+  /** 页面要选文件时上传一个文件（原始正文）；全部传完后在推流上发 answer_file {done:true} */
+  browserFile: (profile: string, id: string, file: File, onProgress?: (loaded: number, total: number) => void) =>
+    new Promise<void>((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', `/api/browser/file?profile=${encodeURIComponent(profile)}&id=${encodeURIComponent(id)}&name=${encodeURIComponent(file.name)}`);
+      xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+      if (onProgress) xhr.upload.onprogress = (e) => onProgress(e.loaded, e.total || file.size);
+      xhr.onload = () => {
+        if (xhr.status >= 200 && xhr.status < 300) return resolve();
+        let msg = `HTTP ${xhr.status}`;
+        try {
+          msg = (JSON.parse(xhr.responseText) as { error?: string }).error ?? msg;
+        } catch { /* 非 JSON */ }
+        reject(new ApiError(msg, xhr.status, {}));
+      };
+      xhr.onerror = () => reject(new Error('网络错误'));
+      xhr.onabort = () => reject(new Error('上传已取消'));
+      xhr.send(file);
+    }),
   browserHover: (profile: string, x: number, y: number) => req<BrowserHover | null>('POST', '/api/browser/hover', { profile, x, y }),
   browserPick: (profile: string, x: number, y: number) => req<BrowserPickResult>('POST', '/api/browser/pick', { profile, x, y }),
   /** 标签页：新建（可带地址）/ 切换 / 关闭 */
@@ -748,7 +769,9 @@ export const api = {
   browserAddPin: (profile: string, targetId: string, url: string, title: string) => req<BrowserMarks>('POST', '/api/browser/pins', { profile, targetId, url, title }),
   browserRemovePin: (profile: string, id: string) => req<BrowserMarks>('POST', '/api/browser/pins/delete', { profile, id }),
   browserOpenPin: (profile: string, id: string) => req<BrowserMarks>('POST', '/api/browser/pins/open', { profile, id }),
-  browserStreamUrl: (profile: string) => `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/browser/stream?profile=${encodeURIComponent(profile)}`,
+  /** view=state 不推画面，只推状态和标签（本机窄栏用） */
+  browserStreamUrl: (profile: string, view: 'full' | 'state' = 'full') =>
+    `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/browser/stream?profile=${encodeURIComponent(profile)}&view=${view}`,
   /** 按文件名读抓取的元素（会话流里历史标签用）；name 是 element-….md / element-….png */
   elementInfo: (name: string) => req<PreviewInfo>('GET', `/api/browser/elements/${encodeURIComponent(name)}/info`),
   elementRawUrl: (name: string) => `/api/browser/elements/${encodeURIComponent(name)}/raw`,

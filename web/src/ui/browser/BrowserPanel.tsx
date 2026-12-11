@@ -1,21 +1,22 @@
-// 内置浏览器面板（agent-browser 驱动的 cosyee 专用 Chrome，登录状态长期保存）。
-// 宽屏时停靠在窗口右侧，把主界面往左挤（输入框始终可见，抓到的元素直接进输入框）；窄屏 / 最大化时铺满。
-// 桌面端还能弹出成独立窗口（mode='window'，见 popout.ts）：抓到的元素经 BroadcastChannel 送回主窗口的输入框。
-// 登录窗口：Google 等网站拦截内置（无界面、被自动化控制的）浏览器的登录，这时在本机桌面用同一个身份打开有界面的 Chrome 登录，
-// 用户登录好后点「登录完成」：窗口正常退出（Cookie 写盘）后回到这里，登录状态是同一份。窗口开着时面板只显示提示。
-// 什么时候用窗口由用户决定，不按网址自动判断。
-// 抓取模式：悬停高亮元素，点击后服务端生成一行定位文字（唯一选择器 / 文字 / 页面 / 身份），按附件标签插进输入框，发送时就是这行文字。
-// 多标签页、固定的标签页和收藏夹见 BrowserTabs.tsx；地址栏右边的星标收藏 / 取消收藏当前页。
+// 内置浏览器：服务端上的真实 Chrome（每个身份一个，登录状态长期保存），AI 经服务端中转操作它。
+// 两种界面：
+// - 本机窄栏（服务端就在这台电脑上、有桌面）：Chrome 是普通窗口，平时在后台，面板只剩标题栏下的一条窄栏（BrowserStrip），
+//   点一下把 Chrome 调到前台，用户直接在真实窗口里操作；
+// - 远程画面（别的电脑 / 手机 / 网页，或无界面主机）：推流画面 + 工具条，宽屏停靠在右侧、能拖宽、最大化、弹出独立窗口；
+//   手机上地址栏在顶、操作栏在底。网页弹出的提示框、下拉框、登录框、选文件由 RemoteOverlays 在画面上接管。
+// 「我来操作」：AI 的点击和按键先暂停（服务端拒绝），交还后恢复。
+// 抓取元素：远程在画面上点选；本机在 Chrome 里点选，结果都插进输入框。
 import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
 import type { BrowserHistoryItem, BrowserPickResult, BrowserProfileStatus, BrowserStatus } from '@cosyee/shared';
 import { api } from '../../core/api';
-import { useVisibleInterval } from '../../core/visibility';
 import { Icon } from '../icons/Icon';
 import { NARROW_QUERY, useMediaQuery } from '../layout/useMediaQuery';
-import { BookmarksBar, BrowserTabs, useBrowserMarks } from './BrowserTabs';
+import { BrowserStrip } from './BrowserStrip';
+import { BrowserTabs, useBrowserMarks } from './BrowserTabs';
 import { BrowserView } from './BrowserView';
 import type { BrowserLink } from './links';
 import { ProfileMenu } from './ProfileMenu';
+import { RemoteOverlays } from './RemoteOverlays';
 import { useBrowserStream } from './useBrowserStream';
 import './BrowserPanel.css';
 
@@ -28,8 +29,6 @@ const MIN_W = 360;
 const MIN_REST = 420;
 const MAC = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform);
 const MAC_TOGGLE = MAC ? '⇧⌘P' : 'Ctrl+Shift+P';
-/** 窗口模式期间多久查一次状态（用户直接退出 Chrome 时也能回到内置） */
-const WINDOW_POLL_MS = 1500;
 /** 地址栏停止输入多久后查历史 */
 const HISTORY_DEBOUNCE_MS = 120;
 const msg = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -45,7 +44,7 @@ function readWidth(): number {
 }
 
 export interface BrowserPanelProps {
-  /** 'panel'：主窗口里的停靠面板；'window'：独立窗口（popout.ts），铺满整个窗口，没有最大化 / 关闭按钮（用系统标题栏关） */
+  /** 'panel'：主窗口里的面板；'window'：独立窗口（popout.ts），铺满整个窗口，没有最大化 / 关闭按钮（用系统标题栏关） */
   mode?: 'panel' | 'window';
   onClose?: () => void;
   /** 抓到元素：插进输入框；输入框当前不可用时返回 false（独立窗口里要等主窗口回复，所以可以是 Promise） */
@@ -56,15 +55,18 @@ export interface BrowserPanelProps {
   onPopout?: () => void;
   /** 独立窗口模式：停靠回主窗口；主窗口没有响应时返回 false */
   onDock?: () => Promise<boolean>;
-  /** 当前页面连的是别的机器（bootstrap.remote）：浏览器跑在那台机器上，「窗口登录」「安装」只能在那台机器上操作，这里置灰并说明 */
+  /** 当前页面连的是别的机器（bootstrap.remote）：浏览器跑在那台机器上，只能看推流画面，安装也只能在那台机器上做 */
   remote?: boolean;
+  /** 顶栏地球按钮在面板已打开时又按了一次（值变了才算）：本机按前后台切换，远程直接关闭 */
+  toggleSeq?: number;
 }
 
-const REMOTE_ONLY = '浏览器装在这个页面所连的机器上，只能在那台机器上操作';
+const REMOTE_ONLY = '浏览器装在这个页面所连的机器上，只能在那台机器上安装';
 
-export function BrowserPanel({ mode = 'panel', onClose, onPick, link, onPopout, onDock, remote = false }: BrowserPanelProps) {
+export function BrowserPanel({ mode = 'panel', onClose, onPick, link, onPopout, onDock, remote = false, toggleSeq }: BrowserPanelProps) {
   const isWindow = mode === 'window';
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const imeRef = useRef<HTMLTextAreaElement>(null);
   const narrow = useMediaQuery(NARROW_QUERY) && !isWindow;
   const [status, setStatus] = useState<BrowserStatus | null>(null);
   const [statusError, setStatusError] = useState<string | null>(null);
@@ -75,6 +77,7 @@ export function BrowserPanel({ mode = 'panel', onClose, onPick, link, onPopout, 
   const [url, setUrl] = useState('');
   const [editing, setEditing] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<{ text: string; error: boolean } | null>(null);
   const [profile, setProfileState] = useState(() => localStorage.getItem(PROFILE_KEY) || DEFAULT_PROFILE);
   const setProfile = useCallback((id: string) => {
@@ -102,52 +105,23 @@ export function BrowserPanel({ mode = 'panel', onClose, onPick, link, onPopout, 
   );
   useEffect(loadStatus, [loadStatus]);
   const installed = status?.installed === true;
+  // 本机窄栏：服务端就在这台电脑上且有桌面（状态没读到时先按窄栏，无界面主机读到后再换成画面）
+  const strip = !isWindow && !remote && !status?.headless;
   // 记住的身份已被删掉（比如在别的窗口里删的）：退回默认身份
   const profiles = status?.profiles;
   useEffect(() => {
     if (profiles && !profiles.some((p) => p.id === profile)) setProfile(DEFAULT_PROFILE);
   }, [profiles, profile, setProfile]);
+  const profileStatus = profiles?.find((p) => p.id === profile) ?? null;
   // 换身份：地址栏换成那个身份的当前地址，退出抓取模式
-  const profileUrl = profiles?.find((p) => p.id === profile)?.url ?? null;
-  const profileUrlRef = useRef(profileUrl);
-  profileUrlRef.current = profileUrl;
+  const profileUrlRef = useRef(profileStatus?.url ?? null);
+  profileUrlRef.current = profileStatus?.url ?? null;
   useEffect(() => {
     const u = profileUrlRef.current;
     setUrl(u && u !== 'about:blank' ? u : '');
     setEditing(false);
     setCapture(false);
   }, [profile]);
-
-  const stream = useBrowserStream(canvasRef, profile, !!status?.installed);
-  const { tab, windowed, reconnect } = stream;
-  const [marks, setMarks] = useBrowserMarks(profile, installed);
-  const urlRef = useRef<HTMLInputElement>(null);
-  const focusUrl = useCallback(() => urlRef.current?.focus(), []);
-
-  // 登录窗口：状态里的 window 是准的；推流先一步收到 cosyee_window 时立刻刷新状态
-  const statusWindow = profiles?.find((p) => p.id === profile)?.window === true;
-  const inWindow = statusWindow || windowed;
-  const [windowBusy, setWindowBusy] = useState(false);
-  useEffect(() => {
-    if (windowed) loadStatus();
-  }, [windowed, loadStatus]);
-  useVisibleInterval(loadStatus, WINDOW_POLL_MS, inWindow);
-  // 窗口关掉（状态从 true 变 false）：重连画面
-  const wasWindow = useRef(false);
-  useEffect(() => {
-    if (statusWindow) wasWindow.current = true;
-    else if (wasWindow.current) {
-      wasWindow.current = false;
-      reconnect();
-    }
-  }, [statusWindow, reconnect]);
-  useEffect(() => {
-    wasWindow.current = false;
-  }, [profile]);
-  // 地址栏跟随活动页（正在编辑时不动）
-  useEffect(() => {
-    if (!editing && tab) setUrl(tab.url === 'about:blank' ? '' : tab.url);
-  }, [tab, editing]);
 
   const say = useCallback((text: string, error = false) => setNotice({ text, error }), []);
   useEffect(() => {
@@ -157,31 +131,70 @@ export function BrowserPanel({ mode = 'panel', onClose, onPick, link, onPopout, 
   }, [notice]);
   const onError = useCallback((m: string) => say(m, true), [say]);
 
-  const openWindow = useCallback(async () => {
-    setWindowBusy(true);
-    setCapture(false);
-    try {
-      await api.browserWindow(profile, 'open');
-      loadStatus();
-    } catch (e) {
-      say(msg(e), true);
-    } finally {
-      setWindowBusy(false);
-    }
-  }, [profile, loadStatus, say]);
-  const closeWindow = useCallback(async () => {
-    setWindowBusy(true);
-    try {
-      await api.browserWindow(profile, 'close');
-    } catch (e) {
-      say(msg(e), true);
-    } finally {
-      setWindowBusy(false);
-      wasWindow.current = false;
-      loadStatus();
-      reconnect();
-    }
-  }, [profile, loadStatus, reconnect, say]);
+  const onPicked = useCallback(
+    (r: BrowserPickResult) => {
+      const tag = r.element.tag.toLowerCase();
+      void Promise.resolve(onPick(r)).then(
+        (ok) => (ok ? say(`已加入${isWindow ? '主窗口的' : ''}输入框：<${tag}>`) : say(isWindow ? '主窗口的输入框当前不可用（或主窗口已关闭），元素没有加入' : '输入框当前不可用，元素没有加入', true)),
+        () => say('元素没有加入输入框', true),
+      );
+    },
+    [onPick, say, isWindow],
+  );
+
+  const stream = useBrowserStream(canvasRef, profile, installed, { view: strip ? 'state' : 'full', onPicked });
+  const { tab } = stream;
+  const [marks, setMarks] = useBrowserMarks(profile, installed && !strip);
+  const urlRef = useRef<HTMLInputElement>(null);
+  const focusUrl = useCallback(() => urlRef.current?.focus(), []);
+  const activeTab = stream.tabs.find((t) => t.active) ?? null;
+  const owner = stream.status?.owner ?? profileStatus?.owner ?? 'ai';
+  const mine = owner === 'user';
+  const display = stream.status?.display ?? profileStatus?.display ?? null;
+  const front = display === 'front';
+
+  // 地址栏跟随活动页（正在编辑时不动）
+  useEffect(() => {
+    if (!editing && tab) setUrl(tab.url === 'about:blank' ? '' : tab.url);
+  }, [tab, editing]);
+
+  const act = useCallback(
+    async (fn: () => Promise<unknown>) => {
+      setBusy(true);
+      try {
+        await fn();
+      } catch (e) {
+        say(msg(e), true);
+      } finally {
+        setBusy(false);
+      }
+    },
+    [say],
+  );
+  const showChrome = useCallback(() => void act(() => api.browserDisplay(profile, 'front')), [act, profile]);
+  const hideChrome = useCallback(() => void act(() => api.browserDisplay(profile, 'hide')), [act, profile]);
+  const toggleOwner = useCallback(() => void act(() => api.browserControl(profile, mine ? 'ai' : 'user')), [act, profile, mine]);
+
+  // 本机：窄栏打开（或换了身份）就把这个身份的 Chrome 调到前台；关掉窄栏 / 换走时收回后台（进程和登录都留着）
+  const stripReady = strip && installed && !!profileStatus;
+  useEffect(() => {
+    if (!stripReady) return;
+    api.browserDisplay(profile, 'front').catch((e: unknown) => say(msg(e), true));
+    return () => {
+      api.browserDisplay(profile, 'hide').catch(() => {});
+    };
+  }, [stripReady, profile, say]);
+
+  // 顶栏地球按钮再按一次：本机在后台 → 调到前台，已在前台 → 关窄栏（卸载时收回后台）；远程直接关闭
+  const seenSeq = useRef(toggleSeq);
+  const frontRef = useRef(front);
+  frontRef.current = front;
+  useEffect(() => {
+    if (toggleSeq === seenSeq.current) return;
+    seenSeq.current = toggleSeq;
+    if (stripReady && !frontRef.current) showChrome();
+    else onClose?.();
+  }, [toggleSeq, stripReady, showChrome, onClose]);
 
   // 一键安装：发起组件安装，轮询到装好（或失败）为止
   const install = useCallback(async () => {
@@ -201,9 +214,8 @@ export function BrowserPanel({ mode = 'panel', onClose, onPick, link, onPopout, 
     }
   }, [loadStatus, say]);
 
-
   // 停靠：主界面右边让出面板宽度（独立窗口里没有主界面，铺满）
-  const docked = !isWindow && !narrow && !maximized;
+  const docked = !strip && !isWindow && !narrow && !maximized;
   useEffect(() => {
     const root = document.documentElement;
     root.classList.toggle('cz-browser-docked', docked);
@@ -291,43 +303,19 @@ export function BrowserPanel({ mode = 'panel', onClose, onPick, link, onPopout, 
     setUrl(item.url);
     void open(item.url);
   };
-  // 应用里点的链接：浏览器装好、身份确认存在后再打开；每次点击只打开一次
+  // 应用里点的链接：浏览器装好、身份确认存在后再打开；每次点击只打开一次（本机顺带调到前台）
   const linkSeq = useRef(0);
-  const profileReady = !!profiles?.some((p) => p.id === profile);
   useEffect(() => {
-    if (!link || !installed || !profileReady || link.seq === linkSeq.current) return;
+    if (!link || !installed || !profileStatus || link.seq === linkSeq.current) return;
     linkSeq.current = link.seq;
     setUrl(link.url);
     void open(link.url);
-  }, [link, installed, profileReady, open]);
+    if (strip) showChrome();
+  }, [link, installed, profileStatus, open, strip, showChrome]);
   const nav = (action: 'back' | 'forward' | 'reload') => {
     api.browserNav(profile, action).catch((e: unknown) => say(msg(e), true));
   };
 
-  // 星标：收藏 / 取消收藏当前页（只有 http(s) 页面能收藏）
-  const pageUrl = tab && /^https?:\/\//i.test(tab.url) ? tab.url : null;
-  const bookmark = pageUrl ? marks?.bookmarks.find((b) => b.url === pageUrl) : undefined;
-  const [starBusy, setStarBusy] = useState(false);
-  const toggleStar = async () => {
-    if (!pageUrl || !tab) return;
-    setStarBusy(true);
-    try {
-      setMarks(bookmark ? await api.browserRemoveBookmark(profile, bookmark.id) : await api.browserAddBookmark(profile, pageUrl, tab.title));
-      say(bookmark ? '已取消收藏' : '已加入收藏栏');
-    } catch (e) {
-      say(msg(e), true);
-    } finally {
-      setStarBusy(false);
-    }
-  };
-
-  const onPicked = useCallback((r: BrowserPickResult) => {
-    const tag = r.element.tag.toLowerCase();
-    void Promise.resolve(onPick(r)).then(
-      (ok) => (ok ? say(`已加入${isWindow ? '主窗口的' : ''}输入框：<${tag}>`) : say(isWindow ? '主窗口的输入框当前不可用（或主窗口已关闭），元素没有加入' : '输入框当前不可用，元素没有加入', true)),
-      () => say('元素没有加入输入框', true),
-    );
-  }, [onPick, say, isWindow]);
   const [docking, setDocking] = useState(false);
   const dock = useCallback(async () => {
     if (!onDock) return;
@@ -340,182 +328,238 @@ export function BrowserPanel({ mode = 'panel', onClose, onPick, link, onPopout, 
   }, [onDock, say]);
   const cancelCapture = useCallback(() => setCapture(false), []);
 
-  const cls = `cz-br${docked ? ' is-docked' : ' is-full'}${isWindow ? ' is-window' : ''}`;
+  const profileMenu =
+    installed && status ? (
+      <ProfileMenu profiles={status.profiles} current={profile} onSelect={setProfile} onCreated={onCreated} onChanged={loadStatus} onError={onError} />
+    ) : null;
+  const toast = notice && (
+    <div className={`cz-br__toast${notice.error ? ' is-error' : ''}`} role="status">
+      {notice.text}
+    </div>
+  );
+
+  // ── 本机窄栏 ──
+  if (strip) {
+    const bar = statusError ? (
+      <span className="cz-brs__msg">
+        读取浏览器状态失败：{statusError}
+        <button type="button" className="cz-br__action" onClick={loadStatus}>重试</button>
+      </span>
+    ) : !status ? (
+      <span className="cz-brs__msg">正在加载内置浏览器…</span>
+    ) : !installed ? (
+      <span className="cz-brs__msg">
+        <Icon name="globe" size={15} />
+        内置浏览器还没有安装（专用的 Chrome，登录状态会一直保存）。
+        <button type="button" className="cz-br__action is-primary" disabled={installing} onClick={() => void install()}>
+          {installing ? '正在安装…' : '安装'}
+        </button>
+      </span>
+    ) : undefined;
+    return (
+      <>
+        <BrowserStrip
+          tab={activeTab}
+          state={stream.status}
+          display={display}
+          busy={busy}
+          profileMenu={profileMenu}
+          notice={bar}
+          onFront={showChrome}
+          onHide={hideChrome}
+          onToggleOwner={toggleOwner}
+          onTogglePick={() => void act(() => api.browserPickMode(profile, !stream.status?.picking))}
+          onClose={() => onClose?.()}
+        />
+        {toast && <div className="cz-brs__toast-wrap">{toast}</div>}
+      </>
+    );
+  }
+
+  // ── 远程画面 ──
+  const live = installed && stream.state === 'open';
+  const aiText = mine ? '你在操作，AI 已暂停' : stream.status?.ai.active ? (stream.status.ai.caller ? '子代理正在操作' : 'AI 正在操作') : null;
+  const ownerBtn = (
+    <button
+      type="button"
+      className={`cz-br__btn cz-br__pick${mine ? ' is-on' : ''}`}
+      title={mine ? '把浏览器交还给 AI' : '我来操作：AI 的点击和按键先暂停，用完点「交还」'}
+      aria-pressed={mine}
+      disabled={!installed || busy}
+      onClick={toggleOwner}
+    >
+      <Icon name="hand" size={15} />
+      <span className="cz-br__txt">{mine ? '交还' : '我来操作'}</span>
+    </button>
+  );
+  const aiBadge = aiText && (
+    <span className={`cz-br__ai${mine ? ' is-paused' : ' is-busy'}`} role="status" title={aiText}>
+      <span className="cz-brs__dot" aria-hidden="true" />
+      <span className="cz-br__txt">{aiText}</span>
+    </span>
+  );
+  const pickBtn = (
+    <button
+      type="button"
+      className={`cz-br__btn cz-br__pick${capture ? ' is-on' : ''}`}
+      title={capture ? '退出抓取模式（Esc）' : '抓取模式：点击网页元素加入输入框'}
+      aria-label="抓取模式"
+      aria-pressed={capture}
+      disabled={!live}
+      onClick={() => setCapture((c) => !c)}
+    >
+      <Icon name="pick" size={15} />
+      <span className="cz-br__txt">抓取</span>
+    </button>
+  );
+  const navBtns = (
+    <>
+      <button type="button" className="cz-br__btn" title="后退" aria-label="后退" disabled={!installed} onClick={() => nav('back')}>
+        <Icon name="arrow-left" size={15} />
+      </button>
+      <button type="button" className="cz-br__btn" title="前进" aria-label="前进" disabled={!installed} onClick={() => nav('forward')}>
+        <Icon name="arrow-right" size={15} />
+      </button>
+      <button type="button" className="cz-br__btn" title="刷新" aria-label="刷新" disabled={!installed} onClick={() => nav('reload')}>
+        <Icon name="refresh" size={15} />
+      </button>
+    </>
+  );
+  const closeBtn = (
+    <button type="button" className="cz-br__btn" title={`关闭（${MAC_TOGGLE}）`} aria-label="关闭浏览器" onClick={onClose}>
+      <Icon name="close" size={15} />
+    </button>
+  );
+  const urlForm = (
+    <form
+      className="cz-br__url"
+      onSubmit={(e) => {
+        e.preventDefault();
+        setTyped(false);
+        go();
+        if (narrow) urlRef.current?.blur();
+      }}
+    >
+      <input
+        ref={urlRef}
+        value={url}
+        disabled={!installed}
+        placeholder="输入网址或搜索"
+        aria-label="地址"
+        spellCheck={false}
+        autoComplete="off"
+        autoCapitalize="off"
+        enterKeyHint="go"
+        role="combobox"
+        aria-expanded={showSuggest}
+        aria-controls="cz-br-suggest"
+        aria-activedescendant={showSuggest && active >= 0 ? `cz-br-suggest-${active}` : undefined}
+        onChange={(e) => {
+          setTyped(true);
+          setUrl(e.target.value);
+        }}
+        onFocus={(e) => {
+          setEditing(true);
+          e.currentTarget.select();
+        }}
+        onBlur={() => {
+          setEditing(false);
+          setTyped(false);
+        }}
+        onKeyDown={(e) => {
+          if (showSuggest && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+            e.preventDefault();
+            const n = suggest.length;
+            setActive((i) => (e.key === 'ArrowDown' ? (i + 1 >= n ? -1 : i + 1) : i <= -1 ? n - 1 : i - 1));
+            return;
+          }
+          if (showSuggest && e.key === 'Enter' && active >= 0 && suggest[active]) {
+            e.preventDefault();
+            pickSuggest(suggest[active]);
+            return;
+          }
+          if (showSuggest && e.key === 'Escape') {
+            setTyped(false);
+            return;
+          }
+          if (e.key === 'Escape') {
+            setEditing(false);
+            setUrl(tab && tab.url !== 'about:blank' ? tab.url : '');
+            e.currentTarget.blur();
+          }
+        }}
+      />
+      {loading && <span className="cz-br__spin" aria-label="正在打开" />}
+      {showSuggest && (
+        <ul className="cz-br__suggest" id="cz-br-suggest" role="listbox" aria-label="收藏和历史记录">
+          {suggest.map((item, i) => (
+            <li
+              key={item.url}
+              id={`cz-br-suggest-${i}`}
+              role="option"
+              aria-selected={i === active}
+              className={i === active ? 'is-on' : undefined}
+              // 按下时不让输入框失焦（失焦会收起列表），松开再打开
+              onMouseDown={(e) => e.preventDefault()}
+              onMouseEnter={() => setActive(i)}
+              onClick={() => pickSuggest(item)}
+            >
+              <span className="cz-br__suggest-title">
+                {item.bookmark && <Icon name="star-on" size={11} className="cz-br__suggest-star" title="收藏" />}
+                {item.title || item.url}
+              </span>
+              {item.title && <span className="cz-br__suggest-url">{item.url}</span>}
+            </li>
+          ))}
+        </ul>
+      )}
+    </form>
+  );
+
+  const cls = `cz-br${docked ? ' is-docked' : ' is-full'}${isWindow ? ' is-window' : ''}${narrow ? ' is-narrow' : ''}`;
   return (
     <section className={cls} style={docked ? { width } : undefined} aria-label="内置浏览器">
       {docked && <div className="cz-br__resize" onPointerDown={onResizeDown} aria-hidden="true" />}
+      {narrow ? (
+        <header className="cz-br__bar">
+          {urlForm}
+          {closeBtn}
+        </header>
+      ) : null}
       {installed && (
-        <BrowserTabs
-          profile={profile}
-          tabs={stream.tabs}
-          marks={marks}
-          onMarks={setMarks}
-          disabled={inWindow || stream.state !== 'open'}
-          onError={onError}
-          onNewBlank={focusUrl}
-        />
+        <BrowserTabs profile={profile} tabs={stream.tabs} marks={marks} onMarks={setMarks} disabled={!live} onError={onError} onNewBlank={focusUrl} />
       )}
-      <header className="cz-br__bar">
-        <button type="button" className="cz-br__btn" title="后退" aria-label="后退" disabled={!installed} onClick={() => nav('back')}>
-          <Icon name="arrow-left" size={15} />
-        </button>
-        <button type="button" className="cz-br__btn" title="前进" aria-label="前进" disabled={!installed} onClick={() => nav('forward')}>
-          <Icon name="arrow-right" size={15} />
-        </button>
-        <button type="button" className="cz-br__btn" title="刷新" aria-label="刷新" disabled={!installed} onClick={() => nav('reload')}>
-          <Icon name="refresh" size={15} />
-        </button>
-        {installed && status && (
-          <ProfileMenu profiles={status.profiles} current={profile} onSelect={setProfile} onCreated={onCreated} onChanged={loadStatus} onError={onError} />
-        )}
-        <form
-          className="cz-br__url"
-          onSubmit={(e) => {
-            e.preventDefault();
-            setTyped(false);
-            go();
-          }}
-        >
-          <input
-            ref={urlRef}
-            value={url}
-            disabled={!installed}
-            placeholder="输入网址或搜索"
-            aria-label="地址"
-            spellCheck={false}
-            autoComplete="off"
-            role="combobox"
-            aria-expanded={showSuggest}
-            aria-controls="cz-br-suggest"
-            aria-activedescendant={showSuggest && active >= 0 ? `cz-br-suggest-${active}` : undefined}
-            onChange={(e) => {
-              setTyped(true);
-              setUrl(e.target.value);
-            }}
-            onFocus={(e) => {
-              setEditing(true);
-              e.currentTarget.select();
-            }}
-            onBlur={() => {
-              setEditing(false);
-              setTyped(false);
-            }}
-            onKeyDown={(e) => {
-              if (showSuggest && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
-                e.preventDefault();
-                const n = suggest.length;
-                setActive((i) => (e.key === 'ArrowDown' ? (i + 1 >= n ? -1 : i + 1) : i <= -1 ? n - 1 : i - 1));
-                return;
-              }
-              if (showSuggest && e.key === 'Enter' && active >= 0 && suggest[active]) {
-                e.preventDefault();
-                pickSuggest(suggest[active]);
-                return;
-              }
-              if (showSuggest && e.key === 'Escape') {
-                setTyped(false);
-                return;
-              }
-              if (e.key === 'Escape') {
-                setEditing(false);
-                setUrl(tab && tab.url !== 'about:blank' ? tab.url : '');
-                e.currentTarget.blur();
-              }
-            }}
-          />
-          {loading ? (
-            <span className="cz-br__spin" aria-label="正在打开" />
-          ) : (
-            pageUrl &&
-            !editing && (
-              <button
-                type="button"
-                className={`cz-br__star${bookmark ? ' is-on' : ''}`}
-                title={bookmark ? '取消收藏' : '收藏这个页面'}
-                aria-label={bookmark ? '取消收藏' : '收藏这个页面'}
-                aria-pressed={!!bookmark}
-                disabled={starBusy || !marks}
-                onClick={() => void toggleStar()}
-              >
-                <Icon name={bookmark ? 'star-on' : 'star'} size={14} />
+      {!narrow && (
+        <header className="cz-br__bar">
+          {navBtns}
+          {urlForm}
+          {aiBadge}
+          {ownerBtn}
+          {pickBtn}
+          {profileMenu}
+          {isWindow ? (
+            onDock && (
+              <button type="button" className="cz-br__btn" title="停靠回主窗口" aria-label="停靠回主窗口" disabled={docking} onClick={() => void dock()}>
+                <Icon name="dock-in" size={15} />
               </button>
             )
-          )}
-          {showSuggest && (
-            <ul className="cz-br__suggest" id="cz-br-suggest" role="listbox" aria-label="收藏和历史记录">
-              {suggest.map((item, i) => (
-                <li
-                  key={item.url}
-                  id={`cz-br-suggest-${i}`}
-                  role="option"
-                  aria-selected={i === active}
-                  className={i === active ? 'is-on' : undefined}
-                  // 按下时不让输入框失焦（失焦会收起列表），松开再打开
-                  onMouseDown={(e) => e.preventDefault()}
-                  onMouseEnter={() => setActive(i)}
-                  onClick={() => pickSuggest(item)}
-                >
-                  <span className="cz-br__suggest-title">
-                    {item.bookmark && <Icon name="star-on" size={11} className="cz-br__suggest-star" title="收藏" />}
-                    {item.title || item.url}
-                  </span>
-                  {item.title && <span className="cz-br__suggest-url">{item.url}</span>}
-                </li>
-              ))}
-            </ul>
-          )}
-        </form>
-        <button
-          type="button"
-          className="cz-br__btn cz-br__pick"
-          title={remote ? `窗口登录：${REMOTE_ONLY}` : '在独立的 Chrome 窗口里登录（Google 等网站不允许在内置浏览器里登录）；登录好后点「登录完成」回到这里'}
-          aria-label="窗口登录"
-          disabled={remote || !installed || inWindow || windowBusy}
-          onClick={() => void openWindow()}
-        >
-          <Icon name="open-external" size={15} />
-          <span>窗口登录</span>
-        </button>
-        <button
-          type="button"
-          className={`cz-br__btn cz-br__pick${capture ? ' is-on' : ''}`}
-          title={capture ? '退出抓取模式（Esc）' : '抓取模式：点击网页元素加入输入框'}
-          aria-label="抓取模式"
-          aria-pressed={capture}
-          disabled={!installed || inWindow || stream.state !== 'open'}
-          onClick={() => setCapture((c) => !c)}
-        >
-          <Icon name="pick" size={15} />
-          <span>抓取</span>
-        </button>
-        {isWindow ? (
-          onDock && (
-            <button type="button" className="cz-br__btn" title="停靠回主窗口" aria-label="停靠回主窗口" disabled={docking} onClick={() => void dock()}>
-              <Icon name="dock-in" size={15} />
-            </button>
-          )
-        ) : (
-          <>
-            {onPopout && (
-              <button type="button" className="cz-br__btn" title="在独立窗口中打开（可以拖到别的屏幕）" aria-label="在独立窗口中打开" onClick={onPopout}>
-                <Icon name="pop-out" size={15} />
-              </button>
-            )}
-            {!narrow && (
+          ) : (
+            <>
+              {onPopout && (
+                <button type="button" className="cz-br__btn" title="在独立窗口中打开（可以拖到别的屏幕）" aria-label="在独立窗口中打开" onClick={onPopout}>
+                  <Icon name="pop-out" size={15} />
+                </button>
+              )}
               <button type="button" className="cz-br__btn" title={maximized ? '还原' : '最大化'} aria-label={maximized ? '还原' : '最大化'} onClick={() => setMaximized((m) => !m)}>
                 <Icon name={maximized ? 'window-restore' : 'maximize'} size={15} />
               </button>
-            )}
-            <button type="button" className="cz-br__btn" title={`关闭（${MAC_TOGGLE}）`} aria-label="关闭浏览器" onClick={onClose}>
-              <Icon name="close" size={15} />
-            </button>
-          </>
-        )}
-      </header>
-      {installed && marks && (
-        <BookmarksBar profile={profile} bookmarks={marks.bookmarks} onMarks={setMarks} disabled={inWindow} onOpen={(u) => void open(u)} onError={onError} />
+              {closeBtn}
+            </>
+          )}
+        </header>
       )}
-      {capture && <div className="cz-br__hint">抓取模式：移到元素上查看范围，点击加入输入框 · Esc 退出</div>}
+      {capture && <div className="cz-br__hint">抓取模式：{narrow ? '点一下元素' : '移到元素上查看范围，点击'}加入输入框 · {narrow ? '再点「抓取」' : 'Esc'} 退出</div>}
+      {narrow && aiText && <div className={`cz-br__hint cz-br__aihint${mine ? ' is-paused' : ''}`}>{aiBadge}</div>}
       <div className="cz-br__body">
         {statusError ? (
           <div className="cz-br__empty">
@@ -527,8 +571,8 @@ export function BrowserPanel({ mode = 'panel', onClose, onPick, link, onPopout, 
         ) : !installed ? (
           <div className="cz-br__empty">
             <Icon name="globe" size={28} />
-            <p>内置浏览器还没有安装（cosyee 专用的 Chrome，登录状态会一直保存）。</p>
-            {remote && <p className="cz-br__note">{REMOTE_ONLY}，在这里不能安装。</p>}
+            <p>内置浏览器还没有安装（专用的 Chrome，登录状态会一直保存）。</p>
+            {remote && <p className="cz-br__note">{REMOTE_ONLY}。</p>}
             <button type="button" className="cz-br__action is-primary" disabled={remote || installing} title={remote ? REMOTE_ONLY : undefined} onClick={() => void install()}>
               {installing ? '正在安装…' : '安装'}
             </button>
@@ -538,35 +582,46 @@ export function BrowserPanel({ mode = 'panel', onClose, onPick, link, onPopout, 
             <BrowserView
               profile={profile}
               canvasRef={canvasRef}
+              imeRef={imeRef}
               stream={stream}
               capture={capture}
+              touchFit={narrow}
               onCancelCapture={cancelCapture}
               onPicked={onPicked}
               onError={onError}
+              overlays={(anchor) => <RemoteOverlays profile={profile} stream={stream} anchor={anchor} onError={onError} />}
             />
-            {inWindow ? (
+            {stream.state === 'reconnecting' ? (
               <div className="cz-br__overlay">
-                <p>正在独立的 Chrome 窗口里登录。登录好后点「登录完成」，窗口会关掉，登录状态带回内置浏览器。</p>
-                <button type="button" className="cz-br__action is-primary" disabled={windowBusy} onClick={() => void closeWindow()}>
-                  {windowBusy ? '正在保存登录状态…' : '登录完成'}
-                </button>
+                <p>{stream.error ?? '与浏览器的连接断开了'}，{stream.retryIn ? `${stream.retryIn} 秒后` : '正在'}重新连接…</p>
+                <button type="button" className="cz-br__action" onClick={stream.reconnect}>立即重连</button>
               </div>
-            ) : stream.state === 'connecting' && !stream.page ? (
-              <div className="cz-br__overlay">正在启动浏览器…</div>
-            ) : stream.state === 'closed' && (
-              <div className="cz-br__overlay">
-                <p>{stream.error ?? '与浏览器的连接断开了'}</p>
-                <button type="button" className="cz-br__action" onClick={stream.reconnect}>重连</button>
-              </div>
+            ) : (
+              stream.state === 'connecting' && !stream.page && <div className="cz-br__overlay">正在启动浏览器…</div>
             )}
           </>
         )}
-        {notice && (
-          <div className={`cz-br__toast${notice.error ? ' is-error' : ''}`} role="status">
-            {notice.text}
-          </div>
-        )}
+        {toast}
       </div>
+      {narrow && (
+        <nav className="cz-br__dock" aria-label="浏览器操作">
+          {navBtns}
+          <button
+            type="button"
+            className="cz-br__btn"
+            title="键盘"
+            aria-label="打开键盘"
+            disabled={!live}
+            // 必须在这次点击里同步 focus，手机才会弹键盘
+            onClick={() => imeRef.current?.focus()}
+          >
+            <Icon name="keyboard" size={18} />
+          </button>
+          {pickBtn}
+          {profileMenu}
+          {ownerBtn}
+        </nav>
+      )}
     </section>
   );
 }

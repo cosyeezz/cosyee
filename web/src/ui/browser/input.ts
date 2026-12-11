@@ -1,5 +1,5 @@
 // 把面板上的鼠标 / 键盘事件换成 agent-browser 推流的输入消息（字段同 CDP Input.dispatchMouseEvent / dispatchKeyEvent）。
-// 实测：退格、方向键等非文字键必须带 windowsVirtualKeyCode，否则页面收不到编辑动作；输入法上屏的文字用 char 发。
+// 实测：退格、方向键等非文字键必须带 windowsVirtualKeyCode，否则页面收不到编辑动作；输入法上屏的文字和粘贴整句用 input_text 发。
 
 export interface PageSize {
   width: number;
@@ -86,9 +86,10 @@ export function keyMsg(eventType: 'keyDown' | 'keyUp', e: KeyLike): object {
   return m;
 }
 
-/** 直接上屏的文字（输入法结果、粘贴）：逐个字符发 char，字数有上限 */
-export function charMsgs(text: string, max = 2000): object[] {
-  return [...text.replace(/\r\n?/g, '\n')].slice(0, max).map((ch) => ({ type: 'input_keyboard', eventType: 'char', text: ch === '\n' ? '\r' : ch }));
+/** 直接上屏的文字（输入法结果、粘贴）：整句发 input_text（服务端用 Input.insertText），字数有上限；空串返回 null */
+export function textMsg(text: string, max = 16000): object | null {
+  const t = [...text.replace(/\r\n?/g, '\n')].slice(0, max).join('');
+  return t ? { type: 'input_text', text: t } : null;
 }
 
 /** 留给 cosyee 自己处理、不转发的按键：粘贴（转成 paste 事件再发文字）和内置浏览器开关快捷键 */

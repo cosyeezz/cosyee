@@ -42,6 +42,7 @@ await build({
   logLevel: 'info',
 });
 fs.copyFileSync(path.join(serverRoot, 'src/picker/win.ps1'), path.join(out, 'win.ps1'));
+fs.copyFileSync(path.join(serverRoot, 'src/browser/win-window.ps1'), path.join(out, 'win-window.ps1'));
 fs.copyFileSync(path.join(repo, 'scripts/cosyee-2fa-decrypt.mjs'), path.join(out, 'cosyee-2fa-decrypt.mjs'));
 fs.copyFileSync(path.join(repo, 'scripts/cosyee-vault-decrypt.mjs'), path.join(out, 'cosyee-vault-decrypt.mjs'));
 for (const entry of fs.readdirSync(path.join(serverRoot, 'src'), { withFileTypes: true })) {

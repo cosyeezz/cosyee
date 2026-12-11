@@ -1,0 +1,105 @@
+// 本机窄栏：服务端就在这台电脑上时，内置浏览器是一个真实的 Chrome 窗口（平时藏在后台），
+// 面板只剩标题栏下面的一条窄栏：当前网页（点一下把 Chrome 调到前台）、AI 状态、抓取元素、身份、我来操作、显示 / 收起、关闭。
+// 主界面通过 html.cz-browser-strip 让出这一行的高度（见 BrowserPanel.css），不改 AppShell。
+// 状态（前后台、谁在操作、AI 是否在动、抓取中）来自推流 view=state 的 cosyee_state，不传画面。
+import { useEffect, type ReactNode } from 'react';
+import type { BrowserDisplay, BrowserStateMsg } from '@cosyee/shared';
+import { Icon } from '../icons/Icon';
+import { TabIcon } from './BrowserTabs';
+import type { StreamTab } from './useBrowserStream';
+
+export interface BrowserStripProps {
+  /** 活动标签页；还没有时为 null */
+  tab: StreamTab | null;
+  /** cosyee_state；推流还没连上时为 null */
+  state: Omit<BrowserStateMsg, 'type'> | null;
+  /** 推流没连上时从状态接口读到的显示状态 */
+  display: BrowserDisplay | null;
+  /** 正在切换前后台 / 操作权（按钮置灰防连点） */
+  busy: boolean;
+  /** 身份切换下拉（BrowserPanel 里建好传进来） */
+  profileMenu: ReactNode;
+  /** 没装 / 读状态失败 / 加载中：整条栏换成这段说明和按钮 */
+  notice?: ReactNode;
+  onFront: () => void;
+  onHide: () => void;
+  onToggleOwner: () => void;
+  onTogglePick: () => void;
+  onClose: () => void;
+}
+
+const host = (url: string) => {
+  try {
+    return new URL(url).host;
+  } catch {
+    return '';
+  }
+};
+
+export function BrowserStrip({ tab, state, display, busy, profileMenu, notice, onFront, onHide, onToggleOwner, onTogglePick, onClose }: BrowserStripProps) {
+  // 窄栏占一行：主界面整体下移
+  useEffect(() => {
+    const root = document.documentElement;
+    root.classList.add('cz-browser-strip');
+    return () => root.classList.remove('cz-browser-strip');
+  }, []);
+  const shown = (state?.display ?? display) === 'front';
+  const mine = state?.owner === 'user';
+  const picking = !!state?.picking;
+  const ai = mine ? { tone: 'is-paused', text: '你在操作，AI 已暂停' } : state?.ai.active ? { tone: 'is-busy', text: state.ai.caller ? '子代理正在操作' : 'AI 正在操作' } : null;
+  const url = tab?.url ?? '';
+  const blank = !url || url === 'about:blank';
+  const title = blank ? '新标签页' : tab?.title || host(url) || url;
+
+  return (
+    <div className="cz-brs" role="toolbar" aria-label="内置浏览器">
+      <div className="cz-brs__in">
+        {notice ?? (
+          <>
+            <button type="button" className="cz-brs__page" title={shown ? `${title}（Chrome 已在前台）` : `${title} · 点击显示 Chrome`} onClick={onFront}>
+              <TabIcon url={url} title={tab?.title ?? ''} favicon={tab?.favicon} loading={tab?.loading} size={16} />
+              <span className="cz-brs__title">{title}</span>
+              {!blank && <span className="cz-brs__host">{host(url)}</span>}
+            </button>
+            {ai && (
+              <span className={`cz-brs__ai ${ai.tone}`} role="status" title={ai.text}>
+                <span className="cz-brs__dot" aria-hidden="true" />
+                <span className="cz-brs__label">{ai.text}</span>
+              </span>
+            )}
+            <span className="cz-brs__gap" />
+            <button
+              type="button"
+              className={`cz-br__btn cz-brs__btn${picking ? ' is-on' : ''}`}
+              title={picking ? '退出抓取（在 Chrome 里按 Esc 也可以）' : '抓取元素：在 Chrome 里点一个元素，加入输入框'}
+              aria-pressed={picking}
+              onClick={onTogglePick}
+            >
+              <Icon name="pick" size={15} />
+              <span className="cz-brs__label">抓取元素</span>
+            </button>
+            {profileMenu}
+            <button
+              type="button"
+              className={`cz-br__btn cz-brs__btn${mine ? ' is-on' : ''}`}
+              title={mine ? '把浏览器交还给 AI' : '我来操作：AI 的点击和按键先暂停，用完点「交还」'}
+              aria-pressed={mine}
+              disabled={busy}
+              onClick={onToggleOwner}
+            >
+              <Icon name="hand" size={15} />
+              <span className="cz-brs__label">{mine ? '交还 AI' : '我来操作'}</span>
+            </button>
+            <button type="button" className="cz-br__btn cz-brs__btn" title={shown ? '收起 Chrome（窄栏保留）' : '显示 Chrome'} disabled={busy} onClick={shown ? onHide : onFront}>
+              <Icon name={shown ? 'window-restore' : 'maximize'} size={15} />
+              <span className="cz-brs__label">{shown ? '收起' : '显示'}</span>
+            </button>
+          </>
+        )}
+        <button type="button" className="cz-br__btn" title="关闭（Chrome 转到后台继续运行，登录状态保留）" aria-label="关闭浏览器栏" onClick={onClose}>
+          <Icon name="close" size={15} />
+        </button>
+      </div>
+    </div>
+  );
+}

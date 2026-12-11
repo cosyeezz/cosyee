@@ -1006,10 +1006,12 @@ export interface BrowserProfile {
 }
 
 export interface BrowserProfileStatus extends BrowserProfile {
-  /** 这个身份的后台浏览器是否在运行（各身份可以同时运行） */
+  /** 这个身份的 Chrome 是否在运行（各身份可以同时运行） */
   running: boolean;
-  /** 正在独立的有界面 Chrome 窗口里登录（Google 等网站拦截无界面浏览器的登录）；关掉窗口后回到内置 */
-  window: boolean;
+  /** 窗口显示状态（没运行时为 'closed'；无界面主机为 'headless'） */
+  display: BrowserDisplay;
+  /** 谁在操作：user = 用户点了「我来操作」，AI 的点击和按键被暂停 */
+  owner: BrowserOwner;
   url: string | null;
   title: string | null;
   /** 正在看画面的窗口数 */
@@ -1022,7 +1024,114 @@ export interface BrowserStatus {
   installed: boolean;
   /** 身份列表，默认身份在第一个 */
   profiles: BrowserProfileStatus[];
+  /** 这台主机只能用无界面 Chrome（没有桌面），本机也走推流画面 */
+  headless: boolean;
 }
+
+/**
+ * Chrome 窗口的显示状态。front = 在最前面；hidden = 在后台（透明、点不到、不在任务栏）；
+ * closed = 没运行或用户点了窗口的 ×；normal = 普通窗口（Mac、有桌面的 Linux，不做后台隐藏）；
+ * headless = 无界面主机
+ */
+export type BrowserDisplay = 'front' | 'hidden' | 'closed' | 'normal' | 'headless';
+
+/** 谁在操作浏览器 */
+export type BrowserOwner = 'ai' | 'user';
+
+// 推流 WebSocket（/api/browser/stream?profile=&view=full|state）上 Cosyee 自己的消息。
+// view=state 不推画面，只推 cosyee_state / cosyee_picked / tabs / cosyee_titles 等，给本机窄栏用。
+// agent-browser 原有的 frame / tabs / url 消息格式不变（tabs 里的项可带 favicon、loading）。
+
+/** 服务端 → 前端：窗口与操作权状态，连上时先发一次，之后变化就发 */
+export interface BrowserStateMsg {
+  type: 'cosyee_state';
+  display: BrowserDisplay;
+  owner: BrowserOwner;
+  /** AI 最近 3 秒内有指令；caller = 发指令的子代理 id，主会话为空 */
+  ai: { active: boolean; caller?: string };
+  /** 本机抓取元素进行中（Esc 取消、点中后服务端置 false） */
+  picking?: boolean;
+}
+
+/** 服务端 → 前端：页面弹出的提示框（远程画面里看不到 Chrome 自己画的框） */
+export interface BrowserDialogMsg {
+  type: 'cosyee_dialog';
+  id: string;
+  kind: 'alert' | 'confirm' | 'prompt' | 'beforeunload';
+  message: string;
+  defaultValue?: string;
+  url: string;
+}
+
+export interface BrowserSelectOption {
+  label: string;
+  disabled: boolean;
+  selected: boolean;
+  /** 所属 optgroup 的标题 */
+  group?: string;
+}
+
+/** 服务端 → 前端：用户在画面里点了原生下拉框，由前端显示列表 */
+export interface BrowserSelectMsg {
+  type: 'cosyee_select';
+  id: string;
+  /** 下拉框在页面视口里的位置（CSS px，与画面同一坐标系） */
+  rect: { x: number; y: number; w: number; h: number };
+  multiple: boolean;
+  options: BrowserSelectOption[];
+}
+
+/** 服务端 → 前端：页面要选文件（仅窗口在后台或无界面时由前端接管） */
+export interface BrowserFileMsg {
+  type: 'cosyee_file';
+  id: string;
+  multiple: boolean;
+  /** input 的 accept 属性原文 */
+  accept?: string;
+}
+
+/** 服务端 → 前端：HTTP 登录框（Basic / Digest） */
+export interface BrowserAuthMsg {
+  type: 'cosyee_auth';
+  id: string;
+  origin: string;
+  realm?: string;
+}
+
+/** 服务端 → 前端：上面某个弹层已被处理（页面自己关掉、别的设备答了），按 id 收起 */
+export interface BrowserDismissMsg {
+  type: 'cosyee_dismiss';
+  id: string;
+}
+
+/** 服务端 → 前端：本机抓取元素的结果 */
+export interface BrowserPickedMsg {
+  type: 'cosyee_picked';
+  result: BrowserPickResult;
+}
+
+export type BrowserServerMsg =
+  | BrowserStateMsg
+  | BrowserDialogMsg
+  | BrowserSelectMsg
+  | BrowserFileMsg
+  | BrowserAuthMsg
+  | BrowserDismissMsg
+  | BrowserPickedMsg;
+
+/** 前端 → 服务端（另有 agent-browser 原有的 input_mouse / input_keyboard / ack） */
+export type BrowserClientMsg =
+  /** 整句文字（中文、粘贴），≤ 16000 字，服务端用 Input.insertText */
+  | { type: 'input_text'; text: string }
+  | { type: 'answer_dialog'; id: string; accept: boolean; text?: string }
+  /** index = 选中项在 options 里的下标；null = 取消 */
+  | { type: 'answer_select'; id: string; index: number | null }
+  | { type: 'answer_auth'; id: string; username: string; password: string }
+  | { type: 'answer_auth'; id: string; cancel: true }
+  /** 取消选文件 */
+  | { type: 'answer_file'; id: string; cancel: true }
+  /** 选中的文件已逐个 POST /api/browser/file?profile=&id=&name= 上传完，服务端把这个 id 下的文件一起交给页面 */
+  | { type: 'answer_file'; id: string; done: true };
 
 /** 抓取模式里鼠标悬停的元素（只用于画高亮框） */
 export interface BrowserHover {

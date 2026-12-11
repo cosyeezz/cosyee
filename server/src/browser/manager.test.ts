@@ -15,38 +15,41 @@ import {
   isProfileInUseError,
   normalizeProfileName,
   readDaemonPid,
-  type BrowserExecDeps,
 } from './manager.js';
 import type { BrowserInstall } from './install.js';
 import type { ProcessInfo } from '../claude/bin.js';
 
 describe('内置浏览器身份', () => {
   let dir: string;
-  const make = () => new BrowserManager({ install: { binPath: () => null } as unknown as BrowserInstall, dataDir: () => dir });
+  const managers: BrowserManager[] = [];
+  const make = (headless = false) => {
+    const m = new BrowserManager({
+      install: { binPath: () => null } as unknown as BrowserInstall,
+      dataDir: () => dir,
+      headless,
+      winHelper: null,
+    });
+    managers.push(m);
+    return m;
+  };
 
   beforeEach(() => {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cz-browser-'));
   });
   afterEach(() => {
+    for (const m of managers.splice(0)) m.dispose();
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  it('没有身份文件时只有默认身份', () => {
-    const s = make().status();
+  it('没有身份文件时只有默认身份，且返回 headless/display/owner', () => {
+    const s = make(false).status();
     expect(s.installed).toBe(false);
-    expect(s.profiles).toEqual([{ id: DEFAULT_PROFILE, name: '默认', running: false, window: false, url: null, title: null, viewers: 0 }]);
-  });
+    expect(s.headless).toBe(false);
+    expect(s.profiles).toEqual([{ id: DEFAULT_PROFILE, name: '默认', running: false, display: 'closed', owner: 'ai', url: null, title: null, viewers: 0 }]);
 
-  it('启动时清掉上次没收尾的登录窗口标记', () => {
-    const m0 = make();
-    const p = m0.createProfile('小号');
-    for (const d of [path.join(dir, 'profile'), path.join(dir, 'profiles', p.id)]) {
-      fs.mkdirSync(d, { recursive: true });
-      fs.writeFileSync(path.join(d, 'CosyeeWindow'), '1\n');
-    }
-    make();
-    expect(fs.existsSync(path.join(dir, 'profile', 'CosyeeWindow'))).toBe(false);
-    expect(fs.existsSync(path.join(dir, 'profiles', p.id, 'CosyeeWindow'))).toBe(false);
+    const s2 = make(true).status();
+    expect(s2.headless).toBe(true);
+    expect(s2.profiles[0]?.display).toBe('closed');
   });
 
   it('新建 / 改名会存盘，重新加载后还在', () => {
@@ -68,7 +71,7 @@ describe('内置浏览器身份', () => {
     m.createProfile('A');
     expect(() => m.createProfile('a')).toThrow('同名');
     expect(() => m.renameProfile(DEFAULT_PROFILE, 'A')).toThrow('同名');
-    m.renameProfile(DEFAULT_PROFILE, '默认'); // 改成自己现在的名字不算重名
+    m.renameProfile(DEFAULT_PROFILE, '默认');
   });
 
   it('删除身份连 profile 目录一起删；默认身份不能删', async () => {
@@ -100,15 +103,27 @@ describe('内置浏览器身份', () => {
   });
 });
 
-describe('BrowserSession 扩展方法', () => {
+describe('BrowserSession 控制权、上传与 CDP 读取', () => {
   let dir: string;
   let wss: WebSocketServer | null = null;
-  const make = () => new BrowserManager({ install: { binPath: () => null } as unknown as BrowserInstall, dataDir: () => dir });
+  const managers: BrowserManager[] = [];
+  const make = (serverPort = 7890) => {
+    const m = new BrowserManager({
+      install: { binPath: () => null } as unknown as BrowserInstall,
+      dataDir: () => dir,
+      headless: false,
+      winHelper: null,
+      serverPort: () => serverPort,
+    });
+    managers.push(m);
+    return m;
+  };
 
   beforeEach(() => {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cz-browser-ext-'));
   });
   afterEach(async () => {
+    for (const m of managers.splice(0)) m.dispose();
     if (wss) {
       await new Promise<void>((r) => wss!.close(() => r()));
       wss = null;
@@ -116,16 +131,44 @@ describe('BrowserSession 扩展方法', () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  it('isWindowMode 默认为 false', () => {
-    expect(make().session().isWindowMode()).toBe(false);
+  it('isUserControl 默认为 false；setOwner 与 waitForAiControl 配合生效', async () => {
+    const s = make().session();
+    expect(s.isUserControl()).toBe(false);
+    expect(await s.waitForAiControl(50)).toBe(true);
+
+    await s.setOwner('user');
+    expect(s.isUserControl()).toBe(true);
+    expect(await s.waitForAiControl(30)).toBe(false);
+
+    const waiting = s.waitForAiControl(500);
+    setTimeout(() => void s.setOwner('ai'), 20);
+    expect(await waiting).toBe(true);
+    expect(s.isUserControl()).toBe(false);
   });
 
-  it('userAgent 优先读取 <dataDir>/ua.txt', async () => {
-    fs.writeFileSync(path.join(dir, 'ua.txt'), 'Mozilla/5.0 Chrome/150.0.0.0\n');
-    await expect(make().session().userAgent()).resolves.toBe('Mozilla/5.0 Chrome/150.0.0.0');
+  it('agentCdpUrl：正常返回回环中转地址，用户操作超时返回 409', async () => {
+    const s = make(18888).session();
+    vi.spyOn(s, 'ensureStarted').mockResolvedValue();
+    const url = await s.agentCdpUrl('sub-1');
+    expect(url).toMatch(/^ws:\/\/127\.0\.0\.1:18888\/api\/browser\/cdp\/[a-f0-9]{64}\/default\/sub-1$/);
+
+    await s.setOwner('user');
+    vi.spyOn(s, 'waitForAiControl').mockResolvedValue(false);
+    await expect(s.agentCdpUrl('main')).rejects.toMatchObject({ status: 409 });
   });
 
-  it('userAgent 缺少 ua.txt 时通过 CDP Browser.getVersion 获取并去掉 HeadlessChrome', async () => {
+  it('saveUploadFile：只取 basename、写入 uploads/<id>/、cleanupUpload 删除', () => {
+    const s = make().session();
+    const saved = s.saveUploadFile('fc_1', '../../secret/demo.txt', Buffer.from('hello'));
+    expect(path.basename(saved)).toBe('demo.txt');
+    expect(fs.readFileSync(saved, 'utf8')).toBe('hello');
+    expect(s.consumeUploadFiles('fc_1')).toEqual([saved]);
+    s.cleanupUpload('fc_1');
+    expect(fs.existsSync(saved)).toBe(false);
+    expect(() => s.saveUploadFile('../bad', 'a.txt', Buffer.from('x'))).toThrow('id 不合法');
+  });
+
+  it('userAgent 通过 CDP Browser.getVersion 获取并去掉 HeadlessChrome', async () => {
     wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
     await new Promise<void>((r) => wss!.once('listening', () => r()));
     wss.on('connection', (ws) => {
@@ -138,6 +181,7 @@ describe('BrowserSession 扩展方法', () => {
     });
     const cdp = `ws://127.0.0.1:${(wss.address() as AddressInfo).port}/devtools/browser/v`;
     const session = make().session();
+    vi.spyOn(session, 'ensureStarted').mockResolvedValue();
     vi.spyOn(session, 'cdpUrl').mockResolvedValue(cdp);
     await expect(session.userAgent()).resolves.toBe('Mozilla/5.0 Chrome/151.0.0.0 Safari/537.36');
   });
@@ -163,6 +207,7 @@ describe('BrowserSession 扩展方法', () => {
     });
     const cdp = `ws://127.0.0.1:${(wss.address() as AddressInfo).port}/devtools/browser/c`;
     const session = make().session();
+    vi.spyOn(session, 'ensureStarted').mockResolvedValue();
     vi.spyOn(session, 'cdpUrl').mockResolvedValue(cdp);
     await expect(session.cookies()).resolves.toEqual([
       { name: 'sid', value: 'v1', domain: '.example.com', path: '/', expires: -1, httpOnly: true, secure: true },
@@ -170,36 +215,44 @@ describe('BrowserSession 扩展方法', () => {
     ]);
   });
 
-  it('cdpUrl 拒绝非本机的 CDP 地址', async () => {
-    const session = make().session() as unknown as {
-      cdpUrl: () => Promise<string>;
-      run: (args: string[]) => Promise<Record<string, unknown>>;
-    };
-    vi.spyOn(session, 'run').mockImplementation(async (args: string[]) => {
-      if (args[0] === 'tab') return { tabs: [] };
-      return { cdpUrl: 'ws://evil.example.com:9222/devtools/browser/x' };
-    });
-    await expect(session.cdpUrl()).rejects.toThrow('无法获取浏览器 CDP 地址');
-  });
+  it('stopProfile 后保持推流连接不自动拉起新 Chrome，且后续 view=full 重连也不自动拉起直到显式操作', async () => {
+    const bm = make();
+    const s = bm.session();
+    const ensureSpy = vi.spyOn(s, 'ensureStarted').mockResolvedValue();
+    vi.spyOn(s.chrome, 'close').mockResolvedValue();
 
-  it('cdpUrl：CLI 拿不到地址时回退到 profile 的 DevToolsActivePort', async () => {
-    const srv = http.createServer((_q, s) => { s.writeHead(200); s.end('{}'); });
-    await new Promise<void>((r) => srv.listen(0, '127.0.0.1', () => r()));
-    const port = (srv.address() as AddressInfo).port;
-    fs.mkdirSync(path.join(dir, 'profile'), { recursive: true });
-    fs.writeFileSync(path.join(dir, 'profile', 'DevToolsActivePort'), `${port}\n/devtools/browser/0b7946e4-acd8-4567-aa12-fa5c2b0d2782\n`);
+    // 建立一个模拟 view=full 推流连接
+    const clientWss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+    await new Promise<void>((r) => clientWss.once('listening', r));
     try {
-      const session = make().session() as unknown as {
-        cdpUrl: () => Promise<string>;
-        run: (args: string[]) => Promise<Record<string, unknown>>;
-      };
-      vi.spyOn(session, 'run').mockImplementation(async (args: string[]) => {
-        if (args[0] === 'tab') return { tabs: [] };
-        throw new Error('agent-browser 卡住了');
-      });
-      await expect(session.cdpUrl()).resolves.toBe(`ws://127.0.0.1:${port}/devtools/browser/0b7946e4-acd8-4567-aa12-fa5c2b0d2782`);
+      const msgs: Array<Record<string, unknown>> = [];
+      const srvReady = new Promise<import('ws').WebSocket>((r) => clientWss.once('connection', r));
+      const { WebSocket: WsClient } = await import('ws');
+      const client = new WsClient(`ws://127.0.0.1:${(clientWss.address() as AddressInfo).port}`);
+      client.on('message', (d) => msgs.push(JSON.parse(String(d))));
+      const [serverWs] = await Promise.all([srvReady, new Promise<void>((r) => client.once('open', r))]);
+
+      await bm.attach(serverWs, 'default', 'full');
+      expect(ensureSpy).toHaveBeenCalledTimes(1);
+
+      // 调用 stopProfile：不应断开推流，且应广播 display='closed' 和空 tabs
+      await bm.stopProfile('default');
+      await new Promise((r) => setTimeout(r, 30));
+      expect(client.readyState).toBe(WsClient.OPEN);
+      expect(msgs.some((m) => m.type === 'cosyee_state' && m.display === 'closed')).toBe(true);
+      expect(msgs.some((m) => m.type === 'tabs' && Array.isArray(m.tabs) && m.tabs.length === 0)).toBe(true);
+
+      // 即使前端随后重新以 view=full 连入，也不应自动拉起 Chrome
+      const srvReady2 = new Promise<import('ws').WebSocket>((r) => clientWss.once('connection', r));
+      const client2 = new WsClient(`ws://127.0.0.1:${(clientWss.address() as AddressInfo).port}`);
+      const [serverWs2] = await Promise.all([srvReady2, new Promise<void>((r) => client2.once('open', r))]);
+      await bm.attach(serverWs2, 'default', 'full');
+      expect(ensureSpy).toHaveBeenCalledTimes(1);
+
+      client.close();
+      client2.close();
     } finally {
-      await new Promise<void>((r) => srv.close(() => r()));
+      await new Promise<void>((r) => clientWss.close(() => r()));
     }
   });
 });
@@ -261,32 +314,25 @@ describe('agentBrowserEnv / 21 错误判定 / readDaemonPid / 外来进程筛选
     const port = (srv.address() as AddressInfo).port;
     fs.writeFileSync(f, `${port}\n/devtools/browser/0b7946e4-acd8-4567-aa12-fa5c2b0d2782\n`);
     expect(await cdpUrlFromDevTools(f)).toBe(`ws://127.0.0.1:${port}/devtools/browser/0b7946e4-acd8-4567-aa12-fa5c2b0d2782`);
-    // 端口没人监听（上次运行留下的文件）：不认
     await new Promise<void>((r) => srv.close(() => r()));
     expect(await cdpUrlFromDevTools(f)).toBeNull();
-    // 缺第二行 / 端口非法
     fs.writeFileSync(f, `${port}\n`);
     expect(await cdpUrlFromDevTools(f)).toBeNull();
     fs.writeFileSync(f, 'nope\n/devtools/browser/abc12345\n');
     expect(await cdpUrlFromDevTools(f)).toBeNull();
   });
 
-  it('findForeignProfileKillTargets 正确区分规范守护进程、登录窗口、分裂守护进程、孤儿 Chrome 与子进程', () => {
+  it('findForeignProfileKillTargets 正确区分规范守护进程、当前进程、分裂守护进程、孤儿 Chrome 与子进程', () => {
     const profileDir = 'C:\\Users\\Dane\\.cosyee\\browser\\profile';
     const procs: ProcessInfo[] = [
-      // 规范守护进程及其 Chrome：跳过
       { pid: 100, ppid: 1, cmd: '"C:\\Users\\Dane\\.cosyee\\agent-browser\\agent-browser.exe" --daemon' },
       { pid: 101, ppid: 100, cmd: '"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" --user-data-dir="C:/Users/dane/.cosyee/browser/profile" --headless' },
-      // 登录窗口 Chrome（父进程是当前服务进程 500）：跳过
       { pid: 102, ppid: 500, cmd: '"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" --user-data-dir=C:\\Users\\Dane\\.cosyee\\browser\\profile --remote-debugging-port=9222' },
-      // 分裂守护进程（pid 200）及其 Chrome 主进程（pid 201）与 renderer 子进程（pid 202）：应杀父进程 200
       { pid: 200, ppid: 1, cmd: '"C:\\Users\\Dane\\.cosyee\\agent-browser\\agent-browser.exe" --daemon' },
       { pid: 201, ppid: 200, cmd: '"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" --user-data-dir=c:/users/dane/.cosyee/browser/profile/ --headless' },
       { pid: 202, ppid: 201, cmd: '"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" --type=renderer --user-data-dir=c:/users/dane/.cosyee/browser/profile' },
-      // 孤儿 Chrome（父进程不是 agent-browser）：应直接杀 Chrome 301
       { pid: 300, ppid: 1, cmd: 'explorer.exe' },
       { pid: 301, ppid: 300, cmd: '"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" --user-data-dir="C:\\Users\\Dane\\.cosyee\\browser\\profile"' },
-      // 其它身份的 Chrome（profiles/deadbeef）：不能误匹配 profile
       { pid: 400, ppid: 1, cmd: '"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" --user-data-dir="C:\\Users\\Dane\\.cosyee\\browser\\profiles\\deadbeef"' },
     ];
     const res = findForeignProfileKillTargets(procs, {
@@ -296,163 +342,5 @@ describe('agentBrowserEnv / 21 错误判定 / readDaemonPid / 外来进程筛选
     });
     expect(res.killPids).toEqual([200, 301]);
     expect(res.chromePids).toEqual([201, 301]);
-  });
-});
-
-describe('BrowserSession exec exit code 21 兜底清理与重试', () => {
-  let dir: string;
-  let agentHome: string;
-
-  beforeEach(() => {
-    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cz-browser-retry-'));
-    agentHome = path.join(dir, 'home');
-    fs.mkdirSync(agentHome, { recursive: true });
-    // 预先写入 ua.txt，避免额外触发 eval navigator.userAgent
-    fs.writeFileSync(path.join(dir, 'ua.txt'), 'Mozilla/5.0 Chrome/158.0.0.0\n');
-  });
-  afterEach(() => {
-    vi.restoreAllMocks();
-    fs.rmSync(dir, { recursive: true, force: true });
-  });
-
-  function makeSession(execDeps: BrowserExecDeps) {
-    const m = new BrowserManager({
-      install: { binPath: () => '/fake/agent-browser' } as unknown as BrowserInstall,
-      dataDir: () => dir,
-      agentHome,
-      execDeps: {
-        sleep: async () => {},
-        pollIntervalMs: 1,
-        pollTimeoutMs: 50,
-        currentPid: 999,
-        ...execDeps,
-      },
-    });
-    return m.session();
-  }
-
-  function mockExecFile(outcomes: Array<{ stdout: string; err?: Error | null }>) {
-    let idx = 0;
-    const seenEnvs: NodeJS.ProcessEnv[] = [];
-    const fn = vi.fn<NonNullable<BrowserExecDeps['execFile']>>((_file, _args, opts, cb) => {
-      seenEnvs.push(opts.env ?? {});
-      const out = outcomes[Math.min(idx++, outcomes.length - 1)]!;
-      cb(out.err ?? null, out.stdout);
-    });
-    return { fn, seenEnvs };
-  }
-
-  it('遇 exit code 21 时清理分裂 agent-browser 守护进程并重试成功，且 env 固定 HOME/USERPROFILE', async () => {
-    const profileDir = path.join(dir, 'profile');
-    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const { fn: execFileMock, seenEnvs } = mockExecFile([
-      { stdout: JSON.stringify({ success: false, error: 'Auto-launch failed: Chrome exited early (exit code: 21) without writing DevToolsActivePort' }) },
-      { stdout: JSON.stringify({ success: true, data: { tabs: [{ targetId: 'ABCDEF0123456789ABCDEF0123456789', url: 'https://example.com', title: 'Example', active: true }] } }) },
-    ]);
-    let listed = 0;
-    const listProcessesMock = vi.fn(async (): Promise<ProcessInfo[]> => {
-      listed++;
-      if (listed === 1) {
-        return [
-          { pid: 700, ppid: 1, cmd: '/opt/agent-browser --daemon' },
-          { pid: 701, ppid: 700, cmd: `chrome --user-data-dir="${profileDir}" --headless` },
-        ];
-      }
-      return [];
-    });
-    const killTreeMock = vi.fn();
-    const readDaemonPidMock = vi.fn(() => 100);
-
-    const session = makeSession({
-      execFile: execFileMock,
-      listProcesses: listProcessesMock,
-      killTree: killTreeMock,
-      readDaemonPid: readDaemonPidMock,
-    });
-
-    await expect(session.listTabs()).resolves.toMatchObject([{ url: 'https://example.com' }]);
-    expect(execFileMock).toHaveBeenCalledTimes(2);
-    expect(killTreeMock).toHaveBeenCalledTimes(1);
-    expect(killTreeMock).toHaveBeenCalledWith(700);
-    expect(readDaemonPidMock).toHaveBeenCalledWith(
-      path.join(agentHome, '.agent-browser', 'namespaces', 'cosyee', 'run', 'cosyee.pid'),
-    );
-    expect(warnSpy).toHaveBeenCalledTimes(1);
-    expect(seenEnvs[0]?.HOME).toBe(agentHome);
-    expect(seenEnvs[0]?.USERPROFILE).toBe(agentHome);
-  });
-
-  it('重试后仍失败则抛出原有格式的 HttpError(502)', async () => {
-    const profileDir = path.join(dir, 'profile');
-    vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const { fn: execFileMock } = mockExecFile([
-      { stdout: JSON.stringify({ success: false, error: 'Auto-launch failed: Chrome exited early (exit code: 21) without writing DevToolsActivePort' }) },
-      { stdout: JSON.stringify({ success: false, error: 'still failed' }) },
-    ]);
-    const listProcessesMock = vi.fn()
-      .mockResolvedValueOnce([{ pid: 801, ppid: 1, cmd: `chrome --user-data-dir="${profileDir}"` }])
-      .mockResolvedValue([]);
-    const killTreeMock = vi.fn();
-
-    const session = makeSession({
-      execFile: execFileMock,
-      listProcesses: listProcessesMock,
-      killTree: killTreeMock,
-      readDaemonPid: () => null,
-    });
-
-    await expect(session.listTabs()).rejects.toMatchObject({ status: 502, message: '浏览器命令失败：still failed' });
-    expect(execFileMock).toHaveBeenCalledTimes(2);
-    expect(killTreeMock).toHaveBeenCalledWith(801);
-  });
-
-  it('登录窗口打开时不做清理直接抛原错误', async () => {
-    const { fn: execFileMock } = mockExecFile([
-      { stdout: JSON.stringify({ success: false, error: 'Chrome exited early (exit code: 21)' }) },
-    ]);
-    const listProcessesMock = vi.fn(async () => []);
-    const killTreeMock = vi.fn();
-
-    const session = makeSession({
-      execFile: execFileMock,
-      listProcesses: listProcessesMock,
-      killTree: killTreeMock,
-    });
-    vi.spyOn(session, 'inWindow').mockReturnValue(true);
-
-    await expect(session.listTabs()).rejects.toMatchObject({ status: 502, message: expect.stringContaining('exit code: 21') });
-    expect(execFileMock).toHaveBeenCalledTimes(1);
-    expect(listProcessesMock).not.toHaveBeenCalled();
-    expect(killTreeMock).not.toHaveBeenCalled();
-  });
-
-  it('无外来进程可清理或非 21 错误时不重试', async () => {
-    const profileDir = path.join(dir, 'profile');
-    const { fn: execFileMock } = mockExecFile([
-      { stdout: JSON.stringify({ success: false, error: 'Chrome exited early (exit code: 21)' }) },
-    ]);
-    const listProcessesMock = vi.fn(async (): Promise<ProcessInfo[]> => [
-      // 仅规范守护进程的 Chrome，不应被杀
-      { pid: 101, ppid: 100, cmd: `chrome --user-data-dir="${profileDir}"` },
-    ]);
-    const killTreeMock = vi.fn();
-
-    const session = makeSession({
-      execFile: execFileMock,
-      listProcesses: listProcessesMock,
-      killTree: killTreeMock,
-      readDaemonPid: () => 100,
-    });
-
-    await expect(session.listTabs()).rejects.toMatchObject({ status: 502 });
-    expect(execFileMock).toHaveBeenCalledTimes(1);
-    expect(killTreeMock).not.toHaveBeenCalled();
-
-    // 非 21 错误：根本不查进程列表
-    const { fn: execOther } = mockExecFile([{ stdout: JSON.stringify({ success: false, error: 'network error' }) }]);
-    const listOther = vi.fn(async () => []);
-    const session2 = makeSession({ execFile: execOther, listProcesses: listOther });
-    await expect(session2.listTabs()).rejects.toMatchObject({ status: 502, message: '浏览器命令失败：network error' });
-    expect(listOther).not.toHaveBeenCalled();
   });
 });

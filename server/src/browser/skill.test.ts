@@ -5,7 +5,19 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BrowserInstall } from './install.js';
-import { CHROME_ARGS, CHROME_DISABLE_FEATURES, CHROME_SCREEN_INFO, buildChromeArgs, chromeArgs, ensureBrowserPlugin, resolveBrowserLang, skillMarkdown, wrapperScript } from './skill.js';
+import {
+  CHROME_ARGS,
+  CHROME_DISABLE_FEATURES,
+  CHROME_HEADED_DISABLE_FEATURES,
+  CHROME_SCREEN_INFO,
+  buildChromeArgs,
+  buildHeadedChromeArgs,
+  chromeArgs,
+  ensureBrowserPlugin,
+  resolveBrowserLang,
+  skillMarkdown,
+  wrapperScript,
+} from './skill.js';
 
 function findSh(): string | null {
   if (process.platform !== 'win32') return 'sh';
@@ -26,17 +38,14 @@ afterEach(() => {
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-/** 假的 agent-browser：把参数逐行写进 args.log；eval 时像 --json 输出一样回一个 UA */
+/** 假的 agent-browser：把参数逐行写进 args.log */
 function fakeBin(): string {
   const bin = path.join(dir, 'fake-agent-browser');
+  const toPosix = (p: string) => (process.platform === 'win32' ? p.replace(/\\/g, '/') : p);
   fs.writeFileSync(
     bin,
     `#!/bin/sh
-printf '%s\\n' "--- AGENT_BROWSER_SKILLS_DIR=\${AGENT_BROWSER_SKILLS_DIR:-}" "$@" >> ${JSON.stringify(path.join(dir, 'args.log'))}
-case " $* " in
-  *" eval "*) echo '{"success":true,"data":{"result":"Mozilla/5.0 HeadlessChrome/158.0.0.0 Safari/537.36"}}' ;;
-  *" get cdp-url "*) [ -n "\${FAKE_NO_CDP:-}" ] || echo '{"success":true,"data":{"cdpUrl":"ws://127.0.0.1:9999/devtools/browser/x"}}' ;;
-esac
+printf '%s\\n' "--- AGENT_BROWSER_SKILLS_DIR=\${AGENT_BROWSER_SKILLS_DIR:-}" "$@" >> '${toPosix(path.join(dir, 'args.log'))}'
 `,
     { mode: 0o755 },
   );
@@ -46,33 +55,75 @@ esac
 const install = (bin: string | null, skillsDir = path.join(dir, 'skill-data')) =>
   ({ binPath: () => bin, skillsDir: () => skillsDir }) as unknown as BrowserInstall;
 
+function spawnShAsync(
+  sh: string,
+  wrapper: string,
+  args: string[],
+  env: NodeJS.ProcessEnv,
+): Promise<{ status: number | null; stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(sh, [wrapper, ...args], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (d: string) => { stdout += d; });
+    child.stderr.on('data', (d: string) => { stderr += d; });
+    child.on('error', reject);
+    child.on('close', (status) => resolve({ status, stdout, stderr }));
+  });
+}
+
+async function startCdpServer(
+  handler?: (req: http.IncomingMessage, res: http.ServerResponse) => void,
+): Promise<{
+  url: string;
+  requests: Array<{ method: string; url: string; token: string | undefined }>;
+  close: () => Promise<void>;
+}> {
+  const requests: Array<{ method: string; url: string; token: string | undefined }> = [];
+  const server = http.createServer((req, res) => {
+    requests.push({
+      method: req.method ?? '',
+      url: req.url ?? '',
+      token: typeof req.headers['x-cosyee-agent-token'] === 'string' ? req.headers['x-cosyee-agent-token'] : undefined,
+    });
+    if (handler) {
+      handler(req, res);
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
+    res.end('ws://127.0.0.1:19222/devtools/browser/relay');
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as { port: number }).port;
+  return {
+    url: `http://127.0.0.1:${port}`,
+    requests,
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+  };
+}
+
 function gen(bin: string | null) {
   const pluginDir = path.join(dir, 'plugin');
   const dataDir = path.join(dir, 'data');
   fs.mkdirSync(dataDir, { recursive: true });
   fs.writeFileSync(path.join(dataDir, 'profiles.json'), JSON.stringify({ profiles: [{ id: 'default', name: '默认' }, { id: 'deadbeef', name: '测试' }] }));
-  ensureBrowserPlugin({ pluginDir, dataDir, install: install(bin), platform: 'darwin' });
+  ensureBrowserPlugin({ pluginDir, dataDir, install: install(bin), platform: 'darwin', agentApiFile: null });
   const wrapper = path.join(pluginDir, 'bin', 'cosyee-browser');
   const run = (...args: string[]) =>
     process.platform === 'win32'
-      ? spawnSync(SH_PATH ?? 'sh', [wrapper, ...args], { encoding: 'utf8', env: { ...process.env, COSYEE_BROWSER_CALLER: '', FAKE_NO_CDP: '' } })
-      : spawnSync(wrapper, args, { encoding: 'utf8', env: { ...process.env, COSYEE_BROWSER_CALLER: '', FAKE_NO_CDP: '' } });
+      ? spawnSync(SH_PATH ?? 'sh', [wrapper, ...args], { encoding: 'utf8', env: { ...process.env, COSYEE_BROWSER_CALLER: '' } })
+      : spawnSync(wrapper, args, { encoding: 'utf8', env: { ...process.env, COSYEE_BROWSER_CALLER: '' } });
+  const runAsync = (env: NodeJS.ProcessEnv, ...args: string[]) =>
+    spawnShAsync(SH_PATH ?? 'sh', wrapper, args, { ...process.env, COSYEE_BROWSER_CALLER: '', ...env });
   const calls = () =>
     fs
       .readFileSync(path.join(dir, 'args.log'), 'utf8')
       .split('--- ')
       .filter(Boolean)
       .map((c) => c.trim().split('\n'));
-  return { pluginDir, dataDir, wrapper, run, calls };
-}
-
-/** 同 gen，但用 sh 显式执行包装脚本（Windows 上不能直接执行 shebang 脚本），可带额外环境变量 */
-function genSh(bin: string | null) {
-  const g = gen(bin);
-  const sh = findSh() ?? 'sh';
-  const shRun = (env: Record<string, string>, ...args: string[]) =>
-    spawnSync(sh, [g.wrapper, ...args], { encoding: 'utf8', env: { ...process.env, COSYEE_BROWSER_CALLER: '', FAKE_NO_CDP: '', ...env } });
-  return { ...g, shRun };
+  return { pluginDir, dataDir, wrapper, run, runAsync, calls };
 }
 
 describe('cosyee:browser 插件', () => {
@@ -93,7 +144,7 @@ describe('cosyee:browser 插件', () => {
   it('内容没变不重写', () => {
     const { wrapper, pluginDir, dataDir } = gen(fakeBin());
     fs.utimesSync(wrapper, new Date(0), new Date(0));
-    ensureBrowserPlugin({ pluginDir, dataDir, install: install(path.join(dir, 'fake-agent-browser')), platform: 'darwin' });
+    ensureBrowserPlugin({ pluginDir, dataDir, install: install(path.join(dir, 'fake-agent-browser')), platform: 'darwin', agentApiFile: null });
     expect(fs.statSync(wrapper).mtimeMs).toBe(0);
   });
 
@@ -115,21 +166,29 @@ describe('cosyee:browser 插件', () => {
     expect(r.stderr).toContain('还没有安装');
   });
 
-  it.skipIf(!SH_PATH)('带上和面板一致的启动参数；首次自动写 UA；--profile 选身份', () => {
-    const { run, calls, dataDir } = gen(fakeBin());
-    expect(run('get', 'url').status).toBe(0);
-    expect(fs.readFileSync(path.join(dataDir, 'ua.txt'), 'utf8')).toBe('Mozilla/5.0 Chrome/158.0.0.0 Safari/537.36\n');
-    const [boot, first] = calls();
-    expect(boot).toEqual(['AGENT_BROWSER_SKILLS_DIR=', '--json', '--namespace', 'cosyee', '--session', 'cosyee', '--profile', `${dataDir}/profile`, '--idle-timeout', '1h', '--args', CHROME_ARGS, 'eval', 'navigator.userAgent']);
-    expect(first).toEqual(['AGENT_BROWSER_SKILLS_DIR=', '--namespace', 'cosyee', '--session', 'cosyee', '--profile', `${dataDir}/profile`, '--idle-timeout', '1h', '--args', chromeArgs('Mozilla/5.0 Chrome/158.0.0.0 Safari/537.36'), '--input-mode', 'human', 'get', 'url']);
-    expect(run('--profile', 'deadbeef', 'hover', '#a b').status).toBe(0);
-    expect(run('--profile=deadbeef', 'get', 'url').status).toBe(0);
-    const c = calls();
-    expect(c[2]!.slice(1, 11)).toEqual(['--namespace', 'cosyee', '--session', 'cosyee-deadbeef', '--profile', `${dataDir}/profiles/deadbeef`, '--idle-timeout', '1h', '--args', chromeArgs('Mozilla/5.0 Chrome/158.0.0.0 Safari/537.36')]);
-    expect(c[2]!.slice(-2)).toEqual(['hover', '#a b']);
-    expect(c[3]!.slice(-2)).toEqual(['get', 'url']);
-    if (process.platform !== 'win32') {
-      expect(fs.statSync(path.join(dataDir, 'profiles', 'deadbeef')).mode & 0o777).toBe(0o700);
+  it.skipIf(!SH_PATH)('通过 /api/browser/agent/cdp 附着中转；--profile 选身份；主会话不带 --pin-tab', async () => {
+    const { runAsync, calls, dataDir } = gen(fakeBin());
+    const srv = await startCdpServer();
+    const env = { COSYEE_API_URL: srv.url, COSYEE_AGENT_TOKEN: 'cdp-tok' };
+    try {
+      expect((await runAsync(env, 'get', 'url')).status).toBe(0);
+      expect((await runAsync(env, '--profile', 'deadbeef', 'get', 'title')).status).toBe(0);
+      expect((await runAsync(env, '--profile=deadbeef', 'get', 'url')).status).toBe(0);
+      expect(fs.existsSync(path.join(dataDir, 'ua.txt'))).toBe(false);
+      expect(fs.existsSync(path.join(dataDir, 'callers'))).toBe(false);
+      expect(srv.requests).toEqual([
+        { method: 'GET', url: '/api/browser/agent/cdp?profile=default&caller=', token: 'cdp-tok' },
+        { method: 'GET', url: '/api/browser/agent/cdp?profile=deadbeef&caller=', token: 'cdp-tok' },
+        { method: 'GET', url: '/api/browser/agent/cdp?profile=deadbeef&caller=', token: 'cdp-tok' },
+      ]);
+      const c = calls();
+      const ws = 'ws://127.0.0.1:19222/devtools/browser/relay';
+      expect(c[0]).toEqual(['AGENT_BROWSER_SKILLS_DIR=', '--namespace', 'cosyee', '--session', 'cosyee', '--cdp', ws, '--idle-timeout', '1h', '--input-mode', 'human', 'get', 'url']);
+      expect(c[1]).toEqual(['AGENT_BROWSER_SKILLS_DIR=', '--namespace', 'cosyee', '--session', 'cosyee-deadbeef', '--cdp', ws, '--idle-timeout', '1h', '--input-mode', 'human', 'get', 'title']);
+      expect(c[2]).toEqual(['AGENT_BROWSER_SKILLS_DIR=', '--namespace', 'cosyee', '--session', 'cosyee-deadbeef', '--cdp', ws, '--idle-timeout', '1h', '--input-mode', 'human', 'get', 'url']);
+      expect(c.flat().some((a) => a === '--pin-tab' || a === '--profile' || a === '--args' || a === '--user-agent')).toBe(false);
+    } finally {
+      await srv.close();
     }
   });
 
@@ -165,137 +224,217 @@ describe('cosyee:browser 插件', () => {
     expect(JSON.parse(run('profiles').stdout).profiles).toHaveLength(2);
   });
 
-  it.skipIf(!SH_PATH)('身份在登录窗口里时不启动浏览器（退出码 4），其他身份照常', () => {
-    const { run, dataDir } = gen(fakeBin());
-    fs.mkdirSync(path.join(dataDir, 'profile'), { recursive: true });
-    fs.writeFileSync(path.join(dataDir, 'profile', 'CosyeeWindow'), '1\n');
-    const r = run('get', 'url');
-    expect(r.status).toBe(4);
-    expect(r.stderr).toContain('独立的 Chrome 窗口');
-    expect(fs.existsSync(path.join(dir, 'args.log'))).toBe(false);
-    expect(run('--profile', 'deadbeef', 'get', 'url').status).toBe(0);
+  it.skipIf(!SH_PATH)('agent/cdp 返回 409 → stderr 打印正文并 exit 7；其他错误/非法地址 → exit 5；401/403 重读令牌重试', async () => {
+    const { runAsync } = gen(fakeBin());
+    let mode: '409' | '500' | 'badws' | 'auth' = '409';
+    const srv = await startCdpServer((req, res) => {
+      if (mode === '409') {
+        res.writeHead(409, { 'content-type': 'text/plain; charset=utf-8' });
+        res.end('用户正在操作浏览器，等用户点「交还」后再继续');
+      } else if (mode === '500') {
+        res.writeHead(500, { 'content-type': 'text/plain; charset=utf-8' });
+        res.end('chrome failed');
+      } else if (mode === 'badws') {
+        res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
+        res.end('http://not-ws');
+      } else {
+        if (req.headers['x-cosyee-agent-token'] !== 'fresh-cdp-tok') {
+          res.writeHead(401, { 'content-type': 'text/plain; charset=utf-8' });
+          res.end('unauthorized');
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
+        res.end('ws://127.0.0.1:19222/devtools/browser/retried');
+      }
+    });
+    const env = { COSYEE_API_URL: srv.url, COSYEE_AGENT_TOKEN: 'tok' };
+    try {
+      const r409 = await runAsync(env, 'get', 'url');
+      expect(r409.status).toBe(7);
+      expect(r409.stderr).toContain('用户正在操作浏览器');
+      expect(fs.existsSync(path.join(dir, 'args.log'))).toBe(false);
+
+      mode = '500';
+      const r500 = await runAsync(env, 'get', 'url');
+      expect(r500.status).toBe(5);
+      expect(fs.existsSync(path.join(dir, 'args.log'))).toBe(false);
+
+      mode = 'badws';
+      const rBad = await runAsync(env, 'get', 'url');
+      expect(rBad.status).toBe(5);
+      expect(fs.existsSync(path.join(dir, 'args.log'))).toBe(false);
+
+      mode = 'auth';
+      const apiFile = path.join(dir, 'cdp-api.json');
+      fs.writeFileSync(apiFile, JSON.stringify({ url: srv.url, token: 'fresh-cdp-tok' }));
+      const rRetry = await runAsync({ ...env, COSYEE_AGENT_API_FILE: apiFile, COSYEE_AGENT_TOKEN: 'stale-tok' }, 'get', 'url');
+      expect(rRetry.status, rRetry.stderr).toBe(0);
+      expect(srv.requests.slice(-2).map((r) => r.token)).toEqual(['stale-tok', 'fresh-cdp-tok']);
+    } finally {
+      await srv.close();
+    }
   });
 
-  it('委派子代理（COSYEE_BROWSER_CALLER）：独立会话附着主会话的 Chrome、--pin-tab，不带启动参数，并登记子会话', () => {
-    const { shRun, calls, dataDir } = genSh(fakeBin());
-    expect(shRun({}, 'get', 'url').status).toBe(0); // 先让主会话写好 ua.txt
-    fs.rmSync(path.join(dir, 'args.log'));
-    expect(shRun({ COSYEE_BROWSER_CALLER: 'job_A-1' }, 'get', 'title').status).toBe(0);
-    expect(shRun({ COSYEE_BROWSER_CALLER: 'job_A-1' }, '--profile', 'deadbeef', 'get', 'title').status).toBe(0);
-    const c = calls();
-    const cdp = 'ws://127.0.0.1:9999/devtools/browser/x';
-    // 默认身份：先问主会话的 cdp 地址（浏览器在跑，不再拉起），再用独立会话附着
-    expect(c).toHaveLength(4);
-    expect(c[0]).toEqual(['AGENT_BROWSER_SKILLS_DIR=', '--json', '--namespace', 'cosyee', '--session', 'cosyee', 'get', 'cdp-url']);
-    expect(c[1]).toEqual(['AGENT_BROWSER_SKILLS_DIR=', '--namespace', 'cosyee', '--session', 'cosyee-c-job_A-1', '--cdp', cdp, '--pin-tab', '--idle-timeout', '1h', '--input-mode', 'human', 'get', 'title']);
-    expect(c[1]!.join(' ')).not.toMatch(/--profile|--args|--user-agent/);
-    // 非默认身份：会话名带身份前缀
-    expect(c[2]!.slice(0, 7)).toEqual(['AGENT_BROWSER_SKILLS_DIR=', '--json', '--namespace', 'cosyee', '--session', 'cosyee-deadbeef', 'get']);
-    expect(c[3]!.slice(1, 8)).toEqual(['--namespace', 'cosyee', '--session', 'cosyee-deadbeef-c-job_A-1', '--cdp', cdp, '--pin-tab']);
-    expect(fs.existsSync(path.join(dataDir, 'callers', 'cosyee-c-job_A-1'))).toBe(true);
-    expect(fs.existsSync(path.join(dataDir, 'callers', 'cosyee-deadbeef-c-job_A-1'))).toBe(true);
+  it.skipIf(!SH_PATH)('委派子代理（COSYEE_BROWSER_CALLER）：带 caller 请求 agent/cdp、独立会话 --pin-tab、登记 callers、净化截断', async () => {
+    const { runAsync, calls, dataDir } = gen(fakeBin());
+    const srv = await startCdpServer();
+    const baseEnv = { COSYEE_API_URL: srv.url, COSYEE_AGENT_TOKEN: 'cdp-tok' };
+    try {
+      expect((await runAsync({ ...baseEnv, COSYEE_BROWSER_CALLER: 'job_A-1' }, 'get', 'title')).status).toBe(0);
+      expect((await runAsync({ ...baseEnv, COSYEE_BROWSER_CALLER: 'job_A-1' }, '--profile', 'deadbeef', 'get', 'title')).status).toBe(0);
+      const ws = 'ws://127.0.0.1:19222/devtools/browser/relay';
+      expect(srv.requests).toEqual([
+        { method: 'GET', url: '/api/browser/agent/cdp?profile=default&caller=job_A-1', token: 'cdp-tok' },
+        { method: 'GET', url: '/api/browser/agent/cdp?profile=deadbeef&caller=job_A-1', token: 'cdp-tok' },
+      ]);
+      const c = calls();
+      expect(c).toHaveLength(2);
+      expect(c[0]).toEqual(['AGENT_BROWSER_SKILLS_DIR=', '--namespace', 'cosyee', '--session', 'cosyee-c-job_A-1', '--cdp', ws, '--pin-tab', '--idle-timeout', '1h', '--input-mode', 'human', 'get', 'title']);
+      expect(c[1]).toEqual(['AGENT_BROWSER_SKILLS_DIR=', '--namespace', 'cosyee', '--session', 'cosyee-deadbeef-c-job_A-1', '--cdp', ws, '--pin-tab', '--idle-timeout', '1h', '--input-mode', 'human', 'get', 'title']);
+      expect(fs.existsSync(path.join(dataDir, 'callers', 'cosyee-c-job_A-1'))).toBe(true);
+      expect(fs.existsSync(path.join(dataDir, 'callers', 'cosyee-deadbeef-c-job_A-1'))).toBe(true);
+
+      // profiles / skills / close 不碰浏览器，也不请求 agent/cdp
+      const reqCountBefore = srv.requests.length;
+      const dirtyEnv = { ...baseEnv, COSYEE_BROWSER_CALLER: 'a'.repeat(30) + '$(x)' };
+      expect((await runAsync(dirtyEnv, 'profiles')).status).toBe(0);
+      expect((await runAsync(dirtyEnv, 'close')).status).toBe(2);
+      expect((await runAsync(dirtyEnv, 'skills', 'get', 'core')).status).toBe(0);
+      expect(srv.requests.length).toBe(reqCountBefore);
+
+      // 调用方 id 被净化截断到 24 字符
+      expect((await runAsync(dirtyEnv, 'get', 'title')).status).toBe(0);
+      expect(srv.requests.at(-1)!.url).toBe(`/api/browser/agent/cdp?profile=default&caller=${'a'.repeat(24)}`);
+      expect(calls().at(-1)![4]).toBe(`cosyee-c-${'a'.repeat(24)}`);
+    } finally {
+      await srv.close();
+    }
   });
 
-  it('委派子代理：主会话浏览器没启动时先按面板的启动参数拉起；拿不到 cdp 地址就报错，不回退到共享会话', () => {
-    const { shRun, calls, dataDir } = genSh(fakeBin());
-    const r = shRun({ COSYEE_BROWSER_CALLER: 'x'.repeat(40) + '!/..', FAKE_NO_CDP: '1' }, 'open', 'https://example.com');
-    // 默认身份没有 DevToolsActivePort：报错
-    expect(r.status).toBe(5);
-    expect(r.stderr).toContain('拿不到内置浏览器的调试地址');
-    const all = calls().map((c) => c.join(' '));
-    expect(all.some((l) => /--session cosyee --profile .* tab list$/.test(l))).toBe(true); // 拉起主会话
-    expect(all.some((l) => l.includes('--pin-tab'))).toBe(false);
-    expect(all.every((l) => !/ open /.test(l))).toBe(true);
-    // 守护进程卡住但 Chrome 活着：从 profile 的 DevToolsActivePort 拼出调试地址，照常开独立的子会话
-    fs.mkdirSync(path.join(dataDir, 'profile'), { recursive: true });
-    fs.writeFileSync(path.join(dataDir, 'profile', 'DevToolsActivePort'), '62086\n/devtools/browser/0b7946e4-acd8-4567-aa12-fa5c2b0d2782\n');
-    const ok = shRun({ COSYEE_BROWSER_CALLER: 'job1', FAKE_NO_CDP: '1' }, 'get', 'title');
-    expect(ok.status).toBe(0);
-    const attach = calls().map((c) => c.join(' ')).filter((l) => l.includes('--pin-tab'));
-    expect(attach.some((l) => l.includes('--cdp ws://127.0.0.1:62086/devtools/browser/0b7946e4-acd8-4567-aa12-fa5c2b0d2782'))).toBe(true);
-  });
-
-  it('委派子代理：profiles / skills / close 等命令不碰浏览器，也不开子会话；调用方 id 被净化截断', () => {
-    const { shRun, calls, dataDir } = genSh(fakeBin());
-    const env = { COSYEE_BROWSER_CALLER: 'a'.repeat(30) + '$(x)' };
-    expect(shRun(env, 'profiles').status).toBe(0);
-    expect(shRun(env, 'close').status).toBe(2);
-    expect(shRun(env, 'skills', 'get', 'core').status).toBe(0);
-    expect(fs.existsSync(path.join(dataDir, 'callers'))).toBe(false);
-    expect(shRun(env, 'get', 'title').status).toBe(0);
-    const sessions = calls().flatMap((c) => (c.includes('--pin-tab') ? [c[c.indexOf('--session') + 1]] : []));
-    expect(sessions).toEqual([`cosyee-c-${'a'.repeat(24)}`]);
-  });
-
-  it('没有 COSYEE_BROWSER_CALLER（主会话）：行为不变，不附着、不登记', () => {
-    const { shRun, calls, dataDir } = genSh(fakeBin());
-    expect(shRun({}, 'get', 'url').status).toBe(0);
-    expect(calls().flat().some((a) => a === '--pin-tab' || a === '--cdp')).toBe(false);
-    expect(fs.existsSync(path.join(dataDir, 'callers'))).toBe(false);
-  });
-
-  it('拟人输入：click / fill / type / press 的简单形式改成一次 batch，失败退回原命令，带选项或 COSYEE_BROWSER_INPUT=fast 原样转发', () => {
-    const g = genSh(fakeBin());
-    // 换成会回应 batch 的假程序：记下 stdin 里的操作序列，FAKE_BATCH=ok 时每步都成功，fill 预备回报「原来有内容」
+  it.skipIf(!SH_PATH)('拟人输入：click / fill / type / press / hover / scroll，剥离 --human，scroll 分段，hover 停顿，失败退回', async () => {
+    const g = gen(fakeBin());
     const bin = path.join(dir, 'fake-agent-browser');
+    const toPosix = (p: string) => (process.platform === 'win32' ? p.replace(/\\/g, '/') : p);
+    const batchLog = toPosix(path.join(dir, 'batch.log'));
     fs.appendFileSync(
       bin,
       `case " $* " in
-  *" batch "*) cat >> ${JSON.stringify(path.join(dir, 'batch.log'))}; echo >> ${JSON.stringify(path.join(dir, 'batch.log'))}
+  *" batch "*) cat >> '${batchLog}'; echo >> '${batchLog}'
     if [ -n "\${FAKE_BATCH:-}" ]; then i=0; while [ $i -lt 400 ]; do printf '{"success":true}'; i=$((i+1)); done; echo '{"result":"cosyee-ok:1"}'; fi ;;
 esac
 `,
     );
     const plans = () => fs.readFileSync(path.join(dir, 'batch.log'), 'utf8').split('\n').filter((l) => l.trim()).map((l) => JSON.parse(l) as string[][]);
-    const ok = { FAKE_BATCH: '1' };
-    expect(g.shRun({}, 'get', 'url').status).toBe(0); // 先写好 ua.txt
-    fs.rmSync(path.join(dir, 'args.log'));
+    const srv = await startCdpServer();
+    const baseEnv = { COSYEE_API_URL: srv.url, COSYEE_AGENT_TOKEN: 'cdp-tok' };
+    const ok = { ...baseEnv, FAKE_BATCH: '1' };
+    try {
+      const r1 = await g.runAsync(ok, 'click', '#a "b"');
+      expect(r1.status).toBe(0);
+      expect(r1.stdout).toContain('✓ Done');
+      const click = plans()[0]!;
+      expect(click[0]).toEqual(['hover', '#a "b"']);
+      expect(click.filter((s) => s[0] === 'mouse').map((s) => s[1])).toEqual(['down', 'up']);
+      expect(click.every((s) => s[0] !== 'wait' || /^\d+$/.test(s[1]!))).toBe(true);
+      const batchCall = g.calls().at(-1)!;
+      expect(batchCall.slice(-5)).toEqual(['--input-mode', 'human', '--json', 'batch', '--bail']);
+      expect(g.calls().some((c) => c.at(-2) === 'click')).toBe(false);
 
-    const r1 = g.shRun(ok, 'click', '#a "b"');
-    expect(r1.status).toBe(0);
-    expect(r1.stdout).toContain('✓ Done');
-    const click = plans()[0]!;
-    expect(click[0]).toEqual(['hover', '#a "b"']);
-    expect(click.filter((s) => s[0] === 'mouse').map((s) => s[1])).toEqual(['down', 'up']);
-    expect(click.every((s) => s[0] !== 'wait' || /^\d+$/.test(s[1]!))).toBe(true);
-    const batchCall = g.calls().at(-1)!;
-    expect(batchCall.slice(-5)).toEqual(['--input-mode', 'human', '--json', 'batch', '--bail']);
-    expect(g.calls().some((c) => c.at(-2) === 'click')).toBe(false);
+      // 带 --human 的 click / fill / type / press 剥离 --human 后仍走拟人 batch（不退回 1ms 机械点击）
+      expect((await g.runAsync(ok, 'click', '@e3', '--human')).status).toBe(0);
+      expect(plans().at(-1)![0]).toEqual(['hover', '@e3']);
+      expect((await g.runAsync(ok, 'click', '--human', '@e4')).status).toBe(0);
+      expect(plans().at(-1)![0]).toEqual(['hover', '@e4']);
 
-    expect(g.shRun(ok, 'fill', '@e1', '--', 'a 中文').status).toBe(0);
-    const [prep, keys] = plans().slice(1);
-    expect(prep!.at(-1)![0]).toBe('eval');
-    expect(prep!.at(-1)![1]).toContain('e.select()');
-    const steps = keys!.filter((s) => s[0] !== 'wait');
-    expect(steps.slice(0, 2)).toEqual([['keydown', '--', 'Backspace'], ['keyup', '--', 'Backspace']]);
-    expect(steps.filter((s) => s[0] === 'keydown').map((s) => s[2])).toEqual(['Backspace', 'a', ' ']);
-    expect(steps.filter((s) => s[0] === 'keyboard').map((s) => s[3]).join('')).toBe('中文');
+      expect((await g.runAsync(ok, 'fill', '@e1', '--human', '--', 'a 中文')).status).toBe(0);
+      const [prep, keys] = plans().slice(-2);
+      expect(prep!.at(-1)![0]).toBe('eval');
+      expect(prep!.at(-1)![1]).toContain('e.select()');
+      const steps = keys!.filter((s) => s[0] !== 'wait');
+      expect(steps.slice(0, 2)).toEqual([['keydown', '--', 'Backspace'], ['keyup', '--', 'Backspace']]);
+      expect(steps.filter((s) => s[0] === 'keydown').map((s) => s[2])).toEqual(['Backspace', 'a', ' ']);
+      expect(steps.filter((s) => s[0] === 'keyboard').map((s) => s[3]).join('')).toBe('中文');
 
-    expect(g.shRun(ok, 'press', 'Enter').status).toBe(0);
-    expect(plans().at(-1)!.filter((s) => s[0] !== 'wait')).toEqual([['keydown', '--', 'Enter'], ['keyup', '--', 'Enter']]);
+      expect((await g.runAsync(ok, 'press', 'Enter', '--human')).status).toBe(0);
+      expect(plans().at(-1)!.filter((s) => s[0] !== 'wait')).toEqual([['keydown', '--', 'Enter'], ['keyup', '--', 'Enter']]);
 
-    // batch 没有任何一步成功（比如找不到元素）：交给原生命令给出报错
-    fs.rmSync(path.join(dir, 'args.log'));
-    g.shRun({}, 'click', '@e9');
-    expect(g.calls().at(-1)!.slice(-2)).toEqual(['click', '@e9']);
-    g.shRun({}, 'fill', '@e9', 'x');
-    expect(g.calls().at(-1)!.slice(-3)).toEqual(['fill', '@e9', 'x']);
+      // hover：hover 后停 80–250ms
+      expect((await g.runAsync(ok, 'hover', '@e5', '--human')).status).toBe(0);
+      const hov = plans().at(-1)!;
+      expect(hov[0]).toEqual(['hover', '@e5']);
+      expect(hov[1]![0]).toBe('wait');
+      const hovWait = Number(hov[1]![1]);
+      expect(hovWait).toBeGreaterThanOrEqual(80);
+      expect(hovWait).toBeLessThanOrEqual(250);
 
-    // 带选项、组合键或显式关闭：原样转发，不走 batch
-    fs.rmSync(path.join(dir, 'args.log'));
-    g.shRun(ok, 'click', '--new-tab', '@e1');
-    g.shRun(ok, 'press', 'Control+a');
-    g.shRun(ok, 'type', '@e1', '--delay', '10', '--', 'x');
-    g.shRun({ ...ok, COSYEE_BROWSER_INPUT: 'fast' }, 'fill', '@e1', 'x');
-    expect(g.calls().map((c) => c.slice(c.indexOf('human') + 1))).toEqual([
-      ['click', '--new-tab', '@e1'],
-      ['press', 'Control+a'],
-      ['type', '@e1', '--delay', '10', '--', 'x'],
-      ['fill', '@e1', 'x'],
-    ]);
-  });
+      // scroll：分段 mouse wheel，每段 60–140px，间隔 20–70ms
+      expect((await g.runAsync(ok, 'scroll', 'down', '500')).status).toBe(0);
+      const scDown = plans().at(-1)!;
+      const wheelDown = scDown.filter((s) => s[0] === 'mouse' && s[1] === 'wheel');
+      const waitsDown = scDown.filter((s) => s[0] === 'wait').map((s) => Number(s[1]));
+      expect(wheelDown.length).toBeGreaterThanOrEqual(4);
+      const dyList = wheelDown.map((s) => Number(s[2]));
+      expect(dyList.reduce((a, b) => a + b, 0)).toBe(500);
+      for (const dy of dyList) {
+        expect(dy).toBeGreaterThanOrEqual(60);
+        expect(dy).toBeLessThanOrEqual(140);
+      }
+      expect(waitsDown.length).toBe(wheelDown.length - 1);
+      for (const ms of waitsDown) {
+        expect(ms).toBeGreaterThanOrEqual(20);
+        expect(ms).toBeLessThanOrEqual(70);
+      }
 
-  it('CHROME_ARGS / chromeArgs：反自动化参数、系统语言解析与 UA 拼接和包装脚本一致', () => {
+      // scroll up / right / left / 默认
+      expect((await g.runAsync(ok, 'scroll', 'up', '300', '--human')).status).toBe(0);
+      const wheelUp = plans().at(-1)!.filter((s) => s[0] === 'mouse' && s[1] === 'wheel');
+      expect(wheelUp.map((s) => Number(s[2])).reduce((a, b) => a + b, 0)).toBe(-300);
+
+      expect((await g.runAsync(ok, 'scroll', 'right', '200')).status).toBe(0);
+      const wheelRight = plans().at(-1)!.filter((s) => s[0] === 'mouse' && s[1] === 'wheel');
+      expect(wheelRight.every((s) => s[2] === '0')).toBe(true);
+      expect(wheelRight.map((s) => Number(s[3])).reduce((a, b) => a + b, 0)).toBe(200);
+
+      expect((await g.runAsync(ok, 'scroll', 'left', '200')).status).toBe(0);
+      const wheelLeft = plans().at(-1)!.filter((s) => s[0] === 'mouse' && s[1] === 'wheel');
+      expect(wheelLeft.every((s) => s[2] === '0')).toBe(true);
+      expect(wheelLeft.map((s) => Number(s[3])).reduce((a, b) => a + b, 0)).toBe(-200);
+
+      expect((await g.runAsync(ok, 'scroll')).status).toBe(0);
+      const wheelDef = plans().at(-1)!.filter((s) => s[0] === 'mouse' && s[1] === 'wheel');
+      expect(wheelDef.map((s) => Number(s[2])).reduce((a, b) => a + b, 0)).toBe(300);
+
+      // batch 没有任何一步成功（比如找不到元素）：交给原生命令给出报错
+      fs.rmSync(path.join(dir, 'args.log'));
+      await g.runAsync(baseEnv, 'click', '@e9');
+      expect(g.calls().at(-1)!.slice(-2)).toEqual(['click', '@e9']);
+      await g.runAsync(baseEnv, 'fill', '@e9', 'x');
+      expect(g.calls().at(-1)!.slice(-3)).toEqual(['fill', '@e9', 'x']);
+      await g.runAsync(baseEnv, 'hover', '@e9');
+      expect(g.calls().at(-1)!.slice(-2)).toEqual(['hover', '@e9']);
+      await g.runAsync(baseEnv, 'scroll', 'down', '300');
+      expect(g.calls().at(-1)!.slice(-3)).toEqual(['scroll', 'down', '300']);
+
+      // 带选项、组合键或显式关闭：原样转发，不走 batch
+      fs.rmSync(path.join(dir, 'args.log'));
+      await g.runAsync(ok, 'click', '--new-tab', '@e1');
+      await g.runAsync(ok, 'press', 'Control+a');
+      await g.runAsync(ok, 'type', '@e1', '--delay', '10', '--', 'x');
+      await g.runAsync(ok, 'scroll', 'down', '500', '--selector', '.box');
+      await g.runAsync({ ...ok, COSYEE_BROWSER_INPUT: 'fast' }, 'fill', '@e1', 'x');
+      expect(g.calls().map((c) => c.slice(c.indexOf('human') + 1))).toEqual([
+        ['click', '--new-tab', '@e1'],
+        ['press', 'Control+a'],
+        ['type', '@e1', '--delay', '10', '--', 'x'],
+        ['scroll', 'down', '500', '--selector', '.box'],
+        ['fill', '@e1', 'x'],
+      ]);
+    } finally {
+      await srv.close();
+    }
+  }, 60_000);
+
+  it('CHROME_ARGS / chromeArgs（无界面）与 buildHeadedChromeArgs（有界面）分离，包装脚本改走 agent/cdp', () => {
     expect(resolveBrowserLang({ locale: 'zh-Hans-CN', env: {}, platform: 'darwin' })).toEqual({ lang: 'zh-CN', acceptLang: 'zh-CN,zh' });
     expect(resolveBrowserLang({ locale: 'zh-TW', env: {}, platform: 'darwin' })).toEqual({ lang: 'zh-TW', acceptLang: 'zh-TW,zh' });
     expect(resolveBrowserLang({ locale: 'en-US', env: { LANG: 'zh_CN.UTF-8' }, platform: 'linux' })).toEqual({ lang: 'zh-CN', acceptLang: 'zh-CN,zh' });
@@ -311,24 +450,52 @@ esac
       CHROME_SCREEN_INFO,
     ].join(','));
 
+    const headed = buildHeadedChromeArgs({ lang: 'zh-CN', acceptLang: 'zh-CN,zh' });
+    expect(headed).toEqual([
+      CHROME_HEADED_DISABLE_FEATURES,
+      '--lang=zh-CN',
+      '--accept-lang=zh-CN,zh',
+      '--disable-backgrounding-occluded-windows',
+      '--disable-renderer-backgrounding',
+      '--deny-permission-prompts',
+      '--hide-crash-restore-bubble',
+      '--mute-audio',
+      '--restore-last-session',
+    ]);
+    expect(headed.join(' ')).toContain('CalculateNativeWinOcclusion');
+    expect(headed.join(' ')).not.toMatch(/AutomationControlled|screen-info|user-agent|enable-automation|hide-scrollbars/);
+
     const ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36';
     expect(chromeArgs(null)).toBe(CHROME_ARGS);
     expect(chromeArgs(ua)).toBe(`${CHROME_ARGS},--user-agent=${ua}`);
 
     const script = wrapperScript({ bin: '/b/ab', dataDir: '/d', skillsDir: '/s' });
-    expect(script).toContain('RUN_ARGS="$ARGS,--user-agent=$UA"');
-    expect(script).toContain('--args "$RUN_ARGS" --input-mode human "$@"');
-    expect(script).not.toContain('--args "$ARGS" --user-agent "$UA"');
+    expect(script).toContain('/api/browser/agent/cdp');
+    expect(script).toContain('--max-time 60');
+    expect(script).toContain('--cdp "$CDP" --idle-timeout 1h --input-mode human "$@"');
+    expect(script).toContain('--cdp "$CDP" --pin-tab --idle-timeout 1h --input-mode human "$@"');
+    expect(script).not.toContain('CosyeeWindow');
+    expect(script).not.toContain('ua.txt');
+    expect(script).not.toContain('DevToolsActivePort');
+    expect(script).not.toContain('get cdp-url');
   });
 
-  it('SKILL.md 指向 social skill 与 references 读取条件，且不含品牌名', () => {
+  it('SKILL.md 指向 social skill 与 references 读取条件，满足长度与无品牌名约束', () => {
     const md = skillMarkdown('/tmp/cosyee-browser', 'darwin');
     expect(md).toContain('social skill');
     expect(md).toContain('references/grab.md');
     expect(md).toContain('references/scripting.md');
     expect(md).toContain('⟦内置浏览器元素｜');
+    expect(md).toContain('我来操作');
+    expect(md).toContain('交还');
+    expect(md).toContain('退出码 7');
+    expect(md).toContain('tab list');
     expect(md).not.toContain('references/social.md');
     expect(md).not.toMatch(/Cosyee/);
+    const fm = /^---\n[\s\S]*?\ndescription:\s*(.+)\n---\n([\s\S]*)$/.exec(md);
+    expect(fm).not.toBeNull();
+    expect([...fm![1]!].length).toBeLessThanOrEqual(200);
+    expect([...fm![2]!].length).toBeLessThan(8000);
   });
 
   it('sites 与 sites block 子命令：鉴权、profile 传递、JSON 转义与错误提示', async () => {
@@ -579,7 +746,7 @@ esac
     const binInvokeLines = script
       .split('\n')
       .filter((line) => line.includes('"$BIN"') && !line.includes('if [ -z "$BIN"'));
-    expect(binInvokeLines.length).toBe(6);
+    expect(binInvokeLines.length).toBe(3);
     for (const line of binInvokeLines) {
       expect(line).toContain('HOME="$AB_HOME" USERPROFILE="$AB_HOME"');
     }
@@ -631,28 +798,33 @@ esac
     const wrapper = path.join(pluginDir, 'bin', 'cosyee-browser');
     execFileSync(sh, ['-n', wrapper]);
 
-    const isolatedEnv: NodeJS.ProcessEnv = {
-      ...process.env,
-      HOME: toPosix(isolatedHome),
-      USERPROFILE: toPosix(isolatedHome),
-    };
-    delete isolatedEnv.COSYEE_API_URL;
-    delete isolatedEnv.COSYEE_AGENT_TOKEN;
-    delete isolatedEnv.COSYEE_AGENT_API_FILE;
-    delete isolatedEnv.COSYEE_HOME;
-    delete isolatedEnv.COSYEE_BROWSER_CALLER;
+    const srv = await startCdpServer();
+    try {
+      const isolatedEnv: NodeJS.ProcessEnv = {
+        ...process.env,
+        HOME: toPosix(isolatedHome),
+        USERPROFILE: toPosix(isolatedHome),
+        COSYEE_API_URL: srv.url,
+        COSYEE_AGENT_TOKEN: 'home-tok',
+      };
+      delete isolatedEnv.COSYEE_AGENT_API_FILE;
+      delete isolatedEnv.COSYEE_HOME;
+      delete isolatedEnv.COSYEE_BROWSER_CALLER;
 
-    const r1 = spawnSync(sh, [wrapper, 'skills', 'get', 'core'], { encoding: 'utf8', env: isolatedEnv });
-    expect(r1.status).toBe(0);
-    const r2 = spawnSync(sh, [wrapper, 'get', 'url'], { encoding: 'utf8', env: isolatedEnv });
-    expect(r2.status).toBe(0);
+      const r1 = await spawnShAsync(sh, wrapper, ['skills', 'get', 'core'], isolatedEnv);
+      expect(r1.status).toBe(0);
+      const r2 = await spawnShAsync(sh, wrapper, ['get', 'url'], isolatedEnv);
+      expect(r2.status).toBe(0);
 
-    const expectedHome = toPosix(canonicalHome);
-    const lines = fs.readFileSync(envLog, 'utf8').trim().split('\n');
-    expect(lines.length).toBe(3); // skills + 首次 eval UA + get url
-    for (const line of lines) {
-      expect(line).toContain(`HOME=${expectedHome} `);
-      expect(line).toContain(`USERPROFILE=${expectedHome} `);
+      const expectedHome = toPosix(canonicalHome);
+      const lines = fs.readFileSync(envLog, 'utf8').trim().split('\n');
+      expect(lines.length).toBe(2); // skills + get url
+      for (const line of lines) {
+        expect(line).toContain(`HOME=${expectedHome} `);
+        expect(line).toContain(`USERPROFILE=${expectedHome} `);
+      }
+    } finally {
+      await srv.close();
     }
   });
 });

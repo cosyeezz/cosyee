@@ -1,0 +1,187 @@
+import type { AddressInfo } from 'node:net';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { WebSocket, WebSocketServer } from 'ws';
+import { CdpConn } from './cdpConn.js';
+import { Cast } from './cast.js';
+
+describe('Cast 推流与不可见原生界面处理', () => {
+  let cdpWss: WebSocketServer;
+  let clientWss: WebSocketServer;
+  let cdpConn: CdpConn;
+  let serverSent: Array<{ method: string; params?: Record<string, unknown>; sessionId?: string }>;
+  let cdpSocket: WebSocket | null = null;
+  let evalHandler: ((expr: string) => unknown) | null = null;
+  let cast: Cast;
+
+  beforeEach(async () => {
+    serverSent = [];
+    evalHandler = null;
+    cdpWss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+    await new Promise<void>((r) => cdpWss.once('listening', r));
+    cdpWss.on('connection', (ws) => {
+      cdpSocket = ws;
+      ws.on('message', (data) => {
+        const m = JSON.parse(String(data)) as { id: number; method: string; params?: Record<string, unknown>; sessionId?: string };
+        serverSent.push({ method: m.method, params: m.params, sessionId: m.sessionId });
+        if (m.method === 'Target.getTargets') {
+          ws.send(JSON.stringify({
+            id: m.id,
+            result: { targetInfos: [{ targetId: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', type: 'page', url: 'https://example.com', title: 'Ex' }] },
+          }));
+        } else if (m.method === 'Target.attachToTarget') {
+          ws.send(JSON.stringify({ id: m.id, result: { sessionId: 'S1' } }));
+        } else if (m.method === 'Runtime.evaluate' && evalHandler) {
+          ws.send(JSON.stringify({ id: m.id, result: { result: { value: evalHandler(String(m.params?.expression ?? '')) } } }));
+        } else {
+          ws.send(JSON.stringify({ id: m.id, result: {} }));
+        }
+      });
+    });
+
+    clientWss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+    await new Promise<void>((r) => clientWss.once('listening', r));
+
+    cdpConn = await CdpConn.connect(`ws://127.0.0.1:${(cdpWss.address() as AddressInfo).port}/devtools/browser/cast`);
+    cast = new Cast({
+      keepaliveTargetId: () => null,
+      isHiddenTarget: () => false,
+      shouldInterceptFiles: () => true,
+      consumeUploadFiles: () => ['C:/tmp/a.txt'],
+      cleanupUpload: () => {},
+    });
+    await cast.bind(cdpConn);
+  });
+
+  afterEach(async () => {
+    cast.closeAllClients();
+    cast.unbind();
+    cdpConn.close();
+    await new Promise<void>((r) => clientWss.close(() => r()));
+    await new Promise<void>((r) => cdpWss.close(() => r()));
+  });
+
+  async function connectViewer(view: 'full' | 'state') {
+    const msgs: Record<string, unknown>[] = [];
+    const serverReady = new Promise<WebSocket>((resolve) => clientWss.once('connection', resolve));
+    const client = new WebSocket(`ws://127.0.0.1:${(clientWss.address() as AddressInfo).port}`);
+    client.on('message', (d) => msgs.push(JSON.parse(String(d))));
+    const [serverSide] = await Promise.all([serverReady, new Promise<void>((r) => client.once('open', r))]);
+    cast.addClient(serverSide, view);
+    await new Promise((r) => setTimeout(r, 30));
+    return { client, msgs };
+  }
+
+  it('view=state 不开启 Page.startScreencast，只收 tabs 等状态消息', async () => {
+    const { client, msgs } = await connectViewer('state');
+    expect(serverSent.some((x) => x.method === 'Page.startScreencast')).toBe(false);
+    expect(msgs.some((m) => m.type === 'tabs')).toBe(true);
+    client.close();
+  });
+
+  it('view=full 开启 Page.startScreencast 与 Fetch.enable，并处理 dialog / fileChooser / auth / input_text', async () => {
+    const { client, msgs } = await connectViewer('full');
+    expect(serverSent.some((x) => x.method === 'Page.startScreencast')).toBe(true);
+    expect(serverSent.some((x) => x.method === 'Fetch.enable')).toBe(true);
+
+    // 1. 触发 javascriptDialogOpening → 前端收到 cosyee_dialog → 回 answer_dialog
+    cdpSocket!.send(JSON.stringify({
+      method: 'Page.javascriptDialogOpening',
+      sessionId: 'S1',
+      params: { type: 'confirm', message: 'Are you sure?', defaultPrompt: '' },
+    }));
+    await new Promise((r) => setTimeout(r, 30));
+    const dlg = msgs.find((m) => m.type === 'cosyee_dialog') as { id: string; message: string } | undefined;
+    expect(dlg?.message).toBe('Are you sure?');
+
+    client.send(JSON.stringify({ type: 'answer_dialog', id: dlg!.id, accept: true }));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(serverSent.some((x) => x.method === 'Page.handleJavaScriptDialog' && x.params?.accept === true)).toBe(true);
+
+    // 2. 触发 fileChooserOpened → 前端收到 cosyee_file → 回 answer_file{done:true}
+    cdpSocket!.send(JSON.stringify({
+      method: 'Page.fileChooserOpened',
+      sessionId: 'S1',
+      params: { backendNodeId: 77, mode: 'selectSingle' },
+    }));
+    await new Promise((r) => setTimeout(r, 30));
+    const fc = msgs.find((m) => m.type === 'cosyee_file') as { id: string } | undefined;
+    expect(fc).toBeTruthy();
+
+    client.send(JSON.stringify({ type: 'answer_file', id: fc!.id, done: true }));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(serverSent.some((x) => x.method === 'DOM.setFileInputFiles')).toBe(true);
+
+    // 3. input_text → Input.insertText
+    client.send(JSON.stringify({ type: 'input_text', text: '你好' }));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(serverSent.some((x) => x.method === 'Input.insertText' && x.params?.text === '你好')).toBe(true);
+
+    client.close();
+  });
+
+  it('answer_select 单选在前面有 disabled 项时跳过禁用项计数，选禁用项直接 dismiss 不提交', async () => {
+    const options = [
+      { label: '禁用0', disabled: true, selected: false },
+      { label: '可用1', disabled: false, selected: true },
+      { label: '禁用2', disabled: true, selected: false },
+      { label: '可用3', disabled: false, selected: false },
+      { label: '可用4', disabled: false, selected: false },
+    ];
+    evalHandler = (expr) => {
+      if (expr.includes('getBoundingClientRect')) {
+        return { rect: { x: 10, y: 20, w: 120, h: 30 }, options, selectedIndex: 1, multiple: false };
+      }
+      if (expr.includes('sel.focus()')) {
+        return 1;
+      }
+      return true;
+    };
+
+    const { client, msgs } = await connectViewer('full');
+
+    const triggerSelect = async () => {
+      const before = msgs.length;
+      client.send(JSON.stringify({ type: 'input_mouse', eventType: 'mousePressed', x: 50, y: 30, button: 'left' }));
+      await new Promise((r) => setTimeout(r, 40));
+      const sel = msgs.slice(before).find((m) => m.type === 'cosyee_select') as { id: string } | undefined;
+      expect(sel).toBeTruthy();
+      return sel!.id;
+    };
+
+    // 1. 选 index=3（前面有禁用0、可用1、禁用2）：Home 落在可用1，只需 1 次 ArrowDown + Enter
+    const id1 = await triggerSelect();
+    const sentBefore1 = serverSent.length;
+    client.send(JSON.stringify({ type: 'answer_select', id: id1, index: 3 }));
+    await new Promise((r) => setTimeout(r, 40));
+    const keys1 = serverSent
+      .slice(sentBefore1)
+      .filter((x) => x.method === 'Input.dispatchKeyEvent' && x.params?.type === 'keyDown')
+      .map((x) => x.params?.key);
+    expect(keys1).toEqual(['Home', 'ArrowDown', 'Enter']);
+    expect(msgs.some((m) => m.type === 'cosyee_dismiss' && m.id === id1)).toBe(true);
+
+    // 2. 选 index=1（第一个可用项，前面有禁用0）：Home 即命中，0 次 ArrowDown
+    const id2 = await triggerSelect();
+    const sentBefore2 = serverSent.length;
+    client.send(JSON.stringify({ type: 'answer_select', id: id2, index: 1 }));
+    await new Promise((r) => setTimeout(r, 40));
+    const keys2 = serverSent
+      .slice(sentBefore2)
+      .filter((x) => x.method === 'Input.dispatchKeyEvent' && x.params?.type === 'keyDown')
+      .map((x) => x.params?.key);
+    expect(keys2).toEqual(['Home', 'Enter']);
+    expect(msgs.some((m) => m.type === 'cosyee_dismiss' && m.id === id2)).toBe(true);
+
+    // 3. 选禁用项 index=2：不发按键、不调 Runtime.evaluate，直接 dismiss
+    const id3 = await triggerSelect();
+    const sentBefore3 = serverSent.length;
+    client.send(JSON.stringify({ type: 'answer_select', id: id3, index: 2 }));
+    await new Promise((r) => setTimeout(r, 40));
+    const after3 = serverSent.slice(sentBefore3);
+    expect(after3.some((x) => x.method === 'Input.dispatchKeyEvent')).toBe(false);
+    expect(after3.some((x) => x.method === 'Runtime.evaluate')).toBe(false);
+    expect(msgs.some((m) => m.type === 'cosyee_dismiss' && m.id === id3)).toBe(true);
+
+    client.close();
+  });
+});

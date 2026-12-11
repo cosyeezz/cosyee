@@ -1,0 +1,851 @@
+// 真实有界面 Chrome 进程管理（无显示器主机退回 --headless=new）。
+// 负责启动、重启接管、Windows 透明后台/前台切换、保活窗口、关闭前清理辅助窗口与状态持久化。
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import fs from 'node:fs';
+import net from 'node:net';
+import path from 'node:path';
+import type { BrowserDisplay } from '@cosyee/shared';
+import { CdpConn } from './cdpConn.js';
+import { CHROME_DISABLE_FEATURES, CHROME_HEADED_DISABLE_FEATURES, CHROME_SCREEN_INFO, resolveBrowserLang } from './skill.js';
+import type { WinHelperEvent, WindowHelperLike } from './winHelper.js';
+
+const START_TIMEOUT_MS = 15_000;
+const CLOSE_TIMEOUT_MS = 10_000;
+const DEFAULT_BOUNDS: ChromeBounds = { left: 100, top: 80, width: 1280, height: 860 };
+
+export interface ChromeBounds {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+export interface ChromeStateFile {
+  port: number;
+  wsUrl: string;
+  pid: number | null;
+  bounds?: ChromeBounds;
+  tabs?: string[];
+  keepaliveTargetId?: string | null;
+}
+
+export interface ChromeEnsureResult {
+  port: number;
+  wsUrl: string;
+  pid: number | null;
+}
+
+export interface ChromeProcessDeps {
+  findChrome?: () => string | null;
+  freePort?: () => Promise<number>;
+  spawn?: typeof spawn;
+  fetch?: typeof fetch;
+  connectCdp?: (wsUrl: string) => Promise<CdpConn>;
+  platform?: NodeJS.Platform;
+  sleep?: (ms: number) => Promise<void>;
+  readChromeVersion?: (chromePath: string) => string | null;
+  cleanupForeignProfile?: () => Promise<boolean>;
+}
+
+export interface ChromeProcessOptions {
+  profileId: string;
+  profileDir: string;
+  dataDir: string;
+  helper: WindowHelperLike | null;
+  headless: boolean;
+  deps?: ChromeProcessDeps;
+}
+
+const defaultSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+/** 本主机是否只能无界面运行（Windows / macOS 有桌面，Linux 看 DISPLAY / WAYLAND_DISPLAY） */
+export function isHeadlessHost(platform: NodeJS.Platform = process.platform, env: NodeJS.ProcessEnv = process.env): boolean {
+  if (env.COSYEE_BROWSER_HEADLESS === '1') return true;
+  if (platform === 'win32' || platform === 'darwin') return false;
+  return !env.DISPLAY && !env.WAYLAND_DISPLAY;
+}
+
+/** 本机的 Google Chrome；找不到返回 null */
+export function findChrome(
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+  exists: (p: string) => boolean = fs.existsSync,
+): string | null {
+  const list: string[] = [];
+  if (platform === 'darwin') {
+    const app = 'Google Chrome.app/Contents/MacOS/Google Chrome';
+    list.push(path.posix.join('/Applications', app));
+    if (env.HOME) list.push(path.posix.join(env.HOME, 'Applications', app));
+  } else if (platform === 'win32') {
+    for (const k of ['PROGRAMFILES', 'PROGRAMFILES(X86)', 'LOCALAPPDATA']) {
+      const base = env[k];
+      if (base) list.push(path.win32.join(base, 'Google', 'Chrome', 'Application', 'chrome.exe'));
+    }
+  } else {
+    list.push('/usr/bin/google-chrome', '/usr/bin/google-chrome-stable', '/opt/google/chrome/chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser');
+  }
+  return list.find((p) => exists(p)) ?? null;
+}
+
+/** 本机一个空闲端口 */
+export function freePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const a = srv.address();
+      srv.close(() => (a && typeof a === 'object' ? resolve(a.port) : reject(new Error('没有空闲端口'))));
+    });
+  });
+}
+
+function decodeURIComponentSafe(s: string): string {
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return s;
+  }
+}
+
+/** 可恢复的标签页地址：只要 http(s)，跳过「登录 Chrome」同步页和 Google 拒绝页 */
+export function restorableUrl(url: string): boolean {
+  if (!/^https?:/i.test(url)) return false;
+  if (!/^https:\/\/accounts\.google\.com\//i.test(url)) return true;
+  const u = decodeURIComponentSafe(url);
+  return !/signin\/chrome\/|\/signin\/rejected|flowName=GlifDesktopChrome/i.test(u);
+}
+
+/** 按当前 Chrome 版本生成无界面模式用的 UA（不再读 ua.txt） */
+export function buildHeadlessUa(version: string | null, platform: NodeJS.Platform = process.platform): string {
+  const ver = version && /^\d+(?:\.\d+){1,3}$/.test(version) ? version : '136.0.0.0';
+  const osPart =
+    platform === 'darwin'
+      ? 'Macintosh; Intel Mac OS X 10_15_7'
+      : platform === 'win32'
+        ? 'Windows NT 10.0; Win64; x64'
+        : 'X11; Linux x86_64';
+  return `Mozilla/5.0 (${osPart}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${ver} Safari/537.36`;
+}
+
+/** 读取 Chrome 版本号（无界面模式每次启动生成 UA 用） */
+export function readChromeVersion(chromePath: string): string | null {
+  try {
+    const out = execFileSync(chromePath, ['--version'], { encoding: 'utf8', timeout: 3_000, windowsHide: true });
+    const m = /(\d+\.\d+\.\d+\.\d+)/.exec(out);
+    return m ? m[1]! : null;
+  } catch {
+    return null;
+  }
+}
+
+/** 构造 Chrome 启动参数 */
+export function chromeLaunchArgs(opts: {
+  profileDir: string;
+  port: number;
+  headless: boolean;
+  lang?: string;
+  acceptLang?: string;
+  headlessUa?: string | null;
+  bounds?: ChromeBounds | null;
+  platform?: NodeJS.Platform;
+  restoreSession?: boolean;
+}): string[] {
+  const { lang, acceptLang } = opts.lang && opts.acceptLang
+    ? { lang: opts.lang, acceptLang: opts.acceptLang }
+    : resolveBrowserLang();
+  const platform = opts.platform ?? process.platform;
+  const args = [
+    `--user-data-dir=${opts.profileDir}`,
+    `--remote-debugging-port=${opts.port}`,
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--use-mock-keychain',
+    '--password-store=basic',
+    '--disable-backgrounding-occluded-windows',
+    '--disable-renderer-backgrounding',
+    '--deny-permission-prompts',
+    '--hide-crash-restore-bubble',
+    '--mute-audio',
+    `--lang=${lang}`,
+    `--accept-lang=${acceptLang}`,
+  ];
+  if (opts.restoreSession !== false) args.push('--restore-last-session');
+
+  if (opts.headless) {
+    args.push(
+      '--headless=new',
+      CHROME_DISABLE_FEATURES,
+      '--disable-blink-features=AutomationControlled',
+      CHROME_SCREEN_INFO,
+    );
+    if (opts.headlessUa) args.push(`--user-agent=${opts.headlessUa}`);
+  } else {
+    args.push(CHROME_HEADED_DISABLE_FEATURES);
+    const w = opts.bounds?.width ?? DEFAULT_BOUNDS.width;
+    const h = opts.bounds?.height ?? DEFAULT_BOUNDS.height;
+    if (platform === 'win32') {
+      // Windows 先在屏幕外启动，助手设好透明后再移入主屏工作区
+      args.push('--window-position=-4400,100', `--window-size=${w},${h}`);
+    } else {
+      args.push(`--window-size=${w},${h}`);
+    }
+  }
+  return args;
+}
+
+function pidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+/** 等 profile 释放（macOS / Linux 上 SingletonLock 为悬空软链接） */
+export async function waitUnlocked(profileDir: string, sleep: (ms: number) => Promise<void> = defaultSleep, timeoutMs = 5_000): Promise<void> {
+  const lock = path.join(profileDir, 'SingletonLock');
+  const until = Date.now() + timeoutMs;
+  for (;;) {
+    let target: string;
+    try {
+      target = fs.readlinkSync(lock);
+    } catch {
+      return;
+    }
+    if (!pidAlive(Number(target.split('-').pop()))) return;
+    if (Date.now() >= until) throw new Error('这个身份的浏览器没能关掉（profile 还被占用）');
+    await sleep(200);
+  }
+}
+
+/** 等 Chrome 调试端口就绪，返回 browser 级 WebSocket 地址 */
+export async function waitReady(
+  port: number,
+  isExited: () => boolean,
+  fetchFn: typeof fetch = fetch,
+  sleep: (ms: number) => Promise<void> = defaultSleep,
+  timeoutMs = START_TIMEOUT_MS,
+): Promise<string> {
+  const until = Date.now() + timeoutMs;
+  while (Date.now() < until) {
+    if (isExited()) throw new Error('Chrome 启动后马上退出了（这个身份的浏览器可能还开着）');
+    try {
+      const r = await fetchFn(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(1_000) });
+      if (r.ok) {
+        const j = (await r.json()) as { webSocketDebuggerUrl?: unknown };
+        const ws = typeof j.webSocketDebuggerUrl === 'string' ? j.webSocketDebuggerUrl : '';
+        if (/^ws:\/\/(?:127\.0\.0\.1|localhost):\d+\//.test(ws)) return ws;
+      }
+    } catch { /* 还没起来 */ }
+    await sleep(200);
+  }
+  throw new Error('Chrome 启动超时');
+}
+
+export class ChromeProcess {
+  private proc: ChildProcess | null = null;
+  private pid: number | null = null;
+  private port = 0;
+  private wsUrl: string | null = null;
+  private conn: CdpConn | null = null;
+  private _keepaliveTargetId: string | null = null;
+  private _mainWindowId: number | null = null;
+  private _mainHwnd = 0;
+  private recoveringMain = false;
+  private _display: BrowserDisplay;
+  private _running = false;
+  private exited = true;
+  private ensuring: Promise<ChromeEnsureResult> | null = null;
+  private closing: Promise<void> | null = null;
+  private tabSnapshot: string[] = [];
+  private savedBounds: ChromeBounds = { ...DEFAULT_BOUNDS };
+  private exitListeners = new Set<() => void>();
+  private displayListeners = new Set<(d: BrowserDisplay) => void>();
+  private helperUnsub: (() => void) | null = null;
+  private stoleFocusCount = 0;
+
+  constructor(private readonly opts: ChromeProcessOptions) {
+    this._display = opts.headless ? 'headless' : 'closed';
+    const saved = this.readState();
+    if (saved?.bounds) this.savedBounds = saved.bounds;
+    if (Array.isArray(saved?.tabs)) this.tabSnapshot = saved.tabs.filter(restorableUrl);
+    if (opts.helper) {
+      this.helperUnsub = opts.helper.onEvent((ev) => this.onHelperEvent(ev));
+    }
+  }
+
+  private platform(): NodeJS.Platform {
+    return this.opts.deps?.platform ?? process.platform;
+  }
+
+  private sleep(ms: number): Promise<void> {
+    return (this.opts.deps?.sleep ?? defaultSleep)(ms);
+  }
+
+  private fetchFn(): typeof fetch {
+    return this.opts.deps?.fetch ?? fetch;
+  }
+
+  private stateFile(): string {
+    return path.join(this.opts.dataDir, 'chrome', `${this.opts.profileId}.json`);
+  }
+
+  private readState(): ChromeStateFile | null {
+    try {
+      const raw = JSON.parse(fs.readFileSync(this.stateFile(), 'utf8')) as Partial<ChromeStateFile>;
+      if (!raw || typeof raw !== 'object') return null;
+      return {
+        port: typeof raw.port === 'number' ? raw.port : 0,
+        wsUrl: typeof raw.wsUrl === 'string' ? raw.wsUrl : '',
+        pid: typeof raw.pid === 'number' && raw.pid > 0 ? raw.pid : null,
+        ...(raw.bounds && typeof raw.bounds.width === 'number' ? { bounds: raw.bounds } : {}),
+        ...(Array.isArray(raw.tabs) ? { tabs: raw.tabs.filter((x): x is string => typeof x === 'string') } : {}),
+        ...(typeof raw.keepaliveTargetId === 'string' ? { keepaliveTargetId: raw.keepaliveTargetId } : {}),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  private writeState(): void {
+    const file = this.stateFile();
+    try {
+      fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+      const data: ChromeStateFile = {
+        port: this.port,
+        wsUrl: this.wsUrl ?? '',
+        pid: this.pid,
+        bounds: this.savedBounds,
+        tabs: this.tabSnapshot,
+        keepaliveTargetId: this._keepaliveTargetId,
+      };
+      const tmp = `${file}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', { mode: 0o600 });
+      fs.renameSync(tmp, file);
+    } catch { /* 写盘失败不影响运行 */ }
+  }
+
+  private setDisplay(d: BrowserDisplay): void {
+    if (this._display === d) return;
+    this._display = d;
+    for (const cb of [...this.displayListeners]) {
+      try {
+        cb(d);
+      } catch { /* ignore */ }
+    }
+  }
+
+  running(): boolean {
+    return this._running && this.conn !== null && this.conn.isOpen();
+  }
+
+  display(): BrowserDisplay {
+    if (!this._running) return 'closed';
+    return this.opts.headless ? 'headless' : this._display;
+  }
+
+  keepaliveTargetId(): string | null {
+    return this._keepaliveTargetId;
+  }
+
+  mainWindowId(): number | null {
+    return this._mainWindowId;
+  }
+
+  cdp(): CdpConn | null {
+    return this.conn && this.conn.isOpen() ? this.conn : null;
+  }
+
+  wsEndpoint(): string | null {
+    return this.running() ? this.wsUrl : null;
+  }
+
+  processPid(): number | null {
+    return this.pid;
+  }
+
+  snapshotTabs(urls: string[]): void {
+    const next = urls.filter(restorableUrl);
+    if (next.length > 0) {
+      this.tabSnapshot = next;
+      this.writeState();
+    }
+  }
+
+  onExit(cb: () => void): () => void {
+    this.exitListeners.add(cb);
+    return () => this.exitListeners.delete(cb);
+  }
+
+  onDisplayChange(cb: (d: BrowserDisplay) => void): () => void {
+    this.displayListeners.add(cb);
+    return () => this.displayListeners.delete(cb);
+  }
+
+  private onHelperEvent(ev: WinHelperEvent): void {
+    if (this.pid && ev.pid !== this.pid) return;
+    if (ev.event === 'minimized') {
+      this.setDisplay('hidden');
+    } else if (ev.event === 'mainClosed') {
+      this._mainWindowId = null;
+      this._mainHwnd = 0;
+      this.setDisplay('closed');
+    } else if (ev.event === 'stoleFocus') {
+      this.stoleFocusCount++;
+      if (!ev.restored) {
+        console.warn(`[browser] Chrome 窗口抢占焦点且未能归还 (profile=${this.opts.profileId}, hwnd=${ev.hwnd}, count=${this.stoleFocusCount})`);
+      }
+    }
+  }
+
+  /** 确保 Chrome 在运行（并发调用合并） */
+  ensure(): Promise<ChromeEnsureResult> {
+    if (this.running() && this.wsUrl && this.port) {
+      return Promise.resolve({ port: this.port, wsUrl: this.wsUrl, pid: this.pid });
+    }
+    if (this.ensuring) return this.ensuring;
+    this.ensuring = this.doEnsure().finally(() => {
+      this.ensuring = null;
+    });
+    return this.ensuring;
+  }
+
+  private async doEnsure(): Promise<ChromeEnsureResult> {
+    if (this.closing) await this.closing.catch(() => {});
+    // 1. 尝试接管服务重启前留下的同身份 Chrome
+    const adopted = await this.tryAdopt();
+    if (adopted) return adopted;
+
+    // 2. 启动新 Chrome
+    const chromeBin = (this.opts.deps?.findChrome ?? (() => findChrome(this.platform())))();
+    if (!chromeBin) throw new Error('没有找到 Google Chrome：请在本机安装 Chrome');
+
+    fs.mkdirSync(this.opts.profileDir, { recursive: true, mode: 0o700 });
+    await this.opts.deps?.cleanupForeignProfile?.().catch(() => false);
+    await waitUnlocked(this.opts.profileDir, (ms) => this.sleep(ms));
+
+    const port = await (this.opts.deps?.freePort ?? freePort)();
+    let headlessUa: string | null = null;
+    if (this.opts.headless) {
+      const ver = (this.opts.deps?.readChromeVersion ?? readChromeVersion)(chromeBin);
+      headlessUa = buildHeadlessUa(ver, this.platform());
+    }
+
+    const args = chromeLaunchArgs({
+      profileDir: this.opts.profileDir,
+      port,
+      headless: this.opts.headless,
+      headlessUa,
+      bounds: this.savedBounds,
+      platform: this.platform(),
+    });
+
+    const spawnFn = this.opts.deps?.spawn ?? spawn;
+    this.exited = false;
+    const proc = spawnFn(chromeBin, args, {
+      stdio: 'ignore',
+      windowsHide: this.opts.headless,
+    });
+    this.proc = proc;
+    this.pid = proc.pid ?? null;
+
+    proc.once('exit', () => {
+      this.exited = true;
+      if (this.proc === proc) this.handleExit();
+    });
+    proc.once('error', () => {
+      this.exited = true;
+      if (this.proc === proc) this.handleExit();
+    });
+
+    let wsUrl: string;
+    try {
+      wsUrl = await waitReady(port, () => this.exited, this.fetchFn(), (ms) => this.sleep(ms));
+    } catch (e) {
+      this.killProcess();
+      throw e;
+    }
+
+    const connect = this.opts.deps?.connectCdp ?? ((u: string) => CdpConn.connect(u));
+    let conn: CdpConn;
+    try {
+      conn = await connect(wsUrl);
+    } catch (e) {
+      this.killProcess();
+      throw e;
+    }
+
+    this.port = port;
+    this.wsUrl = wsUrl;
+    this.conn = conn;
+    this._running = true;
+    conn.onClose(() => {
+      if (this.conn === conn) this.handleExit();
+    });
+
+    try {
+      await this.setupAfterConnect(conn);
+    } catch (e) {
+      console.warn(`[browser] Chrome 启动后窗口初始化异常 (profile=${this.opts.profileId}):`, e);
+    }
+
+    this.writeState();
+    return { port: this.port, wsUrl: this.wsUrl, pid: this.pid };
+  }
+
+  private async tryAdopt(): Promise<ChromeEnsureResult | null> {
+    const saved = this.readState();
+    if (!saved || !saved.port || !saved.wsUrl) return null;
+    try {
+      const r = await this.fetchFn()(`http://127.0.0.1:${saved.port}/json/version`, { signal: AbortSignal.timeout(1_500) });
+      if (!r.ok) return null;
+      const j = (await r.json()) as { webSocketDebuggerUrl?: unknown };
+      const liveWs = typeof j.webSocketDebuggerUrl === 'string' ? j.webSocketDebuggerUrl : '';
+      if (!liveWs || liveWs !== saved.wsUrl) return null;
+
+      const connect = this.opts.deps?.connectCdp ?? ((u: string) => CdpConn.connect(u));
+      const conn = await connect(liveWs);
+      this.port = saved.port;
+      this.wsUrl = liveWs;
+      this.pid = saved.pid;
+      this.conn = conn;
+      this._running = true;
+      this.exited = false;
+      this._keepaliveTargetId = saved.keepaliveTargetId ?? null;
+      conn.onClose(() => {
+        if (this.conn === conn) this.handleExit();
+      });
+
+      await this.setupAdopted(conn);
+      this.writeState();
+      return { port: this.port, wsUrl: this.wsUrl, pid: this.pid };
+    } catch {
+      return null;
+    }
+  }
+
+  private async setupAdopted(conn: CdpConn): Promise<void> {
+    const targets = await this.getPageTargets(conn);
+    if (this._keepaliveTargetId && !targets.some((t) => t.targetId === this._keepaliveTargetId)) {
+      this._keepaliveTargetId = null;
+    }
+    if (this.opts.headless) {
+      this.setDisplay('headless');
+      return;
+    }
+    if (this.opts.helper && this.pid && pidAlive(this.pid)) {
+      const m = await this.opts.helper.manage(this.pid).catch(() => null);
+      if (m) this._mainHwnd = m.mainHwnd;
+      if (!this._keepaliveTargetId) await this.createKeepalive(conn);
+      const st = await this.opts.helper.state(this.pid).catch(() => null);
+      this.setDisplay(st?.mode === 'foreground' ? 'front' : st && st.mainHwnd ? 'hidden' : 'closed');
+    } else {
+      this.setDisplay('normal');
+    }
+    const mainPage = targets.find((t) => t.targetId !== this._keepaliveTargetId);
+    if (mainPage) {
+      const w = await conn.send<{ windowId?: number }>('Browser.getWindowForTarget', { targetId: mainPage.targetId }).catch(() => null);
+      if (typeof w?.windowId === 'number') this._mainWindowId = w.windowId;
+    }
+  }
+
+  private async setupAfterConnect(conn: CdpConn): Promise<void> {
+    if (this.opts.headless) {
+      this.setDisplay('headless');
+      return;
+    }
+    const pages = await this.getPageTargets(conn);
+    const firstPage = pages[0];
+    if (firstPage) {
+      const w = await conn.send<{ windowId?: number }>('Browser.getWindowForTarget', { targetId: firstPage.targetId }).catch(() => null);
+      if (typeof w?.windowId === 'number') this._mainWindowId = w.windowId;
+    }
+
+    if (!this.opts.helper || !this.pid) {
+      this.setDisplay('normal');
+      return;
+    }
+
+    // Windows 透明后台初始化：先托管隐藏，建保活窗并排除，再把主窗移回工作区
+    const managed = await this.opts.helper.manage(this.pid);
+    this._mainHwnd = managed.mainHwnd;
+    await this.createKeepalive(conn);
+
+    if (this._mainWindowId !== null) {
+      await conn.send('Browser.setWindowBounds', {
+        windowId: this._mainWindowId,
+        bounds: {
+          left: this.savedBounds.left,
+          top: this.savedBounds.top,
+          width: this.savedBounds.width,
+          height: this.savedBounds.height,
+          windowState: 'normal',
+        },
+      }).catch(() => {});
+    }
+    this.setDisplay('hidden');
+  }
+
+  private async createKeepalive(conn: CdpConn): Promise<void> {
+    if (!this.opts.helper || !this.pid) return;
+    const beforeState = await this.opts.helper.state(this.pid).catch(() => null);
+    const beforeHwnds = new Set((beforeState?.windows ?? []).map((w) => w.hwnd));
+
+    const created = await conn.send<{ targetId?: string }>('Target.createTarget', {
+      url: 'about:blank',
+      newWindow: true,
+      background: true,
+    });
+    if (typeof created.targetId !== 'string' || !created.targetId) return;
+    this._keepaliveTargetId = created.targetId;
+
+    // 轮询找到新出现的保活窗 HWND 并 exclude
+    for (let i = 0; i < 10; i++) {
+      const afterState = await this.opts.helper.state(this.pid).catch(() => null);
+      const added = (afterState?.windows ?? []).find(
+        (w) => !beforeHwnds.has(w.hwnd) && w.className === 'Chrome_WidgetWin_1' && w.hwnd !== this._mainHwnd,
+      );
+      if (added) {
+        await this.opts.helper.exclude(added.hwnd, this.pid).catch(() => {});
+        break;
+      }
+      await this.sleep(50);
+    }
+  }
+
+  /** 将新出现的非主窗口（例如子代理窗口）加入 Windows 助手排除列表 */
+  async excludeExtraWindows(knownHwnds?: Set<number>): Promise<number[]> {
+    if (!this.opts.helper || !this.pid || !this.running()) return [];
+    const st = await this.opts.helper.state(this.pid).catch(() => null);
+    if (!st) return [];
+    const excluded: number[] = [];
+    for (const w of st.windows) {
+      if (w.excluded || w.hwnd === this._mainHwnd || w.hwnd === st.mainHwnd) continue;
+      if (knownHwnds && knownHwnds.has(w.hwnd)) continue;
+      if (w.className !== 'Chrome_WidgetWin_1') continue;
+      await this.opts.helper.exclude(w.hwnd, this.pid).catch(() => {});
+      excluded.push(w.hwnd);
+    }
+    return excluded;
+  }
+
+  /** 当前所有非主窗口的 HWND 快照（用于创建子窗口前记录） */
+  async snapshotHwnds(): Promise<Set<number>> {
+    if (!this.opts.helper || !this.pid || !this.running()) return new Set();
+    const st = await this.opts.helper.state(this.pid).catch(() => null);
+    return new Set((st?.windows ?? []).map((w) => w.hwnd));
+  }
+
+  private async getPageTargets(conn: CdpConn): Promise<Array<{ targetId: string; url: string; title: string }>> {
+    const r = await conn.send<{ targetInfos?: Array<{ targetId?: string; type?: string; url?: string; title?: string }> }>('Target.getTargets').catch(() => ({ targetInfos: [] }));
+    const list = Array.isArray(r.targetInfos) ? r.targetInfos : [];
+    return list
+      .filter((t) => t && t.type === 'page' && typeof t.targetId === 'string')
+      .map((t) => ({ targetId: t.targetId!, url: String(t.url ?? ''), title: String(t.title ?? '') }));
+  }
+
+  private async manageMainWindow(): Promise<void> {
+    if (!this.opts.helper || !this.pid) return;
+    for (let i = 0; i < 6; i++) {
+      const m = await this.opts.helper.manage(this.pid).catch(() => null);
+      if (m) {
+        this._mainHwnd = m.mainHwnd;
+        if (m.mainHwnd) return;
+      }
+      await this.sleep(50);
+    }
+  }
+
+  /** 若主窗口被用户点 × 关掉，按指定地址或标签快照重建主窗口并重新交给窗口助手托管 */
+  async ensureMainWindow(initialUrl?: string): Promise<string | null> {
+    await this.ensure();
+    const conn = this.cdp();
+    if (!conn) return null;
+    const pages = (await this.getPageTargets(conn)).filter((p) => p.targetId !== this._keepaliveTargetId);
+    if (pages.length > 0 && this._display !== 'closed') {
+      if (this._mainWindowId === null) {
+        const w = await conn.send<{ windowId?: number }>('Browser.getWindowForTarget', { targetId: pages[0]!.targetId }).catch(() => null);
+        if (typeof w?.windowId === 'number') this._mainWindowId = w.windowId;
+      }
+      return pages[0]!.targetId;
+    }
+
+    this.recoveringMain = true;
+    try {
+      const urls = initialUrl ? [initialUrl] : (this.tabSnapshot.length > 0 ? this.tabSnapshot : ['about:blank']);
+      const first = await conn.send<{ targetId?: string }>('Target.createTarget', {
+        url: urls[0]!,
+        newWindow: true,
+        background: this.opts.helper !== null,
+      });
+      const firstId = typeof first.targetId === 'string' ? first.targetId : null;
+      if (!firstId) return null;
+      const w = await conn.send<{ windowId?: number }>('Browser.getWindowForTarget', { targetId: firstId }).catch(() => null);
+      if (typeof w?.windowId === 'number') {
+        this._mainWindowId = w.windowId;
+        await conn.send('Browser.setWindowBounds', {
+          windowId: this._mainWindowId,
+          bounds: { ...this.savedBounds, windowState: 'normal' },
+        }).catch(() => {});
+      }
+      if (urls.length > 1) {
+        await conn.send('Target.activateTarget', { targetId: firstId }).catch(() => {});
+        for (const u of urls.slice(1)) {
+          await conn.send('Target.createTarget', { url: u, background: true }).catch(() => {});
+        }
+      }
+      if (this.opts.helper && this.pid) {
+        await this.manageMainWindow();
+        if (this._display === 'closed') this.setDisplay('hidden');
+      } else if (!this.opts.headless) {
+        this.setDisplay('normal');
+      }
+      return firstId;
+    } finally {
+      this.recoveringMain = false;
+    }
+  }
+
+  /** 主窗口曾被关掉后，由外部（如 AI 经中转建页）出现新主标签时重新接管窗口并恢复显示状态 */
+  async adoptNewMainWindow(targetId: string): Promise<void> {
+    if (this.recoveringMain || !this.running() || this.opts.headless || this._display !== 'closed') return;
+    const conn = this.cdp();
+    if (!conn) return;
+    this.recoveringMain = true;
+    try {
+      const w = await conn.send<{ windowId?: number }>('Browser.getWindowForTarget', { targetId }).catch(() => null);
+      if (typeof w?.windowId === 'number') this._mainWindowId = w.windowId;
+      if (this.opts.helper && this.pid) {
+        await this.manageMainWindow();
+        if (this._display === 'closed') this.setDisplay('hidden');
+      } else {
+        this.setDisplay('normal');
+      }
+    } finally {
+      this.recoveringMain = false;
+    }
+  }
+
+  /** 调到前台显示 */
+  async front(): Promise<void> {
+    if (this.opts.headless) return;
+    await this.ensureMainWindow();
+    if (!this.opts.helper || !this.pid) {
+      this.setDisplay('normal');
+      return;
+    }
+    const res = await this.opts.helper.front(this.pid, this._mainHwnd || undefined);
+    if (res.hwnd) this._mainHwnd = res.hwnd;
+    this.setDisplay('front');
+  }
+
+  /** 收起到透明后台 */
+  async hide(): Promise<void> {
+    if (this.opts.headless || !this.running()) return;
+    if (!this.opts.helper || !this.pid) return;
+    // 收起前记下窗口位置，下次重启保持位置
+    if (this._mainWindowId !== null && this.conn?.isOpen()) {
+      const b = await this.conn.send<{ bounds?: { left?: number; top?: number; width?: number; height?: number } }>('Browser.getWindowBounds', {
+        windowId: this._mainWindowId,
+      }).catch(() => null);
+      if (b?.bounds && typeof b.bounds.width === 'number' && b.bounds.width > 200) {
+        this.savedBounds = {
+          left: typeof b.bounds.left === 'number' ? b.bounds.left : this.savedBounds.left,
+          top: typeof b.bounds.top === 'number' ? b.bounds.top : this.savedBounds.top,
+          width: b.bounds.width,
+          height: typeof b.bounds.height === 'number' ? b.bounds.height : this.savedBounds.height,
+        };
+        this.writeState();
+      }
+    }
+    await this.opts.helper.hide(this.pid);
+    this.setDisplay('hidden');
+  }
+
+  /** 正常关闭 Chrome（先清理保活窗与辅助窗，再 Browser.close，10 秒不退再按 PID 结束） */
+  async close(extraTargetIdsToClose: string[] = []): Promise<void> {
+    if (this.closing) return this.closing;
+    this.closing = this.doClose(extraTargetIdsToClose).finally(() => {
+      this.closing = null;
+    });
+    return this.closing;
+  }
+
+  private async doClose(extraTargetIdsToClose: string[]): Promise<void> {
+    const conn = this.conn;
+    const pid = this.pid;
+    if (conn && conn.isOpen()) {
+      // 保存主标签快照，然后先关闭保活窗和子窗口，避免 --restore-last-session 恢复辅助窗口
+      const pages = await this.getPageTargets(conn);
+      const excludeSet = new Set(extraTargetIdsToClose);
+      if (this._keepaliveTargetId) excludeSet.add(this._keepaliveTargetId);
+      const mainUrls = pages.filter((p) => !excludeSet.has(p.targetId)).map((p) => p.url);
+      this.snapshotTabs(mainUrls);
+      for (const tid of excludeSet) {
+        await conn.send('Target.closeTarget', { targetId: tid }).catch(() => {});
+      }
+      await conn.send('Browser.close').catch(() => {});
+    }
+
+    const until = Date.now() + CLOSE_TIMEOUT_MS;
+    while (!this.exited && Date.now() < until) {
+      if (pid && !pidAlive(pid)) {
+        this.exited = true;
+        break;
+      }
+      await this.sleep(200);
+    }
+    if (!this.exited) this.killProcess();
+    this.conn?.close();
+    this.conn = null;
+    await this.opts.helper?.quit().catch(() => {});
+    this.handleExit();
+  }
+
+  private killProcess(): void {
+    // 绝不按进程名杀 chrome，只按自己启动的进程句柄/PID 结束
+    if (this.proc && !this.exited) {
+      try {
+        this.proc.kill();
+      } catch { /* ignore */ }
+    } else if (this.pid && pidAlive(this.pid)) {
+      try {
+        process.kill(this.pid);
+      } catch { /* ignore */ }
+    }
+    this.exited = true;
+  }
+
+  private handleExit(): void {
+    const wasRunning = this._running;
+    this._running = false;
+    this.proc = null;
+    this.conn = null;
+    this.wsUrl = null;
+    this.port = 0;
+    this._keepaliveTargetId = null;
+    this._mainWindowId = null;
+    this._mainHwnd = 0;
+    this.setDisplay(this.opts.headless ? 'headless' : 'closed');
+    if (wasRunning) {
+      for (const cb of [...this.exitListeners]) {
+        try {
+          cb();
+        } catch { /* ignore */ }
+      }
+    }
+  }
+
+  dispose(): void {
+    this.helperUnsub?.();
+    this.helperUnsub = null;
+    this.conn?.close();
+    this.conn = null;
+    this.opts.helper?.dispose();
+    this.killProcess();
+    this.handleExit();
+  }
+}

@@ -36,6 +36,7 @@ if (!mainOnly) {
   });
   // picker/win.ts 会在 bundle 同目录找 win.ps1；twofa/vault 会在同目录找解密脚本；skillAssets 会找 skill-assets/<dir>/
   fs.copyFileSync(path.join(repo, 'server/src/picker/win.ps1'), path.join(dist, 'server/win.ps1'));
+  fs.copyFileSync(path.join(repo, 'server/src/browser/win-window.ps1'), path.join(dist, 'server/win-window.ps1'));
   fs.copyFileSync(path.join(repo, 'scripts/cosyee-2fa-decrypt.mjs'), path.join(dist, 'server/cosyee-2fa-decrypt.mjs'));
   fs.copyFileSync(path.join(repo, 'scripts/cosyee-vault-decrypt.mjs'), path.join(dist, 'server/cosyee-vault-decrypt.mjs'));
   for (const entry of fs.readdirSync(path.join(repo, 'server/src'), { withFileTypes: true })) {

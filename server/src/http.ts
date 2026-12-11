@@ -67,7 +67,7 @@ import { setAccountMaxRuns } from './accountMaxRunsRoute.js';
 import { setQuotaPanelAccount } from './quotaPanelRoute.js';
 import { packAgentRoutes } from './pack/api.js';
 import type { PackManager } from './pack/manager.js';
-import type { BrowserManager } from './browser/manager.js';
+import { UPLOAD_MAX_BYTES, type BrowserManager } from './browser/manager.js';
 import { elementTarget, elementText, toElement } from './browser/elements.js';
 import type { LoginStateResult } from './browser/loginState.js';
 import { SOCIAL_SITES, isSocialPlatform } from './browser/sites.js';
@@ -1394,14 +1394,38 @@ export function createHandler(deps: HttpDeps) {
       if (typeof b.url !== 'string') throw new HttpError(400, '缺少 url');
       return sendJson(res, 200, await session(b).open(b.url));
     }
-    // 登录窗口：在本机桌面打开有界面的 Chrome（同一个身份）登录，点「登录完成」后回到内置；远程连接看不到桌面，不允许
-    if (method === 'POST' && p === '/api/browser/window') {
+    // 窗口前后台切换：把真实 Chrome 窗口调到前台或隐藏到透明后台（仅本机可用）
+    if (method === 'POST' && p === '/api/browser/display') {
+      onlyLocal(req);
       const b = await readJson(req);
-      if (b.action !== 'open' && b.action !== 'close') throw new HttpError(400, 'action 不合法');
-      if (b.action === 'open') {
-        onlyLocal(req);
-        await session(b).openWindow();
-      } else await session(b).closeWindow();
+      if (b.action !== 'front' && b.action !== 'hide') throw new HttpError(400, 'action 不合法');
+      await session(b).display(b.action);
+      return sendJson(res, 200, { ok: true });
+    }
+    // 操作权切换：user（我来操作，暂停 AI 输入）/ ai（交还给 AI）
+    if (method === 'POST' && p === '/api/browser/control') {
+      const b = await readJson(req);
+      if (b.owner !== 'user' && b.owner !== 'ai') throw new HttpError(400, 'owner 不合法');
+      await session(b).setOwner(b.owner);
+      return sendJson(res, 200, { ok: true });
+    }
+    // 本机抓取元素开关：调 Chrome 到前台并注入高亮点选层，点中后经推流回传 cosyee_picked
+    if (method === 'POST' && p === '/api/browser/pick-mode') {
+      onlyLocal(req);
+      const b = await readJson(req);
+      if (typeof b.on !== 'boolean') throw new HttpError(400, 'on 不合法');
+      const pid = profileOf(b);
+      await session(b).setPickMode(b.on, browser.profile(pid));
+      return sendJson(res, 200, { ok: true });
+    }
+    // 远程选文件上传：原始正文，上限 200 MB，暂存 <dataDir>/uploads/<id>/<basename>，1 小时后自动清理
+    if (method === 'POST' && p === '/api/browser/file') {
+      const q = new URL(req.url ?? '/', 'http://x').searchParams;
+      const profile = q.get('profile') || undefined;
+      const id = q.get('id') ?? '';
+      const name = q.get('name') ?? '';
+      const buf = await readRaw(req, UPLOAD_MAX_BYTES, '文件超过 200 MB 上限');
+      browser.session(profile).saveUploadFile(id, name, buf);
       return sendJson(res, 200, { ok: true });
     }
     // 标签页：新建（可带地址）/ 切换 / 关闭；标签页列表本身走画面推流
@@ -1450,15 +1474,6 @@ export function createHandler(deps: HttpDeps) {
       await session(b).nav(action);
       return sendJson(res, 200, { ok: true });
     }
-    if (method === 'POST' && p === '/api/browser/viewport') {
-      const b = await readJson(req);
-      const w = Number(b.width);
-      const h = Number(b.height);
-      const s = Number(b.scale ?? 1);
-      if (!Number.isFinite(w) || !Number.isFinite(h) || !Number.isFinite(s)) throw new HttpError(400, '视口参数不合法');
-      await session(b).viewport(w, h, s);
-      return sendJson(res, 200, { ok: true });
-    }
     if (method === 'POST' && p === '/api/browser/hover') {
       const b = await readJson(req);
       const { x, y } = point(b);
@@ -1488,6 +1503,24 @@ export function createHandler(deps: HttpDeps) {
       const stream = fs.createReadStream(t.file);
       stream.on('error', () => res.destroy());
       stream.pipe(res);
+      return;
+    }
+    if (method === 'GET' && p === '/api/browser/agent/cdp') {
+      const q = new URL(req.url ?? '/', 'http://x').searchParams;
+      const profile = q.get('profile') || 'default';
+      const caller = q.get('caller') || 'main';
+      try {
+        const wsUrl = await browser.session(profile).agentCdpUrl(caller);
+        res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
+        res.end(wsUrl);
+      } catch (e) {
+        if (e instanceof HttpError && e.status === 409) {
+          res.writeHead(409, { 'content-type': 'text/plain; charset=utf-8' });
+          res.end(e.message);
+          return;
+        }
+        throw e;
+      }
       return;
     }
     if (method === 'GET' && p === '/api/browser/agent/sites') {

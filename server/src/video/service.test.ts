@@ -33,7 +33,7 @@ function setup(fetcher: (ctx: FetchContext) => Promise<FetchResult>, loginStates
     ytdlp: { ensure: async () => 'yt-dlp', locate: async () => null },
     browser: {
       running: () => false,
-      isWindowMode: () => false,
+      isUserControl: () => false,
       cdpUrl: async () => 'ws://127.0.0.1:1/devtools/browser/x',
       cookies: async () => [],
       userAgent: async () => 'UA',

@@ -1,10 +1,9 @@
-// 内置浏览器的页签栏和收藏栏。
-// 页签栏：固定的标签页排在最前面，只显示一个字母，没有关闭按钮；浏览器重启后对应的标签页没了，就显示成灰的，点一下按最后的地址重新打开。
+// 内置浏览器（远程画面）的页签栏。
+// 固定的标签页排在最前面，只显示一个字母，没有关闭按钮；浏览器重启后对应的标签页没了，就显示成灰的，点一下按最后的地址重新打开。
 // 其余标签页（包括 agent 开的）按浏览器里的顺序排在后面；× 或鼠标中键关闭，+ 新开空白页。右键菜单里固定 / 取消固定 / 关闭。
-// 收藏栏：有收藏时显示在工具条下面；点一下在当前标签页打开，⌘ / Ctrl 点击或中键在新标签页打开，右键删除。
-// 标签页列表来自画面推流（useBrowserStream），收藏和固定存在服务端（每个身份一份）。
+// 页签带网站图标和加载状态。标签页列表来自画面推流（useBrowserStream），固定存在服务端（每个身份一份）。
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react';
-import type { BrowserBookmark, BrowserMarks, BrowserPin } from '@cosyee/shared';
+import type { BrowserMarks, BrowserPin } from '@cosyee/shared';
 import { api } from '../../core/api';
 import { Icon } from '../icons/Icon';
 import { useDismiss } from '../sidebar/useDismiss';
@@ -38,6 +37,21 @@ export function orderTabs(tabs: StreamTab[], pins: BrowserPin[]): { pinned: { pi
   return { pinned, rest: tabs.filter((t) => !taken.has(t.targetId)) };
 }
 
+/** 页签上的网站图标：加载中转圈；没有图标或加载失败用首字母 */
+export function TabIcon({ url, title, favicon, loading, size = 14 }: { url: string; title: string; favicon?: string; loading?: boolean; size?: number }) {
+  const [broken, setBroken] = useState<string | null>(null);
+  if (loading) return <span className="cz-brt__icon is-loading" style={{ width: size, height: size }} aria-label="正在加载" />;
+  if (favicon && broken !== favicon) {
+    return <img className="cz-brt__icon" src={favicon} alt="" width={size} height={size} draggable={false} onError={() => setBroken(favicon)} />;
+  }
+  if (!url || BLANK.test(url)) return <Icon name="globe" size={size} className="cz-brt__icon is-glyph" />;
+  return (
+    <span className="cz-brt__icon is-letter" style={{ width: size, height: size, fontSize: Math.round(size * 0.68) }} aria-hidden>
+      {pinLetter(url, title)}
+    </span>
+  );
+}
+
 /** 一个身份的收藏夹和固定的标签页：换身份、窗口重新获得焦点时重新读（固定页签的地址服务端会跟着更新） */
 export function useBrowserMarks(profile: string, enabled: boolean): [BrowserMarks | null, (m: BrowserMarks) => void] {
   const [marks, setMarks] = useState<BrowserMarks | null>(null);
@@ -66,8 +80,7 @@ export function useBrowserMarks(profile: string, enabled: boolean): [BrowserMark
 
 type MenuTarget =
   | { kind: 'tab'; tab: StreamTab; pin: BrowserPin | null }
-  | { kind: 'pin'; pin: BrowserPin }
-  | { kind: 'bookmark'; bookmark: BrowserBookmark };
+  | { kind: 'pin'; pin: BrowserPin };
 type Menu = MenuTarget & { x: number; y: number };
 interface MenuItem {
   label: string;
@@ -167,7 +180,6 @@ export function BrowserTabs({ profile, tabs, marks, onMarks, disabled, onError, 
   };
   const menuItems = (m: Menu): MenuItem[] => {
     if (m.kind === 'pin') return [{ label: '取消固定', run: () => unpin(m.pin) }];
-    if (m.kind === 'bookmark') return [];
     if (m.tab.child) return []; // 子代理的标签页：委派结束后自动关闭
     const items: MenuItem[] = [];
     const p = m.pin;
@@ -218,8 +230,9 @@ export function BrowserTabs({ profile, tabs, marks, onMarks, disabled, onError, 
             }}
             onContextMenu={(e) => (t.child ? e.preventDefault() : onCtx(e, { kind: 'tab', tab: t, pin: null }))}
           >
-            {t.child && <span className="cz-brt__badge">子代理</span>}
+            <TabIcon url={t.url} title={t.title} favicon={t.favicon} loading={t.loading} />
             <span className="cz-brt__title">{tabLabel(t)}</span>
+            {t.child && <span className="cz-brt__badge">子代理</span>}
             {!t.child && <button
               type="button"
               className="cz-brt__x"
@@ -241,60 +254,5 @@ export function BrowserTabs({ profile, tabs, marks, onMarks, disabled, onError, 
       </button>
       {menu && <ContextMenu menu={menu} onClose={() => setMenu(null)} items={menuItems(menu)} />}
     </div>
-  );
-}
-
-export interface BookmarksBarProps {
-  profile: string;
-  bookmarks: BrowserBookmark[];
-  onMarks: (m: BrowserMarks) => void;
-  disabled?: boolean;
-  onOpen: (url: string) => void;
-  onError: (message: string) => void;
-}
-
-/** 收藏栏（没有收藏时不显示） */
-export function BookmarksBar({ profile, bookmarks, onMarks, disabled, onOpen, onError }: BookmarksBarProps) {
-  const [menu, setMenu] = useState<Extract<Menu, { kind: 'bookmark' }> | null>(null);
-  const newTab = (b: BrowserBookmark) => api.browserTabNew(profile, b.url).catch((e: unknown) => onError(msg(e)));
-  const remove = (b: BrowserBookmark) =>
-    api.browserRemoveBookmark(profile, b.id).then(onMarks, (e: unknown) => onError(msg(e)));
-  if (!bookmarks.length) return null;
-  return (
-    <nav className="cz-brb" aria-label="收藏栏">
-      {bookmarks.map((b) => (
-        <button
-          key={b.id}
-          type="button"
-          className="cz-brb__item"
-          title={`${b.title}\n${b.url}`}
-          disabled={disabled}
-          onClick={(e) => (e.metaKey || e.ctrlKey ? void newTab(b) : onOpen(b.url))}
-          onMouseDown={(e) => e.button === 1 && e.preventDefault()}
-          onAuxClick={(e) => {
-            if (e.button !== 1) return;
-            e.preventDefault();
-            void newTab(b);
-          }}
-          onContextMenu={(e) => {
-            e.preventDefault();
-            setMenu({ kind: 'bookmark', x: e.clientX, y: e.clientY, bookmark: b });
-          }}
-        >
-          <Icon name="star-on" size={11} />
-          <span>{b.title || b.url}</span>
-        </button>
-      ))}
-      {menu && (
-        <ContextMenu
-          menu={menu}
-          onClose={() => setMenu(null)}
-          items={[
-            { label: '在新标签页打开', run: () => void newTab(menu.bookmark) },
-            { label: '删除收藏', danger: true, run: () => void remove(menu.bookmark) },
-          ]}
-        />
-      )}
-    </nav>
   );
 }

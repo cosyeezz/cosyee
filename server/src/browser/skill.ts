@@ -43,6 +43,9 @@ export interface BrowserPluginOptions {
  */
 export const CHROME_DISABLE_FEATURES = '--disable-features=Translate,HttpsUpgrades,HttpsFirstBalancedModeAutoEnable';
 
+/** 有界面 Chrome 的禁用特性：在通用禁用特性基础上关闭窗口遮挡降频，保证透明后台窗口持续渲染 */
+export const CHROME_HEADED_DISABLE_FEATURES = `${CHROME_DISABLE_FEATURES},CalculateNativeWinOcclusion`;
+
 /** 无界面浏览器虚拟屏幕尺寸（含底部 40px 任务栏工作区），保证 ≥ 面板常见窗口尺寸，避免 screen 800×600 小于窗口 */
 export const CHROME_SCREEN_INFO = '--screen-info={2560x1440 workAreaBottom=40}';
 
@@ -115,7 +118,28 @@ export function resolveBrowserLang(opts?: {
   return { lang, acceptLang };
 }
 
-/** 构造传给 agent-browser --args 的 Chrome 启动参数（逗号分隔，各值内逗号由 agent-browser 保留） */
+/**
+ * 构造有界面 Chrome 的公共启动参数（数组形式，供服务端直接 spawn 真实 Chrome 使用）。
+ * 不带 --enable-automation / --user-agent / --screen-info / --hide-scrollbars / --disable-blink-features=AutomationControlled。
+ */
+export function buildHeadedChromeArgs(opts?: { lang?: string; acceptLang?: string }): string[] {
+  const { lang, acceptLang } = opts?.lang && opts?.acceptLang
+    ? { lang: opts.lang, acceptLang: opts.acceptLang }
+    : resolveBrowserLang();
+  return [
+    CHROME_HEADED_DISABLE_FEATURES,
+    `--lang=${lang}`,
+    `--accept-lang=${acceptLang}`,
+    '--disable-backgrounding-occluded-windows',
+    '--disable-renderer-backgrounding',
+    '--deny-permission-prompts',
+    '--hide-crash-restore-bubble',
+    '--mute-audio',
+    '--restore-last-session',
+  ];
+}
+
+/** 构造无界面兜底模式下传给 agent-browser --args 的 Chrome 启动参数（逗号分隔，各值内逗号由 agent-browser 保留） */
 export function buildChromeArgs(opts?: { lang?: string; acceptLang?: string }): string {
   const { lang, acceptLang } = opts?.lang && opts?.acceptLang
     ? { lang: opts.lang, acceptLang: opts.acceptLang }
@@ -130,16 +154,14 @@ export function buildChromeArgs(opts?: { lang?: string; acceptLang?: string }): 
 }
 
 /**
- * 传给 Chrome 的启动参数（agent-browser --args）。面板和包装脚本必须一致，否则 agent-browser 会重启浏览器。
+ * 仅用于无界面兜底模式传给 Chrome 的启动参数（agent-browser --args）。
  * 包含反自动化特征（关 navigator.webdriver）、系统语言（navigator.languages / Accept-Language）与虚拟屏幕尺寸。
  */
 export const CHROME_ARGS = buildChromeArgs();
 
 /**
- * 拼上固定 UA 后的完整 --args 字符串。
- * 通过 Chrome 自身的 --user-agent 启动参数（而非 agent-browser 的 --user-agent）覆盖 UA：
- * agent-browser 的 --user-agent 走无 metadata 的 Emulation.setUserAgentOverride，会清空 userAgentData.brands 与 sec-ch-ua，
- * 且不覆盖 CDP 后台标签；Chrome 启动参数对所有标签页与 HTTP 请求全局生效，并保留正常 brands 与 sec-ch-ua。
+ * 仅用于无界面兜底模式：拼上固定 UA 后的完整 --args 字符串。
+ * 有界面 Chrome 使用真实 UA 与窗口尺寸，不传 --user-agent 和 --screen-info。
  */
 export function chromeArgs(ua?: string | null): string {
   return ua ? `${CHROME_ARGS},--user-agent=${ua}` : CHROME_ARGS;
@@ -193,8 +215,10 @@ fi
 
 /**
  * 拟人输入的操作序列生成器（POSIX awk，在 LC_ALL=C 下按字节处理），输出 agent-browser batch 的 JSON（字符串数组的数组）。
- * 环境变量：PLAN_MODE（click | prep | press | keys | keys-clear）、PLAN_SEL（选择器或按键名）、PLAN_TEXT、PLAN_JS、PLAN_SEED。
+ * 环境变量：PLAN_MODE（click | prep | press | keys | keys-clear | hover | scroll）、PLAN_SEL（选择器、按键名或滚动方向）、PLAN_TEXT、PLAN_JS、PLAN_SEED。
  * - 点击：hover（--input-mode human 走曲线轨迹）→ 停顿 → 按下 → 按住 55–140ms → 抬起；agent-browser 自己的 click 按下抬起只隔约 1ms
+ * - 悬停：hover → 停顿 80–250ms
+ * - 滚动：分段 mouse wheel，每段 60–140px 随机，间隔 20–70ms，结尾减速
  * - 键入：可打印 ASCII 逐键 keydown / keyup（按住 35–110ms，键间 45–260ms，偶尔停顿）；agent-browser 的 fill / type 只发 insertText，
  *   没有 keydown / keyup，fill 清空时还会派发一个 isTrusted=false 的 input 事件
  * - 非 ASCII（中文等）按 2–4 个字一组 insertText，前面停顿，像输入法选词上屏；超过 240 字节整段 insertText（像粘贴）
@@ -218,6 +242,26 @@ BEGIN{
   if(m=="click")click(sel)
   else if(m=="prep"){click(sel);w(120,320);add(q("eval") "," q(ENVIRON["PLAN_JS"]))}
   else if(m=="press")key(sel)
+  else if(m=="hover"){add(q("hover") "," q(sel));w(80,250)}
+  else if(m=="scroll"){
+    rem=int(t)
+    while(rem>0){
+      if(rem<=140)st=rem
+      else if(rem<200)st=r(60,rem-60)
+      else st=r(60,140)
+      if(st<1)st=1;if(st>rem)st=rem
+      rem-=st
+      if(sel=="down")add(q("mouse") "," q("wheel") "," q(st))
+      else if(sel=="up")add(q("mouse") "," q("wheel") "," q(-st))
+      else if(sel=="right")add(q("mouse") "," q("wheel") "," q(0) "," q(st))
+      else if(sel=="left")add(q("mouse") "," q("wheel") "," q(0) "," q(-st))
+      if(rem>0){
+        if(rem<=140)w(45,70)
+        else if(rem<=280)w(35,60)
+        else w(20,45)
+      }
+    }
+  }
   else{
     if(m=="keys-clear"){key("Backspace");w(120,300)}
     L=length(t)
@@ -275,6 +319,21 @@ _simple() { case "$1" in ''|-*) return 1 ;; esac; return 0; }
 
 if [ "$COSYEE_BROWSER_INPUT" != fast ]; then
   case "$1" in
+    click|fill|type|press|scroll|hover)
+      _HN=$#; _HI=0; _HEND=0
+      while [ "$_HI" -lt "$_HN" ]; do
+        _HA=$1; shift; _HI=$((_HI + 1))
+        if [ "$_HEND" = 0 ] && [ "$_HA" = -- ]; then
+          _HEND=1
+          set -- "$@" "$_HA"
+        elif [ "$_HEND" = 0 ] && [ "$_HA" = --human ]; then
+          :
+        else
+          set -- "$@" "$_HA"
+        fi
+      done ;;
+  esac
+  case "$1" in
     click)
       if [ $# -eq 2 ] && _simple "$2"; then
         OUT=$(_batch click "$2"); N=$(_okn "$OUT")
@@ -312,6 +371,29 @@ if [ "$COSYEE_BROWSER_INPUT" != fast ]; then
         [ "$N" -lt 1 ] && _ab --exec press -- "$_K"
         _err "$OUT"; exit 1 ;;
       esac ;;
+    hover)
+      if [ $# -eq 2 ] && _simple "$2"; then
+        OUT=$(_batch hover "$2"); N=$(_okn "$OUT")
+        if [ "$N" -ge 2 ] && ! _failed "$OUT"; then echo "✓ Done"; exit 0; fi
+        [ "$N" -eq 0 ] && _ab --exec hover "$2"
+        _err "$OUT"; exit 1
+      fi ;;
+    scroll)
+      _DIR=$2; [ -n "$_DIR" ] || _DIR=down
+      _PX=$3; [ -n "$_PX" ] || _PX=300
+      if [ $# -le 3 ]; then
+        case "$_DIR" in
+          down|up|left|right)
+            case "$_PX" in
+              ''|*[!0-9]*|0*) ;;
+              *)
+                OUT=$(_batch scroll "$_DIR" "$_PX"); N=$(_okn "$OUT")
+                if [ "$N" -gt 0 ] && ! _failed "$OUT"; then echo "✓ Done"; exit 0; fi
+                [ "$N" -eq 0 ] && _ab --exec "$@"
+                _err "$OUT"; exit 1 ;;
+            esac ;;
+        esac
+      fi ;;
   esac
 fi
 _ab --exec "$@"
@@ -333,7 +415,6 @@ BIN=${p.bin ? shq(p.bin) : "''"}
 DATA=${shq(p.dataDir)}
 SKILLS=${shq(p.skillsDir)}
 AB_HOME=${shq(abHome)}
-ARGS=${shq(CHROME_ARGS)}
 ${apiFileLine}
 if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
   echo "内置浏览器还没有安装：请用户在浏览器面板（Mac ⇧⌘P / Windows Ctrl+Shift+P）里点「安装」。" >&2
@@ -341,6 +422,57 @@ if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
 fi
 [ -f "$SKILLS/core/SKILL.md" ] && export AGENT_BROWSER_SKILLS_DIR="$SKILLS"
 unset AGENT_BROWSER_NAMESPACE AGENT_BROWSER_SESSION
+
+_read_api_file() {
+  _API_FILE=
+  _FILE_URL=
+  _FILE_TOK=
+  if [ -n "\${COSYEE_AGENT_API_FILE:-}" ] && [ -f "$COSYEE_AGENT_API_FILE" ]; then
+    _API_FILE="$COSYEE_AGENT_API_FILE"
+  elif [ -n "\${COSYEE_HOME:-}" ] && [ -f "$COSYEE_HOME/agent-api.json" ]; then
+    _API_FILE="$COSYEE_HOME/agent-api.json"
+  elif [ -n "\${HOME:-}" ] && [ -f "$HOME/.cosyee/agent-api.json" ]; then
+    _API_FILE="$HOME/.cosyee/agent-api.json"
+  elif [ -n "\${USERPROFILE:-}" ] && [ -f "$USERPROFILE/.cosyee/agent-api.json" ]; then
+    _API_FILE="$USERPROFILE/.cosyee/agent-api.json"
+  fi
+  if [ -n "$_API_FILE" ] && command -v node >/dev/null 2>&1; then
+    _API_INFO=$(node -e 'try{const d=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));process.stdout.write((typeof d.url==="string"?d.url.trim():"")+"\\n"+(typeof d.token==="string"?d.token.trim():"")+"\\n")}catch{}' "$_API_FILE" 2>/dev/null)
+    if [ -n "$_API_INFO" ]; then
+      _FILE_URL=$(printf '%s\\n' "$_API_INFO" | sed -n '1p')
+      _FILE_TOK=$(printf '%s\\n' "$_API_INFO" | sed -n '2p')
+    fi
+  fi
+}
+
+_api() {
+  _API_PATH=$1; shift
+  if [ -z "\${COSYEE_API_URL:-}" ] || [ -z "\${COSYEE_AGENT_TOKEN:-}" ]; then
+    _read_api_file
+    [ -z "\${COSYEE_API_URL:-}" ] && [ -n "$_FILE_URL" ] && COSYEE_API_URL=$_FILE_URL
+    [ -z "\${COSYEE_AGENT_TOKEN:-}" ] && [ -n "$_FILE_TOK" ] && COSYEE_AGENT_TOKEN=$_FILE_TOK
+  fi
+  if [ -z "\${COSYEE_API_URL:-}" ] || [ -z "\${COSYEE_AGENT_TOKEN:-}" ]; then
+    echo "未找到本机服务（agent-api.json），也未设置 COSYEE_API_URL / COSYEE_AGENT_TOKEN。" >&2; exit 2
+  fi
+  if ! command -v curl >/dev/null 2>&1; then
+    echo "找不到 curl 命令，无法连接本机服务。" >&2; exit 2
+  fi
+  API_BASE=\${COSYEE_API_URL%/}
+  _API_BODY=$(mktemp 2>/dev/null || printf '%s' "\${TMPDIR:-/tmp}/cosyee-browser-$$.out")
+  _HTTP_CODE=$(curl -sS --max-time 60 -o "$_API_BODY" -w '%{http_code}' -H "x-cosyee-agent-token: $COSYEE_AGENT_TOKEN" "$@" "$API_BASE$_API_PATH")
+  _CURL_RC=$?
+  if [ "$_CURL_RC" -eq 0 ] && { [ "$_HTTP_CODE" = 401 ] || [ "$_HTTP_CODE" = 403 ]; }; then
+    _read_api_file
+    _FILE_BASE=\${_FILE_URL%/}
+    if [ -n "$_FILE_BASE" ] && [ -n "$_FILE_TOK" ] && { [ "$_FILE_BASE" != "$API_BASE" ] || [ "$_FILE_TOK" != "$COSYEE_AGENT_TOKEN" ]; }; then
+      API_BASE=$_FILE_BASE
+      COSYEE_AGENT_TOKEN=$_FILE_TOK
+      _HTTP_CODE=$(curl -sS --max-time 60 -o "$_API_BODY" -w '%{http_code}' -H "x-cosyee-agent-token: $COSYEE_AGENT_TOKEN" "$@" "$API_BASE$_API_PATH")
+      _CURL_RC=$?
+    fi
+  fi
+}
 
 ${envelopeHookSh(p.envelope)}PROFILE=default
 case "$1" in
@@ -355,45 +487,8 @@ case "$1" in
     else echo '{ "profiles": [ { "id": "default", "name": "默认" } ] }'; fi
     exit 0 ;;
   sites)
-    _TOK_FROM_ENV=0
-    [ -n "\${COSYEE_AGENT_TOKEN:-}" ] && _TOK_FROM_ENV=1
-    _read_api_file() {
-      _API_FILE=
-      _FILE_URL=
-      _FILE_TOK=
-      if [ -n "\${COSYEE_AGENT_API_FILE:-}" ] && [ -f "$COSYEE_AGENT_API_FILE" ]; then
-        _API_FILE="$COSYEE_AGENT_API_FILE"
-      elif [ -n "\${COSYEE_HOME:-}" ] && [ -f "$COSYEE_HOME/agent-api.json" ]; then
-        _API_FILE="$COSYEE_HOME/agent-api.json"
-      elif [ -n "\${HOME:-}" ] && [ -f "$HOME/.cosyee/agent-api.json" ]; then
-        _API_FILE="$HOME/.cosyee/agent-api.json"
-      elif [ -n "\${USERPROFILE:-}" ] && [ -f "$USERPROFILE/.cosyee/agent-api.json" ]; then
-        _API_FILE="$USERPROFILE/.cosyee/agent-api.json"
-      fi
-      if [ -n "$_API_FILE" ] && command -v node >/dev/null 2>&1; then
-        _API_INFO=$(node -e 'try{const d=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));process.stdout.write((typeof d.url==="string"?d.url.trim():"")+"\\n"+(typeof d.token==="string"?d.token.trim():"")+"\\n")}catch{}' "$_API_FILE" 2>/dev/null)
-        if [ -n "$_API_INFO" ]; then
-          _FILE_URL=$(printf '%s\\n' "$_API_INFO" | sed -n '1p')
-          _FILE_TOK=$(printf '%s\\n' "$_API_INFO" | sed -n '2p')
-        fi
-      fi
-    }
-    if [ -z "\${COSYEE_API_URL:-}" ] || [ -z "\${COSYEE_AGENT_TOKEN:-}" ]; then
-      _read_api_file
-      [ -z "\${COSYEE_API_URL:-}" ] && [ -n "$_FILE_URL" ] && COSYEE_API_URL=$_FILE_URL
-      [ -z "\${COSYEE_AGENT_TOKEN:-}" ] && [ -n "$_FILE_TOK" ] && COSYEE_AGENT_TOKEN=$_FILE_TOK
-    fi
-    if [ -z "\${COSYEE_API_URL:-}" ] || [ -z "\${COSYEE_AGENT_TOKEN:-}" ]; then
-      echo "未找到本机服务（agent-api.json），也未设置 COSYEE_API_URL / COSYEE_AGENT_TOKEN。" >&2; exit 2
-    fi
-    if ! command -v curl >/dev/null 2>&1; then
-      echo "找不到 curl 命令，无法查询或上报平台状态。" >&2; exit 2
-    fi
-    API_BASE=\${COSYEE_API_URL%/}
     shift
-    _MODE=
     if [ "$1" = block ]; then
-      _MODE=block
       shift
       PLAT=$1
       [ -n "$PLAT" ] || { echo "用法：cosyee-browser sites block <平台> <原因…>" >&2; exit 2; }
@@ -402,44 +497,22 @@ case "$1" in
       [ -n "$REASON" ] || { echo "请提供触发风控的原因：cosyee-browser sites block <平台> <原因…>" >&2; exit 2; }
       ESC_PLAT=$( { printf '%s' "$PLAT" | tr '\\r\\n\\t' '   '; printf '\\n'; } | sed 's/\\\\/\\\\\\\\/g; s/"/\\\\"/g' )
       ESC_REASON=$( { printf '%s' "$REASON" | tr '\\r\\n\\t' '   '; printf '\\n'; } | sed 's/\\\\/\\\\\\\\/g; s/"/\\\\"/g' )
+      _REQ_BODY=$(mktemp 2>/dev/null || printf '%s' "\${TMPDIR:-/tmp}/cosyee-browser-req-$$.in")
+      printf '{"platform":"%s","reason":"%s"}' "$ESC_PLAT" "$ESC_REASON" > "$_REQ_BODY"
+      _api /api/browser/agent/sites/block -X POST -H 'content-type: application/json' --data-binary "@$_REQ_BODY"
+      rm -f "$_REQ_BODY"
     elif [ $# -eq 0 ]; then
-      _MODE=list
+      _api /api/browser/agent/sites -G --data-urlencode "profile=$PROFILE"
     else
       echo "用法：cosyee-browser [--profile <身份 id>] sites | cosyee-browser sites block <平台> <原因…>" >&2; exit 2
     fi
-    _TMP_BODY=$(mktemp 2>/dev/null || printf '%s' "\${TMPDIR:-/tmp}/cosyee-browser-$$.out")
-    _run_sites_req() {
-      if [ "$_MODE" = block ]; then
-        _HTTP_CODE=$(printf '{"platform":"%s","reason":"%s"}' "$ESC_PLAT" "$ESC_REASON" | curl -sS -o "$_TMP_BODY" -w '%{http_code}' -X POST \\
-          -H "x-cosyee-agent-token: $COSYEE_AGENT_TOKEN" \\
-          -H 'content-type: application/json' \\
-          --data-binary @- \\
-          "$API_BASE/api/browser/agent/sites/block")
-      else
-        _HTTP_CODE=$(curl -sS -o "$_TMP_BODY" -w '%{http_code}' -G \\
-          --data-urlencode "profile=$PROFILE" \\
-          -H "x-cosyee-agent-token: $COSYEE_AGENT_TOKEN" \\
-          "$API_BASE/api/browser/agent/sites")
-      fi
-      _CURL_RC=$?
-    }
-    _run_sites_req
-    if [ "$_CURL_RC" -eq 0 ] && [ "$_TOK_FROM_ENV" -eq 1 ] && { [ "$_HTTP_CODE" = 401 ] || [ "$_HTTP_CODE" = 403 ]; }; then
-      _read_api_file
-      _FILE_BASE=\${_FILE_URL%/}
-      if [ -n "$_FILE_BASE" ] && [ -n "$_FILE_TOK" ] && { [ "$_FILE_BASE" != "$API_BASE" ] || [ "$_FILE_TOK" != "$COSYEE_AGENT_TOKEN" ]; }; then
-        API_BASE=$_FILE_BASE
-        COSYEE_AGENT_TOKEN=$_FILE_TOK
-        _run_sites_req
-      fi
-    fi
     if [ "$_CURL_RC" -ne 0 ]; then
-      rm -f "$_TMP_BODY"
+      rm -f "$_API_BODY"
       exit "$_CURL_RC"
     fi
     case "$_HTTP_CODE" in
-      2??) cat "$_TMP_BODY"; rm -f "$_TMP_BODY"; exit 0 ;;
-      *) cat "$_TMP_BODY" >&2; rm -f "$_TMP_BODY"; exit 22 ;;
+      2??) cat "$_API_BODY"; rm -f "$_API_BODY"; exit 0 ;;
+      *) cat "$_API_BODY" >&2; rm -f "$_API_BODY"; exit 22 ;;
     esac ;;
   skills) HOME="$AB_HOME" USERPROFILE="$AB_HOME" exec "$BIN" "$@" ;;
   close|quit|exit)
@@ -457,59 +530,39 @@ for a in "$@"; do
 done
 
 if [ "$PROFILE" = default ]; then
-  SESSION=cosyee; DIR="$DATA/profile"
+  SESSION=cosyee
 elif printf '%s' "$PROFILE" | grep -Eq '^[0-9a-f]{8}$' && grep -q "\\"$PROFILE\\"" "$DATA/profiles.json" 2>/dev/null; then
-  SESSION="cosyee-$PROFILE"; DIR="$DATA/profiles/$PROFILE"
+  SESSION="cosyee-$PROFILE"
 else
   echo "没有这个身份：\${PROFILE}（cosyee-browser profiles 列出可用的；新身份只能由用户在面板里建）" >&2; exit 2
 fi
-(umask 077; mkdir -p "$DIR")
 
-# 用户正在独立的 Chrome 窗口里登录这个身份（同一个 profile 同时只能开一个 Chrome）：等用户点「登录完成」
-if [ -f "$DIR/CosyeeWindow" ]; then
-  echo "用户正在独立的 Chrome 窗口里登录这个身份，内置浏览器暂时不可用。请等用户登录完、在面板上点「登录完成」后再继续。" >&2; exit 4
-fi
-
-# 和面板一样把 HeadlessChrome 换成 Chrome，通过 Chrome 的 --user-agent 启动参数固定传入（保留 userAgentData.brands / sec-ch-ua 且对所有标签生效）
-UA=$(head -n 1 "$DATA/ua.txt" 2>/dev/null)
-if [ -z "$UA" ]; then
-  REAL=$(HOME="$AB_HOME" USERPROFILE="$AB_HOME" "$BIN" --json --namespace cosyee --session "$SESSION" --profile "$DIR" --idle-timeout 1h --args "$ARGS" eval 'navigator.userAgent' 2>/dev/null \\
-    | sed -n 's/.*"result":"\\([^"\\\\]*\\)".*/\\1/p' | tail -n 1)
-  if [ -n "$REAL" ]; then
-    UA=$(printf '%s' "$REAL" | sed 's#HeadlessChrome/#Chrome/#g')
-    (umask 077; mkdir -p "$DATA" && printf '%s\\n' "$UA" > "$DATA/ua.txt")
-  fi
-fi
-
-# 委派子代理（带 COSYEE_BROWSER_CALLER）：每个委派一个独立会话，附着主会话的同一个 Chrome，用 --pin-tab 绑定自己的标签页，
-# 并行的子代理不共用活动标签页和 @eN 引用表。启动参数（--profile / --args / UA）在主会话里已固定，附着时不再传
 CALLER=$(printf '%s' "\${COSYEE_BROWSER_CALLER:-}" | tr -cd 'A-Za-z0-9_-' | cut -c1-24)
+_api /api/browser/agent/cdp -G --data-urlencode "profile=$PROFILE" --data-urlencode "caller=$CALLER"
+if [ "$_CURL_RC" -ne 0 ]; then
+  rm -f "$_API_BODY"
+  echo "连接本机服务失败，拿不到内置浏览器的调试地址。" >&2
+  exit 5
+fi
+if [ "$_HTTP_CODE" = 409 ]; then
+  [ -s "$_API_BODY" ] && printf '%s\\n' "$(cat "$_API_BODY")" >&2
+  rm -f "$_API_BODY"
+  exit 7
+fi
+if [ "$_HTTP_CODE" != 200 ]; then
+  [ -s "$_API_BODY" ] && printf '%s\\n' "$(cat "$_API_BODY")" >&2
+  rm -f "$_API_BODY"
+  echo "拿不到内置浏览器的调试地址（HTTP $_HTTP_CODE）。" >&2
+  exit 5
+fi
+CDP=$(tr -d ' \\r\\n' < "$_API_BODY")
+rm -f "$_API_BODY"
+case "$CDP" in
+  ws://127.0.0.1:*|ws://localhost:*) ;;
+  *) echo "拿不到内置浏览器的调试地址（返回值异常）。" >&2; exit 5 ;;
+esac
+
 if [ -n "$CALLER" ]; then
-  _cdp_url() {
-    HOME="$AB_HOME" USERPROFILE="$AB_HOME" "$BIN" --json --namespace cosyee --session "$SESSION" get cdp-url 2>/dev/null \\
-      | sed -n 's/.*"cdpUrl":"\\([^"]*\\)".*/\\1/p' | head -n 1
-  }
-  CDP=$(_cdp_url)
-  if [ -z "$CDP" ]; then
-    # 主会话的浏览器还没启动：用和面板一致的启动参数先把它拉起来
-    if [ -n "$UA" ]; then MAIN_ARGS="$ARGS,--user-agent=$UA"; else MAIN_ARGS="$ARGS"; fi
-    HOME="$AB_HOME" USERPROFILE="$AB_HOME" "$BIN" --json --namespace cosyee --session "$SESSION" --profile "$DIR" --idle-timeout 1h --args "$MAIN_ARGS" tab list >/dev/null 2>&1
-    CDP=$(_cdp_url)
-  fi
-  if [ -z "$CDP" ]; then
-    # 守护进程卡住时 CLI 拿不到 cdp-url，但 Chrome 还活着会写这个文件：首行端口，第二行 /devtools/browser/<uuid>
-    if [ -f "$DIR/DevToolsActivePort" ]; then
-      _DPORT=$(sed -n '1p' "$DIR/DevToolsActivePort" | tr -d ' \\r')
-      _DPATH=$(sed -n '2p' "$DIR/DevToolsActivePort" | tr -d ' \\r')
-      case "$_DPORT:$_DPATH" in
-        [1-9]*:/devtools/browser/*) CDP="ws://127.0.0.1:\$_DPORT\$_DPATH" ;;
-      esac
-    fi
-  fi
-  case "$CDP" in
-    ws://127.0.0.1:*|ws://localhost:*) ;;
-    *) echo "拿不到内置浏览器的调试地址，无法为这个委派开独立的浏览器会话。请让用户在浏览器面板里确认内置浏览器可用后重试。" >&2; exit 5 ;;
-  esac
   CSESSION="$SESSION-c-$CALLER"
   # 登记子会话，面板据此把它开的标签页显示成「子代理」标签（委派结束时服务端清理）
   (umask 077; mkdir -p "$DATA/callers" && : > "$DATA/callers/$CSESSION") 2>/dev/null
@@ -518,10 +571,9 @@ if [ -n "$CALLER" ]; then
     HOME="$AB_HOME" USERPROFILE="$AB_HOME" $_X "$BIN" --namespace cosyee --session "$CSESSION" --cdp "$CDP" --pin-tab --idle-timeout 1h --input-mode human "$@"
   }
 else
-  if [ -n "$UA" ]; then RUN_ARGS="$ARGS,--user-agent=$UA"; else RUN_ARGS="$ARGS"; fi
   _ab() {
     _X=; [ "$1" = --exec ] && { _X=exec; shift; }
-    HOME="$AB_HOME" USERPROFILE="$AB_HOME" $_X "$BIN" --namespace cosyee --session "$SESSION" --profile "$DIR" --idle-timeout 1h --args "$RUN_ARGS" --input-mode human "$@"
+    HOME="$AB_HOME" USERPROFILE="$AB_HOME" $_X "$BIN" --namespace cosyee --session "$SESSION" --cdp "$CDP" --idle-timeout 1h --input-mode human "$@"
   }
 fi
 

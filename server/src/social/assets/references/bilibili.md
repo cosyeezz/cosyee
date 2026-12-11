@@ -13,7 +13,7 @@
 {{W}} tab new "https://www.bilibili.com/"
 {{W}} wait 2800
 {{W}} snapshot -i                        # 确认登录态与顶部搜索框引用
-{{W}} click 'input.nav-search-input' --human
+{{W}} click 'input.nav-search-input'
 {{W}} wait 1400
 {{W}} clipboard write "露营装备"
 {{W}} wait 600

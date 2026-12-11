@@ -13,7 +13,7 @@
 {{W}} tab new "https://www.douyin.com/"
 {{W}} wait 3200
 {{W}} snapshot -i
-{{W}} click 'input[data-e2e="searchbar-input"]' --human
+{{W}} click 'input[data-e2e="searchbar-input"]'
 {{W}} wait 1400
 {{W}} clipboard write "露营装备"
 {{W}} wait 600

@@ -156,8 +156,9 @@ describe('cdpTab', () => {
 
     const methods = s.seen.map((m) => m.method);
     expect(methods[0]).toBe('Target.createTarget');
-    expect(s.seen[0]!.params).toEqual({ url: 'about:blank', background: true });
+    expect(s.seen[0]!.params).toEqual({ url: 'about:blank', newWindow: true, background: true });
     expect(methods[1]).toBe('Target.attachToTarget');
+    expect(methods).not.toContain('Runtime.enable');
     expect(methods).not.toContain('Target.activateTarget');
     expect(methods[methods.length - 1]).toBe('Target.closeTarget');
     // 只对匹配的 R_API 取了 body，没有对 R_IMG / R_DOC 取 body

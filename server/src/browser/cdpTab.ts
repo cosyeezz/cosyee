@@ -352,8 +352,8 @@ export async function withBackgroundTab<T>(
       }
     });
 
-    // 2. 创建后台标签（不切换活动标签）
-    const created = await sendRaw('Target.createTarget', { url: 'about:blank', background: true });
+    // 2. 创建后台独立窗口标签（不切换活动标签，不落入主窗口标签栏）
+    const created = await sendRaw('Target.createTarget', { url: 'about:blank', newWindow: true, background: true });
     if (typeof created.targetId !== 'string' || !created.targetId) {
       throw new Error('Target.createTarget 未返回 targetId');
     }
@@ -370,7 +370,6 @@ export async function withBackgroundTab<T>(
 
     await sendSession('Network.enable');
     await sendSession('Page.enable');
-    await sendSession('Runtime.enable');
 
     // 4. 导航并等待 loadEventFired（最多 25 秒后继续）
     const nav = await sendSession('Page.navigate', { url });

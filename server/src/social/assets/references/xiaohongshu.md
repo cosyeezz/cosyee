@@ -13,7 +13,7 @@
 {{W}} tab new "https://www.xiaohongshu.com/"
 {{W}} wait 3200
 {{W}} snapshot -i
-{{W}} click @eN --human                # 上一步 snapshot 里 textbox "<热词>" 的 ref
+{{W}} click @eN                        # 上一步 snapshot 里 textbox "<热词>" 的 ref
 {{W}} wait 1400
 {{W}} clipboard write "露营装备"
 {{W}} wait 600

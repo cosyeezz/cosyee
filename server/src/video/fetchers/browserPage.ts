@@ -22,10 +22,10 @@ export interface PageSnapshot {
   text: string;
 }
 
-/** 开后台标签读页面；浏览器正处于「窗口登录」时不打扰用户 */
+/** 开后台标签读页面；用户正在操作内置浏览器时不打扰用户 */
 export async function openPage<T>(ctx: FetchContext, fn: (tab: BackgroundTab) => Promise<T>): Promise<T> {
   if (ctx.browserBusy()) {
-    throw new VideoFailure('BROWSER_BUSY', '内置浏览器正在窗口里使用中', '关闭内置浏览器的登录窗口后再试');
+    throw new VideoFailure('BROWSER_BUSY', '用户正在操作内置浏览器', '点「交还」后再试');
   }
   ctx.report('opening', null, '打开页面');
   const cdp = await ctx.cdpUrl().catch((e: unknown) => {

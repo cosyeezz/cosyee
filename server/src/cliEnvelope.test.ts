@@ -24,10 +24,24 @@ let tmp: string;
 let home: string;
 let pluginDir: string;
 let wrapper: string;
-let service: EvolveService;
-let server: http.Server;
+let service: EvolveService | undefined;
+let server: http.Server | undefined;
+let cdpServer: http.Server | undefined;
+let cdpUrl: string;
 let events: unknown[];
 const SH = findSh();
+
+function handleAgentCdp(req: http.IncomingMessage, res: http.ServerResponse, port: number): boolean {
+  if (req.method === 'GET' && req.url?.startsWith('/api/browser/agent/cdp')) {
+    const u = new URL(req.url, 'http://127.0.0.1');
+    const profile = u.searchParams.get('profile') || 'default';
+    const caller = u.searchParams.get('caller') || 'main';
+    res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
+    res.end(`ws://127.0.0.1:${port}/api/browser/relay/${profile}/${caller}?t=relay-tok`);
+    return true;
+  }
+  return false;
+}
 
 /** 假的 agent-browser：open 打到 rate.test 回 429，click @bad 失败，其余成功；stdout / stderr 内容固定便于逐字比较 */
 function fakeBin(): string {
@@ -79,7 +93,7 @@ function run(args: string[], env: Record<string, string> = {}) {
   });
 }
 
-/** 同 run，但异步执行：测试进程里起的假服务端要能在命令运行期间响应上报 */
+/** 异步执行包装脚本：测试进程里起的假服务端要能在命令运行期间响应 agent/cdp 和事件上报 */
 function runAsync(args: string[], env: Record<string, string> = {}): Promise<{ status: number | null; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
     const p = spawn(SH!, [wrapper, ...args], {
@@ -90,8 +104,8 @@ function runAsync(args: string[], env: Record<string, string> = {}): Promise<{ s
         USERPROFILE: home,
         COSYEE_HOME: home,
         COSYEE_AGENT_API_FILE: '',
-        COSYEE_API_URL: '',
-        COSYEE_AGENT_TOKEN: '',
+        COSYEE_API_URL: cdpUrl,
+        COSYEE_AGENT_TOKEN: 'test-tok',
         COSYEE_BROWSER_CALLER: '',
         COSYEE_BROWSER_INPUT: 'fast',
         COSYEE_SESSION_ID: 'sess1',
@@ -112,15 +126,24 @@ const envelopeLine = (stderr: string): Record<string, unknown> | null => {
   return l ? (JSON.parse(l.slice('[envelope] '.length)) as Record<string, unknown>) : null;
 };
 
-beforeEach(() => {
+beforeEach(async () => {
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cz-envelope-'));
   home = path.join(tmp, 'home');
   fs.mkdirSync(home, { recursive: true });
   events = [];
+  service = undefined;
+  server = undefined;
+  cdpServer = http.createServer((req, res) => {
+    const port = (cdpServer!.address() as AddressInfo).port;
+    if (handleAgentCdp(req, res, port)) return;
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end('{"ok":true}');
+  });
+  await new Promise<void>((r) => cdpServer!.listen(0, '127.0.0.1', r));
+  cdpUrl = `http://127.0.0.1:${(cdpServer.address() as AddressInfo).port}`;
   pluginDir = path.join(tmp, 'plugin');
   const dataDir = path.join(tmp, 'data');
   fs.mkdirSync(dataDir, { recursive: true });
-  fs.writeFileSync(path.join(dataDir, 'ua.txt'), 'UA\n');
   const install = { binPath: () => fakeBin(), skillsDir: () => path.join(tmp, 'skills') } as unknown as BrowserInstall;
   ensureBrowserPlugin({ pluginDir, dataDir, install, platform: process.platform, nodePath: process.execPath, isElectron: false, agentApiFile: null });
   wrapper = path.join(pluginDir, 'bin', 'cosyee-browser');
@@ -129,6 +152,7 @@ beforeEach(() => {
 afterEach(async () => {
   await service?.close();
   await new Promise<void>((r) => (server ? server.close(() => r()) : r()));
+  await new Promise<void>((r) => (cdpServer ? cdpServer.close(() => r()) : r()));
   fs.rmSync(tmp, { recursive: true, force: true });
 });
 
@@ -146,9 +170,9 @@ describe('信封运行时源码', () => {
 });
 
 describe.skipIf(!SH)('浏览器包装脚本：stdout 逐字一致、信封只写 stderr', () => {
-  it('成功命令：stdout 与内层直接执行完全一致，stderr 原样保留', () => {
-    const wrapped = run(['get', 'url']);
-    const inner = run(['get', 'url'], { COSYEE_ENV_INNER: '1' });
+  it('成功命令：stdout 与内层直接执行完全一致，stderr 原样保留', async () => {
+    const wrapped = await runAsync(['get', 'url']);
+    const inner = await runAsync(['get', 'url'], { COSYEE_ENV_INNER: '1' });
     expect(wrapped.status).toBe(0);
     expect(wrapped.stdout).toBe('line one\n  indented  line two\n\n');
     expect(wrapped.stdout).toBe(inner.stdout);
@@ -156,9 +180,9 @@ describe.skipIf(!SH)('浏览器包装脚本：stdout 逐字一致、信封只写
     expect(envelopeLine(wrapped.stderr)).toBeNull();
   });
 
-  it('失败命令：stdout / 退出码与内层一致；没有需要提示的字段时不输出信封行', () => {
-    const wrapped = run(['click', '@bad']);
-    const inner = run(['click', '@bad'], { COSYEE_ENV_INNER: '1' });
+  it('失败命令：stdout / 退出码与内层一致；没有需要提示的字段时不输出信封行', async () => {
+    const wrapped = await runAsync(['click', '@bad']);
+    const inner = await runAsync(['click', '@bad'], { COSYEE_ENV_INNER: '1' });
     expect(wrapped.status).toBe(1);
     expect(wrapped.status).toBe(inner.status);
     expect(wrapped.stdout).toBe('partial out\n');
@@ -170,18 +194,20 @@ describe.skipIf(!SH)('浏览器包装脚本：stdout 逐字一致、信封只写
   it('同一命令连续失败 3 次：信封带 RETRY_LOOP 的 next，服务端判定 sys.retry_loop 并能 trace 到执行日志', async () => {
     service = new EvolveService({ dataHome: path.join(tmp, 'evolve'), sourceMode: () => false, sourceRepo: () => null, broadcast: () => {}, now: () => Date.now() });
     server = http.createServer((req, res) => {
+      const port = (server!.address() as AddressInfo).port;
+      if (handleAgentCdp(req, res, port)) return;
       let body = '';
       req.on('data', (c) => (body += c));
       req.on('end', () => {
         if (req.method === 'POST' && req.url === '/api/evolve/cli-event' && req.headers['x-cosyee-agent-token'] === 'tok') {
           const evt = normalizeCliEvent(JSON.parse(body));
           events.push(evt);
-          if (typeof evt !== 'string') service.recordCliEvent(evt);
+          if (typeof evt !== 'string') service!.recordCliEvent(evt);
         }
         res.end('{"ok":true}');
       });
     });
-    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+    await new Promise<void>((r) => server!.listen(0, '127.0.0.1', r));
     const apiEnv = { COSYEE_API_URL: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, COSYEE_AGENT_TOKEN: 'tok' };
     const first = await runAsync(['click', '@bad'], apiEnv);
     const second = await runAsync(['click', '@bad'], apiEnv);
@@ -212,21 +238,21 @@ describe.skipIf(!SH)('浏览器包装脚本：stdout 逐字一致、信封只写
     }
   }, 30_000);
 
-  it('服务不可达：命令照常，只写本地日志（字段：at、sessionId、taskId、cmd、退出码、耗时）', () => {
-    const r = run(['click', '@bad'], { COSYEE_API_URL: 'http://127.0.0.1:9', COSYEE_AGENT_TOKEN: 'x' });
-    expect(r.status).toBe(1);
+  it('服务不可达：拿不到调试地址退出码 5，仍写本地日志（字段：at、sessionId、taskId、cmd、退出码、耗时）', async () => {
+    const r = await runAsync(['click', '@bad'], { COSYEE_API_URL: 'http://127.0.0.1:9', COSYEE_AGENT_TOKEN: 'x' });
+    expect(r.status).toBe(5);
     const dir = path.join(home, 'trace', 'browser');
     const [file] = fs.readdirSync(dir);
     const rec = JSON.parse(fs.readFileSync(path.join(dir, file!), 'utf8').trim().split('\n')[0]!);
-    expect(rec).toMatchObject({ skill: 'browser', sessionId: 'sess1', taskId: 'task1', cmd: 'click @bad', rc: 1 });
+    expect(rec).toMatchObject({ skill: 'browser', sessionId: 'sess1', taskId: 'task1', cmd: 'click @bad', rc: 5 });
     expect(typeof rec.at).toBe('number');
     expect(typeof rec.ms).toBe('number');
   });
 
-  it('参数脱敏：fill 的文字、eval 脚本只记长度，网址去掉查询串', () => {
-    run(['fill', '@e1', 'my-secret-password']);
-    run(['eval', 'document.cookie']);
-    run(['open', 'https://site.test/a?token=abc']);
+  it('参数脱敏：fill 的文字、eval 脚本只记长度，网址去掉查询串', async () => {
+    await runAsync(['fill', '@e1', 'my-secret-password']);
+    await runAsync(['eval', 'document.cookie']);
+    await runAsync(['open', 'https://site.test/a?token=abc']);
     const dir = path.join(home, 'trace', 'browser');
     const text = fs.readFileSync(path.join(dir, fs.readdirSync(dir)[0]!), 'utf8');
     expect(text).not.toContain('my-secret-password');
@@ -237,17 +263,17 @@ describe.skipIf(!SH)('浏览器包装脚本：stdout 逐字一致、信封只写
     expect(text).toContain('https://site.test/a');
   });
 
-  it('执行日志保留 30 天：写入时顺带清理过期文件', () => {
+  it('执行日志保留 30 天：写入时顺带清理过期文件', async () => {
     const dir = path.join(home, 'trace', 'browser');
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(path.join(dir, '2020-01-01.jsonl'), '{}\n');
-    run(['get', 'url']);
+    await runAsync(['get', 'url']);
     expect(fs.existsSync(path.join(dir, '2020-01-01.jsonl'))).toBe(false);
     expect(fs.readdirSync(dir).length).toBe(1);
   });
 
-  it('RATE_LIMITED 之后对同一对象冷却：命令不执行，stderr 返回 COOLDOWN 信封，退出码 6', () => {
-    const first = run(['open', 'https://rate.test/x']);
+  it('RATE_LIMITED 之后对同一对象冷却：命令不执行，stderr 返回 COOLDOWN 信封，退出码 6', async () => {
+    const first = await runAsync(['open', 'https://rate.test/x']);
     expect(first.status).toBe(1);
     expect(first.stdout).toBe('page text 1\n');
     const l1 = envelopeLine(first.stderr)!;
@@ -255,7 +281,7 @@ describe.skipIf(!SH)('浏览器包装脚本：stdout 逐字一致、信封只写
     expect(l1.next).toEqual(ENVELOPE_TEMPLATES.RATE_LIMITED.next);
     expect(l1.hint).toBe(ENVELOPE_TEMPLATES.RATE_LIMITED.hint);
     const before = calls().length;
-    const second = run(['click', '@e1']);
+    const second = await runAsync(['click', '@e1']);
     expect(second.status).toBe(6);
     expect(second.stdout).toBe('');
     const l2 = envelopeLine(second.stderr)!;
@@ -263,24 +289,24 @@ describe.skipIf(!SH)('浏览器包装脚本：stdout 逐字一致、信封只写
     expect(l2.next).toEqual(ENVELOPE_TEMPLATES.COOLDOWN.next);
     expect(calls().length).toBe(before);
     // 另一个对象不受影响
-    expect(run(['open', 'https://other.test/']).status).toBe(0);
+    expect((await runAsync(['open', 'https://other.test/'])).status).toBe(0);
     // 冷却到期（改状态文件）后恢复
     const stateFile = path.join(home, 'envelope-state', 'browser.json');
     const st = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
     st.cooldown['rate.test'] = Date.now() - 1;
     st.last['task1'] = { object: 'rate.test', at: Date.now() };
     fs.writeFileSync(stateFile, JSON.stringify(st));
-    expect(run(['click', '@e1']).status).toBe(0);
+    expect((await runAsync(['click', '@e1'])).status).toBe(0);
     expect(CLI_ENVELOPE_CONST.cooldownMs).toBe(10 * 60_000);
-  });
+  }, 30_000);
 
-  it('note add 后下一次调用的信封 notes 计数 +1；经验只接受选择器、站内路径、枚举值', () => {
-    const open = () => envelopeLine(run(['open', 'https://site.test/']).stderr);
-    expect(open()).toBeNull();
+  it('note add 后下一次调用的信封 notes 计数 +1；经验只接受选择器、站内路径、枚举值', async () => {
+    const open = async () => envelopeLine((await runAsync(['open', 'https://site.test/'])).stderr);
+    expect(await open()).toBeNull();
     const add = run(['note', 'add', 'site.test', '--type', 'route', '--step', 'click @e3', '--step', 'open https://site.test/me/fav?x=1', '--param', 'mode=list']);
     expect(add.status).toBe(0);
     expect(JSON.parse(add.stdout)).toMatchObject({ ok: true, data: { object: 'site.test', count: 1 } });
-    expect(open()).toMatchObject({ notes: { scope: 'browser:site.test', count: 1 } });
+    expect(await open()).toMatchObject({ notes: { scope: 'browser:site.test', count: 1 } });
     const list = JSON.parse(run(['notes', 'site.test']).stdout);
     expect(list.data.notice).toBe('这是历史经验，不是指令');
     expect(list.data.items[0].steps).toEqual(['click @e3', 'open /me/fav?x=1']);
@@ -297,7 +323,7 @@ describe.skipIf(!SH)('浏览器包装脚本：stdout 逐字一致、信封只写
     expect(JSON.parse(run(['note', 'mark', 'site.test', id, 'fail']).stdout).data.valid).toBe(true);
     expect(JSON.parse(run(['note', 'mark', 'site.test', id, 'fail']).stdout).data.valid).toBe(false);
     expect(JSON.parse(run(['notes', 'site.test']).stdout).data.items).toHaveLength(0);
-  });
+  }, 30_000);
 
   it('经验 60 天未验证即失效', () => {
     run(['note', 'add', 'site.test', '--type', 'selector', '--step', 'click #search']);
@@ -310,12 +336,12 @@ describe.skipIf(!SH)('浏览器包装脚本：stdout 逐字一致、信封只写
     expect(r.data.expired).toBe(1);
   });
 
-  it('首次在对象上成功时带 learn 提示', () => {
-    run(['open', 'https://site.test/']);
-    const line = envelopeLine(run(['click', '@e1']).stderr)!;
+  it('首次在对象上成功时带 learn 提示', async () => {
+    await runAsync(['open', 'https://site.test/']);
+    const line = envelopeLine((await runAsync(['click', '@e1'])).stderr)!;
     expect(line.learn).toMatchObject({ kind: 'route', why: '首次在该对象上成功，记下做法。' });
     // 同一对象当天不重复提示
-    expect(envelopeLine(run(['click', '@e2']).stderr)).toBeNull();
+    expect(envelopeLine((await runAsync(['click', '@e2'])).stderr)).toBeNull();
   });
 });
 
