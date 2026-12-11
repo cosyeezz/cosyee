@@ -10,6 +10,8 @@ import { CdpConn } from './cdpConn.js';
 import { BrowserManager, filterStreamTabsMessage, type BrowserExecDeps } from './manager.js';
 import type { BrowserInstall } from './install.js';
 import type { CdpRelay } from './relay.js';
+import { WindowHelper, type WindowHelperLike } from './winHelper.js';
+import { ChromeProcess, type RevealedClosedInfo } from './chrome.js';
 import { TabOwnership } from './ownership.js';
 import type { BrowserTabsMsg } from '@cosyee/shared';
 
@@ -97,10 +99,18 @@ describe('BrowserSession.releaseCaller：直连 CDP 关掉子代理标签页及�
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  function makeManager(assignSession = true, failCommand?: (args: readonly string[]) => boolean) {
+  function makeManager(
+    assignSession = true,
+    failCommand?: (args: readonly string[]) => boolean | string,
+    winHelper: WindowHelperLike | null = null,
+  ) {
     const execFile: NonNullable<BrowserExecDeps['execFile']> = (_f, args, _o, cb) => {
       cmds.push([...args]);
-      if (failCommand?.(args)) cb(new Error('bind failed'), '', 'bind failed');
+      const fail = failCommand?.(args);
+      if (fail) {
+        const detail = typeof fail === 'string' ? fail : 'bind failed';
+        cb(new Error(detail), '', detail);
+      }
       else cb(null, JSON.stringify({ success: true, data: {} }));
     };
     const m = new BrowserManager({
@@ -108,7 +118,7 @@ describe('BrowserSession.releaseCaller：直连 CDP 关掉子代理标签页及�
       dataDir: () => dir,
       agentHome: dir,
       headless: false,
-      winHelper: null,
+      winHelper,
       serverPort: () => 7890,
       execDeps: { execFile },
     });
@@ -291,6 +301,69 @@ describe('BrowserSession.releaseCaller：直连 CDP 关掉子代理标签页及�
     fs.writeFileSync(path.join(dir, 'callers', `cosyee-c-${from}`), '');
     expect(await s.handoff(CHILD, 'main', 'main')).toMatchObject({ from, to: 'main', bound: false });
     expect(cmds).toEqual([['--namespace', 'cosyee', '--session', `cosyee-c-${from}`, 'close']]);
+  });
+
+  it.each([true, false])('原主人松手命令未回包时仍更新归属和中转（有保留页 %s）', async (multi) => {
+    const { s, relay } = makeManager(true, () => '✗ Invalid response: EOF while parsing a value at line 1 column 0 (the command reached the daemon but no response came back)');
+    vi.spyOn(s, 'ensureStarted').mockResolvedValue();
+    const from = sessionCallerOf('release-eof');
+    const target = liveTargets.find((t) => t.targetId === POP)!;
+    delete target.openerId;
+    if (multi) s.ownership.claim(CHILD, from);
+    s.ownership.claim(POP, from);
+    vi.spyOn(relay, 'hasCaller').mockImplementation((_p, c) => c === from);
+    const notify = vi.spyOn(relay, 'notifyTransfer').mockResolvedValue();
+    await expect(s.handoff(POP, 'main', 'main')).resolves.toMatchObject({ from, to: 'main', changed: true });
+    expect(cmds[0]?.slice(multi ? -2 : -1)).toEqual(multi ? ['tab', CHILD] : ['close']);
+    expect(s.ownership.ownerOf(POP)).toBe('main');
+    expect(notify).toHaveBeenCalledWith('default', expect.objectContaining({ targetId: POP }), from, 'main');
+  });
+
+  it('原主人守护进程明确拒绝松手时归属不变，返回 409 和原因', async () => {
+    const { s, relay } = makeManager(true, (args) => args.includes('close') && '✗ tab_locked: tab is pinned');
+    vi.spyOn(s, 'ensureStarted').mockResolvedValue();
+    const from = sessionCallerOf('release-hard');
+    const target = liveTargets.find((t) => t.targetId === POP)!;
+    delete target.openerId;
+    s.ownership.claim(POP, from);
+    vi.spyOn(relay, 'hasCaller').mockImplementation((_p, c) => c === from);
+    const notify = vi.spyOn(relay, 'notifyTransfer').mockResolvedValue();
+    const err = await s.handoff(POP, 'main', 'main').catch((e: unknown) => e);
+    expect(err).toMatchObject({ status: 409 });
+    expect(String((err as Error).message)).toMatch(/没有松开.*tab_locked/);
+    expect(s.ownership.ownerOf(POP)).toBe(from);
+    expect(notify).not.toHaveBeenCalled();
+  });
+
+  it('display 按指定页签或面板查看页调出窗口，已显露时切换窗口', async () => {
+    const { s } = makeManager(true, undefined, new WindowHelper());
+    vi.spyOn(s, 'ensureStarted').mockResolvedValue();
+    vi.spyOn(s.chrome, 'display').mockReturnValue('front');
+    const front = vi.spyOn(s.chrome, 'front').mockResolvedValue();
+    s.ownership.claim(CHILD, sessionCallerOf('window-a'));
+    s.ownership.claim(OTHER_CHILD, sessionCallerOf('window-b'));
+    await s.display('front', CHILD);
+    await s.switchTab(OTHER_CHILD);
+    await s.display('front');
+    expect(front.mock.calls).toEqual([[CHILD], [OTHER_CHILD], [OTHER_CHILD]]);
+  });
+
+  it('显露的代理窗口关闭后清除已销毁页签归属和暂停，保留存活页签', async () => {
+    const hook = vi.spyOn(ChromeProcess.prototype, 'onRevealedClosed');
+    const { s } = makeManager();
+    const onClosed = hook.mock.calls[0]![0];
+    hook.mockRestore();
+    const from = sessionCallerOf('window-closed');
+    s.ownership.claim(CHILD, from);
+    s.ownership.claim(OTHER_CHILD, from);
+    await s.setOwner('user', CHILD);
+    liveTargets = liveTargets.filter((t) => t.targetId !== CHILD && t.targetId !== POP);
+    const info: RevealedClosedInfo = { hwnd: 234, windowId: 23, targetId: CHILD };
+    onClosed(info);
+    await vi.waitFor(() => expect(s.ownership.ownerOf(CHILD)).toBe('main'));
+    expect(s.ownership.ownerOf(OTHER_CHILD)).toBe(from);
+    expect(s.isTabPaused(CHILD)).toBe(false);
+    expect(s.chrome.running()).toBe(true);
   });
 
   it('接收方绑定失败时恢复双方当前页和 origin，并反向通知中转', async () => {

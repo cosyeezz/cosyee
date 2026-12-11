@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { DELEGATE_BG_MARKER, formatDelegateNotification, type DelegateJobInfo } from '@cosyee/shared';
-import { applyDelegates, applyEvent, applyEvents, applyStatus, fromHistory, initState, prependHistory, recordFuller, subagentTurnFromHistory, toolSummary, withRecord, type ConvState, type DelegateNoteAt } from './reducer';
+import { applyDelegates, applyEvent, applyEvents, applyStatus, fromHistory, initState, prependHistory, recordFuller, subagentHistoryFromHistory, subagentTurnFromHistory, toolSummary, withRecord, type ConvState, type DelegateNoteAt } from './reducer';
 
 // 后台委派（delegate run_in_background / delegate_send 续跑）：主轮结束不影响它，状态由任务快照或完成通知决定
 const D = 'toolu_D';
@@ -525,5 +525,107 @@ describe('委派子代理工具归一化', () => {
       input: { command: 'npm test', description: 'Run tests' },
       summary: 'Bash: npm test',
     });
+  });
+});
+
+describe('委派追加消息：多轮', () => {
+  const T = (s: string) => `2026-11-16T10:00:${s}.000Z`;
+  const ent = (type: 'user' | 'assistant', sec: string, text: string, extra: Record<string, unknown> = {}) => ({
+    type,
+    timestamp: T(sec),
+    message: type === 'user' ? { role: 'user', content: [{ type: 'text', text }] } : { id: `m${sec}`, role: 'assistant', content: [{ type: 'text', text }] },
+    ...extra,
+  });
+  const entries = [
+    ent('user', '00', '把登录页拆组件'),
+    ent('assistant', '01', '好的，开始'),
+    ent('user', '02', '再加个测试', { steer: true }),
+    ent('assistant', '03', '加好了'),
+    ent('user', '04', '最后改下文案', { steer: false }),
+    ent('assistant', '05', '改完了'),
+  ];
+
+  it('history：后续 user 文本开新轮，末轮是 turn，其余进 prevTurns；steer 沿用记录字段', () => {
+    const h = subagentHistoryFromHistory(entries, { title: '重构登录页', toolUseId: D });
+    expect(h.prevTurns?.map((t) => t.userText)).toEqual(['把登录页拆组件', '再加个测试']);
+    expect(h.prevTurns?.map((t) => !!t.steer)).toEqual([false, true]);
+    expect(h.prevTurns?.every((t) => t.status === 'done')).toBe(true);
+    expect(h.turn.userText).toBe('最后改下文案');
+    expect(h.turn.steer).toBeUndefined();
+    expect(h.turn.answer).toBe('改完了');
+    expect(h.turn.id).toBe(`sub-${D}-2`);
+    expect(h.prevTurns![0]!.id).toBe(`sub-${D}`);
+  });
+
+  it('history：只有一轮时没有 prevTurns；running 时末轮保持未结束', () => {
+    const one = subagentHistoryFromHistory(entries.slice(0, 2), { title: 't', toolUseId: D, running: true });
+    expect(one.prevTurns).toBeUndefined();
+    expect(one.turn.status).not.toBe('done');
+    const multi = subagentHistoryFromHistory(entries, { title: 't', toolUseId: D, running: true });
+    expect(multi.prevTurns?.every((t) => t.status === 'done')).toBe(true);
+    expect(multi.turn.status).not.toBe('done');
+  });
+
+  const scoped = (text: string, steer: boolean) => ({
+    type: 'user',
+    parent_tool_use_id: D,
+    steer,
+    message: { role: 'user', content: [{ type: 'text', text }] },
+  });
+
+  it('live：委派的 scoped 纯文本 user 事件收尾当前轮并开新轮，后续事件落在新轮', () => {
+    const s = play([user('x'), call(), bgResult(), progress('第一段'), scoped('插一句', true), progress('第二段', D, 'agy-2')]);
+    const run = runOf(s);
+    expect(run.prevTurns).toHaveLength(1);
+    expect(run.prevTurns![0]!.status).toBe('done');
+    expect(JSON.stringify(run.prevTurns![0]!)).toContain('第一段');
+    expect(run.turn).toMatchObject({ userText: '插一句', steer: true });
+    expect(JSON.stringify(run.turn)).toContain('第二段');
+    expect(JSON.stringify(run.turn)).not.toContain('第一段');
+    const s2 = play([scoped('排队的', false), progress('第三段', D, 'agy-3')], s);
+    const r2 = runOf(s2);
+    expect(r2.prevTurns).toHaveLength(2);
+    expect(r2.turn.steer).toBeUndefined();
+    expect(r2.turn.userText).toBe('排队的');
+    expect(new Set([...r2.prevTurns!, r2.turn].map((t) => t.id)).size).toBe(3);
+  });
+
+  it('live：非委派子代理的 scoped user 文本、空文本、tool_result 都不开新轮', () => {
+    const native = play([user('x'), call('toolu_N', 'Agent', { description: '查', prompt: '查一下' }), scoped('x', false)]);
+    expect(native.turns[0]!.subagents[0]!.prevTurns).toBeUndefined();
+    const s = play([user('x'), call(), bgResult(), scoped('   ', true), { type: 'user', parent_tool_use_id: D, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'z', content: 'ok' }] } }]);
+    expect(runOf(s).prevTurns).toBeUndefined();
+  });
+
+  const hist = () => subagentHistoryFromHistory(entries, { title: '重构登录页', toolUseId: D });
+  const base = () => runOf(launchedAndWaiting());
+
+  it('withRecord：记录轮数多于页面时以记录为准，首轮 userText 保留页面（tool_use 的 prompt）', () => {
+    const h = hist();
+    const live = base();
+    expect(recordFuller(live, h.turn, h.prevTurns)).toBe(true);
+    const r = withRecord(live, h.turn, { prevTurns: h.prevTurns });
+    expect(r.prevTurns).toHaveLength(2);
+    expect(r.prevTurns![0]!.userText).toBe(live.turn.userText);
+    expect(r.prevTurns![1]!.userText).toBe('再加个测试');
+    expect(r.turn.userText).toBe('最后改下文案');
+    expect(r.turn.answer).toBe('改完了');
+  });
+
+  it('withRecord：页面已有更多轮（记录还没写到）保留页面；轮数相同时旧轮记录更全才换，末轮保留实时状态', () => {
+    const h = hist();
+    const live = { ...base(), prevTurns: [h.prevTurns![0]!, h.prevTurns![1]!], turn: { ...h.turn, status: 'running' as const, answer: '实时半' } };
+    const short = subagentHistoryFromHistory(entries.slice(0, 2), { title: 't', toolUseId: D });
+    expect(recordFuller(live, short.turn, short.prevTurns)).toBe(false);
+    expect(withRecord(live, short.turn, { prevTurns: short.prevTurns })).toBe(live);
+    // 轮数相同、记录不比页面少：原样返回，末轮仍是实时的
+    const same = { ...live, status: 'running' as const };
+    expect(withRecord(same, h.turn, { prevTurns: h.prevTurns })).toBe(same);
+    // 旧轮页面上被截空，记录更全：只换步骤 / 回答，保留页面上的 userText / steer
+    const thin = { ...same, prevTurns: [h.prevTurns![0]!, { ...h.prevTurns![1]!, steps: [], answer: '' }] };
+    const r = withRecord(thin, h.turn, { prevTurns: h.prevTurns });
+    expect(r.prevTurns![1]!.answer).toBe('加好了');
+    expect(r.prevTurns![1]!.steer).toBe(true);
+    expect(r.turn).toBe(thin.turn);
   });
 });

@@ -52,6 +52,8 @@ export interface ChromeStateFile {
   bounds?: ChromeBounds;
   tabs?: string[];
   keepaliveTargetId?: string | null;
+  startupTargetId?: string;
+  restoreStartupTab?: boolean;
 }
 
 export interface ChromeEnsureResult {
@@ -131,6 +133,10 @@ function decodeURIComponentSafe(s: string): string {
   } catch {
     return s;
   }
+}
+
+function isStartupUrl(url: string): boolean {
+  return url === 'about:blank' || url === 'chrome://newtab/' || url === 'chrome://new-tab-page/';
 }
 
 /** 可恢复的标签页地址：只要 http(s)，跳过「登录 Chrome」同步页和 Google 拒绝页 */
@@ -335,6 +341,8 @@ export class ChromeProcess {
   private conn: CdpConn | null = null;
   private _keepaliveTargetId: string | null = null;
   private _keepaliveWindowId: number | null = null;
+  private startupTargetId: string | null = null;
+  private restoreStartupTab = false;
   private _mainWindowId: number | null = null;
   private _mainHwnd = 0;
   private _mainWindowClosed = false;
@@ -395,6 +403,8 @@ export class ChromeProcess {
         ...(raw.bounds && typeof raw.bounds.width === 'number' ? { bounds: raw.bounds } : {}),
         ...(Array.isArray(raw.tabs) ? { tabs: raw.tabs.filter((x): x is string => typeof x === 'string') } : {}),
         ...(typeof raw.keepaliveTargetId === 'string' ? { keepaliveTargetId: raw.keepaliveTargetId } : {}),
+        ...(typeof raw.startupTargetId === 'string' ? { startupTargetId: raw.startupTargetId } : {}),
+        restoreStartupTab: raw.restoreStartupTab === true,
       };
     } catch {
       return null;
@@ -412,6 +422,8 @@ export class ChromeProcess {
         bounds: this.savedBounds,
         tabs: this.tabSnapshot,
         keepaliveTargetId: this._keepaliveTargetId,
+        ...(this.startupTargetId ? { startupTargetId: this.startupTargetId } : {}),
+        restoreStartupTab: this.restoreStartupTab,
       };
       const tmp = `${file}.${process.pid}.tmp`;
       fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', { mode: 0o600 });
@@ -561,9 +573,7 @@ export class ChromeProcess {
       }
       if (this._frontWindow?.hwnd === ev.hwnd) {
         this._frontWindow = null;
-      }
-      if (this._display === 'front') {
-        this.setDisplay('hidden');
+        if (this._display === 'front') this.setDisplay('hidden');
       }
       const info: RevealedClosedInfo = { hwnd: ev.hwnd, windowId: mappedWinId, targetId };
       for (const cb of [...this.revealedClosedListeners]) {
@@ -601,6 +611,8 @@ export class ChromeProcess {
     const chromeBin = (this.opts.deps?.findChrome ?? (() => findChrome(this.platform())))();
     if (!chromeBin) throw new Error('没有找到 Google Chrome：请在本机安装 Chrome');
 
+    const freshProfile = !fs.existsSync(path.join(this.opts.profileDir, 'Default', 'Preferences'));
+    const expectStartupTab = freshProfile || this.readState()?.restoreStartupTab === true;
     fs.mkdirSync(this.opts.profileDir, { recursive: true, mode: 0o700 });
     await this.opts.deps?.cleanupForeignProfile?.().catch(() => false);
     await waitUnlocked(this.opts.profileDir, (ms) => this.sleep(ms));
@@ -666,7 +678,7 @@ export class ChromeProcess {
     });
 
     try {
-      await this.setupAfterConnect(conn);
+      await this.setupAfterConnect(conn, expectStartupTab);
     } catch (e) {
       console.warn(`[browser] Chrome 启动后窗口初始化异常 (profile=${this.opts.profileId}):`, e);
     }
@@ -694,6 +706,7 @@ export class ChromeProcess {
       this._running = true;
       this.exited = false;
       this._keepaliveTargetId = saved.keepaliveTargetId ?? null;
+      this.startupTargetId = saved.startupTargetId ?? null;
       conn.onClose(() => {
         if (this.conn === conn) this.handleExit();
       });
@@ -741,13 +754,17 @@ export class ChromeProcess {
     }
   }
 
-  private async setupAfterConnect(conn: CdpConn): Promise<void> {
+  private async setupAfterConnect(conn: CdpConn, expectStartupTab: boolean): Promise<void> {
+    const pages = await this.getPageTargets(conn);
+    const firstPage = pages[0];
+    this.restoreStartupTab = false;
+    this.startupTargetId = expectStartupTab && pages.length === 1 && firstPage && isStartupUrl(firstPage.url)
+      ? firstPage.targetId
+      : null;
     if (this.opts.headless) {
       this.setDisplay('headless');
       return;
     }
-    const pages = await this.getPageTargets(conn);
-    const firstPage = pages[0];
     if (firstPage) {
       const w = await conn.send<{ windowId?: number }>('Browser.getWindowForTarget', { targetId: firstPage.targetId }).catch(() => null);
       if (typeof w?.windowId === 'number') this._mainWindowId = w.windowId;
@@ -812,27 +829,58 @@ export class ChromeProcess {
     }
   }
 
-  /** 将新出现的非主窗口（例如子代理窗口）加入 Windows 助手排除列表 */
-  async excludeExtraWindows(knownHwnds?: Set<number>): Promise<number[]> {
-    if (!this.opts.helper || !this.pid || !this.running()) return [];
-    const st = await this.opts.helper.state(this.pid).catch(() => null);
+  /** 仅排除代理专用窗口；同一窗口有用户页时保留用户窗口。 */
+  async excludeExtraWindows(agentTargetIds: string[], userTargetIds: string[]): Promise<number[]> {
+    const { helper } = this.opts;
+    const pid = this.pid;
+    const conn = this.cdp();
+    if (!helper || !pid || !conn) return [];
+    const userWindows = new Map<number, string>();
+    await Promise.all(userTargetIds.map(async (id) => {
+      const windowId = await this.resolveWindowIdForTarget(conn, id);
+      if (windowId !== null) userWindows.set(windowId, id);
+    }));
+    const st = await helper.state(pid).catch(() => null);
     if (!st) return [];
+    const windowState = new Map(st.windows.map((w) => [w.hwnd, w]));
+    const agentWindows = new Set<number>();
     const excluded: number[] = [];
-    for (const w of st.windows) {
-      if (w.excluded || w.hwnd === this._mainHwnd || w.hwnd === st.mainHwnd) continue;
-      if (knownHwnds && knownHwnds.has(w.hwnd)) continue;
-      if (w.className !== 'Chrome_WidgetWin_1') continue;
-      await this.opts.helper.exclude(w.hwnd, this.pid).catch(() => {});
-      excluded.push(w.hwnd);
+    for (const id of agentTargetIds) {
+      const info = await this.windowOf(id).catch(() => null);
+      if (!info || info.isMain || info.isKeepalive || userWindows.has(info.windowId)) continue;
+      agentWindows.add(info.hwnd);
+      if (windowState.get(info.hwnd)?.excluded || excluded.includes(info.hwnd)) continue;
+      if (this.cdp() !== conn) return excluded;
+      const result = await helper.exclude(info.hwnd, pid).catch(() => null);
+      if (result) excluded.push(info.hwnd);
+    }
+    for (const [windowId, id] of userWindows) {
+      if (this.cdp() !== conn) return excluded;
+      if (windowId === this._mainWindowId || windowId === this._keepaliveWindowId) continue;
+      const hwnd = this.windowIdToHwnd.get(windowId);
+      const wasExcluded = hwnd !== undefined && windowState.get(hwnd)?.excluded;
+      const moved = await this.ensureOnScreenBeforeFront(conn, windowId);
+      if (!wasExcluded && !moved) continue;
+      const info = await this.windowOf(id).catch(() => null);
+      if (this.cdp() === conn && info && !agentWindows.has(info.hwnd)) {
+        await helper.include?.(info.hwnd, pid).catch(() => {});
+      }
     }
     return excluded;
   }
 
-  /** 当前所有非主窗口的 HWND 快照（用于创建子窗口前记录） */
-  async snapshotHwnds(): Promise<Set<number>> {
-    if (!this.opts.helper || !this.pid || !this.running()) return new Set();
-    const st = await this.opts.helper.state(this.pid).catch(() => null);
-    return new Set((st?.windows ?? []).map((w) => w.hwnd));
+  /** 只有已确认是 Chrome 启动占位的页签才会被关闭。 */
+  async removeStartupTab(canRemove: (targetId: string) => boolean): Promise<void> {
+    const conn = this.cdp();
+    const targetId = this.startupTargetId;
+    if (!conn || !targetId) return;
+    const pages = await this.getPageTargets(conn);
+    if (this.cdp() !== conn) return;
+    if (canRemove(targetId) && pages.some((t) => t.targetId === targetId && isStartupUrl(t.url))) {
+      await conn.send('Target.closeTarget', { targetId }).catch(() => {});
+    }
+    this.startupTargetId = null;
+    this.writeState();
   }
 
   private async getPageTargets(conn: CdpConn): Promise<Array<{ targetId: string; url: string; title: string }>> {
@@ -1253,16 +1301,15 @@ export class ChromeProcess {
     return true;
   }
 
-  private async ensureOnScreenBeforeFront(conn: CdpConn, windowId: number): Promise<void> {
+  private async ensureOnScreenBeforeFront(conn: CdpConn, windowId: number): Promise<boolean> {
     const cur = await conn
       .send<{ bounds?: { left?: number; top?: number } }>('Browser.getWindowBounds', { windowId })
       .catch(() => null);
-    if (this.isOffscreenBounds(cur?.bounds)) {
-      await conn.send('Browser.setWindowBounds', {
-        windowId,
-        bounds: { ...this.savedBounds, windowState: 'normal' },
-      }).catch(() => {});
-    }
+    if (!this.isOffscreenBounds(cur?.bounds)) return false;
+    return conn.send('Browser.setWindowBounds', {
+      windowId,
+      bounds: { ...this.savedBounds, windowState: 'normal' },
+    }).then(() => true, () => false);
   }
 
   /** 调到前台显示：不传 targetId 调出主窗口，传入 targetId 调出该页签所在窗口 */
@@ -1400,10 +1447,29 @@ export class ChromeProcess {
       const pages = await this.getPageTargets(conn);
       const excludeSet = new Set(extraTargetIdsToClose);
       if (this._keepaliveTargetId) excludeSet.add(this._keepaliveTargetId);
-      const mainUrls = pages.filter((p) => !excludeSet.has(p.targetId)).map((p) => p.url);
-      this.snapshotTabs(mainUrls);
+      const mainPages = pages.filter((p) => !excludeSet.has(p.targetId));
+      const startup = mainPages.find((p) => p.targetId === this.startupTargetId && isStartupUrl(p.url));
+      this.restoreStartupTab = false;
+      if (startup && mainPages.length > 1) {
+        excludeSet.add(startup.targetId);
+      } else if (startup) {
+        this.restoreStartupTab = true;
+      } else if (mainPages.length === 0) {
+        // 保留一个正常窗口到 Browser.close，避免最后关闭的辅助窗进入 Chrome 的恢复清单。
+        const created = await conn.send<{ targetId?: string }>('Target.createTarget', {
+          url: 'about:blank', newWindow: true, background: true,
+        }).catch(() => null);
+        this.restoreStartupTab = Boolean(created?.targetId);
+      }
+      this.snapshotTabs(mainPages.map((p) => p.url));
+      this.writeState();
       for (const tid of excludeSet) {
         await conn.send('Target.closeTarget', { targetId: tid }).catch(() => {});
+      }
+      // closeTarget 的回包表示已请求关闭，等标签退出后再让 Chrome 写入恢复清单。
+      for (let attempt = 0; attempt < 10 && excludeSet.size > 0 && conn.isOpen(); attempt++) {
+        if (!(await this.getPageTargets(conn)).some((p) => excludeSet.has(p.targetId))) break;
+        await this.sleep(50);
       }
       await conn.send('Browser.close').catch(() => {});
     }
@@ -1447,6 +1513,7 @@ export class ChromeProcess {
     this.port = 0;
     this._keepaliveTargetId = null;
     this._keepaliveWindowId = null;
+    this.startupTargetId = null;
     this._mainWindowId = null;
     this._mainHwnd = 0;
     this._mainWindowClosed = false;

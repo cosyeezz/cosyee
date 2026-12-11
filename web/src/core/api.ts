@@ -799,7 +799,8 @@ export const api = {
     req<{ items: BrowserHistoryItem[] }>('GET', `/api/browser/history?profile=${encodeURIComponent(profile)}&q=${encodeURIComponent(q)}`),
   browserNav: (profile: string, action: 'back' | 'forward' | 'reload') => req<{ ok: true }>('POST', '/api/browser/nav', { profile, action }),
   /** 本机：把 Chrome 窗口调到前台 / 收到后台（没运行时 front 会启动它） */
-  browserDisplay: (profile: string, action: 'front' | 'hide') => req<{ ok: true }>('POST', '/api/browser/display', { profile, action }),
+  browserDisplay: (profile: string, action: 'front' | 'hide', targetId?: string) =>
+    req<{ ok: true }>('POST', '/api/browser/display', { profile, action, targetId }),
   /** 我来操作（user：暂停当前页签 AI 输入）/ 交还（ai）；targetId 缺省为当前查看页签 */
   browserControl: (profile: string, owner: 'user' | 'ai', targetId?: string) =>
     req<{ ok: true }>('POST', '/api/browser/control', { profile, owner, ...(targetId ? { targetId } : {}) }),
@@ -1200,6 +1201,8 @@ export const api = {
   androidSetShare: (enabled: boolean) => req<{ ok: true }>('POST', '/api/android/share', { enabled }),
   androidShareGrant: () => req<{ ok: true }>('POST', '/api/android/share/grant', {}),
   localNetwork: () => reqRemote<NetworkStatus>('GET', '/api/evolve/network'),
+  /** 对一台 Tailscale 节点做一次 disco ping（经桥到本机服务），返回新的网络状态，用来补服务器下拉的延迟 */
+  localNetworkProbe: (peer: string) => reqRemote<NetworkStatus>('POST', '/api/evolve/network/optimize', { peer }),
   androidRemoteAvds: (machine: string) => reqRemote<AndroidRemoteAvds>('GET', '/api/android/remote/avds?machine=' + encodeURIComponent(machine)),
   androidRemoteStart: (machine: string, avd: string) => reqRemote<{ok: true}>('POST', '/api/android/remote/start', {machine, avd}),
   localAndroidStart: (name: string) => reqRemote<{ok: true}>('POST', '/api/android/avd/' + encodeURIComponent(name) + '/start'),

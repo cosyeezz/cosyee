@@ -74,8 +74,10 @@ export interface SubagentRun {
    * 状态行把委派当作模型输出，与文字比先后、显示最新的那个；旧数据没有时视为排在最前。
    */
   afterStep?: number;
-  /** 子代理自己的会话流（只有一轮；不会再有 subagents） */
+  /** 子代理自己的会话流的末轮（始终是最新一轮；不会再有 subagents） */
   turn: Turn;
+  /** 末轮之前的各轮：delegate_send 追加的消息开新一轮，旧轮收尾后推到这里；只有一轮时没有 */
+  prevTurns?: Turn[];
   /** 子代理每次 API 请求的用量（turn 一律为 0） */
   cache?: CachePoint[];
   /** 子代理模型的上下文窗口（后端报告或推算） */

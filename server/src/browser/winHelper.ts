@@ -67,6 +67,7 @@ export interface WindowHelperLike {
   front(pid?: number, hwnd?: number, opts?: WinFrontOptions): Promise<WinFrontResult>;
   state(pid?: number): Promise<WinStateResult>;
   exclude(hwnd: number, pid?: number): Promise<{ hwnd: number }>;
+  include?(hwnd: number, pid?: number): Promise<{ hwnd: number }>;
   quit(): Promise<void>;
   onEvent(cb: (ev: WinHelperEvent) => void): () => void;
   dispose(): void;
@@ -270,6 +271,12 @@ export class WindowHelper implements WindowHelperLike {
     const args: Record<string, unknown> = { hwnd };
     if (pid !== undefined) args.pid = pid;
     return this.sendCmd<{ hwnd: number }>('exclude', args);
+  }
+
+  include(hwnd: number, pid?: number): Promise<{ hwnd: number }> {
+    const args: Record<string, unknown> = { hwnd };
+    if (pid !== undefined) args.pid = pid;
+    return this.sendCmd<{ hwnd: number }>('include', args);
   }
 
   async quit(): Promise<void> {

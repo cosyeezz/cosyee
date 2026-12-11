@@ -13,6 +13,7 @@ import { Icon } from '../icons/Icon';
 import { NARROW_QUERY, useMediaQuery } from '../layout/useMediaQuery';
 import { BrowserStrip } from './BrowserStrip';
 import { BrowserTabs, useBrowserMarks } from './BrowserTabs';
+import { statusText } from './tabGroups';
 import { BrowserView } from './BrowserView';
 import { KeepLoginDialog } from './KeepLoginDialog';
 import type { BrowserLink } from './links';
@@ -173,7 +174,7 @@ export function BrowserPanel({ mode = 'panel', onClose, onPick, link, onPopout, 
     },
     [say],
   );
-  const showChrome = useCallback(() => void act(() => api.browserDisplay(profile, 'front')), [act, profile]);
+  const showChrome = useCallback((targetId?: string) => void act(() => api.browserDisplay(profile, 'front', targetId)), [act, profile]);
   const hideChrome = useCallback(() => void act(() => api.browserDisplay(profile, 'hide')), [act, profile]);
   const toggleOwner = useCallback(
     () => void act(() => api.browserControl(profile, mine ? 'ai' : 'user', activeTab?.targetId)),
@@ -382,7 +383,11 @@ export function BrowserPanel({ mode = 'panel', onClose, onPick, link, onPopout, 
     return (
       <>
         <BrowserStrip
+          profile={profile}
           tab={activeTab}
+          tabs={stream.tabs}
+          sessionId={sessionId}
+          onError={onError}
           state={stream.status}
           display={display}
           busy={busy}
@@ -402,12 +407,12 @@ export function BrowserPanel({ mode = 'panel', onClose, onPick, link, onPopout, 
 
   // ── 远程画面 ──
   const live = installed && stream.state === 'open';
-  const aiText = mine ? '你在操作，AI 已暂停' : stream.status?.ai.active ? (stream.status.ai.caller ? '子代理正在操作' : 'AI 正在操作') : null;
+  const aiText = statusText(stream.status)?.text ?? (mine ? '你在操作这个页签' : null);
   const ownerBtn = (
     <button
       type="button"
       className={`cz-br__btn cz-br__pick${mine ? ' is-on' : ''}`}
-      title={mine ? '把浏览器交还给 AI' : '我来操作：AI 的点击和按键先暂停，用完点「交还」'}
+      title={mine ? '把这个页签交还给 AI' : '我来操作：这个页签上 AI 的点击和按键先暂停，用完点「交还」'}
       aria-pressed={mine}
       disabled={!installed || busy}
       onClick={toggleOwner}
@@ -551,7 +556,7 @@ export function BrowserPanel({ mode = 'panel', onClose, onPick, link, onPopout, 
         </header>
       ) : null}
       {installed && (
-        <BrowserTabs profile={profile} tabs={stream.tabs} marks={marks} onMarks={setMarks} disabled={!live} onError={onError} onNewBlank={focusUrl} />
+        <BrowserTabs profile={profile} tabs={stream.tabs} marks={marks} onMarks={setMarks} sessionId={sessionId} disabled={!live} onError={onError} onNewBlank={focusUrl} />
       )}
       {!narrow && (
         <header className="cz-br__bar">

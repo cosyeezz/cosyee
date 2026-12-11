@@ -513,8 +513,24 @@ export function applyLive(s: ConvState, e: unknown, now: number): ConvState {
         addUserSkill(d.turn, name, (CMD_ARGS_RE.exec(e.message.content)?.[1] ?? '').trim());
         return commit(s, d);
       }
-      // 只处理 tool_result；其它 user 文本（中断提示、压缩摘要、子代理 prompt 等）忽略
       const content = isObj(e.message) ? e.message.content : undefined;
+      // 委派子代理收到追加消息（delegate_send 真正开跑时服务端发的 scoped 纯文本 user 事件）：
+      // 当前轮收尾推进 prevTurns，新开一轮（steer 为插话），后续事件落在新轮
+      const sub = scopeOf(e);
+      if (sub !== '' && !arr(content).some((b) => isObj(b) && b.type !== 'text')) {
+        const text = textOf(content);
+        if (!text.trim()) return s;
+        return mapSubagentRuns(s, sub, (run) => {
+          if (!isDelegateRun(run)) return run;
+          const prev = cloneTurn(run.turn);
+          if (isActive(prev)) finishTurn(prev, 'done', now);
+          const prevTurns = [...(run.prevTurns ?? []), prev];
+          const id = `${(prevTurns[0] ?? prev).id}-${prevTurns.length}`;
+          const turn = { ...makeTurn(0, text, now, { steer: e.steer === true }), id };
+          return { ...run, prevTurns, turn };
+        });
+      }
+      // 只处理 tool_result；其它 user 文本（中断提示、压缩摘要、子代理 prompt 等）忽略
       if (!arr(content).some((b) => isObj(b) && b.type === 'tool_result')) return s;
       const d = openDraft(s, now);
       if (!d) return s;

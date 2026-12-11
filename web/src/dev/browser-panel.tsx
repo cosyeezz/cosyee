@@ -1,12 +1,13 @@
 // 内置浏览器面板调试页：http://127.0.0.1:5273/?dev=browser-panel
 // 用假的接口和推流渲染真实的 BrowserPanel，不连服务端、不启动 Chrome。
-// 参数：remote=1 远程布局；headless=1 没有窗口的主机；owner=user 用户在操作；ai=main|child AI 正在操作；
-//       display=front|hidden|closed；case=alert|confirm|prompt|select|file|auth|down|missing|blank
+// 参数：remote=1 远程布局；headless=1 没有窗口的主机；owner=user 用户暂停了当前页签；ai=main|child AI 正在操作；
+//       display=front|hidden|closed；case=alert|confirm|prompt|select|file|auth|down|missing|blank|multi（多代理页签）；
+//       pop=1 独立窗口；popover=1 窄栏页签列表展开；menu=1 页签右键菜单展开
 import '../styles/tokens.css';
 import '../styles/motion.css';
 import '../ui/layout/AppShell.css';
 import '../ui/kit/kit.css';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { BrowserPanel } from '../ui/browser/BrowserPanel';
 
 const q = new URLSearchParams(location.search);
@@ -33,6 +34,13 @@ const tabs = kase === 'blank'
       { targetId: id(3), url: 'https://news.example.com/', title: '今日要闻', active: false, type: 'page', loading: true },
     ];
 const children = [{ targetId: id(4), url: 'https://search.example.com/?q=agent', title: '搜索：agent', active: false, session: 's1', caller: 'dlg_1', favicon: icon('#3a5bbf', '搜') }];
+// 多代理：本会话、另一个主会话（AI 正在操作）、它的子代理、一个被用户暂停的页签
+const others = [
+  { targetId: id(5), url: 'https://calendar.example.com/week', title: '本周日程 · 团队日历', owner: { kind: 'session' as const, caller: 's1abc', label: '整理上周的订单', sessionId: 'sess-1' }, favicon: icon('#7a5c1f', '历') },
+  { targetId: id(6), url: 'https://github.com/example/repo/pull/42', title: '修复页签归属与移交时的在途命令 · Pull Request #42', owner: { kind: 'session' as const, caller: 's2xyz', label: '看一下这个 PR 的问题', sessionId: 'sess-2' }, ai: true, favicon: icon('#333', 'G') },
+  { targetId: id(7), url: 'https://linux.do/t/topic/123', title: '内置浏览器页签归属的设计讨论', owner: { kind: 'delegate' as const, caller: 'dlg_9', label: '读帖子并总结' }, paused: true, favicon: icon('#a0503a', 'L') },
+];
+const multi = kase === 'multi';
 const profile = (pid: string, name: string, running: boolean) => ({ id: pid, name, running, display: 'hidden' as const, owner: 'ai' as const, url: null, title: null, viewers: 1 });
 
 function drawPage(): string {
@@ -101,6 +109,7 @@ class MockSocket extends EventTarget {
           tabs: [
             ...tabs.map((t) => ({ targetId: t.targetId, url: t.url, title: t.title, owner: { kind: 'user', caller: 'main', label: '用户' }, paused: state.paused && t.active, ai: false, active: t.active })),
             ...children.map((c) => ({ targetId: c.targetId, url: c.url, title: c.title, owner: { kind: 'delegate', caller: c.caller, label: '子代理' }, paused: false, ai: state.ai.active, active: false })),
+            ...(multi ? others.map((o) => ({ targetId: o.targetId, url: o.url, title: o.title, owner: o.owner, paused: !!o.paused, ai: !!o.ai, active: false, favicon: o.favicon })) : []),
           ],
         });
       }
@@ -130,6 +139,14 @@ window.fetch = async (input, init) => {
   ((window as unknown as { __calls?: object[] }).__calls ??= []).push({ path: u.pathname, body });
   if (u.pathname === '/api/browser') {
     return json({ installed: kase !== 'missing', headless: state.display === 'headless', profiles: [profile('default', '默认', true), profile('a1b2c3d4', '淘宝-小号', false)] });
+  }
+  if (u.pathname === '/api/browser/targets') {
+    return json({ targets: [
+      { kind: 'user', caller: 'main', label: '用户' },
+      { kind: 'session', caller: 's1abc', label: '整理上周的订单', sessionId: 'sess-1' },
+      { kind: 'delegate', caller: 'dlg_9', label: '读帖子并总结', parentCaller: 's2xyz' },
+      { kind: 'session', caller: 's2xyz', label: '看一下这个 PR 的问题', sessionId: 'sess-2' },
+    ] });
   }
   if (u.pathname === '/api/browser/marks') {
     return json({ bookmarks: [{ id: 'b1', url: 'https://shop.example.com/', title: '示例商城' }, { id: 'b2', url: 'https://docs.example.com/', title: '产品文档' }], pins: [{ id: 'p1', url: 'https://mail.example.com/', title: '邮箱', targetId: null }] });
@@ -170,10 +187,26 @@ function Backdrop() {
 
 export default function BrowserPanelDev() {
   const [open, setOpen] = useState(true);
+  // 截图用：等面板画出来后展开窄栏页签列表或页签右键菜单
+  useEffect(() => {
+    if (q.get('popover') !== '1' && q.get('menu') !== '1') return;
+    const t = setTimeout(() => {
+      if (q.get('popover') === '1') {
+        document.querySelector<HTMLButtonElement>('.cz-brs__more')?.click();
+      } else {
+        const tab = document.querySelectorAll<HTMLElement>('.cz-brt__tab')[1];
+        if (tab) {
+          const r = tab.getBoundingClientRect();
+          tab.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: r.left + 20, clientY: r.bottom }));
+        }
+      }
+    }, 900);
+    return () => clearTimeout(t);
+  }, []);
   return (
     <>
       <Backdrop />
-      {open && <BrowserPanel remote={remote} onClose={() => setOpen(false)} onPick={() => true} onPopout={q.get('pop') === '1' ? () => {} : undefined} />}
+      {open && <BrowserPanel remote={remote} sessionId="sess-1" onClose={() => setOpen(false)} onPick={() => true} onPopout={q.get('pop') === '1' ? () => {} : undefined} />}
     </>
   );
 }

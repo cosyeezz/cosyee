@@ -142,6 +142,20 @@ export const TurnView = memo(function TurnView({ turn, dividers = NO_DIVIDERS, o
   );
   const [expanded, setExpanded] = useState(() => hasPendingPrompt);
   const [forceOpenPromptId, setForceOpenPromptId] = useState<string | null>(null);
+  // 回合收起时，意图/计划块在原地展开（不展开整轮：整轮展开会插入全部步骤，贴底把视口带到最新执行点）
+  const [openPrompts, setOpenPrompts] = useState<ReadonlySet<string>>(() => new Set());
+  const togglePrompt = (id: string) => {
+    const next = new Set(openPrompts);
+    if (next.has(id)) {
+      next.delete(id);
+      if (forceOpenPromptId === id) setForceOpenPromptId(null);
+    } else {
+      next.add(id);
+      // 之后再展开整轮时，这块在展开区里也保持展开
+      setForceOpenPromptId(id);
+    }
+    setOpenPrompts(next);
+  };
   const handoffs = useMemo(() => turnPlanHandoffs(turn, planHandoffs), [turn, planHandoffs]);
   const rootRef = useRef<HTMLDivElement>(null);
   const rowRef = useRef<HTMLElement>(null);
@@ -213,11 +227,8 @@ export const TurnView = memo(function TurnView({ turn, dividers = NO_DIVIDERS, o
             text={resolved.text}
             note={resolved.note}
             planFilePath={resolved.planFilePath}
-            folded
-            onToggle={() => {
-              setForceOpenPromptId(s.id);
-              setExpanded(true);
-            }}
+            folded={!openPrompts.has(s.id)}
+            onToggle={() => togglePrompt(s.id)}
             toolUseId={s.id}
             promptId={resolved.pendingPrompt?.id}
           />

@@ -266,6 +266,8 @@ describe('BrowserSession 控制权、上传与 CDP 读取', () => {
     vi.spyOn(s, 'ensureStarted').mockResolvedValue();
     vi.spyOn(s.chrome, 'running').mockReturnValue(true);
     vi.spyOn(s.chrome, 'display').mockImplementation(() => curDisplay);
+    const viewing = 'A'.repeat(32);
+    vi.spyOn(s, 'viewingTargetId').mockReturnValue(viewing);
     const followSpy = vi.spyOn(s.chrome, 'followViewport').mockResolvedValue();
     const stopFollowSpy = vi.spyOn(s.chrome, 'stopFollow').mockResolvedValue();
     vi.spyOn(s.chrome, 'hide').mockImplementation(async () => { curDisplay = 'hidden'; });
@@ -288,7 +290,7 @@ describe('BrowserSession 控制权、上传与 CDP 读取', () => {
       // hide 后切回 hidden，应自动重新套用面板尺寸
       await s.display('hide');
       await new Promise((r) => setTimeout(r, 260));
-      expect(followSpy).toHaveBeenCalledWith(420, 820, null);
+      expect(followSpy).toHaveBeenCalledWith(420, 820, null, viewing);
 
       // 最后一个 full 客户端断开，触发 stopFollow 恢复 savedBounds
       client.close();

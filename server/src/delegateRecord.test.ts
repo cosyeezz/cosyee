@@ -134,6 +134,29 @@ describe('DelegateRecorder', () => {
     });
   });
 
+  it('追加的 user 文本事件写读往返，保留 steer 字段', async () => {
+    const rec = new DelegateRecorder(dir);
+    const u = (text: string, steer: boolean) => ({ type: 'user', parent_tool_use_id: 'toolu_1', steer, message: { role: 'user', content: [{ type: 'text', text }] } });
+    rec.write(SID, [u('插话', true), u('排队的', false)]);
+    const read = (await rec.read(SID, 'toolu_1'))!;
+    const got = (await new DelegateRecorder(dir).read(SID, 'toolu_1'))!;
+    expect(read.map((e) => [e.type, e.steer, e.message.content[0].text])).toEqual([
+      ['user', true, '插话'],
+      ['user', false, '排队的'],
+    ]);
+    expect(got).toEqual(read);
+  });
+
+  it('会话 id 映射保留 toolUseId，旧记录没有该字段', async () => {
+    const id = `dlg_${'c'.repeat(24)}`;
+    const base = { backend: 'agy', agent: 'Explore', cwd: '/work', createdAt: 1 };
+    await new DelegateRecorder(dir).saveId(id, { ...base, toolUseId: 'toolu_orig' });
+    expect((await new DelegateRecorder(dir).readId(id))?.toolUseId).toBe('toolu_orig');
+    const old = `dlg_${'d'.repeat(24)}`;
+    await new DelegateRecorder(dir).saveId(old, base);
+    expect((await new DelegateRecorder(dir).readId(old))?.toolUseId).toBeUndefined();
+  });
+
   it('结果存取：重启后仍可读；不合法的 id 不碰磁盘', async () => {
     const id = `res_${'a'.repeat(32)}`;
     await new DelegateRecorder(dir).saveResult(id, '结果');

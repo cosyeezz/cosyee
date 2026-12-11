@@ -1,12 +1,15 @@
 // 内置浏览器（远程画面）的页签栏。
 // 固定的标签页排在最前面，只显示一个字母，没有关闭按钮；浏览器重启后对应的标签页没了，就显示成灰的，点一下按最后的地址重新打开。
-// 其余标签页（包括 agent 开的）按浏览器里的顺序排在后面；× 或鼠标中键关闭，+ 新开空白页。右键菜单里固定 / 取消固定 / 关闭。
+// 其余标签页按归属分组：用户的 → 当前会话的 → 其他代理的，组内按浏览器里的顺序；非用户组前有一个小组标签（AI 在动时带呼吸圆点）。
+// × 或鼠标中键关闭，+ 新开空白页。右键菜单：收归自己 / 固定 / 移交给… / 关闭（见 TabMenu）。被你暂停的页签标题前有手形标记。
 // 页签带网站图标和加载状态。标签页列表来自画面推流（useBrowserStream），固定存在服务端（每个身份一份）。
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react';
+import { Fragment, useCallback, useEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react';
 import type { BrowserMarks, BrowserPin } from '@cosyee/shared';
 import { api } from '../../core/api';
 import { Icon } from '../icons/Icon';
-import { useDismiss } from '../sidebar/useDismiss';
+import { groupTabs, isUserOwner, ownerShort } from './tabGroups';
+import { TabList } from './TabList';
+import { TabMenu, type TabMenuState } from './TabMenu';
 import type { StreamTab } from './useBrowserStream';
 
 const msg = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -78,67 +81,22 @@ export function useBrowserMarks(profile: string, enabled: boolean): [BrowserMark
   return [marks, set];
 }
 
-type MenuTarget =
-  | { kind: 'tab'; tab: StreamTab; pin: BrowserPin | null }
-  | { kind: 'pin'; pin: BrowserPin };
-type Menu = MenuTarget & { x: number; y: number };
-interface MenuItem {
-  label: string;
-  danger?: boolean;
-  run: () => void;
-}
-
-function ContextMenu({ menu, onClose, items }: { menu: { x: number; y: number }; onClose: () => void; items: MenuItem[] }) {
-  const ref = useRef<HTMLDivElement>(null);
-  const [pos, setPos] = useState({ left: menu.x, top: menu.y });
-  useDismiss(true, ref, onClose);
-  // 贴着窗口边缘时往里收
-  useLayoutEffect(() => {
-    const el = ref.current;
-    if (!el) return;
-    const r = el.getBoundingClientRect();
-    setPos({ left: Math.max(4, Math.min(menu.x, window.innerWidth - r.width - 4)), top: Math.max(4, Math.min(menu.y, window.innerHeight - r.height - 4)) });
-    el.querySelector('button')?.focus();
-  }, [menu.x, menu.y]);
-  return (
-    <div ref={ref} className="cz-brt__menu" role="menu" style={pos}>
-      {items.map((it) => (
-        <button
-          key={it.label}
-          type="button"
-          role="menuitem"
-          className={it.danger ? 'is-danger' : undefined}
-          onClick={() => {
-            onClose();
-            it.run();
-          }}
-        >
-          {it.label}
-        </button>
-      ))}
-    </div>
-  );
-}
-
 export interface BrowserTabsProps {
   profile: string;
   tabs: StreamTab[];
   marks: BrowserMarks | null;
   onMarks: (m: BrowserMarks) => void;
+  /** 面板所在会话：它的页签排在用户之后，组标签写「本会话」 */
+  sessionId?: string | null;
   disabled?: boolean;
   onError: (message: string) => void;
   /** 新开了空白标签页：让地址栏获得焦点 */
   onNewBlank: () => void;
 }
 
-/** 页签栏 */
-export function BrowserTabs({ profile, tabs, marks, onMarks, disabled, onError, onNewBlank }: BrowserTabsProps) {
-  const [menu, setMenu] = useState<Menu | null>(null);
+/** 页签的操作（切换 / 关闭 / 固定 / 移交），页签栏和窄栏列表共用 */
+export function useTabActions(profile: string, onError: (message: string) => void, onMarks?: (m: BrowserMarks) => void) {
   const [busy, setBusy] = useState(false);
-  const stripRef = useRef<HTMLDivElement>(null);
-  const pins = marks?.pins ?? [];
-  const { pinned, rest } = orderTabs(tabs, pins);
-
   const act = useCallback(
     async (fn: () => Promise<unknown>) => {
       setBusy(true);
@@ -152,21 +110,48 @@ export function BrowserTabs({ profile, tabs, marks, onMarks, disabled, onError, 
     },
     [onError],
   );
-  const switchTo = (t: StreamTab) => {
-    if (!t.active) void act(() => api.browserTab(profile, 'switch', t.targetId));
+  return {
+    busy,
+    act,
+    switchTo: (t: StreamTab) => (t.active ? Promise.resolve() : act(() => api.browserTab(profile, 'switch', t.targetId))),
+    close: (t: StreamTab) => void act(() => api.browserTab(profile, 'close', t.targetId)),
+    give: (t: StreamTab, to: string) => void act(() => api.browserTabGive(profile, t.targetId, to)),
+    pin: (t: StreamTab) => void act(async () => onMarks?.(await api.browserAddPin(profile, t.targetId, t.url, t.title))),
+    unpin: (p: BrowserPin) => void act(async () => onMarks?.(await api.browserRemovePin(profile, p.id))),
   };
-  const close = (t: StreamTab) => void act(() => api.browserTab(profile, 'close', t.targetId));
+}
+
+/** 页签栏 */
+export function BrowserTabs({ profile, tabs, marks, onMarks, sessionId, disabled, onError, onNewBlank }: BrowserTabsProps) {
+  const [menu, setMenu] = useState<TabMenuState | null>(null);
+  const stripRef = useRef<HTMLDivElement>(null);
+  const ops = useTabActions(profile, onError, onMarks);
+  const { act, busy } = ops;
+  const pins = marks?.pins ?? [];
+  const { pinned, groups } = groupTabs(tabs, pins, sessionId);
+
+  const switchTo = (t: StreamTab) => void ops.switchTo(t);
   const openPin = (p: BrowserPin, t: StreamTab | null) => {
     if (t) switchTo(t);
     else void act(async () => onMarks(await api.browserOpenPin(profile, p.id)));
   };
-  const pin = (t: StreamTab) => void act(async () => onMarks(await api.browserAddPin(profile, t.targetId, t.url, t.title)));
-  const unpin = (p: BrowserPin) => void act(async () => onMarks(await api.browserRemovePin(profile, p.id)));
   const newTab = () =>
     void act(async () => {
       await api.browserTabNew(profile);
       onNewBlank();
     });
+
+  // 放不下时页签栏右侧多一个「全部页签」下拉，被挤出去的（多半是代理的）页签从这里找
+  const [overflow, setOverflow] = useState(false);
+  useEffect(() => {
+    const el = stripRef.current;
+    if (!el) return;
+    const check = () => setOverflow(el.scrollWidth > el.clientWidth + 1);
+    check();
+    const ro = new ResizeObserver(check);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [tabs.length, pins.length]);
 
   // 活动页签滚到看得见的地方
   const activeId = tabs.find((t) => t.active)?.targetId;
@@ -174,24 +159,26 @@ export function BrowserTabs({ profile, tabs, marks, onMarks, disabled, onError, 
     stripRef.current?.querySelector('.is-active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   }, [activeId]);
 
-  const onCtx = (e: ReactMouseEvent, m: MenuTarget) => {
+  const onCtx = (e: ReactMouseEvent, tab: StreamTab | null, pin: BrowserPin | null) => {
     e.preventDefault();
-    setMenu({ ...m, x: e.clientX, y: e.clientY });
+    setMenu({ x: e.clientX, y: e.clientY, tab, pin });
   };
-  const menuItems = (m: Menu): MenuItem[] => {
-    if (m.kind === 'pin') return [{ label: '取消固定', run: () => unpin(m.pin) }];
-    if (m.tab.child) return []; // 子代理的标签页：委派结束后自动关闭
-    const items: MenuItem[] = [];
-    const p = m.pin;
-    if (p) items.push({ label: '取消固定', run: () => unpin(p) });
-    else if (/^https?:\/\//i.test(m.tab.url)) items.push({ label: '固定', run: () => pin(m.tab) });
-    items.push({ label: '关闭', danger: true, run: () => close(m.tab) });
-    return items;
-  };
+  // 触屏长按出菜单
+  const press = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const longPress = (tab: StreamTab) => ({
+    onTouchStart: (e: React.TouchEvent) => {
+      const p = e.touches[0];
+      if (!p) return;
+      const { clientX: x, clientY: y } = p;
+      press.current = setTimeout(() => setMenu({ x, y, tab, pin: null }), 500);
+    },
+    onTouchEnd: () => press.current && clearTimeout(press.current),
+    onTouchMove: () => press.current && clearTimeout(press.current),
+  });
 
   return (
     <div className={`cz-brt${busy ? ' is-busy' : ''}`}>
-      <div className="cz-brt__strip" ref={stripRef} role="tablist" aria-label="标签页">
+      <div className={`cz-brt__strip${overflow ? ' is-overflow' : ''}`} ref={stripRef} role="tablist" aria-label="标签页">
         {pinned.map(({ pin: p, tab: t }) => (
           <button
             key={p.id}
@@ -202,57 +189,83 @@ export function BrowserTabs({ profile, tabs, marks, onMarks, disabled, onError, 
             title={`${t ? tabLabel(t) : p.title}${t ? '' : '（点击重新打开）'}`}
             disabled={disabled}
             onClick={() => openPin(p, t)}
-            onContextMenu={(e) => (t ? onCtx(e, { kind: 'tab', tab: t, pin: p }) : onCtx(e, { kind: 'pin', pin: p }))}
+            onContextMenu={(e) => onCtx(e, t, p)}
           >
             {pinLetter(t?.url || p.url, t?.title || p.title)}
           </button>
         ))}
-        {rest.map((t) => (
-          <div
-            key={t.targetId}
-            role="tab"
-            tabIndex={disabled ? -1 : 0}
-            aria-selected={t.active}
-            className={`cz-brt__tab${t.active ? ' is-active' : ''}`}
-            title={t.child ? `子代理的标签页：${tabLabel(t)}` : tabLabel(t)}
-            onClick={() => !disabled && switchTo(t)}
-            onKeyDown={(e) => {
-              if (disabled || (e.key !== 'Enter' && e.key !== ' ')) return;
-              e.preventDefault();
-              switchTo(t);
-            }}
-            // 中键关闭；按下时就拦住，免得触发自动滚动
-            onMouseDown={(e) => e.button === 1 && e.preventDefault()}
-            onAuxClick={(e) => {
-              if (e.button !== 1 || disabled || t.child) return;
-              e.preventDefault();
-              close(t);
-            }}
-            onContextMenu={(e) => (t.child ? e.preventDefault() : onCtx(e, { kind: 'tab', tab: t, pin: null }))}
-          >
-            <TabIcon url={t.url} title={t.title} favicon={t.favicon} loading={t.loading} />
-            <span className="cz-brt__title">{tabLabel(t)}</span>
-            {t.child && <span className="cz-brt__badge">子代理</span>}
-            {!t.child && <button
-              type="button"
-              className="cz-brt__x"
-              aria-label={`关闭 ${tabLabel(t)}`}
-              tabIndex={-1}
-              disabled={disabled}
-              onClick={(e) => {
-                e.stopPropagation();
-                close(t);
-              }}
-            >
-              <Icon name="close" size={11} />
-            </button>}
-          </div>
+        {groups.map((g, gi) => (
+          <Fragment key={g.key}>
+            {g.label && (
+              <span className={`cz-brt__group${gi > 0 || pinned.length ? ' is-gap' : ''}`} title={g.current ? `本会话：${g.full}` : g.full}>
+                {g.ai && <span className="cz-brt__dot" role="img" aria-label="AI 正在操作" />}
+                {g.label}
+              </span>
+            )}
+            {g.tabs.map((t) => {
+              const who = isUserOwner(t.owner) ? '' : ownerShort(t.owner);
+              return (
+                <div
+                  key={t.targetId}
+                  role="tab"
+                  tabIndex={disabled ? -1 : 0}
+                  aria-selected={t.active}
+                  className={`cz-brt__tab${t.active ? ' is-active' : ''}${!g.label && gi > 0 ? ' is-gap' : ''}`}
+                  title={`${tabLabel(t)}${who ? ` · ${g.full}` : ''}${t.paused ? '（你已暂停这个页签）' : ''}`}
+                  onClick={() => !disabled && switchTo(t)}
+                  onKeyDown={(e) => {
+                    if (disabled || (e.key !== 'Enter' && e.key !== ' ')) return;
+                    e.preventDefault();
+                    switchTo(t);
+                  }}
+                  // 中键关闭；按下时就拦住，免得触发自动滚动
+                  onMouseDown={(e) => e.button === 1 && e.preventDefault()}
+                  onAuxClick={(e) => {
+                    if (e.button !== 1 || disabled) return;
+                    e.preventDefault();
+                    ops.close(t);
+                  }}
+                  onContextMenu={(e) => onCtx(e, t, null)}
+                  {...longPress(t)}
+                >
+                  <TabIcon url={t.url} title={t.title} favicon={t.favicon} loading={t.loading} />
+                  {t.paused && <Icon name="hand" size={12} className="cz-brt__hand" title="你已暂停这个页签" />}
+                  <span className="cz-brt__title">{tabLabel(t)}</span>
+                  <button
+                    type="button"
+                    className="cz-brt__x"
+                    aria-label={`关闭 ${tabLabel(t)}${who ? `（会打断 ${who}）` : ''}`}
+                    tabIndex={-1}
+                    disabled={disabled}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      ops.close(t);
+                    }}
+                  >
+                    <Icon name="close" size={11} />
+                  </button>
+                </div>
+              );
+            })}
+          </Fragment>
         ))}
       </div>
+      {overflow && <TabList profile={profile} tabs={tabs} sessionId={sessionId} onError={onError} className="cz-brt__new cz-brt__all" align="end" />}
       <button type="button" className="cz-brt__new" title="新标签页" aria-label="新标签页" disabled={disabled} onClick={newTab}>
         <Icon name="plus" size={13} />
       </button>
-      {menu && <ContextMenu menu={menu} onClose={() => setMenu(null)} items={menuItems(menu)} />}
+      {menu && (
+        <TabMenu
+          menu={menu}
+          canPin
+          sessionId={sessionId}
+          onClose={() => setMenu(null)}
+          onPin={ops.pin}
+          onUnpin={ops.unpin}
+          onGive={ops.give}
+          onCloseTab={ops.close}
+        />
+      )}
     </div>
   );
 }
