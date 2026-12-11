@@ -66,7 +66,7 @@
 | skeleton | `.ui-skeleton` | 加载中占位，形状与真实内容一致 | text block circle |  |  |  |
 | popover | `.ui-popover` | 锚定在触发器上的浮层，可放交互内容 |  |  | open |  |
 | dropdown-menu | `.ui-menu` | 触发器展开的动作菜单 |  |  | open item-hover item-focus item-disabled item-checked | 不换行，最多 1 行，超出省略 |
-| dialog | `.ui-dialog` | 打断当前流程的模态对话框 |  | sm md lg | open |  |
+| dialog | `.ui-dialog` | 打断当前流程的模态对话框（sm 320 / md 400 / lg 520 / xl 820；支持关闭前底栏询问与滚动分隔线） |  | sm md lg xl | open |  |
 | tabs | `.ui-tabs` | 同一区域内的平级内容切换 | line pill |  | hover focus selected disabled | 不换行，最多 1 行 |
 | collapsible | `.ui-collapsible` | 可折叠的区块（单个折叠段） |  |  | open hover focus |  |
 | text | `.ui-text` | 标题与正文文字 | body title heading caption |  |  |  |

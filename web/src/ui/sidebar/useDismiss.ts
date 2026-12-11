@@ -25,8 +25,15 @@ if (typeof window !== 'undefined') {
  * 弹层可以叠放：Esc 只关最上面那层；点在上层弹层里（可能 portal 到了别处）不算点在下层的外面。
  * modal：这一层是 modal 的 Radix 菜单这类会把 body 设成 pointer-events:none 的弹层——它开着时点哪里目标都是 <html>，
  * 下层分不清点在不在自己里面，所以 modal 层压着时下层一概不响应点击，只由它自己关掉。
+ * escOnly：只由本层处理 Esc（忽略 defaultPrevented 和输入法组合中的 Esc，处理后阻止默认和冒泡），
+ * inside 恒为 true，外点由调用方自己在遮罩上判断；下层不会被误关，Radix 下拉 portal 的点击也不会误关本层。
  */
-export function useDismiss(open: boolean, ref: Refs, onDismiss: () => void, opts?: { modal?: boolean; ignore?: string }): void {
+export function useDismiss(
+  open: boolean,
+  ref: Refs,
+  onDismiss: () => void,
+  opts?: { modal?: boolean; ignore?: string; escOnly?: boolean },
+): void {
   // 放在 ref 里：调用方每次渲染传新函数也不会重新入栈、打乱层序
   const latest = useRef({ ref, onDismiss });
   useEffect(() => {
@@ -34,10 +41,14 @@ export function useDismiss(open: boolean, ref: Refs, onDismiss: () => void, opts
   });
   const modal = !!opts?.modal;
   const ignore = opts?.ignore;
+  const escOnly = !!opts?.escOnly;
   useEffect(() => {
     if (!open) return;
     const refs = () => (Array.isArray(latest.current.ref) ? latest.current.ref : [latest.current.ref]);
-    const layer: Layer = { inside: (t: Node) => refs().some((r) => r.current?.contains(t)), modal };
+    const layer: Layer = {
+      inside: escOnly ? () => true : (t: Node) => refs().some((r) => r.current?.contains(t)),
+      modal,
+    };
     layers.push(layer);
     const onDown = (e: MouseEvent) => {
       const stack = downSnap && downSnap.target === e.target ? downSnap.stack : layers;
@@ -52,17 +63,22 @@ export function useDismiss(open: boolean, ref: Refs, onDismiss: () => void, opts
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape' || handled.has(e) || layers.at(-1) !== layer) return;
+      if (escOnly) {
+        if (e.defaultPrevented || e.isComposing) return;
+        e.preventDefault();
+        e.stopPropagation();
+      }
       handled.add(e); // 同步卸载后下一层会变成最上层，同一次按键不能接着关它
       latest.current.onDismiss();
     };
-    document.addEventListener('mousedown', onDown);
+    if (!escOnly) document.addEventListener('mousedown', onDown);
     document.addEventListener('keydown', onKey);
     return () => {
       layers.splice(layers.indexOf(layer), 1);
-      document.removeEventListener('mousedown', onDown);
+      if (!escOnly) document.removeEventListener('mousedown', onDown);
       document.removeEventListener('keydown', onKey);
     };
-  }, [open, modal, ignore]);
+  }, [open, modal, ignore, escOnly]);
 }
 
 const handled = new WeakSet<Event>();

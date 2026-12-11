@@ -231,6 +231,10 @@
       "lg": {
         "radius": "md",
         "pad": "4"
+      },
+      "xl": {
+        "radius": "md",
+        "pad": "4"
       }
     },
     "tabs": {

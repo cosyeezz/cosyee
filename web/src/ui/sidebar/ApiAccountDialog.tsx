@@ -1,9 +1,10 @@
 // 添加 / 修改 API 账号：API Key + 可选的自定义 Base URL（第三方兼容服务 / 代理），不走 claude.ai 登录。
 // 密钥只提交给本机服务端、存在该账号的私有配置目录里，之后不会再下发回来（修改时留空 = 不变）。
-import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from 'react';
+import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import type { AccountApiInfo, ApiAuthType, ApiModelMap } from '@cosyee/shared';
 import { api } from '../../core/api';
+import { useScrollEdges } from '../kit/useScrollEdges';
 import { useMorph } from '../motion/morph';
 import { useFocusTrap } from './useFocusTrap';
 import { ModelMapTable } from './ModelMapTable';
@@ -77,33 +78,7 @@ export interface ApiAccountDialogProps {
 
 const msg = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
-/** 对话框内容区的滚动状态：上面滚走了内容 → 标题下画分隔线；下面还有内容 → 按钮栏上画分隔线 */
-export function useScrollEdges(ref: RefObject<HTMLElement>): { top: boolean; bottom: boolean } {
-  const [edges, setEdges] = useState({ top: false, bottom: false });
-  useEffect(() => {
-    const el = ref.current;
-    if (!el) return;
-    let raf = 0;
-    const measure = () => {
-      raf = 0;
-      const top = el.scrollTop > 1;
-      const bottom = el.scrollTop + el.clientHeight < el.scrollHeight - 1;
-      setEdges((p) => (p.top === top && p.bottom === bottom ? p : { top, bottom }));
-    };
-    const schedule = () => { if (!raf) raf = requestAnimationFrame(measure); };
-    measure();
-    el.addEventListener('scroll', schedule, { passive: true });
-    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(schedule) : null;
-    ro?.observe(el);
-    for (const c of Array.from(el.children)) ro?.observe(c);
-    return () => {
-      el.removeEventListener('scroll', schedule);
-      ro?.disconnect();
-      if (raf) cancelAnimationFrame(raf);
-    };
-  }, [ref]);
-  return edges;
-}
+export { useScrollEdges };
 
 export function ApiAccountDialog({ edit, tagOptions, onClose, onDone, onSwitch, onChangeKind, onUseLogin, targetSeg, enter }: ApiAccountDialogProps) {
   const changeKind = onChangeKind ?? (onUseLogin ? (k: AddKind) => { if (k === 'login') onUseLogin(); } : undefined);

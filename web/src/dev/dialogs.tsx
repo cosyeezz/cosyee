@@ -1,160 +1,15 @@
 // 弹窗统一（B1）预览稿：http://127.0.0.1:5273/?dev=dialogs&theme=dark|light&open=add|api|login|failed|info|bulk|remove|pop
-// 组件先写在本页（dlg-*），用户认可后再迁进 kit 与各弹窗；不接后端。
-import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
-import { createPortal } from 'react-dom';
+// 使用正式的 kit Dialog 与 sidebar/Field、MethodList；不接后端。
+import { useEffect, useState } from 'react';
 import '../styles/tokens.css';
 import '../styles/motion.css';
-import { Button, IconButton, Popover, PopoverContent, PopoverTrigger, SegmentedControl, TextField } from '../ui/kit';
+import { Button, Dialog, IconButton, Popover, PopoverContent, PopoverTrigger, SegmentedControl, TextField, type DialogGuard } from '../ui/kit';
 import { Icon } from '../ui/icons/Icon';
-import { useMorph } from '../ui/motion/morph';
-import { useDismiss } from '../ui/sidebar/useDismiss';
-import { useFocusTrap } from '../ui/sidebar/useFocusTrap';
+import { Field } from '../ui/sidebar/Field';
+import { MethodList, type MethodItem } from '../ui/sidebar/MethodList';
 import './dialogs.css';
 
 const params = new URLSearchParams(location.search);
-
-/* ───── 共用弹窗 ───── */
-
-interface Guard {
-  /** 为什么要拦，例如「已填的内容还没保存」 */
-  text: string;
-  keep: string;
-  discard: string;
-}
-
-interface DialogProps {
-  title: string;
-  size?: 'sm' | 'md' | 'lg';
-  /** outside = 点外面就关（只读）；form = 点外面不关，只认 ✕ / Esc / 取消 */
-  dismiss: 'outside' | 'form';
-  /** 有值时，关闭前先在底栏问一次 */
-  guard?: Guard | null;
-  alert?: boolean;
-  /** false = 同一个弹窗换了步骤，不重播入场 */
-  enter?: boolean;
-  onClose: () => void;
-  children: ReactNode;
-  footer?: (close: () => void) => ReactNode;
-}
-
-function Dialog({ title, size = 'md', dismiss, guard, alert = false, enter = true, onClose, children, footer }: DialogProps) {
-  const scrimRef = useRef<HTMLDivElement>(null);
-  const panelRef = useRef<HTMLDivElement>(null);
-  const keepRef = useRef<HTMLButtonElement>(null);
-  const backRef = useRef<HTMLElement | null>(null);
-  const [asking, setAsking] = useState(false);
-  const { requestClose } = useMorph(panelRef, { scrimRef, restoreFocus: true, enter });
-  useFocusTrap(panelRef);
-
-  const leave = () => requestClose(onClose);
-  const keep = () => {
-    setAsking(false);
-    backRef.current?.focus({ preventScroll: true });
-  };
-  const close = () => {
-    if (!guard) return leave();
-    // 已经在问了：再按一次 Esc = 回去接着填，不会误丢内容
-    if (asking) return keep();
-    backRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    setAsking(true);
-  };
-  // form：把遮罩也算作「里面」，点外面不触发；outside：只有面板算里面
-  useDismiss(true, dismiss === 'form' ? scrimRef : panelRef, close);
-
-  useEffect(() => {
-    if (asking) keepRef.current?.focus({ preventScroll: true });
-  }, [asking]);
-  useEffect(() => {
-    if (!guard) setAsking(false);
-  }, [guard]);
-  useEffect(() => {
-    const panel = panelRef.current;
-    if (!panel || panel.contains(document.activeElement)) return;
-    (panel.querySelector<HTMLElement>('[data-autofocus]') ?? panel).focus({ preventScroll: true });
-  }, []);
-
-  const foot = footer?.(close);
-  return createPortal(
-    <div ref={scrimRef} className="dlg-scrim cz-modal-scrim">
-      <div
-        ref={panelRef}
-        className={`dlg dlg--${size} cz-modal`}
-        role={alert ? 'alertdialog' : 'dialog'}
-        aria-modal="true"
-        aria-label={title}
-        tabIndex={-1}
-      >
-        <header className="dlg__head">
-          <h2 className="dlg__title">{title}</h2>
-          <IconButton className="dlg__x" aria-label="关闭" title="关闭（Esc）" onClick={close}>
-            <Icon name="close" size={14} />
-          </IconButton>
-        </header>
-        <div className="dlg__body">{children}</div>
-        {asking && guard ? (
-          <footer className="dlg__foot dlg__foot--ask" role="alert">
-            <span className="dlg__ask">{guard.text}</span>
-            <Button variant="danger" onClick={leave}>{guard.discard}</Button>
-            <Button ref={keepRef} onClick={keep}>{guard.keep}</Button>
-          </footer>
-        ) : (
-          foot && <footer className="dlg__foot">{foot}</footer>
-        )}
-      </div>
-    </div>,
-    document.body,
-  );
-}
-
-/* ───── 表单小件 ───── */
-
-function Field({ label, hint, children }: { label: string; hint?: string; children: ReactNode }) {
-  return (
-    <label className="dlg-field">
-      <span className="dlg-field__label">{label}</span>
-      {children}
-      {hint && <span className="dlg-field__hint">{hint}</span>}
-    </label>
-  );
-}
-
-interface Method { value: string; label: string; desc: string }
-
-/** 登录方式：无框紧凑列表，只有选中的一项有底色 */
-function MethodList({ items, value, onChange }: { items: Method[]; value: string; onChange: (v: string) => void }) {
-  const onKeyDown = (e: KeyboardEvent<HTMLButtonElement>) => {
-    const dir = e.key === 'ArrowDown' || e.key === 'ArrowRight' ? 1 : e.key === 'ArrowUp' || e.key === 'ArrowLeft' ? -1 : 0;
-    if (!dir) return;
-    e.preventDefault();
-    const next = items[(items.findIndex((m) => m.value === value) + dir + items.length) % items.length]!;
-    e.currentTarget.parentElement?.querySelector<HTMLElement>(`[data-method="${next.value}"]`)?.focus();
-    onChange(next.value);
-  };
-  return (
-    <div className="dlg-methods" role="radiogroup" aria-label="登录方式">
-      {items.map((m) => {
-        const on = m.value === value;
-        return (
-          <button
-            key={m.value}
-            type="button"
-            role="radio"
-            aria-checked={on}
-            tabIndex={on ? 0 : -1}
-            data-method={m.value}
-            className={`dlg-method${on ? ' is-on' : ''}`}
-            onClick={() => onChange(m.value)}
-            onKeyDown={onKeyDown}
-          >
-            <span className="dlg-method__label">{m.label}</span>
-            <span className="dlg-method__desc">{m.desc}</span>
-            <span className="dlg-method__check">{on && <Icon name="check" size={14} />}</span>
-          </button>
-        );
-      })}
-    </div>
-  );
-}
 
 const TARGETS = [
   { value: 'claude', label: 'Claude' },
@@ -166,8 +21,8 @@ const TARGETS = [
 ] as const;
 type Target = (typeof TARGETS)[number]['value'];
 
-const KEY: Method = { value: 'key', label: 'API Key', desc: '按量计费，没有订阅额度' };
-const METHODS: Record<Target, Method[]> = {
+const KEY: MethodItem = { value: 'key', label: 'API Key', desc: '按量计费，没有订阅额度' };
+const METHODS: Record<Target, MethodItem[]> = {
   claude: [
     { value: 'web', label: 'Claude 账号', desc: '打开浏览器登录' },
     KEY,
@@ -184,8 +39,8 @@ const METHODS: Record<Target, Method[]> = {
   pi: [{ value: 'web', label: '订阅账号', desc: '打开浏览器登录' }, KEY],
 };
 
-const KEEP_FORM: Guard = { text: '已填的内容还没保存', keep: '继续编辑', discard: '放弃' };
-const KEEP_LOGIN: Guard = { text: '登录还没完成，关闭会中断', keep: '继续登录', discard: '中断登录' };
+const KEEP_FORM: DialogGuard = { text: '已填的内容还没保存', keep: '继续编辑', discard: '放弃' };
+const KEEP_LOGIN: DialogGuard = { text: '登录还没完成，关闭会中断', keep: '继续登录', discard: '中断登录' };
 
 /* ───── 账号弹窗 ───── */
 
@@ -206,7 +61,7 @@ function AddAccount({ onClose }: { onClose: () => void }) {
       dismiss="form"
       guard={label.trim() || key.trim() ? KEEP_FORM : null}
       onClose={onClose}
-      footer={(close) => (
+      footer={({ close }) => (
         <>
           <Button onClick={close}>取消</Button>
           <Button variant="primary" disabled={isKey && !key.trim()} onClick={() => (isKey ? onClose() : setWaiting(true))}>
@@ -245,7 +100,7 @@ const LOGIN_URL = 'https://claude.ai/oauth/authorize?code=true&client_id=9d1c250
 function LoginWaiting({ title, enter, onClose }: { title: string; enter?: boolean; onClose: () => void }) {
   const [code, setCode] = useState('');
   return (
-    <Dialog title={title} size="lg" dismiss="form" enter={enter} guard={KEEP_LOGIN} onClose={onClose} footer={(close) => <Button onClick={close}>取消登录</Button>}>
+    <Dialog title={title} size="lg" dismiss="form" enter={enter} guard={KEEP_LOGIN} onClose={onClose} footer={({ close }) => <Button onClick={close}>取消登录</Button>}>
       <p className="dlg-lead"><span className="dlg-dot" aria-hidden="true" />等你在浏览器里完成登录</p>
       <div className="dlg-fields">
         <Field label="浏览器没打开？">
@@ -277,7 +132,7 @@ function ApiAccount({ onClose }: { onClose: () => void }) {
       dismiss="form"
       guard={dirty ? KEEP_FORM : null}
       onClose={onClose}
-      footer={(close) => (
+      footer={({ close }) => (
         <>
           <Button onClick={close}>取消</Button>
           <Button variant="primary" disabled={!dirty} onClick={onClose}>保存修改</Button>
@@ -306,7 +161,7 @@ function LoginFailed({ onClose }: { onClose: () => void }) {
       size="md"
       dismiss="form"
       onClose={onClose}
-      footer={(close) => (
+      footer={({ close }) => (
         <>
           <Button onClick={close}>关闭</Button>
           <Button variant="primary" data-autofocus onClick={onClose}>重新登录</Button>
@@ -363,7 +218,7 @@ function DeleteCard({ title, lines, action, onClose, onConfirm }: {
       dismiss="form"
       alert
       onClose={onClose}
-      footer={(close) => (
+      footer={({ close }) => (
         <>
           <Button data-autofocus onClick={close}>取消</Button>
           <Button variant="danger" className="dlg-btn-solid" onClick={() => { onConfirm(); onClose(); }}>{action}</Button>

@@ -760,12 +760,13 @@
     },
     "dialog": {
       "tier": "core",
-      "desc": "打断当前流程的模态对话框",
+      "desc": "打断当前流程的模态对话框（sm 320 / md 400 / lg 520 / xl 820；支持关闭前底栏询问与滚动分隔线）",
       "class": "ui-dialog",
       "sizes": [
         "sm",
         "md",
-        "lg"
+        "lg",
+        "xl"
       ],
       "states": [
         "open"

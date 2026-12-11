@@ -103,6 +103,8 @@
   --ui-dialog-md-pad: var(--sp-4);
   --ui-dialog-lg-radius: var(--r-md);
   --ui-dialog-lg-pad: var(--sp-4);
+  --ui-dialog-xl-radius: var(--r-md);
+  --ui-dialog-xl-pad: var(--sp-4);
   --ui-tabs-height: var(--ctl-md);
   --ui-tabs-fs: var(--fs-xs);
   --ui-collapsible-headerHeight: var(--ctl-md);

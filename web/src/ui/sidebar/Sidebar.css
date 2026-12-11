@@ -770,7 +770,8 @@
 }
 /* 内置浏览器停靠在右侧（层级 110，高于遮罩 100）时，遮罩和对话框让到剩下的主界面区域（至少 420px），
    面板不挡验证码，遮罩也不盖面板；面板最大化 / 窄屏铺满时不让，关掉面板对话框照常可见 */
-html.cz-browser-docked .cz-acct-dlg__scrim { right: var(--cz-browser-w, 0px); }
+html.cz-browser-docked .cz-acct-dlg__scrim,
+html.cz-browser-docked .ui-dialog__scrim { right: var(--cz-browser-w, 0px); }
 html.cz-browser-docked .cz-acct-dlg { width: min(400px, calc(100vw - var(--cz-browser-w, 0px) - 2 * var(--sp-4))); }
 .cz-acct-dlg {
   width: min(400px, calc(100vw - 2 * var(--sp-4)));
