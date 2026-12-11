@@ -1,0 +1,74 @@
+# 内置浏览器改用真实 Chrome：问题清单与方案讨论
+
+状态：问题已记录，方案逐项讨论中（2026-12-10 起）。
+
+## 已定结论
+
+| # | 结论 | 理由 |
+|---|---|---|
+| D1 | 放弃「无界面 Chrome + CDP 截图推流到前端 canvas」的方式，改用真实有界面 Chrome | 推流本质是远程桌面查看器，同内核也做不到系统 Chrome 的操作体验 |
+
+## 现状架构
+
+- 服务端用 agent-browser 0.45.0（`C:/Users/dane/.cosyee/agent-browser/`）起 `--headless=new` 的 Chrome。
+- 画面：CDP `Page.startScreencast` → JPEG 帧 → WebSocket（base64 + JSON）→ 前端 canvas。
+- 输入：前端把鼠标、键盘合成为 CDP 输入事件发回。
+- 「窗口登录」（server/src/browser/window.ts）临时关掉无界面 Chrome，用同一个 profile 起有界面 Chrome，登录完成后再切回无界面。远程客户端不可用。
+- 「独立窗口」（client/src-tauri/src/browserwin.rs）只是第二个 canvas 查看器。
+
+## 问题清单
+
+### P1 界面（UI 丑）
+
+仅从样式代码观察得出，尚未截图核对。
+
+| 编号 | 问题 | 位置 |
+|---|---|---|
+| P1.1 | 顶部叠了四层：页签栏、工具条、收藏栏、抓取提示条，每层都有底边框，比 Chrome 的两层结构更碎、更挤 | web/src/ui/browser/BrowserPanel.css:1-100、:390-525；BrowserPanel.tsx:345-360 |
+| P1.2 | 页签固定 168px，没有网站图标和加载状态 | web/src/ui/browser/BrowserTabs.tsx |
+| P1.3 | 工具条按钮 28px，没有分组 | BrowserPanel.css |
+| P1.4 | 画面等比缩放后居中，四周可能留出 `--bg-elev` 色的黑边 | web/src/ui/browser/BrowserView.tsx:166-172 |
+
+### P2 操作体验（与系统 Chrome 有差距）
+
+| 编号 | 问题 | 性质 | 位置 |
+|---|---|---|---|
+| P2.1 | 推流延迟和画质损失：JPEG q80、上限 30fps、ack 节流（同一时刻只有 1 帧在传）、base64 + JSON 文本帧、前端主线程串行解码再 ack | 机制 + 参数 | server/src/browser/manager.ts:959；web/src/ui/browser/useBrowserStream.ts:125-159 |
+| P2.2 | Chrome 自带的界面全部缺失：右键菜单（还被 preventDefault 拦掉）、select 弹层、alert/confirm/prompt、文件上传、下载、拖放、Ctrl+F、Ctrl+滚轮缩放、光标形状、滚动条 | 机制 | BrowserView.tsx:182；全仓没有 javascriptDialog / fileChooser / setDownloadBehavior 的处理 |
+| P2.3 | 视口跟随面板大小：ResizeObserver + 200ms 防抖，改视口要走 CLI 并重启 screencast，过程中卡顿、闪烁 | 机制 + 实现 | BrowserView.tsx:37-59 |
+| P2.4 | DPR 只有 1 和 2 两档，系统缩放 125% 的屏幕会取 1 倍，画面发糊；CDP 的 maxWidth 用的是 CSS 视口，可能把 2 倍采集压回 1 倍（推断，未验证） | 实现 | manager.ts:838-847；useBrowserStream.ts:130-137 |
+| P2.5 | 切标签、前进后退、刷新、改视口、抓取悬停都要起一个 agent-browser 进程，且串行执行，每条约 100ms | 实现 | manager.ts:5、543-547、809-847、1317-1320 |
+| P2.6 | 中文输入法只走合成键盘事件，没有用 Input.imeSetComposition / insertText | 实现 | web/src/ui/browser/input.ts |
+
+### P3 机器人识别
+
+结论：主要原因是配置和行为，不是 CDP 本身必然导致。实测启动参数（Chrome 158.0.8127.108）里没有 `--enable-automation`；有 `--disable-blink-features=AutomationControlled`，所以 webdriver 为 false。
+
+| 编号 | 风险 | 问题 | 位置 |
+|---|---|---|---|
+| P3.1 | 高 | 启动参数 `--user-agent=...` 把 UA-CH 高熵值清空了：getHighEntropyValues 返回的 architecture、bitness、platformVersion、uaFullVersion 都是空字符串，fullVersionList 是空数组，而低熵的 brands 正常，两者自相矛盾 | server/src/browser/skill.ts:140-146、:495、:521 |
+| P3.2 | 高（Chrome 升级后） | UA 缓存在 `~/.cosyee/browser/ua.txt`，只在文件不存在时写入；Chrome 升级后 UA 里的版本和 sec-ch-ua 对不上 | skill.ts:474-482；manager.ts:559-570 |
+| P3.3 | 中高 | 窗口登录（有界面、不传 UA 和 screen-info）和自动化（无界面、固定 UA 和屏幕）指纹不同，同一账号的特征来回突变 | window.ts:41-52 |
+| P3.4 | 中 | `--screen-info` 固定 2560×1440，workArea 没有生效；视口上限 3840×2160，与屏幕无关，面板拉高时会出现 innerHeight/outerHeight 大于 screen.height 这种不可能的几何关系 | manager.ts:838-846；BrowserView.tsx:48-57 |
+| P3.5 | 中低 | 默认带 `--hide-scrollbars`；没有 GPU 的主机会因 `--enable-unsafe-swiftshader` 退到 SwiftShader（本机有真 GPU，未触发） | skill.ts |
+| P3.6 | 低 | 后台标签固定调用 `Runtime.enable`，但 Runtime.evaluate 并不需要它；活动页是否也常开 Runtime 未确认 | server/src/browser/cdpTab.ts:373 |
+| P3.7 | 行为 | social skill 让用 `click @e3 --human`（3 个参数），包装脚本 HUMAN_AWK 只认 2 个参数，于是走成原生点击，按住时间约 1ms；原生 fill/type 只发 insertText；视频页直接打开深链接，停留 3-6 秒，没有鼠标轨迹；browser skill 还在教 fill，和 social skill 说法不一致 | skill.ts:197-201、:278-279；cdpTab.ts:32、:419；browser/assets/SKILL.md:25；social/assets/SKILL.md:52-71 |
+| P3.8 | 未确认 | 出口 IP 与语言、时区（America/Los_Angeles）是否一致，需要访问外部服务才能确认 | — |
+
+已知坑：有界面 Chrome 用 `--remote-debugging-port=0` 时 navigator.webdriver 会变成 true（Chrome 158 实测），固定端口则为 false（window.ts:6-7）。
+
+### 换成真实 Chrome 后各问题的去向（初判）
+
+- 自然消失：P1.4、P2.1-P2.4、P2.6、P3.4、P3.5，以及 P3.1、P3.3（不再需要伪造 UA 和屏幕信息，两条路径合为一条）。
+- 仍需处理：P1.1-P1.3（应用内面板保留哪些内容取决于呈现方式）、P2.5（控制通道改成常驻 CDP 连接）、P3.2（如果不再覆盖 UA 则自然消失）、P3.6、P3.7、P3.8。
+- 新问题：远程客户端怎么看到、怎么操作；Chrome 窗口与应用窗口的关系；用户手动操作与 agent 操作抢同一个页面；抓取元素功能的交互入口。
+
+## 待讨论议题（逐项定）
+
+1. 呈现方式：Chrome 用独立窗口，还是嵌进应用面板。
+2. 远程场景：客户端和服务端不在同一台机器时怎么办。
+3. agent 的控制通道：继续用 agent-browser CLI 连有界面 Chrome，还是常驻 CDP 直连。
+4. 应用内面板的去留和改版（对应 P1）。
+5. 抓取元素、截图、标记等现有功能迁移。
+6. 风控遗留项：P3.2、P3.6、P3.7、P3.8。
+7. 无显示器的主机（例如 Linux 服务器）是否保留无界面模式作为兜底。
