@@ -48,4 +48,5 @@ paths:
 ## 踩坑
 
 - 163 邮箱要求客户端发送 IMAP `ID` 命令，否则拒访 INBOX；构造 `ImapFlow` 时需带 `clientInfo`。
-- 个人 Outlook.com 已停用基本认证，必须走 OAuth2（XOAUTH2）并在 Outlook 网页版开启「让设备和应用使用 IMAP」，否则认证通过后仍会报 `User is authenticated but not connected`。
+- 个人 Outlook.com 已停用基本认证，必须走 OAuth2（XOAUTH2）并开启「允许设备和应用使用 IMAP」，否则认证通过后仍会报 `User is authenticated but not connected`。[Outlook 转发和 IMAP 设置](https://outlook.live.com/mail/0/options/mail/forwarding)
+- 设备码的验证地址取接口返回的 `verificationUri`。直接打开该地址后手动输入代码，拼接 `?otc=` 实测会报 `invalid_request`。

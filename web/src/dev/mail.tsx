@@ -61,10 +61,11 @@ const PRESETS: MailPreset[] = [
     ],
   },
   {
-    id: 'outlook', name: 'Outlook / Hotmail', host: 'outlook.office365.com', port: 993, secure: true, domains: ['outlook.com', 'hotmail.com', 'live.com'], authType: 'oauth-ms',
+    id: 'outlook', name: 'Outlook / Hotmail', host: 'outlook.office365.com', port: 993, secure: true, domains: ['outlook.com', 'hotmail.com', 'live.com', 'msn.com', 'outlook.cn'], authType: 'oauth-ms',
+    helpUrl: 'https://outlook.live.com/mail/0/options/mail/forwarding',
     guide: [
-      { text: '先在网页版开启 IMAP，把「让设备和应用使用 IMAP」设为「是」', url: 'https://outlook.live.com/mail/0/options/mail/accounts/popImap' },
-      { text: '点下方「用微软账号登录」，打开设备登录页并输入显示的代码', url: 'https://microsoft.com/devicelogin' },
+      { text: '在网页版打开「转发和 IMAP」，开启「允许设备和应用使用 IMAP」', url: 'https://outlook.live.com/mail/0/options/mail/forwarding' },
+      { text: '点下方「用微软账号登录」，再按提示打开验证页并输入代码' },
     ],
   },
   {
@@ -228,7 +229,7 @@ function makeClient(scene: Scene): MailClient {
       await sleep(500);
       const jobId = `job${jobs.size + 1}`;
       jobs.set(jobId, Date.now());
-      return { jobId, verificationUri: 'https://microsoft.com/devicelogin', userCode: 'ABCD-1234', expiresIn: 900 };
+      return { jobId, verificationUri: 'https://www.microsoft.com/link', userCode: 'ABCD-1234', expiresIn: 900 };
     },
     // 假流程：一直等待，方便截图；?oauth=done 时 6 秒后成功
     oauthJob: async (jobId) => {

@@ -75,15 +75,14 @@ export const MAIL_PRESETS: readonly MailPreset[] = [
     domains: ['outlook.com', 'hotmail.com', 'live.com', 'msn.com', 'outlook.cn'],
     authType: 'oauth-ms',
     note: '使用微软账号 OAuth2 设备码登录，需先在 Outlook 网页版开启 IMAP',
-    helpUrl: 'https://outlook.live.com/mail/0/options/mail/accounts/popImap',
+    helpUrl: 'https://outlook.live.com/mail/0/options/mail/forwarding',
     guide: [
       {
-        text: '先在网页版开启 IMAP，把「让设备和应用使用 IMAP」设为「是」',
-        url: 'https://outlook.live.com/mail/0/options/mail/accounts/popImap',
+        text: '在网页版打开「转发和 IMAP」，开启「允许设备和应用使用 IMAP」',
+        url: 'https://outlook.live.com/mail/0/options/mail/forwarding',
       },
       {
-        text: '点下方「用微软账号登录」，打开设备登录页并输入显示的代码',
-        url: 'https://microsoft.com/devicelogin',
+        text: '点下方「用微软账号登录」，再按提示打开验证页并输入代码',
       },
     ],
   },
@@ -144,7 +143,7 @@ export function formatImapError(err: unknown, opts?: { isOAuth?: boolean }): str
   }
   const raw = parts.join(' — ') || String(err);
   if (/user is authenticated but not connected/i.test(raw)) {
-    return '已登录但未开启 IMAP：请在 Outlook.com → 设置 → 邮件 → 转发和 IMAP 中开启“让设备和应用使用 IMAP”';
+    return '已登录但未开启 IMAP：请在 Outlook.com → 设置 → 邮件 → 转发和 IMAP 中开启“允许设备和应用使用 IMAP”';
   }
   if (opts?.isOAuth && /authenticate\s+failed/i.test(raw)) {
     return 'Outlook 授权已失效，请在账号设置里重新登录';

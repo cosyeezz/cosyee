@@ -418,7 +418,7 @@ describe('cid 内嵌图替换、formatImapError、预设指引与附件 Content-
         message: 'Command failed',
         response: 'NO User is authenticated but not connected.',
       }),
-    ).toContain('让设备和应用使用 IMAP');
+    ).toContain('允许设备和应用使用 IMAP');
 
     expect(
       formatImapError(
@@ -446,6 +446,19 @@ describe('cid 内嵌图替换、formatImapError、预设指引与附件 Content-
     expect(outlook!.host).toBe('outlook.office365.com');
     expect(outlook!.domains).toEqual(expect.arrayContaining(['outlook.com', 'hotmail.com', 'live.com', 'msn.com', 'outlook.cn']));
     expect(outlook!.note).not.toContain('可能不支持');
+    expect(outlook!.helpUrl).toBe('https://outlook.live.com/mail/0/options/mail/forwarding');
+    expect(outlook!.helpUrl).not.toContain('devicelogin');
+    expect(outlook!.helpUrl).not.toContain('popImap');
+    expect(outlook!.guide).toHaveLength(2);
+    expect(outlook!.guide![0].url).toBe('https://outlook.live.com/mail/0/options/mail/forwarding');
+    expect(outlook!.guide![0].text).toContain('允许设备和应用使用 IMAP');
+    expect(outlook!.guide![1].url).toBeUndefined();
+    for (const step of outlook!.guide!) {
+      expect(step.url ?? '').not.toContain('devicelogin');
+      expect(step.url ?? '').not.toContain('popImap');
+      expect(step.text).not.toContain('devicelogin');
+      expect(step.text).not.toContain('popImap');
+    }
 
     for (const preset of MAIL_PRESETS) {
       expect(preset.guide && preset.guide.length).toBeGreaterThan(0);
