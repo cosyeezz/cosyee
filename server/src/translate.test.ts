@@ -3,6 +3,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { scheduler } from './scheduler/index.js';
 import { detectTranslateLang, resolveTargetLang, type TranslateConfig, type TranslateEvent, type TranslateRoute, type TranslateState } from '@cosyee/shared';
 import { TranslateEngine, type TranslateRun, type TranslateRunner } from './translate/engine.js';
 import { translateSystemPrompt, translateSystemPromptHot, translateUserMessage } from './translate/prompt.js';
@@ -22,7 +23,9 @@ function tmpDir(): string {
   tmpDirs.push(d);
   return d;
 }
-afterEach(() => {
+afterEach(async () => {
+  await scheduler.shutdown();
+  vi.useRealTimers();
   for (const d of tmpDirs.splice(0)) fs.rmSync(d, { recursive: true, force: true });
 });
 
@@ -336,6 +339,7 @@ describe('TranslateEngine 待命管理', () => {
 
   it('待命进程意外退出：按退避自动重启，失败太多次停下，下次请求再试', async () => {
     vi.useFakeTimers();
+    scheduler.startForTest();
     const { factory, made } = fakeFactory({ autoReady: false });
     const eng = new TranslateEngine({ factory, log: () => {}, backoffBaseMs: 100, backoffMaxMs: 1000, maxAutoRestarts: 2 });
     eng.applyConfig(cfg(CLAUDE));
@@ -372,7 +376,6 @@ describe('TranslateEngine 待命管理', () => {
     await vi.advanceTimersByTimeAsync(0);
     made[3]!.finish('y');
     await expect(p).resolves.toMatchObject({ text: 'y' });
-    vi.useRealTimers();
     eng.dispose();
   });
 

@@ -1,5 +1,6 @@
 // Codex 文本运行器：使用独立的受限 CodexPool，固定 cwd 预热，每次新建临时线程，用完关闭。
 import fs from 'node:fs';
+import { scheduler } from '../scheduler/index.js';
 import type { CachePoint, TranslateRoute } from '@cosyee/shared';
 import type { BackendResult, BackendRunOptions } from '../delegate/backend.js';
 import { NoTranslateAccountError, pickAccount, type TranslateCreateOptions, type TranslateRun, type TranslateRunResult, type TranslateRunner } from './engine.js';
@@ -18,6 +19,8 @@ export interface CodexTranslateDeps {
   cwd(): string;
 }
 
+let runnerSequence = 0;
+
 export function createCodexRunner(deps: CodexTranslateDeps, route: TranslateRoute, opts?: TranslateCreateOptions): TranslateRunner {
   const backend = deps.backend();
   if (!backend) throw new Error('没有安装 Codex CLI');
@@ -28,10 +31,16 @@ export function createCodexRunner(deps: CodexTranslateDeps, route: TranslateRout
   const release = backend.hold?.(cwd) ?? (() => {});
   backend.prewarm?.(cwd, accountId);
   let disposed = false;
-  const keep = setInterval(() => {
-    if (!disposed) backend.prewarm?.(cwd, accountId);
-  }, 60_000);
-  keep.unref?.();
+  const keep = scheduler.upsertKeyed({
+    id: 'session.translate.codex.prewarm',
+    owner: `account:${accountId}`,
+    title: 'Codex 文本运行器定期预热',
+    group: 'session',
+    lane: 'process',
+    cost: 'medium',
+    schedule: { kind: 'interval', everyMs: 60_000 },
+    run: () => { if (!disposed) backend.prewarm?.(cwd, accountId); },
+  }, `${accountId}:${++runnerSequence}`);
 
   const run = async (r: TranslateRun): Promise<TranslateRunResult> => {
     if (r.signal.aborted) throw new Error('已取消');
@@ -74,7 +83,7 @@ export function createCodexRunner(deps: CodexTranslateDeps, route: TranslateRout
   const dispose = (): void => {
     if (disposed) return;
     disposed = true;
-    clearInterval(keep);
+    scheduler.unregister(keep);
     release();
   };
   // 预热是后台的（prewarm 不报告完成），这里直接视为就绪

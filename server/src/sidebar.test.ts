@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { scheduler } from './scheduler/index.js';
 import { encodeCwd, isSessionUuid } from './paths.js';
 import { AUTO_PIN_IDLE_MS, Pins } from './pins.js';
 import { revealCommand, revealFolder } from './reveal.js';
@@ -65,13 +66,15 @@ describe('Pins：手动 / 自动置顶', () => {
 
   beforeEach(() => {
     vi.useFakeTimers();
+    scheduler.startForTest();
     now = 1_000_000;
     store = newStore();
     expired = 0;
     pins = new Pins(store, { now: clock, onExpire: () => expired++ });
   });
-  afterEach(() => {
+  afterEach(async () => {
     pins.dispose();
+    await scheduler.shutdown();
     vi.useRealTimers();
   });
 

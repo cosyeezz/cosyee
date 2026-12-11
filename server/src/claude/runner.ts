@@ -63,6 +63,7 @@ import type { CavemanLevel } from '../toolkit/caveman.js';
 import type { DelegateBackend } from '../delegate/backend.js';
 import { accountCandidates, delegateAvailability, fallbackRoute, nextChainGroup, resolveRoute, routeAvailability, routeBackendIds, routeDefaults, type RouteDeps } from '../delegate/routes.js';
 import { baseClaudeHome } from '../paths.js';
+import { scheduler } from '../scheduler/index.js';
 import { formatSpawnCmd, recordChild } from '../childRegistry.js';
 import { apiFlagEnv, claudeEnv, killTree, killTreeSync, removePrivateSettings, resolveClaude, spawnSpec, writePrivateSettings } from './bin.js';
 import type { CompactAdvisor } from './compactAdvisor.js';
@@ -590,7 +591,9 @@ export class Runner {
   /** 最近一次 compact_boundary 之后是否已收到过主线程 assistant 响应（判断重建时是否需补发压缩带回内容） */
   private _postCompactAssistant = false;
 
-  private idleTimer: NodeJS.Timeout | null = null;
+  private idleJob: string | null = null;
+  private readonly idleJobKey = randomUUID();
+  private get limboObservationId(): string { return `session.claude.limbo:${this.idleJobKey}`; }
   private limboTimer: NodeJS.Timeout | null = null;
   private limboGraceTimer: NodeJS.Timeout | null = null;
   private killTimer: NodeJS.Timeout | null = null;
@@ -3096,8 +3099,17 @@ export class Runner {
     this.limboTimer = null;
     const busy = this.awaitedTaskCount() > 0 || this.expectNext || this.injected.size > 0;
     const ms = busy ? this.timings.limboBusyMs : this.timings.limboQuietMs;
+    scheduler.observe({
+      id: this.limboObservationId,
+      owner: `session:${this.sessionId}`,
+      title: 'Claude 回合收尾等待',
+      group: 'session',
+      intervalMs: ms,
+      note: '停服和切换账号排空期间仍需等待后台委派及续轮通知',
+    });
     this.limboTimer = setTimeout(() => {
       this.limboTimer = null;
+      scheduler.unobserve(this.limboObservationId);
       if (!this.limbo) return;
       if (this.awaitingDelegates()) {
         this.emitWaiting();
@@ -3109,7 +3121,10 @@ export class Runner {
   }
 
   private clearLimbo(): void {
-    if (this.limboTimer) clearTimeout(this.limboTimer);
+    if (this.limboTimer) {
+      clearTimeout(this.limboTimer);
+      scheduler.unobserve(this.limboObservationId);
+    }
     this.limboTimer = null;
     if (this.limboGraceTimer) clearTimeout(this.limboGraceTimer);
     this.limboGraceTimer = null;
@@ -3198,30 +3213,38 @@ export class Runner {
 
   private armIdle(ms: number): void {
     this.clearIdle();
-    this.idleTimer = setTimeout(() => {
-      this.idleTimer = null;
-      if (this._status !== 'idle' || !this.proc) return;
-      // 还有后台委派任务在跑：它们完成后要往这个会话注入通知，进程先留着，下个周期再看
-      if ((this.delegateJobs ?? this.localJobs)?.hasBackground()) {
-        this.armIdle(ms);
-        return;
-      }
-      this.intentional = true;
-      try {
-        this.proc.stdin!.end();
-      } catch { /* ignore */ }
-      const pid = this.proc.pid;
-      const t = setTimeout(() => {
-        if (pid && !this.closed) killTree(pid);
-      }, 5000);
-      t.unref();
-    }, ms);
-    this.idleTimer.unref();
+    this.idleJob = scheduler.upsertKeyed({
+      id: 'session.claude.idle-reclaim',
+      owner: `session:${this.sessionId}`,
+      title: 'Claude 会话空闲回收',
+      group: 'session',
+      lane: 'memory',
+      cost: 'low',
+      schedule: { kind: 'delay', delayMs: Math.max(1, ms) },
+      run: () => {
+        this.clearIdle();
+        if (this._status !== 'idle' || !this.proc) return;
+        // 还有后台委派任务在跑：它们完成后要往这个会话注入通知，进程先留着，下个周期再看
+        if ((this.delegateJobs ?? this.localJobs)?.hasBackground()) {
+          this.armIdle(ms);
+          return;
+        }
+        this.intentional = true;
+        try {
+          this.proc.stdin!.end();
+        } catch { /* ignore */ }
+        const pid = this.proc.pid;
+        const t = setTimeout(() => {
+          if (pid && !this.closed) killTree(pid);
+        }, 5000);
+        t.unref();
+      },
+    }, `${this.sessionId}:${this.idleJobKey}`);
   }
 
   private clearIdle(): void {
-    if (this.idleTimer) clearTimeout(this.idleTimer);
-    this.idleTimer = null;
+    if (this.idleJob) scheduler.unregister(this.idleJob);
+    this.idleJob = null;
   }
 
   private clearTimers(): void {

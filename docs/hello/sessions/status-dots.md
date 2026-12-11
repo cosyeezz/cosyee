@@ -18,6 +18,8 @@ paths:
 - 前端渲染：`cz-sidebar__dot--*`、`cz-prail__dot--*`、`cz-scard__dot--*`、`cz-flow__plan-dot--*`；颜色 token `--dot-error`（= --danger）、`--dot-retry`（= --warn）。
 - 状态点非 null 时会话自动置顶（manager `wireStatusPins`），所以出错未处理的会话会一直留在置顶区。
 
+- 状态点清除后，`Pins` 按最早的置顶到期时间排程，触发后清理已满 15 分钟的条目并更新侧栏。
+
 ## 踩坑
 
 - 新增 dot 取值时 `PinnedRail.tsx` 的 `STATUS` 是穷举 Record，漏写会类型报错；各处 CSS 也要补对应修饰类，否则点不显示。

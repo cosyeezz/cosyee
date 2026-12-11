@@ -1,6 +1,7 @@
 // 翻译引擎管理器：按全局翻译设置保持一个待命的翻译运行器（claude / pi 是预启动的单次进程，用完换新的），
 // 请求到来时直接占用待命运行器；占用中再来请求就另起临时运行器，互不串流。
 import { DEFAULT_TRANSLATE_CONFIG, copyTranslateConfig, type CachePoint, type DelegateEffort, type Effort, type LedgerAccountKind, type LedgerBackend, type TranslateConfig, type TranslateLang, type TranslateEngineStatus, type TranslateRoute, type TranslateState } from '@cosyee/shared';
+import { scheduler } from '../scheduler/index.js';
 
 /** 用量点所属的后端与账号（运行器知道时给出；账号类型缺省由服务层按后端 / 账号解析） */
 export interface TranslateUsageMeta {
@@ -109,6 +110,8 @@ interface Lease {
   slot: Slot | null;
 }
 
+let translateEngineSequence = 0;
+
 export class TranslateEngine {
   private config: TranslateConfig = copyTranslateConfig(DEFAULT_TRANSLATE_CONFIG);
   private status: TranslateEngineStatus = 'off';
@@ -117,7 +120,8 @@ export class TranslateEngine {
   private standby: Slot | null = null;
   private gen = 0;
   private failures = 0;
-  private restartTimer: NodeJS.Timeout | null = null;
+  private readonly restartJobId = `session.translate.restart:${++translateEngineSequence}`;
+  private restartPending = false;
   private disposed = false;
   private readonly temps = new Set<TranslateRunner>();
   private readonly now: () => number;
@@ -165,8 +169,8 @@ export class TranslateEngine {
 
   private reset(): void {
     this.gen++;
-    if (this.restartTimer) clearTimeout(this.restartTimer);
-    this.restartTimer = null;
+    scheduler.unregister(this.restartJobId);
+    this.restartPending = false;
     const s = this.standby;
     this.standby = null;
     // 已被占用的运行器让它自己跑完（run 结束时按 gen 判断是否还需要补充待命）
@@ -196,7 +200,7 @@ export class TranslateEngine {
       this.setStatus('off');
       return;
     }
-    if (this.standby || this.restartTimer) return;
+    if (this.standby || this.restartPending) return;
     const gen = this.gen;
     let runner: TranslateRunner;
     try {
@@ -241,11 +245,21 @@ export class TranslateEngine {
     this.setStatus('error', reason);
     if (this.failures >= this.maxRestarts) return;
     const delay = Math.min(this.max, this.base * 2 ** (this.failures - 1));
-    this.restartTimer = setTimeout(() => {
-      this.restartTimer = null;
-      this.ensureStandby();
-    }, delay);
-    this.restartTimer.unref?.();
+    this.restartPending = true;
+    scheduler.register({
+      id: this.restartJobId,
+      owner: 'session:translate',
+      title: '翻译待命进程重启',
+      group: 'session',
+      lane: 'process',
+      cost: 'medium',
+      schedule: { kind: 'delay', delayMs: Math.max(1, delay) },
+      run: () => {
+        scheduler.unregister(this.restartJobId);
+        this.restartPending = false;
+        this.ensureStandby();
+      },
+    });
   }
 
   /** 占用运行器：待命的没被占用且账号没被排除就用它，否则另起临时运行器（create 抛错原样抛出） */
@@ -300,7 +314,7 @@ export class TranslateEngine {
     const t0 = this.now();
     const gen = this.gen;
     // 待命进程连续失败后停了自动重启：新请求就是一次重试机会
-    if (!this.standby && this.config.warm && !this.restartTimer && this.failures >= this.maxRestarts) {
+    if (!this.standby && this.config.warm && !this.restartPending && this.failures >= this.maxRestarts) {
       this.failures = 0;
       this.ensureStandby();
     }

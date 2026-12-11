@@ -3,6 +3,7 @@
 // 会继续则由模型整理要点并调用 request_compaction。调度与校验在此，发消息 / 压缩流水线由 manager 接线。
 
 import { IDLE_CHECK_PREFIX, type IdleCompactSettings } from '@cosyee/shared';
+import { scheduler } from '../scheduler/index.js';
 
 /** 缓存过期前的提前量 */
 export const IDLE_LEAD_MS = 10 * 60 * 1000;
@@ -56,10 +57,18 @@ export class IdleCompactWatch {
     const h = this.deps.setTimer(() => {
       if (this.timers.get(id) !== h) return;
       this.timers.delete(id);
+      scheduler.unobserve(`session.claude.idle-compact:${id}`);
       this.check(id);
     }, delay);
     (h as { unref?: () => void } | null)?.unref?.();
     this.timers.set(id, h);
+    scheduler.observe({
+      id: `session.claude.idle-compact:${id}`,
+      owner: `session:${id}`,
+      title: 'Claude 闲置预压缩看门狗',
+      group: 'session',
+      note: '由会话管理器的时钟与定时器驱动，在提示缓存失效前检查一次',
+    });
   }
 
   /** 有新消息（看门狗自己发的除外）：取消定时器并清除「已检查」标记 */
@@ -84,7 +93,10 @@ export class IdleCompactWatch {
 
   private clearTimer(id: string): void {
     const h = this.timers.get(id);
-    if (h !== undefined) this.deps.clearTimer(h);
+    if (h !== undefined) {
+      this.deps.clearTimer(h);
+      scheduler.unobserve(`session.claude.idle-compact:${id}`);
+    }
     this.timers.delete(id);
   }
 

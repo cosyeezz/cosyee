@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { scheduler } from './scheduler/index.js';
 import { appendHandoff, HANDOFF_BLOCK, type WaitingDetail } from '@cosyee/shared';
 import { BUILTIN_AGENTS } from './delegate/agents.js';
 import type { DelegateBackend } from './delegate/backend.js';
@@ -99,7 +100,10 @@ const init = { type: 'system', subtype: 'init' };
 const asst = { type: 'assistant', message: { content: [] } };
 const result = { type: 'result', subtype: 'success' };
 
-afterEach(() => vi.useRealTimers());
+afterEach(async () => {
+  await scheduler.shutdown();
+  vi.useRealTimers();
+});
 
 describe('writePrivateSettings', () => {
   it.skipIf(process.platform === 'win32')('目录 0700、文件 0600，用完删掉', () => {
@@ -1594,6 +1598,7 @@ describe('inject（委派任务完成通知）', () => {
 
   it('空闲回收：有后台委派任务时不回收，没有了才回收', () => {
     vi.useFakeTimers();
+    scheduler.startForTest();
     const { r, anyR } = make({ idleMs: 1000 });
     let bg = false;
     anyR.delegateJobs = { hasBackground: () => bg };

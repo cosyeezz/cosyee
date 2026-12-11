@@ -3,6 +3,7 @@
 // 有状态点期间一直保留；状态点消失（看过了 / 处理完）后空闲满 15 分钟回到工作空间列表，期间查看或新操作会顺延 15 分钟。
 // 数据在 state.json 的 pinned / autoPinned 里；到期靠内部定时器 + onExpire 回调推送给前端，不需要刷新页面。
 import type { PinKind } from '@cosyee/shared';
+import { scheduler } from './scheduler/index.js';
 import { HttpError, type StateStore } from './workspaces.js';
 
 /** 自动置顶在会话没有状态点后保留的时间 */
@@ -27,6 +28,8 @@ export interface PinEntry {
   kind: PinKind;
 }
 
+let pinsScheduleSequence = 0;
+
 export class Pins {
   private readonly now: () => number;
   private readonly idleMs: number;
@@ -35,7 +38,7 @@ export class Pins {
   private readonly isPeer: (id: string) => boolean;
   /** 当前有状态点的会话（有状态期间自动置顶永不过期） */
   private readonly active = new Set<string>();
-  private timer: NodeJS.Timeout | null = null;
+  private readonly scheduleId = `session.auto-unpin:${++pinsScheduleSequence}`;
 
   constructor(private readonly store: StateStore, opts: PinsOptions = {}) {
     this.now = opts.now ?? Date.now;
@@ -196,24 +199,29 @@ export class Pins {
 
   /** 按最早的到期时间安排下一次 sweep */
   private schedule(): void {
-    if (this.timer) clearTimeout(this.timer);
-    this.timer = null;
     let earliest = Infinity;
     for (const [id, a] of Object.entries(this.store.state.autoPinned)) {
       if (this.held(id)) continue;
       earliest = Math.min(earliest, a.at + this.idleMs);
     }
-    if (earliest === Infinity) return;
+    if (earliest === Infinity) {
+      scheduler.unregister(this.scheduleId);
+      return;
+    }
     const delay = Math.min(Math.max(earliest - this.now(), 0) + 50, MAX_TIMER_MS);
-    this.timer = setTimeout(() => {
-      this.timer = null;
-      this.sweep();
-    }, delay);
-    this.timer.unref();
+    scheduler.register({
+      id: this.scheduleId,
+      owner: 'session:pins',
+      title: '自动取消会话置顶',
+      group: 'session',
+      lane: 'disk',
+      cost: 'low',
+      schedule: { kind: 'once', at: Date.now() + delay },
+      run: () => { this.sweep(); },
+    });
   }
 
   dispose(): void {
-    if (this.timer) clearTimeout(this.timer);
-    this.timer = null;
+    scheduler.unregister(this.scheduleId);
   }
 }

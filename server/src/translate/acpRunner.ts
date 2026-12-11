@@ -2,6 +2,7 @@
 // 预热并保持常驻进程；每次翻译 session/new 一个全新会话，用完 session/close。
 // 翻译 flavor 在委派 flavor 的基础上：去掉委派角色说明注入、能关的工具都关掉、拒绝一切权限请求、思考强度取最低。
 import fs from 'node:fs';
+import { scheduler } from '../scheduler/index.js';
 import path from 'node:path';
 import type { CachePoint, DelegateEffort, TranslateRoute } from '@cosyee/shared';
 import { agyAccountArgs, agyGeminiDir } from '../accounts/agy-env.js';
@@ -119,6 +120,8 @@ export interface AcpTranslateDeps {
 }
 
 /** 管理各 ACP 后端的翻译专用进程池（懒创建）；heldAccount 由当前翻译路线决定 */
+let runnerSequence = 0;
+
 export class AcpTranslatePools {
   private readonly pools = new Map<AcpTranslateBackend, AcpPool>();
   private held: { backend: AcpTranslateBackend; accountId: string } | null = null;
@@ -159,10 +162,16 @@ export class AcpTranslatePools {
     const ready = pool.models({ binPath: bin, cwd, account }).then(() => undefined);
     ready.catch(() => {});
     // 常驻进程意外退出时由池在下次请求时重建；这里定期补一次预热，保证常驻
-    const keep = setInterval(() => {
-      if (!disposed) pool.prewarm(bin, cwd, account);
-    }, 60_000);
-    keep.unref?.();
+    const keep = scheduler.upsertKeyed({
+      id: 'session.translate.acp.prewarm',
+      owner: `account:${account.id}`,
+      title: 'ACP 文本运行器定期预热',
+      group: 'session',
+      lane: 'process',
+      cost: 'medium',
+      schedule: { kind: 'interval', everyMs: 60_000 },
+      run: () => { if (!disposed) pool.prewarm(bin, cwd, account); },
+    }, `${account.id}:${++runnerSequence}`);
     const effort = opts?.effort ?? LOWEST_EFFORT[backend];
 
     const run = async (r: TranslateRun): Promise<TranslateRunResult> => {
@@ -211,7 +220,7 @@ export class AcpTranslatePools {
     const dispose = (): void => {
       if (disposed) return;
       disposed = true;
-      clearInterval(keep);
+      scheduler.unregister(keep);
       release();
       const n = (this.live.get(liveKey) ?? 1) - 1;
       if (n > 0) {
