@@ -1,9 +1,11 @@
 // 本机系统级 tailscaled 的命令行封装：找程序、读状态、disco ping、取对端候选。
 // 优先用 Cosyee 内置安装的那一份（见 client/src-tauri/src/tailnet/system.rs），其次是官方客户端、homebrew，最后是 PATH。
-// 所有调用都只和本机 tailscaled 通信，不访问外部服务。
+// netcheck 会探测 STUN 和 DERP，状态与重绑命令由本机 tailscaled 处理。
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
+import { isIPv4 } from 'node:net';
 import path from 'node:path';
+import type { NetcheckInfo } from '@cosyee/shared';
 
 /** 内置 tailscaled 自带的命令行（ts_include_cli 构建，程序名为 tailscale 时进入 CLI） */
 export function builtinTailscalePath(platform: NodeJS.Platform = process.platform): string {
@@ -158,4 +160,160 @@ export function parsePing(out: string): PingResult {
 export async function pingPeer(ip: string, count = 10): Promise<PingResult> {
   const r = await runTailscale(['ping', '--c', String(count), '--timeout', '3s', ip], (count * 4 + 10) * 1000);
   return parsePing(r.stdout);
+}
+
+// ───────── netcheck 解析与采集 ─────────
+
+function parseHostPortV4(raw: string): { ip: string; port: number } | undefined {
+  const s = raw.trim();
+  const idx = s.lastIndexOf(':');
+  if (idx <= 0 || s.indexOf(':') !== idx) return undefined;
+  const ip = s.slice(0, idx);
+  const port = Number(s.slice(idx + 1));
+  if (!isIPv4(ip) || !Number.isInteger(port) || port <= 0 || port > 65535) return undefined;
+  return { ip, port };
+}
+
+/** 解析 `tailscale netcheck --format=json` 输出（允许 JSON 前带 Warning / 日志行） */
+export function parseNetcheckJson(out: string, now = Date.now()): NetcheckInfo | null {
+  const start = out.indexOf('{');
+  if (start < 0) return null;
+  let obj: Record<string, unknown>;
+  try {
+    obj = JSON.parse(out.slice(start)) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+  if (!obj || typeof obj !== 'object' || typeof obj.UDP !== 'boolean') return null;
+  const ipv4 = typeof obj.GlobalV4 === 'string' && obj.GlobalV4.trim() ? parseHostPortV4(obj.GlobalV4) : undefined;
+  const mappingVariesByDestIP = typeof obj.MappingVariesByDestIP === 'boolean' ? obj.MappingVariesByDestIP : undefined;
+  const portMapping: string[] = [];
+  if (obj.UPnP === true) portMapping.push('UPnP');
+  if (obj.PMP === true) portMapping.push('NAT-PMP');
+  if (obj.PCP === true) portMapping.push('PCP');
+  return {
+    udp: obj.UDP,
+    ...(ipv4 ? { ipv4 } : {}),
+    ...(mappingVariesByDestIP !== undefined ? { mappingVariesByDestIP } : {}),
+    portMapping,
+    at: now,
+  };
+}
+
+/** 解析 `tailscale netcheck` 文本输出（老版本或回退路径） */
+export function parseNetcheckText(out: string, now = Date.now()): NetcheckInfo | null {
+  let udp: boolean | undefined;
+  let ipv4: { ip: string; port: number } | undefined;
+  let mappingVariesByDestIP: boolean | undefined;
+  let portMapping: string[] = [];
+  for (const rawLine of out.split(/\r?\n/)) {
+    const line = rawLine.replace(/^\s*\*\s*/, '').trim();
+    if (!line) continue;
+    const mUdp = /^UDP:\s*(true|false)\b/i.exec(line);
+    if (mUdp) {
+      udp = mUdp[1]!.toLowerCase() === 'true';
+      continue;
+    }
+    const mV4 = /^IPv4:\s*yes,\s*([^\s,]+)/i.exec(line);
+    if (mV4) {
+      ipv4 = parseHostPortV4(mV4[1]!);
+      continue;
+    }
+    const mMap = /^MappingVariesByDestIP:\s*(true|false)\b/i.exec(line);
+    if (mMap) {
+      mappingVariesByDestIP = mMap[1]!.toLowerCase() === 'true';
+      continue;
+    }
+    const mPm = /^PortMapping:\s*(.*)$/i.exec(line);
+    if (mPm) {
+      portMapping = mPm[1]!
+        .split(/[,\s]+/)
+        .map((x) => x.trim())
+        .filter((x) => x && x.toLowerCase() !== 'none' && x !== '-');
+    }
+  }
+  if (udp === undefined) return null;
+  return {
+    udp,
+    ...(ipv4 ? { ipv4 } : {}),
+    ...(mappingVariesByDestIP !== undefined ? { mappingVariesByDestIP } : {}),
+    portMapping,
+    at: now,
+  };
+}
+
+/** 优先按 JSON 解析 netcheck 输出，失败时按文本解析 */
+export function parseNetcheck(out: string, now = Date.now()): NetcheckInfo | null {
+  return parseNetcheckJson(out, now) ?? parseNetcheckText(out, now);
+}
+
+/** 执行本机 `tailscale netcheck`，优先 --format=json，不支持时回退文本格式 */
+export async function readNetcheck(now = Date.now()): Promise<NetcheckInfo | null> {
+  try {
+    const r = await runTailscale(['netcheck', '--format=json'], 25_000);
+    if (r.code === 0) return parseNetcheck(r.stdout, now);
+    if (/unknown flag|flag provided but not defined|unknown option|invalid.*format/i.test(r.stderr + r.stdout)) {
+      return parseNetcheckText(await tailscaleOut(['netcheck'], 25_000), now);
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+// ───────── Windows 绕开代理 TUN 开关文件与重绑 ─────────
+
+/** 1.3.0 起的 Cosyee 组件支持 Windows 物理网卡绑定。 */
+export function supportsBypassTun(version: string): boolean {
+  const match = /-cosyee-?(\d+)\.(\d+)\./i.exec(version);
+  return !!match && (Number(match[1]) > 1 || (Number(match[1]) === 1 && Number(match[2]) >= 3));
+}
+
+export function bypassTunFilePath(env: NodeJS.ProcessEnv = process.env): string {
+  return path.join(env.ProgramData || 'C:\\ProgramData', 'Cosyee', 'tailscale', 'bypass-tun');
+}
+
+/** 读取本机绕开代理 TUN 状态；非 Windows 返回 null，缺省文件视为开启（true），内容为 "0" 视为关闭（false） */
+export function readBypassTunState(
+  platform: NodeJS.Platform = process.platform,
+  filePath: string = bypassTunFilePath(),
+): boolean | null {
+  if (platform !== 'win32') return null;
+  try {
+    return fs.readFileSync(filePath, 'utf8').trim() !== '0';
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? true : null;
+  }
+}
+
+/** 写/删本机绕开代理 TUN 开关文件：开 = 删除文件，关 = 写入 "0" */
+export function writeBypassTunFile(enabled: boolean, filePath: string = bypassTunFilePath()): void {
+  if (enabled) {
+    fs.rmSync(filePath, { force: true });
+    return;
+  }
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, '0\n', 'utf8');
+}
+
+function runSc(args: string[]): Promise<RunResult> {
+  return new Promise((resolve) => {
+    execFile('sc.exe', args, { windowsHide: true, timeout: 15_000 }, (err, stdout, stderr) => {
+      const code = err ? (typeof (err as { code?: unknown }).code === 'number' ? (err as { code: number }).code : 1) : 0;
+      resolve({ code, stdout: String(stdout), stderr: String(stderr) });
+    });
+  });
+}
+
+/** 触发 tailscaled 重新绑定套接字；失败时回退重启 Windows Tailscale 服务 */
+export async function rebindOrRestartTailscale(): Promise<void> {
+  const r = await runTailscale(['debug', 'rebind'], 15_000);
+  if (r.code === 0) return;
+  if (process.platform === 'win32') {
+    await runSc(['stop', 'Tailscale']);
+    await new Promise((res) => setTimeout(res, 1500));
+    const start = await runSc(['start', 'Tailscale']);
+    if (start.code === 0) return;
+  }
+  throw new Error(firstLine(r.stderr) || firstLine(r.stdout) || `tailscale debug rebind 失败（${r.code}）`);
 }

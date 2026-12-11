@@ -3,7 +3,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { NetPeerPath, NetSelfInfo } from '@cosyee/shared';
-import { parsePing, type PingResult } from './cli.js';
+import { addRelayGrant, removeRelayGrant } from './api.js';
+import { NetworkProbe } from './bypassWatch.js';
+import { parseNetcheckJson, parseNetcheckText, parsePing, type PingResult } from './cli.js';
 import { addrClass, diagnosePeer, machineLanIps, publicIps, stripPort, type DiagnoseInput } from './diagnose.js';
 import { buildPaths, matchProxyProcs, pathKind, type Collected } from './paths.js';
 import { KEEPALIVE_MS, NetworkService, keepAliveEligible, normalizeExits } from './watch.js';
@@ -122,15 +124,77 @@ describe('diagnosePeer', () => {
     const ok = peer({ id: 'okk', path: 'direct', curAddr: '183.15.12.58:49267' });
     expect(diagnosePeer(h, inp([h, ok]))).toMatchObject({ verdict: 'unknown', scope: 'peer' });
     expect(diagnosePeer(h, inp([h, ok])).advice[0]).toContain('安全组');
+    expect(diagnosePeer(h, inp([h, ok], { proxyProcs: ['sing-box', 'v2rayn', 'xray'] })).verdict).toBe('unknown');
     // 只有局域网直连不算对照
     const lan = peer({ id: 'lan', path: 'direct', curAddr: '192.168.31.5:41641' });
     expect(diagnosePeer(h, inp([h, lan])).scope).toBe('local');
+  });
+
+  it('手机同一公网 IP 出现多个端口时判为对端对称 NAT，并排除 Android 中继候选', () => {
+    const phone = peer({
+      id: 'cosyee-android', os: 'android',
+      endpoints: ['113.84.130.207:39981', '113.84.130.207:39939', '113.84.130.207:39943', '113.84.130.207:39941',
+        '113.84.130.207:39903', '10.7.159.51:49711'],
+    });
+    const relay = peer({ id: 'hs-hn', path: 'direct', curAddr: '118.145.116.112:41641' });
+    const mobile = peer({ id: 'another-android', os: 'Android', path: 'direct', curAddr: '118.1.1.1:41641' });
+    const d = diagnosePeer(phone, inp([phone, relay, mobile], {
+      self: { ...self, os: 'windows', version: '1.106.1-cosyee1.2.1', bypassTun: true,
+        addrs: ['183.16.10.9:33878', '172.18.0.1:41641', '192.168.3.3:41641'] },
+      proxyProcs: ['sing-box', 'v2rayn', 'xray'],
+      netcheck: { udp: true, ipv4: { ip: '183.16.10.9', port: 33878 }, portMapping: [], at: 0 },
+    }));
+    expect(d.verdict).toBe('peer_symmetric_nat');
+    expect(d.detail).toContain('本机没有端口映射');
+    expect(d.advice.join(' ')).toContain('升级');
+    expect(d.relayCandidates).toEqual([expect.objectContaining({
+      name: 'hs-hn', mode: 'manual', command: 'tailscale set --relay-server-port=41642',
+    })]);
+    expect(diagnosePeer(phone, inp([phone, relay, mobile], { managedPeerIps: new Set([relay.ip, mobile.ip]) }))
+      .relayCandidates).toEqual([expect.objectContaining({ name: 'hs-hn', mode: 'managed' })]);
+    expect(diagnosePeer({ ...phone, endpoints: ['113.84.130.207:39981', '113.84.130.207:39981'] }, inp([relay])).verdict)
+      .toBe('unknown');
   });
 
   it('近 1 小时切换 3 次以上判直连不稳定，当前直连也一样', () => {
     const h = peer({ id: 'h', path: 'direct', curAddr: '118.1.1.1:41641', flips: 3 });
     expect(diagnosePeer(h, inp([h]))).toMatchObject({ verdict: 'unstable', scope: 'peer' });
     expect(diagnosePeer({ ...h, flips: 2 }, inp([h])).verdict).toBe('direct_wan');
+  });
+});
+
+describe('netcheck', () => {
+  it('解析文本、JSON、无映射与未知状态', () => {
+    const expected = { udp: true, ipv4: { ip: '183.16.10.9', port: 33878 }, mappingVariesByDestIP: false, portMapping: ['UPnP', 'PCP'], at: 42 };
+    expect(parseNetcheckText('Report:\r\n * UDP: true\r\n * IPv4: yes, 183.16.10.9:33878\r\n * MappingVariesByDestIP: false\r\n * PortMapping: UPnP, PCP', 42)).toEqual(expected);
+    expect(parseNetcheckJson('# Warning\n{"UDP":true,"GlobalV4":"183.16.10.9:33878","MappingVariesByDestIP":false,"UPnP":true,"PCP":true}', 42)).toEqual(expected);
+    expect(parseNetcheckJson('{"UDP":false,"MappingVariesByDestIP":null,"GlobalV4":""}', 42))
+      .toEqual({ udp: false, portMapping: [], at: 42 });
+    expect(parseNetcheckText(' * UDP: false\n * IPv4: no\n * PortMapping:', 42))
+      .toEqual({ udp: false, portMapping: [], at: 42 });
+  });
+});
+
+describe('HuJSON 中继 grant', () => {
+  const ip = '100.64.1.2';
+  it('忽略注释和嵌套键，保留 CRLF、行内注释与原有规则，增删幂等', () => {
+    const policy = '// { 说明\r\n{"hosts": {"grants": ["dummy"]}, /* "grants": [ */\r\n "grants": [/* keep */ {"src":["group:other"],"dst":["100.64.1.2"],"app":{"tailscale.com/cap/relay":[]}},],\r\n}';
+    const added = addRelayGrant(policy, ip);
+    expect(added.status).toBe('added');
+    expect(added.policy).toContain('// cosyee-relay\r\n/* keep */');
+    expect(addRelayGrant(added.policy, ip)).toEqual({ policy: added.policy, status: 'exists' });
+    const second = addRelayGrant(added.policy, '100.64.1.3').policy;
+    expect(removeRelayGrant(removeRelayGrant(second, ip).policy, '100.64.1.3').policy).toBe(policy);
+    expect(removeRelayGrant(policy, ip)).toEqual({ policy, status: 'removed' });
+  });
+
+  it('无 grants 时新建，已有手写的多行规则时原样返回', () => {
+    const added = addRelayGrant('/* keep */ {}', ip);
+    expect(addRelayGrant(added.policy, ip).status).toBe('exists');
+    expect(removeRelayGrant(added.policy, ip).policy).toContain('/* keep */');
+    const policy = '{"grants":[{\n"src":["autogroup:member"],\n"dst":["100.64.1.2"],\n"app":{"tailscale.com/cap/relay":[]}}]}';
+    expect(addRelayGrant(policy, ip)).toEqual({ policy, status: 'exists' });
+    expect(removeRelayGrant(policy, ip).policy).toBe(policy);
   });
 });
 
@@ -179,10 +243,61 @@ describe('NetworkService', () => {
       collect: async () => c(),
       ping: async (ip) => { pinged.push(ip); return ping(ip); },
       proxyProcs: async () => procs,
+      netcheck: async () => null, networkKey: () => '',
     });
     return { svc, pinged };
   };
   const derp: PingResult = { kind: 'derp', via: 'volc-gz', latencyMs: 40, tail: '' };
+
+  it('自动关闭后 UDP 恢复，换网尝试恢复开启；手动关闭落盘并禁止自动重开', async () => {
+    let network = 'wifi-1';
+    let enabled = true;
+    const changes: boolean[] = [];
+    const opts = {
+      networkKey: () => network, readBypassTun: () => enabled,
+      netcheck: async () => parseNetcheckText(!enabled || network === 'wifi-2'
+        ? 'UDP: true\nIPv4: yes, 183.16.10.9:33878' : 'UDP: false', now),
+      applyBypassTun: async (next: boolean) => { changes.push(next); enabled = next; },
+    };
+    const version = '1.106.1-cosyee1.3.0';
+    let probe = new NetworkProbe(tmp, () => now, opts);
+    expect((await probe.observe(version)).bypassTun).toBe(true);
+    expect(changes).toEqual([]);
+    expect(await probe.observe(version, true)).toMatchObject({
+      netcheck: { udp: true }, bypassTun: false, bypassAutoOff: { at: now, reason: expect.stringContaining('UDP') },
+    });
+    probe = new NetworkProbe(tmp, () => now, opts);
+    await probe.observe(version, true);
+    expect(changes).toEqual([false]);
+    network = 'wifi-2';
+    expect(await probe.observe(version, true)).toMatchObject({ bypassTun: true, bypassAutoOff: null });
+    expect(changes).toEqual([false, true]);
+    await probe.setManual(false, () => opts.applyBypassTun(false));
+    network = 'wifi-3';
+    probe = new NetworkProbe(tmp, () => now, opts);
+    expect(await probe.observe(version, true)).toMatchObject({ bypassTun: false, bypassAutoOff: null });
+    expect(changes).toEqual([false, true, false]);
+  });
+
+  it('关闭后仍无 IPv4 映射则重新开启，同一网络失败时只试一次', async () => {
+    let enabled = true;
+    let calls = 0;
+    const changes: boolean[] = [];
+    const probe = new NetworkProbe(tmp, () => now, {
+      networkKey: () => 'wifi', readBypassTun: () => enabled,
+      netcheck: async () => { calls++; return parseNetcheckText('UDP: true\nIPv4: no', now); },
+      applyBypassTun: async (next) => { changes.push(next); enabled = next; },
+    });
+    const version = '1.106.1-cosyee1.3.0';
+    expect(await probe.observe(version, true)).toMatchObject({ bypassTun: true, bypassAutoOff: null });
+    expect(changes).toEqual([false, true]);
+    await probe.observe(version, true);
+    expect(calls).toBe(2);
+    now += 5 * 60_000;
+    await probe.observe(version, true);
+    expect(calls).toBe(3);
+    expect(changes).toEqual([false, true]);
+  });
 
   it('normalizeExits 校验、去重、排序', () => {
     expect(normalizeExits([' 9.9.9.9', '1.1.1.1', '9.9.9.9'])).toEqual(['1.1.1.1', '9.9.9.9']);
@@ -218,6 +333,7 @@ describe('NetworkService', () => {
       collect: async () => ({ self, peers: [peer({ id: 'h', ip: '100.64.1.9', path: 'direct', curAddr: '118.1.1.1:41641' }), peer({ id: 'ph', os: 'android' })] }),
       ping: async (_ip, c) => { counts.push(c); return res; },
       proxyProcs: async () => [],
+      netcheck: async () => null, networkKey: () => '',
     });
     const seq: PingResult['kind'][] = ['direct', 'derp', 'timeout', 'direct', 'derp'];
     for (const k of seq) {
@@ -296,6 +412,7 @@ describe('NetworkService', () => {
         return new Promise<PingResult>((r) => { resolvePing = r; });
       },
       proxyProcs: async () => [],
+      netcheck: async () => null, networkKey: () => '',
     });
 
     // 首次 status 立即返回，且后台探测已启动

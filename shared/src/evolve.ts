@@ -572,6 +572,31 @@ export interface NetPeerPath {
   pathSince?: number | null;
 }
 
+export interface NetcheckInfo {
+  udp: boolean;
+  ipv4?: { ip: string; port: number };
+  mappingVariesByDestIP?: boolean;
+  portMapping: string[];
+  at: number;
+}
+
+export interface NetRelayCandidate {
+  id: string;
+  name: string;
+  ip: string;
+  curAddr: string;
+  os: string;
+  /** managed = 对端 7879 可达、可一键开启；manual = 给命令行指引 */
+  mode: 'managed' | 'manual';
+  command?: string;
+  hint?: string;
+}
+
+export interface NetBypassAutoOff {
+  at: number;
+  reason: string;
+}
+
 export type NetVerdict =
   | 'offline'
   | 'key_expired'
@@ -586,6 +611,8 @@ export type NetVerdict =
   | 'same_exit'
   /** 同一台机器的另一实例能直连，这个实例却从别的公网出口出去（UDP 被代理接走） */
   | 'twin_exit'
+  /** 对端同一公网 IP 出现多个不同端口（对称 NAT，常见于蜂窝网络） */
+  | 'peer_symmetric_nat'
   | 'local_udp_proxied'
   /** 近 1 小时直连和中继来回切换（多半是对端入站 UDP 没放行，映射一过期就掉） */
   | 'unstable'
@@ -605,6 +632,8 @@ export interface NetDiagnosis {
   sameMachine?: string;
   /** 后台巡检连续 3 轮以上仍是中继 */
   persistent?: boolean;
+  /** 可选的对端中继候选节点（DERP 类结论时附带） */
+  relayCandidates?: NetRelayCandidate[];
 }
 
 export interface NetSelfInfo {
@@ -618,6 +647,8 @@ export interface NetSelfInfo {
   addrs: string[];
   /** 首选 DERP 区域代码 */
   derp: string;
+  /** 本机「绕开代理 TUN」开关状态（仅 Windows 有效，非 Windows 为 null） */
+  bypassTun?: boolean | null;
 }
 
 export interface NetworkStatus {
@@ -645,6 +676,10 @@ export interface NetworkStatus {
   keepAlive: boolean;
   /** 设置里的保活开关 */
   keepAliveSetting: boolean;
+  /** 本机最近一次 tailscale netcheck 结果 */
+  netcheck?: NetcheckInfo | null;
+  /** 绕开代理 TUN 因 UDP 探测失败自动关闭时的记录 */
+  bypassAutoOff?: NetBypassAutoOff | null;
 }
 
 export interface NetworkFixPrompt {

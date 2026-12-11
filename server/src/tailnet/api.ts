@@ -13,6 +13,7 @@ import type {
   TailnetDeviceList,
   TailnetNode,
   TailnetPruneResult,
+  TailnetRelayGrantResult,
 } from '@cosyee/shared';
 import { cosyeeHome } from '../paths.js';
 import { validHostname, type TailnetControllerStatus, type TailnetNodes, type TailnetOverviewWithController } from './nodes.js';
@@ -29,6 +30,75 @@ const DAY_MS = 86_400_000;
 const MAX_AUTH_KEY_EXPIRY_SECONDS = 90 * 86_400;
 const ZERO_TIME = /^0001-01-01/;
 const TAG_RE = /^tag:[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
+export const RELAY_GRANT_MARK = '// cosyee-relay';
+
+export function relayGrantText(ip: string): string {
+  return `{"src": ["autogroup:member"], "dst": [${JSON.stringify(ip)}], "app": {"tailscale.com/cap/relay": []}}`;
+}
+
+export function relayGrantLine(ip: string): string {
+  return `${relayGrantText(ip)}, ${RELAY_GRANT_MARK}`;
+}
+
+function readPolicyGrants(policy: string) {
+  const tokens = [...policy.matchAll(/"(?:[^"\\]|\\[\s\S])*"|\/\/[^\r\n]*|\/\*[\s\S]*?\*\/|[^\s"{}\[\]:,\/]+|\S/g)]
+    .filter(([value]) => !value.startsWith('//') && !value.startsWith('/*'));
+  try {
+    const plain = tokens.filter(([value], i) => value !== ',' || !['}', ']'].includes(tokens[i + 1]?.[0] ?? ''))
+      .map(([value]) => value).join(' ');
+    const parsed = JSON.parse(plain) as {
+      grants?: { src?: string[]; dst?: string[]; app?: Record<string, unknown> }[];
+    };
+    if (tokens[0]?.[0] !== '{' || (parsed.grants !== undefined && !Array.isArray(parsed.grants))) throw new Error();
+    let depth = 0;
+    let grantArray: RegExpExecArray | undefined;
+    for (const [i, [value]] of tokens.entries()) {
+      if (depth === 1 && value.startsWith('"') && JSON.parse(value) === 'grants' && tokens[i + 1]?.[0] === ':' && tokens[i + 2]?.[0] === '[') {
+        grantArray = tokens[i + 2];
+      }
+      if (value === '{' || value === '[') depth++;
+      if (value === '}' || value === ']') depth--;
+    }
+    if (parsed.grants && !grantArray) throw new Error();
+    return { grants: parsed.grants ?? [], top: tokens[0], grantArray, tokens };
+  } catch {
+    throw new TailnetApiError(400, 'invalid_policy', '访问策略格式不认识');
+  }
+}
+
+/** 在 HuJSON 策略的 grants 数组开头插入一条对端中继 grant，保留原注释与格式；已有时幂等返回 exists */
+export function addRelayGrant(policy: string, ip: string): { policy: string; status: 'added' | 'exists' } {
+  const { grants, top, grantArray } = readPolicyGrants(policy);
+  if (grants.some((g) => g?.src?.includes('autogroup:member') && g?.dst?.includes(ip) && Array.isArray(g?.app?.['tailscale.com/cap/relay']))) {
+    return { policy, status: 'exists' };
+  }
+  const at = (grantArray ?? top).index + 1;
+  const nl = policy.includes('\r\n') ? '\r\n' : '\n';
+  const rule = `${nl}    ${relayGrantLine(ip)}${nl}`;
+  const insertion = grantArray ? rule : `${nl}  "grants": [${rule}  ],${nl}`;
+  return { policy: policy.slice(0, at) + insertion + policy.slice(at), status: 'added' };
+}
+
+/** 从 HuJSON 策略里移除本程序写入的对应 IP 的 relay grant 行，保留其他注释与格式 */
+export function removeRelayGrant(policy: string, ip: string): { policy: string; status: 'removed' } {
+  const { grantArray, tokens } = readPolicyGrants(policy);
+  if (!grantArray) return { policy, status: 'removed' };
+  const nl = policy.includes('\r\n') ? '\r\n' : '\n';
+  const line = `${nl}    ${relayGrantLine(ip)}${nl}`;
+  let depth = 0;
+  for (const token of tokens.slice(tokens.indexOf(grantArray) + 1)) {
+    if (depth === 0) {
+      if (token[0] === ']') break;
+      const start = token.index - nl.length - 4;
+      if (token[0] === '{' && policy.startsWith(line, start)) {
+        return { policy: policy.slice(0, start) + policy.slice(start + line.length), status: 'removed' };
+      }
+    }
+    if ('{['.includes(token[0])) depth++;
+    if ('}]'.includes(token[0])) depth--;
+  }
+  return { policy, status: 'removed' };
+}
 
 interface StoredTailnetCred {
   clientId: string;
@@ -133,7 +203,7 @@ function mapTokenError(status: number, text: string): TailnetApiError {
   const { error, description } = parseErrorMessage(text);
   const combined = `${error} ${description}`.trim();
   if (/invalid_scope/i.test(combined)) {
-    return new TailnetApiError(403, 'insufficient_scope', 'OAuth 客户端权限范围不足（请在 Tailscale 后台勾选 devices:core 和 auth_keys 权限）');
+    return new TailnetApiError(403, 'insufficient_scope', 'OAuth 客户端权限范围不足（请在 Tailscale 后台勾选 devices:core、auth_keys，如需自动管理对端中继策略请勾选 policy_file 权限）');
   }
   if (status === 400 || status === 401 || /invalid_client|unauthorized_client|invalid_grant/i.test(combined)) {
     return new TailnetApiError(401, 'invalid_credentials', 'Tailscale OAuth 凭据无效（请检查 Client ID 和 Client Secret）');
@@ -167,7 +237,7 @@ function mapApiError(status: number, text: string): TailnetApiError {
     );
   }
   if (status === 403 || SCOPE_ERR_RE.test(combined)) {
-    return new TailnetApiError(403, 'insufficient_scope', 'OAuth 客户端权限不足（请在 Tailscale 后台勾选 devices:core 和 auth_keys 权限）');
+    return new TailnetApiError(403, 'insufficient_scope', 'OAuth 客户端权限不足（请在 Tailscale 后台勾选 devices:core、auth_keys，如需自动管理对端中继策略请勾选 policy_file 权限）');
   }
   if (status === 429) {
     return new TailnetApiError(429, 'rate_limited', 'Tailscale API 请求过于频繁，请稍后再试');
@@ -505,6 +575,73 @@ export class TailnetApi {
 
   async setKeyExpiry(id: string, disabled: boolean): Promise<void> {
     await this.request<void>('POST', `/device/${encodeURIComponent(id)}/key`, { keyExpiryDisabled: disabled });
+  }
+
+  private async requestPolicy(method: 'GET' | 'POST', body?: string, etag?: string): Promise<{ hujson: string; etag: string }> {
+    const token = await this.getAccessToken();
+    const headers: Record<string, string> = { Authorization: `Bearer ${token}`, Accept: 'application/hujson' };
+    if (etag) headers['If-Match'] = etag;
+    if (body !== undefined) headers['Content-Type'] = 'application/hujson';
+    let res: Response;
+    try {
+      res = await this.fetch(`${this.apiBase}/tailnet/-/acl`, {
+        method,
+        headers,
+        body,
+        signal: AbortSignal.timeout(API_TIMEOUT_MS),
+      });
+    } catch (e) {
+      const timeout = e instanceof Error && (e.name === 'TimeoutError' || e.name === 'AbortError');
+      throw new TailnetApiError(502, 'network_error', timeout ? '连接 Tailscale API 超时，请检查网络或代理设置' : '无法连接 Tailscale API，请检查网络或代理设置');
+    }
+    const text = await res.text();
+    if (!res.ok) {
+      if (res.status === 401) this.tokenCache = null;
+      if (res.status === 412) throw new TailnetApiError(412, 'policy_conflict', '访问策略已被其他操作更新，请重试');
+      throw mapApiError(res.status, text);
+    }
+    return { hujson: text, etag: res.headers.get('etag') ?? '' };
+  }
+
+  /** 读取 tailnet 访问策略原文（HuJSON）与 ETag */
+  async getPolicy(): Promise<{ hujson: string; etag: string }> {
+    return this.requestPolicy('GET');
+  }
+
+  /** 写回 tailnet 访问策略原文（HuJSON），带 If-Match ETag 防并发覆盖 */
+  async setPolicy(hujson: string, etag: string): Promise<void> {
+    if (!etag || etag.trim() === '*') throw new TailnetApiError(502, 'missing_etag', 'Tailscale API 未提供可用于并发保护的访问策略 ETag');
+    await this.requestPolicy('POST', hujson, etag);
+  }
+
+  /** 在访问策略里增删对端中继 grant；未配置凭据或无 policy_file 权限时返回结构化结果与可复制的 grantText */
+  async setRelayGrant(ip: string, enabled: boolean): Promise<TailnetRelayGrantResult> {
+    const grantText = relayGrantText(ip);
+    if (!this.isConfigured()) {
+      return { grant: 'no_credential', grantText };
+    }
+    try {
+      const { hujson, etag } = await this.getPolicy();
+      if (enabled) {
+        const { policy, status } = addRelayGrant(hujson, ip);
+        if (status === 'exists') return { grant: 'exists', grantText };
+        await this.setPolicy(policy, etag);
+        return { grant: 'added', grantText };
+      }
+      const { policy } = removeRelayGrant(hujson, ip);
+      if (policy !== hujson) {
+        await this.setPolicy(policy, etag);
+      }
+      return { grant: 'removed', grantText };
+    } catch (e) {
+      if (e instanceof TailnetApiError && e.code === 'not_configured') {
+        return { grant: 'no_credential', grantText };
+      }
+      if (e instanceof TailnetApiError && (e.status === 403 || e.code === 'insufficient_scope')) {
+        return { grant: 'no_permission', grantText, error: e.message };
+      }
+      throw e;
+    }
   }
 
   async createAuthKey(input: TailnetAuthKeyInput = {}): Promise<TailnetAuthKey> {

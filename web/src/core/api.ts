@@ -1045,6 +1045,7 @@ export const api = {
   tailnetRename: (target: string, name: string) => req<TailnetOpResult>('POST', '/api/tailnet/rename', { target, name }),
   tailnetRestart: (target: string) => req<TailnetOpResult>('POST', '/api/tailnet/restart', { target }),
   tailnetRelay: (target: string, enabled: boolean) => req<TailnetOpResult>('POST', '/api/tailnet/relay', { target, enabled }),
+  tailnetBypassTun: (target: string, enabled: boolean) => req<TailnetOpResult>('POST', '/api/tailnet/bypass-tun', { target, enabled }),
   // Tailscale 官方 API v2（OAuth 客户端凭据）
   tailnetCred: () => req<TailnetCredInfo>('GET', '/api/tailnet/cred'),
   tailnetSaveCred: (input: TailnetCredInput) => req<TailnetCredInfo>('PUT', '/api/tailnet/cred', input),

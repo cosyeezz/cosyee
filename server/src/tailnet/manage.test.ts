@@ -71,6 +71,38 @@ describe('TailnetNodes', () => {
     expect((err as ManageCallError).message).toContain('版本太旧');
   });
 
+  it('Windows 绕开 TUN 优先用 7879，本机不可达才写开关并重绑', async () => {
+    const fetch = fakeFetch((url, init) => {
+      expect(url).toMatch(/\/manage\/v1\/tailnet\/bypass-tun$/);
+      if (url.includes('127.0.0.1')) throw new TypeError('offline');
+      expect(JSON.parse(String(init?.body))).toEqual({ enabled: false });
+      return Response.json({ bypassTun: false });
+    });
+    const writeBypassTun = vi.fn();
+    const rebind = vi.fn(async () => {});
+    const nodes = new TailnetNodes({ readStatus: async () => status, fetch, platform: 'win32', writeBypassTun, rebind, readBypassTun: () => false });
+    await expect(nodes.bypassTun('100.64.0.2', false)).resolves.toMatchObject({ bypassTun: false });
+    expect(writeBypassTun).not.toHaveBeenCalled();
+    await expect(nodes.bypassTun('self', true)).resolves.toMatchObject({ bypassTun: true });
+    expect(writeBypassTun).toHaveBeenCalledWith(true);
+    expect(rebind).toHaveBeenCalledTimes(1);
+    await expect(nodes.bypassTun('100.64.0.3', false)).rejects.toThrow('仅支持 Windows');
+  });
+
+  it('并发请求只探测一次候选节点，命中 30 秒缓存', async () => {
+    let now = 100;
+    const fetch = fakeFetch(() => Response.json(remote));
+    const nodes = new TailnetNodes({ fetch, now: () => now });
+    const candidate = ['100.64.0.2'];
+    expect(await Promise.all([nodes.probeReachable(candidate), nodes.probeReachable(candidate)]))
+      .toEqual([new Set(candidate), new Set(candidate)]);
+    await nodes.probeReachable(candidate);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    now += 30_000;
+    await nodes.probeReachable(candidate);
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
   it('读不到本机状态时返回 error 而不是抛错', async () => {
     const nodes = new TailnetNodes({
       readStatus: async () => { throw new Error('找不到 tailscale 命令行'); },

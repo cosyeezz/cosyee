@@ -2,8 +2,9 @@
 // 纯函数，只看本机 tailscaled 给的数据和用户登记的代理出口，不查 IP 归属，不把任何地址发给第三方。
 //
 // 判定顺序：离线 → key 过期 → 直连不稳定（保活观察到频繁切换）→ 已直连（局域网 / 公网）→ 对端中继 → 闲置未测 → 本机的重复节点 →
-// 对端没有公网候选 → 对端候选是代理出口 → 同公网出口对照 → 同机实例出口对照 → 本机 UDP 被代理接管 → 其他。
-import type { NetDiagnosis, NetPeerPath, NetProbeKind, NetSelfInfo } from '@cosyee/shared';
+// 对端没有公网候选 → 对端候选是代理出口 → 同公网出口对照 → 同机实例出口对照 → 对端对称 NAT → 本机 UDP 被代理接管 → 其他。
+import type { NetcheckInfo, NetDiagnosis, NetPeerPath, NetProbeKind, NetRelayCandidate, NetSelfInfo } from '@cosyee/shared';
+import { supportsBypassTun } from './cli.js';
 
 export type AddrClass = 'skip' | 'private' | 'cgnat' | 'public' | 'v6' | 'v6-public';
 
@@ -37,6 +38,32 @@ export function publicIps(endpoints: string[]): string[] {
   return [...new Set(endpoints.filter((e) => addrClass(e) === 'public').map(stripPort))];
 }
 
+/** 检测同一公网 IPv4 出现 ≥2 个不同端口（对称 NAT 特征） */
+export function symmetricNatIps(endpoints: string[]): { ip: string; ports: string[] }[] {
+  const byIp = new Map<string, Set<string>>();
+  for (const raw of endpoints) {
+    if (addrClass(raw) !== 'public') continue;
+    const a = raw.trim();
+    const idx = a.lastIndexOf(':');
+    if (idx <= 0 || a.indexOf(':') !== idx) continue;
+    const ip = a.slice(0, idx);
+    const rawPort = a.slice(idx + 1);
+    const port = Number(rawPort);
+    if (!/^\d+$/.test(rawPort) || port < 1 || port > 65535) continue;
+    let set = byIp.get(ip);
+    if (!set) {
+      set = new Set<string>();
+      byIp.set(ip, set);
+    }
+    set.add(String(port));
+  }
+  const out: { ip: string; ports: string[] }[] = [];
+  for (const [ip, ports] of byIp) {
+    if (ports.size >= 2) out.push({ ip, ports: [...ports] });
+  }
+  return out;
+}
+
 /**
  * 能代表「这台物理机」的内网地址：去掉以 .1 结尾的（docker / 虚拟机网桥、网关，各台机器都一样）。
  * 两个节点共享任何一个这样的地址，就认为是同一台机器上的两个实例。
@@ -54,12 +81,51 @@ export interface DiagnoseInput {
   proxyProcs: string[];
   /** 正在做 disco ping 的 peer id */
   optimizing?: string[];
+  /** 本机最近一次 tailscale netcheck 结果 */
+  netcheck?: NetcheckInfo | null;
+  /** 7879 可达（可一键开启对端中继）的节点 Tailscale IP 集合 */
+  managedPeerIps?: ReadonlySet<string>;
   now?: number;
 }
 
 const LOCAL_FIX = '点「交给模型修复」，由模型按工具包 tailnet 子技能检查并修改本机代理配置';
 /** 近 1 小时切换这么多次算不稳定 */
 export const UNSTABLE_FLIPS = 3;
+const RELAY_EXCLUDE_OS = new Set(['android', 'ios', 'ipados', 'tvos']);
+const MANUAL_RELAY_CMD = 'tailscale set --relay-server-port=41642';
+const MANUAL_RELAY_HINT = '需放行入站 UDP 41642，且 Tailscale 版本 ≥ 1.86';
+
+function publicDirect(p: NetPeerPath, now: number): boolean {
+  const kind = addrClass(p.curAddr);
+  return p.online && p.path === 'direct' && !p.expired
+    && (!p.keyExpiry || Date.parse(p.keyExpiry) >= now) && (kind === 'public' || kind === 'v6-public');
+}
+
+/** 挑出可作为对端中继的节点：在线、公网直连、非移动端 */
+export function buildRelayCandidates(p: NetPeerPath, inp: DiagnoseInput): NetRelayCandidate[] {
+  const out: NetRelayCandidate[] = [];
+  const now = inp.now ?? Date.now();
+  for (const q of inp.peers) {
+    if (q.id === p.id || !q.ip || !publicDirect(q, now)) continue;
+    if (RELAY_EXCLUDE_OS.has(q.os.trim().toLowerCase())) continue;
+    const managed = inp.managedPeerIps?.has(q.ip) ?? false;
+    out.push(
+      managed
+        ? { id: q.id, name: q.name, ip: q.ip, curAddr: q.curAddr, os: q.os, mode: 'managed' }
+        : {
+            id: q.id,
+            name: q.name,
+            ip: q.ip,
+            curAddr: q.curAddr,
+            os: q.os,
+            mode: 'manual',
+            command: MANUAL_RELAY_CMD,
+            hint: MANUAL_RELAY_HINT,
+          },
+    );
+  }
+  return out;
+}
 
 const label = (p: NetPeerPath) =>
   p.path === 'direct' ? `直连 ${p.curAddr}` : p.path === 'peer-relay' ? '对端中继' : p.path === 'derp' ? 'DERP 中继' : '闲置';
@@ -169,6 +235,7 @@ export function diagnosePeer(p: NetPeerPath, inp: DiagnoseInput): NetDiagnosis {
   }
 
   // 以下都是走 DERP 中继
+  const wanOk = inp.peers.find((q) => q.id !== p.id && publicDirect(q, now));
   const myLan = new Set(machineLanIps(p.endpoints));
   const shares = (eps: string[]) => machineLanIps(eps).some((ip) => myLan.has(ip));
   if (shares(inp.self.addrs)) {
@@ -187,6 +254,9 @@ export function diagnosePeer(p: NetPeerPath, inp: DiagnoseInput): NetDiagnosis {
     ? [`它和 ${twin.name} 是同一台物理机上的两个实例（内网候选相同），最省事的做法是删掉重复节点，只留${twin.path === 'direct' ? '已经直连的' : '其中'}一个`]
     : [];
 
+  const relayCandidates = buildRelayCandidates(p, inp);
+  const relayPart = relayCandidates.length > 0 ? { relayCandidates } : {};
+
   const pubs = publicIps(p.endpoints);
   const v6 = p.endpoints.some((e) => addrClass(e) === 'v6-public');
   if (pubs.length === 0 && !v6) {
@@ -202,6 +272,7 @@ export function diagnosePeer(p: NetPeerPath, inp: DiagnoseInput): NetDiagnosis {
       scope: 'peer',
       ...twinPart,
       ...persistent,
+      ...relayPart,
     };
   }
 
@@ -221,6 +292,7 @@ export function diagnosePeer(p: NetPeerPath, inp: DiagnoseInput): NetDiagnosis {
       scope: 'peer',
       ...twinPart,
       ...persistent,
+      ...relayPart,
     };
   }
 
@@ -242,6 +314,7 @@ export function diagnosePeer(p: NetPeerPath, inp: DiagnoseInput): NetDiagnosis {
       scope: 'peer',
       ...twinPart,
       ...persistent,
+      ...relayPart,
     };
   }
 
@@ -259,11 +332,58 @@ export function diagnosePeer(p: NetPeerPath, inp: DiagnoseInput): NetDiagnosis {
       scope: 'peer',
       ...twinPart,
       ...persistent,
+      ...relayPart,
+    };
+  }
+
+  // 对端对称 NAT：同一公网 IP 出现 ≥2 个不同端口（常见于蜂窝移动网络）
+  const symIps = symmetricNatIps(p.endpoints);
+  if (symIps.length > 0) {
+    const symSummary = symIps.map((s) => `${s.ip}（${s.ports.length} 个端口）`).join('、');
+    const nc = inp.netcheck;
+    const noPortMap = nc && nc.portMapping.length === 0;
+    const detailParts = [
+      `对端候选同一公网 IP 出现多个端口：${symSummary}，属于对称 NAT（常见于蜂窝移动网络）`,
+    ];
+    if (noPortMap) {
+      detailParts.push('本机没有端口映射（UPnP/NAT-PMP/PCP），双方无映射时打洞基本必败');
+    } else if (nc && nc.portMapping.length > 0) {
+      detailParts.push(`本机已有端口映射（${nc.portMapping.join('/')}）`);
+    }
+    if (nc?.mappingVariesByDestIP) {
+      detailParts.push('本机同样处于对称 NAT');
+    }
+    const advice: string[] = [
+      '在路由器开启 UPnP，或给本机做 UDP 41641 静态端口转发；本机拿到端口映射后，对端对称 NAT 也能直连',
+    ];
+    const isWin = inp.self.os.trim().toLowerCase() === 'windows';
+    if (isWin && inp.proxyProcs.length > 0) {
+      if (!supportsBypassTun(inp.self.version)) {
+        advice.push('本机正在运行代理软件，可升级至 Cosyee 新版 Tailscale 组件并开启「绕开代理 TUN」');
+      } else if (inp.self.bypassTun === false) {
+        advice.push('本机正在运行代理软件且「绕开代理 TUN」已关闭，可开启该开关以恢复本机 UPnP 与打洞 UDP');
+      }
+    }
+    if (relayCandidates.length > 0) {
+      advice.push('打不通时可启用下方推荐的对端中继节点绕过 DERP，降低延迟');
+    } else {
+      advice.push('也可在 tailnet 内找一台有公网直连的桌面或服务器节点开启对端中继（UDP 41642）');
+    }
+    advice.push(...twinAdvice);
+    return {
+      verdict: 'peer_symmetric_nat',
+      title: '对端处于对称 NAT',
+      detail: detailParts.join('；'),
+      advice,
+      scope: 'peer',
+      ...twinPart,
+      ...persistent,
+      ...relayPart,
     };
   }
 
   const selfExitHits = publicIps(inp.self.addrs).filter((ip) => exits.has(ip));
-  if (selfExitHits.length > 0 || inp.proxyProcs.length > 0) {
+  if (selfExitHits.length > 0 || (inp.proxyProcs.length > 0 && !wanOk)) {
     return {
       verdict: 'local_udp_proxied',
       title: '本机 UDP 可能被代理接管',
@@ -275,11 +395,10 @@ export function diagnosePeer(p: NetPeerPath, inp: DiagnoseInput): NetDiagnosis {
       scope: 'local',
       ...twinPart,
       ...persistent,
+      ...relayPart,
     };
   }
 
-  // 本机已经和别的节点在公网上直连成功：本机的 UDP 出口和 NAT 网关能打洞，问题多半在对端的入站
-  const wanOk = inp.peers.find((q) => q.id !== p.id && q.online && q.path === 'direct' && addrClass(q.curAddr) === 'public');
   if (wanOk) {
     return {
       verdict: 'unknown',
@@ -295,6 +414,7 @@ export function diagnosePeer(p: NetPeerPath, inp: DiagnoseInput): NetDiagnosis {
       scope: 'peer',
       ...twinPart,
       ...persistent,
+      ...relayPart,
     };
   }
 
@@ -306,12 +426,13 @@ export function diagnosePeer(p: NetPeerPath, inp: DiagnoseInput): NetDiagnosis {
       '刚换过网络或重启过代理时候选可能是旧的，等 30 秒再点「优化」',
       '在本机跑工具包 tailnet 子技能的 stun_split.py，区分真对称 NAT 和多出口假象；本机正常就去查对端安全组和防火墙的 UDP 41641 入站',
       '路由器开 UPnP，或给 UDP 41641 做静态端口映射；两端任一端拿到映射，打洞几乎必成',
-      '打不通时可以在工具箱「Tailscale」里把同一局域网的一台机器设为对端中继',
+      '打不通时可在 tailnet 内找一台公网直连的桌面或服务器开启对端中继（UDP 41642）',
       ...twinAdvice,
     ],
     scope: 'local',
     ...twinPart,
     ...persistent,
+    ...relayPart,
   };
 }
 

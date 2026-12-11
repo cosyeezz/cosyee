@@ -2,8 +2,17 @@
 // 改名 / 重连 / 对端中继经目标机器的 7879 /manage/v1/tailnet/*（client/src-tauri/src/manage.rs）执行。
 // 本机优先走 127.0.0.1:7879；本机没有客户端时退回直接调命令行。
 // 远程目标只接受当前 tailnet 里存在的节点 IP，不会向任意地址发请求。
-import type { TailnetNode, TailnetOverview, TailnetRemoteStatus } from '@cosyee/shared';
-import { readStatus as defaultReadStatus, runTailscale, tailscaleOut, type TsPeerStatus, type TsStatus } from './cli.js';
+import type { TailnetNode, TailnetOverview, TailnetRelayGrantResult, TailnetRemoteStatus } from '@cosyee/shared';
+import {
+  readStatus as defaultReadStatus,
+  readBypassTunState,
+  rebindOrRestartTailscale,
+  runTailscale,
+  tailscaleOut,
+  writeBypassTunFile,
+  type TsPeerStatus,
+  type TsStatus,
+} from './cli.js';
 
 export const MANAGE_PORT = 7879;
 export const RELAY_PORT = 41642;
@@ -90,21 +99,36 @@ export interface TailnetNodesOptions {
   /** 测试用：本机 7879 地址 */
   localBase?: string;
   now?: () => number;
+  /** 测试用：覆盖本机平台 / 绕开 TUN 开关文件与重绑逻辑 */
+  platform?: NodeJS.Platform;
+  writeBypassTun?: (enabled: boolean) => void;
+  readBypassTun?: () => boolean | null;
+  rebind?: () => Promise<void>;
 }
 
 export class TailnetNodes {
   private readonly probes = new Map<string, { at: number; value: TailnetRemoteStatus | null }>();
+  private readonly probing = new Map<string, Promise<TailnetRemoteStatus | null>>();
+  private readonly relayOperations = new Map<string, Promise<unknown>>();
   private controllerCache: { at: number; value: TailnetControllerStatus | null } | null = null;
   private readonly readStatus: () => Promise<TsStatus>;
   private readonly fetch: typeof fetch;
   private readonly localBase: string;
   private readonly now: () => number;
+  private readonly platform: NodeJS.Platform;
+  private readonly writeBypassTun: (enabled: boolean) => void;
+  private readonly readBypassTun: () => boolean | null;
+  private readonly rebind: () => Promise<void>;
 
   constructor(o: TailnetNodesOptions = {}) {
     this.readStatus = o.readStatus ?? defaultReadStatus;
     this.fetch = o.fetch ?? fetch;
     this.localBase = o.localBase ?? `http://127.0.0.1:${MANAGE_PORT}`;
     this.now = o.now ?? Date.now;
+    this.platform = o.platform ?? process.platform;
+    this.writeBypassTun = o.writeBypassTun ?? ((enabled) => writeBypassTunFile(enabled));
+    this.readBypassTun = o.readBypassTun ?? (() => readBypassTunState(this.platform));
+    this.rebind = o.rebind ?? rebindOrRestartTailscale;
   }
 
   private baseFor(ip: string | null): string {
@@ -145,14 +169,18 @@ export class TailnetNodes {
     const key = ip ?? 'self';
     const hit = this.probes.get(key);
     if (!force && hit && this.now() - hit.at < PROBE_TTL_MS) return hit.value;
-    let value: TailnetRemoteStatus | null = null;
-    try {
-      value = await this.call<TailnetRemoteStatus>(ip, 'GET', '/tailnet/status', undefined, PROBE_TIMEOUT_MS);
-    } catch {
-      value = null;
-    }
-    this.probes.set(key, { at: this.now(), value });
-    return value;
+    const pending = this.probing.get(key);
+    if (pending) return pending;
+    const probe = this.call<TailnetRemoteStatus>(ip, 'GET', '/tailnet/status', undefined, PROBE_TIMEOUT_MS)
+      .catch(() => null).then((value) => {
+        if (this.probing.get(key) === probe) {
+          this.probes.set(key, { at: this.now(), value });
+          this.probing.delete(key);
+        }
+        return value;
+      });
+    this.probing.set(key, probe);
+    return probe;
   }
 
   async controllerStatus(force = false): Promise<TailnetControllerStatus | null> {
@@ -233,6 +261,7 @@ export class TailnetNodes {
 
   private forget(ip: string | null): void {
     this.probes.delete(ip ?? 'self');
+    this.probing.delete(ip ?? 'self');
   }
 
   /** 本机没有客户端时直接调命令行；对端只能经 7879 */
@@ -268,13 +297,62 @@ export class TailnetNodes {
     });
   }
 
+  /** 探测给定节点 IP 的 7879 可达性（复用 30s 缓存，只探指定候选，不扫全网） */
+  async probeReachable(ips: string[]): Promise<Set<string>> {
+    const uniq = [...new Set(ips.filter(Boolean))];
+    const reachable = new Set<string>();
+    await Promise.all(
+      uniq.map(async (ip) => {
+        const res = await this.probe(ip, false);
+        if (res) reachable.add(ip);
+      }),
+    );
+    return reachable;
+  }
+
   /** 返回生效后的中继端口（关闭时为 null） */
-  async relay(target: string, enabled: boolean): Promise<{ relayPort: number | null; node: TailnetNode }> {
+  async relay(
+    target: string,
+    enabled: boolean,
+    updateGrant?: (ip: string, enabled: boolean) => Promise<TailnetRelayGrantResult>,
+  ): Promise<{ relayPort: number | null; node: TailnetNode; policy?: TailnetRelayGrantResult }> {
     const { ip, node } = await this.resolve(target);
-    const r = await this.viaClient<{ relayPort: number | null }>(ip, '/tailnet/relay', { enabled }, async () => {
-      await tailscaleOut(['set', `--relay-server-port=${enabled ? RELAY_PORT : ''}`]);
-      return { relayPort: enabled ? RELAY_PORT : null };
+    if (updateGrant && !node.ip) throw new Error('节点没有 Tailscale IP，无法配置中继策略');
+    const operation = (this.relayOperations.get(node.id) ?? Promise.resolve()).catch(() => undefined).then(async () => {
+      const r = await this.viaClient<{ relayPort: number | null }>(ip, '/tailnet/relay', { enabled }, async () => {
+        await tailscaleOut(['set', `--relay-server-port=${enabled ? RELAY_PORT : ''}`]);
+        return { relayPort: enabled ? RELAY_PORT : null };
+      });
+      const policy = await updateGrant?.(node.ip, enabled);
+      return { relayPort: r?.relayPort ?? null, node, policy };
     });
-    return { relayPort: r?.relayPort ?? null, node };
+    this.relayOperations.set(node.id, operation);
+    try {
+      return await operation;
+    } finally {
+      if (this.relayOperations.get(node.id) === operation) this.relayOperations.delete(node.id);
+    }
+  }
+
+  /** 开关 Windows「绕开代理 TUN」；优先走 7879，本机不可达时直接写/删开关文件并 rebind */
+  async bypassTun(target: string, enabled: boolean): Promise<{ bypassTun: boolean | null; node: TailnetNode }> {
+    const { ip, node } = await this.resolve(target);
+    if (ip === null) {
+      if (this.platform !== 'win32') throw new Error('绕开代理 TUN 仅支持 Windows');
+    } else if (node.os && node.os.trim().toLowerCase() !== 'windows') {
+      throw new Error('绕开代理 TUN 仅支持 Windows 节点');
+    }
+    const r = await this.viaClient<{ bypassTun?: boolean | null }>(ip, '/tailnet/bypass-tun', { enabled }, async () => {
+      const previous = this.readBypassTun();
+      this.writeBypassTun(enabled);
+      try {
+        await this.rebind();
+      } catch (error) {
+        if (previous !== null && previous !== enabled) this.writeBypassTun(previous);
+        throw error;
+      }
+      return { bypassTun: enabled };
+    });
+    return { bypassTun: r?.bypassTun !== undefined ? r.bypassTun : enabled, node };
   }
 }

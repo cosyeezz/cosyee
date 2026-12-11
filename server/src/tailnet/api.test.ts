@@ -124,6 +124,42 @@ afterEach(() => {
 });
 
 describe('TailnetApi', () => {
+  it('中继策略使用 HuJSON 与 If-Match，区分无权限、策略冲突和缺少 ETag', async () => {
+    let policy = '{ "grants": [/* keep */] }';
+    let etag = '"rev1"';
+    let failure = 0;
+    let writes = 0;
+    const fetch = fakeFetch((url, init) => {
+      if (url.endsWith('/oauth/token')) return Response.json({ access_token: 'fake-api-token' });
+      expect(url).toBe('https://api.tailscale.com/api/v2/tailnet/-/acl');
+      const headers = new Headers(init?.headers);
+      expect(headers.get('Accept')).toBe('application/hujson');
+      if (init?.method === 'GET') return new Response(policy, { headers: { etag } });
+      writes++;
+      expect(headers.get('Content-Type')).toBe('application/hujson');
+      expect(headers.get('If-Match')).toBe(etag);
+      if (failure) return new Response('拒绝更新', { status: failure });
+      policy = String(init?.body);
+      return new Response(policy);
+    });
+    const api = new TailnetApi({ credFile, fetch });
+    const ip = '100.64.0.2';
+    expect(await api.setRelayGrant(ip, true)).toMatchObject({ grant: 'no_credential', grantText: expect.stringContaining(ip) });
+    await api.saveCred({ clientId: 'k123456CNTRL', clientSecret: 'sec' });
+    expect(await api.setRelayGrant(ip, true)).toMatchObject({ grant: 'added' });
+    expect(await api.setRelayGrant(ip, true)).toMatchObject({ grant: 'exists' });
+    expect(await api.setRelayGrant(ip, false)).toMatchObject({ grant: 'removed' });
+    expect(policy).toBe('{ "grants": [/* keep */] }');
+    expect(writes).toBe(2);
+    failure = 403;
+    expect(await api.setRelayGrant(ip, true)).toMatchObject({ grant: 'no_permission', grantText: expect.stringContaining(ip) });
+    failure = 412;
+    await expect(api.setRelayGrant(ip, true)).rejects.toMatchObject({ code: 'policy_conflict' });
+    etag = '';
+    await expect(api.setRelayGrant(ip, true)).rejects.toMatchObject({ code: 'missing_etag' });
+    expect(writes).toBe(4);
+  });
+
   it('凭据保存校验 token、权限收紧且永不外泄 secret', async () => {
     const secret = 'tskey-client-SUPER_SECRET_VALUE_999';
     const fetch = fakeFetch((url, init) => {

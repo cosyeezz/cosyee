@@ -8,9 +8,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { NetLastProbe, NetPeerPath, NetProbeKind, NetworkFixPrompt, NetworkStatus } from '@cosyee/shared';
-import { pingPeer, tailscaleCli, type PingResult } from './cli.js';
+import { NetworkProbe, type NetworkProbeOptions } from './bypassWatch.js';
+import { pingPeer, readStatus, supportsBypassTun, tailscaleCli, type PingResult } from './cli.js';
 import { diagnoseAll } from './diagnose.js';
 import { collectPaths, detectProxyProcs, type Collected } from './paths.js';
+import type { TailnetNodes } from './nodes.js';
 
 export const WATCH_INTERVAL_MS = 10 * 60_000;
 export const IDLE_PROBE_MIN_INTERVAL_MS = 2 * 60_000;
@@ -44,7 +46,7 @@ export function keepAliveEligible(p: NetPeerPath, now: number): boolean {
   return p.online && !isExpired(p, now) && !!p.ip && !MOBILE_OS.has(p.os.trim().toLowerCase());
 }
 
-export interface NetworkServiceOptions {
+export interface NetworkServiceOptions extends NetworkProbeOptions {
   dataHome: string;
   /** 工具包 tailnet 子技能的 SKILL.md 绝对路径（「交给模型修复」的预填提示里用） */
   skillPath: string;
@@ -82,6 +84,8 @@ export class NetworkService {
   private readonly tracks = new Map<string, PathTrack>();
   private timer: ReturnType<typeof setInterval> | null = null;
   private keepTimer: ReturnType<typeof setInterval> | null = null;
+  private netcheckTimer: ReturnType<typeof setInterval> | null = null;
+  private readonly networkProbe: NetworkProbe;
   private keepTicking = false;
   private peerList: { at: number; peers: NetPeerPath[] } | null = null;
   private firstTimer: ReturnType<typeof setTimeout> | null = null;
@@ -93,6 +97,7 @@ export class NetworkService {
     this.file = path.join(opts.dataHome, 'tailnet', 'network.json');
     this.probesFile = path.join(opts.dataHome, 'tailnet', 'probes.json');
     this.now = opts.now ?? Date.now;
+    this.networkProbe = new NetworkProbe(opts.dataHome, this.now, opts);
     this.settings = this.load();
     this.loadProbes();
   }
@@ -177,14 +182,26 @@ export class NetworkService {
     this.firstTimer.unref?.();
     this.timer = setInterval(() => void this.tick(), every);
     this.timer.unref?.();
+    if (process.platform === 'win32' && !this.opts.collect) {
+      this.netcheckTimer = setInterval(() => {
+        void readStatus().then(async (st) => {
+          if (st.BackendState === 'Running' && supportsBypassTun(st.Version ?? '')) {
+            await this.networkProbe.observe(st.Version ?? '', true);
+          }
+        }).catch(() => undefined);
+      }, 60_000);
+      this.netcheckTimer.unref?.();
+    }
     if (this.keepAliveSetting) this.startKeepAlive();
   }
 
   stop(): void {
     if (this.firstTimer) clearTimeout(this.firstTimer);
     if (this.timer) clearInterval(this.timer);
+    if (this.netcheckTimer) clearInterval(this.netcheckTimer);
     this.firstTimer = null;
     this.timer = null;
+    this.netcheckTimer = null;
     this.watchedAt = null;
     this.stopKeepAlive();
   }
@@ -311,7 +328,11 @@ export class NetworkService {
     void this.probeAll(list);
   }
 
-  async status(): Promise<NetworkStatus> {
+  setLocalBypassTun<T>(enabled: boolean, apply: () => Promise<T>): Promise<T> {
+    return this.networkProbe.setManual(enabled, apply);
+  }
+
+  async status(nodes?: TailnetNodes): Promise<NetworkStatus> {
     let raw: Collected;
     try {
       raw = await this.collect();
@@ -337,8 +358,18 @@ export class NetworkService {
     this.triggerIdleProbes(raw.peers, now);
     const optimizing = [...this.optimizing];
     const proxyExits = this.proxyExits;
-    const proxyProcs = await (this.opts.proxyProcs ?? detectProxyProcs)();
-    const peers = diagnoseAll({ self: c.self, peers: c.peers, proxyExits, proxyProcs, optimizing, now });
+    const [proxyProcs, { netcheck, bypassTun, bypassAutoOff }] = await Promise.all([
+      (this.opts.proxyProcs ?? detectProxyProcs)(),
+      this.networkProbe.observe(c.self.version),
+    ]);
+    const self = { ...c.self, bypassTun };
+    const input = { self, peers: c.peers, proxyExits, proxyProcs, optimizing, now, netcheck };
+    let peers = diagnoseAll(input);
+    const candidates = peers.flatMap((p) => p.diagnosis.relayCandidates?.map((r) => r.ip) ?? []);
+    if (nodes && candidates.length) {
+      const managedPeerIps = await nodes.probeReachable(candidates);
+      if (managedPeerIps.size) peers = diagnoseAll({ ...input, managedPeerIps });
+    }
     return {
       cli: tailscaleCli(),
       at: now,
@@ -347,7 +378,9 @@ export class NetworkService {
       optimizing,
       proxyExits,
       available: true,
-      self: c.self,
+      self,
+      netcheck,
+      bypassAutoOff,
       peers,
       proxyProcs,
       keepAlive: this.keepingAlive,
@@ -386,7 +419,7 @@ export class NetworkService {
   }
 
   /** 手动优化：peer 为 id 或名字；不传时对所有在线、没过期、还没直连的 peer 各做一轮 */
-  async optimize(peer?: string): Promise<NetworkStatus> {
+  async optimize(peer?: string, nodes?: TailnetNodes): Promise<NetworkStatus> {
     const c = await this.collect();
     const now = this.now();
     const list = c.peers.filter((p) => {
@@ -395,7 +428,7 @@ export class NetworkService {
     });
     if (peer && list.length === 0) throw new Error(`找不到节点：${peer}`);
     await this.probeAll(list);
-    return this.status();
+    return this.status(nodes);
   }
 
   /** 后台一轮巡检 */
@@ -404,6 +437,7 @@ export class NetworkService {
     this.ticking = true;
     try {
       const c = await this.collect();
+      if (supportsBypassTun(c.self.version)) await this.networkProbe.observe(c.self.version, true);
       const now = this.now();
       const targets = c.peers.filter((p) => p.online && !isExpired(p, now) && !!p.ip && (p.path === 'derp' || p.path === 'idle'));
       const results = await this.probeAll(targets);

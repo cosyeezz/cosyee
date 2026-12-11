@@ -81,7 +81,7 @@ import { renderTrace } from './evolve/trace.js';
 import { HELLO_INDEX_LIMIT } from './evolve/roots.js';
 import type { EvolveService } from './evolve/service.js';
 import type { NetworkService } from './tailnet/watch.js';
-import { TailnetApiError, type TailnetApi } from './tailnet/api.js';
+import { relayGrantText, TailnetApiError, type TailnetApi } from './tailnet/api.js';
 import { ManageCallError, type TailnetNodes } from './tailnet/nodes.js';
 import type { TransferService } from './tailnet/transfer.js';
 import { RemoteDesktop, RemoteError } from './tailnet/remote.js';
@@ -1877,9 +1877,27 @@ export function createHandler(deps: HttpDeps) {
         }
         if (method === 'POST' && p === '/api/tailnet/relay') {
           const body = await readJson(req);
-          if (typeof body.enabled !== 'boolean') throw new HttpError(400, 'enabled 必须是布尔值');
-          const r = await nodes.relay(target(body), body.enabled);
-          return sendJson(res, 200, { ok: true, relayPort: r.relayPort });
+          const { enabled } = body;
+          if (typeof enabled !== 'boolean') throw new HttpError(400, 'enabled 必须是布尔值');
+          const r = await nodes.relay(target(body), enabled, async (ip) => {
+            if (!api) return { grant: 'no_credential', grantText: relayGrantText(ip) };
+            try {
+              return await api.setRelayGrant(ip, enabled);
+            } catch (error) {
+              const http = asHttp(error);
+              throw new HttpError(http.status, `节点中继端口已${enabled ? '开启' : '关闭'}，访问策略更新失败：${http.message}`);
+            }
+          });
+          return sendJson(res, 200, { ok: true, relayPort: r.relayPort, ...r.policy });
+        }
+        if (method === 'POST' && p === '/api/tailnet/bypass-tun') {
+          const body = await readJson(req);
+          const { enabled } = body;
+          if (typeof enabled !== 'boolean') throw new HttpError(400, 'enabled 必须是布尔值');
+          const id = target(body);
+          const apply = () => nodes.bypassTun(id, enabled);
+          const result = id === 'self' && deps.network ? await deps.network.setLocalBypassTun(enabled, apply) : await apply();
+          return sendJson(res, 200, { ok: true, bypassTun: result.bypassTun });
         }
       }
       if (api) {
@@ -2177,11 +2195,11 @@ export function createHandler(deps: HttpDeps) {
         return body.peer;
       };
       const asHttp = (e: unknown) => new HttpError(400, e instanceof Error ? e.message : String(e));
-      if (method === 'GET' && p === '/api/evolve/network') return sendJson(res, 200, await net.status());
+      if (method === 'GET' && p === '/api/evolve/network') return sendJson(res, 200, await net.status(deps.tailnetNodes));
       if (method === 'POST' && p === '/api/evolve/network/optimize') {
         const peer = peerOf(await readJson(req));
         try {
-          return sendJson(res, 200, await net.optimize(peer));
+          return sendJson(res, 200, await net.optimize(peer, deps.tailnetNodes));
         } catch (e) {
           throw asHttp(e);
         }

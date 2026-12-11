@@ -4,7 +4,8 @@
 //   GET  /api/tailnet/status                 本机 tailscaled 看到的全部节点 + 装了 Cosyee 的节点的远程状态
 //   POST /api/tailnet/rename  {target,name}  改主机名（target 为 'self' 或对端 Tailscale IP，对端经其 7879 /manage/v1/tailnet/rename）
 //   POST /api/tailnet/restart {target}       重连（tailscale down + up）
-//   POST /api/tailnet/relay   {target,enabled} 设为 / 取消对端中继（UDP 41642），并在访问策略里追加 / 移除 grant
+//   POST /api/tailnet/relay      {target,enabled} 设为 / 取消对端中继（UDP 41642），并通过官方 API 读写访问策略 grant
+//   POST /api/tailnet/bypass-tun {target,enabled} 开关 Windows 绕开代理 TUN（%ProgramData%\Cosyee\tailscale\bypass-tun）
 //   GET  /api/tailnet/admin                  网页会话：后台的机器列表（未登录时 loggedIn=false）
 //   POST /api/tailnet/admin/delete      {ids}       删除机器（前端先列清单让用户确认）
 //   POST /api/tailnet/admin/rename      {id,name}   在后台改机器名
@@ -17,6 +18,8 @@ export interface TailnetRemoteStatus {
   cli: boolean;
   daemon: { backendState: string; name: string; ips: string[]; tailnet: string | null; authURL: string | null } | null;
   relayPort: number | null;
+  /** Windows 绕开代理 TUN 开关；非 Windows 或旧版客户端为 null / undefined */
+  bypassTun?: boolean | null;
   os: string;
 }
 
@@ -50,11 +53,19 @@ export interface TailnetOverview {
   error?: string;
 }
 
-export interface TailnetOpResult {
+export type TailnetRelayGrantStatus = 'added' | 'exists' | 'removed' | 'no_permission' | 'no_credential';
+
+export interface TailnetRelayGrantResult {
+  grant: TailnetRelayGrantStatus;
+  /** 可直接复制到 Tailscale ACL grants 里的规则文本 */
+  grantText: string;
+  error?: string;
+}
+
+export interface TailnetOpResult extends Partial<TailnetRelayGrantResult> {
   ok: true;
   relayPort?: number | null;
-  /** 对端中继：访问策略里 grant 的处理结果；失败时节点上的设置已生效，只是策略没改 */
-  grant?: { ok: boolean; error?: string };
+  bypassTun?: boolean | null;
 }
 
 /** 后台机器列表里的一项（字段从后台网页的内部接口归一化而来） */
