@@ -196,18 +196,185 @@ describe('EdgeSpeech 合成流程（注入假 WebSocket）', () => {
     expect(urls[1]).not.toBe(urls[0]);
   });
 
-  it('超时抛出可读中文 EdgeError 并终止连接', async () => {
-    let created: FakeEdgeWs | null = null;
+  it('超时重试一次后仍超时：恰好 2 次连接后抛出可读中文 EdgeError 并终止连接', async () => {
+    const sockets: FakeEdgeWs[] = [];
     const edge = new EdgeSpeech({
       timeoutMs: 30,
       createWebSocket: () => {
-        created = new FakeEdgeWs();
-        return created;
+        const ws = new FakeEdgeWs();
+        sockets.push(ws);
+        return ws;
       },
     });
 
     await expect(edge.synthesizeMp3('你好', { voice: 'zh-CN-XiaoxiaoNeural' })).rejects.toThrow(/超时/);
-    expect(created!.terminated).toBe(true);
+    expect(sockets).toHaveLength(2);
+    expect(sockets[0]!.terminated).toBe(true);
+    expect(sockets[1]!.terminated).toBe(true);
+  });
+
+  it('第一次超时、第二次成功时自动重试并返回音频，共 2 次连接', async () => {
+    let attempts = 0;
+    const sockets: FakeEdgeWs[] = [];
+    const edge = new EdgeSpeech({
+      timeoutMs: 30,
+      createWebSocket: () => {
+        attempts++;
+        const ws = new FakeEdgeWs();
+        sockets.push(ws);
+        if (attempts === 2) {
+          queueMicrotask(() => {
+            ws.emitOpen();
+            ws.emitBinary({ Path: 'audio', 'Content-Type': 'audio/mpeg' }, Buffer.from([0xff, 0xf3, 0xbb]));
+            ws.emitText({ Path: 'turn.end' });
+          });
+        }
+        return ws;
+      },
+    });
+
+    const mp3 = await edge.synthesizeMp3('你好', { voice: 'zh-CN-XiaoxiaoNeural' });
+    expect(attempts).toBe(2);
+    expect(sockets[0]!.terminated).toBe(true);
+    expect(mp3.equals(Buffer.from([0xff, 0xf3, 0xbb]))).toBe(true);
+  });
+
+  it('持续有进展时总耗时超过超时值也不算超时，不重试', async () => {
+    let attempts = 0;
+    const edge = new EdgeSpeech({
+      timeoutMs: 200,
+      createWebSocket: () => {
+        attempts++;
+        const ws = new FakeEdgeWs();
+        const audio = () => ws.emitBinary({ Path: 'audio', 'Content-Type': 'audio/mpeg' }, Buffer.from([0x01]));
+        // 每步间隔 100ms（< 200ms），总耗时约 500ms（> 200ms）
+        const steps = [() => ws.emitOpen(), audio, audio, audio, () => ws.emitText({ Path: 'turn.end' })];
+        steps.forEach((step, i) => setTimeout(step, 100 * (i + 1)));
+        return ws;
+      },
+    });
+
+    const mp3 = await edge.synthesizeMp3('你好', { voice: 'zh-CN-XiaoxiaoNeural' });
+    expect(mp3).toHaveLength(3);
+    expect(attempts).toBe(1);
+  });
+
+  it('非超时错误不重试，仅建立 1 次连接', async () => {
+    let attempts = 0;
+    const edge = new EdgeSpeech({
+      createWebSocket: () => {
+        attempts++;
+        const ws = new FakeEdgeWs();
+        queueMicrotask(() => {
+          ws.emit('error', new Error('ECONNRESET'));
+        });
+        return ws;
+      },
+    });
+
+    await expect(edge.synthesizeMp3('你好', { voice: 'zh-CN-XiaoxiaoNeural' })).rejects.toThrow(/连接异常/);
+    expect(attempts).toBe(1);
+  });
+
+  it('两段同时请求串行排队，第二个连接在第一个结束后创建；前一个失败后队列继续', async () => {
+    const sockets: FakeEdgeWs[] = [];
+    const events: string[] = [];
+    const edge = new EdgeSpeech({
+      createWebSocket: () => {
+        const idx = sockets.length;
+        events.push(`create:${idx}`);
+        const ws = new FakeEdgeWs();
+        sockets.push(ws);
+        return ws;
+      },
+    });
+
+    const p1 = edge.synthesizeMp3('第一段', { voice: 'zh-CN-XiaoxiaoNeural' });
+    const p2 = edge.synthesizeMp3('第二段', { voice: 'zh-CN-XiaoxiaoNeural' });
+
+    // p1 已建立连接，p2 仍在排队未创建连接
+    expect(sockets).toHaveLength(1);
+
+    // p1 失败，队列应继续跑 p2
+    events.push('fail:0');
+    sockets[0]!.emit('error', new Error('boom'));
+    await expect(p1).rejects.toThrow(/boom/);
+
+    // p2 此时已建立第二个连接
+    expect(sockets).toHaveLength(2);
+    expect(events).toEqual(['create:0', 'fail:0', 'create:1']);
+
+    sockets[1]!.emitOpen();
+    sockets[1]!.emitBinary({ Path: 'audio', 'Content-Type': 'audio/mpeg' }, Buffer.from([0xff, 0xf3, 0x22]));
+    sockets[1]!.emitText({ Path: 'turn.end' });
+
+    const out2 = await p2;
+    expect(out2.equals(Buffer.from([0xff, 0xf3, 0x22]))).toBe(true);
+  });
+
+  it('预取排队时正式请求优先执行，且预取的 background 变为 false 后能提前', async () => {
+    const sockets: FakeEdgeWs[] = [];
+    const order: string[] = [];
+    const edge = new EdgeSpeech({
+      createWebSocket: () => {
+        const ws = new FakeEdgeWs();
+        sockets.push(ws);
+        return ws;
+      },
+    });
+
+    const finishWs = (ws: FakeEdgeWs, byte: number) => {
+      ws.emitOpen();
+      ws.emitBinary({ Path: 'audio', 'Content-Type': 'audio/mpeg' }, Buffer.from([0xff, 0xf3, byte]));
+      ws.emitText({ Path: 'turn.end' });
+    };
+
+    // 0 号占位运行
+    const p0 = edge.synthesizeMp3('占位段', { voice: 'zh-CN-XiaoxiaoNeural' });
+    let bg2 = true;
+    // 依次入队：预取1、预取2、正式请求
+    const pBg1 = edge
+      .synthesizeMp3('预取一', { voice: 'zh-CN-XiaoxiaoNeural', background: () => true })
+      .then((b) => {
+        order.push('bg1');
+        return b;
+      });
+    const pBg2 = edge
+      .synthesizeMp3('预取二', { voice: 'zh-CN-XiaoxiaoNeural', background: () => bg2 })
+      .then((b) => {
+        order.push('bg2');
+        return b;
+      });
+    const pFg = edge.synthesizeMp3('正式段', { voice: 'zh-CN-XiaoxiaoNeural' }).then((b) => {
+      order.push('fg');
+      return b;
+    });
+
+    expect(sockets).toHaveLength(1);
+    finishWs(sockets[0]!, 0x00);
+    await p0;
+
+    // 队列里 fg 是唯一非 background，必须先于 bg1、bg2 执行
+    expect(sockets).toHaveLength(2);
+    expect(sockets[1]!.sent).toHaveLength(0);
+    finishWs(sockets[1]!, 0x01);
+    expect(sockets[1]!.sent[1]).toContain('正式段');
+
+    // 在 fg 完成前将 bg2 提升为非 background，下一轮应先跑 bg2 再跑 bg1
+    bg2 = false;
+    await pFg;
+
+    expect(sockets).toHaveLength(3);
+    finishWs(sockets[2]!, 0x02);
+    expect(sockets[2]!.sent[1]).toContain('预取二');
+    await pBg2;
+
+    expect(sockets).toHaveLength(4);
+    finishWs(sockets[3]!, 0x03);
+    expect(sockets[3]!.sent[1]).toContain('预取一');
+    await pBg1;
+
+    expect(order).toEqual(['fg', 'bg2', 'bg1']);
   });
 
   it('turn.end 前提前关闭抛出 EdgeError', async () => {

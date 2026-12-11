@@ -1,6 +1,6 @@
 // 语音服务门面：Edge 免费首选，豆包云端（3.0 → 2.0）备用，本机 sherpa-onnx 兜底。
 // - provider='doubao'（云端）且 edgeEnabled 时，朗读按 Edge → 豆包 3.0 → 豆包 2.0 → 本机顺序回退；
-//   Edge 失败后熔断 10 分钟并降级到豆包/本机，不计豆包额度；豆包失败或达上限时切下一级。
+//   Edge 连续 2 段失败后熔断 2 分钟并降级到豆包/本机，不计豆包额度；豆包失败或达上限时切下一级。
 // - 视频转写（transcribeSamples / ensureStt）仍固定走本机。
 import crypto from 'node:crypto';
 import {
@@ -61,8 +61,10 @@ const MAX_TEXT = 20_000;
 const AUDIO_CACHE = 80;
 const PREPARED_CACHE = 50;
 const TEST_SAMPLE_TEXT = '你好，语音服务已就绪。';
-/** Edge 失败后熔断时长（10 分钟内跳过 Edge，直接走豆包/本机） */
-export const EDGE_CIRCUIT_MS = 10 * 60 * 1000;
+/** Edge 连续失败后熔断时长（2 分钟内跳过 Edge，直接走豆包/本机） */
+export const EDGE_CIRCUIT_MS = 2 * 60 * 1000;
+/** Edge 连续失败多少段后触发熔断 */
+export const EDGE_CIRCUIT_FAILURES = 2;
 
 /** 简单的 LRU：Map 保持插入顺序，命中时挪到末尾 */
 function lruGet<K, V>(m: Map<K, V>, k: K): V | undefined {
@@ -167,8 +169,11 @@ export class Speech {
 
   private prepared = new Map<string, PreparedEntry>();
   private audio = new Map<string, Promise<Buffer>>();
+  private edgeAhead = new Map<string, { wanted: boolean; job: Promise<Buffer | null> }>();
+  private edgeFallback = new Set<string>();
   private cloudError: string | null = null;
   private edgeBlockedUntil = 0;
+  private edgeFailures = 0;
   private warnedReasons = new Set<string>();
 
   constructor(opts: SpeechOptions = {}) {
@@ -203,8 +208,17 @@ export class Speech {
     this.warnLog(`${prefix}（${detail}）`);
   }
 
+  private resetEdgeCircuit(): void {
+    this.edgeBlockedUntil = 0;
+    this.edgeFailures = 0;
+  }
+
   private recordEdgeFailure(err: unknown): void {
-    this.edgeBlockedUntil = this.nowFn() + EDGE_CIRCUIT_MS;
+    this.edgeFailures += 1;
+    if (this.edgeFailures >= EDGE_CIRCUIT_FAILURES) {
+      this.edgeBlockedUntil = this.nowFn() + EDGE_CIRCUIT_MS;
+      this.edgeFailures = 0;
+    }
     const msg = err instanceof Error ? err.message : String(err);
     const reasonKey = err instanceof EdgeError ? err.reasonKey : `edge:${msg.slice(0, 60)}`;
     this.warnOnce(reasonKey, msg, '[speech] Edge 朗读暂不可用，已回退');
@@ -310,7 +324,7 @@ export class Speech {
       this.cloudError = null;
     }
     if (patch.edgeEnabled === true || patch.edgeVoice !== undefined) {
-      this.edgeBlockedUntil = 0;
+      this.resetEdgeCircuit();
       for (const k of [...this.warnedReasons]) {
         if (k.startsWith('edge')) this.warnedReasons.delete(k);
       }
@@ -362,7 +376,7 @@ export class Speech {
             speed: settings.speed,
             pronunciation: settings.pronunciation,
           });
-          this.edgeBlockedUntil = 0;
+          this.resetEdgeCircuit();
           return { ok: true, provider: 'doubao', engine: 'edge' };
         } catch (e) {
           lastErr = e;
@@ -504,19 +518,80 @@ export class Speech {
       },
       PREPARED_CACHE,
     );
+    if (engine === 'edge') {
+      const prefix = `${id}:`;
+      for (const k of this.edgeFallback) {
+        if (k.startsWith(prefix)) {
+          this.audio.delete(k);
+          this.edgeFallback.delete(k);
+        } else if (!this.audio.has(k)) {
+          this.edgeFallback.delete(k);
+        }
+      }
+    }
     if (engine === 'local') {
       void this.local.loadTts(speed).catch(() => {}); // 提前加载本机模型（首次约 3 秒）
     }
     return { id, count: segs.length };
   }
 
-  /** 第 i 段的 WAV；id 过期或越界返回 null。顺带开始合成下一段，播完这段时下一段已经好了。 */
+  /** 第 i 段的音频；id 过期或越界返回 null。顺带开始合成下一段，播完这段时下一段已经好了。 */
   ttsAudio(id: string, i: number): Promise<Buffer> | null {
     const entry = lruGet(this.prepared, id);
     if (!entry || !Number.isInteger(i) || i < 0 || i >= entry.segs.length) return null;
     const cur = this.segment(id, entry, i);
-    if (i + 1 < entry.segs.length) void this.segment(id, entry, i + 1).catch(() => {});
+    if (i + 1 < entry.segs.length) this.lookahead(id, entry, i + 1);
     return cur;
+  }
+
+  /** 该段音频是否可由浏览器长期缓存（Edge 回退到豆包/本机得到的音频不缓存） */
+  ttsCacheable(id: string, i: number): boolean {
+    return !this.edgeFallback.has(`${id}:${i}`);
+  }
+
+  private async synthesizeEdge(
+    entry: PreparedEntry,
+    seg: SpeechSegment,
+    background?: () => boolean,
+  ): Promise<Buffer> {
+    const buf = await this.edge.synthesizeMp3(seg.text, {
+      voice: entry.edgeVoice,
+      speed: entry.speed,
+      pronunciation: entry.pronunciation,
+      ...(background ? { background } : {}),
+    });
+    this.edgeFailures = 0;
+    return buf;
+  }
+
+  private lookahead(id: string, entry: PreparedEntry, i: number): void {
+    if (entry.engine !== 'edge') {
+      void this.segment(id, entry, i).catch(() => {});
+      return;
+    }
+    const key = `${id}:${i}`;
+    if (this.audio.has(key) || this.edgeAhead.has(key) || this.nowFn() < this.edgeBlockedUntil) {
+      return;
+    }
+    const seg = entry.segs[i]!;
+    const ahead: { wanted: boolean; job: Promise<Buffer | null> } = {
+      wanted: false,
+      job: Promise.resolve(null),
+    };
+    ahead.job = this.synthesizeEdge(entry, seg, () => !ahead.wanted)
+      .then((buf) => {
+        if (!this.audio.has(key)) {
+          lruSet(this.audio, key, Promise.resolve(buf), AUDIO_CACHE);
+        }
+        return buf;
+      })
+      .catch(() => null)
+      .finally(() => {
+        if (this.edgeAhead.get(key) === ahead) {
+          this.edgeAhead.delete(key);
+        }
+      });
+    this.edgeAhead.set(key, ahead);
   }
 
   private segment(id: string, entry: PreparedEntry, i: number): Promise<Buffer> {
@@ -524,30 +599,32 @@ export class Speech {
     const hit = lruGet(this.audio, key);
     if (hit) return hit;
     const seg = entry.segs[i]!;
-    const job = this.synthesizeSegment(entry, seg);
+    const job = this.synthesizeSegment(entry, seg, key);
     job.catch(() => this.audio.delete(key)); // 失败的不缓存
     lruSet(this.audio, key, job, AUDIO_CACHE);
     return job;
   }
 
-  private async synthesizeSegment(entry: PreparedEntry, seg: SpeechSegment): Promise<Buffer> {
+  private async synthesizeSegment(entry: PreparedEntry, seg: SpeechSegment, key: string): Promise<Buffer> {
     if (entry.engine === 'local') {
       return this.local.synthesizeSegment(seg, entry.speed);
     }
 
     if (entry.engine === 'edge') {
+      const ahead = this.edgeAhead.get(key);
+      if (ahead) {
+        ahead.wanted = true;
+        const buf = await ahead.job;
+        if (buf) return buf;
+      }
       if (this.nowFn() >= this.edgeBlockedUntil) {
         try {
-          return await this.edge.synthesizeMp3(seg.text, {
-            voice: entry.edgeVoice,
-            speed: entry.speed,
-            pronunciation: entry.pronunciation,
-          });
+          return await this.synthesizeEdge(entry, seg);
         } catch (e) {
           this.recordEdgeFailure(e);
         }
       }
-      // Edge 失败或已熔断：同段依次尝试豆包 3.0 → 2.0 → 本机
+      // Edge 失败或已熔断：同段依次尝试豆包 3.0 → 2.0 → 本机，标记为回退音频
       const apiKey = this.getApiKey();
       if (apiKey) {
         const settings = this.settingsStore.get();
@@ -563,6 +640,7 @@ export class Speech {
               });
               this.usage.record('tts3', countTts3Chars(seg.text));
               this.cloudError = null;
+              this.edgeFallback.add(key);
               return res.wav;
             } catch (e) {
               this.recordCloudFailure(e);
@@ -576,6 +654,7 @@ export class Speech {
               });
               this.usage.record('tts2', countTts2Chars(seg.text));
               this.cloudError = null;
+              this.edgeFallback.add(key);
               return res.wav;
             } catch (e) {
               this.recordCloudFailure(e);
@@ -583,7 +662,9 @@ export class Speech {
           }
         }
       }
-      return this.local.synthesizeSegment(seg, entry.speed);
+      const wav = await this.local.synthesizeSegment(seg, entry.speed);
+      this.edgeFallback.add(key);
+      return wav;
     }
 
     const apiKey = this.getApiKey();

@@ -14,7 +14,12 @@ export const EDGE_SEC_MS_GEC_VERSION = `2-${EDGE_CHROMIUM_FULL_VERSION}`;
 export const EDGE_OUTPUT_FORMAT = 'audio-24khz-48kbitrate-mono-mp3';
 export const EDGE_TTS_MAX_SEG = 300;
 
-const DEFAULT_TIMEOUT_MS = 20_000;
+export const EDGE_TIMEOUT_RETRIES = 1;
+
+/** 单次请求多久没有任何进展（连上、收到帧）算超时。实测卡死的请求停在建立连接，正常长句总耗时可达 13 秒，所以不按总时长算 */
+const DEFAULT_TIMEOUT_MS = 10_000;
+/** 单次请求总时长上限，防止对端一直零星回帧 */
+const MAX_REQUEST_MS = 30_000;
 const MAX_CHUNK_UTF8_BYTES = 3000;
 const WIN_EPOCH = 11644473600;
 
@@ -565,6 +570,17 @@ export interface EdgeSynthesizeOptions {
   speed?: number;
   pronunciation?: readonly SpeechPronunciationRule[];
   timeoutMs?: number;
+  /** 每次选任务时求值，返回 true 表示后台预取（可给正式请求让路）；缺省为正式请求 */
+  background?: () => boolean;
+}
+
+interface EdgeQueueTask {
+  ssml: string;
+  timeoutMs: number;
+  background?: () => boolean;
+  retriesLeft: number;
+  resolve: (buf: Buffer) => void;
+  reject: (err: unknown) => void;
 }
 
 export class EdgeSpeech {
@@ -572,6 +588,8 @@ export class EdgeSpeech {
   private readonly timeoutMs: number;
   private readonly nowSec: () => number;
   private clockSkewSec = 0;
+  private queue: EdgeQueueTask[] = [];
+  private running = false;
 
   constructor(opts: EdgeSpeechOptions = {}) {
     this.createWs = opts.createWebSocket ?? defaultCreateWebSocket;
@@ -615,10 +633,62 @@ export class EdgeSpeech {
     const buffers: Buffer[] = [];
     for (const chunk of chunks) {
       const ssml = buildEdgeSsml(chunk, opts.voice, speed);
-      const mp3 = await this.synthesizeChunkWithRetry(ssml, timeoutMs);
+      const mp3 = await this.enqueueChunk(ssml, timeoutMs, opts.background);
       buffers.push(mp3);
     }
     return buffers.length === 1 ? buffers[0]! : Buffer.concat(buffers);
+  }
+
+  private enqueueChunk(ssml: string, timeoutMs: number, background?: () => boolean): Promise<Buffer> {
+    return new Promise<Buffer>((resolve, reject) => {
+      this.queue.push({
+        ssml,
+        timeoutMs,
+        background,
+        retriesLeft: EDGE_TIMEOUT_RETRIES,
+        resolve,
+        reject,
+      });
+      this.drainQueue();
+    });
+  }
+
+  private pickNextTask(): EdgeQueueTask | undefined {
+    if (this.queue.length === 0) return undefined;
+    let idx = this.queue.findIndex((t) => !t.background || !t.background());
+    if (idx < 0) idx = 0;
+    return this.queue.splice(idx, 1)[0];
+  }
+
+  private drainQueue(): void {
+    if (this.running) return;
+    this.running = true;
+    void this.runQueueLoop();
+  }
+
+  private async runQueueLoop(): Promise<void> {
+    try {
+      while (this.queue.length > 0) {
+        const task = this.pickNextTask();
+        if (!task) break;
+        try {
+          const buf = await this.synthesizeChunkWithRetry(task.ssml, task.timeoutMs);
+          task.resolve(buf);
+        } catch (err) {
+          if (err instanceof EdgeError && err.reasonKey === 'edge-timeout' && task.retriesLeft > 0) {
+            task.retriesLeft -= 1;
+            this.queue.unshift(task);
+          } else {
+            task.reject(err);
+          }
+        }
+      }
+    } finally {
+      this.running = false;
+      if (this.queue.length > 0) {
+        this.drainQueue();
+      }
+    }
   }
 
   private async synthesizeChunkWithRetry(ssml: string, timeoutMs: number): Promise<Buffer> {
@@ -662,7 +732,8 @@ export class EdgeSpeech {
       const finish = (err: Error | null, result?: Buffer) => {
         if (settled) return;
         settled = true;
-        clearTimeout(timer);
+        clearTimeout(idleTimer);
+        clearTimeout(totalTimer);
         try {
           if (err && ws?.terminate) ws.terminate();
           else ws?.close();
@@ -673,9 +744,10 @@ export class EdgeSpeech {
         else resolve(result!);
       };
 
-      const timer = setTimeout(() => {
-        finish(new EdgeError(`Edge 朗读超时（>${Math.round(timeoutMs / 1000)} 秒）`, { reasonKey: 'edge-timeout' }));
-      }, timeoutMs);
+      const onTimeout = (ms: number) =>
+        finish(new EdgeError(`Edge 朗读超时（>${Math.round(ms / 1000)} 秒）`, { reasonKey: 'edge-timeout' }));
+      const idleTimer = setTimeout(() => onTimeout(timeoutMs), timeoutMs);
+      const totalTimer = setTimeout(() => onTimeout(MAX_REQUEST_MS), MAX_REQUEST_MS);
 
       try {
         ws = this.createWs(url, headers);
@@ -686,6 +758,7 @@ export class EdgeSpeech {
 
       ws.on('open', () => {
         if (settled) return;
+        idleTimer.refresh();
         try {
           const ts = edgeDateString();
           ws.send(buildSpeechConfigFrame(ts));
@@ -709,6 +782,7 @@ export class EdgeSpeech {
 
       ws.on('message', (data, isBinary) => {
         if (settled) return;
+        idleTimer.refresh();
         try {
           if (!isBinary) {
             const text = typeof data === 'string' ? data : rawDataToBuffer(data).toString('utf8');

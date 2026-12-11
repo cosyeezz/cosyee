@@ -1259,13 +1259,15 @@ export function createHandler(deps: HttpDeps) {
       }
       const m = /^\/api\/tts\/([0-9a-f]{16})\/(\d+)$/.exec(p);
       if (method === 'GET' && m) {
-        const job = speech.ttsAudio(m[1]!, Number(m[2]));
+        const id = m[1]!;
+        const i = Number(m[2]);
+        const job = speech.ttsAudio(id, i);
         if (!job) throw new HttpError(404, '朗读内容已过期，请重新点击朗读');
         const audio = await job;
         res.writeHead(200, {
           'content-type': ttsAudioContentType(audio),
           'content-length': audio.length,
-          'cache-control': 'private, max-age=3600',
+          'cache-control': speech.ttsCacheable(id, i) ? 'private, max-age=3600' : 'no-store',
         });
         res.end(audio);
         return;
