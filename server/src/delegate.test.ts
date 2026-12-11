@@ -785,6 +785,88 @@ describe('DelegateJobs', () => {
     expect(s.finished[0]!.result).toContain('  第一步\n  \n  ---\n  \n  第二步');
   });
 
+  const userEvs = (evs: Json[]) => evs.filter((e) => e.type === 'user' && e.parent_tool_use_id && e.message?.content?.[0]?.type === 'text');
+  const userTexts = (evs: Json[]) => userEvs(evs).map((e) => ({ t: e.message.content[0].text, steer: e.steer }));
+
+  it('追加消息下发时发 user 事件：首条不发，steer 原文先于第二次 run，queue 入队不发、开跑才发', async () => {
+    const s = setup();
+    await s.bg();
+    const dlgId = s.jobs.list()[0]!.conversationId;
+    await until(() => s.calls.length === 1);
+    expect(userEvs(s.evs)).toHaveLength(0);
+
+    await s.tool('delegate_send', { conversation_id: dlgId, message: '换方向' }, 'toolu_2');
+    await until(() => s.calls.length === 2);
+    expect(userTexts(s.evs)).toEqual([{ t: '换方向', steer: true }]);
+    expect(userEvs(s.evs)[0].parent_tool_use_id).toBe('toolu_1');
+    expect(JSON.stringify(userEvs(s.evs)[0])).not.toContain(STEER_PREFIX);
+
+    await s.tool('delegate_send', { conversation_id: dlgId, message: '再做一步', mode: 'queue' }, 'toolu_3');
+    expect(userTexts(s.evs)).toHaveLength(1);
+    s.calls[1]!.finish('第一步');
+    await until(() => s.calls.length === 3);
+    expect(userTexts(s.evs)).toEqual([
+      { t: '换方向', steer: true },
+      { t: '再做一步', steer: false },
+    ]);
+    s.calls[2]!.finish('第二步');
+    await until(() => s.finished.length === 1);
+  });
+
+  it('相邻两条 steer 合并成一次后端调用，但各发一个 user 事件', async () => {
+    const s = setup({ steerWaitMs: 5000 });
+    await s.bg();
+    const dlgId = s.jobs.list()[0]!.conversationId;
+    await until(() => s.calls.length === 1);
+    s.calls[0]!.o.onUpdate?.({ sessionUpdate: 'tool_call', toolCallId: 'tc1', kind: 'execute', status: 'in_progress' });
+    await s.tool('delegate_send', { conversation_id: dlgId, message: '指令A' });
+    await s.tool('delegate_send', { conversation_id: dlgId, message: '指令B' });
+    await tick();
+    expect(userEvs(s.evs)).toHaveLength(0);
+    s.calls[0]!.o.onUpdate?.({ sessionUpdate: 'tool_call_update', toolCallId: 'tc1', status: 'completed' });
+    await until(() => s.calls.length === 2);
+    expect(s.calls[1]!.o.prompt).toBe(STEER_PREFIX + '指令A\n\n指令B');
+    expect(userTexts(s.evs)).toEqual([
+      { t: '指令A', steer: true },
+      { t: '指令B', steer: true },
+    ]);
+    s.calls[1]!.finish('ok');
+    await until(() => s.finished.length === 1);
+  });
+
+  it('已结束续接发 user 事件（非 steer）；job 已被回收时沿用原 toolUseId', async () => {
+    const idStore = new Map<string, DelegateIdRecord>();
+    const ids = {
+      saveId: async (id: string, rec: DelegateIdRecord) => void idStore.set(id, { ...rec }),
+      readId: async (id: string) => idStore.get(id) ?? null,
+    };
+    const s1 = setup({ ids });
+    await s1.bg('toolu_orig');
+    const id = s1.jobs.list()[0]!.conversationId;
+    await until(() => s1.calls.length === 1);
+    s1.calls[0]!.finish('ok');
+    await until(() => s1.finished.length === 1);
+    expect(idStore.get(id)!.toolUseId).toBe('toolu_orig');
+
+    // 内存里的 job 仍在：续接
+    await s1.tool('delegate_send', { conversation_id: id, message: '继续1' }, 'toolu_s1');
+    await until(() => s1.calls.length === 2);
+    expect(userTexts(s1.evs)).toEqual([{ t: '继续1', steer: false }]);
+    expect(userEvs(s1.evs)[0].parent_tool_use_id).toBe('toolu_orig');
+    s1.calls[1]!.finish('ok2');
+    await until(() => s1.finished.length === 2);
+
+    // 新实例（job 不在内存）：仍用原 toolUseId
+    const s2 = setup({ ids });
+    await s2.tool('delegate_send', { conversation_id: id, message: '继续2' }, 'toolu_s2');
+    await until(() => s2.calls.length === 1);
+    expect(s2.calls[0]!.o.prompt).toBe('继续2');
+    expect(userTexts(s2.evs)).toEqual([{ t: '继续2', steer: false }]);
+    expect(userEvs(s2.evs)[0].parent_tool_use_id).toBe('toolu_orig');
+    s2.calls[0]!.finish('ok3');
+    await until(() => s2.finished.length === 1);
+  });
+
   it('同一工作区名额满了就排队（不计时、可停止），空出名额自动开始', async () => {
     const s = setup({ limiter: new WorkspaceLimiter(1) });
     await s.bg('toolu_1');

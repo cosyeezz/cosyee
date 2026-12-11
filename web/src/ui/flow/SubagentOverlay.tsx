@@ -76,7 +76,7 @@ function OverlayPanel({
   const canStop = unfinished && !!job && !!onDelegateStop;
   const scrimRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLElement>(null);
-  const turns = useMemo(() => [run.turn], [run.turn]);
+  const turns = useMemo(() => [...(run.prevTurns ?? []), run.turn], [run.prevTurns, run.turn]);
   const toolUseId = run.toolUseId;
   const loadPrompt = useCallback(
     () => (sessionId && cwd ? api.subagentSystemPrompt(sessionId, toolUseId, cwd) : Promise.reject(new Error('no session'))),

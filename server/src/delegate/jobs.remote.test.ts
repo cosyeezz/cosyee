@@ -137,6 +137,53 @@ describe('DelegateJobs remote routing', () => {
     });
   });
 
+  it('remote steer 在本地也发 user 事件（原文，沿用原 toolUseId）', async () => {
+    setRemoteAgentsProvider(() => [makeRemoteAgent('mac-mini')]);
+    const prompts: string[] = [];
+    const remoteBackend = makeBackend('remote', (o) => {
+      prompts.push(o.prompt);
+      o.onSession?.('remote-sess-1', 'mac-mini');
+      if (prompts.length === 1) {
+        return new Promise<BackendResult>((_, reject) => o.signal.addEventListener('abort', () => reject(new Error('已取消'))));
+      }
+      return Promise.resolve({ stopReason: 'end_turn', response: '好了', sessionId: 'remote-sess-1', accountId: 'mac-mini', toolCalls: 0 });
+    });
+    const localBackend = makeBackend('claude', async () => {
+      throw new Error('should not call local backend');
+    });
+    const events: Json[] = [];
+    const finished: DelegateNotification[] = [];
+    const savedIds = new Map<string, DelegateIdRecord>();
+    const jobs = new DelegateJobs({
+      git: noGit,
+      limiter: new WorkspaceLimiter(),
+      onEvents: (evs) => events.push(...evs),
+      onFinish: (n) => finished.push(n),
+      ids: { saveId: async (id, rec) => void savedIds.set(id, rec), readId: async (id) => savedIds.get(id) ?? null },
+    });
+    const ctx: DelegateCtx = {
+      cwd: '/work/a',
+      backend: localBackend,
+      backendFor: (id) => (id === 'remote' ? remoteBackend : id === 'claude' ? localBackend : null),
+      agents: { configDir: '', cwd: '', disabled: [] },
+      route: (agentName) =>
+        agentName === 'mac-mini' ? { backend: remoteBackend, accountId: 'mac-mini', defaults: { model: null, effort: null } } : null,
+    };
+    const res = await jobs.callTool('delegate', { description: 'x', prompt: '开始', agent: 'mac-mini' }, ctx, 'tu_r', new AbortController().signal);
+    const convId = extractConvId(res);
+    await waitUntil(() => prompts.length === 1);
+    expect(events.filter((e) => e.type === 'user')).toHaveLength(0);
+    await jobs.callTool('delegate_send', { conversation_id: convId, message: '改成这样' }, ctx, 'tu_s', new AbortController().signal);
+    await waitUntil(() => finished.length === 1);
+    const users = events.filter((e) => e.type === 'user');
+    expect(users).toHaveLength(1);
+    expect(users[0]).toMatchObject({
+      parent_tool_use_id: 'tu_r',
+      steer: true,
+      message: { role: 'user', content: [{ type: 'text', text: '改成这样' }] },
+    });
+  });
+
   it('skips quota recording, account switching, pre-resume account check, and fallbackRoute for remote', async () => {
     setRemoteAgentsProvider(() => [makeRemoteAgent('mac-mini')]);
 

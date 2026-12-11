@@ -878,6 +878,8 @@ interface QItem {
   initial?: boolean;
   /** 宿主自动压缩的内部轮次：handoff = 交接笔记轮（回答不进 responses），resume = 压缩后续接轮 */
   compact?: 'handoff' | 'resume';
+  /** delegate_send 追加的消息：真正下发时给前端/记录发一条 user 事件（原文） */
+  visible?: boolean;
 }
 
 interface Job {
@@ -1981,6 +1983,7 @@ export class DelegateJobs {
         agent: chosen.name,
         cwd: jobCtx.cwd,
         createdAt: this.now(),
+        ...(toolUseId ? { toolUseId } : {}),
       });
       job = this.create(jobCtx, toolUseId, description, id, chosen);
       job.cwdExplicit = !!requestedCwd;
@@ -2058,14 +2061,14 @@ export class DelegateJobs {
     if (ctx.readOnly && !this.isConversationAllowedInPlanMode(ctx, job, rec)) return toolError(planModeErr(ctx));
     let target = job;
     if (!target) {
-      target = this.create(ctx, toolUseId, 'continue', cid, this.resolveRecordedAgent(ctx, rec?.agent));
+      target = this.create(ctx, rec?.toolUseId ?? toolUseId, 'continue', cid, this.resolveRecordedAgent(ctx, rec?.agent));
     } else if (target.restored) {
       target.agent = this.resolveRecordedAgent(ctx, rec?.agent ?? target.agent.name);
       target.restored = false;
       target.progress = this.mkProgress(target.toolUseId, '');
     }
     this.addAlias(target, toolUseId);
-    this.start(target, a.message, ctx, { background: true });
+    this.start(target, a.message, ctx, { background: true, userVisible: true });
     return toolText(
       `Continuing the delegate conversation in the background. A <delegate-notification> with a result_id ` +
         `arrives automatically when it finishes; do not poll.\n${foot}`,
@@ -2159,6 +2162,7 @@ export class DelegateJobs {
       agent: cur?.agent ?? job.agent.name,
       cwd: cur?.cwd ?? job.ctx?.cwd ?? '',
       createdAt: cur?.createdAt ?? job.startedAt,
+      ...((cur?.toolUseId ?? job.toolUseId) ? { toolUseId: cur?.toolUseId ?? job.toolUseId } : {}),
     };
     this.saveIdRecord(job.conversationId, next);
     return next;
@@ -2194,11 +2198,12 @@ export class DelegateJobs {
   ): void {
     if (!backendSessionId) return;
     const effBackend = backendId ?? job.ctx?.backend.id ?? 'agy';
-    const cur = this.idMap.get(job.conversationId) ?? {
+    const cur: DelegateIdRecord = this.idMap.get(job.conversationId) ?? {
       backend: effBackend,
       agent: job.agent.name,
       cwd: job.ctx?.cwd ?? '',
       createdAt: job.startedAt,
+      ...(job.toolUseId ? { toolUseId: job.toolUseId } : {}),
     };
     const nextAcc = accountId && cur.accountId !== accountId ? accountId : undefined;
     const nextBackend = !cur.sessionId && backendId && cur.backend !== backendId ? backendId : undefined;
@@ -2318,6 +2323,8 @@ export class DelegateJobs {
       initialState?: 'running' | 'resuming';
       attach?: boolean;
       routed?: DelegateRouteChoice | null;
+      /** 续接消息（delegate_send）：首条也作为用户消息显示 */
+      userVisible?: boolean;
     },
   ): Gen {
     const jobId = job.toolUseId || job.conversationId;
@@ -2376,7 +2383,7 @@ export class DelegateJobs {
     job.queuedForSlot = false;
     job.drainPendingCancel = false;
     job.drainCancelScheduled = false;
-    job.queue = [{ text: prompt, steer: false, initial: true }];
+    job.queue = [{ text: prompt, steer: false, initial: true, ...(o.userVisible ? { visible: true } : {}) }];
     this.clearTimers(job);
     // 新会话在接到委派时即固定路线并立即上报（排队等名额前），之后设置改动不影响已派出的委派
     if (isNewSession && job.toolUseId && !this.disposed) {
@@ -2769,13 +2776,13 @@ export class DelegateJobs {
   }
 
   /** 取下一条要发的 prompt：相邻的 steer 追加合并成一条并加前缀 */
-  private nextItem(job: Job): { text: string; compact?: 'handoff' | 'resume' } | null {
+  private nextItem(job: Job): { text: string; compact?: 'handoff' | 'resume'; parts: QItem[] } | null {
     const first = job.queue.shift();
     if (!first) return null;
-    if (!first.steer) return { text: first.text, ...(first.compact ? { compact: first.compact } : {}) };
-    const parts = [first.text];
-    while (job.queue[0]?.steer) parts.push(job.queue.shift()!.text);
-    return { text: STEER_PREFIX + parts.join('\n\n') };
+    if (!first.steer) return { text: first.text, parts: [first], ...(first.compact ? { compact: first.compact } : {}) };
+    const items = [first];
+    while (job.queue[0]?.steer) items.push(job.queue.shift()!);
+    return { text: STEER_PREFIX + items.map((i) => i.text).join('\n\n'), parts: items };
   }
 
   private fireSteer(job: Job): void {
@@ -2996,6 +3003,7 @@ export class DelegateJobs {
       agent: rec?.agent ?? job.agent.name,
       cwd: rec?.cwd ?? ctx.cwd,
       createdAt: rec?.createdAt ?? job.startedAt,
+      ...((rec?.toolUseId ?? job.toolUseId) ? { toolUseId: rec?.toolUseId ?? job.toolUseId } : {}),
     };
     this.saveIdRecord(job.conversationId, updated);
     this.transferSlot(job, backendId, toAccountId, group, ctx);
@@ -3068,6 +3076,18 @@ export class DelegateJobs {
         backendPrompt = injectSkills(backendPrompt, job.skills);
       }
       firstInRun = false;
+      // 追加消息真正下发时才发用户事件（原文，不带前缀/上下文）；steer 合并的每条各发一个
+      if (job.toolUseId && !this.disposed) {
+        const userEvs = item.parts
+          .filter((p) => p.visible)
+          .map((p) => ({
+            type: 'user',
+            parent_tool_use_id: job.toolUseId,
+            steer: p.steer,
+            message: { role: 'user', content: [{ type: 'text', text: p.text }] },
+          }));
+        if (userEvs.length) this.o.onEvents?.(userEvs);
+      }
 
       job.turnText = '';
       job.tail = '';
@@ -4384,7 +4404,7 @@ export class DelegateJobs {
     // 控制器已被停止（旧一代还没退出、新一代还没开始）：没有能打断的一轮，只能排队
     const canSteer = mode === 'steer' && !job.compacting && !!job.cur && !job.cur.signal.aborted && !!this.idMap.get(job.conversationId)?.sessionId;
     if (!canSteer) {
-      job.queue.push({ text, steer: false });
+      job.queue.push({ text, steer: false, visible: true });
       this.schedulePersist(false);
       this.changed();
       return 'queue';
@@ -4392,7 +4412,7 @@ export class DelegateJobs {
     // 还没发出去的首条 prompt 始终排第一
     let i = job.queue[0]?.initial ? 1 : 0;
     while (job.queue[i]?.steer) i++;
-    job.queue.splice(i, 0, { text, steer: true });
+    job.queue.splice(i, 0, { text, steer: true, visible: true });
     if (job.inProgressTools.size === 0) {
       this.fireSteer(job);
     } else if (!job.pendingSteer) {

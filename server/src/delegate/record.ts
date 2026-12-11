@@ -95,6 +95,8 @@ export interface DelegateIdRecord {
   agent: string;
   cwd: string;
   createdAt: number;
+  /** 原始委派的 toolUseId：job 被回收后续接沿用它，记录仍写原 <toolUseId>.jsonl；旧记录缺失 */
+  toolUseId?: string;
 }
 
 export interface PersistedJob {
@@ -436,7 +438,7 @@ export class DelegateRecorder {
       else if (e.type === 'assistant' || e.type === 'user') {
         this.closeBlock(r);
         r.msg = null;
-        this.append(r, { type: e.type, message: e.message, ...(e.type === 'assistant' && r.effort ? { effort: r.effort } : {}) });
+        this.append(r, { type: e.type, message: e.message, ...(e.type === 'user' && typeof e.steer === 'boolean' ? { steer: e.steer } : {}), ...(e.type === 'assistant' && r.effort ? { effort: r.effort } : {}) });
       }
     }
   }
@@ -587,6 +589,7 @@ export class DelegateRecorder {
         agent: raw.agent,
         cwd: raw.cwd,
         createdAt: raw.createdAt,
+        ...(typeof raw.toolUseId === 'string' && raw.toolUseId ? { toolUseId: raw.toolUseId } : {}),
       };
     } catch {
       return null;

@@ -290,7 +290,11 @@ function processEntries(
           break;
         }
         if (sub) {
-          if (!ctx.cur && text.trim()) openTurn(ctx, text, at);
+          // 首条 user 文本开首轮；之后的 user 文本（delegate_send 追加的消息）开新一轮，steer 标记沿用记录里的字段
+          if (text.trim()) {
+            if (!ctx.cur) openTurn(ctx, text, at);
+            else openTurn(ctx, text, at, raw.steer === true ? { steer: true } : undefined);
+          }
           break;
         }
         if (
@@ -443,7 +447,10 @@ export function prependFromHistory(
 }
 
 export interface SubagentHistory {
+  /** 末轮 */
   turn: Turn;
+  /** 末轮之前的各轮（delegate_send 追加消息开的新轮）；只有一轮时没有 */
+  prevTurns?: Turn[];
   cache?: CachePoint[];
   contextWindow?: number;
 }
@@ -451,10 +458,16 @@ export interface SubagentHistory {
 /** 子代理 jsonl 条目 → 轮次 + 用量（含 assistant usage 与 cosyee_usage） */
 export function buildSubagentHistory(entries: unknown[], opts: { title: string; toolUseId: string; running?: boolean }): SubagentHistory {
   const ctx = processEntries(entries, true, opts.running === true);
-  const t = ctx.turns[0] ?? makeTurn(0, '', 0);
-  const turn: Turn = { ...t, id: `sub-${opts.toolUseId}`, userText: t.userText || opts.title };
+  const all = ctx.turns.length ? ctx.turns : [makeTurn(0, '', 0)];
+  // 首轮 id 保持 sub-<toolUseId>；后续轮 id 为 sub-<toolUseId>-<下标>
+  const turns = all.map((t, i): Turn => {
+    const id = i === 0 ? `sub-${opts.toolUseId}` : `sub-${opts.toolUseId}-${i}`;
+    return i === 0 ? { ...t, id, userText: t.userText || opts.title } : { ...t, id };
+  });
+  const turn = turns[turns.length - 1]!;
   return {
     turn,
+    ...(turns.length > 1 ? { prevTurns: turns.slice(0, -1) } : {}),
     ...(ctx.meta.cache?.length ? { cache: ctx.meta.cache } : {}),
     ...(ctx.contextWindow !== undefined ? { contextWindow: ctx.contextWindow } : {}),
   };

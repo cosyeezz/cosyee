@@ -271,3 +271,25 @@ describe('SessionDock 子代理行：委派的停止按钮', () => {
     expect(onStop).toHaveBeenCalledWith('P');
   });
 });
+
+describe('SubagentOverlay：追加消息的多轮', () => {
+  it('prevTurns + 末轮：每一轮的用户气泡都显示，末轮没有步骤时无记录提示只看末轮', () => {
+    const r = run({
+      status: 'done',
+      prevTurns: [
+        turn({ id: 'sub-D', userText: '拆组件', status: 'done', answer: '拆好了', endedAt: 2 }),
+        turn({ id: 'sub-D-1', userText: '再加个测试', steer: true, status: 'done', answer: '测试加好了', endedAt: 3 }),
+      ],
+      turn: turn({ id: 'sub-D-2', userText: '最后改下文案', status: 'done', answer: '文案改完了', endedAt: 4 }),
+    });
+    mount(<SubagentOverlay run={r} onClose={() => {}} />);
+    const text = document.body.textContent ?? '';
+    for (const t of ['拆组件', '再加个测试', '最后改下文案', '文案改完了']) expect(text).toContain(t);
+    expect(text.indexOf('拆组件')).toBeLessThan(text.indexOf('再加个测试'));
+    expect(text.indexOf('再加个测试')).toBeLessThan(text.indexOf('最后改下文案'));
+    expect(q('.cz-flow__no-record')?.textContent).toBe('没有其它执行过程');
+    // 末轮有步骤时不再提示
+    mount(<SubagentOverlay run={{ ...r, turn: { ...r.turn, steps: [{ kind: 'text', text: '过程' }] } }} onClose={() => {}} />);
+    expect(q('.cz-flow__no-record')).toBeNull();
+  });
+});

@@ -162,26 +162,82 @@ function fullness(t: Turn, withAnswer: boolean): [number, number] {
  * 服务端的过程记录是否比页面上的更全。页面中途刷新 / 重新加载历史后，之前的过程只在记录里；
  * 从头看到尾的委派页面上至少和记录一样全，直接用实时的（逐字流式）。
  */
-export function recordFuller(run: SubagentRun, rec: Turn): boolean {
+export function recordFuller(run: SubagentRun, rec: Turn, recPrev?: readonly Turn[]): boolean {
+  const pagePrev = run.prevTurns ?? [];
+  const prev = recPrev ?? [];
+  // 记录里的轮数不同：多于页面（页面漏了追加的消息）以记录为准；少于页面（记录还没写到）不采用
+  if (prev.length !== pagePrev.length) return prev.length > pagePrev.length;
+  if (prev.some((p, i) => prevFuller(pagePrev[i]!, p))) return true;
+  return lastFuller(run, rec);
+}
+
+/** 末轮：记录的比页面上的更全 */
+function lastFuller(run: SubagentRun, rec: Turn): boolean {
   const [a, b] = [fullness(rec, run.status === 'running'), fullness(run.turn, run.status === 'running')];
   return a[0] > b[0] || (a[0] === b[0] && a[1] > b[1]);
+}
+
+/** 已收尾的旧轮：记录里的比页面上的更全（比步骤数，再比文字量；旧轮没有流式答案） */
+function prevFuller(page: Turn, rec: Turn): boolean {
+  const [a, b] = [fullness(rec, true), fullness(page, true)];
+  return a[0] > b[0] || (a[0] === b[0] && a[1] > b[1]);
+}
+
+/**
+ * 记录里的轮数比页面多（页面漏了追加消息开的新轮，例如中途刷新）：各轮以记录为准，
+ * 只保留首轮页面上的任务文字（来自 tool_use 的 prompt）；末轮按委派状态落定（出错保留页面的错误原因）。
+ */
+function withMoreTurns(
+  run: SubagentRun,
+  rec: Turn,
+  recPrev: readonly Turn[],
+  extra?: { cache?: readonly CachePoint[]; contextWindow?: number },
+): SubagentRun {
+  const all = [...recPrev, rec];
+  const firstText = (run.prevTurns?.[0] ?? run.turn).userText;
+  all[0] = { ...all[0]!, userText: firstText || all[0]!.userText };
+  if (run.status === 'error') {
+    const last = all[all.length - 1]!;
+    all[all.length - 1] = { ...last, status: 'error', ...(run.turn.endedAt !== undefined ? { endedAt: run.turn.endedAt } : {}), ...(run.turn.reason !== undefined ? { reason: run.turn.reason } : {}) };
+  }
+  const mergedCache = extra?.cache?.length ? mergeCachePoints(extra.cache, run.cache) : run.cache;
+  const contextWindow = run.contextWindow ?? extra?.contextWindow;
+  return {
+    ...run,
+    ...(mergedCache ? { cache: mergedCache } : {}),
+    ...(contextWindow !== undefined ? { contextWindow } : {}),
+    turn: all[all.length - 1]!,
+    prevTurns: all.slice(0, -1),
+  };
 }
 
 /** 用过程记录补全委派子代理：补步骤、正在写的文字、最终结果与历史用量；状态、任务文字仍以页面上的为准 */
 export function withRecord(
   run: SubagentRun,
   rec: Turn,
-  extra?: { cache?: readonly CachePoint[]; contextWindow?: number },
+  extra?: { cache?: readonly CachePoint[]; contextWindow?: number; prevTurns?: readonly Turn[] },
 ): SubagentRun {
-  const fuller = recordFuller(run, rec);
-  const answer = run.status === 'running' ? (fuller ? rec.answer : run.turn.answer) : finalAnswer(run, rec.answer);
+  const recPrev = extra?.prevTurns ?? [];
+  const pagePrev = run.prevTurns ?? [];
+  if (recPrev.length > pagePrev.length) return withMoreTurns(run, rec, recPrev, extra);
+  // 记录轮数少于页面（记录还没写到新一轮）：只看页面已有的各轮，末轮不动
+  const sameCount = recPrev.length === pagePrev.length;
+  const fuller = sameCount && lastFuller(run, rec);
+  // 旧轮（已收尾）：记录更全的换成记录的，保留页面上的任务文字 / 标记
+  let prevTurns = run.prevTurns;
+  if (prevTurns && sameCount && recPrev.some((p, i) => prevFuller(prevTurns![i]!, p))) {
+    prevTurns = prevTurns.map((t, i) => (prevFuller(t, recPrev[i]!) ? { ...t, steps: recPrev[i]!.steps, answer: recPrev[i]!.answer } : t));
+  }
+  const prevChanged = prevTurns !== run.prevTurns;
+  const answer = !sameCount ? run.turn.answer : run.status === 'running' ? (fuller ? rec.answer : run.turn.answer) : finalAnswer(run, rec.answer);
   const mergedCache = extra?.cache?.length ? mergeCachePoints(extra.cache, run.cache) : run.cache;
   const cacheChanged = mergedCache !== run.cache;
   const contextWindow = run.contextWindow ?? extra?.contextWindow;
   const winChanged = contextWindow !== run.contextWindow;
-  if (!fuller && answer === run.turn.answer && !cacheChanged && !winChanged) return run;
+  if (!fuller && !prevChanged && answer === run.turn.answer && !cacheChanged && !winChanged) return run;
   return {
     ...run,
+    ...(prevChanged && prevTurns ? { prevTurns } : {}),
     ...(cacheChanged && mergedCache ? { cache: mergedCache } : {}),
     ...(winChanged && contextWindow !== undefined ? { contextWindow } : {}),
     ...(fuller || answer !== run.turn.answer ? { turn: { ...run.turn, ...(fuller ? { steps: rec.steps } : {}), answer } } : {}),

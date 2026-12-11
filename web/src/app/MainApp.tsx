@@ -2895,12 +2895,13 @@ export function MainApp() {
     api.subagent(sel.id, liveRun.toolUseId, sel.cwd)
       .then(({ entries }) => {
         if (!alive) return;
-        const hist = subagentHistoryFromHistory(entries, { title: liveRun.title, toolUseId: liveRun.toolUseId });
+        const hist = subagentHistoryFromHistory(entries, { title: liveRun.title, toolUseId: liveRun.toolUseId, running: liveRun.status === 'running' });
         const model = subagentModelFromHistory(entries) ?? liveRun.model;
         const effort = subagentEffortFromHistory(entries) ?? liveRun.effort;
         setLoadedSub({
           ...liveRun,
           turn: hist.turn,
+          ...(hist.prevTurns ? { prevTurns: hist.prevTurns } : {}),
           ...(hist.cache ? { cache: hist.cache } : {}),
           ...(hist.contextWindow !== undefined ? { contextWindow: hist.contextWindow } : {}),
           ...(model ? { model } : {}),
@@ -2917,6 +2918,7 @@ export function MainApp() {
   const [delegateRec, setDelegateRec] = useState<{
     id: string;
     turn: Turn;
+    prevTurns?: Turn[];
     cache?: CachePoint[];
     contextWindow?: number;
     model?: string;
@@ -2941,17 +2943,18 @@ export function MainApp() {
         .then(({ entries }) => {
           const run = liveRunRef.current;
           if (!alive || run?.toolUseId !== recId) return;
-          const hist = subagentHistoryFromHistory(entries, { title: run.title, toolUseId: recId });
+          const hist = subagentHistoryFromHistory(entries, { title: run.title, toolUseId: recId, running: run.status === 'running' });
           setDelegateRec({
             id: recId,
             turn: hist.turn,
+            prevTurns: hist.prevTurns,
             cache: hist.cache,
             contextWindow: hist.contextWindow,
             model: subagentModelFromHistory(entries),
             effort: subagentEffortFromHistory(entries),
             route: delegateRouteFromHistory(entries),
           });
-          if (run.status === 'running' && recordFuller(run, hist.turn)) {
+          if (run.status === 'running' && recordFuller(run, hist.turn, hist.prevTurns)) {
             if (isPageVisible()) timer = setTimeout(load, 1500);
             else paused = true;
           }
@@ -2983,7 +2986,7 @@ export function MainApp() {
   const overlayRun = useMemo(() => {
     if (loadedSub && liveRun && loadedSub.toolUseId === liveRun.toolUseId) return loadedSub;
     if (!liveRun || delegateRec?.id !== liveRun.toolUseId) return liveRun;
-    const run = withRecord(liveRun, delegateRec.turn, { cache: delegateRec.cache, contextWindow: delegateRec.contextWindow });
+    const run = withRecord(liveRun, delegateRec.turn, { cache: delegateRec.cache, contextWindow: delegateRec.contextWindow, prevTurns: delegateRec.prevTurns });
     const model = run.model ?? delegateRec.model;
     const effort = run.effort ?? delegateRec.effort;
     const route = run.route ?? delegateRec.route;
