@@ -142,7 +142,7 @@ public class WinHelperHost {
     private ITaskbarList taskbar;
     private WinEventDelegate callback;
     private uint pid;
-    private IntPtr main, previousForeground, lastExternalForeground, earlierExternalForeground;
+    private IntPtr main, revealed, previousForeground, lastExternalForeground, earlierExternalForeground;
     private bool background = true;
     private System.Windows.Forms.Timer minimizeTimer;
 
@@ -342,16 +342,57 @@ public class WinHelperHost {
         return failures;
     }
 
+    private bool OwnerChainContains(IntPtr hwnd, IntPtr target) {
+        if (hwnd == IntPtr.Zero || target == IntPtr.Zero) return false;
+        IntPtr cur = hwnd;
+        for (int i = 0; i < 16 && cur != IntPtr.Zero; i++) {
+            if (cur == target) return true;
+            IntPtr owner = GetWindow(cur, 4);
+            if (owner == cur) break;
+            cur = owner;
+        }
+        return false;
+    }
+
+    private bool ShouldSuppress(IntPtr hwnd) {
+        if (background) return true;
+        if (OwnerChainContains(hwnd, revealed)) return false;
+        IntPtr cur = hwnd;
+        for (int i = 0; i < 16 && cur != IntPtr.Zero; i++) {
+            if (excluded.Contains(cur) || hidden.ContainsKey(cur)) return true;
+            IntPtr owner = GetWindow(cur, 4);
+            if (owner == cur) break;
+            cur = owner;
+        }
+        RECT rect;
+        if (GetWindowRect(hwnd, out rect)) {
+            var vs = SystemInformation.VirtualScreen;
+            bool intersects = rect.Right > vs.Left && rect.Left < vs.Right &&
+                              rect.Bottom > vs.Top && rect.Top < vs.Bottom;
+            if (!intersects) return true;
+        }
+        return false;
+    }
+
     private void OnWinEvent(IntPtr hook, uint type, IntPtr hwnd, int obj, int child, uint thread, uint eventTime) {
         if (pid == 0 || hwnd == IntPtr.Zero || obj != OBJID_WINDOW || child != 0) return;
         if (type == EVENT_OBJECT_DESTROY) {
             // The HWND can already be invalid by the time the out-of-context callback runs.
             hidden.Remove(hwnd);
             excluded.Remove(hwnd);
-            if (hwnd == main) {
+            bool wasMain = (hwnd == main);
+            bool wasRevealed = (hwnd == revealed);
+            if (wasMain) {
                 main = IntPtr.Zero;
-                background = true;
+                if (wasRevealed) {
+                    revealed = IntPtr.Zero;
+                    background = true;
+                }
                 Emit(Data("event", "mainClosed", "pid", pid, "hwnd", hwnd.ToInt64()));
+            } else if (wasRevealed) {
+                revealed = IntPtr.Zero;
+                background = true;
+                Emit(Data("event", "revealedClosed", "pid", pid, "hwnd", hwnd.ToInt64()));
             }
             return;
         }
@@ -363,8 +404,10 @@ public class WinHelperHost {
                 }
                 return;
             }
-            if (!background && !excluded.Contains(hwnd)) return;
-            IntPtr before = IsWindow(lastExternalForeground) ? lastExternalForeground : earlierExternalForeground;
+            if (!ShouldSuppress(hwnd)) return;
+            IntPtr before = (!background && revealed != IntPtr.Zero && IsWindow(revealed))
+                ? revealed
+                : (IsWindow(lastExternalForeground) ? lastExternalForeground : earlierExternalForeground);
             bool current = GetForegroundWindow() == hwnd;
             if (current && !hidden.ContainsKey(hwnd)) HideWindow(hwnd);
             bool restored = !current ? GetForegroundWindow() == before : RestoreFocus(before);
@@ -380,7 +423,7 @@ public class WinHelperHost {
         }
         if (!IsManagedWindow(hwnd)) return;
 
-        if (type == EVENT_OBJECT_SHOW && IsWindowVisible(hwnd) && (background || excluded.Contains(hwnd))) {
+        if (type == EVENT_OBJECT_SHOW && IsWindowVisible(hwnd) && ShouldSuppress(hwnd)) {
             RECT rect;
             GetWindowRect(hwnd, out rect);
             bool applied = HideWindow(hwnd);
@@ -390,26 +433,28 @@ public class WinHelperHost {
                 "height", rect.Bottom - rect.Top, "hidden", applied,
                 "elapsedMs", unchecked(GetTickCount() - eventTime)));
         }
-        if (type == EVENT_SYSTEM_MINIMIZESTART && hwnd == main && !background) {
+        if (type == EVENT_SYSTEM_MINIMIZESTART && hwnd == revealed && !background) {
+            IntPtr targetHwnd = hwnd;
             background = true;
+            revealed = IntPtr.Zero;
             if (minimizeTimer != null) minimizeTimer.Dispose();
             minimizeTimer = new System.Windows.Forms.Timer { Interval = 100 };
             minimizeTimer.Tick += (sender, args) => {
                 minimizeTimer.Stop();
-                if (background && IsManagedWindow(hwnd) && main == hwnd) {
+                if (background && IsManagedWindow(targetHwnd)) {
                     HideAll();
                     var focused = GetForegroundWindow();
-                    if ((focused == IntPtr.Zero || focused == hwnd) && previousForeground != IntPtr.Zero)
+                    if ((focused == IntPtr.Zero || focused == targetHwnd) && previousForeground != IntPtr.Zero)
                         RestoreFocus(previousForeground);
-                    if (IsIconic(hwnd)) {
+                    if (IsIconic(targetHwnd)) {
                         // Restore rendering without exposing the window.
-                        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                        HideWindow(hwnd);
+                        ShowWindow(targetHwnd, SW_SHOWNOACTIVATE);
+                        HideWindow(targetHwnd);
                     }
                 }
             };
             minimizeTimer.Start();
-            Emit(Data("event", "minimized", "pid", pid, "hwnd", hwnd.ToInt64()));
+            Emit(Data("event", "minimized", "pid", pid, "hwnd", targetHwnd.ToInt64()));
         }
     }
 
@@ -439,6 +484,7 @@ public class WinHelperHost {
             }
             FindMain();
             background = true;
+            revealed = IntPtr.Zero;
             return Data("pid", pid, "mainHwnd", main.ToInt64(), "hideFailures", HideAll());
         }
 
@@ -463,7 +509,7 @@ public class WinHelperHost {
                     "iconic", IsIconic(hwnd), "excluded", excluded.Contains(hwnd)));
             }
             return Data("pid", pid, "mode", background ? "background" : "foreground", "mainHwnd", main.ToInt64(),
-                "fgHwnd", GetForegroundWindow().ToInt64(), "windows", windows, "showEvents", shows.ToArray());
+                "revealedHwnd", revealed.ToInt64(), "fgHwnd", GetForegroundWindow().ToInt64(), "windows", windows, "showEvents", shows.ToArray());
         }
         if (pid == 0) throw new InvalidOperationException("manage must be called first");
 
@@ -474,6 +520,7 @@ public class WinHelperHost {
             if (IsManagedWindow(focused) && !RestoreFocus(restore) && IsManagedWindow(GetForegroundWindow()))
                 Activate(restore, "alt");
             background = true;
+            revealed = IntPtr.Zero;
             var failures = HideAll();
             return Data("hideFailures", failures, "fgHwnd", GetForegroundWindow().ToInt64(), "elapsedMs", timer.Elapsed.TotalMilliseconds);
         }
@@ -484,20 +531,27 @@ public class WinHelperHost {
             if (!HideWindow(target)) throw new InvalidOperationException("could not hide HWND");
             excluded.Add(target);
             if (target == main) main = IntPtr.Zero;
+            if (target == revealed) {
+                revealed = IntPtr.Zero;
+                background = true;
+            }
             return Data("hwnd", target.ToInt64());
         }
 
         if (cmd == "front") {
+            bool allowExcluded = request.ContainsKey("allowExcluded") && Convert.ToBoolean(request["allowExcluded"]);
             if (target == IntPtr.Zero) {
                 FindMain();
                 target = main;
             }
-            if (!IsManagedWindow(target) || excluded.Contains(target)) throw new ArgumentException("no eligible main HWND");
+            if (!IsManagedWindow(target) || (!allowExcluded && excluded.Contains(target))) throw new ArgumentException("no eligible main HWND");
             string[] methods = { "setfg", "attach", "alt", "topmost" };
             var attempts = new List<Dictionary<string, object>>();
             IntPtr before = GetForegroundWindow();
             if (!IsManagedWindow(before) && before != IntPtr.Zero) previousForeground = before;
-            main = target;
+            IntPtr previousRevealed = (!background && revealed != IntPtr.Zero && revealed != target) ? revealed : IntPtr.Zero;
+            if (!excluded.Contains(target)) main = target;
+            revealed = target;
             background = false;
             var total = Stopwatch.StartNew();
             RevealWindow(target);
@@ -506,6 +560,14 @@ public class WinHelperHost {
                 bool success = Activate(target, method);
                 attempts.Add(Data("method", method, "foregroundOk", success, "elapsedMs", timer.Elapsed.TotalMilliseconds));
                 if (success) break;
+            }
+            if (previousRevealed != IntPtr.Zero) {
+                foreach (IntPtr win in VisibleWindows()) {
+                    if (win == target) continue;
+                    if (win == previousRevealed || OwnerChainContains(win, previousRevealed)) {
+                        HideWindow(win);
+                    }
+                }
             }
             return Data("hwnd", target.ToInt64(), "fgHwnd", GetForegroundWindow().ToInt64(),
                 "foregroundOk", GetForegroundWindow() == target, "attempts", attempts, "elapsedMs", total.Elapsed.TotalMilliseconds);

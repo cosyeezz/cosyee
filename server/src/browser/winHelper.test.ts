@@ -81,6 +81,44 @@ describe('WindowHelper', () => {
     helper.dispose();
   });
 
+  it('front 支持 allowExcluded 选项且保持旧调用兼容，并派发 revealedClosed 事件', async () => {
+    const proc = createFakeProc();
+    const sent: Array<Record<string, unknown>> = [];
+    proc.stdin.on('data', (chunk) => {
+      for (const line of String(chunk).split('\n').filter(Boolean)) {
+        const req = JSON.parse(line) as Record<string, unknown>;
+        sent.push(req);
+        if (req.cmd === 'manage') {
+          proc.stdout.write(JSON.stringify({ id: req.id, ok: true, pid: 4242, mainHwnd: 1001, hideFailures: [] }) + '\n');
+        } else if (req.cmd === 'front') {
+          const h = typeof req.hwnd === 'number' ? req.hwnd : 1001;
+          proc.stdout.write(JSON.stringify({ id: req.id, ok: true, hwnd: h, fgHwnd: h, foregroundOk: true, attempts: [], elapsedMs: 6 }) + '\n');
+        } else if (req.cmd === 'state') {
+          proc.stdout.write(JSON.stringify({ id: req.id, ok: true, pid: 4242, mode: 'foreground', mainHwnd: 1001, revealedHwnd: 2002, fgHwnd: 2002, windows: [], showEvents: [] }) + '\n');
+        }
+      }
+    });
+
+    const helper = new WindowHelper({ scriptPath: 'C:/fake/win-window.ps1', spawner: () => proc });
+    const events: WinHelperEvent[] = [];
+    helper.onEvent((ev) => events.push(ev));
+
+    await helper.manage(4242);
+    await helper.front(4242, 1001);
+    await helper.front(4242, 2002, { allowExcluded: true });
+    const st = await helper.state(4242);
+    expect(st.revealedHwnd).toBe(2002);
+
+    proc.stdout.write(JSON.stringify({ event: 'revealedClosed', pid: 4242, hwnd: 2002 }) + '\n');
+    await new Promise((r) => setTimeout(r, 20));
+
+    expect(sent[1]).toMatchObject({ cmd: 'front', pid: 4242, hwnd: 1001 });
+    expect('allowExcluded' in sent[1]!).toBe(false);
+    expect(sent[2]).toMatchObject({ cmd: 'front', pid: 4242, hwnd: 2002, allowExcluded: true });
+    expect(events).toEqual([{ event: 'revealedClosed', pid: 4242, hwnd: 2002 }]);
+    helper.dispose();
+  });
+
   it('切换管理新 Chrome PID 或并发 manage 时自动重建助手，不报 one Chrome pid per helper', async () => {
     let spawned = 0;
     const spawner = () => {

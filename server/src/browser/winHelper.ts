@@ -1,5 +1,5 @@
 // Windows 窗口助手：常驻 PowerShell（win-window.ps1），通过 stdin/stdout 每行一个 ASCII JSON 通信。
-// 每个 Chrome PID 对应一个助手进程；支持 manage / hide / front / state / exclude / quit 与 minimized / mainClosed / stoleFocus 事件。
+// 每个 Chrome PID 对应一个助手进程；支持 manage / hide / front / state / exclude / quit 与 minimized / mainClosed / revealedClosed / stoleFocus 事件。
 import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
@@ -41,10 +41,15 @@ export interface WinFrontResult {
   elapsedMs: number;
 }
 
+export interface WinFrontOptions {
+  allowExcluded?: boolean;
+}
+
 export interface WinStateResult {
   pid: number;
   mode: 'background' | 'foreground';
   mainHwnd: number;
+  revealedHwnd?: number;
   fgHwnd: number;
   windows: WinWindowInfo[];
   showEvents: Array<Record<string, unknown>>;
@@ -53,12 +58,13 @@ export interface WinStateResult {
 export type WinHelperEvent =
   | { event: 'minimized'; pid: number; hwnd: number }
   | { event: 'mainClosed'; pid: number; hwnd: number }
+  | { event: 'revealedClosed'; pid: number; hwnd: number }
   | { event: 'stoleFocus'; pid: number; hwnd: number; previous: number; foreground: number; restored: boolean; elapsedMs: number };
 
 export interface WindowHelperLike {
   manage(pid: number): Promise<WinManageResult>;
   hide(pid?: number): Promise<WinHideResult>;
-  front(pid?: number, hwnd?: number): Promise<WinFrontResult>;
+  front(pid?: number, hwnd?: number, opts?: WinFrontOptions): Promise<WinFrontResult>;
   state(pid?: number): Promise<WinStateResult>;
   exclude(hwnd: number, pid?: number): Promise<{ hwnd: number }>;
   quit(): Promise<void>;
@@ -248,10 +254,11 @@ export class WindowHelper implements WindowHelperLike {
     return this.sendCmd<WinHideResult>('hide', pid !== undefined ? { pid } : {});
   }
 
-  front(pid?: number, hwnd?: number): Promise<WinFrontResult> {
+  front(pid?: number, hwnd?: number, opts?: WinFrontOptions): Promise<WinFrontResult> {
     const args: Record<string, unknown> = {};
     if (pid !== undefined) args.pid = pid;
     if (hwnd !== undefined) args.hwnd = hwnd;
+    if (opts?.allowExcluded) args.allowExcluded = true;
     return this.sendCmd<WinFrontResult>('front', args);
   }
 
