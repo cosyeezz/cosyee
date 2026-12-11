@@ -94,10 +94,14 @@ import { parseMailEnvelope, verifyMailSource, type Mailbox } from './collab/mail
 import { COMPACT_WINDOW_MAX, COMPACT_WINDOW_MIN, HttpError, SKILL_NAME_RE, TOOL_NAME_RE, AGENT_NAME_RE, parseSubagents, sanitizeCompactWindow } from './workspaces.js';
 import { DesignApplyError, designApply, designCheck, designDelete, designInit, designOverview, designPut } from './uiDesign/designApi.js';
 import { boardCodegen, boardDelete, boardGet, boardList, boardPut } from './uiDesign/boardApi.js';
+import { scheduleRoutes, TOOLKIT_SCHEDULE_PREFIX, UI_SCHEDULE_PREFIX } from './scheduler/routes.js';
+import type { ScheduleService } from './scheduler/tasks.js';
+import { parseScheduleEnvelope, receiveScheduleEnvelope } from './scheduler/remote.js';
 
 export const BODY_LIMIT = 1024 * 1024;
 
 export interface HttpDeps {
+  scheduler?: ScheduleService;
   /** 实际监听端口（listen 之后才知道，所以用函数） */
   port: () => number;
   version: string;
@@ -2822,15 +2826,19 @@ export function createHandler(deps: HttpDeps) {
       if (!deps.collabMailbox) throw new HttpError(404, '未找到');
       const raw = await readJson(req, 8 * 1024 * 1024);
       const env = parseMailEnvelope(raw);
-      if (!env) throw new HttpError(400, '邮件格式无效');
-      const allowed = await verifyMailSource(req.socket.remoteAddress, env.from, deps.collabPeers);
+      const scheduleEnv = !env && deps.scheduler ? parseScheduleEnvelope(raw) : null;
+      const from = env?.from ?? scheduleEnv?.from;
+      if (!from) throw new HttpError(400, '邮件格式无效');
+      const allowed = await verifyMailSource(req.socket.remoteAddress, from, deps.collabPeers);
       if (!allowed) throw new HttpError(403, '来源机器 IP 校验未通过');
-      if (env.type.startsWith('vault.')) {
+      if (env?.type.startsWith('vault.')) {
         if (!deps.vault) throw new HttpError(403, '未启用 vault 来源核对');
         const whoisOk = await deps.vault.verifyMailWhois(req.socket.remoteAddress);
         if (!whoisOk) throw new HttpError(403, 'vault 邮件来源 whois 核对未通过');
       }
-      const out = deps.collabMailbox.receive(env);
+      const out = scheduleEnv
+        ? receiveScheduleEnvelope(deps.collabMailbox, scheduleEnv)
+        : deps.collabMailbox.receive(env!);
       return sendJson(res, 200, out.dup ? { ok: true, dup: true } : { ok: true });
     }
     if (method === 'GET' && p === '/api/collab/peers') {
@@ -2929,6 +2937,14 @@ export function createHandler(deps: HttpDeps) {
     }
 
     if (p.startsWith('/api/tailnet/') || p === '/api/toolkit/agent/tailnet-cred') return tailnetRoutes(req, res, method, p, q);
+    const schedulePrefix = [UI_SCHEDULE_PREFIX, TOOLKIT_SCHEDULE_PREFIX].find((prefix) => p.startsWith(prefix + '/'));
+    if (schedulePrefix) {
+      const result = await scheduleRoutes({
+        service: deps.scheduler, method, path: p.slice(schedulePrefix.length), query: q,
+        body: () => readJson(req), toolkit: schedulePrefix === TOOLKIT_SCHEDULE_PREFIX,
+      });
+      return sendJson(res, result.status, result.body);
+    }
     if (p.startsWith('/api/android/')) {
       return androidRoutes({ req, res, method, p, q, android: deps.android, bindHost: deps.host ?? '127.0.0.1', local: fromLocal(req), readJson, sendJson });
     }

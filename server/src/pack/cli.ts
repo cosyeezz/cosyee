@@ -53,7 +53,7 @@ const ENVELOPE = createEnvelope({
   bin: path.join(path.dirname(envFileURLToPath(import.meta.url)), NAME),
   api: () => api,
   redactPos: { run: 'all' },
-  redactFlags: __REDACT_FLAGS__,
+  redactFlags: [...__REDACT_FLAGS__, '--summary'],
   noteTypes: ['route', 'quirk'],
   longCmds: ['install', 'wait', 'run', 'rebuild'],
   exempt: ['doctor', 'wait', 'env', 'notes', 'note'],
@@ -96,6 +96,7 @@ function usage(exitCode) {
   ];
   if (PACK === 'toolkit') {
     lines.push('  rebuild                         在源码仓库改完代码后，触发拉取、编译、排空并重启本服务');
+    lines.push('  schedule <子命令>               管理持久化定时任务（schedule help 查看用法）');
   }
   process.stderr.write(lines.join('\n') + '\n');
   process.exit(exitCode);
@@ -484,6 +485,81 @@ async function rebuildCommand() {
   fail('INTERNAL', '请求失败（HTTP ' + res.status + '）');
 }
 
+async function scheduleCommand() {
+  const [, action, ...rest] = args;
+  function positional(label) {
+    const value = rest.shift();
+    if (!value || value.startsWith('--')) fail('BAD_REQUEST', '请提供' + label);
+    return value;
+  }
+  function flags(allowed) {
+    const values = {};
+    while (rest.length) {
+      const flag = rest.shift();
+      if (!allowed.includes(flag) || Object.hasOwn(values, flag)) fail('BAD_REQUEST', '未知或重复参数：' + flag);
+      values[flag] = positional(flag + ' 的值');
+    }
+    return values;
+  }
+  let method = 'GET';
+  let route;
+  let body;
+  if (action === 'help' || action === '--help' || !action) {
+    outJson({ ok: true, data: { commands: [
+      'list', 'get <id>', 'create --json <文件路径|-> [--origin-session <id>]',
+      'update <id> --json <文件路径|->', 'delete <id>', 'pause <id>', 'resume <id>', 'run <id>',
+      'runs <id> [--limit n]', 'report --run <id> --status ok|fail|attention [--summary 文本]',
+      'internal', 'preview "<cron>"',
+    ] } });
+    return;
+  }
+  if (action === 'list' || action === 'internal') {
+    route = action === 'list' ? 'tasks' : 'internal';
+  } else if (action === 'create' || action === 'update') {
+    const id = action === 'update' ? encodeURIComponent(positional('任务 ID')) : '';
+    const opts = flags(action === 'create' ? ['--json', '--origin-session'] : ['--json']);
+    if (!opts['--json']) fail('BAD_REQUEST', '请提供 --json <文件路径|->');
+    let spec;
+    try {
+      spec = JSON.parse(fs.readFileSync(opts['--json'] === '-' ? 0 : opts['--json'], 'utf8').replace(/^\uFEFF/, ''));
+    } catch {
+      fail('BAD_REQUEST', '无法读取定时任务 JSON，请检查路径和文件内容');
+    }
+    method = action === 'create' ? 'POST' : 'PUT';
+    route = id ? 'tasks/' + id : 'tasks';
+    const origin = action === 'create' ? (opts['--origin-session'] || process.env.COSYEE_SESSION_ID) : undefined;
+    if (origin && !spec?.originSessionId && opts['--origin-session']) spec = { ...spec, originSessionId: origin };
+    body = { spec, originSessionId: origin };
+  } else if (action === 'report') {
+    const opts = flags(['--run', '--status', '--summary']);
+    if (!opts['--run'] || !['ok', 'fail', 'attention'].includes(opts['--status'])) {
+      fail('BAD_REQUEST', '请提供 --run <id> --status ok|fail|attention');
+    }
+    method = 'POST';
+    route = 'runs/' + encodeURIComponent(opts['--run']) + '/report';
+    body = { status: opts['--status'], summary: opts['--summary'] };
+  } else if (action === 'preview') {
+    method = 'POST';
+    route = 'cron/preview';
+    body = { expr: positional('cron 表达式') };
+  } else if (['get', 'delete', 'pause', 'resume', 'run', 'runs'].includes(action)) {
+    route = 'tasks/' + encodeURIComponent(positional('任务 ID'));
+    if (action === 'delete') method = 'DELETE';
+    if (action === 'pause' || action === 'resume' || action === 'run') {
+      method = 'POST';
+      route += '/' + action;
+    }
+    if (action === 'runs') {
+      const opts = flags(['--limit']);
+      route += '/runs' + (opts['--limit'] ? '?limit=' + encodeURIComponent(opts['--limit']) : '');
+    }
+  } else {
+    fail('BAD_REQUEST', '未知定时任务子命令：' + action);
+  }
+  if (rest.length) fail('BAD_REQUEST', '未知参数：' + rest[0]);
+  outJson({ ok: true, data: await callApi(method, 'schedule/' + route, body) });
+}
+
 async function main() {
   if (cmd === 'doctor') {
     outJson({ ok: true, data: await callApi('GET', 'doctor') });
@@ -530,6 +606,11 @@ async function main() {
 
   if (PACK === 'toolkit' && cmd === 'rebuild') {
     await rebuildCommand();
+    return;
+  }
+
+  if (PACK === 'toolkit' && cmd === 'schedule') {
+    await scheduleCommand();
     return;
   }
 

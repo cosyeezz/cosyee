@@ -97,6 +97,8 @@ export interface InternalJob {
   enabled?: () => boolean;
   /** 是否在启动/注册时立即触发一次 */
   runOnStart?: boolean;
+  /** 首次排程的显式时间，null 表示等待手动触发。 */
+  initialAt?: number | null;
   /** 是否通过 SchedulerPersist 持久化 nextAt */
   persistNextAt?: boolean;
 }

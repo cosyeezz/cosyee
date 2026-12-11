@@ -1,1 +1,2 @@
 - address：按国家/地区从 OpenStreetMap Nominatim 抓取真实测试地址与 mail.tm 临时邮箱 → address.md
+- schedule：创建和管理持久化定时任务，含周期脚本、提醒和智能体汇报 → ../scheduler/toolkit.md

@@ -235,7 +235,7 @@ function isThenable(v: unknown): v is PromiseLike<void> {
 
 export class Scheduler {
   private readonly now: () => number;
-  private readonly persist: SchedulerPersist;
+  private persist: SchedulerPersist;
   private readonly maxWaitMs: number;
   private readonly changeThrottleMs: number;
   private readonly lanes: Record<JobLane, LaneState>;
@@ -292,6 +292,12 @@ export class Scheduler {
 
     this.armTimer();
     this.emitChange();
+  }
+
+  setPersist(persist: SchedulerPersist): void {
+    // 同进程内可能重复启动服务（如测试）；已启动时换用新适配器并重新加载状态，不再抛错。
+    this.persist = persist;
+    this.persistedState = this.started ? persist.load() : null;
   }
 
   /** 测试便捷方法：等同于 start() */
@@ -595,6 +601,7 @@ export class Scheduler {
     if (existing) {
       // 同 id 覆盖：保留运行态与历史，更新任务定义并重新排程
       this.heap.remove(existing);
+      if (existing.job.lane !== job.lane) this.removeFromLaneQueue(existing);
       existing.job = { ...job };
       existing.parsedCron = parsedCron;
       if (job.critical) existing.paused = false;
@@ -640,6 +647,10 @@ export class Scheduler {
     if (!entry.job.critical && this.persistedState?.paused.has(entry.id)) {
       entry.paused = true;
       this.heap.remove(entry);
+      return;
+    }
+    if (entry.job.initialAt !== undefined) {
+      this.setEntryNextAt(entry, entry.job.initialAt);
       return;
     }
     if (entry.job.persistNextAt && this.persistedState?.nextAt.has(entry.id)) {
@@ -791,7 +802,8 @@ export class Scheduler {
   }
 
   private startEntry(entry: JobEntry, manual: boolean, resolveDone: () => void): void {
-    const lane = this.lanes[entry.job.lane];
+    const laneName = entry.job.lane;
+    const lane = this.lanes[laneName];
     lane.active++;
     entry.queued = false;
     entry.running = true;
@@ -866,7 +878,7 @@ export class Scheduler {
       }
 
       // 执行结束后的重排逻辑
-      if (this.started && !this.shuttingDown && !entry.paused && this.jobs.has(entry.id)) {
+      if (this.started && !this.shuttingDown && !entry.paused && this.jobs.get(entry.id) === entry) {
         if (customNextAtSet) {
           this.setEntryNextAt(entry, customNextAt);
         } else if ((finalStatus === 'error' || finalStatus === 'timeout') && entry.job.backoff) {
@@ -885,7 +897,7 @@ export class Scheduler {
         }
       }
 
-      this.drainLane(entry.job.lane);
+      this.drainLane(laneName);
 
       if (entry.coalescePending && !this.shuttingDown && !entry.paused && this.jobs.has(entry.id)) {
         entry.coalescePending = false;

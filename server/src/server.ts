@@ -47,7 +47,7 @@ import { createLoginStates } from './browser/loginState.js';
 import { KeepLoginService } from './browser/keepLogin.js';
 import { setBrowserCallerReleaser, setBrowserSessionLookup } from './browser/caller.js';
 import { BrowserManager } from './browser/manager.js';
-import { ensureBrowserPlugin } from './browser/skill.js';
+import { ensureBrowserPlugin, shq } from './browser/skill.js';
 import { ensureSocialPlugin } from './social/skill.js';
 import { createAgyAdapter } from './components/agy.js';
 import { createBrowserAdapter } from './components/browser.js';
@@ -89,6 +89,10 @@ import { createHandler, fromLocal, hostAllowed } from './http.js';
 import { KiroService } from './kiro/index.js';
 import { createLedger, type LedgerService } from './ledger/service.js';
 import { scheduler } from './scheduler/index.js';
+import { MemorySchedulerPersist } from './scheduler/engine.js';
+import { SqliteSchedulerPersist } from './scheduler/db.js';
+import { scheduleMailbox } from './scheduler/remote.js';
+import { ScheduleService } from './scheduler/tasks.js';
 import { setLedgerSink } from './ledger/sink.js';
 import { KiroBalanceCollector, recordCodeBuddyQuotaSnapshot, setClaudeRateLimitListener, wrapClaudeUsageFetch } from './ledger/collect/index.js';
 import { Pins } from './pins.js';
@@ -1413,6 +1417,16 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     collabPeers,
     broadcast: (msg) => broadcastGlobal(msg),
   });
+  const scheduleDb = new SqliteSchedulerPersist(path.join(dataHome(), 'scheduler.sqlite'));
+  scheduler.setPersist(scheduleDb);
+  const scheduleService = new ScheduleService({
+    db: scheduleDb, engine: scheduler, manager, vault, workspaces,
+    peers: collabPeers, mailbox: scheduleMailbox(collabMailbox),
+    backendFor: (id) => delegateBackends[id],
+    defaultClaudeAccount: () => accounts?.activeId() ?? DEFAULT_ID,
+    toolkitCommand: shq(path.join(dataHome(), 'claude-plugin', 'bin', 'cosyee-toolkit').replace(/\\/g, '/')),
+    broadcast: (msg) => broadcastGlobal(msg),
+  });
   const mail = new MailService({
     dataDir: path.join(opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), 'mail'),
     vault,
@@ -1682,6 +1696,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     liveDelegateIndex: (id) => manager.liveDelegateIndex(id),
   });
   const handler = createHandler({
+    scheduler: scheduleService,
     sessionActivity,
     delegatePromptOf: (id, toolUseId) => delegateRecord.readPrompt(id, toolUseId),
     delegateVersions: async () => {
@@ -1954,6 +1969,8 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     }
   }, HEARTBEAT_MS);
   heartbeat.unref();
+  scheduler.observe({ id: 'ws.heartbeat', title: 'WebSocket 心跳', group: 'infra',
+    intervalMs: HEARTBEAT_MS, note: '未收编：协议心跳，强实时' });
 
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
@@ -1981,6 +1998,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   // 按持久化的翻译设置起待命进程（放在 broadcastGlobal 赋值之后，状态变化能推给前端）
   translate.start();
   mail.start();
+  scheduleService.start();
   collabMailbox.start();
   scheduler.start();
   void collabExecutor.scanOnStartup().catch(() => {});
@@ -1990,6 +2008,9 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   const stop = (): Promise<void> => {
     stopping ??= (async () => {
       await scheduler.shutdown({ timeoutMs: 3000 });
+      scheduleService.close();
+      scheduler.setPersist(new MemorySchedulerPersist()); // db 已关闭，单例不能继续指向它
+      scheduler.unobserve('ws.heartbeat');
       perfMonitor?.stop();
       clearInterval(heartbeat);
       stopSkillWatcher?.();
