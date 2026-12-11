@@ -56,7 +56,8 @@ import { currentEvolveWrapper } from '../evolve/skill.js';
 import { DelegateJobs } from '../delegate/jobs.js';
 import { sharedAgyBackend } from '../delegate/acp.js';
 import { findDiskAgent, listAgents, resolveAgent } from '../delegate/agents.js';
-import { execIssueText, guidanceTemplate, renderGuidance } from '../delegate/texts.js';
+import { execIssueText, guidanceTemplate, renderGuidance, searchStreakReminder } from '../delegate/texts.js';
+import { SearchStreak } from './searchStreak.js';
 import { assembleMainPrompt, joinPromptSegments, REPLY_PROMPT, WORK_PROMPT } from '../systemPrompt/assemble.js';
 import type { CavemanLevel } from '../toolkit/caveman.js';
 import type { DelegateBackend } from '../delegate/backend.js';
@@ -245,6 +246,8 @@ const GATE_HOOK_ID = 'tool-gate';
 const PROMPT_HOOK_ID = 'prompt-notice';
 /** PostToolUse hook：仅主线程，附加待送达的通知与压缩提醒 */
 const POST_TOOL_HOOK_ID = 'post-tool-notice';
+/** PostToolBatch hook：主线程连续查找未派子代理时注入提醒 */
+const POST_BATCH_HOOK_ID = 'search-streak';
 /** SessionStart(compact) hook 的回调 id：压缩后补回委派状态、当前工具限制、计划模式交接要求 */
 const COMPACT_HOOK_ID = 'delegate-compact';
 /** PreCompact(auto) hook 的回调 id：拦住 CLI 自动压缩，先让模型执行压缩前清单 */
@@ -551,6 +554,8 @@ export class Runner {
   private tasks = new Map<string, BackgroundTaskKind>();
   /** 最近见过的 tool_use id → { name, input, mainThread }，供 task_started 分类后台任务与 hook 区分主线程用 */
   private toolUses = new Map<string, { name: string; input: unknown; mainThread: boolean }>();
+  /** 主线程连续只读查找计数（委派模式下满额提醒改派子代理） */
+  private searchStreak = new SearchStreak();
   /** 本轮主线程尚未收到 tool_result 的 tool_use id（按发出顺序） */
   private activeToolUses = new Set<string>();
   /** 当前上报的执行阶段（空闲时为 null） */
@@ -1383,6 +1388,7 @@ export class Runner {
       PreToolUse: preHooks,
       UserPromptSubmit: [{ hookCallbackIds: [PROMPT_HOOK_ID] }],
       PostToolUse: [{ hookCallbackIds: [POST_TOOL_HOOK_ID] }],
+      PostToolBatch: [{ hookCallbackIds: [POST_BATCH_HOOK_ID] }],
       SessionStart: [{ matcher: 'compact', hookCallbackIds: [COMPACT_HOOK_ID] }],
       PreCompact: [{ matcher: 'auto', hookCallbackIds: [PRECOMPACT_HOOK_ID] }],
     };
@@ -2225,6 +2231,7 @@ export class Runner {
 
   /** UserPromptSubmit hook：仅主线程触发，附送待送达的变更通知、压缩提醒与一次性提示 */
   private onPromptHook(requestId: string): void {
+    this.searchStreak.reset();
     let response: Json = {};
     try {
       const parts = this.collectPendingContext();
@@ -2266,6 +2273,46 @@ export class Runner {
             continue: false,
             stopReason: DRAIN_STOP_REASONS[this._drainReason],
           };
+        }
+      }
+    } catch { /* 出错就不介入 */ }
+    try {
+      this.writeLine({ type: 'control_response', response: { subtype: 'success', request_id: requestId, response } });
+    } catch { /* 进程已退出 */ }
+  }
+
+  /** PostToolBatch hook：主线程连续查找未派子代理满额时注入提醒 */
+  private onPostToolBatchHook(requestId: string, input: Json): void {
+    let response: Json = {};
+    try {
+      const enabled = this.mcp && this.liveMode === 'delegate' && this.enabledDelegateCoreAgents().size > 0;
+      const rawCalls = Array.isArray(input.tool_calls) ? input.tool_calls : [];
+      const hasAgentId = typeof input.agent_id === 'string' && input.agent_id.length > 0;
+      if (enabled && !hasAgentId && rawCalls.length > 0) {
+        let isSubagent = false;
+        const calls: Array<{ name: string; input: unknown }> = [];
+        for (const item of rawCalls) {
+          if (typeof item !== 'object' || item === null) continue;
+          const rec = item as Json;
+          const tuId = typeof rec.tool_use_id === 'string' ? rec.tool_use_id : '';
+          const tu = tuId ? this.toolUses.get(tuId) : undefined;
+          if (tu !== undefined && !tu.mainThread) {
+            isSubagent = true;
+            break;
+          }
+          const name = typeof rec.tool_name === 'string' ? rec.tool_name : '';
+          if (name) calls.push({ name, input: rec.tool_input });
+        }
+        if (!isSubagent && calls.length > 0) {
+          const hit = this.searchStreak.record(calls);
+          if (hit) {
+            response = {
+              hookSpecificOutput: {
+                hookEventName: 'PostToolBatch',
+                additionalContext: searchStreakReminder(hit.rounds, hit.calls),
+              },
+            };
+          }
         }
       }
     } catch { /* 出错就不介入 */ }
@@ -2677,6 +2724,8 @@ export class Runner {
           this.onPromptHook(id);
         } else if (typeof id === 'string' && msg.request?.subtype === 'hook_callback' && msg.request.callback_id === POST_TOOL_HOOK_ID) {
           this.onPostToolHook(id, msg.request.input ?? {});
+        } else if (typeof id === 'string' && msg.request?.subtype === 'hook_callback' && msg.request.callback_id === POST_BATCH_HOOK_ID) {
+          this.onPostToolBatchHook(id, msg.request.input ?? {});
         } else if (typeof id === 'string' && msg.request?.subtype === 'hook_callback' && msg.request.callback_id === COMPACT_HOOK_ID) {
           this.onCompactHook(id);
         } else if (typeof id === 'string' && msg.request?.subtype === 'hook_callback' && msg.request.callback_id === PRECOMPACT_HOOK_ID) {
