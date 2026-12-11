@@ -90,6 +90,12 @@ export interface MailPanelProps {
   client?: MailClient;
   /** 打开后直接阅读这封（通知浮窗跳转） */
   initialMessageId?: string | null;
+  /** modal：居中大模态（默认）；window：铺满独立窗口 */
+  mode?: 'modal' | 'window';
+  /** 模态模式下点「在独立窗口打开」（仅桌面客户端传入） */
+  onPopout?: () => void;
+  /** 独立窗口模式下点「放回应用内」 */
+  onDock?: () => void;
 }
 
 const PAGE = 50;
@@ -122,9 +128,18 @@ const TRIGGERS = 'cosyee-titlebar, [data-toolbox-trigger], .cz-shell__expand, .c
 
 type View = 'inbox' | 'accounts' | 'settings';
 
-export default function MailPanel({ open, onClose, client = defaultClient, initialMessageId }: MailPanelProps) {
+export default function MailPanel({
+  open,
+  onClose,
+  client = defaultClient,
+  initialMessageId,
+  mode = 'modal',
+  onPopout,
+  onDock,
+}: MailPanelProps) {
+  const isWindow = mode === 'window';
   const panelRef = useRef<HTMLDivElement>(null);
-  const { mounted, leaving } = useAlwaysPresence(open, panelRef, 140);
+  const { mounted, leaving } = useAlwaysPresence(isWindow ? true : open, panelRef, 140);
   const twoLevel = useMediaQuery('(max-width: 720px)');
 
   const [accounts, setAccounts] = useState<MailAccount[] | null>(null);
@@ -155,8 +170,8 @@ export default function MailPanel({ open, onClose, client = defaultClient, initi
   const [seenBusy, setSeenBusy] = useState(false);
   const msgSeq = useRef(0);
 
-  useFocusTrap(panelRef, open && !leaving);
-  useDismiss(open && !leaving, panelRef, onClose, { ignore: TRIGGERS });
+  useFocusTrap(panelRef, !isWindow && open && !leaving);
+  useDismiss(!isWindow && open && !leaving, panelRef, onClose, { ignore: TRIGGERS });
 
   const loadAccounts = useCallback(async () => {
     try {
@@ -381,12 +396,12 @@ export default function MailPanel({ open, onClose, client = defaultClient, initi
   const accountRows = (accounts ?? []).map((a) => ({ id: a.id, name: a.label || a.email, color: a.color, unread: list.unread[a.id] ?? 0, warn: !!a.needsReauth || list.errors.some((e) => e.accountId === a.id) }));
 
   return createPortal(
-    <div className={`cz-mail-scrim${leaving ? ' is-leaving' : ''}`}>
+    <div className={`cz-mail-scrim${isWindow ? ' is-window' : ''}${leaving ? ' is-leaving' : ''}`}>
       <div
         ref={panelRef}
-        className={`cz-mail${leaving ? ' is-leaving' : ''}`}
-        role="dialog"
-        aria-modal="true"
+        className={`cz-mail${isWindow ? ' is-window' : ''}${leaving ? ' is-leaving' : ''}`}
+        role={isWindow ? 'main' : 'dialog'}
+        aria-modal={isWindow ? undefined : true}
         aria-label="邮件"
         data-view={view}
         {...inertLeaving(leaving)}
@@ -429,11 +444,24 @@ export default function MailPanel({ open, onClose, client = defaultClient, initi
               <IconButton className="cz-mail-head__narrow" onClick={() => setView('settings')} title="邮件设置" aria-label="邮件设置"><Icon name="settings" size={15} /></IconButton>
             </>
           )}
+          {isWindow ? (
+            onDock && (
+              <IconButton onClick={onDock} title="放回应用内" aria-label="放回应用内打开邮件">
+                <Icon name="dock-in" size={15} />
+              </IconButton>
+            )
+          ) : (
+            onPopout && (
+              <IconButton onClick={onPopout} title="在独立窗口打开" aria-label="在独立窗口打开邮件">
+                <Icon name="pop-out" size={15} />
+              </IconButton>
+            )
+          )}
           {/* 子页（邮箱账号 / 设置）的关闭只退回收件箱，不关整个邮件面板 */}
           {view !== 'inbox' && hasAccounts ? (
             <IconButton onClick={() => setView('inbox')} title="返回收件箱" aria-label="关闭并返回收件箱"><Icon name="close" size={16} /></IconButton>
           ) : (
-            <IconButton onClick={onClose} title="关闭" aria-label="关闭邮件"><Icon name="close" size={16} /></IconButton>
+            <IconButton onClick={onClose} title={isWindow ? '关闭窗口' : '关闭'} aria-label={isWindow ? '关闭邮件窗口' : '关闭邮件'}><Icon name="close" size={16} /></IconButton>
           )}
         </header>
 

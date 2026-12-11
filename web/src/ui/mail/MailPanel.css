@@ -46,6 +46,34 @@
   transition-timing-function: cubic-bezier(.4, 0, 1, 1);
 }
 
+/* 独立窗口模式：铺满整个 OS 窗口，无遮罩、无圆角边框阴影、无入场动画 */
+.cz-mail-scrim.is-window {
+  padding: 0;
+  background: transparent;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  transition: none;
+}
+@starting-style { .cz-mail-scrim.is-window { opacity: 1; } }
+
+.cz-mail.is-window,
+.cz-mail.is-window[data-view="accounts"],
+.cz-mail.is-window[data-view="settings"] {
+  width: 100%;
+  max-width: none;
+  height: 100%;
+  max-height: none;
+  border: 0;
+  border-radius: 0;
+  background: var(--bg);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  box-shadow: none;
+  transition: none;
+}
+:root[data-theme="light"] .cz-mail.is-window { background: var(--bg); }
+@starting-style { .cz-mail.is-window { opacity: 1; transform: none; } }
+
 .cz-mail-sr {
   position: absolute;
   width: 1px;

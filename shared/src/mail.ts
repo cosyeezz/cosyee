@@ -2,7 +2,7 @@
 // 多个 IMAP 账号（应用密码 / 授权码，或 Outlook 的 OAuth2 设备码登录）聚合只读阅读；
 // 凭据只在服务端加密落盘，接口永不返回密码 / token。
 // 后台定时增量同步到本地 SQLite 缓存，并由配置的模型整理（分类 / 摘要 / 验证码等），重要邮件推送浮窗通知。
-import type { TranslateRoute } from './translate.ts';
+import type { SubagentRoute } from './protocol.ts';
 
 /** 代理：auto = 环境变量 / 系统代理；none = 直连；其他为自定义 http:// 或 socks5:// 地址 */
 export type MailProxy = 'auto' | 'none' | string;
@@ -209,10 +209,13 @@ export const MAIL_CODE_TTL_MS = 15 * 60_000;
 
 // ───────────── 设置 ─────────────
 
-/** 邮件模型整理配置。route null = 自动（claude → api → kiro 组，haiku） */
+/** 邮件模型整理路线（仅支持 Claude 系账号类型，支持思考等级） */
+export type MailAiRoute = Pick<SubagentRoute, 'backend' | 'group' | 'model' | 'effort'>;
+
+/** 邮件模型整理配置。route null = 自动（claude → api → kiro 组，haiku，不开思考） */
 export interface MailAiConfig {
   enabled: boolean;
-  route: TranslateRoute | null;
+  route: MailAiRoute | null;
 }
 
 export const MAIL_SYNC_CHOICES = [0, 1, 5, 15, 30] as const;

@@ -541,7 +541,7 @@ describe('sanitizeMailSettings 校验', () => {
     expect(clean).toEqual({
       syncMinutes: 15,
       remoteImages: false,
-      ai: { enabled: true, route: { backend: 'claude', group: 'claude', model: 'haiku' } },
+      ai: { enabled: true, route: { backend: 'claude', group: 'claude', model: 'haiku', effort: null } },
       msClientId: '12345678-1234-1234-1234-123456789abc',
       msTenant: 'organizations',
     });
@@ -558,6 +558,29 @@ describe('sanitizeMailSettings 校验', () => {
     expect(invalid.ai.route).toBeNull();
     expect(invalid.msClientId).toBe('');
     expect(invalid.msTenant).toBe('');
+
+    // 保留合法 Claude effort（支持 claude / api / kiro 组），非法 effort 落回 null
+    const withEffort = sanitizeMailSettings({
+      ai: { enabled: true, route: { backend: 'claude', group: 'api', model: 'sonnet', effort: 'high' } },
+    });
+    expect(withEffort.ai.route).toEqual({ backend: 'claude', group: 'api', model: 'sonnet', effort: 'high' });
+
+    const badEffort = sanitizeMailSettings({
+      ai: { enabled: true, route: { backend: 'claude', group: 'kiro', model: 'sonnet', effort: 'ultra' } },
+    });
+    expect(badEffort.ai.route).toEqual({ backend: 'claude', group: 'kiro', model: 'sonnet', effort: null });
+
+    // 非 claude backend 被拒绝（即使 backend 与 group 一致）
+    const nonClaude = sanitizeMailSettings({
+      ai: { enabled: true, route: { backend: 'codex', group: 'codex', model: 'gpt-5', effort: 'high' } },
+    });
+    expect(nonClaude.ai.route).toBeNull();
+
+    // 旧格式（缺 effort 字段）兼容补 null
+    const legacy = sanitizeMailSettings({
+      ai: { enabled: true, route: { backend: 'claude', group: 'claude', model: 'opus' } },
+    });
+    expect(legacy.ai.route).toEqual({ backend: 'claude', group: 'claude', model: 'opus', effort: null });
 
     // 域名 tenant 合法
     expect(sanitizeMailSettings({ msTenant: 'contoso.onmicrosoft.com' }).msTenant).toBe('contoso.onmicrosoft.com');

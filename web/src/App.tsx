@@ -3,9 +3,11 @@
 import { lazy, Suspense } from 'react';
 import { MainApp } from './app/MainApp';
 import { isPopoutPage } from './ui/browser/popout';
+import { panelWindowPage } from './ui/popout/popout';
 import { lazyRetry } from './core/lazyRetry';
 
 const BrowserWindowApp = lazyRetry(() => import('./ui/browser/BrowserWindowApp').then((m) => ({ default: m.BrowserWindowApp })), 'browser-window-app');
+const PanelWindowApp = lazyRetry(() => import('./ui/popout/PanelWindowApp').then((m) => ({ default: m.PanelWindowApp })), 'panel-window-app');
 const devPages = import.meta.glob<{ default: React.ComponentType }>('./dev/*.tsx');
 
 export function App() {
@@ -14,6 +16,15 @@ export function App() {
     return (
       <Suspense fallback={null}>
         <BrowserWindowApp />
+      </Suspense>
+    );
+  }
+  // 通用面板独立窗口（桌面端 /?panel=<name>，按 ui/popout/registry.ts 路由）
+  const panelName = panelWindowPage();
+  if (panelName) {
+    return (
+      <Suspense fallback={null}>
+        <PanelWindowApp name={panelName} />
       </Suspense>
     );
   }

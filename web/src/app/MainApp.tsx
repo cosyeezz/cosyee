@@ -105,6 +105,8 @@ import { rewriteEvolve, withLocalCommands } from '../ui/composer/slash';
 import { carrySketchEdits } from '../ui/sketch/sketchEdits';
 import { TransferNotice } from '../ui/transfer/TransferNotice';
 import { MailNotice } from '../ui/mail/MailNotice';
+import { getPopoutPref } from '../ui/popout/popout';
+import { usePanelWindowChannel } from '../ui/popout/usePanelWindowChannel';
 import { VaultHost } from '../ui/vault/VaultHost';
 import { useEvolveFeed } from '../ui/evolve/useEvolveFeed';
 import { BootSkeleton, ContextSkeleton } from './BootSkeleton';
@@ -600,6 +602,12 @@ export function MainApp() {
 
   const [mailOpen, setMailOpen] = useState(false);
   const [mailLoaded, setMailLoaded] = useState(false);
+  const mailWin = usePanelWindowChannel('mail', {
+    onDock: () => {
+      setMailLoaded(true);
+      setMailOpen(true);
+    },
+  });
 
   const [addressOpen, setAddressOpen] = useState(false);
   const [addressLoaded, setAddressLoaded] = useState(false);
@@ -649,6 +657,13 @@ export function MainApp() {
   const closeCheckin = useCallback(() => setCheckinOpen(false), []);
 
   const toggleMail = useCallback(() => {
+    // 桌面端偏好为独立窗口（或独立窗口已开着）：直接打开/聚焦独立窗口，不渲染内嵌面板
+    if (mailWin.hasBridge && (mailWin.poppedRef.current || getPopoutPref('mail'))) {
+      setToolboxOpen(false);
+      setMailOpen(false);
+      mailWin.open();
+      return;
+    }
     setMailLoaded(true);
     setMailOpen((o) => {
       const next = !o;
@@ -666,20 +681,31 @@ export function MainApp() {
       }
       return next;
     });
-  }, []);
+  }, [mailWin.hasBridge, mailWin.open, mailWin.poppedRef]);
   const closeMail = useCallback(() => setMailOpen(false), []);
   /** 通知浮窗跳转：打开邮件面板并直接阅读这封 */
   const [mailTarget, setMailTarget] = useState<string | null>(null);
+  const popOutMail = useCallback(() => {
+    if (!mailWin.hasBridge) return;
+    setMailOpen(false);
+    mailWin.popout(mailTarget ? { query: { message: mailTarget } } : undefined);
+  }, [mailWin.hasBridge, mailWin.popout, mailTarget]);
   const openMailAt = useCallback(
     (messageId: string) => {
+      if (mailWin.hasBridge && (mailWin.poppedRef.current || getPopoutPref('mail'))) {
+        // 独立窗口活着时先经 BroadcastChannel 发 open(payload)，再调桥聚焦；若实际已关则原生层按 query 打开
+        mailWin.open({ query: { message: messageId } }, { messageId });
+        return;
+      }
       setMailTarget(messageId);
       if (!mailOpen) toggleMail();
     },
-    [mailOpen, toggleMail],
+    [mailWin.hasBridge, mailWin.open, mailWin.poppedRef, mailOpen, toggleMail],
   );
   useEffect(() => {
     if (!mailOpen) setMailTarget(null);
   }, [mailOpen]);
+  const mailShown = mailOpen || mailWin.popped;
 
   const toggleAddress = useCallback(() => {
     setAddressLoaded(true);
@@ -1056,8 +1082,8 @@ export function MainApp() {
     window.dispatchEvent(new CustomEvent('cosyee:collab-state', { detail: { open: collabOpen } }));
   }, [collabOpen]);
   useEffect(() => {
-    window.dispatchEvent(new CustomEvent('cosyee:mail-state', { detail: { open: mailOpen } }));
-  }, [mailOpen]);
+    window.dispatchEvent(new CustomEvent('cosyee:mail-state', { detail: { open: mailShown } }));
+  }, [mailShown]);
   useEffect(() => {
     window.dispatchEvent(new CustomEvent('cosyee:address-state', { detail: { open: addressOpen } }));
   }, [addressOpen]);
@@ -1077,7 +1103,7 @@ export function MainApp() {
       design: designOpen,
       collab: collabOpen,
       android: androidOpen,
-      mail: mailOpen,
+      mail: mailShown,
       address: addressOpen,
     },
     checkinDot,
@@ -3573,7 +3599,7 @@ export function MainApp() {
                 title="邮件"
                 aria-label="邮件"
                 aria-haspopup="dialog"
-                aria-pressed={mailOpen}
+                aria-pressed={mailShown}
               >
                 <Icon name="mail" size={18} />
               </button>
@@ -3832,7 +3858,7 @@ export function MainApp() {
           speechDot={speechUsageDot}
           onSelectTool={handleSelectToolboxTool}
           checkinDot={checkinDot}
-          activeTool={addressOpen ? 'address' : mailOpen ? 'mail' : androidOpen ? 'android' : collabOpen ? 'collab' : designOpen ? 'design' : filesOpen ? 'files' : speechUsageOpen ? 'speech' : tailnetOpen ? 'tailnet' : checkinOpen ? 'checkin' : twoFaOpen ? 'twofa' : browserShown ? 'browser' : null}
+          activeTool={addressOpen ? 'address' : mailShown ? 'mail' : androidOpen ? 'android' : collabOpen ? 'collab' : designOpen ? 'design' : filesOpen ? 'files' : speechUsageOpen ? 'speech' : tailnetOpen ? 'tailnet' : checkinOpen ? 'checkin' : twoFaOpen ? 'twofa' : browserShown ? 'browser' : null}
         />
       )}
       {twoFaLoaded && (
@@ -3882,7 +3908,12 @@ export function MainApp() {
       )}
       {mailLoaded && (
         <Suspense fallback={null}>
-          <MailPanel open={mailOpen} onClose={closeMail} initialMessageId={mailTarget} />
+          <MailPanel
+            open={mailOpen}
+            onClose={closeMail}
+            initialMessageId={mailTarget}
+            onPopout={mailWin.hasBridge ? popOutMail : undefined}
+          />
         </Suspense>
       )}
       {addressLoaded && (

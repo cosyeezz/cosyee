@@ -263,6 +263,7 @@ function makeNoticeClient(flash: boolean): MailNoticeClient {
 
 export default function MailDevPage() {
   const params = new URLSearchParams(location.search);
+  const isWindow = params.get('window') === '1';
   const [scene, setScene] = useState<Scene>(() => (SCENES.some((s) => s.id === params.get('scene')) ? (params.get('scene') as Scene) : 'ready'));
   const [theme, setTheme] = useState<'dark' | 'light'>(() => (params.get('theme') === 'light' ? 'light' : 'dark'));
   useLayoutEffect(() => {
@@ -271,13 +272,26 @@ export default function MailDevPage() {
   const client = useMemo(() => makeClient(scene), [scene]);
   const noticeClient = useMemo(() => makeNoticeClient(params.get('notice') !== 'pill'), [scene]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  if (isWindow) {
+    return (
+      <MailPanel
+        key={scene}
+        open
+        mode="window"
+        onClose={() => undefined}
+        onDock={() => undefined}
+        client={client}
+      />
+    );
+  }
+
   return (
     <div style={{ padding: 16, display: 'flex', gap: 8, fontSize: 12 }}>
       {SCENES.map((s) => (
         <button key={s.id} type="button" aria-pressed={scene === s.id} onClick={() => setScene(s.id)}>{s.name}</button>
       ))}
       <button type="button" onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}>{theme === 'dark' ? '浅色' : '深色'}</button>
-      <MailPanel key={scene} open={scene !== 'notice'} onClose={() => undefined} client={client} />
+      <MailPanel key={scene} open={scene !== 'notice'} onClose={() => undefined} onPopout={() => undefined} client={client} />
       {scene === 'notice' && <MailNotice key={scene} suppressed={false} onOpen={() => undefined} client={noticeClient} />}
     </div>
   );

@@ -1,0 +1,69 @@
+/* 路线选择控件（账号类型 / 模型 / 思考等级）：供 Subagents / TranslateSection / MailSettings 共用，不依赖 ContextPanel.css */
+.cz-sub__fields {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(88px, .82fr);
+  gap: var(--sp-2);
+}
+.cz-sub__field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+  min-width: 0;
+}
+.cz-sub__field.is-full { grid-column: 1 / -1; }
+.cz-sub__field-label {
+  color: var(--text-3);
+  font-size: var(--fs-2xs);
+  font-weight: 500;
+  line-height: 1.3;
+}
+.cz-ctx__pick {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-1);
+  width: 100%;
+  min-width: 0;
+  height: var(--cz-ctx-ctl, var(--ctl-md));
+  padding: 0 var(--sp-2);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+  font-size: var(--fs-xs);
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease);
+}
+.cz-ctx__pick:hover:not(:disabled),
+.cz-ctx__pick.is-open { background: var(--bg-hover); border-color: var(--border-strong); }
+.cz-ctx__pick:active:not(:disabled) { transform: scale(.97); }
+.cz-ctx__pick:disabled { cursor: default; opacity: .55; }
+.cz-ctx__pick:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
+.cz-ctx__pick > svg:last-child { opacity: .7; transition: transform var(--dur) var(--ease-out); }
+.cz-ctx__pick.is-open > svg:last-child { transform: rotate(180deg); }
+.cz-ctx__pick-label {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  min-width: 0;
+  overflow: hidden;
+}
+.cz-ctx__pick-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cz-ctx__pick svg { flex: none; }
+.cz-sub__menu-acct {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  min-width: 0;
+}
+@media (prefers-reduced-motion: reduce) {
+  .cz-ctx__pick,
+  .cz-ctx__pick > svg:last-child { transition: none; }
+}

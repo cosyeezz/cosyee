@@ -6,6 +6,8 @@ interface CosyeeDesktop {
   pick(mode: string, title: string, startDir: string): Promise<string[]>;
   /** 内置浏览器的独立窗口（ui/browser/popout.ts）；旧版桌面端没有 */
   browserWindow?: CosyeeBrowserWindow;
+  /** 通用面板独立窗口（ui/popout/popout.ts）；旧版桌面端没有 */
+  panelWindow?: CosyeePanelWindow;
   /** 用系统默认浏览器打开外部链接（ui/browser/links.ts）；旧版桌面端没有 */
   openExternal?(url: string): Promise<void>;
 }
@@ -14,6 +16,21 @@ interface CosyeeDesktop {
 interface CosyeeBrowserWindow {
   open(url: string): Promise<void>;
   close(): Promise<void>;
+}
+
+/** 通用面板独立窗口的原生操作：Tauri titlebar.js 的 __cosyeePanelWindow（预留 cosyeeDesktop.panelWindow） */
+interface CosyeePanelWindowOptions {
+  query?: Record<string, string>;
+  title?: string;
+  width?: number;
+  height?: number;
+  minWidth?: number;
+  minHeight?: number;
+}
+
+interface CosyeePanelWindow {
+  open(name: string, opts?: CosyeePanelWindowOptions): Promise<void>;
+  close(name: string): Promise<void>;
 }
 
 interface CosyeeNative {
@@ -61,6 +78,7 @@ interface Window {
   cosyeeDesktop?: CosyeeDesktop;
   CosyeeNative?: CosyeeNative;
   __cosyeeBrowserWindow?: CosyeeBrowserWindow;
+  __cosyeePanelWindow?: CosyeePanelWindow;
   __cosyeeOpenExternal?: (url: string) => Promise<unknown>;
   __cosyeeLocalRemote?: CosyeeLocalRemoteBridge;
   __cosyeeToolbox?: CosyeeToolboxBridge;

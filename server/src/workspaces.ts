@@ -671,16 +671,10 @@ export function sanitizeMailSettings(v: unknown, base: MailSettings = DEFAULT_MA
     if (v.ai.route === null) {
       out.ai.route = null;
     } else if (v.ai.route !== undefined) {
-      const r = isPlainObj(v.ai.route) ? v.ai.route : null;
-      if (r && isDelegateAccountGroup(r.group) && r.backend === backendForGroup(r.group)) {
-        out.ai.route = {
-          backend: backendForGroup(r.group),
-          group: r.group,
-          model: typeof r.model === 'string' && DELEGATE_MODEL_RE.test(r.model) ? r.model : null,
-        };
-      } else {
-        out.ai.route = null;
-      }
+      const r = sanitizeRoute(v.ai.route, { noFallbacks: true });
+      out.ai.route = r && r.backend === 'claude'
+        ? { backend: r.backend, group: r.group, model: r.model, effort: r.effort }
+        : null;
     }
   }
   if (typeof v.msClientId === 'string') {

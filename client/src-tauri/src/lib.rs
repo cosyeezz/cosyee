@@ -6,6 +6,8 @@ use tauri::{WebviewUrl, WebviewWindowBuilder};
 #[cfg(desktop)]
 mod browserwin;
 #[cfg(desktop)]
+mod panelwin;
+#[cfg(desktop)]
 mod config;
 #[cfg(desktop)]
 mod daemon;
@@ -390,9 +392,12 @@ fn watch_server<R: tauri::Runtime>(w: tauri::WebviewWindow<R>, p: tauri::webview
     if p.event() != PageLoadEvent::Started {
         return;
     }
-    // 换到了另一台服务器：内置浏览器独立窗口还连着旧的，关掉
+    // 换到了另一台服务器：内置浏览器与面板独立窗口还连着旧的，关掉
     #[cfg(desktop)]
-    browserwin::close_if_other_origin(w.app_handle(), &url);
+    {
+        browserwin::close_if_other_origin(w.app_handle(), &url);
+        panelwin::close_all_if_other_origin(w.app_handle(), &url);
+    }
     let (Some(host), Some(port)) = (url.host_str().map(|h| h.trim_matches(['[', ']']).to_string()), url.port_or_known_default())
     else {
         return;
@@ -483,6 +488,7 @@ pub fn run() {
         local::component_log,
         qrscan::qr_scan_screen,
         browserwin::browser_window,
+        panelwin::panel_window,
         localremote::local_remote,
         localremote::local_send_files,
         qrscan::qr_overlay_init,
@@ -625,6 +631,7 @@ pub fn run() {
                     }
                     tauri::WindowEvent::Destroyed => {
                         browserwin::close(&handle);
+                        panelwin::close_all(&handle);
                     }
                     _ => {}
                 });

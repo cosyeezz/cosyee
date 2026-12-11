@@ -2,3 +2,4 @@
 - 工具图标：toolIconName 映射、tool-generic 兜底 → tool-icons.md
 - 工具箱：客户端注册 __cosyeeToolbox、新增工具步骤、旧网页兼容层、client-start.json 布局、顶栏托盘、拖动排序、cz-toolbox-layout、窄屏钉住入口 → toolbox.md
 - 文件预览浮窗：路径链接打开、目录浏览、X/Esc 返回上一层、同目录图片上一张/下一张 → file-preview.md
+- 面板独立窗口：panel_window、__cosyeePanelWindow、ui/popout 注册表、cz-popout-<name>、BroadcastChannel 协调 → panel-window.md

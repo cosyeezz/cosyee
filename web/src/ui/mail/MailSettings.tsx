@@ -1,8 +1,21 @@
-// 邮件面板「设置」视图：后台同步间隔、远程图片、模型整理（开关 + 模型）。每项改完立即保存（POST /api/mail/settings 返回完整设置）。
+// 邮件面板「设置」视图：后台同步间隔、远程图片、模型整理（开关 + 账号类型 / 模型 / 思考等级）。每项改完立即保存（POST /api/mail/settings 返回完整设置）。
 // Outlook 一律用 Cosyee 通用应用（client_id 由 remote/mail-oauth.json 下发），界面不提供覆盖；后端的 msClientId/msTenant 字段保留，仅供手工改配置排障。
-import { useState } from 'react';
-import type { MailSettings, TranslateRoute } from '@cosyee/shared';
-import { Select, SegmentedControl, SettingRow, Switch } from '../kit';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { backendForGroup, type DelegateAccountGroup, type MailAiRoute, type MailSettings, type SubagentRoute } from '@cosyee/shared';
+import { useSubagents } from '../../app/useSubagents';
+import { api } from '../../core/api';
+import { BrandIcon } from '../icons/BrandIcon';
+import { SegmentedControl, SettingRow, Switch } from '../kit';
+import type { MenuEntry } from '../menus/Menu';
+import {
+  Pick as RoutePick,
+  brandOf,
+  buildGroupMenuItems,
+  buildRouteControls,
+  groupMeta,
+  resolveGroupDefaultAccountId,
+  type ClaudeAccountModels,
+} from '../context/routeControls';
 
 export interface MailSettingsViewProps {
   settings: MailSettings;
@@ -17,27 +30,63 @@ const SYNC_ITEMS = [
   { value: '30', label: '30 分钟' },
 ] as const;
 
-/** 模型选项：默认走 Claude Haiku（省额度）；其余为 Claude 账号组下的别名 */
-const MODEL_OPTIONS = [
-  { value: 'default', label: 'Haiku（默认，省额度）' },
-  { value: 'sonnet', label: 'Sonnet（更准，较慢）' },
-  { value: 'opus', label: 'Opus（最准，最贵）' },
-];
-
-const routeKey = (r: TranslateRoute | null): string => {
-  if (!r) return 'default';
-  if (r.backend === 'claude' && r.group === 'claude' && (r.model === 'sonnet' || r.model === 'opus')) return r.model;
-  return 'custom';
-};
-
-const keyRoute = (k: string): TranslateRoute | null =>
-  k === 'sonnet' || k === 'opus' ? { backend: 'claude', group: 'claude', model: k } : null;
-
+const noopFlash = () => {};
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+const toSubRoute = (r: MailAiRoute): SubagentRoute => ({
+  backend: r.backend,
+  group: r.group,
+  model: r.model,
+  effort: r.effort,
+});
+
+const fromSubRoute = (r: SubagentRoute): MailAiRoute => ({
+  backend: r.backend,
+  group: r.group,
+  model: r.model,
+  effort: r.effort,
+});
 
 export function MailSettingsView({ settings, onSave }: MailSettingsViewProps) {
   const [busy, setBusy] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
+  const { subagents } = useSubagents(noopFlash);
+
+  const [claudeModels, setClaudeModels] = useState<Record<string, ClaudeAccountModels>>({});
+  const claudeSeqs = useRef(new Map<string, number>());
+  const claudeLoaded = useRef(new Set<string>());
+  const aliveRef = useRef(true);
+
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => { aliveRef.current = false; };
+  }, []);
+
+  const loadClaudeModels = useCallback((accountId: string, refresh: boolean) => {
+    if (!refresh && claudeLoaded.current.has(accountId)) return;
+    const seq = (claudeSeqs.current.get(accountId) ?? 0) + 1;
+    claudeSeqs.current.set(accountId, seq);
+    setClaudeModels((prev) => ({
+      ...prev,
+      [accountId]: { list: prev[accountId]?.list ?? null, map: prev[accountId]?.map ?? null, loading: true },
+    }));
+    api.cliModels({ account: accountId, refresh })
+      .then((r) => {
+        if (!aliveRef.current || claudeSeqs.current.get(accountId) !== seq) return;
+        claudeLoaded.current.add(accountId);
+        setClaudeModels((prev) => ({
+          ...prev,
+          [accountId]: { list: r?.models ?? null, map: prev[accountId]?.map ?? null, loading: false },
+        }));
+      })
+      .catch(() => {
+        if (!aliveRef.current || claudeSeqs.current.get(accountId) !== seq) return;
+        setClaudeModels((prev) => ({
+          ...prev,
+          [accountId]: { list: prev[accountId]?.list ?? null, map: prev[accountId]?.map ?? null, loading: false },
+        }));
+      });
+  }, []);
 
   const save = async (key: string, patch: Partial<MailSettings>) => {
     setBusy(key);
@@ -51,11 +100,70 @@ export function MailSettingsView({ settings, onSave }: MailSettingsViewProps) {
     }
   };
 
+  const accounts = subagents?.accounts ?? [];
+  const defaultAccounts = subagents?.defaultAccounts;
+  const route = settings.ai.route;
+  const subRoute = route ? toSubRoute(route) : null;
+  const defaultAccountId = subRoute
+    ? resolveGroupDefaultAccountId(subRoute.group, accounts, defaultAccounts)
+    : undefined;
+
+  useEffect(() => {
+    if (defaultAccountId) loadClaudeModels(defaultAccountId, false);
+  }, [defaultAccountId, loadClaudeModels]);
+
+  const setRoute = (next: MailAiRoute | null) => {
+    void save('route', { ai: { ...settings.ai, route: next } });
+  };
+
+  const groupItems: MenuEntry[] = [
+    {
+      key: 'auto',
+      label: '自动（Haiku，省额度）',
+      note: '自动选用可用的 Claude / API / Kiro 账号与 Haiku，不开思考',
+      checked: route === null,
+      onSelect: () => {
+        if (route !== null) setRoute(null);
+      },
+    },
+    { kind: 'sep', key: 'sep-auto' },
+    ...buildGroupMenuItems({
+      accounts,
+      defaultAccounts,
+      currentRoute: subRoute,
+      filterGroup: (g) => backendForGroup(g) === 'claude',
+      onSelect: (group: DelegateAccountGroup) => {
+        if (route?.group === group) return;
+        setRoute({ backend: backendForGroup(group), group, model: null, effort: null });
+      },
+    }),
+  ];
+
+  const controls = subRoute
+    ? buildRouteControls({
+        route: subRoute,
+        defaultAccountId,
+        onChangeRoute: (next) => setRoute(fromSubRoute(next)),
+        claudeModels,
+        onLoadClaudeModels: loadClaudeModels,
+      })
+    : null;
+
+  // 邮件整理不跟随主会话：Claude 的「跟随主会话」项改叫「默认」/「不思考」
+  const modelItems = controls?.modelItems.map((m) =>
+    'key' in m && m.key === 'cm:follow' ? { ...m, label: '默认', note: '使用该账号的默认模型' } : m,
+  ) ?? [];
+  const modelLabel = controls ? (route?.model ? controls.modelLabel : '默认') : '';
+
+  const effortItems = controls?.effortItems.map((m) =>
+    'key' in m && m.key === 'ce:follow' ? { ...m, label: '不思考', note: '关闭思考，最快、省额度（默认）' } : m,
+  ) ?? [];
+  const effortLabel = controls ? (route?.effort ? controls.effortText : '不思考') : '';
+
+  const groupLabel = route ? groupMeta(route.group).label : '自动（Haiku，省额度）';
+  const groupIcon = route ? <BrandIcon kind={brandOf(route.group)} size={14} /> : undefined;
+  const routeDisabled = !settings.ai.enabled || busy === 'route';
   const syncValue = SYNC_ITEMS.some((i) => i.value === String(settings.syncMinutes)) ? String(settings.syncMinutes) : '5';
-  const mk = routeKey(settings.ai.route);
-  const modelOptions = mk === 'custom'
-    ? [...MODEL_OPTIONS, { value: 'custom', label: `自定义：${settings.ai.route?.model ?? '默认'}` }]
-    : MODEL_OPTIONS;
 
   return (
     <div className="cz-mail-set">
@@ -97,19 +205,44 @@ export function MailSettingsView({ settings, onSave }: MailSettingsViewProps) {
             onCheckedChange={(v) => void save('ai', { ai: { ...settings.ai, enabled: v } })}
           />
         </SettingRow>
-        <SettingRow label="模型">
-          <Select
-            size="sm"
-            aria-label="整理用的模型"
-            value={mk}
-            options={modelOptions}
-            disabled={!settings.ai.enabled || busy === 'model'}
-            onValueChange={(v) => {
-              if (v === 'custom' || v === mk) return;
-              void save('model', { ai: { ...settings.ai, route: keyRoute(v) } });
-            }}
+        <div className="cz-sub__field is-full">
+          <span className="cz-sub__field-label">账号类型</span>
+          <RoutePick
+            name="整理账号类型"
+            label={groupLabel}
+            icon={groupIcon}
+            items={groupItems}
+            minWidth={240}
+            disabled={routeDisabled}
           />
-        </SettingRow>
+        </div>
+        {controls && (
+          <div className="cz-sub__fields">
+            <div className={`cz-sub__field${controls.showEffort ? '' : ' is-full'}`}>
+              <span className="cz-sub__field-label">模型</span>
+              <RoutePick
+                name="整理模型"
+                label={modelLabel}
+                items={modelItems}
+                onOpen={controls.onOpenModel}
+                disabled={routeDisabled}
+              />
+            </div>
+            {controls.showEffort && (
+              <div className="cz-sub__field">
+                <span className="cz-sub__field-label">思考等级</span>
+                <RoutePick
+                  name="整理思考等级"
+                  label={effortLabel}
+                  items={effortItems}
+                  onOpen={controls.onOpenEffort}
+                  effort
+                  disabled={routeDisabled}
+                />
+              </div>
+            )}
+          </div>
+        )}
         <p className="cz-mail-set__hint">
           只处理新到的邮件，每 10 封一批：分类、一句话摘要、提取验证码和金额日期，重要的弹出通知；广告和垃圾邮件归入「已过滤」。
           关闭后仍会用本地规则识别验证码。提示词可在「自我优化」里调整。

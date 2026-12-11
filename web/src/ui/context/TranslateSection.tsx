@@ -11,8 +11,8 @@ import { Fold, useFoldOpen, type FoldTone } from './Fold';
 import { Switch } from './Switch';
 import {
   Pick as RoutePick, brandOf, buildGroupMenuItems, buildRouteControls, formatRouteSummary, resolveGroupDefaultAccountId,
-  type SubagentsProps,
-} from './Subagents';
+} from './routeControls';
+import type { SubagentsProps } from './Subagents';
 import './TranslateSection.css';
 
 export const TRANSLATE_STATE_EVENT = 'cosyee:translate-state';

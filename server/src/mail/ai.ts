@@ -2,8 +2,8 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { MAIL_CODE_TTL_MS } from '@cosyee/shared';
-import type { CachePoint, LedgerAccountKind, LedgerBackend, TranslateRoute } from '@cosyee/shared';
+import { EFFORTS, MAIL_CODE_TTL_MS } from '@cosyee/shared';
+import type { CachePoint, DelegateEffort, Effort, LedgerAccountKind, LedgerBackend, MailAiRoute } from '@cosyee/shared';
 import { createClaudeOneShot, runWithConcurrency } from '../evolve/triggerEval.js';
 import { cachePointToRequest, emitLedgerRequest } from '../ledger/collect/common.js';
 import { assetDir, readSkillAsset } from '../skillAssets.js';
@@ -24,7 +24,11 @@ export const MAIL_AI_CONCURRENCY = 2;
 export const MAIL_AI_BODY_MAX_CHARS = 1500;
 export const MAIL_NOTICE_MAX_AGE_MS = 24 * 60 * 60_000;
 const MAIL_AI_TIMEOUT_MS = 60_000;
+const MAIL_AI_THINKING_TIMEOUT_MS = 120_000;
 const PROMPT_CACHE_TTL_MS = 30_000;
+
+const asClaudeEffort = (e: DelegateEffort | null | undefined): Effort | null =>
+  e && EFFORTS.some((x) => x.id === e) ? (e as Effort) : null;
 
 const VALID_CATEGORIES = new Set<MailCategory>([
   'important',
@@ -330,6 +334,7 @@ function recordMailUsage(
   point: CachePoint,
   meta: { backend: LedgerBackend; account?: string; accountKind?: LedgerAccountKind },
   now: () => number,
+  effort: Effort | null = null,
 ): void {
   try {
     if (!point.id) return;
@@ -343,7 +348,7 @@ function recordMailUsage(
       layer: 'mail',
       agent: null,
       toolUseId: null,
-      effort: null,
+      effort,
     });
     emitLedgerRequest(req);
   } catch { /* 用量只为记账，绝不影响邮件整理 */ }
@@ -356,7 +361,7 @@ export interface MailAiOptions {
   getConfig: () => MailAiConfig;
   claudeDeps?: ClaudeTranslateDeps;
   /** 测试或自定义模型调用覆盖 */
-  runModel?: (systemPrompt: string, userPrompt: string, signal: AbortSignal, route: TranslateRoute | null) => Promise<string>;
+  runModel?: (systemPrompt: string, userPrompt: string, signal: AbortSignal, route: MailAiRoute | null) => Promise<string>;
   onNotice?: (notice: MailNotice) => void;
   now?: () => number;
   batchSize?: number;
@@ -478,7 +483,7 @@ export class MailAi {
 
   private async runBatch(
     batch: Array<{ msg: CachedMessageRow; plainText: string }>,
-    route: TranslateRoute | null,
+    route: MailAiRoute | null,
   ): Promise<void> {
     if (this.stopped || this.abortCtrl.signal.aborted) return;
 
@@ -559,7 +564,7 @@ export class MailAi {
     systemPrompt: string,
     userPrompt: string,
     signal: AbortSignal,
-    route: TranslateRoute | null,
+    route: MailAiRoute | null,
   ): Promise<string> {
     if (this.customRunModel) {
       return this.customRunModel(systemPrompt, userPrompt, signal, route);
@@ -568,20 +573,24 @@ export class MailAi {
       throw new Error('未配置邮件整理模型依赖');
     }
 
-    const onUsage: TranslateRun['onUsage'] = (point, meta) => {
-      recordMailUsage(point, meta, this.now);
-    };
-
     if (!route) {
+      const onUsage: TranslateRun['onUsage'] = (point, meta) => {
+        recordMailUsage(point, meta, this.now, null);
+      };
       const oneShot = createClaudeOneShot(this.claudeDeps, 'haiku', MAIL_AI_TIMEOUT_MS, onUsage);
       return oneShot(systemPrompt, userPrompt, signal);
     }
 
-    const runner = createClaudeRunner(this.claudeDeps, route, { systemPrompt, rawMessage: true });
+    const effort = asClaudeEffort(route.effort);
+    const timeoutMs = effort && effort !== 'low' ? MAIL_AI_THINKING_TIMEOUT_MS : MAIL_AI_TIMEOUT_MS;
+    const onUsage: TranslateRun['onUsage'] = (point, meta) => {
+      recordMailUsage(point, meta, this.now, effort);
+    };
+    const runner = createClaudeRunner(this.claudeDeps, route, { systemPrompt, rawMessage: true, effort });
     const ac = new AbortController();
     const onAbort = () => ac.abort();
     signal.addEventListener('abort', onAbort, { once: true });
-    const timer = setTimeout(() => ac.abort(), MAIL_AI_TIMEOUT_MS);
+    const timer = setTimeout(() => ac.abort(), timeoutMs);
     try {
       const res = await runner.run({
         lang: 'zh',

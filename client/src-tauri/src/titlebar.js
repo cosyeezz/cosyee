@@ -64,6 +64,25 @@
       open: function (url) { return browserWindowCall('open', url); },
       close: function () { return browserWindowCall('close'); }
     };
+    var panelWindowCall = function (name, action, opts) {
+      var T = window.__TAURI__;
+      if (!T || !T.core || !T.core.invoke) return Promise.reject(new Error('当前环境不支持独立窗口'));
+      var o = opts || {};
+      return T.core.invoke('panel_window', {
+        name: name,
+        action: action,
+        query: o.query || null,
+        title: o.title || null,
+        width: typeof o.width === 'number' ? o.width : null,
+        height: typeof o.height === 'number' ? o.height : null,
+        minWidth: typeof o.minWidth === 'number' ? o.minWidth : null,
+        minHeight: typeof o.minHeight === 'number' ? o.minHeight : null
+      }).then(function () { return undefined; });
+    };
+    window.__cosyeePanelWindow = {
+      open: function (name, opts) { return panelWindowCall(name, 'open', opts); },
+      close: function (name) { return panelWindowCall(name, 'close'); }
+    };
   }
 
   // ── 系统默认浏览器打开外链桥接（桌面与手机，服务端页面）──
@@ -117,7 +136,8 @@
   // 不用 #hash：macOS 客户端实测带 #cz-carry= 跳转时服务端返回 404「文件不存在」（# 之后的内容进了请求路径，
   // 其中的 cz.flowZoom 被当成扩展名）；查询参数不影响路径，服务端照常回 index.html。
   // 值为 null 表示当前页面没设（用默认），目标上也删掉，两边保持一致。
-  var CARRY = ['cz-layout', 'cz-mode', 'cz-theme', 'cz.flowZoom', 'cosyee.browser.width'];
+  // 独立窗口偏好键（cz-popout-<name>）：新面板接入独立窗口时在此登记，切服务器时一并带走
+  var CARRY = ['cz-layout', 'cz-mode', 'cz-theme', 'cz.flowZoom', 'cosyee.browser.width', 'cz-popout-mail'];
   var CARRY_KEY = 'cz-carry';
   function carryQuery() {
     var o = {};

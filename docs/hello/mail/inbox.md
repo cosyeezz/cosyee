@@ -4,6 +4,9 @@ paths:
   - server/src/mail/
   - server/src/http.ts
   - server/src/server.ts
+  - web/src/ui/mail/
+  - web/src/ui/popout/
+  - client/src-tauri/src/panelwin.rs
 ---
 
 ## 概要
@@ -25,7 +28,7 @@ paths:
 - 核心服务（`server/src/mail/service.ts`、`cache.ts`、`sync.ts`、`ai.ts`）：
   - 本地 SQLite 缓存（`cache.ts`，`<mailDir>/cache.db` WAL 模式）：`messages`（含 AI 分类/摘要/重要度/验证码/事实与失败重试计数）、`bodies`（300MB 或 2000 封 LRU 淘汰）、`sync_state`、`notices`（保留最近 50 条）。`uidValidity` 变更清理账号数据，删除账号级联清理；数据库打不开时整体退回内存模式。
   - 后台增量同步（`sync.ts`，`MailSync`）：`setTimeout`+`unref` 定时串行同步各账号；首次拉最近 200 封及 2KB snippet，后续按 `uidNext:*` 增量拉新并用 CONDSTORE `changedSince`（或最近 200 封）刷新 flags；新邮件后台并发 2 预取正文并投递 `MailAi`；同步完成广播 `mail.synced`。IMAP 空闲断开时间动态设为 `max(5 分钟, 同步间隔 + 1 分钟)`。
-  - 智能整理与通知（`ai.ts`，`MailAi`）：每批 ≤10 封、并发 ≤2，提示词位于 `assets/references/ai-triage.md`（热读取 + 内置兜底）；`route=null` 走 `createClaudeOneShot(haiku)`，有 `route` 走 `createClaudeRunner`，用量以 `layer='mail'` 记入账本；容错解析单封失败下次同步最多重试一次；本地验证码规则兜底（模型关闭或失败也生效）；24 小时内命中通知且按 `messageId` 去重，写库并广播 `mail.notify`。
+  - 智能整理与通知（`ai.ts`，`MailAi`）：每批 ≤10 封、并发 ≤2，提示词位于 `assets/references/ai-triage.md`（热读取 + 内置兜底）；`route`（`MailAiRoute`，仅限 Claude 系账号类型，含 `group`/`model`/`effort`）为 `null` 时走 `createClaudeOneShot(haiku)`，指定 `route` 时走 `createClaudeRunner` 并透传 `effort`（开启非最低档思考时超时从 60s 放宽到 120s），用量以 `layer='mail'` 记入账本；容错解析单封失败下次同步最多重试一次；本地验证码规则兜底（模型关闭或失败也生效）；24 小时内命中通知且按 `messageId` 去重，写库并广播 `mail.notify`。
   - 列表与正文：`listMessages` 走本地缓存分页、`category` 筛选（`all` 排除 `promo`/`spam`，`filtered` = `promo`+`spam`）、返回 `counts`/`syncedAt`；`q` 先查本地再由 IMAP 搜索补充；`readMessage` 命中 `bodies` 直接返回。
   - 设置：存在 `state.json` 的 `mail` 字段（`workspaces.ts` `sanitizeMailSettings` / `getMailSettings` / `setMailSettings`）。
 - HTTP 与 Agent 接口（`server/src/http.ts` `mailRoutes`）：
@@ -37,9 +40,10 @@ paths:
   - `MailPanel.tsx`：居中大模态；宽屏三栏（侧栏分类「全部/重要/验证码/账单/订阅/已过滤」+ 邮箱筛选 + 底部「管理邮箱/设置」 / 列表 / 正文），≤1023px 侧栏收起：「管理邮箱 / 设置」移到头部，列表上方是换行的筛选行（邮箱下拉 + 分类芯片，不横向滚动，竖屏窗口也能看到入口），≤720px 列表与正文两级切换，≤600px 全屏。列表走本地缓存（`counts`/`syncedAt` 显示在标题副行），条目带 AI 分类徽标、验证码与摘要；`initialMessageId` 打开即定位到指定邮件。数据源可注入 `MailClient`。
   - `MailReader.tsx`：顶部 AI 卡片（分类、摘要、可复制的大号验证码、账单等事实网格）；正文放 `sandbox` iframe（不许脚本）+ `srcdoc`，CSP 默认拦远程图片，「显示图片」后放开；固定宽度的邮件由阅读区按容器宽度整体缩放；附件可预览图片或下载。`mailFormat.ts` 管 srcdoc、远程图片判定、日期、分类文案。
   - `MailAccounts.tsx`：账号列表与添加 / 编辑表单（预设下拉、按邮箱后缀自动选预设、分步接入指引与可复制链接、服务器与代理折叠、测试连接，错误原文直出）；Outlook 走设备码块（显示代码 + 打开验证页 + 轮询 `oauth/:jobId`，出现后自动滚入视野），`needsReauth` 账号显示「重新登录」。
-  - `MailSettings.tsx`：自动拉取间隔、自动加载远程图片、整理新邮件开关与模型（Outlook 固定用通用 client_id，界面不提供覆盖）；提示词在「自我优化」里调。`MailCopy.tsx` 是带反馈的复制按钮。
+  - `MailSettings.tsx`：自动拉取间隔、自动加载远程图片、整理新邮件开关与路线选择（复用 `routeControls.tsx` 可选「自动（Haiku，省额度）」或 Claude 系账号类型 + 模型 + 思考等级，默认不思考；Outlook 固定用通用 client_id，界面不提供覆盖）；提示词在「自我优化」里调。`MailCopy.tsx` 是带反馈的复制按钮。
   - `MailNotice.tsx`（挂在 `MainApp.tsx`，面板打开时 `suppressed`）：订阅 `mail.notify`，新通知在顶部居中横幅停留 6 秒（`FLASH_MS`）；收起态是贴顶边约 10px 的小拉手（避开标题栏按钮），悬停/键盘聚焦展开为「N 条邮件提醒」胶囊，点开列表最多 10 条，验证码可直接复制，点条目经 `openMailAt` 打开面板定位到该邮件。
-  - 预览页 `?dev=mail`（`web/src/dev/mail.tsx`，假数据，`scene=ready|empty|error|outlook|notice`；`notice=pill` 不弹新通知横幅、只看收起态，`oauth=done` 让设备码登录成功）。
+  - 独立窗口（仅桌面客户端）：接入通用面板独立窗口能力（详见 `docs/hello/ui/panel-window.md`，`name='mail'`，路由 `/?panel=mail[&message=<id>]`，偏好键 `cz-popout-mail`）。`MailWindowApp.tsx` 处理初始 `?message=` 与主窗口 `open({ messageId })` 消息；`MailPanel` 支持 `mode="window"`（跳过 `useDismiss`、无遮罩、占满窗口、头部「放回应用内」按钮）；关掉独立窗口不改偏好，只有点「放回应用内」才恢复内嵌；通知浮窗仅在内嵌面板打开时 `suppressed`，点击通知在独立窗口存活时经 `usePanelWindowChannel('mail')` 转发 `open({ messageId })` 并聚焦。
+  - 预览页 `?dev=mail`（`web/src/dev/mail.tsx`，假数据，`scene=ready|empty|error|outlook|notice`；`window=1` 预览独立窗口全屏模式，`notice=pill` 不弹新通知横幅、只看收起态，`oauth=done` 让设备码登录成功）。
 
 ## 踩坑
 

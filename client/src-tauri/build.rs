@@ -72,8 +72,9 @@ fn main() {
         "qr_overlay_crop",
         "qr_overlay_complete",
         "qr_overlay_cancel",
-        // 内置浏览器独立窗口：给服务端页面（经 titlebar.js 桥接），只能从主窗口调
+        // 内置浏览器与通用面板独立窗口：给服务端页面（经 titlebar.js 桥接），只能从主窗口调
         "browser_window",
+        "panel_window",
         // 本机远程连接转发：仅桌面服务端页面（经 titlebar.js 桥接），转发到本机 127.0.0.1:7878
         "local_remote",
         "local_send_files",
