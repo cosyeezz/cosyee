@@ -5,7 +5,7 @@
 /* ───── 10 色标签与头像调色板（深浅主题各一套，确保对比度 ≥ 4.5:1） ───── */
 .cz-2fa-pop,
 .cz-2fa-menu,
-.cz-2fa-scrim {
+.cz-2fa-dlg {
   --tf-slate: #94a3b8;
   --tf-red: #f87171;
   --tf-orange: #fb923c;
@@ -19,7 +19,7 @@
 }
 :root[data-theme="light"] .cz-2fa-pop,
 :root[data-theme="light"] .cz-2fa-menu,
-:root[data-theme="light"] .cz-2fa-scrim {
+:root[data-theme="light"] .cz-2fa-dlg {
   --tf-slate: #526071;
   --tf-red: #d93848;
   --tf-orange: #d45d14;
@@ -1225,9 +1225,13 @@
   display: flex;
   gap: 6px;
 }
-.cz-2fa-inline-tag .cz-2fa-input {
+.cz-2fa-inline-tag .cz-2fa-input,
+.cz-2fa-inline-tag .ui-input {
   flex: 1 1 0;
   min-width: 0;
+}
+.cz-2fa-inline-tag .ui-btn {
+  flex: none;
 }
 
 /* 高级参数：折叠头 + 摘要，展开用 grid 行高 0fr → 1fr（唯一例外的非 transform 动画，内容量很小） */
@@ -1477,85 +1481,16 @@
   to { transform: rotate(360deg); }
 }
 
-/* ───── 模态对话框 ───── */
-.cz-2fa-scrim {
-  position: fixed;
-  inset: 0;
-  z-index: 90;
-  display: grid;
-  place-items: center;
-  padding: 16px;
-  background: var(--scrim);
-  transition: opacity 150ms ease;
-}
-@starting-style {
-  .cz-2fa-scrim { opacity: 0; }
-}
-.cz-2fa-scrim.is-leaving {
-  opacity: 0;
-  transition-duration: 120ms;
-  pointer-events: none;
-}
-
-.cz-2fa-modal {
-  width: min(340px, 100%);
-  max-height: 80vh;
-  display: flex;
-  flex-direction: column;
-  border-radius: var(--r-lg);
-  border: 1px solid var(--border-strong);
-  background: var(--bg-menu);
-  box-shadow: 0 20px 50px rgba(0, 0, 0, .42);
-  color: var(--text);
-  overflow: hidden;
-  transition: opacity 160ms var(--ease-out), transform 160ms var(--ease-out);
-}
-@starting-style {
-  .cz-2fa-modal {
-    opacity: 0;
-    transform: translateY(8px) scale(.96);
-  }
-}
-.cz-2fa-modal.is-leaving {
-  opacity: 0;
-  transform: scale(.97);
-  transition-duration: 110ms;
-}
-.cz-2fa-modal__head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 11px 12px 10px 14px;
-  border-bottom: 1px solid var(--border);
-}
-.cz-2fa-modal__title {
-  margin: 0;
-  font-size: 13.5px;
-  font-weight: 600;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.cz-2fa-modal__body {
-  padding: 12px 14px 14px;
-  overflow-y: auto;
-}
+/* ───── 模态对话框内容 ───── */
 .cz-2fa-modal__desc {
-  margin: 0 0 12px;
-  font-size: 12.5px;
+  margin: 0;
+  font-size: var(--fs-xs);
   color: var(--text-2);
   line-height: 1.5;
   text-wrap: pretty;
 }
 .cz-2fa-modal__desc.is-danger {
   color: var(--danger);
-}
-.cz-2fa-modal__foot {
-  display: flex;
-  justify-content: flex-end;
-  gap: 8px;
-  margin-top: 12px;
 }
 
 .cz-2fa-mform {

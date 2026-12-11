@@ -127,7 +127,8 @@ describe('Codex accountParts & AccountQuota', () => {
   it('AddTargetSeg 支持 codex 选项与禁用提示', () => {
     const onChange = vi.fn();
     mount(<AddTargetSeg target="claude" codexDisabled onChange={onChange} />);
-    const codexRadio = host!.querySelector<HTMLButtonElement>('[data-target="codex"]')!;
+    const codexRadio = [...host!.querySelectorAll<HTMLButtonElement>('[aria-label="添加到"] button')]
+      .find((b) => b.textContent?.trim() === 'Codex')!;
     expect(codexRadio.disabled).toBe(true);
     expect(host!.textContent).toContain('没有安装 Codex CLI');
   });

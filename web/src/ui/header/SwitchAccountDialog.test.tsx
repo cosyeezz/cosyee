@@ -4,7 +4,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type { UsageInfo } from '@cosyee/shared';
 import { SwitchAccountDialog, defaultModelConfig, lowText, remainPct, type SwitchAccountDialogProps } from './SwitchAccountDialog';
-import { pickSelect, selectValue } from '../kit/selectTestUtils';
+import { openSelect, pickSelect, selectValue } from '../kit/selectTestUtils';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -215,5 +215,23 @@ describe('SwitchAccountDialog', () => {
     mount({ onConfirm: vi.fn().mockRejectedValue(new Error('目标账号未登录')) });
     await click(btn('仅切换'));
     expect(dlg().textContent).toContain('目标账号未登录');
+  });
+
+  it('下拉打开时按 Esc 只关下拉，再按 Esc 才关弹窗', async () => {
+    const onClose = vi.fn();
+    mount({ models: { b: MODELS }, defaults: { model: 'm1', effort: 'high' }, onClose });
+    await openSelect(dlg().querySelector<HTMLElement>('[aria-label="模型"]')!);
+    expect(document.querySelectorAll('[role="option"]').length).toBeGreaterThan(0);
+
+    act(() => {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    });
+    expect(onClose).not.toHaveBeenCalled();
+    expect(document.querySelectorAll('[role="option"]').length).toBe(0);
+
+    act(() => {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 });

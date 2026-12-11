@@ -10,6 +10,9 @@ paths:
   - web/src/core/theme.ts
   - web/src/ui/designSystem/themePacks.ts
   - web/src/ui/designSystem/DesignPopover.tsx
+  - web/src/ui/kit/Dialog.tsx
+  - web/src/ui/sidebar/ActionButtons.tsx
+  - web/src/ui/sidebar/useDismiss.ts
 ---
 
 ## 概要
@@ -20,6 +23,10 @@ paths:
 - 主题包（Cosyee 自身外观）：`web/src/ui/designSystem/themePacks.ts` 直接打包 `design/ui-spec.json` 与 `design/designs/*.json`，每套含白天与黑夜配色；默认主题包 = `design/active.json`（已在 tokens.css）。设计系统浮层顶部「外观」区选白天 / 黑夜 / 跟随系统与主题包，顶栏不再有外观按钮。非默认主题包用 `html:root` 选择器生成变量，CSS 缓存在 localStorage（`cz-theme-pack`、`cz-theme-pack-css`），`core/theme.ts` 的 installTheme 首帧前注入 `<style id="cz-theme-pack">`，main.tsx 启动后按最新设计数据刷新。试穿期间 `suspendThemePack` 暂停主题包。
 - 预设（随安装包分发）：`server/src/uiDesign/assets/spec/presets/cosyee/` 是 `design/` 的逐字副本，`preset.test.ts` 校验一致；改了 `design/` 运行 `node server/scripts/sync-design-preset.mjs`。`spec init` 默认 `--preset cosyee`（项目字段 tokensOut / scan / ignore / kitDir 换成 starter 值，去掉 gallery），`--preset starter` 为通用模板；`/api/design/init` 收 `preset`，面板空状态两个按钮对应两种预设。
 - 收紧：单模块先 `spec lint --files <文件…>` 自查；修完跑 `node server/src/uiDesign/assets/scripts/ui.mjs spec baseline`，有增项会拒绝，`--force` 才覆盖。
+
+- 居中弹窗统一用 kit `Dialog`（`web/src/ui/kit/Dialog.tsx`，类 `ui-dialog`，宽 sm 320 / md 400 / lg 520 / xl 820）：右上 ✕、Esc、取消都走 `close()`；`dismiss="outside"` 点外面关，`"form"` 不关；`busy` 时一律不关。`guard` 有值时关闭前把底栏原地换成「继续 / 放弃」询问（再按 Esc = 继续），确认放弃先 `onDiscard` 再 `onClose`；提交成功用 `leave()` 跳过询问。收回动画期间内容冻结（`frozenRef`）。内部用 `useDismiss` 的 `escOnly` 层，处理过的 Esc 会 `preventDefault`，面板里手写的 window 级 Esc 监听要先判断 `e.defaultPrevented`。预览 `?dev=dialogs`。
+- 删除确认分两级，都走 `ConfirmActionButton`（`web/src/ui/sidebar/ActionButtons.tsx`）或同款：单条可恢复用按钮旁气泡；批量、不可恢复用居中卡（`card`），红色实底按钮（`variant="danger"` + `is-solid`）写后果和数量。
+- `sidebar/Field` 整个是 `<label>`，只放输入框；放按钮组要用 `div.cz-field` + `role="group"`，否则点文字会误触第一个按钮。
 
 ## 踩坑
 

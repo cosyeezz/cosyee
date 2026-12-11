@@ -61,7 +61,7 @@
 }
 .ui-btn--danger {
   background: color-mix(in srgb, var(--danger) 14%, transparent);
-  color: var(--danger);
+  color: color-mix(in srgb, var(--danger) 78%, var(--text));
   border-color: color-mix(in srgb, var(--danger) 35%, transparent);
 }
 .ui-btn:is(:hover, .is-hover) { background: var(--bg-hover); border-color: var(--border-strong); color: var(--text); }
@@ -74,7 +74,19 @@
 .ui-btn--danger:is(:hover, .is-hover) {
   background: color-mix(in srgb, var(--danger) 24%, transparent);
   border-color: color-mix(in srgb, var(--danger) 50%, transparent);
-  color: var(--danger);
+  color: color-mix(in srgb, var(--danger) 78%, var(--text));
+}
+/* 批量 / 不可恢复的确认卡片用实底红按钮，和气泡里的淡底区分 */
+.ui-btn--danger.is-solid {
+  background: var(--danger);
+  border-color: transparent;
+  color: var(--bg);
+  font-weight: 600;
+}
+.ui-btn--danger.is-solid:is(:hover, .is-hover) {
+  background: color-mix(in srgb, var(--danger) 88%, var(--text));
+  border-color: transparent;
+  color: var(--bg);
 }
 .ui-btn:is(:active, .is-press) { transform: scale(.97); }
 .ui-btn:is(:focus-visible, .is-focus) {
@@ -100,6 +112,10 @@
 .ui-btn--danger.is-loading::after {
   border-color: color-mix(in srgb, var(--danger) 30%, transparent);
   border-top-color: var(--danger);
+}
+.ui-btn--danger.is-solid.is-loading::after {
+  border-color: color-mix(in srgb, var(--bg) 30%, transparent);
+  border-top-color: var(--bg);
 }
 
 /* icon-button */
@@ -1279,6 +1295,10 @@ button.ui-sortable__summary:focus-visible { outline: 2px solid color-mix(in srgb
   padding: var(--sp-1) var(--sp-4) var(--sp-4);
 }
 .ui-dialog__body > * { flex: none; }
+.ui-dialog__body:has(> .ui-dialog__text),
+.ui-dialog__body:has(> .ui-dialog__note) { gap: var(--sp-2); }
+.ui-dialog__text { margin: 0; font-size: var(--fs-sm); line-height: var(--lh); color: var(--text); text-wrap: pretty; }
+.ui-dialog__note { margin: 0; font-size: var(--fs-sm); line-height: var(--lh); color: var(--text-2); text-wrap: pretty; }
 .ui-dialog__foot {
   flex: none;
   display: flex;

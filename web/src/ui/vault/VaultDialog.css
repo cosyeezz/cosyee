@@ -1,8 +1,8 @@
-/* 保险箱对话框：沿用账号对话框外壳（cz-acct-dlg），这里只补标题区、恢复码、概况与文件列表 */
-.cz-vault-dlg { gap: var(--sp-4); }
+/* 保险箱对话框：标题区、恢复码、概况与文件列表 */
 
 /* 标题区：圆角图标块 + 标题 + 一行状态（点 + 文字） */
 .cz-vault-head { display: flex; align-items: center; gap: var(--sp-3); }
+.cz-vault-head__title { font-size: var(--fs-lg); font-weight: 600; color: var(--text); }
 .cz-vault-head__ic {
   flex: none;
   display: grid;
@@ -28,6 +28,9 @@
 .cz-vault-body { display: flex; flex-direction: column; gap: var(--sp-3); animation: cz-vault-swap 160ms var(--ease-out); }
 @keyframes cz-vault-swap { from { opacity: 0; transform: translateY(2px); } }
 .cz-vault-body b { color: var(--text); font-weight: 600; }
+.cz-vault-text { margin: 0; font-size: var(--fs-sm); line-height: var(--lh); color: var(--text-2); text-wrap: pretty; }
+.cz-vault-text--muted { color: var(--text-3); }
+.cz-vault-text--error { color: var(--danger); }
 
 /* 恢复码：等宽字体分组，4 组一行；最后一组是校验码，字色略淡 */
 .cz-vault-codebox {
@@ -135,8 +138,6 @@
 }
 .cz-vault-link:hover { color: var(--text); text-decoration-color: currentColor; }
 
-/* 主按钮里图标 + 文字 */
-.cz-vault-primary { display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
 .cz-vault-spin { animation: cz-vault-spin 900ms linear infinite; }
 @keyframes cz-vault-spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .cz-vault-spin, .cz-vault-body { animation: none; } }

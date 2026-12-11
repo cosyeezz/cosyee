@@ -2,12 +2,9 @@
 // 两组各有账号（写明能不能用与各窗口剩余，打开期间定时刷新额度）、模型、思考程度下拉；模型按账号取，默认值规则见 handoffDefaults。
 // 会话正在执行时不能交接（主按钮灰掉并提示），错误显示在框内。
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
 import { clampEffort, effortsFor, type Effort, type HandoffChoice, type HandoffPref, type SessionConfig, type UsageInfo } from '@cosyee/shared';
-import { useMorph } from '../motion/morph';
-import { useFocusTrap } from '../sidebar/useFocusTrap';
 import { Icon } from '../icons/Icon';
-import { Button, Select } from '../kit';
+import { Button, Dialog, Select, type DialogHandle } from '../kit';
 import { defaultModelConfig, lowText, lowestWindow, remainPct, useLiveQuota, type AccountModelSource } from './SwitchAccountDialog';
 import { accountAvail, recommendAccount } from './accountAvail';
 import { AccountAvailRow } from './AccountAvailRow';
@@ -186,11 +183,7 @@ export function HandoffDialog({ from, accounts, pref, session, models, memory, d
   const running = settings ? false : runningProp;
   const now = useLiveQuota(onRefreshQuota);
   const recommended = useMemo(() => recommendAccount(accounts, from.id, now), [accounts, from.id, now]);
-  const scrimRef = useRef<HTMLDivElement>(null);
-  const panelRef = useRef<HTMLDivElement>(null);
-  const { requestClose } = useMorph(panelRef, { scrimRef, restoreFocus: true });
-  useFocusTrap(panelRef);
-  const close = () => requestClose(onClose);
+  const dialogRef = useRef<DialogHandle>(null);
 
   // 记忆里的账号被停用 / 未登录时落回原账号，再不行取第一个可用账号
   const usable = (id: string) => accounts.some((a) => a.id === id && !a.disabled);
@@ -203,18 +196,6 @@ export function HandoffDialog({ from, accounts, pref, session, models, memory, d
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      // 下拉弹层先处理 Esc（会 preventDefault），这时只关下拉
-      if (e.key === 'Escape' && !busy && !e.defaultPrevented) {
-        e.preventDefault();
-        close();
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  });
-
   const confirm = async () => {
     if (busy || running) return;
     setBusy(true);
@@ -224,73 +205,80 @@ export function HandoffDialog({ from, accounts, pref, session, models, memory, d
         organize: resolveGroup(state.organize, models, memory, defaults),
         target: resolveGroup(state.target, models, memory, defaults),
       });
-      requestClose(onClose);
+      dialogRef.current?.leave();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
       setBusy(false);
     }
   };
 
-  return createPortal(
-    <div ref={scrimRef} className="cz-acct-dlg__scrim cz-modal-scrim" onMouseDown={(e) => { if (e.target === e.currentTarget && !busy) close(); }}>
-      <div ref={panelRef} className="cz-acct-dlg cz-handoff cz-modal" role="dialog" aria-modal="true" aria-labelledby="cz-handoff-title">
-        <div className="cz-handoff__head">
-          <div id="cz-handoff-title" className="cz-acct-dlg__title">{settings ? '整理到新会话执行 · 设置' : '交给新会话'}</div>
-          <p className="cz-handoff__desc">
-            {settings
-              ? '到点或点「立即执行」时，先用整理用的模型把未完成的工作写成交接说明，再交给新会话继续。'
-              : '先用整理用的模型把未完成的工作写成交接说明，再交给新会话继续。'}
-          </p>
-          <p className="cz-handoff__from"><span className="cz-handoff__from-cap">当前会话</span><span className="cz-handoff__from-name">{from.label}</span></p>
-        </div>
-
-        <Group
-          id="cz-handoff-organize"
-          title="整理用"
-          hint="读本会话、写交接说明"
-          value={state.organize}
-          accounts={accounts}
-          models={models}
-          memory={memory}
-          defaults={defaults}
-          disabled={busy}
-          fromId={from.id}
-          recommended={recommended}
-          now={now}
-          onChange={(g) => setState((s) => ({ ...s, organize: g }))}
-          onNeedModels={onNeedModels}
-        />
-        <Group
-          id="cz-handoff-target"
-          title="新会话用"
-          hint="接手交接说明继续做"
-          value={state.target}
-          accounts={accounts}
-          models={models}
-          memory={memory}
-          defaults={defaults}
-          disabled={busy}
-          fromId={from.id}
-          recommended={recommended}
-          now={now}
-          onChange={(g) => setState((s) => ({ ...s, target: g }))}
-          onNeedModels={onNeedModels}
-        />
-
-        {running && (
-          <p className="cz-handoff__running" role="status">
-            <span className="cz-handoff__pulse" aria-hidden="true" />
-            {HANDOFF_RUNNING_HINT}
-          </p>
-        )}
-        {error && <p className="cz-acct-dlg__text cz-acct-dlg__text--error">{error}</p>}
-
-        <div className="cz-acct-dlg__btns">
-          <Button variant="ghost" onClick={close} disabled={busy}>取消</Button>
-          <Button variant="primary" onClick={() => void confirm()} disabled={running} loading={busy}>{settings ? '保存' : '交给新会话'}</Button>
-        </div>
+  return (
+    <Dialog
+      ref={dialogRef}
+      title={settings ? '整理到新会话执行 · 设置' : '交给新会话'}
+      size="lg"
+      dismiss="outside"
+      busy={busy}
+      className="cz-handoff"
+      onClose={onClose}
+      footer={({ close }) => (
+        <>
+          <Button onClick={close} disabled={busy}>取消</Button>
+          <Button variant="primary" onClick={() => void confirm()} disabled={running} loading={busy}>
+            {settings ? '保存' : '交给新会话'}
+          </Button>
+        </>
+      )}
+    >
+      <div className="cz-handoff__head">
+        <p className="cz-handoff__desc">
+          {settings
+            ? '到点或点「立即执行」时，先用整理用的模型把未完成的工作写成交接说明，再交给新会话继续。'
+            : '先用整理用的模型把未完成的工作写成交接说明，再交给新会话继续。'}
+        </p>
+        <p className="cz-handoff__from"><span className="cz-handoff__from-cap">当前会话</span><span className="cz-handoff__from-name">{from.label}</span></p>
       </div>
-    </div>,
-    document.body,
+
+      <Group
+        id="cz-handoff-organize"
+        title="整理用"
+        hint="读本会话、写交接说明"
+        value={state.organize}
+        accounts={accounts}
+        models={models}
+        memory={memory}
+        defaults={defaults}
+        disabled={busy}
+        fromId={from.id}
+        recommended={recommended}
+        now={now}
+        onChange={(g) => setState((s) => ({ ...s, organize: g }))}
+        onNeedModels={onNeedModels}
+      />
+      <Group
+        id="cz-handoff-target"
+        title="新会话用"
+        hint="接手交接说明继续做"
+        value={state.target}
+        accounts={accounts}
+        models={models}
+        memory={memory}
+        defaults={defaults}
+        disabled={busy}
+        fromId={from.id}
+        recommended={recommended}
+        now={now}
+        onChange={(g) => setState((s) => ({ ...s, target: g }))}
+        onNeedModels={onNeedModels}
+      />
+
+      {running && (
+        <p className="cz-handoff__running" role="status">
+          <span className="cz-handoff__pulse" aria-hidden="true" />
+          {HANDOFF_RUNNING_HINT}
+        </p>
+      )}
+      {error && <p className="cz-handoff__err" role="alert">{error}</p>}
+    </Dialog>
   );
 }

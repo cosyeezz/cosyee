@@ -2,13 +2,13 @@
 // 第 1 步打开或复制链接（可粘贴到无痕窗口登录另一个 Google 账号）；第 2 步粘贴授权码或回调后的完整网址。
 // 授权码错误时 agy 会直接退出（status='failed'），提示旧链接已失效，可点「重新获取登录链接」保留已填备注名 / relogin 目标重新发起。
 // 轮询遇到瞬时网络错误会继续按间隔重试，恢复后自动清除该提示；只有 404（登录不存在 / 已结束）才停止并转失败态。
-// 只有点「取消」才会终止登录；重新打开能接续进行中的登录。所有关闭出口走 useMorph 的 requestClose。
+// 只有用户确认放弃（onDiscard）才会终止登录；重新打开能接续进行中的登录。
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { createPortal } from 'react-dom';
 import type { AccountLogin } from '@cosyee/shared';
 import { api, ApiError } from '../../core/api';
-import { useMorph } from '../motion/morph';
-import { useFocusTrap } from './useFocusTrap';
+import { Button, Dialog, TextField, type DialogHandle } from '../kit';
+import { DialogError, KEEP_FORM, KEEP_LOGIN, LoginLead } from './accountDialogParts';
+import { Field } from './Field';
 import { LoginLinkActions } from './LoginLinkActions';
 
 export interface AgyAccountDialogProps {
@@ -33,12 +33,6 @@ const msg = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const pending = (l: AccountLogin | null) => !!l && (l.status === 'starting' || l.status === 'waiting');
 
 export function AgyAccountDialog({ relogin, resume, onClose, onDone, onSwitch, targetSeg, enter }: AgyAccountDialogProps) {
-  const scrimRef = useRef<HTMLDivElement>(null);
-  const panelRef = useRef<HTMLDivElement>(null);
-  const { requestClose } = useMorph(panelRef, { scrimRef, restoreFocus: true, enter });
-  useFocusTrap(panelRef);
-  const close = (fn: () => void = onClose) => requestClose(fn);
-
   // 接续某个账号的重新登录时，即使未显式传 relogin 也保留其 accountId，确保标题与失败重试都指向原账号
   const reloginId = relogin?.id ?? (resume && pending(resume) && resume.accountId ? resume.accountId : null);
   const reloginTitle = relogin?.title ?? reloginId;
@@ -55,7 +49,6 @@ export function AgyAccountDialog({ relogin, resume, onClose, onDone, onSwitch, t
   const [pollTick, setPollTick] = useState(0);
   const started = useRef(false);
   const doneFired = useRef(false);
-  const labelRef = useRef<HTMLInputElement>(null);
 
   const start = async () => {
     setBusy(true);
@@ -74,12 +67,11 @@ export function AgyAccountDialog({ relogin, resume, onClose, onDone, onSwitch, t
     }
   };
 
-  // 重新登录不需要填备注名：打开就开始
+  // 重新登录不需要填备注名：打开就开始（StrictMode 下 effect 会跑两次，用 ref 只启动一次）
   useEffect(() => {
     if (started.current || resume) return;
     started.current = true;
     if (reloginId) void start();
-    else labelRef.current?.focus();
   }, []);
 
   // 轮询进度：瞬时网络错误后继续按间隔重试，恢复后清掉 pollError；只有 404（登录不存在 / 已结束）才停止并进入失败态
@@ -121,9 +113,8 @@ export function AgyAccountDialog({ relogin, resume, onClose, onDone, onSwitch, t
     }
   }, [login, onDone]);
 
-  const cancel = () => {
+  const onDiscard = () => {
     if (login && pending(login)) void api.cancelAgyLogin(login.loginId).catch(() => {});
-    close();
   };
 
   const sendCode = async () => {
@@ -139,66 +130,65 @@ export function AgyAccountDialog({ relogin, resume, onClose, onDone, onSwitch, t
     }
   };
 
-  const title = reloginTitle ? `重新登录：${reloginTitle}` : '添加账号';
+  const title = reloginTitle ? `重新登录：${reloginTitle}` : '添加 Antigravity 账号';
+  const guard = pending(login) ? KEEP_LOGIN : !login && !reloginId && label.trim() !== '' ? KEEP_FORM : null;
+
   let body: ReactNode;
-  let buttons: ReactNode;
+  let renderFooter: (d: DialogHandle) => ReactNode;
 
   if (!login) {
     body = reloginId ? (
-      <p className="cz-acct-dlg__text">{busy ? '正在启动登录…' : '登录没有启动。'}</p>
+      busy ? <LoginLead>正在启动登录…</LoginLead> : <p className="cz-adlg__text">登录没有启动。</p>
     ) : (
       <>
         {targetSeg}
-        <div className={`cz-acct-dlg__pane${enter === false ? ' cz-acct-dlg__swap' : ''}`}>
-          <p className="cz-acct-dlg__text">
-            点「登录」后会生成登录链接，可在无痕窗口中登录另一个 Google 账号，再把页面上的授权码粘贴回来。
+        <div className={`cz-adlg__pane${enter === false ? ' cz-adlg__swap' : ''}`}>
+          <p className="cz-adlg__text">
+            会生成登录链接，可在无痕窗口中登录另一个 Google 账号，再把页面上的授权码粘贴回来。
           </p>
-          <label className="cz-acct-dlg__field">
-            <span>备注名（建议填写，用来区分账号）</span>
-            <input
-              ref={labelRef}
-              className="cz-acct-dlg__input"
-              value={label}
-              maxLength={40}
-              placeholder="例如：工作 / 个人"
-              onChange={(e) => setLabel(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && !busy) void start();
-              }}
-            />
-          </label>
+          <div className="cz-adlg__fields">
+            <Field label="备注名（建议填写，用来区分账号）">
+              <TextField
+                data-autofocus
+                value={label}
+                maxLength={40}
+                placeholder="例如：工作 / 个人"
+                onChange={(e) => setLabel(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !busy) void start();
+                }}
+              />
+            </Field>
+          </div>
         </div>
       </>
     );
-    buttons = (
+    renderFooter = ({ close }) => (
       <>
-        <button type="button" className="cz-acct-dlg__btn" onClick={cancel}>取消</button>
-        <button type="button" className="cz-acct-dlg__btn cz-acct-dlg__btn--primary" disabled={busy} onClick={() => void start()}>
-          {reloginId ? '重试' : '登录'}
-        </button>
+        <Button disabled={busy} onClick={close}>取消</Button>
+        <Button variant="primary" disabled={busy} onClick={() => void start()}>
+          {busy ? '正在启动…' : reloginId ? '重试' : '获取登录链接'}
+        </Button>
       </>
     );
   } else if (pending(login)) {
     body = login.status === 'starting' ? (
-      <p className="cz-acct-dlg__text">正在启动登录…</p>
+      <LoginLead>正在启动登录…</LoginLead>
     ) : (
-      <div className="cz-agy-steps">
-        <div className="cz-agy-step">
-          <div className="cz-agy-step__head">第 1 步：打开登录页完成 Google 授权</div>
-          {login.url && (
-            <LoginLinkActions url={login.url} />
-          )}
-          <p className="cz-acct-dlg__text cz-acct-dlg__text--muted">
+      <div className="cz-adlg__steps">
+        <LoginLead>等你在浏览器里完成 Google 授权</LoginLead>
+        <div className="cz-adlg__step">
+          <div className="cz-adlg__step-head">第 1 步：打开登录页完成 Google 授权</div>
+          {login.url && <LoginLinkActions url={login.url} />}
+          <p className="cz-adlg__note">
             可复制链接粘贴到无痕窗口，以登录另一个 Google 账号。
           </p>
         </div>
 
-        <div className="cz-agy-step">
-          <label className="cz-acct-dlg__field">
-            <span className="cz-agy-step__head">第 2 步：粘贴授权码或完整网址</span>
-            <span className="cz-acct-dlg__row">
-              <input
-                className="cz-acct-dlg__input"
+        <div className="cz-adlg__step">
+          <Field label="第 2 步：粘贴授权码或完整网址">
+            <span className="cz-adlg__row">
+              <TextField
                 value={code}
                 placeholder="授权码或回调后的完整网址"
                 autoComplete="off"
@@ -212,64 +202,64 @@ export function AgyAccountDialog({ relogin, resume, onClose, onDone, onSwitch, t
                   if (e.key === 'Enter' && !verifying && code.trim()) void sendCode();
                 }}
               />
-              <button
-                type="button"
-                className="cz-acct-dlg__btn cz-acct-dlg__btn--primary"
-                disabled={verifying || !code.trim()}
-                onClick={() => void sendCode()}
-              >
+              <Button disabled={verifying || !code.trim()} onClick={() => void sendCode()}>
                 {verifying ? '正在验证…' : '提交'}
-              </button>
+              </Button>
             </span>
-          </label>
+          </Field>
         </div>
       </div>
     );
-    buttons = <button type="button" className="cz-acct-dlg__btn" onClick={cancel}>取消</button>;
+    renderFooter = ({ close }) => <Button disabled={busy} onClick={close}>取消登录</Button>;
   } else if (login.status === 'done') {
-    body = <p className="cz-acct-dlg__text">登录成功。</p>;
+    body = <p className="cz-adlg__text">登录成功。</p>;
     const id = login.accountId;
-    buttons = relogin?.active || !id ? (
-      <button type="button" className="cz-acct-dlg__btn cz-acct-dlg__btn--primary" onClick={() => close()}>完成</button>
-    ) : (
-      <>
-        <button type="button" className="cz-acct-dlg__btn" onClick={() => close()}>完成</button>
-        <button type="button" className="cz-acct-dlg__btn cz-acct-dlg__btn--primary" onClick={() => close(() => onSwitch(id))}>
-          用于新的委派任务
-        </button>
-      </>
+    renderFooter = ({ leave }) => (
+      relogin?.active || !id ? (
+        <Button variant="primary" data-autofocus onClick={() => leave()}>完成</Button>
+      ) : (
+        <>
+          <Button onClick={() => leave()}>完成</Button>
+          <Button variant="primary" data-autofocus onClick={() => leave(() => onSwitch(id))}>
+            用于新的委派任务
+          </Button>
+        </>
+      )
     );
   } else {
     body = (
       <>
-        <p className="cz-acct-dlg__text cz-acct-dlg__text--error" role="alert">
-          登录失败：{login.error ?? '未知原因'}
-        </p>
-        <p className="cz-acct-dlg__text cz-acct-dlg__text--muted">
+        <DialogError>登录失败：{login.error ?? '未知原因'}</DialogError>
+        <p className="cz-adlg__note">
           旧的登录链接已失效，请重新获取登录链接后再授权。
         </p>
       </>
     );
-    buttons = (
+    renderFooter = ({ leave }) => (
       <>
-        <button type="button" className="cz-acct-dlg__btn" onClick={() => close()}>关闭</button>
-        <button type="button" className="cz-acct-dlg__btn cz-acct-dlg__btn--primary" disabled={busy} onClick={() => void start()}>
+        <Button onClick={() => leave()}>关闭</Button>
+        <Button variant="primary" data-autofocus disabled={busy} onClick={() => void start()}>
           重新获取登录链接
-        </button>
+        </Button>
       </>
     );
   }
 
-  return createPortal(
-    <div ref={scrimRef} className="cz-acct-dlg__scrim cz-modal-scrim">
-      <div ref={panelRef} className="cz-acct-dlg cz-modal" role="dialog" aria-modal="true" aria-label={title}>
-        <div className="cz-acct-dlg__title">{title}</div>
-        {body}
-        {error && <p className="cz-acct-dlg__text cz-acct-dlg__text--error" role="alert">{error}</p>}
-        {pollError && <p className="cz-acct-dlg__text cz-acct-dlg__text--error" role="status">读取登录进度失败：{pollError}</p>}
-        <div className="cz-acct-dlg__btns">{buttons}</div>
-      </div>
-    </div>,
-    document.body,
+  return (
+    <Dialog
+      title={title}
+      size="lg"
+      dismiss="form"
+      guard={guard}
+      onDiscard={onDiscard}
+      busy={busy}
+      enter={enter}
+      onClose={onClose}
+      footer={renderFooter}
+    >
+      {body}
+      {error && <DialogError>{error}</DialogError>}
+      {pollError && <DialogError role="status">读取登录进度失败：{pollError}</DialogError>}
+    </Dialog>
   );
 }

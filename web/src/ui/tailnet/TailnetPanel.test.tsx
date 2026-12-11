@@ -267,7 +267,7 @@ describe('TailnetPanel', () => {
     expect(confirmRow!.getAttribute('aria-label')).toBe('删除 home-server');
     expect(confirmRow!.textContent).toContain('home-server');
     expect(f.mock.calls.some(([u, init]) => String(u).includes('/api/tailnet/devices/d-home') && init?.method === 'DELETE')).toBe(false);
-    const goBtn = confirmRow!.querySelector<HTMLButtonElement>('.cz-tn-rowc__go')!;
+    const goBtn = [...confirmRow!.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.trim() === '删除')!;
     await act(async () => {
       goBtn.click();
     });
@@ -303,14 +303,14 @@ describe('TailnetPanel', () => {
     expect(rows[0]!.textContent).toContain('old-laptop');
     expect(rows[0]!.getAttribute('aria-selected')).toBe('true');
 
-    // 点击悬浮栏「删除 1 台」→ 打开确认卡 → 点击确认卡里的「删除 1 台」
+    // 点击悬浮栏「删除 1 台」→ 打开确认卡 → 点击确认卡里的「删除 1 台设备」
     await clickButton('删除 1 台');
-    const card = document.body.querySelector('.cz-tn-card[role="alertdialog"]');
+    const card = document.body.querySelector('[role="alertdialog"][aria-label="批量删除设备"]');
     expect(card).not.toBeNull();
     expect(card!.textContent).toContain('删除 1 台设备？');
     expect(card!.textContent).toContain('old-laptop');
 
-    const confirmBtn = card!.querySelector<HTMLButtonElement>('.is-danger-solid')!;
+    const confirmBtn = [...card!.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.trim() === '删除 1 台设备')!;
     await act(async () => {
       confirmBtn.click();
     });
@@ -383,8 +383,8 @@ describe('TailnetPanel', () => {
     await clickButton('全选当前 2 台');
     await clickButton('删除 2 台');
 
-    const card = document.body.querySelector('.cz-tn-card[role="alertdialog"]')!;
-    const confirmBtn = card.querySelector<HTMLButtonElement>('.is-danger-solid')!;
+    const card = document.body.querySelector('[role="alertdialog"][aria-label="批量删除设备"]')!;
+    const confirmBtn = [...card.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.trim() === '删除 2 台设备')!;
     await act(async () => {
       confirmBtn.click();
     });
@@ -397,13 +397,94 @@ describe('TailnetPanel', () => {
     expect(failChip?.getAttribute('title')).toContain('403 无权限');
 
     await clickButton('知道了');
-    expect(document.body.querySelector('.cz-tn-card')).toBeNull();
+    expect(document.body.querySelector('[role="alertdialog"][aria-label="批量删除设备"]')).toBeNull();
     // 仍处于选择模式且 rpi 保持选中
     expect(document.body.querySelector('.cz-tn-batch-bar')?.textContent).toContain('已选 1 台');
     const rpiRow = [...document.body.querySelectorAll<HTMLLIElement>('.cz-tn-dev')].find((x) =>
       x.textContent?.includes('rpi'),
     )!;
     expect(rpiRow.getAttribute('aria-selected')).toBe('true');
+  });
+
+  it('批量删除卡打开时 Esc 只关卡不关面板；删除运行中 Esc 不能关卡也不关面板', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    let resolveDel!: () => void;
+    const delPromise = new Promise<void>((r) => {
+      resolveDel = r;
+    });
+    const onClose = vi.fn();
+    stubFetch((url, init) => {
+      if (url.includes('/api/tailnet/cred')) return credConfigured;
+      if (url.includes('/api/tailnet/devices/d-old') && init?.method === 'DELETE') {
+        return delPromise.then(() => ({ ok: true }));
+      }
+      return managedList;
+    });
+
+    mount(<TailnetPanel open onClose={onClose} />);
+    await flush();
+
+    await clickButton('选中清理');
+    await clickButton('删除 1 台');
+    const getCard = () => document.body.querySelector('[role="alertdialog"][aria-label="批量删除设备"]');
+    expect(getCard()).not.toBeNull();
+
+    // 1. 询问阶段按 Esc：只关卡，不关面板，也不退出选择模式
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(getCard()).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(document.body.querySelector('.cz-tn-batch-bar')).not.toBeNull();
+
+    // 2. 运行中按 Esc：不能关卡也不能关面板
+    await clickButton('删除 1 台');
+    const card = getCard()!;
+    const goBtn = [...card.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.trim() === '删除 1 台设备')!;
+    await act(async () => {
+      goBtn.click();
+    });
+    expect(getCard()?.textContent).toContain('正在删除');
+
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(getCard()).not.toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+
+    // 释放删除请求避免悬空 promise
+    resolveDel();
+    await flush();
+  });
+
+  it('减弱动态下批量删除卡按 Esc 只关卡、不关面板', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    const prevMotion = document.documentElement.dataset.motion;
+    document.documentElement.dataset.motion = 'reduce';
+    try {
+      const onClose = vi.fn();
+      stubFetch((url) => (url.includes('/api/tailnet/cred') ? credConfigured : managedList));
+
+      mount(<TailnetPanel open onClose={onClose} />);
+      await flush();
+
+      await clickButton('选中清理');
+      await clickButton('删除 1 台');
+      const getCard = () => document.body.querySelector('[role="alertdialog"][aria-label="批量删除设备"]');
+      expect(getCard()).not.toBeNull();
+
+      await act(async () => {
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      });
+      expect(getCard()).toBeNull();
+      expect(onClose).not.toHaveBeenCalled();
+      expect(document.body.querySelector('.cz-tn-batch-bar')).not.toBeNull();
+    } finally {
+      if (prevMotion === undefined) delete document.documentElement.dataset.motion;
+      else document.documentElement.dataset.motion = prevMotion;
+    }
   });
 
   it('批量关闭过期逐台调用 key-expiry 接口', async () => {

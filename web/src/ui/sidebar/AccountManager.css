@@ -137,12 +137,8 @@
 /* 行内改名 / 改类型表单：占满名字那一块 */
 .cz-am-row__head > div:first-child { flex: 1; min-width: 0; }
 
-/* 移除确认：在行内展开 */
-.cz-am-confirm { display: flex; flex-direction: column; gap: 4px; margin: 0 6px 8px 10px; padding: 8px 10px; border: 1px solid color-mix(in srgb, var(--danger) 30%, transparent); border-radius: var(--r-md); background: color-mix(in srgb, var(--danger) 5%, transparent); }
-.cz-am-confirm__text { font-weight: 600; }
-.cz-am-confirm__usage { margin: 2px 0; padding-left: 16px; color: var(--danger); font-size: var(--fs-2xs); display: flex; flex-direction: column; gap: 2px; }
-.cz-am-confirm__note { color: var(--text-3); font-size: var(--fs-2xs); }
-.cz-am-confirm__btns { display: flex; justify-content: flex-end; gap: 6px; margin-top: 2px; }
+/* 移除确认弹窗里的占用清单 */
+.cz-am-confirm__usage { margin: 0; padding-left: var(--sp-4); color: var(--danger); font-size: var(--fs-sm); line-height: var(--lh); display: flex; flex-direction: column; gap: var(--sp-1); }
 
 /* 展开详情：说明 + 各窗口额度 */
 .cz-am-detail { display: flex; flex-direction: column; gap: 6px; padding: 0 10px 10px; animation: cz-am-in .18s var(--ease) both; }

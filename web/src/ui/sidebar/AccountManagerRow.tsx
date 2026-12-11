@@ -6,6 +6,7 @@ import { useRef, useState, type CSSProperties, type KeyboardEvent, type MouseEve
 import { Icon, type IconName } from '../icons/Icon';
 import { Badge } from '../kit/Badge';
 import { Button } from '../kit/Button';
+import { Dialog } from '../kit/Dialog';
 import {
   DropdownMenu,
   DropdownMenuCheckboxItem,
@@ -120,17 +121,36 @@ export interface RemoveUsageState {
   hasRunning: boolean;
 }
 
-/** 移除确认：在行内展开（菜单项没有可锚定的按钮），Esc / 点外面 / 取消都收起，不关外层面板 */
+/** 移除确认：居中卡片，Esc / ✕ / 取消只关本卡片，不关外层「管理账号」面板 */
 function RemoveConfirm({ model, usage, onCancel }: { model: RowModel; usage?: RemoveUsageState | null; onCancel: () => void }) {
-  const ref = useRef<HTMLDivElement>(null);
-  useDismiss(true, ref, onCancel);
   const loading = !!usage?.loading;
   const lines = usage?.lines ?? [];
   const hasRunning = !!usage?.hasRunning;
   return (
-    <div ref={ref} className="cz-am-confirm" role="dialog" aria-label={model.remove.confirmText}>
-      <div className="cz-am-confirm__text">{model.remove.confirmText}</div>
-      {loading && <div className="cz-am-confirm__note">正在检查占用…</div>}
+    <Dialog
+      title={model.remove.confirmText}
+      size="md"
+      dismiss="form"
+      alert
+      onClose={onCancel}
+      footer={({ close, leave }) => (
+        <>
+          <Button data-autofocus onClick={close}>取消</Button>
+          <Button
+            variant="danger"
+            className="is-solid"
+            disabled={loading}
+            onClick={() => {
+              model.remove.onConfirm(hasRunning);
+              leave();
+            }}
+          >
+            {hasRunning ? '停止并移除' : '移除账号'}
+          </Button>
+        </>
+      )}
+    >
+      {loading && <p className="ui-dialog__note">正在检查占用…</p>}
       {!loading && lines.length > 0 && (
         <ul className="cz-am-confirm__usage">
           {lines.map((line) => (
@@ -138,22 +158,8 @@ function RemoveConfirm({ model, usage, onCancel }: { model: RowModel; usage?: Re
           ))}
         </ul>
       )}
-      <div className="cz-am-confirm__note">{model.remove.note}</div>
-      <div className="cz-am-confirm__btns">
-        <Button size="sm" autoFocus onClick={onCancel}>取消</Button>
-        <Button
-          variant="danger"
-          size="sm"
-          disabled={loading}
-          onClick={() => {
-            onCancel();
-            model.remove.onConfirm(hasRunning);
-          }}
-        >
-          {hasRunning ? '停止并移除' : '移除'}
-        </Button>
-      </div>
-    </div>
+      <p className="ui-dialog__text">{model.remove.note}</p>
+    </Dialog>
   );
 }
 

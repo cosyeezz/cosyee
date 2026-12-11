@@ -633,7 +633,7 @@ export default function TwoFactorPanel({
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (hasSubOverlay) return;
+      if (hasSubOverlay || e.defaultPrevented) return;
       if (e.key === 'Escape') {
         e.preventDefault();
         if (mode.kind !== 'list') {

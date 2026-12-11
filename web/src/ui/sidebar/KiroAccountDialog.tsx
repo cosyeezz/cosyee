@@ -1,14 +1,15 @@
 // 添加 / 重新登录 Kiro 账号：通过本机 kiro.rs 服务（ZyphrZero/kiro.rs 预编译版本）把 Claude Code 接到 Kiro 订阅。
 // 没有引擎时先下载 kiro.rs；已有引擎时选择登录方式（AWS Builder ID / IAM Identity Center / 从 Kiro IDE 或 CLI 导入 / Kiro API Key）。
-// 设备码登录给出验证码与登录页链接并轮询进度；只有点「取消」才会终止登录。
+// 设备码登录给出验证码与登录页链接并轮询进度；只有用户确认放弃（onDiscard）才会终止登录。
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
-import { createPortal } from 'react-dom';
 import type { AccountLogin, ComponentStatus, KiroLoginMethod, KiroStatus } from '@cosyee/shared';
 import { api, ApiError } from '../../core/api';
-import { Icon } from '../icons/Icon';
-import { useMorph } from '../motion/morph';
-import { useFocusTrap } from './useFocusTrap';
+import { Button, Dialog, TextField, type DialogHandle } from '../kit';
+import { DeviceCodeBlock, DialogError, KEEP_FORM, KEEP_LOGIN, LoginLead } from './accountDialogParts';
+import { AddKindSeg, type AddKind } from './ApiAccountDialog';
+import { Field } from './Field';
 import { LoginLinkActions } from './LoginLinkActions';
+import { MethodList, type MethodItem } from './MethodList';
 
 export interface KiroAccountDialogProps {
   /** 重新登录的账号；不传 = 添加新账号 */
@@ -20,6 +21,8 @@ export interface KiroAccountDialogProps {
   onDone: (accountId: string | null) => void;
   /** 成功后点「切换到该账号」；不传则没有这个按钮（账号绑定在会话上，不再有全局切换） */
   onSwitch?: (accountId: string) => void;
+  /** 添加时切换 Claude 组内其它方式 */
+  onChangeKind?: (kind: AddKind) => void;
   /** 顶部的「添加到」分组选择（添加新账号且未开始登录时显示） */
   targetSeg?: ReactNode;
   /** false = 不播入场（从其它方式或分组切换过来时） */
@@ -39,37 +42,9 @@ const METHODS: { value: KiroLoginMethod; label: string; desc: string }[] = [
   { value: 'apiKey', label: 'Kiro API Key', desc: '使用 ksk_… 格式的 API Key' },
 ];
 
-async function copyText(text: string): Promise<boolean> {
-  try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch { /* 降级 */ }
-  try {
-    const ta = document.createElement('textarea');
-    ta.value = text;
-    ta.style.position = 'fixed';
-    ta.style.opacity = '0';
-    document.body.appendChild(ta);
-    ta.select();
-    const ok = document.execCommand('copy');
-    ta.remove();
-    return ok;
-  } catch {
-    return false;
-  }
-}
-
 export function KiroAccountDialog({
-  relogin, resume, onClose, onDone, onSwitch, targetSeg, enter,
+  relogin, resume, onClose, onDone, onSwitch, onChangeKind, targetSeg, enter,
 }: KiroAccountDialogProps) {
-  const scrimRef = useRef<HTMLDivElement>(null);
-  const panelRef = useRef<HTMLDivElement>(null);
-  const { requestClose } = useMorph(panelRef, { scrimRef, restoreFocus: true, enter });
-  useFocusTrap(panelRef);
-  const close = (fn: () => void = onClose) => requestClose(fn);
-
   const reloginId = relogin?.id ?? (resume && pending(resume) && resume.accountId ? resume.accountId : null);
   const reloginTitle = relogin?.title ?? reloginId;
 
@@ -89,11 +64,8 @@ export function KiroAccountDialog({
   const [pollError, setPollError] = useState<string | null>(null);
   const [pollTick, setPollTick] = useState(0);
   const [buildTick, setBuildTick] = useState(0);
-  const [copied, setCopied] = useState(false);
 
   const doneFired = useRef(false);
-  const copyTimer = useRef<number | undefined>(undefined);
-  useEffect(() => () => window.clearTimeout(copyTimer.current), []);
 
   const loadStatus = useCallback(() => {
     setStatusLoading(true);
@@ -235,94 +207,61 @@ export function KiroAccountDialog({
     }
   };
 
-  const cancel = () => {
+  const onDiscard = () => {
     if (login && pending(login)) void api.kiroLoginCancel(login.loginId).catch(() => {});
-    close();
-  };
-
-  const onCopyCode = async () => {
-    if (!login?.userCode) return;
-    if (await copyText(login.userCode)) {
-      setCopied(true);
-      window.clearTimeout(copyTimer.current);
-      copyTimer.current = window.setTimeout(() => setCopied(false), 1800);
-    }
-  };
-
-  const onMethodKeyDown = (e: KeyboardEvent<HTMLButtonElement>) => {
-    const dir = e.key === 'ArrowDown' || e.key === 'ArrowRight' ? 1
-      : e.key === 'ArrowUp' || e.key === 'ArrowLeft' ? -1
-      : 0;
-    if (!dir) return;
-    e.preventDefault();
-    const enabled = METHODS.filter((m) => !methodDisabled(m.value));
-    if (!enabled.length) return;
-    const cur = enabled.findIndex((m) => m.value === method);
-    const next = enabled[(cur + dir + enabled.length) % enabled.length]!;
-    setMethod(next.value);
-    const btn = e.currentTarget.parentElement?.querySelector<HTMLButtonElement>(`[data-method="${next.value}"]`);
-    btn?.focus();
   };
 
   const onEnter = (e: KeyboardEvent) => {
     if (e.key === 'Enter' && canSubmit) void startLogin();
   };
 
+  const formReady = !login && !(statusLoading && !status) && !(statusError && !status) && !(status && comp && !comp.installed);
+  const formDirty = label.trim() !== '' || startUrl.trim() !== '' || region !== 'us-east-1' || apiKey !== '';
+  const guard = pending(login) ? KEEP_LOGIN : formReady && formDirty ? KEEP_FORM : null;
+
   const title = reloginTitle ? `重新登录 Kiro：${reloginTitle}` : '添加 Kiro 账号';
   let body: ReactNode;
-  let buttons: ReactNode;
+  let renderFooter: (d: DialogHandle) => ReactNode;
 
   if (login && pending(login)) {
     body = login.status === 'starting' ? (
-      <p className="cz-acct-dlg__text">正在启动登录…</p>
+      <LoginLead>正在启动登录…</LoginLead>
     ) : (
-      <div className="cz-agy-steps">
-        {login.userCode && (
-          <div className="cz-agy-step">
-            <div className="cz-agy-step__head">验证码</div>
-            <div className="cz-kiro-code">
-              <code className="cz-kiro-code__val">{login.userCode}</code>
-              <button type="button" className="cz-acct-dlg__btn cz-agy-step__copy" onClick={() => void onCopyCode()}>
-                <Icon name={copied ? 'check' : 'copy'} size={14} />
-                <span>{copied ? '已复制' : '复制验证码'}</span>
-              </button>
-            </div>
-          </div>
-        )}
-        <div className="cz-agy-step">
-          <p className="cz-acct-dlg__text">
+      <div className="cz-adlg__steps">
+        <LoginLead>等你在浏览器里完成授权</LoginLead>
+        {login.userCode && <DeviceCodeBlock code={login.userCode} />}
+        <div className="cz-adlg__step">
+          <p className="cz-adlg__text">
             请在浏览器中打开登录页{login.userCode ? '，核对上方验证码' : ''}并完成授权，授权完成后此窗口会自动更新。
           </p>
-          {login.url && (
-            <LoginLinkActions url={login.url} />
-          )}
+          {login.url && <LoginLinkActions url={login.url} />}
         </div>
       </div>
     );
-    buttons = <button type="button" className="cz-acct-dlg__btn" onClick={cancel}>取消</button>;
+    renderFooter = ({ close }) => <Button disabled={busy} onClick={close}>取消登录</Button>;
   } else if (login?.status === 'done') {
-    body = <p className="cz-acct-dlg__text">登录成功。</p>;
+    body = <p className="cz-adlg__text">登录成功。</p>;
     const id = login.accountId;
-    buttons = relogin?.active || !id || !onSwitch ? (
-      <button type="button" className="cz-acct-dlg__btn cz-acct-dlg__btn--primary" onClick={() => close()}>完成</button>
-    ) : (
-      <>
-        <button type="button" className="cz-acct-dlg__btn" onClick={() => close()}>完成</button>
-        {onSwitch && (
-          <button type="button" className="cz-acct-dlg__btn cz-acct-dlg__btn--primary" onClick={() => close(() => onSwitch(id))}>
+    renderFooter = ({ leave }) => (
+      relogin?.active || !id || !onSwitch ? (
+        <Button variant="primary" data-autofocus onClick={() => leave()}>完成</Button>
+      ) : (
+        <>
+          <Button onClick={() => leave()}>完成</Button>
+          <Button variant="primary" data-autofocus onClick={() => leave(() => onSwitch(id))}>
             切换到该账号
-          </button>
-        )}
-      </>
+          </Button>
+        </>
+      )
     );
   } else if (login?.status === 'failed') {
-    body = <p className="cz-acct-dlg__text cz-acct-dlg__text--error" role="alert">登录失败：{login.error ?? '未知原因'}</p>;
-    buttons = (
+    body = <DialogError>登录失败：{login.error ?? '未知原因'}</DialogError>;
+    renderFooter = ({ leave }) => (
       <>
-        <button type="button" className="cz-acct-dlg__btn" onClick={() => close()}>关闭</button>
-        <button
-          type="button"
-          className="cz-acct-dlg__btn cz-acct-dlg__btn--primary"
+        <Button onClick={() => leave()}>关闭</Button>
+        <Button
+          variant="primary"
+          data-autofocus
           disabled={busy}
           onClick={() => {
             setError(null);
@@ -331,32 +270,34 @@ export function KiroAccountDialog({
           }}
         >
           重试
-        </button>
+        </Button>
       </>
     );
   } else if (statusLoading && !status) {
     body = (
       <>
         {!reloginId && targetSeg}
-        <div className={`cz-acct-dlg__pane${enter === false ? ' cz-acct-dlg__swap' : ''}`}>
-          <p className="cz-acct-dlg__text">正在检查 kiro.rs 引擎状态…</p>
+        <div className={`cz-adlg__pane${enter === false ? ' cz-adlg__swap' : ''}`}>
+          {!reloginId && onChangeKind && <AddKindSeg kind="kiro" onChange={onChangeKind} />}
+          <LoginLead>正在检查 kiro.rs 引擎状态…</LoginLead>
         </div>
       </>
     );
-    buttons = <button type="button" className="cz-acct-dlg__btn" onClick={() => close()}>取消</button>;
+    renderFooter = ({ close }) => <Button disabled={busy} onClick={close}>取消</Button>;
   } else if (statusError && !status) {
     body = (
       <>
         {!reloginId && targetSeg}
-        <div className={`cz-acct-dlg__pane${enter === false ? ' cz-acct-dlg__swap' : ''}`}>
-          <p className="cz-acct-dlg__text cz-acct-dlg__text--error" role="alert">读取 Kiro 状态失败：{statusError}</p>
+        <div className={`cz-adlg__pane${enter === false ? ' cz-adlg__swap' : ''}`}>
+          {!reloginId && onChangeKind && <AddKindSeg kind="kiro" onChange={onChangeKind} />}
+          <DialogError>读取 Kiro 状态失败：{statusError}</DialogError>
         </div>
       </>
     );
-    buttons = (
+    renderFooter = ({ leave }) => (
       <>
-        <button type="button" className="cz-acct-dlg__btn" onClick={() => close()}>关闭</button>
-        <button type="button" className="cz-acct-dlg__btn cz-acct-dlg__btn--primary" onClick={loadStatus}>重试</button>
+        <Button onClick={() => leave()}>关闭</Button>
+        <Button variant="primary" onClick={loadStatus}>重试</Button>
       </>
     );
   } else if (status && comp && !comp.installed) {
@@ -366,34 +307,26 @@ export function KiroAccountDialog({
     body = (
       <>
         {!reloginId && targetSeg}
-        <div className={`cz-acct-dlg__pane${enter === false ? ' cz-acct-dlg__swap' : ''}`}>
-          <p className="cz-acct-dlg__text">
+        <div className={`cz-adlg__pane${enter === false ? ' cz-adlg__swap' : ''}`}>
+          {!reloginId && onChangeKind && <AddKindSeg kind="kiro" onChange={onChangeKind} />}
+          <p className="cz-adlg__text">
             使用 Kiro 账号需要先下载 kiro.rs：将从 ZyphrZero/kiro.rs 的 GitHub Release 下载预编译包并校验 SHA256，无需本机编译。
           </p>
           {isBuilding && (
-            <p className="cz-acct-dlg__text" role="status">
+            <p className="cz-adlg__text" role="status">
               正在下载 kiro.rs…
             </p>
           )}
-          {failed && (
-            <p className="cz-acct-dlg__text cz-acct-dlg__text--error" role="alert">
-              下载失败：{comp.job?.error ?? '未知错误'}
-            </p>
-          )}
+          {failed && <DialogError>下载失败：{comp.job?.error ?? '未知错误'}</DialogError>}
         </div>
       </>
     );
-    buttons = (
+    renderFooter = ({ close }) => (
       <>
-        <button type="button" className="cz-acct-dlg__btn" onClick={() => close()}>取消</button>
-        <button
-          type="button"
-          className="cz-acct-dlg__btn cz-acct-dlg__btn--primary"
-          disabled={disabled}
-          onClick={() => void startBuild()}
-        >
+        <Button disabled={busy} onClick={close}>取消</Button>
+        <Button variant="primary" disabled={disabled} onClick={() => void startBuild()}>
           {isBuilding ? '正在下载…' : failed ? '重试下载' : '下载 kiro.rs'}
-        </button>
+        </Button>
       </>
     );
   } else {
@@ -401,147 +334,125 @@ export function KiroAccountDialog({
     const submitLabel = busy
       ? '正在提交…'
       : isImport
-        ? '导入'
+        ? '导入账号'
         : method === 'apiKey'
-          ? (reloginId ? '保存' : '添加')
-          : '登录';
+          ? (reloginId ? '保存修改' : '添加账号')
+          : '获取设备码';
+    const methodItems: MethodItem<KiroLoginMethod>[] = METHODS.map((m) => ({
+      value: m.value,
+      label: m.label,
+      desc: m.desc,
+      disabled: methodDisabled(m.value) ? '未找到本机登录' : false,
+    }));
     body = (
       <>
         {!reloginId && targetSeg}
-        <div className={`cz-acct-dlg__pane${enter === false ? ' cz-acct-dlg__swap' : ''}`}>
+        <div className={`cz-adlg__pane${enter === false ? ' cz-adlg__swap' : ''}`}>
+          {!reloginId && onChangeKind && <AddKindSeg kind="kiro" onChange={onChangeKind} />}
           {status && !status.service?.enabled && (
-            <div className="cz-kiro-warn" role="note">
+            <div className="cz-adlg__warn" role="note">
               kiro.rs 服务已停止，请先到客户端的「组件」里启动。
             </div>
           )}
-          <p className="cz-acct-dlg__text">
+          <p className="cz-adlg__text">
             通过本机 kiro.rs 服务将 Claude Code 接入你的 Kiro 订阅。使用 Google / GitHub 登录的用户，请先在 Kiro IDE 或运行 <code>kiro-cli login</code> 登录后选择导入。
           </p>
-          <div className="cz-acct-dlg__field">
-            <span>登录方式</span>
-            <div className="cz-kiro-methods" role="radiogroup" aria-label="登录方式">
-              {METHODS.map((m) => {
-                const dis = methodDisabled(m.value);
-                const checked = method === m.value;
-                return (
-                  <button
-                    key={m.value}
-                    type="button"
-                    role="radio"
-                    data-method={m.value}
-                    aria-checked={checked}
-                    disabled={dis}
-                    className={`cz-kiro-method${checked ? ' is-on' : ''}`}
-                    onClick={() => !dis && setMethod(m.value)}
-                    onKeyDown={onMethodKeyDown}
-                  >
-                    <span className="cz-kiro-method__head">
-                      <span className="cz-kiro-method__label">{m.label}</span>
-                      {dis && <span className="cz-kiro-method__miss">未找到本机登录</span>}
-                    </span>
-                    <span className="cz-kiro-method__desc">{m.desc}</span>
-                  </button>
-                );
-              })}
-            </div>
+          <div className="cz-field">
+            <span className="cz-field__label">Kiro 登录方式</span>
+            <MethodList aria-label="Kiro 登录方式" items={methodItems} value={method} onChange={setMethod} />
           </div>
 
-          {!reloginId && (
-            <label className="cz-acct-dlg__field">
-              <span>备注名（可选）</span>
-              <input
-                className="cz-acct-dlg__input"
-                value={label}
-                maxLength={40}
-                placeholder="例如：Kiro 个人 / 工作"
-                onChange={(e) => setLabel(e.target.value)}
-                onKeyDown={onEnter}
-              />
-            </label>
-          )}
-
-          {method === 'idc' && (
-            <>
-              <label className="cz-acct-dlg__field">
-                <span>Start URL</span>
-                <input
-                  className="cz-acct-dlg__input"
-                  value={startUrl}
-                  maxLength={500}
-                  placeholder="https://d-xxxxxxxxxx.awsapps.com/start"
-                  autoComplete="off"
-                  spellCheck={false}
-                  inputMode="url"
-                  onChange={(e) => setStartUrl(e.target.value)}
+          <div className="cz-adlg__fields">
+            {!reloginId && (
+              <Field label="备注名（可选）">
+                <TextField
+                  data-autofocus
+                  value={label}
+                  maxLength={40}
+                  placeholder="例如：Kiro 个人 / 工作"
+                  onChange={(e) => setLabel(e.target.value)}
                   onKeyDown={onEnter}
                 />
-              </label>
-              <label className="cz-acct-dlg__field">
-                <span>Region</span>
-                <input
-                  className="cz-acct-dlg__input"
-                  value={region}
-                  maxLength={64}
-                  placeholder="us-east-1"
+              </Field>
+            )}
+
+            {method === 'idc' && (
+              <>
+                <Field label="Start URL">
+                  <TextField
+                    value={startUrl}
+                    maxLength={500}
+                    placeholder="https://d-xxxxxxxxxx.awsapps.com/start"
+                    autoComplete="off"
+                    spellCheck={false}
+                    inputMode="url"
+                    onChange={(e) => setStartUrl(e.target.value)}
+                    onKeyDown={onEnter}
+                  />
+                </Field>
+                <Field label="Region">
+                  <TextField
+                    value={region}
+                    maxLength={64}
+                    placeholder="us-east-1"
+                    autoComplete="off"
+                    spellCheck={false}
+                    onChange={(e) => setRegion(e.target.value)}
+                    onKeyDown={onEnter}
+                  />
+                </Field>
+              </>
+            )}
+
+            {isImport && (
+              <div className="cz-adlg__warn" role="note">
+                导入后两边共用同一个登录，刷新令牌可能使 Kiro IDE / CLI 需要重新登录
+              </div>
+            )}
+
+            {method === 'apiKey' && (
+              <Field label="Kiro API Key">
+                <TextField
+                  type="password"
+                  value={apiKey}
+                  maxLength={1000}
+                  placeholder="ksk_…"
                   autoComplete="off"
                   spellCheck={false}
-                  onChange={(e) => setRegion(e.target.value)}
+                  onChange={(e) => setApiKey(e.target.value)}
                   onKeyDown={onEnter}
                 />
-              </label>
-            </>
-          )}
-
-          {isImport && (
-            <div className="cz-kiro-warn" role="note">
-              导入后两边共用同一个登录，刷新令牌可能使 Kiro IDE / CLI 需要重新登录
-            </div>
-          )}
-
-          {method === 'apiKey' && (
-            <label className="cz-acct-dlg__field">
-              <span>Kiro API Key</span>
-              <input
-                className="cz-acct-dlg__input"
-                type="password"
-                value={apiKey}
-                maxLength={1000}
-                placeholder="ksk_…"
-                autoComplete="off"
-                spellCheck={false}
-                onChange={(e) => setApiKey(e.target.value)}
-                onKeyDown={onEnter}
-              />
-            </label>
-          )}
+              </Field>
+            )}
+          </div>
         </div>
       </>
     );
-    buttons = (
+    renderFooter = ({ close }) => (
       <>
-        <button type="button" className="cz-acct-dlg__btn" onClick={() => close()}>取消</button>
-        <button
-          type="button"
-          className="cz-acct-dlg__btn cz-acct-dlg__btn--primary"
-          disabled={!canSubmit}
-          onClick={() => void startLogin()}
-        >
+        <Button disabled={busy} onClick={close}>取消</Button>
+        <Button variant="primary" disabled={!canSubmit} onClick={() => void startLogin()}>
           {submitLabel}
-        </button>
+        </Button>
       </>
     );
   }
 
-  return createPortal(
-    <div ref={scrimRef} className="cz-acct-dlg__scrim cz-modal-scrim">
-      <div ref={panelRef} className="cz-acct-dlg cz-modal" role="dialog" aria-modal="true" aria-label={title}>
-        <div className="cz-acct-dlg__title">{title}</div>
-        {body}
-        {error && <p className="cz-acct-dlg__text cz-acct-dlg__text--error" role="alert">{error}</p>}
-        {pollError && <p className="cz-acct-dlg__text cz-acct-dlg__text--error" role="status">读取进度失败：{pollError}</p>}
-        <div className="cz-acct-dlg__btns">{buttons}</div>
-      </div>
-    </div>,
-    document.body,
+  return (
+    <Dialog
+      title={title}
+      size="lg"
+      dismiss="form"
+      guard={guard}
+      onDiscard={onDiscard}
+      busy={busy}
+      enter={enter}
+      onClose={onClose}
+      footer={renderFooter}
+    >
+      {body}
+      {error && <DialogError>{error}</DialogError>}
+      {pollError && <DialogError role="status">读取进度失败：{pollError}</DialogError>}
+    </Dialog>
   );
 }

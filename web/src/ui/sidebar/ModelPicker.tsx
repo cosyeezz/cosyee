@@ -1,6 +1,7 @@
 // 「实际请求模型」那一栏的输入框 + 下拉：可直接手输，也可从拉取到的模型列表里挑（带搜索）。
 // 下拉和输入框同宽；下方（到滚动容器 / 窗口底边）放不下时往上弹出。键盘：搜索框里 ↓ 进入候选，候选间 ↑↓ 移动，Esc 收起并回到下拉按钮。
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent } from 'react';
+import { TextField } from '../kit';
 import { useDismiss } from './useDismiss';
 
 export interface ModelPickerProps {
@@ -90,8 +91,8 @@ export function ModelPicker({ value, onChange, options, placeholder, ariaLabel, 
 
   return (
     <div ref={wrapRef} className="cz-mmap__picker">
-      <input
-        className="cz-acct-dlg__input cz-mmap__input"
+      <TextField
+        className="cz-mmap__input"
         value={value}
         maxLength={120}
         placeholder={placeholder}

@@ -1,19 +1,18 @@
 // 保险箱（通用加密存储 vault）对话框：按状态显示引导、首次开启（显示恢复码，勾选已离线保存才能完成）、
 // 等待其他设备授权 / 输入恢复码加入、已启用时的同步概况与「立即同步」。
 // 设计见 docs/vault-storage-plan.md；状态来自 core/vault/store（WS vault.changed 刷新）。
-import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { createPortal } from 'react-dom';
+import { useEffect, useState, type ReactNode } from 'react';
 import type { VaultSetupBeginResponse, VaultStatus } from '@cosyee/shared';
 import { api } from '../../core/api';
 import { setVaultStatus, useVaultStatus } from '../../core/vault/store';
-import { useMorph } from '../motion/morph';
-import { useFocusTrap } from '../sidebar/useFocusTrap';
 import { Icon } from '../icons/Icon';
-import { StatusDot, type StatusDotTone } from '../kit';
+import { Button, Dialog, StatusDot, TextField, type DialogGuard } from '../kit';
 import { relTime, summarizeVaultFiles, vaultTone } from './vaultTone';
 import './VaultDialog.css';
 
 const msg = (e: unknown) => (e instanceof Error ? e.message : String(e));
+const KEEP_FORM: DialogGuard = { text: '已填的内容还没保存', keep: '继续编辑', discard: '放弃' };
+const KEEP_RECOVERY_CODE: DialogGuard = { text: '恢复码还没确认保存，关闭后要重新生成', keep: '继续保存', discard: '放弃' };
 
 /** 远端文件名 → 显示名 */
 
@@ -62,11 +61,6 @@ export interface VaultDialogProps {
 export function VaultDialog({ onClose, status: statusProp, initialView = 'main', initialSetup }: VaultDialogProps) {
   const storeStatus = useVaultStatus();
   const status = statusProp !== undefined ? statusProp : storeStatus;
-  const scrimRef = useRef<HTMLDivElement>(null);
-  const panelRef = useRef<HTMLDivElement>(null);
-  const { requestClose } = useMorph(panelRef, { scrimRef, restoreFocus: true });
-  const close = () => requestClose(onClose);
-  useFocusTrap(panelRef);
 
   const [view, setView] = useState<View>(initialView);
   const [setup, setSetup] = useState<VaultSetupBeginResponse | null>(initialSetup ?? null);
@@ -120,28 +114,19 @@ export function VaultDialog({ onClose, status: statusProp, initialView = 'main',
     setVaultStatus(await api.vaultSync());
   });
 
-  const onKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === 'Escape' && !busy) {
-      e.stopPropagation();
-      close();
-    }
-  };
-
   let body: ReactNode = null;
-  let btns: ReactNode = null;
-  const closeBtn = (label = '关闭') => (
-    <button type="button" className="cz-acct-dlg__btn" disabled={busy === 'confirm'} onClick={close}>{label}</button>
+  let renderBtns: (close: () => void) => ReactNode = (close) => (
+    <Button disabled={busy === 'confirm'} onClick={close}>关闭</Button>
   );
 
   if (!status) {
-    body = <p className="cz-acct-dlg__text cz-acct-dlg__text--muted">正在读取保险箱状态…</p>;
-    btns = closeBtn();
+    body = <p className="cz-vault-text cz-vault-text--muted">正在读取保险箱状态…</p>;
   } else if (view === 'code' && setup) {
     const until = new Date(setup.expiresAt);
     const hhmm = `${String(until.getHours()).padStart(2, '0')}:${String(until.getMinutes()).padStart(2, '0')}`;
     body = (
       <>
-        <p className="cz-acct-dlg__text">
+        <p className="cz-vault-text">
           这是恢复码。所有设备都丢失时，只有它能解开云端数据；它只显示这一次，请抄在纸上或存进密码管理器。
         </p>
         <div className="cz-vault-codebox">
@@ -158,37 +143,37 @@ export function VaultDialog({ onClose, status: statusProp, initialView = 'main',
         </label>
       </>
     );
-    btns = (
+    renderBtns = (close) => (
       <>
-        <button type="button" className="cz-acct-dlg__btn" disabled={!!busy} onClick={() => { setSetup(null); setView('main'); }}>取消</button>
-        <button type="button" className="cz-acct-dlg__btn cz-acct-dlg__btn--primary cz-vault-primary" disabled={!saved || !!busy} onClick={() => void confirm()}>
+        <Button disabled={busy === 'confirm'} onClick={close}>取消</Button>
+        <Button variant="primary" disabled={!saved || !!busy} loading={busy === 'confirm'} onClick={() => void confirm()}>
           {busy === 'confirm' ? '正在开启…' : '完成开启'}
-        </button>
+        </Button>
       </>
     );
   } else if (view === 'recovery') {
     body = (
       <>
-        <p className="cz-acct-dlg__text">输入开启保险箱时保存的恢复码。大小写、空格和横线都可以忽略。</p>
-        <input
-          className="cz-acct-dlg__input cz-vault-input"
+        <p className="cz-vault-text">输入开启保险箱时保存的恢复码。大小写、空格和横线都可以忽略。</p>
+        <TextField
+          data-autofocus
+          className="cz-vault-input"
           value={code}
           onChange={(e) => setCode(e.target.value)}
           onKeyDown={(e) => { if (e.key === 'Enter' && code.trim()) void join(); }}
           placeholder="XXXX-XXXX-XXXX-…"
           spellCheck={false}
           autoComplete="off"
-          autoFocus
           aria-label="恢复码"
         />
       </>
     );
-    btns = (
+    renderBtns = () => (
       <>
-        <button type="button" className="cz-acct-dlg__btn" disabled={!!busy} onClick={() => { setView('main'); setError(null); }}>返回</button>
-        <button type="button" className="cz-acct-dlg__btn cz-acct-dlg__btn--primary cz-vault-primary" disabled={!code.trim() || !!busy} onClick={() => void join()}>
-          {busy === 'join' ? '正在加入…' : '加入'}
-        </button>
+        <Button disabled={!!busy} onClick={() => { setView('main'); setError(null); }}>返回</Button>
+        <Button variant="primary" disabled={!code.trim() || !!busy} loading={busy === 'join'} onClick={() => void join()}>
+          {busy === 'join' ? '正在加入…' : '加入保险箱'}
+        </Button>
       </>
     );
   } else {
@@ -197,7 +182,7 @@ export function VaultDialog({ onClose, status: statusProp, initialView = 'main',
       case 'gh_logged_out':
         body = (
           <>
-            <p className="cz-acct-dlg__text">
+            <p className="cz-vault-text">
               保险箱把加密数据存在你 GitHub 账号下的私有仓库里，需要本机的 GitHub CLI（gh）{status.state === 'gh_missing' ? '。' : '先登录。'}
             </p>
             {status.ghHint && (
@@ -208,37 +193,37 @@ export function VaultDialog({ onClose, status: statusProp, initialView = 'main',
             )}
           </>
         );
-        btns = (
+        renderBtns = (close) => (
           <>
-            {closeBtn()}
-            <button type="button" className="cz-acct-dlg__btn cz-acct-dlg__btn--primary cz-vault-primary" disabled={!!busy} onClick={() => void sync()}>
+            <Button disabled={busy === 'confirm'} onClick={close}>关闭</Button>
+            <Button variant="primary" disabled={!!busy} loading={busy === 'sync'} onClick={() => void sync()}>
               {busy === 'sync' ? '检测中…' : '重新检测'}
-            </button>
+            </Button>
           </>
         );
         break;
       case 'disabled':
         body = (
           <>
-            <p className="cz-acct-dlg__text">
+            <p className="cz-vault-text">
               开启后，动态验证码和邮箱登录信息会加密同步到 GitHub 私有仓库 <b>cosyee-vault</b>。密钥只存在本机，GitHub 上只有密文；同一 Tailscale 账号下的其他设备会自动加入。
             </p>
             {status.gh && <Facts rows={[['GitHub 账号', status.gh.login]]} />}
           </>
         );
-        btns = (
+        renderBtns = (close) => (
           <>
-            {closeBtn('取消')}
-            <button type="button" className="cz-acct-dlg__btn cz-acct-dlg__btn--primary cz-vault-primary" disabled={!!busy} onClick={() => void begin()}>
+            <Button disabled={busy === 'confirm'} onClick={close}>取消</Button>
+            <Button variant="primary" disabled={!!busy} loading={busy === 'begin'} onClick={() => void begin()}>
               {busy === 'begin' ? '生成恢复码…' : '开启保险箱'}
-            </button>
+            </Button>
           </>
         );
         break;
       case 'awaiting_key':
         body = (
           <>
-            <p className="cz-acct-dlg__text">
+            <p className="cz-vault-text">
               云端已有保险箱。正在向同一 Tailscale 账号下的在线设备请求密钥，对方在线时会自动完成，不用操作。
             </p>
             {status.joiningSince && <Facts rows={[['开始请求', relTime(status.joiningSince, now)]]} />}
@@ -247,23 +232,22 @@ export function VaultDialog({ onClose, status: statusProp, initialView = 'main',
             </button>
           </>
         );
-        btns = closeBtn();
         break;
       case 'error':
         body = (
           <>
-            <p className="cz-acct-dlg__text">{status.error || '本机密钥读取失败。'}</p>
+            <p className="cz-vault-text">{status.error || '本机密钥读取失败。'}</p>
             <button type="button" className="cz-vault-link" onClick={() => { setView('recovery'); setError(null); }}>
               用恢复码重新加入
             </button>
           </>
         );
-        btns = (
+        renderBtns = (close) => (
           <>
-            {closeBtn()}
-            <button type="button" className="cz-acct-dlg__btn cz-acct-dlg__btn--primary cz-vault-primary" disabled={!!busy} onClick={() => void sync()}>
+            <Button disabled={busy === 'confirm'} onClick={close}>关闭</Button>
+            <Button variant="primary" disabled={!!busy} loading={busy === 'sync'} onClick={() => void sync()}>
               {busy === 'sync' ? '检测中…' : '重新检测'}
-            </button>
+            </Button>
           </>
         );
         break;
@@ -284,13 +268,13 @@ export function VaultDialog({ onClose, status: statusProp, initialView = 'main',
             </ul>
           </>
         );
-        btns = (
+        renderBtns = (close) => (
           <>
-            {closeBtn()}
-            <button type="button" className="cz-acct-dlg__btn cz-acct-dlg__btn--primary cz-vault-primary" disabled={!!busy || status.syncing} onClick={() => void sync()}>
+            <Button disabled={busy === 'confirm'} onClick={close}>关闭</Button>
+            <Button variant="primary" disabled={!!busy || status.syncing} loading={busy === 'sync' || status.syncing} onClick={() => void sync()}>
               <Icon name="refresh" size={13} className={busy === 'sync' || status.syncing ? 'cz-vault-spin' : undefined} />
               <span>{busy === 'sync' || status.syncing ? '同步中…' : '立即同步'}</span>
-            </button>
+            </Button>
           </>
         );
         break;
@@ -299,20 +283,20 @@ export function VaultDialog({ onClose, status: statusProp, initialView = 'main',
   }
 
   const tone = status ? vaultTone(status) : null;
-  return createPortal(
-    <div ref={scrimRef} className="cz-acct-dlg__scrim cz-modal-scrim">
-      <div
-        ref={panelRef}
-        className="cz-acct-dlg cz-modal cz-vault-dlg"
-        role="dialog"
-        aria-modal="true"
-        aria-label="保险箱"
-        onKeyDown={onKeyDown}
-      >
-        <div className="cz-vault-head">
+  const isForm = (view === 'code' && !!setup) || view === 'recovery';
+  const guard = view === 'code' && setup
+    ? KEEP_RECOVERY_CODE
+    : view === 'recovery' && code.trim()
+      ? KEEP_FORM
+      : null;
+
+  return (
+    <Dialog
+      title={(
+        <span className="cz-vault-head">
           <span className="cz-vault-head__ic"><Icon name="lock" size={16} /></span>
           <span className="cz-vault-head__text">
-            <span className="cz-acct-dlg__title">{view === 'code' ? '保存恢复码' : view === 'recovery' ? '输入恢复码' : '保险箱'}</span>
+            <span className="cz-vault-head__title">{view === 'code' ? '保存恢复码' : view === 'recovery' ? '输入恢复码' : '保险箱'}</span>
             {tone && view === 'main' && (
               <span className="cz-vault-head__state">
                 <StatusDot tone={tone.tone} />
@@ -320,13 +304,19 @@ export function VaultDialog({ onClose, status: statusProp, initialView = 'main',
               </span>
             )}
           </span>
-        </div>
-        <div className="cz-vault-body" key={view}>{body}</div>
-        {error && <p className="cz-acct-dlg__text cz-acct-dlg__text--error" role="alert">{error}</p>}
-        <div className="cz-acct-dlg__btns">{btns}</div>
-      </div>
-    </div>,
-    document.body,
+        </span>
+      )}
+      label="保险箱"
+      size="md"
+      dismiss={isForm ? 'form' : 'outside'}
+      guard={guard}
+      busy={busy === 'confirm'}
+      onClose={onClose}
+      footer={({ close }) => renderBtns(close)}
+    >
+      <div className="cz-vault-body" key={view}>{body}</div>
+      {error && <p className="cz-vault-text cz-vault-text--error" role="alert">{error}</p>}
+    </Dialog>
   );
 }
 

@@ -116,7 +116,7 @@ export function MonitorTab({ active, rev, onJump, onNotice }: MonitorTabProps) {
                           label={`结束进程 ${p.pid}`}
                           confirmText={`结束进程 ${p.pid}？`}
                           note="会强制终止该进程，未保存的内容会丢失。"
-                          confirmLabel="结束"
+                          confirmLabel="结束进程"
                           requireConfirm
                           disabled={busy}
                           onConfirm={() => void kill([p.pid])}
@@ -133,8 +133,10 @@ export function MonitorTab({ active, rev, onJump, onNotice }: MonitorTabProps) {
                       className="cz-evolve-btn is-danger"
                       label="结束全部孤儿进程"
                       confirmText={`结束全部 ${allPids.length} 个进程？`}
-                      confirmLabel="全部结束"
+                      note="会强制终止这些进程，未保存的内容会丢失。"
+                      confirmLabel={`结束 ${allPids.length} 个进程`}
                       requireConfirm
+                      card
                       disabled={busy}
                       onConfirm={() => void kill(allPids)}
                     />

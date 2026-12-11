@@ -60,8 +60,9 @@ export function DeletedSection({ deleted, workspaces, onRestore, onPurge, onRest
               label={filtered ? '永久删除匹配的会话' : '全部永久删除'}
               confirmText={filtered ? `永久删除匹配的 ${ids.length} 个会话？` : `永久删除全部 ${ids.length} 个会话？`}
               note={purgeNote(related)}
-              confirmLabel="永久删除"
+              confirmLabel={`永久删除 ${ids.length} 个会话`}
               requireConfirm
+              card
               onConfirm={() => onPurgeMany(ids)}
             />
           </div>
@@ -113,7 +114,7 @@ export function DeletedSection({ deleted, workspaces, onRestore, onPurge, onRest
 }
 
 function purgeNote(related: number) {
-  return (related ? relatedDeleteText(related) + '。' : '') + '会话记录将被彻底删除，无法撤销';
+  return (related ? relatedDeleteText(related) + '。' : '') + '会话记录将被彻底删除，无法恢复。';
 }
 
 function DeletedRow({

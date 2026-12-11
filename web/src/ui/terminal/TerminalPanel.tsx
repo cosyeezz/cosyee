@@ -17,6 +17,7 @@ import {
 } from '../../core/terminal';
 import { clampTerminalHeight } from '../../core/terminalPrefs';
 import { Icon } from '../icons/Icon';
+import { Button } from '../kit';
 import { NARROW_QUERY, TOUCH_QUERY, useMediaQuery } from '../layout/useMediaQuery';
 import { useDismiss } from '../sidebar/useDismiss';
 import { TerminalPane, type TabUiState } from './TerminalPane';
@@ -576,20 +577,12 @@ export function TerminalPanel({
               </span>
             </span>
             <div className="cz-term__confirm-acts">
-              <button
-                type="button"
-                className="cz-term__confirm-btn"
-                onClick={() => setConfirmClose(null)}
-              >
+              <Button size="sm" onClick={() => setConfirmClose(null)}>
                 取消
-              </button>
-              <button
-                type="button"
-                className="cz-term__confirm-btn is-danger"
-                onClick={() => doCloseTab(confirmClose.tabId)}
-              >
+              </Button>
+              <Button size="sm" variant="danger" onClick={() => doCloseTab(confirmClose.tabId)}>
                 停止并关闭
-              </button>
+              </Button>
             </div>
           </div>
         </div>

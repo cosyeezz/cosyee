@@ -105,7 +105,7 @@ describe('AddKindSeg 键盘循环', () => {
   it('三选一支持方向键正向与反向循环', () => {
     mount(<Harness />);
     const radios = () => [...document.querySelectorAll<HTMLButtonElement>('[role="radio"]')];
-    expect(radios().map((r) => r.textContent)).toEqual(['Claude 账号登录', 'API Key', 'Kiro']);
+    expect(radios().map((r) => r.querySelector('.cz-method__label')?.textContent)).toEqual(['Claude 账号', 'API Key', 'Kiro']);
     expect(radios()[0].getAttribute('aria-checked')).toBe('true');
 
     press(radios()[0], 'ArrowRight');
@@ -196,7 +196,7 @@ describe('KiroAccountDialog', () => {
       await flush();
       await act(async () => { vi.advanceTimersByTime(1000); });
       await flush();
-      expect(document.querySelector('[role="radiogroup"][aria-label="登录方式"]')).not.toBeNull();
+      expect(document.querySelector('[role="radiogroup"][aria-label="Kiro 登录方式"]')).not.toBeNull();
     } finally {
       vi.useRealTimers();
     }
@@ -234,14 +234,14 @@ describe('KiroAccountDialog', () => {
 
     // 选 IAM Identity Center：Start URL 为空禁用，Region 默认 us-east-1
     click(radioByText('IAM Identity Center')!);
-    expect(dlgBtn('登录')?.disabled).toBe(true);
-    const idcInputs = dlg.querySelectorAll<HTMLInputElement>('.cz-acct-dlg__input');
+    expect(dlgBtn('获取设备码')?.disabled).toBe(true);
+    const idcInputs = dlg.querySelectorAll<HTMLInputElement>('input');
     // 0: 备注名, 1: Start URL, 2: Region
     expect(idcInputs[2].value).toBe('us-east-1');
     type(idcInputs[0], '企业号');
     type(idcInputs[1], 'https://d-12345.awsapps.com/start');
     type(idcInputs[2], 'eu-central-1');
-    click(dlgBtn('登录')!);
+    click(dlgBtn('获取设备码')!);
     await flush();
     expect(calls.find((c) => c.url === '/api/kiro/login')?.body).toEqual({
       method: 'idc',
@@ -249,10 +249,11 @@ describe('KiroAccountDialog', () => {
       startUrl: 'https://d-12345.awsapps.com/start',
       region: 'eu-central-1',
     });
-    // 设备码与登录页链接显示，取消调用 cancel
+    // 设备码与登录页链接显示，取消确认后调用 cancel
     expect(dlg.textContent).toContain('WXYZ-9999');
     expect(dlg.querySelector('a')?.getAttribute('href')).toBe('https://view.awsapps.com/start/#/device');
-    click(dlgBtn('取消')!);
+    click(dlgBtn('取消登录')!);
+    click(dlgBtn('中断登录')!);
     await flush();
     expect(calls.some((c) => c.url === '/api/kiro/login/L-1/cancel')).toBe(true);
 
@@ -265,9 +266,9 @@ describe('KiroAccountDialog', () => {
     const keyInput = document.querySelector<HTMLInputElement>('[role="dialog"] input[type="password"]')!;
     expect(keyInput).not.toBeNull();
     expect(keyInput.value).toBe('');
-    expect(dlgBtn('添加')?.disabled).toBe(true);
+    expect(dlgBtn('添加账号')?.disabled).toBe(true);
     type(keyInput, 'ksk_test_secret_123');
-    click(dlgBtn('添加')!);
+    click(dlgBtn('添加账号')!);
     await flush();
     expect(calls.find((c) => c.url === '/api/kiro/login')?.body).toEqual({
       method: 'apiKey',
@@ -310,7 +311,7 @@ describe('KiroAccountDialog', () => {
       // 点重试回到表单，提交带 accountId（不带 label）
       click(dlgBtn('重试')!);
       await flush();
-      click(dlgBtn('登录')!);
+      click(dlgBtn('获取设备码')!);
       await flush();
       expect(calls.find((c) => c.url === '/api/kiro/login')?.body).toEqual({
         method: 'builderId',
@@ -452,7 +453,7 @@ describe('AccountMenu Kiro 集成', () => {
     expect(dlg.textContent).toContain('当前是自动映射');
     expect(dlg.textContent).toContain('从 kiro.rs 拉到 2 个模型');
     expect(btnIn(dlg, '恢复自动')).toBeUndefined();
-    click(btnIn(dlg, '保存')!);
+    click(btnIn(dlg, '保存修改')!);
     await flush();
     expect(calls.find((c) => c.method === 'POST')?.body).toEqual({ account: 'k1', models: auto });
 
@@ -495,7 +496,7 @@ describe('AccountMenu Kiro 集成', () => {
     expect(dlg.textContent).toContain('当前是默认映射');
     expect(dlg.textContent).toContain('从 CodeBuddy 网关 拉到 2 个模型');
     expect(btnIn(dlg, '恢复默认')).toBeUndefined();
-    click(btnIn(dlg, '保存')!);
+    click(btnIn(dlg, '保存修改')!);
     await flush();
     expect(calls.find((c) => c.method === 'POST')?.body).toEqual({ account: 'cb1', models: dflt });
 

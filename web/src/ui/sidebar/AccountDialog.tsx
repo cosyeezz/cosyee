@@ -1,13 +1,13 @@
 // 添加账号 / 重新登录：后端在后台运行 `claude auth login`，会自动打开浏览器；这里轮询进度。
 // 浏览器没打开时给出登录页链接；浏览器回调失败时可以把页面上的授权码粘贴进来。
-// 只有点「取消」才会终止登录（误点遮罩不会丢掉正在浏览器里进行的登录）。
+// 只有用户确认放弃登录（onDiscard）才会终止登录；关闭前通过 Dialog guard 询问。
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { createPortal } from 'react-dom';
 import type { AccountLogin } from '@cosyee/shared';
 import { api } from '../../core/api';
-import { useMorph } from '../motion/morph';
-import { useFocusTrap } from './useFocusTrap';
+import { Button, Dialog, TextField, type DialogHandle } from '../kit';
+import { DialogError, KEEP_FORM, KEEP_LOGIN, LoginLead } from './accountDialogParts';
 import { AddKindSeg, type AddKind } from './ApiAccountDialog';
+import { Field } from './Field';
 import { LoginLinkActions } from './LoginLinkActions';
 
 export interface AccountDialogProps {
@@ -36,12 +36,6 @@ const pending = (l: AccountLogin | null) => !!l && (l.status === 'starting' || l
 
 export function AccountDialog({ relogin, resume, onClose, onDone, onSwitch, onChangeKind, onUseApi, targetSeg, enter }: AccountDialogProps) {
   const changeKind = onChangeKind ?? (onUseApi ? (k: AddKind) => { if (k === 'api') onUseApi(); } : undefined);
-  const scrimRef = useRef<HTMLDivElement>(null);
-  const panelRef = useRef<HTMLDivElement>(null);
-  // 从触发它的按钮原位长出，关闭时缩回去；fn 在收回动画播完后执行
-  const { requestClose } = useMorph(panelRef, { scrimRef, restoreFocus: true, enter });
-  useFocusTrap(panelRef);
-  const close = (fn: () => void = onClose) => requestClose(fn);
   const [label, setLabel] = useState('');
   const [login, setLogin] = useState<AccountLogin | null>(resume ?? null);
   const [error, setError] = useState<string | null>(null);
@@ -50,7 +44,6 @@ export function AccountDialog({ relogin, resume, onClose, onDone, onSwitch, onCh
   const [codeSent, setCodeSent] = useState(false);
   const started = useRef(false);
   const doneFired = useRef(false);
-  const labelRef = useRef<HTMLInputElement>(null);
 
   const start = async () => {
     setBusy(true);
@@ -73,7 +66,6 @@ export function AccountDialog({ relogin, resume, onClose, onDone, onSwitch, onCh
     if (started.current || resume) return;
     started.current = true;
     if (relogin) void start();
-    else labelRef.current?.focus();
   }, []);
 
   // 轮询进度
@@ -92,9 +84,8 @@ export function AccountDialog({ relogin, resume, onClose, onDone, onSwitch, onCh
     }
   }, [login, onDone]);
 
-  const cancel = () => {
+  const onDiscard = () => {
     if (login && pending(login)) void api.cancelAccountLogin(login.loginId).catch(() => {});
-    close();
   };
 
   const sendCode = async () => {
@@ -112,121 +103,128 @@ export function AccountDialog({ relogin, resume, onClose, onDone, onSwitch, onCh
   };
 
   const title = relogin ? `重新登录：${relogin.title}` : '添加账号';
+  const guard = pending(login) ? KEEP_LOGIN : !login && !relogin && label.trim() ? KEEP_FORM : null;
+
   let body: ReactNode;
-  let buttons: ReactNode;
+  let renderFooter: (d: DialogHandle) => ReactNode;
 
   if (!login) {
-    // 填备注名（添加）或正在启动（重新登录）
     body = relogin ? (
-      <p className="cz-acct-dlg__text">{busy ? '正在启动登录…' : '登录没有启动。'}</p>
+      busy ? <LoginLead>正在启动登录…</LoginLead> : <p className="cz-adlg__text">登录没有启动。</p>
     ) : (
       <>
         {targetSeg}
-        <div className={`cz-acct-dlg__pane${enter === false ? ' cz-acct-dlg__swap' : ''}`}>
+        <div className={`cz-adlg__pane${enter === false ? ' cz-adlg__swap' : ''}`}>
           {changeKind && <AddKindSeg kind="login" onChange={changeKind} />}
-          <p className="cz-acct-dlg__text">
-            点「登录」后会打开浏览器，用另一个账号登录即可。skill、MCP、设置、CLAUDE.md 和会话历史所有账号通用。
+          <p className="cz-adlg__text">
+            会打开浏览器完成登录；skill、MCP、设置、CLAUDE.md 和会话历史所有账号通用。
           </p>
-          <label className="cz-acct-dlg__field">
-            <span>备注名（可选）</span>
-            <input
-              ref={labelRef}
-              className="cz-acct-dlg__input"
-              value={label}
-              maxLength={40}
-              placeholder="例如：工作 / 个人"
-              onChange={(e) => setLabel(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && !busy) void start();
-              }}
-            />
-          </label>
+          <div className="cz-adlg__fields">
+            <Field label="备注名（可选）">
+              <TextField
+                data-autofocus
+                value={label}
+                maxLength={40}
+                placeholder="例如：工作 / 个人"
+                onChange={(e) => setLabel(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !busy) void start();
+                }}
+              />
+            </Field>
+          </div>
         </div>
       </>
     );
-    buttons = (
+    renderFooter = ({ close }) => (
       <>
-        <button type="button" className="cz-acct-dlg__btn" onClick={cancel}>取消</button>
-        <button type="button" className="cz-acct-dlg__btn cz-acct-dlg__btn--primary" disabled={busy} onClick={() => void start()}>
-          {relogin ? '重试' : '登录'}
-        </button>
+        <Button disabled={busy} onClick={close}>取消</Button>
+        <Button variant="primary" disabled={busy} onClick={() => void start()}>
+          {busy ? '正在启动…' : relogin ? '重试' : '打开浏览器登录'}
+        </Button>
       </>
     );
   } else if (pending(login)) {
     body = (
       <>
-        <p className="cz-acct-dlg__text">
-          {login.status === 'starting' ? '正在启动登录…' : '已在浏览器中打开登录页，请在浏览器里完成登录。'}
-        </p>
-        {login.url && (
-          <>
-            <p className="cz-acct-dlg__text cz-acct-dlg__text--muted">浏览器没有打开？</p>
-            <LoginLinkActions url={login.url} />
-          </>
-        )}
-        {login.status === 'waiting' && (
-          <label className="cz-acct-dlg__field">
-            <span>浏览器里显示了授权码？粘贴到这里</span>
-            <span className="cz-acct-dlg__row">
-              <input
-                className="cz-acct-dlg__input"
-                value={code}
-                placeholder="授权码"
-                autoComplete="off"
-                spellCheck={false}
-                onChange={(e) => {
-                  setCode(e.target.value);
-                  setCodeSent(false);
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && !busy) void sendCode();
-                }}
-              />
-              <button type="button" className="cz-acct-dlg__btn" disabled={busy || !code.trim()} onClick={() => void sendCode()}>
-                {codeSent ? '已提交' : '提交'}
-              </button>
-            </span>
-          </label>
-        )}
+        <LoginLead>
+          {login.status === 'starting' ? '正在启动登录…' : '等你在浏览器里完成登录'}
+        </LoginLead>
+        <div className="cz-adlg__fields">
+          {login.url && (
+            // 里面是按钮不是输入框，不能用 Field（label）：点文字会误触第一个按钮
+            <div className="cz-field" role="group" aria-label="浏览器没打开？">
+              <span className="cz-field__label">浏览器没打开？</span>
+              <LoginLinkActions url={login.url} />
+            </div>
+          )}
+          {login.status === 'waiting' && (
+            <Field label="浏览器显示了授权码？">
+              <span className="cz-adlg__row">
+                <TextField
+                  value={code}
+                  placeholder="粘贴到这里"
+                  autoComplete="off"
+                  spellCheck={false}
+                  onChange={(e) => {
+                    setCode(e.target.value);
+                    setCodeSent(false);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !busy) void sendCode();
+                  }}
+                />
+                <Button disabled={busy || !code.trim()} onClick={() => void sendCode()}>
+                  {codeSent ? '已提交' : '提交'}
+                </Button>
+              </span>
+            </Field>
+          )}
+        </div>
       </>
     );
-    buttons = <button type="button" className="cz-acct-dlg__btn" onClick={cancel}>取消</button>;
+    renderFooter = ({ close }) => <Button disabled={busy} onClick={close}>取消登录</Button>;
   } else if (login.status === 'done') {
-    body = <p className="cz-acct-dlg__text">登录成功。</p>;
+    body = <p className="cz-adlg__text">登录成功。</p>;
     const id = login.accountId;
-    buttons = relogin?.active || !id || !onSwitch ? (
-      <button type="button" className="cz-acct-dlg__btn cz-acct-dlg__btn--primary" onClick={() => close()}>完成</button>
-    ) : (
-      <>
-        <button type="button" className="cz-acct-dlg__btn" onClick={() => close()}>完成</button>
-        {onSwitch && (
-          <button type="button" className="cz-acct-dlg__btn cz-acct-dlg__btn--primary" onClick={() => close(() => onSwitch(id))}>
+    renderFooter = ({ leave }) => (
+      relogin?.active || !id || !onSwitch ? (
+        <Button variant="primary" data-autofocus onClick={() => leave()}>完成</Button>
+      ) : (
+        <>
+          <Button onClick={() => leave()}>完成</Button>
+          <Button variant="primary" data-autofocus onClick={() => leave(() => onSwitch(id))}>
             切换到该账号
-          </button>
-        )}
-      </>
+          </Button>
+        </>
+      )
     );
   } else {
-    body = <p className="cz-acct-dlg__text cz-acct-dlg__text--error">登录失败：{login.error ?? '未知原因'}</p>;
-    buttons = (
+    body = <DialogError>登录失败：{login.error ?? '未知原因'}</DialogError>;
+    renderFooter = ({ leave }) => (
       <>
-        <button type="button" className="cz-acct-dlg__btn" onClick={() => close()}>关闭</button>
-        <button type="button" className="cz-acct-dlg__btn cz-acct-dlg__btn--primary" disabled={busy} onClick={() => void start()}>
+        <Button onClick={() => leave()}>关闭</Button>
+        <Button variant="primary" data-autofocus disabled={busy} onClick={() => void start()}>
           重试
-        </button>
+        </Button>
       </>
     );
   }
 
-  return createPortal(
-    <div ref={scrimRef} className="cz-acct-dlg__scrim cz-modal-scrim">
-      <div ref={panelRef} className="cz-acct-dlg cz-modal" role="dialog" aria-modal="true" aria-label={title}>
-        <div className="cz-acct-dlg__title">{title}</div>
-        {body}
-        {error && <p className="cz-acct-dlg__text cz-acct-dlg__text--error">{error}</p>}
-        <div className="cz-acct-dlg__btns">{buttons}</div>
-      </div>
-    </div>,
-    document.body,
+  return (
+    <Dialog
+      title={title}
+      size="lg"
+      dismiss="form"
+      guard={guard}
+      onDiscard={onDiscard}
+      busy={busy}
+      enter={enter}
+      onClose={onClose}
+      footer={renderFooter}
+    >
+      {body}
+      {error && <DialogError>{error}</DialogError>}
+    </Dialog>
   );
 }

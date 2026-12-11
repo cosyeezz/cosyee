@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type MouseEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { Icon, type IconName } from '../icons/Icon';
+import { Button, Dialog } from '../kit';
 import { leavingProps, usePresence } from '../motion/usePresence';
 import { useDismiss } from './useDismiss';
 
@@ -98,6 +99,10 @@ export interface ConfirmActionButtonProps {
   requireConfirm?: boolean;
   /** 非危险操作（如批量恢复）：按钮悬停与确认键不用红色 */
   safe?: boolean;
+  /** 居中确认卡片（用于批量 / 不可恢复操作），为真时用 Dialog 替代气泡 */
+  card?: boolean;
+  /** 居中卡片宽度档位，默认 md */
+  cardSize?: 'sm' | 'md';
   /** 文字按钮：显示这段文字代替图标（className 换掉默认的方形图标按钮样式） */
   text?: string;
   className?: string;
@@ -127,35 +132,42 @@ export function ConfirmActionButton({
   confirmDisabled,
   requireConfirm,
   safe,
+  card,
+  cardSize = 'md',
   text,
   className,
 }: ConfirmActionButtonProps) {
   const [pos, setPos] = useState<PopPos | null>(null);
+  const [cardOpen, setCardOpen] = useState(false);
   const wrapRef = useRef<HTMLSpanElement>(null);
   const btnRef = useRef<HTMLButtonElement>(null);
   const cancelRef = useRef<HTMLButtonElement>(null);
   const popRef = useRef<HTMLDivElement>(null);
   const timer = useRef<number | undefined>(undefined);
-  const open = pos !== null;
+  const popOpen = !card && pos !== null;
+  const open = card ? cardOpen : popOpen;
   // 关掉后气泡还要留着播完退场：记住最后一次的位置
   const lastPos = useRef<PopPos | null>(null);
   if (pos) lastPos.current = pos;
   const shown = pos ?? lastPos.current;
-  const { mounted, leaving } = usePresence(open, popRef);
+  const { mounted, leaving } = usePresence(popOpen, popRef);
 
-  const close = useCallback(() => setPos(null), []);
+  const close = useCallback(() => {
+    setPos(null);
+    setCardOpen(false);
+  }, []);
   // 键盘收起（Esc）时焦点还在气泡里：还给按钮
   const dismiss = useCallback(() => {
     if (popRef.current?.contains(document.activeElement)) btnRef.current?.focus({ preventScroll: true });
     setPos(null);
   }, []);
-  useDismiss(open, [wrapRef, popRef], dismiss);
+  useDismiss(popOpen, [wrapRef, popRef], dismiss);
 
   useEffect(() => () => window.clearTimeout(timer.current), []);
 
   // 列表滚动 / 窗口缩放后固定定位会错位：直接收起
   useEffect(() => {
-    if (!open) return;
+    if (!popOpen) return;
     const h = () => setPos(null);
     window.addEventListener('scroll', h, true);
     window.addEventListener('resize', h);
@@ -163,13 +175,18 @@ export function ConfirmActionButton({
       window.removeEventListener('scroll', h, true);
       window.removeEventListener('resize', h);
     };
-  }, [open]);
+  }, [popOpen]);
 
   useEffect(() => {
-    if (open) cancelRef.current?.focus({ preventScroll: true });
-  }, [open]);
+    if (popOpen) cancelRef.current?.focus({ preventScroll: true });
+  }, [popOpen]);
 
-  const showPopover = () => {
+  const showConfirm = () => {
+    if (card) {
+      setCardOpen(true);
+      onOpen?.();
+      return;
+    }
     const el = btnRef.current;
     if (!el) return;
     const r = el.getBoundingClientRect();
@@ -187,7 +204,7 @@ export function ConfirmActionButton({
       close();
       return;
     }
-    timer.current = window.setTimeout(showPopover, CONFIRM_DELAY_MS);
+    timer.current = window.setTimeout(showConfirm, CONFIRM_DELAY_MS);
   };
 
   const onDoubleClick = (e: MouseEvent) => {
@@ -199,7 +216,7 @@ export function ConfirmActionButton({
   };
 
   return (
-    <span className={`cz-sidebar__confirm-wrap${mounted ? ' is-open' : ''}`} ref={wrapRef}>
+    <span className={`cz-sidebar__confirm-wrap${mounted || cardOpen ? ' is-open' : ''}`} ref={wrapRef}>
       <button
         ref={btnRef}
         type="button"
@@ -214,7 +231,34 @@ export function ConfirmActionButton({
       >
         {text ?? <Icon name={icon} size={ACTION_ICON_SIZE} />}
       </button>
-      {mounted && shown && createPortal(
+      {card && cardOpen && (
+        <Dialog
+          title={confirmText}
+          size={cardSize}
+          dismiss="form"
+          alert
+          onClose={close}
+          footer={({ close: closeDlg, leave }) => (
+            <>
+              <Button data-autofocus onClick={closeDlg}>取消</Button>
+              <Button
+                variant={safe ? 'primary' : 'danger'}
+                className={safe ? undefined : 'is-solid'}
+                disabled={confirmDisabled}
+                onClick={() => {
+                  onConfirm();
+                  leave();
+                }}
+              >
+                {confirmLabel}
+              </Button>
+            </>
+          )}
+        >
+          {note && <p className="ui-dialog__text">{note}</p>}
+        </Dialog>
+      )}
+      {!card && mounted && shown && createPortal(
         <div
           ref={popRef}
           className={`cz-sidebar__confirm cz-pop${leaving ? ' is-leaving' : ''}`}
@@ -235,20 +279,18 @@ export function ConfirmActionButton({
           <div className="cz-sidebar__confirm-text">{confirmText}</div>
           {note && <div className="cz-sidebar__confirm-note">{note}</div>}
           <div className="cz-sidebar__confirm-btns">
-            <button type="button" ref={cancelRef} className="cz-sidebar__confirm-btn" onClick={close}>
-              取消
-            </button>
-            <button
-              type="button"
+            <Button size="sm" ref={cancelRef} onClick={close}>取消</Button>
+            <Button
+              size="sm"
+              variant={safe ? 'primary' : 'danger'}
               disabled={confirmDisabled}
-              className={`cz-sidebar__confirm-btn ${safe ? 'cz-sidebar__confirm-btn--primary' : 'cz-sidebar__confirm-btn--danger'}`}
               onClick={() => {
                 close();
                 onConfirm();
               }}
             >
               {confirmLabel}
-            </button>
+            </Button>
           </div>
         </div>,
         document.body,

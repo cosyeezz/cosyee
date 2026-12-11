@@ -1,6 +1,4 @@
-/* 会话切换执行账号的确认框（外壳沿用 .cz-acct-dlg） */
-.cz-swacct { width: min(420px, calc(100vw - 2 * var(--sp-4))); }
-.cz-swacct__head { display: flex; flex-direction: column; gap: var(--sp-1); }
+/* 会话切换执行账号的确认框 */
 .cz-swacct__route {
   display: flex;
   align-items: center;
@@ -106,6 +104,9 @@
 .cz-swacct__field { display: flex; flex-direction: column; gap: var(--sp-1); min-width: 0; }
 .cz-swacct__field-label { font-size: var(--fs-2xs); color: var(--text-3); }
 .cz-swacct__field .ui-select { max-width: 100%; }
+
+.cz-swacct__empty { margin: 0; font-size: var(--fs-sm); color: var(--text-3); }
+.cz-swacct__err { margin: 0; font-size: var(--fs-sm); line-height: 1.5; color: var(--danger); }
 
 @media (prefers-reduced-motion: reduce) { .cz-swacct__pulse { animation: none; } }
 :root[data-motion="reduce"] .cz-swacct__pulse { animation: none; }

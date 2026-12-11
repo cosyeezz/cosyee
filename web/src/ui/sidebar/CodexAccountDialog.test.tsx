@@ -109,7 +109,7 @@ describe('CodexAccountDialog', () => {
     mount(<CodexAccountDialog remote onClose={vi.fn()} onDone={onDone} onSwitch={onSwitch} />);
     const labelInput = dlg().querySelector<HTMLInputElement>('input[placeholder*="工作"]')!;
     type(labelInput, '团队号');
-    click(btnBy('登录'));
+    click(btnBy('获取设备码'));
     await flush();
 
     expect(calls[0]).toEqual({
@@ -117,7 +117,7 @@ describe('CodexAccountDialog', () => {
       url: '/api/codex-accounts/login',
       body: { method: 'deviceAuth', label: '团队号' },
     });
-    expect(dlg().querySelector('.cz-kiro-code__val')?.textContent).toBe('ABCD-5678');
+    expect(dlg().textContent).toContain('ABCD-5678');
     expect(dlg().textContent).toContain('若提示未开启设备码登录，请在 ChatGPT 设置 → 安全 中开启');
     expect(dlg().querySelector<HTMLAnchorElement>('a[href="https://auth.openai.com/codex/device"]')?.textContent).toBe('用系统浏览器打开');
 
@@ -153,12 +153,12 @@ describe('CodexAccountDialog', () => {
     click(radioBy('apiKey'));
     const keyInput = dlg().querySelector<HTMLInputElement>('input[type="password"]')!;
     expect(keyInput).toBeTruthy();
-    expect(btnBy('添加').disabled).toBe(true);
+    expect(btnBy('添加账号').disabled).toBe(true);
 
     type(keyInput, 'sk-test-secret-123');
-    expect(btnBy('添加').disabled).toBe(false);
+    expect(btnBy('添加账号').disabled).toBe(false);
 
-    click(btnBy('添加'));
+    click(btnBy('添加账号'));
     // 提交瞬间即清空输入值，不等请求返回
     expect(keyInput.value).toBe('');
     expect(calls[0]).toEqual({
@@ -183,9 +183,19 @@ describe('CodexAccountDialog', () => {
     routes['POST /api/codex-accounts/login/cx-2/cancel'] = () => ({ body: { ok: true } });
 
     mount(<CodexAccountDialog onClose={onClose} onDone={vi.fn()} onSwitch={vi.fn()} />);
-    click(btnBy('登录'));
+    click(btnBy('打开浏览器登录'));
     await flush();
-    click(btnBy('取消'));
+    // 等待中关闭先询问，不立即取消
+    click(btnBy('取消登录'));
+    expect(dlg().textContent).toContain('登录还没完成，关闭会中断');
+    expect(calls.some((c) => c.url === '/api/codex-accounts/login/cx-2/cancel')).toBe(false);
+    // 点继续登录：保留在等待页，不取消
+    click(btnBy('继续登录'));
+    expect(dlg().textContent).not.toContain('登录还没完成，关闭会中断');
+    expect(calls.some((c) => c.url === '/api/codex-accounts/login/cx-2/cancel')).toBe(false);
+    // 再次取消并确认中断登录：才调用 cancel 并关闭
+    click(btnBy('取消登录'));
+    click(btnBy('中断登录'));
     await act(async () => { vi.advanceTimersByTime(500); });
     expect(calls.some((c) => c.method === 'POST' && c.url === '/api/codex-accounts/login/cx-2/cancel')).toBe(true);
     expect(onClose).toHaveBeenCalled();
@@ -211,5 +221,32 @@ describe('CodexAccountDialog', () => {
     expect(dlg().querySelector('[role="radiogroup"]')).toBeTruthy();
     // relogin 模式下不显示备注名输入框
     expect(dlg().querySelector('input[placeholder*="工作"]')).toBeNull();
+  });
+
+  it('成功后关闭不询问不取消；表单有内容关闭先询问', async () => {
+    const onClose = vi.fn();
+    routes['POST /api/codex-accounts/login'] = () => ({
+      body: { loginId: 'cx-done', method: 'apiKey', status: 'done', url: null, accountId: 'codex-9', error: null },
+    });
+    mount(<CodexAccountDialog onClose={onClose} onDone={vi.fn()} onSwitch={vi.fn()} />);
+    // 表单有内容时点取消先询问
+    const labelInput = dlg().querySelector<HTMLInputElement>('input[placeholder*="工作"]')!;
+    type(labelInput, '未保存备注');
+    click(btnBy('取消'));
+    expect(dlg().textContent).toContain('已填的内容还没保存');
+    expect(onClose).not.toHaveBeenCalled();
+    // 继续编辑保留在表单
+    click(btnBy('继续编辑'));
+    expect(dlg().textContent).not.toContain('已填的内容还没保存');
+    // 提交成功后点关闭：不询问也不调用 cancel
+    click(radioBy('apiKey'));
+    type(dlg().querySelector<HTMLInputElement>('input[type="password"]')!, 'sk-done');
+    click(btnBy('添加账号'));
+    await flush();
+    expect(dlg().textContent).toContain('登录成功');
+    click(btnBy('完成'));
+    await act(async () => { vi.advanceTimersByTime(500); });
+    expect(onClose).toHaveBeenCalled();
+    expect(calls.some((c) => c.url.includes('/cancel'))).toBe(false);
   });
 });

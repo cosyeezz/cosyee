@@ -131,14 +131,16 @@ describe('Pi accountParts / 卡片 / 添加入口', () => {
 
   it('AddTargetSeg：pi 选项与未安装提示', () => {
     const onChange = vi.fn();
+    const targetBtn = (name: string) =>
+      [...host!.querySelectorAll<HTMLButtonElement>('[aria-label="添加到"] button')].find((b) => b.textContent?.trim() === name)!;
     mount(<AddTargetSeg target="claude" piDisabled onChange={onChange} />);
-    const r = host!.querySelector<HTMLButtonElement>('[data-target="pi"]')!;
+    const r = targetBtn('Pi');
     expect(r).toBeTruthy();
     expect(r.disabled).toBe(true);
     expect(host!.textContent).toContain('没有安装 Pi');
     act(() => root!.unmount());
     mount(<AddTargetSeg target="claude" onChange={onChange} />);
-    click(host!.querySelector('[data-target="pi"]')!);
+    click(targetBtn('Pi'));
     expect(onChange).toHaveBeenCalledWith('pi');
   });
 });
@@ -165,7 +167,7 @@ describe('PiAccountDialog', () => {
     expect(provBy('DeepSeek')).toBeUndefined();
     click(provBy('OpenAI Codex'));
     type(dlg().querySelector<HTMLInputElement>('input[placeholder*="工作"]')!, '团队');
-    click(btnBy('登录'));
+    click(btnBy('开始登录'));
     await flush();
     expect(calls[0]).toEqual({ method: 'POST', url: '/api/pi-accounts/login', body: { method: 'oauth', provider: 'openai-codex', label: '团队' } });
     expect(dlg().textContent).toContain('正在启动登录');
@@ -185,7 +187,7 @@ describe('PiAccountDialog', () => {
     await flush();
     expect(dlg().textContent).not.toContain('网络抖动');
     expect(dlg().querySelector<HTMLAnchorElement>('a[href="https://auth.openai.com/oauth"]')?.textContent).toBe('用系统浏览器打开');
-    const code = dlg().querySelector<HTMLInputElement>('.cz-agy-step input')!;
+    const code = dlg().querySelector<HTMLInputElement>('input[placeholder*="授权码"]')!;
     expect(btnBy('提交').disabled).toBe(true);
     type(code, 'auth-code-123');
     click(btnBy('提交'));
@@ -210,9 +212,9 @@ describe('PiAccountDialog', () => {
     expect(provBy('OpenAI Codex')).toBeUndefined();
     click(provBy('DeepSeek'));
     const key = dlg().querySelector<HTMLInputElement>('input[type="password"]')!;
-    expect(btnBy('添加').disabled).toBe(true);
+    expect(btnBy('添加账号').disabled).toBe(true);
     type(key, 'sk-deep-secret');
-    click(btnBy('添加'));
+    click(btnBy('添加账号'));
     expect(key.value).toBe('');
     await flush();
     expect(calls[0]!.body).toEqual({ method: 'apiKey', provider: 'deepseek', label: '', apiKey: 'sk-deep-secret' });
@@ -227,7 +229,7 @@ describe('PiAccountDialog', () => {
     type(dlg().querySelector<HTMLInputElement>('input[placeholder="https://example.com/v1"]')!, 'ftp://x');
     type(dlg().querySelector<HTMLInputElement>('input[type="password"]')!, 'sk-c');
     type(dlg().querySelector<HTMLInputElement>('input[placeholder*="deepseek-chat"]')!, 'm1, m2');
-    click(btnBy('添加'));
+    click(btnBy('添加账号'));
     await flush();
     expect(calls[0]!.body).toEqual({ method: 'custom', provider: 'cosyee-custom', label: '', apiKey: 'sk-c', baseUrl: 'ftp://x', models: 'm1, m2' });
     expect(dlg().textContent).toContain('接口地址必须是 http(s):// 开头的网址');
@@ -244,10 +246,11 @@ describe('PiAccountDialog', () => {
     expect(dlg().querySelector('.cz-pi-fixed')?.textContent).toBe('DeepSeek');
     expect(dlg().querySelector('input[placeholder*="工作"]')).toBeNull();
     type(dlg().querySelector<HTMLInputElement>('input[type="password"]')!, 'sk-new');
-    click(btnBy('保存'));
+    click(btnBy('保存修改'));
     await flush();
     expect(calls[0]!.body).toEqual({ method: 'apiKey', provider: 'deepseek', accountId: 'p1', apiKey: 'sk-new' });
-    click(btnBy('取消'));
+    click(btnBy('取消登录'));
+    click(btnBy('中断登录'));
     await act(async () => { vi.advanceTimersByTime(500); });
     expect(calls.some((c) => c.url === '/api/pi-accounts/login/pl-1/cancel')).toBe(true);
     expect(onClose).toHaveBeenCalled();

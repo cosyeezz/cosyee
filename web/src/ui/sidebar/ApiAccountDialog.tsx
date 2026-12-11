@@ -1,58 +1,31 @@
 // 添加 / 修改 API 账号：API Key + 可选的自定义 Base URL（第三方兼容服务 / 代理），不走 claude.ai 登录。
 // 密钥只提交给本机服务端、存在该账号的私有配置目录里，之后不会再下发回来（修改时留空 = 不变）。
-import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
-import { createPortal } from 'react-dom';
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import type { AccountApiInfo, ApiAuthType, ApiModelMap } from '@cosyee/shared';
 import { api } from '../../core/api';
+import { Button, Dialog, SegmentedControl, TextField, type DialogHandle } from '../kit';
 import { useScrollEdges } from '../kit/useScrollEdges';
-import { useMorph } from '../motion/morph';
-import { useFocusTrap } from './useFocusTrap';
+import { DialogError, KEEP_FORM } from './accountDialogParts';
+import { Field } from './Field';
+import { MethodList, type MethodItem } from './MethodList';
 import { ModelMapTable } from './ModelMapTable';
 
 export type AddKind = 'login' | 'api' | 'kiro';
 
-/** 添加账号时的方式选择：claude.ai 登录 / API Key / Kiro（三个对话框顶部共用） */
+const ADD_KINDS: readonly MethodItem<AddKind>[] = [
+  { value: 'login', label: 'Claude 账号', desc: '打开浏览器登录' },
+  { value: 'api', label: 'API Key', desc: '按量计费，没有订阅额度' },
+  { value: 'kiro', label: 'Kiro', desc: '用 Kiro 订阅的额度' },
+];
+
+/** 添加账号时的方式选择：Claude 账号 / API Key / Kiro（三个对话框顶部共用） */
 export function AddKindSeg({ kind, onChange }: { kind: AddKind; onChange: (k: AddKind) => void }) {
-  const opts: { kind: AddKind; label: string }[] = [
-    { kind: 'login', label: 'Claude 账号登录' },
-    { kind: 'api', label: 'API Key' },
-    { kind: 'kiro', label: 'Kiro' },
-  ];
-  const onKeyDown = (e: KeyboardEvent<HTMLButtonElement>) => {
-    const dir = e.key === 'ArrowRight' || e.key === 'ArrowDown' ? 1
-      : e.key === 'ArrowLeft' || e.key === 'ArrowUp' ? -1
-      : 0;
-    if (!dir) return;
-    e.preventDefault();
-    const cur = opts.findIndex((o) => o.kind === kind);
-    const next = opts[(cur + dir + opts.length) % opts.length]!;
-    const btn = e.currentTarget.parentElement?.querySelector<HTMLButtonElement>(`[data-kind="${next.kind}"]`);
-    btn?.focus();
-    onChange(next.kind);
-  };
-  return (
-    <div className="cz-sidebar__seg" role="radiogroup" aria-label="添加方式">
-      {opts.map((o) => (
-        <button
-          key={o.kind}
-          type="button"
-          role="radio"
-          data-kind={o.kind}
-          aria-checked={kind === o.kind}
-          className={`cz-sidebar__seg-btn${kind === o.kind ? ' is-on' : ''}`}
-          onClick={() => kind !== o.kind && onChange(o.kind)}
-          onKeyDown={onKeyDown}
-        >
-          {o.label}
-        </button>
-      ))}
-    </div>
-  );
+  return <MethodList aria-label="添加方式" items={ADD_KINDS} value={kind} onChange={onChange} />;
 }
 
-const AUTH_OPTIONS: { type: ApiAuthType; label: string; tip: string }[] = [
-  { type: 'apiKey', label: 'x-api-key', tip: 'ANTHROPIC_API_KEY：官方 API Key 用这个' },
-  { type: 'authToken', label: 'Bearer', tip: 'ANTHROPIC_AUTH_TOKEN：多数第三方兼容服务 / 代理用这个' },
+const AUTH_OPTIONS: { value: ApiAuthType; label: string; tip: string }[] = [
+  { value: 'apiKey', label: 'x-api-key', tip: 'ANTHROPIC_API_KEY：官方 API Key 用这个' },
+  { value: 'authToken', label: 'Bearer', tip: 'ANTHROPIC_AUTH_TOKEN：多数第三方兼容服务 / 代理用这个' },
 ];
 
 export interface ApiAccountDialogProps {
@@ -63,7 +36,6 @@ export interface ApiAccountDialogProps {
   onClose: () => void;
   /** 保存成功（列表需要刷新） */
   onDone: (accountId: string) => void;
-  /** 添加成功后点「切换到该账号」 */
   /** 成功后点「切换到该账号」；不传则没有这个按钮 */
   onSwitch?: (accountId: string) => void;
   /** 添加时改用其它方式 */
@@ -82,28 +54,29 @@ export { useScrollEdges };
 
 export function ApiAccountDialog({ edit, tagOptions, onClose, onDone, onSwitch, onChangeKind, onUseLogin, targetSeg, enter }: ApiAccountDialogProps) {
   const changeKind = onChangeKind ?? (onUseLogin ? (k: AddKind) => { if (k === 'login') onUseLogin(); } : undefined);
-  const scrimRef = useRef<HTMLDivElement>(null);
-  const panelRef = useRef<HTMLDivElement>(null);
-  // 从触发它的按钮原位长出，关闭时缩回去；fn 在收回动画播完后执行
-  const { requestClose } = useMorph(panelRef, { scrimRef, restoreFocus: true, enter });
-  const close = (fn: () => void = onClose) => requestClose(fn);
-  const [label, setLabel] = useState(edit?.label ?? '');
-  const [tag, setTag] = useState(edit?.tag ?? '');
-  const [baseUrl, setBaseUrl] = useState(edit?.api.baseUrl ?? '');
+  const dialogRef = useRef<DialogHandle>(null);
+
+  const init = useMemo(() => ({
+    label: edit?.label ?? '',
+    tag: edit?.tag ?? '',
+    baseUrl: edit?.api.baseUrl ?? '',
+    authType: (edit?.api.authType ?? 'apiKey') as ApiAuthType,
+    modelsJson: JSON.stringify(edit?.api.models ?? {}),
+  }), [edit]);
+
+  const [label, setLabel] = useState(init.label);
+  const [tag, setTag] = useState(init.tag);
+  const [baseUrl, setBaseUrl] = useState(init.baseUrl);
   const [apiKey, setApiKey] = useState('');
-  const [authType, setAuthType] = useState<ApiAuthType>(edit?.api.authType ?? 'apiKey');
+  const [authType, setAuthType] = useState<ApiAuthType>(init.authType);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   /** 添加成功后的账号 id */
   const [added, setAdded] = useState<string | null>(null);
-  const firstRef = useRef<HTMLInputElement>(null);
-  const bodyRef = useRef<HTMLDivElement>(null);
-  const edges = useScrollEdges(bodyRef);
-  useFocusTrap(panelRef);
-  const errorRef = useRef<HTMLParagraphElement>(null);
+  const errorWrapRef = useRef<HTMLDivElement>(null);
   // 错误在长表单的最下面：出现时滚到能看见
   useEffect(() => {
-    if (error) errorRef.current?.scrollIntoView?.({ block: 'nearest' });
+    if (error) errorWrapRef.current?.scrollIntoView?.({ block: 'nearest' });
   }, [error]);
   // 模型映射：全部留空时保存成 null（= 不介入）
   const [models, setModels] = useState<ApiModelMap>(edit?.api.models ?? {});
@@ -111,9 +84,12 @@ export function ApiAccountDialog({ edit, tagOptions, onClose, onDone, onSwitch, 
   const [fetching, setFetching] = useState(false);
   const [fetchHint, setFetchHint] = useState<{ text: string; error: boolean } | null>(null);
 
-  useEffect(() => {
-    firstRef.current?.focus();
-  }, []);
+  const dirty = label !== init.label
+    || tag !== init.tag
+    || baseUrl !== init.baseUrl
+    || apiKey !== ''
+    || authType !== init.authType
+    || JSON.stringify(models) !== init.modelsJson;
 
   const canSave = !busy && (!!edit || !!apiKey.trim());
 
@@ -152,7 +128,7 @@ export function ApiAccountDialog({ edit, tagOptions, onClose, onDone, onSwitch, 
         tag: tag.trim().toLowerCase(),
       });
       onDone(r.id);
-      if (edit) close();
+      if (edit) dialogRef.current?.leave();
       else setAdded(r.id);
     } catch (e) {
       setError(msg(e));
@@ -167,146 +143,133 @@ export function ApiAccountDialog({ edit, tagOptions, onClose, onDone, onSwitch, 
 
   const title = edit ? `修改 API 账号：${edit.title}` : '添加账号';
   let body: ReactNode;
-  let buttons: ReactNode;
+  let renderFooter: (d: DialogHandle) => ReactNode;
 
   if (added) {
-    body = <p className="cz-acct-dlg__text">已添加。</p>;
-    buttons = (
-      <>
-        <button type="button" className="cz-acct-dlg__btn" onClick={() => close()}>完成</button>
-        {onSwitch && (
-          <button type="button" className="cz-acct-dlg__btn cz-acct-dlg__btn--primary" onClick={() => close(() => onSwitch(added))}>
+    body = <p className="cz-adlg__text">已添加。</p>;
+    renderFooter = ({ leave }) => (
+      onSwitch ? (
+        <>
+          <Button onClick={() => leave()}>完成</Button>
+          <Button variant="primary" data-autofocus onClick={() => leave(() => onSwitch(added))}>
             切换到该账号
-          </button>
-        )}
-      </>
+          </Button>
+        </>
+      ) : (
+        <Button variant="primary" data-autofocus onClick={() => leave()}>完成</Button>
+      )
     );
   } else {
     body = (
       <>
         {!edit && targetSeg}
-        {!edit && changeKind && <AddKindSeg kind="api" onChange={changeKind} />}
-        <p className="cz-acct-dlg__text">
-          用 API Key 调用模型，按量计费、没有订阅额度。Base URL 可以换成第三方兼容服务或代理的地址。skill、MCP、设置和会话历史与其它账号通用。
-        </p>
-        {/* 宽时两列：备注名 | Base URL，API Key | 认证方式（DOM 顺序 = 阅读顺序，Tab 也按这个走）；窄时一列 */}
-        <div className="cz-acct-dlg__grid">
-          <label className="cz-acct-dlg__field">
-            <span>备注名（可选）</span>
-            <input
-              ref={firstRef}
-              className="cz-acct-dlg__input"
-              value={label}
-              maxLength={40}
-              placeholder="例如：官方 API / 公司代理"
-              onChange={(e) => setLabel(e.target.value)}
-              onKeyDown={onEnter}
-            />
-          </label>
-          <label className="cz-acct-dlg__field">
-            <span>Base URL（留空 = 官方地址）</span>
-            <input
-              className="cz-acct-dlg__input"
-              value={baseUrl}
-              maxLength={500}
-              placeholder="https://api.anthropic.com"
-              autoComplete="off"
-              spellCheck={false}
-              inputMode="url"
-              onChange={(e) => setBaseUrl(e.target.value)}
-              onKeyDown={onEnter}
-            />
-          </label>
-          <label className="cz-acct-dlg__field">
-            <span>API Key</span>
-            <input
-              className="cz-acct-dlg__input"
-              type="password"
-              value={apiKey}
-              maxLength={1000}
-              placeholder={edit ? `留空则不修改${edit.api.keyHint ? `（当前 …${edit.api.keyHint}）` : ''}` : 'sk-ant-…'}
-              autoComplete="off"
-              spellCheck={false}
-              onChange={(e) => setApiKey(e.target.value)}
-              onKeyDown={onEnter}
-            />
-          </label>
-          <div className="cz-acct-dlg__field">
-            <span>认证方式</span>
-            <div className="cz-sidebar__seg" role="radiogroup" aria-label="认证方式">
-              {AUTH_OPTIONS.map((o) => (
-                <button
-                  key={o.type}
-                  type="button"
-                  role="radio"
-                  aria-checked={authType === o.type}
-                  title={o.tip}
-                  className={`cz-sidebar__seg-btn${authType === o.type ? ' is-on' : ''}`}
-                  onClick={() => setAuthType(o.type)}
-                >
-                  {o.label}
-                </button>
-              ))}
+        <div className={`cz-adlg__pane${enter === false ? ' cz-adlg__swap' : ''}`}>
+          {!edit && changeKind && <AddKindSeg kind="api" onChange={changeKind} />}
+          <p className="cz-adlg__text">
+            用 API Key 调用模型，按量计费、没有订阅额度。Base URL 可以换成第三方兼容服务或代理的地址。skill、MCP、设置和会话历史与其它账号通用。
+          </p>
+          {/* 宽时两列：备注名 | Base URL，API Key | 认证方式；窄时一列 */}
+          <div className="cz-adlg__fields--two">
+            <Field label="备注名（可选）">
+              <TextField
+                data-autofocus
+                value={label}
+                maxLength={40}
+                placeholder="例如：官方 API / 公司代理"
+                onChange={(e) => setLabel(e.target.value)}
+                onKeyDown={onEnter}
+              />
+            </Field>
+            <Field label="Base URL（留空 = 官方地址）">
+              <TextField
+                value={baseUrl}
+                maxLength={500}
+                placeholder="https://api.anthropic.com"
+                autoComplete="off"
+                spellCheck={false}
+                inputMode="url"
+                onChange={(e) => setBaseUrl(e.target.value)}
+                onKeyDown={onEnter}
+              />
+            </Field>
+            <Field label="API Key">
+              <TextField
+                type="password"
+                value={apiKey}
+                maxLength={1000}
+                placeholder={edit ? `留空则不修改${edit.api.keyHint ? `（当前 …${edit.api.keyHint}）` : ''}` : 'sk-ant-…'}
+                autoComplete="off"
+                spellCheck={false}
+                onChange={(e) => setApiKey(e.target.value)}
+                onKeyDown={onEnter}
+              />
+            </Field>
+            <div className="cz-field">
+              <span className="cz-field__label">认证方式</span>
+              <SegmentedControl
+                aria-label="认证方式"
+                items={AUTH_OPTIONS}
+                value={authType}
+                onChange={setAuthType}
+              />
+              <span className="cz-field__hint">{AUTH_OPTIONS.find((o) => o.value === authType)!.tip}</span>
             </div>
-            <span>{AUTH_OPTIONS.find((o) => o.type === authType)!.tip}</span>
+            <Field label="类型（可选，如 wb、kiro）">
+              <TextField
+                value={tag}
+                maxLength={16}
+                list="cz-api-dlg-tags"
+                placeholder="如 wb、kiro；同类型账号可共享模型映射"
+                autoComplete="off"
+                spellCheck={false}
+                onChange={(e) => setTag(e.target.value)}
+                onKeyDown={onEnter}
+              />
+              <datalist id="cz-api-dlg-tags">
+                {(tagOptions ?? []).map((t) => <option key={t} value={t} />)}
+              </datalist>
+            </Field>
           </div>
-          <label className="cz-acct-dlg__field">
-            <span>类型（可选，如 wb、kiro）</span>
-            <input
-              className="cz-acct-dlg__input"
-              value={tag}
-              maxLength={16}
-              list="cz-api-dlg-tags"
-              placeholder="如 wb、kiro；同类型账号可共享模型映射"
-              autoComplete="off"
-              spellCheck={false}
-              onChange={(e) => setTag(e.target.value)}
-              onKeyDown={onEnter}
-            />
-            <datalist id="cz-api-dlg-tags">
-              {(tagOptions ?? []).map((t) => <option key={t} value={t} />)}
-            </datalist>
-          </label>
+          <ModelMapTable
+            value={models}
+            onChange={setModels}
+            options={modelOptions}
+            onFetch={() => void fetchModels()}
+            fetching={fetching}
+            hint={fetchHint?.text ?? null}
+            hintError={fetchHint?.error}
+          />
         </div>
-        <ModelMapTable
-          value={models}
-          onChange={setModels}
-          options={modelOptions}
-          onFetch={() => void fetchModels()}
-          fetching={fetching}
-          hint={fetchHint?.text ?? null}
-          hintError={fetchHint?.error}
-        />
       </>
     );
-    buttons = (
+    renderFooter = ({ close }) => (
       <>
-        <button type="button" className="cz-acct-dlg__btn" onClick={() => close()}>取消</button>
-        <button type="button" className="cz-acct-dlg__btn cz-acct-dlg__btn--primary" disabled={!canSave} onClick={() => void save()}>
-          {busy ? '正在保存…' : edit ? '保存' : '添加'}
-        </button>
+        <Button disabled={busy} onClick={close}>取消</Button>
+        <Button variant="primary" disabled={!canSave} onClick={() => void save()}>
+          {busy ? '正在保存…' : edit ? '保存修改' : '添加账号'}
+        </Button>
       </>
     );
   }
 
-  return createPortal(
-    <div ref={scrimRef} className="cz-acct-dlg__scrim cz-modal-scrim">
-      <div
-        ref={panelRef}
-        className={`cz-acct-dlg cz-modal cz-acct-dlg--split${added ? '' : ' cz-acct-dlg--wide'}`}
-        role="dialog"
-        aria-modal="true"
-        aria-label={title}
-      >
-        {/* 标题和按钮栏固定，只有中间内容滚动：映射表很长时也随时能点保存 */}
-        <div className={`cz-acct-dlg__title${edges.top ? ' is-scrolled' : ''}`}>{title}</div>
-        <div ref={bodyRef} className="cz-acct-dlg__body">
-          {body}
-          {error && <p ref={errorRef} className="cz-acct-dlg__text cz-acct-dlg__text--error" role="alert">{error}</p>}
+  return (
+    <Dialog
+      ref={dialogRef}
+      title={title}
+      size={added ? 'md' : 'xl'}
+      dismiss="form"
+      guard={!added && dirty ? KEEP_FORM : null}
+      busy={busy}
+      enter={enter}
+      onClose={onClose}
+      footer={renderFooter}
+    >
+      {body}
+      {error && (
+        <div ref={errorWrapRef}>
+          <DialogError>{error}</DialogError>
         </div>
-        <div className={`cz-acct-dlg__btns${edges.bottom ? ' is-scrolled' : ''}`}>{buttons}</div>
-      </div>
-    </div>,
-    document.body,
+      )}
+    </Dialog>
   );
 }

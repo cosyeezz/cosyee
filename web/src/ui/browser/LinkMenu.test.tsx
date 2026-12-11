@@ -101,7 +101,7 @@ describe('LoginLinkActions', () => {
     const ext = vi.fn(async () => undefined);
     window.cosyeeDesktop = { openExternal: ext } as unknown as typeof window.cosyeeDesktop;
     render(<LoginLinkActions url="https://auth.example.com/login?x=1" />);
-    expect(host!.querySelector('.cz-loginlink__url')?.textContent).toBe('https://auth.example.com/login?x=1');
+    expect(host!.querySelector('.cz-adlg-link__url')?.textContent).toBe('https://auth.example.com/login?x=1');
     const panelBtn = Array.from(host!.querySelectorAll('button')).find((b) => b.textContent === '在内置浏览器打开')!;
     await act(async () => panelBtn.click());
     expect(ext).toHaveBeenCalledTimes(1);

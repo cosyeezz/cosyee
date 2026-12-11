@@ -2,18 +2,15 @@
 // 看清风险（缓存失效要重新写入的估算花费、执行中会等安全点），再「仅切换」或（会话因额度 / 出错停下时）「立即执行」。
 // 目标账号任一窗口剩余不足 5% 时醒目提示但不禁止。
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
 import { clampEffort, effortsFor, type Effort, type SessionConfig, type UsageInfo } from '@cosyee/shared';
 import { fitConfigToModels, type ModelSource } from '../../app/useDraftModelMemory';
 import { NO_MODEL_SOURCE, effortOptionList, modelOptionList } from './modelPick';
-import { useMorph } from '../motion/morph';
-import { useFocusTrap } from '../sidebar/useFocusTrap';
 import { claudeWindows, type QuotaWindow } from '../sidebar/AccountQuota';
 import { resetShort } from '../usage/format';
 import { formatTokens } from '../context/formatTokens';
 import { formatUsd } from '../context/cost';
 import { Icon } from '../icons/Icon';
-import { Button, Select } from '../kit';
+import { Button, Dialog, Select, type DialogHandle } from '../kit';
 import { accountAvail, recommendAccount } from './accountAvail';
 import { AccountAvailRow } from './AccountAvailRow';
 import './SwitchAccountDialog.css';
@@ -156,11 +153,7 @@ export function SwitchAccountDialog({
   onClose,
 }: SwitchAccountDialogProps) {
   const now = useLiveQuota(onRefreshQuota);
-  const scrimRef = useRef<HTMLDivElement>(null);
-  const panelRef = useRef<HTMLDivElement>(null);
-  const { requestClose } = useMorph(panelRef, { scrimRef, restoreFocus: true });
-  useFocusTrap(panelRef);
-  const close = () => requestClose(onClose);
+  const dialogRef = useRef<DialogHandle>(null);
 
   const firstPick = targets.find((t) => t.id === initial && !t.disabled)
     ?? (pickOnly ? null : targets.find((t) => t.current && !t.disabled))
@@ -205,18 +198,6 @@ export function SwitchAccountDialog({
     setOverride({ account: pick, model: model ?? undefined, effort: e });
   };
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      // 下拉弹层先处理 Esc（会 preventDefault），这时只关下拉
-      if (e.key === 'Escape' && !busy && !e.defaultPrevented) {
-        e.preventDefault();
-        close();
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  });
-
   const confirm = async (run: boolean) => {
     if (!pick || busy) return;
     setBusy(true);
@@ -229,130 +210,133 @@ export function SwitchAccountDialog({
         ...(showModel && effort && levels ? { effort } : {}),
         run,
       });
-      requestClose(onClose);
+      dialogRef.current?.leave();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
       setBusy(false);
     }
   };
 
-  return createPortal(
-    <div ref={scrimRef} className="cz-acct-dlg__scrim cz-modal-scrim" onMouseDown={(e) => { if (e.target === e.currentTarget && !busy) close(); }}>
-      <div ref={panelRef} className="cz-acct-dlg cz-swacct cz-modal" role="dialog" aria-modal="true" aria-labelledby="cz-swacct-title">
-        <div className="cz-swacct__head">
-          <div id="cz-swacct-title" className="cz-acct-dlg__title">{pickOnly ? '选择执行账号' : '切换执行账号'}</div>
-          <div className="cz-swacct__route">
-            <span className="cz-swacct__cap">{fromCaption}</span>
-            <span className="cz-swacct__from">{from?.label ?? '默认账号'}</span>
-            <Icon name="arrow-right" size={14} className="cz-swacct__arrow" />
-            <span className={`cz-swacct__to${target ? '' : ' is-empty'}`}>{target?.label ?? '选择账号'}</span>
-          </div>
-        </div>
-
-        {targets.length === 0 ? (
-          <p className="cz-acct-dlg__text cz-acct-dlg__text--muted">没有其它可用的账号。</p>
-        ) : (
-          <div className="cz-swacct__list" role="radiogroup" aria-label="目标账号">
-            {targets.map((t) => {
-              const sel = t.id === pick;
-              const v = accountAvail(t, now);
-              return (
-                <button
-                  key={t.id}
-                  type="button"
-                  role="radio"
-                  aria-checked={sel}
-                  disabled={t.disabled || busy}
-                  className={`cz-swacct__opt${sel ? ' is-selected' : ''} is-${v.state}`}
-                  onClick={() => setPick(t.id)}
-                >
-                  <span className="cz-swacct__radio" aria-hidden="true" />
-                  <AccountAvailRow
-                    label={t.label}
-                    avail={v}
-                    note={t.note}
-                    current={!!t.current || t.id === from?.id}
-                    recommended={t.id === recommended}
-                    now={now}
-                  />
-                </button>
-              );
-            })}
-          </div>
-        )}
-
-        {showModel && (
-          <div className="cz-swacct__cfg">
-            <div className="cz-swacct__field">
-              <span className="cz-swacct__field-label">模型</span>
-              <Select
-                size="sm"
-                aria-label="模型"
-                value={model ?? ''}
-                disabled={busy || modelLoading}
-                options={modelOptions.map((o) => ({ value: o.id, label: o.label }))}
-                onValueChange={pickModel}
-              />
-            </div>
-            {levels && (
-              <div className="cz-swacct__field">
-                <span className="cz-swacct__field-label">思考程度</span>
-                <Select
-                  size="sm"
-                  aria-label="思考程度"
-                  value={effort ?? ''}
-                  disabled={busy || modelLoading}
-                  options={effortOptions.map((e) => ({ value: e.id, label: e.label }))}
-                  onValueChange={(v) => pickEffort(v as Effort)}
-                />
-              </div>
-            )}
-          </div>
-        )}
-
-        {low && (
-          <div className="cz-swacct__warn" role="alert">
-            <Icon name="alert" size={15} />
-            <span>
-              {lowText(target!.label, lowWindow, targetRemain!, now)}
-            </span>
-          </div>
-        )}
-
-        {!pickOnly && !sameAccount && (
-          <dl className="cz-swacct__facts">
-            <div className="cz-swacct__fact">
-              <dt>当前上下文</dt>
-              <dd>{contextTokens ? `${formatTokens(contextTokens)} tokens` : '—'}</dd>
-            </div>
-            <div className="cz-swacct__fact">
-              <dt>重新写缓存</dt>
-              <dd>{recacheUsd == null ? '—' : `约 ${formatUsd(recacheUsd)}`}</dd>
-            </div>
-            <p className="cz-swacct__fact-hint">换账号后原来的缓存不能用，下一次请求要把整段上下文重新写入缓存。</p>
-          </dl>
-        )}
-
-        {running && !pickOnly && (
-          <p className="cz-swacct__running">
-            <span className="cz-swacct__pulse" aria-hidden="true" />
-            正在执行：会在下一个安全点（工具调用结束或回复结束）暂停后切换，期间发的消息先暂存。
-          </p>
-        )}
-
-        {error && <p className="cz-acct-dlg__text cz-acct-dlg__text--error">{error}</p>}
-
-        <div className="cz-acct-dlg__btns">
-          <Button variant="ghost" onClick={close} disabled={busy}>取消</Button>
+  return (
+    <Dialog
+      ref={dialogRef}
+      title={pickOnly ? '选择执行账号' : '切换执行账号'}
+      size="md"
+      dismiss="outside"
+      busy={busy}
+      className="cz-swacct"
+      onClose={onClose}
+      footer={({ close }) => (
+        <>
+          <Button onClick={close} disabled={busy}>取消</Button>
           <Button variant={stopped && !pickOnly ? 'neutral' : 'primary'} onClick={() => void confirm(false)} disabled={!pick || unchanged} loading={busy && !busyRun}>
             {pickOnly ? '选择' : '仅切换'}
           </Button>
           {stopped && !pickOnly && (
             <Button variant="primary" onClick={() => void confirm(true)} disabled={!pick || busy} loading={busy && busyRun}>立即执行</Button>
           )}
-        </div>
+        </>
+      )}
+    >
+      <div className="cz-swacct__route">
+        <span className="cz-swacct__cap">{fromCaption}</span>
+        <span className="cz-swacct__from">{from?.label ?? '默认账号'}</span>
+        <Icon name="arrow-right" size={14} className="cz-swacct__arrow" />
+        <span className={`cz-swacct__to${target ? '' : ' is-empty'}`}>{target?.label ?? '选择账号'}</span>
       </div>
-    </div>,
-    document.body,
+
+      {targets.length === 0 ? (
+        <p className="cz-swacct__empty">没有其它可用的账号。</p>
+      ) : (
+        <div className="cz-swacct__list" role="radiogroup" aria-label="目标账号">
+          {targets.map((t) => {
+            const sel = t.id === pick;
+            const v = accountAvail(t, now);
+            return (
+              <button
+                key={t.id}
+                type="button"
+                role="radio"
+                aria-checked={sel}
+                disabled={t.disabled || busy}
+                className={`cz-swacct__opt${sel ? ' is-selected' : ''} is-${v.state}`}
+                onClick={() => setPick(t.id)}
+              >
+                <span className="cz-swacct__radio" aria-hidden="true" />
+                <AccountAvailRow
+                  label={t.label}
+                  avail={v}
+                  note={t.note}
+                  current={!!t.current || t.id === from?.id}
+                  recommended={t.id === recommended}
+                  now={now}
+                />
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {showModel && (
+        <div className="cz-swacct__cfg">
+          <div className="cz-swacct__field">
+            <span className="cz-swacct__field-label">模型</span>
+            <Select
+              size="sm"
+              aria-label="模型"
+              value={model ?? ''}
+              disabled={busy || modelLoading}
+              options={modelOptions.map((o) => ({ value: o.id, label: o.label }))}
+              onValueChange={pickModel}
+            />
+          </div>
+          {levels && (
+            <div className="cz-swacct__field">
+              <span className="cz-swacct__field-label">思考程度</span>
+              <Select
+                size="sm"
+                aria-label="思考程度"
+                value={effort ?? ''}
+                disabled={busy || modelLoading}
+                options={effortOptions.map((e) => ({ value: e.id, label: e.label }))}
+                onValueChange={(v) => pickEffort(v as Effort)}
+              />
+            </div>
+          )}
+        </div>
+      )}
+
+      {low && (
+        <div className="cz-swacct__warn" role="alert">
+          <Icon name="alert" size={15} />
+          <span>
+            {lowText(target!.label, lowWindow, targetRemain!, now)}
+          </span>
+        </div>
+      )}
+
+      {!pickOnly && !sameAccount && (
+        <dl className="cz-swacct__facts">
+          <div className="cz-swacct__fact">
+            <dt>当前上下文</dt>
+            <dd>{contextTokens ? `${formatTokens(contextTokens)} tokens` : '—'}</dd>
+          </div>
+          <div className="cz-swacct__fact">
+            <dt>重新写缓存</dt>
+            <dd>{recacheUsd == null ? '—' : `约 ${formatUsd(recacheUsd)}`}</dd>
+          </div>
+          <p className="cz-swacct__fact-hint">换账号后原来的缓存不能用，下一次请求要把整段上下文重新写入缓存。</p>
+        </dl>
+      )}
+
+      {running && !pickOnly && (
+        <p className="cz-swacct__running">
+          <span className="cz-swacct__pulse" aria-hidden="true" />
+          正在执行：会在下一个安全点（工具调用结束或回复结束）暂停后切换，期间发的消息先暂存。
+        </p>
+      )}
+
+      {error && <p className="cz-swacct__err" role="alert">{error}</p>}
+    </Dialog>
   );
 }

@@ -3,15 +3,16 @@
 //   余额从开放平台账户读取。授权完成后浏览器会跳回 127.0.0.1，所以要在运行 Cosyee 的这台电脑上打开链接。
 // - API Key（apiKey）：填 DeepSeek 开放平台的 API Key，可选自定义 Base URL（兼容 Anthropic 接口的代理）；提交时用官方接口校验，立即完成。
 // 远程访问时默认选 API Key。网页登录轮询进度，瞬时错误继续重试，404 停止并转失败态。
-// 只有点「取消」才会终止登录；重新打开可接续进行中的登录。所有关闭出口走 useMorph 的 requestClose。
+// 只有用户确认放弃（onDiscard）才会终止登录；重新打开可接续进行中的登录。
 import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
-import { createPortal } from 'react-dom';
 import type { AccountLogin, DshLoginMethod } from '@cosyee/shared';
 import { api, ApiError } from '../../core/api';
 import { Icon } from '../icons/Icon';
-import { useMorph } from '../motion/morph';
-import { useFocusTrap } from './useFocusTrap';
+import { Button, Dialog, TextField, type DialogHandle } from '../kit';
+import { DialogError, KEEP_FORM, KEEP_LOGIN, LoginLead } from './accountDialogParts';
+import { Field } from './Field';
 import { LoginLinkActions } from './LoginLinkActions';
+import { MethodList, type MethodItem } from './MethodList';
 
 export interface DshAccountDialogProps {
   /** 重新登录的账号；不传 = 添加新账号 */
@@ -57,12 +58,6 @@ export function dshBaseUrlError(raw: string): string | null {
 export function DshAccountDialog({
   relogin, resume, method: initialMethod, remote = false, onClose, onDone, onSwitch, targetSeg, enter,
 }: DshAccountDialogProps) {
-  const scrimRef = useRef<HTMLDivElement>(null);
-  const panelRef = useRef<HTMLDivElement>(null);
-  const { requestClose } = useMorph(panelRef, { scrimRef, restoreFocus: true, enter });
-  useFocusTrap(panelRef);
-  const close = (fn: () => void = onClose) => requestClose(fn);
-
   const reloginId = relogin?.id ?? (resume && pending(resume) && resume.accountId ? resume.accountId : null);
   const reloginTitle = relogin?.title ?? reloginId;
 
@@ -149,12 +144,11 @@ export function DshAccountDialog({
     }
   };
 
-  const cancel = () => {
+  const onDiscard = () => {
     if (login && pending(login)) void api.cancelDshLogin(login.loginId).catch(() => {});
-    close();
   };
 
-  const methods: { value: DshLoginMethod; label: string; desc: string }[] = [
+  const methods: readonly MethodItem<DshLoginMethod>[] = [
     {
       value: 'account',
       label: 'DeepSeek 账号',
@@ -165,194 +159,162 @@ export function DshAccountDialog({
     { value: 'apiKey', label: 'API Key', desc: '填开放平台的 API Key，可选自定义 Base URL' },
   ];
 
-  const onMethodKeyDown = (e: KeyboardEvent<HTMLButtonElement>) => {
-    const dir = e.key === 'ArrowDown' || e.key === 'ArrowRight' ? 1
-      : e.key === 'ArrowUp' || e.key === 'ArrowLeft' ? -1
-      : 0;
-    if (!dir) return;
-    e.preventDefault();
-    const cur = methods.findIndex((m) => m.value === method);
-    const next = methods[(cur + dir + methods.length) % methods.length]!;
-    setMethod(next.value);
-    if (error) setError(null);
-    e.currentTarget.parentElement?.querySelector<HTMLButtonElement>(`[data-method="${next.value}"]`)?.focus();
-  };
-
   const onEnter = (e: KeyboardEvent<HTMLInputElement>) => {
     if (e.key === 'Enter' && canSubmit) void start();
   };
 
   const title = reloginTitle ? `重新登录 DeepSeek：${reloginTitle}` : '添加 DeepSeek 账号';
+  const guard = pending(login)
+    ? KEEP_LOGIN
+    : !login && (label.trim() !== '' || apiKey !== '' || baseUrl.trim() !== '')
+      ? KEEP_FORM
+      : null;
+
   let body: ReactNode;
-  let buttons: ReactNode;
+  let renderFooter: (d: DialogHandle) => ReactNode;
 
   if (!login) {
     body = (
       <>
         {!reloginId && targetSeg}
-        <div className={`cz-acct-dlg__pane${enter === false ? ' cz-acct-dlg__swap' : ''}`}>
-          <div className="cz-acct-dlg__field">
-            <span>登录方式</span>
-            <div className="cz-kiro-methods" role="radiogroup" aria-label="登录方式">
-              {methods.map((m) => {
-                const checked = method === m.value;
-                return (
-                  <button
-                    key={m.value}
-                    type="button"
-                    role="radio"
-                    data-method={m.value}
-                    aria-checked={checked}
-                    tabIndex={checked ? 0 : -1}
-                    className={`cz-kiro-method${checked ? ' is-on' : ''}`}
-                    onClick={() => {
-                      setMethod(m.value);
-                      if (error) setError(null);
-                    }}
-                    onKeyDown={onMethodKeyDown}
-                  >
-                    <span className="cz-kiro-method__head">
-                      <span className="cz-kiro-method__label">{m.label}</span>
-                    </span>
-                    <span className="cz-kiro-method__desc">{m.desc}</span>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
+        <div className={`cz-adlg__pane${enter === false ? ' cz-adlg__swap' : ''}`}>
+          <MethodList
+            items={methods}
+            value={method}
+            onChange={(m) => {
+              setMethod(m);
+              if (error) setError(null);
+            }}
+          />
 
           {method === 'account' && (
-            <p className="cz-acct-dlg__text cz-acct-dlg__text--muted">
+            <p className="cz-adlg__note">
               DeepSeek 按量计费，委派用量从这个账号的余额里扣。
               {remote ? '远程访问时授权页跳回的 127.0.0.1 在你这台设备上打不开，建议改用 API Key。' : ''}
             </p>
           )}
 
-          {method === 'apiKey' && (
-            <>
-              <label className="cz-acct-dlg__field">
-                <span>DeepSeek API Key</span>
-                <input
-                  className="cz-acct-dlg__input"
-                  type="password"
-                  value={apiKey}
-                  maxLength={512}
-                  placeholder="sk-…"
-                  autoComplete="off"
-                  spellCheck={false}
-                  onChange={(e) => {
-                    setApiKey(e.target.value);
-                    if (error) setError(null);
-                  }}
-                  onKeyDown={onEnter}
-                />
-              </label>
-              <button
-                type="button"
-                className={`cz-dsh-adv${showAdvanced || baseUrl ? ' is-open' : ''}`}
-                aria-expanded={showAdvanced || !!baseUrl}
-                onClick={() => setShowAdvanced((v) => !v)}
-              >
-                <Icon name="chevron-right" size={12} />
-                <span>自定义 Base URL（可选）</span>
-              </button>
-              {(showAdvanced || !!baseUrl) && (
-                <label className="cz-acct-dlg__field cz-dsh-adv__body">
-                  <span>Base URL</span>
-                  <input
-                    className={`cz-acct-dlg__input${baseError ? ' is-invalid' : ''}`}
-                    value={baseUrl}
-                    maxLength={300}
-                    placeholder="留空 = DeepSeek 官方地址"
+          <div className="cz-adlg__fields">
+            {method === 'apiKey' && (
+              <>
+                <Field label="DeepSeek API Key">
+                  <TextField
+                    data-autofocus
+                    type="password"
+                    value={apiKey}
+                    maxLength={512}
+                    placeholder="sk-…"
                     autoComplete="off"
                     spellCheck={false}
-                    aria-invalid={!!baseError}
                     onChange={(e) => {
-                      setBaseUrl(e.target.value);
+                      setApiKey(e.target.value);
                       if (error) setError(null);
                     }}
                     onKeyDown={onEnter}
                   />
-                  <span className={`cz-dsh-adv__hint${baseError ? ' is-error' : ''}`}>
-                    {baseError ?? '兼容 Anthropic 接口的代理地址；自定义地址不校验 Key、不查询余额'}
-                  </span>
-                </label>
-              )}
-            </>
-          )}
+                </Field>
+                <button
+                  type="button"
+                  className={`cz-dsh-adv${showAdvanced || baseUrl ? ' is-open' : ''}`}
+                  aria-expanded={showAdvanced || !!baseUrl}
+                  onClick={() => setShowAdvanced((v) => !v)}
+                >
+                  <Icon name="chevron-right" size={12} />
+                  <span>自定义 Base URL（可选）</span>
+                </button>
+                {(showAdvanced || !!baseUrl) && (
+                  <Field
+                    label="Base URL"
+                    className="cz-dsh-adv__body"
+                    hint={
+                      <span className={`cz-dsh-adv__hint${baseError ? ' is-error' : ''}`}>
+                        {baseError ?? '兼容 Anthropic 接口的代理地址；自定义地址不校验 Key、不查询余额'}
+                      </span>
+                    }
+                  >
+                    <TextField
+                      invalid={!!baseError}
+                      value={baseUrl}
+                      maxLength={300}
+                      placeholder="留空 = DeepSeek 官方地址"
+                      autoComplete="off"
+                      spellCheck={false}
+                      onChange={(e) => {
+                        setBaseUrl(e.target.value);
+                        if (error) setError(null);
+                      }}
+                      onKeyDown={onEnter}
+                    />
+                  </Field>
+                )}
+              </>
+            )}
 
-          {!reloginId && (
-            <label className="cz-acct-dlg__field">
-              <span>备注名（可选）</span>
-              <input
-                className="cz-acct-dlg__input"
-                value={label}
-                maxLength={40}
-                placeholder="例如：工作 / 个人"
-                onChange={(e) => setLabel(e.target.value)}
-                onKeyDown={onEnter}
-              />
-            </label>
-          )}
+            {!reloginId && (
+              <Field label="备注名（可选）">
+                <TextField
+                  data-autofocus={method !== 'apiKey' ? true : undefined}
+                  value={label}
+                  maxLength={40}
+                  placeholder="例如：工作 / 个人"
+                  onChange={(e) => setLabel(e.target.value)}
+                  onKeyDown={onEnter}
+                />
+              </Field>
+            )}
+          </div>
         </div>
       </>
     );
-    buttons = (
+    renderFooter = ({ close }) => (
       <>
-        <button type="button" className="cz-acct-dlg__btn" onClick={cancel}>取消</button>
-        <button
-          type="button"
-          className="cz-acct-dlg__btn cz-acct-dlg__btn--primary"
-          disabled={!canSubmit}
-          onClick={() => void start()}
-        >
+        <Button disabled={busy} onClick={close}>取消</Button>
+        <Button variant="primary" disabled={!canSubmit} onClick={() => void start()}>
           {busy
             ? method === 'apiKey' ? '正在验证…' : '正在提交…'
-            : method === 'apiKey' ? (reloginId ? '更换 Key' : '添加') : '登录'}
-        </button>
+            : method === 'apiKey' ? (reloginId ? '更换 Key' : '添加账号') : '打开浏览器登录'}
+        </Button>
       </>
     );
   } else if (pending(login)) {
     body = login.status === 'starting' || !login.url ? (
-      <p className="cz-acct-dlg__text">正在获取授权链接…</p>
+      <LoginLead>正在获取授权链接…</LoginLead>
     ) : (
-      <div className="cz-agy-steps">
-        <div className="cz-agy-step">
-          <div className="cz-agy-step__head">在浏览器完成 DeepSeek 授权</div>
-          <p className="cz-acct-dlg__text">
+      <div className="cz-adlg__steps">
+        <LoginLead>等你在浏览器里完成 DeepSeek 授权</LoginLead>
+        <div className="cz-adlg__step">
+          <p className="cz-adlg__text">
             打开下方链接登录 DeepSeek 开放平台并点「授权」，完成后此窗口会自动更新。想登录另一个账号可把链接复制到无痕窗口。
           </p>
           <LoginLinkActions url={login.url} />
         </div>
       </div>
     );
-    buttons = <button type="button" className="cz-acct-dlg__btn" onClick={cancel}>取消</button>;
+    renderFooter = ({ close }) => <Button disabled={busy} onClick={close}>取消登录</Button>;
   } else if (login.status === 'done') {
     const how = submitted ?? (login.method === 'apiKey' ? 'apiKey' : 'account');
-    body = <p className="cz-acct-dlg__text">{how === 'apiKey' ? (reloginId ? '已更换 API Key。' : '已添加 API Key。') : '登录成功。'}</p>;
+    body = <p className="cz-adlg__text">{how === 'apiKey' ? (reloginId ? '已更换 API Key。' : '已添加 API Key。') : '登录成功。'}</p>;
     const id = login.accountId;
-    buttons = relogin?.active || !id ? (
-      <button type="button" className="cz-acct-dlg__btn cz-acct-dlg__btn--primary" onClick={() => close()}>完成</button>
-    ) : (
-      <>
-        <button type="button" className="cz-acct-dlg__btn" onClick={() => close()}>完成</button>
-        <button type="button" className="cz-acct-dlg__btn cz-acct-dlg__btn--primary" onClick={() => close(() => onSwitch(id))}>
-          用于新的委派任务
-        </button>
-      </>
+    renderFooter = ({ leave }) => (
+      relogin?.active || !id ? (
+        <Button variant="primary" data-autofocus onClick={() => leave()}>完成</Button>
+      ) : (
+        <>
+          <Button onClick={() => leave()}>完成</Button>
+          <Button variant="primary" data-autofocus onClick={() => leave(() => onSwitch(id))}>
+            用于新的委派任务
+          </Button>
+        </>
+      )
     );
   } else {
-    body = (
-      <p className="cz-acct-dlg__text cz-acct-dlg__text--error" role="alert">
-        登录失败：{login.error ?? '未知原因'}
-      </p>
-    );
-    buttons = (
+    body = <DialogError>登录失败：{login.error ?? '未知原因'}</DialogError>;
+    renderFooter = ({ leave }) => (
       <>
-        <button type="button" className="cz-acct-dlg__btn" onClick={() => close()}>关闭</button>
-        <button
-          type="button"
-          className="cz-acct-dlg__btn cz-acct-dlg__btn--primary"
+        <Button onClick={() => leave()}>关闭</Button>
+        <Button
+          variant="primary"
+          data-autofocus
           disabled={busy}
           onClick={() => {
             setError(null);
@@ -361,21 +323,26 @@ export function DshAccountDialog({
           }}
         >
           重试
-        </button>
+        </Button>
       </>
     );
   }
 
-  return createPortal(
-    <div ref={scrimRef} className="cz-acct-dlg__scrim cz-modal-scrim">
-      <div ref={panelRef} className="cz-acct-dlg cz-modal" role="dialog" aria-modal="true" aria-label={title}>
-        <div className="cz-acct-dlg__title">{title}</div>
-        {body}
-        {error && <p className="cz-acct-dlg__text cz-acct-dlg__text--error" role="alert">{error}</p>}
-        {pollError && <p className="cz-acct-dlg__text cz-acct-dlg__text--error" role="status">读取登录进度失败：{pollError}</p>}
-        <div className="cz-acct-dlg__btns">{buttons}</div>
-      </div>
-    </div>,
-    document.body,
+  return (
+    <Dialog
+      title={title}
+      size="lg"
+      dismiss="form"
+      guard={guard}
+      onDiscard={onDiscard}
+      busy={busy}
+      enter={enter}
+      onClose={onClose}
+      footer={renderFooter}
+    >
+      {body}
+      {error && <DialogError>{error}</DialogError>}
+      {pollError && <DialogError role="status">读取登录进度失败：{pollError}</DialogError>}
+    </Dialog>
   );
 }

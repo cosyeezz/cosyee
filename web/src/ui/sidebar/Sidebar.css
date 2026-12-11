@@ -465,7 +465,7 @@
 .cz-sidebar__confirm {
   position: fixed;
   z-index: 60;
-  width: 216px;
+  width: min(240px, calc(100vw - var(--sp-4)));
   padding: var(--sp-3);
   border: 1px solid var(--border-strong);
   border-radius: var(--r-md);
@@ -479,24 +479,9 @@
 }
 /* 对话框（管理账号）里打开的确认气泡：portal 在对话框遮罩后面，压到遮罩上面 */
 .cz-modal-scrim ~ .cz-sidebar__confirm { z-index: 110; }
-.cz-sidebar__confirm-text { font-size: var(--fs-sm); line-height: 1.5; }
-.cz-sidebar__confirm-note { margin-top: 2px; font-size: var(--fs-xs); line-height: 1.5; color: var(--text-3); }
+.cz-sidebar__confirm-text { font-size: var(--fs-sm); font-weight: 600; line-height: 1.45; overflow-wrap: anywhere; }
+.cz-sidebar__confirm-note { margin-top: var(--sp-1); font-size: var(--fs-xs); line-height: 1.5; color: var(--text-2); }
 .cz-sidebar__confirm-btns { display: flex; justify-content: flex-end; gap: var(--sp-2); margin-top: var(--sp-3); }
-.cz-sidebar__confirm-btn {
-  height: 26px;
-  padding: 0 var(--sp-3);
-  border: 1px solid var(--border-strong);
-  border-radius: var(--r-sm);
-  background: transparent;
-  color: var(--text);
-  font-size: var(--fs-sm);
-  cursor: pointer;
-}
-.cz-sidebar__confirm-btn:hover { background: var(--bg-hover); }
-.cz-sidebar__confirm-btn--danger { border-color: transparent; background: var(--danger); color: #fff; }
-.cz-sidebar__confirm-btn--danger:hover { background: var(--danger); filter: brightness(1.1); }
-.cz-sidebar__confirm-btn--primary { border-color: var(--border-strong); background: var(--bg-elev); color: var(--text); }
-.cz-sidebar__confirm-btn--primary:hover { background: var(--bg-hover); color: var(--text); }
 
 /* ───── 已删除 ───── */
 .cz-sidebar__deleted { flex: none; display: flex; flex-direction: column; gap: 2px; }
@@ -756,69 +741,9 @@
 }
 .cz-sidebar__acct-confirm .cz-sidebar__confirm-btns { margin-top: var(--sp-2); }
 
-/* ───── 添加账号 / 重新登录对话框 ───── */
-.cz-acct-dlg__scrim {
-  position: fixed;
-  inset: 0;
-  z-index: 100;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: var(--scrim);
-  -webkit-backdrop-filter: blur(6px) saturate(1.2);
-  backdrop-filter: blur(6px) saturate(1.2);
-}
 /* 内置浏览器停靠在右侧（层级 110，高于遮罩 100）时，遮罩和对话框让到剩下的主界面区域（至少 420px），
    面板不挡验证码，遮罩也不盖面板；面板最大化 / 窄屏铺满时不让，关掉面板对话框照常可见 */
-html.cz-browser-docked .cz-acct-dlg__scrim,
 html.cz-browser-docked .ui-dialog__scrim { right: var(--cz-browser-w, 0px); }
-html.cz-browser-docked .cz-acct-dlg { width: min(400px, calc(100vw - var(--cz-browser-w, 0px) - 2 * var(--sp-4))); }
-.cz-acct-dlg {
-  width: min(400px, calc(100vw - 2 * var(--sp-4)));
-  /* 手机上（尤其键盘弹起）内容超高时内部滚动，底部按钮不被裁掉 */
-  max-height: calc(100dvh - 2 * var(--sp-4));
-  overflow-y: auto;
-  padding: var(--sp-4);
-  border: 1px solid var(--border-strong);
-  border-radius: var(--r-lg);
-  background: var(--mat-pop);
-  -webkit-backdrop-filter: var(--mat-blur);
-  backdrop-filter: var(--mat-blur);
-  box-shadow: var(--mat-hi), var(--shadow);
-  color: var(--text);
-  display: flex;
-  flex-direction: column;
-  gap: var(--sp-3);
-}
-/* 带模型映射表的 API 账号对话框：加宽，内容超高时内部滚动 */
-.cz-acct-dlg--wide {
-  width: min(820px, calc(100vw - 2 * var(--sp-4)));
-}
-.cz-acct-dlg__title { font-size: var(--fs-lg); font-weight: 600; }
-.cz-acct-dlg__text { margin: 0; font-size: var(--fs-sm); line-height: 1.6; color: var(--text-2); }
-.cz-acct-dlg__text--muted { color: var(--text-3); }
-.cz-acct-dlg__text--error { color: var(--danger); }
-.cz-acct-dlg__text a { color: var(--accent); }
-.cz-acct-dlg__field { display: flex; flex-direction: column; gap: var(--sp-1); font-size: var(--fs-xs); color: var(--text-3); }
-.cz-acct-dlg__row { display: flex; gap: var(--sp-2); }
-.cz-acct-dlg__input {
-  flex: 1 1 0;
-  min-width: 0;
-  height: 32px;
-  padding: 0 var(--sp-2);
-  border: 1px solid var(--border-strong);
-  border-radius: var(--r-sm);
-  background: var(--bg-input);
-  color: var(--text);
-  font: inherit;
-  font-size: var(--fs-sm);
-  outline: none;
-}
-.cz-acct-dlg__input:focus { border-color: var(--field-focus-border); }
-/* 字段是纵向 flex：上面的 flex: 1 1 0 会把输入框高度压成 0 再按内容撑开（只剩约 20px），这里恢复固定高度 */
-.cz-acct-dlg__field > .cz-acct-dlg__input { flex: none; }
-.cz-acct-dlg__btns { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: var(--sp-2); }
-.cz-acct-dlg__input.is-invalid, .cz-acct-dlg__input.is-invalid:focus { border-color: var(--danger); }
 /* DeepSeek API Key 的「自定义 Base URL」折叠项：箭头转 90°，展开内容从上方轻轻落下 */
 .cz-dsh-adv {
   align-self: flex-start;
@@ -847,110 +772,9 @@ html.cz-browser-docked .cz-acct-dlg { width: min(400px, calc(100vw - var(--cz-br
 .cz-dsh-adv__hint { font-size: 11px; line-height: 1.4; color: var(--text-3); }
 .cz-dsh-adv__hint.is-error { color: var(--danger); }
 
-/* 拆分布局：标题、按钮栏固定，只有中间内容滚动（映射表很长时也随时能保存）；
-   内容区左右用负外边距贴到面板边，滚动条在面板边缘，输入框的聚焦描边不会被裁 */
-.cz-acct-dlg--split { overflow: hidden; }
-.cz-acct-dlg--split > .cz-acct-dlg__title,
-.cz-acct-dlg--split > .cz-acct-dlg__btns { flex: none; }
-.cz-acct-dlg__body {
-  container: acct-dlg / inline-size;
-  flex: 1 1 auto;
-  min-height: 0;
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  margin: calc(-1 * var(--sp-1)) calc(-1 * var(--sp-4)) 0;
-  padding: var(--sp-1) var(--sp-4);
-  display: flex;
-  flex-direction: column;
-  gap: var(--sp-3);
-}
-.cz-acct-dlg__body > * { flex: none; }
-/* 有内容滚到标题下 / 按钮栏下时才画分隔线 */
-.cz-acct-dlg--split > .cz-acct-dlg__title,
-.cz-acct-dlg--split > .cz-acct-dlg__btns {
-  position: relative;
-  z-index: 1;
-  box-shadow: 0 0 0 transparent;
-  transition: box-shadow var(--dur) var(--ease);
-}
-.cz-acct-dlg--split > .cz-acct-dlg__title { padding-bottom: var(--sp-1); margin-bottom: calc(-1 * var(--sp-1)); }
-.cz-acct-dlg--split > .cz-acct-dlg__title.is-scrolled { box-shadow: 0 1px 0 var(--border); }
-.cz-acct-dlg--split > .cz-acct-dlg__btns { padding-top: var(--sp-3); margin-top: calc(-1 * var(--sp-3)); }
-.cz-acct-dlg--split > .cz-acct-dlg__btns.is-scrolled { box-shadow: 0 -1px 0 var(--border); }
-/* 窄屏按钮栏：按钮各占一半，点得到 */
-@container acct-dlg (max-width: 420px) {
-  .cz-acct-dlg__btns > .cz-acct-dlg__btn { flex: 1 1 0; }
-}
-@media (max-width: 480px) {
-  .cz-acct-dlg--split > .cz-acct-dlg__btns > .cz-acct-dlg__btn { flex: 1 1 0; height: 40px; }
-}
 
-/* 基本字段：窄时一列；对话框够宽时两列（备注名 | Base URL，API Key | 认证方式） */
-.cz-acct-dlg__grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--sp-3); align-items: start; }
-@container acct-dlg (min-width: 600px) {
-  .cz-acct-dlg__grid { grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: var(--sp-4); }
-}
-.cz-acct-dlg__btn {
-  height: 32px;
-  padding: 0 var(--sp-3);
-  border: 1px solid var(--border-strong);
-  border-radius: var(--r-sm);
-  background: transparent;
-  color: var(--text);
-  font-size: var(--fs-sm);
-  cursor: pointer;
-}
-.cz-acct-dlg__btn:hover:not(:disabled) { background: var(--bg-hover); }
-.cz-acct-dlg__btn:disabled { opacity: .5; cursor: not-allowed; }
-.cz-acct-dlg__btn--primary { border-color: var(--border-strong); background: var(--bg-elev); color: var(--text); }
-.cz-acct-dlg__btn--primary:hover:not(:disabled) { background: var(--bg-hover); color: var(--text); }
-/* 添加到分段选择 + 内容切换淡入 + Antigravity 两步登录 */
-.cz-acct-dlg__target { display: flex; flex-direction: column; gap: var(--sp-1); }
-.cz-acct-dlg__target-note { font-size: var(--fs-xs); color: var(--text-3); }
-.cz-acct-dlg__pane { display: flex; flex-direction: column; gap: var(--sp-3); }
-.cz-acct-dlg__swap { animation: cz-dlg-swap 160ms var(--ease-out); }
 @keyframes cz-dlg-swap { from { opacity: 0; } }
-.cz-agy-steps { display: flex; flex-direction: column; gap: var(--sp-3); }
-.cz-agy-step { display: flex; flex-direction: column; gap: var(--sp-2); }
-.cz-agy-step__head { font-size: var(--fs-xs); font-weight: 600; color: var(--text-2); }
-.cz-agy-step__actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); }
-.cz-agy-step__link { display: inline-flex; align-items: center; justify-content: center; text-decoration: none; }
-.cz-agy-step__copy { display: inline-flex; align-items: center; gap: 5px; }
-/* 登录链接操作（LoginLinkActions）：实心主按钮 + 描边次按钮 + 描边复制小方钮（与「复制验证码」同款同高），下面一行淡色等宽小字显示链接 */
-.cz-loginlink { container: loginlink / inline-size; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
-.cz-loginlink__btns { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); }
-.cz-loginlink__btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; text-decoration: none; white-space: nowrap; }
-.cz-loginlink__btn:focus-visible,
-.cz-loginlink__copy:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
-/* 边框、高度、悬停底色来自 .cz-acct-dlg__btn，这里只做成正方形 */
-.cz-loginlink__copy { display: inline-grid; place-items: center; width: 32px; padding: 0; color: var(--text-2); }
-.cz-loginlink__copy.is-copied { color: var(--tk-ok, var(--accent)); }
-.cz-loginlink__url {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-family: var(--font-mono);
-  font-size: 11px;
-  line-height: 1.5;
-  color: var(--text-3);
-  user-select: all;
-}
-@media (pointer: coarse) {
-  .cz-loginlink__btn, .cz-loginlink__copy { height: 40px; }
-  .cz-loginlink__copy { width: 40px; }
-}
-/* 所在区域窄（≤420，常规 400 宽对话框都落在这里）：两个按钮等分一行，复制方钮在行尾 */
-@container loginlink (max-width: 420px) {
-  .cz-loginlink__btns { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; gap: 6px; }
-  .cz-loginlink__btn { min-width: 0; padding: 0 var(--sp-2); }
-  .cz-loginlink__btn > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-}
-/* 一行放不下带图标的两个按钮（约 320 宽的手机）：两个按钮各占一整行、左右对齐，复制方钮放在第二行末尾 */
-@container loginlink (max-width: 323px) {
-  .cz-loginlink__btns { grid-template-columns: minmax(0, 1fr) auto; }
-  .cz-loginlink__btns > .cz-loginlink__btn:first-child { grid-column: 1 / -1; }
-}
-:root[data-motion="reduce"] :is(.cz-sidebar__acct-check, .cz-acct-dlg__swap),
+:root[data-motion="reduce"] .cz-sidebar__acct-check,
 :root[data-motion="reduce"] :is(.cz-sidebar__account-chev, .cz-acctq__fill) { animation: none; transition: none; }
 
 /* 模型映射表（API 账号对话框内）
@@ -970,7 +794,6 @@ html.cz-browser-docked .cz-acct-dlg { width: min(400px, calc(100vw - var(--cz-br
 .cz-mmap__title { font-size: var(--fs-sm); font-weight: 600; }
 .cz-mmap__desc { font-size: var(--fs-xs); line-height: 1.5; color: var(--text-3); }
 .cz-mmap__actions { flex: none; display: flex; gap: var(--sp-2); margin-left: auto; }
-.cz-mmap__btn { height: 28px; padding: 0 var(--sp-3); font-size: var(--fs-xs); white-space: nowrap; }
 .cz-mmap__hint { font-size: var(--fs-xs); overflow-wrap: anywhere; }
 .cz-mmap__grid, .cz-mmap__extra { display: flex; flex-direction: column; gap: 6px; }
 .cz-mmap__extra { padding-top: var(--sp-3); border-top: 1px dashed var(--border); }
@@ -996,7 +819,7 @@ html.cz-browser-docked .cz-acct-dlg { width: min(400px, calc(100vw - var(--cz-br
   text-overflow: ellipsis;
 }
 .cz-mmap__cell { min-width: 0; }
-.cz-mmap__input { width: 100%; height: 30px; font-size: var(--fs-xs); }
+.ui-input.cz-mmap__input { height: 30px; }
 .cz-mmap__1m { display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: 30px; cursor: pointer; }
 .cz-mmap__1m input { width: 16px; height: 16px; margin: 0; accent-color: var(--accent); cursor: inherit; }
 .cz-mmap__1m:has(input:disabled) { cursor: not-allowed; opacity: .45; }
@@ -1060,7 +883,7 @@ html.cz-browser-docked .cz-acct-dlg { width: min(400px, calc(100vw - var(--cz-br
   }
   .cz-mmap__row--extra .cz-mmap__cell--name::before { content: none; }
   /* 触屏：输入框、勾选框加大到能点准 */
-  .cz-mmap__input { height: 36px; }
+  .ui-input.cz-mmap__input { height: 36px; }
   .cz-mmap__1m { height: 32px; }
   .cz-mmap__del { width: 32px; height: 32px; }
 }
@@ -1138,8 +961,6 @@ html.cz-browser-docked .cz-acct-dlg { width: min(400px, calc(100vw - var(--cz-br
   word-break: break-all;
 }
 .cz-mmap__drop.is-up { top: auto; bottom: calc(100% + 4px); }
-/* 叠在对话框（本身已是玻璃）里面：嵌套的 backdrop-filter 取不到对话框后面的内容，半透明底会透出下面的表格，改用实底 */
-.cz-acct-dlg .cz-mmap__drop { background: var(--bg-menu); -webkit-backdrop-filter: none; backdrop-filter: none; box-shadow: var(--mat-hi), var(--shadow); }
 .cz-mmap__opt:hover { background: var(--bg-hover); }
 :root[data-input="keyboard"] .cz-mmap__opt:focus-visible { outline: none; background: var(--focus-fill); }
 .cz-mmap__opt.is-on { color: var(--accent); }
@@ -1205,32 +1026,6 @@ html.cz-browser-docked .cz-acct-dlg { width: min(400px, calc(100vw - var(--cz-br
 .cz-kiro-eng__step.is-warn { color: var(--warn); }
 .cz-kiro-eng__step.is-quiet { color: var(--text-3); }
 .cz-kiro-eng__err { color: var(--danger); overflow-wrap: anywhere; }
-/* Kiro 添加 / 重新登录对话框：登录方式列表、共享令牌警告、设备码展示 */
-.cz-kiro-methods { display: flex; flex-direction: column; gap: 6px; }
-.cz-kiro-method {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  padding: 8px 10px;
-  border: 1px solid var(--border-strong);
-  border-radius: var(--r-sm);
-  background: transparent;
-  color: var(--text);
-  text-align: left;
-  cursor: pointer;
-  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
-}
-.cz-kiro-method:hover:not(:disabled):not(.is-on) { background: var(--bg-hover); }
-.cz-kiro-method.is-on {
-  background: var(--selected-fill);
-}
-.cz-kiro-method.is-on .cz-kiro-method__label { color: var(--accent); }
-.cz-kiro-method:disabled { opacity: .5; cursor: not-allowed; }
-.cz-kiro-method:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
-.cz-kiro-method__head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-.cz-kiro-method__label { font-size: var(--fs-sm); font-weight: 500; color: var(--text); }
-.cz-kiro-method__miss { font-size: var(--fs-xs); color: var(--text-3); }
-.cz-kiro-method__desc { font-size: var(--fs-xs); line-height: 1.4; color: var(--text-3); }
 /* Pi：模型提供方网格（订阅 / API Key 两种方式下可选的提供方） */
 .cz-pi-provs {
   display: grid;
@@ -1273,37 +1068,6 @@ html.cz-browser-docked .cz-acct-dlg { width: min(400px, calc(100vw - var(--cz-br
   color: var(--text);
 }
 .cz-pi-prompt__msg { white-space: pre-wrap; line-height: 1.45; }
-.cz-kiro-warn {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding: 8px 10px;
-  border: 1px solid color-mix(in srgb, var(--warn) 45%, transparent);
-  border-radius: var(--r-sm);
-  background: color-mix(in srgb, var(--warn) 10%, transparent);
-  color: var(--text);
-  font-size: var(--fs-xs);
-  line-height: 1.5;
-}
-.cz-kiro-warn a { color: var(--accent); }
-.cz-kiro-code {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--sp-2);
-  padding: 8px 10px;
-  border: 1px solid var(--border-strong);
-  border-radius: var(--r-sm);
-  background: color-mix(in srgb, var(--text) 4%, transparent);
-}
-.cz-kiro-code__val {
-  flex: 1 1 auto;
-  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
-  font-size: 16px;
-  font-weight: 600;
-  letter-spacing: .12em;
-  color: var(--text);
-}
 .cz-acctq__skel {
   display: block;
   height: 44px;

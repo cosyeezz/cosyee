@@ -12,10 +12,12 @@ import { Icon, type IconName } from '../ui/icons/Icon';
 import { CountUp } from '../ui/motion/CountUp';
 import { GooeyIndicator } from '../ui/motion/GooeyIndicator';
 import { LiquidCapsule } from '../ui/motion/LiquidCapsule';
+import { Button, Dialog, TextField } from '../ui/kit';
 import { useMorph } from '../ui/motion/morph';
 import { PromptPanel } from '../ui/prompt/PromptPanel';
 import { PromptBar } from '../ui/prompt/PromptBar';
 import { ConfirmActionButton } from '../ui/sidebar/ActionButtons';
+import { Field } from '../ui/sidebar/Field';
 import '../ui/sidebar/Sidebar.css';
 import { motionOK } from '../ui/motion/reduced';
 import './motion.css';
@@ -144,33 +146,25 @@ function SpotCards() {
 
 /* ───────── 弹窗卡片 ───────── */
 
-/** 模态卡片：和「添加账号」对话框同一套样式与原位展开 */
+/** 模态卡片：主界面共用的 Dialog（原位展开） */
 function DemoDialog({ onClose }: { onClose: () => void }) {
-  const scrimRef = useRef<HTMLDivElement>(null);
-  const panelRef = useRef<HTMLDivElement>(null);
-  const { requestClose } = useMorph(panelRef, { scrimRef, restoreFocus: true });
-  const close = useCallback(() => requestClose(onClose), [requestClose, onClose]);
-  useEffect(() => {
-    const onKey = (e: globalThis.KeyboardEvent) => { if (e.key === 'Escape') close(); };
-    document.addEventListener('keydown', onKey);
-    panelRef.current?.querySelector<HTMLElement>('input')?.focus({ preventScroll: true });
-    return () => document.removeEventListener('keydown', onKey);
-  }, [close]);
   return (
-    <div ref={scrimRef} className="cz-acct-dlg__scrim cz-modal-scrim" onPointerDown={(e) => { if (e.target === e.currentTarget) close(); }}>
-      <div ref={panelRef} className="cz-acct-dlg cz-modal" role="dialog" aria-modal="true" aria-label="添加账号">
-        <div className="cz-acct-dlg__title">添加账号</div>
-        <p className="cz-acct-dlg__text">点「登录」后会打开浏览器，用另一个账号登录即可。skill、MCP、设置和会话历史所有账号通用。</p>
-        <label className="cz-acct-dlg__field">
-          <span>备注名（可选）</span>
-          <input className="cz-acct-dlg__input" placeholder="例如：工作 / 个人" />
-        </label>
-        <div className="cz-acct-dlg__btns">
-          <button type="button" className="cz-acct-dlg__btn" onClick={close}>取消</button>
-          <button type="button" className="cz-acct-dlg__btn cz-acct-dlg__btn--primary" onClick={close}>登录</button>
-        </div>
-      </div>
-    </div>
+    <Dialog
+      title="添加账号"
+      dismiss="outside"
+      onClose={onClose}
+      footer={({ close }) => (
+        <>
+          <Button onClick={close}>取消</Button>
+          <Button variant="primary" onClick={close}>登录</Button>
+        </>
+      )}
+    >
+      <p className="ui-dialog__note">点「登录」后会打开浏览器，用另一个账号登录即可。skill、MCP、设置和会话历史所有账号通用。</p>
+      <Field label="备注名（可选）">
+        <TextField data-autofocus placeholder="例如：工作 / 个人" />
+      </Field>
+    </Dialog>
   );
 }
 

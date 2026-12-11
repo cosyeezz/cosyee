@@ -3,8 +3,9 @@
 import { useEffect, useState } from 'react';
 import '../styles/tokens.css';
 import '../styles/motion.css';
-import { Button, Dialog, IconButton, Popover, PopoverContent, PopoverTrigger, SegmentedControl, TextField, type DialogGuard } from '../ui/kit';
+import { Button, Dialog, IconButton, Popover, PopoverContent, PopoverTrigger, SegmentedControl, TextField } from '../ui/kit';
 import { Icon } from '../ui/icons/Icon';
+import { KEEP_FORM, KEEP_LOGIN } from '../ui/sidebar/accountDialogParts';
 import { Field } from '../ui/sidebar/Field';
 import { MethodList, type MethodItem } from '../ui/sidebar/MethodList';
 import './dialogs.css';
@@ -38,9 +39,6 @@ const METHODS: Record<Target, MethodItem[]> = {
   dsh: [{ value: 'web', label: 'DeepSeek 账号', desc: '从账号余额扣费' }, KEY],
   pi: [{ value: 'web', label: '订阅账号', desc: '打开浏览器登录' }, KEY],
 };
-
-const KEEP_FORM: DialogGuard = { text: '已填的内容还没保存', keep: '继续编辑', discard: '放弃' };
-const KEEP_LOGIN: DialogGuard = { text: '登录还没完成，关闭会中断', keep: '继续登录', discard: '中断登录' };
 
 /* ───── 账号弹窗 ───── */
 

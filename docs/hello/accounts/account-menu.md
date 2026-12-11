@@ -15,6 +15,9 @@ paths:
 - 额度显示：`AccountMenu` 先 `api.usage(…, 'cached')` 显示已保存值，再强制刷新覆盖，失败保留旧值（Kiro 同理，服务端直接返回 `cachedBalance`）。服务端 `fetchUsageByMode`：cached 返回 `peek()`，turn 调 `afterTurn()`（3 分钟节流）；`UsageProvider.mergeEvent` 合并 Claude `rate_limit_event` 的 5 小时 / 每周窗口（保留 `weekly.shares`、不更新 fetchedAt），接线在 `server.ts` 的 `setClaudeRateLimitListener`。
 - 换号确认框额度文案在 `SwitchAccountDialog` 的 `lowText`。
 - 账户菜单的「切换模式 / 全局切换 / 自动换号开关」前后端都已删除；弹层现在是只读额度看板，管理账号改成左导航 + 两行列表，外观移到顶栏（见 quota-panel.md）。
+- 账号弹窗（`*AccountDialog`、`ModelMapDialog`）都用 kit `Dialog`（行为见 ui/design-system.md），登录方式用 `MethodList`，公用件在 `accountDialogParts.tsx`：表单有内容关闭前问 `KEEP_FORM`，登录 starting / waiting 时问 `KEEP_LOGIN`，确认放弃才调 `cancelXxxLogin`。
+- 添加账号弹窗顶部有服务商切换 `AddTargetSeg`（`AccountMenu` 的 `switchTarget` → `add(kind, { enter: false })`，换弹窗不重播入场）；重新登录与接续进行中的登录不显示。
+- 「移除账号」是居中确认卡（`AccountManagerRow` 的 `RemoveConfirm`）：逐条列占用；有执行中任务时按钮为「停止并移除」并带 `force:true`。
 
 ## 踩坑
 

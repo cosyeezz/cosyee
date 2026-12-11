@@ -17,8 +17,9 @@ import { BrandIcon } from '../icons/BrandIcon';
 import { Icon } from '../icons/Icon';
 import { AccountCardLayer, AgyCardBody, ClaudeCardBody, CodeBuddyCardBody, CodexCardBody, DshCardBody, PiCardBody, useAccountCard } from './AccountCard';
 import { AccountDialog } from './AccountDialog';
+import { AddTargetSeg, type AddTarget } from './AddTargetSeg';
 import { AgyAccountDialog } from './AgyAccountDialog';
-import { ApiAccountDialog } from './ApiAccountDialog';
+import { ApiAccountDialog, type AddKind } from './ApiAccountDialog';
 import { CodeBuddyAccountDialog } from './CodeBuddyAccountDialog';
 import { CodexAccountDialog } from './CodexAccountDialog';
 import { DshAccountDialog } from './DshAccountDialog';
@@ -60,6 +61,8 @@ interface DialogState {
   editApi?: { id: string; label: string; title: string; api: AccountApiInfo; tag?: string };
   /** DeepSeek 重新登录时默认选中的登录方式（API Key 账号直接换 Key） */
   dshMethod?: 'account' | 'apiKey';
+  /** false = 切换服务商或方式时不重播弹窗入场动画 */
+  enter?: boolean;
 }
 
 /** 整页刷新（单独放一个对象里，测试可以替换） */
@@ -528,33 +531,40 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
   };
 
   /** 管理面板里每组的「添加」：登录进行中时接着那次登录 */
-  const add = (kind: AddDialogKind) => {
+  const add = (kind: AddDialogKind, opts?: { enter?: boolean }) => {
+    const enter = opts?.enter;
     if (kind === 'login') {
       const l = data?.login ?? null;
       const resume = loginPending(l) ? l : null;
-      openDialog({ kind, relogin: claudeReloginOf(resume), resume });
+      openDialog({ kind, relogin: claudeReloginOf(resume), resume, enter });
     } else if (kind === 'agy') {
       const l = agyData?.login ?? null;
       const resume = loginPending(l) ? l : null;
-      openDialog({ kind, relogin: agyReloginOf(resume), resume });
+      openDialog({ kind, relogin: agyReloginOf(resume), resume, enter });
     } else if (kind === 'codex') {
       const l = codexData?.login ?? null;
       const resume = loginPending(l) ? l : null;
-      openDialog({ kind, relogin: codexReloginOf(resume), resume });
+      openDialog({ kind, relogin: codexReloginOf(resume), resume, enter });
     } else if (kind === 'codebuddy') {
       const l = codebuddyData?.login ?? null;
       const resume = loginPending(l) ? l : null;
-      openDialog({ kind, relogin: codebuddyReloginOf(resume), resume });
+      openDialog({ kind, relogin: codebuddyReloginOf(resume), resume, enter });
     } else if (kind === 'dsh') {
       const l = dshData?.login ?? null;
       const resume = loginPending(l) ? l : null;
-      openDialog({ kind, relogin: dshReloginOf(resume), resume });
+      openDialog({ kind, relogin: dshReloginOf(resume), resume, enter });
     } else if (kind === 'pi') {
       const l = piData?.login ?? null;
       const resume = loginPending(l) ? l : null;
-      openDialog({ kind, relogin: piReloginOf(resume), resume });
-    } else openDialog({ kind, resume: null });
+      openDialog({ kind, relogin: piReloginOf(resume), resume, enter });
+    } else openDialog({ kind, resume: null, enter });
   };
+
+  const targetOf = (kind: AddDialogKind): AddTarget =>
+    kind === 'login' || kind === 'api' || kind === 'kiro' ? 'claude' : kind;
+
+  const switchTarget = (target: AddTarget) => add(target === 'claude' ? 'login' : target, { enter: false });
+  const switchClaudeKind = (kind: AddKind) => add(kind, { enter: false });
 
   const relogin = (a: AccountEntry) =>
     openDialog({ kind: a.kiro ? 'kiro' : 'login', relogin: { id: a.id, title: entryTitle(a), active: a.active }, resume: null });
@@ -1170,47 +1180,127 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
         />
       )}
 
-      {dialog?.kind === 'login' && (
-        <AccountDialog relogin={dialog.relogin} resume={dialog.resume} onClose={closeDialog} onDone={onDialogDone} />
-      )}
-      {dialog?.kind === 'api' && (
-        <ApiAccountDialog tagOptions={apiTagOptions} edit={dialog.editApi} onClose={closeDialog} onDone={loadClaude} />
-      )}
+      {(() => {
+        if (!dialog) return null;
+        const canSwitch = !dialog.relogin && !dialog.editApi && !dialog.resume;
+        const targetSeg = canSwitch ? (
+          <AddTargetSeg
+            target={targetOf(dialog.kind)}
+            onChange={switchTarget}
+            agyDisabled={!agyData?.installed}
+            codexDisabled={!codexData?.installed}
+            codebuddyDisabled={!codebuddyData?.installed}
+            dshDisabled={!dshData?.installed}
+            piDisabled={!piData?.installed}
+          />
+        ) : undefined;
+        const onChangeKind = canSwitch ? switchClaudeKind : undefined;
+
+        switch (dialog.kind) {
+          case 'login':
+            return (
+              <AccountDialog
+                relogin={dialog.relogin}
+                resume={dialog.resume}
+                targetSeg={targetSeg}
+                onChangeKind={onChangeKind}
+                enter={dialog.enter}
+                onClose={closeDialog}
+                onDone={onDialogDone}
+              />
+            );
+          case 'api':
+            return (
+              <ApiAccountDialog
+                tagOptions={apiTagOptions}
+                edit={dialog.editApi}
+                targetSeg={targetSeg}
+                onChangeKind={onChangeKind}
+                enter={dialog.enter}
+                onClose={closeDialog}
+                onDone={loadClaude}
+              />
+            );
+          case 'kiro':
+            return (
+              <KiroAccountDialog
+                relogin={dialog.relogin}
+                resume={dialog.resume}
+                targetSeg={targetSeg}
+                onChangeKind={onChangeKind}
+                enter={dialog.enter}
+                onClose={closeDialog}
+                onDone={onDialogDone}
+              />
+            );
+          case 'agy':
+            return (
+              <AgyAccountDialog
+                relogin={dialog.relogin}
+                resume={dialog.resume}
+                targetSeg={targetSeg}
+                enter={dialog.enter}
+                onClose={closeDialog}
+                onDone={onDialogDone}
+                onSwitch={dialogSwitchAgy}
+              />
+            );
+          case 'codex':
+            return (
+              <CodexAccountDialog
+                relogin={dialog.relogin}
+                resume={dialog.resume}
+                remote={remote}
+                targetSeg={targetSeg}
+                enter={dialog.enter}
+                onClose={closeDialog}
+                onDone={onDialogDone}
+                onSwitch={dialogSwitchCodex}
+              />
+            );
+          case 'codebuddy':
+            return (
+              <CodeBuddyAccountDialog
+                relogin={dialog.relogin}
+                resume={dialog.resume}
+                localImport={codebuddyData?.localImport ?? null}
+                targetSeg={targetSeg}
+                enter={dialog.enter}
+                onClose={closeDialog}
+                onDone={onDialogDone}
+                onSwitch={dialogSwitchCodeBuddy}
+              />
+            );
+          case 'dsh':
+            return (
+              <DshAccountDialog
+                relogin={dialog.relogin}
+                resume={dialog.resume}
+                method={dialog.dshMethod}
+                remote={remote}
+                targetSeg={targetSeg}
+                enter={dialog.enter}
+                onClose={closeDialog}
+                onDone={onDialogDone}
+                onSwitch={dialogSwitchDsh}
+              />
+            );
+          case 'pi':
+            return (
+              <PiAccountDialog
+                relogin={dialog.relogin}
+                resume={dialog.resume}
+                targetSeg={targetSeg}
+                enter={dialog.enter}
+                onClose={closeDialog}
+                onDone={onDialogDone}
+                onSwitch={dialogSwitchPi}
+              />
+            );
+        }
+      })()}
       {modelMap && (
         <ModelMapDialog account={modelMap} onClose={() => setModelMap(null)} onDone={loadClaude} />
-      )}
-      {dialog?.kind === 'kiro' && (
-        <KiroAccountDialog relogin={dialog.relogin} resume={dialog.resume} onClose={closeDialog} onDone={onDialogDone} />
-      )}
-      {dialog?.kind === 'agy' && (
-        <AgyAccountDialog relogin={dialog.relogin} resume={dialog.resume} onClose={closeDialog} onDone={onDialogDone} onSwitch={dialogSwitchAgy} />
-      )}
-      {dialog?.kind === 'codex' && (
-        <CodexAccountDialog relogin={dialog.relogin} resume={dialog.resume} remote={remote} onClose={closeDialog} onDone={onDialogDone} onSwitch={dialogSwitchCodex} />
-      )}
-      {dialog?.kind === 'codebuddy' && (
-        <CodeBuddyAccountDialog
-          relogin={dialog.relogin}
-          resume={dialog.resume}
-          localImport={codebuddyData?.localImport ?? null}
-          onClose={closeDialog}
-          onDone={onDialogDone}
-          onSwitch={dialogSwitchCodeBuddy}
-        />
-      )}
-      {dialog?.kind === 'dsh' && (
-        <DshAccountDialog
-          relogin={dialog.relogin}
-          resume={dialog.resume}
-          method={dialog.dshMethod}
-          remote={remote}
-          onClose={closeDialog}
-          onDone={onDialogDone}
-          onSwitch={dialogSwitchDsh}
-        />
-      )}
-      {dialog?.kind === 'pi' && (
-        <PiAccountDialog relogin={dialog.relogin} resume={dialog.resume} onClose={closeDialog} onDone={onDialogDone} onSwitch={dialogSwitchPi} />
       )}
     </div>
   );

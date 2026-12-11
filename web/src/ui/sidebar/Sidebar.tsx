@@ -503,10 +503,11 @@ function GroupDeleteButton({ name, scope = '工作空间', sessions, searching, 
       label={searching ? `删除此${scope}中匹配的会话` : `删除此${scope}的全部会话`}
       confirmText={searching ? `删除「${name}」中匹配的 ${ids.length} 个会话？` : `删除「${name}」的全部 ${ids.length} 个会话？`}
       note={notes.join('；')}
-      confirmLabel="全部删除"
+      confirmLabel={`删除 ${ids.length} 个会话`}
       disabled={ids.length === 0}
       disabledTitle="会话都在执行中，不能删除"
       requireConfirm
+      card
       onOpen={() => prepare(preview && (() => preview(ids)))}
       confirmDisabled={!!notice}
       onConfirm={() => onConfirm(ids)}

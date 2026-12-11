@@ -2,14 +2,15 @@
 // - 复制本机登录（importLocal）：本机 CodeBuddy 已登录时直接复制凭据，立即完成，不用再登录一次（两边共用同一个登录会话）；
 // - 网页登录（browser）：后台起隔离的 codebuddy --acp，给出官方登录链接，在浏览器里登录完成后自动结束。
 // 本机已登录时默认选「复制本机登录」，否则默认网页登录。网页登录轮询进度，瞬时错误继续重试，404 停止并转失败态。
-// 只有点「取消」才会终止登录；重新打开可接续进行中的登录。所有关闭出口走 useMorph 的 requestClose。
-import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
-import { createPortal } from 'react-dom';
+// 只有用户确认放弃（onDiscard）才会终止登录；重新打开可接续进行中的登录。
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { AccountLogin, CodeBuddyAccountList, CodeBuddyLoginMethod } from '@cosyee/shared';
 import { api, ApiError } from '../../core/api';
-import { useMorph } from '../motion/morph';
-import { useFocusTrap } from './useFocusTrap';
+import { Button, Dialog, TextField, type DialogHandle } from '../kit';
+import { DialogError, KEEP_FORM, KEEP_LOGIN, LoginLead } from './accountDialogParts';
+import { Field } from './Field';
 import { LoginLinkActions } from './LoginLinkActions';
+import { MethodList, type MethodItem } from './MethodList';
 
 export interface CodeBuddyAccountDialogProps {
   /** 重新登录的账号；不传 = 添加新账号 */
@@ -37,12 +38,6 @@ const pending = (l: AccountLogin | null | undefined): boolean =>
 export function CodeBuddyAccountDialog({
   relogin, resume, localImport, onClose, onDone, onSwitch, targetSeg, enter,
 }: CodeBuddyAccountDialogProps) {
-  const scrimRef = useRef<HTMLDivElement>(null);
-  const panelRef = useRef<HTMLDivElement>(null);
-  const { requestClose } = useMorph(panelRef, { scrimRef, restoreFocus: true, enter });
-  useFocusTrap(panelRef);
-  const close = (fn: () => void = onClose) => requestClose(fn);
-
   const reloginId = relogin?.id ?? (resume && pending(resume) && resume.accountId ? resume.accountId : null);
   const reloginTitle = relogin?.title ?? reloginId;
 
@@ -120,155 +115,113 @@ export function CodeBuddyAccountDialog({
     }
   };
 
-  const cancel = () => {
+  const onDiscard = () => {
     if (login && pending(login)) void api.cancelCodeBuddyLogin(login.loginId).catch(() => {});
-    close();
   };
 
-  const methods: { value: CodeBuddyLoginMethod; label: string; desc: string; block: string | null }[] = [
+  const methods: readonly MethodItem<CodeBuddyLoginMethod>[] = [
     {
       value: 'importLocal',
       label: '复制本机登录',
       desc: localOk
         ? `直接使用本机 CodeBuddy 已有的登录${localImport?.nickname ? `（${localImport.nickname}）` : ''}，不用再登录一次`
         : '本机 CodeBuddy 登录后可直接复制，不用再登录一次',
-      block: importBlock,
+      disabled: importBlock ?? false,
     },
-    { value: 'browser', label: '网页登录', desc: '打开 CodeBuddy 官方登录页登录，可登录另一个账号', block: null },
+    { value: 'browser', label: '网页登录', desc: '打开 CodeBuddy 官方登录页登录，可登录另一个账号' },
   ];
 
-  const onMethodKeyDown = (e: KeyboardEvent<HTMLButtonElement>) => {
-    const dir = e.key === 'ArrowDown' || e.key === 'ArrowRight' ? 1
-      : e.key === 'ArrowUp' || e.key === 'ArrowLeft' ? -1
-      : 0;
-    if (!dir) return;
-    e.preventDefault();
-    const usable = methods.filter((m) => !m.block);
-    if (usable.length < 2) return;
-    const cur = usable.findIndex((m) => m.value === method);
-    const next = usable[(cur + dir + usable.length) % usable.length]!;
-    setMethod(next.value);
-    e.currentTarget.parentElement?.querySelector<HTMLButtonElement>(`[data-method="${next.value}"]`)?.focus();
-  };
-
   const title = reloginTitle ? `重新登录 CodeBuddy：${reloginTitle}` : '添加 CodeBuddy 账号';
+  const guard = pending(login) ? KEEP_LOGIN : !login && !reloginId && label.trim() !== '' ? KEEP_FORM : null;
+
   let body: ReactNode;
-  let buttons: ReactNode;
+  let renderFooter: (d: DialogHandle) => ReactNode;
 
   if (!login) {
     body = (
       <>
         {!reloginId && targetSeg}
-        <div className={`cz-acct-dlg__pane${enter === false ? ' cz-acct-dlg__swap' : ''}`}>
-          <div className="cz-acct-dlg__field">
-            <span>登录方式</span>
-            <div className="cz-kiro-methods" role="radiogroup" aria-label="登录方式">
-              {methods.map((m) => {
-                const checked = method === m.value;
-                return (
-                  <button
-                    key={m.value}
-                    type="button"
-                    role="radio"
-                    data-method={m.value}
-                    aria-checked={checked}
-                    disabled={!!m.block}
-                    title={m.block ?? undefined}
-                    className={`cz-kiro-method${checked ? ' is-on' : ''}`}
-                    onClick={() => {
-                      if (m.block) return;
-                      setMethod(m.value);
-                      if (error) setError(null);
-                    }}
-                    onKeyDown={onMethodKeyDown}
-                  >
-                    <span className="cz-kiro-method__head">
-                      <span className="cz-kiro-method__label">{m.label}</span>
-                    </span>
-                    <span className="cz-kiro-method__desc">{m.block && m.value === 'importLocal' && localOk ? m.block : m.desc}</span>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
+        <div className={`cz-adlg__pane${enter === false ? ' cz-adlg__swap' : ''}`}>
+          <MethodList
+            items={methods}
+            value={method}
+            onChange={(m) => {
+              setMethod(m);
+              if (error) setError(null);
+            }}
+          />
 
           {method === 'importLocal' && !importBlock && (
-            <p className="cz-acct-dlg__text cz-acct-dlg__text--muted">
+            <p className="cz-adlg__note">
               复制后和本机 CodeBuddy 共用同一个登录会话：在本机退出登录，这里也会失效。
             </p>
           )}
 
           {!reloginId && (
-            <label className="cz-acct-dlg__field">
-              <span>备注名（可选）</span>
-              <input
-                className="cz-acct-dlg__input"
-                value={label}
-                maxLength={40}
-                placeholder="例如：工作 / 个人"
-                onChange={(e) => setLabel(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && canSubmit) void start();
-                }}
-              />
-            </label>
+            <div className="cz-adlg__fields">
+              <Field label="备注名（可选）">
+                <TextField
+                  data-autofocus
+                  value={label}
+                  maxLength={40}
+                  placeholder="例如：工作 / 个人"
+                  onChange={(e) => setLabel(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && canSubmit) void start();
+                  }}
+                />
+              </Field>
+            </div>
           )}
         </div>
       </>
     );
-    buttons = (
+    renderFooter = ({ close }) => (
       <>
-        <button type="button" className="cz-acct-dlg__btn" onClick={cancel}>取消</button>
-        <button
-          type="button"
-          className="cz-acct-dlg__btn cz-acct-dlg__btn--primary"
-          disabled={!canSubmit}
-          onClick={() => void start()}
-        >
-          {busy ? '正在提交…' : method === 'importLocal' ? (reloginId ? '复制并覆盖' : '复制登录') : '登录'}
-        </button>
+        <Button disabled={busy} onClick={close}>取消</Button>
+        <Button variant="primary" disabled={!canSubmit} onClick={() => void start()}>
+          {busy ? '正在提交…' : method === 'importLocal' ? (reloginId ? '复制并覆盖' : '复制本机登录') : '打开浏览器登录'}
+        </Button>
       </>
     );
   } else if (pending(login)) {
     body = login.status === 'starting' || !login.url ? (
-      <p className="cz-acct-dlg__text">正在获取登录链接…</p>
+      <LoginLead>正在获取登录链接…</LoginLead>
     ) : (
-      <div className="cz-agy-steps">
-        <div className="cz-agy-step">
-          <div className="cz-agy-step__head">在浏览器完成 CodeBuddy 登录</div>
-          <p className="cz-acct-dlg__text">
+      <div className="cz-adlg__steps">
+        <LoginLead>等你在浏览器里完成 CodeBuddy 登录</LoginLead>
+        <div className="cz-adlg__step">
+          <p className="cz-adlg__text">
             打开下方链接登录，完成后此窗口会自动更新。想登录另一个账号可把链接复制到无痕窗口。
           </p>
           <LoginLinkActions url={login.url} />
         </div>
       </div>
     );
-    buttons = <button type="button" className="cz-acct-dlg__btn" onClick={cancel}>取消</button>;
+    renderFooter = ({ close }) => <Button disabled={busy} onClick={close}>取消登录</Button>;
   } else if (login.status === 'done') {
-    body = <p className="cz-acct-dlg__text">{method === 'importLocal' && !resume ? '已复制本机登录。' : '登录成功。'}</p>;
+    body = <p className="cz-adlg__text">{method === 'importLocal' && !resume ? '已复制本机登录。' : '登录成功。'}</p>;
     const id = login.accountId;
-    buttons = relogin?.active || !id ? (
-      <button type="button" className="cz-acct-dlg__btn cz-acct-dlg__btn--primary" onClick={() => close()}>完成</button>
-    ) : (
-      <>
-        <button type="button" className="cz-acct-dlg__btn" onClick={() => close()}>完成</button>
-        <button type="button" className="cz-acct-dlg__btn cz-acct-dlg__btn--primary" onClick={() => close(() => onSwitch(id))}>
-          用于新的委派任务
-        </button>
-      </>
+    renderFooter = ({ leave }) => (
+      relogin?.active || !id ? (
+        <Button variant="primary" data-autofocus onClick={() => leave()}>完成</Button>
+      ) : (
+        <>
+          <Button onClick={() => leave()}>完成</Button>
+          <Button variant="primary" data-autofocus onClick={() => leave(() => onSwitch(id))}>
+            用于新的委派任务
+          </Button>
+        </>
+      )
     );
   } else {
-    body = (
-      <p className="cz-acct-dlg__text cz-acct-dlg__text--error" role="alert">
-        登录失败：{login.error ?? '未知原因'}
-      </p>
-    );
-    buttons = (
+    body = <DialogError>登录失败：{login.error ?? '未知原因'}</DialogError>;
+    renderFooter = ({ leave }) => (
       <>
-        <button type="button" className="cz-acct-dlg__btn" onClick={() => close()}>关闭</button>
-        <button
-          type="button"
-          className="cz-acct-dlg__btn cz-acct-dlg__btn--primary"
+        <Button onClick={() => leave()}>关闭</Button>
+        <Button
+          variant="primary"
+          data-autofocus
           disabled={busy}
           onClick={() => {
             setError(null);
@@ -277,21 +230,26 @@ export function CodeBuddyAccountDialog({
           }}
         >
           重试
-        </button>
+        </Button>
       </>
     );
   }
 
-  return createPortal(
-    <div ref={scrimRef} className="cz-acct-dlg__scrim cz-modal-scrim">
-      <div ref={panelRef} className="cz-acct-dlg cz-modal" role="dialog" aria-modal="true" aria-label={title}>
-        <div className="cz-acct-dlg__title">{title}</div>
-        {body}
-        {error && <p className="cz-acct-dlg__text cz-acct-dlg__text--error" role="alert">{error}</p>}
-        {pollError && <p className="cz-acct-dlg__text cz-acct-dlg__text--error" role="status">读取登录进度失败：{pollError}</p>}
-        <div className="cz-acct-dlg__btns">{buttons}</div>
-      </div>
-    </div>,
-    document.body,
+  return (
+    <Dialog
+      title={title}
+      size="lg"
+      dismiss="form"
+      guard={guard}
+      onDiscard={onDiscard}
+      busy={busy}
+      enter={enter}
+      onClose={onClose}
+      footer={renderFooter}
+    >
+      {body}
+      {error && <DialogError>{error}</DialogError>}
+      {pollError && <DialogError role="status">读取登录进度失败：{pollError}</DialogError>}
+    </Dialog>
   );
 }

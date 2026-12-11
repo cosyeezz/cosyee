@@ -182,7 +182,7 @@ export default function FilesPanel({ open, onClose }: FilesPanelProps) {
       onClose();
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return;
+      if (picker || e.key !== 'Escape' || e.defaultPrevented) return;
       e.preventDefault();
       if (editDir !== null) setEditDir(null);
       else onClose();

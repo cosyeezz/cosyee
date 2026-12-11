@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { HANDOFF_RUNNING_HINT, HandoffDialog, type HandoffDialogProps } from './HandoffDialog';
-import { pickSelect, selectValue } from '../kit/selectTestUtils';
+import { openSelect, pickSelect, selectValue } from '../kit/selectTestUtils';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -103,5 +103,23 @@ describe('HandoffDialog', () => {
     await click(btn('交给新会话'));
     expect(dlg().textContent).toContain('会话正在执行，停下后再交接');
     expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it('下拉打开时按 Esc 只关下拉，再按 Esc 才关弹窗', async () => {
+    const onClose = vi.fn();
+    mount({ onClose });
+    await openSelect(trig('新会话用账号'));
+    expect(document.querySelectorAll('[role="option"]').length).toBeGreaterThan(0);
+
+    act(() => {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    });
+    expect(onClose).not.toHaveBeenCalled();
+    expect(document.querySelectorAll('[role="option"]').length).toBe(0);
+
+    act(() => {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 });

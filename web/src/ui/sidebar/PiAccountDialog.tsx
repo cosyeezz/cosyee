@@ -2,15 +2,15 @@
 // - 订阅登录（OAuth）：选提供方 → 服务端在后台跑 Pi 自己的登录流程，把登录链接 / 设备码 / 要用户回答的问题（选登录方式、粘贴授权码）交给这里；
 // - API Key：选提供方 → 填 Key；
 // - 自定义接口：OpenAI 兼容地址 + Key，模型列表不填就从 {地址}/models 读。
-// Key 提交后立即清空本地 state；登录进度每秒轮询，瞬时错误继续重试，404 转失败态。只有点「取消」才终止登录，重新打开可接续。
+// Key 提交后立即清空本地 state；登录进度每秒轮询，瞬时错误继续重试，404 转失败态。只有用户确认放弃（onDiscard）才终止登录，重新打开可接续。
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
-import { createPortal } from 'react-dom';
 import { PI_CUSTOM_PROVIDER, PI_PROVIDERS, type AccountLogin, type AccountLoginPrompt, type PiLoginMethod } from '@cosyee/shared';
 import { api, ApiError } from '../../core/api';
-import { Icon } from '../icons/Icon';
-import { useMorph } from '../motion/morph';
-import { useFocusTrap } from './useFocusTrap';
+import { Button, Dialog, TextField, type DialogHandle } from '../kit';
+import { DeviceCodeBlock, DialogError, KEEP_FORM, KEEP_LOGIN, LoginLead } from './accountDialogParts';
+import { Field } from './Field';
 import { LoginLinkActions } from './LoginLinkActions';
+import { MethodList, type MethodItem } from './MethodList';
 
 export interface PiReloginTarget {
   id: string;
@@ -42,7 +42,7 @@ const msg = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const pending = (l: AccountLogin | null | undefined): boolean =>
   !!l && (l.status === 'starting' || l.status === 'waiting');
 
-const METHODS: { value: PiLoginMethod; label: string; desc: string }[] = [
+const METHODS: readonly MethodItem<PiLoginMethod>[] = [
   { value: 'oauth', label: '订阅登录', desc: '用 Claude / ChatGPT / Copilot 等订阅账号授权，不按量计费' },
   { value: 'apiKey', label: 'API Key', desc: '用模型提供方的 API Key 按量计费' },
   { value: 'custom', label: '自定义接口', desc: '任意 OpenAI 兼容接口（地址 + Key），如自建网关或中转' },
@@ -54,30 +54,8 @@ const providersFor = (method: PiLoginMethod) =>
 const providerName = (id: string | null | undefined) =>
   id === PI_CUSTOM_PROVIDER ? '自定义接口' : PI_PROVIDERS.find((p) => p.id === id)?.name ?? id ?? '';
 
-async function copyText(text: string): Promise<boolean> {
-  try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch { /* 降级 */ }
-  try {
-    const ta = document.createElement('textarea');
-    ta.value = text;
-    ta.style.position = 'fixed';
-    ta.style.opacity = '0';
-    document.body.appendChild(ta);
-    ta.select();
-    const ok = document.execCommand('copy');
-    ta.remove();
-    return ok;
-  } catch {
-    return false;
-  }
-}
-
-/** 登录流程里的一个提问：选项用按钮，文字 / 授权码用输入框 */
-function PromptView({ prompt, busy, onAnswer }: { prompt: AccountLoginPrompt; busy: boolean; onAnswer: (value: string) => void }) {
+/** 登录流程里的一个提问：选项是点即提交的按钮（不是单选），文字 / 授权码用输入框 */
+function PromptView({ prompt, busy, hasUrl, onAnswer }: { prompt: AccountLoginPrompt; busy: boolean; hasUrl: boolean; onAnswer: (value: string) => void }) {
   const [value, setValue] = useState('');
   const inputRef = useRef<HTMLInputElement>(null);
   useEffect(() => {
@@ -87,13 +65,13 @@ function PromptView({ prompt, busy, onAnswer }: { prompt: AccountLoginPrompt; bu
 
   if (prompt.kind === 'select') {
     return (
-      <div className="cz-agy-step">
-        <div className="cz-agy-step__head">{prompt.message}</div>
-        <div className="cz-kiro-methods" role="group" aria-label={prompt.message}>
+      <div className="cz-adlg__step">
+        <div className="cz-adlg__step-head">{prompt.message}</div>
+        <div className="cz-adlg__choices" role="group" aria-label={prompt.message}>
           {(prompt.options ?? []).map((o) => (
-            <button key={o.id} type="button" className="cz-kiro-method" disabled={busy} onClick={() => onAnswer(o.id)}>
-              <span className="cz-kiro-method__head"><span className="cz-kiro-method__label">{o.label}</span></span>
-              {o.description && <span className="cz-kiro-method__desc">{o.description}</span>}
+            <button key={o.id} type="button" className="cz-adlg__choice" disabled={busy} onClick={() => onAnswer(o.id)}>
+              <span className="cz-adlg__choice-label">{o.label}</span>
+              {o.description && <span className="cz-adlg__choice-desc">{o.description}</span>}
             </button>
           ))}
         </div>
@@ -108,13 +86,11 @@ function PromptView({ prompt, busy, onAnswer }: { prompt: AccountLoginPrompt; bu
     onAnswer(v);
   };
   return (
-    <div className="cz-agy-step">
-      <label className="cz-acct-dlg__field">
-        <span className="cz-pi-prompt__msg">{prompt.message}</span>
-        <div className="cz-acct-dlg__row">
-          <input
+    <div className="cz-adlg__step">
+      <Field label={<span className="cz-pi-prompt__msg">{prompt.message}</span>}>
+        <span className="cz-adlg__row">
+          <TextField
             ref={inputRef}
-            className="cz-acct-dlg__input"
             type={prompt.kind === 'secret' ? 'password' : 'text'}
             value={value}
             maxLength={8000}
@@ -130,22 +106,20 @@ function PromptView({ prompt, busy, onAnswer }: { prompt: AccountLoginPrompt; bu
               }
             }}
           />
-          <button type="button" className="cz-acct-dlg__btn cz-acct-dlg__btn--primary" disabled={busy || (prompt.kind === 'code' && !value.trim())} onClick={submit}>
+          <Button
+            variant={hasUrl ? 'neutral' : 'primary'}
+            disabled={busy || (prompt.kind === 'code' && !value.trim())}
+            onClick={submit}
+          >
             {busy ? '提交中…' : '提交'}
-          </button>
-        </div>
-      </label>
+          </Button>
+        </span>
+      </Field>
     </div>
   );
 }
 
 export function PiAccountDialog({ relogin, resume, onClose, onDone, onSwitch, targetSeg, enter }: PiAccountDialogProps) {
-  const scrimRef = useRef<HTMLDivElement>(null);
-  const panelRef = useRef<HTMLDivElement>(null);
-  const { requestClose } = useMorph(panelRef, { scrimRef, restoreFocus: true, enter });
-  useFocusTrap(panelRef);
-  const close = (fn: () => void = onClose) => requestClose(fn);
-
   const reloginId = relogin?.id ?? (resume && pending(resume) && resume.accountId ? resume.accountId : null);
   const reloginTitle = relogin?.title ?? reloginId;
   /** 重新登录：提供方和方式固定为原账号的 */
@@ -163,14 +137,9 @@ export function PiAccountDialog({ relogin, resume, onClose, onDone, onSwitch, ta
   const [pollError, setPollError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [answering, setAnswering] = useState<string | null>(null);
-  const [copiedCode, setCopiedCode] = useState(false);
   const [pollTick, setPollTick] = useState(0);
 
   const doneFired = useRef(false);
-  const codeCopyTimer = useRef<number | undefined>(undefined);
-  useEffect(() => () => {
-    window.clearTimeout(codeCopyTimer.current);
-  }, []);
 
   const choices = useMemo(() => providersFor(method), [method]);
   // 换了登录方式后当前提供方不支持：换成这个方式下的第一个
@@ -258,43 +227,27 @@ export function PiAccountDialog({ relogin, resume, onClose, onDone, onSwitch, ta
     });
   };
 
-  const cancel = () => {
+  const onDiscard = () => {
     if (login && pending(login)) void api.cancelPiLogin(login.loginId).catch(() => {});
-    close();
-  };
-
-  const onCopyCode = async (text: string | null | undefined) => {
-    if (!text || !(await copyText(text))) return;
-    setCopiedCode(true);
-    window.clearTimeout(codeCopyTimer.current);
-    codeCopyTimer.current = window.setTimeout(() => setCopiedCode(false), 1800);
-  };
-
-  const onMethodKeyDown = (e: KeyboardEvent<HTMLButtonElement>) => {
-    const dir = e.key === 'ArrowDown' || e.key === 'ArrowRight' ? 1 : e.key === 'ArrowUp' || e.key === 'ArrowLeft' ? -1 : 0;
-    if (!dir) return;
-    e.preventDefault();
-    const cur = METHODS.findIndex((m) => m.value === method);
-    const next = METHODS[(cur + dir + METHODS.length) % METHODS.length]!;
-    setMethod(next.value);
-    e.currentTarget.parentElement?.querySelector<HTMLButtonElement>(`[data-method="${next.value}"]`)?.focus();
   };
 
   const onEnter = (e: KeyboardEvent) => {
     if (e.key === 'Enter' && canSubmit) void start();
   };
 
+  const providerChanged = !fixedProvider && method !== 'custom' && choices.length > 0 && provider !== choices[0]!.id;
+  const formDirty = label.trim() !== '' || apiKey !== '' || baseUrl.trim() !== '' || models.trim() !== '' || providerChanged;
+  const guard = pending(login) ? KEEP_LOGIN : !login && formDirty ? KEEP_FORM : null;
+
   const title = reloginTitle ? `重新登录 Pi：${reloginTitle}` : '添加 Pi 账号';
   let body: ReactNode;
-  let buttons: ReactNode;
+  let renderFooter: (d: DialogHandle) => ReactNode;
 
   if (!login) {
-    const submitLabel = busy ? '正在提交…' : method === 'oauth' ? '登录' : reloginId ? '保存' : '添加';
+    const submitLabel = busy ? '正在提交…' : method === 'oauth' ? '开始登录' : reloginId ? '保存修改' : '添加账号';
     const keyField = method !== 'oauth' && (
-      <label className="cz-acct-dlg__field">
-        <span>{method === 'custom' ? 'API Key' : `${providerName(provider)} API Key`}</span>
-        <input
-          className="cz-acct-dlg__input"
+      <Field label={method === 'custom' ? 'API Key' : `${providerName(provider)} API Key`}>
+        <TextField
           type="password"
           value={apiKey}
           maxLength={4000}
@@ -307,51 +260,32 @@ export function PiAccountDialog({ relogin, resume, onClose, onDone, onSwitch, ta
           }}
           onKeyDown={onEnter}
         />
-      </label>
+      </Field>
     );
     body = (
       <>
         {!reloginId && targetSeg}
-        <div className={`cz-acct-dlg__pane${enter === false ? ' cz-acct-dlg__swap' : ''}`}>
+        <div className={`cz-adlg__pane${enter === false ? ' cz-adlg__swap' : ''}`}>
           {!fixedMethod && (
-            <div className="cz-acct-dlg__field">
-              <span>登录方式</span>
-              <div className="cz-kiro-methods" role="radiogroup" aria-label="登录方式">
-                {METHODS.map((m) => {
-                  const checked = method === m.value;
-                  return (
-                    <button
-                      key={m.value}
-                      type="button"
-                      role="radio"
-                      data-method={m.value}
-                      aria-checked={checked}
-                      tabIndex={checked ? 0 : -1}
-                      className={`cz-kiro-method${checked ? ' is-on' : ''}`}
-                      onClick={() => {
-                        setMethod(m.value);
-                        if (error) setError(null);
-                      }}
-                      onKeyDown={onMethodKeyDown}
-                    >
-                      <span className="cz-kiro-method__head"><span className="cz-kiro-method__label">{m.label}</span></span>
-                      <span className="cz-kiro-method__desc">{m.desc}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
+            <MethodList
+              items={METHODS}
+              value={method}
+              onChange={(m) => {
+                setMethod(m);
+                if (error) setError(null);
+              }}
+            />
           )}
 
           {method !== 'custom' && (
             fixedProvider ? (
-              <div className="cz-acct-dlg__field">
-                <span>模型提供方</span>
+              <div className="cz-field">
+                <span className="cz-field__label">模型提供方</span>
                 <div className="cz-pi-fixed">{providerName(fixedProvider)}</div>
               </div>
             ) : (
-              <div className="cz-acct-dlg__field">
-                <span>模型提供方</span>
+              <div className="cz-field">
+                <span className="cz-field__label">模型提供方</span>
                 <div className="cz-pi-provs" role="radiogroup" aria-label="模型提供方">
                   {choices.map((p) => {
                     const on = provider === p.id;
@@ -378,93 +312,80 @@ export function PiAccountDialog({ relogin, resume, onClose, onDone, onSwitch, ta
             )
           )}
 
-          {method === 'custom' && (
-            <>
-              <label className="cz-acct-dlg__field">
-                <span>接口地址</span>
-                <input
-                  className="cz-acct-dlg__input"
-                  value={baseUrl}
-                  maxLength={500}
-                  placeholder="https://example.com/v1"
-                  autoComplete="off"
-                  spellCheck={false}
-                  onChange={(e) => {
-                    setBaseUrl(e.target.value);
-                    if (error) setError(null);
-                  }}
+          <div className="cz-adlg__fields">
+            {method === 'custom' && (
+              <>
+                <Field label="接口地址">
+                  <TextField
+                    data-autofocus
+                    value={baseUrl}
+                    maxLength={500}
+                    placeholder="https://example.com/v1"
+                    autoComplete="off"
+                    spellCheck={false}
+                    onChange={(e) => {
+                      setBaseUrl(e.target.value);
+                      if (error) setError(null);
+                    }}
+                    onKeyDown={onEnter}
+                  />
+                </Field>
+                {keyField}
+                <Field label="模型（可选，逗号分隔；留空自动读取 /models）">
+                  <TextField
+                    value={models}
+                    maxLength={4000}
+                    placeholder="例如：deepseek-chat, qwen3-coder"
+                    autoComplete="off"
+                    spellCheck={false}
+                    onChange={(e) => setModels(e.target.value)}
+                    onKeyDown={onEnter}
+                  />
+                </Field>
+              </>
+            )}
+
+            {method === 'apiKey' && keyField}
+
+            {!reloginId && (
+              <Field label="备注名（可选）">
+                <TextField
+                  data-autofocus={method !== 'custom' ? true : undefined}
+                  value={label}
+                  maxLength={40}
+                  placeholder="例如：工作 / 个人"
+                  onChange={(e) => setLabel(e.target.value)}
                   onKeyDown={onEnter}
                 />
-              </label>
-              {keyField}
-              <label className="cz-acct-dlg__field">
-                <span>模型（可选，逗号分隔；留空自动读取 /models）</span>
-                <input
-                  className="cz-acct-dlg__input"
-                  value={models}
-                  maxLength={4000}
-                  placeholder="例如：deepseek-chat, qwen3-coder"
-                  autoComplete="off"
-                  spellCheck={false}
-                  onChange={(e) => setModels(e.target.value)}
-                  onKeyDown={onEnter}
-                />
-              </label>
-            </>
-          )}
-
-          {method === 'apiKey' && keyField}
-
-          {!reloginId && (
-            <label className="cz-acct-dlg__field">
-              <span>备注名（可选）</span>
-              <input
-                className="cz-acct-dlg__input"
-                value={label}
-                maxLength={40}
-                placeholder="例如：工作 / 个人"
-                onChange={(e) => setLabel(e.target.value)}
-                onKeyDown={onEnter}
-              />
-            </label>
-          )}
-          <p className="cz-acct-dlg__text cz-acct-dlg__text--muted">
+              </Field>
+            )}
+          </div>
+          <p className="cz-adlg__note">
             凭据只保存在 Cosyee 为这个账号单独准备的 Pi 配置目录里，不影响本机 ~/.pi 的登录。Pi 没有额度接口，用量在账本里按请求记录。
           </p>
         </div>
       </>
     );
-    buttons = (
+    renderFooter = ({ close }) => (
       <>
-        <button type="button" className="cz-acct-dlg__btn" onClick={cancel}>取消</button>
-        <button type="button" className="cz-acct-dlg__btn cz-acct-dlg__btn--primary" disabled={!canSubmit} onClick={() => void start()}>
+        <Button disabled={busy} onClick={close}>取消</Button>
+        <Button variant="primary" disabled={!canSubmit} onClick={() => void start()}>
           {submitLabel}
-        </button>
+        </Button>
       </>
     );
   } else if (pending(login)) {
     const prov = providerName(login.provider);
     body = (
-      <div className="cz-agy-steps">
+      <div className="cz-adlg__steps">
         {login.status === 'starting' && !login.prompt && !login.url && (
-          <p className="cz-acct-dlg__text">{login.progress ?? '正在启动登录…'}</p>
+          <LoginLead>{login.progress ?? '正在启动登录…'}</LoginLead>
         )}
-        {login.userCode && (
-          <div className="cz-agy-step">
-            <div className="cz-agy-step__head">验证码</div>
-            <div className="cz-kiro-code">
-              <code className="cz-kiro-code__val">{login.userCode}</code>
-              <button type="button" className="cz-acct-dlg__btn cz-agy-step__copy" onClick={() => void onCopyCode(login.userCode)}>
-                <Icon name={copiedCode ? 'check' : 'copy'} size={14} />
-                <span>{copiedCode ? '已复制' : '复制验证码'}</span>
-              </button>
-            </div>
-          </div>
-        )}
+        {login.userCode && <DeviceCodeBlock code={login.userCode} />}
         {login.url && (
-          <div className="cz-agy-step">
-            <div className="cz-agy-step__head">{login.userCode ? '打开验证页并输入上方验证码' : `在浏览器完成 ${prov} 授权`}</div>
-            <p className="cz-acct-dlg__text">
+          <div className="cz-adlg__step">
+            <LoginLead>{login.userCode ? '打开验证页并输入上方验证码' : `在浏览器完成 ${prov} 授权`}</LoginLead>
+            <p className="cz-adlg__text">
               {login.userCode
                 ? '可以在任意设备的浏览器打开，授权完成后此窗口会自动更新。'
                 : '在浏览器打开下方链接完成登录。授权页跳回本机失败时，把浏览器地址栏里的完整网址粘贴到下面。'}
@@ -472,38 +393,38 @@ export function PiAccountDialog({ relogin, resume, onClose, onDone, onSwitch, ta
             <LoginLinkActions url={login.url} />
           </div>
         )}
-        {login.prompt && <PromptView prompt={login.prompt} busy={answering === login.prompt.id} onAnswer={answer} />}
+        {login.prompt && (
+          <PromptView prompt={login.prompt} busy={answering === login.prompt.id} hasUrl={!!login.url} onAnswer={answer} />
+        )}
         {login.status === 'waiting' && !login.prompt && login.progress && (
-          <p className="cz-acct-dlg__text cz-acct-dlg__text--muted" role="status">{login.progress}</p>
+          <p className="cz-adlg__note" role="status">{login.progress}</p>
         )}
       </div>
     );
-    buttons = <button type="button" className="cz-acct-dlg__btn" onClick={cancel}>取消</button>;
+    renderFooter = ({ close }) => <Button disabled={busy} onClick={close}>取消登录</Button>;
   } else if (login.status === 'done') {
-    body = <p className="cz-acct-dlg__text">登录成功。</p>;
+    body = <p className="cz-adlg__text">登录成功。</p>;
     const id = login.accountId;
-    buttons = relogin?.active || !id ? (
-      <button type="button" className="cz-acct-dlg__btn cz-acct-dlg__btn--primary" onClick={() => close()}>完成</button>
-    ) : (
-      <>
-        <button type="button" className="cz-acct-dlg__btn" onClick={() => close()}>完成</button>
-        <button type="button" className="cz-acct-dlg__btn cz-acct-dlg__btn--primary" onClick={() => close(() => onSwitch(id))}>
-          用于新的委派任务
-        </button>
-      </>
+    renderFooter = ({ leave }) => (
+      relogin?.active || !id ? (
+        <Button variant="primary" data-autofocus onClick={() => leave()}>完成</Button>
+      ) : (
+        <>
+          <Button onClick={() => leave()}>完成</Button>
+          <Button variant="primary" data-autofocus onClick={() => leave(() => onSwitch(id))}>
+            用于新的委派任务
+          </Button>
+        </>
+      )
     );
   } else {
-    body = (
-      <p className="cz-acct-dlg__text cz-acct-dlg__text--error" role="alert">
-        登录失败：{login.error ?? '未知原因'}
-      </p>
-    );
-    buttons = (
+    body = <DialogError>登录失败：{login.error ?? '未知原因'}</DialogError>;
+    renderFooter = ({ leave }) => (
       <>
-        <button type="button" className="cz-acct-dlg__btn" onClick={() => close()}>关闭</button>
-        <button
-          type="button"
-          className="cz-acct-dlg__btn cz-acct-dlg__btn--primary"
+        <Button onClick={() => leave()}>关闭</Button>
+        <Button
+          variant="primary"
+          data-autofocus
           disabled={busy}
           onClick={() => {
             setError(null);
@@ -513,21 +434,26 @@ export function PiAccountDialog({ relogin, resume, onClose, onDone, onSwitch, ta
           }}
         >
           重试
-        </button>
+        </Button>
       </>
     );
   }
 
-  return createPortal(
-    <div ref={scrimRef} className="cz-acct-dlg__scrim cz-modal-scrim">
-      <div ref={panelRef} className="cz-acct-dlg cz-modal" role="dialog" aria-modal="true" aria-label={title}>
-        <div className="cz-acct-dlg__title">{title}</div>
-        {body}
-        {error && <p className="cz-acct-dlg__text cz-acct-dlg__text--error" role="alert">{error}</p>}
-        {pollError && <p className="cz-acct-dlg__text cz-acct-dlg__text--error" role="status">读取登录进度失败：{pollError}</p>}
-        <div className="cz-acct-dlg__btns">{buttons}</div>
-      </div>
-    </div>,
-    document.body,
+  return (
+    <Dialog
+      title={title}
+      size="lg"
+      dismiss="form"
+      guard={guard}
+      onDiscard={onDiscard}
+      busy={busy}
+      enter={enter}
+      onClose={onClose}
+      footer={renderFooter}
+    >
+      {body}
+      {error && <DialogError>{error}</DialogError>}
+      {pollError && <DialogError role="status">读取登录进度失败：{pollError}</DialogError>}
+    </Dialog>
   );
 }

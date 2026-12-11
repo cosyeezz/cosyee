@@ -44,6 +44,12 @@ export interface DialogProps {
   scrimClassName?: string;
 }
 
+function focusInto(panel: HTMLElement) {
+  panel.querySelector<HTMLElement>('[data-autofocus]')?.focus({ preventScroll: true });
+  // 没有标记，或标记的元素正禁用着
+  if (!panel.contains(document.activeElement)) panel.focus({ preventScroll: true });
+}
+
 export const Dialog = forwardRef<DialogHandle, DialogProps>(function Dialog(
   {
     title,
@@ -117,17 +123,56 @@ export const Dialog = forwardRef<DialogHandle, DialogProps>(function Dialog(
     if (asking) keepRef.current?.focus({ preventScroll: true });
   }, [asking]);
   useEffect(() => {
-    if (!guard) setAsking(false);
+    if (!guard && !closedRef.current) setAsking(false);
   }, [guard]);
   useEffect(() => {
     const panel = panelRef.current;
     if (!panel || panel.contains(document.activeElement)) return;
-    (panel.querySelector<HTMLElement>('[data-autofocus]') ?? panel).focus({ preventScroll: true });
+    focusInto(panel);
   }, []);
+  // 弹窗里换步骤时，原来聚焦的按钮/输入框被拆掉，焦点会掉到 body：接回新步骤的 data-autofocus。
+  // 焦点在别处（上层弹窗、内置浏览器面板）时不抢
+  const lastFocusRef = useRef<Element | null>(null);
+  useEffect(() => {
+    const panel = panelRef.current;
+    if (!panel) return;
+    const onFocusIn = (e: FocusEvent) => {
+      if (e.target instanceof Element) lastFocusRef.current = e.target;
+    };
+    if (panel.contains(document.activeElement)) lastFocusRef.current = document.activeElement;
+    panel.addEventListener('focusin', onFocusIn);
+    return () => panel.removeEventListener('focusin', onFocusIn);
+  }, []);
+  useEffect(() => {
+    const panel = panelRef.current;
+    const last = lastFocusRef.current;
+    if (!panel || closedRef.current || !last || last.isConnected || document.activeElement !== document.body) return;
+    focusInto(panel);
+  });
+
+  // 收回动画期间锁住触发 leave 那一刻的展示内容，避免父组件因 onConfirm 改状态（如数量变 0）导致标题/按钮闪烁
+  const frozenRef = useRef<{
+    title: ReactNode;
+    label: string | undefined;
+    children: ReactNode;
+    foot: ReactNode;
+    guard: DialogGuard | null | undefined;
+    asking: boolean;
+  } | null>(null);
+  if (!closedRef.current || !frozenRef.current) {
+    frozenRef.current = {
+      title,
+      label,
+      children,
+      foot: typeof footer === 'function' ? footer(handle) : footer,
+      guard,
+      asking,
+    };
+  }
+  const view = frozenRef.current;
 
   const titleId = useId();
-  const ariaLabel = label ?? (typeof title === 'string' ? title : undefined);
-  const foot = typeof footer === 'function' ? footer(handle) : footer;
+  const ariaLabel = view.label ?? (typeof view.title === 'string' ? view.title : undefined);
   const scrimCls = ['ui-dialog__scrim', 'cz-modal-scrim', scrimClassName ?? ''].filter(Boolean).join(' ');
   const panelCls = ['ui-dialog', `ui-dialog--${size}`, 'cz-modal', className ?? ''].filter(Boolean).join(' ');
 
@@ -149,20 +194,20 @@ export const Dialog = forwardRef<DialogHandle, DialogProps>(function Dialog(
         tabIndex={-1}
       >
         <header className={`ui-dialog__head${edges.top ? ' is-scrolled' : ''}`}>
-          <h2 className="ui-dialog__title" id={ariaLabel ? undefined : titleId}>{title}</h2>
+          <h2 className="ui-dialog__title" id={ariaLabel ? undefined : titleId}>{view.title}</h2>
           <IconButton className="ui-dialog__x" aria-label="关闭" title="关闭（Esc）" disabled={busy} onClick={close}>
             <Icon name="close" size={14} />
           </IconButton>
         </header>
-        <div ref={bodyRef} className="ui-dialog__body">{children}</div>
-        {asking && guard ? (
+        <div ref={bodyRef} className="ui-dialog__body">{view.children}</div>
+        {view.asking && view.guard ? (
           <footer className={`ui-dialog__foot ui-dialog__foot--ask${edges.bottom ? ' is-scrolled' : ''}`} role="alert">
-            <span className="ui-dialog__ask">{guard.text}</span>
-            <Button variant="danger" disabled={busy} onClick={discard}>{guard.discard}</Button>
-            <Button ref={keepRef} onClick={keep}>{guard.keep}</Button>
+            <span className="ui-dialog__ask">{view.guard.text}</span>
+            <Button variant="danger" disabled={busy} onClick={discard}>{view.guard.discard}</Button>
+            <Button ref={keepRef} onClick={keep}>{view.guard.keep}</Button>
           </footer>
         ) : (
-          foot && <footer className={`ui-dialog__foot${edges.bottom ? ' is-scrolled' : ''}`}>{foot}</footer>
+          view.foot && <footer className={`ui-dialog__foot${edges.bottom ? ' is-scrolled' : ''}`}>{view.foot}</footer>
         )}
       </div>
     </div>,

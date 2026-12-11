@@ -62,6 +62,32 @@ describe('kit/Dialog', () => {
     expect(onClose2).toHaveBeenCalledTimes(1);
   });
 
+  it('换步骤拆掉了聚焦的按钮：焦点接到新步骤的 data-autofocus；焦点在弹窗外的元素上时不抢', () => {
+    const step = (n: number) => (
+      <>
+        <input id="elsewhere" />
+        <Dialog title="分步" dismiss="form" onClose={() => {}}>
+          {n === 1 ? <button key="1" type="button" id="next">下一步</button>
+            : n === 2 ? <input key="2" id="code" data-autofocus />
+              : <button key="3" type="button" id="done" data-autofocus disabled>完成</button>}
+        </Dialog>
+      </>
+    );
+    render(step(1));
+    document.getElementById('next')!.focus();
+    render(step(2));
+    expect(document.activeElement?.id).toBe('code');
+    // 标记的元素禁用着：落到面板上，不掉到 body
+    render(step(3));
+    expect(document.activeElement).toBe(document.querySelector('.ui-dialog'));
+
+    render(step(1));
+    document.getElementById('next')!.focus();
+    document.getElementById('elsewhere')!.focus();
+    render(step(2));
+    expect(document.activeElement?.id).toBe('elsewhere');
+  });
+
   it('dismiss="form" 点外面不关，"outside" 点外面才关', () => {
     const onCloseForm = vi.fn();
     render(
@@ -328,6 +354,83 @@ describe('useDismiss escOnly', () => {
       expect(windowKey).not.toHaveBeenCalled();
     } finally {
       window.removeEventListener('keydown', windowKey);
+    }
+  });
+
+  it('非 reducedMotion 收回动画期间，父组件改 title 不会覆盖画面，动画结束后再调 onClose', () => {
+    const origAnimate = Element.prototype.animate;
+    const origGetAnimations = Element.prototype.getAnimations;
+    const finishes: Array<() => void> = [];
+    Element.prototype.getAnimations = () => [];
+    Element.prototype.animate = (() => {
+      const anim = {
+        onfinish: null as (() => void) | null,
+        cancel() {},
+      };
+      finishes.push(() => anim.onfinish?.());
+      return anim as unknown as Animation;
+    }) as typeof Element.prototype.animate;
+
+    const prevMotion = document.documentElement.dataset.motion;
+    delete document.documentElement.dataset.motion;
+
+    try {
+      const onClose = vi.fn();
+      function Demo() {
+        const [open, setOpen] = useState(true);
+        const [count, setCount] = useState(3);
+        if (!open) return null;
+        return (
+          <Dialog
+            title={`删除 ${count} 个会话？`}
+            dismiss="form"
+            alert
+            onClose={() => {
+              onClose();
+              setOpen(false);
+            }}
+            footer={({ leave }) => (
+              <button
+                type="button"
+                onClick={() => {
+                  setCount(0);
+                  leave();
+                }}
+              >
+                删除 {count} 个会话
+              </button>
+            )}
+          >
+            <p>共 {count} 条</p>
+          </Dialog>
+        );
+      }
+
+      render(<Demo />);
+      expect(document.querySelector('.ui-dialog__title')?.textContent).toBe('删除 3 个会话？');
+
+      const confirmBtn = Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find(
+        (b) => b.textContent?.trim() === '删除 3 个会话',
+      )!;
+      act(() => confirmBtn.click());
+
+      // 收回动画未结束：onClose 尚未调用，标题/正文/按钮仍锁在 leave 触发那一刻
+      expect(onClose).not.toHaveBeenCalled();
+      expect(document.querySelector('.ui-dialog__title')?.textContent).toBe('删除 3 个会话？');
+      expect(document.querySelector('.ui-dialog__body')?.textContent).toBe('共 3 条');
+      expect(document.querySelector('.ui-dialog__foot')?.textContent).toContain('删除 3 个会话');
+
+      // 动画结束：触发 onClose 并卸载
+      act(() => {
+        for (const f of finishes) f();
+      });
+      expect(onClose).toHaveBeenCalledTimes(1);
+      expect(document.querySelector('[role="alertdialog"]')).toBeNull();
+    } finally {
+      Element.prototype.animate = origAnimate;
+      Element.prototype.getAnimations = origGetAnimations;
+      if (prevMotion === undefined) delete document.documentElement.dataset.motion;
+      else document.documentElement.dataset.motion = prevMotion;
     }
   });
 });

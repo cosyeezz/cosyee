@@ -306,9 +306,9 @@ describe('PromptBar 意图确认与计划审批操作条', () => {
     onOpen: vi.fn(),
   });
   const dialogBtn = (text: string) =>
-    [...document.querySelectorAll('.cz-acct-dlg button')].find((b) => b.textContent?.trim() === text) as HTMLButtonElement | undefined;
+    [...document.querySelectorAll('[role="dialog"] button')].find((b) => b.textContent?.trim() === text) as HTMLButtonElement | undefined;
   const dialogRadio = (text: string) =>
-    [...document.querySelectorAll('.cz-swacct [role="radio"]')].find((r) => r.textContent?.includes(text)) as HTMLButtonElement | undefined;
+    [...document.querySelectorAll('[role="dialog"] [role="radio"]')].find((r) => r.textContent?.includes(text)) as HTMLButtonElement | undefined;
   const pick = (m: ReturnType<typeof mountBar>, text: string) => {
     m.click(m.btn('选择账号'));
     m.click(dialogRadio(text)!);

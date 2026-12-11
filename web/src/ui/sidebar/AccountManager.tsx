@@ -1249,7 +1249,7 @@ export function AccountManager(p: AccountManagerProps) {
   return (
     <>
       {createPortal(
-        <div ref={scrimRef} className="cz-acct-dlg__scrim cz-modal-scrim">
+        <div ref={scrimRef} className="ui-dialog__scrim cz-modal-scrim">
           <div ref={panelRef} className="cz-acct-mgr cz-am cz-modal" role="dialog" aria-modal="true" aria-label="管理账号">
             <div className="cz-acct-mgr__head">
               <h2 className="cz-acct-mgr__title">管理账号</h2>

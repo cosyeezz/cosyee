@@ -311,7 +311,8 @@ describe('TerminalPanel', () => {
     expect(host.querySelector('.cz-term__confirm')!.textContent).toContain('npm run dev');
     expect(onCloseSpy).not.toHaveBeenCalled();
 
-    const confirmDanger = host.querySelector<HTMLButtonElement>('.cz-term__confirm-btn.is-danger')!;
+    const confirmBar = host.querySelector('[role="alertdialog"][aria-label="确认关闭运行中的终端"]')!;
+    const confirmDanger = [...confirmBar.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.trim() === '停止并关闭')!;
     act(() => confirmDanger.click());
     expect(onCloseSpy).toHaveBeenCalledWith('tab-1');
     // 现在只剩 1 个标签：标题栏回到简洁工作空间样式（无多标签栏）

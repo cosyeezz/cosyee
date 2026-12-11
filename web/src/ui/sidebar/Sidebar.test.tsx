@@ -52,9 +52,10 @@ describe('ConfirmActionButton', () => {
     click(byLabel('删除')!);
     expect(document.querySelector('.cz-sidebar__confirm')).toBeNull();
     act(() => { vi.advanceTimersByTime(CONFIRM_DELAY_MS + 1); });
-    expect(document.querySelector('.cz-sidebar__confirm')).not.toBeNull();
+    const pop = document.querySelector('.cz-sidebar__confirm');
+    expect(pop).not.toBeNull();
     expect(onConfirm).not.toHaveBeenCalled();
-    click(document.querySelector('.cz-sidebar__confirm-btn--danger')!);
+    click([...pop!.querySelectorAll('button')].find((b) => b.textContent === '删除')!);
     expect(onConfirm).toHaveBeenCalledTimes(1);
     expect(document.querySelector('.cz-sidebar__confirm')).toBeNull();
   });
@@ -74,7 +75,7 @@ describe('ConfirmActionButton', () => {
     const onConfirm = setup();
     click(byLabel('删除')!);
     act(() => { vi.advanceTimersByTime(CONFIRM_DELAY_MS + 1); });
-    const cancel = [...document.querySelectorAll('.cz-sidebar__confirm-btn')].find((b) => b.textContent === '取消')!;
+    const cancel = [...document.querySelectorAll('.cz-sidebar__confirm button')].find((b) => b.textContent === '取消')!;
     click(cancel);
     expect(onConfirm).not.toHaveBeenCalled();
     expect(document.querySelector('.cz-sidebar__confirm')).toBeNull();
@@ -195,7 +196,8 @@ describe('Sidebar', () => {
     expect(document.querySelector('.cz-sidebar__pinned .cz-sidebar__origins .cz-sidebar__row.is-nested')).not.toBeNull();
     click(document.querySelector('.cz-sidebar__group [aria-label="删除此工作空间的全部会话"]')!);
     act(() => { vi.advanceTimersByTime(CONFIRM_DELAY_MS + 1); });
-    click(document.querySelector('.cz-sidebar__confirm-btn--danger')!);
+    const dlg = document.querySelector('[role="alertdialog"]')!;
+    click([...dlg.querySelectorAll('button')].find((b) => b.textContent === '删除 1 个会话')!);
     expect(onDeleteSessions).toHaveBeenCalledWith('F:\\Cosyee', ['a'], ['o']);
   });
 
@@ -350,7 +352,8 @@ describe('Sidebar', () => {
     const confirm = (btn: Element) => {
       click(btn);
       act(() => { vi.advanceTimersByTime(CONFIRM_DELAY_MS + 1); });
-      click(document.querySelector('.cz-sidebar__confirm-btn--danger')!);
+      const dlg = document.querySelector('[role="alertdialog"]')!;
+      click(dlg.querySelector('.ui-btn--danger')!);
     };
     confirm(evolveSec().querySelector('.cz-sidebar__group-bar [aria-label="删除此分组的全部会话"]')!);
     expect(onDeleteSessions.mock.calls).toEqual([['C:\\evo\\hello', ['b1']], ['C:\\evo\\browser', ['a2', 'a1']]]);
@@ -446,11 +449,11 @@ describe('Sidebar', () => {
     dblclick(btn);
     expect(onDeleteSessions).not.toHaveBeenCalled();
     act(() => { vi.advanceTimersByTime(CONFIRM_DELAY_MS + 1); });
-    const pop = document.querySelector('.cz-sidebar__confirm')!;
-    expect(pop.textContent).toContain('删除「Cosyee」的全部 1 个会话？');
-    expect(pop.textContent).toContain('1 个正在执行的会话会跳过');
-    expect(pop.textContent).toContain('置顶的会话不受影响');
-    click(pop.querySelector('.cz-sidebar__confirm-btn--danger')!);
+    const dlg = document.querySelector('[role="alertdialog"]')!;
+    expect(dlg.textContent).toContain('删除「Cosyee」的全部 1 个会话？');
+    expect(dlg.textContent).toContain('1 个正在执行的会话会跳过');
+    expect(dlg.textContent).toContain('置顶的会话不受影响');
+    click([...dlg.querySelectorAll('button')].find((b) => b.textContent === '删除 1 个会话')!);
     expect(onDeleteSessions).toHaveBeenCalledWith('F:\\Cosyee', ['a']);
   });
 
@@ -461,8 +464,9 @@ describe('Sidebar', () => {
     typeInto(document.querySelector('input') as HTMLInputElement, 'beta');
     click(byLabel('删除此工作空间中匹配的会话')!);
     act(() => { vi.advanceTimersByTime(CONFIRM_DELAY_MS + 1); });
-    expect(document.querySelector('.cz-sidebar__confirm')!.textContent).toContain('中匹配的 1 个会话');
-    click(document.querySelector('.cz-sidebar__confirm-btn--danger')!);
+    const dlg = document.querySelector('[role="alertdialog"]')!;
+    expect(dlg.textContent).toContain('中匹配的 1 个会话');
+    click([...dlg.querySelectorAll('button')].find((b) => b.textContent === '删除 1 个会话')!);
     expect(onDeleteSessions).toHaveBeenCalledWith('F:\\Cosyee', ['b']);
   });
 
@@ -476,8 +480,9 @@ describe('Sidebar', () => {
     mount(<Sidebar {...props({ deleted, onRestoreSessions, onPurgeSessions })} />);
     click(byLabel('全部恢复')!);
     act(() => { vi.advanceTimersByTime(CONFIRM_DELAY_MS + 1); });
-    expect(document.querySelector('.cz-sidebar__confirm-btn--danger')).toBeNull(); // 恢复不是危险操作
-    click(document.querySelector('.cz-sidebar__confirm-btn--primary')!);
+    const restorePop = document.querySelector('.cz-sidebar__confirm')!;
+    expect(restorePop.querySelector('.ui-btn--danger')).toBeNull(); // 恢复不是危险操作
+    click([...restorePop.querySelectorAll('button')].find((b) => b.textContent === '全部恢复')!);
     expect(onRestoreSessions).toHaveBeenCalledWith(['d1', 'd2']);
 
     click(document.querySelector('.cz-sidebar__deleted-head')!);
@@ -485,8 +490,9 @@ describe('Sidebar', () => {
     typeInto(document.querySelector('.cz-sidebar__deleted input') as HTMLInputElement, '另一');
     click(byLabel('永久删除匹配的会话')!);
     act(() => { vi.advanceTimersByTime(CONFIRM_DELAY_MS + 1); });
-    expect(document.querySelector('.cz-sidebar__confirm')!.textContent).toContain('永久删除匹配的 1 个会话？');
-    click(document.querySelector('.cz-sidebar__confirm-btn--danger')!);
+    const purgeDlg = document.querySelector('[role="alertdialog"]')!;
+    expect(purgeDlg.textContent).toContain('永久删除匹配的 1 个会话？');
+    click([...purgeDlg.querySelectorAll('button')].find((b) => b.textContent === '永久删除 1 个会话')!);
     expect(onPurgeSessions).toHaveBeenCalledWith(['d2']);
 
     // 收起时清空搜索词：再次作用于全部
@@ -512,8 +518,10 @@ describe('Sidebar', () => {
 
     click(document.querySelector('.cz-sidebar__deleted-list [aria-label="永久删除"]')!);
     act(() => { vi.advanceTimersByTime(CONFIRM_DELAY_MS + 1); });
-    expect(document.querySelector('.cz-sidebar__confirm')?.textContent).toContain('将连同 1 个关联会话一起删除');
-    click(document.querySelector('.cz-sidebar__confirm-btn--danger')!);
+    const purgePop = document.querySelector('.cz-sidebar__confirm')!;
+    expect(purgePop.textContent).toContain('将连同 1 个关联会话一起删除');
+    expect(purgePop.textContent).toContain('无法恢复');
+    click([...purgePop.querySelectorAll('button')].find((b) => b.textContent === '永久删除')!);
     expect(onPurgeSession).toHaveBeenCalledWith('b');
 
     click(byLabel('搜索已删除的会话')!);

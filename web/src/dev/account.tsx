@@ -1,21 +1,25 @@
-// 账号菜单 + API 账号对话框（模型映射）+ Antigravity 多账号调试页：http://127.0.0.1:5173/?dev=account&w=240
+// 账号菜单 + 账号对话框调试页：http://127.0.0.1:5273/?dev=account&w=240
 // 不连后端：替换 api 里账号相关的方法，返回假数据。
-// w = 侧栏宽度；dlg=api|edit|agy|kiro|codex|pi 直接打开对话框；agy/codex/pi=open|none|missing 控制分组状态；remote=1 模拟远程访问。
+// w = 侧栏宽度；dlg=claude|api|edit|kiro|codex|agy|pi|dsh|codebuddy|mmap 直接打开对话框；state=form|waiting|failed 切换表单/等待/失败态；agy/codex/pi=open|none|missing 控制分组状态；remote=1 模拟远程访问。
 import { useState } from 'react';
 import {
-  type AccountEntry, type AccountList, type AccountLogin, type AgyAccountEntry, type AgyAccountList, type CodexAccountEntry, type CodexAccountList, type CodexLoginMethod, type ComponentList, type PiAccountEntry, type PiAccountList, type PiLoginMethod, type KiroBalance, type KiroStatus, type UsageInfo,
+  type AccountEntry, type AccountList, type AccountLogin, type AgyAccountEntry, type AgyAccountList, type CodeBuddyAccountList, type CodexAccountEntry, type CodexAccountList, type CodexLoginMethod, type ComponentList, type DshAccountList, type PiAccountEntry, type PiAccountList, type PiLoginMethod, type KiroBalance, type KiroStatus, type UsageInfo,
 } from '@cosyee/shared';
 import '../styles/tokens.css';
 import '../styles/motion.css';
 import '../ui/layout/AppShell.css';
 import '../ui/sidebar/Sidebar.css';
 import { api } from '../core/api';
+import { AccountDialog } from '../ui/sidebar/AccountDialog';
 import { AccountMenu } from '../ui/sidebar/AccountMenu';
-import { AddTargetSeg } from '../ui/sidebar/AddTargetSeg';
+import { AddTargetSeg, type AddTarget } from '../ui/sidebar/AddTargetSeg';
 import { AgyAccountDialog } from '../ui/sidebar/AgyAccountDialog';
-import { ApiAccountDialog } from '../ui/sidebar/ApiAccountDialog';
+import { ApiAccountDialog, type AddKind } from '../ui/sidebar/ApiAccountDialog';
+import { CodeBuddyAccountDialog } from '../ui/sidebar/CodeBuddyAccountDialog';
 import { CodexAccountDialog } from '../ui/sidebar/CodexAccountDialog';
+import { DshAccountDialog } from '../ui/sidebar/DshAccountDialog';
 import { KiroAccountDialog } from '../ui/sidebar/KiroAccountDialog';
+import { ModelMapDialog } from '../ui/sidebar/ModelMapDialog';
 import { PiAccountDialog } from '../ui/sidebar/PiAccountDialog';
 
 const params = new URLSearchParams(location.search);
@@ -23,6 +27,7 @@ const agyParam = params.get('agy');
 const codexParam = params.get('codex');
 const piParam = params.get('pi');
 const remoteParam = params.get('remote') === '1';
+const stateParam = params.get('state') ?? 'form';
 
 const H = 3_600_000;
 const D = 24 * H;
@@ -410,11 +415,72 @@ a.setPiLabel = (id: string, label: string) => {
   return delay({ ok: true });
 };
 
+a.dshAccounts = () => delay<DshAccountList>({ installed: true, list: [], login: null });
+a.startDshLogin = () => delay<AccountLogin>({ loginId: 'dsh-L1', status: 'waiting', url: 'https://platform.deepseek.com/oauth', accountId: null, error: null });
+a.dshLogin = () => delay<AccountLogin>({ loginId: 'dsh-L1', status: stateParam === 'failed' ? 'failed' : 'waiting', url: 'https://platform.deepseek.com/oauth', accountId: null, error: stateParam === 'failed' ? '授权已过期' : null });
+a.cancelDshLogin = () => delay({ ok: true });
+
+a.codebuddyAccounts = () => delay<CodeBuddyAccountList>({ installed: true, list: [], login: null, localImport: { available: false, nickname: null, added: false } });
+a.startCodeBuddyLogin = () => delay<AccountLogin>({ loginId: 'cb-L1', status: 'waiting', url: 'https://codebuddy.ai/oauth/login?state=mock', accountId: null, error: null });
+a.codebuddyLogin = () => delay<AccountLogin>({ loginId: 'cb-L1', status: stateParam === 'failed' ? 'failed' : 'waiting', url: 'https://codebuddy.ai/oauth/login?state=mock', accountId: null, error: stateParam === 'failed' ? '登录已超时' : null });
+a.cancelCodeBuddyLogin = () => delay({ ok: true });
+
+a.accountLogin = () => delay<AccountLogin>({ loginId: 'cl-L1', status: stateParam === 'failed' ? 'failed' : 'waiting', url: 'https://claude.ai/oauth/authorize?client_id=mock', accountId: null, error: stateParam === 'failed' ? '登录已超时，请重试' : null });
+a.startAccountLogin = () => delay<AccountLogin>({ loginId: 'cl-L1', status: 'waiting', url: 'https://claude.ai/oauth/authorize?client_id=mock', accountId: null, error: null });
+a.cancelAccountLogin = () => delay({ ok: true });
+
+a.modelMapOptions = () => delay({ source: { label: 'kiro.rs', autoUpdates: true }, models: ['claude-opus-4-5', 'claude-sonnet-4-5', 'claude-haiku-4-5'] });
+a.saveModelMap = () => delay({ ok: true });
+
+if (params.get('dlg') === 'kiro' && stateParam === 'waiting') {
+  kiroState = { ...kiroState, login: { loginId: 'k-L1', status: 'waiting', userCode: 'ABCD-1234', url: 'https://view.awsapps.com/start/#/device', accountId: null, error: null } };
+} else if (params.get('dlg') === 'kiro' && stateParam === 'failed') {
+  kiroState = { ...kiroState, login: { loginId: 'k-L1', status: 'failed', userCode: null, url: null, accountId: null, error: '用户拒绝了授权请求' } };
+}
+
+function mockResume(kind: string): AccountLogin | undefined {
+  if (stateParam !== 'waiting' && stateParam !== 'failed') return undefined;
+  if (stateParam === 'failed') {
+    return { loginId: `${kind}-fail`, status: 'failed', url: null, accountId: null, error: '授权已过期或被取消，请重试' };
+  }
+  if (kind === 'codex') {
+    return { loginId: 'codex-w', method: 'deviceAuth', status: 'waiting', userCode: 'WXYZ-9876', url: 'https://auth.openai.com/codex/device', accountId: null, error: null };
+  }
+  if (kind === 'agy') {
+    return { loginId: 'agy-w', status: 'waiting', url: 'https://accounts.google.com/o/oauth2/v2/auth?client_id=mock-agy&state=1', accountId: null, error: null };
+  }
+  if (kind === 'pi') {
+    return { loginId: 'pi-w', provider: 'anthropic', status: 'waiting', url: 'https://claude.ai/oauth/authorize?code=true&state=mock', prompt: { id: 'p2', kind: 'code', message: '在浏览器完成授权后，把页面上显示的授权码粘贴到这里' }, accountId: null, error: null };
+  }
+  return { loginId: `${kind}-w`, status: 'waiting', url: 'https://claude.ai/oauth/authorize?client_id=mock&scope=user', accountId: null, error: null };
+}
+
 export default function AccountDev() {
   const w = Number(params.get('w')) || 240;
-  const dlg = params.get('dlg');
-  const [open, setOpen] = useState(dlg !== null);
+  const initDlg = params.get('dlg');
+  const [dlg, setDlg] = useState<string | null>(initDlg);
+  const [swapped, setSwapped] = useState(false);
   const rs = list.find((e) => e.id === 'a2')!;
+
+  const switchTarget = (t: AddTarget) => {
+    setSwapped(true);
+    setDlg(t);
+  };
+  const switchKind = (k: AddKind) => {
+    setSwapped(true);
+    setDlg(k === 'login' ? 'claude' : k);
+  };
+  const seg = (t: AddTarget) => (
+    <AddTargetSeg
+      target={t}
+      agyDisabled={!agyInstalled}
+      codexDisabled={!codexInstalled}
+      piDisabled={!piInstalled}
+      onChange={switchTarget}
+    />
+  );
+  const enter = swapped ? false : undefined;
+
   return (
     <div style={{ height: '100dvh', display: 'flex', background: 'var(--bg)' }}>
       <aside className="cz-shell__sidebar" style={{ width: w, height: '100%' }}>
@@ -425,45 +491,101 @@ export default function AccountDev() {
           </div>
         </div>
       </aside>
-      {open && dlg === 'agy' && (
-        <AgyAccountDialog
-          onClose={() => setOpen(false)}
+      {dlg === 'claude' && (
+        <AccountDialog
+          resume={mockResume('claude')}
+          enter={enter}
+          onClose={() => setDlg(null)}
           onDone={() => {}}
           onSwitch={() => {}}
-          targetSeg={<AddTargetSeg target="agy" agyDisabled={!agyInstalled} codexDisabled={!codexInstalled} onChange={() => {}} />}
+          onChangeKind={stateParam === 'form' ? switchKind : undefined}
+          targetSeg={stateParam === 'form' ? seg('claude') : undefined}
         />
       )}
-      {open && dlg === 'codex' && (
+      {dlg === 'agy' && (
+        <AgyAccountDialog
+          resume={mockResume('agy')}
+          enter={enter}
+          onClose={() => setDlg(null)}
+          onDone={() => {}}
+          onSwitch={() => {}}
+          targetSeg={stateParam === 'form' ? seg('agy') : undefined}
+        />
+      )}
+      {dlg === 'codex' && (
         <CodexAccountDialog
           remote={remoteParam}
-          onClose={() => setOpen(false)}
+          resume={mockResume('codex')}
+          enter={enter}
+          onClose={() => setDlg(null)}
           onDone={() => {}}
           onSwitch={() => {}}
-          targetSeg={<AddTargetSeg target="codex" agyDisabled={!agyInstalled} codexDisabled={!codexInstalled} onChange={() => {}} />}
+          targetSeg={stateParam === 'form' ? seg('codex') : undefined}
         />
       )}
-      {open && dlg === 'pi' && (
+      {dlg === 'pi' && (
         <PiAccountDialog
-          onClose={() => setOpen(false)}
+          resume={mockResume('pi')}
+          enter={enter}
+          onClose={() => setDlg(null)}
           onDone={() => {}}
           onSwitch={() => {}}
-          targetSeg={<AddTargetSeg target="pi" agyDisabled={!agyInstalled} codexDisabled={!codexInstalled} piDisabled={!piInstalled} onChange={() => {}} />}
+          targetSeg={stateParam === 'form' ? seg('pi') : undefined}
         />
       )}
-      {open && dlg === 'kiro' && (
+      {dlg === 'dsh' && (
+        <DshAccountDialog
+          resume={mockResume('dsh')}
+          enter={enter}
+          onClose={() => setDlg(null)}
+          onDone={() => {}}
+          onSwitch={() => {}}
+          targetSeg={stateParam === 'form' ? seg('dsh') : undefined}
+        />
+      )}
+      {dlg === 'codebuddy' && (
+        <CodeBuddyAccountDialog
+          resume={mockResume('codebuddy')}
+          localImport={{ available: false, nickname: null, added: false }}
+          enter={enter}
+          onClose={() => setDlg(null)}
+          onDone={() => {}}
+          onSwitch={() => {}}
+          targetSeg={stateParam === 'form' ? seg('codebuddy') : undefined}
+        />
+      )}
+      {dlg === 'kiro' && (
         <KiroAccountDialog
-          onClose={() => setOpen(false)}
+          enter={enter}
+          onClose={() => setDlg(null)}
           onDone={() => {}}
           onSwitch={() => {}}
+          onChangeKind={stateParam === 'form' ? switchKind : undefined}
+          targetSeg={stateParam === 'form' ? seg('claude') : undefined}
         />
       )}
-      {open && dlg !== 'agy' && dlg !== 'kiro' && dlg !== 'codex' && dlg !== 'pi' && (
+      {(dlg === 'api' || dlg === 'edit') && (
         <ApiAccountDialog
           edit={dlg === 'edit' ? { id: rs.id, label: rs.label, title: 'RS', api: rs.api! } : undefined}
-          onClose={() => setOpen(false)}
+          enter={enter}
+          onClose={() => setDlg(null)}
           onDone={() => {}}
           onSwitch={() => {}}
-          onUseLogin={dlg === 'edit' ? undefined : () => {}}
+          onChangeKind={dlg === 'edit' ? undefined : switchKind}
+          targetSeg={dlg === 'edit' ? undefined : seg('claude')}
+        />
+      )}
+      {dlg === 'mmap' && (
+        <ModelMapDialog
+          account={{
+            id: 'k1',
+            title: 'Kiro 个人',
+            models: { alias: { opus: { id: 'claude-opus-4-5' }, sonnet: { id: 'claude-sonnet-4-5' } } },
+            custom: false,
+            autoUpdates: true,
+          }}
+          onClose={() => setDlg(null)}
+          onDone={() => {}}
         />
       )}
     </div>

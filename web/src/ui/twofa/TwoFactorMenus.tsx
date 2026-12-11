@@ -1,6 +1,6 @@
 // 2FA 面板附属菜单与弹窗：管理菜单、行右键菜单、移动到分组、标签多选、标签管理、删除分组二选一、新建/重命名分组。
 // 全部 portal 到 document.body，避免被磨砂弹层裁切或 backdrop-filter 嵌套穿底；按栈叠放 useDismiss。
-import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { flattenGroupTree, getDescendantIds, normalizeTagColor } from '../../core/twofa/tree';
 import {
@@ -13,8 +13,11 @@ import {
   type TwoFaTagColor,
 } from '../../core/twofa/types';
 import { Icon } from '../icons/Icon';
+import { Button, Dialog, TextField, type DialogGuard, type DialogHandle, type DialogSize } from '../kit';
 import { useDismiss } from '../sidebar/useDismiss';
 import { inertLeaving, useAlwaysPresence } from './motion';
+
+const KEEP_FORM: DialogGuard = { text: '已填的内容还没保存', keep: '继续编辑', discard: '放弃' };
 
 function formatSyncTime(iso?: string): string {
   if (!iso) return '尚未同步';
@@ -316,39 +319,44 @@ export function RowContextMenu({
 function ModalShell({
   open,
   title,
+  dismiss,
+  size = 'md',
+  guard,
+  busy,
+  alert,
+  footer,
+  dialogRef,
   onClose,
   children,
 }: {
   open: boolean;
   title: string;
+  dismiss: 'outside' | 'form';
+  size?: DialogSize;
+  guard?: DialogGuard | null;
+  busy?: boolean;
+  alert?: boolean;
+  footer?: React.ReactNode | ((d: DialogHandle) => React.ReactNode);
+  dialogRef?: React.Ref<DialogHandle>;
   onClose: () => void;
   children: React.ReactNode;
 }) {
-  const cardRef = useRef<HTMLDivElement>(null);
-  const { mounted, leaving } = useAlwaysPresence(open, cardRef, 130);
-  useDismiss(open, cardRef, onClose);
-
-  if (!mounted) return null;
-
-  return createPortal(
-    <div className={`cz-2fa-scrim${leaving ? ' is-leaving' : ''}`} {...inertLeaving(leaving)}>
-      <div
-        ref={cardRef}
-        className={`cz-2fa-modal${leaving ? ' is-leaving' : ''}`}
-        role="dialog"
-        aria-modal="true"
-        aria-label={title}
-      >
-        <div className="cz-2fa-modal__head">
-          <h3 className="cz-2fa-modal__title">{title}</h3>
-          <button type="button" className="cz-2fa-ib" onClick={onClose} aria-label="关闭">
-            <Icon name="close" size={14} />
-          </button>
-        </div>
-        <div className="cz-2fa-modal__body">{children}</div>
-      </div>
-    </div>,
-    document.body,
+  if (!open) return null;
+  return (
+    <Dialog
+      ref={dialogRef}
+      title={title}
+      size={size}
+      dismiss={dismiss}
+      guard={guard}
+      busy={busy}
+      alert={alert}
+      footer={footer}
+      className="cz-2fa-dlg"
+      onClose={onClose}
+    >
+      {children}
+    </Dialog>
   );
 }
 
@@ -373,25 +381,26 @@ export function MoveGroupModal({
   onClose: () => void;
 }) {
   const [busy, setBusy] = useState(false);
+  const dialogRef = useRef<DialogHandle>(null);
   const flat = flattenGroupTree(groups);
   const forbidden = disabledGroupId ? getDescendantIds(disabledGroupId, groups) : new Set<string>();
 
   const pick = async (gid: string | null) => {
     if (busy || gid === currentGroupId) {
-      if (gid === currentGroupId) onClose();
+      if (gid === currentGroupId) dialogRef.current?.leave();
       return;
     }
     setBusy(true);
     try {
       await onSelect(gid);
-      onClose();
+      dialogRef.current?.leave();
     } finally {
       setBusy(false);
     }
   };
 
   return (
-    <ModalShell open={open} title={title} onClose={onClose}>
+    <ModalShell open={open} title={title} dismiss="outside" busy={busy} dialogRef={dialogRef} onClose={onClose}>
       <div className="cz-2fa-tree-picker">
         <button
           type="button"
@@ -446,13 +455,13 @@ export function GroupNameModal({
   const [name, setName] = useState(initialName);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
-  const inputRef = useRef<HTMLInputElement>(null);
+  const dialogRef = useRef<DialogHandle>(null);
+  const formId = useId();
 
   useEffect(() => {
     if (open) {
       setName(initialName);
       setErr(null);
-      setTimeout(() => inputRef.current?.focus(), 20);
     }
   }, [open, initialName]);
 
@@ -464,7 +473,7 @@ export function GroupNameModal({
     setErr(null);
     try {
       await onSubmit(trimmed);
-      onClose();
+      dialogRef.current?.leave();
     } catch (ex) {
       setErr(ex instanceof Error ? ex.message : '操作失败');
     } finally {
@@ -472,24 +481,35 @@ export function GroupNameModal({
     }
   };
 
+  const dirty = name.trim() !== initialName.trim();
+
   return (
-    <ModalShell open={open} title={title} onClose={onClose}>
-      <form className="cz-2fa-mform" onSubmit={handleSubmit}>
-        <input
-          ref={inputRef}
-          className="cz-2fa-input"
+    <ModalShell
+      open={open}
+      title={title}
+      dismiss="form"
+      guard={dirty ? KEEP_FORM : null}
+      busy={busy}
+      dialogRef={dialogRef}
+      onClose={onClose}
+      footer={({ close }) => (
+        <>
+          <Button onClick={close} disabled={busy}>取消</Button>
+          <Button type="submit" form={formId} variant="primary" loading={busy}>
+            {busy ? '保存中…' : submitLabel}
+          </Button>
+        </>
+      )}
+    >
+      <form id={formId} className="cz-2fa-mform" onSubmit={handleSubmit}>
+        <TextField
+          data-autofocus
           value={name}
           onChange={(e) => setName(e.target.value)}
           placeholder="分组名称"
           maxLength={60}
         />
         {err && <div className="cz-2fa-err">{err}</div>}
-        <div className="cz-2fa-modal__foot">
-          <button type="button" className="cz-2fa-btn" onClick={onClose}>取消</button>
-          <button type="submit" className="cz-2fa-btn is-primary" disabled={busy}>
-            {busy ? '保存中…' : submitLabel}
-          </button>
-        </div>
       </form>
     </ModalShell>
   );
@@ -510,9 +530,7 @@ export function DeleteGroupModal({
 }) {
   const [step, setStep] = useState<'choose' | 'confirm-all'>('choose');
   const [busy, setBusy] = useState(false);
-  const lastRef = useRef<TwoFaGroup | null>(group);
-  if (group) lastRef.current = group;
-  const g = group ?? lastRef.current;
+  const dialogRef = useRef<DialogHandle>(null);
 
   useEffect(() => {
     if (group) setStep('choose');
@@ -523,14 +541,30 @@ export function DeleteGroupModal({
     setBusy(true);
     try {
       await onConfirm(mode);
-      onClose();
+      dialogRef.current?.leave();
     } finally {
       setBusy(false);
     }
   };
 
   return (
-    <ModalShell open={!!group} title={`删除分组「${g?.name ?? ''}」`} onClose={onClose}>
+    <ModalShell
+      open={!!group}
+      title={`删除分组「${group?.name ?? ''}」`}
+      dismiss="form"
+      busy={busy}
+      alert={step === 'confirm-all'}
+      dialogRef={dialogRef}
+      onClose={onClose}
+      footer={step === 'confirm-all' ? (
+        <>
+          <Button disabled={busy} onClick={() => setStep('choose')}>返回上一步</Button>
+          <Button variant="danger" loading={busy} onClick={() => void run('all')}>
+            {busy ? '删除中…' : '确认全部删除'}
+          </Button>
+        </>
+      ) : undefined}
+    >
       {step === 'choose' ? (
         <div className="cz-2fa-delgroup">
           <p className="cz-2fa-modal__desc">
@@ -560,16 +594,8 @@ export function DeleteGroupModal({
       ) : (
         <div className="cz-2fa-delgroup">
           <p className="cz-2fa-modal__desc is-danger">
-            再次确认：即将永久删除「{g?.name}」及其内部的全部子分组和 {entryCount} 条验证码，删除后无法恢复。
+            再次确认：即将永久删除「{group?.name}」及其内部的全部子分组和 {entryCount} 条验证码，删除后无法恢复。
           </p>
-          <div className="cz-2fa-modal__foot">
-            <button type="button" className="cz-2fa-btn" disabled={busy} onClick={() => setStep('choose')}>
-              返回上一步
-            </button>
-            <button type="button" className="cz-2fa-btn is-danger" disabled={busy} onClick={() => void run('all')}>
-              {busy ? '删除中…' : '确认全部删除'}
-            </button>
-          </div>
         </div>
       )}
     </ModalShell>
@@ -594,27 +620,38 @@ export function ConfirmModal({
   onClose: () => void;
 }) {
   const [busy, setBusy] = useState(false);
+  const dialogRef = useRef<DialogHandle>(null);
 
   const run = async () => {
     if (busy) return;
     setBusy(true);
     try {
       await onConfirm();
-      onClose();
+      dialogRef.current?.leave();
     } finally {
       setBusy(false);
     }
   };
 
   return (
-    <ModalShell open={open} title={title} onClose={onClose}>
+    <ModalShell
+      open={open}
+      title={title}
+      dismiss="form"
+      busy={busy}
+      alert
+      dialogRef={dialogRef}
+      onClose={onClose}
+      footer={({ close }) => (
+        <>
+          <Button data-autofocus disabled={busy} onClick={close}>取消</Button>
+          <Button variant="danger" loading={busy} onClick={() => void run()}>
+            {busy ? '处理中…' : confirmLabel}
+          </Button>
+        </>
+      )}
+    >
       <p className="cz-2fa-modal__desc">{description}</p>
-      <div className="cz-2fa-modal__foot">
-        <button type="button" className="cz-2fa-btn" disabled={busy} onClick={onClose}>取消</button>
-        <button type="button" className="cz-2fa-btn is-danger" disabled={busy} onClick={() => void run()}>
-          {busy ? '处理中…' : confirmLabel}
-        </button>
-      </div>
     </ModalShell>
   );
 }
@@ -634,14 +671,14 @@ export function CreateTagModal({
   const [color, setColor] = useState<TwoFaTagColor>('blue');
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
-  const inputRef = useRef<HTMLInputElement>(null);
+  const dialogRef = useRef<DialogHandle>(null);
+  const formId = useId();
 
   useEffect(() => {
     if (open) {
       setName('');
       setColor('blue');
       setErr(null);
-      setTimeout(() => inputRef.current?.focus(), 20);
     }
   }, [open]);
 
@@ -653,7 +690,7 @@ export function CreateTagModal({
     setErr(null);
     try {
       await onCreate(t, color);
-      onClose();
+      dialogRef.current?.leave();
     } catch (ex) {
       setErr(ex instanceof Error ? ex.message : '创建标签失败');
     } finally {
@@ -662,11 +699,26 @@ export function CreateTagModal({
   };
 
   return (
-    <ModalShell open={open} title="新建标签" onClose={onClose}>
-      <form className="cz-2fa-mform" onSubmit={submit}>
-        <input
-          ref={inputRef}
-          className="cz-2fa-input"
+    <ModalShell
+      open={open}
+      title="新建标签"
+      dismiss="form"
+      guard={name.trim() ? KEEP_FORM : null}
+      busy={busy}
+      dialogRef={dialogRef}
+      onClose={onClose}
+      footer={({ close }) => (
+        <>
+          <Button onClick={close} disabled={busy}>取消</Button>
+          <Button type="submit" form={formId} variant="primary" loading={busy}>
+            {busy ? '创建中…' : '创建'}
+          </Button>
+        </>
+      )}
+    >
+      <form id={formId} className="cz-2fa-mform" onSubmit={submit}>
+        <TextField
+          data-autofocus
           value={name}
           onChange={(e) => setName(e.target.value)}
           placeholder="标签名称（例如：生产、金融）"
@@ -686,12 +738,6 @@ export function CreateTagModal({
           ))}
         </div>
         {err && <div className="cz-2fa-err">{err}</div>}
-        <div className="cz-2fa-modal__foot">
-          <button type="button" className="cz-2fa-btn" onClick={onClose}>取消</button>
-          <button type="submit" className="cz-2fa-btn is-primary" disabled={busy}>
-            {busy ? '创建中…' : '创建'}
-          </button>
-        </div>
       </form>
     </ModalShell>
   );
@@ -717,9 +763,7 @@ export function EntryTagsModal({
   const [newColor, setNewColor] = useState<TwoFaTagColor>('blue');
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
-  const lastRef = useRef<TwoFaEntry | null>(entry);
-  if (entry) lastRef.current = entry;
-  const target = entry ?? lastRef.current;
+  const dialogRef = useRef<DialogHandle>(null);
 
   useEffect(() => {
     if (entry) {
@@ -750,18 +794,39 @@ export function EntryTagsModal({
   };
 
   const save = async () => {
-    if (!target || busy) return;
+    if (!entry || busy) return;
     setBusy(true);
     try {
-      await onSave(target, selected);
-      onClose();
+      await onSave(entry, selected);
+      dialogRef.current?.leave();
     } finally {
       setBusy(false);
     }
   };
 
+  const orig = entry?.tags ?? [];
+  const dirty = newName.trim().length > 0
+    || selected.length !== orig.length
+    || selected.some((id) => !orig.includes(id));
+
   return (
-    <ModalShell open={!!entry} title={`编辑标签 · ${target?.issuer || target?.account || ''}`} onClose={onClose}>
+    <ModalShell
+      open={!!entry}
+      title={`编辑标签 · ${entry?.issuer || entry?.account || ''}`}
+      dismiss="form"
+      guard={dirty ? KEEP_FORM : null}
+      busy={busy}
+      dialogRef={dialogRef}
+      onClose={onClose}
+      footer={({ close }) => (
+        <>
+          <Button onClick={close} disabled={busy}>取消</Button>
+          <Button variant="primary" loading={busy} onClick={() => void save()}>
+            {busy ? '保存中…' : '保存'}
+          </Button>
+        </>
+      )}
+    >
       <div className="cz-2fa-mform">
         {tags.length > 0 ? (
           <div className="cz-2fa-tag-checks">
@@ -787,8 +852,7 @@ export function EntryTagsModal({
           <p className="cz-2fa-modal__desc">还没有标签，可在下方直接新建。</p>
         )}
         <div className="cz-2fa-inline-tag">
-          <input
-            className="cz-2fa-input"
+          <TextField
             value={newName}
             onChange={(e) => setNewName(e.target.value)}
             placeholder="新建标签名…"
@@ -800,9 +864,9 @@ export function EntryTagsModal({
               }
             }}
           />
-          <button type="button" className="cz-2fa-btn" disabled={busy || !newName.trim()} onClick={() => void addInlineTag()}>
+          <Button disabled={busy || !newName.trim()} onClick={() => void addInlineTag()}>
             添加
-          </button>
+          </Button>
         </div>
         <div className="cz-2fa-palette is-compact">
           {TWOFA_TAG_COLORS.map((c) => (
@@ -816,12 +880,6 @@ export function EntryTagsModal({
           ))}
         </div>
         {err && <div className="cz-2fa-err">{err}</div>}
-        <div className="cz-2fa-modal__foot">
-          <button type="button" className="cz-2fa-btn" onClick={onClose}>取消</button>
-          <button type="button" className="cz-2fa-btn is-primary" disabled={busy} onClick={() => void save()}>
-            {busy ? '保存中…' : '保存'}
-          </button>
-        </div>
       </div>
     </ModalShell>
   );
@@ -855,6 +913,7 @@ export function TagManagerModal({
   useEffect(() => {
     if (open) {
       setEditId(null);
+      setNewName('');
       setErr(null);
     }
   }, [open]);
@@ -897,8 +956,17 @@ export function TagManagerModal({
     }
   };
 
+  const dirty = newName.trim().length > 0 || editId !== null;
+
   return (
-    <ModalShell open={open} title="管理标签" onClose={onClose}>
+    <ModalShell
+      open={open}
+      title="管理标签"
+      dismiss="form"
+      guard={dirty ? KEEP_FORM : null}
+      busy={busy}
+      onClose={onClose}
+    >
       <div className="cz-2fa-mform">
         <div className="cz-2fa-tagmgr">
           {tags.length === 0 && <div className="cz-2fa-modal__desc">暂无标签</div>}
@@ -907,8 +975,7 @@ export function TagManagerModal({
             if (editId === t.id) {
               return (
                 <div key={t.id} className="cz-2fa-tagmgr__edit">
-                  <input
-                    className="cz-2fa-input"
+                  <TextField
                     value={editName}
                     onChange={(e) => setEditName(e.target.value)}
                     maxLength={24}
@@ -925,8 +992,8 @@ export function TagManagerModal({
                     ))}
                   </div>
                   <div className="cz-2fa-tagmgr__edit-acts">
-                    <button type="button" className="cz-2fa-btn is-sm" onClick={() => setEditId(null)}>取消</button>
-                    <button type="button" className="cz-2fa-btn is-sm is-primary" disabled={busy} onClick={() => void saveEdit(t)}>保存</button>
+                    <Button size="sm" onClick={() => setEditId(null)}>取消</Button>
+                    <Button size="sm" variant="primary" loading={busy} onClick={() => void saveEdit(t)}>保存</Button>
                   </div>
                 </div>
               );
@@ -958,16 +1025,15 @@ export function TagManagerModal({
         </div>
         <form className="cz-2fa-tagmgr__add" onSubmit={handleCreate}>
           <div className="cz-2fa-inline-tag">
-            <input
-              className="cz-2fa-input"
+            <TextField
               value={newName}
               onChange={(e) => setNewName(e.target.value)}
               placeholder="新建标签…"
               maxLength={24}
             />
-            <button type="submit" className="cz-2fa-btn is-primary" disabled={busy || !newName.trim()}>
+            <Button type="submit" variant="primary" disabled={busy || !newName.trim()}>
               新建
-            </button>
+            </Button>
           </div>
           <div className="cz-2fa-palette is-compact">
             {TWOFA_TAG_COLORS.map((col) => (

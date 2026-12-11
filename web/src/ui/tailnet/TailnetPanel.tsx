@@ -20,6 +20,8 @@ import { api } from '../../core/api';
 import { copyText } from '../../core/browser';
 import { startVisibleInterval } from '../../core/visibility';
 import { Icon } from '../icons/Icon';
+import { Button, Dialog } from '../kit';
+import { hasOpenLayer } from '../sidebar/useDismiss';
 import AccessibilityGuide from './AccessibilityGuide';
 import { inertLeaving, useAlwaysPresence } from '../twofa/motion';
 import './TailnetPanel.css';
@@ -440,6 +442,8 @@ export default function TailnetPanel({
   useEffect(() => {
     if (!open && !inline) return;
     const onDown = (e: MouseEvent) => {
+      // 上层有 Dialog 等弹层时，面板不响应外点关闭
+      if (hasOpenLayer()) return;
       const t = e.target as HTMLElement | null;
       if (!t) return;
       if (menuId && !t.closest('.cz-tn-menu') && !t.closest('.cz-tn-more-btn')) {
@@ -452,10 +456,11 @@ export default function TailnetPanel({
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
+      if (e.defaultPrevented) return;
+      // 批量删除卡等上层 Dialog 开着时，Esc 交给 Dialog 自己处理，不关面板
+      if (hasOpenLayer()) return;
       e.preventDefault();
-      if (batch) {
-        if (batch.phase !== 'run') setBatch(null);
-      } else if (confirmDeleteId) {
+      if (confirmDeleteId) {
         if (busy !== 'delete') setConfirmDeleteId(null);
       } else if (menuId) {
         setMenuId(null);
@@ -479,7 +484,7 @@ export default function TailnetPanel({
       document.removeEventListener('mousedown', onDown);
       document.removeEventListener('keydown', onKey);
     };
-  }, [open, inline, onClose, batch, confirmDeleteId, busy, menuId, renaming, addOpen, credManageOpen, remoteOpen, closeRemote, picking, exitPick]);
+  }, [open, inline, onClose, confirmDeleteId, busy, menuId, renaming, addOpen, credManageOpen, remoteOpen, closeRemote, picking, exitPick]);
 
   const run = useCallback(async (key: string, fn: () => Promise<string | void>, after?: () => Promise<void>) => {
     setBusy(key);
@@ -1521,23 +1526,23 @@ export default function TailnetPanel({
                         </div>
                         <small>移出 tailnet，需重新登录才能加入</small>
                       </div>
-                      <button
+                      <Button
                         ref={cancelDeleteRef}
-                        type="button"
-                        className="cz-tn-btn is-ghost"
+                        size="sm"
+                        variant="ghost"
                         disabled={busy === 'delete'}
                         onClick={() => setConfirmDeleteId(null)}
                       >
                         取消
-                      </button>
-                      <button
-                        type="button"
-                        className="cz-tn-rowc__go"
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="danger"
                         disabled={busy === 'delete'}
                         onClick={() => doDelete(d)}
                       >
                         {busy === 'delete' ? '删除中…' : '删除'}
-                      </button>
+                      </Button>
                     </div>
                   </li>
                 );
@@ -1777,76 +1782,65 @@ export default function TailnetPanel({
 
       {/* 批量删除确认卡 */}
       {batch && (
-        <div
-          className="cz-tn-scrim"
-          onMouseDown={(e) => {
-            if (e.target === e.currentTarget && batch.phase !== 'run') setBatch(null);
-          }}
+        <Dialog
+          title={
+            batch.phase === 'done'
+              ? `已删除 ${batchDoneOk} 台，${batchDoneFail} 台失败`
+              : batch.phase === 'run'
+                ? `正在删除 ${batchDoneOk + batchDoneFail} / ${batch.devices.length}`
+                : `删除 ${batch.devices.length} 台设备？`
+          }
+          label="批量删除设备"
+          size="md"
+          dismiss="form"
+          alert
+          busy={batch.phase === 'run'}
+          onClose={() => setBatch(null)}
+          footer={({ close }) =>
+            batch.phase === 'done' ? (
+              <Button ref={batchFocusRef} data-autofocus onClick={close}>知道了</Button>
+            ) : (
+              <>
+                <Button ref={batchFocusRef} data-autofocus disabled={batch.phase === 'run'} onClick={close}>
+                  取消
+                </Button>
+                <Button
+                  variant="danger"
+                  className="is-solid"
+                  disabled={batch.phase === 'run'}
+                  onClick={() => void runBatchDelete()}
+                >
+                  {batch.phase === 'run' ? '删除中…' : `删除 ${batch.devices.length} 台设备`}
+                </Button>
+              </>
+            )
+          }
         >
-          <div className="cz-tn-card" role="alertdialog" aria-modal="true" aria-label="批量删除设备">
-            <span className="cz-tn-card__ic">
-              <Icon name={batch.phase === 'done' ? 'alert' : 'trash'} size={17} />
-            </span>
-            <div className="cz-tn-card__title">
-              {batch.phase === 'done'
-                ? `已删除 ${batchDoneOk} 台，${batchDoneFail} 台失败`
-                : batch.phase === 'run'
-                  ? `正在删除 ${batchDoneOk + batchDoneFail} / ${batch.devices.length}`
-                  : `删除 ${batch.devices.length} 台设备？`}
-            </div>
-            <div className="cz-tn-card__hint">
-              {batch.phase === 'done'
-                ? '失败的设备仍保持选中，可稍后重试。'
-                : '这些设备会移出 tailnet，需要重新登录才能加入。此操作不可撤销。'}
-            </div>
-            <div className="cz-tn-chips">
-              {batch.devices.map((d) => {
-                const st = batch.status[d.id];
-                return (
-                  <span
-                    key={d.id}
-                    className={st === 'ok' ? 'is-done' : st === 'fail' ? 'is-fail' : undefined}
-                    title={st === 'fail' ? batch.errors[d.id] || '删除失败' : d.ip || undefined}
-                  >
-                    {d.name}
-                  </span>
-                );
-              })}
-            </div>
-            {batch.phase !== 'ask' && (
-              <div className="cz-tn-card__prog">
-                <i style={{ width: `${((batchDoneOk + batchDoneFail) / batch.devices.length) * 100}%` }} />
-              </div>
-            )}
-            <div className="cz-tn-card__btns">
-              {batch.phase === 'done' ? (
-                <button ref={batchFocusRef} type="button" className="cz-tn-btn" onClick={() => setBatch(null)}>
-                  知道了
-                </button>
-              ) : (
-                <>
-                  <button
-                    ref={batchFocusRef}
-                    type="button"
-                    className="cz-tn-btn"
-                    disabled={batch.phase === 'run'}
-                    onClick={() => setBatch(null)}
-                  >
-                    取消
-                  </button>
-                  <button
-                    type="button"
-                    className="cz-tn-btn is-danger-solid"
-                    disabled={batch.phase === 'run'}
-                    onClick={() => void runBatchDelete()}
-                  >
-                    {batch.phase === 'run' ? '删除中…' : `删除 ${batch.devices.length} 台`}
-                  </button>
-                </>
-              )}
-            </div>
+          <p className="ui-dialog__note">
+            {batch.phase === 'done'
+              ? '失败的设备仍保持选中，可稍后重试。'
+              : '这些设备会移出 tailnet，需要重新登录才能加入。此操作无法恢复。'}
+          </p>
+          <div className="cz-tn-chips">
+            {batch.devices.map((d) => {
+              const st = batch.status[d.id];
+              return (
+                <span
+                  key={d.id}
+                  className={st === 'ok' ? 'is-done' : st === 'fail' ? 'is-fail' : undefined}
+                  title={st === 'fail' ? batch.errors[d.id] || '删除失败' : d.ip || undefined}
+                >
+                  {d.name}
+                </span>
+              );
+            })}
           </div>
-        </div>
+          {batch.phase !== 'ask' && (
+            <div className="cz-tn-card__prog">
+              <i style={{ width: `${((batchDoneOk + batchDoneFail) / batch.devices.length) * 100}%` }} />
+            </div>
+          )}
+        </Dialog>
       )}
 
       {toast && (

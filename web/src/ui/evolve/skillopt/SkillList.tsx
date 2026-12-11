@@ -2,7 +2,7 @@
 import { useMemo, useState } from 'react';
 import type { SkillMode, SkillStageKey, SkillStageView, SkillUpstreamInfo } from '@cosyee/shared';
 import { Icon } from '../../icons/Icon';
-import { Button } from '../../kit';
+import { Button, Dialog } from '../../kit';
 import { groupSkillsBySource } from '../../context/skillGrouping';
 import { fmtStageTime, fromUiMode, MODE_TEXT, RECHECK_TEXT, spot, ST_TEXT, STAGE_LIST, toUiMode, type MergedSkill, type UiMode } from './types';
 
@@ -75,7 +75,7 @@ export function SkillList({
 }: SkillListProps) {
   const [selecting, setSelecting] = useState(false);
   const [checked, setChecked] = useState<Set<string>>(() => new Set());
-  const [confirmRemove, setConfirmRemove] = useState(false);
+  const [confirmRemove, setConfirmRemove] = useState<string[] | null>(null);
 
   const groups = useMemo(() => groupSkillsBySource(skills), [skills]);
   const validChecked = useMemo(() => {
@@ -101,7 +101,7 @@ export function SkillList({
   const toggleSelecting = () => {
     setSelecting((v) => !v);
     setChecked(new Set());
-    setConfirmRemove(false);
+    setConfirmRemove(null);
   };
 
   const canSelect = (canBatchMode || canBatchRemove) && skills.length > 0;
@@ -162,7 +162,7 @@ export function SkillList({
                       onSel(s.id);
                       return;
                     }
-                    setConfirmRemove(false);
+                    setConfirmRemove(null);
                     const next = new Set(validChecked);
                     if (ck) next.delete(s.id);
                     else next.add(s.id);
@@ -207,7 +207,9 @@ export function SkillList({
                 className="so-batch__btn is-danger so-batch__rm"
                 disabled={removableNames.length === 0}
                 title={removableNames.length === 0 ? '只有自装 skill 可以移除' : `移除 ${removableNames.length} 个自装 skill`}
-                onClick={() => setConfirmRemove(true)}
+                onClick={() => {
+                  if (removableNames.length > 0) setConfirmRemove(removableNames);
+                }}
               >
                 移除{removableNames.length > 0 ? ` (${removableNames.length})` : ''}
               </button>
@@ -224,7 +226,7 @@ export function SkillList({
                   onClick={() => {
                     onBatchMode(modeNames, fromUiMode(m));
                     setChecked(new Set());
-                    setConfirmRemove(false);
+                    setConfirmRemove(null);
                   }}
                 >
                   <ModeDot mode={m} />
@@ -232,25 +234,6 @@ export function SkillList({
                 </button>
               ))}
             </span>
-          )}
-          {confirmRemove && removableNames.length > 0 && (
-            <div className="so-batch__confirm" role="alertdialog" aria-label="确认移除">
-              <span>移除所选 {removableNames.length} 个自装 skill？目录会移到备份，新会话生效。</span>
-              <div className="so-batch__confirm-acts">
-                <Button size="sm" variant="ghost" onClick={() => setConfirmRemove(false)}>取消</Button>
-                <Button
-                  size="sm"
-                  variant="danger"
-                  onClick={() => {
-                    onBatchRemove(removableNames);
-                    setChecked(new Set());
-                    setConfirmRemove(false);
-                  }}
-                >
-                  确认移除
-                </Button>
-              </div>
-            </div>
           )}
         </div>
       )}
@@ -278,6 +261,34 @@ export function SkillList({
           </button>
           {upstreamWarn && <span className="so-upstream__warn">{upstreamWarn}</span>}
         </div>
+      )}
+
+      {confirmRemove && confirmRemove.length > 0 && (
+        <Dialog
+          title={`移除 ${confirmRemove.length} 个自装 skill？`}
+          size="md"
+          dismiss="form"
+          alert
+          onClose={() => setConfirmRemove(null)}
+          footer={({ close, leave }) => (
+            <>
+              <Button data-autofocus onClick={close}>取消</Button>
+              <Button
+                variant="danger"
+                className="is-solid"
+                onClick={() => {
+                  onBatchRemove(confirmRemove);
+                  setChecked(new Set());
+                  leave();
+                }}
+              >
+                移除 {confirmRemove.length} 个 skill
+              </Button>
+            </>
+          )}
+        >
+          <p className="ui-dialog__text">目录会移到备份，新会话生效。</p>
+        </Dialog>
       )}
     </aside>
   );

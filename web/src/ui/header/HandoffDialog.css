@@ -1,5 +1,4 @@
-/* 「交给新会话」确认框（外壳沿用 .cz-acct-dlg） */
-.cz-handoff { width: min(460px, calc(100vw - 2 * var(--sp-4))); }
+/* 「交给新会话」确认框 */
 .cz-handoff__head { display: flex; flex-direction: column; gap: var(--sp-1); }
 .cz-handoff__desc { margin: 0; font-size: var(--fs-xs); line-height: 1.55; color: var(--text-2); }
 .cz-handoff__from { display: flex; align-items: baseline; gap: var(--sp-2); min-width: 0; margin: 0; font-size: var(--fs-sm); }
@@ -56,5 +55,6 @@
   animation: cz-handoff-pulse 1.6s var(--ease) infinite;
 }
 @keyframes cz-handoff-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
+.cz-handoff__err { margin: 0; font-size: var(--fs-sm); line-height: 1.5; color: var(--danger); }
 @media (prefers-reduced-motion: reduce) { .cz-handoff__pulse { animation: none; } }
 :root[data-motion="reduce"] .cz-handoff__pulse { animation: none; }

@@ -116,10 +116,57 @@ describe('PickerDialog', () => {
   it('Esc / 取消 / 关闭 都返回 []', async () => {
     await open('mixed');
     await act(async () => {
-      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
     });
+    expect(done).toHaveBeenCalledTimes(1);
+    expect(done).toHaveBeenLastCalledWith([]);
+
+    await act(async () => { root.render(<PickerDialog key="b" mode="mixed" title="选择" onDone={done} browse={fakeBrowse} />); });
+    await flush();
     await click(button('取消'));
+    expect(done).toHaveBeenCalledTimes(2);
+    expect(done).toHaveBeenLastCalledWith([]);
+
+    await act(async () => { root.render(<PickerDialog key="c" mode="mixed" title="选择" onDone={done} browse={fakeBrowse} />); });
+    await flush();
     await click(byLabel('关闭'));
     expect(done.mock.calls).toEqual([[[]], [[]], [[]]]);
+  });
+
+  it('未选时点外面直接关；已选时点外面不关、按 Esc 先询问，确认放弃才返回 []', async () => {
+    await open('mixed');
+    await act(async () => {
+      q<HTMLElement>('.ui-dialog__scrim')!.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+    });
+    expect(done).toHaveBeenCalledWith([]);
+
+    done.mockClear();
+    await act(async () => { root.render(<PickerDialog key="picked" mode="mixed" title="选择" onDone={done} browse={fakeBrowse} />); });
+    await flush();
+    await click(byLabel('选择 a.md'));
+    await click(byLabel('选择 b.ts'));
+
+    // 已勾选：点外面不关
+    await act(async () => {
+      q<HTMLElement>('.ui-dialog__scrim')!.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+    });
+    expect(done).not.toHaveBeenCalled();
+
+    // 按 Esc 先在底栏询问
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    });
+    expect(done).not.toHaveBeenCalled();
+    expect(q('.ui-dialog__foot--ask')!.textContent).toContain('已选 2 项还没添加');
+
+    // 点「继续选择」留着
+    await click(button('继续选择'));
+    expect(q('.ui-dialog__foot--ask')).toBeNull();
+    expect(done).not.toHaveBeenCalled();
+
+    // 再点取消 → 点「放弃」才关
+    await click(button('取消'));
+    await click(button('放弃'));
+    expect(done).toHaveBeenCalledWith([]);
   });
 });

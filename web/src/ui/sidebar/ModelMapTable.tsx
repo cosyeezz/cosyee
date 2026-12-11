@@ -3,6 +3,7 @@
 // 自由添加的条目直接作为 --model 的值。空映射 = 不介入（订阅账号与没配映射的 API 账号行为不变）。
 import { useState } from 'react';
 import { type ApiModelMap, type ApiModelTarget, MODEL_ALIASES, type ModelAlias, PRIMARY_MODELS } from '@cosyee/shared';
+import { Button, TextField } from '../kit';
 import { ModelPicker } from './ModelPicker';
 
 /** 别名行的标题与标准显示名 */
@@ -96,22 +97,21 @@ export function ModelMapTable({ value, onChange, options, onFetch, fetching, hin
           </span>
         </div>
         <div className="cz-mmap__actions">
-          <button type="button" className="cz-acct-dlg__btn cz-mmap__btn" disabled={fetching} onClick={onFetch}>
+          <Button size="sm" disabled={fetching} onClick={onFetch}>
             {fetching ? '正在获取…' : '获取模型列表'}
-          </button>
-          <button
-            type="button"
-            className="cz-acct-dlg__btn cz-mmap__btn"
+          </Button>
+          <Button
+            size="sm"
             disabled={!options.length}
             title={options.length ? '给还空着的别名按名称自动挑选模型（已填的不动）' : '先点「获取模型列表」'}
             onClick={autoFill}
           >
             一键设置
-          </button>
+          </Button>
         </div>
       </div>
       {hint && (
-        <p className={`cz-acct-dlg__text cz-mmap__hint ${hintError ? 'cz-acct-dlg__text--error' : 'cz-acct-dlg__text--muted'}`} role="status">
+        <p className={`cz-mmap__hint ${hintError ? 'cz-adlg__error' : 'cz-adlg__note'}`} role="status">
           {hint}
         </p>
       )}
@@ -131,8 +131,8 @@ export function ModelMapTable({ value, onChange, options, onFetch, fetching, hin
             <div key={alias} className="cz-mmap__row" role="group" aria-label={label}>
               <span className="cz-mmap__role">{label}</span>
               <div className="cz-mmap__cell cz-mmap__cell--name" data-label="显示名称">
-                <input
-                  className="cz-acct-dlg__input cz-mmap__input"
+                <TextField
+                  className="cz-mmap__input"
                   value={t?.label ?? ''}
                   maxLength={40}
                   placeholder={label}
@@ -190,8 +190,8 @@ export function ModelMapTable({ value, onChange, options, onFetch, fetching, hin
           // 用下标当 key：id 正在被编辑，拿它当 key 会每敲一个字就重挂、丢焦点
           <div key={i} className="cz-mmap__row cz-mmap__row--extra" role="group" aria-label={e.id}>
             <div className="cz-mmap__cell cz-mmap__cell--name" data-label="显示名称">
-              <input
-                className="cz-acct-dlg__input cz-mmap__input"
+              <TextField
+                className="cz-mmap__input"
                 value={e.label ?? ''}
                 maxLength={40}
                 placeholder={e.id}
@@ -230,9 +230,9 @@ export function ModelMapTable({ value, onChange, options, onFetch, fetching, hin
               onEnter={addExtra}
             />
           </div>
-          <button type="button" className="cz-acct-dlg__btn cz-mmap__btn cz-mmap__add" disabled={!extraDraft.trim()} onClick={addExtra}>
+          <Button size="sm" className="cz-mmap__add" disabled={!extraDraft.trim()} onClick={addExtra}>
             添加
-          </button>
+          </Button>
         </div>
       </div>
     </section>

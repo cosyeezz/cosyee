@@ -546,7 +546,9 @@ describe('管理账号面板', () => {
     expect(d.getAttribute('aria-label')).toBe('添加 Kiro 账号');
     // Kiro 的登录方式（API Key 表单里没有）
     expect([...d.querySelectorAll('[role="radio"]')].some((b) => b.textContent?.includes('AWS Builder ID'))).toBe(true);
-    expect(d.querySelector('[role="radiogroup"][aria-label="添加方式"]')).toBeNull();
+    // 正式添加流程顶部有服务商切换和 Claude 方式切换，且默认选中 Kiro
+    expect(d.querySelector('[aria-label="添加到"]')).not.toBeNull();
+    expect(d.querySelector('[role="radiogroup"][aria-label="添加方式"] [data-method="kiro"]')?.getAttribute('aria-checked')).toBe('true');
   });
 
   it('API 组：卡片副标题是主机名、不取额度；「添加 API Key」直接打开 API 表单并提交 Base URL / 密钥', async () => {
@@ -567,16 +569,16 @@ describe('管理账号面板', () => {
     click(btnIn(section('API'), '添加 API 账号')!);
     await flush();
     const d = dlg()!;
-    // 入口已经定了类型：没有「添加方式」切换
-    expect(d.querySelector('[role="radiogroup"][aria-label="添加方式"]')).toBeNull();
-    // 主字段：备注名 / Base URL / API Key（模型映射表里的输入框都带 cz-mmap__input，排除掉）
-    const inputs = d.querySelectorAll<HTMLInputElement>('.cz-acct-dlg__input:not(.cz-mmap__input)');
+    // 正式添加流程顶部有「添加方式」切换，且默认选中 API Key
+    expect(d.querySelector('[role="radiogroup"][aria-label="添加方式"] [data-method="api"]')?.getAttribute('aria-checked')).toBe('true');
+    // 主字段：备注名 / 标签 / Base URL / API Key（排除模型映射表里的输入框）
+    const inputs = [...d.querySelectorAll<HTMLInputElement>('input')].filter((i) => !i.closest('.cz-mmap'));
     expect(inputs.length).toBe(4);
-    expect(dlgBtn('添加').disabled).toBe(true); // 没填密钥
+    expect(dlgBtn('添加账号').disabled).toBe(true); // 没填密钥
     type(inputs[1], 'https://gw.example.com/');
     type(inputs[2], 'sk-test-123456789');
-    click([...d.querySelectorAll('[role="radio"]')].find((b) => b.textContent === 'Bearer')!);
-    click(dlgBtn('添加'));
+    click([...d.querySelectorAll<HTMLButtonElement>('[aria-label="认证方式"] button')].find((b) => b.textContent?.trim() === 'Bearer')!);
+    click(dlgBtn('添加账号'));
     await flush();
     expect(calls.find((c) => c.url === '/api/accounts/api')?.body).toEqual({
       label: '', baseUrl: 'https://gw.example.com/', apiKey: 'sk-test-123456789', authType: 'authToken', models: null, tag: '',
@@ -596,11 +598,13 @@ describe('管理账号面板', () => {
     const d = dlg()!;
     expect(d.textContent).toContain('修改 API 账号：代理');
     expect(d.querySelector('[role="radiogroup"][aria-label="添加方式"]')).toBeNull();
-    const inputs = d.querySelectorAll<HTMLInputElement>('.cz-acct-dlg__input:not(.cz-mmap__input)');
+    expect(d.querySelector('[aria-label="添加到"]')).toBeNull();
+    const inputs = [...d.querySelectorAll<HTMLInputElement>('input')].filter((i) => !i.closest('.cz-mmap'));
     expect(inputs[1].value).toBe('https://proxy.example.com/v1');
     expect(inputs[2].placeholder).toContain('…3456');
-    click(dlgBtn('保存'));
+    click(dlgBtn('保存修改'));
     await flush();
+    await act(async () => { await new Promise((r) => setTimeout(r, 350)); });
     // 该账号没配映射，映射表也没动过 → models: null（显式清空，服务端规范化后仍是「没有映射」）
     expect(calls.find((c) => c.url === '/api/accounts/api')?.body).toEqual({
       id: 'a2', label: '代理', baseUrl: 'https://proxy.example.com/v1', authType: 'authToken', models: null, tag: '',
@@ -609,7 +613,7 @@ describe('管理账号面板', () => {
     expect(manager()).not.toBeNull();
   });
 
-  it('改名：Esc 只取消改名不关面板，Enter 保存；移除走行内确认（Esc 只收起确认）', async () => {
+  it('改名：Esc 只取消改名不关面板，Enter 保存；移除走居中确认卡（Esc 只收起确认）', async () => {
     let accts = [entry({}), entry({ id: 'a1', label: '工作', name: 'Bob', active: false, isDefault: false })];
     routes = {
       'GET /api/accounts': () => ({ body: list(accts) }),
@@ -640,17 +644,18 @@ describe('管理账号面板', () => {
     expect(calls.find((c) => c.url === '/api/accounts/label')?.body).toEqual({ id: 'a1', label: '团队' });
     expect(cardOf('Claude 订阅', 'Bob')!.querySelector('.cz-am-sub')?.textContent).toBe('团队');
 
-    // 移除：菜单里点「移除」只是在行内弹出确认，不会直接删；Esc 只收起确认
+    // 移除：菜单里点「移除」只弹出居中确认卡，不会直接删；Esc 只收起确认
+    const card = () => document.querySelector('[role="alertdialog"]');
     await rowAct(cardOf('Claude 订阅', 'Bob')!, '移除');
-    expect(cardOf('Claude 订阅', 'Bob')!.querySelector('.cz-am-confirm')?.textContent).toContain('移除账号「Bob」？');
+    expect(card()?.textContent).toContain('移除账号「Bob」？');
     expect(calls.some((c) => c.url === '/api/accounts/remove')).toBe(false);
     press(document, 'Escape');
     await flush();
-    expect(cardOf('Claude 订阅', 'Bob')!.querySelector('.cz-am-confirm')).toBeNull();
+    expect(card()).toBeNull();
     expect(manager()).not.toBeNull();
 
     await rowAct(cardOf('Claude 订阅', 'Bob')!, '移除');
-    click(btnIn(cardOf('Claude 订阅', 'Bob')!.querySelector('.cz-am-confirm'), '移除')!);
+    click(btnIn(card(), '移除账号')!);
     await flush();
     expect(calls.find((c) => c.url === '/api/accounts/remove')?.body).toEqual({ id: 'a1' });
     expect(cardOf('Claude 订阅', 'Bob')).toBeUndefined();
@@ -680,7 +685,7 @@ describe('Antigravity 多账号', () => {
   const agyList = (l: AgyAccountEntry[], installed = true, login: AccountLogin | null = null): AgyAccountList => ({
     installed, list: l, login,
   });
-  const dlgInput = () => dlg()!.querySelector<HTMLInputElement>('.cz-acct-dlg__input')!;
+  const dlgInput = () => dlg()!.querySelector<HTMLInputElement>('input')!;
 
   it('agyTitle / agySubtitle：没备注名用邮箱当标题，都没有时兜底「Antigravity 账号」，任务数缩短为「N 个执行中」', () => {
     expect(agyTitle(agyEntry({}))).toBe('main@example.com');
@@ -939,10 +944,11 @@ describe('Antigravity 多账号', () => {
       await openManager();
       click(btnIn(section('Antigravity'), '登录 Antigravity')!);
       await flush();
-      // 入口已经定了类型：没有「添加到」切换
-      expect(dlg()!.querySelector('[role="radiogroup"][aria-label="添加到"]')).toBeNull();
+      // 正式添加流程顶部有「添加到」服务商切换，且默认选中 Antigravity
+      const agyTarget = [...dlg()!.querySelectorAll<HTMLButtonElement>('[aria-label="添加到"] button')].find((b) => b.textContent?.trim() === 'Antigravity')!;
+      expect(agyTarget.getAttribute('data-state')).toBe('on');
       type(dlgInput(), '副号');
-      click(dlgBtn('登录'));
+      click(dlgBtn('获取登录链接'));
       await flush();
       expect(calls.find((c) => c.url === '/api/agy-accounts/login')?.body).toEqual({ label: '副号' });
       expect(dlg()!.querySelector('a')?.getAttribute('href')).toBe('https://accounts.google.com/mock?s=1');
@@ -970,15 +976,19 @@ describe('Antigravity 多账号', () => {
       expect(submitCount).toBe(2);
       expect(dlg()!.textContent).toContain('登录成功');
       click(dlgBtn('用于新的委派任务'));
+      await act(async () => { vi.advanceTimersByTime(500); });
       await flush();
       expect(calls.find((c) => c.url === '/api/agy-accounts/switch')?.body).toEqual({ id: 'agy-new' });
 
-      // 取消登录流程
+      // 取消登录流程：先询问，点「中断登录」才调用 cancel
       click(btnIn(section('Antigravity'), '登录 Antigravity')!);
       await flush();
-      click(dlgBtn('登录'));
+      click(dlgBtn('获取登录链接'));
       await flush();
-      click(dlgBtn('取消'));
+      click(dlgBtn('取消登录'));
+      expect(calls.some((c) => c.url === '/api/agy-accounts/login/L3/cancel')).toBe(false);
+      click(dlgBtn('中断登录'));
+      await act(async () => { vi.advanceTimersByTime(500); });
       await flush();
       expect(calls.some((c) => c.url === '/api/agy-accounts/login/L3/cancel')).toBe(true);
       expect(manager()).not.toBeNull();
@@ -1008,7 +1018,7 @@ describe('Antigravity 多账号', () => {
       await openManager();
       click(btnIn(section('Antigravity'), '登录 Antigravity')!);
       await flush();
-      click(dlgBtn('登录'));
+      click(dlgBtn('获取登录链接'));
       await flush();
 
       type(dlgInput(), 'bad');
@@ -1064,23 +1074,28 @@ describe('Antigravity 多账号', () => {
     };
     try {
       await openManager();
-      // 有进行中的登录：「登录 Antigravity」接续它
+      // 有进行中的登录：「登录 Antigravity」接续它（不显示服务商切换）
       click(btnIn(section('Antigravity'), '登录 Antigravity')!);
       await flush();
-      expect(dlg()!.querySelector('.cz-acct-dlg__title')?.textContent).toBe('重新登录：备用账号');
+      expect(dlg()!.getAttribute('aria-label')).toBe('重新登录：备用账号');
+      expect(dlg()!.querySelector('[aria-label="添加到"]')).toBeNull();
       await act(async () => { vi.advanceTimersByTime(1000); });
       await flush();
       click(dlgBtn('重新获取登录链接'));
       await flush();
       expect(calls.filter((c) => c.url === '/api/agy-accounts/login').at(-1)?.body).toEqual({ accountId: 'a2' });
-      click(dlgBtn('取消'));
+      click(dlgBtn('取消登录'));
+      click(dlgBtn('中断登录'));
+      await act(async () => { vi.advanceTimersByTime(500); });
       await flush();
 
       click(btnIn(cardOf('Antigravity', '三号'), '重新登录')!);
       await flush();
       expect(dlg()!.textContent).toContain('已有另一个登录正在进行');
+      expect(dlg()!.querySelector('[aria-label="添加到"]')).toBeNull();
       const cancelBefore = calls.filter((c) => c.url.endsWith('/cancel')).length;
       click(dlgBtn('取消'));
+      await act(async () => { vi.advanceTimersByTime(500); });
       await flush();
       expect(dlg()).toBeNull();
       expect(manager()).not.toBeNull();
@@ -1088,6 +1103,33 @@ describe('Antigravity 多账号', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('正式添加流程切换服务商：切换后弹窗正确且 enter 不重播，重新登录不显示切换条', async () => {
+    routes = {
+      'GET /api/accounts': () => ({ body: list([entry({})]) }),
+      'GET /api/agy-accounts': () => ({ body: agyList([agyEntry({})]) }),
+    };
+    await openManager();
+    click(btnIn(section('Antigravity'), '登录 Antigravity')!);
+    await flush();
+    expect(dlg()!.getAttribute('aria-label')).toBe('添加 Antigravity 账号');
+    // 首次打开：不带 cz-adlg__swap
+    expect(dlg()!.querySelector('.cz-adlg__swap')).toBeNull();
+    // 切到 Claude：切换成 Claude 登录弹窗且带 cz-adlg__swap（enter={false}）
+    const claudeBtn = [...dlg()!.querySelectorAll<HTMLButtonElement>('[aria-label="添加到"] button')]
+      .find((b) => b.textContent?.trim() === 'Claude')!;
+    click(claudeBtn);
+    await flush();
+    expect(dlg()!.getAttribute('aria-label')).toBe('添加账号');
+    expect(dlg()!.querySelector('.cz-adlg__swap')).not.toBeNull();
+    // 切回 Antigravity：同样 enter={false}
+    const agyBtn = [...dlg()!.querySelectorAll<HTMLButtonElement>('[aria-label="添加到"] button')]
+      .find((b) => b.textContent?.trim() === 'Antigravity')!;
+    click(agyBtn);
+    await flush();
+    expect(dlg()!.getAttribute('aria-label')).toBe('添加 Antigravity 账号');
+    expect(dlg()!.querySelector('.cz-adlg__swap')).not.toBeNull();
   });
 });
 
@@ -1945,7 +1987,7 @@ describe('管理账号：行「⋯」菜单开着时点别处', () => {
     await rowAct(row, '移除');
     await flush();
 
-    const confirm = row.querySelector('.cz-am-confirm')!;
+    const confirm = document.querySelector('[role="alertdialog"]')!;
     expect(confirm).not.toBeNull();
     expect(confirm.textContent).toContain('只从 Cosyee 中移除，不会删除或修改本机登录凭据');
     expect(confirm.textContent).toContain('2 个会话或委派正在执行，移除会中断它们');

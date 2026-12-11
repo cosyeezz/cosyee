@@ -1,62 +1,25 @@
 /* 网页版选择窗口（远程连接时代替系统对话框） */
 .cz-pick__scrim {
-  position: fixed;
-  inset: 0;
   z-index: 108; /* 高过自我优化面板（105）：面板右栏的输入框也会打开它 */
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: var(--scrim);
-  -webkit-backdrop-filter: blur(6px) saturate(1.2);
-  backdrop-filter: blur(6px) saturate(1.2);
 }
 .cz-pick {
-  width: min(560px, calc(100vw - 2 * var(--sp-4)));
   height: min(600px, calc(100dvh - 2 * var(--sp-4)));
-  border: 1px solid var(--border-strong);
-  border-radius: var(--r-lg);
-  background: var(--mat-pop);
-  -webkit-backdrop-filter: var(--mat-blur);
-  backdrop-filter: var(--mat-blur);
-  box-shadow: var(--mat-hi), var(--shadow);
-  color: var(--text);
-  display: flex;
-  flex-direction: column;
+}
+.cz-pick .ui-dialog__body {
+  padding: 0;
+  gap: 0;
   overflow: hidden;
 }
-.cz-pick__head { display: flex; align-items: center; gap: var(--sp-2); padding: var(--sp-3) var(--sp-3) 0 var(--sp-4); }
-.cz-pick__title { flex: 1 1 auto; font-size: var(--fs-lg); font-weight: 600; }
-.cz-pick__bar { display: flex; align-items: center; gap: var(--sp-2); padding: var(--sp-3) var(--sp-4); border-bottom: 1px solid var(--border); }
-.cz-pick__icon {
-  flex: none;
-  width: 32px;
-  height: 32px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  border: 0;
-  border-radius: var(--r-sm);
-  background: transparent;
-  color: var(--text-2);
-  cursor: pointer;
+.cz-pick .ui-dialog__body > .cz-pick__list {
+  flex: 1 1 auto;
 }
-.cz-pick__icon:hover:not(:disabled) { background: var(--bg-hover); color: var(--text); }
-.cz-pick__icon:disabled { opacity: .4; cursor: default; }
-.cz-pick__roots,
-.cz-pick__path {
-  height: 32px;
-  border: 1px solid var(--border-strong);
-  border-radius: var(--r-sm);
-  background: var(--bg-input);
-  color: var(--text);
-  font: inherit;
-  font-size: var(--fs-sm);
-  outline: none;
+.cz-pick .ui-dialog__foot {
+  padding-top: var(--sp-3);
+  border-top: 1px solid var(--border);
 }
-.cz-pick__roots { flex: none; padding: 0 var(--sp-1); }
-.cz-pick__path { flex: 1 1 0; min-width: 0; padding: 0 var(--sp-2); font-family: var(--font-mono); }
-.cz-pick__roots:focus,
-.cz-pick__path:focus { border-color: var(--field-focus-border); }
+
+.cz-pick__bar { display: flex; align-items: center; gap: var(--sp-2); padding: var(--sp-2) var(--sp-4) var(--sp-3); border-bottom: 1px solid var(--border); }
+.cz-pick__path { flex: 1 1 0; min-width: 0; font-family: var(--font-mono); }
 
 .cz-pick__list { flex: 1 1 auto; min-height: 0; margin: 0; padding: var(--sp-1) var(--sp-2); list-style: none; overflow: auto; }
 .cz-pick__row { display: flex; align-items: center; gap: var(--sp-1); padding-left: var(--sp-2); border-radius: var(--r-sm); }
@@ -66,7 +29,7 @@
 .cz-pick__entry {
   flex: 1 1 auto;
   min-width: 0;
-  height: 36px;
+  height: var(--ctl-xl);
   display: flex;
   align-items: center;
   gap: var(--sp-2);
@@ -83,24 +46,8 @@
 .cz-pick__state { padding: var(--sp-3) var(--sp-2); font-size: var(--fs-sm); color: var(--text-3); }
 .cz-pick__state--error { color: var(--danger); }
 
-.cz-pick__foot { display: flex; align-items: center; gap: var(--sp-2); padding: var(--sp-3) var(--sp-4); border-top: 1px solid var(--border); }
 .cz-pick__count { flex: 1 1 auto; min-width: 0; font-size: var(--fs-xs); color: var(--text-3); }
-.cz-pick__btn {
-  flex: none;
-  height: 32px;
-  padding: 0 var(--sp-3);
-  border: 1px solid var(--border-strong);
-  border-radius: var(--r-sm);
-  background: transparent;
-  color: var(--text);
-  font-size: var(--fs-sm);
-  cursor: pointer;
-}
-.cz-pick__btn:hover:not(:disabled) { background: var(--bg-hover); }
-.cz-pick__btn:disabled { opacity: .5; cursor: not-allowed; }
 @media (pointer: coarse), (max-width: 600px) {
   .cz-pick { --picker-touch-target: 44px; }
-  .cz-pick button, .cz-pick__path { min-height: var(--picker-touch-target); min-width: var(--picker-touch-target); }
+  .cz-pick .cz-pick__entry, .cz-pick__path { min-height: var(--picker-touch-target); }
 }
-.cz-pick__btn--primary { border-color: var(--border-strong); background: var(--bg-elev); color: var(--text); }
-.cz-pick__btn--primary:hover:not(:disabled) { background: var(--bg-hover); color: var(--text); }

@@ -1,15 +1,15 @@
 // 添加 OpenAI Codex 账号 / 重新登录：支持三种方式（设备码登录 / 浏览器登录 / API Key）。
 // 默认方式根据是否远程访问（bootstrap.remote）决定：远程默认设备码，本机默认浏览器登录。
 // API Key 提交后立即清空本地 state；设备码与浏览器登录轮询进度，瞬时错误继续重试，404 停止并转失败态。
-// 只有点「取消」才会终止登录；重新打开可接续进行中的登录。所有关闭出口走 useMorph 的 requestClose。
+// 只有用户确认放弃（onDiscard）才会终止登录；重新打开可接续进行中的登录。
 import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
-import { createPortal } from 'react-dom';
 import type { AccountLogin, CodexLoginMethod } from '@cosyee/shared';
 import { api, ApiError } from '../../core/api';
-import { Icon } from '../icons/Icon';
-import { useMorph } from '../motion/morph';
-import { useFocusTrap } from './useFocusTrap';
+import { Button, Dialog, TextField, type DialogHandle } from '../kit';
+import { DeviceCodeBlock, DialogError, KEEP_FORM, KEEP_LOGIN, LoginLead } from './accountDialogParts';
+import { Field } from './Field';
 import { LoginLinkActions } from './LoginLinkActions';
+import { MethodList, type MethodItem } from './MethodList';
 
 export interface CodexAccountDialogProps {
   /** 重新登录的账号；不传 = 添加新账号 */
@@ -34,43 +34,15 @@ const msg = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const pending = (l: AccountLogin | null | undefined): boolean =>
   !!l && (l.status === 'starting' || l.status === 'waiting');
 
-const METHODS: { value: CodexLoginMethod; label: string; desc: string }[] = [
+const METHODS: readonly MethodItem<CodexLoginMethod>[] = [
   { value: 'deviceAuth', label: '设备码登录', desc: '在任意设备的浏览器打开链接并输入验证码，适合远程访问' },
   { value: 'chatgpt', label: '浏览器登录', desc: '在本机浏览器用 ChatGPT 账号完成 OAuth 授权' },
   { value: 'apiKey', label: 'API Key', desc: '使用 OpenAI API Key 按量计费' },
 ];
 
-async function copyText(text: string): Promise<boolean> {
-  try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch { /* 降级 */ }
-  try {
-    const ta = document.createElement('textarea');
-    ta.value = text;
-    ta.style.position = 'fixed';
-    ta.style.opacity = '0';
-    document.body.appendChild(ta);
-    ta.select();
-    const ok = document.execCommand('copy');
-    ta.remove();
-    return ok;
-  } catch {
-    return false;
-  }
-}
-
 export function CodexAccountDialog({
   relogin, resume, remote = false, onClose, onDone, onSwitch, targetSeg, enter,
 }: CodexAccountDialogProps) {
-  const scrimRef = useRef<HTMLDivElement>(null);
-  const panelRef = useRef<HTMLDivElement>(null);
-  const { requestClose } = useMorph(panelRef, { scrimRef, restoreFocus: true, enter });
-  useFocusTrap(panelRef);
-  const close = (fn: () => void = onClose) => requestClose(fn);
-
   const reloginId = relogin?.id ?? (resume && pending(resume) && resume.accountId ? resume.accountId : null);
   const reloginTitle = relogin?.title ?? reloginId;
 
@@ -81,15 +53,9 @@ export function CodexAccountDialog({
   const [error, setError] = useState<string | null>(null);
   const [pollError, setPollError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [copiedCode, setCopiedCode] = useState(false);
   const [pollTick, setPollTick] = useState(0);
 
   const doneFired = useRef(false);
-  const codeCopyTimer = useRef<number | undefined>(undefined);
-
-  useEffect(() => () => {
-    window.clearTimeout(codeCopyTimer.current);
-  }, []);
 
   // 轮询进度：瞬时网络错误后继续按间隔重试，恢复后清掉 pollError；404 停止并进入失败态
   useEffect(() => {
@@ -153,31 +119,8 @@ export function CodexAccountDialog({
     }
   };
 
-  const cancel = () => {
+  const onDiscard = () => {
     if (login && pending(login)) void api.cancelCodexLogin(login.loginId).catch(() => {});
-    close();
-  };
-
-  const onCopyCode = async () => {
-    if (!login?.userCode) return;
-    if (await copyText(login.userCode)) {
-      setCopiedCode(true);
-      window.clearTimeout(codeCopyTimer.current);
-      codeCopyTimer.current = window.setTimeout(() => setCopiedCode(false), 1800);
-    }
-  };
-
-  const onMethodKeyDown = (e: KeyboardEvent<HTMLButtonElement>) => {
-    const dir = e.key === 'ArrowDown' || e.key === 'ArrowRight' ? 1
-      : e.key === 'ArrowUp' || e.key === 'ArrowLeft' ? -1
-      : 0;
-    if (!dir) return;
-    e.preventDefault();
-    const cur = METHODS.findIndex((m) => m.value === method);
-    const next = METHODS[(cur + dir + METHODS.length) % METHODS.length]!;
-    setMethod(next.value);
-    const btn = e.currentTarget.parentElement?.querySelector<HTMLButtonElement>(`[data-method="${next.value}"]`);
-    btn?.focus();
   };
 
   const onEnter = (e: KeyboardEvent) => {
@@ -185,179 +128,142 @@ export function CodexAccountDialog({
   };
 
   const title = reloginTitle ? `重新登录 Codex：${reloginTitle}` : '添加 Codex 账号';
+  const guard = pending(login) ? KEEP_LOGIN : !login && (label.trim() !== '' || apiKey !== '') ? KEEP_FORM : null;
+
   let body: ReactNode;
-  let buttons: ReactNode;
+  let renderFooter: (d: DialogHandle) => ReactNode;
 
   if (!login) {
     const submitLabel = busy
       ? '正在提交…'
       : method === 'apiKey'
-        ? (reloginId ? '保存' : '添加')
-        : '登录';
+        ? (reloginId ? '保存修改' : '添加账号')
+        : method === 'deviceAuth'
+          ? '获取设备码'
+          : '打开浏览器登录';
     body = (
       <>
         {!reloginId && targetSeg}
-        <div className={`cz-acct-dlg__pane${enter === false ? ' cz-acct-dlg__swap' : ''}`}>
-          <div className="cz-acct-dlg__field">
-            <span>登录方式</span>
-            <div className="cz-kiro-methods" role="radiogroup" aria-label="登录方式">
-              {METHODS.map((m) => {
-                const checked = method === m.value;
-                return (
-                  <button
-                    key={m.value}
-                    type="button"
-                    role="radio"
-                    data-method={m.value}
-                    aria-checked={checked}
-                    className={`cz-kiro-method${checked ? ' is-on' : ''}`}
-                    onClick={() => {
-                      setMethod(m.value);
-                      if (error) setError(null);
-                    }}
-                    onKeyDown={onMethodKeyDown}
-                  >
-                    <span className="cz-kiro-method__head">
-                      <span className="cz-kiro-method__label">{m.label}</span>
-                    </span>
-                    <span className="cz-kiro-method__desc">{m.desc}</span>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
+        <div className={`cz-adlg__pane${enter === false ? ' cz-adlg__swap' : ''}`}>
+          <MethodList
+            items={METHODS}
+            value={method}
+            onChange={(m) => {
+              setMethod(m);
+              if (error) setError(null);
+            }}
+          />
 
           {method === 'chatgpt' && remote && (
-            <div className="cz-kiro-warn" role="note">
+            <div className="cz-adlg__warn" role="note">
               需在运行 Cosyee 的电脑上打开浏览器完成回调（127.0.0.1:1455）；远程设备建议改用「设备码登录」。
             </div>
           )}
 
-          {!reloginId && (
-            <label className="cz-acct-dlg__field">
-              <span>备注名（可选）</span>
-              <input
-                className="cz-acct-dlg__input"
-                value={label}
-                maxLength={40}
-                placeholder="例如：工作 / 个人"
-                onChange={(e) => setLabel(e.target.value)}
-                onKeyDown={onEnter}
-              />
-            </label>
-          )}
+          <div className="cz-adlg__fields">
+            {method === 'apiKey' && (
+              <Field label="OpenAI API Key">
+                <TextField
+                  data-autofocus
+                  type="password"
+                  value={apiKey}
+                  maxLength={1000}
+                  placeholder="sk-…"
+                  autoComplete="off"
+                  spellCheck={false}
+                  onChange={(e) => {
+                    setApiKey(e.target.value);
+                    if (error) setError(null);
+                  }}
+                  onKeyDown={onEnter}
+                />
+              </Field>
+            )}
 
-          {method === 'apiKey' && (
-            <label className="cz-acct-dlg__field">
-              <span>OpenAI API Key</span>
-              <input
-                className="cz-acct-dlg__input"
-                type="password"
-                value={apiKey}
-                maxLength={1000}
-                placeholder="sk-…"
-                autoComplete="off"
-                spellCheck={false}
-                onChange={(e) => {
-                  setApiKey(e.target.value);
-                  if (error) setError(null);
-                }}
-                onKeyDown={onEnter}
-              />
-            </label>
-          )}
+            {!reloginId && (
+              <Field label="备注名（可选）">
+                <TextField
+                  data-autofocus={method !== 'apiKey' ? true : undefined}
+                  value={label}
+                  maxLength={40}
+                  placeholder="例如：工作 / 个人"
+                  onChange={(e) => setLabel(e.target.value)}
+                  onKeyDown={onEnter}
+                />
+              </Field>
+            )}
+          </div>
         </div>
       </>
     );
-    buttons = (
+    renderFooter = ({ close }) => (
       <>
-        <button type="button" className="cz-acct-dlg__btn" onClick={cancel}>取消</button>
-        <button
-          type="button"
-          className="cz-acct-dlg__btn cz-acct-dlg__btn--primary"
-          disabled={!canSubmit}
-          onClick={() => void start()}
-        >
+        <Button disabled={busy} onClick={close}>取消</Button>
+        <Button variant="primary" disabled={!canSubmit} onClick={() => void start()}>
           {submitLabel}
-        </button>
+        </Button>
       </>
     );
   } else if (pending(login)) {
     const isDevice = login.method === 'deviceAuth' || !!login.userCode;
     body = login.status === 'starting' ? (
-      <p className="cz-acct-dlg__text">正在启动登录…</p>
+      <LoginLead>正在启动登录…</LoginLead>
     ) : isDevice ? (
-      <div className="cz-agy-steps">
-        {login.userCode && (
-          <div className="cz-agy-step">
-            <div className="cz-agy-step__head">验证码</div>
-            <div className="cz-kiro-code">
-              <code className="cz-kiro-code__val">{login.userCode}</code>
-              <button type="button" className="cz-acct-dlg__btn cz-agy-step__copy" onClick={() => void onCopyCode()}>
-                <Icon name={copiedCode ? 'check' : 'copy'} size={14} />
-                <span>{copiedCode ? '已复制' : '复制验证码'}</span>
-              </button>
-            </div>
-          </div>
-        )}
-        <div className="cz-agy-step">
-          <p className="cz-acct-dlg__text">
+      <div className="cz-adlg__steps">
+        <LoginLead>等你在浏览器里输入验证码完成授权</LoginLead>
+        {login.userCode && <DeviceCodeBlock code={login.userCode} />}
+        <div className="cz-adlg__step">
+          <p className="cz-adlg__text">
             请在任意设备的浏览器打开验证页并输入上方验证码，授权完成后此窗口会自动更新。
           </p>
-          {login.url && (
-            <LoginLinkActions url={login.url} />
-          )}
-          <p className="cz-acct-dlg__text cz-acct-dlg__text--muted">
+          {login.url && <LoginLinkActions url={login.url} />}
+          <p className="cz-adlg__note">
             若提示未开启设备码登录，请在 ChatGPT 设置 → 安全 中开启。
           </p>
         </div>
       </div>
     ) : (
-      <div className="cz-agy-steps">
-        <div className="cz-agy-step">
-          <div className="cz-agy-step__head">在浏览器完成 ChatGPT 授权</div>
+      <div className="cz-adlg__steps">
+        <LoginLead>等你在浏览器里完成 ChatGPT 授权</LoginLead>
+        <div className="cz-adlg__step">
           {remote && (
-            <div className="cz-kiro-warn" role="note">
+            <div className="cz-adlg__warn" role="note">
               需在运行 Cosyee 的电脑上打开下方链接（回调地址 127.0.0.1:1455）。
             </div>
           )}
-          <p className="cz-acct-dlg__text">
+          <p className="cz-adlg__text">
             {remote
               ? '请复制链接到运行 Cosyee 的电脑上打开并完成登录，授权完成后此窗口会自动更新。'
               : '请在浏览器中打开下方链接完成登录，授权完成后此窗口会自动更新。'}
           </p>
-          {login.url && (
-            <LoginLinkActions url={login.url} />
-          )}
+          {login.url && <LoginLinkActions url={login.url} />}
         </div>
       </div>
     );
-    buttons = <button type="button" className="cz-acct-dlg__btn" onClick={cancel}>取消</button>;
+    renderFooter = ({ close }) => <Button disabled={busy} onClick={close}>取消登录</Button>;
   } else if (login.status === 'done') {
-    body = <p className="cz-acct-dlg__text">登录成功。</p>;
+    body = <p className="cz-adlg__text">登录成功。</p>;
     const id = login.accountId;
-    buttons = relogin?.active || !id ? (
-      <button type="button" className="cz-acct-dlg__btn cz-acct-dlg__btn--primary" onClick={() => close()}>完成</button>
-    ) : (
-      <>
-        <button type="button" className="cz-acct-dlg__btn" onClick={() => close()}>完成</button>
-        <button type="button" className="cz-acct-dlg__btn cz-acct-dlg__btn--primary" onClick={() => close(() => onSwitch(id))}>
-          用于新的委派任务
-        </button>
-      </>
+    renderFooter = ({ leave }) => (
+      relogin?.active || !id ? (
+        <Button variant="primary" data-autofocus onClick={() => leave()}>完成</Button>
+      ) : (
+        <>
+          <Button onClick={() => leave()}>完成</Button>
+          <Button variant="primary" data-autofocus onClick={() => leave(() => onSwitch(id))}>
+            用于新的委派任务
+          </Button>
+        </>
+      )
     );
   } else {
-    body = (
-      <p className="cz-acct-dlg__text cz-acct-dlg__text--error" role="alert">
-        登录失败：{login.error ?? '未知原因'}
-      </p>
-    );
-    buttons = (
+    body = <DialogError>登录失败：{login.error ?? '未知原因'}</DialogError>;
+    renderFooter = ({ leave }) => (
       <>
-        <button type="button" className="cz-acct-dlg__btn" onClick={() => close()}>关闭</button>
-        <button
-          type="button"
-          className="cz-acct-dlg__btn cz-acct-dlg__btn--primary"
+        <Button onClick={() => leave()}>关闭</Button>
+        <Button
+          variant="primary"
+          data-autofocus
           disabled={busy}
           onClick={() => {
             setError(null);
@@ -366,21 +272,26 @@ export function CodexAccountDialog({
           }}
         >
           重试
-        </button>
+        </Button>
       </>
     );
   }
 
-  return createPortal(
-    <div ref={scrimRef} className="cz-acct-dlg__scrim cz-modal-scrim">
-      <div ref={panelRef} className="cz-acct-dlg cz-modal" role="dialog" aria-modal="true" aria-label={title}>
-        <div className="cz-acct-dlg__title">{title}</div>
-        {body}
-        {error && <p className="cz-acct-dlg__text cz-acct-dlg__text--error" role="alert">{error}</p>}
-        {pollError && <p className="cz-acct-dlg__text cz-acct-dlg__text--error" role="status">读取登录进度失败：{pollError}</p>}
-        <div className="cz-acct-dlg__btns">{buttons}</div>
-      </div>
-    </div>,
-    document.body,
+  return (
+    <Dialog
+      title={title}
+      size="lg"
+      dismiss="form"
+      guard={guard}
+      onDiscard={onDiscard}
+      busy={busy}
+      enter={enter}
+      onClose={onClose}
+      footer={renderFooter}
+    >
+      {body}
+      {error && <DialogError>{error}</DialogError>}
+      {pollError && <DialogError role="status">读取登录进度失败：{pollError}</DialogError>}
+    </Dialog>
   );
 }
