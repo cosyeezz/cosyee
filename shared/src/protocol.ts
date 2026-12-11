@@ -2059,7 +2059,6 @@ export type PendingPrompt =
       /** 是否已暂停倒计时 */
       held?: boolean;
     }
-  | { kind: 'enterPlan'; id: string; toolUseId?: string; reason?: string; at: number; stale?: boolean }
   | {
       kind: 'intent';
       id: string;
@@ -2080,9 +2079,6 @@ export type PendingPrompt =
  * - skip：不回答（拒绝这次提问，模型自行继续）
  * - approve：批准计划，后端随即把会话切到 auto 模式
  * - revise：不批准，带上修改意见，模型留在计划模式继续完善
- * - enterPlan：确认进入计划模式，放行 EnterPlanMode 并把会话切到 plan 模式
- * - declinePlan：暂不进入计划模式，拒绝 EnterPlanMode，模型继续用普通文字讨论；
- *   feedback = 确认卡待处理时用户在主输入框里发的话（还要继续讨论的内容），可带 `@"路径"`
  * - intentConfirm：确认意图理解，继续执行
  * - intentCorrect：纠正意图理解，附纠正内容，并自动记一条讨论定稿
  */
@@ -2091,8 +2087,6 @@ export type PromptReply =
   | { kind: 'skip' }
   | { kind: 'approve' }
   | { kind: 'revise'; feedback: string }
-  | { kind: 'enterPlan' }
-  | { kind: 'declinePlan'; feedback?: string }
   | { kind: 'intentConfirm' }
   | { kind: 'intentCorrect'; text: string };
 

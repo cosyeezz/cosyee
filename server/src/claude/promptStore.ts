@@ -7,7 +7,7 @@ import type { AskQuestion, PendingPrompt } from '@cosyee/shared';
 import { isSafeId } from '../paths.js';
 import { writeJsonAtomicSync } from '../state.js';
 
-export type PersistedPromptKind = 'plan' | 'question' | 'enterPlan';
+export type PersistedPromptKind = 'plan' | 'question';
 
 export interface PersistedPrompt {
   id: string;
@@ -23,16 +23,7 @@ export interface PersistedPromptState {
   notes: string[];
 }
 
-const VALID_KINDS: readonly PersistedPromptKind[] = ['plan', 'question', 'enterPlan'];
-
-/** 从 EnterPlanMode 工具输入提取给用户看的说明文字（没有或为空则返回 undefined） */
-export function extractEnterPlanReason(input: Record<string, unknown>): string | undefined {
-  for (const key of ['reason', 'description', 'message'] as const) {
-    const v = input[key];
-    if (typeof v === 'string' && v.trim()) return v.trim();
-  }
-  return undefined;
-}
+const VALID_KINDS: readonly PersistedPromptKind[] = ['plan', 'question'];
 
 /** AskUserQuestion 的 questions 输入清洗：只留字符串 / 布尔字段，丢弃畸形项 */
 export function sanitizeQuestions(raw: unknown[]): AskQuestion[] {
@@ -116,17 +107,6 @@ export function toPendingPrompt(p: PersistedPrompt, opts?: { stale?: boolean }):
       id: p.id,
       ...toolUseId,
       questions,
-      at: p.createdAt,
-      ...stale,
-    };
-  }
-  if (p.kind === 'enterPlan') {
-    const reason = extractEnterPlanReason(p.input);
-    return {
-      kind: 'enterPlan',
-      id: p.id,
-      ...toolUseId,
-      ...(reason ? { reason } : {}),
       at: p.createdAt,
       ...stale,
     };

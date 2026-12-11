@@ -228,7 +228,7 @@ describe('promptCountdown 设置', () => {
 });
 
 describe('Runner：confirm_intent / record_decision / 计划卡倒计时 / EnterPlanMode', () => {
-  it('confirm_intent：用户确认返回 confirmed 并置 intentPassedThisTurn', async () => {
+  it('confirm_intent：用户确认返回 confirmed', async () => {
     const { r, log, writes, stateDir } = makeRunner({ countdown: () => ({ intentSeconds: 60, planSeconds: 180 }) });
     try {
       callMcpTool(r, 'mcp_1', 'confirm_intent', { understanding: '目标：做 A' }, 'tu_1');
@@ -413,37 +413,41 @@ describe('Runner：confirm_intent / record_decision / 计划卡倒计时 / Enter
     }
   });
 
-  it('EnterPlanMode：未确认意图时弹卡；通过 confirm_intent 后自动放行；新用户消息清零', async () => {
+  it('无论是否通过 confirm_intent，EnterPlanMode 都直接放行并切 plan、不产生 prompts', async () => {
     const { r, anyR, log, writes, stateDir } = makeRunner();
     try {
-      // 1. 未通过 confirm_intent：弹 enterPlan 卡
+      // 1. 未调用 confirm_intent：直接放行并切到 plan，不产生 prompts
       r.handleMessage({
         type: 'control_request',
         request_id: 'ep_1',
         request: { subtype: 'can_use_tool', tool_name: 'EnterPlanMode', input: { reason: '设计方案' } },
       });
-      expect(r.promptItems().some((p) => p.id === 'ep_1' && p.kind === 'enterPlan')).toBe(true);
-      r.reply('ep_1', { kind: 'declinePlan' });
+      expect(r.promptItems()).toEqual([]);
+      const resp1 = writes.find((w) => w.type === 'control_response' && w.response?.request_id === 'ep_1');
+      expect(resp1?.response?.response?.behavior).toBe('allow');
+      expect(anyR.applied.permissionMode).toBe('plan');
+      expect(log.modes).toEqual(['plan']);
 
-      // 2. 调用 confirm_intent 并确认
+      // 2. 切回 auto 并通过 confirm_intent 后再次 EnterPlanMode：同样直接放行并切 plan
+      anyR.applied.permissionMode = 'auto';
       callMcpTool(r, 'ci_1', 'confirm_intent', { understanding: '做功能 X' });
       await flushMicrotasks();
       const ciPrompt = r.promptItems().find((p) => p.kind === 'intent')!;
       r.reply(ciPrompt.id, { kind: 'intentConfirm' });
       await flushMicrotasks();
 
-      // 3. 同轮再次 EnterPlanMode：不弹卡，直接 allow + 切到 plan
       r.handleMessage({
         type: 'control_request',
         request_id: 'ep_2',
         request: { subtype: 'can_use_tool', tool_name: 'EnterPlanMode', input: {} },
       });
       expect(r.promptItems()).toEqual([]);
-      const allowResp = writes.find((w) => w.type === 'control_response' && w.response?.request_id === 'ep_2');
-      expect(allowResp?.response?.response?.behavior).toBe('allow');
-      expect(log.modes).toContain('plan');
+      const resp2 = writes.find((w) => w.type === 'control_response' && w.response?.request_id === 'ep_2');
+      expect(resp2?.response?.response?.behavior).toBe('allow');
+      expect(anyR.applied.permissionMode).toBe('plan');
+      expect(log.modes).toEqual(['plan', 'plan']);
 
-      // 4. 切回 auto 并开始新用户轮（send）→ intentPassedThisTurn 清零 → EnterPlanMode 再次弹卡
+      // 3. 切回 auto 并开始新用户轮（send）后再次 EnterPlanMode：依然直接放行并切 plan
       anyR.applied.permissionMode = 'auto';
       anyR._status = 'idle';
       r.send('下一轮新需求', cfg, '11111111-1111-4111-8111-111111111111');
@@ -452,7 +456,11 @@ describe('Runner：confirm_intent / record_decision / 计划卡倒计时 / Enter
         request_id: 'ep_3',
         request: { subtype: 'can_use_tool', tool_name: 'EnterPlanMode', input: {} },
       });
-      expect(r.promptItems().some((p) => p.id === 'ep_3' && p.kind === 'enterPlan')).toBe(true);
+      expect(r.promptItems()).toEqual([]);
+      const resp3 = writes.find((w) => w.type === 'control_response' && w.response?.request_id === 'ep_3');
+      expect(resp3?.response?.response?.behavior).toBe('allow');
+      expect(anyR.applied.permissionMode).toBe('plan');
+      expect(log.modes).toEqual(['plan', 'plan', 'plan']);
     } finally {
       r.shutdown();
       fs.rmSync(stateDir, { recursive: true, force: true });

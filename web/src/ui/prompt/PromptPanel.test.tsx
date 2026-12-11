@@ -244,32 +244,6 @@ describe('PromptPanel 计划', () => {
   });
 });
 
-describe('PromptPanel 进入计划模式确认', () => {
-  const enter: PendingPrompt = { kind: 'enterPlan', id: 'ep1', at: 1, reason: '需求已明确，准备写实施计划' };
-
-  it('显示标题、副文字与两个按钮；点击「进入计划模式」和「继续讨论」分别回传 enterPlan / declinePlan', () => {
-    const m = mount([enter]);
-    expect(m.host.textContent).toContain('进入计划模式？');
-    expect(m.host.textContent).toContain('需求已明确，准备写实施计划');
-    expect(m.btn('进入计划模式').className).toContain('cz-prompt__btn--primary');
-    expect(m.btn('进入计划模式').closest('.cz-prompt__btns')).not.toBeNull();
-    expect(m.btn('继续讨论').closest('.cz-prompt__btns')).not.toBeNull();
-
-    m.click(m.btn('进入计划模式'));
-    expect(m.onReply).toHaveBeenCalledWith('ep1', { kind: 'enterPlan' });
-
-    m.click(m.btn('继续讨论'));
-    expect(m.onReply).toHaveBeenCalledWith('ep1', { kind: 'declinePlan' });
-  });
-
-  it('无 reason 时省略副文字；stale 时显示「重启前未确认」标签', () => {
-    const m = mount([{ kind: 'enterPlan', id: 'ep2', at: 1, stale: true }]);
-    expect(m.host.textContent).toContain('进入计划模式？');
-    expect(m.host.querySelector('.cz-prompt__qtext')).toBeNull();
-    expect(m.host.querySelector('.cz-prompt__stale')?.textContent).toBe('重启前未确认');
-  });
-});
-
 describe('PromptPanel 意图确认与倒计时', () => {
   const intent = (over: Partial<Extract<PendingPrompt, { kind: 'intent' }>> = {}): PendingPrompt => ({
     kind: 'intent', id: 'i1', understanding: '要做的是：**把列表改成卡片**', at: 1, seconds: 60, deadline: Date.now() + 42_000, held: false, ...over,

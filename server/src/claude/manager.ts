@@ -485,7 +485,7 @@ export const STALE_PLAN_APPROVE_TEXT = '计划已批准，按计划执行。';
 export function formatStalePromptReply(
   persisted: PersistedPrompt,
   reply: PromptReply,
-): { text: string; switchToAuto: boolean; switchToPlan?: boolean } | null {
+): { text: string; switchToAuto: boolean } | null {
   if (persisted.kind === 'plan' && reply.kind === 'approve') {
     return { text: STALE_PLAN_APPROVE_TEXT, switchToAuto: true };
   }
@@ -495,13 +495,6 @@ export function formatStalePromptReply(
       ? `请根据以下意见修改计划：\n${fb}`
       : '暂不批准当前计划，请继续完善计划或询问需要调整的地方。';
     return { text, switchToAuto: false };
-  }
-  if (persisted.kind === 'enterPlan' && reply.kind === 'enterPlan') {
-    return { text: '确认进入计划模式，请开始制定计划。', switchToAuto: false, switchToPlan: true };
-  }
-  if (persisted.kind === 'enterPlan' && reply.kind === 'declinePlan') {
-    const fb = typeof reply.feedback === 'string' ? reply.feedback.trim() : '';
-    return { text: fb || '暂不进入计划模式，请继续用普通文字讨论。', switchToAuto: false };
   }
   if (persisted.kind === 'question' && reply.kind === 'answer') {
     const rawQuestions = Array.isArray(persisted.input.questions) ? persisted.input.questions : [];
@@ -1597,15 +1590,11 @@ export class Manager {
       case 'revise':
         if (typeof rp.feedback !== 'string') throw new Error('feedback 不合法');
         break;
-      case 'declinePlan':
-        if (rp.feedback !== undefined && typeof rp.feedback !== 'string') throw new Error('feedback 不合法');
-        break;
       case 'intentCorrect':
         if (typeof rp.text !== 'string') throw new Error('text 不合法');
         break;
       case 'skip':
       case 'approve':
-      case 'enterPlan':
       case 'intentConfirm':
         break;
       default:
@@ -1658,7 +1647,7 @@ export class Manager {
     client: Client,
     msg: Extract<ClientMsg, { t: 'prompt.reply' }>,
     persisted: PersistedPrompt,
-    formatted: { text: string; switchToAuto: boolean; switchToPlan?: boolean },
+    formatted: { text: string; switchToAuto: boolean },
   ): Promise<void> {
     const reqId = msg.reqId !== undefined ? { reqId: msg.reqId } : {};
     let cwd: string | undefined;
@@ -1681,7 +1670,7 @@ export class Manager {
     client: Client,
     msg: Extract<ClientMsg, { t: 'prompt.reply' }>,
     persisted: PersistedPrompt,
-    formatted: { text: string; switchToAuto: boolean; switchToPlan?: boolean },
+    formatted: { text: string; switchToAuto: boolean },
     rawCwd: string,
   ): void {
     const id = msg.sessionId;
@@ -1695,25 +1684,21 @@ export class Manager {
     const prevCfg = this.configs?.get(id) ?? this.runners.get(id)?.config ?? { model: 'sonnet', effort: 'medium' };
     const nextCfg: SessionConfig = formatted.switchToAuto
       ? { ...prevCfg, permissionMode: 'auto' }
-      : formatted.switchToPlan
-        ? { ...prevCfg, permissionMode: 'plan' }
-        : prevCfg;
+      : prevCfg;
     const prevNotes = this.promptStore?.read(id).notes ?? [];
     if (formatted.switchToAuto) {
       this.configs?.set(id, nextCfg);
       // 通过 pendingNotes 在本轮 UserPromptSubmit hook 注入一次 PLAN_APPROVED_NOTE（按内容去重，避免重复注入）
       this.promptStore?.addNote(id, PLAN_APPROVED_NOTE);
       this.runners.get(id)?.addPendingNote(PLAN_APPROVED_NOTE);
-    } else if (formatted.switchToPlan) {
-      this.configs?.set(id, nextCfg);
     }
     this.stops?.clear(id);
     try {
       this.sendInternal(id, cwd, formatted.text, nextCfg, { isNew: false });
     } catch (e) {
-      if (formatted.switchToAuto || formatted.switchToPlan) {
+      if (formatted.switchToAuto) {
         this.configs?.set(id, prevCfg);
-        if (formatted.switchToAuto) this.promptStore?.setNotes(id, prevNotes);
+        this.promptStore?.setNotes(id, prevNotes);
       }
       this.safeSend(client, { t: 'prompt.reply.result', sessionId: id, id: msg.id, ...reqId, ok: false, reason: 'stale' });
       this.safeSend(client, { t: 'error', message: e instanceof Error ? e.message : String(e) });
@@ -1721,9 +1706,6 @@ export class Manager {
     }
     this.promptStore?.removePrompt(id, persisted.id);
     this.emitPrompts(id);
-    if (formatted.switchToPlan) {
-      this.emit(id, { t: 'mode', sessionId: id, permissionMode: 'plan' });
-    }
     this.dots.viewed(id);
     if (this.dots.getInflight(id)?.phase === 'waiting-user') {
       this.dots.clearInflight(id);

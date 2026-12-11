@@ -4,7 +4,7 @@
 - accounts：换号、额度、交接、停用、模型映射
 - collab：跨机信箱与委派、会话间消息
 - sessions：状态点、历史加载、活动、翻译、预压缩
-- plan：计划模式确认卡
+- plan：计划模式进入与审批
 - evolve：自我优化、记忆、apply 校验
 - social：社交站点、风控
 - hub：管家模式

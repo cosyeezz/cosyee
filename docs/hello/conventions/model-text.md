@@ -18,7 +18,7 @@ paths:
 
 ## 踩坑
 
-- 模型过早调 `EnterPlanMode` → 根因是不知道计划模式里没有提问工具，以为进去还能确认 → 第一次修成「调用前先汇报、让用户决定」被否（变成频繁询问），最终在 `MODE_PROMPT` 讲明该限制（见 plan/enter-plan.md）。2026-12-04。
+- 模型过早调 `EnterPlanMode` → 根因是不知道计划模式里没有提问工具，以为进去还能确认 → 第一次修成「调用前先汇报、让用户决定」被否（变成频繁询问），最终在 `WORK_PROMPT`（`server/src/systemPrompt/assemble.ts:15-27`）讲明该限制（见 plan/enter-plan.md）。2026-12-04。
 
 ## 关键变更
 

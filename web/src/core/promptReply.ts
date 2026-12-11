@@ -22,7 +22,6 @@ export interface PromptReplyHandlers {
 /** 从 PromptReply 提取用户输入文本（请求失效时放回输入框） */
 export function promptReplyFallbackText(reply: PromptReply): string {
   if (reply.kind === 'revise') return reply.feedback.trim();
-  if (reply.kind === 'declinePlan') return reply.feedback?.trim() ?? '';
   if (reply.kind === 'answer') {
     const entries = Object.entries(reply.answers)
       .map(([q, a]) => [q.trim(), a.trim()] as const)

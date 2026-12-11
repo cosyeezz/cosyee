@@ -69,7 +69,7 @@ import type { CompactAdvisor } from './compactAdvisor.js';
 import { ControlTracker } from './control.js';
 import { type Announced, changeNotice, gateReason, PLAN_APPROVED_NOTE, stateNote } from './notices.js';
 import { type AddDecisionResult, type DecisionStore, renderDecisions } from './decisionStore.js';
-import { extractEnterPlanReason, type PromptStore, sanitizeQuestions } from './promptStore.js';
+import { type PromptStore, sanitizeQuestions } from './promptStore.js';
 import type { QueueStore } from './queueStore.js';
 import { captureInputs, changedInputs, type StartInputSource } from './startInputs.js';
 import { readGlobalInjection } from '../hello/global.js';
@@ -241,8 +241,6 @@ export interface AgentDefaults {
 const AGENT_HOOK_ID = 'agent-defaults';
 /** PreToolUse 拦截门：在 permissions.deny 之前返回清晰英文理由 */
 const GATE_HOOK_ID = 'tool-gate';
-/** PreToolUse(EnterPlanMode) hook：让 CLI 走 can_use_tool 弹出确认卡，用户确认后再切到计划模式 */
-const ENTER_PLAN_HOOK_ID = 'enter-plan-confirm';
 /** UserPromptSubmit hook：附加工具变更通知、压缩提醒、计划批准提示 */
 const PROMPT_HOOK_ID = 'prompt-notice';
 /** PostToolUse hook：仅主线程，附加待送达的通知与压缩提醒 */
@@ -636,8 +634,6 @@ export class Runner {
   private readonly promptStore?: PromptStore;
   private readonly decisionStore?: DecisionStore;
   private readonly promptCountdown?: () => PromptCountdownSettings;
-  /** 本用户轮是否已通过一次 confirm_intent（confirmed / timeout / corrected）；收到新用户消息时清零 */
-  private intentPassedThisTurn = false;
   /** 进行中的 set_permission_mode 请求数；>0 时忽略 CLI 回显的 system/status.permissionMode */
   private modeRequests = 0;
   /** 等待用户确认/纠正/超时/中断的 confirm_intent 调用 */
@@ -1376,7 +1372,6 @@ export class Runner {
     const init: Json = { sdkMcpServers: [MCP_SERVER] };
     const preHooks: Json[] = [
       { hookCallbackIds: [GATE_HOOK_ID] },
-      { matcher: 'EnterPlanMode', hookCallbackIds: [ENTER_PLAN_HOOK_ID] },
     ];
     if (this.agentDefaults) preHooks.push({ matcher: 'Agent|Task', hookCallbackIds: [AGENT_HOOK_ID] });
     let rtkOn = false;
@@ -1467,12 +1462,10 @@ export class Runner {
 
     if (this._status === 'idle' && !fresh) {
       // 新一轮
-      if (!isCompactCmd) this.intentPassedThisTurn = false;
       this.beginTurn();
       if (isCompactTurn) this.turnCompactPipeline = true;
       this.setStatus('running');
     } else if (fresh) {
-      if (!isCompactCmd) this.intentPassedThisTurn = false;
       this.beginTurn();
       if (isCompactTurn) this.turnCompactPipeline = true;
     } else {
@@ -1677,7 +1670,6 @@ export class Runner {
     this.queueStore?.updateState(this.sessionId, id, 'started');
     const item = this.takeQueued(id);
     if (!item) return;
-    this.intentPassedThisTurn = false;
     if (this._status === 'idle' || this.limbo) {
       this.beginTurn();
       this.clearIdle();
@@ -2028,7 +2020,6 @@ export class Runner {
     if (result.outcome === 'cancelled') {
       return { content: [{ type: 'text', text: 'cancelled：本轮已中断。' }] };
     }
-    this.intentPassedThisTurn = true;
     if (result.outcome === 'confirmed') {
       return { content: [{ type: 'text', text: 'confirmed：用户确认，按以上理解执行。' }] };
     }
@@ -2216,30 +2207,6 @@ export class Runner {
     } catch { /* 进程已退出 */ }
   }
 
-  /** PreToolUse(EnterPlanMode) hook：仅主线程在非 plan、未排空且未被 gate 拦截时返回 ask，让 CLI 走 can_use_tool 交用户确认 */
-  private onEnterPlanHook(requestId: string, input: Json): void {
-    let response: Json = {};
-    try {
-      const toolUseId = typeof input.tool_use_id === 'string' ? input.tool_use_id : '';
-      const tu = toolUseId ? this.toolUses.get(toolUseId) : undefined;
-      const isSubagent = (typeof input.parent_tool_use_id === 'string' && input.parent_tool_use_id.length > 0) || (tu !== undefined && !tu.mainThread);
-      const ti: Json = input.tool_input && typeof input.tool_input === 'object' ? input.tool_input : {};
-      const gated = this._startSnapshot ? Boolean(gateReason('EnterPlanMode', ti, this.currentAnnounced())) : false;
-      if (!this._draining && !isSubagent && !gated && (this.applied.permissionMode ?? 'auto') !== 'plan') {
-        response = {
-          hookSpecificOutput: {
-            hookEventName: 'PreToolUse',
-            permissionDecision: 'ask',
-            permissionDecisionReason: 'Confirm entering plan mode',
-          },
-        };
-      }
-    } catch { /* 出错就不介入 */ }
-    try {
-      this.writeLine({ type: 'control_response', response: { subtype: 'success', request_id: requestId, response } });
-    } catch { /* 进程已退出 */ }
-  }
-
   /** UserPromptSubmit hook：仅主线程触发，附送待送达的变更通知、压缩提醒与一次性提示 */
   private onPromptHook(requestId: string): void {
     let response: Json = {};
@@ -2362,19 +2329,9 @@ export class Runner {
         ...(countdown ? countdown : {}),
       };
     } else if (req.tool_name === 'EnterPlanMode' && (this.applied.permissionMode ?? 'auto') !== 'plan') {
-      if (this.intentPassedThisTurn) {
-        this.respondPrompt(id, { behavior: 'allow', updatedInput: input });
-        this.enterPlanMode();
-        return;
-      }
-      const reason = extractEnterPlanReason(input);
-      prompt = {
-        kind: 'enterPlan',
-        id,
-        toolUseId,
-        ...(reason ? { reason } : {}),
-        at: this.now(),
-      };
+      this.respondPrompt(id, { behavior: 'allow', updatedInput: input });
+      this.enterPlanMode();
+      return;
     }
     if (!prompt) {
       // 其余工具（含 plan 模式下写计划文件）自动放行
@@ -2413,7 +2370,6 @@ export class Runner {
     const orig = this.promptInputs.get(id) ?? {};
     let response: Json;
     let switchToAuto = false;
-    let switchToPlan = false;
     if (p.kind === 'question' && reply.kind === 'answer') {
       const a = reply.answers;
       if (!a || typeof a !== 'object' || Array.isArray(a) || !Object.values(a).every((v) => typeof v === 'string')) return false;
@@ -2432,19 +2388,6 @@ export class Runner {
         message: fb
           ? `The user did not approve the plan. Their feedback:\n${fb}${files}`
           : 'The user did not approve the plan. Revise the plan, or ask the user what to change.',
-      };
-    } else if (p.kind === 'enterPlan' && reply.kind === 'enterPlan') {
-      response = { behavior: 'allow', updatedInput: orig };
-      switchToPlan = true;
-    } else if (p.kind === 'enterPlan' && reply.kind === 'declinePlan') {
-      // 确认卡待处理时用户直接在主输入框发话 = 还要继续讨论，原话随拒绝一起交给模型
-      const fb = typeof reply.feedback === 'string' ? reply.feedback.trim() : '';
-      const files = fb.includes('@"') ? '\n\nFiles referenced as @"path" (including pasted images) were attached by the user; read them with the Read tool.' : '';
-      response = {
-        behavior: 'deny',
-        message: fb
-          ? `The user chose not to enter plan mode yet and wants to keep discussing. Their message:\n${fb}${files}`
-          : 'The user chose not to enter plan mode yet. Continue the discussion in plain text.',
       };
     } else {
       return false;
@@ -2467,8 +2410,6 @@ export class Runner {
           }
         })
         .catch((e) => console.warn(`[runner ${this.sessionId.slice(0, 8)}] 切换权限模式失败:`, e instanceof Error ? e.message : e));
-    } else if (switchToPlan) {
-      this.enterPlanMode();
     }
     return true;
   }
@@ -2652,8 +2593,6 @@ export class Runner {
           this.onAgentHook(id, msg.request.input ?? {});
         } else if (typeof id === 'string' && msg.request?.subtype === 'hook_callback' && msg.request.callback_id === GATE_HOOK_ID) {
           this.onGateHook(id, msg.request.input ?? {});
-        } else if (typeof id === 'string' && msg.request?.subtype === 'hook_callback' && msg.request.callback_id === ENTER_PLAN_HOOK_ID) {
-          this.onEnterPlanHook(id, msg.request.input ?? {});
         } else if (typeof id === 'string' && msg.request?.subtype === 'hook_callback' && msg.request.callback_id === PROMPT_HOOK_ID) {
           this.onPromptHook(id);
         } else if (typeof id === 'string' && msg.request?.subtype === 'hook_callback' && msg.request.callback_id === POST_TOOL_HOOK_ID) {

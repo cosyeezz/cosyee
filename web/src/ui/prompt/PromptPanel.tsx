@@ -66,13 +66,11 @@ export function PromptPanel({ items, onReply, onHandoff, accountMenu, onSwitchAp
       ref={ref}
       className={`cz-prompt${leaving ? ' is-leaving' : ''}`}
       role="dialog"
-      aria-label={cur.kind === 'question' ? 'Claude 的提问' : cur.kind === 'enterPlan' ? '进入计划模式确认' : cur.kind === 'intent' ? '意图确认' : '计划审批'}
+      aria-label={cur.kind === 'question' ? 'Claude 的提问' : cur.kind === 'intent' ? '意图确认' : '计划审批'}
       {...leavingProps(leaving)}
     >
       {cur.kind === 'question' ? (
         <QuestionCard key={cur.id} id={cur.id} questions={cur.questions} stale={cur.stale} onReply={reply} cls={cardCls} />
-      ) : cur.kind === 'enterPlan' ? (
-        <EnterPlanCard key={cur.id} id={cur.id} reason={cur.reason} stale={cur.stale} onReply={reply} cls={cardCls} />
       ) : cur.kind === 'intent' ? (
         <IntentCard key={cur.id} id={cur.id} understanding={cur.understanding} seconds={cur.seconds} deadline={cur.deadline} held={cur.held} onReply={reply} cls={cardCls} />
       ) : (
@@ -290,30 +288,6 @@ function IntentCard({ id, understanding, seconds, deadline, held, onReply, cls }
         <span className="cz-prompt__btns">
           <button type="button" className="cz-prompt__btn cz-prompt__btn--primary" onClick={() => onReply(id, { kind: 'intentConfirm' })}>
             对，继续
-          </button>
-        </span>
-      </div>
-    </div>
-  );
-}
-
-// ───────────── 进入计划模式确认 ─────────────
-
-function EnterPlanCard({ id, reason, stale, onReply, cls }: { id: string; reason?: string; stale?: boolean; onReply: PromptPanelProps['onReply']; cls: string }) {
-  return (
-    <div className={`cz-prompt__card${cls}`}>
-      <div className="cz-prompt__title">
-        <span>进入计划模式？</span>
-        {stale && <span className="cz-prompt__stale">重启前未确认</span>}
-      </div>
-      {reason && <div className="cz-prompt__qtext">{reason}</div>}
-      <div className="cz-prompt__actions">
-        <span className="cz-prompt__btns">
-          <button type="button" className="cz-prompt__btn" onClick={() => onReply(id, { kind: 'declinePlan' })}>
-            继续讨论
-          </button>
-          <button type="button" className="cz-prompt__btn cz-prompt__btn--primary" onClick={() => onReply(id, { kind: 'enterPlan' })}>
-            进入计划模式
           </button>
         </span>
       </div>

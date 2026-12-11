@@ -620,56 +620,18 @@ describe('Runner 待回应请求（can_use_tool）', () => {
     expect(msg).toContain('Read tool');
   });
 
-  it('EnterPlanMode PreToolUse 钩子：主线程非 plan 返回 ask；子代理 / 已是 plan / 排空 / 被 gate 停用不返回 ask', () => {
-    const { r, anyR, writes } = make();
-    const enterHook = (id: string, input: Json = {}) => ({
-      type: 'control_request',
-      request_id: id,
-      request: {
-        subtype: 'hook_callback',
-        callback_id: 'enter-plan-confirm',
-        input: { hook_event_name: 'PreToolUse', tool_name: 'EnterPlanMode', tool_use_id: 'tu_ep', tool_input: {}, ...input },
-      },
-    });
-    // 主线程 auto 模式：返回 ask
-    r.handleMessage(enterHook('ep1'));
-    expect(resp(writes[0]!)).toMatchObject({
-      hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'ask' },
-    });
-    // 子代理（parent_tool_use_id 非空）：不干预
-    r.handleMessage(enterHook('ep2', { parent_tool_use_id: 'tu_parent' }));
-    expect(resp(writes[1]!)).toEqual({});
-    // 已是 plan 模式：不重复 ask
-    anyR.applied.permissionMode = 'plan';
-    r.handleMessage(enterHook('ep3'));
-    expect(resp(writes[2]!)).toEqual({});
-    // 排空中：不返回 ask
-    anyR.applied.permissionMode = 'auto';
-    anyR._draining = true;
-    r.handleMessage(enterHook('ep4'));
-    expect(resp(writes[3]!)).toEqual({});
-    // gate 停用了 EnterPlanMode：不返回 ask
-    anyR._draining = false;
-    anyR._startSnapshot = { profileId: 'p0', inputs: {} };
-    anyR.liveBaseDeny = ['EnterPlanMode'];
-    r.handleMessage(enterHook('ep5'));
-    expect(resp(writes[4]!)).toEqual({});
-  });
-
-  it('EnterPlanMode can_use_tool 确认：放行、切 applied.permissionMode=plan、附 HANDOFF_BLOCK 并触发 onMode', () => {
+  it('EnterPlanMode can_use_tool 直接放行并切到 plan，附 HANDOFF_BLOCK、触发 onMode、不产生 prompt；已是 plan 时重复调用仍直接放行', () => {
     const { r, anyR, writes, log } = make();
     r.handleMessage({
       type: 'control_request',
       request_id: 'ep_ok',
       request: { subtype: 'can_use_tool', tool_name: 'EnterPlanMode', tool_use_id: 'tu_ep1', input: { reason: 'Ready to draft plan' } },
     });
-    expect(r.promptItems()[0]).toMatchObject({ kind: 'enterPlan', id: 'ep_ok', toolUseId: 'tu_ep1', reason: 'Ready to draft plan' });
-    expect(r.reply('ep_ok', { kind: 'enterPlan' })).toBe(true);
+    expect(r.promptItems()).toEqual([]);
     expect(resp(writes[0]!)).toMatchObject({ behavior: 'allow', updatedInput: { reason: 'Ready to draft plan' } });
     expect(anyR.applied.permissionMode).toBe('plan');
     expect(anyR.handoffNoted).toBe(true);
     expect(log.modes).toEqual(['plan']);
-    expect(r.promptItems()).toEqual([]);
 
     // 同轮 PostToolUse 应把 HANDOFF_BLOCK 作为 additionalContext 送出
     r.handleMessage({
@@ -679,7 +641,7 @@ describe('Runner 待回应请求（can_use_tool）', () => {
     });
     expect(resp(writes[1]!).hookSpecificOutput?.additionalContext).toContain(HANDOFF_BLOCK);
 
-    // 已是 plan 模式时再收到 EnterPlanMode can_use_tool 直接放行，不弹确认卡
+    // 已是 plan 模式时再收到 EnterPlanMode can_use_tool 仍直接放行，不重复触发 onMode
     r.handleMessage({
       type: 'control_request',
       request_id: 'ep_dup',
@@ -687,39 +649,7 @@ describe('Runner 待回应请求（can_use_tool）', () => {
     });
     expect(r.promptItems()).toEqual([]);
     expect(resp(writes[2]!)).toMatchObject({ behavior: 'allow', updatedInput: {} });
-  });
-
-  it('EnterPlanMode can_use_tool 拒绝：写 deny 并保持 auto，不发 onMode', () => {
-    const { r, anyR, writes, log } = make();
-    r.handleMessage({
-      type: 'control_request',
-      request_id: 'ep_no',
-      request: { subtype: 'can_use_tool', tool_name: 'EnterPlanMode', tool_use_id: 'tu_ep3', input: {} },
-    });
-    expect(r.promptItems()[0]).toMatchObject({ kind: 'enterPlan', id: 'ep_no' });
-    expect(r.reply('ep_no', { kind: 'declinePlan' })).toBe(true);
-    expect(resp(writes[0]!)).toEqual({
-      behavior: 'deny',
-      message: 'The user chose not to enter plan mode yet. Continue the discussion in plain text.',
-    });
-    expect(anyR.applied.permissionMode).not.toBe('plan');
-    expect(log.modes).toEqual([]);
-    expect(r.promptItems()).toEqual([]);
-  });
-
-  it('EnterPlanMode 拒绝时带上主输入框的话：原话随 deny 交给模型，含 @"路径" 时提示自己读', () => {
-    const { r, writes, log } = make();
-    r.handleMessage({
-      type: 'control_request',
-      request_id: 'ep_fb',
-      request: { subtype: 'can_use_tool', tool_name: 'EnterPlanMode', tool_use_id: 'tu_ep4', input: {} },
-    });
-    expect(r.reply('ep_fb', { kind: 'declinePlan', feedback: '  还要聊下缓存 @"C:/a.png"  ' })).toBe(true);
-    const out = resp(writes[0]!);
-    expect(out.behavior).toBe('deny');
-    expect(out.message).toContain('wants to keep discussing. Their message:\n还要聊下缓存 @"C:/a.png"');
-    expect(out.message).toContain('read them with the Read tool');
-    expect(log.modes).toEqual([]);
+    expect(log.modes).toEqual(['plan']);
   });
 
   it('control_cancel_request 丢掉对应的待回应请求', () => {

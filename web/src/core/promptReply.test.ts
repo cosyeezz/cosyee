@@ -10,8 +10,6 @@ describe('promptReplyFallbackText', () => {
     expect(promptReplyFallbackText({ kind: 'revise', feedback: '  请补充测试  ' })).toBe('请补充测试');
     expect(promptReplyFallbackText({ kind: 'answer', answers: { '选哪个？': '方案 B' } })).toBe('方案 B');
     expect(promptReplyFallbackText({ kind: 'answer', answers: { Q1: 'A', Q2: 'B' } })).toBe('Q1：A\nQ2：B');
-    expect(promptReplyFallbackText({ kind: 'declinePlan', feedback: ' 再聊聊 ' })).toBe('再聊聊');
-    expect(promptReplyFallbackText({ kind: 'declinePlan' })).toBe('');
     expect(promptReplyFallbackText({ kind: 'approve' })).toBe('');
     expect(promptReplyFallbackText({ kind: 'skip' })).toBe('');
   });
