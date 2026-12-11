@@ -4,7 +4,7 @@
 // 初始数据 GET /api/mail/notices；mail.notices 推送时静默重读。邮件面板开着时整个隐藏。
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import type { MailNotice as Notice, MailNoticeKind, ServerMsg } from '@cosyee/shared';
+import type { MailDigestEvent, MailNotice as Notice, MailNoticeKind, ServerMsg } from '@cosyee/shared';
 import { api, socket } from '../../core/api';
 import { Icon, type IconName } from '../icons/Icon';
 import { Button, IconButton } from '../kit';
@@ -29,6 +29,7 @@ export interface MailNoticeProps {
   /** 邮件面板开着时不显示 */
   suppressed: boolean;
   onOpen: (messageId: string) => void;
+  onOpenDigest?: (digestId: string) => void;
   client?: MailNoticeClient;
 }
 
@@ -55,10 +56,11 @@ function NoticeCode({ n, now }: { n: Notice; now: number }) {
   );
 }
 
-export function MailNotice({ suppressed, onOpen, client = defaultClient }: MailNoticeProps) {
+export function MailNotice({ suppressed, onOpen, onOpenDigest, client = defaultClient }: MailNoticeProps) {
   const rootRef = useRef<HTMLDivElement>(null);
   const [items, setItems] = useState<Notice[]>([]);
   const [flash, setFlash] = useState<Notice | null>(null);
+  const [digestFlash, setDigestFlash] = useState<MailDigestEvent | null>(null);
   const [open, setOpen] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
@@ -81,9 +83,13 @@ export function MailNotice({ suppressed, onOpen, client = defaultClient }: MailN
       client.subscribe((m) => {
         if (m.t === 'mail.notify') {
           setItems((l) => [m.notice, ...l.filter((x) => x.id !== m.notice.id)].slice(0, MAX));
+          setDigestFlash(null);
           setFlash(m.notice);
         } else if (m.t === 'mail.notices') {
           void reload();
+        } else if (m.t === 'mail.digest') {
+          setFlash(null);
+          setDigestFlash(m.digest);
         }
       }),
     [client, reload],
@@ -92,10 +98,13 @@ export function MailNotice({ suppressed, onOpen, client = defaultClient }: MailN
   // 横幅 6 秒后收起；鼠标停在上面时不收
   const [hover, setHover] = useState(false);
   useEffect(() => {
-    if (!flash || hover) return;
-    const t = window.setTimeout(() => setFlash(null), FLASH_MS);
+    if ((!flash && !digestFlash) || hover) return;
+    const t = window.setTimeout(() => {
+      setFlash(null);
+      setDigestFlash(null);
+    }, FLASH_MS);
     return () => window.clearTimeout(t);
-  }, [flash, hover]);
+  }, [flash, digestFlash, hover]);
 
   // 有验证码时每 15 秒刷新一次「是否过期」
   const hasCode = items.some((n) => n.code && n.expiresAt);
@@ -109,6 +118,7 @@ export function MailNotice({ suppressed, onOpen, client = defaultClient }: MailN
     if (suppressed) {
       setOpen(false);
       setFlash(null);
+      setDigestFlash(null);
     }
   }, [suppressed]);
 
@@ -125,16 +135,39 @@ export function MailNotice({ suppressed, onOpen, client = defaultClient }: MailN
     if (!n.read) markRead([n.id]);
     setOpen(false);
     setFlash(null);
+    setDigestFlash(null);
     onOpen(n.messageId);
   };
 
-  if (suppressed || (!flash && !open && unread.length === 0)) return null;
+  const goDigest = (d: MailDigestEvent) => {
+    setOpen(false);
+    setDigestFlash(null);
+    onOpenDigest?.(d.id);
+  };
 
-  const state = open ? 'open' : flash ? 'flash' : 'pill';
+  if (suppressed || (!flash && !digestFlash && !open && unread.length === 0)) return null;
+
+  const state = open ? 'open' : flash || digestFlash ? 'flash' : 'pill';
 
   return createPortal(
     <div ref={rootRef} className="cz-mnotice" data-state={state} onMouseEnter={() => setHover(true)} onMouseLeave={() => setHover(false)}>
-      {flash && !open ? (
+      {digestFlash && !open ? (
+        <div className="cz-mnotice__flash" role="status" aria-live="polite" key={`digest:${digestFlash.id}`}>
+          <button
+            type="button"
+            className="cz-mnotice__main"
+            onClick={() => goDigest(digestFlash)}
+            aria-label={`打开邮件整理：${digestFlash.title}`}
+          >
+            <span className="cz-mnotice__ic" data-kind="digest" aria-hidden="true"><Icon name="note" size={14} /></span>
+            <span className="cz-mnotice__text">
+              <span className="cz-mnotice__from">{digestFlash.kind === 'weekly' ? '每周整理已生成' : '每日整理已生成'}</span>
+              <span className="cz-mnotice__title">{digestFlash.title}</span>
+            </span>
+          </button>
+          <IconButton size="sm" onClick={() => setDigestFlash(null)} title="收起" aria-label="收起通知"><Icon name="chevron-up" size={14} /></IconButton>
+        </div>
+      ) : flash && !open ? (
         <div className="cz-mnotice__flash" role="status" aria-live="polite" key={flash.id}>
           <button type="button" className="cz-mnotice__main" onClick={() => go(flash)} aria-label={`打开邮件：${flash.from} ${flash.title}`}>
             <span className="cz-mnotice__ic" data-kind={flash.kind} aria-hidden="true"><Icon name={KIND[flash.kind].icon} size={14} /></span>

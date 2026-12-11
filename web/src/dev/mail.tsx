@@ -11,7 +11,11 @@ import {
   type KeepLoginItem,
   type MailAccount,
   type MailAiInfo,
+  type MailArchivedItem,
+  type MailBatchFilter,
   type MailCategoryFilter,
+  type MailDigestDetail,
+  type MailDigestSummary,
   type MailListResponse,
   type MailMessage,
   type MailNotice as Notice,
@@ -21,7 +25,7 @@ import {
   type ServerMsg,
 } from '@cosyee/shared';
 import type { TwoFaEntry } from '../core/twofa/types';
-import MailPanel, { type MailClient } from '../ui/mail/MailPanel';
+import MailPanel, { type MailClient, type View as MailView } from '../ui/mail/MailPanel';
 import { MailNotice, type MailNoticeClient } from '../ui/mail/MailNotice';
 
 type Scene = 'ready' | 'empty' | 'error' | 'outlook' | 'notice';
@@ -189,14 +193,152 @@ const HTML = `
   <script>document.body.innerHTML='脚本被执行了'</script>
 </table>`;
 
+function makeInitialArchived(): MailArchivedItem[] {
+  const now = Date.now();
+  return [
+    { id: 'a1:1:801', accountId: 'a1', uidValidity: '1', uid: 801, archivedAt: now - 2 * 3600_000, subject: '双十一预售提前开启，全场满减叠加券', from: { name: '某电商', address: 'promo@shop.example.com' }, date: now - 40 * 86_400_000 },
+    { id: 'a2:1:802', accountId: 'a2', uidValidity: '1', uid: 802, archivedAt: now - 5 * 3600_000, subject: 'Weekly Tech Digest #184: Rust & WebAssembly', from: { name: 'Medium Daily Digest', address: 'noreply@medium.com' }, date: now - 35 * 86_400_000 },
+    { id: 'a3:1:803', accountId: 'a3', uidValidity: '1', uid: 803, archivedAt: now - 12 * 3600_000, subject: '月度账单通知（2026 年 10 月）', from: { name: '云服务账单', address: 'billing@cloud.example.cn' }, date: now - 45 * 86_400_000 },
+    { id: 'a4:1:804', accountId: 'a4', uidValidity: '1', uid: 804, archivedAt: now - 24 * 3600_000, subject: '您的登录安全代码已失效', from: { name: '微软账户团队', address: 'account-security-noreply@accountprotection.microsoft.com' }, date: now - 12 * 86_400_000 },
+    { id: 'a1:1:805', accountId: 'a1', uidValidity: '1', uid: 805, archivedAt: now - 30 * 3600_000, subject: 'Newsletter: Design Systems in 2026', from: { name: 'Design Weekly', address: 'news@design.example.io' }, date: now - 20 * 86_400_000 },
+  ];
+}
+
+function makeDigests(items: MailSummary[]): MailDigestDetail[] {
+  const now = Date.now();
+  const m0 = items[0];
+  const m1 = items[1];
+  const m2 = items[2];
+  const m3 = items[4];
+  const m4 = items[6];
+  return [
+    {
+      id: 'dg-daily-1',
+      kind: 'daily',
+      periodKey: 'daily:2026-12-11',
+      periodStart: now - 24 * 3600_000,
+      periodEnd: now,
+      createdAt: now - 35 * 60_000,
+      status: 'ready',
+      title: '12 月 11 日 邮件整理',
+      overview: '今日共收到 18 封邮件，重点包括周五评审会改期、api-gateway 5xx 告警与 Stripe 本月订阅扣款；另已自动过滤 4 封促销推广。',
+      model: 'claude-haiku-4-5',
+      error: null,
+      messageCount: 18,
+      content: {
+        overview: '今日共收到 18 封邮件，重点包括周五评审会改期、api-gateway 5xx 告警与 Stripe 本月订阅扣款；另已自动过滤 4 封促销推广。',
+        highlights: [
+          {
+            text: 'api-gateway 5xx 比例超过 2% 阈值持续 10 分钟，需要尽快排查网关日志。',
+            messageIds: [m4.id],
+          },
+          {
+            text: '张三把周五评审会议改到了下午 15:00，附件含更新后议程和遗留问题清单。',
+            messageIds: [m2.id],
+          },
+          {
+            text: 'Example Inc. 本月订阅扣款 ¥168.00 已成功，账号另有新应用密码创建提醒。',
+            messageIds: [m1.id, m3.id],
+          },
+        ],
+        groups: [
+          {
+            title: '工作与告警',
+            items: [
+              { messageId: m4.id, line: 'api-gateway 5xx 比例超过 2% 阈值，持续 10 分钟' },
+              { messageId: m2.id, line: '评审会改到周五 15:00，需提前看议程和遗留问题清单' },
+            ],
+          },
+          {
+            title: '安全与账单',
+            items: [
+              { messageId: m0.id, line: '新设备登录 GitHub 需要输入验证码 482913' },
+              { messageId: m1.id, line: 'Example Inc. 本月订阅扣款 ¥168.00 已成功（订单 #2291-0042）' },
+              { messageId: m3.id, line: 'Google 账号新建了应用密码，非本人操作需立即检查' },
+            ],
+          },
+          {
+            title: '订阅与归档示例',
+            items: [
+              { messageId: 'a1:1:801', line: '双十一预售提前开启，全场满减叠加券（该邮件已在本地归档）' },
+            ],
+          },
+        ],
+        stats: { total: 18, included: 14, filtered: 4 },
+      },
+      entries: [
+        { ord: 0, messageId: m0.id, accountId: m0.accountId, subject: m0.subject, from: m0.from, date: m0.date, category: 'code', importance: 3, summary: m0.ai?.summary ?? '', archived: false },
+        { ord: 1, messageId: m1.id, accountId: m1.accountId, subject: m1.subject, from: m1.from, date: m1.date, category: 'bill', importance: 2, summary: m1.ai?.summary ?? '', archived: false },
+        { ord: 2, messageId: m2.id, accountId: m2.accountId, subject: m2.subject, from: m2.from, date: m2.date, category: 'important', importance: 3, summary: m2.ai?.summary ?? '', archived: false },
+        { ord: 3, messageId: m3.id, accountId: m3.accountId, subject: m3.subject, from: m3.from, date: m3.date, category: 'notification', importance: 2, summary: m3.ai?.summary ?? '', archived: false },
+        { ord: 4, messageId: m4.id, accountId: m4.accountId, subject: m4.subject, from: m4.from, date: m4.date, category: 'important', importance: 3, summary: m4.ai?.summary ?? '', archived: false },
+        { ord: 5, messageId: 'a1:1:801', accountId: 'a1', subject: '双十一预售提前开启，全场满减叠加券', from: { name: '某电商', address: 'promo@shop.example.com' }, date: now - 40 * 86_400_000, category: 'promo', importance: 0, summary: '电商促销广告', archived: true },
+      ],
+    },
+    {
+      id: 'dg-weekly-1',
+      kind: 'weekly',
+      periodKey: 'weekly:2026-W49',
+      periodStart: now - 7 * 86_400_000,
+      periodEnd: now - 86_400_000,
+      createdAt: now - 3 * 86_400_000,
+      status: 'ready',
+      title: '2026 年第 49 周 邮件整理',
+      overview: '本周共处理 92 封邮件，包含 2 笔云服务与订阅账单、3 条安全提醒以及若干技术周刊订阅。',
+      model: 'claude-haiku-4-5',
+      error: null,
+      messageCount: 92,
+      content: {
+        overview: '本周共处理 92 封邮件，包含 2 笔云服务与订阅账单、3 条安全提醒以及若干技术周刊订阅。',
+        highlights: [
+          {
+            text: '本周共有 2 笔自动续费扣款成功，金额均在正常范围内。',
+            messageIds: [m1.id],
+          },
+        ],
+        groups: [
+          {
+            title: '账单汇总',
+            items: [
+              { messageId: m1.id, line: 'Example Inc. 本月订阅扣款 ¥168.00' },
+            ],
+          },
+        ],
+        stats: { total: 92, included: 68, filtered: 24 },
+      },
+      entries: [
+        { ord: 0, messageId: m1.id, accountId: m1.accountId, subject: m1.subject, from: m1.from, date: m1.date, category: 'bill', importance: 2, summary: m1.ai?.summary ?? '', archived: false },
+      ],
+    },
+  ];
+}
+
 function makeClient(scene: Scene): MailClient {
   let accounts: MailAccount[] = scene === 'empty' || scene === 'outlook' ? [] : ACCOUNTS.map((a) => (scene === 'error' && a.id === 'a4' ? { ...a, needsReauth: true } : { ...a }));
   // Outlook 场景：把 Outlook 排第一、去掉 Gmail，让添加表单默认选中它
   const presets = scene === 'outlook' ? [PRESETS[3], ...PRESETS.filter((p) => p.id !== 'gmail' && p.id !== 'outlook')] : PRESETS;
-  const items = makeItems();
-  let settings: MailSettings = { ...DEFAULT_MAIL_SETTINGS };
+  let items = makeItems();
+  let archived: MailArchivedItem[] = makeInitialArchived();
+  let digests: MailDigestDetail[] = makeDigests(items);
+  let settings: MailSettings = {
+    ...DEFAULT_MAIL_SETTINGS,
+    digest: { ...DEFAULT_MAIL_SETTINGS.digest, frequency: 'daily', hour: 8, minute: 0 },
+  };
   let window = 50;
   const jobs = new Map<string, number>();
+
+  const matchFilter = (m: MailSummary, f: MailBatchFilter): boolean => {
+    if (f.accountId && m.accountId !== f.accountId) return false;
+    if (f.category && !inCategory(m, f.category)) return false;
+    if (f.fromAddr && (m.from?.address ?? '').toLowerCase() !== f.fromAddr.toLowerCase()) return false;
+    if (f.before !== undefined && m.date >= f.before) return false;
+    if (f.q) {
+      const ql = f.q.toLowerCase();
+      if (![m.subject, m.from?.name, m.from?.address, m.snippet, m.ai?.summary].some((t) => t?.toLowerCase().includes(ql))) return false;
+    }
+    return true;
+  };
+
   return {
     accounts: async () => { await sleep(150); return accounts.slice(); },
     presets: async () => presets,
@@ -251,11 +393,21 @@ function makeClient(scene: Scene): MailClient {
       const syncedAt: Record<string, number> = {};
       for (const a of accounts) syncedAt[a.id] = Date.now() - 2 * 60_000;
       const off = o.offset ?? 0;
-      return { items: capped.slice(off, off + (o.limit ?? 50)), total: capped.length, hasMore: capped.length < pool.length, unread, errors, counts, syncedAt };
+      return {
+        items: capped.slice(off, off + (o.limit ?? 50)),
+        total: capped.length,
+        hasMore: capped.length < pool.length,
+        unread,
+        errors,
+        counts,
+        syncedAt,
+        archivedCount: archived.length,
+      };
     },
     message: async (id) => {
       await sleep(120);
-      const s = items.find((m) => m.id === id)!;
+      const s = items.find((m) => m.id === id);
+      if (!s) throw new Error('已归档');
       s.seen = true;
       const idx = items.indexOf(s);
       const m: MailMessage = {
@@ -282,7 +434,90 @@ function makeClient(scene: Scene): MailClient {
     },
     sync: async () => { await sleep(900); return { ok: true }; },
     settings: async () => settings,
-    saveSettings: async (p) => { await sleep(200); settings = { ...settings, ...p }; return settings; },
+    saveSettings: async (p) => {
+      await sleep(200);
+      settings = {
+        ...settings,
+        ...p,
+        ai: p.ai ? { ...settings.ai, ...p.ai } : settings.ai,
+        digest: p.digest ? { ...settings.digest, ...p.digest } : settings.digest,
+      };
+      return settings;
+    },
+    batch: async (req) => {
+      await sleep(180);
+      if (req.action === 'unarchive') {
+        const idSet = new Set(req.ids ?? []);
+        const hit = archived.filter((a) => idSet.has(a.id));
+        if (!req.dryRun) {
+          archived = archived.filter((a) => !idSet.has(a.id));
+        }
+        return { matched: hit.length, done: req.dryRun ? 0 : hit.length, errors: [] };
+      }
+      const targets = req.ids
+        ? items.filter((m) => req.ids!.includes(m.id))
+        : req.filter
+          ? items.filter((m) => matchFilter(m, req.filter!))
+          : [];
+      if (req.dryRun) return { matched: targets.length, done: 0, errors: [] };
+      const idSet = new Set(targets.map((t) => t.id));
+      if (req.action === 'archive') {
+        const now = Date.now();
+        const added: MailArchivedItem[] = targets.map((t) => {
+          const [, uv = '1', u = '0'] = t.id.split(':');
+          return {
+            id: t.id,
+            accountId: t.accountId,
+            uidValidity: uv,
+            uid: Number(u),
+            archivedAt: now,
+            subject: t.subject,
+            from: t.from,
+            date: t.date,
+          };
+        });
+        archived = [...added, ...archived];
+        items = items.filter((m) => !idSet.has(m.id));
+        digests = digests.map((d) => ({
+          ...d,
+          entries: d.entries.map((e) => (idSet.has(e.messageId) ? { ...e, archived: true } : e)),
+        }));
+      } else if (req.action === 'seen' || req.action === 'unseen') {
+        const seen = req.action === 'seen';
+        items = items.map((m) => (idSet.has(m.id) ? { ...m, seen } : m));
+      }
+      return { matched: targets.length, done: targets.length, errors: [] };
+    },
+    archivedList: async (o = {}) => {
+      await sleep(80);
+      const pool = o.account ? archived.filter((a) => a.accountId === o.account) : archived;
+      const off = o.offset ?? 0;
+      const lim = o.limit ?? 50;
+      return { items: pool.slice(off, off + lim), total: pool.length };
+    },
+    digests: async () => {
+      await sleep(80);
+      return digests.map(({ content: _c, entries: _e, ...sum }): MailDigestSummary => sum);
+    },
+    digest: async (id) => {
+      await sleep(80);
+      const d = digests.find((x) => x.id === id);
+      if (!d) throw new Error('整理不存在');
+      return { ...d, entries: d.entries.map((e) => ({ ...e })) };
+    },
+    digestRun: async (kind = 'daily') => {
+      await sleep(500);
+      const base = digests[0];
+      const next: MailDigestDetail = {
+        ...base,
+        id: `dg-run-${Date.now()}`,
+        kind,
+        createdAt: Date.now(),
+        title: kind === 'weekly' ? '本周即时整理' : '今日即时整理',
+      };
+      digests = [next, ...digests];
+      return next;
+    },
     oauthStart: async () => {
       await sleep(500);
       const jobId = `job${jobs.size + 1}`;
@@ -336,13 +571,17 @@ function makeNotices(): Notice[] {
   ];
 }
 
-function makeNoticeClient(flash: boolean): MailNoticeClient {
+function makeNoticeClient(mode: string | null): MailNoticeClient {
   const all = makeNotices();
   return {
     list: async () => all.slice(1),
     read: async () => ({ ok: true }),
     subscribe: (l: (m: ServerMsg) => void) => {
-      if (!flash) return () => {};
+      if (mode === 'pill') return () => {};
+      if (mode === 'digest') {
+        const t = setTimeout(() => l({ t: 'mail.digest', digest: { id: 'dg-daily-1', title: '12 月 11 日 邮件整理', kind: 'daily' } } as ServerMsg), 300);
+        return () => clearTimeout(t);
+      }
       const t = setTimeout(() => l({ t: 'mail.notify', notice: all[0] } as ServerMsg), 300);
       return () => clearTimeout(t);
     },
@@ -353,14 +592,18 @@ export default function MailDevPage() {
   const params = new URLSearchParams(location.search);
   const isWindow = params.get('window') === '1';
   const rawView = params.get('view');
-  const initialView = rawView === 'accounts' || rawView === 'settings' || rawView === 'inbox' ? rawView : undefined;
+  const initialView: MailView | undefined =
+    rawView === 'accounts' || rawView === 'settings' || rawView === 'inbox' || rawView === 'digests' || rawView === 'archived'
+      ? rawView
+      : undefined;
+  const initialSelectMode = params.get('select') === '1';
   const [scene, setScene] = useState<Scene>(() => (SCENES.some((s) => s.id === params.get('scene')) ? (params.get('scene') as Scene) : 'ready'));
   const [theme, setTheme] = useState<'dark' | 'light'>(() => (params.get('theme') === 'light' ? 'light' : 'dark'));
   useLayoutEffect(() => {
     document.documentElement.dataset.theme = theme;
   }, [theme]);
   const client = useMemo(() => makeClient(scene), [scene]);
-  const noticeClient = useMemo(() => makeNoticeClient(params.get('notice') !== 'pill'), [scene]); // eslint-disable-line react-hooks/exhaustive-deps
+  const noticeClient = useMemo(() => makeNoticeClient(params.get('notice')), [scene]); // eslint-disable-line react-hooks/exhaustive-deps
 
   if (isWindow) {
     return (
@@ -369,6 +612,7 @@ export default function MailDevPage() {
         open
         mode="window"
         initialView={initialView}
+        initialSelectMode={initialSelectMode}
         onClose={() => undefined}
         onDock={() => undefined}
         client={client}
@@ -382,8 +626,16 @@ export default function MailDevPage() {
         <button key={s.id} type="button" aria-pressed={scene === s.id} onClick={() => setScene(s.id)}>{s.name}</button>
       ))}
       <button type="button" onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}>{theme === 'dark' ? '浅色' : '深色'}</button>
-      <MailPanel key={scene} open={scene !== 'notice'} initialView={initialView} onClose={() => undefined} onPopout={() => undefined} client={client} />
-      {scene === 'notice' && <MailNotice key={scene} suppressed={false} onOpen={() => undefined} client={noticeClient} />}
+      <MailPanel
+        key={scene}
+        open={scene !== 'notice'}
+        initialView={initialView}
+        initialSelectMode={initialSelectMode}
+        onClose={() => undefined}
+        onPopout={() => undefined}
+        client={client}
+      />
+      {scene === 'notice' && <MailNotice key={scene} suppressed={false} onOpen={() => undefined} onOpenDigest={() => undefined} client={noticeClient} />}
     </div>
   );
 }

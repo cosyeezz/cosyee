@@ -173,6 +173,7 @@
 }
 .cz-mnotice__ic[data-kind='code'] { background: color-mix(in srgb, var(--ok) 16%, transparent); color: var(--ok); }
 .cz-mnotice__ic[data-kind='important'] { background: color-mix(in srgb, var(--warn) 16%, transparent); color: var(--warn); }
+.cz-mnotice__ic[data-kind='digest'] { background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent); }
 
 .cz-mnotice__text { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .cz-mnotice__meta { display: flex; align-items: baseline; gap: var(--sp-2); min-width: 0; }

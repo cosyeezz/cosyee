@@ -8,7 +8,14 @@ import type {
   KeepLoginItem,
   MailAccount,
   MailAccountInput,
+  MailArchivedListResponse,
+  MailBatchFilter,
+  MailBatchRequest,
+  MailBatchResult,
   MailCategoryFilter,
+  MailDigestDetail,
+  MailDigestKind,
+  MailDigestSummary,
   MailFillField,
   MailListResponse,
   MailMessage,
@@ -17,6 +24,7 @@ import type {
   MailPreset,
   MailRevealField,
   MailSettings,
+  MailSettingsPatch,
   MailSummary,
   MailTestResult,
   ServerMsg,
@@ -25,38 +33,35 @@ import { DEFAULT_MAIL_SETTINGS } from '@cosyee/shared';
 import { api, socket } from '../../core/api';
 import { openInPanel } from '../browser/links';
 import { Icon, type IconName } from '../icons/Icon';
-import { Badge, Button, Chip, IconButton, Select, TextField } from '../kit';
+import { Button, Chip, IconButton, Select, TextField } from '../kit';
 import { useMediaQuery } from '../layout/useMediaQuery';
+import { Menu, type MenuEntry } from '../menus/Menu';
 import { useDismiss } from '../sidebar/useDismiss';
 import { useFocusTrap } from '../sidebar/useFocusTrap';
 import { inertLeaving, useAlwaysPresence } from '../twofa/motion';
 import { MailAccounts } from './MailAccounts';
+import { MailArchived } from './MailArchived';
+import { MailBatchDialog, type MailBatchTarget } from './MailBatchDialog';
+import { MailDigests } from './MailDigests';
 import { MailReader } from './MailReader';
+import { MailRow } from './MailRow';
 import { MailSettingsView } from './MailSettings';
-import { CATEGORY_META, listDate, senderName, syncedText } from './mailFormat';
+import { senderName, syncedText } from './mailFormat';
+import {
+  EMPTY_SELECTION,
+  clearSelectionOnFilterChange,
+  enterSelection,
+  exitSelection,
+  selectAllFiltered,
+  selectAllLoaded,
+  syncSelectionWithItems,
+  toggleSelect,
+  type MailSelectionState,
+} from './mailSelection';
 import './MailPanel.css';
 
 /** 窄屏邮箱下拉里「所有邮箱」的取值（下拉不接受空字符串） */
 const ALL_ACCTS = '__all';
-
-/** 把文本里与搜索词相同（不区分大小写）的片段包进 <mark>；无搜索词原样返回 */
-function highlight(text: string, q: string): React.ReactNode {
-  if (!q || !text) return text;
-  const lower = text.toLowerCase();
-  const needle = q.toLowerCase();
-  const out: React.ReactNode[] = [];
-  let from = 0;
-  let at = lower.indexOf(needle);
-  if (at < 0) return text;
-  while (at >= 0) {
-    if (at > from) out.push(text.slice(from, at));
-    out.push(<mark key={at} className="cz-mail-hl">{text.slice(at, at + needle.length)}</mark>);
-    from = at + needle.length;
-    at = lower.indexOf(needle, from);
-  }
-  if (from < text.length) out.push(text.slice(from));
-  return out;
-}
 
 export interface MailListQuery {
   account?: string;
@@ -80,7 +85,12 @@ export interface MailClient {
   setSeen(id: string, seen: boolean): Promise<unknown>;
   sync(account?: string): Promise<unknown>;
   settings(): Promise<MailSettings>;
-  saveSettings(patch: Partial<MailSettings>): Promise<MailSettings>;
+  saveSettings(patch: MailSettingsPatch): Promise<MailSettings>;
+  batch(input: MailBatchRequest): Promise<MailBatchResult>;
+  archivedList(o?: { account?: string; limit?: number; offset?: number }): Promise<MailArchivedListResponse>;
+  digests(o?: { limit?: number; offset?: number }): Promise<MailDigestSummary[]>;
+  digest(id: string): Promise<MailDigestDetail>;
+  digestRun(kind?: MailDigestKind): Promise<MailDigestDetail>;
   oauthStart(input: { email: string; accountId?: string; proxy?: string }): Promise<MailOAuthStart>;
   oauthJob(jobId: string): Promise<MailOAuthJob>;
   attachmentUrl(id: string, index: number, download?: boolean): string;
@@ -113,6 +123,11 @@ const defaultClient: MailClient = {
   sync: (account) => api.mailSync(account),
   settings: () => api.mailSettings(),
   saveSettings: (p) => api.mailSaveSettings(p),
+  batch: (i) => api.mailBatch(i),
+  archivedList: (o) => api.mailArchivedList(o),
+  digests: (o) => api.mailDigests(o),
+  digest: (id) => api.mailDigest(id),
+  digestRun: (kind) => api.mailDigestRun(kind),
   oauthStart: (i) => api.mailOAuthStart(i),
   oauthJob: (id) => api.mailOAuthJob(id),
   attachmentUrl: (id, index, download) => api.mailAttachmentUrl(id, index, download),
@@ -134,8 +149,12 @@ export interface MailPanelProps {
   client?: MailClient;
   /** 打开后直接阅读这封（通知浮窗跳转） */
   initialMessageId?: string | null;
+  /** 打开后直接查看这份定期整理（通知浮窗跳转） */
+  initialDigestId?: string | null;
   /** 初始子视图（用于调试预览） */
   initialView?: View;
+  /** 初始进入多选模式（用于调试预览） */
+  initialSelectMode?: boolean;
   /** modal：居中大模态（默认）；window：铺满独立窗口 */
   mode?: 'modal' | 'window';
   /** 模态模式下点「在独立窗口打开」（仅桌面客户端传入） */
@@ -156,30 +175,42 @@ type ListState = {
   errors: MailListResponse['errors'];
   counts: Partial<Record<MailCategoryFilter, number>>;
   syncedAt: Record<string, number>;
+  archivedCount: number;
 };
 
-const EMPTY_LIST: ListState = { items: [], total: 0, hasMore: false, unread: {}, errors: [], counts: {}, syncedAt: {} };
+const EMPTY_LIST: ListState = {
+  items: [],
+  total: 0,
+  hasMore: false,
+  unread: {},
+  errors: [],
+  counts: {},
+  syncedAt: {},
+  archivedCount: 0,
+};
 
-const CATEGORIES: { id: MailCategoryFilter; name: string; icon: IconName }[] = [
+const CATEGORIES: { id: MailCategoryFilter; name: string; icon: IconName; cleanable?: boolean }[] = [
   { id: 'all', name: '全部', icon: 'inbox' },
   { id: 'important', name: '重要', icon: 'star' },
-  { id: 'code', name: '验证码', icon: 'key' },
+  { id: 'code', name: '验证码', icon: 'key', cleanable: true },
   { id: 'bill', name: '账单', icon: 'file' },
-  { id: 'subscription', name: '订阅', icon: 'bookmark' },
-  { id: 'filtered', name: '已过滤', icon: 'eye-off' },
+  { id: 'subscription', name: '订阅', icon: 'bookmark', cleanable: true },
+  { id: 'filtered', name: '已过滤', icon: 'eye-off', cleanable: true },
 ];
 
 /** 打开本面板的按钮所在处：按下时不当作点外部 */
 const TRIGGERS = 'cosyee-titlebar, [data-toolbox-trigger], .cz-shell__expand, .cz-mnotice';
 
-type View = 'inbox' | 'accounts' | 'settings';
+export type View = 'inbox' | 'digests' | 'archived' | 'accounts' | 'settings';
 
 export default function MailPanel({
   open,
   onClose,
   client = defaultClient,
   initialMessageId,
+  initialDigestId,
   initialView = 'inbox',
+  initialSelectMode = false,
   mode = 'modal',
   onPopout,
   onDock,
@@ -193,7 +224,8 @@ export default function MailPanel({
   const [presets, setPresets] = useState<MailPreset[]>([]);
   const [settings, setSettings] = useState<MailSettings>(DEFAULT_MAIL_SETTINGS);
   const [acctErr, setAcctErr] = useState<string | null>(null);
-  const [view, setView] = useState<View>(initialView);
+  const [view, setView] = useState<View>(initialDigestId ? 'digests' : initialView);
+  const [digestTarget, setDigestTarget] = useState<string | null>(initialDigestId ?? null);
   const [reauthId, setReauthId] = useState<string | null>(null);
 
   const [acctFilter, setAcctFilter] = useState('');
@@ -217,8 +249,21 @@ export default function MailPanel({
   const [seenBusy, setSeenBusy] = useState(false);
   const msgSeq = useRef(0);
 
-  useFocusTrap(panelRef, !isWindow && open && !leaving);
-  useDismiss(!isWindow && open && !leaving, panelRef, onClose, { ignore: TRIGGERS });
+  // 多选与批量
+  const [sel, setSel] = useState<MailSelectionState>(() =>
+    initialSelectMode ? enterSelection(EMPTY_SELECTION) : EMPTY_SELECTION,
+  );
+  const [batchBusy, setBatchBusy] = useState(false);
+  const [batchNotice, setBatchNotice] = useState<{ tone: 'ok' | 'warn' | 'err'; text: string } | null>(null);
+  const [batchDialog, setBatchDialog] = useState<MailBatchTarget | null>(null);
+  const [rowMenu, setRowMenu] = useState<{
+    item: MailSummary;
+    at?: { x: number; y: number };
+    anchor?: HTMLElement | null;
+  } | null>(null);
+
+  useFocusTrap(panelRef, !isWindow && open && !leaving && !batchDialog);
+  useDismiss(!isWindow && open && !leaving && !batchDialog && !rowMenu, panelRef, onClose, { ignore: TRIGGERS });
 
   const loadAccounts = useCallback(async () => {
     try {
@@ -261,7 +306,9 @@ export default function MailPanel({
           errors: r.errors,
           counts: r.counts ?? {},
           syncedAt: r.syncedAt ?? {},
+          archivedCount: r.archivedCount ?? 0,
         });
+        setSel((prev) => syncSelectionWithItems(prev, r.items.map((x) => x.id)));
       } catch (e) {
         if (seq === reqSeq.current) setListErr(errText(e));
       } finally {
@@ -287,13 +334,14 @@ export default function MailPanel({
     if (stale.current) void loadList({ quiet: list.items.length > 0 });
   }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // 筛选 / 搜索变化时重读列表（首次由上面的打开流程负责）
-  const firstFilter = useRef(true);
+  // 筛选 / 搜索变化时清空选择并重读列表（用 prevFilter 比较，避免 StrictMode 重挂载误清空）
+  const prevFilter = useRef({ acctFilter, category, query });
   useEffect(() => {
-    if (firstFilter.current) {
-      firstFilter.current = false;
-      return;
-    }
+    const prev = prevFilter.current;
+    if (prev.acctFilter === acctFilter && prev.category === category && prev.query === query) return;
+    prevFilter.current = { acctFilter, category, query };
+    setSel(clearSelectionOnFilterChange());
+    setBatchNotice(null);
     if (open) void loadList();
   }, [acctFilter, category, query]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -365,6 +413,37 @@ export default function MailPanel({
     void openMessage(initialMessageId);
   }, [open, initialMessageId, openMessage]);
 
+  // 通知浮窗跳转：打开指定整理
+  useEffect(() => {
+    if (!open || !initialDigestId) return;
+    setDigestTarget(initialDigestId);
+    setView('digests');
+  }, [open, initialDigestId]);
+
+  const orderedIds = useMemo(() => list.items.map((x) => x.id), [list.items]);
+
+  // 多选快捷键：Ctrl/⌘+A 全选当前列表；Esc 退出选择模式（捕获阶段拦截，避免关闭面板）
+  useEffect(() => {
+    if (!open || view !== 'inbox' || batchDialog) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && sel.active) {
+        e.preventDefault();
+        e.stopPropagation();
+        setSel(exitSelection());
+        return;
+      }
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'a') {
+        const tag = (e.target as HTMLElement | null)?.tagName;
+        if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+        if (orderedIds.length === 0) return;
+        e.preventDefault();
+        setSel(selectAllLoaded(orderedIds));
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [open, view, batchDialog, sel.active, orderedIds]);
+
   const toggleSeen = useCallback(
     async (seen: boolean) => {
       if (!msg) return;
@@ -422,11 +501,95 @@ export default function MailPanel({
     setList((l) => ({ ...l, items: [] }));
   };
 
-  const saveSettings = async (patch: Partial<MailSettings>) => {
+  const saveSettings = async (patch: MailSettingsPatch) => {
     const next = await client.saveSettings(patch);
     setSettings(next);
     return next;
   };
+
+  const currentFilter = useMemo<MailBatchFilter>(() => {
+    const f: MailBatchFilter = { category };
+    if (acctFilter) f.accountId = acctFilter;
+    if (query) f.q = query;
+    return f;
+  }, [category, acctFilter, query]);
+
+  const formatBatchResult = useCallback(
+    (action: 'archive' | 'seen' | 'unseen', res: MailBatchResult): { tone: 'ok' | 'warn'; text: string } => {
+      const verb = action === 'archive' ? '归档' : action === 'seen' ? '标为已读' : '标为未读';
+      if (res.errors.length > 0) {
+        const errPart = res.errors
+          .map((er) => `${acctById.get(er.accountId)?.label || acctById.get(er.accountId)?.email || er.accountId}：${er.message}`)
+          .join('；');
+        return { tone: 'warn', text: `已${verb} ${res.done}/${res.matched} 封，部分失败（${errPart}）` };
+      }
+      return { tone: 'ok', text: `已${verb} ${res.done} 封邮件` };
+    },
+    [acctById],
+  );
+
+  const runBatch = async (action: 'archive' | 'seen' | 'unseen') => {
+    const count = sel.allFiltered ? list.total : sel.ids.size;
+    if (count === 0) return;
+    setBatchBusy(true);
+    setBatchNotice(null);
+    try {
+      const req: MailBatchRequest = sel.allFiltered
+        ? { action, filter: currentFilter }
+        : { action, ids: Array.from(sel.ids) };
+      const res = await client.batch(req);
+      const archivedCurrent = action === 'archive' && selId && (sel.allFiltered || sel.ids.has(selId));
+      setSel(exitSelection());
+      if (archivedCurrent) closeReader();
+      setBatchNotice(formatBatchResult(action, res));
+      await loadList({ quiet: true, limit: listLimit.current });
+    } catch (e) {
+      setBatchNotice({ tone: 'err', text: `操作失败：${errText(e)}` });
+    } finally {
+      setBatchBusy(false);
+    }
+  };
+
+  const handleToggleSelect = useCallback(
+    (id: string, shift: boolean) => {
+      setSel((prev) => toggleSelect(prev, id, orderedIds, { shift }));
+    },
+    [orderedIds],
+  );
+
+  const rowMenuItems = useMemo<MenuEntry[]>(() => {
+    if (!rowMenu) return [];
+    const it = rowMenu.item;
+    const isChecked = sel.ids.has(it.id);
+    const items: MenuEntry[] = [
+      {
+        key: 'select',
+        label: isChecked ? '取消选择' : '选择',
+        icon: 'check',
+        onSelect: () => handleToggleSelect(it.id, false),
+      },
+    ];
+    if (it.from?.address) {
+      const fromAddr = it.from.address;
+      const fromLabel = senderName(it.from);
+      items.push(
+        { kind: 'sep', key: 'sep-sender' },
+        {
+          key: 'archive-sender-all',
+          label: '归档这个发件人的全部邮件',
+          icon: 'trash',
+          onSelect: () => setBatchDialog({ kind: 'sender-all', fromAddr, fromLabel, accountId: acctFilter || undefined }),
+        },
+        {
+          key: 'archive-sender-30d',
+          label: '归档该发件人 30 天前的',
+          icon: 'hourglass',
+          onSelect: () => setBatchDialog({ kind: 'sender-old', fromAddr, fromLabel, days: 30, accountId: acctFilter || undefined }),
+        },
+      );
+    }
+    return items;
+  }, [rowMenu, sel.ids, handleToggleSelect, acctFilter]);
 
   if (!mounted) return null;
 
@@ -442,10 +605,19 @@ export default function MailPanel({
           totalUnread ? `${totalUnread} 封未读` : '',
           syncing ? '正在同步…' : lastSync ? syncedText(lastSync) : '',
         ].filter(Boolean).join(' · ');
-  const title = view === 'accounts' ? '邮箱账号' : view === 'settings' ? '邮件设置' : '邮件';
+  const title = view === 'accounts'
+    ? '邮箱账号'
+    : view === 'settings'
+      ? '邮件设置'
+      : view === 'digests'
+        ? '邮件整理'
+        : view === 'archived'
+          ? '已归档'
+          : '邮件';
   const reauthAccounts = (accounts ?? []).filter((a) => a.needsReauth);
 
   const accountRows = (accounts ?? []).map((a) => ({ id: a.id, name: a.label || a.email, color: a.color, unread: list.unread[a.id] ?? 0, warn: !!a.needsReauth || list.errors.some((e) => e.accountId === a.id) }));
+  const selectedCount = sel.allFiltered ? list.total : sel.ids.size;
 
   return createPortal(
     <div className={`cz-mail-scrim${isWindow ? ' is-window' : ''}${leaving ? ' is-leaving' : ''}`}>
@@ -491,13 +663,23 @@ export default function MailPanel({
             </div>
           )}
           {view === 'inbox' && hasAccounts && (
+            <Button
+              size="sm"
+              variant={sel.active ? 'neutral' : 'ghost'}
+              onClick={() => setSel((prev) => (prev.active ? exitSelection() : enterSelection(prev)))}
+            >
+              {sel.active ? '完成' : '选择'}
+            </Button>
+          )}
+          {view === 'inbox' && hasAccounts && (
             <IconButton onClick={() => void syncNow()} title="立即同步" aria-label="立即同步" disabled={syncing} className={syncing ? 'cz-mail-spin' : undefined}>
               <Icon name="refresh" size={15} />
             </IconButton>
           )}
           {view === 'inbox' && hasAccounts && (
             <>
-              {/* 宽屏在侧栏底部；窄屏侧栏收起，入口放到头部 */}
+              {/* 宽屏在侧栏；窄屏侧栏收起，入口放到头部 */}
+              <IconButton className="cz-mail-head__narrow" onClick={() => { setDigestTarget(null); setView('digests'); }} title="邮件整理" aria-label="邮件整理"><Icon name="note" size={15} /></IconButton>
               <IconButton className="cz-mail-head__narrow" onClick={() => setView('accounts')} title="管理邮箱" aria-label="管理邮箱"><Icon name="users" size={15} /></IconButton>
               <IconButton className="cz-mail-head__narrow" onClick={() => setView('settings')} title="邮件设置" aria-label="邮件设置"><Icon name="settings" size={15} /></IconButton>
             </>
@@ -525,7 +707,46 @@ export default function MailPanel({
 
         {view === 'settings' ? (
           <div className="cz-mail-body cz-mail-body--page">
-            <MailSettingsView settings={settings} onSave={saveSettings} />
+            <MailSettingsView
+              settings={settings}
+              onSave={saveSettings}
+              onRunDigest={(kind) => client.digestRun(kind)}
+              onOpenDigest={(id) => {
+                setDigestTarget(id);
+                setView('digests');
+              }}
+            />
+          </div>
+        ) : view === 'digests' ? (
+          <div className="cz-mail-body cz-mail-body--full">
+            <MailDigests
+              initialDigestId={digestTarget}
+              twoLevel={twoLevel}
+              loadDigests={(o) => client.digests(o)}
+              loadDigest={(id) => client.digest(id)}
+              runDigest={(kind) => client.digestRun(kind)}
+              onBatch={(req) => client.batch(req)}
+              onOpenMessage={(id) => {
+                setView('inbox');
+                void openMessage(id);
+              }}
+              onArchived={() => {
+                stale.current = true;
+                void loadList({ quiet: true, limit: listLimit.current });
+              }}
+            />
+          </div>
+        ) : view === 'archived' ? (
+          <div className="cz-mail-body cz-mail-body--full">
+            <MailArchived
+              accounts={accounts ?? []}
+              loadArchived={(o) => client.archivedList(o)}
+              onBatch={(req) => client.batch(req)}
+              onChanged={() => {
+                stale.current = true;
+                void loadList({ quiet: true, limit: listLimit.current });
+              }}
+            />
           </div>
         ) : view === 'accounts' || !accounts ? (
           <div className="cz-mail-body cz-mail-body--page">
@@ -557,20 +778,53 @@ export default function MailPanel({
                 {CATEGORIES.map((c) => {
                   const n = list.counts[c.id];
                   return (
-                    <button
-                      key={c.id}
-                      type="button"
-                      className="cz-mail-nav"
-                      aria-pressed={category === c.id}
-                      data-cat={c.id}
-                      onClick={() => pickCategory(c.id)}
-                    >
-                      <span className="cz-mail-nav__ic" aria-hidden="true"><Icon name={c.icon} size={14} /></span>
-                      <span className="cz-mail-nav__name">{c.name}</span>
-                      {!!n && <span className="cz-mail-nav__n">{n}</span>}
-                    </button>
+                    <div key={c.id} className="cz-mail-nav-row">
+                      <button
+                        type="button"
+                        className="cz-mail-nav"
+                        aria-pressed={category === c.id}
+                        data-cat={c.id}
+                        onClick={() => pickCategory(c.id)}
+                      >
+                        <span className="cz-mail-nav__ic" aria-hidden="true"><Icon name={c.icon} size={14} /></span>
+                        <span className="cz-mail-nav__name">{c.name}</span>
+                        {!!n && <span className="cz-mail-nav__n">{n}</span>}
+                      </button>
+                      {c.cleanable && (
+                        <IconButton
+                          size="sm"
+                          className="cz-mail-nav__clean"
+                          title={`一键清理「${c.name}」…`}
+                          aria-label={`一键清理「${c.name}」`}
+                          onClick={() =>
+                            setBatchDialog({
+                              kind: 'category-clean',
+                              category: c.id,
+                              categoryName: c.name,
+                              accountId: acctFilter || undefined,
+                            })
+                          }
+                        >
+                          <Icon name="trash" size={12} />
+                        </IconButton>
+                      )}
+                    </div>
                   );
                 })}
+              </div>
+
+              <div className="cz-mail-side__group cz-mail-side__group--sep" role="group" aria-label="整理">
+                <button
+                  type="button"
+                  className="cz-mail-nav"
+                  onClick={() => {
+                    setDigestTarget(null);
+                    setView('digests');
+                  }}
+                >
+                  <span className="cz-mail-nav__ic" aria-hidden="true"><Icon name="note" size={14} /></span>
+                  <span className="cz-mail-nav__name">整理</span>
+                </button>
               </div>
 
               <div className="cz-mail-side__label">邮箱</div>
@@ -595,6 +849,11 @@ export default function MailPanel({
               </div>
 
               <div className="cz-mail-side__foot">
+                <button type="button" className="cz-mail-nav" onClick={() => setView('archived')}>
+                  <span className="cz-mail-nav__ic" aria-hidden="true"><Icon name="folder" size={14} /></span>
+                  <span className="cz-mail-nav__name">已归档</span>
+                  {list.archivedCount > 0 && <span className="cz-mail-nav__n">{list.archivedCount}</span>}
+                </button>
                 <button type="button" className="cz-mail-nav" onClick={() => setView('accounts')}>
                   <span className="cz-mail-nav__ic" aria-hidden="true"><Icon name="users" size={14} /></span>
                   <span className="cz-mail-nav__name">管理邮箱</span>
@@ -624,6 +883,10 @@ export default function MailPanel({
                       {!!list.counts[c.id] && <span className="cz-mail-nav__n">{list.counts[c.id]}</span>}
                     </Chip>
                   ))}
+                  <Chip size="sm" onClick={() => setView('archived')}>
+                    已归档
+                    {list.archivedCount > 0 && <span className="cz-mail-nav__n">{list.archivedCount}</span>}
+                  </Chip>
                 </div>
 
                 {reauthAccounts.length > 0 && (
@@ -639,6 +902,59 @@ export default function MailPanel({
                         <b>{acctById.get(er.accountId)?.label || acctById.get(er.accountId)?.email || er.accountId}</b>：{er.message}
                       </div>
                     ))}
+                  </div>
+                )}
+
+                {sel.active && (
+                  <div className="cz-mail-selbar" role="toolbar" aria-label="批量操作">
+                    <div className="cz-mail-selbar__row">
+                      <span className="cz-mail-selbar__count">
+                        已选 <b>{selectedCount}</b> 封
+                      </span>
+                      <div className="cz-mail-selbar__acts">
+                        <Button size="sm" variant="neutral" disabled={selectedCount === 0 || batchBusy} loading={batchBusy} onClick={() => void runBatch('archive')}>
+                          归档
+                        </Button>
+                        <Button size="sm" variant="ghost" disabled={selectedCount === 0 || batchBusy} onClick={() => void runBatch('seen')}>
+                          标已读
+                        </Button>
+                        <Button size="sm" variant="ghost" disabled={selectedCount === 0 || batchBusy} onClick={() => void runBatch('unseen')}>
+                          标未读
+                        </Button>
+                        <Button size="sm" variant="ghost" disabled={batchBusy} onClick={() => setSel(exitSelection())}>
+                          取消
+                        </Button>
+                      </div>
+                    </div>
+                    {list.total > 0 && !sel.allFiltered && (
+                      <div className="cz-mail-selbar__all">
+                        <button
+                          type="button"
+                          className="ui-link"
+                          disabled={batchBusy}
+                          onClick={() => setSel(selectAllFiltered(orderedIds))}
+                        >
+                          全选当前筛选结果（共 {list.total} 封）
+                        </button>
+                      </div>
+                    )}
+                    {sel.allFiltered && (
+                      <div className="cz-mail-selbar__all">
+                        已选中当前筛选下的全部 {list.total} 封邮件
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {batchNotice && (
+                  <div
+                    className={`cz-mail-banner${batchNotice.tone === 'ok' ? ' cz-mail-banner--ok' : batchNotice.tone === 'warn' ? ' cz-mail-banner--warn' : ''}`}
+                    role={batchNotice.tone === 'err' ? 'alert' : 'status'}
+                  >
+                    <span className={batchNotice.tone === 'err' ? 'cz-mail-err' : undefined}>{batchNotice.text}</span>
+                    <IconButton size="sm" aria-label="关闭提示" onClick={() => setBatchNotice(null)}>
+                      <Icon name="close" size={12} />
+                    </IconButton>
                   </div>
                 )}
 
@@ -681,39 +997,27 @@ export default function MailPanel({
                       </div>
                     </div>
                   ) : (
-                    <ul className={`cz-mail-items${listLoading && query ? ' is-stale' : ''}`}>
-                      {list.items.map((it) => {
-                        const a = acctById.get(it.accountId);
-                        const cat = it.ai ? CATEGORY_META[it.ai.category] : null;
-                        const line = it.ai?.summary || it.snippet;
-                        return (
-                          <li key={it.id}>
-                            <button
-                              type="button"
-                              className={`cz-mail-item${it.seen ? '' : ' is-unread'}`}
-                              aria-current={selId === it.id ? 'true' : undefined}
-                              onClick={() => void openMessage(it.id)}
-                              style={a ? ({ '--acct': a.color } as React.CSSProperties) : undefined}
-                            >
-                              <span className="cz-mail-item__row">
-                                <span className="cz-mail-acct__dot" title={a ? a.label || a.email : undefined} aria-hidden="true" />
-                                <span className="cz-mail-item__from">{highlight(senderName(it.from), query)}</span>
-                                {it.hasAttachments && <Icon name="paperclip" size={12} className="cz-mail-item__clip" />}
-                                <span className="cz-mail-item__date">{listDate(it.date)}</span>
-                              </span>
-                              <span className="cz-mail-item__subject">{it.subject ? highlight(it.subject, query) : '（无主题）'}</span>
-                              {(line || cat?.tag) && (
-                                <span className="cz-mail-item__row cz-mail-item__row--ai">
-                                  {cat?.tag && <Badge variant={cat.tone}>{cat.name}</Badge>}
-                                  {it.ai?.codes[0] && <span className="cz-mail-item__code">{it.ai.codes[0].value}</span>}
-                                  {line && <span className="cz-mail-item__sum">{highlight(line, query)}</span>}
-                                </span>
-                              )}
-                              {!it.seen && <span className="cz-mail-sr">未读</span>}
-                            </button>
-                          </li>
-                        );
-                      })}
+                    <ul
+                      className={`cz-mail-items${listLoading && query ? ' is-stale' : ''}`}
+                      role="listbox"
+                      aria-multiselectable={sel.active || undefined}
+                      aria-label="邮件列表"
+                    >
+                      {list.items.map((it) => (
+                        <MailRow
+                          key={it.id}
+                          item={it}
+                          account={acctById.get(it.accountId)}
+                          query={query}
+                          current={selId === it.id}
+                          selectMode={sel.active}
+                          checked={sel.allFiltered || sel.ids.has(it.id)}
+                          onOpen={(id) => void openMessage(id)}
+                          onToggleSelect={handleToggleSelect}
+                          onContextMenu={(item, at) => setRowMenu({ item, at })}
+                          onMoreMenu={(item, anchor) => setRowMenu({ item, anchor })}
+                        />
+                      ))}
                       {canMore && (
                         <li className="cz-mail-items__more">
                           <Button size="sm" variant="ghost" loading={moreBusy || (listLoading && list.items.length > 0)} onClick={loadMore}>加载更多</Button>
@@ -743,6 +1047,31 @@ export default function MailPanel({
           </div>
         )}
       </div>
+
+      {rowMenu && (
+        <Menu
+          anchor={rowMenu.anchor ?? null}
+          at={rowMenu.at}
+          placement="bottom"
+          align="end"
+          items={rowMenuItems}
+          onClose={() => setRowMenu(null)}
+        />
+      )}
+
+      {batchDialog && (
+        <MailBatchDialog
+          target={batchDialog}
+          onBatch={(req) => client.batch(req)}
+          onDone={(res) => {
+            setBatchNotice(formatBatchResult('archive', res));
+            if (selId) closeReader();
+            setSel(exitSelection());
+            void loadList({ quiet: true, limit: listLimit.current });
+          }}
+          onClose={() => setBatchDialog(null)}
+        />
+      )}
     </div>,
     document.body,
   );

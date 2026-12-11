@@ -691,13 +691,17 @@ export function MainApp() {
     });
   }, [mailWin.hasBridge, mailWin.open, mailWin.poppedRef]);
   const closeMail = useCallback(() => setMailOpen(false), []);
-  /** 通知浮窗跳转：打开邮件面板并直接阅读这封 */
+  /** 通知浮窗跳转：打开邮件面板并直接阅读这封，或打开定期整理 */
   const [mailTarget, setMailTarget] = useState<string | null>(null);
+  const [mailDigestTarget, setMailDigestTarget] = useState<string | null>(null);
   const popOutMail = useCallback(() => {
     if (!mailWin.hasBridge) return;
     setMailOpen(false);
-    mailWin.popout(mailTarget ? { query: { message: mailTarget } } : undefined);
-  }, [mailWin.hasBridge, mailWin.popout, mailTarget]);
+    const query: Record<string, string> = {};
+    if (mailDigestTarget) query.digest = mailDigestTarget;
+    else if (mailTarget) query.message = mailTarget;
+    mailWin.popout(Object.keys(query).length ? { query } : undefined);
+  }, [mailWin.hasBridge, mailWin.popout, mailTarget, mailDigestTarget]);
   const openMailAt = useCallback(
     (messageId: string) => {
       if (mailWin.hasBridge && (mailWin.poppedRef.current || getPopoutPref('mail'))) {
@@ -705,13 +709,29 @@ export function MainApp() {
         mailWin.open({ query: { message: messageId } }, { messageId });
         return;
       }
+      setMailDigestTarget(null);
       setMailTarget(messageId);
       if (!mailOpen) toggleMail();
     },
     [mailWin.hasBridge, mailWin.open, mailWin.poppedRef, mailOpen, toggleMail],
   );
+  const openMailDigest = useCallback(
+    (digestId: string) => {
+      if (mailWin.hasBridge && (mailWin.poppedRef.current || getPopoutPref('mail'))) {
+        mailWin.open({ query: { digest: digestId } }, { digestId });
+        return;
+      }
+      setMailTarget(null);
+      setMailDigestTarget(digestId);
+      if (!mailOpen) toggleMail();
+    },
+    [mailWin.hasBridge, mailWin.open, mailWin.poppedRef, mailOpen, toggleMail],
+  );
   useEffect(() => {
-    if (!mailOpen) setMailTarget(null);
+    if (!mailOpen) {
+      setMailTarget(null);
+      setMailDigestTarget(null);
+    }
   }, [mailOpen]);
   const mailShown = mailOpen || mailWin.popped;
 
@@ -3953,6 +3973,7 @@ export function MainApp() {
             open={mailOpen}
             onClose={closeMail}
             initialMessageId={mailTarget}
+            initialDigestId={mailDigestTarget}
             onPopout={mailWin.hasBridge ? popOutMail : undefined}
           />
         </Suspense>
@@ -3974,7 +3995,7 @@ export function MainApp() {
         </Suspense>
       )}
       <TransferNotice suppressed={filesOpen} onOpen={openFiles} />
-      <MailNotice suppressed={mailOpen} onOpen={openMailAt} />
+      <MailNotice suppressed={mailOpen} onOpen={openMailAt} onOpenDigest={openMailDigest} />
       <KeepLoginNotice />
       <VaultHost />
     </DelegateContext.Provider>

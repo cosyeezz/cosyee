@@ -1,31 +1,50 @@
-// 邮件独立窗口内容（由 ui/popout/PanelWindowApp 按注册表挂载，路径 /?panel=mail[&message=<id>]）。
-// 只处理邮件特有状态：读取初始 ?message=，以及收到主窗口 open(payload) 时切换到对应邮件。
+// 邮件独立窗口内容（由 ui/popout/PanelWindowApp 按注册表挂载，路径 /?panel=mail[&message=<id>|&digest=<id>]）。
+// 只处理邮件特有状态：读取初始 ?message= / ?digest=，以及收到主窗口 open(payload) 时切换到对应邮件或整理。
 import { useEffect, useState } from 'react';
 import type { PanelWindowProps } from '../popout/registry';
 import MailPanel from './MailPanel';
 
-function initialMessageId(search: string = location.search): string | null {
-  const id = new URLSearchParams(search).get('message');
+function initialParam(key: string, search: string = location.search): string | null {
+  const id = new URLSearchParams(search).get(key);
   return id && id.length > 0 ? id : null;
 }
 
-function payloadMessageId(payload: unknown): string | null {
-  if (typeof payload === 'string' && payload.length > 0) return payload;
+function payloadTarget(payload: unknown): { messageId?: string; digestId?: string } {
+  if (typeof payload === 'string' && payload.length > 0) return { messageId: payload };
   if (payload && typeof payload === 'object') {
-    const id = (payload as Record<string, unknown>).messageId;
-    if (typeof id === 'string' && id.length > 0) return id;
+    const rec = payload as Record<string, unknown>;
+    const out: { messageId?: string; digestId?: string } = {};
+    if (typeof rec.messageId === 'string' && rec.messageId.length > 0) out.messageId = rec.messageId;
+    if (typeof rec.digestId === 'string' && rec.digestId.length > 0) out.digestId = rec.digestId;
+    return out;
   }
-  return null;
+  return {};
 }
 
 export function MailWindowApp({ openEvent, onDock, onClose }: PanelWindowProps) {
-  const [target, setTarget] = useState<string | null>(() => initialMessageId());
+  const [target, setTarget] = useState<string | null>(() => initialParam('message'));
+  const [digestTarget, setDigestTarget] = useState<string | null>(() => initialParam('digest'));
 
   useEffect(() => {
     if (!openEvent) return;
-    const id = payloadMessageId(openEvent.payload);
-    if (id) setTarget(id);
+    const p = payloadTarget(openEvent.payload);
+    if (p.digestId) {
+      setTarget(null);
+      setDigestTarget(p.digestId);
+    } else if (p.messageId) {
+      setDigestTarget(null);
+      setTarget(p.messageId);
+    }
   }, [openEvent]);
 
-  return <MailPanel open mode="window" onClose={onClose} onDock={onDock} initialMessageId={target} />;
+  return (
+    <MailPanel
+      open
+      mode="window"
+      onClose={onClose}
+      onDock={onDock}
+      initialMessageId={target}
+      initialDigestId={digestTarget}
+    />
+  );
 }

@@ -40,13 +40,15 @@ paths:
 - 内置技能 `cosyee:mail`（`server/src/mail/skill.ts`、`assets/SKILL.md`）：
   - 生成 `bin/cosyee-mail`、`bin/cosyee-mail.mjs`（零依赖）、`skills/mail/SKILL.md`。支持 `accounts`、`list`、`read <id>`（无 text 时 HTML 粗转纯文本，超 20000 字截断）。默认开启（已登记 `BUILTIN_SKILLS`、`ASSET_DIRS`、`SKILL_DIR_BY_NAME`、`EVOLVE_SKILL_DIRS`）。
 - 前端：`web/src/ui/mail/`，工具箱 id `'mail'`（`prefs.ts`、`ToolboxMenu.tsx`、`MainApp.tsx` 的 `toggleMail`、事件 `cosyee:mail`），接口方法 `api.mail*`（`web/src/core/api.ts`），类型在 `shared/src/mail.ts`。
-  - `MailPanel.tsx`：居中大模态；宽屏三栏（侧栏分类「全部/重要/验证码/账单/订阅/已过滤」+ 邮箱筛选 + 底部「管理邮箱/设置」 / 列表 / 正文），≤1023px 侧栏收起：「管理邮箱 / 设置」移到头部，列表上方是换行的筛选行（邮箱下拉 + 分类芯片，不横向滚动，竖屏窗口也能看到入口），≤720px 列表与正文两级切换，≤600px 全屏。列表走本地缓存（`counts`/`syncedAt` 显示在标题副行），条目带 AI 分类徽标、验证码与摘要；`initialMessageId` 打开即定位到指定邮件。数据源可注入 `MailClient`。
+  - `MailPanel.tsx`：居中大模态；宽屏三栏（侧栏分类「全部/重要/验证码/账单/订阅/已过滤」含可清理分类旁「一键清理…」+「整理」入口 + 邮箱筛选 + 底部「已归档（N）/管理邮箱/设置」 / 列表 / 正文），≤1023px 侧栏收起：「选择/整理/管理邮箱/设置」移到头部，列表上方是换行的筛选行（邮箱下拉 + 分类芯片 +「已归档」芯片），≤720px 列表与正文两级切换，≤600px 全屏。列表走本地缓存（`counts`/`syncedAt` 显示在标题副行），由 `MailRow.tsx`（`div role="option"` + `.ui-checkbox`，不嵌 `<button>`）渲染，支持悬停复选框/右键/长按/头部「选择」进入多选、`mailSelection.ts` 管 Shift 连选与 Ctrl/⌘+A 全选、Esc 退出、筛选变化清空、选择工具栏（「全选当前筛选结果」走 `filter` 提交）；行右键/更多菜单与侧栏「一键清理…」走 `MailBatchDialog.tsx` 先 `dryRun` 预览命中数再执行。`initialMessageId` 打开定位邮件，`initialDigestId` 打开定位整理。数据源可注入 `MailClient`。
+  - `MailArchived.tsx`：本地已归档快照列表（主题/发件人/时间），支持按邮箱筛选、多选与单条「取消归档」及分页。
+  - `MailDigests.tsx`：定期整理页，左历史列表（顶部「立即整理」）+ 右详情（概览、重点与分组条目），点击条目直达邮件，已归档条目置灰不可点，每组支持「归档这组」（`mailBatch` `ids`）；≤720px 列表/详情两级切换。
   - `MailReader.tsx`：顶部 AI 卡片（分类、摘要、可复制的大号验证码、账单等事实网格）；正文放 `sandbox` iframe（不许脚本）+ `srcdoc`，CSP 默认拦远程图片，「显示图片」后放开；固定宽度的邮件由阅读区按容器宽度整体缩放；附件可预览图片或下载。`mailFormat.ts` 管 srcdoc、远程图片判定、日期、分类文案。
   - `MailAccounts.tsx`：账号列表与添加 / 编辑表单（预设下拉、按邮箱后缀自动选预设、分步接入指引与可复制链接、服务器与代理折叠、测试连接，错误原文直出）；Outlook 走设备码块（显示代码 + 打开验证页 + 轮询 `oauth/:jobId`，出现后自动滚入视野），`needsReauth` 账号显示「重新登录」。
-  - `MailSettings.tsx`：自动拉取间隔、自动加载远程图片、整理新邮件开关与路线选择。复用 `routeControls.tsx`，可选「自动（Haiku，省额度）」或全部账号类型的模型和思考等级，默认取后端最低档。模型按后端加载，非 Claude 走 `api.delegateModels`。提示词在「自我优化」里调。`MailCopy.tsx` 是带反馈的复制按钮。
-  - `MailNotice.tsx`（挂在 `MainApp.tsx`，面板打开时 `suppressed`）：订阅 `mail.notify`，新通知在顶部居中横幅停留 6 秒（`FLASH_MS`）；收起态是贴顶边约 10px 的小拉手（避开标题栏按钮），悬停/键盘聚焦展开为「N 条邮件提醒」胶囊，点开列表最多 10 条，验证码可直接复制，点条目经 `openMailAt` 打开面板定位到该邮件。
-  - 独立窗口（仅桌面客户端）：接入通用面板独立窗口能力（详见 `docs/hello/ui/panel-window.md`，`name='mail'`，路由 `/?panel=mail[&message=<id>]`，偏好键 `cz-popout-mail`）。`MailWindowApp.tsx` 处理初始 `?message=` 与主窗口 `open({ messageId })` 消息；`MailPanel` 支持 `mode="window"`（跳过 `useDismiss`、无遮罩、占满窗口、头部「放回应用内」按钮）；关掉独立窗口不改偏好，只有点「放回应用内」才恢复内嵌；通知浮窗仅在内嵌面板打开时 `suppressed`，点击通知在独立窗口存活时经 `usePanelWindowChannel('mail')` 转发 `open({ messageId })` 并聚焦。
-  - 预览页 `?dev=mail`（`web/src/dev/mail.tsx`，假数据，`scene=ready|empty|error|outlook|notice`；`window=1` 预览独立窗口全屏模式，`notice=pill` 不弹新通知横幅、只看收起态，`oauth=done` 让设备码登录成功）。
+  - `MailSettings.tsx`：自动拉取间隔、自动加载远程图片、模型整理开关与路线选择、定期整理（关闭/每天/每周、时间、周几、独立路线选择与「立即整理一次」）。复用 `routeControls.tsx`，可选「自动（Haiku，省额度）」或全部账号类型的模型和思考等级，默认取后端最低档。模型按后端加载，非 Claude 走 `api.delegateModels`。提示词在「自我优化」里调。`MailCopy.tsx` 是带反馈的复制按钮。
+  - `MailNotice.tsx`（挂在 `MainApp.tsx`，面板打开时 `suppressed`）：订阅 `mail.notify` 与 `mail.digest`，新通知在顶部居中横幅停留 6 秒（`FLASH_MS`），整理完成横幅点击经 `onOpenDigest` 打开整理页；收起态是贴顶边约 10px 的小拉手（避开标题栏按钮），悬停/键盘聚焦展开为「N 条邮件提醒」胶囊，点开列表最多 10 条，验证码可直接复制，点条目经 `openMailAt` 打开面板定位到该邮件。
+  - 独立窗口（仅桌面客户端）：接入通用面板独立窗口能力（详见 `docs/hello/ui/panel-window.md`，`name='mail'`，路由 `/?panel=mail[&message=<id>][&digest=<id>]`，偏好键 `cz-popout-mail`）。`MailWindowApp.tsx` 处理初始 `?message=`/`?digest=` 与主窗口 `open({ messageId, digestId })` 消息；`MailPanel` 支持 `mode="window"`（跳过 `useDismiss`、无遮罩、占满窗口、头部「放回应用内」按钮）；关掉独立窗口不改偏好，只有点「放回应用内」才恢复内嵌；通知浮窗仅在内嵌面板打开时 `suppressed`，点击通知在独立窗口存活时经 `usePanelWindowChannel('mail')` 转发 `open({ messageId, digestId })` 并聚焦。
+  - 预览页 `?dev=mail`（`web/src/dev/mail.tsx`，假数据，`scene=ready|empty|error|outlook|notice`、`view=digests|archived|settings`、`select=1`、`notice=pill|digest`、`window=1`、`oauth=done`）。
 
 ## 踩坑
 
