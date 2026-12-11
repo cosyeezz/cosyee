@@ -1,1 +1,1 @@
-- 通用加密存储 vault：类型模型与内置/自定义类型、vault_tags 分组标签、vf1 字段级密封与 reveal 鉴权、16 分片 GitHub 同步、24h 通知门闩、vault:2 跨机实时同步与 whois、2FA/邮箱迁移及应急解密脚本 → storage.md
+- 通用加密存储 vault：类型模型与内置/自定义类型、vault_tags 分组标签、vf1 字段级密封与 reveal 鉴权、16 分片 GitHub 同步与定期快照、24h 通知门闩、vault:2 跨机实时同步与 whois、2FA/邮箱迁移及应急解密脚本 → storage.md

@@ -13,6 +13,7 @@ import type { Mailbox } from '../collab/mailbox.js';
 import type { CollabPeers } from '../collab/peers.js';
 import { cosyeeHome } from '../paths.js';
 import { GitHubAuthError, GitHubClient, sanitizeGitHubError } from '../twofa/github.js';
+import { scheduler } from '../scheduler/index.js';
 import { HttpError } from '../workspaces.js';
 import {
   computeKid,
@@ -49,6 +50,8 @@ export type VaultChangeListener = (kind: VaultChangeKind, ids: string[], origin:
 export type VaultEnabledHook = () => Promise<void> | void;
 
 const DEFAULT_SYNC_DEBOUNCE_MS = 2_000;
+const VAULT_SYNC_JOB = 'vault.sync';
+const VAULT_SNAPSHOT_JOB = 'vault.snapshot';
 const DEFAULT_SYNC_INTERVAL_MS = 60 * 60 * 1000;
 const DEFAULT_SNAPSHOT_INTERVAL_MS = 6 * 60 * 60 * 1000;
 const SETUP_EXPIRY_MS = 10 * 60 * 1000;
@@ -129,8 +132,6 @@ export class VaultService {
   private readonly enabledHooks = new Set<VaultEnabledHook>();
   private readonly firedEnabledHooks = new WeakSet<VaultEnabledHook>();
   private readonly fileDebounceTimers = new Map<string, NodeJS.Timeout>();
-  private intervalTimer: NodeJS.Timeout | null = null;
-  private snapshotTimer: NodeJS.Timeout | null = null;
   private disposed = false;
   private startPromise: Promise<void> | null = null;
   private enablePromise: Promise<void> | null = null;
@@ -243,30 +244,41 @@ export class VaultService {
         this.errorMsg = e instanceof Error ? e.message : String(e);
         this.broadcastChanged();
       });
+      this.startTimers();
     }
-    this.startTimers();
     return this.startPromise;
   }
 
   private startTimers(): void {
-    if (!this.intervalTimer && this.intervalMs > 0) {
-      this.intervalTimer = setInterval(() => {
-        if (this.disposed || this.state !== 'enabled') return;
-        void this.syncNow().catch(() => {});
-      }, this.intervalMs);
-      this.intervalTimer.unref?.();
+    if (this.intervalMs > 0) {
+      scheduler.register({
+        id: VAULT_SYNC_JOB,
+        owner: 'vault',
+        title: '保险箱远端同步',
+        group: 'vault',
+        lane: 'network',
+        cost: 'medium',
+        schedule: { kind: 'interval', everyMs: this.intervalMs },
+        run: async () => {
+          if (!this.disposed && this.state === 'enabled') await this.syncNow();
+        },
+      });
     }
-    if (!this.snapshotTimer && this.snapshotIntervalMs > 0) {
-      this.snapshotTimer = setInterval(() => {
-        if (this.disposed || !this.db) return;
-        try {
+    if (this.snapshotIntervalMs > 0) {
+      scheduler.register({
+        id: VAULT_SNAPSHOT_JOB,
+        owner: 'vault',
+        title: '保险箱快照与回收站维护',
+        group: 'vault',
+        lane: 'disk',
+        cost: 'medium',
+        schedule: { kind: 'interval', everyMs: this.snapshotIntervalMs },
+        run: () => {
+          if (this.disposed || !this.db) return;
           this.db.purgeExpiredTrash(this.nowFn().getTime());
           this.db.ensureDailySnapshot(this.nowFn());
-        } catch {
-          // 定期维护失败不影响主流程
-        }
-      }, this.snapshotIntervalMs);
-      this.snapshotTimer.unref?.();
+        },
+      });
     }
   }
 
@@ -963,14 +975,8 @@ export class VaultService {
       clearTimeout(timer);
     }
     this.fileDebounceTimers.clear();
-    if (this.intervalTimer) {
-      clearInterval(this.intervalTimer);
-      this.intervalTimer = null;
-    }
-    if (this.snapshotTimer) {
-      clearInterval(this.snapshotTimer);
-      this.snapshotTimer = null;
-    }
+    scheduler.unregister(VAULT_SYNC_JOB);
+    scheduler.unregister(VAULT_SNAPSHOT_JOB);
     this.peerBridge?.dispose();
     this.db?.close();
     this.db = null;

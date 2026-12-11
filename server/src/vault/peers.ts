@@ -1,6 +1,7 @@
 // 通用加密存储 vault 第二版跨机通信：tailscale whois 来源核对，
 // 以及 vault.change（按文件打包加密）/ vault.key.request / vault.key.grant 邮件收发（只与 vault: 2 对端互通）
 import type { CollabPeer } from '@cosyee/shared';
+import { scheduler } from '../scheduler/index.js';
 import type { Mailbox } from '../collab/mailbox.js';
 import type { CollabPeers } from '../collab/peers.js';
 import { isLoopbackAddr, isTailscaleAddr, plainAddr } from '../security.js';
@@ -142,6 +143,8 @@ function extractIpFromPeerUrl(urlStr: string): string | null {
   }
 }
 
+const VAULT_KEY_REQUEST_JOB = 'vault.key.request';
+
 export type PendingFileChange =
   | { file: 'types'; typeKeys: Set<string>; tagNames: Set<string> }
   | { file: string; itemIds: Set<string> };
@@ -190,7 +193,6 @@ export class VaultPeerBridge {
     kid: string;
     pair: EphemeralKeyPair;
     startedAt: number;
-    timer: NodeJS.Timeout | null;
   } | null = null;
 
   private disposed = false;
@@ -322,21 +324,28 @@ export class VaultPeerBridge {
     this.stopKeyRequest();
     const pair = generateEphemeralKeyPair();
     const startedAt = this.now();
-    this.joining = { kid, pair, startedAt, timer: null };
+    this.joining = { kid, pair, startedAt };
 
     void this.sendKeyRequestOnce().catch(() => {});
 
     if (this.keyRequestIntervalMs > 0) {
-      const timer = setInterval(() => {
-        if (this.disposed || !this.joining) return;
-        if (this.now() - this.joining.startedAt >= this.keyRequestMaxDurationMs) {
-          this.stopKeyRequest();
-          return;
-        }
-        void this.sendKeyRequestOnce().catch(() => {});
-      }, this.keyRequestIntervalMs);
-      timer.unref?.();
-      this.joining.timer = timer;
+      scheduler.register({
+        id: VAULT_KEY_REQUEST_JOB,
+        owner: 'vault.peers',
+        title: '重发保险箱密钥请求',
+        group: 'vault',
+        lane: 'process',
+        cost: 'low',
+        schedule: { kind: 'interval', everyMs: this.keyRequestIntervalMs },
+        run: async () => {
+          if (this.disposed || !this.joining) return;
+          if (this.now() - this.joining.startedAt >= this.keyRequestMaxDurationMs) {
+            this.stopKeyRequest();
+            return;
+          }
+          await this.sendKeyRequestOnce();
+        },
+      });
     }
   }
 
@@ -355,9 +364,7 @@ export class VaultPeerBridge {
   }
 
   stopKeyRequest(): void {
-    if (this.joining?.timer) {
-      clearInterval(this.joining.timer);
-    }
+    if (this.joining) scheduler.unregister(VAULT_KEY_REQUEST_JOB);
     this.joining = null;
   }
 

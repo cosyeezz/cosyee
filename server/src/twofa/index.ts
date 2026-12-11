@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { cosyeeHome } from '../paths.js';
 import { formatHlc, joinTagPath, type VaultService } from '../vault/index.js';
+import { scheduler } from '../scheduler/index.js';
 import { HttpError } from '../workspaces.js';
 import { decryptSnapshot, decodeKey, encodeKey, encryptSnapshot, generateKey } from './crypto.js';
 import { TwoFaDb } from './db.js';
@@ -66,6 +67,7 @@ const README_FILE_PATH = 'README.md';
 const DECRYPT_FILE_PATH = 'decrypt.mjs';
 
 const DEFAULT_DEBOUNCE_MS = 2_000;
+const TWOFA_SYNC_JOB = 'twofa.sync';
 const DEFAULT_SYNC_INTERVAL_MS = 60 * 60 * 1000;
 const MAX_SHA_RETRIES = 3;
 
@@ -223,7 +225,7 @@ export class TwoFaService {
   private syncChain: Promise<void> = Promise.resolve();
   private syncing = false;
   private debounceTimer: NodeJS.Timeout | null = null;
-  private intervalTimer: NodeJS.Timeout | null = null;
+  private syncScheduled = false;
   private disposed = false;
 
   constructor(private readonly opts: TwoFaServiceOptions = {}) {
@@ -275,10 +277,8 @@ export class TwoFaService {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
     }
-    if (this.intervalTimer) {
-      clearInterval(this.intervalTimer);
-      this.intervalTimer = null;
-    }
+    scheduler.unregister(TWOFA_SYNC_JOB);
+    this.syncScheduled = false;
 
     if (!vault.getMeta('migrated_2fa')) {
       // 1. WAL checkpoint 后复制 2fa.db 为 2fa.db.pre-vault（不删原文件，不覆盖已有备份）
@@ -527,15 +527,22 @@ export class TwoFaService {
       void this.tryAutoRecoverFromRemote().catch(() => {});
     }
 
-    if (!this.intervalTimer && this.intervalMs > 0) {
-      this.intervalTimer = setInterval(() => {
-        if (this.disposed || this.useVault) return;
-        const cur = this.db.getSyncState();
-        if (cur.repo && cur.keyRepo) {
-          void this.syncNow().catch(() => {});
-        }
-      }, this.intervalMs);
-      this.intervalTimer.unref();
+    if (!this.syncScheduled && this.intervalMs > 0) {
+      this.syncScheduled = true;
+      scheduler.register({
+        id: TWOFA_SYNC_JOB,
+        owner: 'twofa',
+        title: '双重验证旧仓库同步',
+        group: 'vault',
+        lane: 'network',
+        cost: 'medium',
+        schedule: { kind: 'interval', everyMs: this.intervalMs },
+        run: async () => {
+          if (this.disposed || this.useVault) return;
+          const cur = this.db.getSyncState();
+          if (cur.repo && cur.keyRepo) await this.syncNow();
+        },
+      });
     }
   }
 
@@ -551,10 +558,8 @@ export class TwoFaService {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
     }
-    if (this.intervalTimer) {
-      clearInterval(this.intervalTimer);
-      this.intervalTimer = null;
-    }
+    scheduler.unregister(TWOFA_SYNC_JOB);
+    this.syncScheduled = false;
     this.db.close();
   }
 

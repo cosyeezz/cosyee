@@ -25,6 +25,7 @@ paths:
 - **合并与自然键去重**（`hlc.ts`、`merge.ts`）：
   - HLC `<13位毫秒>-<4位hex计数>-<deviceId>` 字典序可比；条目 `f`/`p`/`x`/`u` 逐键 LWW，`t`/`g` 逐元素 0/1 LWW，计数器每设备取大求和，`l` 本机字段不同步；类型 `params` 按并集收敛；删除与复活按 `del` 与内容最大 HLC 比较。
   - 自然键去重按 `otp → mail → login` 顺序，`nk` 存 HKDF 子密钥 HMAC；`otp` 键不同而 `login` 键相同绝不合并；合入规范条目时重密封 `vf1:` 绑定新 `itemId`。
+- `vault.sync` 每小时同步远端，`vault.snapshot` 每 6 小时检查每日快照和回收站。新设备立即发出密钥请求，之后由 `vault.key.request` 每 60 秒重试，首次达到 30 分钟时停止。`twofa.sync` 每小时同步旧仓库，迁移至保险箱时注销。
 - **分片远端同步与 24h 通知门闩**（`remote.ts`、`service.ts`）：
   - 私有仓库 `<login>/cosyee-vault` 布局：`manifest.json`（明文 `{ format: 'cosyee-vault', schema: 2, shards: 16 }`）+ `types.json` + `items-00.json`…`items-15.json`（分片号 = `SHA-256(id)[0] mod shards`，空分片不建文件）+ `README.md` + `decrypt.mjs`。
   - 同步先 `listContents` 只拉 SHA 变化或本地标脏的文件，提交信息 `sync <file>`；保留 SHA 冲突重试 3 次、损坏覆盖、不同 `kid` 报错不覆盖、900 KB 上限、仓库重建、公开仓库中止。
