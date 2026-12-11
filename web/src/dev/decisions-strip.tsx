@@ -1,42 +1,35 @@
-// 输入框上方「讨论定稿」横条的调试页：http://127.0.0.1:5173/?dev=decisions-strip&theme=dark|light
-// 数据直接写进 core/decisions 缓存（不发请求），可切换条数、长结论、多来源与展开态。
-import { useEffect, useLayoutEffect, useState } from 'react';
-import type { SessionConfig } from '@cosyee/shared';
-import type { Decision } from '@cosyee/shared';
+// 输入框上方「纪要」横条的调试页：http://127.0.0.1:5173/?dev=decisions-strip&theme=dark|light
+// 数据直接写进 core/decisions 缓存（不发请求），可切换条数、长结论与展开态，并试用「纠正」引用。
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import type { Decision, SessionConfig } from '@cosyee/shared';
 import '../styles/tokens.css';
 import './decisions-strip.css';
 import { setDecisions } from '../core/decisions';
+import { addQuote, type QuoteReply } from '../core/quote';
 import { DecisionStrip } from '../ui/composer/DecisionStrip';
-import { Composer } from '../ui/composer/Composer';
+import { Composer, type ComposerHandle } from '../ui/composer/Composer';
 import { MOCK_SKILLS, MOCK_SLASH_COMMANDS, mockPick, mockPreviewInfo, mockPreviewRawUrl, mockUpload } from '../mock/composer';
 
 const SID = 'dev-decisions';
 
 const SHORT: Decision[] = [
-  { n: 1, at: Date.now() - 3600_000, decision: '横条只列仍然有效的定稿，被取代的只在右侧面板淡显。', reason: '已作废的结论留在面板查阅即可，横条要清爽。', source: 'model' },
-  { n: 2, at: Date.now() - 1800_000, decision: '点开用锚定气泡，不挤压输入框。', reason: '输入框上方空间窄，就地展开会把输入框整个顶上去。', source: 'correction' },
-  { n: 3, at: Date.now() - 600_000, decision: '修改、删除留在右侧面板「讨论定稿」。', reason: '', source: 'user' },
+  { at: Date.now() - 3600_000, text: '纪要改为每会话一个 Markdown 列表文件，不再分编号、来源、理由或取代链。' },
+  { at: Date.now() - 1800_000, text: '点开用锚定气泡展示全文，底部提供「纠正」按钮把该条放进输入框引用。' },
+  { at: Date.now() - 600_000, text: '仓库有 package-lock.json，统一用 npm，不用 pnpm。' },
 ];
 
 const LONG: Decision[] = [
   {
-    n: 4,
     at: Date.now() - 300_000,
-    decision: '## 数据层统一走 store\n\n右侧面板与横条共用 `core/decisions` 的一份缓存：\n\n- 按会话 LRU，最多 12 条\n- 内容不变不换引用，不触发重渲染\n- 写操作返回整份快照直接覆盖\n\n```ts\nsetDecisions(id, items)\n```\n',
-    reason: '两处同时显示同一份数据，避免重复请求与状态不一致。',
-    source: 'model',
-    edited: true,
+    text: '## 数据层统一走 store\n\n横条读取 `core/decisions` 的按会话 LRU 缓存（最多 12 条）：\n\n- 内容不变不换引用，不触发重渲染\n- 压缩前由模型用 `record_decision(all=...)` 整份整理写回\n\n```ts\nsetDecisions(id, items)\n```',
   },
-  { n: 5, at: Date.now() - 120_000, decision: '取代第一版方案：横条不提供编辑与删除。', reason: '输入框上方空间紧，误操作代价高。', source: 'model', replaces: 2 },
-  { n: 6, at: Date.now() - 60_000, decision: '气泡上方优先，空间不足翻到下方，最大高度内部滚动。', reason: '', source: 'model' },
+  { at: Date.now() - 120_000, text: '横条不提供编辑与删除。删除记录不等于模型忘记，改为点击「纠正」在对话里说明。' },
+  { at: Date.now() - 60_000, text: '气泡上方优先，空间不足翻到下方，最大高度内部滚动。' },
 ];
 
 const MANY: Decision[] = Array.from({ length: 14 }, (_, i) => ({
-  n: 10 + i,
   at: Date.now() - i * 60_000,
-  decision: `第 ${10 + i} 条：把输入框上方的定稿做成可扫读的胶囊，点开看全文。`,
-  reason: '',
-  source: (['model', 'correction', 'user'] as const)[i % 3],
+  text: `第 ${i + 1} 条：把输入框上方的纪要做成可扫读的胶囊，点开看全文并可纠正。`,
 }));
 
 function useTheme() {
@@ -51,11 +44,18 @@ export default function DecisionsStripDev() {
   const [mode, setMode] = useState<'short' | 'long' | 'many' | 'empty'>('short');
   const [sid, setSid] = useState(SID);
   const [config, setConfig] = useState<SessionConfig>({ model: 'sonnet', effort: 'medium' });
+  const [quotes, setQuotes] = useState<readonly QuoteReply[]>([]);
+  const composerRef = useRef<ComposerHandle>(null);
 
   useEffect(() => {
     const items = mode === 'short' ? SHORT : mode === 'long' ? LONG : mode === 'many' ? MANY : [];
     setDecisions(sid, items);
   }, [mode, sid]);
+
+  const onCorrect = useCallback((text: string) => {
+    setQuotes((list) => addQuote(list, `纪要：${text}`, ''));
+    composerRef.current?.appendText('');
+  }, []);
 
   return (
     <div className="dev-page" style={{ display: 'flex', flexDirection: 'column', height: '100vh', maxWidth: 820, margin: '0 auto', padding: 16, gap: 12 }}>
@@ -69,10 +69,14 @@ export default function DecisionsStripDev() {
       </div>
       <div style={{ flex: 1 }} />
       <div className={`dev-pad is-${mode}`}>
-        <DecisionStrip sessionId={sid} />
+        <DecisionStrip sessionId={sid} onCorrect={onCorrect} />
       </div>
       <Composer
-        onSend={() => {}}
+        ref={composerRef}
+        quotes={quotes}
+        onRemoveQuote={(idx) => setQuotes((q) => q.filter((_, i) => i !== idx))}
+        onClearQuotes={() => setQuotes([])}
+        onSend={() => setQuotes([])}
         onInterrupt={() => {}}
         running={false}
         supportsMixed={false}

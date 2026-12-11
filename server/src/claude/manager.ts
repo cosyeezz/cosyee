@@ -72,7 +72,7 @@ import { CompactAdvisor, type CompactLimits } from './compactAdvisor.js';
 import { IdleCompactWatch, idleCheckText } from './idleCompact.js';
 import { IDLE_COMPACT_DEFAULT, sanitizeIdleCompact, type IdleCompactSettings } from '@cosyee/shared';
 import { type Announced, PLAN_APPROVED_NOTE } from './notices.js';
-import { type AddDecisionResult, DecisionStore, type RemoveDecisionResult, type UpdateDecisionResult } from './decisionStore.js';
+import { DecisionStore } from './decisionStore.js';
 import { type PersistedPrompt, PromptStore, sanitizeQuestions, toPendingPrompt } from './promptStore.js';
 import { TranslationStore } from '../translate/store.js';
 import { QueueStore, toQueueItems, type QueuedMessage } from './queueStore.js';
@@ -191,7 +191,7 @@ export interface ManagerOptions {
   queues?: QueueStore;
   /** 主会话待回应请求与待送达提示持久化存储；不传时若 dots.stateDir 可用则自动创建 */
   prompts?: PromptStore;
-  /** 主会话讨论定稿持久化存储；不传时若 dots.stateDir 可用则自动创建 */
+  /** 主会话纪要持久化存储；不传时若 dots.stateDir 可用则自动创建 */
   decisions?: DecisionStore;
   /** 意图确认卡与计划卡的倒计时设置（创建确认卡时读取） */
   promptCountdown?: () => PromptCountdownSettings;
@@ -679,7 +679,7 @@ export class Manager {
   private readonly queueStore?: QueueStore;
   /** 主会话待回应请求与待送达提示持久化存储 */
   private readonly promptStore?: PromptStore;
-  /** 主会话讨论定稿持久化存储 */
+  /** 主会话纪要持久化存储 */
   private readonly decisionStore?: DecisionStore;
   private readonly promptCountdown?: () => PromptCountdownSettings;
   private readonly translationStore?: Pick<TranslationStore, 'delete'>;
@@ -5765,39 +5765,9 @@ export class Manager {
     this.broadcast({ t: 'promptCountdown', value });
   }
 
-  /** 读取会话讨论定稿列表 */
+  /** 读取会话纪要列表 */
   decisionsOf(sessionId: string): Decision[] {
     return this.decisionStore?.list(sessionId) ?? [];
-  }
-
-  /** 手动新增一条会话讨论定稿（source: 'user'），成功后向会话订阅者广播 */
-  addDecision(sessionId: string, input: { decision: string; reason?: string; replaces?: number }): AddDecisionResult {
-    if (!this.decisionStore) return { ok: false, error: '讨论定稿存储不可用' };
-    const res = this.decisionStore.add(sessionId, {
-      decision: input.decision,
-      reason: input.reason ?? '',
-      ...(input.replaces !== undefined ? { replaces: input.replaces } : {}),
-      source: 'user',
-      at: this.now(),
-    });
-    if (res.ok) this.emit(sessionId, { t: 'decisions', sessionId, items: res.items });
-    return res;
-  }
-
-  /** 编辑一条会话讨论定稿（改 decision / reason，置 edited），成功后向会话订阅者广播 */
-  updateDecision(sessionId: string, n: number, patch: { decision?: string; reason?: string }): UpdateDecisionResult {
-    if (!this.decisionStore) return { ok: false, error: '讨论定稿存储不可用' };
-    const res = this.decisionStore.update(sessionId, n, patch);
-    if (res.ok) this.emit(sessionId, { t: 'decisions', sessionId, items: res.items });
-    return res;
-  }
-
-  /** 删除一条会话讨论定稿，成功后向会话订阅者广播 */
-  removeDecision(sessionId: string, n: number): RemoveDecisionResult {
-    if (!this.decisionStore) return { ok: false, error: '讨论定稿存储不可用' };
-    const res = this.decisionStore.remove(sessionId, n);
-    if (res.ok) this.emit(sessionId, { t: 'decisions', sessionId, items: res.items });
-    return res;
   }
 
   /** 同步强杀（process 'exit' 事件里使用）。 */

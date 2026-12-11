@@ -421,6 +421,10 @@ describe('toolSummary', () => {
     expect(toolSummary('TaskOutput', { task_id: 'a1b2', block: true })).toBe('TaskOutput: a1b2');
     expect(toolSummary('mcp__cosyee__delegate', { description: '重构登录页', prompt: '把 …' })).toBe('delegate: 重构登录页');
     expect(toolSummary('mcp__cosyee__delegate_status', {})).toBe('delegate_status');
+    expect(toolSummary('mcp__cosyee__record_decision', { text: '只用 npm' })).toBe('record_decision: 只用 npm');
+    expect(toolSummary('mcp__cosyee__record_decision', { text: '第一条\n第二条' })).toBe('record_decision: 第一条 …');
+    expect(toolSummary('mcp__cosyee__record_decision', { all: '- 整理第一条\n- 整理第二条' })).toBe('record_decision: - 整理第一条 …');
+    expect(toolSummary('mcp__cosyee__record_decision', { all: '' })).toBe('record_decision');
     expect(toolSummary('SendToProject',{ project_name: 'Cosyee', attach_git_remote: true })).toBe('SendToProject: Cosyee');
   });
   it('isCosyeeTool / toolLabel 去掉 mcp__cosyee__ 前缀，外部 MCP 与内置工具原样', () => {

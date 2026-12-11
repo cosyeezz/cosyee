@@ -2081,7 +2081,7 @@ export type PendingPrompt =
  * - approve：批准计划，后端随即把会话切到 auto 模式
  * - revise：不批准，带上修改意见，模型留在计划模式继续完善
  * - intentConfirm：确认意图理解，继续执行
- * - intentCorrect：纠正意图理解，附纠正内容，并自动记一条讨论定稿
+ * - intentCorrect：纠正意图理解，附纠正内容
  */
 export type PromptReply =
   | { kind: 'answer'; answers: Record<string, string> }
@@ -2102,17 +2102,10 @@ export const DEFAULT_PROMPT_COUNTDOWN: PromptCountdownSettings = {
   planSeconds: 180,
 };
 
-export type DecisionSource = 'model' | 'correction' | 'user';
-
-/** 讨论定稿条目（每会话持久化于 ~/.cosyee/decisions/<sessionId>.json，压缩后自动重注入） */
+/** 纪要条目（每会话持久化于 ~/.cosyee/decisions/<sessionId>.md，压缩后自动重注入） */
 export interface Decision {
-  n: number;
+  text: string;
   at: number;
-  decision: string;
-  reason: string;
-  replaces?: number;
-  source: DecisionSource;
-  edited?: boolean;
 }
 
 export type UsageSeverity = 'normal' | 'warning' | 'critical';
@@ -3071,7 +3064,7 @@ export type ServerMsg =
    * 前端批准时自己把输入框的 config.permissionMode 改成 auto
    */
   | { t: 'prompts'; sessionId: string; items: PendingPrompt[] }
-  /** 会话讨论定稿（完整快照），变更时广播 */
+  /** 会话纪要（完整快照），变更时广播 */
   | { t: 'decisions'; sessionId: string; items: Decision[] }
   /** 意图确认卡 / 计划卡倒计时设置变更（全局广播） */
   | { t: 'promptCountdown'; value: PromptCountdownSettings }

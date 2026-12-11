@@ -1,10 +1,10 @@
-// 输入框上方的「讨论定稿」横条：本会话仍然有效的定稿各做成一个胶囊，点开用 Markdown 看这一条的结论与理由。
-// 只读——修改 / 删除在右侧上下文面板「讨论定稿」；被 replaces 取代的条目不在横条出现。
-// 数据与右侧面板共用 core/decisions 的按会话缓存；换会话自动切换，条目被删时关掉浮层。
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+// 输入框上方的「纪要」横条：每条纪要做成一个胶囊（序号 + 第一句），点开用 Markdown 看全文与时间，
+// 底部提供「纠正」按钮，把该条作为引用放进输入框。
+// 数据来自 core/decisions 的按会话缓存；换会话自动切换，列表缩减时关掉浮层。
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import type { Decision, DecisionSource } from '@cosyee/shared';
-import { useDecisions, liveDecisions, decisionTitle } from '../../core/decisions';
+import type { Decision } from '@cosyee/shared';
+import { useDecisions, decisionTitle } from '../../core/decisions';
 import { startVisibleInterval } from '../../core/visibility';
 import { viewportBounds } from '../layout/viewport';
 import { Markdown } from '../flow/Markdown';
@@ -12,12 +12,6 @@ import { usePresence } from '../motion/usePresence';
 import './DecisionStrip.css';
 import '../flow/flow.css';
 
-const SOURCE_LABEL: Record<DecisionSource, string> = { model: '模型', correction: '纠正', user: '手动' };
-const SOURCE_TITLE: Record<DecisionSource, string> = {
-  model: '模型在讨论中用 record_decision 记下',
-  correction: '你在意图确认卡纠正理解时自动记下',
-  user: '在右侧面板手动添加',
-};
 /** 折叠时最多显示的行数（其余收进「还有 N 条」） */
 const MAX_ROWS = 2;
 
@@ -46,27 +40,27 @@ function timeText(at: number): string {
   return sameDay ? `${pad(d.getHours())}:${pad(d.getMinutes())}` : `${d.getMonth() + 1}月${d.getDate()}日 ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
-const DecisionCard = memo(function DecisionCard({ d, pos, leaving, onClose, cardRef }: {
+const DecisionCard = memo(function DecisionCard({ index, d, pos, leaving, onClose, onCorrect, cardRef }: {
+  index: number;
   d: Decision;
   pos: Place;
   leaving: boolean;
   onClose: () => void;
+  onCorrect?: () => void;
   cardRef: React.RefObject<HTMLDivElement>;
 }) {
+  const num = index + 1;
   return createPortal(
     <div
       ref={cardRef}
       className={`cz-dstrip__card${leaving ? ' is-leaving' : ''}`}
       role="dialog"
       aria-modal="false"
-      aria-label={`第 ${d.n} 条定稿`}
+      aria-label={`第 ${num} 条纪要`}
       style={{ left: pos.left, top: pos.top, bottom: pos.bottom, maxHeight: pos.maxHeight, width: pos.width }}
     >
       <div className="cz-dstrip__card-head">
-        <span className="cz-dstrip__card-n">#{d.n}</span>
-        <span className={`cz-dstrip__src is-${d.source}`} title={SOURCE_TITLE[d.source]}>{SOURCE_LABEL[d.source]}</span>
-        {d.replaces !== undefined && <span className="cz-dstrip__card-meta">取代 #{d.replaces}</span>}
-        {d.edited && <span className="cz-dstrip__card-meta">已改</span>}
+        <span className="cz-dstrip__card-n">#{num}</span>
         <span className="cz-dstrip__card-time">{timeText(d.at)}</span>
         <button type="button" className="cz-dstrip__card-x" title="关闭" aria-label="关闭" onClick={onClose}>
           <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
@@ -75,23 +69,27 @@ const DecisionCard = memo(function DecisionCard({ d, pos, leaving, onClose, card
         </button>
       </div>
       <div className="cz-dstrip__card-body">
-        <Markdown text={d.decision} className="cz-flow__md--small" />
-        {d.reason && (
-          <div className="cz-dstrip__card-reason">
-            <Markdown text={d.reason} className="cz-flow__md--small" />
-          </div>
-        )}
+        <Markdown text={d.text} className="cz-flow__md--small" />
       </div>
-      <div className="cz-dstrip__card-foot">修改、删除在右侧面板 · 讨论定稿</div>
+      {onCorrect && (
+        <div className="cz-dstrip__card-foot">
+          <button type="button" className="cz-dstrip__correct" onClick={onCorrect}>
+            纠正
+          </button>
+        </div>
+      )}
     </div>,
     document.body,
   );
 });
 
-export const DecisionStrip = memo(function DecisionStrip({ sessionId }: { sessionId: string | null }) {
+export const DecisionStrip = memo(function DecisionStrip({ sessionId, onCorrect }: {
+  sessionId: string | null;
+  onCorrect?: (text: string) => void;
+}) {
   const items = useDecisions(sessionId);
-  const live = useMemo(() => (items ? liveDecisions(items) : []), [items]);
-  const [openN, setOpenN] = useState<number | null>(null);
+  const list = items ?? [];
+  const [openIdx, setOpenIdx] = useState<number | null>(null);
   const [expanded, setExpanded] = useState(false);
   const [moreCount, setMoreCount] = useState(0);
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
@@ -99,25 +97,25 @@ export const DecisionStrip = memo(function DecisionStrip({ sessionId }: { sessio
   const listRef = useRef<HTMLOListElement>(null);
   const cardRef = useRef<HTMLDivElement>(null);
 
-  const current = openN === null ? null : live.find((d) => d.n === openN) ?? null;
+  const current = openIdx !== null && openIdx >= 0 && openIdx < list.length ? list[openIdx]! : null;
   const cardOpen = !!current && !!anchor && !!pos;
   const { mounted, leaving } = usePresence(cardOpen, cardRef);
-  const close = useCallback(() => { setOpenN(null); setAnchor(null); }, []);
+  const close = useCallback(() => { setOpenIdx(null); setAnchor(null); }, []);
 
   // 换会话：收起浮层与展开状态
   useEffect(() => {
-    setOpenN(null);
+    setOpenIdx(null);
     setAnchor(null);
     setExpanded(false);
   }, [sessionId]);
 
-  // 条目被删 / 被取代：关掉浮层
+  // 列表缩减导致当前打开项越界：关掉浮层
   useEffect(() => {
-    if (openN !== null && !live.some((d) => d.n === openN)) {
-      setOpenN(null);
+    if (openIdx !== null && (openIdx < 0 || openIdx >= list.length)) {
+      setOpenIdx(null);
       setAnchor(null);
     }
-  }, [live, openN]);
+  }, [list.length, openIdx]);
 
   // 超出两行时数出藏起来的颗数（展开时不量，保留收起前的数）
   useLayoutEffect(() => {
@@ -140,13 +138,13 @@ export const DecisionStrip = memo(function DecisionStrip({ sessionId }: { sessio
       window.removeEventListener('resize', check);
       ro?.disconnect();
     };
-  }, [live, expanded]);
+  }, [items, expanded]);
 
   // 跟随胶囊位置（滚动 / 缩放 / 行高变化）
   useLayoutEffect(() => {
-    if (!anchor || !openN) return;
+    if (!anchor || openIdx === null) return;
     const update = () => {
-      if (!anchor.isConnected) { setOpenN(null); setAnchor(null); return; }
+      if (!anchor.isConnected) { setOpenIdx(null); setAnchor(null); return; }
       const n = place(anchor);
       setPos((p) => (p && p.left === n.left && p.top === n.top && p.bottom === n.bottom && p.maxHeight === n.maxHeight && p.width === n.width ? p : n));
     };
@@ -159,7 +157,7 @@ export const DecisionStrip = memo(function DecisionStrip({ sessionId }: { sessio
       window.removeEventListener('scroll', update, true);
       stop();
     };
-  }, [anchor, openN]);
+  }, [anchor, openIdx]);
 
   // 点外部 / Esc 关闭
   useEffect(() => {
@@ -185,17 +183,17 @@ export const DecisionStrip = memo(function DecisionStrip({ sessionId }: { sessio
     };
   }, [cardOpen, anchor, close]);
 
-  const toggle = useCallback((el: HTMLElement, n: number) => {
-    if (openN === n) {
+  const toggle = useCallback((el: HTMLElement, idx: number) => {
+    if (openIdx === idx) {
       close();
       return;
     }
-    setOpenN(n);
+    setOpenIdx(idx);
     setAnchor(el);
     setPos(place(el));
-  }, [openN, close]);
+  }, [openIdx, close]);
 
-  if (live.length === 0) return null;
+  if (list.length === 0) return null;
 
   const showMore = moreCount > 0;
 
@@ -203,26 +201,29 @@ export const DecisionStrip = memo(function DecisionStrip({ sessionId }: { sessio
     <div className="cz-dstrip">
       <span className="cz-dstrip__lead" aria-hidden="true">
         <span className="cz-dstrip__lead-dot" />
-        定稿
+        纪要
       </span>
       <ol ref={listRef} className={`cz-dstrip__list${expanded ? ' is-expanded' : ''}`}>
-        {live.map((d) => (
-          <li key={d.n} className="cz-dstrip__item">
-            <button
-              type="button"
-              className={`cz-dstrip__chip is-${d.source}${openN === d.n ? ' is-open' : ''}`}
-              title={`${SOURCE_TITLE[d.source]}：#${d.n} ${decisionTitle(d.decision)}`}
-              aria-label={`第 ${d.n} 条定稿（${SOURCE_LABEL[d.source]}）：${decisionTitle(d.decision)}`}
-              aria-haspopup="dialog"
-              aria-expanded={openN === d.n}
-              onClick={(e) => toggle(e.currentTarget, d.n)}
-            >
-              <span className="cz-dstrip__dot" aria-hidden="true" />
-              <span className="cz-dstrip__n">#{d.n}</span>
-              <span className="cz-dstrip__text">{decisionTitle(d.decision) || '（空）'}</span>
-            </button>
-          </li>
-        ))}
+        {list.map((d, idx) => {
+          const title = decisionTitle(d.text);
+          const num = idx + 1;
+          return (
+            <li key={`${idx}-${d.at}`} className="cz-dstrip__item">
+              <button
+                type="button"
+                className={`cz-dstrip__chip${openIdx === idx ? ' is-open' : ''}`}
+                title={`#${num} ${title}`}
+                aria-label={`第 ${num} 条纪要：${title}`}
+                aria-haspopup="dialog"
+                aria-expanded={openIdx === idx}
+                onClick={(e) => toggle(e.currentTarget, idx)}
+              >
+                <span className="cz-dstrip__n">#{num}</span>
+                <span className="cz-dstrip__text">{title || '（空）'}</span>
+              </button>
+            </li>
+          );
+        })}
       </ol>
       {/* 折叠提示在列表外：列表只留两行，按钮贴着最后一行右下，不占被裁掉的行 */}
       {!expanded && showMore && (
@@ -235,13 +236,15 @@ export const DecisionStrip = memo(function DecisionStrip({ sessionId }: { sessio
           收起
         </button>
       )}
-      {mounted && current && pos && (
+      {mounted && current && pos && openIdx !== null && (
         <DecisionCard
+          index={openIdx}
           d={current}
           pos={pos}
           leaving={leaving}
           cardRef={cardRef}
           onClose={() => { close(); anchor?.focus(); }}
+          onCorrect={onCorrect ? () => { close(); onCorrect(current.text); } : undefined}
         />
       )}
     </div>

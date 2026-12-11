@@ -917,14 +917,8 @@ export const api = {
   /** 意图确认卡 / 计划卡倒计时（秒；0 = 不倒计时，否则 10–1800） */
   promptCountdown: () => req<PromptCountdownSettings>('GET', '/api/prompt-countdown'),
   setPromptCountdown: (patch: Partial<PromptCountdownSettings>) => req<PromptCountdownSettings>('POST', '/api/prompt-countdown', patch),
-  /** 会话讨论定稿（record_decision 记的、纠正意图时自动记的、用户手动加的） */
+  /** 会话纪要（record_decision 记的） */
   decisions: (sessionId: string) => req<{ items: Decision[] }>('GET', `/api/sessions/${encodeURIComponent(sessionId)}/decisions`),
-  addDecision: (sessionId: string, body: { decision: string; reason: string }) =>
-    req<{ items: Decision[] }>('POST', `/api/sessions/${encodeURIComponent(sessionId)}/decisions`, body),
-  editDecision: (sessionId: string, n: number, body: { decision?: string; reason?: string }) =>
-    req<{ items: Decision[] }>('PUT', `/api/sessions/${encodeURIComponent(sessionId)}/decisions/${n}`, body),
-  deleteDecision: (sessionId: string, n: number) =>
-    req<{ items: Decision[] }>('DELETE', `/api/sessions/${encodeURIComponent(sessionId)}/decisions/${n}`),
   evolveApply: (input: EvolveApplyInput) => req<{ ok: true; change: EvolveChange; warnings?: string[] }>('POST', '/api/evolve/apply', input),
   /** Prompt 页预览：与运行时同一组拼装函数产出的最终提示词（主会话 / 子代理 / 用户偏好） */
   evolvePromptMain: (sessionId?: string | null) =>

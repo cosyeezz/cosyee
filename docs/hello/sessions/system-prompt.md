@@ -10,7 +10,7 @@ paths:
 
 ## 概要
 - 契约：`shared/src/systemPrompt.ts`（`SpSegment` / `SystemPromptVersion` / `SystemPromptView` / `PromptSegment`）。服务端负责切段并附中文说明，前端只负责展示。
-- 拼装纯函数：`server/src/systemPrompt/assemble.ts`（`assembleMainPrompt` / `assembleDelegatePrompt` / `joinPromptSegments`）。主会话（回复 → 工作方式 → 委派 → 用户偏好 → 跨机委派 → 问题上报）与子代理（代理正文 → 通用说明 → 用户偏好 → 问题上报，已移除旧 `role.md`）都只认这一处来源；回复精简（`cavemanLine`）并入【回复】块，各段用 `\n\n` 连接。
+- 拼装纯函数：`server/src/systemPrompt/assemble.ts`（`assembleMainPrompt` / `assembleDelegatePrompt` / `joinPromptSegments`）。主会话（回复 → 工作方式 → 委派 → 用户偏好 → 跨机委派 → 问题上报）与子代理（代理正文 → 通用说明 → 用户偏好 → 问题上报，已移除旧 `role.md`）都只认这一处来源；回复精简（`cavemanLine`）并入【回复】块，【工作方式】里的留档句（`WORK_PROMPT.decision`）约定「压缩后丢了会影响任务的信息用 `record_decision` 一两句话记下，先记再写回复」，各段用 `\n\n` 连接。
 - 主会话：`GET /api/sessions/:id/system-prompt?cwd=` → `mainSystemPromptView`（`server/src/systemPrompt/main.ts`）。数据取自 CLI 会话 jsonl 里的 `api-request-shape` 记录，把 `shape.system[].text` 用 `\n\n` 拼起来。逐行扫描，只解析含该标记的行，按 size+mtime 缓存。同一 shapeHash 只取一次，系统文本相同的只留首版（tools 变化不算新版本）。历史接口的 KEEP_CHAIN 会过滤这类记录，所以这里单独读文件，不改历史过滤。
 - 切段：`splitSystemPrompt`（`server/src/systemPrompt/segments.ts`）。先用 `Manager.appPromptParts(id)` 返回的 `PromptSegment[]` 在全文里做精确子串查找，同时试一次换行压成空格的形态（Windows .cmd 转发会压平）。用户偏好找不到时按开头标志「【用户偏好】」「用户全局偏好：」（及旧版独立「回复精简模式」）定位到下一个已知段。余下部分按行首 `# ` 切段，围栏代码块里的不算；第一个标题前的是 `cli:intro`。
 - 前端：`SystemPromptCapsule`（`web/src/ui/flow/systemPrompt/SystemPrompt.tsx`）通过 ConversationView 的 `header` 放在会话流最前，还有更早历史没加载时不显示。主会话在 MainApp 挂载，轮数或最后一轮状态变了就重拉；委派在 SubagentOverlay 挂载，只对 run.delegate 显示。抽屉 portal 到 body，右侧把 `version.text` 按 `seg.start` 切块原样显示，左侧是目录，中文说明放在目录项的 title 里。Esc 在捕获阶段处理，只关抽屉、不关子代理浮层。

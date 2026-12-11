@@ -16,7 +16,6 @@ import {
   type BackgroundTaskKind,
   type CosyeeUserEvent,
   type Decision,
-  type DecisionSource,
   type DelegateAccountGroup,
   type DelegateBackendId,
   type PendingPrompt,
@@ -68,7 +67,7 @@ import { apiFlagEnv, claudeEnv, killTree, killTreeSync, removePrivateSettings, r
 import type { CompactAdvisor } from './compactAdvisor.js';
 import { ControlTracker } from './control.js';
 import { type Announced, changeNotice, gateReason, PLAN_APPROVED_NOTE, stateNote } from './notices.js';
-import { type AddDecisionResult, type DecisionStore, renderDecisions } from './decisionStore.js';
+import { type DecisionStore, renderDecisions } from './decisionStore.js';
 import { type PromptStore, sanitizeQuestions } from './promptStore.js';
 import type { QueueStore } from './queueStore.js';
 import { captureInputs, changedInputs, type StartInputSource } from './startInputs.js';
@@ -114,7 +113,7 @@ export interface RunnerHooks {
   onQueue?(items: QueueItem[]): void;
   /** 待用户回应的请求（AskUserQuestion / ExitPlanMode / EnterPlanMode / confirm_intent）变了（完整快照） */
   onPrompts?(items: PendingPrompt[]): void;
-  /** 会话讨论定稿列表变了（完整快照） */
+  /** 会话纪要列表变了（完整快照） */
   onDecisions?(items: Decision[]): void;
   /** 计划卡倒计时到点自动批准前触发（供 manager 提前记计划结局为 approved，避免 emitPrompts diff 误判 dropped） */
   onPlanAutoApproved?(promptId: string, toolUseId?: string): void;
@@ -217,7 +216,7 @@ export interface RunnerInit {
   queueStore?: QueueStore;
   /** 待回应请求与待送达提示持久化存储（可选；不传则仅内存） */
   promptStore?: PromptStore;
-  /** 讨论定稿持久化存储（可选） */
+  /** 纪要持久化存储（可选） */
   decisionStore?: DecisionStore;
   /** 意图确认卡与计划卡的倒计时设置（每次创建确认卡时读取） */
   promptCountdown?: () => PromptCountdownSettings;
@@ -1961,19 +1960,6 @@ export class Runner {
     this.hooks.onMode?.('plan');
   }
 
-  private addDecision(input: {
-    decision: string;
-    reason: string;
-    replaces?: number;
-    source: DecisionSource;
-    requireReason?: boolean;
-  }): AddDecisionResult {
-    if (!this.decisionStore) return { ok: false, error: '讨论定稿存储不可用' };
-    const res = this.decisionStore.add(this.sessionId, { ...input, at: this.now() });
-    if (res.ok) this.hooks.onDecisions?.(res.items);
-    return res;
-  }
-
   private async handleConfirmIntent(args: Json, meta: { toolUseId: string | undefined }): Promise<Json> {
     const tu = meta.toolUseId ? this.toolUses.get(meta.toolUseId) : undefined;
     if (tu && !tu.mainThread) {
@@ -2027,14 +2013,6 @@ export class Runner {
       return { content: [{ type: 'text', text: 'timeout：倒计时结束用户未反馈，按以上理解执行。' }] };
     }
     if (result.outcome === 'corrected') {
-      const correctedText = result.text.trim();
-      if (correctedText && this.decisionStore) {
-        this.addDecision({
-          decision: correctedText.slice(0, 500),
-          reason: '意图确认时用户纠正',
-          source: 'correction',
-        });
-      }
       return {
         content: [{ type: 'text', text: `corrected：用户纠正如下，按纠正执行：\n${result.text}` }],
       };
@@ -2050,23 +2028,37 @@ export class Runner {
         isError: true,
       };
     }
-    const decision = typeof args?.decision === 'string' ? args.decision : '';
-    const reason = typeof args?.reason === 'string' ? args.reason : '';
-    const replaces = args?.replaces;
-    if (replaces !== undefined && (typeof replaces !== 'number' || !Number.isInteger(replaces))) {
-      return { content: [{ type: 'text', text: 'replaces 必须是整数' }], isError: true };
+    if (!this.decisionStore) {
+      return { content: [{ type: 'text', text: '纪要存储不可用' }], isError: true };
     }
-    const res = this.addDecision({
-      decision,
-      reason,
-      ...(replaces !== undefined ? { replaces } : {}),
-      source: 'model',
-      requireReason: true,
-    });
+    const hasText = args?.text !== undefined;
+    const hasAll = args?.all !== undefined;
+    if (hasText === hasAll) {
+      return {
+        content: [{ type: 'text', text: 'text 和 all 必须且只能传一个。' }],
+        isError: true,
+      };
+    }
+    if (hasText) {
+      if (typeof args.text !== 'string') {
+        return { content: [{ type: 'text', text: 'text 必须是字符串' }], isError: true };
+      }
+      const res = this.decisionStore.append(this.sessionId, args.text, this.now());
+      if (!res.ok) {
+        return { content: [{ type: 'text', text: res.error }], isError: true };
+      }
+      this.hooks.onDecisions?.(res.items);
+      return { content: [{ type: 'text', text: `已记录 ${res.count} 条。接着写回复，不必提及记录。` }] };
+    }
+    if (typeof args.all !== 'string') {
+      return { content: [{ type: 'text', text: 'all 必须是字符串' }], isError: true };
+    }
+    const res = this.decisionStore.replaceAll(this.sessionId, args.all, this.now());
     if (!res.ok) {
       return { content: [{ type: 'text', text: res.error }], isError: true };
     }
-    return { content: [{ type: 'text', text: `已记录 #${res.item.n}。接着写回复，不必提及记录。` }] };
+    this.hooks.onDecisions?.(res.items);
+    return { content: [{ type: 'text', text: `已整理为 ${res.count} 条。` }] };
   }
 
   /** 写 can_use_tool 的 control_response（进程已不在则忽略） */

@@ -1,5 +1,5 @@
-// 会话讨论定稿的同步：首载 / 切会话 / 轮结束 / 断线重连时读一次，之后跟随 WebSocket { t: 'decisions' } 的完整快照。
-// 与右侧上下文面板共用 core/decisions 的按会话缓存；轮开始不拉。
+// 会话纪要的同步：首载 / 切会话 / 轮结束 / 断线重连时读一次，之后跟随 WebSocket { t: 'decisions' } 的完整快照。
+// 写入 core/decisions 的按会话缓存供输入框上方的纪要横条读取；轮开始不拉。
 import { useEffect, useRef } from 'react';
 import { socket } from '../core/api';
 import {
@@ -61,7 +61,7 @@ export function useDecisionsSync(args: {
     return scheduleIdle(() => {
       prev.current.fetched = true;
       const run = force ? refreshDecisions(id) : ensureDecisions(id);
-      run.catch(() => { /* 读不到时面板自己会再报错；横条留空，等下一次推送 */ });
+      run.catch(() => { /* 读不到时横条留空，等下一次推送 */ });
     }, { delayMs, timeoutMs: 1200 });
   }, [boot, selKey, running, reconnectEpoch]);
 }

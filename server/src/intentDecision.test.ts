@@ -131,40 +131,66 @@ afterEach(() => {
 });
 
 describe('DecisionStore 与 renderDecisions', () => {
-  it('读写、自增编号、replaces、编辑、删除与原子落盘', () => {
+  it('追加、换行折空格、整份替换（含空串清空）与原子落盘', () => {
     const dir = makeTempDir();
     try {
       const store = new DecisionStore(dir);
       expect(store.list(SID)).toEqual([]);
 
-      const r1 = store.add(SID, { decision: '采用方案 A', reason: '维护成本低', source: 'model', at: 100 });
+      const r1 = store.append(SID, '采用方案 A', 100);
       expect(r1.ok).toBe(true);
       if (!r1.ok) return;
-      expect(r1.item).toEqual({ n: 1, at: 100, decision: '采用方案 A', reason: '维护成本低', source: 'model' });
+      expect(r1.count).toBe(1);
+      expect(r1.added).toEqual([{ text: '采用方案 A', at: 100 }]);
+      expect(fs.existsSync(store.filePath(SID))).toBe(true);
+      expect(fs.readFileSync(store.filePath(SID), 'utf8')).toBe('- 采用方案 A\n');
 
-      const badRep = store.add(SID, { decision: 'X', reason: 'Y', replaces: 99, source: 'model' });
-      expect(badRep.ok).toBe(false);
-
-      const r2 = store.add(SID, { decision: '改用方案 B', reason: '性能更好', replaces: 1, source: 'model', at: 200 });
+      // 批量追加：纯多行（忽略空行）
+      const r2 = store.append(SID, '改用方案 B\n\n  补充约定 C  \n', 200);
       expect(r2.ok).toBe(true);
       if (!r2.ok) return;
-      expect(r2.item.n).toBe(2);
-      expect(r2.item.replaces).toBe(1);
+      expect(r2.count).toBe(2);
+      expect(r2.items).toEqual([
+        { text: '采用方案 A', at: 100 },
+        { text: '改用方案 B', at: 200 },
+        { text: '补充约定 C', at: 200 },
+      ]);
 
-      // 磁盘持久化可读回
+      // 批量追加：带「- 」的多行（忽略空行）
+      const r3 = store.append(SID, '- 第四条\n\n- 第五条', 250);
+      expect(r3.ok).toBe(true);
+      if (!r3.ok) return;
+      expect(r3.count).toBe(2);
+      expect(r3.added).toEqual([
+        { text: '第四条', at: 250 },
+        { text: '第五条', at: 250 },
+      ]);
+
+      // 新实例从磁盘 md 读回
       const store2 = new DecisionStore(dir);
-      expect(store2.list(SID)).toHaveLength(2);
+      expect(store2.list(SID).map((x) => x.text)).toEqual([
+        '采用方案 A',
+        '改用方案 B',
+        '补充约定 C',
+        '第四条',
+        '第五条',
+      ]);
 
-      // 编辑置 edited
-      const upd = store.update(SID, 2, { decision: '改用方案 B+', reason: '性能更好且稳定' });
-      expect(upd.ok).toBe(true);
-      if (!upd.ok) return;
-      expect(upd.item.edited).toBe(true);
-      expect(upd.item.decision).toBe('改用方案 B+');
+      // 整份替换：全部置为替换时刻
+      const rep = store.replaceAll(SID, '- 最终采用方案 B\n- 跳过旧方案', 300);
+      expect(rep.ok).toBe(true);
+      if (!rep.ok) return;
+      expect(rep.count).toBe(2);
+      expect(rep.items).toEqual([
+        { text: '最终采用方案 B', at: 300 },
+        { text: '跳过旧方案', at: 300 },
+      ]);
 
-      // 删除条目；删空后删除文件
-      expect(store.remove(SID, 1).ok).toBe(true);
-      expect(store.remove(SID, 2).ok).toBe(true);
+      // 空串清空并删除 md 文件
+      const clr = store.replaceAll(SID, '   \n  ', 400);
+      expect(clr.ok).toBe(true);
+      if (!clr.ok) return;
+      expect(clr.count).toBe(0);
       expect(store.list(SID)).toEqual([]);
       expect(fs.existsSync(store.filePath(SID))).toBe(false);
     } finally {
@@ -172,35 +198,111 @@ describe('DecisionStore 与 renderDecisions', () => {
     }
   });
 
-  it('每会话上限 200 条与长度校验', () => {
+  it('md 解析容错：非列表行并入上一条；完全无列表项时按非空行解析', () => {
     const dir = makeTempDir();
     try {
       const store = new DecisionStore(dir);
-      expect(store.add(SID, { decision: 'a'.repeat(1001), reason: 'ok', source: 'model' }).ok).toBe(false);
-      expect(store.add(SID, { decision: 'ok', reason: 'b'.repeat(301), source: 'model' }).ok).toBe(false);
-      for (let i = 1; i <= MAX_DECISIONS_PER_SESSION; i++) {
-        const res = store.add(SID, { decision: `结论 ${i}`, reason: '理由', source: 'model' });
-        expect(res.ok).toBe(true);
-      }
-      const over = store.add(SID, { decision: '超出', reason: '理由', source: 'model' });
-      expect(over.ok).toBe(false);
+      fs.mkdirSync(store.dir, { recursive: true });
+
+      fs.writeFileSync(
+        store.filePath(SID),
+        '- 第一条主句\n续行补充\n\n- 第二条\n  缩进续行\n',
+        'utf8',
+      );
+      expect(store.list(SID).map((x) => x.text)).toEqual([
+        '第一条主句 续行补充',
+        '第二条 缩进续行',
+      ]);
+
+      // 完全无列表项时每个非空行算一条
+      fs.writeFileSync(store.filePath(SID), '纯文本第一条\n\n  纯文本第二条  \n', 'utf8');
+      expect(store.list(SID).map((x) => x.text)).toEqual(['纯文本第一条', '纯文本第二条']);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  it('renderDecisions：省略被取代条目，格式精确', () => {
+  it('旧 JSON 只读兼容（过滤被 replaces 指到的、沿用原 at），首次写入后写 md 并删旧 json', () => {
+    const dir = makeTempDir();
+    try {
+      const store = new DecisionStore(dir);
+      fs.mkdirSync(store.dir, { recursive: true });
+      const jsonFile = store.legacyJsonPath(SID);
+      fs.writeFileSync(
+        jsonFile,
+        JSON.stringify({
+          items: [
+            { n: 1, at: 1000, decision: '旧结论 1', reason: 'r1', source: 'model' },
+            { n: 2, at: 2000, decision: '保留结论 2', reason: 'r2', source: 'user' },
+            { n: 3, at: 3000, decision: '取代 1 的结论 3', reason: 'r3', replaces: 1, source: 'model' },
+          ],
+        }),
+        'utf8',
+      );
+
+      // 只读兼容，不删旧文件
+      expect(store.list(SID)).toEqual([
+        { text: '保留结论 2', at: 2000 },
+        { text: '取代 1 的结论 3', at: 3000 },
+      ]);
+      expect(fs.existsSync(jsonFile)).toBe(true);
+      expect(fs.existsSync(store.filePath(SID))).toBe(false);
+
+      // 首次写入：写 md 并删旧 json
+      const app = store.append(SID, '新增结论 4', 4000);
+      expect(app.ok).toBe(true);
+      expect(fs.existsSync(jsonFile)).toBe(false);
+      expect(fs.existsSync(store.filePath(SID))).toBe(true);
+      expect(store.list(SID).map((x) => x.text)).toEqual([
+        '保留结论 2',
+        '取代 1 的结论 3',
+        '新增结论 4',
+      ]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('每会话上限 200 条与长度校验（整批校验，超限整批不写）', () => {
+    const dir = makeTempDir();
+    try {
+      const store = new DecisionStore(dir);
+      expect(store.append(SID, '').ok).toBe(false);
+      expect(store.append(SID, '\n  \n').ok).toBe(false);
+      // 整批里有一条超 1000 字：整批不写
+      const badBatch = store.append(SID, `正常第一条\n${'a'.repeat(1001)}`);
+      expect(badBatch.ok).toBe(false);
+      expect(store.list(SID)).toEqual([]);
+      expect(fs.existsSync(store.filePath(SID))).toBe(false);
+
+      // 填到 199 条，再一次追加 2 条：总数 201 超上限，整批不写
+      const seed = Array.from({ length: MAX_DECISIONS_PER_SESSION - 1 }, (_, i) => `结论 ${i + 1}`).join('\n');
+      const rSeed = store.append(SID, seed);
+      expect(rSeed.ok).toBe(true);
+      const over = store.append(SID, '第200条\n第201条');
+      expect(over.ok).toBe(false);
+      if (!over.ok) expect(over.error).toBe(`纪要已达上限（${MAX_DECISIONS_PER_SESSION} 条）`);
+      expect(store.list(SID)).toHaveLength(MAX_DECISIONS_PER_SESSION - 1);
+
+      // 只追加 1 条恰好 200 条：成功
+      expect(store.append(SID, '第200条').ok).toBe(true);
+      expect(store.list(SID)).toHaveLength(MAX_DECISIONS_PER_SESSION);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('renderDecisions：自然语言列表格式精确', () => {
     expect(renderDecisions([])).toBe('');
     const items: Decision[] = [
-      { n: 1, at: 1, decision: '保留结论', reason: '理由一', source: 'model' },
-      { n: 2, at: 2, decision: '旧结论', reason: '旧理由', source: 'model' },
-      { n: 3, at: 3, decision: '新结论', reason: '新理由', replaces: 2, source: 'model' },
+      { text: '保留结论', at: 1 },
+      { text: '新结论', at: 2 },
     ];
     expect(renderDecisions(items)).toBe(
       [
-        '【讨论定稿】（压缩前记录的结论，仍然有效；被取代的已省略）',
-        '#1 保留结论（理由一）',
-        '#3 新结论（新理由；取代 #2）',
+        '【纪要】（压缩前记录的信息；后面的与前面冲突时以后面为准）',
+        '- 保留结论',
+        '- 新结论',
       ].join('\n'),
     );
   });
@@ -256,7 +358,7 @@ describe('Runner：confirm_intent / record_decision / 计划卡倒计时 / Enter
     }
   });
 
-  it('confirm_intent：用户纠正返回 corrected 并自动记一条 correction 决策（截 500 字）', async () => {
+  it('confirm_intent：用户纠正返回 corrected 且不再自动记决策', async () => {
     const { r, log, writes, decisionStore, stateDir } = makeRunner();
     try {
       callMcpTool(r, 'mcp_2', 'confirm_intent', { understanding: '原理解' });
@@ -269,15 +371,8 @@ describe('Runner：confirm_intent / record_decision / 计划卡倒计时 / Enter
       const res = mcpResultOf(writes, 'mcp_2');
       expect(res?.content?.[0]?.text).toBe(`corrected：用户纠正如下，按纠正执行：\n${longText}`);
 
-      const items = decisionStore.list(SID);
-      expect(items).toHaveLength(1);
-      expect(items[0]).toMatchObject({
-        n: 1,
-        decision: '纠'.repeat(500),
-        reason: '意图确认时用户纠正',
-        source: 'correction',
-      });
-      expect(log.decisions.at(-1)).toHaveLength(1);
+      expect(decisionStore.list(SID)).toEqual([]);
+      expect(log.decisions).toHaveLength(0);
     } finally {
       r.shutdown();
       fs.rmSync(stateDir, { recursive: true, force: true });
@@ -344,20 +439,40 @@ describe('Runner：confirm_intent / record_decision / 计划卡倒计时 / Enter
     }
   });
 
-  it('record_decision 与 onCompactHook 定稿重注入', async () => {
-    const { r, writes, stateDir } = makeRunner();
+  it('record_decision（text 单条/批量与 all 互斥校验、单次广播）与 onCompactHook 纪要重注入', async () => {
+    const { r, log, writes, stateDir } = makeRunner();
     try {
-      callMcpTool(r, 'rd_1', 'record_decision', { decision: '用 SQLite', reason: '单机免运维' });
+      // 互斥校验：都不传 / 都传均报错
+      callMcpTool(r, 'rd_none', 'record_decision', {});
       await flushMicrotasks();
-      expect(mcpResultOf(writes, 'rd_1')?.content?.[0]?.text).toBe('已记录 #1。接着写回复，不必提及记录。');
+      expect(mcpResultOf(writes, 'rd_none')?.isError).toBe(true);
 
-      callMcpTool(r, 'rd_2', 'record_decision', { decision: '改用 JSON', reason: '更轻量', replaces: 1 });
+      callMcpTool(r, 'rd_both', 'record_decision', { text: 'a', all: 'b' });
       await flushMicrotasks();
-      expect(mcpResultOf(writes, 'rd_2')?.content?.[0]?.text).toBe('已记录 #2。接着写回复，不必提及记录。');
+      expect(mcpResultOf(writes, 'rd_both')?.isError).toBe(true);
 
-      callMcpTool(r, 'rd_bad', 'record_decision', { decision: '坏取代', reason: '无', replaces: 99 });
+      // 单条 text
+      callMcpTool(r, 'rd_1', 'record_decision', { text: '用 SQLite，单机免运维' });
       await flushMicrotasks();
-      expect(mcpResultOf(writes, 'rd_bad')?.isError).toBe(true);
+      expect(mcpResultOf(writes, 'rd_1')?.content?.[0]?.text).toBe('已记录 1 条。接着写回复，不必提及记录。');
+      expect(log.decisions).toHaveLength(1);
+
+      // 批量 text（多行 + 空行）：一次追加、只广播一次
+      callMcpTool(r, 'rd_batch', 'record_decision', { text: '- 规则 A\n\n- 规则 B\n- 规则 C' });
+      await flushMicrotasks();
+      expect(mcpResultOf(writes, 'rd_batch')?.content?.[0]?.text).toBe('已记录 3 条。接着写回复，不必提及记录。');
+      expect(log.decisions).toHaveLength(2);
+      expect(log.decisions.at(-1)?.map((x) => x.text)).toEqual([
+        '用 SQLite，单机免运维',
+        '规则 A',
+        '规则 B',
+        '规则 C',
+      ]);
+
+      callMcpTool(r, 'rd_2', 'record_decision', { all: '- 改用 Markdown 列表，更轻量\n- 保留旧 JSON 只读兼容' });
+      await flushMicrotasks();
+      expect(mcpResultOf(writes, 'rd_2')?.content?.[0]?.text).toBe('已整理为 2 条。');
+      expect(log.decisions).toHaveLength(3);
 
       // 触发 compact hook
       r.handleMessage({
@@ -367,9 +482,10 @@ describe('Runner：confirm_intent / record_decision / 计划卡倒计时 / Enter
       });
       const cmpResp = writes.find((w) => w.type === 'control_response' && w.response?.request_id === 'cmp_1');
       const ctx = cmpResp?.response?.response?.hookSpecificOutput?.additionalContext as string;
-      expect(ctx).toContain('【讨论定稿】');
-      expect(ctx).not.toContain('#1 用 SQLite');
-      expect(ctx).toContain('#2 改用 JSON（更轻量；取代 #1）');
+      expect(ctx).toContain('【纪要】（压缩前记录的信息；后面的与前面冲突时以后面为准）');
+      expect(ctx).not.toContain('用 SQLite');
+      expect(ctx).toContain('- 改用 Markdown 列表，更轻量');
+      expect(ctx).toContain('- 保留旧 JSON 只读兼容');
     } finally {
       r.shutdown();
       fs.rmSync(stateDir, { recursive: true, force: true });
@@ -510,37 +626,26 @@ describe('HTTP REST 与 WS prompt.reply / prompt.hold', () => {
       await new Promise((r) => setTimeout(r, 30));
       expect(wsMsgs.some((m) => m.t === 'promptCountdown' && m.value?.intentSeconds === 45 && m.value?.planSeconds === 0)).toBe(true);
 
-      // 3. REST /api/sessions/:id/decisions CRUD
+      // 3. REST /api/sessions/:id/decisions 只留 GET，写接口均已移除
       const d0 = await (await fetch(`${base}/api/sessions/${SID}/decisions`)).json();
       expect(d0).toEqual({ items: [] });
 
-      const addRes = await fetch(`${base}/api/sessions/${SID}/decisions`, {
+      const postRes = await fetch(`${base}/api/sessions/${SID}/decisions`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ decision: '手动定稿', reason: '用户决定' }),
+        body: JSON.stringify({ text: '不允许' }),
       });
-      expect(addRes.status).toBe(200);
-      const addBody = (await addRes.json()) as Json;
-      expect(addBody.item).toMatchObject({ n: 1, decision: '手动定稿', reason: '用户决定', source: 'user' });
+      expect(postRes.status).toBe(404);
 
       const putRes = await fetch(`${base}/api/sessions/${SID}/decisions/1`, {
         method: 'PUT',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ decision: '修改后的定稿' }),
+        body: JSON.stringify({ text: '不允许' }),
       });
-      expect(putRes.status).toBe(200);
-      expect(((await putRes.json()) as Json).item).toMatchObject({ n: 1, decision: '修改后的定稿', edited: true });
-
-      const put404 = await fetch(`${base}/api/sessions/${SID}/decisions/99`, {
-        method: 'PUT',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ decision: '不存在' }),
-      });
-      expect(put404.status).toBe(404);
+      expect(putRes.status).toBe(404);
 
       const delRes = await fetch(`${base}/api/sessions/${SID}/decisions/1`, { method: 'DELETE' });
-      expect(delRes.status).toBe(200);
-      expect(((await delRes.json()) as Json).items).toEqual([]);
+      expect(delRes.status).toBe(404);
 
       // 4. WS prompt.reply 新 kind 校验（intentConfirm / intentCorrect 合法进入 stale；非法 text 报 error）
       wsMsgs.length = 0;

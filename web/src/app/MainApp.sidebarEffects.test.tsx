@@ -6,7 +6,6 @@ import type { SessionActivity, SessionUsage, SubagentCost } from '@cosyee/shared
 import { api } from '../core/api';
 import { clearActivitySummary, peekActivitySummary } from '../core/activitySummary';
 import { useSessionActivitySync, useSessionCostsAndUsage } from './MainApp';
-import { DecisionsSection } from '../ui/context/DecisionsSection';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -187,19 +186,5 @@ describe('useSessionActivitySync: 单次触发与轮开始不拉', () => {
     await act(async () => { vi.advanceTimersByTime(1000); });
     await flush();
     expect(actSpy).toHaveBeenCalledTimes(1);
-  });
-});
-
-describe('DecisionsSection: 单次拉取不自触发', () => {
-  it('首次打开只请求一次 api.decisions，结果写入缓存后不再重复请求', async () => {
-    const decSpy = vi.spyOn(api, 'decisions').mockResolvedValue({
-      items: [{ n: 1, decision: '用 LRU', reason: '快', source: 'user', at: 1 }],
-    });
-
-    act(() => root!.render(<DecisionsSection sessionId="dec-s1" />));
-    await flush();
-    await act(async () => { vi.advanceTimersByTime(1000); });
-    await flush();
-    expect(decSpy).toHaveBeenCalledTimes(1);
   });
 });

@@ -22,7 +22,7 @@
 
 ## 前端
 - 汇总放在 `web/src/core/activitySummary.ts`：按 sessionId 的 12 条 LRU + `activeId` 指针（`setActiveActivitySession` / `keepActivitySummaryFor` 只切指针，不清其他会话），切回立即显示缓存再后台刷新；比较用 `version + delegateOverlayKey`，没变化不替换引用。`web/src/app/MainApp.tsx` 只在首载 / 切会话、轮结束（running true→false，轮开始不拉）、委派快照变化、重连（`reconnectEpoch`）时拉取（搜 `sessionActivity`）。
-- 右栏其他数据同样按会话 12 条缓存：subCosts / sessionUsage（MainApp）、DecisionsSection、账号轨迹（useSessionAccount）、useSubagents。`sessions.changed` 触发的 loadSessions / loadPins 150ms 尾部防抖。
+- 右栏其他数据同样按会话 12 条缓存：subCosts / sessionUsage（MainApp）、账号轨迹（useSessionAccount）、useSubagents。`sessions.changed` 触发的 loadSessions / loadPins 150ms 尾部防抖。
 - 右栏渲染：ContextPanel 等 memo；`useThrottledTurns` 在运行中把 turns 节流到约 1s；`ContextPanel hidden` 收起时自定义比较器跳过重渲染，展开立即更新。
 - 会话流 SessionDock：`web/src/ui/flow/sessionActivity.ts` 的 `mergeActivitySummary` 处理三类数据：
   - 子代理按汇总顺序排列。未加载轮建占位行（`turnId = t<turn>`、`placeholder`），点开时 MainApp 的 `onOpenSubagent` 先 `ensureLoaded` 到那一轮。

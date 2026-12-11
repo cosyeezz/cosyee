@@ -1,11 +1,12 @@
-// 会话讨论定稿（record_decision 记的、纠正意图时自动记的、用户手动加的）的前端缓存。
-// 右侧上下文面板「讨论定稿」与输入框上方的定稿横条共用这一份：按会话 LRU（最多 12 条），
-// 内容不变时不换引用、不触发重渲染；写入来自 REST 拉取、WebSocket { t: 'decisions' } 快照与面板里的增删改。
+// 会话纪要（record_decision 记的）的前端缓存。
+// 供输入框上方的纪要横条使用：按会话 LRU（最多 12 条），
+// 内容不变时不换引用、不触发重渲染；写入来自 REST 拉取与 WebSocket { t: 'decisions' } 快照。
 import { useSyncExternalStore } from 'react';
 import type { Decision } from '@cosyee/shared';
 import { api } from './api';
 
 export const DECISIONS_CACHE_MAX = 12;
+const TITLE_MAX_LEN = 40;
 
 interface CacheEntry {
   items: Decision[];
@@ -22,11 +23,11 @@ const emit = (): void => {
   for (const l of listeners) l();
 };
 
-/** 内容签名：编号、结论、理由、来源、取代关系与是否改过 */
+/** 内容签名：文本与时间 */
 function decisionsKey(items: readonly Decision[]): string {
   let out = '';
   for (const d of items) {
-    out += `${d.n}\u0001${d.source}\u0001${d.decision}\u0001${d.reason}\u0001${d.replaces ?? ''}\u0001${d.edited ? 1 : 0}\u0001${d.at}\u0002`;
+    out += `${d.text}\u0001${d.at}\u0002`;
   }
   return out;
 }
@@ -69,11 +70,6 @@ export function setDecisions(id: string, items: Decision[]): Decision[] {
   return items;
 }
 
-/** 面板里增删改的返回结果写回缓存（服务端返回的就是整份快照） */
-export function applyDecisionResult(id: string, items: Decision[]): Decision[] {
-  return setDecisions(id, items);
-}
-
 /** 清掉某个会话的缓存（读取失败、会话被删） */
 export function dropDecisions(id: string): void {
   if (cache.delete(id)) emit();
@@ -103,7 +99,7 @@ const subscribe = (l: () => void): (() => void) => {
   return () => listeners.delete(l);
 };
 
-/** 读指定会话的定稿；sessionId 为 undefined 时读当前活动会话。null = 还没读到 */
+/** 读指定会话的纪要；sessionId 为 undefined 时读当前活动会话。null = 还没读到 */
 export function useDecisions(sessionId?: string | null): Decision[] | null {
   return useSyncExternalStore(subscribe, () => {
     if (sessionId === null) return null;
@@ -113,40 +109,42 @@ export function useDecisions(sessionId?: string | null): Decision[] | null {
   });
 }
 
-/** 当前缓存里的定稿（不订阅；给回调里用） */
+/** 当前缓存里的纪要（不订阅；给回调里用） */
 export function peekDecisions(id: string): Decision[] | null {
   return cache.get(id)?.items ?? null;
 }
 
-/** 是否已缓存指定会话的定稿 */
+/** 是否已缓存指定会话的纪要 */
 export function hasDecisions(id: string): boolean {
   return cache.has(id);
 }
 
-/** 仍然有效的条目：没有被后来条目的 replaces 指到的编号 */
-export function liveDecisions(items: readonly Decision[]): Decision[] {
-  const replaced = new Set<number>();
-  for (const d of items) if (typeof d.replaces === 'number') replaced.add(d.replaces);
-  return items.filter((d) => !replaced.has(d.n));
-}
-
-/** 结论的第一行（横条胶囊上显示）：跳过代码围栏行，去掉行首 Markdown 标记（标题 / 引用 / 列表）与行内强调、代码、链接语法 */
-export function decisionTitle(decision: string): string {
-  const line = decision.split('\n').find((l) => l.trim() && !/^\s*(```|~~~)/.test(l));
-  return (line ?? '')
+/**
+ * 胶囊上显示的第一句：跳过代码围栏行，去掉行首 Markdown 标记与行内语法，
+ * 截到第一个 。！？. 或换行，最多 40 字。
+ */
+export function decisionTitle(text: string): string {
+  const line = text.split('\n').find((l) => l.trim() && !/^\s*(```|~~~)/.test(l));
+  const cleaned = (line ?? '')
     .trim()
     .replace(/^(?:#{1,6}\s+|>\s*|[-*+]\s+(?:\[[ xX]\]\s+)?|\d+[.)]\s+)+/, '')
     .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
     .replace(/(\*\*|__|~~)(.+?)\1/g, '$2')
     .replace(/`([^`]+)`/g, '$1')
     .trim();
+  if (!cleaned) return '';
+  const m = /[。！？]|\.(?=\s|$)/.exec(cleaned);
+  const first = m
+    ? cleaned.slice(0, m.index + (m[0] === '！' || m[0] === '？' ? 1 : 0)).trim() || cleaned
+    : cleaned;
+  return first.length > TITLE_MAX_LEN ? `${first.slice(0, TITLE_MAX_LEN)}…` : first;
 }
 
-/** 正在拉的会话（避免面板与横条同时挂载时重复请求） */
+/** 正在拉的会话（避免并发重复请求） */
 const inflight = new Map<string, Promise<void>>();
 
 /**
- * 确保某个会话的定稿已读入缓存：已有缓存直接返回；否则（并发时共用同一个请求）拉一次。
+ * 确保某个会话的纪要已读入缓存：已有缓存直接返回；否则（并发时共用同一个请求）拉一次。
  * 拉取失败不清空已有缓存，只把错误抛给调用方决定要不要显示。
  */
 export function ensureDecisions(id: string): Promise<void> {
@@ -160,7 +158,7 @@ export function ensureDecisions(id: string): Promise<void> {
   return p;
 }
 
-/** 强制重读（断线重连、写操作后对账时用） */
+/** 强制重读（断线重连、轮结束后对账时用） */
 export function refreshDecisions(id: string): Promise<void> {
   const running = inflight.get(id);
   if (running) return running;

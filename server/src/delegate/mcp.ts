@@ -56,24 +56,19 @@ export const CONFIRM_INTENT_TOOL = {
 
 export const RECORD_DECISION_TOOL = {
   name: 'record_decision',
-  description: '记一条讨论定稿。在写给用户的回复之前调用。',
+  description: '记下压缩后不能丢的信息，每条用一两句自然语言写清楚，脱离对话也能看懂；同时有多条就一行一条，合在一次调用里；长文本先写进文件，这里写结论和路径。在写给用户的回复之前调用。整理时用 all 传入完整列表整份替换。',
   inputSchema: {
     type: 'object',
     properties: {
-      decision: {
+      text: {
         type: 'string',
-        description: '结论',
+        description: '要记的内容，一行一条，可一次记多条',
       },
-      reason: {
+      all: {
         type: 'string',
-        description: '一句理由',
-      },
-      replaces: {
-        type: 'integer',
-        description: '取代的条目编号',
+        description: '整理后的完整列表，每条一行；传入即整份替换，空串清空',
       },
     },
-    required: ['decision', 'reason'],
   },
   _meta: ALWAYS_LOAD,
 };

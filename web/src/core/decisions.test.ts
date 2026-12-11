@@ -3,12 +3,12 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Decision } from '@cosyee/shared';
 import { api } from './api';
 import {
-  applyDecisionResult, clearDecisions, decisionTitle, DECISIONS_CACHE_MAX, dropDecisions, ensureDecisions,
-  hasDecisions, liveDecisions, peekDecisions, setActiveDecisionSession, setDecisions,
+  clearDecisions, decisionTitle, DECISIONS_CACHE_MAX, dropDecisions, ensureDecisions,
+  hasDecisions, peekDecisions, setActiveDecisionSession, setDecisions,
 } from './decisions';
 
 const d = (n: number, over: Partial<Decision> = {}): Decision => ({
-  n, at: n, decision: `结论 ${n}`, reason: '', source: 'model', ...over,
+  at: n, text: `结论 ${n}`, ...over,
 });
 
 afterEach(() => {
@@ -23,15 +23,9 @@ describe('core/decisions 缓存', () => {
     expect(setDecisions('s', [d(1), d(2)])).toBe(a);
     expect(peekDecisions('s')).toBe(a);
 
-    const changed = setDecisions('s', [d(1), d(2, { decision: '改了' })]);
+    const changed = setDecisions('s', [d(1), d(2, { text: '改了' })]);
     expect(changed).not.toBe(a);
     expect(peekDecisions('s')).toBe(changed);
-  });
-
-  it('applyDecisionResult 与 setDecisions 走同一条写入', () => {
-    const items = [d(1), d(2)];
-    applyDecisionResult('s', items);
-    expect(peekDecisions('s')).toBe(items);
   });
 
   it('按会话隔离，LRU 最多 12 条', () => {
@@ -74,15 +68,15 @@ describe('core/decisions 缓存', () => {
   });
 });
 
-describe('liveDecisions / decisionTitle', () => {
-  it('过滤掉被 replaces 指到的编号', () => {
-    const items = [d(1), d(2, { replaces: 1 }), d(3)];
-    expect(liveDecisions(items).map((x) => x.n)).toEqual([2, 3]);
-  });
-
-  it('取结论的第一行非空文字', () => {
+describe('decisionTitle', () => {
+  it('取第一句（到第一个 。！？. 或换行，最多 40 字）', () => {
     expect(decisionTitle('第一行\n第二行')).toBe('第一行');
     expect(decisionTitle('\n\n  有内容  \n后面')).toBe('有内容');
+    expect(decisionTitle('用 SQLite。因为单机免运维。')).toBe('用 SQLite');
+    expect(decisionTitle('Use SQLite. It is simple.')).toBe('Use SQLite');
+    expect(decisionTitle('改 assemble.ts 第 26 行。后面补充')).toBe('改 assemble.ts 第 26 行');
+    expect(decisionTitle('确定不用 pnpm？是的')).toBe('确定不用 pnpm？');
+    expect(decisionTitle('a'.repeat(50))).toBe(`${'a'.repeat(40)}…`);
     expect(decisionTitle('')).toBe('');
   });
 

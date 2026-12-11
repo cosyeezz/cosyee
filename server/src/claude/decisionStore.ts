@@ -1,101 +1,140 @@
-// 主会话讨论定稿持久化：每会话一个文件 <state目录>/decisions/<sessionId>.json，内容 { items: Decision[] }。
-// 使用 writeJsonAtomicSync 同步原子落盘，items 为空时删除文件；压缩后通过 renderDecisions 重新注入上下文。
+// 主会话纪要持久化：每会话一个 Markdown 列表文件 <state目录>/decisions/<sessionId>.md，每条一行 `- 文本`。
+// 同步原子落盘，列表为空时删除文件；旧版 .json 只读兼容，首次写入时写 .md 并删 .json。
+// 压缩后通过 renderDecisions 重新注入上下文。
 import fs from 'node:fs';
 import path from 'node:path';
-import type { Decision, DecisionSource } from '@cosyee/shared';
+import type { Decision } from '@cosyee/shared';
 import { isSafeId } from '../paths.js';
-import { writeJsonAtomicSync } from '../state.js';
 
 export const MAX_DECISIONS_PER_SESSION = 200;
 export const MAX_DECISION_LEN = 1000;
-export const MAX_REASON_LEN = 300;
 
-const VALID_SOURCES: readonly DecisionSource[] = ['model', 'correction', 'user'];
+const SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
 
-function sanitizeDecision(raw: unknown): Decision | null {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-  const r = raw as Record<string, unknown>;
-  if (typeof r.n !== 'number' || !Number.isInteger(r.n) || r.n < 1) return null;
-  if (typeof r.decision !== 'string' || !r.decision.trim()) return null;
-  if (typeof r.reason !== 'string') return null;
-  const source = VALID_SOURCES.includes(r.source as DecisionSource) ? (r.source as DecisionSource) : 'model';
-  const at = typeof r.at === 'number' && Number.isFinite(r.at) ? r.at : 0;
-  const item: Decision = {
-    n: r.n,
-    at,
-    decision: r.decision.trim().slice(0, MAX_DECISION_LEN),
-    reason: r.reason.trim().slice(0, MAX_REASON_LEN),
-    source,
-  };
-  if (typeof r.replaces === 'number' && Number.isInteger(r.replaces) && r.replaces >= 1) {
-    item.replaces = r.replaces;
+function writeTextAtomicSync(file: string, content: string, tmpSuffix: string): void {
+  const dir = path.dirname(file);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmp = `${file}.${process.pid}.${Date.now()}.${tmpSuffix}.tmp`;
+  const fd = fs.openSync(tmp, 'w');
+  try {
+    fs.writeFileSync(fd, content, 'utf8');
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
   }
-  if (r.edited === true) item.edited = true;
-  return item;
+  for (let i = 0; ; i++) {
+    try {
+      fs.renameSync(tmp, file);
+      return;
+    } catch (e) {
+      if (i >= 5) {
+        try {
+          fs.rmSync(tmp, { force: true });
+        } catch { /* ignore */ }
+        throw e;
+      }
+      try {
+        Atomics.wait(SLEEP_BUF, 0, 0, 10 * (i + 1));
+      } catch { /* ignore */ }
+    }
+  }
 }
 
-function sanitizeItems(raw: unknown): Decision[] {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return [];
-  const list = (raw as { items?: unknown }).items;
-  if (!Array.isArray(list)) return [];
-  const out: Decision[] = [];
-  const seen = new Set<number>();
-  for (const entry of list) {
-    const clean = sanitizeDecision(entry);
-    if (!clean || seen.has(clean.n)) continue;
-    seen.add(clean.n);
-    out.push(clean);
-  }
-  out.sort((a, b) => a.n - b.n);
-  return out;
+/** 文本内换行折成空格，去掉首尾空白 */
+function normalizeText(text: string): string {
+  return text.replace(/\r?\n+/g, ' ').trim();
 }
 
 /**
- * 将讨论定稿渲染为压缩后重注入的上下文段落；被后续条目 replaces 的条目省略。
- * 没有有效条目时返回空串。
+ * 解析 Markdown 列表文本：
+ * - 有 `- ` 列表项时按列表项解析，非 `- ` 开头的非空行并入上一条；
+ * - 完全没有列表项时每个非空行算一条。
+ */
+export function parseDecisionsMarkdown(raw: string): string[] {
+  const lines = raw.replace(/\r\n?/g, '\n').split('\n');
+  const hasListItem = lines.some((l) => /^\s*-\s+/.test(l));
+  if (!hasListItem) {
+    return lines.map((l) => l.trim()).filter(Boolean);
+  }
+  const out: string[] = [];
+  for (const line of lines) {
+    const m = /^\s*-\s+(.*)$/.exec(line);
+    if (m) {
+      const text = m[1]!.trim();
+      if (text) out.push(text);
+    } else {
+      const extra = line.trim();
+      if (!extra) continue;
+      if (out.length > 0) {
+        out[out.length - 1] = `${out[out.length - 1]} ${extra}`;
+      } else {
+        out.push(extra);
+      }
+    }
+  }
+  return out;
+}
+
+function serializeDecisionsMarkdown(items: readonly Decision[]): string {
+  return `${items.map((item) => `- ${normalizeText(item.text)}`).join('\n')}\n`;
+}
+
+function readLegacyJson(file: string): Decision[] {
+  try {
+    const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return [];
+    const list = (raw as { items?: unknown }).items;
+    if (!Array.isArray(list)) return [];
+    const entries: { n: number; text: string; at: number; replaces?: number }[] = [];
+    const seen = new Set<number>();
+    for (const entry of list) {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+      const r = entry as Record<string, unknown>;
+      if (typeof r.n !== 'number' || !Number.isInteger(r.n) || r.n < 1 || seen.has(r.n)) continue;
+      if (typeof r.decision !== 'string') continue;
+      const text = normalizeText(r.decision).slice(0, MAX_DECISION_LEN);
+      if (!text) continue;
+      seen.add(r.n);
+      const at = typeof r.at === 'number' && Number.isFinite(r.at) ? r.at : 0;
+      const replaces = typeof r.replaces === 'number' && Number.isInteger(r.replaces) && r.replaces >= 1 ? r.replaces : undefined;
+      entries.push({ n: r.n, text, at, ...(replaces !== undefined ? { replaces } : {}) });
+    }
+    entries.sort((a, b) => a.n - b.n);
+    const replaced = new Set<number>();
+    for (const e of entries) {
+      if (e.replaces !== undefined) replaced.add(e.replaces);
+    }
+    return entries
+      .filter((e) => !replaced.has(e.n))
+      .slice(0, MAX_DECISIONS_PER_SESSION)
+      .map((e) => ({ text: e.text, at: e.at }));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * 将纪要渲染为压缩后重注入的上下文段落。
+ * 没有条目时返回空串。
  */
 export function renderDecisions(items: readonly Decision[]): string {
   if (items.length === 0) return '';
-  const replaced = new Set<number>();
-  for (const item of items) {
-    if (typeof item.replaces === 'number') replaced.add(item.replaces);
-  }
-  const active = items.filter((item) => !replaced.has(item.n));
-  if (active.length === 0) return '';
-  const lines = active.map((item) => {
-    const meta: string[] = [];
-    if (item.reason) meta.push(item.reason);
-    if (typeof item.replaces === 'number') meta.push(`取代 #${item.replaces}`);
-    return meta.length > 0 ? `#${item.n} ${item.decision}（${meta.join('；')}）` : `#${item.n} ${item.decision}`;
-  });
-  return ['【讨论定稿】（压缩前记录的结论，仍然有效；被取代的已省略）', ...lines].join('\n');
+  const lines = items.map((item) => `- ${item.text}`);
+  return ['【纪要】（压缩前记录的信息；后面的与前面冲突时以后面为准）', ...lines].join('\n');
 }
 
-export interface AddDecisionInput {
-  decision: string;
-  reason: string;
-  replaces?: number;
-  source: DecisionSource;
-  at?: number;
-  /** true 时要求 reason 非空（模型工具调用）；默认 false */
-  requireReason?: boolean;
-}
-
-export type AddDecisionResult =
-  | { ok: true; item: Decision; items: Decision[] }
+export type AppendDecisionResult =
+  | { ok: true; added: Decision[]; count: number; items: Decision[] }
   | { ok: false; error: string };
 
-export type UpdateDecisionResult =
-  | { ok: true; item: Decision; items: Decision[] }
-  | { ok: false; error: string; notFound?: boolean };
-
-export type RemoveDecisionResult =
-  | { ok: true; items: Decision[] }
-  | { ok: false; error: string; notFound?: boolean };
+export type ReplaceDecisionsResult =
+  | { ok: true; count: number; items: Decision[] }
+  | { ok: false; error: string };
 
 export class DecisionStore {
   readonly dir: string;
   private tmpSeq = 0;
+  private readonly mem = new Map<string, { raw: string; items: Decision[] }>();
 
   constructor(stateDir: string) {
     this.dir = path.join(stateDir, 'decisions');
@@ -103,118 +142,102 @@ export class DecisionStore {
 
   filePath(sessionId: string): string {
     if (!isSafeId(sessionId)) throw new Error(`非法的 sessionId: ${sessionId}`);
+    return path.join(this.dir, `${sessionId}.md`);
+  }
+
+  legacyJsonPath(sessionId: string): string {
+    if (!isSafeId(sessionId)) throw new Error(`非法的 sessionId: ${sessionId}`);
     return path.join(this.dir, `${sessionId}.json`);
   }
 
   list(sessionId: string): Decision[] {
     if (!isSafeId(sessionId)) return [];
-    const file = this.filePath(sessionId);
-    try {
-      const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
-      return sanitizeItems(raw);
-    } catch {
-      return [];
+    const mdFile = this.filePath(sessionId);
+    if (fs.existsSync(mdFile)) {
+      try {
+        const raw = fs.readFileSync(mdFile, 'utf8');
+        const cached = this.mem.get(sessionId);
+        if (cached && cached.raw === raw) {
+          return cached.items.map((x) => ({ ...x }));
+        }
+        const mtime = Math.floor(fs.statSync(mdFile).mtimeMs);
+        const items = parseDecisionsMarkdown(raw)
+          .slice(0, MAX_DECISIONS_PER_SESSION)
+          .map((t) => ({ text: t.slice(0, MAX_DECISION_LEN), at: mtime }));
+        this.mem.set(sessionId, { raw, items });
+        return items.map((x) => ({ ...x }));
+      } catch {
+        return [];
+      }
     }
+    this.mem.delete(sessionId);
+    const jsonFile = this.legacyJsonPath(sessionId);
+    if (fs.existsSync(jsonFile)) {
+      return readLegacyJson(jsonFile);
+    }
+    return [];
   }
 
   private write(sessionId: string, items: Decision[]): void {
     if (!isSafeId(sessionId)) return;
-    const file = this.filePath(sessionId);
+    const mdFile = this.filePath(sessionId);
     if (items.length === 0) {
-      this.removeFile(file);
-      return;
+      this.removeFile(mdFile);
+      this.mem.delete(sessionId);
+    } else {
+      const raw = serializeDecisionsMarkdown(items);
+      writeTextAtomicSync(mdFile, raw, String(++this.tmpSeq));
+      this.mem.set(sessionId, { raw, items: items.map((x) => ({ ...x })) });
     }
-    writeJsonAtomicSync(file, { items }, String(++this.tmpSeq));
+    this.removeFile(this.legacyJsonPath(sessionId));
   }
 
-  add(sessionId: string, input: AddDecisionInput): AddDecisionResult {
+  append(sessionId: string, text: string, at = Date.now()): AppendDecisionResult {
     if (!isSafeId(sessionId)) return { ok: false, error: '非法的 sessionId' };
-    const decision = typeof input.decision === 'string' ? input.decision.trim() : '';
-    if (!decision) return { ok: false, error: '结论不能为空' };
-    if (decision.length > MAX_DECISION_LEN) {
-      return { ok: false, error: `结论不能超过 ${MAX_DECISION_LEN} 字` };
-    }
-    const reason = typeof input.reason === 'string' ? input.reason.trim() : '';
-    if (input.requireReason && !reason) return { ok: false, error: '理由不能为空' };
-    if (reason.length > MAX_REASON_LEN) {
-      return { ok: false, error: `理由不能超过 ${MAX_REASON_LEN} 字` };
+    if (typeof text !== 'string') return { ok: false, error: '内容不能为空' };
+    const parsed = parseDecisionsMarkdown(text)
+      .map((t) => normalizeText(t))
+      .filter(Boolean);
+    if (parsed.length === 0) return { ok: false, error: '内容不能为空' };
+    for (const t of parsed) {
+      if (t.length > MAX_DECISION_LEN) {
+        return { ok: false, error: `单条内容不能超过 ${MAX_DECISION_LEN} 字` };
+      }
     }
     const items = this.list(sessionId);
-    if (items.length >= MAX_DECISIONS_PER_SESSION) {
-      return { ok: false, error: `讨论定稿已达上限（${MAX_DECISIONS_PER_SESSION} 条）` };
+    if (items.length + parsed.length > MAX_DECISIONS_PER_SESSION) {
+      return { ok: false, error: `纪要已达上限（${MAX_DECISIONS_PER_SESSION} 条）` };
     }
-    let replaces: number | undefined;
-    if (input.replaces !== undefined) {
-      if (typeof input.replaces !== 'number' || !Number.isInteger(input.replaces) || input.replaces < 1) {
-        return { ok: false, error: 'replaces 必须是正整数' };
-      }
-      if (!items.some((x) => x.n === input.replaces)) {
-        return { ok: false, error: `取代的条目 #${input.replaces} 不存在` };
-      }
-      replaces = input.replaces;
-    }
-    const nextN = items.reduce((m, x) => Math.max(m, x.n), 0) + 1;
-    const item: Decision = {
-      n: nextN,
-      at: input.at ?? Date.now(),
-      decision,
-      reason,
-      ...(replaces !== undefined ? { replaces } : {}),
-      source: input.source,
-    };
-    const next = [...items, item];
+    const added: Decision[] = parsed.map((t) => ({ text: t, at }));
+    const next = [...items, ...added];
     this.write(sessionId, next);
-    return { ok: true, item, items: next };
+    return { ok: true, added, count: added.length, items: next };
   }
 
-  update(sessionId: string, n: number, patch: { decision?: string; reason?: string }): UpdateDecisionResult {
+  replaceAll(sessionId: string, all: string, at = Date.now()): ReplaceDecisionsResult {
     if (!isSafeId(sessionId)) return { ok: false, error: '非法的 sessionId' };
-    if (!Number.isInteger(n) || n < 1) return { ok: false, error: '条目编号不合法' };
-    const items = this.list(sessionId);
-    const idx = items.findIndex((x) => x.n === n);
-    if (idx < 0) return { ok: false, error: `条目 #${n} 不存在`, notFound: true };
-    const cur = items[idx]!;
-    let nextDecision = cur.decision;
-    let nextReason = cur.reason;
-    if (patch.decision !== undefined) {
-      if (typeof patch.decision !== 'string' || !patch.decision.trim()) {
-        return { ok: false, error: '结论不能为空' };
-      }
-      nextDecision = patch.decision.trim();
-      if (nextDecision.length > MAX_DECISION_LEN) {
-        return { ok: false, error: `结论不能超过 ${MAX_DECISION_LEN} 字` };
+    if (typeof all !== 'string') return { ok: false, error: 'all 必须是字符串' };
+    const parsed = parseDecisionsMarkdown(all)
+      .map((t) => normalizeText(t))
+      .filter(Boolean);
+    if (parsed.length > MAX_DECISIONS_PER_SESSION) {
+      return { ok: false, error: `纪要已达上限（${MAX_DECISIONS_PER_SESSION} 条）` };
+    }
+    for (const t of parsed) {
+      if (t.length > MAX_DECISION_LEN) {
+        return { ok: false, error: `单条内容不能超过 ${MAX_DECISION_LEN} 字` };
       }
     }
-    if (patch.reason !== undefined) {
-      if (typeof patch.reason !== 'string') {
-        return { ok: false, error: '理由不合法' };
-      }
-      nextReason = patch.reason.trim();
-      if (nextReason.length > MAX_REASON_LEN) {
-        return { ok: false, error: `理由不能超过 ${MAX_REASON_LEN} 字` };
-      }
-    }
-    const updated: Decision = { ...cur, decision: nextDecision, reason: nextReason, edited: true };
-    const next = items.slice();
-    next[idx] = updated;
+    const next: Decision[] = parsed.map((text) => ({ text, at }));
     this.write(sessionId, next);
-    return { ok: true, item: updated, items: next };
-  }
-
-  remove(sessionId: string, n: number): RemoveDecisionResult {
-    if (!isSafeId(sessionId)) return { ok: false, error: '非法的 sessionId' };
-    if (!Number.isInteger(n) || n < 1) return { ok: false, error: '条目编号不合法' };
-    const items = this.list(sessionId);
-    const idx = items.findIndex((x) => x.n === n);
-    if (idx < 0) return { ok: false, error: `条目 #${n} 不存在`, notFound: true };
-    const next = items.filter((_, i) => i !== idx);
-    this.write(sessionId, next);
-    return { ok: true, items: next };
+    return { ok: true, count: next.length, items: next };
   }
 
   delete(sessionId: string): void {
     if (!isSafeId(sessionId)) return;
+    this.mem.delete(sessionId);
     this.removeFile(this.filePath(sessionId));
+    this.removeFile(this.legacyJsonPath(sessionId));
   }
 
   private removeFile(file: string): void {

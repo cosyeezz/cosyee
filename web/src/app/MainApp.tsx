@@ -1174,6 +1174,9 @@ export function MainApp() {
     setQuotes((list) => addQuote(list, q, reply, source));
     composerRef.current?.appendText(''); // 只聚焦输入框，Enter 即可发送
   }, []);
+  const onCorrectDecision = useCallback((text: string) => {
+    onReply(`纪要：${text}`, '');
+  }, [onReply]);
   // 选中翻译：已保存的译文在会话视图里，进行中的在 useTranslations 里
   const patchTranslations = useCallback((sid: string, fn: (m: TranslationMap) => TranslationMap) => {
     patch((v) => {
@@ -1889,9 +1892,7 @@ export function MainApp() {
 
   // 计划待审批（队首是计划卡）时，主输入框发出的内容就是「继续完善」的修改意见：`@"路径"`（文件 / 粘贴的图片）原样带上，模型自己去读
   const reviewPlanId = view?.prompts?.[0]?.kind === 'plan' ? view.prompts[0].id : undefined;
-  // 进入计划模式确认卡待处理（队首）时，主输入框发出的内容 = 还要继续讨论：拒绝进入，原话交给模型
-  const enterPlanId = view?.prompts?.[0]?.kind === 'enterPlan' ? view.prompts[0].id : undefined;
-  // 意图确认卡待处理（队首）时，主输入框发出的内容 = 对理解的纠正（服务端同时记一条讨论定稿）
+  // 意图确认卡待处理（队首）时，主输入框发出的内容 = 对理解的纠正
   const intentId = view?.prompts?.[0]?.kind === 'intent' ? view.prompts[0].id : undefined;
   // 倒计时暂停：输入框有字或计划卡在选账号时请服务端暂停队首卡片的倒计时，清空 / 选完后恢复
   const [composerEmpty, setComposerEmpty] = useState(true);
@@ -1901,7 +1902,7 @@ export function MainApp() {
   const wantHold = !composerEmpty || promptCardHold;
   const sentHold = useRef<{ id: string; hold: boolean } | null>(null);
   useEffect(() => {
-    if (!sel || !countdownId || headPrompt?.kind === 'question' || headPrompt?.kind === 'enterPlan') return;
+    if (!sel || !countdownId || headPrompt?.kind === 'question') return;
     const last = sentHold.current;
     const current = last?.id === countdownId ? last.hold : !!headPrompt?.held;
     if (current === wantHold) return;
@@ -1916,18 +1917,13 @@ export function MainApp() {
       if (feedback) promptRepliesRef.current!.send(sel.id, reviewPlanId, { kind: 'revise', feedback });
       return undefined;
     }
-    if (enterPlanId && sel) {
-      const feedback = text.trim();
-      if (feedback) promptRepliesRef.current!.send(sel.id, enterPlanId, { kind: 'declinePlan', feedback });
-      return undefined;
-    }
     if (intentId && sel) {
       const correction = text.trim();
       if (correction) promptRepliesRef.current!.send(sel.id, intentId, { kind: 'intentCorrect', text: correction });
       return undefined;
     }
     return sendText(carrySketchEdits(current?.id, rewriteEvolve(text)), mode, replyTo);
-  }, [sendText, reviewPlanId, enterPlanId, intentId, sel, current?.id]);
+  }, [sendText, reviewPlanId, intentId, sel, current?.id]);
 
   const onQueueSendNow = useCallback((id: string) => {
     if (sel) socket.send({ t: 'queue.sendNow', sessionId: sel.id, id });
@@ -2270,7 +2266,7 @@ export function MainApp() {
     delegatesKey,
     reconnectEpoch,
   });
-  // 讨论定稿：首载 / 切会话 / 轮结束 / 重连时读一次，之后跟随 ws { t: 'decisions' } 快照；
+  // 纪要：首载 / 切会话 / 轮结束 / 重连时读一次，之后跟随 ws { t: 'decisions' } 快照；
   // 与右侧面板共用 core/decisions 的缓存，横条只读
   useDecisionsSync({ boot: !!boot, selKey: activeSessionId, running, reconnectEpoch });
   // 计费方式：会话用的账号是 API 账号（官方 / 第三方地址）还是订阅账号；首屏推迟到空闲后拉取，后续账号变更立即重读
@@ -3335,7 +3331,7 @@ export function MainApp() {
           onSkip={call.skipSpeaking}
           onInterrupt={onInterrupt}
         />
-        <DecisionStrip sessionId={activeSessionId} />
+        <DecisionStrip sessionId={activeSessionId} onCorrect={onCorrectDecision} />
         <Composer
           ref={composerRef}
           quotes={quotes}
@@ -3345,9 +3341,9 @@ export function MainApp() {
           onRestoreQuotes={onRestoreQuotes}
           beforeSend={beforeSend}
           onSend={onSend}
-          planReview={!!reviewPlanId || !!enterPlanId || !!intentId}
+          planReview={!!reviewPlanId || !!intentId}
           onEmptyChange={setComposerEmpty}
-          placeholder={reviewPlanId ? '继续完善：说说计划哪里要改（Enter 发送）' : enterPlanId ? '继续讨论：直接说还要聊什么（Enter 发送）' : intentId ? '纠正理解：直接说哪里不对（Enter 发送）' : undefined}
+          placeholder={reviewPlanId ? '继续完善：说说计划哪里要改（Enter 发送）' : intentId ? '纠正理解：直接说哪里不对（Enter 发送）' : undefined}
           queue={view?.queue}
           onQueueSendNow={onQueueSendNow}
           onQueueCancel={onQueueCancel}

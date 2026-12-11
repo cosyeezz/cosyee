@@ -81,6 +81,7 @@ const KEYS_BY_TOOL: Record<string, string[]> = {
   mcp__cosyee__delegate_send: ['message'],
   mcp__cosyee__delegate_stop: ['conversation_id'],
   mcp__cosyee__delegate_result: ['result_id'],
+  mcp__cosyee__record_decision: ['text', 'all', 'decision'],
   // 已移除的工具，旧会话里还有
   mcp__cosyee__delegate_status: ['conversation_id'],
 };

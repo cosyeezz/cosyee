@@ -22,7 +22,6 @@ import { CountBadge, GhostButton, MeterBar, SettingRow, Switch } from '../panel'
 import { EvolveSection } from '../evolve/EvolveSection';
 import { VideoSection } from '../video/VideoSection';
 import { SpeechSection } from '../speech/SpeechSection';
-import { DecisionsSection } from './DecisionsSection';
 import { PromptCountdownSection } from './PromptCountdownSection';
 import { toolInfo } from './toolCatalog';
 import { IDLE_COMPACT_DEFAULT, IDLE_COMPACT_MIN_TOKENS_MAX, IDLE_COMPACT_MIN_TOKENS_MIN, isLockedTool } from '@cosyee/shared';
@@ -44,7 +43,7 @@ export interface ContextPanelProps {
   loading: boolean;
   onRefresh: () => void;
   onCompact: () => void;
-  /** 当前会话 id：「讨论定稿」按它读写；没有会话时不显示 */
+  /** 当前会话 id */
   sessionId?: string | null;
   /** 点击 skill 芯片或标题栏魔棒图标：跳到自我优化 · Skill 页（带 name 时选中该 skill） */
   onJumpSkill?: (name?: string) => void;
@@ -397,8 +396,6 @@ export const ContextPanel = memo(function ContextPanel({
         {/* 本会话：Skills / 工具 / MCP */}
         <div className="cz-ctx__fgroup" role="group" aria-label="本会话">
           <p className="cz-ctx__fgroup-label" aria-hidden="true">本会话</p>
-          {/* 可展开：讨论定稿（record_decision / 纠正意图时自动记 / 手动加；压缩后重注入） */}
-          <DecisionsSection sessionId={sessionId ?? null} />
           {/* 可展开：Skills（只展示；按来源分组，组内 开 → 手动 → 关；点芯片或标题栏魔棒跳到自我优化 · Skill 页） */}
           <Fold
             title="Skills"

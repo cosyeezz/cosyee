@@ -2665,55 +2665,10 @@ export function createHandler(deps: HttpDeps) {
       return sendJson(res, 200, next);
     }
 
-    if ((m = /^\/api\/sessions\/([^/]+)\/decisions$/.exec(p))) {
+    if (method === 'GET' && (m = /^\/api\/sessions\/([^/]+)\/decisions$/.exec(p))) {
       const id = decodeURIComponent(m[1]!);
       if (!isSafeId(id)) throw new HttpError(400, 'sessionId 不合法');
-      if (method === 'GET') {
-        return sendJson(res, 200, { items: deps.manager.decisionsOf(id) });
-      }
-      if (method === 'POST') {
-        const body = await readJson(req);
-        const decision = typeof body.decision === 'string' ? body.decision : '';
-        const reason = typeof body.reason === 'string' ? body.reason : '';
-        const replaces = body.replaces;
-        if (replaces !== undefined && (typeof replaces !== 'number' || !Number.isInteger(replaces))) {
-          throw new HttpError(400, 'replaces 必须是整数');
-        }
-        const r = deps.manager.addDecision(id, {
-          decision,
-          reason,
-          ...(replaces !== undefined ? { replaces } : {}),
-        });
-        if (!r.ok) throw new HttpError(400, r.error);
-        return sendJson(res, 200, { item: r.item, items: r.items });
-      }
-    }
-
-    if ((m = /^\/api\/sessions\/([^/]+)\/decisions\/(\d+)$/.exec(p))) {
-      const id = decodeURIComponent(m[1]!);
-      const n = Number(m[2]);
-      if (!isSafeId(id)) throw new HttpError(400, 'sessionId 不合法');
-      if (!Number.isInteger(n) || n < 1) throw new HttpError(400, '条目编号不合法');
-      if (method === 'PUT') {
-        const body = await readJson(req);
-        const patch: { decision?: string; reason?: string } = {};
-        if (body.decision !== undefined) {
-          if (typeof body.decision !== 'string') throw new HttpError(400, 'decision 必须是字符串');
-          patch.decision = body.decision;
-        }
-        if (body.reason !== undefined) {
-          if (typeof body.reason !== 'string') throw new HttpError(400, 'reason 必须是字符串');
-          patch.reason = body.reason;
-        }
-        const r = deps.manager.updateDecision(id, n, patch);
-        if (!r.ok) throw new HttpError(r.notFound ? 404 : 400, r.error);
-        return sendJson(res, 200, { item: r.item, items: r.items });
-      }
-      if (method === 'DELETE') {
-        const r = deps.manager.removeDecision(id, n);
-        if (!r.ok) throw new HttpError(r.notFound ? 404 : 400, r.error);
-        return sendJson(res, 200, { items: r.items });
-      }
+      return sendJson(res, 200, { items: deps.manager.decisionsOf(id) });
     }
 
     if (p === '/api/translate' || p.startsWith('/api/translate/') || /^\/api\/sessions\/[^/]+\/translations\/[^/]+$/.test(p)) {
