@@ -43,6 +43,7 @@ import {
 } from '@cosyee/shared';
 import type { AppliedSettings, ClientMsg, Decision, HandoffChoice, HandoffPref, CliModel, ContextUsage, CosyeeUserEvent, DrainStateView, Effort, LedgerAccountKind, LedgerBackend, PeerOrigin, PendingPrompt, PlanStatus, PromptCountdownSettings, PromptReply, QueueItem, QueueMode, ReplySource, ServerMsg, SessionConfig, SkillDetail, SkillMode, SkillSaveResult, StopInfo, StopKind, VideoJobView, WaitingDetail } from '@cosyee/shared';
 import { readApiConfig, readEffectiveApiConfig } from '../accounts/api-config.js';
+import { scheduler } from '../scheduler/index.js';
 import { DEFAULT_ID } from '../accounts/index.js';
 import { AccountSwitchLog, type AccountSwitchLogEntry } from '../accounts/switchLog.js';
 import { ClaudeSessionCollector } from '../ledger/collect/claudeSession.js';
@@ -678,6 +679,7 @@ export class Manager {
   private readonly peers?: PeerStore;
   private readonly getPendingRemoteTask?: (conversationId: string) => { peer: string; sessionId: string | null } | null;
   private peerTurnListener: PeerTurnListener | null = null;
+  private readonly turnEndListeners = new Map<string, Set<(r: { ok: boolean; error?: string; lastText?: string }) => void>>();
   private peerSessions = new Set<string>();
   /** 会话间消息（session_send）发送入口，由 server 装配后注入（Runner 的 session_send 工具回调用） */
   private sessionSender: ((fromId: string, args: Record<string, unknown>) => Promise<SessionSendResult>) | null = null;
@@ -718,7 +720,7 @@ export class Manager {
   private retrying = new Set<string>();
   /** 本会话的 rate_limit 已写进 delegateQuota（下一轮成功时解除） */
   private quotaNoted = new Set<string>();
-  private retryTimer: NodeJS.Timeout | null = null;
+  private retryPollRegistered = false;
   private unsubStops: (() => void) | null = null;
   private resumeTimers = new Set<NodeJS.Timeout>();
   private resumeExtrasProviders: ResumeExtrasProvider[] = [];
@@ -1848,6 +1850,66 @@ export class Manager {
   /** 注册跨机协作执行方的轮次钩子（只对 peer 会话触发） */
   setPeerTurnListener(fn: PeerTurnListener | null): void {
     this.peerTurnListener = fn;
+  }
+
+  /** 订阅单个会话的回合结束事件（供定时任务等内部模块使用），返回取消订阅函数 */
+  onTurnEnd(sessionId: string, cb: (r: { ok: boolean; error?: string; lastText?: string }) => void): () => void {
+    let set = this.turnEndListeners.get(sessionId);
+    if (!set) {
+      set = new Set();
+      this.turnEndListeners.set(sessionId, set);
+    }
+    set.add(cb);
+    return () => {
+      const cur = this.turnEndListeners.get(sessionId);
+      if (!cur) return;
+      cur.delete(cb);
+      if (cur.size === 0) this.turnEndListeners.delete(sessionId);
+    };
+  }
+
+  private notifyTurnEnd(id: string, runner: Runner, info?: TurnEndInfo): void {
+    const listeners = this.turnEndListeners.get(id);
+    if (!listeners || listeners.size === 0) return;
+    const ok = info ? info.ok && !info.interrupted : true;
+    const error = ok ? undefined : info?.interrupted ? '回合被中断' : '回合执行失败';
+    let lastText: string | undefined;
+    try {
+      const events = runner.snapshot().events;
+      for (let i = events.length - 1; i >= 0; i--) {
+        const ev = events[i] as Record<string, unknown> | null;
+        if (!ev || typeof ev !== 'object') continue;
+        if (ev.type === 'result' && typeof ev.result === 'string' && ev.result.trim()) {
+          lastText = ev.result.trim();
+          break;
+        }
+        if (ev.type === 'assistant') {
+          const msg = ev.message as { content?: unknown } | undefined;
+          const content = msg?.content;
+          if (typeof content === 'string' && content.trim()) {
+            lastText = content.trim();
+            break;
+          }
+          if (Array.isArray(content)) {
+            const texts = content
+              .filter((b): b is { type?: unknown; text?: unknown } => Boolean(b) && typeof b === 'object')
+              .filter((b) => b.type === 'text' && typeof b.text === 'string')
+              .map((b) => (b.text as string).trim())
+              .filter(Boolean);
+            if (texts.length > 0) {
+              lastText = texts.join('\n');
+              break;
+            }
+          }
+        }
+      }
+    } catch { /* 快照读取失败不阻断回调 */ }
+    const payload = { ok, ...(error !== undefined ? { error } : {}), ...(lastText !== undefined ? { lastText } : {}) };
+    for (const cb of Array.from(listeners)) {
+      try {
+        cb(payload);
+      } catch { /* 订阅方异常不影响主流程 */ }
+    }
   }
 
   /** 注入会话间消息发送入口（session_send 工具） */
@@ -2997,6 +3059,7 @@ export class Manager {
         this.pins?.touch(id);
         this.changed(cwd);
         this.notifyPeerTurnEnd(id, info);
+        this.notifyTurnEnd(id, runner, info);
         if (!reset && runner.alive) void this.fetchContext(runner).catch(() => {});
         if (!reset && runner.alive) void this.autoTitle.ensure(runner, cwd);
         return;
@@ -3048,6 +3111,7 @@ export class Manager {
       this.pins?.touch(id);
       this.changed(cwd);
       this.notifyPeerTurnEnd(id, info);
+      this.notifyTurnEnd(id, runner, info);
       if (!reset && runner.alive) void this.fetchContext(runner).catch(() => {});
       if (!reset && runner.alive) void this.autoTitle.ensure(runner, cwd);
       return;
@@ -3127,7 +3191,10 @@ export class Manager {
       this.pins?.touch(id);
     }
     this.changed(cwd);
-    if (!quietEnd) this.notifyPeerTurnEnd(id, info);
+    if (!quietEnd) {
+      this.notifyPeerTurnEnd(id, info);
+      this.notifyTurnEnd(id, runner, info);
+    }
     if (this.isDraining(id)) return;
     const reset = this.maybeResetRunner(id, runner, cwd);
     if (!reset && runner.alive) void this.fetchContext(runner).catch(() => {});
@@ -5471,11 +5538,20 @@ export class Manager {
   }
 
   private startRetryPoller(): void {
-    if (this.retryTimer || this.retryPollMs <= 0) return;
-    this.retryTimer = setInterval(() => {
-      void this.pollRetries();
-    }, this.retryPollMs);
-    this.retryTimer.unref();
+    if (this.retryPollRegistered || this.retryPollMs <= 0) return;
+    this.retryPollRegistered = true;
+    scheduler.register({
+      id: 'claude.retryPoll',
+      owner: 'claude',
+      title: '限流/额度到期自动重试',
+      group: 'session',
+      lane: 'memory',
+      cost: 'low',
+      schedule: { kind: 'interval', everyMs: this.retryPollMs },
+      run: async () => {
+        await this.pollRetries();
+      },
+    });
   }
 
   /** 检查所有等待自动重试的记录，到期且空闲则发出重试消息 */
@@ -5603,10 +5679,11 @@ export class Manager {
   async shutdown(timeoutMs = 4000): Promise<void> {
     // 静默中止所有委派任务（保留磁盘上的 running 状态，下次启动时据此报告中断）
     this.shuttingDown = true;
-    if (this.retryTimer) {
-      clearInterval(this.retryTimer);
-      this.retryTimer = null;
+    if (this.retryPollRegistered) {
+      scheduler.unregister('claude.retryPoll');
+      this.retryPollRegistered = false;
     }
+    this.turnEndListeners.clear();
     for (const t of this.resumeTimers) clearTimeout(t);
     this.resumeTimers.clear();
     this.pendingResume.clear();

@@ -6,6 +6,7 @@ import type { DelegateJobInfo, PendingPrompt, QueueItem, ServerMsg, StopInfo } f
 import { Manager, retryPromptText } from './claude/manager.js';
 import { Runner, type RunnerStopInfo } from './claude/runner.js';
 import { Pins } from './pins.js';
+import { scheduler } from './scheduler/index.js';
 import { DotState } from './state.js';
 import {
   RATE_LIMIT_BUFFER_MS,
@@ -428,6 +429,7 @@ describe('Manager 错误停止与自动重试', () => {
 
   it('到期且空闲时轮询发出重试消息，忙时跳过', async () => {
     vi.useFakeTimers();
+    scheduler.startForTest();
     let now = 1_700_000_000_000;
     const { m, anyM, stops, dots } = setupManager({ now: () => now, retryPollMs: 1000 });
     const fake = makeFakeRunner(SID, dir);
@@ -492,6 +494,7 @@ describe('Manager 错误停止与自动重试', () => {
     vi.useRealTimers();
     anyM.runners.delete(SID);
     await m.shutdown(100);
+    await scheduler.shutdown();
   });
 
   it('用户 send 清除停止记录，而自动重试不清除；重试成功（onTurnOk）后清除', async () => {
