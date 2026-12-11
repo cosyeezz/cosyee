@@ -52,10 +52,19 @@
   overscroll-behavior: contain;
 }
 
+/* li 默认 min-width:auto 会被文字撑到 ~230px，窄屏放不下就被列表 overflow 切掉右边；
+ * 允许它缩到所在行宽，胶囊再在内部用省略号收尾 */
+.cz-dstrip__item {
+  display: flex;
+  min-width: 0;
+  max-width: 100%;
+}
+
 .cz-dstrip__chip {
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  min-width: 0;
   max-width: 100%;
   height: 26px;
   padding: 0 10px 0 8px;
@@ -96,6 +105,7 @@
 .cz-dstrip__chip.is-open .cz-dstrip__n { color: var(--text-3); }
 
 .cz-dstrip__text {
+  flex: 0 1 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
