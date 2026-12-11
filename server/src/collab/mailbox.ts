@@ -1,6 +1,7 @@
 // 跨机协作信箱核心：每台服务端一份，负责发件箱按对端 FIFO 投递与退避重试、收件箱去重落盘与异步分发、来源 IP 校验。
 import { randomUUID } from 'node:crypto';
 import type { CollabPeer } from '@cosyee/shared';
+import { scheduler } from '../scheduler/index.js';
 import { isLoopbackAddr, isTailscaleAddr, plainAddr } from '../security.js';
 import type { CollabDb, MailInRow, MailOutRow, MailType } from './db.js';
 
@@ -12,6 +13,8 @@ export const MAIL_REJECTED_ERROR = '对方拒收（HTTP 400），可能版本过
 export const VAULT_MAIL_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 export const MAIL_VAULT_EXPIRED_ERROR = 'vault 同步邮件超过 7 天已过期';
 const DEFAULT_SEND_TIMEOUT_MS = 10_000;
+const MAIL_REDISPATCH_JOB = 'collab.mailbox.redispatch';
+const MAIL_RETRY_JOB = 'collab.mailbox.retry';
 
 const VALID_MAIL_TYPES: ReadonlySet<string> = new Set<MailType>([
   'task.new',
@@ -147,7 +150,7 @@ export class Mailbox {
   private readonly backoffMs: readonly number[];
   private readonly sendTimeoutMs: number;
   private readonly redispatchMs: number;
-  private redispatchTimer: ReturnType<typeof setTimeout> | null = null;
+  private redispatchScheduled = false;
 
   private readonly handlers = new Map<MailType, MailHandler>();
   private readonly deliveredListeners = new Set<(mail: MailOutRow) => void>();
@@ -155,7 +158,7 @@ export class Mailbox {
 
   private readonly sendingPeers = new Set<string>();
   private readonly pendingForceFlush = new Set<string>();
-  private readonly retryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly retryJobs = new Map<string, string>();
 
   private unsubOnline: (() => void) | null = null;
   private dispatching = false;
@@ -214,13 +217,13 @@ export class Mailbox {
     this.stopped = true;
     this.unsubOnline?.();
     this.unsubOnline = null;
-    for (const timer of this.retryTimers.values()) {
-      clearTimeout(timer);
+    for (const id of this.retryJobs.values()) {
+      scheduler.unregister(id);
     }
-    this.retryTimers.clear();
+    this.retryJobs.clear();
     this.pendingForceFlush.clear();
-    if (this.redispatchTimer) clearTimeout(this.redispatchTimer);
-    this.redispatchTimer = null;
+    scheduler.unregister(MAIL_REDISPATCH_JOB);
+    this.redispatchScheduled = false;
   }
 
   /**
@@ -316,10 +319,10 @@ export class Mailbox {
     const key = peer.trim();
     if (!key) return;
     if (forceNow) {
-      const existingTimer = this.retryTimers.get(key);
-      if (existingTimer) {
-        clearTimeout(existingTimer);
-        this.retryTimers.delete(key);
+      const jobId = this.retryJobs.get(key);
+      if (jobId) {
+        scheduler.unregister(jobId);
+        this.retryJobs.delete(key);
       }
     }
     if (this.sendingPeers.has(key)) {
@@ -347,12 +350,22 @@ export class Mailbox {
   }
 
   private scheduleRedispatch(): void {
-    if (this.stopped || this.redispatchTimer) return;
-    this.redispatchTimer = setTimeout(() => {
-      this.redispatchTimer = null;
-      this.scheduleDispatch();
-    }, this.redispatchMs);
-    this.redispatchTimer.unref?.();
+    if (this.stopped || this.redispatchScheduled) return;
+    this.redispatchScheduled = true;
+    scheduler.register({
+      id: MAIL_REDISPATCH_JOB,
+      owner: 'collab.mailbox',
+      title: '重分发协作信箱收件',
+      group: 'collab',
+      lane: 'disk',
+      cost: 'low',
+      critical: true,
+      schedule: { kind: 'once', at: Date.now() + this.redispatchMs },
+      run: () => {
+        this.redispatchScheduled = false;
+        this.scheduleDispatch();
+      },
+    });
   }
 
   private async dispatchLoop(): Promise<void> {
@@ -397,15 +410,24 @@ export class Mailbox {
 
   private scheduleRetry(peer: string, delayMs: number): void {
     if (this.stopped || this.db.isClosed) return;
-    const prev = this.retryTimers.get(peer);
-    if (prev) clearTimeout(prev);
-    const delay = Math.max(0, delayMs);
-    const timer = setTimeout(() => {
-      this.retryTimers.delete(peer);
-      this.flushPeer(peer, false);
-    }, delay);
-    timer.unref?.();
-    this.retryTimers.set(peer, timer);
+    const prev = this.retryJobs.get(peer);
+    if (prev) scheduler.unregister(prev);
+    const id = scheduler.upsertKeyed({
+      id: MAIL_RETRY_JOB,
+      owner: `peer:${peer}`,
+      title: '重试协作信箱投递',
+      group: 'collab',
+      lane: 'network',
+      cost: 'low',
+      critical: true,
+      schedule: { kind: 'once', at: Date.now() + Math.max(0, delayMs) },
+      run: () => {
+        scheduler.unregister(id);
+        this.retryJobs.delete(peer);
+        if (!this.stopped && !this.db.isClosed) return this.runPeerWorker(peer, false);
+      },
+    }, peer);
+    this.retryJobs.set(peer, id);
   }
 
   private async runPeerWorker(peer: string, initialForce: boolean): Promise<void> {

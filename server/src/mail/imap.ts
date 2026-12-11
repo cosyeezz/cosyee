@@ -1,4 +1,5 @@
 // IMAP 连接池、代理解析、预设配置、消息 ID 编解码与正文解析辅助
+import { scheduler } from '../scheduler/index.js';
 import { ImapFlow, type ImapFlowOptions } from 'imapflow';
 import type { ParsedMail } from 'mailparser';
 import { defaultProxyUrl } from '../android/service.js';
@@ -268,9 +269,10 @@ export interface ImapPoolOptions {
   now?: () => number;
 }
 
+const IMAP_IDLE_JOB = 'mail.imap.idle';
+
 interface PoolEntry {
   client: ImapClientLike;
-  idleTimer: ReturnType<typeof setTimeout> | null;
   tokenExpiresAt?: number;
 }
 
@@ -357,12 +359,20 @@ export class ImapPool {
   }
 
   private resetIdleTimer(accountId: string, entry: PoolEntry): void {
-    if (entry.idleTimer) clearTimeout(entry.idleTimer);
+    scheduler.unregister(`${IMAP_IDLE_JOB}:${accountId}`);
     if (this.idleTimeoutMs <= 0) return;
-    entry.idleTimer = setTimeout(() => {
-      void this.closeAccount(accountId);
-    }, this.idleTimeoutMs);
-    entry.idleTimer.unref?.();
+    scheduler.upsertKeyed({
+      id: IMAP_IDLE_JOB,
+      owner: `imap:${accountId}`,
+      title: '关闭空闲 IMAP 连接',
+      group: 'mail',
+      lane: 'network',
+      cost: 'low',
+      schedule: { kind: 'once', at: Date.now() + this.idleTimeoutMs },
+      run: () => {
+        if (this.entries.get(accountId) === entry) return this.closeAccount(accountId);
+      },
+    }, accountId);
   }
 
   private async getConnectedEntry(account: ResolvedMailAccount): Promise<PoolEntry> {
@@ -403,7 +413,7 @@ export class ImapPool {
         }
         throw err;
       }
-      const entry: PoolEntry = { client, idleTimer: null, tokenExpiresAt };
+      const entry: PoolEntry = { client, tokenExpiresAt };
       this.entries.set(account.id, entry);
       this.resetIdleTimer(account.id, entry);
       return entry;
@@ -420,11 +430,8 @@ export class ImapPool {
   }
 
   private dropEntry(accountId: string, entry: PoolEntry): void {
-    if (entry.idleTimer) {
-      clearTimeout(entry.idleTimer);
-      entry.idleTimer = null;
-    }
     if (this.entries.get(accountId) === entry) {
+      scheduler.unregister(`${IMAP_IDLE_JOB}:${accountId}`);
       this.entries.delete(accountId);
     }
   }

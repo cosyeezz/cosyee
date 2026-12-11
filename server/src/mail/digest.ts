@@ -1,8 +1,9 @@
 // 邮件定期整理服务（MailDigest）：
-// 按北京时间排期（每日/每周），一次性 setTimeout + unref；启动时若最近一个应完成周期缺失则延迟 2 分钟补做一次；
+// 按北京时间动态排期（每日/每周）；启动时若最近一个应完成周期缺失则延迟 2 分钟补做一次；
 // 生成时先 ai.flush()，仅使用已有单封摘要（无则用 snippet 并标「未整理」），不读正文；
 // 超过单批上限时按 40 封一批 map-reduce 汇总，落库 digests / digest_entries 并广播 mail.digest。
 import { randomUUID } from 'node:crypto';
+import { scheduler } from '../scheduler/index.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -33,7 +34,8 @@ export const MAIL_DIGEST_MAX_MESSAGES = 200;
 export const MAIL_DIGEST_BATCH_SIZE = 40;
 export const MAIL_DIGEST_CATCHUP_DELAY_MS = 2 * MINUTE_MS;
 const PROMPT_CACHE_TTL_MS = 30_000;
-const MAX_TIMEOUT_MS = 2_000_000_000; // 安全低于 2^31-1
+const MAIL_DIGEST_JOB = 'mail.digest';
+const MAIL_DIGEST_CATCHUP_JOB = 'mail.digest.catchup';
 
 /** 无法从磁盘读取 references/ai-digest.md 时的内置兜底提示词 */
 export const DEFAULT_AI_DIGEST_PROMPT = `# 邮件定期整理指南
@@ -307,8 +309,6 @@ export class MailDigest {
   private readonly maxMessages: number;
   private readonly customRunText?: MailDigestOptions['runText'];
 
-  private timer: ReturnType<typeof setTimeout> | null = null;
-  private catchupTimer: ReturnType<typeof setTimeout> | null = null;
   private started = false;
   private stopped = false;
   private inflight: Promise<MailDigestDetail> | null = null;
@@ -330,104 +330,77 @@ export class MailDigest {
     this.stopped = false;
     this.started = true;
     this.scheduleCatchupIfMissed();
-    this.scheduleNext();
+    scheduler.register({
+      id: MAIL_DIGEST_JOB,
+      owner: 'mail',
+      title: '定期邮件整理',
+      group: 'mail',
+      lane: 'agent',
+      cost: 'high',
+      schedule: { kind: 'nextAt', nextAt: ({ now }) => this.nextDigestAt(now) },
+      run: async ({ now, setNextAt }) => {
+        try {
+          if (this.stopped || !this.started) return;
+          const cfg = this.getSettings().digest;
+          if (cfg.frequency === 'off') return;
+          const period = computeLatestCompletedDigestPeriod(this.now(), cfg);
+          if (period && !this.cache.hasDigestForPeriod(period.periodKey)) {
+            await this.runPeriod(period, cfg.route);
+          }
+        } finally {
+          setNextAt(this.nextDigestAt(now()));
+        }
+      },
+    });
   }
 
   /** 停止定时器 */
   stop(): void {
     this.stopped = true;
     this.started = false;
-    this.clearTimers();
+    scheduler.unregister(MAIL_DIGEST_JOB);
+    scheduler.unregister(MAIL_DIGEST_CATCHUP_JOB);
   }
 
   /** 设置变更后重新排期（不重复触发启动补做） */
   reschedule(): void {
     if (!this.started || this.stopped) return;
-    if (this.timer) {
-      clearTimeout(this.timer);
-      this.timer = null;
+    if (this.getSettings().digest.frequency === 'off') {
+      scheduler.unregister(MAIL_DIGEST_CATCHUP_JOB);
     }
-    const cfg = this.getSettings().digest;
-    if (cfg.frequency === 'off') {
-      if (this.catchupTimer) {
-        clearTimeout(this.catchupTimer);
-        this.catchupTimer = null;
-      }
-      return;
-    }
-    this.scheduleNext();
-  }
-
-  private clearTimers(): void {
-    if (this.timer) {
-      clearTimeout(this.timer);
-      this.timer = null;
-    }
-    if (this.catchupTimer) {
-      clearTimeout(this.catchupTimer);
-      this.catchupTimer = null;
-    }
+    scheduler.wake(MAIL_DIGEST_JOB);
   }
 
   private scheduleCatchupIfMissed(): void {
-    if (this.catchupTimer) {
-      clearTimeout(this.catchupTimer);
-      this.catchupTimer = null;
-    }
+    scheduler.unregister(MAIL_DIGEST_CATCHUP_JOB);
     const cfg = this.getSettings().digest;
     if (cfg.frequency === 'off') return;
     const latest = computeLatestCompletedDigestPeriod(this.now(), cfg);
     if (!latest) return;
     if (this.cache.hasDigestForPeriod(latest.periodKey)) return;
 
-    const delay = Math.max(0, this.catchupDelayMs);
-    this.catchupTimer = setTimeout(() => {
-      this.catchupTimer = null;
-      if (this.stopped || !this.started) return;
-      const curCfg = this.getSettings().digest;
-      if (curCfg.frequency === 'off') return;
-      if (this.cache.hasDigestForPeriod(latest.periodKey)) return;
-      void this.runPeriod(latest, curCfg.route).catch(() => {});
-    }, delay);
-    this.catchupTimer.unref?.();
+    scheduler.register({
+      id: MAIL_DIGEST_CATCHUP_JOB,
+      owner: 'mail',
+      title: '启动补做邮件整理',
+      group: 'mail',
+      lane: 'agent',
+      cost: 'high',
+      schedule: { kind: 'once', at: Date.now() + Math.max(0, this.catchupDelayMs) },
+      run: async () => {
+        if (this.stopped || !this.started) return;
+        const cfg = this.getSettings().digest;
+        if (cfg.frequency === 'off' || this.cache.hasDigestForPeriod(latest.periodKey)) return;
+        await this.runPeriod(latest, cfg.route);
+      },
+    });
   }
 
-  private scheduleNext(): void {
-    if (this.timer) {
-      clearTimeout(this.timer);
-      this.timer = null;
-    }
-    if (this.stopped || !this.started) return;
-    const cfg = this.getSettings().digest;
-    if (cfg.frequency === 'off') return;
-
-    const now = this.now();
-    const nextTrigger = computeNextDigestTriggerMs(now, cfg);
-    if (nextTrigger === null) return;
-    const rawDelay = Math.max(1000, nextTrigger - now);
-    const delay = Math.min(rawDelay, MAX_TIMEOUT_MS);
-
-    this.timer = setTimeout(() => {
-      this.timer = null;
-      if (this.stopped || !this.started) return;
-      if (rawDelay > MAX_TIMEOUT_MS) {
-        this.scheduleNext();
-        return;
-      }
-      const curCfg = this.getSettings().digest;
-      if (curCfg.frequency === 'off') return;
-      const period = computeLatestCompletedDigestPeriod(this.now(), curCfg);
-      const task =
-        period && !this.cache.hasDigestForPeriod(period.periodKey)
-          ? this.runPeriod(period, curCfg.route).catch(() => {})
-          : Promise.resolve();
-      void task.finally(() => {
-        if (!this.stopped && this.started) {
-          this.scheduleNext();
-        }
-      });
-    }, delay);
-    this.timer.unref?.();
+  private nextDigestAt(now: number): number | null {
+    if (this.stopped || !this.started) return null;
+    const digestNow = this.now();
+    const next = computeNextDigestTriggerMs(digestNow, this.getSettings().digest);
+    return next === null ? null : now + Math.max(1000, next - digestNow);
   }
 
   /** 手动立即生成一份整理（daily / weekly） */

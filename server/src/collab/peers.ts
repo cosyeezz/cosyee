@@ -1,6 +1,9 @@
 // 跨机协同的机器发现：复用 TailnetNodes.overview()，并发探测对端 /api/collab/info，缓存结果并定时刷新。
 import os from 'node:os';
 import type { CollabInfo, CollabPeer, TailnetOverview } from '@cosyee/shared';
+import { scheduler } from '../scheduler/index.js';
+
+const PEER_DISCOVERY_JOB = 'collab.peers.refresh';
 
 export const COLLAB_PORT = 7878;
 const PROBE_TIMEOUT_MS = 1500;
@@ -59,7 +62,7 @@ export class CollabPeers {
   private lastRefreshAt = 0;
   private inflight: Promise<CollabPeer[]> | null = null;
   private refreshSeq = 0;
-  private timer: ReturnType<typeof setInterval> | null = null;
+  private started = false;
   private readonly onlineListeners = new Set<(peer: CollabPeer) => void>();
 
   constructor(opts: CollabPeersOptions) {
@@ -76,20 +79,26 @@ export class CollabPeers {
 
   /** 启动后台定时刷新（立马拉一次，之后按 ttlMs 周期刷新，定时器 unref 不阻塞退出） */
   start(): void {
-    if (this.timer !== null) return;
+    if (this.started) return;
+    this.started = true;
     void this.refresh().catch(() => {});
-    this.timer = setInterval(() => {
-      void this.refresh().catch(() => {});
-    }, this.ttlMs);
-    this.timer.unref();
+    scheduler.register({
+      id: PEER_DISCOVERY_JOB,
+      owner: 'collab.peers',
+      title: '刷新协作对端',
+      group: 'collab',
+      lane: 'network',
+      cost: 'medium',
+      schedule: { kind: 'interval', everyMs: this.ttlMs },
+      run: async () => { await this.refresh(); },
+    });
   }
 
   /** 停止后台定时刷新 */
   stop(): void {
-    if (this.timer !== null) {
-      clearInterval(this.timer);
-      this.timer = null;
-    }
+    if (!this.started) return;
+    this.started = false;
+    scheduler.unregister(PEER_DISCOVERY_JOB);
   }
 
   /** 同步返回当前缓存的可协同机器列表（首次刷新未完成时为空） */

@@ -3,6 +3,7 @@
 // 后台并发 2 预取正文入 bodies 并投递给 MailAi。
 import { simpleParser, type AddressObject } from 'mailparser';
 import { runWithConcurrency } from '../evolve/triggerEval.js';
+import { scheduler } from '../scheduler/index.js';
 import { htmlToPlainText, type MailAi } from './ai.js';
 import type { CachedMessageInput, MailCache } from './cache.js';
 import {
@@ -148,6 +149,8 @@ export function computeImapIdleTimeoutMs(syncMinutes: number): number {
   return Math.max(DEFAULT_IDLE_TIMEOUT_MS, (syncMinutes + 1) * 60_000);
 }
 
+const MAIL_SYNC_JOB = 'mail.sync';
+
 export class MailSync {
   private readonly cache: MailCache;
   private readonly pool: ImapPool;
@@ -160,7 +163,6 @@ export class MailSync {
   private readonly prefetchConcurrency: number;
   private readonly enablePrefetch: boolean;
 
-  private timer: ReturnType<typeof setTimeout> | null = null;
   private started = false;
   private stopped = false;
   private readonly inflightByAccount = new Map<string, Promise<MailSyncResult>>();
@@ -184,24 +186,36 @@ export class MailSync {
     this.stopped = false;
     this.started = true;
     this.applyIdleTimeout();
-    this.scheduleNext();
+    scheduler.register({
+      id: MAIL_SYNC_JOB,
+      owner: 'mail',
+      title: '邮箱增量同步',
+      group: 'mail',
+      lane: 'network',
+      cost: 'medium',
+      schedule: { kind: 'nextAt', nextAt: ({ now }) => this.nextSyncAt(now) },
+      run: async ({ now, setNextAt }) => {
+        try {
+          if (this.nextSyncAt(now()) !== null) await this.syncNow();
+        } finally {
+          setNextAt(this.nextSyncAt(now()));
+        }
+      },
+    });
   }
 
   /** 停止后台定时同步（不销毁正在复用但已完成的连接，由 MailService.stop 关池） */
   stop(): void {
     this.stopped = true;
     this.started = false;
-    if (this.timer) {
-      clearTimeout(this.timer);
-      this.timer = null;
-    }
+    scheduler.unregister(MAIL_SYNC_JOB);
   }
 
   /** 设置变更或账号增删后立即重新排期并更新 IMAP 空闲超时 */
   reschedule(): void {
     this.applyIdleTimeout();
     if (!this.started || this.stopped) return;
-    this.scheduleNext();
+    scheduler.wake(MAIL_SYNC_JOB);
   }
 
   private applyIdleTimeout(): void {
@@ -209,27 +223,11 @@ export class MailSync {
     this.pool.setIdleTimeoutMs(computeImapIdleTimeoutMs(mins));
   }
 
-  private scheduleNext(): void {
-    if (this.timer) {
-      clearTimeout(this.timer);
-      this.timer = null;
-    }
-    if (this.stopped || !this.started) return;
+  private nextSyncAt(now: number): number | null {
+    if (this.stopped || !this.started) return null;
     const mins = this.getSettings().syncMinutes;
-    if (!Number.isFinite(mins) || mins <= 0) return;
-    if (this.getAccounts().length === 0) return;
-
-    const delayMs = Math.max(1000, Math.round(mins * 60_000));
-    this.timer = setTimeout(() => {
-      this.timer = null;
-      if (this.stopped) return;
-      void this.syncNow().finally(() => {
-        if (!this.stopped && this.started) {
-          this.scheduleNext();
-        }
-      });
-    }, delayMs);
-    this.timer.unref?.();
+    if (!Number.isFinite(mins) || mins <= 0 || this.getAccounts().length === 0) return null;
+    return now + Math.max(1000, Math.round(mins * 60_000));
   }
 
   /** 手动或定时触发同步；同一账号正在同步时复用进行中的 Promise；多账号串行 */
