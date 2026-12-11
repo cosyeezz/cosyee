@@ -487,6 +487,31 @@ describe('通用 AcpFlavor 抽象', () => {
     await Promise.all(runs);
   });
 
+  it('agyAcpFlavor 并发上限：maxPromptsPerProc=1，并发任务各占独立进程，同工作区最多 12 个', async () => {
+    expect(agyAcpFlavor.maxPromptsPerProc).toBe(1);
+    const held: Array<{ c: FakeChild; id: number }> = [];
+    const { pool, children } = harness(
+      { ...agyAcpFlavor, spawnArgs: () => ['acp'], spawnEnv: () => ({}) },
+      {},
+      (m, c) => {
+        if (m.method === 'session/prompt') {
+          held.push({ c, id: m.id });
+          return 'none';
+        }
+        return undefined;
+      },
+    );
+    pools.push(pool);
+    const runs = Array.from({ length: 3 }, (_, i) =>
+      pool.run({ binPath: 'agy', cwd: process.cwd(), prompt: `p${i}`, signal: new AbortController().signal }),
+    );
+    await vi.waitFor(() => expect(held.length).toBe(3));
+    expect(children.length).toBe(3);
+    expect(new Set(held.map((h) => h.c)).size).toBe(3);
+    for (const h of held) h.c.reply(h.id, { stopReason: 'end_turn' });
+    await Promise.all(runs);
+  });
+
   it('AcpBackend 通用后端：availability / accountAvailability / run / prewarm / hold', async () => {
     const flavor = createFakeFlavor();
     const { pool, spawn } = harness(flavor);

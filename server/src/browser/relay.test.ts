@@ -18,13 +18,21 @@ describe('CDP 中转 relay', () => {
   let userControl = false;
   let headless = false;
   let upstreamSeen: Array<{ method: string; params?: Record<string, unknown> }>;
-  let childCreated: Array<{ callerId: string; targetId: string }>;
+  let childCreated: Array<{ callerId: string; targetId: string; url?: string }>;
+  let inherited: Array<{ targetId: string; openerId: string; url?: string }>;
+  let commandTargets: Array<{ callerId: string; targetId: string }>;
+  let upstreamSockets: WebSocket[];
+  let ownedBy: Map<string, string>;
 
   beforeEach(async () => {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cz-relay-'));
     token = loadRelayTokenSync(dir);
     upstreamSeen = [];
     childCreated = [];
+    inherited = [];
+    commandTargets = [];
+    upstreamSockets = [];
+    ownedBy = new Map();
     userControl = false;
     headless = false;
 
@@ -32,11 +40,14 @@ describe('CDP 中转 relay', () => {
     await new Promise<void>((r) => upstreamWss.once('listening', r));
     upstreamUrl = `ws://127.0.0.1:${(upstreamWss.address() as AddressInfo).port}/devtools/browser/up`;
     upstreamWss.on('connection', (ws) => {
+      upstreamSockets.push(ws);
       ws.on('message', (data) => {
         const m = JSON.parse(String(data)) as { id: number; method: string; params?: Record<string, unknown> };
         upstreamSeen.push({ method: m.method, params: m.params });
         if (m.method === 'Target.createTarget') {
           ws.send(JSON.stringify({ id: m.id, result: { targetId: 'CHILD_T1' } }));
+        } else if (m.method === 'Target.attachToTarget') {
+          ws.send(JSON.stringify({ id: m.id, result: { sessionId: 'SESS_1' } }));
         } else if (m.method === 'Target.getTargets') {
           ws.send(JSON.stringify({
             id: m.id,
@@ -61,7 +72,19 @@ describe('CDP 中转 relay', () => {
         headless,
         keepaliveTargetId: 'KEEPALIVE',
         userControl,
-        onChildTargetCreated: (callerId, targetId) => childCreated.push({ callerId, targetId }),
+        canSeeTarget: (callerId, targetId) => (ownedBy.get(targetId) ?? 'main') === callerId,
+        onChildTargetCreated: (callerId, targetId, url) => {
+          ownedBy.set(targetId, callerId);
+          childCreated.push({ callerId, targetId, url });
+        },
+        onTargetInherited: (targetId, openerId, url) => {
+          const owner = ownedBy.get(openerId);
+          if (owner) ownedBy.set(targetId, owner);
+          inherited.push({ targetId, openerId, url });
+        },
+        onCommandTarget: (callerId, targetId) => {
+          commandTargets.push({ callerId, targetId });
+        },
       } : null),
     });
 
@@ -143,7 +166,53 @@ describe('CDP 中转 relay', () => {
     const r = await sendRpc(ws, 1, 'Target.createTarget', { url: 'https://example.com' });
     expect((r.result as { targetId: string }).targetId).toBe('CHILD_T1');
     expect(upstreamSeen.at(-1)?.params).toMatchObject({ newWindow: true, background: true });
-    expect(childCreated).toEqual([{ callerId: 'sub-a', targetId: 'CHILD_T1' }]);
+    expect(childCreated).toEqual([{ callerId: 'sub-a', targetId: 'CHILD_T1', url: 'https://example.com' }]);
     ws.close();
+  });
+
+  it('上游收到 Target.targetCreated 带 openerId 时同步继承归属，打开者立即可见、其他调用方不可见；带 targetId 的命令触发 onCommandTarget', async () => {
+    const wsA = new WebSocket(`ws://127.0.0.1:${port}/api/browser/cdp/${token}/default/sub-a`);
+    const wsB = new WebSocket(`ws://127.0.0.1:${port}/api/browser/cdp/${token}/default/sub-b`);
+    await Promise.all([
+      new Promise<void>((r) => wsA.once('open', r)),
+      new Promise<void>((r) => wsB.once('open', r)),
+    ]);
+
+    // sub-a 创建 CHILD_T1 并附着
+    await sendRpc(wsA, 1, 'Target.createTarget', { url: 'https://a.test' });
+    await sendRpc(wsA, 2, 'Target.attachToTarget', { targetId: 'CHILD_T1', flatten: true });
+    // 带 sessionId 的命令也能识别出 targetId 并通知 onCommandTarget
+    await new Promise<void>((resolve) => {
+      const onMsg = (d: WebSocket.RawData) => {
+        const m = JSON.parse(String(d)) as Record<string, unknown>;
+        if (m.id === 3) {
+          wsA.off('message', onMsg);
+          resolve();
+        }
+      };
+      wsA.on('message', onMsg);
+      wsA.send(JSON.stringify({ id: 3, sessionId: 'SESS_1', method: 'Runtime.evaluate', params: { expression: '1+1' } }));
+    });
+    expect(commandTargets).toContainEqual({ callerId: 'sub-a', targetId: 'CHILD_T1' });
+
+    // 监听下游事件：上游推送 Target.targetCreated（openerId = CHILD_T1）
+    const seenByA: Array<Record<string, unknown>> = [];
+    const seenByB: Array<Record<string, unknown>> = [];
+    wsA.on('message', (d) => seenByA.push(JSON.parse(String(d)) as Record<string, unknown>));
+    wsB.on('message', (d) => seenByB.push(JSON.parse(String(d)) as Record<string, unknown>));
+
+    const popupEvent = JSON.stringify({
+      method: 'Target.targetCreated',
+      params: { targetInfo: { targetId: 'POP_T1', type: 'page', url: 'https://pop.test', openerId: 'CHILD_T1' } },
+    });
+    for (const up of upstreamSockets) up.send(popupEvent);
+
+    await new Promise((r) => setTimeout(r, 40));
+    expect(inherited.some((x) => x.targetId === 'POP_T1' && x.openerId === 'CHILD_T1')).toBe(true);
+    expect(seenByA.some((m) => m.method === 'Target.targetCreated')).toBe(true);
+    expect(seenByB.some((m) => m.method === 'Target.targetCreated')).toBe(false);
+
+    wsA.close();
+    wsB.close();
   });
 });

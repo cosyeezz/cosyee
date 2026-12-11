@@ -45,7 +45,7 @@ import { accountCandidates, setDefaultRouteDeps } from './delegate/routes.js';
 import { BrowserInstall } from './browser/install.js';
 import { createLoginStates } from './browser/loginState.js';
 import { KeepLoginService } from './browser/keepLogin.js';
-import { setBrowserCallerReleaser } from './browser/caller.js';
+import { setBrowserCallerReleaser, setBrowserSessionLookup } from './browser/caller.js';
 import { BrowserManager } from './browser/manager.js';
 import { ensureBrowserPlugin } from './browser/skill.js';
 import { ensureSocialPlugin } from './social/skill.js';
@@ -1524,6 +1524,10 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     onTabConflict: (info) => evolve.reportTabConflict(info),
   });
   setBrowserCallerReleaser((caller) => browser.releaseCaller(caller));
+  setBrowserSessionLookup({
+    titleOf: (id) => sessions.cachedTitle(id),
+    sessionIds: () => sessions.cachedIds(),
+  });
   const loginStates = createLoginStates({
     profileDir: (id) => browser.profileDir(id),
     session: (id) => browser.session(id),

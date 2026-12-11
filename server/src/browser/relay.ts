@@ -33,7 +33,11 @@ export interface RelayProfileView {
   userControl: boolean;
   canSeeTarget?: (callerId: string, targetId: string, info?: Record<string, unknown>) => boolean;
   beforeMainCreate?: (params: Record<string, unknown>) => Promise<void> | void;
-  onChildTargetCreated?: (callerId: string, targetId: string) => void;
+  onChildTargetCreated?: (callerId: string, targetId: string, url?: string) => void;
+  /** 收到 Target.targetCreated / Target.attachedToTarget 且带 openerId 时同步登记继承归属 */
+  onTargetInherited?: (targetId: string, openerId: string, url?: string) => void;
+  /** 每条带 targetId 的命令更新该调用方的当前页（纯内存查表） */
+  onCommandTarget?: (callerId: string, targetId: string) => void;
 }
 
 export interface RelayOptions {
@@ -124,7 +128,7 @@ export function createRelay(opts: RelayOptions): CdpRelay {
     let downstream: WebSocket | null = null;
     const sessionTargets = new Map<string, string>();
     const pendingAttach = new Map<number, string>();
-    const pendingChildCreate = new Set<number>();
+    const pendingChildCreate = new Map<number, string>();
     const hiddenSessions = new Set<string>();
     let queue = Promise.resolve();
     let queuedBytes = 0;
@@ -191,6 +195,9 @@ export function createRelay(opts: RelayOptions): CdpRelay {
       if (!visible(targetId) || (msg.sessionId && hiddenSessions.has(msg.sessionId))) {
         return reply(msg, 'Target is unavailable');
       }
+      if (targetId) {
+        cur.onCommandTarget?.(callerId, targetId);
+      }
       if (method === 'Target.sendMessageToTarget') {
         return reply(msg, 'Use flattened CDP sessions');
       }
@@ -217,7 +224,9 @@ export function createRelay(opts: RelayOptions): CdpRelay {
       if (method === 'Target.createTarget') {
         if (callerId !== 'main') {
           Object.assign(params, { newWindow: true, background: true });
-          if (typeof msg.id === 'number') pendingChildCreate.add(msg.id);
+          if (typeof msg.id === 'number') {
+            pendingChildCreate.set(msg.id, typeof params.url === 'string' ? params.url : '');
+          }
         } else if (cur.beforeMainCreate) {
           await serializeMainCreate(profileId, async () => {
             await cur.beforeMainCreate?.(params);
@@ -265,10 +274,23 @@ export function createRelay(opts: RelayOptions): CdpRelay {
         if (typeof msg.result?.sessionId === 'string') sessionTargets.set(msg.result.sessionId, attached);
       }
       if (typeof msg.id === 'number' && pendingChildCreate.has(msg.id)) {
+        const createdUrl = pendingChildCreate.get(msg.id) ?? '';
         pendingChildCreate.delete(msg.id);
         if (typeof msg.result?.targetId === 'string') {
           try {
-            profile.onChildTargetCreated?.(callerId, msg.result.targetId);
+            currentProfile().onChildTargetCreated?.(callerId, msg.result.targetId, createdUrl);
+          } catch { /* ignore */ }
+        }
+      }
+      if (
+        (msg.method === 'Target.targetCreated' || msg.method === 'Target.attachedToTarget') &&
+        targetInfo
+      ) {
+        const tid = typeof targetInfo.targetId === 'string' ? targetInfo.targetId : undefined;
+        const openerId = typeof targetInfo.openerId === 'string' && targetInfo.openerId ? targetInfo.openerId : undefined;
+        if (tid && openerId) {
+          try {
+            currentProfile().onTargetInherited?.(tid, openerId, typeof targetInfo.url === 'string' ? targetInfo.url : undefined);
           } catch { /* ignore */ }
         }
       }

@@ -66,6 +66,8 @@ export const agyAcpFlavor: AcpFlavor = {
   id: 'agy',
   label: 'Antigravity',
   resolveBin: resolveAgy,
+  // 每个进程只跑一个任务，避免同进程并发任务共用进程级浏览器 caller / 页签；maxProcsPerCwd 会自动算成 12
+  maxPromptsPerProc: 1,
   cliMissingMessage: '没有安装 Antigravity CLI（agy）',
   cliUnavailableReason: '未安装 Antigravity CLI',
   noAccountMessage: NO_AGY_ACCOUNT,

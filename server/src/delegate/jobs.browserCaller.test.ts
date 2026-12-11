@@ -1,5 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { browserCallerOf, setBrowserCallerReleaser } from '../browser/caller.js';
+import {
+  browserCallerInfo,
+  browserCallerOf,
+  clearBrowserCallers,
+  findBrowserCaller,
+  sessionCallerOf,
+  setBrowserCallerReleaser,
+} from '../browser/caller.js';
 import type { BackendResult, BackendRunOptions, DelegateBackend } from './backend.js';
 import type { GitRunner } from './context.js';
 import { type DelegateCtx, DelegateJobs } from './jobs.js';
@@ -21,7 +28,10 @@ function ctxOf(run: (o: BackendRunOptions) => Promise<BackendResult>): DelegateC
   return { cwd: '/work', backend, agents: { configDir: '', cwd: '', disabled: [] } };
 }
 
-afterEach(() => setBrowserCallerReleaser(null));
+afterEach(() => {
+  setBrowserCallerReleaser(null);
+  clearBrowserCallers();
+});
 
 describe('委派结束时释放浏览器调用方', () => {
   const args = { agent: 'research', description: 'd', prompt: 'p', run_in_background: false };
@@ -74,5 +84,76 @@ describe('委派结束时释放浏览器调用方', () => {
     const { jobs, ctx } = mk(run);
     await jobs.callTool('delegate', args, ctx, 'tu-1', ac.signal);
     expect(released.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('任务开始登记调用方信息（含 parentCaller 与 label），池化后端拿到进程后登记进程级 caller，结束时注销', async () => {
+    const released: string[] = [];
+    setBrowserCallerReleaser((c) => void released.push(c));
+
+    let seenTaskInfo: ReturnType<typeof browserCallerInfo> = null;
+    let seenProcInfo: ReturnType<typeof browserCallerInfo> = null;
+    let seenReverseBeforeSession: string | null = null;
+    let seenReverseAfterSession: string | null = null;
+    let convId = '';
+
+    const run = vi.fn(async (o: BackendRunOptions) => {
+      convId = o.taskId ?? '';
+      seenTaskInfo = browserCallerInfo(browserCallerOf(convId));
+      seenReverseBeforeSession = findBrowserCaller(convId);
+      o.onSession?.('bs-pool-1', 'acc-1');
+      seenProcInfo = browserCallerInfo('p1234567890');
+      seenReverseAfterSession = findBrowserCaller(convId);
+      return { ...ok, sessionId: 'bs-pool-1' };
+    });
+
+    const backend: DelegateBackend = {
+      id: 'agy',
+      label: 'Agy',
+      available: () => true,
+      models: async () => ({ models: [], current: null, at: 0 }),
+      run,
+      processFor: (sid) =>
+        sid === 'bs-pool-1' ? { pid: 999, activeSessions: 1, exclusive: true, browserCaller: 'p1234567890' } : null,
+    };
+    const ctx: DelegateCtx = { cwd: '/work', backend, agents: { configDir: '', cwd: '', disabled: [] } };
+    const jobs = new DelegateJobs({
+      sessionId: 'parent-session-1',
+      git: noGit,
+      limiter: new WorkspaceLimiter(),
+      retryDelaysMs: [0, 0, 0],
+    });
+
+    await jobs.callTool(
+      'delegate',
+      { agent: 'research', description: '查网页资料', prompt: 'p', run_in_background: false },
+      ctx,
+      'tu-pool',
+      new AbortController().signal,
+    );
+
+    const expectedParent = sessionCallerOf('parent-session-1');
+    expect(seenTaskInfo).toEqual({
+      caller: browserCallerOf(convId),
+      kind: 'delegate',
+      conversationId: convId,
+      parentCaller: expectedParent,
+      label: '查网页资料',
+    });
+    expect(seenReverseBeforeSession).toBe(browserCallerOf(convId));
+    expect(seenProcInfo).toEqual({
+      caller: 'p1234567890',
+      kind: 'delegate',
+      conversationId: convId,
+      parentCaller: expectedParent,
+      label: '查网页资料',
+    });
+    expect(seenReverseAfterSession).toBe('p1234567890');
+
+    // 任务结束后注销并释放
+    expect(browserCallerInfo(browserCallerOf(convId))).toBeNull();
+    expect(browserCallerInfo('p1234567890')).toBeNull();
+    expect(findBrowserCaller(convId)).toBeNull();
+    expect(released).toContain(browserCallerOf(convId));
+    expect(released).toContain('p1234567890');
   });
 });

@@ -208,7 +208,7 @@ describe('AcpPool 基本流程', () => {
   });
 
   it('并发冷启动只 spawn / initialize 一次', async () => {
-    const { pool, spawn, all } = h();
+    const { pool, spawn, all } = h({ maxPromptsPerProc: 2 });
     const [a, b] = await Promise.all([pool.run(runOpts()), pool.run(runOpts())]);
     expect(spawn).toHaveBeenCalledTimes(1);
     expect(all('initialize')).toHaveLength(1);
@@ -654,7 +654,7 @@ describe('排空（draining）与运行中看门狗', () => {
   });
 
   it('调用方 abort 但 prompt 不返回 -> 排空进程并移除会话，下次同 sessionId 在新进程 session/load', async () => {
-    const { pool, spawn, children, kill } = h({ cancelGraceMs: 40 }, (m, c) => {
+    const { pool, spawn, children, kill } = h({ cancelGraceMs: 40, maxPromptsPerProc: 2 }, (m, c) => {
       if (m.method !== 'session/prompt') return undefined;
       if (c === children[0]) {
         if (m.params.prompt[0].text === 'other') {

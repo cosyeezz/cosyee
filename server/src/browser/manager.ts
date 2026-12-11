@@ -27,13 +27,14 @@ import { cosyeeHome } from '../paths.js';
 import { HttpError } from '../workspaces.js';
 import type { BrowserInstall } from './install.js';
 import { elementText, toElement, type RawPick } from './elements.js';
-import { CHILD_INFIX } from './caller.js';
+import { CHILD_INFIX, isSessionCaller, USER_BROWSER_CALLER } from './caller.js';
 import { cdpCall, isBackgroundTarget, listBackgroundTargetIds } from './cdpTab.js';
-import { classifyOwned, pagesOf, shownChildTabs, tabsOfSession, targetInfosOf, type ChildTab, type RawTab } from './children.js';
+import { targetInfosOf, type ChildTab, type RawTab } from './children.js';
 import { ChromeProcess, type ChromeProcessDeps, isHeadlessHost } from './chrome.js';
 import { Cast, type CastTabItem, type StreamView } from './cast.js';
 import { searchHistory } from './history.js';
 import { MarksStore, TARGET_ID, type LiveTab } from './marks.js';
+import { TabOwnership } from './ownership.js';
 import { createRelay, loadRelayTokenSync, type CdpRelay, type RelayCommandObservation } from './relay.js';
 import { WindowHelper, type WindowHelperLike } from './winHelper.js';
 
@@ -404,6 +405,8 @@ interface SessionOptions {
 export class BrowserSession {
   readonly chrome: ChromeProcess;
   readonly cast: Cast;
+  /** 标签页归属表（落盘于 <dataDir>/owners/<profileId>.json） */
+  readonly ownership: TabOwnership;
 
   private queue: Promise<unknown> = Promise.resolve();
   private last: { url: string | null; title: string | null } = { url: null, title: null };
@@ -419,19 +422,18 @@ export class BrowserSession {
   private hoverBusy = false;
   private hoverNext: { x: number; y: number; resolve: (v: BrowserHover | null) => void } | null = null;
 
-  /** 子代理归属：targetId -> childSessionName */
-  private owned = new Map<string, string>();
-  /** 中转观测到的子代理创建的目标：callerId -> Set<targetId> */
-  private relayChildTargets = new Map<string, Set<string>>();
-  /** 面板可见的子代理标签页与主标签页 */
+  /** 面板可见的非用户标签页与用户主标签页 */
   private childTabs: ChildTab[] = [];
   private mainTabs: RawTab[] = [];
   private viewingChild: string | null = null;
+  private viewingChildTarget: string | null = null;
   private lastMain: string | null = null;
   private lastConflict = '';
   private childTimer: NodeJS.Timeout | null = null;
   private childBusy = false;
   private childAgain = false;
+  /** Chrome 空闲退出后主会话按网址重建页签的并发去重表 */
+  private restoringCallers = new Map<string, Promise<void>>();
 
   /** 前端 full 面板上报的最新内容区尺寸与跟随防抖/校准状态 */
   private panelSize: { width: number; height: number } | null = null;
@@ -442,6 +444,11 @@ export class BrowserSession {
   private uploads = new Map<string, UploadEntry>();
 
   constructor(private readonly opts: SessionOptions) {
+    this.ownership = new TabOwnership({
+      filePath: path.join(opts.dataDir, 'owners', `${opts.profileId}.json`),
+    });
+    this.ownership.load();
+
     this.chrome = new ChromeProcess({
       profileId: opts.profileId,
       profileDir: opts.profileDir,
@@ -476,7 +483,7 @@ export class BrowserSession {
 
     this.cast = new Cast({
       keepaliveTargetId: () => this.chrome.keepaliveTargetId(),
-      isHiddenTarget: (targetId) => this.owned.has(targetId) || this.isRelayChildTarget(targetId),
+      isHiddenTarget: (targetId) => this.ownership.isNonUser(targetId),
       shouldInterceptFiles: () => this.chrome.display() === 'hidden' || this.chrome.display() === 'headless',
       consumeUploadFiles: (id) => this.consumeUploadFiles(id),
       cleanupUpload: (id) => this.cleanupUpload(id),
@@ -501,13 +508,6 @@ export class BrowserSession {
 
   private binPath(): string | null {
     return this.opts.install.binPath();
-  }
-
-  private isRelayChildTarget(targetId: string): boolean {
-    for (const set of this.relayChildTargets.values()) {
-      if (set.has(targetId)) return true;
-    }
-    return false;
   }
 
   /** 清理占用本身份 profileDir 的外来 Chrome / agent-browser 进程 */
@@ -568,6 +568,10 @@ export class BrowserSession {
   async ensureStarted(): Promise<void> {
     this.stoppedByUser = false;
     await this.chrome.ensure();
+    const instanceId = this.chrome.wsEndpoint() ?? (this.chrome.processPid() ? `pid:${this.chrome.processPid()}` : null);
+    if (instanceId) {
+      this.ownership.bindChromeInstance(instanceId);
+    }
     const cdp = this.chrome.cdp();
     if (cdp && cdp.isOpen()) {
       await this.cast.bind(cdp);
@@ -725,7 +729,7 @@ export class BrowserSession {
 
   /** 供包装脚本取回环 CDP 中转地址（GET /api/browser/agent/cdp） */
   async agentCdpUrl(caller: string): Promise<string> {
-    const cleanCaller = caller || 'main';
+    const cleanCaller = caller || USER_BROWSER_CALLER;
     if (!/^[A-Za-z0-9_.-]+$/.test(cleanCaller)) {
       throw new HttpError(400, 'caller 不合法');
     }
@@ -736,7 +740,50 @@ export class BrowserSession {
     await this.ensureStarted();
     const port = this.opts.serverPort();
     if (!port) throw new HttpError(503, '服务端口未就绪');
-    return `ws://127.0.0.1:${port}/api/browser/cdp/${this.opts.relayToken}/${this.opts.profileId}/${cleanCaller}`;
+    const url = `ws://127.0.0.1:${port}/api/browser/cdp/${this.opts.relayToken}/${this.opts.profileId}/${cleanCaller}`;
+    if (isSessionCaller(cleanCaller) && this.ownership.tabsOf(cleanCaller).length === 0) {
+      let pending = this.restoringCallers.get(cleanCaller);
+      if (!pending && this.ownership.pendingRestoreUrls(cleanCaller).length > 0) {
+        pending = this.restoreSessionTabs(cleanCaller, url).finally(() => {
+          this.restoringCallers.delete(cleanCaller);
+        });
+        this.restoringCallers.set(cleanCaller, pending);
+      }
+      if (pending) await pending;
+    }
+    return url;
+  }
+
+  /** Chrome 退出后主会话再次请求 CDP 时，按保存的网址清单重建其页签并用 --no-pin-tab 绑定当前页 */
+  private async restoreSessionTabs(caller: string, cdpUrl: string): Promise<void> {
+    const urls = this.ownership.consumeRestoreUrls(caller);
+    if (urls.length === 0) return;
+    const cdp = this.chrome.cdp();
+    if (!cdp?.isOpen()) return;
+    const created: string[] = [];
+    for (const url of urls) {
+      try {
+        const res = await cdp.send<{ targetId?: string }>('Target.createTarget', {
+          url,
+          newWindow: true,
+          background: true,
+        });
+        if (typeof res?.targetId === 'string' && res.targetId) {
+          this.ownership.claim(res.targetId, caller, url);
+          created.push(res.targetId);
+        }
+      } catch { /* 单个网址重建失败跳过 */ }
+    }
+    if (created.length === 0) return;
+    const currentId = created[0]!;
+    this.ownership.touch(caller, currentId);
+    void this.chrome.excludeExtraWindows().catch(() => {});
+    const childSession = `${this.opts.session}${CHILD_INFIX}${caller}`;
+    await this.execAgentBrowser(
+      ['--namespace', this.opts.namespace, '--session', childSession, '--cdp', cdpUrl, '--no-pin-tab', 'tab', currentId],
+      10_000,
+    ).catch(() => {});
+    void this.refreshChildren();
   }
 
   /** 给中转读取当前身份的视图 */
@@ -748,24 +795,16 @@ export class BrowserSession {
       userControl: this.owner === 'user',
       canSeeTarget: (callerId: string, targetId: string) => this.canCallerSeeTarget(callerId, targetId),
       beforeMainCreate: () => this.activateMainTabForCreate(),
-      onChildTargetCreated: (callerId: string, targetId: string) => this.noteRelayChildTarget(callerId, targetId),
+      onChildTargetCreated: (callerId: string, targetId: string, url?: string) => this.noteRelayChildTarget(callerId, targetId, url),
+      onTargetInherited: (targetId: string, openerId: string, url?: string) => this.noteRelayInheritedTarget(targetId, openerId, url),
+      onCommandTarget: (callerId: string, targetId: string) => this.ownership.touch(callerId, targetId),
     };
   }
 
   private canCallerSeeTarget(callerId: string, targetId: string): boolean {
     if (targetId === this.chrome.keepaliveTargetId()) return false;
     if (isBackgroundTarget(targetId)) return false;
-    if (callerId === 'main') {
-      // 主会话看不到子代理拥有的标签
-      if (this.owned.has(targetId) || this.isRelayChildTarget(targetId)) return false;
-      return true;
-    }
-    // 子代理只能看到自己的标签（还没创建任何标签时允许看到空列表或新创建的）
-    const mine = this.relayChildTargets.get(callerId);
-    const childSession = `${this.opts.session}${CHILD_INFIX}${callerId}`;
-    if (mine?.has(targetId)) return true;
-    if (this.owned.get(targetId) === childSession) return true;
-    return false;
+    return this.ownership.ownerOf(targetId) === callerId;
   }
 
   /** 主会话创建新标签前，先激活主窗口活动标签，确保新标签落在主窗口而非子代理窗口 */
@@ -779,17 +818,17 @@ export class BrowserSession {
     }
   }
 
-  private noteRelayChildTarget(callerId: string, targetId: string): void {
-    let set = this.relayChildTargets.get(callerId);
-    if (!set) {
-      set = new Set();
-      this.relayChildTargets.set(callerId, set);
-    }
-    set.add(targetId);
-    const childSession = `${this.opts.session}${CHILD_INFIX}${callerId}`;
-    this.owned.set(targetId, childSession);
+  private noteRelayChildTarget(callerId: string, targetId: string, url = ''): void {
+    this.ownership.claim(targetId, callerId, url);
     void this.chrome.excludeExtraWindows().catch(() => {});
     void this.refreshChildren();
+  }
+
+  private noteRelayInheritedTarget(targetId: string, openerId: string, url = ''): void {
+    const owner = this.ownership.inherit(targetId, openerId, url);
+    if (owner && owner !== USER_BROWSER_CALLER) {
+      void this.chrome.excludeExtraWindows().catch(() => {});
+    }
   }
 
   /** 中转收到一条 AI 发往 Chrome 的指令 */
@@ -1015,19 +1054,21 @@ export class BrowserSession {
     });
   }
 
-  /** 切换标签页（支持主标签与查看子代理标签） */
+  /** 切换标签页（支持用户主标签与查看代理标签） */
   switchTab(targetId: string): Promise<void> {
     if (!TARGET_ID.test(targetId)) return Promise.reject(new HttpError(400, '标签页无效'));
     return this.serial(async () => {
       await this.ensureStarted();
-      const childSession = this.owned.get(targetId);
-      if (childSession) {
-        this.viewingChild = childSession;
+      const owner = this.ownership.ownerOf(targetId);
+      if (owner !== USER_BROWSER_CALLER) {
+        this.viewingChild = `${this.opts.session}${CHILD_INFIX}${owner}`;
+        this.viewingChildTarget = targetId;
         await this.cast.setTarget(targetId);
         this.broadcastChildren();
         return;
       }
       this.viewingChild = null;
+      this.viewingChildTarget = null;
       const cdp = this.chrome.cdp();
       if (cdp?.isOpen()) {
         await cdp.send('Target.activateTarget', { targetId }).catch(() => {});
@@ -1041,7 +1082,7 @@ export class BrowserSession {
   /** 关掉主标签页；是最后一个时先开一个空白页 */
   closeTab(targetId: string): Promise<void> {
     if (!TARGET_ID.test(targetId)) return Promise.reject(new HttpError(400, '标签页无效'));
-    if (this.owned.has(targetId) || this.isRelayChildTarget(targetId)) {
+    if (this.ownership.isNonUser(targetId)) {
       return Promise.reject(new HttpError(409, '这是子代理正在使用的标签页，委派结束后会自动关闭'));
     }
     return this.serial(async () => {
@@ -1219,7 +1260,7 @@ export class BrowserSession {
     }
     this.startChildPoll();
     client.once('close', () => {
-      if (this.cast.clientCount() === 0 && this.relayChildTargets.size === 0) {
+      if (this.cast.clientCount() === 0 && !this.ownership.hasNonUserTabs()) {
         this.stopChildPoll();
       }
       this.touchIdle();
@@ -1234,7 +1275,7 @@ export class BrowserSession {
     if (active) {
       this.last.url = active.url;
       this.last.title = active.title;
-      if (!this.owned.has(active.targetId) && !this.isRelayChildTarget(active.targetId)) {
+      if (!this.ownership.isNonUser(active.targetId)) {
         this.lastMain = active.targetId;
       }
     }
@@ -1262,11 +1303,12 @@ export class BrowserSession {
     const main = this.mainTabs.length > 0
       ? this.mainTabs
       : this.cast.tabs().map((t) => ({ targetId: t.targetId, url: t.url, title: t.title, active: t.active }));
+    const tabs = this.childTabs.map((t) => ({ ...t, active: t.targetId === this.viewingChildTarget }));
     return JSON.stringify({
       type: 'cosyee_children',
       viewing: this.viewingChild,
       main,
-      tabs: this.childTabs,
+      tabs,
     });
   }
 
@@ -1286,7 +1328,7 @@ export class BrowserSession {
     this.childTimer = null;
   }
 
-  /** 刷新子代理标签页归属与面板展示；用户操作期间不做刷新 */
+  /** 刷新标签页存活状态、标题与网址变化并广播面板；归属由归属表唯一维护 */
   private async refreshChildren(): Promise<void> {
     if (this.childBusy) {
       this.childAgain = true;
@@ -1302,40 +1344,35 @@ export class BrowserSession {
       const targets = targetInfosOf(r.targetInfos);
       const liveIds = new Set(targets.map((t) => t.targetId));
 
-      // 清理已消失的 target
-      for (const [callerId, set] of this.relayChildTargets) {
-        for (const tid of set) if (!liveIds.has(tid)) set.delete(tid);
-        if (set.size === 0) this.relayChildTargets.delete(callerId);
-      }
+      // 轮询仅负责清理已消失的页签、补齐遗漏的弹窗继承与同步标题/网址变化
+      this.ownership.prune(liveIds);
+      this.ownership.inheritFromTargets(targets);
 
-      const lists = new Map<string, RawTab[]>();
-      for (const [callerId, set] of this.relayChildTargets) {
-        const sessionName = `${this.opts.session}${CHILD_INFIX}${callerId}`;
-        const arr: RawTab[] = [];
-        for (const t of targets) {
-          if (set.has(t.targetId)) {
-            arr.push({ targetId: t.targetId, url: t.url, title: t.title, active: arr.length === 0 });
-          }
+      const shown: ChildTab[] = [];
+      const main: RawTab[] = [];
+      for (const t of targets) {
+        if (t.targetId === this.chrome.keepaliveTargetId() || isBackgroundTarget(t.targetId)) continue;
+        const owner = this.ownership.ownerOf(t.targetId);
+        if (owner === USER_BROWSER_CALLER) {
+          main.push({ targetId: t.targetId, url: t.url, title: t.title, active: t.targetId === this.lastMain });
+        } else {
+          this.ownership.updateUrl(t.targetId, t.url);
+          shown.push({
+            targetId: t.targetId,
+            url: t.url,
+            title: t.title,
+            active: t.targetId === this.viewingChildTarget,
+            session: `${this.opts.session}${CHILD_INFIX}${owner}`,
+            caller: owner,
+          });
         }
-        if (arr.length > 0) lists.set(sessionName, arr);
       }
 
-      const mainTargets = targets.filter(
-        (t) => t.targetId !== this.chrome.keepaliveTargetId() && !isBackgroundTarget(t.targetId),
-      );
-      const mainSet = new Set(mainTargets.map((t) => t.targetId));
-      const mainKeep = this.lastMain ? new Set([this.lastMain]) : new Set<string>();
-      const owned = classifyOwned(this.owned, mainSet, lists, targets, mainKeep);
-      const shown = shownChildTabs(owned, lists, targets, (s) => this.callerOf(s) ?? s);
-      const main = mainTargets
-        .filter((t) => !owned.has(t.targetId))
-        .map((t) => ({ targetId: t.targetId, url: t.url, title: t.title, active: t.targetId === this.lastMain }));
-
-      this.owned = owned;
       this.childTabs = shown;
       this.mainTabs = main;
-      if (this.viewingChild && !shown.some((t) => t.session === this.viewingChild)) {
+      if (this.viewingChildTarget && !shown.some((t) => t.targetId === this.viewingChildTarget)) {
         this.viewingChild = null;
+        this.viewingChildTarget = null;
         await this.cast.setTarget(null);
       }
       this.broadcastChildren();
@@ -1364,21 +1401,20 @@ export class BrowserSession {
 
   /** 委派结束：关掉该调用方开的标签页与子会话 */
   async releaseCaller(caller: string): Promise<void> {
-    if (!/^[A-Za-z0-9_.-]+$/.test(caller)) return;
+    if (!/^[A-Za-z0-9_.-]+$/.test(caller) || caller === USER_BROWSER_CALLER) return;
     const childSession = `${this.opts.session}${CHILD_INFIX}${caller}`;
     const marker = this.childMarker(childSession);
-    const hasRelayTargets = (this.relayChildTargets.get(caller)?.size ?? 0) > 0;
-    const hasOwned = [...this.owned.values()].includes(childSession);
+    const ownedTabs = this.ownership.tabsOf(caller);
+    const hasOwned = ownedTabs.length > 0;
     const hasMarker = fs.existsSync(marker);
-    if (!hasRelayTargets && !hasOwned && !hasMarker) return;
+    if (!hasOwned && !hasMarker) return;
 
     try {
       const cdp = this.chrome.cdp();
-      const toClose = new Set<string>(this.relayChildTargets.get(caller) ?? []);
-      for (const id of tabsOfSession(this.owned, childSession)) toClose.add(id);
+      const toClose = new Set<string>(ownedTabs);
 
       if (cdp?.isOpen()) {
-        // 顺带把由这些 target 打开的派生页也关掉
+        // 顺带把尚未登记但由这些 target 弹出的派生页也关掉
         try {
           const r = await cdp.send<{ targetInfos?: unknown }>('Target.getTargets');
           const targets = targetInfosOf(r.targetInfos);
@@ -1399,21 +1435,19 @@ export class BrowserSession {
         }
       }
 
-      // 通知对应子代理的 agent-browser 会话关闭（不留僵尸守护进程）
-      if (hasMarker || hasRelayTargets) {
+      // 通知对应调用方的 agent-browser 会话关闭（不留僵尸守护进程）
+      if (hasMarker || hasOwned) {
         await this.execAgentBrowser(['--namespace', this.opts.namespace, '--session', childSession, 'close'], 5_000).catch(() => {});
       }
     } finally {
       try {
         fs.rmSync(marker, { force: true });
       } catch { /* ignore */ }
-      this.relayChildTargets.delete(caller);
-      for (const [id, s] of this.owned) {
-        if (s === childSession) this.owned.delete(id);
-      }
+      this.ownership.release(caller);
       this.childTabs = this.childTabs.filter((t) => t.session !== childSession);
       if (this.viewingChild === childSession) {
         this.viewingChild = null;
+        this.viewingChildTarget = null;
         void this.cast.setTarget(null).catch(() => {});
       }
       this.broadcastChildren();
@@ -1440,15 +1474,27 @@ export class BrowserSession {
     this.ownerWaiters.clear();
     for (const w of waiters) w();
 
+    // 关闭 Chrome 前先刷新主会话页签网址并保存清单；同时把全部非用户页签传入 chrome.close，避免进入 chrome.ts 的 tabSnapshot 造成重复恢复
+    const cdp = this.chrome.cdp();
+    if (cdp?.isOpen() && this.ownership.hasNonUserTabs()) {
+      try {
+        const r = await cdp.send<{ targetInfos?: unknown }>('Target.getTargets');
+        for (const t of targetInfosOf(r.targetInfos)) {
+          if (this.ownership.isNonUser(t.targetId)) {
+            this.ownership.updateUrl(t.targetId, t.url);
+          }
+        }
+      } catch { /* ignore */ }
+    }
+    this.ownership.snapshotSessionUrls();
+    this.ownership.saveSync();
+
     this.opts.disconnectRelay();
     if (!opts?.keepClients) {
       this.cast.closeAllClients(1001, 'closing');
     }
     this.cast.unbind();
-    const extraTargets = new Set<string>(this.owned.keys());
-    for (const set of this.relayChildTargets.values()) {
-      for (const id of set) extraTargets.add(id);
-    }
+    const extraTargets = new Set<string>(this.ownership.ownedTargetIds());
     for (const id of listBackgroundTargetIds()) extraTargets.add(id);
     await this.chrome.close([...extraTargets]);
     if (opts?.keepClients) {
@@ -1463,6 +1509,7 @@ export class BrowserSession {
     if (this.aiTimer) clearTimeout(this.aiTimer);
     this.aiTimer = null;
     this.stopChildPoll();
+    this.ownership.dispose();
     for (const id of [...this.uploads.keys()]) this.cleanupUpload(id);
     this.cast.closeAllClients(1001, 'disposing');
     this.cast.unbind();

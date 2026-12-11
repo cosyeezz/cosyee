@@ -732,6 +732,18 @@ export class Sessions {
     return '';
   }
 
+  /** 同步取已缓存扫描里的全部会话 id（浏览器调用方按 caller 反查主会话用） */
+  cachedIds(): string[] {
+    const out: string[] = [];
+    for (const file of this.cache.keys()) {
+      if (file.endsWith('.jsonl')) {
+        const base = path.basename(file, '.jsonl');
+        if (base) out.push(base);
+      }
+    }
+    return out;
+  }
+
   private async scanFile(file: string, st: fs.Stats): Promise<Scan> {
     await this.ensureScanCacheLoaded();
     const hit = this.cache.get(file);

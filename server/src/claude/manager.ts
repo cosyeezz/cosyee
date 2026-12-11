@@ -57,6 +57,7 @@ import { delegateQuota } from '../delegate/quota.js';
 import { accountCandidates, delegateAvailability, fallbackRoute, nextChainGroup, resolveRoute, routeDefaults, routeFallbacks, routeStatus, type RouteDeps } from '../delegate/routes.js';
 import type { DelegateIndexEntry, DelegateRecorder, PersistedJob } from '../delegate/record.js';
 import { baseClaudeHome, claudeJsonPath, cosyeeHome, isExistingDir, isSafeId, isSessionUuid, normalizeDir } from '../paths.js';
+import { BROWSER_CALLER_ENV, registerBrowserCaller, sessionCallerOf } from '../browser/caller.js';
 import type { SessionSendResult } from '../collab/sessionMsg.js';
 import type { Pins } from '../pins.js';
 import { sanitizeReplySources } from '../replies.js';
@@ -3574,7 +3575,11 @@ export class Manager {
       expandText: (text) => appendSkills(text, (name) => this.manualSkill(id, cwd, name)),
       flagSettings: () => ({ ...this.skillFlagSettings(id, cwd), ...this.toolFlagSettings(id), ...this.compactFlagSettings() }),
       ...(this.pluginDir ? { pluginDir: this.pluginDir } : {}),
-      extraEnv: () => ({ ...(this.extraEnv?.() ?? {}), COSYEE_SESSION_ID: id }),
+      extraEnv: () => {
+        const caller = sessionCallerOf(id);
+        registerBrowserCaller({ caller, kind: 'session', sessionId: id, label: '' });
+        return { ...(this.extraEnv?.() ?? {}), COSYEE_SESSION_ID: id, [BROWSER_CALLER_ENV]: caller };
+      },
       ...(this.rtkBin ? { rtkBin: this.rtkBin } : {}),
       ...(this.cavemanLevel ? { cavemanLevel: this.cavemanLevel } : {}),
       peerPrompt: () => this.peerPromptOf(id),

@@ -1,0 +1,460 @@
+// 浏览器标签页归属模型（纯逻辑，不碰 CDP）：
+// - 每条记录为 targetId → { owner, origin?, url }；没有记录的页签归用户（'main'）
+// - 每个调用方记录一个当前页，由它最近操作的页签更新
+// - 弹窗沿 openerId 继承打开者的归属（支持多级弹窗）
+// - 移交支持记录 origin（借出方，供委派结束时归还用）
+// - 落盘到 <dataDir>/owners/<profileId>.json（0600、防抖写、原子替换、坏文件容错）：
+//   记录 Chrome 实例标识；服务重启且 Chrome 仍是同一个时按 targetId 恢复，换了新 Chrome 时只保留主会话的网址清单（最多 5 条 http/https）
+import fs from 'node:fs';
+import path from 'node:path';
+import { isSessionCaller, USER_BROWSER_CALLER } from './caller.js';
+
+export const MAX_RESTORE_URLS = 5;
+const DEFAULT_DEBOUNCE_MS = 150;
+let tmpSeq = 0;
+
+export interface TabRecord {
+  owner: string;
+  /** 借出方（仅移交给委派时记录，委派结束时据此归还） */
+  origin?: string;
+  url: string;
+}
+
+export interface TabOwnershipOptions {
+  /** 落盘文件路径（<dataDir>/owners/<profileId>.json）；不传则仅内存运行 */
+  filePath?: string;
+  /** 防抖落盘间隔（毫秒），默认 150 */
+  debounceMs?: number;
+}
+
+interface PersistedOwners {
+  chromeInstance: string | null;
+  tabs: Record<string, TabRecord>;
+  current: Record<string, string>;
+  sessionUrls: Record<string, string[]>;
+}
+
+/** 只有 http/https 网址允许在 Chrome 重启后为主会话重建 */
+export function isRestorableSessionUrl(url: string): boolean {
+  return /^https?:\/\//i.test(url);
+}
+
+export class TabOwnership {
+  private readonly filePath: string | null;
+  private readonly debounceMs: number;
+  private chromeInstanceId: string | null = null;
+  private tabs = new Map<string, TabRecord>();
+  private current = new Map<string, string>();
+  private sessionUrls = new Map<string, string[]>();
+  private saveTimer: NodeJS.Timeout | null = null;
+
+  constructor(opts: TabOwnershipOptions = {}) {
+    this.filePath = opts.filePath ?? null;
+    this.debounceMs = opts.debounceMs ?? DEFAULT_DEBOUNCE_MS;
+  }
+
+  /** 查询页签归属；未登记即归用户（'main'） */
+  ownerOf(targetId: string): string {
+    return this.tabs.get(targetId)?.owner ?? USER_BROWSER_CALLER;
+  }
+
+  /** 读取页签的完整归属记录；归用户（未登记）返回 null */
+  recordOf(targetId: string): TabRecord | null {
+    const rec = this.tabs.get(targetId);
+    return rec ? { ...rec } : null;
+  }
+
+  /** 是否归非用户调用方（主会话或委派子代理） */
+  isNonUser(targetId: string): boolean {
+    return this.tabs.has(targetId);
+  }
+
+  /** 登记新页签归属 */
+  claim(targetId: string, owner: string, url = ''): void {
+    if (!targetId || !owner) return;
+    if (owner === USER_BROWSER_CALLER) {
+      this.tabs.delete(targetId);
+      this.current.set(USER_BROWSER_CALLER, targetId);
+      this.scheduleSave();
+      return;
+    }
+    this.tabs.set(targetId, { owner, url });
+    this.current.set(owner, targetId);
+    this.scheduleSave();
+  }
+
+  /** 弹窗按 openerId 继承归属；已有归属或 opener 归用户时不变动；返回继承后的 owner（归用户或未继承时返回 null） */
+  inherit(targetId: string, openerId: string | undefined, url = ''): string | null {
+    if (!targetId || !openerId) return null;
+    const existing = this.tabs.get(targetId);
+    if (existing) return existing.owner;
+    const parent = this.tabs.get(openerId);
+    if (!parent) return null;
+    this.tabs.set(targetId, { owner: parent.owner, url });
+    if (!this.current.has(parent.owner)) {
+      this.current.set(parent.owner, targetId);
+    }
+    this.scheduleSave();
+    return parent.owner;
+  }
+
+  /** 按目标列表迭代补齐多级弹窗归属（弹窗里再弹窗）；返回是否有新增继承 */
+  inheritFromTargets(targets: ReadonlyArray<{ targetId: string; openerId?: string; url?: string }>): boolean {
+    let changed = false;
+    for (let grew = true; grew; ) {
+      grew = false;
+      for (const t of targets) {
+        if (this.tabs.has(t.targetId) || !t.openerId) continue;
+        const parent = this.tabs.get(t.openerId);
+        if (parent) {
+          this.tabs.set(t.targetId, { owner: parent.owner, url: t.url ?? '' });
+          if (!this.current.has(parent.owner)) {
+            this.current.set(parent.owner, t.targetId);
+          }
+          grew = true;
+          changed = true;
+        }
+      }
+    }
+    if (changed) this.scheduleSave();
+    return changed;
+  }
+
+  /** 移交页签归属；opts.recordOrigin=true 时记录借出方（已有 origin 则沿用原借出方），否则清除 origin */
+  transfer(
+    targetId: string,
+    toOwner: string,
+    opts?: { recordOrigin?: boolean; url?: string },
+  ): { from: string; to: string; origin?: string } {
+    const from = this.ownerOf(targetId);
+    const prev = this.tabs.get(targetId);
+    const url = opts?.url ?? prev?.url ?? '';
+
+    if (toOwner === USER_BROWSER_CALLER) {
+      this.tabs.delete(targetId);
+      if (from !== USER_BROWSER_CALLER && this.current.get(from) === targetId) {
+        this.repairCurrent(from);
+      }
+      this.current.set(USER_BROWSER_CALLER, targetId);
+      this.scheduleSave();
+      return { from, to: USER_BROWSER_CALLER };
+    }
+
+    const origin = opts?.recordOrigin ? (prev?.origin ?? from) : undefined;
+    this.tabs.set(targetId, { owner: toOwner, ...(origin ? { origin } : {}), url });
+    if (from !== toOwner && this.current.get(from) === targetId) {
+      this.repairCurrent(from);
+    }
+    this.current.set(toOwner, targetId);
+    this.scheduleSave();
+    return { from, to: toOwner, ...(origin ? { origin } : {}) };
+  }
+
+  /** 更新调用方的当前页（中转每条带 targetId 的命令调用：无变化时纯内存 O(1) 返回，不触发写盘） */
+  touch(caller: string, targetId: string, url?: string): void {
+    if (!caller || !targetId) return;
+    if (this.ownerOf(targetId) !== caller) return;
+    let changed = false;
+    if (this.current.get(caller) !== targetId) {
+      this.current.set(caller, targetId);
+      changed = true;
+    }
+    if (url !== undefined) {
+      const rec = this.tabs.get(targetId);
+      if (rec && rec.url !== url) {
+        rec.url = url;
+        changed = true;
+      }
+    }
+    if (changed) this.scheduleSave();
+  }
+
+  /** 更新已登记页签的网址（供轮询与关闭前快照使用） */
+  updateUrl(targetId: string, url: string): void {
+    const rec = this.tabs.get(targetId);
+    if (!rec || rec.url === url) return;
+    rec.url = url;
+    this.scheduleSave();
+  }
+
+  /** 某调用方拥有的全部页签 targetId（用户 'main' 不在登记表里，返回空数组） */
+  tabsOf(caller: string): string[] {
+    if (!caller || caller === USER_BROWSER_CALLER) return [];
+    const out: string[] = [];
+    for (const [tid, rec] of this.tabs) {
+      if (rec.owner === caller) out.push(tid);
+    }
+    return out;
+  }
+
+  /** 某调用方拥有的全部页签完整记录（含 targetId / origin / url） */
+  recordsOf(caller: string): Array<TabRecord & { targetId: string }> {
+    if (!caller || caller === USER_BROWSER_CALLER) return [];
+    const out: Array<TabRecord & { targetId: string }> = [];
+    for (const [targetId, rec] of this.tabs) {
+      if (rec.owner === caller) out.push({ targetId, ...rec });
+    }
+    return out;
+  }
+
+  /** 全部非用户页签的 targetId */
+  ownedTargetIds(): string[] {
+    return [...this.tabs.keys()];
+  }
+
+  /** 是否存在非用户页签 */
+  hasNonUserTabs(): boolean {
+    return this.tabs.size > 0;
+  }
+
+  /** 当前有页签的全部非用户调用方 */
+  owners(): string[] {
+    const set = new Set<string>();
+    for (const rec of this.tabs.values()) set.add(rec.owner);
+    return [...set];
+  }
+
+  /** 查询调用方的当前页 targetId；若已失效则回退到该调用方的第一张页签 */
+  currentOf(caller: string): string | null {
+    const cur = this.current.get(caller);
+    if (cur) {
+      if (caller === USER_BROWSER_CALLER) return cur;
+      if (this.tabs.get(cur)?.owner === caller) return cur;
+    }
+    if (caller === USER_BROWSER_CALLER) return null;
+    for (const [tid, rec] of this.tabs) {
+      if (rec.owner === caller) return tid;
+    }
+    return null;
+  }
+
+  /** 移除单张已关闭的页签 */
+  forget(targetId: string): boolean {
+    const rec = this.tabs.get(targetId);
+    let changed = false;
+    if (rec) {
+      this.tabs.delete(targetId);
+      changed = true;
+      if (this.current.get(rec.owner) === targetId) {
+        this.repairCurrent(rec.owner);
+      }
+    }
+    if (this.current.get(USER_BROWSER_CALLER) === targetId) {
+      this.current.delete(USER_BROWSER_CALLER);
+      changed = true;
+    }
+    if (changed) this.scheduleSave();
+    return Boolean(rec);
+  }
+
+  /** 按当前存活的 targetId 集合清理已消失的页签，返回被移除的 targetId 列表 */
+  prune(liveTargetIds: ReadonlySet<string>): string[] {
+    const removed: string[] = [];
+    const affectedOwners = new Set<string>();
+    for (const [tid, rec] of [...this.tabs.entries()]) {
+      if (!liveTargetIds.has(tid)) {
+        this.tabs.delete(tid);
+        removed.push(tid);
+        affectedOwners.add(rec.owner);
+      }
+    }
+    for (const owner of affectedOwners) {
+      const cur = this.current.get(owner);
+      if (cur && !this.tabs.has(cur)) this.repairCurrent(owner);
+    }
+    const mainCur = this.current.get(USER_BROWSER_CALLER);
+    if (mainCur && !liveTargetIds.has(mainCur)) {
+      this.current.delete(USER_BROWSER_CALLER);
+    }
+    if (removed.length > 0) this.scheduleSave();
+    return removed;
+  }
+
+  /** 释放某调用方的全部页签记录（删除归属与当前页），返回被释放的记录列表 */
+  release(caller: string): Array<TabRecord & { targetId: string }> {
+    if (!caller || caller === USER_BROWSER_CALLER) return [];
+    const released: Array<TabRecord & { targetId: string }> = [];
+    for (const [targetId, rec] of [...this.tabs.entries()]) {
+      if (rec.owner === caller) {
+        released.push({ targetId, ...rec });
+        this.tabs.delete(targetId);
+      }
+    }
+    const hadCurrent = this.current.delete(caller);
+    const hadUrls = this.sessionUrls.delete(caller);
+    if (released.length > 0 || hadCurrent || hadUrls) this.scheduleSave();
+    return released;
+  }
+
+  /** 当前绑定的 Chrome 实例标识 */
+  chromeInstance(): string | null {
+    return this.chromeInstanceId;
+  }
+
+  /**
+   * 汇总当前存活的主会话页签网址到 sessionUrls（Chrome 关闭前或换新实例前调用）：
+   * - 仅保存主会话（caller 为 s + 14 位 hex），委派子代理不重建
+   * - 仅保留 http/https，当前页排第一，最多 5 条
+   */
+  snapshotSessionUrls(): void {
+    const grouped = new Map<string, string[]>();
+    for (const [tid, rec] of this.tabs) {
+      if (!isSessionCaller(rec.owner)) continue;
+      if (!isRestorableSessionUrl(rec.url)) continue;
+      let list = grouped.get(rec.owner);
+      if (!list) {
+        list = [];
+        grouped.set(rec.owner, list);
+      }
+      // 当前页放到首位，重建后作为默认绑定页
+      if (this.current.get(rec.owner) === tid) {
+        list.unshift(rec.url);
+      } else {
+        list.push(rec.url);
+      }
+    }
+    for (const [owner, urls] of grouped) {
+      const sliced = urls.slice(0, MAX_RESTORE_URLS);
+      if (sliced.length > 0) {
+        this.sessionUrls.set(owner, sliced);
+      }
+    }
+  }
+
+  /**
+   * 绑定当前运行的 Chrome 实例标识：
+   * - 仍是同一个 Chrome（服务重启后重连）→ 保留全部 targetId 归属与当前页，返回 'same'
+   * - 换了新 Chrome → 先把主会话网址收入 sessionUrls，清空旧 targetId 归属与当前页，返回 'new'
+   */
+  bindChromeInstance(instanceId: string): 'same' | 'new' {
+    if (!instanceId) return 'same';
+    if (this.chromeInstanceId === instanceId) return 'same';
+    const hadPrev = this.chromeInstanceId !== null || this.tabs.size > 0;
+    if (this.tabs.size > 0) {
+      this.snapshotSessionUrls();
+      this.tabs.clear();
+      this.current.clear();
+    }
+    this.chromeInstanceId = instanceId;
+    this.saveSync();
+    return hadPrev ? 'new' : 'same';
+  }
+
+  /** 查询某主会话待重建的网址清单（最多 5 条 http/https；非主会话始终返回空数组） */
+  pendingRestoreUrls(caller: string): string[] {
+    if (!isSessionCaller(caller)) return [];
+    const list = this.sessionUrls.get(caller);
+    if (!list?.length) return [];
+    return list.filter(isRestorableSessionUrl).slice(0, MAX_RESTORE_URLS);
+  }
+
+  /** 取出并消费某主会话的待重建网址清单（确保只重建一次） */
+  consumeRestoreUrls(caller: string): string[] {
+    const urls = this.pendingRestoreUrls(caller);
+    if (this.sessionUrls.delete(caller)) {
+      this.scheduleSave();
+    }
+    return urls;
+  }
+
+  /** 从磁盘加载归属表；文件不存在或损坏时静默回退为空状态 */
+  load(): void {
+    this.tabs.clear();
+    this.current.clear();
+    this.sessionUrls.clear();
+    this.chromeInstanceId = null;
+    if (!this.filePath) return;
+    let raw: unknown;
+    try {
+      raw = JSON.parse(fs.readFileSync(this.filePath, 'utf8'));
+    } catch {
+      return;
+    }
+    if (!raw || typeof raw !== 'object') return;
+    const obj = raw as Partial<PersistedOwners>;
+    if (typeof obj.chromeInstance === 'string' && obj.chromeInstance) {
+      this.chromeInstanceId = obj.chromeInstance;
+    }
+    if (obj.tabs && typeof obj.tabs === 'object' && !Array.isArray(obj.tabs)) {
+      for (const [tid, rec] of Object.entries(obj.tabs)) {
+        if (!tid || !rec || typeof rec !== 'object') continue;
+        const r = rec as Partial<TabRecord>;
+        if (typeof r.owner !== 'string' || !r.owner || r.owner === USER_BROWSER_CALLER) continue;
+        this.tabs.set(tid, {
+          owner: r.owner,
+          ...(typeof r.origin === 'string' && r.origin ? { origin: r.origin } : {}),
+          url: typeof r.url === 'string' ? r.url : '',
+        });
+      }
+    }
+    if (obj.current && typeof obj.current === 'object' && !Array.isArray(obj.current)) {
+      for (const [caller, tid] of Object.entries(obj.current)) {
+        if (typeof caller === 'string' && caller && typeof tid === 'string' && tid) {
+          this.current.set(caller, tid);
+        }
+      }
+    }
+    if (obj.sessionUrls && typeof obj.sessionUrls === 'object' && !Array.isArray(obj.sessionUrls)) {
+      for (const [caller, urls] of Object.entries(obj.sessionUrls)) {
+        if (!isSessionCaller(caller) || !Array.isArray(urls)) continue;
+        const valid = urls
+          .filter((u): u is string => typeof u === 'string' && isRestorableSessionUrl(u))
+          .slice(0, MAX_RESTORE_URLS);
+        if (valid.length > 0) this.sessionUrls.set(caller, valid);
+      }
+    }
+  }
+
+  /** 防抖调度写盘 */
+  scheduleSave(): void {
+    if (!this.filePath) return;
+    if (this.saveTimer) clearTimeout(this.saveTimer);
+    this.saveTimer = setTimeout(() => {
+      this.saveTimer = null;
+      this.saveSync();
+    }, this.debounceMs);
+    this.saveTimer.unref?.();
+  }
+
+  /** 立即原子落盘（0600 权限，先写临时文件再 rename） */
+  saveSync(): void {
+    if (this.saveTimer) {
+      clearTimeout(this.saveTimer);
+      this.saveTimer = null;
+    }
+    if (!this.filePath) return;
+    const data: PersistedOwners = {
+      chromeInstance: this.chromeInstanceId,
+      tabs: Object.fromEntries(this.tabs.entries()),
+      current: Object.fromEntries(this.current.entries()),
+      sessionUrls: Object.fromEntries(this.sessionUrls.entries()),
+    };
+    try {
+      fs.mkdirSync(path.dirname(this.filePath), { recursive: true, mode: 0o700 });
+      const tmp = `${this.filePath}.${process.pid}.${++tmpSeq}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', { mode: 0o600 });
+      fs.renameSync(tmp, this.filePath);
+    } catch { /* 写盘失败不影响运行 */ }
+  }
+
+  /** 若有待写盘的防抖任务，立即刷盘 */
+  flush(): void {
+    if (this.saveTimer) {
+      this.saveSync();
+    }
+  }
+
+  dispose(): void {
+    this.flush();
+  }
+
+  private repairCurrent(owner: string): void {
+    for (const [tid, rec] of this.tabs) {
+      if (rec.owner === owner) {
+        this.current.set(owner, tid);
+        return;
+      }
+    }
+    this.current.delete(owner);
+  }
+}

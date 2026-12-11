@@ -67,7 +67,14 @@ import { accountCandidates, groupLabel, modelForAccount, type RouteDeps } from '
 import type { MentionedSkill } from '../skillMention.js';
 import { mcpServersFor, readMainMcpServers, type SyncedMcp } from './mcpSync.js';
 import { injectSkills, missingMcp, resolveDelegateSkills, syncedMcpNames } from './skillInject.js';
-import { releaseBrowserCaller, releaseBrowserCallerId } from '../browser/caller.js';
+import {
+  browserCallerOf,
+  registerBrowserCaller,
+  releaseBrowserCaller,
+  releaseBrowserCallerId,
+  sessionCallerOf,
+  unregisterBrowserCaller,
+} from '../browser/caller.js';
 import { HELLO_FULL_SKILL } from '../hello/skill.js';
 import { readGlobalInjection } from '../hello/global.js';
 import { delegatePromptEvent } from '../systemPrompt/delegate.js';
@@ -3215,7 +3222,21 @@ export class DelegateJobs {
         const quotaModel = () => tried.model ?? tried.actualModel;
         let runner = baseBackend;
         let activeGroup = this.inferGroup(activeBackendId, tried.accountId, routed?.group ?? rec?.group);
+        let registeredTaskCaller: string | null = null;
+        let registeredProcCaller: string | null = null;
+        const parentBrowserCaller = this.o.sessionId ? sessionCallerOf(this.o.sessionId) : undefined;
+        const callerLabel = (job.description || job.agent.name || '').trim() || '委派';
         try {
+          if (job.conversationId) {
+            registeredTaskCaller = browserCallerOf(job.conversationId);
+            registerBrowserCaller({
+              caller: registeredTaskCaller,
+              kind: 'delegate',
+              conversationId: job.conversationId,
+              ...(parentBrowserCaller ? { parentCaller: parentBrowserCaller } : {}),
+              label: callerLabel,
+            });
+          }
           if (!this.o.run && isAttach) {
             const remoteRunner = ctx.backendFor?.('remote');
             if (remoteRunner?.available()) {
@@ -3362,6 +3383,34 @@ export class DelegateJobs {
               if (job.gen !== gen) return;
               gen.activeBackendSessionId = backendSessionId;
               if (accountId) gen.activeAccountId = accountId;
+              // 池化后端（ACP / Codex）拿到进程后，把进程级 caller 登记到本任务；Codex 有 taskId 时线程级已覆盖，不抢占主反查
+              try {
+                const pInfo = runner.processFor?.(backendSessionId, accountId || tried.accountId || undefined);
+                if (pInfo?.browserCaller && pInfo.browserCaller !== registeredTaskCaller) {
+                  if (registeredProcCaller && registeredProcCaller !== pInfo.browserCaller) {
+                    unregisterBrowserCaller(registeredProcCaller);
+                  }
+                  registeredProcCaller = pInfo.browserCaller;
+                  const procEntry = {
+                    caller: registeredProcCaller,
+                    kind: 'delegate' as const,
+                    ...(job.conversationId ? { conversationId: job.conversationId } : {}),
+                    ...(parentBrowserCaller ? { parentCaller: parentBrowserCaller } : {}),
+                    label: callerLabel,
+                  };
+                  registerBrowserCaller(procEntry);
+                  if (activeBackendId === 'codex' && registeredTaskCaller && job.conversationId) {
+                    // Codex 有 taskId 时实际生效的是任务级 caller，重新置顶保证按 conversationId 反查返回任务级 caller
+                    registerBrowserCaller({
+                      caller: registeredTaskCaller,
+                      kind: 'delegate',
+                      conversationId: job.conversationId,
+                      ...(parentBrowserCaller ? { parentCaller: parentBrowserCaller } : {}),
+                      label: callerLabel,
+                    });
+                  }
+                }
+              } catch { /* ignore */ }
               this.markRunning(job, gen);
               emitRoute();
               this.recordBackendSession(job, backendSessionId, accountId, activeBackendId, activeGroup);
@@ -3870,6 +3919,8 @@ export class DelegateJobs {
         } finally {
           releaseBrowserCaller(job.conversationId); // 关掉这个委派开的浏览器标签页和会话
           this.releaseProcessBrowserCaller(gen); // ACP / Codex：本任务独占所在进程时，连进程级 caller 一起关
+          if (registeredProcCaller) unregisterBrowserCaller(registeredProcCaller);
+          if (registeredTaskCaller) unregisterBrowserCaller(registeredTaskCaller);
           // 只收拾自己这次的：被停止后迟迟才返回的旧一代不能清掉新一代正在用的控制器 / 工具记录
           if (job.cur === ctl) {
             job.cur = null;
