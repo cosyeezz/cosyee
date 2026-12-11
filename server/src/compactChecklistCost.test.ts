@@ -546,7 +546,7 @@ describe('Manager：手动 /compact、清单轮失败恢复 held、presend 卡�
     expect(h.queues.read(SID).filter((q) => q.heldReason === 'compact')).toEqual([]);
   });
 
-  it('Part D：压缩刚结束就配置变更重建（--resume）时，通过 pendingNote 补发压缩后带回内容且不重复', async () => {
+  it('Part D：压缩刚结束就配置变更重建（--resume）时，不再补发压缩后带回内容（避免与 SessionStart 的重复）', async () => {
     let now = 10_000;
     let level: 'lite' | 'full' | null = null;
     const h = makeHarness({ now: () => now, cavemanLevel: () => level });
@@ -571,23 +571,9 @@ describe('Manager：手动 /compact、清单轮失败恢复 held、presend 卡�
     const rebuilt = mgr.maybeResetRunner(SID, r, dir);
     expect(rebuilt).toBe(true);
 
-    // promptStore 已入队压缩带回的纪要（不重复）
-    const notes1 = mgr.promptStore.read(SID).notes as string[];
-    expect(notes1.filter((n) => n.includes('重建后也不能丢这条纪要')).length).toBe(1);
-
-    // 再次以同一 compactedAt 调用 maybeResetRunner 不会重复入队
-    const rFake = {
-      resetPending: true,
-      compactedAt: r.compactedAt,
-      liveChangedAt: r.liveChangedAt,
-      hasPostCompactAssistant: false,
-      canReset: () => true,
-      buildCompactNote: () => r.buildCompactNote({ includeState: false }),
-      shutdown: async () => {},
-    };
-    mgr.runners.set(SID, rFake);
-    mgr.maybeResetRunner(SID, rFake, dir);
-    const notes2 = mgr.promptStore.read(SID).notes as string[];
-    expect(notes2.filter((n) => n.includes('重建后也不能丢这条纪要')).length).toBe(1);
+    // 不补发：带回内容已由 SessionStart(compact) hook 写进会话记录，--resume 后仍在上下文里
+    const notes = (mgr.promptStore.read(SID).notes ?? []) as string[];
+    expect(notes.some((n) => n.includes('重建后也不能丢这条纪要'))).toBe(false);
+    expect(mgr.pendingInitNotes.get(SID)).toBeUndefined();
   });
 });

@@ -667,7 +667,6 @@ export class Manager {
   /** 无 promptStore 时给新 runner 注入的一次性 pendingNote 队列 */
   private pendingInitNotes = new Map<string, string[]>();
   /** 已为某次 compact_boundary 补发过重建带回 note 的时间戳（避免重复送达） */
-  private lastRebuildCompactedAt = new Map<string, number>();
   private priceTable: () => PriceTable = () => BUILTIN_PRICES;
   private ledgerWindows?: (filter: { backend: LedgerBackend; account: string; kind: LedgerWindowKind }) => LedgerWindowList | null;
   private readonly accounts?: SessionAccounts;
@@ -2911,19 +2910,10 @@ export class Manager {
   private maybeResetRunner(id: string, r: Runner, cwd: string, opts?: { skipRefresh?: boolean }): boolean {
     if (this.runners.get(id) !== r) return false;
     if (!r.resetPending || r.compactedAt <= r.liveChangedAt || !r.canReset()) return false;
-    // 压缩刚完成且尚未进入压缩后的首轮对话就重建：新进程以 --resume 启动时 SessionStart source='resume'，
-    // 不会触发 compact hook，导致委派状态、计划交接块与纪要丢失。这里用 pendingNote 补发同款内容（不含 stateNote，
-    // 因新进程的 --settings/--append-system-prompt 已自带新配置），并按 compactedAt 去重避免重复送达。
-    if (!r.hasPostCompactAssistant && this.lastRebuildCompactedAt.get(id) !== r.compactedAt) {
-      const note = r.buildCompactNote({ includeState: false });
-      this.lastRebuildCompactedAt.set(id, r.compactedAt);
-      this.runners.delete(id);
-      r.shutdown(2000);
-      if (note) this.queueInitNote(id, note);
-    } else {
-      this.runners.delete(id);
-      r.shutdown(2000);
-    }
+    // 压缩后带回的内容（委派状态、计划交接块、纪要）由旧进程的 SessionStart(compact) hook 送达，
+    // CLI 会把它作为 hook_additional_context 写进会话记录，--resume 重建后照样在上下文里，这里不再补发（补发会重复）。
+    this.runners.delete(id);
+    r.shutdown(2000);
     if (!opts?.skipRefresh && this.hasSubscribers(id)) {
       void this.refreshContext(id, cwd, false).catch(() => {});
     }
@@ -5082,7 +5072,6 @@ export class Manager {
     this.dismissCompactPrompt(id, false);
     this.pendingManualCompacts.delete(id);
     this.pendingInitNotes.delete(id);
-    this.lastRebuildCompactedAt.delete(id);
     this.holdingSessions.delete(id);
     this.drainingSessions.delete(id);
     const activeSessionDrain = this.activeSessionDrains.get(id);
@@ -5603,7 +5592,6 @@ export class Manager {
     this.compactPrompts.clear();
     this.pendingManualCompacts.clear();
     this.pendingInitNotes.clear();
-    this.lastRebuildCompactedAt.clear();
     this.unsubStops?.();
     this.unsubStops = null;
     try {
@@ -5707,7 +5695,6 @@ export class Manager {
     this.compactFlows.delete(id);
     this.dismissCompactPrompt(id, false);
     this.pendingManualCompacts.delete(id);
-    this.lastRebuildCompactedAt.delete(id);
   }
 
   /** 目标账号的模型来源：订阅账号 api=false；API / Kiro / CodeBuddy 带生效映射 */
@@ -6210,7 +6197,6 @@ export class Manager {
     this.compactPrompts.clear();
     this.pendingManualCompacts.clear();
     this.pendingInitNotes.clear();
-    this.lastRebuildCompactedAt.clear();
     await this.stopRunners(timeoutMs);
     for (const id of [...this.ctxLive.keys()]) this.cancelLiveContext(id);
     for (const id of [...this.mcpRetry.keys()]) this.cancelMcpRetry(id);

@@ -38,7 +38,7 @@ paths:
   - 倒计时复用 `promptCountdown.intentSeconds`，到点默认执行 `check`（「先整理再压缩」）；卡片等待中用户再发消息进入 `held` 按序处理，输入时通过 `prompt.hold` 暂停倒计时。
   - 三个选项：「先整理再压缩」（`check`）、「直接压缩」（`direct`）、「新会话执行」（`handoff`，无多账号能力时隐藏；把 `held` 原文追加到交接指令末尾，交接启动成功后才移除 `held`，失败则报错并恢复直接发送）。
   - 费用估算（`estimateCompactCosts` / `pickSubscriptionUsdPer100`）：订阅账号优先用账本当前窗口 `usdPer100`（session 优先于 weekly）折算百分比，取不到时显示美元并标「按 API 价折算」；API 显示美元；kiro 和未知第三方模型显示「—」。预览页 `/?dev=compact-card`。
-- **配置变更重建带回（`manager.maybeResetRunner` / `runner.buildCompactNote`）**：压缩刚结束就 `--resume` 重建时，新进程 `SessionStart` 来源是 `resume` 而非 `compact`，若尚无压缩后模型轮（`!r.hasPostCompactAssistant`），重建前通过 `queueInitNote` 补发一次 `buildCompactNote({ includeState: false })`（委派状态 + 计划交接块 + 纪要），按 `compactedAt` 去重避免重复送达。
+- **配置变更重建不补发（`manager.maybeResetRunner`）**：压缩后带回内容由旧进程的 `SessionStart(compact)` hook 送达，CLI 把它作为 `hook_additional_context` 写进会话 jsonl，`--resume` 重建后仍在上下文里（实测 2026-12）；重建时再经 `queueInitNote` 补发会让【纪要】出现两份，所以不补发。
 - **前端状态行与历史回放（`reducer/core.ts` / `live.ts` / `history.ts` / `format.ts` / `ConversationView.tsx`）**：`origin: 'compact-check'`（历史按 `COMPACT_CHECK_PREFIX` 识别）记 `note = 'compact-check'`，渲染成分隔线而不进用户消息气泡；进行中状态行显示「压缩 1/2：整理纪要」，随后的 `/compact` 显示「压缩 2/2：生成摘要」，未经清单的直接压缩仍显示「正在压缩上下文…」。
 
 ## 关键变更
