@@ -135,6 +135,21 @@
 | window.open 弹窗（第三方登录常见） | Target.targetCreated 按 openerId 识别 → 移到屏幕外 → 作为单独目标推流和输入 |
 | 浏览器原生右键菜单 | 没有 CDP 事件，不支持；网页自己画的右键菜单正常 |
 
+### 后台隐藏方式与前后台切换：改用透明窗口（2026-12-11）
+
+产物：`cosyee-spike/front/`。单块屏幕、dpr=1.1 下测得，多屏和 150% 缩放未测。全程 webdriver=false。
+
+**推荐：窗口留在屏幕内的正常位置，完全透明且鼠标穿透，取代「放到屏幕外」。**
+
+- 做法：WS_EX_LAYERED（alpha=0）+ WS_EX_TRANSPARENT + WS_EX_TOOLWINDOW + ITaskbarList::DeleteTab + HWND_BOTTOM + SWP_NOACTIVATE。先在屏幕外启动，设好透明再移进来，主窗口 0 次闪现。
+- 窗口坐标、鼠标坐标、屏幕尺寸、媒体查询与正常前台窗口逐项一致。不能用 Emulation.setDeviceMetricsOverride 修坐标：window.screenX 变正了，但鼠标事件的 screenX 仍为负，屏幕尺寸也对不上，自相矛盾。
+- 用户看不到也点不到；被其他窗口完全盖住时，画面、截图、推流（约 32 fps）、输入都正常，需要 `--disable-backgrounding-occluded-windows`。
+- 新 profile 首次启动时，Chrome 会弹一个 377×112 的气泡窗，要一并隐藏。
+- 按压力度：dispatchMouseEvent 按下和移动时传 `force: 0.5`，pressure 与真实鼠标一致，无副作用。
+- 前后台切换：10 次循环，每次约 5-24 ms，样式和任务栏图标无残留，CDP 和推流不断。**测试脚本从后台进程调用 SetForegroundWindow 被系统拒绝**，窗口没有真正到最前；由用户点击 Cosyee 触发应不受限制（推断），实施时首先验证。
+- 最小化：SetWinEventHook 约 9 ms 发现；取消最小化并转成透明后台后恢复正常，约 240 ms。
+- 点 ×：删系统菜单拦不住。另留一个透明的保活窗口，主窗口关掉后 Chrome 不退出、CDP 不断、会话 Cookie 不丢；关掉的标签要按记录重新打开。没有保活窗口时 Chrome 会退出，重启约 0.5 秒并能恢复标签，但会话 Cookie 丢失，部分网站要重新登录。
+
 ### localhost 转回服务端：有条件可行（2026-12-11）
 
 > 只适用于 R1，已不采用，留作备查（见 D4、D8）。
