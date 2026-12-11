@@ -44,6 +44,7 @@ export interface CastHost {
   onFrameViewport?: (width: number, height: number) => void;
   onSessionContext?: (sessionId: string | null) => void;
   onTargetDestroyed?: (targetId: string) => void;
+  onTargetCreated?: () => void;
 }
 
 interface TargetMeta {
@@ -520,6 +521,7 @@ export class Cast {
       openerId,
       loading: false,
     });
+    this.host.onTargetCreated?.();
     // 网站弹窗（第三方登录等）：有 openerId 且来自当前主标签，自动切过去
     if (openerId && openerId === this.activeTargetId && this.isVisibleMainTarget(tid)) {
       this.popupOpener.set(tid, openerId);
@@ -538,6 +540,7 @@ export class Cast {
     const tid = info.targetId;
     const prev = this.targets.get(tid);
     const url = typeof info.url === 'string' ? info.url : prev?.url ?? '';
+    if (url && !prev?.url) this.host.onTargetCreated?.();
     const title = typeof info.title === 'string' ? info.title : prev?.title ?? '';
     this.targets.set(tid, {
       targetId: tid,
@@ -558,7 +561,7 @@ export class Cast {
     const tid = typeof params.targetId === 'string' ? params.targetId : '';
     if (!tid) return;
     this.targets.delete(tid);
-    this.host.onTargetDestroyed?.(tid);
+    const wasCurrent = this.currentTargetId() === tid;
     const opener = this.popupOpener.get(tid);
     this.popupOpener.delete(tid);
     if (this.overrideTargetId === tid) {
@@ -571,8 +574,9 @@ export class Cast {
         const next = [...this.targets.values()].find((t) => this.isVisibleMainTarget(t.targetId));
         this.activeTargetId = next?.targetId ?? null;
       }
-      void this.ensureAttached();
     }
+    this.host.onTargetDestroyed?.(tid);
+    if (wasCurrent) void this.ensureAttached();
     this.broadcastTabs(false);
   }
 
@@ -586,6 +590,7 @@ export class Cast {
     }
 
     // 清理旧会话
+    this.lastViewport = null;
     if (this.sessionId) {
       const oldSid = this.sessionId;
       this.sessionId = null;

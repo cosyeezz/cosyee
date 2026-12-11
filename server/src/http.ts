@@ -1477,7 +1477,8 @@ export function createHandler(deps: HttpDeps) {
       onlyLocal(req);
       const b = await readJson(req);
       if (b.action !== 'front' && b.action !== 'hide') throw new HttpError(400, 'action 不合法');
-      await session(b).display(b.action);
+      if (b.targetId !== undefined && typeof b.targetId !== 'string') throw new HttpError(400, 'targetId 不合法');
+      await session(b).display(b.action, b.targetId);
       return sendJson(res, 200, { ok: true });
     }
     // 操作权切换：user（我来操作，按页签暂停 AI 输入）/ ai（交还给 AI）；targetId 缺省为面板当前查看的页签

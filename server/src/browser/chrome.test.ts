@@ -381,6 +381,7 @@ describe('ChromeProcess', () => {
     noHelper?: boolean;
     mirrorHwnd?: number; // 若设置，让该 HWND 跟随目标窗口一起移动，用于测试“无唯一匹配”
     failSetBoundsFor?: number;
+    startupTab?: boolean;
   } = {}) {
     const dpiScale = opts.dpiScale ?? 1;
     wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
@@ -417,6 +418,12 @@ describe('ChromeProcess', () => {
       ['AGENT2_T', 3],
       ['KEEPALIVE_T', 4],
     ]);
+    if (opts.startupTab) {
+      targetToWin.delete('AGENT1_T');
+      targetToWin.delete('AGENT2_T');
+      windows.delete(2);
+      windows.delete(3);
+    }
 
     const setBoundsLog: Array<{ windowId: number; bounds: Record<string, unknown> }> = [];
     const frontLog: Array<{ pid?: number; hwnd?: number; opts?: { allowExcluded?: boolean }; seq: string }> = [];
@@ -429,8 +436,16 @@ describe('ChromeProcess', () => {
         if (m.method === 'Target.getTargets') {
           const infos = [...targetToWin.keys()]
             .filter((tid) => keepaliveCreated || tid !== 'KEEPALIVE_T')
-            .map((tid) => ({ targetId: tid, type: 'page', url: 'https://example.com/' + tid, title: 'Same Title' }));
+            .map((tid) => ({
+              targetId: tid,
+              type: 'page',
+              url: opts.startupTab && (tid === 'MAIN_T' || tid === 'USER_BLANK') ? 'about:blank' : 'https://example.com/' + tid,
+              title: 'Same Title',
+            }));
           ws.send(JSON.stringify({ id: m.id, result: { targetInfos: infos } }));
+        } else if (m.method === 'Target.closeTarget') {
+          targetToWin.delete(String(m.params?.targetId));
+          ws.send(JSON.stringify({ id: m.id, result: { success: true } }));
         } else if (m.method === 'Target.createTarget') {
           if (!keepaliveCreated) {
             keepaliveCreated = true;
@@ -600,6 +615,7 @@ describe('ChromeProcess', () => {
     return {
       cp,
       windows,
+      targetToWin,
       setBoundsLog,
       frontLog,
       timeline,
@@ -607,6 +623,34 @@ describe('ChromeProcess', () => {
       emitHelperEvent: (ev: import('./winHelper.js').WinHelperEvent) => helperCb?.(ev),
     };
   }
+
+  it('只排除代理专用窗口，用户的新窗及与代理共用的窗口正常显示', async () => {
+    const rig = await createMultiWindowRig();
+    const agent = rig.windows.get(2)!;
+    const mixed = rig.windows.get(3)!;
+    agent.excluded = false;
+    mixed.excluded = false;
+    const user = { ...mixed, windowId: 5, hwnd: 1005, alpha: 255 };
+    rig.windows.set(5, user);
+    rig.targetToWin.set('USER_NEW', 5);
+    rig.targetToWin.set('USER_SHARED', 3);
+    vi.mocked(rig.helper!.exclude).mockClear();
+
+    await expect(rig.cp.excludeExtraWindows(
+      ['AGENT1_T', 'AGENT2_T'], ['MAIN_T', 'USER_NEW', 'USER_SHARED'],
+    )).resolves.toEqual([agent.hwnd]);
+    expect(rig.helper!.exclude).toHaveBeenCalledTimes(1);
+    expect(rig.helper!.exclude).toHaveBeenCalledWith(agent.hwnd, 60001);
+    expect(user.alpha).toBe(255);
+    expect(mixed.excluded).toBe(false);
+  });
+
+  it('清理启动占位页时保留用户随后打开的 about:blank', async () => {
+    const rig = await createMultiWindowRig({ startupTab: true, headless: true });
+    rig.targetToWin.set('USER_BLANK', 1);
+    await rig.cp.removeStartupTab(() => true);
+    expect([...rig.targetToWin.keys()].filter((id) => id !== 'KEEPALIVE_T')).toEqual(['USER_BLANK']);
+  });
 
   it('windowOf：同标题同尺寸多窗口与 150% DPI 缩放下仅移动位置即可唯一匹配并恢复原位置，且缓存命中不再移动', async () => {
     const rig = await createMultiWindowRig({ dpiScale: 1.5 });

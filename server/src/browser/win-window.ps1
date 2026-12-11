@@ -335,10 +335,11 @@ public class WinHelperHost {
         return Activate(hwnd, "setfg") || Activate(hwnd, "attach");
     }
 
-    private List<long> HideAll() {
+    private List<long> HideManaged(IntPtr active) {
         var failures = new List<long>();
         foreach (IntPtr hwnd in VisibleWindows())
-            if (!HideWindow(hwnd)) failures.Add(hwnd.ToInt64());
+            if ((OwnerChainContains(hwnd, main) || OwnerChainContains(hwnd, active) || ShouldSuppress(hwnd)) &&
+                !HideWindow(hwnd)) failures.Add(hwnd.ToInt64());
         return failures;
     }
 
@@ -355,8 +356,8 @@ public class WinHelperHost {
     }
 
     private bool ShouldSuppress(IntPtr hwnd) {
-        if (background) return true;
-        if (OwnerChainContains(hwnd, revealed)) return false;
+        if (!background && OwnerChainContains(hwnd, revealed)) return false;
+        if (background && OwnerChainContains(hwnd, main)) return true;
         IntPtr cur = hwnd;
         for (int i = 0; i < 16 && cur != IntPtr.Zero; i++) {
             if (excluded.Contains(cur) || hidden.ContainsKey(cur)) return true;
@@ -442,7 +443,7 @@ public class WinHelperHost {
             minimizeTimer.Tick += (sender, args) => {
                 minimizeTimer.Stop();
                 if (background && IsManagedWindow(targetHwnd)) {
-                    HideAll();
+                    HideManaged(targetHwnd);
                     var focused = GetForegroundWindow();
                     if ((focused == IntPtr.Zero || focused == targetHwnd) && previousForeground != IntPtr.Zero)
                         RestoreFocus(previousForeground);
@@ -485,7 +486,7 @@ public class WinHelperHost {
             FindMain();
             background = true;
             revealed = IntPtr.Zero;
-            return Data("pid", pid, "mainHwnd", main.ToInt64(), "hideFailures", HideAll());
+            return Data("pid", pid, "mainHwnd", main.ToInt64(), "hideFailures", HideManaged(IntPtr.Zero));
         }
 
         object providedPid;
@@ -517,24 +518,28 @@ public class WinHelperHost {
             var timer = Stopwatch.StartNew();
             IntPtr focused = GetForegroundWindow();
             IntPtr restore = IsWindow(previousForeground) ? previousForeground : lastExternalForeground;
-            if (IsManagedWindow(focused) && !RestoreFocus(restore) && IsManagedWindow(GetForegroundWindow()))
+            if (OwnerChainContains(focused, revealed) && !RestoreFocus(restore) && IsManagedWindow(GetForegroundWindow()))
                 Activate(restore, "alt");
+            IntPtr previousRevealed = revealed;
             background = true;
             revealed = IntPtr.Zero;
-            var failures = HideAll();
+            var failures = HideManaged(previousRevealed);
             return Data("hideFailures", failures, "fgHwnd", GetForegroundWindow().ToInt64(), "elapsedMs", timer.Elapsed.TotalMilliseconds);
         }
 
         IntPtr target = request.ContainsKey("hwnd") ? new IntPtr(Convert.ToInt64(request["hwnd"])) : IntPtr.Zero;
         if (cmd == "exclude") {
             if (!IsManagedWindow(target)) throw new ArgumentException("HWND is not managed");
-            if (!HideWindow(target)) throw new InvalidOperationException("could not hide HWND");
+            if (target != revealed && !HideWindow(target)) throw new InvalidOperationException("could not hide HWND");
             excluded.Add(target);
             if (target == main) main = IntPtr.Zero;
-            if (target == revealed) {
-                revealed = IntPtr.Zero;
-                background = true;
-            }
+            return Data("hwnd", target.ToInt64());
+        }
+
+        if (cmd == "include") {
+            if (!IsManagedWindow(target)) throw new ArgumentException("HWND is not managed");
+            excluded.Remove(target);
+            RevealWindow(target);
             return Data("hwnd", target.ToInt64());
         }
 
@@ -550,7 +555,6 @@ public class WinHelperHost {
             IntPtr before = GetForegroundWindow();
             if (!IsManagedWindow(before) && before != IntPtr.Zero) previousForeground = before;
             IntPtr previousRevealed = (!background && revealed != IntPtr.Zero && revealed != target) ? revealed : IntPtr.Zero;
-            if (!excluded.Contains(target)) main = target;
             revealed = target;
             background = false;
             var total = Stopwatch.StartNew();

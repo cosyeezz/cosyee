@@ -37,7 +37,7 @@ import { elementText, toElement, type RawPick } from './elements.js';
 import { browserCallerInfo, CHILD_INFIX, isSessionCaller, sessionCallerOf, USER_BROWSER_CALLER, type BrowserCallerInfo } from './caller.js';
 import { cdpCall, isBackgroundTarget, listBackgroundTargetIds } from './cdpTab.js';
 import { targetInfosOf, type TargetInfo } from './children.js';
-import { ChromeProcess, type ChromeProcessDeps, isHeadlessHost } from './chrome.js';
+import { ChromeProcess, type ChromeProcessDeps, type RevealedClosedInfo, isHeadlessHost } from './chrome.js';
 import { Cast, type CastTabItem, type StreamView } from './cast.js';
 import { searchHistory } from './history.js';
 import { MarksStore, TARGET_ID, type LiveTab } from './marks.js';
@@ -55,6 +55,9 @@ const DEFAULT_NAME = '默认';
 const MAX_PROFILES = 20;
 const MAX_NAME = 32;
 const CMD_TIMEOUT_MS = 30_000;
+/** agent-browser 守护进程已退出 / 没回包 / 连接已断的报错：移交时视为原主人已松手 */
+const RELEASE_GONE =
+  /EOF while parsing|no response came back|Invalid response|not running|no (such )?session|daemon (exited|closed|stopped)|connection (refused|reset|closed|aborted)|ECONNREFUSED|ECONNRESET|EPIPE|broken pipe|os error (2|109|232|10053|10054|10061)\b/i;
 const AI_ACTIVE_MS = 3_000;
 const IDLE_CLOSE_MS = 60 * 60_000;
 const UPLOAD_TTL_MS = 60 * 60_000;
@@ -440,6 +443,7 @@ export class BrowserSession {
   private childTimer: NodeJS.Timeout | null = null;
   private childBusy = false;
   private childAgain = false;
+  private windowSyncTimer: NodeJS.Timeout | null = null;
   /** Chrome 空闲退出后主会话按网址重建页签的并发去重表 */
   private restoringCallers = new Map<string, Promise<void>>();
 
@@ -480,6 +484,7 @@ export class BrowserSession {
     });
     this.chrome.onExit(() => {
       this.cancelPanelFollowTimer();
+      this.cancelWindowSync();
       this.cast.unbind();
       this.opts.disconnectRelay();
       this.pausedTargets.clear();
@@ -514,7 +519,9 @@ export class BrowserSession {
       onFrameViewport: (w, h) => this.onFrameViewport(w, h),
       onSessionContext: (sid) => void this.serial(() => this.applySessionContext(sid)).catch(() => {}),
       onTargetDestroyed: (tid) => this.onTabDestroyed(tid),
+      onTargetCreated: () => this.scheduleWindowSync(),
     });
+    this.chrome.onRevealedClosed((info) => void this.onRevealedWindowClosed(info));
   }
 
   private serial<T>(fn: () => Promise<T>): Promise<T> {
@@ -706,6 +713,34 @@ export class BrowserSession {
     for (const w of waiters) w();
   }
 
+  /**
+   * 调出的代理窗口被用户点 × 关掉：不当主窗口关闭，按 targetDestroyed 清掉窗口里已关闭页签的归属与暂停。
+   * HWND 销毁可能先于 CDP 的 targetDestroyed，按存活目标核对几次；移到其他窗口的页签保留。
+   */
+  private async onRevealedWindowClosed(info: RevealedClosedInfo): Promise<void> {
+    const cdp = this.chrome.cdp();
+    if (!cdp?.isOpen()) return;
+    const candidates = (): string[] => {
+      const ids = new Set(this.ownership.ownedTargetIds());
+      if (info.targetId) ids.add(info.targetId);
+      return [...ids];
+    };
+    for (let attempt = 0; attempt < 10; attempt++) {
+      let live: Set<string>;
+      try {
+        live = new Set((await this.readPageTargets()).map((t) => t.targetId));
+      } catch {
+        return;
+      }
+      if (this.chrome.cdp() !== cdp) return;
+      const gone = candidates().filter((id) => !live.has(id));
+      for (const id of gone) this.onTabDestroyed(id);
+      if (!info.targetId || !live.has(info.targetId)) break;
+      await new Promise<void>((resolve) => setTimeout(resolve, 100));
+    }
+    void this.refreshChildren();
+  }
+
   private onTabDestroyed(targetId: string): void {
     let changed = this.pausedTargets.delete(targetId);
     const timer = this.targetAiTimers.get(targetId);
@@ -765,8 +800,9 @@ export class BrowserSession {
   private async applyPanelSize(): Promise<void> {
     const target = this.panelSize;
     if (!target || this.cast.fullViewerCount() === 0 || !this.canFollowPanel() || !this.chrome.running()) return;
-    await this.chrome.followViewport(target.width, target.height, this.cast.lastFrameViewport()).catch(() => {});
-    if (this.panelSize === target && this.canFollowPanel() && this.cast.fullViewerCount() > 0) {
+    const viewing = this.viewingTargetId();
+    await this.chrome.followViewport(target.width, target.height, this.cast.lastFrameViewport(), viewing ?? undefined).catch(() => {});
+    if (this.panelSize === target && this.viewingTargetId() === viewing && this.canFollowPanel() && this.cast.fullViewerCount() > 0) {
       this.pendingCalibrate = { width: target.width, height: target.height };
     }
   }
@@ -777,7 +813,7 @@ export class BrowserSession {
     this.pendingCalibrate = null;
     if (this.cast.fullViewerCount() === 0 || !this.canFollowPanel() || !this.chrome.running()) return;
     if (Math.abs(vw - target.width) <= 2 && Math.abs(vh - target.height) <= 2) return;
-    void this.chrome.followViewport(target.width, target.height, { width: vw, height: vh }).catch(() => {});
+    void this.chrome.followViewport(target.width, target.height, { width: vw, height: vh }, this.viewingTargetId() ?? undefined).catch(() => {});
   }
 
   private onPanelGone(): void {
@@ -786,24 +822,33 @@ export class BrowserSession {
     void this.chrome.stopFollow().catch(() => {});
   }
 
-  /** 切换 Chrome 窗口前后台（仅本机允许） */
-  async display(action: 'front' | 'hide'): Promise<void> {
+  /** 切换 Chrome 窗口前后台（仅本机允许）；front 调出 targetId 所在窗口，缺省为面板当前查看的页签 */
+  display(action: 'front' | 'hide', targetId?: string): Promise<void> {
+    if (targetId !== undefined && !TARGET_ID.test(targetId)) {
+      return Promise.reject(new HttpError(400, '标签页无效'));
+    }
     if (this.opts.headless) {
-      throw new HttpError(409, '当前主机没有桌面环境，只能以无界面模式运行');
+      return Promise.reject(new HttpError(409, '当前主机没有桌面环境，只能以无界面模式运行'));
     }
-    if (action === 'front') {
-      this.cancelPanelFollowTimer();
-      await this.ensureStarted();
-      await this.chrome.front();
-    } else {
-      if (this.chrome.running()) await this.chrome.hide();
-      if (this.panelSize && this.cast.fullViewerCount() > 0 && this.canFollowPanel()) {
-        this.schedulePanelFollow();
+    return this.serial(async () => {
+      if (action === 'front') {
+        this.cancelPanelFollowTimer();
+        await this.ensureStarted();
+        if (targetId && !(await this.readPageTargets()).some((t) => t.targetId === targetId)) {
+          throw new HttpError(404, '标签页不存在');
+        }
+        // 没有窗口助手（Mac / Linux）不按页签显露窗口，只保留原有的主窗口行为；推流目标由 switch 切换。
+        await this.chrome.front(this.opts.helper ? targetId ?? this.viewingTargetId() ?? undefined : undefined);
+      } else {
+        if (this.chrome.running()) await this.chrome.hide();
+        if (this.panelSize && this.cast.fullViewerCount() > 0 && this.canFollowPanel()) {
+          this.schedulePanelFollow();
+        }
       }
-    }
-    this.broadcastState();
-    await this.cast.syncFileIntercept();
-    this.touchIdle();
+      this.broadcastState();
+      await this.cast.syncFileIntercept();
+      this.touchIdle();
+    });
   }
 
   /** 按页签切换操作权（user = 我来操作/暂停该页签；ai = 交还）；targetId 缺省为面板当前查看的页签 */
@@ -921,7 +966,8 @@ export class BrowserSession {
     if (created.length === 0) return;
     const currentId = created[0]!;
     this.ownership.touch(caller, currentId);
-    void this.chrome.excludeExtraWindows().catch(() => {});
+    await this.chrome.removeStartupTab((id) => !this.ownership.isNonUser(id));
+    this.scheduleWindowSync();
     void this.refreshChildren();
   }
 
@@ -958,7 +1004,7 @@ export class BrowserSession {
 
   private noteRelayChildTarget(callerId: string, targetId: string, url = ''): void {
     this.ownership.claim(targetId, callerId, url);
-    void this.chrome.excludeExtraWindows().catch(() => {});
+    this.scheduleWindowSync();
     void this.refreshChildren();
   }
 
@@ -966,11 +1012,34 @@ export class BrowserSession {
     if (openerId) {
       const owner = this.ownership.inherit(targetId, openerId, url);
       if (owner && owner !== USER_BROWSER_CALLER) {
-        void this.chrome.excludeExtraWindows().catch(() => {});
+        this.scheduleWindowSync();
       }
     } else {
       this.ownership.markSeen(targetId);
     }
+  }
+
+  private cancelWindowSync(): void {
+    if (this.windowSyncTimer) clearTimeout(this.windowSyncTimer);
+    this.windowSyncTimer = null;
+  }
+
+  private scheduleWindowSync(): void {
+    if (this.opts.headless || !this.opts.helper || this.windowSyncTimer) return;
+    // 留给中转登记代理窗口归属的时间。Ctrl+N 等原生操作只会触发 Cast 发现事件。
+    this.windowSyncTimer = setTimeout(() => void this.syncExtraWindows(), 150);
+    this.windowSyncTimer.unref?.();
+  }
+
+  private async syncExtraWindows(): Promise<void> {
+    this.windowSyncTimer = null;
+    try {
+      const targets = await this.readPageTargets();
+      await this.chrome.excludeExtraWindows(
+        targets.filter((t) => this.ownership.isNonUser(t.targetId)).map((t) => t.targetId),
+        targets.filter((t) => t.url && !this.ownership.isNonUser(t.targetId)).map((t) => t.targetId),
+      );
+    } catch { /* 窗口可能刚关闭 */ }
   }
 
   /** 中转收到一条 AI 发往 Chrome 的指令（按页签记录 3 秒内活跃态） */
@@ -1214,21 +1283,27 @@ export class BrowserSession {
     if (!TARGET_ID.test(targetId)) return Promise.reject(new HttpError(400, '标签页无效'));
     return this.serial(async () => {
       await this.ensureStarted();
+      const previous = this.viewingTargetId();
       const owner = this.ownership.ownerOf(targetId);
       if (owner !== USER_BROWSER_CALLER) {
         this.viewingChildTarget = targetId;
-        await this.cast.setTarget(targetId);
-        this.broadcastState();
-        this.broadcastTabs();
-        return;
-      }
-      this.viewingChildTarget = null;
-      const cdp = this.chrome.cdp();
-      if (cdp?.isOpen()) {
-        await cdp.send('Target.activateTarget', { targetId }).catch(() => {});
+      } else {
+        this.viewingChildTarget = null;
+        this.lastMain = targetId;
       }
       await this.cast.setTarget(targetId);
-      this.lastMain = targetId;
+      // 窗口已显露时改显露新页签所在窗口，旧窗口藏回并把位置尺寸交给新窗口（chrome.front 内处理）。
+      const front = Boolean(this.opts.helper) && this.chrome.display() === 'front';
+      if (front) {
+        await this.chrome.front(targetId);
+      } else if (previous !== targetId && this.panelSize && this.cast.fullViewerCount() > 0 && this.canFollowPanel()) {
+        this.pendingCalibrate = null;
+        this.schedulePanelFollow();
+      }
+      // 用户页签照旧在主窗口里激活；代理页签只在其窗口已显露时激活，避免后台窗口抢焦点。
+      if (front || owner === USER_BROWSER_CALLER) {
+        await this.chrome.cdp()?.send('Target.activateTarget', { targetId }).catch(() => {});
+      }
       this.broadcastState();
       this.broadcastTabs();
     });
@@ -1641,7 +1716,10 @@ export class BrowserSession {
         (err, _stdout, stderr) => {
           if (err) {
             const detail = typeof stderr === 'string' ? stderr.trim() : Buffer.isBuffer(stderr) ? stderr.toString('utf8').trim() : '';
-            reject(new Error(detail || err.message || 'agent-browser 执行失败'));
+            const e = new Error(detail || err.message || 'agent-browser 执行失败') as Error & { timedOut?: boolean };
+            const raw = err as Error & { killed?: boolean; signal?: string | null };
+            if (raw.killed || raw.signal) e.timedOut = true;
+            reject(e);
           } else {
             resolve();
           }
@@ -1680,6 +1758,32 @@ export class BrowserSession {
       fs.mkdirSync(this.callersDir(), { recursive: true, mode: 0o700 });
       fs.writeFileSync(this.childMarker(name), '');
     } catch { /* ignore */ }
+  }
+
+  private callerLabel(caller: string): string {
+    return this.callerInfoForPermission(caller).label;
+  }
+
+  /**
+   * 移交第 2 步：让原主人的 agent-browser 守护进程松手（切到保留页，或只有这一页时 close）。
+   * 守护进程在回包前退出（EOF）、超时、或连接已断开都视为已松手：守护进程没了就不再持有页签，
+   * 之后由归属表和中转的合成事件保证它碰不到这个页签。其他明确的报错才算没松手，归属不变并返回原因。
+   */
+  private async releaseOwner(from: string, command: string[]): Promise<void> {
+    if (!this.binPath() && !this.opts.execDeps?.execFile) return;
+    try {
+      await this.execAgentBrowserChecked(
+        ['--namespace', this.opts.namespace, '--session', this.agentSessionName(from), ...command], 10_000,
+      );
+    } catch (err) {
+      const e = err as Error & { timedOut?: boolean };
+      const detail = e?.message ?? String(err);
+      if (e?.timedOut || RELEASE_GONE.test(detail) || !this.hasAgentConnection(from)) {
+        console.warn(`[browser] 移交时原主人 ${from} 的守护进程未回包，按已松手处理 (profile=${this.opts.profileId}): ${detail}`);
+        return;
+      }
+      throw new HttpError(409, `原主人「${this.callerLabel(from)}」没有松开这个页签，归属未变（agent-browser：${detail}）`);
+    }
   }
 
   /** 同一浏览器身份内串行移交。 */
@@ -1754,10 +1858,7 @@ export class BrowserSession {
       if (fromLive) {
         const retained = otherTabs(from);
         const keep = retained.find((t) => t.targetId === fromCurrent) ?? retained[0];
-        const command = keep ? ['tab', keep.targetId] : ['close'];
-        await this.execAgentBrowserChecked(
-          ['--namespace', this.opts.namespace, '--session', this.agentSessionName(from), ...command], 10_000,
-        );
+        await this.releaseOwner(from, keep ? ['tab', keep.targetId] : ['close']);
         released = true;
       } else {
         await this.closeDisconnectedAgent(from);
@@ -1776,18 +1877,28 @@ export class BrowserSession {
       this.targetAiActive.delete(targetId);
       await relay?.notifyTransfer(profileId, info, from, to);
       unseal?.();
-      if (bound) await this.bindAgentTab(to, targetId);
+      if (bound) {
+        try {
+          await this.bindAgentTab(to, targetId);
+        } catch (e) {
+          if (e instanceof HttpError) throw e;
+          const detail = e instanceof Error ? e.message : String(e);
+          throw new HttpError(409, `接收方「${this.callerLabel(to)}」没能接住这个页签，已还原归属（agent-browser：${detail}）`);
+        }
+      }
+      if (!this.ownership.hasSeen(targetId)) throw new HttpError(404, '移交时标签页已关闭');
     } catch (err) {
-      if (changed) {
+      if (changed && this.ownership.hasSeen(targetId)) {
         this.ownership.restoreRecord(targetId, prev, { from, fromCurrent, to, toCurrent });
         await relay?.notifyTransfer(profileId, info, to, from).catch(() => {});
       }
       unseal?.();
-      if (released && (fromCurrent === targetId || otherTabs(from).length === 0)) {
+      if (released && this.ownership.hasSeen(targetId) && (fromCurrent === targetId || otherTabs(from).length === 0)) {
         await this.bindAgentTab(from, targetId).catch(() => {});
       }
       if (err instanceof HttpError) throw err;
-      throw new HttpError(502, `移交失败：${err instanceof Error ? err.message : String(err)}`);
+      const detail = err instanceof Error ? err.message : String(err);
+      throw new HttpError(409, changed ? `移交未完成，已还原标签页归属：${detail}` : `移交未完成，归属未变：${detail}`);
     } finally {
       unseal?.();
       this.wakePauseWaiters();
@@ -1800,6 +1911,7 @@ export class BrowserSession {
     if (this.lastMain === targetId && to !== USER_BROWSER_CALLER) this.lastMain = null;
     this.broadcastState();
     this.broadcastTabs();
+    this.scheduleWindowSync();
     void this.refreshChildren();
     return { targetId, from, to, changed: true, bound };
   }
@@ -1930,6 +2042,7 @@ export class BrowserSession {
     this.picking = false;
     this.pickPrevDisplay = null;
     this.cancelPanelFollowTimer();
+    this.cancelWindowSync();
     if (!opts?.keepClients) this.panelSize = null;
     this.stopChildPoll();
 
@@ -1939,10 +2052,12 @@ export class BrowserSession {
 
     // 关闭 Chrome 前先刷新主会话页签网址并保存清单；同时把全部非用户页签传入 chrome.close，避免进入 chrome.ts 的 tabSnapshot 造成重复恢复
     const cdp = this.chrome.cdp();
-    if (cdp?.isOpen() && this.ownership.hasNonUserTabs()) {
+    if (cdp?.isOpen()) {
       try {
         const r = await cdp.send<{ targetInfos?: unknown }>('Target.getTargets');
-        for (const t of targetInfosOf(r.targetInfos)) {
+        const targets = targetInfosOf(r.targetInfos);
+        this.ownership.inheritFromTargets(targets);
+        for (const t of targets) {
           if (this.ownership.isNonUser(t.targetId)) {
             this.ownership.updateUrl(t.targetId, t.url);
           }
@@ -1977,6 +2092,7 @@ export class BrowserSession {
     this.pausedTargets.clear();
     this.pauseWaiters.clear();
     this.stopChildPoll();
+    this.cancelWindowSync();
     this.ownership.dispose();
     for (const id of [...this.uploads.keys()]) this.cleanupUpload(id);
     this.cast.closeAllClients(1001, 'disposing');
