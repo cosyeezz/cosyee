@@ -1,0 +1,1 @@
+- 统一调度引擎：单一 setTimeout 最小堆调度、5 段 cron 解析、车道并发与退避、共享契约与 server 接线 → engine.md

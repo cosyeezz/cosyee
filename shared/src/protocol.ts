@@ -3404,6 +3404,17 @@ export type ServerMsg =
   | { t: 'browser.login'; item: KeepLoginItem }
   /** 内置浏览器登录态保持条目或检查结果变化，前端静默刷新 */
   | { t: 'browser.login.changed' }
+  /** 调度器任务集合或运行状态变化，前端静默刷新 */
+  | { t: 'schedule.changed' }
+  /** 定时任务通知（应用内横幅 / 系统通知） */
+  | {
+      t: 'schedule.notify';
+      taskId: string;
+      title: string;
+      body: string;
+      level: 'info' | 'ok' | 'warn' | 'error';
+      channels: ('app' | 'system')[];
+    }
   | { t: 'error'; message: string };
 
 // ───────────── Tailscale 官方 API v2（OAuth 凭据管理） ─────────────

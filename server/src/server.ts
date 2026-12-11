@@ -88,6 +88,7 @@ import { SessionActivityService } from './activity.js';
 import { createHandler, fromLocal, hostAllowed } from './http.js';
 import { KiroService } from './kiro/index.js';
 import { createLedger, type LedgerService } from './ledger/service.js';
+import { scheduler } from './scheduler/index.js';
 import { setLedgerSink } from './ledger/sink.js';
 import { KiroBalanceCollector, recordCodeBuddyQuotaSnapshot, setClaudeRateLimitListener, wrapClaudeUsageFetch } from './ledger/collect/index.js';
 import { Pins } from './pins.js';
@@ -1981,12 +1982,14 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   translate.start();
   mail.start();
   collabMailbox.start();
+  scheduler.start();
   void collabExecutor.scanOnStartup().catch(() => {});
   void rebuild.deliverStartupNoticeIfNotResuming();
 
   let stopping: Promise<void> | null = null;
   const stop = (): Promise<void> => {
     stopping ??= (async () => {
+      await scheduler.shutdown({ timeoutMs: 3000 });
       perfMonitor?.stop();
       clearInterval(heartbeat);
       stopSkillWatcher?.();
