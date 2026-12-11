@@ -3,18 +3,31 @@ paths:
   - client/src-tauri/src/tailnet/system.rs
   - client/src-tauri/src/tailnet/mod.rs
   - client/src-tauri/src/tailnet/controller.rs
+  - client/src-tauri/src/manage.rs
+  - tailnet/scripts/build.mjs
+  - tailnet/system/patch
+  - tailnet/system/go.mod
+  - tailnet/system/go.sum
+  - tailnet/VERSION
+  - .github/workflows/tailnet-upstream.yml
+  - .github/workflows/tailnet.yml
 ---
 
 ## 概要
 
 桌面端系统级 Tailscale 的安装/更新、卸载、启停与登录流程位于 `client/src-tauri/src/tailnet/system.rs`，通过 `TailnetManager::log` 输出中文过程与报错日志（前端由已注册的 `tailnet_log` 命令按 `from` 增量拉取）。
 
+- **Windows 构建补丁**。`tailnet/scripts/build.mjs` 在 `tailnet/system` 执行 `go run ./patch`，为 Windows `tailscaled` 和 `tailscale` 生成编译用的 Go overlay。`patch/main.go` 用 AST 将上游 `net/netns` 的 `controlC` 声明改名为 `controlCUpstream`，由 `templates/zz_cosyee_bypass_windows.go.tmpl` 包装。启用绕行且选到物理网卡时，非本机 `udp4` 和私网 IPv4 TCP 绑定物理网卡。`templates/zz_cosyee_physical_windows.go.tmpl` 为 UPnP、NAT-PMP、PCP 优先选物理网关。上游签名不匹配会中止构建并阻断发版。
+- **上游升级**。`.github/workflows/tailnet-upstream.yml` 每周一检查 `tailscale.com@latest`，也可手动触发。依赖变化后，Windows 补丁检查、测试、构建产物校验和 macOS 通用构建校验均通过，才递增 `tailnet/VERSION` 的 patch 位、推送 `main`，并带 `expected_sha` 触发 `tailnet.yml`。流程失败会开 Issue。
+- **Windows 原子化升级与回滚**。`windows_install_script` 把旧目标改名为 `.old`，占用时退避到 `.old.<n>`。新服务启动后才写 `version.txt`。失败时移除本次写入的目标文件，恢复备份并尝试启动原服务。`needs_upgrade` 在有更新版本，或检测到 Windows 的 `tailscaled.exe`、`tailscale.exe` 中任一可读版本与 `version.txt` 不一致时，标记为待升级。
+- **Windows 绕开代理 TUN 开关**。`%ProgramData%\Cosyee\tailscale\bypass-tun` 写入 `0` 即关闭，文件缺省或删除即开启。`tailscaled` 缓存开关 5 秒。安装和提权修复脚本为该配置目录授予 `BUILTIN\Users` 修改权限。7879 的 `POST /manage/v1/tailnet/bypass-tun` 由 `manage.rs` 分派到 `node_bypass_tun`，切换后调用安装目录内的 `tailscale.exe debug rebind`，失败时无提权重启服务并等待就绪。
 - **提权脚本分步进度（`run_elevated` / `extract_progress_lines`）**：
   - `run_elevated(script, work, on_progress)` 复用非阻塞 `run_capture_polling`，在等待提权进程期间每约 300ms 读取 `work/progress.txt` 新增完整行并转发给回调（接入 `mgr.log`），进程结束或超时后再以 `flush = true` 收尾读一次。
   - `extract_progress_lines(bytes, offset, flush)` 为跨平台纯函数：按字节偏移增量消费，`flush = false` 时只取到最后一个 `\n` 避免半行截断，`flush = true` 时吐出无换行尾行；每行自动去除 UTF-8 BOM（`\u{feff}`）并过滤空行。
   - Windows 脚本（`windows_install_script` / `windows_start_service_script` / `windows_uninstall_script`）定义 `Step` 函数用 `Add-Content -Encoding utf8` 写进度，并在 `catch` 中追加失败原因；macOS 脚本（`macos_install_script` / `macos_start_service_script` / `macos_uninstall_script`）定义 `step` 函数用 `printf '%s\n' >> "$PROGRESS"` 写进度，并通过 `trap EXIT` 记录非零退出码。
 - **安装/更新、启动与登录过程日志**：
   - `install_or_upgrade_blocking` 委托内部函数 `install_or_upgrade_inner`，出口统一记录「安装/更新失败：{e}」（避免重复打印）；开头记录开始安装/更新及当前版本，清单校验通过后记录「当前版本 → 目标版本」，`wait_daemon_status` 前后记录等待就绪与超时提示。
+  - Windows 安装/更新日志也写入 `tailnet/install.log`，超出 200 KiB 时按行截去较旧内容。桌面端以 Tauri 应用数据目录为基准，独立守护进程使用 `COSYEE_HOME` 对应的数据目录。
   - `ensure_running_blocking`（委托 `ensure_running_inner`）、`controller::start`、`tailnet_unified_start` 覆盖本地启停、需要管理员权限提权、通过守护进程 7879 启动、等待服务就绪/连接及所有失败原因。
   - `login_and_open` 覆盖登录前自动拉起服务、获取登录链接、已登录免认证、打开系统浏览器成功或失败及全部错误路径。
 - **Windows 文件占用清理与重试**：
@@ -31,4 +44,6 @@ paths:
 
 ## 关键变更
 
+- 上游升级在推送前确认 `main` 仍是验证时的基线，再用 `expected_sha` 约束发版所用的提交，避免并发更新让发版取到未经此轮校验的提交（`96f038fa`）。
+- 升级先改名备份是为了保留旧组件，并在系统仍持有旧二进制句柄时腾出原文件名。将 `version.txt` 延后到服务启动后写入，让升级状态可以通过可读的二进制版本交叉核对（`92900ab8`）。
 - 系统级安装/更新、卸载、启动与登录全流程接入 `TailnetManager::log` 与提权脚本 `progress.txt` 增量转发，同时补齐 Windows 占用进程清理与 `Copy-WithRetry` 重试机制，让用户通过 `tailnet_log` 实时看到每一步进度和失败根因。

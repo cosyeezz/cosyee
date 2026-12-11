@@ -114,7 +114,8 @@ EOF
 3. 权限页：
    - 展开 **"Devices"** 与 **"Keys"** 两个折叠按钮；
    - 勾选 Devices 下 **"Core"** 的 **Write** 复选框（Read 会自动勾上）；
-   - 勾选 Keys 下 **"Auth Keys"** 的 **Write** 复选框（Read 会自动勾上）。
+   - 勾选 Keys 下 **"Auth Keys"** 的 **Write** 复选框（Read 会自动勾上）；
+   - 再找到 **"Policy File"**（scope 名 `policy_file`，按 `snapshot -i` 实际所在分组展开）勾选 **Write**：网络页「开启中继」靠它自动写入对端中继授权；找不到就跳过，不影响其余功能（届时网络页会给出可复制的授权规则）。
 4. 勾选后，两个权限下方会**各自**出现一个 `"Add tags"` combobox：
    - **分别**点击各自的 **"toggle menu"** 按钮，选择 option **`tag:cosyee`**（两处各选一次）；
    - 再次 `snapshot -i`，确认两处都出现了 **`Remove tag:cosyee`** 按钮。
@@ -148,4 +149,4 @@ EOF
 ## 兜底
 
 - **账号不是 Owner / Admin**：Tailscale 不允许非管理员授予 `devices:core`，直接告知用户需要 Owner 或 Admin 账号操作。
-- **后台界面大改无法自动完成**：把手动步骤（ACL 加 `tag:cosyee` → 建 OAuth 客户端勾 `Devices: Core (Write)` 与 `Keys: Auth Keys (Write)` 并绑定 `tag:cosyee` → 复制 Client ID / Secret 到本应用 Tailscale 面板「填入 OAuth 客户端」）清晰告知用户手动完成。
+- **后台界面大改无法自动完成**：把手动步骤（ACL 加 `tag:cosyee` → 建 OAuth 客户端勾 `Devices: Core (Write)` 与 `Keys: Auth Keys (Write)`（可选再勾 `Policy File (Write)`）并绑定 `tag:cosyee` → 复制 Client ID / Secret 到本应用 Tailscale 面板「填入 OAuth 客户端」）清晰告知用户手动完成。

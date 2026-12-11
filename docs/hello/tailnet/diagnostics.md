@@ -4,12 +4,23 @@ paths:
   - server/src/toolkit/assets/scripts/tailnet/tsnet.py
   - server/src/toolkit/assets/tailnet/SKILL.md
   - docs/tailnet-direct-troubleshooting.md
+  - server/src/tailnet/cli.ts
+  - server/src/tailnet/diagnose.ts
+  - server/src/tailnet/bypassWatch.ts
+  - server/src/tailnet/watch.ts
+  - server/src/tailnet/nodes.ts
+  - server/src/tailnet/api.ts
+  - server/src/http.ts
+  - web/src/ui/evolve/NetworkTab.tsx
 ---
 
 ## 概要
 
-Tailscale 直连诊断由工具包内两个只依赖标准库的 Python 脚本及对应子技能文档组成：
+Tailscale 直连诊断可从「自我优化 → 运行 → 网络」查看，也可用工具包脚本排查。
 
+- **网络页诊断**。`server/src/tailnet/cli.ts` 采集本机 `tailscale netcheck`，优先用 JSON，必要时回退到文本。`watch.ts` 的 `status` 汇总采样和节点路径，交给 `diagnose.ts` 的 `diagnoseAll`。对端同一公网 IP 出现多个候选端口时，可判为 `peer_symmetric_nat`，并结合本机端口映射给出建议。`relayCandidates` 推荐在线、公网直连的非移动端节点，`watch.ts` 探测候选的管理可达性后区分可托管与手动配置。
+- **绕开代理 TUN 自动回退**。`watch.ts` 在支持绕行的 Windows 服务运行时定时调用 `bypassWatch.ts` 的 `NetworkProbe`。开启绕行后若 `netcheck` 显示 UDP 不通或缺少 IPv4 映射，会试关开关并执行 `debug rebind`（失败时尝试重启服务），只有复测恢复 UDP 和 IPv4 映射才保持关闭。自动关闭后换网会重试开启。服务端在 `<dataHome>/tailnet/bypass-tun.json` 记录自动关闭和本机手动选择，手动关闭会持久化，换网也保持关闭。
+- **接口**。`GET /api/evolve/network` 在状态可用时返回 `netcheck`、`self.bypassTun`、`bypassAutoOff`（自动关闭的时间与原因）。`POST /api/tailnet/bypass-tun` 切换目标节点开关。`POST /api/tailnet/relay` 切换节点中继端口，由 `server/src/tailnet/api.ts` 使用 OAuth `policy_file` 权限在 HuJSON 策略中增删对端中继 grant，写回时以 `If-Match` 防并发覆盖。未配置凭据或缺少权限时，返回可手动添加的 grant 文本。
 - `server/src/toolkit/assets/scripts/tailnet/stun_split.py` 复用同一本地 UDP 源端口探测国内外 STUN。`analyze(entries, local_port, exits)` 比较各目标的公网 IP 和映射端口，代理出口以 `{{NET_CONFIG}}`（`network.json`）中的 `proxyExits` 为准。
 - `server/src/toolkit/assets/scripts/tailnet/tsnet.py` 采集本机 `tailscale status --json` 与 `debug netmap`，用 `diagnose(p, me, peers, exits, procs, port_mapping)` 生成单节点诊断。对端同一公网 IP 至少有两个不同候选端口时，`has_port_mapping` 优先读取 `tailscale netcheck --format=json` 中的 `UPnP`、`PMP`、`PCP`，必要时回退到文本 `PortMapping:` 行。
 - `server/src/toolkit/assets/tailnet/SKILL.md` 与 `docs/tailnet-direct-troubleshooting.md`：记录判定顺序、代理软件配置及 Windows 下 Cosyee 新版 Tailscale 组件自动绕开第三方代理 TUN（开关 `%ProgramData%\Cosyee\tailscale\bypass-tun`，内容 `0` 关闭）的机制。
@@ -24,4 +35,5 @@ Tailscale 直连诊断由工具包内两个只依赖标准库的 Python 脚本�
 
 ## 关键变更
 
+- 自动回退持久化触发时的网络特征，服务重启后仍能区分换网可重试的自动关闭和应保留的手动关闭（`0e2891f4`）。
 - `stun_split.py` 与 `tsnet.py` 将核心判定收敛为可单测纯函数（`analyze`、`diagnose`），`has_port_mapping` 仅在存在 `derp` 且命中对端多端口的节点时按需调用 `tailscale netcheck`，避免拖慢常规 `status`。
