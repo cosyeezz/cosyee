@@ -619,7 +619,7 @@ describe('ConversationView：流内 PromptBlock（意图确认与计划审批）
     expect(host!.querySelector('[data-tool-use-id="tu_ho"]')?.textContent).toContain('已转新会话执行');
   });
 
-  it('非最后一轮默认折叠成一行头部；轮次收起时下方显示块头，点击后展开轮次和块', async () => {
+  it('非最后一轮默认折叠成一行头部；轮次收起时下方显示块头，点击后原地展开块、不展开轮次', async () => {
     const t1 = makeTurn('t1', {
       answer: '第一轮答复',
       steps: [intentStep('tu_old', '旧轮次的理解内容', 'confirmed：ok')],
@@ -638,10 +638,28 @@ describe('ConversationView：流内 PromptBlock（意图确认与计划审批）
     expect(collapsedHead!.textContent).toContain('已确认');
     expect(t1Wrap.textContent).not.toContain('旧轮次的理解内容');
 
-    // 点击收起态的块头 → 展开轮次并展开该块
+    // 点击收起态的块头 → 块原地展开，轮次保持收起（不插入全部步骤、视口不被贴底带走）
     await act(async () => {
       collapsedHead!.click();
     });
+    expect(t1Wrap.textContent).toContain('旧轮次的理解内容');
+    expect(t1Wrap.querySelector('.cz-flow__steps')).toBeNull();
+    expect(t1Wrap.querySelector('.cz-flow__status')!.getAttribute('aria-expanded')).toBe('false');
+
+    // 再点一次收起
+    await act(async () => {
+      t1Wrap.querySelector<HTMLButtonElement>('.cz-prompt-block__head')!.click();
+    });
+    expect(t1Wrap.textContent).not.toContain('旧轮次的理解内容');
+
+    // 原地展开后再展开整轮，展开区里的块也保持展开
+    await act(async () => {
+      t1Wrap.querySelector<HTMLButtonElement>('.cz-prompt-block__head')!.click();
+    });
+    await act(async () => {
+      t1Wrap.querySelector<HTMLButtonElement>('.cz-flow__status')!.click();
+    });
+    expect(t1Wrap.querySelector('.cz-flow__steps')).not.toBeNull();
     expect(t1Wrap.textContent).toContain('旧轮次的理解内容');
 
     // t2（最后一轮）展开轮次后，已处理块默认保持展开
