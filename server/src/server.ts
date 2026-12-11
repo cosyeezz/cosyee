@@ -37,7 +37,7 @@ import { KiroTokenSource } from './kiro/accessToken.js';
 import { DshBackend, dshAcpFlavor } from './delegate/dshAcp.js';
 import { DshCli } from './delegate/dshCli.js';
 import { resolveCodexInfo } from './delegate/codex.js';
-import { CodexBackend, CodexPool } from './delegate/codexAppServer.js';
+import { CodexBackend, CodexPool, type CodexAccountSource } from './delegate/codexAppServer.js';
 import { CodexCli } from './delegate/codexCli.js';
 import { PiBackend } from './delegate/piBackend.js';
 import { PiCli } from './delegate/piCli.js';
@@ -109,12 +109,12 @@ import { delegateQuota } from './delegate/quota.js';
 import { setDelegatePluginDir } from './delegate/jobs.js';
 import { TAILSCALE_MODE, connectionAllowed, isLoopbackAddr, listenAddress, originAllowed, requestAuthorized } from './security.js';
 import { Sessions } from './sessions.js';
-import { AcpTranslatePools, translateFlavor } from './translate/acpRunner.js';
+import { AcpTranslatePools, translateFlavor, type AcpTranslateDeps } from './translate/acpRunner.js';
 import { createClaudeRunner } from './translate/claudeRunner.js';
 import { createCodexRunner } from './translate/codexRunner.js';
 import { TranslateEngine } from './translate/engine.js';
 import { createPiRunner } from './translate/piRunner.js';
-import { routeFactory, TranslateService } from './translate/service.js';
+import { routeFactory, TranslateService, type TranslateServiceOptions } from './translate/service.js';
 import { TranslationStore } from './translate/store.js';
 import { resolvePiInfo } from './delegate/pi.js';
 import { Trash } from './trash.js';
@@ -335,27 +335,38 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   });
   const onExitCodexPool = () => codexPool.dispose(true);
   process.once('exit', onExitCodexPool);
+  const textCodexPool = new CodexPool({
+    textOnly: true,
+    activeAccountId: () => codexAccounts?.activeId() ?? DEFAULT_ID,
+    onRateLimits: (id, raw) => codexAccounts?.noteRateLimits(id, raw),
+  });
   let codexBackend!: CodexBackend;
   const codexCli = new CodexCli({
     pool: codexPool,
     onUpdated: () => {
       codexBackend.clearIncompatible();
+      textCodexBackend.clearIncompatible();
       notifyCodexChanged();
     },
     onChanged: () => notifyCodexChanged(),
   });
-  codexBackend = new CodexBackend({
-    pool: codexPool,
+  const codexAccountSource: CodexAccountSource = {
+    active: () => codexAccounts?.active() ?? { id: DEFAULT_ID, dir: codexDefaultAccountHome() },
+    accountFor: (id) => codexAccounts?.accountFor(id) ?? (id === DEFAULT_ID ? { id: DEFAULT_ID, dir: codexDefaultAccountHome() } : null),
+    activeLoggedIn: () => codexAccounts?.activeLoggedIn() ?? 'unknown',
+    loggedIn: (id) => codexAccounts?.loggedIn(id) ?? (id === DEFAULT_ID ? 'unknown' : null),
+  };
+  const codexBackendOptions = {
     resolve: resolveCodexInfo,
     version: () => codexCli.cachedVersion(),
-    accounts: {
-      active: () => codexAccounts?.active() ?? { id: DEFAULT_ID, dir: codexDefaultAccountHome() },
-      accountFor: (id) => codexAccounts?.accountFor(id) ?? (id === DEFAULT_ID ? { id: DEFAULT_ID, dir: codexDefaultAccountHome() } : null),
-      activeLoggedIn: () => codexAccounts?.activeLoggedIn() ?? 'unknown',
-      loggedIn: (id) => codexAccounts?.loggedIn(id) ?? (id === DEFAULT_ID ? 'unknown' : null),
-    },
+    accounts: codexAccountSource,
+  };
+  codexBackend = new CodexBackend({
+    ...codexBackendOptions,
+    pool: codexPool,
     onChanged: () => notifyCodexChanged(),
   });
+  const textCodexBackend = new CodexBackend({ ...codexBackendOptions, pool: textCodexPool });
   codexCli.prefetchVersion();
   const codebuddyPool = new AcpPool({
     flavor: codebuddyAcpFlavor,
@@ -789,37 +800,37 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   };
   conflictScan = createClaudeOneShot(claudeOneShotDeps, 'sonnet', 120_000);
   oneShotModel = createClaudeOneShot(claudeOneShotDeps, 'haiku');
-  const acpTranslate = new AcpTranslatePools({
+  const acpTextDeps: AcpTranslateDeps = {
     bin: (b) => translateFlavor(b).resolveBin?.() ?? null,
     candidates: translateCandidates,
     accountFor: (b, id) =>
       (b === 'agy' ? agyAccounts?.accountFor(id) : b === 'codebuddy' ? codebuddyAccounts?.accountFor(id) : b === 'dsh' ? dshAccounts?.accountFor(id) : kirocliAccounts.accountFor(id)) ?? null,
     cwd: translateCwd,
-  });
-  const onExitTranslatePools = () => acpTranslate.dispose();
+  };
+  const acpTranslate = new AcpTranslatePools(acpTextDeps);
+  const acpMail = new AcpTranslatePools({ ...acpTextDeps, purpose: 'mail' });
+  const onExitTranslatePools = () => {
+    acpTranslate.dispose();
+    acpMail.dispose();
+    textCodexPool.dispose(true);
+  };
   process.once('exit', onExitTranslatePools);
-  const acpTranslateRunner = (...a: Parameters<AcpTranslatePools['create']>) => acpTranslate.create(...a);
-  const translateEngine = new TranslateEngine({
-    factory: routeFactory({
-      claude: (route, o) =>
-        createClaudeRunner(
-          {
-            claudePath: () => (opts.claudePath !== undefined ? opts.claudePath : findClaude()),
-            candidates: translateCandidates,
-            prepare: (id) => (accounts ? accounts.prepareSubagent(id) : id === DEFAULT_ID ? { id, dir: null, mainDir: null } : null),
-            finish: (id) => accounts?.syncSubagentBack(id),
-            cwd: translateCwd,
-          },
-          route,
-          o,
-        ),
+  const makeTextFactory = (acpPools: AcpTranslatePools) => {
+    const createAcpRunner = (...args: Parameters<AcpTranslatePools['create']>) => acpPools.create(...args);
+    return routeFactory({
+      claude: (route, o) => createClaudeRunner(claudeOneShotDeps, route, o),
       pi: (route, o) => createPiRunner({ info: () => resolvePiInfo(), candidates: translateCandidates, accountFor: (id) => piAccounts?.accountFor(id) ?? null, cwd: translateCwd }, route, o),
-      codex: (route, o) => createCodexRunner({ backend: () => codexBackend, candidates: translateCandidates, cwd: translateCwd }, route, o),
-      agy: acpTranslateRunner,
-      codebuddy: acpTranslateRunner,
-      dsh: acpTranslateRunner,
-      kirocli: acpTranslateRunner,
-    }),
+      codex: (route, o) => createCodexRunner({ backend: () => textCodexBackend, candidates: translateCandidates, cwd: translateCwd }, route, o),
+      agy: createAcpRunner,
+      codebuddy: createAcpRunner,
+      dsh: createAcpRunner,
+      kirocli: createAcpRunner,
+    });
+  };
+  const textAccountKind: NonNullable<TranslateServiceOptions['accountKind']> = (backend, id) =>
+    backend === 'codex' ? codexAccounts?.accountKind(id) : backend === 'pi' ? piAccounts?.accountKind(id) : undefined;
+  const translateEngine = new TranslateEngine({
+    factory: makeTextFactory(acpTranslate),
     onState: (state) => broadcastGlobal({ t: 'translate.state', state }),
     // 翻译失败认出额度用尽：记进委派共用的额度记忆（选号排到最后），换下一个账号重试
     quota: delegateQuota,
@@ -830,7 +841,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     store: translationStore,
     config: store,
     sessionExists: async (id, cwd) => !!(await sessions.locate(id, cwd)),
-    accountKind: (backend, id) => (backend === 'codex' ? codexAccounts?.accountKind(id) : backend === 'pi' ? piAccounts?.accountKind(id) : undefined),
+    accountKind: textAccountKind,
   });
   const rebuild = new RebuildOrchestrator({
     sourceRepo,
@@ -1408,6 +1419,9 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     getSettings: () => store.getMailSettings(),
     setSettings: (patch) => store.setMailSettings(patch),
     aiDeps: claudeOneShotDeps,
+    aiFactory: makeTextFactory(acpMail),
+    aiQuota: delegateQuota,
+    aiAccountKind: textAccountKind,
     onSynced: (accountId, added) => broadcastGlobal({ t: 'mail.synced', accountId, added }),
     onNotice: (notice) => broadcastGlobal({ t: 'mail.notify', notice }),
     onNoticesChanged: () => broadcastGlobal({ t: 'mail.notices' }),
@@ -1986,6 +2000,8 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       translate.dispose();
       process.off('exit', onExitTranslatePools);
       acpTranslate.dispose();
+      acpMail.dispose();
+      textCodexPool.dispose();
       removeOwnJournal();
       pricing.stop?.();
       setClaudeRateLimitListener(null);

@@ -33,7 +33,7 @@ export interface BackendRunOptions {
   parentSessionId?: string;
   /** 主会话处于计划模式（只读） */
   readOnly?: boolean;
-  /** 智能体本身是只读的（内置 Explore / Plan）；支持沙箱的后端（Codex）据此用只读沙箱，其他后端忽略 */
+  /** 智能体本身是只读的（内置 Explore / Plan）；仅 Claude / Pi 等按工具集限制的后端使用，Codex 委派不读取此字段 */
   agentReadOnly?: boolean;
   /** 智能体允许的内置工具白名单（frontmatter tools:，不含 '*'）；仅 Claude 后端生效 */
   tools?: readonly string[];

@@ -41,7 +41,9 @@ function harness(opts: CodexPoolOptions = {}, handler: Handler = () => undefined
   let threadCounter = 0;
   let turnCounter = 0;
   const totals = new Map<string, number>();
-  const kill = vi.fn();
+  const kill = vi.fn((pid: number) => {
+    if (opts.textOnly) children.find((c) => c.pid === pid)?.crash();
+  });
   const spawn = vi.fn((command: string, args: string[], so: any) => {
     const c = new EventEmitter() as FakeChild;
     c.stdout = new PassThrough();
@@ -134,6 +136,71 @@ async function until(cond: () => boolean, ms = 2000) {
 }
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+describe('CodexPool 文本模式', () => {
+  const initialized = { result: { userAgent: 'cosyee/0.175.0 (test)' } };
+  const config = (enabled: boolean) => ({
+    result: { config: { mcp_servers: { 'foo.bar': { enabled }, 'with-hyphen': { enabled } } } },
+  });
+
+  it('先验证继承的 MCP 已关闭，再开临时线程；调用方 MCP 不下发', async () => {
+    const { pool, children, all, kill } = h({ textOnly: true }, (m, c) => {
+      if (m.method === 'initialize') return initialized;
+      if (m.method === 'config/read') return config(c.pid === 2000);
+      if (m.method === 'turn/start') c.serverRequest(777, 'item/commandExecution/requestApproval', { threadId: m.params.threadId });
+    });
+    const r = await pool.run(runOpts({
+      developerInstructions: 'SYS',
+      mcpServers: [{ name: 'caller', type: 'stdio', command: 'never-spawn', args: [], env: {} }],
+    }));
+    expect(children[0]!.methods()).toEqual(['initialize', 'initialized', 'config/read']);
+    expect(kill).toHaveBeenCalledWith(children[0]!.pid);
+    expect(children[1]!.args).toContain('mcp_servers={ "foo.bar"={ enabled=false }, "with-hyphen"={ enabled=false } }');
+    expect(all('initialize').map((m) => m.params.capabilities.experimentalApi)).toEqual([true, true]);
+    expect(all('thread/start')[0]!.params).toMatchObject({
+      developerInstructions: 'SYS', sandbox: 'read-only', ephemeral: true, environments: [],
+      config: {
+        'features.shell_tool': false, 'features.view_image': false, web_search: 'disabled',
+        'features.apps': false, 'features.plugins': false, 'features.browser_use': false,
+        'features.computer_use': false, 'features.image_generation': false, 'features.hooks': false,
+        'features.multi_agent': false, 'features.multi_agent_v2.disable_native_tools': true,
+      },
+    });
+    expect(JSON.stringify(all('thread/start'))).not.toContain('never-spawn');
+    expect(all('turn/start')[0]!.params).toMatchObject({
+      environments: [], sandboxPolicy: { type: 'readOnly', networkAccess: false },
+    });
+    expect(children[1]!.replies).toContainEqual(expect.objectContaining({ id: 777, result: { decision: 'decline' } }));
+    await expect(pool.run(runOpts({ sessionId: r.sessionId }))).rejects.toThrow('文本模式不支持恢复会话');
+    expect(all('thread/resume')).toHaveLength(0);
+  });
+
+  it('MCP 配置覆盖未生效时拒绝开启线程', async () => {
+    const { pool, all } = h({ textOnly: true }, (m) => {
+      if (m.method === 'initialize') return initialized;
+      if (m.method === 'config/read') return config(true);
+    });
+    await expect(pool.run(runOpts())).rejects.toThrow('无法关闭 Codex 文本模式继承的 MCP 服务');
+    expect(all('thread/start')).toHaveLength(0);
+  });
+
+  it('拒绝可能忽略实验字段的旧版本', async () => {
+    const { pool, all } = h({ textOnly: true }, () => ({ result: { userAgent: 'cosyee/0.174.0 (test)' } }));
+    await expect(pool.run(runOpts())).rejects.toThrow('当前 Codex 版本不支持安全的文本模式，请升级');
+    expect(all('thread/start')).toHaveLength(0);
+  });
+
+  it.each(['thread/start', 'turn/start'])('%s 拒绝 environments 时明确报错，不重试取消限制', async (method) => {
+    const { pool, all } = h({ textOnly: true }, (m) => {
+      if (m.method === 'initialize') return initialized;
+      if (m.method === 'config/read') return { result: { config: {} } };
+      if (m.method === method) return { error: { code: -32600, message: 'Invalid request: unknown field environments' } };
+    });
+    await expect(pool.run(runOpts())).rejects.toThrow('当前 Codex 版本不支持安全的文本模式，请升级');
+    expect(all(method)).toHaveLength(1);
+    expect(all(method)[0]!.params.environments).toEqual([]);
+  });
+});
+
 describe('CodexPool 基本流程', () => {
   it('握手顺序 + thread/start 参数（只读也给完全访问沙箱、developerInstructions、模型 / 强度）+ 汇总结果', async () => {
     const { pool, children } = h();
@@ -153,9 +220,13 @@ describe('CodexPool 基本流程', () => {
     expect(r).toMatchObject({ stopReason: 'end_turn', response: '好的', sessionId: 'th1', accountId: 'default', toolCalls: 0, usage: { totalTokens: 100 } });
     expect(children[0]!.methods()).toEqual(['initialize', 'initialized', 'model/list', 'thread/start', 'turn/start']);
     expect(children[0]!.msgs[0]!.params).toMatchObject({ clientInfo: { name: 'cosyee' } });
+    expect(children[0]!.msgs[0]!.params.capabilities).toEqual({ experimentalApi: false, requestAttestation: false });
     const ts = children[0]!.msgs[3]!.params;
     expect(ts).toMatchObject({ cwd: process.cwd(), approvalPolicy: 'never', sandbox: 'read-only', developerInstructions: 'SYS', model: 'gpt-x' });
     const turn = children[0]!.msgs[4]!.params;
+    expect(ts).not.toHaveProperty('ephemeral');
+    expect(ts).not.toHaveProperty('environments');
+    expect(turn).not.toHaveProperty('environments');
     expect(turn).toMatchObject({
       threadId: 'th1',
       input: [{ type: 'text', text: '做点事' }],

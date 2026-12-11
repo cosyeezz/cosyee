@@ -10,6 +10,43 @@ import { getDelegateTuning } from './tuning.js';
 export const DSH_PATCH_FILE = 'cosyee.patch.yml';
 /** 按需压缩临时覆盖层默认文件名（独立于 cosyee.patch.yml，避免污染常驻进程配置） */
 export const DSH_COMPACT_PATCH_FILE = 'cosyee.compact.patch.yml';
+/** 文本模式（翻译 / 邮件整理）专用覆盖层：禁用全部工具插件，独立于 cosyee.patch.yml，不影响委派 */
+export const DSH_TEXT_ONLY_PATCH_FILE = 'cosyee.text-only.patch.yml';
+
+/** 文本模式禁用的全部工具与交互插件（dsh 0.2.2-rc.5 实测名单） */
+export const DSH_TEXT_ONLY_DISABLED_PLUGINS: readonly string[] = [
+  'tool-plugin-manager',
+  'user-questions',
+  'tool-working-directory',
+  'tool-bash',
+  'tool-pwsh',
+  'tool-jobs',
+  'tool-fs',
+  'tool-fs-search',
+  'tool-skill',
+  'goal',
+  'tool-goal',
+  'plan-mode',
+  'subagent',
+  'agent-team',
+  'tool-agent-team',
+  'subagent-spawn-in-process',
+  'subagent-fork-in-process',
+  'tool-subagent-control',
+  'tool-subagent',
+  'tool-subagent-fork',
+  'ptc-runtime',
+  'workflow-ptc',
+  'tool-workflow',
+  'tool-todo',
+  'tool-web',
+  'web',
+  'web-search-deepseek',
+  'web-deepseek-api',
+  'web-fetch-http',
+  'mcp-resources',
+  'tool-executor-ptc',
+];
 
 /**
  * 委派时必须禁用的插件：
@@ -260,6 +297,26 @@ export function writeDshCompactPatch(dir: string, ratios: DshCompactRatios, o: {
 export function writeDshPatch(dir: string, o: { baseUrl?: string | null } = {}): string {
   const p = path.join(path.resolve(dir), DSH_PATCH_FILE);
   const text = renderDshPatch(o);
+  try {
+    if (fs.readFileSync(p, 'utf8') === text) return p;
+  } catch { /* 不存在 */ }
+  fs.writeFileSync(p, text, { mode: 0o600 });
+  return p;
+}
+
+/** 生成文本模式（翻译 / 邮件整理）覆盖层 YAML：禁用全部工具插件 */
+export function renderDshTextOnlyPatch(): string {
+  const lines = ['# Cosyee 文本模式覆盖层，禁用全部工具插件；不要手改。'];
+  for (const id of DSH_TEXT_ONLY_DISABLED_PLUGINS) lines.push(`- id: ${id}`, '  disabled: true');
+  return lines.join('\n') + '\n';
+}
+
+/** 写文本模式覆盖层到账号目录（独立文件 cosyee.text-only.patch.yml），返回绝对路径；内容没变不重写 */
+export function writeDshTextOnlyPatch(dir: string): string {
+  const resolved = path.resolve(dir);
+  fs.mkdirSync(resolved, { recursive: true, mode: 0o700 });
+  const p = path.join(resolved, DSH_TEXT_ONLY_PATCH_FILE);
+  const text = renderDshTextOnlyPatch();
   try {
     if (fs.readFileSync(p, 'utf8') === text) return p;
   } catch { /* 不存在 */ }

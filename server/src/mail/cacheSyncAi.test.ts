@@ -2,7 +2,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { DEFAULT_MAIL_SETTINGS, MAIL_CODE_TTL_MS } from '@cosyee/shared';
+import { DEFAULT_MAIL_SETTINGS, MAIL_AI_BACKENDS, MAIL_CODE_TTL_MS, type LedgerAccountKind, type MailAiRoute } from '@cosyee/shared';
+import { setLedgerSink, type LedgerRequest } from '../ledger/sink.js';
+import { NoTranslateAccountError, type TranslateCreateOptions, type TranslateRun } from '../translate/engine.js';
 import { sanitizeMailSettings } from '../workspaces.js';
 import { matchesCategory } from './cache.js';
 import {
@@ -675,6 +677,158 @@ describe('MailAi 解析、本地验证码规则、通知去重与 24 小时规�
   });
 });
 
+describe('MailAi 指定整理路线', () => {
+  const route = { backend: 'dsh', group: 'dsh', model: 'deepseek', effort: null } satisfies MailAiRoute;
+  const id = 'a:1:1';
+  const now = Date.UTC(2026, 11, 10);
+  const body = '请整理这封虚构邮件\n"保留原始 JSON 转义"';
+  const output = JSON.stringify([{ id, category: 'important', summary: '整理结果', importance: 3, notify: true }]);
+  let cache: MailCache;
+
+  beforeEach(() => {
+    cache = new MailCache(':memory:');
+    cache.upsertMessages([{
+      id, accountId: 'a', uid: 1, uidValidity: '1', subject: '主题', from: null,
+      date: now, seen: false, flagged: false, size: 100, hasAttachments: false, snippet: body,
+    }]);
+  });
+  afterEach(() => {
+    cache.close();
+    setLedgerSink(null);
+    vi.useRealTimers();
+  });
+
+  function setup(run: (r: TranslateRun, accountId: string) => Promise<{ text: string }>, selected: MailAiRoute = route) {
+    const dispose = vi.fn();
+    const onNotice = vi.fn();
+    const quota = {
+      noteFailure: vi.fn((_backend, _account, _model, message: string) => message.includes('额度用尽') ? {} : null),
+      noteSuccess: vi.fn(),
+    };
+    const create = vi.fn((_route: MailAiRoute, opts?: TranslateCreateOptions) => {
+      const accountId = ['first', 'second'].find((a) => !opts?.exclude?.includes(a));
+      if (!accountId) throw new NoTranslateAccountError('没有可用账号');
+      return {
+        accountId, ready: Promise.resolve(), exited: new Promise<string>(() => {}),
+        oneShot: true, run: (r: TranslateRun) => run(r, accountId), dispose,
+      };
+    });
+    const ai = new MailAi({
+      cache, now: () => now, getConfig: () => ({ enabled: true, route: selected }),
+      onNotice, factory: { create }, quota,
+      accountKind: (backend) => backend === 'codex' || backend === 'claude' ? 'api' : undefined,
+    });
+    return { ai, create, dispose, onNotice, quota };
+  }
+
+  it('完整传递系统提示和邮件 JSON；额度用尽后清理旧运行器、换号、只通知一次', async () => {
+    const run = vi.fn(async (r: TranslateRun, account: string) => {
+      expect(JSON.parse(r.text.split('\n\n')[1]!)).toEqual([{ id, from: '', subject: '主题', body }]);
+      if (account === 'first') throw new Error('账号额度用尽');
+      return { text: output };
+    });
+    const { ai, create, dispose, onNotice, quota } = setup(run);
+    await ai.processMessages([id]);
+    await ai.processMessages([id]);
+    expect(create.mock.calls).toEqual([
+      [route, { exclude: [], systemPrompt: loadAiTriagePrompt(now), rawMessage: true, effort: null }],
+      [route, { exclude: ['first'], systemPrompt: loadAiTriagePrompt(now), rawMessage: true, effort: null }],
+    ]);
+    expect(run.mock.calls.map(([, account]) => account)).toEqual(['first', 'second']);
+    expect(dispose).toHaveBeenCalledTimes(2);
+    expect(dispose.mock.invocationCallOrder[0]).toBeLessThan(create.mock.invocationCallOrder[1]!);
+    expect(quota.noteFailure.mock.calls).toEqual([['dsh', 'first', route.model, '账号额度用尽']]);
+    expect(quota.noteSuccess.mock.calls).toEqual([['dsh', 'second', route.model]]);
+    expect(cache.getMessage(id)?.ai?.summary).toBe('整理结果');
+    expect(onNotice).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { quotaFailure: true, calls: 2, last: 'second 额度用尽' },
+    { quotaFailure: false, calls: 1, last: '普通错误' },
+  ])('失败只在额度用尽时换号（$last）', async ({ quotaFailure, calls, last }) => {
+    const { ai, dispose, onNotice, quota } = setup(async (_r, account) => {
+      throw new Error(quotaFailure ? `${account} 额度用尽` : '普通错误');
+    });
+    await ai.processMessages([id]);
+    expect(dispose).toHaveBeenCalledTimes(calls);
+    expect(quota.noteFailure).toHaveBeenCalledTimes(calls);
+    expect(quota.noteSuccess).not.toHaveBeenCalled();
+    expect(cache.getMessage(id)).toMatchObject({ aiErr: last, aiAttempts: 1 });
+    expect(onNotice).not.toHaveBeenCalled();
+  });
+
+  it('后续账号创建失败时保留启动错误', async () => {
+    const { ai, create, dispose } = setup(async () => { throw new Error('额度用尽'); });
+    create.mockImplementationOnce(create.getMockImplementation()!);
+    create.mockImplementationOnce(() => { throw new Error('运行器启动失败'); });
+    await ai.processMessages([id]);
+    expect(dispose).toHaveBeenCalledTimes(1);
+    expect(cache.getMessage(id)?.aiErr).toBe('运行器启动失败');
+  });
+
+  it.each([
+    { backend: 'claude', group: 'api', effort: null, timeout: 60_000 },
+    { backend: 'claude', group: 'claude', effort: 'high', timeout: 120_000 },
+    { backend: 'dsh', group: 'dsh', effort: null, timeout: 120_000 },
+  ] as const)('$backend $effort 在 $timeout ms 超时并清理', async ({ timeout, ...selected }) => {
+    vi.useFakeTimers();
+    const run = vi.fn((r: TranslateRun) => new Promise<{ text: string }>(() => {
+      // 模拟未及时响应取消的运行器
+      expect(r.signal.aborted).toBe(false);
+    }));
+    const { ai, create, dispose, quota } = setup(run, { ...selected, model: null });
+    const pending = ai.processMessages([id]);
+    await vi.advanceTimersByTimeAsync(timeout - 1);
+    expect(dispose).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    await pending;
+    expect(run.mock.calls[0]![0].signal.aborted).toBe(true);
+    expect(dispose).toHaveBeenCalledTimes(1);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(quota.noteFailure).not.toHaveBeenCalled();
+    expect(cache.getMessage(id)?.aiErr).toBe('整理超时');
+  });
+
+  it('stop 取消后即使收到额度错误也不换号', async () => {
+    const { ai, create, dispose, quota } = setup((r) => new Promise((_resolve, reject) => {
+      r.signal.addEventListener('abort', () => reject(new Error('额度用尽')), { once: true });
+    }));
+    const pending = ai.processMessages([id]);
+    ai.stop();
+    await pending;
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(dispose).toHaveBeenCalledTimes(1);
+    expect(quota.noteFailure).not.toHaveBeenCalled();
+    expect(quota.noteSuccess).not.toHaveBeenCalled();
+  });
+
+  const accountKinds = [
+    ['claude', 'kiro', 'kiro', 'kiro'],
+    ['codex', 'codex', undefined, 'api'],
+    ['agy', 'agy', undefined, 'subscription'],
+    ['codebuddy', 'codebuddy', undefined, 'subscription'],
+    ['dsh', 'dsh', undefined, 'api'],
+    ['pi', 'pi', undefined, 'api'],
+    ['kirocli', 'kirocli', undefined, 'kiro'],
+  ] as const;
+  it.each(accountKinds)('%s 用量记为正确账号类型', async (backend, group, reported, expected) => {
+    const rows = new Map<string, LedgerRequest>();
+    setLedgerSink({ record: (r) => rows.set(`${r.backend}:${r.id}`, r), snapshot: () => {} });
+    const { ai } = setup(async (r) => {
+      const point = { id: 'usage', turn: 0, input: 10, create: 0, read: 0, rate: 0, output: 2 };
+      const meta = { backend, accountKind: reported as LedgerAccountKind | undefined };
+      r.onUsage?.(point, meta);
+      r.onUsage?.({ ...point, output: 4 }, meta);
+      return { text: output };
+    }, { backend, group, model: null, effort: null });
+    await ai.processMessages([id]);
+    expect([...rows.values()]).toEqual([expect.objectContaining({
+      id: 'mail:usage', backend, account: 'first', accountKind: expected, layer: 'mail', output: 4,
+    })]);
+  });
+});
+
 describe('sanitizeMailSettings 校验', () => {
   it('校验 syncMinutes、ai.route、msClientId 与 msTenant', () => {
     const clean = sanitizeMailSettings({
@@ -716,11 +870,13 @@ describe('sanitizeMailSettings 校验', () => {
     });
     expect(badEffort.ai.route).toEqual({ backend: 'claude', group: 'kiro', model: 'sonnet', effort: null });
 
-    // 非 claude backend 被拒绝（即使 backend 与 group 一致）
+    // backend 与 group 一致的非 Claude 路线也保留
     const nonClaude = sanitizeMailSettings({
       ai: { enabled: true, route: { backend: 'codex', group: 'codex', model: 'gpt-5', effort: 'high' } },
     });
-    expect(nonClaude.ai.route).toBeNull();
+    expect(nonClaude.ai.route).toEqual({ backend: 'codex', group: 'codex', model: 'gpt-5', effort: 'high' });
+    expect(MAIL_AI_BACKENDS).toEqual(expect.arrayContaining(['claude', 'codex', 'agy', 'codebuddy', 'dsh', 'pi', 'kirocli']));
+    expect(MAIL_AI_BACKENDS).toHaveLength(7);
 
     // 旧格式（缺 effort 字段）兼容补 null
     const legacy = sanitizeMailSettings({

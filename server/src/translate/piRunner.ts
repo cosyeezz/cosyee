@@ -3,13 +3,13 @@
 import { spawn as nodeSpawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
-import type { TranslateRoute } from '@cosyee/shared';
+import type { DelegateEffort, TranslateRoute } from '@cosyee/shared';
 import { ensurePiAgentDir, piAccountEnv } from '../accounts/pi-env.js';
 import { piSpawnSpec, type PiInfo } from '../delegate/pi.js';
-import type { PiAccountRef } from '../delegate/piBackend.js';
+import { fitPiLevel, type PiAccountRef } from '../delegate/piBackend.js';
 import { PiRpcProcess } from '../delegate/piRpc.js';
 import { PiUsageAdapter } from '../delegate/usage/piUsage.js';
-import { pickAccount, type TranslateCreateOptions, type TranslateRun, type TranslateRunResult, type TranslateRunner } from './engine.js';
+import { NoTranslateAccountError, pickAccount, type TranslateCreateOptions, type TranslateRun, type TranslateRunResult, type TranslateRunner } from './engine.js';
 import { translateSystemPromptHot, translateUserMessage } from './prompt.js';
 
 type Obj = Record<string, unknown>;
@@ -26,13 +26,13 @@ export interface PiTranslateDeps {
 }
 
 /** 翻译用 pi 的命令行参数（不含 node 与 cli.js） */
-export function piTranslateArgs(o: { provider: string; model: string | null; system: string }): string[] {
+export function piTranslateArgs(o: { provider: string; model: string | null; system: string; effort?: DelegateEffort | null }): string[] {
   return [
     '--mode', 'rpc',
     '--offline',
     '--no-session',
     '--no-tools', '--no-skills', '--no-extensions', '--no-mcp', '--no-context-files', '--no-prompt-templates', '--no-themes', '--no-approve',
-    '--thinking', 'off',
+    '--thinking', fitPiLevel(undefined, o.effort) ?? 'off',
     '--system-prompt', o.system,
     // Pi 要求 --provider 必须配 --model；没选模型时都不传，由 Pi 按账号目录里的凭据挑默认模型
     ...(o.model ? ['--provider', o.provider, '--model', o.model] : []),
@@ -44,11 +44,16 @@ export function createPiRunner(deps: PiTranslateDeps, route: TranslateRoute, opt
   if (!info) throw new Error('未安装 Pi');
   const id = pickAccount(deps.candidates(route), opts?.exclude);
   const account = id ? deps.accountFor(id) : null;
-  if (!account) throw new Error('没有可用的 Pi 账号（未登录或已停用）');
+  if (!account) throw new NoTranslateAccountError('没有可用的 Pi 账号（未登录或已停用）');
   ensurePiAgentDir(account.dir);
   const cwd = deps.cwd();
   fs.mkdirSync(cwd, { recursive: true });
-  const spec = piSpawnSpec(info, piTranslateArgs({ provider: account.provider, model: route.model, system: translateSystemPromptHot() }));
+  const spec = piSpawnSpec(info, piTranslateArgs({
+    provider: account.provider,
+    model: route.model,
+    system: opts?.systemPrompt ?? translateSystemPromptHot(),
+    effort: opts?.effort,
+  }));
   let onEvent: ((ev: Obj) => void) | null = null;
   const proc = new PiRpcProcess(
     { command: spec.command, args: spec.args, verbatim: spec.verbatim, cwd, env: piAccountEnv(account.dir) },
@@ -142,7 +147,7 @@ export function createPiRunner(deps: PiTranslateDeps, route: TranslateRoute, opt
           dispose();
         }
       };
-      proc.request('prompt', { message: translateUserMessage(r.lang, r.text) }, 60_000).then(
+      proc.request('prompt', { message: opts?.rawMessage ? r.text : translateUserMessage(r.lang, r.text) }, 60_000).then(
         (res) => {
           if (!res.success) {
             done(() => reject(new Error(`Pi：${res.error || '拒绝了请求'}`)));

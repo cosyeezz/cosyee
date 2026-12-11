@@ -34,6 +34,7 @@ export interface ThreadStartParams {
   config?: Record<string, unknown> | null;
   developerInstructions?: string | null;
   ephemeral?: boolean | null;
+  environments?: unknown[];
 }
 
 export interface ThreadResumeParams {
@@ -62,6 +63,7 @@ export interface TurnStartParams {
   sandboxPolicy?: SandboxPolicy | null;
   model?: string | null;
   effort?: string | null;
+  environments?: unknown[];
 }
 
 export type TurnStatus = 'completed' | 'interrupted' | 'failed' | 'inProgress';

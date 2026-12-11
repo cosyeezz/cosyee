@@ -5,11 +5,14 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { detectTranslateLang, resolveTargetLang, type TranslateConfig, type TranslateEvent, type TranslateRoute, type TranslateState } from '@cosyee/shared';
 import { TranslateEngine, type TranslateRun, type TranslateRunner } from './translate/engine.js';
-import { translateSystemPrompt, translateUserMessage } from './translate/prompt.js';
+import { translateSystemPrompt, translateSystemPromptHot, translateUserMessage } from './translate/prompt.js';
 import { NO_ROUTE_MESSAGE, TranslateService } from './translate/service.js';
 import { TRANSLATE_SOURCE_MAX, TRANSLATION_MAX_PER_SESSION, TRANSLATION_TEXT_MAX, TranslationStore } from './translate/store.js';
-import { rejectPermissionResult } from './translate/acpRunner.js';
+import { agyGeminiDir } from './accounts/agy-env.js';
+import { codebuddyAcpFlavor } from './delegate/codebuddyAcp.js';
+import { rejectPermissionResult, translateFlavor } from './translate/acpRunner.js';
 import { buildClaudeTranslateArgs } from './translate/claudeRunner.js';
+import { createCodexRunner } from './translate/codexRunner.js';
 import { piTranslateArgs } from './translate/piRunner.js';
 import { sanitizeTranslateConfig, StateStore } from './workspaces.js';
 
@@ -80,6 +83,8 @@ describe('翻译提示与命令行', () => {
     expect(args[args.indexOf('--tools') + 1]).toBe('');
     expect(args[args.indexOf('--model') + 1]).toBe('haiku');
     expect(args[args.indexOf('--settings') + 1]).toBe('/x/s.json');
+    expect(args[args.indexOf('--system-prompt') + 1]).toBe(translateSystemPromptHot());
+    expect(args).not.toContain('--effort');
     expect(args).not.toContain('--append-system-prompt');
   });
 
@@ -89,6 +94,50 @@ describe('翻译提示与命令行', () => {
     expect(a[a.indexOf('--thinking') + 1]).toBe('off');
     expect(a.slice(-4)).toEqual(['--provider', 'openai', '--model', 'gpt-x']);
     expect(piTranslateArgs({ provider: 'openai', model: null, system: 'S' })).not.toContain('--provider');
+    for (const [effort, level] of [[null, 'off'], ['high', 'high']] as const) {
+      const args = piTranslateArgs({ provider: 'openai', model: null, system: 'S', effort });
+      expect(args[args.indexOf('--thinking') + 1]).toBe(level);
+      expect(args[args.indexOf('--system-prompt') + 1]).toBe('S');
+    }
+  });
+
+  it('CodeBuddy 文本模式关工具，委派仍只传 --acp', () => {
+    const account = { id: 'a', dir: null };
+    expect(translateFlavor('codebuddy').spawnArgs?.(account)).toEqual(['--acp', '--tools', '']);
+    expect(codebuddyAcpFlavor.spawnArgs?.(account)).toEqual(['--acp']);
+  });
+
+  it('agy 邮件与翻译使用不同的无工具智能体，Kiro CLI 也不带工具', () => {
+    const account = { id: 'a', dir: tmpDir() };
+    const agents = path.join(agyGeminiDir(account.dir), 'config', 'agents');
+    expect(translateFlavor('agy').spawnArgs?.(account)).toContain('cosyee-translator');
+    expect(translateFlavor('agy', 'mail').spawnArgs?.(account)).toContain('cosyee-mail-triage');
+    expect(fs.readFileSync(path.join(agents, 'cosyee-translator.md'), 'utf8')).toContain('tools: []\n---\n\nTranslate the given text.');
+    expect(fs.readFileSync(path.join(agents, 'cosyee-mail-triage.md'), 'utf8')).toContain('tools: []\n---\n\nFollow the system instructions. Do not use tools.');
+    const context = { systemPrompt: 'SYS' } as Parameters<NonNullable<ReturnType<typeof translateFlavor>['newSessionParams']>>[0];
+    expect(translateFlavor('kirocli', 'mail').newSessionParams?.(context)).toMatchObject({
+      _meta: { kiro: { customAgents: [expect.objectContaining({ description: 'Mail triage', tools: [], prompt: 'SYS' })] } },
+    });
+  });
+
+  it('Codex 默认保留翻译提示和 low，指定文本任务可传入原文与思考强度', async () => {
+    const cwd = tmpDir();
+    const run = vi.fn(async () => ({ stopReason: 'end_turn' as const, response: '结果', toolCalls: 0, sessionId: 'thread' }));
+    const deps = { backend: () => ({ run }), candidates: () => ['a'], cwd: () => cwd };
+    const route: TranslateRoute = { backend: 'codex', group: 'codex', model: null };
+    for (const [opts, expected] of [
+      [undefined, { prompt: translateUserMessage('zh', 'text'), developerInstructions: translateSystemPromptHot(), defaults: { effort: 'low' } }],
+      [{ systemPrompt: 'SYS', rawMessage: true, effort: null }, { prompt: 'text', developerInstructions: 'SYS', defaults: { effort: 'low' } }],
+      [{ systemPrompt: 'SYS', rawMessage: true, effort: 'high' }, { prompt: 'text', developerInstructions: 'SYS', defaults: { effort: 'high' } }],
+    ] as const) {
+      const runner = createCodexRunner(deps, route, opts);
+      try {
+        await runner.run({ lang: 'zh', text: 'text', signal: new AbortController().signal, onDelta: () => {} });
+        expect(run).toHaveBeenLastCalledWith(expect.objectContaining({ ...expected, defaults: { ...expected.defaults, model: null } }));
+      } finally {
+        runner.dispose();
+      }
+    }
   });
 
   it('ACP 权限请求一律拒绝', () => {

@@ -1,6 +1,6 @@
 // 翻译引擎管理器：按全局翻译设置保持一个待命的翻译运行器（claude / pi 是预启动的单次进程，用完换新的），
 // 请求到来时直接占用待命运行器；占用中再来请求就另起临时运行器，互不串流。
-import { DEFAULT_TRANSLATE_CONFIG, copyTranslateConfig, type CachePoint, type LedgerAccountKind, type LedgerBackend, type TranslateConfig, type TranslateLang, type TranslateEngineStatus, type TranslateRoute, type TranslateState } from '@cosyee/shared';
+import { DEFAULT_TRANSLATE_CONFIG, copyTranslateConfig, type CachePoint, type DelegateEffort, type Effort, type LedgerAccountKind, type LedgerBackend, type TranslateConfig, type TranslateLang, type TranslateEngineStatus, type TranslateRoute, type TranslateState } from '@cosyee/shared';
 
 /** 用量点所属的后端与账号（运行器知道时给出；账号类型缺省由服务层按后端 / 账号解析） */
 export interface TranslateUsageMeta {
@@ -44,10 +44,17 @@ export interface TranslateRunner {
 export interface TranslateCreateOptions {
   /** 不要用这些账号（本次请求里已因额度用尽失败过的） */
   exclude?: readonly string[];
+  systemPrompt?: string;
+  /** 直接发送原文，不套翻译消息模板 */
+  rawMessage?: boolean;
+  /** 缺省或 null 时用后端的最低档 */
+  effort?: DelegateEffort | Effort | null;
 }
 
+export class NoTranslateAccountError extends Error {}
+
 export interface TranslateRunnerFactory {
-  /** 按路线选账号并创建运行器（立即开始预热）；没有可用账号等情况抛错 */
+  /** 按路线选账号并立即开始预热；没有候选账号时抛 NoTranslateAccountError */
   create(route: TranslateRoute, opts?: TranslateCreateOptions): TranslateRunner;
 }
 

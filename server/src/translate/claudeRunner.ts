@@ -3,6 +3,7 @@
 import { spawn as nodeSpawn } from 'node:child_process';
 import fs from 'node:fs';
 import { randomUUID } from 'node:crypto';
+import { EFFORTS } from '@cosyee/shared';
 import type { Effort, LedgerAccountKind, TranslateRoute } from '@cosyee/shared';
 import { readApiConfig } from '../accounts/api-config.js';
 import { apiFlagEnv, claudeEnv, credStorageDirFor, killTree, removePrivateSettings, spawnSpec, writePrivateSettings } from '../claude/bin.js';
@@ -10,7 +11,7 @@ import { formatSpawnCmd, recordChild } from '../childRegistry.js';
 import { kiroModelCheck } from '../delegate/claudeBackend.js';
 import { ClaudeUsageAdapter } from '../delegate/usage/claudeUsage.js';
 import { LineSplitter, parseLine } from '../transcript.js';
-import { pickAccount, type TranslateCreateOptions, type TranslateRun, type TranslateRunResult, type TranslateRunner } from './engine.js';
+import { NoTranslateAccountError, pickAccount, type TranslateCreateOptions, type TranslateRun, type TranslateRunResult, type TranslateRunner } from './engine.js';
 import { translateSystemPromptHot, translateUserMessage } from './prompt.js';
 
 const isWin = process.platform === 'win32';
@@ -52,26 +53,17 @@ export function buildClaudeTranslateArgs(o: { model: string | null; effort?: Eff
   return args;
 }
 
-export interface ClaudeRunnerExtraOptions extends TranslateCreateOptions {
-  /** 覆盖默认翻译系统提示（用于一次性模型调用，如触发评估） */
-  systemPrompt?: string;
-  /** true 时直接发送 r.text 作为用户消息，不加翻译模板头 */
-  rawMessage?: boolean;
-  /** 思考强度：指定时传入 --effort 且不再强制关闭思考；缺省时沿用关思考设置 */
-  effort?: Effort | null;
-}
-
-export function createClaudeRunner(deps: ClaudeTranslateDeps, route: TranslateRoute, opts?: ClaudeRunnerExtraOptions): TranslateRunner {
+export function createClaudeRunner(deps: ClaudeTranslateDeps, route: TranslateRoute, opts?: TranslateCreateOptions): TranslateRunner {
   const claudePath = deps.claudePath();
   if (!claudePath) throw new Error('未安装 Claude CLI');
   const accountId = pickAccount(deps.candidates(route), opts?.exclude);
-  if (!accountId) throw new Error('没有可用的 Claude 账号（未登录或已停用）');
+  if (!accountId) throw new NoTranslateAccountError('没有可用的 Claude 账号（未登录或已停用）');
   const account = deps.prepare(accountId);
   if (!account) throw new Error('翻译用的 Claude 账号不存在，请重新选择');
   const apiCfg = readApiConfig(account.mainDir);
   const accountKind: LedgerAccountKind = apiCfg?.kiro ? 'kiro' : apiCfg ? 'api' : 'subscription';
   let model = route.model;
-  const effort = opts?.effort ?? null;
+  const effort = EFFORTS.find((e) => e.id === opts?.effort)?.id ?? null;
   if (apiCfg?.kiro) {
     const check = kiroModelCheck(apiCfg.models, { model: route.model, effort });
     if (check.error) throw new Error(`Kiro 账号没有 ${check.error} 模型`);

@@ -5,37 +5,41 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { CachePoint, DelegateEffort, TranslateRoute } from '@cosyee/shared';
 import { agyAccountArgs, agyGeminiDir } from '../accounts/agy-env.js';
+import { dshAccountArgs } from '../accounts/dsh-env.js';
 import { type AcpAccountRef, type AcpFlavor, AcpPool, type AcpPoolBaseOptions } from '../delegate/acpPool.js';
 import { agyAcpFlavor } from '../delegate/agyAcp.js';
 import { codebuddyAcpFlavor } from '../delegate/codebuddyAcp.js';
 import { dshAcpFlavor } from '../delegate/dshAcp.js';
+import { writeDshTextOnlyPatch } from '../delegate/dshPatch.js';
 import { KIROCLI_AGENT_ID, kirocliAcpFlavor } from '../delegate/kirocliAcp.js';
 import type { Json } from '../transcript.js';
-import { pickAccount, type TranslateCreateOptions, type TranslateRun, type TranslateRunResult, type TranslateRunner } from './engine.js';
+import { NoTranslateAccountError, pickAccount, type TranslateCreateOptions, type TranslateRun, type TranslateRunResult, type TranslateRunner } from './engine.js';
 import { translateSystemPromptHot, translateUserMessage } from './prompt.js';
 
 export type AcpTranslateBackend = 'agy' | 'codebuddy' | 'dsh' | 'kirocli';
 
 export const AGY_TRANSLATOR_AGENT = 'cosyee-translator';
+const AGY_MAIL_AGENT = 'cosyee-mail-triage';
+type TextPurpose = 'translate' | 'mail';
 
 /** agy 翻译智能体文件：不声明任何工具 */
 export function agyTranslatorAgentContent(): string {
   return ['---', `name: ${AGY_TRANSLATOR_AGENT}`, 'description: Translation engine.', 'tools: []', '---', '', 'Translate the given text. Do not use tools.', ''].join('\n');
 }
 
-function ensureAgyTranslatorAgent(geminiDir: string): void {
+function ensureAgyTextAgent(geminiDir: string, purpose: TextPurpose): string {
+  const name = purpose === 'mail' ? AGY_MAIL_AGENT : AGY_TRANSLATOR_AGENT;
   const dir = path.join(geminiDir, 'config', 'agents');
-  const file = path.join(dir, `${AGY_TRANSLATOR_AGENT}.md`);
-  const content = agyTranslatorAgentContent();
-  try {
-    try {
-      const st = fs.lstatSync(file);
-      if (st.isSymbolicLink() || !st.isFile()) return;
-      if (fs.readFileSync(file, 'utf8') === content) return;
-    } catch { /* 不存在：创建 */ }
-    fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(file, content, 'utf8');
-  } catch { /* 写不了：agy 会报找不到智能体，由启动失败上报 */ }
+  const file = path.join(dir, `${name}.md`);
+  const content = purpose === 'mail'
+    ? ['---', `name: ${name}`, 'description: Mail triage.', 'tools: []', '---', '', 'Follow the system instructions. Do not use tools.', ''].join('\n')
+    : agyTranslatorAgentContent();
+  const st = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (st && !st.isFile()) throw new Error(`无法写入 agy 文本智能体：${file}`);
+  if (st && fs.readFileSync(file, 'utf8') === content) return name;
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(file, content, 'utf8');
+  return name;
 }
 
 /** 拒绝权限请求：选 reject 类选项，没有就 cancelled */
@@ -52,7 +56,7 @@ function withTranslateInstructions(systemPrompt: string | undefined, text: strin
 }
 
 /** 翻译用 flavor：在委派 flavor 上覆盖启动参数 / 提示注入 / 权限策略 */
-export function translateFlavor(backend: AcpTranslateBackend): AcpFlavor {
+export function translateFlavor(backend: AcpTranslateBackend, purpose: TextPurpose = 'translate'): AcpFlavor {
   const reject = { handlePermissionRequest: (params: Json) => rejectPermissionResult(params) };
   switch (backend) {
     case 'agy':
@@ -61,17 +65,20 @@ export function translateFlavor(backend: AcpTranslateBackend): AcpFlavor {
         ...reject,
         // 换成不带工具的翻译智能体；系统提示经 _meta 追加（agyAcpFlavor.newSessionParams）
         spawnArgs: (account: AcpAccountRef) => {
-          ensureAgyTranslatorAgent(agyGeminiDir(account.dir));
-          return ['acp', '--agent', AGY_TRANSLATOR_AGENT, ...agyAccountArgs(account.dir)];
+          const agent = ensureAgyTextAgent(agyGeminiDir(account.dir), purpose);
+          return ['acp', '--agent', agent, ...agyAccountArgs(account.dir)];
         },
       };
     case 'codebuddy':
-      // 工具禁用名单在账号 settings.json（与委派共用，不改）；这里靠拒绝权限 + 提示约束。系统提示拼在首条 prompt 前
-      return { ...codebuddyAcpFlavor, ...reject };
+      return { ...codebuddyAcpFlavor, ...reject, spawnArgs: () => ['--acp', '--tools', ''] };
     case 'dsh':
       return {
         ...dshAcpFlavor,
         ...reject,
+        spawnArgs: ({ dir }) => {
+          if (!dir) throw new Error('未配置 DeepSeek 文本任务的账号目录');
+          return dshAccountArgs(dir, [writeDshTextOnlyPatch(dir)]);
+        },
         // 不注入委派角色说明，只带翻译指令
         preparePromptText: (text, { runOptions, isNewSession, isCrashRetry }) =>
           isNewSession && !isCrashRetry ? withTranslateInstructions(runOptions.systemPrompt, text) : text,
@@ -85,7 +92,7 @@ export function translateFlavor(backend: AcpTranslateBackend): AcpFlavor {
           _meta: {
             kiro: {
               modeId: KIROCLI_AGENT_ID,
-              customAgents: [{ id: KIROCLI_AGENT_ID, description: 'Translation engine', prompt: systemPrompt ?? '', tools: [], model: 'auto' }],
+              customAgents: [{ id: KIROCLI_AGENT_ID, description: purpose === 'mail' ? 'Mail triage' : 'Translation engine', prompt: systemPrompt ?? '', tools: [], model: 'auto' }],
             },
           },
         }),
@@ -106,6 +113,7 @@ export interface AcpTranslateDeps {
   candidates(route: TranslateRoute): string[];
   accountFor(backend: AcpTranslateBackend, id: string): AcpAccountRef | null;
   cwd(): string;
+  purpose?: TextPurpose;
   /** 测试注入 */
   poolOptions?: AcpPoolBaseOptions;
 }
@@ -124,7 +132,7 @@ export class AcpTranslatePools {
     if (!p) {
       p = new AcpPool({
         ...this.deps.poolOptions,
-        flavor: translateFlavor(backend),
+        flavor: translateFlavor(backend, this.deps.purpose),
         heldAccountIds: () => (this.held?.backend === backend ? [this.held.accountId] : []),
       });
       this.pools.set(backend, p);
@@ -138,7 +146,7 @@ export class AcpTranslatePools {
     if (!bin) throw new Error(`没有安装 ${translateFlavor(backend).label} CLI`);
     const id = pickAccount(this.deps.candidates(route), opts?.exclude);
     const account = id ? this.deps.accountFor(backend, id) : null;
-    if (!account) throw new Error(`没有可用的 ${translateFlavor(backend).label} 账号（未登录或已停用）`);
+    if (!account) throw new NoTranslateAccountError(`没有可用的 ${translateFlavor(backend).label} 账号（未登录或已停用）`);
     const cwd = this.deps.cwd();
     fs.mkdirSync(cwd, { recursive: true });
     const pool = this.pool(backend);
@@ -155,7 +163,7 @@ export class AcpTranslatePools {
       if (!disposed) pool.prewarm(bin, cwd, account);
     }, 60_000);
     keep.unref?.();
-    const effort = LOWEST_EFFORT[backend];
+    const effort = opts?.effort ?? LOWEST_EFFORT[backend];
 
     const run = async (r: TranslateRun): Promise<TranslateRunResult> => {
       if (r.signal.aborted) throw new Error('已取消');
@@ -174,8 +182,8 @@ export class AcpTranslatePools {
           binPath: bin,
           account,
           cwd,
-          prompt: translateUserMessage(r.lang, r.text),
-          systemPrompt: translateSystemPromptHot(),
+          prompt: opts?.rawMessage ? r.text : translateUserMessage(r.lang, r.text),
+          systemPrompt: opts?.systemPrompt ?? translateSystemPromptHot(),
           defaults: { model: route.model, effort },
           signal: r.signal,
           onSession: (s) => (sid = s),

@@ -107,6 +107,7 @@ export interface CodexCompactOptions extends BackendCompactOptions {
 }
 
 export interface CodexPoolOptions {
+  textOnly?: boolean;
   spawn?: typeof nodeSpawn;
   kill?: (pid: number) => void;
   now?: () => number;
@@ -172,6 +173,7 @@ interface CwdPool {
 }
 
 interface Ctx {
+  textOnly: boolean;
   spawn: typeof nodeSpawn;
   kill: (pid: number) => void;
   killSync: (pid: number) => void;
@@ -220,6 +222,27 @@ export const TURN_SANDBOX: SandboxPolicy = { type: 'dangerFullAccess' };
  * （账号目录里的配置会被越写越长），每个委派目录都会留下一条。
  */
 const OPEN_SANDBOX: SandboxMode = 'read-only';
+const TEXT_ONLY_SANDBOX: SandboxPolicy = { type: 'readOnly', networkAccess: false };
+const TEXT_ONLY_UNSUPPORTED = '当前 Codex 版本不支持安全的文本模式，请升级';
+const TEXT_ONLY_CONFIG = {
+  'features.shell_tool': false,
+  'features.view_image': false,
+  web_search: 'disabled',
+  'features.apps': false,
+  'features.plugins': false,
+  'features.browser_use': false,
+  'features.computer_use': false,
+  'features.image_generation': false,
+  'features.hooks': false,
+  'features.multi_agent': false,
+  'features.multi_agent_v2.disable_native_tools': true,
+};
+
+function textOnlyProtocolError(error: unknown): unknown {
+  return isProtocolIncompatible(error) || (error instanceof RpcError && (error.code === -32600 || error.code === -32602))
+    ? new Error(`${TEXT_ONLY_UNSUPPORTED}：${errMsg(error)}`, { cause: error })
+    : error;
+}
 
 /** 同步的 MCP 作为线程级配置覆盖传入（每个线程各自起 MCP，不影响进程复用） */
 function mcpConfigParam(o: { mcpServers?: CodexRunOptions['mcpServers'] }): { config?: Record<string, unknown> } {
@@ -349,8 +372,9 @@ export class CodexProc {
   private deathError: Error | null = null;
   private exited = false;
   readonly notLoggedInMsg: string;
-  private readonly conn: JsonRpcConnection;
-  private readonly proc: ChildProcess;
+  private conn!: JsonRpcConnection;
+  private proc!: ChildProcess;
+  private restarting = false;
 
   constructor(
     readonly key: string,
@@ -371,7 +395,76 @@ export class CodexProc {
         ensureCodexHome(account.dir);
       } catch { /* spawn 之后由 codex 自己报错 */ }
     }
-    const spec = spawnSpec(info.execPath, [...codexAccountArgs(account.dir), ...codexDelegateFeatureArgs(getDelegateTuning()), ...codexBrowserCallerArgs(this.browserCaller), 'app-server', '--listen', 'stdio://']);
+    const featureArgs = ctx.textOnly
+      ? [
+          ...DELEGATE_FEATURE_ARGS,
+          ...Object.entries(TEXT_ONLY_CONFIG).flatMap(([key, value]) => ['-c', `${key}=${JSON.stringify(value)}`]),
+          ...(isWin ? ['-c', 'windows.sandbox="unelevated"'] : []),
+        ]
+      : [...codexDelegateFeatureArgs(getDelegateTuning()), ...codexBrowserCallerArgs(this.browserCaller)];
+    const args = [...codexAccountArgs(account.dir), ...featureArgs];
+    this.connect(info.execPath, cwd, args);
+    this.ready = this.initialize()
+      .then(async () => {
+        if (ctx.textOnly) {
+          const active = await this.enabledMcpServers(cwd);
+          if (active.length) {
+            // 覆盖表按字面量匹配服务名，包括名称中的点；空表无法清除继承的服务。
+            const servers = active.map((name) => `${JSON.stringify(name)}={ enabled=false }`).join(', ');
+            await this.closeBootstrapProcess();
+            if (this.dead) throw this.deathError;
+            this.connect(info.execPath, cwd, [...args, '-c', `mcp_servers={ ${servers} }`]);
+            await this.initialize();
+            if ((await this.enabledMcpServers(cwd)).length) throw new Error('无法关闭 Codex 文本模式继承的 MCP 服务');
+          }
+        }
+        this.initialized = true;
+      })
+      .catch((error) => {
+        const e = ctx.textOnly ? textOnlyProtocolError(error) : error;
+        this.shutdown(e instanceof Error ? e : new Error(String(e)));
+        throw e;
+      });
+    this.ready.catch(() => {});
+  }
+
+  private async initialize(): Promise<void> {
+    const response = await this.request<{ userAgent?: string }>('initialize', {
+      clientInfo: CLIENT_INFO,
+      capabilities: { experimentalApi: this.ctx.textOnly, requestAttestation: false },
+    });
+    if (this.ctx.textOnly) {
+      // 老版本可能忽略未知字段，不能仅凭 thread/start 返回成功判断 environments 已生效。
+      const version = typeof response?.userAgent === 'string' ? /^[^/]+\/(\d+\.\d+\.\d+)\s/.exec(response.userAgent)?.[1] : undefined;
+      if (!version || versionLess(version, '0.175.0')) throw new Error(TEXT_ONLY_UNSUPPORTED);
+    }
+    this.notify('initialized');
+  }
+
+  async enabledMcpServers(cwd: string): Promise<string[]> {
+    const { config } = await this.request<{ config?: { mcp_servers?: Record<string, { enabled?: boolean }> } }>('config/read', { cwd });
+    if (!config || typeof config !== 'object' || Array.isArray(config)) throw new Error('无法读取 Codex 文本模式的 MCP 配置');
+    const servers = config.mcp_servers;
+    if (servers === undefined) return [];
+    if (!servers || typeof servers !== 'object' || Array.isArray(servers)) throw new Error('无法读取 Codex 文本模式的 MCP 配置');
+    return Object.keys(servers).filter((name) => servers[name]?.enabled !== false);
+  }
+
+  private async closeBootstrapProcess(): Promise<void> {
+    this.restarting = true;
+    const proc = this.proc;
+    await new Promise<void>((resolve) => {
+      proc.once('close', resolve);
+      proc.stdin?.end();
+      if (proc.pid) this.ctx.kill(proc.pid);
+    });
+    this.restarting = false;
+    this.exited = false;
+  }
+
+  private connect(execPath: string, cwd: string, args: string[]): void {
+    const { ctx, account } = this;
+    const spec = spawnSpec(execPath, [...args, 'app-server', '--listen', 'stdio://']);
     try {
       this.proc = ctx.spawn(spec.command, spec.args, {
         cwd,
@@ -409,19 +502,8 @@ export class CodexProc {
     proc.on('close', (code) => {
       this.exited = true;
       const tail = this.conn.stderrTail;
-      this.shutdown(new Error(`委派进程退出（退出码 ${code}）${tail ? `\n${tail}` : ''}`), { unexpected: true });
+      if (!this.restarting) this.shutdown(new Error(`委派进程退出（退出码 ${code}）${tail ? `\n${tail}` : ''}`), { unexpected: true });
     });
-    this.ready = this.conn
-      .request('initialize', { clientInfo: CLIENT_INFO, capabilities: { experimentalApi: false, requestAttestation: false } })
-      .then(() => {
-        this.conn.notify('initialized');
-        this.initialized = true;
-      })
-      .catch((e) => {
-        this.shutdown(e instanceof Error ? e : new Error(String(e)));
-        throw e;
-      });
-    this.ready.catch(() => {});
   }
 
   /** 进程没了时回调一次（已经没了就立即回调）；返回注销函数 */
@@ -499,12 +581,12 @@ export class CodexProc {
     switch (method) {
       case SR.commandApproval:
       case SR.fileApproval:
-        return { decision: 'accept' };
+        return { decision: this.ctx.textOnly ? 'decline' : 'accept' };
       case SR.legacyExecApproval:
       case SR.legacyPatchApproval:
-        return { decision: 'approved' };
+        return { decision: this.ctx.textOnly ? 'denied' : 'approved' };
       case SR.permissionsApproval:
-        return { permissions: params?.permissions ?? {}, scope: 'turn' };
+        return { permissions: this.ctx.textOnly ? {} : params?.permissions ?? {}, scope: 'turn' };
       case SR.userInput: {
         const answers: Record<string, { answers: string[] }> = {};
         for (const q of Array.isArray(params?.questions) ? params.questions : []) {
@@ -595,6 +677,7 @@ export class CodexPool {
   private readonly maxPromptsPerProc: number;
   private readonly maxProcsPerCwd: number;
   private readonly baseEnv: NodeJS.ProcessEnv;
+  private readonly textOnly: boolean;
   /** (execPath + accountId) → 模型列表缓存（账号级，与工作区无关） */
   private readonly modelCache = new Map<string, DelegateModelList>();
   /** (execPath + accountId) → 模型 id → 支持的强度（用于把不支持的强度落到默认） */
@@ -625,6 +708,7 @@ export class CodexPool {
     this.maxPromptsPerProc = opts.maxPromptsPerProc ?? 4;
     this.maxProcsPerCwd = opts.maxProcsPerCwd ?? 3;
     this.baseEnv = opts.baseEnv ?? process.env;
+    this.textOnly = opts.textOnly ?? false;
   }
 
   // ── 协议不兼容标记 ──
@@ -691,6 +775,7 @@ export class CodexPool {
       now: this.now,
       requestTimeoutMs: this.requestTimeoutMs,
       baseEnv: this.baseEnv,
+      textOnly: this.textOnly,
       onRateLimits: this.onRateLimits,
       onGone: (gone) => {
         const idx = bucket.procs.indexOf(gone);
@@ -952,6 +1037,7 @@ export class CodexPool {
 
   async run(o: CodexRunOptions): Promise<BackendResult> {
     if (o.signal.aborted) throw cancelled();
+    if (this.textOnly && o.sessionId) throw new Error('Codex 文本模式不支持恢复会话');
     const account = o.account ?? defaultAccount();
     const authMsg = codexNotLoggedInMessage(account);
     let lease = await this.acquireSlot(o.execPath, o.cwd, account, o.signal, o.sessionId);
@@ -1050,9 +1136,9 @@ export class CodexPool {
         }
       }
     } catch (e) {
-      this.noteError(e);
+      if (!this.textOnly) this.noteError(e);
       if (e instanceof BackendError || (e instanceof Error && (e.message === '已取消' || e.message === authMsg))) throw e;
-      if (this.incompatible && isProtocolIncompatible(e)) throw new Error(this.incompatible);
+      if (!this.textOnly && this.incompatible && isProtocolIncompatible(e)) throw new Error(this.incompatible);
       if (tid) throw new BackendError(errMsg(e), tid, account.id);
       throw e instanceof Error ? e : new Error(String(e));
     } finally {
@@ -1095,6 +1181,11 @@ export class CodexPool {
   private async startThread(proc: CodexProc, o: CodexRunOptions, choice: Choice): Promise<string> {
     let res: ThreadOpenResult;
     try {
+      if (this.textOnly && (await proc.enabledMcpServers(o.cwd)).length) {
+        proc.draining = true;
+        throw new Error('无法关闭 Codex 文本模式继承的 MCP 服务');
+      }
+      if (this.textOnly && o.signal.aborted) throw cancelled();
       res = parseThreadOpen(
         await proc.request('thread/start', {
           cwd: o.cwd,
@@ -1104,12 +1195,14 @@ export class CodexPool {
           ...((o.developerInstructions ?? o.systemPrompt)
             ? { developerInstructions: o.developerInstructions ?? o.systemPrompt }
             : {}),
-          ...threadConfigParam(o, choice.model),
+          ...(this.textOnly
+            ? { ephemeral: true, environments: [], config: TEXT_ONLY_CONFIG }
+            : threadConfigParam(o, choice.model)),
         }, this.sessionTimeoutMs),
       );
     } catch (e) {
       if (CODEX_AUTH_RE.test(errMsg(e))) throw new Error(proc.notLoggedInMsg);
-      throw e;
+      throw this.textOnly ? textOnlyProtocolError(e) : e;
     }
     proc.setThread(res.threadId, {
       busy: true,
@@ -1127,6 +1220,7 @@ export class CodexPool {
     o: { cwd: string; mcpServers?: CodexRunOptions['mcpServers']; taskId?: string; parentSessionId?: string },
     choice: Choice,
   ): Promise<void> {
+    if (this.textOnly) throw new Error('Codex 文本模式不支持恢复会话');
     const state: ThreadState = { busy: true, lastUsed: this.now(), lastTotal: null };
     // 先占位（busy），避免同 id 并发时重复 resume；resume 期间的回放通知（tokenUsage）也要能被接收
     proc.setThread(id, state);
@@ -1162,7 +1256,7 @@ export class CodexPool {
     if (!state) throw new Error('会话已不在进程里');
     const tr = new CodexTurnTranslator({ threadId: tid, cwd: o.cwd, usageBaseline: state.lastTotal, notLoggedInMessage: proc.notLoggedInMsg });
     const usage = o.onUsage ? new CodexUsageAdapter({ threadId: tid, model: state.model ?? choice.model ?? null }) : null;
-    const sandboxPolicy = TURN_SANDBOX;
+    const sandboxPolicy = this.textOnly ? TEXT_ONLY_SANDBOX : TURN_SANDBOX;
 
     let gotFirst = false;
     let wdTimer: ReturnType<typeof setTimeout> | undefined;
@@ -1236,6 +1330,7 @@ export class CodexPool {
         cwd: o.cwd,
         approvalPolicy: 'never',
         sandboxPolicy,
+        ...(this.textOnly ? { environments: [] } : {}),
         ...(choice.model ? { model: choice.model } : {}),
         ...(choice.effort ? { effort: choice.effort } : {}),
       })
@@ -1266,7 +1361,7 @@ export class CodexPool {
         const e = first.e;
         const c = classify(e);
         if (c) return c;
-        throw e;
+        throw this.textOnly ? textOnlyProtocolError(e) : e;
       }
       // 取消或卡死：先 interrupt，再等 turn 收尾
       const turnId = await this.interrupt(proc, tid, tr, startP);
@@ -1357,6 +1452,7 @@ export class CodexPool {
    */
   async compact(o: CodexCompactOptions): Promise<BackendCompactResult> {
     if (o.signal.aborted) throw cancelled();
+    if (this.textOnly) return { ok: false, detail: 'Codex 文本模式不支持压缩会话' };
     const account = o.account ?? defaultAccount();
     const tid = o.sessionId;
     if (!tid) return { ok: false, detail: '缺少会话 id' };

@@ -6,7 +6,7 @@ import { simpleParser, type AddressObject } from 'mailparser';
 import type { ClaudeTranslateDeps } from '../translate/claudeRunner.js';
 import { formatHlc, type VaultService } from '../vault/index.js';
 import { copyMailSettings, HttpError, sanitizeMailSettings } from '../workspaces.js';
-import { MailAi } from './ai.js';
+import { MailAi, type MailAiOptions } from './ai.js';
 import { MailCache, matchesCategory } from './cache.js';
 import {
   ImapPool,
@@ -80,6 +80,9 @@ export interface MailServiceOptions extends ImapPoolOptions {
   ai?: MailAi | null;
   /** 模型整理依赖（未显式传 ai 时用于自动构造 MailAi） */
   aiDeps?: ClaudeTranslateDeps;
+  aiFactory?: MailAiOptions['factory'];
+  aiQuota?: MailAiOptions['quota'];
+  aiAccountKind?: MailAiOptions['accountKind'];
   /** 读写全局设置（state.json 的 mail 字段） */
   getSettings?: () => MailSettings;
   setSettings?: (patch: Partial<MailSettings>) => MailSettings;
@@ -233,11 +236,14 @@ export class MailService {
 
     if (this.opts.ai !== undefined) {
       this._ai = this.opts.ai;
-    } else if (this._cache && this.opts.aiDeps) {
+    } else if (this._cache && (this.opts.aiDeps || this.opts.aiFactory)) {
       this._ai = new MailAi({
         cache: this._cache,
         getConfig: () => this.getSettings().ai,
         claudeDeps: this.opts.aiDeps,
+        factory: this.opts.aiFactory,
+        quota: this.opts.aiQuota,
+        accountKind: this.opts.aiAccountKind,
         onNotice: this.opts.onNotice,
         now: this.now,
       });

@@ -7,8 +7,9 @@ import type { CachePoint, DelegateEffort, Effort, LedgerAccountKind, LedgerBacke
 import { createClaudeOneShot, runWithConcurrency } from '../evolve/triggerEval.js';
 import { cachePointToRequest, emitLedgerRequest } from '../ledger/collect/common.js';
 import { assetDir, readSkillAsset } from '../skillAssets.js';
-import { createClaudeRunner, type ClaudeTranslateDeps } from '../translate/claudeRunner.js';
-import type { TranslateRun } from '../translate/engine.js';
+import type { ClaudeTranslateDeps } from '../translate/claudeRunner.js';
+import { NoTranslateAccountError, type TranslateQuotaHooks, type TranslateRun, type TranslateRunner, type TranslateRunnerFactory } from '../translate/engine.js';
+import { fallbackKind } from '../translate/service.js';
 import type { CachedMessageRow, MailCache } from './cache.js';
 import type {
   MailAiConfig,
@@ -26,6 +27,7 @@ export const MAIL_NOTICE_MAX_AGE_MS = 24 * 60 * 60_000;
 const MAIL_AI_TIMEOUT_MS = 60_000;
 const MAIL_AI_THINKING_TIMEOUT_MS = 120_000;
 const PROMPT_CACHE_TTL_MS = 30_000;
+class MailAiTimeout extends Error {}
 
 const asClaudeEffort = (e: DelegateEffort | null | undefined): Effort | null =>
   e && EFFORTS.some((x) => x.id === e) ? (e as Effort) : null;
@@ -334,7 +336,7 @@ function recordMailUsage(
   point: CachePoint,
   meta: { backend: LedgerBackend; account?: string; accountKind?: LedgerAccountKind },
   now: () => number,
-  effort: Effort | null = null,
+  effort: DelegateEffort | null = null,
 ): void {
   try {
     if (!point.id) return;
@@ -343,7 +345,7 @@ function recordMailUsage(
       id: `mail:${point.id}`,
       at: point.at ?? now(),
       account: meta.account || 'default',
-      accountKind: meta.accountKind ?? 'subscription',
+      accountKind: meta.accountKind ?? fallbackKind(meta.backend),
       session: null,
       layer: 'mail',
       agent: null,
@@ -360,6 +362,9 @@ export interface MailAiOptions {
   cache: MailCache;
   getConfig: () => MailAiConfig;
   claudeDeps?: ClaudeTranslateDeps;
+  factory?: TranslateRunnerFactory;
+  quota?: TranslateQuotaHooks;
+  accountKind?: (backend: LedgerBackend, accountId: string) => LedgerAccountKind | null | undefined;
   /** 测试或自定义模型调用覆盖 */
   runModel?: (systemPrompt: string, userPrompt: string, signal: AbortSignal, route: MailAiRoute | null) => Promise<string>;
   onNotice?: (notice: MailNotice) => void;
@@ -372,6 +377,9 @@ export class MailAi {
   private readonly cache: MailCache;
   private readonly getConfig: () => MailAiConfig;
   private readonly claudeDeps: ClaudeTranslateDeps | null;
+  private readonly factory?: TranslateRunnerFactory;
+  private readonly quota?: TranslateQuotaHooks;
+  private readonly accountKind?: MailAiOptions['accountKind'];
   private readonly customRunModel: MailAiOptions['runModel'];
   private readonly onNotice?: (notice: MailNotice) => void;
   private readonly now: () => number;
@@ -386,6 +394,9 @@ export class MailAi {
     this.cache = opts.cache;
     this.getConfig = opts.getConfig;
     this.claudeDeps = opts.claudeDeps ?? null;
+    this.factory = opts.factory;
+    this.quota = opts.quota;
+    this.accountKind = opts.accountKind;
     this.customRunModel = opts.runModel;
     this.onNotice = opts.onNotice;
     this.now = opts.now ?? (() => Date.now());
@@ -485,7 +496,8 @@ export class MailAi {
     batch: Array<{ msg: CachedMessageRow; plainText: string }>,
     route: MailAiRoute | null,
   ): Promise<void> {
-    if (this.stopped || this.abortCtrl.signal.aborted) return;
+    const { signal } = this.abortCtrl;
+    if (this.stopped || signal.aborted) return;
 
     const payload = batch.map(({ msg, plainText }) => ({
       id: msg.id,
@@ -498,8 +510,9 @@ export class MailAi {
 
     let rawText: string;
     try {
-      rawText = await this.invokeModel(systemPrompt, userPrompt, this.abortCtrl.signal, route);
+      rawText = await this.invokeModel(systemPrompt, userPrompt, signal, route);
     } catch (err) {
+      if (signal.aborted) return;
       const errMsg = err instanceof Error ? err.message : String(err);
       const ts = this.now();
       for (const { msg, plainText } of batch) {
@@ -517,6 +530,7 @@ export class MailAi {
       }
       return;
     }
+    if (signal.aborted) return;
 
     const expectedIds = batch.map((b) => b.msg.id);
     const parsed = parseAiTriageResponse(rawText, expectedIds);
@@ -569,11 +583,8 @@ export class MailAi {
     if (this.customRunModel) {
       return this.customRunModel(systemPrompt, userPrompt, signal, route);
     }
-    if (!this.claudeDeps) {
-      throw new Error('未配置邮件整理模型依赖');
-    }
-
     if (!route) {
+      if (!this.claudeDeps) throw new Error('未配置邮件整理模型依赖');
       const onUsage: TranslateRun['onUsage'] = (point, meta) => {
         recordMailUsage(point, meta, this.now, null);
       };
@@ -581,27 +592,79 @@ export class MailAi {
       return oneShot(systemPrompt, userPrompt, signal);
     }
 
-    const effort = asClaudeEffort(route.effort);
-    const timeoutMs = effort && effort !== 'low' ? MAIL_AI_THINKING_TIMEOUT_MS : MAIL_AI_TIMEOUT_MS;
+    const factory = this.factory;
+    if (!factory) throw new Error('未配置邮件整理模型依赖');
+    const effort = route.backend === 'claude' ? asClaudeEffort(route.effort) : route.effort;
+    const timeoutMs = route.backend === 'claude' && (!effort || effort === 'low') ? MAIL_AI_TIMEOUT_MS : MAIL_AI_THINKING_TIMEOUT_MS;
+    const exclude: string[] = [];
+    let lastError: unknown;
+    for (;;) {
+      if (signal.aborted) throw new Error('已取消');
+      let runner: TranslateRunner;
+      try {
+        runner = factory.create(route, { exclude: [...exclude], systemPrompt, rawMessage: true, effort });
+      } catch (error) {
+        throw exclude.length && error instanceof NoTranslateAccountError ? lastError : error;
+      }
+      const accountId = runner.accountId;
+      let result: string;
+      try {
+        if (exclude.length && (!accountId || exclude.includes(accountId))) throw lastError;
+        result = await this.runAttempt(runner, userPrompt, signal, timeoutMs, effort);
+      } catch (error) {
+        if (signal.aborted || error instanceof MailAiTimeout || !accountId || exclude.includes(accountId)) throw error;
+        const message = error instanceof Error ? error.message : String(error);
+        let exhausted = false;
+        try {
+          exhausted = this.quota?.noteFailure(route.backend, accountId, route.model, message) != null;
+        } catch { /* 额度记忆失败时保留原始错误 */ }
+        if (!exhausted) throw error;
+        lastError = error;
+        exclude.push(accountId);
+        continue;
+      } finally {
+        runner.dispose();
+      }
+      if (accountId) {
+        try {
+          this.quota?.noteSuccess(route.backend, accountId, route.model);
+        } catch { /* 额度记忆失败不影响整理结果 */ }
+      }
+      return result;
+    }
+  }
+
+  private async runAttempt(
+    runner: TranslateRunner, userPrompt: string, signal: AbortSignal, timeoutMs: number, effort: DelegateEffort | null,
+  ): Promise<string> {
     const onUsage: TranslateRun['onUsage'] = (point, meta) => {
-      recordMailUsage(point, meta, this.now, effort);
+      const account = meta.account ?? runner.accountId;
+      try {
+        const accountKind = meta.accountKind ?? (account ? this.accountKind?.(meta.backend, account) : undefined);
+        recordMailUsage(point, { ...meta, account, accountKind: accountKind ?? undefined }, this.now, effort);
+      } catch { /* 用量只为记账 */ }
     };
-    const runner = createClaudeRunner(this.claudeDeps, route, { systemPrompt, rawMessage: true, effort });
     const ac = new AbortController();
-    const onAbort = () => ac.abort();
+    let rejectAttempt!: (error: Error) => void;
+    const interrupted = new Promise<never>((_, reject) => { rejectAttempt = reject; });
+    const interrupt = (error: Error) => {
+      rejectAttempt(error);
+      ac.abort();
+    };
+    const onAbort = () => interrupt(new Error('已取消'));
+    if (signal.aborted) throw new Error('已取消');
     signal.addEventListener('abort', onAbort, { once: true });
-    const timer = setTimeout(() => ac.abort(), timeoutMs);
+    const timer = setTimeout(() => interrupt(new MailAiTimeout('整理超时')), timeoutMs);
     try {
-      const res = await runner.run({
+      const res = await Promise.race([interrupted, runner.run({
         lang: 'zh',
         text: userPrompt,
         signal: ac.signal,
         onDelta: () => {},
         onUsage,
-      });
+      })]);
       return res.text;
     } finally {
-      runner.dispose();
       clearTimeout(timer);
       signal.removeEventListener('abort', onAbort);
     }

@@ -1,7 +1,15 @@
 // 邮件面板「设置」视图：后台同步间隔、远程图片、模型整理（开关 + 账号类型 / 模型 / 思考等级）。每项改完立即保存（POST /api/mail/settings 返回完整设置）。
 // Outlook 一律用 Cosyee 通用应用（client_id 由 remote/mail-oauth.json 下发），界面不提供覆盖；后端的 msClientId/msTenant 字段保留，仅供手工改配置排障。
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { backendForGroup, type DelegateAccountGroup, type MailAiRoute, type MailSettings, type SubagentRoute } from '@cosyee/shared';
+import {
+  MAIL_AI_BACKENDS,
+  backendForGroup,
+  type DelegateAccountGroup,
+  type DelegateBackendId,
+  type MailAiRoute,
+  type MailSettings,
+  type SubagentRoute,
+} from '@cosyee/shared';
 import { useSubagents } from '../../app/useSubagents';
 import { api } from '../../core/api';
 import { BrandIcon } from '../icons/BrandIcon';
@@ -12,9 +20,11 @@ import {
   brandOf,
   buildGroupMenuItems,
   buildRouteControls,
+  delegateCacheKey,
   groupMeta,
   resolveGroupDefaultAccountId,
   type ClaudeAccountModels,
+  type DelegateModelsEntry,
 } from '../context/routeControls';
 
 export interface MailSettingsViewProps {
@@ -88,6 +98,29 @@ export function MailSettingsView({ settings, onSave }: MailSettingsViewProps) {
       });
   }, []);
 
+  const [delegateModels, setDelegateModels] = useState<Record<string, DelegateModelsEntry>>({});
+  const delegateSeqs = useRef(new Map<string, number>());
+  const delegateLoaded = useRef(new Set<string>());
+
+  const loadDelegateModels = useCallback((backend: DelegateBackendId, accountId: string, refresh: boolean) => {
+    const key = delegateCacheKey(backend, accountId);
+    if (!refresh && delegateLoaded.current.has(key)) return;
+    const seq = (delegateSeqs.current.get(key) ?? 0) + 1;
+    delegateSeqs.current.set(key, seq);
+    const isCurrent = () => aliveRef.current && delegateSeqs.current.get(key) === seq;
+    setDelegateModels((prev) => ({ ...prev, [key]: { list: prev[key]?.list ?? null, error: null, loading: true } }));
+    api.delegateModels({ backend, account: accountId, refresh })
+      .then((list) => {
+        if (!isCurrent()) return;
+        delegateLoaded.current.add(key);
+        setDelegateModels((prev) => ({ ...prev, [key]: { list, error: null, loading: false } }));
+      })
+      .catch((e) => {
+        if (!isCurrent()) return;
+        setDelegateModels((prev) => ({ ...prev, [key]: { list: prev[key]?.list ?? null, error: errText(e), loading: false } }));
+      });
+  }, []);
+
   const save = async (key: string, patch: Partial<MailSettings>) => {
     setBusy(key);
     setErr(null);
@@ -108,9 +141,12 @@ export function MailSettingsView({ settings, onSave }: MailSettingsViewProps) {
     ? resolveGroupDefaultAccountId(subRoute.group, accounts, defaultAccounts)
     : undefined;
 
+  const backend = route?.backend;
   useEffect(() => {
-    if (defaultAccountId) loadClaudeModels(defaultAccountId, false);
-  }, [defaultAccountId, loadClaudeModels]);
+    if (!backend || !defaultAccountId) return;
+    if (backend === 'claude') loadClaudeModels(defaultAccountId, false);
+    else loadDelegateModels(backend, defaultAccountId, false);
+  }, [backend, defaultAccountId, loadClaudeModels, loadDelegateModels]);
 
   const setRoute = (next: MailAiRoute | null) => {
     void save('route', { ai: { ...settings.ai, route: next } });
@@ -131,7 +167,7 @@ export function MailSettingsView({ settings, onSave }: MailSettingsViewProps) {
       accounts,
       defaultAccounts,
       currentRoute: subRoute,
-      filterGroup: (g) => backendForGroup(g) === 'claude',
+      filterGroup: (g) => MAIL_AI_BACKENDS.includes(backendForGroup(g)),
       onSelect: (group: DelegateAccountGroup) => {
         if (route?.group === group) return;
         setRoute({ backend: backendForGroup(group), group, model: null, effort: null });
@@ -146,6 +182,8 @@ export function MailSettingsView({ settings, onSave }: MailSettingsViewProps) {
         onChangeRoute: (next) => setRoute(fromSubRoute(next)),
         claudeModels,
         onLoadClaudeModels: loadClaudeModels,
+        delegateModels,
+        onLoadDelegateModels: loadDelegateModels,
       })
     : null;
 
@@ -155,10 +193,14 @@ export function MailSettingsView({ settings, onSave }: MailSettingsViewProps) {
   ) ?? [];
   const modelLabel = controls ? (route?.model ? controls.modelLabel : '默认') : '';
 
-  const effortItems = controls?.effortItems.map((m) =>
-    'key' in m && m.key === 'ce:follow' ? { ...m, label: '不思考', note: '关闭思考，最快、省额度（默认）' } : m,
-  ) ?? [];
-  const effortLabel = controls ? (route?.effort ? controls.effortText : '不思考') : '';
+  // 不选强度时：Claude 关闭思考，其他后端用各自最低的一档（不是后端自己的默认强度）
+  const effortItems = controls?.effortItems.map((m) => {
+    if (!('key' in m)) return m;
+    if (m.key === 'ce:follow') return { ...m, label: '不思考', note: '关闭思考，最快、省额度（默认）' };
+    if (m.key === 'default') return { ...m, label: '最低', note: '用该类型最低的思考强度，最快、省额度（默认）' };
+    return m;
+  }) ?? [];
+  const effortLabel = controls ? (route?.effort ? controls.effortText : backend === 'claude' ? '不思考' : '最低') : '';
 
   const groupLabel = route ? groupMeta(route.group).label : '自动（Haiku，省额度）';
   const groupIcon = route ? <BrandIcon kind={brandOf(route.group)} size={14} /> : undefined;
@@ -244,7 +286,7 @@ export function MailSettingsView({ settings, onSave }: MailSettingsViewProps) {
           </div>
         )}
         <p className="cz-mail-set__hint">
-          只处理新到的邮件，每 10 封一批：分类、一句话摘要、提取验证码和金额日期，重要的弹出通知；广告和垃圾邮件归入「已过滤」。
+          额度用完时自动换同类型的其他账号。只处理新到的邮件，每 10 封一批：分类、一句话摘要、提取验证码和金额日期，重要的弹出通知；广告和垃圾邮件归入「已过滤」。
           关闭后仍会用本地规则识别验证码。提示词可在「自我优化」里调整。
         </p>
       </section>

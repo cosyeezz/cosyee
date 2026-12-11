@@ -56,7 +56,7 @@ function parseSource(v: unknown): ReplySource {
 }
 
 /** 翻译用量的账号计费类型：agy / codebuddy 订阅，dsh 按量，kirocli 走 Kiro 月额度，其余由 resolver 决定 */
-function fallbackKind(backend: LedgerBackend): LedgerAccountKind {
+export function fallbackKind(backend: LedgerBackend): LedgerAccountKind {
   if (backend === 'dsh' || backend === 'pi') return 'api';
   if (backend === 'kirocli') return 'kiro';
   return 'subscription';
@@ -205,7 +205,7 @@ export function routeFactory(byBackend: Partial<Record<TranslateRoute['backend']
   return {
     create(route, opts) {
       const make = byBackend[route.backend];
-      if (!make) throw new Error(`翻译暂不支持该账号类型（${route.group}）`);
+      if (!make) throw new Error(`暂不支持该账号类型（${route.group}）`);
       return make(route, opts);
     },
   };

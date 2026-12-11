@@ -9,6 +9,7 @@ import type { CachePoint } from '@cosyee/shared';
 import { dshAccountArgs } from '../accounts/dsh-env.js';
 import { DSH_ACCOUNT_META_FILE } from '../accounts/dsh-status.js';
 import type { Json } from '../transcript.js';
+import { translateFlavor } from '../translate/acpRunner.js';
 import type { AcpCompactContext } from './acpPool.js';
 import { compactDshSession, dshAcpFlavor } from './dshAcp.js';
 import {
@@ -20,10 +21,14 @@ import {
   DSH_DEFAULT_CONTEXT_WINDOW,
   DSH_PATCH_FILE,
   DSH_RESERVED_OUTPUT,
+  DSH_TEXT_ONLY_DISABLED_PLUGINS,
+  DSH_TEXT_ONLY_PATCH_FILE,
   computeDshCompactRatios,
   renderDshCompactPatch,
+  renderDshTextOnlyPatch,
   writeDshCompactPatch,
   writeDshPatch,
+  writeDshTextOnlyPatch,
 } from './dshPatch.js';
 
 let tmp: string;
@@ -32,6 +37,24 @@ beforeEach(() => {
 });
 afterEach(() => {
   fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+it('dsh 文本覆盖层关闭全套工具，委派继续使用原参数和补丁', () => {
+  const account = { id: 'a', dir: tmp };
+  const delegate = ['--profile', 'acp', '--patch', path.join(tmp, DSH_PATCH_FILE)];
+  expect(dshAcpFlavor.spawnArgs?.(account)).toEqual(delegate);
+  const original = fs.readFileSync(delegate[3]!, 'utf8');
+  const textOnly = path.join(tmp, DSH_TEXT_ONLY_PATCH_FILE);
+  expect(translateFlavor('dsh').spawnArgs?.(account)).toEqual([...delegate, '--patch', textOnly]);
+  expect(writeDshTextOnlyPatch(tmp)).toBe(textOnly);
+  const patch = fs.readFileSync(textOnly, 'utf8');
+  expect(patch).toBe(renderDshTextOnlyPatch());
+  expect(patch.match(/^- id: .+\n  disabled: true$/gm)).toEqual(
+    DSH_TEXT_ONLY_DISABLED_PLUGINS.map((id) => `- id: ${id}\n  disabled: true`),
+  );
+  expect(DSH_TEXT_ONLY_DISABLED_PLUGINS).toHaveLength(31);
+  expect(dshAcpFlavor.spawnArgs?.(account)).toEqual(delegate);
+  expect(fs.readFileSync(delegate[3]!, 'utf8')).toBe(original);
 });
 
 interface RpcRequestMsg {
