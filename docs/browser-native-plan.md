@@ -63,6 +63,40 @@
 - 仍需处理：P1.1-P1.3（应用内面板保留哪些内容取决于呈现方式）、P2.5（控制通道改成常驻 CDP 连接）、P3.2（如果不再覆盖 UA 则自然消失）、P3.6、P3.7、P3.8。
 - 新问题：远程客户端怎么看到、怎么操作；Chrome 窗口与应用窗口的关系；用户手动操作与 agent 操作抢同一个页面；抓取元素功能的交互入口。
 
+## 可行性实测（2026-12-10，Chrome 158.0.8127.108，Windows 11）
+
+脚本和原始数据在 `C:/Users/dane/AppData/Local/Temp/cosyee-spike/{offscreen,embed}/`，均在仓库外。测试环境：单块屏幕 1920×1018，96 DPI，系统文字缩放 110%（页面 dpr=1.1），150% 物理缩放未能复现。全程 navigator.webdriver 为 false。
+
+### 屏幕外后台运行：可行
+
+- 启动参数 `--window-position` 直接放到屏幕外：启动过程在屏幕上出现 0 次；1s、5s、60s 后都没被拉回。Browser.setWindowBounds 和 SetWindowPos 两种方式同样稳定。
+- 页面状态：放在屏幕外时 visibilityState=visible，rAF 约 33 次/秒，setInterval 不降频，截图正常。对照组中，最小化和 SW_HIDE 都会变成 hidden、rAF=0、截图 5s 超时，所以不能用这两种方式隐藏。
+- AI 输入：CDP 点击、insertText、按键、滚轮的事件都是 isTrusted=true；前台窗口和鼠标光标都没有变化。Emulation.setFocusEmulationEnabled 之后 document.hasFocus()=true，且不抢前台。
+- 任务栏：单独设 WS_EX_TOOLWINDOW 去不掉任务栏图标；ITaskbarList::DeleteTab 能完全去掉，导航、新开标签之后也不会回来。Alt+Tab 隐藏需要 WS_EX_TOOLWINDOW，尚未人工确认。
+- 露出点：
+  - 带 features 的 window.open 新窗口，在 targetCreated 后立即 setWindowBounds 移走，屏幕上闪现 ≤15ms（1 帧）。用 JS 改坐标无效，Chrome 会把坐标限制回屏幕内。不带 features 的会作为新标签打开，0 闪现。
+  - 权限气泡（如地理位置）默认会弹到主屏上；加 `--deny-permission-prompts` 后不再弹出，需要权限时用 CDP 授予。
+  - 文件上传（setInterceptFileChooserDialog + setFileInputFiles）、alert/confirm、window.print 都不会在屏幕上出现窗口。
+- 稳定性：屏幕外运行 2 分钟，13 次点击和截图全部正常。
+- 坐标：CDP 和启动参数使用 DIP，Win32 使用物理像素；计算屏幕外位置时要按所有屏幕中最大的缩放比留出余量。
+
+### 嵌入宿主窗口：可行，推荐 SetParent
+
+- 宿主：自写的 WinForms 窗口，Per-Monitor V2 DPI 感知，与 Tauri 一致。
+- SetParent（改为 WS_CHILD）和 owned window 两种方式都能用。推荐 SetParent，理由：移动和最小化由系统自动跟随，自动按面板裁剪，PrintWindow 能截到画面；owned 方式需要自己同步位置和 Z 序，快速拖动会滞后。
+- 以下 SendInput 真实输入测试全部通过：点击、英文输入、滚轮、宿主文本框与 Chrome 之间来回切换焦点、右键菜单、select 下拉、Ctrl+F、Ctrl+滚轮缩放、移动、改大小、最小化后还原、连续 2 分钟导航和输入。
+- 从宿主拆回到屏幕外后台，再嵌回宿主，重复 2 轮，CDP 点击和截图都正常。
+- 坑：
+  - Chrome 自己画的 `- □ ×` 按钮去不掉，误点 × 会关掉浏览器。
+  - Ctrl+N、window.open、把标签拖出来，都会生成独立的顶层窗口，跑到宿主外面。
+  - SetParent 之后页面读到的 outerWidth 和 screenX 为 0。
+  - 按类名查找窗口会误抓气泡窗口，必须同时按样式和尺寸过滤。
+- `--app=URL` 模式：没有标签栏和地址栏，只剩 38px 标题栏；普通模式顶部占 101px。
+- 尚未验证：
+  - 中文输入法候选框位置、拖动时是否有拖影，需要人工确认，脚本是 `embed/manual-e9.ps1`。
+  - 150% 物理缩放屏的清晰度。
+  - 放进真实 Tauri（WebView2）窗口后：应用自己的弹层能否盖住浏览器面板（airspace 问题）、WebView2 与 Chrome 之间的焦点切换。
+
 ## 待讨论议题（逐项定）
 
 1. 呈现方式：Chrome 用独立窗口，还是嵌进应用面板。
