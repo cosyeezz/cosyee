@@ -92,14 +92,14 @@ it('按 cc 格式落盘，按原生线程续接且不重复导入历史', async 
   })]);
   const file = new TranscriptStore(engine.sessionId, cwd).file;
   const rows = read(file);
-  expect(rows.map(r => r.type)).toEqual(['user', 'system', 'assistant', 'assistant', 'assistant', 'user', 'assistant', 'result']);
+  expect(rows.map(r => r.type)).toEqual(['user', 'assistant', 'assistant', 'assistant', 'user', 'assistant']);
   expect(rows[0]).toMatchObject({ uuid: 'first', message: { content: 'hello' } });
-  expect(rows[1]).toMatchObject({ subtype: 'init', model: config.model });
-  expect(rows[2].message.content[0].type).toBe('thinking');
-  expect(rows[3].message.content[0].text).toBe('answer');
-  expect(rows[4].message.content[0]).toMatchObject({ type: 'tool_use', name: 'Bash', id: 'cmd', input: { command: 'echo ok' } });
-  expect(rows[5].message.content[0]).toMatchObject({ type: 'tool_result', tool_use_id: 'cmd', content: 'ok' });
-  expect(rows[7]).toMatchObject({ subtype: 'success', result: 'done', modelUsage: {
+  expect(events.find(e => e.subtype === 'init')).toMatchObject({ subtype: 'init', model: config.model });
+  expect(rows[1].message.content[0].type).toBe('thinking');
+  expect(rows[2].message.content[0].text).toBe('answer');
+  expect(rows[3].message.content[0]).toMatchObject({ type: 'tool_use', name: 'Bash', id: 'cmd', input: { command: 'echo ok' } });
+  expect(rows[4].message.content[0]).toMatchObject({ type: 'tool_result', tool_use_id: 'cmd', content: 'ok' });
+  expect(events.find(e => e.type === 'result')).toMatchObject({ subtype: 'success', result: 'done', modelUsage: {
     [config.model]: { inputTokens: 70, cacheReadInputTokens: 30, cacheCreationInputTokens: 0, outputTokens: 20 },
   } });
   await close();
@@ -129,7 +129,7 @@ it('只运行委派子代理，initInfo 与主会话初始化事件列出相同�
   engine.send('hello', config);
   await idle();
   expect(events.find(e => e.subtype === 'init')).toMatchObject(info);
-  expect(read(engine['store'].file).find(e => e.subtype === 'init')).toMatchObject(info);
+  expect(read(engine['store'].file).some(e => e.subtype === 'init' || e.type === 'result')).toBe(false);
 });
 
 it('打断走 turn/interrupt 并收尾', async () => {

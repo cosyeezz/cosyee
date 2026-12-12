@@ -87,7 +87,7 @@ export class CodexEngine extends EngineCore implements MainEngine {
     const settings = options.flagSettings?.() as Json | undefined;
     this.liveDisabled = settings?.permissions?.deny ?? [];
     this.threadId = extra.nativeId;
-    this.store = new TranscriptStore(this.sessionId, this.cwd, true);
+    this.store = new TranscriptStore(this.sessionId, this.cwd);
     this.shaper = new CcShaper({ sessionId: this.sessionId, cwd: this.cwd, source: 'codex', model: this.config.model });
   }
 
