@@ -1,4 +1,4 @@
 - 代理页签：主会话和委派隔离、移交与归还、权限、`tabs list/give/take/view`、弹窗归属、ACP/Codex 清理 → children.md
 - 浏览器进程托管与状态接管：服务端直管真实 Chrome 进程、`<dataDir>/chrome/<profileId>.json` 持久化、服务重启按 PID 与 `/json/version` 自动接管、`display`/`owner` 状态管理与空闲关闭 → native-chrome.md
-- CDP 中转与推流：在途命令、按页暂停、`cosyee_tabs`、会话上下文、原生 UI 接管、文件上传与本机抓取 → native-chrome.md
+- CDP 中转与推流：在途命令、按页签调出窗口、按页暂停、`cosyee_tabs`、会话上下文、原生 UI 接管、文件上传与本机抓取 → native-chrome.md
 - 登录态保持与自动续期：`Preferences` 原子写 `restore_on_startup=1` 与关闭前清理非主窗口、`KeepLoginService` 后台标签定时续期/掉线判定/风控退避/去重通知与邮箱同步、`/api/browser/keep-login*` → keep-login.md
