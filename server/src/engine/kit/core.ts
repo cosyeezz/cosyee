@@ -485,14 +485,48 @@ export class EngineCore {
     }
   }
 
+  private intentExpire(id: string): void {
+    this.resolveIntent(id, { outcome: 'timeout' });
+  }
+
+  private planExpire(id: string): void {
+    if (!this.waiters.has(id)) return;
+    const cur = this.prompts.find(x => x.id === id);
+    if (cur?.kind !== 'plan' || cur.stale) return;
+    this.hooks.onPlanAutoApproved?.(id, cur.toolUseId);
+    if (this.reply(id, { kind: 'approve' })) this.hooks.onMode?.('auto');
+  }
+
+  retimePrompt(id: string, seconds: number): boolean {
+    if (!Number.isInteger(seconds) || (seconds !== 0 && (seconds < 10 || seconds > 1800))) return false;
+    const idx = this.prompts.findIndex(p => p.id === id);
+    const cur = this.prompts[idx];
+    if (cur?.kind !== 'intent' && (cur?.kind !== 'plan' || cur.stale)) return false;
+
+    const cardHeld = this.promptCountdowns.get(id)?.cardHeld ?? false;
+    const onExpire = cur.kind === 'intent' ? () => this.intentExpire(id) : () => this.planExpire(id);
+    const countdown = this.startPromptCountdown(id, seconds, onExpire, cardHeld);
+    const { remainingMs: _drop, ...rest } = cur;
+    const next = this.prompts.slice();
+    next[idx] = { ...rest, ...countdown };
+    this.prompts = next;
+    this.notifyPrompts();
+    return true;
+  }
+
   private startPromptCountdown(
     id: string,
     seconds: number,
     onExpire: () => void,
-  ): { seconds: number; deadline: number | null; held: boolean; paused: boolean } {
+    cardHeld = false,
+  ): { remainingMs?: number; seconds: number; deadline: number | null; held: boolean; paused: boolean } {
     this.clearPromptCountdown(id);
     if (seconds <= 0) return { seconds: 0, deadline: null, held: false, paused: false };
     const ms = seconds * 1000;
+    if (cardHeld) {
+      this.promptCountdowns.set(id, { timer: null, remainingMs: ms, deadline: null, cardHeld, paused: false, onExpire });
+      return { seconds, deadline: null, held: true, paused: false, remainingMs: ms };
+    }
     const deadline = this.now() + ms;
     const timer = setTimeout(() => {
       const cur = this.promptCountdowns.get(id);
@@ -575,9 +609,7 @@ export class EngineCore {
     if (card.kind === 'intent') {
       const understanding = card.understanding.trim();
       if (!understanding) throw new Error('understanding 不能为空');
-      const { seconds, deadline, held } = this.startPromptCountdown(id, settings.intentSeconds, () => {
-        this.resolveIntent(id, { outcome: 'timeout' });
-      });
+      const { seconds, deadline, held } = this.startPromptCountdown(id, settings.intentSeconds, () => this.intentExpire(id));
       prompt = { kind: 'intent', id, ...(toolUseId ? { toolUseId } : {}), at, understanding, seconds, deadline, held };
     } else {
       const input = { ...card.input };
@@ -586,11 +618,7 @@ export class EngineCore {
         if (!questions.length) throw new Error('questions 不能为空');
         prompt = { kind: 'question', id, toolUseId, questions, at };
       } else {
-        const countdown = settings.planSeconds > 0 ? this.startPromptCountdown(id, settings.planSeconds, () => {
-          if (!this.waiters.has(id)) return;
-          this.hooks.onPlanAutoApproved?.(id, toolUseId);
-          if (this.reply(id, { kind: 'approve' })) this.hooks.onMode?.('auto');
-        }) : {};
+        const countdown = settings.planSeconds > 0 ? this.startPromptCountdown(id, settings.planSeconds, () => this.planExpire(id)) : {};
         const { plan, planFilePath } = card.input;
         prompt = { kind: 'plan', id, toolUseId, plan, planFilePath, at, ...countdown };
       }

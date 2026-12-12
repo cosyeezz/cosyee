@@ -1584,6 +1584,11 @@ export class Manager {
             this.runners.get(msg.sessionId)?.holdPrompt(msg.id, msg.hold, msg.manual === true);
           }
           break;
+        case 'prompt.retime':
+          this.requireId(msg.sessionId);
+          if (typeof msg.id !== 'string' || !msg.id) throw new Error('请求 id 不合法');
+          this.runners.get(msg.sessionId)?.retimePrompt(msg.id, msg.seconds);
+          break;
         case 'delegate.stop':
           this.requireId(msg.sessionId);
           if (typeof msg.toolUseId !== 'string' || !msg.toolUseId) throw new Error('toolUseId 不合法');

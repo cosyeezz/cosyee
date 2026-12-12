@@ -112,6 +112,7 @@ export interface MainEngine {
   promptItems(): PendingPrompt[];
   reply(id: string, reply: PromptReply): boolean;
   holdPrompt(id: string, hold: boolean, manual?: boolean): boolean;
+  retimePrompt(id: string, seconds: number): boolean;
   addPendingNote(note: string): void;
 
   // 排空 / 重启

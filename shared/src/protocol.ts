@@ -2834,6 +2834,8 @@ export type ClientMsg =
   | { t: 'prompt.reply'; sessionId: string; id: string; reply: PromptReply; reqId?: string }
   /** 暂停或恢复待处理请求（意图确认卡 / 计划卡 / 压缩卡）的倒计时；manual=true 表示用户手动暂停/继续 */
   | { t: 'prompt.hold'; sessionId: string; id: string; hold: boolean; manual?: boolean }
+  /** 把待处理 intent/plan 卡的倒计时改成 seconds 并从头计时，0 = 不自动。 */
+  | { t: 'prompt.retime'; sessionId: string; id: string; seconds: number }
   /** 停止一个委派任务（toolUseId = DelegateJobInfo.toolUseId）。前台任务的工具调用返回「用户已停止」 */
   | { t: 'delegate.stop'; sessionId: string; toolUseId: string }
   /** 给委派任务追加消息：steer=打断当前 prompt 立即带上这条重新执行（缺省）；queue=当前 prompt 结束后再执行 */

@@ -24,7 +24,7 @@ import { buildSttContext } from '../core/speech/sttStream';
 import { CallBar } from '../ui/call/CallBar';
 import { applyServerMode, resolveSessionConfig } from '../core/sessionConfig';
 import { createPromptReplyTracker } from '../core/promptReply';
-import { wantPromptAutoHold } from '../ui/prompt/PromptBar';
+import { type InlinePrompt, wantPromptAutoHold } from '../ui/prompt/PromptBar';
 import { addQuote, type QuoteReply } from '../core/quote';
 import { uuid } from '../core/browser';
 import { readLayout, saveLayout } from '../core/layoutPrefs';
@@ -1972,6 +1972,16 @@ export function MainApp() {
     if (!sel) return;
     socket.send({ t: 'prompt.hold', sessionId: sel.id, id, hold: paused, manual: true });
   }, [sel]);
+  // 操作条上改倒计时时长：先存全局（以后的卡都用它），再让当前卡按新秒数从头计时
+  const onPromptRetime = useCallback((prompt: InlinePrompt, seconds: number) => {
+    if (!sel) return;
+    const sessionId = sel.id;
+    const patch = prompt.kind === 'intent' ? { intentSeconds: seconds } : { planSeconds: seconds };
+    api.setPromptCountdown(patch).then(
+      () => socket.send({ t: 'prompt.retime', sessionId, id: prompt.id, seconds }),
+      (e: unknown) => console.warn('保存倒计时时长失败', e),
+    );
+  }, [sel]);
   const onSend = useCallback((text: string, _attachments: Attachment[], mode?: QueueMode, replyTo?: ReplySource[]) => {
     if (reviewPlanId && sel) {
       const feedback = text.trim();
@@ -3441,6 +3451,7 @@ export function MainApp() {
                 accountMenu={acctUi.planAccounts}
                 onSwitchApprove={onPlanSwitchApprove}
                 onCardHold={setPromptCardHold}
+                onRetime={onPromptRetime}
               />
             )}
             <PromptPanel

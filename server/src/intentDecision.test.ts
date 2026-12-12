@@ -492,6 +492,62 @@ describe('Runner：confirm_intent / record_decision / 计划卡倒计时 / Enter
     }
   });
 
+  it('retimePrompt 重置意图卡、关闭计时后重新启动并超时', async () => {
+    vi.useFakeTimers();
+    const { r, writes, stateDir } = makeRunner({ countdown: () => ({ intentSeconds: 20, planSeconds: 0 }) });
+    try {
+      callMcpTool(r, 'retime', 'confirm_intent', { understanding: '测试' }, 'tu');
+      await flushMicrotasks();
+      const { id } = r.promptItems()[0]!;
+      for (const seconds of [5, 2000, 1.5, 10.5]) expect(r.retimePrompt(id, seconds)).toBe(false);
+      r.holdPrompt(id, true, true);
+      expect(r.retimePrompt(id, 15)).toBe(true);
+      expect(r.promptItems()[0]).toMatchObject({ seconds: 15, deadline: Date.now() + 15_000, paused: false, held: false });
+      r.holdPrompt(id, true);
+      r.holdPrompt(id, true, true);
+      expect(r.retimePrompt(id, 12)).toBe(true);
+      expect(r.promptItems()[0]).toMatchObject({ remainingMs: 12_000, deadline: null, held: true, paused: false });
+      vi.advanceTimersByTime(20_000);
+      r.holdPrompt(id, false);
+      expect(r.retimePrompt(id, 0)).toBe(true);
+      vi.advanceTimersByTime(20_000);
+      expect(r.promptItems()[0]).toMatchObject({ seconds: 0, deadline: null, held: false, paused: false });
+      expect(r.promptItems()[0]).not.toHaveProperty('remainingMs');
+      expect(r.retimePrompt(id, 10)).toBe(true);
+      vi.advanceTimersByTime(9999);
+      expect(r.promptItems()).toHaveLength(1);
+      vi.advanceTimersByTime(1);
+      expect(r.retimePrompt(id, 10)).toBe(false);
+      await flushMicrotasks();
+      expect(mcpResultOf(writes, 'retime')?.content?.[0]?.text).toMatch(/^timeout/);
+    } finally {
+      r.shutdown();
+      fs.rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
+
+  it('retimePrompt 让原本不计时的计划卡到点自动批准', () => {
+    vi.useFakeTimers();
+    const { r, log, writes, stateDir } = makeRunner({ countdown: () => ({ intentSeconds: 0, planSeconds: 0 }) });
+    try {
+      r.handleMessage({
+        type: 'control_request',
+        request_id: 'p',
+        request: { subtype: 'can_use_tool', tool_name: 'ExitPlanMode', tool_use_id: 'tu', input: { plan: '步骤' } },
+      });
+      expect(r.retimePrompt('p', 10)).toBe(true);
+      vi.advanceTimersByTime(9999);
+      expect(log.planAutoApproved).toHaveLength(0);
+      vi.advanceTimersByTime(1);
+      expect(log.planAutoApproved).toEqual([{ promptId: 'p', toolUseId: 'tu' }]);
+      expect(writes.find(w => w.response?.request_id === 'p')?.response?.response?.behavior).toBe('allow');
+      expect(log.modes).toContain('auto');
+    } finally {
+      r.shutdown();
+      fs.rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
+
   it('计划卡倒计时：到点自动 approve，支持 hold 暂停/恢复', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(50_000);

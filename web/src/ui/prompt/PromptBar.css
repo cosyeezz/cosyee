@@ -73,6 +73,13 @@
   text-overflow: ellipsis;
 }
 .cz-prompt-bar__more-btn { display: none; }
+.cz-prompt-bar__span { gap: var(--sp-1); color: var(--text-2); font-variant-numeric: tabular-nums; }
+.cz-prompt-bar__span-menu { min-width: 160px; }
+.cz-prompt-bar__span-head {
+  padding: var(--sp-1) var(--sp-3);
+  font-size: var(--fs-xs);
+  color: var(--text-3);
+}
 
 .cz-prompt-bar__error {
   flex: 1 1 100%;

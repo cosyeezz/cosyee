@@ -126,6 +126,45 @@ describe('EngineCore', () => {
     expect(hooks.onEvent).toHaveBeenCalledTimes(1);
   });
 
+  it('retimePrompt 重置意图卡、关闭计时后重新启动并超时', async () => {
+    vi.useFakeTimers();
+    const { core } = setup({ engine: 'pi', promptCountdown: () => ({ intentSeconds: 20, planSeconds: 0 }) });
+    const id = 'i';
+    const result = core.openCard({ kind: 'intent', id, understanding: 'test' });
+    for (const seconds of [5, 2000, 1.5, 10.5]) expect(core.retimePrompt(id, seconds)).toBe(false);
+    core.holdPrompt(id, true, true);
+    expect(core.retimePrompt(id, 15)).toBe(true);
+    expect(core.promptItems()[0]).toMatchObject({ seconds: 15, deadline: Date.now() + 15_000, paused: false, held: false });
+    core.holdPrompt(id, true);
+    core.holdPrompt(id, true, true);
+    expect(core.retimePrompt(id, 12)).toBe(true);
+    expect(core.promptItems()[0]).toMatchObject({ remainingMs: 12_000, deadline: null, held: true, paused: false });
+    vi.advanceTimersByTime(20_000);
+    core.holdPrompt(id, false);
+    expect(core.retimePrompt(id, 0)).toBe(true);
+    vi.advanceTimersByTime(20_000);
+    expect(core.promptItems()[0]).toMatchObject({ seconds: 0, deadline: null, held: false, paused: false });
+    expect(core.promptItems()[0]).not.toHaveProperty('remainingMs');
+    expect(core.retimePrompt(id, 10)).toBe(true);
+    vi.advanceTimersByTime(9999);
+    expect(core.promptItems()).toHaveLength(1);
+    vi.advanceTimersByTime(1);
+    expect(core.retimePrompt(id, 10)).toBe(false);
+    expect(await result).toEqual({ outcome: 'timeout' });
+  });
+
+  it('retimePrompt 让原本不计时的计划卡到点自动批准', async () => {
+    vi.useFakeTimers();
+    const { core, hooks } = setup({ promptCountdown: () => ({ intentSeconds: 0, planSeconds: 0 }) });
+    const result = core.openCard({ kind: 'plan', id: 'p', input: { plan: 'go' } });
+    expect(core.retimePrompt('p', 10)).toBe(true);
+    vi.advanceTimersByTime(9999);
+    expect(core.promptItems()).toHaveLength(1);
+    vi.advanceTimersByTime(1);
+    expect(await result).toMatchObject({ behavior: 'allow' });
+    expect(hooks.onMode).toHaveBeenCalledWith('auto');
+  });
+
   it('pi 阻塞等待意图卡，手动暂停与卡内 hold 独立', async () => {
     vi.useFakeTimers();
     const { core } = setup({ engine: 'pi', promptCountdown: () => ({ intentSeconds: 10, planSeconds: 0 }) });
