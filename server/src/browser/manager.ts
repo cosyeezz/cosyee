@@ -476,7 +476,8 @@ export class BrowserSession {
     this.chrome.onDisplayChange((d) => {
       this.broadcastState();
       void this.cast.syncFileIntercept();
-      if (d === 'front' || d === 'closed') {
+      if (d === 'closed') {
+        void this.cast.setViewportOverride(null);
         this.cancelPanelFollowTimer();
       } else if (this.panelSize && this.cast.fullViewerCount() > 0) {
         this.schedulePanelFollow();
@@ -769,8 +770,7 @@ export class BrowserSession {
   }
 
   private canFollowPanel(): boolean {
-    const d = this.chrome.display();
-    return d === 'hidden' || d === 'normal' || d === 'headless';
+    return this.chrome.display() !== 'closed';
   }
 
   private cancelPanelFollowTimer(): void {
@@ -797,28 +797,33 @@ export class BrowserSession {
     this.panelSizeTimer.unref?.();
   }
 
-  private async applyPanelSize(): Promise<void> {
+  private async applyPanelSize(calibration?: { width: number; height: number }): Promise<void> {
     const target = this.panelSize;
     if (!target || this.cast.fullViewerCount() === 0 || !this.canFollowPanel() || !this.chrome.running()) return;
     const viewing = this.viewingTargetId();
-    await this.chrome.followViewport(target.width, target.height, this.cast.lastFrameViewport(), viewing ?? undefined).catch(() => {});
+    // 模拟帧无法用于推算真实窗口边框，解除模拟后用下一帧校准。
+    const inner = this.cast.hasViewportOverride() ? null : calibration ?? this.cast.lastFrameViewport();
+    const result = await this.chrome.followViewport(target.width, target.height, inner, viewing ?? undefined).catch(() => null);
+    if (!result) return;
     if (this.panelSize === target && this.viewingTargetId() === viewing && this.canFollowPanel() && this.cast.fullViewerCount() > 0) {
-      this.pendingCalibrate = { width: target.width, height: target.height };
+      this.pendingCalibrate = !calibration && !result.clamped ? target : null;
+      await this.cast.setViewportOverride(result.clamped ? target : null);
     }
   }
 
   private onFrameViewport(vw: number, vh: number): void {
     const target = this.pendingCalibrate;
-    if (!target) return;
+    if (!target || this.cast.hasViewportOverride()) return;
     this.pendingCalibrate = null;
     if (this.cast.fullViewerCount() === 0 || !this.canFollowPanel() || !this.chrome.running()) return;
     if (Math.abs(vw - target.width) <= 2 && Math.abs(vh - target.height) <= 2) return;
-    void this.chrome.followViewport(target.width, target.height, { width: vw, height: vh }, this.viewingTargetId() ?? undefined).catch(() => {});
+    void this.applyPanelSize({ width: vw, height: vh });
   }
 
   private onPanelGone(): void {
     this.panelSize = null;
     this.cancelPanelFollowTimer();
+    void this.cast.setViewportOverride(null);
     void this.chrome.stopFollow().catch(() => {});
   }
 
@@ -832,7 +837,6 @@ export class BrowserSession {
     }
     return this.serial(async () => {
       if (action === 'front') {
-        this.cancelPanelFollowTimer();
         await this.ensureStarted();
         if (targetId && !(await this.readPageTargets()).some((t) => t.targetId === targetId)) {
           throw new HttpError(404, '标签页不存在');
@@ -841,9 +845,9 @@ export class BrowserSession {
         await this.chrome.front(this.opts.helper ? targetId ?? this.viewingTargetId() ?? undefined : undefined);
       } else {
         if (this.chrome.running()) await this.chrome.hide();
-        if (this.panelSize && this.cast.fullViewerCount() > 0 && this.canFollowPanel()) {
-          this.schedulePanelFollow();
-        }
+      }
+      if (this.panelSize && this.cast.fullViewerCount() > 0 && this.canFollowPanel()) {
+        this.schedulePanelFollow();
       }
       this.broadcastState();
       await this.cast.syncFileIntercept();
@@ -1296,7 +1300,8 @@ export class BrowserSession {
       const front = Boolean(this.opts.helper) && this.chrome.display() === 'front';
       if (front) {
         await this.chrome.front(targetId);
-      } else if (previous !== targetId && this.panelSize && this.cast.fullViewerCount() > 0 && this.canFollowPanel()) {
+      }
+      if ((front || previous !== targetId) && this.panelSize && this.cast.fullViewerCount() > 0 && this.canFollowPanel()) {
         this.pendingCalibrate = null;
         this.schedulePanelFollow();
       }
@@ -2043,6 +2048,7 @@ export class BrowserSession {
     this.pickPrevDisplay = null;
     this.cancelPanelFollowTimer();
     this.cancelWindowSync();
+    await this.cast.setViewportOverride(null);
     if (!opts?.keepClients) this.panelSize = null;
     this.stopChildPoll();
 

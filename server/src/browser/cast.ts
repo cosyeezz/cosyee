@@ -211,6 +211,7 @@ export class Cast {
   private cdpUnsubs: Array<() => void> = [];
   private clients = new Map<WebSocket, StreamView>();
   private panelSizes = new Map<WebSocket, { width: number; height: number }>();
+  private viewportOverride: { width: number; height: number } | null = null;
   private lastViewport: { width: number; height: number } | null = null;
   private targets = new Map<string, TargetMeta>();
   private popupOpener = new Map<string, string>();
@@ -264,6 +265,7 @@ export class Cast {
   }
 
   unbind(): void {
+    void this.setViewportOverride(null);
     for (const u of this.cdpUnsubs) u();
     this.cdpUnsubs = [];
     if (this.visibilityTimer) clearInterval(this.visibilityTimer);
@@ -295,6 +297,23 @@ export class Cast {
 
   clientCount(): number {
     return this.clients.size;
+  }
+
+  hasViewportOverride(): boolean {
+    return this.viewportOverride !== null;
+  }
+
+  async setViewportOverride(size: { width: number; height: number } | null): Promise<void> {
+    if (!size && !this.viewportOverride) return;
+    this.viewportOverride = size;
+    if (!this.cdp?.isOpen() || !this.sessionId) return;
+    if (size) {
+      await this.cdp.send('Emulation.setDeviceMetricsOverride', {
+        ...size, deviceScaleFactor: 0, mobile: false,
+      }, this.sessionId).catch(() => {});
+    } else {
+      await this.cdp.send('Emulation.clearDeviceMetricsOverride', {}, this.sessionId).catch(() => {});
+    }
   }
 
   lastFrameViewport(): { width: number; height: number } | null {
@@ -607,6 +626,7 @@ export class Cast {
     if (!attached?.sessionId || this.cdp !== cdp) return;
     this.sessionId = attached.sessionId;
     this.attachedTargetId = targetId;
+    if (this.viewportOverride) await this.setViewportOverride(this.viewportOverride);
 
     await cdp.send('Page.enable', {}, this.sessionId).catch(() => {});
     await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true }, this.sessionId).catch(() => {});

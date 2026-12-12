@@ -259,7 +259,41 @@ describe('BrowserSession 控制权、上传与 CDP 读取', () => {
     }
   });
 
-  it('display=front 时不跟随 panel_size；hide 后重新套用；最后一个 full 断开触发 stopFollow', async () => {
+  it('closed 清除模拟并停止跟随面板', async () => {
+    const s = make().session();
+    vi.spyOn(s.chrome, 'running').mockReturnValue(true);
+    vi.spyOn(s.cast, 'fullViewerCount').mockReturnValue(1);
+    const follow = vi.spyOn(s.chrome, 'followViewport').mockResolvedValue(null);
+    s.chrome['setDisplay']('front');
+    await s.cast.setViewportOverride({ width: 830, height: 2500 });
+    s.chrome['setDisplay']('closed');
+    expect(s.cast.hasViewportOverride()).toBe(false);
+    s['onPanelSize'](830, 1000);
+    await s['applyPanelSize']();
+    expect(follow).not.toHaveBeenCalled();
+  });
+
+  it('窗口被钳制后设置模拟并跳过校准，解除钳制后清除', async () => {
+    const s = make().session();
+    vi.spyOn(s.chrome, 'running').mockReturnValue(true);
+    vi.spyOn(s.chrome, 'display').mockReturnValue('hidden');
+    vi.spyOn(s.cast, 'fullViewerCount').mockReturnValue(1);
+    const follow = vi.spyOn(s.chrome, 'followViewport')
+      .mockResolvedValueOnce({ clamped: true, actual: { width: 846, height: 1326 } })
+      .mockResolvedValueOnce({ clamped: false, actual: { width: 830, height: 1200 } });
+    const override = vi.spyOn(s.cast, 'setViewportOverride');
+    s['panelSize'] = { width: 830, height: 2500 };
+    await s['applyPanelSize']();
+    expect(override).toHaveBeenCalledWith(s['panelSize']);
+    s['onFrameViewport'](830, 1232);
+    expect(follow).toHaveBeenCalledTimes(1);
+    s['panelSize'] = { width: 830, height: 1200 };
+    await s['applyPanelSize']();
+    expect(override).toHaveBeenLastCalledWith(null);
+    expect(s.cast.hasViewportOverride()).toBe(false);
+  });
+
+  it('display=front 时跟随 panel_size；hide 后重新套用；最后一个 full 断开触发 stopFollow', async () => {
     const bm = make();
     const s = bm.session();
     let curDisplay: 'hidden' | 'front' = 'front';
@@ -268,7 +302,7 @@ describe('BrowserSession 控制权、上传与 CDP 读取', () => {
     vi.spyOn(s.chrome, 'display').mockImplementation(() => curDisplay);
     const viewing = 'A'.repeat(32);
     vi.spyOn(s, 'viewingTargetId').mockReturnValue(viewing);
-    const followSpy = vi.spyOn(s.chrome, 'followViewport').mockResolvedValue();
+    const followSpy = vi.spyOn(s.chrome, 'followViewport').mockResolvedValue({ clamped: true, actual: null });
     const stopFollowSpy = vi.spyOn(s.chrome, 'stopFollow').mockResolvedValue();
     vi.spyOn(s.chrome, 'hide').mockImplementation(async () => { curDisplay = 'hidden'; });
 
@@ -282,10 +316,11 @@ describe('BrowserSession 控制权、上传与 CDP 读取', () => {
 
       await bm.attach(serverWs, 'default', 'full');
 
-      // display=front 时发送 panel_size，不应触发 followViewport
+      // 前台也跟随
       client.send(JSON.stringify({ type: 'panel_size', width: 420, height: 820 }));
       await new Promise((r) => setTimeout(r, 260));
-      expect(followSpy).not.toHaveBeenCalled();
+      expect(followSpy).toHaveBeenCalledWith(420, 820, null, viewing);
+      expect(s.cast.hasViewportOverride()).toBe(true);
 
       // hide 后切回 hidden，应自动重新套用面板尺寸
       await s.display('hide');
@@ -296,6 +331,7 @@ describe('BrowserSession 控制权、上传与 CDP 读取', () => {
       client.close();
       await new Promise((r) => setTimeout(r, 40));
       expect(stopFollowSpy).toHaveBeenCalledTimes(1);
+      expect(s.cast.hasViewportOverride()).toBe(false);
     } finally {
       await new Promise<void>((r) => clientWss.close(() => r()));
     }

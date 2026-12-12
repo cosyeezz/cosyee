@@ -292,7 +292,7 @@ describe('ChromeProcess', () => {
             left: typeof b.left === 'number' ? b.left : curBounds.left,
             top: typeof b.top === 'number' ? b.top : curBounds.top,
             width: typeof b.width === 'number' ? b.width : curBounds.width,
-            height: typeof b.height === 'number' ? b.height : curBounds.height,
+            height: typeof b.height === 'number' ? Math.min(b.height, 1326) : curBounds.height,
             windowState: typeof b.windowState === 'string' ? b.windowState : curBounds.windowState,
           };
           ws.send(JSON.stringify({ id: m.id, result: {} }));
@@ -363,6 +363,13 @@ describe('ChromeProcess', () => {
     const frontIdx = events.indexOf('helper.front');
     expect(restoreIdx).toBeGreaterThanOrEqual(0);
     expect(frontIdx).toBeGreaterThan(restoreIdx);
+
+    const result = await cp.followViewport(830, 2500, { width: 1264, height: 772 });
+    expect(result).toEqual({ clamped: true, actual: { width: 846, height: 1326 } });
+    await cp.hide();
+    expect(JSON.parse(fs.readFileSync(statePath, 'utf8')).bounds).toEqual(savedBefore);
+    await cp.stopFollow();
+    await cp.front();
 
     // 停止跟随后，用户自己在前台调整窗口并 hide()，应保存新尺寸
     curBounds = { left: 120, top: 90, width: 1100, height: 750, windowState: 'normal' };
@@ -828,7 +835,7 @@ describe('ChromeProcess', () => {
     await rig.cp.close();
   });
 
-  it('followViewport / stopFollow 支持 targetId，且当前显露在前台的窗口不跟随', async () => {
+  it('followViewport / stopFollow 支持 targetId，前台窗口也跟随', async () => {
     const rig = await createMultiWindowRig();
 
     // 代理 1 在后台时跟随面板尺寸
@@ -843,13 +850,11 @@ describe('ChromeProcess', () => {
     expect(rig.windows.get(2)?.width).toBe(1000);
     expect(rig.windows.get(2)?.height).toBe(700);
 
-    // 代理 1 显露在前台时，followViewport 忽略它
     await rig.cp.front('AGENT1_T');
-    const beforeW = rig.windows.get(2)!.width;
-    const beforeH = rig.windows.get(2)!.height;
-    await rig.cp.followViewport(390, 700, { width: 984, height: 612 }, 'AGENT1_T');
-    expect(rig.windows.get(2)?.width).toBe(beforeW);
-    expect(rig.windows.get(2)?.height).toBe(beforeH);
+    const result = await rig.cp.followViewport(390, 700, { width: 984, height: 612 }, 'AGENT1_T');
+    expect(result).toEqual({ clamped: false, actual: { width: 406, height: 788 } });
+    await rig.cp.stopFollow();
+    expect(rig.windows.get(2)).toMatchObject({ width: 1000, height: 700 });
 
     await rig.cp.close();
   });
