@@ -71,7 +71,7 @@ node decrypt.mjs types.json items-00.json
 还原照片附件：
 
 \`\`\`bash
-node decrypt.mjs --blob blobs/<id> --out photo.jpg
+node decrypt.mjs blobs/<id>/meta.json --out photo.jpg
 \`\`\`
 
 ## 安全提示
