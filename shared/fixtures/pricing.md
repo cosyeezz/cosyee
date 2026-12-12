@@ -15,11 +15,11 @@ The following table shows pricing for all Claude models:
 | Model | Base input tokens | 5m cache writes | 1h cache writes | Cache hits and refreshes | Output tokens |
 | :---- | :---- | :---- | :---- | :---- | :---- |
 | Claude Fable 5.2 | $8 / MTok | $10 / MTok | $16 / MTok | $0.20 / MTok<sup>1</sup> | $40 / MTok |
-| Claude Mythos 5.2 ([limited availability](https://support.claude.com/en/articles/14604842)) | $8 / MTok | $10 / MTok | $16 / MTok | $0.20 / MTok<sup>1</sup> | $40 / MTok |
+| Claude Mythos 5.2 ([limited availability](https://support.claude.com/articles/14604842)) | $8 / MTok | $10 / MTok | $16 / MTok | $0.20 / MTok<sup>1</sup> | $40 / MTok |
 | Claude Fable 5.1 | $10 / MTok | $12.50 / MTok | $20 / MTok | $0.25 / MTok<sup>1</sup> | $50 / MTok |
-| Claude Mythos 5.1 ([limited availability](https://support.claude.com/en/articles/14604842)) | $10 / MTok | $12.50 / MTok | $20 / MTok | $0.25 / MTok<sup>1</sup> | $50 / MTok |
+| Claude Mythos 5.1 ([limited availability](https://support.claude.com/articles/14604842)) | $10 / MTok | $12.50 / MTok | $20 / MTok | $0.25 / MTok<sup>1</sup> | $50 / MTok |
 | Claude Fable 5 | $10 / MTok | $12.50 / MTok | $20 / MTok | $1 / MTok | $50 / MTok |
-| Claude Mythos 5 ([limited availability](https://support.claude.com/en/articles/14604842)) | $10 / MTok | $12.50 / MTok | $20 / MTok | $1 / MTok | $50 / MTok |
+| Claude Mythos 5 ([limited availability](https://support.claude.com/articles/14604842)) | $10 / MTok | $12.50 / MTok | $20 / MTok | $1 / MTok | $50 / MTok |
 | Claude Opus 5.5 | $4 / MTok | $5 / MTok | $8 / MTok | $0.20 / MTok<sup>2</sup> | $20 / MTok |
 | Claude Opus 5 | $5 / MTok | $6.25 / MTok | $10 / MTok | $0.50 / MTok | $25 / MTok |
 | Claude Opus 4.8 | $5 / MTok | $6.25 / MTok | $10 / MTok | $0.50 / MTok | $25 / MTok |
@@ -31,8 +31,8 @@ The following table shows pricing for all Claude models:
 | Claude Sonnet 5.5 | $2 / MTok | $2.50 / MTok | $4 / MTok | $0.10 / MTok<sup>2</sup> | $10 / MTok |
 | Claude Sonnet 5 | $2 / MTok<sup>3</sup> | $2.50 / MTok | $4 / MTok | $0.20 / MTok | $10 / MTok<sup>3</sup> |
 | Claude Sonnet 4.6 | $3 / MTok | $3.75 / MTok | $6 / MTok | $0.30 / MTok | $15 / MTok |
-| Claude Sonnet 4.5 | $3 / MTok | $3.75 / MTok | $6 / MTok | $0.30 / MTok | $15 / MTok |
-| Claude Sonnet 4 ([retired, except on Claude Models on Google Cloud (Google managed) and Bedrock](https://platform.claude.com/docs/en/about-claude/model-deprecations)) | $3 / MTok | $3.75 / MTok | $6 / MTok | $0.30 / MTok | $15 / MTok |
+| Claude Sonnet 4.5 ([retired, except on Amazon Bedrock (bedrock-runtime)](https://platform.claude.com/docs/en/about-claude/model-deprecations)) | $3 / MTok | $3.75 / MTok | $6 / MTok | $0.30 / MTok | $15 / MTok |
+| Claude Sonnet 4 ([retired, except on Claude Models on Google Cloud (Google managed)](https://platform.claude.com/docs/en/about-claude/model-deprecations)) | $3 / MTok | $3.75 / MTok | $6 / MTok | $0.30 / MTok | $15 / MTok |
 | Claude Haiku 5.5 (for prompts up to 100,000 tokens) | $0.10 / MTok | $0.125 / MTok | $0.20 / MTok | $0.01 / MTok | $0.50 / MTok |
 | Claude Haiku 5.5 (for prompts over 100,000 tokens) | $0.50 / MTok | $0.625 / MTok | $1 / MTok | $0.05 / MTok | $2.50 / MTok |
 | Claude Haiku 4.5 | $1 / MTok | $1.25 / MTok | $2 / MTok | $0.10 / MTok | $5 / MTok |
@@ -49,7 +49,7 @@ The following table shows pricing for all Claude models:
 * **5m cache writes:** Writing a prompt prefix to the 5-minute prompt cache.
 * **1h cache writes:** Writing a prompt prefix to the 1-hour prompt cache.
 * **Cache hits and refreshes:** Reading a prompt prefix from the prompt cache, which also refreshes it.
-* **Limited access:** Available only to organizations verified through Anthropic’s verification programs, such as the [Cyber Verification Program](https://support.claude.com/en/articles/14604842). To request access, apply to the program that covers your use case.
+* **Limited access:** Available only to organizations verified through Anthropic’s verification programs, such as the [Cyber Verification Program](https://support.claude.com/articles/14604842). To request access, apply to the program that covers your use case.
 * **Retired:** May still be available on other cloud platforms. See [Model deprecations](https://platform.claude.com/docs/en/about-claude/model-deprecations) for more.
 
 Claude 4.7 and later models and Claude Mythos Preview use a newer tokenizer that contributes to their improved performance on a wide range of tasks. This tokenizer produces approximately 30% more tokens for the same text. The exact increase depends on the content and workload shape. Claude Sonnet 4.6 and earlier models use the previous tokenizer.
@@ -72,8 +72,6 @@ For official pricing on [Claude Models on Google Cloud (Google managed)](https:/
   * **Claude Models on Google Cloud (Google managed)** offers global endpoints and multi-region endpoints (dynamic routing within a geographic area) for these models, and regional endpoints for Claude Sonnet 4.6 and earlier models.
 
   Regional and multi-region endpoints include a 10 percent premium over global endpoints. The Claude API (first-party) is global by default; for first-party data residency options and pricing, see [Data residency pricing](https://platform.claude.com/docs/en/about-claude/pricing#data-residency-pricing).
-
-  **Scope:** This pricing structure applies to Claude Sonnet 4.5 (deprecated), Haiku 4.5, Opus 4.5, and later models. It doesn’t apply to earlier models (Claude Opus 4.1 and prior releases).
 
   For implementation details and code examples:
 
@@ -187,7 +185,7 @@ For more information, see [Data residency](https://platform.claude.com/docs/en/m
 
 ### Fast mode pricing
 
-[Fast mode](https://platform.claude.com/docs/en/build-with-claude/fast-mode) provides up to 2.5x higher output tokens per second at premium pricing. It is available for Claude Fable 5.2, Claude Opus 5.5, Claude Opus 5, and Claude Opus 4.8. Fast mode is in research preview for Claude Opus 5 and deprecated for Claude Opus 4.8.
+[Fast mode](https://platform.claude.com/docs/en/build-with-claude/fast-mode) provides up to 2.5x higher output tokens per second at premium pricing. It is available for Claude Fable 5.2, Claude Mythos 5.2, Claude Opus 5.5, and Claude Opus 5. Fast mode is in research preview for Claude Opus 5.
 
 Fast mode pricing applies across the full context window, including requests over 200k input tokens.
 
@@ -199,14 +197,14 @@ Fast mode for Claude Fable 5.2 is also available on [Claude Models on Google Clo
 
 Fast mode for Claude Fable 5.2 is also available on Claude in Microsoft Foundry for deployments hosted on Anthropic. See [Claude in Microsoft Foundry pricing](https://platform.claude.com/docs/en/about-claude/pricing#claude-in-microsoft-foundry-pricing).
 
-Fast mode is also available for Claude Mythos 5.2 on the Claude API. [Availability of fast mode](https://platform.claude.com/docs/en/build-with-claude/fast-mode#feature-availability) lists every platform where Claude Mythos 5.2 has fast mode.
+[Availability of fast mode](https://platform.claude.com/docs/en/build-with-claude/fast-mode#feature-availability) lists every platform where Claude Mythos 5.2 has fast mode.
 
 | Model | Input | Output |
 | ----- | ----- | ----- |
 | Claude Fable 5.2 | $16 USD / MTok | $80 USD / MTok |
 | Claude Mythos 5.2 | $16 USD / MTok | $80 USD / MTok |
 | Claude Opus 5.5 | $8 USD / MTok | $40 USD / MTok |
-| Claude Opus 5 / Claude Opus 4.8 | $10 USD / MTok | $50 USD / MTok |
+| Claude Opus 5 | $10 USD / MTok | $50 USD / MTok |
 
 Fast mode pricing stacks with other pricing modifiers:
 
@@ -224,11 +222,11 @@ The Batch API allows asynchronous processing of large volumes of requests with a
 | Model | Batch input | Batch output |
 | :---- | :---- | :---- |
 | Claude Fable 5.2 | $4 / MTok | $20 / MTok |
-| Claude Mythos 5.2 ([limited availability](https://support.claude.com/en/articles/14604842)) | $4 / MTok | $20 / MTok |
+| Claude Mythos 5.2 ([limited availability](https://support.claude.com/articles/14604842)) | $4 / MTok | $20 / MTok |
 | Claude Fable 5.1 | $5 / MTok | $25 / MTok |
-| Claude Mythos 5.1 ([limited availability](https://support.claude.com/en/articles/14604842)) | $5 / MTok | $25 / MTok |
+| Claude Mythos 5.1 ([limited availability](https://support.claude.com/articles/14604842)) | $5 / MTok | $25 / MTok |
 | Claude Fable 5 | $5 / MTok | $25 / MTok |
-| Claude Mythos 5 ([limited availability](https://support.claude.com/en/articles/14604842)) | $5 / MTok | $25 / MTok |
+| Claude Mythos 5 ([limited availability](https://support.claude.com/articles/14604842)) | $5 / MTok | $25 / MTok |
 | Claude Opus 5.5 | $2 / MTok | $10 / MTok |
 | Claude Opus 5 | $2.50 / MTok | $12.50 / MTok |
 | Claude Opus 4.8 | $2.50 / MTok | $12.50 / MTok |
@@ -240,14 +238,14 @@ The Batch API allows asynchronous processing of large volumes of requests with a
 | Claude Sonnet 5.5 | $1 / MTok | $5 / MTok |
 | Claude Sonnet 5 | $1 / MTok | $5 / MTok |
 | Claude Sonnet 4.6 | $1.50 / MTok | $7.50 / MTok |
-| Claude Sonnet 4.5 | $1.50 / MTok | $7.50 / MTok |
-| Claude Sonnet 4 ([retired, except on Claude Models on Google Cloud (Google managed) and Bedrock](https://platform.claude.com/docs/en/about-claude/model-deprecations)) | $1.50 / MTok | $7.50 / MTok |
+| Claude Sonnet 4.5 ([retired, except on Amazon Bedrock (bedrock-runtime)](https://platform.claude.com/docs/en/about-claude/model-deprecations)) | $1.50 / MTok | $7.50 / MTok |
+| Claude Sonnet 4 ([retired, except on Claude Models on Google Cloud (Google managed)](https://platform.claude.com/docs/en/about-claude/model-deprecations)) | $1.50 / MTok | $7.50 / MTok |
 | Claude Haiku 5.5 (for prompts up to 100,000 tokens) | $0.05 / MTok | $0.25 / MTok |
 | Claude Haiku 5.5 (for prompts over 100,000 tokens) | $0.25 / MTok | $1.25 / MTok |
 | Claude Haiku 4.5 | $0.50 / MTok | $2.50 / MTok |
 
 * **MTok:** Million tokens. $5 / MTok is $5 for every million tokens.
-* **Limited access:** Available only to organizations verified through Anthropic’s verification programs, such as the [Cyber Verification Program](https://support.claude.com/en/articles/14604842). To request access, apply to the program that covers your use case.
+* **Limited access:** Available only to organizations verified through Anthropic’s verification programs, such as the [Cyber Verification Program](https://support.claude.com/articles/14604842). To request access, apply to the program that covers your use case.
 * **Retired:** May still be available on other cloud platforms. See [Model deprecations](https://platform.claude.com/docs/en/about-claude/model-deprecations) for more.
 
 For more information about batch processing, see [Batch processing](https://platform.claude.com/docs/en/build-with-claude/batch-processing).
@@ -289,8 +287,8 @@ When you use `tools`, the API also automatically includes a special system promp
 | Claude Sonnet 5.5 | 286 tokens |  |
 | Claude Sonnet 5 | 354 tokens | 474 tokens |
 | Claude Sonnet 4.6 | 497 tokens | 589 tokens |
-| Claude Sonnet 4.5 | 496 tokens | 588 tokens |
-| Claude Sonnet 4 ([retired, except on Claude Models on Google Cloud (Google managed) and Bedrock](https://platform.claude.com/docs/en/about-claude/model-deprecations)) | 313 tokens | 315 tokens |
+| Claude Sonnet 4.5 ([retired, except on Amazon Bedrock (bedrock-runtime)](https://platform.claude.com/docs/en/about-claude/model-deprecations)) | 496 tokens | 588 tokens |
+| Claude Sonnet 4 ([retired, except on Claude Models on Google Cloud (Google managed)](https://platform.claude.com/docs/en/about-claude/model-deprecations)) | 313 tokens | 315 tokens |
 | Claude Haiku 5.5 | 286 tokens | 406 tokens |
 | Claude Haiku 4.5 | 496 tokens | 588 tokens |
 
@@ -454,6 +452,8 @@ On Claude Platform on AWS, session token and runtime charges convert to Claude C
 
 For pricing of [self-hosted Claude Managed Agents](https://platform.claude.com/docs/en/managed-agents/self-hosted), contact your Anthropic account team.
 
+On Amazon Bedrock, AWS bills Claude Managed Agents usage, and the rates in this section don’t apply. See [Cloud platform pricing](https://platform.claude.com/docs/en/about-claude/pricing#cloud-platform-pricing).
+
 ### Tokens
 
 All tokens consumed by a Claude Managed Agents session are billed at the rates shown in [Model pricing](https://platform.claude.com/docs/en/about-claude/pricing#model-pricing). These pricing rules also apply:
@@ -469,7 +469,7 @@ The following Messages API modifiers do **not** apply to Claude Managed Agents s
 | Modifier | Why it doesn’t apply |
 | ----- | ----- |
 | [Batch API discount](https://platform.claude.com/docs/en/about-claude/pricing#batch-processing) | Sessions are stateful and interactive. There is no batch mode. |
-| [Cloud platform pricing](https://platform.claude.com/docs/en/about-claude/pricing#cloud-platform-pricing) | Not available on partner-operated cloud platforms. |
+| [Cloud platform pricing](https://platform.claude.com/docs/en/about-claude/pricing#cloud-platform-pricing) | Not available on partner-operated cloud platforms, except Amazon Bedrock. There, AWS bills sessions, and the Claude Managed Agents rates on this page don’t apply. |
 
 ### Session runtime
 
@@ -477,7 +477,7 @@ The following Messages API modifiers do **not** apply to Claude Managed Agents s
 | ----- | ----- | ----- |
 | Session runtime | $0.08 USD per session-hour | `running` status duration |
 
-Runtime is measured to the millisecond and accrues only while the session’s status is `running`. Time spent `idle` (waiting for your next message or a tool confirmation), `rescheduling`, or `terminated` does not count toward runtime.
+Runtime is measured to the millisecond and accrues only while the session’s status is `running`. Time spent `idle` (waiting for your next message or a tool confirmation), `rescheduling`, or `terminated` does not count toward runtime. A session with async tools stays `running` while other work continues, even when a tool call waits for your answer. See the [cost and budgets of async tools](https://platform.claude.com/docs/en/managed-agents/async-tools-run#cost-and-budgets).
 
 <Note>
   Session runtime replaces the [code execution](https://platform.claude.com/docs/en/about-claude/pricing#code-execution-tool) container-hour billing model when using Claude Managed Agents. You are not separately billed for container hours on top of session runtime.
@@ -489,19 +489,19 @@ A 1-hour coding session using Claude Opus 5.5 that consumes 50,000 input tokens 
 
 | Line item | Calculation | Cost |
 | ----- | ----- | ----- |
-| Input tokens | 50,000 × $4 / 1,000,000 | $0.20 USD |
-| Output tokens | 15,000 × $20 / 1,000,000 | $0.30 USD |
-| Session runtime | 1.0 hour × $0.08 | $0.08 USD |
+| Input tokens | 50,000 × $4 USD / 1,000,000 | $0.20 USD |
+| Output tokens | 15,000 × $20 USD / 1,000,000 | $0.30 USD |
+| Session runtime | 1.0 hour × $0.08 USD | $0.08 USD |
 | **Total** |  | **$0.58 USD** |
 
 If prompt caching is active and 40,000 of the input tokens are cache reads:
 
 | Line item | Calculation | Cost |
 | ----- | ----- | ----- |
-| Uncached input tokens | 10,000 × $4 / 1,000,000 | $0.04 USD |
-| Cache read tokens | 40,000 × $4 × 0.05 / 1,000,000 | $0.008 USD |
-| Output tokens | 15,000 × $20 / 1,000,000 | $0.30 USD |
-| Session runtime | 1.0 hour × $0.08 | $0.08 USD |
+| Uncached input tokens | 10,000 × $4 USD / 1,000,000 | $0.04 USD |
+| Cache read tokens | 40,000 × $4 USD × 0.05 / 1,000,000 | $0.008 USD |
+| Output tokens | 15,000 × $20 USD / 1,000,000 | $0.30 USD |
+| Session runtime | 1.0 hour × $0.08 USD | $0.08 USD |
 | **Total** |  | **$0.428 USD** |
 
 ## Additional pricing considerations
@@ -510,7 +510,7 @@ If prompt caching is active and 40,000 of the input tokens are cache reads:
 
 When building agents with Claude:
 
-1. **Use appropriate models:** Choose Haiku for simple tasks, Sonnet for most production workloads, and Opus for the most complex reasoning.
+1. **Use appropriate models:** Start with Claude Opus 5.5 for most workloads. Then, try a lower [effort](https://platform.claude.com/docs/en/build-with-claude/effort) level, Claude Sonnet 5.5, or Claude Haiku 5.5, and compare cost per completed task. See [Optimizing for cost and intelligence](https://platform.claude.com/docs/en/about-claude/models/optimizing-for-cost-and-intelligence).
 2. **Implement prompt caching:** Reduce costs for repeated context.
 3. **Batch operations:** Use the Batch API for non-time-sensitive tasks.
 4. **Monitor usage patterns:** Track token consumption to identify optimization opportunities.
@@ -548,7 +548,7 @@ For enterprise customers with specific needs:
 * Dedicated support
 * Custom terms
 
-To discuss enterprise pricing options, email [sales@anthropic.com](mailto:sales@anthropic.com) or [contact sales from the Claude Console](https://platform.claude.com/usage/limits).
+To discuss enterprise pricing options, email [sales@anthropic.com](mailto:sales@anthropic.com) or [contact sales from the Claude Console](https://platform.claude.com/spending/rate-limits).
 
 ## Billing and payment
 
@@ -565,7 +565,11 @@ Tokens are pieces of text that models process. How many tokens the same text pro
 
 ### Are there free tiers or trials?
 
-New users receive free credits to test the API. [Email sales](mailto:sales@anthropic.com) for information about extended trials for enterprise evaluation.
+The Claude API has no free tier or self-serve trial, and new accounts don’t include free credits. To get started, do one of the following:
+
+* Buy credits on the [Billing](https://platform.claude.com/spending/billing) page (`platform.claude.com/spending/billing`) in the Claude Console. The minimum purchase is $5 USD.
+* If you have a Claude Max, Ultra, or Team plan, claim the monthly API credits it includes. See [API credits for Max, Ultra, and Team plans](https://platform.claude.com/docs/en/about-claude/api-credits-for-subscribers).
+* If you’re evaluating the Claude API for enterprise use, [contact sales](https://claude.com/contact-sales) about a trial.
 
 ### How do discounts stack?
 
@@ -573,6 +577,6 @@ Batch API and prompt caching discounts can be combined. For example, using both 
 
 ### What payment methods are accepted?
 
-Major credit cards are accepted for standard accounts. To buy credits or manage your payment methods, go to the [Billing](https://platform.claude.com/settings/billing) page (`platform.claude.com/settings/billing`) in the Claude Console. Enterprise customers can arrange invoicing and other payment methods.
+Major credit cards are accepted for standard accounts. To buy credits or manage your payment methods, go to the [Billing](https://platform.claude.com/spending/billing) page (`platform.claude.com/spending/billing`) in the Claude Console. Enterprise customers can arrange invoicing and other payment methods.
 
 For additional questions about pricing, contact [support@anthropic.com](mailto:support@anthropic.com).

@@ -1,11 +1,6 @@
 // 模型价格与单次请求花费。价格单位：美元 / 百万 token（MTok）；花费单位：美元。
-// 内置价格表来源：
-// - Anthropic Claude：https://platform.claude.com/docs/en/about-claude/pricing（2026-11-22 核对，服务端会定期抓取更新）
-// - OpenAI GPT / Codex：https://openai.com/api/pricing 、https://platform.openai.com/docs/pricing（2026-11-27 核对）
-// - Google Gemini：https://aistudio.google.com/docs/pricing（原 ai.google.dev/gemini-api/docs/pricing，2026-12-06 核对）
-// - GPT-6.2 Astra、智谱 GLM-5.x：官方页未直接核对，取第三方价格汇总（2026-12-09，多源一致）
-// 注：OpenAI 与 Google Gemini 采用自动隐式缓存，没有单独的缓存写入加价（未命中缓存的输入按普通 input 价计费），
-// 因此 write5m / write1h 均填为等于 input（实际请求 create = 0 时写费用为 0；冷缓存预估时按 input 价算，与官方计费一致）。
+// 内置价格表按各厂商官方美元价核对（2026-12-12），来源见各分段。
+// 没有单独缓存写价时 write5m / write1h 均按 input 计，没有缓存读价时 read 也按 input 计。
 
 export interface TokenPrices {
   /** 未命中缓存的输入 */
@@ -56,6 +51,7 @@ export const BUILTIN_PRICES: PriceTable = {
   source: 'builtin',
   fetchedAt: null,
   models: [
+    // Anthropic Claude（https://platform.claude.com/docs/en/about-claude/pricing.md ，服务端定期抓取更新）
     p('claude-fable-5-2', 'Claude Fable 5.2', 8, 10, 16, 0.2, 40, { fast: { input: 16, output: 80 } }),
     p('claude-mythos-5-2', 'Claude Mythos 5.2', 8, 10, 16, 0.2, 40, { fast: { input: 16, output: 80 } }),
     p('claude-fable-5-1', 'Claude Fable 5.1', 10, 12.5, 20, 0.25, 50),
@@ -64,7 +60,7 @@ export const BUILTIN_PRICES: PriceTable = {
     p('claude-mythos-5', 'Claude Mythos 5', 10, 12.5, 20, 1, 50),
     p('claude-opus-5-5', 'Claude Opus 5.5', 4, 5, 8, 0.2, 20, { fast: { input: 8, output: 40 } }),
     p('claude-opus-5', 'Claude Opus 5', 5, 6.25, 10, 0.5, 25, { fast: { input: 10, output: 50 } }),
-    p('claude-opus-4-8', 'Claude Opus 4.8', 5, 6.25, 10, 0.5, 25, { fast: { input: 10, output: 50 } }),
+    p('claude-opus-4-8', 'Claude Opus 4.8', 5, 6.25, 10, 0.5, 25),
     p('claude-opus-4-7', 'Claude Opus 4.7', 5, 6.25, 10, 0.5, 25),
     p('claude-opus-4-6', 'Claude Opus 4.6', 5, 6.25, 10, 0.5, 25),
     p('claude-opus-4-5', 'Claude Opus 4.5', 5, 6.25, 10, 0.5, 25),
@@ -80,28 +76,70 @@ export const BUILTIN_PRICES: PriceTable = {
     }),
     p('claude-haiku-4-5', 'Claude Haiku 4.5', 1, 1.25, 2, 0.1, 5),
 
-    // OpenAI GPT / Codex（https://openai.com/api/pricing ，2026-11-27 核对）
-    // 无单独缓存写价，write5m = write1h = input。
-    // gpt-6.2-astra 官方 >272k 输入另有长上下文价（16 / 60），此处取标准档；价格取自第三方汇总（2026-12-09 核对，多源一致）
-    p('gpt-6.2-astra', 'GPT-6.2 Astra', 8, 8, 8, 0.4, 40),
-    p('gpt-6.2-sol', 'GPT-6.2 Sol', 2, 2, 2, 0.1, 10),
-    p('gpt-6.1-sol', 'GPT-6.1 Sol', 2, 2, 2, 0.1, 10),
-    p('gpt-6.1-terra', 'GPT-6.1 Terra', 1, 1, 1, 0.05, 5),
-    p('gpt-6-luna', 'GPT-6 Luna', 0.1, 0.1, 0.1, 0.01, 0.5),
-    p('gpt-5.6-sol', 'GPT-5.6 Sol', 4, 4, 4, 0.4, 20),
-    p('gpt-5.6-terra', 'GPT-5.6 Terra', 2, 2, 2, 0.2, 12),
-    p('gpt-5.6-luna', 'GPT-5.6 Luna', 0.4, 0.4, 0.4, 0.04, 2.4),
-    // GPT-5.4 官方 >272k 另有长上下文倍率（随档位变化），此处取标准档价格
-    p('gpt-5.4', 'GPT-5.4', 2.5, 2.5, 2.5, 0.25, 15),
+    // OpenAI GPT / Codex（https://developers.openai.com/api/docs/pricing ，2026-12-12 核对）
+    // 30 分钟 / 12 小时缓存写价分别映射到 write5m / write1h，保留时长不同，仅作近似。
+    // 支持长上下文分档的型号按含缓存读写的输入总量判断，超过 272k 时整次请求按 long 计价。
+    p('gpt-6.3-astra', 'GPT-6.3 Astra', 8, 10, 20, 0.4, 40, {
+      long: { threshold: 272_000, input: 16, write5m: 20, write1h: 40, read: 0.8, output: 60 },
+    }),
+    p('gpt-6.2-astra', 'GPT-6.2 Astra', 8, 10, 20, 0.4, 40, {
+      long: { threshold: 272_000, input: 16, write5m: 20, write1h: 40, read: 0.8, output: 60 },
+    }),
+    p('gpt-6.2-sol', 'GPT-6.2 Sol', 2, 2.5, 5, 0.1, 10, {
+      long: { threshold: 272_000, input: 4, write5m: 5, write1h: 10, read: 0.2, output: 15 },
+    }),
+    p('gpt-6.1-sol', 'GPT-6.1 Sol', 2, 2.5, 5, 0.1, 10, {
+      long: { threshold: 272_000, input: 4, write5m: 5, write1h: 10, read: 0.2, output: 15 },
+    }),
+    p('gpt-6.1-terra', 'GPT-6.1 Terra', 1, 1.25, 2.5, 0.05, 5, {
+      long: { threshold: 272_000, input: 2, write5m: 2.5, write1h: 5, read: 0.1, output: 7.5 },
+    }),
+    p('gpt-6-astra', 'GPT-6 Astra', 10, 12.5, 25, 1, 50, {
+      long: { threshold: 272_000, input: 20, write5m: 25, write1h: 50, read: 2, output: 75 },
+    }),
+    p('gpt-6-sol', 'GPT-6 Sol', 2, 2.5, 5, 0.2, 10, {
+      long: { threshold: 272_000, input: 4, write5m: 5, write1h: 10, read: 0.4, output: 15 },
+    }),
+    p('gpt-6-luna', 'GPT-6 Luna', 0.1, 0.125, 0.25, 0.01, 0.5, {
+      long: { threshold: 272_000, input: 0.2, write5m: 0.25, write1h: 0.5, read: 0.02, output: 0.75 },
+    }),
+    p('gpt-5.6-sol', 'GPT-5.6 Sol', 5, 6.25, 12.5, 0.5, 30, {
+      long: { threshold: 272_000, input: 10, write5m: 12.5, write1h: 25, read: 1, output: 45 },
+    }),
+    p('gpt-5.6-terra', 'GPT-5.6 Terra', 2, 2.5, 5, 0.2, 12, {
+      long: { threshold: 272_000, input: 4, write5m: 5, write1h: 10, read: 0.4, output: 18 },
+    }),
+    p('gpt-5.6-luna', 'GPT-5.6 Luna', 0.2, 0.25, 0.5, 0.02, 1.2, {
+      long: { threshold: 272_000, input: 0.4, write5m: 0.5, write1h: 1, read: 0.04, output: 1.8 },
+    }),
+    p('gpt-5.5', 'GPT-5.5', 5, 5, 5, 0.5, 30, {
+      long: { threshold: 272_000, input: 10, write5m: 10, write1h: 10, read: 1, output: 45 },
+    }),
+    p('gpt-5.5-pro', 'GPT-5.5 Pro', 30, 30, 30, 30, 180, {
+      long: { threshold: 272_000, input: 60, write5m: 60, write1h: 60, read: 60, output: 270 },
+    }),
+    p('gpt-5.4', 'GPT-5.4', 2.5, 2.5, 2.5, 0.25, 15, {
+      long: { threshold: 272_000, input: 5, write5m: 5, write1h: 5, read: 0.5, output: 22.5 },
+    }),
+    p('gpt-5.4-pro', 'GPT-5.4 Pro', 30, 30, 30, 30, 180, {
+      long: { threshold: 272_000, input: 60, write5m: 60, write1h: 60, read: 60, output: 270 },
+    }),
     p('gpt-5.4-mini', 'GPT-5.4 Mini', 0.75, 0.75, 0.75, 0.075, 4.5),
+    p('gpt-5.4-nano', 'GPT-5.4 Nano', 0.2, 0.2, 0.2, 0.02, 1.25),
+    // gpt-5.3-codex 和 gpt-5.1 将于 2027-04-01 停服。
     p('gpt-5.3-codex', 'GPT-5.3 Codex', 1.75, 1.75, 1.75, 0.175, 14),
     p('gpt-5.2', 'GPT-5.2', 1.75, 1.75, 1.75, 0.175, 14),
+    p('gpt-5.2-pro', 'GPT-5.2 Pro', 21, 21, 21, 21, 168),
     p('gpt-5.1', 'GPT-5.1', 1.25, 1.25, 1.25, 0.125, 10),
+    // gpt-5 和 gpt-5-mini 已于 2026-12-11 停服，仅供历史会话计费。
     p('gpt-5', 'GPT-5', 1.25, 1.25, 1.25, 0.125, 10),
     p('gpt-5-mini', 'GPT-5 Mini', 0.25, 0.25, 0.25, 0.025, 2),
 
-    // Google Gemini（https://aistudio.google.com/docs/pricing ，2026-12-06 核对）
+    // Google Gemini（https://aistudio.google.com/docs/pricing ，2026-12-12 核对）
     // 无单独缓存写价（仅显式缓存有按小时存储费，单次请求按 input / read / output 计费），write5m = write1h = input。
+    // 2027-01-12 起 Gemini 4 缓存写入改为 input 的 1.25 倍。
+    // gemini-3-pro（2026-03-09）、gemini-2.5-pro / flash（2026-12-01）已下线，仅供历史会话计费。
+    // 不收录按音频秒、图片等计价的 Live、TTS、Transcribe、图像和 Omni 模型。
     // gemini-4-argon 已弃用，2026-12-15 起请求转到 Carbon 并按 Carbon 计费。
     // gemini-3.8-flash / 3.6-flash 为 2026 年内价格，2027-01-01 起翻倍（1.5 / 0.15 / 7.5）。
     p('gemini-4-neon', 'Gemini 4 Neon', 3, 3, 3, 0.15, 15),
@@ -124,17 +162,21 @@ export const BUILTIN_PRICES: PriceTable = {
     }),
     p('gemini-2.5-flash', 'Gemini 2.5 Flash', 0.3, 0.3, 0.3, 0.03, 2.5),
 
-    // DeepSeek（https://api-docs.deepseek.com/quick_start/pricing ，2026-11-28 核对）
+    // DeepSeek（https://api-docs.deepseek.com/quick_start/pricing ，2026-12-12 核对）
     // 官方分高峰 / 平峰两档（平峰为一半），这里取高峰价（标价），宁高勿低；无单独缓存写价，write5m = write1h = input。
     // deepseek-v4-flash 是旧名，按 deepseek-flash 计费。
     p('deepseek-flash', 'DeepSeek V4.1 Flash', 0.3, 0.3, 0.3, 0.006, 1.2),
     p('deepseek-v4-pro', 'DeepSeek V4 Pro', 1.32, 1.32, 1.32, 0.044, 3.96),
 
-    // 智谱 GLM（Z.ai 标价，第三方汇总 2026-12-09 核对，多源一致）：5.2 / 5.3 / 5.4 同价，无单独缓存写价，write5m = write1h = input。
-    // glm-*-flash 等免费 / 轻量档未收录，按未计价处理。
+    // 智谱 GLM（https://docs.z.ai/guides/overview/pricing ，2026-12-12 核对）
     p('glm-5.4', 'GLM-5.4', 1.4, 1.4, 1.4, 0.26, 4.4),
     p('glm-5.3', 'GLM-5.3', 1.4, 1.4, 1.4, 0.26, 4.4),
+    p('glm-5.3-flash', 'GLM-5.3-Flash', 0.15, 0.15, 0.15, 0.03, 0.5),
+    p('glm-5.3-flashx', 'GLM-5.3-FlashX', 0.37, 0.37, 0.37, 0.075, 1.25),
+    p('glm-5.3-flashx-legal', 'GLM-5.3-FlashX-Legal', 0.37, 0.37, 0.37, 0.075, 1.25),
     p('glm-5.2', 'GLM-5.2', 1.4, 1.4, 1.4, 0.26, 4.4),
+    p('glm-5.1', 'GLM-5.1', 1.4, 1.4, 1.4, 0.26, 4.4),
+    p('glm-5', 'GLM-5', 1, 1, 1, 0.2, 3.2),
   ],
 };
 
@@ -145,6 +187,7 @@ const MODEL_KEY_ALIASES: Record<string, string> = {
   'gpt-5.2-codex': 'gpt-5.2',
   'gemini-3.7-flash': 'gemini-3.8-flash',
   'gemini-3.6-flash': 'gemini-3.8-flash',
+  'deepseek-v4-flash-vision': 'deepseek-flash',
   'deepseek-v4-flash': 'deepseek-flash',
   'deepseek-v4.1-flash': 'deepseek-flash',
 };
@@ -173,17 +216,17 @@ export function modelKey(raw: string | null | undefined): string | null {
     .replace(/-(?:low|medium|high|xhigh|max)$/, '')
     .replace(/(?:-(?:preview|exp|latest|chat-latest|00\d|\d{4}-\d{2}-\d{2}|\d{2}-\d{2}|\d{8}))+$/, '');
 
-  const gpt = /^gpt-(\d+(?:\.\d+)?)(?:-(astra|sol|terra|luna|mini|nano|codex))?$/.exec(cleaned);
+  const gpt = /^gpt-(\d+(?:\.\d+)?)(?:-(astra|sol|terra|luna|mini|nano|pro|codex))?$/.exec(cleaned);
   if (gpt) {
     const id = gpt[2] ? `gpt-${gpt[1]}-${gpt[2]}` : `gpt-${gpt[1]}`;
     return MODEL_KEY_ALIASES[id] ?? id;
   }
 
-  const deepseek = /^(?:deepseek-(?:official|account)\/)?(deepseek-(?:v\d+(?:\.\d+)?-)?(?:flash|pro))(?:-\d{4})?$/.exec(cleaned);
+  const deepseek = /^(?:deepseek-(?:official|account)\/)?(deepseek-v4-flash-vision|deepseek-(?:v\d+(?:\.\d+)?-)?(?:flash|pro))(?:-\d{4})?$/.exec(cleaned);
   if (deepseek) return MODEL_KEY_ALIASES[deepseek[1]] ?? deepseek[1];
 
-  // 只认价格表里收录的 GLM-5.x 主档（glm-5.2 / 5.3 / 5.4），flash 等轻量档与旧版返回 null
-  const glm = /^(?:zai\/|zhipu\/)?(glm-5\.[2-4])$/.exec(cleaned);
+  // 只认价格表中收录的 GLM 型号。
+  const glm = /^(?:zai\/|zhipu\/)?(glm-5(?:\.[1-4]|\.3-flash(?:x(?:-legal)?)?)?)$/.exec(cleaned);
   if (glm) return glm[1]!;
 
   const gemini = /^gemini-(\d+(?:\.\d+)?)-(neon|carbon|argon|hydrogen|pro|flash|flash-lite)$/.exec(cleaned);
