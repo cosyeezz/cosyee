@@ -191,7 +191,6 @@
 .cz-ctx__foldbar:is(:hover, :focus-within) .cz-ctx__foldbar-chev > .cz-ctx__chev,
 .cz-ctx__foldbar-chev > .cz-ctx__chev.is-open { opacity: 1; }
 @media (hover: none) { .cz-ctx__foldbar-chev > .cz-ctx__chev { opacity: .6; } }
-@media (pointer: coarse) { .cz-ctx__foldbar-jump { width: 32px; height: 32px; } }
 
 /* 展开 / 收起：用 transition + @starting-style，中途反向从当前高度接着走（Fold.tsx 延迟卸载） */
 .cz-ctx__reveal {

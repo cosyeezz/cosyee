@@ -5,6 +5,8 @@
   .cz-ctx__tchips { gap: 8px; }
   .cz-ctx__tchip { height: auto; min-height: var(--cz-ctx-ctl); padding-block: 4px; }
   .cz-ctx__icon-btn { width: 40px; height: 40px; }
+  /* 复合选择器压过 section-fold.css 的 .cz-ctx__foldbar-jump：那份文件另被邮箱页单独引入，加载顺序不可靠 */
+  .cz-ctx__icon-btn.cz-ctx__foldbar-jump { width: 40px; height: 40px; }
   .cz-ctx__head-actions { margin-right: -10px; }
   .cz-ctx__switch { width: 38px; height: 22px; border-radius: 11px; }
   .cz-ctx__switch::after { inset: -12px -8px; }
