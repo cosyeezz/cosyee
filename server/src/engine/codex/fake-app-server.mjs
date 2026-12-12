@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import path from 'node:path';
 import fs from 'node:fs';
 import readline from 'node:readline';
 
@@ -7,6 +8,7 @@ const write = msg => process.stdout.write(JSON.stringify(msg) + '\n');
 const threadId = 'thread-test';
 let state = 'new';
 let active;
+let ignoreInterrupt = false;
 const pending = new Map();
 function ask(id, method, params, expected) {
   pending.set(id, expected);
@@ -74,6 +76,21 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
         assert.ok(p.cursor === null || p.cursor === 'second');
         reply({ data: [{ model: p.cursor ? 'two' : 'one' }], nextCursor: p.cursor ? null : 'second' });
         break;
+      case 'thread/inject_items':
+        assert.equal(p.threadId, threadId);
+        for (const item of p.items) {
+          const text = item.content[0].text;
+          assert.deepEqual(item, { type: 'message', role: 'developer', content: [{ type: 'input_text', text }] });
+        }
+        if (p.items[0].content[0].text === 'unsupported') fail(-32601, 'Method not found');
+        else reply({});
+        break;
+      case 'turn/steer':
+        assert.ok(active);
+        assert.deepEqual(p, { threadId, expectedTurnId: active, input: [{ type: 'text', text: 'follow', text_elements: [] }] });
+        reply({ turnId: active });
+        complete('completed');
+        break;
       case 'turn/start': {
         assert.equal(state, 'thread');
         assert.equal(active, undefined);
@@ -85,12 +102,15 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
         assert.deepEqual(p.sandboxPolicy, { type: p.input[0].text === 'plan' ? 'readOnly' : 'dangerFullAccess' });
         const text = p.input[0].text;
         assert.equal(typeof text, 'string');
-        assert.deepEqual(p.input, [{ type: 'text', text, text_elements: [] }]);
+        const image = text === '@"demo.png"' ? [{ type: 'localImage', path: path.resolve(cwd, 'demo.png') }] : [];
+        assert.deepEqual(p.input, [{ type: 'text', text, text_elements: [] }, ...image]);
         const turnId = active = 'turn-' + ++seq;
         const turn = { id: turnId, items: [], status: 'inProgress' };
         notify('turn/started', { turn });
         reply({ turn });
-        if (text === 'hold') break;
+        if (text === 'crash') process.exit(2);
+        ignoreInterrupt = text === 'stuck';
+        if (text === 'hold' || ignoreInterrupt) break;
         if (['allow', 'deny', 'plan', 'drain'].includes(text)) {
           const decision = text === 'allow' ? 'accept' : 'decline';
           const permissions = { network: { enabled: true } };
@@ -113,6 +133,10 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
             { answers: { color: { answers: ['red'] } } });
           break;
         }
+        if (text === 'idle-watch') {
+          notify('item/agentMessage/delta', { turnId, itemId: 'a', delta: 'start' });
+          break;
+        }
         if (text === 'limit') {
           const error = { message: 'limit', codexErrorInfo: 'usageLimitExceeded' };
           notify('error', { turnId, willRetry: false, error });
@@ -124,6 +148,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
         notify('item/completed', { turnId, completedAtMs: Date.now(), item: { id: 'a', type: 'agentMessage', text: 'answer' } });
         const item = { type: 'commandExecution', id: 'cmd', command: "bash -lc 'echo ok'", cwd, commandActions: [], status: 'inProgress' };
         notify('item/started', { turnId, startedAtMs: Date.now(), item });
+        if (text === 'tool-watch') break;
         notify('item/commandExecution/outputDelta', { turnId, itemId: item.id, delta: 'ok' });
         notify('item/completed', { turnId, completedAtMs: Date.now(), item: { ...item, status: 'completed', exitCode: 0 } });
         notify('item/agentMessage/delta', { turnId, itemId: 'final', delta: 'done' });
@@ -136,7 +161,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
         assert.ok(active);
         assert.deepEqual(p, { threadId, turnId: active });
         reply({});
-        complete('interrupted');
+        if (!ignoreInterrupt) complete('interrupted');
         break;
       default: fail(-32601, 'Method not found');
     }

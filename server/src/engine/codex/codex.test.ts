@@ -246,3 +246,92 @@ for (const [name, args, reply, expected] of cards) {
   it(name + ' 阻塞等待 ' + reply.kind, async () => { await answer(); });
   it.todo(name + ' 与 cc 文案一致 ' + reply.kind, async () => { expect(await answer()).toBe(expected); });
 }
+
+it('启动期间排队的插话只发给当前轮', async () => {
+  engine.send('hold', config, 'main');
+  engine.send('follow', config, 'follow');
+  await idle();
+  expect(read().filter(r => r.method.startsWith('turn/')).map(r => r.method)).toEqual(['turn/start', 'turn/steer']);
+  expect(read(engine['store'].file).map(r => r.uuid)).toEqual(['main', 'follow']);
+  expect(ended).toHaveBeenCalledTimes(1);
+});
+
+it.each(['hidden', 'unsupported'])('隐藏注入 %s 不进入用户转录', async note => {
+  engine.addPendingNote(note);
+  engine.send('visible', config);
+  await idle();
+  const [inject, start] = read().slice(-2);
+  expect(inject.method).toBe('thread/inject_items');
+  expect(inject.params.items[0].content[0].text).toBe(note);
+  expect(start.params.input[0].text).toBe(note === 'hidden' ? 'visible' : 'unsupported\n\nvisible');
+  const rows = read(engine['store'].file);
+  expect(rows[0].message.content).toBe('visible');
+  expect(JSON.stringify(rows)).not.toContain(note);
+});
+
+it('图片走 localImage，保留转录内原路径', async () => {
+  engine.send('@"demo.png"', config);
+  await idle();
+  expect(read().at(-1)?.params.input[1]).toEqual({ type: 'localImage', path: path.join(cwd, 'demo.png') });
+  expect(read(engine['store'].file)[0].message.content).toBe('@"demo.png"');
+  expect(stopped).not.toHaveBeenCalled();
+});
+
+it('进程退出结束错误轮，下一轮重新启动并恢复同一线程', async () => {
+  engine.send('crash', config);
+  await idle();
+  expect(stopped).toHaveBeenCalledWith(expect.objectContaining({ kind: 'fatal' }));
+  expect(events.find(e => e.type === 'result')?.stop_reason).toBe('error');
+  engine.send('next', config);
+  await idle();
+  expect(read().filter(r => r.method.startsWith('thread/')).map(r => r.method)).toEqual(['thread/start', 'thread/resume']);
+  expect(ended).toHaveBeenLastCalledWith(expect.objectContaining({ ok: true }));
+});
+
+it('中断五秒仍不收尾，只关闭本会话进程', async () => {
+  const ready = once(lifecycle, 'init');
+  engine.send('stuck', config);
+  await ready;
+  const proc = engine['proc']!;
+  const request = vi.spyOn(proc, 'request');
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  try {
+    engine.interrupt();
+    await request.mock.results[0].value;
+    vi.advanceTimersByTime(4999);
+    expect(proc.dead).toBe(false);
+    vi.advanceTimersByTime(1);
+    expect(proc.dead).toBe(true);
+    expect(ended).toHaveBeenCalledWith(expect.objectContaining({ interrupted: true }));
+  } finally {
+    vi.useRealTimers();
+    await proc.whenClosed();
+  }
+});
+
+it.each([['hold', 120_000], ['idle-watch', 600_000], ['tool-watch', 1_800_000]] as const)(
+  '看门狗 %s 到期后结束当前轮', async (text, ms) => {
+    await engine.initInfo();
+    const proc = engine['proc']!;
+    const watch = engine['watch'].bind(engine);
+    const armed = once(lifecycle, 'armed');
+    vi.spyOn(engine as any, 'watch').mockImplementation((...args: unknown[]) => {
+      watch(Number(args[0]));
+      if (args[0] === ms) lifecycle.emit('armed');
+    });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const ready = once(lifecycle, 'init');
+      engine.send(text, config);
+      await Promise.all([ready, armed]);
+      await engine['submitted'];
+      vi.advanceTimersByTime(ms - 1);
+      expect(proc.dead).toBe(false);
+      vi.advanceTimersByTime(1);
+      expect(stopped).toHaveBeenCalledWith(expect.objectContaining({ kind: 'fatal' }));
+    } finally {
+      vi.useRealTimers();
+      if (proc.dead) await proc.whenClosed();
+    }
+  },
+);

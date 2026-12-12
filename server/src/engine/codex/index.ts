@@ -35,8 +35,8 @@ export interface CodexExtra {
 }
 
 export const codexCaps = {
-  steer: false, fork: false, rewind: false, compact: 'host',
-  controlRequests: ['get_context_usage'], images: false,
+  steer: true, fork: false, rewind: false, compact: 'host',
+  controlRequests: ['get_context_usage'], images: true,
 } as const;
 
 const extraArgs = [
@@ -79,12 +79,24 @@ export class CodexEngine extends EngineCore implements MainEngine {
   private usage?: CodexUsageAdapter;
   private context: Json = {};
   private submitted?: Promise<void>;
+  private watchdog?: NodeJS.Timeout;
+  private compacting = false;
+  private progressed = false;
+  private activeTools = new Set<string>();
   private interruptTimer?: NodeJS.Timeout;
 
   constructor(private options: RunnerInit, private extra: CodexExtra) {
     super({ ...options, engine: 'codex', driver: {
-      deliver: (text, opts) => this.submitted = this.submit(text, opts),
-      canSteer: () => false,
+      deliver: (text, opts) => {
+        const sent = this.submitted = this.submit(text, opts);
+        return sent.finally(() => {
+          if (this.submitted === sent) {
+            this.submitted = undefined;
+            this.flushSteers();
+          }
+        });
+      },
+      canSteer: () => !!this.turnId && !this.compacting && !this.submitted,
       cancel: () => this.cancelTurn(),
       setConfig: ({ model, effort }) => options.hooks.onSettings({ model, effort }),
     } });
@@ -169,16 +181,25 @@ export class CodexEngine extends EngineCore implements MainEngine {
         onServerRequest: (method, params) => this.incoming(method, params as Json),
         baseEnv: { ...process.env, ...env }, onGone: () => {},
       });
+    let attached = false;
     proc.onGone(error => {
       bridge.dispose();
-      clearTimeout(this.interruptTimer);
-      if (this.events) {
-        this.events.push(N.error, { error });
-        this.events.finish(!this.alive);
-        this.events = undefined;
+      if (this.proc !== proc) return;
+      const events = this.events;
+      this.clearTurn();
+      if (events) events.push(N.error, { error });
+      const stopped = events?.finish(!this.alive);
+      if (!this.alive || !attached) {
+        const reason = this.alive ? error.message : undefined;
+        void proc.whenClosed().then(() => this.exit(reason));
+        return;
       }
-      const reason = this.alive ? error.message : undefined;
-      void proc.whenClosed().then(() => this.exit(reason));
+      this.proc = undefined;
+      this.startup = undefined;
+      if (events) {
+        this.cancelCards(false);
+        this.turnEnd(stopped);
+      }
     });
     await proc.ready;
     const { thread } = await proc.request(this.threadId ? 'thread/resume' : 'thread/start', {
@@ -193,6 +214,7 @@ export class CodexEngine extends EngineCore implements MainEngine {
     this.threadId = thread.id;
     proc.setThread(thread.id, { busy: false, lastUsed: Date.now(), lastTotal: null,
       sink: (method, params) => this.receive(method, params as Json) });
+    attached = true;
     this.extra.onNativeId(thread.id);
     this.ready();
     return proc;
@@ -230,7 +252,9 @@ export class CodexEngine extends EngineCore implements MainEngine {
       case SR.userInput: {
         if (blocked('AskUserQuestion', p)) return { answers: {} };
         const questions = p.questions.map((q: Json) => ({ ...q, options: q.options ?? [], multiSelect: false }));
+        this.watch(1_800_000);
         const reply = await this.openCard({ kind: 'question', toolUseId: p.itemId, input: { questions } });
+        if (this.turnId === p.turnId) this.watch(600_000);
         const answers: Json = {};
         for (const q of questions) {
           const answer = 'behavior' in reply && reply.behavior === 'allow' ? (reply.updatedInput.answers as Record<string, string>)[q.question]
@@ -248,19 +272,41 @@ export class CodexEngine extends EngineCore implements MainEngine {
 
   private async submit(text: string, opts: Delivery) {
     const proc = await this.ensure();
-    if (!this.alive || proc.dead) return;
+    if (!this.alive || proc.dead) throw new Error('Codex 已关闭');
     const threadId = this.threadId!;
     const { model, effort } = opts.config;
-    for (const note of opts.notes) await this.store.inject(note);
-    if (opts.injected) await this.store.inject(text);
-    else await this.store.user(text, opts.id);
-    if (!this.alive || proc.dead) return;
-    const message = opts.injected ? text : this.options.expandText?.(text) ?? text;
+    const expectedTurnId = opts.steer ? this.turnId : undefined;
+    const notes = opts.injected ? [...opts.notes, text] : opts.notes;
+    let message = opts.injected ? '' : this.options.expandText?.(text) ?? text;
+    if (notes.length) {
+      try {
+        await proc.request('thread/inject_items', { threadId, items: notes.map(note => ({
+          type: 'message', role: 'developer', content: [{ type: 'input_text', text: note }],
+        })) });
+      } catch (error) {
+        if (proc.dead) throw error;
+        message = [...notes, message].filter(Boolean).join('\n\n');
+      }
+    }
+    const input: Json[] = [{ type: 'text', text: message, text_elements: [] }];
+    if (!opts.injected) {
+      for (const [, file] of text.matchAll(/@"([^"]+\.(?:png|jpe?g|gif|webp))"/gi)) {
+        input.push({ type: 'localImage', path: path.resolve(this.cwd, file) });
+      }
+      await this.store.user(text, opts.id);
+    }
+    if (!this.alive || proc.dead) throw new Error('Codex 已关闭');
+    if (opts.steer) {
+      if (!expectedTurnId || expectedTurnId !== this.turnId) throw new Error('Codex 插话目标轮已结束');
+      await proc.request('turn/steer', { threadId, expectedTurnId, input });
+      return;
+    }
     const events = this.events = new CodexEvents(this.sessionInfo(model), event => this.emit(event));
     this.usage = new CodexUsageAdapter({ threadId, model });
     try {
+      this.watch(120_000);
       const { turn } = await proc.request('turn/start', {
-        threadId, input: [{ type: 'text', text: [...opts.notes, message].join('\n\n'), text_elements: [] }],
+        threadId, input,
         cwd: this.cwd, model, effort, approvalPolicy: 'untrusted', approvalsReviewer: 'user',
         sandboxPolicy: { type: this.config.permissionMode === 'plan' ? 'readOnly' : 'dangerFullAccess' },
       });
@@ -268,13 +314,32 @@ export class CodexEngine extends EngineCore implements MainEngine {
     } catch (error) {
       if (this.events !== events) return;
       events.push(N.error, { error });
-      this.events = undefined;
+      this.clearTurn();
       this.turnEnd(events.finish());
     }
   }
 
+  private watch(ms: number) {
+    clearTimeout(this.watchdog);
+    const proc = this.proc;
+    this.watchdog = setTimeout(() => proc?.shutdown(new Error('Codex 等待事件超时')), ms);
+    this.watchdog.unref();
+  }
+
+  private clearTurn() {
+    clearTimeout(this.watchdog);
+    clearTimeout(this.interruptTimer);
+    this.items.clear();
+    this.progressed = false;
+    this.activeTools.clear();
+    this.turnId = undefined;
+    this.events = undefined;
+  }
+
   private emit(event: EngineEvent) {
+    if (event.type === 'textDelta' || event.type === 'thinkingDelta' || event.type === 'toolStart') this.progressed = true;
     if (event.type === 'toolStart') {
+      this.activeTools.add(event.id);
       if (event.name === 'mcp__cosyee__delegate') this.bridge?.delegateStart(event.id);
       this.toolStart(event.id);
       const tool = ccTool('codex', event.name, event.input);
@@ -283,6 +348,7 @@ export class CodexEngine extends EngineCore implements MainEngine {
       this.usage?.push({ sessionUpdate: 'tool_call', toolCallId: event.id });
     }
     if (event.type === 'toolEnd') {
+      this.activeTools.delete(event.id);
       this.bridge?.toolEnd(event.id);
       this.toolEnd(event.id);
       this.options.evolve?.monitor.end(event.id, event.isError ? 'error' : 'ok',
@@ -307,20 +373,19 @@ export class CodexEngine extends EngineCore implements MainEngine {
     if (points?.length) this.extra.onUsage?.(points);
     const stopped = this.events.push(method, params);
     if (method === N.turnCompleted) {
-      clearTimeout(this.interruptTimer);
-      this.items.clear();
-      this.turnId = undefined;
-      this.events = undefined;
+      this.clearTurn();
       this.turnEnd(stopped);
+    } else {
+      if (this.progressed) this.watch(this.activeTools.size ? 1_800_000 : 600_000);
+      if (method === N.turnStarted) this.flushSteers();
     }
   }
 
   private async cancelTurn() {
-    const submitted = this.submitted;
-    await submitted;
-    if (this.submitted !== submitted) return;
+    if (!this.turnId) await this.submitted;
     if (!this.turnId || !this.proc) return;
-    this.interruptTimer = setTimeout(() => this.proc?.shutdown(new Error('Codex 中断超时')), 5000);
+    const proc = this.proc;
+    this.interruptTimer = setTimeout(() => proc.shutdown(new Error('Codex 中断超时')), 5000);
     await this.proc.request('turn/interrupt', { threadId: this.threadId, turnId: this.turnId });
   }
 

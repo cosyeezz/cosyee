@@ -712,7 +712,7 @@ export class EngineCore {
     return true;
   }
 
-  private cancelCards(restart: boolean): void {
+  protected cancelCards(restart: boolean): void {
     for (const p of this.prompts) {
       this.respondPrompt(p.id, p.kind === 'intent' ? { outcome: 'cancelled' } :
         { behavior: 'deny', message: restart ? SHUTDOWN_PROMPT_DENY_MESSAGE : 'The user interrupted.' });

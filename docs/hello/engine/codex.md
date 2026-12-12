@@ -13,8 +13,10 @@ paths:
 - CodexEvents 把通知交给 CcShaper。system init 和 result 仅实时发送，TranscriptStore 与 Agy、Pi 共用落盘规则。CodexUsageAdapter 单独向账本报告用量。get_context_usage 取最近一次 last.totalTokens 和 modelContextWindow，缺数据时返回空对象。
 - 交接设置按 codex:<账号 ID> 保存。Claude 仍读写原账号键，避免 default 互相覆盖。
 - Manager 通过 CodexAccounts 绑定账号，按账号缓存 model/list，额度读取 account/rateLimits/read。换号复用 migrateSession 复制 rollout，恢复失败回滚绑定。工具监控上报 codex。
-
 - 桥按裸名注册，Codex 为工具加 mcp__cosyee__ 前缀。卡片阻塞等待回复，超时 1800 秒。原生审批和桥分发共用实时禁用、排空、计划只读和工具权限检查。文件审批按 itemId 关联已收到的补丁，缺少补丁时拒绝。
+
+- turn/started 后可 turn/steer。图片通过 localImage 传绝对路径。隐藏消息先用 thread/inject_items，失败回退输入前缀，转录仅记用户原文。
+- 首次进展、流式空闲、工具执行分别等待 120、600、1800 秒。中断 5 秒无收尾时关闭本会话进程，异常退出后下次发送恢复原线程。
 
 ## 踩坑
 
