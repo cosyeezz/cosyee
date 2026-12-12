@@ -101,6 +101,8 @@ interface LoginJob {
   cancelTimer: ReturnType<typeof setTimeout> | null;
   finishing: boolean;
   cancelled: boolean;
+  /** 辅助脚本已报告 done（凭据已写入 auth.json） */
+  succeeded?: boolean;
 }
 
 function newId(): string {
@@ -634,7 +636,8 @@ export class PiAccounts implements PiAccountSource {
         clearTimeout(job.cancelTimer);
         job.cancelTimer = null;
       }
-      if (code === 0 && !job.cancelled) void this.finishLogin(job, null);
+      // Windows 上 Node 退出时偶发 libuv 断言崩溃（0xC0000409），凭据已写好就按成功处理
+      if ((code === 0 || job.succeeded) && !job.cancelled) void this.finishLogin(job, null);
       else if (code === 2 || job.cancelled) void this.finishLogin(job, '已取消');
       else void this.finishLogin(job, job.error || `登录进程异常退出（${code ?? '?'}）`);
     });
@@ -688,6 +691,7 @@ export class PiAccounts implements PiAccountSource {
         changed = false;
         break;
       case 'done':
+        job.succeeded = true;
         changed = false;
         break;
     }
