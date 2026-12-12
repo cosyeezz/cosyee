@@ -131,7 +131,7 @@ export function MailRow({
       >
         <div className="cz-mail-item__row">
           <span className="cz-mail-item__lead">
-            <span className="cz-mail-acct__dot" title={account ? account.label || account.email : undefined} aria-hidden="true" />
+            {!item.seen && <span className="cz-mail-item__unread" aria-hidden="true" />}
             <label
               className="ui-checkbox cz-mail-item__check"
               onClick={(e) => e.stopPropagation()}
