@@ -52,8 +52,11 @@ for await (let line of createInterface({ input: process.stdin })) {
   else if (method !== 'session/prompt') send({ id, result: {} });
   else {
     const text = params.prompt[0].text;
+    const toolCall = text.startsWith('permission ') ? JSON.parse(text.slice(11)) : undefined;
     try {
-      if (text === 'permission') preToolUse('read_file');
+      if (toolCall) {
+        if (toolCall.name === 'cosyee/ExitPlanMode') preToolUse('mcp_cosyee_ExitPlanMode');
+      }
       else if (!['steer', 'ask', 'quota'].includes(text)) preToolUse('run_command');
     } catch (error) {
       send({ id, error: { code: -32000, message: error.message } });
@@ -66,10 +69,10 @@ for await (let line of createInterface({ input: process.stdin })) {
       end(waiting);
       chunk('second');
       end(id);
-    } else if (text === 'permission') {
+    } else if (toolCall) {
       waiting = id;
       send({ id: 'perm', method: 'session/request_permission', params: {
-        sessionId, toolCall: { name: 'read_file' }, options: [{ kind: 'allow_once', optionId: 'yes' }, { kind: 'reject_once', optionId: 'no' }],
+        sessionId, toolCall, options: [{ kind: 'allow_once', optionId: 'yes' }, { kind: 'reject_once', optionId: 'no' }],
       } });
     } else if (text === 'ask') {
       waiting = id;

@@ -15,6 +15,7 @@ import { searchStreakReminder } from '../../delegate/texts.js';
 import { baseClaudeHome } from '../../paths.js';
 import type { Json } from '../../transcript.js';
 import { registerEngineMcp, engineRpc } from '../kit/mcpBridge.js';
+import { planReason } from '../kit/plan.js';
 import { ccTool } from '../kit/toolNames.js';
 import type { PiEngine } from './index.js';
 
@@ -55,12 +56,6 @@ function context(init: RunnerInit, engine: PiEngine): DelegateCtx {
 
 function result(text: string, isError = false) {
   return { content: [{ type: 'text', text }], isError };
-}
-
-// 仅放行无 shell 展开、无重定向、无程序执行选项的只读命令。
-function safeCommand(command: string) {
-  return /^(?:pwd|ls|cat|head|tail|wc|grep|git (?:status|diff|log|show|ls-files))(?: +[a-zA-Z0-9_./:-]+)*$/.test(command.trim())
-    && !/ (?:--(?:ext-diff|textconv|output|exec|open-files-in-pager)|-O)/.test(command);
 }
 
 export class PiBridge {
@@ -159,10 +154,7 @@ export class PiBridge {
         return reason;
       }
       if (/^(?:subagent|invoke_subagent|define_subagent)$/i.test(tool.name)) return 'Use mcp__cosyee__delegate.';
-      if (engine.config.permissionMode === 'plan' &&
-          (['Edit', 'MultiEdit', 'Write', 'PowerShell'].includes(tool.name) ||
-          (tool.name === 'Bash' && !safeCommand(String(params.input.command))))) return 'Plan mode is read-only.';
-      return gateReason(tool.name, tool.input, {
+      return planReason(engine.config.permissionMode, tool) ?? gateReason(tool.name, tool.input, {
         mode: 'delegate', deny: engine.liveDisabled, disabledAgents: [...(init.disabledAgents?.('delegate') ?? [])],
         delegatePromptSent: true,
       });

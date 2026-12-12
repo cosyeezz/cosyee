@@ -17,6 +17,7 @@ paths:
 - Agy 和 Pi 压缩成功后将 renderDecisions 生成的纪要放入待注入队列。Agy 在下一次 PreInvocation 注入，单独续接或换号不会重复添加。
 - Agy 按 hooks.json 顺序执行 PreToolUse，缺 decision 视为拒绝并短路。安装时委派守卫排在 cosyeeMain 前，先检查未登记会话的白名单。主 hook 未命中登记或转发失败时对 PreToolUse 显式返回 allow，其他事件返回空对象。
 - ensureAgyToolGuard 原子安装主会话和委派共用的 hooks.json。Agy 单独构建 hook 环境，主会话在 new/load 后用原生 sessionId 登记 config/cosyee-main-hooks/<UUID>.json。hook 按 stdin 的 conversationId 查表，命中时委派守卫放行，主 hook 转发到登记 URL。每个目录首次使用时清理上次残留，退出时按 URL 注销。
+- Agy 的 ACP 权限请求和 PreToolUse 共用 Pi 的计划模式只读规则。计划模式只额外拒绝写类工具、PowerShell 和不安全的 Bash 命令，桥工具（如 cosyee/ExitPlanMode）和只读工具通过常规权限检查后放行。
 - Agy 桥列裸名，由 CLI 加 mcp_cosyee_，提示词同步使用此前缀。ccTool 兼容旧双前缀。Pi 扩展直接传工具 id，Agy 桥按 delegate 开始顺序关联进度。
 
 ## 踩坑

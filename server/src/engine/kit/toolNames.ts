@@ -53,13 +53,14 @@ export function piToolShape(toolName: string, args: unknown): { name: string; ki
 
 const agyNames = new Map(Object.entries({
   view_file: 'Read', read_file: 'Read', replace_file_content: 'Edit', edit_file: 'Edit',
-  write_file: 'Write', run_command: 'Bash', list_dir: 'LS', search_web: 'WebSearch',
+  write_file: 'Write', write_to_file: 'Write', multi_replace_file_content: 'MultiEdit',
+  run_command: 'Bash', list_dir: 'LS', search_web: 'WebSearch',
   ask_question: 'AskUserQuestion', exit_plan_mode: 'ExitPlanMode', enter_plan_mode: 'EnterPlanMode',
 }));
 const native = new Set(['Skill', 'AskUserQuestion', 'ExitPlanMode', 'EnterPlanMode']);
 
 export function bareToolName(name: string) {
-  return name.replace(/^(?:mcp__cosyee__|mcp_cosyee_|cosyee__|cosyee[.:])+/, '');
+  return name.replace(/^(?:mcp__cosyee__|mcp_cosyee_|cosyee__|cosyee[.:/])+/, '');
 }
 
 export function ccTool(source: EngineSource, name: string, input: Obj, bridge = false) {

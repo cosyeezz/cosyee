@@ -12,6 +12,7 @@ import type { MainEngine, EngineCaps } from '../types.js';
 import { EngineCore, type Delivery } from '../kit/core.js';
 import type { EngineEvent } from '../kit/events.js';
 import { CcShaper } from '../kit/shaper.js';
+import { planReason } from '../kit/plan.js';
 import { ccTool } from '../kit/toolNames.js';
 import { TranscriptStore } from '../kit/transcript.js';
 import { Acp, elicit } from './acp.js';
@@ -121,7 +122,7 @@ export class AgyEngine extends EngineCore implements MainEngine {
 
   private gate(name: string, input: Json) {
     const tool = ccTool('agy', name, input);
-    return denyNative(name) ?? this.stopForDrain() ?? gateReason(tool.name, tool.input, {
+    return denyNative(name) ?? this.stopForDrain() ?? planReason(this.config.permissionMode, tool) ?? gateReason(tool.name, tool.input, {
       mode: 'delegate', deny: this.deny, disabledAgents: [...(this.opts.disabledAgents?.('delegate') ?? [])],
       delegatePromptSent: true,
     }) ?? undefined;
@@ -132,7 +133,7 @@ export class AgyEngine extends EngineCore implements MainEngine {
     if (method === 'elicitation/create') return elicit(this, p);
     if (method !== 'session/request_permission') throw Error('Unknown method');
     const tool = p.toolCall ?? {};
-    const allow = this.config.permissionMode !== 'plan' && !this.gate(tool.name ?? tool.title ?? '', tool.rawInput ?? tool.args ?? {});
+    const allow = !this.gate(tool.name ?? tool.title ?? '', tool.rawInput ?? tool.args ?? {});
     const option = p.options.find((o: Json) => o.kind === (allow ? 'allow_once' : 'reject_once'));
     return { outcome: option ? { outcome: 'selected', optionId: option.optionId } : { outcome: 'cancelled' } };
   }

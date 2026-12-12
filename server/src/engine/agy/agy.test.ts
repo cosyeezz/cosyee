@@ -128,11 +128,20 @@ it('cancels active tools', async () => {
   expect(f.onTurnEnd).toHaveBeenCalledWith(expect.objectContaining({ interrupted: true }));
 });
 
-it('selects allow_once in auto', async () => {
+it.each([
+  ['auto', { name: 'read_file' }, 'yes'],
+  ['auto', { name: 'write_to_file' }, 'yes'],
+  ['plan', { name: 'read_file' }, 'yes'],
+  ['plan', { name: 'write_to_file' }, 'no'],
+  ['plan', { name: 'replace_file_content' }, 'no'],
+  ['plan', { name: 'multi_replace_file_content' }, 'no'],
+  ['plan', { name: 'run_command', rawInput: { CommandLine: 'rm file' } }, 'no'],
+  ['plan', { title: 'run_command', args: { CommandLine: 'git status' } }, 'yes'],
+] as const)('checks %s permission for %j', async (permissionMode, toolCall, optionId) => {
   const f = setup();
-  engine.send('permission', config);
+  engine.send('permission ' + JSON.stringify(toolCall), { ...config, permissionMode });
   await f.done();
-  expect(rows().at(-1)?.result.outcome).toEqual({ outcome: 'selected', optionId: 'yes' });
+  expect(rows().at(-1)?.result.outcome).toEqual({ outcome: 'selected', optionId });
 });
 
 it.each([true, false])('elicitation answer %s', async accept => {
@@ -196,8 +205,9 @@ it('sends image blocks, forks the whole session and emits a compact boundary', a
 
 it('returns the plan card immediately and sets auto before the hidden follow-up', async () => {
   const f = setup();
-  engine.send('hello', { ...config, permissionMode: 'plan' });
+  engine.send('permission {"name":"cosyee/ExitPlanMode"}', { ...config, permissionMode: 'plan' });
   await f.done();
+  expect(rows().at(-1)?.result.outcome).toEqual({ outcome: 'selected', optionId: 'yes' });
   const token = rows()[2].params.mcpServers[0].url.split('/').at(-1);
   const response = await engineRpc(token, async () => ({
     id: 1, method: 'tools/call', params: { name: 'ExitPlanMode', arguments: { plan: 'proposal' } },
