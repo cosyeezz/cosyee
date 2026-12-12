@@ -1,4 +1,5 @@
 // 组装并启动服务：HTTP + WebSocket。index.ts 与 smoke 脚本都通过 startServer 使用它。
+import { ProxyService } from './proxy/service.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -610,6 +611,9 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     skillPath: path.join(dataHome(), 'claude-plugin', 'skills', 'toolkit', 'tailnet', 'SKILL.md'),
   });
   network.start();
+  // 内置代理：本地网关 + 注入（mode≠off 时启动网关、写代理环境变量、装全局 dispatcher）
+  const proxy = new ProxyService();
+  await proxy.start().catch((e) => console.error('[proxy] 启动失败:', e));
   // 工具箱「文件传输」：后台用本机 tailscaled 接收 Taildrop 文件（没有 tailscale 时只记状态，不报错）
   const transfer = new TransferService({ dir: path.join(dataHome(), 'files'), broadcast: (msg) => broadcastGlobal(msg) });
   transfer.start();
@@ -1863,6 +1867,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     loginStates,
     evolve,
     network,
+    proxy,
     tailnetNodes,
     rdpStats,
     collabPeers,
@@ -2102,6 +2107,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       collabPeers.stop();
       setRemoteAgentsProvider(null);
       network.stop();
+      await proxy.stop().catch(() => {});
       rdpStats.stop();
       transfer.stop();
       checkin?.stop();

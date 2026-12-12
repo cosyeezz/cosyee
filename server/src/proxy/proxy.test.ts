@@ -1,0 +1,376 @@
+import http from 'node:http';
+import net from 'node:net';
+import os from 'node:os';
+import fs from 'node:fs';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { Agent, ProxyAgent, fetch as undiciFetch, getGlobalDispatcher, setGlobalDispatcher } from 'undici';
+import { DEFAULT_DIRECT_CIDRS, DEFAULT_DIRECT_DOMAINS } from '@cosyee/shared';
+import { createDirectMatcher, noProxyValue, parseCidr } from './match.js';
+import { ProxyGateway, proxyAuthUser, type GatewayRoute } from './gateway.js';
+import { parseUpstream, type Upstream } from './upstream.js';
+import { CosyeeDispatcher } from './dispatcher.js';
+import { applyProxyEnv, childExtraEnv, gitSshCommand, resetProxyEnvForTest, withProxyChildEnv } from './env.js';
+import { resetProxyRuntimeForTest, setProxyRuntime, type ProxyRuntime } from './runtime.js';
+import { chromeProxyArgs, cdpOverrides } from './chrome.js';
+import { acceptLanguageFor, probeExit } from './exit.js';
+import { mergeSettings, defaultProxySettings, ProxySettingsStore } from './settings.js';
+import { ProxyService } from './service.js';
+import { cleanEnv } from '../claude/bin.js';
+
+const listen = (srv: net.Server) => new Promise<number>((r) => srv.listen(0, '127.0.0.1', () => r((srv.address() as net.AddressInfo).port)));
+const closeSrv = (srv: net.Server) => new Promise<void>((r) => srv.close(() => r()));
+
+/** 极简 HTTP CONNECT 上游代理，记录收到的 CONNECT 目标 */
+function fakeUpstream() {
+  const seen: string[] = [];
+  const srv = http.createServer((req, res) => {
+    seen.push(`GET ${req.url}`);
+    res.end('via-upstream');
+  });
+  srv.on('connect', (req, sock: net.Socket, head) => {
+    seen.push(req.url ?? '');
+    const [host, port] = (req.url ?? '').split(':');
+    const up = net.connect(Number(port), host === 'example.test' ? '127.0.0.1' : host!, () => {
+      sock.write('HTTP/1.1 200 OK\r\n\r\n');
+      if (head.length) up.write(head);
+      up.pipe(sock);
+      sock.pipe(up);
+    });
+    up.on('error', () => sock.destroy());
+  });
+  return { srv, seen };
+}
+
+function origin(body = 'origin-ok') {
+  const hits: string[] = [];
+  const srv = http.createServer((req, res) => {
+    hits.push(`${req.headers.host}${req.url}`);
+    res.end(body);
+  });
+  return { srv, hits };
+}
+
+const rt = (over: Partial<ProxyRuntime> = {}): ProxyRuntime => ({
+  mode: 'custom',
+  gatewayPort: 18080,
+  directCidrs: [...DEFAULT_DIRECT_CIDRS],
+  directDomains: [...DEFAULT_DIRECT_DOMAINS],
+  keepChinese: false,
+  exit: { ip: '1.2.3.4', country: 'US', timezone: 'America/Los_Angeles', acceptLanguage: 'en-US,en', source: 't', at: 1 },
+  ...over,
+});
+
+describe('白名单匹配', () => {
+  const m = createDirectMatcher(DEFAULT_DIRECT_CIDRS, [...DEFAULT_DIRECT_DOMAINS, 'corp.example']);
+  it('CIDR（v4 / v6 / 映射地址）', () => {
+    for (const h of ['127.0.0.1', '10.1.2.3', '172.20.0.1', '192.168.1.5', '100.100.1.1', '::1', '[fe80::1]', '::ffff:192.168.0.1', '169.254.1.1']) {
+      expect(m.match(h), h).toBe(true);
+    }
+    for (const h of ['8.8.8.8', '172.32.0.1', '100.128.0.1', '2001:db8::1', '160.79.104.10']) expect(m.match(h), h).toBe(false);
+  });
+  it('域名后缀', () => {
+    for (const h of ['localhost', 'foo.local', 'my-pc.tail1234.ts.net', 'corp.example', 'a.corp.example', 'LOCALHOST.']) expect(m.match(h), h).toBe(true);
+    for (const h of ['ts.net.evil.com', 'xcorp.example', 'api.anthropic.com', 'notlocal']) expect(m.match(h), h).toBe(false);
+  });
+  it('parseCidr 拒绝非法值', () => {
+    expect(parseCidr('10.0.0.0/33')).toBeNull();
+    expect(parseCidr('abc')).toBeNull();
+    expect(parseCidr('fe80::/10')).not.toBeNull();
+  });
+  it('NO_PROXY 包含 CIDR 与域名', () => {
+    const v = noProxyValue(['10.0.0.0/8'], ['.ts.net', 'localhost']);
+    expect(v.split(',')).toEqual(expect.arrayContaining(['10.0.0.0/8', 'ts.net', '.ts.net', 'localhost', '127.0.0.1']));
+  });
+});
+
+describe('上游解析', () => {
+  it('http / socks5 / 带认证', () => {
+    expect(parseUpstream('http://127.0.0.1:7890')).toEqual({ kind: 'http', host: '127.0.0.1', port: 7890 });
+    expect(parseUpstream('socks5://u:p%40@h:1080')).toEqual({ kind: 'socks5', host: 'h', port: 1080, user: 'u', pass: 'p@' });
+    expect(parseUpstream('ftp://x:1')).toBeNull();
+  });
+  it('Proxy-Authorization 用户名', () => {
+    expect(proxyAuthUser(`Basic ${Buffer.from('direct:').toString('base64')}`)).toBe('direct');
+    expect(proxyAuthUser(undefined)).toBeNull();
+  });
+});
+
+describe('网关', () => {
+  let up: ReturnType<typeof fakeUpstream>;
+  let org: ReturnType<typeof origin>;
+  let upPort: number;
+  let orgPort: number;
+  let gw: ProxyGateway;
+  let route: GatewayRoute;
+  const matcher = createDirectMatcher(['127.0.0.0/8'], ['localhost']);
+
+  beforeEach(async () => {
+    up = fakeUpstream();
+    org = origin();
+    upPort = await listen(up.srv);
+    orgPort = await listen(org.srv);
+    route = { mode: 'custom', matcher, upstream: { kind: 'http', host: '127.0.0.1', port: upPort } };
+    gw = new ProxyGateway({ route: () => route });
+    await gw.listen(0);
+  });
+  afterEach(async () => {
+    await gw.close();
+    await closeSrv(up.srv);
+    await closeSrv(org.srv);
+  });
+
+  const viaGateway = (url: string, auth?: string) => {
+    const agent = new ProxyAgent({ uri: `http://${auth ? `${auth}@` : ''}127.0.0.1:${gw.port}` });
+    return undiciFetch(url, { dispatcher: agent }).finally(() => void agent.close());
+  };
+
+  it('非白名单 CONNECT 经上游转发', async () => {
+    // example.test 由假上游解析为 127.0.0.1；用 https 以外的端口走 CONNECT：ProxyAgent 对 http 目标也用 CONNECT 隧道
+    const r = await viaGateway(`http://example.test:${orgPort}/a`);
+    expect(await r.text()).toBe('origin-ok');
+    expect(up.seen).toContain(`example.test:${orgPort}`);
+  });
+
+  it('白名单直连并登记，不经上游', async () => {
+    const r = await viaGateway(`http://127.0.0.1:${orgPort}/b`);
+    expect(await r.text()).toBe('origin-ok');
+    expect(up.seen).toHaveLength(0);
+  });
+
+  it('标记直连（用户名 direct）不经上游，并登记为合法直连', async () => {
+    // 能直连的目标：登记
+    const s2 = net.connect(gw.port!, '127.0.0.1');
+    await new Promise((r) => s2.once('connect', r));
+    s2.write(`CONNECT localhost:${orgPort} HTTP/1.1\r\nHost: x\r\nProxy-Authorization: Basic ${Buffer.from('direct:').toString('base64')}\r\n\r\n`);
+    const head = await new Promise<string>((r) => s2.once('data', (d) => r(d.toString())));
+    expect(head).toMatch(/^HTTP\/1\.1 200/);
+    expect(up.seen).toHaveLength(0);
+    expect(gw.directSockets().map((d) => d.reason)).toContain('marked');
+    s2.destroy();
+  });
+
+  it('上游不可达：CONNECT 返回 502，HTTP absolute-form 返回 502', async () => {
+    await closeSrv(up.srv);
+    up.srv = http.createServer();
+    await listen(up.srv);
+    route = { ...route, upstream: { kind: 'http', host: '127.0.0.1', port: 1 } as Upstream };
+    await expect(viaGateway(`https://example.test:${orgPort}/`)).rejects.toThrow();
+    const res = await new Promise<http.IncomingMessage & { body: string }>((resolve) => {
+      const req = http.request({ host: '127.0.0.1', port: gw.port!, path: `http://example.test:${orgPort}/x`, method: 'GET' }, (r) => {
+        let b = '';
+        r.on('data', (d) => (b += d));
+        r.on('end', () => resolve(Object.assign(r, { body: b })));
+      });
+      req.end();
+    });
+    expect(res.statusCode).toBe(502);
+    expect(res.body).toContain('Cosyee 代理不可达');
+  });
+
+  it('没有上游时拒绝（fail-closed），off 模式全部直连', async () => {
+    route = { mode: 'system', matcher, upstream: null, upstreamError: '没有读到系统 HTTP 代理' };
+    const r = await new Promise<number>((resolve) => {
+      http.get({ host: '127.0.0.1', port: gw.port!, path: `http://example.test:${orgPort}/x` }, (res) => resolve(res.statusCode ?? 0));
+    });
+    expect(r).toBe(502);
+    route = { mode: 'off', matcher, upstream: null };
+    const r2 = await viaGateway(`http://localhost:${orgPort}/y`);
+    expect(await r2.text()).toBe('origin-ok');
+    expect(up.seen).toHaveLength(0);
+  });
+
+  it('HTTP absolute-form 经上游隧道转发', async () => {
+    const body = await new Promise<string>((resolve) => {
+      http.get({ host: '127.0.0.1', port: gw.port!, path: `http://example.test:${orgPort}/abs` }, (res) => {
+        let b = '';
+        res.on('data', (d) => (b += d));
+        res.on('end', () => resolve(b));
+      });
+    });
+    expect(body).toBe('origin-ok');
+    expect(up.seen).toContain(`example.test:${orgPort}`);
+    expect(org.hits).toContain(`example.test:${orgPort}/abs`);
+  });
+});
+
+describe('CosyeeDispatcher', () => {
+  afterEach(() => resetProxyRuntimeForTest());
+
+  it('未生效全部直连；生效后白名单直连、其余经网关', () => {
+    let cur = rt({ mode: 'off', gatewayPort: null });
+    const d = new CosyeeDispatcher(() => cur, new Agent());
+    expect(d.pick('https://api.anthropic.com').via).toBe('direct');
+    cur = rt();
+    expect(d.pick('https://api.anthropic.com').via).toBe('gateway');
+    expect(d.pick('http://127.0.0.1:3000').via).toBe('direct');
+    expect(d.pick('http://pc.tail1.ts.net').via).toBe('direct');
+    expect(d.pick('http://192.168.1.2').via).toBe('direct');
+    void d.close();
+  });
+
+  it('设为全局 dispatcher 后 Node 内置 fetch 经网关', async () => {
+    const seen: string[] = [];
+    const gwSrv = http.createServer((req, res) => {
+      seen.push(req.url ?? '');
+      res.end('from-gateway');
+    });
+    gwSrv.on('connect', (req, sock: net.Socket) => {
+      seen.push(req.url ?? '');
+      sock.end('HTTP/1.1 502 Bad Gateway\r\n\r\n');
+    });
+    const port = await listen(gwSrv);
+    const prev = getGlobalDispatcher();
+    const d = new CosyeeDispatcher(() => rt({ gatewayPort: port }), new Agent());
+    setGlobalDispatcher(d);
+    try {
+      // 内置 fetch（不是 undici 包的 fetch）
+      await globalThis.fetch('http://not-whitelisted.example:81/p').catch(() => null);
+      expect(seen.some((s) => s.includes('not-whitelisted.example'))).toBe(true);
+    } finally {
+      setGlobalDispatcher(prev);
+      await d.close();
+      await closeSrv(gwSrv);
+    }
+  });
+});
+
+describe('环境注入', () => {
+  const saved = { ...process.env };
+  afterEach(() => {
+    for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k];
+    Object.assign(process.env, saved);
+    resetProxyEnvForTest();
+    resetProxyRuntimeForTest();
+  });
+
+  it('applyProxyEnv 写代理变量但不写 TZ；off 时恢复原值', () => {
+    const tzBefore = process.env.TZ;
+    process.env.HTTPS_PROXY = 'http://user-original:1';
+    applyProxyEnv(rt());
+    expect(process.env.HTTPS_PROXY).toBe('http://127.0.0.1:18080');
+    expect(process.env.no_proxy).toContain('.ts.net');
+    expect(process.env.TZ).toBe(tzBefore);
+    applyProxyEnv(rt({ mode: 'off', gatewayPort: null }));
+    expect(process.env.HTTPS_PROXY).toBe('http://user-original:1');
+    // Windows 的 process.env 不区分大小写
+    if (process.platform !== 'win32') expect(process.env.https_proxy).toBeUndefined();
+  });
+
+  it('childExtraEnv：TZ、JAVA_TOOL_OPTIONS 追加、GIT_SSH_COMMAND 不覆盖用户值', () => {
+    const e = childExtraEnv({ JAVA_TOOL_OPTIONS: '-Xmx1g -Dhttp.proxyHost=old' }, rt(), 'linux');
+    expect(e.TZ).toBe('America/Los_Angeles');
+    expect(e.JAVA_TOOL_OPTIONS).toMatch(/^-Xmx1g -Dhttp\.proxyHost=127\.0\.0\.1 /);
+    expect(e.JAVA_TOOL_OPTIONS).not.toContain('old');
+    expect(e.GIT_SSH_COMMAND).toContain('nc -X connect -x 127.0.0.1:18080');
+    expect(childExtraEnv({ GIT_SSH_COMMAND: 'ssh -i k' }, rt(), 'linux').GIT_SSH_COMMAND).toBeUndefined();
+    expect(childExtraEnv({}, rt({ mode: 'off', gatewayPort: null }))).toEqual({});
+  });
+
+  it('gitSshCommand：Windows 找不到 connect.exe 时为 null', () => {
+    expect(gitSshCommand(1, 'win32', () => null)).toBeNull();
+    expect(gitSshCommand(1, 'win32', () => 'C:\\Git\\mingw64\\bin\\connect.exe')).toContain("'C:/Git/mingw64/bin/connect.exe' -H 127.0.0.1:1");
+  });
+
+  it('cleanEnv 在代理生效时叠加代理变量与 TZ，服务端 process.env.TZ 不变', () => {
+    const tzBefore = process.env.TZ;
+    setProxyRuntime(rt());
+    const env = cleanEnv({ PATH: '/bin', CLAUDE_CODE_X: '1' });
+    expect(env.HTTPS_PROXY).toBe('http://127.0.0.1:18080');
+    expect(env.TZ).toBe('America/Los_Angeles');
+    expect(env.CLAUDE_CODE_X).toBeUndefined();
+    expect(process.env.TZ).toBe(tzBefore);
+    resetProxyRuntimeForTest();
+    expect(cleanEnv({ PATH: '/bin' })).toEqual({ PATH: '/bin' });
+  });
+
+  it('withProxyChildEnv 替换大小写不同的旧代理变量', () => {
+    const env = withProxyChildEnv({ Https_Proxy: 'http://old:1' }, rt(), 'linux');
+    expect(env.Https_Proxy).toBeUndefined();
+    expect(env.HTTPS_PROXY).toBe('http://127.0.0.1:18080');
+  });
+});
+
+describe('Chrome 参数与 CDP 覆盖', () => {
+  it('生效时包含代理、WebRTC、QUIC、DNS 规则；未生效为空', () => {
+    const a = chromeProxyArgs(rt());
+    expect(a).toContain('--proxy-server=http://127.0.0.1:18080');
+    expect(a).toContain('--force-webrtc-ip-handling-policy=disable_non_proxied_udp');
+    expect(a).toContain('--disable-quic');
+    expect(a.find((x) => x.startsWith('--host-resolver-rules='))).toMatch(/MAP \* ~NOTFOUND , EXCLUDE localhost .*EXCLUDE \*\.ts\.net/);
+    expect(chromeProxyArgs(rt({ mode: 'off', gatewayPort: null }))).toEqual([]);
+  });
+  it('keepChinese 时只覆盖时区', () => {
+    expect(cdpOverrides(rt())).toEqual({ timezoneId: 'America/Los_Angeles', locale: 'en-US', acceptLanguage: 'en-US,en' });
+    expect(cdpOverrides(rt({ keepChinese: true }))).toEqual({ timezoneId: 'America/Los_Angeles', locale: null, acceptLanguage: null });
+  });
+});
+
+describe('出口探测', () => {
+  it('首个来源失败时换下一个', async () => {
+    const calls: string[] = [];
+    const info = await probeExit(async (url) => {
+      calls.push(url);
+      if (url.includes('ipinfo')) throw new Error('down');
+      return { ok: true, status: 200, text: async () => JSON.stringify({ ip: '5.6.7.8', country_code: 'jp', timezone: 'Asia/Tokyo' }) };
+    }, () => 42);
+    expect(info).toEqual({ ip: '5.6.7.8', country: 'JP', timezone: 'Asia/Tokyo', acceptLanguage: 'ja-JP,ja,en', source: 'ipapi.co', at: 42 });
+    expect(calls).toHaveLength(2);
+    expect(acceptLanguageFor('ZZ')).toBe('en-US,en');
+  });
+});
+
+describe('设置与服务', () => {
+  let dir: string;
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cz-proxy-'));
+  });
+  afterEach(() => {
+    fs.rmSync(dir, { recursive: true, force: true });
+    resetProxyRuntimeForTest();
+  });
+
+  it('mergeSettings 校验', () => {
+    const d = defaultProxySettings();
+    expect(() => mergeSettings(d, { mode: 'custom' })).toThrow('自定义模式需要填写上游代理地址');
+    expect(() => mergeSettings(d, { customUrl: 'nope' })).toThrow();
+    expect(() => mergeSettings(d, { directCidrs: ['1.2.3.4/40'] })).toThrow('不合法的 CIDR');
+    expect(mergeSettings(d, { mode: 'custom', customUrl: 'socks5://127.0.0.1:1080', directDomains: ['*.corp.example'] })).toMatchObject({
+      mode: 'custom',
+      directDomains: ['.corp.example'],
+    });
+  });
+
+  it('custom 模式：启动网关、持久化端口、发布运行时；上游不可达时状态为不可达', async () => {
+    const store = new ProxySettingsStore(path.join(dir, 'settings.json'));
+    store.save({ ...defaultProxySettings(), mode: 'custom', customUrl: 'http://127.0.0.1:1' });
+    const svc = new ProxyService({ store, applyGlobals: false, timers: false, probeExit: async () => { throw new Error('x'); } });
+    await svc.start();
+    try {
+      const st = svc.status();
+      expect(st.gatewayRunning).toBe(true);
+      expect(st.gatewayPort).toBeGreaterThan(0);
+      expect(store.load().gatewayPort).toBe(st.gatewayPort);
+      expect(st.health.reachable).toBe(false);
+      expect(svc.brief()).toMatchObject({ mode: 'custom', reachable: false });
+      // 切到 off：网关仍在，状态清空
+      await svc.update({ mode: 'off' });
+      expect(svc.status()).toMatchObject({ mode: 'off', gatewayRunning: true, exit: null });
+    } finally {
+      await svc.stop();
+    }
+  });
+
+  it('system 模式读不到系统代理时 fail-closed', async () => {
+    const store = new ProxySettingsStore(path.join(dir, 'settings.json'));
+    store.save({ ...defaultProxySettings(), mode: 'system' });
+    const svc = new ProxyService({ store, applyGlobals: false, timers: false, readSystemProxy: async () => null, probeExit: async () => { throw new Error('x'); } });
+    await svc.start();
+    try {
+      expect(svc.route().upstream).toBeNull();
+      expect(svc.status().health.error).toContain('没有读到系统 HTTP 代理');
+    } finally {
+      await svc.stop();
+    }
+  });
+});

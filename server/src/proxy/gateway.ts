@@ -1,0 +1,258 @@
+// Cosyee 本地网关：127.0.0.1 上的 HTTP 正向代理（absolute-form + CONNECT），服务端全部出网流量的唯一出口。
+// 路由：白名单 / 标记直连（Proxy-Authorization 用户名 direct）/ off 模式 → 直连并登记；其余走上游；上游不可达 → 502（fail-closed）。
+import http from 'node:http';
+import type net from 'node:net';
+import type { Duplex } from 'node:stream';
+import type { ProxyMode } from '@cosyee/shared';
+import type { DirectMatcher } from './match.js';
+import { splitHostPort } from './match.js';
+import { connectDirect, connectViaUpstream, type Upstream } from './upstream.js';
+
+export interface GatewayRoute {
+  mode: ProxyMode;
+  matcher: DirectMatcher;
+  /** 当前上游；null 表示没有可用上游（附 upstreamError 说明） */
+  upstream: Upstream | null;
+  upstreamError?: string;
+}
+
+export interface DirectSocketInfo {
+  localAddress: string;
+  localPort: number;
+  remoteAddress: string;
+  remotePort: number;
+  host: string;
+  /** 直连原因 */
+  reason: 'whitelist' | 'marked' | 'off';
+  since: number;
+}
+
+export interface GatewayDeps {
+  route: () => GatewayRoute;
+  connectDirect?: typeof connectDirect;
+  connectViaUpstream?: typeof connectViaUpstream;
+  /** 上游失败回调（供健康状态即时更新） */
+  onUpstreamError?: (err: Error) => void;
+}
+
+export const UNREACHABLE_PREFIX = 'Cosyee 代理不可达';
+
+const HOP_HEADERS = new Set([
+  'proxy-authorization',
+  'proxy-connection',
+  'proxy-authenticate',
+  'connection',
+  'keep-alive',
+  'te',
+  'trailer',
+  'transfer-encoding',
+  'upgrade',
+]);
+
+/** Proxy-Authorization: Basic base64(user:pass) 的用户名；没有或格式不对返回 null */
+export function proxyAuthUser(header: string | string[] | undefined): string | null {
+  const h = Array.isArray(header) ? header[0] : header;
+  if (!h) return null;
+  const m = /^\s*Basic\s+([A-Za-z0-9+/=]+)\s*$/i.exec(h);
+  if (!m) return null;
+  const dec = Buffer.from(m[1]!, 'base64').toString('utf8');
+  const i = dec.indexOf(':');
+  return decodeURIComponent(i >= 0 ? dec.slice(0, i) : dec);
+}
+
+export class ProxyGateway {
+  private server: http.Server | null = null;
+  private readonly sockets = new Set<net.Socket>();
+  private readonly direct = new Map<net.Socket, DirectSocketInfo>();
+  private boundPort: number | null = null;
+
+  constructor(private readonly deps: GatewayDeps) {}
+
+  get port(): number | null {
+    return this.boundPort;
+  }
+
+  get running(): boolean {
+    return this.server !== null && this.boundPort !== null;
+  }
+
+  /** 当前登记的合法直连 socket（供泄露监控排除） */
+  directSockets(): DirectSocketInfo[] {
+    return [...this.direct.values()];
+  }
+
+  /** 监听 127.0.0.1:port（0 = 随机）；端口被占用时抛 EADDRINUSE */
+  async listen(port: number): Promise<number> {
+    if (this.server) return this.boundPort!;
+    const server = http.createServer((req, res) => void this.onRequest(req, res));
+    server.on('connect', (req: http.IncomingMessage, sock: Duplex, head: Buffer) => void this.onConnect(req, sock as net.Socket, head));
+    server.on('connection', (s: net.Socket) => {
+      this.sockets.add(s);
+      s.once('close', () => this.sockets.delete(s));
+    });
+    server.on('clientError', (_e, s) => {
+      try {
+        s.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+      } catch {
+        /* ignore */
+      }
+    });
+    // 长连接隧道不受请求超时限制
+    server.requestTimeout = 0;
+    server.headersTimeout = 30_000;
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen({ host: '127.0.0.1', port }, () => {
+        server.off('error', reject);
+        resolve();
+      });
+    });
+    server.on('error', (e) => console.warn('[proxy] 网关出错:', e));
+    this.server = server;
+    this.boundPort = (server.address() as net.AddressInfo).port;
+    return this.boundPort;
+  }
+
+  async close(): Promise<void> {
+    const s = this.server;
+    this.server = null;
+    this.boundPort = null;
+    if (!s) return;
+    for (const sock of this.sockets) sock.destroy();
+    for (const sock of this.direct.keys()) sock.destroy();
+    this.direct.clear();
+    await new Promise<void>((r) => s.close(() => r()));
+  }
+
+  /** 决定 host 的去向 */
+  private decide(host: string, authUser: string | null): { direct: DirectSocketInfo['reason'] } | { upstream: Upstream } | { error: string } {
+    const rt = this.deps.route();
+    if (rt.mode === 'off') return { direct: 'off' };
+    if (authUser === 'direct') return { direct: 'marked' };
+    if (rt.matcher.match(host)) return { direct: 'whitelist' };
+    if (!rt.upstream) return { error: rt.upstreamError || '没有可用的上游代理' };
+    return { upstream: rt.upstream };
+  }
+
+  private async open(host: string, port: number, authUser: string | null): Promise<net.Socket> {
+    const d = this.decide(host, authUser);
+    if ('error' in d) throw new Error(d.error);
+    if ('direct' in d) {
+      const sock = await (this.deps.connectDirect ?? connectDirect)(host, port);
+      const info: DirectSocketInfo = {
+        localAddress: sock.localAddress ?? '',
+        localPort: sock.localPort ?? 0,
+        remoteAddress: sock.remoteAddress ?? '',
+        remotePort: sock.remotePort ?? port,
+        host,
+        reason: d.direct,
+        since: Date.now(),
+      };
+      this.direct.set(sock, info);
+      sock.once('close', () => this.direct.delete(sock));
+      return sock;
+    }
+    try {
+      return await (this.deps.connectViaUpstream ?? connectViaUpstream)(d.upstream, host, port);
+    } catch (e) {
+      const err = e as Error & { code?: string };
+      if (err.code === 'upstream_unreachable' || err.code === 'timeout') this.deps.onUpstreamError?.(err);
+      throw err;
+    }
+  }
+
+  private async onConnect(req: http.IncomingMessage, client: net.Socket, head: Buffer): Promise<void> {
+    client.on('error', () => client.destroy());
+    const target = splitHostPort(req.url ?? '', 443);
+    if (!target) {
+      client.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+      return;
+    }
+    let up: net.Socket;
+    try {
+      up = await this.open(target.host, target.port, proxyAuthUser(req.headers['proxy-authorization']));
+    } catch (e) {
+      if (client.destroyed) return;
+      const body = `${UNREACHABLE_PREFIX}: ${(e as Error).message}\n`;
+      client.end(
+        `HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`,
+      );
+      return;
+    }
+    if (client.destroyed) {
+      up.destroy();
+      return;
+    }
+    up.on('error', () => client.destroy());
+    client.on('close', () => up.destroy());
+    up.on('close', () => client.destroy());
+    client.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+    if (head.length) up.write(head);
+    up.pipe(client);
+    client.pipe(up);
+    up.resume();
+  }
+
+  private async onRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    const fail = (code: number, msg: string) => {
+      if (res.headersSent) {
+        res.destroy();
+        return;
+      }
+      res.writeHead(code, { 'content-type': 'text/plain; charset=utf-8', connection: 'close' });
+      res.end(`${msg}\n`);
+    };
+    let url: URL;
+    try {
+      url = new URL(req.url ?? '');
+    } catch {
+      return fail(400, 'Cosyee 网关只接受代理请求（absolute-form）');
+    }
+    if (url.protocol !== 'http:') return fail(400, `Cosyee 网关不支持 ${url.protocol} 的 absolute-form 请求，请用 CONNECT`);
+    const host = url.hostname.replace(/^\[|\]$/g, '');
+    const port = Number(url.port || 80);
+    let sock: net.Socket;
+    try {
+      sock = await this.open(host, port, proxyAuthUser(req.headers['proxy-authorization']));
+    } catch (e) {
+      return fail(502, `${UNREACHABLE_PREFIX}: ${(e as Error).message}`);
+    }
+    const headers: http.OutgoingHttpHeaders = {};
+    for (const [k, v] of Object.entries(req.headers)) {
+      if (v === undefined || HOP_HEADERS.has(k.toLowerCase())) continue;
+      headers[k] = v;
+    }
+    headers.connection = 'close';
+    headers.host = url.host;
+    const out = http.request({
+      method: req.method,
+      host,
+      port,
+      path: `${url.pathname}${url.search}`,
+      headers,
+      // 不传 agent：Node 只在没有 agent 时使用 createConnection（agent: false 会新建 Agent 并忽略它）
+      createConnection: () => {
+        sock.resume();
+        return sock;
+      },
+    });
+    out.on('response', (r) => {
+      const h: http.OutgoingHttpHeaders = {};
+      for (const [k, v] of Object.entries(r.headers)) {
+        if (v === undefined || HOP_HEADERS.has(k.toLowerCase())) continue;
+        h[k] = v;
+      }
+      res.writeHead(r.statusCode ?? 502, r.statusMessage, h);
+      r.pipe(res);
+    });
+    out.on('error', (e) => {
+      sock.destroy();
+      fail(502, `${UNREACHABLE_PREFIX}: ${e.message}`);
+    });
+    res.on('close', () => {
+      out.destroy();
+      sock.destroy();
+    });
+    req.pipe(out);
+  }
+}

@@ -1,4 +1,5 @@
 // IMAP 连接池、代理解析、预设配置、消息 ID 编解码与正文解析辅助
+import { gatewayUrl } from '../proxy/runtime.js';
 import { scheduler } from '../scheduler/index.js';
 import { ImapFlow, type ImapFlowOptions } from 'imapflow';
 import type { ParsedMail } from 'mailparser';
@@ -164,6 +165,9 @@ export async function resolveMailProxy(
   const raw = (proxy ?? 'auto').trim();
   if (!raw || raw === 'none') return undefined;
   if (raw === 'auto') {
+    // 内置代理生效时一律走 Cosyee 网关
+    const gw = gatewayUrl();
+    if (gw) return gw;
     const env = deps?.env ?? process.env;
     const sys = await (deps?.readSystemProxy ? deps.readSystemProxy() : readSystemProxy(process.platform));
     return defaultProxyUrl(env, sys) ?? undefined;

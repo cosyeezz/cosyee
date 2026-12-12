@@ -39,6 +39,7 @@
 // 推送：ServerMsg { t: 'evolve'; summary: EvolveSummary }
 
 import type { Effort, SessionSummary } from './protocol.ts';
+import type { ProxyBrief } from './proxy.ts';
 
 /** 可被优化的内置对象 */
 export type EvolveTarget =
@@ -682,6 +683,8 @@ export interface NetworkStatus {
   netcheck?: NetcheckInfo | null;
   /** 绕开代理 TUN 因 UDP 探测失败自动关闭时的记录 */
   bypassAutoOff?: NetBypassAutoOff | null;
+  /** 内置代理简要状态（服务端启用了代理模块时才有） */
+  proxy?: ProxyBrief;
 }
 
 export interface NetworkFixPrompt {

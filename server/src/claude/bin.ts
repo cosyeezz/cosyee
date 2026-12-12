@@ -5,10 +5,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { applyApiEnv, apiSettingsEnv, readEffectiveApiConfig, stripApiEnv } from '../accounts/api-config.js';
 import { activeConfigDir, cosyeeHome } from '../paths.js';
+import { withProxyChildEnv } from '../proxy/env.js';
 
 const isWin = process.platform === 'win32';
 
-/** 继承当前环境，但删除所有 CLAUDE_CODE_* 与 CLAUDECODE（避免被外层 Claude Code 会话的设置影响）。 */
+/** 继承当前环境，但删除所有 CLAUDE_CODE_* 与 CLAUDECODE（避免被外层 Claude Code 会话的设置影响）；代理生效时叠加代理变量。 */
 export function cleanEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const [k, v] of Object.entries(base)) {
@@ -16,7 +17,8 @@ export function cleanEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessE
     if (key.startsWith('CLAUDE_CODE_') || key === 'CLAUDECODE') continue;
     env[k] = v;
   }
-  return env;
+  // 代理生效时：HTTPS_PROXY 等指向网关，另加 TZ / JAVA_TOOL_OPTIONS / GIT_SSH_COMMAND（只进子进程）
+  return withProxyChildEnv(env);
 }
 
 type BeforeClaudeEnvHook = (dir: string) => void;

@@ -33,3 +33,4 @@ export * from './vault.ts';
 export * from './address.ts';
 export * from './keepLogin.ts';
 export * from './schedule.ts';
+export * from './proxy.ts';

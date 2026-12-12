@@ -1,0 +1,283 @@
+// 代理服务：设置 → 网关 → 上游解析与健康检查 → 出口探测 → 发布运行时快照（环境变量、全局 dispatcher、注入点）。
+import type { ProxyBrief, ProxyExitInfo, ProxySettings, ProxyStatus, ProxyUpstreamHealth } from '@cosyee/shared';
+import { readSystemProxy } from '../android/sysproxy.js';
+import { installGlobalDispatcher } from './dispatcher.js';
+import { applyProxyEnv } from './env.js';
+import { gatewayFetcher, probe204, probeExit } from './exit.js';
+import { ProxyGateway, type GatewayRoute } from './gateway.js';
+import { createDirectMatcher, type DirectMatcher } from './match.js';
+import { chromeNeedsRestart, getProxyRuntime, setProxyRuntime } from './runtime.js';
+import { effectiveDirect, mergeSettings, ProxySettingsStore } from './settings.js';
+import { describeUpstream, parseUpstream, upstreamTcpOk, type Upstream } from './upstream.js';
+
+const TCP_CHECK_MS = 5_000;
+const HTTP_CHECK_MS = 60_000;
+const SYSTEM_REFRESH_MS = 30_000;
+const EXIT_REFRESH_MS = 10 * 60_000;
+
+export interface ProxyServiceDeps {
+  store?: ProxySettingsStore;
+  readSystemProxy?: () => Promise<string | null>;
+  gateway?: (route: () => GatewayRoute) => ProxyGateway;
+  /** 默认开启：真实安装全局 dispatcher、写 process.env；测试关掉 */
+  applyGlobals?: boolean;
+  /** 默认开启：启动定时健康检查 */
+  timers?: boolean;
+  probeExit?: (port: number) => Promise<ProxyExitInfo>;
+  probe204?: (port: number) => Promise<boolean>;
+  now?: () => number;
+}
+
+export class ProxyService {
+  private settings: ProxySettings;
+  private readonly store: ProxySettingsStore;
+  private gateway: ProxyGateway | null = null;
+  private portChanged = false;
+  private matcher: DirectMatcher;
+  private upstream: Upstream | null = null;
+  private upstreamError: string | undefined;
+  private systemCheckedAt = 0;
+  private health: ProxyUpstreamHealth = { upstream: null, reachable: null, tcpCheckedAt: null, httpCheckedAt: null, httpOk: null };
+  private exit: ProxyExitInfo | null = null;
+  private exitAt = 0;
+  private timers: NodeJS.Timeout[] = [];
+  private exitProbing: Promise<void> | null = null;
+  private readonly now: () => number;
+
+  constructor(private readonly deps: ProxyServiceDeps = {}) {
+    this.store = deps.store ?? new ProxySettingsStore();
+    this.settings = this.store.load();
+    this.matcher = this.buildMatcher();
+    this.now = deps.now ?? Date.now;
+  }
+
+  private buildMatcher(): DirectMatcher {
+    const d = effectiveDirect(this.settings);
+    return createDirectMatcher(d.cidrs, d.domains);
+  }
+
+  getSettings(): ProxySettings {
+    return structuredClone(this.settings);
+  }
+
+  /** 网关路由快照 */
+  route(): GatewayRoute {
+    return { mode: this.settings.mode, matcher: this.matcher, upstream: this.upstream, upstreamError: this.upstreamError };
+  }
+
+  async start(): Promise<void> {
+    if (this.settings.mode !== 'off') await this.activate();
+    if (this.deps.timers !== false) {
+      this.timers.push(setInterval(() => void this.tick(), TCP_CHECK_MS).unref());
+      this.timers.push(setInterval(() => void this.httpCheck(), HTTP_CHECK_MS).unref());
+    }
+  }
+
+  async stop(): Promise<void> {
+    for (const t of this.timers) clearInterval(t);
+    this.timers = [];
+    await this.gateway?.close();
+    this.gateway = null;
+  }
+
+  /** 保存设置并即时生效 */
+  async update(patch: Record<string, unknown>): Promise<ProxySettings> {
+    const next = mergeSettings(this.settings, patch);
+    const upstreamChanged = next.mode !== this.settings.mode || next.customUrl !== this.settings.customUrl;
+    this.settings = { ...next, gatewayPort: this.settings.gatewayPort };
+    this.matcher = this.buildMatcher();
+    this.store.save(this.settings);
+    if (this.settings.mode !== 'off') await this.activate();
+    else {
+      this.upstream = null;
+      this.upstreamError = undefined;
+      this.health = { upstream: null, reachable: null, tcpCheckedAt: null, httpCheckedAt: null, httpOk: null };
+      this.publish();
+    }
+    if (upstreamChanged && this.settings.mode !== 'off') {
+      this.exit = null;
+      this.exitAt = 0;
+      void this.refreshExit();
+    }
+    return this.getSettings();
+  }
+
+  /** 确保网关在跑、解析上游、发布运行时 */
+  private async activate(): Promise<void> {
+    await this.ensureGateway();
+    await this.resolveUpstream(true);
+    if (this.deps.applyGlobals !== false) installGlobalDispatcher();
+    this.publish();
+    await this.tcpCheck();
+    void this.refreshExit();
+  }
+
+  private async ensureGateway(): Promise<void> {
+    if (this.gateway?.running) return;
+    const gw = (this.deps.gateway ?? ((route) => new ProxyGateway({ route, onUpstreamError: () => this.markUnreachable() })))(() => this.route());
+    const want = this.settings.gatewayPort;
+    let port: number;
+    try {
+      port = await gw.listen(want);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'EADDRINUSE' || want === 0) throw e;
+      port = await gw.listen(0);
+      this.portChanged = true;
+      console.warn(`[proxy] 网关端口 ${want} 被占用，改用 ${port}；已运行的会话需要重启`);
+    }
+    this.gateway = gw;
+    if (port !== this.settings.gatewayPort) {
+      this.settings = { ...this.settings, gatewayPort: port };
+      this.store.save(this.settings);
+    }
+  }
+
+  private async resolveUpstream(force = false): Promise<void> {
+    const mode = this.settings.mode;
+    const before = describeUpstream(this.upstream);
+    if (mode === 'custom') {
+      this.upstream = parseUpstream(this.settings.customUrl);
+      this.upstreamError = this.upstream ? undefined : '自定义代理地址不合法';
+    } else if (mode === 'system') {
+      if (!force && this.now() - this.systemCheckedAt < SYSTEM_REFRESH_MS) return;
+      this.systemCheckedAt = this.now();
+      const raw = await (this.deps.readSystemProxy ?? (() => readSystemProxy(process.platform)))().catch(() => null);
+      const up = raw ? parseUpstream(raw) : null;
+      const self = this.gateway?.port;
+      if (up && self && up.port === self && /^(127\.|localhost$|::1$)/.test(up.host)) {
+        this.upstream = null;
+        this.upstreamError = '系统代理指向了 Cosyee 网关自身';
+      } else {
+        this.upstream = up;
+        this.upstreamError = up ? undefined : '没有读到系统 HTTP 代理（未开启，或只有 PAC / SOCKS）';
+      }
+    } else if (mode === 'kernel') {
+      this.upstream = null;
+      this.upstreamError = '内置内核尚未就绪';
+    } else {
+      this.upstream = null;
+      this.upstreamError = undefined;
+    }
+    if (describeUpstream(this.upstream) !== before) {
+      this.health = { ...this.health, upstream: describeUpstream(this.upstream), reachable: null };
+      if (!force) {
+        this.exit = null;
+        void this.refreshExit();
+      }
+    }
+  }
+
+  private markUnreachable(): void {
+    if (this.settings.mode === 'off') return;
+    this.health = { ...this.health, reachable: false, error: '上游代理连接失败' };
+  }
+
+  private async tick(): Promise<void> {
+    if (this.settings.mode === 'off') return;
+    await this.resolveUpstream();
+    await this.tcpCheck();
+    if (this.health.reachable && this.now() - this.exitAt > EXIT_REFRESH_MS) void this.refreshExit();
+  }
+
+  private async tcpCheck(): Promise<void> {
+    const up = this.upstream;
+    const was = this.health.reachable;
+    const ok = up ? await upstreamTcpOk(up) : false;
+    this.health = {
+      ...this.health,
+      upstream: describeUpstream(up),
+      reachable: ok,
+      error: ok ? undefined : up ? `连不上上游代理 ${describeUpstream(up)}` : this.upstreamError,
+      tcpCheckedAt: this.now(),
+    };
+    if (ok && was === false && !this.exit) void this.refreshExit();
+  }
+
+  private async httpCheck(): Promise<void> {
+    const port = this.gateway?.port;
+    if (this.settings.mode === 'off' || !port || !this.upstream) return;
+    const ok = await (this.deps.probe204 ?? defaultProbe204)(port);
+    this.health = { ...this.health, httpOk: ok, httpCheckedAt: this.now() };
+  }
+
+  /** 经网关探测出口；结果写入运行时（TZ、浏览器时区语言随之变化） */
+  refreshExit(): Promise<void> {
+    if (this.exitProbing) return this.exitProbing;
+    const port = this.gateway?.port;
+    if (this.settings.mode === 'off' || !port || !this.upstream) return Promise.resolve();
+    this.exitProbing = (async () => {
+      try {
+        this.exit = await (this.deps.probeExit ?? defaultProbeExit)(port);
+        this.health = { ...this.health, httpOk: true, httpCheckedAt: this.now() };
+      } catch (e) {
+        console.warn('[proxy] 出口探测失败:', (e as Error).message);
+      } finally {
+        this.exitAt = this.now();
+        this.exitProbing = null;
+        this.publish();
+      }
+    })();
+    return this.exitProbing;
+  }
+
+  private publish(): void {
+    const d = effectiveDirect(this.settings);
+    setProxyRuntime({
+      mode: this.settings.mode,
+      gatewayPort: this.gateway?.port ?? null,
+      directCidrs: d.cidrs,
+      directDomains: d.domains,
+      keepChinese: this.settings.keepChinese,
+      exit: this.settings.mode === 'off' ? null : this.exit,
+    });
+    if (this.deps.applyGlobals !== false) applyProxyEnv(getProxyRuntime());
+  }
+
+  status(): ProxyStatus {
+    return {
+      mode: this.settings.mode,
+      gatewayRunning: !!this.gateway?.running,
+      gatewayPort: this.gateway?.port ?? null,
+      portChanged: this.portChanged,
+      health: this.settings.mode === 'off' ? { upstream: null, reachable: null, tcpCheckedAt: null, httpCheckedAt: null, httpOk: null } : { ...this.health },
+      exit: this.settings.mode === 'off' ? null : this.exit,
+      chromeNeedsRestart: chromeNeedsRestart(),
+      directSockets: this.gateway?.directSockets().length ?? 0,
+    };
+  }
+
+  brief(): ProxyBrief {
+    const s = this.status();
+    return {
+      mode: s.mode,
+      gatewayPort: s.gatewayPort,
+      reachable: s.health.reachable,
+      exitIp: s.exit?.ip ?? null,
+      exitCountry: s.exit?.country ?? null,
+      chromeNeedsRestart: s.chromeNeedsRestart,
+    };
+  }
+
+  /** 网关登记的合法直连（P3 泄露监控用） */
+  directSockets() {
+    return this.gateway?.directSockets() ?? [];
+  }
+}
+
+async function defaultProbeExit(port: number): Promise<ProxyExitInfo> {
+  const f = gatewayFetcher(port);
+  try {
+    return await probeExit(f);
+  } finally {
+    void f.close();
+  }
+}
+
+async function defaultProbe204(port: number): Promise<boolean> {
+  const f = gatewayFetcher(port);
+  try {
+    return await probe204(f);
+  } finally {
+    void f.close();
+  }
+}

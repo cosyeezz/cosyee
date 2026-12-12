@@ -1,4 +1,5 @@
 // HTTP 路由：REST + 静态托管。鉴权 / Origin / Host 校验在这里统一做。
+import type { ProxyService } from './proxy/service.js';
 import { handoffPrefKey } from '@cosyee/shared';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
@@ -202,6 +203,8 @@ export interface HttpDeps {
   evolve?: EvolveService;
   /** 自我优化「网络」页（见 tailnet/watch.ts）；不传则 /api/evolve/network* 返回 404 */
   network?: NetworkService;
+  /** 内置代理（本地网关，见 proxy/service.ts）；不传则 /api/proxy/* 返回 404 */
+  proxy?: ProxyService;
   /** 工具箱「Tailscale」节点管理（见 tailnet/nodes.ts）；不传则 /api/tailnet/* 返回 404 */
   tailnetNodes?: TailnetNodes;
   /** Tailscale 官方 API v2（OAuth 凭据与设备管理，见 tailnet/api.ts）；不传则 /api/tailnet/cred、devices*、auth-keys 返回 404 */
@@ -2309,7 +2312,10 @@ export function createHandler(deps: HttpDeps) {
         return body.peer;
       };
       const asHttp = (e: unknown) => new HttpError(400, e instanceof Error ? e.message : String(e));
-      if (method === 'GET' && p === '/api/evolve/network') return sendJson(res, 200, await net.status(deps.tailnetNodes));
+      if (method === 'GET' && p === '/api/evolve/network') {
+        const st = await net.status(deps.tailnetNodes);
+        return sendJson(res, 200, deps.proxy ? { ...st, proxy: deps.proxy.brief() } : st);
+      }
       if (method === 'POST' && p === '/api/evolve/network/optimize') {
         const peer = peerOf(await readJson(req));
         try {
@@ -2960,6 +2966,27 @@ export function createHandler(deps: HttpDeps) {
 
     if (p.startsWith('/api/evolve/') || p.startsWith('/api/monitor/')) {
       return evolveRoutes(req, res, method, p, q);
+    }
+
+    if (p.startsWith('/api/proxy/')) {
+      const px = deps.proxy;
+      if (!px) throw new HttpError(404, '未找到');
+      if (method === 'GET' && p === '/api/proxy/status') return sendJson(res, 200, px.status());
+      if (method === 'GET' && p === '/api/proxy/settings') return sendJson(res, 200, px.getSettings());
+      if (method === 'POST' && p === '/api/proxy/settings') {
+        const body = await readJson(req);
+        try {
+          const settings = await px.update(body);
+          return sendJson(res, 200, { settings, status: px.status() });
+        } catch (e) {
+          throw new HttpError(400, e instanceof Error ? e.message : String(e));
+        }
+      }
+      if (method === 'POST' && p === '/api/proxy/exit/refresh') {
+        await px.refreshExit();
+        return sendJson(res, 200, px.status());
+      }
+      throw new HttpError(404, '未找到');
     }
 
     if (p.startsWith('/api/tailnet/') || p === '/api/toolkit/agent/tailnet-cred') return tailnetRoutes(req, res, method, p, q);

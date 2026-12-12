@@ -8,6 +8,8 @@ import type { BrowserDisplay } from '@cosyee/shared';
 import { CdpConn } from './cdpConn.js';
 import { CHROME_DISABLE_FEATURES, CHROME_HEADED_DISABLE_FEATURES, CHROME_SCREEN_INFO, resolveBrowserLang } from './skill.js';
 import type { WinHelperEvent, WindowHelperLike } from './winHelper.js';
+import { attachCdpOverrides, cdpOverrides, chromeProxyArgs, chromeProxySig } from '../proxy/chrome.js';
+import { onProxyRuntimeChange, proxyActive, setChromeRestartProbe } from '../proxy/runtime.js';
 
 const START_TIMEOUT_MS = 15_000;
 const CLOSE_TIMEOUT_MS = 10_000;
@@ -54,6 +56,8 @@ export interface ChromeStateFile {
   keepaliveTargetId?: string | null;
   startupTargetId?: string;
   restoreStartupTab?: boolean;
+  /** 启动时的代理参数签名（见 proxy/chrome.ts chromeProxySig） */
+  proxySig?: string;
 }
 
 export interface ChromeEnsureResult {
@@ -170,6 +174,44 @@ export function readChromeVersion(chromePath: string): string | null {
   }
 }
 
+// 所有 ChromeProcess 实例（弱引用），供代理状态判断「运行中的浏览器需要重启」
+const liveChromes = new Set<WeakRef<ChromeProcess>>();
+setChromeRestartProbe(() => {
+  for (const ref of liveChromes) {
+    const c = ref.deref();
+    if (!c) liveChromes.delete(ref);
+    else if (c.proxyArgsStale()) return true;
+  }
+  return false;
+});
+
+/** 代理生效时关闭 Secure DNS（Local State 的 dns_over_https.mode=off）；仅在 Chrome 未运行时调用 */
+export function disableSecureDns(profileDir: string): boolean {
+  const file = path.join(profileDir, 'Local State');
+  let data: Record<string, unknown> = {};
+  try {
+    if (fs.existsSync(file)) {
+      const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+      data = parsed as Record<string, unknown>;
+    } else {
+      fs.mkdirSync(profileDir, { recursive: true, mode: 0o700 });
+    }
+    const cur = data.dns_over_https;
+    const doh = cur && typeof cur === 'object' && !Array.isArray(cur) ? { ...(cur as Record<string, unknown>) } : {};
+    if (doh.mode === 'off') return true;
+    doh.mode = 'off';
+    data.dns_over_https = doh;
+    const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(data), { mode: 0o600 });
+    fs.renameSync(tmp, file);
+    return true;
+  } catch (e) {
+    console.warn('[browser] 写入 Local State（关闭 Secure DNS）失败:', file, e);
+    return false;
+  }
+}
+
 /** 构造 Chrome 启动参数 */
 export function chromeLaunchArgs(opts: {
   profileDir: string;
@@ -181,6 +223,8 @@ export function chromeLaunchArgs(opts: {
   bounds?: ChromeBounds | null;
   platform?: NodeJS.Platform;
   restoreSession?: boolean;
+  /** 代理与防泄露参数（proxy/chrome.ts chromeProxyArgs） */
+  proxyArgs?: string[];
 }): string[] {
   const { lang, acceptLang } = opts.lang && opts.acceptLang
     ? { lang: opts.lang, acceptLang: opts.acceptLang }
@@ -202,6 +246,7 @@ export function chromeLaunchArgs(opts: {
     `--accept-lang=${acceptLang}`,
   ];
   if (opts.restoreSession !== false) args.push('--restore-last-session');
+  if (opts.proxyArgs?.length) args.push(...opts.proxyArgs);
 
   if (opts.headless) {
     args.push(
@@ -343,6 +388,9 @@ export class ChromeProcess {
   private _keepaliveWindowId: number | null = null;
   private startupTargetId: string | null = null;
   private restoreStartupTab = false;
+  /** 运行中 Chrome 的代理参数签名；未运行为 null */
+  private proxySig: string | null = null;
+  private cdpOverridesOff: (() => void) | null = null;
   private _mainWindowId: number | null = null;
   private _mainHwnd = 0;
   private _mainWindowClosed = false;
@@ -367,6 +415,7 @@ export class ChromeProcess {
   private stoleFocusCount = 0;
 
   constructor(private readonly opts: ChromeProcessOptions) {
+    liveChromes.add(new WeakRef(this));
     this._display = opts.headless ? 'headless' : 'closed';
     const saved = this.readState();
     if (saved?.bounds) this.savedBounds = saved.bounds;
@@ -405,6 +454,7 @@ export class ChromeProcess {
         ...(typeof raw.keepaliveTargetId === 'string' ? { keepaliveTargetId: raw.keepaliveTargetId } : {}),
         ...(typeof raw.startupTargetId === 'string' ? { startupTargetId: raw.startupTargetId } : {}),
         restoreStartupTab: raw.restoreStartupTab === true,
+        ...(typeof raw.proxySig === 'string' ? { proxySig: raw.proxySig } : {}),
       };
     } catch {
       return null;
@@ -424,6 +474,7 @@ export class ChromeProcess {
         keepaliveTargetId: this._keepaliveTargetId,
         ...(this.startupTargetId ? { startupTargetId: this.startupTargetId } : {}),
         restoreStartupTab: this.restoreStartupTab,
+        ...(this.proxySig !== null ? { proxySig: this.proxySig } : {}),
       };
       const tmp = `${file}.${process.pid}.tmp`;
       fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', { mode: 0o600 });
@@ -617,6 +668,9 @@ export class ChromeProcess {
     await this.opts.deps?.cleanupForeignProfile?.().catch(() => false);
     await waitUnlocked(this.opts.profileDir, (ms) => this.sleep(ms));
     ensureRestoreOnStartup(this.opts.profileDir);
+    const proxyArgs = chromeProxyArgs();
+    if (proxyArgs.length) disableSecureDns(this.opts.profileDir);
+    const ov = cdpOverrides();
 
     const port = await (this.opts.deps?.freePort ?? freePort)();
     let headlessUa: string | null = null;
@@ -632,7 +686,10 @@ export class ChromeProcess {
       headlessUa,
       bounds: this.savedBounds,
       platform: this.platform(),
+      proxyArgs,
+      ...(ov?.acceptLanguage && ov.locale ? { lang: ov.locale, acceptLang: ov.acceptLanguage } : {}),
     });
+    this.proxySig = proxyArgs.join('\n');
 
     const spawnFn = this.opts.deps?.spawn ?? spawn;
     this.exited = false;
@@ -677,6 +734,7 @@ export class ChromeProcess {
       if (this.conn === conn) this.handleExit();
     });
 
+    this.attachProxyOverrides(conn);
     try {
       await this.setupAfterConnect(conn, expectStartupTab);
     } catch (e) {
@@ -685,6 +743,23 @@ export class ChromeProcess {
 
     this.writeState();
     return { port: this.port, wsUrl: this.wsUrl, pid: this.pid };
+  }
+
+  /** 运行中的 Chrome 代理参数与当前设置不一致（需要重启生效） */
+  proxyArgsStale(): boolean {
+    return this.proxySig !== null && this.proxySig !== chromeProxySig();
+  }
+
+  /** 代理生效时在自己的 CDP 连接上下发时区/语言覆盖 */
+  private attachProxyOverrides(conn: CdpConn): void {
+    this.cdpOverridesOff?.();
+    this.cdpOverridesOff = null;
+    if (!proxyActive()) return;
+    try {
+      this.cdpOverridesOff = attachCdpOverrides(conn, (fn) => onProxyRuntimeChange(() => fn()));
+    } catch (e) {
+      console.warn('[browser] 下发代理时区/语言覆盖失败:', e);
+    }
   }
 
   private async tryAdopt(): Promise<ChromeEnsureResult | null> {
@@ -707,6 +782,8 @@ export class ChromeProcess {
       this.exited = false;
       this._keepaliveTargetId = saved.keepaliveTargetId ?? null;
       this.startupTargetId = saved.startupTargetId ?? null;
+      this.proxySig = saved.proxySig ?? '';
+      this.attachProxyOverrides(conn);
       conn.onClose(() => {
         if (this.conn === conn) this.handleExit();
       });
@@ -1514,6 +1591,9 @@ export class ChromeProcess {
   private handleExit(): void {
     const wasRunning = this._running;
     this._running = false;
+    this.proxySig = null;
+    this.cdpOverridesOff?.();
+    this.cdpOverridesOff = null;
     this.proc = null;
     this.conn = null;
     this.wsUrl = null;
