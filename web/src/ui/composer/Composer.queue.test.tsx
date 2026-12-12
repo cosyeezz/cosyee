@@ -72,6 +72,29 @@ describe('Composer 发送模式', () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it('触屏执行中：有内容时停止按钮旁出现插话按钮，点击 = 插话（next）', () => {
+    vi.stubGlobal('matchMedia', (q: string) => ({ matches: q === '(pointer: coarse)', addEventListener() {}, removeEventListener() {} }));
+    try {
+      const m = mount({ running: true });
+      expect(m.host.querySelector('button[aria-label="插话"]')).toBeNull();
+      expect(m.host.querySelector('button[aria-label="停止"]')).not.toBeNull();
+      act(() => m.ref.current!.appendText('甲'));
+      const btn = m.host.querySelector<HTMLButtonElement>('button[aria-label="插话"]');
+      expect(btn).not.toBeNull();
+      expect(m.host.querySelector('button[aria-label="停止"]')).not.toBeNull();
+      act(() => btn!.click());
+      expect(m.onSend).toHaveBeenLastCalledWith('甲', [], 'next');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('桌面执行中：有内容也不显示插话按钮', () => {
+    const m = mount({ running: true });
+    act(() => m.ref.current!.appendText('甲'));
+    expect(m.host.querySelector('button[aria-label="插话"]')).toBeNull();
+  });
 });
 
 describe('Composer 队列列表', () => {
