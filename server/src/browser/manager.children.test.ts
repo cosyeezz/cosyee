@@ -12,6 +12,7 @@ import type { BrowserInstall } from './install.js';
 import type { CdpRelay } from './relay.js';
 import { WindowHelper, type WindowHelperLike } from './winHelper.js';
 import { ChromeProcess, type RevealedClosedInfo } from './chrome.js';
+import { BrowserCardStore } from './cards.js';
 import { TabOwnership } from './ownership.js';
 import type { BrowserTabsMsg } from '@cosyee/shared';
 
@@ -93,11 +94,15 @@ describe('BrowserSession.releaseCaller：直连 CDP 关掉子代理标签页及�
 
   afterEach(async () => {
     for (const m of managers.splice(0)) m.dispose();
+    cards?.flush();
     cdpConn?.close();
     cdpConn = null;
     await new Promise<void>((r) => wss.close(() => r()));
     fs.rmSync(dir, { recursive: true, force: true });
   });
+
+  const interruptSession = vi.fn(() => true);
+  let cards: BrowserCardStore;
 
   function makeManager(
     assignSession = true,
@@ -113,6 +118,7 @@ describe('BrowserSession.releaseCaller：直连 CDP 关掉子代理标签页及�
       }
       else cb(null, JSON.stringify({ success: true, data: {} }));
     };
+    cards = new BrowserCardStore(dir);
     const m = new BrowserManager({
       install: { binPath: () => '/fake/agent-browser' } as unknown as BrowserInstall,
       dataDir: () => dir,
@@ -120,6 +126,8 @@ describe('BrowserSession.releaseCaller：直连 CDP 关掉子代理标签页及�
       headless: false,
       winHelper,
       serverPort: () => 7890,
+      interruptSession,
+      cards,
       execDeps: { execFile },
     });
     managers.push(m);
@@ -129,6 +137,34 @@ describe('BrowserSession.releaseCaller：直连 CDP 关掉子代理标签页及�
     vi.spyOn(s.chrome, 'running').mockReturnValue(true);
     return { m, s, relay };
   }
+
+  it('主会话交给用户时只暂停，用户主动接管时打断，委派不能触发', async () => {
+    const { s } = makeManager();
+    const caller = sessionCallerOf('test-session');
+    registerBrowserCaller({ caller, kind: 'session', label: '主', sessionId: 'test-session' });
+    registerBrowserCaller({ caller: 'job', kind: 'delegate', label: '子', parentCaller: caller });
+    try {
+      const view = s.relayView();
+      view.onChildTargetCreated?.(caller, CHILD, 'https://a.test');
+      view.onChildTargetCreated?.('job', OTHER_CHILD, 'https://b.test');
+      s.onRelayCommand({ profileId: 'default', callerId: caller, targetId: CHILD, method: 'Page.navigate', at: Date.now() });
+      s.onRelayCommand({ profileId: 'default', callerId: 'job', targetId: OTHER_CHILD, method: 'Page.navigate', at: Date.now() });
+      expect(cards.list('test-session')).toHaveLength(1);
+      await s.handoffToUser(caller, ['验证']);
+      expect(cards.list('test-session')[0]).toMatchObject({ state: 'user', by: 'ai', steps: ['验证'] });
+      expect(s.isTabPaused(CHILD)).toBe(true);
+      await s.setOwner('ai', CHILD);
+      await expect(s.takeOver(OTHER_CHILD)).rejects.toThrow();
+      expect(interruptSession).not.toHaveBeenCalled();
+      await s.takeOver(CHILD);
+      expect(s.isTabPaused(CHILD)).toBe(true);
+      expect(cards.list('test-session')[0]).toMatchObject({ state: 'user', by: 'user' });
+      expect(interruptSession).toHaveBeenCalledWith('test-session');
+    } finally {
+      unregisterBrowserCaller(caller);
+      unregisterBrowserCaller('job');
+    }
+  });
 
   it('关掉该调用方创建的标签页与它弹出的派生页（不碰主会话和别的调用方），并关闭对应子会话', async () => {
     const { m, s } = makeManager();

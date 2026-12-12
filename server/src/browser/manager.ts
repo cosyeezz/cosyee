@@ -35,6 +35,8 @@ import { scheduler } from '../scheduler/index.js';
 import { HttpError } from '../workspaces.js';
 import type { BrowserInstall } from './install.js';
 import { elementText, toElement, type RawPick } from './elements.js';
+import type { BrowserCardStore } from './cards.js';
+import { TakeoverOverlay } from './takeoverOverlay.js';
 import { browserCallerInfo, CHILD_INFIX, isSessionCaller, sessionCallerOf, USER_BROWSER_CALLER, type BrowserCallerInfo } from './caller.js';
 import { cdpCall, isBackgroundTarget, listBackgroundTargetIds } from './cdpTab.js';
 import { targetInfosOf, type TargetInfo } from './children.js';
@@ -68,7 +70,7 @@ const PROFILE_CLEANUP_TIMEOUT_MS = 5_000;
 const CHILD_POLL_MS = 2_000;
 const BROWSER_IDLE_JOB = 'browser.idle';
 const BROWSER_UPLOAD_JOB = 'browser.upload.cleanup';
-const USER_CONTROL_BUSY = '用户正在操作浏览器，等用户点「交还」后再继续';
+const USER_CONTROL_BUSY = '用户已接管该页签，停下来结束本轮，等用户点「继续」';
 
 export type ExecFileFn = (
   file: string,
@@ -111,6 +113,9 @@ export interface BrowserManagerOptions {
   idleTimeoutMs?: number;
   /** 主会话当前活动页被子会话占用（随后会自动切回）；同一页同一占用方只通知一次 */
   onTabConflict?: (info: TabConflictInfo) => void;
+  cards?: BrowserCardStore;
+  currentTurnUserId?: (id: string) => string | undefined;
+  interruptSession?: (id: string) => boolean;
 }
 
 /** 标签页冲突信息：浏览器层只认 agent-browser 会话名与 caller，拿不到 Cosyee 会话 id */
@@ -414,6 +419,9 @@ interface SessionOptions {
   execDeps?: BrowserExecDeps;
   idleTimeoutMs: number;
   onTabConflict?: (info: TabConflictInfo) => void;
+  cards?: BrowserCardStore;
+  currentTurnUserId?: (id: string) => string | undefined;
+  interruptSession?: (id: string) => boolean;
 }
 
 /** 一个身份对应的浏览器：由服务端直管 Chrome 进程、推流与控制权 */
@@ -712,6 +720,8 @@ export class BrowserSession {
   }
 
   private clearAllAiTimers(): void {
+    for (const id of this.overlays.keys()) this.stopOverlay(id);
+    for (const id of this.ownership.ownedTargetIds()) this.opts.cards?.markDoneByTarget(this.opts.profileId, id);
     for (const timer of this.targetAiTimers.values()) clearTimeout(timer);
     this.targetAiTimers.clear();
     this.targetAiActive.clear();
@@ -751,6 +761,8 @@ export class BrowserSession {
   }
 
   private onTabDestroyed(targetId: string): void {
+    this.stopOverlay(targetId);
+    this.opts.cards?.markDoneByTarget(this.opts.profileId, targetId);
     let changed = this.pausedTargets.delete(targetId);
     const timer = this.targetAiTimers.get(targetId);
     if (timer) {
@@ -863,6 +875,46 @@ export class BrowserSession {
     });
   }
 
+  private overlays = new Map<string, TakeoverOverlay>();
+
+  private stopOverlay(id: string) {
+    this.overlays.get(id)?.stop();
+    this.overlays.delete(id);
+  }
+
+  private touchCard(sessionId: string, targetId: string, at: number) {
+    const tab = this.liveTabsCache.find(t => t.targetId === targetId) ?? this.cast.tabs().find(t => t.targetId === targetId);
+    return this.opts.cards?.touch(sessionId, {
+      turnUserId: this.opts.currentTurnUserId?.(sessionId), profile: this.opts.profileId,
+      targetId, title: tab?.title ?? '', url: tab?.url ?? '', at,
+    });
+  }
+
+  async takeOver(targetId: string) {
+    const caller = this.ownership.ownerOf(targetId);
+    const info = browserCallerInfo(caller);
+    if (info?.kind !== 'session' || !info.sessionId) throw new HttpError(403, '只能接管主会话的页签');
+    if (this.pausedTargets.has(targetId)) return;
+    await this.setOwner('user', targetId);
+    const card = this.opts.cards?.list(info.sessionId).reverse().find(c =>
+      c.profile === this.opts.profileId && c.targetId === targetId);
+    if (card) this.opts.cards?.markUser(card, 'user');
+    this.opts.interruptSession?.(info.sessionId);
+  }
+
+  async handoffToUser(caller: string, steps: string[], targetId?: string) {
+    const info = browserCallerInfo(caller);
+    const tid = targetId ?? this.ownership.currentOf(caller);
+    if (!tid) throw new HttpError(404, '没有最近操作的页签');
+    if (info?.kind !== 'session' || !info.sessionId || this.ownership.ownerOf(tid) !== caller) {
+      throw new HttpError(403, '只能交出主会话自己的页签');
+    }
+    if (this.pausedTargets.has(tid)) throw new HttpError(409, USER_CONTROL_BUSY);
+    const card = this.touchCard(info.sessionId, tid, Date.now());
+    await this.setOwner('user', tid);
+    if (card) this.opts.cards?.markUser(card, 'ai', steps);
+  }
+
   /** 按页签切换操作权（user = 我来操作/暂停该页签；ai = 交还）；targetId 缺省为面板当前查看的页签 */
   async setOwner(owner: BrowserOwner, targetId?: string): Promise<void> {
     const tid = targetId?.trim() || this.viewingTargetId();
@@ -871,8 +923,10 @@ export class BrowserSession {
       if (this.pausedTargets.has(tid)) return;
       if (tid === this.chrome.keepaliveTargetId() || isBackgroundTarget(tid)) throw new HttpError(404, '标签页不存在');
       this.pausedTargets.set(tid, Symbol());
+      this.stopOverlay(tid);
     } else {
       if (!tid || !this.pausedTargets.delete(tid)) return;
+      this.opts.cards?.markDoneByTarget(this.opts.profileId, tid);
       this.wakePauseWaiters();
     }
     this.broadcastState();
@@ -1066,6 +1120,17 @@ export class BrowserSession {
         obs.method !== 'Target.detachFromTarget' &&
         obs.method !== 'Target.setAutoAttach') {
       this.ownership.touch(obs.callerId, targetId);
+      const info = browserCallerInfo(obs.callerId);
+      if (info?.kind === 'session' && info.sessionId && !this.pausedTargets.has(targetId)) {
+        this.touchCard(info.sessionId, targetId, obs.at);
+        const cdp = this.chrome.cdp();
+        if (cdp && !this.overlays.has(targetId)) {
+          this.overlays.set(targetId, new TakeoverOverlay(cdp, targetId, () => {
+            if (this.ownership.ownerOf(targetId) === obs.callerId) void this.takeOver(targetId).catch(() => {});
+          }, () => this.stopOverlay(targetId)));
+        }
+        this.overlays.get(targetId)?.ping(obs.mousePressed ? obs.at : undefined);
+      }
       const wasActive = this.targetAiActive.has(targetId);
       this.targetAiActive.add(targetId);
       const prevTimer = this.targetAiTimers.get(targetId);
@@ -1903,6 +1968,8 @@ export class BrowserSession {
         keepCurrent,
       });
       changed = true;
+      this.stopOverlay(targetId);
+      this.opts.cards?.markDoneByTarget(profileId, targetId);
       const oldAi = this.targetAiTimers.get(targetId);
       if (oldAi) clearTimeout(oldAi);
       this.targetAiTimers.delete(targetId);
@@ -2318,6 +2385,9 @@ export class BrowserManager {
         execDeps: this.opts.execDeps,
         idleTimeoutMs: this.opts.idleTimeoutMs ?? IDLE_CLOSE_MS,
         onTabConflict: this.opts.onTabConflict,
+        cards: this.opts.cards,
+        currentTurnUserId: this.opts.currentTurnUserId,
+        interruptSession: this.opts.interruptSession,
       });
       this.sessions.set(id, s);
     }

@@ -1163,6 +1163,35 @@ export interface BrowserStateMsg {
   picking?: boolean;
 }
 
+/** 浏览器卡片状态：ai = AI 操作中；user = 已暂停、等用户操作；done = 已结束 */
+export type BrowserCardState = 'ai' | 'user' | 'done';
+
+/**
+ * 会话流里的浏览器卡片：主会话（不含委派）某一回合操作某个页签时产生，同一回合同一页签只有一张。
+ * 服务端按会话落盘（<dataDir>/browser-cards/<sessionId>.json），WS `browser_cards` 推完整快照，
+ * HTTP `GET /api/sessions/:id/browser-cards` 拉取。
+ */
+export interface BrowserCard {
+  /** `${sessionId}:${turnUserId ?? at}:${targetId}` */
+  id: string;
+  sessionId: string;
+  /** 产生卡片的回合的用户消息 id（cosyee_user.id），对应 Turn.userId；取不到时前端按 at 落到回合 */
+  turnUserId?: string;
+  /** 该回合首次操作该页签的时间（ms） */
+  at: number;
+  /** 浏览器身份 */
+  profile: string;
+  targetId: string;
+  title: string;
+  url: string;
+  state: BrowserCardState;
+  /** 暂停来源：user = 用户点「接管」；ai = AI 执行 handoff 主动交给用户 */
+  by?: 'user' | 'ai';
+  /** handoff 带来的「需要你做的事」 */
+  steps?: string[];
+  updatedAt: number;
+}
+
 /** 服务端 → 前端：页面弹出的提示框（远程画面里看不到 Chrome 自己画的框） */
 export interface BrowserDialogMsg {
   type: 'cosyee_dialog';
@@ -3348,6 +3377,8 @@ export type ServerMsg =
   | { t: 'session.config'; sessionId: string; config: SessionConfig; account?: string }
   /** 本会话的委派任务（完整快照）。变化时广播；订阅时紧跟 prompts 发一次（没有也发空数组）。只在内存里，服务端重启后为空 */
   | { t: 'delegates'; sessionId: string; jobs: DelegateJobInfo[] }
+  /** 本会话的浏览器卡片（完整快照）。变化时广播；订阅时紧跟 delegates 发一次（没有也发空数组）。落盘，重启后仍在 */
+  | { t: 'browser_cards'; sessionId: string; cards: BrowserCard[] }
   /** queue.cancel 的结果。ok=true 时 text 为被撤回消息的原文，前端填回输入框；ok=false 表示已开始执行或不存在 */
   | { t: 'queue.cancelled'; sessionId: string; id: string; ok: boolean; text?: string }
   /** rewind 的结果。ok=true 时 prefillText 为被回退消息的原文；失败时 error 为原因 */

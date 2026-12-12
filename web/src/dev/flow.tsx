@@ -1,7 +1,9 @@
-// 会话流调试页：http://127.0.0.1:5173/?dev=flow
+// 会话流调试页：http://127.0.0.1:5273/?dev=flow
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { BUILTIN_PRICES, type PendingPrompt, type QueueItem, type SessionConfig, type SessionMeta, type Step, type StopInfo, type Turn } from '@cosyee/shared';
 import '../styles/tokens.css';
+import { BrowserCardView } from '../ui/flow/BrowserCard';
+import type { BrowserCard } from '@cosyee/shared';
 import { ConversationView } from '../ui/flow/ConversationView';
 import { SessionDock } from '../ui/flow/SessionDock';
 import { SubagentOverlay } from '../ui/flow/SubagentOverlay';
@@ -652,6 +654,7 @@ export default function FlowDev() {
       <div style={{ flex: 1, minHeight: 0 }}>
         <ConversationView
           turns={viewTurns}
+          footer={<BrowserCardDemo />}
           meta={DEV_SESSION_META}
           onReply={(quote, reply) => setLastReply({ quote, reply })}
           stop={stopInfo}
@@ -760,5 +763,27 @@ export default function FlowDev() {
     </div>
     </FilesContext.Provider>
     </FlowMetaContext.Provider>
+  );
+}
+
+function BrowserCardDemo() {
+  const base = {
+    sessionId: 'demo', at: 1, updatedAt: 1, profile: 'default', targetId: 'dns',
+    title: '检查域名的 DNS 记录', url: 'https://example.com/dns',
+  };
+  const cards: BrowserCard[] = [
+    { ...base, id: 'active', state: 'ai' },
+    { ...base, id: 'paused', state: 'user', by: 'user' },
+    { ...base, id: 'handoff', state: 'user', by: 'ai', steps: ['向下滚动查看冲突和缺失的 DNS 记录', '确认记录无误后点击保存'] },
+    { ...base, id: 'done', state: 'done', title: '域名解析与 DNS 记录管理 · '.repeat(12) },
+  ];
+  return (
+    <div data-brcard-demos style={{ display: 'flex', flexDirection: 'column', gap: 16, padding: '16px 0' }}>
+      {cards.map((card) => (
+        <div key={card.id} data-brcard-demo={card.id}>
+          <BrowserCardView card={card} summary={card.id === 'handoff' ? '修复 hicosyee.com 邮件 DNS 记录并完善邮箱转发规则' : undefined} onOpen={() => {}} onTakeOver={() => {}} onResume={() => {}} />
+        </div>
+      ))}
+    </div>
   );
 }

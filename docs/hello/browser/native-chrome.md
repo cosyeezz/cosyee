@@ -1,5 +1,8 @@
 ---
 paths:
+  - web/src/core/browserCards.ts
+  - web/src/ui/browser/BrowserPanel.tsx
+  - web/src/ui/flow/BrowserCard.tsx
   - server/src/browser/chrome.ts
   - server/src/browser/cdpConn.ts
   - server/src/browser/winHelper.ts
@@ -12,13 +15,16 @@ paths:
 
 ## 概要
 
+- 主会话操作的页签由服务端通过 ChromeProcess.cdp() 临时附着，注入橙色内发光和「⏸ 接管任务」，约 4 秒无操作后淡出。网页与卡片共用 takeOver，暂停页签并打断运行中的主会话。包装脚本 handoff 则保留步骤，让 AI 自行结束本轮。
+- 会话流浏览器卡片：`useSessionStream` 打开会话时拉取 HTTP 快照，收到 `browser_cards` 后忽略迟到的 HTTP 响应。`groupBrowserCards` 优先匹配原轮 userId，缺失或失配按 startedAt 兜底，合并插话后显示在答复前。接管暂停页签并打断回合，继续先归还控制再直接 sendText，避免被确认卡截获。本机调出 Chrome，远程和无界面主机切换面板身份与页签，独立窗口接收 focus 消息。
+
 - 服务端直接启动并管理真实有界面 Chrome（`chrome.ts`），Linux 无 `DISPLAY`/`WAYLAND_DISPLAY` 时兜底 `--headless=new`；运行状态持久化到 `<dataDir>/chrome/<profileId>.json`（0600），服务重启自动校验 PID 与 `/json/version` 并接管运行中的 Chrome。
 - 常驻浏览器级 CDP 连接（`cdpConn.ts`）：`Target.attachToTarget({ flatten: true })`、64 MB maxPayload，绝不调用 `Runtime.enable`（避免触发反爬检测）。
 - Windows 后台窗口助手（`winHelper.ts` + `win-window.ps1`）：每个身份独占一个常驻 PowerShell 子进程（ASCII JSON 协议），负责在有界面模式下把 Chrome 藏到透明后台（`WS_EX_LAYERED` alpha=0 + `WS_EX_TRANSPARENT` + `WS_EX_TOOLWINDOW` + `WS_EX_NOACTIVATE` + `ITaskbarList::DeleteTab`），以及前台切换、最小化监听、焦点保护（`stoleFocus` 事件）；Chrome 换 PID 时可重新 `manage` 新 PID。构建脚本（`server/scripts/bundle.mjs`、`desktop/scripts/build.mjs`）同步打包 `win-window.ps1`。
 - 本机回环 CDP 中转（`relay.ts`）：WebSocket 路径 `/api/browser/cdp/<token>/<profile>/<caller>`（在 `server.ts` `upgrade` 中先于全局 `authToken` 校验拦截，自校验回环地址与 32 字节随机 token）。职责：
   - `Input.dispatchMouseEvent`（`mousePressed` / 按住拖动）补 `force: 0.5`；
   - 短路 `Emulation.setUserAgentOverride`、`Network.setUserAgentOverride`，以及非无界面模式下的 `Emulation.setDeviceMetricsOverride`，直接返回 `{}`；
-  - 「我来操作」按 `targetId` 暂停，拦截 `Input.*`（放行松开事件）、跳转、刷新、历史跳转和关闭；移交封锁只等目标页签的 CDP 回包，最多 2 秒，超时回复 `Target was transferred` 并丢弃迟到回包；
+  - 「接管」按 `targetId` 暂停，拦截 `Input.*`（放行松开事件）、跳转、刷新、历史跳转和关闭；移交封锁只等目标页签的 CDP 回包，最多 2 秒，超时回复 `Target was transferred` 并丢弃迟到回包；
   - 带标识的主会话和委派子代理（`caller !== 'main'`）创建标签强制改写 `newWindow: true, background: true` 并登记 `onChildTargetCreated`；仅用户兼容入口 `main` 走 `beforeMainCreate`；
   - WebSocket 消息上限 64 MB；`onCommand` 驱动每个页签 3 秒 AI 活跃状态。
 - 服务端直连推流与不可见原生界面（`cast.ts`）：支持 `/api/browser/stream?profile=&view=full|state`（`state` 不启动 screencast）。`full` 走 `Page.startScreencast`（JPEG q80 + ack 节流），同时接管原生 `<select>`、`javascriptDialog`、隐藏/无界面下的 `fileChooser`（配合 `POST /api/browser/file` 上传到 `<dataDir>/uploads/<id>/`，上限 200 MB，1h 清理）、`Fetch.enable(Document, handleAuthRequests)`（凭据绝不写日志）、`window.open` 弹窗追踪；本机抓取（`POST /api/browser/pick-mode`）前台高亮点选后推 `cosyee_picked` 并恢复前后台状态。

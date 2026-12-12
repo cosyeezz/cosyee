@@ -3,6 +3,7 @@
 // 历史回来之前收到的 event / replay / status 先排队，历史载入后按顺序应用，避免与历史重复或丢失。
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { AppliedSettings, ContextUsage, DelegateJobInfo, PendingPrompt, QueueItem, ReplyMap, RunStatus, TranslationMap, ServerMsg, StopInfo, WaitingDetail } from '@cosyee/shared';
+import { setBrowserCards } from '../core/browserCards';
 import { api, socket } from '../core/api';
 import { dropHistory, getHistory, HISTORY_PAGE_TURNS, putHistory } from '../core/historyCache';
 import { applyDelegates, applyEvent, applyReplay, applyStatus, batch, fromHistory, initState, prependHistory, type ConvState, type DelegateNoteAt } from '../core/reducer';
@@ -220,8 +221,18 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
       }
     };
 
+    let receivedCards = false;
+    api.browserCards(sessionId).then(({ cards }) => {
+      if (alive && !receivedCards) setBrowserCards(sessionId, cards);
+    }).catch(() => {}); // 订阅也会下发完整快照
+
     const off = socket.on((m) => {
       if (!('sessionId' in m) || m.sessionId !== sessionId) return;
+      if (m.t === 'browser_cards') {
+        receivedCards = true;
+        setBrowserCards(sessionId, m.cards);
+        return;
+      }
       if (!loaded && (m.t === 'event' || m.t === 'replay' || m.t === 'status')) {
         pending.push(m);
         // 历史需要知道会话是否仍在跑

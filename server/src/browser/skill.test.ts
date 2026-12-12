@@ -181,6 +181,25 @@ describe('cosyee:browser 插件', () => {
     expect(r.stderr).toContain('还没有安装');
   });
 
+  it('handoff 直接提交步骤与主会话 caller，不请求 CDP', async () => {
+    const { runAsync } = gen(fakeBin());
+    let body = '';
+    const srv = await startCdpServer((req, res) => {
+      req.on('data', chunk => { body += chunk; });
+      req.on('end', () => res.end('{"ok":true}'));
+    });
+    try {
+      const env = { COSYEE_API_URL: srv.url, COSYEE_AGENT_TOKEN: 'tok', COSYEE_BROWSER_CALLER: 's123' };
+      const result = await runAsync(env, 'handoff', '登录', '点 "确认"');
+      expect(result.status).toBe(0);
+      expect(result.stdout.trim()).toBe('已交给用户处理，请结束本轮回复，等待用户点「继续」');
+      expect(srv.requests).toEqual([{ method: 'POST', url: '/api/browser/handoff', token: 'tok' }]);
+      expect(JSON.parse(body)).toEqual({ profile: 'default', caller: 's123', steps: ['登录', '点 "确认"'] });
+    } finally {
+      await srv.close();
+    }
+  });
+
   it.skipIf(!SH_PATH)('通过 /api/browser/agent/cdp 附着中转；--profile 选身份；主会话不带 --pin-tab', async () => {
     const { runAsync, calls, dataDir } = gen(fakeBin());
     const srv = await startCdpServer();
@@ -245,7 +264,7 @@ describe('cosyee:browser 插件', () => {
     const srv = await startCdpServer((req, res) => {
       if (mode === '409') {
         res.writeHead(409, { 'content-type': 'text/plain; charset=utf-8' });
-        res.end('用户正在操作浏览器，等用户点「交还」后再继续');
+        res.end('用户已接管该页签，停下来结束本轮，等用户点「继续」');
       } else if (mode === '500') {
         res.writeHead(500, { 'content-type': 'text/plain; charset=utf-8' });
         res.end('chrome failed');
@@ -266,7 +285,7 @@ describe('cosyee:browser 插件', () => {
     try {
       const r409 = await runAsync(env, 'get', 'url');
       expect(r409.status).toBe(7);
-      expect(r409.stderr).toContain('用户正在操作浏览器');
+      expect(r409.stderr).toContain('用户已接管该页签');
       expect(fs.existsSync(path.join(dir, 'args.log'))).toBe(false);
 
       mode = '500';
@@ -486,6 +505,8 @@ esac
 
     const script = wrapperScript({ bin: '/b/ab', dataDir: '/d', skillsDir: '/s' });
     expect(script).toContain('/api/browser/agent/cdp');
+    expect(script).toContain('_api /api/browser/handoff -X POST');
+    expect(script).toContain('已交给用户处理，请结束本轮回复，等待用户点「继续」');
     expect(script).toContain('--max-time 60');
     expect(script).toContain('--cdp "$CDP" --idle-timeout 1h --input-mode human "$@"');
     expect(script).toContain('--cdp "$CDP" --pin-tab --idle-timeout 1h --input-mode human "$@"');
@@ -501,8 +522,8 @@ esac
     expect(md).toContain('references/grab.md');
     expect(md).toContain('references/scripting.md');
     expect(md).toContain('⟦内置浏览器元素｜');
-    expect(md).toContain('我来操作');
-    expect(md).toContain('交还');
+    expect(md).toContain('handoff');
+    expect(md).toContain('继续');
     expect(md).toContain('退出码 7');
     expect(md).toContain('tab list');
     expect(md).not.toContain('references/social.md');

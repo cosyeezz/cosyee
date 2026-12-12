@@ -37,7 +37,7 @@ export type IconName =
   | 'mode-auto' | 'mode-plan'
   // 内置浏览器：地球、后退 / 前进、抓取元素（准星）
   | 'globe' | 'arrow-left' | 'arrow-right' | 'pick'
-  // 内置浏览器：远程手机唤起键盘、我来操作（手）
+  // 内置浏览器：远程手机唤起键盘、页签已暂停（手）
   | 'keyboard' | 'hand'
   // 内置浏览器：弹出成独立窗口 / 停靠回主窗口
   | 'pop-out' | 'dock-in' | 'star' | 'star-on'
@@ -397,7 +397,7 @@ const SIMPLE: Record<string, JSX.Element> = {
       <path d="M4.4 6.6h.01M6.8 6.6h.01M9.2 6.6h.01M11.6 6.6h.01M4.4 8.6h.01M11.6 8.6h.01M6 10.2h4" strokeLinecap="round" strokeWidth="1.6" />
     </>
   ),
-  // 手：我来操作
+  // 手：页签已暂停
   hand: <path d="M5.6 8.4V3.6a1 1 0 012 0v3.8M7.6 7V2.8a1 1 0 012 0V7M9.6 7.2V3.8a1 1 0 012 0v5.4c0 2.6-1.7 4.6-4.2 4.6-1.6 0-2.6-.8-3.4-2L2.6 9.4a1 1 0 011.5-1.3l1.5 1.4" />,
   mic: (
     <>

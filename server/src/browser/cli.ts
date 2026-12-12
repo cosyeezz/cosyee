@@ -61,7 +61,7 @@ function withEnvelope(cmd) {
 async function api(route, query, body) {
   const auth = loadAgentApi();
   if (!auth.apiUrl || !auth.token) fail('未找到本机服务（agent-api.json），也未设置 COSYEE_API_URL / COSYEE_AGENT_TOKEN。');
-  const suffix = '/api/browser/agent/' + route + (query ? '?' + new URLSearchParams(query) : '');
+  const suffix = (route === 'handoff' ? '/api/browser/' : '/api/browser/agent/') + route + (query ? '?' + new URLSearchParams(query) : '');
   const request = ({ apiUrl, token }) => fetch(apiUrl + suffix, {
     method: body ? 'POST' : 'GET',
     headers: { 'x-cosyee-agent-token': token, ...(body && { 'content-type': 'application/json' }) },
@@ -82,6 +82,10 @@ async function api(route, query, body) {
   } catch (e) {
     if (route === 'cdp') fail('连接本机服务失败，拿不到内置浏览器的调试地址。', 5);
     fail(e.message, 7);
+  }
+  if (route === 'handoff') {
+    if (response.status === 409) fail(text, 7);
+    if (response.ok) return console.log('已交给用户处理，请结束本轮回复，等待用户点「继续」');
   }
   if (route !== 'cdp') {
     (response.ok ? process.stdout : process.stderr).write(text);
@@ -271,10 +275,14 @@ async function main() {
     console.log('cosyee-browser [--profile <身份 id>] <agent-browser 命令…>\n' +
       'cosyee-browser profiles\ncosyee-browser [--profile <身份 id>] sites\n' +
       'cosyee-browser sites block <平台> <原因…>\ncosyee-browser [--profile <身份 id>] tabs list|give|take|view\n' +
+      'cosyee-browser [--profile <身份 id>] handoff "<步骤1>" ["<步骤2>"...]\n' +
       'cosyee-browser skills get core [--ref commands | --full]');
     return 2;
   }
   switch (cmd) {
+    case 'handoff':
+      if (!caller || !sub) fail('请在主会话提供要用户做的具体步骤');
+      return api('handoff', null, { profile, caller, steps: args.slice(1) });
     case 'profiles':
       if (fs.existsSync(profiles)) process.stdout.write(fs.readFileSync(profiles));
       else console.log('{ "profiles": [ { "id": "default", "name": "默认" } ] }');

@@ -1,6 +1,6 @@
 // 本机窄栏：服务端就在这台电脑上时，内置浏览器是一个真实的 Chrome 窗口（平时藏在后台），
 // 面板只剩标题栏下面的一条窄栏：当前网页（点一下把 Chrome 调到前台）、页签列表（按归属分组，选中即切过去并调出那个窗口）、
-// AI 状态、抓取元素、身份、我来操作、显示 / 收起、关闭。
+// AI 状态、抓取元素、身份、显示 / 收起、关闭。
 // 主界面通过 html.cz-browser-strip 让出这一行的高度（见 BrowserPanel.css），不改 AppShell。
 // 状态（前后台、谁在操作、AI 是否在动、抓取中）来自推流 view=state 的 cosyee_state，不传画面。
 import { useEffect, type ReactNode } from 'react';
@@ -24,7 +24,7 @@ export interface BrowserStripProps {
   state: Omit<BrowserStateMsg, 'type'> | null;
   /** 推流没连上时从状态接口读到的显示状态 */
   display: BrowserDisplay | null;
-  /** 正在切换前后台 / 操作权（按钮置灰防连点） */
+  /** 正在切换前后台（按钮置灰防连点） */
   busy: boolean;
   /** 身份切换下拉（BrowserPanel 里建好传进来） */
   profileMenu: ReactNode;
@@ -33,13 +33,12 @@ export interface BrowserStripProps {
   /** 调出 Chrome；带 targetId 时调出那个页签所在的窗口 */
   onFront: (targetId?: string) => void;
   onHide: () => void;
-  onToggleOwner: () => void;
   onTogglePick: () => void;
   onClose: () => void;
 }
 
 
-export function BrowserStrip({ profile, tab, tabs, sessionId, onError, state, display, busy, profileMenu, notice, onFront, onHide, onToggleOwner, onTogglePick, onClose }: BrowserStripProps) {
+export function BrowserStrip({ profile, tab, tabs, sessionId, onError, state, display, busy, profileMenu, notice, onFront, onHide, onTogglePick, onClose }: BrowserStripProps) {
   // 窄栏占一行：主界面整体下移
   useEffect(() => {
     const root = document.documentElement;
@@ -47,7 +46,6 @@ export function BrowserStrip({ profile, tab, tabs, sessionId, onError, state, di
     return () => root.classList.remove('cz-browser-strip');
   }, []);
   const shown = (state?.display ?? display) === 'front';
-  const mine = Boolean(state?.paused);
   const picking = !!state?.picking;
   const st = statusText(state);
   const ai = st && { tone: st.tone === 'paused' ? 'is-paused' : 'is-busy', text: st.text };
@@ -84,17 +82,6 @@ export function BrowserStrip({ profile, tab, tabs, sessionId, onError, state, di
               <span className="cz-brs__label">抓取元素</span>
             </button>
             {profileMenu}
-            <button
-              type="button"
-              className={`cz-br__btn cz-brs__btn${mine ? ' is-on' : ''}`}
-              title={mine ? '把这个页签交还给 AI' : '我来操作：这个页签上 AI 的点击和按键先暂停，用完点「交还」'}
-              aria-pressed={mine}
-              disabled={busy}
-              onClick={onToggleOwner}
-            >
-              <Icon name="hand" size={15} />
-              <span className="cz-brs__label">{mine ? '交还' : '我来操作'}</span>
-            </button>
             <button type="button" className="cz-br__btn cz-brs__btn" title={shown ? '收起 Chrome（窄栏保留）' : '显示 Chrome'} disabled={busy} onClick={shown ? onHide : () => onFront()}>
               <Icon name={shown ? 'window-restore' : 'maximize'} size={15} />
               <span className="cz-brs__label">{shown ? '收起' : '显示'}</span>

@@ -10,7 +10,7 @@ const h = vi.hoisted(() => ({
   listeners: new Set<(m: ServerMsg) => void>(),
 }));
 vi.mock('../core/api', () => ({
-  api: { history: h.history, context: vi.fn(async () => null) },
+  api: { browserCards: async () => ({ cards: [] }), history: h.history, context: vi.fn(async () => null) },
   socket: {
     on: (fn: (m: ServerMsg) => void) => {
       h.listeners.add(fn);

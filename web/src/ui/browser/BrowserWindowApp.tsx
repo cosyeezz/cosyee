@@ -6,9 +6,10 @@ import { api } from '../../core/api';
 import { startVisibleInterval } from '../../core/visibility';
 import { BrowserPanel } from './BrowserPanel';
 import type { BrowserLink } from './links';
-import { HELLO_MS, openChannel, parseMessage, popoutInitialLink, popoutUrl, request } from './popout';
+import { type BrowserFocus, HELLO_MS, openChannel, parseMessage, popoutInitialLink, popoutUrl, request } from './popout';
 
 export function BrowserWindowApp() {
+  const [focus, setFocus] = useState<BrowserFocus>();
   const [link, setLink] = useState<BrowserLink | null>(() => {
     const u = popoutInitialLink();
     return u ? { url: u, seq: 1 } : null;
@@ -33,6 +34,7 @@ export function BrowserWindowApp() {
     const onMessage = (e: MessageEvent) => {
       const m = parseMessage(e.data);
       if (m?.type === 'ping') hello();
+      else if (m?.type === 'focus') setFocus((f) => ({ ...m, seq: (f?.seq ?? 0) + 1 }));
       else if (m?.type === 'link') setLink((l) => ({ url: m.url, seq: (l?.seq ?? 0) + 1 }));
     };
     const bye = () => ch.postMessage({ type: 'bye' });
@@ -59,5 +61,5 @@ export function BrowserWindowApp() {
     return ch ? request(ch, { type: 'dock' }) : false;
   }, []);
 
-  return <BrowserPanel mode="window" onPick={onPick} onDock={onDock} link={link} remote={remote} />;
+  return <BrowserPanel mode="window" onPick={onPick} onDock={onDock} link={link} focus={focus} remote={remote} />;
 }

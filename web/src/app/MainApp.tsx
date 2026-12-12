@@ -52,6 +52,7 @@ import { ConversationView } from '../ui/flow/ConversationView';
 import type { SelectionSource } from '../ui/flow/SelectionToolbar';
 import { useTranslations } from '../ui/flow/translate/useTranslations';
 import { FlowSkeleton, useFlowSkeleton } from '../ui/flow/FlowSkeleton';
+import { BrowserCardContext, type BrowserCardActions } from '../ui/flow/browserCardContext';
 import { FlowMetaContext, defaultSkillLoader, type FlowMeta } from '../ui/flow/flowContext';
 import { flashToolElement, hasToolStep } from '../ui/flow/toolJump';
 import { DelegateContext, type DelegateActions } from '../ui/flow/delegateContext';
@@ -64,7 +65,7 @@ import { BROWSER_OPEN_EVENT, openExternal, openInPanel, type BrowserLink, type B
 const GITHUB_URL = 'https://github.com/cosyeezz/cosyee';
 /** Skill 优化阶段会话的工作目录：<数据目录>/evolve/skill-opt/<对象目录>/work */
 const isStageDir = (dir: string) => /[\\/]evolve[\\/]skill-opt[\\/][^\\/]+[\\/]work[\\/]?$/i.test(dir);
-import { ALIVE_MS, browserWindowBridge, openChannel, parseMessage, popoutUrl } from '../ui/browser/popout';
+import { type BrowserFocus, ALIVE_MS, browserWindowBridge, openChannel, parseMessage, popoutUrl } from '../ui/browser/popout';
 import { Icon } from '../ui/icons/Icon';
 import type { PickerMode } from '../ui/files/PickerDialog';
 import {
@@ -476,6 +477,7 @@ export function MainApp() {
   const [quotes, setQuotes] = useState<readonly QuoteReply[]>([]);
   const composerRef = useRef<ComposerHandle>(null);
   /** 内置浏览器面板：标题栏地球按钮（cosyee:browser 事件）或 ⇧⌘P / Ctrl+Shift+P 开关；应用里点的 http(s) 链接也在面板里打开 */
+  const [browserFocus, setBrowserFocus] = useState<BrowserFocus>();
   const [browserOpen, setBrowserOpen] = useState(false);
   /** 点链接要在面板里打开的地址；面板关掉就作废，免得下次打开面板又跳一次 */
   const [browserLink, setBrowserLink] = useState<BrowserLink | null>(null);
@@ -485,7 +487,10 @@ export function MainApp() {
   const browserOpenRef = useRef(false);
   browserOpenRef.current = browserOpen;
   useEffect(() => {
-    if (!browserOpen) setBrowserLink(null);
+    if (!browserOpen) {
+      setBrowserLink(null);
+      setBrowserFocus(undefined);
+    }
   }, [browserOpen]);
   const insertPicked = useCallback((text: string) => composerRef.current?.insertChips([{ kind: 'el', path: text }]) ?? false, []);
   const onBrowserPick = useCallback((r: BrowserPickResult) => insertPicked(r.text), [insertPicked]);
@@ -3277,6 +3282,34 @@ export function MainApp() {
     }
     return m.size > 0 ? m : undefined;
   }, [view?.prompts]);
+  const browserCardActions = useMemo<BrowserCardActions>(() => {
+    const failed = (e: unknown) => flash(errText(e));
+    return {
+      summary: current ? displayTitle(current.title) : undefined,
+      onTakeOver: ({ profile, targetId }) => api.browserTakeOver(profile, targetId).catch(failed),
+      onResume: async ({ profile, targetId }) => {
+        try {
+          await api.browserControl(profile, 'ai', targetId);
+          sendText('我已完成浏览器上的操作，请继续', running ? 'next' : undefined);
+        } catch (e) { failed(e); }
+      },
+      onOpen: async ({ profile, targetId }) => {
+        try {
+          await api.browserTab(profile, 'switch', targetId);
+          if (poppedRef.current) {
+            browserChRef.current?.postMessage({ type: 'focus', profile, targetId });
+            openPopout(null);
+          } else if (!boot?.remote && !(await api.browserStatus()).headless) {
+            await api.browserDisplay(profile, 'front', targetId);
+          } else {
+            setBrowserFocus((f) => ({ profile, targetId, seq: (f?.seq ?? 0) + 1 }));
+            setBrowserOpen(true);
+          }
+        } catch (e) { failed(e); }
+      },
+    };
+  }, [current?.title, flash, sendText, running, boot?.remote, openPopout]);
+
   const flowMeta = useMemo<FlowMeta>(
     () => ({
       mcpServers: JSON.parse(mcpKey) as string[],
@@ -3667,6 +3700,7 @@ export function MainApp() {
   return (
     <DrainContext.Provider value={drainState}>
     <FilesContext.Provider value={filesApi}>
+    <BrowserCardContext.Provider value={browserCardActions}>
     <FlowMetaContext.Provider value={flowMeta}>
     <DelegateContext.Provider value={delegateActions}>
       {mode === 'hub' ? (
@@ -4061,7 +4095,7 @@ export function MainApp() {
       )}
       {browserOpen && (
         <Suspense fallback={null}>
-          <BrowserPanel sessionId={activeSessionId} onClose={closeBrowser} onPick={onBrowserPick} link={browserLink} onPopout={browserBridge ? popOut : undefined} remote={!!boot?.remote} toggleSeq={browserToggle} />
+          <BrowserPanel sessionId={activeSessionId} onClose={closeBrowser} onPick={onBrowserPick} link={browserLink} focus={browserFocus} onPopout={browserBridge ? popOut : undefined} remote={!!boot?.remote} toggleSeq={browserToggle} />
         </Suspense>
       )}
       {evolveOpen && (
@@ -4189,6 +4223,7 @@ export function MainApp() {
       <VaultHost />
     </DelegateContext.Provider>
     </FlowMetaContext.Provider>
+    </BrowserCardContext.Provider>
     </FilesContext.Provider>
     </DrainContext.Provider>
   );

@@ -4,7 +4,7 @@
 //   点一下把 Chrome 调到前台，用户直接在真实窗口里操作；
 // - 远程画面（别的电脑 / 手机 / 网页，或无界面主机）：推流画面 + 工具条，宽屏停靠在右侧、能拖宽、最大化、弹出独立窗口；
 //   手机上地址栏在顶、操作栏在底。网页弹出的提示框、下拉框、登录框、选文件由 RemoteOverlays 在画面上接管。
-// 「我来操作」：AI 的点击和按键先暂停（服务端拒绝），交还后恢复。
+// 接管与继续由会话里的浏览器卡片触发，面板显示暂停状态。
 // 抓取元素：远程在画面上点选；本机在 Chrome 里点选，结果都插进输入框。
 import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
 import type { BrowserHistoryItem, BrowserPickResult, BrowserProfileStatus, BrowserStatus } from '@cosyee/shared';
@@ -16,6 +16,7 @@ import { BrowserTabs, useBrowserMarks } from './BrowserTabs';
 import { statusText } from './tabGroups';
 import { BrowserView } from './BrowserView';
 import { KeepLoginDialog } from './KeepLoginDialog';
+import type { BrowserFocus } from './popout';
 import type { BrowserLink } from './links';
 import { ProfileMenu } from './ProfileMenu';
 import { RemoteOverlays } from './RemoteOverlays';
@@ -52,6 +53,7 @@ export interface BrowserPanelProps {
   /** 抓到元素：插进输入框；输入框当前不可用时返回 false（独立窗口里要等主窗口回复，所以可以是 Promise） */
   onPick: (r: BrowserPickResult) => boolean | Promise<boolean>;
   /** 应用里点的链接：在当前身份的活动页里打开（seq 变了才打开） */
+  focus?: BrowserFocus;
   link?: BrowserLink | null;
   /** 面板模式：弹出成独立窗口（桌面端才有） */
   onPopout?: () => void;
@@ -66,7 +68,7 @@ export interface BrowserPanelProps {
 
 const REMOTE_ONLY = '浏览器装在这个页面所连的机器上，只能在那台机器上安装';
 
-export function BrowserPanel({ mode = 'panel', onClose, onPick, link, onPopout, onDock, remote = false, toggleSeq, sessionId }: BrowserPanelProps) {
+export function BrowserPanel({ mode = 'panel', onClose, onPick, focus, link, onPopout, onDock, remote = false, toggleSeq, sessionId }: BrowserPanelProps) {
   const isWindow = mode === 'window';
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const imeRef = useRef<HTMLTextAreaElement>(null);
@@ -176,10 +178,6 @@ export function BrowserPanel({ mode = 'panel', onClose, onPick, link, onPopout, 
   );
   const showChrome = useCallback((targetId?: string) => void act(() => api.browserDisplay(profile, 'front', targetId)), [act, profile]);
   const hideChrome = useCallback(() => void act(() => api.browserDisplay(profile, 'hide')), [act, profile]);
-  const toggleOwner = useCallback(
-    () => void act(() => api.browserControl(profile, mine ? 'ai' : 'user', activeTab?.targetId)),
-    [act, profile, mine, activeTab?.targetId],
-  );
 
   // 本机：窄栏打开（或换了身份）就把这个身份的 Chrome 调到前台；关掉窄栏 / 换走时收回后台（进程和登录都留着）
   const stripReady = strip && installed && !!profileStatus;
@@ -309,6 +307,20 @@ export function BrowserPanel({ mode = 'panel', onClose, onPick, link, onPopout, 
     setUrl(item.url);
     void open(item.url);
   };
+  // 等目标身份的推流连上，再切到卡片对应的页签。
+  const focusSeq = useRef(0);
+  useEffect(() => {
+    if (!focus || !installed || focus.seq === focusSeq.current) return;
+    if (!profiles?.some((p) => p.id === focus.profile)) return;
+    if (profile !== focus.profile) {
+      setProfile(focus.profile);
+      return;
+    }
+    if (!profileStatus || stream.state !== 'open') return;
+    focusSeq.current = focus.seq;
+    void act(() => api.browserTab(profile, 'switch', focus.targetId));
+  }, [focus, installed, profiles, profile, setProfile, profileStatus, stream.state, act]);
+
   // 应用里点的链接：浏览器装好、身份确认存在后再打开；每次点击只打开一次（本机顺带调到前台）
   const linkSeq = useRef(0);
   useEffect(() => {
@@ -395,7 +407,6 @@ export function BrowserPanel({ mode = 'panel', onClose, onPick, link, onPopout, 
           notice={bar}
           onFront={showChrome}
           onHide={hideChrome}
-          onToggleOwner={toggleOwner}
           onTogglePick={() => void act(() => api.browserPickMode(profile, !stream.status?.picking))}
           onClose={() => onClose?.()}
         />
@@ -408,19 +419,6 @@ export function BrowserPanel({ mode = 'panel', onClose, onPick, link, onPopout, 
   // ── 远程画面 ──
   const live = installed && stream.state === 'open';
   const aiText = statusText(stream.status)?.text ?? (mine ? '你在操作这个页签' : null);
-  const ownerBtn = (
-    <button
-      type="button"
-      className={`cz-br__btn cz-br__pick${mine ? ' is-on' : ''}`}
-      title={mine ? '把这个页签交还给 AI' : '我来操作：这个页签上 AI 的点击和按键先暂停，用完点「交还」'}
-      aria-pressed={mine}
-      disabled={!installed || busy}
-      onClick={toggleOwner}
-    >
-      <Icon name="hand" size={15} />
-      <span className="cz-br__txt">{mine ? '交还' : '我来操作'}</span>
-    </button>
-  );
   const aiBadge = aiText && (
     <span className={`cz-br__ai${mine ? ' is-paused' : ' is-busy'}`} role="status" title={aiText}>
       <span className="cz-brs__dot" aria-hidden="true" />
@@ -563,7 +561,6 @@ export function BrowserPanel({ mode = 'panel', onClose, onPick, link, onPopout, 
           {navBtns}
           {urlForm}
           {aiBadge}
-          {ownerBtn}
           {pickBtn}
           {profileMenu}
           {isWindow ? (
@@ -649,7 +646,6 @@ export function BrowserPanel({ mode = 'panel', onClose, onPick, link, onPopout, 
           </button>
           {pickBtn}
           {profileMenu}
-          {ownerBtn}
         </nav>
       )}
     </section>

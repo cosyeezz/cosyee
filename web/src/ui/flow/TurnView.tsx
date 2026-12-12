@@ -15,6 +15,9 @@ import { NeuralIcon } from './NeuralIcon';
 import { PlanHandoffNote, turnPlanHandoffs } from './PlanHandoffNote';
 import { DoneIcon, ErrorIcon, OrbitIcon, StoppedIcon, WaitingIcon } from './StatusIcons';
 import { StepView } from './Steps';
+import { useContext } from 'react';
+import { BrowserCardView } from './BrowserCard';
+import { BrowserCardContext, TurnCardsContext } from './browserCardContext';
 import { useFlowMeta } from './flowContext';
 import { getLiveText, getStatusLine, isTurnActive, type StatusLine } from './format';
 import { isPromptToolStep, PromptBlock, resolvePromptStep } from '../prompt/PromptBlock';
@@ -120,6 +123,12 @@ const StatusRow = memo(function StatusRow({
     </button>
   );
 });
+
+function TurnBrowserCards({ turnId }: { turnId: string }) {
+  const actions = useContext(BrowserCardContext);
+  const cards = useContext(TurnCardsContext).get(turnId);
+  return actions && cards?.map((card) => <BrowserCardView key={card.id} card={card} {...actions} />);
+}
 
 export interface TurnViewProps {
   turn: Turn;
@@ -239,6 +248,7 @@ export const TurnView = memo(function TurnView({ turn, dividers = NO_DIVIDERS, o
         <PlanHandoffNote key={h.toolUseId} to={h.to} />
       ))}
 
+      <TurnBrowserCards turnId={turn.id} />
       {delivered && <Markdown text={delivered} className="cz-flow__answer" />}
       {delivered && !active && <AnswerActions turnId={turn.id} text={delivered} onFork={onForkAfter} />}
     </div>

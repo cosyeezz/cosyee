@@ -67,5 +67,5 @@ EOF
 
 - **滚动加载**：首屏一次渲染约 20 条 `ytd-video-renderer`（纵向高度超过 2400px，向下滚动 2 屏会浏览完首批结果；继续滚到底部会触发 `youtubei/v1/search` 追加下一批约 20 条）。
 - **打开详情页**：点击 `ytd-video-renderer a#video-title` 会在**当前标签页**跳转至 `https://www.youtube.com/watch?v=<id>`；直接 `tab new <url>` 打开同样正常。
-- **登录影响**：已登录态下无拦截；若需登录 Google 账号，请用户点浏览器条上的「我来操作」自行登录，完成后点「交还」。
+- **登录影响**：已登录态下无拦截；若需登录 Google 账号，执行 `{{W}} handoff "请登录 Google 账号"`，然后结束本轮回复，等用户在会话里点「继续」。
 

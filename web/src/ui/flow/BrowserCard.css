@@ -1,0 +1,130 @@
+/* 会话流浏览器卡片（BrowserCard.tsx）。与意图确认块同一族：无底色发丝边 + --r-lg；暂停态浮起一层 */
+.cz-brcard {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  min-width: 0;
+  padding: var(--sp-2) var(--sp-3) var(--sp-2) var(--sp-2);
+  border: 1px solid var(--border);
+  border-radius: var(--r-lg);
+  transition: border-color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);
+}
+.cz-brcard.is-ai { border-color: color-mix(in srgb, var(--warn) 45%, var(--border)); }
+.cz-brcard.is-user {
+  padding: var(--sp-3) var(--sp-4);
+  background: var(--bg-elev);
+  box-shadow: var(--mat-hi);
+}
+
+.cz-brcard__main {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: var(--sp-1);
+  border: 0;
+  border-radius: var(--r-md);
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.cz-brcard__main:hover .cz-brcard__title { color: var(--text); text-decoration: underline; text-underline-offset: 3px; text-decoration-color: var(--text-3); }
+.cz-brcard__main:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+
+.cz-brcard__icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 32px;
+  height: 32px;
+  border-radius: var(--r-md);
+  background: color-mix(in srgb, var(--text) 6%, transparent);
+  color: var(--text-2);
+}
+.cz-brcard__text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.cz-brcard__title,
+.cz-brcard__sub {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cz-brcard__title { font-size: var(--fs-sm); font-weight: 600; color: var(--text); }
+.cz-brcard__title--lg { font-size: var(--fs-md); font-weight: 500; }
+.cz-brcard__sub { display: flex; align-items: center; gap: var(--sp-1); font-size: var(--fs-xs); color: var(--text-3); }
+.cz-brcard__sub--summary { display: block; font-size: var(--fs-sm); color: var(--text-2); }
+
+/* AI 操作中：呼吸点 */
+.cz-brcard__dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: var(--r-pill);
+  background: var(--warn);
+  animation: cz-brcard-breathe 1.6s var(--ease) infinite;
+}
+@keyframes cz-brcard-breathe {
+  0%, 100% { opacity: 1; box-shadow: 0 0 0 0 color-mix(in srgb, var(--warn) 45%, transparent); }
+  50% { opacity: .55; box-shadow: 0 0 0 4px color-mix(in srgb, var(--warn) 0%, transparent); }
+}
+:root[data-motion="reduce"] .cz-brcard__dot { animation: none; }
+
+.cz-brcard__act { flex: none; gap: var(--sp-1); }
+.cz-brcard.is-user .cz-brcard__act { min-width: 88px; border-radius: var(--r-pill); }
+
+/* 暂停态外层：上方「正在等待你处理」+ 步骤 */
+.cz-brcard-wait { display: flex; flex-direction: column; gap: var(--sp-3); min-width: 0; }
+.cz-brcard-wait__todo { display: flex; flex-direction: column; gap: var(--sp-2); padding-left: var(--sp-1); }
+.cz-brcard-wait__head {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  align-self: flex-start;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text-3);
+  font: inherit;
+  font-size: var(--fs-sm);
+  cursor: pointer;
+}
+.cz-brcard-wait__head:hover { color: var(--text-2); }
+.cz-brcard-wait__head:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; border-radius: var(--r-xs); }
+.cz-brcard-wait__steps {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+  margin: 0;
+  padding-left: var(--sp-5);
+  color: var(--text);
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  line-height: 1.6;
+}
+
+/* 已结束：正文里一行，与计划转会话提醒同排版 */
+.cz-brcard-done {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  max-width: calc(100% - 20px - var(--sp-2) + var(--sp-1));
+  min-width: 0;
+  padding: 2px var(--sp-1);
+  margin-left: calc(20px + var(--sp-2) - var(--sp-1));
+  border: 0;
+  border-radius: var(--r-sm);
+  background: none;
+  color: var(--text-3);
+  font: inherit;
+  font-size: var(--fs-sm);
+  cursor: pointer;
+}
+.cz-brcard-done:hover { background: color-mix(in srgb, var(--text) 5%, transparent); color: var(--text-2); }
+.cz-brcard-done:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
+.cz-brcard-done__label { flex: none; }
+.cz-brcard-done__title { flex: 0 1 auto; min-width: 0; max-width: 280px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-2); }
+.cz-brcard-done__host { flex: 0 2 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-3); }
+.cz-brcard-done__host::before { content: '·'; margin-right: var(--sp-1); }

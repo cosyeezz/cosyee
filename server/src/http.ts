@@ -113,6 +113,7 @@ export interface HttpDeps {
   /** 会话级活动汇总服务（不传则自动用 sessions + manager 兜底构建） */
   sessionActivity?: SessionActivityService;
   /** 委派首轮存档的系统提示事件（过程记录）；不传则委派的系统提示接口返回 none */
+  browserCards?: import('./browser/cards.js').BrowserCardStore;
   delegatePromptOf?: (sessionId: string, toolUseId: string) => Promise<Record<string, any> | null>;
   manager: Manager;
   /** 当前账号（并行模式下 = 新会话用的账号）的信息 */
@@ -1490,6 +1491,22 @@ export function createHandler(deps: HttpDeps) {
       if (b.action !== 'front' && b.action !== 'hide') throw new HttpError(400, 'action 不合法');
       if (b.targetId !== undefined && typeof b.targetId !== 'string') throw new HttpError(400, 'targetId 不合法');
       await session(b).display(b.action, b.targetId);
+      return sendJson(res, 200, { ok: true });
+    }
+    if (method === 'POST' && p === '/api/browser/takeover') {
+      const b = await readJson(req);
+      if (typeof b.targetId !== 'string' || !b.targetId.trim()) throw new HttpError(400, '缺少 targetId');
+      await session(b).takeOver(b.targetId.trim());
+      return sendJson(res, 200, { ok: true });
+    }
+    if (method === 'POST' && p === '/api/browser/handoff') {
+      const b = await readJson(req);
+      if (typeof b.caller !== 'string' || !b.caller) throw new HttpError(400, '缺少 caller');
+      if (b.targetId !== undefined && (typeof b.targetId !== 'string' || !b.targetId.trim())) throw new HttpError(400, 'targetId 不合法');
+      if (!Array.isArray(b.steps) || !b.steps.length || !b.steps.every(s => typeof s === 'string' && s.trim())) {
+        throw new HttpError(400, '请提供具体步骤');
+      }
+      await session(b).handoffToUser(b.caller, b.steps, b.targetId);
       return sendJson(res, 200, { ok: true });
     }
     // 操作权切换：user（我来操作，按页签暂停 AI 输入）/ ai（交还给 AI）；targetId 缺省为面板当前查看的页签
@@ -3202,6 +3219,12 @@ export function createHandler(deps: HttpDeps) {
       return sendJson(res, 200, await mainSystemPromptView(loc?.file ?? null, deps.manager.appPromptParts(id)));
     }
 
+    if (method === 'GET' && (m = /^\/api\/sessions\/([^/]+)\/browser-cards$/.exec(p))) {
+      const id = decodeURIComponent(m[1]!);
+      if (!isSafeId(id)) throw new HttpError(400, 'sessionId 不合法');
+      return sendJson(res, 200, { cards: deps.browserCards?.list(id) ?? [] });
+    }
+
     if (method === 'GET' && (m = /^\/api\/sessions\/([^/]+)\/subagent\/([^/]+)\/system-prompt$/.exec(p))) {
       const ev = await deps.delegatePromptOf?.(decodeURIComponent(m[1]!), decodeURIComponent(m[2]!));
       return sendJson(res, 200, delegateSystemPromptView(ev ? [ev] : null));
@@ -4452,6 +4475,7 @@ export function createHandler(deps: HttpDeps) {
       // Agent 令牌（x-cosyee-agent-token）只允许访问 /api/2fa/agent/*、/api/mail/agent/*、/api/video/agent/*、/api/browser/agent/*、/api/delegate/agent/*、/api/offices/agent/*、/api/toolkit/agent/* 、草图自检渲染与 evolve 包装脚本路由，不能用于其它路由。
       const isAgentRoute =
         AGENT_ROUTE_PREFIXES.some((prefix) => url.pathname.startsWith(prefix)) ||
+        (req.method === 'POST' && url.pathname === '/api/browser/handoff') ||
         AGENT_EXACT_ROUTES.has(url.pathname);
       const agentHeader = req.headers['x-cosyee-agent-token'];
       const agentOk = Boolean(deps.agentToken && tokenOk(agentHeader, deps.agentToken));

@@ -414,6 +414,7 @@ export function wrapperScript(p: WrapperPaths): string {
 #   cosyee-browser [--profile <身份 id>] sites                  查看社交平台登录态与风控冷却
 #   cosyee-browser sites block <平台> <原因…>                   标记平台触发风控（进入冷却）
 #   cosyee-browser [--profile <身份 id>] tabs list|give|take|view  查看、移交或只读查看标签页
+#   cosyee-browser [--profile <身份 id>] handoff "<步骤1>" ["<步骤2>"...]   交给用户处理
 #   cosyee-browser skills get core [--ref commands | --full]    官方 agent-browser 文档
 BIN=${p.bin ? shq(p.bin) : "''"}
 DATA=${shq(p.dataDir)}
@@ -449,6 +450,7 @@ _read_api_file() {
   fi
 }
 
+_json_esc() { { printf '%s' "$1" | tr '\\r\\n\\t' '   '; printf '\\n'; } | sed 's/\\\\/\\\\\\\\/g; s/"/\\\\"/g'; }
 _api() {
   _API_PATH=$1; shift
   if [ -z "\${COSYEE_API_URL:-}" ] || [ -z "\${COSYEE_AGENT_TOKEN:-}" ]; then
@@ -485,7 +487,7 @@ case "$1" in
 esac
 
 case "$1" in
-  '') sed -n '2,8p' "$0" | sed 's/^# \\{0,1\\}//'; exit 2 ;;
+  '') sed -n '2,9p' "$0" | sed 's/^# \\{0,1\\}//'; exit 2 ;;
   profiles)
     if [ -f "$DATA/profiles.json" ]; then cat "$DATA/profiles.json"
     else echo '{ "profiles": [ { "id": "default", "name": "默认" } ] }'; fi
@@ -522,7 +524,6 @@ case "$1" in
     shift
     _TCALLER=$(printf '%s' "\${COSYEE_BROWSER_CALLER:-}" | tr -cd 'A-Za-z0-9_-' | cut -c1-24)
     [ -n "$_TCALLER" ] || _TCALLER=main
-    _json_esc() { { printf '%s' "$1" | tr '\\r\\n\\t' '   '; printf '\\n'; } | sed 's/\\\\/\\\\\\\\/g; s/"/\\\\"/g'; }
     _TPROF=$(_json_esc "$PROFILE")
     _TCALLER_ESC=$(_json_esc "$_TCALLER")
     case "$1" in
@@ -630,6 +631,31 @@ else
 fi
 
 CALLER=$(printf '%s' "\${COSYEE_BROWSER_CALLER:-}" | tr -cd 'A-Za-z0-9_-' | cut -c1-24)
+if [ "$1" = handoff ]; then
+  shift
+  [ -n "$CALLER" ] && [ $# -gt 0 ] || { echo "请在主会话提供要用户做的具体步骤" >&2; exit 2; }
+  _REQ_BODY=$(mktemp) || exit 2
+  {
+    printf '{"profile":"%s","caller":"%s","steps":[' "$PROFILE" "$CALLER"
+    sep=
+    for step in "$@"; do
+      printf '%s"%s"' "$sep" "$(_json_esc "$step")"
+      sep=,
+    done
+    printf ']}'
+  } > "$_REQ_BODY"
+  _api /api/browser/handoff -X POST -H 'content-type: application/json' --data-binary "@$_REQ_BODY"
+  rm -f "$_REQ_BODY"
+  if [ "$_HTTP_CODE" = 200 ]; then
+    rm -f "$_API_BODY"
+    echo "已交给用户处理，请结束本轮回复，等待用户点「继续」"
+    exit 0
+  fi
+  cat "$_API_BODY" >&2
+  rm -f "$_API_BODY"
+  [ "$_HTTP_CODE" = 409 ] && exit 7
+  exit 22
+fi
 _api /api/browser/agent/cdp -G --data-urlencode "profile=$PROFILE" --data-urlencode "caller=$CALLER"
 if [ "$_CURL_RC" -ne 0 ]; then
   rm -f "$_API_BODY"

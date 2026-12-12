@@ -6,6 +6,8 @@ import type { ReplyMap, ReplySource, SessionMeta, StopInfo, Turn } from '@cosyee
 import type { QuoteReply } from '../../core/quote';
 import { canAnimate } from '../motion/reduced';
 import { buildDividers, placeDividers, type InlineDivider } from './dividers';
+import { groupBrowserCards, useBrowserCards } from '../../core/browserCards';
+import { TurnCardsContext } from './browserCardContext';
 import { useFlowMeta } from './flowContext';
 import { FlowDivider } from './FlowDivider';
 import { compactTurnLabel, isActiveCompactTurn, isHiddenTurn, shouldShowStop } from './format';
@@ -227,6 +229,12 @@ const TurnItem = memo(function TurnItem({
     </section>
   );
 });
+
+function BrowserCardsProvider({ groups, children }: { groups: TurnGroup[]; children: ReactNode }) {
+  const cards = useBrowserCards(useFlowMeta().sessionId);
+  const turnCards = useMemo(() => groupBrowserCards(cards, groups), [cards, groups]);
+  return <TurnCardsContext.Provider value={turnCards}>{children}</TurnCardsContext.Provider>;
+}
 
 export function ConversationView({
   turns: allTurns,
@@ -568,6 +576,7 @@ export function ConversationView({
               {loadingMore && <span className="cz-flow__more-bar" />}
             </div>
           )}
+          <BrowserCardsProvider groups={groups}>
           {groups.map((g, i) => {
             const isLast = i === groups.length - 1;
             const before = placedDividers.beforeGroup[i];
@@ -593,6 +602,7 @@ export function ConversationView({
               </Fragment>
             );
           })}
+          </BrowserCardsProvider>
           {placedDividers.trailing.map((d) => <FlowDivider key={d.key} item={d} />)}
           {footer}
           <ReplyMarks

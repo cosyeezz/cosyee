@@ -22,6 +22,7 @@ export interface RelayCommandObservation {
   profileId: string;
   callerId: string;
   method: string;
+  mousePressed?: boolean;
   targetId?: string;
   at: number;
 }
@@ -254,6 +255,7 @@ export function createRelay(opts: RelayOptions): CdpRelay {
         profileId,
         callerId,
         method,
+        ...(method === 'Input.dispatchMouseEvent' && params.type === 'mousePressed' ? { mousePressed: true } : {}),
         ...(targetId ? { targetId } : {}),
         at: Date.now(),
       };

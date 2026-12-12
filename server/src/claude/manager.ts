@@ -42,6 +42,7 @@ import {
   planHandoffMessage,
   isLockedTool,
 } from '@cosyee/shared';
+import { BrowserCardStore } from '../browser/cards.js';
 import type { AppliedSettings, ClientMsg, Decision, HandoffChoice, HandoffPref, CliModel, ContextUsage, CosyeeUserEvent, DrainStateView, Effort, LedgerAccountKind, LedgerBackend, PeerOrigin, PendingPrompt, PlanStatus, PromptCountdownSettings, PromptReply, QueueItem, QueueMode, ReplySource, ServerMsg, SessionConfig, SkillDetail, SkillMode, SkillSaveResult, StopInfo, StopKind, VideoJobView, WaitingDetail } from '@cosyee/shared';
 import { readApiConfig, readEffectiveApiConfig } from '../accounts/api-config.js';
 import { scheduler } from '../scheduler/index.js';
@@ -161,6 +162,7 @@ export interface Client {
 }
 
 export interface ManagerOptions {
+  browserCardDir?: string;
   dots: DotState;
   sessions: Sessions;
   /** 持久化状态存储（用于彻底清理会话记录与启动对账）；不传则只清理内存与各子存储（旧测试） */
@@ -849,7 +851,30 @@ export class Manager {
   private readonly replacingRunner = new Map<string, Promise<void>>();
   readonly evolve: EvolveService | undefined;
 
+  readonly browserCards?: BrowserCardStore;
+
+  isSessionRunning(id: string): boolean {
+    const runner = this.runners.get(id);
+    return !!runner?.alive && (runner.status === 'running' || runner.status === 'starting');
+  }
+
+  interruptSession(id: string): boolean {
+    if (!this.isSessionRunning(id)) return false;
+    this.advisors.get(id)?.cancelRequest();
+    this.runners.get(id)?.interrupt();
+    return true;
+  }
+
+  currentTurnUserId(id: string): string | undefined {
+    const first = this.runners.get(id)?.snapshot().events[0] as Partial<CosyeeUserEvent> | undefined;
+    return first?.type === 'cosyee_user' ? first.id : undefined;
+  }
+
   constructor(opts: ManagerOptions) {
+    if (opts.browserCardDir) {
+      this.browserCards = new BrowserCardStore(opts.browserCardDir, (sessionId, cards) =>
+        this.emit(sessionId, { t: 'browser_cards', sessionId, cards }));
+    }
     this.dots = opts.dots;
     this.sessions = opts.sessions;
     this.store = opts.store;
@@ -1890,6 +1915,7 @@ export class Manager {
     this.safeSend(client, { t: 'prompts', sessionId: id, items: this.mergedPromptItems(id) });
     // 委派任务快照（同上，空数组也发；有落盘记录时一并恢复展示）
     this.safeSend(client, { t: 'delegates', sessionId: id, jobs: this.peekJobs(id)?.list() ?? [] });
+    this.safeSend(client, { t: 'browser_cards', sessionId: id, cards: this.browserCards?.list(id) ?? [] });
     const st = this.settingsCache.get(id);
     if (st) this.safeSend(client, { t: 'settings', sessionId: id, applied: st });
     const ctx = this.contextCache.get(id);
@@ -3986,6 +4012,7 @@ export class Manager {
           const other = this.runners.get(id);
           const replaced = !!other && other !== runner;
           if (!replaced) {
+            if (!running) this.browserCards?.endTurn(id);
             if (running) {
               this.drainedSessions.delete(id);
               this.forcedDrainSessions.delete(id);
@@ -4088,6 +4115,7 @@ export class Manager {
             this.noteAccountProcessesGone(runner.accountId);
             return;
           }
+          this.browserCards?.endTurn(id);
           this.cancelLiveContext(id);
           this.cancelMcpRetry(id);
           if (other === runner) this.runners.delete(id);

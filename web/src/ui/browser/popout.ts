@@ -14,10 +14,17 @@ export const HELLO_MS = 2000;
 export const ALIVE_MS = 5000;
 const ACK_MS = 1500;
 
+export interface BrowserFocus {
+  profile: string;
+  targetId: string;
+  seq: number;
+}
+
 export type PopoutMessage =
   | { type: 'hello' }
   | { type: 'bye' }
   | { type: 'ping' }
+  | { type: 'focus'; profile: string; targetId: string }
   | { type: 'link'; url: string }
   | { type: 'pick'; id: string; text: string }
   | { type: 'dock'; id: string }
@@ -65,6 +72,8 @@ export function parseMessage(data: unknown): PopoutMessage | null {
     case 'bye':
     case 'ping':
       return { type: m.type };
+    case 'focus':
+      return str(m.profile) && str(m.targetId) ? { type: 'focus', profile: m.profile, targetId: m.targetId } : null;
     case 'link':
       return str(m.url) && WEB_URL.test(m.url) ? { type: 'link', url: m.url } : null;
     case 'pick':

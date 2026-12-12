@@ -882,6 +882,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     notifySidebar();
   };
   const manager = new Manager({
+    browserCardDir: dataHome(),
     engines,
     engineAccount: (engine, id) => (engine === 'agy'
       ? id ? agyAccounts?.accountFor(id) : agyAccounts?.activeAccount()
@@ -1603,6 +1604,9 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
 
   // COSYEE_BROWSER_NAMESPACE：只给测试用（另起一个服务时用另一套 agent-browser 后台进程，不碰正在用的浏览器）
   const browser = new BrowserManager({
+    cards: manager.browserCards,
+    currentTurnUserId: id => manager.currentTurnUserId(id),
+    interruptSession: id => manager.interruptSession(id),
     install: browserInstall,
     dataDir: () => path.join(dataHome(), 'browser'),
     namespace: process.env.COSYEE_BROWSER_NAMESPACE || undefined,
@@ -1770,6 +1774,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   const handler = createHandler({
     scheduler: scheduleService,
     sessionActivity,
+    browserCards: manager.browserCards,
     delegatePromptOf: (id, toolUseId) => delegateRecord.readPrompt(id, toolUseId),
     delegateVersions: async () => {
       const out: Partial<Record<DelegateBackendId, string | null>> = {};
@@ -2125,6 +2130,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       keepLogin.stop();
       await browser.close().catch(() => {});
       browser.dispose();
+      manager.browserCards?.flush();
       browserWss.close();
       for (const ws of terminalWss.clients) ws.terminate();
       terminalWss.close();
