@@ -1133,7 +1133,7 @@ export class BrowserSession {
         this.touchCard(info.sessionId, targetId, obs.at);
         const cdp = this.userCanSee() ? this.chrome.cdp() : null;
         if (cdp && !this.overlays.has(targetId)) {
-          this.overlays.set(targetId, new TakeoverOverlay(cdp, targetId, () => {
+          this.overlays.set(targetId, new TakeoverOverlay(cdp, this.opts.profileId, targetId, () => {
             if (this.ownership.ownerOf(targetId) === obs.callerId) void this.takeOver(targetId).catch(() => {});
           }, () => this.stopOverlay(targetId)));
         }

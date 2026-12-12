@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { expect, it, vi } from 'vitest';
+import { scheduler } from '../scheduler/index.js';
 import { BrowserCardStore } from './cards.js';
 import type { CdpConn } from './cdpConn.js';
 import { acceptClick, pingOverlay, TakeoverOverlay } from './takeoverOverlay.js';
@@ -72,13 +73,17 @@ it('推送按会话 250ms 合并，只有 updatedAt 变化不推送，flush 立�
 
 it('单独附着目标页签，限频注入，接管后停止轮询并移除浮层', async () => {
   vi.useFakeTimers();
+  scheduler.startForTest();
   const send = vi.fn(async (method: string, params: { expression?: string }, _session?: string) => {
     if (method === 'Target.attachToTarget') return { sessionId: 'attached' };
     return { result: { value: params.expression?.includes('const at =') ? Date.now() : 0 } };
   });
   const click = vi.fn();
-  const overlay = new TakeoverOverlay({ send } as unknown as CdpConn, 'target', click, vi.fn());
+  const overlay = new TakeoverOverlay({ send } as unknown as CdpConn, 'profile', 'target', click, vi.fn());
+  const registered = () => scheduler.snapshot().some(job => job.id === 'browser.takeover.poll:profile:target');
+  const polls = () => send.mock.calls.filter(([, params]) => params.expression?.includes('const at =')).length;
   try {
+    expect(registered()).toBe(true);
     overlay.ping(Date.now());
     await vi.advanceTimersByTimeAsync(550);
     expect(click).not.toHaveBeenCalled();
@@ -88,11 +93,15 @@ it('单独附着目标页签，限频注入，接管后停止轮询并移除浮�
     expect(send).toHaveBeenCalledWith('Target.attachToTarget', { targetId: 'target', flatten: true });
     expect(send.mock.calls.filter(([, params]) => params.expression === pingOverlay)).toHaveLength(1);
     overlay.stop();
+    expect(registered()).toBe(false);
+    expect(polls()).toBe(2);
     await vi.advanceTimersByTimeAsync(5000);
+    expect(polls()).toBe(2);
     expect(click).toHaveBeenCalledTimes(1);
     expect(send).toHaveBeenLastCalledWith('Target.detachFromTarget', { sessionId: 'attached' });
   } finally {
     overlay.stop();
+    await scheduler.shutdown();
     vi.useRealTimers();
   }
 });

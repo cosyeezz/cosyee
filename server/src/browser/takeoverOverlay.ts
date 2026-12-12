@@ -1,4 +1,7 @@
+import { scheduler } from '../scheduler/index.js';
 import type { CdpConn } from './cdpConn.js';
+
+const BROWSER_TAKEOVER_JOB = 'browser.takeover.poll';
 
 export const pingOverlay = `(() => {
   const existing = document.getElementById('__cosyeeAiOverlay');
@@ -40,9 +43,20 @@ export class TakeoverOverlay {
   private session?: string;
   private busy = false;
   private stopped = false;
-  private timer = setInterval(() => void this.tick(false), 500).unref();
+  private readonly jobId: string;
 
-  constructor(private cdp: CdpConn, private targetId: string, private click: () => void, private expire: () => void) {}
+  constructor(private cdp: CdpConn, profileId: string, private targetId: string, private click: () => void, private expire: () => void) {
+    this.jobId = scheduler.upsertKeyed({
+      id: BROWSER_TAKEOVER_JOB,
+      owner: 'browser:takeover',
+      title: '轮询网页接管按钮',
+      group: 'browser',
+      lane: 'memory',
+      cost: 'low',
+      schedule: { kind: 'interval', everyMs: 500 },
+      run: () => this.tick(false),
+    }, `${profileId}:${targetId}`);
+  }
 
   ping(pressed?: number) {
     if (pressed !== undefined) this.pressed = pressed;
@@ -72,8 +86,9 @@ export class TakeoverOverlay {
   }
 
   stop() {
-    clearInterval(this.timer);
+    if (this.stopped) return;
     this.stopped = true;
+    scheduler.unregister(this.jobId);
     if (!this.busy) void this.detach();
   }
 

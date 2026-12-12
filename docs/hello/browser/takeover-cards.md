@@ -27,7 +27,7 @@ paths:
 
 ## 踩坑
 
-- 轮询时刻可能比点击晚半秒。网页写入点击时间，服务端比较同页签最近的 AI mousePressed，600ms 内忽略。浮层每秒最多刷新一次，约 4 秒无刷新自行淡出，暂停或关闭时停止轮询。
+- 调度器按 `browser.takeover.poll:<profileId>:<targetId>` 每 500ms 轮询，浮层停止时注销。轮询时刻可能比点击晚半秒。网页写入点击时间，服务端比较同页签最近的 AI mousePressed，600ms 内忽略。浮层每秒最多刷新一次，约 4 秒无刷新自行淡出。
 - 浮层只在用户看得到时创建/刷新：有可见 full 观众，或本机 Chrome `display()` 为 front/normal；否则只更新卡片，已有浮层约 4 秒无 ping 自行过期。
 - 切换投屏页会改变当前 CDP 会话。浮层通过 Chrome 自有连接独立附着指定 target，使用一次性 Runtime.evaluate，避免跟随投屏切错页。移交给其他调用方时清除旧浮层。
 
