@@ -162,7 +162,7 @@ export function assembleMainPrompt(opts: MainPromptOptions): PromptSegment[] {
   }
 
   if (opts.engine && opts.engine !== 'claude') {
-    const kit = opts.engine === 'agy' ? 'mcp_cosyee_' : '';
+    const kit = opts.engine === 'agy' ? 'mcp_cosyee_' : opts.engine === 'codex' ? 'mcp__cosyee__' : '';
     const prefix = kit || 'mcp__cosyee__';
     for (const seg of segs) {
       if (seg.id === 'main:work' || seg.id === 'main:delegate') {

@@ -10,6 +10,7 @@ import type { SkillScope } from '../../systemPrompt/assemble.js';
 import { kitTools, type KitCardHost } from './tools.js';
 
 export interface EngineMcpOptions extends Omit<ConstructorParameters<typeof CosyeeMcp>[0], 'agents'> {
+  gate?: (name: string, args: Json) => string | undefined;
   naming?: 'cc' | 'bare';
   profile: () => Pick<ToolProfile, 'disabledTools' | 'disabledAgents'>;
   host: KitCardHost;
@@ -18,7 +19,7 @@ export interface EngineMcpOptions extends Omit<ConstructorParameters<typeof Cosy
   skills?: () => SkillScope;
 }
 
-const tokens = new Map<string, { sessionId: string; delegates: string[]; naming: 'cc' | 'bare'; profile: EngineMcpOptions['profile'] }>();
+const tokens = new Map<string, { sessionId: string; delegates: string[]; naming: 'cc' | 'bare'; gate?: EngineMcpOptions['gate']; profile: EngineMcpOptions['profile'] }>();
 const sessions = new Map<string, () => void>();
 
 export function registerEngineMcp(sessionId: string, opts: EngineMcpOptions) {
@@ -43,7 +44,7 @@ export function registerEngineMcp(sessionId: string, opts: EngineMcpOptions) {
   };
   sessions.set(sessionId, dispose);
   const delegates: string[] = [];
-  tokens.set(token, { sessionId, delegates, naming: opts.naming ?? 'cc', profile: opts.profile });
+  tokens.set(token, { sessionId, delegates, gate: opts.gate, naming: opts.naming ?? 'cc', profile: opts.profile });
   return {
     token, dispose,
     delegateStart: (id: string) => delegates.push(id),
@@ -92,6 +93,10 @@ export async function engineRpc(token: string, read: () => Promise<Json>) {
   const requested = msg.params?.name;
   if (typeof requested !== 'string') return error(-32602, 'Invalid tool name');
   const name = bareToolName(requested);
+  const reason = session.gate?.(name, msg.params.arguments ?? {});
+  if (reason) return { status: 200, body: { jsonrpc: '2.0', id, result: {
+    isError: true, content: [{ type: 'text', text: reason }],
+  } } };
   if (!allowed(name, profile.disabledTools)) return error(-32602, 'Unknown tool');
   const agent = msg.params.arguments?.agent;
   if (name === 'delegate' && typeof agent === 'string' &&

@@ -1,58 +1,19 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { WebSocketServer, WebSocket } from 'ws';
-import { DEFAULT_SUBAGENTS, DEFAULT_DELEGATE_MAX_RUNS, isAccountFamily } from '@cosyee/shared';
 import type { RunnerInit } from '../../claude/runner.js';
 import { gateReason } from '../../claude/notices.js';
 import { SearchStreak } from '../../claude/searchStreak.js';
 import { SESSION_SEND_TOOL, sessionSendOkText } from '../../collab/sessionMsg.js';
-import { sharedAgyBackend } from '../../delegate/acp.js';
-import { resolveAgent } from '../../delegate/agents.js';
-import { DelegateJobs, type DelegateCtx } from '../../delegate/jobs.js';
+import { DelegateJobs } from '../../delegate/jobs.js';
 import { mcpForSession, RECORD_DECISION_TOOL, REQUEST_COMPACTION_TOOL } from '../../delegate/mcp.js';
-import { resolveRoute, routeDefaults, fallbackRoute, nextChainGroup, type RouteDeps } from '../../delegate/routes.js';
 import { searchStreakReminder } from '../../delegate/texts.js';
-import { baseClaudeHome } from '../../paths.js';
 import type { Json } from '../../transcript.js';
 import { registerEngineMcp, engineRpc } from '../kit/mcpBridge.js';
+import { delegateContext } from '../kit/delegateContext.js';
 import { planReason } from '../kit/plan.js';
 import { ccTool } from '../kit/toolNames.js';
 import type { PiEngine } from './index.js';
-
-function context(init: RunnerInit, engine: PiEngine): DelegateCtx {
-  const backends = init.delegateBackends ?? { agy: sharedAgyBackend() };
-  const deps: RouteDeps = {
-    backendFor: id => backends[id as keyof typeof backends] ?? null,
-    accountsForGroup: group => init.delegateAccounts?.().filter(a => a.group === group).map(a => a.id) ?? ['default'],
-    defaultAccountForGroup: group => init.delegateDefaultAccounts?.()[group] ?? null,
-  };
-  const cfg = init.subagents?.() ?? DEFAULT_SUBAGENTS;
-  const def = resolveRoute(cfg, '', deps);
-  const agents = { configDir: baseClaudeHome(), cwd: init.cwd, disabled: init.disabledAgents?.('delegate') ?? [] };
-  const parent = engine.config;
-  return {
-    cwd: init.cwd, agents, readOnly: parent.permissionMode === 'plan',
-    backend: def?.backend ?? Object.values(backends).find(b => b) ?? sharedAgyBackend(),
-    backendFor: deps.backendFor, routeDeps: deps,
-    maxRuns: init.accountMaxRuns ? (family, id) =>
-      isAccountFamily(family) ? init.accountMaxRuns!(family, id) : DEFAULT_DELEGATE_MAX_RUNS : undefined,
-    defaults: def ? routeDefaults(def, '', parent, deps) : null,
-    route(name) {
-      const agent = resolveAgent(agents, name);
-      if (!('error' in agent) && agent.remote?.machine) {
-        const backend = deps.backendFor('remote');
-        return backend && { backend, accountId: agent.remote.machine, defaults: { model: null, effort: null } };
-      }
-      const r = resolveRoute(cfg, name, deps);
-      return r && { ...r, group: r.route.group, defaults: routeDefaults(r, name, parent, deps) };
-    },
-    fallbackRoute(name, opts) {
-      const r = fallbackRoute(cfg, name, deps, opts);
-      return r && { ...r, group: r.route.group, defaults: routeDefaults(r, name, parent, deps), fallbackKind: r.kind };
-    },
-    chainInfo: (name, group) => nextChainGroup(cfg, name, group, deps),
-  };
-}
 
 function result(text: string, isError = false) {
   return { content: [{ type: 'text', text }], isError };
@@ -80,7 +41,7 @@ export class PiBridge {
         req.headers['sec-websocket-protocol'] === token && !req.headers.origin,
     });
     this.mcp = registerEngineMcp(init.sessionId, {
-      jobs, ctx: () => context(init, engine), host: engine, immediate: false, intentTools: true,
+      jobs, ctx: () => delegateContext(init, engine), host: engine, immediate: false, intentTools: true,
       skills: () => engine.skills(),
       profile: () => ({
         disabledTools: engine.liveDisabled,

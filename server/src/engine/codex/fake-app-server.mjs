@@ -7,6 +7,11 @@ const write = msg => process.stdout.write(JSON.stringify(msg) + '\n');
 const threadId = 'thread-test';
 let state = 'new';
 let active;
+const pending = new Map();
+function ask(id, method, params, expected) {
+  pending.set(id, expected);
+  write({ id, method, params: { threadId, turnId: active, itemId: id, ...params } });
+}
 let seq = 0;
 const notify = (method, params) => write({ method, params: { threadId, ...params } });
 function complete(status, error = null) {
@@ -20,7 +25,16 @@ for (const key of ['features.hooks', 'features.multi_agent', 'features.apps', 'f
   assert.ok(process.argv.includes(key + '=false'));
 }
 for await (const line of readline.createInterface({ input: process.stdin })) {
-  const { id, method, params: p } = JSON.parse(line);
+  const { id, method, params: p, result } = JSON.parse(line);
+  if (!method) {
+    assert.ok(pending.has(id));
+    // 未答保留 pending，空答不符合 schema，绝不能视为 accept。
+    assert.deepEqual(result, pending.get(id));
+    pending.delete(id);
+    fs.appendFileSync('rpc.jsonl', JSON.stringify({ method: 'reply/' + id, result }) + '\n');
+    if (!pending.size) complete('completed');
+    continue;
+  }
   const reply = result => write({ id, result });
   const fail = (code, message) => write({ id, error: { code, message } });
   fs.appendFileSync('rpc.jsonl', JSON.stringify({ method, params: p }) + '\n');
@@ -49,6 +63,9 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
         assert.ok(p.model && p.developerInstructions);
         assert.ok(p.config['shell_environment_policy.set.COSYEE_SESSION_ID']);
         assert.ok(p.config['shell_environment_policy.set.COSYEE_BROWSER_CALLER']);
+        const bridge = p.config['mcp_servers.cosyee'];
+        assert.equal(bridge.tool_timeout_sec, 1800);
+        assert.match(bridge.url, /^http:\/\/127\.0\.0\.1:\d+\/mcp\/engine\/[a-f0-9]{64}$/);
         state = 'thread';
         reply({ thread: { id: threadId, turns: p.threadId ? [{ id: 'old', items: [{ type: 'agentMessage', text: 'old' }] }] : [] } });
         break;
@@ -63,8 +80,9 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
         assert.equal(p.threadId, threadId);
         assert.equal(p.cwd, cwd);
         assert.ok(p.model && p.effort);
-        assert.equal(p.approvalPolicy, 'never');
-        assert.deepEqual(p.sandboxPolicy, { type: 'dangerFullAccess' });
+        assert.equal(p.approvalPolicy, 'untrusted');
+        assert.equal(p.approvalsReviewer, 'user');
+        assert.deepEqual(p.sandboxPolicy, { type: p.input[0].text === 'plan' ? 'readOnly' : 'dangerFullAccess' });
         const text = p.input[0].text;
         assert.equal(typeof text, 'string');
         assert.deepEqual(p.input, [{ type: 'text', text, text_elements: [] }]);
@@ -73,6 +91,28 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
         notify('turn/started', { turn });
         reply({ turn });
         if (text === 'hold') break;
+        if (['allow', 'deny', 'plan', 'drain'].includes(text)) {
+          const decision = text === 'allow' ? 'accept' : 'decline';
+          const permissions = { network: { enabled: true } };
+          ask('cmd', 'item/commandExecution/requestApproval', { command: 'echo test', cwd, commandActions: [] }, { decision });
+          ask('missing', 'item/commandExecution/requestApproval', {}, { decision: 'decline' });
+          const item = { type: 'fileChange', id: 'file', status: 'inProgress',
+            changes: [{ path: 'demo', kind: { type: 'add' }, diff: '+body' }] };
+          notify('item/started', { turnId, item, startedAtMs: Date.now() });
+          ask('file', 'item/fileChange/requestApproval', {}, { decision });
+          ask('unknown', 'item/fileChange/requestApproval', {}, { decision: 'decline' });
+          ask('perms', 'item/permissions/requestApproval', { permissions },
+            { permissions: decision === 'accept' ? permissions : {}, scope: 'turn' });
+          ask('elicit', 'mcpServer/elicitation/request', { mode: 'form', serverName: 'test', message: '?', requestedSchema: {} },
+            { action: 'decline', content: null, _meta: null });
+          break;
+        }
+        if (text === 'question') {
+          ask('q', 'item/tool/requestUserInput', { questions: [{ id: 'color', header: 'color', question: 'Color?',
+            options: ['red', 'blue'].map(label => ({ label, description: label })), isOther: false, isSecret: false }] },
+            { answers: { color: { answers: ['red'] } } });
+          break;
+        }
         if (text === 'limit') {
           const error = { message: 'limit', codexErrorInfo: 'usageLimitExceeded' };
           notify('error', { turnId, willRetry: false, error });

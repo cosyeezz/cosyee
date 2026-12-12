@@ -14,6 +14,8 @@ paths:
 - 交接设置按 codex:<账号 ID> 保存。Claude 仍读写原账号键，避免 default 互相覆盖。
 - Manager 通过 CodexAccounts 绑定账号，按账号缓存 model/list，额度读取 account/rateLimits/read。换号复用 migrateSession 复制 rollout，恢复失败回滚绑定。工具监控上报 codex。
 
+- 桥按裸名注册，Codex 为工具加 mcp__cosyee__ 前缀。卡片阻塞等待回复，超时 1800 秒。原生审批和桥分发共用实时禁用、排空、计划只读和工具权限检查。文件审批按 itemId 关联已收到的补丁，缺少补丁时拒绝。
+
 ## 踩坑
 
 - Windows 上 onGone 早于进程释放工作目录。等待 CodexProc.whenClosed 后再发 onExit，避免清理临时目录时报 EPERM。

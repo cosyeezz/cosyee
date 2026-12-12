@@ -294,7 +294,7 @@ it('锁定 Claude 主会话提示词全文', () => {
 上报"`);
 });
 
-it.each(['agy', 'pi'] as const)('%s 使用桥工具、可调用技能和当前项目记忆', (engine) => {
+it.each(['agy', 'pi', 'codex'] as const)('%s 使用桥工具、可调用技能和当前项目记忆', (engine) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kit-prompt-'));
   vi.stubEnv('CLAUDE_CONFIG_DIR', root);
   try {
@@ -311,7 +311,7 @@ it.each(['agy', 'pi'] as const)('%s 使用桥工具、可调用技能和当前�
       planMode: true, intentTools: true, caveman: null, global: '', peer: '', report: '',
       delegate: { enabled: new Set(['research']), template: FACTORY_TEXTS['prompts/guidance.md']! },
     }));
-    const kit = engine === 'agy' ? 'mcp_cosyee_' : '';
+    const kit = engine === 'agy' ? 'mcp_cosyee_' : engine === 'codex' ? 'mcp__cosyee__' : '';
     const prefix = kit || 'mcp__cosyee__';
     for (const tool of ['confirm_intent', 'delegate_send', 'delegate']) expect(prompt).toContain(prefix + tool);
     for (const tool of ['EnterPlanMode', 'ExitPlanMode', 'AskUserQuestion', 'Skill']) expect(prompt).toContain(kit + tool);
@@ -325,4 +325,12 @@ it.each(['agy', 'pi'] as const)('%s 使用桥工具、可调用技能和当前�
     vi.unstubAllEnvs();
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+it('Codex 计划工具使用单层 MCP 前缀', () => {
+  const prompt = joinPromptSegments(assembleMainPrompt({
+    engine: 'codex', planMode: true, intentTools: true, caveman: null, delegate: null, global: '', peer: '', report: '',
+  }));
+  expect(prompt.split('\n').find(line => line.includes('mcp__cosyee__EnterPlanMode')))
+      .toMatchInlineSnapshot('"用 mcp__cosyee__EnterPlanMode 进入计划模式，用 mcp__cosyee__ExitPlanMode 提交完整方案，用 mcp__cosyee__AskUserQuestion 提问。"');
 });

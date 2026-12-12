@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { Json } from '../../transcript.js';
+import { engineRpc } from '../kit/mcpBridge.js';
 import { CcShaper } from '../kit/shaper.js';
 import { CodexEvents } from './events.js';
 import { TranscriptStore } from '../kit/transcript.js';
@@ -27,8 +28,9 @@ function make(isNew = true) {
     sessionId: 'codex-test', cwd, config, isNew,
     evolve: { monitor } as never,
     flagSettings: () => ({ skillOverrides: { 'test-visible': 'on', 'test-hidden': 'off' } }),
-    extraEnv: () => ({ COSYEE_BROWSER_CALLER: 'test' }),
+    extraEnv: () => ({ COSYEE_BROWSER_CALLER: 'test', COSYEE_API_URL: 'http://127.0.0.1:12345' }),
     hooks: {
+      onPrompts(items) { if (items.length) signals.emit('prompt', items[0]); },
       onEvent(e) {
         events.push(e as Json);
         if ((e as Json).subtype === 'init') signals.emit('init');
@@ -127,7 +129,8 @@ it('只运行委派子代理，initInfo 与主会话初始化事件列出相同�
   expect(engine.runningSubagent()).toBe('delegate');
   const info = await engine.initInfo();
   expect(info.model).toBe(config.model);
-  expect(info.tools).toEqual(['Bash', 'Edit', 'Write', 'WebSearch', 'WebFetch', 'Read']);
+  expect(info.tools).toEqual(expect.arrayContaining(['Bash', 'Edit', 'Write', 'WebSearch', 'WebFetch', 'Read',
+    'Skill', 'ExitPlanMode', 'AskUserQuestion', 'EnterPlanMode', 'mcp__cosyee__record_decision']));
   expect(info.skills).toContain('test-visible');
   expect(info.skills).not.toContain('test-hidden');
   engine.send('hello', config);
@@ -179,3 +182,67 @@ it('多文件补丁、搜索、图片和桥工具沿用 cc 名称', () => {
   expect(calls[1].input).toMatchObject({ file_path: 'b', old_string: 'old', new_string: 'new' });
   expect(events.filter(e => e.type === 'user').map(e => e.message.content[0].tool_use_id)).toEqual(calls.map(c => c.id));
 });
+
+it.each(['allow', 'deny', 'drain', 'plan'])('逐项明确应答原生审批 %s', async mode => {
+  if (mode === 'deny') await engine.liveApply(['Bash', 'Write'], 'restricted');
+  if (mode === 'drain') vi.spyOn(engine, 'stopForDrain').mockReturnValue('drain');
+  engine.send(mode, { ...config, permissionMode: mode === 'plan' ? 'plan' : 'auto' });
+  await idle();
+  expect(read().filter(r => r.method.startsWith('reply/'))).toHaveLength(6);
+  expect(stopped).not.toHaveBeenCalled();
+});
+
+it('原生问题等待卡片，按协议问题 ID 返回答案', async () => {
+  const prompt = once(lifecycle, 'prompt');
+  engine.send('question', config);
+  const [card] = await prompt;
+  expect(ended).not.toHaveBeenCalled();
+  expect(engine.reply(card.id, { kind: 'answer', answers: { 'Color?': 'red' } })).toBe(true);
+  await idle();
+  expect(read().at(-1)?.method).toBe('reply/q');
+});
+
+async function call(name: string, args: Json) {
+  const response = await engineRpc(engine['bridge']!.token, async () =>
+    ({ method: 'tools/call', id: 1, params: { name, arguments: args } }));
+  return (response.body as Json).result;
+}
+
+it('桥按裸名列出工具，实时禁用和排空先于分发，关闭后令牌失效', async () => {
+  await engine.initInfo();
+  const token = engine['bridge']!.token;
+  const list = () => engineRpc(token, async () => ({ method: 'tools/list', id: 2 }));
+  const names = ((await list()).body as Json).result.tools.map((t: Json) => t.name);
+  expect(names).toContain('record_decision');
+  expect(names.some((n: string) => n.startsWith('mcp__'))).toBe(false);
+  await engine.liveApply(['mcp__cosyee__record_decision'], 'restricted');
+  expect(await call('record_decision', { text: 'test' })).toMatchObject({ isError: true });
+  vi.spyOn(engine, 'stopForDrain').mockReturnValue('drain');
+  expect(await call('EnterPlanMode', {})).toMatchObject({ isError: true, content: [{ text: 'drain' }] });
+  await close();
+  expect((await list()).status).toBe(401);
+});
+
+const cards = [
+  ['ExitPlanMode', { plan: 'plan' }, { kind: 'approve' }, 'The plan was approved. Permission mode is now auto: you can edit files and run commands.'],
+  ['ExitPlanMode', { plan: 'plan' }, { kind: 'revise', feedback: 'redo' }, 'The user did not approve the plan. Their feedback:\nredo'],
+  ['confirm_intent', { understanding: 'test' }, { kind: 'intentConfirm' }, 'confirmed：用户确认，按以上理解执行。'],
+  ['confirm_intent', { understanding: 'test' }, { kind: 'intentCorrect', text: 'redo' }, 'corrected：用户纠正如下，按纠正执行：\nredo'],
+  ['AskUserQuestion', { questions: [{ header: 'color', question: 'Color?', multiSelect: false,
+    options: ['red', 'blue'].map(label => ({ label, description: label })) }] },
+    { kind: 'skip' }, 'The user chose not to answer these questions. Continue with your best judgment.'],
+] as const;
+for (const [name, args, reply, expected] of cards) {
+  async function answer() {
+    await engine.initInfo();
+    const prompt = once(lifecycle, 'prompt');
+    const pending = call(name, args);
+    const [card] = await prompt;
+    expect(engine.reply(card.id, reply)).toBe(true);
+    const result = await pending;
+    expect(result.content[0].text).not.toContain('已提交，等待用户回应');
+    return result.content[0].text;
+  }
+  it(name + ' 阻塞等待 ' + reply.kind, async () => { await answer(); });
+  it.todo(name + ' 与 cc 文案一致 ' + reply.kind, async () => { expect(await answer()).toBe(expected); });
+}

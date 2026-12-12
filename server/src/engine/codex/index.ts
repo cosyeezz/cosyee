@@ -8,7 +8,7 @@ import { toolCallSummary, type RunnerInit } from '../../claude/runner.js';
 import { listAgents } from '../../delegate/agents.js';
 import { resolveCodexInfo, probeCodexVersion } from '../../delegate/codex.js';
 import { CodexProc, CODEX_DELEGATE_DISABLED_FEATURES } from '../../delegate/codexAppServer.js';
-import { MIN_CODEX_VERSION, N, parseModelPage, turnIdOf, versionLess } from '../../delegate/codexProtocol.js';
+import { MIN_CODEX_VERSION, N, SR, parseModelPage, turnIdOf, versionLess } from '../../delegate/codexProtocol.js';
 import { guidanceTemplate } from '../../delegate/texts.js';
 import { CodexUsageAdapter } from '../../delegate/usage/codexUsage.js';
 import { readGlobalInjection } from '../../hello/global.js';
@@ -21,11 +21,14 @@ import { CcShaper } from '../kit/shaper.js';
 import { ccTool } from '../kit/toolNames.js';
 import { TranscriptStore } from '../kit/transcript.js';
 import type { EngineCaps, MainEngine } from '../types.js';
+import { fileToolShape, parseChanges, unwrapShellCommand } from '../../delegate/codexEvents.js';
+import { gate, registerBridge } from './bridge.js';
 import { CodexEvents } from './events.js';
 
 export interface CodexExtra {
   codexPath: string;
   accountDir: string;
+  baseDeny?: string[];
   nativeId?: string;
   onNativeId: (threadId: string) => void;
   onUsage?: (points: CachePoint[]) => void;
@@ -63,6 +66,9 @@ export class CodexEngine extends EngineCore implements MainEngine {
   profileId: string | null;
   startPeerPrompt: string | null = null;
   liveDisabled: string[];
+  private bridge?: ReturnType<typeof registerBridge>;
+  private bridgeTools: string[] = [];
+  private items = new Map<string, Json>();
   private proc?: CodexProc;
   private startup?: Promise<CodexProc>;
   private store: TranscriptStore;
@@ -86,7 +92,7 @@ export class CodexEngine extends EngineCore implements MainEngine {
     this.accountId = options.account?.id ?? null;
     this.profileId = options.profileId?.() ?? null;
     const settings = options.flagSettings?.() as Json | undefined;
-    this.liveDisabled = settings?.permissions?.deny ?? [];
+    this.liveDisabled = extra.baseDeny ?? settings?.permissions?.deny ?? [];
     this.threadId = extra.nativeId;
     this.store = new TranscriptStore(this.sessionId, this.cwd);
     this.shaper = new CcShaper({ sessionId: this.sessionId, cwd: this.cwd, source: 'codex', model: this.config.model });
@@ -100,14 +106,14 @@ export class CodexEngine extends EngineCore implements MainEngine {
     this.markInputsChanged();
   }
 
-  private skills(): SkillScope {
+  skills(): SkillScope {
     return { cwd: this.cwd, configDir: baseClaudeHome(), pluginDir: this.options.pluginDir?.() ?? undefined,
       skillOverrides: this.options.flagSettings?.().skillOverrides as SkillScope['skillOverrides'] };
   }
 
   private sessionInfo(model: string) {
-    // 只列已映射的原生工具，宿主桥接入后再合并实际注册的工具。
-    const tools = ['Bash', 'Edit', 'Write', 'WebSearch', 'WebFetch', 'Read'];
+    const tools = ['Bash', 'Edit', 'Write', 'WebSearch', 'WebFetch', 'Read', ...this.bridgeTools]
+      .filter(name => !this.liveDisabled.includes(name));
     return { model, tools, skills: visibleSkills(this.skills()).map(s => s.name) };
   }
 
@@ -139,7 +145,7 @@ export class CodexEngine extends EngineCore implements MainEngine {
     if (!this.alive) super.start();
     return this.startup ??= this.boot().catch(e => {
       this.proc?.shutdown(e);
-      if (!this.proc) this.exit(String(e));
+      if (!this.proc) { this.bridge?.dispose(); this.exit(String(e)); }
       throw e;
     });
   }
@@ -151,14 +157,20 @@ export class CodexEngine extends EngineCore implements MainEngine {
     const script = /\.[cm]?js$/i.test(info.execPath);
     const version = script ? null : probeCodexVersion(info.execPath, process.env);
     if (version && versionLess(version, MIN_CODEX_VERSION)) throw new Error('Codex 版本过低，需要 ' + MIN_CODEX_VERSION);
+    const env = this.options.extraEnv?.() ?? {};
+    const bridge = this.bridge = registerBridge(this, this.options, env.COSYEE_API_URL ?? '');
+    this.bridgeTools = await bridge.tools();
+    if (!this.alive) throw new Error('Codex 已关闭');
     const proc = this.proc = new CodexProc(this.sessionId, info, this.cwd,
       { id: this.accountId ?? 'default', dir: accountDir }, 0, {
         textOnly: false, skipDelegateArgs: true, extraArgs,
         spawn, kill: killTree, killSync: killTreeSync, now: Date.now,
         requestTimeoutMs: this.options.timings?.requestTimeoutMs ?? 60_000,
-        baseEnv: { ...process.env, ...this.options.extraEnv?.() }, onGone: () => {},
+        onServerRequest: (method, params) => this.incoming(method, params as Json),
+        baseEnv: { ...process.env, ...env }, onGone: () => {},
       });
     proc.onGone(error => {
+      bridge.dispose();
       clearTimeout(this.interruptTimer);
       if (this.events) {
         this.events.push(N.error, { error });
@@ -172,6 +184,7 @@ export class CodexEngine extends EngineCore implements MainEngine {
     const { thread } = await proc.request(this.threadId ? 'thread/resume' : 'thread/start', {
       threadId: this.threadId, cwd: this.cwd, model: this.config.model, developerInstructions: this.prompt(),
       config: {
+        'mcp_servers.cosyee': bridge.config,
         'shell_environment_policy.set.COSYEE_SESSION_ID': this.sessionId,
         'shell_environment_policy.set.COSYEE_BROWSER_CALLER': sessionCallerOf(this.sessionId),
       },
@@ -183,6 +196,54 @@ export class CodexEngine extends EngineCore implements MainEngine {
     this.extra.onNativeId(thread.id);
     this.ready();
     return proc;
+  }
+
+  async enterPlanMode() {
+    this.setConfig({ ...this.config, permissionMode: 'plan' });
+    this.options.hooks.onMode?.('plan');
+    this.emit({ type: 'mode', mode: 'plan' });
+  }
+
+  private async incoming(method: string, p: Json) {
+    const active = this.alive && !!this.events && p.threadId === this.threadId && p.turnId === this.turnId;
+    const blocked = (name: string, input: Json) => !active || !!gate(this, this.options, name, input);
+    const item = this.items.get(p.itemId);
+    switch (method) {
+      case SR.commandApproval: {
+        const command = p.command ?? item?.command;
+        const deny = !command || blocked('commandExecution', { command: unwrapShellCommand(command).command });
+        return { decision: deny ? 'decline' : 'accept' };
+      }
+      case SR.fileApproval: {
+        // 审批只有 itemId，补丁来自先前的 item/started。
+        const changes = parseChanges(item?.changes);
+        const deny = !changes.length || changes.some(change => blocked('fileChange', fileToolShape([change]).input));
+        return { decision: deny ? 'decline' : 'accept' };
+      }
+      case SR.permissionsApproval: {
+        const access = p.permissions?.fileSystem;
+        const write = access?.write?.length || access?.entries?.some((entry: Json) => entry.access === 'write');
+        const deny = blocked('commandExecution', { command: item?.command ?? '' }) ||
+          (write && (blocked('Edit', {}) || blocked('Write', {})));
+        return { permissions: deny ? {} : p.permissions, scope: 'turn' };
+      }
+      case SR.userInput: {
+        if (blocked('AskUserQuestion', p)) return { answers: {} };
+        const questions = p.questions.map((q: Json) => ({ ...q, options: q.options ?? [], multiSelect: false }));
+        const reply = await this.openCard({ kind: 'question', toolUseId: p.itemId, input: { questions } });
+        const answers: Json = {};
+        for (const q of questions) {
+          const answer = 'behavior' in reply && reply.behavior === 'allow' ? (reply.updatedInput.answers as Record<string, string>)[q.question]
+            : 'message' in reply ? reply.message : undefined;
+          answers[q.id] = { answers: answer ? [answer] : [] };
+        }
+        return { answers };
+      }
+      case SR.elicitation: return { action: 'decline', content: null, _meta: null };
+      case SR.legacyExecApproval:
+      case SR.legacyPatchApproval: return { decision: 'denied' };
+      default: return undefined;
+    }
   }
 
   private async submit(text: string, opts: Delivery) {
@@ -200,7 +261,8 @@ export class CodexEngine extends EngineCore implements MainEngine {
     try {
       const { turn } = await proc.request('turn/start', {
         threadId, input: [{ type: 'text', text: [...opts.notes, message].join('\n\n'), text_elements: [] }],
-        cwd: this.cwd, model, effort, approvalPolicy: 'never', sandboxPolicy: { type: 'dangerFullAccess' },
+        cwd: this.cwd, model, effort, approvalPolicy: 'untrusted', approvalsReviewer: 'user',
+        sandboxPolicy: { type: this.config.permissionMode === 'plan' ? 'readOnly' : 'dangerFullAccess' },
       });
       if (this.events === events) this.turnId = turn.id;
     } catch (error) {
@@ -213,6 +275,7 @@ export class CodexEngine extends EngineCore implements MainEngine {
 
   private emit(event: EngineEvent) {
     if (event.type === 'toolStart') {
+      if (event.name === 'mcp__cosyee__delegate') this.bridge?.delegateStart(event.id);
       this.toolStart(event.id);
       const tool = ccTool('codex', event.name, event.input);
       this.options.evolve?.monitor.start({ id: event.id, sessionId: this.sessionId, scope: 'main',
@@ -220,6 +283,7 @@ export class CodexEngine extends EngineCore implements MainEngine {
       this.usage?.push({ sessionUpdate: 'tool_call', toolCallId: event.id });
     }
     if (event.type === 'toolEnd') {
+      this.bridge?.toolEnd(event.id);
       this.toolEnd(event.id);
       this.options.evolve?.monitor.end(event.id, event.isError ? 'error' : 'ok',
         event.isError ? String(event.output).slice(0, 500) : undefined, Date.now());
@@ -237,11 +301,14 @@ export class CodexEngine extends EngineCore implements MainEngine {
     const id = turnIdOf(params);
     if (!this.events || (id && this.turnId && id !== this.turnId)) return;
     if (method === N.turnStarted && id) this.turnId = id;
+    if (method === N.itemStarted) this.items.set(params.item.id, params.item);
+    if (method === N.itemCompleted) this.items.delete(params.item.id);
     const points = this.usage?.push({ method, params });
     if (points?.length) this.extra.onUsage?.(points);
     const stopped = this.events.push(method, params);
     if (method === N.turnCompleted) {
       clearTimeout(this.interruptTimer);
+      this.items.clear();
       this.turnId = undefined;
       this.events = undefined;
       this.turnEnd(stopped);

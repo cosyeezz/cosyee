@@ -3741,6 +3741,7 @@ export class Manager {
       const info = resolveCodexInfo();
       if (!info || !account.dir) throw new Error('Codex 不可用');
       runner = build(init => createCodexEngine(init, {
+        baseDeny: this.denyList(this.profileOf(id)),
         codexPath: info.execPath, accountDir: account.dir!, nativeId: binding?.nativeId, onNativeId, onUsage,
       }));
     } else {
