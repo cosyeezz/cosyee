@@ -33,6 +33,9 @@ paths:
   - `/api/collab/info` 与 `CollabPeers.selfPeer` 的 `vault` 升为 `2`；`vault.*` 邮件与密钥下发只面向 `vault === 2` 的对端；`vault.change` 按文件（`types` / `items-NN`）打包并用 `K` 加密（AAD `vault-mail|<file>|<kid>`）；`vault.*` 发件箱 7 天过期。
   - `TailscaleWhoisVerifier` 校验同 `LoginName`、`Node.Tags` 为空、`Node.Sharer` 为空/0、拒绝回环地址，按 IP 缓存 60s。
 - **鉴权与路由**（`routes.ts`、`server/src/http.ts`）：
+  - 备忘录沿用 `note` 和 `f.note`。`u.source`（session/manual/photo）与 `u.pendingSecrets`（敏感参数键数组）独立按 HLC 合并，写入非空秘密时移除对应待填键。列表支持 `source`、`pending=1`，标题、标签、正文和公开参数支持全拼及首字母，拼音缓存随记录替换失效。
+  - `GET/POST /api/vault/settings` 分开配置 organize/search，默认开启，route 为 null 表示自动。VaultService 未注入 StateStore 的 getVaultSettings/setVaultSettings 时只在内存保留设置。
+  - 本机主密码由 `master/set` 设置、`master/reset` 用恢复码重置。本地 meta 存算法、盐和校验值（Argon2id，旧运行时回退 scrypt）。`unlock` 签发 15 分钟内存令牌，连续失败五次暂停一分钟。`unlock/status` 按请求头判断解锁状态，`lock`、改密或再次解锁使旧令牌失效。启用主密码后 vault 敏感读写另查 `x-cosyee-vault-unlock`，缺失或无效返回 403 和 `vault_locked`。内部 revealParam 不受 HTTP 鉴权影响。
   - `/api/vault/*` 绝不加入 `AGENT_ROUTE_PREFIXES`。`http.ts` 令牌闸门给 `req` 打 `authKind: 'session' | 'agent'`；`POST /api/vault/items/:id/reveal` 及任何写入 🔒 值的请求要求 `authKind === 'session'`、无 `x-cosyee-agent-token` 且 `Sec-Fetch-Site: same-origin`，否则 403。
   - `GET /api/vault/items?type=&tag=&q=` 的 `q` 覆盖标题、备注、标签、非敏感参数及类型名/别名（搜 `2FA` 命中 `otp` 条目）。
 - **2FA 与邮箱接入迁移**（`server/src/twofa/vaultStore.ts`、`twofa/index.ts`、`server/src/mail/vaultStore.ts`、`mail/service.ts`）：

@@ -1,3 +1,5 @@
+import type { SubagentRoute } from './protocol.ts';
+
 // 通用加密存储 vault：前后端共用的状态与接口契约（设计见 docs/vault-storage-plan.md）
 
 /**
@@ -90,3 +92,25 @@ export interface VaultChangedEvent {
   /** 同一次连续失败满 24 小时后仅在首次触发时为 true，前端据此弹提示条 */
   notify?: true;
 }
+
+export type VaultAiRoute = Pick<SubagentRoute, 'backend' | 'group' | 'model' | 'effort'>;
+
+export interface VaultAiConfig {
+  enabled: boolean;
+  route: VaultAiRoute | null;
+}
+
+export interface VaultSettings {
+  ai: { organize: VaultAiConfig; search: VaultAiConfig };
+}
+
+export interface VaultSettingsPatch {
+  ai?: { organize?: Partial<VaultAiConfig>; search?: Partial<VaultAiConfig> };
+}
+
+export const DEFAULT_VAULT_SETTINGS: VaultSettings = {
+  ai: {
+    organize: { enabled: true, route: null },
+    search: { enabled: true, route: null },
+  },
+};

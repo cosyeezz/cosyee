@@ -31,11 +31,13 @@ afterEach(async () => {
   }
 });
 
-async function startServer() {
+async function startServer(noToken = false) {
   const dir = makeTmpDir();
   const gh = new FakeVaultGitHub();
   const keystore = new MemoryVaultKeystore();
+  let now = Date.now();
   const vault = new VaultService({
+    now: () => new Date(now),
     dir: () => path.join(dir, 'vault'),
     keystore,
     fetch: gh.fetch,
@@ -47,7 +49,7 @@ async function startServer() {
   });
   cleanups.push(() => vault.dispose());
 
-  await vault.setupBegin();
+  const { recoveryCode } = await vault.setupBegin();
   await vault.setupConfirm(true);
 
   const sessionToken = 'session-tok-vault-test';
@@ -69,7 +71,7 @@ async function startServer() {
     pins: {} as HttpDeps['pins'],
     trash: {} as HttpDeps['trash'],
     pricing: { table: () => ({ source: 'builtin', updatedAt: '', fetchedAt: 0, models: [] }) },
-    authToken: sessionToken,
+    authToken: noToken ? undefined : sessionToken,
     agentToken,
     vault,
   } as HttpDeps);
@@ -110,10 +112,71 @@ async function startServer() {
     return { status: r.status, json, raw: text };
   };
 
-  return { call, vault, sessionToken, agentToken };
+  return { call, vault, sessionToken, agentToken, recoveryCode, advance(ms: number) { now += ms; } };
 }
 
 describe('vault/routes (真实 HTTP 鉴权与接口)', () => {
+  it('未配置会话令牌时，同源头不能绕过主密码，过期或锁定后拒绝读写', async () => {
+    const { call, vault, advance } = await startServer(true);
+    vault.putItem('n', { t: { login: true } }, { secrets: { 'login.password': 'saved' } });
+    const headers = { 'sec-fetch-site': 'same-origin' };
+    const post = (path: string, body = {}, token = '') => call('POST', '/api/vault/' + path, {
+      noAuth: true, body, headers: { ...headers, 'x-cosyee-vault-unlock': token },
+    });
+    const reveal = (token?: string) => post('items/n/reveal', { key: 'login.password' }, token);
+    expect((await reveal()).json.value).toBe('saved');
+    expect((await post('master/set', { password: 'one' })).status).toBe(200);
+    expect(await reveal()).toMatchObject({ status: 403, json: { code: 'vault_locked' } });
+    expect((await post('items', { secrets: { 'login.password': 'blocked' } })).status).toBe(403);
+    expect((await post('master/set', { password: 'two' })).status).toBe(403);
+    const { token, expiresAt } = (await post('unlock', { password: 'one' })).json;
+    expect(token).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(await reveal(String(token))).toMatchObject({ status: 200, json: { value: 'saved' } });
+    const status = await call('GET', '/api/vault/unlock/status', {
+      noAuth: true, headers: { ...headers, 'x-cosyee-vault-unlock': String(token) },
+    });
+    expect(status.json).toEqual({ masterSet: true, unlocked: true, expiresAt });
+    advance(900_000);
+    expect((await reveal(String(token))).status).toBe(403);
+    const next = (await post('unlock', { password: 'one' })).json.token;
+    await post('lock');
+    expect((await reveal(String(next))).status).toBe(403);
+  });
+
+  it('错误五次后限流一分钟，恢复码重置撤销令牌', async () => {
+    const { vault, recoveryCode, advance } = await startServer();
+    await vault.setMaster('one', { current: undefined });
+    for (let i = 0; i < 5; i++) await expect(vault.unlock('wrong')).rejects.toMatchObject({ status: 403 });
+    await expect(vault.unlock('one')).rejects.toMatchObject({ status: 429 });
+    advance(60_000);
+    const { token } = await vault.unlock('one');
+    await expect(vault.setMaster('two', { recoveryCode: 'invalid' })).rejects.toMatchObject({ status: 403 });
+    await vault.setMaster('two', { recoveryCode });
+    expect(vault.unlockStatus(token).unlocked).toBe(false);
+    await expect(vault.unlock('two')).resolves.toHaveProperty('token');
+  }, 15000);
+
+  it('设置保存并重新加载后保留路由，清空路由恢复自动选择', async () => {
+    const file = path.join(makeTmpDir(), 'settings.json');
+    const store = new StateStore(file);
+    const route = { backend: 'claude', group: 'claude', model: null, effort: null } as const;
+    const settings = store.setVaultSettings({ ai: { organize: { route } } });
+    settings.ai.organize.route = null;
+    await store.idle();
+    const loaded = new StateStore(file);
+    expect(loaded.getVaultSettings().ai.organize.route).toEqual(route);
+    expect(loaded.setVaultSettings({ ai: { organize: { route: null } } }).ai.organize.route).toBeNull();
+    await loaded.idle();
+  });
+
+  it('设置按功能局部更新', async () => {
+    const { call } = await startServer();
+    const ai = { organize: { enabled: false, route: null }, search: { enabled: true, route: null } };
+    const res = await call('POST', '/api/vault/settings', { body: { ai: { organize: { enabled: false } } } });
+    expect(res.json).toEqual({ ai });
+    expect((await call('GET', '/api/vault/settings')).json).toEqual({ ai });
+  });
+
   it('reveal 与写入 🔒 敏感值拒绝 agent 令牌及非 same-origin 请求，仅 session + same-origin 放行', async () => {
     const { call, sessionToken, agentToken } = await startServer();
 
