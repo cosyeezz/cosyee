@@ -203,6 +203,37 @@ describe('vault/db (第二版类型模型本地存储)', () => {
     expect(() => unsealFieldValue(key, 'item-sec', 'login.password', parsed.p['otp.secret']![0])).toThrow();
   });
 
+  it('两台设备独立合并来源和待填键，填写后仅移除对应键', () => {
+    const key = generateDataKey();
+    const a = openDb(makeTmpDir(), key);
+    const b = openDb(makeTmpDir(), key, 'devB');
+    a.putItem('n', { t: { login: true } });
+    b.applyRemoteItems(a.exportItemsByIds(['n']));
+    a.putItem('n', { u: { source: 'photo' } });
+    b.putItem('n', { u: { pendingSecrets: ['login.password', 'otp.seed'] } });
+    a.applyRemoteItems(b.exportItemsByIds(['n']));
+    expect(a.listItems({ source: 'photo', pending: true })[0]?.ui.pendingSecrets)
+      .toEqual(['login.password', 'otp.seed']);
+    a.putItem('n', {}, { secrets: { 'login.password': '填好了' } });
+    expect(a.getItem('n')?.ui.pendingSecrets).toEqual(['otp.seed']);
+    expect(a.listItems({ pending: false })).toHaveLength(0);
+  });
+
+  it('拼音与首字母覆盖公开字段，修改后失效且不索引密文或敏感明文', () => {
+    const db = openDb(makeTmpDir(), generateDataKey());
+    db.putItem('n', {
+      f: { title: '路由器', note: '书房' }, g: { 家庭: true },
+      t: { login: true }, p: { 'login.username': '小明' },
+    }, { secrets: { 'login.password': '绝密' } });
+    for (const q of ['lyq', 'luyouqi', 'shufang', 'jiating', 'xiaoming']) {
+      expect(db.listItems({ q }), q).toHaveLength(1);
+    }
+    for (const q of ['绝密', 'juemi', 'jm']) expect(db.listItems({ q })).toHaveLength(0);
+    db.putItem('n', { f: { title: '电视' } });
+    expect(db.listItems({ q: 'lyq' })).toHaveLength(0);
+    expect(db.listItems({ q: 'dianshi' })).toHaveLength(1);
+  });
+
   it('q 搜索覆盖标题、备注、标签、非敏感参数、类型名称与别名（搜 2FA 命中 otp 条目）', () => {
     const dir = makeTmpDir();
     const key = generateDataKey();

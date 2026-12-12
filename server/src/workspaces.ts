@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { isLockedTool, DEFAULT_SPEECH_EDGE_VOICE, DEFAULT_SPEECH_END_SILENCE_MS, DEFAULT_SPEECH_MONTHLY_CAP_YUAN, DEFAULT_SPEECH_SETTINGS, DEFAULT_SPEECH_VOICE, DEFAULT_SPEECH_VOICE3, DEFAULT_SUBAGENTS, DEFAULT_TRANSLATE_CONFIG, DEFAULT_VIDEO_SETTINGS, copyTranslateConfig, isTranslateLang, ACCOUNT_FAMILIES, isAccountFamily, DELEGATE_ACCOUNT_GROUPS, DELEGATE_BACKEND_IDS, DELEGATE_EFFORTS, MODEL_ALIASES, SKILL_MODES, SKILL_STAGES, SUBAGENT_MODES, backendForGroup, isDelegateAccountGroup, isDelegateBackendId, sanitizeDelegateTuning, type AccountFamily, type CollabSettings, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateProbeRecord, type DelegateProbeStale, type DelegateTuning, type Effort, type HandoffChoice, type HandoffPref, type ModelAlias, type PeerOrigin, type PlanStatus, type ReplyMap, type SessionConfig, type SkillMode, type SkillStageKey, type SpeechBillingPolicy, type SpeechPronunciationRule, type SpeechProvider, type SpeechSettings, type StopInfo, type StopKind, type StopState, type SubagentConfig, type SubagentMode, type SubagentRoute, type SubagentRouteStep, type SubagentTypeOverrides, type ToolProfile, type TranslateConfig, type VideoSettings, type Workspace } from '@cosyee/shared';
-import { sanitizeIdleCompact, DEFAULT_DELEGATE_MAX_RUNS, DELEGATE_MAX_RUNS_LIMIT, DEFAULT_MAIL_SETTINGS, DEFAULT_PROMPT_COUNTDOWN, MAIL_AI_BACKENDS, MAIL_SYNC_CHOICES, type IdleCompactSettings, type MailSettings, type PromptCountdownSettings, type SessionOrigin } from '@cosyee/shared';
+import { sanitizeIdleCompact, DEFAULT_DELEGATE_MAX_RUNS, DELEGATE_MAX_RUNS_LIMIT, DEFAULT_MAIL_SETTINGS, DEFAULT_VAULT_SETTINGS, type VaultSettings, type VaultSettingsPatch, DEFAULT_PROMPT_COUNTDOWN, MAIL_AI_BACKENDS, MAIL_SYNC_CHOICES, type IdleCompactSettings, type MailSettings, type PromptCountdownSettings, type SessionOrigin } from '@cosyee/shared';
 import { readApiConfig } from './accounts/api-config.js';
 import { cosyeeHome, defaultCollabWorkspace, isSafeId, normalizeDir, pathKey } from './paths.js';
 import { sanitizeReplies } from './replies.js';
@@ -136,6 +136,7 @@ export interface PersistedState {
   translate?: TranslateConfig;
   /** 邮件模块设置（后台同步间隔、远程图片、AI 整理、微软 OAuth 自定义应用） */
   mail?: MailSettings;
+  vault?: VaultSettings;
   /** 委派各后端禁用名单的覆盖（默认在代码里；最终 = 默认 ∪ extraDenied − allowed） */
   delegateTuning?: DelegateTuning;
   /** 各委派后端上次探测启动成本时的 CLI 版本；第一次见到某个后端时直接记下当前版本当基线 */
@@ -642,6 +643,25 @@ const MAIL_GUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
 const MAIL_DOMAIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
 const MAIL_TENANT_NAMED = new Set(['consumers', 'organizations', 'common']);
 
+export function copyVaultSettings(settings: VaultSettings): VaultSettings {
+  return structuredClone(settings);
+}
+
+export function sanitizeVaultSettings(v: unknown, base = DEFAULT_VAULT_SETTINGS): VaultSettings {
+  const out = copyVaultSettings(base);
+  if (!isPlainObj(v) || !isPlainObj(v.ai)) return out;
+  for (const key of ['organize', 'search'] as const) {
+    const config = v.ai[key];
+    if (!isPlainObj(config)) continue;
+    if (typeof config.enabled === 'boolean') out.ai[key].enabled = config.enabled;
+    if (config.route !== undefined) {
+      const r = sanitizeRoute(config.route, { noFallbacks: true });
+      out.ai[key].route = r ? { backend: r.backend, group: r.group, model: r.model, effort: r.effort } : null;
+    }
+  }
+  return out;
+}
+
 export function copyMailSettings(c: MailSettings): MailSettings {
   const digest = c.digest ?? DEFAULT_MAIL_SETTINGS.digest;
   return {
@@ -857,7 +877,7 @@ function applySubagentPresetsV2(cfg: SubagentConfig): void {
 function emptyState(): PersistedState {
   const subagents = structuredClone(DEFAULT_SUBAGENTS);
   const profiles = ToolProfiles.migrate({ subagents, disabledTools: [], disabledAgents: [] });
-  return { workspaces: [], current: null, unread: {}, defaults: null, accountConfigs: {}, handoffPrefs: {}, pinned: {}, autoPinned: {}, deleted: {}, skillOverrides: {}, evolveEnabled: true, sessionConfigs: {}, forks: {}, replies: {}, disabledTools: [], knownTools: [], knownDeferredTools: [], disabledAgents: [], subagentPresets: 2, compactWindow: null, subagents, ...profiles, accounts: { list: [], active: null, sessions: {} }, delegateDefaultAccounts: {}, disabledAccounts: {}, agyAccounts: { list: [], active: null }, codexAccounts: { list: [], active: null }, codebuddyAccounts: { list: [], active: null }, dshAccounts: { list: [], active: null }, piAccounts: { list: [], active: null }, stops: {}, inflight: {}, video: { ...DEFAULT_VIDEO_SETTINGS }, speech: { ...DEFAULT_SPEECH_SETTINGS, hotwords: [] }, translate: copyTranslateConfig(DEFAULT_TRANSLATE_CONFIG), mail: copyMailSettings(DEFAULT_MAIL_SETTINGS), delegateTuning: { extraDenied: {}, allowed: {} }, delegateProbe: {}, plans: {}, planOrigins: {}, handoffOrigins: {}, sendOrigins: {}, sessionPeers: {}, sessionCreatedBy: {}, skillOptSessions: {}, collab: {} };
+  return { workspaces: [], current: null, unread: {}, defaults: null, accountConfigs: {}, handoffPrefs: {}, pinned: {}, autoPinned: {}, deleted: {}, skillOverrides: {}, evolveEnabled: true, sessionConfigs: {}, forks: {}, replies: {}, disabledTools: [], knownTools: [], knownDeferredTools: [], disabledAgents: [], subagentPresets: 2, compactWindow: null, subagents, ...profiles, accounts: { list: [], active: null, sessions: {} }, delegateDefaultAccounts: {}, disabledAccounts: {}, agyAccounts: { list: [], active: null }, codexAccounts: { list: [], active: null }, codebuddyAccounts: { list: [], active: null }, dshAccounts: { list: [], active: null }, piAccounts: { list: [], active: null }, stops: {}, inflight: {}, video: { ...DEFAULT_VIDEO_SETTINGS }, speech: { ...DEFAULT_SPEECH_SETTINGS, hotwords: [] }, translate: copyTranslateConfig(DEFAULT_TRANSLATE_CONFIG), mail: copyMailSettings(DEFAULT_MAIL_SETTINGS), vault: copyVaultSettings(DEFAULT_VAULT_SETTINGS), delegateTuning: { extraDenied: {}, allowed: {} }, delegateProbe: {}, plans: {}, planOrigins: {}, handoffOrigins: {}, sendOrigins: {}, sessionPeers: {}, sessionCreatedBy: {}, skillOptSessions: {}, collab: {} };
 }
 
 function entries(v: unknown): [string, Record<string, unknown>][] {
@@ -1167,6 +1187,7 @@ function sanitize(raw: unknown): PersistedState {
   s.promptCountdown = sanitizePromptCountdown(o.promptCountdown, DEFAULT_PROMPT_COUNTDOWN);
   s.speech = sanitizeSpeechSettings(o.speech, DEFAULT_SPEECH_SETTINGS);
   s.translate = sanitizeTranslateConfig(o.translate) ?? copyTranslateConfig(DEFAULT_TRANSLATE_CONFIG);
+  s.vault = sanitizeVaultSettings(o.vault);
   s.mail = sanitizeMailSettings(o.mail, DEFAULT_MAIL_SETTINGS);
   s.delegateTuning = sanitizeDelegateTuning(o.delegateTuning);
   s.delegateProbe = sanitizeDelegateProbe(o.delegateProbe);
@@ -1679,6 +1700,16 @@ export class StateStore {
     this.data.mail = sanitizeMailSettings(merged, cur);
     this.save();
     return this.getMailSettings();
+  }
+
+  getVaultSettings(): VaultSettings {
+    return copyVaultSettings(this.data.vault ?? DEFAULT_VAULT_SETTINGS);
+  }
+
+  setVaultSettings(patch: VaultSettingsPatch): VaultSettings {
+    this.data.vault = sanitizeVaultSettings(patch, this.getVaultSettings());
+    this.save();
+    return this.getVaultSettings();
   }
 
   /** 读取语音设置（副本） */

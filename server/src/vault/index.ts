@@ -130,6 +130,8 @@ export {
 } from './remote.js';
 export {
   assertVaultSessionOnly,
+  assertVaultUnlocked,
+  VaultLockedError,
   handleVaultRoute,
   type AuthedRequest,
   type RequestAuthKind,

@@ -43,6 +43,7 @@ export function createCodexRunner(deps: CodexTranslateDeps, route: TranslateRout
   }, `${accountId}:${++runnerSequence}`);
 
   const run = async (r: TranslateRun): Promise<TranslateRunResult> => {
+    if (r.images?.length) throw new Error('该模型路线不支持图片');
     if (r.signal.aborted) throw new Error('已取消');
     let sid: string | undefined;
     let acc: string = accountId;

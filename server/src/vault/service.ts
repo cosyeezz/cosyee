@@ -1,5 +1,7 @@
 // 通用加密存储 vault 第二版（类型模型）核心服务：
 // 状态机、密钥生命周期、本地加密库、分片 GitHub 同步、跨机同步、24h 失败通知门闩与对外 API
+import crypto from 'node:crypto';
+import { DEFAULT_VAULT_SETTINGS, type VaultSettings, type VaultSettingsPatch } from '@cosyee/shared';
 import path from 'node:path';
 import type {
   VaultChangedEvent,
@@ -14,7 +16,7 @@ import type { CollabPeers } from '../collab/peers.js';
 import { cosyeeHome } from '../paths.js';
 import { GitHubAuthError, GitHubClient, sanitizeGitHubError } from '../twofa/github.js';
 import { scheduler } from '../scheduler/index.js';
-import { HttpError } from '../workspaces.js';
+import { copyVaultSettings, HttpError, sanitizeVaultSettings } from '../workspaces.js';
 import {
   computeKid,
   decodeRecoveryCode,
@@ -60,7 +62,30 @@ const ALERT_NOTIFIED_META_KEY = 'alert_notified_since';
 const AVATAR_CACHE_TTL_MS = 60 * 60 * 1000;
 const AVATAR_FETCH_TIMEOUT_MS = 10_000;
 
+// 运行时可能比仓库的 Node 类型更新。记录算法以便升级后仍能校验旧密码。
+type Argon2 = (
+  algorithm: 'argon2id',
+  params: { message: string; nonce: Buffer; parallelism: number; tagLength: number; memory: number; passes: number },
+  callback: (error: Error | null, result: Buffer) => void,
+) => void;
+const argon2 = (crypto as typeof crypto & { argon2?: Argon2 }).argon2;
+
+function deriveVerifier(password: string, salt: Buffer, algorithm: string): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const done = (err: Error | null, result: Buffer) => err ? reject(err) : resolve(result);
+    if (algorithm === 'argon2id' && argon2) {
+      argon2('argon2id', { message: password, nonce: salt, parallelism: 1, tagLength: 32, memory: 65536, passes: 3 }, done);
+    } else if (algorithm === 'scrypt') {
+      crypto.scrypt(password, salt, 32, { N: 2 ** 17, r: 8, p: 1, maxmem: 256 * 1024 * 1024 }, done);
+    } else {
+      reject(new HttpError(503, '当前环境不支持已保存的主密码算法'));
+    }
+  });
+}
+
 export interface VaultServiceOptions {
+  getSettings?: () => VaultSettings;
+  setSettings?: (patch: VaultSettingsPatch) => VaultSettings;
   /** 数据目录，默认 <COSYEE_HOME>/vault */
   dir?: () => string;
   /** 本机密钥库（测试可注入 MemoryVaultKeystore） */
@@ -747,6 +772,109 @@ export class VaultService {
 
   // ───────────── 业务数据 API ─────────────
 
+  private settings = copyVaultSettings(DEFAULT_VAULT_SETTINGS);
+
+  getSettings(): VaultSettings {
+    return copyVaultSettings(this.opts.getSettings?.() ?? this.settings);
+  }
+
+  updateSettings(patch: VaultSettingsPatch): VaultSettings {
+    this.settings = this.opts.setSettings?.(patch) ?? sanitizeVaultSettings(patch, this.getSettings());
+    return copyVaultSettings(this.settings);
+  }
+
+  private unlocked: { token: string; expiresAt: number } | null = null;
+  private failures = 0;
+  private blockedUntil = 0;
+  private verifying = false;
+  private lockVersion = 0;
+
+  unlockStatus(token: unknown) {
+    const masterSet = !!this.db && !this.db.isClosed && this.db.getMeta('master') !== null;
+    const grant = this.unlocked;
+    if (grant && grant.expiresAt <= this.nowFn().getTime()) this.unlocked = null;
+    if (masterSet && this.unlocked && typeof token === 'string' && token.length === this.unlocked.token.length
+      && /^[A-Za-z0-9_-]+$/.test(token)
+      && crypto.timingSafeEqual(Buffer.from(token), Buffer.from(this.unlocked.token))) {
+      return { masterSet, unlocked: true, expiresAt: this.unlocked.expiresAt };
+    }
+    return { masterSet, unlocked: false };
+  }
+
+  lock(): void {
+    this.lockVersion++;
+    this.unlocked = null;
+  }
+
+  // 串行限制高内存 KDF，修改主密码也计入失败限制，避免绕过解锁限流。
+  private async withMasterCheck<T>(action: (db: VaultDb) => Promise<T>): Promise<T> {
+    const db = this.requireDb();
+    if (this.verifying || this.nowFn().getTime() < this.blockedUntil) {
+      throw new HttpError(429, '请稍后再试');
+    }
+    this.verifying = true;
+    try {
+      const result = await action(db);
+      this.failures = 0;
+      return result;
+    } finally {
+      this.verifying = false;
+    }
+  }
+
+  private invalidCredential(): never {
+    if (++this.failures >= 5) {
+      this.blockedUntil = this.nowFn().getTime() + 60_000;
+      this.failures = 0;
+    }
+    throw new HttpError(403, '主密码或恢复码错误');
+  }
+
+  private async verifyMaster(stored: string, password: unknown): Promise<void> {
+    if (typeof password !== 'string' || !password) this.invalidCredential();
+    const { salt, algorithm, verifier } = JSON.parse(stored);
+    const actual = await deriveVerifier(password, Buffer.from(salt, 'base64url'), algorithm);
+    if (!crypto.timingSafeEqual(actual, Buffer.from(verifier, 'base64url'))) this.invalidCredential();
+  }
+
+  async setMaster(password: unknown, auth: { current: unknown } | { recoveryCode: unknown }): Promise<void> {
+    if (typeof password !== 'string' || !password.trim()) throw new HttpError(400, '主密码不能为空');
+    await this.withMasterCheck(async db => {
+      const stored = db.getMeta('master');
+      if ('recoveryCode' in auth) {
+        if (typeof auth.recoveryCode !== 'string') this.invalidCredential();
+        let recovered: Buffer;
+        try {
+          recovered = decodeRecoveryCode(auth.recoveryCode);
+        } catch {
+          this.invalidCredential();
+        }
+        if (!this.key || !crypto.timingSafeEqual(recovered, this.key)) this.invalidCredential();
+      } else if (stored !== null) {
+        await this.verifyMaster(stored, auth.current);
+      }
+      const salt = crypto.randomBytes(16);
+      const algorithm = argon2 ? 'argon2id' : 'scrypt';
+      const verifier = await deriveVerifier(password, salt, algorithm);
+      db.setMeta('master', JSON.stringify({
+        algorithm, salt: salt.toString('base64url'), verifier: verifier.toString('base64url'),
+      }));
+      this.lock();
+    });
+  }
+
+  async unlock(password: unknown) {
+    return this.withMasterCheck(async db => {
+      const stored = db.getMeta('master');
+      if (stored === null) throw new HttpError(409, '尚未设置主密码');
+      const version = this.lockVersion;
+      await this.verifyMaster(stored, password);
+      if (version !== this.lockVersion || db !== this.requireDb()) throw new HttpError(409, '已重新锁定');
+      this.unlocked = { token: crypto.randomBytes(32).toString('base64url'), expiresAt: this.nowFn().getTime() + 900_000 };
+      return { ...this.unlocked };
+    });
+  }
+
   private requireDb(): VaultDb {
     if (!this.db || this.db.isClosed || this.state !== 'enabled') {
       throw new HttpError(409, '保险箱尚未启用');
@@ -970,6 +1098,7 @@ export class VaultService {
   }
 
   dispose(): void {
+    this.lock();
     this.disposed = true;
     for (const timer of this.fileDebounceTimers.values()) {
       clearTimeout(timer);

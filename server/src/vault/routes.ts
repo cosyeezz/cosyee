@@ -21,7 +21,7 @@ export interface VaultRouteHelpers {
  * 校验敏感值操作（reveal 与写入 🔒 值）：
  * 要求 authKind === 'session'、不带 x-cosyee-agent-token 头、且 Sec-Fetch-Site 为 same-origin，否则 403。
  */
-export function assertVaultSessionOnly(req: AuthedRequest): void {
+export function assertVaultSessionOnly(req: AuthedRequest, vault?: VaultService): void {
   if (req.authKind !== 'session') {
     throw new HttpError(403, '仅允许界面会话执行敏感值操作');
   }
@@ -33,6 +33,20 @@ export function assertVaultSessionOnly(req: AuthedRequest): void {
   if (typeof siteStr !== 'string' || siteStr.toLowerCase() !== 'same-origin') {
     throw new HttpError(403, '敏感值操作仅接受同源界面请求');
   }
+  assertVaultUnlocked(req, vault);
+}
+
+export class VaultLockedError extends HttpError {
+  readonly code = 'vault_locked';
+
+  constructor() {
+    super(403, '请先解锁保险箱');
+  }
+}
+
+export function assertVaultUnlocked(req: IncomingMessage, vault?: VaultService): void {
+  const status = vault?.unlockStatus(req.headers['x-cosyee-vault-unlock']);
+  if (status?.masterSet && !status.unlocked) throw new VaultLockedError();
 }
 
 function parseOptionalRev(raw: unknown): number | undefined {
@@ -173,7 +187,35 @@ export async function handleVaultRoute(
   const { readJson, sendJson } = helpers;
 
   try {
+    // 解锁管理只要求界面会话，避免要求先持有待签发的令牌。
+    if (method === 'GET' && p === '/api/vault/unlock/status') {
+      assertVaultSessionOnly(req);
+      return sendJson(res, 200, vault.unlockStatus(req.headers['x-cosyee-vault-unlock']));
+    }
+    if (method === 'POST' && (p === '/api/vault/master/set' || p === '/api/vault/master/reset')) {
+      assertVaultSessionOnly(req);
+      const body = await readJson(req);
+      await vault.setMaster(body.password, p.endsWith('/reset')
+        ? { recoveryCode: body.recoveryCode } : { current: body.current });
+      return sendJson(res, 200, { ok: true });
+    }
+    if (method === 'POST' && p === '/api/vault/unlock') {
+      assertVaultSessionOnly(req);
+      return sendJson(res, 200, await vault.unlock((await readJson(req)).password));
+    }
+    if (method === 'POST' && p === '/api/vault/lock') {
+      assertVaultSessionOnly(req);
+      vault.lock();
+      return sendJson(res, 200, { ok: true });
+    }
+
     // ── 状态与设置 ──
+    if (method === 'GET' && p === '/api/vault/settings') {
+      return sendJson(res, 200, vault.getSettings());
+    }
+    if (method === 'POST' && p === '/api/vault/settings') {
+      return sendJson(res, 200, vault.updateSettings(await readJson(req)));
+    }
     if (method === 'GET' && p === '/api/vault/status') {
       return sendJson(res, 200, vault.getStatus());
     }
@@ -239,7 +281,13 @@ export async function handleVaultRoute(
 
     // ── 条目 ──
     if (method === 'GET' && p === '/api/vault/items') {
+      const source = q.get('source');
+      if (source !== null && source !== 'manual' && source !== 'session' && source !== 'photo') {
+        throw new HttpError(400, 'source 参数无效');
+      }
       const items = vault.listItems({
+        source: source ?? undefined,
+        ...(q.has('pending') ? { pending: q.get('pending') === '1' } : {}),
         ...(q.get('type') ? { type: q.get('type')! } : {}),
         ...(q.get('tag') ? { tag: q.get('tag')! } : {}),
         ...(q.get('q') ? { q: q.get('q')! } : {}),
@@ -250,14 +298,14 @@ export async function handleVaultRoute(
       const body = await readJson(req);
       const { patch, opts, hasSecretWrite } = parseItemPatchBody(body);
       if (hasSecretWrite) {
-        assertVaultSessionOnly(req);
+        assertVaultSessionOnly(req, vault);
       }
       const id = typeof body.id === 'string' && body.id.trim() ? body.id.trim() : crypto.randomUUID();
       const item = vault.putItem(id, patch, opts);
       return sendJson(res, 201, { item });
     }
     if (method === 'POST' && (m = /^\/api\/vault\/items\/([^/]+)\/reveal$/.exec(p))) {
-      assertVaultSessionOnly(req);
+      assertVaultSessionOnly(req, vault);
       const id = decodeURIComponent(m[1]!);
       const body = await readJson(req);
       const key = typeof body.key === 'string' ? body.key.trim() : '';
@@ -278,7 +326,7 @@ export async function handleVaultRoute(
       const body = await readJson(req);
       const { patch, opts, hasSecretWrite } = parseItemPatchBody(body);
       if (hasSecretWrite) {
-        assertVaultSessionOnly(req);
+        assertVaultSessionOnly(req, vault);
       }
       const item = vault.putItem(id, patch, opts);
       return sendJson(res, 200, { item });
@@ -341,6 +389,9 @@ export async function handleVaultRoute(
       return sendJson(res, 200, { items: vault.getHistory(id) });
     }
   } catch (e) {
+    if (e instanceof VaultLockedError) {
+      return sendJson(res, e.status, { error: e.message, code: e.code });
+    }
     if (e instanceof VaultConflictError) {
       return sendJson(res, 409, { error: 'conflict', current: e.current });
     }

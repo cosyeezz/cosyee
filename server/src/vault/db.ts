@@ -1,5 +1,6 @@
 // 通用加密存储 vault 第二版（类型模型）本地 SQLite 存储层：
 // node:sqlite + WAL 模式 + 全量内存缓存 + 两层加密（整行 AES-256-GCM + 敏感参数 vf1: 字段级密封）
+import { pinyin } from 'pinyin-pro';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
@@ -182,6 +183,8 @@ export interface VaultPutItemOptions {
 }
 
 export interface VaultItemFilter {
+  source?: 'session' | 'manual' | 'photo';
+  pending?: boolean;
   type?: string;
   tag?: string;
   q?: string;
@@ -461,6 +464,8 @@ export class VaultDb {
 
   private shards = DEFAULT_VAULT_SHARDS;
   private readonly typesCache = new Map<string, TypeInternal>();
+  // 本地写入和远端合并都会替换记录对象，旧缓存随对象回收。
+  private readonly phonetics = new WeakMap<ItemInternal, { fields: string[]; text: string }>();
   private readonly itemsCache = new Map<string, ItemInternal>();
   private readonly tagsCache = new Map<string, TagInternal>();
   private closed = false;
@@ -1392,13 +1397,18 @@ export class VaultDb {
       const view = this.toItemView(rec);
       if (filter.type && !view.types.includes(filter.type)) continue;
       if (filter.tag && !view.tags.includes(filter.tag)) continue;
-      if (qLower && !this.matchesQuery(view, qLower, typeMap)) continue;
+      if (filter.source && view.ui.source !== filter.source) continue;
+      if (filter.pending !== undefined) {
+        const keys = view.ui.pendingSecrets;
+        if (filter.pending !== (Array.isArray(keys) && keys.length > 0)) continue;
+      }
+      if (qLower && !this.matchesQuery(rec, view, qLower, typeMap)) continue;
       out.push(view);
     }
     return out;
   }
 
-  private matchesQuery(view: VaultItemView, qLower: string, typeMap: Map<string, VaultTypeDef>): boolean {
+  private matchesQuery(rec: ItemInternal, view: VaultItemView, qLower: string, typeMap: Map<string, VaultTypeDef>): boolean {
     if (view.title.toLowerCase().includes(qLower)) return true;
     if (view.note.toLowerCase().includes(qLower)) return true;
     for (const tag of view.tags) {
@@ -1414,14 +1424,17 @@ export class VaultDb {
         }
       }
     }
+    const fields = [view.title, view.note, ...view.tags];
     for (const [pkey, val] of Object.entries(view.params)) {
       if (isParamKeySensitive(pkey, typeMap)) continue;
       if (val && typeof val === 'object' && !Array.isArray(val)) continue;
       if (Array.isArray(val)) {
         for (const item of val) {
+          fields.push(String(item ?? ''));
           if (String(item ?? '').toLowerCase().includes(qLower)) return true;
         }
       } else if (val !== undefined && val !== null) {
+        fields.push(String(val));
         if (String(val).toLowerCase().includes(qLower)) return true;
       }
     }
@@ -1431,7 +1444,18 @@ export class VaultDb {
         return true;
       }
     }
-    return false;
+    if (!/[a-z]/.test(qLower)) return false;
+    // 类型定义也可能改变参数的敏感性，复用前核对可搜索字段。
+    let cached = this.phonetics.get(rec);
+    if (!cached || cached.fields.length !== fields.length || fields.some((s, i) => s !== cached!.fields[i])) {
+      const text = fields.flatMap(field => {
+        const parts = pinyin(field, { toneType: 'none', type: 'array' }).filter(s => s.trim());
+        return [parts.join(''), parts.map(s => s[0]).join('')];
+      }).join('\n').toLowerCase();
+      cached = { fields, text };
+      this.phonetics.set(rec, cached);
+    }
+    return cached.text.includes(qLower);
   }
 
   getItem(id: string, opts: { includeDeleted?: boolean } = {}): VaultItemView | null {
@@ -1650,6 +1674,14 @@ export class VaultDb {
 
     // 7. 界面字段 u
     if (patch.u) {
+      const { source, pendingSecrets } = patch.u;
+      if (source != null && source !== 'session' && source !== 'manual' && source !== 'photo') {
+        throw new Error('条目来源无效');
+      }
+      if (pendingSecrets != null && (!Array.isArray(pendingSecrets)
+        || pendingSecrets.some(k => typeof k !== 'string' || !isParamKeySensitive(k, typeMap)))) {
+        throw new Error('待填字段只能包含敏感参数键');
+      }
       for (const [k, v] of Object.entries(patch.u)) {
         if (v === undefined) continue;
         const prev = nextU[k];
@@ -1657,6 +1689,17 @@ export class VaultDb {
           nextU[k] = [structuredClone(v), getHlc()];
           syncedChanged = true;
         }
+      }
+    }
+
+    const pending = nextU.pendingSecrets?.[0];
+    const secrets = opts.secrets;
+    if (secrets && Array.isArray(pending)) {
+      const written = new Set(Object.keys(secrets).filter(k => secrets[k] && !nextX[k]?.[0]));
+      const remaining = pending.filter(k => !written.has(k));
+      if (remaining.length !== pending.length) {
+        nextU.pendingSecrets = [remaining, getHlc()];
+        syncedChanged = true;
       }
     }
 
