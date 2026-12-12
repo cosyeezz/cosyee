@@ -1,10 +1,10 @@
-- 状态点：执行中 / 待处理 / 出错 / 未读的优先级与清除 → status-dots.md
-- 打开会话：历史加载、骨架屏、WS 心跳 → stream-load.md
-- 历史分页、跨页委派落定、重启后子代理计数 → history-paging.md
-- /activity 汇总：子代理、技能、工具次数 → activity.md
-- 系统提示词胶囊与抽屉 → system-prompt.md
-- 选中翻译：待命进程、译文、用量 → translate.md
-- 接续会话软链接、运行状态、级联删除、回收站与幽灵会话清理（origin）→ origin-nest.md
+- 状态点 → status-dots.md
+- 打开会话、历史加载 → stream-load.md
+- 历史分页、子代理计数 → history-paging.md
+- /activity 汇总 → activity.md
+- 系统提示词 → system-prompt.md
+- 选中翻译 → translate.md
+- 接续会话、回收站 → origin-nest.md
 - 闲置预压缩 → idle-compact.md
-- 输入框草稿：按会话存、新建会话未发出时沿用 id → composer-draft.md
-- 主会话引擎：草稿绑定、历史加载、原生续接与分支 → main-engine.md
+- 输入框草稿 → composer-draft.md
+- 主会话引擎、续接分支 → main-engine.md

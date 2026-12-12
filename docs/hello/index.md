@@ -1,19 +1,19 @@
-- delegate：委派后端、原则、用量、自动压缩
-- conventions：文本措辞、提交方式
-- tailnet：控制器、构建与升级回滚、安装日志、远程连接、网络诊断
-- accounts：换号、额度、交接、停用、模型映射
-- collab：跨机信箱与委派、会话间消息
-- engine：主会话引擎、cc / agy / pi 接入、绑定、工具桥与前端能力 → engine/index.md
-- sessions：状态点、历史加载、活动、翻译、预压缩
-- plan：计划模式进入与审批
-- evolve：自我优化、记忆、apply 校验
-- social：社交站点、风控
+- delegate：委派、压缩
+- conventions：措辞、提交
+- tailnet：控制器、远程
+- accounts：换号、额度、交接
+- collab：跨机、会话消息
+- engine：cc/agy/pi 引擎
+- sessions：状态点、历史
+- plan：计划模式
+- evolve：自我优化
+- social：社交站点
 - hub：管家模式
-- restart-logs：重启与 rebuild 日志
-- browser：子代理浏览器会话
-- ui：设计规范基线、主题包与外观、工具图标
-- speech：朗读、豆包语音
-- android：安卓模拟器、远程管理、跨机投屏、临时授权
-- mail：多邮箱 IMAP 聚合只读、凭据加密存储、内置邮件技能
-- toolkit：按国家/地区取真实测试地址、mail.tm 临时邮箱 → toolkit/index.md
-- vault：通用加密存储、密钥与恢复码、GitHub 同步、跨机实时同步与 whois 核对 → vault/index.md
+- restart-logs：重启
+- browser：浏览器
+- ui：设计、主题
+- speech：朗读、语音
+- android：模拟器、投屏
+- mail：邮箱只读
+- toolkit：测试地址
+- vault：加密存储

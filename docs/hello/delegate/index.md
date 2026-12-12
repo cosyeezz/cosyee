@@ -1,6 +1,6 @@
-- 设计原则：子代理黑盒、上下文与 skill 注入、Node 命令和 shell 识别、hello 自动注入与不符上报、不拦权限 → principles.md
-- 后端接入与用量：接入范围、各后端 usage 口径、续接显式 set_model、dsh live 估算与轮末零用量告警 → backends.md
-- Agy 主会话复用 AcpPool 模型缓存、委派守卫、hook 顺序与 PreToolUse decision → agy.md
-- 宿主自动压缩与中断：19 万阈值、交接轮与续接编排、各后端（agy/codebuddy/kirocli/dsh/claude/codex/pi）压缩实现与踩坑 → compact.md
-- 追加消息显示：delegate_send steer/queue/续接在子代理浮层开新轮显示用户气泡、visible 标记、续接沿用原 toolUseId、前端 prevTurns 多轮 → send-display.md
-- 路线解析、路线固定、按账号并发上限与满额换号、类型内选号、链式回退（备选账号类型）、账号中途失效通知与续接前检查 → routes.md
+- 设计原则：黑盒、上下文与 skill 注入、shell 识别、不拦权限 → principles.md
+- 后端接入与各后端 usage 口径 → backends.md
+- agy 主会话 AcpPool、委派守卫、hook 顺序 → agy.md
+- 自动压缩：阈值、交接续接、各后端实现 → compact.md
+- 追加消息：steer/queue 浮层气泡、续接 → send-display.md
+- 路线、并发上限、换号、链式回退、账号失效 → routes.md
