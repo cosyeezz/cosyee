@@ -3,11 +3,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { CachePoint } from '@cosyee/shared';
 import { sessionCallerOf } from '../../browser/caller.js';
+import { renderDecisions } from '../../claude/decisionStore.js';
 import { killTree, killTreeSync } from '../../claude/bin.js';
 import { toolCallSummary, type RunnerInit } from '../../claude/runner.js';
 import { listAgents } from '../../delegate/agents.js';
 import { resolveCodexInfo, probeCodexVersion } from '../../delegate/codex.js';
-import { CodexProc, CODEX_DELEGATE_DISABLED_FEATURES } from '../../delegate/codexAppServer.js';
+import { autoCompactConfigParam, CodexProc, CODEX_DELEGATE_DISABLED_FEATURES } from '../../delegate/codexAppServer.js';
 import { MIN_CODEX_VERSION, N, SR, parseModelPage, turnIdOf, versionLess } from '../../delegate/codexProtocol.js';
 import { guidanceTemplate } from '../../delegate/texts.js';
 import { CodexUsageAdapter } from '../../delegate/usage/codexUsage.js';
@@ -31,6 +32,7 @@ export interface CodexExtra {
   baseDeny?: string[];
   nativeId?: string;
   onNativeId: (threadId: string) => void;
+  onContext?: (used: number, window: number) => void;
   onUsage?: (points: CachePoint[]) => void;
 }
 
@@ -80,7 +82,7 @@ export class CodexEngine extends EngineCore implements MainEngine {
   private context: Json = {};
   private submitted?: Promise<void>;
   private watchdog?: NodeJS.Timeout;
-  private compacting = false;
+  private compacting?: { failure?: string; cancelled?: boolean };
   private progressed = false;
   private activeTools = new Set<string>();
   private interruptTimer?: NodeJS.Timeout;
@@ -205,6 +207,7 @@ export class CodexEngine extends EngineCore implements MainEngine {
     const { thread } = await proc.request(this.threadId ? 'thread/resume' : 'thread/start', {
       threadId: this.threadId, cwd: this.cwd, model: this.config.model, developerInstructions: this.prompt(),
       config: {
+        ...autoCompactConfigParam(this.config.model).config,
         'mcp_servers.cosyee': bridge.config,
         'shell_environment_policy.set.COSYEE_SESSION_ID': this.sessionId,
         'shell_environment_policy.set.COSYEE_BROWSER_CALLER': sessionCallerOf(this.sessionId),
@@ -275,6 +278,22 @@ export class CodexEngine extends EngineCore implements MainEngine {
     if (!this.alive || proc.dead) throw new Error('Codex 已关闭');
     const threadId = this.threadId!;
     const { model, effort } = opts.config;
+    if (!opts.steer && !opts.injected && /^\/compact(?:\s|$)/.test(text.trim())) {
+      for (const note of opts.notes) this.addPendingNote(note);
+      this.compacting = {};
+      const events = this.events = new CodexEvents(this.sessionInfo(model), event => this.emit(event));
+      this.usage = new CodexUsageAdapter({ threadId, model });
+      this.watch(300_000);
+      try {
+        await proc.request('thread/compact/start', { threadId });
+      } catch (error) {
+        if (this.events !== events) return;
+        events.push(N.error, { error });
+        this.clearTurn();
+        this.turnEnd(events.finish());
+      }
+      return;
+    }
     const expectedTurnId = opts.steer ? this.turnId : undefined;
     const notes = opts.injected ? [...opts.notes, text] : opts.notes;
     let message = opts.injected ? '' : this.options.expandText?.(text) ?? text;
@@ -330,6 +349,7 @@ export class CodexEngine extends EngineCore implements MainEngine {
     clearTimeout(this.watchdog);
     clearTimeout(this.interruptTimer);
     this.items.clear();
+    this.compacting = undefined;
     this.progressed = false;
     this.activeTools.clear();
     this.turnId = undefined;
@@ -354,6 +374,7 @@ export class CodexEngine extends EngineCore implements MainEngine {
       this.options.evolve?.monitor.end(event.id, event.isError ? 'error' : 'ok',
         event.isError ? String(event.output).slice(0, 500) : undefined, Date.now());
     }
+    if (event.type === 'usage') this.extra.onContext?.(event.contextUsed, event.contextWindow);
     if (event.type === 'usage') this.context = event.contextWindow && event.contextUsed
       ? { totalTokens: event.contextUsed, maxTokens: event.contextWindow } : {};
     for (const msg of this.shaper.push(event)) {
@@ -362,10 +383,45 @@ export class CodexEngine extends EngineCore implements MainEngine {
     }
   }
 
+  private receiveCompact(method: string, params: Json, events: CodexEvents) {
+    const compact = this.compacting!;
+    const id = turnIdOf(params);
+    if (method === N.turnStarted && id && !this.turnId) {
+      this.turnId = id;
+      events.push(method, params);
+      this.emit({ type: 'compactStart', trigger: 'manual' });
+      return;
+    }
+    if (method === N.error) compact.failure = params.error?.message || 'Codex 压缩出错';
+    if (!id || id !== this.turnId) return;
+    const failed = (item: Json) => item.type === 'contextCompaction' &&
+      (item.status === 'failed' || item.status === 'declined' || item.error);
+    if (method === N.itemCompleted && failed(params.item)) compact.failure = 'Codex 压缩未完成';
+    if (method !== N.turnCompleted) return;
+    const turn = params.turn;
+    const cancelled = compact.cancelled || turn.status === 'interrupted';
+    if (!cancelled && !compact.failure && turn.status === 'completed' && !turn.error && !turn.items?.some(failed)) {
+      this.emit({ type: 'compactEnd' });
+      this.markCompacted();
+      this.context = {};
+      const decisions = this.options.decisionStore?.list(this.sessionId);
+      if (decisions?.length) this.addPendingNote(renderDecisions(decisions));
+    } else {
+      events.push(N.error, { error: turn.error ?? { message: compact.failure || 'Codex 压缩未完成' } });
+    }
+    this.clearTurn();
+    this.turnEnd(events.finish(cancelled));
+  }
+
   private receive(method: string, params: Json) {
     if (method === N.threadClosed) return this.proc?.shutdown(new Error('Codex 线程已关闭'));
     const id = turnIdOf(params);
     if (!this.events || (id && this.turnId && id !== this.turnId)) return;
+    if (this.compacting) {
+      const points = this.usage?.push({ method, params });
+      if (points?.length) this.extra.onUsage?.(points);
+      return this.receiveCompact(method, params, this.events);
+    }
     if (method === N.turnStarted && id) this.turnId = id;
     if (method === N.itemStarted) this.items.set(params.item.id, params.item);
     if (method === N.itemCompleted) this.items.delete(params.item.id);
@@ -382,7 +438,12 @@ export class CodexEngine extends EngineCore implements MainEngine {
   }
 
   private async cancelTurn() {
+    if (this.compacting) this.compacting.cancelled = true;
     if (!this.turnId) await this.submitted;
+    if (this.compacting && !this.turnId) {
+      this.proc?.shutdown(new Error('Codex 压缩已中断'));
+      return;
+    }
     if (!this.turnId || !this.proc) return;
     const proc = this.proc;
     this.interruptTimer = setTimeout(() => proc.shutdown(new Error('Codex 中断超时')), 5000);

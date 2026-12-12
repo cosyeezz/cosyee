@@ -3725,14 +3725,15 @@ export class Manager {
         layer: 'main', agent: null, toolUseId: null, effort: runner.config.effort,
       }));
     };
+    const onContext = (used: number, window: number) => {
+      if (window > 0 && used >= firstThreshold(window)) this.hostCompact.add(id);
+      else this.hostCompact.delete(id);
+    };
     if (engine === 'agy') {
       const agyPath = resolveAgy();
       if (!agyPath) throw new Error('未安装 agy');
       runner = build(init => createAgyEngine(init, {
-        onContext: (used, window) => {
-          if (window > 0 && used >= firstThreshold(window)) this.hostCompact.add(id);
-          else this.hostCompact.delete(id);
-        },
+        onContext,
         baseDeny: this.denyList(this.profileOf(id)),
         agyPath, accountDir: account.dir, nativeId: binding?.nativeId, onNativeId, onUsage,
         apiUrl: this.extraEnv?.().COSYEE_API_URL,
@@ -3741,6 +3742,7 @@ export class Manager {
       const info = resolveCodexInfo();
       if (!info || !account.dir) throw new Error('Codex 不可用');
       runner = build(init => createCodexEngine(init, {
+        onContext,
         baseDeny: this.denyList(this.profileOf(id)),
         codexPath: info.execPath, accountDir: account.dir!, nativeId: binding?.nativeId, onNativeId, onUsage,
       }));

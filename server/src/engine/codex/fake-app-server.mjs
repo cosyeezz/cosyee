@@ -76,6 +76,27 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
         assert.ok(p.cursor === null || p.cursor === 'second');
         reply({ data: [{ model: p.cursor ? 'two' : 'one' }], nextCursor: p.cursor ? null : 'second' });
         break;
+      case 'thread/compact/start': {
+        assert.equal(state, 'thread');
+        assert.equal(active, undefined);
+        assert.deepEqual(p, { threadId });
+        const mode = fs.readFileSync('compact-mode', 'utf8');
+        if (mode === 'reject') { fail(-32602, 'rejected'); break; }
+        const turnId = active = 'compact-' + ++seq;
+        reply({});
+        notify('turn/started', { turn: { id: turnId, status: 'inProgress', items: [] } });
+        notify('turn/completed', { turn: { id: 'other', status: 'completed', items: [], error: null } });
+        const last = { totalTokens: 2, inputTokens: 1, cachedInputTokens: 0, outputTokens: 1, reasoningOutputTokens: 0 };
+        notify('thread/tokenUsage/updated', { turnId, tokenUsage: { last, total: last, modelContextWindow: 400000 } });
+        const item = { type: 'contextCompaction', id: 'compact' };
+        if (mode === 'declined') item.status = mode;
+        notify('item/completed', { turnId, item, completedAtMs: Date.now() });
+        if (mode === 'crash') process.exit(3);
+        if (mode === 'timeout' || mode === 'interrupt') break;
+        if (mode === 'error') notify('error', { turnId, error: { message: 'broken' }, willRetry: false });
+        complete(mode === 'failed' ? 'failed' : 'completed', mode === 'turn-error' ? { message: 'failed' } : null);
+        break;
+      }
       case 'thread/inject_items':
         assert.equal(p.threadId, threadId);
         for (const item of p.items) {

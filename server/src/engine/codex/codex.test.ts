@@ -4,6 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { CompactAdvisor } from '../../claude/compactAdvisor.js';
+import { DecisionStore } from '../../claude/decisionStore.js';
 import type { Json } from '../../transcript.js';
 import { engineRpc } from '../kit/mcpBridge.js';
 import { CcShaper } from '../kit/shaper.js';
@@ -19,6 +21,7 @@ let lifecycle: EventEmitter;
 const stopped = vi.fn();
 const ended = vi.fn();
 const monitor = { start: vi.fn(), end: vi.fn() };
+const context = vi.fn();
 const usage = vi.fn();
 const native = vi.fn();
 
@@ -26,6 +29,7 @@ function make(isNew = true) {
   const signals = lifecycle = new EventEmitter();
   return createCodexEngine({
     sessionId: 'codex-test', cwd, config, isNew,
+    advisor: new CompactAdvisor({ limits: () => null }), decisionStore: new DecisionStore(cwd),
     evolve: { monitor } as never,
     flagSettings: () => ({ skillOverrides: { 'test-visible': 'on', 'test-hidden': 'off' } }),
     extraEnv: () => ({ COSYEE_BROWSER_CALLER: 'test', COSYEE_API_URL: 'http://127.0.0.1:12345' }),
@@ -33,6 +37,7 @@ function make(isNew = true) {
       onPrompts(items) { if (items.length) signals.emit('prompt', items[0]); },
       onEvent(e) {
         events.push(e as Json);
+        if ((e as Json).status === 'compacting') signals.emit('compacting');
         if ((e as Json).subtype === 'init') signals.emit('init');
       },
       onTurnEnd(info) {
@@ -43,6 +48,7 @@ function make(isNew = true) {
       onExit() { signals.emit('exit'); },
     },
   }, {
+    onContext: context,
     codexPath: fileURLToPath(new URL('./fake-app-server.mjs', import.meta.url)),
     accountDir: path.join(cwd, 'agent'), nativeId: isNew ? undefined : 'thread-test', onUsage: usage, onNativeId: native,
   });
@@ -329,6 +335,64 @@ it.each([['hold', 120_000], ['idle-watch', 600_000], ['tool-watch', 1_800_000]] 
       expect(proc.dead).toBe(false);
       vi.advanceTimersByTime(1);
       expect(stopped).toHaveBeenCalledWith(expect.objectContaining({ kind: 'fatal' }));
+    } finally {
+      vi.useRealTimers();
+      if (proc.dead) await proc.whenClosed();
+    }
+  },
+);
+
+async function prepareCompact(mode: string) {
+  fs.writeFileSync(path.join(cwd, 'compact-mode'), mode);
+  engine.send('before', config);
+  await idle();
+  expect(context).toHaveBeenCalledWith(120, 400000);
+  expect(engine.recordDecision('keep-me').ok).toBe(true);
+  return read(engine['store'].file);
+}
+
+it('request_compaction 经宿主触发原生压缩，仅一次边界和一次纪要注入', async () => {
+  const before = await prepareCompact('ok');
+  expect(await call('request_compaction', { focus: 'focus' })).toMatchObject({ isError: false });
+  const focus = engine['options'].advisor!.takeRequest();
+  expect(focus).toBe('focus');
+  engine.send('/compact ' + focus, config);
+  await idle();
+  expect(engine.compactedAt).toBeGreaterThan(0);
+  expect(ended).toHaveBeenLastCalledWith(expect.objectContaining({ ok: true, compactedInTurn: true }));
+  expect(await engine.request('get_context_usage')).toEqual({});
+  expect(read(engine['store'].file).slice(before.length)).toMatchObject([{ subtype: 'compact_boundary' }]);
+  expect(read().at(-1)?.method).toBe('thread/compact/start');
+  engine.send('after', config);
+  await idle();
+  engine.send('again', config);
+  await idle();
+  const notes = read().filter(r => r.method === 'thread/inject_items');
+  expect(notes).toHaveLength(1);
+  expect(notes[0].params.items[0].content[0].text).toContain('keep-me');
+});
+
+it.each(['failed', 'declined', 'error', 'turn-error', 'reject', 'interrupt', 'crash', 'timeout'])(
+  '压缩 %s 不更改转录、用量、时间或待注入纪要', async mode => {
+    const before = await prepareCompact(mode);
+    const proc = engine['proc']!;
+    const started = once(lifecycle, 'compacting');
+    if (mode === 'timeout') vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      engine.send('/compact', config);
+      if (mode === 'interrupt' || mode === 'timeout') {
+        await started;
+        if (mode === 'interrupt') engine.interrupt();
+        else vi.advanceTimersByTime(300_000);
+      }
+      await idle();
+      expect(ended).toHaveBeenLastCalledWith(expect.objectContaining({
+        ok: false, interrupted: mode === 'interrupt', compactedInTurn: false,
+      }));
+      expect(engine.compactedAt).toBe(0);
+      expect(engine.takePendingNotes()).toEqual([]);
+      expect(await engine.request('get_context_usage')).toEqual({ totalTokens: 120, maxTokens: 400000 });
+      expect(read(engine['store'].file)).toEqual(before);
     } finally {
       vi.useRealTimers();
       if (proc.dead) await proc.whenClosed();

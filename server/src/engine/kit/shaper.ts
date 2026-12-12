@@ -232,6 +232,10 @@ export class CcShaper {
       }
       case 'turnEnd': {
         finish();
+        if (this.compact && this.options.source === 'codex') {
+          this.compact = undefined;
+          emit({ type: 'system', subtype: 'status', status: null });
+        }
         const failed = e.error !== undefined || ['error', 'aborted', 'cancelled'].includes(e.stopReason);
         emit({
           type: 'result', subtype: failed ? 'error_during_execution' : 'success', is_error: failed,
