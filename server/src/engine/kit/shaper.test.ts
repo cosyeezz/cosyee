@@ -121,3 +121,13 @@ it('桥工具、原生卡片和未知工具', () => {
   }
   expect(ccTool('agy', 'other', { Query: 'x' })).toEqual({ name: 'other', input: { Query: 'x' } });
 });
+
+it('normalizes nested bridge names and preserves pi tools', () => {
+  for (const prefix of ['mcp_cosyee_', 'mcp__cosyee__', 'mcp_cosyee_mcp__cosyee__']) {
+    expect(ccTool('agy', prefix + 'record_decision', {}).name).toBe('mcp__cosyee__record_decision');
+    for (const name of ['Skill', 'EnterPlanMode', 'ExitPlanMode', 'AskUserQuestion']) {
+      expect(ccTool('agy', prefix + name, {}).name).toBe(name);
+    }
+  }
+  expect(ccTool('pi', 'custom', { a: 1 })).toEqual({ name: 'custom', input: { a: 1 } });
+});

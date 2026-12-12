@@ -1,29 +1,43 @@
 import { createInterface } from 'node:readline';
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, existsSync } from 'node:fs';
 
-const sessionId = 'native';
+let sessionId = 'ec33ebf9-0cba-4100-8142-c61503f6c587';
+const models = { currentModelId: 'gemini-4-hydrogen-low' };
 const send = obj => console.log(JSON.stringify({ jsonrpc: '2.0', ...obj }));
 const update = (sessionUpdate, extra) => send({ method: 'session/update', params: { sessionId, update: { sessionUpdate, ...extra } } });
 const chunk = text => update('agent_message_chunk', { content: { type: 'text', text } });
 const end = (id, stopReason = 'end_turn') => send({ id, result: { stopReason, usage: { inputTokens: 17, outputTokens: 3 } } });
 let waiting;
+const rejectOnce = new Set();
 appendFileSync('wire', JSON.stringify({ argv: process.argv.slice(2), hook: process.env.COSYEE_AGY_MAIN_HOOK,
   caller: process.env.COSYEE_BROWSER_CALLER, sid: process.env.COSYEE_SESSION_ID }) + '\n');
-for await (const line of createInterface({ input: process.stdin })) {
+for await (let line of createInterface({ input: process.stdin })) {
   const { method, id, params, result } = JSON.parse(line);
+  if (method === 'session/prompt') {
+    const conversationId = params.sessionId;
+    line = JSON.stringify({ method, id, params, conversationId, registered: existsSync('config/cosyee-main-hooks/' + conversationId + '.json') });
+  }
   appendFileSync('wire', line + '\n');
   if (method === 'test/disconnect') process.exit(1);
-  if (method === 'test/finishTool') {
+  if (method === 'test/rejectOnce') {
+    for (const name of params.methods) rejectOnce.add(name);
+    send({ id, result: {} });
+  } else if (rejectOnce.delete(method)) {
+    send({ id, error: { code: -32602, message: 'Rejected ' + method } });
+  } else if (method === 'test/finishTool') {
     update('tool_call_update', { toolCallId: 'long', status: 'completed' });
     send({ id, result: {} });
   } else if (!method) {
     chunk(JSON.stringify(result));
     end(waiting);
   } else if (method === 'session/load') {
+    sessionId = params.sessionId;
     chunk('discard replay');
-    send({ id, result: {} });
-  } else if (method === 'session/new') send({ id, result: { sessionId } });
-  else if (method === 'session/fork') send({ id, result: { sessionId: 'forked' } });
+    send({ id, result: { models } });
+  } else if (method === 'session/new') send({ id, result: { sessionId, models } });
+  else if (method === 'session/set_model' && params.modelId === 'unavailable') {
+    send({ id, error: { code: -32602, message: 'Unknown model ID' } });
+  } else if (method === 'session/fork') send({ id, result: { sessionId: 'forked' } });
   else if (method === 'session/cancel') end(waiting, 'cancelled');
   else if (method !== 'session/prompt') send({ id, result: {} });
   else {

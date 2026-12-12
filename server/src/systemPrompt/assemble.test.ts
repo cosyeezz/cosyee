@@ -311,11 +311,12 @@ it.each(['agy', 'pi'] as const)('%s 使用桥工具、可调用技能和当前�
       planMode: true, intentTools: true, caveman: null, global: '', peer: '', report: '',
       delegate: { enabled: new Set(['research']), template: FACTORY_TEXTS['prompts/guidance.md']! },
     }));
-    expect(prompt).toContain('mcp__cosyee__confirm_intent');
-    expect(prompt).toContain('mcp__cosyee__delegate_send');
-    expect(prompt).not.toContain('mcp__cosyee__mcp__');
-    expect(prompt).toContain('ExitPlanMode');
-    expect(prompt).toContain('AskUserQuestion');
+    const kit = engine === 'agy' ? 'mcp_cosyee_' : '';
+    const prefix = kit || 'mcp__cosyee__';
+    for (const tool of ['confirm_intent', 'delegate_send', 'delegate']) expect(prompt).toContain(prefix + tool);
+    for (const tool of ['EnterPlanMode', 'ExitPlanMode', 'AskUserQuestion', 'Skill']) expect(prompt).toContain(kit + tool);
+    expect(prompt).not.toContain(prefix + 'mcp_');
+    if (engine === 'agy') expect(prompt).not.toContain('mcp__cosyee__');
     expect(prompt).toContain('sample 描述-sample');
     expect(prompt).not.toMatch(/描述-hidden|描述-manual|私有正文/);
     expect(prompt.endsWith('项目记忆索引')).toBe(true);

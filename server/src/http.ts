@@ -3124,7 +3124,7 @@ export function createHandler(deps: HttpDeps) {
     }
 
     if (method === 'GET' && p === '/api/engines') {
-      return sendJson(res, 200, await deps.manager.engineList(q.get('account') ?? undefined));
+      return sendJson(res, 200, await deps.manager.engineList(q.get('account') ?? undefined, q.get('refresh') === '1'));
     }
     if (method === 'POST' && p === '/api/sessions') {
       const body = await readJson(req);

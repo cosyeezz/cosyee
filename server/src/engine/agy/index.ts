@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import type { Json } from '../../transcript.js';
 import type { RunnerInit, RunnerStopInfo } from '../../claude/runner.js';
 import { gateReason } from '../../claude/notices.js';
-import { agyAccountArgs, agyAccountEnv, agyGeminiDir, ensureAgyToolGuard } from '../../accounts/agy-env.js';
+import { agyAccountArgs, agyAccountEnv, agyGeminiDir, ensureAgyToolGuard, registerAgyMainHook, unregisterAgyMainHook } from '../../accounts/agy-env.js';
 import { agyQuotaError, agyUpstreamError } from '../../delegate/agyAcp.js';
 import { DelegateJobs } from '../../delegate/jobs.js';
 import type { MainEngine, EngineCaps } from '../types.js';
@@ -57,7 +57,9 @@ export class AgyEngine extends EngineCore implements MainEngine {
   private connected = false;
   private startup?: Promise<void>;
   private chain = Promise.resolve();
-  private sent?: SessionConfig;
+  private sent?: Partial<SessionConfig>;
+  private defaults: Partial<SessionConfig> = {};
+  private unregister?: () => void;
   private current?: Turn;
   private queuedNotes: string[] = [];
   private historyPending = Promise.resolve();
@@ -73,7 +75,9 @@ export class AgyEngine extends EngineCore implements MainEngine {
       cancel: () => this.cancelTurn(),
       canSteer: () => this.connected && !!this.current && !this.current.compact && !this.current.error,
       setConfig: config => {
-        if (this.startup) this.enqueue(() => this.configure(config));
+        if (!this.startup) return;
+        this.enqueue(() => this.configure(config));
+        return 'pending';
       },
     } });
     this.cwd = opts.cwd;
@@ -188,33 +192,68 @@ export class AgyEngine extends EngineCore implements MainEngine {
       this.sid = result.sessionId;
       await this.extra.onNativeId(result.sessionId);
     }
-    await this.configure(this.config);
+    if (this.closing || proc.closed) return;
+    const geminiDir = agyGeminiDir(dir);
+    const sid = this.sid;
+    registerAgyMainHook(geminiDir, sid, { url: hook, sessionId: this.sessionId });
+    this.unregister = () => unregisterAgyMainHook(geminiDir, sid, hook);
+    this.defaults = {
+      model: result.models?.currentModelId,
+      effort: result.configOptions?.find((o: Json) => o.id === 'thought_level')?.currentValue,
+      permissionMode: result.modes?.currentModeId === 'plan' ? 'plan' : 'auto',
+    };
+    // 首轮已排队时由 submit 下发，避免不可用的默认模型连续报错两次。
+    if (!this.current) await this.configure(this.config);
+    if (this.closing || proc.closed) return;
     this.connected = true;
     this.ready();
   }
 
   private async configure(c: SessionConfig) {
-    const sessionId = this.sid;
-    const last = this.sent;
-    if (!last || last.permissionMode !== c.permissionMode) {
-      await this.proc!.call('session/set_mode', { sessionId, modeId: c.permissionMode ?? 'auto' });
+    const proc = this.proc!;
+    const sent = this.sent ??= {};
+    let failed = false;
+    const apply = async (method: string, params: Json) => {
+      try {
+        await proc.call('session/' + method, { sessionId: this.sid, ...params });
+        return true;
+      } catch (e) {
+        if (proc.closed) throw e;
+        failed = true;
+        this.opts.hooks.onStatus(this.status, '切换模型失败: ' + (e instanceof Error ? e.message : String(e)));
+        return false;
+      }
+    };
+    const mode = c.permissionMode ?? 'auto';
+    if (sent.permissionMode !== mode) {
+      if (await apply('set_mode', { modeId: mode })) sent.permissionMode = mode;
+      else this.opts.hooks.onMode?.(sent.permissionMode ?? this.defaults.permissionMode ?? 'auto');
     }
-    if (last?.model !== c.model) await this.proc!.call('session/set_model', { sessionId, modelId: c.model });
-    if (last?.model !== c.model || last.effort !== c.effort) {
-      await this.proc!.call('session/set_config_option', { sessionId, configId: 'thought_level', value: c.effort });
+    const changeModel = sent.model !== c.model;
+    const changeEffort = changeModel || sent.effort !== c.effort;
+    if (changeModel && await apply('set_model', { modelId: c.model })) sent.model = c.model;
+    if (changeEffort && await apply('set_config_option', { configId: 'thought_level', value: c.effort })) {
+      sent.effort = c.effort;
     }
-    this.sent = c;
-    if (last?.model !== c.model || last.effort !== c.effort) {
-      this.opts.hooks.onSettings({ model: c.model, effort: c.effort });
-    }
+    const model = sent.model ?? this.defaults.model;
+    const effort = sent.effort ?? this.defaults.effort;
+    this.applied = { ...c, model: model ?? c.model, effort: effort ?? c.effort,
+      permissionMode: sent.permissionMode ?? this.defaults.permissionMode };
+    if (changeEffort || failed) this.opts.hooks.onSettings({ model, effort });
   }
 
   // 只串行化配置与写入，不等待 prompt 的响应，否则第二条 prompt 永远无法 steer。
-  private enqueue(fn: () => Promise<void>) {
+  private enqueue(fn: () => Promise<void>, turn?: Turn) {
     this.chain = this.chain.then(async () => {
       await this.ensureStarted();
       if (this.alive) await fn();
-    }).catch(e => this.fail(e));
+    }).catch(e => {
+      if (this.proc?.closed) return this.fail(e);
+      if (turn) {
+        turn.error = String(e);
+        this.settle(turn);
+      } else this.opts.hooks.onStatus(this.status, String(e));
+    });
   }
 
   private submit(text: string, d: Delivery) {
@@ -224,11 +263,12 @@ export class AgyEngine extends EngineCore implements MainEngine {
     this.enqueue(async () => {
       if (turn.cancelled) return this.settle(turn);
       await this.configure(d.config);
+      turn.setModel(this.config.model);
       const blocks = await promptBlocks(d.injected ? text : this.opts.expandText?.(text) ?? text, this.cwd);
       if (!this.alive || turn.cancelled) return this.settle(turn);
       if (!d.steer) {
         this.local!.streak.reset();
-        this.emit({ type: 'turnStart', model: d.config.model, skills: this.mcp!.names });
+        this.emit({ type: 'turnStart', model: this.config.model, skills: this.mcp!.names });
         if (turn.compact) this.emit({ type: 'compactStart', trigger: 'manual' });
       }
       this.queuedNotes.push(...d.notes);
@@ -237,7 +277,7 @@ export class AgyEngine extends EngineCore implements MainEngine {
         .then(result => turn.result(result))
         .catch(e => { turn.error = String(e); })
         .finally(() => this.settle(turn));
-    });
+    }, turn);
   }
 
   private cancelTurn() {
@@ -309,6 +349,8 @@ export class AgyEngine extends EngineCore implements MainEngine {
 
   private disconnected(reason: string) {
     const retry = this.connected && !this.closing && !this.current && !this.recovered;
+    this.unregister?.();
+    this.unregister = undefined;
     this.connected = false;
     this.local?.close();
     this.mcp?.dispose();
@@ -321,6 +363,8 @@ export class AgyEngine extends EngineCore implements MainEngine {
   }
 
   private finishExit(reason?: string) {
+    this.unregister?.();
+    this.unregister = undefined;
     this.closing = true;
     clearTimeout(this.cancelTimer);
     clearInterval(this.backgroundTimer);

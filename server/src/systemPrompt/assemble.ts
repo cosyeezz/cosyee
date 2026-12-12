@@ -162,21 +162,23 @@ export function assembleMainPrompt(opts: MainPromptOptions): PromptSegment[] {
   }
 
   if (opts.engine && opts.engine !== 'claude') {
+    const kit = opts.engine === 'agy' ? 'mcp_cosyee_' : '';
+    const prefix = kit || 'mcp__cosyee__';
     for (const seg of segs) {
       if (seg.id === 'main:work' || seg.id === 'main:delegate') {
-        seg.text = seg.text.replace(/\b(confirm_intent|record_decision|request_compaction|delegate(?:_send|_result|_stop|_agents)?)\b/g, 'mcp__cosyee__$1');
+        seg.text = seg.text.replace(/(?:mcp__cosyee__|\b)(confirm_intent|record_decision|request_compaction|delegate(?:_send|_result|_stop|_agents)?)\b/g, prefix + '$1');
       }
     }
     const lines = [
-      '用 EnterPlanMode 进入计划模式，用 ExitPlanMode 提交完整方案，用 AskUserQuestion 提问。',
+      `用 ${kit}EnterPlanMode 进入计划模式，用 ${kit}ExitPlanMode 提交完整方案，用 ${kit}AskUserQuestion 提问。`,
       '工具返回等待用户回应时，结束本轮，收到下一轮结果后再继续。',
     ];
     if (opts.engine === 'agy') {
-      lines.push('不要使用原生子代理，invoke_subagent 和 define_subagent 会被拒绝。委派请用 mcp__cosyee__delegate。');
+      lines.push('不要使用原生子代理，invoke_subagent 和 define_subagent 会被拒绝。委派请用 mcp_cosyee_delegate。');
     }
     const skills = visibleSkills(opts);
     if (skills.length) {
-      lines.push('【可用技能】调用 Skill 工具，传入完整技能名 skill 获取正文。');
+      lines.push(`【可用技能】调用 ${kit}Skill 工具，传入完整技能名 skill 获取正文。`);
       for (const skill of skills) lines.push('- ' + skill.name + ' ' + skill.description);
     }
     if (opts.cwd) {

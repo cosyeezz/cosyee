@@ -58,8 +58,12 @@ const agyNames = new Map(Object.entries({
 }));
 const native = new Set(['Skill', 'AskUserQuestion', 'ExitPlanMode', 'EnterPlanMode']);
 
+export function bareToolName(name: string) {
+  return name.replace(/^(?:mcp__cosyee__|mcp_cosyee_|cosyee__|cosyee[.:])+/, '');
+}
+
 export function ccTool(source: EngineSource, name: string, input: Obj, bridge = false) {
-  const bare = name.replace(/^(?:mcp__cosyee__|mcp_cosyee_|cosyee__|cosyee[.:])/, '');
+  const bare = bareToolName(name);
   if (bridge || bare !== name || native.has(name)) {
     return { name: native.has(bare) ? bare : 'mcp__cosyee__' + bare, input };
   }

@@ -62,7 +62,15 @@ it('HTTP 桥握手、按会话动态过滤、调用转发和重签', async () =>
     expect((await list()).some((t) => t.name.startsWith(name))).toBe(false);
     expect((await rpc('tools/call', params)).error.code).toBe(-32602);
     expect(callTool).toHaveBeenCalledTimes(2);
-    second = registerEngineMcp('test-session', opts);
+    profile.disabledTools = [];
+    second = registerEngineMcp('test-session', { ...opts, naming: 'bare' });
+    const bare = await (await post('tools/list', {}, second.token)).json() as Json;
+    expect(bare.result.tools.map((t: Json) => t.name)).toEqual(expect.arrayContaining(['delegate', 'ExitPlanMode']));
+    const double = { ...params, name: 'mcp_cosyee_' + name };
+    const invoke = async () => (await post('tools/call', double, second!.token)).json() as Promise<Json>;
+    expect((await invoke()).result.content[0].text).toBe('ok');
+    profile.disabledTools = [name];
+    expect((await invoke()).error.code).toBe(-32602);
     first.dispose();
     expect((await post('initialize')).status).toBe(401);
     expect((await post('initialize', {}, second.token)).status).toBe(200);

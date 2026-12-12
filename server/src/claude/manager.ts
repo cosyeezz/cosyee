@@ -88,7 +88,7 @@ import { agyCaps, createAgyEngine } from '../engine/agy/index.js';
 import { createPiEngine, piCapabilities } from '../engine/pi/index.js';
 import { resolveAgy } from '../delegate/agy.js';
 import { resolvePiInfo } from '../delegate/pi.js';
-import { agyModels, validateEngineConfig } from '../engine/validate.js';
+import { validateEngineConfig } from '../engine/validate.js';
 import { isEngineId } from '../engine/sessionEngines.js';
 import { cachePointToRequest, emitLedgerRequest } from '../ledger/collect/common.js';
 import { claudeCaps, type EngineModel, type EngineId, type MainEngine } from '../engine/types.js';
@@ -233,6 +233,7 @@ export interface ManagerOptions {
   /** 会话 → 主引擎绑定表；不传 = 全部按 claude */
   engines?: SessionEngines;
   engineAccount?: (engine: 'agy' | 'pi', account?: string) => { id: string; dir: string | null } | null;
+  agyModels?: (account?: string, refresh?: boolean) => Promise<EngineModel[]>;
   piModels?: (account?: string) => Promise<EngineModel[]>;
   /** 主会话消息队列持久化存储；不传时若 dots.stateDir 可用则自动创建 */
   queues?: QueueStore;
@@ -763,6 +764,7 @@ export class Manager {
   /** 主会话消息队列持久化存储 */
   private readonly queueStore?: QueueStore;
   private readonly engineAccount: ManagerOptions['engineAccount'];
+  private readonly agyModels: ManagerOptions['agyModels'];
   private readonly piModels: ManagerOptions['piModels'];
   private readonly hostCompact = new Set<string>();
   private readonly modelLists = new Map<string, EngineModel[]>();
@@ -909,6 +911,7 @@ export class Manager {
     this.cavemanLevel = opts.cavemanLevel;
     this.engines = opts.engines;
     this.engineAccount = opts.engineAccount;
+    this.agyModels = opts.agyModels;
     this.piModels = opts.piModels;
     this.queueStore = opts.queues ?? (opts.dots?.stateDir ? new QueueStore(opts.dots.stateDir) : undefined);
     this.promptStore = opts.prompts ?? (opts.dots?.stateDir ? new PromptStore(opts.dots.stateDir) : undefined);
@@ -3612,17 +3615,28 @@ export class Manager {
     return b && b.engine !== 'claude' ? this.engineAccount?.(b.engine, b.accountId) : this.accounts?.resolve(id);
   }
 
-  async engineList(account?: string) {
+  async engineList(account?: string, refresh = false) {
+    const agy = this.engineAccount?.('agy', account);
     const pi = this.engineAccount?.('pi', account);
-    const models = pi ? await this.piModels?.(pi.id).catch(() => []) ?? [] : [];
-    if (pi) this.modelLists.set(pi.id, models);
     const claudeId = account ?? this.accounts?.resolve('').id ?? DEFAULT_ID;
     const claudeModels = this.accountModels?.cliModels?.(claudeId);
     return Promise.all([
       { id: 'claude', name: 'Claude', caps: { ...claudeCaps, models: async () =>
         claudeModels?.map(m => ({ id: m.value, name: m.displayName, efforts: m.efforts })) ?? claudeCaps.models() } },
-      { id: 'agy', name: 'Agy', caps: agyCaps },
-      { id: 'pi', name: 'Pi', caps: { ...piCapabilities, models: async () => models } },
+      { id: 'agy', name: 'Agy', caps: { ...agyCaps, models: async () => {
+        if (!agy) return agyCaps.models();
+        const key = 'agy:' + agy.id;
+        const models = await this.agyModels?.(agy.id, refresh).catch(() => []);
+        if (models?.length) this.modelLists.set(key, models);
+        // 静态兜底仅供展示，不能用来拒绝账号可能支持的模型。
+        return this.modelLists.get(key) ?? agyCaps.models();
+      } } },
+      { id: 'pi', name: 'Pi', caps: { ...piCapabilities, models: async () => {
+        if (!pi) return [];
+        const models = await this.piModels?.(pi.id).catch(() => []) ?? [];
+        this.modelLists.set('pi:' + pi.id, models);
+        return models;
+      } } },
     ].map(async ({ id, name, caps: { models, ...caps } }) => ({ id, name, caps, models: await models() })));
   }
 
@@ -3641,7 +3655,7 @@ export class Manager {
         || this.profiles.isBound(id) || this.sessions?.locateSync?.(id))) throw new Error('不能更换已有会话引擎');
     const requestedAccount = draft ? accountId ?? old?.accountId : old?.accountId;
     const account = engine === 'claude' ? null : this.engineAccount?.(engine, requestedAccount);
-    validateEngineConfig(engine, config, engine === 'agy' ? agyModels : account ? this.modelLists.get(account.id)?.map(m => m.id) : undefined);
+    validateEngineConfig(engine, config, account ? this.modelLists.get(engine + ':' + account.id)?.map(m => m.id) : undefined);
     if (draft && engine !== 'claude') {
       if (!this.engines || (requestedAccount && !account) ||
           (old?.accountId && old.accountId !== account?.id && (old.nativeId || this.profiles.isBound(id)))) {
@@ -6213,7 +6227,7 @@ export class Manager {
     const engine = this.engineIdOf(id);
     if (engine !== 'claude') {
       if (!this.engineAccount?.(engine, target)) return { ok: false, error: '账号不存在', code: 404 };
-      const models = engine === 'agy' ? agyModels : this.modelLists.get(target)?.map(m => m.id);
+      const models = this.modelLists.get(engine + ':' + target)?.map(m => m.id);
       if (opts.model && models?.length && !models.includes(opts.model)) return { ok: false, error: '模型不可用', code: 400 };
     } else {
       if (!this.accounts) return { ok: false, error: '多账号未启用', code: 400 };

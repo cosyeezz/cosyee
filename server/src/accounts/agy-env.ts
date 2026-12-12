@@ -6,7 +6,7 @@ import path from 'node:path';
 import { tunedAllowList } from '@cosyee/shared';
 import { cleanEnv } from '../claude/bin.js';
 import { getDelegateTuning } from '../delegate/tuning.js';
-import { AGY_TOOL_GUARD_SCRIPT } from './agy-tool-guard-script.js';
+import { guardFunctions } from './agy-tool-guard-script.js';
 
 export const AGY_DELEGATE_AGENT_NAME = 'delegate';
 
@@ -152,9 +152,8 @@ export function ensureAgyToolGuard(
   const scriptDest = path.join(configDir, AGY_TOOL_GUARD_SCRIPT_NAME);
   const hooksFile = path.join(configDir, 'hooks.json');
   try {
-    const scriptContent = opts?.scriptSource ?? (
-      "if (process.env.COSYEE_AGY_MAIN_HOOK && process.env.COSYEE_SESSION_ID) { console.log('{}'); process.exit(0); }\n" +
-      AGY_TOOL_GUARD_SCRIPT);
+    prepareRegistry(geminiDir);
+    const scriptContent = opts?.scriptSource ?? hookScript(true);
     let writeScript = true;
     try {
       const st = fs.lstatSync(scriptDest);
@@ -226,21 +225,67 @@ export function agyLoginEnv(dir: string | null, base: NodeJS.ProcessEnv = proces
 }
 
 // 内嵌独立入口，源码运行和 server 单文件 bundle 用同一份，无需 tsx。
-const cli = `
-const url = process.env.COSYEE_AGY_MAIN_HOOK;
-if (process.argv.includes('--delegate-guard')) {
-  if (url && process.env.COSYEE_SESSION_ID) console.log('{}');
-  else await import('./cosyee-tool-guard.mjs');
-} else if (!url || !process.env.COSYEE_SESSION_ID) {
-  console.log('{}');
-} else {
+const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+const prepared = new Set<string>();
+
+// 每个目录首次使用时清理上次服务残留。委派会反复安装守卫，不能清掉活跃登记。
+function prepareRegistry(geminiDir: string) {
+  const dir = path.resolve(geminiDir, 'config', 'cosyee-main-hooks');
+  if (!prepared.has(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+    for (const file of fs.readdirSync(dir)) {
+      if (file.endsWith('.json') && uuid.test(file.slice(0, -5))) {
+        try { fs.unlinkSync(path.join(dir, file)); } catch { /* 残留不可删除 */ }
+      }
+    }
+    prepared.add(dir);
+  }
+  return dir;
+}
+
+export function registerAgyMainHook(geminiDir: string, conversationId: string, hook: { url: string; sessionId: string }) {
+  if (!uuid.test(conversationId)) return;
+  install(path.join(prepareRegistry(geminiDir), conversationId + '.json'), JSON.stringify(hook));
+}
+
+export function unregisterAgyMainHook(geminiDir: string, conversationId: string, url?: string) {
+  if (!uuid.test(conversationId)) return;
+  const file = path.join(geminiDir, 'config', 'cosyee-main-hooks', conversationId + '.json');
+  try {
+    // 换号时旧进程可能晚于新登记退出。
+    if (!url || JSON.parse(fs.readFileSync(file, 'utf8')).url === url) fs.unlinkSync(file);
+  } catch { /* 下次启动清理 */ }
+}
+
+function hookScript(guard: boolean) {
+  return `
+import { readFileSync } from 'node:fs';
+${guardFunctions}
+async function run() {
+  const guard = ${guard} || process.argv.includes('--delegate-guard');
+  let url = process.env.COSYEE_SESSION_ID && process.env.COSYEE_AGY_MAIN_HOOK;
+  if (guard && url) return {};
   let body = '';
   process.stdin.setEncoding('utf8');
   for await (const chunk of process.stdin) body += chunk;
+  const payload = JSON.parse(body);
+  const id = payload?.conversationId;
+  if (typeof id === 'string' && ${uuid}.test(id)) {
+    try {
+      const entry = JSON.parse(readFileSync('./cosyee-main-hooks/' + id + '.json', 'utf8'));
+      if (entry.sessionId && entry.url) url = entry.url;
+    } catch (e) {
+      if (e.code !== 'ENOENT') throw e;
+    }
+  }
+  if (guard) return url ? {} : decide(payload);
+  if (!url) return {};
   const res = await fetch(url, {method:'POST', body, redirect:'error', signal:AbortSignal.timeout(4000)});
-  console.log(res.ok ? await res.text() : '{}');
+  return res.ok ? await res.json() : {};
 }
+console.log(JSON.stringify(await run().catch(() => ({}))));
 `;
+}
 
 const search = 'view_file|read_file|list_dir|grep_search|find_by_name|search_web|run_command';
 const writes = 'replace_file_content|multi_replace_file_content|edit_file|write_file|write_to_file';
@@ -256,7 +301,7 @@ function install(file: string, content: string) {
 
 function installMainHooks(dir: string, file: string, config: Record<string, any>, entry: Record<string, any>) {
   const script = path.join(dir, 'cosyee-main.mjs');
-  install(script, cli);
+  install(script, hookScript(false));
   // 沿用委派层的 node 定位和 Windows cmd 引号约定。只包装仓库生成的守卫。
   const command = entry.PreToolUse[0].hooks[0].command.split(' ./')[0] + ' ./cosyee-main.mjs';
   const hooks = [{ type: 'command', command, timeout: 5 }];

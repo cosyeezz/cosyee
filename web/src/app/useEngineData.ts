@@ -36,17 +36,19 @@ export function useEngineAccounts(engine: EngineId, version = 0) {
 export function useEngineData(engine: EngineId, account: string | null, version: number) {
   const [data, setData] = useState<{ account?: string; engines: EngineInfo[] }>();
   const seq = useRef(0);
-  const piAccount = engine === 'pi' ? account ?? undefined : undefined;
-  const refresh = useCallback(async () => {
+  const modelAccount = account ?? undefined;
+  const load = useCallback(async (force: boolean) => {
     const request = ++seq.current;
-    const engines = await api.engines(piAccount);
-    if (seq.current === request) setData({ account: piAccount, engines });
-  }, [piAccount]);
+    const engines = await api.engines(modelAccount, force);
+    if (seq.current === request) setData({ account: modelAccount, engines });
+  }, [modelAccount]);
   useEffect(() => {
-    void refresh().catch(() => {});
+    if (engine === 'claude') return;
+    void load(false).catch(() => {});
     return () => { seq.current++; };
-  }, [refresh, version]);
+  }, [engine, load, version]);
+  const refresh = useCallback(() => load(true), [load]);
   const info = data?.engines.find((e) => e.id === engine);
-  const models = useMemo(() => engineModels(data?.account === piAccount ? info : undefined), [data, piAccount, info]);
+  const models = useMemo(() => engineModels(data?.account === modelAccount ? info : undefined), [data, modelAccount, info]);
   return { models, caps: info?.caps, refresh };
 }

@@ -1,3 +1,4 @@
+import { bareToolName } from './toolNames.js';
 import { randomBytes } from 'node:crypto';
 import type { ToolProfile } from '@cosyee/shared';
 import { listAgents } from '../../delegate/agents.js';
@@ -9,6 +10,7 @@ import type { SkillScope } from '../../systemPrompt/assemble.js';
 import { kitTools, type KitCardHost } from './tools.js';
 
 export interface EngineMcpOptions extends Omit<ConstructorParameters<typeof CosyeeMcp>[0], 'agents'> {
+  naming?: 'cc' | 'bare';
   profile: () => Pick<ToolProfile, 'disabledTools' | 'disabledAgents'>;
   host: KitCardHost;
   immediate: boolean;
@@ -16,7 +18,7 @@ export interface EngineMcpOptions extends Omit<ConstructorParameters<typeof Cosy
   skills?: () => SkillScope;
 }
 
-const tokens = new Map<string, { sessionId: string; delegates: string[]; profile: EngineMcpOptions['profile'] }>();
+const tokens = new Map<string, { sessionId: string; delegates: string[]; naming: 'cc' | 'bare'; profile: EngineMcpOptions['profile'] }>();
 const sessions = new Map<string, () => void>();
 
 export function registerEngineMcp(sessionId: string, opts: EngineMcpOptions) {
@@ -41,7 +43,7 @@ export function registerEngineMcp(sessionId: string, opts: EngineMcpOptions) {
   };
   sessions.set(sessionId, dispose);
   const delegates: string[] = [];
-  tokens.set(token, { sessionId, delegates, profile: opts.profile });
+  tokens.set(token, { sessionId, delegates, naming: opts.naming ?? 'cc', profile: opts.profile });
   return {
     token, dispose,
     delegateStart: (id: string) => delegates.push(id),
@@ -82,14 +84,14 @@ export async function engineRpc(token: string, read: () => Promise<Json>) {
     const list = await handler.handle(msg);
     const tools = list.result.tools
       .filter((t: Json) => allowed(t.name, profile.disabledTools))
-      .map((t: Json) => ({ ...t, name: kitNames.has(t.name) ? t.name : prefix + t.name }));
+      .map((t: Json) => ({ ...t, name: session.naming === 'bare' || kitNames.has(t.name) ? t.name : prefix + t.name }));
     return { status: 200, body: { jsonrpc: '2.0', id, result: { tools } } };
   }
 
   // 直接调用也检查实时权限，不能依赖客户端刷新工具清单。
   const requested = msg.params?.name;
   if (typeof requested !== 'string') return error(-32602, 'Invalid tool name');
-  const name = requested.startsWith(prefix) ? requested.slice(prefix.length) : requested;
+  const name = bareToolName(requested);
   if (!allowed(name, profile.disabledTools)) return error(-32602, 'Unknown tool');
   const agent = msg.params.arguments?.agent;
   if (name === 'delegate' && typeof agent === 'string' &&

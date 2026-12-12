@@ -2,7 +2,7 @@ import type { SessionConfig } from '@cosyee/shared';
 import { validateConfig } from '../claude/runner.js';
 import type { EngineId } from './types.js';
 
-export const agyModels = ['gemini-4-hydrogen-low', 'gemini-4-neon-low'];
+export const agyModels = ['gemini-4-hydrogen-low'];
 
 /** 按引擎校验会话配置：claude 沿用 validateConfig；其他引擎的 model 来自引擎自己的模型表，模型表不可用时只查形状 */
 export function validateEngineConfig(engine: EngineId, c: SessionConfig, models?: readonly string[]): void {

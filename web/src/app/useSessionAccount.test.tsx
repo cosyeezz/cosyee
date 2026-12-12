@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type { AccountList, PriceTable, SessionSummary, StopInfo } from '@cosyee/shared';
+import { useEngineData } from './useEngineData';
 import { useSessionAccount, type UseSessionAccountArgs } from './useSessionAccount';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -77,6 +78,27 @@ afterEach(() => {
   document.body.innerHTML = '';
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+});
+
+it('Agy 模型按账号加载，手动刷新才带 refresh 参数', async () => {
+  const fetcher = vi.fn(async (url: string) => Response.json([{ id: 'agy', models: [
+    { id: url.includes('refresh=1') ? 'new-high' : 'old-low', name: 'Model' },
+  ] }]));
+  vi.stubGlobal('fetch', fetcher);
+  let data!: ReturnType<typeof useEngineData>;
+  function Probe({ account }: { account: string }) {
+    data = useEngineData('agy', account, 0);
+    return null;
+  }
+  root = createRoot(document.createElement('div'));
+  await act(async () => root!.render(<Probe account="a1" />));
+  expect(data.models[0]?.value).toBe('old-low');
+  await act(async () => root!.render(<Probe account="a2" />));
+  await act(async () => data.refresh());
+  expect(data.models[0]?.value).toBe('new-high');
+  expect(fetcher.mock.calls.map(([url]) => url.slice(url.indexOf('/api/')))).toEqual([
+    '/api/engines?account=a1', '/api/engines?account=a2', '/api/engines?account=a2&refresh=1',
+  ]);
 });
 
 it('从 Claude 会话打开 Pi 换号框，按目标账号加载模型，空表不显示 Claude 选项', async () => {

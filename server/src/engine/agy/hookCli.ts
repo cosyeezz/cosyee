@@ -6,8 +6,8 @@ import { SearchStreak } from '../../claude/searchStreak.js';
 import { searchStreakReminder } from '../../delegate/texts.js';
 
 export function denyNative(name: string) {
-  if (/^(invoke|define)_subagent$/.test(name)) return 'Use mcp__cosyee__delegate instead.';
-  if (/^(exit_plan_mode|enter_plan_mode|submit_plan)$/.test(name)) return 'Submit your plan via the Cosyee ExitPlanMode tool.';
+  if (/^(invoke|define)_subagent$/.test(name)) return 'Use mcp_cosyee_delegate instead.';
+  if (/^(exit_plan_mode|enter_plan_mode|submit_plan)$/.test(name)) return 'Submit your plan via the mcp_cosyee_ExitPlanMode tool.';
 }
 
 export class MainHooks {

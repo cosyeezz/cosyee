@@ -105,6 +105,8 @@ import { CollabExecutor } from './collab/executor.js';
 import { Mailbox } from './collab/mailbox.js';
 import { CollabPeers } from './collab/peers.js';
 import { SessionMessenger } from './collab/sessionMsg.js';
+import { resolveAgy } from './delegate/agy.js';
+import type { AvailableModel } from './delegate/models.js';
 import { AgyCli } from './delegate/agyCli.js';
 import { DelegateRecorder } from './delegate/record.js';
 import { delegateQuota } from './delegate/quota.js';
@@ -874,6 +876,21 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     engineAccount: (engine, id) => (engine === 'agy'
       ? id ? agyAccounts?.accountFor(id) : agyAccounts?.activeAccount()
       : id ? piAccounts?.accountFor(id) : piAccounts?.active()) ?? null,
+    agyModels: async (id, refresh) => {
+      const account = id ? agyAccounts?.accountFor(id) : agyAccounts?.activeAccount();
+      const binPath = resolveAgy();
+      if (!account || !binPath) return [];
+      if (refresh || !acpPool.cachedModels(binPath, account.id)) {
+        // 进程启动也计入等待上限，超时后停止后续临时会话重试。
+        const signal = AbortSignal.timeout(10_000);
+        await Promise.race([
+          acpPool.models({ binPath, account, cwd: cosyeeHome(), refresh, signal }),
+          new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true })),
+        ]);
+      }
+      const available = acpPool.cachedRawModels(binPath, account.id) as AvailableModel[] | undefined;
+      return (available ?? []).map(m => ({ ...m, efforts: ['low', 'medium', 'high', 'xhigh'] }));
+    },
     piModels: async id => {
       const acc = id ? piAccounts?.accountFor(id) : piAccounts?.active();
       if (!acc) return [];

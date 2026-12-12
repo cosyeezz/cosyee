@@ -1,12 +1,12 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { EventEmitter, once } from 'node:events';
 import { createAgyEngine, type AgyEngine } from './index.js';
-import { ensureAgyToolGuard } from '../../accounts/agy-env.js';
+import { ensureAgyToolGuard, registerAgyMainHook, unregisterAgyMainHook } from '../../accounts/agy-env.js';
 import { TranscriptStore } from '../kit/transcript.js';
 import { engineRpc } from '../kit/mcpBridge.js';
 import type { TurnEndInfo } from '../../claude/runner.js';
@@ -64,12 +64,17 @@ afterEach(async () => {
   }
 });
 
-it.each([undefined, 'native'])('streams and persists with native id %s', async native => {
+const sid = 'ec33ebf9-0cba-4100-8142-c61503f6c587';
+const registration = () => path.join(root, 'config', 'cosyee-main-hooks', sid + '.json');
+
+it.each([undefined, sid])('streams and persists with native id %s', async native => {
   const f = setup(native);
   engine.send('hello', config, 'user');
   await f.done();
   const wire = rows();
   expect(wire[0]).toMatchObject({ argv: ['acp', '--gemini-dir', root, '--app-data-dir', 'acc'], sid: 'local', caller: 'browser' });
+  expect(wire.find(m => m.method === 'session/prompt')).toMatchObject({ conversationId: sid, registered: true });
+  expect(JSON.parse(readFileSync(registration(), 'utf8'))).toEqual({ url: wire[0].hook, sessionId: 'local' });
   expect(wire[1].params.clientCapabilities.elicitation.form).toBe(true);
   expect(wire[2].method).toBe(native ? 'session/load' : 'session/new');
   expect(wire[2].params._meta.antigravity).toMatchObject({ eagerMcpServers: ['cosyee'], systemPrompt: { append: expect.any(String) } });
@@ -208,17 +213,25 @@ it('installs scoped hooks, preserves delegate guard and deduplicates reminders',
   expect(hooks.other.enabled).toBe(true);
   expect(hooks.cosyeeMain.PreInvocation[0].type).toBe('command');
   expect(hooks.cosyeeMain.PreToolUse[0].hooks[0].command).toContain('cosyee-main.mjs');
-  const run = async (name: string, event = 'PreToolUse', main = true, guard = false) => {
-    const child = spawn(process.execPath, [path.join(dir, 'cosyee-main.mjs'), ...(guard ? ['--delegate-guard', '--allow=read_file'] : [])], {
-      cwd: dir, env: { ...process.env, COSYEE_SESSION_ID: 'local', COSYEE_AGY_MAIN_HOOK: main ? rows()[0].hook : '' },
+  expect(new RegExp(hooks.cosyeeMain.PreToolUse[0].matcher).test('mcp_cosyee_ExitPlanMode')).toBe(true);
+  const run = async (name: string, event = 'PreToolUse', main = true, guard = false, raw?: string) => {
+    const script = guard ? 'cosyee-tool-guard.mjs' : 'cosyee-main.mjs';
+    const child = spawn(process.execPath, [path.join(dir, script), '--allow=read_file'], {
+      cwd: dir, env: { ...process.env, COSYEE_SESSION_ID: '', COSYEE_AGY_MAIN_HOOK: '' },
     });
     let out = '';
     child.stdout.on('data', chunk => out += chunk);
-    child.stdin.end(JSON.stringify({ hookEventName: event, toolCall: { name }, toolResult: 'old' }));
-    await once(child, 'close');
+    child.stdin.end(raw ?? JSON.stringify({ conversationId: main ? sid : '00000000-0000-0000-0000-000000000000',
+      hookEventName: event, toolCall: { id: 't', name, args: {} }, toolResult: 'old' }));
+    expect((await once(child, 'close'))[0]).toBe(0);
     return JSON.parse(out);
   };
-  expect(await run('invoke_subagent')).toMatchObject({ decision: 'deny', reason: expect.stringContaining('mcp__cosyee__delegate') });
+  expect(await run('invoke_subagent')).toMatchObject({ decision: 'deny', reason: expect.stringContaining('mcp_cosyee_delegate') });
+  expect(await run('mcp_cosyee_ExitPlanMode')).toEqual({});
+  expect(await run('read_file', 'PreToolUse', false, true)).toEqual({ decision: 'allow' });
+  for (const raw of ['{', '{}', '{"conversationId":"../bad"}']) {
+    expect(await run('', 'PreToolUse', true, false, raw)).toEqual({});
+  }
   expect(await run('exit_plan_mode')).toMatchObject({ decision: 'deny', reason: expect.stringContaining('ExitPlanMode') });
   expect(await run('invoke_subagent', 'PreToolUse', false)).toEqual({});
   expect(await run('ask_question', 'PreToolUse', false, true)).toMatchObject({ decision: 'deny' });
@@ -228,4 +241,70 @@ it('installs scoped hooks, preserves delegate guard and deduplicates reminders',
   await run('read_file', 'PostToolUse');
   await run('read_file', 'PostToolUse');
   expect((await run('read_file', 'PostToolUse')).overwriteResult).toContain('old\n');
+  const saved = readFileSync(registration(), 'utf8');
+  writeFileSync(registration(), '{');
+  expect(await run('invoke_subagent')).toEqual({});
+  writeFileSync(registration(), saved);
+  const exited = once(lifecycle, 'exit');
+  engine.killSync();
+  await exited;
+  expect(existsSync(registration())).toBe(false);
+  writeFileSync(registration(), saved);
+  expect(await run('invoke_subagent')).toEqual({});
 }, 15000);
+
+it.each([true, false])('keeps the actual model after set_model rejection (startup=%s)', async startup => {
+  const f = setup();
+  const bad = { ...config, model: 'unavailable' };
+  if (startup) engine.send('hello', bad);
+  else {
+    engine.send('hello', config);
+    await f.done();
+    const settings = once(lifecycle, 'settings');
+    engine.setConfig(bad);
+    expect(engine.config.model).toBe(config.model);
+    await settings;
+  }
+  await f.done();
+  expect(f.onStatus).toHaveBeenCalledWith(expect.any(String), '切换模型失败: Unknown model ID');
+  expect(f.onSettings).toHaveBeenLastCalledWith(config);
+  expect(engine.config.model).toBe(config.model);
+  engine.send('again', engine.config);
+  await f.done(2);
+  expect(f.events().at(-1)).toMatchObject({ type: 'result', result: 'answer' });
+  expect(rows().filter(m => m.params?.modelId === 'unavailable')).toHaveLength(1);
+});
+
+it('cleans stale registrations once and preserves a replacement on late exit', () => {
+  setup();
+  mkdirSync(path.dirname(registration()), { recursive: true });
+  writeFileSync(registration(), '{}');
+  ensureAgyToolGuard(root);
+  expect(existsSync(registration())).toBe(false);
+  const entry = { url: 'http://127.0.0.1:1/new', sessionId: 'local' };
+  registerAgyMainHook(root, '../bad', entry);
+  expect(existsSync(path.join(root, 'config', 'bad.json'))).toBe(false);
+  registerAgyMainHook(root, sid, entry);
+  ensureAgyToolGuard(root);
+  unregisterAgyMainHook(root, sid, 'http://127.0.0.1:1/old');
+  expect(JSON.parse(readFileSync(registration(), 'utf8'))).toEqual(entry);
+  unregisterAgyMainHook(root, sid);
+  expect(existsSync(registration())).toBe(false);
+});
+
+it('retains successful settings and retries only rejected mode and effort', async () => {
+  const f = setup();
+  engine.send('hello', config);
+  await f.done();
+  await engine['proc']!.call('test/rejectOnce', { methods: ['session/set_mode', 'session/set_config_option'] });
+  const next = { model: 'other', effort: 'high', permissionMode: 'plan' } as const;
+  const settings = once(lifecycle, 'settings');
+  engine.setConfig(next);
+  await settings;
+  expect(engine.config).toMatchObject({ model: 'other', permissionMode: 'auto', effort: 'low' });
+  expect(f.onSettings).toHaveBeenLastCalledWith({ model: 'other', effort: 'low' });
+  engine.send('retry', next);
+  await f.done(2);
+  expect(engine.config).toMatchObject(next);
+  expect(rows().slice(-3).map(m => m.method)).toEqual(['session/set_mode', 'session/set_config_option', 'session/prompt']);
+});

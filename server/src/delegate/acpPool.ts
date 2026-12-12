@@ -1159,6 +1159,11 @@ export class AcpPool {
     return this.modelCache.get(this.modelKeyOf(binPath, accountId))?.list ?? null;
   }
 
+  /** 主会话需要 flavor 解析后未分组的完整模型 id。 */
+  cachedRawModels(binPath: string, accountId: string): unknown {
+    return this.modelCache.get(this.modelKeyOf(binPath, accountId))?.raw;
+  }
+
   /** 读取可用模型；没有缓存（或要求刷新）时在 cwd 的进程上开一个临时会话读取 */
   async models(o: AcpModelsOptions): Promise<DelegateModelList> {
     const binPath = this.requireBinPath(o);

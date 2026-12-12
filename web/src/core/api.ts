@@ -225,8 +225,12 @@ export interface EngineInfo {
 }
 
 export const api = {
-  engines: (account?: string) =>
-    req<EngineInfo[]>('GET', '/api/engines' + (account ? '?account=' + encodeURIComponent(account) : '')),
+  engines: (account?: string, refresh = false) => {
+    const params = new URLSearchParams();
+    if (account) params.set('account', account);
+    if (refresh) params.set('refresh', '1');
+    return req<EngineInfo[]>('GET', '/api/engines' + (params.size ? '?' + params : ''));
+  },
   bootstrap: () => req<Bootstrap>('GET', '/api/bootstrap'),
   /** 语音：模型状态 / 触发下载 / 朗读准备 / 音频地址 / 识别 */
   speechStatus: () => req<SpeechStatus>('GET', '/api/speech/status'),

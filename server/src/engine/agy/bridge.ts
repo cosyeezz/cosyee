@@ -37,6 +37,7 @@ export function bridge(core: EngineCore, init: RunnerInit, jobs: DelegateJobs, d
   }));
   const names = visibleSkills(skills()).map(s => s.name);
   const registration = registerEngineMcp(core.sessionId, {
+    naming: 'bare',
     immediate: true, jobs, skills, intentTools: true,
     profile: () => ({ disabledTools: deny(), disabledAgents: { delegate: [...scope().disabled], native: [] } }),
     host: {

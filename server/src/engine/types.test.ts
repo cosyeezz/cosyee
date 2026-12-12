@@ -20,6 +20,11 @@ describe('claudeCaps', () => {
 });
 
 describe('validateEngineConfig', () => {
+  it('agy 按完整 id 匹配账号模型', () => {
+    const config = { model: 'gemini-4-hydrogen-high', effort: 'low' } as const;
+    expect(() => validateEngineConfig('agy', config, [config.model])).not.toThrow();
+    expect(() => validateEngineConfig('agy', config, ['gemini-4-hydrogen-low'])).toThrow('model');
+  });
   it('claude 沿用 validateConfig', () => {
     expect(() => validateEngineConfig('claude', { model: 'sonnet', effort: 'max' })).not.toThrow();
     expect(() => validateEngineConfig('claude', { model: 'bad model', effort: 'low' })).toThrow('model');

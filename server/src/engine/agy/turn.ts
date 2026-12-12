@@ -45,6 +45,10 @@ export class Turn {
     this.adapter = new AgyUsageAdapter({ sessionId, model });
   }
 
+  setModel(model: string) {
+    this.adapter.setModel(model);
+  }
+
   private usage(u: Json) {
     this.emit({
       type: 'usage', contextUsed: this.used, contextWindow: this.size, input: u.inputTokens ?? 0,

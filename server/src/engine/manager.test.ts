@@ -21,6 +21,7 @@ const id = '22222222-2222-4222-8222-222222222222';
 let root: string;
 let engines: SessionEngines;
 let manager: Manager;
+const agyModels = vi.fn<() => Promise<{ id: string; name: string }[]>>();
 const config = { model: 'gemini-4-neon-low', effort: 'high' } as const;
 
 beforeEach(() => {
@@ -29,7 +30,9 @@ beforeEach(() => {
   vi.stubEnv('CLAUDE_CONFIG_DIR', path.join(root, 'claude'));
   engines = new SessionEngines();
   const dots = new DotState(new StateStore(path.join(root, 'state.json')));
+  agyModels.mockReset().mockResolvedValue([]);
   manager = new Manager({
+    agyModels,
     engines, dots, sessions: new Sessions(dots),
     engineAccount: (_engine: string, account = 'a') => ({ id: account, dir: path.join(root, account) }),
     piModels: async () => [{ id: 'provider/model', name: 'Model' }],
@@ -84,6 +87,29 @@ it.each(['agy', 'pi'] as const)('%s 排空停机后换号，以原生会话启�
 it('agy 额度映射到 UsageProvider 的窗口', () => {
   expect(parseAgyUsage({ command: { data: { groups: [{ buckets: [{ window: 'weekly', remaining_fraction: 0.25 }] }] } } }, 10))
     .toMatchObject({ at: 10, limits: [{ kind: 'weekly', percent: 75 }] });
+});
+
+it('Agy 按默认账号加载完整模型，刷新失败沿用同账号缓存，其他账号回退静态表', async () => {
+  const models = [{ id: 'gemini-4-hydrogen-high', name: 'High' }];
+  agyModels.mockResolvedValueOnce(models).mockRejectedValue(new Error('offline'));
+  const list = async (account?: string, refresh = false) =>
+    (await manager.engineList(account, refresh)).find(e => e.id === 'agy')!.models;
+  expect(await list()).toEqual(models);
+  expect(agyModels).toHaveBeenCalledWith('a', false);
+  expect(await list('a', true)).toEqual(models);
+  expect(agyModels).toHaveBeenCalledWith('a', true);
+  expect(await list('b')).toEqual([expect.objectContaining({ id: 'gemini-4-hydrogen-low' })]);
+  expect(() => manager.createDraft(id, root, { ...config, engine: 'agy' }, 'b')).not.toThrow();
+  expect(manager.validateAccountSwitch(id, 'a', { model: config.model })).toMatchObject({ ok: false, code: 400 });
+});
+
+it('Agy 草稿只接受账号动态列表内的模型', async () => {
+  const model = 'gemini-4-hydrogen-high';
+  agyModels.mockResolvedValue([{ id: model, name: 'High' }]);
+  await manager.engineList('a');
+  expect(() => manager.createDraft(id, root, { ...config, engine: 'agy' }, 'a')).toThrow('model');
+  manager.createDraft(id, root, { ...config, engine: 'agy', model }, 'a');
+  expect(engines.get(id)).toEqual({ engine: 'agy', accountId: 'a' });
 });
 
 it('Pi 按账号模型表校验，拒绝表外模型', async () => {

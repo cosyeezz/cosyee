@@ -37,7 +37,7 @@ export interface EngineDriver {
   /** 两端就绪后调用 core.flushSteers() 重试。缺省保留到下一轮。 */
   canSteer?(): boolean;
   /** agy set_mode / pi 扩展切模式，驱动负责与随后投递的消息保序。 */
-  setConfig?(config: SessionConfig): void;
+  setConfig?(config: SessionConfig): void | 'pending';
 }
 
 export interface EngineCoreInit {
@@ -75,7 +75,7 @@ export class EngineCore {
   private readonly now: () => number;
   private readonly queueStore?: QueueStore;
   private readonly promptStore?: PromptStore;
-  private applied: SessionConfig;
+  protected applied: SessionConfig;
   private _status: RunStatus = 'idle';
   private _phase: InflightPhase | null = null;
   private _phaseToolUseId?: string;
@@ -190,8 +190,10 @@ export class EngineCore {
 
   setConfig(config: SessionConfig): void {
     validateEngineConfig(this.init.engine, config);
-    this.init.driver.setConfig?.({ ...config });
-    this.applied = { ...config };
+    // 批准计划后会同步构造后续消息，需立即带上 auto。模型与思考档等驱动确认。
+    if (this.init.driver.setConfig?.({ ...config }) === 'pending') {
+      this.applied = { ...this.applied, permissionMode: config.permissionMode };
+    } else this.applied = { ...config };
   }
 
   snapshot(): { status: RunStatus; events: unknown[] } {

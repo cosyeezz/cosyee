@@ -97,7 +97,7 @@ describe('REST', () => {
     const post = (url: string, body: unknown) => fetch(base + url, {
       method: 'POST', headers: { ...auth, 'content-type': 'application/json' }, body: JSON.stringify(body),
     });
-    const config = { model: 'gemini-4-neon-low', effort: 'high' };
+    const config = { model: 'gemini-4-hydrogen-low', effort: 'high' };
     const cwd = path.join(tmp, 'ws1');
     const created = await post('/api/sessions', { cwd, engine: 'agy', config });
     expect(created.status).toBe(200);
@@ -105,7 +105,7 @@ describe('REST', () => {
     const bindings = JSON.parse(fs.readFileSync(path.join(tmp, 'home', 'session-engines.json'), 'utf8'));
     expect(bindings[sessionId].engine).toBe('agy');
     expect((await post('/api/sessions/' + sessionId + '/rewind', { cwd, targetId: sessionId, config })).status).toBe(400);
-    expect((await post('/api/sessions', { cwd, engine: 'agy', config: { ...config, model: 'unknown' } })).status).toBe(400);
+    expect((await post('/api/sessions', { cwd, engine: 'agy', config: { ...config, model: '' } })).status).toBe(400);
   });
 
   it('GET /api/engines 返回可序列化能力和模型', async () => {
@@ -113,7 +113,7 @@ describe('REST', () => {
     expect(res.status).toBe(200);
     expect(await res.json()).toMatchObject([
       { id: 'claude', caps: { rewind: 'native' } },
-      { id: 'agy', caps: { rewind: false, compact: 'host' }, models: expect.arrayContaining([expect.objectContaining({ id: 'gemini-4-neon-low' })]) },
+      { id: 'agy', caps: { rewind: false, compact: 'host' }, models: expect.arrayContaining([expect.objectContaining({ id: expect.any(String) })]) },
       { id: 'pi', caps: { rewind: 'fork' } },
     ]);
   });
