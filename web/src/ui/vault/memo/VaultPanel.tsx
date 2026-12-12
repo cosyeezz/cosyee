@@ -98,8 +98,14 @@ export function VaultPanel({
   }, [open, client]);
 
   useEffect(() => {
-    if (focusItemId) setSelectedId(focusItemId);
-  }, [focusItemId, items, setSelectedId]);
+    if (!open || !focusItemId) return;
+    setTab(initialTab);
+    setView('detail');
+    setActiveTag(null);
+    setInput('');
+    setQuery('');
+    setSelectedId(focusItemId);
+  }, [open, focusItemId, initialTab, setQuery, setSelectedId]);
 
   // 本地搜索防抖；AI 搜索回车才提交（每次提交都会调一次模型）
   useEffect(() => {

@@ -2,7 +2,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import type { TwoFaClient } from '../../core/twofa/store';
+import { defaultVaultMemoClient, VaultLockedError } from '../../core/vault/memoClient';
+import { useTwoFaStore, type TwoFaClient } from '../../core/twofa/store';
 import type { TwoFaData } from '../../core/twofa/types';
 import TwoFactorPanel from './TwoFactorPanel';
 import { GroupNameModal } from './TwoFactorMenus';
@@ -43,7 +44,7 @@ const EMPTY_DATA: TwoFaData = {
 
 function makeClient(): TwoFaClient {
   return {
-    getAll: vi.fn(async () => EMPTY_DATA),
+    getData: vi.fn(async () => EMPTY_DATA),
     createEntry: vi.fn(),
     updateEntry: vi.fn(),
     deleteEntry: vi.fn(),
@@ -59,6 +60,53 @@ function makeClient(): TwoFaClient {
     syncNow: vi.fn(),
   } as unknown as TwoFaClient;
 }
+
+describe('2FA 保险箱解锁', () => {
+  afterEach(() => { vi.restoreAllMocks(); });
+
+  it.each([true, false])('取消后可重新解锁并加载，embedded=%s', async (embedded) => {
+    const client = makeClient();
+    vi.mocked(client.getData).mockRejectedValueOnce(new VaultLockedError());
+    vi.spyOn(defaultVaultMemoClient, 'unlock').mockResolvedValue({ token: 'ok', expiresAt: 123 });
+    mount(<TwoFactorPanel open embedded={embedded} onClose={vi.fn()} client={client} />);
+    await flush();
+    const button = (text: string) => [...document.querySelectorAll('button')].find(b => b.textContent === text)!;
+    expect(document.body.textContent).toContain('解锁保险箱');
+    act(() => button('取消').click());
+    await flush();
+    expect(document.body.textContent).toContain('保险箱已锁定');
+    act(() => button('解锁').click());
+    const input = document.querySelector<HTMLInputElement>('input[type="password"]')!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, 'secret');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => { input.form!.requestSubmit(); });
+    expect(defaultVaultMemoClient.unlock).toHaveBeenCalledWith('secret');
+    expect(document.body.textContent).not.toContain('保险箱已锁定');
+    expect(vi.mocked(client.getData).mock.calls.length).toBeGreaterThan(1);
+  });
+
+  it('解锁成功后重试原删除操作', async () => {
+    const client = makeClient();
+    vi.mocked(client.deleteEntry).mockRejectedValueOnce(new VaultLockedError()).mockResolvedValue({ ok: true });
+    let store!: ReturnType<typeof useTwoFaStore>;
+    function Probe() {
+      store = useTwoFaStore({ open: true, client, subscribeSocket: false });
+      return null;
+    }
+    mount(<Probe />);
+    await flush();
+    const result = store.deleteEntry('id', 3);
+    await flush();
+    expect(store.asking).toBe(true);
+    await act(async () => {
+      store.finishUnlock(true);
+      await result;
+    });
+    expect(vi.mocked(client.deleteEntry).mock.calls).toEqual([['id', 3], ['id', 3]]);
+  });
+});
 
 describe('TwoFactorMenus / TwoFactorPanel 子弹窗 Esc', () => {
   it('2FA 子弹窗打开时按 Esc 只关子弹窗，不关面板；再按 Esc 才关面板', async () => {

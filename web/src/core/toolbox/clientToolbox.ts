@@ -122,6 +122,7 @@ export function useClientToolbox(opts: ClientToolboxSyncOptions): boolean {
     enabled,
     registered,
     active.twofa,
+    active.vault,
     active.browser,
     active.checkin,
     active.tailnet,

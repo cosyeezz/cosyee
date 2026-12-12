@@ -54,7 +54,11 @@ import { ConversationView } from '../ui/flow/ConversationView';
 import type { SelectionSource } from '../ui/flow/SelectionToolbar';
 import { useTranslations } from '../ui/flow/translate/useTranslations';
 import { FlowSkeleton, useFlowSkeleton } from '../ui/flow/FlowSkeleton';
-import { BrowserCardContext, type BrowserCardActions } from '../ui/flow/browserCardContext';
+import { defaultVaultMemoClient } from '../core/vault/memoClient';
+import { openVaultDialog } from '../core/vault/store';
+import type { VaultCardActions } from '../ui/flow/VaultCard';
+import type { VaultTab } from '../ui/vault/memo/VaultPanel';
+import { VaultCardContext, BrowserCardContext, type BrowserCardActions } from '../ui/flow/browserCardContext';
 import { FlowMetaContext, defaultSkillLoader, type FlowMeta } from '../ui/flow/flowContext';
 import { flashToolElement, hasToolStep } from '../ui/flow/toolJump';
 import { DelegateContext, type DelegateActions } from '../ui/flow/delegateContext';
@@ -105,6 +109,7 @@ const FilesPanel = lazyRetry(() => import('../ui/transfer/FilesPanel'), 'files-p
 const AndroidPanel = lazyRetry(() => import('../ui/android/AndroidPanel'), 'android-panel');
 const MailPanel = lazyRetry(() => import('../ui/mail/MailPanel'), 'mail-panel');
 const AddressPanel = lazyRetry(() => import('../ui/address/AddressPanel'), 'address-panel');
+const VaultPanel = lazyRetry(() => import('../ui/vault/memo/VaultPanel').then((m) => ({ default: m.VaultPanel })), 'vault-panel');
 const TasksPanel = lazyRetry(() => import('../ui/tasks/TasksPanel'), 'tasks-panel');
 const DesignSystemPanel = lazyRetry(() => import('../ui/designSystem/DesignSystemPanel'), 'design-system-panel');
 import type { EntityTarget } from '../ui/preview/EntityPreview';
@@ -634,6 +639,9 @@ export function MainApp() {
   const [addressOpen, setAddressOpen] = useState(false);
   const [addressLoaded, setAddressLoaded] = useState(false);
 
+  const [vaultOpen, setVaultOpen] = useState(false);
+  const [vaultLoaded, setVaultLoaded] = useState(false);
+  const [vaultTarget, setVaultTarget] = useState<{ focusItemId?: string; tab?: VaultTab }>({});
   const [tasksOpen, setTasksOpen] = useState(false);
   const [tasksLoaded, setTasksLoaded] = useState(false);
 
@@ -652,6 +660,7 @@ export function MainApp() {
         setMailOpen(false);
         setAddressOpen(false);
         setTasksOpen(false);
+        setVaultOpen(false);
         setTailnetOpen(false);
         setCollabOpen(false);
         setFilesOpen(false);
@@ -671,6 +680,7 @@ export function MainApp() {
         setMailOpen(false);
         setAddressOpen(false);
         setTasksOpen(false);
+        setVaultOpen(false);
         setAndroidOpen(false);
         setTwoFaOpen(false);
         setTailnetOpen(false);
@@ -701,6 +711,7 @@ export function MainApp() {
         setCheckinOpen(false);
         setAddressOpen(false);
         setTasksOpen(false);
+        setVaultOpen(false);
         setTailnetOpen(false);
         setCollabOpen(false);
         setSpeechUsageOpen(false);
@@ -766,6 +777,7 @@ export function MainApp() {
         setCheckinOpen(false);
         setMailOpen(false);
         setTasksOpen(false);
+        setVaultOpen(false);
         setTailnetOpen(false);
         setCollabOpen(false);
         setSpeechUsageOpen(false);
@@ -777,9 +789,33 @@ export function MainApp() {
   }, []);
   const closeAddress = useCallback(() => setAddressOpen(false), []);
 
+  const openVault = useCallback((opts: { focusItemId?: string; tab?: VaultTab } = {}) => {
+    setVaultTarget(opts);
+    setTasksOpen(false);
+    setVaultLoaded(true);
+    setVaultOpen(true);
+    setToolboxOpen(false);
+    setAndroidOpen(false);
+    setTwoFaOpen(false);
+    setCheckinOpen(false);
+    setMailOpen(false);
+    setAddressOpen(false);
+    setTailnetOpen(false);
+    setCollabOpen(false);
+    setSpeechUsageOpen(false);
+    setFilesOpen(false);
+    setDesignOpen(false);
+  }, []);
+  const closeVault = useCallback(() => setVaultOpen(false), []);
+  const toggleVault = useCallback(() => {
+    if (vaultOpen) closeVault();
+    else openVault();
+  }, [vaultOpen, closeVault, openVault]);
+
   const openTasks = useCallback(() => {
     setTasksLoaded(true);
     setTasksOpen(true);
+    setVaultOpen(false);
     setToolboxOpen(false);
     setAndroidOpen(false);
     setTwoFaOpen(false);
@@ -810,6 +846,7 @@ export function MainApp() {
         setMailOpen(false);
         setAddressOpen(false);
         setTasksOpen(false);
+        setVaultOpen(false);
         setFilesOpen(false);
         setDesignOpen(false);
       }
@@ -847,6 +884,7 @@ export function MainApp() {
         setMailOpen(false);
         setAddressOpen(false);
         setTasksOpen(false);
+        setVaultOpen(false);
         setTailnetOpen(false);
         setSpeechUsageOpen(false);
         setFilesOpen(false);
@@ -873,6 +911,7 @@ export function MainApp() {
         setMailOpen(false);
         setAddressOpen(false);
         setTasksOpen(false);
+        setVaultOpen(false);
         setTailnetOpen(false);
         setCollabOpen(false);
         setFilesOpen(false);
@@ -933,6 +972,7 @@ export function MainApp() {
         setMailOpen(false);
         setAddressOpen(false);
         setTasksOpen(false);
+        setVaultOpen(false);
         setTailnetOpen(false);
         setCollabOpen(false);
         setDesignOpen(false);
@@ -966,6 +1006,7 @@ export function MainApp() {
         setMailOpen(false);
         setAddressOpen(false);
         setTasksOpen(false);
+        setVaultOpen(false);
         setTailnetOpen(false);
         setCollabOpen(false);
         setSpeechUsageOpen(false);
@@ -987,6 +1028,7 @@ export function MainApp() {
         setMailOpen(false);
         setAddressOpen(false);
         setTasksOpen(false);
+        setVaultOpen(false);
         setTailnetOpen(false);
         setCollabOpen(false);
         setSpeechUsageOpen(false);
@@ -1027,11 +1069,13 @@ export function MainApp() {
         toggleMail();
       } else if (id === 'address') {
         toggleAddress();
+      } else if (id === 'vault') {
+        toggleVault();
       } else if (id === 'tasks') {
         toggleTasks();
       }
     },
-    [toggleTwoFa, toggleCheckin, toggleTailnet, toggleSpeechUsage, toggleFiles, toggleDesign, toggleCollab, toggleAndroid, toggleMail, toggleAddress, toggleTasks],
+    [toggleTwoFa, toggleCheckin, toggleTailnet, toggleSpeechUsage, toggleFiles, toggleDesign, toggleCollab, toggleAndroid, toggleMail, toggleAddress, toggleVault, toggleTasks],
   );
 
   // 启动空闲后静默拉一次签到缓存状态，用于顶栏 / 工具箱上的未签警告点（不占首屏关键路径）
@@ -1077,9 +1121,9 @@ export function MainApp() {
   }, [serverAnchor]);
   useEffect(() => {
     if (toolboxOpen || twoFaOpen || checkinOpen || tailnetOpen || collabOpen ||
-        filesOpen || designOpen || androidOpen || speechUsageOpen || mailOpen || addressOpen || tasksOpen) closeServers();
+        filesOpen || designOpen || androidOpen || speechUsageOpen || mailOpen || addressOpen || vaultOpen || tasksOpen) closeServers();
   }, [toolboxOpen, twoFaOpen, checkinOpen, tailnetOpen, collabOpen, filesOpen,
-      designOpen, androidOpen, speechUsageOpen, mailOpen, addressOpen, tasksOpen, closeServers]);
+      designOpen, androidOpen, speechUsageOpen, mailOpen, addressOpen, vaultOpen, tasksOpen, closeServers]);
   const [hasTitlebar, setHasTitlebar] = useState(() => hasCosyeeTitlebar());
   // 工作台 / 管家：标题栏（或浏览器顶栏）派发 cosyee:mode，这里统一切换并回报 cosyee:mode-state
   const [mode, setMode] = useState<AppMode>(readMode);
@@ -1124,6 +1168,7 @@ export function MainApp() {
     window.addEventListener('cosyee:android', toggleAndroid);
     window.addEventListener('cosyee:mail', toggleMail);
     window.addEventListener('cosyee:address', toggleAddress);
+    window.addEventListener('cosyee:vault', toggleVault);
     window.addEventListener('cosyee:tasks', toggleTasks);
     window.addEventListener('cosyee:toolbox', toggleToolbox);
     const stopCompat = installTitlebarTwoFaCompat(setHasTitlebar, () => twoFaOpenRef.current);
@@ -1137,11 +1182,12 @@ export function MainApp() {
       window.removeEventListener('cosyee:android', toggleAndroid);
       window.removeEventListener('cosyee:mail', toggleMail);
       window.removeEventListener('cosyee:address', toggleAddress);
+      window.removeEventListener('cosyee:vault', toggleVault);
       window.removeEventListener('cosyee:tasks', toggleTasks);
       window.removeEventListener('cosyee:toolbox', toggleToolbox);
       stopCompat();
     };
-  }, [toggleTwoFa, toggleCheckin, toggleTailnet, toggleFiles, toggleDesign, toggleCollab, toggleAndroid, toggleMail, toggleAddress, toggleTasks, toggleToolbox]);
+  }, [toggleTwoFa, toggleCheckin, toggleTailnet, toggleFiles, toggleDesign, toggleCollab, toggleAndroid, toggleMail, toggleAddress, toggleVault, toggleTasks, toggleToolbox]);
   useEffect(() => {
     syncInjectedTitlebarState(twoFaOpen);
     window.dispatchEvent(new CustomEvent('cosyee:2fa-state', { detail: { open: twoFaOpen } }));
@@ -1168,6 +1214,9 @@ export function MainApp() {
     window.dispatchEvent(new CustomEvent('cosyee:address-state', { detail: { open: addressOpen } }));
   }, [addressOpen]);
   useEffect(() => {
+    window.dispatchEvent(new CustomEvent('cosyee:vault-state', { detail: { open: vaultOpen } }));
+  }, [vaultOpen]);
+  useEffect(() => {
     window.dispatchEvent(new CustomEvent('cosyee:tasks-state', { detail: { open: tasksOpen } }));
   }, [tasksOpen]);
   useEffect(() => {
@@ -1188,6 +1237,7 @@ export function MainApp() {
       android: androidOpen,
       mail: mailShown,
       address: addressOpen,
+      vault: vaultOpen,
       tasks: tasksOpen,
     },
     checkinDot,
@@ -3284,6 +3334,14 @@ export function MainApp() {
     }
     return m.size > 0 ? m : undefined;
   }, [view?.prompts]);
+  const vaultCardActions = useMemo<VaultCardActions>(() => ({
+    client: defaultVaultMemoClient,
+    sessionId: current?.id,
+    onOpen: (card) => openVault({
+      focusItemId: card.itemId,
+      tab: card.types.includes('note') && !card.types.includes('login') ? 'note' : 'login',
+    }),
+  }), [current?.id, openVault]);
   const browserCardActions = useMemo<BrowserCardActions>(() => {
     const failed = (e: unknown) => flash(errText(e));
     return {
@@ -3725,6 +3783,7 @@ export function MainApp() {
   return (
     <DrainContext.Provider value={drainState}>
     <FilesContext.Provider value={filesApi}>
+    <VaultCardContext.Provider value={vaultCardActions}>
     <BrowserCardContext.Provider value={browserCardActions}>
     <FlowMetaContext.Provider value={flowMeta}>
     <DelegateContext.Provider value={delegateActions}>
@@ -3905,6 +3964,20 @@ export function MainApp() {
               >
                 <Icon name="address" size={18} />
               </button>
+              ),
+              vault: (
+                <button
+                  key="vault"
+                  type="button"
+                  className="cz-shell__expand"
+                  onClick={toggleVault}
+                  title="保险箱"
+                  aria-label="保险箱"
+                  aria-haspopup="dialog"
+                  aria-pressed={vaultOpen}
+                >
+                  <Icon name="lock" size={18} />
+                </button>
               ),
               tasks: (
                 <button
@@ -4161,7 +4234,7 @@ export function MainApp() {
           speechDot={speechUsageDot}
           onSelectTool={handleSelectToolboxTool}
           checkinDot={checkinDot}
-          activeTool={tasksOpen ? 'tasks' : addressOpen ? 'address' : mailShown ? 'mail' : androidOpen ? 'android' : collabOpen ? 'collab' : designOpen ? 'design' : filesOpen ? 'files' : speechUsageOpen ? 'speech' : tailnetOpen ? 'tailnet' : checkinOpen ? 'checkin' : twoFaOpen ? 'twofa' : browserShown ? 'browser' : null}
+          activeTool={vaultOpen ? 'vault' : tasksOpen ? 'tasks' : addressOpen ? 'address' : mailShown ? 'mail' : androidOpen ? 'android' : collabOpen ? 'collab' : designOpen ? 'design' : filesOpen ? 'files' : speechUsageOpen ? 'speech' : tailnetOpen ? 'tailnet' : checkinOpen ? 'checkin' : twoFaOpen ? 'twofa' : browserShown ? 'browser' : null}
         />
       )}
       {twoFaLoaded && (
@@ -4225,6 +4298,12 @@ export function MainApp() {
           <AddressPanel open={addressOpen} onClose={closeAddress} />
         </Suspense>
       )}
+      {vaultLoaded && (
+        <Suspense fallback={null}>
+          <VaultPanel open={vaultOpen} onClose={closeVault} initialTab={vaultTarget.tab}
+            focusItemId={vaultTarget.focusItemId} onOpenSync={openVaultDialog} />
+        </Suspense>
+      )}
       {tasksLoaded && (
         <Suspense fallback={null}>
           <TasksPanel open={tasksOpen} onClose={closeTasks} sessions={taskSessions} onOpenSession={jumpToSession} />
@@ -4249,6 +4328,7 @@ export function MainApp() {
     </DelegateContext.Provider>
     </FlowMetaContext.Provider>
     </BrowserCardContext.Provider>
+    </VaultCardContext.Provider>
     </FilesContext.Provider>
     </DrainContext.Provider>
   );

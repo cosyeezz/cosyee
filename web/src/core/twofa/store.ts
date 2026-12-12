@@ -1,5 +1,6 @@
 // 2FA 数据层 hook：拉取 /api/2fa/data、订阅 WS 2fa.changed、处理乐观锁 409 冲突刷新。
 // 支持注入自定义 client（用于 ?dev=2fa 调试页和单测，不依赖真实服务端）。
+import { isVaultLockedError } from '../vault/memoClient';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, ApiError, socket } from '../api';
 import type {
@@ -90,12 +91,45 @@ export function useTwoFaStore({
   toastRef.current = onToast;
   const seqRef = useRef(0);
 
+  const [locked, setLocked] = useState(false);
+  const [asking, setAsking] = useState(false);
+  const pending = useRef<{ promise: Promise<boolean>; finish: (ok: boolean) => void } | null>(null);
+  const active = useRef(open);
+  useEffect(() => {
+    active.current = open;
+    if (!open) {
+      setLocked(false);
+      setAsking(false);
+    }
+    return () => {
+      active.current = false;
+      pending.current?.finish(false);
+      pending.current = null;
+    };
+  }, [open]);
+
+  const withUnlock = useCallback(async <T>(run: () => Promise<T>): Promise<T> => {
+    try {
+      return await run();
+    } catch (e) {
+      if (!active.current || !isVaultLockedError(e)) throw e;
+      if (!pending.current) {
+        let finish!: (ok: boolean) => void;
+        const promise = new Promise<boolean>((resolve) => { finish = resolve; });
+        pending.current = { promise, finish };
+        setAsking(true);
+      }
+      if (!await pending.current.promise || !active.current) throw e;
+      return run();
+    }
+  }, []);
+
   const refresh = useCallback(async (silent = false) => {
     const seq = ++seqRef.current;
     if (!silent) setLoading(true);
     setError(null);
     try {
-      const next = await clientRef.current.getData();
+      const next = await withUnlock(() => clientRef.current.getData());
       if (seq !== seqRef.current) return;
       setData(next);
       setLoaded(true);
@@ -106,17 +140,17 @@ export function useTwoFaStore({
     } finally {
       if (seq === seqRef.current) setLoading(false);
     }
-  }, []);
+  }, [withUnlock]);
 
   // 打开面板时拉取最新数据（已有缓存时静默刷新，不闪骨架）
   useEffect(() => {
-    if (!open) return;
+    if (!open || locked) return;
     void refresh(loaded);
-  }, [open, refresh, loaded]);
+  }, [open, refresh, loaded, locked]);
 
   // 订阅 WebSocket { t: '2fa.changed' } 与断线重连
   useEffect(() => {
-    if (!subscribeSocket) return;
+    if (!subscribeSocket || !open || locked) return;
     const offMsg = socket.on((m) => {
       const msg = m as { t?: string };
       if (msg && msg.t === '2fa.changed') {
@@ -130,7 +164,7 @@ export function useTwoFaStore({
       offMsg();
       offReconn();
     };
-  }, [subscribeSocket, refresh]);
+  }, [subscribeSocket, refresh, open, locked]);
 
   const handleMutationError = useCallback(
     (err: unknown, conflictIsRefresh = true): never => {
@@ -146,20 +180,20 @@ export function useTwoFaStore({
   const createEntry = useCallback(
     async (input: TwoFaCreateEntryInput) => {
       try {
-        const res = await clientRef.current.createEntry(input);
+        const res = await withUnlock(() => clientRef.current.createEntry(input));
         setData((prev) => ({ ...prev, entries: [...prev.entries, res.entry] }));
         return res.entry;
       } catch (e) {
         return handleMutationError(e, false);
       }
     },
-    [handleMutationError],
+    [withUnlock, handleMutationError],
   );
 
   const updateEntry = useCallback(
     async (id: string, input: TwoFaPatchEntryInput) => {
       try {
-        const res = await clientRef.current.updateEntry(id, input);
+        const res = await withUnlock(() => clientRef.current.updateEntry(id, input));
         setData((prev) => ({
           ...prev,
           entries: prev.entries.map((it) => (it.id === id ? res.entry : it)),
@@ -169,13 +203,13 @@ export function useTwoFaStore({
         return handleMutationError(e, true);
       }
     },
-    [handleMutationError],
+    [withUnlock, handleMutationError],
   );
 
   const deleteEntry = useCallback(
     async (id: string, version: number) => {
       try {
-        await clientRef.current.deleteEntry(id, version);
+        await withUnlock(() => clientRef.current.deleteEntry(id, version));
         setData((prev) => ({
           ...prev,
           entries: prev.entries.filter((it) => it.id !== id),
@@ -184,26 +218,26 @@ export function useTwoFaStore({
         handleMutationError(e, true);
       }
     },
-    [handleMutationError],
+    [withUnlock, handleMutationError],
   );
 
   const createGroup = useCallback(
     async (input: TwoFaCreateGroupInput) => {
       try {
-        const res = await clientRef.current.createGroup(input);
+        const res = await withUnlock(() => clientRef.current.createGroup(input));
         setData((prev) => ({ ...prev, groups: [...prev.groups, res.group] }));
         return res.group;
       } catch (e) {
         return handleMutationError(e, false);
       }
     },
-    [handleMutationError],
+    [withUnlock, handleMutationError],
   );
 
   const updateGroup = useCallback(
     async (id: string, input: TwoFaPatchGroupInput) => {
       try {
-        const res = await clientRef.current.updateGroup(id, input);
+        const res = await withUnlock(() => clientRef.current.updateGroup(id, input));
         setData((prev) => ({
           ...prev,
           groups: prev.groups.map((g) => (g.id === id ? res.group : g)),
@@ -213,38 +247,38 @@ export function useTwoFaStore({
         return handleMutationError(e, true);
       }
     },
-    [handleMutationError],
+    [withUnlock, handleMutationError],
   );
 
   const deleteGroup = useCallback(
     async (id: string, mode: TwoFaDeleteGroupMode, version: number) => {
       try {
-        await clientRef.current.deleteGroup(id, mode, version);
+        await withUnlock(() => clientRef.current.deleteGroup(id, mode, version));
         await refresh(true);
       } catch (e) {
         handleMutationError(e, true);
       }
     },
-    [handleMutationError, refresh],
+    [withUnlock, handleMutationError, refresh],
   );
 
   const createTag = useCallback(
     async (input: TwoFaCreateTagInput) => {
       try {
-        const res = await clientRef.current.createTag(input);
+        const res = await withUnlock(() => clientRef.current.createTag(input));
         setData((prev) => ({ ...prev, tags: [...prev.tags, res.tag] }));
         return res.tag;
       } catch (e) {
         return handleMutationError(e, false);
       }
     },
-    [handleMutationError],
+    [withUnlock, handleMutationError],
   );
 
   const updateTag = useCallback(
     async (id: string, input: TwoFaPatchTagInput) => {
       try {
-        const res = await clientRef.current.updateTag(id, input);
+        const res = await withUnlock(() => clientRef.current.updateTag(id, input));
         setData((prev) => ({
           ...prev,
           tags: prev.tags.map((t) => (t.id === id ? res.tag : t)),
@@ -254,24 +288,24 @@ export function useTwoFaStore({
         return handleMutationError(e, true);
       }
     },
-    [handleMutationError],
+    [withUnlock, handleMutationError],
   );
 
   const deleteTag = useCallback(
     async (id: string, version: number) => {
       try {
-        await clientRef.current.deleteTag(id, version);
+        await withUnlock(() => clientRef.current.deleteTag(id, version));
         await refresh(true);
       } catch (e) {
         handleMutationError(e, true);
       }
     },
-    [handleMutationError, refresh],
+    [withUnlock, handleMutationError, refresh],
   );
 
   const recordUsage = useCallback(async (id: string) => {
     try {
-      const res = await clientRef.current.recordUsage(id);
+      const res = await withUnlock(() => clientRef.current.recordUsage(id));
       setData((prev) => ({
         ...prev,
         usage: { ...prev.usage, [id]: res.usage },
@@ -279,37 +313,51 @@ export function useTwoFaStore({
     } catch {
       // 统计失败不影响复制主流程
     }
-  }, []);
+  }, [withUnlock]);
 
   const importText = useCallback(
     async (input: TwoFaImportInput) => {
-      const res = await clientRef.current.importText(input);
+      const res = await withUnlock(() => clientRef.current.importText(input));
       await refresh(true);
       return res;
     },
-    [refresh],
+    [withUnlock, refresh],
   );
 
   /** 解析待导入文本，不落库；失败直接抛给调用方展示 */
   const previewImport = useCallback(
-    (input: TwoFaImportPreviewInput) => clientRef.current.previewImport(input),
-    [],
+    (input: TwoFaImportPreviewInput) => withUnlock(() => clientRef.current.previewImport(input)),
+    [withUnlock],
   );
 
   const syncNow = useCallback(async () => {
     setSyncing(true);
     try {
-      const res = await clientRef.current.syncNow();
+      const res = await withUnlock(() => clientRef.current.syncNow());
       setData((prev) => ({ ...prev, sync: res.sync }));
       await refresh(true);
       return res.sync;
     } finally {
       setSyncing(false);
     }
-  }, [refresh]);
+  }, [withUnlock, refresh]);
 
   return {
     data,
+    locked,
+    asking,
+    askUnlock: () => setAsking(true),
+    finishUnlock: (ok: boolean) => {
+      setAsking(false);
+      setLocked(!ok);
+      if (!ok) {
+        seqRef.current++;
+        setData(EMPTY_DATA);
+        setLoaded(false);
+      }
+      pending.current?.finish(ok);
+      pending.current = null;
+    },
     loaded,
     loading,
     error,

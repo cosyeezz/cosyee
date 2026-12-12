@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { defaultVaultMemoClient, VaultLockedError } from './memoClient';
+import { api, ApiError } from '../api';
+import { defaultVaultMemoClient, isVaultLockedError, VaultLockedError } from './memoClient';
 
 function jsonResponse(body: unknown, status = 200) {
   return new Response(JSON.stringify(body), {
@@ -9,7 +10,30 @@ function jsonResponse(body: unknown, status = 200) {
 }
 
 describe('defaultVaultMemoClient', () => {
+  it('recognizes only vault lock errors', () => {
+    expect(isVaultLockedError(new VaultLockedError())).toBe(true);
+    expect(isVaultLockedError(new ApiError('', 403, { code: 'vault_locked' }))).toBe(true);
+    expect(isVaultLockedError(new ApiError('', 403, {}))).toBe(false);
+    expect(isVaultLockedError(new ApiError('', 401, { code: 'vault_locked' }))).toBe(false);
+  });
+
+  it('shares the unlock token only with scoped API requests', async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async () => jsonResponse({ token: 'shared' }));
+    vi.stubGlobal('fetch', fetchMock);
+    await defaultVaultMemoClient.unlock('secret');
+    await api.twoFaData();
+    await api.vaultStatus();
+    await api.mailRemoveAccount('test');
+    await api.mailAccounts();
+    await defaultVaultMemoClient.lock();
+    await api.twoFaData();
+    const tokens = fetchMock.mock.calls.map(([, init]) => new Headers(init?.headers).get('x-cosyee-vault-unlock'));
+    expect(tokens.slice(1, 5)).toEqual(['shared', 'shared', 'shared', null]);
+    expect(tokens[6]).toBeNull();
+  });
+
   afterEach(() => {
+    vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
 

@@ -13,6 +13,8 @@ import { createPortal } from 'react-dom';
 import type { MailAccount } from '@cosyee/shared';
 import { api } from '../../core/api';
 import { copyText } from '../../core/browser';
+import { defaultVaultMemoClient } from '../../core/vault/memoClient';
+import { UnlockDialog } from '../vault/memo/UnlockDialog';
 import { useTwoFaStore, type TwoFaClient } from '../../core/twofa/store';
 import { formatTotpCode, generateTotp } from '../../core/twofa/totp';
 import {
@@ -260,7 +262,7 @@ export default function TwoFactorPanel({
   const [createTagOpen, setCreateTagOpen] = useState(false);
   const [tagManagerOpen, setTagManagerOpen] = useState(false);
 
-  const hasSubOverlay =
+  const hasSubOverlay = store.asking ||
     manageOpen ||
     addOpen ||
     !!ctxTarget ||
@@ -980,8 +982,29 @@ export default function TwoFactorPanel({
   const noTags = store.data.tags.length === 0;
   const dragging = !!drag;
 
-  const tree = (
+  const unlockDialog = open && store.asking && (
+    <UnlockDialog client={defaultVaultMemoClient}
+      onUnlocked={() => store.finishUnlock(true)}
+      onCancel={() => {
+        setMode({ kind: 'list' });
+        store.finishUnlock(false);
+      }}
+    />
+  );
+  const tree = store.locked ? (
     <>
+      <div ref={panelRef} className={`cz-2fa-pop${embedded ? ' is-embedded' : ''}`}
+        role={embedded ? 'region' : 'dialog'} aria-label="动态验证码">
+        <div className="cz-2fa-empty">
+          <div className="cz-2fa-empty__title">保险箱已锁定</div>
+          <button type="button" className="cz-2fa-btn" onClick={store.askUnlock}>解锁</button>
+        </div>
+      </div>
+      {unlockDialog}
+    </>
+  ) : (
+    <>
+      {unlockDialog}
       <div
         ref={panelRef}
         className={`cz-2fa-pop${embedded ? ' is-embedded' : ''}${leaving ? ' is-leaving' : ''}${forceNarrow ? ' is-narrow' : ''}${dragging ? ' is-dragging' : ''}${dragging && (drag?.intoGroupId != null || drag?.crumbId !== undefined) ? ' is-into' : ''}`}
