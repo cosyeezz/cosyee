@@ -83,6 +83,8 @@ export interface MailClient {
   list(o: MailListQuery): Promise<MailListResponse>;
   message(id: string): Promise<MailMessage>;
   setSeen(id: string, seen: boolean): Promise<unknown>;
+  /** 清掉失败记录并重新投递模型整理；完成后服务端推 mail.synced */
+  retriage(id: string): Promise<unknown>;
   sync(account?: string): Promise<unknown>;
   settings(): Promise<MailSettings>;
   saveSettings(patch: MailSettingsPatch): Promise<MailSettings>;
@@ -120,6 +122,7 @@ const defaultClient: MailClient = {
   list: (o) => api.mailList(o),
   message: (id) => api.mailMessage(id),
   setSeen: (id, seen) => api.mailSetSeen(id, seen),
+  retriage: (id) => api.mailRetriage(id),
   sync: (account) => api.mailSync(account),
   settings: () => api.mailSettings(),
   saveSettings: (p) => api.mailSaveSettings(p),
@@ -199,7 +202,8 @@ const CATEGORIES: { id: MailCategoryFilter; name: string; icon: IconName; cleana
 ];
 
 /** 打开本面板的按钮所在处：按下时不当作点外部 */
-const TRIGGERS = 'cosyee-titlebar, [data-toolbox-trigger], .cz-shell__expand, .cz-mnotice';
+// 设置页的下拉（Menu、Radix DropdownMenu）portal 到 body，点菜单项不算点面板外
+const TRIGGERS = 'cosyee-titlebar, [data-toolbox-trigger], .cz-shell__expand, .cz-mnotice, .cz-menu, .ui-menu, [role="menu"], [data-radix-popper-content-wrapper]';
 
 export type View = 'inbox' | 'digests' | 'archived' | 'accounts' | 'settings';
 
@@ -247,6 +251,11 @@ export default function MailPanel({
   const [msgLoading, setMsgLoading] = useState(false);
   const [msgErr, setMsgErr] = useState<string | null>(null);
   const [seenBusy, setSeenBusy] = useState(false);
+  /** 正在重新整理的邮件 id：收到 mail.synced 后重读，有结果才结束 */
+  const [retriaging, setRetriaging] = useState<string | null>(null);
+  const [retriageErr, setRetriageErr] = useState<string | null>(null);
+  const retriagingRef = useRef(retriaging);
+  retriagingRef.current = retriaging;
   const msgSeq = useRef(0);
 
   // 多选与批量
@@ -355,6 +364,16 @@ export default function MailPanel({
       client.subscribe((m) => {
         if (m.t !== 'mail.synced') return;
         setSyncing(false);
+        const rid = retriagingRef.current;
+        if (rid) {
+          void client.message(rid).then(
+            (fresh) => {
+              setMsg((cur) => (cur && cur.id === rid ? fresh : cur));
+              if (fresh.ai || fresh.aiError) setRetriaging((cur) => (cur === rid ? null : cur));
+            },
+            () => undefined,
+          );
+        }
         if (openRef.current) void loadListRef.current({ quiet: true, limit: listLimit.current });
         else stale.current = true;
       }),
@@ -443,6 +462,28 @@ export default function MailPanel({
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
   }, [open, view, batchDialog, sel.active, orderedIds]);
+
+  // 重新整理最多等 3 分钟，超时收起转圈（结果仍会随下次同步出现）
+  useEffect(() => {
+    if (!retriaging) return;
+    const t = window.setTimeout(() => setRetriaging((cur) => (cur === retriaging ? null : cur)), 180_000);
+    return () => window.clearTimeout(t);
+  }, [retriaging]);
+  useEffect(() => setRetriageErr(null), [msg?.id]);
+
+  const retriage = useCallback(async () => {
+    if (!msg) return;
+    const id = msg.id;
+    setRetriageErr(null);
+    setRetriaging(id);
+    try {
+      await client.retriage(id);
+      setMsg((m) => (m && m.id === id ? { ...m, aiError: undefined } : m));
+    } catch (e) {
+      setRetriaging(null);
+      setRetriageErr(errText(e));
+    }
+  }, [client, msg]);
 
   const toggleSeen = useCallback(
     async (seen: boolean) => {
@@ -1042,6 +1083,9 @@ export default function MailPanel({
                 onToggleSeen={(s) => void toggleSeen(s)}
                 seenBusy={seenBusy}
                 onRetry={() => selId && void openMessage(selId)}
+                onRetriage={() => void retriage()}
+                retriaging={!!msg && retriaging === msg.id}
+                retriageError={retriageErr}
               />
             )}
           </div>

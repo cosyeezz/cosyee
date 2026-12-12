@@ -44,7 +44,7 @@ paths:
   - `MailPanel.tsx`：居中大模态；宽屏三栏（侧栏分类「全部/重要/验证码/账单/订阅/已过滤」含可清理分类旁「一键清理…」+「整理」入口 + 邮箱筛选 + 底部「已归档（N）/管理邮箱/设置」 / 列表 / 正文），≤1023px 侧栏收起：「选择/整理/管理邮箱/设置」移到头部，列表上方是换行的筛选行（邮箱下拉 + 分类芯片 +「已归档」芯片），≤720px 列表与正文两级切换，≤600px 全屏。列表走本地缓存（`counts`/`syncedAt` 显示在标题副行），由 `MailRow.tsx`（`div role="option"` + `.ui-checkbox`，不嵌 `<button>`）渲染，支持悬停复选框/右键/长按/头部「选择」进入多选、`mailSelection.ts` 管 Shift 连选与 Ctrl/⌘+A 全选、Esc 退出、筛选变化清空、选择工具栏（「全选当前筛选结果」走 `filter` 提交）；行右键/更多菜单与侧栏「一键清理…」走 `MailBatchDialog.tsx` 先 `dryRun` 预览命中数再执行。`initialMessageId` 打开定位邮件，`initialDigestId` 打开定位整理。数据源可注入 `MailClient`。
   - `MailArchived.tsx`：本地已归档快照列表（主题/发件人/时间），支持按邮箱筛选、多选与单条「取消归档」及分页。
   - `MailDigests.tsx`：定期整理页，左历史列表（顶部「立即整理」）+ 右详情（概览、重点与分组条目），点击条目直达邮件，已归档条目置灰不可点，每组支持「归档这组」（`mailBatch` `ids`）；≤720px 列表/详情两级切换。
-  - `MailReader.tsx`：顶部 AI 卡片（分类、摘要、可复制的大号验证码、账单等事实网格）；正文放 `sandbox` iframe（不许脚本）+ `srcdoc`，CSP 默认拦远程图片，「显示图片」后放开；固定宽度的邮件由阅读区按容器宽度整体缩放；附件可预览图片或下载。`mailFormat.ts` 管 srcdoc、远程图片判定、日期、分类文案。
+  - `MailReader.tsx`：顶部 AI 卡片（磨砂浮起面，「AI 整理」小标题 + 分类，摘要放大成主角；验证码是整块可点复制的 `CodeTile` 磁贴，复制后转成功色；账单等事实网格；入场上浮错峰 + 磁贴扫光，`data-motion="reduce"` 关闭）。模型没给验证码时用 `localCodes`（小标题「本地识别」）；整理失败显示 `aiError` + 「重新整理」（`MailPanel` 调 `client.retriage`，收到 `mail.synced` 后重读邮件，有 `ai`/`aiError` 才结束转圈，3 分钟超时）；正文放 `sandbox` iframe（不许脚本）+ `srcdoc`，CSP 默认拦远程图片，「显示图片」后放开；固定宽度的邮件由阅读区按容器宽度整体缩放；附件可预览图片或下载。`mailFormat.ts` 管 srcdoc、远程图片判定、日期、分类文案。
   - `MailAccounts.tsx`：账号列表与添加 / 编辑表单（预设下拉、按邮箱后缀自动选预设、分步接入指引与可复制链接、服务器与代理折叠、测试连接，错误原文直出）；Outlook 走设备码块（显示代码 + 打开验证页 + 轮询 `oauth/:jobId`，出现后自动滚入视野），`needsReauth` 账号显示「重新登录」。
   - `MailSettings.tsx`：自动拉取间隔、自动加载远程图片、模型整理开关与路线选择、定期整理（关闭/每天/每周、时间、周几、独立路线选择与「立即整理一次」）。复用 `routeControls.tsx`，可选「自动（Haiku，省额度）」或全部账号类型的模型和思考等级，默认取后端最低档。模型按后端加载，非 Claude 走 `api.delegateModels`。提示词在「自我优化」里调。`MailCopy.tsx` 是带反馈的复制按钮。
   - `MailNotice.tsx`（挂在 `MainApp.tsx`，面板打开时 `suppressed`）：订阅 `mail.notify` 与 `mail.digest`，新通知在顶部居中横幅停留 6 秒（`FLASH_MS`），整理完成横幅点击经 `onOpenDigest` 打开整理页；收起态是贴顶边约 10px 的小拉手（避开标题栏按钮），悬停/键盘聚焦展开为「N 条邮件提醒」胶囊，点开列表最多 10 条，验证码可直接复制，点条目经 `openMailAt` 打开面板定位到该邮件。
@@ -52,6 +52,8 @@ paths:
   - 预览页 `?dev=mail`（`web/src/dev/mail.tsx`，假数据，`scene=ready|empty|error|outlook|notice`、`view=digests|archived|settings`、`select=1`、`notice=pill|digest`、`window=1`、`oauth=done`）。
 
 ## 踩坑
+
+- 邮件面板设置页选完账号类型/模型/思考等级后整个面板关闭 → `routeControls` 的 `Menu` portal 到 body 又没登记 `useDismiss` 层，面板的外部点击判定把菜单项当成面板外 → `MailPanel.tsx` 的 `TRIGGERS`（`useDismiss` 的 `ignore`）加 `.cz-menu, .ui-menu, [role="menu"], [data-radix-popper-content-wrapper]`。
 
 - 163 邮箱要求客户端发送 IMAP `ID` 命令，否则拒访 INBOX；构造 `ImapFlow` 时需带 `clientInfo`。
 - 个人 Outlook.com 已停用基本认证，必须走 OAuth2（XOAUTH2）并开启「允许设备和应用使用 IMAP」，否则认证通过后仍会报 `User is authenticated but not connected`。[Outlook 转发和 IMAP 设置](https://outlook.live.com/mail/0/options/mail/forwarding)
