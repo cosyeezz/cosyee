@@ -8,5 +8,5 @@
 - 账号停用 → disable.md
 - 模型映射 → model-map.md
 - API 账号 → api-accounts.md
-- CodeBuddy 积分 → ledger.md
+- CodeBuddy 积分、模型价格表 → ledger.md
 - 重置探测 → agy-reset-probe.md

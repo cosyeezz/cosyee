@@ -26,7 +26,7 @@ describe('parsePricingMarkdown', () => {
     expect(get(models, 'claude-fable-5-2')!.fast).toEqual({ input: 16, output: 80 });
     expect(get(models, 'claude-mythos-5-2')!.fast).toEqual({ input: 16, output: 80 });
     expect(get(models, 'claude-opus-5')!.fast).toEqual({ input: 10, output: 50 });
-    expect(get(models, 'claude-opus-4-8')!.fast).toEqual({ input: 10, output: 50 });
+    expect(get(models, 'claude-opus-4-8')!.fast).toBeUndefined();
     expect(get(models, 'claude-opus-4-7')!.fast).toBeUndefined();
   });
 
