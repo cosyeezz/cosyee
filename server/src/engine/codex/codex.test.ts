@@ -24,6 +24,7 @@ function make(isNew = true) {
   const signals = lifecycle = new EventEmitter();
   return createCodexEngine({
     sessionId: 'codex-test', cwd, config, isNew,
+    flagSettings: () => ({ skillOverrides: { 'test-visible': 'on', 'test-hidden': 'off' } }),
     extraEnv: () => ({ COSYEE_BROWSER_CALLER: 'test' }),
     hooks: {
       onEvent(e) {
@@ -113,6 +114,24 @@ it('按 cc 格式落盘，按原生线程续接且不重复导入历史', async 
   expect(resumed.length).toBe(rows.length * 2);
 });
 
+it('只运行委派子代理，initInfo 与主会话初始化事件列出相同工具和可见技能', async () => {
+  for (const name of ['test-visible', 'test-hidden']) {
+    const dir = path.join(cwd, '.claude', 'skills', name);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'SKILL.md'), 'test');
+  }
+  expect(engine.runningSubagent()).toBe('delegate');
+  const info = await engine.initInfo();
+  expect(info.model).toBe(config.model);
+  expect(info.tools).toEqual(['Bash', 'Edit', 'Write', 'WebSearch', 'WebFetch', 'Read']);
+  expect(info.skills).toContain('test-visible');
+  expect(info.skills).not.toContain('test-hidden');
+  engine.send('hello', config);
+  await idle();
+  expect(events.find(e => e.subtype === 'init')).toMatchObject(info);
+  expect(read(engine['store'].file).find(e => e.subtype === 'init')).toMatchObject(info);
+});
+
 it('打断走 turn/interrupt 并收尾', async () => {
   const ready = once(lifecycle, 'init');
   engine.send('hold', config);
@@ -133,7 +152,7 @@ it('额度错误只上报一次并结束当前轮', async () => {
 
 it('多文件补丁、搜索、图片和桥工具沿用 cc 名称', () => {
   const shaper = new CcShaper({ sessionId: engine.sessionId, cwd, model: config.model, source: 'codex' });
-  const translator = new CodexEvents(config.model, event => events.push(...shaper.push(event)));
+  const translator = new CodexEvents({ model: config.model, tools: [], skills: [] }, event => events.push(...shaper.push(event)));
   translator.push('turn/started', {});
   const items = [
     { type: 'fileChange', changes: [

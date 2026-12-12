@@ -13,7 +13,7 @@ import { guidanceTemplate } from '../../delegate/texts.js';
 import { CodexUsageAdapter } from '../../delegate/usage/codexUsage.js';
 import { readGlobalInjection } from '../../hello/global.js';
 import { baseClaudeHome } from '../../paths.js';
-import { assembleMainPrompt, joinPromptSegments, type SkillScope } from '../../systemPrompt/assemble.js';
+import { assembleMainPrompt, joinPromptSegments, visibleSkills, type SkillScope } from '../../systemPrompt/assemble.js';
 import type { Json } from '../../transcript.js';
 import { EngineCore, type Delivery } from '../kit/core.js';
 import type { EngineEvent } from '../kit/events.js';
@@ -104,6 +104,17 @@ export class CodexEngine extends EngineCore implements MainEngine {
       skillOverrides: this.options.flagSettings?.().skillOverrides as SkillScope['skillOverrides'] };
   }
 
+  private sessionInfo(model: string) {
+    // 只列已映射的原生工具，宿主桥接入后再合并实际注册的工具。
+    const tools = ['Bash', 'Edit', 'Write', 'WebSearch', 'WebFetch', 'Read'];
+    return { model, tools, skills: visibleSkills(this.skills()).map(s => s.name) };
+  }
+
+  async initInfo() {
+    await this.ensure();
+    return this.sessionInfo(this.config.model);
+  }
+
   private prompt() {
     this.startPeerPrompt = this.options.peerPrompt?.() ?? '';
     const scope = this.skills();
@@ -183,7 +194,7 @@ export class CodexEngine extends EngineCore implements MainEngine {
     else await this.store.user(text, opts.id);
     if (!this.alive || proc.dead) return;
     const message = opts.injected ? text : this.options.expandText?.(text) ?? text;
-    const events = this.events = new CodexEvents(model, event => this.emit(event));
+    const events = this.events = new CodexEvents(this.sessionInfo(model), event => this.emit(event));
     this.usage = new CodexUsageAdapter({ threadId, model });
     try {
       const { turn } = await proc.request('turn/start', {

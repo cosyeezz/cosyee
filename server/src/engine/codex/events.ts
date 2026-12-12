@@ -10,7 +10,7 @@ export class CodexEvents {
   private output = new Map<string, string>();
   private stopped?: RunnerStopInfo;
 
-  constructor(private model: string, private emit: (e: EngineEvent) => void) {}
+  constructor(private info: { model: string; tools: string[]; skills: string[] }, private emit: (e: EngineEvent) => void) {}
 
   private tool(id: string, name: string, input: Json, done: boolean, output: string, isError: boolean) {
     if (!this.open.has(id) || (done && name === 'webSearch')) {
@@ -70,7 +70,7 @@ export class CodexEvents {
 
   push(method: string, p: Json) {
     switch (method) {
-      case N.turnStarted: this.emit({ type: 'turnStart', model: this.model }); break;
+      case N.turnStarted: this.emit({ type: 'turnStart', ...this.info }); break;
       case N.agentMessageDelta:
         this.streamed.add(p.itemId);
         this.emit({ type: 'textDelta', text: p.delta });
