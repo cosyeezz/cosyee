@@ -4,6 +4,7 @@
 //   bin/cosyee-sketch             POSIX sh 包装
 // 排版与渲染引擎在 @cosyee/shared/sketch，网页画布与服务端共用。
 import path from 'node:path';
+import { agentCommand } from '../agentCommand.js';
 import { agentApiCliHelperSource, agentApiFileExportLine, defaultAgentApiFile } from '../agentApiCli.js';
 import { PLUGIN_NAME, shq } from '../browser/skill.js';
 import { fillTemplate, readSkillAsset, renderSkillDir, writeIfChanged } from '../skillAssets.js';
@@ -42,7 +43,7 @@ ${electronLine}${agentApiFileExportLine(opts.agentApiFile)}exec ${shq(opts.nodeB
 }
 
 /** 零依赖 CLI 源码；uiScript 为 ui-design 的 ui.mjs 路径（png 截图用，用同一个 Node 执行） */
-export function sketchCliSource(uiScript: string): string {
+export function sketchCliSource(uiScript: string, agentApiFile?: string | null): string {
   return `#!/usr/bin/env node
 // 手绘草图 CLI（自动生成，零依赖）
 import fs from 'node:fs';
@@ -52,7 +53,7 @@ import { spawnSync } from 'node:child_process';
 
 const UI_SCRIPT = ${JSON.stringify(uiScript)};
 
-${agentApiCliHelperSource()}
+${agentApiCliHelperSource(agentApiFile)}
 
 function usage(code = 0) {
   (code === 0 ? process.stdout : process.stderr).write([
@@ -136,7 +137,7 @@ main().catch((e) => {
 }
 
 function sketchVars(wrapper: string): Record<string, string> {
-  return { SKILL_NAME: SKETCH_SKILL_NAME, SK: shq(wrapper) };
+  return { SKILL_NAME: SKETCH_SKILL_NAME, SK: agentCommand({ mjs: wrapper + '.mjs', fallback: shq(wrapper) }) };
 }
 
 /** 渲染 SKILL.md 正文（测试与 token 计数用） */
@@ -155,7 +156,7 @@ export function ensureSketchPlugin(o: SketchPluginOptions): string {
   const rawApiFile = o.agentApiFile !== undefined ? o.agentApiFile : defaultAgentApiFile();
   const agentApiFile = rawApiFile ? posixPath(rawApiFile, platform) : null;
 
-  writeIfChanged(cliScript, sketchCliSource(uiScript), 0o644);
+  writeIfChanged(cliScript, sketchCliSource(uiScript, agentApiFile), 0o644);
   writeIfChanged(
     wrapper,
     sketchWrapperScript({ nodeBin, cliScript: posixPath(cliScript, platform), isElectron, agentApiFile }),

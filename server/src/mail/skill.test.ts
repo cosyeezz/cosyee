@@ -44,7 +44,7 @@ describe('cosyee:mail 内置技能', () => {
     const md = fs.readFileSync(mdPath, 'utf8');
     expect(md).toMatch(/^---\nname: mail\ndescription: /);
     expect(md).not.toContain('{{');
-    expect(md).toContain(wrapperPath.replace(/\\/g, '/'));
+    expect(md).toContain(`node "${wrapperPath.replace(/\\/g, '/')}.mjs"`);
 
     // 剥离机器标识后不应含品牌名或模型厂商名
     const stripped = md

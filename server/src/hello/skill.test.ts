@@ -224,7 +224,7 @@ describe('cosyee:hello 插件渲染与包装脚本', () => {
     expect(fs.existsSync(path.join(pluginDir, '.claude-plugin', 'plugin.json'))).toBe(true);
 
     const md = fs.readFileSync(skillMd, 'utf8');
-    const posixWrapper = wrapper.replace(/\\/g, '/');
+    const posixWrapper = `node "${cli.replace(/\\/g, '/')}"`;
     expect(md).toMatch(/^---\nname: hello\ndescription: /);
     expect(md).toContain(`allowed-tools: Bash(${posixWrapper} *)`);
     expect(md).toMatch(new RegExp(`^!\`${posixWrapper.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} root\`$`, 'm'));
@@ -342,7 +342,9 @@ describe('cosyee-hello CLI 子命令', () => {
       fs.mkdirSync(path.dirname(projSecFile), { recursive: true });
       fs.writeFileSync(projSecFile, '本项目登录页地址：http://localhost:3000/login\n');
 
-      const rSec1 = await runCli(cliPath, ['section', 'browser'], { cwd: repoDir, env: apiEnv });
+      const rSec1 = await runCli(cliPath, ['section', 'browser'], {
+        cwd: repoDir, env: { ...apiEnv, COSYEE_USER_ASSETS_ROOT: '' },
+      });
       expect(rSec1.code).toBe(0);
       expect(rSec1.stdout).toBe('## 本项目补充\n\n本项目登录页地址：http://localhost:3000/login\n');
 
@@ -516,7 +518,7 @@ describe('cosyee-hello CLI 子命令', () => {
       expect(rRetry.code, rRetry.stderr).toBe(0);
       expect(seenTokens).toEqual(['stale-env-token', VALID_TOKEN]);
 
-      // 2. 不设 COSYEE_API_URL / COSYEE_AGENT_TOKEN 且 HOME 指向空目录，通过 COSYEE_AGENT_API_FILE 定位成功
+      // 2. 不设 COSYEE_API_URL / COSYEE_AGENT_TOKEN 且 HOME 指向空目录，通过脚本内置路径 定位成功
       seenTokens.length = 0;
       const rFromFile = await runCli(
         cliPath,
@@ -527,7 +529,7 @@ describe('cosyee-hello CLI 子命令', () => {
             HOME: fakeHome,
             USERPROFILE: fakeHome,
             COSYEE_HOME: '',
-            COSYEE_AGENT_API_FILE: apiFile,
+            COSYEE_AGENT_API_FILE: '',
             COSYEE_API_URL: '',
             COSYEE_AGENT_TOKEN: '',
           },

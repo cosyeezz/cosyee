@@ -20,7 +20,7 @@ describe('social skill 渲染', () => {
     const md = fs.readFileSync(path.join(root, 'SKILL.md'), 'utf8');
     expect(md).toMatch(/^---\nname: social\ndescription: /);
     expect(md).toContain('只读它对应的那一个文件');
-    expect(md).toContain(`'${path.join(pluginDir, 'bin', 'cosyee-browser')}'`);
+    expect(md).toContain(`node "${path.join(pluginDir, 'bin', 'cosyee-browser.mjs').replace(/\\/g, '/')}"`);
 
     const refs = fs.readdirSync(path.join(root, 'references')).sort();
     expect(refs).toEqual([

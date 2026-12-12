@@ -150,6 +150,7 @@ import { TransferService } from './tailnet/transfer.js';
 import { ensureEvolvePlugin, watchSkillAssets } from './evolve/skill.js';
 import { SKILL_NAME_BY_DIR } from './evolve/targets.js';
 import { readGlobalInjection } from './hello/global.js';
+import { agentCommand } from './agentCommand.js';
 import { ensureHelloPlugin, helloWrapperPath } from './hello/skill.js';
 import { parsePerfLogConfig, startEventLoopMonitor } from './perfLog.js';
 import { TerminalManager } from './terminal/index.js';
@@ -636,7 +637,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     const pluginDir = path.join(dataHome(), 'claude-plugin');
     const helloWrapper = helloWrapperPath(pluginDir);
     const helloWrapperPosix = process.platform === 'win32' ? helloWrapper.replace(/\\/g, '/') : helloWrapper;
-    setProjectSectionWrapper(helloWrapperPosix, (dir) => SKILL_NAME_BY_DIR[dir] ?? null);
+    setProjectSectionWrapper(agentCommand({ mjs: helloWrapper + '.mjs', fallback: helloWrapperPosix }), (dir) => SKILL_NAME_BY_DIR[dir] ?? null);
     try {
       renderSafely('browser', () =>
         ensureBrowserPlugin({

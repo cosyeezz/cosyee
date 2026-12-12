@@ -667,6 +667,7 @@ describe('TwoFa plugin generation & standalone decrypt script (v2)', () => {
       expect(fs.existsSync(path.join(dir, 'bin', 'cosyee-2fa.mjs'))).toBe(true);
       const skill = fs.readFileSync(path.join(dir, 'skills', '2fa', 'SKILL.md'), 'utf8');
       expect(skill).toContain('name: 2fa');
+      expect(skill).toContain(`node "${dir.replace(/\\/g, '/')}/bin/cosyee-2fa.mjs"`);
       expect(skill).toContain('cosyee:browser');
       expect(skill).toContain('fill <ref> <code>');
     } finally {

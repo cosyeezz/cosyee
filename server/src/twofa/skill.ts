@@ -4,6 +4,7 @@
 //   skills/2fa/SKILL.md    中文使用指南（首次配置、取码、配合内置浏览器自动填码、同步/恢复、安全规则）
 import fs from 'node:fs';
 import path from 'node:path';
+import { agentCommand } from '../agentCommand.js';
 import { agentApiCliHelperSource, agentApiFileExportLine, defaultAgentApiFile } from '../agentApiCli.js';
 import { PLUGIN_NAME, shq } from '../browser/skill.js';
 import { ghLoginHint, usableGhPath } from '../gh/hints.js';
@@ -49,14 +50,14 @@ ${electronLine}${apiFileLine}exec ${shq(opts.nodeBin)} ${shq(opts.cliScript)} "$
 }
 
 /** 零依赖 CLI（cosyee-2fa.mjs）：优先读 COSYEE_API_URL / COSYEE_AGENT_TOKEN，缺失或 401/403 时回退读 agent-api.json */
-export function twoFaCliSource(): string {
+export function twoFaCliSource(agentApiFile?: string | null): string {
   return `#!/usr/bin/env node
 // 2FA CLI（自动生成，零依赖）
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-${agentApiCliHelperSource()}
+${agentApiCliHelperSource(agentApiFile)}
 
 const api = loadAgentApi();
 
@@ -262,7 +263,7 @@ function twoFaSkillVars(
 ): Record<string, string> {
   return {
     SKILL_NAME: TWOFA_SKILL_NAME,
-    W: shq(wrapper),
+    W: agentCommand({ mjs: wrapper + '.mjs', fallback: shq(wrapper) }),
     GH_SETUP_STEPS: ghSetupSteps(gh, platform),
   };
 }
@@ -287,7 +288,7 @@ export function ensureTwoFaPlugin(o: TwoFaPluginOptions): string {
   const rawApiFile = o.agentApiFile !== undefined ? o.agentApiFile : defaultAgentApiFile();
   const agentApiFile = rawApiFile ? posixPath(rawApiFile, platform) : null;
 
-  writeIfChanged(cliScript, twoFaCliSource(), 0o644);
+  writeIfChanged(cliScript, twoFaCliSource(agentApiFile), 0o644);
   writeIfChanged(
     wrapper,
     twoFaWrapperScript({ nodeBin, cliScript: posixPath(cliScript, platform), isElectron, agentApiFile }),

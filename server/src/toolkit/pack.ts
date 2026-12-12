@@ -1,5 +1,4 @@
 // 工具包管理包定义（cosyee:toolkit）：find-docs 子 skill、rtk / context7 工具与依赖。
-import { shq } from '../browser/skill.js';
 import { nodeDep } from '../pack/deps/runtime.js';
 import { rtkDep } from '../pack/deps/tools.js';
 import type { PackDef } from '../pack/manager.js';
@@ -28,7 +27,7 @@ export function transformFindDocs(_relPath: string, text: string, ctx: { cli: st
   );
 
   // 3. 把 npx ctx7@latest / npx ctx7 改写成托管 CLI 调用
-  const runCmd = `${shq(ctx.cli)} run -- ctx7`;
+  const runCmd = `${ctx.cli} run -- ctx7`;
   out = out.replace(/\bnpx\s+ctx7(?:@latest)?\b/g, () => runCmd);
 
   return out;

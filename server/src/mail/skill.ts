@@ -4,6 +4,7 @@
 //   skills/mail/SKILL.md    中文使用指南（只读查信、搜索、阅读、邮箱配置引导）
 import fs from 'node:fs';
 import path from 'node:path';
+import { agentCommand } from '../agentCommand.js';
 import { agentApiCliHelperSource, agentApiFileExportLine, defaultAgentApiFile } from '../agentApiCli.js';
 import { PLUGIN_NAME, shq } from '../browser/skill.js';
 import { fillTemplate, readSkillAsset, renderSkillDir, writeIfChanged } from '../skillAssets.js';
@@ -45,14 +46,14 @@ ${electronLine}${apiFileLine}exec ${shq(opts.nodeBin)} ${shq(opts.cliScript)} "$
 }
 
 /** 零依赖 CLI（cosyee-mail.mjs） */
-export function mailCliSource(): string {
+export function mailCliSource(agentApiFile?: string | null): string {
   return `#!/usr/bin/env node
 // 邮件聚合只读 CLI（自动生成，零依赖）
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-${agentApiCliHelperSource()}
+${agentApiCliHelperSource(agentApiFile)}
 
 const MAX_BODY_CHARS = 20000;
 const api = loadAgentApi();
@@ -267,7 +268,7 @@ main().catch((e) => {
 function mailSkillVars(wrapper: string): Record<string, string> {
   return {
     SKILL_NAME: MAIL_SKILL_NAME,
-    W: shq(wrapper),
+    W: agentCommand({ mjs: wrapper + '.mjs', fallback: shq(wrapper) }),
   };
 }
 
@@ -287,7 +288,7 @@ export function ensureMailPlugin(o: MailPluginOptions): string {
   const rawApiFile = o.agentApiFile !== undefined ? o.agentApiFile : defaultAgentApiFile();
   const agentApiFile = rawApiFile ? posixPath(rawApiFile, platform) : null;
 
-  writeIfChanged(cliScript, mailCliSource(), 0o644);
+  writeIfChanged(cliScript, mailCliSource(agentApiFile), 0o644);
   writeIfChanged(
     wrapper,
     mailWrapperScript({ nodeBin, cliScript: posixPath(cliScript, platform), isElectron, agentApiFile }),

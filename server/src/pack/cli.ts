@@ -4,6 +4,7 @@
 //   skills/<包>/SKILL.md   入口 skill（子 skill 另在 packs/<包>/ 下，由 PackManager 下载）
 import fs from 'node:fs';
 import path from 'node:path';
+import { agentCommand } from '../agentCommand.js';
 import { agentApiCliHelperSource, agentApiFileExportLine, defaultAgentApiFile } from '../agentApiCli.js';
 import { cliEnvelopeSource, REDACT_FLAGS } from '../cliEnvelope.js';
 import { PLUGIN_NAME, shq } from '../browser/skill.js';
@@ -50,7 +51,7 @@ const NOENV = cmd === 'run' || cmd === 'env' || cmd === 'rebuild';
 const OBJECT = cmd === 'install' ? (args[1] || '').trim().toLowerCase().replace(/[^a-z0-9._-]/g, '') : '';
 const ENVELOPE = createEnvelope({
   skill: PACK,
-  bin: path.join(path.dirname(envFileURLToPath(import.meta.url)), NAME),
+  bin: envCommand(NAME),
   api: () => api,
   redactPos: { run: 'all' },
   redactFlags: __REDACT_FLAGS__,
@@ -568,10 +569,10 @@ main().catch((e) => {
 `;
 
 /** 零依赖 CLI（cosyee-<包>.mjs）源码 */
-export function packCliSource(pack: string): string {
+export function packCliSource(pack: string, agentApiFile?: string | null): string {
   assertPackName(pack);
   return CLI_TEMPLATE.replace('__PACK__', pack)
-    .replace('__AGENT_API_HELPER__', () => agentApiCliHelperSource())
+    .replace('__AGENT_API_HELPER__', () => agentApiCliHelperSource(agentApiFile))
     .replace('__ENVELOPE__', () => cliEnvelopeSource())
     .replace('__REDACT_FLAGS__', () => JSON.stringify(REDACT_FLAGS));
 }
@@ -622,7 +623,7 @@ export function ensurePackPlugin(o: PackPluginOptions): string {
   const rawApiFile = o.agentApiFile !== undefined ? o.agentApiFile : defaultAgentApiFile();
   const agentApiFile = rawApiFile ? posixPath(rawApiFile) : null;
 
-  writeIfChanged(cliScript, packCliSource(o.pack), 0o644);
+  writeIfChanged(cliScript, packCliSource(o.pack, agentApiFile), 0o644);
   writeIfChanged(
     wrapper,
     packWrapperScript({
@@ -650,7 +651,7 @@ export function ensurePackPlugin(o: PackPluginOptions): string {
     target: path.join(pluginDir, 'skills', o.pack),
     vars: {
       ...o.vars,
-      W: shq(posixPath(wrapper)),
+      W: agentCommand({ mjs: cliScript, fallback: shq(posixPath(wrapper)) }),
       PACKS_DIR: posixPath(path.join(pluginDir, 'packs', o.pack)),
     },
     footer: o.evolveFooter,

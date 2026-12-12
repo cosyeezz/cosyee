@@ -369,10 +369,10 @@ export function truncateText(text: string, max = 2000): { text: string; truncate
   return { text: text.slice(0, max), truncated: true, total: text.length };
 }
 
-/** 工具输入：Bash 取 command 原样，其余 JSON 美化 */
+/** 工具输入：Shell 工具取 command 原样，其余 JSON 美化 */
 export function describeToolInput(step: Pick<ToolStep, 'name' | 'input'>): { lang: string; text: string } {
   const input = step.input;
-  if (step.name === 'Bash' && input && typeof input === 'object') {
+  if (['Bash', 'PowerShell', 'Cmd'].includes(step.name) && input && typeof input === 'object') {
     const cmd = (input as Record<string, unknown>).command;
     if (typeof cmd === 'string') return { lang: 'bash', text: cmd };
   }

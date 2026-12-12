@@ -38,6 +38,7 @@ describe('video 插件与 CLI 生成', () => {
 
     const md = fs.readFileSync(mdPath, 'utf8');
     expect(md).toMatch(/^---\nname: video\ndescription: /);
+    expect(md).toContain(`node "${wrapper.replace(/\\/g, '/')}.mjs"`);
     expect(md).toContain('SECURITY_BLOCK');
     expect(md).toContain('COOLDOWN');
     expect(md).toContain('DAILY_LIMIT');

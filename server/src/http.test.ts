@@ -825,7 +825,7 @@ describe('GET/POST /api/evolve/settings、/api/evolve/growth 与内置 skill 页
     const pluginSkillsDir = path.join(stateDir, 'claude-plugin', 'skills');
     const otherSkillDirs = ['browser', 'video', 'offices', 'toolkit', 'ship', '2fa', 'delegate-probe', 'evolve'];
     const readMd = (name: string) => fs.readFileSync(path.join(pluginSkillsDir, name, 'SKILL.md'), 'utf8');
-    const helloW = path.join(stateDir, 'claude-plugin', 'bin', 'cosyee-hello').replace(/\\/g, '/');
+    const helloW = `node "${path.join(stateDir, 'claude-plugin', 'bin', 'cosyee-hello.mjs').replace(/\\/g, '/')}"`;
     const post = (p: string, body: unknown) =>
       fetch(`http://127.0.0.1:${s.port}${p}`, { method: 'POST', headers: { ...auth, 'content-type': 'application/json' }, body: JSON.stringify(body) });
     const expectFooters = (hello: boolean) => {

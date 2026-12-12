@@ -58,6 +58,7 @@ describe('commandMatchesPoint', () => {
     expect(commandMatchesPoint('cosyee-evolve report --point exec_issue --what x', 'exec_issue')).toBe(true);
     expect(commandMatchesPoint('/a/bin/cosyee-evolve report --point=exec_issue2 --what x', 'exec_issue')).toBe(false);
     expect(commandMatchesPoint('cosyee-evolve list --point exec_issue', 'exec_issue')).toBe(false);
+    expect(commandMatchesPoint('node "C:/a b/bin/cosyee-hello.mjs" miss --query q', 'hello.miss')).toBe(true);
     expect(commandMatchesPoint('C:/x/bin/cosyee-hello miss --query "q"', 'hello.miss')).toBe(true);
     expect(commandMatchesPoint('cosyee-evolve report --point hello.miss --query q', 'hello.miss')).toBe(true);
     expect(commandMatchesPoint('cosyee-hello read a/b', 'hello.miss')).toBe(false);

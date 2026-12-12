@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { useFakeBrowser } from './fakeBrowser.testHelper.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BrowserInstall } from './install.js';
 import {
@@ -55,15 +56,19 @@ printf '%s\\n' "--- AGENT_BROWSER_SKILLS_DIR=\${AGENT_BROWSER_SKILLS_DIR:-}" "$@
 const install = (bin: string | null, skillsDir = path.join(dir, 'skill-data')) =>
   ({ binPath: () => bin, skillsDir: () => skillsDir }) as unknown as BrowserInstall;
 
-function spawnShAsync(
-  sh: string,
+function spawnCliAsync(
   wrapper: string,
   args: string[],
   env: NodeJS.ProcessEnv,
   cwd?: string,
+  shell?: string,
 ): Promise<{ status: number | null; stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
-    const child = spawn(sh, [wrapper, ...args], { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
+    const argv = [wrapper + '.mjs', ...args];
+    // tabs 用例从 Git Bash 传入 /tmp、/c/... 等路径，让 MSYS 在启动 Node 时转换。
+    const child = shell && process.platform === 'win32'
+      ? spawn(shell, ['-c', 'exec node "$@"', 'sh', ...argv], { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] })
+      : spawn(process.execPath, argv, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
     let stdout = '';
     let stderr = '';
     child.stdout.setEncoding('utf8');
@@ -112,12 +117,11 @@ function gen(bin: string | null) {
   fs.writeFileSync(path.join(dataDir, 'profiles.json'), JSON.stringify({ profiles: [{ id: 'default', name: '默认' }, { id: 'deadbeef', name: '测试' }] }));
   ensureBrowserPlugin({ pluginDir, dataDir, install: install(bin), platform: 'darwin', agentApiFile: null });
   const wrapper = path.join(pluginDir, 'bin', 'cosyee-browser');
+  if (bin) useFakeBrowser(wrapper, SH_PATH);
   const run = (...args: string[]) =>
-    process.platform === 'win32'
-      ? spawnSync(SH_PATH ?? 'sh', [wrapper, ...args], { encoding: 'utf8', env: { ...process.env, COSYEE_BROWSER_CALLER: '' } })
-      : spawnSync(wrapper, args, { encoding: 'utf8', env: { ...process.env, COSYEE_BROWSER_CALLER: '' } });
+    spawnSync(process.execPath, [wrapper + '.mjs', ...args], { encoding: 'utf8', env: { ...process.env, COSYEE_BROWSER_CALLER: '' } });
   const runAsync = (env: NodeJS.ProcessEnv, ...args: string[]) =>
-    spawnShAsync(SH_PATH ?? 'sh', wrapper, args, { ...process.env, COSYEE_BROWSER_CALLER: '', ...env });
+    spawnCliAsync(wrapper, args, { ...process.env, COSYEE_BROWSER_CALLER: '', ...env });
   const calls = () =>
     fs
       .readFileSync(path.join(dir, 'args.log'), 'utf8')
@@ -133,13 +137,23 @@ describe('cosyee:browser 插件', () => {
     expect(JSON.parse(fs.readFileSync(path.join(pluginDir, '.claude-plugin', 'plugin.json'), 'utf8')).name).toBe('cosyee');
     const md = fs.readFileSync(path.join(pluginDir, 'skills', 'browser', 'SKILL.md'), 'utf8');
     expect(md).toMatch(/^---\nname: browser\ndescription: .*⟦内置浏览器元素｜/);
-    expect(md).toContain(`'${wrapper}' snapshot -i`);
+    expect(md).toContain(`node "${wrapper.replace(/\\/g, '/')}.mjs" snapshot -i`);
     expect(md).toContain('skills get core');
     expect(md).toContain('⇧⌘P');
     if (process.platform !== 'win32') {
       expect(fs.statSync(wrapper).mode & 0o777).toBe(0o755);
     }
     if (SH_PATH) execFileSync(SH_PATH, ['-n', wrapper]);
+  });
+
+  it('profiles 直接运行原始 mjs，不依赖 PATH 中的 shell 或 curl', () => {
+    const pluginDir = path.join(dir, 'plugin with spaces');
+    ensureBrowserPlugin({ pluginDir, dataDir: dir, install: install(process.execPath), agentApiFile: null });
+    const cli = path.join(pluginDir, 'bin', 'cosyee-browser.mjs');
+    const result = execFileSync(process.execPath, [cli, 'profiles'], {
+      env: { ...process.env, PATH: '' }, encoding: 'utf8',
+    });
+    expect(JSON.parse(result)).toEqual({ profiles: [{ id: 'default', name: '默认' }] });
   });
 
   it('内容没变不重写', () => {
@@ -527,7 +541,7 @@ esac
     ];
     try {
       for (const args of cases) {
-        const res = await spawnShAsync(SH_PATH, wrapper, ['--profile', 'deadbeef', 'tabs', ...args], env, cwd);
+        const res = await spawnCliAsync(wrapper, ['--profile', 'deadbeef', 'tabs', ...args], env, cwd, SH_PATH);
         expect(res.status, res.stderr).toBe(0);
       }
       expect(srv.requests.map((r) => r.token)).toEqual(cases.map(() => 'tabs-test'));
@@ -556,25 +570,14 @@ esac
     const pluginDir = path.join(dir, 'plugin-sites');
     const dataDir = path.join(dir, 'data-sites');
     fs.mkdirSync(dataDir, { recursive: true });
-    ensureBrowserPlugin({ pluginDir, dataDir, install: install(fakeBin()), platform: process.platform });
+    ensureBrowserPlugin({ pluginDir, dataDir, install: install(fakeBin()), platform: process.platform, agentApiFile: null });
     const wrapper = path.join(pluginDir, 'bin', 'cosyee-browser');
     execFileSync(sh, ['-n', wrapper]);
 
-    const runSh = (args: string[], env: NodeJS.ProcessEnv = process.env) =>
-      new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve, reject) => {
-        const child = spawn(sh, [wrapper, ...args], { env, stdio: ['ignore', 'pipe', 'pipe'] });
-        let stdout = '';
-        let stderr = '';
-        child.stdout.setEncoding('utf8');
-        child.stderr.setEncoding('utf8');
-        child.stdout.on('data', (d: string) => { stdout += d; });
-        child.stderr.on('data', (d: string) => { stderr += d; });
-        child.on('error', reject);
-        child.on('close', (status) => resolve({ status, stdout, stderr }));
-      });
+    const runCli = (args: string[], env: NodeJS.ProcessEnv = process.env) => spawnCliAsync(wrapper, args, env);
 
     // 无参数打印用法包含 sites 且不含 BIN=
-    const usage = await runSh([]);
+    const usage = await runCli([]);
     expect(usage.status).toBe(2);
     expect(usage.stdout).toContain('cosyee-browser [--profile <身份 id>] sites');
     expect(usage.stdout).toContain('cosyee-browser sites block');
@@ -587,7 +590,7 @@ esac
     delete cleanEnv.COSYEE_API_URL;
     delete cleanEnv.COSYEE_AGENT_TOKEN;
     delete cleanEnv.COSYEE_HOME;
-    const noEnv = await runSh(['sites'], cleanEnv);
+    const noEnv = await runCli(['sites'], cleanEnv);
     expect(noEnv.status).toBe(2);
     expect(noEnv.stderr).toContain('未找到本机服务（agent-api.json）');
 
@@ -603,7 +606,7 @@ esac
     expect(noCurl.status).toBe(2);
     expect(noCurl.stderr).toContain('curl');
 
-    // 启动本地模拟 HTTP 服务测试真实 curl 请求
+    // 启动本地模拟 HTTP 服务测试真实 fetch 请求
     const received: Array<{ method: string; url: string; token: string | undefined; body: string }> = [];
     const server = http.createServer((req, res) => {
       const chunks: Buffer[] = [];
@@ -630,7 +633,7 @@ esac
 
     try {
       // GET sites（默认身份）
-      const r1 = await runSh(['sites'], apiEnv);
+      const r1 = await runCli(['sites'], apiEnv);
       expect(r1.status, r1.stderr).toBe(0);
       expect(JSON.parse(r1.stdout)).toMatchObject({ ok: true });
       expect(received[0]).toEqual({
@@ -641,7 +644,7 @@ esac
       });
 
       // GET --profile deadbeef sites
-      const r2 = await runSh(['--profile', 'deadbeef', 'sites'], apiEnv);
+      const r2 = await runCli(['--profile', 'deadbeef', 'sites'], apiEnv);
       expect(r2.status, r2.stderr).toBe(0);
       expect(received[1]).toMatchObject({
         method: 'GET',
@@ -650,7 +653,7 @@ esac
       });
 
       // POST sites block：原因含双引号、反斜杠与多词空格，JSON 转义必须合法
-      const r3 = await runSh(['sites', 'block', 'xiaohongshu', '触发', '"滑块验证码"', '路径\\test'], apiEnv);
+      const r3 = await runCli(['sites', 'block', 'xiaohongshu', '触发', '"滑块验证码"', '路径\\test'], apiEnv);
       expect(r3.status, r3.stderr).toBe(0);
       expect(received[2]).toMatchObject({
         method: 'POST',
@@ -663,7 +666,7 @@ esac
       });
 
       // POST sites block 缺参数报 exit 2
-      const r4 = await runSh(['sites', 'block', 'bilibili'], apiEnv);
+      const r4 = await runCli(['sites', 'block', 'bilibili'], apiEnv);
       expect(r4.status).toBe(2);
       expect(r4.stderr).toContain('原因');
 
@@ -677,7 +680,7 @@ esac
       const fromHomeEnv: NodeJS.ProcessEnv = { ...process.env, HOME: fileHome, USERPROFILE: emptyHome };
       delete fromHomeEnv.COSYEE_API_URL;
       delete fromHomeEnv.COSYEE_AGENT_TOKEN;
-      const r5 = await runSh(['sites'], fromHomeEnv);
+      const r5 = await runCli(['sites'], fromHomeEnv);
       expect(r5.status, r5.stderr).toBe(0);
       expect(received[3]).toEqual({
         method: 'GET',
@@ -690,7 +693,7 @@ esac
       const fromUserProfileEnv: NodeJS.ProcessEnv = { ...process.env, HOME: emptyHome, USERPROFILE: fileHome };
       delete fromUserProfileEnv.COSYEE_API_URL;
       delete fromUserProfileEnv.COSYEE_AGENT_TOKEN;
-      const r6 = await runSh(['sites'], fromUserProfileEnv);
+      const r6 = await runCli(['sites'], fromUserProfileEnv);
       expect(r6.status, r6.stderr).toBe(0);
       expect(received[4]).toMatchObject({
         method: 'GET',
@@ -704,7 +707,7 @@ esac
         COSYEE_API_URL: `http://127.0.0.1:${port}`,
         COSYEE_AGENT_TOKEN: 'env-wins-tok',
       };
-      const r7 = await runSh(['sites'], overrideEnv);
+      const r7 = await runCli(['sites'], overrideEnv);
       expect(r7.status, r7.stderr).toBe(0);
       expect(received[5]).toMatchObject({
         method: 'GET',
@@ -728,19 +731,8 @@ esac
         agentApiFile: isolatedApiFile,
       });
       const explicitWrapper = path.join(explicitPluginDir, 'bin', 'cosyee-browser');
-      const runExplicitSh = (args: string[], env: NodeJS.ProcessEnv) =>
-        new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve, reject) => {
-          const child = spawn(sh, [explicitWrapper, ...args], { env, stdio: ['ignore', 'pipe', 'pipe'] });
-          let stdout = '';
-          let stderr = '';
-          child.stdout.setEncoding('utf8');
-          child.stderr.setEncoding('utf8');
-          child.stdout.on('data', (d: string) => { stdout += d; });
-          child.stderr.on('data', (d: string) => { stderr += d; });
-          child.on('error', reject);
-          child.on('close', (status) => resolve({ status, stdout, stderr }));
-        });
-      const r8 = await runExplicitSh(['sites'], { ...cleanEnv, COSYEE_HOME: '' });
+      const runExplicitCli = (args: string[], env: NodeJS.ProcessEnv) => spawnCliAsync(explicitWrapper, args, env);
+      const r8 = await runExplicitCli(['sites'], { ...cleanEnv, COSYEE_HOME: '' });
       expect(r8.status, r8.stderr).toBe(0);
       expect(received[6]).toMatchObject({
         method: 'GET',
@@ -769,7 +761,7 @@ esac
           isolatedApiFile,
           JSON.stringify({ url: `http://127.0.0.1:${authPort}`, token: 'fresh-browser-tok', pid: process.pid }),
         );
-        const r9 = await runExplicitSh(['sites'], {
+        const r9 = await runExplicitCli(['sites'], {
           ...cleanEnv,
           COSYEE_HOME: '',
           COSYEE_API_URL: `http://127.0.0.1:${authPort}`,
@@ -832,6 +824,7 @@ esac
     fs.writeFileSync(
       fakeEnvBin,
       `#!/bin/sh
+if command -v cygpath >/dev/null; then HOME=$(cygpath -am "$HOME"); USERPROFILE=$(cygpath -am "$USERPROFILE"); fi
 printf 'HOME=%s USERPROFILE=%s ARGS=%s\\n' "$HOME" "$USERPROFILE" "$*" >> '${toPosix(envLog)}'
 case " $* " in
   *" eval "*) echo '{"success":true,"data":{"result":"Mozilla/5.0 HeadlessChrome/158.0.0.0 Safari/537.36"}}' ;;
@@ -851,6 +844,7 @@ esac
     const wrapper = path.join(pluginDir, 'bin', 'cosyee-browser');
     execFileSync(sh, ['-n', wrapper]);
 
+    useFakeBrowser(wrapper, sh);
     const srv = await startCdpServer();
     try {
       const isolatedEnv: NodeJS.ProcessEnv = {
@@ -864,9 +858,9 @@ esac
       delete isolatedEnv.COSYEE_HOME;
       delete isolatedEnv.COSYEE_BROWSER_CALLER;
 
-      const r1 = await spawnShAsync(sh, wrapper, ['skills', 'get', 'core'], isolatedEnv);
+      const r1 = await spawnCliAsync(wrapper, ['skills', 'get', 'core'], isolatedEnv);
       expect(r1.status).toBe(0);
-      const r2 = await spawnShAsync(sh, wrapper, ['get', 'url'], isolatedEnv);
+      const r2 = await spawnCliAsync(wrapper, ['get', 'url'], isolatedEnv);
       expect(r2.status).toBe(0);
 
       const expectedHome = toPosix(canonicalHome);

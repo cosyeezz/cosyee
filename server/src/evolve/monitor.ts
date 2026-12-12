@@ -54,7 +54,7 @@ const SIMILARITY = 0.8;
 const DAY_MS = 24 * 60 * 60_000;
 const EXPIRE_DAYS = 30;
 /** 命令行类工具：前台约 2 分钟就超时，用单独的阈值 */
-export const SHELL_TOOL_RE = /^(?:Bash|Shell|PowerShell|run_command|execute_command)$/i;
+export const SHELL_TOOL_RE = /^(?:Bash|Shell|PowerShell|Cmd|run_command|execute_command)$/i;
 const TIMEOUT_RE = /timed? ?out|超时/i;
 const CJK_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/gu;
 

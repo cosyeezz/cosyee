@@ -4,6 +4,7 @@
 //     browserEnvelopeScript()：浏览器包装脚本调用的独立 .mjs（pre / post / notes / note 子命令）。
 //   - 信封：{ok,data,error{code,message,hint},next,read,notes,learn}；hint / next / learn 只取下面的模板，绝不拼网页标题、正文或接口响应。
 //   - 浏览器包装脚本的 stdout 与 agent-browser 原输出逐字一致，信封字段只写 stderr 单行：`[envelope] ` + JSON。
+import { findNodeOnPath } from './agentCommand.js';
 import { agentApiCliHelperSource } from './agentApiCli.js';
 import { RISK_PATTERNS } from './video/risk.js';
 
@@ -80,6 +81,12 @@ const ENV_LEARN = __ENV_LEARN__;
 const ENV_NOTICE = __ENV_NOTICE__;
 const ENV_RISK = __ENV_RISK__.map((p) => new RegExp(p[0], p[1]));
 const ENV_DAY_MS = 86400000;
+
+// 这里生成给代理看的后续命令。实际启动信封助手由 browser CLI 用 process.execPath 完成。
+function envCommand(name) {
+  const wrapper = path.join(path.dirname(envFileURLToPath(import.meta.url)), name).replaceAll('\\', '/');
+  return __ENV_NODE__ ? 'node "' + wrapper + '.mjs"' : wrapper;
+}
 
 function envHome() {
   const f = (process.env.COSYEE_AGENT_API_FILE || '').trim();
@@ -569,6 +576,7 @@ function createEnvelope(cfg) {
 export function cliEnvelopeSource(): string {
   const risk = [RISK_PATTERNS.captchaBody, RISK_PATTERNS.ytBot, RISK_PATTERNS.xhs, RISK_PATTERNS.douyin, RISK_PATTERNS.bili].map(reSrc);
   return RUNTIME.replace('__ENV_TEMPLATES__', () => JSON.stringify(ENVELOPE_TEMPLATES))
+    .replace('__ENV_NODE__', String(Boolean(findNodeOnPath())))
     .replace('__ENV_CONST__', () => JSON.stringify(CLI_ENVELOPE_CONST))
     .replace('__ENV_LEARN__', () => JSON.stringify(ENVELOPE_LEARN))
     .replace('__ENV_NOTICE__', () => JSON.stringify(NOTICE_HISTORY))
@@ -588,20 +596,20 @@ const BROWSER_NAV = ['open', 'goto', 'navigate'];
  *   post --rc <n> --t0 <ms> --err <文件> -- <原参数…>   写日志、通知服务端，必要时在 stderr 写一行信封
  *   notes [对象] / note add|mark …          经验库（stdout JSON）
  */
-export function browserEnvelopeScript(): string {
+export function browserEnvelopeScript(agentApiFile?: string | null): string {
   return `#!/usr/bin/env node
 // 内置浏览器信封助手（自动生成，零依赖）：包装脚本调用，stdout 原样透传给调用方，信封字段只写 stderr 单行。
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-${agentApiCliHelperSource()}
+${agentApiCliHelperSource(agentApiFile)}
 ${cliEnvelopeSource()}
 
 const api = loadAgentApi();
 const ENVELOPE = createEnvelope({
   skill: 'browser',
-  bin: path.join(path.dirname(envFileURLToPath(import.meta.url)), 'cosyee-browser'),
+  bin: envCommand('cosyee-browser'),
   api: () => api,
   redactPos: ${JSON.stringify(BROWSER_REDACT_POS)},
   redactFlags: ${JSON.stringify(REDACT_FLAGS)},

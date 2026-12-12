@@ -4,6 +4,7 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { useFakeBrowser } from './browser/fakeBrowser.testHelper.js';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { BrowserInstall } from './browser/install.js';
 import { ensureBrowserPlugin } from './browser/skill.js';
@@ -72,7 +73,7 @@ const calls = (): string[] => {
 };
 
 function run(args: string[], env: Record<string, string> = {}) {
-  return spawnSync(SH!, [wrapper, ...args], {
+  return spawnSync(process.execPath, [wrapper + '.mjs', ...args], {
     encoding: 'utf8',
     env: {
       ...process.env,
@@ -96,7 +97,7 @@ function run(args: string[], env: Record<string, string> = {}) {
 /** 异步执行包装脚本：测试进程里起的假服务端要能在命令运行期间响应 agent/cdp 和事件上报 */
 function runAsync(args: string[], env: Record<string, string> = {}): Promise<{ status: number | null; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
-    const p = spawn(SH!, [wrapper, ...args], {
+    const p = spawn(process.execPath, [wrapper + '.mjs', ...args], {
       env: {
         ...process.env,
         // 同 run()：隔离 HOME / USERPROFILE 与 API 地址，避免上报打到真实服务端
@@ -147,6 +148,7 @@ beforeEach(async () => {
   const install = { binPath: () => fakeBin(), skillsDir: () => path.join(tmp, 'skills') } as unknown as BrowserInstall;
   ensureBrowserPlugin({ pluginDir, dataDir, install, platform: process.platform, nodePath: process.execPath, isElectron: false, agentApiFile: null });
   wrapper = path.join(pluginDir, 'bin', 'cosyee-browser');
+  useFakeBrowser(wrapper, SH);
 });
 
 afterEach(async () => {

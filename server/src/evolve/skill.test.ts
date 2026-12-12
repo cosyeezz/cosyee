@@ -93,7 +93,7 @@ describe('cosyee:evolve 插件', () => {
     expect(md).toContain('新会话生效');
     expect(md).toContain('旧会话保持不变');
     expect(md).toContain('已解决');
-    expect(md).toContain(wrapperPath.replace(/\\/g, '/'));
+    expect(md).toContain(`node "${wrapperPath.replace(/\\/g, '/')}.mjs"`);
     // evolve skill 本身不追加问题记录页脚
     expect(md).not.toContain('## 问题记录');
     // 第 11 部分：新机制正文
@@ -184,14 +184,14 @@ describe('cosyee:evolve 插件', () => {
     ensureVideoPlugin({ pluginDir, evolveFooter: footer });
     const helloMd = path.join(pluginDir, 'skills', 'hello', 'SKILL.md');
     const videoMd = path.join(pluginDir, 'skills', 'video', 'SKILL.md');
-    const helloW = helloWrapperPath(pluginDir).replace(/\\/g, '/');
+    const helloW = `node "${helloWrapperPath(pluginDir).replace(/\\/g, '/')}.mjs"`;
     const h1 = fs.readFileSync(helloMd, 'utf8');
     expect(h1).toContain(`## 上报\n\n下列情况发生时运行对应命令上报一次。`);
     expect(h1).toContain(`- 情况：运行 \`${helloW} miss --query "<q>"\`。`);
     expect(h1).not.toContain('{{W}}');
     expect(h1).not.toContain('## 问题记录');
     const v1 = fs.readFileSync(videoMd, 'utf8');
-    expect(v1).toMatch(/- 情况：运行 `'[^']*\/bin\/cosyee-video' miss/);
+    expect(v1).toMatch(/- 情况：运行 `node "[^"]*\/bin\/cosyee-video\.mjs" miss/);
 
     ensureHelloPlugin({ pluginDir, assetsRoot: null, agentApiFile: null, evolveFooter: footer });
     expect(fs.readFileSync(helloMd, 'utf8')).toBe(h1);
@@ -657,13 +657,13 @@ describe('cosyee:evolve 插件', () => {
       expect(JSON.parse(rRetry.stdout)).toEqual({ issues: [], files: [] });
       expect(seenTokens).toEqual(['stale-env-token', VALID_TOKEN]);
 
-      // 2. 不设环境变量且 HOME 指向空目录 → 通过 COSYEE_AGENT_API_FILE 找到文件并成功
+      // 2. 不设环境变量且 HOME 指向空目录 → 通过脚本内置路径 找到文件并成功
       seenTokens.length = 0;
       const rFile = await runCli(['list', '--json'], {
         HOME: fakeHome,
         USERPROFILE: fakeHome,
         COSYEE_HOME: '',
-        COSYEE_AGENT_API_FILE: apiFile,
+        COSYEE_AGENT_API_FILE: '',
         COSYEE_API_URL: '',
         COSYEE_AGENT_TOKEN: '',
       });

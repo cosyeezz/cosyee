@@ -1,4 +1,4 @@
-- 设计原则：子代理黑盒、上下文与 skill 注入、hello 自动注入与不符上报、不拦权限 → principles.md
+- 设计原则：子代理黑盒、上下文与 skill 注入、Node 命令和 shell 识别、hello 自动注入与不符上报、不拦权限 → principles.md
 - 后端接入与用量：接入范围、各后端 usage 口径、续接显式 set_model、dsh live 估算与轮末零用量告警 → backends.md
 - 宿主自动压缩与中断：19 万阈值、交接轮与续接编排、各后端（agy/codebuddy/kirocli/dsh/claude/codex/pi）压缩实现与踩坑 → compact.md
 - 追加消息显示：delegate_send steer/queue/续接在子代理浮层开新轮显示用户气泡、visible 标记、续接沿用原 toolUseId、前端 prevTurns 多轮 → send-display.md

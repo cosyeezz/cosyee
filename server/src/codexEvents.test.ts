@@ -115,13 +115,16 @@ describe('CodexTurnTranslator 条目映射', () => {
   });
 
   it('unwrapShellCommand：去掉外层 pwsh / bash 调用并还原转义；认不出原样返回', () => {
-    expect(unwrapShellCommand(String.raw`"C:\\Users\\me\\AppData\\Local\\Microsoft\\WindowsApps\\pwsh.exe" -Command 'node math.test.js'`)).toBe('node math.test.js');
+    expect(unwrapShellCommand(String.raw`"C:\\Users\\me\\AppData\\Local\\Microsoft\\WindowsApps\\pwsh.exe" -Command 'node math.test.js'`)).toEqual({ name: 'PowerShell', command: 'node math.test.js' });
     expect(unwrapShellCommand(String.raw`"C:\\Program Files\\PowerShell\\7\\pwsh.exe" -NoProfile -Command "Get-Content -LiteralPath 'C:\\w\\a.js'; echo \"hi\""`))
-      .toBe(String.raw`Get-Content -LiteralPath 'C:\w\a.js'; echo "hi"`);
-    expect(unwrapShellCommand(`/bin/bash -lc 'echo it'\\''s'`)).toBe("echo it's");
-    expect(unwrapShellCommand('bash -c ls')).toBe('ls');
-    expect(unwrapShellCommand('node -e "1"')).toBe('node -e "1"');
-    expect(unwrapShellCommand('ls -la')).toBe('ls -la');
+      .toEqual({ name: 'PowerShell', command: String.raw`Get-Content -LiteralPath 'C:\w\a.js'; echo "hi"` });
+    expect(unwrapShellCommand(`/bin/bash -lc 'echo it'\\''s'`)).toEqual({ name: 'Bash', command: "echo it's" });
+    expect(unwrapShellCommand('bash -c ls')).toEqual({ name: 'Bash', command: 'ls' });
+    expect(unwrapShellCommand('node -e "1"')).toEqual({ name: 'Bash', command: 'node -e "1"' });
+    expect(unwrapShellCommand('cmd.exe /d /c "echo hi"')).toEqual({ name: 'Cmd', command: 'echo hi' });
+    expect(tr().push('item/started', item('commandExecution', 'ps', { command: 'powershell -Command "Get-Date"' }))[0])
+      .toMatchObject({ name: 'PowerShell', rawInput: { command: 'Get-Date' } });
+    expect(unwrapShellCommand('ls -la')).toEqual({ name: 'Bash', command: 'ls -la' });
   });
 
   it('fileChange 被拒绝 → failed', () => {

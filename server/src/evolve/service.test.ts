@@ -99,6 +99,7 @@ describe('isWaitTool 与 skillTargetFromSummary', () => {
 
   it('仅把 claude-plugin 下的内置 skill / 包装脚本归因到对应 skill，排除 evolve', () => {
     expect(skillTargetFromSummary('/home/u/.cosyee/claude-plugin/bin/cosyee-browser open https://a.com')).toBe('skill:cosyee:browser');
+    expect(skillTargetFromSummary('node "C:/a b/claude-plugin/bin/cosyee-browser.mjs" profiles')).toBe('skill:cosyee:browser');
     expect(skillTargetFromSummary('node C:\\Users\\u\\.cosyee\\claude-plugin\\bin\\cosyee-2fa.mjs code')).toBe('skill:cosyee:2fa');
     expect(skillTargetFromSummary('python /x/claude-plugin/skills/video/scripts/extract.py')).toBe('skill:cosyee:video');
     expect(skillTargetFromSummary('/x/claude-plugin/skills/evolve/SKILL.md')).toBeNull();

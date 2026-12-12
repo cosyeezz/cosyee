@@ -111,7 +111,7 @@ describe('skillAssets', () => {
   });
 
   it('renderSkillDir 合并已有 allowed-tools（逗号分隔 / 方括号 / YAML 列表）并对含空格包装路径加引号', () => {
-    const wrapper = 'C:/Program Files/App/bin/cosyee-hello';
+    const wrapper = 'node "C:/Program Files/App/bin/cosyee-hello.mjs"';
     const cases: Array<{ name: string; fm: string; expectedFm: string }> = [
       {
         name: 'comma',
@@ -150,7 +150,7 @@ describe('skillAssets', () => {
 
       const md = fs.readFileSync(path.join(target, 'SKILL.md'), 'utf8');
       expect(md.startsWith(c.expectedFm), c.name).toBe(true);
-      expect(md).toContain(`\n!\`'${wrapper}' section 2fa\`\n`);
+      expect(md).toContain(`\n!\`${wrapper} section 2fa\`\n`);
     }
   });
 

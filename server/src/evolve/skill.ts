@@ -8,6 +8,7 @@
 //   - 监听源码 assets 目录与用户 assets 目录，改动后去抖重渲染
 import fs from 'node:fs';
 import path from 'node:path';
+import { agentCommand } from '../agentCommand.js';
 import { agentApiCliHelperSource, agentApiFileExportLine, defaultAgentApiFile } from '../agentApiCli.js';
 import { PLUGIN_NAME, shq } from '../browser/skill.js';
 import { fillTemplate, readSkillAsset, renderSkillDir, writeIfChanged } from '../skillAssets.js';
@@ -60,16 +61,17 @@ export function skillAssetsSourceDir(repoRoot: string, dir: string): string {
 function evolveSkillVars(wrapper: string): Record<string, string> {
   return {
     SKILL_NAME: EVOLVE_SKILL_NAME,
-    W: shq(wrapper),
+    W: agentCommand({ mjs: wrapper + '.mjs', fallback: shq(wrapper) }),
   };
 }
 
-/** 插件目录下 evolve 包装脚本的路径（写进文档与提示词用：Windows 上换成正斜杠） */
+/** 插件目录下 evolve 命令（写进文档与提示词用：Windows 上换成正斜杠） */
 export function evolveWrapperPath(pluginDir: string, platform: NodeJS.Platform = process.platform): string {
-  return posixPath(path.join(pluginDir, 'bin', 'cosyee-evolve'), platform);
+  const wrapper = posixPath(path.join(pluginDir, 'bin', 'cosyee-evolve'), platform);
+  return agentCommand({ mjs: wrapper + '.mjs', fallback: shq(wrapper) });
 }
 
-/** 最近一次 ensureEvolvePlugin 生成的包装脚本路径（主会话委派指引里的上报句用）；还没生成过时为 null */
+/** 最近一次 ensureEvolvePlugin 生成的命令（主会话委派指引里的上报句用）；还没生成过时为 null */
 let currentWrapper: string | null = null;
 export function currentEvolveWrapper(): string | null {
   return currentWrapper;
@@ -208,14 +210,14 @@ ${electronLine}${apiFileLine}exec ${shq(opts.nodeBin)} ${shq(opts.cliScript)} "$
 }
 
 /** 零依赖 CLI（cosyee-evolve.mjs）：优先读 COSYEE_API_URL / COSYEE_AGENT_TOKEN，缺失或 401/403 时回退读 agent-api.json */
-export function evolveCliSource(): string {
+export function evolveCliSource(agentApiFile?: string | null): string {
   return `#!/usr/bin/env node
 // 内置能力自我优化 CLI（自动生成，零依赖）
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-${agentApiCliHelperSource()}
+${agentApiCliHelperSource(agentApiFile)}
 
 function usage(exitCode = 0) {
   const msg = [
@@ -904,10 +906,10 @@ export function ensureEvolvePlugin(o: EvolvePluginOptions): string {
 
   const cliScript = path.join(o.pluginDir, 'bin', 'cosyee-evolve.mjs');
   const wrapper = path.join(o.pluginDir, 'bin', 'cosyee-evolve');
-  currentWrapper = posixPath(wrapper, platform);
+  currentWrapper = evolveWrapperPath(o.pluginDir, platform);
   const rawApiFile = o.agentApiFile !== undefined ? o.agentApiFile : defaultAgentApiFile();
   const agentApiFile = rawApiFile ? posixPath(rawApiFile, platform) : null;
-  writeIfChanged(cliScript, evolveCliSource(), 0o644);
+  writeIfChanged(cliScript, evolveCliSource(agentApiFile), 0o644);
   writeIfChanged(
     wrapper,
     evolveWrapperScript({ nodeBin, cliScript: posixPath(cliScript, platform), isElectron, agentApiFile }),

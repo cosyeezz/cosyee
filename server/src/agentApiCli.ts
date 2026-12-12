@@ -1,6 +1,6 @@
 // 内置 skill 零依赖 CLI 共用的本机代理 API 寻址与 401/403 令牌刷新重试逻辑：
-//   - 包装脚本导出 COSYEE_AGENT_API_FILE（由服务端按真实的 cosyeeHome() 算出），避免子代理改写 HOME 后找不到 agent-api.json
-//   - CLI 优先读 COSYEE_API_URL / COSYEE_AGENT_TOKEN，缺失时回退读 COSYEE_AGENT_API_FILE → COSYEE_HOME → os.homedir() → USERPROFILE
+//   - 脚本内置 agent-api.json 路径，sh 入口另导出 COSYEE_AGENT_API_FILE（由服务端按真实的 cosyeeHome() 算出），避免子代理改写 HOME 后找不到 agent-api.json
+//   - CLI 优先读 COSYEE_API_URL / COSYEE_AGENT_TOKEN，缺失时回退读 COSYEE_AGENT_API_FILE → 内置路径 → COSYEE_HOME → os.homedir() → USERPROFILE
 //   - 当请求用的是环境变量令牌且返回 401/403（常驻进程跨重启携带旧令牌）时，重读 agent-api.json 并用不同的地址/令牌重试一次
 import path from 'node:path';
 import { cosyeeHome } from './paths.js';
@@ -18,14 +18,23 @@ export function agentApiFileExportLine(agentApiFile?: string | null): string {
 }
 
 /** 供零依赖 .mjs CLI 嵌入的公共 JS 源码（依赖调用方已 import fs / os / path） */
-export function agentApiCliHelperSource(): string {
-  return String.raw`function readAgentApiFile() {
+export function agentApiCliHelperSource(agentApiFile?: string | null): string {
+  return String.raw`if (Number(process.versions.node.split('.')[0]) < 18) {
+  console.error('需要 Node.js 18 或更高版本');
+  process.exit(2);
+}
+const BAKED_AGENT_API_FILE = ${JSON.stringify(agentApiFile ?? '')};
+if (!process.env.COSYEE_AGENT_API_FILE?.trim() && BAKED_AGENT_API_FILE) {
+  process.env.COSYEE_AGENT_API_FILE = BAKED_AGENT_API_FILE;
+}
+function readAgentApiFile() {
   const candidates = [];
   const explicit = (process.env.COSYEE_AGENT_API_FILE || '').trim();
   if (explicit) candidates.push(explicit);
+  if (BAKED_AGENT_API_FILE && BAKED_AGENT_API_FILE !== explicit) candidates.push(BAKED_AGENT_API_FILE);
   const dataHome = (process.env.COSYEE_HOME || '').trim();
   if (dataHome) candidates.push(path.join(dataHome, 'agent-api.json'));
-  const home = os.homedir();
+  const home = process.env.HOME || os.homedir();
   if (home) candidates.push(path.join(home, '.cosyee', 'agent-api.json'));
   const up = (process.env.USERPROFILE || '').trim();
   if (up && up !== home) candidates.push(path.join(up, '.cosyee', 'agent-api.json'));

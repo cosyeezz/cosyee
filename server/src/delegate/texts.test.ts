@@ -146,9 +146,9 @@ describe('委派指引', () => {
     expect(sub).toContain(`${CLI} report --point exec_issue --target <对象> --what "<现象>" --evidence "<命令与输出，或规则原文与出处>"`);
     expect(sub).toContain('对象填 skill:cosyee:<名>、tool:<工具名> 或 agent:<你的代理类型>；填错会返回可选列表。');
     expect(sub).not.toContain('delegate:guidance');
-    const main = execIssueText('main', '/a b/cosyee-evolve');
+    const main = execIssueText('main', 'node "/a b/cosyee-evolve.mjs"');
     expect(main.startsWith('【问题上报】\n')).toBe(true);
-    expect(main).toContain("'/a b/cosyee-evolve' report --point exec_issue");
+    expect(main).toContain('node "/a b/cosyee-evolve.mjs" report --point exec_issue');
     expect(main).toContain('delegate:guidance，或 agent:<代理类型>（委派结果核验不通过时用它）');
   });
 

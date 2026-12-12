@@ -1,13 +1,16 @@
 // 给 Claude 的内置浏览器 skill：Cosyee 生成一个本地插件（claude --plugin-dir），里面是
 //   .claude-plugin/plugin.json        插件名 cosyee → skill 全名 cosyee:browser
 //   skills/browser/SKILL.md           内置浏览器的能力和用法（中文，写死本机的绝对路径）
-//   bin/cosyee-browser                包装脚本：带上和面板完全一致的启动参数跑 agent-browser
+//   bin/cosyee-browser.mjs            Node 入口，带上和面板一致的启动参数跑 agent-browser
+//   bin/cosyee-browser                旧会话与 PATH 缺 node 时使用的 sh 入口
 // 官方 agent-browser skill 只作为软引用：包装脚本设好 AGENT_BROWSER_SKILLS_DIR，模型按需
 // `cosyee-browser skills get core` 读官方文档（skill-data 由 BrowserInstall 下载）；官方 skill 本身默认关掉。
 // 每次启动 claude 进程时调用，内容没变不重写。包装脚本是 POSIX sh（Windows 上 Claude 的 Bash 工具是 Git Bash）。
 import { execFileSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
+import { browserCliSource } from './cli.js';
+import { agentCommand } from '../agentCommand.js';
 import { agentApiFileExportLine, defaultAgentApiFile } from '../agentApiCli.js';
 import { browserEnvelopeScript } from '../cliEnvelope.js';
 import type { BrowserInstall } from './install.js';
@@ -672,7 +675,7 @@ ${HUMAN_INPUT_SH}`;
 function browserSkillVars(wrapper: string, platform: NodeJS.Platform): Record<string, string> {
   return {
     SKILL_NAME,
-    W: shq(wrapper),
+    W: agentCommand({ mjs: wrapper + '.mjs', fallback: shq(wrapper) }),
     KEY: platform === 'darwin' ? '⇧⌘P' : 'Ctrl+Shift+P',
   };
 }
@@ -691,23 +694,21 @@ export function ensureBrowserPlugin(o: BrowserPluginOptions): string {
   const agentApiFile = rawApiFile ? posixPath(rawApiFile, platform) : null;
   const agentHome = posixPath(o.agentHome ?? os.homedir(), platform);
   const envelopeScript = path.join(o.pluginDir, 'bin', 'cosyee-browser-envelope.mjs');
-  writeIfChanged(envelopeScript, browserEnvelopeScript(), 0o644);
-  writeIfChanged(
-    wrapper,
-    wrapperScript({
-      bin: bin ? posixPath(bin, platform) : null,
-      dataDir: posixPath(o.dataDir, platform),
-      skillsDir: posixPath(o.install.skillsDir(), platform),
-      agentHome,
-      agentApiFile,
-      envelope: {
-        nodeBin: posixPath(o.nodePath ?? process.execPath, platform),
-        script: posixPath(envelopeScript, platform),
-        isElectron: o.isElectron ?? Boolean(process.versions.electron),
-      },
-    }),
-    0o755,
-  );
+  const paths: WrapperPaths = {
+    bin: bin ? posixPath(bin, platform) : null,
+    dataDir: posixPath(o.dataDir, platform),
+    skillsDir: posixPath(o.install.skillsDir(), platform),
+    agentHome,
+    agentApiFile,
+    envelope: {
+      nodeBin: posixPath(o.nodePath ?? process.execPath, platform),
+      script: posixPath(envelopeScript, platform),
+      isElectron: o.isElectron ?? Boolean(process.versions.electron),
+    },
+  };
+  writeIfChanged(envelopeScript, browserEnvelopeScript(agentApiFile), 0o644);
+  writeIfChanged(wrapper + '.mjs', browserCliSource(paths, HUMAN_FILL_JS, HUMAN_TYPE_JS), 0o644);
+  writeIfChanged(wrapper, wrapperScript(paths), 0o755);
   writeIfChanged(
     path.join(o.pluginDir, '.claude-plugin', 'plugin.json'),
     JSON.stringify({ name: PLUGIN_NAME, description: '内置浏览器', version: '1.0.0' }, null, 2) + '\n',

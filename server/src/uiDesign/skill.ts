@@ -4,6 +4,7 @@
 //   bin/cosyee-ui                POSIX sh 包装，用当前 Node（Electron 下加 ELECTRON_RUN_AS_NODE=1）执行入口
 // 每次启动会话时调用，内容没变不重写。
 import path from 'node:path';
+import { agentCommand } from '../agentCommand.js';
 import { PLUGIN_NAME, shq } from '../browser/skill.js';
 import { fillTemplate, readSkillAsset, renderSkillDir, writeIfChanged } from '../skillAssets.js';
 
@@ -37,13 +38,13 @@ ${electronLine}exec ${shq(opts.nodeBin)} ${shq(opts.cliScript)} "$@"
 `;
 }
 
-function uiDesignVars(wrapper: string): Record<string, string> {
-  return { SKILL_NAME: UI_DESIGN_SKILL_NAME, UI: shq(wrapper) };
+function uiDesignVars(wrapper: string, mjs: string): Record<string, string> {
+  return { SKILL_NAME: UI_DESIGN_SKILL_NAME, UI: agentCommand({ mjs, fallback: shq(wrapper) }) };
 }
 
 /** 渲染 SKILL.md 正文（测试用） */
 export function uiDesignSkillMarkdown(wrapper = '/path/to/bin/cosyee-ui'): string {
-  return fillTemplate(readSkillAsset('uiDesign'), uiDesignVars(wrapper));
+  return fillTemplate(readSkillAsset('uiDesign'), uiDesignVars(wrapper, path.join(path.dirname(wrapper), '../skills/ui-design/scripts/ui.mjs')));
 }
 
 /** 生成（或刷新）ui-design skill 与包装命令到共享插件目录 */
@@ -58,7 +59,7 @@ export function ensureUiDesignPlugin(o: UiDesignPluginOptions): string {
   renderSkillDir({
     dir: 'uiDesign',
     target,
-    vars: uiDesignVars(posixPath(wrapper, platform)),
+    vars: uiDesignVars(posixPath(wrapper, platform), entry),
     footer: o.evolveFooter,
   });
   writeIfChanged(

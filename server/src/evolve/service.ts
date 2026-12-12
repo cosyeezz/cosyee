@@ -118,7 +118,7 @@ const WAIT_TOOLS: ReadonlySet<string> = new Set([
 
 const PERMISSION_TOOL_RE = /permission|can_use_tool/i;
 const PERMISSION_SUMMARY_RE = /\b(?:waiting[_ ]for[_ ]permission|permission_prompt|can_use_tool)\b|\[waiting_permission\]/i;
-const BASH_TOOL_RE = /^(?:Bash|Shell|PowerShell|run_command|execute_command)$/i;
+const BASH_TOOL_RE = /^(?:Bash|Shell|PowerShell|Cmd|run_command|execute_command)$/i;
 const RUN_IN_BG_RE = /\brun_in_background\b/i;
 
 /**

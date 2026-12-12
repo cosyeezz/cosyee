@@ -31,7 +31,7 @@ describe('内置 cosyee:sketch', () => {
     const md = fs.readFileSync(path.join(pluginDir, 'skills', 'sketch', 'SKILL.md'), 'utf8');
     expect(md).toMatch(/^---\nname: sketch\ndescription: /);
     expect(md).not.toContain('{{');
-    expect(md).toContain('/bin/cosyee-sketch');
+    expect(md).toContain('/bin/cosyee-sketch.mjs"');
     const wrapper = fs.readFileSync(path.join(pluginDir, 'bin', 'cosyee-sketch'), 'utf8');
     expect(wrapper).toContain("exec 'C:/node.exe'");
     expect(wrapper).toContain("export COSYEE_AGENT_API_FILE='C:/h/agent-api.json'");

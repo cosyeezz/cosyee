@@ -337,8 +337,8 @@ describe('子 skill 改写', () => {
       ['SKILL.md', false],
       ['references/deep/NOTES.MD', false],
     ]);
-    expect(read('SKILL.md')).toBe('# Word\n运行 /opt/p/bin/cosyee-offices run ctx7 docs\n');
-    expect(read('references/deep/NOTES.MD')).toBe('/opt/p/bin/cosyee-offices run ctx7 library\n');
+    expect(read('SKILL.md')).toBe('# Word\n运行 node "/opt/p/bin/cosyee-offices.mjs" run ctx7 docs\n');
+    expect(read('references/deep/NOTES.MD')).toBe('node "/opt/p/bin/cosyee-offices.mjs" run ctx7 library\n');
     expect(read('scripts/run.py')).toBe(FILES['scripts/run.py']);
     expect(read('.version').trim()).toBe(SHA_A);
     expect(part(m, 'skill', 'docx')).toMatchObject({ installed: true, version: 'aaaaaaa' });
@@ -370,7 +370,7 @@ describe('子 skill 改写', () => {
 
     broken = false;
     await m.update();
-    expect(read('SKILL.md')).toBe('新版 /cli run ctx7\n');
+    expect(read('SKILL.md')).toBe('新版 node "/cli.mjs" run ctx7\n');
     expect(read('.version').trim()).toBe(SHA_C);
     expect(fs.readdirSync(packsRoot())).toEqual(['docx']);
   });
@@ -393,14 +393,14 @@ describe('子 skill 改写', () => {
     world.files.set('skills/docx', { 'SKILL.md': 'x' });
     const m = make(only((_rel, _text, ctx) => ctx.cli));
     await m.update();
-    expect(read('SKILL.md')).toBe(path.join(tmp, 'plugin', 'bin', 'cosyee-offices'));
+    expect(read('SKILL.md')).toBe(`node "${tmp.replace(/\\/g, '/')}/plugin/bin/cosyee-offices.mjs"`);
   });
 
   it('Windows 上 ctx.cli 换成正斜杠', async () => {
     world.files.set('skills/docx', { 'SKILL.md': 'x' });
     const m = make(only((_rel, _text, ctx) => ctx.cli), { platform: 'win32', cliPath: () => 'C:\\a b\\bin\\cosyee-offices' });
     await m.update();
-    expect(read('SKILL.md')).toBe('C:/a b/bin/cosyee-offices');
+    expect(read('SKILL.md')).toBe('node "C:/a b/bin/cosyee-offices.mjs"');
   });
 
   it('rev 变化时即使 sha 没变也视为可更新，并在 update / install 时重新下载应用新改写', async () => {
