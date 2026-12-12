@@ -1,0 +1,531 @@
+// 保险箱面板：「验证码 / 账号 / 随笔」三个标签页；账号与随笔为左列表 + 右详情，支持本地搜索（含拼音）与 AI 搜索
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { Button, Chip, Dialog, IconButton, SegmentedControl, TextField } from '../../kit';
+import { Icon } from '../../icons/Icon';
+import TwoFactorPanel from '../../twofa/TwoFactorPanel';
+import { defaultVaultMemoClient, VaultLockedError, type VaultMemoClient } from '../../../core/vault/memoClient';
+import { useVaultMemoStore } from '../../../core/vault/memoStore';
+import type { VaultItemView, VaultSettings, VaultTypeView } from '../../../core/vault/memoTypes';
+import type { TwoFaClient } from '../../../core/twofa/store';
+import { MemoDetail } from './MemoDetail';
+import { MemoEditForm, type MemoFormValues } from './MemoEditForm';
+import { MemoComposer } from './MemoComposer';
+import { VaultSettingsView } from './VaultSettingsView';
+import { UnlockDialog } from './UnlockDialog';
+import { hlcToMs, noteExcerpt, pendingSecrets, relativeTime } from './memoFormat';
+import './VaultPanel.css';
+
+export type VaultTab = 'otp' | 'login' | 'note';
+type MainView = 'detail' | 'edit' | 'compose' | 'settings';
+
+const TABS = [
+  { value: 'otp', label: '验证码' },
+  { value: 'login', label: '账号' },
+  { value: 'note', label: '随笔' },
+] as const;
+
+const EMPTY_COPY: Record<'login' | 'note', { title: string; hint: string }> = {
+  login: { title: '还没有账号', hint: '在会话里让 AI「记一下这个账号」，或点「新建」粘贴原文整理。' },
+  note: { title: '还没有随笔', hint: '记点什么：配置步骤、地址、备忘，都可以交给模型整理成条目。' },
+};
+
+const SEARCH_DEBOUNCE_MS = 220;
+const TOAST_MS = 2400;
+
+export interface VaultPanelProps {
+  open: boolean;
+  onClose: () => void;
+  client?: VaultMemoClient;
+  /** 「验证码」标签的数据源（dev 页注入） */
+  twofaClient?: TwoFaClient;
+  initialTab?: VaultTab;
+  /** 打开后定位到某条（会话卡片点开时用） */
+  focusItemId?: string | null;
+  initialView?: MainView;
+  onOpenSync?: () => void;
+  /** 仅调试/截图：强制窄屏样式 */
+  forceNarrow?: boolean;
+  /** 仅调试/截图：禁用外部点击关闭 */
+  disableOutsideClose?: boolean;
+  /** 仅调试/截图：新建页预填原文 */
+  devComposeText?: string;
+}
+
+function isOverlayTarget(el: Element | null) {
+  return !!el?.closest('[role="dialog"], [role="menu"], [role="listbox"], [data-radix-popper-content-wrapper], .ui-scrim');
+}
+
+export function VaultPanel({
+  open,
+  onClose,
+  client = defaultVaultMemoClient,
+  twofaClient,
+  initialTab = 'login',
+  focusItemId = null,
+  initialView = 'detail',
+  onOpenSync,
+  forceNarrow = false,
+  disableOutsideClose = false,
+  devComposeText,
+}: VaultPanelProps) {
+  const [tab, setTab] = useState<VaultTab>(initialTab);
+  const [view, setView] = useState<MainView>(initialView);
+  const [types, setTypes] = useState<VaultTypeView[]>([]);
+  const [settings, setSettings] = useState<VaultSettings | null>(null);
+  const [input, setInput] = useState('');
+  const [activeTag, setActiveTag] = useState<string | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
+  const [unlockAsk, setUnlockAsk] = useState<{ resolve: () => void; reject: (e: unknown) => void } | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState<VaultItemView | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
+  const popRef = useRef<HTMLDivElement>(null);
+  const toastTimer = useRef<number>(0);
+
+  const memoType = tab === 'note' ? 'note' : 'login';
+  const store = useVaultMemoStore({ client, type: memoType });
+  const { items, loading, error, query, setQuery, aiSearch, setAiSearch, fallback, selected, setSelectedId } = store;
+
+  useEffect(() => {
+    if (!open) return;
+    let alive = true;
+    client.listTypes().then((t) => alive && setTypes(t), () => undefined);
+    client.getSettings().then((s) => alive && setSettings(s), () => undefined);
+    return () => {
+      alive = false;
+    };
+  }, [open, client]);
+
+  useEffect(() => {
+    if (focusItemId) setSelectedId(focusItemId);
+  }, [focusItemId, items, setSelectedId]);
+
+  // 本地搜索防抖；AI 搜索回车才提交（每次提交都会调一次模型）
+  useEffect(() => {
+    if (aiSearch) return;
+    const t = window.setTimeout(() => setQuery(input), SEARCH_DEBOUNCE_MS);
+    return () => window.clearTimeout(t);
+  }, [input, aiSearch, setQuery]);
+
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    window.clearTimeout(toastTimer.current);
+    toastTimer.current = window.setTimeout(() => setToast(null), TOAST_MS);
+  }, []);
+  useEffect(() => () => window.clearTimeout(toastTimer.current), []);
+
+  const withUnlock = useCallback(
+    async <T,>(fn: () => Promise<T>): Promise<T> => {
+      try {
+        return await fn();
+      } catch (e) {
+        if (!(e instanceof VaultLockedError)) throw e;
+        await new Promise<void>((resolve, reject) => setUnlockAsk({ resolve, reject }));
+        return fn();
+      }
+    },
+    [],
+  );
+
+  // 外部点击与 Esc 关闭；弹层（解锁框、菜单）打开时不处理
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: PointerEvent) => {
+      if (disableOutsideClose || unlockAsk || confirmDelete) return;
+      const el = e.target as Element | null;
+      if (!el || popRef.current?.contains(el) || isOverlayTarget(el)) return;
+      onClose();
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || unlockAsk || confirmDelete) return;
+      if (isOverlayTarget(document.activeElement)) return;
+      if (view === 'edit' || view === 'compose' || view === 'settings') {
+        setView('detail');
+        return;
+      }
+      onClose();
+    };
+    document.addEventListener('pointerdown', onDown, true);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('pointerdown', onDown, true);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [open, onClose, disableOutsideClose, unlockAsk, confirmDelete, view]);
+
+  const allTags = useMemo(() => {
+    const count = new Map<string, number>();
+    for (const it of items) for (const t of it.tags) count.set(t, (count.get(t) ?? 0) + 1);
+    return [...count.entries()].sort((a, b) => b[1] - a[1]).map(([t]) => t);
+  }, [items]);
+
+  const shown = useMemo(
+    () => (activeTag ? items.filter((it) => it.tags.includes(activeTag)) : items),
+    [items, activeTag],
+  );
+
+  const switchTab = (next: VaultTab) => {
+    setTab(next);
+    setView('detail');
+    setActiveTag(null);
+    setInput('');
+    setQuery('');
+    setSelectedId(null);
+  };
+
+  const openItem = (id: string) => {
+    setSelectedId(id);
+    setView('detail');
+    setFormError(null);
+  };
+
+  const saveEdit = async (item: VaultItemView, v: MemoFormValues) => {
+    setSaving(true);
+    setFormError(null);
+    try {
+      const pending = pendingSecrets(item);
+      const filled = Object.keys(v.secrets);
+      const remaining = pending.filter((k) => !filled.includes(k));
+      const run = () =>
+        store.updateItem(item.id, {
+          expectedRev: item.rev,
+          title: v.title,
+          tags: v.tags,
+          types: v.types,
+          note: v.note,
+          params: v.params,
+          ...(filled.length ? { secrets: v.secrets } : {}),
+          ...(remaining.length !== pending.length ? { u: { pendingSecrets: remaining } } : {}),
+        });
+      await (filled.length ? withUnlock(run) : run());
+      setView('detail');
+      showToast('已保存');
+    } catch (e) {
+      setFormError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const doDelete = async (item: VaultItemView) => {
+    setConfirmDelete(null);
+    try {
+      await store.deleteItem(item.id);
+      setSelectedId(null);
+      showToast('已删除');
+    } catch (e) {
+      showToast(`删除失败：${e instanceof Error ? e.message : String(e)}`);
+    }
+  };
+
+  if (!open) return null;
+
+  const isMemoTab = tab !== 'otp';
+  const showMain = view !== 'detail' || !!selected;
+  const organizeEnabled = settings?.ai.organize.enabled ?? true;
+  const searchEnabled = settings?.ai.search.enabled ?? true;
+  const emptyCopy = EMPTY_COPY[memoType];
+  const now = Date.now();
+
+  const main = (() => {
+    if (view === 'settings') {
+      return (
+        <VaultSettingsView
+          client={client}
+          settings={settings}
+          onSettings={setSettings}
+          onBack={() => setView('detail')}
+          onOpenSync={onOpenSync}
+          onToast={showToast}
+        />
+      );
+    }
+    if (view === 'compose') {
+      return (
+        <MemoComposer
+          key={`compose-${memoType}`}
+          client={client}
+          types={types}
+          defaultType={memoType}
+          organizeEnabled={organizeEnabled}
+          withUnlock={withUnlock}
+          createItem={store.createItem}
+          onDone={(id) => {
+            openItem(id);
+            showToast('已保存');
+            void store.refresh();
+          }}
+          onCancel={() => setView('detail')}
+          initialText={devComposeText}
+        />
+      );
+    }
+    if (!selected) {
+      return (
+        <div className="cz-vault-empty">
+          <Icon name={memoType === 'note' ? 'pencil' : 'key'} size={20} />
+          <p className="cz-vault-empty__title">选择左侧一条查看</p>
+        </div>
+      );
+    }
+    if (view === 'edit') {
+      const sensitiveHas: Record<string, boolean> = {};
+      for (const [k, v] of Object.entries(selected.params)) {
+        if (v && typeof v === 'object' && 'has' in v) sensitiveHas[k] = !!(v as { has: boolean }).has;
+      }
+      return (
+        <div className="cz-vault-main__scroll">
+          <div className="cz-vault-detail__head">
+            <h2 className="cz-vault-detail__title">编辑</h2>
+          </div>
+          <MemoEditForm
+            key={`edit-${selected.id}`}
+            mode="edit"
+            initial={selected}
+            types={types}
+            sensitiveHas={sensitiveHas}
+            busy={saving}
+            error={formError}
+            submitLabel="保存"
+            storageKey="vault-memo-edit"
+            onSubmit={(v) => void saveEdit(selected, v)}
+            onCancel={() => setView('detail')}
+          />
+        </div>
+      );
+    }
+    return (
+      <MemoDetail
+        item={selected}
+        types={types}
+        client={client}
+        onEdit={() => {
+          setFormError(null);
+          setView('edit');
+        }}
+        onDelete={() => setConfirmDelete(selected)}
+        onBack={() => setSelectedId(null)}
+        onFillSecret={() => {
+          setFormError(null);
+          setView('edit');
+        }}
+        onToast={showToast}
+        withUnlock={withUnlock}
+      />
+    );
+  })();
+
+  const pop = (
+    <div
+      ref={popRef}
+      className={`cz-vault-pop${forceNarrow ? ' is-narrow' : ''}`}
+      role="dialog"
+      aria-label="保险箱"
+    >
+      <div className="cz-vault-head">
+        <SegmentedControl
+          className="cz-vault-head__tabs"
+          size="sm"
+          aria-label="保险箱分类"
+          items={TABS}
+          value={tab}
+          onChange={(v) => switchTab(v as VaultTab)}
+        />
+        <span className="cz-vault-head__spacer" />
+        <div className="cz-vault-head__actions">
+          {isMemoTab && (
+            <Button
+              variant="neutral"
+              size="sm"
+              onClick={() => {
+                setSelectedId(null);
+                setView('compose');
+              }}
+            >
+              <Icon name="plus" size={13} />
+              新建
+            </Button>
+          )}
+          <IconButton
+            aria-label="保险箱设置"
+            variant="ghost"
+            size="sm"
+            aria-pressed={view === 'settings'}
+            onClick={() => setView(view === 'settings' ? 'detail' : 'settings')}
+          >
+            <Icon name="settings" size={15} />
+          </IconButton>
+          <IconButton aria-label="关闭保险箱" variant="ghost" size="sm" onClick={onClose}>
+            <Icon name="close" size={15} />
+          </IconButton>
+        </div>
+      </div>
+
+      {tab === 'otp' && view !== 'settings' ? (
+        <div className="cz-vault-body cz-vault-body--single">
+          <TwoFactorPanel open embedded onClose={onClose} client={twofaClient} />
+        </div>
+      ) : tab === 'otp' ? (
+        <div className="cz-vault-body cz-vault-body--single">
+          <section className="cz-vault-main">{main}</section>
+        </div>
+      ) : (
+        <div className="cz-vault-body" data-view={showMain ? 'detail' : 'list'}>
+          <aside className="cz-vault-side" aria-label={memoType === 'note' ? '随笔列表' : '账号列表'}>
+            <div className="cz-vault-side__search">
+              <TextField
+                size="sm"
+                type="search"
+                aria-label="搜索"
+                placeholder={aiSearch ? '描述要找的内容，回车搜索' : '搜索，支持拼音首字母'}
+                prefix={<Icon name={aiSearch ? 'wand' : 'search'} size={13} />}
+                value={input}
+                onChange={(e) => setInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    setQuery(input);
+                  }
+                }}
+              />
+              <Chip
+                size="sm"
+                variant={aiSearch ? 'accent' : 'neutral'}
+                aria-pressed={aiSearch}
+                disabled={!searchEnabled}
+                title={searchEnabled ? '用搜索模型理解你的描述' : '搜索模型已在设置中关闭'}
+                onClick={() => {
+                  setAiSearch(!aiSearch);
+                  if (aiSearch) setQuery(input);
+                }}
+              >
+                AI
+              </Chip>
+            </div>
+            {allTags.length > 0 && (
+              <div className="cz-vault-side__tags" role="group" aria-label="按标签筛选">
+                {allTags.map((t) => (
+                  <Chip
+                    key={t}
+                    size="sm"
+                    variant={activeTag === t ? 'accent' : 'neutral'}
+                    aria-pressed={activeTag === t}
+                    onClick={() => setActiveTag(activeTag === t ? null : t)}
+                  >
+                    {t}
+                  </Chip>
+                ))}
+              </div>
+            )}
+            {aiSearch && fallback && query && <p className="cz-vault-side__hint">模型不可用，已改用本地搜索</p>}
+            {error ? (
+              <div className="cz-vault-empty">
+                <p className="cz-vault-empty__title">加载失败</p>
+                <p>{error.message}</p>
+                <Button variant="neutral" size="sm" onClick={() => void store.refresh()}>
+                  重试
+                </Button>
+              </div>
+            ) : shown.length === 0 && !loading ? (
+              query || activeTag ? (
+                <div className="cz-vault-empty">
+                  <p className="cz-vault-empty__title">没有找到</p>
+                  <p>{aiSearch ? '换个说法试试' : '试试拼音首字母，或打开 AI 搜索'}</p>
+                </div>
+              ) : (
+                <div className="cz-vault-empty">
+                  <Icon name={memoType === 'note' ? 'pencil' : 'key'} size={20} />
+                  <p className="cz-vault-empty__title">{emptyCopy.title}</p>
+                  <p>{emptyCopy.hint}</p>
+                  <Button variant="neutral" size="sm" onClick={() => setView('compose')}>
+                    <Icon name="plus" size={13} />
+                    新建
+                  </Button>
+                </div>
+              )
+            ) : (
+              <ul className="cz-vault-list" role="listbox" aria-label="条目">
+                {shown.map((it) => {
+                  const pending = pendingSecrets(it).length > 0;
+                  const user = typeof it.params['login.username'] === 'string' ? (it.params['login.username'] as string) : '';
+                  const sub = memoType === 'login' ? user || noteExcerpt(it.note, 40) : noteExcerpt(it.note, 60);
+                  return (
+                    <li
+                      key={it.id}
+                      className="cz-vault-row"
+                      role="option"
+                      tabIndex={0}
+                      aria-selected={selected?.id === it.id && view !== 'compose' && view !== 'settings'}
+                      onClick={() => openItem(it.id)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          openItem(it.id);
+                        }
+                      }}
+                    >
+                      <div className="cz-vault-row__top">
+                        <span className="cz-vault-row__title">{it.title || '未命名'}</span>
+                        {pending && <span className="cz-vault-row__dot" aria-label="有待补填的密码" />}
+                        <span className="cz-vault-row__time">{relativeTime(hlcToMs(it.updatedHlc), now)}</span>
+                      </div>
+                      {sub && <div className="cz-vault-row__sub">{sub}</div>}
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </aside>
+          <section className="cz-vault-main">{main}</section>
+        </div>
+      )}
+
+      {toast && (
+        <div className="cz-vault-toast" role="status">
+          {toast}
+        </div>
+      )}
+
+      {unlockAsk && (
+        <UnlockDialog
+          client={client}
+          onUnlocked={() => {
+            unlockAsk.resolve();
+            setUnlockAsk(null);
+          }}
+          onCancel={() => {
+            unlockAsk.reject(new Error('已取消解锁'));
+            setUnlockAsk(null);
+          }}
+        />
+      )}
+
+      {confirmDelete && (
+        <Dialog
+          title="删除这条？"
+          size="sm"
+          dismiss="outside"
+          alert
+          onClose={() => setConfirmDelete(null)}
+          footer={
+            <>
+              <Button variant="ghost" size="sm" onClick={() => setConfirmDelete(null)}>
+                保留
+              </Button>
+              <Button variant="danger" size="sm" onClick={() => void doDelete(confirmDelete)}>
+                删除
+              </Button>
+            </>
+          }
+        >
+          <p className="cz-vault-settings__desc">
+            「{confirmDelete.title || '未命名'}」及其 🔒 内容会从所有同步设备上删除。
+          </p>
+        </Dialog>
+      )}
+    </div>
+  );
+
+  return createPortal(pop, document.body);
+}

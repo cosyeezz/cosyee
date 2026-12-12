@@ -60,6 +60,8 @@ function makeStubClient(items: VaultItemView[], overrides: Partial<VaultMemoClie
     commitDraft: vi.fn(async () => ({ id: 'x' })),
     aiSearch: vi.fn(async () => ({ ids: [], fallback: false })),
     replySecret: vi.fn(async () => {}),
+    uploadPhoto: vi.fn(async () => ({ id: "att", mime: "image/png", size: 0 })),
+    photoBlob: vi.fn(async () => new Blob()),
     ...overrides,
   };
 }

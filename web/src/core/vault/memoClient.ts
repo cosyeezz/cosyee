@@ -25,6 +25,10 @@ export interface VaultMemoClient {
   commitDraft(draftId: string, edits: VaultDraftEdits): Promise<{ id: string }>;
   aiSearch(input: { q: string; type?: string }): Promise<{ ids: string[]; fallback: boolean }>;
   replySecret(cardId: string, values: Record<string, string> | null): Promise<void>;
+  /** 上传条目照片（原图，≤8 MB），引用写入 u.photo */
+  uploadPhoto(itemId: string, file: Blob): Promise<{ id: string; mime: string; size: number }>;
+  /** 取回解密后的照片 */
+  photoBlob(attachmentId: string): Promise<Blob>;
 }
 
 export class VaultLockedError extends Error {
@@ -95,5 +99,30 @@ export const defaultVaultMemoClient: VaultMemoClient = {
   aiSearch: input => request('ai/search', 'POST', input),
   replySecret: async (id, values) => {
     await request('secret-requests/' + encodeURIComponent(id) + '/reply', 'POST', { values });
+  },
+  async uploadPhoto(itemId, file) {
+    const sent = token;
+    const response = await fetch('/api/vault/' + itemPath(itemId) + '/attachments', {
+      method: 'POST',
+      headers: { 'content-type': file.type || 'image/jpeg', 'x-cosyee-vault-unlock': sent },
+      body: file,
+    });
+    const data = await response.json().catch(() => ({}));
+    if (response.status === 403 && data?.code === 'vault_locked') {
+      if (sent === token) token = '';
+      throw new VaultLockedError();
+    }
+    if (!response.ok) throw new ApiError(data?.error ?? 'HTTP ' + response.status, response.status, data);
+    return data;
+  },
+  async photoBlob(attachmentId) {
+    const response = await fetch('/api/vault/attachments/' + encodeURIComponent(attachmentId), {
+      headers: { 'x-cosyee-vault-unlock': token },
+    });
+    if (!response.ok) {
+      const data = await response.json().catch(() => ({}));
+      throw new ApiError(data?.error ?? 'HTTP ' + response.status, response.status, data);
+    }
+    return response.blob();
   },
 };

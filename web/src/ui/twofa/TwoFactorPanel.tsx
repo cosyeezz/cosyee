@@ -86,6 +86,8 @@ export interface TwoFactorPanelProps {
   initialAddMenuOpen?: boolean;
   /** 可选注入邮箱账号列表（用于反显关联邮箱；未传时打开面板自动拉取） */
   mailAccounts?: MailAccount[];
+  /** 嵌入到宿主面板（保险箱「验证码」标签）：不走 portal、不做外部点击关闭、去掉浮层外壳 */
+  embedded?: boolean;
 }
 
 type PanelMode =
@@ -175,6 +177,7 @@ export default function TwoFactorPanel({
   disableOutsideClose = false,
   initialAddMenuOpen = false,
   mailAccounts: mailAccountsProp,
+  embedded = false,
 }: TwoFactorPanelProps) {
   const panelRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
@@ -578,7 +581,7 @@ export default function TwoFactorPanel({
 
   // 点击外部关闭（忽略标题栏和顶栏触发按钮，也忽略打开的子弹窗/菜单）
   useEffect(() => {
-    if (!open || disableOutsideClose) return;
+    if (!open || disableOutsideClose || embedded) return;
     const onDown = (e: MouseEvent) => {
       if (hasSubOverlay) return;
       const target = e.target as HTMLElement | null;
@@ -589,7 +592,7 @@ export default function TwoFactorPanel({
     };
     document.addEventListener('mousedown', onDown);
     return () => document.removeEventListener('mousedown', onDown);
-  }, [open, disableOutsideClose, hasSubOverlay, onClose]);
+  }, [open, disableOutsideClose, embedded, hasSubOverlay, onClose]);
 
   // 复制验证码 + 记录使用次数
   const handleCopyEntry = useCallback(
@@ -977,12 +980,12 @@ export default function TwoFactorPanel({
   const noTags = store.data.tags.length === 0;
   const dragging = !!drag;
 
-  return createPortal(
+  const tree = (
     <>
       <div
         ref={panelRef}
-        className={`cz-2fa-pop${leaving ? ' is-leaving' : ''}${forceNarrow ? ' is-narrow' : ''}${dragging ? ' is-dragging' : ''}${dragging && (drag?.intoGroupId != null || drag?.crumbId !== undefined) ? ' is-into' : ''}`}
-        role="dialog"
+        className={`cz-2fa-pop${embedded ? ' is-embedded' : ''}${leaving ? ' is-leaving' : ''}${forceNarrow ? ' is-narrow' : ''}${dragging ? ' is-dragging' : ''}${dragging && (drag?.intoGroupId != null || drag?.crumbId !== undefined) ? ' is-into' : ''}`}
+        role={embedded ? 'region' : 'dialog'}
         aria-label="动态验证码"
         {...inertLeaving(leaving)}
       >
@@ -1461,7 +1464,7 @@ export default function TwoFactorPanel({
         }}
         onClose={() => setTagManagerOpen(false)}
       />
-    </>,
-    document.body,
+    </>
   );
+  return embedded ? tree : createPortal(tree, document.body);
 }

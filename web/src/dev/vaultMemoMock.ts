@@ -620,6 +620,12 @@ export function makeVaultMemoMock(scene: VaultMemoMockScene): VaultMemoClient {
       return { ids: list.map((item) => item.id).reverse(), fallback: false };
     },
 
+    async uploadPhoto(_itemId, file) {
+      return { id: 'att-mock', mime: file.type || 'image/jpeg', size: file.size };
+    },
+    async photoBlob() {
+      return new Blob([], { type: 'image/png' });
+    },
     async replySecret(_cardId, _values) {
       // mock 中无需额外状态
     },
