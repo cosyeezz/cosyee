@@ -1,5 +1,10 @@
-// 主会话与子代理系统提示词拼装的唯一来源（纯函数，不读文件；文件取值由调用方完成并传入）。
-import type { PromptEditable, PromptSegment, PromptSourceKind } from '@cosyee/shared';
+// 主会话与子代理系统提示词拼装。仅 agy / pi 主会话额外读取技能与项目记忆。
+import fs from 'node:fs';
+import path from 'node:path';
+import { listDiskSkills, skillDescription } from '../skillsDisk.js';
+import type { EngineId } from '../engine/types.js';
+import { baseClaudeHome, cosyeeHome, encodeCwdCandidates, projectsDir } from '../paths.js';
+import { BUILTIN_SKILLS, type SkillMode, type PromptEditable, type PromptSegment, type PromptSourceKind } from '@cosyee/shared';
 import { AGY_DELEGATE_SYSTEM_PROMPT } from '../accounts/agy-env.js';
 import { renderGuidance } from '../delegate/texts.js';
 import { cavemanLine, type CavemanLevel } from '../toolkit/caveman.js';
@@ -26,7 +31,30 @@ export const WORK_PROMPT = {
     '- 留档：对话或执行中出现的信息，压缩后丢了会影响任务的（用户的选择和要求、否决的方案、拿到的 id、实测结论等），当场用 record_decision 用一两句话记下。先记再写回复。',
 } as const;
 
-export interface MainPromptOptions {
+export interface SkillScope {
+  cwd?: string;
+  configDir?: string;
+  pluginDir?: string;
+  /** 会话的有效映射，含手动、重叠和强制关闭的技能。 */
+  skillOverrides?: Readonly<Record<string, SkillMode>>;
+}
+
+export function visibleSkills(scope: SkillScope) {
+  const skills = new Map<string, string>();
+  const plugin = scope.pluginDir ?? path.join(cosyeeHome(), 'claude-plugin');
+  for (const s of listDiskSkills(plugin, null)) {
+    if (s.source === 'userSettings') skills.set('cosyee:' + s.name, s.dir);
+  }
+  for (const s of listDiskSkills(scope.configDir ?? baseClaudeHome(), scope.cwd ?? null)) {
+    if (!skills.has(s.name)) skills.set(s.name, s.dir);
+  }
+  return Array.from(skills, ([name, dir]) => ({ name, dir }))
+    .filter(({ name }) => (scope.skillOverrides?.[name] ?? (BUILTIN_SKILLS.includes(name) ? 'on' : 'off')) === 'on')
+    .map(({ name, dir }) => ({ name, dir, description: skillDescription(dir) ?? '' }));
+}
+
+export interface MainPromptOptions extends SkillScope {
+  engine?: EngineId;
   planMode: boolean;
   intentTools: boolean;
   delegate: { enabled: ReadonlySet<string>; template: string } | null;
@@ -133,6 +161,40 @@ export function assembleMainPrompt(opts: MainPromptOptions): PromptSegment[] {
     });
   }
 
+  if (opts.engine && opts.engine !== 'claude') {
+    for (const seg of segs) {
+      if (seg.id === 'main:work' || seg.id === 'main:delegate') {
+        seg.text = seg.text.replace(/\b(confirm_intent|record_decision|request_compaction|delegate(?:_send|_result|_stop|_agents)?)\b/g, 'mcp__cosyee__$1');
+      }
+    }
+    const lines = [
+      '用 EnterPlanMode 进入计划模式，用 ExitPlanMode 提交完整方案，用 AskUserQuestion 提问。',
+      '工具返回等待用户回应时，结束本轮，收到下一轮结果后再继续。',
+    ];
+    if (opts.engine === 'agy') {
+      lines.push('不要使用原生子代理，invoke_subagent 和 define_subagent 会被拒绝。委派请用 mcp__cosyee__delegate。');
+    }
+    const skills = visibleSkills(opts);
+    if (skills.length) {
+      lines.push('【可用技能】调用 Skill 工具，传入完整技能名 skill 获取正文。');
+      for (const skill of skills) lines.push('- ' + skill.name + ' ' + skill.description);
+    }
+    if (opts.cwd) {
+      for (const key of encodeCwdCandidates(opts.cwd)) {
+        const index = path.join(projectsDir(), key, 'memory', 'MEMORY.md');
+        try {
+          const memory = fs.readFileSync(index, 'utf8').trim();
+          if (memory) lines.push('【自动记忆】' + index, memory);
+          break;
+        } catch { /* 尚未建立索引或盘符大小写不同 */ }
+      }
+    }
+    segs.push({
+      id: 'main:engine', title: '引擎工具与记忆', text: lines.join('\n'),
+      source: { kind: 'code', ref: 'server/src/systemPrompt/assemble.ts:assembleMainPrompt' },
+      editable: 'code',
+    });
+  }
   return segs;
 }
 

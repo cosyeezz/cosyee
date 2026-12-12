@@ -1,4 +1,8 @@
-import { describe, expect, it } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { encodeCwd } from '../paths.js';
+import { describe, expect, it, vi } from 'vitest';
 import { AGY_DELEGATE_SYSTEM_PROMPT } from '../accounts/agy-env.js';
 import { buildArgs } from '../claude/runner.js';
 import { agentSystemPrompt, BUILTIN_AGENTS } from '../delegate/agents.js';
@@ -253,4 +257,71 @@ describe('运行时与拼装纯函数一致性', () => {
     });
     expect(codexSegs.map((s) => s.id)).toEqual(['sub:agent', 'sub:notes']);
   });
+});
+
+it('锁定 Claude 主会话提示词全文', () => {
+  const opts = {
+    planMode: true, intentTools: true, caveman: null,
+    delegate: { enabled: new Set(['research']), template: FACTORY_TEXTS['prompts/guidance.md']! },
+    global: '偏好', peer: '跨机', report: '上报',
+  };
+  const baseline = joinPromptSegments(assembleMainPrompt(opts));
+  expect(joinPromptSegments(assembleMainPrompt({ ...opts, engine: 'claude' }))).toBe(baseline);
+  expect(baseline).toMatchInlineSnapshot(`"【回复】
+- 引用文件用 Markdown 链接 [文件名](路径)，绝对路径、正斜杠；指定行写成 (路径:行号)；路径含空格用 <> 包住；文件链接不放进反引号。
+- 让用户执行的命令放进标了 shell 语言的代码块（如 \`\`\`powershell）。
+
+【工作方式】
+- 讨论：按主题分类讲清楚；某一类里有需要用户选的，就地写出选项和推荐，不集中罗列到末尾。
+- 意图确认：开始执行前调用 confirm_intent，分条复述对需求的理解；倒计时内用户可纠正，超时按原理解执行。需要讨论取舍时先讨论，定了再用 confirm_intent 复述结论。纯问答、用户的纠正或回答不调用。
+- 计划模式：confirm_intent 通过后，凡是要改代码、配置的工作（含修复）直接进入计划模式写方案，方案会保存，丢了上下文也能接着做；几行以内的小改跳过。方案卡倒计时内无反馈会自动执行。不为澄清而进入；方案被打回且还在讨论时，用文字讨论，定了再走一遍 confirm_intent 后重新提交。
+- 方案格式：一句目标 → 改动清单表（改什么 / 为什么 / 代价）→ 细节 → 执行交接。
+- 留档：对话或执行中出现的信息，压缩后丢了会影响任务的（用户的选择和要求、否决的方案、拿到的 id、实测结论等），当场用 record_decision 用一两句话记下。先记再写回复。
+
+【委派】
+你是编排者：理解意图、定方向和验收标准、分派、验收；执行交给子代理。
+- 分派：主动用 mcp__cosyee__delegate；调研派 research；互不依赖的并行。
+- 任务：一次只问一个问题，写清交付物、验收标准（含性能等非功能要求）、停止条件。
+- 自己做：三轮工具调用内能查清的事、几行改动、需要用户拍板的决定；界面相关的活按 ui-design skill 自己做，查代码和截图照样派出去；一开始就看得出要跨模块查的直接派，不等查满三轮。
+- 改派：自己查满三轮仍没结论，或用户补充后要跨模块查，立即停手，把已知结论和 file:line 写进任务派出去；「快查完了」不是继续的理由。
+- 验收：对照验收标准看汇报和 diff，抽查关键处，不重做；不合格用 delegate_send 在原会话纠正。
+- 纠偏：执行中收到用户纠正，先用 delegate_send 转给正在运行的相关子代理。
+
+偏好
+
+跨机
+
+上报"`);
+});
+
+it.each(['agy', 'pi'] as const)('%s 使用桥工具、可调用技能和当前项目记忆', (engine) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kit-prompt-'));
+  vi.stubEnv('CLAUDE_CONFIG_DIR', root);
+  try {
+    for (const name of ['sample', 'hidden', 'manual']) {
+      const dir = path.join(root, 'skills', name);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'SKILL.md'), '---\ndescription: 描述-' + name + '\n---\n私有正文');
+    }
+    const memory = path.join(root, 'projects', encodeCwd(root), 'memory');
+    fs.mkdirSync(memory, { recursive: true });
+    fs.writeFileSync(path.join(memory, 'MEMORY.md'), '项目记忆索引');
+    const prompt = joinPromptSegments(assembleMainPrompt({
+      engine, cwd: root, pluginDir: root, skillOverrides: { sample: 'on', hidden: 'off', manual: 'user-invocable-only' },
+      planMode: true, intentTools: true, caveman: null, global: '', peer: '', report: '',
+      delegate: { enabled: new Set(['research']), template: FACTORY_TEXTS['prompts/guidance.md']! },
+    }));
+    expect(prompt).toContain('mcp__cosyee__confirm_intent');
+    expect(prompt).toContain('mcp__cosyee__delegate_send');
+    expect(prompt).not.toContain('mcp__cosyee__mcp__');
+    expect(prompt).toContain('ExitPlanMode');
+    expect(prompt).toContain('AskUserQuestion');
+    expect(prompt).toContain('sample 描述-sample');
+    expect(prompt).not.toMatch(/描述-hidden|描述-manual|私有正文/);
+    expect(prompt.endsWith('项目记忆索引')).toBe(true);
+    expect(prompt.includes('invoke_subagent')).toBe(engine === 'agy');
+  } finally {
+    vi.unstubAllEnvs();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

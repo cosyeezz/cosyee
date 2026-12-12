@@ -412,3 +412,19 @@ export class CosyeeMcp {
     }
   }
 }
+
+/** 仅供外部引擎注册。旧会话迟到的清理不能撤销新实例。 */
+const sessionHandlers = new Map<string, CosyeeMcp>();
+
+export function registerSessionMcp(sessionId: string, handler: CosyeeMcp): () => void {
+  sessionHandlers.set(sessionId, handler);
+  return () => {
+    if (sessionHandlers.get(sessionId) !== handler) return;
+    sessionHandlers.delete(sessionId);
+    handler.abortAll();
+  };
+}
+
+export function mcpForSession(sessionId: string): CosyeeMcp | undefined {
+  return sessionHandlers.get(sessionId);
+}
