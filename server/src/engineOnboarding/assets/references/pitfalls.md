@@ -10,7 +10,7 @@
 
 ## 方案卡已驳回，模型却先结束当前轮
 
-`agy` 的 ExitPlanMode 即时返回方案卡（registerEngineMcp 默认 immediate），用户答复通过隐藏续轮送达：驳回时模型先结束当前轮，下一轮收到反馈后修改并再次提交方案。pi 传 `immediate: false`（engine/pi/bridge.ts），工具调用阻塞到用户答复，反馈直接作为工具结果返回，与 cc 一致。验收 agy 时追踪同一张卡的 toolUseId，核对下一轮反馈与重新提交的方案。
+`agy` 的 ExitPlanMode 即时返回方案卡（registerEngineMcp 默认 immediate），用户答复通过隐藏续轮送达：驳回时模型先结束当前轮，下一轮收到反馈后修改并再次提交方案。pi 传 `immediate: false`（engine/pi/bridge.ts），工具调用阻塞到用户答复，反馈直接作为工具结果返回，与 cc 一致。验收 `agy` 时追踪同一张卡的 toolUseId，核对下一轮反馈与重新提交的方案。
 
 ## `agy` 的 hook 不生效或所有调用都被拒
 
@@ -32,4 +32,4 @@
 
 ## 回归
 
-让 `server/src/engine/agy/fake.mjs` 和 pi 的 fake-pi.mjs 模拟真实协议的严格行为。覆盖缺 decision 拒绝并短路、非法工具名整服失效、配置拒绝后继续对话。按事件等结果，宽松 fake 会掩盖缺陷。
+让 `agy` 的 fake.mjs 和 pi 的 fake-pi.mjs 模拟真实协议的严格行为。覆盖缺 decision 拒绝并短路、非法工具名整服失效、配置拒绝后继续对话。按事件等结果，宽松 fake 会掩盖缺陷。
