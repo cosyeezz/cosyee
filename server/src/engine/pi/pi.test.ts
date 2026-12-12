@@ -1,0 +1,138 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import type { Json } from '../../transcript.js';
+import { TranscriptStore } from '../kit/transcript.js';
+import { createPiEngine, type PiEngine } from './index.js';
+
+const config = { model: 'test/one', effort: 'low' } as const;
+let cwd: string;
+let engine: PiEngine;
+let events: Json[];
+const stopped = vi.fn();
+const ended = vi.fn();
+const native = vi.fn();
+
+function make(isNew = true) {
+  return createPiEngine({
+    sessionId: 'pi-test', cwd, config, isNew,
+    extraEnv: () => ({ COSYEE_BROWSER_CALLER: 'test' }),
+    hooks: { onEvent: e => events.push(e as Json), onTurnEnd: ended, onStopped: stopped,
+      onStatus: vi.fn(), onSettings: vi.fn(), onExit: vi.fn() },
+  }, {
+    piPath: fileURLToPath(new URL('./fake-pi.mjs', import.meta.url)),
+    accountDir: path.join(cwd, 'agent'), sessionFile: path.join(cwd, 'session.jsonl'), onNativeId: native,
+  });
+}
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-test-'));
+  vi.stubEnv('COSYEE_HOME', cwd);
+  events = [];
+  engine = make();
+});
+
+async function close() {
+  engine.shutdown();
+  await vi.waitFor(() => expect(engine.exited).toBe(true));
+}
+
+afterEach(async () => {
+  await close();
+  vi.unstubAllEnvs();
+  fs.rmSync(cwd, { recursive: true, force: true });
+});
+
+function read(file = path.join(cwd, 'rpc.jsonl')): Json[] {
+  return fs.readFileSync(file, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+}
+
+const idle = () => vi.waitFor(() => expect(engine.status).toBe('idle'), { timeout: 4000 });
+const ready = () => vi.waitFor(() => expect(events.some(e => e.subtype === 'init')).toBe(true), { timeout: 4000 });
+
+it('启动、图片、隐藏提示、流式思考和工具、续接', async () => {
+  fs.writeFileSync(path.join(cwd, 'CLAUDE.md'), 'local rule');
+  fs.writeFileSync(path.join(cwd, 'img.png'), 'abc');
+  engine.addPendingNote('note');
+  engine.send('@"img.png"', config, 'first');
+  await idle();
+  expect(stopped).not.toHaveBeenCalled();
+  expect(read()[0]).toMatchObject({ prompt: expect.stringContaining('local rule'), session: 'pi-test', caller: 'test' });
+  expect(read().find(r => r.msg)).toMatchObject({ msg: { display: false, content: 'note' }, options: { deliverAs: 'nextTurn' } });
+  expect(read().find(r => r.images)?.images[0]).toMatchObject({ mimeType: 'image/png', data: 'YWJj' });
+  expect(events.some(e => e.event?.delta?.type === 'input_json_delta')).toBe(true);
+  expect(events.some(e => e.type === 'tool_progress')).toBe(true);
+  expect(events.filter(e => e.type === 'assistant').map(e => e.message.content[0].type)).toEqual(['thinking', 'text', 'tool_use']);
+  const file = new TranscriptStore(engine.sessionId, cwd).file;
+  await vi.waitFor(() => expect(read(file).at(-1)?.message.content[0].type).toBe('tool_result'));
+  expect(read(file).find(r => r.uuid === 'first')).toBeDefined();
+  await close();
+  engine = make(false);
+  expect(await engine.caps.models()).toEqual([{ id: 'test/one', name: 'one' }]);
+  expect(native.mock.calls[1]).toEqual(native.mock.calls[0]);
+});
+
+it('运行中换模型、仅变化时设置思考档、插话与排队', async () => {
+  engine.send('hold', config);
+  await ready();
+  const next = { ...config, model: 'test/two' };
+  engine.setConfig(next);
+  const high = { ...next, effort: 'high' } as const;
+  engine.setConfig(high);
+  engine.send('later', high, 'b', 'later');
+  engine.send('now', high, 'c', 'next');
+  await idle();
+  expect(read().filter(r => r.type).map(r => r.type)).toEqual([
+    'get_state', 'prompt', 'set_model', 'set_thinking_level', 'steer', 'prompt',
+  ]);
+});
+
+it('打断走 abort', async () => {
+  engine.send('hold', config);
+  await ready();
+  engine.interrupt();
+  await idle();
+  expect(read().at(-1)?.type).toBe('abort');
+  expect(ended).toHaveBeenCalledWith(expect.objectContaining({ interrupted: true }));
+});
+
+it('扩展代理工具并阻塞等待方案批准，计划模式拒绝写入', async () => {
+  const info = await engine.initInfo();
+  expect(info.tools).toEqual(expect.arrayContaining(['Skill', 'AskUserQuestion', 'EnterPlanMode', 'ExitPlanMode']));
+  engine.send('plan', config);
+  await vi.waitFor(() => expect(engine.promptItems()[0]?.kind).toBe('plan'));
+  expect(engine.config.permissionMode).toBe('plan');
+  expect(read().find(r => r.msg)?.options.deliverAs).toBe('steer');
+  expect(read().filter(r => r.toolName).map(r => r.blocked)).toEqual([true, true, false, true]);
+  engine.reply(engine.promptItems()[0].id, { kind: 'approve' });
+  await idle();
+  expect(engine.config.permissionMode).toBe('auto');
+  expect(read().find(r => r.plan)?.plan).toContain('allow');
+});
+
+it('额度错误发 rate_limit_event 和 onStopped', async () => {
+  engine.send('limit', config);
+  await idle();
+  expect(events.some(e => e.type === 'rate_limit_event')).toBe(true);
+  expect(stopped).toHaveBeenCalledWith(expect.objectContaining({ kind: 'rate_limit' }));
+});
+
+it('压缩写边界，回退切到分叉文件并截断历史', async () => {
+  engine.send('one', config, 'one');
+  await idle();
+  const clone = await engine.fork();
+  expect(JSON.parse(fs.readFileSync(clone, 'utf8'))[0].text).toBe('one');
+  await engine.compact('keep decisions');
+  engine.send('two', config, 'two');
+  await idle();
+  expect(await engine.rewind('two')).toMatchObject({ rewound: true, prefillText: 'two' });
+  const file = native.mock.calls.at(-1)?.[0];
+  expect(file).toBe(path.join(cwd, 'session.jsonl'));
+  expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual([{ entryId: '0', text: 'one' }]);
+  const rows = read(new TranscriptStore(engine.sessionId, cwd).file);
+  expect(rows.some(r => r.subtype === 'compact_boundary')).toBe(true);
+  expect(rows.some(r => r.uuid === 'two')).toBe(false);
+});

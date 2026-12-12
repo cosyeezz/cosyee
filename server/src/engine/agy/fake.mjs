@@ -1,0 +1,60 @@
+import { createInterface } from 'node:readline';
+import { appendFileSync } from 'node:fs';
+
+const sessionId = 'native';
+const send = obj => console.log(JSON.stringify({ jsonrpc: '2.0', ...obj }));
+const update = (sessionUpdate, extra) => send({ method: 'session/update', params: { sessionId, update: { sessionUpdate, ...extra } } });
+const chunk = text => update('agent_message_chunk', { content: { type: 'text', text } });
+const end = (id, stopReason = 'end_turn') => send({ id, result: { stopReason, usage: { inputTokens: 17, outputTokens: 3 } } });
+let waiting;
+appendFileSync('wire', JSON.stringify({ argv: process.argv.slice(2), hook: process.env.COSYEE_AGY_MAIN_HOOK,
+  caller: process.env.COSYEE_BROWSER_CALLER, sid: process.env.COSYEE_SESSION_ID }) + '\n');
+for await (const line of createInterface({ input: process.stdin })) {
+  const { method, id, params, result } = JSON.parse(line);
+  appendFileSync('wire', line + '\n');
+  if (!method) {
+    chunk(JSON.stringify(result));
+    end(waiting);
+  } else if (method === 'session/load') {
+    chunk('discard replay');
+    send({ id, result: {} });
+  } else if (method === 'session/new') send({ id, result: { sessionId } });
+  else if (method === 'session/fork') send({ id, result: { sessionId: 'forked' } });
+  else if (method === 'session/cancel') end(waiting, 'cancelled');
+  else if (method !== 'session/prompt') send({ id, result: {} });
+  else {
+    const text = params.prompt[0].text;
+    if (text === 'long') {
+      waiting = id;
+      update('tool_call', { toolCallId: 'long', name: 'run_command', rawInput: { CommandLine: 'echo hi' } });
+    } else if (text === 'steer') {
+      end(waiting);
+      chunk('second');
+      end(id);
+      setTimeout(() => update('tool_call_update', { toolCallId: 'long', status: 'completed' }), 200);
+    } else if (text === 'permission') {
+      waiting = id;
+      send({ id: 'perm', method: 'session/request_permission', params: {
+        sessionId, toolCall: { name: 'read_file' }, options: [{ kind: 'allow_once', optionId: 'yes' }, { kind: 'reject_once', optionId: 'no' }],
+      } });
+    } else if (text === 'ask') {
+      waiting = id;
+      send({ id: 'ask', method: 'elicitation/create', params: { message: 'Which?', requestedSchema: {
+        properties: { pick: { oneOf: [{ title: 'First', const: 'a' }, { title: 'Second', const: 'b' }] } },
+      } } });
+    } else {
+      if (text === 'quota') {
+        chunk('⚠ Individual ');
+        chunk('quota reached. Resets in 3h.');
+      } else {
+        update('agent_thought_chunk', { content: { type: 'text', text: 'thinking' } });
+        update('tool_call', { toolCallId: 't', name: 'run_command', rawInput: { CommandLine: 'echo hi' } });
+        update('tool_call_update', { toolCallId: 't', status: 'completed', rawOutput: { output: 'hi' } });
+        chunk('answer');
+        update('usage_update', { used: 20, size: 1000 });
+      }
+      end(id);
+      if (text === 'disconnect') setTimeout(() => process.exit(1), 150);
+    }
+  }
+}
