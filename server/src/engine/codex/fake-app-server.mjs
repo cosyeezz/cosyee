@@ -15,8 +15,14 @@ function ask(id, method, params, expected) {
   write({ id, method, params: { threadId, turnId: active, itemId: id, ...params } });
 }
 let seq = 0;
+const turns = [];
+function userItem(p) {
+  assert.equal(typeof p.clientUserMessageId, 'string');
+  return { id: 'u-' + p.clientUserMessageId, type: 'userMessage', clientId: p.clientUserMessageId, content: p.input };
+}
 const notify = (method, params) => write({ method, params: { threadId, ...params } });
 function complete(status, error = null) {
+  if (turns.at(-1)?.id === active) turns.at(-1).status = status;
   notify('turn/completed', { turn: { id: active, items: [], status, error } });
   active = undefined;
 }
@@ -76,6 +82,29 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
         assert.ok(p.cursor === null || p.cursor === 'second');
         reply({ data: [{ model: p.cursor ? 'two' : 'one' }], nextCursor: p.cursor ? null : 'second' });
         break;
+      case 'thread/turns/list': {
+        assert.equal(active, undefined);
+        const index = p.cursor === null ? 0 : Number(p.cursor);
+        assert.deepEqual(p, { threadId, sortDirection: 'asc', itemsView: 'full', cursor: index ? String(index) : null, limit: 100 });
+        reply({ data: turns.slice(index, index + 1), nextCursor: index + 1 < turns.length ? String(index + 1) : null });
+        break;
+      }
+      case 'thread/fork':
+        assert.equal(active, undefined);
+        assert.equal(p.threadId, threadId);
+        if (p.lastTurnId !== undefined) assert.ok(turns.some(t => t.id === p.lastTurnId));
+        reply({ thread: { id: 'fork-test', turns: [] } });
+        break;
+      case 'thread/revert': {
+        assert.equal(active, undefined);
+        const i = turns.findIndex(t => t.id === p.beforeTurnId);
+        assert.ok(i >= 0);
+        assert.deepEqual(p, { threadId, beforeTurnId: turns[i].id });
+        if (fs.existsSync('reject-revert')) { fail(-32602, 'revert rejected'); break; }
+        turns.splice(i);
+        reply({ thread: { id: threadId, turns: [] } });
+        break;
+      }
       case 'thread/compact/start': {
         assert.equal(state, 'thread');
         assert.equal(active, undefined);
@@ -83,6 +112,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
         const mode = fs.readFileSync('compact-mode', 'utf8');
         if (mode === 'reject') { fail(-32602, 'rejected'); break; }
         const turnId = active = 'compact-' + ++seq;
+        turns.push({ id: turnId, items: [{ type: 'contextCompaction', id: 'compact' }], status: 'inProgress' });
         reply({});
         notify('turn/started', { turn: { id: turnId, status: 'inProgress', items: [] } });
         notify('turn/completed', { turn: { id: 'other', status: 'completed', items: [], error: null } });
@@ -108,7 +138,8 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
         break;
       case 'turn/steer':
         assert.ok(active);
-        assert.deepEqual(p, { threadId, expectedTurnId: active, input: [{ type: 'text', text: 'follow', text_elements: [] }] });
+        turns.at(-1).items.push(userItem(p));
+        assert.deepEqual(p, { threadId, clientUserMessageId: 'follow', expectedTurnId: active, input: [{ type: 'text', text: 'follow', text_elements: [] }] });
         reply({ turnId: active });
         complete('completed');
         break;
@@ -127,6 +158,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
         assert.deepEqual(p.input, [{ type: 'text', text, text_elements: [] }, ...image]);
         const turnId = active = 'turn-' + ++seq;
         const turn = { id: turnId, items: [], status: 'inProgress' };
+        turns.push({ ...turn, items: [userItem(p)] });
         notify('turn/started', { turn });
         reply({ turn });
         if (text === 'crash') process.exit(2);

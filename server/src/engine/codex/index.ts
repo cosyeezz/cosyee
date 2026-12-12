@@ -24,6 +24,8 @@ import { TranscriptStore } from '../kit/transcript.js';
 import type { EngineCaps, MainEngine } from '../types.js';
 import { fileToolShape, parseChanges, unwrapShellCommand } from '../../delegate/codexEvents.js';
 import { gate, registerBridge } from './bridge.js';
+import { HttpError } from '../../workspaces.js';
+import { historyPoint, revert } from './history.js';
 import { CodexEvents } from './events.js';
 
 export interface CodexExtra {
@@ -37,7 +39,7 @@ export interface CodexExtra {
 }
 
 export const codexCaps = {
-  steer: true, fork: false, rewind: false, compact: 'host',
+  steer: true, fork: true, rewind: 'native', compact: 'host',
   controlRequests: ['get_context_usage'], images: true,
 } as const;
 
@@ -76,6 +78,8 @@ export class CodexEngine extends EngineCore implements MainEngine {
   private store: TranscriptStore;
   private shaper: CcShaper;
   private threadId?: string;
+  private legacy = false;
+  private historyOp?: Promise<unknown>;
   private turnId?: string;
   private events?: CodexEvents;
   private usage?: CodexUsageAdapter;
@@ -215,6 +219,7 @@ export class CodexEngine extends EngineCore implements MainEngine {
     });
     if (!thread?.id || (this.threadId && thread.id !== this.threadId)) throw new Error('Codex 线程 ID 不匹配');
     this.threadId = thread.id;
+    this.legacy = thread.historyMode === 'legacy';
     proc.setThread(thread.id, { busy: false, lastUsed: Date.now(), lastTotal: null,
       sink: (method, params) => this.receive(method, params as Json) });
     attached = true;
@@ -274,6 +279,8 @@ export class CodexEngine extends EngineCore implements MainEngine {
   }
 
   private async submit(text: string, opts: Delivery) {
+    if (this.historyOp) await this.historyOp.catch(() => {});
+    const clientUserMessageId = opts.injected ? 'cosyee-hidden:' + opts.id : opts.id;
     const proc = await this.ensure();
     if (!this.alive || proc.dead) throw new Error('Codex 已关闭');
     const threadId = this.threadId!;
@@ -317,7 +324,7 @@ export class CodexEngine extends EngineCore implements MainEngine {
     if (!this.alive || proc.dead) throw new Error('Codex 已关闭');
     if (opts.steer) {
       if (!expectedTurnId || expectedTurnId !== this.turnId) throw new Error('Codex 插话目标轮已结束');
-      await proc.request('turn/steer', { threadId, expectedTurnId, input });
+      await proc.request('turn/steer', { threadId, expectedTurnId, input, clientUserMessageId });
       return;
     }
     const events = this.events = new CodexEvents(this.sessionInfo(model), event => this.emit(event));
@@ -325,7 +332,7 @@ export class CodexEngine extends EngineCore implements MainEngine {
     try {
       this.watch(120_000);
       const { turn } = await proc.request('turn/start', {
-        threadId, input,
+        threadId, input, clientUserMessageId,
         cwd: this.cwd, model, effort, approvalPolicy: 'untrusted', approvalsReviewer: 'user',
         sandboxPolicy: { type: this.config.permissionMode === 'plan' ? 'readOnly' : 'dangerFullAccess' },
       });
@@ -456,7 +463,41 @@ export class CodexEngine extends EngineCore implements MainEngine {
   }
 
   async loadSession() { await this.ensure(); }
-  async rewind(): Promise<Json> { throw new Error('Codex 不支持回退'); }
+  private async withHistory<T>(fn: (proc: CodexProc, threadId: string) => Promise<T>): Promise<T> {
+    if (this.historyOp) throw new HttpError(409, '会话忙');
+    const task = this.ensure().then(async proc => {
+      if (!this.canReset()) throw new HttpError(409, '会话忙');
+      return fn(proc, this.threadId!);
+    });
+    this.historyOp = task;
+    try { return await task; }
+    finally { this.historyOp = undefined; }
+  }
+
+  fork(targetId?: string) {
+    return this.withHistory(async (proc, threadId) => {
+      const params: Json = { threadId };
+      if (targetId !== undefined) {
+        const point = await historyPoint(proc, threadId, this.store, targetId);
+        if (!point.lastTurnId) throw new HttpError(400, '这已经是第一条消息，它之前没有可分支的内容');
+        params.lastTurnId = point.lastTurnId;
+      }
+      const { thread } = await proc.request('thread/fork', params);
+      if (!thread?.id || thread.id === threadId) throw new Error('Codex 没有返回新线程');
+      return thread.id as string;
+    });
+  }
+
+  rewind(targetId: string) {
+    return this.withHistory(async (proc, threadId) => {
+      const point = await historyPoint(proc, threadId, this.store, targetId);
+      if (this.legacy) throw new HttpError(400, 'Codex 旧版线程不支持原生回退');
+      await revert(proc, threadId, this.store.file, point.beforeTurnId, point.keep);
+      this.store = new TranscriptStore(this.sessionId, this.cwd);
+      this.context = {};
+      return { rewound: true, prefillText: point.prefillText };
+    });
+  }
 
   override shutdown() {
     super.shutdown();

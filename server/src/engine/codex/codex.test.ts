@@ -399,3 +399,76 @@ it.each(['failed', 'declined', 'error', 'turn-error', 'reject', 'interrupt', 'cr
     }
   },
 );
+
+async function history() {
+  engine.send('hold', config, 'first');
+  engine.send('follow', config, 'follow');
+  await idle();
+  engine.send('second message', config, 'second');
+  await idle();
+  return read(engine['store'].file);
+}
+
+it('按上一轮分支、按当前轮回退，续写接回正确父节点', async () => {
+  expect(engine.caps).toMatchObject({ steer: true, fork: true, rewind: 'native', compact: 'host',
+    controlRequests: ['get_context_usage'], images: true });
+  const rows = await history();
+  expect(await engine.fork('second')).toBe('fork-test');
+  expect(read().slice(-3).map(r => r.method)).toEqual(['thread/turns/list', 'thread/turns/list', 'thread/fork']);
+  expect(read().at(-1)?.params).toEqual({ threadId: 'thread-test', lastTurnId: 'turn-1' });
+  expect(await engine.fork()).toBe('fork-test');
+  expect(read().at(-1)?.params).toEqual({ threadId: 'thread-test' });
+  expect(read(engine['store'].file)).toEqual(rows);
+  expect(await engine.rewind('second')).toEqual({ rewound: true, prefillText: 'second message' });
+  expect(read().at(-1)?.params).toEqual({ threadId: 'thread-test', beforeTurnId: 'turn-2' });
+  expect(read(engine['store'].file)).toEqual(rows.slice(0, 2));
+  expect(await engine.request('get_context_usage')).toEqual({});
+  engine.send('new', config, 'third');
+  await idle();
+  expect(read(engine['store'].file)[2]).toMatchObject({ uuid: 'third', parentUuid: 'follow' });
+  expect(await engine.fork('third')).toBe('fork-test');
+});
+
+it('插话分支与回退均返回 400，不写两份历史', async () => {
+  const before = await history();
+  for (const method of ['fork', 'rewind'] as const) {
+    await expect(engine[method]('follow')).rejects.toMatchObject({ status: 400,
+      message: 'Codex 只能按整轮分支/回退，插话消息不能作为分支或回退点' });
+  }
+  await expect(engine.fork('first')).rejects.toMatchObject({ status: 400 });
+  await expect(engine.rewind('unknown')).rejects.toMatchObject({ status: 400 });
+  expect(read().filter(r => ['thread/fork', 'thread/revert'].includes(r.method))).toHaveLength(0);
+  expect(read(engine['store'].file)).toEqual(before);
+});
+
+it('原生回退失败还原原文件、用量和写入链', async () => {
+  const before = await history();
+  const file = engine['store'].file;
+  const bytes = fs.readFileSync(file);
+  fs.writeFileSync(path.join(cwd, 'reject-revert'), '');
+  await expect(engine.rewind('second')).rejects.toThrow('revert rejected');
+  expect(fs.readFileSync(file)).toEqual(bytes);
+  expect(await engine.request('get_context_usage')).toEqual({ totalTokens: 120, maxTokens: 400000 });
+  engine.send('new', config, 'new');
+  await idle();
+  expect(read(file)[before.length].parentUuid).toBe(before.at(-1)?.uuid);
+  expect(await engine.fork('new')).toBe('fork-test');
+  expect(read().at(-1)?.params.lastTurnId).toBe('turn-2');
+});
+
+it('压缩轮不占用用户消息序号，分支包含前一轮压缩', async () => {
+  await prepareCompact('ok');
+  engine.send('/compact', config);
+  await idle();
+  engine.send('next', config, 'next');
+  await idle();
+  await engine.fork('next');
+  expect(read().at(-1)?.params.lastTurnId).toBe('compact-2');
+});
+
+it('历史不一致时不猜测轮次', async () => {
+  await history();
+  await engine['store'].user('extra', 'extra');
+  await expect(engine.rewind('first')).rejects.toMatchObject({ status: 400 });
+  expect(read().some(r => r.method === 'thread/revert')).toBe(false);
+});

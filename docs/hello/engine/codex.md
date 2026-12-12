@@ -16,12 +16,13 @@ paths:
 - 桥按裸名注册，Codex 为工具加 mcp__cosyee__ 前缀。卡片阻塞等待回复，超时 1800 秒。原生审批和桥分发共用实时禁用、排空、计划只读和工具权限检查。文件审批按 itemId 关联已收到的补丁，缺少补丁时拒绝。
 - turn/started 后可 turn/steer。图片通过 localImage 传绝对路径。隐藏消息先用 thread/inject_items，失败回退输入前缀，转录仅记用户原文。
 - 首次进展、流式空闲、工具执行分别等待 120、600、1800 秒。中断 5 秒无收尾时关闭本会话进程，异常退出后下次发送恢复原线程。
-
 - 用量与 Agy 共用 firstThreshold。宿主把手动和工具请求转为 /compact，发 thread/compact/start。只在对应压缩轮 completed、无错误且未中断时写边界、清用量并排入一次纪要。
+
+- historyPoint 用 thread/turns/list 正序分页，按用户消息顺序定位，已有 clientId 时再校对 UUID。分支保留目标前一轮，回退排除目标轮并重建转录写入链。原生回退失败恢复文件备份。
 
 ## 踩坑
 
 - contextCompaction 的协议只含 id/type，不能要求 item.status 为成功。额外收到 failed、declined 或错误一律拒绝，五分钟未完成关闭当前进程。
-
+- thread/fork 的 lastTurnId 包含指定轮，thread/revert 的 beforeTurnId 排除指定轮。插话不能单独截断，两种操作都返回 400。第一轮之前无内容不能分支。历史对不齐时拒绝操作，legacy 线程不支持原生回退。
 - Windows 上 onGone 早于进程释放工作目录。等待 CodexProc.whenClosed 后再发 onExit，避免清理临时目录时报 EPERM。
 - 现有 Codex 委派回归在 server/src/codexAppServer.test.ts、codexEvents.test.ts 和 codexProcess.test.ts。离线验证需避开 live 用例。
