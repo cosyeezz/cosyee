@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { appendFileSync, existsSync } from 'node:fs';
 
@@ -7,6 +8,15 @@ const send = obj => console.log(JSON.stringify({ jsonrpc: '2.0', ...obj }));
 const update = (sessionUpdate, extra) => send({ method: 'session/update', params: { sessionId, update: { sessionUpdate, ...extra } } });
 const chunk = text => update('agent_message_chunk', { content: { type: 'text', text } });
 const end = (id, stopReason = 'end_turn') => send({ id, result: { stopReason, usage: { inputTokens: 17, outputTokens: 3 } } });
+function preToolUse(name) {
+  const input = JSON.stringify({ conversationId: sessionId, hookEventName: 'PreToolUse', toolCall: { name, args: {} } });
+  for (const script of ['cosyee-tool-guard.mjs', 'cosyee-main.mjs']) {
+    const output = execFileSync(process.execPath, [script], { cwd: 'config', input, encoding: 'utf8' });
+    const { decision, reason } = JSON.parse(output);
+    if (decision !== 'allow') throw Error('tool call denied by pre-tool hook: ' + (reason ?? ''));
+  }
+}
+
 let waiting;
 const rejectOnce = new Set();
 appendFileSync('wire', JSON.stringify({ argv: process.argv.slice(2), hook: process.env.COSYEE_AGY_MAIN_HOOK,
@@ -42,6 +52,13 @@ for await (let line of createInterface({ input: process.stdin })) {
   else if (method !== 'session/prompt') send({ id, result: {} });
   else {
     const text = params.prompt[0].text;
+    try {
+      if (text === 'permission') preToolUse('read_file');
+      else if (!['steer', 'ask', 'quota'].includes(text)) preToolUse('run_command');
+    } catch (error) {
+      send({ id, error: { code: -32000, message: error.message } });
+      continue;
+    }
     if (text === 'long') {
       waiting = id;
       update('tool_call', { toolCallId: 'long', name: 'run_command', rawInput: { CommandLine: 'echo hi' } });

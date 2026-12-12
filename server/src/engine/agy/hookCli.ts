@@ -46,7 +46,7 @@ export class MainHooks {
     switch (p.hookEventName) {
       case 'PreToolUse': {
         const reason = denyNative(name) ?? this.gate(name, input);
-        return reason ? { decision: 'deny', reason } : {};
+        return reason ? { decision: 'deny', reason } : { decision: 'allow' };
       }
       case 'PreInvocation': {
         const injectSteps = [];

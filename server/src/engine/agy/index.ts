@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import type { Json } from '../../transcript.js';
 import type { RunnerInit, RunnerStopInfo } from '../../claude/runner.js';
 import { gateReason } from '../../claude/notices.js';
+import { renderDecisions } from '../../claude/decisionStore.js';
 import { agyAccountArgs, agyAccountEnv, agyGeminiDir, ensureAgyToolGuard, registerAgyMainHook, unregisterAgyMainHook } from '../../accounts/agy-env.js';
 import { agyQuotaError, agyUpstreamError } from '../../delegate/agyAcp.js';
 import { DelegateJobs } from '../../delegate/jobs.js';
@@ -317,6 +318,8 @@ export class AgyEngine extends EngineCore implements MainEngine {
     if (turn.compact && !error && !turn.cancelled && turn.reason === 'end_turn') {
       this.emit({ type: 'compactEnd' });
       this.markCompacted();
+      const decisions = this.opts.decisionStore?.list(this.sessionId);
+      if (decisions?.length) this.addPendingNote(renderDecisions(decisions));
     }
     for (const id of turn.tools) this.emit({ type: 'toolEnd', id, output: error ?? 'cancelled', isError: true });
     this.emit({ type: 'turnEnd', stopReason: turn.cancelled ? 'cancelled' : turn.reason, error });

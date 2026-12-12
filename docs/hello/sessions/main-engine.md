@@ -14,6 +14,8 @@ paths:
 - Manager.createEngine 查 SessionEngines。无绑定沿用 createRunner。Agy 和 Pi 的账号及原生 id 存在 session-engines.json，Pi 用绝对路径。buildRunner 共用初始化字段与事件处理。
 - TranscriptStore 写 engine-projects。Sessions.list 合并两棵目录，历史、活动和回收站走 locate。分支时先取得原生分支，再复制同目录的历史。Agy 只支持整会话，Pi 以用户消息顺序对齐原生 entryId。
 - Agy 的 usage_update 达到 firstThreshold 后由宿主在轮末启动清单。Pi 的 /compact 走 RPC。两个引擎的 request_compaction 都向 CompactAdvisor 提交 focus。
+- Agy 和 Pi 压缩成功后将 renderDecisions 生成的纪要放入待注入队列。Agy 在下一次 PreInvocation 注入，单独续接或换号不会重复添加。
+- Agy 按 hooks.json 顺序执行 PreToolUse，缺 decision 视为拒绝并短路。安装时委派守卫排在 cosyeeMain 前，先检查未登记会话的白名单。主 hook 未命中登记或转发失败时对 PreToolUse 显式返回 allow，其他事件返回空对象。
 - ensureAgyToolGuard 原子安装主会话和委派共用的 hooks.json。Agy 单独构建 hook 环境，主会话在 new/load 后用原生 sessionId 登记 config/cosyee-main-hooks/<UUID>.json。hook 按 stdin 的 conversationId 查表，命中时委派守卫放行，主 hook 转发到登记 URL。每个目录首次使用时清理上次残留，退出时按 URL 注销。
 - Agy 桥列裸名，由 CLI 加 mcp_cosyee_，提示词同步使用此前缀。ccTool 兼容旧双前缀。Pi 扩展直接传工具 id，Agy 桥按 delegate 开始顺序关联进度。
 

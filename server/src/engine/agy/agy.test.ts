@@ -7,6 +7,7 @@ import { spawn } from 'node:child_process';
 import { EventEmitter, once } from 'node:events';
 import { createAgyEngine, type AgyEngine } from './index.js';
 import { ensureAgyToolGuard, registerAgyMainHook, unregisterAgyMainHook } from '../../accounts/agy-env.js';
+import { DecisionStore, renderDecisions } from '../../claude/decisionStore.js';
 import { TranscriptStore } from '../kit/transcript.js';
 import { engineRpc } from '../kit/mcpBridge.js';
 import type { TurnEndInfo } from '../../claude/runner.js';
@@ -34,7 +35,9 @@ function setup(nativeId?: string) {
     onPrompts(items: { kind: string }[]) { if (items[0]?.kind === 'question') signals.emit('question'); },
   };
   const onNativeId = vi.fn();
+  const decisionStore = new DecisionStore(root);
   engine = createAgyEngine({
+    decisionStore,
     sessionId: 'local', cwd: root, config, isNew: !nativeId, hooks,
     extraEnv: () => ({ COSYEE_BROWSER_CALLER: 'browser', COSYEE_API_URL: 'http://127.0.0.1:1234' }),
   }, {
@@ -48,7 +51,7 @@ function setup(nativeId?: string) {
     expect(hooks.onTurnEnd).toHaveBeenCalledTimes(turn);
     expect(hooks.onExit.mock.calls, JSON.stringify(hooks.onStatus.mock.calls)).toHaveLength(0);
   };
-  return { ...hooks, onNativeId, events, done, file: new TranscriptStore('local', root).file };
+  return { ...hooks, decisionStore, onNativeId, events, done, file: new TranscriptStore('local', root).file };
 }
 
 afterEach(async () => {
@@ -173,10 +176,22 @@ it('sends image blocks, forks the whole session and emits a compact boundary', a
   await f.done();
   expect(rows().at(-1)?.params.prompt[1]).toEqual({ type: 'image', data: 'aW1hZ2U=', mimeType: 'image/png' });
   expect(await engine.fork()).toBe('forked');
+  f.decisionStore.append('local', 'Keep the current protocol');
   engine.send('/compact', config);
   await f.done(2);
   expect(f.onTurnEnd.mock.calls[1][0]?.compactedInTurn).toBe(true);
   expect(rows(f.file).at(-1)?.subtype).toBe('compact_boundary');
+  const items = f.decisionStore.list('local');
+  expect(items).toHaveLength(1);
+  engine.send('continue', config);
+  await f.done(3);
+  const invoke = async () => (await fetch(rows()[0].hook, {
+    method: 'POST', body: JSON.stringify({ hookEventName: 'PreInvocation' }),
+  })).json();
+  expect(await invoke()).toMatchObject({
+    injectSteps: expect.arrayContaining([{ systemMessage: { systemMessage: renderDecisions(items) } }]),
+  });
+  expect(await invoke()).toEqual({});
 });
 
 it('returns the plan card immediately and sets auto before the hidden follow-up', async () => {
@@ -227,30 +242,33 @@ it('installs scoped hooks, preserves delegate guard and deduplicates reminders',
     return JSON.parse(out);
   };
   expect(await run('invoke_subagent')).toMatchObject({ decision: 'deny', reason: expect.stringContaining('mcp_cosyee_delegate') });
-  expect(await run('mcp_cosyee_ExitPlanMode')).toEqual({});
+  expect(await run('mcp_cosyee_ExitPlanMode')).toEqual({ decision: 'allow' });
   expect(await run('read_file', 'PreToolUse', false, true)).toEqual({ decision: 'allow' });
   for (const raw of ['{', '{}', '{"conversationId":"../bad"}']) {
     expect(await run('', 'PreToolUse', true, false, raw)).toEqual({});
   }
   expect(await run('exit_plan_mode')).toMatchObject({ decision: 'deny', reason: expect.stringContaining('ExitPlanMode') });
-  expect(await run('invoke_subagent', 'PreToolUse', false)).toEqual({});
+  expect(await run('invoke_subagent', 'PreToolUse', false)).toEqual({ decision: 'allow' });
   expect(await run('ask_question', 'PreToolUse', false, true)).toMatchObject({ decision: 'deny' });
-  expect(await run('ask_question', 'PreToolUse', true, true)).toEqual({});
+  expect(await run('ask_question', 'PreToolUse', true, true)).toEqual({ decision: 'allow' });
   expect(await run('', 'PreInvocation')).toEqual({ injectSteps: [{ systemMessage: { systemMessage: 'once' } }] });
   expect(await run('', 'PreInvocation')).toEqual({});
   await run('read_file', 'PostToolUse');
   await run('read_file', 'PostToolUse');
   expect((await run('read_file', 'PostToolUse')).overwriteResult).toContain('old\n');
   const saved = readFileSync(registration(), 'utf8');
+  writeFileSync(registration(), JSON.stringify({ ...JSON.parse(saved), url: JSON.parse(saved).url + '/bad' }));
+  expect(await run('read_file')).toEqual({ decision: 'allow' });
+  expect(await run('', 'PreInvocation')).toEqual({});
   writeFileSync(registration(), '{');
-  expect(await run('invoke_subagent')).toEqual({});
+  expect(await run('invoke_subagent')).toEqual({ decision: 'allow' });
   writeFileSync(registration(), saved);
   const exited = once(lifecycle, 'exit');
   engine.killSync();
   await exited;
   expect(existsSync(registration())).toBe(false);
   writeFileSync(registration(), saved);
-  expect(await run('invoke_subagent')).toEqual({});
+  expect(await run('invoke_subagent')).toEqual({ decision: 'allow' });
 }, 15000);
 
 it.each([true, false])('keeps the actual model after set_model rejection (startup=%s)', async startup => {

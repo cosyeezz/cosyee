@@ -261,14 +261,17 @@ function hookScript(guard: boolean) {
   return `
 import { readFileSync } from 'node:fs';
 ${guardFunctions}
+const allow = { decision: 'allow' };
+const guard = ${guard} || process.argv.includes('--delegate-guard');
+let fallback = guard ? { decision: 'deny', reason: 'Invalid guard input.' } : {};
 async function run() {
-  const guard = ${guard} || process.argv.includes('--delegate-guard');
   let url = process.env.COSYEE_SESSION_ID && process.env.COSYEE_AGY_MAIN_HOOK;
-  if (guard && url) return {};
+  if (guard && url) return allow;
   let body = '';
   process.stdin.setEncoding('utf8');
   for await (const chunk of process.stdin) body += chunk;
   const payload = JSON.parse(body);
+  if (!guard && payload?.hookEventName === 'PreToolUse') fallback = allow;
   const id = payload?.conversationId;
   if (typeof id === 'string' && ${uuid}.test(id)) {
     try {
@@ -278,12 +281,13 @@ async function run() {
       if (e.code !== 'ENOENT') throw e;
     }
   }
-  if (guard) return url ? {} : decide(payload);
-  if (!url) return {};
+  if (guard) return url ? allow : decide(payload);
+  if (!url) return fallback;
   const res = await fetch(url, {method:'POST', body, redirect:'error', signal:AbortSignal.timeout(4000)});
-  return res.ok ? await res.json() : {};
+  const result = res.ok ? await res.json() : fallback;
+  return fallback === allow && !result?.decision ? allow : result;
 }
-console.log(JSON.stringify(await run().catch(() => ({}))));
+console.log(JSON.stringify(await run().catch(() => fallback)));
 `;
 }
 
@@ -305,6 +309,8 @@ function installMainHooks(dir: string, file: string, config: Record<string, any>
   // 沿用委派层的 node 定位和 Windows cmd 引号约定。只包装仓库生成的守卫。
   const command = entry.PreToolUse[0].hooks[0].command.split(' ./')[0] + ' ./cosyee-main.mjs';
   const hooks = [{ type: 'command', command, timeout: 5 }];
+  // 重新插入，确保旧配置里的主 hook 也排在委派守卫之后。
+  delete config.cosyeeMain;
   config.cosyeeMain = {
     enabled: true, PreInvocation: hooks,
     PreToolUse: [{ matcher: '^(' + tools + ')$', hooks }],
