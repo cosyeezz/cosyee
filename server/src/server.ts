@@ -67,6 +67,7 @@ import { VideoService } from './video/service.js';
 import { ensureVideoPlugin } from './video/skill.js';
 import { ensureDelegateProbePlugin } from './delegateProbe/skill.js';
 import { ensureBuiltinSkillCreatorPlugin } from './builtinSkillCreator/skill.js';
+import { ensureEngineOnboardingPlugin } from './engineOnboarding/skill.js';
 import { ensureUiDesignPlugin } from './uiDesign/skill.js';
 import { ensureSketchPlugin } from './sketchSkill/skill.js';
 import { createCodexAdapter } from './components/codex.js';
@@ -664,6 +665,9 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       renderSafely('sketch', () => ensureSketchPlugin({ pluginDir, evolveFooter: evolveFooterFor('cosyee:sketch') }));
       renderSafely('builtin-skill-creator', () =>
         ensureBuiltinSkillCreatorPlugin({ pluginDir, evolveFooter: evolveFooterFor('cosyee:builtin-skill-creator') }),
+      );
+      renderSafely('engine-onboarding', () =>
+        ensureEngineOnboardingPlugin({ pluginDir, evolveFooter: evolveFooterFor('cosyee:engine-onboarding') }),
       );
       renderSafely('hello', () => ensureHelloPlugin({ pluginDir, evolveFooter: evolveFooterFor('cosyee:hello') }));
       renderSafely('mail', () => ensureMailPlugin({ pluginDir, evolveFooter: evolveFooterFor('cosyee:mail') }));

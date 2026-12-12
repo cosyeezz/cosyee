@@ -31,6 +31,7 @@ export const EVOLVE_SKILL_DIRS: Readonly<Record<string, string>> = {
   'cosyee:2fa': 'twofa',
   'cosyee:delegate-probe': 'delegateProbe',
   'cosyee:builtin-skill-creator': 'builtinSkillCreator',
+  'cosyee:engine-onboarding': 'engineOnboarding',
   'cosyee:ui-design': 'uiDesign',
   'cosyee:sketch': 'sketchSkill',
   'cosyee:hello': 'hello',

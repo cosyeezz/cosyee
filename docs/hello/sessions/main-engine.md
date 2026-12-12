@@ -1,6 +1,7 @@
 ---
 paths:
   - server/src/engine/
+  - server/src/engineOnboarding/
   - server/src/claude/manager.ts
   - server/src/sessions.ts
   - server/src/http.ts
@@ -9,8 +10,9 @@ paths:
 
 ## 概要
 
+- 手动调用 `cosyee:engine-onboarding` 查主会话引擎接入流程。assets/references/alignment.md 按 cc 场景对照 agy、pi，pitfalls.md 记录协议实测陷阱。
 - GET /api/engines 返回各引擎的 id、name、caps、models。Agy 和 Pi 用 account 查询账号模型表，省略时取默认账号。Pi 模型标识含 provider/ 前缀。POST /api/sessions 分配草稿 id，WS 首条 send 或草稿 config 也可用 config.engine 选引擎。
-- Agy 复用 AcpPool 按可执行文件和账号缓存的完整模型 id，强度另选四档。refresh=1 强制刷新，冷启动或刷新最多等 10 秒。Manager 按引擎和账号保存最近非空列表，草稿、配置和换号共用。未知时只校验形状，静态 hydrogen-low 仅供展示。
+- Agy 复用 AcpPool 按可执行文件和账号缓存的完整模型 id，强度另选四档。refresh=1 强制刷新，冷启动或刷新最多等 10 秒。Manager 按引擎和账号为 Agy 保存最近非空列表（Pi 查询失败时会写入空表），草稿、配置和换号共用。未知时只校验形状，静态 hydrogen-low 仅供展示。
 - Manager.createEngine 查 SessionEngines。无绑定沿用 createRunner。Agy 和 Pi 的账号及原生 id 存在 session-engines.json，Pi 用绝对路径。buildRunner 共用初始化字段与事件处理。
 - TranscriptStore 写 engine-projects。Sessions.list 合并两棵目录，历史、活动和回收站走 locate。分支时先取得原生分支，再复制同目录的历史。Agy 只支持整会话，Pi 以用户消息顺序对齐原生 entryId。
 - Agy 的 usage_update 达到 firstThreshold 后由宿主在轮末启动清单。Pi 的 /compact 走 RPC。两个引擎的 request_compaction 都向 CompactAdvisor 提交 focus。

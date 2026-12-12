@@ -47,6 +47,7 @@ describe('cosyee:evolve 插件', () => {
       'cosyee:browser',
       'cosyee:builtin-skill-creator',
       'cosyee:delegate-probe',
+      'cosyee:engine-onboarding',
       'cosyee:hello',
       'cosyee:mail',
       'cosyee:offices',

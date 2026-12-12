@@ -27,6 +27,7 @@ export const ASSET_DIRS: readonly string[] = [
   'twofa',
   'delegateProbe',
   'builtinSkillCreator',
+  'engineOnboarding',
   'uiDesign',
   'sketchSkill',
   'hello',
