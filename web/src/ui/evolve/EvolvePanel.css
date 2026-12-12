@@ -645,6 +645,30 @@ dd.cz-evolve-net__cands { margin-top: 0; }
   background: var(--bg-elev); color: var(--text); font-family: var(--font-mono); font-size: 11.5px;
 }
 .cz-evolve-net__input:focus { outline: none; border-color: var(--accent); }
+/* 应用代理：模式与状态成卡，选项与白名单平铺在卡下 */
+.cz-evolve-proxy__card { padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--bg-elev); }
+.cz-evolve-proxy__modes { display: flex; }
+.cz-evolve-proxy__row { display: flex; align-items: center; gap: 6px; margin-top: 8px; }
+.cz-evolve-proxy__url { flex: 1 1 auto; min-width: 0; font-family: var(--font-mono); }
+.cz-evolve-proxy__row > .ui-btn { flex: none; }
+.cz-evolve-proxy__kv { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 12px; margin: 10px 0 0; font-size: var(--fs-2xs); }
+.cz-evolve-proxy__kv dt { color: var(--text-3); line-height: 24px; }
+.cz-evolve-proxy__kv dd { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; min-width: 0; min-height: 24px; margin: 0; color: var(--text-2); }
+.cz-evolve-proxy__kv .cz-evolve-net__mono { overflow-wrap: anywhere; }
+.cz-evolve-proxy__err { color: var(--danger); overflow-wrap: anywhere; }
+.cz-evolve-proxy__refresh { margin-left: auto; }
+.cz-evolve-proxy__warn {
+  display: flex; align-items: flex-start; gap: 6px; margin-top: 8px; padding: 6px 8px;
+  border: 1px solid color-mix(in srgb, var(--warn) 38%, var(--border)); border-radius: var(--r-sm);
+  background: color-mix(in srgb, var(--warn) 7%, transparent); font-size: var(--fs-2xs); color: var(--text);
+}
+.cz-evolve-proxy__warn > .icon { flex: none; margin-top: 2px; color: var(--warn); }
+.cz-evolve-proxy__opt { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; margin-top: 10px; font-size: var(--fs-xs); color: var(--text); }
+.cz-evolve-proxy__opt .cz-evolve-dim { font-size: var(--fs-2xs); }
+.cz-evolve-proxy__sub { margin: 12px 0 6px; font-size: var(--fs-xs); font-weight: 600; color: var(--text-2); }
+.cz-evolve-proxy__chips { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.cz-evolve-proxy__chip { font-family: var(--font-mono); font-weight: 500; }
+.cz-evolve-proxy__add { flex: 1 1 200px; min-width: 160px; max-width: 320px; }
 
 /* ───── 记忆 ───── */
 .cz-evolve-issue__watch { color: var(--text-2); font-variant-numeric: tabular-nums; }

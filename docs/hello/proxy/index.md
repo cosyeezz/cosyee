@@ -25,6 +25,7 @@ paths:
   - 邮件 `auto` → 网关；视频「系统」档 → 网关，国内站点 → 标记直连；模拟器默认代理读 `HTTPS_PROXY`，自动指向网关。
 - 出口探测 `proxy/exit.ts`：经网关请求 ipinfo.io → ipapi.co → 1.1.1.1 trace，国家映射 Accept-Language（默认 `en-US,en`）；10 分钟刷新、上游变化时重测。健康检查：5 秒 TCP、60 秒 `generate_204`。
 - 接口：`GET /api/proxy/status`、`GET/POST /api/proxy/settings`（POST 返回 `{settings,status}`，校验失败 400）、`POST /api/proxy/exit/refresh`；`/api/evolve/network` 响应附加 `proxy: ProxyBrief`。
+- 界面：网络页「应用代理」区块 `web/src/ui/evolve/ProxySection.tsx`（Tailscale 不可用时也显示；模式切换，选「自定义」且没填上游时先展开地址框，「保存并启用」一起提交；上游 / 出口 / 网关三行；端口变更、需重启浏览器提示；保持中文开关；直连白名单 Chip 编辑，单个 IP 自动补 /32、/128）。全局横幅 `web/src/ui/app/ProxyBanner.tsx`：15 秒轮询 status，mode≠off 且不可达时在输入框上方提示，断线 / 有通知 / 重启横幅时让位。调试页 `?dev=network&proxy=ok|down|off`。前端接口 `api.proxyStatus / proxySettings / saveProxySettings / proxyExitRefresh`。内置内核档位在 P2 前禁用。
 
 ## 踩坑
 

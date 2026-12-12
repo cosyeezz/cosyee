@@ -1,9 +1,11 @@
 // 网络页调试：http://127.0.0.1:5273/?dev=network
 // 用假数据渲染 NetworkTab：Windows 本机（绕开代理 TUN 已自动关闭）、手机走 DERP 并带两个中继候选。
+// 应用代理区块：&proxy=ok（默认，自定义上游已连通、需重启浏览器）/ down（不可达、端口已变更）/ off（关闭）。
 import { useState } from 'react';
-import type { NetworkStatus } from '@cosyee/shared';
+import type { NetworkStatus, ProxySettings, ProxyStatus } from '@cosyee/shared';
 import { NetworkTab } from '../ui/evolve/NetworkTab';
 import '../styles/tokens.css';
+import '../ui/kit/kit.css';
 import '../ui/evolve/EvolvePanel.css';
 import '../ui/files/files.css';
 
@@ -46,10 +48,38 @@ const status: NetworkStatus = {
   ],
 };
 
+const proxyCase = new URLSearchParams(location.search).get('proxy') ?? 'ok';
+let proxySettings: ProxySettings = {
+  mode: proxyCase === 'off' ? 'off' : proxyCase === 'down' ? 'system' : 'custom',
+  customUrl: proxyCase === 'ok' ? 'socks5://127.0.0.1:10808' : '',
+  gatewayPort: 17890, directCidrs: ['47.110.20.0/24', '203.0.113.8/32'], directDomains: ['.corp.example.com', 'gitlab.internal'],
+  keepChinese: true, monitor: { enabled: true, intervalMs: 2000, etw: false }, kernel: { selected: null, subscriptions: [] },
+};
+const proxyStatus = (): ProxyStatus => ({
+  mode: proxySettings.mode, gatewayRunning: true, gatewayPort: proxyCase === 'down' ? 51234 : 17890, portChanged: proxyCase === 'down',
+  health: proxySettings.mode === 'off'
+    ? { upstream: null, reachable: null, tcpCheckedAt: null, httpCheckedAt: null, httpOk: null }
+    : proxyCase === 'down'
+      ? { upstream: 'http://127.0.0.1:7890', reachable: false, error: 'connect ECONNREFUSED 127.0.0.1:7890', tcpCheckedAt: Date.now(), httpCheckedAt: null, httpOk: null }
+      : { upstream: proxySettings.customUrl || 'socks5://127.0.0.1:10808', reachable: true, tcpCheckedAt: Date.now(), httpCheckedAt: Date.now(), httpOk: true },
+  exit: proxyCase === 'ok' && proxySettings.mode !== 'off'
+    ? { ip: '154.17.22.103', country: 'US', timezone: 'America/Los_Angeles', acceptLanguage: 'en-US,en', source: 'ipinfo.io', at: Date.now() - 120_000 }
+    : null,
+  chromeNeedsRestart: proxyCase === 'ok', directSockets: 7,
+});
+
 const realFetch = window.fetch.bind(window);
 window.fetch = async (input, init) => {
   const url = String(input instanceof Request ? input.url : input);
   const json = (v: unknown) => new Response(JSON.stringify(v), { status: 200, headers: { 'content-type': 'application/json' } });
+  if (url.includes('/api/proxy/settings')) {
+    if (init?.method === 'POST') {
+      proxySettings = { ...proxySettings, ...(JSON.parse(String(init.body)) as Partial<ProxySettings>) };
+      return json({ settings: proxySettings, status: proxyStatus() });
+    }
+    return json(proxySettings);
+  }
+  if (url.includes('/api/proxy/')) return json(proxyStatus());
   if (url.includes('/api/evolve/network')) return json(status);
   if (url.includes('/api/tailnet/relay')) return json({ ok: true, relayPort: 41642, grant: 'no_permission', grantText: status.peers[2]!.diagnosis.relayCandidates![0]!.grantText });
   if (url.includes('/api/tailnet/bypass-tun')) return json({ ok: true, bypassTun: true });

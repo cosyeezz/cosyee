@@ -1,7 +1,7 @@
 // 前端访问后端的唯一入口。UI 组件只调用这里的函数；开发阶段可以用 web/src/mock 下的数据代替。
 import type {
   AccountTestResult, AccountUsage, ResetProbeStatus, AgyAccountList, AgyResetProbeStatus, AgyTestResult, HandoffChoice, HandoffPrefs, BrowserCard, BrowserHistoryItem, BrowserMarks, CodeBuddyAccountList, CodeBuddyLoginMethod, DshAccountList, DshLoginMethod, DelegateAccountGroup, AccountFamily, DelegateBackendId, BrowserHover, BrowserPickResult, BrowserProfileStatus, BrowserStatus, CodexAccountList, CodexLoginMethod, PiAccountList, PiLoginMethod, DelegateModelList, Account, AccountDedupeResult, AccountList, AccountLogin, ApiAuthType, ApiModelListing, ApiModelMap, Bootstrap, CliModelList, BrowseDir, ComponentId, ComponentList, ComponentStatus, ClientMsg, ContextUsage, DeletedSession, ExecResult, ExecStreamMsg, FilePreview, KiroBalance, KiroLoginMethod, KiroStatus, ModelMapOptions, LedgerBackend, LedgerSummary, LedgerSummaryRange, LedgerWindowDetail, LedgerWindowKind, LedgerWindowList, PickedItem, PreviewInfo, PriceTable, ReplyMap, ServerMsg, SessionConfig, SessionDetail, SessionSummary, SessionUsage, SessionActivity as SessionActivitySummary, SkillContent, SkillDetail, SkillMode, SkillSaveResult, SpeechKind, SpeechSettingsPatch, SpeechSettingsView, SpeechStatus, SpeechTestOptions, SpeechTestResult, SpeechUsageKind, SpeechUsageView, SubagentAgentPromptResponse, SubagentConfig, SubagentMode, SubagentState, ToolProfileApply, ToolProfilePatch, TtsPrepared, SubagentCost, ToolStats, RecentCalls, UsageInfo, VideoSettings, VideoStatus, Workspace,
-  EvolveApplyInput, EvolveChange, EvolveGrowthOverview, EvolveIssue, EvolveIssueList, EvolveListResult, EvolveMemoryView, EvolveMetrics, EvolveReportInput, EvolveSkillRow, IssueLayer, IssueStatus, MonitorStats, NetworkFixPrompt, NetworkStatus, SessionUsageByAccount,
+  EvolveApplyInput, EvolveChange, EvolveGrowthOverview, EvolveIssue, EvolveIssueList, EvolveListResult, EvolveMemoryView, EvolveMetrics, EvolveReportInput, EvolveSkillRow, IssueLayer, IssueStatus, MonitorStats, NetworkFixPrompt, NetworkStatus, ProxySettings, ProxyStatus, SessionUsageByAccount,
   SkillOptSessionRef, SkillOptView, SkillStageActionInput, SkillStageStartInput, SkillConflictJob, SkillUpstreamInfo,
   TailnetAuthKey, TailnetAuthKeyInput, TailnetCredInfo, TailnetCredInput, TailnetDeviceList, TailnetOpResult, TailnetOverview, TailnetPruneResult, TransferRecord, TransferState, TransferTarget, AndroidRenameRequest, AndroidMirror, AndroidRemoteAvds, AndroidRemoteList, AndroidState, RemoteAction, RemoteCheck, RemoteCredentialInput, RemoteHostSessions, RemoteOutgoing, RemoteResult,
   CollabInfo, CollabPeersResponse, CollabSettings,
@@ -1112,6 +1112,12 @@ export const api = {
     req<{ ok: true; proxyExits: string[] }>('POST', '/api/evolve/network/settings', { proxyExits }),
   evolveNetworkKeepAlive: (keepAlive: boolean) =>
     req<{ ok: true; keepAlive: boolean }>('POST', '/api/evolve/network/settings', { keepAlive }),
+  /** 服务端内置代理：本地网关状态、设置（部分更新，返回新设置与状态）、重新探测出口 */
+  proxyStatus: () => req<ProxyStatus>('GET', '/api/proxy/status'),
+  proxySettings: () => req<ProxySettings>('GET', '/api/proxy/settings'),
+  saveProxySettings: (patch: Partial<ProxySettings>) =>
+    req<{ settings: ProxySettings; status: ProxyStatus }>('POST', '/api/proxy/settings', patch),
+  proxyExitRefresh: () => req<ProxyStatus>('POST', '/api/proxy/exit/refresh'),
 
   // 工具箱「Tailscale」：target 为 'self' 或对端 Tailscale IP
   tailnetStatus: (force = false) => req<TailnetOverview>('GET', `/api/tailnet/status${force ? '?force=1' : ''}`),

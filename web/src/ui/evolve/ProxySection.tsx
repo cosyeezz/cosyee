@@ -1,0 +1,320 @@
+// 网络页「应用代理」区块：服务端出网统一走本地网关（127.0.0.1），网关再转给上游代理。
+// 模式：关闭 / 跟随系统代理 / 自定义上游 / 内置内核（P2）。上游不可达时网关拒绝转发（断网保护），不会回落直连。
+// 直连白名单之外的流量一律经上游；默认已直连本机、局域网与 tailnet，这里只编辑用户追加的条目。
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { ProxyMode, ProxySettings, ProxyStatus } from '@cosyee/shared';
+import { api } from '../../core/api';
+import { startVisibleInterval } from '../../core/visibility';
+import { formatAbsoluteTime } from '../sidebar/formatTime';
+import { Icon } from '../icons/Icon';
+import { isProxyStatus } from '../app/ProxyBanner';
+import { Badge, Button, Chip, SegmentedControl, StatusDot, Switch, TextField, type SegmentedItem } from '../kit';
+
+const POLL_MS = 15_000;
+
+const MODE_ITEMS: readonly SegmentedItem<ProxyMode>[] = [
+  { value: 'off', label: '关闭' },
+  { value: 'system', label: '跟随系统' },
+  { value: 'custom', label: '自定义' },
+  { value: 'kernel', label: '内置内核', disabled: true },
+];
+
+const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+const IPV4 = /^\d{1,3}(\.\d{1,3}){3}$/;
+
+/** 白名单输入归类：带 / 或纯 IP 的当 CIDR（单个 IP 补 /32、/128），其余当域名后缀 */
+export function classifyDirectEntry(raw: string): { kind: 'cidr' | 'domain'; value: string } | null {
+  const v = raw.trim().toLowerCase();
+  if (!v) return null;
+  if (v.includes('/')) return { kind: 'cidr', value: v };
+  if (IPV4.test(v)) return { kind: 'cidr', value: `${v}/32` };
+  if (v.includes(':')) return { kind: 'cidr', value: `${v}/128` };
+  return { kind: 'domain', value: v };
+}
+
+function isProxySettings(v: unknown): v is ProxySettings {
+  const o = v as ProxySettings | null;
+  return !!o && typeof o === 'object' && typeof o.mode === 'string' && Array.isArray(o.directCidrs) && Array.isArray(o.directDomains);
+}
+
+export function proxyBadge(st: ProxyStatus | null): { variant: 'neutral' | 'ok' | 'danger'; text: string } {
+  if (!st || st.mode === 'off') return { variant: 'neutral', text: '未启用' };
+  if (st.health.reachable === true) return { variant: 'ok', text: '已连通' };
+  if (st.health.reachable === false) return { variant: 'danger', text: '不可达 · 已断网' };
+  return { variant: 'neutral', text: '检测中' };
+}
+
+export interface ProxySectionProps {
+  active: boolean;
+  kick: number;
+  onNotice: (msg: string) => void;
+}
+
+export function ProxySection({ active, kick, onNotice }: ProxySectionProps) {
+  const [settings, setSettings] = useState<ProxySettings | null>(null);
+  const [status, setStatus] = useState<ProxyStatus | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  /** 选了「自定义」但还没填上游：先展开输入框，保存时一起提交 */
+  const [draftMode, setDraftMode] = useState<ProxyMode | null>(null);
+  const [urlDraft, setUrlDraft] = useState<string | null>(null);
+  const [entryDraft, setEntryDraft] = useState('');
+  const [busy, setBusy] = useState<string | null>(null);
+  const alive = useRef(true);
+  const urlRef = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    alive.current = true;
+    return () => { alive.current = false; };
+  }, []);
+
+  const loadStatus = useCallback(() => {
+    api.proxyStatus().then(
+      (s) => { if (alive.current && isProxyStatus(s)) { setStatus(s); setError(null); } },
+      (e) => { if (alive.current) setError(errText(e)); },
+    );
+  }, []);
+
+  useEffect(() => {
+    if (!active) return;
+    api.proxySettings().then(
+      (s) => { if (alive.current) { if (isProxySettings(s)) setSettings(s); else setError('代理设置格式不对'); } },
+      (e) => { if (alive.current) setError(errText(e)); },
+    );
+    return startVisibleInterval(loadStatus, POLL_MS, { immediate: true });
+  }, [active, loadStatus, kick]);
+
+  const save = async (key: string, patch: Partial<ProxySettings>, ok?: string): Promise<boolean> => {
+    setBusy(key);
+    try {
+      const r = await api.saveProxySettings(patch);
+      if (!alive.current) return true;
+      if (isProxySettings(r.settings)) setSettings(r.settings);
+      if (isProxyStatus(r.status)) setStatus(r.status);
+      if (ok) onNotice(ok);
+      return true;
+    } catch (e) {
+      onNotice(`保存失败：${errText(e)}`);
+      return false;
+    } finally {
+      if (alive.current) setBusy(null);
+    }
+  };
+
+  const pickMode = (m: ProxyMode) => {
+    if (!settings) return;
+    if (m === 'custom' && !settings.customUrl) {
+      setDraftMode('custom');
+      requestAnimationFrame(() => urlRef.current?.focus());
+      return;
+    }
+    setDraftMode(null);
+    void save('mode', { mode: m }, m === 'off' ? '已关闭应用代理，服务端出网恢复直连' : '已切换代理模式');
+  };
+
+  const saveUrl = async () => {
+    const url = (urlDraft ?? settings?.customUrl ?? '').trim();
+    if (!url) { onNotice('请填写上游代理地址'); return; }
+    const done = await save('url', { mode: 'custom', customUrl: url }, '已保存自定义上游');
+    if (done && alive.current) { setUrlDraft(null); setDraftMode(null); }
+  };
+
+  const refreshExit = async () => {
+    setBusy('exit');
+    try {
+      const s = await api.proxyExitRefresh();
+      if (alive.current && isProxyStatus(s)) setStatus(s);
+    } catch (e) {
+      onNotice(`探测出口失败：${errText(e)}`);
+    } finally {
+      if (alive.current) setBusy(null);
+    }
+  };
+
+  const addEntry = async () => {
+    if (!settings) return;
+    const e = classifyDirectEntry(entryDraft);
+    if (!e) return;
+    const patch: Partial<ProxySettings> = e.kind === 'cidr'
+      ? { directCidrs: [...settings.directCidrs, e.value] }
+      : { directDomains: [...settings.directDomains, e.value] };
+    if (await save('entry', patch) && alive.current) setEntryDraft('');
+  };
+
+  const removeEntry = (kind: 'cidr' | 'domain', value: string) => {
+    if (!settings) return;
+    void save('entry', kind === 'cidr'
+      ? { directCidrs: settings.directCidrs.filter((x) => x !== value) }
+      : { directDomains: settings.directDomains.filter((x) => x !== value) });
+  };
+
+  const badge = proxyBadge(status);
+
+  if (!settings) {
+    return (
+      <section className="cz-evolve-sec cz-evolve-proxy">
+        <h3 className="cz-evolve-sec__title">应用代理</h3>
+        <div className="cz-evolve-sec__empty">{error ? `读不到代理设置：${error}` : '读取中…'}</div>
+      </section>
+    );
+  }
+
+  const mode = draftMode ?? settings.mode;
+  const on = settings.mode !== 'off';
+  const h = status?.health;
+  const exit = status?.exit;
+  const urlValue = urlDraft ?? settings.customUrl;
+  const urlDirty = urlDraft !== null && urlDraft.trim() !== settings.customUrl;
+  const entries = [
+    ...settings.directCidrs.map((v) => ({ kind: 'cidr' as const, value: v })),
+    ...settings.directDomains.map((v) => ({ kind: 'domain' as const, value: v })),
+  ];
+
+  return (
+    <section className="cz-evolve-sec cz-evolve-proxy">
+      <h3 className="cz-evolve-sec__title">
+        应用代理
+        <Badge variant={badge.variant}>{badge.text}</Badge>
+      </h3>
+      <div className="cz-evolve-proxy__card">
+        <div className="cz-evolve-proxy__modes">
+          <SegmentedControl
+            size="sm"
+            aria-label="代理模式"
+            items={MODE_ITEMS}
+            value={mode}
+            disabled={busy === 'mode' || busy === 'url'}
+            onChange={pickMode}
+          />
+        </div>
+
+        {mode === 'custom' && (
+          <div className="cz-evolve-proxy__row">
+            <TextField
+              ref={urlRef}
+              size="sm"
+              className="cz-evolve-proxy__url"
+              aria-label="上游代理地址"
+              placeholder="http://127.0.0.1:7890 或 socks5://用户:密码@主机:1080"
+              spellCheck={false}
+              autoComplete="off"
+              value={urlValue}
+              onChange={(e) => setUrlDraft(e.target.value)}
+              onKeyDown={(e) => { if (e.key === 'Enter') void saveUrl(); }}
+            />
+            <Button
+              size="sm"
+              variant={draftMode === 'custom' ? 'primary' : 'neutral'}
+              disabled={busy === 'url' || (!urlDirty && draftMode !== 'custom')}
+              onClick={() => void saveUrl()}
+            >
+              {draftMode === 'custom' ? '保存并启用' : '保存'}
+            </Button>
+            {draftMode === 'custom' && (
+              <Button size="sm" variant="ghost" onClick={() => { setDraftMode(null); setUrlDraft(null); }}>取消</Button>
+            )}
+          </div>
+        )}
+
+        {on && status && h && (
+          <dl className="cz-evolve-proxy__kv">
+            <dt>上游</dt>
+            <dd>
+              <StatusDot tone={h.reachable === true ? 'ok' : h.reachable === false ? 'danger' : 'muted'} />
+              <span className="cz-evolve-net__mono">{h.upstream ?? '未设置'}</span>
+              {h.reachable === false && h.error && <span className="cz-evolve-proxy__err">{h.error}</span>}
+              {h.reachable === true && h.httpOk === false && <span className="cz-evolve-proxy__err">TCP 通，HTTP 探测失败</span>}
+            </dd>
+            <dt>出口</dt>
+            <dd>
+              {exit ? (
+                <>
+                  <span className="cz-evolve-net__mono">{exit.ip}</span>
+                  {exit.country && <span className="cz-evolve-tag">{exit.country}</span>}
+                  {exit.timezone && <span className="cz-evolve-dim">{exit.timezone}</span>}
+                </>
+              ) : (
+                <span className="cz-evolve-dim">{h.reachable === false ? '上游不可达，无法探测' : '尚未探测'}</span>
+              )}
+              <Button
+                size="sm"
+                variant="ghost"
+                className="cz-evolve-proxy__refresh"
+                title={exit ? `上次探测 ${formatAbsoluteTime(exit.at)}（${exit.source}）` : undefined}
+                disabled={busy === 'exit' || h.reachable === false} onClick={() => void refreshExit()}>
+                {busy === 'exit' ? '探测中…' : '重新探测'}
+              </Button>
+            </dd>
+            <dt>网关</dt>
+            <dd>
+              <span className="cz-evolve-net__mono">{status.gatewayRunning ? `127.0.0.1:${status.gatewayPort}` : '未运行'}</span>
+              <span className="cz-evolve-dim">· 白名单直连 {status.directSockets} 条连接</span>
+            </dd>
+          </dl>
+        )}
+
+        {on && status?.portChanged && (
+          <div className="cz-evolve-proxy__warn" role="status">
+            <Icon name="alert" size={14} />
+            <span>原端口被占用，网关已改用 {status.gatewayPort}。已在运行的会话和子进程还指向旧端口，新开会话后生效。</span>
+          </div>
+        )}
+        {status?.chromeNeedsRestart && (
+          <div className="cz-evolve-proxy__warn" role="status">
+            <Icon name="alert" size={14} />
+            <span>内置浏览器还在用旧的代理设置，关闭后重新打开才会生效。</span>
+          </div>
+        )}
+
+        <div className="cz-evolve-net__hint">
+          {mode === 'off'
+            ? '关闭时服务端出网直连，不经网关。开启后模型会话、子进程、内置浏览器和服务端自身的请求都经本机网关转给上游；上游断了就拒绝联网，不会回落直连。'
+            : mode === 'system'
+              ? '上游取系统代理设置，每 30 秒同步一次。上游断了就拒绝联网，不会回落直连。'
+              : '上游断了就拒绝联网，不会回落直连。支持 http 与 socks5，可带用户名密码。'}
+        </div>
+      </div>
+
+      <div className="cz-evolve-proxy__opt">
+        <Switch
+          size="sm"
+          aria-label="浏览器保持中文"
+          checked={settings.keepChinese}
+          disabled={busy === 'zh'}
+          onCheckedChange={(v) => void save('zh', { keepChinese: v }, v ? '浏览器保持中文，只跟随出口时区' : '浏览器语言跟随出口地区')}
+        />
+        <span>浏览器保持中文</span>
+        <span className="cz-evolve-dim">关闭时，内置浏览器的语言与时区都跟随出口地区</span>
+      </div>
+
+      <h4 className="cz-evolve-proxy__sub">直连白名单</h4>
+      <div className="cz-evolve-proxy__chips">
+        {entries.map((e) => (
+          <Chip
+            key={`${e.kind}:${e.value}`}
+            size="sm"
+            className="cz-evolve-proxy__chip"
+            disabled={busy === 'entry'}
+            onRemove={() => removeEntry(e.kind, e.value)}
+            removeLabel={`删除 ${e.value}`}
+          >
+            {e.value}
+          </Chip>
+        ))}
+        <TextField
+          size="sm"
+          className="cz-evolve-proxy__add"
+          aria-label="添加直连条目"
+          placeholder="IP、网段或域名，回车添加"
+          spellCheck={false}
+          value={entryDraft}
+          disabled={busy === 'entry'}
+          onChange={(e) => setEntryDraft(e.target.value)}
+          onKeyDown={(e) => { if (e.key === 'Enter') void addEntry(); }}
+        />
+      </div>
+      <div className="cz-evolve-net__hint">
+        已默认直连：本机、局域网（10/8、172.16/12、192.168/16）、tailnet（100.64/10、.ts.net）与 .local。域名后缀同时匹配子域，例如 example.com 也匹配 a.example.com。
+      </div>
+    </section>
+  );
+}

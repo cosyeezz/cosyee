@@ -11,6 +11,7 @@ import { Icon } from '../icons/Icon';
 import { formatAbsoluteTime } from '../sidebar/formatTime';
 import { Switch } from '../kit';
 import { CopyButton } from '../files/PathActions';
+import { ProxySection } from './ProxySection';
 
 const POLL_MS = 15_000;
 
@@ -239,6 +240,7 @@ export function NetworkTab({ active, kick, onNotice, onFix }: NetworkTabProps) {
           <div className="cz-evolve-state__desc">{st.reason || '没有找到 tailscale 命令行'}</div>
           <button type="button" className="cz-evolve-btn" onClick={load}>重新检测</button>
         </div>
+        <ProxySection active={active} kick={kick} onNotice={onNotice} />
       </div>
     );
   }
@@ -296,6 +298,8 @@ export function NetworkTab({ active, kick, onNotice, onFix }: NetworkTabProps) {
           </button>
         </div>
       )}
+
+      <ProxySection active={active} kick={kick} onNotice={onNotice} />
 
       <section className="cz-evolve-sec">
         <h3 className="cz-evolve-sec__title">节点<em>{st.peers.length}</em></h3>
