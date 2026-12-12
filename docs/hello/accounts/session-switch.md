@@ -26,10 +26,7 @@ paths:
 
 ## 概要
 
-- 新会话底栏 DraftEnginePicker 默认 Claude。Agy / Pi 草稿选号只改本地，首条 WS send 一起提交 engine 和账号。提前发非 Claude 的 config 会让 Manager.validateSessionConfig 绑定引擎，草稿就无法改选。会话开始后以 SessionSummary.engine 为准，旧数据回退到 config.engine 或 Claude。
-- useEngineData 从 /api/engines 取能力和模型，Pi 按账号取表。换号框按目标会话的引擎加载账号和模型。非 Claude 模型记忆由 /api/defaults 写入，Bootstrap.engineConfigs 按「引擎:账号」恢复，空表禁用换号确认。以下 Claude 账号逻辑仍用 accountConfigs。
-
-- 非 Claude 主会话由 SessionEngines 保存账号，沿用 Manager.switchSessionAccount 的排空和退出流程。Agy 复制 conversations 下原生数据库与 WAL、SHM，加载失败时退回原账号发起同引擎交接。Pi 改 PI_CODING_AGENT_DIR，续接原 session 文件。
+- [Agy / Pi 主会话账号](engine.md)由 SessionEngines 绑定，模型偏好按引擎和账号读取（server/src/claude/manager.ts:3664、server/src/http.ts:3134）。[草稿选择](../engine/frontend.md)默认 Claude（web/src/app/MainApp.tsx:464）。以下为 Claude 账号流程。
 
 - 账号模型：只有并行语义。每个会话绑定一个账号 `state.accounts.sessions[sid]`；`Accounts.resolve(sid)` = 绑定账号（存在、目录在、未停用、已登录）否则回落全局默认账号 `active`（新会话默认账号；`default` 不可见时回落第一个已登录未停用账号）。没有切换模式，会话级 pin / once 也取消。`Accounts.bind / unbind / boundAccount` 管绑定。移除 Claude 族账号（含隐藏本机 `default`）时保留会话绑定，让 `SessionSummary.accountMissing` 为 `true`（`account` 保留原 id，`workspaces.ts` sanitize 也不清理已移除账号的绑定）。
 - 新会话默认账号：`Accounts.setDefaultAccount(id)`（原 switchTo）只写 `active`、`setActiveConfigDir`、`notify:'refresh'`，不停任何进程、不打断会话、不整页刷新；已是默认账号什么都不做，停用 / 未登录 / 目录没了抛 400 / 410。

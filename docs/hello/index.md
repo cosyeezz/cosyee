@@ -3,6 +3,7 @@
 - tailnet：控制器、构建与升级回滚、安装日志、远程连接、网络诊断
 - accounts：换号、额度、交接、停用、模型映射
 - collab：跨机信箱与委派、会话间消息
+- engine：主会话引擎、cc / agy / pi 接入、绑定、工具桥与前端能力 → engine/index.md
 - sessions：状态点、历史加载、活动、翻译、预压缩
 - plan：计划模式进入与审批
 - evolve：自我优化、记忆、apply 校验

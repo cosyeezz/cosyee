@@ -1,5 +1,6 @@
-- 会话绑定账号、Agy / Pi 引擎选择、模型记忆与换号、新会话默认、失效账号弹框（accountMissing） → session-switch.md
-- 额度接口、agy usage → quota.md
+- 会话绑定账号、模型记忆与换号、新会话默认、失效账号弹框（accountMissing） → session-switch.md
+- Agy / Pi 主会话账号、按账号取模型、换号迁移与交接 → engine.md
+- 额度接口、Agy usage、Pi quota:null → quota.md
 - 交给新会话、交接设置、到点交接、切换账号执行 → handoff.md
 - MCP 同步补漏 → mcp-sync.md
 - 账户菜单白屏防护 → account-menu.md
