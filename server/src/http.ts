@@ -26,7 +26,7 @@ import { newGatewayKey, type GatewayKeyStore } from './codebuddy/keys.js';
 import { buildAccountUsageSegments, type LedgerService } from './ledger/service.js';
 import { browseDir, statFolder, statPicked } from './browse.js';
 import { isEngineId } from './engine/sessionEngines.js';
-import { agyModels, validateEngineConfig } from './engine/validate.js';
+import { validateEngineConfig } from './engine/validate.js';
 import type { Manager } from './claude/manager.js';
 import { runSnippet } from './exec.js';
 import { openDownload, openRaw, previewFile, resolveForAction } from './files.js';
@@ -418,7 +418,8 @@ function parseHandoffChoice(v: unknown, name: string, engine: import('./engine/t
   if (typeof o.model !== 'string' || !o.model) throw new HttpError(400, `${name}.model 不合法`);
   if (o.effort !== undefined && typeof o.effort !== 'string') throw new HttpError(400, `${name}.effort 不合法`);
   try {
-    validateEngineConfig(engine, { model: o.model, effort: (o.effort ?? 'medium') as Effort }, engine === 'agy' ? agyModels : undefined);
+    // agy 模型按账号变化，这里只校验形状；实际交接时按目标账号的动态列表再校验。
+    validateEngineConfig(engine, { model: o.model, effort: (o.effort ?? 'medium') as Effort });
   } catch (e) {
     throw new HttpError(400, e instanceof Error ? e.message : String(e));
   }
@@ -3476,8 +3477,8 @@ export function createHandler(deps: HttpDeps) {
       const engine = body.engine ?? 'claude';
       try {
         if (!isEngineId(engine)) throw new Error('engine 不合法');
-        const models = engine === 'pi' ? (await deps.manager.engineList(body.account)).find(e => e.id === engine)?.models : undefined;
-        validateEngineConfig(engine, c, engine === 'agy' ? agyModels : models?.map(m => m.id));
+        const models = engine === 'claude' ? undefined : (await deps.manager.engineList(body.account)).find(e => e.id === engine)?.models;
+        validateEngineConfig(engine, c, models?.length ? models.map(m => m.id) : undefined);
       } catch (e) {
         throw new HttpError(400, e instanceof Error ? e.message : String(e));
       }
