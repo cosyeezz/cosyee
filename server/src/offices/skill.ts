@@ -14,6 +14,7 @@ export interface OfficesPluginOptions {
   /** 仅源码模式：追加到 SKILL.md 末尾的自我优化复盘段落 */
   evolveFooter?: string;
   platform?: NodeJS.Platform;
+  agentApiFile?: string | null;
   nodePath?: string;
   isElectron?: boolean;
 }
@@ -33,6 +34,7 @@ export function ensureOfficesPlugin(o: OfficesPluginOptions): string {
     },
     evolveFooter: o.evolveFooter,
     platform,
+    agentApiFile: o.agentApiFile,
     nodePath: o.nodePath,
     isElectron: o.isElectron,
   });

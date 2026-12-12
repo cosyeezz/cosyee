@@ -368,6 +368,12 @@ function rowToSummary(r: Record<string, unknown>): MailSummary {
   };
   if (snippet) out.snippet = snippet;
   if (ai) out.ai = ai;
+  else {
+    const codes = parseJsonArray<MailCode>(r.codes);
+    if (codes.length) out.localCodes = codes;
+  }
+  const error = asNullableStr(r.ai_err);
+  if (error) out.aiError = error;
   return out;
 }
 
@@ -655,15 +661,35 @@ export class MailCache {
       );
   }
 
+  saveLocalCodes(id: string, codes: MailCode[]): void {
+    this.db.prepare('UPDATE messages SET codes = ? WHERE id = ? AND category IS NULL').run(JSON.stringify(codes), id);
+  }
+
+  resetAi(id: string): void {
+    this.db.prepare(`UPDATE messages SET ai_err = NULL, ai_attempts = 0, ai_at = NULL,
+      codes = CASE WHEN category IS NULL THEN codes END,
+      category = NULL, summary = NULL, importance = NULL, facts = NULL, notify = NULL WHERE id = ?`).run(id);
+  }
+
+  resetRecentAiFailures(now: number): string[] {
+    // 换路线时限制模型用量，只补最近一周内最新的 200 封未归档失败邮件。
+    return this.db.prepare(`UPDATE messages SET ai_attempts = 0 WHERE id IN (
+      SELECT id FROM messages WHERE ai_err IS NOT NULL AND category IS NULL AND date >= ?
+        AND NOT EXISTS (SELECT 1 FROM archived_messages a WHERE a.account_id = messages.account_id
+          AND a.uid_validity = messages.uid_validity AND a.uid = messages.uid)
+      ORDER BY date DESC, uid DESC LIMIT 200
+    ) RETURNING id`).all(now - 7 * 86_400_000).map((row) => asStr(row.id));
+  }
+
   /** 记录单封邮件 AI 整理失败（递增重试计数） */
-  updateAiError(id: string, error: string, aiAt: number): void {
+  updateAiError(id: string, error: string): void {
     this.db
       .prepare(
         `UPDATE messages
-         SET ai_err = ?, ai_at = ?, ai_attempts = ai_attempts + 1
+         SET ai_err = ?, ai_at = NULL, ai_attempts = ai_attempts + 1
          WHERE id = ?`,
       )
-      .run(error.slice(0, 500), aiAt, id);
+      .run(error.slice(0, 500), id);
   }
 
   /** 列出尚未整理且可重试（首次或失败 1 次以内）的邮件（排除已归档） */

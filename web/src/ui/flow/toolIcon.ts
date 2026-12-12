@@ -5,6 +5,7 @@ import type { IconName } from '../icons/Icon';
 const BY_NAME: Record<string, IconName> = {
   Bash: 'tool-bash',
   PowerShell: 'tool-bash',
+  Cmd: 'tool-bash',
   Read: 'tool-read',
   NotebookRead: 'tool-read',
   Edit: 'tool-edit',

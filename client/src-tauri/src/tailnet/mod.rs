@@ -658,6 +658,7 @@ pub fn init_on_startup<R: tauri::Runtime>(app: &tauri::App<R>) -> Option<tauri::
         let (platform_key, _) = platform_support();
         platform_key?;
 
+        system::start_auto_upgrade_checks();
         // 一机一节点：装了系统级 tailscaled 就不再起 tsnet 组件，100.x 直接走系统 TUN 网卡；
         // 若系统级服务当前未运行，后台无提权尝试拉起（不阻塞启动，也不自动弹 UAC）。
         if system::is_installed() {
@@ -1263,6 +1264,9 @@ pub async fn tailnet_unified_status() -> Result<UnifiedStatus, String> {
                 };
             };
             let update_available = system::needs_upgrade(&l, Some(&version), latest.as_deref());
+            if update_available {
+                system::schedule_auto_upgrade(latest.as_deref());
+            }
 
             // 单一所有者规则：7879 守护进程在线时只读守护进程的控制器状态，不本地跑 tick；否则本地跑 tick。
             let ctl = match controller::resolve_owner(crate::daemon::daemon_running()) {
@@ -1497,7 +1501,7 @@ pub async fn tailnet_unified_check() -> Result<UnifiedCheckResp, String> {
     {
         let _ = mgr;
         tauri::async_runtime::spawn_blocking(move || {
-            let info = system::version_info();
+            let info = system::version_info(true);
             if let Some(err) = info.error {
                 return Err(err);
             }

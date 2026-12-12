@@ -4,6 +4,7 @@ import { toolIconName } from './toolIcon';
 describe('toolIconName', () => {
   it.each([
     ['Bash', 'tool-bash'],
+    ['Cmd', 'tool-bash'],
     ['PowerShell', 'tool-bash'],
     ['Read', 'tool-read'],
     ['NotebookRead', 'tool-read'],

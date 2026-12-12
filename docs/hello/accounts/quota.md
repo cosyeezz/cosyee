@@ -1,11 +1,19 @@
 ---
 paths:
+  - server/src/server.ts
+  - server/src/accounts/pi.ts
+  - server/src/engine/pi/index.ts
+  - server/src/engine/agy/index.ts
+  - server/src/usage.ts
   - server/src/accounts/quotaWindows.ts
   - server/src/http.ts
   - shared/src/protocol.ts
 ---
 
 ## 概要
+
+- GET /api/usage?session= 按会话绑定分发（server/src/http.ts:3404、server/src/server.ts:1269）。Agy 按账号缓存 UsageProvider，fetchAgyUsage 用临时 HOME 执行 agy usage --json，解析各 bucket 的 remaining_fraction 和 reset_time。结束先清理令牌，再重试清理目录（server/src/usage.ts:260、server/src/usage.ts:274）。主会话还从回复识别额度停止（server/src/engine/agy/index.ts:312）。
+- Pi 无额度查询接口。账号返回 `quota: null`，会话 usage 直接返回 null，表示未知。RPC 错误或回复开头的 429 等文本仍可触发 rate_limit 停止（server/src/engine/pi/events.ts:94、server/src/accounts/pi.ts:341、server/src/server.ts:1269、server/src/engine/pi/index.ts:290）。
 
 - `GET /api/accounts/quota[?refresh=1]`（http.ts accountRoutes）：返回 `{ [账号 id]: UsageInfo | null }`，让换号弹框、账户菜单用同一套窗口渲染各类账号额度。未登录 / 普通 API 账号 null。
 - 订阅账号：`deps.usage.get(refresh, null, id)` 的订阅额度。Kiro：一个「本月」窗口（`kiroUsage`，used / limit 取百分比，`resetsAt` 透传；limit ≤ 0 返回 null）。CodeBuddy 主代理账号：`codebuddyUsage` = 积分窗口（有今日切片取「今日」，否则取积分总量「积分」，与前端 `creditBriefWindow` 同口径）+ 未过期的按模型观测额度。

@@ -5,6 +5,7 @@ import { DEFAULT_MAIL_SETTINGS } from '@cosyee/shared';
 import { simpleParser, type AddressObject } from 'mailparser';
 import type { ClaudeTranslateDeps } from '../translate/claudeRunner.js';
 import { formatHlc, type VaultService } from '../vault/index.js';
+import { isDeepStrictEqual } from 'node:util';
 import { copyMailSettings, HttpError, sanitizeMailSettings } from '../workspaces.js';
 import { MailAi, type MailAiOptions } from './ai.js';
 import { MailCache, matchesCategory } from './cache.js';
@@ -136,6 +137,14 @@ function toTimestamp(d: unknown): number {
   return 0;
 }
 
+function triageFields(msg?: MailSummary | null) {
+  return {
+    ...(msg?.ai ? { ai: msg.ai } : {}),
+    ...(msg?.aiError ? { aiError: msg.aiError } : {}),
+    ...(msg?.localCodes ? { localCodes: msg.localCodes } : {}),
+  };
+}
+
 function buildSummary(accountId: string, uidValidity: string, msg: any): MailSummary {
   const flags: Set<string> = msg.flags instanceof Set ? msg.flags : new Set(Array.isArray(msg.flags) ? msg.flags : []);
   const env = msg.envelope ?? {};
@@ -260,6 +269,7 @@ export class MailService {
         factory: this.opts.aiFactory,
         quota: this.opts.aiQuota,
         accountKind: this.opts.aiAccountKind,
+        onProcessed: (accountId) => this.opts.onSynced?.(accountId, 0),
         onNotice: this.opts.onNotice,
         now: this.now,
       });
@@ -338,6 +348,7 @@ export class MailService {
 
   /** 更新邮件设置并立即重新排期后台同步与定期整理 */
   updateSettings(patch: MailSettingsPatch): MailSettings {
+    const previous = this.getSettings().ai;
     const next = this.opts.setSettings
       ? this.opts.setSettings(patch)
       : (this.localSettings = sanitizeMailSettings(
@@ -349,9 +360,25 @@ export class MailService {
           },
           this.localSettings,
         ));
+    if (!isDeepStrictEqual(previous, next.ai)) {
+      const ids = this.ensureCache()?.resetRecentAiFailures(this.now());
+      if (next.ai.enabled && ids?.length) this._ai?.enqueue(ids);
+    }
     this._sync?.reschedule();
     this._digest?.reschedule();
     return next;
+  }
+
+  retriage(id: string): void {
+    const parsed = decodeMessageId(id);
+    if (!parsed) throw new HttpError(400, '邮件 id 格式无效');
+    const cache = this.ensureCache();
+    if (!cache || !this._ai) throw new HttpError(503, '邮件整理不可用');
+    if (!this.getSettings().ai.enabled) throw new HttpError(409, '请先开启邮件整理');
+    if (cache.isArchived(id)) throw new HttpError(410, '已归档');
+    if (!this.store.getResolved(parsed.accountId) || !cache.getMessage(id)) throw new HttpError(404, '未找到邮件');
+    cache.resetAi(id);
+    this._ai.enqueue([id]);
   }
 
   /** 立即触发同步（指定 accountId 或全部账号），等待完成 */
@@ -1064,7 +1091,7 @@ export class MailService {
           html: cachedBody.html,
           text: cachedBody.text,
           attachments: cachedBody.attachments,
-          ...(cachedMsg.ai ? { ai: cachedMsg.ai } : {}),
+          ...triageFields(cachedMsg),
         };
       }
     }
@@ -1109,7 +1136,7 @@ export class MailService {
       const to = parseAddressList(mail.to);
       const cc = parseAddressList(mail.cc);
 
-      let ai = undefined;
+      let cachedMsg;
       if (cache && !cache.isClosed) {
         if (cache.isArchived(rawId)) {
           throw new HttpError(410, '已归档');
@@ -1125,7 +1152,7 @@ export class MailService {
           fetchedAt: this.now(),
         });
         cache.setSeen(rawId, true);
-        ai = cache.getMessage(rawId)?.ai;
+        cachedMsg = cache.getMessage(rawId);
       }
 
       return {
@@ -1140,7 +1167,7 @@ export class MailService {
         html,
         text,
         attachments,
-        ...(ai ? { ai } : {}),
+        ...triageFields(cachedMsg),
       };
     });
   }

@@ -35,6 +35,7 @@ import {
   HANDOFF_BLOCK,
 } from '@cosyee/shared';
 import { DEFAULT_ID } from '../accounts/index.js';
+import { claudeCaps, type MainEngine } from '../engine/types.js';
 import { LineSplitter, parseLine } from '../transcript.js';
 import type { InflightPhase } from '../state.js';
 import { classifyStop, type RateLimitHint } from '../stops.js';
@@ -508,7 +509,9 @@ export function buildArgs(
   return args;
 }
 
-export class Runner {
+export class Runner implements MainEngine {
+  readonly engine = 'claude' as const;
+  readonly caps = claudeCaps;
   readonly sessionId: string;
   readonly cwd: string;
   /** 进程所属账号 id；没指定（旧调用方式）为 null */
@@ -1877,14 +1880,47 @@ export class Runner {
     }
   }
 
+  private intentExpire(id: string): void {
+    this.resolveIntent(id, { outcome: 'timeout' });
+  }
+
+  private planExpire(id: string): void {
+    const cur = this.prompts.find(x => x.id === id);
+    if (cur?.kind !== 'plan' || cur.stale) return;
+    this.hooks.onPlanAutoApproved?.(id, cur.toolUseId);
+    if (this.reply(id, { kind: 'approve' })) this.hooks.onMode?.('auto');
+  }
+
+  retimePrompt(id: string, seconds: number): boolean {
+    if (!Number.isInteger(seconds) || (seconds !== 0 && (seconds < 10 || seconds > 1800))) return false;
+    const idx = this.prompts.findIndex(p => p.id === id);
+    const cur = this.prompts[idx];
+    if (cur?.kind !== 'intent' && (cur?.kind !== 'plan' || cur.stale)) return false;
+
+    const cardHeld = this.promptCountdowns.get(id)?.cardHeld ?? false;
+    const onExpire = cur.kind === 'intent' ? () => this.intentExpire(id) : () => this.planExpire(id);
+    const countdown = this.startPromptCountdown(id, seconds, onExpire, cardHeld);
+    const { remainingMs: _drop, ...rest } = cur;
+    const next = this.prompts.slice();
+    next[idx] = { ...rest, ...countdown };
+    this.prompts = next;
+    this.notifyPrompts();
+    return true;
+  }
+
   private startPromptCountdown(
     id: string,
     seconds: number,
     onExpire: () => void,
-  ): { seconds: number; deadline: number | null; held: boolean; paused: boolean } {
+    cardHeld = false,
+  ): { remainingMs?: number; seconds: number; deadline: number | null; held: boolean; paused: boolean } {
     this.clearPromptCountdown(id);
     if (seconds <= 0) return { seconds: 0, deadline: null, held: false, paused: false };
     const ms = seconds * 1000;
+    if (cardHeld) {
+      this.promptCountdowns.set(id, { timer: null, remainingMs: ms, deadline: null, cardHeld, paused: false, onExpire });
+      return { seconds, deadline: null, held: true, paused: false, remainingMs: ms };
+    }
     const deadline = this.now() + ms;
     const timer = setTimeout(() => {
       const cur = this.promptCountdowns.get(id);
@@ -2022,9 +2058,7 @@ export class Runner {
     >((resolve) => {
       this.intentWaiters.set(id, resolve);
     });
-    const countdown = this.startPromptCountdown(id, seconds, () => {
-      this.resolveIntent(id, { outcome: 'timeout' });
-    });
+    const countdown = this.startPromptCountdown(id, seconds, () => this.intentExpire(id));
     const prompt: PendingPrompt = {
       kind: 'intent',
       id,
@@ -2443,14 +2477,7 @@ export class Runner {
       const planSeconds = this.promptCountdown?.().planSeconds ?? DEFAULT_PROMPT_COUNTDOWN.planSeconds;
       const countdown =
         planSeconds > 0
-          ? this.startPromptCountdown(id, planSeconds, () => {
-              const cur = this.prompts.find((x) => x.id === id && x.kind === 'plan');
-              if (!cur || cur.kind !== 'plan') return;
-              this.hooks.onPlanAutoApproved?.(id, cur.toolUseId);
-              if (this.reply(id, { kind: 'approve' })) {
-                this.hooks.onMode?.('auto');
-              }
-            })
+          ? this.startPromptCountdown(id, planSeconds, () => this.planExpire(id))
           : null;
       prompt = {
         kind: 'plan',

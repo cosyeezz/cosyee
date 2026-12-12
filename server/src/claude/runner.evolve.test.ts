@@ -324,7 +324,7 @@ describe('Runner 主会话埋点', () => {
     expect(namesOn).not.toContain('report_issue');
     const argsOn = spawnMock.calls.at(-1)!.args;
     const promptOn = argsOn[argsOn.indexOf('--append-system-prompt') + 1]!;
-    expect(promptOn).toMatch(/cosyee-evolve'? report --point exec_issue --target/);
+    expect(promptOn).toMatch(/cosyee-evolve\.mjs" report --point exec_issue --target/);
     expect(promptOn).toContain('【问题上报】');
     expect(promptOn).not.toContain(' report --target');
     expect(promptOn).not.toContain('mcp__cosyee__report_issue');

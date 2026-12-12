@@ -555,14 +555,9 @@ export function execIssueText(kind: 'sub' | 'main', evolveCli: string): string {
   return [
     heading,
     '执行中遇到规则冲突、文档与实际不符、工具或环境异常，且影响了做法或结果时，当场上报一次：',
-    `${shellWord(evolveCli)} report --point exec_issue --target <对象> --what "<现象>" --evidence "<命令与输出，或规则原文与出处>"`,
+    `${evolveCli} report --point exec_issue --target <对象> --what "<现象>" --evidence "<命令与输出，或规则原文与出处>"`,
     `对象填 ${target}；填错会返回可选列表。没有问题不报；自己的操作失误已当场纠正的不报。`,
   ].join('\n');
-}
-
-/** 路径里有空格等特殊字符时加单引号（Bash 里能直接运行） */
-function shellWord(p: string): string {
-  return /^[\w@%+=:,./-]+$/.test(p) ? p : `'${p.replace(/'/g, `'\\''`)}'`;
 }
 
 /**

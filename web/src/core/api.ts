@@ -209,7 +209,31 @@ export function clearHistoryPrefetch(): void {
   prefetchedHistory.clear();
 }
 
+export type EngineId = NonNullable<SessionConfig['engine']>;
+
+export interface EngineCapsInfo {
+  steer: boolean;
+  rewind: 'native' | 'fork' | false;
+  fork: boolean;
+  compact: 'native' | 'host';
+  controlRequests: string[];
+  images: boolean;
+}
+
+export interface EngineInfo {
+  id: EngineId;
+  name: string;
+  caps: EngineCapsInfo;
+  models: { id: string; name: string; efforts?: SessionConfig['effort'][] }[];
+}
+
 export const api = {
+  engines: (account?: string, refresh = false) => {
+    const params = new URLSearchParams();
+    if (account) params.set('account', account);
+    if (refresh) params.set('refresh', '1');
+    return req<EngineInfo[]>('GET', '/api/engines' + (params.size ? '?' + params : ''));
+  },
   bootstrap: () => req<Bootstrap>('GET', '/api/bootstrap'),
   /** 语音：模型状态 / 触发下载 / 朗读准备 / 音频地址 / 识别 */
   speechStatus: () => req<SpeechStatus>('GET', '/api/speech/status'),
@@ -387,8 +411,8 @@ export const api = {
   /** 交接设置：按原会话交接前的账号 id 记忆的「整理用 / 新会话用」两组选择 */
   handoffPrefs: () => req<HandoffPrefs>('GET', '/api/handoff-prefs'),
   /** 保存某原账号的交接设置（只保存，到点或「立即执行」时使用） */
-  saveHandoffPref: (account: string, pref: { organize: HandoffChoice; target: HandoffChoice }) =>
-    req<{ ok: true }>('PUT', `/api/handoff-prefs/${encodeURIComponent(account)}`, pref),
+  saveHandoffPref: (account: string, pref: { organize: HandoffChoice; target: HandoffChoice }, engine?: EngineId) =>
+    req<{ ok: true }>('PUT', `/api/handoff-prefs/${encodeURIComponent(account)}`, { ...pref, engine }),
   /** 整理后交给新会话：202 已开始；会话正在执行 409，会话不存在 404，账号 / 模型不可用 400 */
   handoffSession: (id: string, o: { organize: HandoffChoice; target: HandoffChoice }) =>
     req<{ ok: true }>('POST', `/api/sessions/${encodeURIComponent(id)}/handoff`, o),
@@ -489,7 +513,7 @@ export const api = {
   /** 记住模型与思考强度（全局） */
   /** account：同时记为该账号的最后一次模型配置（新会话切到该账号时选回） */
   saveDefaults: (c: SessionConfig, account?: string | null) =>
-    req<{ ok: true }>('POST', '/api/defaults', { model: c.model, effort: c.effort, ...(account ? { account } : {}) }),
+    req<{ ok: true }>('POST', '/api/defaults', { engine: c.engine, model: c.model, effort: c.effort, ...(account ? { account } : {}) }),
   account: () => req<Account | null>('GET', '/api/account'),
   /** 多账号：列表、切换（有执行中的会话时抛 ApiError，status 409，data.running = 数量）、添加 / 重新登录、移除 */
   accounts: () => req<AccountList>('GET', '/api/accounts'),
@@ -671,6 +695,7 @@ export const api = {
     const qs = q(p);
     return req<MailListResponse>('GET', `/api/mail/messages${qs ? `?${qs}` : ''}`);
   },
+  mailRetriage: (id: string) => req<{ ok: true }>('POST', `/api/mail/messages/${encodeURIComponent(id)}/retriage`),
   mailMessage: (id: string) => req<MailMessage>('GET', `/api/mail/messages/${encodeURIComponent(id)}`),
   mailSetSeen: (id: string, seen: boolean) =>
     req<{ ok: true }>('POST', `/api/mail/messages/${encodeURIComponent(id)}/seen`, { seen }),

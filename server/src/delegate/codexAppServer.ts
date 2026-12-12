@@ -140,7 +140,7 @@ export interface CodexPoolOptions {
   baseEnv?: NodeJS.ProcessEnv;
 }
 
-interface ThreadState {
+export interface ThreadState {
   busy: boolean;
   lastUsed: number;
   model?: string;
@@ -173,7 +173,10 @@ interface CwdPool {
   waiters: Waiter[];
 }
 
-interface Ctx {
+export interface Ctx {
+  onServerRequest?: (method: string, params: unknown) => unknown | Promise<unknown>;
+  extraArgs?: string[];
+  skipDelegateArgs?: boolean;
   textOnly: boolean;
   spawn: typeof nodeSpawn;
   kill: (pid: number) => void;
@@ -396,14 +399,14 @@ export class CodexProc {
         ensureCodexHome(account.dir);
       } catch { /* spawn 之后由 codex 自己报错 */ }
     }
-    const featureArgs = ctx.textOnly
+    const featureArgs = ctx.skipDelegateArgs ? [] : ctx.textOnly
       ? [
           ...DELEGATE_FEATURE_ARGS,
           ...Object.entries(TEXT_ONLY_CONFIG).flatMap(([key, value]) => ['-c', `${key}=${JSON.stringify(value)}`]),
           ...(isWin ? ['-c', 'windows.sandbox="unelevated"'] : []),
         ]
       : [...codexDelegateFeatureArgs(getDelegateTuning()), ...codexBrowserCallerArgs(this.browserCaller)];
-    const args = [...codexAccountArgs(account.dir), ...featureArgs];
+    const args = [...codexAccountArgs(account.dir), ...featureArgs, ...(ctx.extraArgs ?? [])];
     this.connect(info.execPath, cwd, args);
     this.ready = this.initialize()
       .then(async () => {
@@ -465,7 +468,9 @@ export class CodexProc {
 
   private connect(execPath: string, cwd: string, args: string[]): void {
     const { ctx, account } = this;
-    const spec = spawnSpec(execPath, [...args, 'app-server', '--listen', 'stdio://']);
+    const cliArgs = [...args, 'app-server', '--listen', 'stdio://'];
+    const spec = ctx.skipDelegateArgs && /\.[cm]?js$/i.test(execPath)
+      ? spawnSpec(process.execPath, [execPath, ...cliArgs]) : spawnSpec(execPath, cliArgs);
     try {
       this.proc = ctx.spawn(spec.command, spec.args, {
         cwd,
@@ -515,6 +520,12 @@ export class CodexProc {
     }
     this.goneWaiters.add(cb);
     return () => this.goneWaiters.delete(cb);
+  }
+
+  /** shutdown 先注销请求，Windows 要等子进程真正关闭才会释放 cwd。 */
+  whenClosed(): Promise<void> {
+    if (this.exited) return Promise.resolve();
+    return new Promise(resolve => this.proc.once('close', () => resolve()));
   }
 
   get pid(): number | undefined {
@@ -579,6 +590,14 @@ export class CodexProc {
 
   /** 服务端发起的请求：无人值守，审批一律放行（子代理不做工具权限拦截）；提问不阻塞；其它方法不支持 */
   private onServerRequest(method: string, params: any): unknown {
+    if (this.ctx.onServerRequest) {
+      return Promise.resolve(this.ctx.onServerRequest(method, params))
+        .then(result => result === undefined ? this.delegateRequest(method, params) : result);
+    }
+    return this.delegateRequest(method, params);
+  }
+
+  private delegateRequest(method: string, params: any): unknown {
     switch (method) {
       case SR.commandApproval:
       case SR.fileApproval:

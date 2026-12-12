@@ -33,6 +33,7 @@ export interface PersistedState {
   defaults: SessionConfig | null;
   /** 按主会话账号 id 记住的最后一次模型配置（模型 + 思考强度）：新会话草稿切到该账号时自动选回 */
   accountConfigs: Record<string, SessionConfig>;
+  engineConfigs?: Record<string, SessionConfig>;
   /** 上次新会话底栏选的执行账号 id；下次新建会话默认选它（账号已删除 / 停用 / 未登录时前端忽略） */
   lastDraftAccount?: string;
   /** 「交给新会话」的设置记忆：key = 原会话交接前的账号 id，值 = 整理用 / 新会话用各一组（账号、模型、思考程度） */
@@ -890,6 +891,13 @@ function sanitize(raw: unknown): PersistedState {
   if (d && typeof d.model === 'string' && /^[A-Za-z0-9._\[\]-]{1,100}$/.test(d.model) && EFFORT_IDS.includes(d.effort as Effort)) {
     s.defaults = { model: d.model, effort: d.effort as Effort };
   }
+  if (o.engineConfigs && typeof o.engineConfigs === 'object') {
+    for (const [key, c] of Object.entries(o.engineConfigs as Record<string, SessionConfig>)) {
+      if (!c || !['agy', 'pi', 'codex'].includes(c.engine ?? '') || !key.startsWith(c.engine + ':')) continue;
+      if (typeof c.model !== 'string' || !c.model.trim() || !EFFORT_IDS.includes(c.effort)) continue;
+      (s.engineConfigs ??= {})[key] = { engine: c.engine, model: c.model, effort: c.effort };
+    }
+  }
   if (o.accountConfigs && typeof o.accountConfigs === 'object' && !Array.isArray(o.accountConfigs)) {
     for (const [aid, v] of Object.entries(o.accountConfigs as Record<string, unknown>)) {
       const c = v as Record<string, unknown> | null;
@@ -923,8 +931,10 @@ function sanitize(raw: unknown): PersistedState {
     for (const [sid, v] of Object.entries(o.sessionConfigs as Record<string, unknown>)) {
       const c = v as Record<string, unknown> | null;
       if (!isSafeId(sid) || !c || typeof c !== 'object') continue;
-      if (typeof c.model !== 'string' || !MODEL_ID_RE.test(c.model) || !EFFORT_IDS.includes(c.effort as Effort)) continue;
+      const engine = c.engine === 'agy' || c.engine === 'pi' || c.engine === 'codex' ? c.engine : undefined;
+      if (typeof c.model !== 'string' || !(engine ? c.model.trim() : MODEL_ID_RE.test(c.model)) || !EFFORT_IDS.includes(c.effort as Effort)) continue;
       s.sessionConfigs[sid] = {
+        ...(engine ? { engine } : {}),
         model: c.model,
         effort: c.effort as Effort,
         ...(c.ultracode === true ? { ultracode: true } : {}),
@@ -1325,7 +1335,10 @@ function sanitize(raw: unknown): PersistedState {
       s.stops[sid] = info;
     }
   }
-  s.handoffPrefs = sanitizeHandoffPrefs(o.handoffPrefs, (aid) => aid === 'default' || s.accounts.list.some((x) => x.id === aid));
+  s.handoffPrefs = sanitizeHandoffPrefs(o.handoffPrefs, (aid, engine) => {
+    const accounts = engine && engine !== 'claude' ? s[`${engine}Accounts` as const] : s.accounts;
+    return aid === 'default' || accounts.list.some(x => x.id === aid);
+  });
   for (const [id, e] of entries(o.inflight)) {
     if (!isSafeId(id)) continue;
     s.inflight[id] = { cwd: e.cwd as string, at: num(e.at, 0) };
@@ -1342,25 +1355,28 @@ function sanitize(raw: unknown): PersistedState {
 
 const EFFORT_IDS: Effort[] = ['low', 'medium', 'high', 'xhigh', 'max'];
 
-function sanitizeHandoffChoice(v: unknown, accountOk: (aid: string) => boolean): HandoffChoice | null {
+function sanitizeHandoffChoice(v: unknown, accountOk: (aid: string) => boolean, native: boolean): HandoffChoice | null {
   if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
   const c = v as Record<string, unknown>;
   if (typeof c.account !== 'string' || !accountOk(c.account)) return null;
-  if (typeof c.model !== 'string' || !MODEL_ID_RE.test(c.model)) return null;
+  if (typeof c.model !== 'string' || !(native ? c.model.trim() : MODEL_ID_RE.test(c.model))) return null;
   const out: HandoffChoice = { account: c.account, model: c.model };
   if (EFFORT_IDS.includes(c.effort as Effort)) out.effort = c.effort as Effort;
   return out;
 }
 
 /** 交接设置清洗：key 账号和两组里的账号都须存在，模型 / 思考程度格式合法；不合法的条目丢弃 */
-export function sanitizeHandoffPrefs(raw: unknown, accountOk: (aid: string) => boolean): Record<string, HandoffPref> {
+export function sanitizeHandoffPrefs(raw: unknown, accountOk: (aid: string, engine?: SessionConfig['engine']) => boolean): Record<string, HandoffPref> {
   const out: Record<string, HandoffPref> = {};
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
   for (const [aid, v] of Object.entries(raw as Record<string, unknown>)) {
-    if (!accountOk(aid) || !v || typeof v !== 'object' || Array.isArray(v)) continue;
+    const match = /^(agy|pi|codex):(.+)$/.exec(aid);
+    const engine = (match?.[1] ?? 'claude') as SessionConfig['engine'];
+    const known = (id: string) => accountOk(id, engine);
+    if (!known(match?.[2] ?? aid) || !v || typeof v !== 'object' || Array.isArray(v)) continue;
     const o = v as Record<string, unknown>;
-    const organize = sanitizeHandoffChoice(o.organize, accountOk);
-    const target = sanitizeHandoffChoice(o.target, accountOk);
+    const organize = sanitizeHandoffChoice(o.organize, known, !!match);
+    const target = sanitizeHandoffChoice(o.target, known, !!match);
     if (organize && target) out[aid] = { organize, target };
   }
   return out;
@@ -1758,6 +1774,12 @@ export class StateStore {
    * 记下一次模型选择：全局默认的 model / effort（保留 defaults 的其它字段）；传 account 时同时记为该账号的最后一次模型配置。
    * /api/defaults 与新会话首条消息共用。
    */
+  rememberEngineChoice(engine: 'agy' | 'pi' | 'codex', config: SessionConfig, account?: string) {
+    const choices = this.data.engineConfigs ??= {};
+    choices[engine + ':' + (account ?? '')] = { engine, model: config.model, effort: config.effort };
+    this.save();
+  }
+
   rememberModelChoice(config: Pick<SessionConfig, 'model' | 'effort'>, account?: string | null): void {
     const c = { model: config.model, effort: config.effort };
     this.data.defaults = { ...this.data.defaults, ...c };

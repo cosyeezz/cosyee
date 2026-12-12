@@ -133,6 +133,22 @@ describe('useDraftModelMemory', () => {
   const memory: Record<string, SessionConfig> = { cb000001: { model: 'deepseek-v3.2', effort: 'low' } };
   const base: Props = { draftId: 'd1', account: 'default', memory, list: subList, map: null, epoch: 0 };
 
+  it('同一账号按引擎隔离记忆，缺省取首项并限制强度', () => {
+    const list: CliModel[] = [
+      { value: 'a', displayName: 'A', efforts: ['low'] },
+      { value: 'b', displayName: 'B', efforts: ['medium', 'high'] },
+    ];
+    const h = mount({ model: 'opus', effort: 'max', ultracode: true }, base);
+    h.rerender({ ...base, engine: 'agy', list });
+    expect(h.config()).toMatchObject({ engine: 'agy', model: 'a', effort: 'low' });
+    expect(h.config().ultracode).toBeFalsy();
+    const pi: Props = { ...base, engine: 'pi', list: [], memory: { 'pi:default': { model: 'b', effort: 'high' } } };
+    h.rerender(pi);
+    expect(h.config().model).toBe('');
+    h.rerender({ ...pi, list });
+    expect(h.config()).toMatchObject({ engine: 'pi', model: 'b', effort: 'high' });
+  });
+
   it('草稿切到有记忆的账号时选回记忆；切回没有记忆的账号时当前模型不合法则回落', () => {
     const h = mount({ model: 'opus', effort: 'high' }, base);
     expect(h.config()).toEqual({ model: 'opus', effort: 'high' });

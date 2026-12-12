@@ -1176,26 +1176,20 @@ export class ChromeProcess {
     }).catch(() => {});
   }
 
-  /** 让 Chrome 指定页签所在窗口（不传则主窗口）视口跟随前端面板内容区尺寸；当前显露在前台的窗口不跟随 */
+  /** 让 Chrome 指定页签所在窗口（不传则主窗口）视口跟随前端面板内容区尺寸 */
   async followViewport(
     width: number,
     height: number,
     inner: { width: number; height: number } | null,
     targetId?: string,
-  ): Promise<void> {
+  ): Promise<{ clamped: boolean; actual: { width: number; height: number } | null } | null> {
     const conn = this.cdp();
-    if (!conn) return;
+    if (!conn || this._display === 'closed') return null;
     const windowId = await this.resolveWindowIdForTarget(conn, targetId);
-    if (windowId === null) return;
-    // 当前显露在前台的窗口不跟随面板尺寸
-    if (this._display === 'front' && this._frontWindow?.windowId === windowId) return;
+    if (windowId === null) return null;
 
     if (this.followingWindowId !== null && this.followingWindowId !== windowId) {
-      const prevWin = this.followingWindowId;
-      this.followingWindowId = null;
-      if (!(this._display === 'front' && this._frontWindow?.windowId === prevWin)) {
-        await this.restoreFollowedWindow(conn, prevWin);
-      }
+      await this.stopFollow();
     }
 
     const cur = await conn
@@ -1248,6 +1242,17 @@ export class ChromeProcess {
         windowState: 'normal',
       },
     }).catch(() => {});
+    const result = await conn.send<{ bounds?: { width?: number; height?: number } }>(
+      'Browser.getWindowBounds', { windowId },
+    ).catch(() => null);
+    const actual = result?.bounds;
+    if (typeof actual?.width !== 'number' || typeof actual.height !== 'number') {
+      return { clamped: false, actual: null };
+    }
+    return {
+      clamped: Math.abs(actual.width - nextW) > 2 || nextH - actual.height > 2,
+      actual: { width: actual.width, height: actual.height },
+    };
   }
 
   /** 停止跟随面板尺寸，恢复窗口原尺寸；传 targetId 时仅在该页签所在窗口正在跟随时恢复 */
@@ -1276,6 +1281,8 @@ export class ChromeProcess {
   }
 
   private async copyBoundsIfSwitching(conn: CdpConn, fromWindowId: number, toWindowId: number): Promise<boolean> {
+    // 切换窗口时只交接原始尺寸，避免把面板尺寸带到新窗口。
+    if (this.followingWindowId === fromWindowId) await this.stopFollow();
     const prev = await conn
       .send<{ bounds?: { left?: number; top?: number; width?: number; height?: number } }>('Browser.getWindowBounds', {
         windowId: fromWindowId,
@@ -1411,11 +1418,11 @@ export class ChromeProcess {
     if (!this.opts.helper || !this.pid) return;
     // 收起前记下窗口位置，下次重启保持位置；跟随面板尺寸期间不覆盖用户保存的窗口尺寸
     const activeWinId = this._frontWindow?.windowId ?? this._mainWindowId;
-    if (this.followingWindowId !== activeWinId && activeWinId !== null && this.conn?.isOpen()) {
+    if (!this.isFollowing() && activeWinId !== null && this.conn?.isOpen()) {
       const b = await this.conn.send<{ bounds?: { left?: number; top?: number; width?: number; height?: number } }>('Browser.getWindowBounds', {
         windowId: activeWinId,
       }).catch(() => null);
-      if (b?.bounds && typeof b.bounds.width === 'number' && b.bounds.width > 200 && !this.isOffscreenBounds(b.bounds)) {
+      if (!this.isFollowing() && b?.bounds && typeof b.bounds.width === 'number' && b.bounds.width > 200 && !this.isOffscreenBounds(b.bounds)) {
         this.savedBounds = {
           left: typeof b.bounds.left === 'number' ? b.bounds.left : this.savedBounds.left,
           top: typeof b.bounds.top === 'number' ? b.bounds.top : this.savedBounds.top,

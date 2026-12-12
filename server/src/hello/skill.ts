@@ -4,6 +4,7 @@
 //   skills/hello/SKILL.md    中文读写 SOP，正文通过 !`{{W}} root` 嵌入当前项目第一层索引
 import fs from 'node:fs';
 import path from 'node:path';
+import { agentCommand } from '../agentCommand.js';
 import { agentApiCliHelperSource, agentApiFileExportLine, defaultAgentApiFile } from '../agentApiCli.js';
 import { PLUGIN_NAME, shq } from '../browser/skill.js';
 import { HELLO_INDEX_LIMIT } from '../evolve/roots.js';
@@ -57,7 +58,7 @@ ${electronLine}${assetsLine}${apiFileLine}exec ${shq(opts.nodeBin)} ${shq(opts.c
 }
 
 /** 零依赖 CLI（cosyee-hello.mjs）：提供 root / open / read / miss / section / check */
-export function helloCliSource(): string {
+export function helloCliSource(agentApiFile?: string | null, assetsRoot?: string | null): string {
   const indexLimit = JSON.stringify(HELLO_INDEX_LIMIT);
   const skillDirMap = JSON.stringify(SKILL_DIR_BY_NAME);
 
@@ -120,7 +121,11 @@ function resolveWorkspace() {
   return { baseDir, repoRoot, mainRoot, docsRoot, wsKey, isGit };
 }
 
-${agentApiCliHelperSource()}
+${agentApiCliHelperSource(agentApiFile)}
+const BAKED_ASSETS_ROOT = ${JSON.stringify(assetsRoot ?? '')};
+if (!process.env.COSYEE_USER_ASSETS_ROOT?.trim() && BAKED_ASSETS_ROOT) {
+  process.env.COSYEE_USER_ASSETS_ROOT = BAKED_ASSETS_ROOT;
+}
 
 async function postReport(payload, { silent = false } = {}) {
   const api = loadAgentApi();
@@ -640,7 +645,7 @@ export function ensureHelloPlugin(o: HelloPluginOptions): string {
   const cliScript = path.join(o.pluginDir, 'bin', 'cosyee-hello.mjs');
   const wrapper = helloWrapperPath(o.pluginDir);
 
-  writeIfChanged(cliScript, helloCliSource(), 0o644);
+  writeIfChanged(cliScript, helloCliSource(agentApiFile, assetsRoot), 0o644);
   writeIfChanged(
     wrapper,
     helloWrapperScript({ nodeBin, cliScript: posixPath(cliScript, platform), isElectron, assetsRoot, agentApiFile }),
@@ -660,7 +665,7 @@ export function ensureHelloPlugin(o: HelloPluginOptions): string {
   renderSkillDir({
     dir: 'hello',
     target: path.join(o.pluginDir, 'skills', HELLO_SKILL_NAME),
-    vars: { W: posixPath(wrapper, platform) },
+    vars: { W: agentCommand({ mjs: cliScript, fallback: shq(posixPath(wrapper, platform)) }) },
     footer: o.evolveFooter,
   });
   return o.pluginDir;

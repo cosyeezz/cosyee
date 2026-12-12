@@ -305,15 +305,20 @@ function runSc(args: string[]): Promise<RunResult> {
   });
 }
 
-/** 触发 tailscaled 重新绑定套接字；失败时回退重启 Windows Tailscale 服务 */
-export async function rebindOrRestartTailscale(): Promise<void> {
+export async function rebindTailscale(): Promise<void> {
   const r = await runTailscale(['debug', 'rebind'], 15_000);
-  if (r.code === 0) return;
-  if (process.platform === 'win32') {
+  if (r.code !== 0) throw new Error(firstLine(r.stderr) || firstLine(r.stdout) || `tailscale debug rebind 失败（${r.code}）`);
+}
+
+/** 手动切换失败时才回退重启 Windows 服务 */
+export async function rebindOrRestartTailscale(): Promise<void> {
+  try {
+    await rebindTailscale();
+  } catch (error) {
+    if (process.platform !== 'win32') throw error;
     await runSc(['stop', 'Tailscale']);
     await new Promise((res) => setTimeout(res, 1500));
     const start = await runSc(['start', 'Tailscale']);
-    if (start.code === 0) return;
+    if (start.code !== 0) throw error;
   }
-  throw new Error(firstLine(r.stderr) || firstLine(r.stdout) || `tailscale debug rebind 失败（${r.code}）`);
 }

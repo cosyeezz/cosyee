@@ -26,6 +26,7 @@ import { GatewayKeyStore, keyEquals } from './codebuddy/keys.js';
 import { findClaude, setBeforeClaudeEnv } from './claude/bin.js';
 import { Manager, RESUME_STAGGER_MS } from './claude/manager.js';
 import type { RunnerTimings } from './claude/runner.js';
+import { SessionEngines } from './engine/sessionEngines.js';
 import { AcpPool, AgyBackend } from './delegate/acp.js';
 import { ClaudeBackend } from './delegate/claudeBackend.js';
 import { CodeBuddyBackend, codebuddyAcpFlavor, setCodeBuddyQuotaSink } from './delegate/codebuddyAcp.js';
@@ -66,6 +67,7 @@ import { VideoService } from './video/service.js';
 import { ensureVideoPlugin } from './video/skill.js';
 import { ensureDelegateProbePlugin } from './delegateProbe/skill.js';
 import { ensureBuiltinSkillCreatorPlugin } from './builtinSkillCreator/skill.js';
+import { ensureEngineOnboardingPlugin } from './engineOnboarding/skill.js';
 import { ensureUiDesignPlugin } from './uiDesign/skill.js';
 import { ensureSketchPlugin } from './sketchSkill/skill.js';
 import { createCodexAdapter } from './components/codex.js';
@@ -109,6 +111,8 @@ import { CollabExecutor } from './collab/executor.js';
 import { Mailbox } from './collab/mailbox.js';
 import { CollabPeers } from './collab/peers.js';
 import { SessionMessenger } from './collab/sessionMsg.js';
+import { resolveAgy } from './delegate/agy.js';
+import type { AvailableModel } from './delegate/models.js';
 import { AgyCli } from './delegate/agyCli.js';
 import { DelegateRecorder } from './delegate/record.js';
 import { delegateQuota } from './delegate/quota.js';
@@ -130,7 +134,7 @@ import { ToolProfiles } from './toolProfiles.js';
 import { ToolStatsStore } from './toolStats.js';
 import { CompactStatsStore } from './compactStats.js';
 import { DotState } from './state.js';
-import { UsageProvider, fetchUsage } from './usage.js';
+import { UsageProvider, fetchUsage, fetchAgyUsage, parseCodexUsage } from './usage.js';
 import { CliModelsDisk, CliModelsProvider, fetchCliModels, type FetchedModels } from './cliModels.js';
 import { HttpError, MAX_PLAN_SESSIONS, StateStore, Workspaces } from './workspaces.js';
 import { setDelegateTuning } from './delegate/tuning.js';
@@ -154,6 +158,7 @@ import { TransferService } from './tailnet/transfer.js';
 import { ensureEvolvePlugin, watchSkillAssets } from './evolve/skill.js';
 import { SKILL_NAME_BY_DIR } from './evolve/targets.js';
 import { readGlobalInjection } from './hello/global.js';
+import { agentCommand } from './agentCommand.js';
 import { ensureHelloPlugin, helloWrapperPath } from './hello/skill.js';
 import { parsePerfLogConfig, startEventLoopMonitor } from './perfLog.js';
 import { TerminalManager } from './terminal/index.js';
@@ -265,6 +270,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   };
   const workspaces = new Workspaces(store);
   const dots = new DotState(store);
+  const engines = new SessionEngines();
   const sessions = new Sessions(dots, null, path.join(opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), 'session-scans.json'));
   const delegateRecord = new DelegateRecorder(path.join(opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), 'delegates'));
   // Pins 的到期回调需要 manager，manager 又需要 pins：用闭包延后取
@@ -490,6 +496,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   // 选中翻译：译文按会话存 sidecar（~/.cosyee/translations/<id>.json）
   const translationStore = new TranslationStore(dots.stateDir);
   sessions.setFlags({
+    engineOf: (id) => manager.engineIdOf(id),
     translationsOf: (id) => translationStore.read(id),
     translateUsageOf: (id) => translationStore.readUsage(id),
     isDeleted: (id) => trash.isDeleted(id),
@@ -505,8 +512,14 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     delegateEntries: (id, toolUseId) => delegateRecord.read(id, toolUseId),
     delegateUsages: (id) => delegateRecord.listUsage(id),
     // 会话实际账号 id（有绑定且账号已移除时保留原绑定 id 并标 accountMissing）
-    accountOf: (id) => (accounts ? accounts.sessionAccountState(id).id : null),
-    accountMissingOf: (id) => (accounts ? accounts.sessionAccountState(id).missing : false),
+    accountOf: (id) => engines.get(id).accountId ?? (accounts ? accounts.sessionAccountState(id).id : null),
+    accountMissingOf: (id) => {
+      const b = engines.get(id);
+      if (b.engine === 'agy') return !b.accountId || !agyAccounts?.accountFor(b.accountId);
+      if (b.engine === 'codex') return !b.accountId || !codexAccounts?.accountFor(b.accountId);
+      if (b.engine === 'pi') return !b.accountId || !piAccounts?.accountFor(b.accountId);
+      return accounts ? accounts.sessionAccountState(id).missing : false;
+    },
     accountSwitchingOf: (id) => manager.pendingAccountSwitch(id),
     planOf: (id) => {
       const list = store.state.plans[id];
@@ -633,7 +646,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     const pluginDir = path.join(dataHome(), 'claude-plugin');
     const helloWrapper = helloWrapperPath(pluginDir);
     const helloWrapperPosix = process.platform === 'win32' ? helloWrapper.replace(/\\/g, '/') : helloWrapper;
-    setProjectSectionWrapper(helloWrapperPosix, (dir) => SKILL_NAME_BY_DIR[dir] ?? null);
+    setProjectSectionWrapper(agentCommand({ mjs: helloWrapper + '.mjs', fallback: helloWrapperPosix }), (dir) => SKILL_NAME_BY_DIR[dir] ?? null);
     try {
       renderSafely('browser', () =>
         ensureBrowserPlugin({
@@ -658,6 +671,9 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       renderSafely('sketch', () => ensureSketchPlugin({ pluginDir, evolveFooter: evolveFooterFor('cosyee:sketch') }));
       renderSafely('builtin-skill-creator', () =>
         ensureBuiltinSkillCreatorPlugin({ pluginDir, evolveFooter: evolveFooterFor('cosyee:builtin-skill-creator') }),
+      );
+      renderSafely('engine-onboarding', () =>
+        ensureEngineOnboardingPlugin({ pluginDir, evolveFooter: evolveFooterFor('cosyee:engine-onboarding') }),
       );
       renderSafely('hello', () => ensureHelloPlugin({ pluginDir, evolveFooter: evolveFooterFor('cosyee:hello') }));
       renderSafely('mail', () => ensureMailPlugin({ pluginDir, evolveFooter: evolveFooterFor('cosyee:mail') }));
@@ -866,6 +882,36 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     notifySidebar();
   };
   const manager = new Manager({
+    engines,
+    engineAccount: (engine, id) => (engine === 'agy'
+      ? id ? agyAccounts?.accountFor(id) : agyAccounts?.activeAccount()
+      : engine === 'codex' ? id ? codexAccounts?.accountFor(id) : codexAccounts?.active()
+      : id ? piAccounts?.accountFor(id) : piAccounts?.active()) ?? null,
+    codexModels: async (accountId, refresh) => {
+      const list = await codexBackend.models({ cwd: cosyeeHome(), accountId, refresh });
+      return list.models.map(m => ({ id: m.value, name: m.displayName, efforts: m.efforts }));
+    },
+    agyModels: async (id, refresh) => {
+      const account = id ? agyAccounts?.accountFor(id) : agyAccounts?.activeAccount();
+      const binPath = resolveAgy();
+      if (!account || !binPath) return [];
+      if (refresh || !acpPool.cachedModels(binPath, account.id)) {
+        // 进程启动也计入等待上限，超时后停止后续临时会话重试。
+        const signal = AbortSignal.timeout(10_000);
+        await Promise.race([
+          acpPool.models({ binPath, account, cwd: cosyeeHome(), refresh, signal }),
+          new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true })),
+        ]);
+      }
+      const available = acpPool.cachedRawModels(binPath, account.id) as AvailableModel[] | undefined;
+      return (available ?? []).map(m => ({ ...m, efforts: ['low', 'medium', 'high', 'xhigh'] }));
+    },
+    piModels: async id => {
+      const acc = id ? piAccounts?.accountFor(id) : piAccounts?.active();
+      if (!acc) return [];
+      const list = await piBackend.models({ cwd: cosyeeHome(), accountId: acc.id });
+      return list.models.map(m => ({ id: acc.provider + '/' + m.value, name: m.displayName, efforts: m.efforts }));
+    },
     evolve,
     translations: translationStore,
     toolProfiles,
@@ -919,7 +965,9 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
         const cur = store.state.sessionConfigs[id];
         if (cur && cur.model === c.model && cur.effort === c.effort && !!cur.ultracode === !!c.ultracode && (cur.permissionMode ?? 'auto') === (c.permissionMode ?? 'auto')) return;
         delete store.state.sessionConfigs[id]; // 重新插入，保持「最近使用」在末尾
+        const engine = engines.get(id).engine;
         store.state.sessionConfigs[id] = {
+          ...(engine === 'claude' ? {} : { engine }),
           model: c.model,
           effort: c.effort,
           ...(c.ultracode ? { ultracode: true } : {}),
@@ -1228,6 +1276,30 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   };
   const usage = {
     get: (mode: boolean | 'normal' | 'refresh' | 'cached' | 'turn', session?: string | null, accountId?: string | null) => {
+      const binding = session ? engines.get(session) : null;
+      if (binding?.engine === 'codex') {
+        const id = accountId ?? binding.accountId;
+        const account = id ? codexAccounts?.accountFor(id) : codexAccounts?.active();
+        if (!account || codexAccounts?.accountKind(account.id) === 'api') return Promise.resolve(null);
+        const p = providerFor(usages, () => new UsageProvider(async () => {
+          const info = resolveCodexInfo();
+          if (!info) return null;
+          const raw = await codexPool.readRateLimitsRaw({ execPath: info.execPath, account, cwd: cosyeeHome() });
+          codexAccounts?.noteRateLimits(account.id, raw);
+          return parseCodexUsage(raw);
+        }), 'codex:' + account.id, account.dir);
+        if (mode === 'cached') return Promise.resolve(p.peek());
+        return mode === 'turn' ? p.afterTurn() : p.get(mode === true || mode === 'refresh');
+      }
+      if (binding?.engine === 'pi') return Promise.resolve(null);
+      if (binding?.engine === 'agy') {
+        const id = accountId ?? binding.accountId;
+        const account = id ? agyAccounts?.accountFor(id) : agyAccounts?.activeAccount();
+        if (!account) return Promise.resolve(null);
+        const p = providerFor(usages, d => new UsageProvider(() => fetchAgyUsage(d)), 'agy:' + account.id, account.dir);
+        if (mode === 'cached') return Promise.resolve(p.peek());
+        return mode === 'turn' ? p.afterTurn() : p.get(mode === true || mode === 'refresh');
+      }
       // account 优先（账号菜单里逐个账号看额度）：必须是已存在的账号，各账号各自缓存
       if (accountId) {
         const dir = accounts?.dirFor(accountId) ?? (accountId === DEFAULT_ID ? null : undefined);

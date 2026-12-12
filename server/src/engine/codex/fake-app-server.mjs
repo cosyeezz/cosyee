@@ -1,0 +1,192 @@
+import assert from 'node:assert/strict';
+import path from 'node:path';
+import fs from 'node:fs';
+import readline from 'node:readline';
+
+const cwd = process.cwd();
+const write = msg => process.stdout.write(JSON.stringify(msg) + '\n');
+const threadId = 'thread-test';
+let state = 'new';
+let active;
+let ignoreInterrupt = false;
+const pending = new Map();
+function ask(id, method, params, expected) {
+  pending.set(id, expected);
+  write({ id, method, params: { threadId, turnId: active, itemId: id, ...params } });
+}
+let seq = 0;
+const notify = (method, params) => write({ method, params: { threadId, ...params } });
+function complete(status, error = null) {
+  notify('turn/completed', { turn: { id: active, items: [], status, error } });
+  active = undefined;
+}
+
+assert.deepEqual(process.argv.slice(-3), ['app-server', '--listen', 'stdio://']);
+for (const key of ['features.hooks', 'features.multi_agent', 'features.apps', 'features.plugins',
+  'skills.include_instructions', 'skills.bundled.enabled', 'tools.experimental_request_user_input.enabled']) {
+  assert.ok(process.argv.includes(key + '=false'));
+}
+for await (const line of readline.createInterface({ input: process.stdin })) {
+  const { id, method, params: p, result } = JSON.parse(line);
+  if (!method) {
+    assert.ok(pending.has(id));
+    // 未答保留 pending，空答不符合 schema，绝不能视为 accept。
+    assert.deepEqual(result, pending.get(id));
+    pending.delete(id);
+    fs.appendFileSync('rpc.jsonl', JSON.stringify({ method: 'reply/' + id, result }) + '\n');
+    if (!pending.size) complete('completed');
+    continue;
+  }
+  const reply = result => write({ id, result });
+  const fail = (code, message) => write({ id, error: { code, message } });
+  fs.appendFileSync('rpc.jsonl', JSON.stringify({ method, params: p }) + '\n');
+  if (method === 'initialize' && state === 'new') {
+    assert.ok(p.clientInfo.name);
+    state = 'initialized';
+    reply({ userAgent: 'codex/0.177.1 fake' });
+    continue;
+  }
+  if (method === 'initialized' && state === 'initialized') {
+    assert.equal(id, undefined);
+    state = 'ready';
+    continue;
+  }
+  if (state === 'new' || state === 'initialized') {
+    fail(-32002, 'Not initialized');
+    continue;
+  }
+  try {
+    switch (method) {
+      case 'thread/start':
+      case 'thread/resume': {
+        assert.equal(state, 'ready');
+        assert.equal(p.threadId, method === 'thread/resume' ? threadId : undefined);
+        assert.equal(p.cwd, cwd);
+        assert.ok(p.model && p.developerInstructions);
+        assert.ok(p.config['shell_environment_policy.set.COSYEE_SESSION_ID']);
+        assert.ok(p.config['shell_environment_policy.set.COSYEE_BROWSER_CALLER']);
+        const bridge = p.config['mcp_servers.cosyee'];
+        assert.equal(bridge.tool_timeout_sec, 1800);
+        assert.match(bridge.url, /^http:\/\/127\.0\.0\.1:\d+\/mcp\/engine\/[a-f0-9]{64}$/);
+        state = 'thread';
+        reply({ thread: { id: threadId, turns: p.threadId ? [{ id: 'old', items: [{ type: 'agentMessage', text: 'old' }] }] : [] } });
+        break;
+      }
+      case 'model/list':
+        assert.ok(p.cursor === null || p.cursor === 'second');
+        reply({ data: [{ model: p.cursor ? 'two' : 'one' }], nextCursor: p.cursor ? null : 'second' });
+        break;
+      case 'thread/compact/start': {
+        assert.equal(state, 'thread');
+        assert.equal(active, undefined);
+        assert.deepEqual(p, { threadId });
+        const mode = fs.readFileSync('compact-mode', 'utf8');
+        if (mode === 'reject') { fail(-32602, 'rejected'); break; }
+        const turnId = active = 'compact-' + ++seq;
+        reply({});
+        notify('turn/started', { turn: { id: turnId, status: 'inProgress', items: [] } });
+        notify('turn/completed', { turn: { id: 'other', status: 'completed', items: [], error: null } });
+        const last = { totalTokens: 2, inputTokens: 1, cachedInputTokens: 0, outputTokens: 1, reasoningOutputTokens: 0 };
+        notify('thread/tokenUsage/updated', { turnId, tokenUsage: { last, total: last, modelContextWindow: 400000 } });
+        const item = { type: 'contextCompaction', id: 'compact' };
+        if (mode === 'declined') item.status = mode;
+        notify('item/completed', { turnId, item, completedAtMs: Date.now() });
+        if (mode === 'crash') process.exit(3);
+        if (mode === 'timeout' || mode === 'interrupt') break;
+        if (mode === 'error') notify('error', { turnId, error: { message: 'broken' }, willRetry: false });
+        complete(mode === 'failed' ? 'failed' : 'completed', mode === 'turn-error' ? { message: 'failed' } : null);
+        break;
+      }
+      case 'thread/inject_items':
+        assert.equal(p.threadId, threadId);
+        for (const item of p.items) {
+          const text = item.content[0].text;
+          assert.deepEqual(item, { type: 'message', role: 'developer', content: [{ type: 'input_text', text }] });
+        }
+        if (p.items[0].content[0].text === 'unsupported') fail(-32601, 'Method not found');
+        else reply({});
+        break;
+      case 'turn/steer':
+        assert.ok(active);
+        assert.deepEqual(p, { threadId, expectedTurnId: active, input: [{ type: 'text', text: 'follow', text_elements: [] }] });
+        reply({ turnId: active });
+        complete('completed');
+        break;
+      case 'turn/start': {
+        assert.equal(state, 'thread');
+        assert.equal(active, undefined);
+        assert.equal(p.threadId, threadId);
+        assert.equal(p.cwd, cwd);
+        assert.ok(p.model && p.effort);
+        assert.equal(p.approvalPolicy, 'untrusted');
+        assert.equal(p.approvalsReviewer, 'user');
+        assert.deepEqual(p.sandboxPolicy, { type: p.input[0].text === 'plan' ? 'readOnly' : 'dangerFullAccess' });
+        const text = p.input[0].text;
+        assert.equal(typeof text, 'string');
+        const image = text === '@"demo.png"' ? [{ type: 'localImage', path: path.resolve(cwd, 'demo.png') }] : [];
+        assert.deepEqual(p.input, [{ type: 'text', text, text_elements: [] }, ...image]);
+        const turnId = active = 'turn-' + ++seq;
+        const turn = { id: turnId, items: [], status: 'inProgress' };
+        notify('turn/started', { turn });
+        reply({ turn });
+        if (text === 'crash') process.exit(2);
+        ignoreInterrupt = text === 'stuck';
+        if (text === 'hold' || ignoreInterrupt) break;
+        if (['allow', 'deny', 'plan', 'drain'].includes(text)) {
+          const decision = text === 'allow' ? 'accept' : 'decline';
+          const permissions = { network: { enabled: true } };
+          ask('cmd', 'item/commandExecution/requestApproval', { command: 'echo test', cwd, commandActions: [] }, { decision });
+          ask('missing', 'item/commandExecution/requestApproval', {}, { decision: 'decline' });
+          const item = { type: 'fileChange', id: 'file', status: 'inProgress',
+            changes: [{ path: 'demo', kind: { type: 'add' }, diff: '+body' }] };
+          notify('item/started', { turnId, item, startedAtMs: Date.now() });
+          ask('file', 'item/fileChange/requestApproval', {}, { decision });
+          ask('unknown', 'item/fileChange/requestApproval', {}, { decision: 'decline' });
+          ask('perms', 'item/permissions/requestApproval', { permissions },
+            { permissions: decision === 'accept' ? permissions : {}, scope: 'turn' });
+          ask('elicit', 'mcpServer/elicitation/request', { mode: 'form', serverName: 'test', message: '?', requestedSchema: {} },
+            { action: 'decline', content: null, _meta: null });
+          break;
+        }
+        if (text === 'question') {
+          ask('q', 'item/tool/requestUserInput', { questions: [{ id: 'color', header: 'color', question: 'Color?',
+            options: ['red', 'blue'].map(label => ({ label, description: label })), isOther: false, isSecret: false }] },
+            { answers: { color: { answers: ['red'] } } });
+          break;
+        }
+        if (text === 'idle-watch') {
+          notify('item/agentMessage/delta', { turnId, itemId: 'a', delta: 'start' });
+          break;
+        }
+        if (text === 'limit') {
+          const error = { message: 'limit', codexErrorInfo: 'usageLimitExceeded' };
+          notify('error', { turnId, willRetry: false, error });
+          complete('failed', error);
+          break;
+        }
+        notify('item/reasoning/textDelta', { turnId, itemId: 'r', contentIndex: 0, delta: 'think' });
+        notify('item/agentMessage/delta', { turnId, itemId: 'a', delta: 'answer' });
+        notify('item/completed', { turnId, completedAtMs: Date.now(), item: { id: 'a', type: 'agentMessage', text: 'answer' } });
+        const item = { type: 'commandExecution', id: 'cmd', command: "bash -lc 'echo ok'", cwd, commandActions: [], status: 'inProgress' };
+        notify('item/started', { turnId, startedAtMs: Date.now(), item });
+        if (text === 'tool-watch') break;
+        notify('item/commandExecution/outputDelta', { turnId, itemId: item.id, delta: 'ok' });
+        notify('item/completed', { turnId, completedAtMs: Date.now(), item: { ...item, status: 'completed', exitCode: 0 } });
+        notify('item/agentMessage/delta', { turnId, itemId: 'final', delta: 'done' });
+        const last = { totalTokens: 120, inputTokens: 100, cachedInputTokens: 30, outputTokens: 20, reasoningOutputTokens: 5 };
+        notify('thread/tokenUsage/updated', { turnId, tokenUsage: { last, total: { ...last, totalTokens: 240 }, modelContextWindow: 400000 } });
+        complete('completed');
+        break;
+      }
+      case 'turn/interrupt':
+        assert.ok(active);
+        assert.deepEqual(p, { threadId, turnId: active });
+        reply({});
+        if (!ignoreInterrupt) complete('interrupted');
+        break;
+      default: fail(-32601, 'Method not found');
+    }
+  } catch (error) {
+    fail(-32602, error.message);
+  }
+}

@@ -182,6 +182,7 @@ describe('多厂商 modelKey 与 requestCost / uncachedCost', () => {
   it.each([
     ['claude-sonnet-4-5-20250929', 'claude-sonnet-4-5'],
     ['claude-opus-5-5[1m]', 'claude-opus-5-5'],
+    ['gpt-5.3-codex', 'gpt-5.3-codex'],
     ['gpt-6.1-sol', 'gpt-6.1-sol'],
     ['gpt-5.6-terra', 'gpt-5.6-terra'],
     ['openai/gpt-5.4-2026-03-05', 'gpt-5.4'],
@@ -204,29 +205,52 @@ describe('多厂商 modelKey 与 requestCost / uncachedCost', () => {
     ['gpt-6.2-astra', 'gpt-6.2-astra'],
     ['glm-5.2', 'glm-5.2'],
     ['glm-5.4', 'glm-5.4'],
-    ['glm-5.3-flash', null],
+    ['glm-4.7', null],
+    ['deepseek-v4-flash-vision-exp', 'deepseek-flash'],
+    ['glm-5', 'glm-5'],
+    ['glm-5.1', 'glm-5.1'],
+    ['glm-5.3-flash', 'glm-5.3-flash'],
+    ['glm-5.3-flashx', 'glm-5.3-flashx'],
+    ['glm-5.3-flashx-legal', 'glm-5.3-flashx-legal'],
+    ['gpt-6.3-astra', 'gpt-6.3-astra'],
+    ['gpt-5.4-pro', 'gpt-5.4-pro'],
+    ['gpt-5.4-nano', 'gpt-5.4-nano'],
   ])('modelKey(%s) → %s', (raw, want) => {
     expect(modelKey(raw)).toBe(want);
+  });
+
+  it('内置 Opus 4.8 无 fast 价', () => {
+    expect(findPrice(BUILTIN_PRICES, 'claude-opus-4-8')!.fast).toBeUndefined();
+  });
+
+  it('GPT 输入含缓存读写，超过 272k 后整次请求按长上下文计价', () => {
+    const usage = { model: 'gpt-6.3-astra', input: 250_000, read: 2_000, create: 20_000, create1h: 10_000, output: 10_000 };
+    const standard = requestCost(BUILTIN_PRICES, usage)!;
+    expect(standard.input).toBe(2);
+    expect(standard.write).toBeCloseTo(0.3, 9);
+    const long = requestCost(BUILTIN_PRICES, { ...usage, input: 250_001 })!;
+    expect(long.input).toBeCloseTo(4.000016, 9);
+    expect(long.write).toBeCloseTo(0.6, 9);
+    expect(long.read).toBeCloseTo(0.0016, 9);
+    expect(long.output).toBeCloseTo(0.6, 9);
   });
 
   it('OpenAI 模型费用计算（gpt-6.1-sol / gpt-5.6-terra）', () => {
     expect(findPrice(BUILTIN_PRICES, 'gpt-6.1-sol')).toBeTruthy();
     const u1 = { model: 'gpt-6.1-sol', input: 100_000, create: 0, read: 900_000, output: 50_000 };
     const c1 = requestCost(BUILTIN_PRICES, u1)!;
-    // input: 0.1M * $2 = $0.2; read: 0.9M * $0.1 = $0.09; output: 0.05M * $10 = $0.5
-    expect(c1.input).toBeCloseTo(0.2, 9);
+    // 两次请求均含 1M 输入（含缓存读取），整次按长上下文价计费。
+    expect(c1.input).toBeCloseTo(0.4, 9);
     expect(c1.write).toBe(0);
-    expect(c1.read).toBeCloseTo(0.09, 9);
-    expect(c1.output).toBeCloseTo(0.5, 9);
-    // uncached: 1M * $2 + 0.05M * $10 = $2.5
-    expect(uncachedCost(BUILTIN_PRICES, u1)).toBeCloseTo(2.5, 9);
+    expect(c1.read).toBeCloseTo(0.18, 9);
+    expect(c1.output).toBeCloseTo(0.75, 9);
+    expect(uncachedCost(BUILTIN_PRICES, u1)).toBeCloseTo(4.75, 9);
 
     const u2 = { model: 'gpt-5.6-terra', input: 500_000, create: 0, read: 500_000, output: 100_000 };
     const c2 = requestCost(BUILTIN_PRICES, u2)!;
-    // input: 0.5M * $2 = $1; read: 0.5M * $0.2 = $0.1; output: 0.1M * $12 = $1.2
-    expect(c2.input).toBeCloseTo(1, 9);
-    expect(c2.read).toBeCloseTo(0.1, 9);
-    expect(c2.output).toBeCloseTo(1.2, 9);
+    expect(c2.input).toBeCloseTo(2, 9);
+    expect(c2.read).toBeCloseTo(0.2, 9);
+    expect(c2.output).toBeCloseTo(1.8, 9);
   });
 
   it('Gemini 模型费用计算（含 agy 强度后缀与 >200k 长上下文分档）', () => {

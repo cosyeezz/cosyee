@@ -367,6 +367,7 @@ export interface MailAiOptions {
   accountKind?: (backend: LedgerBackend, accountId: string) => LedgerAccountKind | null | undefined;
   /** 测试或自定义模型调用覆盖 */
   runModel?: (systemPrompt: string, userPrompt: string, signal: AbortSignal, route: MailAiRoute | null) => Promise<string>;
+  onProcessed?: (accountId: string) => void;
   onNotice?: (notice: MailNotice) => void;
   now?: () => number;
   batchSize?: number;
@@ -381,6 +382,7 @@ export class MailAi {
   private readonly quota?: TranslateQuotaHooks;
   private readonly accountKind?: MailAiOptions['accountKind'];
   private readonly customRunModel: MailAiOptions['runModel'];
+  private readonly onProcessed?: MailAiOptions['onProcessed'];
   private readonly onNotice?: (notice: MailNotice) => void;
   private readonly now: () => number;
   private readonly batchSize: number;
@@ -398,6 +400,7 @@ export class MailAi {
     this.quota = opts.quota;
     this.accountKind = opts.accountKind;
     this.customRunModel = opts.runModel;
+    this.onProcessed = opts.onProcessed;
     this.onNotice = opts.onNotice;
     this.now = opts.now ?? (() => Date.now());
     this.batchSize = opts.batchSize ?? MAIL_AI_BATCH_SIZE;
@@ -447,6 +450,7 @@ export class MailAi {
       for (const { msg, plainText } of items) {
         const localCodes = extractLocalCodes(msg.subject, plainText);
         if (localCodes.length > 0) {
+          this.cache.saveLocalCodes(msg.id, localCodes);
           this.maybeEmitNotice(msg, {
             category: 'code',
             summary: msg.subject || '验证码邮件',
@@ -464,7 +468,10 @@ export class MailAi {
       batches.push(items.slice(i, i + this.batchSize));
     }
 
-    const tasks = batches.map((batch) => () => this.runBatch(batch, cfg.route));
+    const tasks = batches.map((batch) => async () => {
+      await this.runBatch(batch, cfg.route);
+      for (const accountId of new Set(batch.map(({ msg }) => msg.accountId))) this.onProcessed?.(accountId);
+    });
     await runWithConcurrency(tasks, this.concurrency);
   }
 
@@ -526,12 +533,12 @@ export class MailAi {
     } catch (err) {
       if (signal.aborted) return;
       const errMsg = err instanceof Error ? err.message : String(err);
-      const ts = this.now();
       for (const { msg, plainText } of batch) {
-        this.cache.updateAiError(msg.id, errMsg, ts);
+        this.cache.updateAiError(msg.id, errMsg);
         // 模型失败时仍走本地验证码规则兜底
         const localCodes = extractLocalCodes(msg.subject, plainText);
         if (localCodes.length > 0) {
+          this.cache.saveLocalCodes(msg.id, localCodes);
           this.maybeEmitNotice(msg, {
             category: 'code',
             summary: msg.subject || '验证码邮件',
@@ -572,9 +579,10 @@ export class MailAi {
         });
       } else {
         const errMsg = parsed.errors.get(msg.id) ?? '模型返回缺失';
-        this.cache.updateAiError(msg.id, errMsg, ts);
+        this.cache.updateAiError(msg.id, errMsg);
         const localCodes = extractLocalCodes(msg.subject, plainText);
         if (localCodes.length > 0) {
+          this.cache.saveLocalCodes(msg.id, localCodes);
           this.maybeEmitNotice(msg, {
             category: 'code',
             summary: msg.subject || '验证码邮件',

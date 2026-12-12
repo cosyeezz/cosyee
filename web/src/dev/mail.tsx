@@ -146,7 +146,11 @@ const SENDERS: Seed[] = [
   ['微软账户团队', 'account-security-noreply@accountprotection.microsoft.com', 'Microsoft 帐户安全代码', ai('code', '微软账户登录安全代码', { importance: 3, codes: [{ value: '7316', label: 'Microsoft 安全代码' }] })],
   ['李四', 'lisi@example.org', 'Re: 关于下季度预算', null],
   ['中奖通知', 'winner@lottery.example.biz', '恭喜您获得 iPhone 一台，请点击领取', ai('spam', '疑似中奖诈骗')],
+  // 模型整理失败：只有本地规则识别到的验证码 + 失败原因
+  ['腾讯云', 'noreply@cloud.tencent.com', '腾讯云邮箱验证码', null],
 ];
+const FAILED_SUBJECT = '腾讯云邮箱验证码';
+const FAILED_ERR = 'CodeBuddy 账号「Sky」未登录：请在左下角账号菜单重新登录';
 
 function makeItems(): MailSummary[] {
   const now = Date.now();
@@ -167,6 +171,7 @@ function makeItems(): MailSummary[] {
       snippet: '你好，附件是更新后的议程，请在周五前过一遍上周遗留的问题。',
       // 最新的几封还没整理完
       ai: i === 3 || !info ? undefined : info,
+      ...(subject === FAILED_SUBJECT && i < SENDERS.length ? { aiError: FAILED_ERR, localCodes: [{ value: '735204' }] } : {}),
     });
   }
   return out;
@@ -314,6 +319,7 @@ function makeDigests(items: MailSummary[]): MailDigestDetail[] {
 }
 
 function makeClient(scene: Scene): MailClient {
+  const listeners = new Set<(m: ServerMsg) => void>();
   let accounts: MailAccount[] = scene === 'empty' || scene === 'outlook' ? [] : ACCOUNTS.map((a) => (scene === 'error' && a.id === 'a4' ? { ...a, needsReauth: true } : { ...a }));
   // Outlook 场景：把 Outlook 排第一、去掉 Gmail，让添加表单默认选中它
   const presets = scene === 'outlook' ? [PRESETS[3], ...PRESETS.filter((p) => p.id !== 'gmail' && p.id !== 'outlook')] : PRESETS;
@@ -423,6 +429,8 @@ function makeClient(scene: Scene): MailClient {
         text: '你好，\n\n这是一封纯文本邮件，用来验证换行与长链接 https://example.com/a/very/long/path/that/should/wrap/instead/of/overflowing/the/reader/column 的显示。\n\n—— 张三',
         attachments: s.hasAttachments ? [{ index: 0, filename: '议程-2026Q4-更新版.pdf', size: 248_331, contentType: 'application/pdf' }, { index: 1, filename: 'photo.jpg', size: 1_830_221, contentType: 'image/jpeg' }] : [],
         ai: s.ai,
+        aiError: s.aiError,
+        localCodes: s.localCodes,
       };
       return m;
     },
@@ -532,7 +540,18 @@ function makeClient(scene: Scene): MailClient {
       return { status: 'pending' };
     },
     attachmentUrl: () => 'data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 width=%2240%22 height=%2240%22%3E%3Crect width=%2240%22 height=%2240%22 fill=%22%2388a%22/%3E%3C/svg%3E',
-    subscribe: () => () => {},
+    retriage: async (id) => {
+      await sleep(200);
+      const s = items.find((m) => m.id === id);
+      if (s) s.aiError = undefined;
+      // 模拟模型稍后整理完成并推送 mail.synced
+      globalThis.setTimeout(() => {
+        if (s) s.ai = ai('code', '腾讯云登录邮箱验证码，5 分钟内有效', { importance: 3, codes: [{ value: '735204', label: '腾讯云验证码' }] });
+        for (const l of listeners) l({ t: 'mail.synced', accountId: s?.accountId ?? '', added: 0 } as ServerMsg);
+      }, 1800);
+      return { ok: true as const };
+    },
+    subscribe: (l) => { listeners.add(l); return () => { listeners.delete(l); }; },
     reveal: async (id, field) => {
       await sleep(80);
       if (field === 'recoveryCodes') return { value: 'ABCD-1234-EFGH\n5678-IJKL-9012\nMNOP-3456-QRST' };

@@ -20,6 +20,7 @@ export const SKILL_DIR_BY_NAME: Readonly<Record<string, string>> = {
   '2fa': 'twofa',
   'delegate-probe': 'delegateProbe',
   'builtin-skill-creator': 'builtinSkillCreator',
+  'engine-onboarding': 'engineOnboarding',
   'ui-design': 'uiDesign',
   sketch: 'sketchSkill',
   hello: 'hello',

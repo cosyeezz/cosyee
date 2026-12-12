@@ -18,6 +18,9 @@ import { createLoginStates } from './browser/loginState.js';
 import { type Command, revealFileCommand } from './reveal.js';
 import { type RunningServer, startServer } from './server.js';
 import { HttpError } from './workspaces.js';
+import { CodexBackend } from './delegate/codexAppServer.js';
+import { parseCodexModels } from './delegate/codexEvents.js';
+import { parseModelPage } from './delegate/codexProtocol.js';
 
 let tmp: string;
 let web: string;
@@ -28,6 +31,9 @@ let prevHome: string | undefined;
 let prevHost: string | undefined;
 
 beforeAll(async () => {
+  vi.spyOn(CodexBackend.prototype, 'models').mockResolvedValue(
+    parseCodexModels([parseModelPage({ data: [{ model: 'fake-codex', displayName: 'Fake Codex' }] })]),
+  );
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-http-'));
   web = path.join(tmp, 'web');
   fs.mkdirSync(path.join(web, 'assets'), { recursive: true });
@@ -46,6 +52,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await srv.stop();
+  vi.mocked(CodexBackend.prototype.models).mockRestore();
   if (prevEnv === undefined) delete process.env.CLAUDE_CONFIG_DIR;
   else process.env.CLAUDE_CONFIG_DIR = prevEnv;
   if (prevHome === undefined) delete process.env.COSYEE_HOME;
@@ -93,6 +100,32 @@ describe('Origin', () => {
 });
 
 describe('REST', () => {
+  it('POST /api/sessions 保存引擎，agy 回退返回 400', async () => {
+    const post = (url: string, body: unknown) => fetch(base + url, {
+      method: 'POST', headers: { ...auth, 'content-type': 'application/json' }, body: JSON.stringify(body),
+    });
+    const config = { model: 'gemini-4-hydrogen-low', effort: 'high' };
+    const cwd = path.join(tmp, 'ws1');
+    const created = await post('/api/sessions', { cwd, engine: 'agy', config });
+    expect(created.status).toBe(200);
+    const { sessionId } = await created.json() as { sessionId: string };
+    const bindings = JSON.parse(fs.readFileSync(path.join(tmp, 'home', 'session-engines.json'), 'utf8'));
+    expect(bindings[sessionId].engine).toBe('agy');
+    expect((await post('/api/sessions/' + sessionId + '/rewind', { cwd, targetId: sessionId, config })).status).toBe(400);
+    expect((await post('/api/sessions', { cwd, engine: 'agy', config: { ...config, model: '' } })).status).toBe(400);
+  });
+
+  it('GET /api/engines 返回可序列化能力和模型', async () => {
+    const res = await fetch(base + '/api/engines', { headers: auth });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject([
+      { id: 'claude', caps: { rewind: 'native' } },
+      { id: 'agy', caps: { rewind: false, compact: 'host' }, models: expect.arrayContaining([expect.objectContaining({ id: expect.any(String) })]) },
+      { id: 'codex', caps: { compact: 'host', controlRequests: ['get_context_usage'] }, models: [{ id: 'fake-codex' }] },
+      { id: 'pi', caps: { rewind: 'fork' } },
+    ]);
+  });
+
   it('subagents：默认值与状态；整体提交；不合法 400；旧接口 404', async () => {
     const url = `${base}/api/subagents`;
     const post = (b: unknown) => fetch(url, { method: 'POST', headers: { ...auth, 'content-type': 'application/json' }, body: JSON.stringify(b) });
@@ -800,7 +833,7 @@ describe('GET/POST /api/evolve/settings、/api/evolve/growth 与内置 skill 页
     const pluginSkillsDir = path.join(stateDir, 'claude-plugin', 'skills');
     const otherSkillDirs = ['browser', 'video', 'offices', 'toolkit', 'ship', '2fa', 'delegate-probe', 'evolve'];
     const readMd = (name: string) => fs.readFileSync(path.join(pluginSkillsDir, name, 'SKILL.md'), 'utf8');
-    const helloW = path.join(stateDir, 'claude-plugin', 'bin', 'cosyee-hello').replace(/\\/g, '/');
+    const helloW = `node "${path.join(stateDir, 'claude-plugin', 'bin', 'cosyee-hello.mjs').replace(/\\/g, '/')}"`;
     const post = (p: string, body: unknown) =>
       fetch(`http://127.0.0.1:${s.port}${p}`, { method: 'POST', headers: { ...auth, 'content-type': 'application/json' }, body: JSON.stringify(body) });
     const expectFooters = (hello: boolean) => {

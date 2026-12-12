@@ -1,0 +1,338 @@
+import { afterEach, expect, it, vi } from 'vitest';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { spawn } from 'node:child_process';
+import { EventEmitter, once } from 'node:events';
+import { createAgyEngine, type AgyEngine } from './index.js';
+import { ensureAgyToolGuard, registerAgyMainHook, unregisterAgyMainHook } from '../../accounts/agy-env.js';
+import { DecisionStore, renderDecisions } from '../../claude/decisionStore.js';
+import { TranscriptStore } from '../kit/transcript.js';
+import { engineRpc } from '../kit/mcpBridge.js';
+import type { TurnEndInfo } from '../../claude/runner.js';
+import type { Json } from '../../transcript.js';
+
+const config = { model: 'gemini-4-hydrogen-low', effort: 'low' as const };
+let root: string;
+let engine: AgyEngine;
+let lifecycle: EventEmitter;
+const rows = (file = path.join(root, 'wire')): Json[] =>
+  readFileSync(file, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+
+function setup(nativeId?: string) {
+  root = mkdtempSync(path.join(tmpdir(), 'agy-main-'));
+  vi.stubEnv('COSYEE_HOME', root);
+  const signals = lifecycle = new EventEmitter();
+  const hooks = {
+    onEvent: vi.fn((event: unknown) => {
+      if ((event as Json).event?.delta?.text === 'second') signals.emit('second');
+    }),
+    onTurnEnd: vi.fn((_info?: TurnEndInfo) => { signals.emit('turnEnd'); }),
+    onStatus: vi.fn(), onExit: vi.fn(() => { signals.emit('exit'); }),
+    onStopped: vi.fn(), onSettings: vi.fn(() => { signals.emit('settings'); }),
+    onPhase(phase: string) { if (phase === 'tool-running') signals.emit('tool'); },
+    onPrompts(items: { kind: string }[]) { if (items[0]?.kind === 'question') signals.emit('question'); },
+  };
+  const onNativeId = vi.fn();
+  const decisionStore = new DecisionStore(root);
+  engine = createAgyEngine({
+    decisionStore,
+    sessionId: 'local', cwd: root, config, isNew: !nativeId, hooks,
+    extraEnv: () => ({ COSYEE_BROWSER_CALLER: 'browser', COSYEE_API_URL: 'http://127.0.0.1:1234' }),
+  }, {
+    agyPath: process.execPath, prefixArgs: [fileURLToPath(new URL('./fake.mjs', import.meta.url))],
+    accountDir: path.join(root, 'acc'), nativeId, onNativeId,
+    reminders: () => [{ id: 'note', text: 'once' }],
+  });
+  const events = () => hooks.onEvent.mock.calls.map(([e]) => e as Json);
+  const done = async (turn = 1) => {
+    if (hooks.onTurnEnd.mock.calls.length < turn) await once(signals, 'turnEnd');
+    expect(hooks.onTurnEnd).toHaveBeenCalledTimes(turn);
+    expect(hooks.onExit.mock.calls, JSON.stringify(hooks.onStatus.mock.calls)).toHaveLength(0);
+  };
+  return { ...hooks, decisionStore, onNativeId, events, done, file: new TranscriptStore('local', root).file };
+}
+
+afterEach(async () => {
+  try {
+    if (!engine.exited) {
+      const exited = once(lifecycle, 'exit');
+      engine.killSync();
+      await exited;
+    }
+  } finally {
+    vi.unstubAllEnvs();
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+const sid = 'ec33ebf9-0cba-4100-8142-c61503f6c587';
+const registration = () => path.join(root, 'config', 'cosyee-main-hooks', sid + '.json');
+
+it.each([undefined, sid])('streams and persists with native id %s', async native => {
+  const f = setup(native);
+  engine.send('hello', config, 'user');
+  await f.done();
+  const wire = rows();
+  expect(wire[0]).toMatchObject({ argv: ['acp', '--gemini-dir', root, '--app-data-dir', 'acc'], sid: 'local', caller: 'browser' });
+  expect(wire.find(m => m.method === 'session/prompt')).toMatchObject({ conversationId: sid, registered: true });
+  expect(JSON.parse(readFileSync(registration(), 'utf8'))).toEqual({ url: wire[0].hook, sessionId: 'local' });
+  expect(wire[1].params.clientCapabilities.elicitation.form).toBe(true);
+  expect(wire[2].method).toBe(native ? 'session/load' : 'session/new');
+  expect(wire[2].params._meta.antigravity).toMatchObject({ eagerMcpServers: ['cosyee'], systemPrompt: { append: expect.any(String) } });
+  expect(wire[2].params.mcpServers[0].url).toContain('/mcp/engine/');
+  expect(wire[3].params.modeId).toBe('auto');
+  expect(wire[4].params.modelId).toBe(config.model);
+  expect(wire[5].params).toMatchObject({ configId: 'thought_level', value: 'low' });
+  expect(f.onNativeId).toHaveBeenCalledTimes(native ? 0 : 1);
+  expect(JSON.stringify(f.events())).not.toContain('discard replay');
+  expect(f.events().at(-1)).toMatchObject({ type: 'result', result: 'answer', modelUsage: {
+    [config.model]: { inputTokens: 17, outputTokens: 3, contextWindow: 1000 },
+  } });
+  const history = rows(f.file);
+  expect(JSON.stringify(history)).toContain('answer');
+  expect(history[0].uuid).toBe('user');
+  expect(JSON.stringify(history)).not.toContain('discard replay');
+  expect(history.flatMap(e => e.message.content)).toEqual(expect.arrayContaining([
+    expect.objectContaining({ type: 'thinking', thinking: 'thinking' }),
+    expect.objectContaining({ type: 'tool_use', name: 'Bash', input: { command: 'echo hi' } }),
+    expect.objectContaining({ type: 'tool_result', content: 'hi' }),
+  ]));
+});
+
+it('waits for the last tool after both steer responses', async () => {
+  const f = setup();
+  const second = once(lifecycle, 'second');
+  engine.send('long', config);
+  engine.send('steer', config, 'next', 'next');
+  await second;
+  // 同一 ACP 管道上的应答保证两条 prompt 响应都已读到，再放行最后一个工具。
+  const proc = engine['proc']!;
+  await proc.call('test/barrier', {});
+  expect(f.onTurnEnd).not.toHaveBeenCalled();
+  await proc.call('test/finishTool', {});
+  await f.done();
+  expect(f.events().filter(e => e.type === 'result')).toHaveLength(1);
+});
+
+it('cancels active tools', async () => {
+  const f = setup();
+  const tool = once(lifecycle, 'tool');
+  engine.send('long', config);
+  await tool;
+  expect(engine.phase).toBe('tool-running');
+  engine.interrupt();
+  await f.done();
+  expect(rows().at(-1)?.method).toBe('session/cancel');
+  expect(f.onTurnEnd).toHaveBeenCalledWith(expect.objectContaining({ interrupted: true }));
+});
+
+it.each([
+  ['auto', { name: 'read_file' }, 'yes'],
+  ['auto', { name: 'write_to_file' }, 'yes'],
+  ['plan', { name: 'read_file' }, 'yes'],
+  ['plan', { name: 'write_to_file' }, 'no'],
+  ['plan', { name: 'replace_file_content' }, 'no'],
+  ['plan', { name: 'multi_replace_file_content' }, 'no'],
+  ['plan', { name: 'run_command', rawInput: { CommandLine: 'rm file' } }, 'no'],
+  ['plan', { title: 'run_command', args: { CommandLine: 'git status' } }, 'yes'],
+] as const)('checks %s permission for %j', async (permissionMode, toolCall, optionId) => {
+  const f = setup();
+  engine.send('permission ' + JSON.stringify(toolCall), { ...config, permissionMode });
+  await f.done();
+  expect(rows().at(-1)?.result.outcome).toEqual({ outcome: 'selected', optionId });
+});
+
+it.each([true, false])('elicitation answer %s', async accept => {
+  const f = setup();
+  const question = once(lifecycle, 'question');
+  engine.send('ask', config);
+  await question;
+  expect(engine.promptItems()[0]?.kind).toBe('question');
+  engine.reply(engine.promptItems()[0].id, accept ? { kind: 'answer', answers: { 'Which?': 'Second' } } : { kind: 'skip' });
+  await f.done();
+  expect(rows().at(-1)?.result).toEqual(accept ? { action: 'accept', content: { pick: 'b' } } : { action: 'decline' });
+});
+
+it('reports split quota messages', async () => {
+  const f = setup();
+  engine.send('quota', config);
+  engine.send('later', config, 'queued', 'later');
+  await f.done();
+  expect(engine.queueItems()[0]).toMatchObject({ id: 'queued', held: 'restart' });
+  expect(rows().filter(m => m.method === 'session/prompt')).toHaveLength(1);
+  expect(f.events().some(e => e.type === 'rate_limit_event')).toBe(true);
+  expect(f.onStopped).toHaveBeenCalledWith(expect.objectContaining({ kind: 'rate_limit' }));
+});
+
+it('reloads an idle crashed process without replaying the user prompt', async () => {
+  const f = setup();
+  engine.send('disconnect', config);
+  await f.done();
+  const reloaded = once(lifecycle, 'settings');
+  engine['proc']!.write({ method: 'test/disconnect' });
+  await reloaded;
+  expect(rows().filter(m => m.method === 'session/load')).toHaveLength(1);
+  expect(rows().filter(m => m.method === 'session/prompt')).toHaveLength(1);
+  expect(f.onNativeId).toHaveBeenCalledOnce();
+});
+
+it('sends image blocks, forks the whole session and emits a compact boundary', async () => {
+  const f = setup();
+  writeFileSync(path.join(root, 'a.png'), 'image');
+  engine.send('look @"a.png"', config);
+  await f.done();
+  expect(rows().at(-1)?.params.prompt[1]).toEqual({ type: 'image', data: 'aW1hZ2U=', mimeType: 'image/png' });
+  expect(await engine.fork()).toBe('forked');
+  f.decisionStore.append('local', 'Keep the current protocol');
+  engine.send('/compact', config);
+  await f.done(2);
+  expect(f.onTurnEnd.mock.calls[1][0]?.compactedInTurn).toBe(true);
+  expect(rows(f.file).at(-1)?.subtype).toBe('compact_boundary');
+  const items = f.decisionStore.list('local');
+  expect(items).toHaveLength(1);
+  engine.send('continue', config);
+  await f.done(3);
+  const invoke = async () => (await fetch(rows()[0].hook, {
+    method: 'POST', body: JSON.stringify({ hookEventName: 'PreInvocation' }),
+  })).json();
+  expect(await invoke()).toMatchObject({
+    injectSteps: expect.arrayContaining([{ systemMessage: { systemMessage: renderDecisions(items) } }]),
+  });
+  expect(await invoke()).toEqual({});
+});
+
+it('returns the plan card immediately and sets auto before the hidden follow-up', async () => {
+  const f = setup();
+  engine.send('permission {"name":"cosyee/ExitPlanMode"}', { ...config, permissionMode: 'plan' });
+  await f.done();
+  expect(rows().at(-1)?.result.outcome).toEqual({ outcome: 'selected', optionId: 'yes' });
+  const token = rows()[2].params.mcpServers[0].url.split('/').at(-1);
+  const response = await engineRpc(token, async () => ({
+    id: 1, method: 'tools/call', params: { name: 'ExitPlanMode', arguments: { plan: 'proposal' } },
+  }));
+  expect(JSON.stringify(response.body)).toContain('等待用户回应');
+  const [card] = engine.promptItems();
+  expect(card.kind).toBe('plan');
+  expect(engine.reply(card.id, { kind: 'approve' })).toBe(true);
+  await f.done(2);
+  expect(rows().at(-2)?.params.modeId).toBe('auto');
+  expect(rows().at(-1)?.params.prompt[0].text).toContain('User confirmation result');
+  expect(rows(f.file).some(m => m.isMeta && m.message.content.includes('User confirmation result'))).toBe(true);
+});
+
+it('installs scoped hooks, preserves delegate guard and deduplicates reminders', async () => {
+  const f = setup();
+  ensureAgyToolGuard(root);
+  const dir = path.join(root, 'config');
+  const file = path.join(dir, 'hooks.json');
+  writeFileSync(file, JSON.stringify({ other: { enabled: true }, ...JSON.parse(readFileSync(file, 'utf8')) }));
+  engine.send('hello', config);
+  await f.done();
+  const before = readFileSync(file, 'utf8');
+  ensureAgyToolGuard(root);
+  expect(readFileSync(file, 'utf8')).toBe(before);
+  const hooks = JSON.parse(before);
+  expect(hooks['cosyee-delegate-tools'].PreToolUse[0].hooks[0].command).toContain('--allow=');
+  expect(hooks.other.enabled).toBe(true);
+  expect(hooks.cosyeeMain.PreInvocation[0].type).toBe('command');
+  expect(hooks.cosyeeMain.PreToolUse[0].hooks[0].command).toContain('cosyee-main.mjs');
+  expect(new RegExp(hooks.cosyeeMain.PreToolUse[0].matcher).test('mcp_cosyee_ExitPlanMode')).toBe(true);
+  const run = async (name: string, event = 'PreToolUse', main = true, guard = false, raw?: string) => {
+    const script = guard ? 'cosyee-tool-guard.mjs' : 'cosyee-main.mjs';
+    const child = spawn(process.execPath, [path.join(dir, script), '--allow=read_file'], {
+      cwd: dir, env: { ...process.env, COSYEE_SESSION_ID: '', COSYEE_AGY_MAIN_HOOK: '' },
+    });
+    let out = '';
+    child.stdout.on('data', chunk => out += chunk);
+    child.stdin.end(raw ?? JSON.stringify({ conversationId: main ? sid : '00000000-0000-0000-0000-000000000000',
+      hookEventName: event, toolCall: { id: 't', name, args: {} }, toolResult: 'old' }));
+    expect((await once(child, 'close'))[0]).toBe(0);
+    return JSON.parse(out);
+  };
+  expect(await run('invoke_subagent')).toMatchObject({ decision: 'deny', reason: expect.stringContaining('mcp_cosyee_delegate') });
+  expect(await run('mcp_cosyee_ExitPlanMode')).toEqual({ decision: 'allow' });
+  expect(await run('read_file', 'PreToolUse', false, true)).toEqual({ decision: 'allow' });
+  for (const raw of ['{', '{}', '{"conversationId":"../bad"}']) {
+    expect(await run('', 'PreToolUse', true, false, raw)).toEqual({});
+  }
+  expect(await run('exit_plan_mode')).toMatchObject({ decision: 'deny', reason: expect.stringContaining('ExitPlanMode') });
+  expect(await run('invoke_subagent', 'PreToolUse', false)).toEqual({ decision: 'allow' });
+  expect(await run('ask_question', 'PreToolUse', false, true)).toMatchObject({ decision: 'deny' });
+  expect(await run('ask_question', 'PreToolUse', true, true)).toEqual({ decision: 'allow' });
+  expect(await run('', 'PreInvocation')).toEqual({ injectSteps: [{ systemMessage: { systemMessage: 'once' } }] });
+  expect(await run('', 'PreInvocation')).toEqual({});
+  await run('read_file', 'PostToolUse');
+  await run('read_file', 'PostToolUse');
+  expect((await run('read_file', 'PostToolUse')).overwriteResult).toContain('old\n');
+  const saved = readFileSync(registration(), 'utf8');
+  writeFileSync(registration(), JSON.stringify({ ...JSON.parse(saved), url: JSON.parse(saved).url + '/bad' }));
+  expect(await run('read_file')).toEqual({ decision: 'allow' });
+  expect(await run('', 'PreInvocation')).toEqual({});
+  writeFileSync(registration(), '{');
+  expect(await run('invoke_subagent')).toEqual({ decision: 'allow' });
+  writeFileSync(registration(), saved);
+  const exited = once(lifecycle, 'exit');
+  engine.killSync();
+  await exited;
+  expect(existsSync(registration())).toBe(false);
+  writeFileSync(registration(), saved);
+  expect(await run('invoke_subagent')).toEqual({ decision: 'allow' });
+}, 15000);
+
+it.each([true, false])('keeps the actual model after set_model rejection (startup=%s)', async startup => {
+  const f = setup();
+  const bad = { ...config, model: 'unavailable' };
+  if (startup) engine.send('hello', bad);
+  else {
+    engine.send('hello', config);
+    await f.done();
+    const settings = once(lifecycle, 'settings');
+    engine.setConfig(bad);
+    expect(engine.config.model).toBe(config.model);
+    await settings;
+  }
+  await f.done();
+  expect(f.onStatus).toHaveBeenCalledWith(expect.any(String), '切换模型失败: Unknown model ID');
+  expect(f.onSettings).toHaveBeenLastCalledWith(config);
+  expect(engine.config.model).toBe(config.model);
+  engine.send('again', engine.config);
+  await f.done(2);
+  expect(f.events().at(-1)).toMatchObject({ type: 'result', result: 'answer' });
+  expect(rows().filter(m => m.params?.modelId === 'unavailable')).toHaveLength(1);
+});
+
+it('cleans stale registrations once and preserves a replacement on late exit', () => {
+  setup();
+  mkdirSync(path.dirname(registration()), { recursive: true });
+  writeFileSync(registration(), '{}');
+  ensureAgyToolGuard(root);
+  expect(existsSync(registration())).toBe(false);
+  const entry = { url: 'http://127.0.0.1:1/new', sessionId: 'local' };
+  registerAgyMainHook(root, '../bad', entry);
+  expect(existsSync(path.join(root, 'config', 'bad.json'))).toBe(false);
+  registerAgyMainHook(root, sid, entry);
+  ensureAgyToolGuard(root);
+  unregisterAgyMainHook(root, sid, 'http://127.0.0.1:1/old');
+  expect(JSON.parse(readFileSync(registration(), 'utf8'))).toEqual(entry);
+  unregisterAgyMainHook(root, sid);
+  expect(existsSync(registration())).toBe(false);
+});
+
+it('retains successful settings and retries only rejected mode and effort', async () => {
+  const f = setup();
+  engine.send('hello', config);
+  await f.done();
+  await engine['proc']!.call('test/rejectOnce', { methods: ['session/set_mode', 'session/set_config_option'] });
+  const next = { model: 'other', effort: 'high', permissionMode: 'plan' } as const;
+  const settings = once(lifecycle, 'settings');
+  engine.setConfig(next);
+  await settings;
+  expect(engine.config).toMatchObject({ model: 'other', permissionMode: 'auto', effort: 'low' });
+  expect(f.onSettings).toHaveBeenLastCalledWith({ model: 'other', effort: 'low' });
+  engine.send('retry', next);
+  await f.done(2);
+  expect(engine.config).toMatchObject(next);
+  expect(rows().slice(-3).map(m => m.method)).toEqual(['session/set_mode', 'session/set_config_option', 'session/prompt']);
+});

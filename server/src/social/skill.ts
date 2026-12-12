@@ -1,5 +1,6 @@
 // 社交站点检索 skill（cosyee:social）：渲染 skills/social/SKILL.md 与各站点 references；浏览器操作复用 browser 的包装脚本。
 import path from 'node:path';
+import { agentCommand } from '../agentCommand.js';
 import { shq } from '../browser/skill.js';
 import { renderSkillDir } from '../skillAssets.js';
 
@@ -17,10 +18,11 @@ export interface SocialPluginOptions {
 export function ensureSocialPlugin(o: SocialPluginOptions): string {
   const platform = o.platform ?? process.platform;
   const posix = (p: string) => (platform === 'win32' ? p.replace(/\\/g, '/') : p);
+  const browser = posix(path.join(o.pluginDir, 'bin', 'cosyee-browser'));
   renderSkillDir({
     dir: 'social',
     target: path.join(o.pluginDir, 'skills', SKILL_NAME),
-    vars: { SKILL_NAME, W: shq(posix(path.join(o.pluginDir, 'bin', 'cosyee-browser'))) },
+    vars: { SKILL_NAME, W: agentCommand({ mjs: browser + '.mjs', fallback: shq(browser) }) },
     footer: o.evolveFooter,
   });
   return o.pluginDir;

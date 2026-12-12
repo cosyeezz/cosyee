@@ -1,11 +1,12 @@
-- 会话绑定账号、换号、新会话默认、失效账号弹框（accountMissing） → session-switch.md
+- 会话账号、换号、默认 → session-switch.md
+- agy/pi 账号模型 → engine.md
 - 额度接口 → quota.md
-- 交给新会话、交接设置、到点交接、切换账号执行 → handoff.md
-- MCP 同步补漏 → mcp-sync.md
-- 账户菜单白屏防护 → account-menu.md
-- 额度看板、眼睛开关、管理账号、账号移除与占用确认、隐藏本机账号 → quota-panel.md
-- 账号停用：存储、候选池、切换闸门 → disable.md
-- 模型映射、组映射 → model-map.md
-- API 账号类型标签 → api-accounts.md
-- CodeBuddy 自动签到、用量条、积分明细、金额、总用量花费与积分口径 → ledger.md
-- 账号测试连通性、5h/周窗口固定、重置探测调度、手动/自动探测（全后端） → agy-reset-probe.md
+- 交接、到点交接 → handoff.md
+- MCP 同步 → mcp-sync.md
+- 账户菜单 → account-menu.md
+- 额度看板 → quota-panel.md
+- 账号停用 → disable.md
+- 模型映射 → model-map.md
+- API 账号 → api-accounts.md
+- CodeBuddy 自动签到、积分、模型价格表 → ledger.md
+- 窗口重置探测调度 → agy-reset-probe.md

@@ -3,6 +3,8 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { agentCommand } from '../agentCommand.js';
+import { shq } from '../browser/skill.js';
 import type { ComponentPart, ComponentStatus } from '@cosyee/shared';
 import { errText, LogBuffer } from '../components/common.js';
 import { downloadSnapshot, latestCommitForPath, readSnapshotVersion } from '../components/githubSnapshot.js';
@@ -34,7 +36,7 @@ export interface PackSkillDef extends PackNeeds {
   required?: string[];
   /**
    * 改写快照里的 .md 文件（下载完成后、换到正式目录之前逐个调用），返回新内容；抛错则这次下载作废，旧快照保留。
-   * relPath 是相对 dir 的正斜杠路径；ctx.cli 是本包入口 CLI 包装脚本的绝对路径（正斜杠，未加引号）。
+   * relPath 是相对 dir 的正斜杠路径；ctx.cli 是已处理引号的本包入口命令。
    * 只在下载新快照时应用。
    */
   transform?: (relPath: string, text: string, ctx: { cli: string }) => string;
@@ -686,7 +688,8 @@ export class PackManager {
         signal: this.abort.signal,
       });
       if (transform) {
-        transformMarkdown(target, transform, { cli: forwardSlashes(this.cliPathOf(), this.platform) });
+        const wrapper = forwardSlashes(this.cliPathOf(), this.platform);
+        transformMarkdown(target, transform, { cli: agentCommand({ mjs: wrapper + '.mjs', fallback: shq(wrapper) }) });
         this.throwIfAborted();
         replaceDir(target, dest);
       }

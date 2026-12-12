@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 // Antigravity CLI（agy）多账号的环境变量与额外参数：集中在这里，登录与运行都只走这里。
 import fs from 'node:fs';
 import os from 'node:os';
@@ -5,7 +6,7 @@ import path from 'node:path';
 import { tunedAllowList } from '@cosyee/shared';
 import { cleanEnv } from '../claude/bin.js';
 import { getDelegateTuning } from '../delegate/tuning.js';
-import { AGY_TOOL_GUARD_SCRIPT } from './agy-tool-guard-script.js';
+import { guardFunctions } from './agy-tool-guard-script.js';
 
 export const AGY_DELEGATE_AGENT_NAME = 'delegate';
 
@@ -151,7 +152,8 @@ export function ensureAgyToolGuard(
   const scriptDest = path.join(configDir, AGY_TOOL_GUARD_SCRIPT_NAME);
   const hooksFile = path.join(configDir, 'hooks.json');
   try {
-    const scriptContent = opts?.scriptSource ?? AGY_TOOL_GUARD_SCRIPT;
+    prepareRegistry(geminiDir);
+    const scriptContent = opts?.scriptSource ?? hookScript(true);
     let writeScript = true;
     try {
       const st = fs.lstatSync(scriptDest);
@@ -160,7 +162,7 @@ export function ensureAgyToolGuard(
     } catch { /* 文件不存在或不可读：继续创建 */ }
     if (writeScript) {
       fs.mkdirSync(configDir, { recursive: true });
-      fs.writeFileSync(scriptDest, scriptContent, 'utf8');
+      install(scriptDest, scriptContent);
     }
 
     let existingHooks: string | null = null;
@@ -170,11 +172,11 @@ export function ensureAgyToolGuard(
       existingHooks = fs.readFileSync(hooksFile, 'utf8');
     } catch { /* 文件不存在或不可读：按新建处理 */ }
 
-    const merged = mergeAgyHooksJson(existingHooks, agyToolGuardHookEntry(opts));
-    if (merged !== null) {
-      fs.mkdirSync(configDir, { recursive: true });
-      fs.writeFileSync(hooksFile, merged, 'utf8');
-    }
+    const entry: Record<string, any> = agyToolGuardHookEntry(opts);
+    const merged = mergeAgyHooksJson(existingHooks, entry);
+    const config = JSON.parse(merged ?? existingHooks ?? '{}');
+    if (!config || typeof config !== 'object' || Array.isArray(config)) return;
+    installMainHooks(configDir, hooksFile, config, entry);
   } catch { /* 写不了就算了：不影响进程启动 */ }
 }
 
@@ -220,4 +222,99 @@ export function agyLoginEnv(dir: string | null, base: NodeJS.ProcessEnv = proces
   deleteEnvIgnoreCase(env, 'SSH_CONNECTION');
   env.SSH_CONNECTION = '127.0.0.1 54321 127.0.0.1 22';
   return env;
+}
+
+// 内嵌独立入口，源码运行和 server 单文件 bundle 用同一份，无需 tsx。
+const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+const prepared = new Set<string>();
+
+// 每个目录首次使用时清理上次服务残留。委派会反复安装守卫，不能清掉活跃登记。
+function prepareRegistry(geminiDir: string) {
+  const dir = path.resolve(geminiDir, 'config', 'cosyee-main-hooks');
+  if (!prepared.has(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+    for (const file of fs.readdirSync(dir)) {
+      if (file.endsWith('.json') && uuid.test(file.slice(0, -5))) {
+        try { fs.unlinkSync(path.join(dir, file)); } catch { /* 残留不可删除 */ }
+      }
+    }
+    prepared.add(dir);
+  }
+  return dir;
+}
+
+export function registerAgyMainHook(geminiDir: string, conversationId: string, hook: { url: string; sessionId: string }) {
+  if (!uuid.test(conversationId)) return;
+  install(path.join(prepareRegistry(geminiDir), conversationId + '.json'), JSON.stringify(hook));
+}
+
+export function unregisterAgyMainHook(geminiDir: string, conversationId: string, url?: string) {
+  if (!uuid.test(conversationId)) return;
+  const file = path.join(geminiDir, 'config', 'cosyee-main-hooks', conversationId + '.json');
+  try {
+    // 换号时旧进程可能晚于新登记退出。
+    if (!url || JSON.parse(fs.readFileSync(file, 'utf8')).url === url) fs.unlinkSync(file);
+  } catch { /* 下次启动清理 */ }
+}
+
+function hookScript(guard: boolean) {
+  return `
+import { readFileSync } from 'node:fs';
+${guardFunctions}
+const allow = { decision: 'allow' };
+const guard = ${guard} || process.argv.includes('--delegate-guard');
+let fallback = guard ? { decision: 'deny', reason: 'Invalid guard input.' } : {};
+async function run() {
+  let url = process.env.COSYEE_SESSION_ID && process.env.COSYEE_AGY_MAIN_HOOK;
+  if (guard && url) return allow;
+  let body = '';
+  process.stdin.setEncoding('utf8');
+  for await (const chunk of process.stdin) body += chunk;
+  const payload = JSON.parse(body);
+  if (!guard && payload?.hookEventName === 'PreToolUse') fallback = allow;
+  const id = payload?.conversationId;
+  if (typeof id === 'string' && ${uuid}.test(id)) {
+    try {
+      const entry = JSON.parse(readFileSync('./cosyee-main-hooks/' + id + '.json', 'utf8'));
+      if (entry.sessionId && entry.url) url = entry.url;
+    } catch (e) {
+      if (e.code !== 'ENOENT') throw e;
+    }
+  }
+  if (guard) return url ? allow : decide(payload);
+  if (!url) return fallback;
+  const res = await fetch(url, {method:'POST', body, redirect:'error', signal:AbortSignal.timeout(4000)});
+  const result = res.ok ? await res.json() : fallback;
+  return fallback === allow && !result?.decision ? allow : result;
+}
+console.log(JSON.stringify(await run().catch(() => fallback)));
+`;
+}
+
+const search = 'view_file|read_file|list_dir|grep_search|find_by_name|search_web|run_command';
+const writes = 'replace_file_content|multi_replace_file_content|edit_file|write_file|write_to_file';
+const native = 'invoke_subagent|define_subagent|exit_plan_mode|enter_plan_mode|submit_plan';
+const tools = native + '|' + search + '|' + writes + '|ask_question|mcp_cosyee_.*|mcp__cosyee__.*';
+
+function install(file: string, content: string) {
+  if (fs.existsSync(file) && fs.readFileSync(file, 'utf8') === content) return;
+  const tmp = file + '.' + randomUUID();
+  fs.writeFileSync(tmp, content, { flag: 'wx' });
+  fs.renameSync(tmp, file);
+}
+
+function installMainHooks(dir: string, file: string, config: Record<string, any>, entry: Record<string, any>) {
+  const script = path.join(dir, 'cosyee-main.mjs');
+  install(script, hookScript(false));
+  // 沿用委派层的 node 定位和 Windows cmd 引号约定。只包装仓库生成的守卫。
+  const command = entry.PreToolUse[0].hooks[0].command.split(' ./')[0] + ' ./cosyee-main.mjs';
+  const hooks = [{ type: 'command', command, timeout: 5 }];
+  // 重新插入，确保旧配置里的主 hook 也排在委派守卫之后。
+  delete config.cosyeeMain;
+  config.cosyeeMain = {
+    enabled: true, PreInvocation: hooks,
+    PreToolUse: [{ matcher: '^(' + tools + ')$', hooks }],
+    PostToolUse: [{ matcher: '^(' + search + '|' + writes + '|.*delegate.*)$', hooks }],
+  };
+  install(file, JSON.stringify(config, null, 2) + '\n');
 }

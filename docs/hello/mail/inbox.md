@@ -30,8 +30,9 @@ paths:
   - 本地归档与批量（`cache.ts`、`sync.ts`、`service.ts`）：归档纯本地不动 IMAP，事务写墓碑并删 `messages`/`bodies`/`notices`；首次/增量/`fetchOlder` 构造前过滤 + `upsertMessages` 双保险，排除 `newIds`/`listPendingAi`/IMAP 搜索补充（含 agent 列表），`readMessage`/`getAttachment` 遇归档返回 410 且不写 `bodies`；`sync.ts` 保持 `uid_next` 单调递增、`service.ts` `hasMore` 计入「活跃+归档」数量防无限 `fetchOlder`。批量 `batchMessages` 支持 `ids` 或 `filter` + `dryRun`，`seen`/`unseen` 按账号分组在单次 `withMailboxLock` 传 UID 数组。
   - 定期整理（`digest.ts` `MailDigest`、`assets/references/ai-digest.md`）：`MailSettings.digest` 配置频率（`off`/`daily`/`weekly`）、北京时间时分/周几与路线；由 `mail.digest` 动态排期，复用 `checkin/time.ts` 北京时间工具，启动时若最近一个应完成周期缺失则由 `mail.digest.catchup` 延迟 2 分钟补做一次；生成前先 `ai.flush()`，排除 `promo`/`spam`（仅计数），按重要度与时间截 200 封，只用已有单封摘要（无则用 `snippet` 标「未整理」），不读正文，超 40 封按批 map-reduce 汇总，复用 `MailAi.runText`（换号/超时/记账本 `mail` 层），生成后广播 WS `mail.digest`；`getDigest` 实时按墓碑标记条目 `archived`。
   - 后台增量同步（`sync.ts`，`MailSync`）：`mail.sync` 串行同步各账号，在一轮结束后按配置间隔排期；首次拉最近 200 封及 2KB snippet，后续按 `uidNext:*` 增量拉新并用 CONDSTORE `changedSince`（或最近 200 封）刷新 flags；新邮件后台并发 2 预取正文并投递 `MailAi`；同步完成广播 `mail.synced`。IMAP 空闲断开时间动态设为 `max(5 分钟, 同步间隔 + 1 分钟)`。
+  - 失败重试：同一封邮件失败两次后停止同步重试。开启整理时可用 `POST /api/mail/messages/:id/retriage`（`api.mailRetriage(id)`）重置并投递未归档邮件，返回 `{ ok: true }` 表示已入队。保存设置改变 `ai.route` 或 `ai.enabled` 时重置最近 7 天内最多 200 封未归档失败邮件的次数，启用状态下立即投递。每批模型整理结束按账号广播 `mail.synced`（`added: 0`），可重新拉取列表和详情。
   - 智能整理与通知（`ai.ts`，`MailAi`）：每批 ≤10 封、并发 ≤2，提示词由 `assets/references/ai-triage.md` 热读取并有内置兜底。自动路线走 `createClaudeOneShot(haiku)`；指定路线支持 `MAIL_AI_BACKENDS` 的全部 7 个后端，通过文本运行器传系统提示、原始邮件 JSON 和思考强度。每次尝试后清理运行器，只有被 `delegateQuota` 认出额度用尽时才换号，每批每个账号最多试一次，候选用完保留最后的模型错误。Claude 每次 60 秒，高于 low 档时 120 秒，其余后端每次 120 秒。取消和超时都结束本批模型调用。
-  - 整理与选中翻译使用同一套工具限制，邮件有独立 ACP 池。用量按请求 id 去重写入账本的 `mail` 层，账号类型依次取运行器上报、账号解析和后端默认规则。解析失败的单封邮件下次同步最多重试一次。模型关闭或失败时本地规则仍能提取验证码。24 小时内命中通知时按 `messageId` 去重，写库并广播 `mail.notify`。
+  - 整理与选中翻译使用同一套工具限制，邮件有独立 ACP 池。用量按请求 id 去重写入账本的 `mail` 层，账号类型依次取运行器上报、账号解析和后端默认规则。模型关闭、整批调用失败或单封结果缺失时，本地验证码仍入库。列表和详情在未整理时返回 `localCodes`，失败原因见 `aiError`，成功后使用 `ai.codes`。24 小时内命中通知时按 `messageId` 去重，写库并广播 `mail.notify`。
   - 列表与正文：`listMessages` 走本地缓存分页、`category` 筛选（`all` 排除 `promo`/`spam`，`filtered` = `promo`+`spam`）、返回 `counts`/`syncedAt`；`q` 先查本地（主题/发件人/摘要片段/AI 摘要 LIKE）再由 IMAP 搜索补充（每账号最新 50 封；补充项按 `cache.matchesCategory` 过滤，未缓存的只在 `all` 出现），搜索时 `counts` 为该关键词的本地匹配数（`getCounts(ids, q)`）；前端 MailPanel 在列表顶部显示搜索状态条（搜索中 / 「q」的结果 · N 封 / 清除搜索）、高亮命中词、Esc 先清空搜索；`readMessage` 命中 `bodies` 直接返回。
   - 设置：存在 `state.json` 的 `mail` 字段（`workspaces.ts` `sanitizeMailSettings` / `getMailSettings` / `setMailSettings`）。
 - HTTP 与 Agent 接口（`server/src/http.ts` `mailRoutes`）：
@@ -43,7 +44,7 @@ paths:
   - `MailPanel.tsx`：居中大模态；宽屏三栏（侧栏分类「全部/重要/验证码/账单/订阅/已过滤」含可清理分类旁「一键清理…」+「整理」入口 + 邮箱筛选 + 底部「已归档（N）/管理邮箱/设置」 / 列表 / 正文），≤1023px 侧栏收起：「选择/整理/管理邮箱/设置」移到头部，列表上方是换行的筛选行（邮箱下拉 + 分类芯片 +「已归档」芯片），≤720px 列表与正文两级切换，≤600px 全屏。列表走本地缓存（`counts`/`syncedAt` 显示在标题副行），由 `MailRow.tsx`（`div role="option"` + `.ui-checkbox`，不嵌 `<button>`）渲染，支持悬停复选框/右键/长按/头部「选择」进入多选、`mailSelection.ts` 管 Shift 连选与 Ctrl/⌘+A 全选、Esc 退出、筛选变化清空、选择工具栏（「全选当前筛选结果」走 `filter` 提交）；行右键/更多菜单与侧栏「一键清理…」走 `MailBatchDialog.tsx` 先 `dryRun` 预览命中数再执行。`initialMessageId` 打开定位邮件，`initialDigestId` 打开定位整理。数据源可注入 `MailClient`。
   - `MailArchived.tsx`：本地已归档快照列表（主题/发件人/时间），支持按邮箱筛选、多选与单条「取消归档」及分页。
   - `MailDigests.tsx`：定期整理页，左历史列表（顶部「立即整理」）+ 右详情（概览、重点与分组条目），点击条目直达邮件，已归档条目置灰不可点，每组支持「归档这组」（`mailBatch` `ids`）；≤720px 列表/详情两级切换。
-  - `MailReader.tsx`：顶部 AI 卡片（分类、摘要、可复制的大号验证码、账单等事实网格）；正文放 `sandbox` iframe（不许脚本）+ `srcdoc`，CSP 默认拦远程图片，「显示图片」后放开；固定宽度的邮件由阅读区按容器宽度整体缩放；附件可预览图片或下载。`mailFormat.ts` 管 srcdoc、远程图片判定、日期、分类文案。
+  - `MailReader.tsx`：顶部 AI 卡片（磨砂浮起面，「AI 整理」小标题 + 分类，摘要放大成主角；验证码是整块可点复制的 `CodeTile` 磁贴，复制后转成功色；账单等事实网格；入场上浮错峰 + 磁贴扫光，`data-motion="reduce"` 关闭）。模型没给验证码时用 `localCodes`（小标题「本地识别」）；整理失败显示 `aiError` + 「重新整理」（`MailPanel` 调 `client.retriage`，收到 `mail.synced` 后重读邮件，有 `ai`/`aiError` 才结束转圈，3 分钟超时）；正文放 `sandbox` iframe（不许脚本）+ `srcdoc`，CSP 默认拦远程图片，「显示图片」后放开；固定宽度的邮件由阅读区按容器宽度整体缩放；附件可预览图片或下载。`mailFormat.ts` 管 srcdoc、远程图片判定、日期、分类文案。
   - `MailAccounts.tsx`：账号列表与添加 / 编辑表单（预设下拉、按邮箱后缀自动选预设、分步接入指引与可复制链接、服务器与代理折叠、测试连接，错误原文直出）；Outlook 走设备码块（显示代码 + 打开验证页 + 轮询 `oauth/:jobId`，出现后自动滚入视野），`needsReauth` 账号显示「重新登录」。
   - `MailSettings.tsx`：自动拉取间隔、自动加载远程图片、模型整理开关与路线选择、定期整理（关闭/每天/每周、时间、周几、独立路线选择与「立即整理一次」）。复用 `routeControls.tsx`，可选「自动（Haiku，省额度）」或全部账号类型的模型和思考等级，默认取后端最低档。模型按后端加载，非 Claude 走 `api.delegateModels`。提示词在「自我优化」里调。`MailCopy.tsx` 是带反馈的复制按钮。
   - `MailNotice.tsx`（挂在 `MainApp.tsx`，面板打开时 `suppressed`）：订阅 `mail.notify` 与 `mail.digest`，新通知在顶部居中横幅停留 6 秒（`FLASH_MS`），整理完成横幅点击经 `onOpenDigest` 打开整理页；收起态是贴顶边约 10px 的小拉手（避开标题栏按钮），悬停/键盘聚焦展开为「N 条邮件提醒」胶囊，点开列表最多 10 条，验证码可直接复制，点条目经 `openMailAt` 打开面板定位到该邮件。
@@ -51,6 +52,8 @@ paths:
   - 预览页 `?dev=mail`（`web/src/dev/mail.tsx`，假数据，`scene=ready|empty|error|outlook|notice`、`view=digests|archived|settings`、`select=1`、`notice=pill|digest`、`window=1`、`oauth=done`）。
 
 ## 踩坑
+
+- 邮件面板设置页选完账号类型/模型/思考等级后整个面板关闭 → `routeControls` 的 `Menu` portal 到 body 又没登记 `useDismiss` 层，面板的外部点击判定把菜单项当成面板外 → `MailPanel.tsx` 的 `TRIGGERS`（`useDismiss` 的 `ignore`）加 `.cz-menu, .ui-menu, [role="menu"], [data-radix-popper-content-wrapper]`。
 
 - 163 邮箱要求客户端发送 IMAP `ID` 命令，否则拒访 INBOX；构造 `ImapFlow` 时需带 `clientInfo`。
 - 个人 Outlook.com 已停用基本认证，必须走 OAuth2（XOAUTH2）并开启「允许设备和应用使用 IMAP」，否则认证通过后仍会报 `User is authenticated but not connected`。[Outlook 转发和 IMAP 设置](https://outlook.live.com/mail/0/options/mail/forwarding)

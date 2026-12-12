@@ -2,6 +2,7 @@
 // 固定宽度的营销邮件：加载后测内容宽度，超出阅读区就整体等比缩放（zoom），不改邮件自身排版。
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { MailAccount, MailAttachment, MailMessage } from '@cosyee/shared';
+import { copyText } from '../../core/browser';
 import { formatTotpCode } from '../../core/twofa/totp';
 import { Icon } from '../icons/Icon';
 import { Badge, Button, IconButton } from '../kit';
@@ -25,11 +26,48 @@ export interface MailReaderProps {
   onToggleSeen: (seen: boolean) => void;
   seenBusy: boolean;
   onRetry: () => void;
+  /** 模型整理失败或缺失时「重新整理」 */
+  onRetriage?: () => void;
+  retriaging?: boolean;
+  retriageError?: string | null;
 }
 
 const isImage = (a: MailAttachment) => /^image\//i.test(a.contentType);
 
-export function MailReader({ message, loading, error, account, remoteDefault, attachmentUrl, twoFaCode, onBack, onToggleSeen, seenBusy, onRetry }: MailReaderProps) {
+/** 纯数字 6/8 位验证码分组显示（482 913），其余原样；复制始终用原值 */
+const groupCode = (v: string) => (/^\d{6}$|^\d{8}$/.test(v) ? formatTotpCode(v) : v);
+
+/** 验证码磁贴：整块可点复制，右侧是显眼的复制按钮样式；复制后整块转成功色并回弹 */
+function CodeTile({ value, label, primary }: { value: string; label?: string; primary: boolean }) {
+  const [done, setDone] = useState(false);
+  useEffect(() => {
+    if (!done) return;
+    const t = window.setTimeout(() => setDone(false), 1600);
+    return () => window.clearTimeout(t);
+  }, [done]);
+  const what = label || '验证码';
+  return (
+    <button
+      type="button"
+      className={`cz-mail-code${done ? ' is-done' : ''}`}
+      onClick={() => void copyText(value).then((ok) => setDone(ok))}
+      title={done ? '已复制' : `点击复制${what}`}
+      aria-label={`复制${what} ${value}`}
+    >
+      <span className="cz-mail-code__main">
+        <span className="cz-mail-code__v">{groupCode(value)}</span>
+        {label && <span className="cz-mail-code__l">{label}</span>}
+      </span>
+      <span className={`ui-btn ui-btn--sm ${done ? 'cz-mail-code__act is-done' : primary ? 'ui-btn--primary cz-mail-code__act' : 'cz-mail-code__act'}`} aria-hidden="true">
+        <Icon name={done ? 'check' : 'copy'} size={14} />
+        {done ? '已复制' : '复制'}
+      </span>
+      <span className="cz-mail-code__live" aria-live="polite">{done ? `已复制${what}` : ''}</span>
+    </button>
+  );
+}
+
+export function MailReader({ message, loading, error, account, remoteDefault, attachmentUrl, twoFaCode, onBack, onToggleSeen, seenBusy, onRetry, onRetriage, retriaging, retriageError }: MailReaderProps) {
   const [remoteFor, setRemoteFor] = useState<string | null>(null);
   const [preview, setPreview] = useState<number | null>(null);
   const otp = useAccountOtp(message ? account?.otpItemId : undefined, twoFaCode);
@@ -92,6 +130,11 @@ export function MailReader({ message, loading, error, account, remoteDefault, at
   const recipients = [...message.to, ...message.cc];
   const ai = message.ai;
   const cat = ai ? CATEGORY_META[ai.category] : null;
+  // 模型没给出验证码时用本地规则识别到的兜底
+  const codes = ai?.codes.length ? ai.codes : (message.localCodes ?? []);
+  const hasAi = !!ai && (!!ai.summary || ai.facts.length > 0);
+  const aiFailed = !ai && (!!message.aiError || !!retriaging || !!retriageError);
+  const showAi = hasAi || codes.length > 0 || aiFailed;
   const shown = preview != null ? message.attachments[preview] : null;
   const attIndex = (a: MailAttachment, i: number) => a.index ?? i;
 
@@ -129,21 +172,31 @@ export function MailReader({ message, loading, error, account, remoteDefault, at
         </div>
       </header>
 
-      {ai && (ai.summary || ai.codes.length > 0 || ai.facts.length > 0) && (
-        <section className="cz-mail-ai" aria-label="AI 整理">
-          <div className="cz-mail-ai__top">
-            <Icon name="wand" size={13} className="cz-mail-ai__ic" />
+      {showAi && (
+        <section key={message.id} className="cz-mail-ai" aria-label="AI 整理">
+          <div className="cz-mail-ai__eyebrow">
+            <Icon name="wand" size={12} className="cz-mail-ai__ic" />
+            <span>{ai ? 'AI 整理' : codes.length > 0 ? '本地识别' : 'AI 整理'}</span>
             {cat && <Badge variant={cat.tone}>{cat.name}</Badge>}
-            {ai.summary && <p className="cz-mail-ai__sum">{ai.summary}</p>}
           </div>
-          {ai.codes.map((c) => (
-            <div key={c.value} className="cz-mail-ai__code">
-              <span className="cz-mail-ai__codev">{c.value}</span>
-              {c.label && <span className="cz-mail-ai__codel">{c.label}</span>}
-              <CopyButton value={c.value} what={c.label || '验证码'} />
-            </div>
+          {ai?.summary && <p className="cz-mail-ai__sum">{ai.summary}</p>}
+          {codes.map((c, i) => (
+            <CodeTile key={c.value} value={c.value} label={c.label} primary={i === 0} />
           ))}
-          {ai.facts.length > 0 && (
+          {aiFailed && (
+            <div className={`cz-mail-ai__fail${retriaging ? ' is-busy' : ''}`} role={retriaging ? 'status' : 'alert'}>
+              <Icon name={retriaging ? 'wand' : 'alert'} size={13} className="cz-mail-ai__fail-ic" />
+              <span className="cz-mail-ai__fail-msg">
+                {retriaging ? '正在重新整理…' : `整理失败：${retriageError || message.aiError}`}
+              </span>
+              {onRetriage && (
+                <Button size="sm" variant="ghost" loading={retriaging} onClick={onRetriage}>
+                  <Icon name="refresh" size={13} />重新整理
+                </Button>
+              )}
+            </div>
+          )}
+          {ai && ai.facts.length > 0 && (
             <dl className="cz-mail-ai__facts">
               {ai.facts.map((f) => (
                 <div key={`${f.label}:${f.value}`} className="cz-mail-ai__fact">

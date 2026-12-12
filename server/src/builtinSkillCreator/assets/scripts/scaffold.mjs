@@ -104,6 +104,7 @@ const scriptSkillTs = `// 内置 ${name} skill（${full}）：在共享本地插
 //   bin/${cmdName}                POSIX sh 包装，用当前 Node（Electron 下加 ELECTRON_RUN_AS_NODE=1）执行入口
 // 每次启动会话时调用，内容没变不重写。
 import path from 'node:path';
+import { agentCommand } from '../agentCommand.js';
 import { PLUGIN_NAME, shq } from '../browser/skill.js';
 import { fillTemplate, readSkillAsset, renderSkillDir, writeIfChanged } from '../skillAssets.js';
 
@@ -137,13 +138,13 @@ export function ${camel}WrapperScript(opts: { nodeBin: string; cliScript: string
 \`;
 }
 
-function ${camel}Vars(wrapper: string): Record<string, string> {
-  return { SKILL_NAME: ${upper}_SKILL_NAME, ${cmdVar}: shq(wrapper) };
+function ${camel}Vars(wrapper: string, mjs: string): Record<string, string> {
+  return { SKILL_NAME: ${upper}_SKILL_NAME, ${cmdVar}: agentCommand({ mjs, fallback: shq(wrapper) }) };
 }
 
 /** 渲染 SKILL.md 正文（测试用） */
 export function ${camel}SkillMarkdown(wrapper = '/path/to/bin/${cmdName}'): string {
-  return fillTemplate(readSkillAsset('${dir}'), ${camel}Vars(wrapper));
+  return fillTemplate(readSkillAsset('${dir}'), ${camel}Vars(wrapper, path.join(path.dirname(wrapper), '../skills/${name}/scripts/${cmd}.mjs')));
 }
 
 /** 生成（或刷新）${name} skill 与包装命令到共享插件目录 */
@@ -157,7 +158,7 @@ export function ensure${pascal}Plugin(o: ${pascal}PluginOptions): string {
   renderSkillDir({
     dir: '${dir}',
     target,
-    vars: ${camel}Vars(posixPath(wrapper, platform)),
+    vars: ${camel}Vars(posixPath(wrapper, platform), entry),
     footer: o.evolveFooter,
   });
   writeIfChanged(

@@ -74,6 +74,7 @@ export interface SessionOrigin {
 }
 
 export interface SessionSummary {
+  engine?: 'claude' | 'agy' | 'pi' | 'codex';
   id: string;
   cwd: string;
   title: string;
@@ -2245,6 +2246,7 @@ export type PermissionMode = 'auto' | 'plan';
 
 /** 每个会话可调的启动参数，改动后下一轮生效（permissionMode 运行中切换立即生效） */
 export interface SessionConfig {
+  engine?: 'claude' | 'agy' | 'pi' | 'codex';
   model: string;
   effort: Effort;
   ultracode?: boolean;
@@ -2542,6 +2544,7 @@ export interface Bootstrap {
   defaults: SessionConfig;
   /** 按主会话账号 id 记住的最后一次模型配置（model + effort）；老服务端不给 */
   accountConfigs?: Record<string, SessionConfig>;
+  engineConfigs?: Record<string, SessionConfig>;
   /** 上次新会话底栏选的执行账号（POST /api/sessions/:id/draft-account 成功时记下）；null / 不给 = 没有 */
   lastDraftAccount?: string | null;
   /**
@@ -2831,6 +2834,8 @@ export type ClientMsg =
   | { t: 'prompt.reply'; sessionId: string; id: string; reply: PromptReply; reqId?: string }
   /** 暂停或恢复待处理请求（意图确认卡 / 计划卡 / 压缩卡）的倒计时；manual=true 表示用户手动暂停/继续 */
   | { t: 'prompt.hold'; sessionId: string; id: string; hold: boolean; manual?: boolean }
+  /** 把待处理 intent/plan 卡的倒计时改成 seconds 并从头计时，0 = 不自动。 */
+  | { t: 'prompt.retime'; sessionId: string; id: string; seconds: number }
   /** 停止一个委派任务（toolUseId = DelegateJobInfo.toolUseId）。前台任务的工具调用返回「用户已停止」 */
   | { t: 'delegate.stop'; sessionId: string; toolUseId: string }
   /** 给委派任务追加消息：steer=打断当前 prompt 立即带上这条重新执行（缺省）；queue=当前 prompt 结束后再执行 */
@@ -2885,6 +2890,10 @@ export interface HandoffPref {
   target: HandoffChoice;
 }
 export type HandoffPrefs = Record<string, HandoffPref>;
+
+export function handoffPrefKey(engine: SessionConfig['engine'], account: string) {
+  return !engine || engine === 'claude' ? account : engine + ':' + account;
+}
 
 /**
  * idle：进程在，等待输入；running：一轮进行中（含 result 之后仍有后台子代理在跑、CLI 自动续轮的阶段）；

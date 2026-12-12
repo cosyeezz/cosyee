@@ -2,6 +2,16 @@
 // 让下游展示（图标、摘要、可点击文件路径、Bash 高亮等）统一走 Claude 工具路径。
 import { isObj, str, type Obj } from './util';
 
+function fileArgs(o: Obj): Obj {
+  return {
+    ...o,
+    Path: o.AbsolutePath ?? o.TargetFile ?? o.FilePath ?? o.Path ?? o.path,
+    Target: o.TargetContent ?? o.OldString ?? o.oldText ?? o.Target,
+    Replacement: o.ReplacementContent ?? o.NewString ?? o.newText ?? o.Replacement,
+    Content: o.CodeContent ?? o.Content,
+  };
+}
+
 function mapRead(o: Obj): Obj {
   const out: Obj = {};
   if (typeof o.Path === 'string') out.file_path = o.Path;
@@ -29,6 +39,7 @@ function mapWrite(o: Obj): Obj {
 
 function mapBash(o: Obj): Obj {
   const out: Obj = {};
+  if (typeof o.Cwd === 'string') out.cwd = o.Cwd;
   if (typeof o.CommandLine === 'string') out.command = o.CommandLine;
   if (typeof o.toolSummary === 'string') out.description = o.toolSummary;
   return out;
@@ -54,14 +65,32 @@ function mapTodoWrite(o: Obj): Obj {
 /** Foreign (agy acp) tool → Claude-equivalent tool name + input; returns null if not a known foreign tool. */
 export function normalizeForeignTool(name: string, input: unknown): { name: string; input: unknown } | null {
   switch (name) {
+    case 'list_dir':
+      return { name: 'LS', input: isObj(input) ? { path: input.DirectoryPath ?? input.AbsolutePath ?? input.Path ?? input.path } : input };
+    case 'search_web':
+      return { name: 'WebSearch', input: isObj(input) ? { query: input.Query ?? input.query } : input };
+    case 'ask_question':
+      return { name: 'AskUserQuestion', input: isObj(input) ? { questions: input.Questions ?? input.questions } : input };
+    case 'grep_search':
+    case 'find_by_name':
+      return {
+        name: name === 'grep_search' ? 'Grep' : 'Glob',
+        input: isObj(input) ? {
+          pattern: input.Query ?? input.Pattern ?? input.pattern,
+          path: input.SearchPath ?? input.SearchDirectory ?? input.DirectoryPath ?? input.Path ?? input.path,
+        } : input,
+      };
+    case 'view_file':
     case 'read_file':
     case 'read':
-      return { name: 'Read', input: isObj(input) ? mapRead(input) : input };
+      return { name: 'Read', input: isObj(input) ? mapRead(fileArgs(input)) : input };
+    case 'replace_file_content':
     case 'edit_file':
-      return { name: 'Edit', input: isObj(input) ? mapEdit(input) : input };
+      return { name: 'Edit', input: isObj(input) ? mapEdit(fileArgs(input)) : input };
     case 'write_file':
-      return { name: 'Write', input: isObj(input) ? mapWrite(input) : input };
+      return { name: 'Write', input: isObj(input) ? mapWrite(fileArgs(input)) : input };
     case 'edit':
+      if (isObj(input)) input = fileArgs(input);
       if (isObj(input) && input.Content !== undefined && input.Target === undefined) {
         return { name: 'Write', input: mapWrite(input) };
       }

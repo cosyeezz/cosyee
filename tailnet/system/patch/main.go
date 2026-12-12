@@ -3,7 +3,7 @@
 //
 // It stages tailscale.com outside GOMODCACHE, verifies and renames
 // net/netns/netns_windows.go's controlC declaration to controlCUpstream, and
-// emits a `go build -overlay` JSON mapping along with the two Cosyee Windows
+// redirects magicsock local endpoint discovery through the Windows overlay
 // patch files:
 //   - net/netns/zz_cosyee_bypass_windows.go
 //   - net/netmon/zz_cosyee_physical_windows.go
@@ -127,6 +127,20 @@ func generateOverlay(goBin, moduleDir, outDir, overlayPath string) (overlaySpec,
 		return overlaySpec{}, "", fmt.Errorf("patch %s: %w", upstreamNetnsWin, err)
 	}
 
+	magicPath := filepath.Join("wgengine", "magicsock", "magicsock.go")
+	magicSrc, err := os.ReadFile(filepath.Join(tsDir, magicPath))
+	if err != nil {
+		return overlaySpec{}, "", fmt.Errorf("read %s: %w", magicPath, err)
+	}
+	magicSrc, err = rewriteEndpoints(magicPath, magicSrc)
+	if err != nil {
+		return overlaySpec{}, "", fmt.Errorf("patch %s: %w", magicPath, err)
+	}
+	magicDst := filepath.Join(outDir, "magicsock.go")
+	if err := os.WriteFile(magicDst, magicSrc, 0o644); err != nil {
+		return overlaySpec{}, "", fmt.Errorf("write %s: %w", magicDst, err)
+	}
+
 	// Go rejects overlay entries under GOMODCACHE. Stage an unmodified
 	// copy and select it with a replace in the temporary modfile.
 	staged, err := os.MkdirTemp(outDir, "tailscale-source-")
@@ -175,8 +189,19 @@ func generateOverlay(goBin, moduleDir, outDir, overlayPath string) (overlaySpec,
 		return overlaySpec{}, "", fmt.Errorf("write %s: %w", physicalDst, err)
 	}
 
+	fallbackDst := filepath.Join(outDir, "zz_cosyee_endpoints_other.go")
+	fallbackSrc, err := templatesFS.ReadFile("templates/zz_cosyee_endpoints_other.go.tmpl")
+	if err != nil {
+		return overlaySpec{}, "", fmt.Errorf("read embedded endpoint fallback: %w", err)
+	}
+	if err := os.WriteFile(fallbackDst, fallbackSrc, 0o644); err != nil {
+		return overlaySpec{}, "", fmt.Errorf("write %s: %w", fallbackDst, err)
+	}
+
 	spec := overlaySpec{
 		Replace: map[string]string{
+			filepath.Join(staged, "net", "netmon", "zz_cosyee_endpoints_other.go"):  fallbackDst,
+			filepath.Join(staged, magicPath):                                        magicDst,
 			filepath.Join(staged, "net", "netns", "netns_windows.go"):               patchedNetnsWin,
 			filepath.Join(staged, "net", "netns", "zz_cosyee_bypass_windows.go"):    bypassDst,
 			filepath.Join(staged, "net", "netmon", "zz_cosyee_physical_windows.go"): physicalDst,
@@ -298,4 +323,50 @@ func fieldListTypes(fset *token.FileSet, fl *ast.FieldList) ([]string, error) {
 		}
 	}
 	return out, nil
+}
+
+// rewriteEndpoints only redirects the local endpoint lookup in (*Conn).determineEndpoints.
+func rewriteEndpoints(filename string, src []byte) ([]byte, error) {
+	fs := token.NewFileSet()
+	file, err := parser.ParseFile(fs, filename, src, 0)
+	if err != nil {
+		return nil, err
+	}
+	var matches []*ast.Ident
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Name.Name != "determineEndpoints" || fn.Recv == nil {
+			continue
+		}
+		recv, err := fieldListTypes(fs, fn.Recv)
+		if err != nil || !reflect.DeepEqual(recv, []string{"*Conn"}) {
+			continue
+		}
+		params, err := fieldListTypes(fs, fn.Type.Params)
+		if err != nil || !reflect.DeepEqual(params, []string{"context.Context"}) {
+			return nil, fmt.Errorf("unexpected determineEndpoints parameters: %v", params)
+		}
+		results, err := fieldListTypes(fs, fn.Type.Results)
+		if err != nil || !reflect.DeepEqual(results, []string{"[]tailcfg.Endpoint", "error"}) || fn.Body == nil {
+			return nil, fmt.Errorf("unexpected determineEndpoints declaration: %v", results)
+		}
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok || len(call.Args) != 0 {
+				return true
+			}
+			sel, ok := call.Fun.(*ast.SelectorExpr)
+			if ok && sel.Sel.Name == "LocalAddresses" {
+				if pkg, ok := sel.X.(*ast.Ident); ok && pkg.Name == "netmon" {
+					matches = append(matches, sel.Sel)
+				}
+			}
+			return true
+		})
+	}
+	if len(matches) != 1 {
+		return nil, fmt.Errorf("expected one netmon.LocalAddresses() in (*Conn).determineEndpoints, found %d", len(matches))
+	}
+	pos := fs.PositionFor(matches[0].Pos(), false).Offset
+	return bytes.Join([][]byte{src[:pos], []byte("Cosyee"), src[pos:]}, nil), nil
 }

@@ -53,7 +53,7 @@ describe('内置 cosyee:ui-design', () => {
     expect(wrapper.startsWith('#!/bin/sh\n')).toBe(true);
     expect(wrapper).toContain("'C:/Program Files/node.exe'");
     expect(wrapper).toContain('/skills/ui-design/scripts/ui.mjs');
-    expect(md).toContain('/bin/cosyee-ui');
+    expect(md).toContain(`node "${target.replace(/\\/g, '/')}/scripts/ui.mjs"`);
 
     // 内容没变不重写
     const file = path.join(target, 'SKILL.md');

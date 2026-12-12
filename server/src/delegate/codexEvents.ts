@@ -63,7 +63,7 @@ function addedContent(diff: string): string {
   return diff;
 }
 
-function parseChanges(v: unknown): Change[] {
+export function parseChanges(v: unknown): Change[] {
   const out: Change[] = [];
   for (const c of Array.isArray(v) ? v : []) {
     if (!isObj(c) || typeof c.path !== 'string' || !c.path) continue;
@@ -80,18 +80,19 @@ const SHELL_EXE = /^(?:pwsh|powershell|bash|sh|zsh|cmd)(?:\.exe)?$/i;
  * Codex 的 commandExecution.command 是整条 shell 调用（如 `"C:\\…\\pwsh.exe" -Command "…"`、`/bin/bash -lc '…'`），
  * 引号内按 shlex 规则转义。界面只显示真正执行的命令：去掉外层 shell 与它的参数，还原转义；认不出时原样返回。
  */
-export function unwrapShellCommand(command: string): string {
-  const m = /^\s*(?:"([^"]+)"|(\S+))\s+((?:-{1,2}[A-Za-z][\w-]*\s+)*?)(?:-Command|-c|-lc|\/c)\s+([\s\S]+?)\s*$/i.exec(command);
-  if (!m) return command;
+export function unwrapShellCommand(command: string): { name: string; command: string } {
+  const m = /^\s*(?:"([^"]+)"|(\S+))\s+((?:(?:-{1,2}|\/)[A-Za-z][\w-]*\s+)*?)(?:-Command|-c|-lc|\/c)\s+([\s\S]+?)\s*$/i.exec(command);
+  if (!m) return { name: 'Bash', command };
   const exe = (m[1] ?? m[2] ?? '').split(/[\\/]/).pop() ?? '';
-  if (!SHELL_EXE.test(exe)) return command;
-  const body = m[4]!;
-  if (body.length >= 2 && body.startsWith("'") && body.endsWith("'")) return body.slice(1, -1).replace(/'\\''/g, "'");
-  if (body.length >= 2 && body.startsWith('"') && body.endsWith('"')) return body.slice(1, -1).replace(/\\(["\\$`])/g, '$1');
-  return body;
+  if (!SHELL_EXE.test(exe)) return { name: 'Bash', command };
+  const name = /^(pwsh|powershell)/i.test(exe) ? 'PowerShell' : /^cmd/i.test(exe) ? 'Cmd' : 'Bash';
+  let body = m[4]!;
+  if (body.length >= 2 && body.startsWith("'") && body.endsWith("'")) body = body.slice(1, -1).replace(/'\\''/g, "'");
+  else if (body.length >= 2 && body.startsWith('"') && body.endsWith('"')) body = body.slice(1, -1).replace(/\\(["\\$`])/g, '$1');
+  return { name, command: body };
 }
 
-function fileToolShape(changes: Change[]): { name: string; kind: string; input: Json } {
+export function fileToolShape(changes: Change[]): { name: string; kind: string; input: Json } {
   if (changes.length === 1) {
     const c = changes[0]!;
     if (c.kind === 'add') return { name: 'Write', kind: 'edit', input: { file_path: c.path, content: addedContent(c.diff) } };
@@ -107,7 +108,7 @@ function fileToolShape(changes: Change[]): { name: string; kind: string; input: 
   };
 }
 
-function mcpOutput(item: Json): string {
+export function mcpOutput(item: Json): string {
   if (isObj(item.error)) return String(item.error.message ?? '工具调用失败');
   const r = item.result;
   if (!isObj(r)) return '';
@@ -378,9 +379,9 @@ export class CodexTurnTranslator {
       }
       case 'commandExecution': {
         if (!id) return [];
-        const command = typeof item.command === 'string' ? unwrapShellCommand(item.command) : '';
+        const { name, command } = unwrapShellCommand(typeof item.command === 'string' ? item.command : '');
         const cwd = typeof item.cwd === 'string' ? item.cwd : undefined;
-        this.startTool(out, id, { name: 'Bash', title: command, kind: 'execute', rawInput: { command, ...(cwd ? { cwd } : {}) } });
+        this.startTool(out, id, { name, title: command, kind: 'execute', rawInput: { command, ...(cwd ? { cwd } : {}) } });
         if (!completed) return out;
         const code = typeof item.exitCode === 'number' ? item.exitCode : null;
         const declined = item.status === 'declined';

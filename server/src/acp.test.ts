@@ -1388,6 +1388,7 @@ describe('agyAcpFlavor spawnEnv / newSessionParams / PreToolUse hook / compactSe
       // 已有用户 hook 时合并而不是覆盖
       fs.mkdirSync(path.dirname(hooksFile), { recursive: true });
       const userHooks = {
+        cosyeeMain: {},
         'my-custom-hook': {
           PostToolUse: [{ matcher: 'run_command', hooks: [{ type: 'command', command: './lint.sh' }] }],
         },
@@ -1397,6 +1398,7 @@ describe('agyAcpFlavor spawnEnv / newSessionParams / PreToolUse hook / compactSe
       ensureAgyToolGuard(tmp, { nodeBin: 'C:\\Program Files\\nodejs\\node.exe', tools: ['read_file', 'run_command'] });
       expect(fs.existsSync(guardFile)).toBe(true);
       const parsed = JSON.parse(fs.readFileSync(hooksFile, 'utf8'));
+      expect(Object.keys(parsed).indexOf(AGY_TOOL_GUARD_HOOK_NAME)).toBeLessThan(Object.keys(parsed).indexOf('cosyeeMain'));
       expect(parsed['my-custom-hook']).toEqual(userHooks['my-custom-hook']);
       expect(parsed[AGY_TOOL_GUARD_HOOK_NAME]).toEqual({
         PreToolUse: [

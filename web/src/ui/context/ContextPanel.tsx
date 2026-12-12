@@ -22,7 +22,6 @@ import { CountBadge, GhostButton, MeterBar, SettingRow, Switch } from '../panel'
 import { EvolveSection } from '../evolve/EvolveSection';
 import { VideoSection } from '../video/VideoSection';
 import { SpeechSection } from '../speech/SpeechSection';
-import { PromptCountdownSection } from './PromptCountdownSection';
 import { toolInfo } from './toolCatalog';
 import { IDLE_COMPACT_DEFAULT, IDLE_COMPACT_MIN_TOKENS_MAX, IDLE_COMPACT_MIN_TOKENS_MIN, isLockedTool } from '@cosyee/shared';
 import { COSYEE_TOOL_PREFIX, isCosyeeTool } from '../../core/reducer/util';
@@ -37,6 +36,7 @@ import { groupSkillsBySource } from './skillGrouping';
 import './ContextPanel.css';
 
 export interface ContextPanelProps {
+  showClaudeControls?: boolean;
   usage: ContextUsage | null;
   /** 「账号轨迹」小节（这个会话先后由哪些账号执行）；放在用量与花费后面，没有切换过不传 */
   accountTrail?: ReactNode;
@@ -174,7 +174,7 @@ function shallowEqualProps(a: ContextPanelProps, b: ContextPanelProps): boolean 
 }
 
 export const ContextPanel = memo(function ContextPanel({
-  usage: liveUsage, loading, onRefresh, onCompact, onJumpSkill, onOpenSkill, onMcpToggle, mcpBusy = null, tools: liveTools, onToolToggle, onOpenTool, cache: liveCache, turns: liveTurns, toolStats = null, compactDisabled = false, onCompactWindow, onIdleCompact, onCollapse,
+  showClaudeControls = true, usage: liveUsage, loading, onRefresh, onCompact, onJumpSkill, onOpenSkill, onMcpToggle, mcpBusy = null, tools: liveTools, onToolToggle, onOpenTool, cache: liveCache, turns: liveTurns, toolStats = null, compactDisabled = false, onCompactWindow, onIdleCompact, onCollapse,
   compactions: liveCompactions, pricing = BUILTIN_PRICES, subCosts: liveSubCosts = null, sessionUsage: liveSessionUsage = null, cliCost: liveCliCost, model: liveModel, billing = 'api', onJumpTurn, onOpenSubagent, accounts, subagents, toolDraft, evolve, accountTrail, sessionId,
 }: ContextPanelProps) {
   // 切换会话时新会话的上下文要晚到一点：这期间留着上一份（变淡），不闪成空态，也不从 0 重新滚一遍
@@ -367,7 +367,7 @@ export const ContextPanel = memo(function ContextPanel({
             turns={deferredTurns}
             compactions={compactions}
             intro={waking}
-            bar={breakdownBar}
+            bar={showClaudeControls ? breakdownBar : null}
           />
         </section>
 
@@ -506,7 +506,7 @@ export const ContextPanel = memo(function ContextPanel({
           </Fold>
 
           {/* 可展开：MCP（按服务器开关，点名字展开工具） */}
-          <Collapsible
+          {showClaudeControls && <Collapsible
             title="MCP"
             icon="tool-mcp"
             count={servers.length}
@@ -525,7 +525,7 @@ export const ContextPanel = memo(function ContextPanel({
             {servers.map((s) => (
               <McpRow key={s.name} server={s} busy={mcpBusy} onToggle={onMcpToggle} />
             ))}
-          </Collapsible>
+          </Collapsible>}
 
         </div>
 
@@ -542,9 +542,6 @@ export const ContextPanel = memo(function ContextPanel({
 
           {/* 可展开：语音服务、朗读与识别设置（全局，不随会话变） */}
           <SpeechSection />
-
-          {/* 可展开：意图确认卡 / 计划卡倒计时（全局） */}
-          <PromptCountdownSection />
 
           {/* 可展开：内置能力自我优化（全局，不随会话变） */}
           <EvolveSection
@@ -598,16 +595,16 @@ export const ContextPanel = memo(function ContextPanel({
 
       {/* 底部：自动压缩 */}
       <div className="cz-ctx__foot">
-        <IdleCompactRow
+        {showClaudeControls && <IdleCompactRow
           value={usage.idleCompact ?? IDLE_COMPACT_DEFAULT}
           onChange={onIdleCompact}
-        />
-        <CompactWindowRow
+        />}
+        {showClaudeControls && <CompactWindowRow
           until={usage.untilAutocompact}
           value={usage.compactWindow ?? null}
           threshold={usage.autoCompactThreshold}
           onChange={onCompactWindow}
-        />
+        />}
         <GhostButton className="cz-ctx__btn cz-ctx__btn--block" onClick={onCompact} disabled={compactDisabled}>
           <Icon name="compact" size={14} />
           <span>压缩会话</span>

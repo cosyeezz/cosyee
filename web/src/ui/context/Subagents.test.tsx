@@ -136,8 +136,6 @@ describe('子代理 · 原生与委派切换', () => {
     expect(host.querySelector('.cz-sub__desc')).toBeNull();
     expect(host.querySelector('.cz-sub__foot-note')).toBeNull();
     expect(host.querySelector('.cz-sub__acct')?.textContent).toBe('账号：跟随主会话账号');
-    expect(host.textContent).toContain('Agent 工具 开');
-    expect(host.textContent).toContain('委派工具 关');
   });
 
   it('切到委派且 default 为 null 时，自动选 state.accounts 第一个可用账号的类型作为默认路线', () => {
@@ -187,8 +185,6 @@ describe('子代理 · 原生与委派切换', () => {
     expect(banner.textContent).toContain('已退回原生');
     expect(banner.textContent).toContain('还没有选择委派账号');
     expect(host.textContent).toContain('当前没有可用的委派账号');
-    expect(host.textContent).toContain('Agent 工具 开');
-    expect(host.textContent).toContain('委派工具 关');
   });
 
   it('委派整体回落原生时显示 fallbackReason；切回原生保存 mode: native', () => {
@@ -205,8 +201,6 @@ describe('子代理 · 原生与委派切换', () => {
     expect(fold().textContent).toBe('子代理已退回原生 · Sonnet 5.5');
     act(() => fold().click());
     expect(host.querySelector('.cz-sub__banner')?.textContent).toContain('委派工具已在工具面板停用');
-    expect(host.textContent).toContain('Agent 工具 开');
-    expect(host.textContent).toContain('委派工具 关');
 
     act(() => radioBy('原生').click());
     expect(p.onChange).toHaveBeenLastCalledWith(expect.objectContaining({ mode: 'native' }));
@@ -247,9 +241,8 @@ describe('子代理 · 委派默认路线与账号类型选择', () => {
         defaultAccounts: { claude: 'c2', api: 'api-1', agy: 'agy-1' },
       }),
     });
-    expect(host.textContent).toContain('委派工具 开');
-    expect(host.textContent).toContain('Agent 工具 关');
-    expect(host.textContent).toContain('账号失败或同时运行已满时换同类型的其它账号');
+    expect(host.textContent).not.toContain('账号失败或同时运行已满时换同类型的其它账号');
+    expect(host.querySelector('.cz-sub__tools')).toBeNull();
 
     expandCard(0);
     open('默认委派账号类型');
@@ -1051,11 +1044,6 @@ describe('子代理 · 路线备选账号类型', () => {
     expect(lastCfg(p).delegate.agents?.Explore).toEqual({ backend: 'agy', group: 'agy', model: 'neon', effort: 'low' });
   });
 
-  it('默认路线提示说明链式回退与中途失效通知', () => {
-    mount({ state: mkState({ config: cfgWith(base), accounts: accts }) });
-    expect(host.textContent).toContain('按顺序换下一个类型');
-    expect(host.textContent).toContain('任务做到一半账号失效不换类型，会结束并通知主代理');
-  });
 
   it('键盘把手重排把备选换成主类型后，onChange 写出正确的 route 结构且不保留原主路线专属字段', () => {
     const cfg = cfgWith({

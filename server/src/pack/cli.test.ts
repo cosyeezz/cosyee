@@ -76,7 +76,7 @@ describe('包装脚本与插件目录', () => {
     expect(out).toBe(pluginDir);
     const posix = (p: string) => (WIN ? p.replace(/\\/g, '/') : p);
     const wrapper = posix(path.join(pluginDir, 'bin', 'cosyee-offices'));
-    expect(fs.readFileSync(path.join(pluginDir, 'bin', 'cosyee-offices.mjs'), 'utf8')).toBe(packCliSource('offices'));
+    expect(fs.readFileSync(path.join(pluginDir, 'bin', 'cosyee-offices.mjs'), 'utf8')).toBe(packCliSource('offices', posix(defaultAgentApiFile())));
     expect(fs.readFileSync(path.join(pluginDir, 'bin', 'cosyee-offices'), 'utf8')).toBe(
       packWrapperScript({
         nodeBin: posix(process.execPath),
@@ -87,7 +87,7 @@ describe('包装脚本与插件目录', () => {
     );
     expect(JSON.parse(fs.readFileSync(path.join(pluginDir, '.claude-plugin', 'plugin.json'), 'utf8')).name).toBe('cosyee');
     const skill = fs.readFileSync(path.join(pluginDir, 'skills', 'offices', 'SKILL.md'), 'utf8');
-    expect(skill).toContain(`运行 '${wrapper}' doctor`);
+    expect(skill).toContain(`运行 node "${wrapper}.mjs" doctor`);
     expect(skill).toContain(`子 skill 在 ${posix(path.join(pluginDir, 'packs', 'offices'))}/docx；附加`);
     expect(skill).toContain('复盘段落');
     expect(fs.readFileSync(path.join(pluginDir, 'skills', 'offices', 'references', 'a.md'), 'utf8')).toContain(wrapper);

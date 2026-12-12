@@ -390,7 +390,8 @@ export class CosyeeMcp {
     const name = String(params.name);
     const a: Json = params.arguments && typeof params.arguments === 'object' ? params.arguments : {};
     const meta: Json = params._meta && typeof params._meta === 'object' ? params._meta : {};
-    const toolUseId = typeof meta['claudecode/toolUseId'] === 'string' ? meta['claudecode/toolUseId'] : '';
+    const toolUseId = typeof meta['claudecode/toolUseId'] === 'string' ? meta['claudecode/toolUseId']
+      : typeof meta['cosyee/toolUseId'] === 'string' ? meta['cosyee/toolUseId'] : '';
     const extraTool = this.extra.find((e) => e.def?.name === name);
     if (extraTool) {
       try {
@@ -411,4 +412,20 @@ export class CosyeeMcp {
       if (this.inflight.get(key) === ctl) this.inflight.delete(key);
     }
   }
+}
+
+/** 仅供外部引擎注册。旧会话迟到的清理不能撤销新实例。 */
+const sessionHandlers = new Map<string, CosyeeMcp>();
+
+export function registerSessionMcp(sessionId: string, handler: CosyeeMcp): () => void {
+  sessionHandlers.set(sessionId, handler);
+  return () => {
+    if (sessionHandlers.get(sessionId) !== handler) return;
+    sessionHandlers.delete(sessionId);
+    handler.abortAll();
+  };
+}
+
+export function mcpForSession(sessionId: string): CosyeeMcp | undefined {
+  return sessionHandlers.get(sessionId);
 }

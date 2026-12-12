@@ -66,22 +66,16 @@ export interface SubagentsProps {
 interface ModeMeta {
   label: string;
   desc: string;
-  agentToolOn: boolean;
-  delegateToolOn: boolean;
 }
 
 const MODE_META: Record<SubagentMode, ModeMeta> = {
   native: {
     label: '原生',
     desc: '使用 Claude 自带的 Agent 工具派发子代理。',
-    agentToolOn: true,
-    delegateToolOn: false,
   },
   delegate: {
     label: '委派',
     desc: '通过自定义委派工具派发子代理，可按代理类型分别指定账号类型与模型。',
-    agentToolOn: false,
-    delegateToolOn: true,
   },
 };
 
@@ -591,7 +585,6 @@ export const Subagents = memo(function Subagents({
         ? `默认路线不可用 · ${defaultSummary.groupLabel}`
         : delegateExtraParts.join(' · ');
 
-  const effMeta = MODE_META[effective];
   const fallbackText =
     state.fallbackReason
     || (accounts.length === 0 ? '暂无可用委派账号' : '默认路线不可用');
@@ -803,20 +796,6 @@ export const Subagents = memo(function Subagents({
             style={{ '--sub-dir': dirRef.current } as React.CSSProperties}
           >
             <div className={`cz-sub__card${fallback ? ' is-dim' : ''}`}>
-              <div className="cz-sub__tools" aria-label="工具状态">
-                {/* 工具开关按实际生效的模式显示：退回原生时这里要和提示条一致 */}
-                <span className={`cz-sub__pill${effMeta.agentToolOn ? ' is-on' : ' is-off'}`}>
-                  <span className="cz-sub__dot" aria-hidden="true" />
-                  Agent 工具{' '}
-                  <span className="cz-sub__pill-state">{effMeta.agentToolOn ? '开' : '关'}</span>
-                </span>
-                <span className={`cz-sub__pill${effMeta.delegateToolOn ? ' is-on' : ' is-off'}`}>
-                  <span className="cz-sub__dot" aria-hidden="true" />
-                  委派工具{' '}
-                  <span className="cz-sub__pill-state">{effMeta.delegateToolOn ? '开' : '关'}</span>
-                </span>
-              </div>
-
               {config.mode === 'native' && (
                 <>
                   <div className="cz-sub__acct">
@@ -884,7 +863,6 @@ export const Subagents = memo(function Subagents({
                           />
                         </div>
                       )}
-                      <p className="cz-sub__route-hint">卡片从上到下是优先级，拖动把手调整顺序。账号失败或同时运行已满时换同类型的其它账号（每个账号的上限在账号管理里设置）；整个类型都不可用再按顺序换下一个类型。任务做到一半账号失效不换类型，会结束并通知主代理。</p>
                     </>
                   )}
                 </div>

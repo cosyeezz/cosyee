@@ -194,3 +194,29 @@ func TestGenerateOverlayAndVerify(t *testing.T) {
 	}
 	t.Logf("overlay tests output:\n%s", out.String())
 }
+
+func TestRewriteEndpoints(t *testing.T) {
+	const src = `package magicsock
+func other() { netmon.LocalAddresses() }
+func (c *Conn) determineEndpoints(ctx context.Context) ([]tailcfg.Endpoint, error) {
+	ips, loopback, err := netmon.LocalAddresses()
+	return nil, err
+}`
+	got, err := rewriteEndpoints("magicsock.go", []byte(src))
+	if err != nil || string(got) != strings.Replace(src, ":= netmon.LocalAddresses()", ":= netmon.CosyeeLocalAddresses()", 1) {
+		t.Fatalf("rewriteEndpoints: %v\n%s", err, got)
+	}
+	for _, change := range [][2]string{
+		{"determineEndpoints", "otherMethod"},
+		{"*Conn", "*Other"},
+		{"context.Context", "int"},
+		{"[]tailcfg.Endpoint", "[]string"},
+		{":= netmon.LocalAddresses()", ":= netmon.LocalAddresses(ctx)"},
+		{"return nil", "netmon.LocalAddresses(); return nil"},
+	} {
+		bad := strings.Replace(src, change[0], change[1], 1)
+		if _, err := rewriteEndpoints("magicsock.go", []byte(bad)); err == nil {
+			t.Errorf("accepted changed hook: %v", change)
+		}
+	}
+}

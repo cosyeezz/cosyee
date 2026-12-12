@@ -19,7 +19,7 @@ paths:
   - web/src/ui/flow/flowContext.ts
   - web/src/ui/composer/DecisionStrip.tsx
   - web/src/core/decisions.ts
-  - web/src/ui/context/PromptCountdownSection.tsx
+  - server/src/engine/kit/core.ts
   - web/src/app/MainApp.tsx
 ---
 
@@ -27,7 +27,8 @@ paths:
 
 主会话内置 MCP（`cosyee`）新增 `confirm_intent` / `record_decision` 两个常驻工具，同时为计划卡（`ExitPlanMode`）增加倒计时自动批准；进入计划模式不再确认，直接进入：
 
-- **倒计时设置（`shared/src/protocol.ts` / `workspaces.ts` / `http.ts`）**：`PromptCountdownSettings { intentSeconds, planSeconds }` 默认 60 / 180，允许 10–1800 整数或 0（不倒计时），经 `Bootstrap.promptCountdown` 下发、`GET/POST /api/prompt-countdown` 读写，变更广播 `{ t: 'promptCountdown', value }`。
+- **倒计时设置（`shared/src/protocol.ts` / `workspaces.ts` / `http.ts`）**：`PromptCountdownSettings { intentSeconds, planSeconds }` 默认 60 / 180，允许 10–1800 整数或 0（不倒计时），经 `Bootstrap.promptCountdown` 下发、`GET/POST /api/prompt-countdown` 读写，变更广播 `{ t: 'promptCountdown', value }`。设置页已无此项，只在 `PromptBar` 上改。
+- **当前卡重新计时（`prompt.retime`）**：`ClientMsg` `{ t: 'prompt.retime', sessionId, id, seconds }` → `manager` 转 `retimePrompt(id, seconds)`（`runner.ts` 与 `engine/kit/core.ts` 同语义）：仅待处理 intent / 非 stale plan，seconds 为 0 或 10–1800 整数；清手动暂停、保留卡内 hold，按新秒数从头计时，0 即停表。到期回调抽成 `intentExpire` / `planExpire`，因为原本 0 秒的卡没有 countdown entry，retime 时要能重建 onExpire。
 - **意图确认（`confirm_intent`）**：runner extra 工具调用后生成 `PendingPrompt`（`kind: 'intent'`，仅内存不落 `PromptStore`）并挂起等待；支持 `PromptReply`（`intentConfirm` / `intentCorrect`）、`ClientMsg` `{ t: 'prompt.hold', sessionId, id, hold, manual? }` 暂停/恢复倒计时（`holdPrompt` 将停表原因拆为 `cardHeld` 与 `paused` 两路，任一为真即停表，非 `manual` 的 `hold=false` 不清除手动暂停；停表时 `PendingPrompt` 带 `paused` / `remainingMs` 以跨刷新/多端保持）、到点自动 `timeout`、中断/退出/shutdown 自动 `cancelled`。`corrected` 不再自动向 `DecisionStore` 记原话。
 - **纪要（`record_decision` / `DecisionStore`）**：落盘于 `<stateDir>/decisions/<sessionId>.md`（每条一行 `- 文本`，原子写，单条 ≤1000 字，每会话上限 200 条；旧 `.json` 只读兼容，过滤被 `replaces` 指到的条目，首次写入写 `.md` 并删 `.json`）；类型精简为 `Decision { text, at }`。工具参数 `text`（批量追加，一行一条，复用 `parseDecisionsMarkdown`，整批校验不过不写）/ `all`（整份替换，空串清空）互斥，返回 `已记录 N 条。接着写回复，不必提及记录。` / `已整理为 N 条。`；REST 仅保留 `GET /api/sessions/:id/decisions`（变更广播 `{ t: 'decisions', sessionId, items }`）；`onCompactHook`（`delegate-compact`）通过 `renderDecisions(items)` 将列表重注入压缩后上下文（标题【纪要】），交接新建会话时通过 `DecisionStore.copy` 复制并按 `renderDecisions(items, 'handoff')` 经 `pendingNote` 注入首轮；压缩前清单（`compactChecklist.ts`）与交接指令（`buildHandoffInstruction`）均会附上当前纪要供模型整理。
 - **计划卡倒计时与 EnterPlanMode 直接进入**：`onCanUseTool` 处理 `ExitPlanMode` 且 `planSeconds > 0` 时附带 `seconds / deadline / held`，到点自动走 `runner.reply(id, { kind: 'approve' })` 并触发 `onPlanAutoApproved`（向 `PlanRecord` / `PlanBrief` 写入 `auto: true` 区分超时自动批准与手动批准）+ `onMode('auto')`；进入计划模式不再确认，`onCanUseTool` 处理 `EnterPlanMode` 时直接 `allow` 并 `enterPlanMode()`。
@@ -37,4 +38,4 @@ paths:
   - 操作条与弹窗卡（`web/src/ui/prompt/PromptBar.tsx` / `PromptPanel.tsx`）：`PromptBar` 位于输入框上方，带 2px 顶边进度线、可点定位流内块的倒计时标签、手动暂停/继续按钮（发 `prompt.hold { manual: true }`）、主按钮（「对，继续」/「批准并执行」），计划另有「选择账号 ▾」/「新会话执行」（窄容器 `<600px` 分两行并将「选择账号」收进 `DropdownMenu`「更多」），重启前未确认的 `stale` 计划不显示进度线和暂停；`PromptPanel` 仅渲染 `question` / `compact`；`Composer` 已去掉 `planReview` 流光与光晕。
   - 暂停倒计时：`intent` / `plan` 在输入框打字不再暂停倒计时（`wantPromptAutoHold` 仅看 `PromptBar` 的 `onCardHold`），`compact` 仍随输入框有字暂停；输入框发送在队首为 `intent` / `plan` 时仍转 `intentCorrect` / `revise`。
   - 纪要横条（`web/src/ui/composer/DecisionStrip.tsx`）：输入框上方只读展示（已移除右侧上下文面板 `DecisionsSection`）；胶囊显示序号 + 第一句（`decisionTitle`，截到首句标点或换行，最多 40 字），点开浮层以 Markdown 展示全文与时间，底部「纠正」按钮通过 `MainApp` 的 `onReply('纪要：' + text, '')` 放进引用并聚焦输入框。
-  - 倒计时设置（`web/src/ui/context/PromptCountdownSection.tsx`）：「全局设置」组「确认倒计时」，意图确认 / 计划批准两行秒数，0 表示不倒计时。
+  - 倒计时时长（`PromptBar` 的 `.cz-prompt-bar__span` 下拉，stale 卡不显示）：预设 不自动 / 30 秒 / 1、2、3、5、10 分钟，当前值不在预设里时补一项；选中后 `MainApp.onPromptRetime` 先 `api.setPromptCountdown` 存全局（intent→`intentSeconds`，plan→`planSeconds`），成功再发 `prompt.retime` 让当前卡生效。原设置页「确认倒计时」（`PromptCountdownSection`）已删除。

@@ -1,4 +1,5 @@
 // HTTP 路由：REST + 静态托管。鉴权 / Origin / Host 校验在这里统一做。
+import { handoffPrefKey } from '@cosyee/shared';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -25,7 +26,8 @@ import { DEFAULT_CODEBUDDY_MODEL_MAP } from './codebuddy/anthropic.js';
 import { newGatewayKey, type GatewayKeyStore } from './codebuddy/keys.js';
 import { buildAccountUsageSegments, type LedgerService } from './ledger/service.js';
 import { browseDir, statFolder, statPicked } from './browse.js';
-import { validateConfig } from './claude/runner.js';
+import { isEngineId } from './engine/sessionEngines.js';
+import { validateEngineConfig } from './engine/validate.js';
 import type { Manager } from './claude/manager.js';
 import { runSnippet } from './exec.js';
 import { openDownload, openRaw, previewFile, resolveForAction } from './files.js';
@@ -414,14 +416,15 @@ export function fromLocal(req: IncomingMessage): boolean {
 }
 
 /** 交接设置里的一组（账号 / 模型 / 思考程度）：不合法抛 400 */
-function parseHandoffChoice(v: unknown, name: string): HandoffChoice {
+function parseHandoffChoice(v: unknown, name: string, engine: import('./engine/types.js').EngineId = 'claude'): HandoffChoice {
   const o = v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
   if (!o) throw new HttpError(400, `${name} 不合法`);
   if (typeof o.account !== 'string' || !o.account) throw new HttpError(400, `${name}.account 不合法`);
   if (typeof o.model !== 'string' || !o.model) throw new HttpError(400, `${name}.model 不合法`);
   if (o.effort !== undefined && typeof o.effort !== 'string') throw new HttpError(400, `${name}.effort 不合法`);
   try {
-    validateConfig({ model: o.model, effort: (o.effort ?? 'medium') as Effort });
+    // agy 模型按账号变化，这里只校验形状；实际交接时按目标账号的动态列表再校验。
+    validateEngineConfig(engine, { model: o.model, effort: (o.effort ?? 'medium') as Effort });
   } catch (e) {
     throw new HttpError(400, e instanceof Error ? e.message : String(e));
   }
@@ -915,6 +918,10 @@ export function createHandler(deps: HttpDeps) {
     if (method === 'GET' && (m = /^\/api\/mail\/digests\/([^/]+)$/.exec(p))) {
       const id = decodeURIComponent(m[1]!);
       return sendJson(res, 200, svc.getDigest(id));
+    }
+    if (method === 'POST' && (m = /^\/api\/mail\/messages\/([^/]+)\/retriage$/.exec(p))) {
+      svc.retriage(decodeURIComponent(m[1]!));
+      return sendJson(res, 200, { ok: true });
     }
     if (method === 'POST' && (m = /^\/api\/mail\/messages\/([^/]+)\/seen$/.exec(p))) {
       const id = decodeURIComponent(m[1]!);
@@ -2886,6 +2893,7 @@ export function createHandler(deps: HttpDeps) {
         supportsMixedPick: supportsMixed,
         defaults: deps.store.state.defaults ?? { model: 'sonnet', effort: 'medium' },
         accountConfigs: deps.store.state.accountConfigs ?? {},
+        engineConfigs: deps.store.state.engineConfigs ?? {},
         lastDraftAccount: deps.store.state.lastDraftAccount ?? null,
         remote: !fromLocal(req),
         httpsUrl: deps.httpsUrl?.() ?? null,
@@ -3142,6 +3150,25 @@ export function createHandler(deps: HttpDeps) {
       return sendJson(res, 200, { ok: true });
     }
 
+    if (method === 'GET' && p === '/api/engines') {
+      return sendJson(res, 200, await deps.manager.engineList(q.get('account') ?? undefined, q.get('refresh') === '1'));
+    }
+    if (method === 'POST' && p === '/api/sessions') {
+      const body = await readJson(req);
+      const cwd = needCwd(body.cwd);
+      const sessionId = randomUUID();
+      const engine = body.engine ?? body.config?.engine ?? 'claude';
+      const defaults = deps.store.state.engineConfigs?.[engine + ':' + (body.account ?? '')] ?? deps.store.state.engineConfigs?.[engine + ':'];
+      const config = { ...(engine === 'claude' ? deps.store.state.defaults : defaults), ...(body.config ?? {}), engine };
+      try {
+        if (config.engine === 'codex') await deps.manager.validateEngineModels('codex', [{ account: body.account, model: config.model }]);
+        if (config.engine === 'pi') await deps.manager.engineList(body.account);
+        deps.manager.createDraft(sessionId, cwd, config, body.account);
+      } catch (e) {
+        throw new HttpError(400, e instanceof Error ? e.message : String(e));
+      }
+      return sendJson(res, 200, { sessionId, cwd, config });
+    }
     if (method === 'GET' && p === '/api/sessions') return sendJson(res, 200, await deps.sessions.list(needCwd(q.get('cwd'))));
 
     if (method === 'GET' && (m = /^\/api\/sessions\/([^/]+)\/history$/.exec(p))) {
@@ -3218,7 +3245,7 @@ export function createHandler(deps: HttpDeps) {
       if (account === undefined) throw new HttpError(400, 'account 不合法');
       const ctx = await deps.manager.setDraftAccount(id, body.cwd, account);
       // 记住上次新会话选的账号（清掉选择 = 下次回落新会话默认账号）
-      deps.store.setLastDraftAccount(account);
+      if ((deps.manager.engineIdOf?.(id) ?? 'claude') === 'claude') deps.store.setLastDraftAccount(account);
       return sendJson(res, 200, ctx);
     }
 
@@ -3235,7 +3262,10 @@ export function createHandler(deps: HttpDeps) {
       if (body.model !== undefined || body.effort !== undefined) {
         // 只给 effort 不给 model 时按会话当前模型校验强度（不允许空强度字符串）
         try {
-          validateConfig({ model: body.model ?? 'sonnet', effort: body.effort ?? 'medium' });
+          // 按会话绑定的引擎校验（无绑定 = claude，行为同原 validateConfig）
+          const engine = deps.manager.engineIdOf(id);
+          if (body.model && engine !== 'claude') await deps.manager.validateEngineModels(engine, [{ account: body.account, model: body.model }]);
+          validateEngineConfig(engine, { model: body.model ?? 'sonnet', effort: body.effort ?? 'medium' });
         } catch (e) {
           throw new HttpError(400, e instanceof Error ? e.message : String(e));
         }
@@ -3294,13 +3324,16 @@ export function createHandler(deps: HttpDeps) {
     // 保存某原账号的交接设置（停止提示条「设置」：只保存，到点交接时使用，不立即执行）
     if (method === 'PUT' && (m = /^\/api\/handoff-prefs\/([^/]+)$/.exec(p))) {
       const account = decodeURIComponent(m[1]!);
-      const known = (aid: string) => aid === 'default' || deps.store.state.accounts.list.some((a) => a.id === aid);
-      if (!known(account)) throw new HttpError(400, '账号不存在');
       const body = await readJson(req);
-      const organize = parseHandoffChoice(body.organize, 'organize');
-      const target = parseHandoffChoice(body.target, 'target');
-      if (!known(organize.account) || !known(target.account)) throw new HttpError(400, '账号不存在');
-      deps.store.setHandoffPref(account, { organize, target });
+      const engine = body.engine ?? 'claude';
+      if (!isEngineId(engine)) throw new HttpError(400, 'engine 不合法');
+      const organize = parseHandoffChoice(body.organize, 'organize', engine);
+      const target = parseHandoffChoice(body.target, 'target', engine);
+      const accounts = engine === 'claude' ? deps.store.state.accounts : deps.store.state[`${engine}Accounts` as const];
+      const known = (aid: string) => aid === 'default' || accounts.list.some(a => a.id === aid);
+      if (![account, organize.account, target.account].every(known)) throw new HttpError(400, '账号不存在');
+      await deps.manager.validateEngineModels(engine, [organize, target]);
+      deps.store.setHandoffPref(handoffPrefKey(engine, account), { organize, target });
       return sendJson(res, 200, { ok: true });
     }
 
@@ -3310,8 +3343,9 @@ export function createHandler(deps: HttpDeps) {
       if (!isSafe(id)) throw new HttpError(400, '会话 id 不合法');
       if (!deps.accounts) throw new HttpError(404, '未找到');
       const body = await readJson(req);
-      const organize = parseHandoffChoice(body.organize, 'organize');
-      const target = parseHandoffChoice(body.target, 'target');
+      const organize = parseHandoffChoice(body.organize, 'organize', deps.manager.engineIdOf?.(id));
+      const target = parseHandoffChoice(body.target, 'target', deps.manager.engineIdOf?.(id));
+      await deps.manager.validateEngineModels(deps.manager.engineIdOf(id), [organize, target]);
       const r = await deps.manager.handoffSession(id, { organize, target });
       if (!r.ok) return sendJson(res, r.code, { error: r.error });
       deps.manager.notifySidebar();
@@ -3339,6 +3373,13 @@ export function createHandler(deps: HttpDeps) {
       return sendJson(res, 200, { ok: true });
     }
 
+    if (method === 'POST' && (m = /^\/api\/sessions\/([^/]+)\/rewind$/.exec(p))) {
+      const id = decodeURIComponent(m[1]!);
+      const body = await readJson(req);
+      if (!isSafe(id) || typeof body.targetId !== 'string' || !isSafe(body.targetId)) throw new HttpError(400, '会话或消息 id 不合法');
+      const result = await deps.manager.rewindSession(id, needCwd(body.cwd), body.targetId, body.config);
+      return sendJson(res, 200, result);
+    }
     if (method === 'POST' && (m = /^\/api\/sessions\/([^/]+)\/fork$/.exec(p))) {
       const body = await readJson(req);
       const id = decodeURIComponent(m[1]!);
@@ -3466,8 +3507,11 @@ export function createHandler(deps: HttpDeps) {
     if (method === 'POST' && p === '/api/defaults') {
       const body = await readJson(req);
       const c = { model: body.model, effort: body.effort };
+      const engine = body.engine ?? 'claude';
       try {
-        validateConfig(c);
+        if (!isEngineId(engine)) throw new Error('engine 不合法');
+        validateEngineConfig(engine, c);
+        if (engine !== 'claude') await deps.manager.validateEngineModels(engine, [{ account: body.account, model: c.model }]);
       } catch (e) {
         throw new HttpError(400, e instanceof Error ? e.message : String(e));
       }
@@ -3476,7 +3520,8 @@ export function createHandler(deps: HttpDeps) {
       if (account !== undefined && account !== null && (typeof account !== 'string' || !(account === 'default' || ACCOUNT_ID_RE.test(account)))) {
         throw new HttpError(400, 'account 不合法');
       }
-      deps.store.rememberModelChoice(c, account || undefined);
+      if (engine === 'claude') deps.store.rememberModelChoice(c, account || undefined);
+      else deps.store.rememberEngineChoice(engine, c, account || undefined);
       return sendJson(res, 200, { ok: true });
     }
 
@@ -4349,6 +4394,25 @@ export function createHandler(deps: HttpDeps) {
       const bindHost = deps.host ?? '127.0.0.1';
       const url = new URL(req.url ?? '/', `http://127.0.0.1:${port}`);
       perfPath = url.pathname;
+      if (url.pathname.startsWith('/.well-known/oauth-protected-resource')) {
+        perfPath = '/.well-known/oauth-protected-resource';
+        return sendJson(res, 404, {});
+      }
+      if (url.pathname.startsWith('/mcp/engine/')) {
+        perfPath = '/mcp/engine/:token';
+        if (!hostAllowed(req.headers.host, port, bindHost) || !originAllowed(req.headers.origin, port, bindHost)) {
+          throw new HttpError(403, 'Host 或 Origin 不允许');
+        }
+        if (req.method !== 'POST') return sendJson(res, 405, {});
+        const { engineRpc } = await import('./engine/kit/mcpBridge.js');
+        const reply = await engineRpc(url.pathname.slice('/mcp/engine/'.length), () => readJson(req));
+        if (reply.status === 202) {
+          res.writeHead(202);
+          res.end();
+          return;
+        }
+        return sendJson(res, reply.status, reply.body);
+      }
       // 浏览器登录：GET /?token=<t>（或 /auth?token=<t>）校验通过后写 cookie 并 302 到去掉查询参数的地址。
       // Host 校验仍然先做；令牌错误一律 403，不区分原因。
       if (deps.authToken && req.method === 'GET' && (url.pathname === '/' || url.pathname === '/auth') && url.searchParams.has('token')) {

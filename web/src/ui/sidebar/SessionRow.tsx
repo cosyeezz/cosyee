@@ -8,7 +8,7 @@ import { rowAccountText, sessionRowMenu, type RowAccountMenu } from './SessionRo
 import { Icon } from '../icons/Icon';
 import { formatLastActive } from './formatTime';
 import { PlanMark } from './PlanMark';
-import { useSessionCard, useSessionCardTarget, type SessionCardTarget } from './SessionCard';
+import { ENGINE_LABEL, useSessionCard, useSessionCardTarget, type SessionCardTarget } from './SessionCard';
 import { displayTitle, type DeletePreview } from './sidebarUtil';
 import { machineLabel, useLocalMachine } from '../../core/localMachine';
 
@@ -79,7 +79,8 @@ export const SessionRow = memo(function SessionRow({
     plan: s.plan,
     persistent: s.persistent,
     workspaceLabel,
-  }), [s.id, s.cwd, s.title, s.lastActiveAt, s.dot, s.pinned, s.account, account, s.config, s.lastModel, s.plan, s.persistent, workspaceLabel]);
+    engine: s.engine,
+  }), [s.id, s.cwd, s.title, s.lastActiveAt, s.dot, s.pinned, s.account, account, s.config, s.lastModel, s.plan, s.persistent, workspaceLabel, s.engine]);
   // 菜单开着时不弹悬浮卡，免得盖住菜单
   const cardProps = useSessionCardTarget(menu ? null : target);
 
@@ -121,6 +122,10 @@ export const SessionRow = memo(function SessionRow({
             )}
             {s.plan && <PlanMark status={s.plan.status} className="cz-sidebar__plan" />}
             <span className="cz-sidebar__row-title">{displayTitle(s.title)}</span>
+            {/* 非 Claude 引擎的会话在标题尾部标出引擎名 */}
+            {s.engine && s.engine !== 'claude' && (
+              <span className="ui-badge cz-sidebar__engine">{ENGINE_LABEL[s.engine]}</span>
+            )}
           </span>
           {sub && <span className="cz-sidebar__row-sub">{sub}</span>}
         </span>

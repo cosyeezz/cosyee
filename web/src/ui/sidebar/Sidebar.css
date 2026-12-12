@@ -1511,3 +1511,12 @@ html.cz-browser-docked .ui-dialog__scrim { right: var(--cz-browser-w, 0px); }
 .cz-sidebar__auto { padding: 2px 10px 6px; }
 .cz-sidebar__auto-row { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--cz-text-dim, inherit); cursor: pointer; user-select: none; }
 .cz-sidebar__auto-row input { margin: 0; cursor: pointer; }
+
+/* 非 Claude 会话的引擎标签：缩小的中性 badge，不撑高行 */
+.cz-sidebar__engine {
+  flex: none;
+  --ui-badge-fs: var(--fs-2xs);
+  padding: 0 5px;
+  line-height: 1.5;
+  color: var(--text-3);
+}

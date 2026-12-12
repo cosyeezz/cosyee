@@ -87,6 +87,9 @@ function runBangCommand(cmd: string, cwd: string, timeout: number): string {
     return (r.stdout ?? '').replace(/\r\n/g, '\n').replace(/\n+$/, '');
   };
   try {
+    if (cmd.startsWith('node "')) {
+      return formatOut(spawnSync('node', splitCmdArgs(cmd).slice(1), { cwd, encoding: 'utf8', timeout, windowsHide: true }));
+    }
     if (process.platform === 'win32') {
       const bash = findGitBashSync();
       if (bash) {
@@ -133,7 +136,7 @@ export function expandBangLines(body: string, o: { cwd: string; allow: RegExp; t
 function helloAllowRegex(pluginDir: string): RegExp {
   const wrapper = helloWrapperPath(pluginDir).replace(/\\/g, '/');
   const escaped = wrapper.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return new RegExp(`^${escaped}(?:\\s|$)`);
+  return new RegExp(`^(?:node "${escaped}\\.mjs"|${escaped}|'${escaped}')(?:\\s|$)`);
 }
 
 function readBuiltinSkill(name: string, pluginDir: string, cwd: string): MentionedSkill | null {

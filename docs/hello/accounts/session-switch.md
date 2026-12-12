@@ -18,11 +18,15 @@ paths:
   - web/src/ui/sidebar/SessionRowMenu.tsx
   - web/src/ui/prompt/PromptPanel.tsx
   - web/src/ui/composer/DraftAccountPicker.tsx
+  - web/src/ui/composer/DraftEnginePicker.tsx
+  - web/src/app/useEngineData.ts
   - web/src/app/useDraftModelMemory.ts
   - web/src/app/MainApp.tsx
 ---
 
 ## 概要
+
+- [Agy / Pi 主会话账号](engine.md)由 SessionEngines 绑定，模型偏好按引擎和账号读取（server/src/claude/manager.ts:3664、server/src/http.ts:3134）。[草稿选择](../engine/frontend.md)默认 Claude（web/src/app/MainApp.tsx:464）。以下为 Claude 账号流程。
 
 - 账号模型：只有并行语义。每个会话绑定一个账号 `state.accounts.sessions[sid]`；`Accounts.resolve(sid)` = 绑定账号（存在、目录在、未停用、已登录）否则回落全局默认账号 `active`（新会话默认账号；`default` 不可见时回落第一个已登录未停用账号）。没有切换模式，会话级 pin / once 也取消。`Accounts.bind / unbind / boundAccount` 管绑定。移除 Claude 族账号（含隐藏本机 `default`）时保留会话绑定，让 `SessionSummary.accountMissing` 为 `true`（`account` 保留原 id，`workspaces.ts` sanitize 也不清理已移除账号的绑定）。
 - 新会话默认账号：`Accounts.setDefaultAccount(id)`（原 switchTo）只写 `active`、`setActiveConfigDir`、`notify:'refresh'`，不停任何进程、不打断会话、不整页刷新；已是默认账号什么都不做，停用 / 未登录 / 目录没了抛 400 / 410。

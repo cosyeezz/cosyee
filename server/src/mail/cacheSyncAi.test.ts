@@ -583,6 +583,62 @@ describe('MailAi 解析、本地验证码规则、通知去重与 24 小时规�
     expect(extractLocalCodes('客服回访', '如有任何问题请致电客服电话 400-800-1234 或手机 138-1234-5678。')).toEqual([]);
   });
 
+  it('失败与单封缺失均保留本地验证码，手动和设置变更可恢复整理', async () => {
+    const cache = new MailCache(':memory:');
+    const runModel = vi.fn(async () => '[]');
+    const onProcessed = vi.fn();
+    const ai = new MailAi({ cache, getConfig: () => svc.getSettings().ai, runModel, onProcessed });
+    const svc: MailService = new MailService({
+      dataDir: tmpDir, cache, ai, sync: null,
+      resolveProxy: async () => undefined,
+      factory: () => new MockSyncImapClient({ uidValidity: 1n, messages: [] }),
+    });
+    try {
+      const acc = await svc.createAccount({ email: 'retry@test.com', host: 'imap.test', port: 993, secure: true, password: 'p' });
+      const id = encodeMessageId(acc.id, '1', 1);
+      const now = Date.now();
+      cache.upsertMessages([{
+        id, accountId: acc.id, uid: 1, uidValidity: '1', subject: '登录验证码', from: null,
+        date: now, seen: true, flagged: false, size: 100, hasAttachments: false,
+      }]);
+      const body = { id, accountId: acc.id, html: '', text: '验证码 123456', to: [], cc: [], attachments: [], fetchedAt: now };
+      cache.putBody(body);
+      runModel.mockRejectedValueOnce(new Error('未登录'));
+      await ai.processMessages([id]);
+      const fields = { aiError: '未登录', localCodes: [{ value: '123456' }] };
+      expect(cache.listMessages({ accountIds: [acc.id], limit: 10 }).items[0]).toMatchObject(fields);
+      expect(await svc.readMessage(id)).toMatchObject(fields);
+      cache.putBody({ ...body, text: '验证码 654321' });
+      await ai.processMessages([id]);
+      expect(cache.getMessage(id)).toMatchObject({ aiAttempts: 2, aiAt: null, localCodes: [{ value: '654321' }] });
+      expect(cache.listPendingAi()).toHaveLength(0);
+      svc.retriage(id);
+      expect(cache.getMessage(id)).toMatchObject({ aiAttempts: 0, aiErr: null });
+      await ai.flush();
+      expect(cache.getMessage(id)?.aiAttempts).toBe(1);
+      const route = { backend: 'dsh', group: 'dsh', model: 'deepseek', effort: null } satisfies MailAiRoute;
+      svc.updateSettings({ ai: { route } });
+      await ai.flush();
+      expect(cache.getMessage(id)?.aiAttempts).toBe(1);
+      svc.updateSettings({ ai: { route } });
+      await ai.flush();
+      expect(runModel).toHaveBeenCalledTimes(4);
+      svc.updateSettings({ ai: { enabled: false } });
+      expect(cache.getMessage(id)?.aiAttempts).toBe(0);
+      expect(runModel).toHaveBeenCalledTimes(4);
+      runModel.mockResolvedValue(JSON.stringify([{ id, category: 'code', summary: '验证', importance: 2 }]));
+      svc.updateSettings({ ai: { enabled: true } });
+      await ai.flush();
+      expect(onProcessed).toHaveBeenCalledWith(acc.id);
+      const message = await svc.readMessage(id);
+      expect(message.ai?.codes[0]?.value).toBe('654321');
+      expect(message.aiError).toBeUndefined();
+      expect(message.localCodes).toBeUndefined();
+    } finally {
+      await svc.stop();
+    }
+  });
+
   it('通知去重、24 小时规则、验证码过期过滤、模型关闭兜底与失败仅重试一次', async () => {
     const cache = new MailCache(':memory:');
     const nowMs = Date.UTC(2026, 11, 10, 12, 0, 0);

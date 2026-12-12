@@ -88,7 +88,10 @@ describe('resolveDelegateSkills', () => {
   });
 
   it('内置 skill 读取时在 cwd 下展开匹配 hello 包装路径的 !`…` 行，其它 !`…` 保留原样', () => {
-    ensureHelloPlugin({ pluginDir, assetsRoot: null });
+    const legacyDir = pluginDir;
+    ensureHelloPlugin({ pluginDir: legacyDir, assetsRoot: null, agentApiFile: null });
+    pluginDir = path.join(tmp, 'plugin with spaces');
+    ensureHelloPlugin({ pluginDir, assetsRoot: null, agentApiFile: null });
     writeFile(path.join(cwd, 'docs', 'hello', 'index.md'), '- auth：认证与会话入口\n');
     const r = resolveDelegateSkills(['cosyee:hello'], { configDir, cwd, pluginDir });
     expect(r.unknown).toEqual([]);
@@ -97,14 +100,20 @@ describe('resolveDelegateSkills', () => {
     expect(body).toContain('- auth：认证与会话入口');
     expect(body).not.toContain('!`');
 
+    const legacy = helloWrapperPath(legacyDir).replace(/\\/g, '/');
+    writeFile(path.join(legacyDir, 'skills', 'custom', 'SKILL.md'), md(`!\`${legacy} root\``));
+    const old = resolveDelegateSkills(['cosyee:custom'], { configDir, cwd, pluginDir: legacyDir });
+    expect(old.skills[0]!.body).toContain('- auth：认证与会话入口');
+
     // 其它内置 skill 里不匹配 hello 包装的 !`…` 原样保留，匹配的会被展开
     const wrapper = helloWrapperPath(pluginDir).replace(/\\/g, '/');
     writeFile(
       path.join(pluginDir, 'skills', 'custom', 'SKILL.md'),
-      md(`head\n!\`${wrapper} root\`\n!\`echo keep-me\`\ntail`),
+      md(`head\n!\`node "${wrapper}.mjs" root\`\n!\`node "${wrapper}.mjs.bak" root\`\n!\`echo keep-me\`\ntail`),
     );
     const r2 = resolveDelegateSkills(['cosyee:custom'], { configDir, cwd, pluginDir });
     expect(r2.skills[0]!.body).toContain('- auth：认证与会话入口');
+    expect(r2.skills[0]!.body).toContain('.mjs.bak" root');
     expect(r2.skills[0]!.body).toContain('!`echo keep-me`');
   });
 });

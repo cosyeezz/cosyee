@@ -122,7 +122,7 @@ export function writeIfChanged(file: string, content: string | Buffer, mode: num
 }
 
 export interface ProjectSectionConfig {
-  /** hello 包装脚本的 posix 路径 */
+  /** hello 的 node 命令或旧版 sh 路径 */
   wrapper: string;
   /** 内置 skill 短名（如 browser / 2fa / ui-design） */
   skill: string;
@@ -131,7 +131,7 @@ export interface ProjectSectionConfig {
 const PROJECT_SECTION_EXCLUDED_DIRS = new Set(['evolve', 'hello']);
 let defaultProjectSection: { wrapper: string; skillOfDir?: (dir: string) => string | null } | null = null;
 
-/** 设置 renderSkillDir 默认使用的项目分节包装脚本（server.ts 渲染前设置，自动排除 evolve / hello） */
+/** 设置 renderSkillDir 默认使用的项目分节命令（server.ts 渲染前设置，自动排除 evolve / hello） */
 export function setProjectSectionWrapper(
   wrapper: string | null,
   skillOfDir?: (dir: string) => string | null,
@@ -267,9 +267,10 @@ function mergeAllowedTools(text: string, rule: string): string {
 }
 
 function applyProjectSection(text: string, ps: ProjectSectionConfig): string {
-  const rule = `Bash(${ps.wrapper} section *)`;
+  const command = ps.wrapper.startsWith('node "') ? ps.wrapper : quoteShellArgIfNeeded(ps.wrapper);
+  const rule = `Bash(${command} section *)`;
   const withTools = mergeAllowedTools(text, rule);
-  const bangLine = `!\`${quoteShellArgIfNeeded(ps.wrapper)} section ${ps.skill}\``;
+  const bangLine = `!\`${command} section ${ps.skill}\``;
   return withTools.replace(/\n*$/, '\n\n') + bangLine + '\n';
 }
 

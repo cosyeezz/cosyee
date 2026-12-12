@@ -19,6 +19,7 @@ export interface ModelMenuCtx {
 
 /** 触发按钮上的强度文字；当前模型不支持强度时为 null */
 export function effortSummary(config: SessionConfig, ctx: ModelMenuCtx = {}): string | null {
+  if (config.engine && config.engine !== 'claude' && !ctx.list?.length) return null;
   if (!effortsFor(config.model, ctx.list)) return null;
   return EFFORTS.find((e) => e.id === config.effort)?.label ?? config.effort;
 }
@@ -37,6 +38,14 @@ function withModel(config: SessionConfig, id: string, ctx: ModelMenuCtx): Sessio
   return { ...config, model: id, effort: clampEffort(config.effort, effortsFor(id, ctx.list)) };
 }
 
+function choices(config: SessionConfig, ctx: ModelMenuCtx): ReturnType<typeof menuModels> {
+  if (!config.engine || config.engine === 'claude') return menuModels(ctx.list, ctx.map);
+  return {
+    primary: (ctx.list ?? []).map((m) => ({ id: m.value, label: m.displayName })),
+    more: [], moreLabel: '更多模型',
+  };
+}
+
 /** 数字热键 → 常用项（按顺序 1–4） */
 export function modelHotkeys(
   config: SessionConfig,
@@ -45,7 +54,7 @@ export function modelHotkeys(
   ctx: ModelMenuCtx = {},
 ): Record<string, () => void> {
   const out: Record<string, () => void> = {};
-  for (const m of menuModels(ctx.list, ctx.map).primary) {
+  for (const m of choices(config, ctx).primary) {
     if (m.key) out[m.key] = () => { onChange(withModel(config, m.id, ctx)); onDone(); };
   }
   return out;
@@ -58,11 +67,13 @@ export function buildModelMenu(
   showUltracode = true,
   ctx: ModelMenuCtx = {},
 ): MenuEntry[] {
-  const { primary, more, moreLabel } = menuModels(ctx.list, ctx.map);
+  const { primary, more, moreLabel } = choices(config, ctx);
+  const foreign = config.engine && config.engine !== 'claude';
+  if (foreign) showUltracode = false;
   const pick = (id: string) => () => onChange(withModel(config, id, ctx));
   // 会话里的 id 可能是全名 / 带日期后缀，归一到列表里的那一项再勾选
   const current = findModel(config.model, ctx.list)?.value ?? config.model;
-  const levels = effortsFor(config.model, ctx.list);
+  const levels = foreign ? ctx.list?.find((m) => m.value === config.model)?.efforts : effortsFor(config.model, ctx.list);
   const item = (m: (typeof primary)[number], withKey: boolean): MenuEntry => ({
     key: `m:${m.id}`,
     label: m.label,
@@ -76,10 +87,10 @@ export function buildModelMenu(
   // 映射过的别名（有 target）排在前面，和后面的自定义条目之间加一条分隔线
   const moreItems = more.flatMap((m, i): MenuEntry[] =>
     i > 0 && more[i - 1]!.target && !m.target ? [{ kind: 'sep', key: 'sep-more' }, item(m, false)] : [item(m, false)]);
-  const efforts = levels ? EFFORTS.filter((e) => levels.includes(e.id)) : [];
+  const efforts = levels?.length ? EFFORTS.filter((e) => levels.includes(e.id)) : [];
   const rest: MenuEntry[] = [
     // 不支持强度的模型（如 Haiku 4.5）整项隐藏
-    ...(levels
+    ...(efforts.length
       ? ([{
           key: 'effort',
           label: '思考强度',
@@ -125,5 +136,6 @@ export function buildModelMenu(
         ] as MenuEntry[])
       : []),
   ];
+  if (foreign && !primary.length) return [{ kind: 'text', key: 'empty', text: '该账号暂无可用模型' }, ...rest];
   return [...primary.map((m) => item(m, true)), ...(rest.length ? [{ kind: 'sep', key: 'sep1' } as MenuEntry] : []), ...rest];
 }

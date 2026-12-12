@@ -376,7 +376,7 @@ body.cz-br-resizing .cz-br__stage { pointer-events: none; }
 }
 .cz-brt__strip::-webkit-scrollbar { display: none; }
 /* 放不下：右缘淡出，提示还有页签（右侧「全部页签」下拉） */
-.cz-brt__strip.is-overflow { mask-image: linear-gradient(to right, #000 calc(100% - 24px), transparent); }
+.cz-brt__strip.is-overflow { mask-image: linear-gradient(to right, var(--text) calc(100% - 24px), transparent); }
 .cz-brt__all { margin-left: var(--sp-1); }
 .cz-brt__pin,
 .cz-brt__tab {

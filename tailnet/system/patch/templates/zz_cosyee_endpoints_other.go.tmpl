@@ -1,0 +1,9 @@
+//go:build !windows
+
+package netmon
+
+import "net/netip"
+
+func CosyeeLocalAddresses() ([]netip.Addr, []netip.Addr, error) {
+	return LocalAddresses()
+}

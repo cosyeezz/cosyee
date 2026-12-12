@@ -15,6 +15,13 @@ import crypto from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 const out = (o) => process.stdout.write(JSON.stringify(o) + '\n');
 const env = process.env;
+// 不在 fetch / 本地回调服务器刚关闭时直接 process.exit：Windows 上会触发 libuv 断言崩溃（0xC0000409）。
+// 设退出码后让事件循环自然结束，3 秒兜底强退。
+const finish = (code) => {
+  process.exitCode = code;
+  try { process.stdin.destroy(); } catch {}
+  setTimeout(() => process.exit(code), 3000).unref();
+};
 const ac = new AbortController();
 const pending = new Map();
 let seq = 0;
@@ -80,10 +87,10 @@ try {
   fs.writeFileSync(tmp, JSON.stringify(cur, null, 2), { mode: 0o600 });
   fs.renameSync(tmp, file);
   out({ t: 'done' });
-  process.exit(0);
+  finish(0);
 } catch (e) {
   out({ t: 'error', message: ac.signal.aborted ? 'cancelled' : String(e && e.message ? e.message : e).slice(0, 300) });
-  process.exit(ac.signal.aborted ? 2 : 1);
+  finish(ac.signal.aborted ? 2 : 1);
 }
 `;
 

@@ -1,3 +1,4 @@
+import { handoffPrefKey } from '@cosyee/shared';
 import { readSkillEffectiveFiles } from '../evolve/skillOpt.js';
 import { SKILL_DIR_BY_NAME, listUserSkills } from '../evolve/targets.js';
 import { skillDescription as effectiveDescription } from '../evolve/structure.js';
@@ -75,7 +76,7 @@ import { AGENT_NAME_RE, HttpError, type PlanRecord, type StateStore, TOOL_NAME_R
 import { type AlignAccount, alignSessionConfig, modelAvailable } from './accountAlign.js';
 import { buildHandoffInstruction, HANDOFF_PENDING_TTL_MS } from './handoff.js';
 import { AutoTitle } from './autotitle.js';
-import { CompactAdvisor, type CompactLimits } from './compactAdvisor.js';
+import { CompactAdvisor, firstThreshold, type CompactLimits } from './compactAdvisor.js';
 import { cleanCompactFocus, precompactChecklist } from './compactChecklist.js';
 import { estimateCompactCosts, pickSubscriptionUsdPer100 } from './compactCost.js';
 import { IdleCompactWatch, idleCheckText } from './idleCompact.js';
@@ -85,7 +86,19 @@ import { DecisionStore, renderDecisions } from './decisionStore.js';
 import { type PersistedPrompt, PromptStore, sanitizeQuestions, toPendingPrompt } from './promptStore.js';
 import { TranslationStore } from '../translate/store.js';
 import { QueueStore, toQueueItems, type QueuedMessage } from './queueStore.js';
-import { type AgentDefaults, type DrainReason, isDenied, reportPrompt, Runner, type RunnerStopInfo, type RunnerTimings, type TurnEndInfo, validateConfig } from './runner.js';
+import { agyCaps, createAgyEngine } from '../engine/agy/index.js';
+import { migrateSession as migrateCodexSession } from '../delegate/migrate/codex.js';
+import { resolveCodexInfo } from '../delegate/codex.js';
+import { createCodexEngine, codexCaps } from '../engine/codex/index.js';
+import { createPiEngine, piCapabilities } from '../engine/pi/index.js';
+import { resolveAgy } from '../delegate/agy.js';
+import { resolvePiInfo } from '../delegate/pi.js';
+import { validateEngineConfig } from '../engine/validate.js';
+import { isEngineId } from '../engine/sessionEngines.js';
+import { cachePointToRequest, emitLedgerRequest } from '../ledger/collect/common.js';
+import { claudeCaps, type EngineModel, type EngineId, type MainEngine } from '../engine/types.js';
+import type { SessionEngines } from '../engine/sessionEngines.js';
+import { type AgentDefaults, type DrainReason, isDenied, reportPrompt, Runner, type RunnerStopInfo, type RunnerTimings, type TurnEndInfo, type RunnerInit } from './runner.js';
 import type { PromptSegment } from '@cosyee/shared';
 import { guidanceTemplate } from '../delegate/texts.js';
 import { assembleMainPrompt } from '../systemPrompt/assemble.js';
@@ -222,6 +235,12 @@ export interface ManagerOptions {
   evolve?: EvolveService;
   /** 重启自动续接时为指定会话追加的额外文案片段（如待投递的用户消息、编译重启结果），默认为空 */
   resumeExtras?: ResumeExtrasProvider;
+  /** 会话 → 主引擎绑定表；不传 = 全部按 claude */
+  engines?: SessionEngines;
+  engineAccount?: (engine: 'agy' | 'pi' | 'codex', account?: string) => { id: string; dir: string | null } | null;
+  agyModels?: (account?: string, refresh?: boolean) => Promise<EngineModel[]>;
+  codexModels?: ManagerOptions['agyModels'];
+  piModels?: (account?: string) => Promise<EngineModel[]>;
   /** 主会话消息队列持久化存储；不传时若 dots.stateDir 可用则自动创建 */
   queues?: QueueStore;
   /** 主会话待回应请求与待送达提示持久化存储；不传时若 dots.stateDir 可用则自动创建 */
@@ -442,7 +461,7 @@ const OFFICIAL_BROWSER_SKILL = 'agent-browser';
 /** 内置 2FA skill：默认设为仅手动触发（用户可在技能面板里改） */
 const BUILTIN_TWOFA_SKILL = 'cosyee:2fa';
 /** 默认手动的内置 skill：模型看不到，只能 /名字 调用（用户在面板里改过就以改过的为准） */
-export const BUILTIN_MANUAL_SKILLS = [BUILTIN_TWOFA_SKILL, 'cosyee:delegate-probe', 'cosyee:builtin-skill-creator'] as const;
+export const BUILTIN_MANUAL_SKILLS = [BUILTIN_TWOFA_SKILL, 'cosyee:delegate-probe', 'cosyee:builtin-skill-creator', 'cosyee:engine-onboarding'] as const;
 /** 内置 skill 已整合的外部 skill 短名：内置开着时（非 off）同名外部 skill 强制关掉且隐藏；内置关掉后恢复显示和可操作 */
 const BUILTIN_OVERLAP_SKILLS: Record<string, readonly string[]> = {
   'cosyee:offices': ['docx', 'pdf', 'pptx', 'xlsx', 'markitdown', 'mineru'],
@@ -607,8 +626,15 @@ function commandNamesOf(list: unknown): string[] {
   return out;
 }
 
+/** 引擎是否支持某个 control request subtype（caps 声明；claude 全部支持；没有 caps 的旧式替身按 claude 处理） */
+function canRequest(r: MainEngine, subtype: string): boolean {
+  const caps = (r as Partial<MainEngine>).caps;
+  return caps ? caps.controlRequests.includes(subtype) : true;
+}
+
 /** 取 runner 的 initialize 响应；最多等 3 秒（不拖慢上下文采集），拿不到为 null */
-async function initInfoOf(r: Runner): Promise<InitDescs | null> {
+async function initInfoOf(r: MainEngine): Promise<InitDescs | null> {
+  // 引擎没有 initialize 响应（initInfo 可选成员，新引擎不提供）：返回 null，调用方按「无描述」处理
   if (typeof r.initInfo !== 'function') return null;
   let timer: NodeJS.Timeout | undefined;
   const raw = await Promise.race([
@@ -620,8 +646,26 @@ async function initInfoOf(r: Runner): Promise<InitDescs | null> {
   return { commands: pairs(raw.commands, true), commandNames: commandNamesOf(raw.commands), agents: pairs(raw.agents, false) };
 }
 
+function copyAgyConversation(src: string, dst: string, nativeId: string) {
+  if (!isSafeId(nativeId)) throw new Error('agy 会话 id 不合法');
+  const dir = path.join(dst, 'conversations');
+  fs.mkdirSync(dir, { recursive: true });
+  for (const suffix of ['', '-wal', '-shm']) {
+    const name = nativeId + '.db' + suffix;
+    const source = path.join(src, 'conversations', name);
+    const dest = path.join(dir, name);
+    if (suffix && !fs.existsSync(source)) {
+      fs.rmSync(dest, { force: true });
+      continue;
+    }
+    const tmp = dest + '.' + randomUUID();
+    fs.copyFileSync(source, tmp, fs.constants.COPYFILE_EXCL);
+    fs.renameSync(tmp, dest);
+  }
+}
+
 export class Manager {
-  private runners = new Map<string, Runner>();
+  private runners = new Map<string, MainEngine>();
   private clients = new Set<Client>();
   private subs = new Map<string, Set<Client>>();
   private settingsCache = new Map<string, AppliedSettings>();
@@ -647,7 +691,7 @@ export class Manager {
   /** 闲置预压缩看门狗 */
   private readonly idleWatch: IdleCompactWatch;
   /** 看门狗回合进行中的标记（按回合精确消费；quiet=false 表示用户已插话，收尾恢复正常） */
-  private idleTurns = new Map<string, { runner: Runner; quiet: boolean }>();
+  private idleTurns = new Map<string, { runner: MainEngine; quiet: boolean }>();
   private readonly subagents?: SubagentStore;
   private readonly profiles: ToolProfiles;
   /** 调用方显式传入了 toolProfiles（区别于旧测试无 store 时自动构造的内存实例） */
@@ -726,6 +770,14 @@ export class Manager {
   private resumeExtrasProviders: ResumeExtrasProvider[] = [];
   /** 主会话消息队列持久化存储 */
   private readonly queueStore?: QueueStore;
+  private readonly engineAccount: ManagerOptions['engineAccount'];
+  private readonly agyModels: ManagerOptions['agyModels'];
+  private readonly codexModels: ManagerOptions['codexModels'];
+  private readonly modelRequests = new Map<string, number>();
+  private readonly piModels: ManagerOptions['piModels'];
+  private readonly hostCompact = new Set<string>();
+  private readonly modelLists = new Map<string, EngineModel[]>();
+  private readonly engines?: SessionEngines;
   /** 主会话待回应请求与待送达提示持久化存储 */
   private readonly promptStore?: PromptStore;
   /** 主会话纪要持久化存储 */
@@ -745,7 +797,7 @@ export class Manager {
   /** 排空超时强停并写入当前 phase inflight 的会话 id（关闭前不被 onStatus/onClose 清除） */
   private forcedDrainSessions = new Set<string>();
   /** 排空中正在等待停下的主会话回调 */
-  private drainWaiters = new Map<string, { runner: Runner; resolve: (outcome: SessionDrainOutcome) => void }>();
+  private drainWaiters = new Map<string, { runner: MainEngine; resolve: (outcome: SessionDrainOutcome) => void }>();
   /** 当前进行中的单会话排空任务 */
   private activeSessionDrains = new Map<string, { promise: Promise<SessionDrainOutcome>; cancel: () => void; forceNow: () => void }>();
   /** 当前进行中的单会话账号切换任务（同一会话串行） */
@@ -866,6 +918,11 @@ export class Manager {
     this.extraEnv = opts.extraEnv;
     this.rtkBin = opts.rtkBin;
     this.cavemanLevel = opts.cavemanLevel;
+    this.engines = opts.engines;
+    this.engineAccount = opts.engineAccount;
+    this.codexModels = opts.codexModels;
+    this.agyModels = opts.agyModels;
+    this.piModels = opts.piModels;
     this.queueStore = opts.queues ?? (opts.dots?.stateDir ? new QueueStore(opts.dots.stateDir) : undefined);
     this.promptStore = opts.prompts ?? (opts.dots?.stateDir ? new PromptStore(opts.dots.stateDir) : undefined);
     this.decisionStore = opts.decisions ?? (opts.dots?.stateDir ? new DecisionStore(opts.dots.stateDir) : undefined);
@@ -991,7 +1048,7 @@ export class Manager {
    */
   private waitForSessionDrain(
     id: string,
-    r: Runner,
+    r: MainEngine,
     opts: { timeoutMs: number; force: boolean; reason: DrainReason; onTimeout?: () => void },
   ): { promise: Promise<SessionDrainOutcome>; cancel: () => void; forceNow: () => void } {
     if (!r.alive || r.status === 'idle') {
@@ -1112,7 +1169,7 @@ export class Manager {
   }
 
   /** 会话级排空开始时（以及停下兜底），把执行中已写入 stdin 但尚未被 CLI 处理的排队消息撤回到 queueStore（held/restart） */
-  private reclaimRunnerStdinQueued(id: string, r: Runner | undefined): void {
+  private reclaimRunnerStdinQueued(id: string, r: MainEngine | undefined): void {
     const reclaimed = r?.reclaimStdinQueued() ?? [];
     let storeUpdated = reclaimed.length > 0;
     if (this.queueStore) {
@@ -1508,7 +1565,7 @@ export class Manager {
           break;
         case 'config':
           this.requireId(msg.sessionId);
-          validateConfig(msg.config);
+          this.validateSessionConfig(msg.sessionId, msg.config, true);
           this.configs?.set(msg.sessionId, msg.config); // 没有进程时也要记下：刷新页面后据此还原
           this.runners.get(msg.sessionId)?.setConfig(msg.config);
           break;
@@ -1536,6 +1593,11 @@ export class Manager {
           if (!this.holdCompactPrompt(msg.sessionId, msg.id, msg.hold)) {
             this.runners.get(msg.sessionId)?.holdPrompt(msg.id, msg.hold, msg.manual === true);
           }
+          break;
+        case 'prompt.retime':
+          this.requireId(msg.sessionId);
+          if (typeof msg.id !== 'string' || !msg.id) throw new Error('请求 id 不合法');
+          this.runners.get(msg.sessionId)?.retimePrompt(msg.id, msg.seconds);
           break;
         case 'delegate.stop':
           this.requireId(msg.sessionId);
@@ -1868,7 +1930,7 @@ export class Manager {
     };
   }
 
-  private notifyTurnEnd(id: string, runner: Runner, info?: TurnEndInfo): void {
+  private notifyTurnEnd(id: string, runner: MainEngine, info?: TurnEndInfo): void {
     const listeners = this.turnEndListeners.get(id);
     if (!listeners || listeners.size === 0) return;
     const ok = info ? info.ok && !info.interrupted : true;
@@ -1994,7 +2056,14 @@ export class Manager {
     }
     let config =
       (creating ? null : (this.configs?.get(p.toId) ?? null)) ?? this.sessionDefaults() ?? { model: 'sonnet', effort: 'medium' };
-    if (creating && p.handoff) config = this.applyHandoffTarget(p.toId, p.handoff, config);
+    if (creating && p.handoff) {
+      const engine = p.handoffFrom ? this.engineIdOf(p.handoffFrom) : 'claude';
+      if (engine === 'claude') config = this.applyHandoffTarget(p.toId, p.handoff, config);
+      else {
+        config = { engine, model: p.handoff.model, effort: p.handoff.effort ?? config.effort };
+        this.validateSessionConfig(p.toId, config, true, p.handoff.account);
+      }
+    }
     if (p.permissionMode) config = { ...config, permissionMode: p.permissionMode };
     // 交接新建会话：复制原会话的纪要，广播给横条并通过首轮 pendingNote（additionalContext）带入上下文
     if (creating && p.handoff && p.handoffFrom && isSafeId(p.handoffFrom) && p.handoffFrom !== p.toId && this.decisionStore) {
@@ -2046,6 +2115,7 @@ export class Manager {
     c: HandoffChoice,
   ): { ok: true } | { ok: false; error: string; code: 400 | 404 | 409 | 410 } {
     if (!this.accounts) return { ok: false, error: '多账号未启用', code: 400 };
+    if (this.engineIdOf(id) !== 'claude') return this.validateAccountSwitch(id, c.account, c);
     const check = this.accounts.validateTarget?.(c.account);
     if (check && !check.ok) return { ok: false, error: check.error, code: check.code };
     if (!this.modelAvailableOnAccount(id, c.account, c.model)) {
@@ -2089,7 +2159,7 @@ export class Manager {
     this.requireId(params.sessionId);
     if (typeof params.cwd !== 'string' || !params.cwd) throw new Error('cwd 不能为空');
     if (typeof params.text !== 'string' || params.text.trim() === '') throw new Error('消息不能为空');
-    validateConfig(params.config);
+    this.validateSessionConfig(params.sessionId, params.config, !!params.isNew);
     this.requireMsgId(params.msgId);
     const id = params.sessionId;
     const cwd = normalizeDir(params.cwd);
@@ -2163,20 +2233,11 @@ export class Manager {
     this.requireId(msg.sessionId);
     if (typeof msg.cwd !== 'string' || !msg.cwd) throw new Error('cwd 不能为空');
     if (typeof msg.text !== 'string' || msg.text.trim() === '') throw new Error('消息不能为空');
-    validateConfig(msg.config);
+    this.validateSessionConfig(msg.sessionId, msg.config, !!msg.isNew, msg.account);
     if (msg.id !== undefined) this.requireMsgId(msg.id); // 没带 id 的旧客户端：runner 自己生成
     const id = msg.sessionId;
     const cwd = normalizeDir(msg.cwd);
-    // 新会话指定了执行账号：先校验再绑定；草稿已有探测进程时，投递前按账号不符重建（见 sendInternal 的 accountMismatch）。
-    // 校验不过直接报错，不发消息
-    if (msg.isNew && typeof msg.account === 'string' && msg.account) {
-      if (!this.accounts) throw new Error('多账号未启用');
-      const check = this.accounts.validateTarget?.(msg.account);
-      if (check && !check.ok) throw new Error(check.error);
-      this.accounts.bind(id, msg.account);
-    }
-    // 新会话首条消息：账号解析、模型对齐之后，把实际用的账号 / 模型记为新会话默认（不管有没有显式带 account）
-    const config = msg.isNew ? this.noteNewSessionStart(id, msg.config) : msg.config;
+    const config = msg.isNew ? this.newSessionConfig(id, msg) : msg.config;
 
     // 发送者自动订阅，保证收到本轮事件
     let set = this.subs.get(id);
@@ -2200,6 +2261,20 @@ export class Manager {
    * 再指定该账号为新会话默认账号并记下模型选择。返回对齐后的配置（后续 sendToRunner 再对齐一次不会重复广播）。
    * 记录失败不影响发送。
    */
+  private newSessionConfig(id: string, msg: Pick<Extract<ClientMsg, { t: 'send' }>, 'account' | 'config'>) {
+    if (this.engineIdOf(id) !== 'claude') return msg.config;
+    // 新会话指定了执行账号：先校验再绑定；草稿已有探测进程时，投递前按账号不符重建（见 sendInternal 的 accountMismatch）。
+    // 校验不过直接报错，不发消息
+    if (typeof msg.account === 'string' && msg.account) {
+      if (!this.accounts) throw new Error('多账号未启用');
+      const check = this.accounts.validateTarget?.(msg.account);
+      if (check && !check.ok) throw new Error(check.error);
+      this.accounts.bind(id, msg.account);
+    }
+    // 新会话首条消息：账号解析、模型对齐之后，把实际用的账号 / 模型记为新会话默认（不管有没有显式带 account）
+    return this.noteNewSessionStart(id, msg.config);
+  }
+
   private noteNewSessionStart(id: string, config: SessionConfig): SessionConfig {
     const accounts = this.accounts;
     if (!accounts) return config;
@@ -2414,7 +2489,7 @@ export class Manager {
       let r = this.runners.get(id);
       const created = !r;
       if (!r) {
-        r = this.createRunner(id, cwd, !!opts.isNew || this.drafts.has(id), config, false);
+        r = this.createEngine(id, cwd, !!opts.isNew || this.drafts.has(id), config, false);
         this.runners.set(id, r);
       }
       try {
@@ -2430,7 +2505,7 @@ export class Manager {
       }
       this.configs?.set(id, config);
       this.cwdOf.set(id, r.cwd);
-      if (this.accounts && r.accountId) this.accounts.bind(id, r.accountId);
+      this.bindRunnerAccount(id, r);
       this.changed(r.cwd);
       // 进程刚因发送而就绪（新建或探测转正）：补发待送达的委派通知（含重启恢复的中断通知）
       void this.flushPending(id, { allowSpawn: false });
@@ -2438,7 +2513,8 @@ export class Manager {
 
     const existing = this.runners.get(id);
     // 空闲的进程与当前应使用的账号、工具快照或跨机系统提示不符 → 等旧进程真正退出再重建
-    const accountMismatch = !!(this.accounts && existing && existing.accountId !== this.accounts.resolve(id).id);
+    const accountMismatch = !!(existing && ((existing.engine && existing.engine !== this.engineIdOf(id)) ||
+      (this.accounts && existing.accountId !== this.sessionAccount(id)?.id)));
     const profileMismatch = !!(existing && existing.profileId != null && existing.profileId !== this.profileIdOf(id));
     const peerPromptMismatch = !!(existing && existing.startPeerPrompt != null && existing.startPeerPrompt !== this.peerPromptOf(id));
     if (existing && existing.status === 'idle' && (accountMismatch || profileMismatch || peerPromptMismatch)) {
@@ -2614,34 +2690,45 @@ export class Manager {
       this.requireId(msg.sessionId);
       this.requireMsgId(msg.targetId);
       if (typeof msg.reqId !== 'string' || !msg.reqId) throw new Error('reqId 不能为空');
-      const id = msg.sessionId;
-      let r = this.runners.get(id);
-      if (r && !r.alive) throw new Error('claude 进程正在关闭，请稍后重试');
-      if (!r) {
-        if (typeof msg.cwd !== 'string' || !msg.cwd) throw new Error('cwd 不能为空');
-        validateConfig(msg.config);
-        const cwd = normalizeDir(msg.cwd);
-        r = this.createRunner(id, cwd, false, msg.config, true);
-        this.runners.set(id, r);
-        try {
-          r.start();
-        } catch (e) {
-          if (this.runners.get(id) === r) this.runners.delete(id);
-          throw e;
-        }
-        this.cwdOf.set(id, cwd);
-      }
-      const res = await r.rewind(msg.targetId);
-      if (res.rewound === true) {
-        this.stops?.clear(id);
-        reply(true, { prefillText: typeof res.prefillText === 'string' ? stripAdded(res.prefillText) : '' });
-        this.changed(r.cwd);
-      } else {
-        reply(false, { error: String(res.error ?? res.reason ?? '回退失败') });
-      }
+      await this.rewindSession(msg.sessionId, msg.cwd, msg.targetId, msg.config, reply);
     } catch (e) {
       reply(false, { error: e instanceof Error ? e.message : String(e) });
     }
+  }
+
+  private checkRewind(id: string) {
+    const caps = this.runners.get(id)?.caps ?? { claude: claudeCaps, agy: agyCaps, pi: piCapabilities, codex: codexCaps }[this.engineIdOf(id)];
+    if (!caps.rewind) throw new HttpError(400, '当前引擎不支持回退');
+  }
+
+  async rewindSession(id: string, cwdHint: string, targetId: string, config: SessionConfig,
+    reply?: (ok: boolean, extra: { prefillText?: string; error?: string }) => void) {
+    this.checkRewind(id);
+    let r = this.runners.get(id);
+    if (r && !r.alive) throw new Error('claude 进程正在关闭，请稍后重试');
+    if (!r) {
+      if (typeof cwdHint !== 'string' || !cwdHint) throw new Error('cwd 不能为空');
+      this.validateSessionConfig(id, config);
+      const cwd = normalizeDir(cwdHint);
+      r = this.createEngine(id, cwd, false, config, true);
+      this.runners.set(id, r);
+      try {
+        r.start();
+      } catch (e) {
+        if (this.runners.get(id) === r) this.runners.delete(id);
+        throw e;
+      }
+      this.cwdOf.set(id, cwd);
+    }
+    const res = await r.rewind(targetId);
+    if (res.rewound === true) {
+      this.stops?.clear(id);
+      reply?.(true, { prefillText: typeof res.prefillText === 'string' ? stripAdded(res.prefillText) : '' });
+      this.changed(r.cwd);
+    } else {
+      reply?.(false, { error: String(res.error ?? res.reason ?? '回退失败') });
+    }
+    return res;
   }
 
   /** 闲置预压缩设置（缺省按默认值） */
@@ -2779,7 +2866,7 @@ export class Manager {
     config: SessionConfig,
     advisor: CompactAdvisor,
   ): ReturnType<typeof estimateCompactCosts> {
-    const accountId = this.runners.get(id)?.accountId ?? this.accounts?.resolve(id).id ?? DEFAULT_ID;
+    const accountId = this.runners.get(id)?.accountId ?? this.sessionAccount(id)?.id ?? DEFAULT_ID;
     const isKiro = this.accounts?.isKiro?.(accountId) === true;
     const isApi = this.accounts?.isApi?.(accountId) === true;
     const accountKind: LedgerAccountKind = isKiro ? 'kiro' : isApi ? 'api' : 'subscription';
@@ -2972,7 +3059,7 @@ export class Manager {
 
   /** 发送前压缩卡选「新会话执行」：启动交接并在交接成功启动后移除 held 队列；失败则报错并退回正常发送 */
   private async executeCompactHandoff(id: string, entry: CompactPromptEntry): Promise<void> {
-    const account = this.runners.get(id)?.accountId ?? this.accounts?.resolve(id).id ?? DEFAULT_ID;
+    const account = this.runners.get(id)?.accountId ?? this.sessionAccount(id)?.id ?? DEFAULT_ID;
     const heldTexts = entry.held.map((h) => h.text);
     let errMsg: string | null = null;
     try {
@@ -2996,8 +3083,9 @@ export class Manager {
   }
 
   /** 满足压缩后重建条件时关闭旧进程；有订阅者且非紧接着发消息时用新探测进程刷新上下文 */
-  private maybeResetRunner(id: string, r: Runner, cwd: string, opts?: { skipRefresh?: boolean }): boolean {
+  private maybeResetRunner(id: string, r: MainEngine, cwd: string, opts?: { skipRefresh?: boolean }): boolean {
     if (this.runners.get(id) !== r) return false;
+    if (r.caps?.compact === 'host' && !this.engines?.get(id).nativeId) return false;
     if (!r.resetPending || r.compactedAt <= r.liveChangedAt || !r.canReset()) return false;
     // 压缩后带回的内容（委派状态、计划交接块、纪要）由旧进程的 SessionStart(compact) hook 送达，
     // CLI 会把它作为 hook_additional_context 写进会话记录，--resume 重建后照样在上下文里，这里不再补发（补发会重复）。
@@ -3010,7 +3098,7 @@ export class Manager {
   }
 
   /** 回合结束编排：排空收尾 → 动态压缩流水线 → 自动压缩满足请求 → 发起模型请求的压缩 → 排队手动压缩 → 正常收尾与按需重建 */
-  private onRunnerTurnEnd(id: string, runner: Runner, cwd: string, info?: TurnEndInfo): void {
+  private onRunnerTurnEnd(id: string, runner: MainEngine, cwd: string, info?: TurnEndInfo): void {
     this.cancelLiveContext(id);
 
     // 0. 排空等待中的主会话正常停下：写入 drained inflight 并标记就绪
@@ -3202,6 +3290,16 @@ export class Manager {
         } catch (e) {
           this.emit(id, { t: 'error', message: e instanceof Error ? e.message : String(e) });
         }
+      }
+    }
+
+    if (runner.caps?.compact === 'host' && this.hostCompact.delete(id) && info?.ok && !info.compactedInTurn &&
+        !idleTurn && runner.canReset() && !this.isHolding(id) && !this.isDraining(id) && !this.shuttingDown) {
+      try {
+        this.startCompactCheck(id, cwd, runner.config, { origin: 'manual', held: [] });
+        return;
+      } catch (e) {
+        this.emit(id, { t: 'error', message: String(e) });
       }
     }
 
@@ -3418,7 +3516,7 @@ export class Manager {
     const persistedBackend = pj.route ? deps.backendFor(pj.route.backend) : null;
     const backend = persistedBackend ?? def?.backend ?? Object.values(this.delegateBackends).find((b) => b && b.id !== 'remote' && b.available()) ?? null;
     if (!backend) return null;
-    const account = this.accounts?.resolve(sessionId) ?? { id: DEFAULT_ID, dir: null };
+    const account = this.sessionAccount(sessionId) ?? { id: DEFAULT_ID, dir: null };
     const configDir = account.dir ?? baseClaudeHome();
     return {
       cwd,
@@ -3526,7 +3624,7 @@ export class Manager {
       const created = !r;
       if (!r) {
         if (!opts.allowSpawn) return false;
-        r = this.createRunner(id, cwd, false, config, false);
+        r = this.createEngine(id, cwd, false, config, false);
         this.runners.set(id, r);
       }
       const text = formatDelegateNotification(n);
@@ -3539,7 +3637,7 @@ export class Manager {
       this.delegateJobs.get(id)?.ackNotification(n);
       this.cwdOf.set(id, r.cwd);
       if (created) {
-        if (this.accounts && r.accountId) this.accounts.bind(id, r.accountId);
+        this.bindRunnerAccount(id, r);
         this.changed(r.cwd);
       }
       return true;
@@ -3608,7 +3706,151 @@ export class Manager {
     } catch { /* ignore */ }
   }
 
-  private createRunner(id: string, cwd: string, isNew: boolean, config: ClientMsgConfig, probe: boolean): Runner {
+  /** 会话绑定的主引擎（SessionEngines 无记录 = claude） */
+  engineIdOf(id: string): EngineId {
+    return this.engines?.get(id).engine ?? 'claude';
+  }
+
+  private bindRunnerAccount(id: string, runner: MainEngine) {
+    if (this.engineIdOf(id) === 'claude' && this.accounts && runner.accountId) this.accounts.bind(id, runner.accountId);
+  }
+
+  private sessionAccount(id: string) {
+    const b = this.engines?.get(id);
+    return b && b.engine !== 'claude' ? this.engineAccount?.(b.engine, b.accountId) : this.accounts?.resolve(id);
+  }
+
+  async validateEngineModels(engine: EngineId, choices: { account?: string; model: string }[]) {
+    if (engine === 'claude') return;
+    for (const id of new Set(choices.map(c => c.account))) {
+      const account = this.engineAccount?.(engine, id);
+      if (!account || (id && id !== account.id)) throw new HttpError(400, '账号不存在');
+      await this.engineList(account.id);
+      const models = this.modelLists.get(engine + ':' + account.id);
+      for (const choice of choices) {
+        if (choice.account === id && !models?.some(m => m.id === choice.model)) {
+          throw new HttpError(400, '该账号不支持模型 ' + choice.model);
+        }
+      }
+    }
+  }
+
+  async engineList(account?: string, refresh = false) {
+    const agy = this.engineAccount?.('agy', account);
+    const codex = this.engineAccount?.('codex', account);
+    const pi = this.engineAccount?.('pi', account);
+    const claudeId = account ?? this.accounts?.resolve('').id ?? DEFAULT_ID;
+    const claudeModels = this.accountModels?.cliModels?.(claudeId);
+    return Promise.all([
+      { id: 'claude', name: 'Claude', caps: { ...claudeCaps, models: async () =>
+        claudeModels?.map(m => ({ id: m.value, name: m.displayName, efforts: m.efforts })) ?? claudeCaps.models() } },
+      { id: 'agy', name: 'Agy', caps: { ...agyCaps, models: async () => {
+        if (!agy) return agyCaps.models();
+        const key = 'agy:' + agy.id;
+        const models = await this.agyModels?.(agy.id, refresh).catch(() => []);
+        if (models?.length) this.modelLists.set(key, models);
+        // 静态兜底仅供展示，不能用来拒绝账号可能支持的模型。
+        return this.modelLists.get(key) ?? agyCaps.models();
+      } } },
+      { id: 'codex', name: 'Codex', caps: { ...codexCaps, models: async () => {
+        if (!codex || (account && codex.id !== account)) return [];
+        const key = 'codex:' + codex.id;
+        const cached = this.modelLists.get(key);
+        if (cached && !refresh) return cached;
+        const seq = (this.modelRequests.get(key) ?? 0) + 1;
+        this.modelRequests.set(key, seq);
+        const models = await this.codexModels?.(codex.id, refresh).catch(() => []);
+        if (this.engineAccount?.('codex', account)?.id !== codex.id) return [];
+        if (models?.length && this.modelRequests.get(key) === seq) this.modelLists.set(key, models);
+        return this.modelLists.get(key) ?? [];
+      } } },
+      { id: 'pi', name: 'Pi', caps: { ...piCapabilities, models: async () => {
+        if (!pi) return [];
+        const models = await this.piModels?.(pi.id).catch(() => []) ?? [];
+        this.modelLists.set('pi:' + pi.id, models);
+        return models;
+      } } },
+    ].map(async ({ id, name, caps: { models, ...caps } }) => ({ id, name, caps, models: await models() })));
+  }
+
+  createDraft(id: string, cwd: string, config: SessionConfig, account?: string) {
+    this.validateSessionConfig(id, config, true, account);
+    this.configs?.set(id, config);
+    this.cwdOf.set(id, cwd);
+    this.drafts.add(id);
+  }
+
+  validateSessionConfig(id: string, config: SessionConfig, draft = false, accountId?: string) {
+    const old = this.engines?.get(id);
+    const engine = config?.engine === undefined ? this.engineIdOf(id) : config.engine;
+    if (!isEngineId(engine)) throw new Error('engine 不合法');
+    if (engine !== this.engineIdOf(id) && (!draft || this.engines?.has(id) || (this.runners.has(id) && !this.drafts.has(id))
+        || this.profiles.isBound(id) || this.sessions?.locateSync?.(id))) throw new Error('不能更换已有会话引擎');
+    const requestedAccount = draft ? accountId ?? old?.accountId : old?.accountId;
+    const account = engine === 'claude' ? null : this.engineAccount?.(engine, requestedAccount);
+    validateEngineConfig(engine, config, account ? this.modelLists.get(engine + ':' + account.id)?.map(m => m.id) : undefined);
+    if (draft && engine !== 'claude') {
+      if (!this.engines || (requestedAccount && !account) ||
+          (old?.accountId && old.accountId !== account?.id && (old.nativeId || this.profiles.isBound(id)))) {
+        throw new Error('引擎账号不可用');
+      }
+      this.engines.set(id, { ...old, engine, accountId: account?.id });
+    }
+    return engine;
+  }
+
+  private createEngine(id: string, cwd: string, isNew: boolean, config: ClientMsgConfig, probe: boolean): MainEngine {
+    const engine = this.engineIdOf(id);
+    if (engine === 'claude') return this.createRunner(id, cwd, isNew, config, probe);
+    if (isNew && !this.profiles.isBound(id)) this.drafts.add(id);
+    const binding = this.engines?.get(id);
+    let runner: MainEngine;
+    const account = this.engineAccount?.(engine, binding?.accountId);
+    if (!account) throw new Error('引擎账号不可用');
+    const build = (factory: (init: RunnerInit) => MainEngine) =>
+      this.buildRunner(id, cwd, isNew, config, probe, factory, account);
+    const onNativeId = (nativeId: string) => this.engines!.set(id, { engine, nativeId, accountId: account.id });
+    const onUsage = (points: import('@cosyee/shared').CachePoint[]) => {
+      for (const pt of points) emitLedgerRequest(cachePointToRequest(pt, {
+        backend: engine, id: pt.id, at: this.now(), account: account.id,
+        accountKind: this.resolveLedgerAccountKind(engine, account.id), session: id,
+        layer: 'main', agent: null, toolUseId: null, effort: runner.config.effort,
+      }));
+    };
+    const onContext = (used: number, window: number) => {
+      if (window > 0 && used >= firstThreshold(window)) this.hostCompact.add(id);
+      else this.hostCompact.delete(id);
+    };
+    if (engine === 'agy') {
+      const agyPath = resolveAgy();
+      if (!agyPath) throw new Error('未安装 agy');
+      runner = build(init => createAgyEngine(init, {
+        onContext,
+        baseDeny: this.denyList(this.profileOf(id)),
+        agyPath, accountDir: account.dir, nativeId: binding?.nativeId, onNativeId, onUsage,
+        apiUrl: this.extraEnv?.().COSYEE_API_URL,
+      }));
+    } else if (engine === 'codex') {
+      const info = resolveCodexInfo();
+      if (!info || !account.dir) throw new Error('Codex 不可用');
+      runner = build(init => createCodexEngine(init, {
+        onContext,
+        baseDeny: this.denyList(this.profileOf(id)),
+        codexPath: info.execPath, accountDir: account.dir!, nativeId: binding?.nativeId, onNativeId, onUsage,
+      }));
+    } else {
+      const pi = resolvePiInfo();
+      if (!pi || !account.dir) throw new Error('Pi 不可用');
+      runner = build(init => createPiEngine(init, {
+        piPath: pi.cliJs ?? pi.rawPath, accountDir: account.dir!, onNativeId, onUsage,
+        sessionFile: binding?.nativeId ?? path.join(cosyeeHome(), 'pi-sessions', id + '.jsonl'),
+        summaryInstructions: () => '保留当前目标、用户约束、改过的文件、验证结果、未解决的问题与在跑的委派。',
+      }));
+    }
+    return this.prepareEngine(id, runner);
+  }
+
+  private createRunner(id: string, cwd: string, isNew: boolean, config: ClientMsgConfig, probe: boolean): MainEngine {
     if (isNew && !this.profiles.isBound(id)) this.drafts.add(id);
     const account = this.accounts?.resolve(id);
     if (account) {
@@ -3634,11 +3876,30 @@ export class Manager {
       ...(this.onKiroTurnEnd ? { onKiroTurnEnd: this.onKiroTurnEnd } : {}),
       now: this.now,
     });
+    const runner = this.buildRunner(id, cwd, isNew, config, probe, init => new Runner(init), account, ledgerCollector);
+    return this.prepareEngine(id, runner);
+  }
+
+  private prepareEngine(id: string, runner: MainEngine) {
+    if (this.isHolding(id)) runner.setHoldForRestart(true);
+    if (this.isDraining(id)) runner.setDraining(true, this.drainReasonOf(id));
+    const initNotes = this.pendingInitNotes.get(id);
+    if (initNotes && initNotes.length > 0) {
+      this.pendingInitNotes.delete(id);
+      for (const note of initNotes) runner.addPendingNote(note);
+    }
+    return runner;
+  }
+
+  private buildRunner(id: string, cwd: string, isNew: boolean, config: ClientMsgConfig, probe: boolean,
+    factory: (init: RunnerInit) => MainEngine, account?: RunnerInit['account'], ledgerCollector: Pick<ClaudeSessionCollector, 'onEvent' | 'dispose'> = {
+      onEvent() {}, dispose() {},
+    }): MainEngine {
     const sessionExists = typeof this.sessions?.locateSync === 'function'
       ? () => !!this.sessions.locateSync(id, cwd, account?.dir)
       : undefined;
     const effectiveNew = isNew || (sessionExists ? !sessionExists() : false);
-    const runner: Runner = new Runner({
+    const runner = factory({
       sessionId: id,
       cwd,
       account,
@@ -3844,13 +4105,6 @@ export class Manager {
         },
       },
     });
-    if (this.isHolding(id)) runner.setHoldForRestart(true);
-    if (this.isDraining(id)) runner.setDraining(true, this.drainReasonOf(id));
-    const initNotes = this.pendingInitNotes.get(id);
-    if (initNotes && initNotes.length > 0) {
-      this.pendingInitNotes.delete(id);
-      for (const note of initNotes) runner.addPendingNote(note);
-    }
     return runner;
   }
 
@@ -3877,6 +4131,8 @@ export class Manager {
     if (this.appliedSkillSig.get(sessionId) === sig) return;
     const r = this.runners.get(sessionId);
     if (!r?.alive) return;
+    // 引擎不支持 apply_flag_settings：跳过（不记签名）
+    if (!canRequest(r, 'apply_flag_settings')) return;
     this.appliedSkillSig.set(sessionId, sig);
     void r.request('apply_flag_settings', { settings: { skillOverrides: map } }).catch(() => {
       this.appliedSkillSig.delete(sessionId);
@@ -3906,7 +4162,7 @@ export class Manager {
   }
 
   /** 首次采集上下文时建立基线：以当时已有的全部 skill 为「见过的」，只写基线、不改任何已生效状态 */
-  private seedSeenSkills(r: Runner, disk: DiskSkill[] | null, synced: ReadonlySet<string>, eff: unknown): void {
+  private seedSeenSkills(r: MainEngine, disk: DiskSkill[] | null, synced: ReadonlySet<string>, eff: unknown): void {
     if (!this.skills?.seen || !this.skills.addSeen || this.skills.seen() !== undefined) return;
     const names = new Set<string>([
       ...Object.keys(this.skills.get()),
@@ -4047,11 +4303,12 @@ export class Manager {
    * 采集上下文：get_context_usage 为主，get_settings（只取 effective.skillOverrides）与 mcp_status 失败时忽略。
    * get_settings 的其余内容含个人信息，这里不保留。
    */
-  private async fetchContext(r: Runner): Promise<ContextUsage> {
+  private async fetchContext(r: MainEngine): Promise<ContextUsage> {
     const [raw, settings, mcp, init, sessionToolLoad] = await Promise.all([
-      r.request('get_context_usage'),
-      r.request('get_settings').catch(() => null),
-      r.request('mcp_status').catch(() => null),
+      // 引擎不支持的 control request：get_context_usage 退回空对象（上下文占用按空数据），get_settings / mcp_status 退回 null
+      canRequest(r, 'get_context_usage') ? r.request('get_context_usage') : Promise.resolve({}),
+      canRequest(r, 'get_settings') ? r.request('get_settings').catch(() => null) : Promise.resolve(null),
+      canRequest(r, 'mcp_status') ? r.request('mcp_status').catch(() => null) : Promise.resolve(null),
       initInfoOf(r),
       this.toolLoadCache.readSession(r.cwd, r.sessionId).catch(() => null),
     ]);
@@ -4118,7 +4375,7 @@ export class Manager {
    * skill / 智能体的描述原文：以 CLI initialize 报告的为准（就是放进系统提示词的那段，含内置）；
    * 不在其中的（已关闭、仅手动）读磁盘上 SKILL.md / 智能体定义的 description。
    */
-  private descriptions(r: Runner, init: InitDescs | null, disk: DiskSkill[] | null): { skills: Map<string, string>; agents: Map<string, string> } {
+  private descriptions(r: MainEngine, init: InitDescs | null, disk: DiskSkill[] | null): { skills: Map<string, string>; agents: Map<string, string> } {
     const skills = new Map(init?.commands ?? []);
     for (const d of disk ?? []) {
       if (skills.has(d.name)) continue;
@@ -4177,7 +4434,7 @@ export class Manager {
   }
 
   /** 有 MCP 服务器还在连接：过一会儿再采一次，让状态与工具列表跟上 */
-  private scheduleMcpRetry(r: Runner, usage: ContextUsage): void {
+  private scheduleMcpRetry(r: MainEngine, usage: ContextUsage): void {
     const id = r.sessionId;
     const pending = usage.mcpServers.some((s) => s.status === 'pending');
     let st = this.mcpRetry.get(id);
@@ -4203,7 +4460,7 @@ export class Manager {
   }
 
   /** 延迟若干毫秒后再采一次（MCP 打开后连接需要时间） */
-  private refetchLater(r: Runner, ms: number): void {
+  private refetchLater(r: MainEngine, ms: number): void {
     setTimeout(() => {
       if (r.alive && this.runners.get(r.sessionId) === r) void this.fetchContext(r).catch(() => {});
     }, ms).unref();
@@ -4213,7 +4470,7 @@ export class Manager {
    * 回合进行中按事件触发的上下文刷新：没人订阅就不采集；距上次不足 CONTEXT_LIVE_MS 则合并成一次尾部刷新；
    * 同一会话同时只有一个请求在途。回合结束时 onTurnEnd 还会再采一次最终值。
    */
-  private scheduleLiveContext(r: Runner): void {
+  private scheduleLiveContext(r: MainEngine): void {
     const id = r.sessionId;
     if (!r.alive || !this.hasSubscribers(id)) return;
     let st = this.ctxLive.get(id);
@@ -4297,7 +4554,13 @@ export class Manager {
     if (!this.accounts) throw new HttpError(400, '多账号未启用');
     const dir = normalizeDir(cwd);
     if (await this.sessions.locate(id, dir)) throw new HttpError(409, '会话已开始，请用「切换账号」');
-    if (account) {
+    const binding = this.engines?.get(id);
+    if (binding && binding.engine !== 'claude') {
+      if (binding.nativeId) throw new HttpError(409, '会话已开始，请用「切换账号」');
+      const next = this.engineAccount?.(binding.engine, account ?? undefined);
+      if (!next) throw new HttpError(400, '引擎账号不可用');
+      this.engines!.set(id, { engine: binding.engine, accountId: next.id });
+    } else if (account) {
       const check = this.accounts.validateTarget?.(account);
       if (check && !check.ok) throw new HttpError(check.code, check.error);
       this.accounts.bind(id, account);
@@ -4305,7 +4568,7 @@ export class Manager {
       this.accounts.unbind?.(id);
     }
     const old = this.runners.get(id);
-    if (old && old.status === 'idle' && old.accountId !== this.accounts.resolve(id).id) {
+    if (old && old.status === 'idle' && old.accountId !== this.sessionAccount(id)?.id) {
       this.runners.delete(id);
       this.clearSessionAccountCache(id);
       old.shutdown(2000);
@@ -4344,7 +4607,7 @@ export class Manager {
   }
 
   private async probeContext(id: string, cwdHint?: string, draft = false): Promise<ContextUsage | null> {
-    let probe: Runner;
+    let probe: MainEngine;
     try {
       probe = await this.startProbe(id, cwdHint, draft);
     } catch (e) {
@@ -4364,7 +4627,7 @@ export class Manager {
    * （实测：不发消息的 --session-id 进程不会写会话文件，探测进程空闲退出后再用 --session-id 新建不冲突。）
    * 会话不存在（且不是草稿）抛 404，启动失败抛原错误。
    */
-  private async startProbe(id: string, cwdHint?: string, draft = false): Promise<Runner> {
+  private async startProbe(id: string, cwdHint?: string, draft = false): Promise<MainEngine> {
     const cwd = cwdHint ? normalizeDir(cwdHint) : (this.cwdOf.get(id) ?? (await this.sessions.findCwd(id)));
     if (!cwd) throw new HttpError(404, '会话不存在');
     const loc = await this.sessions.locate(id, cwd);
@@ -4372,7 +4635,7 @@ export class Manager {
     const existing = this.runners.get(id);
     if (existing?.alive) return existing;
     // 配置只用于启动参数；进程随后可复用，真正发消息时 send 会按需 set_model 等
-    const probe = this.createRunner(id, cwd, !loc, this.configs?.get(id) ?? { model: 'sonnet', effort: 'medium' }, true);
+    const probe = this.createEngine(id, cwd, !loc, this.configs?.get(id) ?? { model: 'sonnet', effort: 'medium' }, true);
     this.runners.set(id, probe);
     try {
       probe.start();
@@ -4404,7 +4667,8 @@ export class Manager {
       if (reason) throw new HttpError(400, reason);
     }
     this.skills.setMany(Object.fromEntries(entries));
-    const alive = [...this.runners.values()].filter((r) => r.alive);
+    // 只对支持 apply_flag_settings 的引擎下发（其余跳过）
+    const alive = [...this.runners.values()].filter((r) => r.alive && canRequest(r, 'apply_flag_settings'));
     await Promise.all(
       alive.map(async (r) => {
         try {
@@ -4632,7 +4896,7 @@ export class Manager {
       const { id: newId, profile: current } = this.profiles.commit(clean, apply, sessionId);
       this.mirrorCurrentProfile();
 
-      const targets: Runner[] =
+      const targets: MainEngine[] =
         apply === 'new'
           ? []
           : apply === 'live'
@@ -4846,7 +5110,8 @@ export class Manager {
     const settings = window
       ? { env: { CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(window) }, autoCompactEnabled: true }
       : { env: {}, autoCompactEnabled: null };
-    const alive = [...this.runners.values()].filter((r) => r.alive);
+    // 只对支持 apply_flag_settings 的引擎下发（其余跳过）
+    const alive = [...this.runners.values()].filter((r) => r.alive && canRequest(r, 'apply_flag_settings'));
     await Promise.all(
       alive.map(async (r) => {
         try {
@@ -4884,7 +5149,8 @@ export class Manager {
     for (const m of [this.initSkills, this.initSkillsByCwd]) {
       for (const [k, list] of m) m.set(k, list.filter((n) => n !== name));
     }
-    const alive = [...this.runners.values()].filter((r) => r.alive);
+    // 只对支持 apply_flag_settings 的引擎下发（其余跳过）
+    const alive = [...this.runners.values()].filter((r) => r.alive && canRequest(r, 'apply_flag_settings'));
     await Promise.all(
       alive.map(async (r) => {
         try {
@@ -4975,6 +5241,8 @@ export class Manager {
   async toggleMcp(id: string, server: string, enabled: boolean, cwdHint?: string, draft = false): Promise<ContextUsage | null> {
     let r = this.runners.get(id);
     if (!r?.alive) r = await this.startProbe(id, cwdHint, draft);
+    // 引擎不支持 mcp_toggle：明确拒绝（用户主动操作，不静默吞掉）
+    if (!canRequest(r, 'mcp_toggle')) throw new HttpError(400, '当前引擎不支持切换 MCP');
     try {
       await r.request('mcp_toggle', { serverName: server, enabled });
     } catch (e) {
@@ -4996,7 +5264,8 @@ export class Manager {
     if (t.length > TITLE_MAX_INPUT) throw new HttpError(400, '标题过长');
     const r = this.runners.get(id);
     let done = false;
-    if (r?.alive) {
+    // 引擎不支持 rename_session：直接写会话文件
+    if (r?.alive && canRequest(r, 'rename_session')) {
       try {
         await r.request('rename_session', { title: t, source: 'host', session_id: id });
         done = true;
@@ -5031,12 +5300,35 @@ export class Manager {
     const dir = normalizeDir(cwd);
     const srcProfileId = this.profileIdOf(id);
     // 分支沿用来源会话的账号：消息段的提示词缓存按组织隔离，换了账号首轮会把整段历史重写一遍
-    const srcAccountId = this.runners.get(id)?.accountId ?? this.accounts?.resolve(id).id ?? null;
+    const srcAccountId = this.runners.get(id)?.accountId ?? this.sessionAccount(id)?.id ?? null;
+    const binding = this.engines?.get(id);
+    let nativeId: string | undefined;
+    if (binding && binding.engine !== 'claude') {
+      if (binding.engine === 'agy' && targetId) throw new HttpError(400, 'agy 只支持整会话分支');
+      if (!binding.nativeId || !await this.sessions.locate(id, dir)) throw new HttpError(404, '会话不存在');
+      const existing = this.runners.get(id);
+      const config = existing?.config ?? this.configs?.get(id);
+      if (!config) throw new HttpError(400, '缺少会话配置');
+      const engine = existing ?? this.createEngine(id, dir, false, config, true);
+      if (!engine.fork || !engine.caps.fork) throw new HttpError(400, '不支持分支');
+      if (!existing) this.runners.set(id, engine);
+      try {
+        nativeId = await engine.fork(targetId);
+      } catch (e) {
+        if (!existing) await this.awaitRunnerExit(id);
+        throw e;
+      }
+    }
     const res = await this.sessions.fork(id, dir, targetId);
+    if (nativeId && binding) {
+      this.engines!.set(res.sessionId, { ...binding, nativeId });
+      const config = this.runners.get(id)?.config ?? this.configs?.get(id);
+      if (config) this.configs?.set(res.sessionId, config);
+    }
     this.forks?.set(res.sessionId, dir, id);
     this.inheritStageSession(id, res.sessionId, dir, false);
     this.profiles.bind(res.sessionId, srcProfileId);
-    if (this.accounts && srcAccountId) this.accounts.bind(res.sessionId, srcAccountId);
+    if (!nativeId && this.accounts && srcAccountId) this.accounts.bind(res.sessionId, srcAccountId);
     // 新开的分支会话自动置顶
     this.cwdOf.set(res.sessionId, dir);
     if (this.pins?.autoPin(res.sessionId, dir)) this.notifySidebar();
@@ -5093,7 +5385,12 @@ export class Manager {
     const { permissionMode: _pm, ...base } = baseCfg;
     const config: SessionConfig = base;
     // 指定账号：在改动任何状态之前校验，失败时原会话不受影响
-    if (opts.account !== undefined) {
+    const binding = this.engines?.get(id);
+    const native = binding && binding.engine !== 'claude' ? { engine: binding.engine, accountId: binding.accountId } : null;
+    if (native) {
+      const target = opts.account ?? native.accountId;
+      if (!target || !this.engineAccount?.(native.engine, target)) throw new HttpError(400, '引擎账号不可用');
+    } else if (opts.account !== undefined) {
       if (!this.accounts) throw new HttpError(400, '多账号未启用');
       const check = this.accounts.validateTarget?.(opts.account);
       if (check && !check.ok) throw new HttpError(check.code, check.error);
@@ -5123,7 +5420,9 @@ export class Manager {
       r!.interrupt();
     }
 
-    if (this.accounts && opts.account !== undefined) {
+    if (native) {
+      this.engines!.set(newId, { engine: native.engine, accountId: opts.account ?? native.accountId });
+    } else if (this.accounts && opts.account !== undefined) {
       this.accounts.bind(newId, opts.account);
     } else {
       const srcAccountId = r?.accountId ?? this.accounts?.resolve?.(id)?.id ?? null;
@@ -5198,6 +5497,8 @@ export class Manager {
     this.dots?.setWaiting?.(id, false);
     this.pins?.clear(id);
     this.accounts?.unbind?.(id);
+    this.engines?.delete(id);
+    this.hostCompact.delete(id);
     if (!this.profiles.unbind(id)) this.profiles.gc();
     this.configs?.delete?.(id);
     this.waitingOf.delete(id);
@@ -5462,7 +5763,7 @@ export class Manager {
       if (st.deleted[id] || this.hasLiveRunner(id) || this.drafts.has(id) || this.pendingResume.has(id)) continue;
       const cwd = st.autoPinned[id]?.cwd ?? st.stops[id]?.cwd;
       if (cwd && !dirExists(cwd)) continue;
-      const accountDir = this.accounts?.resolve(id)?.dir ?? null;
+      const accountDir = this.sessionAccount(id)?.dir ?? null;
       if (this.sessions.locateSync(id, cwd, accountDir)) continue;
       this.forgetSession(id, { notify: false });
       cleaned = true;
@@ -5508,7 +5809,7 @@ export class Manager {
     let account: string | undefined;
     let suggest: { account: string; remainPct: number } | undefined;
     if (ev.kind === 'rate_limit') {
-      account = this.runners.get(id)?.accountId ?? this.accounts?.resolve(id).id ?? undefined;
+      account = this.runners.get(id)?.accountId ?? this.sessionAccount(id)?.id ?? undefined;
       if (account && this.suggestAccount) {
         try {
           const picked = this.suggestAccount(account);
@@ -5867,7 +6168,8 @@ export class Manager {
       if (!v.ok) return v;
     }
     // ── 校验通过，开始改状态 ──
-    const fromAccount = this.runners.get(id)?.accountId ?? this.accounts.resolve(id).id;
+    const fromAccount = this.runners.get(id)?.accountId ?? this.sessionAccount(id)?.id;
+    if (!fromAccount) return { ok: false, code: 410, error: '原账号不可用' };
     const stop = this.stops?.get(id);
     if (stop?.state === 'waiting') this.retryCancel(id);
     const org = req.organize;
@@ -5891,7 +6193,7 @@ export class Manager {
     this.stops?.clear(id);
     if (opts.record !== false) {
       try {
-        this.onHandoffStarted?.(fromAccount, { organize: { ...req.organize }, target: { ...req.target } });
+        this.onHandoffStarted?.(handoffPrefKey(this.engineIdOf(id), fromAccount), { organize: { ...req.organize }, target: { ...req.target } });
       } catch { /* 记录失败不影响交接 */ }
     }
     return { ok: true };
@@ -5906,7 +6208,7 @@ export class Manager {
     let organize: HandoffChoice = { account: fromAccount, model: cur.model, effort: cur.effort };
     const def = this.defaultConfigForAccount(id, fromAccount);
     let target: HandoffChoice = { account: fromAccount, model: def.model, effort: def.effort };
-    const saved = this.handoffPrefOf?.(fromAccount) ?? null;
+    const saved = this.handoffPrefOf?.(handoffPrefKey(this.engineIdOf(id), fromAccount)) ?? null;
     if (saved && this.validateHandoffChoice(id, saved.organize).ok) organize = { ...saved.organize };
     if (saved && this.validateHandoffChoice(id, saved.target).ok) target = { ...saved.target };
     return { organize, target };
@@ -6043,8 +6345,10 @@ export class Manager {
    */
   applyModelToSession(id: string, accountId: string, model: string, effort?: Effort): SessionConfig | null {
     const base = this.configs?.get(id) ?? this.runners.get(id)?.config ?? null;
-    const acc = this.alignAccountOf(accountId, this.targetDirOf(id, accountId));
-    const nextEffort = clampEffort(effort ?? base?.effort ?? 'medium', effortsFor(model, acc.cliModels));
+    const requested = effort ?? base?.effort ?? 'medium';
+    const nextEffort = this.engineIdOf(id) === 'claude'
+      ? clampEffort(requested, effortsFor(model, this.alignAccountOf(accountId, this.targetDirOf(id, accountId)).cliModels))
+      : requested;
     if (base && base.model === model && base.effort === nextEffort) return base;
     const next: SessionConfig = { ...(base ?? {}), model, effort: nextEffort };
     this.configs?.set(id, next);
@@ -6054,6 +6358,7 @@ export class Manager {
 
   /** 发送前按「实际会用的账号」对齐配置；旧账号的进程还在跑时（消息直接进它的 stdin）不动 */
   private alignedForSend(id: string, config: SessionConfig): SessionConfig {
+    if (this.engineIdOf(id) !== 'claude') return config;
     if (!this.accounts) return config;
     const res = this.accounts.resolve(id);
     const existing = this.runners.get(id);
@@ -6071,11 +6376,18 @@ export class Manager {
     target: string,
     opts: { model?: string; run?: boolean } = {},
   ): { ok: true } | { ok: false; error: string; code: 400 | 404 | 409 | 410 } {
-    if (!this.accounts) return { ok: false, error: '多账号未启用', code: 400 };
-    const check = this.accounts.validateTarget?.(target);
-    if (check && !check.ok) return { ok: false, error: check.error, code: check.code };
-    if (opts.model !== undefined && !this.modelAvailableOnAccount(id, target, opts.model)) {
-      return { ok: false, error: `该账号不支持模型 ${opts.model}`, code: 400 };
+    const engine = this.engineIdOf(id);
+    if (engine !== 'claude') {
+      if (!this.engineAccount?.(engine, target)) return { ok: false, error: '账号不存在', code: 404 };
+      const models = this.modelLists.get(engine + ':' + target)?.map(m => m.id);
+      if (opts.model && models?.length && !models.includes(opts.model)) return { ok: false, error: '模型不可用', code: 400 };
+    } else {
+      if (!this.accounts) return { ok: false, error: '多账号未启用', code: 400 };
+      const check = this.accounts.validateTarget?.(target);
+      if (check && !check.ok) return { ok: false, error: check.error, code: check.code };
+      if (opts.model !== undefined && !this.modelAvailableOnAccount(id, target, opts.model)) {
+        return { ok: false, error: `该账号不支持模型 ${opts.model}`, code: 400 };
+      }
     }
     if (opts.run === true) {
       const stop = this.stops?.get(id);
@@ -6116,8 +6428,20 @@ export class Manager {
     const valid = this.validateAccountSwitch(id, target, opts);
     if (!valid.ok) return Promise.resolve(valid);
 
-    const from = this.runners.get(id)?.accountId ?? this.accounts!.resolve(id).id;
+    const binding = this.engines?.get(id);
+    const native = binding && binding.engine !== 'claude' ? binding : undefined;
+    const from = this.runners.get(id)?.accountId ?? native?.accountId ?? this.sessionAccount(id)?.id;
+    if (!from) return Promise.resolve({ ok: false, error: '原账号不可用', code: 410 });
+    const previous = native ? this.configs?.get(id) ?? this.runners.get(id)?.config : undefined;
+    const bind = () => {
+      if (native) this.engines!.set(id, { ...this.engines!.get(id), accountId: target });
+      else this.accounts!.bind(id, target);
+    };
     const applyConfig = (): void => {
+      if (native) {
+        if (previous) this.applyModelToSession(id, target, opts.model ?? previous.model, opts.effort);
+        return;
+      }
       // 模型配置跟着账号走：给了 model 就显式应用，否则旧账号专属的模型别名在新账号不存在时对齐
       if (opts.model !== undefined) this.applyModelToSession(id, target, opts.model, opts.effort);
       else this.alignConfigToAccount(id, target);
@@ -6146,7 +6470,7 @@ export class Manager {
     const run = async (): Promise<SwitchAccountResult> => {
       let drainStarted = false;
       let bindWritten = false;
-      const prevBound = this.accounts!.boundAccount?.(id) ?? null;
+      const prevBound = native ? from : this.accounts!.boundAccount?.(id) ?? null;
 
       try {
         let cwd = this.cwdOf.get(id) ?? this.runners.get(id)?.cwd;
@@ -6166,7 +6490,7 @@ export class Manager {
 
         // 与当前实际账号相同：只改绑定 / 配置，不排空
         if (from === target) {
-          this.accounts!.bind(id, target);
+          bind();
           applyConfig();
           this.notifySidebar();
           maybeRun();
@@ -6190,7 +6514,7 @@ export class Manager {
           return { ok: false, error: '已取消切换', code: 409 };
         }
 
-        const recheck = this.accounts!.validateTarget?.(target);
+        const recheck = native ? this.validateAccountSwitch(id, target, opts) : this.accounts!.validateTarget?.(target);
         if (recheck && !recheck.ok) {
           const code: 400 | 404 | 409 | 410 = recheck.code === 404 ? 410 : recheck.code;
           this.cancelSessionDrain(id, { release: true });
@@ -6216,8 +6540,25 @@ export class Manager {
         await this.awaitRunnerExit(id);
         this.clearSessionAccountCache(id);
 
-        this.accounts!.bind(id, target);
+        const latest = this.engines?.get(id);
+        if (native && (!previous || !latest?.nativeId)) throw new Error('缺少原生会话或配置');
+        if (latest?.engine === 'codex' && latest.nativeId) {
+          const copied = await migrateCodexSession({ sessionId: latest.nativeId, cwd: cwd ?? '', fromAccountId: from, toAccountId: target });
+          if (!copied.ok) throw new Error(copied.reason);
+        }
+        if (latest?.engine === 'agy' && latest.nativeId) {
+          const src = this.engineAccount?.('agy', from)?.dir;
+          const dst = this.engineAccount?.('agy', target)?.dir;
+          if (!src || !dst) throw new Error('账号目录不可用');
+          copyAgyConversation(src, dst, latest.nativeId);
+        }
+        bind();
         bindWritten = true;
+        if (native && previous && cwd && latest?.nativeId) {
+          const next = this.createEngine(id, cwd, false, { ...previous, model: opts.model ?? previous.model, effort: opts.effort ?? previous.effort }, true);
+          this.runners.set(id, next);
+          await next.loadSession?.();
+        }
 
         const forced = Boolean(opts.force || entry.forced || outcome === 'forced');
         try {
@@ -6253,12 +6594,22 @@ export class Manager {
       } catch (e) {
         if (bindWritten) {
           try {
-            if (prevBound) this.accounts?.bind(id, prevBound);
+            if (native) {
+              await this.awaitRunnerExit(id);
+              this.engines!.set(id, { ...this.engines!.get(id), accountId: from });
+              if (previous) this.configs?.set(id, previous);
+            } else if (prevBound) this.accounts?.bind(id, prevBound);
             else this.accounts?.unbind?.(id);
           } catch { /* ignore */ }
         }
         if (drainStarted) {
           this.cancelSessionDrain(id, { release: true });
+        }
+        if (native?.engine === 'agy' && previous && drainStarted && entry.stage === 'switching') {
+          this.emitAccountSwitch({ sessionId: id, state: 'failed', from, to: target, error: '迁移失败，改用交接' });
+          this.activeAccountSwitches.delete(id);
+          const organize = { account: from, model: previous.model, effort: previous.effort };
+          return this.handoffSession(id, { organize, target: { account: target, model: opts.model ?? previous.model, effort: opts.effort ?? previous.effort } }, { record: false });
         }
         const errMsg = e instanceof Error ? e.message : String(e);
         this.emitAccountSwitch({
@@ -6276,7 +6627,7 @@ export class Manager {
       }
     };
 
-    void run().then(resolvePromise);
+    void run().then(resolvePromise, error => resolvePromise({ ok: false, error: String(error), code: 409 }));
     return promise;
   }
 
@@ -6488,7 +6839,7 @@ export class Manager {
 
   /** 会话当前进程所属的账号；没有进程为 null */
   runnerAccount(sessionId: string): string | null {
-    return this.runners.get(sessionId)?.accountId ?? null;
+    return this.runners.get(sessionId)?.accountId ?? this.engines?.get(sessionId).accountId ?? null;
   }
 
   get runnerCount(): number {

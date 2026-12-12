@@ -1,0 +1,146 @@
+// 主会话引擎类型缝：Manager 只通过 MainEngine 持有会话引擎（现有 claude Runner，之后的 agy / pi）。
+// 成员签名与 claude/runner.ts 的 Runner 公开面一致；改 Runner 的公开签名时要同步改这里（types.test.ts 编译期兜底）。
+import type {
+  PendingPrompt,
+  PromptReply,
+  QueueItem,
+  QueueMode,
+  RunStatus,
+  SessionConfig,
+  SubagentMode,
+  WaitingDetail,
+  CosyeeUserEvent,
+} from '@cosyee/shared';
+import type { InflightPhase } from '../state.js';
+import type { DrainReason, RunnerHooks } from '../claude/runner.js';
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type Json = Record<string, any>;
+
+export type EngineId = 'claude' | 'agy' | 'pi' | 'codex';
+
+export interface EngineModel {
+  id: string;
+  name: string;
+  efforts?: string[];
+}
+
+export interface EngineCaps {
+  /** 运行中插话（mode:'next'） */
+  steer: boolean;
+  rewind: 'native' | 'fork' | false;
+  fork: boolean;
+  /** host = 由 Cosyee 按用量触发 */
+  compact: 'native' | 'host';
+  /** 引擎支持的 control request subtype（cc 为 6 种；新引擎为空） */
+  controlRequests: readonly string[];
+  images: boolean;
+  models(): Promise<EngineModel[]>;
+}
+
+/** 引擎事件回调：沿用 RunnerHooks 的全部事件，名字与语义不变 */
+export type EngineHooks = RunnerHooks;
+
+/** claude 引擎支持的 control request subtype */
+export const CLAUDE_CONTROL_REQUESTS = [
+  'apply_flag_settings',
+  'get_context_usage',
+  'get_settings',
+  'mcp_status',
+  'mcp_toggle',
+  'rename_session',
+] as const;
+
+export const claudeCaps: EngineCaps = {
+  steer: true,
+  rewind: 'native',
+  fork: true,
+  compact: 'native',
+  controlRequests: CLAUDE_CONTROL_REQUESTS,
+  images: true,
+  // 模型表按账号缓存，Manager.engineList 读取 cliModels.ts 的结果。
+  models: async () => [],
+};
+
+export interface MainEngine {
+  readonly engine: EngineId;
+  readonly caps: EngineCaps;
+
+  // 身份
+  readonly sessionId: string;
+  readonly cwd: string;
+  readonly accountId: string | null;
+
+  // 状态
+  readonly status: RunStatus;
+  readonly phase: InflightPhase | null;
+  readonly phaseToolUseId: string | undefined;
+  readonly config: SessionConfig;
+  readonly alive: boolean;
+  readonly exited: boolean;
+  readonly pid: number | undefined;
+  readonly holdingForRestart: boolean;
+  readonly awaitingBackground: boolean;
+  readonly draining: boolean;
+
+  // 生命周期
+  start(): void;
+  shutdown(graceMs?: number): void;
+  killSync(): void;
+  kill(): void;
+
+  // 回合
+  send(
+    text: string,
+    config: SessionConfig,
+    id?: string,
+    mode?: QueueMode,
+    origin?: CosyeeUserEvent['origin'],
+    source?: CosyeeUserEvent['source'],
+  ): void;
+  inject(text: string, config: SessionConfig): void;
+  pushExternal(e: Json): void;
+  interrupt(): void;
+  fork?(targetId?: string): Promise<string>;
+  loadSession?(): Promise<void>;
+  rewind(targetId: string): Promise<Json>;
+  sendNow(id: string): Promise<{ ok: boolean; state?: string }>;
+  cancelQueued(id: string): Promise<{ ok: boolean; text?: string }>;
+
+  // 队列与卡片
+  queueItems(): QueueItem[];
+  promptItems(): PendingPrompt[];
+  reply(id: string, reply: PromptReply): boolean;
+  holdPrompt(id: string, hold: boolean, manual?: boolean): boolean;
+  retimePrompt(id: string, seconds: number): boolean;
+  addPendingNote(note: string): void;
+
+  // 排空 / 重启
+  setHoldForRestart(enabled: boolean): void;
+  setDraining(enabled: boolean, reason?: DrainReason): void;
+  clearHeldForRestart(): void;
+  reclaimStdinQueued(): QueueItem[];
+
+  // 重建判定
+  readonly resetPending: boolean;
+  readonly compactedAt: number;
+  readonly liveChangedAt: number;
+  markInputsChanged(): void;
+  canReset(): boolean;
+
+  // 配置 / 实时生效
+  setConfig(config: SessionConfig): void;
+  profileId: string | null;
+  readonly startPeerPrompt: string | null;
+  readonly liveDisabled: string[];
+  liveApply(baseDeny: string[], profileId: string): Promise<void>;
+  runningSubagent(baseDeny?: readonly string[]): SubagentMode;
+
+  // 观察
+  snapshot(): { status: RunStatus; events: unknown[] };
+  waitingDetail(): WaitingDetail | null;
+
+  // 能力可选（由 caps 声明，Manager 先查再调）
+  request(subtype: string, extra?: Json, timeoutMs?: number): Promise<Json>;
+  initInfo?(): Promise<Json | null>;
+}

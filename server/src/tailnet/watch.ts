@@ -1,7 +1,7 @@
 // 「网络」页的服务端：采集 + 诊断 + 后台巡检 + 手动优化（disco ping 触发打洞）。
-// 巡检每 10 分钟一轮：对在线、未过期且走 DERP 或闲置的 peer 做一轮 tailscale ping --c 10；
+// 巡检每分钟按退避时间：对在线、未过期且走 DERP 或闲置的 peer 做一轮 tailscale ping --c 10；
 // 连续 3 轮仍是中继的标「持续中继」。结果只给「网络」页看，不写进 evolve 问题列表。
-// 直连保活每 25 秒对在线的非手机节点做一次 tailscale ping --c 1：CLI ping 会刷新 magicsock 的会话活跃时间
+// 直连保活每 25 秒对在线的桌面和直连手机节点做一次 tailscale ping --c 1：CLI ping 会刷新 magicsock 的会话活跃时间
 // （闲置超过 45 秒就停心跳，NAT / 有状态防火墙的映射随后过期，下次有流量时先掉回 DERP），
 // 保活让两端一直每 3 秒心跳，映射不过期；同时用结果记录路径切换，近 1 小时切换多的判「直连不稳定」。
 // 设置（已知代理出口、保活开关）存 <dataHome>/tailnet/network.json，最近一次探测结果存 <dataHome>/tailnet/probes.json。
@@ -10,17 +10,18 @@ import path from 'node:path';
 import type { NetLastProbe, NetPeerPath, NetProbeKind, NetworkFixPrompt, NetworkStatus } from '@cosyee/shared';
 import { scheduler } from '../scheduler/index.js';
 import { NetworkProbe, type NetworkProbeOptions } from './bypassWatch.js';
-import { pingPeer, readStatus, supportsBypassTun, tailscaleCli, type PingResult } from './cli.js';
+import { pingPeer, readBypassTunState, rebindTailscale, tailscaleCli, type PingResult } from './cli.js';
+import { DirectHealer } from './heal.js';
 import { diagnoseAll } from './diagnose.js';
 import { collectPaths, detectProxyProcs, type Collected } from './paths.js';
 import type { TailnetNodes } from './nodes.js';
 
-export const WATCH_INTERVAL_MS = 10 * 60_000;
+export const WATCH_INTERVAL_MS = 60_000;
+const PROBE_TTL_MS = 10 * 60_000;
 export const IDLE_PROBE_MIN_INTERVAL_MS = 2 * 60_000;
 const PING_CONCURRENCY = 4;
 const WATCH_OWNER = 'tailnet.watch';
 const WATCH_JOB = 'tailnet.watch';
-const NETCHECK_JOB = 'tailnet.netcheck';
 const KEEPALIVE_JOB = 'tailnet.keepalive';
 const IDLE_PROBE_JOB = 'tailnet.idleProbe';
 let idleProbeSequence = 0;
@@ -34,7 +35,7 @@ export const KEEPALIVE_MS = 25_000;
 export const FLIP_WINDOW_MS = 60 * 60_000;
 /** 保活用的节点列表缓存多久（status + netmap 比 ping 重，不必每轮都采） */
 const PEER_LIST_TTL_MS = 2 * 60_000;
-/** 手机等移动端不保活：一直心跳会耗电 */
+/** 移动端只保活已建立的直连 */
 const MOBILE_OS = new Set(['android', 'ios', 'ipados', 'tvos']);
 
 export interface NetworkSettings {
@@ -50,7 +51,7 @@ interface PathTrack {
 }
 
 export function keepAliveEligible(p: NetPeerPath, now: number): boolean {
-  return p.online && !isExpired(p, now) && !!p.ip && !MOBILE_OS.has(p.os.trim().toLowerCase());
+  return p.online && !isExpired(p, now) && !!p.ip && (p.path === 'direct' || !MOBILE_OS.has(p.os.trim().toLowerCase()));
 }
 
 export interface NetworkServiceOptions extends NetworkProbeOptions {
@@ -63,6 +64,7 @@ export interface NetworkServiceOptions extends NetworkProbeOptions {
   /** 测试注入 */
   collect?: () => Promise<Collected>;
   ping?: (ip: string, count: number) => Promise<PingResult>;
+  rebind?: () => Promise<void>;
   proxyProcs?: () => Promise<string[]>;
 }
 
@@ -92,6 +94,7 @@ export class NetworkService {
   private started = false;
   private stopped = false;
   private keepAliveScheduled = false;
+  private readonly healer: DirectHealer;
   private readonly networkProbe: NetworkProbe;
   private keepTicking = false;
   private peerList: { at: number; peers: NetPeerPath[] } | null = null;
@@ -106,6 +109,31 @@ export class NetworkService {
     this.networkProbe = new NetworkProbe(opts.dataHome, this.now, opts);
     this.settings = this.load();
     this.loadProbes();
+    this.healer = new DirectHealer({
+      dataHome: opts.dataHome, now: this.now,
+      networkKey: () => this.networkProbe.networkKey(),
+      netcheck: async (network) => this.networkProbe.cached(network),
+      readBypass: opts.readBypassTun ?? readBypassTunState,
+      manual: () => this.networkProbe.manual,
+      applyBypass: (enabled, network) => this.networkProbe.applyAutomatic(enabled, network),
+      rebind: opts.rebind ?? rebindTailscale,
+      collect: async () => {
+        const c = await this.collect();
+        this.peerList = { at: this.now(), peers: c.peers.map((p) => ({ ...p })) };
+        for (const p of c.peers) {
+          if (!p.online || p.path === 'direct' || p.path === 'peer-relay') this.relayRounds.delete(p.id);
+          const probe = this.probes.get(p.id);
+          if (probe) p.probe = probe;
+        }
+        return c;
+      },
+      ping: async (_, __, p) => {
+        const r = await this.probe(p);
+        if (r?.kind === 'derp') this.relayRounds.set(p.id, (this.relayRounds.get(p.id) ?? 0) + 1);
+        else if (r && r.kind !== 'timeout') this.relayRounds.delete(p.id);
+        return r;
+      },
+    });
   }
 
   private loadProbes(): void {
@@ -184,6 +212,7 @@ export class NetworkService {
     if (this.started) return;
     this.started = true;
     this.stopped = false;
+    this.networkProbe.refresh();
     const every = Math.max(1, this.opts.intervalMs ?? WATCH_INTERVAL_MS);
     const startedAt = Date.now();
     // 首轮等 tailscaled 建连，后续仍从启动时间计算周期。
@@ -207,23 +236,6 @@ export class NetworkService {
         setNextAt(nextRoundAt(now()));
       },
     });
-    if (process.platform === 'win32' && !this.opts.collect) {
-      scheduler.register({
-        id: NETCHECK_JOB,
-        owner: WATCH_OWNER,
-        title: '检测绕开代理 TUN 的网络状态',
-        group: 'tailnet',
-        lane: 'process',
-        cost: 'medium',
-        schedule: { kind: 'interval', everyMs: 60_000 },
-        run: async () => {
-          const st = await readStatus();
-          if (st.BackendState === 'Running' && supportsBypassTun(st.Version ?? '')) {
-            await this.networkProbe.observe(st.Version ?? '', true);
-          }
-        },
-      });
-    }
     if (this.keepAliveSetting) this.startKeepAlive();
   }
 
@@ -296,7 +308,9 @@ export class NetworkService {
         while (i < list.length) {
           const p = list[i++]!;
           try {
-            if (this.observe(p.id, await ping(p.ip, 1))) changed = true;
+            const r = await ping(p.ip, 1);
+            if (this.observe(p.id, r)) changed = true;
+            if (MOBILE_OS.has(p.os.trim().toLowerCase()) && r.kind !== 'direct') this.peerList = null;
           } catch {
             /* 单个节点失败不影响其他节点 */
           }
@@ -334,7 +348,7 @@ export class NetworkService {
         ...(probe ? { probe, lastProbe } : {}),
       };
       // 闲置节点的 status 没有路径信息：10 分钟内的新鲜探测覆盖当前路径；超过 10 分钟只保留 lastProbe
-      if (q.path === 'idle' && probe && now - probe.at < WATCH_INTERVAL_MS) {
+      if (q.path === 'idle' && probe && now - probe.at < PROBE_TTL_MS) {
         if (probe.kind === 'direct') {
           q.path = 'direct';
           q.curAddr = probe.via;
@@ -357,7 +371,7 @@ export class NetworkService {
       if (!p.online || isExpired(p, now) || !p.ip || p.path !== 'idle') return false;
       if (this.optimizing.has(p.id)) return false;
       const probe = this.probes.get(p.id);
-      if (probe && now - probe.at < WATCH_INTERVAL_MS) return false;
+      if (probe && now - probe.at < PROBE_TTL_MS) return false;
       const lastTry = this.lastProbeAttempt.get(p.id);
       if (lastTry !== undefined && now - lastTry < IDLE_PROBE_MIN_INTERVAL_MS) return false;
       return true;
@@ -404,15 +418,13 @@ export class NetworkService {
     }
     const now = this.now();
     const c = this.overlay(raw, now);
-    this.triggerIdleProbes(raw.peers, now);
+    if (!this.watching) this.triggerIdleProbes(raw.peers, now);
     const optimizing = [...this.optimizing];
     const proxyExits = this.proxyExits;
-    const [proxyProcs, { netcheck, bypassTun, bypassAutoOff }] = await Promise.all([
-      (this.opts.proxyProcs ?? detectProxyProcs)(),
-      this.networkProbe.observe(c.self.version),
-    ]);
+    const proxyProcs = await (this.opts.proxyProcs ?? detectProxyProcs)();
+    const { netcheck, bypassTun, bypassAutoOff } = this.networkProbe.observe(c.self.version);
     const self = { ...c.self, bypassTun };
-    const input = { self, peers: c.peers, proxyExits, proxyProcs, optimizing, now, netcheck };
+    const input = { self, peers: c.peers, proxyExits, proxyProcs, optimizing, now, netcheck, exhausted: this.healer.exhausted };
     let peers = diagnoseAll(input);
     const candidates = peers.flatMap((p) => p.diagnosis.relayCandidates?.map((r) => r.ip) ?? []);
     if (nodes && candidates.length) {
@@ -443,6 +455,11 @@ export class NetworkService {
     this.lastProbeAttempt.set(p.id, this.now());
     try {
       const r = await (this.opts.ping ?? pingPeer)(p.ip, 10);
+      // 手机打通后下一轮就应保活，不能等到下一次分钟巡检。
+      if (MOBILE_OS.has(p.os.trim().toLowerCase())) {
+        const cached = this.peerList?.peers.find((q) => q.id === p.id);
+        if (cached) cached.path = r.kind === 'timeout' ? 'idle' : r.kind;
+      }
       this.probes.set(p.id, { at: this.now(), kind: r.kind, via: r.via, latencyMs: r.latencyMs });
       this.saveProbes();
       if (this.tracks.has(p.id)) this.observe(p.id, r);
@@ -485,21 +502,8 @@ export class NetworkService {
     if (this.ticking) return;
     this.ticking = true;
     try {
-      const c = await this.collect();
-      if (supportsBypassTun(c.self.version)) await this.networkProbe.observe(c.self.version, true);
-      const now = this.now();
-      const targets = c.peers.filter((p) => p.online && !isExpired(p, now) && !!p.ip && (p.path === 'derp' || p.path === 'idle'));
-      const results = await this.probeAll(targets);
-      const targetIds = new Set(targets.map((p) => p.id));
-      for (const p of c.peers) {
-        if (!targetIds.has(p.id)) {
-          if (p.path === 'direct' || p.path === 'peer-relay' || !p.online) this.relayRounds.delete(p.id);
-          continue;
-        }
-        const r = results.get(p.id);
-        if (r && r.kind === 'derp') this.relayRounds.set(p.id, (this.relayRounds.get(p.id) ?? 0) + 1);
-        else if (r && (r.kind === 'direct' || r.kind === 'peer-relay')) this.relayRounds.delete(p.id);
-      }
+      this.networkProbe.refresh();
+      await this.networkProbe.serialize(() => this.healer.tick());
       this.watchedAt = this.now();
     } catch {
       /* tailscaled 不可用：等下一轮 */

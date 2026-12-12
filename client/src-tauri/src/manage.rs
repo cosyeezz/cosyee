@@ -622,6 +622,9 @@ fn handle(route: Route, body: &Value, ctx: Ctx) -> Result<Value, ApiErr> {
             Ok(json!({ "bypassTun": enabled }))
         }
         Route::TailnetUpgrade => {
+            if !ctx.loopback {
+                return Err(ApiErr::new(403, None, "只允许在本机升级 Tailscale"));
+            }
             let resp = system::upgrade_remote().map_err(|e| {
                 if e.contains("正在进行") {
                     ApiErr::busy(e)
@@ -631,7 +634,7 @@ fn handle(route: Route, body: &Value, ctx: Ctx) -> Result<Value, ApiErr> {
             })?;
             to_value(resp)
         }
-        Route::TailnetVersion => to_value(system::version_info()),
+        Route::TailnetVersion => to_value(system::version_info(ctx.loopback)),
         Route::TailnetCtlStatus => to_value(controller::current_snapshot()),
         Route::TailnetStart => to_value(controller::start_managed(ctx.loopback).map_err(ApiErr::conflict)?),
         Route::TailnetStop => to_value(controller::stop_managed().map_err(ApiErr::conflict)?),
@@ -872,6 +875,8 @@ mod tests {
         tauri::async_runtime::block_on(async {
             let l = dispatch("GET", "/fs/list", None, remote).await.unwrap();
             assert!(l["roots"].as_array().is_some_and(|r| !r.is_empty()) && l["path"].is_null());
+            let e = dispatch("POST", "/tailnet/upgrade", None, remote).await.unwrap_err();
+            assert_eq!(e.status, 403);
             let e = dispatch("POST", "/daemon/exit", None, remote).await.unwrap_err();
             assert_eq!(e.status, 403);
             let e = dispatch("POST", "/source/inspect", Some(json!({ "path": "rel" })), remote).await.unwrap_err();

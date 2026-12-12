@@ -189,6 +189,12 @@ describe('handoffPrefs 清洗', () => {
     expect(out['acc-b']).toEqual({ organize: { account: 'acc-b', model: 'opus' }, target: { account: 'default', model: 'sonnet' } });
   });
 
+  it('旧的 Claude 偏好按原账号读取，其他引擎允许原生模型名', () => {
+    const choice = { account: 'default', model: 'provider/model' };
+    const pi = { organize: choice, target: choice };
+    expect(sanitizeHandoffPrefs({ default: PREF, 'pi:default': pi }, ok)).toEqual({ default: PREF, 'pi:default': pi });
+  });
+
   it('非对象输入得到空表', () => {
     expect(sanitizeHandoffPrefs(null, ok)).toEqual({});
     expect(sanitizeHandoffPrefs([], ok)).toEqual({});
@@ -628,6 +634,30 @@ describe('HTTP：handoff / handoff-prefs / retry-action', () => {
     } finally {
       await srv.close();
     }
+  });
+
+  it('两个引擎的 default 交接设置独立，按账号模型列表校验', async () => {
+    const h = makeHarness();
+    Object.assign(h.manager, {
+      engineAccount: (engine: string) => engine === 'codex' ? { id: 'default', dir } : null,
+      codexModels: async () => [{ id: 'native/model', name: 'test' }],
+    });
+    const srv = await startHttp(h);
+    const put = (model: string, engine?: string) => {
+      const choice = { account: 'default', model };
+      return fetch(srv.base + '/api/handoff-prefs/default', { method: 'PUT', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ engine, organize: choice, target: choice }) });
+    };
+    try {
+      const defaults = { engine: 'codex', account: 'default', effort: 'high' };
+      expect((await srv.post('/api/defaults', { ...defaults, model: 'native/model' })).status).toBe(200);
+      expect((await srv.post('/api/defaults', { ...defaults, model: 'other' })).status).toBe(400);
+      expect((await put('sonnet')).status).toBe(200);
+      expect((await put('native/model', 'codex')).status).toBe(200);
+      expect((await put('other', 'codex')).status).toBe(400);
+      expect(h.store.state.handoffPrefs.default.organize.model).toBe('sonnet');
+      expect(h.store.state.handoffPrefs['codex:default'].target.model).toBe('native/model');
+    } finally { await srv.close(); }
   });
 
   it('PUT handoff-prefs/:account：成功保存；账号不存在或选择里账号不存在被拒', async () => {

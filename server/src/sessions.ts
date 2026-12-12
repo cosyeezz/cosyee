@@ -10,7 +10,7 @@ import {
   ZERO_COST, addCost, cachePointOf, mergeTools, requestCost, uncachedCost,
 } from '@cosyee/shared';
 import type { DelegateUsageRecord } from './delegate/record.js';
-import { encodeCwdCandidates, isSafeId, isSessionUuid, projectsDir } from './paths.js';
+import { cosyeeHome, encodeCwdCandidates, isSafeId, isSessionUuid, projectsDir } from './paths.js';
 import type { DotState } from './state.js';
 import {
   DetailScan, HistoryFilter, type HistoryPageMeta, type HistoryRange, type Json, type ParsedHistory, type Scan, hasTalkInEntry, mergeScans, newScan, parseLine, pickLastActive, pickTitle, scanLines, sliceHistoryPage, splitLines,
@@ -342,6 +342,7 @@ export interface LocatedSession {
 
 /** 置顶 / 软删除对列表的影响（由 Pins / Trash 提供；不设置则列表不过滤、都不置顶） */
 export interface SessionFlags {
+  engineOf?(id: string): SessionSummary['engine'];
   isDeleted(id: string): boolean;
   pinKind(id: string): PinKind | null;
   /** 分支会话的来源会话 id（子代理记录留在来源会话下，要顺着它去找）；不是分支返回 null */
@@ -512,8 +513,7 @@ export class Sessions {
   }
 
   /** cwd 对应的 projects 子目录；不存在返回 null。 */
-  async projectDir(cwd: string): Promise<string | null> {
-    const root = projectsDir();
+  async projectDir(cwd: string, root = projectsDir()): Promise<string | null> {
     for (const name of encodeCwdCandidates(cwd)) {
       const d = path.join(root, name);
       if (await exists(d)) return d;
@@ -524,23 +524,25 @@ export class Sessions {
   /** 找会话文件：先按 cwd 编码找，找不到则扫描 projects 下所有目录。 */
   async locate(id: string, cwd?: string): Promise<LocatedSession | null> {
     if (!isSafeId(id)) return null;
-    if (cwd) {
-      const d = await this.projectDir(cwd);
-      if (d) {
+    for (const root of [projectsDir(), path.join(cosyeeHome(), 'engine-projects')]) {
+      if (cwd) {
+        const d = await this.projectDir(cwd, root);
+        if (d) {
+          const f = path.join(d, `${id}.jsonl`);
+          if (await exists(f)) return { file: f, dir: d };
+        }
+      }
+      let names: string[];
+      try {
+        names = await fs.promises.readdir(root);
+      } catch {
+        continue;
+      }
+      for (const n of names) {
+        const d = path.join(root, n);
         const f = path.join(d, `${id}.jsonl`);
         if (await exists(f)) return { file: f, dir: d };
       }
-    }
-    let names: string[];
-    try {
-      names = await fs.promises.readdir(projectsDir());
-    } catch {
-      return null;
-    }
-    for (const n of names) {
-      const d = path.join(projectsDir(), n);
-      const f = path.join(d, `${id}.jsonl`);
-      if (await exists(f)) return { file: f, dir: d };
     }
     return null;
   }
@@ -553,6 +555,7 @@ export class Sessions {
       const accProjects = path.join(accountDir, 'projects');
       if (path.resolve(accProjects) !== path.resolve(roots[0]!)) roots.push(accProjects);
     }
+    roots.push(path.join(cosyeeHome(), 'engine-projects'));
     for (const root of roots) {
       if (cwd) {
         for (const name of encodeCwdCandidates(cwd)) {
@@ -592,7 +595,13 @@ export class Sessions {
   // ───────────── 列表 ─────────────
 
   async list(cwd: string): Promise<SessionSummary[]> {
-    const dir = await this.projectDir(cwd);
+    const rows = await Promise.all([projectsDir(), path.join(cosyeeHome(), 'engine-projects')]
+      .map(root => this.listRoot(cwd, root)));
+    return rows.flat().sort((a, b) => b.lastActiveAt - a.lastActiveAt);
+  }
+
+  private async listRoot(cwd: string, root: string): Promise<SessionSummary[]> {
+    const dir = await this.projectDir(cwd, root);
     if (!dir) return [];
     let names: string[];
     try {
@@ -635,6 +644,7 @@ export class Sessions {
       running: this.dots.isRunning(id),
       pinned: this.flags?.pinKind(id) ?? null,
       ...this.accountField(id),
+      engine: this.flags?.engineOf?.(id),
       ...this.configField(id),
       ...this.planField(id),
       ...this.persistentField(id),
@@ -693,6 +703,7 @@ export class Sessions {
         running: this.dots.isRunning(id),
         pinned: this.flags?.pinKind(id) ?? null,
         ...this.accountField(id),
+        engine: this.flags?.engineOf?.(id),
         ...this.configField(id, scan),
         ...this.planField(id),
         ...this.persistentField(id),

@@ -1,6 +1,8 @@
 // Pi RPC（`pi --mode rpc`，JSON 行）事件 → ACP session/update 形状的纯状态机。
 // 只翻译界面需要的：文字 / 思考增量、工具开始 / 结束；同时记下最终回答、工具个数、最后一条助手消息的结束原因与错误。
 // 工具名换成 Claude 风格（Read / Edit / Write / Bash / Grep / Glob / LS），前端按这些名字画步骤。
+import { piToolShape } from '../engine/kit/toolNames.js';
+export { piToolShape };
 import type { Json } from '../transcript.js';
 
 type Obj = Record<string, unknown>;
@@ -28,52 +30,6 @@ export interface PiCompactionEnd {
   tokensBefore: number | null;
   estimatedTokensAfter: number | null;
   usage: Obj | null;
-}
-
-/** Pi 工具调用 → 前端认识的工具名 / ACP kind / 入参 */
-export function piToolShape(toolName: string, args: unknown): { name: string; kind: string; title: string; rawInput: Json; locations?: { path: string }[] } {
-  const a = isObj(args) ? args : {};
-  const p = str(a.path);
-  const loc = p ? { locations: [{ path: p }] } : {};
-  switch (toolName) {
-    case 'read':
-      return { name: 'Read', kind: 'read', title: p || 'read', rawInput: { file_path: p, ...(a.offset != null ? { offset: a.offset } : {}), ...(a.limit != null ? { limit: a.limit } : {}) } as Json, ...loc };
-    case 'write':
-      return { name: 'Write', kind: 'edit', title: p || 'write', rawInput: { file_path: p, content: str(a.content) }, ...loc };
-    case 'edit': {
-      const edits = Array.isArray(a.edits) ? a.edits.filter(isObj) : [];
-      if (edits.length <= 1) {
-        const e = edits[0] ?? a;
-        return { name: 'Edit', kind: 'edit', title: p || 'edit', rawInput: { file_path: p, old_string: str(e.oldText), new_string: str(e.newText) }, ...loc };
-      }
-      return {
-        name: 'MultiEdit',
-        kind: 'edit',
-        title: p || 'edit',
-        rawInput: { file_path: p, edits: edits.map((e) => ({ old_string: str(e.oldText), new_string: str(e.newText) })) } as Json,
-        ...loc,
-      };
-    }
-    case 'bash':
-    case 'powershell': {
-      const command = str(a.command);
-      return { name: toolName === 'bash' ? 'Bash' : 'PowerShell', kind: 'execute', title: command || toolName, rawInput: { command, ...(a.timeout != null ? { timeout: a.timeout } : {}) } as Json };
-    }
-    case 'grep':
-      return {
-        name: 'Grep',
-        kind: 'search',
-        title: str(a.pattern) || 'grep',
-        rawInput: { pattern: str(a.pattern), ...(p ? { path: p } : {}), ...(a.glob ? { glob: a.glob } : {}), ...(a.ignoreCase ? { '-i': true } : {}) } as Json,
-        ...loc,
-      };
-    case 'find':
-      return { name: 'Glob', kind: 'search', title: str(a.pattern) || 'find', rawInput: { pattern: str(a.pattern), ...(p ? { path: p } : {}) }, ...loc };
-    case 'ls':
-      return { name: 'LS', kind: 'read', title: p || '.', rawInput: { path: p || '.' }, ...loc };
-    default:
-      return { name: toolName || 'tool', kind: 'other', title: toolName || 'tool', rawInput: a as Json };
-  }
 }
 
 /** tool_execution_end.result → 给界面的文字 */

@@ -71,6 +71,7 @@ export default function PromptInlineDev() {
   const [left, setLeft] = useState(SECONDS[kind]);
   const [paused, setPaused] = useState(false);
   const [cardHeld, setCardHeld] = useState(false);
+  const [spans, setSpans] = useState<Record<Kind, number>>(SECONDS);
   const [histFolded, setHistFolded] = useState(true);
   const [config, setConfig] = useState<SessionConfig>({ model: 'sonnet', effort: 'medium' });
   const blockRef = useRef<HTMLElement | null>(null);
@@ -86,13 +87,13 @@ export default function PromptInlineDev() {
     setKind(k);
     setStatus(k === 'stale' ? 'stale' : 'pending');
     setNote('');
-    setLeft(SECONDS[k]);
+    setLeft(spans[k]);
     setPaused(false);
     setCardHeld(false);
-  }, []);
+  }, [spans]);
 
   const pending = status === 'pending' || status === 'stale';
-  const total = SECONDS[kind];
+  const total = spans[kind];
   // 本地模拟服务端倒计时：手动暂停或卡内 hold 均停表，继续从剩余时间接着走；到点按原内容执行
   useEffect(() => {
     if (!pending || paused || cardHeld || total <= 0) return;
@@ -244,6 +245,7 @@ export default function PromptInlineDev() {
               onSwitchApprove={async () => setStatus('approved')}
               accountMenu={!isIntent ? MOCK_ACCOUNTS : undefined}
               onCardHold={setCardHeld}
+              onRetime={(_p, sec) => { setSpans((m) => ({ ...m, [kind]: sec })); setLeft(sec); setPaused(false); }}
               onLocate={locate}
             />
           )}

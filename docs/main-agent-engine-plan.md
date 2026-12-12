@@ -34,16 +34,16 @@
 
 用 agy 最便宜的模型（如 `gemini-4-neon-low`），在临时 cwd 和临时 gemini dir 副本上跑，pi 用便宜模型。每项都给出「通过时怎么做 / 不通过时的兜底」，兜底已经写进后面各节，所以 spike 结果只决定选哪条路，不会推翻整体方案。
 
-| # | 验证什么 | 通过时 | 不通过时 |
-|---|---|---|---|
-| S1 | 不带 `--dangerously-skip-permissions`、在 `auto` / `default` 模式下，PreToolUse 对 `exit_plan_mode` 返回 `force_ask`：是否发出 `session/request_permission`，params 与 outcome 的精确形状 | 计划卡走原生的 `exit_plan_mode` | agy 也改用桥上的 `ExitPlanMode`：hook 对原生 `exit_plan_mode` 返回 deny，并在 reason 里引导模型改调桥工具 |
-| S2 | `ask_question` → `elicitation/create` 的 params / result 精确 JSON；拒绝时回退到「在对话里问」 | 问题卡走原生 elicitation | 用 hook deny 原生 `ask_question`，改用桥上的 `AskUserQuestion` |
-| S3 | 运行中再发 `session/prompt`：前一个 prompt 的 stopReason、新 prompt 何时返回、steer 的文本落在哪一轮 | 插话直接映射到 `send(mode:'next')` | 改成排队：本轮结束后再发（`later` 语义），并在界面提示「agy 不支持插话」 |
-| S4 | 子代理的 `session/update` 用的是什么 sessionId；hook 对 `invoke_subagent` 返回 deny 是否生效 | 禁用原生子代理，统一走 delegate | 若 deny 不生效：在系统提示里禁止调用，并把子代理事件包进 `parent_tool_use_id` |
-| S5 | `--gemini-dir` 多账号下用户级 hooks.json 放哪里能被加载；PreInvocation 的触发频率（每个用户轮一次还是每次模型调用一次）；`injectSteps.systemMessage` 是否写进历史 | 轮间注入走 PreInvocation | 改走 prompt 前缀（§3.6） |
-| S6 | 桥上阻塞型 MCP 调用（confirm_intent 等倒计时、最长 10 分钟）的 agy 客户端超时；pi 流式中 `set_model`、steer 落盘（附录 A pi Q1/Q7） | 意图卡在桥上阻塞等待 | 改为工具先立即返回「等待用户确认」，确认结果在下一轮注入 |
+| # | 验证什么 | 通过时 | 不通过时 | 结果（2026-12 实测，agy 1.5.29 / gemini-4-hydrogen-low） |
+|---|---|---|---|---|
+| S1 | 不带 `--dangerously-skip-permissions`、在 `auto` / `default` 模式下，PreToolUse 对 `exit_plan_mode` 返回 `force_ask`：是否发出 `session/request_permission`，params 与 outcome 的精确形状 | 计划卡走原生的 `exit_plan_mode` | agy 也改用桥上的 `ExitPlanMode`：hook 对原生 `exit_plan_mode` 返回 deny，并在 reason 里引导模型改调桥工具 | **兜底**：agy 没有原生 `exit_plan_mode`，`set_mode plan` 只注入 /plan 流程。PreToolUse `force_ask` 在 default / auto 下都会发 `session/request_permission`（选项 allow/deny，kind `allow_once`/`reject_once`，auto 带 `_meta.antigravity.autoReview`）；allow 后工具完成，deny 后模型收到 "user denied permission" 空文本 end_turn。→ 计划卡走桥上 `ExitPlanMode`，force_ask 只用于普通工具审批 |
+| S2 | `ask_question` → `elicitation/create` 的 params / result 精确 JSON；拒绝时回退到「在对话里问」 | 问题卡走原生 elicitation | 用 hook deny 原生 `ask_question`，改用桥上的 `AskUserQuestion` | **通过**：`initialize` 必须声明 `clientCapabilities.elicitation={form:true}` 才会发 `elicitation/create`；accept 时按 `oneOf` 回对应 `const` 值；decline 后模型不停顿、继续执行 |
+| S3 | 运行中再发 `session/prompt`：前一个 prompt 的 stopReason、新 prompt 何时返回、steer 的文本落在哪一轮 | 插话直接映射到 `send(mode:'next')` | 改成排队：本轮结束后再发（`later` 语义），并在界面提示「agy 不支持插话」 | **通过**：运行中再发 `session/prompt` 即 steer，文本落在下一个回合；前一个 prompt 会在长工具结束前就 end_turn（EngineCore 不能把首个 prompt 返回当成回合结束，要等后续回合收尾） |
+| S4 | 子代理的 `session/update` 用的是什么 sessionId；hook 对 `invoke_subagent` 返回 deny 是否生效 | 禁用原生子代理，统一走 delegate | 若 deny 不生效：在系统提示里禁止调用，并把子代理事件包进 `parent_tool_use_id` | **通过**：子代理的 update 全用父 sessionId，无法拆成子会话；PreToolUse matcher `invoke_subagent\|define_subagent` 返回 deny 生效 → 禁用原生子代理，统一走 delegate |
+| S5 | `--gemini-dir` 多账号下用户级 hooks.json 放哪里能被加载；PreInvocation 的触发频率（每个用户轮一次还是每次模型调用一次）；`injectSteps.systemMessage` 是否写进历史 | 轮间注入走 PreInvocation | 改走 prompt 前缀（§3.6） | **通过**：hooks 只从 `<gemini-dir>/config/hooks.json` 和 `<cwd>/.agents/hooks.json` 加载；SessionStart / PreInvocation / PostInvocation / Stop 是扁平 handler 数组，PreToolUse / PostToolUse 是 `{matcher, hooks}`；SessionStart 在首个 prompt 时触发；PreInvocation 按每次模型调用触发（宿主注入必须幂等：同一条提醒只注入一次）；注入形状 `{"injectSteps":[{"systemMessage":{"systemMessage":"..."}}]}` |
+| S6 | 桥上阻塞型 MCP 调用（confirm_intent 等倒计时、最长 10 分钟）的 agy 客户端超时；pi 流式中 `set_model`、steer 落盘（附录 A pi Q1/Q7） | 意图卡在桥上阻塞等待 | 改为工具先立即返回「等待用户确认」，确认结果在下一轮注入 | **兜底**：agy 对桥上阻塞 MCP 调用有 3 分钟上限（300000 ms 报 `context deadline exceeded`）→ 倒计时可能超过 3 分钟的卡（confirm_intent、方案卡、AskUserQuestion 桥工具）一律立即返回「等待用户确认」，结果在下一轮注入。pi：运行中 `set_model` 生效且 thinking level 不重置；steer 条目是普通 user 消息、无来源字段 |
 
-另外两项不耗额度，可以在 spike 时一起做：把一个已有的 agy `conversations/<sid>.db` 复制到另一个账号目录后能否 `session/load`（决定 §3.12 换号方式）；pi 用 `-e` 加载扩展后 `switch_session` 时计数器是否保持（附录 A pi Q2）。
+另外两项不耗额度，可以在 spike 时一起做（结果：agy 复制 `.db`(+wal/shm) 到另一账号 `conversations` 目录后 `session/load` **通过**；pi 扩展顶层只执行一次、factory 每个 session 重跑、工具每次重新注册，new / switch 后仍在，**通过**；另外 pi 只自动加载 `AGENTS.md`，不加载 `CLAUDE.md`）：把一个已有的 agy `conversations/<sid>.db` 复制到另一个账号目录后能否 `session/load`（决定 §3.12 换号方式）；pi 用 `-e` 加载扩展后 `switch_session` 时计数器是否保持（附录 A pi Q2）。
 
 ### §1 引擎接口（`server/src/engine/types.ts`）
 
@@ -137,15 +137,15 @@ Hooks 沿用 RunnerHooks 的 17 个事件，名字不变，Manager 的监听代�
 | 3.5 rewind | **不支持**：`caps.rewind=false`，前端隐藏按钮 | 用 `fork` 生成新文件，替换掉当前会话的原生文件，jsonl 截到回退点；`caps.rewind='fork'` | agy 没有 rewind | 前端按 caps 显示按钮，cc 的 caps 是 native，行为不变 |
 | 3.6 流式输出 | ACP update 全量翻译（不截断）→ CcShaper | `message_update` / `tool_execution_*`（含被现有代码丢掉的 update / toolcall_delta）→ CcShaper | agy 没有 tool_call 的输入增量，工具卡一次性出现 | 无 |
 | 3.7 插话 / 打断 / 排队 | next：运行中再发 `session/prompt`（S3）；later：EngineCore 排队，本轮结束后再发；打断：`session/cancel`；sendNow：cancel 之后立即发 | next → `steer`，later → `follow_up` 或 EngineCore 排队（统一用 EngineCore 排队，这样撤回语义一致），打断 → `abort`，cancelQueued → EngineCore 撤回（还没送达引擎的才能撤回） | pi 的 steer 在当前工具批结束后才送达；已经交给引擎的 steer 无法撤回（cc 能用 cancel_async_message 撤回）→ next 消息先留在 EngineCore，等引擎可接收时再交出去，缩短不可撤回的窗口 | 无 |
-| 3.8 计划模式 / 方案卡 | 进入：`set_mode plan`（实测可用）。退出审批：S1 通过就用原生 `exit_plan_mode`，经 force_ask → `request_permission` 生成 plan 卡，批准回 allow_once 并 `set_mode auto`；不通过就走桥上的 `ExitPlanMode`。「交给新会话执行」（`manager.ts:4962`）只需要「新建同引擎会话并发首条消息」 | 扩展实现：`EnterPlanMode` / `ExitPlanMode` 桥工具，加 `tool_call` 拦截写类工具（edit / write / bash 白名单外的都拦），参考 pi 官方的 `plan-mode` 示例；审批走桥上阻塞调用 | pi 计划模式的拦截面要自己保证（bash 写操作只能靠白名单） | 无 |
-| 3.9 意图确认卡 | 桥上的 `confirm_intent`，在桥上阻塞到倒计时结束（S6） | 同左，走 WS 代理 | 无 | 无 |
-| 3.10 AskUserQuestion | 原生 `ask_question` → `elicitation/create` → question 卡（S2） | 桥上的 `AskUserQuestion` 工具（不用 `ctx.ui.select`，因为它一次只能问一个问题） | 无 | 无 |
+| 3.8 计划模式 / 方案卡 | 进入：`set_mode plan`（实测可用）。退出审批：走桥上的 `ExitPlanMode`（S1 兜底：agy 无原生 exit_plan_mode）——桥工具立即返回「等待审批」，方案卡批准后宿主 `set_mode auto` 并在下一轮注入批准结果（S6：阻塞上限 3 分钟）；hook 对 agy 原生的计划类工具名返回 deny 并引导改调桥工具。「交给新会话执行」（`manager.ts:4962`）只需要「新建同引擎会话并发首条消息」 | 扩展实现：`EnterPlanMode` / `ExitPlanMode` 桥工具，加 `tool_call` 拦截写类工具（edit / write / bash 白名单外的都拦），参考 pi 官方的 `plan-mode` 示例；审批走桥上阻塞调用 | pi 计划模式的拦截面要自己保证（bash 写操作只能靠白名单） | 无 |
+| 3.9 意图确认卡 | 桥上的 `confirm_intent`：倒计时不超过 3 分钟时阻塞等待；超过则立即返回「等待用户确认」，结果下一轮注入（S6 兜底） | 走 WS 代理，可阻塞到倒计时结束（pi 无 3 分钟上限） | 无 | 无 |
+| 3.10 AskUserQuestion | 原生 `ask_question` → `elicitation/create` → question 卡（S2 通过；`initialize` 声明 `clientCapabilities.elicitation={form:true}`，accept 回 `const` 值） | 桥上的 `AskUserQuestion` 工具（不用 `ctx.ui.select`，因为它一次只能问一个问题） | 无 | 无 |
 | 3.11 编排 MCP | 桥（http） | 扩展经 WS 代理同一个 handler | 无 | `CosyeeMcp` 增加按会话取 handler 的入口 |
-| 3.12 账号 / 换号 / 交接 | 换号：先排空 → 停进程 → 把 `conversations/<sid>.db`（含 wal）复制到新账号目录 → 用新账号 `session/load`。spike 确认可行就用这个；不可行就走交接：新建同引擎会话，首条消息带交接摘要（`handoff.ts` 现有逻辑） | 换号：停进程 → 换 `PI_CODING_AGENT_DIR` → 用同一个 `--session` 文件（调研已确认可行） | agy 换号的方式取决于 spike 结果 | `switchSessionAccount` 按引擎分流，cc 分支保持原样 |
+| 3.12 账号 / 换号 / 交接 | 换号：先排空 → 停进程 → 把 `conversations/<sid>.db`（含 wal）复制到新账号目录 （含 wal / shm）→ 用新账号 `session/load`（spike 已实测通过）；交接（新建同引擎会话 + 交接摘要，`handoff.ts`）只作失败兜底 | 换号：停进程 → 换 `PI_CODING_AGENT_DIR` → 用同一个 `--session` 文件（调研已确认可行） | 无 | `switchSessionAccount` 按引擎分流，cc 分支保持原样 |
 | 3.13 额度 / 限流 | 识别文本 `⚠ Individual quota reached…`（已有正则，`agyAcp.ts:26-62`）→ `rateLimit` 事件 → `onStopped`；`agy usage --json` 接 `UsageProvider` | 从文本识别（`pi-status.ts:248-254`）；没有额度查询接口 | pi 不显示剩余额度 | 无 |
 | 3.14 用量账本 | 用 `AgyUsageAdapter` 写账本 | 用 `PiUsageAdapter` 写账本 | 订阅制的 cost 记 0 | createRunner 的 collector 改由工厂注入 |
-| 3.15 模型切换 | `set_model`（实测返回 `{}`）；effort 映射到 `thought_level`（low / medium / high / xhigh）；也可以直接选带档位的 model id | `set_model`，紧接着发 `set_thinking_level`（set_model 会重置思考等级）；可在流式中调用 | 新引擎没有 cc 的 `max` effort 和 ultracode，前端按引擎隐藏 | `validateConfig` 按引擎分流 |
-| 3.16 轮间提醒注入（collectPendingContext / 委派完成 / init notes） | 默认用 prompt 前缀：在 ContentBlock 数组里加一个 `<system-reminder>` 文本块，jsonl 里记成 isMeta；S5 通过后可改走 PreInvocation | 用扩展 `sendMessage({display:false, deliverAs:'nextTurn'})`，运行中用 `'steer'` | agy 的前缀会进 agy 自己的历史，不影响 Cosyee 显示 | 无 |
+| 3.15 模型切换 | `set_model`（实测返回 `{}`）；effort 映射到 `thought_level`（low / medium / high / xhigh）；也可以直接选带档位的 model id | `set_model`（spike 实测运行中调用生效且不重置思考等级）；effort 变化时再发 `set_thinking_level`；可在流式中调用 | 新引擎没有 cc 的 `max` effort 和 ultracode，前端按引擎隐藏 | `validateConfig` 按引擎分流 |
+| 3.16 轮间提醒注入（collectPendingContext / 委派完成 / init notes） | 默认用 prompt 前缀：在 ContentBlock 数组里加一个 `<system-reminder>` 文本块，jsonl 里记成 isMeta；S5 已通过，可改走 PreInvocation（按每次模型调用触发，宿主按提醒 id 幂等去重） | 用扩展 `sendMessage({display:false, deliverAs:'nextTurn'})`，运行中用 `'steer'` | agy 的前缀会进 agy 自己的历史，不影响 Cosyee 显示 | 无 |
 | 3.17 连续查找提醒（PostToolBatch） | PostToolUse hook 的 `overwriteResult`：在工具结果后追加提醒 | 扩展的 `tool_result` 钩子：追加到结果末尾 | 提醒的粒度是单个工具，不是一批工具 | 无 |
 | 3.18 gate / 禁用原生子代理 | PreToolUse：`invoke_subagent` / `define_subagent` 返回 deny（S4）；gate 规则通过 hook CLI 问宿主 | 扩展 `tool_call` 拦截 | 无 | 无 |
 | 3.19 压缩（手动 / 自动 / 闲置 / 压缩后回注） | 手动：发 prompt `/compact`，prompt 返回后产出合成的 `compact_boundary`；自动：env `AGY_CLI_AUTO_COMPACT_OVERRIDE=95%` 压住原生阈值，由宿主根据 `usage_update` 的已用量 / 窗口大小（`caps.compact='host'`）调用现有的「清单轮 → 压缩轮」流水线；闲置预压缩照旧；回注走下一轮前缀 | RPC `compact(customInstructions)`；自动压缩用扩展的 `session_before_compact` 替换为宿主生成的摘要指令；`compaction_end` → `compact_boundary`；回注用 `sendMessage nextTurn` | agy 没有 PreCompact 和压缩完成事件，压缩成本卡（`compactCost.ts`）用压缩前后的用量差估算 | Manager 的流水线只读 `TurnEndInfo.compactedInTurn`，接口不变 |
@@ -164,6 +164,8 @@ Hooks 沿用 RunnerHooks 的 17 个事件，名字不变，Manager 的监听代�
 4. **Manager 类型替换的波及面**：`runners` 的类型改成接口后，所有调用 claude 专属成员的地方编译期会报错，逐个按 caps 处理；cc 行为由现有 `manager*.test.ts` 全量回归。
 5. **历史双写**：agy 和 pi 自己的落盘与 Cosyee 的 jsonl 可能不一致（例如 agy 内部压缩后的上下文与显示不同）。原则是显示以 jsonl 为准、上下文以引擎为准；rewind / fork 只在能保持两者一致的引擎上开放。
 6. **pi 扩展的生命周期**：会话级资源（WS 连接、定时器）都在 `session_start` 建、`session_shutdown` 关，模块顶层不持有会话状态。
+7. **agy 桥上阻塞 3 分钟上限**（S6）：所有可能等用户超过 3 分钟的桥工具都改成「立即返回 + 下一轮注入」，意味着 agy 会话在等卡期间已经 end_turn，EngineCore 要把「卡片待回应」与「回合进行中」解耦。
+8. **agy steer 落下一回合**（S3）：首个 prompt 可能在长工具结束前就返回 end_turn，EngineCore 的回合结束判定不能只看 `session/prompt` 返回。
 
 ### §5 不做 / 推迟
 

@@ -1,6 +1,7 @@
 ---
 paths:
   - server/src/scheduler/
+  - server/src/engine/
   - server/src/delegate/
   - server/src/browser/
   - server/src/claude/
@@ -10,7 +11,7 @@ paths:
 
 ## 概要
 
-`server/src` 里登记到单例 `scheduler` 的内部任务共 54 处调用：45 处 `register` / `upsertKeyed`，9 处 `observe`。用户定时任务走 `scheduler/tasks.ts`，不在此表，见 tasks.md。
+`server/src` 里登记到单例 `scheduler` 的内部任务共 57 处调用：46 处 `register` / `upsertKeyed`，11 处 `observe`。用户定时任务走 `scheduler/tasks.ts`，不在此表，见 tasks.md。
 
 表中「位置」相对 `server/src/`；`<n>` 是进程内实例序号。`observe` 条目不由调度器执行，快照里固定为 memory / low、非 critical（`engine.ts` `snapshot`）；未传 owner 的显示为 `observe`。cost 未传时默认 low。
 
@@ -27,7 +28,7 @@ paths:
 | `ledger.prune:<n>` | 清理过期用量账本 | disk / low | interval 1 天 | `ledger:<n>` | 否 | `ledger/store.ts:232` |
 | `perf.event-loop:<n>` | 事件循环延迟监控 | observe | 原生 interval，默认 10 秒 | `perfLog` | 否 | `perfLog.ts:83` |
 | `pricing.refresh:<n>` | 刷新官方价格表 | network / low | interval 1 天 | `pricing:<n>` | 否 | `pricing.ts:209` |
-| `ws.heartbeat` | WebSocket 心跳 | observe | 原生 interval 30 秒 | `observe` | 否 | `server.ts:1972` |
+| `ws.heartbeat` | WebSocket 心跳 | observe | 原生 interval 30 秒 | `observe` | 否 | `server.ts:2044` |
 | `uploads.sweep:<n>` | 清理过期上传文件 | disk / low | interval 1 小时（启动时先直接跑一次） | `uploads:<n>` | 否 | `uploads.ts:160` |
 | `video.startup-sweep:<n>` | 启动后清理过期视频缓存 | disk / medium | delay 30 秒，一次 | `video:<n>` | 否 | `video/service.ts:216` |
 | `video.sweep:<n>` | 定期清理过期视频缓存 | disk / medium | interval 6 小时 | `video:<n>` | 否 | `video/service.ts:226` |
@@ -37,11 +38,11 @@ paths:
 | job id | 标题 | lane / cost | 排程 | owner | critical | 位置 |
 |---|---|---|---|---|---|---|
 | `delegate.acp.pool-sweep:<flavor>-<n>` | `<后端名>` 委派进程池回收 | memory / low | interval 默认 60 秒 | `pool:<flavor>-<n>` | 否 | `delegate/acpPool.ts:1152` |
-| `delegate.acp.watchdog:<n>:<sid>` | `<后端名>` 委派运行看门狗 | observe | 原生 timeout：首包、输出、工具停滞 | `session:<sid>` | 否 | `delegate/acpPool.ts:1568` |
+| `delegate.acp.watchdog:<n>:<sid>` | `<后端名>` 委派运行看门狗 | observe | 原生 timeout：首包、输出、工具停滞 | `session:<sid>` | 否 | `delegate/acpPool.ts:1573` |
 | `delegate.claude.run.watchdog:<runKey>:<uuid>` | Claude 委派运行看门狗 | memory / low | delay：无输出 10 分钟（有工具在跑 30 分钟），有输出即 `reschedule` | `delegate:<runKey>` | **是** | `delegate/claudeBackend.ts:1026` |
 | `delegate.claude.compact.watchdog:<sessionId>:<uuid>` | Claude 委派压缩看门狗 | memory / low | delay：无输出 10 分钟，有输出即 `reschedule` | `session:<sessionId>` | **是** | `delegate/claudeBackend.ts:1356` |
-| `delegate.codex.pool-sweep:codex-<n>` | Codex 委派进程池回收 | memory / low | interval 默认 60 秒 | `pool:codex-<n>` | 否 | `delegate/codexAppServer.ts:959` |
-| `delegate.codex.watchdog:<n>:<threadId>` | Codex 委派运行看门狗 | observe | 原生 timeout：首包、输出、工具停滞 | `session:<threadId>` | 否 | `delegate/codexAppServer.ts:1290` |
+| `delegate.codex.pool-sweep:codex-<n>` | Codex 委派进程池回收 | memory / low | interval 默认 60 秒 | `pool:codex-<n>` | 否 | `delegate/codexAppServer.ts:978` |
+| `delegate.codex.watchdog:<n>:<threadId>` | Codex 委派运行看门狗 | observe | 原生 timeout：首包、输出、工具停滞 | `session:<threadId>` | 否 | `delegate/codexAppServer.ts:1309` |
 | `delegate.job.watchdog:<toolUseId>` | 委派任务运行与收尾看门狗 | observe | 原生 timeout：时限、告警、收尾倒计时 | `delegate:<conversationId 或 toolUseId>` | 否 | `delegate/jobs.ts:2618` |
 | `delegate.pi.idle-watchdog:<sessionId>:<uuid>` | Pi 委派运行看门狗 | memory / low | delay 30 秒（取它与无输出时限的较小值），`setNextAt` 续排 | `session:<sessionId>` | **是** | `delegate/piBackend.ts:617` |
 | `delegate.quota-expiry:<n>` | 委派额度记录到期 | memory / low | once：最早到期时刻（至少 1 秒后），有订阅者时才登记 | `delegate:quota` | 否 | `delegate/quota.ts:192` |
@@ -51,10 +52,14 @@ paths:
 
 | job id | 标题 | lane / cost | 排程 | owner | critical | 位置 |
 |---|---|---|---|---|---|---|
+| `session.agy.background:<uuid>` | 同步 agy 后台委派状态 | memory / low | interval 500 毫秒，有后台委派时 | `session:<sid>` | 否 | `engine/agy/index.ts:307` |
+| `session.pi.background:<uuid>` | 同步 Pi 后台委派状态 | memory / low | interval 500 毫秒，有后台委派时 | `session:<sid>` | 否 | `engine/pi/index.ts:353` |
+| `session.pi.progress:<uuid>` | 推送 Pi 工具进度 | observe | 工具调用期间原生 interval 500 毫秒 | `session:<sid>` | 否 | `engine/pi/bridge.ts:132` |
+| `session.codex.watchdog:<uuid>` | Codex 主会话事件看门狗 | observe | 原生 timeout，按事件更新 | `session:<sid>` | 否 | `engine/codex/index.ts:347` |
 | `session.claude.idle-compact:<id>` | Claude 闲置预压缩看门狗 | observe | 注入的 timeout：最后回复 + 缓存 TTL（1 小时）− 10 分钟 | `session:<id>` | 否 | `claude/idleCompact.ts:65` |
-| `claude.retryPoll` | 限流/额度到期自动重试 | memory / low | interval 默认 60 秒 | `claude` | 否 | `claude/manager.ts:5568` |
-| `session.claude.limbo:<uuid>` | Claude 回合收尾等待 | observe | 原生 timeout：20 秒，忙时 15 分钟 | `session:<sessionId>` | 否 | `claude/runner.ts:3102` |
-| `session.claude.idle-reclaim:<sessionId>:<uuid>` | Claude 会话空闲回收 | memory / low | delay 默认 30 分钟 | `session:<sessionId>` | 否 | `claude/runner.ts:3216` |
+| `claude.retryPoll` | 限流/额度到期自动重试 | memory / low | interval 默认 60 秒 | `claude` | 否 | `claude/manager.ts:5869` |
+| `session.claude.limbo:<uuid>` | Claude 回合收尾等待 | observe | 原生 timeout：20 秒，忙时 15 分钟 | `session:<sessionId>` | 否 | `claude/runner.ts:3129` |
+| `session.claude.idle-reclaim:<sessionId>:<uuid>` | Claude 会话空闲回收 | memory / low | delay 默认 30 分钟 | `session:<sessionId>` | 否 | `claude/runner.ts:3243` |
 | `session.auto-unpin:<n>` | 自动取消会话置顶 | disk / low | once：最早置顶时间 + 15 分钟 | `session:pins` | 否 | `pins.ts:212` |
 | `session.translate.acp.prewarm:<accountId>:<n>` | ACP 文本运行器定期预热 | process / medium | interval 60 秒 | `account:<accountId>` | 否 | `translate/acpRunner.ts:165` |
 | `session.translate.codex.prewarm:<accountId>:<n>` | Codex 文本运行器定期预热 | process / medium | interval 60 秒 | `account:<accountId>` | 否 | `translate/codexRunner.ts:34` |
@@ -64,11 +69,11 @@ paths:
 
 | job id | 标题 | lane / cost | 排程 | owner | critical | 位置 |
 |---|---|---|---|---|---|---|
-| `browser.cast.visibility:<uuid>` | 浏览器可见标签轮询 | observe | 原生 interval 1 秒 | `observe` | 否 | `browser/cast.ts:717` |
+| `browser.cast.visibility:<uuid>` | 浏览器可见标签轮询 | observe | 原生 interval 1 秒 | `observe` | 否 | `browser/cast.ts:742` |
 | `browser.keepLogin.scan` | 扫描到期的登录态续期 | network / medium | interval 5 分钟 | `browser.keepLogin` | 否 | `browser/keepLogin.ts:509` |
-| `browser.idle:<profileId>` | 关闭空闲浏览器 | process / medium | once：最后一次 `touchIdle` + 空闲时限（默认 60 分钟） | `browser:<profileId>` | 否 | `browser/manager.ts:574` |
-| `browser.upload.cleanup:<profileId>:<uploadId>` | 清理过期上传文件 | disk / low | once：最后一次写入 + 1 小时 | `browser:<profileId>` | 否 | `browser/manager.ts:1090` |
-| `browser.children.poll:<profileId>` | 浏览器子进程和标签轮询 | observe | 原生 interval 2 秒 | `browser:<profileId>` | 否 | `browser/manager.ts:1550` |
+| `browser.idle:<profileId>` | 关闭空闲浏览器 | process / medium | once：最后一次 `touchIdle` + 空闲时限（默认 60 分钟） | `browser:<profileId>` | 否 | `browser/manager.ts:582` |
+| `browser.upload.cleanup:<profileId>:<uploadId>` | 清理过期上传文件 | disk / low | once：最后一次写入 + 1 小时 | `browser:<profileId>` | 否 | `browser/manager.ts:1163` |
+| `browser.children.poll:<profileId>` | 浏览器子进程和标签轮询 | observe | 原生 interval 2 秒 | `browser:<profileId>` | 否 | `browser/manager.ts:1630` |
 
 ### mail
 
@@ -99,10 +104,9 @@ paths:
 | job id | 标题 | lane / cost | 排程 | owner | critical | 位置 |
 |---|---|---|---|---|---|---|
 | `tailnet.identity.refresh` | 刷新本机 Tailscale 身份 | process / low | interval 30 秒 | `tailnet.identity` | 否 | `index.ts:49` |
-| `tailnet.watch` | 巡检 Tailnet 节点连接 | process / high | nextAt：首巡 60 秒，之后按启动时刻对齐每 10 分钟 | `tailnet.watch` | 否 | `tailnet/watch.ts:194` |
-| `tailnet.netcheck` | 检测绕开代理 TUN 的网络状态 | process / medium | interval 60 秒（仅 Windows） | `tailnet.watch` | 否 | `tailnet/watch.ts:211` |
-| `tailnet.keepalive` | 保持 Tailnet 节点直连 | process / high | interval 25 秒（保活开启时） | `tailnet.watch` | 否 | `tailnet/watch.ts:241` |
-| `tailnet.idleProbe:<n>` | 探测闲置 Tailnet 节点 | process / high | nextAt 恒为 null，登记后 `runNow`，跑完注销 | `tailnet.watch` | 否 | `tailnet/watch.ts:367` |
+| `tailnet.watch` | 巡检 Tailnet 节点连接 | process / high | nextAt：首巡 60 秒，之后每分钟刷新 netcheck 并执行直连自愈 | `tailnet.watch` | 否 | `tailnet/watch.ts:223` |
+| `tailnet.keepalive` | 保持 Tailnet 节点直连 | process / high | interval 25 秒（保活开启时） | `tailnet.watch` | 否 | `tailnet/watch.ts:253` |
+| `tailnet.idleProbe:<n>` | 探测闲置 Tailnet 节点 | process / high | nextAt 恒为 null，登记后 `runNow`，跑完注销 | `tailnet.watch` | 否 | `tailnet/watch.ts:381` |
 
 ### vault
 

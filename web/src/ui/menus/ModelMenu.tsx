@@ -52,7 +52,7 @@ export const ModelMenu = memo(function ModelMenu({ config, onChange, disabled, u
         onMouseDown={(e) => e.preventDefault()}
         onClick={() => setOpen((v) => !v)}
       >
-        <span className="cz-menu__trigger-model">{menuModelLabel(config.model, modelList, modelMap) || config.model}</span>
+        <span className="cz-menu__trigger-model">{menuModelLabel(config.model, modelList, modelMap) || config.model || '选择模型'}</span>
         {effort && <span className="cz-menu__trigger-sub">{effort}</span>}
         {config.ultracode && <span className="cz-menu__trigger-sub">Ultracode</span>}
       </button>

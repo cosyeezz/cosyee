@@ -100,14 +100,14 @@ describe('toolkitPack 与 find-docs transform', () => {
   });
 
   it('改写 npx ctx7@latest / npx ctx7，删掉全局安装段落，替换 login 指引', () => {
-    const cli = '/opt/my plugin/bin/cosyee-toolkit';
+    const cli = 'node "/opt/my plugin/bin/cosyee-toolkit.mjs"';
     const out = transformFindDocs('SKILL.md', FIND_DOCS_FIXTURE, { cli });
     expect(out).not.toContain('npx ctx7');
     expect(out).not.toContain('npm install -g');
     expect(out).not.toContain('Optionally install globally');
     expect(out).not.toMatch(/\blogin\b/i);
-    expect(out).toContain(`'${cli}' run -- ctx7 library React "How to clean up useEffect"`);
-    expect(out).toContain(`'${cli}' run -- ctx7 docs /vercel/next.js "How to set up app router"`);
+    expect(out).toContain(`${cli} run -- ctx7 library React "How to clean up useEffect"`);
+    expect(out).toContain(`${cli} run -- ctx7 docs /vercel/next.js "How to set up app router"`);
     expect(out).toContain('export CONTEXT7_API_KEY=your_key');
     expect(out).toContain('需要登录时请用户在本机组件面板里登录。');
     expect(out).toContain('2. 需要登录时请用户在本机组件面板里登录');

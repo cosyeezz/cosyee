@@ -4,6 +4,7 @@
 //   skills/video/SKILL.md  中文使用指南（本地视频、主流平台链接/分享文案、安全与限流规则）
 import fs from 'node:fs';
 import path from 'node:path';
+import { agentCommand } from '../agentCommand.js';
 import { agentApiCliHelperSource, agentApiFileExportLine, defaultAgentApiFile } from '../agentApiCli.js';
 import { cliEnvelopeSource, REDACT_FLAGS } from '../cliEnvelope.js';
 import { PLUGIN_NAME, shq } from '../browser/skill.js';
@@ -46,14 +47,14 @@ ${electronLine}${apiFileLine}exec ${shq(opts.nodeBin)} ${shq(opts.cliScript)} "$
 }
 
 /** 零依赖 CLI（cosyee-video.mjs）：优先读 COSYEE_API_URL / COSYEE_AGENT_TOKEN，缺失或 401/403 时回退读 agent-api.json */
-export function videoCliSource(): string {
+export function videoCliSource(agentApiFile?: string | null): string {
   return `#!/usr/bin/env node
 // 视频理解 CLI（自动生成，零依赖）
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-${agentApiCliHelperSource()}
+${agentApiCliHelperSource(agentApiFile)}
 ${cliEnvelopeSource()}
 
 const api = loadAgentApi();
@@ -69,7 +70,7 @@ const cmd = args[0];
 const OBJECT = cmd === 'inspect' ? envFirstUrlHost(args.slice(1).join(' ')) : '';
 const ENVELOPE = createEnvelope({
   skill: 'video',
-  bin: path.join(path.dirname(envFileURLToPath(import.meta.url)), 'cosyee-video'),
+  bin: envCommand('cosyee-video'),
   api: () => api,
   redactFlags: ${JSON.stringify(REDACT_FLAGS)},
   noteTypes: ['route', 'quirk'],
@@ -361,7 +362,7 @@ main().catch((e) => {
 function videoSkillVars(wrapper: string): Record<string, string> {
   return {
     SKILL_NAME: VIDEO_SKILL_NAME,
-    W: shq(wrapper),
+    W: agentCommand({ mjs: wrapper + '.mjs', fallback: shq(wrapper) }),
   };
 }
 
@@ -381,7 +382,7 @@ export function ensureVideoPlugin(o: VideoPluginOptions): string {
   const rawApiFile = o.agentApiFile !== undefined ? o.agentApiFile : defaultAgentApiFile();
   const agentApiFile = rawApiFile ? posixPath(rawApiFile, platform) : null;
 
-  writeIfChanged(cliScript, videoCliSource(), 0o644);
+  writeIfChanged(cliScript, videoCliSource(agentApiFile), 0o644);
   writeIfChanged(
     wrapper,
     videoWrapperScript({ nodeBin, cliScript: posixPath(cliScript, platform), isElectron, agentApiFile }),

@@ -35,7 +35,7 @@ describe('Cast 推流与不可见原生界面处理', () => {
             result: { targetInfos: [{ targetId: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', type: 'page', url: 'https://example.com', title: 'Ex' }] },
           }));
         } else if (m.method === 'Target.attachToTarget') {
-          ws.send(JSON.stringify({ id: m.id, result: { sessionId: 'S1' } }));
+          ws.send(JSON.stringify({ id: m.id, result: { sessionId: m.params?.targetId === 'B'.repeat(32) ? 'S2' : 'S1' } }));
         } else if (m.method === 'Runtime.evaluate' && evalHandler) {
           ws.send(JSON.stringify({ id: m.id, result: { result: { value: evalHandler(String(m.params?.expression ?? '')) } } }));
         } else {
@@ -79,6 +79,21 @@ describe('Cast 推流与不可见原生界面处理', () => {
     await new Promise((r) => setTimeout(r, 30));
     return { client, msgs };
   }
+
+  it('模拟只发给推流会话，切页签重设，清除后不再重设', async () => {
+    const size = { width: 830, height: 2500 };
+    await cast.setViewportOverride(size);
+    await cast.setTarget('B'.repeat(32));
+    const overrides = () => serverSent.filter((m) => m.method === 'Emulation.setDeviceMetricsOverride');
+    expect(overrides()).toEqual(['S1', 'S2'].map((sessionId) => ({
+      method: 'Emulation.setDeviceMetricsOverride', sessionId,
+      params: { ...size, deviceScaleFactor: 0, mobile: false },
+    })));
+    await cast.setViewportOverride(null);
+    expect(serverSent).toContainEqual({ method: 'Emulation.clearDeviceMetricsOverride', sessionId: 'S2', params: undefined });
+    await cast.setTarget(null);
+    expect(overrides()).toHaveLength(2);
+  });
 
   it('view=state 不开启 Page.startScreencast，只收 tabs 等状态消息', async () => {
     const { client, msgs } = await connectViewer('state');

@@ -1,9 +1,18 @@
 // 输入框上方的意图确认 / 计划审批操作条：顶沿细进度线 + 倒计时（点击定位到流内块）+ 暂停/继续 + 主操作；
-// 计划审批另有「选择账号 ▾」「新会话执行」（窄屏下「选择账号」收进「更多」下拉菜单）。
+// 计划审批另有「选择账号 ▾」「新会话执行」（窄屏下「选择账号」收进「更多」下拉菜单）；
+// 「倒计时时长 ▾」就地改秒数：全局记住，当前卡按新秒数从头计时。
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import type { PendingPrompt, PromptReply } from '@cosyee/shared';
 import { SwitchAccountDialog } from '../header/SwitchAccountDialog';
-import { Button, DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '../kit';
+import { Icon } from '../icons/Icon';
+import {
+  Button,
+  DropdownMenu,
+  DropdownMenuCheckboxItem,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from '../kit';
 import type { PlanAccountMenu } from './PromptPanel';
 import './PromptBar.css';
 
@@ -27,7 +36,13 @@ export interface PromptBarProps {
   onSwitchApprove?: (id: string, account: string) => Promise<void>;
   /** 卡片自身要求暂停倒计时（选账号 / 换账号执行中） */
   onCardHold?: (hold: boolean) => void;
+  /** 改倒计时时长（秒，0 = 不自动）：全局记住，当前卡从头计时 */
+  onRetime?: (prompt: InlinePrompt, seconds: number) => void;
 }
+
+/** 倒计时时长预设（秒）；0 = 不自动 */
+const RETIME_PRESETS = [0, 30, 60, 120, 180, 300, 600];
+const fmtSpan = (s: number) => (s === 0 ? '不自动' : s % 60 === 0 ? `${s / 60} 分钟` : `${s} 秒`);
 
 const fmt = (s: number) => (s >= 60 ? `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}` : `${s} 秒`);
 const fmtClock = (s: number) => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
@@ -68,6 +83,7 @@ export function PromptBar({
   accountMenu,
   onSwitchApprove,
   onCardHold,
+  onRetime,
 }: PromptBarProps) {
   const isIntent = prompt.kind === 'intent';
   const stale = prompt.kind === 'plan' && !!prompt.stale;
@@ -177,6 +193,35 @@ export function PromptBar({
           {more > 0 && <span className="cz-prompt-bar__more">· 还有 {more} 个</span>}
         </button>
         <span className="cz-prompt-bar__acts">
+          {!stale && onRetime && (
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="cz-prompt-bar__span"
+                  disabled={busy}
+                  title={`${isIntent ? '意图确认' : '计划批准'}倒计时时长，改后所有会话都按这个时长`}
+                  aria-label={`${isIntent ? '意图确认' : '计划批准'}倒计时时长：${fmtSpan(total)}`}
+                >
+                  <Icon name="hourglass" size={14} />
+                  {fmtSpan(total)}
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end" className="cz-prompt-bar__span-menu">
+                <div className="cz-prompt-bar__span-head">{isIntent ? '意图确认' : '计划批准'}倒计时 · 全局</div>
+                {(RETIME_PRESETS.includes(total) ? RETIME_PRESETS : [...RETIME_PRESETS, total].sort((a, b) => a - b)).map((s) => (
+                  <DropdownMenuCheckboxItem
+                    key={s}
+                    checked={s === total}
+                    onSelect={() => { if (s !== total) onRetime(prompt, s); }}
+                  >
+                    {s === 0 ? `不自动${isIntent ? '确认' : '批准'}` : fmtSpan(s)}
+                  </DropdownMenuCheckboxItem>
+                ))}
+              </DropdownMenuContent>
+            </DropdownMenu>
+          )}
           {timed && onPauseToggle && (
             <Button
               variant="ghost"

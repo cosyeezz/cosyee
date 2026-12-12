@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { SessionConfig } from '@cosyee/shared';
 import type { CliModel } from '@cosyee/shared';
 import { clampEffort, effortsFor, findModel, menuModels } from '@cosyee/shared';
+import { engineModels } from '../../app/useEngineData';
 import { buildModelMenu, modelHotkeys, modelSummary } from './modelMenuItems';
 import type { MenuItem } from './Menu';
 
@@ -19,6 +20,20 @@ describe('modelSummary', () => {
 
 describe('buildModelMenu', () => {
   const find = (items: ReturnType<typeof buildModelMenu>, key: string) => items.find((i) => i.key === key) as MenuItem;
+  it('Pi 空列表不回落到内置模型，有列表时只显示支持的强度', () => {
+    const pi = { ...cfg, engine: 'pi' as const, model: 'p' };
+    expect(buildModelMenu(pi, vi.fn(), true, { list: [] })).toEqual([
+      { kind: 'text', key: 'empty', text: '该账号暂无可用模型' },
+    ]);
+    const list = engineModels({ models: [
+      { id: 'p', name: 'Pi' }, { id: 'q', name: 'Q', efforts: ['low', 'max'] },
+    ] });
+    expect(list[1].efforts).toEqual(['low']);
+    const items = buildModelMenu(pi, vi.fn(), true, { list });
+    expect(find(items, 'm:p').label).toBe('Pi');
+    expect(find(items, 'effort').submenu!.map((e) => e.key)).toEqual(['hint', 'e:low', 'e:medium', 'e:high', 'e:xhigh']);
+  });
+
   it('前 4 项是常用模型，带快捷键 / 默认 / 勾选 / 备注', () => {
     const items = buildModelMenu(cfg, () => {});
     expect(items.slice(0, 4).map((i) => (i as MenuItem).shortcut)).toEqual(['1', '2', '3', '4']);

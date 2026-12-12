@@ -1,5 +1,7 @@
 ---
 paths:
+  - shared/src/pricing.ts
+  - server/src/pricing.ts
   - web/src/ui/sidebar/AccountQuota.tsx
   - web/src/ui/ledger/
   - server/src/accounts/codebuddy.ts
@@ -9,6 +11,8 @@ paths:
 ---
 
 ## 概要
+
+- 模型价格表：共享层 `BUILTIN_PRICES` 保留历史型号，`modelKey` 归一别名，服务端定期抓取 Claude 官方价合并。GPT 的 30 分钟 / 12 小时写价近似映射到 `write5m` / `write1h`，未列写价时按输入价。设有长上下文档的 GPT 输入含缓存读写超过 272,000 token 时，整次请求按长档计费。
 
 - 进度条：委派帧 `_meta.usage.quota` → `CodeBuddyUsageAdapter`/`noteQuota` → `GET /api/codebuddy-accounts` 的 `quota` → `CodeBuddyQuotaView`/`QuotaBoard`；积分组来自 WorkBuddy `get-user-resource-summary` → `CheckinService.getBalanceSnapshot` → `credits` → `creditWindows`/`creditBriefWindow`。
 - 积分明细：委派 `usage_update` 的 `cost.amount`/`_meta.usage.credit(s)` → `CodeBuddyUsageAdapter` 写 `CachePoint.credits` → `recordDelegateUsage`/`ledger.windows` → `GET /api/ledger/windows` → `WindowRow`/`BreakdownTable`。仅委派入账，主代理经网关按 Claude 记、无 credits。
