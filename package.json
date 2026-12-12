@@ -1,0 +1,22 @@
+{
+  "name": "cosyee-server",
+  "version": "0.1.125",
+  "description": "Cosyee 服务端（Claude Code 的网页界面后端），单文件、无依赖",
+  "type": "module",
+  "bin": {
+    "cosyee-server": "cli.mjs"
+  },
+  "main": "server.mjs",
+  "cosyee": {
+    "componentsCli": 1
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "license": "UNLICENSED",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/cosyeezz/cosyee.git"
+  },
+  "gitHead": "06ee3388acebf980bf85090ae5a021bd72c8a9c5"
+}

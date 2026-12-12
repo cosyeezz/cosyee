@@ -1,0 +1,1 @@
+import{j as e}from"./index-DITpDdsM.js";/* empty css              */function n({label:i,hint:l,className:s,children:a}){return e.jsxs("label",{className:s?`cz-field ${s}`:"cz-field",children:[e.jsx("span",{className:"cz-field__label",children:i}),a,l&&e.jsx("span",{className:"cz-field__hint",children:l})]})}export{n as F};
