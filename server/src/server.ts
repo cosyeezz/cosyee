@@ -129,7 +129,7 @@ import { ToolProfiles } from './toolProfiles.js';
 import { ToolStatsStore } from './toolStats.js';
 import { CompactStatsStore } from './compactStats.js';
 import { DotState } from './state.js';
-import { UsageProvider, fetchUsage, fetchAgyUsage } from './usage.js';
+import { UsageProvider, fetchUsage, fetchAgyUsage, parseCodexUsage } from './usage.js';
 import { CliModelsDisk, CliModelsProvider, fetchCliModels, type FetchedModels } from './cliModels.js';
 import { HttpError, MAX_PLAN_SESSIONS, StateStore, Workspaces } from './workspaces.js';
 import { setDelegateTuning } from './delegate/tuning.js';
@@ -511,6 +511,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     accountMissingOf: (id) => {
       const b = engines.get(id);
       if (b.engine === 'agy') return !b.accountId || !agyAccounts?.accountFor(b.accountId);
+      if (b.engine === 'codex') return !b.accountId || !codexAccounts?.accountFor(b.accountId);
       if (b.engine === 'pi') return !b.accountId || !piAccounts?.accountFor(b.accountId);
       return accounts ? accounts.sessionAccountState(id).missing : false;
     },
@@ -879,7 +880,12 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     engines,
     engineAccount: (engine, id) => (engine === 'agy'
       ? id ? agyAccounts?.accountFor(id) : agyAccounts?.activeAccount()
+      : engine === 'codex' ? id ? codexAccounts?.accountFor(id) : codexAccounts?.active()
       : id ? piAccounts?.accountFor(id) : piAccounts?.active()) ?? null,
+    codexModels: async (accountId, refresh) => {
+      const list = await codexBackend.models({ cwd: cosyeeHome(), accountId, refresh });
+      return list.models.map(m => ({ id: m.value, name: m.displayName, efforts: m.efforts }));
+    },
     agyModels: async (id, refresh) => {
       const account = id ? agyAccounts?.accountFor(id) : agyAccounts?.activeAccount();
       const binPath = resolveAgy();
@@ -1266,6 +1272,20 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   const usage = {
     get: (mode: boolean | 'normal' | 'refresh' | 'cached' | 'turn', session?: string | null, accountId?: string | null) => {
       const binding = session ? engines.get(session) : null;
+      if (binding?.engine === 'codex') {
+        const id = accountId ?? binding.accountId;
+        const account = id ? codexAccounts?.accountFor(id) : codexAccounts?.active();
+        if (!account || codexAccounts?.accountKind(account.id) === 'api') return Promise.resolve(null);
+        const p = providerFor(usages, () => new UsageProvider(async () => {
+          const info = resolveCodexInfo();
+          if (!info) return null;
+          const raw = await codexPool.readRateLimitsRaw({ execPath: info.execPath, account, cwd: cosyeeHome() });
+          codexAccounts?.noteRateLimits(account.id, raw);
+          return parseCodexUsage(raw);
+        }), 'codex:' + account.id, account.dir);
+        if (mode === 'cached') return Promise.resolve(p.peek());
+        return mode === 'turn' ? p.afterTurn() : p.get(mode === true || mode === 'refresh');
+      }
       if (binding?.engine === 'pi') return Promise.resolve(null);
       if (binding?.engine === 'agy') {
         const id = accountId ?? binding.accountId;

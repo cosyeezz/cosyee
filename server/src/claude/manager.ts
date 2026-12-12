@@ -86,6 +86,9 @@ import { type PersistedPrompt, PromptStore, sanitizeQuestions, toPendingPrompt }
 import { TranslationStore } from '../translate/store.js';
 import { QueueStore, toQueueItems, type QueuedMessage } from './queueStore.js';
 import { agyCaps, createAgyEngine } from '../engine/agy/index.js';
+import { migrateSession as migrateCodexSession } from '../delegate/migrate/codex.js';
+import { resolveCodexInfo } from '../delegate/codex.js';
+import { createCodexEngine, codexCaps } from '../engine/codex/index.js';
 import { createPiEngine, piCapabilities } from '../engine/pi/index.js';
 import { resolveAgy } from '../delegate/agy.js';
 import { resolvePiInfo } from '../delegate/pi.js';
@@ -235,6 +238,7 @@ export interface ManagerOptions {
   engines?: SessionEngines;
   engineAccount?: (engine: 'agy' | 'pi' | 'codex', account?: string) => { id: string; dir: string | null } | null;
   agyModels?: (account?: string, refresh?: boolean) => Promise<EngineModel[]>;
+  codexModels?: ManagerOptions['agyModels'];
   piModels?: (account?: string) => Promise<EngineModel[]>;
   /** 主会话消息队列持久化存储；不传时若 dots.stateDir 可用则自动创建 */
   queues?: QueueStore;
@@ -766,6 +770,8 @@ export class Manager {
   private readonly queueStore?: QueueStore;
   private readonly engineAccount: ManagerOptions['engineAccount'];
   private readonly agyModels: ManagerOptions['agyModels'];
+  private readonly codexModels: ManagerOptions['codexModels'];
+  private readonly modelRequests = new Map<string, number>();
   private readonly piModels: ManagerOptions['piModels'];
   private readonly hostCompact = new Set<string>();
   private readonly modelLists = new Map<string, EngineModel[]>();
@@ -911,8 +917,8 @@ export class Manager {
     this.rtkBin = opts.rtkBin;
     this.cavemanLevel = opts.cavemanLevel;
     this.engines = opts.engines;
-    // 主会话工厂接入前，避免把 Codex 账号交给 Pi。
-    this.engineAccount = opts.engineAccount && ((engine, id) => engine === 'codex' ? null : opts.engineAccount!(engine, id));
+    this.engineAccount = opts.engineAccount;
+    this.codexModels = opts.codexModels;
     this.agyModels = opts.agyModels;
     this.piModels = opts.piModels;
     this.queueStore = opts.queues ?? (opts.dots?.stateDir ? new QueueStore(opts.dots.stateDir) : undefined);
@@ -2604,7 +2610,7 @@ export class Manager {
   }
 
   private checkRewind(id: string) {
-    const caps = this.runners.get(id)?.caps ?? { claude: claudeCaps, agy: agyCaps, pi: piCapabilities, codex: { rewind: false } }[this.engineIdOf(id)];
+    const caps = this.runners.get(id)?.caps ?? { claude: claudeCaps, agy: agyCaps, pi: piCapabilities, codex: codexCaps }[this.engineIdOf(id)];
     if (!caps.rewind) throw new HttpError(400, '当前引擎不支持回退');
   }
 
@@ -3639,6 +3645,7 @@ export class Manager {
 
   async engineList(account?: string, refresh = false) {
     const agy = this.engineAccount?.('agy', account);
+    const codex = this.engineAccount?.('codex', account);
     const pi = this.engineAccount?.('pi', account);
     const claudeId = account ?? this.accounts?.resolve('').id ?? DEFAULT_ID;
     const claudeModels = this.accountModels?.cliModels?.(claudeId);
@@ -3652,6 +3659,18 @@ export class Manager {
         if (models?.length) this.modelLists.set(key, models);
         // 静态兜底仅供展示，不能用来拒绝账号可能支持的模型。
         return this.modelLists.get(key) ?? agyCaps.models();
+      } } },
+      { id: 'codex', name: 'Codex', caps: { ...codexCaps, models: async () => {
+        if (!codex || (account && codex.id !== account)) return [];
+        const key = 'codex:' + codex.id;
+        const cached = this.modelLists.get(key);
+        if (cached && !refresh) return cached;
+        const seq = (this.modelRequests.get(key) ?? 0) + 1;
+        this.modelRequests.set(key, seq);
+        const models = await this.codexModels?.(codex.id, refresh).catch(() => []);
+        if (this.engineAccount?.('codex', account)?.id !== codex.id) return [];
+        if (models?.length && this.modelRequests.get(key) === seq) this.modelLists.set(key, models);
+        return this.modelLists.get(key) ?? [];
       } } },
       { id: 'pi', name: 'Pi', caps: { ...piCapabilities, models: async () => {
         if (!pi) return [];
@@ -3717,6 +3736,12 @@ export class Manager {
         baseDeny: this.denyList(this.profileOf(id)),
         agyPath, accountDir: account.dir, nativeId: binding?.nativeId, onNativeId, onUsage,
         apiUrl: this.extraEnv?.().COSYEE_API_URL,
+      }));
+    } else if (engine === 'codex') {
+      const info = resolveCodexInfo();
+      if (!info || !account.dir) throw new Error('Codex 不可用');
+      runner = build(init => createCodexEngine(init, {
+        codexPath: info.execPath, accountDir: account.dir!, nativeId: binding?.nativeId, onNativeId, onUsage,
       }));
     } else {
       const pi = resolvePiInfo();
@@ -6412,6 +6437,10 @@ export class Manager {
 
         const latest = this.engines?.get(id);
         if (native && (!previous || !latest?.nativeId)) throw new Error('缺少原生会话或配置');
+        if (latest?.engine === 'codex' && latest.nativeId) {
+          const copied = await migrateCodexSession({ sessionId: latest.nativeId, cwd: cwd ?? '', fromAccountId: from, toAccountId: target });
+          if (!copied.ok) throw new Error(copied.reason);
+        }
         if (latest?.engine === 'agy' && latest.nativeId) {
           const src = this.engineAccount?.('agy', from)?.dir;
           const dst = this.engineAccount?.('agy', target)?.dir;

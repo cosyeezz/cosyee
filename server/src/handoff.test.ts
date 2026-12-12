@@ -640,7 +640,7 @@ describe('HTTP：handoff / handoff-prefs / retry-action', () => {
     const h = makeHarness();
     Object.assign(h.manager, {
       engineAccount: (engine: string) => engine === 'codex' ? { id: 'default', dir } : null,
-      engineList: async () => h.manager['modelLists'].set('codex:default', [{ id: 'native/model', name: 'test' }]),
+      codexModels: async () => [{ id: 'native/model', name: 'test' }],
     });
     const srv = await startHttp(h);
     const put = (model: string, engine?: string) => {
@@ -649,6 +649,9 @@ describe('HTTP：handoff / handoff-prefs / retry-action', () => {
         body: JSON.stringify({ engine, organize: choice, target: choice }) });
     };
     try {
+      const defaults = { engine: 'codex', account: 'default', effort: 'high' };
+      expect((await srv.post('/api/defaults', { ...defaults, model: 'native/model' })).status).toBe(200);
+      expect((await srv.post('/api/defaults', { ...defaults, model: 'other' })).status).toBe(400);
       expect((await put('sonnet')).status).toBe(200);
       expect((await put('native/model', 'codex')).status).toBe(200);
       expect((await put('other', 'codex')).status).toBe(400);

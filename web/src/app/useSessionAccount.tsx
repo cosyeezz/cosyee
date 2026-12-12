@@ -366,33 +366,55 @@ export function useSessionAccount({ engine = 'claude', accounts, claudeAccounts,
     );
   }
 
+  const handoffEngine = handoff?.session.engine ?? handoff?.session.config?.engine ?? 'claude';
+  const handoffOther = useEngineAccounts(handoffEngine === engine ? 'claude' : handoffEngine);
+  const handoffAccounts = handoffEngine === engine ? accounts : handoffEngine === 'claude' ? claudeAccounts : handoffOther.accounts;
+  const [sources, setSources] = useState<Record<string, AccountModelSource>>({});
+  const requests = useRef(new Map<string, number>());
+  const needModels = (account: string) => {
+    if (handoffEngine === 'claude') return loadModels?.(account);
+    const key = handoffPrefKey(handoffEngine, account);
+    const seq = (requests.current.get(key) ?? 0) + 1;
+    requests.current.set(key, seq);
+    void api.engines(account).then(items => {
+      if (requests.current.get(key) !== seq) return;
+      const list = engineModels(items.find(e => e.id === handoffEngine));
+      setSources(prev => ({ ...prev, [key]: { list, map: null } }));
+    }).catch(() => {});
+  };
+
   let handoffNode: ReactNode = null;
   if (handoff && handoff.pref) {
     const s = findSession(handoff.session.id) ?? handoff.session;
     const isCurrent = s.id === curId;
-    const from = s.account ?? activeId ?? selectable[0]?.id ?? null;
+    const choices = handoffAccounts?.list.filter(a => !a.disabled) ?? [];
+    const from = s.account ?? choices.find(a => a.active)?.id ?? choices[0]?.id ?? null;
     if (from) {
       const sRunning = isCurrent ? running : s.dot === 'running' || s.dot === 'waiting';
       const close = () => setHandoff(null);
-      const handoffEngine = s.engine ?? s.config?.engine ?? 'claude';
+      const native = handoffEngine !== 'claude';
+      const byAccount = <T,>(values?: Record<string, T>) => Object.fromEntries(choices.flatMap(a => {
+        const value = values?.[handoffPrefKey(handoffEngine, a.id)];
+        return value ? [[a.id, value]] : [];
+      }));
       const settings = handoff.mode === 'settings';
       handoffNode = (
         <HandoffDialog
           key={`${s.id}:${handoff.mode}`}
           mode={handoff.mode}
           from={{ id: from, label: labelOf(from) }}
-          accounts={[...selectable]
+          accounts={[...choices]
             .sort((a, b) => Number(b.id === from) - Number(a.id === from))
             .map((a) => {
-              const o = options.find((x) => x.id === a.id)!;
-              return { id: a.id, label: o.label, quota: quota ? quota[a.id] ?? null : undefined, disabled: o.disabled, note: o.note };
+              const o = handoffEngine === engine ? options.find(x => x.id === a.id) : undefined;
+              return { id: a.id, label: o?.label ?? entryTitle(a), quota: native ? undefined : claudeQuota?.[a.id], disabled: o?.disabled, note: o?.note };
             })}
           pref={handoff.pref[handoffPrefKey(handoffEngine, from)] ?? null}
           session={isCurrent ? config ?? null : null}
-          models={models}
-          memory={accountConfigs}
-          defaults={defaults ?? FALLBACK_DEFAULTS}
-          onNeedModels={loadModels}
+          models={native ? byAccount(sources) : models}
+          memory={native ? byAccount(engineConfigs) : accountConfigs}
+          defaults={native ? engineConfigs?.[handoffEngine + ':'] ?? config ?? { model: '', effort: 'medium' } : defaults ?? FALLBACK_DEFAULTS}
+          onNeedModels={needModels}
           running={sRunning}
           onRefreshQuota={refreshQuota}
           onConfirm={async (r) => {

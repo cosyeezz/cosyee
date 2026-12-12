@@ -19,7 +19,7 @@ export function useEngineAccounts(engine: EngineId, version = 0) {
   useEffect(() => {
     if (engine === 'claude') return;
     let alive = true;
-    const request = engine === 'agy' ? api.agyAccounts() : api.piAccounts();
+    const request = engine === 'agy' ? api.agyAccounts() : engine === 'codex' ? api.codexAccounts() : api.piAccounts();
     request.then(({ list }) => {
       if (!alive) return;
       const entries = list.map((a) => ({

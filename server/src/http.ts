@@ -3140,6 +3140,7 @@ export function createHandler(deps: HttpDeps) {
       const defaults = deps.store.state.engineConfigs?.[engine + ':' + (body.account ?? '')] ?? deps.store.state.engineConfigs?.[engine + ':'];
       const config = { ...(engine === 'claude' ? deps.store.state.defaults : defaults), ...(body.config ?? {}), engine };
       try {
+        if (config.engine === 'codex') await deps.manager.validateEngineModels('codex', [{ account: body.account, model: config.model }]);
         if (config.engine === 'pi') await deps.manager.engineList(body.account);
         deps.manager.createDraft(sessionId, cwd, config, body.account);
       } catch (e) {
@@ -3241,7 +3242,9 @@ export function createHandler(deps: HttpDeps) {
         // 只给 effort 不给 model 时按会话当前模型校验强度（不允许空强度字符串）
         try {
           // 按会话绑定的引擎校验（无绑定 = claude，行为同原 validateConfig）
-          validateEngineConfig(deps.manager.engineIdOf(id), { model: body.model ?? 'sonnet', effort: body.effort ?? 'medium' });
+          const engine = deps.manager.engineIdOf(id);
+          if (body.model && engine !== 'claude') await deps.manager.validateEngineModels(engine, [{ account: body.account, model: body.model }]);
+          validateEngineConfig(engine, { model: body.model ?? 'sonnet', effort: body.effort ?? 'medium' });
         } catch (e) {
           throw new HttpError(400, e instanceof Error ? e.message : String(e));
         }
@@ -3486,8 +3489,8 @@ export function createHandler(deps: HttpDeps) {
       const engine = body.engine ?? 'claude';
       try {
         if (!isEngineId(engine)) throw new Error('engine 不合法');
-        const models = engine === 'claude' ? undefined : (await deps.manager.engineList(body.account)).find(e => e.id === engine)?.models;
-        validateEngineConfig(engine, c, models?.length ? models.map(m => m.id) : undefined);
+        validateEngineConfig(engine, c);
+        if (engine !== 'claude') await deps.manager.validateEngineModels(engine, [{ account: body.account, model: c.model }]);
       } catch (e) {
         throw new HttpError(400, e instanceof Error ? e.message : String(e));
       }

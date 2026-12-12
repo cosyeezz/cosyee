@@ -6,12 +6,15 @@ import { Manager } from '../claude/manager.js';
 import { DotState } from '../state.js';
 import { StateStore } from '../workspaces.js';
 import { Sessions } from '../sessions.js';
-import { parseAgyUsage } from '../usage.js';
+import { parseAgyUsage, parseCodexUsage } from '../usage.js';
 import { TranscriptStore } from './kit/transcript.js';
 import { SessionEngines } from './sessionEngines.js';
 
 vi.mock('../delegate/agy.js', async importOriginal => ({
   ...await importOriginal<typeof import('../delegate/agy.js')>(), resolveAgy: () => 'fake-agy',
+}));
+vi.mock('../delegate/codex.js', async importOriginal => ({
+  ...await importOriginal<typeof import('../delegate/codex.js')>(), resolveCodexInfo: () => ({ execPath: 'fake-codex' }),
 }));
 vi.mock('../delegate/pi.js', async importOriginal => ({
   ...await importOriginal<typeof import('../delegate/pi.js')>(), resolvePiInfo: () => ({ rawPath: 'fake-pi' }),
@@ -21,6 +24,7 @@ const id = '22222222-2222-4222-8222-222222222222';
 let root: string;
 let engines: SessionEngines;
 let manager: Manager;
+const codexModels = vi.fn<(account?: string) => Promise<{ id: string; name: string }[]>>();
 const agyModels = vi.fn<() => Promise<{ id: string; name: string }[]>>();
 const config = { model: 'gemini-4-neon-low', effort: 'high' } as const;
 
@@ -31,8 +35,9 @@ beforeEach(() => {
   engines = new SessionEngines();
   const dots = new DotState(new StateStore(path.join(root, 'state.json')));
   agyModels.mockReset().mockResolvedValue([]);
+  codexModels.mockReset().mockResolvedValue([]);
   manager = new Manager({
-    agyModels,
+    agyModels, codexModels,
     engines, dots, sessions: new Sessions(dots),
     engineAccount: (_engine: string, account = 'a') => ({ id: account, dir: path.join(root, account) }),
     piModels: async () => [{ id: 'provider/model', name: 'Model' }],
@@ -44,7 +49,7 @@ afterEach(() => {
   fs.rmSync(root, { recursive: true, force: true });
 });
 
-it.each(['claude', 'agy', 'pi'] as const)('工厂按绑定创建 %s', engine => {
+it.each(['claude', 'agy', 'pi', 'codex'] as const)('工厂按绑定创建 %s', engine => {
   if (engine !== 'claude') engines.set(id, { engine, accountId: 'a' });
   const runner = manager['createEngine'](id, root, true, { ...config, model: engine === 'claude' ? 'opus' : config.model }, false);
   expect(runner.engine).toBe(engine);
@@ -162,4 +167,31 @@ it('回退先回复发起连接，再通知侧栏', async () => {
   vi.spyOn(manager as any, 'changed').mockImplementation(() => events.push('changed'));
   await manager.rewindSession(id, root, 'target', config, () => events.push('reply'));
   expect(events).toEqual(['reply', 'changed']);
+});
+
+it('Codex 模型按账号缓存，旧响应不能覆盖强刷结果', async () => {
+  let finish!: (models: { id: string; name: string }[]) => void;
+  codexModels.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+    .mockImplementation(async account => [{ id: account!, name: 'new' }]);
+  const list = async (id: string, refresh = false) => (await manager.engineList(id, refresh)).find(e => e.id === 'codex')!.models;
+  const first = list('a');
+  await list('a', true);
+  finish([{ id: 'old', name: 'old' }]);
+  await first;
+  expect(await list('a')).toEqual([{ id: 'a', name: 'new' }]);
+  expect(await list('b')).toEqual([{ id: 'b', name: 'new' }]);
+  expect(codexModels).toHaveBeenCalledTimes(3);
+});
+
+it('Codex 缺失 rollout 时保留原绑定并报错', async () => {
+  engines.set(id, { engine: 'codex', accountId: 'a', nativeId: 'missing' });
+  manager['cwdOf'].set(id, root);
+  vi.spyOn(manager, 'drainSession').mockResolvedValue('idle');
+  expect(await manager.switchSessionAccount(id, 'b')).toMatchObject({ ok: false, error: expect.stringContaining('rollout') });
+  expect(engines.get(id)).toMatchObject({ accountId: 'a', nativeId: 'missing' });
+});
+
+it('Codex 额度转换为主会话用量', () => {
+  expect(parseCodexUsage({ rateLimits: { primary: { usedPercent: 20 }, secondary: { usedPercent: 40 } } }, 1))
+    .toMatchObject({ at: 1, limits: [{ kind: 'session', percent: 20 }, { kind: 'weekly', percent: 40 }] });
 });

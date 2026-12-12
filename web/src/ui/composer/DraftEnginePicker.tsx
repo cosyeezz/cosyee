@@ -5,6 +5,7 @@ const items = [
   { value: 'claude', label: 'Claude' },
   { value: 'agy', label: 'Agy' },
   { value: 'pi', label: 'Pi' },
+  { value: 'codex', label: 'Codex' },
 ] as const;
 
 export function DraftEnginePicker({ value, onChange }: { value: EngineId; onChange: (engine: EngineId) => void }) {

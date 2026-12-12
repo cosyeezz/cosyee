@@ -1,3 +1,4 @@
+import { parseCodexRateLimits } from './accounts/codex-status.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -294,4 +295,21 @@ export async function fetchAgyUsage(dir: string | null): Promise<UsageInfo | nul
     await fs.rm(path.join(account, token), { force: true });
     await fs.rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
+}
+
+export function parseCodexUsage(raw: unknown, at = Date.now()): UsageInfo | null {
+  const quota = parseCodexRateLimits(raw, at);
+  if (!quota) return null;
+  const limits: UsageInfo['limits'] = [];
+  for (const group of quota.groups) {
+    for (const window of [group.primary, group.secondary]) {
+      if (!window) continue;
+      const scoped = group.limitId !== 'codex';
+      const percent = window.usedPercent;
+      limits.push({ kind: scoped ? 'scoped' : window === group.primary ? 'session' : 'weekly',
+        ...(scoped ? { model: group.limitName || group.limitId } : {}),
+        percent, severity: severity(null, percent), resetsAt: window.resetsAt });
+    }
+  }
+  return limits.length ? { limits, at } : null;
 }

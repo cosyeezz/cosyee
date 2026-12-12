@@ -2396,8 +2396,8 @@ export function MainApp() {
   // 模型菜单：会话所用账号实际可用的模型（CLI 报告的）。按账号记住，切会话时不闪回内置表；拉不到 = null（菜单用内置表）
   const modelAccount = (!claude ? draftPick ?? (draftId ? null : current?.account) : null) ?? modelSource?.id ?? null;
   const engineData = useEngineData(engine, modelAccount, accountVersion);
-  const rewindEnabled = engineData.caps ? engineData.caps.rewind !== false : engine !== 'agy';
-  const canForkMessage = engine !== 'agy' && engineData.caps?.fork !== false;
+  const rewindEnabled = engineData.caps ? engineData.caps.rewind !== false : engine !== 'agy' && engine !== 'codex';
+  const canForkMessage = engine !== 'agy' && (engineData.caps?.fork ?? engine !== 'codex');
   modelAccountRef.current = modelAccount;
   const modelLists = useRef(new Map<string, CliModelList | null>());
   const [modelListTick, setModelListTick] = useState(0);

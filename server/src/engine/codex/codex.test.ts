@@ -17,6 +17,7 @@ let events: Json[];
 let lifecycle: EventEmitter;
 const stopped = vi.fn();
 const ended = vi.fn();
+const monitor = { start: vi.fn(), end: vi.fn() };
 const usage = vi.fn();
 const native = vi.fn();
 
@@ -24,6 +25,7 @@ function make(isNew = true) {
   const signals = lifecycle = new EventEmitter();
   return createCodexEngine({
     sessionId: 'codex-test', cwd, config, isNew,
+    evolve: { monitor } as never,
     flagSettings: () => ({ skillOverrides: { 'test-visible': 'on', 'test-hidden': 'off' } }),
     extraEnv: () => ({ COSYEE_BROWSER_CALLER: 'test' }),
     hooks: {
@@ -85,6 +87,8 @@ it('按 cc 格式落盘，按原生线程续接且不重复导入历史', async 
   engine.send('hello', config, 'first');
   await idle();
   expect(stopped).not.toHaveBeenCalled();
+  expect(monitor.start).toHaveBeenCalledWith(expect.objectContaining({ backend: 'codex', tool: 'Bash', scope: 'main' }));
+  expect(monitor.end).toHaveBeenCalledWith('cmd', 'ok', undefined, expect.any(Number));
   expect(native).toHaveBeenCalledWith('thread-test');
   expect(await engine.request('get_context_usage')).toEqual({ totalTokens: 120, maxTokens: 400000 });
   expect(usage).toHaveBeenCalledWith([expect.objectContaining({

@@ -4,7 +4,7 @@ import path from 'node:path';
 import type { CachePoint } from '@cosyee/shared';
 import { sessionCallerOf } from '../../browser/caller.js';
 import { killTree, killTreeSync } from '../../claude/bin.js';
-import type { RunnerInit } from '../../claude/runner.js';
+import { toolCallSummary, type RunnerInit } from '../../claude/runner.js';
 import { listAgents } from '../../delegate/agents.js';
 import { resolveCodexInfo, probeCodexVersion } from '../../delegate/codex.js';
 import { CodexProc, CODEX_DELEGATE_DISABLED_FEATURES } from '../../delegate/codexAppServer.js';
@@ -18,6 +18,7 @@ import type { Json } from '../../transcript.js';
 import { EngineCore, type Delivery } from '../kit/core.js';
 import type { EngineEvent } from '../kit/events.js';
 import { CcShaper } from '../kit/shaper.js';
+import { ccTool } from '../kit/toolNames.js';
 import { TranscriptStore } from '../kit/transcript.js';
 import type { EngineCaps, MainEngine } from '../types.js';
 import { CodexEvents } from './events.js';
@@ -213,9 +214,16 @@ export class CodexEngine extends EngineCore implements MainEngine {
   private emit(event: EngineEvent) {
     if (event.type === 'toolStart') {
       this.toolStart(event.id);
+      const tool = ccTool('codex', event.name, event.input);
+      this.options.evolve?.monitor.start({ id: event.id, sessionId: this.sessionId, scope: 'main',
+        backend: 'codex', tool: tool.name, summary: toolCallSummary(tool.name, tool.input), startedAt: Date.now() });
       this.usage?.push({ sessionUpdate: 'tool_call', toolCallId: event.id });
     }
-    if (event.type === 'toolEnd') this.toolEnd(event.id);
+    if (event.type === 'toolEnd') {
+      this.toolEnd(event.id);
+      this.options.evolve?.monitor.end(event.id, event.isError ? 'error' : 'ok',
+        event.isError ? String(event.output).slice(0, 500) : undefined, Date.now());
+    }
     if (event.type === 'usage') this.context = event.contextWindow && event.contextUsed
       ? { totalTokens: event.contextUsed, maxTokens: event.contextWindow } : {};
     for (const msg of this.shaper.push(event)) {
