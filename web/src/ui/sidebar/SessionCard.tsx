@@ -57,7 +57,7 @@ const CARD_MAX_W = 320;
 const VIEWPORT_MARGIN = 8;
 
 /** 会话引擎的显示名（侧栏标签、悬停卡共用） */
-export const ENGINE_LABEL: Record<NonNullable<SessionSummary['engine']>, string> = { claude: 'Claude', agy: 'Agy', pi: 'Pi' };
+export const ENGINE_LABEL: Record<NonNullable<SessionSummary['engine']>, string> = { claude: 'Claude', agy: 'Agy', pi: 'Pi', codex: 'Codex' };
 
 export interface SessionCardTarget {
   kind: 'session' | 'deleted';

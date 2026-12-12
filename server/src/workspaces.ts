@@ -893,7 +893,7 @@ function sanitize(raw: unknown): PersistedState {
   }
   if (o.engineConfigs && typeof o.engineConfigs === 'object') {
     for (const [key, c] of Object.entries(o.engineConfigs as Record<string, SessionConfig>)) {
-      if (!c || !['agy', 'pi'].includes(c.engine ?? '') || !key.startsWith(c.engine + ':')) continue;
+      if (!c || !['agy', 'pi', 'codex'].includes(c.engine ?? '') || !key.startsWith(c.engine + ':')) continue;
       if (typeof c.model !== 'string' || !c.model.trim() || !EFFORT_IDS.includes(c.effort)) continue;
       (s.engineConfigs ??= {})[key] = { engine: c.engine, model: c.model, effort: c.effort };
     }
@@ -931,7 +931,7 @@ function sanitize(raw: unknown): PersistedState {
     for (const [sid, v] of Object.entries(o.sessionConfigs as Record<string, unknown>)) {
       const c = v as Record<string, unknown> | null;
       if (!isSafeId(sid) || !c || typeof c !== 'object') continue;
-      const engine = c.engine === 'agy' || c.engine === 'pi' ? c.engine : undefined;
+      const engine = c.engine === 'agy' || c.engine === 'pi' || c.engine === 'codex' ? c.engine : undefined;
       if (typeof c.model !== 'string' || !(engine ? c.model.trim() : MODEL_ID_RE.test(c.model)) || !EFFORT_IDS.includes(c.effort as Effort)) continue;
       s.sessionConfigs[sid] = {
         ...(engine ? { engine } : {}),
@@ -1768,7 +1768,7 @@ export class StateStore {
    * 记下一次模型选择：全局默认的 model / effort（保留 defaults 的其它字段）；传 account 时同时记为该账号的最后一次模型配置。
    * /api/defaults 与新会话首条消息共用。
    */
-  rememberEngineChoice(engine: 'agy' | 'pi', config: SessionConfig, account?: string) {
+  rememberEngineChoice(engine: 'agy' | 'pi' | 'codex', config: SessionConfig, account?: string) {
     const choices = this.data.engineConfigs ??= {};
     choices[engine + ':' + (account ?? '')] = { engine, model: config.model, effort: config.effort };
     this.save();

@@ -3,7 +3,7 @@
 - tailnet：控制器、远程
 - accounts：换号、额度、交接
 - collab：跨机、会话消息
-- engine：cc/agy/pi 引擎
+- engine：cc/agy/pi/codex 引擎
 - sessions：状态点、历史
 - plan：计划模式
 - evolve：自我优化

@@ -17,7 +17,7 @@ import type { DrainReason, RunnerHooks } from '../claude/runner.js';
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Json = Record<string, any>;
 
-export type EngineId = 'claude' | 'agy' | 'pi';
+export type EngineId = 'claude' | 'agy' | 'pi' | 'codex';
 
 export interface EngineModel {
   id: string;

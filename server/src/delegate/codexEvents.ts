@@ -63,7 +63,7 @@ function addedContent(diff: string): string {
   return diff;
 }
 
-function parseChanges(v: unknown): Change[] {
+export function parseChanges(v: unknown): Change[] {
   const out: Change[] = [];
   for (const c of Array.isArray(v) ? v : []) {
     if (!isObj(c) || typeof c.path !== 'string' || !c.path) continue;
@@ -92,7 +92,7 @@ export function unwrapShellCommand(command: string): { name: string; command: st
   return { name, command: body };
 }
 
-function fileToolShape(changes: Change[]): { name: string; kind: string; input: Json } {
+export function fileToolShape(changes: Change[]): { name: string; kind: string; input: Json } {
   if (changes.length === 1) {
     const c = changes[0]!;
     if (c.kind === 'add') return { name: 'Write', kind: 'edit', input: { file_path: c.path, content: addedContent(c.diff) } };
@@ -108,7 +108,7 @@ function fileToolShape(changes: Change[]): { name: string; kind: string; input: 
   };
 }
 
-function mcpOutput(item: Json): string {
+export function mcpOutput(item: Json): string {
   if (isObj(item.error)) return String(item.error.message ?? '工具调用失败');
   const r = item.result;
   if (!isObj(r)) return '';

@@ -14,7 +14,7 @@ export interface SessionEngineBinding {
   nativeId?: string;
 }
 
-const ENGINE_IDS: readonly EngineId[] = ['claude', 'agy', 'pi'];
+const ENGINE_IDS: readonly EngineId[] = ['claude', 'agy', 'pi', 'codex'];
 
 export function isEngineId(v: unknown): v is EngineId {
   return typeof v === 'string' && (ENGINE_IDS as readonly string[]).includes(v);

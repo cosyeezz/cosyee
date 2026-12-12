@@ -68,6 +68,15 @@ export function ccTool(source: EngineSource, name: string, input: Obj, bridge = 
   if (bridge || bare !== name || native.has(name)) {
     return { name: native.has(bare) ? bare : 'mcp__cosyee__' + bare, input };
   }
+  if (source === 'codex') {
+    switch (name) {
+      case 'commandExecution': return { name: 'Bash', input };
+      case 'fileChange': return { name: 'content' in input ? 'Write' : 'Edit', input };
+      case 'webSearch': return { name: 'url' in input ? 'WebFetch' : 'WebSearch', input };
+      case 'imageView': return { name: 'Read', input: { file_path: input.path } };
+      default: return { name, input };
+    }
+  }
   if (source === 'pi') {
     const shape = piToolShape(name, input);
     return { name: shape.name, input: shape.rawInput };

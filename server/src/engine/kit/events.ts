@@ -1,4 +1,4 @@
-export type EngineSource = 'agy' | 'pi';
+export type EngineSource = 'agy' | 'pi' | 'codex';
 export type EditDiff = { type?: 'diff'; path: string; oldText?: string | null; newText: string };
 
 export type EngineEvent =

@@ -232,7 +232,7 @@ export interface ManagerOptions {
   resumeExtras?: ResumeExtrasProvider;
   /** 会话 → 主引擎绑定表；不传 = 全部按 claude */
   engines?: SessionEngines;
-  engineAccount?: (engine: 'agy' | 'pi', account?: string) => { id: string; dir: string | null } | null;
+  engineAccount?: (engine: 'agy' | 'pi' | 'codex', account?: string) => { id: string; dir: string | null } | null;
   agyModels?: (account?: string, refresh?: boolean) => Promise<EngineModel[]>;
   piModels?: (account?: string) => Promise<EngineModel[]>;
   /** 主会话消息队列持久化存储；不传时若 dots.stateDir 可用则自动创建 */
@@ -910,7 +910,8 @@ export class Manager {
     this.rtkBin = opts.rtkBin;
     this.cavemanLevel = opts.cavemanLevel;
     this.engines = opts.engines;
-    this.engineAccount = opts.engineAccount;
+    // 主会话工厂接入前，避免把 Codex 账号交给 Pi。
+    this.engineAccount = opts.engineAccount && ((engine, id) => engine === 'codex' ? null : opts.engineAccount!(engine, id));
     this.agyModels = opts.agyModels;
     this.piModels = opts.piModels;
     this.queueStore = opts.queues ?? (opts.dots?.stateDir ? new QueueStore(opts.dots.stateDir) : undefined);
@@ -2602,7 +2603,7 @@ export class Manager {
   }
 
   private checkRewind(id: string) {
-    const caps = this.runners.get(id)?.caps ?? { claude: claudeCaps, agy: agyCaps, pi: piCapabilities }[this.engineIdOf(id)];
+    const caps = this.runners.get(id)?.caps ?? { claude: claudeCaps, agy: agyCaps, pi: piCapabilities, codex: { rewind: false } }[this.engineIdOf(id)];
     if (!caps.rewind) throw new HttpError(400, '当前引擎不支持回退');
   }
 

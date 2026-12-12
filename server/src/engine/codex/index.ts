@@ -1,0 +1,264 @@
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import type { CachePoint } from '@cosyee/shared';
+import { sessionCallerOf } from '../../browser/caller.js';
+import { killTree, killTreeSync } from '../../claude/bin.js';
+import type { RunnerInit } from '../../claude/runner.js';
+import { listAgents } from '../../delegate/agents.js';
+import { resolveCodexInfo, probeCodexVersion } from '../../delegate/codex.js';
+import { CodexProc, CODEX_DELEGATE_DISABLED_FEATURES } from '../../delegate/codexAppServer.js';
+import { MIN_CODEX_VERSION, N, parseModelPage, turnIdOf, versionLess } from '../../delegate/codexProtocol.js';
+import { guidanceTemplate } from '../../delegate/texts.js';
+import { CodexUsageAdapter } from '../../delegate/usage/codexUsage.js';
+import { readGlobalInjection } from '../../hello/global.js';
+import { baseClaudeHome } from '../../paths.js';
+import { assembleMainPrompt, joinPromptSegments, type SkillScope } from '../../systemPrompt/assemble.js';
+import type { Json } from '../../transcript.js';
+import { EngineCore, type Delivery } from '../kit/core.js';
+import type { EngineEvent } from '../kit/events.js';
+import { CcShaper } from '../kit/shaper.js';
+import { TranscriptStore } from '../kit/transcript.js';
+import type { EngineCaps, MainEngine } from '../types.js';
+import { CodexEvents } from './events.js';
+
+export interface CodexExtra {
+  codexPath: string;
+  accountDir: string;
+  nativeId?: string;
+  onNativeId: (threadId: string) => void;
+  onUsage?: (points: CachePoint[]) => void;
+}
+
+export const codexCaps = {
+  steer: false, fork: false, rewind: false, compact: 'host',
+  controlRequests: ['get_context_usage'], images: false,
+} as const;
+
+const extraArgs = [
+  'features.hooks', 'skills.include_instructions', 'skills.bundled.enabled',
+  'tools.experimental_request_user_input.enabled', ...CODEX_DELEGATE_DISABLED_FEATURES.map(f => 'features.' + f),
+].flatMap(key => ['-c', key + '=false']);
+
+export class CodexEngine extends EngineCore implements MainEngine {
+  readonly engine = 'codex';
+  readonly caps: EngineCaps = {
+    ...codexCaps,
+    models: async () => {
+      const proc = await this.ensure();
+      const models = [];
+      let cursor: string | null = null;
+      for (let i = 0; i < 20; i++) {
+        const page = parseModelPage(await proc.request('model/list', { limit: 100, includeHidden: false, cursor }));
+        for (const m of page.data) if (!m.hidden) models.push({ id: m.model, name: m.displayName, efforts: m.supportedReasoningEfforts });
+        cursor = page.nextCursor;
+        if (!cursor) break;
+      }
+      return models;
+    },
+  };
+  readonly cwd: string;
+  readonly accountId: string | null;
+  profileId: string | null;
+  startPeerPrompt: string | null = null;
+  liveDisabled: string[];
+  private proc?: CodexProc;
+  private startup?: Promise<CodexProc>;
+  private store: TranscriptStore;
+  private shaper: CcShaper;
+  private threadId?: string;
+  private turnId?: string;
+  private events?: CodexEvents;
+  private usage?: CodexUsageAdapter;
+  private context: Json = {};
+  private submitted?: Promise<void>;
+  private interruptTimer?: NodeJS.Timeout;
+
+  constructor(private options: RunnerInit, private extra: CodexExtra) {
+    super({ ...options, engine: 'codex', driver: {
+      deliver: (text, opts) => this.submitted = this.submit(text, opts),
+      canSteer: () => false,
+      cancel: () => this.cancelTurn(),
+      setConfig: ({ model, effort }) => options.hooks.onSettings({ model, effort }),
+    } });
+    this.cwd = options.cwd;
+    this.accountId = options.account?.id ?? null;
+    this.profileId = options.profileId?.() ?? null;
+    const settings = options.flagSettings?.() as Json | undefined;
+    this.liveDisabled = settings?.permissions?.deny ?? [];
+    this.threadId = extra.nativeId;
+    this.store = new TranscriptStore(this.sessionId, this.cwd, true);
+    this.shaper = new CcShaper({ sessionId: this.sessionId, cwd: this.cwd, source: 'codex', model: this.config.model });
+  }
+
+  get pid() { return this.proc?.pid; }
+  runningSubagent() { return 'delegate' as const; }
+  async liveApply(deny: string[], profileId: string) {
+    this.liveDisabled = [...deny];
+    this.profileId = profileId;
+    this.markInputsChanged();
+  }
+
+  private skills(): SkillScope {
+    return { cwd: this.cwd, configDir: baseClaudeHome(), pluginDir: this.options.pluginDir?.() ?? undefined,
+      skillOverrides: this.options.flagSettings?.().skillOverrides as SkillScope['skillOverrides'] };
+  }
+
+  private prompt() {
+    this.startPeerPrompt = this.options.peerPrompt?.() ?? '';
+    const scope = this.skills();
+    const enabled = new Set(listAgents({ cwd: this.cwd, configDir: baseClaudeHome(),
+      disabled: this.options.disabledAgents?.('delegate') ?? [] }).map(a => a.name));
+    const segments = assembleMainPrompt({
+      ...scope, engine: 'codex', planMode: !this.liveDisabled.includes('EnterPlanMode'), intentTools: true,
+      delegate: this.liveDisabled.includes('mcp__cosyee__delegate') ? null : { enabled, template: guidanceTemplate() },
+      global: readGlobalInjection('main'), peer: this.startPeerPrompt, report: '', caveman: this.options.cavemanLevel?.() ?? null,
+    });
+    const files = [path.join(baseClaudeHome(), 'CLAUDE.md'), path.join(this.cwd, 'CLAUDE.md'), path.join(this.cwd, '.claude/CLAUDE.md')];
+    return [joinPromptSegments(segments), ...files.filter(f => fs.existsSync(f)).map(f => fs.readFileSync(f, 'utf8'))].join('\n\n');
+  }
+
+  override start() {
+    super.start();
+    void this.ensure().catch(() => {});
+  }
+
+  private ensure() {
+    if (!this.alive) super.start();
+    return this.startup ??= this.boot().catch(e => {
+      this.proc?.shutdown(e);
+      if (!this.proc) this.exit(String(e));
+      throw e;
+    });
+  }
+
+  private async boot() {
+    const { accountDir, codexPath } = this.extra;
+    const info = resolveCodexInfo({ ...process.env, COSYEE_CODEX: codexPath });
+    if (!info) throw new Error('找不到 Codex');
+    const script = /\.[cm]?js$/i.test(info.execPath);
+    const version = script ? null : probeCodexVersion(info.execPath, process.env);
+    if (version && versionLess(version, MIN_CODEX_VERSION)) throw new Error('Codex 版本过低，需要 ' + MIN_CODEX_VERSION);
+    const proc = this.proc = new CodexProc(this.sessionId, info, this.cwd,
+      { id: this.accountId ?? 'default', dir: accountDir }, 0, {
+        textOnly: false, skipDelegateArgs: true, extraArgs,
+        spawn, kill: killTree, killSync: killTreeSync, now: Date.now,
+        requestTimeoutMs: this.options.timings?.requestTimeoutMs ?? 60_000,
+        baseEnv: { ...process.env, ...this.options.extraEnv?.() }, onGone: () => {},
+      });
+    proc.onGone(error => {
+      clearTimeout(this.interruptTimer);
+      if (this.events) {
+        this.events.push(N.error, { error });
+        this.events.finish(!this.alive);
+        this.events = undefined;
+      }
+      const reason = this.alive ? error.message : undefined;
+      void proc.whenClosed().then(() => this.exit(reason));
+    });
+    await proc.ready;
+    const { thread } = await proc.request(this.threadId ? 'thread/resume' : 'thread/start', {
+      threadId: this.threadId, cwd: this.cwd, model: this.config.model, developerInstructions: this.prompt(),
+      config: {
+        'shell_environment_policy.set.COSYEE_SESSION_ID': this.sessionId,
+        'shell_environment_policy.set.COSYEE_BROWSER_CALLER': sessionCallerOf(this.sessionId),
+      },
+    });
+    if (!thread?.id || (this.threadId && thread.id !== this.threadId)) throw new Error('Codex 线程 ID 不匹配');
+    this.threadId = thread.id;
+    proc.setThread(thread.id, { busy: false, lastUsed: Date.now(), lastTotal: null,
+      sink: (method, params) => this.receive(method, params as Json) });
+    this.extra.onNativeId(thread.id);
+    this.ready();
+    return proc;
+  }
+
+  private async submit(text: string, opts: Delivery) {
+    const proc = await this.ensure();
+    if (!this.alive || proc.dead) return;
+    const threadId = this.threadId!;
+    const { model, effort } = opts.config;
+    for (const note of opts.notes) await this.store.inject(note);
+    if (opts.injected) await this.store.inject(text);
+    else await this.store.user(text, opts.id);
+    if (!this.alive || proc.dead) return;
+    const message = opts.injected ? text : this.options.expandText?.(text) ?? text;
+    const events = this.events = new CodexEvents(model, event => this.emit(event));
+    this.usage = new CodexUsageAdapter({ threadId, model });
+    try {
+      const { turn } = await proc.request('turn/start', {
+        threadId, input: [{ type: 'text', text: [...opts.notes, message].join('\n\n'), text_elements: [] }],
+        cwd: this.cwd, model, effort, approvalPolicy: 'never', sandboxPolicy: { type: 'dangerFullAccess' },
+      });
+      if (this.events === events) this.turnId = turn.id;
+    } catch (error) {
+      if (this.events !== events) return;
+      events.push(N.error, { error });
+      this.events = undefined;
+      this.turnEnd(events.finish());
+    }
+  }
+
+  private emit(event: EngineEvent) {
+    if (event.type === 'toolStart') {
+      this.toolStart(event.id);
+      this.usage?.push({ sessionUpdate: 'tool_call', toolCallId: event.id });
+    }
+    if (event.type === 'toolEnd') this.toolEnd(event.id);
+    if (event.type === 'usage') this.context = event.contextWindow && event.contextUsed
+      ? { totalTokens: event.contextUsed, maxTokens: event.contextWindow } : {};
+    for (const msg of this.shaper.push(event)) {
+      this.pushExternal(msg);
+      void this.store.append(msg).catch(e => this.options.hooks.onStatus(this.status, String(e)));
+    }
+  }
+
+  private receive(method: string, params: Json) {
+    if (method === N.threadClosed) return this.proc?.shutdown(new Error('Codex 线程已关闭'));
+    const id = turnIdOf(params);
+    if (!this.events || (id && this.turnId && id !== this.turnId)) return;
+    if (method === N.turnStarted && id) this.turnId = id;
+    const points = this.usage?.push({ method, params });
+    if (points?.length) this.extra.onUsage?.(points);
+    const stopped = this.events.push(method, params);
+    if (method === N.turnCompleted) {
+      clearTimeout(this.interruptTimer);
+      this.turnId = undefined;
+      this.events = undefined;
+      this.turnEnd(stopped);
+    }
+  }
+
+  private async cancelTurn() {
+    const submitted = this.submitted;
+    await submitted;
+    if (this.submitted !== submitted) return;
+    if (!this.turnId || !this.proc) return;
+    this.interruptTimer = setTimeout(() => this.proc?.shutdown(new Error('Codex 中断超时')), 5000);
+    await this.proc.request('turn/interrupt', { threadId: this.threadId, turnId: this.turnId });
+  }
+
+  async request(subtype: string): Promise<Json> {
+    if (subtype !== 'get_context_usage') throw new Error('Codex 不支持 ' + subtype);
+    return { ...this.context };
+  }
+
+  async loadSession() { await this.ensure(); }
+  async rewind(): Promise<Json> { throw new Error('Codex 不支持回退'); }
+
+  override shutdown() {
+    super.shutdown();
+    if (this.proc) this.proc.shutdown(new Error('Codex 已关闭'));
+    else this.exit();
+  }
+  kill() { this.shutdown(); }
+  killSync() {
+    super.shutdown();
+    if (this.proc) this.proc.shutdown(new Error('Codex 已关闭'), { sync: true });
+    else this.exit();
+  }
+}
+
+export function createCodexEngine(init: RunnerInit, extra: CodexExtra) {
+  return new CodexEngine(init, extra);
+}

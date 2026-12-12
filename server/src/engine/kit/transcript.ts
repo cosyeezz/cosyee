@@ -10,7 +10,7 @@ export class TranscriptStore {
   private parent: string | null = null;
   private pending?: Promise<void>;
 
-  constructor(readonly sessionId: string, readonly cwd: string) {
+  constructor(readonly sessionId: string, readonly cwd: string, private readonly includeLifecycle = false) {
     if (!isSafeId(sessionId)) throw new Error('会话 id 不合法');
     this.file = path.join(cosyeeHome(), 'engine-projects', encodeCwd(cwd), sessionId + '.jsonl');
   }
@@ -31,7 +31,8 @@ export class TranscriptStore {
   append(msg: Json): Promise<void> {
     const boundary = msg.type === 'system' && msg.subtype === 'compact_boundary';
     const title = msg.type === 'custom-title';
-    if (!title && !boundary && msg.type !== 'assistant' && msg.type !== 'user') {
+    const lifecycle = this.includeLifecycle && (msg.type === 'result' || (msg.type === 'system' && msg.subtype === 'init'));
+    if (!lifecycle && !title && !boundary && msg.type !== 'assistant' && msg.type !== 'user') {
       return this.pending ?? Promise.resolve();
     }
     const { session_id, ...fields } = msg;

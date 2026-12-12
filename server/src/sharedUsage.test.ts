@@ -182,6 +182,7 @@ describe('多厂商 modelKey 与 requestCost / uncachedCost', () => {
   it.each([
     ['claude-sonnet-4-5-20250929', 'claude-sonnet-4-5'],
     ['claude-opus-5-5[1m]', 'claude-opus-5-5'],
+    ['gpt-5.3-codex', 'gpt-5.3-codex'],
     ['gpt-6.1-sol', 'gpt-6.1-sol'],
     ['gpt-5.6-terra', 'gpt-5.6-terra'],
     ['openai/gpt-5.4-2026-03-05', 'gpt-5.4'],

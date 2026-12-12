@@ -74,7 +74,7 @@ export interface SessionOrigin {
 }
 
 export interface SessionSummary {
-  engine?: 'claude' | 'agy' | 'pi';
+  engine?: 'claude' | 'agy' | 'pi' | 'codex';
   id: string;
   cwd: string;
   title: string;
@@ -2246,7 +2246,7 @@ export type PermissionMode = 'auto' | 'plan';
 
 /** 每个会话可调的启动参数，改动后下一轮生效（permissionMode 运行中切换立即生效） */
 export interface SessionConfig {
-  engine?: 'claude' | 'agy' | 'pi';
+  engine?: 'claude' | 'agy' | 'pi' | 'codex';
   model: string;
   effort: Effort;
   ultracode?: boolean;
