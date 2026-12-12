@@ -409,13 +409,14 @@ async fn serve() -> Result<(), String> {
             Some(exit_tx.clone()),
         )));
     }
-    // 守护进程托管 Tailscale 控制器：每约 1 秒 tick 一次（不主动启动 Tailscale）
+    crate::tailnet::system::start_auto_upgrade_checks();
+    // 稳定运行时减少 CLI 调用，连接和登录阶段保持秒级反馈。
     let ctl_task = tauri::async_runtime::spawn(async {
-        let mut ticker = tokio::time::interval(Duration::from_secs(1));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        use crate::tailnet::controller::{current_state, tick_daemon_once, CtlState};
         loop {
-            ticker.tick().await;
-            let _ = tauri::async_runtime::spawn_blocking(crate::tailnet::controller::tick_daemon_once).await;
+            let _ = tauri::async_runtime::spawn_blocking(tick_daemon_once).await;
+            let secs = if matches!(current_state(), CtlState::Running) { 5 } else { 1 };
+            tokio::time::sleep(Duration::from_secs(secs)).await;
         }
     });
     // 守护进程启动后，若远程管理已开且 7878 未监听，则后台拉起服务端

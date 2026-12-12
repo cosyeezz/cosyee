@@ -221,7 +221,7 @@ pub fn tick_stored(l: &Layout) -> CtlState {
     }
 }
 
-/// 守护进程 1 秒轮询入口：不主动启动 Tailscale，只读当前服务状态并推进状态机。
+/// 守护进程轮询入口：不主动启动 Tailscale，只读当前服务状态并推进状态机。
 pub fn tick_daemon_once() {
     let Some(l) = system::layout() else {
         return;

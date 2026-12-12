@@ -84,6 +84,8 @@ export interface DiagnoseInput {
   optimizing?: string[];
   /** 本机最近一次 tailscale netcheck 结果 */
   netcheck?: NetcheckInfo | null;
+  /** 重绑后再次打洞仍失败的节点 ID */
+  exhausted?: ReadonlySet<string>;
   /** 7879 可达（可一键开启对端中继）的节点 Tailscale IP 集合 */
   managedPeerIps?: ReadonlySet<string>;
   now?: number;
@@ -256,9 +258,6 @@ export function diagnosePeer(p: NetPeerPath, inp: DiagnoseInput): NetDiagnosis {
     ? [`它和 ${twin.name} 是同一台物理机上的两个实例（内网候选相同），最省事的做法是删掉重复节点，只留${twin.path === 'direct' ? '已经直连的' : '其中'}一个`]
     : [];
 
-  const relayCandidates = buildRelayCandidates(p, inp);
-  const relayPart = relayCandidates.length > 0 ? { relayCandidates } : {};
-
   const pubs = publicIps(p.endpoints);
   const v6 = p.endpoints.some((e) => addrClass(e) === 'v6-public');
   if (pubs.length === 0 && !v6) {
@@ -274,7 +273,6 @@ export function diagnosePeer(p: NetPeerPath, inp: DiagnoseInput): NetDiagnosis {
       scope: 'peer',
       ...twinPart,
       ...persistent,
-      ...relayPart,
     };
   }
 
@@ -294,7 +292,6 @@ export function diagnosePeer(p: NetPeerPath, inp: DiagnoseInput): NetDiagnosis {
       scope: 'peer',
       ...twinPart,
       ...persistent,
-      ...relayPart,
     };
   }
 
@@ -316,7 +313,6 @@ export function diagnosePeer(p: NetPeerPath, inp: DiagnoseInput): NetDiagnosis {
       scope: 'peer',
       ...twinPart,
       ...persistent,
-      ...relayPart,
     };
   }
 
@@ -334,7 +330,6 @@ export function diagnosePeer(p: NetPeerPath, inp: DiagnoseInput): NetDiagnosis {
       scope: 'peer',
       ...twinPart,
       ...persistent,
-      ...relayPart,
     };
   }
 
@@ -366,21 +361,19 @@ export function diagnosePeer(p: NetPeerPath, inp: DiagnoseInput): NetDiagnosis {
         advice.push('本机正在运行代理软件且「绕开代理 TUN」已关闭，可开启该开关以恢复本机 UPnP 与打洞 UDP');
       }
     }
-    if (relayCandidates.length > 0) {
-      advice.push('打不通时可启用下方推荐的对端中继节点绕过 DERP，降低延迟');
-    } else {
-      advice.push('也可在 tailnet 内找一台有公网直连的桌面或服务器节点开启对端中继（UDP 41642）');
-    }
     advice.push(...twinAdvice);
+    const exhausted = inp.exhausted?.has(p.id);
+    const relayCandidates = exhausted ? buildRelayCandidates(p, inp) : [];
+    if (exhausted) advice.push('对端中继可选（需要有公网节点），可手动开启 UDP 41642 转发');
     return {
       verdict: 'peer_symmetric_nat',
       title: '对端处于对称 NAT',
+      ...(relayCandidates.length ? { relayCandidates } : {}),
       detail: detailParts.join('；'),
       advice,
       scope: 'peer',
       ...twinPart,
       ...persistent,
-      ...relayPart,
     };
   }
 
@@ -397,7 +390,6 @@ export function diagnosePeer(p: NetPeerPath, inp: DiagnoseInput): NetDiagnosis {
       scope: 'local',
       ...twinPart,
       ...persistent,
-      ...relayPart,
     };
   }
 
@@ -416,7 +408,6 @@ export function diagnosePeer(p: NetPeerPath, inp: DiagnoseInput): NetDiagnosis {
       scope: 'peer',
       ...twinPart,
       ...persistent,
-      ...relayPart,
     };
   }
 
@@ -428,13 +419,11 @@ export function diagnosePeer(p: NetPeerPath, inp: DiagnoseInput): NetDiagnosis {
       '刚换过网络或重启过代理时候选可能是旧的，等 30 秒再点「优化」',
       '在本机跑工具包 tailnet 子技能的 stun_split.py，区分真对称 NAT 和多出口假象；本机正常就去查对端安全组和防火墙的 UDP 41641 入站',
       '路由器开 UPnP，或给 UDP 41641 做静态端口映射；两端任一端拿到映射，打洞几乎必成',
-      '打不通时可在 tailnet 内找一台公网直连的桌面或服务器开启对端中继（UDP 41642）',
       ...twinAdvice,
     ],
     scope: 'local',
     ...twinPart,
     ...persistent,
-    ...relayPart,
   };
 }
 

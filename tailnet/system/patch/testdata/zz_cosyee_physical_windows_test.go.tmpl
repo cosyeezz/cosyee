@@ -218,3 +218,35 @@ func TestCosyeeInitWrappedLikelyHomeRouterIP(t *testing.T) {
 		t.Fatalf("likelyHomeRouterIP was initialized from %s", file)
 	}
 }
+
+func TestCosyeeSkipEndpointIface(t *testing.T) {
+	ether := cosyeeIfaceEntry{Type: winipcfg.IfTypeEthernetCSMACD, PhysicalAddress: []byte{1, 2, 3, 4, 5, 6}}
+	for _, tc := range []struct {
+		iface              cosyeeIfaceEntry
+		name, description  string
+		hasGatewayV4, want bool
+	}{
+		{cosyeeIfaceEntry{Type: winipcfg.IfTypePropVirtual}, "singbox_tun", "", true, true},
+		{cosyeeIfaceEntry{Type: winipcfg.IfTypeTunnel}, "Clash", "", true, true},
+		{ether, "vEthernet (WSL)", "", false, true},
+		{ether, "vEthernet (External)", "", true, false},
+		{ether, "renamed", "Hyper-V Virtual Ethernet Adapter #2", false, true},
+		{ether, "renamed", "Hyper-V Virtual Ethernet Adapter #2", true, false},
+		{ether, "Ethernet", "Intel Ethernet", false, false},
+	} {
+		if got := cosyeeSkipEndpointIface(tc.iface, tc.name, tc.description, tc.hasGatewayV4); got != tc.want {
+			t.Errorf("%s (IPv4 gateway %v): skip = %v, want %v", tc.name, tc.hasGatewayV4, got, tc.want)
+		}
+	}
+}
+
+func TestCosyeeFilterEndpointIPs(t *testing.T) {
+	self := netip.MustParseAddr("192.168.1.20")
+	tun := netip.MustParseAddr("172.18.0.1")
+	other := netip.MustParseAddr("192.168.2.20")
+	blocked := map[netip.Addr]bool{self: true, tun: true}
+	got := cosyeeFilterEndpointIPs([]netip.Addr{tun, self, other}, blocked, self)
+	if !reflect.DeepEqual(got, []netip.Addr{self, other}) {
+		t.Fatalf("expected physical self and unblocked address, got %v", got)
+	}
+}

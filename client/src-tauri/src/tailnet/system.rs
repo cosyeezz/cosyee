@@ -1041,28 +1041,25 @@ pub(crate) fn extract_progress_lines(bytes: &[u8], offset: usize, flush: bool) -
     (lines, offset + consume_len)
 }
 
-/// 带超时运行命令并收集输出（Windows 下不弹窗），等待期间按 `poll_interval` 周期执行 `on_poll`；超时或起不来返回 None。
-fn run_capture_polling<F>(
-    cmd: &mut Command,
-    timeout: Duration,
-    poll_interval: Option<Duration>,
-    mut on_poll: F,
-) -> Option<Output>
-where
-    F: FnMut(),
-{
-    use std::io::Read;
+fn spawn_capture(cmd: &mut Command) -> std::io::Result<Child> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    let mut child = cmd
-        .stdin(Stdio::null())
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .ok()?;
+}
+
+fn wait_capture(
+    mut child: Child,
+    timeout: Duration,
+    poll_interval: Option<Duration>,
+    mut on_poll: impl FnMut(),
+) -> Option<Output> {
+    use std::io::Read;
     let mut so = child.stdout.take()?;
     let mut se = child.stderr.take()?;
     let t1 = std::thread::spawn(move || {
@@ -1105,7 +1102,7 @@ where
 
 /// 带超时运行命令并收集输出（Windows 下不弹窗）；超时或起不来返回 None。
 pub fn run_capture(cmd: &mut Command, timeout: Duration) -> Option<Output> {
-    run_capture_polling(cmd, timeout, None, || {})
+    wait_capture(spawn_capture(cmd).ok()?, timeout, None, || {})
 }
 
 /// 本次提权用的临时目录（脚本、结果文件、下载暂存），用完由调用方删除。
@@ -1121,11 +1118,33 @@ pub fn work_dir(base: &Path) -> Result<PathBuf, String> {
 
 /// 以管理员身份执行脚本。Windows 走 UAC（PowerShell Start-Process -Verb RunAs），macOS 走 osascript 密码框。
 /// 执行期间每约 300ms 轮询 `work/progress.txt` 新增行并回调 `on_progress`，结束后再收尾读取一次。
+pub fn run_elevated(script: &str, work: &Path, on_progress: impl FnMut(&str)) -> Result<(), String> {
+    run_elevated_inner(script, work, on_progress, None)
+}
+
 #[allow(unused_variables, unused_mut)]
-pub fn run_elevated<F>(script: &str, work: &Path, mut on_progress: F) -> Result<(), String>
-where
-    F: FnMut(&str),
-{
+fn run_elevated_inner(
+    script: &str,
+    work: &Path,
+    mut on_progress: impl FnMut(&str),
+    mut auto: Option<&mut AutoUpgrade>,
+) -> Result<(), String> {
+    // 脚本已写好才占位。授权进程启动失败时恢复可重试状态，启动后即使中途退出也不再弹。
+    let mut launch = |cmd: &mut Command| -> Result<Child, String> {
+        if let Some(a) = auto.as_deref_mut() {
+            a.result = "pending".into();
+            if let Err(e) = save_attempt(&auto_upgrade_path(), a) {
+                a.result = "preparing".into();
+                return Err(e.to_string());
+            }
+        }
+        spawn_capture(cmd).map_err(|e| {
+            if let Some(a) = auto.as_deref_mut() {
+                a.result = "preparing".into();
+            }
+            format!("启动管理员授权进程失败：{e}")
+        })
+    };
     let progress_path = work.join(PROGRESS_FILE);
     let mut offset = 0usize;
     let mut drain_progress = |flush: bool| {
@@ -1154,8 +1173,8 @@ where
             "Start-Process -FilePath powershell.exe -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList {}",
             ps_quote(&inner)
         );
-        let out = run_capture_polling(
-            Command::new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", &outer]),
+        let out = wait_capture(
+            launch(Command::new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", &outer]))?,
             Duration::from_secs(600),
             Some(Duration::from_millis(300)),
             || drain_progress(false),
@@ -1189,8 +1208,8 @@ where
             applescript_quote(&cmd),
             applescript_quote("Cosyee 需要管理员权限来安装或更新系统级 Tailscale。")
         );
-        let out = run_capture_polling(
-            Command::new("osascript").args(["-e", &apple]),
+        let out = wait_capture(
+            launch(Command::new("osascript").args(["-e", &apple]))?,
             Duration::from_secs(600),
             Some(Duration::from_millis(300)),
             || drain_progress(false),
@@ -2080,6 +2099,9 @@ pub async fn tailnet_system_status() -> Result<SystemStatusResp, String> {
         let blocked = !blocking_conflicts(&official).is_empty();
         let latest = mgr.check_cache.lock().ok().and_then(|c| c.latest.clone());
         let update_available = needs_upgrade(&l, installed.as_deref(), latest.as_deref());
+        if update_available {
+            schedule_auto_upgrade(latest.as_deref());
+        }
         SystemStatusResp {
             supported: true,
             unsupported_reason: None,
@@ -2119,7 +2141,7 @@ pub struct VersionInfo {
 }
 
 /// 查询本机已装系统级 Tailscale 版本与 manifest 最新版（供远程管理 GET /tailnet/version 使用）。
-pub fn version_info() -> VersionInfo {
+pub fn version_info(local: bool) -> VersionInfo {
     let (_, l) = match support() {
         Ok(x) => x,
         Err(e) => {
@@ -2135,14 +2157,20 @@ pub fn version_info() -> VersionInfo {
     let installed = installed_version(&l);
     match manifest::fetch_verified_manifest_with_log(|_| {}) {
         Ok(m) => {
-            if let Some(mgr) = MANAGER.get() {
-                if let Ok(mut c) = mgr.check_cache.lock() {
-                    c.latest = Some(m.version.clone());
-                    c.checked_at = Some(super::now_millis());
-                }
-            }
             let update_available =
                 installed.is_none() || needs_upgrade(&l, installed.as_deref(), Some(&m.version));
+            // 远端查询不触发升级，也不更新 GUI 用于自动升级的缓存。
+            if local {
+                if let Some(mgr) = MANAGER.get() {
+                    if let Ok(mut c) = mgr.check_cache.lock() {
+                        c.latest = Some(m.version.clone());
+                        c.checked_at = Some(super::now_millis());
+                    }
+                }
+                if installed.is_some() && update_available {
+                    schedule_auto_upgrade(Some(&m.version));
+                }
+            }
             VersionInfo {
                 supported: true,
                 installed,
@@ -2168,13 +2196,11 @@ pub fn version_info() -> VersionInfo {
 }
 
 struct SystemBusyGuard {
-    #[cfg(windows)]
     lock: Option<std::fs::File>,
 }
 
 impl Drop for SystemBusyGuard {
     fn drop(&mut self) {
-        #[cfg(windows)]
         drop(self.lock.take());
         SYSTEM_INSTALL_BUSY.store(false, Ordering::SeqCst);
     }
@@ -2185,34 +2211,23 @@ fn take_system_install_busy() -> Result<SystemBusyGuard, String> {
     if SYSTEM_INSTALL_BUSY.swap(true, Ordering::SeqCst) {
         return Err(BUSY.into());
     }
-    let guard = SystemBusyGuard {
-        #[cfg(windows)]
-        lock: None,
-    };
-    #[cfg(windows)]
-    {
-        let mut guard = guard;
-        // 桌面端和 7879 守护进程共用同一把锁，避免并行替换系统文件。
-        let dir = crate::config::cosyee_home().join("tailnet");
-        std::fs::create_dir_all(&dir).map_err(|e| format!("创建 Tailscale 操作锁目录失败：{e}"))?;
-        let lock = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(dir.join("system.lock"))
-            .map_err(|e| format!("打开 Tailscale 操作锁失败：{e}"))?;
-        match lock.try_lock() {
-            Ok(()) => guard.lock = Some(lock),
-            Err(std::fs::TryLockError::WouldBlock) => return Err(BUSY.into()),
-            Err(e) => return Err(format!("获取 Tailscale 操作锁失败：{e}")),
-        }
-        Ok(guard)
+    let mut guard = SystemBusyGuard { lock: None };
+    // 桌面端和 7879 守护进程共用同一把锁，避免并行替换系统文件。
+    let dir = crate::config::cosyee_home().join("tailnet");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建 Tailscale 操作锁目录失败：{e}"))?;
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("system.lock"))
+        .map_err(|e| format!("打开 Tailscale 操作锁失败：{e}"))?;
+    match lock.try_lock() {
+        Ok(()) => guard.lock = Some(lock),
+        Err(std::fs::TryLockError::WouldBlock) => return Err(BUSY.into()),
+        Err(e) => return Err(format!("获取 Tailscale 操作锁失败：{e}")),
     }
-    #[cfg(not(windows))]
-    {
-        Ok(guard)
-    }
+    Ok(guard)
 }
 
 const INSTALL_LOG_MAX_BYTES: usize = 200 * 1024;
@@ -2259,8 +2274,115 @@ fn install_log_path(mgr: Option<&Arc<TailnetManager>>) -> PathBuf {
     }
 }
 
+// 和 system.lock 共用目录，GUI 与无 Tauri App 的守护进程都能找到同一份记录。
+#[derive(Serialize, serde::Deserialize)]
+struct AutoUpgrade {
+    version: String,
+    at: u64,
+    result: String,
+}
+
+const AUTO_UPGRADE_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+const RETRYABLE: &str = "preflight_failed: ";
+
+fn auto_upgrade_failure(stage: &str, error: &str) -> String {
+    if stage == "pending" {
+        format!("failed: {error}")
+    } else {
+        format!("{RETRYABLE}{error}")
+    }
+}
+
+fn should_auto_upgrade(target: &str, previous: Option<&AutoUpgrade>, now: u64) -> bool {
+    let Some(p) = previous else { return true };
+    manifest::is_newer_version(target, &p.version)
+        || (target == p.version
+            && (p.result == "preparing" || p.result.starts_with(RETRYABLE))
+            && now.saturating_sub(p.at) >= AUTO_UPGRADE_INTERVAL.as_millis() as u64)
+}
+
+fn auto_upgrade_path() -> PathBuf {
+    crate::config::cosyee_home().join("tailnet").join("auto-upgrade.json")
+}
+
+fn read_attempt(path: &Path) -> std::io::Result<Option<AutoUpgrade>> {
+    match std::fs::read(path) {
+        Ok(data) => Ok(Some(serde_json::from_slice(&data)?)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn save_attempt(path: &Path, attempt: &AutoUpgrade) -> std::io::Result<()> {
+    crate::config::write_atomic(path, &serde_json::to_vec(attempt)?)
+}
+
+// 清单网络请求独立于控制器轮询，启动时及之后每 6 小时检查一次。
+pub fn start_auto_upgrade_checks() {
+    tauri::async_runtime::spawn(async {
+        loop {
+            let _ = tauri::async_runtime::spawn_blocking(|| {
+                if is_installed() {
+                    version_info(true);
+                }
+            }).await;
+            tokio::time::sleep(AUTO_UPGRADE_INTERVAL).await;
+        }
+    });
+}
+
+pub fn schedule_auto_upgrade(latest: Option<&str>) {
+    let Some(target) = latest else { return };
+    let path = auto_upgrade_path();
+    // 从本轮检查计时，后台任务排队不能让下一轮差几毫秒而错过重试。
+    let now = super::now_millis();
+    if read_attempt(&path).is_ok_and(|p| !should_auto_upgrade(target, p.as_ref(), now)) {
+        return;
+    }
+    let target = target.to_owned();
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Err(e) = auto_upgrade(&path, &target, now) {
+            let log = install_log_path(MANAGER.get());
+            append_install_log_with_limit(&log, &format!("自动更新 {target} 失败：{e}"), INSTALL_LOG_MAX_BYTES);
+        }
+    });
+}
+
+fn auto_upgrade(path: &Path, target: &str, now: u64) -> Result<(), String> {
+    let _guard = take_system_install_busy()?;
+    let previous = read_attempt(path).map_err(|e| e.to_string())?;
+    if !should_auto_upgrade(target, previous.as_ref(), now) {
+        return Ok(());
+    }
+    let (_, l) = support()?;
+    let Some(cur) = installed_version(&l) else { return Ok(()) };
+    if manifest::is_newer_version(&cur, target) || !needs_upgrade(&l, Some(&cur), Some(target)) {
+        return Ok(());
+    }
+    let mut attempt = AutoUpgrade {
+        version: target.to_owned(),
+        at: now,
+        result: "preparing".into(),
+    };
+    save_attempt(path, &attempt).map_err(|e| e.to_string())?;
+    let result = install_locked(MANAGER.get(), Some(&mut attempt));
+    attempt.result = match result {
+        Ok(_) => "success".into(),
+        Err(e) => auto_upgrade_failure(&attempt.result, &e),
+    };
+    save_attempt(path, &attempt).map_err(|e| e.to_string())
+}
+
 /// 安装或升级的核心阻塞流程（Tauri 命令与远程管理 POST /tailnet/upgrade 共用）。
 pub fn install_or_upgrade_blocking(mgr: Option<&Arc<TailnetManager>>) -> Result<SystemInstallResp, String> {
+    let _guard = take_system_install_busy()?;
+    install_locked(mgr, None)
+}
+
+fn install_locked(
+    mgr: Option<&Arc<TailnetManager>>,
+    auto: Option<&mut AutoUpgrade>,
+) -> Result<SystemInstallResp, String> {
     let log_path = install_log_path(mgr);
     let log = |msg: &str| {
         if let Some(m) = mgr {
@@ -2270,7 +2392,7 @@ pub fn install_or_upgrade_blocking(mgr: Option<&Arc<TailnetManager>>) -> Result<
     };
     let is_upgrade = layout().as_ref().and_then(installed_version).is_some();
     let action = if is_upgrade { "更新" } else { "安装" };
-    let res = install_or_upgrade_inner(mgr, &log);
+    let res = install_or_upgrade_inner(mgr, &log, auto);
     if let Err(ref e) = res {
         log(&format!("{action}失败：{e}"));
     }
@@ -2280,8 +2402,8 @@ pub fn install_or_upgrade_blocking(mgr: Option<&Arc<TailnetManager>>) -> Result<
 fn install_or_upgrade_inner(
     mgr: Option<&Arc<TailnetManager>>,
     log: &dyn Fn(&str),
+    auto: Option<&mut AutoUpgrade>,
 ) -> Result<SystemInstallResp, String> {
-    let _sys_guard = take_system_install_busy()?;
     let _mgr_guard = match mgr {
         Some(m) => Some(take_busy_kind(m, BUSY_INSTALLING)?),
         None => None,
@@ -2304,6 +2426,9 @@ fn install_or_upgrade_inner(
 
     log("正在获取并校验组件清单（Ed25519）...");
     let m = manifest::fetch_verified_manifest_with_log(|line| log(&line))?;
+    if auto.as_ref().is_some_and(|a| a.version != m.version) {
+        return Err("组件清单版本已变化，等待下次检查".into());
+    }
     match &current {
         Some(cur) => log(&format!("开始更新系统级 Tailscale（{cur} → {}）", m.version)),
         None => log(&format!("开始安装系统级 Tailscale（未安装 → {}）", m.version)),
@@ -2340,7 +2465,7 @@ fn install_or_upgrade_inner(
         } else {
             macos_install_script(&staged[0].0, &m.version, &std::env::var("USER").unwrap_or_default(), &progress)
         };
-        run_elevated(&script, &work, |line| log(line))
+        run_elevated_inner(&script, &work, |line| log(line), auto)
     })();
     let _ = std::fs::remove_dir_all(&work);
     result?;
@@ -2802,12 +2927,48 @@ mod tests {
     }
 
     #[test]
+    fn auto_upgrade_attempts_each_version_once() {
+        assert!(should_auto_upgrade("1.3.0", None, 0));
+        for result in [
+            "pending".into(),
+            "success".into(),
+            auto_upgrade_failure("pending", "UAC cancelled"),
+            auto_upgrade_failure("pending", "install"),
+        ] {
+            let previous = AutoUpgrade { version: "1.3.0".into(), at: 1, result };
+            assert!(!should_auto_upgrade("1.3.0", Some(&previous), u64::MAX));
+            assert!(!should_auto_upgrade("1.2.1", Some(&previous), u64::MAX));
+            assert!(should_auto_upgrade("1.3.1", Some(&previous), 1));
+        }
+    }
+
+    #[test]
+    fn auto_upgrade_retries_preflight_only_after_six_hours() {
+        let at = 123;
+        let next = at + 6 * 60 * 60 * 1000;
+        for result in [
+            "preparing".into(),
+            auto_upgrade_failure("preparing", "download"),
+            auto_upgrade_failure("preparing", "timeout"),
+            auto_upgrade_failure("preparing", "signature"),
+        ] {
+            let p = AutoUpgrade { version: "1.3.0".into(), at, result };
+            assert!(!should_auto_upgrade("1.3.0", Some(&p), at - 1));
+            assert!(!should_auto_upgrade("1.3.0", Some(&p), next - 1));
+            assert!(should_auto_upgrade("1.3.0", Some(&p), next));
+            assert!(should_auto_upgrade("1.3.1", Some(&p), at));
+            assert!(!should_auto_upgrade("1.2.1", Some(&p), next));
+        }
+    }
+
+    #[test]
     fn needs_upgrade_checks_manifest_and_each_binary() {
         let v120 = Some("1.2.0");
         let v121 = Some("1.2.1");
         let cases = [
             (None, v121, None, None, false),
             (v120, v121, v120, v120, true),
+            (v120, Some("1.3.0"), v121, v120, true),
             (v121, v121, v121, v121, false),
             (v121, v120, v121, v121, false),
             (v120, v120, v121, v120, true),

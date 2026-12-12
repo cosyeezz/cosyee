@@ -141,16 +141,17 @@ describe('diagnosePeer', () => {
     const d = diagnosePeer(phone, inp([phone, relay, mobile], {
       self: { ...self, os: 'windows', version: '1.106.1-cosyee1.2.1', bypassTun: true,
         addrs: ['183.16.10.9:33878', '172.18.0.1:41641', '192.168.3.3:41641'] },
-      proxyProcs: ['sing-box', 'v2rayn', 'xray'],
+      exhausted: new Set([phone.id]), proxyProcs: ['sing-box', 'v2rayn', 'xray'],
       netcheck: { udp: true, ipv4: { ip: '183.16.10.9', port: 33878 }, portMapping: [], at: 0 },
     }));
     expect(d.verdict).toBe('peer_symmetric_nat');
     expect(d.detail).toContain('本机没有端口映射');
     expect(d.advice.join(' ')).toContain('升级');
+    expect(diagnosePeer(phone, inp([phone, relay])).relayCandidates).toBeUndefined();
     expect(d.relayCandidates).toEqual([expect.objectContaining({
       name: 'hs-hn', mode: 'manual', command: 'tailscale set --relay-server-port=41642',
     })]);
-    expect(diagnosePeer(phone, inp([phone, relay, mobile], { managedPeerIps: new Set([relay.ip, mobile.ip]) }))
+    expect(diagnosePeer(phone, inp([phone, relay, mobile], { exhausted: new Set([phone.id]), managedPeerIps: new Set([relay.ip, mobile.ip]) }))
       .relayCandidates).toEqual([expect.objectContaining({ name: 'hs-hn', mode: 'managed' })]);
     expect(diagnosePeer({ ...phone, endpoints: ['113.84.130.207:39981', '113.84.130.207:39981'] }, inp([relay])).verdict)
       .toBe('unknown');
@@ -249,54 +250,35 @@ describe('NetworkService', () => {
   };
   const derp: PingResult = { kind: 'derp', via: 'volc-gz', latencyMs: 40, tail: '' };
 
-  it('自动关闭后 UDP 恢复，换网尝试恢复开启；手动关闭落盘并禁止自动重开', async () => {
-    let network = 'wifi-1';
-    let enabled = true;
-    const changes: boolean[] = [];
-    const opts = {
-      networkKey: () => network, readBypassTun: () => enabled,
-      netcheck: async () => parseNetcheckText(!enabled || network === 'wifi-2'
-        ? 'UDP: true\nIPv4: yes, 183.16.10.9:33878' : 'UDP: false', now),
-      applyBypassTun: async (next: boolean) => { changes.push(next); enabled = next; },
-    };
-    const version = '1.106.1-cosyee1.3.0';
-    let probe = new NetworkProbe(tmp, () => now, opts);
-    expect((await probe.observe(version)).bypassTun).toBe(true);
-    expect(changes).toEqual([]);
-    expect(await probe.observe(version, true)).toMatchObject({
-      netcheck: { udp: true }, bypassTun: false, bypassAutoOff: { at: now, reason: expect.stringContaining('UDP') },
-    });
-    probe = new NetworkProbe(tmp, () => now, opts);
-    await probe.observe(version, true);
-    expect(changes).toEqual([false]);
-    network = 'wifi-2';
-    expect(await probe.observe(version, true)).toMatchObject({ bypassTun: true, bypassAutoOff: null });
-    expect(changes).toEqual([false, true]);
-    await probe.setManual(false, () => opts.applyBypassTun(false));
-    network = 'wifi-3';
-    probe = new NetworkProbe(tmp, () => now, opts);
-    expect(await probe.observe(version, true)).toMatchObject({ bypassTun: false, bypassAutoOff: null });
-    expect(changes).toEqual([false, true, false]);
+  it('旧组件不支持绕行，开关文件缺省也返回 null', async () => {
+    const { svc } = make(() => ({ self: { ...self, version: '1.106.1-cosyee1.2.0' }, peers: [] }), () => derp);
+    expect((await svc.status()).self?.bypassTun).toBeNull();
   });
 
-  it('关闭后仍无 IPv4 映射则重新开启，同一网络失败时只试一次', async () => {
-    let enabled = true;
-    let calls = 0;
-    const changes: boolean[] = [];
-    const probe = new NetworkProbe(tmp, () => now, {
-      networkKey: () => 'wifi', readBypassTun: () => enabled,
-      netcheck: async () => { calls++; return parseNetcheckText('UDP: true\nIPv4: no', now); },
-      applyBypassTun: async (next) => { changes.push(next); enabled = next; },
-    });
-    const version = '1.106.1-cosyee1.3.0';
-    expect(await probe.observe(version, true)).toMatchObject({ bypassTun: true, bypassAutoOff: null });
-    expect(changes).toEqual([false, true]);
-    await probe.observe(version, true);
-    expect(calls).toBe(2);
-    now += 5 * 60_000;
-    await probe.observe(version, true);
-    expect(calls).toBe(3);
-    expect(changes).toEqual([false, true]);
+  it('慢 netcheck 不阻塞状态读取和手动切换，手动关闭跨重启保留', async () => {
+    const opts = { networkKey: () => 'wifi', netcheck: () => new Promise<null>(() => {}) };
+    const probe = new NetworkProbe(tmp, () => now, opts);
+    probe.refresh();
+    expect(probe.observe('1.106.1-cosyee1.3.0').netcheck).toBeNull();
+    await probe.setManual(false, async () => {});
+    expect(new NetworkProbe(tmp, () => now, opts).manual).toBe(true);
+  });
+
+  it('移动端仅在直连时保活', () => {
+    for (const os of ['android', 'iOS', 'iPadOS', 'tvOS']) {
+      expect(keepAliveEligible(peer({ id: 'm', os, path: 'direct' }), now)).toBe(true);
+      expect(keepAliveEligible(peer({ id: 'm', os, path: 'idle' }), now)).toBe(false);
+    }
+  });
+
+  it('手机打通后下一轮立即保活，退回 DERP 后停止', async () => {
+    const mobile = peer({ id: 'm', os: 'android' });
+    const { svc, pinged } = make(() => ({ self, peers: [mobile] }), () =>
+      pinged.length === 1 ? { ...derp, kind: 'direct', via: '1.2.3.4:1' } : derp);
+    await svc.tick();
+    await svc.keepAliveTick();
+    await svc.keepAliveTick();
+    expect(pinged).toEqual([mobile.ip, mobile.ip]);
   });
 
   it('normalizeExits 校验、去重、排序', () => {
@@ -317,7 +299,7 @@ describe('NetworkService', () => {
     expect(() => svc.setKeepAlive('no')).toThrow('布尔');
   });
 
-  it('保活：只 ping 在线、未过期的非手机节点，--c 1', () => {
+  it('保活：跳过离线、过期和未直连的手机', () => {
     expect(keepAliveEligible(peer({ id: 'a' }), now)).toBe(true);
     expect(keepAliveEligible(peer({ id: 'a', os: 'android' }), now)).toBe(false);
     expect(keepAliveEligible(peer({ id: 'a', os: 'iOS' }), now)).toBe(false);
@@ -375,7 +357,7 @@ describe('NetworkService', () => {
     const { svc, pinged } = make(() => ({ self, peers: peers() }), (ip) =>
       ip === '100.64.1.6' ? { kind: 'direct', via: '5.6.7.8:41641', latencyMs: 11, tail: '' } : res,
     );
-    for (let i = 0; i < 3; i++) await svc.tick();
+    for (let i = 0; i < 3; i++) { now += 300_000; await svc.tick(); }
     expect(pinged.filter((ip) => ip === '100.64.1.9')).toHaveLength(3);
     expect(pinged.filter((ip) => ip === '100.64.1.6')).toHaveLength(3);
     expect(pinged).not.toContain('100.64.1.5');
@@ -387,6 +369,7 @@ describe('NetworkService', () => {
     expect(r.diagnosis.persistent).toBe(true);
     expect(st.peers.find((p) => p.id === 'idle1')).toMatchObject({ path: 'direct', curAddr: '5.6.7.8:41641' });
     expect(st.watchedAt).toBe(now);
+    now += 300_000;
     res = { kind: 'direct', via: '8.8.4.4:1', latencyMs: 9, tail: '' };
     await svc.tick();
     st = await svc.status();

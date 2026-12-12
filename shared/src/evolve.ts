@@ -634,7 +634,7 @@ export interface NetDiagnosis {
   sameMachine?: string;
   /** 后台巡检连续 3 轮以上仍是中继 */
   persistent?: boolean;
-  /** 可选的对端中继候选节点（DERP 类结论时附带） */
+  /** 可选的对端中继候选节点（自愈失败且对端为对称 NAT 时附带） */
   relayCandidates?: NetRelayCandidate[];
 }
 
@@ -649,7 +649,7 @@ export interface NetSelfInfo {
   addrs: string[];
   /** 首选 DERP 区域代码 */
   derp: string;
-  /** 本机「绕开代理 TUN」开关状态（仅 Windows 有效，非 Windows 为 null） */
+  /** 本机「绕开代理 TUN」开关状态（仅 Windows 有效，组件不支持时为 null） */
   bypassTun?: boolean | null;
 }
 

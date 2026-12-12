@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import { networkInterfaces } from 'node:os';
 import path from 'node:path';
 import type { NetBypassAutoOff, NetcheckInfo } from '@cosyee/shared';
-import { readBypassTunState, readNetcheck, rebindOrRestartTailscale, supportsBypassTun, writeBypassTunFile } from './cli.js';
+import { readBypassTunState, readNetcheck, rebindTailscale, supportsBypassTun, writeBypassTunFile } from './cli.js';
 
 const NETCHECK_TTL_MS = 5 * 60_000;
 const GATEWAY_TTL_MS = 30_000;
@@ -17,18 +17,20 @@ export interface NetworkProbeOptions {
   applyBypassTun?: (enabled: boolean) => Promise<void>;
 }
 
-function windowsGateways(): Promise<string | null> {
+function windowsGateways(physical: Map<string, string>): Promise<string | null> {
   return new Promise((resolve) => {
     execFile('route.exe', ['print', '-4'], { windowsHide: true, timeout: 3000 }, (err, stdout) => {
       if (err) return resolve(null);
       const rows = [...stdout.matchAll(/^[ \t]*0\.0\.0\.0[ \t]+0\.0\.0\.0[ \t]+(\S+)[ \t]+(\d+\.\d+\.\d+\.\d+)[ \t]+\d+[ \t]*\r?$/gm)];
-      resolve(rows.map((row) => `${row[1]}@${row[2]}`).sort().join(','));
+      execFile('arp.exe', ['-a'], { windowsHide: true, timeout: 3000 }, (_, arp) => {
+        const macs = new Map([...arp.matchAll(/^\s*([\d.]+)\s+([\da-f-]{17})\s/gim)].map((m) => [m[1], m[2]]));
+        resolve(rows.filter((row) => physical.has(row[2]!)).map((row) => {
+          const mac = macs.get(row[1]);
+          return `${row[1]}@${mac ? physical.get(row[2]!) : row[2]}#${mac ?? ''}`;
+        }).sort().join(','));
+      });
     });
   });
-}
-
-function udpWorks(info: NetcheckInfo | null): boolean {
-  return !!info?.udp && !!info.ipv4;
 }
 
 export class NetworkProbe {
@@ -39,7 +41,7 @@ export class NetworkProbe {
   private gates = { at: -Infinity, value: '' };
   private state: BypassState | null;
   private sample: { at: number; network: string; info: NetcheckInfo | null } | null = null;
-  private attemptedNetwork: string | null = null;
+  private refreshing = false;
   private queue: Promise<unknown> = Promise.resolve();
 
   constructor(dataHome: string, private readonly now: () => number, private readonly opts: NetworkProbeOptions) {
@@ -48,7 +50,9 @@ export class NetworkProbe {
     this.readBypass = opts.readBypassTun ?? (() => readBypassTunState());
     this.apply = opts.applyBypassTun ?? (async (enabled) => {
       writeBypassTunFile(enabled);
-      await rebindOrRestartTailscale();
+      // tailscaled 缓存开关 5 秒，立即重绑可能仍按旧值选网卡。
+      await new Promise((resolve) => setTimeout(resolve, 5000));
+      await rebindTailscale();
     });
     this.state = this.load();
   }
@@ -76,19 +80,27 @@ export class NetworkProbe {
     this.state = state;
   }
 
-  private async networkKey(): Promise<string> {
+  async networkKey(): Promise<string> {
     if (this.opts.networkKey) return this.opts.networkKey();
-    const interfaces = Object.entries(networkInterfaces()).flatMap(([name, addrs]) =>
-      (addrs ?? []).filter((a) => !a.internal && a.family === 'IPv4' && !/^tailscale/i.test(name))
-        .map((a) => `${name}:${a.cidr ?? a.address}`),
-    );
-    if (process.platform === 'win32' && this.now() - this.gates.at >= GATEWAY_TTL_MS) {
-      this.gates = { at: this.now(), value: await windowsGateways() ?? this.gates.value };
+    const physical = new Map<string, string>();
+    for (const [name, addrs] of Object.entries(networkInterfaces())) {
+      if (/tailscale|tun|vpn|vethernet|virtualbox|vmware/i.test(name)) continue;
+      for (const a of addrs ?? []) {
+        if (a.internal || a.family !== 'IPv4') continue;
+        const mask = a.netmask.split('.');
+        const subnet = a.address.split('.').map((v, i) => Number(v) & Number(mask[i])).join('.');
+        physical.set(a.address, `${name}:${subnet}/${a.cidr?.split('/')[1] ?? a.netmask}`);
+      }
     }
+    if (process.platform === 'win32' && this.now() - this.gates.at >= GATEWAY_TTL_MS) {
+      this.gates = { at: this.now(), value: await windowsGateways(physical) ?? this.gates.value };
+    }
+    // 有网关 MAC 时使用网段，避免 DHCP 续租换地址丢失记忆。
+    const interfaces = this.gates.value.match(/#[0-9a-f-]{17}/i) ? [...physical.values()] : [...physical.entries()];
     return JSON.stringify([interfaces.sort(), this.gates.value]);
   }
 
-  private serialize<T>(work: () => Promise<T>): Promise<T> {
+  serialize<T>(work: () => Promise<T>): Promise<T> {
     const result = this.queue.then(work);
     this.queue = result.catch(() => undefined);
     return result;
@@ -105,68 +117,49 @@ export class NetworkProbe {
         throw error;
       } finally {
         this.sample = null;
-        this.attemptedNetwork = null;
       }
     });
   }
 
-  private async recover(network: string, info: NetcheckInfo | null, enabled: boolean): Promise<NetcheckInfo | null> {
+  get manual(): boolean {
+    return this.state?.mode === 'manual';
+  }
+
+  async applyAutomatic(enabled: boolean, network: string): Promise<void> {
     const previous = this.state;
-    const retry = !enabled && previous?.mode === 'auto' && previous.network !== network ? previous : null;
-    const failed = enabled && info && !udpWorks(info) ? info : null;
-    if (this.attemptedNetwork === network || (!retry && !failed)) return info;
-    this.attemptedNetwork = network;
+    this.save(enabled ? null : { mode: 'auto', network, at: this.now(), reason: '按直连探测结果调整绕行' });
     try {
-      if (retry) {
-        await this.apply(true);
-        const retried = await this.check();
-        if (udpWorks(retried) || (retried && !udpWorks(info))) {
-          this.save(null);
-          return retried;
-        }
-        await this.apply(false);
-        this.save({ ...retry, network });
-        return info;
-      }
-      const reason = failed?.udp ? '开启绕开代理 TUN 时未取得 IPv4 映射' : '开启绕开代理 TUN 时 UDP 探测失败';
-      // 先记下来源，进程退出后也能区分自动关闭与手动关闭。
-      this.save({ mode: 'auto', at: this.now(), reason, network });
-      await this.apply(false);
-      const retest = await this.check();
-      if (udpWorks(retest)) return retest;
-      await this.apply(true);
-      this.save(previous);
-      return info;
+      await this.apply(enabled);
     } catch (error) {
-      // 复测或切换失败时恢复试验前的开关。
-      console.warn('绕开代理 TUN 自动回退失败', error);
-      if (this.readBypass() !== enabled) await this.apply(enabled);
-      this.save(retry ? { ...retry, network } : previous);
-      return null;
+      this.save(previous);
+      if (!this.opts.applyBypassTun) writeBypassTunFile(!enabled);
+      throw error;
+    } finally {
+      this.sample = null;
     }
   }
 
-  observe(version: string, automatic = false): Promise<{
-    netcheck: NetcheckInfo | null;
-    bypassTun: boolean | null;
-    bypassAutoOff: NetBypassAutoOff | null;
-  }> {
-    return this.serialize(async () => {
-      const network = await this.networkKey();
-      const now = this.now();
-      if (this.sample?.network !== network || now - this.sample.at >= NETCHECK_TTL_MS) {
-        const info = await this.check();
-        this.sample = { at: this.now(), network, info };
-      }
-      let bypassTun = this.readBypass();
-      if (automatic && bypassTun !== null && supportsBypassTun(version)) {
-        if (bypassTun && udpWorks(this.sample.info)) this.attemptedNetwork = null;
-        this.sample.info = await this.recover(network, this.sample.info, bypassTun);
-        bypassTun = this.readBypass();
-      }
-      const bypassAutoOff = bypassTun === false && this.state?.mode === 'auto'
-        ? { at: this.state.at, reason: this.state.reason } : null;
-      return { netcheck: this.sample.info, bypassTun, bypassAutoOff };
-    });
+  // 慢速 CLI 不占用手动切换的串行队列。
+  refresh(): void {
+    if (this.refreshing) return;
+    this.refreshing = true;
+    void this.networkKey().then(async (network) => {
+      if (this.sample?.network === network && this.now() - this.sample.at < NETCHECK_TTL_MS) return;
+      this.sample = null;
+      const state = this.state;
+      const info = await this.check();
+      if (state === this.state) this.sample = { at: this.now(), network, info };
+    }).catch(() => undefined).finally(() => { this.refreshing = false; });
+  }
+
+  cached(network: string): NetcheckInfo | null {
+    return this.sample?.network === network ? this.sample.info : null;
+  }
+
+  observe(version: string) {
+    const bypassTun = supportsBypassTun(version) ? this.readBypass() : null;
+    const bypassAutoOff = bypassTun === false && this.state?.mode === 'auto'
+      ? { at: this.state.at, reason: this.state.reason } : null;
+    return { netcheck: this.sample?.info ?? null, bypassTun, bypassAutoOff };
   }
 }

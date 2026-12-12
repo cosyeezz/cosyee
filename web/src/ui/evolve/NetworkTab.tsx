@@ -343,7 +343,7 @@ export function NetworkTab({ active, kick, onNotice, onFix }: NetworkTabProps) {
                       )}
                       {(p.diagnosis.relayCandidates?.length ?? 0) > 0 && (
                         <div className="cz-evolve-relay">
-                          <div className="cz-evolve-relay__title">借公网节点转发（对端中继）</div>
+                          <div className="cz-evolve-relay__title">对端中继 · 可选（需要有公网节点）</div>
                           <div className="cz-evolve-relay__desc">两端打不通时，由一台公网直连的节点转发，通常比 DERP 快。开启后还要在 Tailscale 访问策略的 grants 里授权：OAuth 凭据有 policy_file 权限时自动写入，否则复制下面的授权规则手动添加。</div>
                           {p.diagnosis.relayCandidates!.map((c) => {
                             const done = relayDone[c.ip];
@@ -415,6 +415,9 @@ export function NetworkTab({ active, kick, onNotice, onFix }: NetworkTabProps) {
         )}
       </section>
 
+      {self.bypassTun === null && self.os.toLowerCase() === 'windows' && (
+        <div>绕开代理 TUN · 组件待升级</div>
+      )}
       {typeof self.bypassTun === 'boolean' && (
         <section className="cz-evolve-sec">
           <h3 className="cz-evolve-sec__title">绕开代理 TUN</h3>
@@ -430,7 +433,7 @@ export function NetworkTab({ active, kick, onNotice, onFix }: NetworkTabProps) {
           </div>
           {!self.bypassTun && st.bypassAutoOff && (
             <div className="cz-evolve-net__hint is-warn" role="status">
-              {formatAbsoluteTime(st.bypassAutoOff.at)} {st.bypassAutoOff.reason}，已改回经代理发送。换网络后会自动再试一次。
+              {formatAbsoluteTime(st.bypassAutoOff.at)} {st.bypassAutoOff.reason}，已改回经代理发送。换网络后会按直连记忆调整。
             </div>
           )}
           <div className="cz-evolve-net__hint">
@@ -452,7 +455,7 @@ export function NetworkTab({ active, kick, onNotice, onFix }: NetworkTabProps) {
           <span>{st.keepAlive ? '保活中' : st.keepAliveSetting ? '随后台巡检开启' : '已关闭'}</span>
         </div>
         <div className="cz-evolve-net__hint">
-          每 25 秒对在线的电脑和服务器节点 ping 一次（手机不 ping，免得耗电）。Tailscale 闲置 45 秒就停止心跳，NAT 映射随后过期，下次用时会先走中继；保活让打通的直连一直保持，并统计近 1 小时的路径切换。
+          每 25 秒对在线的电脑和服务器节点 ping 一次（手机仅在直连时保活）。Tailscale 闲置 45 秒就停止心跳，NAT 映射随后过期，下次用时会先走中继；保活让打通的直连一直保持，并统计近 1 小时的路径切换。
         </div>
       </section>
 

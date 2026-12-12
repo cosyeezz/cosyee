@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -265,4 +266,60 @@ func cosyeePhysicalGatewayV4() (gw, self netip.Addr, ok bool) {
 		return netip.Addr{}, netip.Addr{}, false
 	}
 	return v.Gateway, v.SelfIP, true
+}
+
+// CosyeeLocalAddresses filters only magicsock's advertised local endpoints.
+// Preserve upstream loopback fallback and keep addresses shared with a physical NIC.
+func CosyeeLocalAddresses() (regular, loopback []netip.Addr, err error) {
+	regular, loopback, err = LocalAddresses()
+	if err != nil || len(regular) == 0 || !CosyeeBypassEnabled() {
+		return
+	}
+	adapters, queryErr := winipcfg.GetAdaptersAddresses(windows.AF_UNSPEC, winipcfg.GAAFlagIncludeGateways)
+	if queryErr != nil {
+		return
+	}
+	blocked := make(map[netip.Addr]bool)
+	for _, a := range adapters {
+		if a.OperStatus != winipcfg.IfOperStatusUp {
+			continue
+		}
+		iface := cosyeeIfaceEntry{Type: a.IfType, PhysicalAddress: a.PhysicalAddress()}
+		if guid, e := a.LUID.GUID(); e == nil {
+			iface.GUID = *guid
+		}
+		hasGatewayV4 := false
+		for gw := a.FirstGatewayAddress; gw != nil; gw = gw.Next {
+			if gw.Address.IP().To4() != nil {
+				hasGatewayV4 = true
+				break
+			}
+		}
+		skip := cosyeeSkipEndpointIface(iface, a.FriendlyName(), a.Description(), hasGatewayV4)
+		for u := a.FirstUnicastAddress; u != nil; u = u.Next {
+			if ip, ok := netip.AddrFromSlice(u.Address.IP()); ok {
+				ip = ip.Unmap()
+				prev, seen := blocked[ip]
+				blocked[ip] = skip && (!seen || prev)
+			}
+		}
+	}
+	_, self, _ := cosyeePhysicalGatewayV4()
+	regular = cosyeeFilterEndpointIPs(regular, blocked, self)
+	return
+}
+
+func cosyeeFilterEndpointIPs(ips []netip.Addr, blocked map[netip.Addr]bool, self netip.Addr) []netip.Addr {
+	return slices.DeleteFunc(ips, func(ip netip.Addr) bool {
+		return ip != self && blocked[ip]
+	})
+}
+
+func cosyeeSkipEndpointIface(iface cosyeeIfaceEntry, name, description string, hasGatewayV4 bool) bool {
+	if cosyeeIsTunnelIface(iface, wintunInterfaceGUID) || iface.Type == winipcfg.IfTypeTunnel {
+		return true
+	}
+	// An external Hyper-V switch can carry the host's IPv4 default route.
+	return !hasGatewayV4 && (strings.HasPrefix(strings.ToLower(name), "vethernet (") ||
+		strings.HasPrefix(strings.ToLower(description), "hyper-v virtual ethernet adapter"))
 }

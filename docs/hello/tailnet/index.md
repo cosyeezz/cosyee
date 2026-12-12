@@ -2,4 +2,4 @@
 - 系统级安装与日志：提权进度、占用清理、Windows overlay 与 TUN 开关、上游升级与发版、安装回滚与日志 → system.md
 - 远程连接：拉起 mstsc / Windows App / RustDesk / 屏幕共享 / SSH；Windows 被控端流畅度优化与 RDP 实时指标 → remote-desktop.md
 - 服务器下拉：只列服务器列表里的机器，行尾远程连接图标与会话指标徽标，缓存秒开 → server-menu.md
-- 直连诊断：STUN 分流、proxyExits、公网直连反证、对端对称 NAT 与 PortMapping、网络页 netcheck、TUN 自动回退、对端中继授权 → diagnostics.md
+- 直连诊断：STUN 分流、proxyExits、公网直连反证、对端对称 NAT 与 PortMapping、网络页 netcheck、直连自愈与网络记忆、手机保活、对端中继授权 → diagnostics.md
