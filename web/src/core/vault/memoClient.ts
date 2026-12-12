@@ -1,0 +1,99 @@
+import { ApiError } from '../api';
+import type {
+  VaultDraft, VaultDraftEdits, VaultHistoryItem, VaultItemFilter, VaultItemPatch, VaultItemView,
+  VaultOrganizeInput, VaultSettings, VaultSettingsPatch, VaultTagView, VaultTypeView,
+} from './memoTypes';
+
+export interface VaultMemoClient {
+  listItems(filter?: VaultItemFilter): Promise<VaultItemView[]>;
+  getItem(id: string): Promise<VaultItemView>;
+  createItem(patch: VaultItemPatch): Promise<VaultItemView>;
+  updateItem(id: string, patch: VaultItemPatch): Promise<VaultItemView>;
+  deleteItem(id: string): Promise<void>;
+  reveal(id: string, key: string): Promise<string | null>;
+  history(id: string): Promise<VaultHistoryItem[]>;
+  listTags(): Promise<VaultTagView[]>;
+  listTypes(): Promise<VaultTypeView[]>;
+  getSettings(): Promise<VaultSettings>;
+  saveSettings(patch: VaultSettingsPatch): Promise<VaultSettings>;
+  unlockStatus(): Promise<{ masterSet: boolean; unlocked: boolean; expiresAt?: number }>;
+  unlock(password: string): Promise<{ token: string; expiresAt: number }>;
+  lock(): Promise<void>;
+  setMaster(input: { password: string; current?: string }): Promise<void>;
+  resetMaster(input: { recoveryCode: string; password: string }): Promise<void>;
+  organize(input: VaultOrganizeInput): Promise<VaultDraft>;
+  commitDraft(draftId: string, edits: VaultDraftEdits): Promise<{ id: string }>;
+  aiSearch(input: { q: string; type?: string }): Promise<{ ids: string[]; fallback: boolean }>;
+  replySecret(cardId: string, values: Record<string, string> | null): Promise<void>;
+}
+
+export class VaultLockedError extends Error {
+  constructor() {
+    super('请先解锁保险箱');
+    this.name = 'VaultLockedError';
+  }
+}
+
+let token = '';
+
+async function request<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
+  const sent = token;
+  const response = await fetch('/api/vault/' + path, {
+    method,
+    headers: { 'content-type': 'application/json', 'x-cosyee-vault-unlock': sent },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const data = await response.json().catch(() => ({}));
+  if (response.status === 403 && data?.code === 'vault_locked') {
+    if (sent === token) token = '';
+    throw new VaultLockedError();
+  }
+  if (!response.ok) throw new ApiError(data?.error ?? 'HTTP ' + response.status, response.status, data);
+  return data;
+}
+
+async function invalidate(path: string, body?: unknown) {
+  try {
+    await request(path, 'POST', body);
+  } finally {
+    token = '';
+  }
+}
+
+const itemPath = (id: string) => 'items/' + encodeURIComponent(id);
+type ItemResponse = { item: VaultItemView };
+
+export const defaultVaultMemoClient: VaultMemoClient = {
+  async listItems(filter = {}) {
+    const query = new URLSearchParams();
+    for (const [key, value] of Object.entries(filter)) {
+      if (value !== undefined) query.set(key, typeof value === 'boolean' ? String(Number(value)) : value);
+    }
+    return (await request<{ items: VaultItemView[] }>('items' + (query.size ? '?' + query : ''))).items;
+  },
+  getItem: async id => (await request<ItemResponse>(itemPath(id))).item,
+  createItem: async patch => (await request<ItemResponse>('items', 'POST', patch)).item,
+  updateItem: async (id, patch) => (await request<ItemResponse>(itemPath(id), 'PATCH', patch)).item,
+  deleteItem: async id => { await request(itemPath(id), 'DELETE'); },
+  reveal: async (id, key) => (await request<{ value: string | null }>(itemPath(id) + '/reveal', 'POST', { key })).value,
+  history: async id => (await request<{ items: VaultHistoryItem[] }>('history/' + encodeURIComponent(id))).items,
+  listTags: async () => (await request<{ tags: VaultTagView[] }>('tags')).tags,
+  listTypes: async () => (await request<{ types: VaultTypeView[] }>('types')).types,
+  getSettings: () => request('settings'),
+  saveSettings: patch => request('settings', 'POST', patch),
+  unlockStatus: () => request('unlock/status'),
+  async unlock(password) {
+    const result = await request<{ token: string; expiresAt: number }>('unlock', 'POST', { password });
+    token = result.token;
+    return result;
+  },
+  lock: () => invalidate('lock'),
+  setMaster: input => invalidate('master/set', input),
+  resetMaster: input => invalidate('master/reset', input),
+  organize: input => request('ai/organize', 'POST', input),
+  commitDraft: (id, edits) => request('ai/organize/' + encodeURIComponent(id) + '/commit', 'POST', edits),
+  aiSearch: input => request('ai/search', 'POST', input),
+  replySecret: async (id, values) => {
+    await request('secret-requests/' + encodeURIComponent(id) + '/reply', 'POST', { values });
+  },
+};

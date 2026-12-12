@@ -1,35 +1,17 @@
 // 邮件面板「设置」视图：后台同步间隔、远程图片、模型整理（开关 + 账号类型 / 模型 / 思考等级）。每项改完立即保存（POST /api/mail/settings 返回完整设置）。
 // Outlook 一律用 Cosyee 通用应用（client_id 由 remote/mail-oauth.json 下发），界面不提供覆盖；后端的 msClientId/msTenant 字段保留，仅供手工改配置排障。
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useState } from 'react';
 import {
   MAIL_AI_BACKENDS,
-  backendForGroup,
-  type DelegateAccountGroup,
-  type DelegateBackendId,
-  type MailAiRoute,
   type MailDigestDetail,
   type MailDigestFrequency,
   type MailDigestKind,
   type MailSettings,
   type MailSettingsPatch,
-  type SubagentRoute,
 } from '@cosyee/shared';
-import { useSubagents } from '../../app/useSubagents';
-import { api } from '../../core/api';
-import { BrandIcon } from '../icons/BrandIcon';
+import { ModelRoutePicker } from '../context/ModelRoutePicker';
+import { useRouteModelSources } from '../context/useRouteModelSources';
 import { Button, SegmentedControl, Select, SettingRow, Switch } from '../kit';
-import type { MenuEntry } from '../menus/Menu';
-import {
-  Pick as RoutePick,
-  brandOf,
-  buildGroupMenuItems,
-  buildRouteControls,
-  delegateCacheKey,
-  groupMeta,
-  resolveGroupDefaultAccountId,
-  type ClaudeAccountModels,
-  type DelegateModelsEntry,
-} from '../context/routeControls';
 
 export interface MailSettingsViewProps {
   settings: MailSettings;
@@ -73,220 +55,14 @@ function minuteOptions(current: number) {
   return vals.map((m) => ({ value: String(m), label: `${String(m).padStart(2, '0')} 分` }));
 }
 
-const noopFlash = () => {};
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
-
-const toSubRoute = (r: MailAiRoute): SubagentRoute => ({
-  backend: r.backend,
-  group: r.group,
-  model: r.model,
-  effort: r.effort,
-});
-
-const fromSubRoute = (r: SubagentRoute): MailAiRoute => ({
-  backend: r.backend,
-  group: r.group,
-  model: r.model,
-  effort: r.effort,
-});
-
-interface RoutePickerProps {
-  prefix: string;
-  route: MailAiRoute | null;
-  disabled: boolean;
-  accounts: NonNullable<ReturnType<typeof useSubagents>['subagents']>['accounts'];
-  defaultAccounts: NonNullable<ReturnType<typeof useSubagents>['subagents']>['defaultAccounts'];
-  claudeModels: Record<string, ClaudeAccountModels>;
-  delegateModels: Record<string, DelegateModelsEntry>;
-  onLoadClaudeModels: (accountId: string, refresh: boolean) => void;
-  onLoadDelegateModels: (backend: DelegateBackendId, accountId: string, refresh: boolean) => void;
-  onChange: (next: MailAiRoute | null) => void;
-}
-
-function MailRoutePicker({
-  prefix,
-  route,
-  disabled,
-  accounts,
-  defaultAccounts,
-  claudeModels,
-  delegateModels,
-  onLoadClaudeModels,
-  onLoadDelegateModels,
-  onChange,
-}: RoutePickerProps) {
-  const subRoute = route ? toSubRoute(route) : null;
-  const defaultAccountId = subRoute
-    ? resolveGroupDefaultAccountId(subRoute.group, accounts, defaultAccounts)
-    : undefined;
-  const backend = route?.backend;
-
-  useEffect(() => {
-    if (!backend || !defaultAccountId) return;
-    if (backend === 'claude') onLoadClaudeModels(defaultAccountId, false);
-    else onLoadDelegateModels(backend, defaultAccountId, false);
-  }, [backend, defaultAccountId, onLoadClaudeModels, onLoadDelegateModels]);
-
-  const groupItems: MenuEntry[] = [
-    {
-      key: 'auto',
-      label: '自动（Haiku，省额度）',
-      note: '自动选用可用的 Claude / API / Kiro 账号与 Haiku，不开思考',
-      checked: route === null,
-      onSelect: () => {
-        if (route !== null) onChange(null);
-      },
-    },
-    { kind: 'sep', key: 'sep-auto' },
-    ...buildGroupMenuItems({
-      accounts,
-      defaultAccounts,
-      currentRoute: subRoute,
-      filterGroup: (g) => MAIL_AI_BACKENDS.includes(backendForGroup(g)),
-      onSelect: (group: DelegateAccountGroup) => {
-        if (route?.group === group) return;
-        onChange({ backend: backendForGroup(group), group, model: null, effort: null });
-      },
-    }),
-  ];
-
-  const controls = subRoute
-    ? buildRouteControls({
-        route: subRoute,
-        defaultAccountId,
-        onChangeRoute: (next) => onChange(fromSubRoute(next)),
-        claudeModels,
-        onLoadClaudeModels,
-        delegateModels,
-        onLoadDelegateModels,
-      })
-    : null;
-
-  const modelItems = controls?.modelItems.map((m) =>
-    'key' in m && m.key === 'cm:follow' ? { ...m, label: '默认', note: '使用该账号的默认模型' } : m,
-  ) ?? [];
-  const modelLabel = controls ? (route?.model ? controls.modelLabel : '默认') : '';
-
-  const effortItems = controls?.effortItems.map((m) => {
-    if (!('key' in m)) return m;
-    if (m.key === 'ce:follow') return { ...m, label: '不思考', note: '关闭思考，最快、省额度（默认）' };
-    if (m.key === 'default') return { ...m, label: '最低', note: '用该类型最低的思考强度，最快、省额度（默认）' };
-    return m;
-  }) ?? [];
-  const effortLabel = controls ? (route?.effort ? controls.effortText : backend === 'claude' ? '不思考' : '最低') : '';
-
-  const groupLabel = route ? groupMeta(route.group).label : '自动（Haiku，省额度）';
-  const groupIcon = route ? <BrandIcon kind={brandOf(route.group)} size={14} /> : undefined;
-
-  return (
-    <>
-      <div className="cz-sub__field is-full">
-        <span className="cz-sub__field-label">账号类型</span>
-        <RoutePick
-          name={`${prefix}账号类型`}
-          label={groupLabel}
-          icon={groupIcon}
-          items={groupItems}
-          minWidth={240}
-          disabled={disabled}
-        />
-      </div>
-      {controls && (
-        <div className="cz-sub__fields">
-          <div className={`cz-sub__field${controls.showEffort ? '' : ' is-full'}`}>
-            <span className="cz-sub__field-label">模型</span>
-            <RoutePick
-              name={`${prefix}模型`}
-              label={modelLabel}
-              items={modelItems}
-              onOpen={controls.onOpenModel}
-              disabled={disabled}
-            />
-          </div>
-          {controls.showEffort && (
-            <div className="cz-sub__field">
-              <span className="cz-sub__field-label">思考等级</span>
-              <RoutePick
-                name={`${prefix}思考等级`}
-                label={effortLabel}
-                items={effortItems}
-                onOpen={controls.onOpenEffort}
-                effort
-                disabled={disabled}
-              />
-            </div>
-          )}
-        </div>
-      )}
-    </>
-  );
-}
 
 export function MailSettingsView({ settings, onSave, onRunDigest, onOpenDigest }: MailSettingsViewProps) {
   const [busy, setBusy] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [digestRunning, setDigestRunning] = useState(false);
   const [digestDone, setDigestDone] = useState<MailDigestDetail | null>(null);
-  const { subagents } = useSubagents(noopFlash);
-
-  const [claudeModels, setClaudeModels] = useState<Record<string, ClaudeAccountModels>>({});
-  const claudeSeqs = useRef(new Map<string, number>());
-  const claudeLoaded = useRef(new Set<string>());
-  const aliveRef = useRef(true);
-
-  useEffect(() => {
-    aliveRef.current = true;
-    return () => { aliveRef.current = false; };
-  }, []);
-
-  const loadClaudeModels = useCallback((accountId: string, refresh: boolean) => {
-    if (!refresh && claudeLoaded.current.has(accountId)) return;
-    const seq = (claudeSeqs.current.get(accountId) ?? 0) + 1;
-    claudeSeqs.current.set(accountId, seq);
-    setClaudeModels((prev) => ({
-      ...prev,
-      [accountId]: { list: prev[accountId]?.list ?? null, map: prev[accountId]?.map ?? null, loading: true },
-    }));
-    api.cliModels({ account: accountId, refresh })
-      .then((r) => {
-        if (!aliveRef.current || claudeSeqs.current.get(accountId) !== seq) return;
-        claudeLoaded.current.add(accountId);
-        setClaudeModels((prev) => ({
-          ...prev,
-          [accountId]: { list: r?.models ?? null, map: prev[accountId]?.map ?? null, loading: false },
-        }));
-      })
-      .catch(() => {
-        if (!aliveRef.current || claudeSeqs.current.get(accountId) !== seq) return;
-        setClaudeModels((prev) => ({
-          ...prev,
-          [accountId]: { list: prev[accountId]?.list ?? null, map: prev[accountId]?.map ?? null, loading: false },
-        }));
-      });
-  }, []);
-
-  const [delegateModels, setDelegateModels] = useState<Record<string, DelegateModelsEntry>>({});
-  const delegateSeqs = useRef(new Map<string, number>());
-  const delegateLoaded = useRef(new Set<string>());
-
-  const loadDelegateModels = useCallback((backend: DelegateBackendId, accountId: string, refresh: boolean) => {
-    const key = delegateCacheKey(backend, accountId);
-    if (!refresh && delegateLoaded.current.has(key)) return;
-    const seq = (delegateSeqs.current.get(key) ?? 0) + 1;
-    delegateSeqs.current.set(key, seq);
-    const isCurrent = () => aliveRef.current && delegateSeqs.current.get(key) === seq;
-    setDelegateModels((prev) => ({ ...prev, [key]: { list: prev[key]?.list ?? null, error: null, loading: true } }));
-    api.delegateModels({ backend, account: accountId, refresh })
-      .then((list) => {
-        if (!isCurrent()) return;
-        delegateLoaded.current.add(key);
-        setDelegateModels((prev) => ({ ...prev, [key]: { list, error: null, loading: false } }));
-      })
-      .catch((e) => {
-        if (!isCurrent()) return;
-        setDelegateModels((prev) => ({ ...prev, [key]: { list: prev[key]?.list ?? null, error: errText(e), loading: false } }));
-      });
-  }, []);
+  const sources = useRouteModelSources();
 
   const save = async (key: string, patch: MailSettingsPatch) => {
     setBusy(key);
@@ -300,8 +76,6 @@ export function MailSettingsView({ settings, onSave, onRunDigest, onOpenDigest }
     }
   };
 
-  const accounts = subagents?.accounts ?? [];
-  const defaultAccounts = subagents?.defaultAccounts;
   const syncValue = SYNC_ITEMS.some((i) => i.value === String(settings.syncMinutes)) ? String(settings.syncMinutes) : '5';
   const digest = settings.digest;
   const digestOn = digest.frequency !== 'off';
@@ -361,16 +135,12 @@ export function MailSettingsView({ settings, onSave, onRunDigest, onOpenDigest }
             onCheckedChange={(v) => void save('ai', { ai: { enabled: v } })}
           />
         </SettingRow>
-        <MailRoutePicker
+        <ModelRoutePicker
           prefix="整理"
           route={settings.ai.route}
           disabled={!settings.ai.enabled || busy === 'route'}
-          accounts={accounts}
-          defaultAccounts={defaultAccounts}
-          claudeModels={claudeModels}
-          delegateModels={delegateModels}
-          onLoadClaudeModels={loadClaudeModels}
-          onLoadDelegateModels={loadDelegateModels}
+          {...sources}
+          filterBackend={(b) => MAIL_AI_BACKENDS.includes(b)}
           onChange={(next) => void save('route', { ai: { route: next } })}
         />
         <p className="cz-mail-set__hint">
@@ -428,16 +198,12 @@ export function MailSettingsView({ settings, onSave, onRunDigest, onOpenDigest }
             </div>
           </SettingRow>
         )}
-        <MailRoutePicker
+        <ModelRoutePicker
           prefix="定期整理"
           route={digest.route}
           disabled={!digestOn || busy === 'digest-route'}
-          accounts={accounts}
-          defaultAccounts={defaultAccounts}
-          claudeModels={claudeModels}
-          delegateModels={delegateModels}
-          onLoadClaudeModels={loadClaudeModels}
-          onLoadDelegateModels={loadDelegateModels}
+          {...sources}
+          filterBackend={(b) => MAIL_AI_BACKENDS.includes(b)}
           onChange={(next) => void save('digest-route', { digest: { route: next } })}
         />
         {onRunDigest && (
