@@ -118,7 +118,103 @@ codex 对齐时需要特别确认的几行：fork / rewind / 插话 / 压缩 / �
 
 > 以下结论基于 `server/src/delegate/codex*.ts` 与 `server/src/accounts/codex*.ts` 的现有实现。写主会话适配器前先读这一节，避免重复实现已经有的协议层。
 
-<!-- CODEX_SECTION -->
+### 7.1 codex 怎么被驱动
+
+`codex app-server --listen stdio://`，按行分隔的 JSON-RPC 2.0 over stdio（`delegate/codexAppServer.ts:467`、`delegate/jsonRpc.ts:75`）。**不是** `codex exec`、不是 resume 子命令、不是 MCP 传输。
+
+| 动作 | 方法 | 位置 |
+|---|---|---|
+| 握手 | `initialize` → `initialized` 通知 | `codexAppServer.ts:432`、`:441` |
+| 新建 | `thread/start` | `:1190` |
+| 续接 | `thread/resume { threadId }` | `:1217` |
+| 提交一轮 | `turn/start` | `:1254` |
+| 中断 | `turn/interrupt` | `:1411` |
+| 压缩 | `thread/compact/start` | `:1453` |
+| 模型列表 | `model/list`（分页） | `:972` |
+| 额度 | `account/rateLimits/read` + `account/rateLimits/updated` 推送 | `:1013`、`:548` |
+| 登录态 | `account/read` | `:1002` |
+
+回包不带 `jsonrpc` 字段（`codexProtocol.ts:3`）。最低版本 `0.144.0`（`codexProtocol.ts:11`）。
+
+### 7.2 能力矩阵与 EngineCaps 取值
+
+| 能力 | codex | 建议 caps | 说明 |
+|---|---|---|---|
+| 新建 / 续接 | 有 | — | `thread/start` / `thread/resume` |
+| 中断 | 有 | — | `turn/interrupt`，TurnStatus 有 `interrupted` |
+| 插话 steer | **无** | `steer: false` | 全仓库无 `turn/steer`。一轮只有一个 `turn/start`，新输入只能等本轮结束 |
+| fork | **无** | `fork: false` | 无 `thread/fork` |
+| rewind | **无** | `rewind: false` | 无 rollback。`interrupt` 不等于回退 |
+| 压缩 | 有（双通道） | `compact: 'host'` | 宿主 `thread/compact/start`；原生 `model_auto_compact_token_limit` 只作兜底（`:276`）。与 cc 的 19 万主动压缩流水线契合 |
+| 计划模式 | **无原生模式位** | — | 只有 `sandboxPolicy: readOnly` + 提示词（`:212` 注释）。`turn/plan/updated` 只是计划步骤通知，不是模式 |
+| 模型切换 | 有 | — | `turn/start` / `thread/*` 的 `model`，另有 `effort` |
+| 思考强度 | 有 | — | `supportedReasoningEfforts`（`codexProtocol.ts:250`） |
+| 图片输入 | **无** | `images: false` | `UserInput` 只有 `{type:'text'}`（`codexProtocol.ts:56`），`turn/start` 只拼文本 |
+| 额度 / 用量 | 有 | — | 见上表；口径 input 已含 cached、output 含 reasoning |
+| controlRequests | 无 cc 式通道 | `[]` | 与 agy、pi 一致 |
+
+`models()` 实现真异步查询（`model/list` 分页），比 agy 的静态表更干净，不需要 `modelLists` 那套缓存兜底。
+
+### 7.3 能直接复用（协议层几乎全在）
+
+- **线路层**：`JsonRpcConnection`（`delegate/jsonRpc.ts:43`）——分行、id 关联、超时、服务端请求应答、stderr 脱敏。直接拿来用。
+- **协议类型与解析**：`delegate/codexProtocol.ts` 全套（`MIN_CODEX_VERSION`、`parseTokenUsage`、`parseModelPage`、`parseRateLimits*`、`SR` 方法名常量）。
+- **进程**：`CodexProc`（`codexAppServer.ts:353`）——spawn、握手、看门狗、崩溃重连、线程状态表。
+- **事件翻译素材**：`CodexTurnTranslator`、`unwrapShellCommand`、`fileToolShape`、`mcpOutput`（`delegate/codexEvents.ts`）。
+- **用量**：`CodexUsageAdapter`（`delegate/usage/codexUsage.ts`）。
+- **账号**：`accounts/codex-env.ts`（`CODEX_HOME` 隔离、凭据强制落 `auth.json`）、`accounts/codex-status.ts`、`accounts/codex.ts`。
+- **二进制定位**：`delegate/codex.ts:157 resolveCodexInfo`（含 npm 垫片解析）。
+- **MCP 注入**：`codexMcpConfig` + `mcpConfigParam`（`codexAppServer.ts:248`）→ 线程 config 的 `mcp_servers.<名字>`。与 agy 用 HTTP 桥不同，codex 这里直接吃标准 MCP 配置，把 Cosyee 引擎桥注册成 http server 即可。
+
+### 7.4 必须新写
+
+- `engine/codex/index.ts`、`events.ts`、`bridge.ts`。**不要**直接复用 `CodexPool` 做会话进程。
+- 引擎 id 联合类型：`shared/src/protocol.ts:77` 和 `:2249`、`engine/types.ts:20`、`sessionEngines.ts` 的 `ENGINE_IDS`。
+- `createEngine` 的 codex 分支（`manager.ts:3669` 旁）、`engineList`（`:3618`）、`server.ts:877` 的 `engineAccount`。
+- **交互式审批**：委派的 `onServerRequest` 无条件放行（`codexAppServer.ts:580`）。主会话必须改成走 gate 与 `openCard`，否则工具权限和提问会被静默自动批准。
+
+### 7.5 codex 独有的四个坑（agy/pi 的经验套不上）
+
+**坑 1：进程池不能直接复用。**
+`CodexPool` 按 `account + cwd` 分桶，一个 app-server 进程上挂多个 thread（`codexAppServer.ts:656`），有 idle 回收（`processIdleMs`）、prewarm、hold。委派用它是对的，主会话不行：多个会话共一个进程时，中断、崩溃重连、idle 回收会互相影响，而主会话要求「每会话隔离进程」（这是 agy/pi 已经定下的规则）。做法：直接用 `CodexProc`，**每会话 new 一个**，不走 Pool 的分桶与保活。
+
+**坑 2：环境变量到不了 codex 的 shell。**
+codex 的 shell 命令只继承 `shell_environment_policy`，进程 env 传不进去（`codexAppServer.ts:254` 的注释）。而浏览器页签归属靠 `COSYEE_SESSION_ID` / `COSYEE_BROWSER_CALLER`。所以必须用 `-c` 或线程 config 传（`codexBrowserCallerArgs`、`identityConfigParam`，`codexAppServer.ts:254-275`）。接手后先验这件事，否则页签会串到别的会话。
+
+**坑 3：没有 hook，gate 只能落在 approval 回调上。**
+agy 靠 PreToolUse hook 做 gate、禁用原生子代理、拦截写类工具。codex 侧 `features.hooks` 是**关闭**的（`codexAppServer.ts:236`），唯一拦截点是 `item/commandExecution/requestApproval`、`item/fileChange/requestApproval`、`item/permissions/requestApproval` 这三个服务端请求（`codexProtocol.ts:159-170`）。计划模式的「只拦写类」只能在 fileChange/commandExecution 的审批里判，命令级白名单比 agy 的 hook 粗。这是无法对齐的差异，写进对齐清单时如实记录。
+
+**坑 4：工具名拼法与 agy 相反。**
+codex 的 MCP 工具名是 `mcp__<server>__<tool>`（`codexEvents.ts:418`），**与 cc 同构**，所以桥可以按 cc 命名（`mcpBridge.ts` 的默认分支），不像 agy 要选 bare 再剥前缀。但 server 名会被清洗成 `[^A-Za-z0-9_-]→_`（`mcpSync.ts:27`），且**没有 128 字符上限处理**——agy 那个「一个名字违规整组消失」的坑在这里不会以同样形式出现，但工具名过长是否被 codex 拒绝，需要实测确认。工具输出按 32KB 截尾（`codexEvents.ts:9`）。
+
+### 7.6 事件映射缺口
+
+`codexEvents.ts` 现在把原生通知翻译成 ACP `session/update` 形状，再聚合成 `TurnResult`，**不是** `EngineEvent`。新增的 `engine/codex/events.ts` 要做这层转换：
+
+| 原生 | EngineEvent | 缺口 |
+|---|---|---|
+| agentMessage delta | `textDelta` | 直接可映射 |
+| reasoning delta | `thinkingDelta` | 直接可映射 |
+| item/started | `toolStart` | 需拆成 `{type,name,input}` |
+| 工具参数增量 | `toolInputDelta` | **无**，codex 不推参数增量，工具卡一次性出现 |
+| tool update completed/failed | `toolEnd` | `rawOutput` 改名 `output`，按 `isError`/`diff` 归一 |
+| tokenUsage | `usage` | 需另合成 `contextUsed` / `contextWindow` |
+| contextCompaction | `compactStart` / `compactEnd` | 需在 `thread/compact/start` 两侧合成并 `markCompacted()` |
+| turn 终态 | `turnEnd` | 需显式发 `stopInfo` |
+| 额度耗尽 | `rateLimit` | 现在只翻成用户文案，需补事件 |
+| plan/auto | `mode` | codex 无模式事件，只能靠 `permissionMode` 表达 |
+| `turn/plan/updated` | —— | `EngineEvent` 没有 `plan` 变体，改走方案卡或直接忽略 |
+| 子代理 | `subagent` | 不适用，委派态已关闭下级代理 |
+
+### 7.7 实施顺序（codex 版）
+
+1. 只做 `thread/start` + `turn/start` + 事件翻译 + TranscriptStore，跑通一轮对话。
+2. 接 MCP 桥，验证 `mcp__cosyee__record_decision` 能调通、工具名与 cc 一致。
+3. 把 approval 回调改成 gate + openCard，验方案卡与意图卡（注意有没有阻塞超时，见 3.4）。
+4. 接账号、模型列表、额度、账本。
+5. 接压缩（`thread/compact/start`，caps 记 `host`），验压缩后纪要注入一次。
+6. 前端 caps 入口（steer/fork/rewind/images 全关）。
+7. 按 alignment.md 逐项记录，重点补 plan 模式与页签归属的差异说明。
 
 ## 八、知识库与 skill 的同步义务
 
