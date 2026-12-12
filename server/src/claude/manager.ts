@@ -84,6 +84,8 @@ import { DecisionStore, renderDecisions } from './decisionStore.js';
 import { type PersistedPrompt, PromptStore, sanitizeQuestions, toPendingPrompt } from './promptStore.js';
 import { TranslationStore } from '../translate/store.js';
 import { QueueStore, toQueueItems, type QueuedMessage } from './queueStore.js';
+import type { EngineId, MainEngine } from '../engine/types.js';
+import type { SessionEngines } from '../engine/sessionEngines.js';
 import { type AgentDefaults, type DrainReason, isDenied, reportPrompt, Runner, type RunnerStopInfo, type RunnerTimings, type TurnEndInfo, validateConfig } from './runner.js';
 import type { PromptSegment } from '@cosyee/shared';
 import { guidanceTemplate } from '../delegate/texts.js';
@@ -221,6 +223,8 @@ export interface ManagerOptions {
   evolve?: EvolveService;
   /** 重启自动续接时为指定会话追加的额外文案片段（如待投递的用户消息、编译重启结果），默认为空 */
   resumeExtras?: ResumeExtrasProvider;
+  /** 会话 → 主引擎绑定表；不传 = 全部按 claude */
+  engines?: SessionEngines;
   /** 主会话消息队列持久化存储；不传时若 dots.stateDir 可用则自动创建 */
   queues?: QueueStore;
   /** 主会话待回应请求与待送达提示持久化存储；不传时若 dots.stateDir 可用则自动创建 */
@@ -606,8 +610,15 @@ function commandNamesOf(list: unknown): string[] {
   return out;
 }
 
+/** 引擎是否支持某个 control request subtype（caps 声明；claude 全部支持；没有 caps 的旧式替身按 claude 处理） */
+function canRequest(r: MainEngine, subtype: string): boolean {
+  const caps = (r as Partial<MainEngine>).caps;
+  return caps ? caps.controlRequests.includes(subtype) : true;
+}
+
 /** 取 runner 的 initialize 响应；最多等 3 秒（不拖慢上下文采集），拿不到为 null */
-async function initInfoOf(r: Runner): Promise<InitDescs | null> {
+async function initInfoOf(r: MainEngine): Promise<InitDescs | null> {
+  // 引擎没有 initialize 响应（initInfo 可选成员，新引擎不提供）：返回 null，调用方按「无描述」处理
   if (typeof r.initInfo !== 'function') return null;
   let timer: NodeJS.Timeout | undefined;
   const raw = await Promise.race([
@@ -620,7 +631,7 @@ async function initInfoOf(r: Runner): Promise<InitDescs | null> {
 }
 
 export class Manager {
-  private runners = new Map<string, Runner>();
+  private runners = new Map<string, MainEngine>();
   private clients = new Set<Client>();
   private subs = new Map<string, Set<Client>>();
   private settingsCache = new Map<string, AppliedSettings>();
@@ -646,7 +657,7 @@ export class Manager {
   /** 闲置预压缩看门狗 */
   private readonly idleWatch: IdleCompactWatch;
   /** 看门狗回合进行中的标记（按回合精确消费；quiet=false 表示用户已插话，收尾恢复正常） */
-  private idleTurns = new Map<string, { runner: Runner; quiet: boolean }>();
+  private idleTurns = new Map<string, { runner: MainEngine; quiet: boolean }>();
   private readonly subagents?: SubagentStore;
   private readonly profiles: ToolProfiles;
   /** 调用方显式传入了 toolProfiles（区别于旧测试无 store 时自动构造的内存实例） */
@@ -724,6 +735,7 @@ export class Manager {
   private resumeExtrasProviders: ResumeExtrasProvider[] = [];
   /** 主会话消息队列持久化存储 */
   private readonly queueStore?: QueueStore;
+  private readonly engines?: SessionEngines;
   /** 主会话待回应请求与待送达提示持久化存储 */
   private readonly promptStore?: PromptStore;
   /** 主会话纪要持久化存储 */
@@ -743,7 +755,7 @@ export class Manager {
   /** 排空超时强停并写入当前 phase inflight 的会话 id（关闭前不被 onStatus/onClose 清除） */
   private forcedDrainSessions = new Set<string>();
   /** 排空中正在等待停下的主会话回调 */
-  private drainWaiters = new Map<string, { runner: Runner; resolve: (outcome: SessionDrainOutcome) => void }>();
+  private drainWaiters = new Map<string, { runner: MainEngine; resolve: (outcome: SessionDrainOutcome) => void }>();
   /** 当前进行中的单会话排空任务 */
   private activeSessionDrains = new Map<string, { promise: Promise<SessionDrainOutcome>; cancel: () => void; forceNow: () => void }>();
   /** 当前进行中的单会话账号切换任务（同一会话串行） */
@@ -864,6 +876,7 @@ export class Manager {
     this.extraEnv = opts.extraEnv;
     this.rtkBin = opts.rtkBin;
     this.cavemanLevel = opts.cavemanLevel;
+    this.engines = opts.engines;
     this.queueStore = opts.queues ?? (opts.dots?.stateDir ? new QueueStore(opts.dots.stateDir) : undefined);
     this.promptStore = opts.prompts ?? (opts.dots?.stateDir ? new PromptStore(opts.dots.stateDir) : undefined);
     this.decisionStore = opts.decisions ?? (opts.dots?.stateDir ? new DecisionStore(opts.dots.stateDir) : undefined);
@@ -989,7 +1002,7 @@ export class Manager {
    */
   private waitForSessionDrain(
     id: string,
-    r: Runner,
+    r: MainEngine,
     opts: { timeoutMs: number; force: boolean; reason: DrainReason; onTimeout?: () => void },
   ): { promise: Promise<SessionDrainOutcome>; cancel: () => void; forceNow: () => void } {
     if (!r.alive || r.status === 'idle') {
@@ -1110,7 +1123,7 @@ export class Manager {
   }
 
   /** 会话级排空开始时（以及停下兜底），把执行中已写入 stdin 但尚未被 CLI 处理的排队消息撤回到 queueStore（held/restart） */
-  private reclaimRunnerStdinQueued(id: string, r: Runner | undefined): void {
+  private reclaimRunnerStdinQueued(id: string, r: MainEngine | undefined): void {
     const reclaimed = r?.reclaimStdinQueued() ?? [];
     let storeUpdated = reclaimed.length > 0;
     if (this.queueStore) {
@@ -2327,7 +2340,7 @@ export class Manager {
       let r = this.runners.get(id);
       const created = !r;
       if (!r) {
-        r = this.createRunner(id, cwd, !!opts.isNew || this.drafts.has(id), config, false);
+        r = this.createEngine(id, cwd, !!opts.isNew || this.drafts.has(id), config, false);
         this.runners.set(id, r);
       }
       try {
@@ -2534,7 +2547,7 @@ export class Manager {
         if (typeof msg.cwd !== 'string' || !msg.cwd) throw new Error('cwd 不能为空');
         validateConfig(msg.config);
         const cwd = normalizeDir(msg.cwd);
-        r = this.createRunner(id, cwd, false, msg.config, true);
+        r = this.createEngine(id, cwd, false, msg.config, true);
         this.runners.set(id, r);
         try {
           r.start();
@@ -2909,7 +2922,7 @@ export class Manager {
   }
 
   /** 满足压缩后重建条件时关闭旧进程；有订阅者且非紧接着发消息时用新探测进程刷新上下文 */
-  private maybeResetRunner(id: string, r: Runner, cwd: string, opts?: { skipRefresh?: boolean }): boolean {
+  private maybeResetRunner(id: string, r: MainEngine, cwd: string, opts?: { skipRefresh?: boolean }): boolean {
     if (this.runners.get(id) !== r) return false;
     if (!r.resetPending || r.compactedAt <= r.liveChangedAt || !r.canReset()) return false;
     // 压缩后带回的内容（委派状态、计划交接块、纪要）由旧进程的 SessionStart(compact) hook 送达，
@@ -2923,7 +2936,7 @@ export class Manager {
   }
 
   /** 回合结束编排：排空收尾 → 动态压缩流水线 → 自动压缩满足请求 → 发起模型请求的压缩 → 排队手动压缩 → 正常收尾与按需重建 */
-  private onRunnerTurnEnd(id: string, runner: Runner, cwd: string, info?: TurnEndInfo): void {
+  private onRunnerTurnEnd(id: string, runner: MainEngine, cwd: string, info?: TurnEndInfo): void {
     this.cancelLiveContext(id);
 
     // 0. 排空等待中的主会话正常停下：写入 drained inflight 并标记就绪
@@ -3434,7 +3447,7 @@ export class Manager {
       const created = !r;
       if (!r) {
         if (!opts.allowSpawn) return false;
-        r = this.createRunner(id, cwd, false, config, false);
+        r = this.createEngine(id, cwd, false, config, false);
         this.runners.set(id, r);
       }
       const text = formatDelegateNotification(n);
@@ -3516,7 +3529,19 @@ export class Manager {
     } catch { /* ignore */ }
   }
 
-  private createRunner(id: string, cwd: string, isNew: boolean, config: ClientMsgConfig, probe: boolean): Runner {
+  /** 会话绑定的主引擎（SessionEngines 无记录 = claude） */
+  engineIdOf(id: string): EngineId {
+    return this.engines?.get(id).engine ?? 'claude';
+  }
+
+  /** 引擎工厂：按会话绑定的引擎创建。claude（含无绑定）走原 Runner 逻辑，其他引擎之后阶段实现 */
+  private createEngine(id: string, cwd: string, isNew: boolean, config: ClientMsgConfig, probe: boolean): MainEngine {
+    const engine = this.engineIdOf(id);
+    if (engine !== 'claude') throw new Error('engine not implemented: ' + engine);
+    return this.createRunner(id, cwd, isNew, config, probe);
+  }
+
+  private createRunner(id: string, cwd: string, isNew: boolean, config: ClientMsgConfig, probe: boolean): MainEngine {
     if (isNew && !this.profiles.isBound(id)) this.drafts.add(id);
     const account = this.accounts?.resolve(id);
     if (account) {
@@ -3785,6 +3810,8 @@ export class Manager {
     if (this.appliedSkillSig.get(sessionId) === sig) return;
     const r = this.runners.get(sessionId);
     if (!r?.alive) return;
+    // 引擎不支持 apply_flag_settings：跳过（不记签名）
+    if (!canRequest(r, 'apply_flag_settings')) return;
     this.appliedSkillSig.set(sessionId, sig);
     void r.request('apply_flag_settings', { settings: { skillOverrides: map } }).catch(() => {
       this.appliedSkillSig.delete(sessionId);
@@ -3814,7 +3841,7 @@ export class Manager {
   }
 
   /** 首次采集上下文时建立基线：以当时已有的全部 skill 为「见过的」，只写基线、不改任何已生效状态 */
-  private seedSeenSkills(r: Runner, disk: DiskSkill[] | null, synced: ReadonlySet<string>, eff: unknown): void {
+  private seedSeenSkills(r: MainEngine, disk: DiskSkill[] | null, synced: ReadonlySet<string>, eff: unknown): void {
     if (!this.skills?.seen || !this.skills.addSeen || this.skills.seen() !== undefined) return;
     const names = new Set<string>([
       ...Object.keys(this.skills.get()),
@@ -3955,11 +3982,12 @@ export class Manager {
    * 采集上下文：get_context_usage 为主，get_settings（只取 effective.skillOverrides）与 mcp_status 失败时忽略。
    * get_settings 的其余内容含个人信息，这里不保留。
    */
-  private async fetchContext(r: Runner): Promise<ContextUsage> {
+  private async fetchContext(r: MainEngine): Promise<ContextUsage> {
     const [raw, settings, mcp, init, sessionToolLoad] = await Promise.all([
-      r.request('get_context_usage'),
-      r.request('get_settings').catch(() => null),
-      r.request('mcp_status').catch(() => null),
+      // 引擎不支持的 control request：get_context_usage 退回空对象（上下文占用按空数据），get_settings / mcp_status 退回 null
+      canRequest(r, 'get_context_usage') ? r.request('get_context_usage') : Promise.resolve({}),
+      canRequest(r, 'get_settings') ? r.request('get_settings').catch(() => null) : Promise.resolve(null),
+      canRequest(r, 'mcp_status') ? r.request('mcp_status').catch(() => null) : Promise.resolve(null),
       initInfoOf(r),
       this.toolLoadCache.readSession(r.cwd, r.sessionId).catch(() => null),
     ]);
@@ -4026,7 +4054,7 @@ export class Manager {
    * skill / 智能体的描述原文：以 CLI initialize 报告的为准（就是放进系统提示词的那段，含内置）；
    * 不在其中的（已关闭、仅手动）读磁盘上 SKILL.md / 智能体定义的 description。
    */
-  private descriptions(r: Runner, init: InitDescs | null, disk: DiskSkill[] | null): { skills: Map<string, string>; agents: Map<string, string> } {
+  private descriptions(r: MainEngine, init: InitDescs | null, disk: DiskSkill[] | null): { skills: Map<string, string>; agents: Map<string, string> } {
     const skills = new Map(init?.commands ?? []);
     for (const d of disk ?? []) {
       if (skills.has(d.name)) continue;
@@ -4085,7 +4113,7 @@ export class Manager {
   }
 
   /** 有 MCP 服务器还在连接：过一会儿再采一次，让状态与工具列表跟上 */
-  private scheduleMcpRetry(r: Runner, usage: ContextUsage): void {
+  private scheduleMcpRetry(r: MainEngine, usage: ContextUsage): void {
     const id = r.sessionId;
     const pending = usage.mcpServers.some((s) => s.status === 'pending');
     let st = this.mcpRetry.get(id);
@@ -4111,7 +4139,7 @@ export class Manager {
   }
 
   /** 延迟若干毫秒后再采一次（MCP 打开后连接需要时间） */
-  private refetchLater(r: Runner, ms: number): void {
+  private refetchLater(r: MainEngine, ms: number): void {
     setTimeout(() => {
       if (r.alive && this.runners.get(r.sessionId) === r) void this.fetchContext(r).catch(() => {});
     }, ms).unref();
@@ -4121,7 +4149,7 @@ export class Manager {
    * 回合进行中按事件触发的上下文刷新：没人订阅就不采集；距上次不足 CONTEXT_LIVE_MS 则合并成一次尾部刷新；
    * 同一会话同时只有一个请求在途。回合结束时 onTurnEnd 还会再采一次最终值。
    */
-  private scheduleLiveContext(r: Runner): void {
+  private scheduleLiveContext(r: MainEngine): void {
     const id = r.sessionId;
     if (!r.alive || !this.hasSubscribers(id)) return;
     let st = this.ctxLive.get(id);
@@ -4252,7 +4280,7 @@ export class Manager {
   }
 
   private async probeContext(id: string, cwdHint?: string, draft = false): Promise<ContextUsage | null> {
-    let probe: Runner;
+    let probe: MainEngine;
     try {
       probe = await this.startProbe(id, cwdHint, draft);
     } catch (e) {
@@ -4272,7 +4300,7 @@ export class Manager {
    * （实测：不发消息的 --session-id 进程不会写会话文件，探测进程空闲退出后再用 --session-id 新建不冲突。）
    * 会话不存在（且不是草稿）抛 404，启动失败抛原错误。
    */
-  private async startProbe(id: string, cwdHint?: string, draft = false): Promise<Runner> {
+  private async startProbe(id: string, cwdHint?: string, draft = false): Promise<MainEngine> {
     const cwd = cwdHint ? normalizeDir(cwdHint) : (this.cwdOf.get(id) ?? (await this.sessions.findCwd(id)));
     if (!cwd) throw new HttpError(404, '会话不存在');
     const loc = await this.sessions.locate(id, cwd);
@@ -4280,7 +4308,7 @@ export class Manager {
     const existing = this.runners.get(id);
     if (existing?.alive) return existing;
     // 配置只用于启动参数；进程随后可复用，真正发消息时 send 会按需 set_model 等
-    const probe = this.createRunner(id, cwd, !loc, this.configs?.get(id) ?? { model: 'sonnet', effort: 'medium' }, true);
+    const probe = this.createEngine(id, cwd, !loc, this.configs?.get(id) ?? { model: 'sonnet', effort: 'medium' }, true);
     this.runners.set(id, probe);
     try {
       probe.start();
@@ -4312,7 +4340,8 @@ export class Manager {
       if (reason) throw new HttpError(400, reason);
     }
     this.skills.setMany(Object.fromEntries(entries));
-    const alive = [...this.runners.values()].filter((r) => r.alive);
+    // 只对支持 apply_flag_settings 的引擎下发（其余跳过）
+    const alive = [...this.runners.values()].filter((r) => r.alive && canRequest(r, 'apply_flag_settings'));
     await Promise.all(
       alive.map(async (r) => {
         try {
@@ -4540,7 +4569,7 @@ export class Manager {
       const { id: newId, profile: current } = this.profiles.commit(clean, apply, sessionId);
       this.mirrorCurrentProfile();
 
-      const targets: Runner[] =
+      const targets: MainEngine[] =
         apply === 'new'
           ? []
           : apply === 'live'
@@ -4754,7 +4783,8 @@ export class Manager {
     const settings = window
       ? { env: { CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(window) }, autoCompactEnabled: true }
       : { env: {}, autoCompactEnabled: null };
-    const alive = [...this.runners.values()].filter((r) => r.alive);
+    // 只对支持 apply_flag_settings 的引擎下发（其余跳过）
+    const alive = [...this.runners.values()].filter((r) => r.alive && canRequest(r, 'apply_flag_settings'));
     await Promise.all(
       alive.map(async (r) => {
         try {
@@ -4792,7 +4822,8 @@ export class Manager {
     for (const m of [this.initSkills, this.initSkillsByCwd]) {
       for (const [k, list] of m) m.set(k, list.filter((n) => n !== name));
     }
-    const alive = [...this.runners.values()].filter((r) => r.alive);
+    // 只对支持 apply_flag_settings 的引擎下发（其余跳过）
+    const alive = [...this.runners.values()].filter((r) => r.alive && canRequest(r, 'apply_flag_settings'));
     await Promise.all(
       alive.map(async (r) => {
         try {
@@ -4883,6 +4914,8 @@ export class Manager {
   async toggleMcp(id: string, server: string, enabled: boolean, cwdHint?: string, draft = false): Promise<ContextUsage | null> {
     let r = this.runners.get(id);
     if (!r?.alive) r = await this.startProbe(id, cwdHint, draft);
+    // 引擎不支持 mcp_toggle：明确拒绝（用户主动操作，不静默吞掉）
+    if (!canRequest(r, 'mcp_toggle')) throw new HttpError(400, '当前引擎不支持切换 MCP');
     try {
       await r.request('mcp_toggle', { serverName: server, enabled });
     } catch (e) {
@@ -4904,7 +4937,8 @@ export class Manager {
     if (t.length > TITLE_MAX_INPUT) throw new HttpError(400, '标题过长');
     const r = this.runners.get(id);
     let done = false;
-    if (r?.alive) {
+    // 引擎不支持 rename_session：直接写会话文件
+    if (r?.alive && canRequest(r, 'rename_session')) {
       try {
         await r.request('rename_session', { title: t, source: 'host', session_id: id });
         done = true;
@@ -5106,6 +5140,7 @@ export class Manager {
     this.dots?.setWaiting?.(id, false);
     this.pins?.clear(id);
     this.accounts?.unbind?.(id);
+    this.engines?.delete(id);
     if (!this.profiles.unbind(id)) this.profiles.gc();
     this.configs?.delete?.(id);
     this.waitingOf.delete(id);

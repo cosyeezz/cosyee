@@ -26,6 +26,7 @@ import { newGatewayKey, type GatewayKeyStore } from './codebuddy/keys.js';
 import { buildAccountUsageSegments, type LedgerService } from './ledger/service.js';
 import { browseDir, statFolder, statPicked } from './browse.js';
 import { validateConfig } from './claude/runner.js';
+import { validateEngineConfig } from './engine/validate.js';
 import type { Manager } from './claude/manager.js';
 import { runSnippet } from './exec.js';
 import { openDownload, openRaw, previewFile, resolveForAction } from './files.js';
@@ -3214,7 +3215,8 @@ export function createHandler(deps: HttpDeps) {
       if (body.model !== undefined || body.effort !== undefined) {
         // 只给 effort 不给 model 时按会话当前模型校验强度（不允许空强度字符串）
         try {
-          validateConfig({ model: body.model ?? 'sonnet', effort: body.effort ?? 'medium' });
+          // 按会话绑定的引擎校验（无绑定 = claude，行为同原 validateConfig）
+          validateEngineConfig(deps.manager.engineIdOf(id), { model: body.model ?? 'sonnet', effort: body.effort ?? 'medium' });
         } catch (e) {
           throw new HttpError(400, e instanceof Error ? e.message : String(e));
         }

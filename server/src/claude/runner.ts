@@ -35,6 +35,7 @@ import {
   HANDOFF_BLOCK,
 } from '@cosyee/shared';
 import { DEFAULT_ID } from '../accounts/index.js';
+import { claudeCaps, type MainEngine } from '../engine/types.js';
 import { LineSplitter, parseLine } from '../transcript.js';
 import type { InflightPhase } from '../state.js';
 import { classifyStop, type RateLimitHint } from '../stops.js';
@@ -507,7 +508,9 @@ export function buildArgs(
   return args;
 }
 
-export class Runner {
+export class Runner implements MainEngine {
+  readonly engine = 'claude' as const;
+  readonly caps = claudeCaps;
   readonly sessionId: string;
   readonly cwd: string;
   /** 进程所属账号 id；没指定（旧调用方式）为 null */

@@ -26,6 +26,7 @@ import { GatewayKeyStore, keyEquals } from './codebuddy/keys.js';
 import { findClaude, setBeforeClaudeEnv } from './claude/bin.js';
 import { Manager, RESUME_STAGGER_MS } from './claude/manager.js';
 import type { RunnerTimings } from './claude/runner.js';
+import { SessionEngines } from './engine/sessionEngines.js';
 import { AcpPool, AgyBackend } from './delegate/acp.js';
 import { ClaudeBackend } from './delegate/claudeBackend.js';
 import { CodeBuddyBackend, codebuddyAcpFlavor, setCodeBuddyQuotaSink } from './delegate/codebuddyAcp.js';
@@ -861,6 +862,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     notifySidebar();
   };
   const manager = new Manager({
+    engines: new SessionEngines(),
     evolve,
     translations: translationStore,
     toolProfiles,
