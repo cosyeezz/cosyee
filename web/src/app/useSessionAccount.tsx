@@ -428,5 +428,8 @@ export function useSessionAccount({ engine = 'claude', accounts, claudeAccounts,
     }
   }
 
-  return { rowAccount, planAccounts, draftAccounts, headerMark, notice, stopHandoff, onHandoff, openDialog, trail: trailNode, dialog: dialogNode, handoffDialog: handoffNode };
+  // 账号列表还没拉到（例如新会话刚切换引擎）：手机端合并选择器据此给账号段占位，不让面板忽高忽低
+  const draftAccountsLoading = !list;
+
+  return { rowAccount, planAccounts, draftAccounts, draftAccountsLoading, headerMark, notice, stopHandoff, onHandoff, openDialog, trail: trailNode, dialog: dialogNode, handoffDialog: handoffNode };
 }

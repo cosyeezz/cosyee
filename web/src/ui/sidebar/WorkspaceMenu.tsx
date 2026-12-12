@@ -65,7 +65,8 @@ export function WorkspaceMenuBody({
   onRemove,
   onReveal,
   onDone,
-}: WorkspaceMenuProps & { onDone: () => void }) {
+  openFolderRow = true,
+}: WorkspaceMenuProps & { onDone: () => void; /** false：不渲染底部「打开文件夹…」行（调用方自己放入口） */ openFolderRow?: boolean }) {
   /** 刚复制过路径的那一行（图标短暂变成对勾） */
   const [copied, setCopied] = useState<string | null>(null);
   const copyTimer = useRef<number | undefined>(undefined);
@@ -126,24 +127,28 @@ export function WorkspaceMenuBody({
           );
         })}
       </div>
-      <div className="cz-sidebar__menu-sep" />
-      <div className="cz-sidebar__menu-item">
-        <button
-          type="button"
-          className="cz-sidebar__menu-main"
-          onClick={() => {
-            onDone();
-            onOpenFolder();
-          }}
-        >
-          <span className="cz-sidebar__menu-icon">
-            <Icon name="folder-open" size={16} />
-          </span>
-          <span className="cz-sidebar__menu-text">
-            <span className="cz-sidebar__menu-name">打开文件夹…</span>
-          </span>
-        </button>
-      </div>
+      {openFolderRow && (
+        <>
+          <div className="cz-sidebar__menu-sep" />
+          <div className="cz-sidebar__menu-item">
+            <button
+              type="button"
+              className="cz-sidebar__menu-main"
+              onClick={() => {
+                onDone();
+                onOpenFolder();
+              }}
+            >
+              <span className="cz-sidebar__menu-icon">
+                <Icon name="folder-open" size={16} />
+              </span>
+              <span className="cz-sidebar__menu-text">
+                <span className="cz-sidebar__menu-name">打开文件夹…</span>
+              </span>
+            </button>
+          </div>
+        </>
+      )}
     </>
   );
 }

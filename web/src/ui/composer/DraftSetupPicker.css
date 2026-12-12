@@ -11,15 +11,36 @@
 .cz-draft-setup__menu { width: min(360px, calc(100vw - 2 * var(--sp-4))); }
 /* 三段都在一个面板里，工作空间列表让出高度给引擎和账号段 */
 .cz-draft-setup__menu .cz-sidebar__menu-list { max-height: min(200px, calc(var(--center-h, 100dvh) - var(--composer-h, 120px) - 220px)); }
-.cz-draft-setup__label {
-  padding: var(--sp-1) var(--sp-2) 2px;
-  font-size: var(--fs-xs);
-  color: var(--text-3);
+.cz-draft-setup__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  min-height: 28px;
+  padding: 0 var(--sp-1) 0 var(--sp-2);
 }
+.cz-draft-setup__label { font-size: var(--fs-xs); color: var(--text-3); }
+/* 段标题右侧的小操作（打开文件夹）：文字按钮，热区撑到 28px 高 */
+.cz-draft-setup__head-act {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  height: 28px;
+  padding: 0 var(--sp-2);
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  cursor: pointer;
+}
+.cz-draft-setup__head-act:hover,
+.cz-draft-setup__head-act:focus-visible { background: var(--bg-hover); color: var(--text); }
 .cz-draft-setup__seg { display: flex; width: calc(100% - 2 * var(--sp-2)); margin: 2px var(--sp-2) var(--sp-1); }
 .cz-draft-setup__seg .ui-seg__item { flex: 1 1 0; }
 /* 账号行没有悬停操作按钮，不用给它们让位 */
 .cz-draft-setup__acct .cz-sidebar__menu-main,
 .cz-draft-setup__acct:hover .cz-sidebar__menu-main,
 .cz-draft-setup__acct:focus-within .cz-sidebar__menu-main { padding-right: var(--sp-2); }
+.cz-draft-setup__acct .cz-sidebar__menu-main:disabled { cursor: default; }
 .cz-draft-setup__acct .cz-draft-acct__clear { align-self: center; width: 32px; height: 32px; margin-right: 2px; }

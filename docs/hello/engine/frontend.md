@@ -21,6 +21,7 @@ paths:
 
 ## 踩坑
 
+- 手机端合并选择器切换引擎时面板跳动、模型名闪「选择模型」→ 新引擎账号列表（useSessionAccount draftAccounts 依赖 list）和草稿模型（changeDraftEngine 先清空、useDraftModelMemory 再补）都要隔一两帧才到 → 账号段按 draftAccountsLoading 占位，账号行与 ModelMenu 触发按钮用 web/src/ui/menus/useHeldValue.ts 短暂沿用旧显示。
 - 快速换号后显示旧模型 → 异步返回顺序与选择顺序不同 → 11ddcdb5 用请求序号和账号双重校验（useEngineData.ts:41、useEngineData.ts:52）。
 
 ## 关键变更

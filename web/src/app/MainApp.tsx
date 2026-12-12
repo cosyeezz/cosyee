@@ -3659,6 +3659,7 @@ export function MainApp() {
                   value: draftAcct && draftAcct.id === sel.id ? draftAcct.account : null,
                   onChange: pickDraftAccount,
                 } : undefined}
+                accountLoading={!!sel && acctUi.draftAccountsLoading}
               />
             ) : (
             <>

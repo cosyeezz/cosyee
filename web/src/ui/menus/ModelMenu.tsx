@@ -3,6 +3,7 @@ import { memo, useRef, useState } from 'react';
 import type { ApiModelMap, CliModel, SessionConfig } from '@cosyee/shared';
 import { menuModelLabel } from '@cosyee/shared';
 import { Menu } from './Menu';
+import { useHeldValue } from './useHeldValue';
 import { type ModelMenuCtx, buildModelMenu, effortSummary, modelHotkeys, modelSummary } from './modelMenuItems';
 import './ModelMenu.css';
 
@@ -37,7 +38,10 @@ export const ModelMenu = memo(function ModelMenu({ config, onChange, disabled, u
         }
       : undefined,
   };
-  const effort = effortSummary(config, ctx);
+  const liveModel = menuModelLabel(config.model, modelList, modelMap) || config.model;
+  // 新会话切换引擎时模型先被清空、隔一两帧才由记忆补上：期间沿用上一份显示，不闪「选择模型」
+  const shown = useHeldValue(liveModel ? { model: liveModel, effort: effortSummary(config, ctx) } : null);
+  const effort = shown ? shown.effort : effortSummary(config, ctx);
   return (
     <>
       <button
@@ -52,7 +56,7 @@ export const ModelMenu = memo(function ModelMenu({ config, onChange, disabled, u
         onMouseDown={(e) => e.preventDefault()}
         onClick={() => setOpen((v) => !v)}
       >
-        <span className="cz-menu__trigger-model">{menuModelLabel(config.model, modelList, modelMap) || config.model || '选择模型'}</span>
+        <span className="cz-menu__trigger-model">{shown?.model || '选择模型'}</span>
         {effort && <span className="cz-menu__trigger-sub">{effort}</span>}
         {config.ultracode && <span className="cz-menu__trigger-sub">Ultracode</span>}
       </button>

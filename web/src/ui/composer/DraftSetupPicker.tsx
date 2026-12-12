@@ -7,6 +7,7 @@ import { SegmentedControl } from '../kit/SegmentedControl';
 import { WorkspaceMenuBody, type WorkspaceMenuProps } from '../sidebar/WorkspaceMenu';
 import { samePath } from '../sidebar/sidebarUtil';
 import { useDismiss } from '../sidebar/useDismiss';
+import { useHeldValue } from '../menus/useHeldValue';
 import { DraftAccountDialog, type DraftAccountMenu } from './DraftAccountPicker';
 import { ENGINE_ITEMS } from './DraftEnginePicker';
 import './DraftSetupPicker.css';
@@ -17,9 +18,11 @@ export interface DraftSetupPickerProps {
   workspace: WorkspaceMenuProps;
   /** 没有可选账号时不传，面板里不出现「账号」段 */
   account?: { menu: DraftAccountMenu; value: string | null; onChange: (account: string | null) => void };
+  /** 账号列表还在读取（刚切换引擎）：账号段先占位，避免面板高度跳动 */
+  accountLoading?: boolean;
 }
 
-export function DraftSetupPicker({ engine, onEngineChange, workspace, account }: DraftSetupPickerProps) {
+export function DraftSetupPicker({ engine, onEngineChange, workspace, account, accountLoading = false }: DraftSetupPickerProps) {
   const [open, setOpen] = useState(false);
   const [acctOpen, setAcctOpen] = useState(false);
   const wrapRef = useRef<HTMLDivElement>(null);
@@ -29,6 +32,11 @@ export function DraftSetupPicker({ engine, onEngineChange, workspace, account }:
   const engineLabel = ENGINE_ITEMS.find((i) => i.value === engine)?.label ?? engine;
   const ws = workspace.workspaces.find((w) => samePath(w.path, workspace.currentWorkspace)) ?? null;
   const picked = account?.value ? account.menu.targets.find((t) => t.id === account.value) ?? null : null;
+  // 刚切换引擎时账号列表要隔一两帧才到：沿用上一份账号行文字，只换一次，不闪「读取中」
+  const acctRow = useHeldValue(account ? {
+    name: picked?.label ?? account.menu.defaultLabel,
+    sub: picked ? '已固定到本会话，点按更换' : '默认，点按选择并固定',
+  } : null);
 
   return (
     <div className="cz-draft-setup" ref={wrapRef}>
@@ -48,7 +56,16 @@ export function DraftSetupPicker({ engine, onEngineChange, workspace, account }:
 
       {open && (
         <div className="cz-sidebar__menu cz-sidebar__menu--above cz-draft-setup__menu" role="group" aria-label="新会话设置">
-          <div className="cz-draft-setup__label">主代理</div>
+          <div className="cz-draft-setup__head">
+            <span className="cz-draft-setup__label">工作空间</span>
+            <button type="button" className="cz-draft-setup__head-act" onClick={() => { close(); workspace.onOpenFolder(); }}>
+              <Icon name="folder-open" size={14} />
+              <span>打开文件夹</span>
+            </button>
+          </div>
+          <WorkspaceMenuBody {...workspace} onDone={close} openFolderRow={false} />
+          <div className="cz-sidebar__menu-sep" />
+          <div className="cz-draft-setup__head"><span className="cz-draft-setup__label">主代理</span></div>
           <SegmentedControl
             size="sm"
             aria-label="会话引擎"
@@ -57,30 +74,27 @@ export function DraftSetupPicker({ engine, onEngineChange, workspace, account }:
             value={engine}
             onChange={onEngineChange}
           />
-          <div className="cz-sidebar__menu-sep" />
-          <div className="cz-draft-setup__label">工作空间</div>
-          <WorkspaceMenuBody {...workspace} onDone={close} />
-          {account && (
+          {(account || accountLoading) && (
             <>
               <div className="cz-sidebar__menu-sep" />
-              <div className="cz-draft-setup__label">账号</div>
+              <div className="cz-draft-setup__head"><span className="cz-draft-setup__label">账号</span></div>
               <div className="cz-sidebar__menu-item cz-draft-setup__acct">
                 <button
                   type="button"
                   className="cz-sidebar__menu-main"
                   aria-haspopup="dialog"
-                  onClick={() => { account.menu.onOpen(); setOpen(false); setAcctOpen(true); }}
+                  disabled={!account}
+                  onClick={() => { if (!account) return; account.menu.onOpen(); setOpen(false); setAcctOpen(true); }}
                 >
                   <span className="cz-sidebar__menu-icon"><Icon name="users" size={16} /></span>
                   <span className="cz-sidebar__menu-text">
-                    <span className="cz-sidebar__menu-name">{picked?.label ?? account.menu.defaultLabel}</span>
-                    <span className="cz-sidebar__menu-path">{picked ? '已固定到本会话，点按更换' : '默认，点按选择并固定'}</span>
+                    <span className="cz-sidebar__menu-name">{acctRow?.name ?? '读取账号…'}</span>
+                    <span className="cz-sidebar__menu-path">{acctRow?.sub ?? '切换主代理后重新读取'}</span>
                   </span>
-                  <Icon name="chevron-right" size={14} />
                 </button>
-                {picked && (
+                {account && picked && (
                   <button type="button" className="cz-draft-acct__clear" title="不固定账号，改回默认" aria-label="不固定账号" onClick={() => account.onChange(null)}>
-                    <Icon name="close" size={12} />
+                    <Icon name="close" size={14} />
                   </button>
                 )}
               </div>
