@@ -4,25 +4,34 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
-import { once } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 import { createAgyEngine, type AgyEngine } from './index.js';
 import { ensureAgyToolGuard } from '../../accounts/agy-env.js';
 import { TranscriptStore } from '../kit/transcript.js';
 import { engineRpc } from '../kit/mcpBridge.js';
+import type { TurnEndInfo } from '../../claude/runner.js';
 import type { Json } from '../../transcript.js';
 
 const config = { model: 'gemini-4-hydrogen-low', effort: 'low' as const };
 let root: string;
 let engine: AgyEngine;
+let lifecycle: EventEmitter;
 const rows = (file = path.join(root, 'wire')): Json[] =>
   readFileSync(file, 'utf8').trim().split('\n').map(line => JSON.parse(line));
 
 function setup(nativeId?: string) {
   root = mkdtempSync(path.join(tmpdir(), 'agy-main-'));
   vi.stubEnv('COSYEE_HOME', root);
+  const signals = lifecycle = new EventEmitter();
   const hooks = {
-    onEvent: vi.fn(), onTurnEnd: vi.fn(), onStatus: vi.fn(), onExit: vi.fn(),
-    onStopped: vi.fn(), onSettings: vi.fn(),
+    onEvent: vi.fn((event: unknown) => {
+      if ((event as Json).event?.delta?.text === 'second') signals.emit('second');
+    }),
+    onTurnEnd: vi.fn((_info?: TurnEndInfo) => { signals.emit('turnEnd'); }),
+    onStatus: vi.fn(), onExit: vi.fn(() => { signals.emit('exit'); }),
+    onStopped: vi.fn(), onSettings: vi.fn(() => { signals.emit('settings'); }),
+    onPhase(phase: string) { if (phase === 'tool-running') signals.emit('tool'); },
+    onPrompts(items: { kind: string }[]) { if (items[0]?.kind === 'question') signals.emit('question'); },
   };
   const onNativeId = vi.fn();
   engine = createAgyEngine({
@@ -33,19 +42,26 @@ function setup(nativeId?: string) {
     accountDir: path.join(root, 'acc'), nativeId, onNativeId,
     reminders: () => [{ id: 'note', text: 'once' }],
   });
-  const events = () => hooks.onEvent.mock.calls.map(([e]) => e);
-  const done = async () => {
-    await vi.waitFor(() => expect(hooks.onTurnEnd).toHaveBeenCalledOnce());
+  const events = () => hooks.onEvent.mock.calls.map(([e]) => e as Json);
+  const done = async (turn = 1) => {
+    if (hooks.onTurnEnd.mock.calls.length < turn) await once(signals, 'turnEnd');
+    expect(hooks.onTurnEnd).toHaveBeenCalledTimes(turn);
     expect(hooks.onExit.mock.calls, JSON.stringify(hooks.onStatus.mock.calls)).toHaveLength(0);
   };
   return { ...hooks, onNativeId, events, done, file: new TranscriptStore('local', root).file };
 }
 
 afterEach(async () => {
-  engine.killSync();
-  await vi.waitFor(() => expect(engine.exited).toBe(true));
-  vi.unstubAllEnvs();
-  rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  try {
+    if (!engine.exited) {
+      const exited = once(lifecycle, 'exit');
+      engine.killSync();
+      await exited;
+    }
+  } finally {
+    vi.unstubAllEnvs();
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
 });
 
 it.each([undefined, 'native'])('streams and persists with native id %s', async native => {
@@ -66,8 +82,8 @@ it.each([undefined, 'native'])('streams and persists with native id %s', async n
   expect(f.events().at(-1)).toMatchObject({ type: 'result', result: 'answer', modelUsage: {
     [config.model]: { inputTokens: 17, outputTokens: 3, contextWindow: 1000 },
   } });
-  await vi.waitFor(() => expect(JSON.stringify(rows(f.file))).toContain('answer'));
   const history = rows(f.file);
+  expect(JSON.stringify(history)).toContain('answer');
   expect(history[0].uuid).toBe('user');
   expect(JSON.stringify(history)).not.toContain('discard replay');
   expect(history.flatMap(e => e.message.content)).toEqual(expect.arrayContaining([
@@ -79,18 +95,25 @@ it.each([undefined, 'native'])('streams and persists with native id %s', async n
 
 it('waits for the last tool after both steer responses', async () => {
   const f = setup();
+  const second = once(lifecycle, 'second');
   engine.send('long', config);
   engine.send('steer', config, 'next', 'next');
-  await vi.waitFor(() => expect(JSON.stringify(f.events())).toContain('second'));
+  await second;
+  // 同一 ACP 管道上的应答保证两条 prompt 响应都已读到，再放行最后一个工具。
+  const proc = engine['proc']!;
+  await proc.call('test/barrier', {});
   expect(f.onTurnEnd).not.toHaveBeenCalled();
+  await proc.call('test/finishTool', {});
   await f.done();
   expect(f.events().filter(e => e.type === 'result')).toHaveLength(1);
 });
 
 it('cancels active tools', async () => {
   const f = setup();
+  const tool = once(lifecycle, 'tool');
   engine.send('long', config);
-  await vi.waitFor(() => expect(engine.phase).toBe('tool-running'));
+  await tool;
+  expect(engine.phase).toBe('tool-running');
   engine.interrupt();
   await f.done();
   expect(rows().at(-1)?.method).toBe('session/cancel');
@@ -106,8 +129,10 @@ it('selects allow_once in auto', async () => {
 
 it.each([true, false])('elicitation answer %s', async accept => {
   const f = setup();
+  const question = once(lifecycle, 'question');
   engine.send('ask', config);
-  await vi.waitFor(() => expect(engine.promptItems()[0]?.kind).toBe('question'));
+  await question;
+  expect(engine.promptItems()[0]?.kind).toBe('question');
   engine.reply(engine.promptItems()[0].id, accept ? { kind: 'answer', answers: { 'Which?': 'Second' } } : { kind: 'skip' });
   await f.done();
   expect(rows().at(-1)?.result).toEqual(accept ? { action: 'accept', content: { pick: 'b' } } : { action: 'decline' });
@@ -128,7 +153,10 @@ it('reloads an idle crashed process without replaying the user prompt', async ()
   const f = setup();
   engine.send('disconnect', config);
   await f.done();
-  await vi.waitFor(() => expect(rows().filter(m => m.method === 'session/load')).toHaveLength(1), { timeout: 3000 });
+  const reloaded = once(lifecycle, 'settings');
+  engine['proc']!.write({ method: 'test/disconnect' });
+  await reloaded;
+  expect(rows().filter(m => m.method === 'session/load')).toHaveLength(1);
   expect(rows().filter(m => m.method === 'session/prompt')).toHaveLength(1);
   expect(f.onNativeId).toHaveBeenCalledOnce();
 });
@@ -141,8 +169,8 @@ it('sends image blocks, forks the whole session and emits a compact boundary', a
   expect(rows().at(-1)?.params.prompt[1]).toEqual({ type: 'image', data: 'aW1hZ2U=', mimeType: 'image/png' });
   expect(await engine.fork()).toBe('forked');
   engine.send('/compact', config);
-  await vi.waitFor(() => expect(f.onTurnEnd).toHaveBeenCalledTimes(2));
-  expect(f.onTurnEnd.mock.calls[1][0].compactedInTurn).toBe(true);
+  await f.done(2);
+  expect(f.onTurnEnd.mock.calls[1][0]?.compactedInTurn).toBe(true);
   expect(rows(f.file).at(-1)?.subtype).toBe('compact_boundary');
 });
 
@@ -158,7 +186,7 @@ it('returns the plan card immediately and sets auto before the hidden follow-up'
   const [card] = engine.promptItems();
   expect(card.kind).toBe('plan');
   expect(engine.reply(card.id, { kind: 'approve' })).toBe(true);
-  await vi.waitFor(() => expect(f.onTurnEnd).toHaveBeenCalledTimes(2));
+  await f.done(2);
   expect(rows().at(-2)?.params.modeId).toBe('auto');
   expect(rows().at(-1)?.params.prompt[0].text).toContain('User confirmation result');
   expect(rows(f.file).some(m => m.isMeta && m.message.content.includes('User confirmation result'))).toBe(true);

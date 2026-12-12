@@ -1,3 +1,4 @@
+import { EventEmitter, once } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -11,16 +12,29 @@ const config = { model: 'test/one', effort: 'low' } as const;
 let cwd: string;
 let engine: PiEngine;
 let events: Json[];
+let lifecycle: EventEmitter;
 const stopped = vi.fn();
 const ended = vi.fn();
 const native = vi.fn();
 
 function make(isNew = true) {
+  const signals = lifecycle = new EventEmitter();
   return createPiEngine({
     sessionId: 'pi-test', cwd, config, isNew,
     extraEnv: () => ({ COSYEE_BROWSER_CALLER: 'test' }),
-    hooks: { onEvent: e => events.push(e as Json), onTurnEnd: ended, onStopped: stopped,
-      onStatus: vi.fn(), onSettings: vi.fn(), onExit: vi.fn() },
+    hooks: {
+      onEvent(e) {
+        events.push(e as Json);
+        if ((e as Json).subtype === 'init') signals.emit('init');
+      },
+      onTurnEnd(info) {
+        ended(info);
+        signals.emit('turnEnd');
+      },
+      onPrompts(items) { if (items[0]?.kind === 'plan') signals.emit('plan'); },
+      onStopped: stopped, onStatus: vi.fn(), onSettings: vi.fn(),
+      onExit() { signals.emit('exit'); },
+    },
   }, {
     piPath: fileURLToPath(new URL('./fake-pi.mjs', import.meta.url)),
     accountDir: path.join(cwd, 'agent'), sessionFile: path.join(cwd, 'session.jsonl'), onNativeId: native,
@@ -36,22 +50,32 @@ beforeEach(() => {
 });
 
 async function close() {
+  if (engine.exited) return;
+  const exited = once(lifecycle, 'exit');
   engine.shutdown();
-  await vi.waitFor(() => expect(engine.exited).toBe(true));
+  await exited;
+  expect(engine.exited).toBe(true);
 }
 
 afterEach(async () => {
-  await close();
-  vi.unstubAllEnvs();
-  fs.rmSync(cwd, { recursive: true, force: true });
+  try {
+    await close();
+  } finally {
+    vi.unstubAllEnvs();
+    fs.rmSync(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
 });
 
 function read(file = path.join(cwd, 'rpc.jsonl')): Json[] {
   return fs.readFileSync(file, 'utf8').trim().split('\n').map(line => JSON.parse(line));
 }
 
-const idle = () => vi.waitFor(() => expect(engine.status).toBe('idle'), { timeout: 4000 });
-const ready = () => vi.waitFor(() => expect(events.some(e => e.subtype === 'init')).toBe(true), { timeout: 4000 });
+async function idle() {
+  if (engine.status !== 'idle') await once(lifecycle, 'turnEnd');
+  expect(engine.status).toBe('idle');
+  // agent_settled 先于最后几条异步写盘。与 PiEngine.rewind 一样等待当前 writer 的队列。
+  await engine['store'].append({});
+}
 
 it('启动、图片、隐藏提示、流式思考和工具、续接', async () => {
   fs.writeFileSync(path.join(cwd, 'CLAUDE.md'), 'local rule');
@@ -67,7 +91,7 @@ it('启动、图片、隐藏提示、流式思考和工具、续接', async () =
   expect(events.some(e => e.type === 'tool_progress')).toBe(true);
   expect(events.filter(e => e.type === 'assistant').map(e => e.message.content[0].type)).toEqual(['thinking', 'text', 'tool_use']);
   const file = new TranscriptStore(engine.sessionId, cwd).file;
-  await vi.waitFor(() => expect(read(file).at(-1)?.message.content[0].type).toBe('tool_result'));
+  expect(read(file).at(-1)?.message.content[0].type).toBe('tool_result');
   expect(read(file).find(r => r.uuid === 'first')).toBeDefined();
   await close();
   engine = make(false);
@@ -76,8 +100,9 @@ it('启动、图片、隐藏提示、流式思考和工具、续接', async () =
 });
 
 it('运行中换模型、仅变化时设置思考档、插话与排队', async () => {
+  const ready = once(lifecycle, 'init');
   engine.send('hold', config);
-  await ready();
+  await ready;
   const next = { ...config, model: 'test/two' };
   engine.setConfig(next);
   const high = { ...next, effort: 'high' } as const;
@@ -91,8 +116,9 @@ it('运行中换模型、仅变化时设置思考档、插话与排队', async (
 });
 
 it('打断走 abort', async () => {
+  const ready = once(lifecycle, 'init');
   engine.send('hold', config);
-  await ready();
+  await ready;
   engine.interrupt();
   await idle();
   expect(read().at(-1)?.type).toBe('abort');
@@ -102,8 +128,10 @@ it('打断走 abort', async () => {
 it('扩展代理工具并阻塞等待方案批准，计划模式拒绝写入', async () => {
   const info = await engine.initInfo();
   expect(info.tools).toEqual(expect.arrayContaining(['Skill', 'AskUserQuestion', 'EnterPlanMode', 'ExitPlanMode']));
+  const plan = once(lifecycle, 'plan');
   engine.send('plan', config);
-  await vi.waitFor(() => expect(engine.promptItems()[0]?.kind).toBe('plan'));
+  await plan;
+  expect(engine.promptItems()[0]?.kind).toBe('plan');
   expect(engine.config.permissionMode).toBe('plan');
   expect(read().find(r => r.msg)?.options.deliverAs).toBe('steer');
   expect(read().filter(r => r.toolName).map(r => r.blocked)).toEqual([true, true, false, true]);

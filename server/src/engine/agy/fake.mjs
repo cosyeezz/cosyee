@@ -12,7 +12,11 @@ appendFileSync('wire', JSON.stringify({ argv: process.argv.slice(2), hook: proce
 for await (const line of createInterface({ input: process.stdin })) {
   const { method, id, params, result } = JSON.parse(line);
   appendFileSync('wire', line + '\n');
-  if (!method) {
+  if (method === 'test/disconnect') process.exit(1);
+  if (method === 'test/finishTool') {
+    update('tool_call_update', { toolCallId: 'long', status: 'completed' });
+    send({ id, result: {} });
+  } else if (!method) {
     chunk(JSON.stringify(result));
     end(waiting);
   } else if (method === 'session/load') {
@@ -31,7 +35,6 @@ for await (const line of createInterface({ input: process.stdin })) {
       end(waiting);
       chunk('second');
       end(id);
-      setTimeout(() => update('tool_call_update', { toolCallId: 'long', status: 'completed' }), 200);
     } else if (text === 'permission') {
       waiting = id;
       send({ id: 'perm', method: 'session/request_permission', params: {
@@ -54,7 +57,6 @@ for await (const line of createInterface({ input: process.stdin })) {
         update('usage_update', { used: 20, size: 1000 });
       }
       end(id);
-      if (text === 'disconnect') setTimeout(() => process.exit(1), 150);
     }
   }
 }
