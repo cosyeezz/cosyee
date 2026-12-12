@@ -17,6 +17,9 @@ import { registerBrowserCaller, unregisterBrowserCaller } from './browser/caller
 import { createLoginStates } from './browser/loginState.js';
 import { type Command, revealFileCommand } from './reveal.js';
 import { type RunningServer, startServer } from './server.js';
+import { VaultCardStore } from './vault/cards.js';
+import { abortSessionSecretWaiters, vaultTools } from './vault/mcp.js';
+import { BUILTIN_TYPES } from './vault/types.js';
 import { HttpError } from './workspaces.js';
 import { CodexBackend } from './delegate/codexAppServer.js';
 import { parseCodexModels } from './delegate/codexEvents.js';
@@ -1505,4 +1508,50 @@ describe('GET /api/sessions/:id/history 会话文件还没写出来', () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+});
+
+it('备忘录卡片回复要求同源界面解锁并核对会话', async () => {
+  const vaultCards = new VaultCardStore(tmp);
+  const item = {
+    id: 'item', title: '登录', tags: [], types: ['login'], note: '', params: {},
+    ui: { source: 'manual', pendingSecrets: ['login.password'] },
+  };
+  const vault = {
+    listTypes: () => BUILTIN_TYPES, getItem: () => item, listItems: () => [item], putItem: vi.fn(() => item),
+    unlockStatus: (token: string) => ({ masterSet: true, unlocked: token === 'open' }),
+  };
+  const tools = vaultTools({ vault, cards: vaultCards, immediate: false, sessionId: 'chat', currentTurnUserId: () => 'turn' });
+  const request = tools.find(t => t.def.name === 'vault_request_secret')!;
+  const pending = request.call({ id: item.id, keys: ['login.password'] }, { toolUseId: undefined });
+  const card = vaultCards.list('chat')[0]!;
+  let port = 0;
+  const handler = createHandler({
+    port: () => port, agentToken: 'agent',
+    vault, manager: { vaultCards },
+  } as unknown as HttpDeps);
+  const server = http.createServer(handler);
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  port = (server.address() as { port: number }).port;
+  const values = { 'login.password': 'form-only' };
+  const post = (headers: Record<string, string>, sessionId = 'chat') =>
+    fetch('http://127.0.0.1:' + port + '/api/vault/secret-requests/' + card.id + '/reply?sessionId=' + sessionId, {
+      method: 'POST', headers: { 'sec-fetch-site': 'same-origin', ...headers }, body: JSON.stringify({ values }),
+    });
+  try {
+    const locked = await post({});
+    expect(locked.status).toBe(403);
+    expect(await locked.json()).toMatchObject({ code: 'vault_locked' });
+    const unlocked = { 'x-cosyee-vault-unlock': 'open' };
+    expect((await post({ ...unlocked, 'x-cosyee-agent-token': 'agent' })).status).toBe(403);
+    expect((await post(unlocked, 'other')).status).toBe(404);
+    expect(vault.putItem).not.toHaveBeenCalled();
+    expect(await (await post(unlocked)).json()).toEqual({ ok: true });
+    expect(vault.putItem).toHaveBeenCalledWith(item.id, {}, { secrets: values });
+    expect(JSON.stringify(await pending)).not.toContain('form-only');
+    expect(vaultCards.list('chat')[0]?.state).toBe('done');
+  } finally {
+    abortSessionSecretWaiters('chat');
+    vaultCards.flush();
+    server.close();
+  }
 });

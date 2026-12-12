@@ -19,6 +19,7 @@ import { TranscriptStore } from '../kit/transcript.js';
 import { Acp, elicit } from './acp.js';
 import { bridge } from './bridge.js';
 import { denyNative, MainHooks } from './hookCli.js';
+import { takeImmediateResults } from '../../vault/mcp.js';
 import { promptBlocks, Turn, type UsageSink } from './turn.js';
 
 export interface AgyExtra {
@@ -274,6 +275,10 @@ export class AgyEngine extends EngineCore implements MainEngine {
         this.local!.streak.reset();
         this.emit({ type: 'turnStart', model: this.config.model, skills: this.mcp!.names });
         if (turn.compact) this.emit({ type: 'compactStart', trigger: 'manual' });
+      }
+      if (!d.steer && !d.injected && !turn.compact) {
+        const results = takeImmediateResults(this.sessionId);
+        if (results.length) blocks.unshift({ type: 'text', text: 'vault_request_secret 结果 ' + JSON.stringify(results) });
       }
       this.queuedNotes.push(...d.notes);
       this.persistMessage(d.injected ? this.history.inject(text) : this.history.user(text, d.id));

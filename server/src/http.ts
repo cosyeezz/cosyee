@@ -61,7 +61,9 @@ import { TranslateInputError, type TranslateService } from './translate/service.
 import { MAX_STT_SECONDS, SpeechNotReady } from './speech/index.js';
 import type { Trash } from './trash.js';
 import { TWOFA_IMPORT_BODY_LIMIT, TwoFaConflictError, type TwoFaService } from './twofa/index.js';
-import { assertVaultSessionOnly, handleVaultRoute, type AuthedRequest, type VaultService } from './vault/index.js';
+import { handleVaultAiRoute } from './vault/aiRoutes.js';
+import { resolveSecretRequest } from './vault/mcp.js';
+import { assertVaultSessionOnly, assertVaultUnlocked, VaultLockedError, handleVaultRoute, type AuthedRequest, type VaultService } from './vault/index.js';
 import { VideoFailure, type FrameMode, type InspectOptions, type VideoApi, type ZoomRequest } from './video/api.js';
 import type { PlatformGate } from './video/gate.js';
 import { ACCOUNT_ID_RE, ROUTE_ACCOUNT_RE, type StateStore, type Workspaces } from './workspaces.js';
@@ -187,6 +189,7 @@ export interface HttpDeps {
   twoFa?: TwoFaService;
   /** 通用加密存储 vault（见 vault/）；不传则 /api/vault 接口 404 */
   vault?: VaultService;
+  vaultAi?: import('./vault/ai.js').VaultAi;
   /** 邮件聚合只读服务（见 mail/）；不传则 /api/mail 接口 404 */
   mail?: MailService;
   /** 工具箱测试地址服务（见 address/）；不传则 /api/address 接口 404 */
@@ -797,7 +800,7 @@ export function createHandler(deps: HttpDeps) {
     }
     let m: RegExpExecArray | null;
     if (method === 'POST' && (m = /^\/api\/mail\/accounts\/([^/]+)\/reveal$/.exec(p))) {
-      assertVaultSessionOnly(req as AuthedRequest);
+      assertVaultSessionOnly(req as AuthedRequest, deps.vault);
       const id = decodeURIComponent(m[1]!);
       const body = await readJson(req);
       const field = body.field;
@@ -809,7 +812,7 @@ export function createHandler(deps: HttpDeps) {
       return sendJson(res, 200, { value });
     }
     if (method === 'POST' && (m = /^\/api\/mail\/accounts\/([^/]+)\/fill$/.exec(p))) {
-      assertVaultSessionOnly(req as AuthedRequest);
+      assertVaultSessionOnly(req as AuthedRequest, deps.vault);
       const id = decodeURIComponent(m[1]!);
       const body = await readJson(req);
       const field = body.field;
@@ -1777,6 +1780,10 @@ export function createHandler(deps: HttpDeps) {
     if (!twoFa) throw new HttpError(404, '未找到');
     try {
       let m: RegExpExecArray | null;
+      if (p === '/api/2fa/data' || p.startsWith('/api/2fa/import') ||
+          p === '/api/2fa/entries' || /^\/api\/2fa\/entries\/[^/]+$/.test(p)) {
+        assertVaultUnlocked(req, deps.vault);
+      }
       if (method === 'GET' && p === '/api/2fa/data') return sendJson(res, 200, twoFa.getData());
       if (method === 'GET' && p === '/api/2fa/status') return sendJson(res, 200, { sync: twoFa.getSyncStatus() });
       if (method === 'POST' && p === '/api/2fa/sync') return sendJson(res, 200, { sync: await twoFa.syncNow() });
@@ -1793,7 +1800,7 @@ export function createHandler(deps: HttpDeps) {
         return sendJson(res, 200, { entry: twoFa.createEntry(await readJson(req)) });
       }
       if (method === 'GET' && (m = /^\/api\/2fa\/entries\/([^/]+)\/code$/.exec(p))) {
-        assertVaultSessionOnly(req as AuthedRequest);
+        assertVaultSessionOnly(req as AuthedRequest, deps.vault);
         const id = decodeURIComponent(m[1]!);
         return sendJson(res, 200, twoFa.getCode(id));
       }
@@ -1853,6 +1860,7 @@ export function createHandler(deps: HttpDeps) {
       }
     } catch (e) {
       if (e instanceof TwoFaConflictError) {
+        assertVaultUnlocked(req, deps.vault);
         return sendJson(res, 409, { error: 'conflict', current: e.current });
       }
       throw e;
@@ -3529,6 +3537,30 @@ export function createHandler(deps: HttpDeps) {
     if (deps.browser && (p === '/api/browser' || p.startsWith('/api/browser/'))) return browserRoutes(req, res, method, p, deps.browser);
     if (p === '/api/2fa' || p.startsWith('/api/2fa/')) return twoFaRoutes(req, res, method, p, q);
     if (p === '/api/vault' || p.startsWith('/api/vault/')) {
+      if (deps.vaultAi && await handleVaultAiRoute(req, res, url, {
+        vaultAi: deps.vaultAi,
+        assertSession: req => assertVaultSessionOnly(req as AuthedRequest, deps.vault),
+      })) return;
+      const reply = /^\/api\/vault\/secret-requests\/([^/]+)\/reply$/.exec(p);
+      if (method === 'POST' && reply) {
+        if (!deps.vault) throw new HttpError(404, '未找到');
+        assertVaultSessionOnly(req as AuthedRequest, deps.vault);
+        const sessionId = q.get('sessionId');
+        if (!sessionId) throw new HttpError(400, '缺少 sessionId');
+        const cardId = reply[1]!;
+        if (!deps.manager.vaultCards?.list(sessionId).some(card =>
+          card.id === cardId && card.kind === 'secret' && card.state === 'pending')) {
+          throw new HttpError(404, '未找到待填卡片');
+        }
+        const { values } = await readJson(req);
+        if (values !== null && (typeof values !== 'object' || Array.isArray(values) ||
+            Object.values(values).some(value => typeof value !== 'string'))) {
+          throw new HttpError(400, '无效的填写内容');
+        }
+        const result = await resolveSecretRequest(cardId, values as Record<string, string> | null);
+        if (!result.ok) throw new HttpError(409, '未能保存，请检查待填字段或刷新卡片');
+        return sendJson(res, 200, result);
+      }
       return handleVaultRoute(req, res, method, p, q, deps.vault, { readJson, sendJson });
     }
     if (p === '/api/mail' || p.startsWith('/api/mail/')) return mailRoutes(req, res, method, p, q);
@@ -4586,7 +4618,7 @@ export function createHandler(deps: HttpDeps) {
     } catch (e) {
       const status = e instanceof HttpError ? e.status : 500;
       const message = e instanceof Error ? e.message : String(e);
-      if (!res.headersSent) sendJson(res, status, { error: message });
+      if (!res.headersSent) sendJson(res, status, { error: message, ...(e instanceof VaultLockedError ? { code: e.code } : {}) });
       else res.destroy();
     } finally {
       if (perfCfg.enabled) {

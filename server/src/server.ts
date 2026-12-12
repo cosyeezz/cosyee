@@ -130,6 +130,7 @@ import { routeFactory, TranslateService, type TranslateServiceOptions } from './
 import { TranslationStore } from './translate/store.js';
 import { resolvePiInfo } from './delegate/pi.js';
 import { Trash } from './trash.js';
+import { VaultAi } from './vault/ai.js';
 import { VaultService } from './vault/index.js';
 import { StopStore } from './stops.js';
 import { ToolProfiles } from './toolProfiles.js';
@@ -1492,6 +1493,8 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     file: path.join(opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), 'checkin.json'),
   });
   const vault = new VaultService({
+    getSettings: () => store.getVaultSettings(),
+    setSettings: patch => store.setVaultSettings(patch),
     dir: () => path.join(dataHome(), 'vault'),
     mailbox: collabMailbox,
     collabPeers,
@@ -1499,6 +1502,11 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   });
   // 代理订阅（含节点密码 / UUID）：vault 启用后改存 vault
   proxy.attachVault(vault);
+  manager.attachVault(vault);
+  const vaultAi = new VaultAi({
+    service: vault, getConfig: kind => vault.getSettings().ai[kind],
+    claudeDeps: claudeOneShotDeps, factory: makeTextFactory(acpMail), quota: delegateQuota,
+  });
   const scheduleDb = new SqliteSchedulerPersist(path.join(dataHome(), 'scheduler.sqlite'));
   scheduler.setPersist(scheduleDb);
   const scheduleService = new ScheduleService({
@@ -1889,6 +1897,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     tailnetApi: new TailnetApi(),
     twoFa,
     vault,
+    vaultAi,
     httpsUrl: opts.httpsUrl,
     tailnetDns: opts.tailnetDns,
   });
@@ -2150,6 +2159,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       await browser.close().catch(() => {});
       browser.dispose();
       manager.browserCards?.flush();
+      manager.vaultCards?.flush();
       browserWss.close();
       for (const ws of terminalWss.clients) ws.terminate();
       terminalWss.close();

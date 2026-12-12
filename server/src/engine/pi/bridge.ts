@@ -42,6 +42,7 @@ export class PiBridge {
         req.headers['sec-websocket-protocol'] === token && !req.headers.origin,
     });
     this.mcp = registerEngineMcp(init.sessionId, {
+      vaultDeps: init.vaultDeps,
       jobs, ctx: () => delegateContext(init, engine), host: engine, immediate: false, intentTools: true,
       skills: () => engine.skills(),
       profile: () => ({

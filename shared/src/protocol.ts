@@ -1165,6 +1165,21 @@ export interface BrowserStateMsg {
   picking?: boolean;
 }
 
+export interface VaultCard {
+  id: string;
+  turnUserId?: string;
+  kind: 'item' | 'secret';
+  itemId: string;
+  title: string;
+  tags: string[];
+  types: string[];
+  excerpt?: string;
+  action: 'saved' | 'found' | 'updated';
+  keys?: string[];
+  state?: 'pending' | 'done' | 'cancelled' | 'expired';
+  at: number;
+}
+
 /** 浏览器卡片状态：ai = AI 操作中；user = 已暂停、等用户操作；done = 已结束 */
 export type BrowserCardState = 'ai' | 'user' | 'done';
 
@@ -3383,6 +3398,7 @@ export type ServerMsg =
   | { t: 'delegates'; sessionId: string; jobs: DelegateJobInfo[] }
   /** 本会话的浏览器卡片（完整快照）。变化时广播；订阅时紧跟 delegates 发一次（没有也发空数组）。落盘，重启后仍在 */
   | { t: 'browser_cards'; sessionId: string; cards: BrowserCard[] }
+  | { t: 'vault_cards'; sessionId: string; cards: VaultCard[] }
   /** queue.cancel 的结果。ok=true 时 text 为被撤回消息的原文，前端填回输入框；ok=false 表示已开始执行或不存在 */
   | { t: 'queue.cancelled'; sessionId: string; id: string; ok: boolean; text?: string }
   /** rewind 的结果。ok=true 时 prefillText 为被回退消息的原文；失败时 error 为原因 */

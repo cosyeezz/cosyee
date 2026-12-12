@@ -37,6 +37,7 @@ beforeEach(() => {
   agyModels.mockReset().mockResolvedValue([]);
   codexModels.mockReset().mockResolvedValue([]);
   manager = new Manager({
+    browserCardDir: root,
     agyModels, codexModels,
     engines, dots, sessions: new Sessions(dots),
     engineAccount: (_engine: string, account = 'a') => ({ id: account, dir: path.join(root, account) }),
@@ -47,6 +48,21 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllEnvs();
   fs.rmSync(root, { recursive: true, force: true });
+});
+
+it('vault_cards 按会话广播并在重新订阅时补发快照', async () => {
+  const send = vi.fn();
+  await manager['subscribe']({ send } as never, id);
+  expect(send).toHaveBeenCalledWith({ t: 'vault_cards', sessionId: id, cards: [] });
+  const card = manager.vaultCards!.add(id, {
+    kind: 'item', action: 'saved', itemId: 'memo', title: '备忘录', tags: [], types: ['note'],
+  });
+  const snapshot = { t: 'vault_cards', sessionId: id, cards: [card] };
+  expect(send).toHaveBeenCalledWith(snapshot);
+  const reconnect = vi.fn();
+  await manager['subscribe']({ send: reconnect } as never, id);
+  expect(reconnect).toHaveBeenCalledWith(snapshot);
+  manager.vaultCards!.flush();
 });
 
 it.each(['claude', 'agy', 'pi', 'codex'] as const)('工厂按绑定创建 %s', engine => {

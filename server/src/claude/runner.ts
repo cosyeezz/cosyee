@@ -51,6 +51,7 @@ import {
   REQUEST_COMPACTION_TOOL,
   REQUEST_COMPACTION_TOOL_NAME,
 } from '../delegate/mcp.js';
+import { vaultTools } from '../vault/mcp.js';
 import { SESSION_SEND_TOOL, type SessionSendResult, sessionSendOkText } from '../collab/sessionMsg.js';
 import type { EvolveService } from '../evolve/service.js';
 import { currentEvolveWrapper } from '../evolve/skill.js';
@@ -185,6 +186,7 @@ export interface RunnerInit {
   /** 跨机协同会话的系统提示词（非跨机会话返回空串）；启动时读取一次 */
   peerPrompt?: () => string;
   /** session_send 工具回调：fromSessionId 是本会话；成功返回消息 id，校验失败返回错误文本 */
+  vaultDeps?: Omit<Parameters<typeof vaultTools>[0], 'sessionId' | 'immediate'>;
   sessionSend?: (fromSessionId: string, args: Record<string, unknown>) => Promise<SessionSendResult>;
   /** 用户消息写给 CLI 前的改写（附上句中引用的 skill 正文）；界面与排队列表仍用原文 */
   expandText?: (text: string) => string;
@@ -628,6 +630,7 @@ export class Runner implements MainEngine {
     this.rtkBin = init.rtkBin;
     this.cavemanLevel = init.cavemanLevel;
     this.peerPrompt = init.peerPrompt;
+    this.vaultDeps = init.vaultDeps;
     this.sessionSend = init.sessionSend;
     this.expandText = init.expandText;
     this.agentDefaults = init.agentDefaults;
@@ -739,6 +742,7 @@ export class Runner implements MainEngine {
   private readonly rtkBin?: () => string | null;
   private readonly cavemanLevel?: () => CavemanLevel | null;
   private readonly peerPrompt?: () => string;
+  private readonly vaultDeps?: RunnerInit['vaultDeps'];
   private readonly sessionSend?: RunnerInit['sessionSend'];
   private readonly sessionExists?: () => boolean;
   private _startPeerPrompt: string | null = null;
@@ -1254,6 +1258,7 @@ export class Runner implements MainEngine {
         };
       },
       extra: [
+        ...(this.vaultDeps ? vaultTools({ ...this.vaultDeps, sessionId: this.sessionId, immediate: false }) : []),
         {
           def: REQUEST_COMPACTION_TOOL,
           call: async (args, meta) => this.handleRequestCompaction(args ?? {}, meta),

@@ -1,3 +1,5 @@
+import { vaultTools } from '../../vault/mcp.js';
+import type { RunnerInit } from '../../claude/runner.js';
 import { bareToolName } from './toolNames.js';
 import { randomBytes } from 'node:crypto';
 import type { ToolProfile } from '@cosyee/shared';
@@ -13,6 +15,7 @@ export interface EngineMcpOptions extends Omit<ConstructorParameters<typeof Cosy
   gate?: (name: string, args: Json) => string | undefined;
   naming?: 'cc' | 'bare';
   profile: () => Pick<ToolProfile, 'disabledTools' | 'disabledAgents'>;
+  vaultDeps?: RunnerInit['vaultDeps'];
   host: KitCardHost;
   immediate: boolean;
   intentTools: boolean;
@@ -30,9 +33,10 @@ export function registerEngineMcp(sessionId: string, opts: EngineMcpOptions) {
   const skills = opts.skills ?? (() => ctx().agents);
   const kit = kitTools(opts.host, skills, opts.immediate)
     .filter((t) => opts.intentTools || t.def.name !== 'confirm_intent');
+  const vault = opts.vaultDeps ? vaultTools({ ...opts.vaultDeps, sessionId, immediate: opts.immediate }) : [];
   const handler = new CosyeeMcp({
     jobs: opts.jobs, ctx, agents: () => listAgents(ctx().agents),
-    extra: [...kit, ...(opts.extra ?? []).filter((t) => t.def.name !== 'confirm_intent')],
+    extra: [...kit, ...vault, ...(opts.extra ?? []).filter((t) => t.def.name !== 'confirm_intent')],
   });
   const token = randomBytes(32).toString('hex');
   sessions.get(sessionId)?.();

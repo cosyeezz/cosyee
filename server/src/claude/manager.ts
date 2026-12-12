@@ -42,6 +42,9 @@ import {
   planHandoffMessage,
   isLockedTool,
 } from '@cosyee/shared';
+import { VaultCardStore } from '../vault/cards.js';
+import { abortSessionSecretWaiters } from '../vault/mcp.js';
+import type { VaultService } from '../vault/index.js';
 import { BrowserCardStore } from '../browser/cards.js';
 import type { AppliedSettings, ClientMsg, Decision, HandoffChoice, HandoffPref, CliModel, ContextUsage, CosyeeUserEvent, DrainStateView, Effort, LedgerAccountKind, LedgerBackend, PeerOrigin, PendingPrompt, PlanStatus, PromptCountdownSettings, PromptReply, QueueItem, QueueMode, ReplySource, ServerMsg, SessionConfig, SkillDetail, SkillMode, SkillSaveResult, StopInfo, StopKind, VideoJobView, WaitingDetail } from '@cosyee/shared';
 import { readApiConfig, readEffectiveApiConfig } from '../accounts/api-config.js';
@@ -851,6 +854,13 @@ export class Manager {
   private readonly replacingRunner = new Map<string, Promise<void>>();
   readonly evolve: EvolveService | undefined;
 
+  readonly vaultCards?: VaultCardStore;
+  private vault?: VaultService;
+
+  attachVault(vault: VaultService) {
+    this.vault = vault;
+  }
+
   readonly browserCards?: BrowserCardStore;
 
   isSessionRunning(id: string): boolean {
@@ -861,6 +871,7 @@ export class Manager {
   interruptSession(id: string): boolean {
     if (!this.isSessionRunning(id)) return false;
     this.advisors.get(id)?.cancelRequest();
+    abortSessionSecretWaiters(id);
     this.runners.get(id)?.interrupt();
     return true;
   }
@@ -872,6 +883,8 @@ export class Manager {
 
   constructor(opts: ManagerOptions) {
     if (opts.browserCardDir) {
+      this.vaultCards = new VaultCardStore(opts.browserCardDir, (sessionId, cards) =>
+        this.emit(sessionId, { t: 'vault_cards', sessionId, cards }));
       this.browserCards = new BrowserCardStore(opts.browserCardDir, (sessionId, cards) =>
         this.emit(sessionId, { t: 'browser_cards', sessionId, cards }));
     }
@@ -1090,6 +1103,7 @@ export class Manager {
       const curToolUseId = curPhase === 'tool-running' ? r.phaseToolUseId : undefined;
       this.dots.markInflight(id, r.cwd, curPhase, curToolUseId);
       this.forcedDrainSessions.add(id);
+      abortSessionSecretWaiters(id);
       r.interrupt();
       r.setDraining(true, opts.reason);
       return { promise: Promise.resolve('forced'), cancel: () => {}, forceNow: () => {} };
@@ -1139,6 +1153,7 @@ export class Manager {
       const curToolUseId = curPhase === 'tool-running' ? r.phaseToolUseId : undefined;
       this.dots.markInflight(id, r.cwd, curPhase, curToolUseId);
       this.forcedDrainSessions.add(id);
+      abortSessionSecretWaiters(id);
       r.interrupt();
       finish('forced');
     };
@@ -1586,6 +1601,7 @@ export class Manager {
         case 'interrupt':
           this.requireId(msg.sessionId);
           this.advisors.get(msg.sessionId)?.cancelRequest();
+          abortSessionSecretWaiters(msg.sessionId);
           this.runners.get(msg.sessionId)?.interrupt();
           break;
         case 'config':
@@ -1916,6 +1932,7 @@ export class Manager {
     // 委派任务快照（同上，空数组也发；有落盘记录时一并恢复展示）
     this.safeSend(client, { t: 'delegates', sessionId: id, jobs: this.peekJobs(id)?.list() ?? [] });
     this.safeSend(client, { t: 'browser_cards', sessionId: id, cards: this.browserCards?.list(id) ?? [] });
+    this.safeSend(client, { t: 'vault_cards', sessionId: id, cards: this.vaultCards?.list(id) ?? [] });
     const st = this.settingsCache.get(id);
     if (st) this.safeSend(client, { t: 'settings', sessionId: id, applied: st });
     const ctx = this.contextCache.get(id);
@@ -2017,7 +2034,10 @@ export class Manager {
     }
     if (runner?.status !== 'running' && runner?.status !== 'starting') return;
     const latest = runner.snapshot().events.slice().reverse().find((event) => (event as { type?: string } | null)?.type === 'cosyee_user');
-    if ((latest as { id?: string } | undefined)?.id === msgId) runner.interrupt();
+    if ((latest as { id?: string } | undefined)?.id === msgId) {
+      abortSessionSecretWaiters(sessionId);
+      runner.interrupt();
+    }
   }
 
   /** 注入会话间消息发送入口（session_send 工具） */
@@ -2232,6 +2252,7 @@ export class Manager {
         if (res.ok) return 'cancelled_queued';
       } catch { /* ignore */ }
       if (r.status === 'running' || r.status === 'starting') {
+        abortSessionSecretWaiters(sessionId);
         r.interrupt();
         return 'interrupted';
       }
@@ -3962,6 +3983,9 @@ export class Manager {
       ...(this.rtkBin ? { rtkBin: this.rtkBin } : {}),
       ...(this.cavemanLevel ? { cavemanLevel: this.cavemanLevel } : {}),
       peerPrompt: () => this.peerPromptOf(id),
+      vaultDeps: this.vault && this.vaultCards ? {
+        vault: this.vault, cards: this.vaultCards, currentTurnUserId: () => this.currentTurnUserId(id),
+      } : undefined,
       sessionSend: (fromId, args) =>
         this.sessionSender ? this.sessionSender(fromId, args) : Promise.resolve({ ok: false as const, error: '会话间消息暂不可用' }),
       ...(this.evolve ? { evolve: this.evolve } : {}),
@@ -4115,6 +4139,7 @@ export class Manager {
             this.noteAccountProcessesGone(runner.accountId);
             return;
           }
+          abortSessionSecretWaiters(id);
           this.browserCards?.endTurn(id);
           this.cancelLiveContext(id);
           this.cancelMcpRetry(id);
@@ -5445,6 +5470,7 @@ export class Manager {
       this.dots.viewed(id);
     } else {
       this.handoffQuiet.add(id);
+      abortSessionSecretWaiters(id);
       r!.interrupt();
     }
 
@@ -5538,6 +5564,7 @@ export class Manager {
     this.promptStore?.delete(id);
     this.decisionStore?.delete(id);
     this.translationStore?.delete(id);
+    abortSessionSecretWaiters(id);
     void this.delegateRecord?.deleteSession(id);
     this.store?.clearSessionState(id);
     if (opts?.notify !== false) this.notifySidebar();

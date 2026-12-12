@@ -28,6 +28,7 @@ export function registerBridge(engine: CodexEngine, init: RunnerInit, apiUrl: st
   if (api.protocol !== 'http:' || !['127.0.0.1', 'localhost', '[::1]'].includes(api.hostname)) throw Error('MCP 桥必须使用本机 HTTP 地址');
   const jobs = init.delegateJobs ?? new DelegateJobs({ onEvents: events => events.forEach(e => engine.pushExternal(e)) });
   const mcp = registerEngineMcp(init.sessionId, {
+    vaultDeps: init.vaultDeps,
     naming: 'bare', jobs, ctx: () => delegateContext(init, engine), host: engine, immediate: false, intentTools: true,
     gate: (name, args) => gate(engine, init, 'mcp__cosyee__' + name, args),
     skills: () => engine.skills(),

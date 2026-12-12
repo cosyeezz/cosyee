@@ -5,6 +5,8 @@ paths:
   - server/src/twofa/
   - server/src/mail/
   - scripts/cosyee-vault-decrypt.mjs
+  - server/src/claude/manager.ts
+  - server/src/engine/kit/mcpBridge.ts
   - server/src/http.ts
   - server/src/server.ts
 ---
@@ -44,6 +46,7 @@ paths:
   - 邮箱：`VaultMailStore` 实现 `MailAccountStore`（接口不变），条目类型 `mail`，`mail.password` / `mail.webPassword` / `mail.recoveryCodes` 🔒 仅服务端 `revealParam` 取用，`otpItemId` 引用 2FA 条目（不叠加 `login`/`otp` 类型避免自然键去重吞条目），`proxy` 存本机字段 `l.proxy`。迁移前备份 `accounts.json.pre-vault`、写 `meta.migrated_mail`；`onChange(kind, ids, origin)` 收到远端变更时清缓存关连接。
 - **应急解密脚本**（`scripts/cosyee-vault-decrypt.mjs`）：零依赖 Node 18+，支持 `manifest.json` / `types.json` / `items-NN.json` 多文件解密，自动解封 `vf1:` 密封串并为 `otp` 条目输出 `otpauth://` 与当前 TOTP 验证码，同时兼容旧版 `cosyee-2fa-vault` v2。
 
+- **备忘录会话卡片**（vault/mcp.ts、claude/manager.ts）：Claude、Pi、Codex 等待 vault_request_secret 回复，agy 立即返回，下一轮只注入卡片 ID 和成功或取消状态。订阅和变更时 vault_cards 按 sessionId 发送完整快照。POST /api/vault/secret-requests/:cardId/reply?sessionId=… 要求同源界面会话、已解锁且卡片在该会话待填。values 为完整字段映射，null 表示取消。AI 整理、提交草稿与搜索走 /api/vault/ai/，共用同源解锁检查。
 - **备忘录照片附件**（`attachments.ts`、`service.ts`、`routes.ts`）：同源界面会话解锁后向 `POST /api/vault/items/:id/attachments` 发送原始图片流（JPEG、PNG、WebP、HEIC，最多 8 MiB）。`u.photo` 保存返回的 `{id,mime,size}`。同源界面会话用 `GET /api/vault/attachments/:id` 读取原图。替换或删除条目立即清理本地分块并同步墓碑。
   - `vault_blobs` 存加密元数据，`vault_blob_chunks` 存每块最多 400 KiB 明文的 AES-GCM 密文。GitHub 使用 `blobs/<id>/meta.json` 和从 0 编号的 `.bin`，跨机复用 `vault.change` 按文件投递。保留同目录分块，运行 `node scripts/cosyee-vault-decrypt.mjs blobs/<id>/meta.json --out photo.jpg`，输入恢复码，校验后写入新文件。
 
