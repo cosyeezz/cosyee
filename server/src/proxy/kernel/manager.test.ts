@@ -1,0 +1,301 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import type { ProxySettings } from '@cosyee/shared';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { pickAsset, type KernelInstall } from './install.js';
+import { KernelManager } from './manager.js';
+import { freePorts, kernelArgs, kernelEnv, type KernelLaunch, type KernelProcess } from './process.js';
+import { FileSecretBackend, SubscriptionSecrets, VAULT_TYPE_PROXY_SUB } from './secrets.js';
+import type { KernelKind } from './subscription.js';
+
+type KernelSettings = ProxySettings['kernel'];
+
+const UUID = '11111111-2222-3333-4444-555555555555';
+const VLESS = (name: string, host: string) => `vless://${UUID}@${host}:443?encryption=none&security=tls&sni=${host}&type=ws&path=%2Fws#${encodeURIComponent(name)}`;
+// 跳过证书校验：Xray 26 不支持，只能走 mihomo
+const TROJAN_INSECURE = 'trojan://pw@tr.example.com:443?sni=tr.example.com&allowInsecure=1#TR';
+
+const tmpDirs: string[] = [];
+function tmpFile(name: string): string {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-kernel-'));
+  tmpDirs.push(d);
+  return path.join(d, name);
+}
+afterEach(() => {
+  for (const d of tmpDirs.splice(0)) fs.rmSync(d, { recursive: true, force: true });
+});
+
+class FakeInstall {
+  isInstalled = true;
+  installs = 0;
+  constructor(readonly kind: KernelKind) {}
+  installed() {
+    return this.isInstalled;
+  }
+  binPath() {
+    return `/bin/${this.kind}`;
+  }
+  status() {
+    return { version: 'v1', latest: 'v1', checkedAt: null, checkError: null, installed: this.isInstalled, installing: false, error: null };
+  }
+  async install() {
+    this.installs++;
+    this.isInstalled = true;
+  }
+}
+
+class FakeProc {
+  launches: KernelLaunch[] = [];
+  running = false;
+  failWith: string | null = null;
+  constructor(readonly kind: KernelKind) {}
+  state() {
+    return { running: this.running, pid: this.running ? 4242 : null };
+  }
+  pid() {
+    return this.running ? 4242 : null;
+  }
+  async start(l: KernelLaunch) {
+    if (this.failWith) throw new Error(this.failWith);
+    const last = this.launches.at(-1);
+    if (this.running && last?.config === l.config) return;
+    this.launches.push(l);
+    this.running = true;
+  }
+  async shutdown() {
+    this.running = false;
+  }
+  killSync() {
+    this.running = false;
+  }
+}
+
+function setup(opts: { bodies?: Record<string, string>; active?: boolean; installed?: boolean } = {}) {
+  let kernel: KernelSettings = { selected: null, subscriptions: [] };
+  const installs = { mihomo: new FakeInstall('mihomo'), xray: new FakeInstall('xray') };
+  if (opts.installed === false) installs.mihomo.isInstalled = installs.xray.isInstalled = false;
+  const procs = { mihomo: new FakeProc('mihomo'), xray: new FakeProc('xray') };
+  const secrets = new SubscriptionSecrets(new FileSecretBackend(tmpFile('subs.json')));
+  const onChange = vi.fn();
+  const fetched: string[] = [];
+  const m = new KernelManager({
+    getKernel: () => kernel,
+    setKernel: (k) => {
+      kernel = k;
+    },
+    active: () => opts.active ?? true,
+    secrets,
+    bootstrap: () => ({ readSystemProxy: async () => null }),
+    onChange,
+    installs: installs as unknown as Record<KernelKind, KernelInstall>,
+    procs: procs as unknown as Record<KernelKind, KernelProcess>,
+    fetchSub: async (_f, url) => {
+      fetched.push(url);
+      const body = opts.bodies?.[url];
+      if (body === undefined) throw new Error('HTTP 404');
+      return { body, name: 'Airport' };
+    },
+    delayProbe: async (port) => (port % 2 ? 120 : Promise.reject(new Error('timeout'))),
+  });
+  return { m, installs, procs, secrets, onChange, fetched, kernel: () => kernel };
+}
+
+describe('KernelManager', () => {
+  it('imports a share-link subscription via xray, selects first node and exposes its port as upstream', async () => {
+    const t = setup({ bodies: { 'https://sub.example.com/a': [VLESS('HK', 'hk.example.com'), VLESS('JP', 'jp.example.com')].join('\n') } });
+    const meta = await t.m.addSubscription({ url: 'https://sub.example.com/a' });
+    expect(meta).toMatchObject({ name: 'Airport', kind: 'auto' });
+    const v = t.m.view();
+    expect(v.subscriptions[0]).toMatchObject({ detected: 'xray', effective: 'xray', source: 'url', host: 'sub.example.com', nodeCount: 2, fetchedVia: '直连' });
+    expect(v.nodes.map((n) => n.name)).toEqual(['HK', 'JP']);
+    expect(v.selected).toBe(v.nodes[0]!.id);
+    expect(v.storage).toBe('file');
+    expect(t.procs.xray.launches).toHaveLength(1);
+    expect(t.procs.mihomo.launches).toHaveLength(0);
+    const ports = t.procs.xray.launches[0]!.ports;
+    expect(ports).toHaveLength(2);
+    expect(t.m.upstream()).toEqual({ upstream: { kind: 'http', host: '127.0.0.1', port: ports[0] } });
+    await t.m.select(v.nodes[1]!.id);
+    expect(t.m.upstream().upstream?.port).toBe(ports[1]);
+    // 切节点不重启内核
+    expect(t.procs.xray.launches).toHaveLength(1);
+    // 敏感数据只进存储，不进设置
+    expect(JSON.stringify(t.kernel())).not.toContain(UUID);
+    expect(t.secrets.get(meta.id)?.url).toBe('https://sub.example.com/a');
+  });
+
+  it('routes a list with an insecure node to mihomo and lets the user override kind', async () => {
+    const t = setup();
+    const meta = await t.m.addSubscription({ content: [VLESS('HK', 'hk.example.com'), TROJAN_INSECURE].join('\n') });
+    expect(t.m.view().subscriptions[0]).toMatchObject({ detected: 'mihomo', source: 'inline', host: null, name: '粘贴的订阅' });
+    expect(t.procs.mihomo.launches).toHaveLength(1);
+    await t.m.patchSubscription(meta.id, { kind: 'xray' });
+    const v = t.m.view();
+    // 强制 xray：不支持的节点 kernel=null，仍列出但不能选
+    expect(v.nodes.find((n) => n.name === 'TR')!.kernel).toBeNull();
+    expect(t.procs.mihomo.running).toBe(false);
+    expect(t.procs.xray.launches.at(-1)!.ports).toHaveLength(1);
+    await expect(t.m.select(v.nodes.find((n) => n.name === 'TR')!.id)).rejects.toThrow('不被');
+  });
+
+  it('auto-installs a missing kernel, and reports kernel errors through upstream()', async () => {
+    const t = setup({ installed: false });
+    await t.m.addSubscription({ content: VLESS('HK', 'hk.example.com') });
+    expect(t.installs.xray.installs).toBe(1);
+    expect(t.m.upstream().upstream).not.toBeNull();
+    t.procs.xray.running = false;
+    t.procs.xray.failWith = 'bind failed';
+    await t.m.apply();
+    expect(t.m.upstream()).toMatchObject({ upstream: null, error: 'bind failed' });
+    expect(t.m.view().kernels.find((k) => k.kind === 'xray')).toMatchObject({ running: false, error: 'bind failed' });
+  });
+
+  it('stops kernels when not in kernel mode and keeps nodes listed', async () => {
+    const t = setup({ active: false });
+    await t.m.addSubscription({ content: VLESS('HK', 'hk.example.com') });
+    expect(t.procs.xray.launches).toHaveLength(0);
+    expect(t.m.view().nodes).toHaveLength(1);
+    expect(t.m.upstream().upstream).toBeNull();
+  });
+
+  it('rejects bad input and keeps the old nodes when an update fails', async () => {
+    const t = setup({ bodies: { 'https://s.example.com/x': VLESS('HK', 'hk.example.com') } });
+    await expect(t.m.addSubscription({})).rejects.toThrow('订阅链接');
+    await expect(t.m.addSubscription({ url: 'ftp://x' })).rejects.toThrow('http');
+    await expect(t.m.addSubscription({ content: 'garbage' })).rejects.toThrow('没有解析出可用节点');
+    const meta = await t.m.addSubscription({ url: 'https://s.example.com/x', name: '我的' });
+    expect(meta.name).toBe('我的');
+    t.m['deps'].fetchSub = async () => {
+      throw new Error('HTTP 500');
+    };
+    await expect(t.m.updateSubscription(meta.id)).rejects.toThrow('HTTP 500');
+    const v = t.m.view();
+    expect(v.subscriptions[0]!.nodeCount).toBe(1);
+    expect(v.subscriptions[0]!.lastError).toContain('HTTP 500');
+    const inline = await t.m.addSubscription({ content: VLESS('JP', 'jp.example.com') });
+    await expect(t.m.updateSubscription(inline.id)).rejects.toThrow('粘贴');
+  });
+
+  it('removes a subscription, its secret and reselects', async () => {
+    const t = setup();
+    const a = await t.m.addSubscription({ content: VLESS('HK', 'hk.example.com') });
+    await t.m.addSubscription({ content: VLESS('JP', 'jp.example.com') });
+    await t.m.removeSubscription(a.id);
+    expect(t.secrets.get(a.id)).toBeNull();
+    const v = t.m.view();
+    expect(v.nodes.map((n) => n.name)).toEqual(['JP']);
+    expect(v.selected).toBe(v.nodes[0]!.id);
+  });
+
+  it('records delay results and failures per node', async () => {
+    const t = setup();
+    await t.m.addSubscription({ content: [VLESS('A', 'a.example.com'), VLESS('B', 'b.example.com'), VLESS('C', 'c.example.com')].join('\n') });
+    await t.m.testDelays();
+    for (const n of t.m.view().nodes) {
+      if (n.localPort! % 2) expect(n.delayMs).toBe(120);
+      else expect(n).toMatchObject({ delayMs: null, delayError: '超时' });
+    }
+  });
+
+  it('reloads parsed nodes from secrets after restart', async () => {
+    const t = setup();
+    await t.m.addSubscription({ content: VLESS('HK', 'hk.example.com') });
+    const ids = t.m.view().nodes.map((n) => n.id);
+    t.m.load();
+    expect(t.m.view().nodes.map((n) => n.id)).toEqual(ids);
+  });
+});
+
+describe('SubscriptionSecrets', () => {
+  function fakeVault(enabled: boolean) {
+    const items = new Map<string, { types: string[]; params: Record<string, unknown>; secrets: Record<string, string | null> }>();
+    let hook: (() => void) | null = null;
+    const v = {
+      enabled,
+      isEnabled: () => v.enabled,
+      onEnabled: (fn: () => void) => {
+        hook = fn;
+        if (v.enabled) fn();
+        return () => undefined;
+      },
+      fire: () => {
+        v.enabled = true;
+        hook?.();
+      },
+      getItem: (id: string) => (items.has(id) ? { id, types: items.get(id)!.types } : null),
+      putItem: (id: string, patch: { t: Record<string, number>; p: Record<string, unknown> }, opts: { secrets: Record<string, string | null> }) => {
+        items.set(id, { types: Object.keys(patch.t), params: patch.p, secrets: opts.secrets });
+        return { id };
+      },
+      deleteItem: (id: string) => items.delete(id),
+      listItems: (q: { type: string }) => [...items.values()].filter((i) => i.types.includes(q.type)).map((i) => ({ params: i.params })),
+      revealParam: (id: string, key: string) => items.get(id)?.secrets[key] ?? null,
+      items,
+    };
+    return v;
+  }
+
+  it('stores in a 0600 file until vault is enabled, then migrates and deletes the file', () => {
+    const file = tmpFile('subs.json');
+    const s = new SubscriptionSecrets(new FileSecretBackend(file));
+    s.put('a', 'A', { url: 'https://x/a', body: 'B' });
+    expect(fs.existsSync(file)).toBe(true);
+    if (process.platform !== 'win32') expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+    const vault = fakeVault(false);
+    const switched = vi.fn();
+    s.attachVault(vault as never, switched);
+    expect(s.kind).toBe('file');
+    vault.fire();
+    expect(s.kind).toBe('vault');
+    expect(switched).toHaveBeenCalledOnce();
+    expect(fs.existsSync(file)).toBe(false);
+    expect(vault.items.get('proxy-sub-a')!.types).toEqual([VAULT_TYPE_PROXY_SUB]);
+    expect(s.get('a')).toEqual({ url: 'https://x/a', body: 'B' });
+    s.delete('a');
+    expect(s.get('a')).toBeNull();
+  });
+
+  it('uses vault right away when it is already enabled', () => {
+    const s = new SubscriptionSecrets(new FileSecretBackend(tmpFile('subs.json')));
+    s.attachVault(fakeVault(true) as never);
+    expect(s.kind).toBe('vault');
+    s.put('b', 'B', { body: 'x' });
+    expect(s.get('b')).toEqual({ body: 'x' });
+  });
+});
+
+describe('kernel process helpers', () => {
+  it('strips proxy env vars so the kernel cannot loop back into the gateway', () => {
+    const env = kernelEnv({ PATH: '/bin', HTTP_PROXY: 'x', https_proxy: 'y', ALL_PROXY: 'z', NO_PROXY: 'n', CLASH_CONFIG_STRING: 'c', HOME: '/h' });
+    expect(env).toEqual({ PATH: '/bin', HOME: '/h' });
+  });
+
+  it('builds args without writing config to disk', () => {
+    expect(kernelArgs('mihomo', '/run')).toEqual(['-d', '/run']);
+    expect(kernelArgs('xray', '/run')).toEqual(['run', '-format', 'json', '-c', 'stdin:']);
+  });
+
+  it('allocates distinct free ports', async () => {
+    const ports = await freePorts(5);
+    expect(new Set(ports).size).toBe(5);
+    for (const p of ports) expect(p).toBeGreaterThan(0);
+  });
+});
+
+describe('pickAsset', () => {
+  const mihomo = ['mihomo-windows-amd64-v1.19.35.zip', 'mihomo-windows-amd64-compatible-v1.19.35.zip', 'mihomo-linux-amd64-v1.19.35.gz', 'mihomo-linux-arm64-v1.19.35.gz', 'mihomo-darwin-arm64-v1.19.35.gz', 'mihomo-linux-amd64-v1.19.35.deb'];
+  const xray = ['Xray-windows-64.zip', 'Xray-linux-64.zip', 'Xray-linux-arm64-v8a.zip', 'Xray-macos-arm64-v8a.zip', 'Xray-windows-64.zip.dgst'];
+  it('prefers compatible amd64 builds for mihomo', () => {
+    expect(pickAsset('mihomo', mihomo, 'win32', 'x64')).toBe('mihomo-windows-amd64-compatible-v1.19.35.zip');
+    expect(pickAsset('mihomo', mihomo, 'linux', 'x64')).toBe('mihomo-linux-amd64-v1.19.35.gz');
+    expect(pickAsset('mihomo', mihomo, 'darwin', 'arm64')).toBe('mihomo-darwin-arm64-v1.19.35.gz');
+    expect(pickAsset('mihomo', mihomo, 'freebsd', 'x64')).toBeNull();
+  });
+  it('maps xray platform names', () => {
+    expect(pickAsset('xray', xray, 'win32', 'x64')).toBe('Xray-windows-64.zip');
+    expect(pickAsset('xray', xray, 'linux', 'arm64')).toBe('Xray-linux-arm64-v8a.zip');
+    expect(pickAsset('xray', xray, 'darwin', 'arm64')).toBe('Xray-macos-arm64-v8a.zip');
+    expect(pickAsset('xray', xray, 'darwin', 'x64')).toBeNull();
+  });
+});

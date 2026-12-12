@@ -1,10 +1,13 @@
 // 代理服务：设置 → 网关 → 上游解析与健康检查 → 出口探测 → 发布运行时快照（环境变量、全局 dispatcher、注入点）。
-import type { ProxyBrief, ProxyExitInfo, ProxySettings, ProxyStatus, ProxyUpstreamHealth } from '@cosyee/shared';
+import type { ProxyBrief, ProxyExitInfo, ProxyKernelView, ProxySettings, ProxyStatus, ProxyUpstreamHealth } from '@cosyee/shared';
+import type { VaultService } from '../vault/index.js';
 import { readSystemProxy } from '../android/sysproxy.js';
 import { installGlobalDispatcher } from './dispatcher.js';
 import { applyProxyEnv } from './env.js';
 import { gatewayFetcher, probe204, probeExit } from './exit.js';
 import { ProxyGateway, type GatewayRoute } from './gateway.js';
+import { KernelManager, type KernelManagerDeps } from './kernel/manager.js';
+import { SubscriptionSecrets } from './kernel/secrets.js';
 import { createDirectMatcher, type DirectMatcher } from './match.js';
 import { chromeNeedsRestart, getProxyRuntime, setProxyRuntime } from './runtime.js';
 import { effectiveDirect, mergeSettings, ProxySettingsStore } from './settings.js';
@@ -26,6 +29,9 @@ export interface ProxyServiceDeps {
   probeExit?: (port: number) => Promise<ProxyExitInfo>;
   probe204?: (port: number) => Promise<boolean>;
   now?: () => number;
+  secrets?: SubscriptionSecrets;
+  /** 测试注入：替换内核管理器的部分依赖 */
+  kernel?: Partial<KernelManagerDeps>;
 }
 
 export class ProxyService {
@@ -43,12 +49,57 @@ export class ProxyService {
   private timers: NodeJS.Timeout[] = [];
   private exitProbing: Promise<void> | null = null;
   private readonly now: () => number;
+  private readonly secrets: SubscriptionSecrets;
+  readonly kernel: KernelManager;
 
   constructor(private readonly deps: ProxyServiceDeps = {}) {
     this.store = deps.store ?? new ProxySettingsStore();
     this.settings = this.store.load();
     this.matcher = this.buildMatcher();
     this.now = deps.now ?? Date.now;
+    this.secrets = deps.secrets ?? new SubscriptionSecrets();
+    this.kernel = new KernelManager({
+      getKernel: () => this.settings.kernel,
+      setKernel: (k) => {
+        this.settings = { ...this.settings, kernel: k };
+        this.store.save(this.settings);
+      },
+      active: () => this.settings.mode === 'kernel',
+      secrets: this.secrets,
+      bootstrap: () => ({ gatewayPort: this.settings.mode !== 'off' && this.upstream && this.health.reachable ? (this.gateway?.port ?? null) : null }),
+      onChange: () => void this.onKernelChange(),
+      ...deps.kernel,
+    });
+    this.kernel.load();
+  }
+
+  /** vault 创建后挂上：订阅敏感数据改存 vault（首次启用时迁移） */
+  attachVault(vault: VaultService): void {
+    this.secrets.attachVault(vault, () => {
+      this.kernel.load();
+      if (this.settings.mode === 'kernel') void this.kernel.apply();
+    });
+  }
+
+  kernelView(): ProxyKernelView {
+    return this.kernel.view();
+  }
+
+  private kernelChanging: Promise<void> | null = null;
+
+  /** 内核就绪 / 退出 / 切节点：重新解析上游并检查 */
+  private onKernelChange(): Promise<void> {
+    if (this.settings.mode !== 'kernel') return Promise.resolve();
+    this.kernelChanging ??= (async () => {
+      try {
+        await this.resolveUpstream();
+        this.publish();
+        await this.tcpCheck();
+      } finally {
+        this.kernelChanging = null;
+      }
+    })();
+    return this.kernelChanging;
   }
 
   private buildMatcher(): DirectMatcher {
@@ -67,6 +118,8 @@ export class ProxyService {
 
   async start(): Promise<void> {
     if (this.settings.mode !== 'off') await this.activate();
+    if (this.settings.mode === 'kernel') void this.kernel.apply();
+    if (this.deps.timers !== false) this.kernel.startTimers();
     if (this.deps.timers !== false) {
       this.timers.push(setInterval(() => void this.tick(), TCP_CHECK_MS).unref());
       this.timers.push(setInterval(() => void this.httpCheck(), HTTP_CHECK_MS).unref());
@@ -76,13 +129,20 @@ export class ProxyService {
   async stop(): Promise<void> {
     for (const t of this.timers) clearInterval(t);
     this.timers = [];
+    await this.kernel.stop();
     await this.gateway?.close();
     this.gateway = null;
+  }
+
+  /** 进程退出钩子：同步杀掉内核 */
+  killSync(): void {
+    this.kernel.killSync();
   }
 
   /** 保存设置并即时生效 */
   async update(patch: Record<string, unknown>): Promise<ProxySettings> {
     const next = mergeSettings(this.settings, patch);
+    const prevMode = this.settings.mode;
     const upstreamChanged = next.mode !== this.settings.mode || next.customUrl !== this.settings.customUrl;
     this.settings = { ...next, gatewayPort: this.settings.gatewayPort };
     this.matcher = this.buildMatcher();
@@ -94,6 +154,7 @@ export class ProxyService {
       this.health = { upstream: null, reachable: null, tcpCheckedAt: null, httpCheckedAt: null, httpOk: null };
       this.publish();
     }
+    if (next.mode !== prevMode && (next.mode === 'kernel' || prevMode === 'kernel')) void this.kernel.apply();
     if (upstreamChanged && this.settings.mode !== 'off') {
       this.exit = null;
       this.exitAt = 0;
@@ -152,8 +213,9 @@ export class ProxyService {
         this.upstreamError = up ? undefined : '没有读到系统 HTTP 代理（未开启，或只有 PAC / SOCKS）';
       }
     } else if (mode === 'kernel') {
-      this.upstream = null;
-      this.upstreamError = '内置内核尚未就绪';
+      const r = this.kernel.upstream();
+      this.upstream = r.upstream;
+      this.upstreamError = r.error;
     } else {
       this.upstream = null;
       this.upstreamError = undefined;

@@ -41,6 +41,8 @@ import { createPiAdapter } from './pi.js';
 import { createYtdlpAdapter } from './ytdlp.js';
 import { createAndroidAdapter } from './android.js';
 import { AndroidService } from '../android/service.js';
+import { KernelInstall } from '../proxy/kernel/install.js';
+import { createProxyKernelAdapter } from './proxyKernel.js';
 import { ComponentUpdater, isComponentGroup } from './updater.js';
 
 const LOG_POLL_MS = 300;
@@ -78,6 +80,9 @@ export function standaloneAdapters(home: () => string = cosyeeHome): ComponentAd
       close: async () => {},
     }),
     createAndroidAdapter(new AndroidService({ home: home(), bindHost: '127.0.0.1' })),
+    ...(['mihomo', 'xray'] as const).map((k) =>
+      createProxyKernelAdapter(new KernelInstall(k, { root: () => path.join(home(), 'proxy', 'bin') }), { busy: () => 0, beforeReplace: async () => {} }),
+    ),
   ];
 }
 

@@ -1,5 +1,6 @@
 // 组装并启动服务：HTTP + WebSocket。index.ts 与 smoke 脚本都通过 startServer 使用它。
 import { ProxyService } from './proxy/service.js';
+import { createProxyKernelAdapter } from './components/proxyKernel.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -1426,6 +1427,8 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   });
   const onExitKiro = () => kiro?.disposeSync();
   process.once('exit', onExitKiro);
+  const onExitProxy = () => proxy.killSync();
+  process.once('exit', onExitProxy);
   agyAccounts = new AgyAccounts({
     store,
     running: (id) => acpPool.runningCount(id),
@@ -1494,6 +1497,8 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     collabPeers,
     broadcast: (msg) => broadcastGlobal(msg),
   });
+  // 代理订阅（含节点密码 / UUID）：vault 启用后改存 vault
+  proxy.attachVault(vault);
   const scheduleDb = new SqliteSchedulerPersist(path.join(dataHome(), 'scheduler.sqlite'));
   scheduler.setPersist(scheduleDb);
   const scheduleService = new ScheduleService({
@@ -1733,6 +1738,13 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       createPackAdapter(toolkitPackManager, { logins: { context7: ctx7Login } }),
       createBrowserAdapter(browserInstall, browser),
       createAndroidAdapter(android),
+      ...(['mihomo', 'xray'] as const).map((k) =>
+        createProxyKernelAdapter(proxy.kernel.installs[k], {
+          busy: () => (proxy.kernel.procs[k].state().running ? 1 : 0),
+          beforeReplace: () => proxy.kernel.procs[k].stop(),
+          afterUpdate: () => proxy.kernel.apply(),
+        }),
+      ),
       createServerAdapter({
         version: opts.version ?? readVersion(),
         custom: opts.version === undefined || opts.authToken !== undefined,
@@ -2107,6 +2119,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       collabPeers.stop();
       setRemoteAgentsProvider(null);
       network.stop();
+      process.off('exit', onExitProxy);
       await proxy.stop().catch(() => {});
       rdpStats.stop();
       transfer.stop();

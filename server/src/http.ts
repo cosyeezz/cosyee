@@ -2986,6 +2986,55 @@ export function createHandler(deps: HttpDeps) {
         await px.refreshExit();
         return sendJson(res, 200, px.status());
       }
+      // 内置内核：订阅、节点、测延迟、内核下载；业务错误一律 400，返回最新视图
+      const kernelOp = async (fn: () => Promise<unknown>) => {
+        try {
+          await fn();
+        } catch (e) {
+          throw new HttpError(400, e instanceof Error ? e.message : String(e));
+        }
+        return sendJson(res, 200, px.kernelView());
+      };
+      if (method === 'GET' && p === '/api/proxy/kernel') return sendJson(res, 200, px.kernelView());
+      if (method === 'POST' && p === '/api/proxy/subscriptions') {
+        const body = await readJson(req);
+        return kernelOp(() =>
+          px.kernel.addSubscription({
+            name: typeof body.name === 'string' ? body.name : undefined,
+            url: typeof body.url === 'string' ? body.url : undefined,
+            content: typeof body.content === 'string' ? body.content : undefined,
+            kind: body.kind === 'mihomo' || body.kind === 'xray' ? body.kind : 'auto',
+          }),
+        );
+      }
+      const subM = /^\/api\/proxy\/subscriptions\/([\w-]+)(\/update)?$/.exec(p);
+      if (subM) {
+        const id = subM[1]!;
+        if (method === 'POST' && subM[2]) return kernelOp(() => px.kernel.updateSubscription(id));
+        if (method === 'PATCH' && !subM[2]) {
+          const body = await readJson(req);
+          return kernelOp(() => px.kernel.patchSubscription(id, { name: body.name, kind: body.kind }));
+        }
+        if (method === 'DELETE' && !subM[2]) return kernelOp(() => px.kernel.removeSubscription(id));
+      }
+      if (method === 'POST' && p === '/api/proxy/nodes/select') {
+        const body = await readJson(req);
+        if (typeof body.id !== 'string') throw new HttpError(400, '缺少节点 id');
+        return kernelOp(() => px.kernel.select(body.id as string));
+      }
+      if (method === 'POST' && p === '/api/proxy/nodes/test') {
+        const body = await readJson(req);
+        const ids = Array.isArray(body.ids) ? body.ids.filter((x: unknown): x is string => typeof x === 'string') : undefined;
+        return kernelOp(() => px.kernel.testDelays(ids));
+      }
+      const instM = /^\/api\/proxy\/kernels\/(mihomo|xray)\/install$/.exec(p);
+      if (method === 'POST' && instM) {
+        const kind = instM[1] as 'mihomo' | 'xray';
+        return kernelOp(async () => {
+          await px.kernel.installs[kind].install(() => px.kernel.procs[kind].stop());
+          await px.kernel.apply();
+        });
+      }
       throw new HttpError(404, '未找到');
     }
 

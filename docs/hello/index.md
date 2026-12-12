@@ -17,5 +17,5 @@
 - mail：邮箱只读
 - toolkit：测试地址
 - vault：加密存储
-- proxy：内置代理、本地网关、防泄露（HTTPS_PROXY 注入、全局 dispatcher、Chrome WebRTC/DNS）→ proxy/index.md
+- proxy：内置代理、本地网关、防泄露（HTTPS_PROXY 注入、全局 dispatcher、Chrome WebRTC/DNS）、mihomo/Xray 内核与订阅→ proxy/index.md
 - scheduler：定时任务（脚本/提醒/智能体、cron/间隔/单次）、统一调度引擎与后台定时器收编、工具箱「定时任务」面板、toolkit schedule 子技能 → scheduler/index.md

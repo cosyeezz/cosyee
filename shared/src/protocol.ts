@@ -878,9 +878,9 @@ export interface PiCliStatus {
   job: { kind: 'install' | 'update'; state: 'running' | 'failed'; error: string | null } | null;
 }
 
-/** 本机组件：Claude CLI、kiro.rs 引擎、Kiro CLI、Antigravity CLI、Codex CLI、CodeBuddy Code、DeepSeek Harness、Pi Agent、GitHub CLI（gh）、办公管理包（offices）、工具包（toolkit）、内置浏览器（agent-browser）、安卓模拟器（android）、cosyee 服务端 */
-export type ComponentId = 'claude' | 'kiro' | 'kirocli' | 'agy' | 'codex' | 'codebuddy' | 'dsh' | 'pi' | 'gh' | 'ffmpeg' | 'ytdlp' | 'offices' | 'toolkit' | 'browser' | 'android' | 'server';
-export const COMPONENT_IDS: readonly ComponentId[] = ['claude', 'kiro', 'kirocli', 'agy', 'codex', 'codebuddy', 'dsh', 'pi', 'gh', 'ffmpeg', 'ytdlp', 'offices', 'toolkit', 'browser', 'android', 'server'];
+/** 本机组件：Claude CLI、kiro.rs 引擎、Kiro CLI、Antigravity CLI、Codex CLI、CodeBuddy Code、DeepSeek Harness、Pi Agent、GitHub CLI（gh）、办公管理包（offices）、工具包（toolkit）、内置浏览器（agent-browser）、安卓模拟器（android）、代理内核（mihomo / xray）、cosyee 服务端 */
+export type ComponentId = 'claude' | 'kiro' | 'kirocli' | 'agy' | 'codex' | 'codebuddy' | 'dsh' | 'pi' | 'gh' | 'ffmpeg' | 'ytdlp' | 'offices' | 'toolkit' | 'browser' | 'android' | 'mihomo' | 'xray' | 'server';
+export const COMPONENT_IDS: readonly ComponentId[] = ['claude', 'kiro', 'kirocli', 'agy', 'codex', 'codebuddy', 'dsh', 'pi', 'gh', 'ffmpeg', 'ytdlp', 'offices', 'toolkit', 'browser', 'android', 'mihomo', 'xray', 'server'];
 
 /** 本机组件分组（server 独立展示，不归入分组） */
 export type ComponentGroup = 'agent-cli' | 'runtime' | 'cli-tool' | 'pack';
@@ -896,6 +896,8 @@ export const COMPONENT_GROUP: Record<Exclude<ComponentId, 'server'>, ComponentGr
   kiro: 'runtime',
   browser: 'runtime',
   android: 'runtime',
+  mihomo: 'runtime',
+  xray: 'runtime',
   gh: 'cli-tool',
   ffmpeg: 'cli-tool',
   ytdlp: 'cli-tool',

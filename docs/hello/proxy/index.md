@@ -7,15 +7,25 @@ paths:
   - server/src/browser/chrome.ts
   - server/src/mail/imap.ts
   - server/src/video/service.ts
+  - server/src/components/proxyKernel.ts
 ---
 
 ## 概要
 
-服务端内置代理（P1：网关 + 注入；内核 P2、泄露监控 P3 未做）。核心是本地网关作为服务端全部出网流量的唯一出口，fail-closed，不开全局 TUN。
+服务端内置代理（P1：网关 + 注入；P2：mihomo / Xray 内核与订阅；泄露监控 P3 未做）。核心是本地网关作为服务端全部出网流量的唯一出口，fail-closed，不开全局 TUN。
 
 - 设置：`~/.cosyee/proxy/settings.json`（`proxy/settings.ts`），`mode: off|kernel|system|custom`，`gatewayPort` 首次分配后持久化，被占用时换端口并在状态里标 `portChanged`。
 - 网关 `proxy/gateway.ts`：`127.0.0.1:<port>` HTTP 正向代理（absolute-form + CONNECT）。路由顺序：mode=off 全部直连 → `Proxy-Authorization` 用户名 `direct`（`http://direct@127.0.0.1:<port>`，标记直连）→ 白名单（`DEFAULT_DIRECT_CIDRS/DOMAINS` + 用户）→ 上游；上游不可达返回 502「Cosyee 代理不可达」。直连 socket 登记在 `directSockets()`，供 P3 监控排除。
-- 上游 `proxy/upstream.ts`：http CONNECT 与最小 SOCKS5（含用户名密码）。system 模式读 `android/sysproxy.ts` 的 `readSystemProxy`（30 秒刷新，PAC/纯 SOCKS 视为没有）；kernel 模式 P1 恒为「内置内核尚未就绪」（即断网）。
+- 上游 `proxy/upstream.ts`：http CONNECT 与最小 SOCKS5（含用户名密码）。system 模式读 `android/sysproxy.ts` 的 `readSystemProxy`（30 秒刷新，PAC/纯 SOCKS 视为没有）；kernel 模式上游 = 所选节点的内核本地端口（`KernelManager.upstream()`，没订阅 / 没选节点 / 内核没装或没跑时返回错误即断网）。
+- 内核 `proxy/kernel/`（P2）：
+  - `subscription.ts` 解析订阅：Clash YAML、Xray JSON、分享链接列表（vless/vmess/trojan/ss/hy2/tuic，可 base64 整体编码）。格式判定 C1：Clash → mihomo；Xray JSON → xray；链接列表全部能转 Xray 则 xray，否则 mihomo；订阅 `kind` 可手动改 auto/mihomo/xray，强制的内核不支持的节点 `kernel=null`（列出但不能选）。节点 id = sha256(订阅 id + 名称 + 服务器 + 端口) 前 12 位，订阅更新后同名同地址的节点保持选中。
+  - `config.ts` 生成配置：每节点一个 `127.0.0.1` HTTP 入站。mihomo 用 `listeners[{type:http,port,proxy:pN}]` + `rules: MATCH,REJECT`、无 external-controller、DoH 解析；Xray 入站 in-i → 出站 out-i，默认出站 blackhole。切节点只换网关上游端口，不重启内核。
+  - `process.ts` 常驻进程：配置不落盘（mihomo 经环境变量 `CLASH_CONFIG_STRING` base64 + `-d runDir`，Xray `run -format json -c stdin:`），子进程环境去掉代理变量防环路；就绪 = 全部入站端口可连；崩溃退避重启 1s→30s 最多 5 次（稳定 15s 重置）；`killSync` 挂在服务端 `exit` 事件。
+  - `install.ts` 运行时下载（D1）：GitHub release 最新版，按平台挑资产（amd64 优先 mihomo `compatible` 版），sha256 对比 release digest，装到 `~/.cosyee/proxy/bin/<kind>/`。作为组件 `mihomo` / `xray` 注册进组件更新（`components/proxyKernel.ts`，runtime 分组），更新前停内核、更新后 `apply()`。
+  - `net.ts` 例外出网（只有下内核、拉订阅两处）：经网关（上游健康时）→ 系统 HTTP 代理 → 直连，返回实际经由供界面提示；订阅定时更新（每 30 分钟检查，满 12 小时刷新）只经网关。
+  - `secrets.ts` 订阅链接与正文（含节点密码 / UUID）是敏感数据：vault 启用时存 vault 条目 `proxy-sub-<id>`（类型 `proxy-subscription`，未注册到 BUILTIN_TYPES，经 `opts.secrets` 通道密封 `proxy.url` / `proxy.body`），否则 `~/.cosyee/proxy/subscriptions.json`（0600）；vault 启用时迁移并删本地文件。`settings.json` 里只有订阅 id / 名称 / kind / 更新时间和所选节点 id。
+  - `manager.ts` `KernelManager`：按订阅所用内核分组各起一个进程，`apply()` 并发合并、内核没装自动下载、端口尽量沿用；测延迟经节点端口请求 `generate_204`（并发 8、6 秒超时）。
+  - 接口（都返回 `ProxyKernelView`，业务错误 400）：`GET /api/proxy/kernel`、`POST /api/proxy/subscriptions {name,url,content,kind}`、`POST /api/proxy/subscriptions/:id/update`、`PATCH|DELETE /api/proxy/subscriptions/:id`、`POST /api/proxy/nodes/select {id}`、`POST /api/proxy/nodes/test {ids?}`、`POST /api/proxy/kernels/:kind/install`。
 - 运行时快照 `proxy/runtime.ts`：`ProxyService.publish()` 写入，注入点只读；`proxyActive()` = mode≠off 且网关在听。
 - 注入：
   - `applyProxyEnv()` 把 `HTTPS_PROXY/HTTP_PROXY/ALL_PROXY/NO_PROXY`（大小写两份）写进服务端 `process.env`，off 时恢复启动时原值；**TZ 不写进服务端 process.env**。
@@ -32,3 +42,6 @@ paths:
 - 网关转发 absolute-form 时 `http.request` 不能传 `agent: false`：Node 只在没有 agent 时才用 `createConnection`，`agent:false` 会新建 Agent 直接解析目标域名（直连泄露）。
 - Windows 的 `process.env` 不区分大小写，`HTTPS_PROXY` 与 `https_proxy` 是同一个变量；子进程 env 是普通对象，要用 envDel 去掉各种大小写的旧值。
 - 切换模式只影响之后启动的子进程的 TZ/JAVA/GIT 变量；代理变量指向固定网关端口，运行中的会话随网关即时生效。启用/关闭代理需要重启内置浏览器。
+- Xray 26 已移除 `allowInsecure`（配置里出现即启动失败），跳过证书校验的节点只能交给 mihomo（`specToXray` 返回 null）。
+- 节点不可达时内核 HTTP 入站仍先回 `200 Connection established` 再断开：端口可连 ≠ 节点可用，真实可用性看测延迟 / 出口探测。
+- 冒烟脚本做法：用 tsx 起 `KernelManager`，`installs` 用假对象指向已下载的 exe、`procs` 传 `runDir` 到临时目录，不碰 `~/.cosyee` 与运行中的服务。

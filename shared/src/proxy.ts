@@ -1,6 +1,6 @@
 // 服务端内置代理（本地网关）的设置与状态类型，前后端共用。
 
-/** off：不代理（网关若已启动则全部直连）；kernel：内置内核（P2，暂未实现）；system：系统代理；custom：自定义上游 */
+/** off：不代理（网关若已启动则全部直连）；kernel：内置内核（mihomo / Xray）；system：系统代理；custom：自定义上游 */
 export type ProxyMode = 'off' | 'kernel' | 'system' | 'custom';
 
 export interface ProxyKernelSubscription {
@@ -24,6 +24,71 @@ export interface ProxySettings {
   keepChinese: boolean;
   monitor: { enabled: boolean; intervalMs: number; etw: boolean };
   kernel: { selected: string | null; subscriptions: ProxyKernelSubscription[] };
+}
+
+export type ProxyKernelKind = 'mihomo' | 'xray';
+
+/** 订阅（给前端看；订阅 URL 与节点明细属敏感数据，不下发） */
+export interface ProxySubscriptionView {
+  id: string;
+  name: string;
+  /** 用户设定：auto 按格式自动选 */
+  kind: 'mihomo' | 'xray' | 'auto';
+  /** 按格式识别出的内核；未拉取过为 null */
+  detected: ProxyKernelKind | null;
+  /** 实际使用的内核 */
+  effective: ProxyKernelKind | null;
+  /** url：订阅链接；inline：直接粘贴的内容 */
+  source: 'url' | 'inline';
+  /** 订阅链接的主机名（脱敏展示） */
+  host: string | null;
+  updatedAt: number;
+  nodeCount: number;
+  /** 逐条解析错误（最多 20 条） */
+  errors: string[];
+  /** 最近一次拉取失败原因 */
+  lastError?: string;
+  /** 最近一次拉取经由：节点 / 系统代理 / 直连 */
+  fetchedVia?: string;
+}
+
+export interface ProxyNodeView {
+  id: string;
+  subId: string;
+  name: string;
+  type: string;
+  server: string;
+  port: number;
+  /** 承载该节点的内核；该订阅所选内核不支持此节点为 null */
+  kernel: ProxyKernelKind | null;
+  /** 本地入站端口（内核运行时） */
+  localPort: number | null;
+  delayMs: number | null;
+  delayError?: string;
+  testedAt?: number;
+}
+
+export interface ProxyKernelState {
+  kind: ProxyKernelKind;
+  installed: boolean;
+  version: string | null;
+  /** 正在下载安装 */
+  installing: boolean;
+  running: boolean;
+  pid: number | null;
+  error?: string;
+}
+
+/** GET /api/proxy/kernel */
+export interface ProxyKernelView {
+  subscriptions: ProxySubscriptionView[];
+  nodes: ProxyNodeView[];
+  selected: string | null;
+  kernels: ProxyKernelState[];
+  /** 订阅存放处：vault 或本地文件 */
+  storage: 'vault' | 'file';
+  /** vault 已启用但锁着：订阅读不出来，内核无法启动 */
+  vaultLocked: boolean;
 }
 
 /** 出口探测结果 */
