@@ -1,4 +1,5 @@
 // HTTP 路由：REST + 静态托管。鉴权 / Origin / Host 校验在这里统一做。
+import { handoffPrefKey } from '@cosyee/shared';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -3299,13 +3300,16 @@ export function createHandler(deps: HttpDeps) {
     // 保存某原账号的交接设置（停止提示条「设置」：只保存，到点交接时使用，不立即执行）
     if (method === 'PUT' && (m = /^\/api\/handoff-prefs\/([^/]+)$/.exec(p))) {
       const account = decodeURIComponent(m[1]!);
-      const known = (aid: string) => aid === 'default' || deps.store.state.accounts.list.some((a) => a.id === aid);
-      if (!known(account)) throw new HttpError(400, '账号不存在');
       const body = await readJson(req);
-      const organize = parseHandoffChoice(body.organize, 'organize');
-      const target = parseHandoffChoice(body.target, 'target');
-      if (!known(organize.account) || !known(target.account)) throw new HttpError(400, '账号不存在');
-      deps.store.setHandoffPref(account, { organize, target });
+      const engine = body.engine ?? 'claude';
+      if (!isEngineId(engine)) throw new HttpError(400, 'engine 不合法');
+      const organize = parseHandoffChoice(body.organize, 'organize', engine);
+      const target = parseHandoffChoice(body.target, 'target', engine);
+      const accounts = engine === 'claude' ? deps.store.state.accounts : deps.store.state[`${engine}Accounts` as const];
+      const known = (aid: string) => aid === 'default' || accounts.list.some(a => a.id === aid);
+      if (![account, organize.account, target.account].every(known)) throw new HttpError(400, '账号不存在');
+      await deps.manager.validateEngineModels(engine, [organize, target]);
+      deps.store.setHandoffPref(handoffPrefKey(engine, account), { organize, target });
       return sendJson(res, 200, { ok: true });
     }
 
@@ -3317,6 +3321,7 @@ export function createHandler(deps: HttpDeps) {
       const body = await readJson(req);
       const organize = parseHandoffChoice(body.organize, 'organize', deps.manager.engineIdOf?.(id));
       const target = parseHandoffChoice(body.target, 'target', deps.manager.engineIdOf?.(id));
+      await deps.manager.validateEngineModels(deps.manager.engineIdOf(id), [organize, target]);
       const r = await deps.manager.handoffSession(id, { organize, target });
       if (!r.ok) return sendJson(res, r.code, { error: r.error });
       deps.manager.notifySidebar();

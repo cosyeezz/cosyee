@@ -1,7 +1,7 @@
 // 会话绑定账号的前端接线：会话行「切换账号」与标题栏账号按钮打开的确认框、对话末尾的等待提示条、
 // 「交给新会话」框与停止提示条上的交接操作、会话详情的账号轨迹。组件本身不访问后端，都在这里调 api。
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { menuModelLabel, recacheCost, type AccountList, type HandoffPrefs, type PriceTable, type SessionAccountUsageSegment, type SessionConfig, type SessionSummary, type StopInfo, type UsageInfo } from '@cosyee/shared';
+import { handoffPrefKey, menuModelLabel, recacheCost, type AccountList, type HandoffPrefs, type PriceTable, type SessionAccountUsageSegment, type SessionConfig, type SessionSummary, type StopInfo, type UsageInfo } from '@cosyee/shared';
 import { engineModels, useEngineAccounts } from './useEngineData';
 import { api, type EngineId } from '../core/api';
 import { entryTitle, claudeUsable } from '../ui/sidebar/accountParts';
@@ -232,8 +232,8 @@ export function useSessionAccount({ engine = 'claude', accounts, claudeAccounts,
   }, [models]);
   const resetChoices = useMemo(() => {
     if (!resetFrom) return null;
-    return resetHandoffChoices({ from: resetFrom, pref: prefs?.[resetFrom] ?? null, session: config, memory: accountConfigs, defaults: defaults ?? FALLBACK_DEFAULTS, models });
-  }, [resetFrom, prefs, config, accountConfigs, defaults, models]);
+    return resetHandoffChoices({ from: resetFrom, pref: prefs?.[handoffPrefKey(engine, resetFrom)] ?? null, session: config, memory: accountConfigs, defaults: defaults ?? FALLBACK_DEFAULTS, models });
+  }, [engine, resetFrom, prefs, config, accountConfigs, defaults, models]);
   const summary = useMemo(() => (resetChoices ? handoffSummaryText(resetChoices, labelOf, modelLabel) : null), [resetChoices, labelOf, modelLabel]);
   const switchSummary = useMemo(() => {
     if (!resetFrom) return null;
@@ -374,6 +374,7 @@ export function useSessionAccount({ engine = 'claude', accounts, claudeAccounts,
     if (from) {
       const sRunning = isCurrent ? running : s.dot === 'running' || s.dot === 'waiting';
       const close = () => setHandoff(null);
+      const handoffEngine = s.engine ?? s.config?.engine ?? 'claude';
       const settings = handoff.mode === 'settings';
       handoffNode = (
         <HandoffDialog
@@ -386,7 +387,7 @@ export function useSessionAccount({ engine = 'claude', accounts, claudeAccounts,
               const o = options.find((x) => x.id === a.id)!;
               return { id: a.id, label: o.label, quota: quota ? quota[a.id] ?? null : undefined, disabled: o.disabled, note: o.note };
             })}
-          pref={handoff.pref[from] ?? null}
+          pref={handoff.pref[handoffPrefKey(handoffEngine, from)] ?? null}
           session={isCurrent ? config ?? null : null}
           models={models}
           memory={accountConfigs}
@@ -395,7 +396,7 @@ export function useSessionAccount({ engine = 'claude', accounts, claudeAccounts,
           running={sRunning}
           onRefreshQuota={refreshQuota}
           onConfirm={async (r) => {
-            if (settings) await api.saveHandoffPref(from, r);
+            if (settings) await api.saveHandoffPref(from, r, handoffEngine);
             else await api.handoffSession(s.id, r);
             void loadPrefs();
           }}

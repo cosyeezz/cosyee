@@ -1335,7 +1335,10 @@ function sanitize(raw: unknown): PersistedState {
       s.stops[sid] = info;
     }
   }
-  s.handoffPrefs = sanitizeHandoffPrefs(o.handoffPrefs, (aid) => aid === 'default' || s.accounts.list.some((x) => x.id === aid));
+  s.handoffPrefs = sanitizeHandoffPrefs(o.handoffPrefs, (aid, engine) => {
+    const accounts = engine && engine !== 'claude' ? s[`${engine}Accounts` as const] : s.accounts;
+    return aid === 'default' || accounts.list.some(x => x.id === aid);
+  });
   for (const [id, e] of entries(o.inflight)) {
     if (!isSafeId(id)) continue;
     s.inflight[id] = { cwd: e.cwd as string, at: num(e.at, 0) };
@@ -1352,25 +1355,28 @@ function sanitize(raw: unknown): PersistedState {
 
 const EFFORT_IDS: Effort[] = ['low', 'medium', 'high', 'xhigh', 'max'];
 
-function sanitizeHandoffChoice(v: unknown, accountOk: (aid: string) => boolean): HandoffChoice | null {
+function sanitizeHandoffChoice(v: unknown, accountOk: (aid: string) => boolean, native: boolean): HandoffChoice | null {
   if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
   const c = v as Record<string, unknown>;
   if (typeof c.account !== 'string' || !accountOk(c.account)) return null;
-  if (typeof c.model !== 'string' || !MODEL_ID_RE.test(c.model)) return null;
+  if (typeof c.model !== 'string' || !(native ? c.model.trim() : MODEL_ID_RE.test(c.model))) return null;
   const out: HandoffChoice = { account: c.account, model: c.model };
   if (EFFORT_IDS.includes(c.effort as Effort)) out.effort = c.effort as Effort;
   return out;
 }
 
 /** 交接设置清洗：key 账号和两组里的账号都须存在，模型 / 思考程度格式合法；不合法的条目丢弃 */
-export function sanitizeHandoffPrefs(raw: unknown, accountOk: (aid: string) => boolean): Record<string, HandoffPref> {
+export function sanitizeHandoffPrefs(raw: unknown, accountOk: (aid: string, engine?: SessionConfig['engine']) => boolean): Record<string, HandoffPref> {
   const out: Record<string, HandoffPref> = {};
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
   for (const [aid, v] of Object.entries(raw as Record<string, unknown>)) {
-    if (!accountOk(aid) || !v || typeof v !== 'object' || Array.isArray(v)) continue;
+    const match = /^(agy|pi|codex):(.+)$/.exec(aid);
+    const engine = (match?.[1] ?? 'claude') as SessionConfig['engine'];
+    const known = (id: string) => accountOk(id, engine);
+    if (!known(match?.[2] ?? aid) || !v || typeof v !== 'object' || Array.isArray(v)) continue;
     const o = v as Record<string, unknown>;
-    const organize = sanitizeHandoffChoice(o.organize, accountOk);
-    const target = sanitizeHandoffChoice(o.target, accountOk);
+    const organize = sanitizeHandoffChoice(o.organize, known, !!match);
+    const target = sanitizeHandoffChoice(o.target, known, !!match);
     if (organize && target) out[aid] = { organize, target };
   }
   return out;

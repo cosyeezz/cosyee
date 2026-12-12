@@ -2891,6 +2891,10 @@ export interface HandoffPref {
 }
 export type HandoffPrefs = Record<string, HandoffPref>;
 
+export function handoffPrefKey(engine: SessionConfig['engine'], account: string) {
+  return !engine || engine === 'claude' ? account : engine + ':' + account;
+}
+
 /**
  * idle：进程在，等待输入；running：一轮进行中（含 result 之后仍有后台子代理在跑、CLI 自动续轮的阶段）；
  * exited：进程已退出（正常或异常，异常时带 error）。

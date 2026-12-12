@@ -1,3 +1,4 @@
+import { handoffPrefKey } from '@cosyee/shared';
 import { readSkillEffectiveFiles } from '../evolve/skillOpt.js';
 import { SKILL_DIR_BY_NAME, listUserSkills } from '../evolve/targets.js';
 import { skillDescription as effectiveDescription } from '../evolve/structure.js';
@@ -3621,6 +3622,21 @@ export class Manager {
     return b && b.engine !== 'claude' ? this.engineAccount?.(b.engine, b.accountId) : this.accounts?.resolve(id);
   }
 
+  async validateEngineModels(engine: EngineId, choices: { account?: string; model: string }[]) {
+    if (engine === 'claude') return;
+    for (const id of new Set(choices.map(c => c.account))) {
+      const account = this.engineAccount?.(engine, id);
+      if (!account || (id && id !== account.id)) throw new HttpError(400, '账号不存在');
+      await this.engineList(account.id);
+      const models = this.modelLists.get(engine + ':' + account.id);
+      for (const choice of choices) {
+        if (choice.account === id && !models?.some(m => m.id === choice.model)) {
+          throw new HttpError(400, '该账号不支持模型 ' + choice.model);
+        }
+      }
+    }
+  }
+
   async engineList(account?: string, refresh = false) {
     const agy = this.engineAccount?.('agy', account);
     const pi = this.engineAccount?.('pi', account);
@@ -6047,7 +6063,7 @@ export class Manager {
     this.stops?.clear(id);
     if (opts.record !== false) {
       try {
-        this.onHandoffStarted?.(fromAccount, { organize: { ...req.organize }, target: { ...req.target } });
+        this.onHandoffStarted?.(handoffPrefKey(this.engineIdOf(id), fromAccount), { organize: { ...req.organize }, target: { ...req.target } });
       } catch { /* 记录失败不影响交接 */ }
     }
     return { ok: true };
@@ -6062,7 +6078,7 @@ export class Manager {
     let organize: HandoffChoice = { account: fromAccount, model: cur.model, effort: cur.effort };
     const def = this.defaultConfigForAccount(id, fromAccount);
     let target: HandoffChoice = { account: fromAccount, model: def.model, effort: def.effort };
-    const saved = this.handoffPrefOf?.(fromAccount) ?? null;
+    const saved = this.handoffPrefOf?.(handoffPrefKey(this.engineIdOf(id), fromAccount)) ?? null;
     if (saved && this.validateHandoffChoice(id, saved.organize).ok) organize = { ...saved.organize };
     if (saved && this.validateHandoffChoice(id, saved.target).ok) target = { ...saved.target };
     return { organize, target };

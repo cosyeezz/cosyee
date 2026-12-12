@@ -408,8 +408,8 @@ export const api = {
   /** 交接设置：按原会话交接前的账号 id 记忆的「整理用 / 新会话用」两组选择 */
   handoffPrefs: () => req<HandoffPrefs>('GET', '/api/handoff-prefs'),
   /** 保存某原账号的交接设置（只保存，到点或「立即执行」时使用） */
-  saveHandoffPref: (account: string, pref: { organize: HandoffChoice; target: HandoffChoice }) =>
-    req<{ ok: true }>('PUT', `/api/handoff-prefs/${encodeURIComponent(account)}`, pref),
+  saveHandoffPref: (account: string, pref: { organize: HandoffChoice; target: HandoffChoice }, engine?: EngineId) =>
+    req<{ ok: true }>('PUT', `/api/handoff-prefs/${encodeURIComponent(account)}`, { ...pref, engine }),
   /** 整理后交给新会话：202 已开始；会话正在执行 409，会话不存在 404，账号 / 模型不可用 400 */
   handoffSession: (id: string, o: { organize: HandoffChoice; target: HandoffChoice }) =>
     req<{ ok: true }>('POST', `/api/sessions/${encodeURIComponent(id)}/handoff`, o),
