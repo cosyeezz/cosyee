@@ -44,19 +44,24 @@ export function DraftAccountPicker({ menu, value, onChange }: DraftAccountPicker
           <Icon name="close" size={12} />
         </button>
       )}
-      {open && (
-        <SwitchAccountDialog
-          pickOnly
-          from={{ id: '', label: menu.defaultLabel }}
-          fromCaption="不选时用"
-          targets={menu.targets}
-          initial={value}
-          running={false}
-          onRefreshQuota={menu.onRefresh}
-          onConfirm={(r) => onChange(r.account)}
-          onClose={() => setOpen(false)}
-        />
-      )}
+      {open && <DraftAccountDialog menu={menu} value={value} onChange={onChange} onClose={() => setOpen(false)} />}
     </div>
+  );
+}
+
+/** 选账号框（会话切换框的 pickOnly 模式）；DraftAccountPicker 和手机端合并选择器共用 */
+export function DraftAccountDialog({ menu, value, onChange, onClose }: DraftAccountPickerProps & { onClose: () => void }) {
+  return (
+    <SwitchAccountDialog
+      pickOnly
+      from={{ id: '', label: menu.defaultLabel }}
+      fromCaption="不选时用"
+      targets={menu.targets}
+      initial={value}
+      running={false}
+      onRefreshQuota={menu.onRefresh}
+      onConfirm={(r) => onChange(r.account)}
+      onClose={onClose}
+    />
   );
 }

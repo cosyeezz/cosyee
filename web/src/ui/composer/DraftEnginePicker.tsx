@@ -1,7 +1,7 @@
 import type { EngineId } from '../../core/api';
 import { SegmentedControl } from '../kit/SegmentedControl';
 
-const items = [
+export const ENGINE_ITEMS = [
   { value: 'claude', label: 'Claude' },
   { value: 'agy', label: 'Agy' },
   { value: 'pi', label: 'Pi' },
@@ -9,5 +9,5 @@ const items = [
 ] as const;
 
 export function DraftEnginePicker({ value, onChange }: { value: EngineId; onChange: (engine: EngineId) => void }) {
-  return <SegmentedControl size="sm" aria-label="会话引擎" items={items} value={value} onChange={onChange} />;
+  return <SegmentedControl size="sm" aria-label="会话引擎" items={ENGINE_ITEMS} value={value} onChange={onChange} />;
 }

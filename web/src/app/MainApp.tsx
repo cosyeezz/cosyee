@@ -9,6 +9,7 @@ import {
 } from '@cosyee/shared';
 import type { ContextSkill, SpeechUsageView, TranslationMap } from '@cosyee/shared';
 import { DraftEnginePicker } from '../ui/composer/DraftEnginePicker';
+import { DraftSetupPicker } from '../ui/composer/DraftSetupPicker';
 import { useEngineAccounts, useEngineData } from './useEngineData';
 import { api, type EngineId, isTransientDisconnectError, socket } from '../core/api';
 import { getHistory } from '../core/historyCache';
@@ -3640,6 +3641,26 @@ export function MainApp() {
           onRefreshModels={claude ? refreshModels : engineData.refresh}
           footLeft={showWorkspacePicker ? (
             // 只在新会话（还没发出第一条消息）时显示；会话开始后工作空间与账号就固定了
+            narrow ? (
+              <DraftSetupPicker
+                engine={draftEngine}
+                onEngineChange={changeDraftEngine}
+                workspace={{
+                  workspaces: wsState.list,
+                  currentWorkspace: selCwd,
+                  onSelectWorkspace: selectWorkspace,
+                  onOpenFolder: openFolder,
+                  onMoveToTop: moveWorkspaceTop,
+                  onRemove: removeWorkspace,
+                  onReveal: remote ? undefined : revealWorkspace,
+                }}
+                account={sel && acctUi.draftAccounts ? {
+                  menu: acctUi.draftAccounts,
+                  value: draftAcct && draftAcct.id === sel.id ? draftAcct.account : null,
+                  onChange: pickDraftAccount,
+                } : undefined}
+              />
+            ) : (
             <>
               <DraftEnginePicker value={draftEngine} onChange={changeDraftEngine} />
               <WorkspaceMenu
@@ -3659,6 +3680,7 @@ export function MainApp() {
                 />
               )}
             </>
+            )
           ) : undefined}
         />
       </div>
