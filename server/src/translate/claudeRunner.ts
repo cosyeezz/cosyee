@@ -170,6 +170,7 @@ export function createClaudeRunner(deps: ClaudeTranslateDeps, route: TranslateRo
 
   let used = false;
   const run = async (r: TranslateRun): Promise<TranslateRunResult> => {
+    if (r.images?.length) throw new Error('该模型路线不支持图片');
     if (used) throw new Error('翻译进程只能用一次');
     used = true;
     if (r.signal.aborted) throw new Error('已取消');

@@ -10,6 +10,7 @@ export interface TranslateUsageMeta {
 }
 
 export interface TranslateRun {
+  images?: { mimeType: string; data: string }[];
   /** 目标语言 */
   lang: TranslateLang;
   /** 原文 */

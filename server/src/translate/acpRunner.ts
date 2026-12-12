@@ -166,6 +166,7 @@ export class AcpTranslatePools {
     const effort = opts?.effort ?? LOWEST_EFFORT[backend];
 
     const run = async (r: TranslateRun): Promise<TranslateRunResult> => {
+      if (r.images?.length) throw new Error('该模型路线不支持图片');
       if (r.signal.aborted) throw new Error('已取消');
       // 等预热探测结束再跑：探测会话还开着时同进程再开会话（CodeBuddy 一进程只支持一个 prompt）会吞掉结果、永不返回。
       // 换号后新建的待命会被立刻拿来重试，正好撞上这个窗口。探测失败不拦，照常跑

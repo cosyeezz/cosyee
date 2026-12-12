@@ -147,7 +147,10 @@ export function createPiRunner(deps: PiTranslateDeps, route: TranslateRoute, opt
           dispose();
         }
       };
-      proc.request('prompt', { message: opts?.rawMessage ? r.text : translateUserMessage(r.lang, r.text) }, 60_000).then(
+      proc.request('prompt', {
+        message: opts?.rawMessage ? r.text : translateUserMessage(r.lang, r.text),
+        images: r.images?.map(({ mimeType, data }) => ({ type: 'image', mimeType, data })),
+      }, 60_000).then(
         (res) => {
           if (!res.success) {
             done(() => reject(new Error(`Pi：${res.error || '拒绝了请求'}`)));
