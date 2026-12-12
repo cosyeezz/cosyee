@@ -136,3 +136,9 @@ it('压缩写边界，回退切到分叉文件并截断历史', async () => {
   expect(rows.some(r => r.subtype === 'compact_boundary')).toBe(true);
   expect(rows.some(r => r.uuid === 'two')).toBe(false);
 });
+
+it('宿主压缩命令走 compact RPC 并结束回合', async () => {
+  engine.send('/compact focus', config);
+  await idle();
+  expect(ended).toHaveBeenCalledWith(expect.objectContaining({ ok: true, compactedInTurn: true }));
+});

@@ -25,8 +25,8 @@ import { DEFAULT_CODEBUDDY_MODEL_MAP } from './codebuddy/anthropic.js';
 import { newGatewayKey, type GatewayKeyStore } from './codebuddy/keys.js';
 import { buildAccountUsageSegments, type LedgerService } from './ledger/service.js';
 import { browseDir, statFolder, statPicked } from './browse.js';
-import { validateConfig } from './claude/runner.js';
-import { validateEngineConfig } from './engine/validate.js';
+import { isEngineId } from './engine/sessionEngines.js';
+import { agyModels, validateEngineConfig } from './engine/validate.js';
 import type { Manager } from './claude/manager.js';
 import { runSnippet } from './exec.js';
 import { openDownload, openRaw, previewFile, resolveForAction } from './files.js';
@@ -411,14 +411,14 @@ export function fromLocal(req: IncomingMessage): boolean {
 }
 
 /** 交接设置里的一组（账号 / 模型 / 思考程度）：不合法抛 400 */
-function parseHandoffChoice(v: unknown, name: string): HandoffChoice {
+function parseHandoffChoice(v: unknown, name: string, engine: import('./engine/types.js').EngineId = 'claude'): HandoffChoice {
   const o = v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
   if (!o) throw new HttpError(400, `${name} 不合法`);
   if (typeof o.account !== 'string' || !o.account) throw new HttpError(400, `${name}.account 不合法`);
   if (typeof o.model !== 'string' || !o.model) throw new HttpError(400, `${name}.model 不合法`);
   if (o.effort !== undefined && typeof o.effort !== 'string') throw new HttpError(400, `${name}.effort 不合法`);
   try {
-    validateConfig({ model: o.model, effort: (o.effort ?? 'medium') as Effort });
+    validateEngineConfig(engine, { model: o.model, effort: (o.effort ?? 'medium') as Effort }, engine === 'agy' ? agyModels : undefined);
   } catch (e) {
     throw new HttpError(400, e instanceof Error ? e.message : String(e));
   }
@@ -3122,6 +3122,24 @@ export function createHandler(deps: HttpDeps) {
       return sendJson(res, 200, { ok: true });
     }
 
+    if (method === 'GET' && p === '/api/engines') {
+      return sendJson(res, 200, await deps.manager.engineList(q.get('account') ?? undefined));
+    }
+    if (method === 'POST' && p === '/api/sessions') {
+      const body = await readJson(req);
+      const cwd = needCwd(body.cwd);
+      const sessionId = randomUUID();
+      const engine = body.engine ?? body.config?.engine ?? 'claude';
+      const defaults = deps.store.state.engineConfigs?.[engine + ':' + (body.account ?? '')] ?? deps.store.state.engineConfigs?.[engine + ':'];
+      const config = { ...(engine === 'claude' ? deps.store.state.defaults : defaults), ...(body.config ?? {}), engine };
+      try {
+        if (config.engine === 'pi') await deps.manager.engineList(body.account);
+        deps.manager.createDraft(sessionId, cwd, config, body.account);
+      } catch (e) {
+        throw new HttpError(400, e instanceof Error ? e.message : String(e));
+      }
+      return sendJson(res, 200, { sessionId, cwd, config });
+    }
     if (method === 'GET' && p === '/api/sessions') return sendJson(res, 200, await deps.sessions.list(needCwd(q.get('cwd'))));
 
     if (method === 'GET' && (m = /^\/api\/sessions\/([^/]+)\/history$/.exec(p))) {
@@ -3198,7 +3216,7 @@ export function createHandler(deps: HttpDeps) {
       if (account === undefined) throw new HttpError(400, 'account 不合法');
       const ctx = await deps.manager.setDraftAccount(id, body.cwd, account);
       // 记住上次新会话选的账号（清掉选择 = 下次回落新会话默认账号）
-      deps.store.setLastDraftAccount(account);
+      if ((deps.manager.engineIdOf?.(id) ?? 'claude') === 'claude') deps.store.setLastDraftAccount(account);
       return sendJson(res, 200, ctx);
     }
 
@@ -3291,8 +3309,8 @@ export function createHandler(deps: HttpDeps) {
       if (!isSafe(id)) throw new HttpError(400, '会话 id 不合法');
       if (!deps.accounts) throw new HttpError(404, '未找到');
       const body = await readJson(req);
-      const organize = parseHandoffChoice(body.organize, 'organize');
-      const target = parseHandoffChoice(body.target, 'target');
+      const organize = parseHandoffChoice(body.organize, 'organize', deps.manager.engineIdOf?.(id));
+      const target = parseHandoffChoice(body.target, 'target', deps.manager.engineIdOf?.(id));
       const r = await deps.manager.handoffSession(id, { organize, target });
       if (!r.ok) return sendJson(res, r.code, { error: r.error });
       deps.manager.notifySidebar();
@@ -3320,6 +3338,13 @@ export function createHandler(deps: HttpDeps) {
       return sendJson(res, 200, { ok: true });
     }
 
+    if (method === 'POST' && (m = /^\/api\/sessions\/([^/]+)\/rewind$/.exec(p))) {
+      const id = decodeURIComponent(m[1]!);
+      const body = await readJson(req);
+      if (!isSafe(id) || typeof body.targetId !== 'string' || !isSafe(body.targetId)) throw new HttpError(400, '会话或消息 id 不合法');
+      const result = await deps.manager.rewindSession(id, needCwd(body.cwd), body.targetId, body.config);
+      return sendJson(res, 200, result);
+    }
     if (method === 'POST' && (m = /^\/api\/sessions\/([^/]+)\/fork$/.exec(p))) {
       const body = await readJson(req);
       const id = decodeURIComponent(m[1]!);
@@ -3447,8 +3472,11 @@ export function createHandler(deps: HttpDeps) {
     if (method === 'POST' && p === '/api/defaults') {
       const body = await readJson(req);
       const c = { model: body.model, effort: body.effort };
+      const engine = body.engine ?? 'claude';
       try {
-        validateConfig(c);
+        if (!isEngineId(engine)) throw new Error('engine 不合法');
+        const models = engine === 'pi' ? (await deps.manager.engineList(body.account)).find(e => e.id === engine)?.models : undefined;
+        validateEngineConfig(engine, c, engine === 'agy' ? agyModels : models?.map(m => m.id));
       } catch (e) {
         throw new HttpError(400, e instanceof Error ? e.message : String(e));
       }
@@ -3457,7 +3485,8 @@ export function createHandler(deps: HttpDeps) {
       if (account !== undefined && account !== null && (typeof account !== 'string' || !(account === 'default' || ACCOUNT_ID_RE.test(account)))) {
         throw new HttpError(400, 'account 不合法');
       }
-      deps.store.rememberModelChoice(c, account || undefined);
+      if (engine === 'claude') deps.store.rememberModelChoice(c, account || undefined);
+      else deps.store.rememberEngineChoice(engine, c, account || undefined);
       return sendJson(res, 200, { ok: true });
     }
 

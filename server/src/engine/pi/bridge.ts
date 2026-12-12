@@ -102,7 +102,8 @@ export class PiBridge {
           const res = engine.recordDecision(text, args.all !== undefined);
           return res.ok ? result('Recorded') : result(res.error, true);
         } },
-        { def: REQUEST_COMPACTION_TOOL, call: async () => {
+        { def: REQUEST_COMPACTION_TOOL, call: async args => {
+          init.advisor?.request(typeof args?.focus === 'string' ? args.focus : '');
           engine.requestCompaction();
           return result('Compaction requested.');
         } },

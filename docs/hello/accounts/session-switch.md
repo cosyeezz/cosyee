@@ -24,6 +24,8 @@ paths:
 
 ## 概要
 
+- 非 Claude 主会话由 SessionEngines 保存账号，沿用 Manager.switchSessionAccount 的排空和退出流程。Agy 复制 conversations 下原生数据库与 WAL、SHM，加载失败时退回原账号发起同引擎交接。Pi 改 PI_CODING_AGENT_DIR，续接原 session 文件。
+
 - 账号模型：只有并行语义。每个会话绑定一个账号 `state.accounts.sessions[sid]`；`Accounts.resolve(sid)` = 绑定账号（存在、目录在、未停用、已登录）否则回落全局默认账号 `active`（新会话默认账号；`default` 不可见时回落第一个已登录未停用账号）。没有切换模式，会话级 pin / once 也取消。`Accounts.bind / unbind / boundAccount` 管绑定。移除 Claude 族账号（含隐藏本机 `default`）时保留会话绑定，让 `SessionSummary.accountMissing` 为 `true`（`account` 保留原 id，`workspaces.ts` sanitize 也不清理已移除账号的绑定）。
 - 新会话默认账号：`Accounts.setDefaultAccount(id)`（原 switchTo）只写 `active`、`setActiveConfigDir`、`notify:'refresh'`，不停任何进程、不打断会话、不整页刷新；已是默认账号什么都不做，停用 / 未登录 / 目录没了抛 400 / 410。
 - 新会话首条消息（`Manager.send` 的 isNew → `noteNewSessionStart`）：先 `alignedForSend` 解析账号并对齐模型，再把实际账号设为新会话默认账号，并经 `onNewSessionStart`（server.ts）调 `StateStore.rememberModelChoice(config, account)`（写 `accountConfigs[account]` 与 `defaults` 的 model / effort）和 `setLastDraftAccount(account)`；与 `/api/defaults`、`/api/sessions/:id/draft-account` 共用同两个方法。记录失败只 warn，不影响发送。草稿选号仍走 `setDraftAccount`，先 `validateTarget`，校验不过回 error 不发消息。

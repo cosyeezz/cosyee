@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { sessionOriginChain, type DeletedSession } from '@cosyee/shared';
-import { isSessionUuid, projectsDir } from './paths.js';
+import { cosyeeHome, isSessionUuid, projectsDir } from './paths.js';
 import type { Pins } from './pins.js';
 import type { LocatedSession } from './sessions.js';
 import type { DotState } from './state.js';
@@ -198,7 +198,7 @@ export class Trash {
     const dir = path.resolve(loc.dir);
     const file = path.resolve(loc.file);
     const side = path.resolve(dir, id);
-    if (path.dirname(dir) !== root) throw new HttpError(400, '会话目录不在 projects 下');
+    if (path.dirname(dir) !== root && path.dirname(dir) !== path.resolve(cosyeeHome(), 'engine-projects')) throw new HttpError(400, '会话目录不在 projects 下');
     if (file !== path.join(dir, `${id}.jsonl`)) throw new HttpError(400, '会话文件路径不合法');
     if (path.dirname(side) !== dir || path.basename(side) !== id) throw new HttpError(400, '会话附属目录路径不合法');
     return { file, side };

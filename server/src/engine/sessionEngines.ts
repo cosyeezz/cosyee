@@ -1,4 +1,4 @@
-// 会话 → 主引擎绑定表（sessionId → { engine, nativeId }），落盘 <cosyee 数据目录>/session-engines.json。
+// 会话 → 主引擎绑定表（sessionId → { engine, accountId?, nativeId? }），落盘 <cosyee 数据目录>/session-engines.json。
 // 没有记录 = claude（老会话零影响）。写法参照 SessionAccounts：内存表 + 变更即同步原子落盘。
 import fs from 'node:fs';
 import path from 'node:path';
@@ -8,6 +8,8 @@ import type { EngineId } from './types.js';
 
 export interface SessionEngineBinding {
   engine: EngineId;
+  /** agy 和 pi 的账号属于各自的后端，不能写入 Claude 的账号表。 */
+  accountId?: string;
   /** 引擎原生会话 id（agy / pi 的会话 id；claude 与 sessionId 相同，不记） */
   nativeId?: string;
 }
@@ -42,7 +44,11 @@ export class SessionEngines {
       if (!v || typeof v !== 'object') continue;
       const r = v as Record<string, unknown>;
       if (!isEngineId(r.engine)) continue;
-      this.table.set(sid, { engine: r.engine, ...(typeof r.nativeId === 'string' && r.nativeId ? { nativeId: r.nativeId } : {}) });
+      this.table.set(sid, {
+        engine: r.engine,
+        ...(typeof r.accountId === 'string' && r.accountId ? { accountId: r.accountId } : {}),
+        ...(typeof r.nativeId === 'string' && r.nativeId ? { nativeId: r.nativeId } : {}),
+      });
     }
   }
 
@@ -62,9 +68,13 @@ export class SessionEngines {
   }
 
   set(sessionId: string, binding: SessionEngineBinding): void {
-    const next: SessionEngineBinding = { engine: binding.engine, ...(binding.nativeId ? { nativeId: binding.nativeId } : {}) };
+    const next: SessionEngineBinding = {
+      engine: binding.engine,
+      ...(binding.accountId ? { accountId: binding.accountId } : {}),
+      ...(binding.nativeId ? { nativeId: binding.nativeId } : {}),
+    };
     const old = this.table.get(sessionId);
-    if (old && old.engine === next.engine && old.nativeId === next.nativeId) return;
+    if (old && old.engine === next.engine && old.nativeId === next.nativeId && old.accountId === next.accountId) return;
     this.table.set(sessionId, next);
     this.save();
   }

@@ -33,6 +33,15 @@ afterEach(() => {
 });
 
 describe('EngineCore', () => {
+  it.each(['fatal', 'rate_limit'] as const)('停止 %s 保留队列', kind => {
+    const { core, hooks, deliver } = setup();
+    core.send('later', config, 'b', 'later');
+    core.turnEnd({ kind, reason: 'error' });
+    expect(hooks.onStopped).toHaveBeenCalledWith({ kind, reason: 'error' });
+    expect(deliver).toHaveBeenCalledOnce();
+    expect(core.queueItems()[0]).toMatchObject({ id: 'b', held: 'restart' });
+  });
+
   it('主动关停后的退出只记中断，不触发自动重试', () => {
     const { core, hooks } = setup();
     core.shutdown();

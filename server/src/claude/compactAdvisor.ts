@@ -9,7 +9,7 @@ const FIRST_THRESHOLD_MAX = 150_000;
 const STEP_THRESHOLD_PCT = 13;
 
 /** 首档阈值：min(基准的 65%, 15 万) */
-function firstThreshold(base: number): number {
+export function firstThreshold(base: number): number {
   return Math.min((FIRST_THRESHOLD_PCT / 100) * base, FIRST_THRESHOLD_MAX);
 }
 

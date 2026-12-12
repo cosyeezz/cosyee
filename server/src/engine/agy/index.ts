@@ -1,9 +1,10 @@
+import { agyModels } from '../validate.js';
 import type { SessionConfig } from '@cosyee/shared';
 import { randomUUID } from 'node:crypto';
 import type { Json } from '../../transcript.js';
 import type { RunnerInit, RunnerStopInfo } from '../../claude/runner.js';
 import { gateReason } from '../../claude/notices.js';
-import { agyAccountArgs, agyAccountEnv, agyGeminiDir } from '../../accounts/agy-env.js';
+import { agyAccountArgs, agyAccountEnv, agyGeminiDir, ensureAgyToolGuard } from '../../accounts/agy-env.js';
 import { agyQuotaError, agyUpstreamError } from '../../delegate/agyAcp.js';
 import { DelegateJobs } from '../../delegate/jobs.js';
 import type { MainEngine, EngineCaps } from '../types.js';
@@ -14,7 +15,7 @@ import { ccTool } from '../kit/toolNames.js';
 import { TranscriptStore } from '../kit/transcript.js';
 import { Acp, elicit } from './acp.js';
 import { bridge } from './bridge.js';
-import { denyNative, installHooks, MainHooks } from './hookCli.js';
+import { denyNative, MainHooks } from './hookCli.js';
 import { promptBlocks, Turn, type UsageSink } from './turn.js';
 
 export interface AgyExtra {
@@ -27,16 +28,19 @@ export interface AgyExtra {
   baseDeny?: string[];
   reminders?: () => { id: string; text: string }[];
   onUsage?: UsageSink;
+  onContext?: (used: number, window: number) => void;
 }
+
+export const agyCaps: EngineCaps = {
+  steer: true, rewind: false, fork: true, compact: 'host', controlRequests: [], images: true,
+  models: async () => agyModels.map(id => ({
+    id, name: id, efforts: ['low', 'medium', 'high', 'xhigh'],
+  })),
+};
 
 export class AgyEngine extends EngineCore implements MainEngine {
   readonly engine = 'agy';
-  readonly caps: EngineCaps = {
-    steer: true, rewind: false, fork: true, compact: 'host', controlRequests: [], images: true,
-    models: async () => ['gemini-4-hydrogen-low', 'gemini-4-neon-low'].map(id => ({
-      id, name: id, efforts: ['low', 'medium', 'high', 'xhigh'],
-    })),
-  };
+  readonly caps = agyCaps;
   readonly cwd: string;
   readonly accountId: string | null;
   readonly startPeerPrompt: string;
@@ -95,7 +99,14 @@ export class AgyEngine extends EngineCore implements MainEngine {
   async rewind(_targetId: string): Promise<Json> { throw Error('agy 不支持回退'); }
   async request(_subtype: string, _extra?: Json, _timeoutMs?: number): Promise<Json> { throw Error('agy 不支持 control request'); }
 
+  async loadSession() {
+    this.start();
+    await this.ensureStarted();
+    if (!this.connected) throw Error('agy session/load 失败');
+  }
+
   async fork(): Promise<string> {
+    await this.loadSession();
     if (!this.connected || !this.canReset()) throw Error('请等待 agy 会话空闲');
     await this.historyPending;
     const result = await this.proc!.call('session/fork', { sessionId: this.sid, cwd: this.cwd, mcpServers: [] });
@@ -142,7 +153,7 @@ export class AgyEngine extends EngineCore implements MainEngine {
     const env = this.opts.extraEnv?.() ?? {};
     const api = new URL(this.extra.apiUrl ?? env.COSYEE_API_URL);
     if (api.protocol !== 'http:' || !['127.0.0.1', 'localhost', '[::1]'].includes(api.hostname)) throw Error('MCP 桥必须使用本机 HTTP 地址');
-    installHooks(agyGeminiDir(dir));
+    ensureAgyToolGuard(agyGeminiDir(dir));
     this.mcp = bridge(this, this.opts, this.jobs, () => this.deny, this.startPeerPrompt);
     this.local = new MainHooks(this.mcp.token, () => this.reminders(), (n, i) => this.gate(n, i),
       text => this.persistMessage(this.history.inject(text)));
@@ -207,7 +218,7 @@ export class AgyEngine extends EngineCore implements MainEngine {
   }
 
   private submit(text: string, d: Delivery) {
-    const turn = this.current ??= new Turn(this.sessionId, d.config.model, text.trim() === '/compact',
+    const turn = this.current ??= new Turn(this.sessionId, d.config.model, /^\/compact(?:\s|$)/.test(text.trim()),
       e => this.emit(e), this.extra.onUsage);
     turn.pending++;
     this.enqueue(async () => {
@@ -275,8 +286,6 @@ export class AgyEngine extends EngineCore implements MainEngine {
       clearInterval(this.backgroundTimer);
       this.backgroundTimer = setInterval(() => this.syncJobs(), 500);
       this.syncJobs();
-      // Core 有排队消息时会直接续轮并清除停止原因。额度耗尽时保留用户消息供换号恢复。
-      if (stopped?.kind === 'rate_limit') this.reclaimStdinQueued();
       this.turnEnd(stopped);
     });
   }
@@ -286,6 +295,9 @@ export class AgyEngine extends EngineCore implements MainEngine {
   }
 
   private emit(event: EngineEvent) {
+    if (event.type === 'usage') this.extra.onContext?.(event.contextUsed, event.contextWindow);
+    if (event.type === 'toolStart' && /(^|[_.:])delegate$/.test(event.name)) this.mcp?.delegateStart(event.id);
+    if (event.type === 'toolEnd') this.mcp?.toolEnd(event.id);
     if (event.type === 'toolStart') this.toolStart(event.id);
     if (event.type === 'toolEnd') this.toolEnd(event.id);
     if (event.type === 'textDelta' || event.type === 'thinkingDelta') this.generating();

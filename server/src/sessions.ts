@@ -594,7 +594,13 @@ export class Sessions {
   // ───────────── 列表 ─────────────
 
   async list(cwd: string): Promise<SessionSummary[]> {
-    const dir = await this.projectDir(cwd);
+    const rows = await Promise.all([projectsDir(), path.join(cosyeeHome(), 'engine-projects')]
+      .map(root => this.listRoot(cwd, root)));
+    return rows.flat().sort((a, b) => b.lastActiveAt - a.lastActiveAt);
+  }
+
+  private async listRoot(cwd: string, root: string): Promise<SessionSummary[]> {
+    const dir = await this.projectDir(cwd, root);
     if (!dir) return [];
     let names: string[];
     try {

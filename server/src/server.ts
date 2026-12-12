@@ -126,7 +126,7 @@ import { ToolProfiles } from './toolProfiles.js';
 import { ToolStatsStore } from './toolStats.js';
 import { CompactStatsStore } from './compactStats.js';
 import { DotState } from './state.js';
-import { UsageProvider, fetchUsage } from './usage.js';
+import { UsageProvider, fetchUsage, fetchAgyUsage } from './usage.js';
 import { CliModelsDisk, CliModelsProvider, fetchCliModels, type FetchedModels } from './cliModels.js';
 import { HttpError, MAX_PLAN_SESSIONS, StateStore, Workspaces } from './workspaces.js';
 import { setDelegateTuning } from './delegate/tuning.js';
@@ -261,6 +261,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   };
   const workspaces = new Workspaces(store);
   const dots = new DotState(store);
+  const engines = new SessionEngines();
   const sessions = new Sessions(dots, null, path.join(opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), 'session-scans.json'));
   const delegateRecord = new DelegateRecorder(path.join(opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), 'delegates'));
   // Pins 的到期回调需要 manager，manager 又需要 pins：用闭包延后取
@@ -501,8 +502,13 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     delegateEntries: (id, toolUseId) => delegateRecord.read(id, toolUseId),
     delegateUsages: (id) => delegateRecord.listUsage(id),
     // 会话实际账号 id（有绑定且账号已移除时保留原绑定 id 并标 accountMissing）
-    accountOf: (id) => (accounts ? accounts.sessionAccountState(id).id : null),
-    accountMissingOf: (id) => (accounts ? accounts.sessionAccountState(id).missing : false),
+    accountOf: (id) => engines.get(id).accountId ?? (accounts ? accounts.sessionAccountState(id).id : null),
+    accountMissingOf: (id) => {
+      const b = engines.get(id);
+      if (b.engine === 'agy') return !b.accountId || !agyAccounts?.accountFor(b.accountId);
+      if (b.engine === 'pi') return !b.accountId || !piAccounts?.accountFor(b.accountId);
+      return accounts ? accounts.sessionAccountState(id).missing : false;
+    },
     accountSwitchingOf: (id) => manager.pendingAccountSwitch(id),
     planOf: (id) => {
       const list = store.state.plans[id];
@@ -862,7 +868,16 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     notifySidebar();
   };
   const manager = new Manager({
-    engines: new SessionEngines(),
+    engines,
+    engineAccount: (engine, id) => (engine === 'agy'
+      ? id ? agyAccounts?.accountFor(id) : agyAccounts?.activeAccount()
+      : id ? piAccounts?.accountFor(id) : piAccounts?.active()) ?? null,
+    piModels: async id => {
+      const acc = id ? piAccounts?.accountFor(id) : piAccounts?.active();
+      if (!acc) return [];
+      const list = await piBackend.models({ cwd: cosyeeHome(), accountId: acc.id });
+      return list.models.map(m => ({ id: acc.provider + '/' + m.value, name: m.displayName, efforts: m.efforts }));
+    },
     evolve,
     translations: translationStore,
     toolProfiles,
@@ -916,7 +931,9 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
         const cur = store.state.sessionConfigs[id];
         if (cur && cur.model === c.model && cur.effort === c.effort && !!cur.ultracode === !!c.ultracode && (cur.permissionMode ?? 'auto') === (c.permissionMode ?? 'auto')) return;
         delete store.state.sessionConfigs[id]; // 重新插入，保持「最近使用」在末尾
+        const engine = engines.get(id).engine;
         store.state.sessionConfigs[id] = {
+          ...(engine === 'claude' ? {} : { engine }),
           model: c.model,
           effort: c.effort,
           ...(c.ultracode ? { ultracode: true } : {}),
@@ -1225,6 +1242,16 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   };
   const usage = {
     get: (mode: boolean | 'normal' | 'refresh' | 'cached' | 'turn', session?: string | null, accountId?: string | null) => {
+      const binding = session ? engines.get(session) : null;
+      if (binding?.engine === 'pi') return Promise.resolve(null);
+      if (binding?.engine === 'agy') {
+        const id = accountId ?? binding.accountId;
+        const account = id ? agyAccounts?.accountFor(id) : agyAccounts?.activeAccount();
+        if (!account) return Promise.resolve(null);
+        const p = providerFor(usages, d => new UsageProvider(() => fetchAgyUsage(d)), 'agy:' + account.id, account.dir);
+        if (mode === 'cached') return Promise.resolve(p.peek());
+        return mode === 'turn' ? p.afterTurn() : p.get(mode === true || mode === 'refresh');
+      }
       // account 优先（账号菜单里逐个账号看额度）：必须是已存在的账号，各账号各自缓存
       if (accountId) {
         const dir = accounts?.dirFor(accountId) ?? (accountId === DEFAULT_ID ? null : undefined);

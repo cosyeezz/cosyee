@@ -58,7 +58,7 @@ export const claudeCaps: EngineCaps = {
   compact: 'native',
   controlRequests: CLAUDE_CONTROL_REQUESTS,
   images: true,
-  // 仓库没有集中的 claude 模型清单（模型表按账号由 CLI 缓存，见 cliModels.ts）；P1 先返回空，之后阶段接 /api/engines 时再补
+  // 模型表按账号缓存，Manager.engineList 读取 cliModels.ts 的结果。
   models: async () => [],
 };
 
@@ -101,6 +101,8 @@ export interface MainEngine {
   inject(text: string, config: SessionConfig): void;
   pushExternal(e: Json): void;
   interrupt(): void;
+  fork?(targetId?: string): Promise<string>;
+  loadSession?(): Promise<void>;
   rewind(targetId: string): Promise<Json>;
   sendNow(id: string): Promise<{ ok: boolean; state?: string }>;
   cancelQueued(id: string): Promise<{ ok: boolean; text?: string }>;

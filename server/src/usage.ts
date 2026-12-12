@@ -1,6 +1,12 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import { agyAccountEnv } from './accounts/agy-env.js';
+import { parseQuota } from './accounts/agy-status.js';
+import { resolveAgy } from './delegate/agy.js';
 // 订阅额度：起一个不发消息的 claude 进程，发 control_request get_usage 取额度（不调用模型、不写会话记录）。
 // 只下发 limits 里的百分比 / 重置时间 / 模型名，不含账号、花费、使用习惯等其它字段。
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import os from 'node:os';
 import type { UsageInfo, UsageLimit, UsageSeverity } from '@cosyee/shared';
 import { LineSplitter } from './transcript.js';
@@ -245,5 +251,47 @@ export class UsageProvider {
       return c.value;
     }
     return this.startFetch();
+  }
+}
+
+export function parseAgyUsage(raw: Json, at = Date.now()): UsageInfo | null {
+  const groups = raw?.command?.data?.groups;
+  if (!Array.isArray(groups)) return null;
+  const quota = parseQuota({ response: { groups: groups.map(g => ({
+    displayName: g?.name,
+    buckets: Array.isArray(g?.buckets) ? g.buckets.map((b: Json) => ({
+      bucketId: b.id, window: b.window, remainingFraction: b.remaining_fraction, resetTime: b.reset_time,
+    })) : [],
+  })) } }, at);
+  if (!quota) return null;
+  return { at, limits: quota.groups.flatMap(group => group.buckets.map(b => ({
+    kind: /week|7d/i.test(b.window) ? 'weekly' as const : 'session' as const,
+    model: group.name, percent: b.percent, resetsAt: b.resetsAt, severity: b.severity,
+  }))) };
+}
+
+// usage 子命令不接受 ACP 的 --gemini-dir / --app-data-dir，隔离 HOME，只复制令牌。
+export async function fetchAgyUsage(dir: string | null): Promise<UsageInfo | null> {
+  const exe = resolveAgy();
+  if (!exe || !dir) return null;
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), 'cosyee-agy-usage-'));
+  const account = path.join(home, '.gemini', 'antigravity-cli');
+  const token = 'antigravity-oauth-token';
+  try {
+    const source = path.join(dir, token);
+    if (!(await fs.lstat(source)).isFile()) return null;
+    await fs.mkdir(account, { recursive: true });
+    await fs.copyFile(source, path.join(account, token));
+    const { stdout } = await promisify(execFile)(exe, ['usage', '--json'], {
+      cwd: home, timeout: TIMEOUT, windowsHide: true,
+      env: { ...agyAccountEnv(dir), HOME: home, USERPROFILE: home, APPDATA: home, LOCALAPPDATA: home },
+    });
+    return parseAgyUsage(JSON.parse(stdout));
+  } catch {
+    return null;
+  } finally {
+    // Windows 的 agy 更新器可能短暂占用 update.lock，先移除凭据。
+    await fs.rm(path.join(account, token), { force: true });
+    await fs.rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 }

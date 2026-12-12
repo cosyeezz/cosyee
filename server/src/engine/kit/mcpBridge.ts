@@ -16,7 +16,7 @@ export interface EngineMcpOptions extends Omit<ConstructorParameters<typeof Cosy
   skills?: () => SkillScope;
 }
 
-const tokens = new Map<string, { sessionId: string; profile: EngineMcpOptions['profile'] }>();
+const tokens = new Map<string, { sessionId: string; delegates: string[]; profile: EngineMcpOptions['profile'] }>();
 const sessions = new Map<string, () => void>();
 
 export function registerEngineMcp(sessionId: string, opts: EngineMcpOptions) {
@@ -40,8 +40,16 @@ export function registerEngineMcp(sessionId: string, opts: EngineMcpOptions) {
     unregister();
   };
   sessions.set(sessionId, dispose);
-  tokens.set(token, { sessionId, profile: opts.profile });
-  return { token, dispose };
+  const delegates: string[] = [];
+  tokens.set(token, { sessionId, delegates, profile: opts.profile });
+  return {
+    token, dispose,
+    delegateStart: (id: string) => delegates.push(id),
+    toolEnd(id: string) {
+      const index = delegates.indexOf(id);
+      if (index >= 0) delegates.splice(index, 1);
+    },
+  };
 }
 
 const prefix = 'mcp__cosyee__';
@@ -88,5 +96,10 @@ export async function engineRpc(token: string, read: () => Promise<Json>) {
       profile.disabledAgents.delegate.some((a) => a.toLowerCase() === agent.trim().toLowerCase())) {
     return error(-32602, 'Agent disabled');
   }
-  return { status: 200, body: await handler.handle({ ...msg, params: { ...msg.params, name } }) };
+  const params = { ...msg.params, name };
+  if (name === 'delegate' && session.delegates.length) {
+    const toolUseId = session.delegates.shift();
+    params._meta = { 'cosyee/toolUseId': toolUseId, ...params._meta };
+  }
+  return { status: 200, body: await handler.handle({ ...msg, params }) };
 }

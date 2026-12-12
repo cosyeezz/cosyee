@@ -807,6 +807,10 @@ export class EngineCore {
   }
 
   private resume(): void {
+    if (this.stopped) {
+      this.reclaimStdinQueued();
+      return this.finishTurn();
+    }
     if ((this.draining && !(this._drainReason === 'account' && this.awaited)) ||
         (this.interrupted && !this.urgent)) return this.finishTurn();
     const detail = this.waitingDetail();

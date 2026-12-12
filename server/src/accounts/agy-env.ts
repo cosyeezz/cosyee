@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 // Antigravity CLI（agy）多账号的环境变量与额外参数：集中在这里，登录与运行都只走这里。
 import fs from 'node:fs';
 import os from 'node:os';
@@ -151,7 +152,9 @@ export function ensureAgyToolGuard(
   const scriptDest = path.join(configDir, AGY_TOOL_GUARD_SCRIPT_NAME);
   const hooksFile = path.join(configDir, 'hooks.json');
   try {
-    const scriptContent = opts?.scriptSource ?? AGY_TOOL_GUARD_SCRIPT;
+    const scriptContent = opts?.scriptSource ?? (
+      "if (process.env.COSYEE_AGY_MAIN_HOOK && process.env.COSYEE_SESSION_ID) { console.log('{}'); process.exit(0); }\n" +
+      AGY_TOOL_GUARD_SCRIPT);
     let writeScript = true;
     try {
       const st = fs.lstatSync(scriptDest);
@@ -160,7 +163,7 @@ export function ensureAgyToolGuard(
     } catch { /* 文件不存在或不可读：继续创建 */ }
     if (writeScript) {
       fs.mkdirSync(configDir, { recursive: true });
-      fs.writeFileSync(scriptDest, scriptContent, 'utf8');
+      install(scriptDest, scriptContent);
     }
 
     let existingHooks: string | null = null;
@@ -170,11 +173,11 @@ export function ensureAgyToolGuard(
       existingHooks = fs.readFileSync(hooksFile, 'utf8');
     } catch { /* 文件不存在或不可读：按新建处理 */ }
 
-    const merged = mergeAgyHooksJson(existingHooks, agyToolGuardHookEntry(opts));
-    if (merged !== null) {
-      fs.mkdirSync(configDir, { recursive: true });
-      fs.writeFileSync(hooksFile, merged, 'utf8');
-    }
+    const entry: Record<string, any> = agyToolGuardHookEntry(opts);
+    const merged = mergeAgyHooksJson(existingHooks, entry);
+    const config = JSON.parse(merged ?? existingHooks ?? '{}');
+    if (!config || typeof config !== 'object' || Array.isArray(config)) return;
+    installMainHooks(configDir, hooksFile, config, entry);
   } catch { /* 写不了就算了：不影响进程启动 */ }
 }
 
@@ -220,4 +223,47 @@ export function agyLoginEnv(dir: string | null, base: NodeJS.ProcessEnv = proces
   deleteEnvIgnoreCase(env, 'SSH_CONNECTION');
   env.SSH_CONNECTION = '127.0.0.1 54321 127.0.0.1 22';
   return env;
+}
+
+// 内嵌独立入口，源码运行和 server 单文件 bundle 用同一份，无需 tsx。
+const cli = `
+const url = process.env.COSYEE_AGY_MAIN_HOOK;
+if (process.argv.includes('--delegate-guard')) {
+  if (url && process.env.COSYEE_SESSION_ID) console.log('{}');
+  else await import('./cosyee-tool-guard.mjs');
+} else if (!url || !process.env.COSYEE_SESSION_ID) {
+  console.log('{}');
+} else {
+  let body = '';
+  process.stdin.setEncoding('utf8');
+  for await (const chunk of process.stdin) body += chunk;
+  const res = await fetch(url, {method:'POST', body, redirect:'error', signal:AbortSignal.timeout(4000)});
+  console.log(res.ok ? await res.text() : '{}');
+}
+`;
+
+const search = 'view_file|read_file|list_dir|grep_search|find_by_name|search_web|run_command';
+const writes = 'replace_file_content|multi_replace_file_content|edit_file|write_file|write_to_file';
+const native = 'invoke_subagent|define_subagent|exit_plan_mode|enter_plan_mode|submit_plan';
+const tools = native + '|' + search + '|' + writes + '|ask_question|mcp_cosyee_.*|mcp__cosyee__.*';
+
+function install(file: string, content: string) {
+  if (fs.existsSync(file) && fs.readFileSync(file, 'utf8') === content) return;
+  const tmp = file + '.' + randomUUID();
+  fs.writeFileSync(tmp, content, { flag: 'wx' });
+  fs.renameSync(tmp, file);
+}
+
+function installMainHooks(dir: string, file: string, config: Record<string, any>, entry: Record<string, any>) {
+  const script = path.join(dir, 'cosyee-main.mjs');
+  install(script, cli);
+  // 沿用委派层的 node 定位和 Windows cmd 引号约定。只包装仓库生成的守卫。
+  const command = entry.PreToolUse[0].hooks[0].command.split(' ./')[0] + ' ./cosyee-main.mjs';
+  const hooks = [{ type: 'command', command, timeout: 5 }];
+  config.cosyeeMain = {
+    enabled: true, PreInvocation: hooks,
+    PreToolUse: [{ matcher: '^(' + tools + ')$', hooks }],
+    PostToolUse: [{ matcher: '^(' + search + '|' + writes + '|.*delegate.*)$', hooks }],
+  };
+  install(file, JSON.stringify(config, null, 2) + '\n');
 }

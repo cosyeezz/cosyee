@@ -49,10 +49,14 @@ function images(text: string, cwd: string) {
   }));
 }
 
+export const piCapabilities = {
+  steer: true, rewind: 'fork', fork: true, compact: 'native', controlRequests: [], images: true,
+} as const;
+
 export class PiEngine extends EngineCore implements MainEngine {
   readonly engine = 'pi';
   readonly caps: EngineCaps = {
-    steer: true, rewind: 'fork', fork: true, compact: 'native', controlRequests: [], images: true,
+    ...piCapabilities,
     models: async () => {
       await this.ensure();
       const { models } = await this.rpc('get_available_models');
@@ -115,7 +119,10 @@ export class PiEngine extends EngineCore implements MainEngine {
       skillOverrides: this.options.flagSettings?.().skillOverrides as SkillScope['skillOverrides'] };
   }
 
+  private compactInstructions?: string;
+
   instructions() {
+    if (this.compactInstructions) return this.compactInstructions;
     const decisions = this.options.decisionStore?.list(this.sessionId) ?? [];
     return [this.extra.summaryInstructions?.() ||
       'Preserve user goals, constraints, decisions, paths, changes, verification and unfinished work.',
@@ -257,6 +264,16 @@ export class PiEngine extends EngineCore implements MainEngine {
         this.events = new PiEvents(e => this.emit(e));
       }
       try {
+        if (!opts.steer && /^\/compact(?:\s|$)/.test(text.trim())) {
+          const focus = text.trim().slice('/compact'.length).trim();
+          try {
+            await this.compactRpc([this.instructions(), focus].filter(Boolean).join('\n'));
+          } finally {
+            this.events = undefined;
+          }
+          this.turnEnd();
+          return;
+        }
         if (opts.injected) {
           await this.store.inject(text);
           await this.bridge.inject(text, opts.steer, !opts.steer);
@@ -332,11 +349,17 @@ export class PiEngine extends EngineCore implements MainEngine {
     if (count) this.watch = setTimeout(() => this.syncJobs(), 500);
   }
 
+  private async compactRpc(customInstructions: string) {
+    this.compactInstructions = customInstructions;
+    try { return await this.rpc('compact', { customInstructions }); }
+    finally { this.compactInstructions = undefined; }
+  }
+
   compact(customInstructions = this.instructions()) {
     return this.serialize(async () => {
       if (!this.canReset()) throw new Error('会话忙');
       this.events = new PiEvents(e => this.emit(e));
-      try { return await this.rpc('compact', { customInstructions }); }
+      try { return await this.compactRpc(customInstructions); }
       finally { this.events = undefined; }
     });
   }
@@ -366,9 +389,24 @@ export class PiEngine extends EngineCore implements MainEngine {
     await this.state();
   }
 
-  fork(entryId?: string) {
+  async loadSession() { await this.ensure(); }
+
+  private async forkPoint(targetId: string) {
+    await this.store.append({});
+    const rows = fs.readFileSync(this.store.file, 'utf8').split('\n').filter(Boolean);
+    const users = rows.map(s => JSON.parse(s)).filter(r => r.type === 'user' && !r.isMeta && typeof r.message.content === 'string');
+    const index = users.findIndex(r => r.uuid === targetId);
+    const { messages } = await this.rpc('get_fork_messages');
+    if (index < 0 || messages.length !== users.length) throw new Error('无法对齐 Pi 历史');
+    const entryId = messages[index]?.entryId;
+    if (!entryId) throw new Error('Pi 分支点缺少 entryId');
+    return { rows, entryId, prefillText: users[index].message.content as string };
+  }
+
+  fork(targetId?: string) {
     return this.serialize(async () => {
       if (!this.canReset()) throw new Error('会话忙');
+      const entryId = targetId ? (await this.forkPoint(targetId)).entryId : undefined;
       const sessionPath = this.file;
       try { return await this.branch(entryId); }
       finally { await this.switchTo(sessionPath); }
@@ -378,12 +416,7 @@ export class PiEngine extends EngineCore implements MainEngine {
   rewind(targetId: string) {
     return this.serialize(async () => {
       if (!this.canReset()) throw new Error('会话忙');
-      await this.store.append({});
-      const rows = fs.readFileSync(this.store.file, 'utf8').split('\n').filter(Boolean);
-      const users = rows.map(s => JSON.parse(s)).filter(r => r.type === 'user' && !r.isMeta && typeof r.message.content === 'string');
-      const index = users.findIndex(r => r.uuid === targetId);
-      const { messages } = await this.rpc('get_fork_messages');
-      if (index < 0 || messages.length !== users.length) throw new Error('无法对齐 Pi 历史');
+      const { rows, entryId, prefillText } = await this.forkPoint(targetId);
       const cut = rows.findIndex(s => JSON.parse(s).uuid === targetId);
       // 只截掉回退点之后的对话，保留当前标题。
       const keep = rows.filter((s, i) => i < cut || JSON.parse(s).type === 'custom-title');
@@ -393,7 +426,7 @@ export class PiEngine extends EngineCore implements MainEngine {
       const backup = original + '.' + randomUUID();
       let replaced = false;
       try {
-        const fork = await this.branch(messages[index].entryId);
+        const fork = await this.branch(entryId);
         if (path.resolve(fork) === path.resolve(original)) throw new Error('Pi 未切换分叉文件');
         // pi 在第一条用户消息之前分叉时可能尚未落盘。保留原文件直到两份历史都成功切换。
         fs.renameSync(original, backup);
@@ -410,7 +443,7 @@ export class PiEngine extends EngineCore implements MainEngine {
         throw e;
       }
       fs.rmSync(backup, { force: true });
-      return { rewound: true, sessionFile: original, prefillText: users[index].message.content as string };
+      return { rewound: true, sessionFile: original, prefillText };
     });
   }
 

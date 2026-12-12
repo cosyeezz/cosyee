@@ -390,7 +390,8 @@ export class CosyeeMcp {
     const name = String(params.name);
     const a: Json = params.arguments && typeof params.arguments === 'object' ? params.arguments : {};
     const meta: Json = params._meta && typeof params._meta === 'object' ? params._meta : {};
-    const toolUseId = typeof meta['claudecode/toolUseId'] === 'string' ? meta['claudecode/toolUseId'] : '';
+    const toolUseId = typeof meta['claudecode/toolUseId'] === 'string' ? meta['claudecode/toolUseId']
+      : typeof meta['cosyee/toolUseId'] === 'string' ? meta['cosyee/toolUseId'] : '';
     const extraTool = this.extra.find((e) => e.def?.name === name);
     if (extraTool) {
       try {

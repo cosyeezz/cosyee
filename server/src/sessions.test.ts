@@ -40,6 +40,20 @@ afterAll(() => {
   fs.rmSync(tmp, { recursive: true, force: true });
 });
 
+it('合并 engine-projects 与 Claude 会话', async () => {
+  const home = path.join(tmp, 'home');
+  vi.stubEnv('COSYEE_HOME', home);
+  try {
+    const dir = path.join(home, 'engine-projects', encodeCwd(CWD));
+    const id = '33333333-3333-4333-8333-333333333333';
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, id + '.jsonl'), fs.readFileSync(path.join(FIX, 'transcript-sample.jsonl'), 'utf8').replaceAll(SID, id));
+    expect((await sessions.list(CWD)).map(row => row.id)).toEqual(expect.arrayContaining([SID, id]));
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
+
 describe('cwd 编码', () => {
   it('非字母数字字符各换成一个 -', () => {
     expect(encodeCwd('F:\\Cosyee')).toBe('F--Cosyee');

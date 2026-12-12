@@ -172,7 +172,11 @@ it('installs scoped hooks, preserves delegate guard and deduplicates reminders',
   writeFileSync(file, JSON.stringify({ other: { enabled: true }, ...JSON.parse(readFileSync(file, 'utf8')) }));
   engine.send('hello', config);
   await f.done();
-  const hooks = JSON.parse(readFileSync(file, 'utf8'));
+  const before = readFileSync(file, 'utf8');
+  ensureAgyToolGuard(root);
+  expect(readFileSync(file, 'utf8')).toBe(before);
+  const hooks = JSON.parse(before);
+  expect(hooks['cosyee-delegate-tools'].PreToolUse[0].hooks[0].command).toContain('--allow=');
   expect(hooks.other.enabled).toBe(true);
   expect(hooks.cosyeeMain.PreInvocation[0].type).toBe('command');
   expect(hooks.cosyeeMain.PreToolUse[0].hooks[0].command).toContain('cosyee-main.mjs');

@@ -55,10 +55,13 @@ it('HTTP 桥握手、按会话动态过滤、调用转发和重签', async () =>
     expect((await rpc('tools/call', params)).result.content[0].text).toBe('ok');
     expect(callTool).toHaveBeenCalledWith('delegate', params.arguments,
       expect.objectContaining({ agents: expect.objectContaining({ disabled: ['verify'] }) }), '', expect.any(AbortSignal));
+    first.delegateStart('call-1');
+    await rpc('tools/call', params);
+    expect(callTool).toHaveBeenLastCalledWith('delegate', params.arguments, expect.anything(), 'call-1', expect.any(AbortSignal));
     profile.disabledTools = [name];
     expect((await list()).some((t) => t.name.startsWith(name))).toBe(false);
     expect((await rpc('tools/call', params)).error.code).toBe(-32602);
-    expect(callTool).toHaveBeenCalledTimes(1);
+    expect(callTool).toHaveBeenCalledTimes(2);
     second = registerEngineMcp('test-session', opts);
     first.dispose();
     expect((await post('initialize')).status).toBe(401);

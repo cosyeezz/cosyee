@@ -83,7 +83,8 @@ export function bridge(core: EngineCore, init: RunnerInit, jobs: DelegateJobs, d
         const result = core.recordDecision(String((all ? args?.all : args?.text) ?? ''), all);
         return result.ok ? reply('已记录') : reply(result.error, true);
       } },
-      { def: REQUEST_COMPACTION_TOOL, call: async () => {
+      { def: REQUEST_COMPACTION_TOOL, call: async args => {
+        init.advisor?.request(typeof args?.focus === 'string' ? args.focus : '');
         core.requestCompaction();
         return reply('已请求本轮结束后压缩');
       } },

@@ -93,6 +93,31 @@ describe('Origin', () => {
 });
 
 describe('REST', () => {
+  it('POST /api/sessions 保存引擎，agy 回退返回 400', async () => {
+    const post = (url: string, body: unknown) => fetch(base + url, {
+      method: 'POST', headers: { ...auth, 'content-type': 'application/json' }, body: JSON.stringify(body),
+    });
+    const config = { model: 'gemini-4-neon-low', effort: 'high' };
+    const cwd = path.join(tmp, 'ws1');
+    const created = await post('/api/sessions', { cwd, engine: 'agy', config });
+    expect(created.status).toBe(200);
+    const { sessionId } = await created.json() as { sessionId: string };
+    const bindings = JSON.parse(fs.readFileSync(path.join(tmp, 'home', 'session-engines.json'), 'utf8'));
+    expect(bindings[sessionId].engine).toBe('agy');
+    expect((await post('/api/sessions/' + sessionId + '/rewind', { cwd, targetId: sessionId, config })).status).toBe(400);
+    expect((await post('/api/sessions', { cwd, engine: 'agy', config: { ...config, model: 'unknown' } })).status).toBe(400);
+  });
+
+  it('GET /api/engines 返回可序列化能力和模型', async () => {
+    const res = await fetch(base + '/api/engines', { headers: auth });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject([
+      { id: 'claude', caps: { rewind: 'native' } },
+      { id: 'agy', caps: { rewind: false, compact: 'host' }, models: expect.arrayContaining([expect.objectContaining({ id: 'gemini-4-neon-low' })]) },
+      { id: 'pi', caps: { rewind: 'fork' } },
+    ]);
+  });
+
   it('subagents：默认值与状态；整体提交；不合法 400；旧接口 404', async () => {
     const url = `${base}/api/subagents`;
     const post = (b: unknown) => fetch(url, { method: 'POST', headers: { ...auth, 'content-type': 'application/json' }, body: JSON.stringify(b) });
