@@ -25,7 +25,8 @@ export interface VaultMemoClient {
   organize(input: VaultOrganizeInput): Promise<VaultDraft>;
   commitDraft(draftId: string, edits: VaultDraftEdits): Promise<{ id: string }>;
   aiSearch(input: { q: string; type?: string }): Promise<{ ids: string[]; fallback: boolean }>;
-  replySecret(cardId: string, values: Record<string, string> | null): Promise<void>;
+  /** 回复会话里的补填密码卡片；values 为 null 表示取消。需要解锁 */
+  replySecret(sessionId: string, cardId: string, values: Record<string, string> | null): Promise<void>;
   /** 上传条目照片（原图，≤8 MB），引用写入 u.photo */
   uploadPhoto(itemId: string, file: Blob): Promise<{ id: string; mime: string; size: number }>;
   /** 取回解密后的照片 */
@@ -103,8 +104,8 @@ export const defaultVaultMemoClient: VaultMemoClient = {
   organize: input => request('ai/organize', 'POST', input),
   commitDraft: (id, edits) => request('ai/organize/' + encodeURIComponent(id) + '/commit', 'POST', edits),
   aiSearch: input => request('ai/search', 'POST', input),
-  replySecret: async (id, values) => {
-    await request('secret-requests/' + encodeURIComponent(id) + '/reply', 'POST', { values });
+  replySecret: async (sessionId, id, values) => {
+    await request('secret-requests/' + encodeURIComponent(id) + '/reply?sessionId=' + encodeURIComponent(sessionId), 'POST', { values });
   },
   async uploadPhoto(itemId, file) {
     const sent = vaultUnlockToken();

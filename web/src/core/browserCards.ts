@@ -22,11 +22,11 @@ export function useBrowserCards(sessionId?: string) {
 }
 
 // 插话和压缩续接按原轮匹配，再归到合并后的显示轮。
-export function groupBrowserCards(cards: BrowserCard[], groups: readonly {
+export function groupBrowserCards<C extends { turnUserId?: string; at: number }>(cards: C[], groups: readonly {
   turn: Pick<Turn, 'id'>;
   parts: Pick<Turn, 'userId' | 'startedAt'>[];
 }[]) {
-  const result = new Map<string, BrowserCard[]>();
+  const result = new Map<string, C[]>();
   for (const card of cards) {
     let owner: string | undefined;
     outer: for (const { turn, parts } of groups) {

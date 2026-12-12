@@ -626,8 +626,8 @@ export function makeVaultMemoMock(scene: VaultMemoMockScene): VaultMemoClient {
     async photoBlob() {
       return new Blob([], { type: 'image/png' });
     },
-    async replySecret(_cardId, _values) {
-      // mock 中无需额外状态
+    async replySecret(_sessionId, _cardId, values) {
+      if (values) requireUnlocked();
     },
   };
 }

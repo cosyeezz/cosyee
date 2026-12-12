@@ -7,7 +7,8 @@ import type { QuoteReply } from '../../core/quote';
 import { canAnimate } from '../motion/reduced';
 import { buildDividers, placeDividers, type InlineDivider } from './dividers';
 import { groupBrowserCards, useBrowserCards } from '../../core/browserCards';
-import { TurnCardsContext } from './browserCardContext';
+import { useVaultCards } from '../../core/vaultCards';
+import { TurnCardsContext, TurnVaultCardsContext } from './browserCardContext';
 import { useFlowMeta } from './flowContext';
 import { FlowDivider } from './FlowDivider';
 import { compactTurnLabel, isActiveCompactTurn, isHiddenTurn, shouldShowStop } from './format';
@@ -231,7 +232,9 @@ const TurnItem = memo(function TurnItem({
 });
 
 function BrowserCardsProvider({ groups, children }: { groups: TurnGroup[]; children: ReactNode }) {
-  const cards = useBrowserCards(useFlowMeta().sessionId);
+  const sessionId = useFlowMeta().sessionId;
+  const cards = useBrowserCards(sessionId);
+  const vaultCards = useVaultCards(sessionId);
   // 流式输出时 groups 每个 token 都是新引用：只按归组用到的结构（轮 id、各段 userId / startedAt）重算，
   // 卡片和结构都没变时 context 值保持同一引用，各轮卡片不跟着重渲染
   const groupsRef = useRef(groups);
@@ -239,7 +242,13 @@ function BrowserCardsProvider({ groups, children }: { groups: TurnGroup[]; child
   const sig = groups.map((g) => g.turn.id + ':' + g.parts.map((p) => `${p.userId ?? ''}@${p.startedAt}`).join(',')).join('|');
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const turnCards = useMemo(() => groupBrowserCards(cards, groupsRef.current), [cards, sig]);
-  return <TurnCardsContext.Provider value={turnCards}>{children}</TurnCardsContext.Provider>;
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const turnVaultCards = useMemo(() => groupBrowserCards(vaultCards, groupsRef.current), [vaultCards, sig]);
+  return (
+    <TurnCardsContext.Provider value={turnCards}>
+      <TurnVaultCardsContext.Provider value={turnVaultCards}>{children}</TurnVaultCardsContext.Provider>
+    </TurnCardsContext.Provider>
+  );
 }
 
 export function ConversationView({

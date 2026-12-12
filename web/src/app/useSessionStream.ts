@@ -4,6 +4,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { AppliedSettings, ContextUsage, DelegateJobInfo, PendingPrompt, QueueItem, ReplyMap, RunStatus, TranslationMap, ServerMsg, StopInfo, WaitingDetail } from '@cosyee/shared';
 import { setBrowserCards } from '../core/browserCards';
+import { setVaultCards } from '../core/vaultCards';
 import { api, socket } from '../core/api';
 import { dropHistory, getHistory, HISTORY_PAGE_TURNS, putHistory } from '../core/historyCache';
 import { applyDelegates, applyEvent, applyReplay, applyStatus, batch, fromHistory, initState, prependHistory, type ConvState, type DelegateNoteAt } from '../core/reducer';
@@ -231,6 +232,10 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
       if (m.t === 'browser_cards') {
         receivedCards = true;
         setBrowserCards(sessionId, m.cards);
+        return;
+      }
+      if (m.t === 'vault_cards') {
+        setVaultCards(sessionId, m.cards);
         return;
       }
       if (!loaded && (m.t === 'event' || m.t === 'replay' || m.t === 'status')) {

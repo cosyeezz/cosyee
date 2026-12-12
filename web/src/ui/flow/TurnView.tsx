@@ -17,7 +17,8 @@ import { DoneIcon, ErrorIcon, OrbitIcon, StoppedIcon, WaitingIcon } from './Stat
 import { StepView } from './Steps';
 import { useContext } from 'react';
 import { BrowserCardView } from './BrowserCard';
-import { BrowserCardContext, TurnCardsContext } from './browserCardContext';
+import { BrowserCardContext, TurnCardsContext, TurnVaultCardsContext, VaultCardContext } from './browserCardContext';
+import { VaultCardView } from './VaultCard';
 import { useFlowMeta } from './flowContext';
 import { getLiveText, getStatusLine, isTurnActive, type StatusLine } from './format';
 import { isPromptToolStep, PromptBlock, resolvePromptStep } from '../prompt/PromptBlock';
@@ -128,6 +129,12 @@ function TurnBrowserCards({ turnId }: { turnId: string }) {
   const actions = useContext(BrowserCardContext);
   const cards = useContext(TurnCardsContext).get(turnId);
   return actions && cards?.map((card) => <BrowserCardView key={card.id} card={card} {...actions} />);
+}
+
+function TurnVaultCards({ turnId }: { turnId: string }) {
+  const actions = useContext(VaultCardContext);
+  const cards = useContext(TurnVaultCardsContext).get(turnId);
+  return actions && cards?.map((card) => <VaultCardView key={card.id} card={card} {...actions} />);
 }
 
 export interface TurnViewProps {
@@ -249,6 +256,7 @@ export const TurnView = memo(function TurnView({ turn, dividers = NO_DIVIDERS, o
       ))}
 
       <TurnBrowserCards turnId={turn.id} />
+      <TurnVaultCards turnId={turn.id} />
       {delivered && <Markdown text={delivered} className="cz-flow__answer" />}
       {delivered && !active && <AnswerActions turnId={turn.id} text={delivered} onFork={onForkAfter} />}
     </div>

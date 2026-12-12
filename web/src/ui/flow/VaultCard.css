@@ -1,0 +1,112 @@
+/* 会话流保险箱卡片（VaultCard.tsx）。与浏览器卡片同族：发丝边 + --r-lg；补填卡浮起一层 */
+.cz-vcard {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  width: 100%;
+  min-width: 0;
+  padding: var(--sp-2) var(--sp-3) var(--sp-2) var(--sp-2);
+  border: 1px solid var(--border);
+  border-radius: var(--r-lg);
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);
+}
+.cz-vcard:hover { background: color-mix(in srgb, var(--text) 4%, transparent); }
+.cz-vcard:hover .cz-vcard__title { text-decoration: underline; text-underline-offset: 3px; text-decoration-color: var(--text-3); }
+.cz-vcard:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+
+.cz-vcard__icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 32px;
+  height: 32px;
+  border-radius: var(--r-md);
+  background: color-mix(in srgb, var(--text) 6%, transparent);
+  color: var(--text-2);
+}
+.cz-vcard__text { display: flex; flex: 1 1 auto; flex-direction: column; gap: 2px; min-width: 0; }
+.cz-vcard__eyebrow,
+.cz-vcard__title,
+.cz-vcard__excerpt {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cz-vcard__eyebrow { font-size: var(--fs-xs); color: var(--text-3); }
+.cz-vcard__meta { color: var(--text-3); }
+.cz-vcard__title { font-size: var(--fs-sm); font-weight: 600; color: var(--text); }
+.cz-vcard__excerpt { font-size: var(--fs-xs); color: var(--text-2); }
+.cz-vcard__go { flex: none; color: var(--text-3); }
+
+/* 补填卡 */
+.cz-vcard-ask {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+  min-width: 0;
+  padding: var(--sp-3) var(--sp-4);
+  border: 1px solid var(--border);
+  border-radius: var(--r-lg);
+  background: var(--bg-elev);
+  box-shadow: var(--mat-hi);
+}
+.cz-vcard-ask__head { display: flex; align-items: center; gap: var(--sp-3); min-width: 0; }
+.cz-vcard-ask__fields,
+.cz-vcard-ask__error { padding-left: calc(32px + var(--sp-3)); }
+.cz-vcard-ask__fields { display: flex; flex-direction: column; gap: var(--sp-2); }
+.cz-vcard-ask__row {
+  display: grid;
+  grid-template-columns: 96px minmax(0, 1fr);
+  align-items: center;
+  gap: var(--sp-3);
+}
+.cz-vcard-ask__label {
+  overflow: hidden;
+  font-size: var(--fs-sm);
+  color: var(--text-2);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cz-vcard-ask__error { font-size: var(--fs-sm); color: var(--danger); }
+.cz-vcard-ask__foot { display: flex; justify-content: flex-end; gap: var(--sp-2); }
+@media (max-width: 600px) {
+  .cz-vcard-ask__fields,
+  .cz-vcard-ask__error { padding-left: 0; }
+  .cz-vcard-ask__row { grid-template-columns: minmax(0, 1fr); gap: var(--sp-1); }
+}
+
+/* 已结束：正文里一行，与浏览器卡片结束态同排版 */
+.cz-vcard-done {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  max-width: calc(100% - 20px - var(--sp-2) + var(--sp-1));
+  min-width: 0;
+  padding: 2px var(--sp-1);
+  margin-left: calc(20px + var(--sp-2) - var(--sp-1));
+  border: 0;
+  border-radius: var(--r-sm);
+  background: none;
+  color: var(--text-3);
+  font: inherit;
+  font-size: var(--fs-sm);
+  cursor: pointer;
+}
+.cz-vcard-done:hover { background: color-mix(in srgb, var(--text) 5%, transparent); color: var(--text-2); }
+.cz-vcard-done:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
+.cz-vcard-done__label { flex: none; }
+.cz-vcard-done__title {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-2);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cz-vcard-done__keys { flex: none; color: var(--text-3); }
+.cz-vcard-done__keys::before { content: '· '; }
