@@ -130,6 +130,10 @@ export interface MailSummary {
   snippet?: string;
   /** 模型整理结果；还没整理时缺省 */
   ai?: MailAiInfo;
+  /** 最近一次整理失败原因 */
+  aiError?: string;
+  /** 尚无整理结果时，本地规则提取的验证码 */
+  localCodes?: MailCode[];
 }
 
 /** 模型给邮件的分类。promo / spam 默认隐藏，归入「已过滤」 */
@@ -212,6 +216,10 @@ export interface MailMessage {
   text: string;
   attachments: MailAttachment[];
   ai?: MailAiInfo;
+  /** 最近一次整理失败原因 */
+  aiError?: string;
+  /** 尚无整理结果时，本地规则提取的验证码 */
+  localCodes?: MailCode[];
 }
 
 export interface MailTestResult {

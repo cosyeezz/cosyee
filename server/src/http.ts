@@ -914,6 +914,10 @@ export function createHandler(deps: HttpDeps) {
       const id = decodeURIComponent(m[1]!);
       return sendJson(res, 200, svc.getDigest(id));
     }
+    if (method === 'POST' && (m = /^\/api\/mail\/messages\/([^/]+)\/retriage$/.exec(p))) {
+      svc.retriage(decodeURIComponent(m[1]!));
+      return sendJson(res, 200, { ok: true });
+    }
     if (method === 'POST' && (m = /^\/api\/mail\/messages\/([^/]+)\/seen$/.exec(p))) {
       const id = decodeURIComponent(m[1]!);
       const body = await readJson(req);

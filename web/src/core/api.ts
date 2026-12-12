@@ -692,6 +692,7 @@ export const api = {
     const qs = q(p);
     return req<MailListResponse>('GET', `/api/mail/messages${qs ? `?${qs}` : ''}`);
   },
+  mailRetriage: (id: string) => req<{ ok: true }>('POST', `/api/mail/messages/${encodeURIComponent(id)}/retriage`),
   mailMessage: (id: string) => req<MailMessage>('GET', `/api/mail/messages/${encodeURIComponent(id)}`),
   mailSetSeen: (id: string, seen: boolean) =>
     req<{ ok: true }>('POST', `/api/mail/messages/${encodeURIComponent(id)}/seen`, { seen }),
