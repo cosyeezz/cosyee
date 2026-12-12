@@ -473,7 +473,35 @@ function readSecretFromStdin(promptText) {
   });
 }
 
+function restorePhoto(filePath, envelope, meta, key, output) {
+  if (!meta || meta.deleted || !/^[A-Za-z0-9_-]{1,128}$/.test(meta.id) ||
+      envelope.file !== `blobs/${meta.id}/meta` || !Number.isInteger(meta.size) ||
+      meta.size < 1 || meta.size > 8 * 1024 * 1024 || meta.chunks !== Math.ceil(meta.size / 409600)) {
+    throw new Error('附件已删除或元数据无效');
+  }
+  const blobKey = crypto.hkdfSync('sha256', key, Buffer.alloc(0), 'cosyee-vault-blob', 32);
+  const parts = [];
+  for (let i = 0; i < meta.chunks; i++) {
+    const chunk = fs.readFileSync(path.join(path.dirname(filePath), `${i}.bin`));
+    if (chunk.length !== 40 + Math.min(409600, meta.size - i * 409600) ||
+        !chunk.subarray(0, 4).equals(Buffer.from('CVB1')) ||
+        chunk.subarray(4, 12).toString('hex') !== envelope.kid) {
+      throw new Error('附件分块头或长度无效');
+    }
+    const decipher = crypto.createDecipheriv('aes-256-gcm', blobKey, chunk.subarray(12, 24));
+    decipher.setAAD(Buffer.from(`cosyee-vault-blob|1|${meta.id}|${i}|${envelope.kid}`));
+    decipher.setAuthTag(chunk.subarray(-16));
+    parts.push(decipher.update(chunk.subarray(24, -16)), decipher.final());
+  }
+  const photo = Buffer.concat(parts);
+  if (crypto.createHash('sha256').update(photo).digest('hex') !== meta.sha256) {
+    throw new Error('附件 SHA-256 校验失败');
+  }
+  fs.writeFileSync(output, photo, { flag: 'wx', mode: 0o600 });
+}
+
 function parseArgs(argv) {
+  let output;
   const positionals = [];
   let secret = '';
   let json = false;
@@ -486,13 +514,16 @@ function parseArgs(argv) {
       secret = argv[++i] ?? '';
     } else if (arg.startsWith('--code=')) {
       secret = arg.slice('--code='.length);
+    } else if (arg === '--out') {
+      output = argv[++i];
+      if (!output) throw new Error('--out 需要指定输出文件');
     } else if (arg === '--json') {
       json = true;
     } else {
       positionals.push(arg);
     }
   }
-  return { positionals, secret, json, help };
+  return { positionals, secret, json, help, output };
 }
 
 function isJsonFilePath(p) {
@@ -506,11 +537,12 @@ function isJsonFilePath(p) {
 }
 
 async function main() {
-  const { positionals, secret: secretOpt, json, help } = parseArgs(process.argv.slice(2));
+  const { positionals, secret: secretOpt, json, help, output } = parseArgs(process.argv.slice(2));
   if (help || positionals.length === 0) {
     process.stderr.write(
       [
         '用法:',
+        '  node cosyee-vault-decrypt.mjs blobs/<id>/meta.json --out photo.jpg [--code <recovery-code>]',
         '  node cosyee-vault-decrypt.mjs <file.json> [more.json ...] [--code <recovery-code>] [--json]',
         '  node cosyee-vault-decrypt.mjs <file.json> <recovery-code> [--json]',
         '  node cosyee-vault-decrypt.mjs <legacy-vault.json> <key.txt|base64-key> [--json]',
@@ -567,6 +599,13 @@ async function main() {
     const code = secretArg || (await readSecretFromStdin('请输入 14 组恢复码: '));
     if (!code) throw new Error('缺少恢复码');
     keyBuf = decodeRecoveryCode(code);
+  }
+
+  if (output) {
+    if (files.length !== 1 || !keyBuf) throw new Error('--out 仅适用于单个附件 meta.json');
+    const { blob } = decryptVaultEnvelope(firstJson, keyBuf);
+    restorePhoto(files[0], firstJson, blob, keyBuf, output);
+    return;
   }
 
   const results = [];

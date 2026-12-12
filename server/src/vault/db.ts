@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import type { VaultFileStatus, VaultHistoryItem, VaultTrashItem } from '@cosyee/shared';
+import type { VaultBlobMeta } from './attachments.js';
 import { computeNaturalKeyHmac, decryptDbBody, encryptDbBody } from './crypto.js';
 import { isSealedValue, sealFieldValue, unsealFieldValue } from './fieldcrypt.js';
 import { HlcClock, hlcMs, maxHlc } from './hlc.js';
@@ -318,6 +319,26 @@ CREATE TABLE IF NOT EXISTS sync_files (
 CREATE TABLE IF NOT EXISTS meta (
   k TEXT PRIMARY KEY,
   v TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS vault_blobs (
+  id TEXT PRIMARY KEY,
+  item_id TEXT NOT NULL,
+  body BLOB NOT NULL,
+  del TEXT,
+  chunks INTEGER NOT NULL,
+  dirty INTEGER NOT NULL DEFAULT 0,
+  remote_sha TEXT,
+  remote_gone INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_vault_blobs_item ON vault_blobs(item_id);
+
+CREATE TABLE IF NOT EXISTS vault_blob_chunks (
+  blob_id TEXT NOT NULL,
+  idx INTEGER NOT NULL,
+  data BLOB NOT NULL,
+  pushed INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (blob_id, idx)
 );
 `;
 
@@ -2155,6 +2176,8 @@ export class VaultDb {
         };
         this.persistItemTx(nextRec, null);
         this.itemsCache.set(rec.id, nextRec);
+        // 条目彻底清除：其照片附件一并打墓碑（同步删除远端分块）
+        for (const blobId of this.blobIdsForItem(rec.id)) this.tombstoneBlobTx(blobId);
         purged++;
       }
     });
@@ -2257,7 +2280,203 @@ export class VaultDb {
       for (const r of rows) {
         this.markFileDirtyTx(r.file);
       }
+      // 仓库重建：附件元数据与分块全部重新推送
+      this.db.prepare('UPDATE vault_blobs SET dirty = 1, remote_sha = NULL, remote_gone = 0').run();
+      this.db.prepare('UPDATE vault_blob_chunks SET pushed = 0').run();
     });
+  }
+
+
+  // ───────────── 照片附件（vault_blobs / vault_blob_chunks） ─────────────
+
+  private readBlobRow(row: { id: string; body: Uint8Array }): VaultBlobMeta {
+    const json = decryptDbBody(this.key, 'blob', row.id, Buffer.from(row.body));
+    return JSON.parse(json) as VaultBlobMeta;
+  }
+
+  private writeBlobMetaTx(meta: VaultBlobMeta, flags: { dirty: boolean; remoteSha?: string | null }): void {
+    const body = encryptDbBody(this.key, 'blob', meta.id, JSON.stringify(meta));
+    this.db
+      .prepare(
+        `INSERT INTO vault_blobs (id, item_id, body, del, chunks, dirty, remote_sha)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           item_id = excluded.item_id,
+           body = excluded.body,
+           del = excluded.del,
+           chunks = excluded.chunks,
+           dirty = excluded.dirty,
+           remote_sha = COALESCE(excluded.remote_sha, vault_blobs.remote_sha)`,
+      )
+      .run(meta.id, meta.itemId, body, meta.deleted, meta.chunks, flags.dirty ? 1 : 0, flags.remoteSha ?? null);
+  }
+
+  /** 新建本地附件：写元数据与全部加密分块，标记待推送 */
+  putBlob(meta: Omit<VaultBlobMeta, 'createdHlc' | 'deleted'>, encryptedChunks: readonly Buffer[]): VaultBlobMeta {
+    if (encryptedChunks.length !== meta.chunks) {
+      throw new Error('附件分块数量与元数据不一致');
+    }
+    if (this.getBlobMeta(meta.id)) {
+      throw new Error(`附件已存在：${meta.id}`);
+    }
+    const full: VaultBlobMeta = { ...meta, createdHlc: this.clock.tick(), deleted: null };
+    this.tx(() => {
+      this.writeBlobMetaTx(full, { dirty: true });
+      const ins = this.db.prepare(
+        'INSERT OR REPLACE INTO vault_blob_chunks (blob_id, idx, data, pushed) VALUES (?, ?, ?, 0)',
+      );
+      encryptedChunks.forEach((c, i) => ins.run(meta.id, i, c));
+      this.setMeta('hlc_high', this.clock.current());
+    });
+    return full;
+  }
+
+  getBlobMeta(id: string): VaultBlobMeta | null {
+    const row = this.db.prepare('SELECT id, body FROM vault_blobs WHERE id = ?').get(id) as
+      | { id: string; body: Uint8Array }
+      | undefined;
+    return row ? this.readBlobRow(row) : null;
+  }
+
+  listBlobMetas(): VaultBlobMeta[] {
+    const rows = this.db.prepare('SELECT id, body FROM vault_blobs ORDER BY id').all() as Array<{
+      id: string;
+      body: Uint8Array;
+    }>;
+    return rows.map((r) => this.readBlobRow(r));
+  }
+
+  blobIdsForItem(itemId: string): string[] {
+    const rows = this.db.prepare('SELECT id FROM vault_blobs WHERE item_id = ? AND del IS NULL').all(itemId) as Array<{
+      id: string;
+    }>;
+    return rows.map((r) => r.id);
+  }
+
+  getBlobChunk(id: string, idx: number): Buffer | null {
+    const row = this.db.prepare('SELECT data FROM vault_blob_chunks WHERE blob_id = ? AND idx = ?').get(id, idx) as
+      | { data: Uint8Array }
+      | undefined;
+    return row ? Buffer.from(row.data) : null;
+  }
+
+  /** 读取附件全部密文分块；缺任一块（尚未同步完成）返回 null */
+  getBlobChunks(id: string, chunks: number): Buffer[] | null {
+    const rows = this.db
+      .prepare('SELECT idx, data FROM vault_blob_chunks WHERE blob_id = ? AND idx < ? ORDER BY idx')
+      .all(id, chunks) as Array<{ idx: number; data: Uint8Array }>;
+    if (rows.length !== chunks) return null;
+    return rows.map((r) => Buffer.from(r.data));
+  }
+
+  /** 已有的分块序号集合 */
+  blobChunkIndexes(id: string): Set<number> {
+    const rows = this.db.prepare('SELECT idx FROM vault_blob_chunks WHERE blob_id = ?').all(id) as Array<{ idx: number }>;
+    return new Set(rows.map((r) => r.idx));
+  }
+
+  /** 写入从远端/对端收到的密文分块（已校验过）；已删除的附件忽略 */
+  putRemoteBlobChunk(id: string, idx: number, data: Buffer, opts: { pushed: boolean }): boolean {
+    const row = this.db.prepare('SELECT del FROM vault_blobs WHERE id = ?').get(id) as { del: string | null } | undefined;
+    if (row?.del) return false;
+    const res = this.db
+      .prepare('INSERT OR IGNORE INTO vault_blob_chunks (blob_id, idx, data, pushed) VALUES (?, ?, ?, ?)')
+      .run(id, idx, data, opts.pushed ? 1 : 0);
+    return Number(res.changes) > 0;
+  }
+
+  private tombstoneBlobTx(id: string): boolean {
+    const meta = this.getBlobMeta(id);
+    if (!meta || meta.deleted) return false;
+    const next: VaultBlobMeta = { ...meta, deleted: this.clock.tick() };
+    this.writeBlobMetaTx(next, { dirty: true });
+    this.db.prepare('DELETE FROM vault_blob_chunks WHERE blob_id = ?').run(id);
+    this.setMeta('hlc_high', this.clock.current());
+    return true;
+  }
+
+  /** 给附件打删除墓碑：删除本地分块，元数据标脏待同步（远端分块随后删除） */
+  tombstoneBlob(id: string): boolean {
+    return this.tx(() => this.tombstoneBlobTx(id));
+  }
+
+  /**
+   * 合并远端/对端附件元数据：不可变字段以先到者为准；删除标记任一方有即生效（取较早 HLC）。
+   * 返回本地是否发生变化，以及合并后是否需要回推远端。
+   */
+  applyRemoteBlobMeta(remote: VaultBlobMeta): { changed: boolean; needPush: boolean } {
+    this.clock.observe(remote.createdHlc);
+    if (remote.deleted) this.clock.observe(remote.deleted);
+    const local = this.getBlobMeta(remote.id);
+    return this.tx(() => {
+      if (!local) {
+        this.writeBlobMetaTx(remote, { dirty: false });
+        if (remote.deleted) this.db.prepare('DELETE FROM vault_blob_chunks WHERE blob_id = ?').run(remote.id);
+        this.setMeta('hlc_high', this.clock.current());
+        return { changed: true, needPush: false };
+      }
+      const deleted =
+        local.deleted && remote.deleted
+          ? (local.deleted < remote.deleted ? local.deleted : remote.deleted)
+          : local.deleted ?? remote.deleted;
+      const merged: VaultBlobMeta = { ...local, deleted };
+      const changed = merged.deleted !== local.deleted;
+      const needPush = merged.deleted !== remote.deleted;
+      const curDirty = (this.db.prepare('SELECT dirty FROM vault_blobs WHERE id = ?').get(remote.id) as { dirty: number }).dirty === 1;
+      this.writeBlobMetaTx(merged, { dirty: needPush || curDirty });
+      if (merged.deleted) this.db.prepare('DELETE FROM vault_blob_chunks WHERE blob_id = ?').run(remote.id);
+      this.setMeta('hlc_high', this.clock.current());
+      return { changed, needPush };
+    });
+  }
+
+  getBlobSyncState(id: string): { dirty: boolean; remoteSha: string | null; remoteGone: boolean } | null {
+    const row = this.db.prepare('SELECT dirty, remote_sha, remote_gone FROM vault_blobs WHERE id = ?').get(id) as
+      | { dirty: number; remote_sha: string | null; remote_gone: number }
+      | undefined;
+    if (!row) return null;
+    return { dirty: row.dirty === 1, remoteSha: row.remote_sha, remoteGone: row.remote_gone === 1 };
+  }
+
+  /** 需要向远端推送的附件：元数据脏、或有未推送分块、或已删除但远端分块未清理 */
+  listBlobsNeedingPush(): string[] {
+    const rows = this.db
+      .prepare(
+        `SELECT id FROM vault_blobs
+         WHERE dirty = 1
+            OR (del IS NOT NULL AND remote_gone = 0)
+            OR (del IS NULL AND EXISTS (SELECT 1 FROM vault_blob_chunks c WHERE c.blob_id = vault_blobs.id AND c.pushed = 0))
+         ORDER BY id`,
+      )
+      .all() as Array<{ id: string }>;
+    return rows.map((r) => r.id);
+  }
+
+  unpushedBlobChunkIndexes(id: string): number[] {
+    const rows = this.db
+      .prepare('SELECT idx FROM vault_blob_chunks WHERE blob_id = ? AND pushed = 0 ORDER BY idx')
+      .all(id) as Array<{ idx: number }>;
+    return rows.map((r) => r.idx);
+  }
+
+  markBlobChunkPushed(id: string, idx: number): void {
+    this.db.prepare('UPDATE vault_blob_chunks SET pushed = 1 WHERE blob_id = ? AND idx = ?').run(id, idx);
+  }
+
+  markBlobMetaSynced(id: string, remoteSha: string | null): void {
+    this.db.prepare('UPDATE vault_blobs SET dirty = 0, remote_sha = ? WHERE id = ?').run(remoteSha, id);
+  }
+
+  markBlobDirty(id: string): void {
+    this.db.prepare('UPDATE vault_blobs SET dirty = 1 WHERE id = ?').run(id);
+  }
+
+  setBlobRemoteSha(id: string, remoteSha: string | null): void {
+    this.db.prepare('UPDATE vault_blobs SET remote_sha = ? WHERE id = ?').run(remoteSha, id);
+  }
+
+  markBlobRemoteGone(id: string): void {
+    this.db.prepare('UPDATE vault_blobs SET remote_gone = 1 WHERE id = ?').run(id);
   }
 
   // ───────────── 每日快照（VACUUM INTO，保留 30 天） ─────────────

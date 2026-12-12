@@ -1,4 +1,5 @@
 // 通用加密存储 vault 第二版 HTTP 路由处理（/api/vault/*），按方案第十、十八节实现
+import { VAULT_MAX_ATTACHMENT_BYTES } from './attachments.js';
 import crypto from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { HttpError } from '../workspaces.js';
@@ -280,6 +281,38 @@ export async function handleVaultRoute(
     }
 
     // ── 条目 ──
+    if (method === 'POST' && (m = /^\/api\/vault\/items\/([^/]+)\/attachments$/.exec(p))) {
+      assertVaultSessionOnly(req, vault);
+      const parts: Buffer[] = [];
+      let size = 0;
+      if (Number(req.headers['content-length']) > VAULT_MAX_ATTACHMENT_BYTES) {
+        throw new HttpError(413, '附件超过 8MB 上限');
+      }
+      for await (const part of req.iterator({ destroyOnReturn: false })) {
+        size += part.length;
+        if (size > VAULT_MAX_ATTACHMENT_BYTES) {
+          req.resume();
+          throw new HttpError(413, '附件超过 8MB 上限');
+        }
+        parts.push(part);
+      }
+      assertVaultUnlocked(req, vault);
+      const ref = vault.addAttachment(decodeURIComponent(m[1]!), req.headers['content-type'], Buffer.concat(parts, size));
+      return sendJson(res, 200, ref);
+    }
+    if (method === 'GET' && (m = /^\/api\/vault\/attachments\/([A-Za-z0-9_-]{1,128})$/.exec(p))) {
+      assertVaultSessionOnly(req);
+      const photo = vault.getAttachment(m[1]!);
+      if (!photo) throw new HttpError(404, '未找到附件');
+      res.writeHead(200, {
+        'Content-Type': photo.mime,
+        'Content-Length': photo.data.length,
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+      });
+      res.end(photo.data);
+      return;
+    }
     if (method === 'GET' && p === '/api/vault/items') {
       const source = q.get('source');
       if (source !== null && source !== 'manual' && source !== 'session' && source !== 'photo') {

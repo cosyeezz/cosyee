@@ -4,7 +4,10 @@ import path from 'node:path';
 import type { VaultChangedEvent } from '@cosyee/shared';
 import { afterEach, describe, expect, it } from 'vitest';
 import { GitHubClient } from '../twofa/github.js';
-import { encryptRemoteEnvelope, generateDataKey } from './crypto.js';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { decryptAndAssembleBlob, splitAndEncryptBlob } from './attachments.js';
+import { encodeRecoveryCode, encryptRemoteEnvelope, generateDataKey } from './crypto.js';
 import { VaultDb } from './db.js';
 import { MemoryVaultKeystore } from './keystore.js';
 import {
@@ -50,6 +53,45 @@ function makeRemote(gh: FakeVaultGitHub, key: Buffer, dir: string, dev = 'devA')
 }
 
 describe('vault/remote (manifest、分片与同步异常)', () => {
+  it('照片分块加密、远端往返、离线还原及墓碑同步', async () => {
+    const gh = new FakeVaultGitHub();
+    const key = generateDataKey();
+    const a = makeRemote(gh, key, makeTmpDir());
+    const b = makeRemote(gh, key, makeTmpDir(), 'devB');
+    const data = Buffer.alloc(819201, 255);
+    expect(() => splitAndEncryptBlob(key, 'pic', Buffer.alloc(8388609))).toThrow(/8 MB/);
+    const { chunks, sha256, size } = splitAndEncryptBlob(key, 'pic', data);
+    expect(chunks).toHaveLength(3);
+    const meta = a.db.putBlob({ id: 'pic', itemId: 'memo', mime: 'image/webp', chunks: 3, sha256, size }, chunks);
+    expect(() => decryptAndAssembleBlob(key, meta, [...chunks].reverse())).toThrow();
+    const sync = async (node: typeof a) => {
+      const result = await node.remote.syncFile(node.db, key, LOGIN, 'blobs');
+      expect(result.error).toBeFalsy();
+      expect(result.ok).toBe(true);
+    };
+    await sync(a);
+    await sync(b);
+    expect(decryptAndAssembleBlob(key, b.db.getBlobMeta('pic')!, b.db.getBlobChunks('pic', 3)!).equals(data)).toBe(true);
+    const dir = makeTmpDir();
+    for (const [name, file] of gh.repos.get(FULL_REPO)!.files) {
+      if (!name.startsWith('blobs/pic/')) continue;
+      expect(file.content.length).toBeLessThanOrEqual(VAULT_MAX_FILE_BYTES);
+      fs.writeFileSync(path.join(dir, path.basename(name)), file.content);
+    }
+    const output = path.join(dir, 'photo.webp');
+    execFileSync(process.execPath, [
+      fileURLToPath(new URL('../../../scripts/cosyee-vault-decrypt.mjs', import.meta.url)),
+      path.join(dir, 'meta.json'), '--code', encodeRecoveryCode(key), '--out', output,
+    ]);
+    expect(fs.readFileSync(output).equals(data)).toBe(true);
+    b.db.tombstoneBlob('pic');
+    await sync(b);
+    await sync(a);
+    expect(a.db.getBlobMeta('pic')?.deleted).toBeTruthy();
+    expect(a.db.getBlobChunk('pic', 0)).toBeNull();
+    expect(gh.deletes).toHaveLength(3);
+  });
+
   it('分片号稳定、manifest 读取、空分片不建文件、先 listContents 只拉 SHA 变化的文件、提交信息 sync <file>', async () => {
     const gh = new FakeVaultGitHub();
     const key = generateDataKey();

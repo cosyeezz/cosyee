@@ -112,10 +112,38 @@ async function startServer(noToken = false) {
     return { status: r.status, json, raw: text };
   };
 
-  return { call, vault, sessionToken, agentToken, recoveryCode, advance(ms: number) { now += ms; } };
+  return { base: `http://127.0.0.1:${port}`, call, vault, sessionToken, agentToken, recoveryCode, advance(ms: number) { now += ms; } };
 }
 
 describe('vault/routes (真实 HTTP 鉴权与接口)', () => {
+  it('照片走二进制流，限制会话、类型、原图大小，替换与删除立即清理', async () => {
+    const { base, vault, sessionToken, call } = await startServer();
+    vault.putItem('memo', { t: { note: 1 } });
+    const route = '/api/vault/items/memo/attachments';
+    const headers = { 'x-cosyee-token': sessionToken, 'sec-fetch-site': 'same-origin' };
+    const upload = (body: Buffer, mime = 'image/png') => fetch(base + route, {
+      method: 'POST', headers: { ...headers, 'content-type': mime }, body: new Uint8Array(body),
+    });
+    expect((await call('POST', route, { useAgent: true })).status).toBe(403);
+    expect((await upload(Buffer.alloc(1), 'image/svg+xml')).status).toBe(415);
+    expect((await upload(Buffer.alloc(8388609))).status).toBe(413);
+    const bytes = Buffer.from([137, 0, 255, 1]);
+    const ref = await (await upload(bytes)).json() as { id: string };
+    expect(ref).toEqual({ id: expect.any(String), mime: 'image/png', size: bytes.length });
+    expect(vault.getItem('memo')?.ui.photo).toEqual(ref);
+    const url = '/api/vault/attachments/' + ref.id;
+    expect((await call('GET', url, { useAgent: true })).status).toBe(403);
+    await vault.setMaster('one', { current: undefined });
+    expect((await upload(bytes)).status).toBe(403);
+    const res = await fetch(base + url, { headers });
+    expect(res.headers.get('content-type')).toBe('image/png');
+    expect(Buffer.from(await res.arrayBuffer())).toEqual(bytes);
+    const next = vault.addAttachment('memo', 'image/heic', bytes);
+    expect(vault.getAttachment(ref.id)).toBeNull();
+    vault.deleteItem('memo');
+    expect(vault.getAttachment(next.id)).toBeNull();
+  });
+
   it('未配置会话令牌时，同源头不能绕过主密码，过期或锁定后拒绝读写', async () => {
     const { call, vault, advance } = await startServer(true);
     vault.putItem('n', { t: { login: true } }, { secrets: { 'login.password': 'saved' } });

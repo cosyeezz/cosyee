@@ -344,4 +344,22 @@ export class GitHubClient {
     }
     return { sha: newSha };
   }
+
+  /** 删除仓库文件（文件已不存在视为成功；SHA 不匹配抛 ShaConflictError） */
+  async deleteContents(fullName: string, filePath: string, message: string, sha: string): Promise<void> {
+    const url = `${GITHUB_API}/repos/${fullName}/contents/${encodeContentsPath(filePath)}`;
+    const { res, token } = await this.request(url, {
+      method: 'DELETE',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ message, sha }),
+    });
+    if (res.status === 404) return;
+    if (res.status === 409 || res.status === 422) {
+      throw new ShaConflictError();
+    }
+    if (!res.ok) {
+      const detail = await readGitHubDetail(res);
+      throw new Error(sanitizeGitHubError(githubStatusMessage(res.status, 'contents', detail), token));
+    }
+  }
 }

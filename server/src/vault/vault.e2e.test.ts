@@ -304,6 +304,22 @@ describe('vault 第二版两实例端到端集成测试', () => {
     expect(nodeA.vault.revealParam(targetId, 'login.password')).toBe('P@ssFromA!');
     expect(nodeB.vault.getItem(targetId)?.tags).toContain('重要');
 
+    const photo = Buffer.alloc(410000, 77);
+    nodeA.vault.putItem('memo', { t: { note: 1 } });
+    const ref = nodeA.vault.addAttachment('memo', 'image/jpeg', photo);
+    await nodeA.vault.flushPeerChanges();
+    await waitFor(() => {
+      try {
+        return nodeB.vault.getAttachment(ref.id)?.data.equals(photo) === true;
+      } catch {
+        return false;
+      }
+    });
+    await waitFor(() => !!nodeB.vault.getItem('memo')?.ui.photo);
+    nodeB.vault.deleteItem('memo');
+    await nodeB.vault.flushPeerChanges();
+    await waitFor(() => nodeA.vault.getAttachment(ref.id) === null);
+
     // 4. B 离线期间 A 写入新条目并同步到 GitHub → B 上线后补齐
     nodeB.online = false;
     nodeA.vault.putItem(

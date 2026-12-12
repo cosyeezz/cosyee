@@ -3,6 +3,9 @@ import crypto from 'node:crypto';
 import type { VaultWireItem, VaultWireTag, VaultWireType } from './merge.js';
 
 export const VAULT_KEY_BYTES = 32;
+export const VAULT_MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024;
+export const VAULT_BLOB_CHUNK_BYTES = 400 * 1024;
+export const VAULT_ATTACHMENT_MIMES: ReadonlySet<string> = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/heic']);
 const GCM_IV_BYTES = 12;
 const GCM_TAG_BYTES = 16;
 const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
@@ -18,7 +21,35 @@ export interface VaultItemsPlaintext {
   items: VaultWireItem[];
 }
 
-export type VaultRemotePlaintext = VaultTypesPlaintext | VaultItemsPlaintext;
+export interface VaultBlobMetaWire {
+  id: string;
+  itemId: string;
+  mime: string;
+  size: number;
+  sha256: string;
+  chunks: number;
+  createdHlc: string;
+  deleted: string | null;
+}
+
+export interface VaultBlobMetaPlaintext {
+  schema: 2;
+  blob: VaultBlobMetaWire;
+}
+
+export interface VaultBlobChunkPlaintext {
+  schema: 2;
+  blobId: string;
+  chunkIndex: number;
+  /** 加密块（CVB1 二进制）的 base64，用于跨机邮件同步 */
+  data: string;
+}
+
+export type VaultRemotePlaintext =
+  | VaultTypesPlaintext
+  | VaultItemsPlaintext
+  | VaultBlobMetaPlaintext
+  | VaultBlobChunkPlaintext;
 
 export interface VaultRemoteEnvelope {
   format: 'cosyee-vault';
@@ -289,6 +320,67 @@ function validatePlaintext(file: string, parsed: unknown, sourceLabel: string): 
       schema: 2,
       types: p.types as VaultWireType[],
       tags: p.tags as VaultWireTag[],
+    };
+  }
+  if (/^blobs\/[A-Za-z0-9_-]{1,128}\/meta$/.test(file)) {
+    const b = p.blob as Record<string, unknown> | undefined;
+    if (
+      !b ||
+      typeof b !== 'object' ||
+      Array.isArray(b) ||
+      typeof b.id !== 'string' ||
+      !b.id ||
+      typeof b.itemId !== 'string' ||
+      !b.itemId ||
+      typeof b.mime !== 'string' ||
+      !VAULT_ATTACHMENT_MIMES.has(b.mime) ||
+      typeof b.size !== 'number' ||
+      !Number.isInteger(b.size) ||
+      b.size <= 0 ||
+      b.size > VAULT_MAX_ATTACHMENT_BYTES ||
+      typeof b.sha256 !== 'string' ||
+      !b.sha256 ||
+      typeof b.chunks !== 'number' ||
+      !Number.isInteger(b.chunks) ||
+      b.chunks !== Math.ceil(b.size / VAULT_BLOB_CHUNK_BYTES) ||
+      typeof b.createdHlc !== 'string' ||
+      !b.createdHlc ||
+      (b.deleted !== null && typeof b.deleted !== 'string')
+    ) {
+      throw new VaultCorruptError(`${sourceLabel} blob 元数据结构无效`);
+    }
+    return {
+      schema: 2,
+      blob: {
+        id: b.id,
+        itemId: b.itemId,
+        mime: b.mime,
+        size: b.size,
+        sha256: b.sha256,
+        chunks: b.chunks,
+        createdHlc: b.createdHlc,
+        deleted: b.deleted,
+      },
+    };
+  }
+  if (/^blobs\/[A-Za-z0-9_-]{1,128}\/\d+\.bin$/.test(file)) {
+    if (
+      typeof p.blobId !== 'string' ||
+      !p.blobId ||
+      typeof p.chunkIndex !== 'number' ||
+      !Number.isInteger(p.chunkIndex) ||
+      p.chunkIndex < 0 ||
+      p.chunkIndex >= Math.ceil(VAULT_MAX_ATTACHMENT_BYTES / VAULT_BLOB_CHUNK_BYTES) ||
+      typeof p.data !== 'string' ||
+      !p.data
+    ) {
+      throw new VaultCorruptError(`${sourceLabel} blob 分块结构无效`);
+    }
+    return {
+      schema: 2,
+      blobId: p.blobId,
+      chunkIndex: p.chunkIndex,
+      data: p.data,
     };
   }
   if (!Array.isArray(p.items)) {

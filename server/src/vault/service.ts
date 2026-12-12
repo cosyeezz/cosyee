@@ -18,10 +18,13 @@ import { GitHubAuthError, GitHubClient, sanitizeGitHubError } from '../twofa/git
 import { scheduler } from '../scheduler/index.js';
 import { copyVaultSettings, HttpError, sanitizeVaultSettings } from '../workspaces.js';
 import {
+  VAULT_ATTACHMENT_MIMES,
   computeKid,
   decodeRecoveryCode,
   encodeRecoveryCode,
   generateDataKey,
+  type VaultBlobChunkPlaintext,
+  type VaultBlobMetaPlaintext,
   type VaultItemsPlaintext,
   type VaultTypesPlaintext,
 } from './crypto.js';
@@ -43,7 +46,19 @@ import {
   VaultPeerBridge,
   type VaultWhoisVerifier,
 } from './peers.js';
-import { VAULT_REPO_NAME, VaultRemote } from './remote.js';
+import {
+  VAULT_MAX_ATTACHMENT_BYTES,
+  blobChunkFileName,
+  blobMetaFileName,
+  decryptAndAssembleBlob,
+  decryptBlobChunk,
+  normalizeAttachmentMime,
+  parseBlobChunkFileName,
+  parseBlobMetaFileName,
+  splitAndEncryptBlob,
+  type VaultPhotoRef,
+} from './attachments.js';
+import { VAULT_BLOBS_SYNC_FILE, VAULT_REPO_NAME, VaultRemote } from './remote.js';
 import { shardFileName, type VaultParamDef } from './types.js';
 
 export type VaultChangeOrigin = 'local' | 'remote';
@@ -61,6 +76,12 @@ const ALERT_THRESHOLD_MS = 24 * 60 * 60 * 1000;
 const ALERT_NOTIFIED_META_KEY = 'alert_notified_since';
 const AVATAR_CACHE_TTL_MS = 60 * 60 * 1000;
 const AVATAR_FETCH_TIMEOUT_MS = 10_000;
+/** 允许的照片附件类型 */
+function photoRefId(raw: unknown): string | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const id = (raw as { id?: unknown }).id;
+  return typeof id === 'string' && id ? id : null;
+}
 
 // 运行时可能比仓库的 Node 类型更新。记录算法以便升级后仍能校验旧密码。
 type Argon2 = (
@@ -192,6 +213,25 @@ export class VaultService {
           getKey: () => this.key,
           exportChanged: (file, pending) => {
             if (!this.db) return null;
+            const metaBlobId = parseBlobMetaFileName(file);
+            if (metaBlobId) {
+              const blob = this.db.getBlobMeta(metaBlobId);
+              if (!blob) return null;
+              const payload: VaultBlobMetaPlaintext = { schema: 2, blob };
+              return payload;
+            }
+            const chunkRef = parseBlobChunkFileName(file);
+            if (chunkRef) {
+              const chunk = this.db.getBlobChunk(chunkRef.blobId, chunkRef.chunkIndex);
+              if (!chunk) return null;
+              const payload: VaultBlobChunkPlaintext = {
+                schema: 2,
+                blobId: chunkRef.blobId,
+                chunkIndex: chunkRef.chunkIndex,
+                data: chunk.toString('base64'),
+              };
+              return payload;
+            }
             if (file === 'types') {
               const { types, tags } = this.db.exportTypesByKeys(
                 [...(pending.typeKeys ?? [])],
@@ -209,6 +249,14 @@ export class VaultService {
           onIncomingChange: (file, payload) => {
             if (!this.db) return;
             let anyChanged = false;
+            if ('blob' in payload || 'blobId' in payload) {
+              const itemId = this.applyIncomingBlob(file, payload);
+              if (itemId) {
+                this.emitChange('item', [itemId], 'remote');
+                this.broadcastChanged();
+              }
+              return;
+            }
             if (file === 'types' && 'types' in payload) {
               const { changedTypeKeys, changedTagNames } = this.db.applyRemoteTypesAndTags(
                 payload.types,
@@ -902,7 +950,14 @@ export class VaultService {
 
   putItem(id: string, patch: VaultItemPatch, opts?: VaultPutItemOptions): VaultItemView {
     const db = this.requireDb();
+    const prevPhotoId =
+      patch.u && Object.prototype.hasOwnProperty.call(patch.u, 'photo')
+        ? photoRefId(db.getItem(id, { includeDeleted: true })?.ui.photo)
+        : null;
     const { item, syncedChanged, shard } = db.putItem(id, patch, opts);
+    if (prevPhotoId && prevPhotoId !== photoRefId(item.ui.photo) && db.getBlobMeta(prevPhotoId)?.itemId === id) {
+      this.tombstoneAttachment(prevPhotoId);
+    }
     if (syncedChanged) {
       const file = shardFileName(shard);
       this.scheduleFileSync(file);
@@ -916,6 +971,7 @@ export class VaultService {
   deleteItem(id: string, opts?: { expectedRev?: number; hlcOverride?: string }): VaultItemView {
     const db = this.requireDb();
     const { item, shard } = db.deleteItem(id, opts);
+    for (const blobId of db.blobIdsForItem(id)) this.tombstoneAttachment(blobId);
     const file = shardFileName(shard);
     this.scheduleFileSync(file);
     this.peerBridge?.scheduleChangeBroadcast(file, 'item', [id]);
@@ -944,6 +1000,94 @@ export class VaultService {
     this.emitChange('item', [id], 'local');
     this.broadcastChanged();
     return item;
+  }
+
+  // ── 照片附件 ──
+
+  /** 为条目添加照片附件：加密分块入库，引用写入 u.photo，旧照片打墓碑；返回引用 */
+  addAttachment(itemId: string, rawMime: unknown, data: Buffer): VaultPhotoRef {
+    const db = this.requireDb();
+    const key = this.key;
+    if (!key) throw new HttpError(409, '保险箱尚未启用');
+    const item = db.getItem(itemId);
+    if (!item) throw new HttpError(404, '未找到条目');
+    let mime: string;
+    try {
+      mime = normalizeAttachmentMime(typeof rawMime === 'string' ? rawMime : '');
+    } catch {
+      throw new HttpError(415, '仅支持 image/jpeg、image/png、image/webp、image/heic');
+    }
+    if (!VAULT_ATTACHMENT_MIMES.has(mime)) {
+      throw new HttpError(415, '仅支持 image/jpeg、image/png、image/webp、image/heic');
+    }
+    if (!Buffer.isBuffer(data) || data.byteLength === 0) throw new HttpError(400, '附件内容不能为空');
+    if (data.byteLength > VAULT_MAX_ATTACHMENT_BYTES) {
+      throw new HttpError(413, `附件超过 ${VAULT_MAX_ATTACHMENT_BYTES / (1024 * 1024)}MB 上限`);
+    }
+    const blobId = crypto.randomUUID();
+    const { chunks, sha256, size } = splitAndEncryptBlob(key, blobId, data);
+    db.putBlob({ id: blobId, itemId, mime, size, sha256, chunks: chunks.length }, chunks);
+    const ref = { id: blobId, mime, size };
+    this.putItem(itemId, { u: { photo: ref } });
+    this.scheduleFileSync(VAULT_BLOBS_SYNC_FILE);
+    if (this.peerBridge) {
+      for (let i = 0; i < chunks.length; i++) {
+        this.peerBridge.scheduleChangeBroadcast(blobChunkFileName(blobId, i), 'item', [blobId]);
+      }
+      this.peerBridge.scheduleChangeBroadcast(blobMetaFileName(blobId), 'item', [blobId]);
+    }
+    return ref;
+  }
+
+  /** 读取并解密附件原图；不存在或已删除返回 null，分块尚未同步完整抛 409 */
+  getAttachment(blobId: string): { data: Buffer; mime: string } | null {
+    const db = this.requireDb();
+    const key = this.key;
+    if (!key) throw new HttpError(409, '保险箱尚未启用');
+    const meta = db.getBlobMeta(blobId);
+    if (!meta || meta.deleted) return null;
+    const chunks = db.getBlobChunks(blobId, meta.chunks);
+    if (!chunks) throw new HttpError(409, '附件尚未同步完成');
+    return { data: decryptAndAssembleBlob(key, meta, chunks), mime: meta.mime };
+  }
+
+  /** 附件打墓碑并同步（远端分块随后删除） */
+  private tombstoneAttachment(blobId: string): void {
+    const db = this.requireDb();
+    if (!db.tombstoneBlob(blobId)) return;
+    this.scheduleFileSync(VAULT_BLOBS_SYNC_FILE);
+    this.peerBridge?.scheduleChangeBroadcast(blobMetaFileName(blobId), 'item', [blobId]);
+  }
+
+  /** 合并对端发来的附件元数据或分块；附件变为可用时返回所属条目 id */
+  private applyIncomingBlob(file: string, payload: VaultBlobMetaPlaintext | VaultBlobChunkPlaintext): string | null {
+    const db = this.db;
+    const key = this.key;
+    if (!db || !key) return null;
+    let blobId: string;
+    if ('blob' in payload) {
+      const meta = payload.blob;
+      if (parseBlobMetaFileName(file) !== meta.id) return null;
+      blobId = meta.id;
+      const { changed } = db.applyRemoteBlobMeta(meta);
+      if (!changed) return null;
+    } else {
+      const chunk = payload;
+      const ref = parseBlobChunkFileName(file);
+      if (!ref || ref.blobId !== chunk.blobId || ref.chunkIndex !== chunk.chunkIndex) return null;
+      const data = Buffer.from(chunk.data, 'base64');
+      try {
+        decryptBlobChunk(key, chunk.blobId, chunk.chunkIndex, data);
+      } catch {
+        return null;
+      }
+      blobId = chunk.blobId;
+      if (!db.putRemoteBlobChunk(blobId, chunk.chunkIndex, data, { pushed: false })) return null;
+    }
+    const meta = db.getBlobMeta(blobId);
+    if (!meta) return null;
+    if (meta.deleted) return meta.itemId;
+    return db.blobChunkIndexes(blobId).size === meta.chunks ? meta.itemId : null;
   }
 
   /** 内部入口：解封单个敏感参数或敏感自定义字段值，用完即弃 */

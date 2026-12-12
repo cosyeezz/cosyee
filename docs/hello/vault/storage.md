@@ -44,6 +44,9 @@ paths:
   - 邮箱：`VaultMailStore` 实现 `MailAccountStore`（接口不变），条目类型 `mail`，`mail.password` / `mail.webPassword` / `mail.recoveryCodes` 🔒 仅服务端 `revealParam` 取用，`otpItemId` 引用 2FA 条目（不叠加 `login`/`otp` 类型避免自然键去重吞条目），`proxy` 存本机字段 `l.proxy`。迁移前备份 `accounts.json.pre-vault`、写 `meta.migrated_mail`；`onChange(kind, ids, origin)` 收到远端变更时清缓存关连接。
 - **应急解密脚本**（`scripts/cosyee-vault-decrypt.mjs`）：零依赖 Node 18+，支持 `manifest.json` / `types.json` / `items-NN.json` 多文件解密，自动解封 `vf1:` 密封串并为 `otp` 条目输出 `otpauth://` 与当前 TOTP 验证码，同时兼容旧版 `cosyee-2fa-vault` v2。
 
+- **备忘录照片附件**（`attachments.ts`、`service.ts`、`routes.ts`）：同源界面会话解锁后向 `POST /api/vault/items/:id/attachments` 发送原始图片流（JPEG、PNG、WebP、HEIC，最多 8 MiB）。`u.photo` 保存返回的 `{id,mime,size}`。同源界面会话用 `GET /api/vault/attachments/:id` 读取原图。替换或删除条目立即清理本地分块并同步墓碑。
+  - `vault_blobs` 存加密元数据，`vault_blob_chunks` 存每块最多 400 KiB 明文的 AES-GCM 密文。GitHub 使用 `blobs/<id>/meta.json` 和从 0 编号的 `.bin`，跨机复用 `vault.change` 按文件投递。保留同目录分块，运行 `node scripts/cosyee-vault-decrypt.mjs blobs/<id>/meta.json --out photo.jpg`，输入恢复码，校验后写入新文件。
+
 ## 踩坑
 
 - `tailscale` CLI 在客户端与守护进程版本不一致时会在 JSON 前输出 `Warning:` 行，解析前必须定位到第一个 `{`。

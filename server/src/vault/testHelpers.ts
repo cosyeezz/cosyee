@@ -1,4 +1,5 @@
 // 测试辅助：扩展版内存 FakeGitHub（支持仓库删除、公开仓库、回退、目录列表、提交信息记录、SHA 冲突注入）
+import { createHash } from 'node:crypto';
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -27,7 +28,38 @@ export class FakeVaultGitHub {
   /** 可选：下次 GET 返回失败状态码 */
   failAllRequestsStatus: number | null = null;
 
+  /** 记录 DELETE 调用 */
+  deletes: Array<{ repo: string; path: string; message: string }> = [];
+
   private shaSeq = 0;
+
+  /** 模拟 GitHub 目录列表：只返回直接子项，子目录的 sha 为其内容的树哈希 */
+  listDir(
+    files: Map<string, { sha: string; content: Buffer }>,
+    dirPath: string,
+  ): Array<{ name: string; path: string; type: string; sha: string }> {
+    const prefix = dirPath ? `${dirPath}/` : '';
+    const out = new Map<string, { name: string; path: string; type: string; sha: string }>();
+    const dirParts = new Map<string, string[]>();
+    for (const [p, f] of [...files.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+      if (!p.startsWith(prefix)) continue;
+      const rest = p.slice(prefix.length);
+      const slash = rest.indexOf('/');
+      if (slash < 0) {
+        out.set(rest, { name: rest, path: p, type: 'file', sha: f.sha });
+      } else {
+        const name = rest.slice(0, slash);
+        const parts = dirParts.get(name) ?? [];
+        parts.push(`${rest.slice(slash + 1)}:${f.sha}`);
+        dirParts.set(name, parts);
+      }
+    }
+    for (const [name, parts] of dirParts) {
+      const sha = `tree-${createHash('sha1').update(parts.join('\n')).digest('hex').slice(0, 12)}`;
+      out.set(name, { name, path: `${prefix}${name}`, type: 'dir', sha });
+    }
+    return [...out.values()];
+  }
 
   nextSha(): string {
     return `sha-${++this.shaSeq}`;
@@ -104,13 +136,7 @@ export class FakeVaultGitHub {
       const fullName = rootListMatch[1]!;
       const repo = this.repos.get(fullName);
       if (!repo || repo.files.size === 0) return jsonResponse({ message: 'Not Found' }, 404);
-      const list = [...repo.files.entries()].map(([p, f]) => ({
-        name: p.split('/').pop()!,
-        path: p,
-        type: 'file',
-        sha: f.sha,
-      }));
-      return jsonResponse(list);
+      return jsonResponse(this.listDir(repo.files, ''));
     }
 
     const contentMatch = /^\/repos\/([^/]+\/[^/]+)\/contents\/(.+)$/.exec(url.pathname);
@@ -123,7 +149,11 @@ export class FakeVaultGitHub {
       if (method === 'GET') {
         this.getContentsCalls.push(filePath);
         const f = repo.files.get(filePath);
-        if (!f) return jsonResponse({ message: 'Not Found' }, 404);
+        if (!f) {
+          const dir = this.listDir(repo.files, filePath);
+          if (dir.length > 0) return jsonResponse(dir);
+          return jsonResponse({ message: 'Not Found' }, 404);
+        }
         return jsonResponse({
           type: 'file',
           sha: f.sha,
@@ -154,6 +184,16 @@ export class FakeVaultGitHub {
           size: buf.byteLength,
         });
         return jsonResponse({ content: { sha: newSha } }, cur ? 200 : 201);
+      }
+
+      if (method === 'DELETE') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { sha?: string; message?: string };
+        const cur = repo.files.get(filePath);
+        if (!cur) return jsonResponse({ message: 'Not Found' }, 404);
+        if (body.sha !== cur.sha) return jsonResponse({ message: 'sha does not match' }, 409);
+        repo.files.delete(filePath);
+        this.deletes.push({ repo: fullName, path: filePath, message: body.message ?? '' });
+        return jsonResponse({ commit: { sha: this.nextSha() } });
       }
     }
 

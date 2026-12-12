@@ -6,11 +6,19 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { GitHubClient, ShaConflictError, sanitizeGitHubError } from '../twofa/github.js';
 import {
+  VALID_BLOB_ID_RE,
+  blobChunkFileName,
+  blobMetaFileName,
+  decryptBlobChunk,
+  type VaultBlobMeta,
+} from './attachments.js';
+import {
   VaultCorruptError,
   VaultKidMismatchError,
   decryptRemoteEnvelope,
   encryptRemoteEnvelope,
   parseRemoteEnvelope,
+  type VaultBlobMetaPlaintext,
   type VaultItemsPlaintext,
   type VaultTypesPlaintext,
 } from './crypto.js';
@@ -22,6 +30,9 @@ export const VAULT_REPO_NAME = 'cosyee-vault';
 export const VAULT_MAX_FILE_BYTES = 900 * 1024;
 export const VAULT_MAX_SHA_RETRIES = 3;
 export const MANIFEST_FILE_PATH = 'manifest.json';
+/** 附件同步的逻辑文件名（syncFile('blobs') 触发附件增量同步） */
+export const VAULT_BLOBS_SYNC_FILE = 'blobs';
+export const VAULT_BLOBS_DIR = 'blobs';
 const README_FILE_PATH = 'README.md';
 const DECRYPT_FILE_PATH = 'decrypt.mjs';
 
@@ -44,6 +55,7 @@ export function vaultReadmeContent(): string {
 - \`manifest.json\`：明文布局元数据（仅含格式版本与分片数，不含任何个人信息）。
 - \`types.json\`：使用 AES-256-GCM 加密的类型与标签定义文件。
 - \`items-00.json\` … \`items-15.json\`：按条目 ID 分片并用 AES-256-GCM 加密的条目密文文件；敏感参数额外经过字段级加密。数据密钥从不上传至 GitHub。
+- \`blobs/<id>/meta.json\` 与 \`blobs/<id>/<n>.bin\`：照片附件，元数据为加密信封，原图按 ≤400 KB 分块后逐块 AES-256-GCM 加密。
 - \`decrypt.mjs\`：零依赖应急解密脚本（需要 Node.js 18+），仅凭恢复码即可离线解出明文。
 
 ## 应急恢复
@@ -55,6 +67,12 @@ node decrypt.mjs types.json items-00.json
 \`\`\`
 
 按提示输入首次启用时离线保存的 14 组恢复码即可解密并查看内容（带 otp 类型的条目会同时输出 \`otpauth://\` 与当前验证码）。
+
+还原照片附件：
+
+\`\`\`bash
+node decrypt.mjs --blob blobs/<id> --out photo.jpg
+\`\`\`
 
 ## 安全提示
 
@@ -130,6 +148,8 @@ export interface RemoteSyncResult {
   changedTypeKeys: string[];
   changedTagNames: string[];
   changedItemIds: string[];
+  /** 附件同步：本地新增或状态变化的附件 id */
+  changedBlobIds?: string[];
   error?: string;
 }
 
@@ -323,6 +343,7 @@ export class VaultRemote {
       results.push(res);
     }
 
+    results.push(await this.syncFile(db, key, login, VAULT_BLOBS_SYNC_FILE, { preparedFullName: fullName, repoRecreated }));
     return results;
   }
 
@@ -337,7 +358,11 @@ export class VaultRemote {
     const prev = this.fileChains.get(file) ?? Promise.resolve();
     const next = prev
       .catch(() => {})
-      .then(() => this.syncFileInner(db, key, login, file, opts));
+      .then(() =>
+        file === VAULT_BLOBS_SYNC_FILE
+          ? this.syncBlobsInner(db, key, login, opts)
+          : this.syncFileInner(db, key, login, file, opts),
+      );
     this.fileChains.set(file, next);
     return next;
   }
@@ -592,6 +617,211 @@ export class VaultRemote {
         changedItemIds: [],
         error: msg,
       };
+    }
+  }
+
+  // ───────────── 照片附件（blobs/<id>/meta.json + blobs/<id>/<n>.bin） ─────────────
+
+  private async syncBlobsInner(
+    db: VaultDb,
+    key: Buffer,
+    login: string,
+    opts?: { preparedFullName?: string; repoRecreated?: boolean },
+  ): Promise<RemoteSyncResult> {
+    const file = VAULT_BLOBS_SYNC_FILE;
+    const changedBlobIds: string[] = [];
+    const changedItemIds = new Set<string>();
+    const errors: string[] = [];
+    const base = { file, changedTypeKeys: [], changedTagNames: [] };
+    try {
+      let fullName = opts?.preparedFullName;
+      if (!fullName) {
+        const ensured = await this.ensurePrivateRepo(login);
+        fullName = ensured.fullName;
+        if (ensured.created) db.markAllFilesDirty();
+      }
+
+      // 拉取：只处理目录树 SHA 与上次记录不同的附件
+      const listing = (await this.gh.listContents(fullName, VAULT_BLOBS_DIR)) ?? [];
+      for (const entry of listing) {
+        if (entry.type !== 'dir' || !VALID_BLOB_ID_RE.test(entry.name)) continue;
+        const st = db.getBlobSyncState(entry.name);
+        if (st && st.remoteSha === entry.sha && !st.dirty) continue;
+        try {
+          const pulled = await this.pullBlob(db, key, fullName, entry.name, entry.sha);
+          if (pulled.changed) {
+            changedBlobIds.push(entry.name);
+            if (pulled.itemId) changedItemIds.add(pulled.itemId);
+          }
+        } catch (e) {
+          if (e instanceof VaultKidMismatchError) throw e;
+          errors.push(sanitizeGitHubError(e));
+        }
+      }
+
+      // 推送：分块先行，元数据最后写（对端看到元数据时分块已就绪）
+      const pushed: string[] = [];
+      for (const id of db.listBlobsNeedingPush()) {
+        try {
+          await this.pushBlob(db, key, fullName, id);
+          pushed.push(id);
+        } catch (e) {
+          if (e instanceof VaultKidMismatchError) throw e;
+          errors.push(sanitizeGitHubError(e));
+        }
+      }
+      if (pushed.length > 0) {
+        const after = (await this.gh.listContents(fullName, VAULT_BLOBS_DIR)) ?? [];
+        const shaById = new Map(after.filter((e) => e.type === 'dir').map((e) => [e.name, e.sha]));
+        for (const id of pushed) {
+          db.setBlobRemoteSha(id, shaById.get(id) ?? null);
+        }
+      }
+
+      if (changedItemIds.size > 0) this.opts.onRemoteChange?.('item', [...changedItemIds]);
+      return {
+        ...base,
+        ok: errors.length === 0,
+        pushed: pushed.length > 0,
+        repoRecreated: opts?.repoRecreated ?? false,
+        changedItemIds: [...changedItemIds],
+        changedBlobIds,
+        ...(errors.length > 0 ? { error: errors[0] } : {}),
+      };
+    } catch (e) {
+      return {
+        ...base,
+        ok: false,
+        changedItemIds: [...changedItemIds],
+        changedBlobIds,
+        error: e instanceof VaultKidMismatchError ? e.message : sanitizeGitHubError(e),
+      };
+    }
+  }
+
+  /** 读取远端附件元数据并解密；不存在返回 null，损坏返回 'corrupt' */
+  private async readRemoteBlobMeta(
+    key: Buffer,
+    fullName: string,
+    id: string,
+  ): Promise<{ meta: VaultBlobMeta; sha: string } | { meta: null; sha: string | null; corrupt: boolean }> {
+    const logical = blobMetaFileName(id);
+    const rf = await this.gh.getContents(fullName, `${logical}.json`);
+    if (!rf) return { meta: null, sha: null, corrupt: false };
+    try {
+      const plain = decryptRemoteEnvelope(key, logical, rf.content) as VaultBlobMetaPlaintext;
+      if (!plain.blob || plain.blob.id !== id) throw new VaultCorruptError('附件元数据 id 不匹配');
+      return { meta: plain.blob, sha: rf.sha };
+    } catch (e) {
+      if (e instanceof VaultKidMismatchError) throw e;
+      if (e instanceof VaultCorruptError) {
+        this.opts.onCorruptRemote?.(logical, e.message);
+        return { meta: null, sha: rf.sha, corrupt: true };
+      }
+      throw e;
+    }
+  }
+
+  private async pullBlob(
+    db: VaultDb,
+    key: Buffer,
+    fullName: string,
+    id: string,
+    treeSha: string,
+  ): Promise<{ changed: boolean; itemId: string | null }> {
+    const remote = await this.readRemoteBlobMeta(key, fullName, id);
+    if (!remote.meta) {
+      // 元数据缺失（对端推送未完成）不记录 SHA，下次重试；损坏且本地有副本时标脏，由推送流程覆盖
+      if ('corrupt' in remote && remote.corrupt && db.getBlobMeta(id)) db.markBlobDirty(id);
+      return { changed: false, itemId: null };
+    }
+    const meta = remote.meta;
+    const before = db.getBlobMeta(id);
+    const { changed: metaChanged, needPush } = db.applyRemoteBlobMeta(meta);
+    let changed = metaChanged;
+    let complete = true;
+    const merged = db.getBlobMeta(id)!;
+    if (!merged.deleted) {
+      const have = db.blobChunkIndexes(id);
+      for (let i = 0; i < merged.chunks; i++) {
+        if (have.has(i)) continue;
+        const rf = await this.gh.getContents(fullName, blobChunkFileName(id, i));
+        if (!rf) {
+          complete = false;
+          continue;
+        }
+        try {
+          decryptBlobChunk(key, id, i, rf.content);
+        } catch (e) {
+          if (e instanceof VaultKidMismatchError) throw e;
+          this.opts.onCorruptRemote?.(blobChunkFileName(id, i), e instanceof Error ? e.message : String(e));
+          complete = false;
+          continue;
+        }
+        if (db.putRemoteBlobChunk(id, i, rf.content, { pushed: true })) changed = true;
+      }
+    }
+    if (complete && !needPush) db.setBlobRemoteSha(id, treeSha);
+    if (!before) changed = true;
+    return { changed, itemId: changed ? merged.itemId : null };
+  }
+
+  private async pushBlob(db: VaultDb, key: Buffer, fullName: string, id: string): Promise<void> {
+    let meta = db.getBlobMeta(id);
+    if (!meta) return;
+
+    if (!meta.deleted) {
+      // 跨机邮件可能乱序到达，不发布缺块的附件。
+      if (db.blobChunkIndexes(id).size !== meta.chunks) throw new Error('附件尚未同步完成');
+      for (const idx of db.unpushedBlobChunkIndexes(id)) {
+        const chunk = db.getBlobChunk(id, idx);
+        if (!chunk) continue;
+        if (chunk.byteLength > VAULT_MAX_FILE_BYTES) {
+          throw new Error(`附件分块 ${blobChunkFileName(id, idx)} 超过 900 KB 限制，已拒绝写入`);
+        }
+        try {
+          await this.gh.putContents(fullName, blobChunkFileName(id, idx), chunk, `sync blob ${id}`);
+        } catch (e) {
+          // 分块不可变：远端已存在同名分块（其他设备推过）即视为已推送
+          if (!(e instanceof ShaConflictError)) throw e;
+        }
+        db.markBlobChunkPushed(id, idx);
+      }
+    }
+
+    const logical = blobMetaFileName(id);
+    for (let attempt = 0; attempt <= VAULT_MAX_SHA_RETRIES; attempt++) {
+      const remote = await this.readRemoteBlobMeta(key, fullName, id);
+      if (remote.meta) {
+        db.applyRemoteBlobMeta(remote.meta);
+      }
+      meta = db.getBlobMeta(id)!;
+      if (remote.meta && remote.meta.deleted === meta.deleted) break;
+      const env = encryptRemoteEnvelope(key, logical, { schema: 2, blob: meta });
+      const buf = Buffer.from(JSON.stringify(env) + '\n', 'utf8');
+      try {
+        await this.gh.putContents(fullName, `${logical}.json`, buf, `sync blob ${id}`, remote.sha ?? undefined);
+        break;
+      } catch (e) {
+        if (e instanceof ShaConflictError && attempt < VAULT_MAX_SHA_RETRIES) continue;
+        throw e;
+      }
+    }
+    // 上传期间可能发生本地删除，保留新墓碑的待推送状态。
+    if (db.getBlobMeta(id)?.deleted !== meta.deleted) throw new Error('附件已变更，等待重新同步');
+    db.markBlobMetaSynced(id, null);
+
+    if (meta.deleted) {
+      const st = db.getBlobSyncState(id);
+      if (!st?.remoteGone) {
+        const files = (await this.gh.listContents(fullName, `${VAULT_BLOBS_DIR}/${id}`)) ?? [];
+        for (const f of files) {
+          if (f.type !== 'file' || !/^\d+\.bin$/.test(f.name)) continue;
+          // 冲突时保留待清理状态，下次同步重新列举并重试。
+          await this.gh.deleteContents(fullName, f.path, `delete blob ${id}`, f.sha);
+        }
+        db.markBlobRemoteGone(id);
+      }
     }
   }
 }
