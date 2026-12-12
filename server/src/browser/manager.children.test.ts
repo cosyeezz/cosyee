@@ -223,6 +223,48 @@ describe('BrowserSession.releaseCaller：直连 CDP 关掉子代理标签页及�
     expect(view.canSeeTarget('main', OTHER_CHILD)).toBe(false);
   });
 
+  it('cosyee_tabs 内容没变不重复广播，有变化才推', async () => {
+    const { s } = makeManager();
+    const sA = sessionCallerOf('session-dedupe');
+    const broadcasts: BrowserTabsMsg[] = [];
+    vi.spyOn(s.cast, 'broadcast').mockImplementation((msg) => {
+      if ((msg as BrowserTabsMsg)?.type === 'cosyee_tabs') broadcasts.push(msg as BrowserTabsMsg);
+    });
+    const refresh = () => (s as unknown as { refreshChildren(): Promise<void> }).refreshChildren();
+    s.ownership.claim(CHILD, sA, 'https://child.test');
+    await refresh();
+    const n = broadcasts.length;
+    expect(n).toBeGreaterThan(0);
+    await refresh();
+    await refresh();
+    expect(broadcasts).toHaveLength(n);
+    s.ownership.claim(OTHER_CHILD, sA, 'https://other.test');
+    await refresh();
+    expect(broadcasts).toHaveLength(n + 1);
+  });
+
+  it('接管浮层只在用户看得到时注入：无可见观众且本机窗口隐藏时不建，前台时建', () => {
+    const { s } = makeManager();
+    const caller = sessionCallerOf('overlay-session');
+    registerBrowserCaller({ caller, kind: 'session', label: '主', sessionId: 'overlay-session' });
+    const overlays = (s as unknown as { overlays: Map<string, { stop(): void }> }).overlays;
+    try {
+      s.relayView().onChildTargetCreated?.(caller, CHILD, 'https://a.test');
+      const display = vi.spyOn(s.chrome, 'display').mockReturnValue('hidden');
+      vi.spyOn(s.cast, 'visibleFullViewerCount').mockReturnValue(0);
+      s.onRelayCommand({ profileId: 'default', callerId: caller, targetId: CHILD, method: 'Page.navigate', at: Date.now() });
+      expect(cards.list('overlay-session')).toHaveLength(1);
+      expect(overlays.has(CHILD)).toBe(false);
+      display.mockReturnValue('front');
+      s.onRelayCommand({ profileId: 'default', callerId: caller, targetId: CHILD, method: 'Page.navigate', at: Date.now() });
+      expect(overlays.has(CHILD)).toBe(true);
+    } finally {
+      for (const o of overlays.values()) o.stop();
+      overlays.clear();
+      unregisterBrowserCaller(caller);
+    }
+  });
+
   it('同一调用方有多个页签时，refreshChildren 面板消息列出全部页签', async () => {
     const { s } = makeManager();
     const sA = sessionCallerOf('session-multi');

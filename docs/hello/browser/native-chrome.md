@@ -2,6 +2,8 @@
 paths:
   - web/src/core/browserCards.ts
   - web/src/ui/browser/BrowserPanel.tsx
+  - web/src/ui/browser/useBrowserStream.ts
+  - web/src/ui/browser/BrowserView.tsx
   - web/src/ui/flow/BrowserCard.tsx
   - server/src/browser/chrome.ts
   - server/src/browser/cdpConn.ts
@@ -27,7 +29,9 @@ paths:
   - 「接管」按 `targetId` 暂停，拦截 `Input.*`（放行松开事件）、跳转、刷新、历史跳转和关闭；移交封锁只等目标页签的 CDP 回包，最多 2 秒，超时回复 `Target was transferred` 并丢弃迟到回包；
   - 带标识的主会话和委派子代理（`caller !== 'main'`）创建标签强制改写 `newWindow: true, background: true` 并登记 `onChildTargetCreated`；仅用户兼容入口 `main` 走 `beforeMainCreate`；
   - WebSocket 消息上限 64 MB；`onCommand` 驱动每个页签 3 秒 AI 活跃状态。
-- 服务端直连推流与不可见原生界面（`cast.ts`）：支持 `/api/browser/stream?profile=&view=full|state`（`state` 不启动 screencast）。`full` 走 `Page.startScreencast`（JPEG q80 + ack 节流），同时接管原生 `<select>`、`javascriptDialog`、隐藏/无界面下的 `fileChooser`（配合 `POST /api/browser/file` 上传到 `<dataDir>/uploads/<id>/`，上限 200 MB，1h 清理）、`Fetch.enable(Document, handleAuthRequests)`（凭据绝不写日志）、`window.open` 弹窗追踪；本机抓取（`POST /api/browser/pick-mode`）前台高亮点选后推 `cosyee_picked` 并恢复前后台状态。
+- 服务端直连推流与不可见原生界面（`cast.ts`）：支持 `/api/browser/stream?profile=&view=full|state`（`state` 不启动 screencast）。`full` 走 `Page.startScreencast`（JPEG q70 + ack 节流，按可见面板尺寸×dpr（上限 2）传 `maxWidth/maxHeight`，面板变化超 10% 才重启），同时接管原生 `<select>`、`javascriptDialog`、隐藏/无界面下的 `fileChooser`（配合 `POST /api/browser/file` 上传到 `<dataDir>/uploads/<id>/`，上限 200 MB，1h 清理）、`Fetch.enable(Document, handleAuthRequests)`（凭据绝不写日志）、`window.open` 弹窗追踪；本机抓取（`POST /api/browser/pick-mode`）前台高亮点选后推 `cosyee_picked` 并恢复前后台状态。
+- 按需推流：`full` 前端连上和 `visibilitychange` 时发 `cast_visible`。`Cast.visibleFullViewerCount()` 为 0（全部切后台/最小化）时 `Page.stopScreencast`，任一回到可见立即重开；帧只发给可见连接。`Fetch` 拦截、dialog/select/file/auth 弹层仍按 `fullViewerCount()` 发给所有 full 连接，面板尺寸跟随也不变。
+- 推流减负：前端收帧立即 ack，正在解码时只保留最新一帧；坐标换算用帧 metadata 的 `deviceWidth/Height`（截屏缩放后位图≠页面尺寸）。滚轮按 rAF 合并成一条。左键前的 `<select>` 探测限时 150ms，超时按普通点击派发。`broadcastTabs` 按序列化签名去重，Chrome 退出时清签名。
 - Windows 调出和切换窗口时，`chrome.ts` 的 `front(targetId)` 通过 `windowOf(targetId)` 定位所选页签所在的窗口。切换窗口不改变页签归属。
 - 推流用 `cosyee_tabs` 带全体可操作页签的归属、暂停和活跃状态，用 `cosyee_state` 带当前查看页状态。首个 `full` 面板可传 `session` 选当前会话的页，已有 `full` 时新连接沿用共享画面。面板可发 `session_context` 显式切换，当前页暂停时保留画面。页签轮询在暂停期间继续。可见标签 1 秒轮询和子进程/标签 2 秒轮询在调度面板只读登记。`browser.idle` 按身份排程空闲关闭，`browser.upload.cleanup` 按身份和上传批次排程临时目录清理。
 - 编排与接口（`manager.ts`、`http.ts`、`server.ts`）：

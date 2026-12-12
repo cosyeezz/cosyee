@@ -70,7 +70,7 @@ export function BrowserView({ profile, canvasRef, imeRef, stream, capture, touch
     const w = Math.round(width ?? el?.getBoundingClientRect().width ?? 0);
     const h = Math.round(height ?? el?.getBoundingClientRect().height ?? 0);
     if (w < 100 || h < 100) return;
-    send({ type: 'panel_size', width: w, height: h });
+    send({ type: 'panel_size', width: w, height: h, dpr: window.devicePixelRatio || 1 });
   }, [send]);
 
   useEffect(() => {
@@ -179,13 +179,28 @@ export function BrowserView({ profile, canvasRef, imeRef, stream, capture, touch
   useEffect(() => {
     const c = canvasRef.current;
     if (!c) return;
+    // 每帧合并一次：触控板一秒几十上百个 wheel 事件，逐个发会刷爆连接
+    let acc: { dx: number; dy: number; x: number; y: number; mods: typeof NO_MODS } | null = null;
+    let frame = 0;
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
-      const p = pos(e);
-      if (p) send(wheelMsg(p, e));
+      const k = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 600 : 1;
+      const mods = { altKey: e.altKey, ctrlKey: e.ctrlKey, metaKey: e.metaKey, shiftKey: e.shiftKey };
+      acc = { dx: (acc?.dx ?? 0) + e.deltaX * k, dy: (acc?.dy ?? 0) + e.deltaY * k, x: e.clientX, y: e.clientY, mods };
+      if (frame) return;
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        const a = acc;
+        acc = null;
+        const p = a && pos({ clientX: a.x, clientY: a.y });
+        if (a && p && (a.dx || a.dy)) send(wheelMsg(p, { deltaX: a.dx, deltaY: a.dy, deltaMode: 0, ...a.mods }));
+      });
     };
     c.addEventListener('wheel', onWheel, { passive: false });
-    return () => c.removeEventListener('wheel', onWheel);
+    return () => {
+      c.removeEventListener('wheel', onWheel);
+      cancelAnimationFrame(frame);
+    };
   }, [canvasRef, pos, send]);
 
   const lastPress = useRef({ t: 0, x: 0, y: 0, n: 0 });

@@ -501,6 +501,7 @@ export class BrowserSession {
       this.clearAllAiTimers();
       this.wakePauseWaiters();
       this.liveTabsCache = [];
+      this.lastTabsSig = '';
       this.viewingChildTarget = null;
       this.lastMain = null;
       if (this.picking) {
@@ -1108,6 +1109,13 @@ export class BrowserSession {
     } catch { /* 窗口可能刚关闭 */ }
   }
 
+  /** 用户此刻看得到浏览器页面：有页面可见的推流观众，或本机 Chrome 窗口在前台 / 正常显示 */
+  private userCanSee(): boolean {
+    if (this.cast.visibleFullViewerCount() > 0) return true;
+    const d = this.chrome.display();
+    return d === 'front' || d === 'normal';
+  }
+
   /** 中转收到一条 AI 发往 Chrome 的指令（按页签记录 3 秒内活跃态） */
   onRelayCommand(obs: RelayCommandObservation): void {
     const targetId = obs.targetId;
@@ -1123,13 +1131,13 @@ export class BrowserSession {
       const info = browserCallerInfo(obs.callerId);
       if (info?.kind === 'session' && info.sessionId && !this.pausedTargets.has(targetId)) {
         this.touchCard(info.sessionId, targetId, obs.at);
-        const cdp = this.chrome.cdp();
+        const cdp = this.userCanSee() ? this.chrome.cdp() : null;
         if (cdp && !this.overlays.has(targetId)) {
           this.overlays.set(targetId, new TakeoverOverlay(cdp, targetId, () => {
             if (this.ownership.ownerOf(targetId) === obs.callerId) void this.takeOver(targetId).catch(() => {});
           }, () => this.stopOverlay(targetId)));
         }
-        this.overlays.get(targetId)?.ping(obs.mousePressed ? obs.at : undefined);
+        if (cdp) this.overlays.get(targetId)?.ping(obs.mousePressed ? obs.at : undefined);
       }
       const wasActive = this.targetAiActive.has(targetId);
       this.targetAiActive.add(targetId);
@@ -1684,8 +1692,15 @@ export class BrowserSession {
     };
   }
 
+  /** 上次广播的 cosyee_tabs（序列化后）：内容没变就不重推；新连接的首包走独立路径不受影响 */
+  private lastTabsSig = '';
+
   private broadcastTabs(): void {
-    this.cast.broadcast(this.tabsMessage(), false);
+    const msg = this.tabsMessage();
+    const sig = JSON.stringify(msg);
+    if (sig === this.lastTabsSig) return;
+    this.lastTabsSig = sig;
+    this.cast.broadcast(msg, false);
   }
 
   private startChildPoll(): void {

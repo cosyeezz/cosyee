@@ -16,6 +16,8 @@ interface Scene {
   loading?: boolean;
   /** 本机正连着 office-pc 的远程桌面：good=流畅；poor=卡；none=对方没装 Cosyee，没有指标 */
   stats?: 'good' | 'poor' | 'none';
+  /** office-pc 已保存但 Cosyee 服务没响应：行置灰可点，探活失败出「连不上」+「仍然打开」 */
+  unreachable?: boolean;
 }
 
 function mockStats(over: Partial<RemoteSessionStats>): RemoteSessionStats {
@@ -63,6 +65,7 @@ const SCENES: Scene[] = [
   { id: 'stats', cap: '⑨ 正连着 office-pc 的远程桌面：行内帧率 · 延迟，悬停看详情', sel: 'local', bridge: true, stats: 'good' },
   { id: 'stats-poor', cap: '⑩ 连接质量差：网络跟不上、丢包', sel: 'local', bridge: true, stats: 'poor' },
   { id: 'stats-none', cap: '⑪ 窄屏 + 触屏，对方没装 Cosyee：点按徽标看原因', sel: 'local', bridge: true, stats: 'none', touch: true, narrow: true },
+  { id: 'unreachable', cap: '⑫ office-pc 的 Cosyee 没响应：置灰仍可点，点了先探活，连不上给「仍然打开」', sel: 'local', bridge: true, unreachable: true },
 ];
 
 type Props = ComponentProps<typeof ServerMenu>;
@@ -99,7 +102,7 @@ function SceneView({ sc }: { sc: Scene }) {
     const client = {
       tailnetDevices: async () => sc.loading ? new Promise<never>(() => {}) : ({ devices: devices.map((d) => ({ ...d, self: d === current })), managed: true }),
       tailnetCred: async () => ({ configured: true }),
-      collabPeers: async () => ({ self: current.name, peers: servers }),
+      collabPeers: async () => ({ self: current.name, peers: sc.unreachable ? servers.filter((s) => s.id !== 'office') : servers }),
       // office-pc 还没有探测结果，打开下拉后补测（走中继，186 ms 标警示色）
       localNetwork: async () => ({
         peers: devices.map((d, i) => ({
@@ -117,8 +120,12 @@ function SceneView({ sc }: { sc: Scene }) {
       remoteOutgoing: async () => ({ sessions: sc.stats ? SESSIONS[sc.stats] : [] }),
       remoteConnect: async () => new Promise((r) => setTimeout(() => r({ ok: true, message: '已打开屏幕共享 mac-mini' }), 600)),
     } as unknown as Props['client'];
+    // 切换前探活：不可达场景里 office-pc 1 秒后判不通，其余 0.4 秒后通
+    const reach = (url: string) =>
+      new Promise<boolean>((r) => setTimeout(() => r(!(sc.unreachable && url.includes('100.70.221.9'))), sc.unreachable ? 1000 : 400));
     return {
       client,
+      reach,
       shell: {
         __cosyeeServers: sc.bridge ? JSON.stringify(saved) : undefined,
         __cosyeePeers: [{ me: true, ips: devices[0].addresses }],

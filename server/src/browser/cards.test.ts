@@ -33,6 +33,43 @@ it('按回合和页签合并，结束、继续和重新操作后状态正确，�
   }
 });
 
+it('推送按会话 250ms 合并，只有 updatedAt 变化不推送，flush 立即发出', () => {
+  vi.useFakeTimers();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'browser-cards-'));
+  const pushed: Array<{ id: string; cards: unknown[] }> = [];
+  const store = new BrowserCardStore(dir, (id, cards) => pushed.push({ id, cards }));
+  try {
+    const tab = { turnUserId: 't', targetId: 'a', profile: 'default', title: 'A', url: 'https://a', at: 1 };
+    store.touch('s', tab);
+    store.touch('s', { ...tab, at: 2, title: 'B' });
+    store.touch('x', tab);
+    expect(pushed).toEqual([]);
+    vi.advanceTimersByTime(250);
+    expect(pushed.map(p => p.id).sort()).toEqual(['s', 'x']);
+    expect(pushed.find(p => p.id === 's')?.cards).toEqual([expect.objectContaining({ title: 'B', updatedAt: 2 })]);
+
+    // 同一页连续操作：只更新 updatedAt，不推送，但内存与落盘是新的
+    pushed.length = 0;
+    store.touch('s', { ...tab, at: 3, title: 'B' });
+    vi.advanceTimersByTime(1000);
+    expect(pushed).toEqual([]);
+    expect(store.list('s')[0]?.updatedAt).toBe(3);
+
+    // 状态变化（结束回合）推送；flush 不等合并窗口
+    store.endTurn('s');
+    expect(pushed).toEqual([]);
+    store.flush();
+    expect(pushed).toEqual([{ id: 's', cards: [expect.objectContaining({ state: 'done' })] }]);
+    vi.advanceTimersByTime(1000);
+    expect(pushed).toHaveLength(1);
+    expect(new BrowserCardStore(dir).list('s')[0]).toMatchObject({ state: 'done', title: 'B' });
+  } finally {
+    store.flush();
+    vi.useRealTimers();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 it('单独附着目标页签，限频注入，接管后停止轮询并移除浮层', async () => {
   vi.useFakeTimers();
   const send = vi.fn(async (method: string, params: { expression?: string }, _session?: string) => {

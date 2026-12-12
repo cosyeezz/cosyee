@@ -11,6 +11,7 @@ describe('Cast 推流与不可见原生界面处理', () => {
   let serverSent: Array<{ method: string; params?: Record<string, unknown>; sessionId?: string }>;
   let cdpSocket: WebSocket | null = null;
   let evalHandler: ((expr: string) => unknown) | null = null;
+  let evalHang = false;
   let cast: Cast;
   let panelSizes: Array<{ width: number; height: number }>;
   let panelGoneCount: number;
@@ -19,6 +20,7 @@ describe('Cast 推流与不可见原生界面处理', () => {
   beforeEach(async () => {
     serverSent = [];
     evalHandler = null;
+    evalHang = false;
     panelSizes = [];
     panelGoneCount = 0;
     frameViewports = [];
@@ -36,6 +38,8 @@ describe('Cast 推流与不可见原生界面处理', () => {
           }));
         } else if (m.method === 'Target.attachToTarget') {
           ws.send(JSON.stringify({ id: m.id, result: { sessionId: m.params?.targetId === 'B'.repeat(32) ? 'S2' : 'S1' } }));
+        } else if (m.method === 'Runtime.evaluate' && evalHang) {
+          // 模拟页面卡住：不回应
         } else if (m.method === 'Runtime.evaluate' && evalHandler) {
           ws.send(JSON.stringify({ id: m.id, result: { result: { value: evalHandler(String(m.params?.expression ?? '')) } } }));
         } else {
@@ -249,5 +253,94 @@ describe('Cast 推流与不可见原生界面处理', () => {
     stateConn.client.close();
     await new Promise((r) => setTimeout(r, 30));
     expect(panelGoneCount).toBe(1);
+  });
+  it('cast_visible：全部隐藏时停截屏、不推帧，Fetch 与弹层照常；任一可见即恢复', async () => {
+    const a = await connectViewer('full');
+    const b = await connectViewer('full');
+    const count = (method: string) => serverSent.filter((x) => x.method === method).length;
+    const frame = (n: number) => cdpSocket!.send(JSON.stringify({
+      method: 'Page.screencastFrame', sessionId: 'S1',
+      params: { sessionId: n, data: 'x', metadata: { deviceWidth: 800, deviceHeight: 600 } },
+    }));
+    expect(count('Page.startScreencast')).toBe(1);
+    expect(serverSent.find((x) => x.method === 'Page.startScreencast')?.params?.quality).toBe(70);
+
+    // 只隐藏一个：仍在推流，但帧只发给可见的那个
+    a.client.send(JSON.stringify({ type: 'cast_visible', visible: false }));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(count('Page.stopScreencast')).toBe(0);
+    expect(cast.visibleFullViewerCount()).toBe(1);
+    frame(1);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(a.msgs.some((m) => m.type === 'frame')).toBe(false);
+    expect(b.msgs.some((m) => m.type === 'frame')).toBe(true);
+
+    // 全部隐藏：停截屏，Fetch 不关；迟到的帧直接 ack 不转发
+    b.client.send(JSON.stringify({ type: 'cast_visible', visible: false }));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(count('Page.stopScreencast')).toBe(1);
+    expect(count('Fetch.disable')).toBe(0);
+    expect(cast.fullViewerCount()).toBe(2);
+    const framesBefore = b.msgs.filter((m) => m.type === 'frame').length;
+    frame(2);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(b.msgs.filter((m) => m.type === 'frame').length).toBe(framesBefore);
+    expect(serverSent.some((x) => x.method === 'Page.screencastFrameAck' && x.params?.sessionId === 2)).toBe(true);
+
+    // 隐藏期间弹层仍发给客户端
+    cdpSocket!.send(JSON.stringify({
+      method: 'Page.javascriptDialogOpening', sessionId: 'S1',
+      params: { type: 'alert', message: '隐藏也要收到', defaultPrompt: '' },
+    }));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(a.msgs.some((m) => m.type === 'cosyee_dialog')).toBe(true);
+    expect(b.msgs.some((m) => m.type === 'cosyee_dialog')).toBe(true);
+
+    // 重复上报隐藏不重复发命令；回到可见立即恢复
+    b.client.send(JSON.stringify({ type: 'cast_visible', visible: false }));
+    a.client.send(JSON.stringify({ type: 'cast_visible', visible: true }));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(count('Page.stopScreencast')).toBe(1);
+    expect(count('Page.startScreencast')).toBe(2);
+
+    // 隐藏后断开最后一个可见的：停截屏
+    a.client.close();
+    await new Promise((r) => setTimeout(r, 30));
+    expect(count('Page.stopScreencast')).toBe(2);
+    b.client.close();
+  });
+
+  it('截屏按可见面板尺寸 × dpr（上限 2）限宽高，变化超过 10% 才重启', async () => {
+    const v = await connectViewer('full');
+    const starts = () => serverSent.filter((x) => x.method === 'Page.startScreencast');
+    expect(starts()[0]?.params).toEqual({ format: 'jpeg', quality: 70, everyNthFrame: 1 });
+
+    v.client.send(JSON.stringify({ type: 'panel_size', width: 800, height: 600, dpr: 3 }));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(starts()).toHaveLength(2);
+    expect(starts()[1]?.params).toMatchObject({ maxWidth: 1600, maxHeight: 1200, quality: 70 });
+
+    // 5% 以内不重启
+    v.client.send(JSON.stringify({ type: 'panel_size', width: 830, height: 610, dpr: 2 }));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(starts()).toHaveLength(2);
+
+    v.client.send(JSON.stringify({ type: 'panel_size', width: 1200, height: 610, dpr: 1 }));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(starts()).toHaveLength(3);
+    expect(starts()[2]?.params).toMatchObject({ maxWidth: 1200, maxHeight: 610 });
+    v.client.close();
+  });
+
+  it('select 探测超过 150ms 不等，按普通点击派发', async () => {
+    const v = await connectViewer('full');
+    evalHang = true;
+    v.client.send(JSON.stringify({ type: 'input_mouse', eventType: 'mousePressed', x: 10, y: 10, button: 'left', clickCount: 1 }));
+    await new Promise((r) => setTimeout(r, 60));
+    expect(serverSent.some((x) => x.method === 'Input.dispatchMouseEvent')).toBe(false);
+    await new Promise((r) => setTimeout(r, 200));
+    expect(serverSent.some((x) => x.method === 'Input.dispatchMouseEvent' && x.params?.type === 'mousePressed')).toBe(true);
+    expect(v.msgs.some((m) => m.type === 'cosyee_select')).toBe(false);
+    v.client.close();
   });
 });

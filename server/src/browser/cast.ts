@@ -20,6 +20,11 @@ const CLIENT_MSG_MAX = 64 * 1024;
 const INPUT_TEXT_MAX = 16_000;
 const ACK_FALLBACK_MS = 1_500;
 const VISIBILITY_POLL_MS = 1_000;
+/** 左键前探测 <select> 的最长等待；页面卡住时超时按普通点击处理 */
+const SELECT_PROBE_TIMEOUT_MS = 150;
+const SCREENCAST_QUALITY = 70;
+/** 截屏宽高上限变化超过这个比例才重启 screencast */
+const SCREENCAST_RESIZE_RATIO = 0.1;
 
 export type StreamView = 'full' | 'state';
 
@@ -211,7 +216,11 @@ export class Cast {
   private cdp: CdpConn | null = null;
   private cdpUnsubs: Array<() => void> = [];
   private clients = new Map<WebSocket, StreamView>();
-  private panelSizes = new Map<WebSocket, { width: number; height: number }>();
+  private panelSizes = new Map<WebSocket, { width: number; height: number; dpr: number }>();
+  /** 报告页面不可见（切后台 / 最小化）的 full 连接：不给它推帧，全部隐藏时停截屏 */
+  private hiddenClients = new Set<WebSocket>();
+  /** 当前 screencast 用的宽高上限（null = 未限制） */
+  private screencastCap: { width: number; height: number } | null = null;
   private viewportOverride: { width: number; height: number } | null = null;
   private lastViewport: { width: number; height: number } | null = null;
   private targets = new Map<string, TargetMeta>();
@@ -286,6 +295,7 @@ export class Cast {
     this.targets.clear();
     this.lastViewport = null;
     this.screencastOn = false;
+    this.screencastCap = null;
     this.fetchOn = false;
     this.fileInterceptOn = false;
     this.pendingAckSessionId = null;
@@ -298,6 +308,13 @@ export class Cast {
   fullViewerCount(): number {
     let n = 0;
     for (const v of this.clients.values()) if (v === 'full') n++;
+    return n;
+  }
+
+  /** 页面可见的 full 观众数：只有它们需要画面 */
+  visibleFullViewerCount(): number {
+    let n = 0;
+    for (const [ws, v] of this.clients) if (v === 'full' && !this.hiddenClients.has(ws)) n++;
     return n;
   }
 
@@ -362,6 +379,7 @@ export class Cast {
       const wasFull = this.clients.get(ws) === 'full';
       if (!this.clients.delete(ws)) return;
       this.panelSizes.delete(ws);
+      this.hiddenClients.delete(ws);
       void this.syncCapabilities();
       if (wasFull && this.fullViewerCount() === 0) {
         this.host.onPanelGone?.();
@@ -417,6 +435,19 @@ export class Cast {
     }
   }
 
+  /** 画面帧只发给页面可见的 full 连接 */
+  private broadcastFrame(msg: unknown): void {
+    const raw = JSON.stringify(msg);
+    for (const [ws, view] of this.clients.entries()) {
+      if (view !== 'full' || this.hiddenClients.has(ws)) continue;
+      if (ws.readyState === WebSocket.OPEN) {
+        try {
+          ws.send(raw);
+        } catch { /* ignore */ }
+      }
+    }
+  }
+
   closeAllClients(code = 1001, reason = 'closing'): void {
     for (const ws of [...this.clients.keys()]) {
       try {
@@ -427,6 +458,7 @@ export class Cast {
     }
     this.clients.clear();
     this.panelSizes.clear();
+    this.hiddenClients.clear();
   }
 
   /** 切换当前推流目标（null 回到主窗口活动标签；子代理目标时传入 childTargetId） */
@@ -621,6 +653,7 @@ export class Cast {
       this.sessionId = null;
       this.attachedTargetId = null;
       this.screencastOn = false;
+      this.screencastCap = null;
       this.fetchOn = false;
       this.fileInterceptOn = false;
       await cdp.send('Page.stopScreencast', {}, oldSid).catch(() => {});
@@ -649,16 +682,20 @@ export class Cast {
     const cdp = this.cdp;
     const sid = this.sessionId;
     if (!cdp?.isOpen() || !sid) return;
+    // 画面只推给看得见的人；Fetch（认证拦截、弹层）只要有 full 连接就开着，隐藏期间照常
     const hasFull = this.fullViewerCount() > 0;
+    const wantCast = this.visibleFullViewerCount() > 0;
 
-    if (hasFull && !this.screencastOn) {
-      this.screencastOn = true;
-      await cdp.send('Page.startScreencast', { format: 'jpeg', quality: 80, everyNthFrame: 1 }, sid).catch(() => {
-        this.screencastOn = false;
-      });
-    } else if (!hasFull && this.screencastOn) {
+    if (wantCast && !this.screencastOn) {
+      await this.startScreencast(cdp, sid);
+    } else if (!wantCast && this.screencastOn) {
       this.screencastOn = false;
+      this.screencastCap = null;
       await cdp.send('Page.stopScreencast', {}, sid).catch(() => {});
+    } else if (wantCast && this.capChanged()) {
+      // 面板尺寸明显变了：按新上限重启
+      await cdp.send('Page.stopScreencast', {}, sid).catch(() => {});
+      if (this.sessionId === sid && this.screencastOn) await this.startScreencast(cdp, sid);
     }
 
     if (hasFull && !this.fetchOn) {
@@ -682,6 +719,41 @@ export class Cast {
     }
   }
 
+  /** 可见 full 观众面板的最大物理像素（dpr 上限 2）；都没报尺寸时为 null */
+  private wantedCap(): { width: number; height: number } | null {
+    let width = 0;
+    let height = 0;
+    for (const [ws, v] of this.clients) {
+      if (v !== 'full' || this.hiddenClients.has(ws)) continue;
+      const p = this.panelSizes.get(ws);
+      if (!p) continue;
+      width = Math.max(width, Math.round(p.width * p.dpr));
+      height = Math.max(height, Math.round(p.height * p.dpr));
+    }
+    return width > 0 && height > 0 ? { width, height } : null;
+  }
+
+  private capChanged(): boolean {
+    const want = this.wantedCap();
+    const cur = this.screencastCap;
+    if (!want || !cur) return want !== cur;
+    const off = (a: number, b: number) => Math.abs(a - b) / b > SCREENCAST_RESIZE_RATIO;
+    return off(want.width, cur.width) || off(want.height, cur.height);
+  }
+
+  private async startScreencast(cdp: CdpConn, sid: string): Promise<void> {
+    const cap = this.wantedCap();
+    this.screencastOn = true;
+    this.screencastCap = cap;
+    await cdp.send('Page.startScreencast', {
+      format: 'jpeg', quality: SCREENCAST_QUALITY, everyNthFrame: 1,
+      ...(cap ? { maxWidth: cap.width, maxHeight: cap.height } : {}),
+    }, sid).catch(() => {
+      this.screencastOn = false;
+      this.screencastCap = null;
+    });
+  }
+
   private onScreencastFrame(params: Record<string, unknown>, sid?: string): void {
     if (!sid || sid !== this.sessionId) return;
     const frameSessionId = typeof params.sessionId === 'number' ? params.sessionId : null;
@@ -697,7 +769,7 @@ export class Cast {
       this.host.onFrameViewport?.(this.lastViewport.width, this.lastViewport.height);
     }
 
-    if (this.fullViewerCount() === 0) {
+    if (this.visibleFullViewerCount() === 0) {
       void this.cdp?.send('Page.screencastFrameAck', { sessionId: frameSessionId }, sid).catch(() => {});
       return;
     }
@@ -710,7 +782,7 @@ export class Cast {
     }, ACK_FALLBACK_MS);
     this.ackTimer.unref?.();
 
-    this.broadcast({ type: 'frame', data, metadata }, true);
+    this.broadcastFrame({ type: 'frame', data, metadata });
   }
 
   private flushAck(): void {
@@ -925,14 +997,25 @@ export class Cast {
       this.flushAck();
       return;
     }
+    if (type === 'cast_visible') {
+      if (typeof m.visible !== 'boolean') return;
+      const was = !this.hiddenClients.has(ws);
+      if (m.visible) this.hiddenClients.delete(ws);
+      else this.hiddenClients.add(ws);
+      if (was !== m.visible) await this.syncCapabilities();
+      return;
+    }
     if (type === 'panel_size') {
       const w = Math.round(Number(m.width));
       const h = Math.round(Number(m.height));
       if (!Number.isFinite(w) || !Number.isFinite(h) || w < 100 || h < 100) return;
       const width = Math.min(w, 7680);
       const height = Math.min(h, 4320);
-      this.panelSizes.set(ws, { width, height });
+      const rawDpr = Number(m.dpr);
+      const dpr = Number.isFinite(rawDpr) && rawDpr > 0 ? Math.min(Math.max(rawDpr, 1), 2) : 1;
+      this.panelSizes.set(ws, { width, height, dpr });
       this.host.onPanelSize?.(width, height);
+      if (this.screencastOn && this.capChanged()) await this.syncCapabilities();
       return;
     }
     const cdp = this.cdp;
@@ -949,9 +1032,14 @@ export class Cast {
 
       // 左键点在 <select> 上时：取出选项发给前端自绘，不弹出不可见的原生下拉窗
       if (eventType === 'mousePressed' && button === 'left') {
-        const probe = await cdp.send<{
-          result?: { value?: { rect: { x: number; y: number; w: number; h: number }; multiple: boolean; options: BrowserSelectOption[] } | null };
-        }>('Runtime.evaluate', { expression: SELECT_PROBE_JS(x, y), returnByValue: true }, sid).catch(() => null);
+        type Probe = { result?: { value?: { rect: { x: number; y: number; w: number; h: number }; multiple: boolean; options: BrowserSelectOption[] } | null } };
+        let probeTimer: NodeJS.Timeout | undefined;
+        const probe = await Promise.race([
+          cdp.send<Probe>('Runtime.evaluate', { expression: SELECT_PROBE_JS(x, y), returnByValue: true }, sid).catch(() => null),
+          // 页面卡住时不拖住点击：超时按普通点击处理
+          new Promise<null>((resolve) => { probeTimer = setTimeout(() => resolve(null), SELECT_PROBE_TIMEOUT_MS); }),
+        ]);
+        clearTimeout(probeTimer);
         const sel = probe?.result?.value;
         if (sel && Array.isArray(sel.options)) {
           const id = crypto.randomBytes(6).toString('hex');

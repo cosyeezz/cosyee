@@ -17,6 +17,29 @@ const STATS_POLL_MS = 2000;
 const LATENCY_STALE_MS = 10 * 60_000;
 /** 延迟达到这个值标成警示色 */
 const LATENCY_SLOW_MS = 150;
+/** 切换前探活的超时 */
+const REACH_TIMEOUT_MS = 3000;
+/** 「连不上」提示带「仍然打开」按钮，停留得比普通提示久 */
+const TOAST_MS = 3500,
+  TOAST_ACTION_MS = 8000;
+/** 切换前探一下目标服务器：no-cors 拿到 opaque 响应就算通，网络错误或超时算不通 */
+async function reachable(url: string): Promise<boolean> {
+  try {
+    await fetch(url, {
+      mode: 'no-cors',
+      cache: 'no-store',
+      signal: typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(REACH_TIMEOUT_MS) : undefined,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+interface Toast {
+  text: string;
+  /** 带上时提示里显示「仍然打开」，点了直接跳这个地址 */
+  url?: string;
+}
 /** 远程连接还缺凭据、客户端或授权时交给 Tailscale 面板的远程连接卡片；guide 为 connect 返回的辅助功能引导文案 */
 export interface RemoteSetup {
   nodeId: string;
@@ -98,6 +121,8 @@ interface Props {
   shell?: Shell;
   origin?: string;
   bridge?: boolean;
+  /** 切换前的探活，测试和预览可替换 */
+  reach?: (url: string) => Promise<boolean>;
   initial?: { open?: string; showOffline?: boolean; touch?: boolean; narrow?: boolean };
 }
 /** 标题栏服务器下拉：只切换服务器，行尾「⋯」展开 IP / 域名 / 地址。各机器的功能从工具箱进，工具箱始终管选中的机器。 */
@@ -109,6 +134,7 @@ export default function ServerMenu({
   shell = window as Shell,
   origin = location.origin,
   bridge = shouldUseLocalRemoteBridge(),
+  reach = reachable,
   initial,
 }: Props) {
   const cacheKey = anchor ? CACHE + origin : null;
@@ -116,7 +142,18 @@ export default function ServerMenu({
     [loaded, setLoaded] = useState(false),
     [open, setOpen] = useState<string | null>(initial?.open ?? null);
   const [showOff, setShowOff] = useState(!!initial?.showOffline),
-    [toast, setToast] = useState('');
+    [toast, setToastState] = useState<Toast | null>(null);
+  const setToast = (text: string) => setToastState(text ? { text } : null);
+  // 正在探活的行；ref 挡住状态还没刷新时的连点
+  const [checking, setChecking] = useState<string | null>(null);
+  const checkingRef = useRef<string | null>(null);
+  const alive = useRef(true);
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+    };
+  }, []);
   const [revision, refresh] = useState(0);
   const [remoting, setRemoting] = useState<string | null>(null);
   const [sessions, setSessions] = useState<RemoteOutgoingSession[]>([]);
@@ -126,7 +163,7 @@ export default function ServerMenu({
   const container = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (toast) {
-      const t = window.setTimeout(() => setToast(''), 3500);
+      const t = window.setTimeout(() => setToastState(null), toast.url ? TOAST_ACTION_MS : TOAST_MS);
       return () => clearTimeout(t);
     }
   }, [toast]);
@@ -135,7 +172,7 @@ export default function ServerMenu({
     async function load() {
       const [data, cred, network, collab] = await Promise.all([
         client.tailnetDevices(revision > 0).catch((e) => {
-          if (live) setToast(String(e));
+          if (live) setToastState({ text: String(e) });
           return { devices: [], managed: false };
         }),
         client.tailnetCred().catch(() => null),
@@ -165,7 +202,7 @@ export default function ServerMenu({
     const reload = () => refresh((n) => n + 1);
     void load()
       .catch((e) => {
-        if (live) setToast(String(e));
+        if (live) setToastState({ text: String(e) });
       })
       .finally(() => {
         if (live) setLoaded(true);
@@ -263,10 +300,24 @@ export default function ServerMenu({
   }, [anchor, rows]);
   const skeleton = !loaded && rows.length === 0;
   const { online, offline, manual } = groups(rows);
-  const go = (url: string) => {
+  const jump = (url: string) => {
     onClose();
     if (shell.__cosyeeGoServer) shell.__cosyeeGoServer(url);
     else location.href = url;
+  };
+  // 先探活再切：通了关下拉跳转；不通下拉留着，提示里给「仍然打开」
+  const go = async (m: Machine, url: string) => {
+    if (checkingRef.current) return;
+    checkingRef.current = m.id;
+    setChecking(m.id);
+    setToastState(null);
+    const ok = await reach(url).catch(() => false);
+    checkingRef.current = null;
+    // 探活期间下拉被关掉了就不再跳
+    if (!alive.current) return;
+    setChecking(null);
+    if (ok) jump(url);
+    else setToastState({ text: `连不上 ${m.name}`, url });
   };
   const touch = initial?.touch ?? window.matchMedia('(pointer: coarse)').matches;
   // 凭据齐了直接拉起本机客户端；缺东西时关掉下拉，到 Tailscale 面板的远程连接卡片里补
@@ -299,7 +350,8 @@ export default function ServerMenu({
     const cur = m.selected;
     const isOpen = open === m.id;
     const lead = m.lead;
-    const switchable = m.online && !!m.url && m.kind !== 'device';
+    const switchable = m.online && !!m.url;
+    const busy = checking === m.id;
     const label = `${m.name} 的地址`;
     const nodeId = m.nodeId ?? m.device?.nodeId;
     const canRemote =
@@ -310,21 +362,30 @@ export default function ServerMenu({
     return (
       <div key={m.id} className={`smd-item${isOpen ? ' is-open' : ''}`}>
         <div
-          className={`smd-row${cur ? ' is-cur' : ''}${!m.online ? ' is-off' : ''}${m.kind === 'device' ? ' is-dev' : ''}${touch ? ' is-touch' : ''}`}
+          className={`smd-row${cur ? ' is-cur' : ''}${!m.online ? ' is-off' : ''}${m.kind === 'device' ? ' is-dev' : ''}${busy ? ' is-busy' : ''}${touch ? ' is-touch' : ''}`}
         >
           <button
             type="button"
             className="smd-row__main"
             aria-current={cur || undefined}
             aria-disabled={!switchable}
-            title={!m.online ? `${m.name} 离线` : undefined}
+            aria-busy={busy || undefined}
+            title={
+              !m.online
+                ? `${m.name} 离线`
+                : m.kind === 'device' && m.url && !cur
+                  ? 'Cosyee 服务未响应，可能无法打开'
+                  : undefined
+            }
             onClick={() => {
-              if (switchable && !cur && m.url) go(m.url);
+              if (switchable && !cur && m.url) void go(m, m.url);
             }}
           >
             <span className={`smd-lead${lead === '中继' && m.online ? ' is-relay' : ''}`}>{lead}</span>
             <span className="smd-row__name">{m.name}</span>
-            {!session && latency !== undefined && (
+            {busy ? (
+              <span className="smd-row__tag is-busy">检查中…</span>
+            ) : !session && latency !== undefined && (
               <span className={`smd-lat${latency >= LATENCY_SLOW_MS ? ' is-slow' : ''}`} title="Tailscale 延迟">
                 {fmtMs(latency)}
               </span>
@@ -453,8 +514,21 @@ export default function ServerMenu({
         </>
       )}
       {toast && (
-        <div className="smd-toast" role="status">
-          {toast}
+        <div className={`smd-toast${toast.url ? ' has-act' : ''}`} role="status">
+          <span>{toast.text}</span>
+          {toast.url && (
+            <button
+              type="button"
+              className="smd-toast__act"
+              onClick={() => {
+                const url = toast.url!;
+                setToastState(null);
+                jump(url);
+              }}
+            >
+              仍然打开
+            </button>
+          )}
         </div>
       )}
     </div>

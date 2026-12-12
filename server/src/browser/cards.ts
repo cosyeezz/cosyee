@@ -4,9 +4,13 @@ import type { BrowserCard } from '@cosyee/shared';
 
 type Activity = Pick<BrowserCard, 'turnUserId' | 'profile' | 'targetId' | 'title' | 'url' | 'at'>;
 
+/** 卡片推送合并窗口：AI 连续操作时每会话最多 250ms 推一次全量 */
+const PUSH_DELAY_MS = 250;
+
 export class BrowserCardStore {
   private sessions = new Map<string, BrowserCard[]>();
   private pending = new Map<string, NodeJS.Timeout>();
+  private pushes = new Map<string, NodeJS.Timeout>();
 
   constructor(private dataDir: string, private onChange?: (id: string, cards: BrowserCard[]) => void) {}
 
@@ -33,10 +37,22 @@ export class BrowserCardStore {
     return this.load(id).slice();
   }
 
-  private changed(id: string) {
+  /** 安排落盘（不推送） */
+  private dirty(id: string) {
     if (!this.pending.has(id)) {
       this.pending.set(id, setTimeout(() => this.save(id), 300).unref());
     }
+  }
+
+  private changed(id: string) {
+    this.dirty(id);
+    if (!this.onChange || this.pushes.has(id)) return;
+    this.pushes.set(id, setTimeout(() => this.push(id), PUSH_DELAY_MS).unref());
+  }
+
+  private push(id: string) {
+    clearTimeout(this.pushes.get(id));
+    this.pushes.delete(id);
     this.onChange?.(id, this.list(id));
   }
 
@@ -54,8 +70,10 @@ export class BrowserCardStore {
     }
   }
 
+  /** 立即落盘并发出还在合并窗口里的推送 */
   flush() {
-    for (const id of this.pending.keys()) this.save(id);
+    for (const id of [...this.pending.keys()]) this.save(id);
+    for (const id of [...this.pushes.keys()]) this.push(id);
   }
 
   touch(sessionId: string, a: Activity): BrowserCard {
@@ -72,7 +90,11 @@ export class BrowserCardStore {
     else cards.push(card);
     if (cards.length > 200) cards.shift();
     this.sessions.set(sessionId, cards);
-    this.changed(sessionId);
+    // 只有 updatedAt 变了（AI 在同一页连续操作）：落盘但不推送
+    const same = old && old.title === card.title && old.url === card.url && old.state === card.state &&
+      old.turnUserId === card.turnUserId && old.profile === card.profile;
+    if (same) this.dirty(sessionId);
+    else this.changed(sessionId);
     return card;
   }
 

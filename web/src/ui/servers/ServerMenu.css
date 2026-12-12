@@ -184,3 +184,18 @@
 .smd-skel { gap: var(--sp-2); padding: 0 var(--sp-2); }
 .smd-skel .ui-skeleton { height: 10px; border-radius: var(--r-pill); background: color-mix(in srgb, var(--text) 7%, transparent); }
 .smd-skel__lead { flex: none; width: 2em !important; }
+
+/* 切换前探活：该行名字呼吸、行尾「检查中…」，复用图标按钮的忙碌节奏 */
+.smd-row.is-busy .smd-row__main { cursor: progress; }
+.smd-row.is-busy .smd-row__name { animation: smd-ib-busy 1s var(--ease) infinite alternate; }
+/* 「连不上 X」+「仍然打开」 */
+.smd-toast.has-act { display: flex; align-items: center; justify-content: center; gap: var(--sp-2); padding-right: var(--sp-1); }
+.smd-toast__act {
+  flex: none; height: 22px; padding: 0 var(--sp-2);
+  border: 0; border-radius: var(--r-pill); background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent);
+  font: inherit; font-size: var(--fs-xs); font-weight: 500; cursor: pointer; white-space: nowrap;
+  transition: background-color var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease);
+}
+.smd-toast__act:hover { background: color-mix(in srgb, var(--accent) 22%, transparent); }
+.smd-toast__act:active { transform: scale(.95); }
+.smd-toast__act:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }

@@ -42,7 +42,11 @@ const devices = [
 const servers = devices.map((d) => ({ id: d.id, name: d.name, url: `http://${d.addresses[0]}:7878` }));
 
 type Props = ComponentProps<typeof ServerMenu>;
-async function mount(over: Partial<NonNullable<Props['client']>> = {}, setup: Props['onRemoteSetup'] | null = vi.fn()) {
+async function mount(
+  over: Partial<NonNullable<Props['client']>> = {},
+  setup: Props['onRemoteSetup'] | null = vi.fn(),
+  extra: { reach?: Props['reach']; goServer?: (url: string) => void } = {},
+) {
   const onRemoteSetup = setup ?? undefined;
   const client = {
     tailnetDevices: async () => ({ devices, managed: true }),
@@ -63,7 +67,12 @@ async function mount(over: Partial<NonNullable<Props['client']>> = {}, setup: Pr
         onClose={onClose}
         onRemoteSetup={onRemoteSetup}
         client={client}
-        shell={{ __cosyeeServers: JSON.stringify(servers), __cosyeePeers: [{ me: true, ips: ['100.1.1.1'] }] }}
+        shell={{
+          __cosyeeServers: JSON.stringify(servers),
+          __cosyeePeers: [{ me: true, ips: ['100.1.1.1'] }],
+          __cosyeeGoServer: extra.goServer,
+        }}
+        reach={extra.reach}
         origin="http://100.2.2.2:7878"
         bridge
         initial={{ touch: false }}
@@ -197,5 +206,92 @@ describe('服务器下拉的行首、延迟与选中', () => {
     expect(localNetworkProbe.mock.calls.map((c) => c[0]).sort()).toEqual(['n-home', 'n-mac']);
     expect(lats()).toEqual(['186 ms', '186 ms']);
     expect(document.body.querySelector('.smd-lat.is-slow')).not.toBeNull();
+  });
+});
+
+describe('服务器下拉的切换与探活', () => {
+  const mainOf = (name: string) =>
+    [...document.body.querySelectorAll<HTMLButtonElement>('.smd-row__main')].find(
+      (b) => b.querySelector('.smd-row__name')?.textContent === name,
+    )!;
+  const deferred = () => {
+    let resolve!: (v: boolean) => void;
+    const promise = new Promise<boolean>((r) => (resolve = r));
+    return { promise, resolve };
+  };
+
+  it('7879 没响应的已保存机器行可点，置灰并带提示', async () => {
+    await mount();
+    const mac = mainOf('dane-mac');
+    expect(mac.getAttribute('aria-disabled')).toBe('false');
+    expect(mac.title).toBe('Cosyee 服务未响应，可能无法打开');
+    expect(mac.closest('.smd-row')!.classList.contains('is-dev')).toBe(true);
+  });
+
+  it('探活通了关下拉并跳转', async () => {
+    const reach = vi.fn(async () => true);
+    const goServer = vi.fn();
+    const { onClose } = await mount({}, vi.fn(), { reach, goServer });
+    await act(async () => mainOf('dane-mac').click());
+    await flush();
+    expect(reach).toHaveBeenCalledWith('http://100.3.3.3:7878');
+    expect(onClose).toHaveBeenCalled();
+    expect(goServer).toHaveBeenCalledWith('http://100.3.3.3:7878');
+  });
+
+  it('探活中行显示忙碌态，重复点击忽略；不通时下拉不关，提示「仍然打开」', async () => {
+    const d = deferred();
+    const reach = vi.fn(() => d.promise);
+    const goServer = vi.fn();
+    const { onClose } = await mount({}, vi.fn(), { reach, goServer });
+    await act(async () => mainOf('dane-mac').click());
+    const row = mainOf('dane-mac').closest('.smd-row')!;
+    expect(row.classList.contains('is-busy')).toBe(true);
+    expect(mainOf('dane-mac').getAttribute('aria-busy')).toBe('true');
+    expect(row.textContent).toContain('检查中…');
+    await act(async () => mainOf('dane-mac').click());
+    await act(async () => mainOf('dane-pc').click());
+    expect(reach).toHaveBeenCalledTimes(1);
+
+    await act(async () => d.resolve(false));
+    await flush();
+    expect(row.classList.contains('is-busy')).toBe(false);
+    expect(onClose).not.toHaveBeenCalled();
+    expect(goServer).not.toHaveBeenCalled();
+    const toast = document.body.querySelector('.smd-toast')!;
+    expect(toast.textContent).toContain('连不上 dane-mac');
+    const anyway = [...toast.querySelectorAll('button')].find((b) => b.textContent === '仍然打开')!;
+    await act(async () => anyway.click());
+    expect(onClose).toHaveBeenCalled();
+    expect(goServer).toHaveBeenCalledWith('http://100.3.3.3:7878');
+    expect(document.body.querySelector('.smd-toast')).toBeNull();
+  });
+
+  it('当前选中行点了不探活也不跳', async () => {
+    const reach = vi.fn(async () => true);
+    const goServer = vi.fn();
+    await mount({}, vi.fn(), { reach, goServer });
+    await act(async () => mainOf('home-server').click());
+    await flush();
+    expect(reach).not.toHaveBeenCalled();
+    expect(goServer).not.toHaveBeenCalled();
+  });
+
+  it('默认探活用 no-cors fetch，网络错误算不通', async () => {
+    const fetchMock = vi.fn(async () => {
+      throw new TypeError('Failed to fetch');
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const goServer = vi.fn();
+      await mount({}, vi.fn(), { goServer });
+      await act(async () => mainOf('dane-mac').click());
+      await flush();
+      expect(fetchMock).toHaveBeenCalledWith('http://100.3.3.3:7878', expect.objectContaining({ mode: 'no-cors' }));
+      expect(goServer).not.toHaveBeenCalled();
+      expect(document.body.querySelector('.smd-toast')?.textContent).toContain('连不上 dane-mac');
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

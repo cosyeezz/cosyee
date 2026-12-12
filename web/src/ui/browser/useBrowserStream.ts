@@ -213,10 +213,19 @@ export function useBrowserStream(canvasRef: RefObject<HTMLCanvasElement>, profil
     const ws = new WebSocket(api.browserStreamUrl(profile, view, first ? sessionIdRef.current : null));
     if (first) toldRef.current = { profile, session: sessionIdRef.current };
     wsRef.current = ws;
-    let drawing = Promise.resolve();
+    // 只画最新帧：收到就 ack（不等画完，免得服务端串行等待），正在画时新到的帧覆盖 latest，旧帧直接丢
+    let latest: { data: string; meta: Record<string, unknown> | undefined } | null = null;
+    let drawing = false;
 
-    const draw = (seq: unknown, data: string, meta: Record<string, unknown> | undefined): Promise<void> =>
-      createImageBitmap(new Blob([decodeBase64(data)], { type: 'image/jpeg' }))
+    const drawLatest = (): void => {
+      const f = latest;
+      latest = null;
+      if (!f || !alive) {
+        drawing = false;
+        return;
+      }
+      drawing = true;
+      createImageBitmap(new Blob([decodeBase64(f.data)], { type: 'image/jpeg' }))
         .then((bmp) => {
           const c = canvasRef.current;
           if (alive && c) {
@@ -225,21 +234,28 @@ export function useBrowserStream(canvasRef: RefObject<HTMLCanvasElement>, profil
               c.height = bmp.height;
             }
             c.getContext('2d')?.drawImage(bmp, 0, 0);
-            const w = Number(meta?.deviceWidth);
-            const h = Number(meta?.deviceHeight);
+            // 页面尺寸以帧 metadata 为准（截屏可能按面板缩小，位图尺寸≠页面 CSS 尺寸），坐标换算依赖它
+            const w = Number(f.meta?.deviceWidth);
+            const h = Number(f.meta?.deviceHeight);
             if (w > 0 && h > 0) setPage((p) => (p && p.width === w && p.height === h ? p : { width: w, height: h }));
           }
           bmp.close();
         })
         .catch(() => { /* 坏帧：跳过 */ })
-        .finally(() => {
-          if (alive && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'ack', seq }));
-        });
+        .finally(drawLatest);
+    };
+
+    // 推流页是否对用户可见：全部隐藏时服务端停推画面（弹层照常）
+    const sendVisible = () => {
+      if (alive && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'cast_visible', visible: !document.hidden }));
+    };
+    if (view === 'full') document.addEventListener('visibilitychange', sendVisible);
 
     ws.onopen = () => {
       if (!alive) return;
       attemptRef.current = 0;
       setState('open');
+      if (view === 'full') sendVisible();
       // 断线期间换了会话：补告一次
       if (toldRef.current && sessionIdRef.current !== toldRef.current.session) {
         ws.send(JSON.stringify({ type: 'session_context', sessionId: sessionIdRef.current }));
@@ -248,7 +264,7 @@ export function useBrowserStream(canvasRef: RefObject<HTMLCanvasElement>, profil
     };
     ws.onclose = () => {
       if (!alive) return;
-      // 断线：弹层的回答发不出去了，重连后服务端会重新推还没处理的
+      // 断线：弹层的回答发不出去了，本地先清掉（服务端不补发，未回答的弹层随页面超时或重新触发）
       setOverlays([]);
       const wait = RETRY_MS[Math.min(attemptRef.current, RETRY_MS.length - 1)]!;
       attemptRef.current++;
@@ -267,9 +283,9 @@ export function useBrowserStream(canvasRef: RefObject<HTMLCanvasElement>, profil
         return;
       }
       if (m.type === 'frame' && typeof m.data === 'string') {
-        const { seq, data } = m;
-        const meta = m.metadata as Record<string, unknown> | undefined;
-        drawing = drawing.then(() => draw(seq, data, meta)); // 按顺序画
+        ws.send(JSON.stringify({ type: 'ack', seq: m.seq }));
+        latest = { data: m.data, meta: m.metadata as Record<string, unknown> | undefined };
+        if (!drawing) drawLatest();
       } else if (m.type === 'tabs' && Array.isArray(m.tabs)) {
         const list = applyTitles(parseTabs(m.tabs), titlesRef.current);
         setTabs(list);
@@ -306,6 +322,8 @@ export function useBrowserStream(canvasRef: RefObject<HTMLCanvasElement>, profil
     };
     return () => {
       alive = false;
+      latest = null;
+      if (view === 'full') document.removeEventListener('visibilitychange', sendVisible);
       if (timer) clearTimeout(timer);
       if (tick) clearInterval(tick);
       wsRef.current = null;

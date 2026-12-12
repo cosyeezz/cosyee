@@ -1273,7 +1273,9 @@ export type BrowserClientMsg =
   /** 选中的文件已逐个 POST /api/browser/file?profile=&id=&name= 上传完，服务端把这个 id 下的文件一起交给页面 */
   | { type: 'answer_file'; id: string; done: true }
   /** 面板内容区尺寸（CSS px），服务端调整真实 Chrome 窗口使视口跟随 */
-  | { type: 'panel_size'; width: number; height: number }
+  | { type: 'panel_size'; width: number; height: number; /** 前端设备像素比，服务端据此限制截屏宽高（上限 2） */ dpr?: number }
+  /** 推流页是否对用户可见（view=full 时发送）；所有 full 观众都隐藏时服务端停止截屏推流，弹层与认证拦截照常 */
+  | { type: 'cast_visible'; visible: boolean }
   /** 前端告知当前所在主会话 id（打开或切换会话后发送），服务端据此优先切到该会话当前页 */
   | { type: 'session_context'; sessionId: string | null };
 
