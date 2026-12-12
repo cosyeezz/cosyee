@@ -10,6 +10,7 @@ paths:
   - server/src/scheduler/judge.ts
   - server/src/scheduler/notify.ts
   - server/src/claude/manager.ts
+  - server/src/claude/runner.ts
 ---
 
 ## 概要
@@ -20,6 +21,11 @@ paths:
 - exit 按退出码，match 按输出正则，report 接受运行中的智能体汇报，缺少汇报时使用回合结果。change 比较移除时间、长数字与 UUID 后的 SHA-1，首次结果和变更结果记 attention，同指纹记 ok 且不发成功通知。
 - 应用和系统通知走 `schedule.notify`，会话通知走 sendNotice。任务和内部状态变更以 `schedule.changed` 节流广播。
 - 跨机邮件 `schedule.exec` 发运行 ID、任务名、payload、timeoutMs、judge、序号与截止时间，来源记 pending_remote。`schedule.result` 回传状态、摘要、输出与会话，来源完成判定和通知。默认等待任务超时加 5 分钟。两类邮件在 HTTP 信箱入口扩展校验，沿用来源 IP 校验和信箱持久化。跨机脚本仅接受目标机已登记工作区内的真实目录，Vault 在执行机解析。
+
+## 踩坑
+
+- Claude 已回复且汇报成功，运行仍超时。Runner 正常收尾和进程退出都会在回调前清空缓冲区。通过 `TurnEndInfo.turnEvents` 保留本轮事件，Manager.notifyTurnEnd 从中提取最后一条用户消息的 ID 和回复，执行器只接受与 runId 匹配的回合。
+- `schedule report` 仅暂存状态和摘要。runPayload 等执行器返回后合并汇报，超时中止时仍判 timeout。
 
 ## 路由
 

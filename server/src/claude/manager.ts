@@ -1981,7 +1981,7 @@ export class Manager {
     let lastText: string | undefined;
     let msgId: string | undefined;
     try {
-      const events = runner.snapshot().events;
+      const events = info?.turnEvents ?? runner.snapshot().events;
       for (let i = events.length - 1; i >= 0; i--) {
         const ev = events[i] as Record<string, unknown> | null;
         if (!ev || typeof ev !== 'object') continue;

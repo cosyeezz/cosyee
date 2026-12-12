@@ -89,6 +89,8 @@ export interface RunnerStopInfo {
 }
 
 export interface TurnEndInfo {
+  /** 收尾时保留本轮事件引用，回调触发时 runner 已换用空缓冲区。 */
+  turnEvents?: readonly unknown[];
   /** 本轮是否以成功 result 正常收尾（非错误、非中断、非进程异常退出） */
   ok: boolean;
   /** 本轮是否被用户中断或回退 */
@@ -3171,6 +3173,7 @@ export class Runner implements MainEngine {
       interrupted: this.turnInterrupted,
       compactedInTurn: this.turnCompacted,
       compactRequestedInTurn: this.turnCompactRequested,
+      turnEvents: this.buffer,
       drainStopped: this._drainStoppedInTurn,
     };
     this.pendingStop = null;
@@ -3331,6 +3334,7 @@ export class Runner implements MainEngine {
       interrupted: this.turnInterrupted || this.intentional,
       compactedInTurn: this.turnCompacted,
       compactRequestedInTurn: this.turnCompactRequested,
+      turnEvents: this.buffer,
       drainStopped: this._drainStoppedInTurn,
     };
     this.turnCompacted = false;
