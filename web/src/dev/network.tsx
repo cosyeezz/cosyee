@@ -1,8 +1,9 @@
 // 网络页调试：http://127.0.0.1:5273/?dev=network
 // 用假数据渲染 NetworkTab：Windows 本机（绕开代理 TUN 已自动关闭）、手机走 DERP 并带两个中继候选。
-// 应用代理区块：&proxy=ok（默认，自定义上游已连通、需重启浏览器）/ down（不可达、端口已变更）/ off（关闭）。
+// 应用代理区块：&proxy=ok（默认，自定义上游已连通、需重启浏览器）/ down（不可达、端口已变更）/ off（关闭）
+// / kernel（内置内核：两条订阅、节点延迟）/ kernel-new（还没有订阅，点「内置内核」先展开导入框）。
 import { useState } from 'react';
-import type { NetworkStatus, ProxySettings, ProxyStatus } from '@cosyee/shared';
+import type { NetworkStatus, ProxyKernelView, ProxyNodeView, ProxySettings, ProxyStatus } from '@cosyee/shared';
 import { NetworkTab } from '../ui/evolve/NetworkTab';
 import '../styles/tokens.css';
 import '../ui/kit/kit.css';
@@ -49,11 +50,37 @@ const status: NetworkStatus = {
 };
 
 const proxyCase = new URLSearchParams(location.search).get('proxy') ?? 'ok';
+const isKernel = proxyCase === 'kernel';
 let proxySettings: ProxySettings = {
-  mode: proxyCase === 'off' ? 'off' : proxyCase === 'down' ? 'system' : 'custom',
+  mode: proxyCase === 'off' || proxyCase === 'kernel-new' ? 'off' : proxyCase === 'down' ? 'system' : isKernel ? 'kernel' : 'custom',
   customUrl: proxyCase === 'ok' ? 'socks5://127.0.0.1:10808' : '',
   gatewayPort: 17890, directCidrs: ['47.110.20.0/24', '203.0.113.8/32'], directDomains: ['.corp.example.com', 'gitlab.internal'],
-  keepChinese: true, monitor: { enabled: true, intervalMs: 2000, etw: false }, kernel: { selected: null, subscriptions: [] },
+  keepChinese: true, monitor: { enabled: true, intervalMs: 2000, etw: false },
+  kernel: isKernel
+    ? { selected: 'n2', subscriptions: [{ id: 's1', name: '星际机场', kind: 'auto', updatedAt: Date.now() - 3 * 3600_000 }, { id: 's2', name: '自建', kind: 'mihomo', updatedAt: Date.now() - 86400_000 }] }
+    : { selected: null, subscriptions: [] },
+};
+
+const node = (id: string, subId: string, name: string, type: string, kernel: 'mihomo' | 'xray' | null, delayMs: number | null, delayError?: string): ProxyNodeView => ({
+  id, subId, name, type, server: `${id}.example.net`, port: 443, kernel, localPort: kernel ? 50000 + Number(id.slice(1)) : null, delayMs,
+  ...(delayError ? { delayError } : {}), ...(delayMs !== null || delayError ? { testedAt: Date.now() - 60_000 } : {}),
+});
+let kernelView: ProxyKernelView = {
+  subscriptions: isKernel ? [
+    { id: 's1', name: '星际机场', kind: 'auto', detected: 'xray', effective: 'xray', source: 'url', host: 'sub.stellar-example.com', updatedAt: Date.now() - 3 * 3600_000, nodeCount: 5, errors: ['第 7 行：ss 带 plugin 暂不支持', '第 9 行：不认识的协议 ssr://'], fetchedVia: '直连', lastError: '当前代理：订阅拉取失败（HTTP 503）' },
+    { id: 's2', name: '自建', kind: 'mihomo', detected: 'mihomo', effective: 'mihomo', source: 'inline', host: null, updatedAt: Date.now() - 86400_000, nodeCount: 2, errors: [] },
+  ] : [],
+  nodes: isKernel ? [
+    node('n1', 's1', '🇭🇰 香港 01 · IPLC', 'vless', 'xray', 86), node('n2', 's1', '🇯🇵 日本 东京 02', 'vless', 'xray', 142),
+    node('n3', 's1', '🇺🇸 美国 洛杉矶 03 · 家宽 · 解锁 ChatGPT / Claude', 'vmess', 'xray', 412), node('n4', 's1', '🇸🇬 新加坡 04', 'trojan', 'xray', 1320),
+    node('n5', 's1', '🇹🇼 台湾 05', 'ss', 'xray', null, '超时'), node('n6', 's2', 'LA-hy2', 'hysteria2', 'mihomo', 168), node('n7', 's2', 'tuic-test', 'tuic', 'mihomo', null),
+  ] : [],
+  selected: isKernel ? 'n2' : null,
+  kernels: [
+    { kind: 'mihomo', installed: isKernel, version: isKernel ? 'v1.19.35' : null, installing: false, running: isKernel, pid: isKernel ? 4120 : null },
+    { kind: 'xray', installed: isKernel, version: isKernel ? 'v26.11.9' : null, installing: false, running: isKernel, pid: isKernel ? 4188 : null },
+  ],
+  storage: 'file', vaultLocked: false,
 };
 const proxyStatus = (): ProxyStatus => ({
   mode: proxySettings.mode, gatewayRunning: true, gatewayPort: proxyCase === 'down' ? 51234 : 17890, portChanged: proxyCase === 'down',
@@ -61,8 +88,8 @@ const proxyStatus = (): ProxyStatus => ({
     ? { upstream: null, reachable: null, tcpCheckedAt: null, httpCheckedAt: null, httpOk: null }
     : proxyCase === 'down'
       ? { upstream: 'http://127.0.0.1:7890', reachable: false, error: 'connect ECONNREFUSED 127.0.0.1:7890', tcpCheckedAt: Date.now(), httpCheckedAt: null, httpOk: null }
-      : { upstream: proxySettings.customUrl || 'socks5://127.0.0.1:10808', reachable: true, tcpCheckedAt: Date.now(), httpCheckedAt: Date.now(), httpOk: true },
-  exit: proxyCase === 'ok' && proxySettings.mode !== 'off'
+      : { upstream: proxySettings.mode === 'kernel' ? 'http://127.0.0.1:50002' : proxySettings.customUrl || 'socks5://127.0.0.1:10808', reachable: true, tcpCheckedAt: Date.now(), httpCheckedAt: Date.now(), httpOk: true },
+  exit: (proxyCase === 'ok' || isKernel || proxyCase === 'kernel-new') && proxySettings.mode !== 'off'
     ? { ip: '154.17.22.103', country: 'US', timezone: 'America/Los_Angeles', acceptLanguage: 'en-US,en', source: 'ipinfo.io', at: Date.now() - 120_000 }
     : null,
   chromeNeedsRestart: proxyCase === 'ok', directSockets: 7,
@@ -78,6 +105,39 @@ window.fetch = async (input, init) => {
       return json({ settings: proxySettings, status: proxyStatus() });
     }
     return json(proxySettings);
+  }
+  const kv = (patch: Partial<ProxyKernelView>) => { kernelView = { ...kernelView, ...patch }; return json(kernelView); };
+  if (url.includes('/api/proxy/kernel')) return init?.method === 'POST' ? kv({ kernels: kernelView.kernels.map((k) => ({ ...k, installing: true })) }) : json(kernelView);
+  if (url.includes('/api/proxy/nodes/select')) {
+    const id = (JSON.parse(String(init?.body)) as { id: string }).id;
+    proxySettings = { ...proxySettings, kernel: { ...proxySettings.kernel, selected: id } };
+    return kv({ selected: id });
+  }
+  if (url.includes('/api/proxy/nodes/test')) {
+    await new Promise((r) => setTimeout(r, 600));
+    return kv({ nodes: kernelView.nodes.map((n) => (n.kernel ? { ...n, delayMs: 60 + Math.round(Math.random() * 900), testedAt: Date.now() } : n)) });
+  }
+  const subM = /\/api\/proxy\/subscriptions(?:\/([^/]+))?/.exec(url);
+  if (subM) {
+    await new Promise((r) => setTimeout(r, 500));
+    const id = subM[1];
+    if (!id) {
+      const n = kernelView.subscriptions.length + 1;
+      const sub = { id: `s${n}9`, name: '新订阅', kind: 'auto' as const, detected: 'xray' as const, effective: 'xray' as const, source: 'url' as const, host: 'new.example.com', updatedAt: Date.now(), nodeCount: 2, errors: [], fetchedVia: '系统代理' };
+      proxySettings = { ...proxySettings, kernel: { selected: proxySettings.kernel.selected ?? `x${n}1`, subscriptions: [...proxySettings.kernel.subscriptions, { id: sub.id, name: sub.name, kind: 'auto', updatedAt: sub.updatedAt }] } };
+      return kv({
+        subscriptions: [...kernelView.subscriptions, sub],
+        nodes: [...kernelView.nodes, node(`x${n}1`, sub.id, '🇩🇪 德国 01', 'vless', 'xray', null), node(`x${n}2`, sub.id, '🇬🇧 英国 02', 'vless', 'xray', null)],
+        selected: kernelView.selected ?? `x${n}1`,
+        kernels: kernelView.kernels.map((k) => (k.kind === 'xray' ? { ...k, installed: true, running: true, version: 'v26.11.9' } : k)),
+      });
+    }
+    if (init?.method === 'DELETE') return kv({ subscriptions: kernelView.subscriptions.filter((s) => s.id !== id), nodes: kernelView.nodes.filter((x) => x.subId !== id) });
+    if (init?.method === 'PATCH') {
+      const kind = (JSON.parse(String(init.body)) as { kind: 'auto' | 'mihomo' | 'xray' }).kind;
+      return kv({ subscriptions: kernelView.subscriptions.map((s) => (s.id === id ? { ...s, kind, effective: kind === 'auto' ? s.detected : kind } : s)) });
+    }
+    return kv({ subscriptions: kernelView.subscriptions.map((s) => (s.id === id ? { ...s, updatedAt: Date.now(), lastError: undefined, fetchedVia: '当前代理' } : s)) });
   }
   if (url.includes('/api/proxy/')) return json(proxyStatus());
   if (url.includes('/api/evolve/network')) return json(status);

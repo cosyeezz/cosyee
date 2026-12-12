@@ -1,7 +1,7 @@
 // 前端访问后端的唯一入口。UI 组件只调用这里的函数；开发阶段可以用 web/src/mock 下的数据代替。
 import type {
   AccountTestResult, AccountUsage, ResetProbeStatus, AgyAccountList, AgyResetProbeStatus, AgyTestResult, HandoffChoice, HandoffPrefs, BrowserCard, BrowserHistoryItem, BrowserMarks, CodeBuddyAccountList, CodeBuddyLoginMethod, DshAccountList, DshLoginMethod, DelegateAccountGroup, AccountFamily, DelegateBackendId, BrowserHover, BrowserPickResult, BrowserProfileStatus, BrowserStatus, CodexAccountList, CodexLoginMethod, PiAccountList, PiLoginMethod, DelegateModelList, Account, AccountDedupeResult, AccountList, AccountLogin, ApiAuthType, ApiModelListing, ApiModelMap, Bootstrap, CliModelList, BrowseDir, ComponentId, ComponentList, ComponentStatus, ClientMsg, ContextUsage, DeletedSession, ExecResult, ExecStreamMsg, FilePreview, KiroBalance, KiroLoginMethod, KiroStatus, ModelMapOptions, LedgerBackend, LedgerSummary, LedgerSummaryRange, LedgerWindowDetail, LedgerWindowKind, LedgerWindowList, PickedItem, PreviewInfo, PriceTable, ReplyMap, ServerMsg, SessionConfig, SessionDetail, SessionSummary, SessionUsage, SessionActivity as SessionActivitySummary, SkillContent, SkillDetail, SkillMode, SkillSaveResult, SpeechKind, SpeechSettingsPatch, SpeechSettingsView, SpeechStatus, SpeechTestOptions, SpeechTestResult, SpeechUsageKind, SpeechUsageView, SubagentAgentPromptResponse, SubagentConfig, SubagentMode, SubagentState, ToolProfileApply, ToolProfilePatch, TtsPrepared, SubagentCost, ToolStats, RecentCalls, UsageInfo, VideoSettings, VideoStatus, Workspace,
-  EvolveApplyInput, EvolveChange, EvolveGrowthOverview, EvolveIssue, EvolveIssueList, EvolveListResult, EvolveMemoryView, EvolveMetrics, EvolveReportInput, EvolveSkillRow, IssueLayer, IssueStatus, MonitorStats, NetworkFixPrompt, NetworkStatus, ProxySettings, ProxyStatus, SessionUsageByAccount,
+  EvolveApplyInput, EvolveChange, EvolveGrowthOverview, EvolveIssue, EvolveIssueList, EvolveListResult, EvolveMemoryView, EvolveMetrics, EvolveReportInput, EvolveSkillRow, IssueLayer, IssueStatus, MonitorStats, NetworkFixPrompt, NetworkStatus, ProxyKernelKind, ProxyKernelView, ProxySettings, ProxyStatus, SessionUsageByAccount,
   SkillOptSessionRef, SkillOptView, SkillStageActionInput, SkillStageStartInput, SkillConflictJob, SkillUpstreamInfo,
   TailnetAuthKey, TailnetAuthKeyInput, TailnetCredInfo, TailnetCredInput, TailnetDeviceList, TailnetOpResult, TailnetOverview, TailnetPruneResult, TransferRecord, TransferState, TransferTarget, AndroidRenameRequest, AndroidMirror, AndroidRemoteAvds, AndroidRemoteList, AndroidState, RemoteAction, RemoteCheck, RemoteCredentialInput, RemoteHostSessions, RemoteOutgoing, RemoteResult,
   CollabInfo, CollabPeersResponse, CollabSettings,
@@ -1124,6 +1124,17 @@ export const api = {
   saveProxySettings: (patch: Partial<ProxySettings>) =>
     req<{ settings: ProxySettings; status: ProxyStatus }>('POST', '/api/proxy/settings', patch),
   proxyExitRefresh: () => req<ProxyStatus>('POST', '/api/proxy/exit/refresh'),
+  /** 内置内核：订阅、节点、内核状态；写操作都返回新视图 */
+  proxyKernel: () => req<ProxyKernelView>('GET', '/api/proxy/kernel'),
+  proxyAddSubscription: (input: { name?: string; url?: string; content?: string; kind?: 'auto' | ProxyKernelKind }) =>
+    req<ProxyKernelView>('POST', '/api/proxy/subscriptions', input),
+  proxyUpdateSubscription: (id: string) => req<ProxyKernelView>('POST', `/api/proxy/subscriptions/${encodeURIComponent(id)}/update`),
+  proxyPatchSubscription: (id: string, patch: { name?: string; kind?: 'auto' | ProxyKernelKind }) =>
+    req<ProxyKernelView>('PATCH', `/api/proxy/subscriptions/${encodeURIComponent(id)}`, patch),
+  proxyRemoveSubscription: (id: string) => req<ProxyKernelView>('DELETE', `/api/proxy/subscriptions/${encodeURIComponent(id)}`),
+  proxySelectNode: (id: string) => req<ProxyKernelView>('POST', '/api/proxy/nodes/select', { id }),
+  proxyTestNodes: (ids?: string[]) => req<ProxyKernelView>('POST', '/api/proxy/nodes/test', ids ? { ids } : {}),
+  proxyInstallKernel: (kind: ProxyKernelKind) => req<ProxyKernelView>('POST', `/api/proxy/kernels/${kind}/install`),
 
   // 工具箱「Tailscale」：target 为 'self' 或对端 Tailscale IP
   tailnetStatus: (force = false) => req<TailnetOverview>('GET', `/api/tailnet/status${force ? '?force=1' : ''}`),

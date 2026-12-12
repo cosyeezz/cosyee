@@ -1,5 +1,5 @@
 // 网络页「应用代理」区块：服务端出网统一走本地网关（127.0.0.1），网关再转给上游代理。
-// 模式：关闭 / 跟随系统代理 / 自定义上游 / 内置内核（P2）。上游不可达时网关拒绝转发（断网保护），不会回落直连。
+// 模式：关闭 / 跟随系统代理 / 自定义上游 / 内置内核（订阅与节点见 ProxyKernelPanel）。上游不可达时网关拒绝转发（断网保护），不会回落直连。
 // 直连白名单之外的流量一律经上游；默认已直连本机、局域网与 tailnet，这里只编辑用户追加的条目。
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ProxyMode, ProxySettings, ProxyStatus } from '@cosyee/shared';
@@ -8,6 +8,7 @@ import { startVisibleInterval } from '../../core/visibility';
 import { formatAbsoluteTime } from '../sidebar/formatTime';
 import { Icon } from '../icons/Icon';
 import { isProxyStatus } from '../app/ProxyBanner';
+import { ProxyKernelPanel } from './ProxyKernelPanel';
 import { Badge, Button, Chip, SegmentedControl, StatusDot, Switch, TextField, type SegmentedItem } from '../kit';
 
 const POLL_MS = 15_000;
@@ -16,7 +17,7 @@ const MODE_ITEMS: readonly SegmentedItem<ProxyMode>[] = [
   { value: 'off', label: '关闭' },
   { value: 'system', label: '跟随系统' },
   { value: 'custom', label: '自定义' },
-  { value: 'kernel', label: '内置内核', disabled: true },
+  { value: 'kernel', label: '内置内核' },
 ];
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -105,6 +106,11 @@ export function ProxySection({ active, kick, onNotice }: ProxySectionProps) {
     if (m === 'custom' && !settings.customUrl) {
       setDraftMode('custom');
       requestAnimationFrame(() => urlRef.current?.focus());
+      return;
+    }
+    // 还没有订阅：先展开导入框，导入成功再启用，避免一切到内核档就断网
+    if (m === 'kernel' && !settings.kernel.subscriptions.length) {
+      setDraftMode('kernel');
       return;
     }
     setDraftMode(null);
@@ -215,6 +221,22 @@ export function ProxySection({ active, kick, onNotice }: ProxySectionProps) {
           </div>
         )}
 
+        {mode === 'kernel' && (
+          <ProxyKernelPanel
+            active={active}
+            pending={draftMode === 'kernel'}
+            onActivate={async () => {
+              if (await save('mode', { mode: 'kernel' }, '已启用内置内核') && alive.current) setDraftMode(null);
+            }}
+            onCancel={() => setDraftMode(null)}
+            onChanged={() => {
+              loadStatus();
+              api.proxySettings().then((s) => { if (alive.current && isProxySettings(s)) setSettings(s); }, () => undefined);
+            }}
+            onNotice={onNotice}
+          />
+        )}
+
         {on && status && h && (
           <dl className="cz-evolve-proxy__kv">
             <dt>上游</dt>
@@ -270,6 +292,8 @@ export function ProxySection({ active, kick, onNotice }: ProxySectionProps) {
             ? '关闭时服务端出网直连，不经网关。开启后模型会话、子进程、内置浏览器和服务端自身的请求都经本机网关转给上游；上游断了就拒绝联网，不会回落直连。'
             : mode === 'system'
               ? '上游取系统代理设置，每 30 秒同步一次。上游断了就拒绝联网，不会回落直连。'
+              : mode === 'kernel'
+                ? '按订阅格式自动选用 mihomo 或 Xray 内核，内核首次使用时自动下载。所选节点断了就拒绝联网，不会回落直连。'
               : '上游断了就拒绝联网，不会回落直连。支持 http 与 socks5，可带用户名密码。'}
         </div>
       </div>

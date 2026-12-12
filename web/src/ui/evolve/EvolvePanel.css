@@ -730,3 +730,58 @@ dd.cz-evolve-net__cands { margin-top: 0; }
 @media (max-width: 600px) {
   .cz-evolve { width: calc(100vw - 16px); height: calc(100dvh - 16px); }
 }
+/* 应用代理 · 内置内核：内核状态、订阅、节点 */
+.cz-evolve-kernel { margin-top: 4px; }
+.cz-evolve-kernel__core { display: inline-flex; align-items: center; gap: 5px; margin-right: 10px; }
+.cz-evolve-kernel__core > .ui-btn { margin-left: -2px; }
+.cz-evolve-kernel__note { margin-top: 2px; font-size: var(--fs-2xs); overflow-wrap: anywhere; }
+.cz-evolve-kernel__subs { display: flex; flex-direction: column; gap: 6px; margin: 0 0 8px; padding: 0; list-style: none; }
+.cz-evolve-kernel__sub {
+  display: flex; align-items: flex-start; gap: 8px; padding: 6px 8px;
+  border: 1px solid var(--border); border-radius: var(--r-sm); background: var(--bg);
+}
+.cz-evolve-kernel__sub-main { flex: 1 1 auto; min-width: 0; }
+.cz-evolve-kernel__sub-title { display: flex; align-items: center; gap: 6px; min-width: 0; min-height: 24px; }
+.cz-evolve-kernel__sub-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-xs); font-weight: 600; color: var(--text); }
+.cz-evolve-kernel__sub-meta { font-size: var(--fs-2xs); overflow-wrap: anywhere; }
+.cz-evolve-kernel__sub-acts { display: flex; flex: none; align-items: center; gap: 2px; }
+.cz-evolve-kernel__sub-acts > .ui-select { margin-right: 4px; }
+.cz-evolve-kernel__import { display: flex; align-items: center; gap: 6px; }
+.cz-evolve-kernel__import.is-multi { flex-direction: column; align-items: stretch; }
+.cz-evolve-kernel__paste { width: 100%; min-height: 96px; font-family: var(--font-mono); font-size: var(--fs-2xs); resize: vertical; }
+.cz-evolve-kernel__import-acts { display: flex; flex: none; align-items: center; gap: 6px; }
+.cz-evolve-kernel__nodes-head { display: flex; align-items: center; gap: 8px; margin-top: 12px; }
+.cz-evolve-kernel__nodes-head > .cz-evolve-proxy__sub { margin: 0; }
+.cz-evolve-kernel__nodes-head > .cz-evolve-dim { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-2xs); }
+.cz-evolve-kernel__nodes {
+  max-height: 300px; margin-top: 6px; overflow-y: auto; overscroll-behavior: contain;
+  border: 1px solid var(--border); border-radius: var(--r-sm); background: var(--bg);
+}
+.cz-evolve-kernel__group-title {
+  position: sticky; top: 0; z-index: 1; padding: 4px 10px; background: var(--bg-elev);
+  border-bottom: 1px solid var(--border); font-size: var(--fs-2xs); font-weight: 600; color: var(--text-3);
+}
+.cz-evolve-kernel__node {
+  display: flex; align-items: center; gap: 8px; width: 100%; min-height: 32px; padding: 0 10px;
+  border: 0; border-bottom: 1px solid color-mix(in srgb, var(--border) 60%, transparent); background: transparent;
+  color: var(--text); font: inherit; font-size: var(--fs-xs); text-align: left; cursor: pointer;
+}
+.cz-evolve-kernel__group:last-child .cz-evolve-kernel__node:last-child { border-bottom: 0; }
+.cz-evolve-kernel__node:hover:not(:disabled) { background: color-mix(in srgb, var(--text) 5%, transparent); }
+.cz-evolve-kernel__node:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.cz-evolve-kernel__node:disabled { cursor: default; }
+.cz-evolve-kernel__node:disabled:not(.is-on) { color: var(--text-3); }
+.cz-evolve-kernel__node.is-on { background: color-mix(in srgb, var(--accent) 9%, transparent); }
+.cz-evolve-kernel__radio {
+  flex: none; width: 12px; height: 12px; border: 1.5px solid var(--border-strong); border-radius: 50%;
+  transition: border-color 120ms ease, border-width 120ms ease;
+}
+.cz-evolve-kernel__node.is-on .cz-evolve-kernel__radio { border: 4px solid var(--accent); }
+.cz-evolve-kernel__node-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cz-evolve-kernel__delay { flex: none; min-width: 52px; font-family: var(--font-mono); font-size: var(--fs-2xs); text-align: right; color: var(--text-3); }
+.cz-evolve-kernel__delay.is-ok { color: color-mix(in srgb, var(--ok) 72%, var(--text)); }
+.cz-evolve-kernel__delay.is-warn { color: color-mix(in srgb, var(--warn) 68%, var(--text)); }
+.cz-evolve-kernel__delay.is-danger { color: color-mix(in srgb, var(--danger) 82%, var(--text)); }
+@media (prefers-reduced-motion: reduce) { .cz-evolve-kernel__radio { transition: none; } }
+.cz-evolve-kernel .is-spinning { animation: ui-spin 0.9s linear infinite; }
+@media (prefers-reduced-motion: reduce) { .cz-evolve-kernel .is-spinning { animation: none; } }
