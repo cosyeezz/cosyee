@@ -2,6 +2,20 @@ import { describe, expect, it } from 'vitest';
 import { normalizeForeignTool } from './foreignTool';
 
 describe('normalizeForeignTool', () => {
+  it.each([
+    ['view_file', { AbsolutePath: 'a' }, 'Read', { file_path: 'a' }],
+    ['replace_file_content', { TargetFile: 'a', TargetContent: 'x', ReplacementContent: '' }, 'Edit', { file_path: 'a', old_string: 'x', new_string: '' }],
+    ['write_file', { TargetFile: 'a', CodeContent: 'x' }, 'Write', { file_path: 'a', content: 'x' }],
+    ['run_command', { CommandLine: 'pwd', Cwd: '/' }, 'Bash', { command: 'pwd', cwd: '/' }],
+    ['list_dir', { DirectoryPath: '/' }, 'LS', { path: '/' }],
+    ['search_web', { Query: 'x' }, 'WebSearch', { query: 'x' }],
+    ['ask_question', { Questions: [] }, 'AskUserQuestion', { questions: [] }],
+    ['grep_search', { Query: 'x', SearchPath: '/' }, 'Grep', { pattern: 'x', path: '/' }],
+    ['find_by_name', { Pattern: '*.ts', SearchDirectory: '/' }, 'Glob', { pattern: '*.ts', path: '/' }],
+  ] as const)('%s → %s', (tool, args, name, input) => {
+    expect(normalizeForeignTool(tool, args)).toEqual({ name, input });
+  });
+
   it('read_file → Read（含 StartLine / EndLine 换算与缺省省略）', () => {
     expect(normalizeForeignTool('read_file', { Path: 'F:\\a.ts', StartLine: 10, EndLine: 25, ByteOffset: 0 })).toEqual({
       name: 'Read',

@@ -26,6 +26,7 @@ import {
   type SessionConfig,
   type SessionDetail,
   type SessionDot,
+  type SessionSummary,
   type Workspace,
 } from '@cosyee/shared';
 import { formatTokens } from '../context/formatTokens';
@@ -55,6 +56,9 @@ const LEAVE_ANIM_MS = 120;
 const CARD_MAX_W = 320;
 const VIEWPORT_MARGIN = 8;
 
+/** 会话引擎的显示名（侧栏标签、悬停卡共用） */
+export const ENGINE_LABEL: Record<NonNullable<SessionSummary['engine']>, string> = { claude: 'Claude', agy: 'Agy', pi: 'Pi' };
+
 export interface SessionCardTarget {
   kind: 'session' | 'deleted';
   id: string;
@@ -70,6 +74,8 @@ export interface SessionCardTarget {
   plan?: PlanBrief;
   persistent?: number;
   workspaceLabel?: string;
+  /** 会话引擎；缺省 = claude */
+  engine?: SessionSummary['engine'];
   /** 底部弱提示（仅头部卡片使用） */
   hint?: string;
 }
@@ -724,6 +730,7 @@ function SessionCardBody({
   const activeTs = target.kind === 'deleted' ? d?.lastMessageAt ?? null : (d?.lastMessageAt ?? target.lastActiveAt);
 
   const facts: { key: string; label: string; value: ReactNode; mono?: boolean }[] = [];
+  if (target.engine && target.engine !== 'claude') facts.push({ key: 'engine', label: '引擎', value: ENGINE_LABEL[target.engine] });
   if (modelVal) facts.push({ key: 'model', label: '模型', value: modelVal });
   if (d?.branch) facts.push({ key: 'branch', label: '分支', value: d.branch });
   if (d?.contextTokens != null) facts.push({ key: 'ctx', label: '上下文', value: formatTokens(d.contextTokens) });

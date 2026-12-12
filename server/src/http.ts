@@ -2879,6 +2879,7 @@ export function createHandler(deps: HttpDeps) {
         supportsMixedPick: supportsMixed,
         defaults: deps.store.state.defaults ?? { model: 'sonnet', effort: 'medium' },
         accountConfigs: deps.store.state.accountConfigs ?? {},
+        engineConfigs: deps.store.state.engineConfigs ?? {},
         lastDraftAccount: deps.store.state.lastDraftAccount ?? null,
         remote: !fromLocal(req),
         httpsUrl: deps.httpsUrl?.() ?? null,

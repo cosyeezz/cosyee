@@ -487,6 +487,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   // 选中翻译：译文按会话存 sidecar（~/.cosyee/translations/<id>.json）
   const translationStore = new TranslationStore(dots.stateDir);
   sessions.setFlags({
+    engineOf: (id) => manager.engineIdOf(id),
     translationsOf: (id) => translationStore.read(id),
     translateUsageOf: (id) => translationStore.readUsage(id),
     isDeleted: (id) => trash.isDeleted(id),

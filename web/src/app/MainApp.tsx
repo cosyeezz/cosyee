@@ -8,7 +8,9 @@ import {
   type EvolveTarget, type SessionConfig, type SessionSummary, type SessionUsage, type SkillMode, type SubagentCost, type SubagentRun, type ToolStats, type Workspace, type Turn,
 } from '@cosyee/shared';
 import type { ContextSkill, SpeechUsageView, TranslationMap } from '@cosyee/shared';
-import { api, isTransientDisconnectError, socket } from '../core/api';
+import { DraftEnginePicker } from '../ui/composer/DraftEnginePicker';
+import { useEngineAccounts, useEngineData } from './useEngineData';
+import { api, type EngineId, isTransientDisconnectError, socket } from '../core/api';
 import { getHistory } from '../core/historyCache';
 import { SystemPromptCapsule } from '../ui/flow/systemPrompt/SystemPrompt';
 import { hasActivitySummary, keepActivitySummaryFor, setActiveActivitySession, setActivitySummary, useActivitySummary } from '../core/activitySummary';
@@ -459,6 +461,7 @@ export function MainApp() {
     window.addEventListener('cosyee:back', onBack);
     return () => window.removeEventListener('cosyee:back', onBack);
   }, [termPrefs.open, closeTerminal]);
+  const [draftEngine, setDraftEngine] = useState<EngineId>('claude');
   const [config, setConfig] = useState<SessionConfig>(FALLBACK_CONFIG);
   const [drainState, setDrainState] = useState<DrainStateView>(IDLE_DRAIN_STATE);
   const [openSub, setOpenSub] = useState<{ turnId: string; toolUseId: string } | null>(null);
@@ -1536,6 +1539,11 @@ export function MainApp() {
   if (skills.length) lastMeta.current.skills = skills;
   const running = view?.status === 'running' || view?.status === 'starting';
   const current = sel ? allSessions.find((s) => s.id === sel.id) ?? pins.find((s) => s.id === sel.id) ?? null : null;
+  const draftId = sel && isDraft(sel) ? sel.id : null;
+  const engine = !sel || draftId ? draftEngine
+    : current?.engine ?? current?.config?.engine ?? configs.current.get(sel.id)?.engine ?? 'claude';
+  const claude = engine === 'claude';
+  const foreignAccounts = useEngineAccounts(engine, accountVersion);
   /** 工作空间列表里实际显示的会话（已置顶的在「置顶」里） */
   const listed = useMemo(() => excludeHidden(excludePinned(sessions, pins)), [sessions, pins]);
   /** 额度按当前会话所用的账号取（并行模式下不同会话可能是不同账号）；会话或账号变了就换一个函数，让额度圆环重新读取 */
@@ -1613,9 +1621,14 @@ export function MainApp() {
       return d ? draftSel(d) : null;
     });
     setOpenSub(null);
+    setDraftEngine('claude');
+    if (draftEngine !== 'claude') {
+      setDraftAcct(null);
+      draftInitRef.current = null;
+    }
     setConfig(boot?.defaults ?? FALLBACK_CONFIG);
     setDraftEpoch((n) => n + 1); // 沿用同一个草稿时也重新选回账号记忆的模型
-  }, [boot]);
+  }, [boot, draftEngine]);
 
   // 自我优化：达阈值圆点 / 轻提示来自服务端推送；面板里发起优化、跳转会话都走已有的新建 / 切换会话
   const evolveFeed = useEvolveFeed();
@@ -1825,6 +1838,8 @@ export function MainApp() {
 
   // ───────────── 发送、中断、配置 ─────────────
 
+  // startInNewSession 和 onConfigChange 在模型列表之前定义，共用当前模型对应的账号。
+  const modelAccountRef = useRef<string | null>(null);
   // 新会话底栏选的执行账号：按草稿会话 id 记，换了草稿就不算数
   const [draftAcct, setDraftAcct] = useState<{ id: string; account: string } | null>(null);
   const draftAcctRef = useRef(draftAcct);
@@ -1838,7 +1853,7 @@ export function MainApp() {
   stageConfigRef.current = stageView && sel?.id === stageView.sessionId ? config : null;
 
   const dispatchSend = useCallback((
-    target: { id: string; cwd: string; isNew: boolean; config?: SessionConfig; hidden?: boolean },
+    target: { id: string; cwd: string; isNew: boolean; config?: SessionConfig; hidden?: boolean; account?: string },
     text: string,
     mode?: QueueMode,
     replyTo?: ReplySource[],
@@ -1847,8 +1862,9 @@ export function MainApp() {
     const cfg: SessionConfig = target.config ?? stageConfigRef.current ?? configs.current.get(target.id) ?? (boot?.defaults ?? FALLBACK_CONFIG);
     // 新会话底栏选了账号：首条消息带上，服务端把新会话固定到该账号
     const pick = draftAcctRef.current;
-    const account = target.isNew && pick && pick.id === target.id ? pick.account : undefined;
-    if (account) setDraftAcct(null);
+    const picked = target.isNew && pick?.id === target.id ? pick.account : undefined;
+    const account = target.account ?? picked;
+    if (picked) setDraftAcct(null);
     // 任何方式发出消息，立刻停止正在进行的朗读（含手动朗读）并清空队列
     call.onUserTextSent();
     sentIds.current.add(target.id);
@@ -1890,29 +1906,38 @@ export function MainApp() {
     } else if (sel?.fresh && !sentIds.current.has(id)) {
       isNew = true;
     }
-    return dispatchSend({ id, cwd: selCwd, isNew, config }, text, mode, replyTo);
-  }, [selCwd, sel, config, dispatchSend]);
+    return dispatchSend({ id, cwd: selCwd, isNew, config: { ...config, engine } }, text, mode, replyTo);
+  }, [selCwd, sel, config, engine, dispatchSend]);
 
   /**
    * 打开（或沿用同目录）空白新会话并直接发送首条消息；窄屏顺手收起抽屉。
    * 带 dir 时在该目录开新会话（「解决 bug」开在源码仓库）。不碰旧会话编辑器，保留旧会话草稿。
    */
   const startInNewSession = useCallback((text: string, dir?: string) => {
+    if (!claude && !modelAccountRef.current) {
+      flash('请先选择可用的执行账号');
+      return;
+    }
+    if (!claude && !config.model) {
+      flash('该账号暂无可用模型');
+      return;
+    }
     runStartInNewSession({
       current: selRef.current,
       fallbackCwd: cwdRef.current,
       workspaces: wsListRef.current,
       isDraft,
       newId: uuid,
-      defaultConfig: boot?.defaults ?? FALLBACK_CONFIG,
+      defaultConfig: claude ? { ...(boot?.defaults ?? FALLBACK_CONFIG), engine }
+        : { engine, model: config.model, effort: config.effort },
       setAutoPick: (v) => { autoPick.current = v; },
       setSel,
       setOpenSub,
       setConfig,
       closeDrawer: narrow ? closeDrawer : undefined,
-      send: (target, body) => { dispatchSend(target, rewriteEvolve(body)); },
+      send: (target, body) => { dispatchSend({ ...target, account: claude ? undefined : modelAccountRef.current ?? undefined }, rewriteEvolve(body)); },
     }, text, dir);
-  }, [boot, narrow, closeDrawer, dispatchSend]);
+  }, [boot, narrow, closeDrawer, dispatchSend, engine, claude, config.model, config.effort, flash]);
 
 
   const promptRepliesRef = useRef<ReturnType<typeof createPromptReplyTracker> | null>(null);
@@ -2089,9 +2114,8 @@ export function MainApp() {
     if (callState.phase === 'off' && callState.error) flash(callState.error);
   }, [callState, flash]);
 
-  /** 模型菜单所用账号（下方 modelAccount）；onConfigChange 定义在它之前，经 ref 读取 */
-  const modelAccountRef = useRef<string | null>(null);
-  const onConfigChange = useCallback((c: SessionConfig) => {
+  const onConfigChange = useCallback((next: SessionConfig) => {
+    const c = { ...next, engine };
     setConfig(c);
     // 全局记忆：下次启动 / 新会话沿用
     // 权限模式只属于当前会话：不进全局默认，新会话永远从自动模式开始
@@ -2099,7 +2123,12 @@ export function MainApp() {
     // 同时记为模型菜单所用账号的最后一次配置（新会话切到该账号时选回）
     const acct = modelAccountRef.current;
     api.saveDefaults(persistent, acct).catch(() => { /* 记忆失败不影响使用 */ });
-    setBoot((b) => (b
+    if (!claude) {
+      const key = engine + ':' + (acct ?? '');
+      setBoot((b) => b && { ...b, engineConfigs: { ...b.engineConfigs, [key]: persistent } });
+      // 服务端收到非 Claude 的 config 就会绑定引擎，草稿等首条消息再提交。
+      if (draftId) return;
+    } else setBoot((b) => (b
       ? {
           ...b,
           defaults: persistent,
@@ -2110,7 +2139,7 @@ export function MainApp() {
     configs.current.set(sel.id, c);
     // 进程在就立即下发（下一轮生效）；不在则服务端只记下，随下一次 send 带上。无论哪种都要发，服务端据此持久化这个会话的配置
     socket.send({ t: 'config', sessionId: sel.id, config: c });
-  }, [sel, view]);
+  }, [sel, view, engine, claude, draftId]);
 
   promptReplyConfigRef.current = { config, onConfigChange };
 
@@ -2176,6 +2205,7 @@ export function MainApp() {
         setNewDraftId(d, next.id);
       }
       autoPick.current = false;
+      setDraftEngine(engine);
       setSel(next);
       setOpenSub(null);
       return;
@@ -2191,7 +2221,7 @@ export function MainApp() {
         selectSession(sessionId, dir);
       })
       .catch((e) => flash(`分支失败：${errText(e)}`));
-  }, [sel, selCwd, turns, shownTurns, config, selectSession, flash]);
+  }, [sel, selCwd, turns, shownTurns, config, selectSession, flash, engine]);
 
   /**
    * 从某条助手回复之后分支出新会话：targetId 是下一组用户消息的 id，省略表示复制整份记录。
@@ -2231,8 +2261,9 @@ export function MainApp() {
   }, [patch, flash]);
   const pickDraftAccount = useCallback((account: string | null) => {
     if (!sel) return;
-    applyDraftAccount(sel.id, sel.cwd, account);
-  }, [sel, applyDraftAccount]);
+    if (claude) applyDraftAccount(sel.id, sel.cwd, account);
+    else setDraftAcct(account ? { id: sel.id, account } : null);
+  }, [sel, claude, applyDraftAccount]);
 
   // ───────────── 上下文面板 ─────────────
 
@@ -2334,11 +2365,11 @@ export function MainApp() {
     return !base || /^https?:\/\/api\.anthropic\.com(\/|$)/i.test(base) ? 'api' : 'thirdParty';
   }, [sessionAccount]);
   // 新会话草稿：模型菜单跟着底栏选的账号走（没选时是全局当前账号）；已开始的会话仍是会话账号
-  const draftId = sel && isDraft(sel) ? sel.id : null;
+  const sessionAccounts = claude ? accounts : foreignAccounts.accounts;
   const draftPick = draftId && draftAcct?.id === draftId ? draftAcct.account : null;
   const modelSource = useMemo(
-    () => draftModelAccount(accounts?.list, sessionAccount, draftPick),
-    [accounts, sessionAccount, draftPick],
+    () => draftModelAccount(sessionAccounts?.list, claude ? sessionAccount : sessionAccounts?.list.find((a) => a.active), draftPick),
+    [sessionAccounts, claude, sessionAccount, draftPick],
   );
   /** 任一账号生效的模型映射（会话悬浮卡片用）；订阅账号 / 没配映射 = null */
   const accountModelMapOf = useCallback((id: string) => {
@@ -2353,7 +2384,10 @@ export function MainApp() {
     return hasModelMapping(m) ? m! : null;
   }, [modelSource]);
   // 模型菜单：会话所用账号实际可用的模型（CLI 报告的）。按账号记住，切会话时不闪回内置表；拉不到 = null（菜单用内置表）
-  const modelAccount = modelSource?.id ?? null;
+  const modelAccount = (!claude ? draftPick ?? (draftId ? null : current?.account) : null) ?? modelSource?.id ?? null;
+  const engineData = useEngineData(engine, modelAccount, accountVersion);
+  const rewindEnabled = engineData.caps ? engineData.caps.rewind !== false : engine !== 'agy';
+  const canForkMessage = engine !== 'agy' && engineData.caps?.fork !== false;
   modelAccountRef.current = modelAccount;
   const modelLists = useRef(new Map<string, CliModelList | null>());
   const [modelListTick, setModelListTick] = useState(0);
@@ -2363,7 +2397,7 @@ export function MainApp() {
     setModelListTick((n) => n + 1);
   }, []);
   useEffect(() => {
-    if (!modelAccount) return;
+    if (!claude || !modelAccount) return;
     let alive = true;
     const cancelIdle = scheduleIdle(() => {
       api.cliModels({ account: modelAccount })
@@ -2371,34 +2405,46 @@ export function MainApp() {
         .catch(() => {});
     }, { delayMs: 300, timeoutMs: 2000 });
     return () => { alive = false; cancelIdle(); };
-  }, [modelAccount, accountVersion, storeModels]);
+  }, [claude, modelAccount, accountVersion, storeModels]);
   const modelList = useMemo(
-    () => (modelAccount ? modelLists.current.get(modelAccount)?.models ?? null : null),
+    () => claude ? (modelAccount ? modelLists.current.get(modelAccount)?.models ?? null : null) : engineData.models,
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [modelAccount, modelListTick],
+    [claude, engineData.models, modelAccount, modelListTick],
   );
   const refreshModels = useCallback(async () => {
-    if (!modelAccount) return;
+    if (!claude || !modelAccount) return;
     storeModels(modelAccount, await api.cliModels({ account: modelAccount, refresh: true }));
-  }, [modelAccount, storeModels]);
+  }, [claude, modelAccount, storeModels]);
   // 新会话默认选上次新会话用的账号（已删除 / 停用 / 未登录则忽略）；每个草稿只初始化一次（draftInitRef 防止重复请求），
   // 用户清掉后不再填回。与全局当前账号不同时走和底栏手动选一样的 setDraftAccount，让预热进程与上下文面板也用它；
   // 服务端记下的 lastDraftAccount 就是这个账号，不会被改成别的值
   const draftInitRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!draftId || !sel || !boot || !accounts || draftInitRef.current === draftId) return;
+    if (!claude || !draftId || !sel || !boot || !accounts || draftInitRef.current === draftId) return;
     draftInitRef.current = draftId;
     if (draftAcctRef.current?.id === draftId) return;
     const pre = draftPreselect(boot.lastDraftAccount, accounts.list);
     if (!pre) return;
     if (pre.sync) applyDraftAccount(draftId, sel.cwd, pre.account);
     else setDraftAcct({ id: draftId, account: pre.account });
-  }, [draftId, sel, boot, accounts, applyDraftAccount]);
+  }, [claude, draftId, sel, boot, accounts, applyDraftAccount]);
+  const changeDraftEngine = (next: EngineId) => {
+    if (next === engine) return;
+    setDraftEngine(next);
+    setDraftAcct(null);
+    draftInitRef.current = null;
+    setDraftEpoch((n) => n + 1);
+    setConfig((c) => ({
+      ...(next === 'claude' ? boot?.defaults ?? FALLBACK_CONFIG : { model: '', effort: 'medium' as const }),
+      engine: next, permissionMode: c.permissionMode,
+    }));
+  };
   // 草稿的有效账号变了：选回该账号记忆的模型，没有记忆时按该账号可选模型兜底
   useDraftModelMemory({
-    draftId,
+    engine,
+    draftId: !sel && !claude ? 'unsaved' : draftId,
     account: modelAccount,
-    memory: boot ? boot.accountConfigs ?? NO_ACCOUNT_CONFIGS : undefined,
+    memory: boot ? (claude ? boot.accountConfigs : boot.engineConfigs) ?? NO_ACCOUNT_CONFIGS : undefined,
     list: modelList,
     map: modelMap,
     epoch: draftEpoch,
@@ -2643,7 +2689,11 @@ export function MainApp() {
   const liveContext = sel && view?.id === sel.id ? view.context : null;
   // 会话级切换执行账号：会话行菜单、确认框、等待提示条、交给新会话、账号轨迹
   const acctUi = useSessionAccount({
-    accounts,
+    engine,
+    accounts: sessionAccounts,
+    claudeAccounts: accounts,
+    refreshAccounts: foreignAccounts.refresh,
+    engineConfigs: boot?.engineConfigs,
     current: activeSessionId ? current : null,
     view,
     running,
@@ -2658,12 +2708,20 @@ export function MainApp() {
     config: activeSessionId ? config : null,
   });
   const beforeSend = useCallback(() => {
+    if (!claude && (!sel || draftId) && !modelAccount) {
+      flash('请先选择可用的执行账号');
+      return false;
+    }
+    if (!claude && (!sel || draftId) && !modelList?.some((m) => m.value === config.model)) {
+      flash('该账号暂无可用模型');
+      return false;
+    }
     if (activeSessionId && current?.accountMissing) {
       acctUi.openDialog(current, null);
       return false;
     }
     return true;
-  }, [activeSessionId, current, acctUi.openDialog]);
+  }, [activeSessionId, current, acctUi.openDialog, claude, sel, draftId, modelAccount, modelList, config.model, flash]);
   const toolDraft = useToolDraft(
     {
       subagents,
@@ -3297,8 +3355,8 @@ export function MainApp() {
             draftQuotes={quotes}
             onFocusDraftQuote={onFocusDraftQuote}
             onJumpReply={onJumpReply}
-            onFork={onFork}
-            onForkAfter={onForkAfter}
+            onFork={canForkMessage ? onFork : undefined}
+            onForkAfter={canForkMessage ? onForkAfter : undefined}
             sessionKey={sel?.id ?? null}
             reveal={skeleton.reveal}
             stop={view?.stop ?? null}
@@ -3416,6 +3474,7 @@ export function MainApp() {
           onQueueSendNow={onQueueSendNow}
           onQueueCancel={onQueueCancel}
           rewindTargets={rewindTargets}
+          rewindEnabled={rewindEnabled}
           onRewind={onRewind}
           onOpenRewind={onOpenRewind}
           onInterrupt={onInterrupt}
@@ -3433,17 +3492,18 @@ export function MainApp() {
           previewRawUrl={api.previewRawUrl}
           slashCommands={slashCommands}
           skills={skills}
-          config={config}
+          config={claude ? config : { ...config, engine, ultracode: false }}
           onConfigChange={onConfigChange}
           loadUsage={loadUsage}
           disabled={!!view?.loading}
-          ultracodeAvailable={view?.applied?.ultracodeAvailable}
+          ultracodeAvailable={claude ? view?.applied?.ultracodeAvailable : false}
           modelMap={modelMap}
           modelList={modelList}
-          onRefreshModels={refreshModels}
+          onRefreshModels={claude ? refreshModels : engineData.refresh}
           footLeft={showWorkspacePicker ? (
             // 只在新会话（还没发出第一条消息）时显示；会话开始后工作空间与账号就固定了
             <>
+              <DraftEnginePicker value={draftEngine} onChange={changeDraftEngine} />
               <WorkspaceMenu
                 workspaces={wsState.list}
                 currentWorkspace={selCwd}
@@ -3773,6 +3833,7 @@ export function MainApp() {
         context={ctxLoaded ? (
           <Suspense fallback={<ContextSkeleton />}>
             <ContextPanel
+              showClaudeControls={claude}
               hidden={!ctxVisible}
               sessionId={sel?.id ?? null}
               usage={overlayUsage}

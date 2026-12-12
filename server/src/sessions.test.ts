@@ -511,6 +511,16 @@ describe('detail', () => {
     expect(d.firstPrompt).toBe('只回复 ok');
   });
 
+  it('summarize 与 placeholder 透传会话引擎', async () => {
+    const sessions = new Sessions(dots, {
+      isDeleted: () => false,
+      pinKind: () => null,
+      engineOf: (id) => id === SID ? 'pi' : 'agy',
+    });
+    expect((await sessions.get(SID, CWD))?.engine).toBe('pi');
+    expect(sessions.placeholder('draft', CWD)?.engine).toBe('agy');
+  });
+
   it('summarize 与 placeholder 透传 peer 字段（无 peer 时不带该键）', async () => {
     const peer = { machine: 'mac-mini', sessionId: 'src-session-1', title: '来源会话' };
     const withPeer = new Sessions(dots, {

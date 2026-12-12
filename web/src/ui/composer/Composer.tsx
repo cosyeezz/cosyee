@@ -137,6 +137,7 @@ export interface ComposerProps {
   onQueueCancel?: (id: string) => void;
   /** 双击 Esc 浮层里可回退的用户消息（旧 → 新，不含 steering） */
   rewindTargets?: RewindTarget[];
+  rewindEnabled?: boolean;
   /** 在浮层里选定了回退目标 */
   onRewind?: (targetId: string) => void;
   /** 打开回退浮层前触发（分页历史场景下用于按需补全更早的轮次） */
@@ -664,7 +665,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         return;
       }
     }
-    if (e.key === 'Escape') {
+    if (e.key === 'Escape' && props.rewindEnabled !== false) {
       // 双击 Esc（400ms 内）：打开回退浮层。单击 Esc 不做任何事
       e.preventDefault();
       const now = Date.now();
@@ -1200,7 +1201,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         </ul>
       )}
       <div className="cz-composer__boxwrap">
-      {rewindOpen && props.rewindTargets && props.rewindTargets.length > 0 && (
+      {props.rewindEnabled !== false && rewindOpen && props.rewindTargets && props.rewindTargets.length > 0 && (
         <RewindPicker
           items={props.rewindTargets}
           onPick={(id) => { setRewindOpen(false); props.onRewind?.(id); }}

@@ -953,7 +953,7 @@ describe('delegate 委派按子代理展示', () => {
     const run1 = s.turns[0].subagents[0]!;
     expect(run1.model).toBe('gemini-3-pro');
     const tool = run1.turn.steps.find((x) => x.kind === 'tool');
-    expect(tool).toMatchObject({ name: 'view_file', result: { content: '{}', isError: false } });
+    expect(tool).toMatchObject({ name: 'Read', input: { file_path: 'package.json' }, result: { content: '{}', isError: false } });
     expect(run1.turn.steps.some((x) => x.kind === 'text' && x.text === '有 3 个依赖')).toBe(true);
     s = applyEvent(s, result('有 3 个依赖\n\n[conversation_id: conv-1234-abcd]'), 2_000_000);
     const run2 = s.turns[0].subagents[0]!;

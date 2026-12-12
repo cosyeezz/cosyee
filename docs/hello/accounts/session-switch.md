@@ -18,11 +18,16 @@ paths:
   - web/src/ui/sidebar/SessionRowMenu.tsx
   - web/src/ui/prompt/PromptPanel.tsx
   - web/src/ui/composer/DraftAccountPicker.tsx
+  - web/src/ui/composer/DraftEnginePicker.tsx
+  - web/src/app/useEngineData.ts
   - web/src/app/useDraftModelMemory.ts
   - web/src/app/MainApp.tsx
 ---
 
 ## 概要
+
+- 新会话底栏 DraftEnginePicker 默认 Claude。Agy / Pi 草稿选号只改本地，首条 WS send 一起提交 engine 和账号。提前发非 Claude 的 config 会让 Manager.validateSessionConfig 绑定引擎，草稿就无法改选。会话开始后以 SessionSummary.engine 为准，旧数据回退到 config.engine 或 Claude。
+- useEngineData 从 /api/engines 取能力和模型，Pi 按账号取表。换号框按目标会话的引擎加载账号和模型。非 Claude 模型记忆由 /api/defaults 写入，Bootstrap.engineConfigs 按「引擎:账号」恢复，空表禁用换号确认。以下 Claude 账号逻辑仍用 accountConfigs。
 
 - 非 Claude 主会话由 SessionEngines 保存账号，沿用 Manager.switchSessionAccount 的排空和退出流程。Agy 复制 conversations 下原生数据库与 WAL、SHM，加载失败时退回原账号发起同引擎交接。Pi 改 PI_CODING_AGENT_DIR，续接原 session 文件。
 

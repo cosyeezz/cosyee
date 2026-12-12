@@ -206,7 +206,27 @@ export function clearHistoryPrefetch(): void {
   prefetchedHistory.clear();
 }
 
+export type EngineId = NonNullable<SessionConfig['engine']>;
+
+export interface EngineCapsInfo {
+  steer: boolean;
+  rewind: 'native' | 'fork' | false;
+  fork: boolean;
+  compact: 'native' | 'host';
+  controlRequests: string[];
+  images: boolean;
+}
+
+export interface EngineInfo {
+  id: EngineId;
+  name: string;
+  caps: EngineCapsInfo;
+  models: { id: string; name: string; efforts?: SessionConfig['effort'][] }[];
+}
+
 export const api = {
+  engines: (account?: string) =>
+    req<EngineInfo[]>('GET', '/api/engines' + (account ? '?account=' + encodeURIComponent(account) : '')),
   bootstrap: () => req<Bootstrap>('GET', '/api/bootstrap'),
   /** 语音：模型状态 / 触发下载 / 朗读准备 / 音频地址 / 识别 */
   speechStatus: () => req<SpeechStatus>('GET', '/api/speech/status'),
@@ -486,7 +506,7 @@ export const api = {
   /** 记住模型与思考强度（全局） */
   /** account：同时记为该账号的最后一次模型配置（新会话切到该账号时选回） */
   saveDefaults: (c: SessionConfig, account?: string | null) =>
-    req<{ ok: true }>('POST', '/api/defaults', { model: c.model, effort: c.effort, ...(account ? { account } : {}) }),
+    req<{ ok: true }>('POST', '/api/defaults', { engine: c.engine, model: c.model, effort: c.effort, ...(account ? { account } : {}) }),
   account: () => req<Account | null>('GET', '/api/account'),
   /** 多账号：列表、切换（有执行中的会话时抛 ApiError，status 409，data.running = 数量）、添加 / 重新登录、移除 */
   accounts: () => req<AccountList>('GET', '/api/accounts'),

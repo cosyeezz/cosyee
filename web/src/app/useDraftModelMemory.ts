@@ -92,6 +92,7 @@ export function configForAccount(
 }
 
 export interface DraftModelMemoryArgs {
+  engine?: SessionConfig['engine'];
   /** 当前是新会话草稿时为草稿 id，否则 null（不做任何事） */
   draftId: string | null;
   /** 草稿的有效账号 id；账号列表没加载时为 null */
@@ -107,16 +108,40 @@ export interface DraftModelMemoryArgs {
   setConfig: Dispatch<SetStateAction<SessionConfig>>;
 }
 
-export function useDraftModelMemory({ draftId, account, memory, list, map, epoch, fallback, setConfig }: DraftModelMemoryArgs): void {
+export function useDraftModelMemory({ engine = 'claude', draftId, account, memory, list, map, epoch, fallback, setConfig }: DraftModelMemoryArgs): void {
   const applied = useRef<string | null>(null);
   useEffect(() => {
     if (!draftId) {
       applied.current = null;
       return;
     }
-    if (!account || !memory) return;
+    if (!memory) return;
+    const key = [epoch, draftId, engine, account].join(':');
+    if (engine !== 'claude') {
+      const first = list?.[0];
+      if (!first) {
+        // Pi 切账号等待新列表时不能继续提交上个账号的模型。
+        setConfig((c) => c.model || c.engine !== engine
+          ? { engine, model: '', effort: 'medium', permissionMode: c.permissionMode }
+          : c);
+        applied.current = null;
+        return;
+      }
+      const reset = applied.current !== key;
+      applied.current = key;
+      const remembered = memory[engine + ':' + (account ?? '')] ?? memory[engine + ':'];
+      setConfig((c) => {
+        const pref = reset || c.engine !== engine ? remembered : c;
+        const match = list.find((m) => m.value === pref?.model);
+        const model = match ?? first;
+        const effort = clampEffort(match && pref ? pref.effort : 'medium', model.efforts ?? null);
+        if (c.engine === engine && c.model === model.value && c.effort === effort && !c.ultracode) return c;
+        return { engine, model: model.value, effort, permissionMode: c.permissionMode };
+      });
+      return;
+    }
+    if (!account) return;
     const src: ModelSource = { list, map };
-    const key = `${epoch}:${draftId}:${account}`;
     if (applied.current !== key) {
       applied.current = key;
       setConfig((c) => configForAccount(c, memory[account], src, fallback));
@@ -124,5 +149,5 @@ export function useDraftModelMemory({ draftId, account, memory, list, map, epoch
       // 同一账号：可选模型列表后到时再兜底一次（不覆盖用户刚选的合法模型）
       setConfig((c) => fitConfigToModels(c, src, fallback));
     }
-  }, [draftId, account, memory, list, map, epoch, fallback, setConfig]);
+  }, [engine, draftId, account, memory, list, map, epoch, fallback, setConfig]);
 }

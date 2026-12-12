@@ -74,6 +74,7 @@ export interface SessionOrigin {
 }
 
 export interface SessionSummary {
+  engine?: 'claude' | 'agy' | 'pi';
   id: string;
   cwd: string;
   title: string;
@@ -2543,6 +2544,7 @@ export interface Bootstrap {
   defaults: SessionConfig;
   /** 按主会话账号 id 记住的最后一次模型配置（model + effort）；老服务端不给 */
   accountConfigs?: Record<string, SessionConfig>;
+  engineConfigs?: Record<string, SessionConfig>;
   /** 上次新会话底栏选的执行账号（POST /api/sessions/:id/draft-account 成功时记下）；null / 不给 = 没有 */
   lastDraftAccount?: string | null;
   /**

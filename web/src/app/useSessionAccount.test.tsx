@@ -79,6 +79,33 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+it('从 Claude 会话打开 Pi 换号框，按目标账号加载模型，空表不显示 Claude 选项', async () => {
+  const session = sampleSession({ engine: 'pi', account: 'p1' });
+  const fetcher = vi.fn(async (url: string) => {
+    if (url.includes('pi-accounts')) return Response.json({ list: [
+      { id: 'p1', label: 'Pi 一号', loggedIn: true, active: true },
+      { id: 'p2', label: 'Pi 二号', loggedIn: true },
+    ] });
+    if (url.includes('engines')) return Response.json([{ id: 'pi', models: [] }]);
+    return Response.json({});
+  });
+  vi.stubGlobal('fetch', fetcher);
+  const loadModels = vi.fn();
+  render({
+    accounts: sampleAccounts([{ id: 'c', name: 'Claude 一号' }]),
+    current: null, view: null, running: false, pricing: emptyPricing,
+    findSession: () => session, loadModels,
+  });
+  act(() => latestApi!.openDialog(session, null));
+  await flush();
+  const dlg = document.querySelector('[role="dialog"]')!;
+  expect(dlg.textContent).toContain('Pi 二号');
+  expect(dlg.textContent).not.toContain('Claude 一号');
+  expect(dlg.textContent).toContain('该账号暂无可用模型');
+  expect(fetcher.mock.calls.some(([url]) => url.includes('/api/engines?account=p1'))).toBe(true);
+  expect(loadModels).not.toHaveBeenCalled();
+});
+
 describe('useSessionAccount: accountMissing 自动弹框与拦截重开', () => {
   it('打开 accountMissing 会话自动弹出一次切换框；关闭后不重复弹；切走再切回可再弹；单账号也显示 headerMark', async () => {
     const accounts = sampleAccounts([{ id: 'w1', name: 'Work1', active: true }]);

@@ -342,6 +342,7 @@ export interface LocatedSession {
 
 /** 置顶 / 软删除对列表的影响（由 Pins / Trash 提供；不设置则列表不过滤、都不置顶） */
 export interface SessionFlags {
+  engineOf?(id: string): SessionSummary['engine'];
   isDeleted(id: string): boolean;
   pinKind(id: string): PinKind | null;
   /** 分支会话的来源会话 id（子代理记录留在来源会话下，要顺着它去找）；不是分支返回 null */
@@ -643,6 +644,7 @@ export class Sessions {
       running: this.dots.isRunning(id),
       pinned: this.flags?.pinKind(id) ?? null,
       ...this.accountField(id),
+      engine: this.flags?.engineOf?.(id),
       ...this.configField(id),
       ...this.planField(id),
       ...this.persistentField(id),
@@ -701,6 +703,7 @@ export class Sessions {
         running: this.dots.isRunning(id),
         pinned: this.flags?.pinKind(id) ?? null,
         ...this.accountField(id),
+        engine: this.flags?.engineOf?.(id),
         ...this.configField(id, scan),
         ...this.planField(id),
         ...this.persistentField(id),

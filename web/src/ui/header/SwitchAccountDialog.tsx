@@ -51,7 +51,8 @@ export interface SwitchAccountDialogProps {
   pickOnly?: boolean;
   /** 会话有停止记录（额度或出错停下）：多出「立即执行」，切号后马上重试 */
   stopped?: boolean;
-  /** 按账号 id 的可选模型来源；没有的账号按内置模型表 */
+  engine?: SessionConfig['engine'];
+  /** 按账号 id 的可选模型来源；Claude 没有来源时按内置模型表 */
   models?: Record<string, AccountModelSource | undefined>;
   /** 各账号最后一次用的模型配置（Bootstrap.accountConfigs） */
   memory?: Record<string, SessionConfig> | undefined;
@@ -141,6 +142,7 @@ export function SwitchAccountDialog({
   initial,
   pickOnly = false,
   stopped = false,
+  engine = 'claude',
   models,
   memory,
   defaults,
@@ -159,6 +161,9 @@ export function SwitchAccountDialog({
     ?? (pickOnly ? null : targets.find((t) => t.current && !t.disabled))
     ?? targets.find((t) => !t.disabled) ?? null;
   const [pick, setPick] = useState<string | null>(firstPick?.id ?? null);
+  useEffect(() => {
+    if (engine !== 'claude' && !targets.some((t) => t.id === pick && !t.disabled)) setPick(firstPick?.id ?? null);
+  }, [engine, targets, pick, firstPick]);
   // 用户手动改过的模型 / 思考程度（只对改动时选中的账号有效，换账号后回到该账号的默认值）
   const [override, setOverride] = useState<{ account: string; model?: string; effort?: Effort } | null>(null);
   const [busy, setBusy] = useState(false);
@@ -172,13 +177,15 @@ export function SwitchAccountDialog({
   const recommended = useMemo(() => recommendAccount(targets, from?.id, now), [targets, from, now]);
 
   // 模型 / 思考程度：按选中账号取可选模型；默认值见 defaultModelConfig
-  const showModel = !pickOnly && !!defaults && !!pick;
+  const needModels = !pickOnly && !!defaults && !!pick;
   const src = (pick ? models?.[pick] : undefined) ?? NO_MODEL_SOURCE;
+  const unavailable = needModels && engine !== 'claude' && !src.list?.length;
+  const showModel = needModels && !unavailable;
   const modelLoading = !!(pick && models?.[pick]?.loading);
   useEffect(() => {
-    if (showModel && pick) onNeedModels?.(pick);
+    if (needModels && pick) onNeedModels?.(pick);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [showModel, pick]);
+  }, [needModels, pick]);
   const base = showModel ? defaultModelConfig(pick!, memory, defaults!, src) : null;
   const ov = override && override.account === pick ? override : null;
   const model = showModel ? ov?.model ?? base!.model : null;
@@ -199,7 +206,7 @@ export function SwitchAccountDialog({
   };
 
   const confirm = async (run: boolean) => {
-    if (!pick || busy) return;
+    if (!pick || busy || unavailable) return;
     setBusy(true);
     setBusyRun(run);
     setError(null);
@@ -229,11 +236,11 @@ export function SwitchAccountDialog({
       footer={({ close }) => (
         <>
           <Button onClick={close} disabled={busy}>取消</Button>
-          <Button variant={stopped && !pickOnly ? 'neutral' : 'primary'} onClick={() => void confirm(false)} disabled={!pick || unchanged} loading={busy && !busyRun}>
+          <Button variant={stopped && !pickOnly ? 'neutral' : 'primary'} onClick={() => void confirm(false)} disabled={!pick || unavailable || unchanged} loading={busy && !busyRun}>
             {pickOnly ? '选择' : '仅切换'}
           </Button>
           {stopped && !pickOnly && (
-            <Button variant="primary" onClick={() => void confirm(true)} disabled={!pick || busy} loading={busy && busyRun}>立即执行</Button>
+            <Button variant="primary" onClick={() => void confirm(true)} disabled={!pick || unavailable || busy} loading={busy && busyRun}>立即执行</Button>
           )}
         </>
       )}
@@ -277,6 +284,7 @@ export function SwitchAccountDialog({
         </div>
       )}
 
+      {unavailable && <div className="cz-swacct__cfg">{src.list ? '该账号暂无可用模型' : '正在加载模型…'}</div>}
       {showModel && (
         <div className="cz-swacct__cfg">
           <div className="cz-swacct__field">
