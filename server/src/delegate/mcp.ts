@@ -56,17 +56,17 @@ export const CONFIRM_INTENT_TOOL = {
 
 export const RECORD_DECISION_TOOL = {
   name: 'record_decision',
-  description: '记下压缩后不能丢的信息，每条用一两句自然语言写清楚，脱离对话也能看懂；同时有多条就一行一条，合在一次调用里；长文本先写进文件，这里写结论和路径。在写给用户的回复之前调用。整理时用 all 传入完整列表整份替换。',
+  description: '只记用户的选择与要求、否决的方案、拿到的 id、实测结论等决定性信息。每条单独一行，脱离对话也能看懂，不用嵌套列表，不写只有标题的行。不记文件路径、行号、commit 哈希、函数名等实现细节。长文本先写进文件，这里写结论和文件位置。在写给用户的回复之前调用。整理时用 all 传入完整列表整份替换。',
   inputSchema: {
     type: 'object',
     properties: {
       text: {
         type: 'string',
-        description: '要记的内容，一行一条，可一次记多条',
+        description: '要追加的纪要，一行一条，可一次记多条，不嵌套、不单列标题',
       },
       all: {
         type: 'string',
-        description: '整理后的完整列表，每条一行；传入即整份替换，空串清空',
+        description: '整理后的完整列表，一行一条，不嵌套、不单列标题；传入即整份替换，空串清空',
       },
     },
   },

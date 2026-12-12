@@ -9,7 +9,7 @@ import {
   type PendingPrompt,
   type PromptCountdownSettings,
 } from '@cosyee/shared';
-import { DecisionStore, MAX_DECISIONS_PER_SESSION, renderDecisions } from './claude/decisionStore.js';
+import { DecisionStore, MAX_DECISIONS_PER_SESSION, parseDecisionsMarkdown, renderDecisions } from './claude/decisionStore.js';
 import { Runner } from './claude/runner.js';
 import {
   CONFIRM_INTENT_TOOL,
@@ -196,6 +196,31 @@ describe('DecisionStore 与 renderDecisions', () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('嵌套纪要保留在父项内，独立标题归下一条', () => {
+    expect(parseDecisionsMarkdown([
+      '- 31375031：保险箱核心……',
+      '  - 接口：/api/vault/settings、unlock/status……',
+      '  - 没设主密码时行为保持不变。',
+      '  - 接线：',
+      '    - server.ts:1482 给 VaultService 注入……',
+      '    - http.ts 里所有 assertVaultSessionOnly 补传……',
+      '  - 新风险：……',
+      '【分阶段】',
+      '- A 阶段……',
+    ].join('\n'))).toEqual([
+      '31375031：保险箱核心……；接口：/api/vault/settings、unlock/status……；没设主密码时行为保持不变。接线：server.ts:1482 给 VaultService 注入……；http.ts 里所有 assertVaultSessionOnly 补传……；新风险：……',
+      '【分阶段】A 阶段……',
+    ]);
+  });
+
+  it('按最小缩进分条，独立标题合并后可重读，丢弃末尾标题', () => {
+    const items = parseDecisionsMarkdown(
+      '  - 接线:\n    - 甲\n    - 乙\n  - 结论：\n  - 通过\n# 二期\n  - 延期\n风险：\n  - 无\n  - 【待定】\n  - ……',
+    );
+    expect(items).toEqual(['接线:甲；乙', '结论：通过', '【二期】延期', '风险：无']);
+    expect(parseDecisionsMarkdown(items.map((item) => '- ' + item).join('\n'))).toEqual(items);
   });
 
   it('md 解析容错：非列表行并入上一条；完全无列表项时按非空行解析', () => {

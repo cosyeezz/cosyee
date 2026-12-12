@@ -45,33 +45,55 @@ function normalizeText(text: string): string {
   return text.replace(/\r?\n+/g, ' ').trim();
 }
 
-/**
- * 解析 Markdown 列表文本：
- * - 有 `- ` 列表项时按列表项解析，非 `- ` 开头的非空行并入上一条；
- * - 完全没有列表项时每个非空行算一条。
- */
+/** 最浅缩进的列表项分条，子项并入父项，独立标题留给下一条。 */
 export function parseDecisionsMarkdown(raw: string): string[] {
   const lines = raw.replace(/\r\n?/g, '\n').split('\n');
-  const hasListItem = lines.some((l) => /^\s*-\s+/.test(l));
-  if (!hasListItem) {
-    return lines.map((l) => l.trim()).filter(Boolean);
-  }
-  const out: string[] = [];
+  const bullet = /^(\s*)-\s+/;
+  let minIndent = Infinity;
   for (const line of lines) {
-    const m = /^\s*-\s+(.*)$/.exec(line);
-    if (m) {
-      const text = m[1]!.trim();
-      if (text) out.push(text);
+    const match = bullet.exec(line);
+    if (match) minIndent = Math.min(minIndent, match[1]!.length);
+  }
+  if (minIndent === Infinity) return lines.map((line) => line.trim()).filter(Boolean);
+
+  const out: string[] = [];
+  const heading = /^(?:【[^】]*】$|#)|^[\p{P}\s]+$/u;
+  // 落盘后再读，行首的 # 会让整条纪要再次被识别为标题。
+  const asPrefix = (text: string) => text.replace(/^#+\s*(.*)$/, '【$1】');
+  let prefix = '';
+  let current = '';
+  let hasChild = false;
+  function flush() {
+    if (!current) return;
+    if (!hasChild && (heading.test(current) || /[：:]$/.test(current))) {
+      prefix += asPrefix(current);
     } else {
-      const extra = line.trim();
-      if (!extra) continue;
-      if (out.length > 0) {
-        out[out.length - 1] = `${out[out.length - 1]} ${extra}`;
-      } else {
-        out.push(extra);
-      }
+      out.push(prefix + current);
+      prefix = '';
+    }
+    current = '';
+    hasChild = false;
+  }
+
+  for (const line of lines) {
+    const match = bullet.exec(line);
+    const text = line.slice(match?.[0].length ?? 0).trim();
+    if (!text) continue;
+    if (match && match[1]!.length === minIndent) {
+      flush();
+      current = text;
+    } else if (match) {
+      const separator = !current || /[；。，：;,.:]$/.test(current) ? '' : '；';
+      current += separator + text;
+      hasChild = true;
+    } else if (heading.test(text) || (text.length <= 40 && /[：:]$/.test(text))) {
+      flush();
+      prefix += asPrefix(text);
+    } else {
+      current = current ? current + ' ' + text : text;
     }
   }
+  flush();
   return out;
 }
 
