@@ -1,8 +1,5 @@
 /* 子代理面板独立样式（补充 ContextPanel.css） */
 
-/* 「开」的统一颜色：工具状态行的「开」/ 圆点用中性次要色 */
-.cz-ctx__agents { --sub-on: var(--text-2); }
-
 /* 标题行：展开后摘要淡出（内容就在下面），不再和标题挤在一行被截断 */
 .cz-ctx__agents .cz-ctx__fold-extra {
   transition: opacity var(--dur) var(--ease);
@@ -19,16 +16,71 @@
 
 /* 标题上的模式切换：收起时也常显（它就是当前模式的标识） */
 .cz-ctx__section.cz-ctx__agents:not(.is-open) .cz-ctx__foldbar-act { opacity: 1; }
-/* :root 提一级优先级，盖过 kit 浅色主题的白底选中态 */
+/* 原生 / 委派：两等分轨道 + 一块滑动滑块（::before），滑块用模式主题色浅染、细描边；
+   选中项只改字色字重，不再各自上底色。:root 提一级优先级，盖过 kit 的选中态与浅色主题。 */
+:root .ui-seg.cz-sub__mode {
+  display: inline-grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0;
+  height: 24px;
+  padding: 2px;
+  isolation: isolate;
+  background: color-mix(in srgb, var(--text) 5%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--text) 7%, transparent);
+}
+.ui-seg.cz-sub__mode::before {
+  content: '';
+  position: absolute;
+  z-index: 0;
+  top: 2px;
+  bottom: 2px;
+  left: 2px;
+  width: calc(50% - 2px);
+  border-radius: inherit;
+  background: color-mix(in srgb, var(--sub-accent) 18%, var(--bg-elev));
+  box-shadow:
+    inset 0 0 0 1px color-mix(in srgb, var(--sub-accent) 38%, transparent),
+    0 1px 3px color-mix(in srgb, var(--bg) 60%, transparent);
+  transition:
+    transform 260ms cubic-bezier(.3, 1.3, .5, 1),
+    background var(--dur) var(--ease),
+    box-shadow var(--dur) var(--ease);
+  pointer-events: none;
+}
+.ui-seg.cz-sub__mode[data-mode="delegate"]::before { transform: translateX(100%); }
+:root[data-theme="light"] .ui-seg.cz-sub__mode::before {
+  background: color-mix(in srgb, var(--sub-accent) 10%, var(--bg-elev));
+  box-shadow:
+    inset 0 0 0 1px color-mix(in srgb, var(--sub-accent) 30%, transparent),
+    0 1px 2px color-mix(in srgb, var(--text) 12%, transparent);
+}
+:root .ui-seg.cz-sub__mode .ui-seg__item {
+  padding: 0 10px;
+  border-radius: inherit;
+  background: transparent;
+  box-shadow: none;
+  color: var(--text-3);
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: .02em;
+}
+:root .ui-seg.cz-sub__mode .ui-seg__item:hover { color: var(--text-2); }
 :root .ui-seg.cz-sub__mode .ui-seg__item[data-state="on"] {
-  background: color-mix(in srgb, var(--sub-accent) 26%, transparent);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--sub-accent) 42%, transparent);
+  background: transparent;
+  box-shadow: none;
   color: var(--text);
+  font-weight: 600;
 }
 .cz-sub__mode[data-mode="native"] { --sub-accent: var(--new-chat); }
 .cz-sub__mode[data-mode="delegate"] { --sub-accent: var(--ctx-1); }
-:root .ui-seg.cz-sub__mode.is-fallback .ui-seg__item[data-state="on"] {
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--warn) 45%, transparent);
+/* 退回原生：滑块描边换琥珀色，提示「选的不是实际生效的」 */
+:root .ui-seg.cz-sub__mode.is-fallback::before {
+  box-shadow:
+    inset 0 0 0 1px color-mix(in srgb, var(--warn) 50%, transparent),
+    0 1px 3px color-mix(in srgb, var(--bg) 60%, transparent);
+}
+@media (prefers-reduced-motion: reduce) {
+  .ui-seg.cz-sub__mode::before { transition: none; }
 }
 /* 面板窄时标题摘要放不下（只剩几个字），交给标题上的模式切换表达 */
 @container cz-ctx (max-width: 299.9px) {
@@ -36,11 +88,6 @@
 }
 .cz-sub__mode-opt { display: inline-flex; align-items: center; gap: 4px; }
 .cz-sub__mode .cz-sub__opt-eff { width: 5px; height: 5px; }
-/* 工具状态里「开」的圆点跟模式主题色 */
-.cz-ctx__agents .cz-sub__pill.is-on .cz-sub__dot {
-  background: var(--sub-accent);
-  box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--sub-accent) 20%, transparent);
-}
 
 /* ───── CLI 已更新：一行紧凑提示（说明在悬浮提示里） ───── */
 .cz-sub__notice {
