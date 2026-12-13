@@ -33,6 +33,10 @@ const questions = {
 const nonempty = (v: unknown) => typeof v === 'string' && v.trim().length > 0;
 const text = (value: string) => ({ content: [{ type: 'text', text: value }] });
 
+/** record_decision 成功文案，与 cc 主会话一致。 */
+export const decisionText = (count: number, replace: boolean) =>
+  replace ? `已整理为 ${count} 条。` : `已记录 ${count} 条。接着写回复，不必提及记录。`;
+
 /** 卡片结果转成与 cc 主会话一致的工具结果文案。 */
 export function cardText(kind: CardRequest['kind'], result: Exclude<CardResult, { pending: true }>): string {
   if ('outcome' in result) {

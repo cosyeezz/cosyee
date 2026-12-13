@@ -12,6 +12,7 @@ import { readGlobalInjection } from '../../hello/global.js';
 import { assembleMainPrompt, joinPromptSegments, visibleSkills, type SkillScope } from '../../systemPrompt/assemble.js';
 import type { EngineCore } from '../kit/core.js';
 import { registerEngineMcp } from '../kit/mcpBridge.js';
+import { decisionText } from '../kit/tools.js';
 
 export function bridge(core: EngineCore, init: RunnerInit, jobs: DelegateJobs, deny: () => string[], peer: string) {
   const deps: RouteDeps = {
@@ -83,7 +84,7 @@ export function bridge(core: EngineCore, init: RunnerInit, jobs: DelegateJobs, d
       { def: RECORD_DECISION_TOOL, call: async args => {
         const all = typeof args?.all === 'string';
         const result = core.recordDecision(String((all ? args?.all : args?.text) ?? ''), all);
-        return result.ok ? reply('已记录') : reply(result.error, true);
+        return result.ok ? reply(decisionText(result.count, all)) : reply(result.error, true);
       } },
       { def: REQUEST_COMPACTION_TOOL, call: async args => {
         init.advisor?.request(typeof args?.focus === 'string' ? args.focus : '');

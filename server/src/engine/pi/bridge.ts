@@ -15,6 +15,7 @@ import { delegateContext } from '../kit/delegateContext.js';
 import { planReason } from '../kit/plan.js';
 import { ccTool } from '../kit/toolNames.js';
 import type { PiEngine } from './index.js';
+import { decisionText } from '../kit/tools.js';
 
 function result(text: string, isError = false) {
   return { content: [{ type: 'text', text }], isError };
@@ -58,7 +59,7 @@ export class PiBridge {
           const text = args.all ?? args.text;
           if (typeof text !== 'string') return result('Missing decision', true);
           const res = engine.recordDecision(text, args.all !== undefined);
-          return res.ok ? result('Recorded') : result(res.error, true);
+          return res.ok ? result(decisionText(res.count, args.all !== undefined)) : result(res.error, true);
         } },
         { def: REQUEST_COMPACTION_TOOL, call: async args => {
           init.advisor?.request(typeof args?.focus === 'string' ? args.focus : '');
