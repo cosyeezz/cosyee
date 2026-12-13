@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { AccountDedupeResult, AccountLastTest, AccountLogin, AccountTestResult, CodexAccountEntry, CodexAccountList, CodexLoginMethod, CodexQuota, LedgerAccountKind, ResetProbeStatus } from '@cosyee/shared';
-import { killTree, spawnSpec } from '../claude/bin.js';
+import { killTree, spawnSpec, watchProxyChild } from '../claude/bin.js';
 import { sanitizeLogLine } from '../delegate/agyCli.js';
 import { type CodexInfo, resolveCodexInfo } from '../delegate/codex.js';
 import { type CodexAccountRef, type CodexAccountSource, CodexPool } from '../delegate/codexAppServer.js';
@@ -200,12 +200,14 @@ function killProc(proc: ChildProcess): void {
 
 function defaultSpawnLogin(execPath: string, args: string[], env: NodeJS.ProcessEnv): ChildProcess {
   const spec = spawnSpec(execPath, args);
-  return spawn(spec.command, spec.args, {
+  const proc = spawn(spec.command, spec.args, {
     env,
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
     windowsVerbatimArguments: spec.verbatim,
   });
+  watchProxyChild(proc);
+  return proc;
 }
 
 async function replaceAuthJson(tempDir: string, targetDir: string): Promise<void> {

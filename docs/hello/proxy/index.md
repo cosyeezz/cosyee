@@ -3,6 +3,9 @@ paths:
   - server/src/proxy/
   - shared/src/proxy.ts
   - server/src/claude/bin.ts
+  - server/src/claude/runner.ts
+  - server/src/delegate/codexAppServer.ts
+  - server/src/delegate/claudeBackend.ts
   - server/src/delegate/acpPool.ts
   - server/src/browser/chrome.ts
   - server/src/mail/imap.ts
@@ -39,6 +42,8 @@ paths:
 - 运行时快照 proxy/runtime.ts 由 ProxyService.publish() 写入。off 关闭，开启且有端口为 active，开启但无端口为 blocked。等待网关启动时先阻断，失败时 status.gatewayError 和 ProxyBanner 明示。此时 dispatcher 对非直连列表请求抛错，依赖网关 URL 的调用失败，Chrome 和子进程指向回环端口 1。
 - 应用层边界：只约束经过这些入口的流量。模型 Bash 自行使用 curl --noproxy、ssh 或原始 socket 只能尽力监控。Claude、Codex、agy、pi、kiro-rs 是否遵守代理变量待关闭 TUN 后实测。Chrome 后台更新和 tailscaled 守护进程不受此网关控制。
 - 注入：
+  - 启用代理不会改变存量进程的环境。Claude 和 Codex 启动后由 `watchProxyChild` 订阅网关变化，启用时回收无网关的旧进程，网关换端口或原有直连项被移除时也回收受影响的进程。下一轮按当前环境启动。正在运行的任务可能中断。Claude 的 `--settings` 同步写入代理变量，防止共享设置覆盖。网关同步取消不再允许的直连拨号并关闭对应的旧隧道。
+  - 告警次数按轮询命中累计。多个已建立连接同毫秒首次出现时，先核对子进程启动时间、网关启用时间和监控启动时间。仅凭进程链经过 Bash 不能认定命令主动绕过代理。
   - `applyProxyEnv()` 把 `HTTPS_PROXY/HTTP_PROXY/ALL_PROXY/NO_PROXY`（大小写两份）写进服务端 `process.env`，off 时恢复启动时原值；**TZ 不写进服务端 process.env**。
   - `cleanEnv()`（`claude/bin.ts`）与 acpPool 两处 spawn 环境经 `withProxyChildEnv()` 叠加代理变量和 `childExtraEnv()`：`TZ`（出口时区）、`JAVA_TOOL_OPTIONS`（追加 -Dhttp(s).proxyHost 等，旧的同名 -D 先去掉不重复；nonProxyHosts 由 `javaNonProxyHosts()` 生成，CIDR 按字节展开成 `10.*` / `192.168.*`，展开超 16 项或 IPv6 跳过）、`GIT_SSH_COMMAND`（Windows 用 Git for Windows 的 connect.exe，找不到则阻断；mac/Linux 用 `nc -X connect`，PATH 上没有 nc 则阻断；用户已设则不动）。agy/codex/pi/dsh 等 env 构造都经 `cleanEnv`。
   - 全局 dispatcher `proxy/dispatcher.ts`：依赖 npm `undici`（~7.29，与 Node 24 内置 undici 主版本一致），代理首次生效时 `setGlobalDispatcher(CosyeeDispatcher)`，白名单直连、其余走网关；有测试证明内置 `fetch` 经过它。

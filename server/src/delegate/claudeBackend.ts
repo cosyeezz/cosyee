@@ -26,7 +26,7 @@ import {
 } from '@cosyee/shared';
 import { type ApiConfig, readApiConfig } from '../accounts/api-config.js';
 import { DEFAULT_ID } from '../accounts/index.js';
-import { apiFlagEnv, claudeEnv, credStorageDirFor, findClaude, killTree, removePrivateSettings, spawnSpec, writePrivateSettings } from '../claude/bin.js';
+import { apiFlagEnv, claudeEnv, credStorageDirFor, findClaude, killTree, removePrivateSettings, spawnSpec, writePrivateSettings, watchProxyChild } from '../claude/bin.js';
 import { formatSpawnCmd, recordChild } from '../childRegistry.js';
 import { recordClaudeRateLimitEvent } from '../ledger/collect/claudeSnapshots.js';
 import { type Json, LineSplitter, parseLine } from '../transcript.js';
@@ -1081,6 +1081,7 @@ export class ClaudeBackend implements DelegateBackend {
         return;
       }
 
+      watchProxyChild(proc);
       activeTracked = true;
       this.activeByAccount.set(account.id, (this.activeByAccount.get(account.id) ?? 0) + 1);
       this.addAborter(account.id, onAbort);
@@ -1469,6 +1470,7 @@ export class ClaudeBackend implements DelegateBackend {
         return;
       }
 
+      watchProxyChild(proc);
       activeTracked = true;
       this.activeByAccount.set(account.id, (this.activeByAccount.get(account.id) ?? 0) + 1);
       this.addAborter(account.id, onAbort);

@@ -67,7 +67,7 @@ import { accountCandidates, delegateAvailability, fallbackRoute, nextChainGroup,
 import { baseClaudeHome } from '../paths.js';
 import { scheduler } from '../scheduler/index.js';
 import { formatSpawnCmd, recordChild } from '../childRegistry.js';
-import { apiFlagEnv, claudeEnv, killTree, killTreeSync, removePrivateSettings, resolveClaude, spawnSpec, writePrivateSettings } from './bin.js';
+import { apiFlagEnv, claudeEnv, killTree, killTreeSync, removePrivateSettings, resolveClaude, spawnSpec, writePrivateSettings, watchProxyChild } from './bin.js';
 import type { CompactAdvisor } from './compactAdvisor.js';
 import { cleanCompactFocus, precompactChecklist } from './compactChecklist.js';
 import { ControlTracker } from './control.js';
@@ -1325,7 +1325,7 @@ export class Runner implements MainEngine {
     this.syncDelegateHold(baseDeny);
     const deny = this.withSubagentDeny(baseDeny, startMode);
     const withDeny = deny.length ? { ...flags, permissions: { ...perms, deny } } : flags;
-    // API / Kiro 账号：把 API 变量写进 --settings 的 env，压过共享 settings.json 里的同名变量（含密钥，走私有文件）
+    // API 凭证和当前网关通过私有 --settings 覆盖共享 settings.json 里的同名变量。
     const apiEnv = apiFlagEnv(this.accountDir);
     const settings = apiEnv ? { ...withDeny, env: { ...((withDeny.env as Record<string, unknown> | undefined) ?? {}), ...apiEnv } } : withDeny;
     removePrivateSettings(this.settingsFile);
@@ -1363,6 +1363,7 @@ export class Runner implements MainEngine {
       windowsHide: true,
       windowsVerbatimArguments: spec.verbatim,
     });
+    watchProxyChild(proc, () => this.killSync());
     if (proc.pid) recordChild(proc.pid, 'claude-main', formatSpawnCmd(spec.command, spec.args));
     this.proc = proc;
     this._startProfileId = startProfileId;

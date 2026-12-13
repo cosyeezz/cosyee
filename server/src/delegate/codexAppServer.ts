@@ -8,7 +8,7 @@ import { EMPTY_DELEGATE_TUNING, contextWindowOf, tunedDenyList, type DelegateMod
 import { BROWSER_CALLER_ENV, browserCallerOf, newProcessCaller, releaseBrowserCallerId } from '../browser/caller.js';
 import { codexAccountArgs, codexAccountEnv, ensureCodexHome } from '../accounts/codex-env.js';
 import { DEFAULT_ID } from '../accounts/index.js';
-import { killTree, killTreeSync, spawnSpec } from '../claude/bin.js';
+import { killTree, killTreeSync, spawnSpec, watchProxyChild } from '../claude/bin.js';
 import { formatSpawnCmd, recordChild } from '../childRegistry.js';
 import { codexMcpConfig } from './mcpSync.js';
 import { codexDefaultAccountHome } from '../paths.js';
@@ -497,6 +497,7 @@ export class CodexProc {
       onNotification: (method, params) => this.onNotification(method, params),
       onServerRequest: (method, params) => this.onServerRequest(method, params),
     });
+    watchProxyChild(proc, () => this.shutdown(new Error('代理策略已变化，请重新发送'), { sync: true, unexpected: true }));
     proc.stdout?.on('data', (d: Buffer | string) => this.conn.feed(d));
     proc.stdout?.on('end', () => this.conn.end());
     proc.stderr?.on('data', (d: Buffer | string) => this.conn.feedStderr(d));

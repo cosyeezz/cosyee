@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { EFFORTS } from '@cosyee/shared';
 import type { Effort, LedgerAccountKind, TranslateRoute } from '@cosyee/shared';
 import { readApiConfig } from '../accounts/api-config.js';
-import { apiFlagEnv, claudeEnv, credStorageDirFor, killTree, removePrivateSettings, spawnSpec, writePrivateSettings } from '../claude/bin.js';
+import { apiFlagEnv, claudeEnv, credStorageDirFor, killTree, removePrivateSettings, spawnSpec, writePrivateSettings, watchProxyChild } from '../claude/bin.js';
 import { formatSpawnCmd, recordChild } from '../childRegistry.js';
 import { kiroModelCheck } from '../delegate/claudeBackend.js';
 import { ClaudeUsageAdapter } from '../delegate/usage/claudeUsage.js';
@@ -103,6 +103,7 @@ export function createClaudeRunner(deps: ClaudeTranslateDeps, route: TranslateRo
     removePrivateSettings(settingsFile);
     throw new Error(`无法启动 Claude：${e instanceof Error ? e.message : String(e)}`);
   }
+  watchProxyChild(proc);
   if (proc.pid) recordChild(proc.pid, 'claude-delegate', formatSpawnCmd(spec.command, spec.args));
   let stderrTail = '';
   let exitReason: string | null = null;

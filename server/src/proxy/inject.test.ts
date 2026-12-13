@@ -1,10 +1,13 @@
 // 注入点：子进程环境、CDP 覆盖同步
-import { afterEach, describe, expect, it } from 'vitest';
+import { ChildProcess, spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DEFAULT_DIRECT_CIDRS, DEFAULT_DIRECT_DOMAINS } from '@cosyee/shared';
 import { childExtraEnv, cidrToJavaHosts, gitSshCommand, javaNonProxyHosts, resetProxyEnvForTest } from './env.js';
 import { NONE_APPLIED, cdpOverrides, syncCdpOverrides } from './chrome.js';
 import { resetProxyRuntimeForTest, setProxyRuntime, type ProxyRuntime } from './runtime.js';
-import { cleanEnv } from '../claude/bin.js';
+import { apiFlagEnv, cleanEnv, watchProxyChild } from '../claude/bin.js';
+import { codexAccountEnv } from '../accounts/codex-env.js';
 
 const rt = (over: Partial<ProxyRuntime> = {}): ProxyRuntime => ({
   mode: 'custom',
@@ -20,6 +23,50 @@ const OFF = rt({ mode: 'off', gatewayPort: null, exit: null });
 afterEach(() => {
   resetProxyEnvForTest();
   resetProxyRuntimeForTest();
+});
+
+describe('受管 CLI 的代理切换', () => {
+  it('开启时回收已启动的旧进程，即使网关启动失败也不留直连进程', async () => {
+    setProxyRuntime(OFF);
+    const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 10000)'], { windowsHide: true });
+    try {
+      await once(child, 'spawn');
+      const closed = once(child, 'close');
+      watchProxyChild(child);
+      setProxyRuntime(rt({ gatewayPort: null, gatewayError: 'listen failed' }));
+      await closed;
+      expect(codexAccountEnv(null, { HTTPS_PROXY: 'http://old' }).HTTPS_PROXY).toBe('http://127.0.0.1:1');
+      expect(apiFlagEnv(null)?.HTTPS_PROXY).toBe('http://127.0.0.1:1');
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill();
+    }
+  });
+
+  it('放宽直连、更新出口不打断；收紧直连、换端口只回收一次，已退出的进程不再处理', () => {
+    setProxyRuntime(rt({ directDomains: ['inside.test'] }));
+    const watch = () => {
+      const proc = Object.assign(new ChildProcess(), { pid: 12345 });
+      const stop = vi.fn();
+      watchProxyChild(proc, stop);
+      return { proc, stop };
+    };
+    const a = watch();
+    const b = watch();
+    b.proc.emit('exit', 0);
+    setProxyRuntime({ exit: null, directDomains: ['inside.test', 'added.test'] });
+    expect(a.stop).not.toHaveBeenCalled();
+    setProxyRuntime({ directDomains: [] });
+    expect(a.stop).toHaveBeenCalledOnce();
+    const c = watch();
+    setProxyRuntime({ gatewayPort: 18181 });
+    expect(c.stop).toHaveBeenCalledOnce();
+    expect(a.stop).toHaveBeenCalledOnce();
+    expect(b.stop).not.toHaveBeenCalled();
+    const cli = codexAccountEnv(null, { https_proxy: 'http://old', no_proxy: '*' });
+    expect(cli.https_proxy).toBe('http://127.0.0.1:18181');
+    expect(cli.NO_PROXY).not.toContain('*');
+    expect(apiFlagEnv(null)).toMatchObject({ HTTPS_PROXY: cli.HTTPS_PROXY, no_proxy: cli.NO_PROXY });
+  });
 });
 
 describe('childExtraEnv', () => {

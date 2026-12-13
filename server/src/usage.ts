@@ -11,7 +11,9 @@ import { execFile, spawn } from 'node:child_process';
 import os from 'node:os';
 import type { UsageInfo, UsageLimit, UsageSeverity } from '@cosyee/shared';
 import { LineSplitter } from './transcript.js';
-import { claudeEnv, resolveClaude, spawnSpec } from './claude/bin.js';
+import { claudeEnv, resolveClaude, spawnSpec, watchProxyChild } from './claude/bin.js';
+import { proxyEnvValues } from './proxy/env.js';
+import { getProxyRuntime } from './proxy/runtime.js';
 import { isObj, toEpochMs, utilizationToPercent } from './ledger/collect/common.js';
 
 type Json = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
@@ -79,6 +81,8 @@ export function parseUsage(r: Json | null | undefined, at = Date.now()): UsageIn
 export function fetchUsage(dir?: string | null): Promise<UsageInfo | null> {
   return new Promise((resolve) => {
     const args = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--no-session-persistence'];
+    const proxy = proxyEnvValues(getProxyRuntime());
+    if (proxy) args.push('--settings', JSON.stringify({ env: proxy }));
     const spec = spawnSpec(resolveClaude(), args);
     let done = false;
     const finish = (v: UsageInfo | null) => {
@@ -102,6 +106,7 @@ export function fetchUsage(dir?: string | null): Promise<UsageInfo | null> {
       resolve(null);
       return;
     }
+    watchProxyChild(proc);
     const timer = setTimeout(() => finish(null), TIMEOUT);
     const splitter = new LineSplitter();
     proc.stdout!.on('data', (d: Buffer) => {

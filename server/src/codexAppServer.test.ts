@@ -10,6 +10,7 @@ import { setBrowserCallerReleaser } from './browser/caller.js';
 import { BackendError } from './delegate/backend.js';
 import { CodexBackend, DELEGATE_FEATURE_ARGS, type CodexAccountRef, type CodexAccountSource, CodexPool, type CodexPoolOptions, type CodexRunOptions } from './delegate/codexAppServer.js';
 import { codexDefaultAccountHome } from './paths.js';
+import { resetProxyRuntimeForTest, setProxyRuntime } from './proxy/runtime.js';
 
 type Json = Record<string, any>;
 type Reply = { result: Json } | { error: Json } | 'none' | undefined;
@@ -135,6 +136,22 @@ async function until(cond: () => boolean, ms = 2000) {
   }
 }
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+it('启用代理后旧 Codex 不再进池，下一轮使用当前网关', async () => {
+  const { pool, children, kill } = h();
+  try {
+    await pool.run(runOpts());
+    expect(children[0]!.env.HTTPS_PROXY).toBeUndefined();
+    setProxyRuntime({ mode: 'kernel', gatewayPort: 18080 });
+    expect(kill).toHaveBeenCalledWith(children[0]!.pid);
+    await pool.run(runOpts());
+    expect(children).toHaveLength(2);
+    expect(children[1]!.env.HTTPS_PROXY).toBe('http://127.0.0.1:18080');
+    expect(children[1]!.env.http_proxy).toBe('http://127.0.0.1:18080');
+  } finally {
+    resetProxyRuntimeForTest();
+  }
+});
 
 describe('CodexPool 文本模式', () => {
   const initialized = { result: { userAgent: 'cosyee/0.175.0 (test)' } };

@@ -173,6 +173,7 @@ export class ProxyService {
     this.store.save(next);
     this.settings = next;
     this.matcher = this.buildMatcher();
+    this.gateway?.revokeDisallowedDirect();
     if (this.settings.mode !== 'off') await this.activate();
     else {
       this.gatewayError = undefined;

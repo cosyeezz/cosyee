@@ -1,11 +1,12 @@
 // 定位 claude 可执行文件、构造干净的环境变量、生成 spawn 参数。
-import { spawn, spawnSync } from 'node:child_process';
+import { ChildProcess, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { applyApiEnv, apiSettingsEnv, readEffectiveApiConfig, stripApiEnv } from '../accounts/api-config.js';
 import { activeConfigDir, cosyeeHome } from '../paths.js';
-import { withProxyChildEnv } from '../proxy/env.js';
+import { proxyEnvValues, withProxyChildEnv } from '../proxy/env.js';
+import { getProxyRuntime, onProxyRuntimeChange } from '../proxy/runtime.js';
 
 const isWin = process.platform === 'win32';
 
@@ -97,12 +98,38 @@ export function claudeEnv(
 }
 
 /**
- * API / Kiro 账号启动 claude 时要放进 --settings 的 env（见 apiSettingsEnv，含密钥）；其它账号返回 null。
+ * --settings 的 env 优先于共享 settings.json。代理开启时所有账号都要带上网关及直连范围。
  * 在 claudeEnv(dir) 之后调用：Kiro 账号那时已完成端口同步。
  */
 export function apiFlagEnv(dir: string | null | undefined): Record<string, string> | null {
   const api = readEffectiveApiConfig(dir);
-  return api ? apiSettingsEnv(api) : null;
+  const proxy = proxyEnvValues(getProxyRuntime());
+  return api || proxy ? { ...(api && apiSettingsEnv(api)), ...proxy } : null;
+}
+
+/** 已启动的 CLI 及其 Bash 子进程无法热更新环境。只在旧环境可能绕过新策略或网关换端口时回收。 */
+export function watchProxyChild(proc: ChildProcess, stop?: () => void): void {
+  const pid = proc.pid;
+  if (!pid) return;
+  const initial = getProxyRuntime();
+  const unsubscribe = onProxyRuntimeChange(next => {
+    if (next.mode === 'off') return;
+    if (initial.mode !== 'off' && initial.gatewayPort === next.gatewayPort &&
+        initial.directDomains.every(d => next.directDomains.includes(d)) &&
+        initial.directCidrs.every(c => next.directCidrs.includes(c))) return;
+    unsubscribe();
+    if (proc.exitCode != null || proc.signalCode != null) return;
+    console.info(`[proxy] 代理策略变化，回收旧环境进程 pid=${pid}`);
+    try {
+      if (stop) stop();
+      else killTreeSync(pid);
+    } finally {
+      // taskkill 失败时仍用 Node 持有的进程句柄终止 CLI，不按旧 PID 再找进程。
+      if (process.platform === 'win32' && proc instanceof ChildProcess && proc.spawnfile) proc.kill('SIGKILL');
+    }
+  });
+  proc.once('exit', unsubscribe);
+  proc.once('close', unsubscribe);
 }
 
 function runDir(): string {

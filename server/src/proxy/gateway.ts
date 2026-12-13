@@ -53,6 +53,7 @@ export class ProxyGateway {
   private server: http.Server | null = null;
   private readonly sockets = new Set<net.Socket>();
   private readonly direct = new Map<net.Socket, DirectSocketInfo>();
+  private readonly pendingDirect = new Map<AbortController, string>();
   private boundPort: number | null = null;
 
   constructor(private readonly deps: GatewayDeps) {}
@@ -68,6 +69,21 @@ export class ProxyGateway {
   /** 当前登记的合法直连 socket（供泄露监控排除） */
   directSockets(): DirectSocketInfo[] {
     return [...this.direct.values()];
+  }
+
+  /** 重新开启代理或移除直连项后，旧 CONNECT 隧道也必须服从新策略。 */
+  revokeDisallowedDirect(): void {
+    const { mode, matcher } = this.deps.route();
+    if (mode === 'off') return;
+    for (const [controller, host] of this.pendingDirect) {
+      if (!matcher.match(host)) controller.abort();
+    }
+    for (const [sock, info] of this.direct) {
+      if (!matcher.match(info.host)) {
+        this.direct.delete(sock);
+        sock.destroy();
+      }
+    }
   }
 
   /** 监听 127.0.0.1:port（0 = 随机）；端口被占用时抛 EADDRINUSE */
@@ -108,6 +124,7 @@ export class ProxyGateway {
     this.boundPort = null;
     if (!s) return;
     for (const sock of this.sockets) sock.destroy();
+    for (const controller of this.pendingDirect.keys()) controller.abort();
     for (const sock of this.direct.keys()) sock.destroy();
     this.direct.clear();
     await new Promise<void>((r) => s.close(() => r()));
@@ -126,7 +143,18 @@ export class ProxyGateway {
     const d = this.decide(host);
     if ('error' in d) throw new Error(d.error);
     if ('direct' in d) {
-      const sock = await (this.deps.connectDirect ?? connectDirect)(host, port);
+      const controller = new AbortController();
+      this.pendingDirect.set(controller, host);
+      let sock: net.Socket;
+      try {
+        sock = await (this.deps.connectDirect ?? connectDirect)(host, port, undefined, controller.signal);
+      } finally {
+        this.pendingDirect.delete(controller);
+      }
+      if (controller.signal.aborted) {
+        sock.destroy();
+        throw new Error('直连已取消');
+      }
       const info: DirectSocketInfo = {
         localAddress: sock.localAddress ?? '',
         localPort: sock.localPort ?? 0,

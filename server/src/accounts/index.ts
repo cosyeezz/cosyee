@@ -11,7 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { AccountDedupeResult, AccountEntry, AccountKiroInfo, AccountLastTest, AccountList, AccountLogin, AccountModelMapInfo, AccountTestResult, ApiAuthType, ApiModelListing, ApiModelMap, ModelMapOptions, ResetProbeStatus, UsageInfo } from '@cosyee/shared';
 import { nameFromOauth, planLabel, readClaudeJson, readClaudeJsonAsync } from '../account.js';
-import { apiFlagEnv, claudeEnv, findClaude, removePrivateSettings, resolveClaude, spawnSpec, writePrivateSettings } from '../claude/bin.js';
+import { apiFlagEnv, claudeEnv, findClaude, removePrivateSettings, resolveClaude, spawnSpec, writePrivateSettings, watchProxyChild } from '../claude/bin.js';
 import { fetchCliModels, type FetchedModels } from '../cliModels.js';
 import { accountsRoot, baseClaudeHome, claudeJsonPath, pathKey, setActiveConfigDir } from '../paths.js';
 import { LineSplitter, parseLine } from '../transcript.js';
@@ -1616,6 +1616,7 @@ export class Accounts {
       if (!target) this.discardDir(dir);
       throw new HttpError(500, `无法启动 claude：${e instanceof Error ? e.message : String(e)}`);
     }
+    watchProxyChild(proc);
     job.proc = proc;
     this.login = job;
     const onData = (d: Buffer) => {
@@ -1872,6 +1873,7 @@ export class Accounts {
         error: `无法启动 Claude：${e instanceof Error ? e.message : String(e)}`,
       };
     }
+    watchProxyChild(proc);
     this.activeTests.add(proc);
 
     const res = await new Promise<AccountTestResult>((resolve) => {

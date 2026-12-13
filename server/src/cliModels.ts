@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { EFFORTS, type CliModel, type CliModelList, type Effort } from '@cosyee/shared';
 import { LineSplitter } from './transcript.js';
-import { apiFlagEnv, claudeEnv, removePrivateSettings, resolveClaude, spawnSpec, writePrivateSettings } from './claude/bin.js';
+import { apiFlagEnv, claudeEnv, removePrivateSettings, resolveClaude, spawnSpec, writePrivateSettings, watchProxyChild } from './claude/bin.js';
 
 type Json = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
 
@@ -109,6 +109,7 @@ export function fetchCliModels(dir?: string | null): Promise<FetchedModels | nul
       resolve(null);
       return;
     }
+    watchProxyChild(proc);
     const timer = setTimeout(() => finish(null), TIMEOUT);
     const splitter = new LineSplitter();
     proc.stdout!.on('data', (d: Buffer) => {

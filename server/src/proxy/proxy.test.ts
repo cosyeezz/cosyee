@@ -1,4 +1,5 @@
 import http from 'node:http';
+import { once } from 'node:events';
 import WebSocket from 'ws';
 import { speechAgent } from '../speech/speechAgent.js';
 import net from 'node:net';
@@ -136,6 +137,28 @@ describe('网关', () => {
     const r = await viaGateway(`http://127.0.0.1:${orgPort}/b`);
     expect(await r.text()).toBe('origin-ok');
     expect(up.seen).toHaveLength(0);
+  });
+
+  it('启用时关闭旧直连隧道，保留允许的连接，上游故障后目标没有收到回退请求', async () => {
+    route = { mode: 'off', matcher, upstream: null };
+    const client = net.connect(gw.port!, '127.0.0.1');
+    try {
+      client.write(`CONNECT 127.0.0.1:${orgPort} HTTP/1.1\r\nHost: x\r\n\r\n`);
+      const [reply] = await once(client, 'data');
+      expect(String(reply)).toContain('200 Connection Established');
+      route = { mode: 'system', matcher, upstream: null };
+      gw.revokeDisallowedDirect();
+      expect(gw.directSockets()).toHaveLength(1);
+      route.matcher = createDirectMatcher([], []);
+      const closed = once(client, 'close');
+      gw.revokeDisallowedDirect();
+      await closed;
+      expect(gw.directSockets()).toHaveLength(0);
+      await expect(viaGateway(`http://127.0.0.1:${orgPort}/blocked`)).rejects.toThrow();
+      expect(org.hits).toEqual([]);
+    } finally {
+      client.destroy();
+    }
   });
 
   it('用户名 direct 仍经上游', async () => {
