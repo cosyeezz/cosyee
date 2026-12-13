@@ -16,6 +16,7 @@ type ModelRoute = Pick<SubagentRoute, 'backend' | 'group' | 'model' | 'effort'>;
 
 export interface RoutePickerProps extends ReturnType<typeof useRouteModelSources> {
   prefix: string;
+  autoLabel?: string;
   route: ModelRoute | null;
   disabled: boolean;
   filterBackend?: (b: DelegateBackendId) => boolean;
@@ -24,6 +25,7 @@ export interface RoutePickerProps extends ReturnType<typeof useRouteModelSources
 
 export function ModelRoutePicker({
   filterBackend,
+  autoLabel,
   prefix,
   route,
   disabled,
@@ -49,8 +51,8 @@ export function ModelRoutePicker({
   const groupItems: MenuEntry[] = [
     {
       key: 'auto',
-      label: '自动（Haiku，省额度）',
-      note: '自动选用可用的 Claude / API / Kiro 账号与 Haiku，不开思考',
+      label: autoLabel ?? '自动（Haiku，省额度）',
+      note: autoLabel ? undefined : '自动选用可用的 Claude / API / Kiro 账号与 Haiku，不开思考',
       checked: route === null,
       onSelect: () => {
         if (route !== null) onChange(null);
@@ -94,7 +96,7 @@ export function ModelRoutePicker({
   }) ?? [];
   const effortLabel = controls ? (route?.effort ? controls.effortText : backend === 'claude' ? '不思考' : '最低') : '';
 
-  const groupLabel = route ? groupMeta(route.group).label : '自动（Haiku，省额度）';
+  const groupLabel = route ? groupMeta(route.group).label : autoLabel ?? '自动（Haiku，省额度）';
   const groupIcon = route ? <BrandIcon kind={brandOf(route.group)} size={14} /> : undefined;
 
   return (

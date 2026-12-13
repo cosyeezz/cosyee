@@ -30,7 +30,9 @@ it('仅图片允许超过 1 MB，并返回前端可识别的路线错误', async
   expect(text.writeHead.mock.calls[0]![0]).toBe(413);
   const photo = request({ image: { mimeType: 'image/png', data }, source: 'photo' });
   expect(await photo.run()).toBe(true);
-  expect(JSON.parse(photo.end.mock.calls[0]![0]).code).toBe('image_route_unsupported');
+  expect(JSON.parse(photo.end.mock.calls[0]![0])).toMatchObject({
+    code: 'image_route_unsupported', error: '没有可用的 Pi 账号，请先在设置里添加并登录 Pi',
+  });
   const huge = request({ image: { mimeType: 'image/png', data: data.repeat(12) }, source: 'photo' });
   await huge.run();
   expect(huge.writeHead.mock.calls[0]![0]).toBe(413);

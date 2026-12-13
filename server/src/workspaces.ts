@@ -654,6 +654,12 @@ export function sanitizeVaultSettings(v: unknown, base = DEFAULT_VAULT_SETTINGS)
     const config = v.ai[key];
     if (!isPlainObj(config)) continue;
     if (typeof config.enabled === 'boolean') out.ai[key].enabled = config.enabled;
+    if (key === 'organize' && config.imageRoute !== undefined) {
+      const r = isPlainObj(config.imageRoute) && config.imageRoute.backend === 'pi'
+        ? sanitizeRoute(config.imageRoute, { noFallbacks: true }) : null;
+      out.ai.organize.imageRoute = r
+        ? { backend: r.backend, group: r.group, model: r.model, effort: r.effort } : null;
+    }
     if (config.route !== undefined) {
       const r = sanitizeRoute(config.route, { noFallbacks: true });
       out.ai[key].route = r ? { backend: r.backend, group: r.group, model: r.model, effort: r.effort } : null;

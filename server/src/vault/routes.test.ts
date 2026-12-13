@@ -190,16 +190,20 @@ describe('vault/routes (真实 HTTP 鉴权与接口)', () => {
     const route = { backend: 'claude', group: 'claude', model: null, effort: null } as const;
     const settings = store.setVaultSettings({ ai: { organize: { route } } });
     settings.ai.organize.route = null;
+    const imageRoute = { backend: 'pi', group: 'pi', model: null, effort: null } as const;
+    store.setVaultSettings({ ai: { organize: { enabled: false } } });
+    store.setVaultSettings({ ai: { organize: { imageRoute } } });
     await store.idle();
     const loaded = new StateStore(file);
-    expect(loaded.getVaultSettings().ai.organize.route).toEqual(route);
+    expect(loaded.getVaultSettings().ai.organize).toEqual({ enabled: false, route, imageRoute });
+    expect(loaded.setVaultSettings({ ai: { organize: { imageRoute: route } } }).ai.organize.imageRoute).toBeNull();
     expect(loaded.setVaultSettings({ ai: { organize: { route: null } } }).ai.organize.route).toBeNull();
     await loaded.idle();
   });
 
   it('设置按功能局部更新', async () => {
     const { call } = await startServer();
-    const ai = { organize: { enabled: false, route: null }, search: { enabled: true, route: null } };
+    const ai = { organize: { enabled: false, route: null, imageRoute: null }, search: { enabled: true, route: null } };
     const res = await call('POST', '/api/vault/settings', { body: { ai: { organize: { enabled: false } } } });
     expect(res.json).toEqual({ ai });
     expect((await call('GET', '/api/vault/settings')).json).toEqual({ ai });

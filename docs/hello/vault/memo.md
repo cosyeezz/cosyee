@@ -22,7 +22,7 @@ paths:
 
 - **面板**（`web/src/ui/vault/memo/VaultPanel.tsx`，工具箱 id `vault`，MainApp 懒加载）：三个标签「验证码 / 账号 / 随笔」，验证码标签嵌入 `TwoFactorPanel embedded`；左列表右详情，窄屏切换。本地搜索防抖 220ms（服务端拼音全拼/首字母匹配），AI 搜索回车提交。`focusItemId` 变化时切到对应标签并选中（会话卡片点开用）。
 - **新建与整理**（`MemoComposer.tsx` → `MemoEditForm.tsx` draft）：原文先在服务端按关键词把密码换成 `⟦秘密N⟧`（对照表按 draftId 存内存 10 分钟），模型只见占位符；预览里槽位显示「已在本地识别」，确认后 `commitDraft` 由服务端还原明文写入 `secrets` / 敏感自定义字段。拍照整理固定走 Pi，原图另存加密附件（`u.photo`，≤8 MiB）。
-- **模型配置**（`VaultSettingsView.tsx`）：整理、搜索各一组 enabled + route，照邮件；route 为 null 自动选 haiku。共享选择器 `ModelRoutePicker` / `useRouteModelSources`（MailSettings 也用它）。
+- **模型配置**（`VaultSettingsView.tsx`）：整理、搜索各一组 enabled + route，照邮件；文字整理和搜索的 route 为 null 时自动选 Haiku。拍照独立使用 `organize.imageRoute`，为 null 时优先选默认 Pi 账号及其默认模型，再按可用账号顺序选择。Pi 模型列表没有图片能力字段，只能保证走 Pi 路线。共享选择器 `ModelRoutePicker` / `useRouteModelSources`（MailSettings 也用它）。
 - **主密码解锁**：令牌只存页面内存（`web/src/core/vault/unlockToken.ts`），`api.ts` 对 `/api/2fa/`、`/api/vault/`、`/api/mail/accounts/` 自动带 `x-cosyee-vault-unlock`；遇 403 `code:'vault_locked'`（`isVaultLockedError`）弹 `UnlockDialog` 后重试。2FA 面板同样生效；AI 走的 `/api/2fa/agent` 不受影响。
 - **会话卡片**（`server/src/vault/cards.ts` 落盘 `vault-cards/<sessionId>.json`，WS `{t:'vault_cards'}` 推完整快照）：`item` 卡（saved/found/updated）点开面板定位；`secret` 卡由 `vault_request_secret` 生成，用户在卡里填值 → `POST /api/vault/secret-requests/:cardId/reply?sessionId=`（需界面会话 + 解锁），工具只收到 ok/cancelled。agy 引擎即时返回 pending，结果下一轮注入。前端 `web/src/core/vaultCards.ts` 存快照，按回合归组复用 `groupBrowserCards`。
 

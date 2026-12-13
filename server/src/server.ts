@@ -1508,6 +1508,9 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   manager.attachVault(vault);
   const vaultAi = new VaultAi({
     service: vault, getConfig: kind => vault.getSettings().ai[kind],
+    imageRoute: () => accountCandidates('pi', { model: null }).length
+      ? { route: { backend: 'pi', group: 'pi', model: null, effort: null } }
+      : { route: null, reason: '没有可用的 Pi 账号（未安装或未登录）' },
     claudeDeps: claudeOneShotDeps, factory: makeTextFactory(acpMail), quota: delegateQuota,
   });
   const scheduleDb = new SqliteSchedulerPersist(path.join(dataHome(), 'scheduler.sqlite'));

@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { NoTranslateAccountError } from '../translate/engine.js';
 import { maskSecrets, VaultAi, type VaultAiDeps } from './ai.js';
 import { VaultDb, type VaultItemView } from './db.js';
 import { generateDataKey } from './crypto.js';
@@ -86,6 +87,35 @@ it('草稿满十分钟不能保存', async () => {
   expect(putItem).not.toHaveBeenCalled();
 });
 
+it('文字选 Claude 时拍照仍自动走 Pi，显式图片路线优先', async () => {
+  const route = { backend: 'claude', group: 'claude', model: null, effort: null } as const;
+  const auto = vi.fn(() => ({ route: pi }));
+  const runModel = vi.fn(async () => '{"title":"photo"}');
+  for (const imageRoute of [null, { ...pi, model: 'custom' }]) {
+    const { ai } = setup({ getConfig: () => ({ enabled: true, route, imageRoute }), imageRoute: auto, runModel });
+    await ai.organize({ image, source: 'photo' });
+    expect(runModel).toHaveBeenLastCalledWith(expect.any(String), expect.any(String), expect.any(AbortSignal), imageRoute ?? pi, [image]);
+  }
+  expect(auto).toHaveBeenCalledTimes(1);
+});
+
+it('禁用优先于图片选路，无账号时返回原因', async () => {
+  const reason = '没有可用的 Pi 账号';
+  const imageRoute = vi.fn(() => ({ route: null, reason }));
+  const photo = { image, source: 'photo' } as const;
+  const disabled = setup({ getConfig: () => ({ enabled: false, route: null }), imageRoute });
+  await expect(disabled.ai.organize(photo)).rejects.toMatchObject({ code: 'organize_disabled' });
+  expect(imageRoute).not.toHaveBeenCalled();
+  await expect(setup({ imageRoute }).ai.organize(photo)).rejects.toMatchObject({ code: 'image_route_unsupported', message: reason });
+});
+
+it.each([new NoTranslateAccountError('未登录'), new Error('未安装 Pi')])('Pi 启动失败保留原因 %s', async error => {
+  const { ai } = setup({ imageRoute: () => ({ route: pi }), runModel: undefined, factory: { create() { throw error; } } });
+  await expect(ai.organize({ image, source: 'photo' })).rejects.toMatchObject({
+    code: 'image_route_unsupported', message: error.message,
+  });
+});
+
 it('图片仅走 Pi，预览去除重复出现的图片秘密', async () => {
   const photo = { image, source: 'photo' } as const;
   await expect(setup().ai.organize(photo)).rejects.toMatchObject({ code: 'image_route_unsupported' });
@@ -93,7 +123,7 @@ it('图片仅走 Pi，预览去除重复出现的图片秘密', async () => {
     title: 'picpass', note: 'picpass mytoken', tags: ['mytoken'], params: { 'login.username': 'picpass' },
     secrets: { 'login.password': 'picpass' }, extras: [{ name: 'token', value: 'mytoken' }],
   }));
-  const { ai, putItem } = setup({ getConfig: () => ({ enabled: true, route: pi }), runModel });
+  const { ai, putItem } = setup({ imageRoute: () => ({ route: pi }), runModel });
   const draft = await ai.organize(photo);
   expect(runModel).toHaveBeenCalledWith(expect.any(String), expect.any(String), expect.any(AbortSignal), pi, [image]);
   expect(JSON.stringify(draft)).not.toMatch(/picpass|mytoken/);

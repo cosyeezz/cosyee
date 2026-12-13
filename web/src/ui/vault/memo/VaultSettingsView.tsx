@@ -23,7 +23,7 @@ const AI_COPY: Record<AiKind, { title: string; label: string; prefix: string; hi
     title: '整理模型',
     label: '用模型整理手动录入',
     prefix: '整理',
-    hint: '新建时把原文整理成标题、标签和字段。密码类内容先在本机换成占位符再发给模型；拍照整理需要能看图的模型。',
+    hint: '新建时把原文整理成标题、标签和字段。密码类内容先在本机换成占位符再发给模型；拍照整理固定用 Pi。图片整理选自动时使用默认 Pi 账号的默认模型，请确认模型支持图片。',
   },
   search: {
     title: '搜索模型',
@@ -117,6 +117,17 @@ export function VaultSettingsView({ client, settings, onSettings, onBack, onOpen
                 {...sources}
                 onChange={(route) => void save(`${kind}-route`, { ai: { [kind]: { route } } })}
               />
+              {kind === 'organize' && (
+                <ModelRoutePicker
+                  prefix="图片整理"
+                  route={cfg.imageRoute ?? null}
+                  disabled={!cfg.enabled || busy === 'organize-image-route'}
+                  {...sources}
+                  filterBackend={(backend) => backend === 'pi'}
+                  autoLabel="自动（Pi 默认账号）"
+                  onChange={(route) => void save('organize-image-route', { ai: { organize: { imageRoute: route } } })}
+                />
+              )}
               <p className="cz-vault-settings__desc">{copy.hint}</p>
             </section>
           );

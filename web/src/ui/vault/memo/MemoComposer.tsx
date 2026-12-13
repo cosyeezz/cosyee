@@ -85,7 +85,8 @@ export function MemoComposer({
       );
       setDraft(d);
     } catch (e) {
-      setError(`整理失败：${errText(e)}。可以改用「直接保存」。`);
+      const message = errText(e);
+      setError(`整理失败：${message}${message.includes('直接保存') ? '' : '。可以改用「直接保存」。'}`);
     } finally {
       setBusy(null);
     }

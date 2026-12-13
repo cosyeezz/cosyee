@@ -98,6 +98,8 @@ export type VaultAiRoute = Pick<SubagentRoute, 'backend' | 'group' | 'model' | '
 export interface VaultAiConfig {
   enabled: boolean;
   route: VaultAiRoute | null;
+  /** 仅整理使用，null 自动选择 Pi。 */
+  imageRoute?: VaultAiRoute | null;
 }
 
 export interface VaultSettings {
@@ -110,7 +112,7 @@ export interface VaultSettingsPatch {
 
 export const DEFAULT_VAULT_SETTINGS: VaultSettings = {
   ai: {
-    organize: { enabled: true, route: null },
+    organize: { enabled: true, route: null, imageRoute: null },
     search: { enabled: true, route: null },
   },
 };
