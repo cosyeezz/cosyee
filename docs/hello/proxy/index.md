@@ -8,11 +8,13 @@ paths:
   - server/src/mail/imap.ts
   - server/src/video/service.ts
   - server/src/components/proxyKernel.ts
+  - client/src-tauri/src/via_server.rs
+  - client/src-tauri/src/updater.rs
 ---
 
 ## 概要
 
-服务端内置代理（P1：网关 + 注入；P2：mihomo / Xray 内核与订阅；泄露监控 P3 未做）。核心是本地网关作为服务端全部出网流量的唯一出口，fail-closed，不开全局 TUN。
+服务端内置代理（P1：网关 + 注入；P2：mihomo / Xray 内核与订阅；P3：进程树直连泄露监控与自检；P4：客户端经服务端代下载）。核心是本地网关作为服务端全部出网流量的唯一出口，fail-closed，不开全局 TUN。
 
 - 设置：`~/.cosyee/proxy/settings.json`（`proxy/settings.ts`），`mode: off|kernel|system|custom`，`gatewayPort` 首次分配后持久化，被占用时换端口并在状态里标 `portChanged`。
 - 网关 `proxy/gateway.ts`：`127.0.0.1:<port>` HTTP 正向代理（absolute-form + CONNECT）。路由顺序：mode=off 全部直连 → `Proxy-Authorization` 用户名 `direct`（`http://direct@127.0.0.1:<port>`，标记直连）→ 白名单（`DEFAULT_DIRECT_CIDRS/DOMAINS` + 用户）→ 上游；上游不可达返回 502「Cosyee 代理不可达」。直连 socket 登记在 `directSockets()`，供 P3 监控排除。
@@ -26,6 +28,14 @@ paths:
   - `secrets.ts` 订阅链接与正文（含节点密码 / UUID）是敏感数据：vault 启用时存 vault 条目 `proxy-sub-<id>`（类型 `proxy-subscription`，未注册到 BUILTIN_TYPES，经 `opts.secrets` 通道密封 `proxy.url` / `proxy.body`），否则 `~/.cosyee/proxy/subscriptions.json`（0600）；vault 启用时迁移并删本地文件。`settings.json` 里只有订阅 id / 名称 / kind / 更新时间和所选节点 id。
   - `manager.ts` `KernelManager`：按订阅所用内核分组各起一个进程，`apply()` 并发合并、内核没装自动下载、端口尽量沿用；测延迟经节点端口请求 `generate_204`（并发 8、6 秒超时）。
   - 接口（都返回 `ProxyKernelView`，业务错误 400）：`GET /api/proxy/kernel`、`POST /api/proxy/subscriptions {name,url,content,kind}`、`POST /api/proxy/subscriptions/:id/update`、`PATCH|DELETE /api/proxy/subscriptions/:id`、`POST /api/proxy/nodes/select {id}`、`POST /api/proxy/nodes/test {ids?}`、`POST /api/proxy/kernels/:kind/install`。
+- 泄露监控 `proxy/monitor/`（P3，H1 只报警不拦截）：按 `settings.monitor.intervalMs`（默认 2 秒）轮询服务端进程树的 TCP 连接，远端不在白名单、不是网关 / 内核 / 上游、不在网关 `directSockets()` 里的算泄露。
+  - 进程树 `tracker.ts Tree`：服务端 pid 为根，加上子进程登记日志 `children/<pid>-<ownerStartMs>.jsonl`（`Journal` 只接受启动时间相符的实例，防 pid 复用）和内置浏览器 pid（`monitor.chromePids`）。
+  - 采样 `snapshot.ts`：Windows 常驻一个 PowerShell（Add-Type C#：Toolhelp32 进程表 + `GetExtendedTcpTable`，`windows.ts`），热采样约 30–40ms、冷启动约 640ms；Linux 读 `/proc/<pid>/stat` + `/proc/net/tcp{,6}` 的 inode；macOS 用 `ps` + `lsof`（Linux / macOS 只有解析器单测，未实机验证）。**不要用 Get-CimInstance**（慢且每次起进程）。
+  - 事件按 pid+远端去重计数，最多 200 条，追加写 `~/.cosyee/proxy/leaks.jsonl`（滚动 `.1`）。接口 `GET /api/proxy/monitor`（`ProxyMonitorView`）、`POST /api/proxy/monitor/clear`。
+- 自检 `proxy/selfcheck.ts`：`POST /api/proxy/selfcheck` 现跑、`GET` 取上次结果（`ProxySelfCheckResult`）。项：服务端出口、子进程出口、浏览器出口（经运行中 profile 的 wsEndpoint）、WebRTC（srflx 候选不得暴露真实 IP）、浏览器代理参数是否需重启、ssh 代理命令、泄露事件、用户例外（代理设为 none 的邮箱账号）、Claude 设置覆盖。代理关闭时只返回一项 skip。
+- 客户端代下载（P4）：服务端 `GET /api/proxy/fetch?url=<https 地址>[&rewrite=manifest]`（`proxy/fetchProxy.ts`）只放行 https、无端口无账号、GitHub 六个主机（github.com、api / objects / raw / codeload / release-assets），重定向最多 5 跳且每跳重验，流式转发、透传 Range，失败 502 JSON；`rewrite=manifest` 把更新清单里的下载地址改写成经本服务端。服务端自身出网经全局 dispatcher → 网关。
+  - 客户端 `client/src-tauri/src/via_server.rs`：记住当前服务端源与 Cookie（`cosyee_token_<port>`），桌面端未连接时退回本机 `http://127.0.0.1:<PORT>`；只向服务端源的 `/api/proxy/fetch` 发 Cookie、不跟随重定向。服务端 401/403/404/408/429/5xx 或连接失败时回退直连（客户端不自带代理，回退是可用性兜底）。
+  - 更新 `updater.rs check_update`：经服务端取清单后 `restore_update`（要求签名的 trusted comment 带 `version:`，现有发版清单已满足），安装包经服务端下载后 `update.verify(&bytes)` 校验 minisign 签名再装；服务端不可用回退 `updater.check()`。组件下载（`local.rs`）、源码包（`source.rs`）、tailnet 清单（`tailnet/manifest.rs`）同样优先经服务端。安卓经 JNI `fetchToDownloads` 下 APK（未在真机验证）。手动本地安装路径会先停服务，所以那条路径直接直连。
 - 运行时快照 `proxy/runtime.ts`：`ProxyService.publish()` 写入，注入点只读；`proxyActive()` = mode≠off 且网关在听。
 - 注入：
   - `applyProxyEnv()` 把 `HTTPS_PROXY/HTTP_PROXY/ALL_PROXY/NO_PROXY`（大小写两份）写进服务端 `process.env`，off 时恢复启动时原值；**TZ 不写进服务端 process.env**。
@@ -35,7 +45,7 @@ paths:
   - 邮件 `auto` → 网关；视频「系统」档 → 网关，国内站点 → 标记直连；模拟器默认代理（`AndroidService.proxyDefault`）先取 `gatewayUrl()`；emulator `-http-proxy` 由宿主 qemu 进程连接，127.0.0.1 即宿主。视频取代理统一走 `videoProxyFor()`（`video/service.ts`）。
 - 出口探测 `proxy/exit.ts`：经网关请求 ipinfo.io → ipapi.co → 1.1.1.1 trace，国家映射 Accept-Language（默认 `en-US,en`）；10 分钟刷新、上游变化时重测。健康检查：5 秒 TCP、60 秒 `generate_204`。
 - 接口：`GET /api/proxy/status`、`GET/POST /api/proxy/settings`（POST 返回 `{settings,status}`，校验失败 400）、`POST /api/proxy/exit/refresh`；`/api/evolve/network` 响应附加 `proxy: ProxyBrief`。
-- 界面：网络页「应用代理」区块 `web/src/ui/evolve/ProxySection.tsx`（Tailscale 不可用时也显示；模式切换，选「自定义」且没填上游时先展开地址框，「保存并启用」一起提交；上游 / 出口 / 网关三行；端口变更、需重启浏览器提示；保持中文开关；直连白名单 Chip 编辑，单个 IP 自动补 /32、/128）。全局横幅 `web/src/ui/app/ProxyBanner.tsx`：15 秒轮询 status，mode≠off 且不可达时在输入框上方提示，断线 / 有通知 / 重启横幅时让位。调试页 `?dev=network&proxy=ok|down|off`。前端接口 `api.proxyStatus / proxySettings / saveProxySettings / proxyExitRefresh`。内置内核档位 `web/src/ui/evolve/ProxyKernelPanel.tsx`：内核状态（未安装可手动下载，安装中 2 秒轮询）、订阅列表（主机名脱敏、节点数、更新时间、获取经由、拉取失败与解析跳过条数；内核 Select 自动 / mihomo / Xray；更新；删除二次确认）、导入框（单行 http(s) 按链接，多行粘贴自动切多行框按正文）、节点单选列表（按订阅分组、不支持的节点置灰、延迟分档着色、测速）。还没有订阅时点「内置内核」先展开导入框，「导入并启用」成功后才切模式，避免一切就断网。前端接口 `api.proxyKernel / proxyAddSubscription / proxyUpdateSubscription / proxyPatchSubscription / proxyRemoveSubscription / proxySelectNode / proxyTestNodes / proxyInstallKernel`；调试页 `&proxy=kernel|kernel-new`。
+- 界面：网络页「应用代理」区块 `web/src/ui/evolve/ProxySection.tsx`（Tailscale 不可用时也显示；模式切换，选「自定义」且没填上游时先展开地址框，「保存并启用」一起提交；上游 / 出口 / 网关三行；端口变更、需重启浏览器提示；保持中文开关；直连白名单 Chip 编辑，单个 IP 自动补 /32、/128）。全局横幅 `web/src/ui/app/ProxyBanner.tsx`：15 秒轮询 status，mode≠off 且不可达时在输入框上方提示，断线 / 有通知 / 重启横幅时让位。调试页 `?dev=network&proxy=ok|down|off`。前端接口 `api.proxyStatus / proxySettings / saveProxySettings / proxyExitRefresh`。内置内核档位 `web/src/ui/evolve/ProxyKernelPanel.tsx`：内核状态（未安装可手动下载，安装中 2 秒轮询）、订阅列表（主机名脱敏、节点数、更新时间、获取经由、拉取失败与解析跳过条数；内核 Select 自动 / mihomo / Xray；更新；删除二次确认）、导入框（单行 http(s) 按链接，多行粘贴自动切多行框按正文）、节点单选列表（按订阅分组、不支持的节点置灰、延迟分档着色、测速）。还没有订阅时点「内置内核」先展开导入框，「导入并启用」成功后才切模式，避免一切就断网。前端接口 `api.proxyKernel / proxyAddSubscription / proxyUpdateSubscription / proxyPatchSubscription / proxyRemoveSubscription / proxySelectNode / proxyTestNodes / proxyInstallKernel`；调试页 `&proxy=kernel|kernel-new`。泄露监控面板 `web/src/ui/evolve/ProxyMonitorPanel.tsx`（挂在白名单下方）：「监控直连」开关存 `settings.monitor.enabled`，5 秒轮询状态；「自检」按钮逐项显示结果；泄露事件列表（进程名、进程链、远端、次数、最近时间，默认 8 条可展开，可清空）。前端接口 `api.proxyMonitor / proxyMonitorClear / proxySelfCheck / proxySelfCheckLast`；调试页 `&leak=on|none|err`。
 
 ## 踩坑
 

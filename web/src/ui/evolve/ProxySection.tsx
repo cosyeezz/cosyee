@@ -9,6 +9,7 @@ import { formatAbsoluteTime } from '../sidebar/formatTime';
 import { Icon } from '../icons/Icon';
 import { isProxyStatus } from '../app/ProxyBanner';
 import { ProxyKernelPanel } from './ProxyKernelPanel';
+import { ProxyMonitorPanel } from './ProxyMonitorPanel';
 import { Badge, Button, Chip, SegmentedControl, StatusDot, Switch, TextField, type SegmentedItem } from '../kit';
 
 const POLL_MS = 15_000;
@@ -339,6 +340,16 @@ export function ProxySection({ active, kick, onNotice }: ProxySectionProps) {
       <div className="cz-evolve-net__hint">
         已默认直连：本机、局域网（10/8、172.16/12、192.168/16）、tailnet（100.64/10、.ts.net）与 .local。域名后缀同时匹配子域，例如 example.com 也匹配 a.example.com。
       </div>
+
+      <ProxyMonitorPanel
+        active={active}
+        proxyOn={on}
+        enabled={settings.monitor.enabled}
+        onToggle={async (v) => {
+          await save('monitor', { monitor: { ...settings.monitor, enabled: v } }, v ? '已开启泄露监控' : '已关闭泄露监控');
+        }}
+        onNotice={onNotice}
+      />
     </section>
   );
 }

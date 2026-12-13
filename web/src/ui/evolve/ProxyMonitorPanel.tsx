@@ -1,0 +1,210 @@
+// 应用代理「泄露监控与自检」：轮询服务端进程树的 TCP 连接，发现绕过网关直连外网的只报警（不拦截）；
+// 自检分别核对服务端、子进程、内置浏览器的出口与 WebRTC 候选地址，以及 ssh、用户例外等配置。
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { ProxyCheckStatus, ProxyLeakEvent, ProxyMonitorView, ProxySelfCheckResult } from '@cosyee/shared';
+import { api } from '../../core/api';
+import { startVisibleInterval } from '../../core/visibility';
+import { formatAbsoluteTime } from '../sidebar/formatTime';
+import { Button, StatusDot, Switch } from '../kit';
+
+const POLL_MS = 5000;
+const SHOW_EVENTS = 8;
+
+const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+export function isProxyMonitorView(v: unknown): v is ProxyMonitorView {
+  const o = v as ProxyMonitorView | null;
+  return !!o && typeof o === 'object' && typeof o.enabled === 'boolean' && Array.isArray(o.events);
+}
+
+export function isSelfCheckResult(v: unknown): v is ProxySelfCheckResult {
+  const o = v as ProxySelfCheckResult | null;
+  return !!o && typeof o === 'object' && typeof o.at === 'number' && Array.isArray(o.items);
+}
+
+export const CHECK_TONE: Record<ProxyCheckStatus, 'ok' | 'danger' | 'warn' | 'muted'> = {
+  pass: 'ok',
+  fail: 'danger',
+  warn: 'warn',
+  skip: 'muted',
+};
+const CHECK_TEXT: Record<ProxyCheckStatus, string> = { pass: '通过', fail: '未通过', warn: '注意', skip: '跳过' };
+
+/** 监控状态一行：开关右侧的说明 */
+export function monitorLine(v: ProxyMonitorView, proxyOn: boolean): string {
+  if (!proxyOn) return '开启应用代理后才监控';
+  if (!v.enabled) return '已关闭';
+  if (v.error) return v.error;
+  if (!v.running) return '未运行';
+  const parts = [`每 ${Math.round(v.intervalMs / 100) / 10} 秒扫描`, `跟踪 ${v.trackedPids} 个进程`];
+  if (v.scanMs !== null) parts.push(`单次 ${v.scanMs} ms`);
+  return parts.join(' · ');
+}
+
+export interface ProxyMonitorPanelProps {
+  active: boolean;
+  /** 应用代理已开启（mode≠off） */
+  proxyOn: boolean;
+  enabled: boolean;
+  /** 改监控开关：走代理设置 */
+  onToggle: (on: boolean) => Promise<void>;
+  onNotice: (msg: string) => void;
+}
+
+export function ProxyMonitorPanel({ active, proxyOn, enabled, onToggle, onNotice }: ProxyMonitorPanelProps) {
+  const [view, setView] = useState<ProxyMonitorView | null>(null);
+  const [check, setCheck] = useState<ProxySelfCheckResult | null>(null);
+  const [busy, setBusy] = useState<'toggle' | 'check' | 'clear' | null>(null);
+  const [showAll, setShowAll] = useState(false);
+  const alive = useRef(true);
+  useEffect(() => {
+    alive.current = true;
+    return () => { alive.current = false; };
+  }, []);
+
+  const load = useCallback(() => {
+    api.proxyMonitor().then((v) => { if (alive.current && isProxyMonitorView(v)) setView(v); }, () => undefined);
+  }, []);
+
+  useEffect(() => {
+    if (!active) return;
+    api.proxySelfCheckLast().then((r) => { if (alive.current && isSelfCheckResult(r)) setCheck(r); }, () => undefined);
+    return startVisibleInterval(load, POLL_MS, { immediate: true });
+  }, [active, load]);
+
+  // 开关变化后立即刷新一次，不等下一轮
+  useEffect(() => { if (active) load(); }, [active, enabled, proxyOn, load]);
+
+  const toggle = async (on: boolean) => {
+    setBusy('toggle');
+    try {
+      await onToggle(on);
+    } finally {
+      if (alive.current) setBusy(null);
+    }
+  };
+
+  const runCheck = async () => {
+    setBusy('check');
+    try {
+      const r = await api.proxySelfCheck();
+      if (alive.current && isSelfCheckResult(r)) setCheck(r);
+      load();
+    } catch (e) {
+      onNotice(`自检失败：${errText(e)}`);
+    } finally {
+      if (alive.current) setBusy(null);
+    }
+  };
+
+  const clear = async () => {
+    setBusy('clear');
+    try {
+      const v = await api.proxyMonitorClear();
+      if (alive.current && isProxyMonitorView(v)) setView(v);
+    } catch (e) {
+      onNotice(`清空失败：${errText(e)}`);
+    } finally {
+      if (alive.current) setBusy(null);
+    }
+  };
+
+  const events = view?.events ?? [];
+  const shown = showAll ? events : events.slice(0, SHOW_EVENTS);
+  const failed = check?.items.filter((i) => i.status === 'fail').length ?? 0;
+  const warned = check?.items.filter((i) => i.status === 'warn').length ?? 0;
+
+  return (
+    <div className="cz-evolve-leak">
+      <div className="cz-evolve-leak__head">
+        <h4 className="cz-evolve-proxy__sub">泄露监控</h4>
+        <Button
+          size="sm"
+          variant="neutral"
+          className="cz-evolve-proxy__refresh"
+          disabled={busy === 'check' || !proxyOn}
+          title={proxyOn ? '核对服务端、子进程、内置浏览器的出口与 WebRTC，约 10–25 秒' : '开启应用代理后才能自检'}
+          onClick={() => void runCheck()}
+        >
+          {busy === 'check' ? '自检中…' : '自检'}
+        </Button>
+      </div>
+
+      <div className="cz-evolve-proxy__opt cz-evolve-leak__opt">
+        <Switch
+          size="sm"
+          aria-label="泄露监控"
+          checked={enabled}
+          disabled={busy === 'toggle' || !proxyOn}
+          onCheckedChange={(v) => void toggle(v)}
+        />
+        <span>监控直连</span>
+        <span className={`cz-evolve-dim${view?.error && proxyOn && enabled ? ' cz-evolve-proxy__err' : ''}`}>
+          {view ? monitorLine(view, proxyOn) : proxyOn ? '读取中…' : '开启应用代理后才监控'}
+        </span>
+      </div>
+
+      {check && (
+        <div className="cz-evolve-leak__box" aria-label="自检结果">
+          <div className="cz-evolve-leak__box-head">
+            <StatusDot tone={failed ? 'danger' : warned ? 'warn' : 'ok'} />
+            <span className="cz-evolve-leak__box-title">
+              {failed ? `自检 ${failed} 项未通过` : warned ? `自检通过，${warned} 项需注意` : '自检全部通过'}
+            </span>
+            <span className="cz-evolve-dim">{formatAbsoluteTime(check.at)} · 用时 {(check.durationMs / 1000).toFixed(1)} 秒</span>
+          </div>
+          <ul className="cz-evolve-leak__checks">
+            {check.items.map((it) => (
+              <li key={it.id} className={`cz-evolve-leak__check is-${it.status}`}>
+                <StatusDot tone={CHECK_TONE[it.status]} />
+                <span className="cz-evolve-leak__check-label">{it.label}</span>
+                <span className="cz-evolve-leak__check-state">{CHECK_TEXT[it.status]}</span>
+                <span className="cz-evolve-leak__check-detail" title={it.detail}>{it.detail}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {proxyOn && enabled && (
+        events.length ? (
+          <div className="cz-evolve-leak__box is-alert">
+            <div className="cz-evolve-leak__box-head">
+              <StatusDot tone="danger" />
+              <span className="cz-evolve-leak__box-title">发现 {events.length} 条直连</span>
+              {view && view.recentCount > 0 && <span className="cz-evolve-dim">近 10 分钟 {view.recentCount} 条</span>}
+              <Button size="sm" variant="ghost" className="cz-evolve-proxy__refresh" disabled={busy === 'clear'} onClick={() => void clear()}>
+                清空
+              </Button>
+            </div>
+            <ul className="cz-evolve-leak__events">
+              {shown.map((ev) => <EventRow key={ev.id} ev={ev} />)}
+            </ul>
+            {events.length > SHOW_EVENTS && (
+              <Button size="sm" variant="ghost" className="cz-evolve-leak__more" onClick={() => setShowAll((v) => !v)}>
+                {showAll ? '收起' : `显示全部 ${events.length} 条`}
+              </Button>
+            )}
+          </div>
+        ) : view?.running ? (
+          <div className="cz-evolve-net__hint">没有发现绕过网关的直连。只看 TCP；存活极短的连接、UDP 和系统 DNS 查询可能漏掉。</div>
+        ) : null
+      )}
+    </div>
+  );
+}
+
+function EventRow({ ev }: { ev: ProxyLeakEvent }) {
+  const chain = ev.chain.length > 1 ? ev.chain.join(' › ') : '';
+  return (
+    <li className="cz-evolve-leak__event" title={`${chain || ev.name}\nPID ${ev.pid} · ${ev.state}\n首次 ${formatAbsoluteTime(ev.firstAt)}`}>
+      <span className="cz-evolve-leak__proc">{ev.name}</span>
+      <span className="cz-evolve-leak__arrow" aria-hidden>→</span>
+      <span className="cz-evolve-leak__remote">{ev.remote.includes(':') ? `[${ev.remote}]` : ev.remote}:{ev.remotePort}</span>
+      <span className="cz-evolve-leak__when">
+        {formatAbsoluteTime(ev.lastAt)}{ev.count > 1 ? ` · ${ev.count} 次` : ''}
+      </span>
+      {chain && <span className="cz-evolve-leak__chain">{chain}</span>}
+    </li>
+  );
+}

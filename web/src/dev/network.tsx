@@ -2,8 +2,9 @@
 // 用假数据渲染 NetworkTab：Windows 本机（绕开代理 TUN 已自动关闭）、手机走 DERP 并带两个中继候选。
 // 应用代理区块：&proxy=ok（默认，自定义上游已连通、需重启浏览器）/ down（不可达、端口已变更）/ off（关闭）
 // / kernel（内置内核：两条订阅、节点延迟）/ kernel-new（还没有订阅，点「内置内核」先展开导入框）。
+// 泄露监控：&leak=on（默认，有直连事件与上次自检结果）/ none（无事件、无自检）/ err（辅助进程起不来）。
 import { useState } from 'react';
-import type { NetworkStatus, ProxyKernelView, ProxyNodeView, ProxySettings, ProxyStatus } from '@cosyee/shared';
+import type { NetworkStatus, ProxyKernelView, ProxyMonitorView, ProxyNodeView, ProxySelfCheckResult, ProxySettings, ProxyStatus } from '@cosyee/shared';
 import { NetworkTab } from '../ui/evolve/NetworkTab';
 import '../styles/tokens.css';
 import '../ui/kit/kit.css';
@@ -95,6 +96,35 @@ const proxyStatus = (): ProxyStatus => ({
   chromeNeedsRestart: proxyCase === 'ok', directSockets: 7,
 });
 
+const leakCase = new URLSearchParams(location.search).get('leak') ?? 'on';
+const leakEvents: ProxyMonitorView['events'] = leakCase === 'on'
+  ? [
+    { id: 'e1', pid: 18244, name: 'ssh.exe', chain: ['node.exe', 'claude.exe', 'bash.exe', 'ssh.exe'], remote: '140.82.112.4', remotePort: 22, state: 'ESTABLISHED', firstAt: Date.now() - 300_000, lastAt: Date.now() - 20_000, count: 14 },
+    { id: 'e2', pid: 9120, name: 'java.exe', chain: ['node.exe', 'codex.exe', 'cmd.exe', 'gradlew.bat', 'java.exe'], remote: '2606:4700:4400::ac40:9b3a', remotePort: 443, state: 'SYN_SENT', firstAt: Date.now() - 900_000, lastAt: Date.now() - 840_000, count: 1 },
+    { id: 'e3', pid: 7316, name: 'some-really-long-tool-name-from-npm-cache.exe', chain: ['node.exe', 'some-really-long-tool-name-from-npm-cache.exe'], remote: '104.16.23.35', remotePort: 443, state: 'ESTABLISHED', firstAt: Date.now() - 3600_000, lastAt: Date.now() - 3500_000, count: 3 },
+  ]
+  : [];
+let monitorView: ProxyMonitorView = {
+  enabled: true, running: leakCase !== 'err', method: 'poll', platform: 'win32', intervalMs: 2000,
+  lastScanAt: Date.now() - 1500, scanMs: leakCase === 'err' ? null : 38, trackedPids: 41,
+  ...(leakCase === 'err' ? { error: '辅助进程启动失败：powershell.exe 被组策略禁止' } : {}),
+  events: leakEvents, recentCount: leakCase === 'on' ? 1 : 0,
+};
+const selfCheck: ProxySelfCheckResult = {
+  at: Date.now() - 600_000, durationMs: 11_400, ok: false,
+  items: [
+    { id: 'gateway-exit', label: '服务端出口', status: 'pass', detail: '154.17.22.103（US），与上游出口一致' },
+    { id: 'child-exit', label: '子进程出口', status: 'pass', detail: 'curl 经 HTTPS_PROXY 得到 154.17.22.103' },
+    { id: 'chrome-exit', label: '浏览器出口', status: 'pass', detail: '154.17.22.103' },
+    { id: 'webrtc', label: 'WebRTC', status: 'pass', detail: '没有 srflx 候选，未暴露真实公网 IP' },
+    { id: 'chrome-args', label: '浏览器代理参数', status: 'warn', detail: '内置浏览器还在用旧设置，需重启内置浏览器生效' },
+    { id: 'git-ssh', label: 'ssh 走代理', status: 'warn', detail: '找不到 Git 自带的 connect.exe，git@ 形式的 ssh 会直连' },
+    { id: 'leaks', label: '泄露事件', status: 'fail', detail: '近 10 分钟 1 条：ssh.exe → 140.82.112.4:22' },
+    { id: 'mail-exceptions', label: '用户例外', status: 'pass', detail: '没有邮件账户设为不走代理' },
+    { id: 'claude-env', label: 'Claude 设置覆盖', status: 'skip', detail: '没有 ~/.claude/settings.json' },
+  ],
+};
+
 const realFetch = window.fetch.bind(window);
 window.fetch = async (input, init) => {
   const url = String(input instanceof Request ? input.url : input);
@@ -138,6 +168,12 @@ window.fetch = async (input, init) => {
       return kv({ subscriptions: kernelView.subscriptions.map((s) => (s.id === id ? { ...s, kind, effective: kind === 'auto' ? s.detected : kind } : s)) });
     }
     return kv({ subscriptions: kernelView.subscriptions.map((s) => (s.id === id ? { ...s, updatedAt: Date.now(), lastError: undefined, fetchedVia: '当前代理' } : s)) });
+  }
+  if (url.includes('/api/proxy/monitor/clear')) { monitorView = { ...monitorView, events: [], recentCount: 0 }; return json(monitorView); }
+  if (url.includes('/api/proxy/monitor')) return json({ ...monitorView, enabled: proxySettings.monitor.enabled, running: proxySettings.monitor.enabled && proxySettings.mode !== 'off' && leakCase !== 'err' });
+  if (url.includes('/api/proxy/selfcheck')) {
+    if (init?.method === 'POST') { await new Promise((r) => setTimeout(r, 1200)); return json({ ...selfCheck, at: Date.now() }); }
+    return json(leakCase === 'on' ? selfCheck : null);
   }
   if (url.includes('/api/proxy/')) return json(proxyStatus());
   if (url.includes('/api/evolve/network')) return json(status);
