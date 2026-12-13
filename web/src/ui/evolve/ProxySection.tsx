@@ -42,7 +42,21 @@ export function classifyDirectEntry(raw: string): { kind: 'cidr' | 'domain'; val
   return { kind: 'domain', value: v };
 }
 
-function isProxySettings(v: unknown): v is ProxySettings {
+/** 把一个域名或 IP 加进直连列表要提交的补丁；已在列表里 patch 为 null，无法识别返回 null */
+export function leakDirectPatch(settings: ProxySettings, raw: string): { value: string; patch: Partial<ProxySettings> | null } | null {
+  const e = classifyDirectEntry(raw);
+  if (!e) return null;
+  const list = e.kind === 'cidr' ? settings.directCidrs : settings.directDomains;
+  if (list.includes(e.value)) return { value: e.value, patch: null };
+  return {
+    value: e.value,
+    patch: e.kind === 'cidr'
+      ? { directCidrs: [...settings.directCidrs, e.value] }
+      : { directDomains: [...settings.directDomains, e.value] },
+  };
+}
+
+export function isProxySettings(v: unknown): v is ProxySettings {
   const o = v as ProxySettings | null;
   return !!o && typeof o === 'object' && typeof o.mode === 'string' && Array.isArray(o.directCidrs) && Array.isArray(o.directDomains);
 }
@@ -180,14 +194,10 @@ export function ProxySection({ active, kick, onNotice, onOptimize }: ProxySectio
   /** 泄露记录「加入直连」：域名加 directDomains，IP 补 /32、/128 加 directCidrs；已在列表里就只提示 */
   const addLeakDirect = async (t: { kind: 'domain' | 'ip'; value: string }): Promise<boolean> => {
     if (!settings) return false;
-    const e = classifyDirectEntry(t.value);
-    if (!e) return false;
-    const list = e.kind === 'cidr' ? settings.directCidrs : settings.directDomains;
-    if (list.includes(e.value)) { onNotice(`${e.value} 已在直连列表里`); return true; }
-    const patch: Partial<ProxySettings> = e.kind === 'cidr'
-      ? { directCidrs: [...settings.directCidrs, e.value] }
-      : { directDomains: [...settings.directDomains, e.value] };
-    return save('entry', patch, `已把 ${e.value} 加进直连列表，不再报警`, true);
+    const r = leakDirectPatch(settings, t.value);
+    if (!r) return false;
+    if (!r.patch) { onNotice(`${r.value} 已在直连列表里`); return true; }
+    return save('entry', r.patch, `已把 ${r.value} 加进直连列表，不再报警`, true);
   };
 
   const directBackends = settings?.directBackends ?? [];

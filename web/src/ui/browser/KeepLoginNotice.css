@@ -1,15 +1,12 @@
 /* 浏览器登录态掉线全局横幅：顶部居中，风格与 MailNotice 一致，只用规范变量 */
 .cz-klnotice {
-  position: fixed;
-  top: calc(var(--cosyee-titlebar-h, 0px) + var(--cosyee-inset-top, 0px) + var(--sp-2));
-  left: 50%;
-  z-index: 955;
+  position: relative;
+  pointer-events: auto;
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: var(--sp-2);
   width: min(460px, calc(100vw - var(--sp-4)));
-  transform: translateX(-50%);
   color: var(--text);
   font-size: var(--fs-sm);
 }

@@ -616,7 +616,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   });
   network.start();
   // 内置代理：本地网关 + 注入（mode≠off 时启动网关、写代理环境变量、装全局 dispatcher）
-  const proxy = new ProxyService();
+  const proxy = new ProxyService({ broadcast: m => broadcastGlobal(m) });
   await proxy.start().catch((e) => console.error('[proxy] 启动失败:', e));
   // 工具箱「文件传输」：后台用本机 tailscaled 接收 Taildrop 文件（没有 tailscale 时只记状态，不报错）
   const transfer = new TransferService({ dir: path.join(dataHome(), 'files'), broadcast: (msg) => broadcastGlobal(msg) });

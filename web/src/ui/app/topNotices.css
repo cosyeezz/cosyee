@@ -1,0 +1,17 @@
+/* 顶部居中通知栈：避开桌面客户端标题栏与手机壳系统栏；容器本身不拦截点击 */
+.cz-topstack {
+  position: fixed;
+  top: calc(var(--cosyee-titlebar-h, 0px) + var(--cosyee-inset-top, 0px) + var(--sp-2));
+  left: 50%;
+  z-index: 955;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--sp-2);
+  max-width: calc(100vw - var(--sp-4));
+  transform: translateX(-50%);
+  pointer-events: none;
+}
+.cz-topstack:empty {
+  display: none;
+}

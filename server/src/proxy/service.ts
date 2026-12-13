@@ -1,5 +1,5 @@
 // 代理服务：设置 → 网关 → 上游解析与健康检查 → 出口探测 → 发布运行时快照（环境变量、全局 dispatcher、注入点）。
-import type { ProxyBrief, ProxyExitInfo, ProxyKernelView, ProxySettings, ProxyStatus, ProxyUpstreamHealth } from '@cosyee/shared';
+import type { ProxyBrief, ProxyExitInfo, ProxyKernelView, ProxySettings, ProxyStatus, ProxyUpstreamHealth, ServerMsg } from '@cosyee/shared';
 import type { VaultService } from '../vault/index.js';
 import { readSystemProxy } from '../android/sysproxy.js';
 import { installGlobalDispatcher } from './dispatcher.js';
@@ -22,6 +22,7 @@ const SYSTEM_REFRESH_MS = 30_000;
 const EXIT_REFRESH_MS = 10 * 60_000;
 
 export interface ProxyServiceDeps {
+  broadcast?: (m: ServerMsg) => void;
   store?: ProxySettingsStore;
   readSystemProxy?: () => Promise<string | null>;
   gateway?: (route: () => GatewayRoute) => ProxyGateway;
@@ -58,7 +59,7 @@ export class ProxyService {
   readonly monitor = new ProxyMonitor(() => ({
     matcher: this.matcher, upstream: this.upstream, direct: this.directSockets(), kernel: this.kernel.pids(),
     pending: this.pendingDirect(), selfPid: process.pid,
-  }));
+  }), events => this.deps.broadcast?.({ t: 'proxy.leaks', count: events.length }));
   lastCheck: ProxySelfCheckResult | null = null;
 
   async check(ws: string | undefined) {

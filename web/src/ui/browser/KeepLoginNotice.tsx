@@ -2,6 +2,7 @@
 // 提供「去登录」（调用 browserOpen 并打开浏览器面板）与「忽略」（收起）。
 import { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { topNoticeHost } from '../app/topNotices';
 import type { KeepLoginItem, ServerMsg } from '@cosyee/shared';
 import { api, socket } from '../../core/api';
 import { Icon } from '../icons/Icon';
@@ -93,6 +94,6 @@ export function KeepLoginNotice({ onOpenBrowser, client = defaultClient }: KeepL
         </div>
       ))}
     </div>,
-    document.body,
+    topNoticeHost(),
   );
 }

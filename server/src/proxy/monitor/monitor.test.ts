@@ -102,24 +102,34 @@ it('后端直连动态隐藏历史，处理后重载及同目标重连不再计�
   try {
     const file = path.join(dir, 'proxy', 'leaks.jsonl');
     const hit = { ...leaks(snapshot, tracked, ctx, Date.now())[0], backend: 'agy' };
-    new LeakLog(file).record([hit]);
+    const onFresh = vi.fn();
+    const initial = new LeakLog(file);
+    initial.record([hit], onFresh);
+    expect(onFresh).toHaveBeenCalledWith([hit]);
+    initial.record([hit], onFresh);
+    expect(onFresh).toHaveBeenCalledTimes(1);
     const make = () => new ProxyMonitor(() => ({ ...ctx, upstream: null }));
     const monitor = make();
     setProxyRuntime({ directBackends: ['agy'] });
+    initial.record([{ ...hit, id: 'direct' }], onFresh);
+    expect(onFresh).toHaveBeenCalledTimes(1);
+    initial.handle('direct', 'direct');
     expect(monitor.view()).toMatchObject({ events: [], recentCount: 0 });
     setProxyRuntime({ directBackends: [] });
     expect(monitor.view().recentCount).toBe(1);
     expect(monitor.handle(hit.id, 'ignore').events).toEqual([]);
     const log = new LeakLog(file);
     expect(log.list()[0]).toMatchObject({ handled: 'ignore', handledAt: expect.any(Number) });
-    log.record([hit]);
+    log.record([hit], onFresh);
+    expect(onFresh).toHaveBeenCalledTimes(1);
     expect(make().view()).toMatchObject({ events: [], recentCount: 0 });
     for (let i = 0; i < 2; i++) {
       fs.appendFileSync(file, 'x'.repeat(1 << 20) + '\n');
       log.record(Array.from({ length: 201 }, (_, n) => ({ ...hit, id: i + '-' + n })));
     }
     const restored = new LeakLog(file);
-    restored.record([hit]);
+    restored.record([hit], onFresh);
+    expect(onFresh).toHaveBeenCalledTimes(1);
     expect(restored.list().some(e => e.id === hit.id)).toBe(false);
   } finally {
     resetProxyRuntimeForTest();

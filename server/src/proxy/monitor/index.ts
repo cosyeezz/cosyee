@@ -56,7 +56,8 @@ export class LeakLog {
     if (this.events.size > 200) this.events.delete(this.events.keys().next().value!);
   }
 
-  record(hits: ProxyLeakEvent[]) {
+  record(hits: ProxyLeakEvent[], onFresh?: (events: ProxyLeakEvent[]) => void) {
+    const added: ProxyLeakEvent[] = [];
     const lines: string[] = [];
     // 先更新仍在内存中的事件，避免同一轮新增记录把待更新的记录逐个挤出。
     const known = hits.filter(hit => this.events.has(hit.id));
@@ -70,6 +71,7 @@ export class LeakLog {
         if (hit.host && old.host !== hit.host) lines.push(JSON.stringify(updated));
       } else {
         this.put(hit);
+        added.push(hit);
         console.warn('[proxy] 疑似直连', hit);
         lines.push(JSON.stringify(hit));
       }
@@ -84,6 +86,11 @@ export class LeakLog {
         fs.renameSync(file + '.tmp', file);
       }
       fs.renameSync(this.file, this.file + '.1');
+    }
+    if (onFresh && added.length) {
+      const direct = new Set<string>(getProxyRuntime().directBackends);
+      const visible = added.filter(e => !e.handled && !(e.backend && direct.has(e.backend)));
+      if (visible.length) onFresh(visible);
     }
   }
 
@@ -128,7 +135,7 @@ export class ProxyMonitor {
   journal?: Journal;
   chromePids: () => number[] = () => [];
 
-  constructor(private context: () => Context) {
+  constructor(private context: () => Context, private onFresh?: (events: ProxyLeakEvent[]) => void) {
     try { this.log = new LeakLog(path.join(proxyDir(), 'leaks.jsonl')); }
     catch (e) { this.error = String(e); }
   }
@@ -180,7 +187,7 @@ export class ProxyMonitor {
       const direct = [...ctx.direct, ...latest.direct];
       this.log ??= new LeakLog(path.join(proxyDir(), 'leaks.jsonl'));
       this.log.record(leaks(snapshot, tracked, { ...latest, direct, upstream,
-        hostFor: remote => this.hostFor(remote, latest.matcher), port: ctx.upstream?.port }, Date.now()));
+        hostFor: remote => this.hostFor(remote, latest.matcher), port: ctx.upstream?.port }, Date.now()), this.onFresh);
       this.error = dnsError;
     } catch (e) {
       if (generation === this.generation) this.error = String(e);

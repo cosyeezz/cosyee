@@ -4,6 +4,7 @@
 // 初始数据 GET /api/mail/notices；mail.notices 推送时静默重读。邮件面板开着时整个隐藏。
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { topNoticeHost } from '../app/topNotices';
 import type { MailDigestEvent, MailNotice as Notice, MailNoticeKind, ServerMsg } from '@cosyee/shared';
 import { api, socket } from '../../core/api';
 import { Icon, type IconName } from '../icons/Icon';
@@ -225,6 +226,6 @@ export function MailNotice({ suppressed, onOpen, onOpenDigest, client = defaultC
         </div>
       )}
     </div>,
-    document.body,
+    topNoticeHost(),
   );
 }

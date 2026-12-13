@@ -1,0 +1,153 @@
+/* 代理直连全局提醒：顶部通知栈里的一张汇总卡，材质与登录掉线、邮件通知一致，只用规范变量 */
+.cz-leaknotice {
+  position: relative;
+  pointer-events: auto;
+  display: flex;
+  flex-direction: column;
+  width: min(520px, calc(100vw - var(--sp-4)));
+  padding: var(--sp-2);
+  border-radius: var(--r-lg);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-menu);
+  box-shadow: var(--mat-hi), var(--shadow);
+  color: var(--text);
+  font-size: var(--fs-sm);
+  animation: cz-leaknotice-in 240ms var(--ease-out);
+}
+@keyframes cz-leaknotice-in {
+  from { opacity: 0; transform: translateY(-12px) scale(.98); }
+}
+
+.cz-leaknotice__head {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  padding-left: var(--sp-1);
+}
+.cz-leaknotice__ic {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: var(--ctl-md);
+  height: var(--ctl-md);
+  border-radius: var(--r-pill);
+  background: color-mix(in srgb, var(--danger) 16%, transparent);
+  color: var(--danger);
+}
+.cz-leaknotice__text {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.cz-leaknotice__title {
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.cz-leaknotice__sub {
+  font-size: var(--fs-xs);
+  color: var(--text-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.cz-leaknotice__ops,
+.cz-leaknotice__acts {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+}
+
+.cz-leaknotice__list {
+  list-style: none;
+  margin: var(--sp-2) 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--border);
+}
+.cz-leaknotice__row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: var(--sp-2) 0 var(--sp-2) var(--sp-1);
+  border-bottom: 1px solid var(--border);
+}
+.cz-leaknotice__row:last-child {
+  border-bottom: 0;
+}
+.cz-leaknotice__main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.cz-leaknotice__line {
+  display: flex;
+  align-items: baseline;
+  gap: var(--sp-1);
+  min-width: 0;
+  white-space: nowrap;
+}
+.cz-leaknotice__who {
+  flex: none;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-weight: 500;
+}
+.cz-leaknotice__arrow {
+  flex: none;
+  color: var(--text-3);
+}
+.cz-leaknotice__dst {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+}
+.cz-leaknotice__meta {
+  font-size: var(--fs-xs);
+  color: var(--text-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cz-leaknotice__more {
+  align-self: center;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  margin-top: var(--sp-1);
+  padding: 2px var(--sp-2);
+  border: 0;
+  border-radius: var(--r-pill);
+  background: transparent;
+  color: var(--text-3);
+  font: inherit;
+  font-size: var(--fs-xs);
+  cursor: pointer;
+}
+.cz-leaknotice__more:hover {
+  color: var(--text);
+  background: var(--bg-hover);
+}
+.cz-leaknotice__more:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+@media (max-width: 520px) {
+  .cz-leaknotice__row { flex-wrap: wrap; }
+  .cz-leaknotice__acts { margin-left: auto; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .cz-leaknotice { animation: none; }
+}

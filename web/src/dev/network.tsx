@@ -16,6 +16,7 @@ import '../ui/kit/kit.css';
 import '../ui/evolve/EvolvePanel.css';
 import '../ui/evolve/EvolveTabs.css';
 import '../ui/files/files.css';
+import { ProxyLeakNotice } from '../ui/app/ProxyLeakNotice';
 
 const base = {
   hostName: 'x', active: true, relay: 'volc-gz', peerRelay: '', lastHandshake: null, lastSeen: null,
@@ -221,6 +222,7 @@ export default function NetworkDev() {
         ? <ProxySection active kick={0} onNotice={setMsg} onOptimize={(t) => setMsg(`优化：${t.split('\n')[0]}`)} />
         : <NetworkTab active kick={0} onNotice={setMsg} onFix={() => undefined} />}
       {msg && <div style={{ marginTop: 12, fontSize: 12 }}>{msg}</div>}
+      {tab === 'proxy' && <ProxyLeakNotice onOptimize={(t) => setMsg(`AI：${t.split('\n')[0]}`)} onOpen={() => setMsg('查看代理页')} onNotice={setMsg} />}
     </div>
   );
 }

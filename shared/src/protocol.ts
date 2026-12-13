@@ -3460,6 +3460,8 @@ export type ServerMsg =
   | { t: 'mail.digest'; digest: MailDigestEvent }
   /** 内置浏览器登录态掉线提醒（同一次掉线只推一次） */
   | { t: 'browser.login'; item: KeepLoginItem }
+  /** 代理泄露监控提醒，count 为本次新增事件数。 */
+  | { t: 'proxy.leaks'; count: number }
   /** 内置浏览器登录态保持条目或检查结果变化，前端静默刷新 */
   | { t: 'browser.login.changed' }
   /** 调度器任务集合或运行状态变化，前端静默刷新 */
