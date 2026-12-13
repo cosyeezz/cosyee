@@ -1,6 +1,6 @@
 // 工具箱「安卓模拟器」：管理本机的 Android 模拟器（AVD），投屏 tailnet 上其它 Cosyee 共享的模拟器。
 // - 模拟器套件没装时直接在这里安装（走本机组件 android 的安装接口，轮询组件日志显示进度）。
-// - 本机设备：启动 / 关机 / 冷启动；展开后是常用操作、号码 / 运营商 / 代理设置、克隆 / 备份 / 删除。
+// - 本机设备：启动 / 关机 / 冷启动；展开后是常用操作、号码 / 运营商设置、克隆 / 备份 / 删除。
 // - 远程模拟器：独立 scrcpy 窗口投屏，不嵌入 Cosyee；底部开关决定本机模拟器能不能被别的设备投屏。
 // 浮层外壳沿用 Tailscale 面板（.cz-tn-*），本面板专有样式在 AndroidPanel.css（.cz-an-*）。
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
@@ -23,7 +23,7 @@ export type AndroidPanelClient = Pick<
   typeof api,
   | 'tailnetDevices' | 'androidState' | 'androidLocalState' | 'androidShareGrant' | 'androidInstallLocalScrcpy' | 'androidLocalLog'
   | 'androidCreate' | 'androidStart' | 'androidStop' | 'androidRename' | 'androidClone' | 'androidBackup' | 'androidRestore'
-  | 'androidSetPhone' | 'androidSetCarrier' | 'androidSetProxy' | 'androidDelete' | 'androidSms' | 'androidOpen'
+  | 'androidSetPhone' | 'androidSetCarrier' | 'androidDelete' | 'androidSms' | 'androidOpen'
   | 'androidScreenshotUrl' | 'androidInstallApk' | 'androidSetShare' | 'androidRemotes' | 'androidMirrors' | 'androidMirror'
   | 'androidStopMirror' | 'components' | 'updateComponent' | 'installComponentPart' | 'componentLog'
 >;
@@ -105,7 +105,6 @@ export default function AndroidPanel({ open, onClose, client = defaultClient, mo
   const [confirm, setConfirm] = useState<Confirm | null>(null);
   const [form, setForm] = useState<Form>(null);
   const [phoneDraft, setPhoneDraft] = useState<Record<string, string>>({});
-  const [proxyDraft, setProxyDraft] = useState<Record<string, string>>({});
   const [creating, setCreating] = useState<{ preset: string; name: string } | null>(null);
   const [restoring, setRestoring] = useState<{ file: string; name: string } | null>(null);
   const [shot, setShot] = useState<{ name: string; url: string } | null>(null);
@@ -481,7 +480,6 @@ export default function AndroidPanel({ open, onClose, client = defaultClient, mo
     const formHere = form?.name === a.name ? form : null;
     const carriers = state?.carriers ?? [];
     const phone = phoneDraft[a.name] ?? a.phoneNumber ?? '';
-    const proxyUrl = proxyDraft[a.name] ?? a.proxy.url;
     return (
       <li key={a.name} className={`cz-an-avd${isOpen ? ' is-open' : ''}`}>
         <div className="cz-an-avd__row">
@@ -645,43 +643,8 @@ export default function AndroidPanel({ open, onClose, client = defaultClient, mo
                   {carriers.map((c) => <option key={c.mccmnc} value={c.mccmnc}>{c.label}</option>)}
                 </select>
               </div>
-              <form
-                className="cz-an-line"
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  void run(`proxy-${a.name}`, async () => {
-                    await client.androidSetProxy(a.name, a.proxy.enabled, proxyUrl.trim());
-                    setProxyDraft(({ [a.name]: _, ...rest }) => rest);
-                    return '已保存代理地址';
-                  });
-                }}
-              >
-                <span className="cz-an-line__label">走本机代理</span>
-                <input
-                  className="cz-an-input"
-                  aria-label="代理地址"
-                  value={proxyUrl}
-                  onChange={(e) => setProxyDraft((d) => ({ ...d, [a.name]: e.target.value }))}
-                  placeholder="默认用系统代理，如 http://127.0.0.1:7890"
-                  spellCheck={false}
-                />
-                {proxyUrl !== a.proxy.url && <button type="submit" className="cz-tn-chip" disabled={opBusy}>保存</button>}
-                <MiniSwitch
-                  checked={a.proxy.enabled}
-                  disabled={opBusy}
-                  label="走本机代理"
-                  onChange={(on) => void run(`proxy-${a.name}`, async () => {
-                    await client.androidSetProxy(a.name, on, proxyUrl.trim());
-                    setProxyDraft(({ [a.name]: _, ...rest }) => rest);
-                  })}
-                />
-              </form>
               {state?.hostTun && (
-                <div className={`cz-tn-hint${a.proxy.enabled ? ' is-bad' : ''}`}>
-                  {a.proxy.enabled
-                    ? `本机已开全局代理（${state.hostTun.procs.join('、')}，网卡 ${state.hostTun.iface}），模拟器不开代理也会走它；开着模拟器代理会让 HTTPS 网页打不开，建议关掉。`
-                    : `本机已开全局代理（${state.hostTun.procs.join('、')}，网卡 ${state.hostTun.iface}），模拟器不用开代理。`}
-                </div>
+                <div className="cz-tn-hint">本机已开全局代理（{state.hostTun.procs.join('、')}），可能影响模拟器网络。</div>
               )}
               {a.running && !a.startedByCosyee && (a.phoneNumber || a.carrier) && (
                 <div className="cz-tn-hint">这台是在 Cosyee 外面启动的，号码和运营商要由 Cosyee 重新启动后才生效。</div>

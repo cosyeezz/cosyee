@@ -89,7 +89,7 @@ function buildVideoStatus(state: StateName): VideoStatus {
     const until = Date.now() + 18 * 60_000;
     return {
       ...base,
-      settings: { proxy: 'socks5://proxy.internal-network-gateway.example.local:10808', maxMinutes: 120, dailyLimit: 99 },
+      settings: { maxMinutes: 120, dailyLimit: 99 },
       cacheBytes: 1_542_000_000,
       platforms: base.platforms.map((p, i) => ({
         ...p,

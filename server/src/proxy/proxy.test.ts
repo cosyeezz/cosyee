@@ -1,4 +1,6 @@
 import http from 'node:http';
+import WebSocket from 'ws';
+import { speechAgent } from '../speech/speechAgent.js';
 import net from 'node:net';
 import os from 'node:os';
 import fs from 'node:fs';
@@ -7,7 +9,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { Agent, ProxyAgent, fetch as undiciFetch, getGlobalDispatcher, setGlobalDispatcher } from 'undici';
 import { DEFAULT_DIRECT_CIDRS, DEFAULT_DIRECT_DOMAINS } from '@cosyee/shared';
 import { createDirectMatcher, noProxyValue, parseCidr } from './match.js';
-import { ProxyGateway, proxyAuthUser, type GatewayRoute } from './gateway.js';
+import { ProxyGateway, type GatewayRoute } from './gateway.js';
 import { parseUpstream, type Upstream } from './upstream.js';
 import { CosyeeDispatcher } from './dispatcher.js';
 import { applyProxyEnv, childExtraEnv, gitSshCommand, resetProxyEnvForTest, withProxyChildEnv } from './env.js';
@@ -91,8 +93,6 @@ describe('上游解析', () => {
     expect(parseUpstream('ftp://x:1')).toBeNull();
   });
   it('Proxy-Authorization 用户名', () => {
-    expect(proxyAuthUser(`Basic ${Buffer.from('direct:').toString('base64')}`)).toBe('direct');
-    expect(proxyAuthUser(undefined)).toBeNull();
   });
 });
 
@@ -138,15 +138,14 @@ describe('网关', () => {
     expect(up.seen).toHaveLength(0);
   });
 
-  it('标记直连（用户名 direct）不经上游，并登记为合法直连', async () => {
-    // 能直连的目标：登记
+  it('用户名 direct 仍经上游', async () => {
     const s2 = net.connect(gw.port!, '127.0.0.1');
     await new Promise((r) => s2.once('connect', r));
-    s2.write(`CONNECT localhost:${orgPort} HTTP/1.1\r\nHost: x\r\nProxy-Authorization: Basic ${Buffer.from('direct:').toString('base64')}\r\n\r\n`);
+    s2.write(`CONNECT example.test:${orgPort} HTTP/1.1\r\nHost: x\r\nProxy-Authorization: Basic ${Buffer.from('direct:').toString('base64')}\r\n\r\n`);
     const head = await new Promise<string>((r) => s2.once('data', (d) => r(d.toString())));
     expect(head).toMatch(/^HTTP\/1\.1 200/);
-    expect(up.seen).toHaveLength(0);
-    expect(gw.directSockets().map((d) => d.reason)).toContain('marked');
+    expect(up.seen).toHaveLength(1);
+    expect(gw.directSockets()).toHaveLength(0);
     s2.destroy();
   });
 
@@ -258,12 +257,12 @@ describe('环境注入', () => {
   });
 
   it('childExtraEnv：TZ、JAVA_TOOL_OPTIONS 追加、GIT_SSH_COMMAND 不覆盖用户值', () => {
-    const e = childExtraEnv({ JAVA_TOOL_OPTIONS: '-Xmx1g -Dhttp.proxyHost=old' }, rt(), 'linux');
+    const e = childExtraEnv({ JAVA_TOOL_OPTIONS: '-Xmx1g -Dhttp.proxyHost=old' }, rt(), 'linux', { nc: () => true });
     expect(e.TZ).toBe('America/Los_Angeles');
     expect(e.JAVA_TOOL_OPTIONS).toMatch(/^-Xmx1g -Dhttp\.proxyHost=127\.0\.0\.1 /);
     expect(e.JAVA_TOOL_OPTIONS).not.toContain('old');
     expect(e.GIT_SSH_COMMAND).toContain('nc -X connect -x 127.0.0.1:18080');
-    expect(childExtraEnv({ GIT_SSH_COMMAND: 'ssh -i k' }, rt(), 'linux').GIT_SSH_COMMAND).toBeUndefined();
+    expect(childExtraEnv({ GIT_SSH_COMMAND: 'ssh -i k' }, rt(), 'linux', { nc: () => true }).GIT_SSH_COMMAND).toBeUndefined();
     expect(childExtraEnv({}, rt({ mode: 'off', gatewayPort: null }))).toEqual({});
   });
 
@@ -328,6 +327,64 @@ describe('设置与服务', () => {
   afterEach(() => {
     fs.rmSync(dir, { recursive: true, force: true });
     resetProxyRuntimeForTest();
+  });
+
+  it('网关启动及更新失败都阻断，直连列表仍生效', async () => {
+    const store = new ProxySettingsStore(path.join(dir, 'settings.json'));
+    store.save({ ...defaultProxySettings(), mode: 'system' });
+    const svc = new ProxyService({ store, timers: false, applyGlobals: false, gateway: () => { throw new Error('listen failed'); } });
+    const d = new CosyeeDispatcher();
+    try {
+      await svc.start();
+      expect(svc.status().gatewayError).toContain('listen failed');
+      expect(() => d.pick('https://outside.test')).toThrow('listen failed');
+      await expect(undiciFetch('https://outside.test', { dispatcher: d })).rejects.toThrow();
+      const result = await svc.updateWithStatus({ directDomains: ['inside.test'] });
+      expect(result.restartRequired).toBe(true);
+      expect(result.status.health.reachable).toBe(false);
+      expect(d.pick('https://inside.test').via).toBe('direct');
+      expect(() => d.pick('https://outside.test')).toThrow();
+      expect((await svc.updateWithStatus({ keepChinese: true })).restartRequired).toBe(false);
+    } finally {
+      await svc.stop();
+      await d.close();
+    }
+  });
+
+  it('旧设置补视频域名，删除保存后不再补', () => {
+    const file = path.join(dir, 'settings.json');
+    fs.writeFileSync(file, JSON.stringify({ directDomains: ['inside.test'] }));
+    const store = new ProxySettingsStore(file);
+    const settings = store.load();
+    expect(settings.directDomains).toEqual(expect.arrayContaining(['inside.test', 'bilibili.com', 'douyin.com', 'xhscdn.com']));
+    expect(JSON.parse(fs.readFileSync(file, 'utf8')).videoDomainsMigrated).toBe(true);
+    const dispatcher = new CosyeeDispatcher(() => rt({ directDomains: settings.directDomains }));
+    expect(dispatcher.pick('https://www.bilibili.com').via).toBe('direct');
+    settings.directDomains = [];
+    expect(dispatcher.pick('https://www.bilibili.com').via).toBe('gateway');
+    void dispatcher.close();
+    store.save(mergeSettings(settings, { directDomains: [] }));
+    expect(store.load().directDomains).toEqual([]);
+  });
+
+  it('豆包 WS 通过 CONNECT，代理拒绝则握手失败', async () => {
+    const server = http.createServer();
+    const seen: string[] = [];
+    server.on('connect', (req, socket) => {
+      seen.push(req.url!);
+      socket.end('HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n');
+    });
+    setProxyRuntime({ mode: 'system', gatewayPort: await listen(server), directDomains: [] });
+    try {
+      const url = 'wss://speech.test/ws';
+      const ws = new WebSocket(url, { agent: speechAgent(url), handshakeTimeout: 2000 });
+      await expect(new Promise((resolve, reject) => ws.once('error', resolve).once('open', reject))).resolves.toBeInstanceOf(Error);
+      expect(seen).toEqual(['speech.test:443']);
+      setProxyRuntime({ directDomains: ['speech.test'] });
+      expect(speechAgent(url)).toBeUndefined();
+    } finally {
+      await closeSrv(server);
+    }
   });
 
   it('mergeSettings 校验', () => {

@@ -226,7 +226,6 @@ describe('vault 第二版两实例端到端集成测试', () => {
           port: 993,
           secure: true,
           password: 'mail-password-A',
-          proxy: 'http://127.0.0.1:7890',
         });
       },
     });
@@ -282,10 +281,10 @@ describe('vault 第二版两实例端到端集成测试', () => {
     expect(aIssuers).toEqual(['Cloudflare', 'GitHub']);
     expect(bIssuers).toEqual(['Cloudflare', 'GitHub']);
 
-    // 邮箱已同步到 B，但 A 的本机 proxy 不会同步到 B
+    // 两端都不再保存账号代理
     const mailItemA = nodeA.vault.listItems({ type: 'mail' })[0]!;
     const mailItemB = nodeB.vault.listItems({ type: 'mail' })[0]!;
-    expect(mailItemA.local.proxy).toBe('http://127.0.0.1:7890');
+    expect(mailItemA.local.proxy).toBeUndefined();
     expect(mailItemB.local.proxy).toBeUndefined();
     expect(nodeB.vault.revealParam(mailItemB.id, 'mail.password')).toBe('mail-password-A');
 

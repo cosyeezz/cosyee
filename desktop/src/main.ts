@@ -327,7 +327,7 @@ async function runningCount(): Promise<number> {
   }
 }
 
-async function beginQuit(): Promise<void> {
+async function beginQuit(relaunch = false): Promise<void> {
   if (quitState !== 'idle') return;
   quitState = 'confirming';
   const n = child || isDev ? await runningCount() : 0;
@@ -356,6 +356,7 @@ async function beginQuit(): Promise<void> {
   quitState = 'done';
   tray?.destroy();
   tray = null;
+  if (relaunch) app.relaunch();
   app.quit();
 }
 
@@ -627,6 +628,12 @@ async function applySettings(host: unknown, portIn: unknown, regen: boolean): Pr
 }
 
 function registerIpc(): void {
+  ipcMain.handle('desktop:restart-proxy', async (e) => {
+    if (isDev || !child || !win || e.sender !== win.webContents || e.senderFrame !== win.webContents.mainFrame ||
+        !isOwnUrl(e.senderFrame.url) || quitState !== 'idle') return false;
+    await beginQuit(true);
+    return !child;
+  });
   // 主窗口 preload 的 openSettings()：只认加载本站页面的主窗口
   ipcMain.handle('desktop:open-settings', (e) => {
     const url = e.senderFrame?.url ?? '';

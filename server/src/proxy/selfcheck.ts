@@ -91,7 +91,6 @@ async function browserExit(ws: string) {
 interface Checks {
   gateway: (port: number) => Promise<string>;
   ws?: string | null;
-  mail: () => string[];
   monitor: () => ProxyMonitorView;
   child?: typeof childExit;
   browser?: typeof browserExit;
@@ -105,7 +104,9 @@ export async function selfCheck(status: ProxyStatus, deps: Checks): Promise<Prox
   const at = Date.now();
   if (status.mode === 'off') return { at, durationMs: 0, ok: true,
     items: [{ id: 'gateway-exit', label: '服务端出口', status: 'skip', detail: '代理未开启' }] };
-  const port = status.gatewayPort ?? 0;
+  if (!status.gatewayPort) return { at, durationMs: 0, ok: false,
+    items: [{ id: 'gateway-exit', label: '服务端出口', status: 'fail', detail: status.gatewayError || '网关未启动，已阻断外网' }] };
+  const port = status.gatewayPort;
   const gateway = deadline(Promise.resolve().then(() => deps.gateway(port)), 15000);
   const browser = deps.ws ? deadline(Promise.resolve().then(() => (deps.browser ?? browserExit)(deps.ws!)), 23000) : null;
   const expected = gateway.catch(() => status.exit?.ip);
@@ -151,15 +152,11 @@ export async function selfCheck(status: ProxyStatus, deps: Checks): Promise<Prox
     }),
     check('chrome-args', '浏览器代理参数', () => status.chromeNeedsRestart ? ['warn', '需重启内置浏览器生效'] : ['pass', '无需重启']),
     check('git-ssh', 'ssh 走代理', () => (deps.ssh ?? gitSshCommand)(port) ? ['pass', '代理命令可用'] :
-      ['warn', process.platform === 'win32' ? '缺少 connect.exe' : '缺少 nc']),
+      ['warn', '缺少 connect/nc，SSH 已阻断']),
     check('leaks', '泄露事件', () => {
       const { events, recentCount } = deps.monitor();
       return recentCount ? ['fail', recentCount + ' 条，' + events.slice(0, Math.min(3, recentCount))
-        .map(e => e.name + ' ' + e.remote + ':' + e.remotePort).join('，')] : ['pass', '近 10 分钟无事件'];
-    }),
-    check('mail-exceptions', '用户例外', () => {
-      const names = deps.mail();
-      return names.length ? ['warn', names.join('，')] : ['pass', '无邮件账户禁用代理'];
+        .map(e => e.name + ' ' + e.remote + ':' + e.remotePort).join('，')] : ['pass', '近 10 分钟无事件。仅监控进程树，无法强制拦截 Bash、原始 socket、Chrome 更新或 tailscaled，CLI 仍需关闭 TUN 后验证'];
     }),
     check('claude-env', 'Claude 设置覆盖', async () => {
       const keys = await (deps.claude ?? claudeOverrides)();

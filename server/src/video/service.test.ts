@@ -7,7 +7,8 @@ import { VideoFailure } from './api.js';
 import type { BrowserCookie } from './cookies.js';
 import type { FetchContext, FetchResult } from './fetchers/types.js';
 import { PlatformGate } from './gate.js';
-import { VideoService, loggedInFrom, type VideoServiceOptions } from './service.js';
+import { VideoService, loggedInFrom, videoProxyFor, type VideoServiceOptions } from './service.js';
+import { resetProxyRuntimeForTest, setProxyRuntime } from '../proxy/runtime.js';
 
 const dirs: string[] = [];
 const services: VideoService[] = [];
@@ -107,13 +108,13 @@ describe('VideoService', () => {
     expect(d2?.error?.code).toBe('COOLDOWN');
   });
 
-  it('国内平台直连（proxy 为空串），国外平台跟随设置', async () => {
+  it('国内外平台统一跟随内置代理', async () => {
     const { svc, calls } = setup(async (ctx) => imagesResult(ctx));
     const a = svc.inspect('https://www.douyin.com/video/7300000000000000001', {});
     await svc.wait(a.id, 5000);
     const b = svc.inspect(YT, {});
     await svc.wait(b.id, 5000);
-    expect(calls[0]!.proxy).toBe('');
+    expect(calls[0]!.proxy).toBeNull();
     expect(calls[1]!.proxy).toBeNull();
   });
 
@@ -176,6 +177,15 @@ describe('VideoService', () => {
     expect(st.cacheBytes).toBeGreaterThan(0);
     await svc.clearCache();
     expect((await svc.status()).cacheBytes).toBe(0);
+  });
+});
+
+describe('videoProxyFor', () => {
+  afterEach(() => resetProxyRuntimeForTest());
+  it('统一跟随网关', () => {
+    expect(videoProxyFor()).toBeNull();
+    setProxyRuntime({ mode: 'custom', gatewayPort: 18080 });
+    expect(videoProxyFor()).toBe('http://127.0.0.1:18080');
   });
 });
 

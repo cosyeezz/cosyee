@@ -11,7 +11,6 @@ interface Site {
   name: string;
   category: 'video' | 'community';
   login: Login;
-  direct?: boolean;
   today?: number;
   limit?: number;
   /** 冷却剩余分钟 */
@@ -21,9 +20,9 @@ interface Site {
 }
 
 const SITES: Site[] = [
-  { id: 'bilibili', name: 'B站', category: 'video', login: 'ok', direct: true, today: 3, limit: 20, hue: 230, mark: 'B' },
-  { id: 'douyin', name: '抖音', category: 'video', login: 'no', direct: true, today: 0, limit: 20, hue: 330, mark: '抖' },
-  { id: 'xiaohongshu', name: '小红书', category: 'video', login: 'ok', direct: true, today: 6, limit: 20, cool: 42, hue: 20, mark: '红' },
+  { id: 'bilibili', name: 'B站', category: 'video', login: 'ok', today: 3, limit: 20, hue: 230, mark: 'B' },
+  { id: 'douyin', name: '抖音', category: 'video', login: 'no', today: 0, limit: 20, hue: 330, mark: '抖' },
+  { id: 'xiaohongshu', name: '小红书', category: 'video', login: 'ok', today: 6, limit: 20, cool: 42, hue: 20, mark: '红' },
   { id: 'youtube', name: 'YouTube', category: 'video', login: 'ok', today: 20, limit: 20, hue: 30, mark: 'Y' },
   { id: 'tiktok', name: 'TikTok', category: 'video', login: 'unknown', today: 0, limit: 20, hue: 190, mark: 'T' },
   { id: 'x', name: 'X（Twitter）', category: 'community', login: 'ok', hue: 260, mark: 'X' },
@@ -94,7 +93,6 @@ function Lower({ cls }: { cls: string }) {
       <div className={`${cls}__grp`}>
         <p className={`${cls}__label`}>视频下载</p>
         <div className={`${cls}__card`}>
-          <div className={`${cls}__kv`}><span>代理</span><span className="sx-seg"><b>跟随系统</b><span>自定义</span></span></div>
           <div className={`${cls}__kv`}><span>时长上限</span><span className="sx-field">30<em>分钟</em></span></div>
           <div className={`${cls}__kv`}><span>每日上限</span><span className="sx-field">20<em>个 / 平台</em></span></div>
         </div>
@@ -126,7 +124,6 @@ function DraftA({ running }: { running: boolean }) {
               <li key={s.id} className="sx-a__row">
                 <span className="sx-a__name">
                   <span className="sx-a__name-text">{s.name}</span>
-                  {s.direct && <span className="sx-a__route">直连</span>}
                   <span className={`sx-a__tag is-${s.login}`} title={tipOf(s, running)}>
                     <i aria-hidden="true" />
                     {LOGIN_TEXT[s.login]}
@@ -143,7 +140,7 @@ function DraftA({ running }: { running: boolean }) {
       ))}
       <p className="sx-a__foot">
         <Icon name="info" size={12} />
-        <span>抖音 / 小红书 / B站 始终直连，不走代理。任一站点遇到风控都会自动暂停 60 分钟。</span>
+        <span>出网由内置代理统一管理。任一站点遇到风控都会自动暂停 60 分钟。</span>
       </p>
       <Lower cls="sx-a" />
     </section>
@@ -186,7 +183,6 @@ function DraftB({ running }: { running: boolean }) {
                 <span className="sx-b__main">
                   <span className="sx-b__line">
                     <span className="sx-b__name">{s.name}</span>
-                    {s.direct && <span className="sx-b__route" title="不走代理">直连</span>}
                   </span>
                   <Usage s={s} cls="sx-b" />
                 </span>
@@ -202,7 +198,7 @@ function DraftB({ running }: { running: boolean }) {
           </ul>
         </div>
       ))}
-      <p className="sx-b__foot">抖音 / 小红书 / B站 直连不走代理 · 任一站点遇到风控暂停 60 分钟</p>
+      <p className="sx-b__foot">出网由内置代理统一管理 · 任一站点遇到风控暂停 60 分钟</p>
       <Lower cls="sx-b" />
     </section>
   );

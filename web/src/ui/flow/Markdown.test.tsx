@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, onTestFinished, describe, expect, it, vi } from 'vitest';
+import * as browser from '../../core/browser';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { Markdown, clearMarkdownCache, getMarkdownCacheStats } from './Markdown';
@@ -15,13 +16,13 @@ function makeFiles(): FilesApi & { open: ReturnType<typeof vi.fn> } {
   return { cwd: 'F:\\proj', open: vi.fn(), reveal: vi.fn(), terminal: vi.fn() };
 }
 
-function mount(text: string, files: FilesApi | null = makeFiles(), baseFile?: string) {
+function mount(text: string, files: FilesApi | null = makeFiles(), baseFile?: string, variant?: 'vault') {
   host = document.createElement('div');
   document.body.appendChild(host);
   root = createRoot(host);
   act(() => root!.render(
     <FilesContext.Provider value={files}>
-      <Markdown text={text} baseFile={baseFile} />
+      <Markdown text={text} baseFile={baseFile} variant={variant} />
     </FilesContext.Provider>,
   ));
   return host;
@@ -31,6 +32,7 @@ afterEach(() => {
   act(() => root?.unmount());
   host?.remove();
   root = host = null;
+  vi.restoreAllMocks();
 });
 
 describe('Markdown 中日韩标点旁的强调', () => {
@@ -410,5 +412,39 @@ describe('Markdown 模块级 LRU 解析缓存', () => {
 
     mount(md, makeFiles(), 'F:\\proj\\README.md');
     expect(getMarkdownCacheStats()).toMatchObject({ size: 2, hits: 1, misses: 2 });
+  });
+});
+
+describe('备忘 Markdown', () => {
+  const url = 'vless://00000000-0000-4000-8000-000000000000@203.0.113.10:443?security=reality&fp=chrome#kr-direct';
+  const source = url + '\n\n`ssh seoul` [说明](https://example.org/)';
+
+  it('会话保留代理纯文本，行内代码没有复制按钮', () => {
+    const el = mount(source);
+    expect(el.querySelector('p')?.innerHTML).toBe(url.replace('&', '&amp;'));
+    expect(el.querySelector('button')).toBeNull();
+  });
+
+  it('保留中文片段，跳过代码和已有链接中的文本', () => {
+    const raw = 'hy2://abcdefghi#首尔';
+    const el = mount(raw + ' `ss://example` [tuic://example](https://example.org)', null, undefined, 'vault');
+    expect(el.querySelectorAll('.cz-md-copy-chip')).toHaveLength(1);
+    expect(el.querySelector('.cz-md-copy-chip')?.getAttribute('title')).toBe(raw);
+  });
+
+  it('备忘点击缩略片、代码和链接复制完整值，不触发行点击', async () => {
+    const copy = vi.spyOn(browser, 'copyText').mockResolvedValue(true);
+    const el = mount(source, null, undefined, 'vault');
+    const click = vi.fn();
+    document.body.addEventListener('click', click);
+    onTestFinished(() => document.body.removeEventListener('click', click));
+    const chip = el.querySelector('button')!;
+    expect(chip.textContent).toBe('vless://000000…#kr-direct');
+    expect(chip.title).toBe(url);
+    expect(el.querySelector('a')?.getAttribute('href')).toBe('https://example.org/');
+    for (const button of el.querySelectorAll('button')) await act(async () => button.click());
+    expect(copy.mock.calls).toEqual([[url], ['ssh seoul'], ['https://example.org/']]);
+    expect(chip.textContent).toBe('已复制');
+    expect(click).not.toHaveBeenCalled();
   });
 });

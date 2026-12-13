@@ -182,7 +182,7 @@ export class KernelManager {
 
   // —— 订阅 ——
 
-  async addSubscription(input: { name?: string; url?: string; content?: string; kind?: SubMeta['kind'] }): Promise<SubMeta> {
+  async addSubscription(input: { allowDirect?: boolean; name?: string; url?: string; content?: string; kind?: SubMeta['kind'] }): Promise<SubMeta> {
     const url = input.url?.trim();
     const content = input.content?.trim();
     if (!url && !content) throw new Error('请填写订阅链接或粘贴订阅内容');
@@ -192,7 +192,7 @@ export class KernelManager {
     let via: string | undefined;
     let guessed: string | undefined;
     if (url) {
-      const r = await this.fetchBody(url, false);
+      const r = await this.fetchBody(url, false, input.allowDirect);
       body = r.body;
       via = r.via;
       guessed = r.name;
@@ -209,13 +209,13 @@ export class KernelManager {
     return meta;
   }
 
-  async updateSubscription(id: string, scheduled = false): Promise<void> {
+  async updateSubscription(id: string, scheduled = false, allowDirect = false): Promise<void> {
     const meta = this.meta(id);
     const sec = this.deps.secrets.get(id);
     if (!sec?.url) throw new Error('这条订阅是粘贴的内容，没有可更新的链接');
     const rt = this.subs.get(id) ?? { parsed: null };
     try {
-      const r = await this.fetchBody(sec.url, scheduled);
+      const r = await this.fetchBody(sec.url, scheduled, allowDirect);
       const parsed = parseSubscription(id, r.body);
       if (!parsed.nodes.length) throw new Error(`没有解析出可用节点：${parsed.errors.slice(0, 3).join('；') || '格式不支持'}`);
       this.deps.secrets.put(id, meta.name, { url: sec.url, body: r.body });
@@ -286,9 +286,9 @@ export class KernelManager {
     }
   }
 
-  private async fetchBody(url: string, gatewayOnly: boolean): Promise<{ body: string; via: string; name?: string }> {
+  private async fetchBody(url: string, gatewayOnly: boolean, allowDirect = false): Promise<{ body: string; via: string; name?: string }> {
     const fetchSub = this.deps.fetchSub ?? defaultFetchSub;
-    const { value, via } = await withBootstrap({ ...this.deps.bootstrap(), gatewayOnly }, (f) => fetchSub(f, url));
+    const { value, via } = await withBootstrap({ ...this.deps.bootstrap(), gatewayOnly, allowDirect }, (f) => fetchSub(f, url));
     return { ...value, via };
   }
 

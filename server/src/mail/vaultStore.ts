@@ -1,7 +1,6 @@
 // 基于通用加密存储 VaultService（第二版类型模型）的邮箱账号存储实现：
 // 条目类型 mail；label -> f.title；email/host/port/secure/user/mailbox -> p['mail.*']；
 // password -> secrets['mail.password']（🔒字段级加密，仅 IMAP 登录时通过 revealParam 读取）；
-// color/createdAt -> u；proxy -> l.proxy（本机字段，不同步）。
 import crypto from 'node:crypto';
 import { hlcMs, type VaultItemView, type VaultService } from '../vault/index.js';
 import { HttpError } from '../workspaces.js';
@@ -47,8 +46,6 @@ function viewToAccount(v: VaultItemView): MailAccount {
   const p = v.params;
   const u = v.ui;
   const email = typeof p['mail.address'] === 'string' ? p['mail.address'] : '';
-  const proxyRaw = v.local.proxy;
-  const proxy = typeof proxyRaw === 'string' && proxyRaw.trim() ? proxyRaw.trim() : 'auto';
   const portRaw = p['mail.port'];
   const port = typeof portRaw === 'number' && Number.isInteger(portRaw) ? portRaw : 993;
   const secureRaw = p['mail.secure'];
@@ -83,7 +80,6 @@ function viewToAccount(v: VaultItemView): MailAccount {
     secure,
     user: typeof p['mail.user'] === 'string' && p['mail.user'] ? p['mail.user'] : email,
     color: typeof colorRaw === 'string' && HEX_COLOR_RE.test(colorRaw) ? colorRaw : MAIL_COLOR_PALETTE[0]!,
-    proxy,
     mailbox: typeof p['mail.mailbox'] === 'string' && p['mail.mailbox'] ? p['mail.mailbox'] : 'INBOX',
     createdAt,
     authType,
@@ -142,7 +138,6 @@ export class VaultMailStore implements MailAccountStore {
       .sort((a, b) => a.createdAt - b.createdAt || cmpStr(a.id, b.id));
   }
 
-  /** 新增账号（密码 / refresh token 走 secrets 字段级加密；proxy 存本机 local） */
   async create(input: MailAccountInput, extra?: { refreshToken?: string }): Promise<MailAccount> {
     const email = input.email?.trim() ?? '';
     const host = input.host?.trim() ?? '';
@@ -159,7 +154,6 @@ export class VaultMailStore implements MailAccountStore {
     const color = HEX_COLOR_RE.test(rawColor) ? rawColor : this.pickColor(existing.length);
 
     const id = generateId();
-    const proxy = input.proxy?.trim() || 'auto';
     const secrets: Record<string, string | null> = {};
     if (password) secrets['mail.password'] = password;
     if (extra?.refreshToken) secrets['mail.refreshToken'] = extra.refreshToken;
@@ -202,7 +196,6 @@ export class VaultMailStore implements MailAccountStore {
       },
       {
         ...(Object.keys(secrets).length > 0 ? { secrets } : {}),
-        local: { proxy },
       },
     );
     return viewToAccount(view);
@@ -243,7 +236,6 @@ export class VaultMailStore implements MailAccountStore {
       secrets['mail.recoveryCodes'] = patch.recoveryCodes;
     }
 
-    const nextProxy = patch.proxy !== undefined ? patch.proxy.trim() || 'auto' : cur.proxy;
     const nextAuthType: MailAuthType =
       patch.authType === 'oauth-ms'
         ? 'oauth-ms'
@@ -291,7 +283,6 @@ export class VaultMailStore implements MailAccountStore {
       },
       {
         ...(Object.keys(secrets).length > 0 ? { secrets } : {}),
-        local: { proxy: nextProxy },
       },
     );
     return viewToAccount(view);
@@ -324,7 +315,6 @@ export class VaultMailStore implements MailAccountStore {
       },
       {
         secrets: { 'mail.refreshToken': refreshToken },
-        local: { proxy: cur.proxy },
       },
     );
     return viewToAccount(view);
@@ -357,7 +347,6 @@ export class VaultMailStore implements MailAccountStore {
         },
       },
       {
-        local: { proxy: cur.proxy },
       },
     );
   }

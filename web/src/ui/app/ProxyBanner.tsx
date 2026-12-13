@@ -14,7 +14,7 @@ export function isProxyStatus(v: unknown): v is ProxyStatus {
 }
 
 export function proxyDown(st: ProxyStatus | null): boolean {
-  return !!st && st.mode !== 'off' && st.health.reachable === false;
+  return !!st && st.mode !== 'off' && (!!st.gatewayError || st.health.reachable === false);
 }
 
 export function ProxyBanner({ hidden = false }: { hidden?: boolean }) {
@@ -27,7 +27,7 @@ export function ProxyBanner({ hidden = false }: { hidden?: boolean }) {
   const why = st!.health.error ? `：${st!.health.error}` : '';
   return (
     <div className="cz-app__notice cz-app__notice--warn" role="status" title={st!.health.upstream ?? undefined}>
-      代理不可达，服务端已断网保护{why}
+      {st!.gatewayError ? '网关未启动，已阻断全部非直连列表请求' : '代理不可达，服务端已断网保护'}{why}
     </div>
   );
 }

@@ -60,7 +60,6 @@ function mkAvd(patch: Partial<AndroidAvd> = {}): AndroidAvd {
     serial: null,
     phoneNumber: null,
     carrier: null,
-    proxy: { enabled: false, url: 'http://127.0.0.1:7890' },
     pendingRestart: false,
     startedByCosyee: false,
     lastError: null,
@@ -100,7 +99,6 @@ function mkClient(overrides: Partial<AndroidPanelClient> = {}): AndroidPanelClie
     androidRestore: vi.fn(async () => ({ ok: true as const })),
     androidSetPhone: vi.fn(async () => ({ ok: true as const })),
     androidSetCarrier: vi.fn(async () => ({ ok: true as const })),
-    androidSetProxy: vi.fn(async () => ({ ok: true as const })),
     androidDelete: vi.fn(async () => ({ ok: true as const })),
     androidSms: vi.fn(async () => ({ ok: true as const })),
     androidOpen: vi.fn(async () => ({ ok: true as const })),
@@ -146,7 +144,7 @@ describe('AndroidPanel 模式分流与远程投屏', () => {
     expect(detectAndroidPanelMode()).toBe('remote-bridge');
   });
 
-  it('本机全局代理（TUN）时代理行给出提示，开着模拟器代理时标红', async () => {
+  it('本机全局代理（TUN）时只显示提示', async () => {
     const hostTun = { iface: 'singbox_tun', procs: ['sing-box'] };
     const client = mkClient({ androidState: vi.fn(async () => mkState({ hostTun })) });
     mount(<AndroidPanel open onClose={() => {}} client={client} mode="local" />);
@@ -154,25 +152,15 @@ describe('AndroidPanel 模式分流与远程投屏', () => {
     const expand = () => act(() => (document.querySelector('.cz-an-avd__main') as HTMLButtonElement).click());
     expand();
     const hintOf = () => [...document.querySelectorAll('.cz-tn-hint')].find((e) => e.textContent?.includes('全局代理'));
-    expect(hintOf()?.textContent).toBe('本机已开全局代理（sing-box，网卡 singbox_tun），模拟器不用开代理。');
-    expect(hintOf()?.classList.contains('is-bad')).toBe(false);
-    act(() => root?.unmount());
-
-    const on = mkClient({
-      androidState: vi.fn(async () => mkState({ hostTun, avds: [mkAvd({ proxy: { enabled: true, url: 'http://127.0.0.1:10808' } })] })),
-    });
-    mount(<AndroidPanel open onClose={() => {}} client={on} mode="local" />);
-    await flush();
-    expand();
-    expect(hintOf()?.textContent).toContain('开着模拟器代理会让 HTTPS 网页打不开，建议关掉');
-    expect(hintOf()?.classList.contains('is-bad')).toBe(true);
+    expect(hintOf()?.textContent).toContain('本机已开全局代理（sing-box）');
+    expect(document.querySelector('[aria-label="代理地址"]')).toBeNull();
   });
 
   it('没有全局代理时不显示提示', async () => {
     mount(<AndroidPanel open onClose={() => {}} client={mkClient()} mode="local" />);
     await flush();
     act(() => (document.querySelector('.cz-an-avd__main') as HTMLButtonElement).click());
-    expect(document.body.textContent).toContain('走本机代理');
+    expect(document.body.textContent).not.toContain('走本机代理');
     expect(document.body.textContent).not.toContain('全局代理');
   });
 

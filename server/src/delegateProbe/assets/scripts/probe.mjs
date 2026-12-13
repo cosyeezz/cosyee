@@ -495,9 +495,16 @@ async function probeAgy(ctx) {
     }
     const headers = { ...req.headers, host: 'daily-cloudcode-pa.googleapis.com' };
     delete headers['content-length'];
+    const proxy = process.env.HTTPS_PROXY || process.env.https_proxy;
+    if (proxy && !http.setGlobalProxyFromEnv) {
+      res.writeHead(502);
+      res.end('Node does not support proxyEnv');
+      return;
+    }
+    const agent = proxy ? new https.Agent({ proxyEnv: { HTTPS_PROXY: proxy } }) : undefined;
     const proxyReq = https.request(
       'https://daily-cloudcode-pa.googleapis.com' + urlStr,
-      { method: req.method, headers },
+      { method: req.method, headers, agent },
       (proxyRes) => {
         res.writeHead(proxyRes.statusCode || 502, proxyRes.headers);
         proxyRes.pipe(res);

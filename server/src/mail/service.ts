@@ -48,7 +48,6 @@ import type {
   MailOAuthJob,
   MailOAuthStart,
   MailPreset,
-  MailProxy,
   MailRevealField,
   MailSettings,
   MailSettingsPatch,
@@ -201,7 +200,6 @@ export class MailService {
           const s = this.getSettings();
           return { clientId: s.msClientId, tenant: s.msTenant };
         }),
-      resolveProxy: opts.resolveProxy,
       fetchFn: opts.fetchFn,
       now: this.now,
       pollDelayMs: opts.oauthPollDelayMs,
@@ -215,7 +213,6 @@ export class MailService {
     this.pool = new ImapPool({
       factory: opts.factory,
       idleTimeoutMs: opts.idleTimeoutMs,
-      resolveProxy: opts.resolveProxy,
       resolveAccessToken: (acc) => this.oauth.getAccessToken(acc),
       now: this.now,
     });
@@ -493,7 +490,6 @@ export class MailService {
           },
           {
             ...(Object.keys(secrets).length > 0 ? { secrets } : {}),
-            local: { proxy: acc.proxy },
             hlcOverride: formatHlc(ts, 0, 'legacy'),
           },
         );
@@ -549,7 +545,6 @@ export class MailService {
     const port = input.port !== undefined ? Number(input.port) : (existing?.port ?? 993);
     const secure = input.secure !== undefined ? Boolean(input.secure) : (existing?.secure ?? true);
     const user = (input.user?.trim() || existing?.user || email).trim();
-    const proxy = input.proxy?.trim() || existing?.proxy || 'auto';
 
     if (authType === 'oauth-ms') {
       const oauthJobId = input.oauthJobId?.trim() ?? '';
@@ -567,7 +562,6 @@ export class MailService {
           secure,
           user,
           password: '',
-          proxy,
           authType: 'oauth-ms',
           accessToken,
         });
@@ -579,7 +573,6 @@ export class MailService {
         secure,
         user,
         password: '',
-        proxy,
         authType: 'oauth-ms',
         refreshToken: existing!.refreshToken,
       });
@@ -591,8 +584,7 @@ export class MailService {
     if (!Number.isInteger(port) || port < 1 || port > 65535) throw new HttpError(400, '端口号无效');
     if (!user) throw new HttpError(400, '缺少用户名或邮箱地址');
     if (!password) throw new HttpError(400, '缺少密码或授权码');
-
-    return this.pool.testConnection({ host, port, secure, user, password, proxy });
+    return this.pool.testConnection({ host, port, secure, user, password });
   }
 
   /** 新增账号：先测试连通，通过才保存 */
@@ -602,7 +594,6 @@ export class MailService {
     const port = Number(input.port);
     const authType = input.authType === 'oauth-ms' ? 'oauth-ms' : 'password';
     const user = input.user?.trim() || email;
-    const proxy = input.proxy?.trim() || 'auto';
 
     if (!email) throw new HttpError(400, '缺少邮箱地址');
     if (!host) throw new HttpError(400, '缺少 IMAP 服务器地址');
@@ -618,7 +609,6 @@ export class MailService {
         secure: Boolean(input.secure),
         user,
         password: '',
-        proxy,
         authType: 'oauth-ms',
         accessToken: tokens.accessToken,
       });
@@ -639,7 +629,6 @@ export class MailService {
       secure: Boolean(input.secure),
       user,
       password,
-      proxy,
     });
     if (!testRes.ok) {
       throw new HttpError(400, testRes.message || 'IMAP 连接测试失败');
@@ -657,7 +646,6 @@ export class MailService {
     const nextPort = patch.port !== undefined ? Number(patch.port) : existing.port;
     const nextSecure = patch.secure !== undefined ? Boolean(patch.secure) : existing.secure;
     const nextUser = patch.user !== undefined ? patch.user.trim() || nextEmail : existing.user;
-    const nextProxy = patch.proxy !== undefined ? patch.proxy.trim() || 'auto' : existing.proxy;
     const nextAuthType = patch.authType ?? existing.authType ?? 'password';
     const passwordChanged = nextAuthType !== 'oauth-ms' && typeof patch.password === 'string' && patch.password.length > 0;
     const nextPassword = passwordChanged ? patch.password! : existing.password;
@@ -667,8 +655,7 @@ export class MailService {
       nextHost !== existing.host ||
       nextPort !== existing.port ||
       nextSecure !== existing.secure ||
-      nextUser !== existing.user ||
-      nextProxy !== existing.proxy;
+      nextUser !== existing.user;
 
     if (connChanged) {
       const testRes = await this.pool.testConnection({
@@ -678,7 +665,6 @@ export class MailService {
         secure: nextSecure,
         user: nextUser,
         password: nextPassword,
-        proxy: nextProxy,
         authType: nextAuthType,
         refreshToken: existing.refreshToken,
       });
@@ -1199,7 +1185,7 @@ export class MailService {
   }
 
   /** 启动微软 OAuth2 设备码登录（新增账号或已有账号重新授权） */
-  async startMsOAuth(input: { email?: string; accountId?: string; proxy?: MailProxy }): Promise<MailOAuthStart> {
+  async startMsOAuth(input: { email?: string; accountId?: string }): Promise<MailOAuthStart> {
     const accountId = input.accountId?.trim() || undefined;
     let existing: ResolvedMailAccount | null = null;
     if (accountId) {
@@ -1213,11 +1199,9 @@ export class MailService {
     const port = existing?.port || 993;
     const secure = existing?.secure ?? true;
     const user = existing?.user || email;
-    const proxy = input.proxy?.trim() || existing?.proxy || 'auto';
 
     return this.oauth.startDeviceLogin({
       email,
-      proxy,
       verifyImap: async (accessToken) => {
         const res = await this.pool.testConnection({
           host,
@@ -1225,7 +1209,6 @@ export class MailService {
           secure,
           user,
           password: '',
-          proxy,
           authType: 'oauth-ms',
           accessToken,
         });

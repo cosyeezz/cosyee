@@ -8,8 +8,6 @@ import { Fold, useFoldOpen } from '../context/Fold';
 import { Icon } from '../icons/Icon';
 import './VideoSection.css';
 
-/** 始终直连（不走代理）的平台 */
-const DOMESTIC = new Set<SocialPlatform>(['douyin', 'xiaohongshu', 'bilibili']);
 /** 站点色块：低彩度同明度，只换色相 */
 const TILE: Record<SocialPlatform, { mark: string; hue: number }> = {
   bilibili: { mark: 'B', hue: 230 },
@@ -117,12 +115,11 @@ export function VideoSection() {
               </ul>
             </div>
           ))}
-          <p className="cz-vset__sites-foot">抖音 / 小红书 / B站 直连不走代理 · 任一站点遇到风控暂停 60 分钟</p>
+          <p className="cz-vset__sites-foot">出网由内置代理统一管理 · 任一站点遇到风控暂停 60 分钟</p>
 
           <div className="cz-vset__group">
             <div className="cz-vset__sub"><span>视频下载</span></div>
             <div className="cz-vset__card">
-              <ProxyRow value={status.settings.proxy} onSave={(proxy) => save({ proxy })} />
               <NumberRow
                 label="时长上限"
                 unit="分钟"
@@ -223,7 +220,6 @@ function SiteRow({ s, now }: { s: SocialSiteStatus; now: number }) {
       <span className="cz-vset__site-main">
         <span className="cz-vset__site-line">
           <span className="cz-vset__site-name">{s.name}</span>
-          {DOMESTIC.has(s.platform) && <span className="cz-vset__route" title="不走代理">直连</span>}
         </span>
         {cooling ? (
           <span className="cz-vset__cool" title={s.cooldownReason ?? '遇到风控，暂停中'}>
@@ -253,61 +249,6 @@ function SiteRow({ s, now }: { s: SocialSiteStatus; now: number }) {
         {opening ? '打开中…' : BTN_TEXT[kind]}
       </button>
     </li>
-  );
-}
-
-function ProxyRow({ value, onSave }: { value: string; onSave: (v: string) => void }) {
-  const [text, setText] = useState(value === 'system' ? '' : value);
-  const [mode, setMode] = useState<'system' | 'custom'>(value === 'system' ? 'system' : 'custom');
-  const [invalid, setInvalid] = useState(false);
-  useEffect(() => {
-    setMode(value === 'system' ? 'system' : 'custom');
-    if (value !== 'system') setText(value);
-  }, [value]);
-  const commit = () => {
-    const v = text.trim();
-    if (!v) return;
-    if (!/^(https?|socks5h?):\/\/\S+$/i.test(v)) { setInvalid(true); return; }
-    setInvalid(false);
-    if (v !== value) onSave(v);
-  };
-  return (
-    <div className="cz-vset__block">
-      <div className="cz-vset__row">
-        <span className="cz-vset__label">代理</span>
-        <span className="cz-vset__seg" role="radiogroup" aria-label="代理">
-          <button
-            type="button" role="radio" aria-checked={mode === 'system'} className={mode === 'system' ? 'is-on' : ''}
-            onClick={() => { setMode('system'); setInvalid(false); if (value !== 'system') onSave('system'); }}
-          >
-            跟随系统
-          </button>
-          <button
-            type="button" role="radio" aria-checked={mode === 'custom'} className={mode === 'custom' ? 'is-on' : ''}
-            onClick={() => setMode('custom')}
-          >
-            自定义
-          </button>
-          <span className={`cz-vset__seg-thumb${mode === 'custom' ? ' is-right' : ''}`} aria-hidden="true" />
-        </span>
-      </div>
-      {mode === 'custom' && (
-        <div className="cz-vset__proxy">
-          <input
-            className={`cz-vset__input${invalid ? ' is-invalid' : ''}`}
-            placeholder="http://127.0.0.1:7890"
-            value={text}
-            spellCheck={false}
-            aria-label="代理地址"
-            aria-invalid={invalid || undefined}
-            onChange={(e) => { setText(e.target.value); setInvalid(false); }}
-            onBlur={commit}
-            onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); commit(); } }}
-          />
-          {invalid && <p className="cz-vset__note is-error">支持 http:// https:// socks5:// 开头的地址</p>}
-        </div>
-      )}
-    </div>
   );
 }
 

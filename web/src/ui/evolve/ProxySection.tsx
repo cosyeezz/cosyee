@@ -42,6 +42,7 @@ function isProxySettings(v: unknown): v is ProxySettings {
 
 export function proxyBadge(st: ProxyStatus | null): { variant: 'neutral' | 'ok' | 'danger'; text: string } {
   if (!st || st.mode === 'off') return { variant: 'neutral', text: '未启用' };
+  if (st.gatewayError) return { variant: 'danger', text: '网关未启动 · 已阻断外网' };
   if (st.health.reachable === true) return { variant: 'ok', text: '已连通' };
   if (st.health.reachable === false) return { variant: 'danger', text: '不可达 · 已断网' };
   return { variant: 'neutral', text: '检测中' };
@@ -89,10 +90,20 @@ export function ProxySection({ active, kick, onNotice }: ProxySectionProps) {
     setBusy(key);
     try {
       const r = await api.saveProxySettings(patch);
+      if (r.restartRequired) {
+        const manual = '代理设置已更改，请手动重启服务端和客户端。已启动的浏览器和子进程可能仍使用旧设置。';
+        const restart = window.cosyeeDesktop?.restartProxy;
+        if (!restart) {
+          onNotice(manual);
+          window.alert(manual);
+        } else if (window.confirm('代理设置已更改，将重启服务与客户端。现在重启吗？')) {
+          if (!await restart().catch(() => false)) window.alert(manual);
+        } else onNotice(manual);
+      }
       if (!alive.current) return true;
       if (isProxySettings(r.settings)) setSettings(r.settings);
       if (isProxyStatus(r.status)) setStatus(r.status);
-      if (ok) onNotice(ok);
+      if (ok && !r.restartRequired) onNotice(ok);
       return true;
     } catch (e) {
       onNotice(`保存失败：${errText(e)}`);

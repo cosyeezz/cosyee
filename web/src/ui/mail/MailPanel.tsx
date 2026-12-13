@@ -93,7 +93,7 @@ export interface MailClient {
   digests(o?: { limit?: number; offset?: number }): Promise<MailDigestSummary[]>;
   digest(id: string): Promise<MailDigestDetail>;
   digestRun(kind?: MailDigestKind): Promise<MailDigestDetail>;
-  oauthStart(input: { email: string; accountId?: string; proxy?: string }): Promise<MailOAuthStart>;
+  oauthStart(input: { email: string; accountId?: string }): Promise<MailOAuthStart>;
   oauthJob(jobId: string): Promise<MailOAuthJob>;
   attachmentUrl(id: string, index: number, download?: boolean): string;
   /** 查看加密凭据（按需调用，不预取） */

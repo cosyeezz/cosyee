@@ -1,5 +1,5 @@
 // Node 全局 dispatcher：内置 fetch 与 undici 请求按白名单分流，白名单直连，其余经本地网关。
-// 网关是本机地址，断网保护由网关负责；代理未生效时全部直连（与原行为一致）。
+// 网关是本机地址，断网保护由网关负责；仅关闭时全部直连，网关未就绪时阻断非白名单请求。
 import { Agent, Dispatcher, ProxyAgent, getGlobalDispatcher, setGlobalDispatcher } from 'undici';
 import { getProxyRuntime, proxyActive, type ProxyRuntime } from './runtime.js';
 import { createDirectMatcher, type DirectMatcher } from './match.js';
@@ -22,19 +22,15 @@ export class CosyeeDispatcher extends Dispatcher {
   /** 按当前运行时选 dispatcher；导出供测试 */
   pick(origin: string | URL | undefined): { via: 'direct' | 'gateway'; dispatcher: Dispatcher } {
     const rt = this.runtime();
-    if (!proxyActive(rt) || !origin) return { via: 'direct', dispatcher: this.directAgent };
-    let host: string;
-    try {
-      host = new URL(String(origin)).hostname;
-    } catch {
-      return { via: 'direct', dispatcher: this.directAgent };
-    }
+    if (rt.mode === 'off') return { via: 'direct', dispatcher: this.directAgent };
+    const host = new URL(String(origin)).hostname;
     const key = `${rt.directCidrs.join(',')}|${rt.directDomains.join(',')}`;
     if (key !== this.matcherKey) {
       this.matcherKey = key;
       this.matcher = createDirectMatcher(rt.directCidrs, rt.directDomains);
     }
     if (this.matcher.match(host)) return { via: 'direct', dispatcher: this.directAgent };
+    if (!proxyActive(rt)) throw new Error(rt.gatewayError || '网关未启动，已阻断外网');
     if (this.proxyPort !== rt.gatewayPort || !this.proxyAgent) {
       const old = this.proxyAgent;
       this.proxyAgent = new ProxyAgent({ uri: `http://127.0.0.1:${rt.gatewayPort}` });

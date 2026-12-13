@@ -444,7 +444,7 @@ export async function resolveShortLink(
   return current;
 }
 
-/** 是否为国内平台（需强制直连） */
+/** 是否为国内平台 */
 export function isDomestic(p: Platform): boolean {
   return p === 'douyin' || p === 'xiaohongshu' || p === 'bilibili';
 }

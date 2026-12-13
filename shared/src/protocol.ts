@@ -3309,15 +3309,13 @@ export interface VideoJobView {
 }
 
 export interface VideoSettings {
-  /** 'system' = 跟随系统代理；否则为 http(s):// 或 socks5:// 代理地址 */
-  proxy: string;
   /** 时长上限（分钟，1–180） */
   maxMinutes: number;
   /** 每平台每日上限（1–100） */
   dailyLimit: number;
 }
 
-export const DEFAULT_VIDEO_SETTINGS: VideoSettings = { proxy: 'system', maxMinutes: 30, dailyLimit: 30 };
+export const DEFAULT_VIDEO_SETTINGS: VideoSettings = { maxMinutes: 30, dailyLimit: 30 };
 
 export interface VideoPlatformStatus {
   platform: VideoPlatform;

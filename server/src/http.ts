@@ -2989,15 +2989,13 @@ export function createHandler(deps: HttpDeps) {
       if (method === 'POST' && p === '/api/proxy/selfcheck') {
         const profile = deps.browser?.status().profiles.find(profile => profile.running);
         const ws = profile && deps.browser?.session(profile.id).chrome.wsEndpoint();
-        const mail = () => (deps.mail?.listAccounts() ?? []).filter(a => a.proxy === 'none').map(a => a.label || a.email);
-        return sendJson(res, 200, await px.check(ws ?? undefined, mail));
+        return sendJson(res, 200, await px.check(ws ?? undefined));
       }
       if (method === 'GET' && p === '/api/proxy/settings') return sendJson(res, 200, px.getSettings());
       if (method === 'POST' && p === '/api/proxy/settings') {
         const body = await readJson(req);
         try {
-          const settings = await px.update(body);
-          return sendJson(res, 200, { settings, status: px.status() });
+          return sendJson(res, 200, await px.updateWithStatus(body));
         } catch (e) {
           throw new HttpError(400, e instanceof Error ? e.message : String(e));
         }
@@ -3020,6 +3018,7 @@ export function createHandler(deps: HttpDeps) {
         const body = await readJson(req);
         return kernelOp(() =>
           px.kernel.addSubscription({
+            allowDirect: body.allowDirect === true,
             name: typeof body.name === 'string' ? body.name : undefined,
             url: typeof body.url === 'string' ? body.url : undefined,
             content: typeof body.content === 'string' ? body.content : undefined,
@@ -3030,7 +3029,10 @@ export function createHandler(deps: HttpDeps) {
       const subM = /^\/api\/proxy\/subscriptions\/([\w-]+)(\/update)?$/.exec(p);
       if (subM) {
         const id = subM[1]!;
-        if (method === 'POST' && subM[2]) return kernelOp(() => px.kernel.updateSubscription(id));
+        if (method === 'POST' && subM[2]) {
+          const allowDirect = (await readJson(req)).allowDirect === true;
+          return kernelOp(() => px.kernel.updateSubscription(id, false, allowDirect));
+        }
         if (method === 'PATCH' && !subM[2]) {
           const body = await readJson(req);
           return kernelOp(() => px.kernel.patchSubscription(id, { name: body.name, kind: body.kind }));
@@ -3049,9 +3051,10 @@ export function createHandler(deps: HttpDeps) {
       }
       const instM = /^\/api\/proxy\/kernels\/(mihomo|xray)\/install$/.exec(p);
       if (method === 'POST' && instM) {
+        const allowDirect = (await readJson(req)).allowDirect === true;
         const kind = instM[1] as 'mihomo' | 'xray';
         return kernelOp(async () => {
-          await px.kernel.installs[kind].install(() => px.kernel.procs[kind].stop());
+          await px.kernel.installs[kind].install(() => px.kernel.procs[kind].stop(), allowDirect);
           await px.kernel.apply();
         });
       }

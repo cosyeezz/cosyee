@@ -231,7 +231,6 @@ describe('MailService：更新不重测 IMAP 与 vault 迁移', () => {
     let connectCount = 0;
     const svc = new MailService({
       dataDir: path.join(dir, 'mail'),
-      resolveProxy: async () => undefined,
       factory: makeFakeImapFactory(() => {
         connectCount++;
       }),
@@ -291,7 +290,6 @@ describe('MailService：更新不重测 IMAP 与 vault 迁移', () => {
     const svc = new MailService({
       dataDir: mailDir,
       vault,
-      resolveProxy: async () => undefined,
       factory: makeFakeImapFactory(),
     });
     cleanups.push(() => svc.stop());
@@ -325,7 +323,6 @@ describe('HTTP 路由：reveal / fill / 2fa code 鉴权与 agent accounts 脱敏
     const dir = makeTmpDir('cosyee-mail-http-');
     const mail = new MailService({
       dataDir: path.join(dir, 'mail'),
-      resolveProxy: async () => undefined,
       factory: makeFakeImapFactory(),
     });
     cleanups.push(() => mail.stop());

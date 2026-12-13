@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { gatewayUrl, resetProxyRuntimeForTest, setProxyRuntime } from '../proxy/runtime.js';
 import {
   MailService,
   MailStore,
@@ -16,7 +17,6 @@ import {
   generateKey,
   hasAttachments,
   inlineCidImages,
-  resolveMailProxy,
   type ImapClientLike,
 } from './index.js';
 import { VaultService } from '../vault/service.js';
@@ -209,7 +209,7 @@ describe('mail id & helpers', () => {
     expect(decodeMessageId(':1:2')).toBeNull();
   });
 
-  it('hasAttachments / inlineCidImages / resolveMailProxy / formatImapError', async () => {
+  it('hasAttachments / inlineCidImages / formatImapError', async () => {
     expect(hasAttachments({ type: 'text/plain' })).toBe(false);
     expect(
       hasAttachments({
@@ -231,20 +231,12 @@ describe('mail id & helpers', () => {
     ]);
     expect(inlined).toContain('data:image/png;base64,UE5HREFUQQ==');
 
-    expect(await resolveMailProxy('none')).toBeUndefined();
-    expect(await resolveMailProxy('socks5://127.0.0.1:1080')).toBe('socks5://127.0.0.1:1080');
-    expect(
-      await resolveMailProxy('auto', {
-        env: { HTTPS_PROXY: 'http://127.0.0.1:7890' },
-        readSystemProxy: async () => null,
-      }),
-    ).toBe('http://127.0.0.1:7890');
-    expect(
-      await resolveMailProxy('auto', {
-        env: {},
-        readSystemProxy: async () => 'http://127.0.0.1:8888',
-      }),
-    ).toBe('http://127.0.0.1:8888');
+    setProxyRuntime({ mode: 'system', gatewayPort: 18080 });
+    try {
+      expect(gatewayUrl()).toBe('http://127.0.0.1:18080');
+    } finally {
+      resetProxyRuntimeForTest();
+    }
 
     const err = Object.assign(new Error('Command failed'), {
       responseText: 'Invalid credentials (Failure)',
@@ -305,7 +297,6 @@ describe('MailService (假 IMAP 客户端)', () => {
     const svc = new MailService({
       dataDir: tmpDir,
       factory: () => failClient,
-      resolveProxy: async () => undefined,
     });
 
     await expect(
@@ -341,7 +332,6 @@ describe('MailService (假 IMAP 客户端)', () => {
     const svc = new MailService({
       dataDir: tmpDir,
       now: () => nowMs,
-      resolveProxy: async () => undefined,
       factory: (opts) => {
         if (opts.host === 'imap.a.test') return clientA;
         if (failB) {
@@ -441,7 +431,6 @@ describe('MailService (假 IMAP 客户端)', () => {
 
     const svc = new MailService({
       dataDir: tmpDir,
-      resolveProxy: async () => undefined,
       factory: (opts) => (opts.host === 'imap.gmail.com' ? gmailClient : qqClient),
     });
 
@@ -508,7 +497,7 @@ describe('VaultMailStore & MailService vault 迁移', () => {
     return vault;
   }
 
-  it('VaultMailStore CRUD、留空密码保持原值、proxy 存 localFields', async () => {
+  it('VaultMailStore CRUD、留空密码保持原值、忽略旧 proxy', async () => {
     const gh = new FakeVaultGitHub();
     const vault = await createEnabledVault(tmpDir, gh);
     try {
@@ -519,15 +508,15 @@ describe('VaultMailStore & MailService vault 迁移', () => {
         port: 993,
         secure: true,
         password: 'secret-pw-1',
-        proxy: 'http://127.0.0.1:7890',
+        ...{ proxy: 'none' },
       });
       expect(a1.color).toBe(MAIL_COLOR_PALETTE[0]);
-      expect(a1.proxy).toBe('http://127.0.0.1:7890');
+      expect(a1).not.toHaveProperty('proxy');
       expect((a1 as any).password).toBeUndefined();
 
-      // 验证 proxy 存在 localFields，而不是同步字段里；密码通过字段级加密密封，list/get 不含明文
+      // 验证不再保存 proxy；密码通过字段级加密密封，list/get 不含明文
       const raw = vault.getItem(a1.id)!;
-      expect(raw.local.proxy).toBe('http://127.0.0.1:7890');
+      expect(raw.local.proxy).toBeUndefined();
       expect(raw.params.proxy).toBeUndefined();
       expect(raw.params['mail.password']).toEqual({ has: true });
       expect(vault.revealParam(a1.id, 'mail.password')).toBe('secret-pw-1');
@@ -535,10 +524,10 @@ describe('VaultMailStore & MailService vault 迁移', () => {
       // 读出明文密码
       expect(store.getResolved(a1.id)?.password).toBe('secret-pw-1');
 
-      // 更新 label 且密码留空，保留旧密码；修改 proxy
-      await store.update(a1.id, { label: '工作邮箱', password: '', proxy: 'none' });
+      // 更新 label 且密码留空，保留旧密码
+      await store.update(a1.id, { label: '工作邮箱', password: '' });
       expect(store.get(a1.id)?.label).toBe('工作邮箱');
-      expect(store.get(a1.id)?.proxy).toBe('none');
+      expect(store.get(a1.id)).not.toHaveProperty('proxy');
       expect(store.getResolved(a1.id)?.password).toBe('secret-pw-1');
 
       // 删除
@@ -562,7 +551,7 @@ describe('VaultMailStore & MailService vault 迁移', () => {
       port: 993,
       secure: true,
       password: 'legacy-auth-code',
-      proxy: 'http://127.0.0.1:1080',
+      ...{ proxy: 'http://127.0.0.1:1080' },
     });
 
     const keystoreA = new MemoryVaultKeystore();
@@ -582,7 +571,6 @@ describe('VaultMailStore & MailService vault 迁移', () => {
     const svc = new MailService({
       dataDir: mailDir,
       vault,
-      resolveProxy: async () => undefined,
       factory: () => {
         createdClients++;
         return new FakeImapClient({
@@ -615,7 +603,7 @@ describe('VaultMailStore & MailService vault 迁移', () => {
       expect(rec!.params['mail.address']).toBe('legacy@qq.com');
       expect(rec!.params['mail.password']).toEqual({ has: true });
       expect(vault.revealParam(oldAcc.id, 'mail.password')).toBe('legacy-auth-code');
-      expect(rec!.local.proxy).toBe('http://127.0.0.1:1080');
+      expect(rec!.local.proxy).toBeUndefined();
 
       // 列表走 vault 后端，且建立缓存与连接
       expect(svc.listAccounts()).toHaveLength(1);
@@ -659,7 +647,6 @@ describe('VaultMailStore & MailService vault 迁移', () => {
       const svc2 = new MailService({
         dataDir: mailDir,
         vault,
-        resolveProxy: async () => undefined,
         factory: () => new FakeImapClient({ uidValidity: 30n, messages: [] }),
       });
       await new Promise((r) => setTimeout(r, 30));

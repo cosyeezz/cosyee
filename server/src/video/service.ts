@@ -1,6 +1,6 @@
 // 视频理解服务：任务管理（排队 / 进度 / 取消）、平台闸门、获取、本地处理（抽帧 / 网格图 / 字幕或转写 / index.md）、缓存与淘汰。
 // 并发：联网获取全局 1 个（闸门保证），ffmpeg / 转写 1 个；同一视频的并发请求合并成一个任务。
-import { directGatewayUrl, gatewayUrl } from '../proxy/runtime.js';
+import { gatewayUrl } from '../proxy/runtime.js';
 import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -20,7 +20,7 @@ import { fetchXiaohongshu } from './fetchers/xiaohongshu.js';
 import { PlatformGate } from './gate.js';
 import { writeIndex, type IndexDoc, type SheetInfo, type TranscriptSource } from './indexDoc.js';
 import { buildSheets, extractFrames, probe, transcribeFile, zoomFrames, type ProbeResult, type SpeechLike } from './pipeline.js';
-import { ALL_PLATFORMS, PLATFORM_HOME, cacheKey, isDomestic, isShortLink, parseSource, resolveShortLink, type ParsedSource, type Platform } from './source.js';
+import { ALL_PLATFORMS, PLATFORM_HOME, cacheKey, isShortLink, parseSource, resolveShortLink, type ParsedSource, type Platform } from './source.js';
 import type { Segment } from './subtitles.js';
 import type { YtdlpEngine } from './ytdlpEngine.js';
 
@@ -181,6 +181,10 @@ function toFailure(e: unknown): VideoFailure {
   const err = e as { name?: string; message?: string } | null;
   if (err?.name === 'AbortError' || err?.name === 'ProcCancelled') return new VideoFailure('CANCELLED', '已取消');
   return new VideoFailure('INTERNAL', err?.message ? String(err.message).slice(0, 500) : '处理失败');
+}
+
+export function videoProxyFor(): string | null {
+  return gatewayUrl();
 }
 
 export class VideoService implements VideoApi {
@@ -462,8 +466,7 @@ export class VideoService implements VideoApi {
       fs.rmSync(dir, { recursive: true, force: true });
       fs.mkdirSync(dir, { recursive: true });
       const settings = this.settings();
-      // 内置代理生效时：国内站点走网关「标记直连」，「系统」档走网关；否则国内强制直连、「系统」档沿用环境
-      const proxy = isDomestic(platform) ? (directGatewayUrl() ?? '') : settings.proxy === 'system' ? gatewayUrl() : settings.proxy;
+      const proxy = videoProxyFor();
       const ctx: FetchContext = {
         platform,
         url: cur.url,

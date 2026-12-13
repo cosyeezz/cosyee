@@ -3,14 +3,11 @@ import { gatewayUrl } from '../proxy/runtime.js';
 import { scheduler } from '../scheduler/index.js';
 import { ImapFlow, type ImapFlowOptions } from 'imapflow';
 import type { ParsedMail } from 'mailparser';
-import { defaultProxyUrl } from '../android/service.js';
-import { readSystemProxy } from '../android/sysproxy.js';
 import type {
   ImapClientFactory,
   ImapClientLike,
   MailAddress,
   MailPreset,
-  MailProxy,
   MailTestResult,
   ParsedMailId,
   ResolvedMailAccount,
@@ -157,24 +154,6 @@ export function formatImapError(err: unknown, opts?: { isOAuth?: boolean }): str
   return raw;
 }
 
-/** 解析邮箱账号的代理设置 */
-export async function resolveMailProxy(
-  proxy: MailProxy,
-  deps?: { env?: NodeJS.ProcessEnv; readSystemProxy?: () => Promise<string | null> },
-): Promise<string | undefined> {
-  const raw = (proxy ?? 'auto').trim();
-  if (!raw || raw === 'none') return undefined;
-  if (raw === 'auto') {
-    // 内置代理生效时一律走 Cosyee 网关
-    const gw = gatewayUrl();
-    if (gw) return gw;
-    const env = deps?.env ?? process.env;
-    const sys = await (deps?.readSystemProxy ? deps.readSystemProxy() : readSystemProxy(process.platform));
-    return defaultProxyUrl(env, sys) ?? undefined;
-  }
-  return raw;
-}
-
 /** 判断 IMAP bodyStructure 是否包含附件 */
 export function hasAttachments(structure: unknown): boolean {
   if (!structure || typeof structure !== 'object') return false;
@@ -268,7 +247,6 @@ export function mailAttachmentDisposition(
 export interface ImapPoolOptions {
   factory?: ImapClientFactory;
   idleTimeoutMs?: number;
-  resolveProxy?: (proxy: MailProxy) => Promise<string | undefined>;
   resolveAccessToken?: (account: ResolvedMailAccount) => Promise<{ accessToken: string; expiresAt: number }>;
   now?: () => number;
 }
@@ -283,7 +261,7 @@ interface PoolEntry {
 const TOKEN_RECONNECT_BUFFER_MS = 5 * 60_000;
 const defaultFactory: ImapClientFactory = (opts) => new ImapFlow(opts) as unknown as ImapClientLike;
 
-type ImapBuildAccount = Pick<ResolvedMailAccount, 'host' | 'port' | 'secure' | 'user' | 'password' | 'proxy' | 'authType'> & {
+type ImapBuildAccount = Pick<ResolvedMailAccount, 'host' | 'port' | 'secure' | 'user' | 'password' | 'authType'> & {
   id?: string;
   refreshToken?: string;
   accessToken?: string;
@@ -293,7 +271,6 @@ type ImapBuildAccount = Pick<ResolvedMailAccount, 'host' | 'port' | 'secure' | '
 export class ImapPool {
   private readonly factory: ImapClientFactory;
   private idleTimeoutMs: number;
-  private readonly resolveProxyFn: (proxy: MailProxy) => Promise<string | undefined>;
   private readonly resolveAccessTokenFn?: (account: ResolvedMailAccount) => Promise<{ accessToken: string; expiresAt: number }>;
   private readonly now: () => number;
   private readonly entries = new Map<string, PoolEntry>();
@@ -302,7 +279,6 @@ export class ImapPool {
   constructor(opts: ImapPoolOptions = {}) {
     this.factory = opts.factory ?? defaultFactory;
     this.idleTimeoutMs = opts.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
-    this.resolveProxyFn = opts.resolveProxy ?? ((p) => resolveMailProxy(p));
     this.resolveAccessTokenFn = opts.resolveAccessToken;
     this.now = opts.now ?? (() => Date.now());
   }
@@ -323,7 +299,7 @@ export class ImapPool {
     account: ImapBuildAccount,
     extra?: Partial<ImapFlowOptions>,
   ): Promise<{ opts: ImapFlowOptions; tokenExpiresAt?: number }> {
-    const proxy = await this.resolveProxyFn(account.proxy);
+    const proxy = gatewayUrl();
     let auth: ImapFlowOptions['auth'];
     let tokenExpiresAt: number | undefined;
     if (account.authType === 'oauth-ms') {

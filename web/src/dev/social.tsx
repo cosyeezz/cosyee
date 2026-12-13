@@ -39,7 +39,7 @@ function buildStatus(src: Src): VideoStatus {
     site({ platform: 'wechat-mp', name: '微信公众号', category: 'community', login: 'none', loggedIn: null }),
   ];
   return {
-    settings: { proxy: 'system', maxMinutes: 30, dailyLimit: 20 },
+    settings: { maxMinutes: 30, dailyLimit: 20 },
     platforms: [],
     sites,
     components: { ffmpeg: true, ytdlp: true },

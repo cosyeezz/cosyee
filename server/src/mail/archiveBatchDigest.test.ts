@@ -191,7 +191,6 @@ function makeAccount(id: string): ResolvedMailAccount {
     user: `${id}@example.com`,
     password: 'secret',
     color: '#3b82f6',
-    proxy: 'none',
     mailbox: 'INBOX',
     createdAt: 1,
     hasWebPassword: false,
@@ -367,7 +366,6 @@ describe('mail local archive & tombstones', () => {
       port: 993,
       secure: true,
       password: 'pwd',
-      proxy: 'none',
     });
 
     // 首次列出触发同步
@@ -430,7 +428,6 @@ describe('mail batch operations', () => {
       port: 993,
       secure: true,
       password: 'pwd',
-      proxy: 'none',
     });
     const a2 = await svc.createAccount({
       email: 'a2@example.com',
@@ -438,7 +435,6 @@ describe('mail batch operations', () => {
       port: 993,
       secure: true,
       password: 'pwd',
-      proxy: 'none',
     });
 
     await svc.syncNow();

@@ -193,7 +193,6 @@ function makeAccount(id: string, host = 'imap.test'): ResolvedMailAccount {
     user: `${id}@test.com`,
     password: 'pw',
     color: '#000000',
-    proxy: 'none',
     mailbox: 'INBOX',
     createdAt: 1,
     hasWebPassword: false,
@@ -346,7 +345,6 @@ describe('MailCache', () => {
     const svc = new MailService({
       dataDir: tmpDir,
       cache,
-      resolveProxy: async () => undefined,
       factory: () => client,
     });
     try {
@@ -430,7 +428,6 @@ describe('MailCache', () => {
     const client = new MockSyncImapClient({ uidValidity: 1n, messages: msgs });
     const svc = new MailService({
       dataDir: tmpDir,
-      resolveProxy: async () => undefined,
       factory: () => client,
     });
     try {
@@ -463,7 +460,7 @@ describe('MailSync 增量同步', () => {
         { uid: 2, subject: 'Second', from: { name: 'B', address: 'b@x.com' }, date: new Date('2026-12-02T00:00:00Z'), flags: new Set(), size: 100, snippetText: '<p>HTML <b>snippet</b></p>', modseq: 10n },
       ],
     });
-    const pool = new ImapPool({ factory: () => client, resolveProxy: async () => undefined });
+    const pool = new ImapPool({ factory: () => client });
     const acc = makeAccount('acc1');
     const syncedEvents: Array<{ accountId: string; added: number }> = [];
     const sync = new MailSync({
@@ -590,7 +587,6 @@ describe('MailAi 解析、本地验证码规则、通知去重与 24 小时规�
     const ai = new MailAi({ cache, getConfig: () => svc.getSettings().ai, runModel, onProcessed });
     const svc: MailService = new MailService({
       dataDir: tmpDir, cache, ai, sync: null,
-      resolveProxy: async () => undefined,
       factory: () => new MockSyncImapClient({ uidValidity: 1n, messages: [] }),
     });
     try {

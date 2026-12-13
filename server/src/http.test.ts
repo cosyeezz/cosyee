@@ -67,6 +67,25 @@ afterAll(async () => {
 
 const auth: Record<string, string> = {};
 
+it('POST /api/proxy/settings 仅在出网设置变化时要求重启', async () => {
+  const url = base + '/api/proxy/settings';
+  const { directDomains } = await (await fetch(url)).json();
+  const save = async (domains: string[]) => {
+    const res = await fetch(url, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ directDomains: domains }),
+    });
+    expect(res.status).toBe(200);
+    return res.json();
+  };
+  try {
+    expect(await save([...directDomains, 'local.test'])).toMatchObject({ restartRequired: true });
+    expect(await save([...directDomains, 'local.test'])).toMatchObject({ restartRequired: false });
+  } finally {
+    await save(directDomains);
+  }
+});
+
 /** fetch 不允许自定义 Host / 原始路径，穿越测试用原生 http。 */
 function rawGet(p: string, headers: Record<string, string> = {}): Promise<{ status: number; body: string }> {
   return new Promise((resolve, reject) => {

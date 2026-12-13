@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { noProxyValue } from './match.js';
-import { getProxyRuntime, proxyActive, type ProxyRuntime } from './runtime.js';
+import { getProxyRuntime, type ProxyRuntime } from './runtime.js';
 
 const PROXY_VARS = ['HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY', 'NO_PROXY'] as const;
 /** 记下服务端启动时外部环境的原值，切回 off 时恢复 */
@@ -21,8 +21,8 @@ function envGet(env: NodeJS.ProcessEnv, name: string): string | undefined {
 
 /** 代理变量的目标值；未生效返回 null */
 export function proxyEnvValues(rt: ProxyRuntime): Record<string, string> | null {
-  if (!proxyActive(rt)) return null;
-  const url = `http://127.0.0.1:${rt.gatewayPort}`;
+  if (rt.mode === 'off') return null;
+  const url = `http://127.0.0.1:${rt.gatewayPort ?? 1}`;
   const no = noProxyValue(rt.directCidrs, rt.directDomains);
   return {
     HTTPS_PROXY: url,
@@ -80,29 +80,90 @@ export function findConnectExe(): string | null {
   return connectExeCache;
 }
 
-/** ssh 走网关的 ProxyCommand；做不到返回 null */
-export function gitSshCommand(port: number, platform: NodeJS.Platform = process.platform, connectExe: () => string | null = findConnectExe): string | null {
+let ncCache: boolean | undefined;
+
+/** mac / Linux：PATH 上有没有 nc（OpenBSD nc 才支持 -X connect，macOS 与主流发行版默认即是）；结果缓存 */
+export function hasNc(): boolean {
+  if (ncCache !== undefined) return ncCache;
+  try {
+    const r = spawnSync('sh', ['-c', 'command -v nc'], { encoding: 'utf8', timeout: 3000 });
+    ncCache = r.status === 0 && !!(r.stdout ?? '').trim();
+  } catch {
+    ncCache = false;
+  }
+  return ncCache;
+}
+
+/** ssh 走网关的 ProxyCommand；做不到返回 null（connectExe / nc 可注入便于测试） */
+export function gitSshCommand(
+  port: number,
+  platform: NodeJS.Platform = process.platform,
+  connectExe: () => string | null = findConnectExe,
+  nc: () => boolean = hasNc,
+): string | null {
   if (platform === 'win32') {
     const exe = connectExe();
     if (!exe) return null;
+    // ProxyCommand 由 Git 自带的 sh 执行：路径换成正斜杠并用单引号包住，含空格（Program Files）也安全
     return `ssh -o ProxyCommand="'${exe.replace(/\\/g, '/')}' -H 127.0.0.1:${port} %h %p"`;
   }
+  if (!nc()) return null;
   return `ssh -o ProxyCommand="nc -X connect -x 127.0.0.1:${port} %h %p"`;
 }
 
+/**
+ * CIDR → Java http.nonProxyHosts 通配（只支持按字节对齐的 IPv4 前缀：/8 → 10.*，/16 → 192.168.*；
+ * /12 这类拆成若干个 /16；展开超过 16 项或 IPv6 的跳过——Java 只按主机名字符串匹配，CIDR 无法精确表达）
+ */
+export function cidrToJavaHosts(cidr: string): string[] {
+  const m = /^(\d+)\.(\d+)\.(\d+)\.(\d+)\/(\d+)$/.exec(cidr.trim());
+  if (!m) return [];
+  const oct = m.slice(1, 5).map(Number);
+  const bits = Number(m[5]);
+  if (oct.some((o) => o > 255) || bits > 32) return [];
+  if (bits === 32) return [oct.join('.')];
+  const whole = Math.ceil(bits / 8); // 需要固定的字节数
+  if (whole === 0) return ['*'];
+  const fixed = oct.slice(0, whole - 1);
+  const rem = bits - (whole - 1) * 8; // 最后一个字节固定的位数
+  const span = 1 << (8 - rem);
+  if (span > 16) return [];
+  const start = oct[whole - 1]! & (0xff << (8 - rem)) & 0xff;
+  const out: string[] = [];
+  for (let i = 0; i < span; i++) out.push([...fixed, start + i].join('.') + (whole < 4 ? '.*' : ''));
+  return out;
+}
+
+/** Java http.nonProxyHosts：| 分隔（写进环境变量值，不经 shell，不需要引号） */
+export function javaNonProxyHosts(rt: Pick<ProxyRuntime, 'directCidrs' | 'directDomains'>): string {
+  const hosts = [
+    'localhost',
+    '127.*',
+    '[::1]',
+    ...rt.directCidrs.flatMap(cidrToJavaHosts),
+    ...rt.directDomains.map((d) => (d.startsWith('.') ? `*${d}` : d)),
+  ];
+  return [...new Set(hosts)].join('|');
+}
+
 /** 子进程额外变量：TZ、JAVA_TOOL_OPTIONS（追加，保留原值）、GIT_SSH_COMMAND（用户已设则不动） */
-export function childExtraEnv(base: NodeJS.ProcessEnv, rt: ProxyRuntime = getProxyRuntime(), platform: NodeJS.Platform = process.platform): Record<string, string> {
-  if (!proxyActive(rt)) return {};
+export function childExtraEnv(
+  base: NodeJS.ProcessEnv,
+  rt: ProxyRuntime = getProxyRuntime(),
+  platform: NodeJS.Platform = process.platform,
+  probes: { connectExe?: () => string | null; nc?: () => boolean } = {},
+): Record<string, string> {
+  if (rt.mode === 'off') return {};
   const out: Record<string, string> = {};
   if (rt.exit?.timezone) out.TZ = rt.exit.timezone;
-  const port = rt.gatewayPort;
-  const nonProxy = ['localhost', '127.*', '[::1]', ...rt.directDomains.map((d) => (d.startsWith('.') ? `*${d}` : d))].join('|');
+  const port = rt.gatewayPort ?? 1;
+  const nonProxy = javaNonProxyHosts(rt);
   const javaAdd = `-Dhttp.proxyHost=127.0.0.1 -Dhttp.proxyPort=${port} -Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort=${port} -Dhttp.nonProxyHosts=${nonProxy}`;
   const javaOld = (envGet(base, 'JAVA_TOOL_OPTIONS') ?? '').replace(/\s*-Dhttps?\.(proxyHost|proxyPort|nonProxyHosts)=\S+/g, '').trim();
   out.JAVA_TOOL_OPTIONS = javaOld ? `${javaOld} ${javaAdd}` : javaAdd;
   if (!envGet(base, 'GIT_SSH_COMMAND')) {
-    const ssh = gitSshCommand(port, platform);
-    if (ssh) out.GIT_SSH_COMMAND = ssh;
+    const ssh = gitSshCommand(port, platform, probes.connectExe, probes.nc);
+    out.GIT_SSH_COMMAND = ssh ?? "echo '代理开启但缺少 connect/nc，SSH 已阻断' >&2; exit 1; #";
   }
   return out;
 }
@@ -123,4 +184,5 @@ export function withProxyChildEnv(env: NodeJS.ProcessEnv, rt: ProxyRuntime = get
 export function resetProxyEnvForTest(): void {
   original = null;
   connectExeCache = undefined;
+  ncCache = undefined;
 }

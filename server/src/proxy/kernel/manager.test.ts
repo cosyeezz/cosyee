@@ -104,7 +104,8 @@ function setup(opts: { bodies?: Record<string, string>; active?: boolean; instal
 describe('KernelManager', () => {
   it('imports a share-link subscription via xray, selects first node and exposes its port as upstream', async () => {
     const t = setup({ bodies: { 'https://sub.example.com/a': [VLESS('HK', 'hk.example.com'), VLESS('JP', 'jp.example.com')].join('\n') } });
-    const meta = await t.m.addSubscription({ url: 'https://sub.example.com/a' });
+    await expect(t.m.addSubscription({ url: 'https://sub.example.com/a' })).rejects.toThrow('没有可用');
+    const meta = await t.m.addSubscription({ allowDirect: true, url: 'https://sub.example.com/a' });
     expect(meta).toMatchObject({ name: 'Airport', kind: 'auto' });
     const v = t.m.view();
     expect(v.subscriptions[0]).toMatchObject({ detected: 'xray', effective: 'xray', source: 'url', host: 'sub.example.com', nodeCount: 2, fetchedVia: '直连' });
@@ -164,12 +165,12 @@ describe('KernelManager', () => {
     await expect(t.m.addSubscription({})).rejects.toThrow('订阅链接');
     await expect(t.m.addSubscription({ url: 'ftp://x' })).rejects.toThrow('http');
     await expect(t.m.addSubscription({ content: 'garbage' })).rejects.toThrow('没有解析出可用节点');
-    const meta = await t.m.addSubscription({ url: 'https://s.example.com/x', name: '我的' });
+    const meta = await t.m.addSubscription({ allowDirect: true, url: 'https://s.example.com/x', name: '我的' });
     expect(meta.name).toBe('我的');
     t.m['deps'].fetchSub = async () => {
       throw new Error('HTTP 500');
     };
-    await expect(t.m.updateSubscription(meta.id)).rejects.toThrow('HTTP 500');
+    await expect(t.m.updateSubscription(meta.id, false, true)).rejects.toThrow('HTTP 500');
     const v = t.m.view();
     expect(v.subscriptions[0]!.nodeCount).toBe(1);
     expect(v.subscriptions[0]!.lastError).toContain('HTTP 500');

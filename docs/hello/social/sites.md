@@ -4,10 +4,13 @@ paths:
   - server/src/browser/loginState.ts
   - server/src/social/
   - server/src/video/gate.ts
+  - server/src/video/service.ts
   - web/src/ui/video/VideoSection.tsx
 ---
 
 ## 概要
+
+- 视频设置仅保留时长和每日上限，忽略旧 proxy。videoProxyFor 统一取内置网关，国内平台及 CDN 由可删的直连列表条目放行。删除后重新下载走上游，失败不回退。
 
 - 站点表 `browser/sites.ts` 的 `SOCIAL_SITES`，顺序固定：bilibili、douyin、xiaohongshu、youtube、tiktok（`category: 'video'`），x、linuxdo、wechat-mp（`category: 'community'`）。`login: 'cookie'` 的站点靠 `loginCookies` 判断登录（X 是 `auth_token`，linux.do 是 `_t`，不能用游客也有的 `_forum_session`）；公众号 `login: 'none'`，`loggedIn` 恒为 null，搜索走 weixin.sogou.com，冷却记在 wechat-mp 上。`SocialPlatform` 类型在 shared。
 - 视频解析链路（`video/source.ts` 的 `ALL_PLATFORMS`、`PLATFORM_HOME`、每日上限）只含视频平台，不要把社区站点加进去。

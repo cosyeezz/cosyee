@@ -87,29 +87,29 @@ const PRESETS: MailPreset[] = [
 const ACCOUNTS: MailAccount[] = [
   {
     id: 'a1', label: '个人', email: 'lin.personal@gmail.com', host: 'imap.gmail.com', port: 993, secure: true, user: 'lin.personal@gmail.com',
-    color: '#4f8cff', proxy: 'auto', mailbox: 'INBOX', createdAt: 0,
+    color: '#4f8cff', mailbox: 'INBOX', createdAt: 0,
     hasWebPassword: true, hasRecoveryCodes: true, webLoginUrl: 'https://mail.google.com/',
     otpItemId: 'otp-gmail-1', auxEmails: ['lin.alias@gmail.com'], recoveryEmail: 'backup@example.org', keepLogin: true,
   },
   {
     id: 'a2', label: '工作', email: 'lin.work.longaddress@gmail.com', host: 'imap.gmail.com', port: 993, secure: true, user: 'lin.work.longaddress@gmail.com',
-    color: '#e0803a', proxy: 'socks5://127.0.0.1:7890', mailbox: 'INBOX', createdAt: 0,
+    color: '#e0803a', mailbox: 'INBOX', createdAt: 0,
     hasWebPassword: true, hasRecoveryCodes: false, webLoginUrl: 'https://mail.google.com/', keepLogin: true,
   },
   {
     id: 'a3', label: '', email: '10086@qq.com', host: 'imap.qq.com', port: 993, secure: true, user: '10086@qq.com',
-    color: '#3bb37a', proxy: 'none', mailbox: 'INBOX', createdAt: 0,
+    color: '#3bb37a', mailbox: 'INBOX', createdAt: 0,
     hasWebPassword: true, hasRecoveryCodes: false, webLoginUrl: 'https://mail.qq.com/', keepLogin: true,
   },
   {
     id: 'a4', label: 'Outlook', email: 'lin.demo@outlook.com', host: 'outlook.office365.com', port: 993, secure: true, user: 'lin.demo@outlook.com',
-    color: '#a070e0', proxy: 'auto', mailbox: 'INBOX', createdAt: 0, authType: 'oauth-ms',
+    color: '#a070e0', mailbox: 'INBOX', createdAt: 0, authType: 'oauth-ms',
     hasWebPassword: false, hasRecoveryCodes: true, webLoginUrl: 'https://outlook.live.com/mail/',
     otpItemId: 'otp-ms-1', keepLogin: true,
   },
   {
     id: 'a5', label: '企业邮', email: 'dev@corp.example.dev', host: 'imap.corp.example.dev', port: 993, secure: true, user: 'dev@corp.example.dev',
-    color: '#e05a7a', proxy: 'none', mailbox: 'INBOX', createdAt: 0,
+    color: '#e05a7a', mailbox: 'INBOX', createdAt: 0,
     hasWebPassword: true, hasRecoveryCodes: true, webLoginUrl: 'https://webmail.corp.example.dev/', keepLogin: true,
   },
 ];
@@ -353,7 +353,7 @@ function makeClient(scene: Scene): MailClient {
       if (i.password === 'bad') throw new Error('AUTHENTICATIONFAILED: [AUTHENTICATIONFAILED] Invalid credentials (Failure)');
       const a: MailAccount = {
         id: `n${accounts.length}`, label: i.label ?? '', email: i.email, host: i.host, port: i.port, secure: i.secure,
-        user: i.email, color: '#a070e0', proxy: i.proxy ?? 'auto', mailbox: 'INBOX', createdAt: Date.now(), authType: i.authType,
+        user: i.email, color: '#a070e0', mailbox: 'INBOX', createdAt: Date.now(), authType: i.authType,
         hasWebPassword: Boolean(i.webPassword), hasRecoveryCodes: Boolean(i.recoveryCodes),
         webLoginUrl: i.webLoginUrl || undefined, otpItemId: i.otpItemId || undefined,
         auxEmails: i.auxEmails, recoveryEmail: i.recoveryEmail || undefined, keepLogin: i.keepLogin,

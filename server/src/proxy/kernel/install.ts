@@ -119,8 +119,8 @@ export class KernelInstall {
   }
 
   /** 安装或更新到最新版；并发调用复用同一次 */
-  install(beforeReplace?: () => Promise<void>): Promise<void> {
-    this.installing ??= this.doInstall(beforeReplace)
+  install(beforeReplace?: () => Promise<void>, allowDirect = false): Promise<void> {
+    this.installing ??= this.doInstall(beforeReplace, allowDirect)
       .then(() => {
         this.lastError = null;
       })
@@ -135,11 +135,11 @@ export class KernelInstall {
     return this.installing;
   }
 
-  private async doInstall(beforeReplace?: () => Promise<void>): Promise<void> {
+  private async doInstall(beforeReplace?: () => Promise<void>, allowDirect = false): Promise<void> {
     const platform = this.opts.platform ?? process.platform;
     const arch = this.opts.arch ?? process.arch;
     this.say(`[cosyee] 查询 ${REPOS[this.kind]} 最新版本`);
-    const { value: rel, via } = await withBootstrap(this.opts.bootstrap?.() ?? {}, async (f) => {
+    const { value: rel, via } = await withBootstrap({ ...this.opts.bootstrap?.(), allowDirect }, async (f) => {
       const r = parseRelease(await fetchJsonLimited(f, this.api()));
       const name = pickAsset(this.kind, r.assets.map((a) => a.name), platform, arch);
       if (!name) throw new Error(`没有适配 ${platform}-${arch} 的 ${this.kind} 安装包`);

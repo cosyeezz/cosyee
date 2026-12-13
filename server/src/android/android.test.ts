@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { resetProxyRuntimeForTest, setProxyRuntime } from '../proxy/runtime.js';
 import { createAndroidAdapter } from '../components/android.js';
 import {
   AndroidInstaller,
@@ -21,7 +22,6 @@ import { emulatorArgs, parseDevices, assertSms } from './device.js';
 import { hostId, packageXml, parseManifest, pickSuite, minEmulatorFor, REPO_URL, SYSIMG_URL } from './repo.js';
 import { compareVersions, revisionFromXml, sdkRoot, avdHome, packageDir, readPackageRevision, findOnPath } from './sdk.js';
 import type { Runner } from './download.js';
-import { defaultProxyUrl, normalizeProxy } from './service.js';
 import {
   defaultRouteIface,
   hostTunFrom,
@@ -381,21 +381,6 @@ describe('设备', () => {
 });
 
 describe('代理地址', () => {
-  it('只接受 http://[认证@]主机:端口', () => {
-    expect(normalizeProxy('http://127.0.0.1:7890')).toBe('http://127.0.0.1:7890');
-    expect(normalizeProxy(' http://u:p@proxy.local:8080/ ')).toBe('http://u:p@proxy.local:8080');
-    expect(() => normalizeProxy('socks5://127.0.0.1:1080')).toThrow();
-    expect(() => normalizeProxy('http://127.0.0.1')).toThrow();
-    expect(() => normalizeProxy('http://a b:1')).toThrow();
-  });
-
-  it('默认代理先取环境变量，再取系统代理，都没有为 null', () => {
-    expect(defaultProxyUrl({ HTTPS_PROXY: 'http://10.0.0.2:3128' }, 'http://127.0.0.1:10808')).toBe('http://10.0.0.2:3128');
-    expect(defaultProxyUrl({}, 'http://127.0.0.1:10808')).toBe('http://127.0.0.1:10808');
-    expect(defaultProxyUrl({ HTTPS_PROXY: 'socks5://127.0.0.1:1080' }, null)).toBeNull();
-    expect(defaultProxyUrl({})).toBeNull();
-  });
-
   it('解析 Windows 注册表系统代理', () => {
     const reg = (enable: string, server: string) =>
       `\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\r\n    ProxyEnable    REG_DWORD    ${enable}\r\n    ProxyServer    REG_SZ    ${server}\r\n    ProxyOverride    REG_SZ    <local>\r\n`;
@@ -1074,7 +1059,7 @@ describe('远程管理、临时投屏授权与开机信号', () => {
     }
   }, 15_000);
 
-  it('代理默认值跟随系统代理，启动前试连不通就拦下并提示系统代理', async () => {
+  it('忽略旧设备代理，内置网关不通则拒绝启动', async () => {
     const home = tmp();
     const sdk = path.join(home, 'sdk');
     const avdDir = path.join(home, '.android', 'avd');
@@ -1084,38 +1069,24 @@ describe('远程管理、临时投屏授权与开机信号', () => {
     fs.writeFileSync(path.join(sdk, 'emulator', 'emulator'), '');
     createAvd(avdDir, { name: 'Dev1', preset: PRESETS[0]!, sysdir: 'system-images/android-37.0/google_apis_playstore/arm64-v8a/' });
     const runner = (async () => ({ code: 0, stdout: 'List of devices attached\n', stderr: '', timedOut: false })) as unknown as Runner;
-    let system: string | null = 'http://127.0.0.1:10808';
-    let reads = 0;
-    let now = 0;
+    fs.writeFileSync(path.join(home, 'android.json'), JSON.stringify({ avds: { Dev1: { proxy: { enabled: true, url: 'http://127.0.0.1:10808' } } } }));
     const svc = new AndroidService({
       home,
       bindHost: '127.0.0.1',
       sdkEnv: { platform: 'linux', env: { ANDROID_HOME: sdk, ANDROID_AVD_HOME: avdDir, PATH: '' }, home },
       runner,
-      now: () => now,
-      systemProxy: async () => { reads++; return system; },
       proxyReachable: async (u) => u === 'http://127.0.0.1:10808',
       hostTun: async () => ({ iface: 'singbox_tun', procs: ['sing-box'] }),
     });
     const s0 = await svc.state();
-    expect(s0.avds[0]!.proxy).toEqual({ enabled: false, url: 'http://127.0.0.1:10808' });
-    expect(s0.hostTun).toEqual({ iface: 'singbox_tun', procs: ['sing-box'] });
-    await svc.state();
-    expect(reads).toBe(1); // 30 秒内用缓存
-
-    await svc.setProxy('Dev1', { enabled: true, url: 'http://127.0.0.1:7890' });
-    await expect(svc.start('Dev1')).rejects.toThrow('代理 http://127.0.0.1:7890 连不上，模拟器会上不了网；当前系统代理是 http://127.0.0.1:10808');
-
-    // 清空地址保存 = 取系统代理
-    await svc.setProxy('Dev1', { enabled: true, url: '' });
-    expect((await svc.state()).avds[0]!.proxy).toEqual({ enabled: true, url: 'http://127.0.0.1:10808' });
-
-    // 系统代理关了：开代理又不填地址就报错，关代理可以
-    system = null;
-    now = 31_000;
-    await expect(svc.setProxy('Dev1', { enabled: true, url: '' })).rejects.toThrow('没读到系统代理');
-    await svc.setProxy('Dev1', { enabled: false, url: '' });
-    expect((await svc.state()).avds[0]!.proxy).toEqual({ enabled: false, url: '' });
+    expect(s0.avds[0]).not.toHaveProperty('proxy');
+    expect(s0.hostTun?.iface).toBe('singbox_tun');
+    setProxyRuntime({ mode: 'custom', gatewayPort: 18080 });
+    try {
+      await expect(svc.start('Dev1')).rejects.toThrow('内置代理');
+    } finally {
+      resetProxyRuntimeForTest();
+    }
     svc.dispose();
   });
 
@@ -1190,7 +1161,7 @@ describe('远程管理、临时投屏授权与开机信号', () => {
 });
 
 describe('备份与恢复', () => {
-  it('号码、运营商、代理随备份带走，恢复成新名字时还原；老备份没有设置也能恢复', async () => {
+  it('号码、运营商随备份带走，恢复成新名字时还原；老备份没有设置也能恢复', async () => {
     const home = tmp();
     const avds = path.join(home, 'avd');
     const svc = new AndroidService({ home, bindHost: '127.0.0.1', backupDir: path.join(home, 'bk'), sdkEnv: { platform: process.platform, env: { ANDROID_AVD_HOME: avds, PATH: process.env.PATH ?? '', SystemRoot: process.env.SystemRoot }, home } });
@@ -1198,7 +1169,6 @@ describe('备份与恢复', () => {
     fs.writeFileSync(path.join(getAvd(avds, 'A')!.dir, 'userdata-qemu.img'), 'data');
     svc.setPhone('A', '+86 138 0013 8000');
     svc.setCarrier('A', '46000');
-    svc.setProxy('A', { enabled: true, url: 'http://127.0.0.1:7890' });
 
     await (await svc.backup('A')).done;
     const [b] = (await svc.state()).backups;
@@ -1207,7 +1177,7 @@ describe('备份与恢复', () => {
 
     await (await svc.restore('R', b!.file)).done;
     let r = (await svc.state()).avds.find((x) => x.name === 'R')!;
-    expect(r).toMatchObject({ phoneNumber: '8613800138000', carrier: '46000', proxy: { enabled: true, url: 'http://127.0.0.1:7890' }, lastError: null });
+    expect(r).toMatchObject({ phoneNumber: '8613800138000', carrier: '46000', lastError: null });
     expect(fs.readFileSync(path.join(getAvd(avds, 'R')!.dir, 'userdata-qemu.img'), 'utf8')).toBe('data');
 
     fs.rmSync(path.join(home, 'bk', `${b!.file}.cosyee.json`));

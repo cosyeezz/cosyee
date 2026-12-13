@@ -15,15 +15,15 @@ paths:
 - 类型契约：`shared/src/mail.ts` 定义 `MailAccount`、`MailAccountInput`、`MailPreset`、`MailSummary`、`MailListResponse`、`MailMessage`、`MailTestResult` 等前后端共用类型。
 - 存储与加密（`server/src/mail/crypto.ts`、`store.ts`、`vaultStore.ts`）：
   - `MailAccountStore` 抽象接口由本地 `MailStore` 与 `VaultMailStore` 共同实现；vault 未启用时使用本地 `MailStore`，目录 `<根>/mail/`（根同 `checkin`，优先 `path.dirname(opts.stateFile)` 否则 `cosyeeHome()`），文件 `key`（32 字节 Base64，0600）与 `accounts.json`（密码以 AES-256-GCM 加密为 `{ iv, tag, data }`）。
-  - vault 启用后（`vault.onEnabled`），`MailService` 自动将 `accounts.json` 备份为 `accounts.json.pre-vault`，解出明文迁入 vault `mail` 类型条目（`mail.password` 经字段级密封 🔒，IMAP 登录时通过 `revealParam` 取用，`proxy` 存本机字段 `l.proxy` 不同步，幂等记录 `meta.migrated_mail`）并切换至 `VaultMailStore`；`vault.onChange(kind, ids, origin)` 收到远端条目变更时清理受影响账号缓存并关闭旧 IMAP 连接。
+  - vault 启用后（`vault.onEnabled`），`MailService` 自动将 `accounts.json` 备份为 `accounts.json.pre-vault`，解出明文迁入 vault `mail` 类型条目（`mail.password` 经字段级密封 🔒，IMAP 登录时通过 `revealParam` 取用，忽略旧代理字段，幂等记录 `meta.migrated_mail`）并切换至 `VaultMailStore`；`vault.onChange(kind, ids, origin)` 收到远端条目变更时清理受影响账号缓存并关闭旧 IMAP 连接。
   - 账号列表与 agent 接口永不返回 `password` / `secret` 及网页凭据明文；网页密码与恢复码只经本人会话专用的 `POST /api/mail/accounts/:id/reveal` 按需返回（详见 credentials.md）；更新账号时 `password` 留空保持原密码不变。颜色未传时按 `MAIL_COLOR_PALETTE` 顺序分配。
 - 微软 OAuth2（`server/src/mail/oauth.ts`、`remote/mail-oauth.json`）：
   - `MsOAuthManager` 实现设备码登录（`POST /oauth2/v2.0/devicecode` + 轮询 `/token`，支持 `authorization_pending`/`slow_down`/`expired_token`/`authorization_declined`/`bad_verification_code`，内存任务 15 分钟过期）、拿到 token 后先用 `accessToken` 连 IMAP 校验、到期前 5 分钟自动刷新并轮换回写 `refreshToken`（vault 键 `mail.refreshToken`，老存储同 AES-256-GCM 加密）、遇 `invalid_grant` 置 `needsReauth`；
-  - `client_id`/`tenant` 优先级：设置覆盖（`getMsOverride`）> 远程 `remote/mail-oauth.json`（5s 超时，成功缓存 24h / 失败冷却 1h）> 内置常量；HTTP(S) 代理走 `HttpsProxyAgent`。
+  - `client_id`/`tenant` 优先级：设置覆盖（`getMsOverride`）> 远程 `remote/mail-oauth.json`（5s 超时，成功缓存 24h / 失败冷却 1h）> 内置常量；OAuth 请求走全局 fetch。
 - IMAP 连接池（`server/src/mail/imap.ts`）：
   - `ImapPool` 为每账号维护懒连接 `ImapFlow`（`logger: false`，发 `clientInfo` 兼容 163），`oauth-ms` 账号用 `auth: { user, accessToken }` 并在 token 快过期时自动重连；由 `mail.imap.idle` 按账号排程空闲退出，断线下次请求重连，同账号操作通过 `getMailboxLock` 串行；支持注入 `factory` 供单测使用假客户端。
   - 预设 `MAIL_PRESETS` 均带 `guide` 分步接入指引；`formatImapError` 读取 `response`/`responseText` 并对 Outlook 未开 IMAP 与 OAuth 认证失败输出中文指引；`inlineCidImages` 支持带/不带引号、CSS `url(cid:...)`、`background="cid:..."`、尖括号及大小写不敏感匹配。
-  - 代理：`proxy: 'auto'` 调 `defaultProxyUrl(process.env, await readSystemProxy(process.platform))`，非空传给 `imapflow` 的 `proxy` 选项（`imapflow` 内置支持 `http://` 与 `socks5://`）；`'none'` 直连；其他字符串原样传。
+  - IMAP 连接通过 gatewayUrl() 使用内置网关。旧账号 proxy 字段读取时忽略，不允许按账号直连或覆盖上游。
   - 消息 ID 格式 `${accountId}:${uidValidity}:${uid}`；`uidValidity` 变更时清该账号缓存，读取/标记时 `uidValidity` 不符返回 404。
 - 核心服务（`server/src/mail/service.ts`、`cache.ts`、`sync.ts`、`ai.ts`、`digest.ts`）：
   - 本地 SQLite 缓存（`cache.ts`，`<mailDir>/cache.db` WAL 模式）：`messages`（含 AI 分类/摘要/重要度/验证码/事实与失败重试计数，建 `idx_messages_date`）、`bodies`（300MB 或 2000 封 LRU 淘汰）、`sync_state`、`notices`（保留最近 50 条）、`archived_messages`（纯本地归档墓碑 `(account_id, uid_validity, uid)` 含主题/发件人/时间快照）、`digests` 与 `digest_entries`（定期整理，保留最近 60 份）。`uidValidity` 变更清理账号数据与旧墓碑，删除账号级联清理；数据库打不开时整体退回内存模式。
@@ -45,7 +45,7 @@ paths:
   - `MailArchived.tsx`：本地已归档快照列表（主题/发件人/时间），支持按邮箱筛选、多选与单条「取消归档」及分页。
   - `MailDigests.tsx`：定期整理页，左历史列表（顶部「立即整理」）+ 右详情（概览、重点与分组条目），点击条目直达邮件，已归档条目置灰不可点，每组支持「归档这组」（`mailBatch` `ids`）；≤720px 列表/详情两级切换。
   - `MailReader.tsx`：顶部 AI 卡片（磨砂浮起面，「AI 整理」小标题 + 分类，摘要放大成主角；验证码是整块可点复制的 `CodeTile` 磁贴，复制后转成功色；账单等事实网格；入场上浮错峰 + 磁贴扫光，`data-motion="reduce"` 关闭）。模型没给验证码时用 `localCodes`（小标题「本地识别」）；整理失败显示 `aiError` + 「重新整理」（`MailPanel` 调 `client.retriage`，收到 `mail.synced` 后重读邮件，有 `ai`/`aiError` 才结束转圈，3 分钟超时）；正文放 `sandbox` iframe（不许脚本）+ `srcdoc`，CSP 默认拦远程图片，「显示图片」后放开；固定宽度的邮件由阅读区按容器宽度整体缩放；附件可预览图片或下载。`mailFormat.ts` 管 srcdoc、远程图片判定、日期、分类文案。
-  - `MailAccounts.tsx`：账号列表与添加 / 编辑表单（预设下拉、按邮箱后缀自动选预设、分步接入指引与可复制链接、服务器与代理折叠、测试连接，错误原文直出）；Outlook 走设备码块（显示代码 + 打开验证页 + 轮询 `oauth/:jobId`，出现后自动滚入视野），`needsReauth` 账号显示「重新登录」。
+  - `MailAccounts.tsx`：账号列表与添加 / 编辑表单（预设下拉、按邮箱后缀自动选预设、分步接入指引与可复制链接、服务器设置折叠、测试连接，错误原文直出）；Outlook 走设备码块（显示代码 + 打开验证页 + 轮询 `oauth/:jobId`，出现后自动滚入视野），`needsReauth` 账号显示「重新登录」。
   - `MailSettings.tsx`：自动拉取间隔、自动加载远程图片、模型整理开关与路线选择、定期整理（关闭/每天/每周、时间、周几、独立路线选择与「立即整理一次」）。复用 `routeControls.tsx`，可选「自动（Haiku，省额度）」或全部账号类型的模型和思考等级，默认取后端最低档。模型按后端加载，非 Claude 走 `api.delegateModels`。提示词在「自我优化」里调。`MailCopy.tsx` 是带反馈的复制按钮。
   - `MailNotice.tsx`（挂在 `MainApp.tsx`，面板打开时 `suppressed`）：订阅 `mail.notify` 与 `mail.digest`，新通知在顶部居中横幅停留 6 秒（`FLASH_MS`），整理完成横幅点击经 `onOpenDigest` 打开整理页；收起态是贴顶边约 10px 的小拉手（避开标题栏按钮），悬停/键盘聚焦展开为「N 条邮件提醒」胶囊，点开列表最多 10 条，验证码可直接复制，点条目经 `openMailAt` 打开面板定位到该邮件。
   - 独立窗口（仅桌面客户端）：接入通用面板独立窗口能力（详见 `docs/hello/ui/panel-window.md`，`name='mail'`，路由 `/?panel=mail[&message=<id>][&digest=<id>]`，偏好键 `cz-popout-mail`）。`MailWindowApp.tsx` 处理初始 `?message=`/`?digest=` 与主窗口 `open({ messageId, digestId })` 消息；`MailPanel` 支持 `mode="window"`（跳过 `useDismiss`、无遮罩、占满窗口、头部「放回应用内」按钮）；关掉独立窗口不改偏好，只有点「放回应用内」才恢复内嵌；通知浮窗仅在内嵌面板打开时 `suppressed`，点击通知在独立窗口存活时经 `usePanelWindowChannel('mail')` 转发 `open({ messageId, digestId })` 并聚焦。

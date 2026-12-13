@@ -17,5 +17,5 @@
 - mail：邮箱
 - toolkit：测试地址
 - vault：加密存储
-- proxy：代理、网关
+- proxy：代理、阻断、直连列表
 - scheduler：定时任务

@@ -105,69 +105,6 @@
 .cz-vset__note { margin: 0; color: var(--cz-vset-dim); font-size: var(--fs-xs); line-height: 1.55; }
 .cz-vset__note.is-error { color: var(--danger); }
 
-/* ───── 分段切换：与输入框同宽同高同圆角，滑块跟随选中项 ───── */
-.cz-vset__seg {
-  position: relative;
-  flex: none;
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  width: var(--cz-vset-ctl-w);
-  height: var(--cz-vset-ctl-h);
-  padding: 2px;
-  box-sizing: border-box;
-  border-radius: var(--r-sm);
-  background: color-mix(in srgb, var(--text) 6%, transparent);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--text) 4%, transparent);
-}
-.cz-vset__seg button {
-  position: relative;
-  z-index: 1;
-  min-width: 0;
-  padding: 0 4px;
-  border: 0;
-  border-radius: calc(var(--r-sm) - 2px);
-  background: none;
-  color: var(--cz-vset-dim);
-  font: inherit;
-  font-size: var(--fs-xs);
-  line-height: 1;
-  white-space: nowrap;
-  cursor: pointer;
-  transition: color var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease);
-}
-.cz-vset__seg button:hover:not(.is-on) { color: var(--text); }
-.cz-vset__seg button:active:not(.is-on) { transform: scale(.96); }
-.cz-vset__seg button.is-on { color: var(--text); font-weight: 500; cursor: default; }
-.cz-vset__seg button:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
-.cz-vset__seg-thumb {
-  position: absolute;
-  top: 2px;
-  bottom: 2px;
-  left: 2px;
-  width: calc(50% - 2px);
-  border-radius: calc(var(--r-sm) - 2px);
-  background: var(--bg-elev);
-  box-shadow: 0 1px 2px rgb(0 0 0 / .14), 0 0 0 1px var(--border);
-  transition: transform 260ms cubic-bezier(.16, 1, .3, 1);
-}
-.cz-vset__seg-thumb.is-right { transform: translateX(100%); }
-/* 深色下 --bg-elev 与分段底色太接近，滑块再提亮一档 */
-:root[data-theme="dark"] .cz-vset__seg-thumb {
-  background: color-mix(in srgb, var(--text) 11%, var(--bg-elev));
-  box-shadow: 0 1px 2px rgb(0 0 0 / .35), 0 0 0 1px var(--border-strong);
-}
-
-/* 自定义代理地址：与分段控件间隔 8px（行内下留白 6 + 2），下方留 6px 与其它行一致；整行宽，展开时轻微下落 */
-.cz-vset__proxy {
-  padding: 2px var(--cz-vset-pad-x) 6px;
-  animation: cz-vset-in 240ms cubic-bezier(.16, 1, .3, 1) both;
-}
-.cz-vset__proxy .cz-vset__note { padding-top: 4px; }
-@keyframes cz-vset-in {
-  from { opacity: 0; transform: translateY(-4px); }
-  to { opacity: 1; transform: none; }
-}
-
 /* ───── 输入框：数字右对齐，紧贴框内单位 ───── */
 .cz-vset__input,
 .cz-vset__field {
@@ -310,8 +247,6 @@
   color: var(--text);
   font-weight: 600;
 }
-/* 线路属性：纯文字，比登录状态弱一级 */
-.cz-vset__route { flex: none; color: var(--cz-vset-dim); font-size: 11px; white-space: nowrap; }
 
 /* 今日用量：72px 细条 + 数字；用满转警示色 */
 .cz-vset__usage { display: flex; align-items: center; gap: 6px; white-space: nowrap; }

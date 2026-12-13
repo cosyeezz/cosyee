@@ -8,6 +8,7 @@ import type { IncomingMessage } from 'node:http';
 import zlib from 'node:zlib';
 import type { SpeechPronunciationRule, SpeechSettings } from '@cosyee/shared';
 import WebSocket, { type RawData } from 'ws';
+import { speechAgent } from './speechAgent.js';
 import {
   COMP_GZIP,
   COMP_NONE,
@@ -319,7 +320,7 @@ export class DoubaoBidiTtsClient {
 
   constructor(opts: DoubaoBidiClientOptions) {
     this.apiKey = opts.apiKey;
-    this.wsFactory = opts.createWebSocket ?? ((url, headers) => new WebSocket(url, { headers }));
+    this.wsFactory = opts.createWebSocket ?? ((url, headers) => new WebSocket(url, { agent: speechAgent(url), headers }));
     this.uid = opts.uid ?? 'cosyee';
     this.connectTimeoutMs = opts.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
     this.sessionTimeoutMs = opts.sessionTimeoutMs ?? DEFAULT_SESSION_TIMEOUT_MS;

@@ -24,17 +24,8 @@ describe('video 设置校验与持久化', () => {
 
     expect(
       sanitizeVideoSettings({ proxy: 'http://127.0.0.1:7890', maxMinutes: 60, dailyLimit: 50 }),
-    ).toEqual({ proxy: 'http://127.0.0.1:7890', maxMinutes: 60, dailyLimit: 50 });
+    ).toEqual({ maxMinutes: 60, dailyLimit: 50 });
 
-    expect(sanitizeVideoSettings({ proxy: 'https://proxy.example.com:8443' }).proxy).toBe('https://proxy.example.com:8443');
-    expect(sanitizeVideoSettings({ proxy: 'socks5://127.0.0.1:1080' }).proxy).toBe('socks5://127.0.0.1:1080');
-    expect(sanitizeVideoSettings({ proxy: 'socks5h://127.0.0.1:1080' }).proxy).toBe('socks5h://127.0.0.1:1080');
-    expect(sanitizeVideoSettings({ proxy: 'system' }).proxy).toBe('system');
-
-    // 非法 proxy 回落 system
-    for (const bad of ['', 'ftp://127.0.0.1:21', '127.0.0.1:7890', 'http://', 'http://a b', 123, null]) {
-      expect(sanitizeVideoSettings({ proxy: bad as unknown as string }).proxy).toBe('system');
-    }
 
     // maxMinutes 整数 1-180
     expect(sanitizeVideoSettings({ maxMinutes: 1 }).maxMinutes).toBe(1);
@@ -52,7 +43,7 @@ describe('video 设置校验与持久化', () => {
 
     // 局部补丁保留 current 未改动字段
     const cur = { proxy: 'http://127.0.0.1:7890', maxMinutes: 45, dailyLimit: 20 };
-    expect(sanitizeVideoSettings({ dailyLimit: 15 }, cur)).toEqual({ proxy: 'http://127.0.0.1:7890', maxMinutes: 45, dailyLimit: 15 });
+    expect(sanitizeVideoSettings({ dailyLimit: 15 }, cur)).toEqual({ maxMinutes: 45, dailyLimit: 15 });
   });
 
   it('StateStore.getVideoSettings / setVideoSettings 持久化并在重启后还原', async () => {
@@ -60,8 +51,8 @@ describe('video 设置校验与持久化', () => {
     const store = new StateStore(file);
     expect(store.getVideoSettings()).toEqual(DEFAULT_VIDEO_SETTINGS);
 
-    const updated = store.setVideoSettings({ proxy: 'socks5://127.0.0.1:1080', maxMinutes: 90, dailyLimit: 12 });
-    expect(updated).toEqual({ proxy: 'socks5://127.0.0.1:1080', maxMinutes: 90, dailyLimit: 12 });
+    const updated = store.setVideoSettings({ maxMinutes: 90, dailyLimit: 12 });
+    expect(updated).toEqual({ maxMinutes: 90, dailyLimit: 12 });
     await store.idle();
 
     const reloaded = new StateStore(file);

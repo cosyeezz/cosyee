@@ -144,7 +144,6 @@ describe('MsOAuthManager 设备码、刷新与 client_id 优先级', () => {
     const verifyImap = vi.fn(async () => {});
     const mgr = new MsOAuthManager({
       fetchFn: fetchMock,
-      resolveProxy: async () => undefined,
       pollDelayMs: (sec) => {
         intervals.push(sec);
         return 1;
@@ -200,7 +199,6 @@ describe('MsOAuthManager 设备码、刷新与 client_id 优先级', () => {
 
       const mgr = new MsOAuthManager({
         fetchFn: fetchMock,
-        resolveProxy: async () => undefined,
         pollDelayMs: () => 1,
       });
       try {
@@ -238,7 +236,6 @@ describe('MsOAuthManager 设备码、刷新与 client_id 优先级', () => {
 
     const mgr = new MsOAuthManager({
       fetchFn: fetchMock,
-      resolveProxy: async () => undefined,
       pollDelayMs: () => 1,
     });
     try {
@@ -281,7 +278,6 @@ describe('MsOAuthManager 设备码、刷新与 client_id 优先级', () => {
 
     const mgr = new MsOAuthManager({
       fetchFn: fetchMock,
-      resolveProxy: async () => undefined,
       now: () => nowMs,
       onRefreshTokenRotated: rotated,
       onNeedsReauth: needsReauth,
@@ -296,7 +292,6 @@ describe('MsOAuthManager 设备码、刷新与 client_id 优先级', () => {
       secure: true,
       user: 'u@outlook.com',
       color: '#4f86f7',
-      proxy: 'none',
       mailbox: 'INBOX',
       createdAt: nowMs,
       authType: 'oauth-ms' as const,
@@ -606,7 +601,6 @@ describe('OAuth 存储、账号创建/重授权、连接池 token 过期重连�
       dataDir: path.join(tmpDir, 'svc'),
       fetchFn: fetchMock,
       oauthPollDelayMs: () => 1,
-      resolveProxy: async () => undefined,
       factory: (opts) => {
         seenAuths.push(opts.auth);
         return new SimpleFakeImapClient({ source: rawMime });
@@ -692,7 +686,6 @@ describe('OAuth 存储、账号创建/重授权、连接池 token 过期重连�
 
     const pool = new ImapPool({
       now: () => nowMs,
-      resolveProxy: async () => undefined,
       resolveAccessToken: async () => {
         tokenSeq++;
         return {
@@ -715,7 +708,6 @@ describe('OAuth 存储、账号创建/重授权、连接池 token 过期重连�
       secure: true,
       user: 'u@outlook.com',
       color: '#4f86f7',
-      proxy: 'none',
       mailbox: 'INBOX',
       createdAt: nowMs,
       authType: 'oauth-ms' as const,

@@ -17,14 +17,14 @@ paths:
 服务端内置代理（P1：网关 + 注入；P2：mihomo / Xray 内核与订阅；P3：进程树直连泄露监控与自检；P4：客户端经服务端代下载）。核心是本地网关作为服务端全部出网流量的唯一出口，fail-closed，不开全局 TUN。
 
 - 设置：`~/.cosyee/proxy/settings.json`（`proxy/settings.ts`），`mode: off|kernel|system|custom`，`gatewayPort` 首次分配后持久化，被占用时换端口并在状态里标 `portChanged`。
-- 网关 `proxy/gateway.ts`：`127.0.0.1:<port>` HTTP 正向代理（absolute-form + CONNECT）。路由顺序：mode=off 全部直连 → `Proxy-Authorization` 用户名 `direct`（`http://direct@127.0.0.1:<port>`，标记直连）→ 白名单（`DEFAULT_DIRECT_CIDRS/DOMAINS` + 用户）→ 上游；上游不可达返回 502「Cosyee 代理不可达」。直连 socket 登记在 `directSockets()`，供 P3 监控排除。
+- 网关 proxy/gateway.ts 监听回环 HTTP，支持 absolute-form 与 CONNECT。mode=off 时直连，开启后只有直连列表（默认基础项和用户 directCidrs/directDomains）可放行，认证用户名 direct 无效。其它请求必须走上游，失败返回 502。合法直连登记在 directSockets()。抖音、B站、小红书和 CDN 域名预置在可编辑列表，旧配置首次读取补齐，保存时写 videoDomainsMigrated，用户删除后不再补回。
 - 上游 `proxy/upstream.ts`：http CONNECT 与最小 SOCKS5（含用户名密码）。system 模式读 `android/sysproxy.ts` 的 `readSystemProxy`（30 秒刷新，PAC/纯 SOCKS 视为没有）；kernel 模式上游 = 所选节点的内核本地端口（`KernelManager.upstream()`，没订阅 / 没选节点 / 内核没装或没跑时返回错误即断网）。
 - 内核 `proxy/kernel/`（P2）：
   - `subscription.ts` 解析订阅：Clash YAML、Xray JSON、分享链接列表（vless/vmess/trojan/ss/hy2/tuic，可 base64 整体编码）。格式判定 C1：Clash → mihomo；Xray JSON → xray；链接列表全部能转 Xray 则 xray，否则 mihomo；订阅 `kind` 可手动改 auto/mihomo/xray，强制的内核不支持的节点 `kernel=null`（列出但不能选）。节点 id = sha256(订阅 id + 名称 + 服务器 + 端口) 前 12 位，订阅更新后同名同地址的节点保持选中。
   - `config.ts` 生成配置：每节点一个 `127.0.0.1` HTTP 入站。mihomo 用 `listeners[{type:http,port,proxy:pN}]` + `rules: MATCH,REJECT`、无 external-controller、DoH 解析；Xray 入站 in-i → 出站 out-i，默认出站 blackhole。切节点只换网关上游端口，不重启内核。
   - `process.ts` 常驻进程：配置不落盘（mihomo 经环境变量 `CLASH_CONFIG_STRING` base64 + `-d runDir`，Xray `run -format json -c stdin:`），子进程环境去掉代理变量防环路；就绪 = 全部入站端口可连；崩溃退避重启 1s→30s 最多 5 次（稳定 15s 重置）；`killSync` 挂在服务端 `exit` 事件。
   - `install.ts` 运行时下载（D1）：GitHub release 最新版，按平台挑资产（amd64 优先 mihomo `compatible` 版），sha256 对比 release digest，装到 `~/.cosyee/proxy/bin/<kind>/`。作为组件 `mihomo` / `xray` 注册进组件更新（`components/proxyKernel.ts`，runtime 分组），更新前停内核、更新后 `apply()`。
-  - `net.ts` 例外出网（只有下内核、拉订阅两处）：经网关（上游健康时）→ 系统 HTTP 代理 → 直连，返回实际经由供界面提示；订阅定时更新（每 30 分钟检查，满 12 小时刷新）只经网关。
+  - net.ts 下载内核和拉取订阅按健康网关、系统 HTTP 代理依次尝试，均不可用则失败。只有显式点击「直连下载」传入 allowDirect=true 才追加一次直连尝试，不保存授权。定时刷新只经网关。
   - `secrets.ts` 订阅链接与正文（含节点密码 / UUID）是敏感数据：vault 启用时存 vault 条目 `proxy-sub-<id>`（类型 `proxy-subscription`，未注册到 BUILTIN_TYPES，经 `opts.secrets` 通道密封 `proxy.url` / `proxy.body`），否则 `~/.cosyee/proxy/subscriptions.json`（0600）；vault 启用时迁移并删本地文件。`settings.json` 里只有订阅 id / 名称 / kind / 更新时间和所选节点 id。
   - `manager.ts` `KernelManager`：按订阅所用内核分组各起一个进程，`apply()` 并发合并、内核没装自动下载、端口尽量沿用；测延迟经节点端口请求 `generate_204`（并发 8、6 秒超时）。
   - 接口（都返回 `ProxyKernelView`，业务错误 400）：`GET /api/proxy/kernel`、`POST /api/proxy/subscriptions {name,url,content,kind}`、`POST /api/proxy/subscriptions/:id/update`、`PATCH|DELETE /api/proxy/subscriptions/:id`、`POST /api/proxy/nodes/select {id}`、`POST /api/proxy/nodes/test {ids?}`、`POST /api/proxy/kernels/:kind/install`。
@@ -32,26 +32,27 @@ paths:
   - 进程树 `tracker.ts Tree`：服务端 pid 为根，加上子进程登记日志 `children/<pid>-<ownerStartMs>.jsonl`（`Journal` 只接受启动时间相符的实例，防 pid 复用）和内置浏览器 pid（`monitor.chromePids`）。
   - 采样 `snapshot.ts`：Windows 常驻一个 PowerShell（Add-Type C#：Toolhelp32 进程表 + `GetExtendedTcpTable`，`windows.ts`），热采样约 30–40ms、冷启动约 640ms；Linux 读 `/proc/<pid>/stat` + `/proc/net/tcp{,6}` 的 inode；macOS 用 `ps` + `lsof`（Linux / macOS 只有解析器单测，未实机验证）。**不要用 Get-CimInstance**（慢且每次起进程）。
   - 事件按 pid+远端去重计数，最多 200 条，追加写 `~/.cosyee/proxy/leaks.jsonl`（滚动 `.1`）。接口 `GET /api/proxy/monitor`（`ProxyMonitorView`）、`POST /api/proxy/monitor/clear`。
-- 自检 `proxy/selfcheck.ts`：`POST /api/proxy/selfcheck` 现跑、`GET` 取上次结果（`ProxySelfCheckResult`）。项：服务端出口、子进程出口、浏览器出口（经运行中 profile 的 wsEndpoint）、WebRTC（srflx 候选不得暴露真实 IP）、浏览器代理参数是否需重启、ssh 代理命令、泄露事件、用户例外（代理设为 none 的邮箱账号）、Claude 设置覆盖。代理关闭时只返回一项 skip。
+- 自检 `proxy/selfcheck.ts`：`POST /api/proxy/selfcheck` 现跑、`GET` 取上次结果（`ProxySelfCheckResult`）。项：服务端出口、子进程出口、浏览器出口（经运行中 profile 的 wsEndpoint）、WebRTC（srflx 候选不得暴露真实 IP）、浏览器代理参数是否需重启、ssh 代理命令、泄露事件、Claude 设置覆盖。代理关闭时只返回一项 skip。
 - 客户端代下载（P4）：服务端 `GET /api/proxy/fetch?url=<https 地址>[&rewrite=manifest]`（`proxy/fetchProxy.ts`）只放行 https、无端口无账号、GitHub 六个主机（github.com、api / objects / raw / codeload / release-assets），重定向最多 5 跳且每跳重验，流式转发、透传 Range，失败 502 JSON；`rewrite=manifest` 把更新清单里的下载地址改写成经本服务端。服务端自身出网经全局 dispatcher → 网关。
   - 客户端 `client/src-tauri/src/via_server.rs`：记住当前服务端源与 Cookie（`cosyee_token_<port>`），桌面端未连接时退回本机 `http://127.0.0.1:<PORT>`；只向服务端源的 `/api/proxy/fetch` 发 Cookie、不跟随重定向。服务端 401/403/404/408/429/5xx 或连接失败时回退直连（客户端不自带代理，回退是可用性兜底）。
   - 更新 `updater.rs check_update`：经服务端取清单后 `restore_update`（要求签名的 trusted comment 带 `version:`，现有发版清单已满足），安装包经服务端下载后 `update.verify(&bytes)` 校验 minisign 签名再装；服务端不可用回退 `updater.check()`。组件下载（`local.rs`）、源码包（`source.rs`）、tailnet 清单（`tailnet/manifest.rs`）同样优先经服务端。安卓经 JNI `fetchToDownloads` 下 APK（未在真机验证）。手动本地安装路径会先停服务，所以那条路径直接直连。
-- 运行时快照 `proxy/runtime.ts`：`ProxyService.publish()` 写入，注入点只读；`proxyActive()` = mode≠off 且网关在听。
+- 运行时快照 proxy/runtime.ts 由 ProxyService.publish() 写入。off 关闭，开启且有端口为 active，开启但无端口为 blocked。等待网关启动时先阻断，失败时 status.gatewayError 和 ProxyBanner 明示。此时 dispatcher 对非直连列表请求抛错，依赖网关 URL 的调用失败，Chrome 和子进程指向回环端口 1。
+- 应用层边界：只约束经过这些入口的流量。模型 Bash 自行使用 curl --noproxy、ssh 或原始 socket 只能尽力监控。Claude、Codex、agy、pi、kiro-rs 是否遵守代理变量待关闭 TUN 后实测。Chrome 后台更新和 tailscaled 守护进程不受此网关控制。
 - 注入：
   - `applyProxyEnv()` 把 `HTTPS_PROXY/HTTP_PROXY/ALL_PROXY/NO_PROXY`（大小写两份）写进服务端 `process.env`，off 时恢复启动时原值；**TZ 不写进服务端 process.env**。
-  - `cleanEnv()`（`claude/bin.ts`）与 acpPool 两处 spawn 环境经 `withProxyChildEnv()` 叠加代理变量和 `childExtraEnv()`：`TZ`（出口时区）、`JAVA_TOOL_OPTIONS`（追加 -Dhttp(s).proxyHost 等，旧的同名 -D 先去掉不重复；nonProxyHosts 由 `javaNonProxyHosts()` 生成，CIDR 按字节展开成 `10.*` / `192.168.*`，展开超 16 项或 IPv6 跳过）、`GIT_SSH_COMMAND`（Windows 用 Git for Windows 的 connect.exe，找不到不设；mac/Linux 用 `nc -X connect`，PATH 上没有 nc 不设；用户已设则不动）。agy/codex/pi/dsh 等 env 构造都经 `cleanEnv`。
+  - `cleanEnv()`（`claude/bin.ts`）与 acpPool 两处 spawn 环境经 `withProxyChildEnv()` 叠加代理变量和 `childExtraEnv()`：`TZ`（出口时区）、`JAVA_TOOL_OPTIONS`（追加 -Dhttp(s).proxyHost 等，旧的同名 -D 先去掉不重复；nonProxyHosts 由 `javaNonProxyHosts()` 生成，CIDR 按字节展开成 `10.*` / `192.168.*`，展开超 16 项或 IPv6 跳过）、`GIT_SSH_COMMAND`（Windows 用 Git for Windows 的 connect.exe，找不到则阻断；mac/Linux 用 `nc -X connect`，PATH 上没有 nc 则阻断；用户已设则不动）。agy/codex/pi/dsh 等 env 构造都经 `cleanEnv`。
   - 全局 dispatcher `proxy/dispatcher.ts`：依赖 npm `undici`（~7.29，与 Node 24 内置 undici 主版本一致），代理首次生效时 `setGlobalDispatcher(CosyeeDispatcher)`，白名单直连、其余走网关；有测试证明内置 `fetch` 经过它。
   - Chrome：`chromeLaunchArgs({ proxyArgs })` 追加 `--proxy-server`、`--proxy-bypass-list`、`--force-webrtc-ip-handling-policy=disable_non_proxied_udp`、`--disable-quic`、`--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE …`；启动前 `disableSecureDns()` 写 `Local State` 的 `dns_over_https.mode=off`。`ChromeProcess` 在自己的浏览器级 CDP 连接上 `Target.setAutoAttach`，对每个页面下发 `Emulation.setTimezoneOverride`，`keepChinese=false` 时再下发 locale 与 Accept-Language（`proxy/chrome.ts attachCdpOverrides`），出口变化时重发；`syncCdpOverrides()` 按 session 记已下发项，keepChinese 打开或切 off 时只撤销自己下发过的（时区 `timezoneId:''`、locale `{}`、Accept-Language 用同一真实 UA 重发不带 acceptLanguage），从未下发过的不发命令。覆盖走 ChromeProcess 自己的连接，不经 relay，relay 对客户端 UA 覆盖的短路不受影响。启动参数签名存进 Chrome 状态文件 `proxySig`，与当前不一致时 `status.chromeNeedsRestart=true`。
-  - 邮件 `auto` → 网关；视频「系统」档 → 网关，国内站点 → 标记直连；模拟器默认代理（`AndroidService.proxyDefault`）先取 `gatewayUrl()`；emulator `-http-proxy` 由宿主 qemu 进程连接，127.0.0.1 即宿主。视频取代理统一走 `videoProxyFor()`（`video/service.ts`）。
+  - 邮件 IMAP、视频 yt-dlp、模拟器启动参数统一取 gatewayUrl()，旧 proxy 字段忽略。OAuth 走全局 fetch。豆包四条 WS 共用 speechAgent，直连列表外经网关 CONNECT。delegateProbe 通过 Node HTTPS Agent 的 proxyEnv 使用 HTTPS_PROXY。
 - 出口探测 `proxy/exit.ts`：经网关请求 ipinfo.io → ipapi.co → 1.1.1.1 trace，国家映射 Accept-Language（默认 `en-US,en`）；10 分钟刷新、上游变化时重测。健康检查：5 秒 TCP、60 秒 `generate_204`。
-- 接口：`GET /api/proxy/status`、`GET/POST /api/proxy/settings`（POST 返回 `{settings,status}`，校验失败 400）、`POST /api/proxy/exit/refresh`；`/api/evolve/network` 响应附加 `proxy: ProxyBrief`。
+- 接口：`GET /api/proxy/status`、`GET/POST /api/proxy/settings`（POST 返回 `{settings,status,restartRequired}`，校验失败 400）、`POST /api/proxy/exit/refresh`；`/api/evolve/network` 响应附加 `proxy: ProxyBrief`。
 - 界面：网络页「应用代理」区块 `web/src/ui/evolve/ProxySection.tsx`（Tailscale 不可用时也显示；模式切换，选「自定义」且没填上游时先展开地址框，「保存并启用」一起提交；上游 / 出口 / 网关三行；端口变更、需重启浏览器提示；保持中文开关；直连白名单 Chip 编辑，单个 IP 自动补 /32、/128）。全局横幅 `web/src/ui/app/ProxyBanner.tsx`：15 秒轮询 status，mode≠off 且不可达时在输入框上方提示，断线 / 有通知 / 重启横幅时让位。调试页 `?dev=network&proxy=ok|down|off`。前端接口 `api.proxyStatus / proxySettings / saveProxySettings / proxyExitRefresh`。内置内核档位 `web/src/ui/evolve/ProxyKernelPanel.tsx`：内核状态（未安装可手动下载，安装中 2 秒轮询）、订阅列表（主机名脱敏、节点数、更新时间、获取经由、拉取失败与解析跳过条数；内核 Select 自动 / mihomo / Xray；更新；删除二次确认）、导入框（单行 http(s) 按链接，多行粘贴自动切多行框按正文）、节点单选列表（按订阅分组、不支持的节点置灰、延迟分档着色、测速）。还没有订阅时点「内置内核」先展开导入框，「导入并启用」成功后才切模式，避免一切就断网。前端接口 `api.proxyKernel / proxyAddSubscription / proxyUpdateSubscription / proxyPatchSubscription / proxyRemoveSubscription / proxySelectNode / proxyTestNodes / proxyInstallKernel`；调试页 `&proxy=kernel|kernel-new`。泄露监控面板 `web/src/ui/evolve/ProxyMonitorPanel.tsx`（挂在白名单下方）：「监控直连」开关存 `settings.monitor.enabled`，5 秒轮询状态；「自检」按钮逐项显示结果；泄露事件列表（进程名、进程链、远端、次数、最近时间，默认 8 条可展开，可清空）。前端接口 `api.proxyMonitor / proxyMonitorClear / proxySelfCheck / proxySelfCheckLast`；调试页 `&leak=on|none|err`。
 
 ## 踩坑
 
 - 网关转发 absolute-form 时 `http.request` 不能传 `agent: false`：Node 只在没有 agent 时才用 `createConnection`，`agent:false` 会新建 Agent 直接解析目标域名（直连泄露）。
 - Windows 的 `process.env` 不区分大小写，`HTTPS_PROXY` 与 `https_proxy` 是同一个变量；子进程 env 是普通对象，要用 envDel 去掉各种大小写的旧值。
-- 切换模式只影响之后启动的子进程的 TZ/JAVA/GIT 变量；代理变量指向固定网关端口，运行中的会话随网关即时生效。启用/关闭代理需要重启内置浏览器。
+- mode、自定义上游或直连列表变化时返回 restartRequired。正式版 Electron 确认后通过 beginQuit 停后端并 relaunch。开发版、Tauri 服务端网页和纯浏览器提示手动重启服务与客户端。单独调用 shutdown 没有拉起保证。
 - Xray 26 已移除 `allowInsecure`（配置里出现即启动失败），跳过证书校验的节点只能交给 mihomo（`specToXray` 返回 null）。
 - 节点不可达时内核 HTTP 入站仍先回 `200 Connection established` 再断开：端口可连 ≠ 节点可用，真实可用性看测延迟 / 出口探测。
 - 冒烟脚本做法：用 tsx 起 `KernelManager`，`installs` 用假对象指向已下载的 exe、`procs` 传 `runDir` 到临时目录，不碰 `~/.cosyee` 与运行中的服务。

@@ -65,7 +65,6 @@ export {
   hasAttachments,
   inlineCidImages,
   mailAttachmentDisposition,
-  resolveMailProxy,
   type ImapPoolOptions,
 } from './imap.js';
 export {
@@ -128,7 +127,6 @@ export type {
   MailOAuthJob,
   MailOAuthStart,
   MailPreset,
-  MailProxy,
   MailRevealField,
   MailSettings,
   MailSettingsPatch,

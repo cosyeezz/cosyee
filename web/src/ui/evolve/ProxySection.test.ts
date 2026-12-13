@@ -26,6 +26,9 @@ describe('代理状态', () => {
     expect(proxyBadge(st('custom', true)).variant).toBe('ok');
     expect(proxyBadge(st('system', false)).variant).toBe('danger');
     expect(proxyBadge(st('system', null)).text).toBe('检测中');
+    const blocked = { ...st('system', null), gatewayError: 'listen failed' };
+    expect(proxyDown(blocked)).toBe(true);
+    expect(proxyBadge(blocked).variant).toBe('danger');
     expect(proxyDown(st('system', false))).toBe(true);
     expect(proxyDown(st('off', false))).toBe(false);
     expect(proxyDown(st('custom', null))).toBe(false);

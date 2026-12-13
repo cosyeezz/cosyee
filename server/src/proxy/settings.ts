@@ -12,13 +12,19 @@ export function proxyDir(): string {
   return path.join(cosyeeHome(), 'proxy');
 }
 
+const VIDEO_DOMAINS = [
+  'douyin.com', 'douyinvod.com', 'douyinpic.com', 'iesdouyin.com',
+  'bilibili.com', 'b23.tv', 'bilivideo.com', 'bilivideo.cn', 'hdslb.com',
+  'xiaohongshu.com', 'xhslink.com', 'xhscdn.com',
+];
+
 export function defaultProxySettings(): ProxySettings {
   return {
     mode: 'off',
     customUrl: '',
     gatewayPort: 0,
     directCidrs: [],
-    directDomains: [],
+    directDomains: [...VIDEO_DOMAINS],
     keepChinese: false,
     monitor: { enabled: true, intervalMs: 2000, etw: false },
     kernel: { selected: null, subscriptions: [] },
@@ -114,7 +120,18 @@ export class ProxySettingsStore {
 
   load(): ProxySettings {
     try {
-      return normalizeSettings(JSON.parse(fs.readFileSync(this.file, 'utf8')));
+      const raw = JSON.parse(fs.readFileSync(this.file, 'utf8'));
+      const settings = normalizeSettings(raw);
+      if (raw?.videoDomainsMigrated !== true) {
+        settings.directDomains = [...new Set([...settings.directDomains, ...VIDEO_DOMAINS])];
+        // 迁移写入失败也要保留已读出的代理模式，不能落回 off。
+        try {
+          this.save(settings);
+        } catch (e) {
+          console.warn('[proxy] 直连列表迁移保存失败', e);
+        }
+      }
+      return settings;
     } catch {
       return defaultProxySettings();
     }
@@ -123,7 +140,7 @@ export class ProxySettingsStore {
   save(s: ProxySettings): void {
     fs.mkdirSync(path.dirname(this.file), { recursive: true, mode: 0o700 });
     const tmp = `${this.file}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(s, null, 2), { mode: 0o600 });
+    fs.writeFileSync(tmp, JSON.stringify({ ...s, videoDomainsMigrated: true }, null, 2), { mode: 0o600 });
     fs.renameSync(tmp, this.file);
   }
 }

@@ -40,6 +40,7 @@ export interface ProxyServiceDeps {
 export class ProxyService {
   private settings: ProxySettings;
   private readonly store: ProxySettingsStore;
+  private gatewayError?: string;
   private gateway: ProxyGateway | null = null;
   private portChanged = false;
   private matcher: DirectMatcher;
@@ -59,9 +60,9 @@ export class ProxyService {
   }));
   lastCheck: ProxySelfCheckResult | null = null;
 
-  async check(ws: string | undefined, mail: () => string[]) {
+  async check(ws: string | undefined) {
     return this.lastCheck = await selfCheck(this.status(), {
-      ws, mail, monitor: () => this.monitor.view(),
+      ws, monitor: () => this.monitor.view(),
       gateway: async port => (await (this.deps.probeExit ?? defaultProbeExit)(port)).ip,
     });
   }
@@ -103,7 +104,7 @@ export class ProxyService {
 
   /** 内核就绪 / 退出 / 切节点：重新解析上游并检查 */
   private onKernelChange(): Promise<void> {
-    if (this.settings.mode !== 'kernel') return Promise.resolve();
+    if (this.gatewayError || this.settings.mode !== 'kernel') return Promise.resolve();
     this.kernelChanging ??= (async () => {
       try {
         await this.resolveUpstream();
@@ -156,16 +157,25 @@ export class ProxyService {
     this.kernel.killSync();
   }
 
+  async updateWithStatus(patch: Record<string, unknown>) {
+    const before = this.getSettings();
+    const settings = await this.update(patch);
+    const keys = ['mode', 'customUrl', 'directCidrs', 'directDomains'] as const;
+    const restartRequired = keys.some(key => JSON.stringify(before[key]) !== JSON.stringify(settings[key]));
+    return { settings, status: this.status(), restartRequired };
+  }
+
   /** 保存设置并即时生效 */
   async update(patch: Record<string, unknown>): Promise<ProxySettings> {
     const next = mergeSettings(this.settings, patch);
     const prevMode = this.settings.mode;
     const upstreamChanged = next.mode !== this.settings.mode || next.customUrl !== this.settings.customUrl;
-    this.settings = { ...next, gatewayPort: this.settings.gatewayPort };
+    this.store.save(next);
+    this.settings = next;
     this.matcher = this.buildMatcher();
-    this.store.save(this.settings);
     if (this.settings.mode !== 'off') await this.activate();
     else {
+      this.gatewayError = undefined;
       this.upstream = null;
       this.upstreamError = undefined;
       this.health = { upstream: null, reachable: null, tcpCheckedAt: null, httpCheckedAt: null, httpOk: null };
@@ -183,9 +193,19 @@ export class ProxyService {
 
   /** 确保网关在跑、解析上游、发布运行时 */
   private async activate(): Promise<void> {
-    await this.ensureGateway();
-    await this.resolveUpstream(true);
     if (this.deps.applyGlobals !== false) installGlobalDispatcher();
+    this.publish();
+    try {
+      await this.ensureGateway();
+      this.gatewayError = undefined;
+    } catch (e) {
+      this.gatewayError = String(e);
+      this.upstream = null;
+      this.health = { upstream: null, reachable: false, tcpCheckedAt: null, httpCheckedAt: null, httpOk: null, error: this.gatewayError };
+      this.publish();
+      return;
+    }
+    await this.resolveUpstream(true);
     this.publish();
     await this.tcpCheck();
     void this.refreshExit();
@@ -255,7 +275,7 @@ export class ProxyService {
   }
 
   private async tick(): Promise<void> {
-    if (this.settings.mode === 'off') return;
+    if (this.gatewayError || this.settings.mode === 'off') return;
     await this.resolveUpstream();
     await this.tcpCheck();
     if (this.health.reachable && this.now() - this.exitAt > EXIT_REFRESH_MS) void this.refreshExit();
@@ -307,7 +327,8 @@ export class ProxyService {
     const d = effectiveDirect(this.settings);
     setProxyRuntime({
       mode: this.settings.mode,
-      gatewayPort: this.gateway?.port ?? null,
+      gatewayPort: this.gatewayError ? null : this.gateway?.port ?? null,
+      gatewayError: this.settings.mode === 'off' ? undefined : this.gatewayError,
       directCidrs: d.cidrs,
       directDomains: d.domains,
       keepChinese: this.settings.keepChinese,
@@ -320,7 +341,8 @@ export class ProxyService {
     return {
       mode: this.settings.mode,
       gatewayRunning: !!this.gateway?.running,
-      gatewayPort: this.gateway?.port ?? null,
+      gatewayPort: this.gatewayError ? null : this.gateway?.port ?? null,
+      gatewayError: this.settings.mode === 'off' ? undefined : this.gatewayError,
       portChanged: this.portChanged,
       health: this.settings.mode === 'off' ? { upstream: null, reachable: null, tcpCheckedAt: null, httpCheckedAt: null, httpOk: null } : { ...this.health },
       exit: this.settings.mode === 'off' ? null : this.exit,

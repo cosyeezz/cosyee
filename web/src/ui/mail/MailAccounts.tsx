@@ -1,5 +1,5 @@
 // 邮箱账号管理：按服务商分组折叠的账号列表（凭据快捷操作 + 保持登录状态点 + 更多菜单）
-// + 添加 / 编辑表单（预设、接入指引、应用密码、服务器与代理、网页登录凭据区），保存前先测连接。
+// + 添加 / 编辑表单（预设、接入指引、应用密码、服务器、网页登录凭据区），保存前先测连接。
 // Outlook（authType oauth-ms）不填密码：设备码登录 → 显示验证网址和代码（可复制）→ 轮询登录任务 → 成功后自动添加。
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
@@ -43,12 +43,6 @@ import { useAccountOtp, type TwoFaCodeFetcher } from './useAccountOtp';
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
-type ProxyMode = 'auto' | 'none' | 'custom';
-const PROXY_OPTIONS: SelectOption<ProxyMode>[] = [
-  { value: 'auto', label: '自动（环境变量 / 系统代理）' },
-  { value: 'none', label: '直连' },
-  { value: 'custom', label: '自定义代理' },
-];
 
 const SECURITY_HINT = '密码和凭据只加密保存在这台电脑；AI 读不到；邮件只读，不会代你发信。';
 
@@ -66,8 +60,6 @@ interface Draft {
   host: string;
   port: string;
   secure: boolean;
-  proxyMode: ProxyMode;
-  proxyUrl: string;
   webPassword: string;
   clearWebPassword: boolean;
   webLoginUrl: string;
@@ -310,8 +302,6 @@ const emptyDraft = (presets: readonly MailPreset[]): Draft => {
     host: p?.host ?? '',
     port: String(p?.port ?? 993),
     secure: p?.secure ?? true,
-    proxyMode: 'auto',
-    proxyUrl: '',
     webPassword: '',
     clearWebPassword: false,
     webLoginUrl: p?.webLoginUrl ?? '',
@@ -328,7 +318,6 @@ const draftOf = (a: MailAccount, presets: readonly MailPreset[]): Draft => {
   const host = a.host.trim().toLowerCase();
   const p = presets.find((x) => x.id !== 'custom' && x.host.trim().toLowerCase() === host)
     ?? (a.authType === 'oauth-ms' ? presets.find((x) => x.id === 'outlook') : undefined);
-  const proxyMode: ProxyMode = a.proxy === 'auto' || a.proxy === 'none' ? a.proxy : 'custom';
   return {
     preset: p?.id ?? 'custom',
     email: a.email,
@@ -337,8 +326,6 @@ const draftOf = (a: MailAccount, presets: readonly MailPreset[]): Draft => {
     host: a.host,
     port: String(a.port),
     secure: a.secure,
-    proxyMode,
-    proxyUrl: proxyMode === 'custom' ? a.proxy : '',
     webPassword: '',
     clearWebPassword: false,
     webLoginUrl: a.webLoginUrl ?? p?.webLoginUrl ?? '',
@@ -549,8 +536,6 @@ export function MailAccounts({ client, accounts, presets, startAdding, reauthId,
     if (!host) return '请填写 IMAP 服务器';
     const port = Number(draft.port);
     if (!Number.isInteger(port) || port <= 0 || port > 65535) return '端口应为 1–65535 的整数';
-    const proxy = draft.proxyMode === 'custom' ? draft.proxyUrl.trim() : draft.proxyMode;
-    if (draft.proxyMode === 'custom' && !/^(https?|socks[45]?h?):\/\//i.test(proxy)) return '代理地址应以 http:// 或 socks5:// 开头';
     const webLoginUrl = draft.webLoginUrl.trim();
     const pendingAux = auxInput.trim();
     const auxEmails = pendingAux && !draft.auxEmails.includes(pendingAux)
@@ -565,7 +550,6 @@ export function MailAccounts({ client, accounts, presets, startAdding, reauthId,
       secure: draft.secure,
       user: email,
       password: isOAuth ? undefined : draft.password || undefined,
-      proxy,
       ...(isOAuth ? { authType: 'oauth-ms' as const } : {}),
       webLoginUrl: webLoginUrl || undefined,
       otpItemId: draft.otpItemId ? draft.otpItemId : (editing ? null : undefined),
@@ -597,7 +581,7 @@ export function MailAccounts({ client, accounts, presets, startAdding, reauthId,
     setResult(null);
     setFlow({ phase: 'starting' });
     try {
-      const start = await client.oauthStart({ email: acct?.email ?? base!.email, accountId, proxy: acct?.proxy ?? base!.proxy });
+      const start = await client.oauthStart({ email: acct?.email ?? base!.email, accountId });
       if (seq !== flowSeq.current) return;
       setFlow({ phase: 'waiting', start, deadline: Date.now() + start.expiresIn * 1000 });
       for (;;) {
@@ -733,7 +717,7 @@ export function MailAccounts({ client, accounts, presets, startAdding, reauthId,
             {a.needsReauth && <Badge variant="warn">登录已失效</Badge>}
           </div>
           <div className="cz-mail-acct-row__sub">
-            {a.label ? `${a.email} · ` : ''}{a.host}{a.proxy === 'none' ? ' · 直连' : a.proxy === 'auto' ? '' : ' · 自定义代理'}
+            {a.label ? `${a.email} · ` : ''}{a.host}
           </div>
           {confirmDel === a.id && delErr && <div className="cz-mail-err">{delErr}</div>}
         </div>
@@ -1072,7 +1056,7 @@ export function MailAccounts({ client, accounts, presets, startAdding, reauthId,
           {!isCustom && (
             <button type="button" className="cz-mail-form__more" aria-expanded={showAdvanced} onClick={() => setAdvanced((v) => !v)}>
               <Icon name="chevron-right" size={12} />
-              服务器与代理
+              服务器
             </button>
           )}
 
@@ -1092,13 +1076,6 @@ export function MailAccounts({ client, accounts, presets, startAdding, reauthId,
                 <span>SSL/TLS 加密连接</span>
                 <Switch size="sm" checked={draft.secure} onCheckedChange={(v) => set('secure', v)} aria-label="SSL/TLS 加密连接" />
               </label>
-              <div className="ui-field">
-                <span className="ui-field__label">代理</span>
-                <Select value={draft.proxyMode} options={PROXY_OPTIONS} aria-label="代理" onValueChange={(v) => set('proxyMode', v)} />
-                {draft.proxyMode === 'custom' && (
-                  <TextField placeholder="socks5://127.0.0.1:7890" value={draft.proxyUrl} onChange={(e) => set('proxyUrl', e.target.value)} />
-                )}
-              </div>
             </div>
           )}
 

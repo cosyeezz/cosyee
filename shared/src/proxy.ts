@@ -122,6 +122,7 @@ export interface ProxyUpstreamHealth {
 export interface ProxyStatus {
   mode: ProxyMode;
   /** 网关是否在监听 */
+  gatewayError?: string;
   gatewayRunning: boolean;
   gatewayPort: number | null;
   /** 端口被占用改换了新端口时为 true：已运行的会话需要重启 */

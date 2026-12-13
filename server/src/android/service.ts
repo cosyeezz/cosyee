@@ -67,11 +67,11 @@ import {
 import { WebSocket } from 'ws';
 import { freeForwardPort, openLocalForward, type LocalForward } from './share.js';
 import { CARRIERS, buildShadowSysdir, normalizePhone } from './sim.js';
-import { defaultRouteIface, hostTunFrom, proxyReachable, readSystemProxy } from './sysproxy.js';
+import { defaultRouteIface, hostTunFrom, proxyReachable } from './sysproxy.js';
 import { detectProxyProcs } from '../tailnet/paths.js';
+import { gatewayUrl, getProxyRuntime } from '../proxy/runtime.js';
 
 interface AvdSettings {
-  proxy?: { enabled: boolean; url: string };
   phone?: string | null;
   carrier?: string | null;
 }
@@ -104,8 +104,6 @@ export interface AndroidServiceOpts {
   backupDir?: string;
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
-  /** 读系统代理（测试注入），默认按平台读注册表 / scutil / gsettings */
-  systemProxy?: () => Promise<string | null>;
   /** 试连代理端口（测试注入） */
   proxyReachable?: (url: string) => Promise<boolean>;
   /** 检测本机全局代理 TUN（测试注入） */
@@ -117,35 +115,8 @@ const MIRROR_BOOT_WAIT_MS = 60_000;
 const MIRROR_BOOT_POLL_MS = 2_000;
 const SHARE_PORT_HOLD_MS = 60_000;
 const SHARE_GRANT_MS = 2 * 60_000;
-/** 系统代理读一次缓存多久 */
-const SYS_PROXY_TTL_MS = 30_000;
-
-/** 默认代理：先取环境变量 HTTP(S)_PROXY，再取系统代理；都没有返回 null */
-export function defaultProxyUrl(env: NodeJS.ProcessEnv, system: string | null = null): string | null {
-  const raw = env.HTTPS_PROXY || env.https_proxy || env.HTTP_PROXY || env.http_proxy || '';
-  try {
-    const u = new URL(raw);
-    if (u.protocol === 'http:' && u.port) return `http://${u.hostname}:${u.port}`;
-  } catch { /* 用系统代理 */ }
-  return system;
-}
-
-/** 代理地址：http://[user:pass@]host:port 或 host:port；返回规范化后的写法，不合法抛错 */
-export function normalizeProxy(raw: string): string {
-  const s = raw.trim();
-  const withScheme = /^[a-z]+:\/\//i.test(s) ? s : `http://${s}`;
-  let u: URL;
-  try {
-    u = new URL(withScheme);
-  } catch {
-    throw new Error('代理地址不合法，格式如 http://127.0.0.1:7890');
-  }
-  if (u.protocol !== 'http:' || !u.hostname || !u.port || (u.pathname && u.pathname !== '/') || u.search || u.hash) {
-    throw new Error('代理地址只支持 http://主机:端口');
-  }
-  const auth = u.username ? `${u.username}${u.password ? `:${u.password}` : ''}@` : '';
-  return `http://${auth}${u.hostname}:${u.port}`;
-}
+/** TUN 检测结果缓存时间 */
+const HOST_TUN_TTL_MS = 30_000;
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -173,7 +144,6 @@ export class AndroidService {
   /** 临时投屏授权截止时间（仅内存，不写盘） */
   private grantUntil = 0;
   private accelCache: { emulator: string; text: string | null } | null = null;
-  private sysProxyCache: { at: number; url: string | null } | null = null;
   private hostTunCache: { at: number; value: AndroidState['hostTun'] } | null = null;
   /** 组件「安卓模拟器」的安装 / 更新（SDK 套件、scrcpy、Android Studio） */
   readonly installer: AndroidInstaller;
@@ -197,21 +167,10 @@ export class AndroidService {
     });
   }
 
-  /** 默认代理：环境变量 → 系统代理（缓存 30 秒）；都没有为 null */
-  private async proxyDefault(): Promise<string | null> {
-    const now = this.nowFn();
-    if (!this.sysProxyCache || now - this.sysProxyCache.at > SYS_PROXY_TTL_MS) {
-      const read = this.o.systemProxy ?? (() => readSystemProxy(this.env.platform));
-      const url = await read().catch(() => null);
-      this.sysProxyCache = { at: now, url };
-    }
-    return defaultProxyUrl(this.env.env, this.sysProxyCache.url);
-  }
-
   /** 本机全局代理（TUN），缓存 30 秒；读失败当作没有 */
   private async hostTun(): Promise<AndroidState['hostTun']> {
     const now = this.nowFn();
-    if (!this.hostTunCache || now - this.hostTunCache.at > SYS_PROXY_TTL_MS) {
+    if (!this.hostTunCache || now - this.hostTunCache.at > HOST_TUN_TTL_MS) {
       const read =
         this.o.hostTun ??
         (async () => {
@@ -305,8 +264,9 @@ export class AndroidService {
 
   /** 影响启动参数的设置指纹 */
   private launchKey(a: AvdSettings | undefined): string {
+    const rt = getProxyRuntime();
     return JSON.stringify({
-      proxy: a?.proxy?.enabled ? a.proxy.url : null,
+      proxy: rt.mode !== 'off' && !rt.gatewayPort ? 'blocked' : gatewayUrl(rt),
       phone: a?.phone ?? null,
       carrier: a?.carrier ?? null,
     });
@@ -415,13 +375,12 @@ export class AndroidService {
       }
     }
     if (dirty) this.writeSettings(settings);
-    const proxyDefault = (await this.proxyDefault()) ?? '';
     const avds: AndroidAvd[] = listAvds(this.avdHome()).map((r) => {
       const a = settings.avds[r.name];
       const serial = running.get(r.name) ?? null;
       const launched = settings.launched[r.name];
       const startedByCosyee = serial !== null && launched !== undefined;
-      const custom = Boolean(a?.phone || a?.carrier || a?.proxy?.enabled);
+      const custom = Boolean(a?.phone || a?.carrier || getProxyRuntime().mode !== 'off');
       const num = (k: string) => {
         const n = Number(r.config.get(k));
         return Number.isFinite(n) && n > 0 ? n : null;
@@ -438,7 +397,6 @@ export class AndroidService {
         serial,
         phoneNumber: a?.phone ?? null,
         carrier: a?.carrier ?? null,
-        proxy: { enabled: a?.proxy?.enabled === true, url: a?.proxy?.url || proxyDefault },
         pendingRestart: serial !== null && (startedByCosyee ? launched !== this.launchKey(a) : custom),
         startedByCosyee,
         lastError: this.errors.get(r.name) ?? null,
@@ -521,13 +479,9 @@ export class AndroidService {
     }
     const settings = this.readSettings();
     const a = settings.avds[name];
-    if (a?.proxy?.enabled && a.proxy.url) {
-      const reachable = this.o.proxyReachable ?? ((u: string) => proxyReachable(u));
-      if (!(await reachable(a.proxy.url))) {
-        const sys = await this.proxyDefault();
-        const hint = sys && sys !== a.proxy.url ? `；当前系统代理是 ${sys}，清空地址保存即可改用` : '；检查代理软件是否在运行，或关掉代理';
-        throw new Error(`代理 ${a.proxy.url} 连不上，模拟器会上不了网${hint}`);
-      }
+    const proxy = gatewayUrl();
+    if (proxy && !(await (this.o.proxyReachable ?? proxyReachable)(proxy))) {
+      throw new Error('内置代理网关连不上，已阻止启动模拟器');
     }
     let sysdir: string | null = null;
     if (a?.phone || a?.carrier) {
@@ -550,7 +504,7 @@ export class AndroidService {
           cold: o.cold,
           wipe: o.wipe,
           headless: o.headless,
-          proxy: a?.proxy?.enabled ? a.proxy.url : null,
+          proxy: gatewayUrl(),
           sysdir,
           logFile,
           env: this.env.env,
@@ -679,7 +633,7 @@ export class AndroidService {
       done: this.background([name], '备份', async () => {
         await this.ensureStopped(name);
         const b = await backupAvd(this.avdHome(), name, this.backupDir(), { runner: this.runner, env: this.env.env, platform: this.env.platform });
-        // 号码、运营商、代理存在 android.json，不在 AVD 目录里；旁边另存一份，恢复时带回
+        // 号码、运营商存在 android.json，不在 AVD 目录里；旁边另存一份，恢复时带回
         const a = this.readSettings().avds[name];
         if (a) fs.writeFileSync(path.join(this.backupDir(), `${b.file}.cosyee.json`), JSON.stringify(a, null, 2));
       }),
@@ -736,16 +690,6 @@ export class AndroidService {
     if (mccmnc !== null && !/^\d{5,6}$/.test(mccmnc)) throw new Error('运营商代码应为 5 或 6 位数字');
     this.updateAvdSettings(name, (a) => {
       a.carrier = mccmnc;
-    });
-  }
-
-  async setProxy(name: string, p: { enabled: boolean; url: string }): Promise<void> {
-    this.requireAvd(name);
-    const url = p.url.trim() ? normalizeProxy(p.url) : ((await this.proxyDefault()) ?? '');
-    this.requireAvd(name);
-    if (p.enabled && !url) throw new Error('没读到系统代理，请填写代理地址，如 http://127.0.0.1:7890');
-    this.updateAvdSettings(name, (a) => {
-      a.proxy = { enabled: p.enabled, url };
     });
   }
 

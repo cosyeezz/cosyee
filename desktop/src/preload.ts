@@ -3,6 +3,7 @@ import { contextBridge, ipcRenderer } from 'electron';
 
 contextBridge.exposeInMainWorld('cosyeeDesktop', {
   platform: process.platform,
+  restartProxy: (): Promise<boolean> => ipcRenderer.invoke('desktop:restart-proxy'),
   /** 打开「地址和端口」设置窗口（主进程会校验调用方是本站页面） */
   openSettings: (): void => {
     void ipcRenderer.invoke('desktop:open-settings');

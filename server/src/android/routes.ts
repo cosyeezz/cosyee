@@ -131,10 +131,7 @@ export async function androidRoutes(c: AndroidRouteCtx): Promise<void> {
         case 'carrier':
           svc.setCarrier(name, body.mccmnc === null ? null : str(body.mccmnc, 'mccmnc'));
           break;
-        case 'proxy':
-          if (typeof body.enabled !== 'boolean') throw new HttpError(400, 'enabled 必须是布尔值');
-          await svc.setProxy(name, { enabled: body.enabled, url: typeof body.url === 'string' ? body.url : '' });
-          break;
+        case 'proxy': throw new HttpError(410, '请在内置代理中统一设置');
         default:
           throw new HttpError(404, '未找到');
       }

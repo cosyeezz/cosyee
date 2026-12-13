@@ -19,6 +19,7 @@
 import crypto from 'node:crypto';
 import type { SpeechSettings } from '@cosyee/shared';
 import WebSocket, { type RawData } from 'ws';
+import { speechAgent } from './speechAgent.js';
 import { buildHotwords } from './config.js';
 import {
   DOUBAO_STT_CHUNK_BYTES,
@@ -284,7 +285,7 @@ export class DoubaoSttStreamSession {
       },
     };
 
-    const wsFactory = opts.createWebSocket ?? ((url, hdrs) => new WebSocket(url, { headers: hdrs }));
+    const wsFactory = opts.createWebSocket ?? ((url, hdrs) => new WebSocket(url, { agent: speechAgent(url), headers: hdrs }));
     this.ws = wsFactory(DOUBAO_STT_URL, headers);
 
     this.connectTimer = setTimeout(() => {

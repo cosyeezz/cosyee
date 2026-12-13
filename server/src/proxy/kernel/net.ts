@@ -1,5 +1,5 @@
 // 内核下载与订阅拉取的出网路径：这是网关断网保护之外仅有的两个例外（内核没装好、订阅还没拉到时上游本身不存在）。
-// 依次尝试：经网关（上游健康时）→ 系统 HTTP 代理 → 直连；返回实际经由，界面提示「本次经××获取」。
+// 依次尝试：经网关（上游健康时）→ 系统 HTTP 代理 → 仅显式允许时直连；返回实际经由，界面提示「本次经××获取」。
 import { Agent, ProxyAgent, fetch as undiciFetch, type Dispatcher } from 'undici';
 import { readSystemProxy } from '../../android/sysproxy.js';
 import { parseUpstream } from '../upstream.js';
@@ -22,6 +22,7 @@ export interface BootstrapOpts {
   /** 网关端口；仅当上游健康时传 */
   gatewayPort?: number | null;
   /** 只经网关（订阅定时更新：不允许回退直连） */
+  allowDirect?: boolean;
   gatewayOnly?: boolean;
   readSystemProxy?: () => Promise<string | null>;
 }
@@ -38,7 +39,7 @@ export async function bootstrapRoutes(o: BootstrapOpts): Promise<Route[]> {
     const host = up.host.includes(':') ? `[${up.host}]` : up.host;
     out.push(routeOf('系统代理', new ProxyAgent(`http://${auth}${host}:${up.port}`)));
   }
-  out.push(routeOf('直连', new Agent()));
+  if (o.allowDirect === true) out.push(routeOf('直连', new Agent()));
   return out;
 }
 

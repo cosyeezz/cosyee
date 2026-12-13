@@ -29,7 +29,6 @@ const avd = (o: Partial<AndroidAvd>): AndroidAvd => ({
   serial: null,
   phoneNumber: null,
   carrier: null,
-  proxy: { enabled: false, url: '' },
   pendingRestart: false,
   startedByCosyee: true,
   lastError: null,
@@ -54,7 +53,7 @@ function makeState(scene: Scene): AndroidState {
     avds: installed
       ? [
           avd({ running: true, booted: true, serial: 'emulator-5554', phoneNumber: '8613800138000', carrier: '46000', pendingRestart: true }),
-          avd({ name: 'Pixel6_test', device: 'pixel_6', width: 1080, height: 2340, proxy: { enabled: true, url: 'http://127.0.0.1:7890' } }),
+          avd({ name: 'Pixel6_test', device: 'pixel_6', width: 1080, height: 2340 }),
           avd({ name: 'Tablet', device: 'pixel_tablet', width: 2560, height: 1600, lastError: '启动失败：模拟器 60 秒内没连上 adb' }),
         ]
       : [],
@@ -123,7 +122,6 @@ function makeClient(scene: Scene): AndroidPanelClient {
     androidRestore: ok,
     androidSetPhone: ok,
     androidSetCarrier: ok,
-    androidSetProxy: ok,
     androidDelete: ok,
     androidSms: ok,
     androidOpen: ok,

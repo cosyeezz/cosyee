@@ -5,6 +5,7 @@ import crypto from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
 import zlib from 'node:zlib';
 import WebSocket, { type RawData } from 'ws';
+import { speechAgent } from './speechAgent.js';
 import { buildHotwords } from './config.js';
 import { PAUSE_MS, type SpeechSegment, splitLong } from './text.js';
 import { appendSilence, encodeWav, normalizeLoudness, pcm16ToFloat32, resamplePcm16, trimSilence } from './wav.js';
@@ -297,7 +298,7 @@ export class DoubaoSpeech {
 
   constructor(opts: DoubaoSpeechOptions = {}) {
     this.fetchImpl = opts.fetch ?? globalThis.fetch;
-    this.wsFactory = opts.createWebSocket ?? ((url, headers) => new WebSocket(url, { headers }));
+    this.wsFactory = opts.createWebSocket ?? ((url, headers) => new WebSocket(url, { agent: speechAgent(url), headers }));
     this.timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.uid = opts.uid ?? 'cosyee';
   }

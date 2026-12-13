@@ -738,7 +738,7 @@ export const api = {
   mailDigestRun: (kind: MailDigestKind = 'daily') =>
     req<MailDigestDetail>('POST', '/api/mail/digests/run', { kind }),
   /** 微软设备码登录：开始 / 轮询 */
-  mailOAuthStart: (input: { email: string; accountId?: string; proxy?: string }) => req<MailOAuthStart>('POST', '/api/mail/oauth/start', input),
+  mailOAuthStart: (input: { email: string; accountId?: string }) => req<MailOAuthStart>('POST', '/api/mail/oauth/start', input),
   mailOAuthJob: (jobId: string) => req<MailOAuthJob>('GET', `/api/mail/oauth/${encodeURIComponent(jobId)}`),
   /** 定时任务与内部调度作业 */
   scheduleTasks: async (): Promise<ScheduleTask[]> =>
@@ -1122,19 +1122,19 @@ export const api = {
   proxyStatus: () => req<ProxyStatus>('GET', '/api/proxy/status'),
   proxySettings: () => req<ProxySettings>('GET', '/api/proxy/settings'),
   saveProxySettings: (patch: Partial<ProxySettings>) =>
-    req<{ settings: ProxySettings; status: ProxyStatus }>('POST', '/api/proxy/settings', patch),
+    req<{ settings: ProxySettings; status: ProxyStatus; restartRequired: boolean }>('POST', '/api/proxy/settings', patch),
   proxyExitRefresh: () => req<ProxyStatus>('POST', '/api/proxy/exit/refresh'),
   /** 内置内核：订阅、节点、内核状态；写操作都返回新视图 */
   proxyKernel: () => req<ProxyKernelView>('GET', '/api/proxy/kernel'),
-  proxyAddSubscription: (input: { name?: string; url?: string; content?: string; kind?: 'auto' | ProxyKernelKind }) =>
+  proxyAddSubscription: (input: { allowDirect?: boolean; name?: string; url?: string; content?: string; kind?: 'auto' | ProxyKernelKind }) =>
     req<ProxyKernelView>('POST', '/api/proxy/subscriptions', input),
-  proxyUpdateSubscription: (id: string) => req<ProxyKernelView>('POST', `/api/proxy/subscriptions/${encodeURIComponent(id)}/update`),
+  proxyUpdateSubscription: (id: string, allowDirect = false) => req<ProxyKernelView>('POST', `/api/proxy/subscriptions/${encodeURIComponent(id)}/update`, { allowDirect }),
   proxyPatchSubscription: (id: string, patch: { name?: string; kind?: 'auto' | ProxyKernelKind }) =>
     req<ProxyKernelView>('PATCH', `/api/proxy/subscriptions/${encodeURIComponent(id)}`, patch),
   proxyRemoveSubscription: (id: string) => req<ProxyKernelView>('DELETE', `/api/proxy/subscriptions/${encodeURIComponent(id)}`),
   proxySelectNode: (id: string) => req<ProxyKernelView>('POST', '/api/proxy/nodes/select', { id }),
   proxyTestNodes: (ids?: string[]) => req<ProxyKernelView>('POST', '/api/proxy/nodes/test', ids ? { ids } : {}),
-  proxyInstallKernel: (kind: ProxyKernelKind) => req<ProxyKernelView>('POST', `/api/proxy/kernels/${kind}/install`),
+  proxyInstallKernel: (kind: ProxyKernelKind, allowDirect = false) => req<ProxyKernelView>('POST', `/api/proxy/kernels/${kind}/install`, { allowDirect }),
   /** 泄露监控与自检 */
   proxyMonitor: () => req<ProxyMonitorView>('GET', '/api/proxy/monitor'),
   proxyMonitorClear: () => req<ProxyMonitorView>('POST', '/api/proxy/monitor/clear'),
@@ -1231,8 +1231,6 @@ export const api = {
     req<{ ok: true }>('POST', `/api/android/avd/${encodeURIComponent(name)}/phone`, { number }),
   androidSetCarrier: (name: string, mccmnc: string | null) =>
     req<{ ok: true }>('POST', `/api/android/avd/${encodeURIComponent(name)}/carrier`, { mccmnc }),
-  androidSetProxy: (name: string, enabled: boolean, url: string) =>
-    req<{ ok: true }>('POST', `/api/android/avd/${encodeURIComponent(name)}/proxy`, { enabled, url }),
   androidDelete: (name: string) => req<{ ok: true }>('DELETE', `/api/android/avd/${encodeURIComponent(name)}`),
   androidSms: (serial: string, from: string, text: string) =>
     req<{ ok: true }>('POST', `/api/android/device/${encodeURIComponent(serial)}/sms`, { from, text }),

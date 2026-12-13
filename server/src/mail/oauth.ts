@@ -1,10 +1,7 @@
 // 微软 Outlook OAuth2（设备码登录、refresh token 刷新与轮换、远程 client_id 配置）
 import crypto from 'node:crypto';
-import https from 'node:https';
-import { HttpsProxyAgent } from 'https-proxy-agent';
 import { HttpError } from '../workspaces.js';
-import { resolveMailProxy } from './imap.js';
-import type { MailAccount, MailOAuthJob, MailOAuthStart, MailProxy, ResolvedMailAccount } from './types.js';
+import type { MailAccount, MailOAuthJob, MailOAuthStart, ResolvedMailAccount } from './types.js';
 
 export const DEFAULT_MS_CLIENT_ID = 'f83f28e6-e3c4-4d8c-949a-e44c2fb57835';
 export const DEFAULT_MS_TENANT = 'consumers';
@@ -33,7 +30,6 @@ export interface MsOAuthTokens {
 
 export interface MsOAuthManagerOptions {
   getMsOverride?: () => { clientId?: string; tenant?: string } | null | undefined;
-  resolveProxy?: (proxy: MailProxy) => Promise<string | undefined>;
   fetchFn?: typeof globalThis.fetch;
   now?: () => number;
   pollDelayMs?: (intervalSec: number) => number;
@@ -94,56 +90,6 @@ function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
-function isHttpProxyUrl(proxyUrl: string | undefined): proxyUrl is string {
-  return typeof proxyUrl === 'string' && /^https?:\/\//i.test(proxyUrl);
-}
-
-/** 通过 node:https + HttpsProxyAgent 发请求（仅在配置了 http/https 代理且未注入自定义 fetch 时使用） */
-function httpsRequestViaProxy(
-  url: string,
-  opts: {
-    method: 'GET' | 'POST';
-    headers: Record<string, string>;
-    body?: string;
-    proxyUrl: string;
-    signal: AbortSignal;
-  },
-): Promise<HttpResult> {
-  return new Promise<HttpResult>((resolve, reject) => {
-    if (opts.signal.aborted) {
-      reject(new Error('请求已取消或超时'));
-      return;
-    }
-    const agent = new HttpsProxyAgent(opts.proxyUrl);
-    const req = https.request(
-      url,
-      {
-        method: opts.method,
-        headers: opts.headers,
-        agent,
-        signal: opts.signal,
-      },
-      (res) => {
-        const chunks: Buffer[] = [];
-        res.on('data', (chunk: Buffer | string) => {
-          chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
-        });
-        res.on('end', () => {
-          const status = res.statusCode ?? 0;
-          const text = Buffer.concat(chunks).toString('utf8');
-          resolve({ ok: status >= 200 && status < 300, status, text });
-        });
-        res.on('error', reject);
-      },
-    );
-    req.on('error', reject);
-    if (opts.body !== undefined) {
-      req.write(opts.body);
-    }
-    req.end();
-  });
-}
-
 function parseJsonSafe(text: string): Record<string, unknown> {
   try {
     const v = JSON.parse(text);
@@ -164,7 +110,6 @@ function numOrDefault(v: unknown, fallback: number): number {
 
 export class MsOAuthManager {
   private readonly getMsOverride?: () => { clientId?: string; tenant?: string } | null | undefined;
-  private readonly resolveProxyFn: (proxy: MailProxy) => Promise<string | undefined>;
   private readonly customFetch?: typeof globalThis.fetch;
   private readonly now: () => number;
   private readonly pollDelayMs?: (intervalSec: number) => number;
@@ -179,7 +124,6 @@ export class MsOAuthManager {
 
   constructor(opts: MsOAuthManagerOptions = {}) {
     this.getMsOverride = opts.getMsOverride;
-    this.resolveProxyFn = opts.resolveProxy ?? ((p) => resolveMailProxy(p));
     this.customFetch = opts.fetchFn;
     this.now = opts.now ?? (() => Date.now());
     this.pollDelayMs = opts.pollDelayMs;
@@ -193,21 +137,11 @@ export class MsOAuthManager {
       method: 'GET' | 'POST';
       headers: Record<string, string>;
       body?: string;
-      proxyUrl?: string;
       timeoutMs: number;
       signal?: AbortSignal;
     },
   ): Promise<HttpResult> {
     const signal = combineSignal(opts.signal, opts.timeoutMs);
-    if (!this.customFetch && isHttpProxyUrl(opts.proxyUrl)) {
-      return httpsRequestViaProxy(url, {
-        method: opts.method,
-        headers: opts.headers,
-        body: opts.body,
-        proxyUrl: opts.proxyUrl,
-        signal,
-      });
-    }
     const fetchFn = this.customFetch ?? globalThis.fetch;
     const res = await fetchFn(url, {
       method: opts.method,
@@ -220,7 +154,7 @@ export class MsOAuthManager {
   }
 
   /** 拉取远程 OAuth 配置（带 24h 成功缓存 / 1h 失败冷却） */
-  private async fetchRemoteConfig(proxyUrl?: string): Promise<MsOAuthConfig | null> {
+  private async fetchRemoteConfig(): Promise<MsOAuthConfig | null> {
     const now = this.now();
     if (this.remoteCache) {
       const ttl = this.remoteCache.ok ? REMOTE_CONFIG_SUCCESS_TTL_MS : REMOTE_CONFIG_FAILURE_TTL_MS;
@@ -238,7 +172,6 @@ export class MsOAuthManager {
             'User-Agent': USER_AGENT,
             Accept: 'application/json',
           },
-          proxyUrl,
           timeoutMs: REMOTE_CONFIG_TIMEOUT_MS,
         });
         if (!res.ok) {
@@ -271,7 +204,7 @@ export class MsOAuthManager {
   }
 
   /** 按优先级解析 clientId / tenant：设置覆盖 > 远程配置 > 内置常量 */
-  async resolveMsConfig(proxyUrl?: string): Promise<MsOAuthConfig> {
+  async resolveMsConfig(): Promise<MsOAuthConfig> {
     const override = this.getMsOverride?.();
     const overrideClientId = strOrEmpty(override?.clientId);
     const overrideTenant = strOrEmpty(override?.tenant);
@@ -282,7 +215,7 @@ export class MsOAuthManager {
       };
     }
 
-    const remote = await this.fetchRemoteConfig(proxyUrl);
+    const remote = await this.fetchRemoteConfig();
     if (remote) {
       return {
         clientId: remote.clientId,
@@ -309,13 +242,11 @@ export class MsOAuthManager {
   /** 启动微软设备码登录并在后台轮询 */
   async startDeviceLogin(params: {
     email: string;
-    proxy?: MailProxy;
     verifyImap: (accessToken: string) => Promise<void>;
     onReauthSuccess?: (tokens: MsOAuthTokens) => Promise<MailAccount>;
   }): Promise<MailOAuthStart> {
     this.pruneExpiredJobs();
-    const proxyUrl = await this.resolveProxyFn(params.proxy ?? 'auto');
-    const { clientId, tenant } = await this.resolveMsConfig(proxyUrl);
+    const { clientId, tenant } = await this.resolveMsConfig();
     const deviceCodeUrl = `https://login.microsoftonline.com/${encodeURIComponent(tenant)}/oauth2/v2.0/devicecode`;
 
     const form = new URLSearchParams({
@@ -332,7 +263,6 @@ export class MsOAuthManager {
           'User-Agent': USER_AGENT,
         },
         body: form,
-        proxyUrl,
         timeoutMs: OAUTH_REQ_TIMEOUT_MS,
       });
     } catch (err) {
@@ -373,7 +303,6 @@ export class MsOAuthManager {
       deviceCode,
       intervalSec,
       expiresIn,
-      proxyUrl,
       verifyImap: params.verifyImap,
       onReauthSuccess: params.onReauthSuccess,
     });
@@ -393,11 +322,10 @@ export class MsOAuthManager {
     deviceCode: string;
     intervalSec: number;
     expiresIn: number;
-    proxyUrl?: string;
     verifyImap: (accessToken: string) => Promise<void>;
     onReauthSuccess?: (tokens: MsOAuthTokens) => Promise<MailAccount>;
   }): Promise<void> {
-    const { job, clientId, tenant, deviceCode, proxyUrl } = opts;
+    const { job, clientId, tenant, deviceCode } = opts;
     const tokenUrl = `https://login.microsoftonline.com/${encodeURIComponent(tenant)}/oauth2/v2.0/token`;
     let intervalSec = opts.intervalSec;
     const deadline = this.now() + opts.expiresIn * 1000;
@@ -421,7 +349,6 @@ export class MsOAuthManager {
             'User-Agent': USER_AGENT,
           },
           body: form,
-          proxyUrl,
           timeoutMs: OAUTH_REQ_TIMEOUT_MS,
           signal: job.abort.signal,
         });
@@ -576,8 +503,7 @@ export class MsOAuthManager {
       throw new Error(MS_REAUTH_MESSAGE);
     }
 
-    const proxyUrl = await this.resolveProxyFn(account.proxy);
-    const { clientId, tenant } = await this.resolveMsConfig(proxyUrl);
+    const { clientId, tenant } = await this.resolveMsConfig();
     const tokenUrl = `https://login.microsoftonline.com/${encodeURIComponent(tenant)}/oauth2/v2.0/token`;
 
     const form = new URLSearchParams({
@@ -594,7 +520,6 @@ export class MsOAuthManager {
         'User-Agent': USER_AGENT,
       },
       body: form,
-      proxyUrl,
       timeoutMs: OAUTH_REQ_TIMEOUT_MS,
     });
 

@@ -2,6 +2,7 @@
 interface CosyeeDesktop {
   platform: string;
   openSettings(): void;
+  restartProxy?(): Promise<boolean>;
   /** 用 Electron 原生 dialog.showOpenDialog 选文件/文件夹 */
   pick(mode: string, title: string, startDir: string): Promise<string[]>;
   /** 内置浏览器的独立窗口（ui/browser/popout.ts）；旧版桌面端没有 */

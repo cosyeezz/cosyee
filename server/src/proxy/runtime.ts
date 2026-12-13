@@ -6,6 +6,7 @@ export interface ProxyRuntime {
   mode: ProxyMode;
   /** 网关正在监听的端口；未运行为 null */
   gatewayPort: number | null;
+  gatewayError?: string;
   /** 生效的直连白名单（默认 + 用户），CIDR */
   directCidrs: string[];
   /** 生效的直连白名单（默认 + 用户），域名后缀 */
@@ -31,19 +32,15 @@ export function getProxyRuntime(): ProxyRuntime {
   return current;
 }
 
-/** 代理是否生效：mode≠off 且网关在监听。注入点统一用它判断，false 时保持原有行为。 */
+/** mode=off 允许直连；开启但网关无端口为阻断态；有端口为可转发态。 */
 export function proxyActive(rt: ProxyRuntime = current): rt is ProxyRuntime & { gatewayPort: number } {
   return rt.mode !== 'off' && typeof rt.gatewayPort === 'number' && rt.gatewayPort > 0;
 }
 
-/** 网关 URL（http://127.0.0.1:<port>）；未生效为 null */
+/** 网关 URL（http://127.0.0.1:<port>）；关闭为 null，阻断时抛错 */
 export function gatewayUrl(rt: ProxyRuntime = current): string | null {
+  if (rt.mode !== 'off' && !proxyActive(rt)) throw new Error(rt.gatewayError || '网关未启动，已阻断外网');
   return proxyActive(rt) ? `http://127.0.0.1:${rt.gatewayPort}` : null;
-}
-
-/** 标记直连 URL（http://direct@127.0.0.1:<port>）；未生效为 null */
-export function directGatewayUrl(rt: ProxyRuntime = current): string | null {
-  return proxyActive(rt) ? `http://direct@127.0.0.1:${rt.gatewayPort}` : null;
 }
 
 export function setProxyRuntime(next: Partial<ProxyRuntime>): void {

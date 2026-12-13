@@ -18,7 +18,6 @@ const acct = (id: string, host: string, authType?: MailAccount['authType']): Mai
   secure: true,
   user: `${id}@example.com`,
   color: '#4f8cff',
-  proxy: 'auto',
   mailbox: 'INBOX',
   createdAt: 0,
   authType,

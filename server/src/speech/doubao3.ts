@@ -6,6 +6,7 @@ import crypto from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
 import type { SpeechPronunciationRule } from '@cosyee/shared';
 import WebSocket, { type RawData } from 'ws';
+import { speechAgent } from './speechAgent.js';
 import { DoubaoError } from './doubao.js';
 import { PAUSE_MS, type SpeechSegment, splitLong } from './text.js';
 import { appendSilence, encodeWav, normalizeLoudness, pcm16ToFloat32, trimSilence } from './wav.js';
@@ -460,7 +461,7 @@ export class Doubao3BidiTtsClient {
 
   constructor(opts: Doubao3BidiClientOptions) {
     this.apiKey = opts.apiKey;
-    this.wsFactory = opts.createWebSocket ?? ((url, headers) => new WebSocket(url, { headers }));
+    this.wsFactory = opts.createWebSocket ?? ((url, headers) => new WebSocket(url, { agent: speechAgent(url), headers }));
     this.connectTimeoutMs = opts.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
     this.closeOnFinish = opts.closeOnFinish ?? false;
   }

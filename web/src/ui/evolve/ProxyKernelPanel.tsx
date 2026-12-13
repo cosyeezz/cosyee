@@ -62,6 +62,7 @@ export interface ProxyKernelPanelProps {
 export function ProxyKernelPanel({ active, pending, onActivate, onCancel, onChanged, onNotice }: ProxyKernelPanelProps) {
   const [view, setView] = useState<ProxyKernelView | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [failed, setFailed] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [draft, setDraft] = useState('');
   const [multi, setMulti] = useState(false);
@@ -92,6 +93,7 @@ export function ProxyKernelPanel({ active, pending, onActivate, onCancel, onChan
   }, [confirmDel]);
 
   const run = async (key: string, fn: () => Promise<ProxyKernelView>, ok?: string): Promise<boolean> => {
+    setFailed(null);
     setBusy(key);
     try {
       const v = await fn();
@@ -101,6 +103,7 @@ export function ProxyKernelPanel({ active, pending, onActivate, onCancel, onChan
       onChanged();
       return true;
     } catch (e) {
+      setFailed(key);
       onNotice(errText(e));
       return false;
     } finally {
@@ -108,10 +111,10 @@ export function ProxyKernelPanel({ active, pending, onActivate, onCancel, onChan
     }
   };
 
-  const importSub = async () => {
+  const importSub = async (allowDirect = false) => {
     const input = splitImportInput(draft);
     if (!input) { onNotice('请填写订阅链接或粘贴订阅内容'); return; }
-    const done = await run('import', () => api.proxyAddSubscription(input), '已导入订阅');
+    const done = await run('import', () => api.proxyAddSubscription(allowDirect ? { ...input, allowDirect } : input), '已导入订阅');
     if (!done || !alive.current) return;
     setDraft('');
     setMulti(false);
@@ -160,6 +163,9 @@ export function ProxyKernelPanel({ active, pending, onActivate, onCancel, onChan
         />
       )}
       <div className="cz-evolve-kernel__import-acts">
+        {failed === 'import' && ('url' in (splitImportInput(draft) ?? {})) && (
+          <Button size="sm" variant="ghost" disabled={!!busy} onClick={() => void importSub(true)}>直连下载</Button>
+        )}
         <Button size="sm" variant={pending ? 'primary' : 'neutral'} disabled={busy === 'import' || !draft.trim()} onClick={() => void importSub()}>
           {busy === 'import' ? '导入中…' : pending ? '导入并启用' : '导入'}
         </Button>
@@ -188,6 +194,9 @@ export function ProxyKernelPanel({ active, pending, onActivate, onCancel, onChan
                   <Button size="sm" variant="ghost" disabled={busy === `install:${k.kind}`} onClick={() => void run(`install:${k.kind}`, () => api.proxyInstallKernel(k.kind))}>
                     {k.error ? '重试' : '下载'}
                   </Button>
+                )}
+                {!k.installed && !k.installing && (k.error || failed === 'install:' + k.kind) && (
+                  <Button size="sm" variant="ghost" disabled={!!busy} onClick={() => void run('install:' + k.kind, () => api.proxyInstallKernel(k.kind, true))}>直连下载</Button>
                 )}
               </span>
             );

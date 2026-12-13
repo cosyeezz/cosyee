@@ -12,7 +12,6 @@
 //   POST   /api/android/avd/:name/restore {file}    从备份恢复成名为 :name 的设备（:name 不能已存在）
 //   POST   /api/android/avd/:name/phone   {number}  本机号码（null 恢复默认），下次由 Cosyee 启动时生效
 //   POST   /api/android/avd/:name/carrier {mccmnc}  运营商（null 恢复默认）
-//   POST   /api/android/avd/:name/proxy   {enabled,url}
 //   DELETE /api/android/avd/:name
 //   POST   /api/android/device/:serial/sms     {from,text}
 //   POST   /api/android/device/:serial/install?name=  请求体是 APK 文件内容
@@ -82,7 +81,6 @@ export interface AndroidAvd {
   phoneNumber: string | null;
   /** Cosyee 设置的运营商 MCC+MNC；null 表示用系统镜像默认值 */
   carrier: string | null;
-  proxy: { enabled: boolean; url: string };
   /** 号码 / 运营商 / 代理改过之后还没按新设置重启 */
   pendingRestart: boolean;
   /** 当前运行实例是不是 Cosyee 启动的（不是时号码、运营商设置不生效） */

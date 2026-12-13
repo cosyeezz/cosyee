@@ -4,7 +4,7 @@ import { getProxyRuntime, proxyActive, type ProxyRuntime } from './runtime.js';
 
 /** 代理生效时追加的 Chrome 启动参数；未生效返回空数组 */
 export function chromeProxyArgs(rt: ProxyRuntime = getProxyRuntime()): string[] {
-  if (!proxyActive(rt)) return [];
+  if (rt.mode === 'off') return [];
   const bypass = ['<local>', ...rt.directCidrs, ...rt.directDomains.map((d) => (d.startsWith('.') ? `*${d}` : d))];
   const exclude = ['localhost', '127.0.0.1', '[::1]', ...rt.directDomains.flatMap((d) => {
     const bare = d.replace(/^\./, '');
@@ -12,7 +12,7 @@ export function chromeProxyArgs(rt: ProxyRuntime = getProxyRuntime()): string[] 
   })];
   const rules = ['MAP * ~NOTFOUND', ...[...new Set(exclude)].map((e) => `EXCLUDE ${e}`)].join(' , ');
   return [
-    `--proxy-server=http://127.0.0.1:${rt.gatewayPort}`,
+    `--proxy-server=http://127.0.0.1:${rt.gatewayPort ?? 1}`,
     `--proxy-bypass-list=${bypass.join(';')}`,
     '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
     '--webrtc-ip-handling-policy=disable_non_proxied_udp',
@@ -53,6 +53,54 @@ export async function applyCdpOverrides(send: Send, ov: CdpOverrides, userAgent:
   await Promise.allSettled(tasks);
 }
 
+/** 某个 page session 上已下发过哪些覆盖（决定切换时要不要清除） */
+export interface AppliedOverrides {
+  tz: boolean;
+  locale: boolean;
+  ua: boolean;
+}
+export const NONE_APPLIED: AppliedOverrides = { tz: false, locale: false, ua: false };
+
+/**
+ * 把一个 session 的覆盖同步到期望状态 ov（null = 全部撤销），返回新的已下发状态。
+ * 只清除自己下发过的项：从未下发过的 session 在代理关闭时不发任何命令。
+ * Accept-Language 的撤销方式：用同一个真实 UA 再发一次 Network.setUserAgentOverride 且不带 acceptLanguage——
+ * UA 不变（headless 仍是 --user-agent 的 headlessUa），Accept-Language 回到启动参数 --accept-lang 的默认值。
+ */
+export async function syncCdpOverrides(
+  send: Send,
+  ov: CdpOverrides | null,
+  prev: AppliedOverrides,
+  getUa: () => Promise<string | null>,
+): Promise<AppliedOverrides> {
+  const next: AppliedOverrides = { tz: false, locale: false, ua: false };
+  const tasks: Promise<unknown>[] = [];
+  if (ov?.timezoneId) {
+    tasks.push(send('Emulation.setTimezoneOverride', { timezoneId: ov.timezoneId }));
+    next.tz = true;
+  } else if (prev.tz) {
+    tasks.push(send('Emulation.setTimezoneOverride', { timezoneId: '' }));
+  }
+  if (ov?.locale) {
+    tasks.push(send('Emulation.setLocaleOverride', { locale: ov.locale }));
+    next.locale = true;
+  } else if (prev.locale) {
+    tasks.push(send('Emulation.setLocaleOverride', {}));
+  }
+  if (ov?.acceptLanguage || prev.ua) {
+    const ua = await getUa();
+    if (ov?.acceptLanguage && ua) {
+      tasks.push(send('Network.setUserAgentOverride', { userAgent: ua, acceptLanguage: ov.acceptLanguage }));
+      next.ua = true;
+    } else if (prev.ua && ua) {
+      tasks.push(send('Network.setUserAgentOverride', { userAgent: ua }));
+    }
+  }
+  const results = await Promise.allSettled(tasks);
+  for (const r of results) if (r.status === 'rejected') console.warn('[browser] 下发代理时区/语言覆盖失败:', r.reason);
+  return next;
+}
+
 interface CdpLike {
   send<T = Record<string, unknown>>(method: string, params?: Record<string, unknown>, sessionId?: string): Promise<T>;
   on(method: string, cb: (params: Record<string, unknown>, sessionId?: string) => void): () => void;
@@ -78,11 +126,11 @@ export function attachCdpOverrides(conn: CdpLike, onChange: (fn: () => void) => 
     }
     return ua;
   };
+  const applied = new Map<string, AppliedOverrides>();
   const applyTo = async (sid: string) => {
-    const ov = cdpOverrides();
     const send = (m: string, p?: Record<string, unknown>) => conn.send(m, p, sid);
-    if (ov) await applyCdpOverrides(send, ov, await getUa());
-    else await Promise.allSettled([send('Emulation.setTimezoneOverride', { timezoneId: '' }), send('Emulation.setLocaleOverride', {})]);
+    const next = await syncCdpOverrides(send, cdpOverrides(), applied.get(sid) ?? NONE_APPLIED, getUa);
+    if (sessions.has(sid)) applied.set(sid, next);
   };
   const offs = [
     conn.on('Target.attachedToTarget', (p) => {
@@ -93,7 +141,10 @@ export function attachCdpOverrides(conn: CdpLike, onChange: (fn: () => void) => 
       void applyTo(sid).catch(() => {});
     }),
     conn.on('Target.detachedFromTarget', (p) => {
-      if (typeof p.sessionId === 'string') sessions.delete(p.sessionId);
+      if (typeof p.sessionId === 'string') {
+        sessions.delete(p.sessionId);
+        applied.delete(p.sessionId);
+      }
     }),
     onChange(() => {
       const k = keyOf(cdpOverrides());
@@ -109,5 +160,6 @@ export function attachCdpOverrides(conn: CdpLike, onChange: (fn: () => void) => 
     disposed = true;
     for (const off of offs) off();
     sessions.clear();
+    applied.clear();
   };
 }

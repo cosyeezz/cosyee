@@ -4,8 +4,6 @@
 // 后台定时增量同步到本地 SQLite 缓存，并由配置的模型整理（分类 / 摘要 / 验证码等），重要邮件推送浮窗通知。
 import type { DelegateBackendId, SubagentRoute } from './protocol.ts';
 
-/** 代理：auto = 环境变量 / 系统代理；none = 直连；其他为自定义 http:// 或 socks5:// 地址 */
-export type MailProxy = 'auto' | 'none' | string;
 
 /** 认证方式：password = 应用密码 / 授权码；oauth-ms = 微软 OAuth2（XOAUTH2，设备码登录） */
 export type MailAuthType = 'password' | 'oauth-ms';
@@ -27,7 +25,6 @@ export interface MailAccount {
   user: string;
   /** 账号色，#rrggbb */
   color: string;
-  proxy: MailProxy;
   mailbox: string;
   createdAt: number;
   /** 缺省按 password 处理（旧数据） */
@@ -62,7 +59,6 @@ export interface MailAccountInput {
   /** IMAP 应用密码 / 授权码 */
   password?: string;
   color?: string;
-  proxy?: MailProxy;
   /** 缺省 password；oauth-ms 时不需要 password，凭据由 OAuth 登录任务写入 */
   authType?: MailAuthType;
   /** oauth-ms 新建账号时：设备码登录成功后的任务 id（服务端据此取出 refresh token） */

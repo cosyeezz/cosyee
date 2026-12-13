@@ -1,5 +1,5 @@
 // Cosyee 本地网关：127.0.0.1 上的 HTTP 正向代理（absolute-form + CONNECT），服务端全部出网流量的唯一出口。
-// 路由：白名单 / 标记直连（Proxy-Authorization 用户名 direct）/ off 模式 → 直连并登记；其余走上游；上游不可达 → 502（fail-closed）。
+// 路由：白名单/ off 模式 → 直连并登记；其余走上游；上游不可达 → 502（fail-closed）。
 import http from 'node:http';
 import type net from 'node:net';
 import type { Duplex } from 'node:stream';
@@ -23,7 +23,7 @@ export interface DirectSocketInfo {
   remotePort: number;
   host: string;
   /** 直连原因 */
-  reason: 'whitelist' | 'marked' | 'off';
+  reason: 'whitelist' | 'off';
   since: number;
 }
 
@@ -48,17 +48,6 @@ const HOP_HEADERS = new Set([
   'transfer-encoding',
   'upgrade',
 ]);
-
-/** Proxy-Authorization: Basic base64(user:pass) 的用户名；没有或格式不对返回 null */
-export function proxyAuthUser(header: string | string[] | undefined): string | null {
-  const h = Array.isArray(header) ? header[0] : header;
-  if (!h) return null;
-  const m = /^\s*Basic\s+([A-Za-z0-9+/=]+)\s*$/i.exec(h);
-  if (!m) return null;
-  const dec = Buffer.from(m[1]!, 'base64').toString('utf8');
-  const i = dec.indexOf(':');
-  return decodeURIComponent(i >= 0 ? dec.slice(0, i) : dec);
-}
 
 export class ProxyGateway {
   private server: http.Server | null = null;
@@ -125,17 +114,16 @@ export class ProxyGateway {
   }
 
   /** 决定 host 的去向 */
-  private decide(host: string, authUser: string | null): { direct: DirectSocketInfo['reason'] } | { upstream: Upstream } | { error: string } {
+  private decide(host: string): { direct: DirectSocketInfo['reason'] } | { upstream: Upstream } | { error: string } {
     const rt = this.deps.route();
     if (rt.mode === 'off') return { direct: 'off' };
-    if (authUser === 'direct') return { direct: 'marked' };
     if (rt.matcher.match(host)) return { direct: 'whitelist' };
     if (!rt.upstream) return { error: rt.upstreamError || '没有可用的上游代理' };
     return { upstream: rt.upstream };
   }
 
-  private async open(host: string, port: number, authUser: string | null): Promise<net.Socket> {
-    const d = this.decide(host, authUser);
+  private async open(host: string, port: number): Promise<net.Socket> {
+    const d = this.decide(host);
     if ('error' in d) throw new Error(d.error);
     if ('direct' in d) {
       const sock = await (this.deps.connectDirect ?? connectDirect)(host, port);
@@ -170,7 +158,7 @@ export class ProxyGateway {
     }
     let up: net.Socket;
     try {
-      up = await this.open(target.host, target.port, proxyAuthUser(req.headers['proxy-authorization']));
+      up = await this.open(target.host, target.port);
     } catch (e) {
       if (client.destroyed) return;
       const body = `${UNREACHABLE_PREFIX}: ${(e as Error).message}\n`;
@@ -213,7 +201,7 @@ export class ProxyGateway {
     const port = Number(url.port || 80);
     let sock: net.Socket;
     try {
-      sock = await this.open(host, port, proxyAuthUser(req.headers['proxy-authorization']));
+      sock = await this.open(host, port);
     } catch (e) {
       return fail(502, `${UNREACHABLE_PREFIX}: ${(e as Error).message}`);
     }

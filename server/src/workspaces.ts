@@ -126,7 +126,7 @@ export interface PersistedState {
   stops: Record<string, StopInfo>;
   /** 执行中的轮次，服务关闭/崩溃后启动时据此补记中断 */
   inflight: Record<string, { cwd: string; at: number }>;
-  /** 视频理解设置（代理、时长上限、每日上限） */
+  /** 视频理解设置（时长上限、每日上限） */
   video?: VideoSettings;
   /** 意图确认卡与计划卡的倒计时秒数（10–1800 整数；0 = 不倒计时） */
   promptCountdown?: PromptCountdownSettings;
@@ -211,22 +211,6 @@ export function sanitizeCompactWindow(v: unknown): number | null {
   return n >= COMPACT_WINDOW_MIN && n <= COMPACT_WINDOW_MAX ? n : null;
 }
 
-const VIDEO_PROXY_RE = /^(?:https?|socks5h?):\/\//i;
-
-function validVideoProxy(v: unknown): string | null {
-  if (typeof v !== 'string') return null;
-  const s = v.trim();
-  if (s === 'system') return 'system';
-  // eslint-disable-next-line no-control-regex
-  if (!VIDEO_PROXY_RE.test(s) || /[\s\u0000-\u001f\u007f]/.test(s)) return null;
-  try {
-    const u = new URL(s);
-    return u.hostname ? s : null;
-  } catch {
-    return null;
-  }
-}
-
 function validVideoInt(v: unknown, min: number, max: number): number | null {
   return typeof v === 'number' && Number.isInteger(v) && v >= min && v <= max ? v : null;
 }
@@ -296,13 +280,11 @@ export function sanitizePromptCountdown(
 /** 校验并合并视频理解设置；未提供的字段沿用 current，非法值回落默认 */
 export function sanitizeVideoSettings(patch: unknown, current: VideoSettings = DEFAULT_VIDEO_SETTINGS): VideoSettings {
   const base: VideoSettings = {
-    proxy: validVideoProxy(current?.proxy) ?? DEFAULT_VIDEO_SETTINGS.proxy,
     maxMinutes: validVideoInt(current?.maxMinutes, 1, 180) ?? DEFAULT_VIDEO_SETTINGS.maxMinutes,
     dailyLimit: validVideoInt(current?.dailyLimit, 1, 100) ?? DEFAULT_VIDEO_SETTINGS.dailyLimit,
   };
   if (!isPlainObj(patch)) return base;
   return {
-    proxy: patch.proxy === undefined ? base.proxy : (validVideoProxy(patch.proxy) ?? DEFAULT_VIDEO_SETTINGS.proxy),
     maxMinutes: patch.maxMinutes === undefined ? base.maxMinutes : (validVideoInt(patch.maxMinutes, 1, 180) ?? DEFAULT_VIDEO_SETTINGS.maxMinutes),
     dailyLimit: patch.dailyLimit === undefined ? base.dailyLimit : (validVideoInt(patch.dailyLimit, 1, 100) ?? DEFAULT_VIDEO_SETTINGS.dailyLimit),
   };
