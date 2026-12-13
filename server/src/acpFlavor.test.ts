@@ -18,6 +18,7 @@ import {
 } from './delegate/acpPool.js';
 import { agyAcpFlavor } from './delegate/agyAcp.js';
 import { codebuddyAcpFlavor } from './delegate/codebuddyAcp.js';
+import { resetProxyRuntimeForTest, setProxyRuntime } from './proxy/runtime.js';
 
 type Json = Record<string, any>;
 type Reply = { result: Json } | { error: Json } | 'none' | undefined;
@@ -184,6 +185,30 @@ afterEach(() => {
 });
 
 describe('通用 AcpFlavor 抽象', () => {
+  it('CodeBuddy 最终启动环境只绕过本地域名，切换网关回收旧进程', async () => {
+    const flavor = createFakeFlavor({
+      gatewayDomains: codebuddyAcpFlavor.gatewayDomains,
+      spawnEnv: () => ({ No_Proxy: '*', no_proxy: '.tencent.com', HTTPS_PROXY: 'http://old' }),
+    });
+    const { pool, spawn, kill } = harness(flavor, {}, m => m.method === 'session/new'
+      ? { result: { sessionId: 'cb', models: { availableModels: [{ modelId: 'mock' }] } } } : undefined);
+    pools.push(pool);
+    try {
+      setProxyRuntime({ mode: 'kernel', gatewayPort: 3128, directDomains: ['localhost', '.local', '.ts.net', 'tencent.com'] });
+      await pool.models({ binPath: 'mockcli', cwd: process.cwd(), account: { id: 'cb', label: 'test', dir: null } });
+      const env = spawn.mock.calls[0][2].env;
+      expect(env.HTTPS_PROXY).toBe('http://127.0.0.1:3128');
+      expect(env.NO_PROXY).toBe(env.no_proxy);
+      expect(env.NO_PROXY.split(',')).toEqual(expect.arrayContaining(['localhost', '.local', '.ts.net']));
+      expect(env.NO_PROXY).not.toContain('tencent.com');
+      expect(env.No_Proxy).toBeUndefined();
+      setProxyRuntime({ gatewayPort: null });
+      expect(kill).toHaveBeenCalledWith(2000);
+    } finally {
+      resetProxyRuntimeForTest();
+    }
+  });
+
   it('spawnArgs / spawnEnv / newSessionParams / configureSession / parseModels / createUsageAdapter 全部正确触发', async () => {
     const flavor = createFakeFlavor();
     const modelsPayload = {

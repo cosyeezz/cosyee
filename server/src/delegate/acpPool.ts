@@ -6,11 +6,11 @@ import path from 'node:path';
 import { scheduler } from '../scheduler/index.js';
 import type { CachePoint, DelegateModelList, SubagentAvailability } from '@cosyee/shared';
 import { DEFAULT_ID } from '../accounts/index.js';
-import { killTree, killTreeSync, spawnSpec } from '../claude/bin.js';
+import { killTree, killTreeSync, spawnSpec, watchProxyChild } from '../claude/bin.js';
 import { formatSpawnCmd, recordChild } from '../childRegistry.js';
 import { type Json, LineSplitter } from '../transcript.js';
 import { redactSecrets } from './jsonRpc.js';
-import { withProxyChildEnv } from '../proxy/env.js';
+import { withGatewayDomainEnv, withProxyChildEnv } from '../proxy/env.js';
 import { BackendError, stripInheritedIdentity, type BackendCompactOptions, type BackendCompactResult, type BackendResult, type BackendRunOptions, type DelegateBackend } from './backend.js';
 import { type UsageAdapter, safePush } from './usage/index.js';
 import { acpMcpServers, type SyncedMcp } from './mcpSync.js';
@@ -141,6 +141,8 @@ export interface AcpFlavor {
   spawnArgs(account: AcpAccountRef, variant?: string): string[];
   /** 按账号（和变体）构造子进程环境变量；缺省继承 process.env */
   spawnEnv?(account: AcpAccountRef, variant?: string): NodeJS.ProcessEnv;
+  /** 公网域名统一交给本地网关分流，网关切换时回收旧进程。 */
+  gatewayDomains?: boolean;
   /** 恢复已有会话的方法名；缺省 'session/load'（有的 CLI 只支持 'session/resume'） */
   loadSessionMethod?: string;
   /** 从 session/new、session/load 的返回里取交给 parseModels 的字段；缺省取 res.models */
@@ -464,6 +466,11 @@ function abortPromise(signal: AbortSignal): { p: Promise<'abort'>; off: () => vo
   return { p, off };
 }
 
+function acpChildEnv(flavor: AcpFlavor, account: AcpAccountRef, variant: string): NodeJS.ProcessEnv {
+  const env = stripInheritedIdentity(flavor.spawnEnv?.(account, variant) ?? process.env);
+  return flavor.gatewayDomains ? withGatewayDomainEnv(env) : withProxyChildEnv(env);
+}
+
 /** 一个常驻 ACP 进程 + 它上面的 JSON-RPC 连接 */
 class AcpProc {
   readonly sessions = new Map<string, Session>();
@@ -514,7 +521,7 @@ class AcpProc {
     try {
       this.proc = ctx.spawn(spec.command, spec.args, {
         cwd,
-        env: { ...withProxyChildEnv({ ...stripInheritedIdentity(flavor.spawnEnv ? flavor.spawnEnv(account, variant) : process.env) }), [BROWSER_CALLER_ENV]: this.browserCaller },
+        env: { ...acpChildEnv(flavor, account, variant), [BROWSER_CALLER_ENV]: this.browserCaller },
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
         windowsVerbatimArguments: spec.verbatim,
@@ -523,6 +530,9 @@ class AcpProc {
       throw new Error(`无法启动委派进程: ${errMsg(e)}`);
     }
     const proc = this.proc;
+    if (flavor.gatewayDomains) {
+      watchProxyChild(proc, () => this.shutdown(new Error('代理策略已变化，请重新发送'), { sync: true, unexpected: true }));
+    }
     if (proc.pid) recordChild(proc.pid, 'acp', formatSpawnCmd(spec.command, spec.args));
     const isAuthStderr = flavor.isAuthStderr ?? defaultIsAuthStderr;
     proc.stdout?.on('data', (d: Buffer | string) => {
@@ -2044,7 +2054,7 @@ export class AcpPool {
           const baseArgs = this.flavor.spawnArgs(account, proc.variant);
           const args = extraArgs?.length ? [...baseArgs, ...extraArgs] : baseArgs;
           const spec = this.flavor.spawnCommand ? this.flavor.spawnCommand(o.binPath, args) : spawnSpec(o.binPath, args);
-          const env = withProxyChildEnv({ ...stripInheritedIdentity(this.flavor.spawnEnv ? this.flavor.spawnEnv(account, proc.variant) : process.env) });
+          const env = acpChildEnv(this.flavor, account, proc.variant);
           return { command: spec.command, args: spec.args, env, verbatim: spec.verbatim };
         },
         onUpdate: o.onUpdate

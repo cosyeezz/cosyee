@@ -3,6 +3,7 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { DEFAULT_DIRECT_DOMAINS } from '@cosyee/shared';
 import { noProxyValue } from './match.js';
 import { getProxyRuntime, type ProxyRuntime } from './runtime.js';
 
@@ -180,6 +181,15 @@ export function withProxyChildEnv(env: NodeJS.ProcessEnv, rt: ProxyRuntime = get
   for (const k of Object.keys(extra)) envDel(env, k);
   Object.assign(env, extra);
   return env;
+}
+
+/** CodeBuddy 在子进程自行解析公网域名时，监控只能看到共享 IP。
+ * 仅保留本地和 tailnet 域名例外，用户域名由网关按原规则判断并登记连接。 */
+export function withGatewayDomainEnv(env: NodeJS.ProcessEnv, rt = getProxyRuntime()): NodeJS.ProcessEnv {
+  return withProxyChildEnv(env, {
+    ...rt,
+    directDomains: rt.directDomains.filter(domain => DEFAULT_DIRECT_DOMAINS.includes(domain)),
+  });
 }
 
 /** 测试用 */

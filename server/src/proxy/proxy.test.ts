@@ -15,7 +15,7 @@ import { createDirectMatcher, noProxyValue, parseCidr } from './match.js';
 import { ProxyGateway, type GatewayRoute } from './gateway.js';
 import { parseUpstream, type Upstream } from './upstream.js';
 import { CosyeeDispatcher } from './dispatcher.js';
-import { applyProxyEnv, childExtraEnv, gitSshCommand, resetProxyEnvForTest, withProxyChildEnv } from './env.js';
+import { applyProxyEnv, childExtraEnv, gitSshCommand, resetProxyEnvForTest, withGatewayDomainEnv, withProxyChildEnv } from './env.js';
 import { resetProxyRuntimeForTest, setProxyRuntime, type ProxyRuntime } from './runtime.js';
 import { chromeProxyArgs, cdpOverrides } from './chrome.js';
 import { acceptLanguageFor, probeExit } from './exit.js';
@@ -260,6 +260,45 @@ describe('CosyeeDispatcher', () => {
 });
 
 describe('环境注入', () => {
+  it('CodeBuddy 允许域名经网关直连并按 socket 登记，撤销后相同子进程环境不能再直达', async () => {
+    const domains = [...DEFAULT_DIRECT_DOMAINS, 'allowed.test'];
+    const route: GatewayRoute = { mode: 'kernel', matcher: createDirectMatcher([], domains), upstream: null };
+    const gateway = new ProxyGateway({
+      route: () => route,
+      connectDirect: async (_host, port) => {
+        const sock = net.connect(port, '127.0.0.1');
+        await once(sock, 'connect');
+        return sock;
+      },
+    });
+    const seen: string[] = [];
+    const target = http.createServer((req, res) => {
+      const record = gateway.directSockets().find(s => s.localPort === req.socket.remotePort);
+      seen.push(record?.host ?? 'unregistered');
+      res.end('ok');
+    });
+    const port = await listen(target);
+    await gateway.listen(0);
+    try {
+      const state = rt({ gatewayPort: gateway.port, directDomains: domains });
+      const env = withGatewayDomainEnv(withProxyChildEnv({ ...process.env }, state), state);
+      const run = (host: string) => promisify(execFile)(process.execPath, ['-e',
+        'fetch(process.argv[1]).then(r=>r.text()).then(console.log).catch(()=>console.log("blocked"))',
+        `http://${host}:${port}/`], { env, timeout: 5000, windowsHide: true }).then(r => r.stdout.trim());
+      expect(await run('copilot.allowed.test')).toBe('ok');
+      expect(await run('outside.test')).toBe('blocked');
+      route.matcher = createDirectMatcher([], []);
+      gateway.revokeDisallowedDirect();
+      expect(await run('copilot.allowed.test')).toBe('blocked');
+      expect(seen).toEqual(['copilot.allowed.test']);
+      expect(withGatewayDomainEnv({}, { ...state, gatewayPort: null }).HTTPS_PROXY).toBe('http://127.0.0.1:1');
+      expect(withGatewayDomainEnv({ NO_PROXY: '*' }, { ...state, mode: 'off' }).NO_PROXY).toBe('*');
+    } finally {
+      await gateway.close();
+      await closeSrv(target);
+    }
+  });
+
   it('Node 子进程的内置 fetch 经过网关，拒绝及断开均不回落直连', async () => {
     const target = origin();
     const up = fakeUpstream();

@@ -25,7 +25,8 @@ import type {
   CodeBuddyLoginMethod,
   CodeBuddyQuotaObserved,
 } from '@cosyee/shared';
-import { killTree } from '../claude/bin.js';
+import { killTree, watchProxyChild } from '../claude/bin.js';
+import { withGatewayDomainEnv } from '../proxy/env.js';
 import { AcpPool } from '../delegate/acpPool.js';
 import { codebuddySpawnSpec, resolveCodeBuddy } from '../delegate/codebuddy.js';
 import { type CodeBuddyModel, codebuddyAcpFlavor, parseCodeBuddyModels } from '../delegate/codebuddyAcp.js';
@@ -229,13 +230,15 @@ function killProc(proc: ChildProcess): void {
 
 function defaultSpawnAcp(binPath: string, env: NodeJS.ProcessEnv, cwd: string): ChildProcess {
   const spec = codebuddySpawnSpec(binPath, ['--acp']);
-  return spawn(spec.command, spec.args, {
+  const proc = spawn(spec.command, spec.args, {
     cwd,
-    env,
+    env: withGatewayDomainEnv(env),
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
     windowsVerbatimArguments: spec.verbatim,
   });
+  watchProxyChild(proc);
+  return proc;
 }
 
 /** 最小 JSON-RPC 客户端（登录 / 探测进程用） */

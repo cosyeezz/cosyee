@@ -123,6 +123,7 @@ export function setCodeBuddyQuotaSink(fn: QuotaSink | null): void {
 
 export const codebuddyAcpFlavor: AcpFlavor = {
   id: 'codebuddy',
+  gatewayDomains: true,
   label: CODEBUDDY_LABEL,
   resolveBin: resolveCodeBuddy,
   cliMissingMessage: '没有安装 CodeBuddy Code（npm i -g @tencent-ai/codebuddy-code）',
