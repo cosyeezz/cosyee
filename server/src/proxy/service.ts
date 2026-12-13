@@ -331,7 +331,7 @@ export class ProxyService {
       gatewayError: this.settings.mode === 'off' ? undefined : this.gatewayError,
       directCidrs: d.cidrs,
       directDomains: d.domains,
-      keepChinese: this.settings.keepChinese,
+      browserLang: this.settings.browserLang,
       exit: this.settings.mode === 'off' ? null : this.exit,
     });
     if (this.deps.applyGlobals !== false) applyProxyEnv(getProxyRuntime());

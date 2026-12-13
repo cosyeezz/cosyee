@@ -94,6 +94,7 @@ export function ip(raw: string) {
 
 export interface Exclusions {
   matcher: DirectMatcher;
+  hostFor?: (remote: string) => string | undefined;
   direct: Pick<DirectSocketInfo, 'localPort' | 'remoteAddress' | 'remotePort'>[];
   kernel: number[];
   upstream: string[];
@@ -113,8 +114,11 @@ export function leaks(s: Snapshot, tree: Map<number, Tracked>, exclude: Exclusio
     if (/^127\./.test(remote) || ['0.0.0.0', '::', '::1'].includes(remote) || exclude.matcher.match(remote)) continue;
     if (remotePort === exclude.port && exclude.upstream.includes(remote)) continue;
     if (direct.has([localPort, remote, remotePort].join('|'))) continue;
+    const host = exclude.hostFor?.(remote);
+    if (host && exclude.matcher.match(host)) continue;
     const id = [pid, p.startTime, p.name, remote, remotePort].join('|');
-    found.set(id, { id, pid, name: p.name, chain: p.chain, remote, remotePort, state, firstAt: now, lastAt: now, count: 1 });
+    found.set(id, { ...(host ? { host, hostSource: 'dns-cache' as const } : {}),
+      id, pid, name: p.name, chain: p.chain, remote, remotePort, state, firstAt: now, lastAt: now, count: 1 });
   }
   return [...found.values()];
 }

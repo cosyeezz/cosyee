@@ -58,7 +58,7 @@ const rt = (over: Partial<ProxyRuntime> = {}): ProxyRuntime => ({
   gatewayPort: 18080,
   directCidrs: [...DEFAULT_DIRECT_CIDRS],
   directDomains: [...DEFAULT_DIRECT_DOMAINS],
-  keepChinese: false,
+  browserLang: 'auto',
   exit: { ip: '1.2.3.4', country: 'US', timezone: 'America/Los_Angeles', acceptLanguage: 'en-US,en', source: 't', at: 1 },
   ...over,
 });
@@ -299,9 +299,15 @@ describe('Chrome 参数与 CDP 覆盖', () => {
     expect(a.find((x) => x.startsWith('--host-resolver-rules='))).toMatch(/MAP \* ~NOTFOUND , EXCLUDE localhost .*EXCLUDE \*\.ts\.net/);
     expect(chromeProxyArgs(rt({ mode: 'off', gatewayPort: null }))).toEqual([]);
   });
-  it('keepChinese 时只覆盖时区', () => {
+  it('auto 跟随出口', () => {
     expect(cdpOverrides(rt())).toEqual({ timezoneId: 'America/Los_Angeles', locale: 'en-US', acceptLanguage: 'en-US,en' });
-    expect(cdpOverrides(rt({ keepChinese: true }))).toEqual({ timezoneId: 'America/Los_Angeles', locale: null, acceptLanguage: null });
+  });
+  it('代理关闭不下发语言', () => {
+    expect(cdpOverrides(rt({ mode: 'off', browserLang: 'ja-JP' }))).toBeNull();
+  });
+  it('指定 ja-JP，出口未知也下发语言', () => {
+    expect(cdpOverrides(rt({ browserLang: 'ja-JP', exit: null }))?.locale).toBe('ja-JP');
+    expect(cdpOverrides(rt({ browserLang: 'ja-JP' }))).toEqual({ timezoneId: 'America/Los_Angeles', locale: 'ja-JP', acceptLanguage: 'ja-JP,ja;q=0.9,en;q=0.8' });
   });
 });
 
@@ -344,7 +350,7 @@ describe('设置与服务', () => {
       expect(result.status.health.reachable).toBe(false);
       expect(d.pick('https://inside.test').via).toBe('direct');
       expect(() => d.pick('https://outside.test')).toThrow();
-      expect((await svc.updateWithStatus({ keepChinese: true })).restartRequired).toBe(false);
+      expect((await svc.updateWithStatus({ browserLang: 'ja-JP' })).restartRequired).toBe(false);
     } finally {
       await svc.stop();
       await d.close();
@@ -385,6 +391,17 @@ describe('设置与服务', () => {
     } finally {
       await closeSrv(server);
     }
+  });
+
+  it('browserLang 迁移、缺省与校验', () => {
+    const key = 'keep' + 'Chinese';
+    expect(normalizeSettings({ [key]: true }).browserLang).toBe('zh-CN');
+    const migrated = normalizeSettings({ [key]: false });
+    expect(migrated.browserLang).toBe('auto');
+    expect(migrated).not.toHaveProperty(key);
+    expect(normalizeSettings({}).browserLang).toBe('zh-CN');
+    expect(normalizeSettings({ [key]: false, browserLang: 'ja-JP' }).browserLang).toBe('ja-JP');
+    expect(() => mergeSettings(migrated, { browserLang: 'bad' })).toThrow('browserLang 不合法');
   });
 
   it('mergeSettings 校验', () => {

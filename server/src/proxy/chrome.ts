@@ -1,4 +1,5 @@
 // 内置 Chrome 的代理与防泄露：启动参数、CDP 时区/语言覆盖。
+import { acceptLanguageOf } from '@cosyee/shared';
 import { localeOf } from './exit.js';
 import { getProxyRuntime, proxyActive, type ProxyRuntime } from './runtime.js';
 
@@ -28,16 +29,19 @@ export function chromeProxySig(rt: ProxyRuntime = getProxyRuntime()): string {
 
 export interface CdpOverrides {
   timezoneId: string | null;
-  /** keepChinese=false 时有值 */
+  /** 指定语言或跟随出口探测结果 */
   locale: string | null;
   acceptLanguage: string | null;
 }
 
-/** 当前应下发的 CDP 覆盖；代理未生效或出口未知返回 null */
+/** 当前应下发的 CDP 覆盖；代理未生效或无可用覆盖返回 null */
 export function cdpOverrides(rt: ProxyRuntime = getProxyRuntime()): CdpOverrides | null {
-  if (!proxyActive(rt) || !rt.exit) return null;
-  const tz = rt.exit.timezone || null;
-  const lang = rt.keepChinese ? null : rt.exit.acceptLanguage || null;
+  if (!proxyActive(rt)) return null;
+  const tz = rt.exit?.timezone || null;
+  if (rt.browserLang !== 'auto') {
+    return { timezoneId: tz, locale: rt.browserLang, acceptLanguage: acceptLanguageOf(rt.browserLang) };
+  }
+  const lang = rt.exit?.acceptLanguage || null;
   if (!tz && !lang) return null;
   return { timezoneId: tz, locale: lang ? localeOf(lang) : null, acceptLanguage: lang };
 }
@@ -108,7 +112,7 @@ interface CdpLike {
 
 /**
  * 在 ChromeProcess 自己的浏览器级 CDP 连接上自动附着所有页面并下发时区/语言覆盖（覆盖随该 session 存续）。
- * 出口或 keepChinese 变化时对已附着的页面重新下发；代理关闭时清除时区与 locale 覆盖。返回取消函数。
+ * 出口或 browserLang 变化时对已附着的页面重新下发；代理关闭时清除时区与 locale 覆盖。返回取消函数。
  */
 export function attachCdpOverrides(conn: CdpLike, onChange: (fn: () => void) => () => void): () => void {
   const sessions = new Set<string>();

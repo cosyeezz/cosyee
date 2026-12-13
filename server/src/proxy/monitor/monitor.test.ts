@@ -4,7 +4,7 @@ import { tmpdir, uptime } from 'node:os';
 import { afterEach, expect, it, vi } from 'vitest';
 import { createDirectMatcher } from '../match.js';
 import { defaultProxySettings } from '../settings.js';
-import { LeakLog, ProxyMonitor } from './index.js';
+import { dnsHosts, LeakLog, ProxyMonitor } from './index.js';
 import { parseStat, parseTcp, parseMac, type Snapshot } from './snapshot.js';
 import { Journal, Tree, leaks } from './tracker.js';
 
@@ -71,6 +71,39 @@ it('只计出站 TCP，按进程和端口精确排除，每轮同目标计一次
   expect(leaks(snapshot, tracked, { ...ctx, direct: [c] }, 1)).toEqual([]);
   expect(leaks(snapshot, tracked, { ...ctx, upstream: [c.remoteAddress], port: 443 }, 1)).toEqual([]);
   expect(leaks(snapshot, tracked, { ...ctx, upstream: [c.remoteAddress], port: 80 }, 1)).toHaveLength(1);
+});
+
+it('同 IP 优先直连域名并跳过泄露，否则取末项，忽略 fake-ip', () => {
+  const lookup = dnsHosts([{ name: 'a.test', ip: c.remoteAddress }, { name: 'b.test', ip: c.remoteAddress },
+    { name: 'fake.test', ip: '198.19.1.2' }]);
+  expect(lookup(c.remoteAddress, ctx.matcher)).toBe('b.test');
+  expect(lookup('198.19.1.2', ctx.matcher)).toBeUndefined();
+  const matcher = createDirectMatcher([], ['a.test']);
+  expect(leaks(snapshot, tracked, { ...ctx, matcher, hostFor: remote => lookup(remote, matcher) }, 1)).toEqual([]);
+});
+
+it('日志回填域名并保留，view 按当前 CIDR 和域名过滤并重算计数', () => {
+  vi.spyOn(console, 'warn').mockImplementation(() => {});
+  const dir = fs.mkdtempSync(path.join(tmpdir(), 'proxy-view-'));
+  vi.stubEnv('COSYEE_HOME', dir);
+  try {
+    const log = new LeakLog(path.join(dir, 'proxy', 'leaks.jsonl'));
+    const hits = leaks(snapshot, tracked, ctx, Date.now());
+    log.record(hits);
+    log.record(leaks(snapshot, tracked, { ...ctx, hostFor: () => 'a.test' }, Date.now()));
+    log.record(hits);
+    expect(log.list()[0]).toMatchObject({ host: 'a.test', hostSource: 'dns-cache', count: 3 });
+    let matcher = ctx.matcher;
+    const monitor = new ProxyMonitor(() => ({ ...ctx, matcher, upstream: null }));
+    expect(monitor.view().recentCount).toBe(1);
+    matcher = createDirectMatcher([c.remoteAddress], []);
+    expect(monitor.view()).toMatchObject({ events: [], recentCount: 0 });
+    matcher = createDirectMatcher([], ['a.test']);
+    expect(monitor.view()).toMatchObject({ events: [], recentCount: 0 });
+  } finally {
+    vi.unstubAllEnvs();
+    fs.rmSync(dir, { recursive: true });
+  }
 });
 
 it('日志首次命中写一次，200 条上限、轮转恢复与清空', () => {

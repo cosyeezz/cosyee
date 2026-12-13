@@ -17,7 +17,7 @@ const ON: ProxyRuntime = {
   gatewayPort: 18080,
   directCidrs: [...DEFAULT_DIRECT_CIDRS],
   directDomains: [...DEFAULT_DIRECT_DOMAINS],
-  keepChinese: false,
+  browserLang: 'auto',
   exit: { ip: '1.2.3.4', country: 'US', timezone: 'America/Los_Angeles', acceptLanguage: 'en-US,en', source: 't', at: 1 },
 };
 const OFF: Partial<ProxyRuntime> = { mode: 'off', gatewayPort: null, exit: null };
@@ -167,9 +167,9 @@ describe('ChromeProcess 代理注入', () => {
     ]));
     expect(sent.some((s) => s.sessionId === 'W1')).toBe(false);
 
-    // keepChinese：只保留时区，撤销 locale 与 Accept-Language
+    // 出口未提供语言：只保留时区，撤销 locale 与 Accept-Language
     sent.length = 0;
-    setProxyRuntime({ keepChinese: true });
+    setProxyRuntime({ exit: { ...ON.exit!, acceptLanguage: '' } });
     await until(() => sent.some((s) => s.method === 'Network.setUserAgentOverride'));
     expect(sent.filter((s) => s.sessionId === 'S1')).toEqual(expect.arrayContaining([
       { method: 'Emulation.setTimezoneOverride', params: { timezoneId: 'America/Los_Angeles' }, sessionId: 'S1' },

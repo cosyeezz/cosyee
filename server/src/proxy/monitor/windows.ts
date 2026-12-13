@@ -1,3 +1,4 @@
+import { isIP } from 'node:net';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import type { Snapshot } from './snapshot.js';
@@ -97,13 +98,36 @@ public static class TcpScan {
   }
 }
 "@
-while ($null -ne [Console]::ReadLine()) { [Console]::WriteLine([TcpScan]::Read()) }
+while ($null -ne ($cmd = [Console]::ReadLine())) {
+  if ($cmd -eq 'dns') {
+    try {
+      $rows = @(Get-DnsClientCache | Where-Object { ($_.Type -in 1,28) -and $_.Data } |
+        ForEach-Object { @{name=$_.Entry; data=$_.Data} })
+      [Console]::WriteLine((ConvertTo-Json -InputObject $rows -Compress))
+    } catch { [Console]::WriteLine('error') }
+  } else { [Console]::WriteLine([TcpScan]::Read()) }
+}
 `;
 
 export function parseWindows(line: string): Snapshot {
   const data = JSON.parse(line);
   if (![data.procs, data.conns, data.listens].every(Array.isArray)) throw new Error('快照格式错误');
   return data;
+}
+
+export function parseDnsCache(line: string): Array<{ name: string; ip: string }> {
+  if (!line.trim()) return [];
+  const rows = JSON.parse(line);
+  return (Array.isArray(rows) ? rows : [rows])
+    .filter(r => typeof r?.name === 'string' && r.name.trim() && typeof r.data === 'string' && isIP(r.data))
+    .map(r => ({ name: r.name.trim().replace(/\.$/, '').toLowerCase(), ip: r.data }));
+}
+
+export async function dnsCache(worker?: WindowsSampler) {
+  if (process.platform !== 'win32') return [];
+  const source = worker ?? new WindowsSampler();
+  try { return parseDnsCache(await source.request('dns')); }
+  finally { if (!worker) source.killSync(); }
 }
 
 export class WindowsSampler {
@@ -134,6 +158,10 @@ export class WindowsSampler {
   }
 
   async snapshot(): Promise<Snapshot> {
+    return parseWindows(await this.request('scan'));
+  }
+
+  async request(command: 'dns' | 'scan'): Promise<string> {
     if (this.pending) throw new Error('快照进行中');
     if (Date.now() < this.retryAt) throw new Error('等待重启快照进程');
     const child = this.child ?? this.start();
@@ -143,12 +171,10 @@ export class WindowsSampler {
         clearTimeout(timer);
         this.pending = undefined;
         if (error) return reject(error);
-        try {
-          resolve(parseWindows(line!));
-          this.delay = 1000;
-        } catch (e) { reject(e); }
+        this.delay = 1000;
+        resolve(line!);
       };
-      child.stdin.write('scan\n');
+      child.stdin.write(command + '\n');
     });
   }
 

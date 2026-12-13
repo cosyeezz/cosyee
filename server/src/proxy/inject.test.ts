@@ -11,7 +11,7 @@ const rt = (over: Partial<ProxyRuntime> = {}): ProxyRuntime => ({
   gatewayPort: 18080,
   directCidrs: [...DEFAULT_DIRECT_CIDRS],
   directDomains: [...DEFAULT_DIRECT_DOMAINS],
-  keepChinese: false,
+  browserLang: 'auto',
   exit: { ip: '1.2.3.4', country: 'US', timezone: 'America/Los_Angeles', acceptLanguage: 'en-US,en', source: 't', at: 1 },
   ...over,
 });
@@ -104,8 +104,8 @@ describe('syncCdpOverrides', () => {
     expect(next.ua).toBe(false);
   });
 
-  it('keepChinese：只覆盖时区，撤销之前的 locale 与 Accept-Language', async () => {
-    const { sent, next } = await run(cdpOverrides(rt({ keepChinese: true })), { tz: true, locale: true, ua: true });
+  it('出口未提供语言：只覆盖时区，撤销之前的 locale 与 Accept-Language', async () => {
+    const { sent, next } = await run(cdpOverrides(rt({ exit: { ...rt().exit!, acceptLanguage: '' } })), { tz: true, locale: true, ua: true });
     expect(sent).toEqual([
       ['Emulation.setTimezoneOverride', { timezoneId: 'America/Los_Angeles' }],
       ['Emulation.setLocaleOverride', {}],

@@ -1,7 +1,7 @@
 // 代理设置：~/.cosyee/proxy/settings.json 的读写、默认值与校验。
 import fs from 'node:fs';
 import path from 'node:path';
-import { DEFAULT_DIRECT_CIDRS, DEFAULT_DIRECT_DOMAINS, VIDEO_DIRECT_DOMAINS, type ProxyMode, type ProxySettings } from '@cosyee/shared';
+import { DEFAULT_BROWSER_LANG, isBrowserLang, DEFAULT_DIRECT_CIDRS, DEFAULT_DIRECT_DOMAINS, VIDEO_DIRECT_DOMAINS, type ProxyMode, type ProxySettings } from '@cosyee/shared';
 import { cosyeeHome } from '../paths.js';
 import { isValidCidr, normalizeDomain } from './match.js';
 import { parseUpstream } from './upstream.js';
@@ -23,7 +23,7 @@ export function defaultProxySettings(): ProxySettings {
     gatewayPort: 0,
     directCidrs: [],
     directDomains: [...VIDEO_DOMAINS],
-    keepChinese: false,
+    browserLang: DEFAULT_BROWSER_LANG,
     monitor: { enabled: true, intervalMs: 2000, etw: false },
     kernel: { selected: null, subscriptions: [] },
   };
@@ -50,7 +50,7 @@ export function normalizeSettings(raw: unknown): ProxySettings {
     gatewayPort: Number.isInteger(port) && port > 0 && port <= 65535 ? port : 0,
     directCidrs: strList(r.directCidrs).filter(isValidCidr),
     directDomains: strList(r.directDomains).map(normalizeDomain).filter((x): x is string => x !== null),
-    keepChinese: r.keepChinese === true,
+    browserLang: isBrowserLang(r.browserLang) ? r.browserLang : r.keepChinese === false ? 'auto' /* 旧字段迁移 */ : DEFAULT_BROWSER_LANG,
     monitor: {
       enabled: mon.enabled !== false,
       intervalMs: Number.isInteger(mon.intervalMs) && (mon.intervalMs as number) >= 500 ? (mon.intervalMs as number) : d.monitor.intervalMs,
@@ -90,9 +90,9 @@ export function mergeSettings(cur: ProxySettings, patch: Record<string, unknown>
     if (bad.length) throw new Error(`不合法的域名：${bad.join('、')}`);
     next.directDomains = [...new Set(list.map((d) => normalizeDomain(d)!))];
   }
-  if (patch.keepChinese !== undefined) {
-    if (typeof patch.keepChinese !== 'boolean') throw new Error('keepChinese 必须是布尔值');
-    next.keepChinese = patch.keepChinese;
+  if (patch.browserLang !== undefined) {
+    if (!isBrowserLang(patch.browserLang)) throw new Error('browserLang 不合法');
+    next.browserLang = patch.browserLang;
   }
   if (patch.monitor !== undefined) {
     const m = patch.monitor as Record<string, unknown>;

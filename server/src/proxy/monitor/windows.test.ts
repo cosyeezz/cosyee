@@ -1,7 +1,14 @@
 import { expect, it } from 'vitest';
 import { createServer, connect } from 'node:net';
 import { once } from 'node:events';
-import { WindowsSampler, parseWindows } from './windows.js';
+import { WindowsSampler, parseDnsCache, parseWindows } from './windows.js';
+
+it('解析 DNS 缓存的空输出、单对象和 A/AAAA 数组', () => {
+  expect(parseDnsCache('')).toEqual([]);
+  expect(parseDnsCache('{"name":"A.test.","data":"1.2.3.4"}')).toEqual([{ name: 'a.test', ip: '1.2.3.4' }]);
+  expect(parseDnsCache('[{"name":"a","data":"1.2.3.4"},{"name":"b","data":"::1"},{"name":"c","data":""}]'))
+    .toEqual([{ name: 'a', ip: '1.2.3.4' }, { name: 'b', ip: '::1' }]);
+});
 
 it('解析 Windows JSON', () => {
   expect(parseWindows('{"procs":[{"pid":42}],"conns":[],"listens":[]}').procs[0].pid).toBe(42);

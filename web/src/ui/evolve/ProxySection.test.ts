@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { ProxyStatus } from '@cosyee/shared';
-import { classifyDirectEntry, proxyBadge } from './ProxySection';
+import { classifyDirectEntry, LANG_OPTIONS, proxyBadge } from './ProxySection';
 import { proxyDown } from '../app/ProxyBanner';
 
 const st = (mode: ProxyStatus['mode'], reachable: boolean | null): ProxyStatus => ({
@@ -32,5 +32,14 @@ describe('代理状态', () => {
     expect(proxyDown(st('system', false))).toBe(true);
     expect(proxyDown(st('off', false))).toBe(false);
     expect(proxyDown(st('custom', null))).toBe(false);
+  });
+});
+
+describe('浏览器语言选项', () => {
+  it('23 项，自动在首位、默认简体中文在列，带中文名', () => {
+    expect(LANG_OPTIONS).toHaveLength(23);
+    expect(LANG_OPTIONS[0]).toEqual({ value: 'auto', label: '跟随出口地区' });
+    expect(LANG_OPTIONS.find((o) => o.value === 'ja-JP')?.label).toBe('日本語 · 日语');
+    expect(new Set(LANG_OPTIONS.map((o) => o.value)).size).toBe(23);
   });
 });

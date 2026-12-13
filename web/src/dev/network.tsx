@@ -63,7 +63,7 @@ let proxySettings: ProxySettings = {
   ...(proxyCase === 'off' ? { lastMode: 'custom' as const } : {}),
   customUrl: proxyCase === 'ok' || proxyCase === 'off' ? 'socks5://127.0.0.1:10808' : '',
   gatewayPort: 17890, directCidrs: ['47.110.20.0/24', '203.0.113.8/32'], directDomains: ['.corp.example.com', 'gitlab.internal', ...VIDEO_DIRECT_DOMAINS],
-  keepChinese: true, monitor: { enabled: true, intervalMs: 2000, etw: false },
+  browserLang: 'zh-CN', monitor: { enabled: true, intervalMs: 2000, etw: false },
   kernel: isKernel
     ? { selected: 'n2', subscriptions: [{ id: 's1', name: '星际机场', kind: 'auto', updatedAt: Date.now() - 3 * 3600_000 }, { id: 's2', name: '自建', kind: 'mihomo', updatedAt: Date.now() - 86400_000 }] }
     : { selected: null, subscriptions: [] },
@@ -109,7 +109,8 @@ const leakEvents: ProxyMonitorView['events'] = leakCase === 'on'
   ? [
     { id: 'e1', pid: 18244, name: 'ssh.exe', chain: ['node.exe', 'claude.exe', 'bash.exe', 'ssh.exe'], remote: '140.82.112.4', remotePort: 22, state: 'ESTABLISHED', firstAt: Date.now() - 300_000, lastAt: Date.now() - 20_000, count: 14 },
     { id: 'e2', pid: 9120, name: 'java.exe', chain: ['node.exe', 'codex.exe', 'cmd.exe', 'gradlew.bat', 'java.exe'], remote: '2606:4700:4400::ac40:9b3a', remotePort: 443, state: 'SYN_SENT', firstAt: Date.now() - 900_000, lastAt: Date.now() - 840_000, count: 1 },
-    { id: 'e3', pid: 7316, name: 'some-really-long-tool-name-from-npm-cache.exe', chain: ['node.exe', 'some-really-long-tool-name-from-npm-cache.exe'], remote: '104.16.23.35', remotePort: 443, state: 'ESTABLISHED', firstAt: Date.now() - 3600_000, lastAt: Date.now() - 3500_000, count: 3 },
+    { id: 'e3', pid: 7316, name: 'some-really-long-tool-name-from-npm-cache.exe', chain: ['node.exe', 'some-really-long-tool-name-from-npm-cache.exe'], remote: '104.16.23.35', remotePort: 443, host: 'registry.npmjs.org', hostSource: 'dns-cache', state: 'ESTABLISHED', firstAt: Date.now() - 3600_000, lastAt: Date.now() - 3500_000, count: 3 },
+    { id: 'e4', pid: 5520, name: 'curl.exe', chain: ['node.exe', 'claude.exe', 'bash.exe', 'curl.exe'], remote: '198.18.0.12', remotePort: 443, state: 'ESTABLISHED', firstAt: Date.now() - 120_000, lastAt: Date.now() - 60_000, count: 2 },
   ]
   : [];
 let monitorView: ProxyMonitorView = {
@@ -142,6 +143,9 @@ window.fetch = async (input, init) => {
       const prev = proxySettings;
       proxySettings = { ...proxySettings, ...(JSON.parse(String(init.body)) as Partial<ProxySettings>) };
       if (proxySettings.mode !== 'off') proxySettings.lastMode = proxySettings.mode;
+      // 与服务端一致：命中直连列表（域名或 /32、/128）的直连记录不再显示
+      const s = proxySettings;
+      monitorView = { ...monitorView, events: monitorView.events.filter((e) => !(e.host && s.directDomains.includes(e.host)) && !s.directCidrs.some((c) => c.split('/')[0] === e.remote)) };
       return json({ settings: proxySettings, status: proxyStatus(), restartRequired: prev.mode !== proxySettings.mode });
     }
     return json(proxySettings);

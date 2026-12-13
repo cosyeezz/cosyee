@@ -195,7 +195,7 @@ describe('CosyeeDispatcher：内置 fetch 白名单不经网关', () => {
     const orgPort = await listen(org.srv);
     const rt: ProxyRuntime = {
       mode: 'custom', gatewayPort: gwPort, directCidrs: [...DEFAULT_DIRECT_CIDRS], directDomains: [...DEFAULT_DIRECT_DOMAINS],
-      keepChinese: false, exit: null,
+      browserLang: 'auto', exit: null,
     };
     const prev = getGlobalDispatcher();
     const d = new CosyeeDispatcher(() => rt, new Agent());
@@ -258,7 +258,7 @@ describe('设置文件', () => {
     const store = new ProxySettingsStore(file);
     const d = store.load();
     expect(d).toEqual(defaultProxySettings());
-    expect(d).toMatchObject({ mode: 'off', keepChinese: false, monitor: { enabled: true, intervalMs: 2000, etw: false }, kernel: { selected: null, subscriptions: [] } });
+    expect(d).toMatchObject({ mode: 'off', browserLang: 'zh-CN', monitor: { enabled: true, intervalMs: 2000, etw: false }, kernel: { selected: null, subscriptions: [] } });
 
     store.save({ ...d, mode: 'custom', customUrl: 'socks5h://u:p@127.0.0.1:1080', gatewayPort: 23456 });
     expect(store.load()).toMatchObject({ mode: 'custom', customUrl: 'socks5h://u:p@127.0.0.1:1080', gatewayPort: 23456 });

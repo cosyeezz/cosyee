@@ -822,14 +822,21 @@ dd.cz-evolve-net__cands { margin-top: 0; }
 .cz-evolve-leak__check.is-fail .cz-evolve-leak__check-state { color: var(--danger); }
 .cz-evolve-leak__check.is-warn .cz-evolve-leak__check-state { color: color-mix(in srgb, var(--warn) 68%, var(--text)); }
 .cz-evolve-leak__check-detail { min-width: 0; overflow-wrap: anywhere; color: var(--text-3); }
+.cz-evolve-leak__head-acts { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; }
 .cz-evolve-leak__event {
-  display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 6px;
-  padding: 4px 0; border-top: 1px solid color-mix(in srgb, var(--border) 60%, transparent); font-size: var(--fs-2xs);
+  display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px;
+  padding: 6px 0; border-top: 1px solid color-mix(in srgb, var(--border) 60%, transparent); font-size: var(--fs-2xs);
 }
 .cz-evolve-leak__event:first-child { border-top: 0; }
+.cz-evolve-leak__info { flex: 1 1 240px; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.cz-evolve-leak__line { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 6px; min-width: 0; }
 .cz-evolve-leak__proc { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); font-weight: 600; color: var(--text); }
 .cz-evolve-leak__arrow { flex: none; color: var(--text-3); }
 .cz-evolve-leak__remote { min-width: 0; overflow-wrap: anywhere; font-family: var(--font-mono); color: var(--danger); }
-.cz-evolve-leak__when { flex: none; margin-left: auto; color: var(--text-3); font-variant-numeric: tabular-nums; }
-.cz-evolve-leak__chain { flex: 1 1 100%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-3); }
+.cz-evolve-leak__ip { min-width: 0; overflow-wrap: anywhere; font-family: var(--font-mono); color: var(--text-3); }
+.cz-evolve-leak__note { color: var(--text-3); }
+.cz-evolve-proxy__lang { width: auto; flex: 0 1 15rem; min-width: 0; }
+.cz-evolve-leak__acts { display: flex; align-items: center; gap: 6px; margin-left: auto; }
+.cz-evolve-leak__when { flex: none; color: var(--text-3); font-variant-numeric: tabular-nums; }
+.cz-evolve-leak__chain { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-3); }
 .cz-evolve-leak__more { margin-top: 4px; }

@@ -1,6 +1,6 @@
 // 代理运行时快照：网关/设置模块写入，注入点（子进程环境、Chrome、邮件、视频、模拟器）只读。
-// 只依赖 shared 类型，避免注入点反向依赖网关实现；测试可直接 setProxyRuntime 注入状态。
-import type { ProxyExitInfo, ProxyMode } from '@cosyee/shared';
+// 只依赖 shared，避免注入点反向依赖网关实现；测试可直接 setProxyRuntime 注入状态。
+import { DEFAULT_BROWSER_LANG, type BrowserLang, type ProxyExitInfo, type ProxyMode } from '@cosyee/shared';
 
 export interface ProxyRuntime {
   mode: ProxyMode;
@@ -11,7 +11,7 @@ export interface ProxyRuntime {
   directCidrs: string[];
   /** 生效的直连白名单（默认 + 用户），域名后缀 */
   directDomains: string[];
-  keepChinese: boolean;
+  browserLang: BrowserLang;
   /** 最近一次出口探测；未知为 null */
   exit: ProxyExitInfo | null;
 }
@@ -21,7 +21,7 @@ const OFF: ProxyRuntime = {
   gatewayPort: null,
   directCidrs: [],
   directDomains: [],
-  keepChinese: false,
+  browserLang: DEFAULT_BROWSER_LANG,
   exit: null,
 };
 

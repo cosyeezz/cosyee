@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import type { ProxyMonitorView } from '@cosyee/shared';
-import { CHECK_TONE, isProxyMonitorView, isSelfCheckResult, monitorLine, optimizePrompt } from './ProxyMonitorPanel';
+import type { ProxyLeakEvent } from '@cosyee/shared';
+import { CHECK_TONE, isFakeIp, isProxyMonitorView, isSelfCheckResult, leakDirectTarget, monitorLine, optimizePrompt } from './ProxyMonitorPanel';
+
+const ev = (over: Partial<ProxyLeakEvent> = {}): ProxyLeakEvent => ({
+  id: 'e', pid: 1, name: 'x.exe', chain: ['node.exe', 'x.exe'], remote: '1.2.3.4', remotePort: 443, state: 'ESTABLISHED', firstAt: 1, lastAt: 2, count: 1, ...over,
+});
 
 const view = (over: Partial<ProxyMonitorView> = {}): ProxyMonitorView => ({
   enabled: true, running: true, method: 'poll', platform: 'win32', intervalMs: 2000,
@@ -15,11 +20,35 @@ describe('ProxyMonitorPanel helpers', () => {
       [{ id: 'e1', pid: 9, name: 'ssh.exe', chain: ['node.exe', 'ssh.exe'], remote: '140.82.112.4', remotePort: 22, state: 'ESTABLISHED', firstAt: 1, lastAt: 2, count: 3 }],
       { at: 1, durationMs: 1, ok: false, items: [{ id: 'b', label: 'ssh 走代理', status: 'warn', detail: '找不到 connect.exe' }, { id: 'c', label: '出口', status: 'pass', detail: 'ok' }] },
     )!;
-    expect(t).toContain('ssh.exe（pid 9）→ 140.82.112.4:22，3 次');
+    expect(t).toContain('ssh.exe（pid 9）→ 140.82.112.4:22（未识别到域名），3 次');
     expect(t).toContain('node.exe › ssh.exe');
     expect(t).toContain('[注意] ssh 走代理：找不到 connect.exe');
     expect(t).not.toContain('出口：ok');
     expect(t).toContain('直连列表');
+  });
+
+  it('优化提示词：带域名、fake-ip 说明与当前直连列表', () => {
+    const t = optimizePrompt(
+      [ev({ host: 'registry.npmjs.org', hostSource: 'dns-cache' }), ev({ id: 'f', remote: '198.18.0.12' })],
+      null,
+      { cidrs: ['10.9.0.0/16'], domains: ['douyin.com'] },
+    )!;
+    expect(t).toContain('→ registry.npmjs.org（1.2.3.4:443，域名取自系统 DNS 缓存）');
+    expect(t).toContain('198.18.0.12:443（TUN fake-ip，真实目标未知）');
+    expect(t).toContain('- 域名：douyin.com');
+    expect(t).toContain('- 网段：10.9.0.0/16');
+    expect(t).toContain('file:line');
+  });
+
+  it('加入直连的目标：有域名加域名，否则 IP；fake-ip 不给加', () => {
+    expect(leakDirectTarget(ev({ host: 'API.Example.com' }))).toEqual({ kind: 'domain', value: 'api.example.com' });
+    expect(leakDirectTarget(ev())).toEqual({ kind: 'ip', value: '1.2.3.4' });
+    expect(leakDirectTarget(ev({ remote: '2606:4700::1' }))).toEqual({ kind: 'ip', value: '2606:4700::1' });
+    expect(leakDirectTarget(ev({ remote: '198.19.255.1' }))).toBeNull();
+    expect(leakDirectTarget(ev({ remote: '198.18.0.1', host: 'a.com' }))).toEqual({ kind: 'domain', value: 'a.com' });
+    expect(isFakeIp('198.18.0.1')).toBe(true);
+    expect(isFakeIp('198.20.0.1')).toBe(false);
+    expect(isFakeIp('8.198.18.1')).toBe(false);
   });
 
   it('describes monitor state', () => {

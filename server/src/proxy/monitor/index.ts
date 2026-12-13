@@ -2,11 +2,31 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
+import { FAKE_IP_CIDR } from '@cosyee/shared';
+import { createDirectMatcher, type DirectMatcher } from '../match.js';
+import { dnsCache, WindowsSampler } from './windows.js';
 import type { ProxyLeakEvent, ProxyMonitorView, ProxySettings } from '@cosyee/shared';
 import { proxyDir } from '../settings.js';
 import type { Upstream } from '../upstream.js';
 import { sampler, type Proc } from './snapshot.js';
 import { ip, leaks, Tree, Journal, type Exclusions } from './tracker.js';
+
+const fake = createDirectMatcher([FAKE_IP_CIDR], []);
+
+export function dnsHosts(rows: Awaited<ReturnType<typeof dnsCache>>) {
+  const hosts = new Map<string, string[]>();
+  for (const row of rows) {
+    const remote = ip(row.ip);
+    if (fake.match(remote)) continue;
+    const names = hosts.get(remote) ?? [];
+    names.push(row.name);
+    hosts.set(remote, names);
+  }
+  return (remote: string, matcher: DirectMatcher) => {
+    const names = hosts.get(remote);
+    return names?.find(name => matcher.match(name)) ?? names?.at(-1);
+  };
+}
 
 export class LeakLog {
   private events = new Map<string, ProxyLeakEvent>();
@@ -37,7 +57,9 @@ export class LeakLog {
     for (const hit of [...known, ...fresh]) {
       const old = this.events.get(hit.id);
       if (old) {
-        this.put({ ...old, lastAt: hit.lastAt, count: old.count + 1 });
+        const updated = { ...old, ...hit, firstAt: old.firstAt, count: old.count + 1 };
+        this.put(updated);
+        if (hit.host && old.host !== hit.host) lines.push(JSON.stringify(updated));
       } else {
         this.put(hit);
         console.warn('[proxy] 疑似直连', hit);
@@ -61,6 +83,10 @@ export class LeakLog {
 type Context = Omit<Exclusions, 'upstream'> & { upstream: Upstream | null };
 
 export class ProxyMonitor {
+  // 独立的常驻进程，DNS 查询超时也不占用 TCP 快照通道。
+  private dnsWorker = new WindowsSampler();
+  private dnsTimer?: NodeJS.Timeout;
+  private hostFor = dnsHosts([]);
   private tree = new Tree();
   private tracked?: ReturnType<Tree['update']>;
   private source = sampler(procs => this.track(procs).keys());
@@ -101,6 +127,14 @@ export class ProxyMonitor {
     this.enabled = settings.monitor.enabled;
     this.intervalMs = settings.monitor.intervalMs;
     if (!this.source || !timers || !this.enabled || settings.mode === 'off') return this.stop();
+    if (!this.running && process.platform === 'win32') {
+      const refresh = async () => {
+        try { this.hostFor = dnsHosts(await dnsCache(this.dnsWorker)); }
+        catch { /* 查询失败保留上次缓存 */ }
+      };
+      void refresh();
+      this.dnsTimer = setInterval(refresh, 15000).unref();
+    }
     this.running = true;
     clearTimeout(this.timer);
     if (!this.busy) void this.poll();
@@ -121,7 +155,8 @@ export class ProxyMonitor {
       const latest = this.context();
       const direct = [...ctx.direct, ...latest.direct];
       this.log ??= new LeakLog(path.join(proxyDir(), 'leaks.jsonl'));
-      this.log.record(leaks(snapshot, tracked, { ...latest, direct, upstream, port: ctx.upstream?.port }, Date.now()));
+      this.log.record(leaks(snapshot, tracked, { ...latest, direct, upstream,
+        hostFor: remote => this.hostFor(remote, latest.matcher), port: ctx.upstream?.port }, Date.now()));
       this.error = dnsError;
     } catch (e) {
       if (generation === this.generation) this.error = String(e);
@@ -139,7 +174,13 @@ export class ProxyMonitor {
   }
 
   view(): ProxyMonitorView {
-    const events = this.log?.list() ?? [];
+    const { matcher } = this.context();
+    const events = (this.log?.list() ?? []).flatMap(e => {
+      if (matcher.match(e.remote) || (e.host && matcher.match(e.host))) return [];
+      const host = this.hostFor(e.remote, matcher);
+      if (host && matcher.match(host)) return [];
+      return host && !e.host ? [{ ...e, host, hostSource: 'dns-cache' as const }] : [e];
+    });
     const since = Date.now() - 600000;
     return { enabled: this.enabled, running: this.running, intervalMs: this.intervalMs, method: 'poll',
       platform: process.platform, lastScanAt: this.lastScanAt, scanMs: this.scanMs, trackedPids: this.tracked?.size ?? 0,
@@ -156,6 +197,8 @@ export class ProxyMonitor {
     this.generation++;
     this.running = false;
     clearTimeout(this.timer);
+    clearInterval(this.dnsTimer);
+    this.dnsWorker.killSync();
     this.source?.killSync();
     this.tracked = undefined;
     this.tree = new Tree();

@@ -1,5 +1,6 @@
 // 应用代理「泄露监控与自检」：轮询服务端进程树的 TCP 连接，发现绕过网关直连外网的只报警（不拦截）；
 // 自检分别核对服务端、子进程、内置浏览器的出口与 WebRTC 候选地址，以及 ssh、用户例外等配置。
+// 每条直连可「加入直连」（有域名加域名，否则加 IP）或「优化」（带上这条交给新会话判断改配置还是改代码）。
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ProxyCheckStatus, ProxyLeakEvent, ProxyMonitorView, ProxySelfCheckResult } from '@cosyee/shared';
 import { api } from '../../core/api';
@@ -41,16 +42,46 @@ export function monitorLine(v: ProxyMonitorView, proxyOn: boolean): string {
   return parts.join(' · ');
 }
 
+/** 远端落在 TUN fake-ip 段（198.18.0.0/15）：看不到真实目标 */
+export function isFakeIp(ip: string): boolean {
+  const m = /^198\.(\d{1,3})\.\d{1,3}\.\d{1,3}$/.exec(ip);
+  return !!m && (m[1] === '18' || m[1] === '19');
+}
+
+/** 一条直连「加入直连」时要加的条目：有域名加域名，否则加 IP；fake-ip 返回 null */
+export function leakDirectTarget(ev: ProxyLeakEvent): { kind: 'domain' | 'ip'; value: string } | null {
+  if (ev.host) return { kind: 'domain', value: ev.host.toLowerCase() };
+  if (isFakeIp(ev.remote)) return null;
+  return { kind: 'ip', value: ev.remote };
+}
+
+const remoteText = (e: ProxyLeakEvent) => `${e.remote.includes(':') ? `[${e.remote}]` : e.remote}:${e.remotePort}`;
+
+/** 当前直连列表（用户条目），写进优化提示词供模型判断 */
+export interface DirectList { cidrs: readonly string[]; domains: readonly string[] }
+
 /** 「优化」发给新会话的提示词：直连事件 + 最近一次自检里未通过 / 需注意的项；都没有返回 null */
-export function optimizePrompt(events: readonly ProxyLeakEvent[], check: ProxySelfCheckResult | null): string | null {
+export function optimizePrompt(
+  events: readonly ProxyLeakEvent[],
+  check: ProxySelfCheckResult | null,
+  direct?: DirectList,
+): string | null {
   const bad = (check?.items ?? []).filter((i) => i.status === 'fail' || i.status === 'warn');
   if (!events.length && !bad.length) return null;
   const lines = ['Cosyee 内置代理的泄露监控发现以下问题，请逐条处理。', ''];
   if (events.length) {
     lines.push(`## 绕过网关的直连（${events.length} 条）`);
     for (const e of events) {
-      lines.push(`- ${e.name}（pid ${e.pid}）→ ${e.remote}:${e.remotePort}，${e.count} 次，首次 ${formatAbsoluteTime(e.firstAt)}；进程链 ${e.chain.join(' › ') || '无'}`);
+      const host = e.host ? `${e.host}（${remoteText(e)}，域名取自系统 DNS 缓存）` : isFakeIp(e.remote) ? `${remoteText(e)}（TUN fake-ip，真实目标未知）` : `${remoteText(e)}（未识别到域名）`;
+      lines.push(`- ${e.name}（pid ${e.pid}）→ ${host}，${e.count} 次，首次 ${formatAbsoluteTime(e.firstAt)}，最近 ${formatAbsoluteTime(e.lastAt)}；进程链 ${e.chain.join(' › ') || '无'}`);
     }
+    lines.push('');
+  }
+  if (direct) {
+    lines.push('## 当前直连列表（用户条目）');
+    lines.push(`- 域名：${direct.domains.join('、') || '无'}`);
+    lines.push(`- 网段：${direct.cidrs.join('、') || '无'}`);
+    lines.push('- 另默认直连本机、局域网、tailnet 与 .local。');
     lines.push('');
   }
   if (bad.length && check) {
@@ -62,7 +93,7 @@ export function optimizePrompt(events: readonly ProxyLeakEvent[], check: ProxySe
     '要求：',
     '- 逐条判断原因：是本该直连的目标（如国内服务、内网），还是代码绕过了网关（没走全局 dispatcher、没继承 HTTP(S)_PROXY、自建 socket 等）。',
     '- 本该直连的，建议加进代理页的「直连列表」，写明要加的域名或网段，不要自行修改用户设置。',
-    '- 绕过网关的，定位到源码并修复，让它经网关出网；代理不通时必须失败，不能回落直连。',
+    '- 绕过网关的，定位到源码并修复（给出 file:line），让它经网关出网；代理不通时必须失败，不能回落直连。',
     '- 模型 Bash 自己发起的直连（curl --noproxy、ssh、原始 socket）应用层拦不住，说明情况即可。',
   );
   return lines.join('\n');
@@ -78,12 +109,17 @@ export interface ProxyMonitorPanelProps {
   onNotice: (msg: string) => void;
   /** 「优化」：把直连事件与自检结果交给新会话处理 */
   onOptimize?: (text: string) => void;
+  /** 当前直连列表，写进优化提示词 */
+  direct?: DirectList;
+  /** 「加入直连」：把一条直连的域名或 IP 加进直连列表，成功返回 true */
+  onAddDirect?: (target: { kind: 'domain' | 'ip'; value: string }) => Promise<boolean>;
 }
 
-export function ProxyMonitorPanel({ active, proxyOn, enabled, onToggle, onNotice, onOptimize }: ProxyMonitorPanelProps) {
+export function ProxyMonitorPanel({ active, proxyOn, enabled, onToggle, onNotice, onOptimize, direct, onAddDirect }: ProxyMonitorPanelProps) {
   const [view, setView] = useState<ProxyMonitorView | null>(null);
   const [check, setCheck] = useState<ProxySelfCheckResult | null>(null);
   const [busy, setBusy] = useState<'toggle' | 'check' | 'clear' | null>(null);
+  const [adding, setAdding] = useState<string | null>(null);
   const [showAll, setShowAll] = useState(false);
   const alive = useRef(true);
   useEffect(() => {
@@ -138,11 +174,24 @@ export function ProxyMonitorPanel({ active, proxyOn, enabled, onToggle, onNotice
     }
   };
 
+  const addDirect = async (ev: ProxyLeakEvent) => {
+    const t = leakDirectTarget(ev);
+    if (!t || !onAddDirect) return;
+    setAdding(ev.id);
+    try {
+      if (await onAddDirect(t)) load();
+    } finally {
+      if (alive.current) setAdding(null);
+    }
+  };
+
   const events = view?.events ?? [];
   const shown = showAll ? events : events.slice(0, SHOW_EVENTS);
   const failed = check?.items.filter((i) => i.status === 'fail').length ?? 0;
   const warned = check?.items.filter((i) => i.status === 'warn').length ?? 0;
-  const prompt = onOptimize ? optimizePrompt(events, check) : null;
+  // 标题栏「优化」只管自检问题；直连记录的优化入口在直连框里
+  const checkPrompt = onOptimize ? optimizePrompt([], check, direct) : null;
+  const leakPrompt = onOptimize && proxyOn && enabled ? optimizePrompt(events, check, direct) : null;
 
   return (
     <div className="cz-evolve-leak">
@@ -158,13 +207,12 @@ export function ProxyMonitorPanel({ active, proxyOn, enabled, onToggle, onNotice
         >
           {busy === 'check' ? '自检中…' : '自检'}
         </Button>
-        {onOptimize && (
+        {onOptimize && checkPrompt && (
           <Button
             size="sm"
             variant="neutral"
-            disabled={!prompt}
-            title={prompt ? '把直连记录和自检结果交给新会话，判断该加直连列表还是修代码' : '没有直连记录，自检也没有问题'}
-            onClick={() => { if (prompt) onOptimize(prompt); }}
+            title="把自检未通过的项交给新会话，判断该改配置还是修代码"
+            onClick={() => onOptimize(checkPrompt)}
           >
             优化
           </Button>
@@ -214,12 +262,32 @@ export function ProxyMonitorPanel({ active, proxyOn, enabled, onToggle, onNotice
               <StatusDot tone="danger" />
               <span className="cz-evolve-leak__box-title">发现 {events.length} 条直连</span>
               {view && view.recentCount > 0 && <span className="cz-evolve-dim">近 10 分钟 {view.recentCount} 条</span>}
-              <Button size="sm" variant="ghost" className="cz-evolve-proxy__refresh" disabled={busy === 'clear'} onClick={() => void clear()}>
-                清空
-              </Button>
+              <span className="cz-evolve-leak__head-acts">
+                <Button size="sm" variant="ghost" disabled={busy === 'clear'} onClick={() => void clear()}>
+                  清空
+                </Button>
+                {onOptimize && leakPrompt && (
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    title="把全部直连记录和自检结果交给新会话，判断该加直连列表还是修代码"
+                    onClick={() => onOptimize(leakPrompt)}
+                  >
+                    交给模型优化
+                  </Button>
+                )}
+              </span>
             </div>
             <ul className="cz-evolve-leak__events">
-              {shown.map((ev) => <EventRow key={ev.id} ev={ev} />)}
+              {shown.map((ev) => (
+                <EventRow
+                  key={ev.id}
+                  ev={ev}
+                  adding={adding === ev.id}
+                  onAdd={onAddDirect ? () => void addDirect(ev) : undefined}
+                  onOptimize={onOptimize ? () => { const t = optimizePrompt([ev], null, direct); if (t) onOptimize(t); } : undefined}
+                />
+              ))}
             </ul>
             {events.length > SHOW_EVENTS && (
               <Button size="sm" variant="ghost" className="cz-evolve-leak__more" onClick={() => setShowAll((v) => !v)}>
@@ -235,17 +303,56 @@ export function ProxyMonitorPanel({ active, proxyOn, enabled, onToggle, onNotice
   );
 }
 
-function EventRow({ ev }: { ev: ProxyLeakEvent }) {
+interface EventRowProps {
+  ev: ProxyLeakEvent;
+  adding: boolean;
+  onAdd?: () => void;
+  onOptimize?: () => void;
+}
+
+function EventRow({ ev, adding, onAdd, onOptimize }: EventRowProps) {
   const chain = ev.chain.length > 1 ? ev.chain.join(' › ') : '';
+  const target = leakDirectTarget(ev);
+  const fake = !ev.host && isFakeIp(ev.remote);
   return (
-    <li className="cz-evolve-leak__event" title={`${chain || ev.name}\nPID ${ev.pid} · ${ev.state}\n首次 ${formatAbsoluteTime(ev.firstAt)}`}>
-      <span className="cz-evolve-leak__proc">{ev.name}</span>
-      <span className="cz-evolve-leak__arrow" aria-hidden>→</span>
-      <span className="cz-evolve-leak__remote">{ev.remote.includes(':') ? `[${ev.remote}]` : ev.remote}:{ev.remotePort}</span>
-      <span className="cz-evolve-leak__when">
-        {formatAbsoluteTime(ev.lastAt)}{ev.count > 1 ? ` · ${ev.count} 次` : ''}
-      </span>
-      {chain && <span className="cz-evolve-leak__chain">{chain}</span>}
+    <li className="cz-evolve-leak__event">
+      <div className="cz-evolve-leak__info" title={`${chain || ev.name}\nPID ${ev.pid} · ${ev.state}\n首次 ${formatAbsoluteTime(ev.firstAt)}`}>
+        <div className="cz-evolve-leak__line">
+          <span className="cz-evolve-leak__proc">{ev.name}</span>
+          <span className="cz-evolve-leak__arrow" aria-hidden>→</span>
+          {ev.host ? (
+            <>
+              <span className="cz-evolve-leak__remote">{ev.host}</span>
+              <span className="cz-evolve-leak__ip">{remoteText(ev)}</span>
+            </>
+          ) : (
+            <span className="cz-evolve-leak__remote">{remoteText(ev)}</span>
+          )}
+          {fake && <span className="cz-evolve-leak__note">TUN 假 IP，无法确定域名</span>}
+        </div>
+        {chain && <div className="cz-evolve-leak__chain">{chain}</div>}
+      </div>
+      <div className="cz-evolve-leak__acts">
+        <span className="cz-evolve-leak__when">
+          {formatAbsoluteTime(ev.lastAt)}{ev.count > 1 ? ` · ${ev.count} 次` : ''}
+        </span>
+        {onAdd && (
+          <Button
+            size="sm"
+            variant="neutral"
+            disabled={!target || adding}
+            title={target ? `把 ${target.value} 加进直连列表，之后不再报警` : '真实目标未知，不能加入直连'}
+            onClick={onAdd}
+          >
+            {adding ? '加入中…' : '加入直连'}
+          </Button>
+        )}
+        {onOptimize && (
+          <Button size="sm" variant="neutral" title="只带这一条交给新会话，判断该改配置还是修代码" onClick={onOptimize}>
+            优化
+          </Button>
+        )}
+      </div>
     </li>
   );
 }

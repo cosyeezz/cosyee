@@ -22,8 +22,8 @@ export interface ProxySettings {
   directCidrs: string[];
   /** 用户追加的直连域名后缀（默认白名单之外） */
   directDomains: string[];
-  /** true：浏览器保持中文语言，不按出口地区改 locale / Accept-Language */
-  keepChinese: boolean;
+  /** 内置浏览器语言：'auto' 跟随出口地区；否则为 BROWSER_LANGS 里的 BCP47 代码。只在代理开启时下发 */
+  browserLang: BrowserLang;
   monitor: { enabled: boolean; intervalMs: number; etw: boolean };
   kernel: { selected: string | null; subscriptions: ProxyKernelSubscription[] };
 }
@@ -168,6 +168,46 @@ export const VIDEO_DIRECT_DOMAINS: readonly string[] = [
   'xiaohongshu.com', 'xhslink.com', 'xhscdn.com',
 ];
 
+/** 内置浏览器可选语言；label 为本族文字，zh 为中文名 */
+export const BROWSER_LANGS = [
+  { value: 'auto', label: '跟随出口地区', zh: '自动' },
+  { value: 'zh-CN', label: '中文（简体）', zh: '简体中文' },
+  { value: 'zh-TW', label: '繁體中文（台灣）', zh: '繁体中文（台湾）' },
+  { value: 'zh-HK', label: '繁體中文（香港）', zh: '繁体中文（香港）' },
+  { value: 'en-US', label: 'English (US)', zh: '英语（美国）' },
+  { value: 'en-GB', label: 'English (UK)', zh: '英语（英国）' },
+  { value: 'ja-JP', label: '日本語', zh: '日语' },
+  { value: 'ko-KR', label: '한국어', zh: '韩语' },
+  { value: 'hi-IN', label: 'हिन्दी', zh: '印地语' },
+  { value: 'id-ID', label: 'Bahasa Indonesia', zh: '印尼语' },
+  { value: 'vi-VN', label: 'Tiếng Việt', zh: '越南语' },
+  { value: 'th-TH', label: 'ไทย', zh: '泰语' },
+  { value: 'es-ES', label: 'Español', zh: '西班牙语' },
+  { value: 'pt-BR', label: 'Português (Brasil)', zh: '葡萄牙语（巴西）' },
+  { value: 'fr-FR', label: 'Français', zh: '法语' },
+  { value: 'de-DE', label: 'Deutsch', zh: '德语' },
+  { value: 'it-IT', label: 'Italiano', zh: '意大利语' },
+  { value: 'ru-RU', label: 'Русский', zh: '俄语' },
+  { value: 'tr-TR', label: 'Türkçe', zh: '土耳其语' },
+  { value: 'nl-NL', label: 'Nederlands', zh: '荷兰语' },
+  { value: 'pl-PL', label: 'Polski', zh: '波兰语' },
+  { value: 'uk-UA', label: 'Українська', zh: '乌克兰语' },
+  { value: 'ar-SA', label: 'العربية', zh: '阿拉伯语' },
+] as const;
+export type BrowserLang = (typeof BROWSER_LANGS)[number]['value'];
+export const DEFAULT_BROWSER_LANG: BrowserLang = 'zh-CN';
+export function isBrowserLang(v: unknown): v is BrowserLang {
+  return typeof v === 'string' && BROWSER_LANGS.some((l) => l.value === v);
+}
+/** 指定语言的 Accept-Language：xx-YY,xx;q=0.9,en;q=0.8（英语不重复追加 en） */
+export function acceptLanguageOf(lang: Exclude<BrowserLang, 'auto'>): string {
+  const base = lang.split('-')[0];
+  return base === 'en' ? `${lang},en;q=0.9` : `${lang},${base};q=0.9,en;q=0.8`;
+}
+
+/** TUN 类工具的 fake-ip 段：泄露事件远端落在这里时无法确定真实目标，不给一键加入直连 */
+export const FAKE_IP_CIDR = '198.18.0.0/15';
+
 export interface ProxyLeakEvent {
   id: string;
   pid: number;
@@ -175,6 +215,9 @@ export interface ProxyLeakEvent {
   chain: string[];
   remote: string;
   remotePort: number;
+  /** 远端 IP 对应的域名（Windows 从系统 DNS 缓存取；取不到为空） */
+  host?: string;
+  hostSource?: 'dns-cache';
   state: string;
   firstAt: number;
   lastAt: number;

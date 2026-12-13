@@ -2,7 +2,7 @@
 // 总开关关闭 = 全部直连，页面只剩开关；开启后选方式：跟随系统 / 自定义上游 / 内置内核（订阅与节点见 ProxyKernelPanel），各方式只显示自己的设置。
 // 上游不可达或网关起不来时一律失败，不会回落直连；直连只能经「直连列表」放行（默认已直连本机、局域网与 tailnet）。
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { VIDEO_DIRECT_DOMAINS, type ProxyMode, type ProxySettings, type ProxyStatus } from '@cosyee/shared';
+import { BROWSER_LANGS, VIDEO_DIRECT_DOMAINS, type BrowserLang, type ProxyMode, type ProxySettings, type ProxyStatus } from '@cosyee/shared';
 import { api } from '../../core/api';
 import { startVisibleInterval } from '../../core/visibility';
 import { formatAbsoluteTime } from '../sidebar/formatTime';
@@ -10,7 +10,7 @@ import { Icon } from '../icons/Icon';
 import { isProxyStatus } from '../app/ProxyBanner';
 import { ProxyKernelPanel } from './ProxyKernelPanel';
 import { ProxyMonitorPanel } from './ProxyMonitorPanel';
-import { Badge, Button, Chip, SegmentedControl, StatusDot, Switch, TextField, type SegmentedItem } from '../kit';
+import { Badge, Button, Chip, SegmentedControl, Select, StatusDot, Switch, TextField, type SegmentedItem, type SelectOption } from '../kit';
 
 const POLL_MS = 15_000;
 
@@ -21,6 +21,11 @@ const MODE_ITEMS: readonly SegmentedItem<OnMode>[] = [
   { value: 'kernel', label: '内置内核' },
 ];
 const VIDEO_SET = new Set(VIDEO_DIRECT_DOMAINS);
+/** 浏览器语言下拉：本族文字 · 中文名（「跟随出口地区」不重复） */
+export const LANG_OPTIONS: readonly SelectOption<BrowserLang>[] = BROWSER_LANGS.map((l) => ({
+  value: l.value,
+  label: l.value === 'auto' ? l.label : `${l.label} · ${l.zh}`,
+}));
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -89,11 +94,12 @@ export function ProxySection({ active, kick, onNotice, onOptimize }: ProxySectio
     return startVisibleInterval(loadStatus, POLL_MS, { immediate: true });
   }, [active, loadStatus, kick]);
 
-  const save = async (key: string, patch: Partial<ProxySettings>, ok?: string): Promise<boolean> => {
+  /** quiet：不弹重启确认（从泄露记录加入直连：那条连接本就直连，加入只为不再报警；服务端与网关即时生效） */
+  const save = async (key: string, patch: Partial<ProxySettings>, ok?: string, quiet = false): Promise<boolean> => {
     setBusy(key);
     try {
       const r = await api.saveProxySettings(patch);
-      if (r.restartRequired) {
+      if (r.restartRequired && !quiet) {
         const manual = '代理设置已更改，请手动重启服务端和客户端。已启动的浏览器和子进程可能仍使用旧设置。';
         const restart = window.cosyeeDesktop?.restartProxy;
         if (!restart) {
@@ -106,7 +112,7 @@ export function ProxySection({ active, kick, onNotice, onOptimize }: ProxySectio
       if (!alive.current) return true;
       if (isProxySettings(r.settings)) setSettings(r.settings);
       if (isProxyStatus(r.status)) setStatus(r.status);
-      if (ok && !r.restartRequired) onNotice(ok);
+      if (ok && (quiet || !r.restartRequired)) onNotice(ok);
       return true;
     } catch (e) {
       onNotice(`保存失败：${errText(e)}`);
@@ -168,6 +174,19 @@ export function ProxySection({ active, kick, onNotice, onOptimize }: ProxySectio
       ? { directCidrs: [...settings.directCidrs, e.value] }
       : { directDomains: [...settings.directDomains, e.value] };
     if (await save('entry', patch) && alive.current) setEntryDraft('');
+  };
+
+  /** 泄露记录「加入直连」：域名加 directDomains，IP 补 /32、/128 加 directCidrs；已在列表里就只提示 */
+  const addLeakDirect = async (t: { kind: 'domain' | 'ip'; value: string }): Promise<boolean> => {
+    if (!settings) return false;
+    const e = classifyDirectEntry(t.value);
+    if (!e) return false;
+    const list = e.kind === 'cidr' ? settings.directCidrs : settings.directDomains;
+    if (list.includes(e.value)) { onNotice(`${e.value} 已在直连列表里`); return true; }
+    const patch: Partial<ProxySettings> = e.kind === 'cidr'
+      ? { directCidrs: [...settings.directCidrs, e.value] }
+      : { directDomains: [...settings.directDomains, e.value] };
+    return save('entry', patch, `已把 ${e.value} 加进直连列表，不再报警`, true);
   };
 
   const removeEntry = (kind: 'cidr' | 'domain', value: string) => {
@@ -362,15 +381,20 @@ export function ProxySection({ active, kick, onNotice, onOptimize }: ProxySectio
           </div>
 
           <div className="cz-evolve-proxy__opt">
-            <Switch
+            <span>浏览器语言</span>
+            <Select
               size="sm"
-              aria-label="浏览器保持中文"
-              checked={settings.keepChinese}
-              disabled={busy === 'zh'}
-              onCheckedChange={(v) => void save('zh', { keepChinese: v }, v ? '浏览器保持中文，只跟随出口时区' : '浏览器语言跟随出口地区')}
+              aria-label="浏览器语言"
+              className="cz-evolve-proxy__lang"
+              value={settings.browserLang}
+              options={LANG_OPTIONS}
+              disabled={busy === 'lang'}
+              onValueChange={(v) => {
+                const name = LANG_OPTIONS.find((o) => o.value === v)?.label ?? v;
+                void save('lang', { browserLang: v }, v === 'auto' ? '浏览器语言跟随出口地区' : `浏览器语言改为 ${name}`);
+              }}
             />
-            <span>浏览器保持中文</span>
-            <span className="cz-evolve-dim">关闭时，内置浏览器的语言与时区都跟随出口地区</span>
+            <span className="cz-evolve-dim">代理开启时生效；时区始终跟随出口</span>
           </div>
 
           <h4 className="cz-evolve-proxy__sub">直连列表</h4>
@@ -409,6 +433,8 @@ export function ProxySection({ active, kick, onNotice, onOptimize }: ProxySectio
             }}
             onNotice={onNotice}
             onOptimize={onOptimize}
+            direct={{ cidrs: settings.directCidrs, domains: settings.directDomains }}
+            onAddDirect={addLeakDirect}
           />
         </>
       )}
