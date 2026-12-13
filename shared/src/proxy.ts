@@ -199,10 +199,10 @@ export const DEFAULT_BROWSER_LANG: BrowserLang = 'zh-CN';
 export function isBrowserLang(v: unknown): v is BrowserLang {
   return typeof v === 'string' && BROWSER_LANGS.some((l) => l.value === v);
 }
-/** 指定语言的 Accept-Language：xx-YY,xx;q=0.9,en;q=0.8（英语不重复追加 en） */
+/** 指定语言的 Accept-Language 列表：xx-YY,xx,en（英语不重复追加 en）；不带 q 值，Chrome 下发时自行加权 */
 export function acceptLanguageOf(lang: Exclude<BrowserLang, 'auto'>): string {
   const base = lang.split('-')[0];
-  return base === 'en' ? `${lang},en;q=0.9` : `${lang},${base};q=0.9,en;q=0.8`;
+  return base === 'en' ? `${lang},en` : `${lang},${base},en`;
 }
 
 /** TUN 类工具的 fake-ip 段：泄露事件远端落在这里时无法确定真实目标，不给一键加入直连 */

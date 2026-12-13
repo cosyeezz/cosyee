@@ -307,7 +307,7 @@ describe('Chrome 参数与 CDP 覆盖', () => {
   });
   it('指定 ja-JP，出口未知也下发语言', () => {
     expect(cdpOverrides(rt({ browserLang: 'ja-JP', exit: null }))?.locale).toBe('ja-JP');
-    expect(cdpOverrides(rt({ browserLang: 'ja-JP' }))).toEqual({ timezoneId: 'America/Los_Angeles', locale: 'ja-JP', acceptLanguage: 'ja-JP,ja;q=0.9,en;q=0.8' });
+    expect(cdpOverrides(rt({ browserLang: 'ja-JP' }))).toEqual({ timezoneId: 'America/Los_Angeles', locale: 'ja-JP', acceptLanguage: 'ja-JP,ja,en' });
   });
 });
 
