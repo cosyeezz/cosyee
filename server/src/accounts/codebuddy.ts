@@ -9,6 +9,8 @@
 // 昵称 / 账号类型从凭据文件读（只取 account.uid / nickname / type，绝不读出令牌、手机号），
 // 后台再用 _codebuddy.ai/getUserInfo（不调用模型）确认登录有效、补企业名，结果只放内存。
 // 判重：只存 account.uid 的 sha256 哈希。
+import { formatSpawnCmd, recordChild } from '../childRegistry.js';
+import { assertProxyReady } from '../proxy/runtime.js';
 import { type ChildProcess, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -230,6 +232,7 @@ function killProc(proc: ChildProcess): void {
 
 function defaultSpawnAcp(binPath: string, env: NodeJS.ProcessEnv, cwd: string): ChildProcess {
   const spec = codebuddySpawnSpec(binPath, ['--acp']);
+  assertProxyReady();
   const proc = spawn(spec.command, spec.args, {
     cwd,
     env: withGatewayDomainEnv(env),
@@ -237,6 +240,7 @@ function defaultSpawnAcp(binPath: string, env: NodeJS.ProcessEnv, cwd: string): 
     windowsHide: true,
     windowsVerbatimArguments: spec.verbatim,
   });
+  if (proc.pid) recordChild(proc.pid, 'acp', formatSpawnCmd(spec.command, spec.args), { backend: 'codebuddy', direct: false });
   watchProxyChild(proc);
   return proc;
 }

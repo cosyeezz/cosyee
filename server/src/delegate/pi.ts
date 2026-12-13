@@ -1,6 +1,7 @@
 // 定位 Pi（@earendil-works/pi-coding-agent）：COSYEE_PI > PATH > 默认 npm 全局目录。
 // npm 在 Windows 上只放 pi.cmd / pi.ps1 / 无扩展名 sh 垫片（node 跑 dist/bundle/cli.js），
 // 直接 spawn 垫片要经 cmd.exe，慢且杀不干净进程树，所以解析到 cli.js，用当前 node（process.execPath）直接跑。
+import { assertProxyReady } from '../proxy/runtime.js';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -200,6 +201,7 @@ export function probePiVersion(info: PiInfo, env: NodeJS.ProcessEnv, timeoutMs =
   if (fromPkg) return fromPkg;
   try {
     const spec = piSpawnSpec(info, ['--version']);
+    assertProxyReady();
     const r = spawnSync(spec.command, spec.args, {
       env,
       encoding: 'utf8',

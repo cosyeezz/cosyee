@@ -1,5 +1,6 @@
 // 一个 `pi --mode rpc` 进程：stdin 写 JSON 行命令，stdout 读 JSON 行（命令响应 + 事件）。
 // 每次委派 / 读模型列表起一个，用完杀进程树（Windows 上关 stdin 让它自己退出偶尔会崩溃退出，所以不靠 stdin EOF）。
+import { assertProxyReady } from '../proxy/runtime.js';
 import { redactSecrets } from './jsonRpc.js';
 import { spawn as nodeSpawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -51,6 +52,7 @@ export class PiRpcProcess {
     const spawn = o.spawn ?? nodeSpawn;
     this.kill = o.kill ?? killTree;
     this.onEvent = o.onEvent;
+    assertProxyReady();
     this.child = spawn(spec.command, spec.args, {
       cwd: spec.cwd,
       env: spec.env,

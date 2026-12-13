@@ -4,6 +4,7 @@
 // 登录态以令牌文件是否存在为准；邮箱优先读令牌文件的 id_token_email，探测结果可作补充，不落盘。
 // 套餐与额度仅放内存缓存：有存活委派进程时直接读它的 language server，没有时后台起一次性 agy acp 探测并清理空会话。
 // 列表与日志绝不下发 / 记录令牌、授权码；判重只存邮箱的 sha256 哈希。
+import { assertProxyReady } from '../proxy/runtime.js';
 import { type ChildProcess, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -243,6 +244,7 @@ function killProc(proc: ChildProcess): void {
 
 function defaultSpawnLogin(agyPath: string, args: string[], env: NodeJS.ProcessEnv): ChildProcess {
   const spec = spawnSpec(agyPath, args);
+  assertProxyReady();
   return spawn(spec.command, spec.args, {
     env,
     stdio: ['pipe', 'pipe', 'pipe'],
@@ -253,6 +255,7 @@ function defaultSpawnLogin(agyPath: string, args: string[], env: NodeJS.ProcessE
 
 function defaultSpawnProbe(agyPath: string, args: string[], env: NodeJS.ProcessEnv, cwd: string): ChildProcess {
   const spec = spawnSpec(agyPath, args);
+  assertProxyReady();
   return spawn(spec.command, spec.args, {
     cwd,
     env,

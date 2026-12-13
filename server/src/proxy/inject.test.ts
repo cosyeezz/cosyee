@@ -7,6 +7,7 @@ import { delegateEnv, withProxyChildEnv, childExtraEnv, cidrToJavaHosts, gitSshC
 import { NONE_APPLIED, cdpOverrides, syncCdpOverrides } from './chrome.js';
 import { resetProxyRuntimeForTest, setProxyRuntime, type ProxyRuntime } from './runtime.js';
 import { apiFlagEnv, cleanEnv, watchProxyChild } from '../claude/bin.js';
+import { defaultRunCommand } from '../delegate/cliCommon.js';
 import { codexAccountEnv } from '../accounts/codex-env.js';
 
 const rt = (over: Partial<ProxyRuntime> = {}): ProxyRuntime => ({
@@ -39,6 +40,14 @@ it('仅直连委派剥离各种大小写的代理设置，保留 TZ、用户 SSH
 });
 
 describe('受管 CLI 的代理切换', () => {
+  it('监听失败时拒绝版本探测，关闭代理后可立即执行', async () => {
+    const probe = () => defaultRunCommand(process.execPath, ['--version'], {});
+    setProxyRuntime(rt({ gatewayPort: null, gatewayError: 'listen failed' }));
+    await expect(probe()).rejects.toThrow('listen failed');
+    setProxyRuntime(OFF);
+    expect((await probe()).code).toBe(0);
+  });
+
   it('开启时回收已启动的旧进程，即使网关启动失败也不留直连进程', async () => {
     setProxyRuntime(OFF);
     const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 10000)'], { windowsHide: true });

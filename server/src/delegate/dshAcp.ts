@@ -5,6 +5,7 @@
 // - 恢复会话用 session/resume；模型 / 思考强度在 configOptions 里，用 session/set_config_option 设；
 // - 没有注入系统提示词的参数：新会话的第一条 prompt 前面拼上委派角色说明与智能体正文；
 // - 子代理、会话上传等插件靠 --patch 覆盖层禁用（见 dshPatch.ts）。
+import { assertProxyReady } from '../proxy/runtime.js';
 import { type ChildProcess, spawn as nodeSpawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -273,6 +274,7 @@ export async function compactDshSession(ctx: AcpCompactContext, deps: DshCompact
     const killFn = deps.kill ?? killTree;
     let proc: ChildProcess;
     try {
+      assertProxyReady();
       proc = spawnFn(spec.command, spec.args, {
         cwd: ctx.cwd,
         env: delegateEnv(spec.env, 'dsh'),

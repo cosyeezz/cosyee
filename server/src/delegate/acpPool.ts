@@ -1,6 +1,7 @@
 // 通用 ACP（Agent Client Protocol）常驻进程池与后端骨架：
 // 按 可执行文件 + 账号 + cwd 分桶，每进程多并发 + 弹性扩容，绝不跨账号或跨 cwd 复用。
 // 各 CLI 差异通过 AcpFlavor 注入（启动参数/env、session/new 附加参数、会话配置钩子、权限应答、模型解析、用量适配器、认证/重试判定等）。
+import { assertProxyReady } from '../proxy/runtime.js';
 import { type ChildProcess, spawn as nodeSpawn } from 'node:child_process';
 import path from 'node:path';
 import { scheduler } from '../scheduler/index.js';
@@ -520,6 +521,7 @@ class AcpProc {
     const args = flavor.spawnArgs(account, variant);
     const spec = flavor.spawnCommand ? flavor.spawnCommand(binPath, args) : spawnSpec(binPath, args);
     try {
+      assertProxyReady();
       this.proc = ctx.spawn(spec.command, spec.args, {
         cwd,
         env: { ...acpChildEnv(flavor, account, variant), [BROWSER_CALLER_ENV]: this.browserCaller },

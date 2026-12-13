@@ -39,9 +39,14 @@ export function proxyActive(rt: ProxyRuntime = current): rt is ProxyRuntime & { 
   return rt.mode !== 'off' && typeof rt.gatewayPort === 'number' && rt.gatewayPort > 0;
 }
 
+/** 在实际 spawn 前检查。只注入不可达端口无法阻止 CLI 重试直连。 */
+export function assertProxyReady(rt: ProxyRuntime = current): void {
+  if (rt.mode !== 'off' && !proxyActive(rt)) throw new Error(rt.gatewayError || '网关未启动，已阻断外网');
+}
+
 /** 网关 URL（http://127.0.0.1:<port>）；关闭为 null，阻断时抛错 */
 export function gatewayUrl(rt: ProxyRuntime = current): string | null {
-  if (rt.mode !== 'off' && !proxyActive(rt)) throw new Error(rt.gatewayError || '网关未启动，已阻断外网');
+  assertProxyReady(rt);
   return proxyActive(rt) ? `http://127.0.0.1:${rt.gatewayPort}` : null;
 }
 

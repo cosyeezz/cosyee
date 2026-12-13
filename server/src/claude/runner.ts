@@ -1,5 +1,6 @@
 // 一个会话一个 claude 进程（stream-json 双向）。负责：启动 / 读写 / 回合状态机 / control_request /
 // 中断 / 空闲回收。不关心 WebSocket 订阅者，通过 RunnerHooks 把结果交给 manager。
+import { assertProxyReady } from '../proxy/runtime.js';
 import { type ChildProcess, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
@@ -1356,6 +1357,7 @@ export class Runner implements MainEngine {
     // delegate 要跑很久：没有显式设置时把 MCP 工具超时放宽到 1 小时
     if (!Object.keys(env).some((k) => k.toUpperCase() === 'MCP_TOOL_TIMEOUT')) env.MCP_TOOL_TIMEOUT = '3600000';
     const spec = spawnSpec(this.claudePath, args);
+    assertProxyReady();
     const proc = spawn(spec.command, spec.args, {
       cwd: this.cwd,
       env,

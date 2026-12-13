@@ -1,6 +1,7 @@
 // Codex CLI 的 app-server（codex app-server --listen stdio://）常驻进程池：结构与 acp.ts 的 AcpPool 对应——
 // 按「可执行文件 + 账号 + 工作区」分桶，每进程多线程（thread）并发 + 弹性扩容，绝不跨账号或跨 cwd 复用；
 // 用「首次输出看门狗 + 空闲看门狗 + 崩溃重试一次」兜底。线路层是 jsonRpc.ts，事件翻译是 codexEvents.ts。
+import { assertProxyReady } from '../proxy/runtime.js';
 import { type ChildProcess, spawn as nodeSpawn } from 'node:child_process';
 import path from 'node:path';
 import { scheduler } from '../scheduler/index.js';
@@ -475,6 +476,7 @@ export class CodexProc {
       ? spawnSpec(process.execPath, [execPath, ...cliArgs]) : spawnSpec(execPath, cliArgs);
     try {
       const env = stripInheritedIdentity(codexAccountEnv(account.dir, ctx.baseEnv));
+      assertProxyReady();
       this.proc = ctx.spawn(spec.command, spec.args, {
         cwd,
         env: ctx.backend ? delegateEnv(env, ctx.backend) : env,

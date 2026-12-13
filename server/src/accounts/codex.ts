@@ -2,6 +2,7 @@
 // 每个账号（含默认账号，id 为 default）有独立的 CODEX_HOME（~/.cosyee/codex-accounts/<id>），不复用 ~/.codex；登录凭据用 `-c cli_auth_credentials_store="file"` 落在 auth.json。
 // 支持三种登录：deviceAuth（设备码）、chatgpt（浏览器 OAuth via app-server）、apiKey（stdin 传给 --with-api-key）。
 // 绝不对外返回或记录 token / apiKey；判重只存哈希。
+import { assertProxyReady } from '../proxy/runtime.js';
 import { type ChildProcess, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -200,6 +201,7 @@ function killProc(proc: ChildProcess): void {
 
 function defaultSpawnLogin(execPath: string, args: string[], env: NodeJS.ProcessEnv): ChildProcess {
   const spec = spawnSpec(execPath, args);
+  assertProxyReady();
   const proc = spawn(spec.command, spec.args, {
     env,
     stdio: ['pipe', 'pipe', 'pipe'],

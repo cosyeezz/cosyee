@@ -2,6 +2,8 @@
 // 版本号比较、日志脱敏与缓冲、执行外部命令、版本探测缓存、检查最新版与安装 / 升级任务状态机。
 // 注意：components/common.ts 在运行时依赖本模块（经 agyCli.ts 的转导出），这里不要反过来 import 它或任何子类，
 // 否则循环依赖会让子类在 CliManager 初始化之前就执行 extends。
+import { formatSpawnCmd, recordChild } from '../childRegistry.js';
+import { assertProxyReady } from '../proxy/runtime.js';
 import { type ChildProcess, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -25,6 +27,7 @@ export interface CliCommandResult {
 }
 
 export interface CliCommandOpts {
+  versionBackend?: string;
   env?: NodeJS.ProcessEnv;
   signal?: AbortSignal;
   onLine?: (line: string) => void;
@@ -149,6 +152,7 @@ export function defaultRunCommand(cmd: string, args: string[], opts: CliCommandO
     const spec = spawnSpec(cmd, args);
     let proc: ChildProcess;
     try {
+      assertProxyReady();
       proc = spawn(spec.command, spec.args, {
         env: opts.env,
         stdio: ['ignore', 'pipe', 'pipe'],
@@ -161,6 +165,9 @@ export function defaultRunCommand(cmd: string, args: string[], opts: CliCommandO
       return;
     }
 
+    if (proc.pid && opts.versionBackend) {
+      recordChild(proc.pid, 'cli-version', formatSpawnCmd(spec.command, spec.args), { backend: opts.versionBackend, direct: false });
+    }
     let stdout = '';
     let stderr = '';
     let outBuf = '';

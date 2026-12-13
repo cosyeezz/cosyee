@@ -6,6 +6,7 @@
 // - custom：自定义 OpenAI 兼容接口，地址写 models.json，Key 写 auth.json，模型列表按用户填的或 GET /models。
 // 登录态：auth.json 里有该提供方的凭据，且最近一次运行没有报认证失败（Pi 自己会刷新 OAuth 令牌）。Pi 没有额度接口。
 // 绝不对外返回或记录令牌 / Key；判重只存哈希。
+import { assertProxyReady } from '../proxy/runtime.js';
 import { type ChildProcess, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -125,6 +126,7 @@ function killProc(proc: ChildProcess): void {
 }
 
 function defaultSpawnHelper(args: string[], env: NodeJS.ProcessEnv): ChildProcess {
+  assertProxyReady();
   return spawn(process.execPath, args, { env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
 }
 

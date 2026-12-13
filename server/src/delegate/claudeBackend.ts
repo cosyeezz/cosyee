@@ -2,6 +2,7 @@
 // 使用子代理账号的独立配置空间（CLAUDE_CONFIG_DIR 指向子代理空间，API / Kiro 环境变量仍从主代理账号目录读取，
 // 登录凭据经 CLAUDE_SECURESTORAGE_CONFIG_DIR 与主代理账号共用），
 // 禁用 Agent 工具防止递归委派，并把 stream-json 事件翻译成 ACP session/update 形状。
+import { assertProxyReady } from '../proxy/runtime.js';
 import { redactSecrets } from './jsonRpc.js';
 import { spawn as nodeSpawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -1079,6 +1080,7 @@ export class ClaudeBackend implements DelegateBackend {
       };
 
       try {
+        assertProxyReady();
         proc = this.spawnFn(spec.command, spec.args, {
           cwd: o.cwd,
           env,
@@ -1467,6 +1469,7 @@ export class ClaudeBackend implements DelegateBackend {
       };
 
       try {
+        assertProxyReady();
         proc = this.spawnFn(spec.command, spec.args, {
           cwd: o.cwd,
           env,

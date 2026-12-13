@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { killTreeSync, listProcesses as defaultListProcesses, type ProcessInfo } from './claude/bin.js';
 
-export type ChildKind = 'claude-main' | 'acp' | 'codex' | 'claude-delegate' | 'pi';
+export type ChildKind = 'claude-main' | 'cli-version' | 'acp' | 'codex' | 'claude-delegate' | 'pi';
 
 export interface ChildRecord {
   ownerPid: number;

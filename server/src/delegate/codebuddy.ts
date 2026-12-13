@@ -2,6 +2,8 @@
 // 优先级：COSYEE_CODEBUDDY > PATH > 默认 npm 全局目录。
 // npm 安装在 Windows 上只放 codebuddy.cmd / .ps1 / 无扩展名 sh 垫片，真正的入口是 node 脚本
 // <pkg>/bin/codebuddy；经 cmd.exe 套一层既慢又杀不干净进程树，所以这里穿透到脚本本身，再用 node 直接启动。
+import { withGatewayDomainEnv } from '../proxy/env.js';
+import { assertProxyReady } from '../proxy/runtime.js';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -171,8 +173,9 @@ export function parseCodeBuddyVersion(out: string): string | null {
 export function probeCodeBuddyVersion(execPath: string, env: NodeJS.ProcessEnv = process.env, timeoutMs = 8000): string | null {
   try {
     const spec = codebuddySpawnSpec(execPath, ['--version']);
+    assertProxyReady();
     const r = spawnSync(spec.command, spec.args, {
-      env,
+      env: withGatewayDomainEnv({ ...env }),
       encoding: 'utf8',
       timeout: timeoutMs,
       windowsHide: true,

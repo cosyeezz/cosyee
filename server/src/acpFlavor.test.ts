@@ -185,7 +185,7 @@ afterEach(() => {
 });
 
 describe('通用 AcpFlavor 抽象', () => {
-  it('CodeBuddy 直连委派在网关阻断时也不继承代理环境', async () => {
+  it('网关未就绪时阻断 CodeBuddy 模型探测，就绪后直连委派不继承代理环境', async () => {
     const flavor = createFakeFlavor({
       id: codebuddyAcpFlavor.id,
       gatewayDomains: codebuddyAcpFlavor.gatewayDomains,
@@ -195,8 +195,15 @@ describe('通用 AcpFlavor 抽象', () => {
       ? { result: { sessionId: 'cb', models: { availableModels: [{ modelId: 'mock' }] } } } : undefined);
     pools.push(pool);
     try {
-      setProxyRuntime({ mode: 'kernel', gatewayPort: null, directBackends: ['codebuddy'] });
-      await pool.models({ binPath: 'mockcli', cwd: process.cwd(), account: { id: 'cb', label: 'test', dir: null } });
+      const models = () => pool.models({ binPath: 'mockcli', cwd: process.cwd(), account: { id: 'cb', label: 'test', dir: null } });
+      for (const directBackends of [[], ['codebuddy' as const]]) {
+        setProxyRuntime({ mode: 'kernel', gatewayPort: null, directBackends });
+        pool.prewarm('mockcli', process.cwd());
+        await expect(models()).rejects.toThrow('网关未启动');
+        expect(spawn).not.toHaveBeenCalled();
+      }
+      setProxyRuntime({ gatewayPort: 3128 });
+      await models();
       expect(Object.keys(spawn.mock.calls[0][2].env).filter(k => /_proxy$|^JAVA_TOOL_OPTIONS$|^GIT_SSH_COMMAND$/i.test(k))).toEqual([]);
     } finally {
       resetProxyRuntimeForTest();
@@ -206,7 +213,7 @@ describe('通用 AcpFlavor 抽象', () => {
   it('CodeBuddy 最终启动环境只绕过本地域名，切换网关回收旧进程', async () => {
     const flavor = createFakeFlavor({
       gatewayDomains: codebuddyAcpFlavor.gatewayDomains,
-      spawnEnv: () => ({ No_Proxy: '*', no_proxy: '.tencent.com', HTTPS_PROXY: 'http://old' }),
+      spawnEnv: () => ({ No_Proxy: '*', no_proxy: '.tencent.com', WorkBuddy_Proxy_Source: 'system', HTTPS_PROXY: 'http://old' }),
     });
     const { pool, spawn, kill } = harness(flavor, {}, m => m.method === 'session/new'
       ? { result: { sessionId: 'cb', models: { availableModels: [{ modelId: 'mock' }] } } } : undefined);
@@ -219,6 +226,7 @@ describe('通用 AcpFlavor 抽象', () => {
       expect(env.NO_PROXY).toBe(env.no_proxy);
       expect(env.NO_PROXY.split(',')).toEqual(expect.arrayContaining(['localhost', '.local', '.ts.net']));
       expect(env.NO_PROXY).not.toContain('tencent.com');
+      expect(env.WorkBuddy_Proxy_Source).toBeUndefined();
       expect(env.No_Proxy).toBeUndefined();
       setProxyRuntime({ gatewayPort: null });
       expect(kill).toHaveBeenCalledWith(2000);

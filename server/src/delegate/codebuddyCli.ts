@@ -2,6 +2,7 @@
 // 对标 codexCli.ts：版本缓存按路径 + stat 失效、超时、409 冲突、日志增量游标与脱敏、restart/dispose（公共部分在 cliCommon.ts）。
 // 只走 npm 渠道（npm i -g @tencent-ai/codebuddy-code@latest）；npm 用绝对路径启动（见 defaultFindNpm）。
 import type { CodeBuddyCliStatus } from '@cosyee/shared';
+import { withGatewayDomainEnv } from '../proxy/env.js';
 import { fetchJsonLimited, pickString } from '../components/common.js';
 import {
   type CliCommandOpts,
@@ -85,7 +86,7 @@ export class CodeBuddyCli extends CliManager<CodeBuddyCliStatus> {
       run: (execPath, signal) => {
         // npm 包入口是 node 脚本：用 node 直接跑
         const spec = codebuddySpawnSpec(execPath, ['--version']);
-        return this.runCmd(spec.command, spec.args, { env: this.envFn(), signal });
+        return this.runCmd(spec.command, spec.args, { env: withGatewayDomainEnv({ ...this.envFn() }), signal, versionBackend: 'codebuddy' });
       },
       parse: parseCodeBuddyVersion,
       timeoutMs: opts.versionTimeoutMs ?? VERSION_TIMEOUT_MS,

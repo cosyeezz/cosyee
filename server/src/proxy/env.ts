@@ -188,6 +188,8 @@ export function withProxyChildEnv(env: NodeJS.ProcessEnv, rt: ProxyRuntime = get
 /** CodeBuddy 在子进程自行解析公网域名时，监控只能看到共享 IP。
  * 仅保留本地和 tailnet 域名例外，用户域名由网关按原规则判断并登记连接。 */
 export function withGatewayDomainEnv(env: NodeJS.ProcessEnv, rt = getProxyRuntime()): NodeJS.ProcessEnv {
+  // CodeBuddy 只允许 system 来源回落直连，继承的 system/none 会覆盖显式代理来源。
+  if (rt.mode !== 'off') envDel(env, 'WORKBUDDY_PROXY_SOURCE');
   return withProxyChildEnv(env, {
     ...rt,
     directDomains: rt.directDomains.filter(domain => DEFAULT_DIRECT_DOMAINS.includes(domain)),
