@@ -85,7 +85,7 @@ fn fetch_bytes_with_retry(
             log_fn(format!("第 {attempt} 次重试…"));
             std::thread::sleep(retry_delay);
         }
-        match agent.get(url).call() {
+        match crate::via_server::get(agent, url, None) {
             Ok(mut resp) => {
                 match resp.body_mut().with_config().limit(limit).read_to_vec() {
                     Ok(bytes) => return Ok(bytes),
@@ -106,10 +106,8 @@ fn fetch_bytes_with_retry(
 pub fn fetch_verified_manifest_with_log(mut log_fn: impl FnMut(String)) -> Result<Manifest, String> {
     let (agent, resolved_proxy) =
         http_client::build_external_agent(Some(http_client::MANIFEST_GLOBAL_TIMEOUT));
-    log_fn(http_client::describe_proxy_for_log(
-        resolved_proxy.as_ref(),
-        "GitHub",
-    ));
+    log_fn(format!("优先使用服务端代下载，回退时{}",
+        http_client::describe_proxy_for_log(resolved_proxy.as_ref(), "GitHub")));
 
     let manifest_bytes = fetch_bytes_with_retry(
         &agent,
@@ -272,12 +270,8 @@ fn download_and_install_asset_with_agent(
                 std::thread::sleep(retry_delay);
             }
 
-            let mut req = agent.get(&asset.url);
-            if total > 0 {
-                req = req.header("Range", &format!("bytes={total}-"));
-            }
-
-            let mut resp = match req.call() {
+            let range = (total > 0).then(|| format!("bytes={total}-"));
+            let mut resp = match crate::via_server::get(agent, &asset.url, range.as_deref()) {
                 Ok(r) => r,
                 Err(e) => {
                     last_err = http_client::format_github_error("下载组件失败", "github.com", &e);

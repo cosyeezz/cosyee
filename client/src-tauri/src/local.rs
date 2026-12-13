@@ -241,9 +241,7 @@ fn parse_server_latest(body: &[u8]) -> Result<String, String> {
 fn fetch_server_latest() -> Result<String, String> {
     let (agent, _) = crate::http_client::build_external_agent(Some(Duration::from_secs(15)));
     let fail = |e: ureq::Error| crate::http_client::format_github_error("读取最新版本失败", "raw.githubusercontent.com", &e);
-    let bytes = agent
-        .get(SERVER_LATEST_URL)
-        .call()
+    let bytes = crate::via_server::get(&agent, SERVER_LATEST_URL, None)
         .map_err(fail)?
         .body_mut()
         .with_config()
@@ -390,7 +388,7 @@ pub async fn local_install() -> Result<String, String> {
         let cfg = config::load();
         begin_job(install_kind(&cfg));
         finish_job(match cfg.mode {
-            Mode::Package => install_inner(),
+            Mode::Package => install_inner(prepare_package()),
             Mode::Source => fetch_source(&cfg).and_then(|()| compile(&cfg)).map(|()| {
                 source_label(source::inspect(&cfg.source.path, &cfg.source.repo).commit.as_deref())
             }),
@@ -410,10 +408,53 @@ fn clear_log() {
     }
 }
 
-fn install_inner() -> Result<String, String> {
-    let args = ["install", "-g", "--prefer-online", "--no-fund", "--no-audit", PACKAGE_URL];
+struct Tarball(PathBuf);
+
+impl Drop for Tarball {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn download_package() -> Result<Tarball, String> {
+    let server = crate::via_server::Server::local();
+    let mut res = server.request(&server.endpoint(PACKAGE_URL, false),
+        Some(crate::http_client::DOWNLOAD_GLOBAL_TIMEOUT), None).map_err(|e| e.to_string())?;
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| e.to_string())?.as_nanos();
+    let path = std::env::temp_dir().join(format!("cosyee-{}-{stamp}.tgz", std::process::id()));
+    let mut file = std::fs::File::create_new(&path).map_err(|e| e.to_string())?;
+    let tmp = Tarball(path);
+    let mut reader = res.body_mut().with_config().limit(1024 * 1024 * 1024).reader();
+    let result = std::io::copy(&mut reader, &mut file);
+    drop(file);
+    result.map_err(|e| e.to_string())?;
+    Ok(tmp)
+}
+
+fn prepare_package() -> Option<Tarball> {
+    download_package().map_err(|e| log(format!("服务端代下载失败（{e}），回退直连"))).ok()
+}
+
+fn npm_gateway() -> Option<String> {
+    let status = api_get("/api/proxy/status")?;
+    if status["mode"].as_str()? == "off" || !status["gatewayRunning"].as_bool()? {
+        return None;
+    }
+    let port = u16::try_from(status["gatewayPort"].as_u64()?).ok()?;
+    (port > 0).then(|| format!("http://127.0.0.1:{port}"))
+}
+
+fn install_inner(package: Option<Tarball>) -> Result<String, String> {
+    let target = package.as_ref().and_then(|p| p.0.to_str()).unwrap_or(PACKAGE_URL);
+    let args = ["install", "-g", "--prefer-online", "--no-fund", "--no-audit", target];
     log(format!("> npm {}", args.join(" ")));
-    let mut child = command("npm", &args)
+    let mut npm = command("npm", &args);
+    // 自动更新此时可能已停服，不能给 npm 注入已经关闭的网关。
+    if let Some(proxy) = npm_gateway() {
+        npm.env("HTTPS_PROXY", &proxy).env("HTTP_PROXY", &proxy);
+    }
+    let mut child = npm
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -695,6 +736,13 @@ fn restore_package_backup(pkg: &Path, prev: &Path) -> Result<(), String> {
 /// 停服务 → 备份旧包 → npm 安装 → 原来在跑就启动（新包启动失败自动回退旧包并重启；成功删备份）
 fn install_package(cfg: &HostConfig, tailnet: bool) -> Result<(), String> {
     let was_running = running();
+    let package = if was_running {
+        set_step("正在下载安装包");
+        prepare_package()
+    } else {
+        log("本机服务未运行，回退直连");
+        None
+    };
     if was_running {
         set_step("正在停止服务");
         stop_inner()?;
@@ -715,7 +763,7 @@ fn install_package(cfg: &HostConfig, tailnet: bool) -> Result<(), String> {
         }
     });
     set_step("正在安装服务端");
-    let installed = install_inner().map(|_| ());
+    let installed = install_inner(package).map(|_| ());
     if let Err(install_err) = installed {
         if let Some((pkg, prev)) = &backup {
             match restore_package_backup(pkg, prev) {

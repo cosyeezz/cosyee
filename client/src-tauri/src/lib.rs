@@ -39,6 +39,7 @@ mod serverjob;
 mod source;
 mod tailnet;
 mod updater;
+mod via_server;
 #[cfg(desktop)]
 mod webview_net;
 
@@ -383,6 +384,7 @@ fn watch_server<R: tauri::Runtime>(w: tauri::WebviewWindow<R>, p: tauri::webview
     // 页面加载完：把服务器列表交给标题栏（二次编码成 JS 字符串，脚本里 JSON.parse）
     if p.event() == PageLoadEvent::Finished {
         let json = w.state::<Servers>().0.lock().map(|g| g.clone()).unwrap_or_default();
+        via_server::remember(w.clone(), url.clone(), &json);
         let lit = serde_json::to_string(if json.is_empty() { "[]" } else { &json }).unwrap_or_else(|_| "\"[]\"".into());
         let _ = w.eval(format!("window.__cosyeeServers={lit};window.dispatchEvent(new Event('cosyee:servers'))"));
         #[cfg(desktop)]

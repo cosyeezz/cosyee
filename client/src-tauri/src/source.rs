@@ -602,9 +602,7 @@ fn fetch_archive(owner: &str, repo: &str, cfg: &SourceConfig, into: &Path, log: 
     let url = format!("https://codeload.github.com/{owner}/{repo}/tar.gz/refs/heads/{}", encode_path(&cfg.branch));
     log(format!("下载 {url}"));
     let (agent, _) = crate::http_client::build_external_agent(Some(TRANSFER_TIMEOUT));
-    let mut resp = agent
-        .get(&url)
-        .call()
+    let mut resp = crate::via_server::get(&agent, &url, None)
         .map_err(|e| crate::http_client::format_github_error("下载源码失败（私有仓库需要先安装 git）", "codeload.github.com", &e))?;
     let reader = resp.body_mut().with_config().limit(ARCHIVE_LIMIT).reader();
     std::fs::create_dir(into).map_err(|e| format!("无法创建临时目录 {}：{e}", into.display()))?;
@@ -733,11 +731,7 @@ pub fn check(cfg: &SourceConfig) -> Result<Remote, String> {
     let (owner, repo) = github_repo(&cfg.repo).ok_or("没有 git 时只能检查 GitHub 上的仓库")?;
     let url = format!("https://api.github.com/repos/{owner}/{repo}/commits/{}", encode_path(&cfg.branch));
     let (agent, _) = crate::http_client::build_external_agent(Some(Duration::from_secs(20)));
-    let body = agent
-        .get(&url)
-        .header("User-Agent", crate::http_client::USER_AGENT)
-        .header("Accept", "application/vnd.github+json")
-        .call()
+    let body = crate::via_server::get(&agent, &url, None)
         .and_then(|mut r| r.body_mut().with_config().limit(4 * 1024 * 1024).read_to_string())
         .map_err(|e| crate::http_client::format_github_error("检查更新失败", "api.github.com", &e))?;
     let v: serde_json::Value = serde_json::from_str(&body).map_err(|_| "GitHub 返回的内容无法解析".to_string())?;

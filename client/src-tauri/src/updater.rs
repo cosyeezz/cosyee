@@ -235,9 +235,7 @@ fn download_url_for_manifest(manifest: &LatestManifest) -> String {
 
 fn fetch_latest_manifest() -> Result<LatestManifest, String> {
     let (agent, _resolved) = http_client::build_external_agent(Some(MANIFEST_GLOBAL_TIMEOUT));
-    let mut resp = agent
-        .get(&latest_json_url())
-        .call()
+    let mut resp = crate::via_server::get(&agent, &latest_json_url(), None)
         .map_err(|e| http_client::format_github_error("检查客户端更新失败", "github.com", &e))?;
     let body = resp
         .body_mut()
@@ -257,6 +255,48 @@ fn build_desktop_updater(app: &tauri::AppHandle) -> Result<tauri_plugin_updater:
         }
     }
     builder.build().map_err(|e| format!("初始化更新器失败：{e}"))
+}
+
+// 发布版 updater 不接受 HTTP endpoint（本机和 tailnet 均常用 HTTP）。
+// 用同一个 updater 恢复清单，选择目标并强制验证签名中的版本号。
+#[cfg(desktop)]
+async fn check_update(app: &tauri::AppHandle) -> Result<(Option<tauri_plugin_updater::Update>, Option<crate::via_server::Server>), String> {
+    use crate::via_server::{Server, fallback, retry_direct};
+    let updater = build_desktop_updater(app)?;
+    let proxied = tauri::async_runtime::spawn_blocking(|| {
+        let server = Server::current()?;
+        let endpoint = server.endpoint(&latest_json_url(), true);
+        let result = server.request(&endpoint, Some(MANIFEST_GLOBAL_TIMEOUT), None)
+            .and_then(|mut r| r.body_mut().with_config().limit(2 * 1024 * 1024).read_to_string());
+        Some((server, result))
+    }).await.map_err(|e| e.to_string())?;
+    match proxied {
+        Some((server, Ok(body))) => {
+            let json = serde_json::from_str(&body).map_err(|e| format!("解析更新清单失败：{e}"))?;
+            let update = updater.restore_update(json).map_err(|e| format_updater_error("检查客户端更新失败", &e))?;
+            return Ok((update, Some(server)));
+        }
+        Some((_, Err(e))) if retry_direct(&e) => fallback(e),
+        Some((_, Err(e))) => return Err(format!("服务端检查更新失败：{e}")),
+        None => fallback("尚未连接服务端"),
+    }
+    updater.check().await.map(|u| (u, None)).map_err(|e| format_updater_error("检查客户端更新失败", &e))
+}
+
+#[cfg(desktop)]
+fn download_package(server: crate::via_server::Server, url: tauri::Url) -> Result<Vec<u8>, ureq::Error> {
+    use std::io::Read;
+    let mut res = server.request(&url, Some(http_client::DOWNLOAD_GLOBAL_TIMEOUT), None)?;
+    let total = res.body().content_length();
+    let mut reader = res.body_mut().with_config().limit(1024 * 1024 * 1024).reader();
+    let mut bytes = Vec::new();
+    let mut buf = [0; 65536];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 { return Ok(bytes); }
+        bytes.extend_from_slice(&buf[..n]);
+        set_progress("downloading", bytes.len() as u64, total);
+    }
 }
 
 #[cfg(desktop)]
@@ -298,11 +338,7 @@ pub async fn app_update_check(app: tauri::AppHandle) -> Result<AppUpdateInfo, St
 
     #[cfg(desktop)]
     if self_update {
-        let updater = build_desktop_updater(&app)?;
-        let update = updater
-            .check()
-            .await
-            .map_err(|e| format_updater_error("检查客户端更新失败", &e))?;
+        let (update, _) = check_update(&app).await?;
         return Ok(match update {
             Some(u) if is_newer_version(&current, &u.version) => AppUpdateInfo {
                 available: true,
@@ -391,32 +427,52 @@ pub async fn app_update_install(app: tauri::AppHandle) -> Result<(), String> {
     }
     set_progress("checking", 0, None);
 
-    let updater = build_desktop_updater(&app)?;
     let current = app.package_info().version.to_string();
-    let update = updater
-        .check()
-        .await
-        .map_err(|e| format_updater_error("获取更新信息失败", &e))?
+    let (candidate, server) = check_update(&app).await?;
+    let mut update = candidate
         .filter(|u| is_newer_version(&current, &u.version))
         .ok_or_else(|| "当前已是最新版本。".to_string())?;
 
     set_progress("downloading", 0, None);
-    let downloaded = std::sync::atomic::AtomicU64::new(0);
-    let package = update
-        .download(
-            |chunk_len, content_len| {
-                let total_dl = downloaded
-                    .fetch_add(chunk_len as u64, Ordering::Relaxed)
-                    .saturating_add(chunk_len as u64);
-                set_progress("downloading", total_dl, content_len);
-            },
-            || {
-                let total_dl = downloaded.load(Ordering::Relaxed);
-                set_progress("installing", total_dl, None);
-            },
-        )
-        .await
-        .map_err(|e| format_updater_error("下载更新失败", &e))?;
+    let mut package = None;
+    if let Some(server) = server {
+        let url = update.download_url.clone();
+        match tauri::async_runtime::spawn_blocking(move || download_package(server, url))
+            .await.map_err(|e| e.to_string())? {
+            Ok(bytes) => {
+                update.verify(&bytes).map_err(|e| format_updater_error("更新验签失败", &e))?;
+                set_progress("installing", bytes.len() as u64, Some(bytes.len() as u64));
+                package = Some(bytes);
+            }
+            Err(e) if crate::via_server::retry_direct(&e) => {
+                crate::via_server::fallback(e);
+                // 重新从原 endpoint 获取可信下载地址，绝不向 GitHub 转发会话。
+                update = build_desktop_updater(&app)?.check().await
+                    .map_err(|e| format_updater_error("获取更新信息失败", &e))?
+                    .filter(|u| is_newer_version(&current, &u.version))
+                    .ok_or("当前已是最新版本。")?;
+            }
+            Err(e) => return Err(format!("服务端下载更新失败：{e}")),
+        }
+    }
+    let package = if let Some(bytes) = package { bytes } else {
+        let downloaded = std::sync::atomic::AtomicU64::new(0);
+        update
+            .download(
+                |chunk_len, content_len| {
+                    let total_dl = downloaded
+                        .fetch_add(chunk_len as u64, Ordering::Relaxed)
+                        .saturating_add(chunk_len as u64);
+                    set_progress("downloading", total_dl, content_len);
+                },
+                || {
+                    let total_dl = downloaded.load(Ordering::Relaxed);
+                    set_progress("installing", total_dl, None);
+                },
+            )
+            .await
+            .map_err(|e| format_updater_error("下载更新失败", &e))?
+    };
 
     // 下载期间可能又开始了本机操作；拿住操作锁直到装完，守护进程也就开不了新任务
     let guard = crate::local::take_busy().map_err(|_| LOCAL_SERVICE_BUSY.to_string())?;
@@ -440,12 +496,65 @@ pub async fn app_update_install(app: tauri::AppHandle) -> Result<(), String> {
 #[cfg(desktop)]
 const LOCAL_SERVICE_BUSY: &str = "本机服务正在安装/编译，完成后再更新客户端";
 
-/// 在系统默认浏览器中打开 Cosyee 的 GitHub Release 页面或安装包直链。
+// 复用 MainActivity 的下载目录、CookieManager 和 tailnet 路由。
+// 只有获取 Activity 和弹出完成对话框在 UI 线程，网络与文件操作在阻塞线程。
+#[cfg(target_os = "android")]
+fn download_apk(app: tauri::AppHandle, target: String) -> Result<(), String> {
+    use jni::objects::JValue;
+    use tauri::Manager;
+    let server = crate::via_server::Server::current().ok_or("尚未连接服务端")?;
+    let endpoint = server.endpoint(&target, false);
+    let window = app.get_webview_window("main").ok_or("主窗口未就绪")?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    window.with_webview(move |wv| {
+        let handle = wv.jni_handle();
+        handle.exec(move |env, activity, _| {
+            let context = env.get_java_vm().and_then(|vm| {
+                env.new_global_ref(activity).map(|a| (vm, a, handle))
+            });
+            let _ = tx.send(context);
+        });
+    }).map_err(|e| e.to_string())?;
+    let (vm, activity, handle) = rx.recv_timeout(std::time::Duration::from_secs(5))
+        .map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+    let mut env = vm.attach_current_thread().map_err(|e| e.to_string())?;
+    let url = env.new_string(endpoint.as_str()).map_err(|e| e.to_string())?;
+    let agent = env.new_string(http_client::USER_AGENT).map_err(|e| e.to_string())?;
+    let name = env.new_string("Cosyee.apk").map_err(|e| e.to_string())?;
+    let saved = env.call_method(activity.as_obj(), "fetchToDownloads",
+        "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Lapp/cosyee/client/MainActivity$Saved;",
+        &[JValue::Object(&url), JValue::Object(&agent), JValue::Object(&name)])
+        .and_then(|value| value.l()).and_then(|value| env.new_global_ref(value))
+        .map_err(|e| {
+            let _ = env.exception_clear();
+            format!("Android 下载 APK 失败：{e}")
+        })?;
+    handle.exec(move |env, activity, _| {
+        if env.call_method(activity, "showDownloaded", "(Lapp/cosyee/client/MainActivity$Saved;)V",
+            &[JValue::Object(saved.as_obj())]).is_err() {
+            let _ = env.exception_clear();
+            eprintln!("APK 已保存，无法显示下载完成提示");
+        }
+    });
+    Ok(())
+}
+
+/// 仅接受原始发布链接，代下载地址由客户端自行构造。
 #[tauri::command]
-pub fn app_open_url(app: tauri::AppHandle, url: String) -> Result<(), String> {
+pub async fn app_open_url(app: tauri::AppHandle, url: String) -> Result<(), String> {
     let trimmed = url.trim();
     if !trimmed.starts_with(ALLOWED_URL_PREFIX) {
         return Err("不允许打开非 Cosyee 发布页链接。".into());
+    }
+    #[cfg(target_os = "android")]
+    if trimmed.ends_with(".apk") {
+        let handle = app.clone();
+        let target = trimmed.to_owned();
+        match tauri::async_runtime::spawn_blocking(move || download_apk(handle, target)).await {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(e)) => crate::via_server::fallback(e),
+            Err(e) => crate::via_server::fallback(e),
+        }
     }
     app.opener()
         .open_url(trimmed, None::<&str>)

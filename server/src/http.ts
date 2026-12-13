@@ -1,5 +1,6 @@
 // HTTP 路由：REST + 静态托管。鉴权 / Origin / Host 校验在这里统一做。
 import type { ProxyService } from './proxy/service.js';
+import { handleProxyFetch } from './proxy/fetchProxy.js';
 import { handoffPrefKey } from '@cosyee/shared';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
@@ -2979,6 +2980,8 @@ export function createHandler(deps: HttpDeps) {
     if (p.startsWith('/api/proxy/')) {
       const px = deps.proxy;
       if (!px) throw new HttpError(404, '未找到');
+      // 客户端更新 / 下载经服务端代下载（GitHub 白名单主机，流式转发）
+      if (method === 'GET' && p === '/api/proxy/fetch') return handleProxyFetch(req, res, url);
       if (method === 'GET' && p === '/api/proxy/status') return sendJson(res, 200, px.status());
       if (method === 'GET' && p === '/api/proxy/monitor') return sendJson(res, 200, px.monitor.view());
       if (method === 'POST' && p === '/api/proxy/monitor/clear') return sendJson(res, 200, px.monitor.clear());
