@@ -1,21 +1,21 @@
 - delegate：委派、压缩
-- conventions：措辞、提交
-- tailnet：控制器、远程
-- accounts：换号、额度、交接
-- collab：跨机、会话消息
-- engine：cc/agy/pi/codex 引擎
-- sessions：状态点、历史
+- conventions：措辞
+- tailnet：控制器
+- accounts：换号、额度
+- collab：跨机
+- engine：主会话引擎
+- sessions：状态点
 - plan：计划模式
 - evolve：自我优化
-- social：社交站点
-- hub：管家模式
+- social：社交
+- hub：管家
 - restart-logs：重启
 - browser：浏览器
 - ui：设计、主题
-- speech：朗读、语音
+- speech：朗读
 - android：模拟器、投屏
-- mail：邮箱只读
+- mail：邮箱
 - toolkit：测试地址
 - vault：加密存储
-- proxy：内置代理、本地网关、防泄露（HTTPS_PROXY 注入、全局 dispatcher、Chrome WebRTC/DNS）、mihomo/Xray 内核与订阅、进程树泄露监控与自检、客户端更新经服务端代下载→ proxy/index.md
-- scheduler：定时任务（脚本/提醒/智能体、cron/间隔/单次）、统一调度引擎与后台定时器收编、工具箱「定时任务」面板、toolkit schedule 子技能 → scheduler/index.md
+- proxy：代理、网关
+- scheduler：定时任务
