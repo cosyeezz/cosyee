@@ -4,11 +4,39 @@ import path from 'node:path';
 import { BUILTIN_PRICES, type LedgerSummary, type LedgerWindowDetail, type LedgerWindowList } from '@cosyee/shared';
 import { afterEach, describe, expect, it } from 'vitest';
 import { type RunningServer, startServer } from '../server.js';
-import { createLedger } from './service.js';
-import { FIVE_HOURS_MS, ledger as globalLedger } from './sink.js';
+import { buildAccountUsageSegments, createLedger } from './service.js';
+import { FIVE_HOURS_MS, ledger as globalLedger, type LedgerRequest } from './sink.js';
 
 const BASE = Date.UTC(2026, 10, 27, 10, 0, 0);
 const MIN = 60_000;
+
+describe('buildAccountUsageSegments', () => {
+  const main = (backend: LedgerRequest['backend'], at: number): LedgerRequest => ({
+    backend, id: String(at), at, account: 'default', accountKind: 'subscription',
+    session: 's1', layer: 'main', agent: null, toolUseId: null, model: null, effort: null,
+    input: 10, create5m: 0, create1h: 0, read: 0, output: 5, reasoning: 0,
+    fast: false, usGeo: false, estimated: false,
+  });
+
+  it.each(['claude', 'codex', 'agy', 'pi'] as const)('%s 主会话连续计入用量，排除同后端和跨后端委派', (backend) => {
+    const segments = buildAccountUsageSegments([
+      main(backend, 1),
+      { ...main(backend, 2), layer: 'delegate' },
+      { ...main('codebuddy', 3), layer: 'delegate', account: 'other' },
+      main(backend, 4),
+    ], [{ sessionId: 's1', at: 1, from: 'old', to: 'default', forced: false }], BUILTIN_PRICES);
+    expect(segments).toMatchObject([
+      { account: 'default', from: 1, to: null, tokens: 30, switch: { forced: false } },
+    ]);
+  });
+
+  it('不同后端的同名账号分段统计', () => {
+    expect(buildAccountUsageSegments([main('agy', 1), main('pi', 2)], [], BUILTIN_PRICES)).toMatchObject([
+      { account: 'default', from: 1, to: 2, tokens: 15 },
+      { account: 'default', from: 2, to: null, tokens: 15 },
+    ]);
+  });
+});
 
 describe('createLedger 服务', () => {
   it('list 过滤与 detail 详情查询（含账号显示名与字段裁剪）', () => {

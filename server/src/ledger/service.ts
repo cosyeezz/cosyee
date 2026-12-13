@@ -67,11 +67,16 @@ export function buildAccountUsageSegments(
   prices: PriceTable,
 ): SessionAccountUsageSegment[] {
   // 只算主会话自己的请求：委派 / 翻译 / 邮件整理记在独立账号或后台，混进来会把轨迹切成碎段
-  const reqs = requests.filter((r) => r.backend === 'claude' && r.layer !== 'delegate' && r.layer !== 'translate' && r.layer !== 'mail').sort((a, b) => a.at - b.at);
+  const reqs = requests
+    .filter((r) => r.layer === 'main' || r.layer === 'native' || r.layer === 'internal')
+    .sort((a, b) => a.at - b.at);
   const sws = switches.slice().sort((a, b) => a.at - b.at);
   const segments: SessionAccountUsageSegment[] = [];
+  let segmentBackend: LedgerBackend | undefined;
 
   const openSwitch = (sw: AccountSwitchLogEntry) => {
+    // 切换日志只有账号 id，新段的后端由首条请求确定。
+    segmentBackend = undefined;
     const prev = segments[segments.length - 1];
     if (prev) prev.to = sw.at;
     segments.push({
@@ -110,7 +115,7 @@ export function buildAccountUsageSegments(
     const cost = parts ? costTotal(parts) : 0;
 
     let cur = segments[segments.length - 1];
-    if (!cur || cur.account !== r.account) {
+    if (!cur || cur.account !== r.account || (segmentBackend !== undefined && segmentBackend !== r.backend)) {
       if (cur) cur.to = r.at;
       cur = {
         account: r.account,
@@ -121,6 +126,7 @@ export function buildAccountUsageSegments(
       };
       segments.push(cur);
     }
+    segmentBackend = r.backend;
     cur.tokens += tokens;
     cur.cost = Math.round((cur.cost + cost) * 1e8) / 1e8;
   }
