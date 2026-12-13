@@ -15,7 +15,7 @@ import '../ui/sidebar/Sidebar.css';
 import '../ui/sidebar/AccountManager.css';
 import '../ui/speech/SpeechUsagePanel.css';
 import '../ui/flow/flow.css';
-import '../ui/flow/systemPrompt/SystemPrompt.css';
+import '../ui/flow/systemPrompt/systemPrompt.css';
 import stone from '../../../design/designs/stone.json';
 import mist from '../../../design/designs/mist.json';
 import paper from '../../../design/designs/paper.json';
