@@ -1,0 +1,87 @@
+/* 大面板头部统一（B2）预览稿样式（dev/heads.tsx）。hd__* 是准备进 kit 的头部，其余只属于预览页 */
+
+/* ───── 统一头部 ───── */
+.hd {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: var(--sp-3) var(--sp-3) var(--sp-3) var(--sp-4);
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 65%, transparent);
+}
+.hd__ic {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: var(--ctl-lg);
+  height: var(--ctl-lg);
+  margin-right: var(--sp-1);
+  border-radius: var(--r-sm);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent);
+}
+/* 有副标题和没副标题的头部一样高 */
+.hd__info { flex: 1 1 0; min-width: 0; min-height: calc(var(--ctl-xl) + 2px); display: flex; flex-direction: column; justify-content: center; gap: 1px; }
+/* 行高写死：套餐标记比文字高，不让它撑高头部 */
+.hd__row { height: 20px; display: flex; align-items: center; gap: var(--sp-2); min-width: 0; }
+.hd__title { margin: 0; min-width: 0; font-size: var(--fs-md); font-weight: 600; line-height: 20px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hd__sub { font-size: var(--fs-xs); line-height: 17px; color: var(--text-3); font-variant-numeric: tabular-nums; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hd__center { flex: 0 1 auto; min-width: 0; min-height: var(--ctl-md); display: flex; align-items: center; }
+.hd__center > .ui-input-wrap, .hd__center > :not(.ui-seg) { width: 280px; max-width: 100%; }
+.hd__acts { flex: none; display: flex; align-items: center; gap: var(--sp-1); }
+.hd__acts .is-spin svg { animation: hd-spin 700ms var(--ease-out); }
+@keyframes hd-spin { to { transform: rotate(360deg); } }
+:root[data-motion="reduce"] .hd__acts .is-spin svg { animation: none; }
+@container hd (max-width: 640px) {
+  .hd { flex-wrap: wrap; padding: var(--sp-2) var(--sp-2) var(--sp-2) var(--sp-3); }
+  .hd__center { order: 1; flex: 1 1 100%; overflow-x: auto; scrollbar-width: none; }
+  .hd__center > .ui-seg { flex: 1 0 auto; }
+  .hd__center > .ui-seg .ui-seg__item { flex: 1 0 auto; }
+  .hd__center > :not(.ui-seg) { width: 100%; }
+  /* 说明文字窄了就折行，不截断 */
+  .hd__sub { white-space: normal; }
+}
+@media (pointer: coarse) {
+  .hd__acts .ui-icon-btn { width: var(--ctl-xl); height: var(--ctl-xl); }
+}
+
+/* ───── 预览页 ───── */
+.hd-page { min-height: 100vh; background: var(--bg); color: var(--text); font-family: var(--font-sans); font-size: var(--fs-sm); }
+.hd-ctl { position: sticky; top: 0; z-index: 5; display: flex; flex-wrap: wrap; gap: var(--sp-2); padding: var(--sp-2) var(--sp-4); background: var(--bg); border-bottom: 1px dashed var(--border); }
+.hd-main { display: flex; flex-direction: column; align-items: center; gap: var(--sp-4); padding: var(--sp-5) var(--sp-4); }
+.hd-main.is-narrow { max-width: 390px; margin: 0 auto; padding-inline: 0; }
+.hd-panel {
+  /* 同时挂上各面板自己的容器名，「改前」的窄屏规则才会生效 */
+  container: hd cz-evolve cz-uov cz-am / inline-size;
+  width: 100%;
+  max-width: var(--w);
+  overflow: hidden;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-lg);
+  background: var(--bg-menu);
+}
+.hd-panel.is-new:not(.is-drawer), #p-mail, #p-speech, #p-address { border-radius: var(--r-xl); }
+.hd-panel.is-drawer { border-radius: 0; }
+.hd-stub { display: flex; flex-direction: column; gap: var(--sp-2); padding: var(--sp-3) var(--sp-4); }
+.hd-stub i { height: 8px; width: 46%; border-radius: var(--r-pill); background: color-mix(in srgb, var(--text) 6%, transparent); }
+.hd-stub i:nth-child(2) { width: 72%; }
+.hd-stub i:nth-child(3) { width: 34%; }
+
+/* 改前：补上外层面板给的内边距 */
+.hd-old-ledger { padding: 14px 16px 0; }
+.hd-old-am .cz-acct-mgr__head { padding: 12px 12px 10px 18px; }
+.hd-old-am .cz-acct-mgr__title { font-size: var(--fs-lg); }
+.hd-old-on { background: var(--bg-active); }
+
+/* ───── 状态色 ───── */
+.hd-colors { width: 100%; max-width: 1240px; display: flex; flex-wrap: wrap; gap: var(--sp-3) var(--sp-5); }
+.hd-colors__row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2) var(--sp-4); }
+.hd-tx { display: inline-flex; align-items: center; gap: var(--sp-2); }
+.hd-tx i { flex: none; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+.hd-tx.is-ok { color: var(--ok); }
+.hd-tx.is-warn { color: var(--warn); }
+.hd-tx.is-danger { color: var(--danger); }
+/* 「适中」：徽章底是淡色，文字再混一点正文色才够清楚 */
+:root[data-theme="light"] .hd-page[data-mix] .ui-badge--ok { color: color-mix(in srgb, var(--ok) 80%, var(--text)); }
+:root[data-theme="light"] .hd-page[data-mix] .ui-badge--warn { color: color-mix(in srgb, var(--warn) 80%, var(--text)); }
+:root[data-theme="light"] .hd-page[data-mix] .ui-badge--danger { color: color-mix(in srgb, var(--danger) 80%, var(--text)); }

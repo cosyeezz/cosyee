@@ -1,0 +1,36 @@
+{
+  "deep": {
+    "stone": {
+      "ok": "#007048",
+      "danger": "#be042a",
+      "warn": "#8c5601"
+    },
+    "mist": {
+      "ok": "#016e45",
+      "danger": "#b81730",
+      "warn": "#855500"
+    },
+    "paper": {
+      "ok": "#2c6615",
+      "danger": "#a82717",
+      "warn": "#7f4f00"
+    }
+  },
+  "mid": {
+    "stone": {
+      "ok": "#047c50",
+      "danger": "#d12136",
+      "warn": "#995f02"
+    },
+    "mist": {
+      "ok": "#037c4e",
+      "danger": "#cb2f3f",
+      "warn": "#976102"
+    },
+    "paper": {
+      "ok": "#3a7426",
+      "danger": "#ba3928",
+      "warn": "#915b02"
+    }
+  }
+}

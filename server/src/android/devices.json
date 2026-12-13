@@ -974,6 +974,3810 @@
         }
       ],
       "source": "https://www.gsmarena.com/samsung_galaxy_s26_fe_5g-14870.php"
+    },
+    {
+      "id": "xiaomi_pad_8_pro",
+      "brand": "小米",
+      "model": "Xiaomi Pad 8 Pro",
+      "year": 2025,
+      "kind": "tablet",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 11.2,
+          "width": 3200,
+          "height": 2136,
+          "ppi": 345
+        }
+      ],
+      "source": "https://www.gsmarena.com/xiaomi_pad_8_pro-14183.php"
+    },
+    {
+      "id": "redmi_redmi_turbo_5_max",
+      "brand": "Redmi",
+      "model": "Redmi Turbo 5 Max",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.83,
+          "width": 1280,
+          "height": 2772,
+          "ppi": 447
+        }
+      ],
+      "source": "https://www.gsmarena.com/xiaomi_redmi_turbo_5_max_5g-14453.php"
+    },
+    {
+      "id": "redmi_redmi_turbo_5",
+      "brand": "Redmi",
+      "model": "Redmi Turbo 5",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.59,
+          "width": 1268,
+          "height": 2756,
+          "ppi": 460
+        }
+      ],
+      "source": "https://www.gsmarena.com/xiaomi_redmi_turbo_5_5g-14454.php"
+    },
+    {
+      "id": "redmi_redmi_note_15_4g",
+      "brand": "Redmi",
+      "model": "Redmi Note 15 4G",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.77,
+          "width": 1080,
+          "height": 2392,
+          "ppi": 388
+        }
+      ],
+      "source": "https://www.gsmarena.com/xiaomi_redmi_note_15-14323.php"
+    },
+    {
+      "id": "poco_poco_f8_ultra",
+      "brand": "POCO",
+      "model": "Poco F8 Ultra",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.9,
+          "width": 1200,
+          "height": 2608,
+          "ppi": 416
+        }
+      ],
+      "source": "https://www.gsmarena.com/xiaomi_poco_f8_ultra_5g-14301.php"
+    },
+    {
+      "id": "poco_poco_f8_pro",
+      "brand": "POCO",
+      "model": "Poco F8 Pro",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.59,
+          "width": 1156,
+          "height": 2510,
+          "ppi": 419
+        }
+      ],
+      "source": "https://www.gsmarena.com/xiaomi_poco_f8_pro_5g-14303.php"
+    },
+    {
+      "id": "redmi_redmi_k90",
+      "brand": "Redmi",
+      "model": "Redmi K90",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.59,
+          "width": 1156,
+          "height": 2510,
+          "ppi": 419
+        }
+      ],
+      "source": "https://www.gsmarena.com/xiaomi_redmi_k90_5g-14280.php"
+    },
+    {
+      "id": "redmi_redmi_k90_pro_max",
+      "brand": "Redmi",
+      "model": "Redmi K90 Pro Max",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.9,
+          "width": 1200,
+          "height": 2608,
+          "ppi": 416
+        }
+      ],
+      "source": "https://www.gsmarena.com/xiaomi_redmi_k90_pro_max_5g-14252.php"
+    },
+    {
+      "id": "xiaomi_17_pro_max",
+      "brand": "小米",
+      "model": "Xiaomi 17 Pro Max",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.9,
+          "width": 1200,
+          "height": 2608,
+          "ppi": 416
+        }
+      ],
+      "source": "https://www.gsmarena.com/xiaomi_17_pro_max_5g-14181.php"
+    },
+    {
+      "id": "xiaomi_17_pro",
+      "brand": "小米",
+      "model": "Xiaomi 17 Pro",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.3,
+          "width": 1220,
+          "height": 2656,
+          "ppi": 464
+        }
+      ],
+      "source": "https://www.gsmarena.com/xiaomi_17_pro_5g-14182.php"
+    },
+    {
+      "id": "xiaomi_pad_8",
+      "brand": "小米",
+      "model": "Xiaomi Pad 8",
+      "year": 2025,
+      "kind": "tablet",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 11.2,
+          "width": 3200,
+          "height": 2136,
+          "ppi": 344
+        }
+      ],
+      "source": "https://www.gsmarena.com/xiaomi_pad_8-14184.php"
+    },
+    {
+      "id": "redmi_redmi_pad_2_pro",
+      "brand": "Redmi",
+      "model": "Redmi Pad 2 Pro",
+      "year": 2025,
+      "kind": "tablet",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 12.1,
+          "width": 2560,
+          "height": 1600,
+          "ppi": 249
+        }
+      ],
+      "source": "https://www.gsmarena.com/xiaomi_redmi_pad_2_pro-14174.php"
+    },
+    {
+      "id": "redmi_redmi_15c",
+      "brand": "Redmi",
+      "model": "Redmi 15C",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.9,
+          "width": 720,
+          "height": 1600,
+          "ppi": 254
+        }
+      ],
+      "source": "https://www.gsmarena.com/xiaomi_redmi_15c_5g-14039.php"
+    },
+    {
+      "id": "redmi_redmi_15_4g",
+      "brand": "Redmi",
+      "model": "Redmi 15 4G",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.9,
+          "width": 1080,
+          "height": 2340,
+          "ppi": 374
+        }
+      ],
+      "source": "https://www.gsmarena.com/xiaomi_redmi_15-14037.php"
+    },
+    {
+      "id": "redmi_redmi_15",
+      "brand": "Redmi",
+      "model": "Redmi 15",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.9,
+          "width": 1080,
+          "height": 2340,
+          "ppi": 374
+        }
+      ],
+      "source": "https://www.gsmarena.com/xiaomi_redmi_15_5g-14036.php"
+    },
+    {
+      "id": "huawei_mate_x8",
+      "brand": "华为",
+      "model": "Huawei Mate X8",
+      "year": 2026,
+      "kind": "foldable",
+      "screens": [
+        {
+          "label": "内屏",
+          "inches": 8.2,
+          "width": 2340,
+          "height": 2424,
+          "ppi": 412
+        },
+        {
+          "label": "外屏",
+          "inches": 6.54,
+          "width": 1132,
+          "height": 2444,
+          "ppi": 412
+        }
+      ],
+      "source": "https://www.gsmarena.com/huawei_mate_x8_5g-15022.php"
+    },
+    {
+      "id": "huawei_mate_90_air",
+      "brand": "华为",
+      "model": "Huawei Mate 90 Air",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 7,
+          "width": 1320,
+          "height": 2760,
+          "ppi": 439
+        }
+      ],
+      "source": "https://www.gsmarena.com/huawei_mate_90_air_5g-15099.php"
+    },
+    {
+      "id": "huawei_pura_90_plus",
+      "brand": "华为",
+      "model": "Huawei Pura 90 Plus",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.8,
+          "width": 1276,
+          "height": 2848,
+          "ppi": 463
+        }
+      ],
+      "source": "https://www.gsmarena.com/huawei_pura_90_plus_5g-15033.php"
+    },
+    {
+      "id": "huawei_mate_90_rs_ultimate",
+      "brand": "华为",
+      "model": "Huawei Mate 90 RS Ultimate",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.9,
+          "width": 1320,
+          "height": 2848,
+          "ppi": 455
+        }
+      ],
+      "source": "https://www.gsmarena.com/huawei_mate_90_rs_ultimate_5g-14985.php"
+    },
+    {
+      "id": "huawei_mate_90_pro_max",
+      "brand": "华为",
+      "model": "Huawei Mate 90 Pro Max",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.9,
+          "width": 1320,
+          "height": 2848,
+          "ppi": 455
+        }
+      ],
+      "source": "https://www.gsmarena.com/huawei_mate_90_pro_max_5g-14982.php"
+    },
+    {
+      "id": "huawei_mate_90_pro",
+      "brand": "华为",
+      "model": "Huawei Mate 90 Pro",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.75,
+          "width": 1080,
+          "height": 2832,
+          "ppi": 449
+        }
+      ],
+      "source": "https://www.gsmarena.com/huawei_mate_90_pro_5g-14983.php"
+    },
+    {
+      "id": "huawei_mate_90",
+      "brand": "华为",
+      "model": "Huawei Mate 90",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.75,
+          "width": 1280,
+          "height": 2832,
+          "ppi": 460
+        }
+      ],
+      "source": "https://www.gsmarena.com/huawei_mate_90_5g-14984.php"
+    },
+    {
+      "id": "huawei_matepad_air_z_enjoy",
+      "brand": "华为",
+      "model": "Huawei MatePad Air Z Enjoy",
+      "year": 2026,
+      "kind": "tablet",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 12,
+          "width": 2800,
+          "height": 1840,
+          "ppi": 279
+        }
+      ],
+      "source": "https://www.gsmarena.com/huawei_matepad_air_z_enjoy-14980.php"
+    },
+    {
+      "id": "huawei_matepad_air_z",
+      "brand": "华为",
+      "model": "Huawei MatePad Air Z",
+      "year": 2026,
+      "kind": "tablet",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 12,
+          "width": 2800,
+          "height": 1840,
+          "ppi": 279
+        }
+      ],
+      "source": "https://www.gsmarena.com/huawei_matepad_air_z-14979.php"
+    },
+    {
+      "id": "huawei_mate_xt_2_ultimate",
+      "brand": "华为",
+      "model": "Huawei Mate XT 2 Ultimate",
+      "year": 2026,
+      "kind": "foldable",
+      "screens": [
+        {
+          "label": "内屏",
+          "inches": 10.2,
+          "width": 2232,
+          "height": 3184,
+          "ppi": 381
+        },
+        {
+          "label": "外屏",
+          "inches": 6.5,
+          "width": 1140,
+          "height": 2442,
+          "ppi": 412
+        }
+      ],
+      "source": "https://www.gsmarena.com/huawei_mate_xt_2_ultimate_5g-14929.php"
+    },
+    {
+      "id": "huawei_nova_16_se",
+      "brand": "华为",
+      "model": "Huawei nova 16 SE",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.84,
+          "width": 1272,
+          "height": 2756,
+          "ppi": 444
+        }
+      ],
+      "source": "https://www.gsmarena.com/huawei_nova_16_se-14861.php"
+    },
+    {
+      "id": "huawei_nova_16_ultra",
+      "brand": "华为",
+      "model": "Huawei nova 16 Ultra",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.84,
+          "width": 1320,
+          "height": 2856,
+          "ppi": 460
+        }
+      ],
+      "source": "https://www.gsmarena.com/huawei_nova_16_ultra_5g-14698.php"
+    },
+    {
+      "id": "huawei_nova_16_pro",
+      "brand": "华为",
+      "model": "Huawei nova 16 Pro",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.84,
+          "width": 1320,
+          "height": 2856,
+          "ppi": 460
+        }
+      ],
+      "source": "https://www.gsmarena.com/huawei_nova_16_pro_5g-14699.php"
+    },
+    {
+      "id": "huawei_nova_16",
+      "brand": "华为",
+      "model": "Huawei nova 16",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.68,
+          "width": 1280,
+          "height": 2800,
+          "ppi": 461
+        }
+      ],
+      "source": "https://www.gsmarena.com/huawei_nova_16_5g-14700.php"
+    },
+    {
+      "id": "huawei_matepad_pro_max",
+      "brand": "华为",
+      "model": "Huawei MatePad Pro Max",
+      "year": 2026,
+      "kind": "tablet",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 13.2,
+          "width": 3000,
+          "height": 2000,
+          "ppi": 273
+        }
+      ],
+      "source": "https://www.gsmarena.com/huawei_matepad_pro_max-14658.php"
+    },
+    {
+      "id": "huawei_nova_15_max",
+      "brand": "华为",
+      "model": "Huawei nova 15 Max",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.84,
+          "width": 1272,
+          "height": 2756,
+          "ppi": 444
+        }
+      ],
+      "source": "https://www.gsmarena.com/huawei_nova_15_max-14656.php"
+    },
+    {
+      "id": "huawei_pura_90_pro_max",
+      "brand": "华为",
+      "model": "Huawei Pura 90 Pro Max",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.9,
+          "width": 1308,
+          "height": 2880,
+          "ppi": 458
+        }
+      ],
+      "source": "https://www.gsmarena.com/huawei_pura_90_pro_max_5g-14609.php"
+    },
+    {
+      "id": "huawei_pura_90_pro",
+      "brand": "华为",
+      "model": "Huawei Pura 90 Pro",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.6,
+          "width": 1256,
+          "height": 2760,
+          "ppi": 459
+        }
+      ],
+      "source": "https://www.gsmarena.com/huawei_pura_90_pro_5g-14610.php"
+    },
+    {
+      "id": "huawei_pura_90",
+      "brand": "华为",
+      "model": "Huawei Pura 90",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.8,
+          "width": 1320,
+          "height": 2856,
+          "ppi": 463
+        }
+      ],
+      "source": "https://www.gsmarena.com/huawei_pura_90_5g-14612.php"
+    },
+    {
+      "id": "huawei_nova_15_ultra",
+      "brand": "华为",
+      "model": "Huawei nova 15 Ultra",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.84,
+          "width": 1320,
+          "height": 2856,
+          "ppi": 460
+        }
+      ],
+      "source": "https://www.gsmarena.com/huawei_nova_15_ultra_5g-14370.php"
+    },
+    {
+      "id": "huawei_nova_15_pro",
+      "brand": "华为",
+      "model": "Huawei nova 15 Pro",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.84,
+          "width": 1320,
+          "height": 2856,
+          "ppi": 460
+        }
+      ],
+      "source": "https://www.gsmarena.com/huawei_nova_15_pro_5g-14371.php"
+    },
+    {
+      "id": "huawei_nova_15",
+      "brand": "华为",
+      "model": "Huawei nova 15",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.7,
+          "width": 1084,
+          "height": 2412,
+          "ppi": 395
+        }
+      ],
+      "source": "https://www.gsmarena.com/huawei_nova_15_5g-14372.php"
+    },
+    {
+      "id": "huawei_mate_x7",
+      "brand": "华为",
+      "model": "Huawei Mate X7",
+      "year": 2025,
+      "kind": "foldable",
+      "screens": [
+        {
+          "label": "内屏",
+          "inches": 8,
+          "width": 2210,
+          "height": 2416,
+          "ppi": 412
+        },
+        {
+          "label": "外屏",
+          "inches": 6.49,
+          "width": 1080,
+          "height": 2444,
+          "ppi": 412
+        }
+      ],
+      "source": "https://www.gsmarena.com/huawei_mate_x7_5g-14314.php"
+    },
+    {
+      "id": "huawei_mate_80_rs_ultimate",
+      "brand": "华为",
+      "model": "Huawei Mate 80 RS Ultimate",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.9,
+          "width": 1320,
+          "height": 2848,
+          "ppi": 455
+        }
+      ],
+      "source": "https://www.gsmarena.com/huawei_mate_80_rs_ultimate_5g-14313.php"
+    },
+    {
+      "id": "huawei_mate_80_pro_max",
+      "brand": "华为",
+      "model": "Huawei Mate 80 Pro Max",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.9,
+          "width": 1320,
+          "height": 2848,
+          "ppi": 455
+        }
+      ],
+      "source": "https://www.gsmarena.com/huawei_mate_80_pro_max_5g-14310.php"
+    },
+    {
+      "id": "huawei_mate_80_pro",
+      "brand": "华为",
+      "model": "Huawei Mate 80 Pro",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.75,
+          "width": 1280,
+          "height": 2832,
+          "ppi": 460
+        }
+      ],
+      "source": "https://www.gsmarena.com/huawei_mate_80_pro_5g-14311.php"
+    },
+    {
+      "id": "huawei_mate_80",
+      "brand": "华为",
+      "model": "Huawei Mate 80",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.75,
+          "width": 1280,
+          "height": 2832,
+          "ppi": 460
+        }
+      ],
+      "source": "https://www.gsmarena.com/huawei_mate_80_5g-14312.php"
+    },
+    {
+      "id": "huawei_matepad_edge",
+      "brand": "华为",
+      "model": "Huawei MatePad Edge",
+      "year": 2025,
+      "kind": "tablet",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 14.2,
+          "width": 3120,
+          "height": 2080,
+          "ppi": 264
+        }
+      ],
+      "source": "https://www.gsmarena.com/huawei_matepad_edge-14316.php"
+    },
+    {
+      "id": "huawei_mate_70_air",
+      "brand": "华为",
+      "model": "Huawei Mate 70 Air",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 7,
+          "width": 1320,
+          "height": 2760,
+          "ppi": 439
+        }
+      ],
+      "source": "https://www.gsmarena.com/huawei_mate_70_air_5g-14283.php"
+    },
+    {
+      "id": "huawei_matepad_mini",
+      "brand": "华为",
+      "model": "Huawei MatePad Mini",
+      "year": 2025,
+      "kind": "tablet",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 8.8,
+          "width": 2560,
+          "height": 1600,
+          "ppi": 343
+        }
+      ],
+      "source": "https://www.gsmarena.com/huawei_matepad_mini_5g-14122.php"
+    },
+    {
+      "id": "huawei_pura_80_ultra",
+      "brand": "华为",
+      "model": "Huawei Pura 80 Ultra",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.8,
+          "width": 1276,
+          "height": 2848,
+          "ppi": 459
+        }
+      ],
+      "source": "https://www.gsmarena.com/huawei_pura_80_ultra_5g-13944.php"
+    },
+    {
+      "id": "huawei_pura_80_pro",
+      "brand": "华为",
+      "model": "Huawei Pura 80 Pro",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.8,
+          "width": 1276,
+          "height": 2848,
+          "ppi": 459
+        }
+      ],
+      "source": "https://www.gsmarena.com/huawei_pura_80_pro_5g-13946.php"
+    },
+    {
+      "id": "huawei_pura_80",
+      "brand": "华为",
+      "model": "Huawei Pura 80",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.6,
+          "width": 1256,
+          "height": 2760,
+          "ppi": 459
+        }
+      ],
+      "source": "https://www.gsmarena.com/huawei_pura_80_5g-13947.php"
+    },
+    {
+      "id": "huawei_nova_14_ultra",
+      "brand": "华为",
+      "model": "Huawei nova 14 Ultra",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.81,
+          "width": 1272,
+          "height": 2860,
+          "ppi": 460
+        }
+      ],
+      "source": "https://www.gsmarena.com/huawei_nova_14_ultra_5g-13877.php"
+    },
+    {
+      "id": "huawei_nova_14_pro",
+      "brand": "华为",
+      "model": "Huawei nova 14 Pro",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.78,
+          "width": 1224,
+          "height": 2776,
+          "ppi": 447
+        }
+      ],
+      "source": "https://www.gsmarena.com/huawei_nova_14_pro_5g-13878.php"
+    },
+    {
+      "id": "huawei_nova_14",
+      "brand": "华为",
+      "model": "Huawei nova 14",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.7,
+          "width": 1084,
+          "height": 2412,
+          "ppi": 395
+        }
+      ],
+      "source": "https://www.gsmarena.com/huawei_nova_14_5g-13879.php"
+    },
+    {
+      "id": "huawei_mate_70_rs_ultimate",
+      "brand": "华为",
+      "model": "Huawei Mate 70 RS Ultimate",
+      "year": 2024,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.9,
+          "width": 1316,
+          "height": 2832,
+          "ppi": 453
+        }
+      ],
+      "source": "https://www.gsmarena.com/huawei_mate_70_rs_ultimate-13520.php"
+    },
+    {
+      "id": "huawei_mate_70_pro",
+      "brand": "华为",
+      "model": "Huawei Mate 70 Pro",
+      "year": 2024,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.9,
+          "width": 1316,
+          "height": 2832,
+          "ppi": 453
+        }
+      ],
+      "source": "https://www.gsmarena.com/huawei_mate_70_pro-13518.php"
+    },
+    {
+      "id": "huawei_mate_70",
+      "brand": "华为",
+      "model": "Huawei Mate 70",
+      "year": 2024,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.7,
+          "width": 1216,
+          "height": 2688,
+          "ppi": 440
+        }
+      ],
+      "source": "https://www.gsmarena.com/huawei_mate_70-13519.php"
+    },
+    {
+      "id": "huawei_mate_x6",
+      "brand": "华为",
+      "model": "Huawei Mate X6",
+      "year": 2024,
+      "kind": "foldable",
+      "screens": [
+        {
+          "label": "内屏",
+          "inches": 7.93,
+          "width": 2240,
+          "height": 2440,
+          "ppi": 418
+        },
+        {
+          "label": "外屏",
+          "inches": 6.45,
+          "width": 1080,
+          "height": 2440,
+          "ppi": 414
+        }
+      ],
+      "source": "https://www.gsmarena.com/huawei_mate_x6-13521.php"
+    },
+    {
+      "id": "huawei_nova_13_pro",
+      "brand": "华为",
+      "model": "Huawei nova 13 Pro",
+      "year": 2024,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.76,
+          "width": 1224,
+          "height": 2776,
+          "ppi": 449
+        }
+      ],
+      "source": "https://www.gsmarena.com/huawei_nova_13_pro-13465.php"
+    },
+    {
+      "id": "huawei_nova_13",
+      "brand": "华为",
+      "model": "Huawei nova 13",
+      "year": 2024,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.7,
+          "width": 1084,
+          "height": 2412,
+          "ppi": 395
+        }
+      ],
+      "source": "https://www.gsmarena.com/huawei_nova_13-13466.php"
+    },
+    {
+      "id": "honor_700_pro",
+      "brand": "荣耀",
+      "model": "Honor 700 Pro",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.57,
+          "width": 1264,
+          "height": 2728,
+          "ppi": 458
+        }
+      ],
+      "source": "https://www.gsmarena.com/honor_700_pro_5g-15069.php"
+    },
+    {
+      "id": "honor_700",
+      "brand": "荣耀",
+      "model": "Honor 700",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.57,
+          "width": 1264,
+          "height": 2728,
+          "ppi": 458
+        }
+      ],
+      "source": "https://www.gsmarena.com/honor_700_5g-15086.php"
+    },
+    {
+      "id": "honor_magic9_pro_max",
+      "brand": "荣耀",
+      "model": "Honor Magic9 Pro Max",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.8,
+          "width": 1320,
+          "height": 2868,
+          "ppi": 464
+        }
+      ],
+      "source": "https://www.gsmarena.com/honor_magic9_pro_max_5g-14940.php"
+    },
+    {
+      "id": "honor_magic9_super",
+      "brand": "荣耀",
+      "model": "Honor Magic9 Super",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.81,
+          "width": 1280,
+          "height": 2788,
+          "ppi": 450
+        }
+      ],
+      "source": "https://www.gsmarena.com/honor_magic9_super_5g-14969.php"
+    },
+    {
+      "id": "honor_magic9",
+      "brand": "荣耀",
+      "model": "Honor Magic9",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.37,
+          "width": 1236,
+          "height": 2664,
+          "ppi": 461
+        }
+      ],
+      "source": "https://www.gsmarena.com/honor_magic9_5g-14970.php"
+    },
+    {
+      "id": "honor_magicpad_4_12_1",
+      "brand": "荣耀",
+      "model": "Honor MagicPad 4 12.1",
+      "year": 2026,
+      "kind": "tablet",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 12.1,
+          "width": 3000,
+          "height": 1872,
+          "ppi": 292
+        }
+      ],
+      "source": "https://www.gsmarena.com/honor_magicpad_4_12_1-14973.php"
+    },
+    {
+      "id": "honor_pad_20_pro",
+      "brand": "荣耀",
+      "model": "Honor Pad 20 Pro",
+      "year": 2026,
+      "kind": "tablet",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 12.1,
+          "width": 3000,
+          "height": 1872,
+          "ppi": 292
+        }
+      ],
+      "source": "https://www.gsmarena.com/honor_pad_20_pro-14889.php"
+    },
+    {
+      "id": "honor_600_smart",
+      "brand": "荣耀",
+      "model": "Honor 600 Smart",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.87,
+          "width": 720,
+          "height": 1592,
+          "ppi": 254
+        }
+      ],
+      "source": "https://www.gsmarena.com/honor_600_smart_5g-14738.php"
+    },
+    {
+      "id": "honor_500_smart",
+      "brand": "荣耀",
+      "model": "Honor 500 Smart",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.75,
+          "width": 720,
+          "height": 1600,
+          "ppi": 260
+        }
+      ],
+      "source": "https://www.gsmarena.com/honor_500_smart_5g-14689.php"
+    },
+    {
+      "id": "honor_600_pro",
+      "brand": "荣耀",
+      "model": "Honor 600 Pro",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.57,
+          "width": 1264,
+          "height": 2728,
+          "ppi": 458
+        }
+      ],
+      "source": "https://www.gsmarena.com/honor_600_pro_5g-14604.php"
+    },
+    {
+      "id": "honor_600",
+      "brand": "荣耀",
+      "model": "Honor 600",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.57,
+          "width": 1264,
+          "height": 2728,
+          "ppi": 458
+        }
+      ],
+      "source": "https://www.gsmarena.com/honor_600_5g-14605.php"
+    },
+    {
+      "id": "honor_pad_20",
+      "brand": "荣耀",
+      "model": "Honor Pad 20",
+      "year": 2026,
+      "kind": "tablet",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 12.1,
+          "width": 3000,
+          "height": 1872,
+          "ppi": 292
+        }
+      ],
+      "source": "https://www.gsmarena.com/honor_pad_20-14663.php"
+    },
+    {
+      "id": "honor_magicpad_3_pro_12_3",
+      "brand": "荣耀",
+      "model": "Honor MagicPad 3 Pro 12.3",
+      "year": 2026,
+      "kind": "tablet",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 12.3,
+          "width": 3000,
+          "height": 1920,
+          "ppi": 290
+        }
+      ],
+      "source": "https://www.gsmarena.com/honor_magicpad_3_pro_12_3-14629.php"
+    },
+    {
+      "id": "honor_magic_v6",
+      "brand": "荣耀",
+      "model": "Honor Magic V6",
+      "year": 2026,
+      "kind": "foldable",
+      "screens": [
+        {
+          "label": "内屏",
+          "inches": 7.95,
+          "width": 2172,
+          "height": 2352,
+          "ppi": 403
+        },
+        {
+          "label": "外屏",
+          "inches": 6.52,
+          "width": 1080,
+          "height": 2420,
+          "ppi": 406
+        }
+      ],
+      "source": "https://www.gsmarena.com/honor_magic_v6_5g-14518.php"
+    },
+    {
+      "id": "honor_magic8_rsr_porsche_design",
+      "brand": "荣耀",
+      "model": "Honor Magic8 RSR Porsche Design",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.71,
+          "width": 1256,
+          "height": 2808,
+          "ppi": 458
+        }
+      ],
+      "source": "https://www.gsmarena.com/honor_magic8_rsr_porsche_design_5g-14429.php"
+    },
+    {
+      "id": "honor_pad_10_pro",
+      "brand": "荣耀",
+      "model": "Honor Pad 10 Pro",
+      "year": 2026,
+      "kind": "tablet",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 11.5,
+          "width": 2800,
+          "height": 1840,
+          "ppi": 291
+        }
+      ],
+      "source": "https://www.gsmarena.com/honor_pad_10_pro-14590.php"
+    },
+    {
+      "id": "honor_magic8_pro_air",
+      "brand": "荣耀",
+      "model": "Honor Magic8 Pro Air",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.31,
+          "width": 1216,
+          "height": 2640,
+          "ppi": 461
+        }
+      ],
+      "source": "https://www.gsmarena.com/honor_magic8_pro_air_5g-14405.php"
+    },
+    {
+      "id": "honor_500",
+      "brand": "荣耀",
+      "model": "Honor 500",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.55,
+          "width": 1264,
+          "height": 2736,
+          "ppi": 460
+        }
+      ],
+      "source": "https://www.gsmarena.com/honor_500_5g-14296.php"
+    },
+    {
+      "id": "honor_magic8_pro",
+      "brand": "荣耀",
+      "model": "Honor Magic8 Pro",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.71,
+          "width": 1256,
+          "height": 2808,
+          "ppi": 458
+        }
+      ],
+      "source": "https://www.gsmarena.com/honor_magic8_pro_5g-14231.php"
+    },
+    {
+      "id": "honor_magic8",
+      "brand": "荣耀",
+      "model": "Honor Magic8",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.58,
+          "width": 1256,
+          "height": 2760,
+          "ppi": 461
+        }
+      ],
+      "source": "https://www.gsmarena.com/honor_magic8_5g-14232.php"
+    },
+    {
+      "id": "honor_400_smart_4g",
+      "brand": "荣耀",
+      "model": "Honor 400 Smart 4G",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.77,
+          "width": 720,
+          "height": 1610,
+          "ppi": 261
+        }
+      ],
+      "source": "https://www.gsmarena.com/honor_400_smart-14142.php"
+    },
+    {
+      "id": "honor_400_smart",
+      "brand": "荣耀",
+      "model": "Honor 400 Smart",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.77,
+          "width": 720,
+          "height": 1610,
+          "ppi": 261
+        }
+      ],
+      "source": "https://www.gsmarena.com/honor_400_smart_5g-14054.php"
+    },
+    {
+      "id": "honor_magic_v5",
+      "brand": "荣耀",
+      "model": "Honor Magic V5",
+      "year": 2025,
+      "kind": "foldable",
+      "screens": [
+        {
+          "label": "内屏",
+          "inches": 7.95,
+          "width": 2172,
+          "height": 2352,
+          "ppi": 403
+        },
+        {
+          "label": "外屏",
+          "inches": 6.43,
+          "width": 1060,
+          "height": 2376,
+          "ppi": 404
+        }
+      ],
+      "source": "https://www.gsmarena.com/honor_magic_v5-13982.php"
+    },
+    {
+      "id": "honor_400_pro",
+      "brand": "荣耀",
+      "model": "Honor 400 Pro",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.7,
+          "width": 1280,
+          "height": 2800,
+          "ppi": 460
+        }
+      ],
+      "source": "https://www.gsmarena.com/honor_400_pro_5g-13798.php"
+    },
+    {
+      "id": "oppo_pad_6_f",
+      "brand": "OPPO",
+      "model": "Oppo Pad 6 F",
+      "year": 2026,
+      "kind": "tablet",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 12.6,
+          "width": 2400,
+          "height": 1600,
+          "ppi": 229
+        }
+      ],
+      "source": "https://www.gsmarena.com/oppo_pad_6_f-15114.php"
+    },
+    {
+      "id": "oppo_pad_air6",
+      "brand": "OPPO",
+      "model": "Oppo Pad Air6",
+      "year": 2026,
+      "kind": "tablet",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 12.1,
+          "width": 2800,
+          "height": 1980,
+          "ppi": 283
+        }
+      ],
+      "source": "https://www.gsmarena.com/oppo_pad_air6-15072.php"
+    },
+    {
+      "id": "oppo_find_x10_pro_max",
+      "brand": "OPPO",
+      "model": "Oppo Find X10 Pro Max",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.78,
+          "width": 1272,
+          "height": 2772,
+          "ppi": 450
+        }
+      ],
+      "source": "https://www.gsmarena.com/oppo_find_x10_pro_max-14939.php"
+    },
+    {
+      "id": "oppo_find_x10",
+      "brand": "OPPO",
+      "model": "Oppo Find X10",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.59,
+          "width": 1272,
+          "height": 2772,
+          "ppi": 462
+        }
+      ],
+      "source": "https://www.gsmarena.com/oppo_find_x10-14953.php"
+    },
+    {
+      "id": "oppo_find_x10_e",
+      "brand": "OPPO",
+      "model": "Oppo Find X10 E",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.59,
+          "width": 1256,
+          "height": 2760,
+          "ppi": 460
+        }
+      ],
+      "source": "https://www.gsmarena.com/oppo_find_x10_e-14954.php"
+    },
+    {
+      "id": "oppo_reno16_pro",
+      "brand": "OPPO",
+      "model": "Oppo Reno16 Pro",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.32,
+          "width": 1216,
+          "height": 2640,
+          "ppi": 460
+        }
+      ],
+      "source": "https://www.gsmarena.com/oppo_reno16_pro_5g-14746.php"
+    },
+    {
+      "id": "oppo_reno16",
+      "brand": "OPPO",
+      "model": "Oppo Reno16",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.32,
+          "width": 1216,
+          "height": 2640,
+          "ppi": 460
+        }
+      ],
+      "source": "https://www.gsmarena.com/oppo_reno16_5g-14747.php"
+    },
+    {
+      "id": "oppo_reno16_fs",
+      "brand": "OPPO",
+      "model": "Oppo Reno16 FS",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.57,
+          "width": 1080,
+          "height": 2372,
+          "ppi": 397
+        }
+      ],
+      "source": "https://www.gsmarena.com/oppo_reno16_fs_5g-14752.php"
+    },
+    {
+      "id": "oppo_reno16_f",
+      "brand": "OPPO",
+      "model": "Oppo Reno16 F",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.57,
+          "width": 1080,
+          "height": 2372,
+          "ppi": 397
+        }
+      ],
+      "source": "https://www.gsmarena.com/oppo_reno16_f_5g-14751.php"
+    },
+    {
+      "id": "oppo_pad_6",
+      "brand": "OPPO",
+      "model": "Oppo Pad 6",
+      "year": 2026,
+      "kind": "tablet",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 12.1,
+          "width": 3000,
+          "height": 2120,
+          "ppi": 304
+        }
+      ],
+      "source": "https://www.gsmarena.com/oppo_pad_6-14690.php"
+    },
+    {
+      "id": "oppo_find_x9_ultra",
+      "brand": "OPPO",
+      "model": "Oppo Find X9 Ultra",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.82,
+          "width": 1440,
+          "height": 3168,
+          "ppi": 510
+        }
+      ],
+      "source": "https://www.gsmarena.com/oppo_find_x9_ultra_5g-14548.php"
+    },
+    {
+      "id": "oppo_pad_5_pro",
+      "brand": "OPPO",
+      "model": "Oppo Pad 5 Pro",
+      "year": 2026,
+      "kind": "tablet",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 13.2,
+          "width": 3392,
+          "height": 2400,
+          "ppi": 315
+        }
+      ],
+      "source": "https://www.gsmarena.com/oppo_pad_5_pro-14621.php"
+    },
+    {
+      "id": "oppo_pad_mini",
+      "brand": "OPPO",
+      "model": "Oppo Pad Mini",
+      "year": 2026,
+      "kind": "tablet",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 8.8,
+          "width": 2520,
+          "height": 1680,
+          "ppi": 344
+        }
+      ],
+      "source": "https://www.gsmarena.com/oppo_pad_mini-14624.php"
+    },
+    {
+      "id": "oppo_find_n6",
+      "brand": "OPPO",
+      "model": "Oppo Find N6",
+      "year": 2026,
+      "kind": "foldable",
+      "screens": [
+        {
+          "label": "内屏",
+          "inches": 8.12,
+          "width": 2248,
+          "height": 2480,
+          "ppi": 412
+        },
+        {
+          "label": "外屏",
+          "inches": 6.62,
+          "width": 1140,
+          "height": 2616,
+          "ppi": 431
+        }
+      ],
+      "source": "https://www.gsmarena.com/oppo_find_n6_5g-14389.php"
+    },
+    {
+      "id": "oppo_reno15_fs",
+      "brand": "OPPO",
+      "model": "Oppo Reno15 FS",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.57,
+          "width": 1080,
+          "height": 2372,
+          "ppi": 397
+        }
+      ],
+      "source": "https://www.gsmarena.com/oppo_reno15_fs_5g-14373.php"
+    },
+    {
+      "id": "oppo_reno15_pro_max",
+      "brand": "OPPO",
+      "model": "Oppo Reno15 Pro Max",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.78,
+          "width": 1272,
+          "height": 2772,
+          "ppi": 450
+        }
+      ],
+      "source": "https://www.gsmarena.com/oppo_reno15_pro_max_5g-14220.php"
+    },
+    {
+      "id": "oppo_reno15_f",
+      "brand": "OPPO",
+      "model": "Oppo Reno15 F",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.57,
+          "width": 1080,
+          "height": 2372,
+          "ppi": 397
+        }
+      ],
+      "source": "https://www.gsmarena.com/oppo_reno15_f_5g-14396.php"
+    },
+    {
+      "id": "oppo_pad_5_matte_display",
+      "brand": "OPPO",
+      "model": "Oppo Pad 5 Matte Display",
+      "year": 2025,
+      "kind": "tablet",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 12.1,
+          "width": 2800,
+          "height": 1980,
+          "ppi": 283
+        }
+      ],
+      "source": "https://www.gsmarena.com/oppo_pad_air5-14382.php"
+    },
+    {
+      "id": "oppo_reno15_china",
+      "brand": "OPPO",
+      "model": "Oppo Reno15 (China)",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.32,
+          "width": 1216,
+          "height": 2640,
+          "ppi": 460
+        }
+      ],
+      "source": "https://www.gsmarena.com/oppo_reno15_5g-14288.php"
+    },
+    {
+      "id": "oppo_find_x9_pro",
+      "brand": "OPPO",
+      "model": "Oppo Find X9 Pro",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.78,
+          "width": 1272,
+          "height": 2772,
+          "ppi": 450
+        }
+      ],
+      "source": "https://www.gsmarena.com/oppo_find_x9_pro-14094.php"
+    },
+    {
+      "id": "oppo_find_x9",
+      "brand": "OPPO",
+      "model": "Oppo Find X9",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.59,
+          "width": 1256,
+          "height": 2760,
+          "ppi": 460
+        }
+      ],
+      "source": "https://www.gsmarena.com/oppo_find_x9_5g-14235.php"
+    },
+    {
+      "id": "oppo_pad_5_china",
+      "brand": "OPPO",
+      "model": "Oppo Pad 5 (China)",
+      "year": 2025,
+      "kind": "tablet",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 12.1,
+          "width": 3000,
+          "height": 2120,
+          "ppi": 304
+        }
+      ],
+      "source": "https://www.gsmarena.com/oppo_pad_5-14236.php"
+    },
+    {
+      "id": "oppo_reno14_f",
+      "brand": "OPPO",
+      "model": "Oppo Reno14 F",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.57,
+          "width": 1080,
+          "height": 2372,
+          "ppi": 397
+        }
+      ],
+      "source": "https://www.gsmarena.com/oppo_reno14_f_5g-13977.php"
+    },
+    {
+      "id": "oppo_reno14_pro",
+      "brand": "OPPO",
+      "model": "Oppo Reno14 Pro",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.83,
+          "width": 1272,
+          "height": 2800,
+          "ppi": 450
+        }
+      ],
+      "source": "https://www.gsmarena.com/oppo_reno14_pro_5g-13865.php"
+    },
+    {
+      "id": "oppo_reno14",
+      "brand": "OPPO",
+      "model": "Oppo Reno14",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.59,
+          "width": 1256,
+          "height": 2760,
+          "ppi": 460
+        }
+      ],
+      "source": "https://www.gsmarena.com/oppo_reno14_5g-13866.php"
+    },
+    {
+      "id": "oppo_pad_se",
+      "brand": "OPPO",
+      "model": "Oppo Pad SE",
+      "year": 2025,
+      "kind": "tablet",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 11,
+          "width": 1920,
+          "height": 1200,
+          "ppi": 206
+        }
+      ],
+      "source": "https://www.gsmarena.com/oppo_pad_se-13867.php"
+    },
+    {
+      "id": "oppo_find_x8_ultra",
+      "brand": "OPPO",
+      "model": "Oppo Find X8 Ultra",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.82,
+          "width": 1440,
+          "height": 3168,
+          "ppi": 510
+        }
+      ],
+      "source": "https://www.gsmarena.com/oppo_find_x8_ultra-13753.php"
+    },
+    {
+      "id": "oppo_pad_4_pro",
+      "brand": "OPPO",
+      "model": "Oppo Pad 4 Pro",
+      "year": 2025,
+      "kind": "tablet",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 13.2,
+          "width": 3392,
+          "height": 2400,
+          "ppi": 315
+        }
+      ],
+      "source": "https://www.gsmarena.com/oppo_pad_4_pro-13786.php"
+    },
+    {
+      "id": "oneplus_ace_7_pro",
+      "brand": "一加",
+      "model": "OnePlus Ace 7 Pro",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.78,
+          "width": 1272,
+          "height": 2772,
+          "ppi": 450
+        }
+      ],
+      "source": "https://www.gsmarena.com/oneplus_ace_7_pro_5g-15045.php"
+    },
+    {
+      "id": "oneplus_ace_7",
+      "brand": "一加",
+      "model": "OnePlus Ace 7",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.78,
+          "width": 1272,
+          "height": 2772,
+          "ppi": 450
+        }
+      ],
+      "source": "https://www.gsmarena.com/oneplus_ace_7_5g-14672.php"
+    },
+    {
+      "id": "oneplus_16",
+      "brand": "一加",
+      "model": "OnePlus 16",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.78,
+          "width": 1272,
+          "height": 2772,
+          "ppi": 450
+        }
+      ],
+      "source": "https://www.gsmarena.com/oneplus_16_5g-14974.php"
+    },
+    {
+      "id": "oneplus_ace_6_ultra",
+      "brand": "一加",
+      "model": "OnePlus Ace 6 Ultra",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.78,
+          "width": 1272,
+          "height": 2772,
+          "ppi": 450
+        }
+      ],
+      "source": "https://www.gsmarena.com/oneplus_ace_6_ultra_5g-14637.php"
+    },
+    {
+      "id": "oneplus_pad_4",
+      "brand": "一加",
+      "model": "OnePlus Pad 4",
+      "year": 2026,
+      "kind": "tablet",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 13.2,
+          "width": 3392,
+          "height": 2400,
+          "ppi": 315
+        }
+      ],
+      "source": "https://www.gsmarena.com/oneplus_pad_4-14630.php"
+    },
+    {
+      "id": "oneplus_15",
+      "brand": "一加",
+      "model": "OnePlus 15",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.78,
+          "width": 1272,
+          "height": 2772,
+          "ppi": 450
+        }
+      ],
+      "source": "https://www.gsmarena.com/oneplus_15_5g-14206.php"
+    },
+    {
+      "id": "oneplus_ace_6",
+      "brand": "一加",
+      "model": "OnePlus Ace 6",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.83,
+          "width": 1272,
+          "height": 2800,
+          "ppi": 450
+        }
+      ],
+      "source": "https://www.gsmarena.com/oneplus_ace_6_5g-14259.php"
+    },
+    {
+      "id": "oneplus_ace_5_ultra",
+      "brand": "一加",
+      "model": "OnePlus Ace 5 Ultra",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.83,
+          "width": 1272,
+          "height": 2800,
+          "ppi": 450
+        }
+      ],
+      "source": "https://www.gsmarena.com/oneplus_ace_5_ultra_5g-13891.php"
+    },
+    {
+      "id": "oneplus_ace_5_racing",
+      "brand": "一加",
+      "model": "OnePlus Ace 5 Racing",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.77,
+          "width": 1080,
+          "height": 2392,
+          "ppi": 387
+        }
+      ],
+      "source": "https://www.gsmarena.com/oneplus_ace_5_racing_5g-13892.php"
+    },
+    {
+      "id": "oneplus_pad_2_pro",
+      "brand": "一加",
+      "model": "OnePlus Pad 2 Pro",
+      "year": 2025,
+      "kind": "tablet",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 13.2,
+          "width": 3392,
+          "height": 2400,
+          "ppi": 315
+        }
+      ],
+      "source": "https://www.gsmarena.com/oneplus_pad_2_pro-13860.php"
+    },
+    {
+      "id": "oneplus_ace_5_pro",
+      "brand": "一加",
+      "model": "OnePlus Ace 5 Pro",
+      "year": 2024,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.78,
+          "width": 1264,
+          "height": 2780,
+          "ppi": 450
+        }
+      ],
+      "source": "https://www.gsmarena.com/oneplus_ace_5_pro-13591.php"
+    },
+    {
+      "id": "oneplus_ace_5",
+      "brand": "一加",
+      "model": "OnePlus Ace 5",
+      "year": 2024,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.78,
+          "width": 1264,
+          "height": 2780,
+          "ppi": 450
+        }
+      ],
+      "source": "https://www.gsmarena.com/oneplus_ace_5-13592.php"
+    },
+    {
+      "id": "oneplus_pad_3_china",
+      "brand": "一加",
+      "model": "OnePlus Pad 3 (China)",
+      "year": 2024,
+      "kind": "tablet",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 11.61,
+          "width": 2800,
+          "height": 2000,
+          "ppi": 296
+        }
+      ],
+      "source": "https://www.gsmarena.com/oneplus_pad_3-13593.php"
+    },
+    {
+      "id": "oneplus_13",
+      "brand": "一加",
+      "model": "OnePlus 13",
+      "year": 2024,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.82,
+          "width": 1440,
+          "height": 3168,
+          "ppi": 510
+        }
+      ],
+      "source": "https://www.gsmarena.com/oneplus_13-13477.php"
+    },
+    {
+      "id": "oneplus_pad_2",
+      "brand": "一加",
+      "model": "OnePlus Pad 2",
+      "year": 2024,
+      "kind": "tablet",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 12.1,
+          "width": 3000,
+          "height": 2120,
+          "ppi": 304
+        }
+      ],
+      "source": "https://www.gsmarena.com/oneplus_pad_2-13210.php"
+    },
+    {
+      "id": "oneplus_ace_3_pro",
+      "brand": "一加",
+      "model": "OnePlus Ace 3 Pro",
+      "year": 2024,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.78,
+          "width": 1264,
+          "height": 2780,
+          "ppi": 450
+        }
+      ],
+      "source": "https://www.gsmarena.com/oneplus_ace_3_pro-13179.php"
+    },
+    {
+      "id": "oneplus_pad_pro",
+      "brand": "一加",
+      "model": "OnePlus Pad Pro",
+      "year": 2024,
+      "kind": "tablet",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 12.1,
+          "width": 3000,
+          "height": 2120,
+          "ppi": 304
+        }
+      ],
+      "source": "https://www.gsmarena.com/oneplus_pad_pro-13180.php"
+    },
+    {
+      "id": "oneplus_12",
+      "brand": "一加",
+      "model": "OnePlus 12",
+      "year": 2023,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.82,
+          "width": 1440,
+          "height": 3168,
+          "ppi": 510
+        }
+      ],
+      "source": "https://www.gsmarena.com/oneplus_12-12725.php"
+    },
+    {
+      "id": "oneplus_ace_3",
+      "brand": "一加",
+      "model": "OnePlus Ace 3",
+      "year": 2024,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.78,
+          "width": 1264,
+          "height": 2780,
+          "ppi": 450
+        }
+      ],
+      "source": "https://www.gsmarena.com/oneplus_ace_3-12775.php"
+    },
+    {
+      "id": "oneplus_ace_2_pro",
+      "brand": "一加",
+      "model": "OnePlus Ace 2 Pro",
+      "year": 2023,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.74,
+          "width": 1240,
+          "height": 2772,
+          "ppi": 451
+        }
+      ],
+      "source": "https://www.gsmarena.com/oneplus_ace_2_pro-12473.php"
+    },
+    {
+      "id": "oneplus_pad",
+      "brand": "一加",
+      "model": "OnePlus Pad",
+      "year": 2023,
+      "kind": "tablet",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 11.61,
+          "width": 2800,
+          "height": 2000,
+          "ppi": 296
+        }
+      ],
+      "source": "https://www.gsmarena.com/oneplus_pad-12112.php"
+    },
+    {
+      "id": "oneplus_ace_2",
+      "brand": "一加",
+      "model": "OnePlus Ace 2",
+      "year": 2023,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.74,
+          "width": 1240,
+          "height": 2772,
+          "ppi": 451
+        }
+      ],
+      "source": "https://www.gsmarena.com/oneplus_ace_2-12103.php"
+    },
+    {
+      "id": "oneplus_11",
+      "brand": "一加",
+      "model": "OnePlus 11",
+      "year": 2023,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.7,
+          "width": 1440,
+          "height": 3216,
+          "ppi": 525
+        }
+      ],
+      "source": "https://www.gsmarena.com/oneplus_11-11893.php"
+    },
+    {
+      "id": "realme_16_pro",
+      "brand": "realme",
+      "model": "Realme 16 Pro",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.78,
+          "width": 1272,
+          "height": 2772,
+          "ppi": 450
+        }
+      ],
+      "source": "https://www.gsmarena.com/realme_16_pro_5g-14400.php"
+    },
+    {
+      "id": "realme_15_pro",
+      "brand": "realme",
+      "model": "Realme 15 Pro",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.8,
+          "width": 1280,
+          "height": 2800,
+          "ppi": 453
+        }
+      ],
+      "source": "https://www.gsmarena.com/realme_15_pro_5g-14017.php"
+    },
+    {
+      "id": "realme_gt_7",
+      "brand": "realme",
+      "model": "Realme GT 7",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.78,
+          "width": 1264,
+          "height": 2780,
+          "ppi": 450
+        }
+      ],
+      "source": "https://www.gsmarena.com/realme_gt_7_5g-13863.php"
+    },
+    {
+      "id": "realme_gt7_china",
+      "brand": "realme",
+      "model": "Realme GT7 (China)",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.8,
+          "width": 1280,
+          "height": 2800,
+          "ppi": 453
+        }
+      ],
+      "source": "https://www.gsmarena.com/realme_gt7_5g-13788.php"
+    },
+    {
+      "id": "realme_gt7_pro_racing",
+      "brand": "realme",
+      "model": "Realme GT7 Pro Racing",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.78,
+          "width": 1264,
+          "height": 2780,
+          "ppi": 450
+        }
+      ],
+      "source": "https://www.gsmarena.com/realme_gt7_pro_racing-13664.php"
+    },
+    {
+      "id": "realme_14_pro",
+      "brand": "realme",
+      "model": "Realme 14 Pro",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.77,
+          "width": 1080,
+          "height": 2392,
+          "ppi": 388
+        }
+      ],
+      "source": "https://www.gsmarena.com/realme_14_pro-13586.php"
+    },
+    {
+      "id": "realme_13_pro",
+      "brand": "realme",
+      "model": "Realme 13 Pro",
+      "year": 2024,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.7,
+          "width": 1080,
+          "height": 2412,
+          "ppi": 394
+        }
+      ],
+      "source": "https://www.gsmarena.com/realme_13_pro-13240.php"
+    },
+    {
+      "id": "realme_gt_6",
+      "brand": "realme",
+      "model": "Realme GT 6",
+      "year": 2024,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.78,
+          "width": 1264,
+          "height": 2780,
+          "ppi": 450
+        }
+      ],
+      "source": "https://www.gsmarena.com/realme_gt_6-13103.php"
+    },
+    {
+      "id": "vivo_s2_fe",
+      "brand": "vivo",
+      "model": "vivo S2 FE",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.83,
+          "width": 1260,
+          "height": 2800,
+          "ppi": 450
+        }
+      ],
+      "source": "https://www.gsmarena.com/vivo_s2_fe_5g-14962.php"
+    },
+    {
+      "id": "iqoo_iqoo_16",
+      "brand": "iQOO",
+      "model": "iQOO 16",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.85,
+          "width": 1440,
+          "height": 3168,
+          "ppi": 508
+        }
+      ],
+      "source": "https://www.gsmarena.com/vivo_iqoo_16_5g-14976.php"
+    },
+    {
+      "id": "vivo_x500_pro_max",
+      "brand": "vivo",
+      "model": "vivo X500 Pro Max",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.85,
+          "width": 1440,
+          "height": 3168,
+          "ppi": 507
+        }
+      ],
+      "source": "https://www.gsmarena.com/vivo_x500_pro_max_5g-14782.php"
+    },
+    {
+      "id": "vivo_x500_pro",
+      "brand": "vivo",
+      "model": "vivo X500 Pro",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.36,
+          "width": 1216,
+          "height": 2660,
+          "ppi": 459
+        }
+      ],
+      "source": "https://www.gsmarena.com/vivo_x500_pro_5g-14950.php"
+    },
+    {
+      "id": "vivo_x500",
+      "brand": "vivo",
+      "model": "vivo X500",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.59,
+          "width": 1260,
+          "height": 2750,
+          "ppi": 459
+        }
+      ],
+      "source": "https://www.gsmarena.com/vivo_x500_5g-14951.php"
+    },
+    {
+      "id": "iqoo_iqoo_neo11_ultra",
+      "brand": "iQOO",
+      "model": "iQOO Neo11 Ultra",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.83,
+          "width": 1440,
+          "height": 3200,
+          "ppi": 514
+        }
+      ],
+      "source": "https://www.gsmarena.com/vivo_iqoo_neo11_ultra_5g-14878.php"
+    },
+    {
+      "id": "vivo_s2",
+      "brand": "vivo",
+      "model": "vivo S2",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.83,
+          "width": 1260,
+          "height": 2800,
+          "ppi": 449
+        }
+      ],
+      "source": "https://www.gsmarena.com/vivo_s2_5g-14839.php"
+    },
+    {
+      "id": "vivo_x300_e",
+      "brand": "vivo",
+      "model": "vivo X300 E",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.59,
+          "width": 1260,
+          "height": 2750,
+          "ppi": 459
+        }
+      ],
+      "source": "https://www.gsmarena.com/vivo_x300_e_5g-14826.php"
+    },
+    {
+      "id": "vivo_x_fold6",
+      "brand": "vivo",
+      "model": "vivo X Fold6",
+      "year": 2026,
+      "kind": "foldable",
+      "screens": [
+        {
+          "label": "内屏",
+          "inches": 8.02,
+          "width": 2312,
+          "height": 2504,
+          "ppi": 424
+        },
+        {
+          "label": "外屏",
+          "inches": 6.51,
+          "width": 1120,
+          "height": 2528,
+          "ppi": 424
+        }
+      ],
+      "source": "https://www.gsmarena.com/vivo_x_fold6_5g-14748.php"
+    },
+    {
+      "id": "vivo_s60",
+      "brand": "vivo",
+      "model": "vivo S60",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.59,
+          "width": 1260,
+          "height": 2750,
+          "ppi": 459
+        }
+      ],
+      "source": "https://www.gsmarena.com/vivo_s60_5g-14692.php"
+    },
+    {
+      "id": "iqoo_iqoo_z11",
+      "brand": "iQOO",
+      "model": "iQOO Z11",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.83,
+          "width": 1260,
+          "height": 2800,
+          "ppi": 450
+        }
+      ],
+      "source": "https://www.gsmarena.com/vivo_iqoo_z11_5g-14654.php"
+    },
+    {
+      "id": "vivo_x300_fe",
+      "brand": "vivo",
+      "model": "vivo X300 FE",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.31,
+          "width": 1216,
+          "height": 2640,
+          "ppi": 461
+        }
+      ],
+      "source": "https://www.gsmarena.com/vivo_x300_fe_5g-14491.php"
+    },
+    {
+      "id": "vivo_x300_ultra",
+      "brand": "vivo",
+      "model": "vivo X300 Ultra",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.82,
+          "width": 1440,
+          "height": 3168,
+          "ppi": 510
+        }
+      ],
+      "source": "https://www.gsmarena.com/vivo_x300_ultra_5g-14388.php"
+    },
+    {
+      "id": "vivo_pad6_pro",
+      "brand": "vivo",
+      "model": "vivo Pad6 Pro",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 13.2,
+          "width": 2512,
+          "height": 3840,
+          "ppi": 348
+        }
+      ],
+      "source": "https://www.gsmarena.com/vivo_pad6_pro-14569.php"
+    },
+    {
+      "id": "iqoo_iqoo_15_ultra",
+      "brand": "iQOO",
+      "model": "iQOO 15 Ultra",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.85,
+          "width": 1440,
+          "height": 3168,
+          "ppi": 508
+        }
+      ],
+      "source": "https://www.gsmarena.com/vivo_iqoo_15_ultra_5g-14445.php"
+    },
+    {
+      "id": "vivo_s50_pro_mini",
+      "brand": "vivo",
+      "model": "vivo S50 Pro mini",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.31,
+          "width": 1216,
+          "height": 2640,
+          "ppi": 461
+        }
+      ],
+      "source": "https://www.gsmarena.com/vivo_s50_pro_mini_5g-14356.php"
+    },
+    {
+      "id": "vivo_s50",
+      "brand": "vivo",
+      "model": "vivo S50",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.59,
+          "width": 1260,
+          "height": 2750,
+          "ppi": 459
+        }
+      ],
+      "source": "https://www.gsmarena.com/vivo_s50_5g-14353.php"
+    },
+    {
+      "id": "iqoo_iqoo_15",
+      "brand": "iQOO",
+      "model": "iQOO 15",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.85,
+          "width": 1440,
+          "height": 3168,
+          "ppi": 508
+        }
+      ],
+      "source": "https://www.gsmarena.com/vivo_iqoo_15_5g-14198.php"
+    },
+    {
+      "id": "vivo_x300_pro",
+      "brand": "vivo",
+      "model": "vivo X300 Pro",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.78,
+          "width": 1260,
+          "height": 2800,
+          "ppi": 452
+        }
+      ],
+      "source": "https://www.gsmarena.com/vivo_x300_pro_5g-14225.php"
+    },
+    {
+      "id": "vivo_x300",
+      "brand": "vivo",
+      "model": "vivo X300",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.31,
+          "width": 1216,
+          "height": 2640,
+          "ppi": 461
+        }
+      ],
+      "source": "https://www.gsmarena.com/vivo_x300_5g-14224.php"
+    },
+    {
+      "id": "vivo_x_fold5",
+      "brand": "vivo",
+      "model": "vivo X Fold5",
+      "year": 2025,
+      "kind": "foldable",
+      "screens": [
+        {
+          "label": "内屏",
+          "inches": 8.03,
+          "width": 2200,
+          "height": 2480,
+          "ppi": 413
+        },
+        {
+          "label": "外屏",
+          "inches": 6.53,
+          "width": 1172,
+          "height": 2748,
+          "ppi": 458
+        }
+      ],
+      "source": "https://www.gsmarena.com/vivo_x_fold5_5g-13858.php"
+    },
+    {
+      "id": "vivo_x200_fe",
+      "brand": "vivo",
+      "model": "vivo X200 FE",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.31,
+          "width": 1216,
+          "height": 2640,
+          "ppi": 461
+        }
+      ],
+      "source": "https://www.gsmarena.com/vivo_x200_fe_5g-13847.php"
+    },
+    {
+      "id": "samsung_galaxy_tab_s12_ultra",
+      "brand": "三星",
+      "model": "Galaxy Tab S12 Ultra",
+      "year": 2026,
+      "kind": "tablet",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 14.6,
+          "width": 2960,
+          "height": 1848,
+          "ppi": 239
+        }
+      ],
+      "source": "https://www.gsmarena.com/samsung_galaxy_tab_s12_ultra_5g-14811.php"
+    },
+    {
+      "id": "samsung_galaxy_a57",
+      "brand": "三星",
+      "model": "Galaxy A57",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.7,
+          "width": 1080,
+          "height": 2340,
+          "ppi": 385
+        }
+      ],
+      "source": "https://www.gsmarena.com/samsung_galaxy_a57_5g-14379.php"
+    },
+    {
+      "id": "samsung_galaxy_tab_s11_ultra",
+      "brand": "三星",
+      "model": "Galaxy Tab S11 Ultra",
+      "year": 2025,
+      "kind": "tablet",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 14.6,
+          "width": 2960,
+          "height": 1848,
+          "ppi": 239
+        }
+      ],
+      "source": "https://www.gsmarena.com/samsung_galaxy_tab_s11_ultra_5g-14057.php"
+    },
+    {
+      "id": "samsung_galaxy_tab_s11",
+      "brand": "三星",
+      "model": "Galaxy Tab S11",
+      "year": 2025,
+      "kind": "tablet",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 11,
+          "width": 2560,
+          "height": 1600,
+          "ppi": 274
+        }
+      ],
+      "source": "https://www.gsmarena.com/samsung_galaxy_tab_s11_5g-14058.php"
+    },
+    {
+      "id": "samsung_galaxy_z_fold7",
+      "brand": "三星",
+      "model": "Galaxy Z Fold7",
+      "year": 2025,
+      "kind": "foldable",
+      "screens": [
+        {
+          "label": "内屏",
+          "inches": 8,
+          "width": 1968,
+          "height": 2184,
+          "ppi": 368
+        },
+        {
+          "label": "外屏",
+          "inches": 6.5,
+          "width": 1080,
+          "height": 2520,
+          "ppi": 422
+        }
+      ],
+      "source": "https://www.gsmarena.com/samsung_galaxy_z_fold7-13826.php"
+    },
+    {
+      "id": "samsung_galaxy_z_flip7",
+      "brand": "三星",
+      "model": "Galaxy Z Flip7",
+      "year": 2025,
+      "kind": "foldable",
+      "screens": [
+        {
+          "label": "内屏",
+          "inches": 6.9,
+          "width": 1080,
+          "height": 2520,
+          "ppi": 397
+        },
+        {
+          "label": "外屏",
+          "inches": 4.1,
+          "width": 948,
+          "height": 1048,
+          "ppi": 345
+        }
+      ],
+      "source": "https://www.gsmarena.com/samsung_galaxy_z_flip7-13712.php"
+    },
+    {
+      "id": "samsung_galaxy_z_flip7_fe",
+      "brand": "三星",
+      "model": "Galaxy Z Flip7 FE",
+      "year": 2025,
+      "kind": "foldable",
+      "screens": [
+        {
+          "label": "内屏",
+          "inches": 6.7,
+          "width": 1080,
+          "height": 2640,
+          "ppi": 426
+        },
+        {
+          "label": "外屏",
+          "inches": 3.4,
+          "width": 720,
+          "height": 748,
+          "ppi": 306
+        }
+      ],
+      "source": "https://www.gsmarena.com/samsung_galaxy_z_flip7_fe_5g-13844.php"
+    },
+    {
+      "id": "samsung_galaxy_s25_edge",
+      "brand": "三星",
+      "model": "Galaxy S25 Edge",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.7,
+          "width": 1440,
+          "height": 3120,
+          "ppi": 513
+        }
+      ],
+      "source": "https://www.gsmarena.com/samsung_galaxy_s25_edge-13506.php"
+    },
+    {
+      "id": "samsung_galaxy_tab_s10_fe",
+      "brand": "三星",
+      "model": "Galaxy Tab S10 FE",
+      "year": 2025,
+      "kind": "tablet",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 10.9,
+          "width": 2304,
+          "height": 1440,
+          "ppi": 249
+        }
+      ],
+      "source": "https://www.gsmarena.com/samsung_galaxy_tab_s10_fe-13761.php"
+    },
+    {
+      "id": "samsung_galaxy_s25_ultra",
+      "brand": "三星",
+      "model": "Galaxy S25 Ultra",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.9,
+          "width": 1440,
+          "height": 3120,
+          "ppi": 498
+        }
+      ],
+      "source": "https://www.gsmarena.com/samsung_galaxy_s25_ultra-13322.php"
+    },
+    {
+      "id": "samsung_galaxy_s25",
+      "brand": "三星",
+      "model": "Galaxy S25",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.2,
+          "width": 1080,
+          "height": 2340,
+          "ppi": 416
+        }
+      ],
+      "source": "https://www.gsmarena.com/samsung_galaxy_s25-13610.php"
+    },
+    {
+      "id": "samsung_galaxy_s24_fe",
+      "brand": "三星",
+      "model": "Galaxy S24 FE",
+      "year": 2024,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.7,
+          "width": 1080,
+          "height": 2340,
+          "ppi": 385
+        }
+      ],
+      "source": "https://www.gsmarena.com/samsung_galaxy_s24_fe-13262.php"
+    },
+    {
+      "id": "samsung_galaxy_tab_s10_ultra",
+      "brand": "三星",
+      "model": "Galaxy Tab S10 Ultra",
+      "year": 2024,
+      "kind": "tablet",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 14.6,
+          "width": 2960,
+          "height": 1848,
+          "ppi": 239
+        }
+      ],
+      "source": "https://www.gsmarena.com/samsung_galaxy_tab_s10_ultra-13362.php"
+    },
+    {
+      "id": "samsung_galaxy_z_fold6",
+      "brand": "三星",
+      "model": "Galaxy Z Fold6",
+      "year": 2024,
+      "kind": "foldable",
+      "screens": [
+        {
+          "label": "内屏",
+          "inches": 7.6,
+          "width": 1856,
+          "height": 2160,
+          "ppi": 374
+        },
+        {
+          "label": "外屏",
+          "inches": 6.3,
+          "width": 968,
+          "height": 2376,
+          "ppi": 410
+        }
+      ],
+      "source": "https://www.gsmarena.com/samsung_galaxy_z_fold6-13147.php"
+    },
+    {
+      "id": "samsung_galaxy_z_flip6",
+      "brand": "三星",
+      "model": "Galaxy Z Flip6",
+      "year": 2024,
+      "kind": "foldable",
+      "screens": [
+        {
+          "label": "内屏",
+          "inches": 6.7,
+          "width": 1080,
+          "height": 2640,
+          "ppi": 426
+        },
+        {
+          "label": "外屏",
+          "inches": 3.4,
+          "width": 720,
+          "height": 748,
+          "ppi": 306
+        }
+      ],
+      "source": "https://www.gsmarena.com/samsung_galaxy_z_flip6-13192.php"
+    },
+    {
+      "id": "samsung_galaxy_a55",
+      "brand": "三星",
+      "model": "Galaxy A55",
+      "year": 2024,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.6,
+          "width": 1080,
+          "height": 2340,
+          "ppi": 390
+        }
+      ],
+      "source": "https://www.gsmarena.com/samsung_galaxy_a55-12824.php"
+    },
+    {
+      "id": "samsung_galaxy_s24_ultra",
+      "brand": "三星",
+      "model": "Galaxy S24 Ultra",
+      "year": 2024,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.8,
+          "width": 1440,
+          "height": 3120,
+          "ppi": 505
+        }
+      ],
+      "source": "https://www.gsmarena.com/samsung_galaxy_s24_ultra-12771.php"
+    },
+    {
+      "id": "samsung_galaxy_s24",
+      "brand": "三星",
+      "model": "Galaxy S24",
+      "year": 2024,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.2,
+          "width": 1080,
+          "height": 2340,
+          "ppi": 416
+        }
+      ],
+      "source": "https://www.gsmarena.com/samsung_galaxy_s24-12773.php"
+    },
+    {
+      "id": "nubia_nubia_z80_ultra",
+      "brand": "努比亚",
+      "model": "nubia Z80 Ultra",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.85,
+          "width": 1216,
+          "height": 2688,
+          "ppi": 431
+        }
+      ],
+      "source": "https://www.gsmarena.com/zte_nubia_z80_ultra_5g-14247.php"
+    },
+    {
+      "id": "nubia_nubia_z70s_ultra",
+      "brand": "努比亚",
+      "model": "nubia Z70S Ultra",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.85,
+          "width": 1216,
+          "height": 2688,
+          "ppi": 431
+        }
+      ],
+      "source": "https://www.gsmarena.com/zte_nubia_z70s_ultra_5g-13819.php"
+    },
+    {
+      "id": "nubia_nubia_z70_ultra",
+      "brand": "努比亚",
+      "model": "nubia Z70 Ultra",
+      "year": 2024,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.85,
+          "width": 1216,
+          "height": 2688,
+          "ppi": 431
+        }
+      ],
+      "source": "https://www.gsmarena.com/zte_nubia_z70_ultra-13508.php"
+    },
+    {
+      "id": "nubia_nubia_z60s_pro",
+      "brand": "努比亚",
+      "model": "nubia Z60S Pro",
+      "year": 2024,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.78,
+          "width": 1260,
+          "height": 2800,
+          "ppi": 452
+        }
+      ],
+      "source": "https://www.gsmarena.com/zte_nubia_z60s_pro-13226.php"
+    },
+    {
+      "id": "nubia_nubia_z60_ultra_leading",
+      "brand": "努比亚",
+      "model": "nubia Z60 Ultra Leading",
+      "year": 2024,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.8,
+          "width": 1116,
+          "height": 2480,
+          "ppi": 400
+        }
+      ],
+      "source": "https://www.gsmarena.com/zte_nubia_z60_ultra_leading-13198.php"
+    },
+    {
+      "id": "nubia_nubia_z60_ultra",
+      "brand": "努比亚",
+      "model": "nubia Z60 Ultra",
+      "year": 2023,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.8,
+          "width": 1116,
+          "height": 2480,
+          "ppi": 400
+        }
+      ],
+      "source": "https://www.gsmarena.com/zte_nubia_z60_ultra-12751.php"
+    },
+    {
+      "id": "nubia_nubia_z50s_pro",
+      "brand": "努比亚",
+      "model": "nubia Z50S Pro",
+      "year": 2023,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.8,
+          "width": 1260,
+          "height": 2800,
+          "ppi": 452
+        }
+      ],
+      "source": "https://www.gsmarena.com/zte_nubia_z50s_pro-12428.php"
+    },
+    {
+      "id": "nubia_nubia_z50_ultra",
+      "brand": "努比亚",
+      "model": "nubia Z50 Ultra",
+      "year": 2023,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.8,
+          "width": 1116,
+          "height": 2480,
+          "ppi": 400
+        }
+      ],
+      "source": "https://www.gsmarena.com/zte_nubia_z50_ultra-12157.php"
+    },
+    {
+      "id": "meizu_22",
+      "brand": "魅族",
+      "model": "Meizu 22",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.3,
+          "width": 1200,
+          "height": 2670,
+          "ppi": 465
+        }
+      ],
+      "source": "https://www.gsmarena.com/meizu_22_5g-14150.php"
+    },
+    {
+      "id": "meizu_21_note",
+      "brand": "魅族",
+      "model": "Meizu 21 Note",
+      "year": 2024,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.78,
+          "width": 1264,
+          "height": 2780,
+          "ppi": 450
+        }
+      ],
+      "source": "https://www.gsmarena.com/meizu_21_note-13007.php"
+    },
+    {
+      "id": "meizu_21_pro",
+      "brand": "魅族",
+      "model": "Meizu 21 Pro",
+      "year": 2024,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.79,
+          "width": 1368,
+          "height": 3192,
+          "ppi": 512
+        }
+      ],
+      "source": "https://www.gsmarena.com/meizu_21_pro-12805.php"
+    },
+    {
+      "id": "meizu_21",
+      "brand": "魅族",
+      "model": "Meizu 21",
+      "year": 2023,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.55,
+          "width": 1080,
+          "height": 2340,
+          "ppi": 393
+        }
+      ],
+      "source": "https://www.gsmarena.com/meizu_21-12719.php"
+    },
+    {
+      "id": "meizu_20_classic",
+      "brand": "魅族",
+      "model": "Meizu 20 Classic",
+      "year": 2023,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.55,
+          "width": 1080,
+          "height": 2400,
+          "ppi": 402
+        }
+      ],
+      "source": "https://www.gsmarena.com/meizu_20_classic-12630.php"
+    },
+    {
+      "id": "meizu_20_infinity",
+      "brand": "魅族",
+      "model": "Meizu 20 Infinity",
+      "year": 2023,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.79,
+          "width": 1368,
+          "height": 3192,
+          "ppi": 511
+        }
+      ],
+      "source": "https://www.gsmarena.com/meizu_20_infinity-12207.php"
+    },
+    {
+      "id": "meizu_20_pro",
+      "brand": "魅族",
+      "model": "Meizu 20 Pro",
+      "year": 2023,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.81,
+          "width": 1440,
+          "height": 3200,
+          "ppi": 515
+        }
+      ],
+      "source": "https://www.gsmarena.com/meizu_20_pro-12161.php"
+    },
+    {
+      "id": "meizu_20",
+      "brand": "魅族",
+      "model": "Meizu 20",
+      "year": 2023,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.55,
+          "width": 1080,
+          "height": 2400,
+          "ppi": 402
+        }
+      ],
+      "source": "https://www.gsmarena.com/meizu_20-12206.php"
+    },
+    {
+      "id": "lenovo_lenovo_yoga_tab_plus_gen_2",
+      "brand": "联想",
+      "model": "Lenovo Yoga Tab Plus Gen 2",
+      "year": 2026,
+      "kind": "tablet",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 13,
+          "width": 3840,
+          "height": 2560,
+          "ppi": 355
+        }
+      ],
+      "source": "https://www.gsmarena.com/lenovo_yoga_tab_plus_gen_2-15011.php"
+    },
+    {
+      "id": "lenovo_lenovo_legion_y700_ai",
+      "brand": "联想",
+      "model": "Lenovo Legion Y700 AI",
+      "year": 2026,
+      "kind": "tablet",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 8.4,
+          "width": 2560,
+          "height": 1600,
+          "ppi": 359
+        }
+      ],
+      "source": "https://www.gsmarena.com/lenovo_legion_y700_ai_5g-14904.php"
+    },
+    {
+      "id": "lenovo_lenovo_legion_y900_13",
+      "brand": "联想",
+      "model": "Lenovo Legion Y900 13",
+      "year": 2026,
+      "kind": "tablet",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 13,
+          "width": 3840,
+          "height": 2560,
+          "ppi": 355
+        }
+      ],
+      "source": "https://www.gsmarena.com/lenovo_legion_y900_13-14778.php"
+    },
+    {
+      "id": "lenovo_lenovo_legion_y900_11",
+      "brand": "联想",
+      "model": "Lenovo Legion Y900 11",
+      "year": 2026,
+      "kind": "tablet",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 11.1,
+          "width": 3840,
+          "height": 2560,
+          "ppi": 416
+        }
+      ],
+      "source": "https://www.gsmarena.com/lenovo_legion_y900_11-14779.php"
+    },
+    {
+      "id": "lenovo_lenovo_idea_tab_pro_gen_2",
+      "brand": "联想",
+      "model": "Lenovo Idea Tab Pro Gen 2",
+      "year": 2026,
+      "kind": "tablet",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 13,
+          "width": 3504,
+          "height": 2190,
+          "ppi": 318
+        }
+      ],
+      "source": "https://www.gsmarena.com/lenovo_idea_tab_pro_gen_2-14575.php"
+    },
+    {
+      "id": "lenovo_lenovo_idea_tab_pro",
+      "brand": "联想",
+      "model": "Lenovo Idea Tab Pro",
+      "year": 2025,
+      "kind": "tablet",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 12.7,
+          "width": 2944,
+          "height": 1840,
+          "ppi": 273
+        }
+      ],
+      "source": "https://www.gsmarena.com/lenovo_idea_tab_pro-13733.php"
+    },
+    {
+      "id": "lenovo_lenovo_yoga_tab_plus",
+      "brand": "联想",
+      "model": "Lenovo Yoga Tab Plus",
+      "year": 2025,
+      "kind": "tablet",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 12.7,
+          "width": 2944,
+          "height": 1840,
+          "ppi": 273
+        }
+      ],
+      "source": "https://www.gsmarena.com/lenovo_yoga_tab_plus-13666.php"
+    },
+    {
+      "id": "motorola_edge_70_neo",
+      "brand": "摩托罗拉",
+      "model": "Motorola Edge 70 Neo",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.8,
+          "width": 1272,
+          "height": 2772,
+          "ppi": 449
+        }
+      ],
+      "source": "https://www.gsmarena.com/motorola_edge_70_neo_5g-15040.php"
+    },
+    {
+      "id": "motorola_edge_70_plus",
+      "brand": "摩托罗拉",
+      "model": "Motorola Edge 70 Plus",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.78,
+          "width": 1272,
+          "height": 2772,
+          "ppi": 450
+        }
+      ],
+      "source": "https://www.gsmarena.com/motorola_edge_70_plus_5g-14920.php"
+    },
+    {
+      "id": "motorola_edge_70_max",
+      "brand": "摩托罗拉",
+      "model": "Motorola Edge 70 Max",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.82,
+          "width": 1440,
+          "height": 3168,
+          "ppi": 510
+        }
+      ],
+      "source": "https://www.gsmarena.com/motorola_edge_70_max_5g-14789.php"
+    },
+    {
+      "id": "motorola_edge_70_pro",
+      "brand": "摩托罗拉",
+      "model": "Motorola Edge 70 Pro",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.78,
+          "width": 1272,
+          "height": 2772,
+          "ppi": 450
+        }
+      ],
+      "source": "https://www.gsmarena.com/motorola_edge_70_pro_5g-14620.php"
+    },
+    {
+      "id": "motorola_edge_70_fusion",
+      "brand": "摩托罗拉",
+      "model": "Motorola Edge 70 Fusion",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.78,
+          "width": 1272,
+          "height": 2772,
+          "ppi": 450
+        }
+      ],
+      "source": "https://www.gsmarena.com/motorola_edge_70_fusion_5g-14432.php"
+    },
+    {
+      "id": "motorola_edge_60_neo",
+      "brand": "摩托罗拉",
+      "model": "Motorola Edge 60 Neo",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.36,
+          "width": 1200,
+          "height": 2670,
+          "ppi": 460
+        }
+      ],
+      "source": "https://www.gsmarena.com/motorola_edge_60_neo_5g-14124.php"
+    },
+    {
+      "id": "motorola_edge_60_pro",
+      "brand": "摩托罗拉",
+      "model": "Motorola Edge 60 Pro",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.7,
+          "width": 1220,
+          "height": 2712,
+          "ppi": 444
+        }
+      ],
+      "source": "https://www.gsmarena.com/motorola_edge_60_pro-13815.php"
+    },
+    {
+      "id": "motorola_edge_60",
+      "brand": "摩托罗拉",
+      "model": "Motorola Edge 60",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.67,
+          "width": 1220,
+          "height": 2712,
+          "ppi": 446
+        }
+      ],
+      "source": "https://www.gsmarena.com/motorola_edge_60-13779.php"
+    },
+    {
+      "id": "motorola_edge_60_stylus",
+      "brand": "摩托罗拉",
+      "model": "Motorola Edge 60 Stylus",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.7,
+          "width": 1220,
+          "height": 2712,
+          "ppi": 444
+        }
+      ],
+      "source": "https://www.gsmarena.com/motorola_edge_60_stylus_5g-13785.php"
+    },
+    {
+      "id": "motorola_edge_60_fusion",
+      "brand": "摩托罗拉",
+      "model": "Motorola Edge 60 Fusion",
+      "year": 2025,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.67,
+          "width": 1220,
+          "height": 2712,
+          "ppi": 446
+        }
+      ],
+      "source": "https://www.gsmarena.com/motorola_edge_60_fusion-13752.php"
+    },
+    {
+      "id": "motorola_edge_50_neo",
+      "brand": "摩托罗拉",
+      "model": "Motorola Edge 50 Neo",
+      "year": 2024,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.4,
+          "width": 1200,
+          "height": 2670,
+          "ppi": 460
+        }
+      ],
+      "source": "https://www.gsmarena.com/motorola_edge_50_neo-13224.php"
+    },
+    {
+      "id": "motorola_edge_50",
+      "brand": "摩托罗拉",
+      "model": "Motorola Edge 50",
+      "year": 2024,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.7,
+          "width": 1220,
+          "height": 2712,
+          "ppi": 446
+        }
+      ],
+      "source": "https://www.gsmarena.com/motorola_edge_50-13231.php"
+    },
+    {
+      "id": "motorola_edge_50_ultra",
+      "brand": "摩托罗拉",
+      "model": "Motorola Edge 50 Ultra",
+      "year": 2024,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.7,
+          "width": 1220,
+          "height": 2712,
+          "ppi": 446
+        }
+      ],
+      "source": "https://www.gsmarena.com/motorola_edge_50_ultra-12919.php"
+    },
+    {
+      "id": "motorola_edge_50_fusion",
+      "brand": "摩托罗拉",
+      "model": "Motorola Edge 50 Fusion",
+      "year": 2024,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.7,
+          "width": 1080,
+          "height": 2400,
+          "ppi": 393
+        }
+      ],
+      "source": "https://www.gsmarena.com/motorola_edge_50_fusion-12871.php"
+    },
+    {
+      "id": "motorola_edge_50_pro",
+      "brand": "摩托罗拉",
+      "model": "Motorola Edge 50 Pro",
+      "year": 2024,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.7,
+          "width": 1220,
+          "height": 2712,
+          "ppi": 446
+        }
+      ],
+      "source": "https://www.gsmarena.com/motorola_edge_50_pro-12909.php"
     }
   ]
 }
