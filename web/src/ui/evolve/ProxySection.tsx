@@ -1,8 +1,8 @@
-// 网络页「应用代理」区块：服务端出网统一走本地网关（127.0.0.1），网关再转给上游代理。
-// 模式：关闭 / 跟随系统代理 / 自定义上游 / 内置内核（订阅与节点见 ProxyKernelPanel）。上游不可达时网关拒绝转发（断网保护），不会回落直连。
-// 直连白名单之外的流量一律经上游；默认已直连本机、局域网与 tailnet，这里只编辑用户追加的条目。
+// 「网络 → 代理」页：服务端出网统一走本地网关（127.0.0.1），网关再转给上游代理。
+// 总开关关闭 = 全部直连，页面只剩开关；开启后选方式：跟随系统 / 自定义上游 / 内置内核（订阅与节点见 ProxyKernelPanel），各方式只显示自己的设置。
+// 上游不可达或网关起不来时一律失败，不会回落直连；直连只能经「直连列表」放行（默认已直连本机、局域网与 tailnet）。
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { ProxyMode, ProxySettings, ProxyStatus } from '@cosyee/shared';
+import { VIDEO_DIRECT_DOMAINS, type ProxyMode, type ProxySettings, type ProxyStatus } from '@cosyee/shared';
 import { api } from '../../core/api';
 import { startVisibleInterval } from '../../core/visibility';
 import { formatAbsoluteTime } from '../sidebar/formatTime';
@@ -14,12 +14,13 @@ import { Badge, Button, Chip, SegmentedControl, StatusDot, Switch, TextField, ty
 
 const POLL_MS = 15_000;
 
-const MODE_ITEMS: readonly SegmentedItem<ProxyMode>[] = [
-  { value: 'off', label: '关闭' },
+type OnMode = Exclude<ProxyMode, 'off'>;
+const MODE_ITEMS: readonly SegmentedItem<OnMode>[] = [
   { value: 'system', label: '跟随系统' },
-  { value: 'custom', label: '自定义' },
+  { value: 'custom', label: '自定义上游' },
   { value: 'kernel', label: '内置内核' },
 ];
+const VIDEO_SET = new Set(VIDEO_DIRECT_DOMAINS);
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -44,7 +45,7 @@ export function proxyBadge(st: ProxyStatus | null): { variant: 'neutral' | 'ok' 
   if (!st || st.mode === 'off') return { variant: 'neutral', text: '未启用' };
   if (st.gatewayError) return { variant: 'danger', text: '网关未启动 · 已阻断外网' };
   if (st.health.reachable === true) return { variant: 'ok', text: '已连通' };
-  if (st.health.reachable === false) return { variant: 'danger', text: '不可达 · 已断网' };
+  if (st.health.reachable === false) return { variant: 'danger', text: '上游不可达 · 已拦截外网' };
   return { variant: 'neutral', text: '检测中' };
 }
 
@@ -52,14 +53,16 @@ export interface ProxySectionProps {
   active: boolean;
   kick: number;
   onNotice: (msg: string) => void;
+  /** 泄露监控「优化」：把直连事件与自检结果交给新会话 */
+  onOptimize?: (text: string) => void;
 }
 
-export function ProxySection({ active, kick, onNotice }: ProxySectionProps) {
+export function ProxySection({ active, kick, onNotice, onOptimize }: ProxySectionProps) {
   const [settings, setSettings] = useState<ProxySettings | null>(null);
   const [status, setStatus] = useState<ProxyStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
   /** 选了「自定义」但还没填上游：先展开输入框，保存时一起提交 */
-  const [draftMode, setDraftMode] = useState<ProxyMode | null>(null);
+  const [draftMode, setDraftMode] = useState<OnMode | null>(null);
   const [urlDraft, setUrlDraft] = useState<string | null>(null);
   const [entryDraft, setEntryDraft] = useState('');
   const [busy, setBusy] = useState<string | null>(null);
@@ -113,7 +116,7 @@ export function ProxySection({ active, kick, onNotice }: ProxySectionProps) {
     }
   };
 
-  const pickMode = (m: ProxyMode) => {
+  const pickMode = (m: OnMode) => {
     if (!settings) return;
     if (m === 'custom' && !settings.customUrl) {
       setDraftMode('custom');
@@ -126,7 +129,16 @@ export function ProxySection({ active, kick, onNotice }: ProxySectionProps) {
       return;
     }
     setDraftMode(null);
-    void save('mode', { mode: m }, m === 'off' ? '已关闭应用代理，服务端出网恢复直连' : '已切换代理模式');
+    void save('mode', { mode: m }, '已切换代理方式');
+  };
+
+  /** 总开关：关 = mode off（保留 lastMode）；开 = 恢复上次方式，没有则跟随系统 */
+  const toggleMaster = (v: boolean) => {
+    if (!settings) return;
+    if (v) { pickMode(settings.lastMode ?? 'system'); return; }
+    if (settings.mode === 'off') { setDraftMode(null); setUrlDraft(null); return; }
+    setDraftMode(null);
+    void save('mode', { mode: 'off' }, '已关闭内置代理，所有请求直连');
   };
 
   const saveUrl = async () => {
@@ -170,197 +182,236 @@ export function ProxySection({ active, kick, onNotice }: ProxySectionProps) {
   if (!settings) {
     return (
       <section className="cz-evolve-sec cz-evolve-proxy">
-        <h3 className="cz-evolve-sec__title">应用代理</h3>
         <div className="cz-evolve-sec__empty">{error ? `读不到代理设置：${error}` : '读取中…'}</div>
       </section>
     );
   }
 
-  const mode = draftMode ?? settings.mode;
   const on = settings.mode !== 'off';
+  const shown = on || draftMode !== null;
+  const mode: OnMode = draftMode ?? (settings.mode === 'off' ? settings.lastMode ?? 'system' : settings.mode);
   const h = status?.health;
   const exit = status?.exit;
   const urlValue = urlDraft ?? settings.customUrl;
   const urlDirty = urlDraft !== null && urlDraft.trim() !== settings.customUrl;
   const entries = [
     ...settings.directCidrs.map((v) => ({ kind: 'cidr' as const, value: v })),
-    ...settings.directDomains.map((v) => ({ kind: 'domain' as const, value: v })),
+    ...settings.directDomains.filter((v) => !VIDEO_SET.has(v)).map((v) => ({ kind: 'domain' as const, value: v })),
   ];
+  const videoEntries = settings.directDomains.filter((v) => VIDEO_SET.has(v));
+  const blockedText = on && status
+    ? status.gatewayError
+      ? `网关未启动，已阻断全部外网：${status.gatewayError}`
+      : h?.reachable === false
+        ? '上游不可达，已拦截外网。直连列表里的地址不受影响。'
+        : null
+    : null;
+  const entryChip = (kind: 'cidr' | 'domain', value: string) => (
+    <Chip
+      key={`${kind}:${value}`}
+      size="sm"
+      className="cz-evolve-proxy__chip"
+      disabled={busy === 'entry'}
+      onRemove={() => removeEntry(kind, value)}
+      removeLabel={`删除 ${value}`}
+    >
+      {value}
+    </Chip>
+  );
 
   return (
     <section className="cz-evolve-sec cz-evolve-proxy">
-      <h3 className="cz-evolve-sec__title">
-        应用代理
-        <Badge variant={badge.variant}>{badge.text}</Badge>
-      </h3>
-      <div className="cz-evolve-proxy__card">
-        <div className="cz-evolve-proxy__modes">
-          <SegmentedControl
-            size="sm"
-            aria-label="代理模式"
-            items={MODE_ITEMS}
-            value={mode}
-            disabled={busy === 'mode' || busy === 'url'}
-            onChange={pickMode}
-          />
+      <div className="cz-evolve-proxy__master">
+        <div className="cz-evolve-proxy__master-text">
+          <div className="cz-evolve-proxy__master-title">
+            内置代理
+            {on && !blockedText && <Badge variant={badge.variant}>{badge.text}</Badge>}
+          </div>
+          <div className="cz-evolve-dim">
+            {shown
+              ? '会话、子进程、内置浏览器和服务端出网都经本机网关；代理不通就失败，不会直连。'
+              : '关闭后所有请求直连。'}
+          </div>
         </div>
+        <Switch
+          aria-label="内置代理"
+          checked={shown}
+          disabled={busy === 'mode' || busy === 'url'}
+          onCheckedChange={toggleMaster}
+        />
+      </div>
 
-        {mode === 'custom' && (
-          <div className="cz-evolve-proxy__row">
-            <TextField
-              ref={urlRef}
+      {shown && (
+        <>
+          <div className="cz-evolve-proxy__card">
+            <SegmentedControl
               size="sm"
-              className="cz-evolve-proxy__url"
-              aria-label="上游代理地址"
-              placeholder="http://127.0.0.1:7890 或 socks5://用户:密码@主机:1080"
-              spellCheck={false}
-              autoComplete="off"
-              value={urlValue}
-              onChange={(e) => setUrlDraft(e.target.value)}
-              onKeyDown={(e) => { if (e.key === 'Enter') void saveUrl(); }}
+              aria-label="代理方式"
+              items={MODE_ITEMS}
+              value={mode}
+              disabled={busy === 'mode' || busy === 'url'}
+              onChange={pickMode}
             />
-            <Button
-              size="sm"
-              variant={draftMode === 'custom' ? 'primary' : 'neutral'}
-              disabled={busy === 'url' || (!urlDirty && draftMode !== 'custom')}
-              onClick={() => void saveUrl()}
-            >
-              {draftMode === 'custom' ? '保存并启用' : '保存'}
-            </Button>
-            {draftMode === 'custom' && (
-              <Button size="sm" variant="ghost" onClick={() => { setDraftMode(null); setUrlDraft(null); }}>取消</Button>
+
+            {mode === 'system' && (
+              <div className="cz-evolve-net__hint">上游取系统代理设置，每 30 秒同步一次。</div>
+            )}
+
+            {mode === 'custom' && (
+              <>
+                <div className="cz-evolve-proxy__row">
+                  <TextField
+                    ref={urlRef}
+                    size="sm"
+                    className="cz-evolve-proxy__url"
+                    aria-label="上游代理地址"
+                    placeholder="http://127.0.0.1:7890 或 socks5://用户:密码@主机:1080"
+                    spellCheck={false}
+                    autoComplete="off"
+                    value={urlValue}
+                    onChange={(e) => setUrlDraft(e.target.value)}
+                    onKeyDown={(e) => { if (e.key === 'Enter') void saveUrl(); }}
+                  />
+                  <Button
+                    size="sm"
+                    variant={draftMode === 'custom' ? 'primary' : 'neutral'}
+                    disabled={busy === 'url' || (!urlDirty && draftMode !== 'custom')}
+                    onClick={() => void saveUrl()}
+                  >
+                    {draftMode === 'custom' ? '保存并启用' : '保存'}
+                  </Button>
+                  {draftMode === 'custom' && (
+                    <Button size="sm" variant="ghost" onClick={() => { setDraftMode(null); setUrlDraft(null); }}>取消</Button>
+                  )}
+                </div>
+                <div className="cz-evolve-net__hint">支持 http 与 socks5，可带用户名密码。</div>
+              </>
+            )}
+
+            {mode === 'kernel' && (
+              <ProxyKernelPanel
+                active={active}
+                pending={draftMode === 'kernel'}
+                onActivate={async () => {
+                  if (await save('mode', { mode: 'kernel' }, '已启用内置内核') && alive.current) setDraftMode(null);
+                }}
+                onCancel={() => setDraftMode(null)}
+                onChanged={() => {
+                  loadStatus();
+                  api.proxySettings().then((s) => { if (alive.current && isProxySettings(s)) setSettings(s); }, () => undefined);
+                }}
+                onNotice={onNotice}
+              />
+            )}
+
+            {on && draftMode === null && status && h && (
+              <dl className="cz-evolve-proxy__kv">
+                <dt>上游</dt>
+                <dd>
+                  <StatusDot tone={h.reachable === true ? 'ok' : h.reachable === false ? 'danger' : 'muted'} />
+                  <span className="cz-evolve-net__mono">{h.upstream ?? '未设置'}</span>
+                  {h.reachable === false && h.error && <span className="cz-evolve-proxy__err">{h.error}</span>}
+                  {h.reachable === true && h.httpOk === false && <span className="cz-evolve-proxy__err">TCP 通，HTTP 探测失败</span>}
+                </dd>
+                <dt>出口</dt>
+                <dd>
+                  {exit ? (
+                    <>
+                      <span className="cz-evolve-net__mono">{exit.ip}</span>
+                      {exit.country && <span className="cz-evolve-tag">{exit.country}</span>}
+                      {exit.timezone && <span className="cz-evolve-dim">{exit.timezone}</span>}
+                    </>
+                  ) : (
+                    <span className="cz-evolve-dim">{h.reachable === false ? '无法探测' : '尚未探测'}</span>
+                  )}
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className="cz-evolve-proxy__refresh"
+                    title={exit ? `上次探测 ${formatAbsoluteTime(exit.at)}（${exit.source}）` : undefined}
+                    disabled={busy === 'exit' || h.reachable === false} onClick={() => void refreshExit()}>
+                    {busy === 'exit' ? '探测中…' : '重新探测'}
+                  </Button>
+                </dd>
+                <dt>网关</dt>
+                <dd>
+                  <span className="cz-evolve-net__mono">{status.gatewayRunning ? `127.0.0.1:${status.gatewayPort}` : '未运行'}</span>
+                  <span className="cz-evolve-dim">· 直连列表放行 {status.directSockets} 条连接</span>
+                </dd>
+              </dl>
+            )}
+
+            {blockedText && (
+              <div className="cz-evolve-proxy__block" role="alert">
+                <Icon name="alert" size={14} />
+                <span>{blockedText}</span>
+              </div>
+            )}
+            {on && status?.portChanged && (
+              <div className="cz-evolve-proxy__warn" role="status">
+                <Icon name="alert" size={14} />
+                <span>原端口被占用，网关已改用 {status.gatewayPort}。重启服务与客户端后全部生效。</span>
+              </div>
+            )}
+            {on && status?.chromeNeedsRestart && (
+              <div className="cz-evolve-proxy__warn" role="status">
+                <Icon name="alert" size={14} />
+                <span>内置浏览器还在用旧的代理设置，重启服务与客户端后生效。</span>
+              </div>
             )}
           </div>
-        )}
 
-        {mode === 'kernel' && (
-          <ProxyKernelPanel
+          <div className="cz-evolve-proxy__opt">
+            <Switch
+              size="sm"
+              aria-label="浏览器保持中文"
+              checked={settings.keepChinese}
+              disabled={busy === 'zh'}
+              onCheckedChange={(v) => void save('zh', { keepChinese: v }, v ? '浏览器保持中文，只跟随出口时区' : '浏览器语言跟随出口地区')}
+            />
+            <span>浏览器保持中文</span>
+            <span className="cz-evolve-dim">关闭时，内置浏览器的语言与时区都跟随出口地区</span>
+          </div>
+
+          <h4 className="cz-evolve-proxy__sub">直连列表</h4>
+          <div className="cz-evolve-proxy__chips">
+            {entries.map((e) => entryChip(e.kind, e.value))}
+            <TextField
+              size="sm"
+              className="cz-evolve-proxy__add"
+              aria-label="添加直连条目"
+              placeholder="IP、网段或域名，回车添加"
+              spellCheck={false}
+              value={entryDraft}
+              disabled={busy === 'entry'}
+              onChange={(e) => setEntryDraft(e.target.value)}
+              onKeyDown={(e) => { if (e.key === 'Enter') void addEntry(); }}
+            />
+          </div>
+          {videoEntries.length > 0 && (
+            <div className="cz-evolve-proxy__preset">
+              <span className="cz-evolve-dim">预置 · 国内视频</span>
+              <div className="cz-evolve-proxy__chips">
+                {videoEntries.map((v) => entryChip('domain', v))}
+              </div>
+            </div>
+          )}
+          <div className="cz-evolve-net__hint">
+            只有列表里的地址会绕过代理直连；改动后重启服务与客户端生效。另已默认直连本机、局域网（10/8、172.16/12、192.168/16）、tailnet（100.64/10、.ts.net）与 .local。域名后缀同时匹配子域。
+          </div>
+
+          <ProxyMonitorPanel
             active={active}
-            pending={draftMode === 'kernel'}
-            onActivate={async () => {
-              if (await save('mode', { mode: 'kernel' }, '已启用内置内核') && alive.current) setDraftMode(null);
-            }}
-            onCancel={() => setDraftMode(null)}
-            onChanged={() => {
-              loadStatus();
-              api.proxySettings().then((s) => { if (alive.current && isProxySettings(s)) setSettings(s); }, () => undefined);
+            proxyOn={on}
+            enabled={settings.monitor.enabled}
+            onToggle={async (v) => {
+              await save('monitor', { monitor: { ...settings.monitor, enabled: v } }, v ? '已开启泄露监控' : '已关闭泄露监控');
             }}
             onNotice={onNotice}
+            onOptimize={onOptimize}
           />
-        )}
-
-        {on && status && h && (
-          <dl className="cz-evolve-proxy__kv">
-            <dt>上游</dt>
-            <dd>
-              <StatusDot tone={h.reachable === true ? 'ok' : h.reachable === false ? 'danger' : 'muted'} />
-              <span className="cz-evolve-net__mono">{h.upstream ?? '未设置'}</span>
-              {h.reachable === false && h.error && <span className="cz-evolve-proxy__err">{h.error}</span>}
-              {h.reachable === true && h.httpOk === false && <span className="cz-evolve-proxy__err">TCP 通，HTTP 探测失败</span>}
-            </dd>
-            <dt>出口</dt>
-            <dd>
-              {exit ? (
-                <>
-                  <span className="cz-evolve-net__mono">{exit.ip}</span>
-                  {exit.country && <span className="cz-evolve-tag">{exit.country}</span>}
-                  {exit.timezone && <span className="cz-evolve-dim">{exit.timezone}</span>}
-                </>
-              ) : (
-                <span className="cz-evolve-dim">{h.reachable === false ? '上游不可达，无法探测' : '尚未探测'}</span>
-              )}
-              <Button
-                size="sm"
-                variant="ghost"
-                className="cz-evolve-proxy__refresh"
-                title={exit ? `上次探测 ${formatAbsoluteTime(exit.at)}（${exit.source}）` : undefined}
-                disabled={busy === 'exit' || h.reachable === false} onClick={() => void refreshExit()}>
-                {busy === 'exit' ? '探测中…' : '重新探测'}
-              </Button>
-            </dd>
-            <dt>网关</dt>
-            <dd>
-              <span className="cz-evolve-net__mono">{status.gatewayRunning ? `127.0.0.1:${status.gatewayPort}` : '未运行'}</span>
-              <span className="cz-evolve-dim">· 白名单直连 {status.directSockets} 条连接</span>
-            </dd>
-          </dl>
-        )}
-
-        {on && status?.portChanged && (
-          <div className="cz-evolve-proxy__warn" role="status">
-            <Icon name="alert" size={14} />
-            <span>原端口被占用，网关已改用 {status.gatewayPort}。已在运行的会话和子进程还指向旧端口，新开会话后生效。</span>
-          </div>
-        )}
-        {status?.chromeNeedsRestart && (
-          <div className="cz-evolve-proxy__warn" role="status">
-            <Icon name="alert" size={14} />
-            <span>内置浏览器还在用旧的代理设置，关闭后重新打开才会生效。</span>
-          </div>
-        )}
-
-        <div className="cz-evolve-net__hint">
-          {mode === 'off'
-            ? '关闭时服务端出网直连，不经网关。开启后模型会话、子进程、内置浏览器和服务端自身的请求都经本机网关转给上游；上游断了就拒绝联网，不会回落直连。'
-            : mode === 'system'
-              ? '上游取系统代理设置，每 30 秒同步一次。上游断了就拒绝联网，不会回落直连。'
-              : mode === 'kernel'
-                ? '按订阅格式自动选用 mihomo 或 Xray 内核，内核首次使用时自动下载。所选节点断了就拒绝联网，不会回落直连。'
-              : '上游断了就拒绝联网，不会回落直连。支持 http 与 socks5，可带用户名密码。'}
-        </div>
-      </div>
-
-      <div className="cz-evolve-proxy__opt">
-        <Switch
-          size="sm"
-          aria-label="浏览器保持中文"
-          checked={settings.keepChinese}
-          disabled={busy === 'zh'}
-          onCheckedChange={(v) => void save('zh', { keepChinese: v }, v ? '浏览器保持中文，只跟随出口时区' : '浏览器语言跟随出口地区')}
-        />
-        <span>浏览器保持中文</span>
-        <span className="cz-evolve-dim">关闭时，内置浏览器的语言与时区都跟随出口地区</span>
-      </div>
-
-      <h4 className="cz-evolve-proxy__sub">直连白名单</h4>
-      <div className="cz-evolve-proxy__chips">
-        {entries.map((e) => (
-          <Chip
-            key={`${e.kind}:${e.value}`}
-            size="sm"
-            className="cz-evolve-proxy__chip"
-            disabled={busy === 'entry'}
-            onRemove={() => removeEntry(e.kind, e.value)}
-            removeLabel={`删除 ${e.value}`}
-          >
-            {e.value}
-          </Chip>
-        ))}
-        <TextField
-          size="sm"
-          className="cz-evolve-proxy__add"
-          aria-label="添加直连条目"
-          placeholder="IP、网段或域名，回车添加"
-          spellCheck={false}
-          value={entryDraft}
-          disabled={busy === 'entry'}
-          onChange={(e) => setEntryDraft(e.target.value)}
-          onKeyDown={(e) => { if (e.key === 'Enter') void addEntry(); }}
-        />
-      </div>
-      <div className="cz-evolve-net__hint">
-        已默认直连：本机、局域网（10/8、172.16/12、192.168/16）、tailnet（100.64/10、.ts.net）与 .local。域名后缀同时匹配子域，例如 example.com 也匹配 a.example.com。
-      </div>
-
-      <ProxyMonitorPanel
-        active={active}
-        proxyOn={on}
-        enabled={settings.monitor.enabled}
-        onToggle={async (v) => {
-          await save('monitor', { monitor: { ...settings.monitor, enabled: v } }, v ? '已开启泄露监控' : '已关闭泄露监控');
-        }}
-        onNotice={onNotice}
-      />
+        </>
+      )}
     </section>
   );
 }

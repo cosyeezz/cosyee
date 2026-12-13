@@ -41,6 +41,33 @@ export function monitorLine(v: ProxyMonitorView, proxyOn: boolean): string {
   return parts.join(' · ');
 }
 
+/** 「优化」发给新会话的提示词：直连事件 + 最近一次自检里未通过 / 需注意的项；都没有返回 null */
+export function optimizePrompt(events: readonly ProxyLeakEvent[], check: ProxySelfCheckResult | null): string | null {
+  const bad = (check?.items ?? []).filter((i) => i.status === 'fail' || i.status === 'warn');
+  if (!events.length && !bad.length) return null;
+  const lines = ['Cosyee 内置代理的泄露监控发现以下问题，请逐条处理。', ''];
+  if (events.length) {
+    lines.push(`## 绕过网关的直连（${events.length} 条）`);
+    for (const e of events) {
+      lines.push(`- ${e.name}（pid ${e.pid}）→ ${e.remote}:${e.remotePort}，${e.count} 次，首次 ${formatAbsoluteTime(e.firstAt)}；进程链 ${e.chain.join(' › ') || '无'}`);
+    }
+    lines.push('');
+  }
+  if (bad.length && check) {
+    lines.push(`## 自检（${formatAbsoluteTime(check.at)}）未通过或需注意的项`);
+    for (const i of bad) lines.push(`- [${CHECK_TEXT[i.status]}] ${i.label}：${i.detail}`);
+    lines.push('');
+  }
+  lines.push(
+    '要求：',
+    '- 逐条判断原因：是本该直连的目标（如国内服务、内网），还是代码绕过了网关（没走全局 dispatcher、没继承 HTTP(S)_PROXY、自建 socket 等）。',
+    '- 本该直连的，建议加进代理页的「直连列表」，写明要加的域名或网段，不要自行修改用户设置。',
+    '- 绕过网关的，定位到源码并修复，让它经网关出网；代理不通时必须失败，不能回落直连。',
+    '- 模型 Bash 自己发起的直连（curl --noproxy、ssh、原始 socket）应用层拦不住，说明情况即可。',
+  );
+  return lines.join('\n');
+}
+
 export interface ProxyMonitorPanelProps {
   active: boolean;
   /** 应用代理已开启（mode≠off） */
@@ -49,9 +76,11 @@ export interface ProxyMonitorPanelProps {
   /** 改监控开关：走代理设置 */
   onToggle: (on: boolean) => Promise<void>;
   onNotice: (msg: string) => void;
+  /** 「优化」：把直连事件与自检结果交给新会话处理 */
+  onOptimize?: (text: string) => void;
 }
 
-export function ProxyMonitorPanel({ active, proxyOn, enabled, onToggle, onNotice }: ProxyMonitorPanelProps) {
+export function ProxyMonitorPanel({ active, proxyOn, enabled, onToggle, onNotice, onOptimize }: ProxyMonitorPanelProps) {
   const [view, setView] = useState<ProxyMonitorView | null>(null);
   const [check, setCheck] = useState<ProxySelfCheckResult | null>(null);
   const [busy, setBusy] = useState<'toggle' | 'check' | 'clear' | null>(null);
@@ -113,6 +142,7 @@ export function ProxyMonitorPanel({ active, proxyOn, enabled, onToggle, onNotice
   const shown = showAll ? events : events.slice(0, SHOW_EVENTS);
   const failed = check?.items.filter((i) => i.status === 'fail').length ?? 0;
   const warned = check?.items.filter((i) => i.status === 'warn').length ?? 0;
+  const prompt = onOptimize ? optimizePrompt(events, check) : null;
 
   return (
     <div className="cz-evolve-leak">
@@ -128,6 +158,17 @@ export function ProxyMonitorPanel({ active, proxyOn, enabled, onToggle, onNotice
         >
           {busy === 'check' ? '自检中…' : '自检'}
         </Button>
+        {onOptimize && (
+          <Button
+            size="sm"
+            variant="neutral"
+            disabled={!prompt}
+            title={prompt ? '把直连记录和自检结果交给新会话，判断该加直连列表还是修代码' : '没有直连记录，自检也没有问题'}
+            onClick={() => { if (prompt) onOptimize(prompt); }}
+          >
+            优化
+          </Button>
+        )}
       </div>
 
       <div className="cz-evolve-proxy__opt cz-evolve-leak__opt">

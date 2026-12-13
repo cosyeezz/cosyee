@@ -1,14 +1,20 @@
-// 网络页调试：http://127.0.0.1:5273/?dev=network
-// 用假数据渲染 NetworkTab：Windows 本机（绕开代理 TUN 已自动关闭）、手机走 DERP 并带两个中继候选。
-// 应用代理区块：&proxy=ok（默认，自定义上游已连通、需重启浏览器）/ down（不可达、端口已变更）/ off（关闭）
+// 网络页调试：http://127.0.0.1:5273/?dev=network（&net=tailscale 切到 Tailscale 子页）
+// Tailscale 子页用假数据渲染 NetworkTab：Windows 本机（绕开代理 TUN 已自动关闭）、手机走 DERP 并带两个中继候选。
+// 代理子页：&proxy=ok（默认，自定义上游已连通、需重启浏览器）/ down（不可达、端口已变更）/ off（关闭，上次用自定义）
+// / blocked（网关起不来，已阻断全部外网）
 // / kernel（内置内核：两条订阅、节点延迟）/ kernel-new（还没有订阅，点「内置内核」先展开导入框）。
 // 泄露监控：&leak=on（默认，有直连事件与上次自检结果）/ none（无事件、无自检）/ err（辅助进程起不来）。
 import { useState } from 'react';
+import { VIDEO_DIRECT_DOMAINS } from '@cosyee/shared';
 import type { NetworkStatus, ProxyKernelView, ProxyMonitorView, ProxyNodeView, ProxySelfCheckResult, ProxySettings, ProxyStatus } from '@cosyee/shared';
 import { NetworkTab } from '../ui/evolve/NetworkTab';
+import { ProxySection } from '../ui/evolve/ProxySection';
+import { SegmentedControl } from '../ui/kit';
+import { NET_TAB, NET_TAB_LABEL, type NetTab } from '../ui/evolve/model';
 import '../styles/tokens.css';
 import '../ui/kit/kit.css';
 import '../ui/evolve/EvolvePanel.css';
+import '../ui/evolve/EvolveTabs.css';
 import '../ui/files/files.css';
 
 const base = {
@@ -53,9 +59,10 @@ const status: NetworkStatus = {
 const proxyCase = new URLSearchParams(location.search).get('proxy') ?? 'ok';
 const isKernel = proxyCase === 'kernel';
 let proxySettings: ProxySettings = {
-  mode: proxyCase === 'off' || proxyCase === 'kernel-new' ? 'off' : proxyCase === 'down' ? 'system' : isKernel ? 'kernel' : 'custom',
-  customUrl: proxyCase === 'ok' ? 'socks5://127.0.0.1:10808' : '',
-  gatewayPort: 17890, directCidrs: ['47.110.20.0/24', '203.0.113.8/32'], directDomains: ['.corp.example.com', 'gitlab.internal'],
+  mode: proxyCase === 'off' || proxyCase === 'kernel-new' ? 'off' : proxyCase === 'down' || proxyCase === 'blocked' ? 'system' : isKernel ? 'kernel' : 'custom',
+  ...(proxyCase === 'off' ? { lastMode: 'custom' as const } : {}),
+  customUrl: proxyCase === 'ok' || proxyCase === 'off' ? 'socks5://127.0.0.1:10808' : '',
+  gatewayPort: 17890, directCidrs: ['47.110.20.0/24', '203.0.113.8/32'], directDomains: ['.corp.example.com', 'gitlab.internal', ...VIDEO_DIRECT_DOMAINS],
   keepChinese: true, monitor: { enabled: true, intervalMs: 2000, etw: false },
   kernel: isKernel
     ? { selected: 'n2', subscriptions: [{ id: 's1', name: '星际机场', kind: 'auto', updatedAt: Date.now() - 3 * 3600_000 }, { id: 's2', name: '自建', kind: 'mihomo', updatedAt: Date.now() - 86400_000 }] }
@@ -84,7 +91,8 @@ let kernelView: ProxyKernelView = {
   storage: 'file', vaultLocked: false,
 };
 const proxyStatus = (): ProxyStatus => ({
-  mode: proxySettings.mode, gatewayRunning: true, gatewayPort: proxyCase === 'down' ? 51234 : 17890, portChanged: proxyCase === 'down',
+  mode: proxySettings.mode, gatewayRunning: proxyCase !== 'blocked',
+  ...(proxyCase === 'blocked' && proxySettings.mode !== 'off' ? { gatewayError: 'listen EADDRINUSE 127.0.0.1:17890' } : {}), gatewayPort: proxyCase === 'down' ? 51234 : 17890, portChanged: proxyCase === 'down',
   health: proxySettings.mode === 'off'
     ? { upstream: null, reachable: null, tcpCheckedAt: null, httpCheckedAt: null, httpOk: null }
     : proxyCase === 'down'
@@ -131,8 +139,10 @@ window.fetch = async (input, init) => {
   const json = (v: unknown) => new Response(JSON.stringify(v), { status: 200, headers: { 'content-type': 'application/json' } });
   if (url.includes('/api/proxy/settings')) {
     if (init?.method === 'POST') {
+      const prev = proxySettings;
       proxySettings = { ...proxySettings, ...(JSON.parse(String(init.body)) as Partial<ProxySettings>) };
-      return json({ settings: proxySettings, status: proxyStatus() });
+      if (proxySettings.mode !== 'off') proxySettings.lastMode = proxySettings.mode;
+      return json({ settings: proxySettings, status: proxyStatus(), restartRequired: prev.mode !== proxySettings.mode });
     }
     return json(proxySettings);
   }
@@ -184,9 +194,15 @@ window.fetch = async (input, init) => {
 
 export default function NetworkDev() {
   const [msg, setMsg] = useState('');
+  const [tab, setTab] = useState<NetTab>(new URLSearchParams(location.search).get('net') === 'tailscale' ? 'tailscale' : 'proxy');
   return (
     <div style={{ padding: 16, maxWidth: 760 }} className="cz-evolve-dev-network">
-      <NetworkTab active kick={0} onNotice={setMsg} onFix={() => undefined} />
+      <div className="cz-evolve-subbar">
+        <SegmentedControl size="sm" aria-label="网络子页" value={tab} onChange={setTab} items={NET_TAB.map((t) => ({ value: t, label: NET_TAB_LABEL[t] }))} />
+      </div>
+      {tab === 'proxy'
+        ? <ProxySection active kick={0} onNotice={setMsg} onOptimize={(t) => setMsg(`优化：${t.split('\n')[0]}`)} />
+        : <NetworkTab active kick={0} onNotice={setMsg} onFix={() => undefined} />}
       {msg && <div style={{ marginTop: 12, fontSize: 12 }}>{msg}</div>}
     </div>
   );

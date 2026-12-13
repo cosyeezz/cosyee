@@ -44,8 +44,8 @@ export const LAYER_LABEL: Record<IssueLayer, string> = {
   code: '源码',
 };
 
-/** 一级 tab：Skill / Prompt / 自成长 / 记忆 / 运行 / 问题（问题是全部对象的汇总，放最后） */
-export const STATUS_TAB = ['skills', 'prompt', 'growth', 'memory', 'run', 'issues'] as const;
+/** 一级 tab：Skill / Prompt / 自成长 / 记忆 / 运行 / 网络 / 问题（问题是全部对象的汇总，放最后） */
+export const STATUS_TAB = ['skills', 'prompt', 'growth', 'memory', 'run', 'network', 'issues'] as const;
 export type EvolveTab = (typeof STATUS_TAB)[number];
 export const TAB_LABEL: Record<EvolveTab, string> = {
   skills: 'Skill',
@@ -53,6 +53,7 @@ export const TAB_LABEL: Record<EvolveTab, string> = {
   growth: '自成长',
   memory: '记忆',
   run: '运行',
+  network: '网络',
   issues: '问题',
 };
 
@@ -110,12 +111,19 @@ export const ISSUE_STATUS_LABEL: Record<IssueListStatus, string> = {
 };
 
 /** 「运行」页顶部的子页 */
-export const RUN_TAB = ['metrics', 'monitor', 'network'] as const;
+export const RUN_TAB = ['metrics', 'monitor'] as const;
 export type RunTab = (typeof RUN_TAB)[number];
 export const RUN_TAB_LABEL: Record<RunTab, string> = {
   metrics: '指标',
   monitor: '监控',
-  network: '网络',
+};
+
+/** 「网络」页顶部的子页：代理在前 */
+export const NET_TAB = ['proxy', 'tailscale'] as const;
+export type NetTab = (typeof NET_TAB)[number];
+export const NET_TAB_LABEL: Record<NetTab, string> = {
+  proxy: '代理',
+  tailscale: 'Tailscale',
 };
 
 /** 展示名：优先用服务端给的 label */

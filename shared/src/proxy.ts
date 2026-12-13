@@ -12,6 +12,8 @@ export interface ProxyKernelSubscription {
 
 export interface ProxySettings {
   mode: ProxyMode;
+  /** 最近一次开启时用的方式：总开关关掉（mode=off）后再打开，恢复到这里 */
+  lastMode?: Exclude<ProxyMode, 'off'>;
   /** custom 模式的上游：http://[user:pass@]host:port 或 socks5://[user:pass@]host:port */
   customUrl: string;
   /** 网关监听端口（127.0.0.1），首次启动时分配并持久化；0 = 尚未分配 */
@@ -159,6 +161,12 @@ export const DEFAULT_DIRECT_CIDRS: readonly string[] = [
 
 /** 默认直连白名单（域名后缀；`.x` 与 `x` 均匹配 x 本身及其子域） */
 export const DEFAULT_DIRECT_DOMAINS: readonly string[] = ['localhost', '.local', '.ts.net'];
+/** 直连列表的预置条目：国内视频平台及其 CDN（可在直连列表里删除） */
+export const VIDEO_DIRECT_DOMAINS: readonly string[] = [
+  'douyin.com', 'douyinvod.com', 'douyinpic.com', 'iesdouyin.com',
+  'bilibili.com', 'b23.tv', 'bilivideo.com', 'bilivideo.cn', 'hdslb.com',
+  'xiaohongshu.com', 'xhslink.com', 'xhscdn.com',
+];
 
 export interface ProxyLeakEvent {
   id: string;

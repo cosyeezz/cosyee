@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { pairRows } from './DiffView';
 import type { EvolveIssue, EvolveMemoryEntry } from '@cosyee/shared';
-import { bugCommand, bugIssues, collapseDiff, diffLines, diffStat, EVOLVE_COMMAND, fmtChangeRate, fmtMs, fmtRate, groupMemoryEntries, isIssueList, isMemoryView, isStats, ISSUE_STATUS, ISSUE_STATUS_LABEL, parseUnifiedDiff, PROMPT_TAB, PROMPT_TAB_LABEL, promptSection, RUN_TAB, RUN_TAB_LABEL, shortHash, STATUS_TAB, TAB_LABEL, tabForTarget, taskText, wordDiff, wordTokens } from './model';
+import { bugCommand, bugIssues, collapseDiff, diffLines, diffStat, EVOLVE_COMMAND, fmtChangeRate, fmtMs, fmtRate, groupMemoryEntries, isIssueList, isMemoryView, isStats, ISSUE_STATUS, ISSUE_STATUS_LABEL, parseUnifiedDiff, PROMPT_TAB, PROMPT_TAB_LABEL, promptSection, NET_TAB, NET_TAB_LABEL, RUN_TAB, RUN_TAB_LABEL, shortHash, STATUS_TAB, TAB_LABEL, tabForTarget, taskText, wordDiff, wordTokens } from './model';
 
 describe('diffLines', () => {
   it('行级增删，公共头尾保留', () => {
@@ -99,10 +99,11 @@ describe('优化 / 解决 bug 的预填', () => {
 
 describe('页签与记忆分组', () => {
   it('一级 tab 为 Skill / Prompt / 自成长 / 记忆 / 运行 / 问题，问题状态与运行子页另有顺序', () => {
-    expect([...STATUS_TAB]).toEqual(['skills', 'prompt', 'growth', 'memory', 'run', 'issues']);
-    expect(STATUS_TAB.map((t) => TAB_LABEL[t])).toEqual(['Skill', 'Prompt', '自成长', '记忆', '运行', '问题']);
+    expect([...STATUS_TAB]).toEqual(['skills', 'prompt', 'growth', 'memory', 'run', 'network', 'issues']);
+    expect(STATUS_TAB.map((t) => TAB_LABEL[t])).toEqual(['Skill', 'Prompt', '自成长', '记忆', '运行', '网络', '问题']);
     expect(ISSUE_STATUS.map((s) => ISSUE_STATUS_LABEL[s])).toEqual(['待处理', '验证中', '已解决', '观察中', '已忽略', '已归档']);
-    expect(RUN_TAB.map((t) => RUN_TAB_LABEL[t])).toEqual(['指标', '监控', '网络']);
+    expect(RUN_TAB.map((t) => RUN_TAB_LABEL[t])).toEqual(['指标', '监控']);
+    expect(NET_TAB.map((t) => NET_TAB_LABEL[t])).toEqual(['代理', 'Tailscale']);
   });
 
   it('上报对象按所属部分归页：skill → Skill，主会话 / 子代理 / 用户偏好 → Prompt 对应子页，其他 → 问题', () => {

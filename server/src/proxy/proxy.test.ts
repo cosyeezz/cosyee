@@ -16,7 +16,7 @@ import { applyProxyEnv, childExtraEnv, gitSshCommand, resetProxyEnvForTest, with
 import { resetProxyRuntimeForTest, setProxyRuntime, type ProxyRuntime } from './runtime.js';
 import { chromeProxyArgs, cdpOverrides } from './chrome.js';
 import { acceptLanguageFor, probeExit } from './exit.js';
-import { mergeSettings, defaultProxySettings, ProxySettingsStore } from './settings.js';
+import { mergeSettings, defaultProxySettings, normalizeSettings, ProxySettingsStore } from './settings.js';
 import { ProxyService } from './service.js';
 import { cleanEnv } from '../claude/bin.js';
 
@@ -396,6 +396,17 @@ describe('设置与服务', () => {
       mode: 'custom',
       directDomains: ['.corp.example'],
     });
+  });
+
+  it('lastMode：开启时记下方式，关闭后保留，旧设置按当前方式补齐', () => {
+    const d = defaultProxySettings();
+    const on = mergeSettings(d, { mode: 'custom', customUrl: 'socks5://127.0.0.1:1080' });
+    expect(on.lastMode).toBe('custom');
+    const off = mergeSettings(on, { mode: 'off' });
+    expect(off).toMatchObject({ mode: 'off', lastMode: 'custom' });
+    expect(normalizeSettings(JSON.parse(JSON.stringify(off)))).toMatchObject({ mode: 'off', lastMode: 'custom' });
+    expect(normalizeSettings({ mode: 'kernel' }).lastMode).toBe('kernel');
+    expect(normalizeSettings({ mode: 'off', lastMode: 'bogus' })).not.toHaveProperty('lastMode');
   });
 
   it('切换上游时清掉旧的 HTTP 健康结论', async () => {

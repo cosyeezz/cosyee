@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { ProxyMonitorView } from '@cosyee/shared';
-import { CHECK_TONE, isProxyMonitorView, isSelfCheckResult, monitorLine } from './ProxyMonitorPanel';
+import { CHECK_TONE, isProxyMonitorView, isSelfCheckResult, monitorLine, optimizePrompt } from './ProxyMonitorPanel';
 
 const view = (over: Partial<ProxyMonitorView> = {}): ProxyMonitorView => ({
   enabled: true, running: true, method: 'poll', platform: 'win32', intervalMs: 2000,
@@ -8,6 +8,20 @@ const view = (over: Partial<ProxyMonitorView> = {}): ProxyMonitorView => ({
 });
 
 describe('ProxyMonitorPanel helpers', () => {
+  it('优化提示词：无事件无问题为 null；带直连事件与未通过的自检项', () => {
+    expect(optimizePrompt([], null)).toBeNull();
+    expect(optimizePrompt([], { at: 1, durationMs: 1, ok: true, items: [{ id: 'a', label: '出口', status: 'pass', detail: 'ok' }] })).toBeNull();
+    const t = optimizePrompt(
+      [{ id: 'e1', pid: 9, name: 'ssh.exe', chain: ['node.exe', 'ssh.exe'], remote: '140.82.112.4', remotePort: 22, state: 'ESTABLISHED', firstAt: 1, lastAt: 2, count: 3 }],
+      { at: 1, durationMs: 1, ok: false, items: [{ id: 'b', label: 'ssh 走代理', status: 'warn', detail: '找不到 connect.exe' }, { id: 'c', label: '出口', status: 'pass', detail: 'ok' }] },
+    )!;
+    expect(t).toContain('ssh.exe（pid 9）→ 140.82.112.4:22，3 次');
+    expect(t).toContain('node.exe › ssh.exe');
+    expect(t).toContain('[注意] ssh 走代理：找不到 connect.exe');
+    expect(t).not.toContain('出口：ok');
+    expect(t).toContain('直连列表');
+  });
+
   it('describes monitor state', () => {
     expect(monitorLine(view(), false)).toBe('开启应用代理后才监控');
     expect(monitorLine(view({ enabled: false }), true)).toBe('已关闭');

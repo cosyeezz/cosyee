@@ -39,9 +39,10 @@ import { MemoryTab } from './MemoryTab';
 import { MetricsTab } from './MetricsTab';
 import { MonitorTab } from './MonitorTab';
 import { NetworkTab } from './NetworkTab';
+import { ProxySection } from './ProxySection';
 import { PromptTab } from './PromptTab';
 import { SkillsTab } from './SkillsTab';
-import { bugCommand, bugIssues, byLastAt, changeTargets, EVOLVE_COMMAND, ISSUE_STATUS, ISSUE_STATUS_LABEL, isIssueList, PROMPT_TAB, PROMPT_TAB_LABEL, promptSection, RUN_TAB, RUN_TAB_LABEL, STATUS_TAB, TAB_LABEL, tabForTarget, targetLabel, type EvolveTab, type IssueListStatus, type PromptTab as PromptSection, type RunTab } from './model';
+import { bugCommand, bugIssues, byLastAt, changeTargets, EVOLVE_COMMAND, ISSUE_STATUS, ISSUE_STATUS_LABEL, isIssueList, NET_TAB, NET_TAB_LABEL, PROMPT_TAB, PROMPT_TAB_LABEL, promptSection, RUN_TAB, RUN_TAB_LABEL, STATUS_TAB, TAB_LABEL, tabForTarget, targetLabel, type EvolveTab, type IssueListStatus, type NetTab, type PromptTab as PromptSection, type RunTab } from './model';
 import { useLeavingList } from './useLeavingList';
 import './EvolvePanel.css';
 
@@ -82,7 +83,7 @@ export interface EvolvePanelProps {
 
 type ListStatus = IssueListStatus;
 /** 当前正在看的具体页（一级 tab 与其子页合并后的键） */
-type SubTab = ListStatus | RunTab | 'prompt' | 'skills' | 'growth' | 'memory';
+type SubTab = ListStatus | RunTab | 'prompt' | 'skills' | 'growth' | 'memory' | 'network';
 const ALL = '__all__';
 const EMPTY_TEXT: Record<Exclude<ListStatus, 'resolved'>, [string, string]> = {
   open: ['这个对象没有待处理的问题', '运行中发现的慢调用、卡住、重复重试等会汇总在这里。'],
@@ -148,11 +149,12 @@ export function EvolvePanel({
     return () => { alive.current = false; };
   }, []);
 
-  // 一级 tab：Skill / Prompt / 自成长 / 记忆 / 运行 / 问题；Prompt 下分主会话 / 子代理 / 用户偏好，「问题」下按状态筛选，「运行」下分指标 / 监控 / 网络
+  // 一级 tab：Skill / Prompt / 自成长 / 记忆 / 运行 / 网络 / 问题；Prompt 下分主会话 / 子代理 / 用户偏好，「问题」下按状态筛选，「运行」下分指标 / 监控，「网络」下分代理 / Tailscale
   const [top, setTop] = useState<EvolveTab>(initialTab ?? tabForTarget(focusTarget));
   const [promptTab, setPromptTab] = useState<PromptSection>((focusTarget && promptSection(focusTarget)) || 'main');
   const [issueStatus, setIssueStatus] = useState<ListStatus>('open'); // focusTarget 打开时落在「问题 / 待处理」
   const [runTab, setRunTab] = useState<RunTab>('metrics');
+  const [netTab, setNetTab] = useState<NetTab>('proxy');
   const tab: SubTab = top === 'issues' ? issueStatus : top === 'run' ? runTab : top;
   const [sel, setSel] = useState<string | null>(focusTarget ?? null);
   const lastFocusNonce = useRef(focusNonce);
@@ -233,7 +235,7 @@ export function EvolvePanel({
     else if (top === 'skills') setSkillKick((n) => n + 1);
     else if (top === 'growth') setGrowthKick((n) => n + 1);
     else if (top === 'memory') setMemKick((n) => n + 1);
-    else if (runTab === 'network') setNetKick((n) => n + 1);
+    else if (top === 'network') setNetKick((n) => n + 1);
     else if (runTab === 'metrics') setMetricKick((n) => n + 1);
   }, [top, issueStatus, runTab, loadIssues, loadChanges]);
 
@@ -496,6 +498,17 @@ export function EvolvePanel({
             />
           </div>
         )}
+        {top === 'network' && (
+          <div className="cz-evolve-subbar">
+            <SegmentedControl
+              size="sm"
+              aria-label="网络子页"
+              value={netTab}
+              onChange={setNetTab}
+              items={NET_TAB.map((t) => ({ value: t, label: NET_TAB_LABEL[t] }))}
+            />
+          </div>
+        )}
 
         {top === 'prompt' ? (
           <PromptTab
@@ -542,7 +555,19 @@ export function EvolvePanel({
           <div className="cz-evolve__scroll">
             <MetricsTab active kick={metricKick} />
           </div>
-        ) : top === 'run' && runTab === 'network' ? (
+        ) : top === 'network' && netTab === 'proxy' ? (
+          <div className="cz-evolve__scroll">
+            <ProxySection
+              active
+              kick={netKick}
+              onNotice={flash}
+              onOptimize={(text) => {
+                onStartInNewSession(text);
+                close();
+              }}
+            />
+          </div>
+        ) : top === 'network' ? (
           <div className="cz-evolve__scroll">
             <NetworkTab
               active

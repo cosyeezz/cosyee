@@ -1,7 +1,7 @@
 // 代理设置：~/.cosyee/proxy/settings.json 的读写、默认值与校验。
 import fs from 'node:fs';
 import path from 'node:path';
-import { DEFAULT_DIRECT_CIDRS, DEFAULT_DIRECT_DOMAINS, type ProxyMode, type ProxySettings } from '@cosyee/shared';
+import { DEFAULT_DIRECT_CIDRS, DEFAULT_DIRECT_DOMAINS, VIDEO_DIRECT_DOMAINS, type ProxyMode, type ProxySettings } from '@cosyee/shared';
 import { cosyeeHome } from '../paths.js';
 import { isValidCidr, normalizeDomain } from './match.js';
 import { parseUpstream } from './upstream.js';
@@ -12,11 +12,9 @@ export function proxyDir(): string {
   return path.join(cosyeeHome(), 'proxy');
 }
 
-const VIDEO_DOMAINS = [
-  'douyin.com', 'douyinvod.com', 'douyinpic.com', 'iesdouyin.com',
-  'bilibili.com', 'b23.tv', 'bilivideo.com', 'bilivideo.cn', 'hdslb.com',
-  'xiaohongshu.com', 'xhslink.com', 'xhscdn.com',
-];
+const VIDEO_DOMAINS = VIDEO_DIRECT_DOMAINS;
+type OnMode = Exclude<ProxyMode, 'off'>;
+const isOnMode = (m: unknown): m is OnMode => m === 'kernel' || m === 'system' || m === 'custom';
 
 export function defaultProxySettings(): ProxySettings {
   return {
@@ -43,8 +41,11 @@ export function normalizeSettings(raw: unknown): ProxySettings {
   const mon = (r.monitor && typeof r.monitor === 'object' ? r.monitor : {}) as Record<string, unknown>;
   const ker = (r.kernel && typeof r.kernel === 'object' ? r.kernel : {}) as Record<string, unknown>;
   const port = Number(r.gatewayPort);
+  const mode = MODES.includes(r.mode as ProxyMode) ? (r.mode as ProxyMode) : d.mode;
+  const lastMode = isOnMode(mode) ? mode : isOnMode(r.lastMode) ? r.lastMode : undefined;
   return {
-    mode: MODES.includes(r.mode as ProxyMode) ? (r.mode as ProxyMode) : d.mode,
+    mode,
+    ...(lastMode ? { lastMode } : {}),
     customUrl: typeof r.customUrl === 'string' ? r.customUrl.trim() : '',
     gatewayPort: Number.isInteger(port) && port > 0 && port <= 65535 ? port : 0,
     directCidrs: strList(r.directCidrs).filter(isValidCidr),
@@ -68,6 +69,7 @@ export function mergeSettings(cur: ProxySettings, patch: Record<string, unknown>
   if (patch.mode !== undefined) {
     if (!MODES.includes(patch.mode as ProxyMode)) throw new Error('mode 不合法');
     next.mode = patch.mode as ProxyMode;
+    if (isOnMode(next.mode)) next.lastMode = next.mode;
   }
   if (patch.customUrl !== undefined) {
     if (typeof patch.customUrl !== 'string') throw new Error('customUrl 必须是字符串');

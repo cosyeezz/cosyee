@@ -478,9 +478,9 @@ describe('EvolvePanel', () => {
     });
     mount(<EvolvePanel summary={summary} {...props()} />);
     await flush();
-    // 「运行」页默认落在「指标」子页，顶部是 指标 / 监控 / 网络 分段
+    // 「运行」页默认落在「指标」子页，顶部是 指标 / 监控 分段（网络已提为一级页签）
     act(() => { topTab('运行').click(); });
-    expect(q('.cz-evolve-subbar .ui-seg__item').map((b) => b.textContent)).toEqual(['指标', '监控', '网络']);
+    expect(q('.cz-evolve-subbar .ui-seg__item').map((b) => b.textContent)).toEqual(['指标', '监控']);
     await flush();
     expect(urls).toEqual(['/api/evolve/metrics']);
     const text = document.querySelector('.cz-evolve-metrics')!.textContent!;
@@ -490,7 +490,7 @@ describe('EvolvePanel', () => {
     expect(urls.some((u) => u.includes('issues'))).toBe(false);
   });
 
-  it('一级 tab 为 6 个，顺序 Skill / Prompt / 自成长 / 记忆 / 运行 / 问题，「问题」带数量；不带对象时落在 Skill', async () => {
+  it('一级 tab 为 7 个，顺序 Skill / Prompt / 自成长 / 记忆 / 运行 / 网络 / 问题，「问题」带数量；不带对象时落在 Skill', async () => {
     stubFetch((url) => {
       if (url.includes('/api/evolve/issues')) return { ok: true, status: 200, body: { issues: [issue], summary } };
       return { ok: true, status: 200, body: { changes: [] } };
@@ -498,8 +498,8 @@ describe('EvolvePanel', () => {
     mount(<EvolvePanel summary={summary} {...props()} initialTab={undefined} />);
     await flush();
     const tabs = q('.cz-evolve-seg__btn');
-    expect(tabs.map((b) => b.textContent!.replace(/\d+$/, ''))).toEqual(['Skill', 'Prompt', '自成长', '记忆', '运行', '问题']);
-    expect(tabs[5]!.querySelector('.ui-count-badge')!.textContent).toBe('4');
+    expect(tabs.map((b) => b.textContent!.replace(/\d+$/, ''))).toEqual(['Skill', 'Prompt', '自成长', '记忆', '运行', '网络', '问题']);
+    expect(tabs[6]!.querySelector('.ui-count-badge')!.textContent).toBe('4');
     expect(topTab('Skill').getAttribute('aria-selected')).toBe('true');
     // 键盘：向右切到「Prompt」
     act(() => {

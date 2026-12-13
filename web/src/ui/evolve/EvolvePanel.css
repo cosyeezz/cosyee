@@ -645,13 +645,28 @@ dd.cz-evolve-net__cands { margin-top: 0; }
   background: var(--bg-elev); color: var(--text); font-family: var(--font-mono); font-size: 11.5px;
 }
 .cz-evolve-net__input:focus { outline: none; border-color: var(--accent); }
-/* 应用代理：模式与状态成卡，选项与白名单平铺在卡下 */
-.cz-evolve-proxy__card { padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--bg-elev); }
-.cz-evolve-proxy__modes { display: flex; }
-.cz-evolve-proxy__row { display: flex; align-items: center; gap: 6px; margin-top: 8px; }
+/* 网络 → 代理：总开关一行（setting-row）；开启后方式与状态成卡，选项、直连列表、监控平铺在卡下 */
+.cz-evolve-proxy__master { display: flex; align-items: center; gap: var(--sp-3); padding: var(--sp-1) 0 var(--sp-3); }
+.cz-evolve-proxy__master-text { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.cz-evolve-proxy__master-text > .cz-evolve-dim { font-size: var(--fs-xs); }
+.cz-evolve-proxy__master-title { display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-2); font-size: var(--fs-md); font-weight: 600; color: var(--text); }
+.cz-evolve-proxy__master > .ui-switch { flex: none; }
+.cz-evolve-proxy__card { display: flex; flex-direction: column; align-items: flex-start; gap: var(--sp-2); padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--bg-elev); }
+.cz-evolve-proxy__card > :not(.ui-seg) { align-self: stretch; }
+.cz-evolve-proxy__card > .cz-evolve-net__hint,
+.cz-evolve-proxy__card > .cz-evolve-proxy__warn { margin: 0; }
+.cz-evolve-proxy__block {
+  display: flex; align-items: flex-start; gap: 6px; padding: 6px 8px;
+  border: 1px solid color-mix(in srgb, var(--danger) 40%, var(--border)); border-radius: var(--r-sm);
+  background: color-mix(in srgb, var(--danger) 8%, transparent); font-size: var(--fs-xs); color: var(--text);
+}
+.cz-evolve-proxy__block > .icon { flex: none; margin-top: 2px; color: var(--danger); }
+.cz-evolve-proxy__preset { display: flex; flex-direction: column; gap: var(--sp-1); margin-top: var(--sp-2); }
+.cz-evolve-proxy__preset > .cz-evolve-dim { font-size: var(--fs-2xs); }
+.cz-evolve-proxy__row { display: flex; align-items: center; gap: 6px; }
 .cz-evolve-proxy__url { flex: 1 1 auto; min-width: 0; font-family: var(--font-mono); }
 .cz-evolve-proxy__row > .ui-btn { flex: none; }
-.cz-evolve-proxy__kv { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 12px; margin: 10px 0 0; font-size: var(--fs-2xs); }
+.cz-evolve-proxy__kv { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 12px; margin: 0; font-size: var(--fs-2xs); }
 .cz-evolve-proxy__kv dt { color: var(--text-3); line-height: 24px; }
 .cz-evolve-proxy__kv dd { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; min-width: 0; min-height: 24px; margin: 0; color: var(--text-2); }
 .cz-evolve-proxy__kv .cz-evolve-net__mono { overflow-wrap: anywhere; }

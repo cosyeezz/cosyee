@@ -18,7 +18,7 @@ paths:
 
 ## 概要
 
-Tailscale 直连诊断可从「自我优化 → 运行 → 网络」查看，也可用工具包脚本排查。
+Tailscale 直连诊断可从「自我优化 → 网络 → Tailscale」查看，也可用工具包脚本排查。
 
 - **网络页诊断**。`server/src/tailnet/cli.ts` 采集本机 `tailscale netcheck`，优先用 JSON，必要时回退到文本。`watch.ts` 的 `status` 汇总采样和节点路径，交给 `diagnose.ts` 的 `diagnoseAll`。对端同一公网 IP 出现多个候选端口时，可判为 `peer_symmetric_nat`，并结合本机端口映射给出建议。仅自愈重绑后再次打洞失败且判定对端对称 NAT 时，`relayCandidates` 推荐在线、公网直连的非移动端节点，`watch.ts` 探测候选的管理可达性后区分可托管与手动配置。
 - **直连自愈**。`watch.ts` 每分钟调用 `heal.ts` 的 `DirectHealer`。在线未过期的 DERP 或闲置节点用 `ping --c 10` 打洞，按 1/2/5/10/30 分钟退避。另一绕行状态曾直连，或无记忆且 UDP 不通时才试切。有直连时，另一状态必须覆盖全部直连且至少多一个。20 秒后复测，直连减少则回滚并记失败。无直连且连续三轮失败才单独重绑，每网络半小时一次，自动操作不重启服务。25 秒保活仅在手机直连时覆盖手机。
