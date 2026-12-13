@@ -55,3 +55,4 @@ paths:
 - Xray 26 已移除 `allowInsecure`（配置里出现即启动失败），跳过证书校验的节点只能交给 mihomo（`specToXray` 返回 null）。
 - 节点不可达时内核 HTTP 入站仍先回 `200 Connection established` 再断开：端口可连 ≠ 节点可用，真实可用性看测延迟 / 出口探测。
 - 冒烟脚本做法：用 tsx 起 `KernelManager`，`installs` 用假对象指向已下载的 exe、`procs` 传 `runDir` 到临时目录，不碰 `~/.cosyee` 与运行中的服务。
+- ETW 可行性（P5 实测，2026-12）：Kernel-Network 走 SystemTraceProvider，需要管理员。非管理员 `StartTraceW` 返回 5（ERROR_ACCESS_DENIED）；按文档仅加入 Performance Log Users 也不够，还要 SeSystemProfilePrivilege（https://learn.microsoft.com/en-us/windows/win32/etw/configuring-and-starting-a-systemtraceprovider-session）。结论：不实现 ETW，`monitor.method` 固定 `poll`，`settings.monitor.etw` 保留不用；`GetExtendedTcpTable` 轮询在 50ms 间隔下约 78ms 发现新连接，足够做报警。
