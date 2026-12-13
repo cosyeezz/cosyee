@@ -15,6 +15,13 @@ import type {
 import { localPathHref } from '@cosyee/shared';
 import type { BrowserHandoffResponse, BrowserTransferTargetsResponse, VaultSetupBeginResponse, VaultStatus } from '@cosyee/shared';
 import type {
+  TabsDeletePairingResponse,
+  TabsPairCodeResponse,
+  TabsProfilesResponse,
+  TabsUpdateProfileRequest,
+  TabsUpdateProfileResponse,
+} from '@cosyee/shared';
+import type {
   TwoFaCreateEntryInput,
   TwoFaCreateGroupInput,
   TwoFaCreateTagInput,
@@ -1058,6 +1065,13 @@ export const api = {
   vaultJoinRecovery: (code: string) => req<VaultStatus>('POST', '/api/vault/join/recovery', { code }),
   /** 已启用时立即同步全部文件；其他状态下重新检测 gh 与远端 */
   vaultSync: () => req<VaultStatus>('POST', '/api/vault/sync', {}),
+  /** Chrome 扩展（契约见 shared/src/tabs.ts）：配对码、已配对的 Chrome 用户与共享设置 */
+  tabsPairCode: () => req<TabsPairCodeResponse>('POST', '/api/tabs/pair-code', {}),
+  tabsProfiles: () => req<TabsProfilesResponse>('GET', '/api/tabs/profiles'),
+  tabsUpdateProfile: (id: string, patch: TabsUpdateProfileRequest) =>
+    req<TabsUpdateProfileResponse>('POST', `/api/tabs/profiles/${encodeURIComponent(id)}`, patch),
+  tabsDeletePairing: (id: string) =>
+    req<TabsDeletePairingResponse>('DELETE', `/api/tabs/pairings/${encodeURIComponent(id)}`),
   /** 内置能力自我优化（接口见 shared/src/evolve.ts）：开关设置、问题清单、变更记录与回退、出厂版本合并 / 回写。推送走 socket 的 t:'evolve' */
   evolveSettings: () => req<{ enabled: boolean }>('GET', '/api/evolve/settings'),
   setEvolveSettings: (enabled: boolean) => req<{ ok: true; enabled: boolean }>('POST', '/api/evolve/settings', { enabled }),

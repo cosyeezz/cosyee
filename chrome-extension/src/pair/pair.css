@@ -1,0 +1,32 @@
+.cx-pair { max-width: 520px; margin: 0 auto; padding: var(--sp-6) var(--sp-4); display: flex; flex-direction: column; gap: var(--sp-4); }
+.cx-pair__head { display: flex; flex-direction: column; gap: var(--sp-1); }
+.cx-pair__head h1 { margin: 0; font-size: var(--fs-xl); font-weight: 600; }
+.cx-pair__state { display: inline-flex; align-items: center; gap: var(--sp-1); font-size: var(--fs-sm); color: var(--text-3); }
+
+.cx-card {
+  display: flex; flex-direction: column; gap: var(--sp-3);
+  padding: var(--sp-4);
+  border: 1px solid var(--border); border-radius: var(--r-md);
+  background: var(--bg-elev);
+}
+.cx-card__head { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2); min-height: var(--ctl-md); }
+.cx-card h2 { margin: 0; font-size: var(--fs-md); font-weight: 600; }
+.cx-card__text { margin: 0; font-size: var(--fs-sm); color: var(--text-2); }
+.cx-card__text b { color: var(--text); font-weight: 600; }
+.cx-card__ok { margin: 0; display: flex; align-items: center; gap: var(--sp-1); font-size: var(--fs-sm); color: var(--ok); }
+.cx-card--fold summary { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2); cursor: pointer; list-style: none; min-height: var(--ctl-md); }
+.cx-card--fold summary::-webkit-details-marker { display: none; }
+.cx-card--fold:not([open]) { gap: 0; }
+
+.cx-form { display: flex; flex-direction: column; gap: var(--sp-3); }
+.cx-form__row { display: flex; flex-wrap: wrap; align-items: flex-end; gap: var(--sp-3); }
+.cx-field { display: flex; flex-direction: column; gap: var(--sp-1); min-width: 0; }
+.cx-field__label { font-size: var(--fs-xs); color: var(--text-3); }
+.cx-field__hint { font-size: var(--fs-xs); color: var(--text-3); }
+.cx-field--code { flex: 0 1 220px; }
+.cx-field--port { flex: 0 1 110px; }
+.cx-code { font-family: var(--font-mono); font-size: var(--fs-xl); letter-spacing: .35em; height: var(--ctl-xl); }
+.cx-tall { height: var(--ctl-xl); }
+.cx-form__error { margin: 0; font-size: var(--fs-sm); color: var(--danger); }
+.cx-form__actions { display: flex; gap: var(--sp-2); }
+.cx-form__actions--inline { padding-bottom: 2px; }

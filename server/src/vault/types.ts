@@ -71,6 +71,27 @@ export function normalizeParamDef(raw: VaultParamDef): VaultParamDef {
 /** 内置类型定义（按方案 6.2） */
 export const BUILTIN_TYPES: readonly VaultTypeDef[] = [
   {
+    key: 'tab', label: '标签归档', builtin: true,
+    params: [
+      { key: 'url', label: '网址', kind: 'url' },
+      { key: 'profile', label: 'Chrome 用户', kind: 'text' },
+      { key: 'archivedAt', label: '归档时间', kind: 'number' },
+      { key: 'lastActiveAt', label: '最后活跃', kind: 'number' },
+      { key: 'labels', label: '标签', kind: 'text', multi: true },
+      { key: 'summary', label: '摘要', kind: 'text' },
+    ],
+  },
+  {
+    key: 'tabprofile', label: 'Chrome 用户', builtin: true,
+    params: [
+      { key: 'email', label: '邮箱', kind: 'text' },
+      { key: 'shareTo', label: '共享给', kind: 'text', multi: true },
+      { key: 'siteThresholds', label: '站点门槛', kind: 'text' },
+      { key: 'excludedSites', label: '正文排除名单', kind: 'text', multi: true },
+      { key: 'history', label: '恢复记录', kind: 'text' },
+    ],
+  },
+  {
     key: 'login',
     label: '账号密码',
     builtin: true,

@@ -3392,6 +3392,8 @@ export type ServerMsg =
   | { t: 'mode'; sessionId: string; permissionMode: PermissionMode }
   /** 会话的模型 / 强度由服务端改了（换账号后原模型在新账号不可用，已对齐到新账号的模型）：前端以它为准更新输入框与会话缓存 */
   | { t: 'session.config'; sessionId: string; config: SessionConfig; account?: string }
+  /** 标签页 AI 搜索创建会话后，请网页切换到该会话。 */
+  | { t: 'session.focus'; sessionId: string; cwd?: string }
   /** 本会话的委派任务（完整快照）。变化时广播；订阅时紧跟 prompts 发一次（没有也发空数组）。只在内存里，服务端重启后为空 */
   | { t: 'delegates'; sessionId: string; jobs: DelegateJobInfo[] }
   /** 本会话的浏览器卡片（完整快照）。变化时广播；订阅时紧跟 delegates 发一次（没有也发空数组）。落盘，重启后仍在 */

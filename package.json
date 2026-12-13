@@ -7,7 +7,8 @@
     "server",
     "web",
     "desktop",
-    "client"
+    "client",
+    "chrome-extension"
   ],
   "scripts": {
     "dev": "concurrently -n server,web -c blue,magenta \"npm run dev -w server\" \"npm run dev -w web\"",

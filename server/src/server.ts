@@ -107,7 +107,7 @@ import { Replies } from './replies.js';
 import { startUploadSweeper } from './uploads.js';
 import { Previews } from './preview.js';
 import type { AssocProbe, Spawner } from './reveal.js';
-import { codexDefaultAccountHome, cosyeeHome, baseClaudeHome, isSafeId, normalizeDir, pathKey } from './paths.js';
+import { defaultCollabWorkspace, codexDefaultAccountHome, cosyeeHome, baseClaudeHome, isSafeId, normalizeDir, pathKey } from './paths.js';
 import { listLocalAgentNames, setRemoteAgentsProvider } from './delegate/agents.js';
 import { RemoteBackend } from './delegate/remote.js';
 import { CollabDb } from './collab/db.js';
@@ -132,6 +132,9 @@ import { routeFactory, TranslateService, type TranslateServiceOptions } from './
 import { TranslationStore } from './translate/store.js';
 import { resolvePiInfo } from './delegate/pi.js';
 import { Trash } from './trash.js';
+import { randomUUID } from 'node:crypto';
+import { TabsAi } from './tabs/ai.js';
+import { TabsService } from './tabs/service.js';
 import { VaultAi } from './vault/ai.js';
 import { VaultService } from './vault/index.js';
 import { StopStore } from './stops.js';
@@ -1514,6 +1517,19 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       : { route: null, reason: '没有可用的 Pi 账号（未安装或未登录）' },
     claudeDeps: claudeOneShotDeps, factory: makeTextFactory(acpMail), quota: delegateQuota,
   });
+  const tabs = new TabsService(dataHome(), vault, new TabsAi({
+    getConfig: kind => vault.getSettings().ai[kind],
+    claudeDeps: claudeOneShotDeps, factory: makeTextFactory(acpMail), quota: delegateQuota,
+  }), async text => {
+    const sessionId = randomUUID();
+    const cwd = defaultCollabWorkspace();
+    const result = await manager.deliverSessionMessage({
+      toId: sessionId, text, msgId: randomUUID(), mode: 'next', source: 'system', createCwd: cwd,
+    });
+    if (result !== 'ok') throw new Error('无法创建搜索会话');
+    broadcastGlobal({ t: 'session.focus', sessionId, cwd });
+    return sessionId;
+  });
   const scheduleDb = new SqliteSchedulerPersist(path.join(dataHome(), 'scheduler.sqlite'));
   scheduler.setPersist(scheduleDb);
   const scheduleService = new ScheduleService({
@@ -1922,6 +1938,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     tailnetApi: new TailnetApi(),
     twoFa,
     vault,
+    tabs,
     vaultAi,
     httpsUrl: opts.httpsUrl,
     tailnetDns: opts.tailnetDns,

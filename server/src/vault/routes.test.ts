@@ -358,7 +358,7 @@ describe('vault/routes (真实 HTTP 鉴权与接口)', () => {
     // types 列表与自定义类型增改
     const typesRes = await call('GET', '/api/vault/types');
     expect(typesRes.status).toBe(200);
-    expect((typesRes.json.types as Array<{ key: string }>).length).toBe(4);
+    expect((typesRes.json.types as Array<{ key: string }>).length).toBe(6);
 
     const newType = await call('POST', '/api/vault/types', {
       body: {

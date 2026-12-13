@@ -19,3 +19,4 @@
 - vault：加密存储
 - proxy：代理、阻断、直连列表、泄露监控、泄露提醒、建立中直连、Node、委派直连、域名分流、已处理事件、CLI 回收、网关就绪检查、CodeBuddy native、Edge 语音、Google 探测、重编译、浏览器语言
 - scheduler：定时任务
+- tabs：Chrome 扩展、标签归档、书签整理

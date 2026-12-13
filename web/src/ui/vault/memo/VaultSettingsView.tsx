@@ -6,6 +6,7 @@ import { ModelRoutePicker } from '../../context/ModelRoutePicker';
 import { useRouteModelSources } from '../../context/useRouteModelSources';
 import type { VaultMemoClient } from '../../../core/vault/memoClient';
 import type { VaultSettings, VaultSettingsPatch } from '../../../core/vault/memoTypes';
+import { TabsExtensionSection, type TabsWebClient } from './TabsExtensionSection';
 
 export interface VaultSettingsViewProps {
   client: VaultMemoClient;
@@ -14,6 +15,8 @@ export interface VaultSettingsViewProps {
   onBack: () => void;
   onOpenSync?: () => void;
   onToast: (msg: string) => void;
+  /** Chrome 扩展区块的接口；预览页传 mock，缺省走 /api/tabs */
+  tabsClient?: TabsWebClient;
 }
 
 type AiKind = 'organize' | 'search';
@@ -33,7 +36,7 @@ const AI_COPY: Record<AiKind, { title: string; label: string; prefix: string; hi
   },
 };
 
-export function VaultSettingsView({ client, settings, onSettings, onBack, onOpenSync, onToast }: VaultSettingsViewProps) {
+export function VaultSettingsView({ client, settings, onSettings, onBack, onOpenSync, onToast, tabsClient }: VaultSettingsViewProps) {
   const sources = useRouteModelSources();
   const [busy, setBusy] = useState<string | null>(null);
   const [status, setStatus] = useState<{ masterSet: boolean; unlocked: boolean } | null>(null);
@@ -216,6 +219,8 @@ export function VaultSettingsView({ client, settings, onSettings, onBack, onOpen
           </div>
         </form>
       </section>
+
+      <TabsExtensionSection client={tabsClient} onToast={onToast} />
 
       {onOpenSync && (
         <section className="cz-vault-settings__group" aria-labelledby="vault-set-sync">

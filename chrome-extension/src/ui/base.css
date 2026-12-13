@@ -1,0 +1,24 @@
+/* 扩展页面基础：弹窗高度随内容，宽度固定；配对页是普通标签页。 */
+html, body, #root { height: auto; }
+body { background: var(--bg); }
+:root { --cx-fill: color-mix(in srgb, var(--text) 6%, transparent); }
+body.cx-popup { width: 380px; min-height: 240px; max-height: 600px; overflow: hidden; }
+
+.cx-muted { color: var(--text-3); }
+.cx-ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+
+/* 页内提示条：未运行、保险箱未启用、大量降级等 */
+.cx-note {
+  display: flex; align-items: flex-start; gap: var(--sp-2);
+  padding: var(--sp-2) var(--sp-3);
+  border-radius: var(--r-sm);
+  background: var(--cx-fill);
+  border: 1px solid transparent;
+  font-size: var(--fs-sm);
+  color: var(--text-2);
+}
+.cx-note--warn { border-color: color-mix(in srgb, var(--warn) 45%, var(--border)); }
+.cx-note--warn .cx-note__icon { color: var(--warn); }
+.cx-note__icon { flex: none; margin-top: 2px; color: var(--text-3); }
+.cx-note__body { flex: 1; min-width: 0; }
+.cx-note__action { flex: none; align-self: center; }

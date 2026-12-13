@@ -62,6 +62,9 @@ import { TranslateInputError, type TranslateService } from './translate/service.
 import { MAX_STT_SECONDS, SpeechNotReady } from './speech/index.js';
 import type { Trash } from './trash.js';
 import { TWOFA_IMPORT_BODY_LIMIT, TwoFaConflictError, type TwoFaService } from './twofa/index.js';
+import { TABS_EXT_PREFIX, TABS_EXT_TOKEN_HEADER } from '@cosyee/shared';
+import { handleTabsRoute } from './tabs/routes.js';
+import type { TabsService } from './tabs/service.js';
 import { handleVaultAiRoute } from './vault/aiRoutes.js';
 import { resolveSecretRequest } from './vault/mcp.js';
 import { assertVaultSessionOnly, assertVaultUnlocked, VaultLockedError, handleVaultRoute, type AuthedRequest, type VaultService } from './vault/index.js';
@@ -189,6 +192,7 @@ export interface HttpDeps {
   translate?: Pick<TranslateService, 'state' | 'setConfig' | 'handle' | 'removeEntry'>;
   /** 2FA 保管库与 GitHub 同步（见 twofa/）；不传则 /api/2fa 接口 404 */
   twoFa?: TwoFaService;
+  tabs?: TabsService;
   /** 通用加密存储 vault（见 vault/）；不传则 /api/vault 接口 404 */
   vault?: VaultService;
   vaultAi?: import('./vault/ai.js').VaultAi;
@@ -2932,6 +2936,10 @@ export function createHandler(deps: HttpDeps) {
     const q = url.searchParams;
     let m: RegExpExecArray | null;
 
+    if (deps.tabs && p.startsWith('/api/tabs/')) {
+      return handleTabsRoute(deps.tabs, req, res, url, readJson, sendJson);
+    }
+
     if (method === 'GET' && p === '/api/bootstrap') {
       const b: Bootstrap = {
         version: deps.version,
@@ -4562,6 +4570,9 @@ export function createHandler(deps: HttpDeps) {
       const bindHost = deps.host ?? '127.0.0.1';
       const url = new URL(req.url ?? '/', `http://127.0.0.1:${port}`);
       perfPath = url.pathname;
+      if (req.headers[TABS_EXT_TOKEN_HEADER] !== undefined && !url.pathname.startsWith(TABS_EXT_PREFIX)) {
+        return sendJson(res, 403, { code: 'FORBIDDEN', error: '扩展令牌仅限扩展接口' });
+      }
       if (url.pathname.startsWith('/.well-known/oauth-protected-resource')) {
         perfPath = '/.well-known/oauth-protected-resource';
         return sendJson(res, 404, {});
@@ -4615,6 +4626,19 @@ export function createHandler(deps: HttpDeps) {
         if (!fromLocal(req) && (bindHost !== TAILSCALE_MODE || !deps.codebuddyKeys?.enabled())) throw new HttpError(404, '未找到');
         if (!hostAllowed(req.headers.host, port, bindHost)) throw new HttpError(403, 'Host 不允许');
         return gw.handle(req, res, url.pathname.slice(CODEBUDDY_GATEWAY_PREFIX.length));
+      }
+      if (url.pathname.startsWith(TABS_EXT_PREFIX)) {
+        // Chrome 扩展后台发 GET 时不带 Origin：带了就必须是扩展来源；不带时只认令牌（网页跨域带自定义头必经预检，预检带 Origin 会被拒）。
+        const origin = req.headers.origin;
+        const extensionId = /^chrome-extension:\/\/([a-p]{32})$/.exec(origin ?? '')?.[1];
+        const pair = url.pathname === TABS_EXT_PREFIX + 'pair';
+        if (!deps.tabs || (origin !== undefined || pair ? !extensionId : false) || !fromLocal(req) || !hostAllowed(req.headers.host, port, bindHost)) {
+          return sendJson(res, 403, { code: 'FORBIDDEN', error: '扩展来源不允许' });
+        }
+        const profileId = pair ? undefined : deps.tabs.pairings.authenticate(extensionId, req.headers[TABS_EXT_TOKEN_HEADER]);
+        if (!pair && !profileId) return sendJson(res, 403, { code: 'FORBIDDEN', error: '扩展令牌无效' });
+        await handleTabsRoute(deps.tabs, req, res, url, readJson, sendJson, { extensionId, profileId });
+        return;
       }
       // 令牌放最前面：没带令牌的请求不暴露任何其它信息（请求头或 cookie 任一匹配即可）。
       // Agent 令牌（x-cosyee-agent-token）只允许访问 /api/2fa/agent/*、/api/mail/agent/*、/api/video/agent/*、/api/browser/agent/*、/api/delegate/agent/*、/api/offices/agent/*、/api/toolkit/agent/* 、草图自检渲染与 evolve 包装脚本路由，不能用于其它路由。

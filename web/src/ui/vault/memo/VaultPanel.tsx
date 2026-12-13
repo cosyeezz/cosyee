@@ -13,6 +13,7 @@ import { MemoRow } from './MemoRow';
 import { MemoEditForm, type MemoFormValues } from './MemoEditForm';
 import { MemoComposer } from './MemoComposer';
 import { VaultSettingsView } from './VaultSettingsView';
+import type { TabsWebClient } from './TabsExtensionSection';
 import { UnlockDialog } from './UnlockDialog';
 import { pendingSecrets } from './memoFormat';
 import './VaultPanel.css';
@@ -57,6 +58,8 @@ export interface VaultPanelProps {
   disableOutsideClose?: boolean;
   /** 仅调试/截图：新建页预填原文 */
   devComposeText?: string;
+  /** 设置页「Chrome 扩展」区块的接口（dev 页注入） */
+  tabsClient?: TabsWebClient;
 }
 
 function isOverlayTarget(el: Element | null) {
@@ -75,6 +78,7 @@ export function VaultPanel({
   forceNarrow = false,
   disableOutsideClose = false,
   devComposeText,
+  tabsClient,
 }: VaultPanelProps) {
   const record = useUsageRecorder(client, open);
   const [sort, setSort] = useState<MemoSortMode>(() => {
@@ -334,6 +338,7 @@ export function VaultPanel({
           onBack={() => setView('detail')}
           onOpenSync={onOpenSync}
           onToast={showToast}
+          tabsClient={tabsClient}
         />
       );
     }

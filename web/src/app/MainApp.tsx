@@ -1417,6 +1417,11 @@ export function MainApp() {
 
   // 全局消息：会话列表刷新（任何工作空间的变化都可能影响置顶里的行）、侧栏整体刷新、账号切换、错误提示
   useEffect(() => socket.on((m) => {
+    if (m.t === 'session.focus') {
+      // Chrome 扩展的 AI 搜索新建了会话：切过去（会话建在默认协作工作空间，列表可能还没刷新到它）
+      selectSessionRef.current(m.sessionId, m.cwd ?? collabDirRef.current ?? undefined);
+      return;
+    }
     if (m.t === 'sessions.changed') {
       // 侧栏显示所有工作空间的会话：列表里任何一个工作空间有变化都要重读（150ms 尾部防抖合并）
       if (samePath(m.cwd, cwd) || wsListRef.current.some((w) => samePath(w.path, m.cwd)) || (collabDirRef.current && samePath(m.cwd, collabDirRef.current))) {

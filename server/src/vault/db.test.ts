@@ -41,12 +41,12 @@ afterEach(() => {
 });
 
 describe('vault/db (第二版类型模型本地存储)', () => {
-  it('启动自动初始化 4 个内置类型并按参数并集升级（旧库少参数启动后补齐，旧参数永不删除）', () => {
+  it('启动自动初始化 6 个内置类型并按参数并集升级（旧库少参数启动后补齐，旧参数永不删除）', () => {
     const dir = makeTmpDir();
     const key = generateDataKey();
     const db1 = openDb(dir, key);
     const types = db1.listTypes();
-    expect(types.map((t) => t.key).sort()).toEqual(['login', 'mail', 'note', 'otp']);
+    expect(types.map((t) => t.key).sort()).toEqual(['login', 'mail', 'note', 'otp', 'tab', 'tabprofile']);
     const otp = types.find((t) => t.key === 'otp')!;
     expect(otp.builtin).toBe(true);
     expect(otp.aliases).toEqual(['2FA', 'TOTP', '两步验证']);

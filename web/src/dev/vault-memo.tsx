@@ -1,10 +1,11 @@
-// 保险箱备忘录面板调试页（?dev=vault-memo&scene=ready|empty|organize|settings|locked&tab=login|note|otp&theme=dark|light&narrow=1&select=0）
+// 保险箱备忘录面板调试页（?dev=vault-memo&scene=ready|empty|organize|settings|locked&tab=login|note|otp&theme=dark|light&narrow=1&select=0&tabs=ready|empty|error）
 // 纯内存 mock，不依赖后端；locked 场景解锁密码为 1234。
 import { useEffect, useMemo, useState } from 'react';
 import '../ui/layout/AppShell.css';
 import { VaultPanel, type VaultTab } from '../ui/vault/memo/VaultPanel';
 import { makeVaultMemoMock } from './vaultMemoMock';
 import { buildScenarioData, createMockClient } from './twofa';
+import { makeTabsMock } from './tabsMock';
 
 export default function VaultMemoDevPage() {
   const params = new URLSearchParams(location.search);
@@ -26,6 +27,7 @@ export default function VaultMemoDevPage() {
     () => createMockClient(buildScenarioData(scene === 'empty' ? 'empty' : 'default').data),
     [scene],
   );
+  const tabsClient = useMemo(() => makeTabsMock(params.get('tabs') ?? 'ready'), []);
   const [focus, setFocus] = useState<string | null>(null);
   const [open, setOpen] = useState(true);
 
@@ -58,6 +60,7 @@ export default function VaultMemoDevPage() {
         onOpenSync={() => undefined}
         forceNarrow={forceNarrow}
         disableOutsideClose
+        tabsClient={tabsClient}
         devComposeText={scene === 'organize' ? '公司 VPN vpn.corp.example.com\n账号 zhangsan 密码 Abc12345\n工作日 9 点后才能连' : undefined}
       />
     </div>
