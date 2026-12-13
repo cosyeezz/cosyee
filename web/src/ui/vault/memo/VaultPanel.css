@@ -355,6 +355,8 @@
   white-space: nowrap;
 }
 .cz-vault-field__value > .cz-secret { flex: 1 1 auto; min-width: 0; }
+/* 密码框内的图标按钮 24px：收紧上下内边距，与其他字段同为 --ctl-md 高 */
+.cz-vault-field__value .ui-secret__box:not(.is-multiline) { padding-top: 1px; padding-bottom: 1px; }
 .cz-vault-field__pending { color: var(--dot-attention); font-size: var(--fs-xs); }
 
 .cz-vault-note { margin-top: var(--sp-3); font-size: var(--fs-sm); }
