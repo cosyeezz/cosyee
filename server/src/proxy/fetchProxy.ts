@@ -6,8 +6,10 @@ const hosts = new Set([
   'raw.githubusercontent.com', 'codeload.github.com', 'release-assets.githubusercontent.com',
 ]);
 
-function allowed(target: URL): boolean {
-  return target.protocol === 'https:' && !target.port && !target.username && !target.password && hosts.has(target.hostname);
+function allowed(target: URL, raw = target.href): boolean {
+  // WHATWG URL 会把 https://host:443 的默认端口归一成空串，这里再看原始串里是否写了端口。
+  const implicit = !target.port && !/:[0-9]+(?:[/?#]|$)/.test(raw.slice(raw.indexOf('//') + 2));
+  return target.protocol === 'https:' && implicit && !target.username && !target.password && hosts.has(target.hostname);
 }
 
 async function rewriteManifest(response: Response, origin: string): Promise<string> {
@@ -42,7 +44,7 @@ export async function handleProxyFetch(
     if (!URL.canParse(raw)) return fail(400, '下载地址无效');
     let target = new URL(raw);
     for (let hops = 0; ; hops++) {
-      if (!allowed(target)) return fail(403, '下载地址不允许');
+      if (!allowed(target, hops ? target.href : raw)) return fail(403, '下载地址不允许');
       const upstream = await request(target, { headers, redirect: 'manual', signal: controller.signal });
       if ([301, 302, 303, 307, 308].includes(upstream.status)) {
         await upstream.body?.cancel();

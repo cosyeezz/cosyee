@@ -341,6 +341,28 @@ describe('设置与服务', () => {
     });
   });
 
+  it('切换上游时清掉旧的 HTTP 健康结论', async () => {
+    const store = new ProxySettingsStore(path.join(dir, 'settings.json'));
+    store.save({ ...defaultProxySettings(), mode: 'custom', customUrl: 'http://127.0.0.1:1' });
+    let ok = true;
+    const svc = new ProxyService({
+      store, applyGlobals: false, timers: false,
+      probe204: async () => ok, probeExit: async () => { throw new Error('x'); },
+    });
+    await svc.start();
+    try {
+      await svc.update({ customUrl: 'http://127.0.0.1:2' });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(svc.status().health.httpOk).toBe(true);
+      ok = false;
+      await svc.update({ customUrl: 'http://127.0.0.1:3' });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(svc.status().health.httpOk).toBe(false);
+    } finally {
+      await svc.stop();
+    }
+  });
+
   it('custom 模式：启动网关、持久化端口、发布运行时；上游不可达时状态为不可达', async () => {
     const store = new ProxySettingsStore(path.join(dir, 'settings.json'));
     store.save({ ...defaultProxySettings(), mode: 'custom', customUrl: 'http://127.0.0.1:1' });

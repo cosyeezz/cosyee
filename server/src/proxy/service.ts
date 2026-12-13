@@ -239,17 +239,18 @@ export class ProxyService {
       this.upstreamError = undefined;
     }
     if (describeUpstream(this.upstream) !== before) {
-      this.health = { ...this.health, upstream: describeUpstream(this.upstream), reachable: null };
+      this.health = { ...this.health, upstream: describeUpstream(this.upstream), reachable: null, httpOk: null, httpCheckedAt: null };
       if (!force) {
         this.exit = null;
         void this.refreshExit();
       }
+      void this.httpCheck();
     }
   }
 
   private markUnreachable(): void {
     if (this.settings.mode === 'off') return;
-    this.health = { ...this.health, reachable: false, error: '上游代理连接失败' };
+    this.health = { ...this.health, reachable: false, httpOk: null, httpCheckedAt: null, error: '上游代理连接失败' };
   }
 
   private async tick(): Promise<void> {
@@ -273,6 +274,7 @@ export class ProxyService {
     if (ok && was === false && !this.exit) void this.refreshExit();
   }
 
+  /** 经网关探一次 204；换上游 / 重启网关时也用它即时刷新，避免状态里留着旧上游的结论 */
   private async httpCheck(): Promise<void> {
     const port = this.gateway?.port;
     if (this.settings.mode === 'off' || !port || !this.upstream) return;

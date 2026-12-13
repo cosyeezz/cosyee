@@ -45,7 +45,7 @@ afterAll(() => {
 function get(url: string, opts = '', headers = {}) {
   return fetch(base + '/api/proxy/fetch?url=' + encodeURIComponent(url) + opts, { headers });
 }
-it.each(['http://github.com/', 'https://github.com.invalid/', 'https://github.com@evil.com/', 'https://github.com:8443/', 'https://github.com/bad'])('拒绝 %s', async url => {
+it.each(['http://github.com/', 'https://github.com.invalid/', 'https://github.com@evil.com/', 'https://github.com:8443/', 'https://github.com:443/', 'https://github.com:443/bad'])('拒绝 %s', async url => {
   expect((await get(url)).status).toBe(403);
 });
 it('允许 GitHub，透传 Range 和响应头', async () => {
