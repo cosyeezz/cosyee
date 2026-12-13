@@ -25,10 +25,10 @@ const context = vi.fn();
 const usage = vi.fn();
 const native = vi.fn();
 
-function make(isNew = true) {
+function make(isNew = true, nativeId = 'thread-test') {
   const signals = lifecycle = new EventEmitter();
   return createCodexEngine({
-    sessionId: 'codex-test', cwd, config, isNew,
+    sessionId: nativeId === 'thread-test' ? 'codex-test' : 'branch-test', cwd, config, isNew,
     advisor: new CompactAdvisor({ limits: () => null }), decisionStore: new DecisionStore(cwd),
     evolve: { monitor } as never,
     flagSettings: () => ({ skillOverrides: { 'test-visible': 'on', 'test-hidden': 'off' } }),
@@ -50,7 +50,7 @@ function make(isNew = true) {
   }, {
     onContext: context,
     codexPath: fileURLToPath(new URL('./fake-app-server.mjs', import.meta.url)),
-    accountDir: path.join(cwd, 'agent'), nativeId: isNew ? undefined : 'thread-test', onUsage: usage, onNativeId: native,
+    accountDir: path.join(cwd, 'agent'), nativeId: isNew ? undefined : nativeId, onUsage: usage, onNativeId: native,
   });
 }
 
@@ -143,6 +143,34 @@ it('只运行委派子代理，initInfo 与主会话初始化事件列出相同�
   await idle();
   expect(events.find(e => e.subtype === 'init')).toMatchObject(info);
   expect(read(engine['store'].file).some(e => e.subtype === 'init' || e.type === 'result')).toBe(false);
+});
+
+it('非只读桥工具 record_decision 通过 Codex 审批', async () => {
+  engine.send('decision', config);
+  await idle();
+  expect(events.find(e => e.message?.content?.[0]?.tool_use_id === 'decision')?.message.content[0])
+    .toMatchObject({ type: 'tool_result', content: 'ok' });
+});
+
+it('分支立即续发且源线程仍可续发', async () => {
+  await history();
+  const source = engine;
+  const signals = lifecycle;
+  const id = await source.fork();
+  engine = make(false, id);
+  try {
+    await engine.loadSession();
+    engine.send('branch', config);
+    await idle();
+  } finally {
+    await close();
+    engine = source;
+    lifecycle = signals;
+  }
+  engine.send('source', config);
+  await idle();
+  expect(read().filter(r => r.method === 'turn/start').slice(-2).map(r => r.params.threadId))
+    .toEqual([id, 'thread-test']);
 });
 
 it('打断走 turn/interrupt 并收尾', async () => {
@@ -414,7 +442,8 @@ it('按上一轮分支、按当前轮回退，续写接回正确父节点', asyn
     controlRequests: ['get_context_usage'], images: true });
   const rows = await history();
   expect(await engine.fork('second')).toBe('fork-test');
-  expect(read().slice(-3).map(r => r.method)).toEqual(['thread/turns/list', 'thread/turns/list', 'thread/fork']);
+  expect(read().filter(r => r.method.startsWith('thread/')).slice(-3).map(r => r.method))
+    .toEqual(['thread/turns/list', 'thread/turns/list', 'thread/fork']);
   expect(read().at(-1)?.params).toEqual({ threadId: 'thread-test', lastTurnId: 'turn-1' });
   expect(await engine.fork()).toBe('fork-test');
   expect(read().at(-1)?.params).toEqual({ threadId: 'thread-test' });

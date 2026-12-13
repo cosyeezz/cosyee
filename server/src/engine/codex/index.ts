@@ -76,6 +76,7 @@ export class CodexEngine extends EngineCore implements MainEngine {
   private bridgeTools: string[] = [];
   private items = new Map<string, Json>();
   private proc?: CodexProc;
+  private forkProc?: CodexProc;
   private startup?: Promise<CodexProc>;
   private store: TranscriptStore;
   private shaper: CcShaper;
@@ -171,18 +172,14 @@ export class CodexEngine extends EngineCore implements MainEngine {
     });
   }
 
-  private async boot() {
+  private createProc(env: NodeJS.ProcessEnv) {
     const { accountDir, codexPath } = this.extra;
     const info = resolveCodexInfo({ ...process.env, COSYEE_CODEX: codexPath });
     if (!info) throw new Error('找不到 Codex');
     const script = /\.[cm]?js$/i.test(info.execPath);
     const version = script ? null : probeCodexVersion(info.execPath, process.env);
     if (version && versionLess(version, MIN_CODEX_VERSION)) throw new Error('Codex 版本过低，需要 ' + MIN_CODEX_VERSION);
-    const env = this.options.extraEnv?.() ?? {};
-    const bridge = this.bridge = registerBridge(this, this.options, env.COSYEE_API_URL ?? '');
-    this.bridgeTools = await bridge.tools();
-    if (!this.alive) throw new Error('Codex 已关闭');
-    const proc = this.proc = new CodexProc(this.sessionId, info, this.cwd,
+    return new CodexProc(this.sessionId, info, this.cwd,
       { id: this.accountId ?? 'default', dir: accountDir }, 0, {
         textOnly: false, skipDelegateArgs: true, extraArgs,
         spawn, kill: killTree, killSync: killTreeSync, now: Date.now,
@@ -190,6 +187,14 @@ export class CodexEngine extends EngineCore implements MainEngine {
         onServerRequest: (method, params) => this.incoming(method, params as Json),
         baseEnv: { ...process.env, ...env }, onGone: () => {},
       });
+  }
+
+  private async boot() {
+    const env = this.options.extraEnv?.() ?? {};
+    const bridge = this.bridge = registerBridge(this, this.options, env.COSYEE_API_URL ?? '');
+    this.bridgeTools = await bridge.tools();
+    if (!this.alive) throw new Error('Codex 已关闭');
+    const proc = this.proc = this.createProc(env);
     let attached = false;
     proc.onGone(error => {
       bridge.dispose();
@@ -493,9 +498,19 @@ export class CodexEngine extends EngineCore implements MainEngine {
         if (!point.lastTurnId) throw new HttpError(400, '这已经是第一条消息，它之前没有可分支的内容');
         params.lastTurnId = point.lastTurnId;
       }
-      const { thread } = await proc.request('thread/fork', params);
-      if (!thread?.id || thread.id === threadId) throw new Error('Codex 没有返回新线程');
-      return thread.id as string;
+      // unsubscribe 有卸载宽限期。独立进程从磁盘分支，退出释放写锁后再让新会话恢复。
+      if (!this.alive) throw new Error('Codex 已关闭');
+      const worker = this.forkProc = this.createProc(this.options.extraEnv?.() ?? {});
+      try {
+        await worker.ready;
+        const { thread } = await worker.request('thread/fork', params);
+        if (!thread?.id || thread.id === threadId) throw new Error('Codex 没有返回新线程');
+        return thread.id as string;
+      } finally {
+        worker.shutdown(new Error('Codex 分支操作结束'));
+        await worker.whenClosed();
+        this.forkProc = undefined;
+      }
     });
   }
 
@@ -512,12 +527,14 @@ export class CodexEngine extends EngineCore implements MainEngine {
 
   override shutdown() {
     super.shutdown();
+    this.forkProc?.shutdown(new Error('Codex 已关闭'));
     if (this.proc) this.proc.shutdown(new Error('Codex 已关闭'));
     else this.exit();
   }
   kill() { this.shutdown(); }
   killSync() {
     super.shutdown();
+    this.forkProc?.shutdown(new Error('Codex 已关闭'), { sync: true });
     if (this.proc) this.proc.shutdown(new Error('Codex 已关闭'), { sync: true });
     else this.exit();
   }

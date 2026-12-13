@@ -36,7 +36,7 @@ codex 已与 cc、agy、pi 并列为第四个主会话引擎（`shared/src/proto
 
 agy 的 PreToolUse hook 返回 `{}` 被 CLI 当作**拒绝**，导致主会话所有工具全被拒、错误信息还是空的（`tool call denied by pre-tool hook:` 后面什么都没有）。修法：所有「不表态」的分支都显式返回 `{"decision":"allow"}`，只有真正要拒才 deny。提交 7902daed，位置 `server/src/accounts/agy-env.ts:288`。
 
-**codex** 对原生命令、文件和权限请求逐项应答（`engine/codex/index.ts:242`）。MCP 工具调用不发审批请求，另走宿主 gate。
+**codex** 对原生命令、文件和权限请求逐项应答。仅 cosyee 桥配置为由宿主 gate 审批工具调用。
 
 ### 3.2 一个工具名违规，整组工具消失
 
@@ -128,7 +128,7 @@ codex 对齐时需要特别确认的几行：fork / rewind / 插话 / 压缩 / �
 
 - 委派层的 `features.hooks=false` 只在 textOnly 配置里（`delegate/codexAppServer.ts:231–240,405,1231`）。主会话传 `textOnly: false`，另用 extraArgs 显式关闭 hooks（`engine/codex/index.ts:48–51,187`）。
 - 主会话注册 `mcp_servers.cosyee`，桥必须用 `naming: 'bare'`。例如 tools/list 列出 `record_decision`，codex 自带 `mcp__cosyee__` 前缀，按 cc 命名会重复。事件侧按 server 和 tool 拼回完整名（`engine/codex/index.ts:218`、`engine/codex/bridge.ts:32`、`engine/kit/mcpBridge.ts:92`、`engine/codex/events.ts:48`）。
-- MCP 工具调用不发审批请求。宿主在 `engineRpc` 的 `tools/call` 分发前调用 gate，桥补回前缀后检查排空、计划模式和工具权限（`engine/kit/mcpBridge.ts:83–100`、`engine/codex/bridge.ts:13–18,33`）。原生命令、文件和权限请求另走审批回调，计划模式的轮次沙箱为 readOnly（`delegate/codexProtocol.ts:160–162`、`engine/codex/index.ts:242–265,339–340`）。
+- Codex 0.177.3 可通过 `mcpServer/elicitation/request` 审批工具调用（`_meta.codex_approval_kind = "mcp_tool_call"`）。仅给 `mcp_servers.cosyee` 设置 `default_tools_approval_mode = "approve"`，普通 elicitation 仍拒绝。宿主在 `engineRpc` 的 `tools/call` 分发前调用 gate，补回前缀后检查排空、计划模式和工具权限（`engine/kit/mcpBridge.ts:83–100`、`engine/codex/bridge.ts:61`）。原生命令、文件和权限请求另走审批回调，计划模式的轮次沙箱为 readOnly。
 
 ### 7.3 能力与历史边界
 
@@ -137,7 +137,7 @@ codex 对齐时需要特别确认的几行：fork / rewind / 插话 / 压缩 / �
 | 场景 | 实现与判据 | 依据 |
 |---|---|---|
 | 插话与中断 | 活动轮用 `turn/steer`，中断用 `turn/interrupt` | 108、328–330、468 |
-| 分支与回退 | `thread/fork` 和 `thread/revert` 只支持整轮。以插话为目标返回 400 | 488–510、`engine/codex/history.ts:34–45,68` |
+| 分支与回退 | 独立进程执行 `thread/fork`，等退出释放写锁再返回。分支和 `thread/revert` 只支持整轮。以插话为目标返回 400 | 493–527、`engine/codex/history.ts:34–45,68` |
 | 宿主压缩 | `compact: 'host'`。发出 `thread/compact/start` 后等 `turn/completed`。仅 completed、未取消、无 error 和失败条目时结束压缩并将已有纪要排队一次 | 298、405–428、`delegate/codexProtocol.ts:142` |
 | 隐藏注入 | 优先用 `thread/inject_items` 写 developer 消息。请求失败且进程仍在时拼入模型输入。两条路径都不把隐藏内容写进用户转录 | 286、308–327 |
 | 图片与控制请求 | 支持本地图片 localImage，控制请求仅支持 get_context_usage | 321–325、472 |

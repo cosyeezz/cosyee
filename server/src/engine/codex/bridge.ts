@@ -57,7 +57,8 @@ export function registerBridge(engine: CodexEngine, init: RunnerInit, apiUrl: st
   });
   return {
     ...mcp,
-    config: { url: api.origin + '/mcp/engine/' + mcp.token, tool_timeout_sec: 1800 },
+    // 桥工具在宿主 tools/call 统一审批，避免 Codex 先发工具审批 elicitation。
+    config: { url: api.origin + '/mcp/engine/' + mcp.token, tool_timeout_sec: 1800, default_tools_approval_mode: 'approve' },
     async tools() {
       const reply = await engineRpc(mcp.token, async () => ({ method: 'tools/list', id: 1 }));
       return ((reply.body as Json).result.tools as Json[]).map(t => ccTool('codex', t.name, {}, true).name);

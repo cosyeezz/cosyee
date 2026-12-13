@@ -9,7 +9,7 @@ paths:
 ## 概要
 
 - createCodexEngine 为每个会话创建独立 CodexProc。跳过委派 tuning，启动与恢复都传 developerInstructions 和 shell 会话身份。nativeId 保存 threadId，恢复时只读宿主转录，不导入原生 turns。
-- runningSubagent 固定返回 delegate。initInfo 和 turnStart 共用 sessionInfo，列出当前模型、映射为 cc 名的原生工具和 visibleSkills 筛选出的技能。
+- runningSubagent 固定返回 delegate。initInfo 和 turnStart 共用 sessionInfo。前端工具面板用 cc 事件名展示和管理工具，模型看到的原生工具名可能不同。fileChange 映射到 Write 或 Edit，webSearch 映射到 WebSearch 或 WebFetch，imageView 映射到 Read，commandExecution 映射到 Bash。
 - CodexEvents 把通知交给 CcShaper。system init 和 result 仅实时发送，TranscriptStore 与 Agy、Pi 共用落盘规则。CodexUsageAdapter 单独向账本报告用量。get_context_usage 取最近一次 last.totalTokens 和 modelContextWindow，缺数据时返回空对象。
 - 交接设置按 codex:<账号 ID> 保存。Claude 仍读写原账号键，避免 default 互相覆盖。
 - Manager 通过 CodexAccounts 绑定账号，按账号缓存 model/list，额度读取 account/rateLimits/read。换号复用 migrateSession 复制 rollout，恢复失败回滚绑定。工具监控上报 codex。
@@ -21,6 +21,9 @@ paths:
 - historyPoint 用 thread/turns/list 正序分页，按用户消息顺序定位，已有 clientId 时再校对 UUID。分支保留目标前一轮，回退排除目标轮并重建转录写入链。原生回退失败恢复文件备份。
 
 ## 踩坑
+
+- Codex 0.177.3 在 untrusted 下会用 mcpServer/elicitation/request 审批未注解的 MCP 工具，decline 会导致 user rejected MCP tool call。仅给 cosyee 桥设置 default_tools_approval_mode = "approve"，由宿主 tools/call 执行权限检查。普通 elicitation 仍拒绝。
+- thread/fork 会加载新线程并占用写锁，thread/unsubscribe 有卸载宽限期。独立 app-server 按源 threadId 从磁盘分支，等进程退出再返回新 ID，避免立即恢复报 active writer。
 
 - contextCompaction 的协议只含 id/type，不能要求 item.status 为成功。额外收到 failed、declined 或错误一律拒绝，五分钟未完成关闭当前进程。
 - thread/fork 的 lastTurnId 包含指定轮，thread/revert 的 beforeTurnId 排除指定轮。插话不能单独截断，两种操作都返回 400。第一轮之前无内容不能分支。历史对不齐时拒绝操作，legacy 线程不支持原生回退。

@@ -5,7 +5,32 @@ import readline from 'node:readline';
 
 const cwd = process.cwd();
 const write = msg => process.stdout.write(JSON.stringify(msg) + '\n');
-const threadId = 'thread-test';
+let threadId = 'thread-test';
+let bridge;
+function claimWriter(id) {
+  const file = path.join(cwd, id + '.writer');
+  if (fs.existsSync(file)) {
+    const pid = Number(fs.readFileSync(file, 'utf8'));
+    if (pid === process.pid) return;
+    try {
+      process.kill(pid, 0); // 仅检查进程是否存活，不发送信号
+      throw Error(`thread ${id} already has an active writer`);
+    } catch (e) {
+      if (e.code !== 'ESRCH') throw e;
+    }
+  }
+  fs.writeFileSync(file, String(process.pid));
+}
+
+function finishBridgeCall(accepted) {
+  notify('item/completed', { turnId: active, item: {
+    type: 'mcpToolCall', id: 'decision', server: 'cosyee', tool: 'record_decision', arguments: {},
+    status: accepted ? 'completed' : 'failed',
+    result: accepted ? { content: [{ type: 'text', text: 'ok' }] } : null,
+    error: accepted ? null : { message: 'user rejected MCP tool call' },
+  } });
+  complete('completed');
+}
 let state = 'new';
 let active;
 let ignoreInterrupt = false;
@@ -36,6 +61,11 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
   const { id, method, params: p, result } = JSON.parse(line);
   if (!method) {
     assert.ok(pending.has(id));
+    if (id === 'decision') {
+      pending.delete(id);
+      finishBridgeCall(result?.action === 'accept');
+      continue;
+    }
     // 未答保留 pending，空答不符合 schema，绝不能视为 accept。
     assert.deepEqual(result, pending.get(id));
     pending.delete(id);
@@ -66,12 +96,16 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
       case 'thread/start':
       case 'thread/resume': {
         assert.equal(state, 'ready');
-        assert.equal(p.threadId, method === 'thread/resume' ? threadId : undefined);
+        if (method === 'thread/resume') {
+          assert.ok(['thread-test', 'fork-test'].includes(p.threadId));
+          threadId = p.threadId;
+        } else assert.equal(p.threadId, undefined);
+        claimWriter(threadId);
         assert.equal(p.cwd, cwd);
         assert.ok(p.model && p.developerInstructions);
         assert.ok(p.config['shell_environment_policy.set.COSYEE_SESSION_ID']);
         assert.ok(p.config['shell_environment_policy.set.COSYEE_BROWSER_CALLER']);
-        const bridge = p.config['mcp_servers.cosyee'];
+        bridge = p.config['mcp_servers.cosyee'];
         assert.equal(bridge.tool_timeout_sec, 1800);
         assert.match(bridge.url, /^http:\/\/127\.0\.0\.1:\d+\/mcp\/engine\/[a-f0-9]{64}$/);
         state = 'thread';
@@ -83,6 +117,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
         reply({ data: [{ model: p.cursor ? 'two' : 'one' }], nextCursor: p.cursor ? null : 'second' });
         break;
       case 'thread/turns/list': {
+        fs.writeFileSync('turns.json', JSON.stringify(turns));
         assert.equal(active, undefined);
         const index = p.cursor === null ? 0 : Number(p.cursor);
         assert.deepEqual(p, { threadId, sortDirection: 'asc', itemsView: 'full', cursor: index ? String(index) : null, limit: 100 });
@@ -92,7 +127,8 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
       case 'thread/fork':
         assert.equal(active, undefined);
         assert.equal(p.threadId, threadId);
-        if (p.lastTurnId !== undefined) assert.ok(turns.some(t => t.id === p.lastTurnId));
+        if (p.lastTurnId !== undefined) assert.ok(JSON.parse(fs.readFileSync('turns.json', 'utf8')).some(t => t.id === p.lastTurnId));
+        claimWriter('fork-test');
         reply({ thread: { id: 'fork-test', turns: [] } });
         break;
       case 'thread/revert': {
@@ -161,6 +197,15 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
         turns.push({ ...turn, items: [userItem(p)] });
         notify('turn/started', { turn });
         reply({ turn });
+        if (text === 'decision') {
+          const mode = bridge.tools?.record_decision?.approval_mode ?? bridge.default_tools_approval_mode;
+          if (mode === 'approve') finishBridgeCall(true);
+          else ask('decision', 'mcpServer/elicitation/request', {
+            mode: 'form', serverName: 'cosyee', message: 'Allow record_decision?', requestedSchema: { type: 'object', properties: {} },
+            _meta: { codex_approval_kind: 'mcp_tool_call', tool_name: 'record_decision' },
+          });
+          break;
+        }
         if (text === 'crash') process.exit(2);
         ignoreInterrupt = text === 'stuck';
         if (text === 'hold' || ignoreInterrupt) break;
