@@ -1,7 +1,8 @@
-// Node 全局 dispatcher：内置 fetch 与 undici 请求按白名单分流，白名单直连，其余经本地网关。
-// 网关是本机地址，断网保护由网关负责；仅关闭时全部直连，网关未就绪时阻断非白名单请求。
+// 内置 fetch 与 undici 仅对默认域名和允许网段直拨。用户域名交给网关判定并登记连接。
+// 代理关闭时全部直连，网关未就绪时阻断所有依赖网关的请求。
 import { Agent, Dispatcher, ProxyAgent, getGlobalDispatcher, setGlobalDispatcher } from 'undici';
 import { getProxyRuntime, proxyActive, type ProxyRuntime } from './runtime.js';
+import { DEFAULT_DIRECT_DOMAINS } from '@cosyee/shared';
 import { createDirectMatcher, type DirectMatcher } from './match.js';
 
 export class CosyeeDispatcher extends Dispatcher {
@@ -24,10 +25,10 @@ export class CosyeeDispatcher extends Dispatcher {
     const rt = this.runtime();
     if (rt.mode === 'off') return { via: 'direct', dispatcher: this.directAgent };
     const host = new URL(String(origin)).hostname;
-    const key = `${rt.directCidrs.join(',')}|${rt.directDomains.join(',')}`;
+    const key = JSON.stringify(rt.directCidrs);
     if (key !== this.matcherKey) {
       this.matcherKey = key;
-      this.matcher = createDirectMatcher(rt.directCidrs, rt.directDomains);
+      this.matcher = createDirectMatcher(rt.directCidrs, DEFAULT_DIRECT_DOMAINS);
     }
     if (this.matcher.match(host)) return { via: 'direct', dispatcher: this.directAgent };
     if (!proxyActive(rt)) throw new Error(rt.gatewayError || '网关未启动，已阻断外网');

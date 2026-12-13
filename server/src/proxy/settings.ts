@@ -1,7 +1,7 @@
 // 代理设置：~/.cosyee/proxy/settings.json 的读写、默认值与校验。
 import fs from 'node:fs';
 import path from 'node:path';
-import { DEFAULT_BROWSER_LANG, isBrowserLang, DEFAULT_DIRECT_CIDRS, DEFAULT_DIRECT_DOMAINS, VIDEO_DIRECT_DOMAINS, type ProxyMode, type ProxySettings } from '@cosyee/shared';
+import { isDelegateBackendId, DEFAULT_BROWSER_LANG, isBrowserLang, DEFAULT_DIRECT_CIDRS, DEFAULT_DIRECT_DOMAINS, VIDEO_DIRECT_DOMAINS, type ProxyMode, type ProxySettings } from '@cosyee/shared';
 import { cosyeeHome } from '../paths.js';
 import { isValidCidr, normalizeDomain } from './match.js';
 import { parseUpstream } from './upstream.js';
@@ -21,6 +21,7 @@ export function defaultProxySettings(): ProxySettings {
     mode: 'off',
     customUrl: '',
     gatewayPort: 0,
+    directBackends: [],
     directCidrs: [],
     directDomains: [...VIDEO_DOMAINS],
     browserLang: DEFAULT_BROWSER_LANG,
@@ -48,6 +49,7 @@ export function normalizeSettings(raw: unknown): ProxySettings {
     ...(lastMode ? { lastMode } : {}),
     customUrl: typeof r.customUrl === 'string' ? r.customUrl.trim() : '',
     gatewayPort: Number.isInteger(port) && port > 0 && port <= 65535 ? port : 0,
+    directBackends: Array.isArray(r.directBackends) ? [...new Set(r.directBackends.filter(isDelegateBackendId))] : [],
     directCidrs: strList(r.directCidrs).filter(isValidCidr),
     directDomains: strList(r.directDomains).map(normalizeDomain).filter((x): x is string => x !== null),
     browserLang: isBrowserLang(r.browserLang) ? r.browserLang : r.keepChinese === false ? 'auto' /* 旧字段迁移 */ : DEFAULT_BROWSER_LANG,
@@ -76,6 +78,12 @@ export function mergeSettings(cur: ProxySettings, patch: Record<string, unknown>
     const s = patch.customUrl.trim();
     if (s && !parseUpstream(s)) throw new Error('自定义代理地址不合法，应为 http://host:port 或 socks5://host:port');
     next.customUrl = s;
+  }
+  if (patch.directBackends !== undefined) {
+    if (!Array.isArray(patch.directBackends) || !patch.directBackends.every(isDelegateBackendId)) {
+      throw new Error('directBackends 必须是有效的委派后端 id 数组');
+    }
+    next.directBackends = [...new Set(patch.directBackends)];
   }
   if (patch.directCidrs !== undefined) {
     if (!Array.isArray(patch.directCidrs)) throw new Error('directCidrs 必须是数组');

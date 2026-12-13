@@ -12,6 +12,7 @@ import type { DelegateEffort, DelegateModel, DelegateModelList, SubagentAvailabi
 import { dshAccountArgs, dshAccountEnv } from '../accounts/dsh-env.js';
 import { readDshAccountMeta } from '../accounts/dsh-status.js';
 import { killTree } from '../claude/bin.js';
+import { delegateEnv, delegateMeta } from '../proxy/env.js';
 import { formatSpawnCmd, recordChild } from '../childRegistry.js';
 import { dshAccountsRoot } from '../paths.js';
 import type { Json } from '../transcript.js';
@@ -274,7 +275,7 @@ export async function compactDshSession(ctx: AcpCompactContext, deps: DshCompact
     try {
       proc = spawnFn(spec.command, spec.args, {
         cwd: ctx.cwd,
-        env: spec.env,
+        env: delegateEnv(spec.env, 'dsh'),
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
         windowsVerbatimArguments: spec.verbatim,
@@ -282,7 +283,7 @@ export async function compactDshSession(ctx: AcpCompactContext, deps: DshCompact
     } catch (e) {
       return { ok: false, before: beforeKnown, detail: `无法启动临时压缩进程: ${errMsg(e)}` };
     }
-    if (proc.pid) recordChild(proc.pid, 'acp', formatSpawnCmd(spec.command, spec.args));
+    if (proc.pid) recordChild(proc.pid, 'acp', formatSpawnCmd(spec.command, spec.args), delegateMeta('dsh'));
 
     let exited = false;
     let killed = false;

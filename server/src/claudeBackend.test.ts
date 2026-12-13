@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { BackendError } from './delegate/backend.js';
+import { resetProxyRuntimeForTest, setProxyRuntime } from './proxy/runtime.js';
 import { NATIVE_SUBAGENT_TOOLS } from './delegate/mcp.js';
 import { claudeModelDisplayName, type ApiModelMap, type CachePoint, type CliModel } from '@cosyee/shared';
 import type { ApiConfig } from './accounts/api-config.js';
@@ -737,6 +738,19 @@ process.stdin.on('end', () => {
         JSON.parse((await b.run({ cwd: tmp, prompt: 'ENV_AND_ECHO:x', signal: new AbortController().signal, ...extra })).response) as { taskId: string | null; sessionId: string | null };
       expect(await ids({ taskId: 'dlg_abc', parentSessionId: 'sess-1' })).toMatchObject({ taskId: 'dlg_abc', sessionId: 'sess-1' });
       expect(await ids({})).toMatchObject({ taskId: null, sessionId: null });
+    });
+
+    it('Claude 直连委派用空值覆盖共享设置中的代理变量', async () => {
+      const b = new ClaudeBackend({ claudePath: fakeBin });
+      try {
+        setProxyRuntime({ mode: 'kernel', gatewayPort: 3128, directBackends: ['claude'] });
+        const res = await b.run({ cwd: tmp, prompt: 'ENV_AND_ECHO:x', signal: new AbortController().signal });
+        expect(JSON.parse(res.response).settings.env).toMatchObject({
+          HTTPS_PROXY: '', http_proxy: '', ALL_PROXY: '', no_proxy: '', NODE_USE_ENV_PROXY: '',
+        });
+      } finally {
+        resetProxyRuntimeForTest();
+      }
     });
 
     it('每次都带 --settings 设原生兜底自动压缩（1M 模型设 90% 窗口，200k/未知模型用 CLI 默认；API 账号合并接入环境变量），退出后删掉文件', async () => {

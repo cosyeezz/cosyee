@@ -12,6 +12,8 @@ export interface ChildRecord {
   recordedAt: number;
   kind: ChildKind;
   cmd: string;
+  backend?: string;
+  direct?: boolean;
 }
 
 export interface InitChildRegistryOptions {
@@ -85,7 +87,7 @@ export function formatSpawnCmd(command: string, args: readonly string[]): string
 }
 
 /** 同步追加一条子进程记录；未初始化时静默 no-op，写失败只 warn 不抛 */
-export function recordChild(pid: number, kind: ChildKind, cmd: string): void {
+export function recordChild(pid: number, kind: ChildKind, cmd: string, meta?: Pick<ChildRecord, 'backend' | 'direct'>): void {
   if (!state) return;
   if (!Number.isInteger(pid) || pid <= 0) return;
   const rec: ChildRecord = {
@@ -94,6 +96,7 @@ export function recordChild(pid: number, kind: ChildKind, cmd: string): void {
     pid,
     recordedAt: Date.now(),
     kind,
+    ...meta,
     cmd: cmd.trim().slice(0, MAX_CMD_LEN),
   };
   try {
@@ -204,6 +207,8 @@ function parseJournalRecords(raw: string): ChildRecord[] {
       ) {
         continue;
       }
+      if (typeof obj.backend !== 'string') delete obj.backend;
+      if (typeof obj.direct !== 'boolean') delete obj.direct;
       out.push(obj as ChildRecord);
     } catch {
       // 单行损坏（如强杀时半截写入）：跳过该行，宁漏勿误

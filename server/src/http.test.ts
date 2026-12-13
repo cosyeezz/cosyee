@@ -67,6 +67,20 @@ afterAll(async () => {
 
 const auth: Record<string, string> = {};
 
+it('POST /api/proxy/monitor/handle 校验请求，重复处理返回当前视图', async () => {
+  const handle = (body: unknown) => fetch(base + '/api/proxy/monitor/handle', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  });
+  for (const body of [{}, { id: ' ', action: 'direct' }, { id: 1, action: 'ignore' }, { id: 'x', action: 'other' }]) {
+    expect((await handle(body)).status).toBe(400);
+  }
+  for (const action of ['ignore', 'direct']) {
+    const res = await handle({ id: 'x', action });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ events: [], recentCount: 0 });
+  }
+});
+
 it('POST /api/proxy/settings 仅在出网设置变化时要求重启', async () => {
   const url = base + '/api/proxy/settings';
   const { directDomains } = await (await fetch(url)).json();

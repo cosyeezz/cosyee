@@ -3,11 +3,13 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { DEFAULT_DIRECT_DOMAINS } from '@cosyee/shared';
+import { type DelegateBackendId, DEFAULT_DIRECT_DOMAINS } from '@cosyee/shared';
 import { noProxyValue } from './match.js';
 import { getProxyRuntime, type ProxyRuntime } from './runtime.js';
 
-const PROXY_VARS = ['HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY', 'NO_PROXY', 'NODE_USE_ENV_PROXY'] as const;
+const JAVA_PROXY = /\s*-Dhttps?\.(proxyHost|proxyPort|nonProxyHosts)=\S+/g;
+const BLOCK_SSH = "echo '代理开启但缺少 connect/nc，SSH 已阻断' >&2; exit 1; #";
+export const PROXY_VARS = ['HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY', 'NO_PROXY', 'NODE_USE_ENV_PROXY'] as const;
 /** 记下服务端启动时外部环境的原值，切回 off 时恢复 */
 let original: Map<string, string | undefined> | null = null;
 
@@ -144,7 +146,7 @@ export function javaNonProxyHosts(rt: Pick<ProxyRuntime, 'directCidrs' | 'direct
     '127.*',
     '[::1]',
     ...rt.directCidrs.flatMap(cidrToJavaHosts),
-    ...rt.directDomains.map((d) => (d.startsWith('.') ? `*${d}` : d)),
+    ...DEFAULT_DIRECT_DOMAINS.map((d) => (d.startsWith('.') ? `*${d}` : d)),
   ];
   return [...new Set(hosts)].join('|');
 }
@@ -162,11 +164,11 @@ export function childExtraEnv(
   const port = rt.gatewayPort ?? 1;
   const nonProxy = javaNonProxyHosts(rt);
   const javaAdd = `-Dhttp.proxyHost=127.0.0.1 -Dhttp.proxyPort=${port} -Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort=${port} -Dhttp.nonProxyHosts=${nonProxy}`;
-  const javaOld = (envGet(base, 'JAVA_TOOL_OPTIONS') ?? '').replace(/\s*-Dhttps?\.(proxyHost|proxyPort|nonProxyHosts)=\S+/g, '').trim();
+  const javaOld = (envGet(base, 'JAVA_TOOL_OPTIONS') ?? '').replace(JAVA_PROXY, '').trim();
   out.JAVA_TOOL_OPTIONS = javaOld ? `${javaOld} ${javaAdd}` : javaAdd;
   if (!envGet(base, 'GIT_SSH_COMMAND')) {
     const ssh = gitSshCommand(port, platform, probes.connectExe, probes.nc);
-    out.GIT_SSH_COMMAND = ssh ?? "echo '代理开启但缺少 connect/nc，SSH 已阻断' >&2; exit 1; #";
+    out.GIT_SSH_COMMAND = ssh ?? BLOCK_SSH;
   }
   return out;
 }
@@ -190,6 +192,31 @@ export function withGatewayDomainEnv(env: NodeJS.ProcessEnv, rt = getProxyRuntim
     ...rt,
     directDomains: rt.directDomains.filter(domain => DEFAULT_DIRECT_DOMAINS.includes(domain)),
   });
+}
+
+export function isBackendDirect(backend: DelegateBackendId, rt = getProxyRuntime()): boolean {
+  return rt.directBackends.includes(backend);
+}
+
+export function delegateMeta(backend: DelegateBackendId) {
+  return { backend, direct: isBackendDirect(backend) };
+}
+
+export function delegateEnv(env: NodeJS.ProcessEnv, backend: DelegateBackendId): NodeJS.ProcessEnv {
+  if (!isBackendDirect(backend)) return env;
+  for (const name of PROXY_VARS) envDel(env, name);
+  for (const key of Object.keys(env)) {
+    const value = env[key];
+    if (!value) continue;
+    if (key.toUpperCase() === 'JAVA_TOOL_OPTIONS') {
+      const rest = value.replace(JAVA_PROXY, '').trim();
+      if (rest) env[key] = rest;
+      else delete env[key];
+    }
+    if (key.toUpperCase() === 'GIT_SSH_COMMAND' &&
+        value === (gitSshCommand(getProxyRuntime().gatewayPort ?? 1) ?? BLOCK_SSH)) delete env[key];
+  }
+  return env;
 }
 
 /** 测试用 */

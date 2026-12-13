@@ -4,13 +4,13 @@
 import { type ChildProcess, spawn as nodeSpawn } from 'node:child_process';
 import path from 'node:path';
 import { scheduler } from '../scheduler/index.js';
-import type { CachePoint, DelegateModelList, SubagentAvailability } from '@cosyee/shared';
+import { isDelegateBackendId, type CachePoint, type DelegateModelList, type SubagentAvailability } from '@cosyee/shared';
 import { DEFAULT_ID } from '../accounts/index.js';
 import { killTree, killTreeSync, spawnSpec, watchProxyChild } from '../claude/bin.js';
 import { formatSpawnCmd, recordChild } from '../childRegistry.js';
 import { type Json, LineSplitter } from '../transcript.js';
 import { redactSecrets } from './jsonRpc.js';
-import { withGatewayDomainEnv, withProxyChildEnv } from '../proxy/env.js';
+import { delegateEnv, delegateMeta, withGatewayDomainEnv, withProxyChildEnv } from '../proxy/env.js';
 import { BackendError, stripInheritedIdentity, type BackendCompactOptions, type BackendCompactResult, type BackendResult, type BackendRunOptions, type DelegateBackend } from './backend.js';
 import { type UsageAdapter, safePush } from './usage/index.js';
 import { acpMcpServers, type SyncedMcp } from './mcpSync.js';
@@ -468,7 +468,8 @@ function abortPromise(signal: AbortSignal): { p: Promise<'abort'>; off: () => vo
 
 function acpChildEnv(flavor: AcpFlavor, account: AcpAccountRef, variant: string): NodeJS.ProcessEnv {
   const env = stripInheritedIdentity(flavor.spawnEnv?.(account, variant) ?? process.env);
-  return flavor.gatewayDomains ? withGatewayDomainEnv(env) : withProxyChildEnv(env);
+  const child = flavor.gatewayDomains ? withGatewayDomainEnv(env) : withProxyChildEnv(env);
+  return isDelegateBackendId(flavor.id) ? delegateEnv(child, flavor.id) : child;
 }
 
 /** 一个常驻 ACP 进程 + 它上面的 JSON-RPC 连接 */
@@ -530,10 +531,11 @@ class AcpProc {
       throw new Error(`无法启动委派进程: ${errMsg(e)}`);
     }
     const proc = this.proc;
-    if (flavor.gatewayDomains) {
+    const meta = isDelegateBackendId(flavor.id) ? delegateMeta(flavor.id) : undefined;
+    if (flavor.gatewayDomains && !meta?.direct) {
       watchProxyChild(proc, () => this.shutdown(new Error('代理策略已变化，请重新发送'), { sync: true, unexpected: true }));
     }
-    if (proc.pid) recordChild(proc.pid, 'acp', formatSpawnCmd(spec.command, spec.args));
+    if (proc.pid) recordChild(proc.pid, 'acp', formatSpawnCmd(spec.command, spec.args), meta);
     const isAuthStderr = flavor.isAuthStderr ?? defaultIsAuthStderr;
     proc.stdout?.on('data', (d: Buffer | string) => {
       for (const l of this.splitter.push(d)) this.onLine(l);

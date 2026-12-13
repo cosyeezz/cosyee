@@ -1,4 +1,5 @@
 // 直连白名单匹配：CIDR（IPv4 / IPv6）与域名后缀。网关、全局 dispatcher、Chrome 参数共用。
+import { DEFAULT_DIRECT_DOMAINS } from '@cosyee/shared';
 import net from 'node:net';
 
 interface Cidr {
@@ -112,6 +113,7 @@ export function noProxyValue(cidrs: readonly string[], domains: readonly string[
   const out = new Set<string>();
   for (const c of cidrs) if (isValidCidr(c)) out.add(c.trim());
   for (const d of domains) {
+    if (!DEFAULT_DIRECT_DOMAINS.includes(d)) continue;
     const n = normalizeDomain(d);
     if (!n) continue;
     const bare = n.replace(/^\./, '');

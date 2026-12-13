@@ -1,13 +1,13 @@
 // 内置 Chrome 的代理与防泄露：启动参数、CDP 时区/语言覆盖。
-import { acceptLanguageOf } from '@cosyee/shared';
+import { DEFAULT_DIRECT_DOMAINS, acceptLanguageOf } from '@cosyee/shared';
 import { localeOf } from './exit.js';
 import { getProxyRuntime, proxyActive, type ProxyRuntime } from './runtime.js';
 
 /** 代理生效时追加的 Chrome 启动参数；未生效返回空数组 */
 export function chromeProxyArgs(rt: ProxyRuntime = getProxyRuntime()): string[] {
   if (rt.mode === 'off') return [];
-  const bypass = ['<local>', ...rt.directCidrs, ...rt.directDomains.map((d) => (d.startsWith('.') ? `*${d}` : d))];
-  const exclude = ['localhost', '127.0.0.1', '[::1]', ...rt.directDomains.flatMap((d) => {
+  const bypass = ['<local>', ...rt.directCidrs, ...DEFAULT_DIRECT_DOMAINS.map((d) => (d.startsWith('.') ? `*${d}` : d))];
+  const exclude = ['localhost', '127.0.0.1', '[::1]', ...rt.directCidrs, ...DEFAULT_DIRECT_DOMAINS.flatMap((d) => {
     const bare = d.replace(/^\./, '');
     return [bare, `*.${bare}`];
   })];

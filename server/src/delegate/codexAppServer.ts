@@ -9,6 +9,7 @@ import { BROWSER_CALLER_ENV, browserCallerOf, newProcessCaller, releaseBrowserCa
 import { codexAccountArgs, codexAccountEnv, ensureCodexHome } from '../accounts/codex-env.js';
 import { DEFAULT_ID } from '../accounts/index.js';
 import { killTree, killTreeSync, spawnSpec, watchProxyChild } from '../claude/bin.js';
+import { delegateEnv, delegateMeta, isBackendDirect } from '../proxy/env.js';
 import { formatSpawnCmd, recordChild } from '../childRegistry.js';
 import { codexMcpConfig } from './mcpSync.js';
 import { codexDefaultAccountHome } from '../paths.js';
@@ -174,6 +175,7 @@ interface CwdPool {
 }
 
 export interface Ctx {
+  backend?: 'codex';
   onServerRequest?: (method: string, params: unknown) => unknown | Promise<unknown>;
   extraArgs?: string[];
   skipDelegateArgs?: boolean;
@@ -472,9 +474,10 @@ export class CodexProc {
     const spec = ctx.skipDelegateArgs && /\.[cm]?js$/i.test(execPath)
       ? spawnSpec(process.execPath, [execPath, ...cliArgs]) : spawnSpec(execPath, cliArgs);
     try {
+      const env = stripInheritedIdentity(codexAccountEnv(account.dir, ctx.baseEnv));
       this.proc = ctx.spawn(spec.command, spec.args, {
         cwd,
-        env: stripInheritedIdentity(codexAccountEnv(account.dir, ctx.baseEnv)),
+        env: ctx.backend ? delegateEnv(env, ctx.backend) : env,
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
         windowsVerbatimArguments: spec.verbatim,
@@ -483,7 +486,7 @@ export class CodexProc {
       throw new Error(`无法启动委派进程: ${errMsg(e)}`);
     }
     const proc = this.proc;
-    if (proc.pid) recordChild(proc.pid, 'codex', formatSpawnCmd(spec.command, spec.args));
+    if (proc.pid) recordChild(proc.pid, 'codex', formatSpawnCmd(spec.command, spec.args), ctx.backend && delegateMeta(ctx.backend));
     this.conn = new JsonRpcConnection({
       write: (line) => {
         this.lastActivity = ctx.now();
@@ -497,7 +500,7 @@ export class CodexProc {
       onNotification: (method, params) => this.onNotification(method, params),
       onServerRequest: (method, params) => this.onServerRequest(method, params),
     });
-    watchProxyChild(proc, () => this.shutdown(new Error('代理策略已变化，请重新发送'), { sync: true, unexpected: true }));
+    if (!ctx.backend || !isBackendDirect(ctx.backend)) watchProxyChild(proc, () => this.shutdown(new Error('代理策略已变化，请重新发送'), { sync: true, unexpected: true }));
     proc.stdout?.on('data', (d: Buffer | string) => this.conn.feed(d));
     proc.stdout?.on('end', () => this.conn.end());
     proc.stderr?.on('data', (d: Buffer | string) => this.conn.feedStderr(d));
@@ -793,6 +796,7 @@ export class CodexPool {
 
   private spawnProc(key: string, bucket: CwdPool, execPath: string, cwd: string, account: CodexAccountRef): CodexProc {
     const p = new CodexProc(key, { execPath }, cwd, account, this.generation, {
+      backend: 'codex',
       spawn: this.spawn,
       kill: this.kill,
       killSync: this.kill === killTree ? killTreeSync : this.kill,

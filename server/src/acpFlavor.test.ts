@@ -185,6 +185,24 @@ afterEach(() => {
 });
 
 describe('通用 AcpFlavor 抽象', () => {
+  it('CodeBuddy 直连委派在网关阻断时也不继承代理环境', async () => {
+    const flavor = createFakeFlavor({
+      id: codebuddyAcpFlavor.id,
+      gatewayDomains: codebuddyAcpFlavor.gatewayDomains,
+      spawnEnv: () => ({ No_Proxy: '*', HTTPS_PROXY: 'http://old' }),
+    });
+    const { pool, spawn } = harness(flavor, {}, m => m.method === 'session/new'
+      ? { result: { sessionId: 'cb', models: { availableModels: [{ modelId: 'mock' }] } } } : undefined);
+    pools.push(pool);
+    try {
+      setProxyRuntime({ mode: 'kernel', gatewayPort: null, directBackends: ['codebuddy'] });
+      await pool.models({ binPath: 'mockcli', cwd: process.cwd(), account: { id: 'cb', label: 'test', dir: null } });
+      expect(Object.keys(spawn.mock.calls[0][2].env).filter(k => /_proxy$|^JAVA_TOOL_OPTIONS$|^GIT_SSH_COMMAND$/i.test(k))).toEqual([]);
+    } finally {
+      resetProxyRuntimeForTest();
+    }
+  });
+
   it('CodeBuddy 最终启动环境只绕过本地域名，切换网关回收旧进程', async () => {
     const flavor = createFakeFlavor({
       gatewayDomains: codebuddyAcpFlavor.gatewayDomains,

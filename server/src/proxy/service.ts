@@ -133,6 +133,7 @@ export class ProxyService {
 
   async start(): Promise<void> {
     if (this.settings.mode !== 'off') await this.activate();
+    else this.publish(); // 关闭代理时也要恢复委派直连设置，供历史事件过滤使用。
     this.monitor.configure(this.settings, this.deps.timers);
     if (this.settings.mode === 'kernel') void this.kernel.apply();
     if (this.deps.timers !== false) this.kernel.startTimers();
@@ -332,6 +333,7 @@ export class ProxyService {
       gatewayError: this.settings.mode === 'off' ? undefined : this.gatewayError,
       directCidrs: d.cidrs,
       directDomains: d.domains,
+      directBackends: this.settings.directBackends,
       browserLang: this.settings.browserLang,
       exit: this.settings.mode === 'off' ? null : this.exit,
     });

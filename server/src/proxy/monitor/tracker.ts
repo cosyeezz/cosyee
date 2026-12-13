@@ -6,12 +6,13 @@ import type { DirectMatcher } from '../match.js';
 import type { DirectSocketInfo } from '../gateway.js';
 import type { Proc, Snapshot } from './snapshot.js';
 
-type Tracked = Proc & { chain: string[] };
+type Root = { pid: number; kind?: string; cmd?: string; backend?: string; direct?: boolean };
+type Tracked = Proc & { chain: string[]; root?: Root };
 
 export class Tree {
   private current = new Map<number, Tracked>();
 
-  update(procs: Proc[], roots: number[]) {
+  update(procs: Proc[], roots: (Root | number)[]) {
     const byPid = new Map(procs.map(p => [p.pid, p]));
     const children = new Map<number, Proc[]>();
     for (const p of procs) {
@@ -38,11 +39,26 @@ export class Tree {
       }
     };
     expand();
-    for (const pid of roots) {
+    const registered = new Map<number, Root>();
+    for (const entry of roots) {
+      const pid = typeof entry === 'number' ? entry : entry.pid;
+      if (typeof entry !== 'number') registered.set(pid, entry);
       const p = byPid.get(pid);
       if (p) add(p, root ? [root.name, p.name] : [p.name]);
     }
     expand();
+    // 登记可能比进程快照晚一轮。按当前父链重新传播，父进程已退出时沿用上次身份。
+    const visited = new Set<number>();
+    const inherit = (p: Tracked): Root | undefined => {
+      if (visited.has(p.pid)) return p.root;
+      visited.add(p.pid);
+      const parent = next.get(p.ppid);
+      const old = this.current.get(p.pid);
+      return p.root = registered.get(p.pid) ??
+        (parent && (!p.startTime || parent.startTime <= p.startTime) ? inherit(parent) : undefined) ??
+        (old?.startTime === p.startTime ? old.root : undefined);
+    };
+    for (const p of next.values()) inherit(p);
     return this.current = next;
   }
 }
@@ -50,7 +66,7 @@ export class Tree {
 // 日志只追加，文件大小未变化时不重复读取。仅接受与登记时间相符的实例。
 export class Journal {
   private size = 0;
-  private entries = new Map<number, { recorded: number; start?: number }>();
+  private entries = new Map<number, { recorded: number; start?: number; root: Root }>();
   constructor(private file: string) {}
 
   roots(procs: Proc[]) {
@@ -62,8 +78,14 @@ export class Journal {
         if (!line) continue;
         try {
           const r = JSON.parse(line);
+          if (!Number.isInteger(r.pid) || !Number.isFinite(r.recordedAt)) continue;
+          const root: Root = { pid: r.pid };
+          if (typeof r.kind === 'string') root.kind = r.kind;
+          if (typeof r.cmd === 'string') root.cmd = r.cmd;
+          if (typeof r.backend === 'string') root.backend = r.backend;
+          if (typeof r.direct === 'boolean') root.direct = r.direct;
           const previous = this.entries.get(r.pid);
-          if (!previous || previous.recorded < r.recordedAt) this.entries.set(r.pid, { recorded: r.recordedAt });
+          if (!previous || previous.recorded < r.recordedAt) this.entries.set(r.pid, { recorded: r.recordedAt, root });
         } catch { /* 写入中断的记录 */ }
       }
       this.size = size;
@@ -78,7 +100,7 @@ export class Journal {
       if (!p.startTime || Math.abs(start - entry.recorded) > 5000) return false;
       entry.start = p.startTime;
       return true;
-    }).map(p => p.pid);
+    }).map(p => this.entries.get(p.pid)!.root);
   }
 }
 
@@ -108,7 +130,7 @@ export function leaks(s: Snapshot, tree: Map<number, Tracked>, exclude: Exclusio
   for (const c of s.conns) {
     const { pid, localPort, remotePort, state } = c;
     const p = tree.get(pid);
-    if (!p || exclude.kernel.includes(pid) || !['ESTABLISHED', 'SYN_SENT'].includes(state)) continue;
+    if (!p || p.root?.direct || exclude.kernel.includes(pid) || !['ESTABLISHED', 'SYN_SENT'].includes(state)) continue;
     if (listens.has(pid + ':' + localPort)) continue;
     const remote = ip(c.remoteAddress);
     if (/^127\./.test(remote) || ['0.0.0.0', '::', '::1'].includes(remote) || exclude.matcher.match(remote)) continue;
@@ -118,6 +140,7 @@ export function leaks(s: Snapshot, tree: Map<number, Tracked>, exclude: Exclusio
     if (host && exclude.matcher.match(host)) continue;
     const id = [pid, p.startTime, p.name, remote, remotePort].join('|');
     found.set(id, { ...(host ? { host, hostSource: 'dns-cache' as const } : {}),
+      kind: p.root?.kind, backend: p.root?.backend, cmd: p.root?.cmd?.slice(0, 200),
       id, pid, name: p.name, chain: p.chain, remote, remotePort, state, firstAt: now, lastAt: now, count: 1 });
   }
   return [...found.values()];

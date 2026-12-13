@@ -16,6 +16,7 @@ const ON: ProxyRuntime = {
   mode: 'custom',
   gatewayPort: 18080,
   directCidrs: [...DEFAULT_DIRECT_CIDRS],
+  directBackends: [],
   directDomains: [...DEFAULT_DIRECT_DOMAINS],
   browserLang: 'auto',
   exit: { ip: '1.2.3.4', country: 'US', timezone: 'America/Los_Angeles', acceptLanguage: 'en-US,en', source: 't', at: 1 },

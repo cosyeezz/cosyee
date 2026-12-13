@@ -2,7 +2,8 @@
 // 总开关关闭 = 全部直连，页面只剩开关；开启后选方式：跟随系统 / 自定义上游 / 内置内核（订阅与节点见 ProxyKernelPanel），各方式只显示自己的设置。
 // 上游不可达或网关起不来时一律失败，不会回落直连；直连只能经「直连列表」放行（默认已直连本机、局域网与 tailnet）。
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { BROWSER_LANGS, VIDEO_DIRECT_DOMAINS, type BrowserLang, type ProxyMode, type ProxySettings, type ProxyStatus } from '@cosyee/shared';
+import { BACKEND_LABEL } from '../flow/subagentLabels';
+import { DELEGATE_BACKEND_IDS, type DelegateBackendId, BROWSER_LANGS, VIDEO_DIRECT_DOMAINS, type BrowserLang, type ProxyMode, type ProxySettings, type ProxyStatus } from '@cosyee/shared';
 import { api } from '../../core/api';
 import { startVisibleInterval } from '../../core/visibility';
 import { formatAbsoluteTime } from '../sidebar/formatTime';
@@ -187,6 +188,13 @@ export function ProxySection({ active, kick, onNotice, onOptimize }: ProxySectio
       ? { directCidrs: [...settings.directCidrs, e.value] }
       : { directDomains: [...settings.directDomains, e.value] };
     return save('entry', patch, `已把 ${e.value} 加进直连列表，不再报警`, true);
+  };
+
+  const directBackends = settings?.directBackends ?? [];
+  const setBackendDirect = async (backend: DelegateBackendId, direct: boolean) => {
+    if (directBackends.includes(backend) === direct) return true;
+    const next = direct ? [...directBackends, backend] : directBackends.filter((id) => id !== backend);
+    return save('backend', { directBackends: next }, undefined, true);
   };
 
   const removeEntry = (kind: 'cidr' | 'domain', value: string) => {
@@ -421,10 +429,29 @@ export function ProxySection({ active, kick, onNotice, onOptimize }: ProxySectio
             </div>
           )}
           <div className="cz-evolve-net__hint">
-            只有列表里的地址会绕过代理直连；改动后重启服务与客户端生效。另已默认直连本机、局域网（10/8、172.16/12、192.168/16）、tailnet（100.64/10、.ts.net）与 .local。域名后缀同时匹配子域。
+            列表里的地址会绕过代理直连；改动后重启服务与客户端生效。另已默认直连本机、局域网（10/8、172.16/12、192.168/16）、tailnet（100.64/10、.ts.net）与 .local。域名后缀同时匹配子域。
           </div>
 
+          <h4 className="cz-evolve-proxy__sub">委派走代理</h4>
+          <div className="cz-evolve-proxy__opt">
+            {DELEGATE_BACKEND_IDS.map((id) => (
+              <label key={id} className="cz-evolve-proxy__backend">
+                <Switch
+                  size="sm"
+                  aria-label={BACKEND_LABEL[id] + ' 委派走代理'}
+                  checked={!directBackends.includes(id)}
+                  disabled={busy === 'backend'}
+                  onCheckedChange={(on) => void setBackendDirect(id, !on)}
+                />
+                {BACKEND_LABEL[id]}
+              </label>
+            ))}
+          </div>
+          <div className="cz-evolve-net__hint">关闭后该后端及其执行的命令直接出网，空闲进程立即重启生效。</div>
+
           <ProxyMonitorPanel
+            onSetBackendDirect={(id) => setBackendDirect(id, true)}
+            savingDirect={busy === 'backend' || busy === 'entry'}
             active={active}
             proxyOn={on}
             enabled={settings.monitor.enabled}

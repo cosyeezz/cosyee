@@ -2984,6 +2984,13 @@ export function createHandler(deps: HttpDeps) {
       if (method === 'GET' && p === '/api/proxy/fetch') return handleProxyFetch(req, res, url);
       if (method === 'GET' && p === '/api/proxy/status') return sendJson(res, 200, px.status());
       if (method === 'GET' && p === '/api/proxy/monitor') return sendJson(res, 200, px.monitor.view());
+      if (method === 'POST' && p === '/api/proxy/monitor/handle') {
+        const { id, action } = await readJson(req);
+        if (typeof id !== 'string' || !id.trim() || (action !== 'ignore' && action !== 'direct')) {
+          throw new HttpError(400, '需要事件 id 和有效的处理方式');
+        }
+        return sendJson(res, 200, px.monitor.handle(id, action));
+      }
       if (method === 'POST' && p === '/api/proxy/monitor/clear') return sendJson(res, 200, px.monitor.clear());
       if (method === 'GET' && p === '/api/proxy/selfcheck') return sendJson(res, 200, px.lastCheck);
       if (method === 'POST' && p === '/api/proxy/selfcheck') {

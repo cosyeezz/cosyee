@@ -22,6 +22,8 @@ export interface ProxySettings {
   directCidrs: string[];
   /** 用户追加的直连域名后缀（默认白名单之外） */
   directDomains: string[];
+  /** 仅委派任务及其子进程绕过代理 */
+  directBackends: import('./protocol.js').DelegateBackendId[];
   /** 内置浏览器语言：'auto' 跟随出口地区；否则为 BROWSER_LANGS 里的 BCP47 代码。只在代理开启时下发 */
   browserLang: BrowserLang;
   monitor: { enabled: boolean; intervalMs: number; etw: boolean };
@@ -209,6 +211,11 @@ export function acceptLanguageOf(lang: Exclude<BrowserLang, 'auto'>): string {
 export const FAKE_IP_CIDR = '198.18.0.0/15';
 
 export interface ProxyLeakEvent {
+  kind?: string;
+  backend?: string;
+  cmd?: string;
+  handled?: 'ignore' | 'direct';
+  handledAt?: number;
   id: string;
   pid: number;
   name: string;

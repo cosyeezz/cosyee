@@ -1137,6 +1137,7 @@ export const api = {
   proxyInstallKernel: (kind: ProxyKernelKind, allowDirect = false) => req<ProxyKernelView>('POST', `/api/proxy/kernels/${kind}/install`, { allowDirect }),
   /** 泄露监控与自检 */
   proxyMonitor: () => req<ProxyMonitorView>('GET', '/api/proxy/monitor'),
+  proxyMonitorHandle: (id: string, action: 'ignore' | 'direct') => req<ProxyMonitorView>('POST', '/api/proxy/monitor/handle', { id, action }),
   proxyMonitorClear: () => req<ProxyMonitorView>('POST', '/api/proxy/monitor/clear'),
   proxySelfCheck: () => req<ProxySelfCheckResult>('POST', '/api/proxy/selfcheck'),
   proxySelfCheckLast: () => req<ProxySelfCheckResult | null>('GET', '/api/proxy/selfcheck'),

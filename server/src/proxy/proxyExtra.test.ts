@@ -194,7 +194,8 @@ describe('CosyeeDispatcher：内置 fetch 白名单不经网关', () => {
     const org = origin('local-ok');
     const orgPort = await listen(org.srv);
     const rt: ProxyRuntime = {
-      mode: 'custom', gatewayPort: gwPort, directCidrs: [...DEFAULT_DIRECT_CIDRS], directDomains: [...DEFAULT_DIRECT_DOMAINS],
+      mode: 'custom', gatewayPort: gwPort, directCidrs: [...DEFAULT_DIRECT_CIDRS], directBackends: [],
+      directDomains: [...DEFAULT_DIRECT_DOMAINS],
       browserLang: 'auto', exit: null,
     };
     const prev = getGlobalDispatcher();

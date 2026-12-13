@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { ProxyMonitorView } from '@cosyee/shared';
 import type { ProxyLeakEvent } from '@cosyee/shared';
-import { CHECK_TONE, isFakeIp, isProxyMonitorView, isSelfCheckResult, leakDirectTarget, monitorLine, optimizePrompt } from './ProxyMonitorPanel';
+import { CHECK_TONE, leakIdentity, isFakeIp, isProxyMonitorView, isSelfCheckResult, leakDirectTarget, monitorLine, optimizePrompt } from './ProxyMonitorPanel';
 
 const ev = (over: Partial<ProxyLeakEvent> = {}): ProxyLeakEvent => ({
   id: 'e', pid: 1, name: 'x.exe', chain: ['node.exe', 'x.exe'], remote: '1.2.3.4', remotePort: 443, state: 'ESTABLISHED', firstAt: 1, lastAt: 2, count: 1, ...over,
@@ -40,10 +40,19 @@ describe('ProxyMonitorPanel helpers', () => {
     expect(t).toContain('file:line');
   });
 
-  it('加入直连的目标：有域名加域名，否则 IP；fake-ip 不给加', () => {
+  it('有委派身份时优先切换后端，区分主会话和普通进程', () => {
+    const delegate = ev({ kind: 'acp', backend: 'codebuddy', host: 'example.com' });
+    expect(leakIdentity(delegate)).toBe('CodeBuddy 委派');
+    expect(leakDirectTarget(delegate)).toEqual({ kind: 'backend', value: 'codebuddy' });
+    expect(optimizePrompt([delegate], null)).toContain('backend=codebuddy, kind=acp');
+    expect(leakIdentity(ev({ kind: 'claude-main' }))).toBe('Claude 主会话');
+    expect(leakIdentity(ev())).toBe(ev().name);
+  });
+
+  it('域名优先于 IP，只有 IP 时添加单地址网段，跳过假 IP', () => {
     expect(leakDirectTarget(ev({ host: 'API.Example.com' }))).toEqual({ kind: 'domain', value: 'api.example.com' });
-    expect(leakDirectTarget(ev())).toEqual({ kind: 'ip', value: '1.2.3.4' });
-    expect(leakDirectTarget(ev({ remote: '2606:4700::1' }))).toEqual({ kind: 'ip', value: '2606:4700::1' });
+    expect(leakDirectTarget(ev())).toEqual({ kind: 'ip', value: '1.2.3.4/32' });
+    expect(leakDirectTarget(ev({ remote: '2606:4700::1' }))).toEqual({ kind: 'ip', value: '2606:4700::1/128' });
     expect(leakDirectTarget(ev({ remote: '198.19.255.1' }))).toBeNull();
     expect(leakDirectTarget(ev({ remote: '198.18.0.1', host: 'a.com' }))).toEqual({ kind: 'domain', value: 'a.com' });
     expect(isFakeIp('198.18.0.1')).toBe(true);

@@ -48,7 +48,7 @@ describe('childRegistry', () => {
     initChildRegistry(tmpDir, { ownerPid, ownerStartMs });
 
     const longCmd = 'claude ' + 'a'.repeat(800);
-    recordChild(70002, 'claude-main', longCmd);
+    recordChild(70002, 'claude-delegate', longCmd, { backend: 'claude', direct: true });
 
     const journalPath = path.join(tmpDir, 'children', `${ownerPid}-${ownerStartMs}.jsonl`);
     expect(fs.existsSync(journalPath)).toBe(true);
@@ -59,7 +59,7 @@ describe('childRegistry', () => {
     expect(rec.ownerPid).toBe(ownerPid);
     expect(rec.ownerStartMs).toBe(ownerStartMs);
     expect(rec.pid).toBe(70002);
-    expect(rec.kind).toBe('claude-main');
+    expect(rec).toMatchObject({ kind: 'claude-delegate', backend: 'claude', direct: true });
     expect(rec.cmd.length).toBeLessThanOrEqual(500);
 
     removeOwnJournal();

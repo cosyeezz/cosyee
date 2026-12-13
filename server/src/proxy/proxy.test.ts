@@ -16,7 +16,7 @@ import { ProxyGateway, type GatewayRoute } from './gateway.js';
 import { parseUpstream, type Upstream } from './upstream.js';
 import { CosyeeDispatcher } from './dispatcher.js';
 import { applyProxyEnv, childExtraEnv, gitSshCommand, resetProxyEnvForTest, withGatewayDomainEnv, withProxyChildEnv } from './env.js';
-import { resetProxyRuntimeForTest, setProxyRuntime, type ProxyRuntime } from './runtime.js';
+import { getProxyRuntime, resetProxyRuntimeForTest, setProxyRuntime, type ProxyRuntime } from './runtime.js';
 import { chromeProxyArgs, cdpOverrides } from './chrome.js';
 import { acceptLanguageFor, probeExit } from './exit.js';
 import { mergeSettings, defaultProxySettings, normalizeSettings, ProxySettingsStore } from './settings.js';
@@ -60,6 +60,7 @@ const rt = (over: Partial<ProxyRuntime> = {}): ProxyRuntime => ({
   mode: 'custom',
   gatewayPort: 18080,
   directCidrs: [...DEFAULT_DIRECT_CIDRS],
+  directBackends: [],
   directDomains: [...DEFAULT_DIRECT_DOMAINS],
   browserLang: 'auto',
   exit: { ip: '1.2.3.4', country: 'US', timezone: 'America/Los_Angeles', acceptLanguage: 'en-US,en', source: 't', at: 1 },
@@ -84,7 +85,8 @@ describe('白名单匹配', () => {
     expect(parseCidr('fe80::/10')).not.toBeNull();
   });
   it('NO_PROXY 包含 CIDR 与域名', () => {
-    const v = noProxyValue(['10.0.0.0/8'], ['.ts.net', 'localhost']);
+    const v = noProxyValue(['10.0.0.0/8'], ['.ts.net', 'localhost', 'example.org']);
+    expect(v).not.toContain('example.org');
     expect(v.split(',')).toEqual(expect.arrayContaining(['10.0.0.0/8', 'ts.net', '.ts.net', 'localhost', '127.0.0.1']));
   });
 });
@@ -281,6 +283,15 @@ describe('环境注入', () => {
     await gateway.listen(0);
     try {
       const state = rt({ gatewayPort: gateway.port, directDomains: domains });
+      const dispatcher = new CosyeeDispatcher(() => state);
+      try {
+        const url = 'http://service.allowed.test:' + port;
+        expect(dispatcher.pick(url).via).toBe('gateway');
+        expect(await (await undiciFetch(url, { dispatcher })).text()).toBe('ok');
+        expect(seen.splice(0)).toEqual(['service.allowed.test']);
+      } finally {
+        await dispatcher.close();
+      }
       const env = withGatewayDomainEnv(withProxyChildEnv({ ...process.env }, state), state);
       const run = (host: string) => promisify(execFile)(process.execPath, ['-e',
         'fetch(process.argv[1]).then(r=>r.text()).then(console.log).catch(()=>console.log("blocked"))',
@@ -390,7 +401,9 @@ describe('环境注入', () => {
 
 describe('Chrome 参数与 CDP 覆盖', () => {
   it('生效时包含代理、WebRTC、QUIC、DNS 规则；未生效为空', () => {
-    const a = chromeProxyArgs(rt());
+    const a = chromeProxyArgs(rt({ directDomains: [...DEFAULT_DIRECT_DOMAINS, 'example.org'], directCidrs: ['10.0.0.0/8'] }));
+    expect(a.join(' ')).not.toContain('example.org');
+    expect(a.join(' ')).toContain('10.0.0.0/8');
     expect(a).toContain('--proxy-server=http://127.0.0.1:18080');
     expect(a).toContain('--force-webrtc-ip-handling-policy=disable_non_proxied_udp');
     expect(a).toContain('--disable-quic');
@@ -433,7 +446,19 @@ describe('设置与服务', () => {
     resetProxyRuntimeForTest();
   });
 
-  it('网关启动及更新失败都阻断，直连列表仍生效', async () => {
+  it('关闭代理时启动也会恢复已保存的委派直连后端', async () => {
+    const store = new ProxySettingsStore(path.join(dir, 'settings.json'));
+    store.save({ ...defaultProxySettings(), mode: 'off', directBackends: ['codebuddy'] });
+    const svc = new ProxyService({ store, timers: false, applyGlobals: false });
+    try {
+      await svc.start();
+      expect(getProxyRuntime()).toMatchObject({ mode: 'off', directBackends: ['codebuddy'] });
+    } finally {
+      await svc.stop();
+    }
+  });
+
+  it('网关启动及更新失败时用户直连域名也阻断', async () => {
     const store = new ProxySettingsStore(path.join(dir, 'settings.json'));
     store.save({ ...defaultProxySettings(), mode: 'system' });
     const svc = new ProxyService({ store, timers: false, applyGlobals: false, gateway: () => { throw new Error('listen failed'); } });
@@ -446,7 +471,8 @@ describe('设置与服务', () => {
       const result = await svc.updateWithStatus({ directDomains: ['inside.test'] });
       expect(result.restartRequired).toBe(true);
       expect(result.status.health.reachable).toBe(false);
-      expect(d.pick('https://inside.test').via).toBe('direct');
+      expect(() => d.pick('https://inside.test')).toThrow('listen failed');
+      expect((await svc.updateWithStatus({ directBackends: ['agy'] })).restartRequired).toBe(false);
       expect(() => d.pick('https://outside.test')).toThrow();
       expect((await svc.updateWithStatus({ browserLang: 'ja-JP' })).restartRequired).toBe(false);
     } finally {
@@ -463,7 +489,7 @@ describe('设置与服务', () => {
     expect(settings.directDomains).toEqual(expect.arrayContaining(['inside.test', 'bilibili.com', 'douyin.com', 'xhscdn.com']));
     expect(JSON.parse(fs.readFileSync(file, 'utf8')).videoDomainsMigrated).toBe(true);
     const dispatcher = new CosyeeDispatcher(() => rt({ directDomains: settings.directDomains }));
-    expect(dispatcher.pick('https://www.bilibili.com').via).toBe('direct');
+    expect(dispatcher.pick('https://www.bilibili.com').via).toBe('gateway');
     settings.directDomains = [];
     expect(dispatcher.pick('https://www.bilibili.com').via).toBe('gateway');
     void dispatcher.close();
@@ -485,9 +511,17 @@ describe('设置与服务', () => {
       await expect(new Promise((resolve, reject) => ws.once('error', resolve).once('open', reject))).resolves.toBeInstanceOf(Error);
       expect(seen).toEqual(['speech.test:443']);
       setProxyRuntime({ directDomains: ['speech.test'] });
-      expect(speechAgent(url)).toBeUndefined();
+      expect(speechAgent(url)).toBeDefined();
     } finally {
       await closeSrv(server);
+    }
+  });
+
+  it('委派直连读取兼容旧数据，更新严格校验', () => {
+    expect(defaultProxySettings().directBackends).toEqual([]);
+    expect(normalizeSettings({ directBackends: ['bad', 'agy', 'agy', 1] }).directBackends).toEqual(['agy']);
+    for (const directBackends of [null, 'agy', ['bad'], [1]]) {
+      expect(() => mergeSettings(defaultProxySettings(), { directBackends })).toThrow('directBackends');
     }
   });
 

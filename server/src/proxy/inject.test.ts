@@ -3,7 +3,7 @@ import { ChildProcess, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DEFAULT_DIRECT_CIDRS, DEFAULT_DIRECT_DOMAINS } from '@cosyee/shared';
-import { childExtraEnv, cidrToJavaHosts, gitSshCommand, javaNonProxyHosts, resetProxyEnvForTest } from './env.js';
+import { delegateEnv, withProxyChildEnv, childExtraEnv, cidrToJavaHosts, gitSshCommand, javaNonProxyHosts, resetProxyEnvForTest } from './env.js';
 import { NONE_APPLIED, cdpOverrides, syncCdpOverrides } from './chrome.js';
 import { resetProxyRuntimeForTest, setProxyRuntime, type ProxyRuntime } from './runtime.js';
 import { apiFlagEnv, cleanEnv, watchProxyChild } from '../claude/bin.js';
@@ -13,6 +13,7 @@ const rt = (over: Partial<ProxyRuntime> = {}): ProxyRuntime => ({
   mode: 'custom',
   gatewayPort: 18080,
   directCidrs: [...DEFAULT_DIRECT_CIDRS],
+  directBackends: [],
   directDomains: [...DEFAULT_DIRECT_DOMAINS],
   browserLang: 'auto',
   exit: { ip: '1.2.3.4', country: 'US', timezone: 'America/Los_Angeles', acceptLanguage: 'en-US,en', source: 't', at: 1 },
@@ -23,6 +24,18 @@ const OFF = rt({ mode: 'off', gatewayPort: null, exit: null });
 afterEach(() => {
   resetProxyEnvForTest();
   resetProxyRuntimeForTest();
+});
+
+it('仅直连委派剥离各种大小写的代理设置，保留 TZ、用户 SSH 和 Java 参数', () => {
+  setProxyRuntime(rt({ directBackends: ['codebuddy'] }));
+  const env = cleanEnv({ JAVA_TOOL_OPTIONS: '-Xmx1g' });
+  expect(env.NODE_USE_ENV_PROXY).toBe('1');
+  expect(delegateEnv(env, 'agy')).toBe(env);
+  expect(withProxyChildEnv({}).HTTPS_PROXY).toBe(env.HTTPS_PROXY);
+  const direct = delegateEnv({ ...env, hTtP_pRoXy: 'old', No_Proxy: '*', Node_Use_Env_Proxy: '1' }, 'codebuddy');
+  expect(direct).toEqual({ JAVA_TOOL_OPTIONS: '-Xmx1g', TZ: 'America/Los_Angeles' });
+  expect(delegateEnv({ Git_Ssh_Command: 'mine' }, 'codebuddy').Git_Ssh_Command).toBe('mine');
+  expect(apiFlagEnv(null, false)?.HTTPS_PROXY).toBeUndefined();
 });
 
 describe('受管 CLI 的代理切换', () => {
@@ -111,7 +124,7 @@ describe('childExtraEnv', () => {
     expect(cidrToJavaHosts('1.2.3.4/32')).toEqual(['1.2.3.4']);
     expect(cidrToJavaHosts('100.64.0.0/10')).toEqual([]); // 展开 64 项，跳过
     expect(cidrToJavaHosts('fe80::/10')).toEqual([]);
-    expect(javaNonProxyHosts({ directCidrs: ['10.0.0.0/8'], directDomains: ['.corp', 'host.x'] })).toBe('localhost|127.*|[::1]|10.*|*.corp|host.x');
+    expect(javaNonProxyHosts({ directCidrs: ['10.0.0.0/8'], directDomains: ['.corp', 'host.x'] })).toBe('localhost|127.*|[::1]|10.*|*.local|*.ts.net');
   });
 
   it('cleanEnv：off 时与改动前一致（只删 CLAUDE_CODE_* / CLAUDECODE）', () => {

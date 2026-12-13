@@ -62,6 +62,7 @@ let proxySettings: ProxySettings = {
   mode: proxyCase === 'off' || proxyCase === 'kernel-new' ? 'off' : proxyCase === 'down' || proxyCase === 'blocked' ? 'system' : isKernel ? 'kernel' : 'custom',
   ...(proxyCase === 'off' ? { lastMode: 'custom' as const } : {}),
   customUrl: proxyCase === 'ok' || proxyCase === 'off' ? 'socks5://127.0.0.1:10808' : '',
+  directBackends: [],
   gatewayPort: 17890, directCidrs: ['47.110.20.0/24', '203.0.113.8/32'], directDomains: ['.corp.example.com', 'gitlab.internal', ...VIDEO_DIRECT_DOMAINS],
   browserLang: 'zh-CN', monitor: { enabled: true, intervalMs: 2000, etw: false },
   kernel: isKernel
@@ -108,16 +109,17 @@ const leakCase = new URLSearchParams(location.search).get('leak') ?? 'on';
 const leakEvents: ProxyMonitorView['events'] = leakCase === 'on'
   ? [
     { id: 'e1', pid: 18244, name: 'ssh.exe', chain: ['node.exe', 'claude.exe', 'bash.exe', 'ssh.exe'], remote: '140.82.112.4', remotePort: 22, state: 'ESTABLISHED', firstAt: Date.now() - 300_000, lastAt: Date.now() - 20_000, count: 14 },
-    { id: 'e2', pid: 9120, name: 'java.exe', chain: ['node.exe', 'codex.exe', 'cmd.exe', 'gradlew.bat', 'java.exe'], remote: '2606:4700:4400::ac40:9b3a', remotePort: 443, state: 'SYN_SENT', firstAt: Date.now() - 900_000, lastAt: Date.now() - 840_000, count: 1 },
+    { id: 'e2', kind: 'acp', backend: 'codebuddy', cmd: 'node codebuddy.js --acp', pid: 9120, name: 'java.exe', chain: ['node.exe', 'codebuddy.exe', 'cmd.exe', 'gradlew.bat', 'java.exe'], remote: '2606:4700:4400::ac40:9b3a', remotePort: 443, state: 'SYN_SENT', firstAt: Date.now() - 900_000, lastAt: Date.now() - 840_000, count: 1 },
     { id: 'e3', pid: 7316, name: 'some-really-long-tool-name-from-npm-cache.exe', chain: ['node.exe', 'some-really-long-tool-name-from-npm-cache.exe'], remote: '104.16.23.35', remotePort: 443, host: 'registry.npmjs.org', hostSource: 'dns-cache', state: 'ESTABLISHED', firstAt: Date.now() - 3600_000, lastAt: Date.now() - 3500_000, count: 3 },
-    { id: 'e4', pid: 5520, name: 'curl.exe', chain: ['node.exe', 'claude.exe', 'bash.exe', 'curl.exe'], remote: '198.18.0.12', remotePort: 443, state: 'ESTABLISHED', firstAt: Date.now() - 120_000, lastAt: Date.now() - 60_000, count: 2 },
+    { id: 'e4', kind: 'claude-main', cmd: 'claude', pid: 5520, name: 'curl.exe', chain: ['node.exe', 'claude.exe', 'bash.exe', 'curl.exe'], remote: '198.18.0.12', remotePort: 443, state: 'ESTABLISHED', firstAt: Date.now() - 120_000, lastAt: Date.now() - 60_000, count: 2 },
   ]
   : [];
+if (leakEvents.length) leakEvents.push({ ...leakEvents[0], id: 'e5', handled: 'ignore', handledAt: Date.now() });
 let monitorView: ProxyMonitorView = {
   enabled: true, running: leakCase !== 'err', method: 'poll', platform: 'win32', intervalMs: 2000,
   lastScanAt: Date.now() - 1500, scanMs: leakCase === 'err' ? null : 38, trackedPids: 41,
   ...(leakCase === 'err' ? { error: '辅助进程启动失败：powershell.exe 被组策略禁止' } : {}),
-  events: leakEvents, recentCount: leakCase === 'on' ? 1 : 0,
+  events: leakEvents.filter((e) => !e.handled), recentCount: leakCase === 'on' ? 2 : 0,
 };
 const selfCheck: ProxySelfCheckResult = {
   at: Date.now() - 600_000, durationMs: 11_400, ok: false,
@@ -182,6 +184,17 @@ window.fetch = async (input, init) => {
       return kv({ subscriptions: kernelView.subscriptions.map((s) => (s.id === id ? { ...s, kind, effective: kind === 'auto' ? s.detected : kind } : s)) });
     }
     return kv({ subscriptions: kernelView.subscriptions.map((s) => (s.id === id ? { ...s, updatedAt: Date.now(), lastError: undefined, fetchedVia: '当前代理' } : s)) });
+  }
+  if (url.includes('/api/proxy/monitor/handle') && init?.method === 'POST') {
+    const { id, action } = JSON.parse(String(init.body));
+    const event = leakEvents.find((e) => e.id === id);
+    if (event) {
+      event.handled = action;
+      event.handledAt = Date.now();
+    }
+    monitorView.events = monitorView.events.filter((e) => !e.handled);
+    monitorView.recentCount = monitorView.events.filter((e) => e.lastAt >= Date.now() - 600_000).length;
+    return json(monitorView);
   }
   if (url.includes('/api/proxy/monitor/clear')) { monitorView = { ...monitorView, events: [], recentCount: 0 }; return json(monitorView); }
   if (url.includes('/api/proxy/monitor')) return json({ ...monitorView, enabled: proxySettings.monitor.enabled, running: proxySettings.monitor.enabled && proxySettings.mode !== 'off' && leakCase !== 'err' });

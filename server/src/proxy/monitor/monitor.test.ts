@@ -3,6 +3,7 @@ import path from 'node:path';
 import { tmpdir, uptime } from 'node:os';
 import { afterEach, expect, it, vi } from 'vitest';
 import { createDirectMatcher } from '../match.js';
+import { setProxyRuntime, resetProxyRuntimeForTest } from '../runtime.js';
 import { defaultProxySettings } from '../settings.js';
 import { dnsHosts, LeakLog, ProxyMonitor } from './index.js';
 import { parseStat, parseTcp, parseMac, type Snapshot } from './snapshot.js';
@@ -42,8 +43,11 @@ it('登记日志不会把时间容差内复用的 PID 重新加入', () => {
     const journal = new Journal(file);
     const p = { ...child, startTime: process.platform === 'linux' ? Math.round(uptime() * 100) : Date.now() };
     fs.writeFileSync(file, JSON.stringify({ pid: p.pid, recordedAt: Date.now() }));
-    expect(journal.roots([p])).toEqual([p.pid]);
+    expect(journal.roots([p])).toEqual([{ pid: p.pid }]);
     expect(journal.roots([{ ...p, startTime: p.startTime + 1 }])).toEqual([]);
+    const meta = { pid: p.pid, kind: 'acp', cmd: 'codebuddy --acp', backend: 'codebuddy', direct: true };
+    fs.appendFileSync(file, '\n' + JSON.stringify({ ...meta, recordedAt: Date.now() + 1 }));
+    expect(journal.roots([p])).toEqual([meta]);
   } finally { fs.rmSync(dir, { recursive: true }); }
 });
 
@@ -60,6 +64,51 @@ const c = { pid: root.pid, localAddress: '10.0.0.1', localPort: 6000, remoteAddr
 const snapshot: Snapshot = { procs: [root], listens: [], conns: [c] };
 const ctx = { matcher: createDirectMatcher(['10.0.0.0/8'], []), kernel: [], direct: [], upstream: [] };
 const tracked = new Tree().update([root], []);
+
+it('子孙继承最近登记的身份，直连整树排除，晚到登记覆盖上次身份', () => {
+  const tree = new Tree();
+  const s = { ...snapshot, procs: [orphan, child, root], conns: [{ ...c, pid: orphan.pid }] };
+  const direct = { pid: root.pid, direct: true };
+  expect(leaks(s, tree.update(s.procs, [direct]), ctx, 1)).toEqual([]);
+  const meta = { pid: child.pid, kind: 'acp', backend: 'agy', cmd: 'x'.repeat(250), direct: false };
+  expect(leaks(s, tree.update(s.procs, [direct, meta]), ctx, 2)[0]).toMatchObject({
+    kind: 'acp', backend: 'agy', cmd: 'x'.repeat(200),
+  });
+  expect(tree.update([orphan], []).get(orphan.pid)?.root).toEqual(meta);
+});
+
+it('后端直连动态隐藏历史，处理后重载及同目标重连不再计数', () => {
+  vi.spyOn(console, 'warn').mockImplementation(() => {});
+  const dir = fs.mkdtempSync(path.join(tmpdir(), 'proxy-handle-'));
+  vi.stubEnv('COSYEE_HOME', dir);
+  try {
+    const file = path.join(dir, 'proxy', 'leaks.jsonl');
+    const hit = { ...leaks(snapshot, tracked, ctx, Date.now())[0], backend: 'agy' };
+    new LeakLog(file).record([hit]);
+    const make = () => new ProxyMonitor(() => ({ ...ctx, upstream: null }));
+    const monitor = make();
+    setProxyRuntime({ directBackends: ['agy'] });
+    expect(monitor.view()).toMatchObject({ events: [], recentCount: 0 });
+    setProxyRuntime({ directBackends: [] });
+    expect(monitor.view().recentCount).toBe(1);
+    expect(monitor.handle(hit.id, 'ignore').events).toEqual([]);
+    const log = new LeakLog(file);
+    expect(log.list()[0]).toMatchObject({ handled: 'ignore', handledAt: expect.any(Number) });
+    log.record([hit]);
+    expect(make().view()).toMatchObject({ events: [], recentCount: 0 });
+    for (let i = 0; i < 2; i++) {
+      fs.appendFileSync(file, 'x'.repeat(1 << 20) + '\n');
+      log.record(Array.from({ length: 201 }, (_, n) => ({ ...hit, id: i + '-' + n })));
+    }
+    const restored = new LeakLog(file);
+    restored.record([hit]);
+    expect(restored.list().some(e => e.id === hit.id)).toBe(false);
+  } finally {
+    resetProxyRuntimeForTest();
+    vi.unstubAllEnvs();
+    fs.rmSync(dir, { recursive: true });
+  }
+});
 
 it('只计出站 TCP，按进程和端口精确排除，每轮同目标计一次', () => {
   const conns = [c, { ...c, localPort: 6001 }, { ...c, state: 'SYN_SENT', remotePort: 80 },

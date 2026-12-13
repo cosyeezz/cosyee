@@ -679,6 +679,7 @@ dd.cz-evolve-net__cands { margin-top: 0; }
 }
 .cz-evolve-proxy__warn > .icon { flex: none; margin-top: 2px; color: var(--warn); }
 .cz-evolve-proxy__opt { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; margin-top: 10px; font-size: var(--fs-xs); color: var(--text); }
+.cz-evolve-proxy__backend { display: inline-flex; min-height: var(--ctl-sm); align-items: center; gap: 6px; margin-right: 8px; }
 .cz-evolve-proxy__opt .cz-evolve-dim { font-size: var(--fs-2xs); }
 .cz-evolve-proxy__sub { margin: 12px 0 6px; font-size: var(--fs-xs); font-weight: 600; color: var(--text-2); }
 .cz-evolve-proxy__chips { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
@@ -836,7 +837,7 @@ dd.cz-evolve-net__cands { margin-top: 0; }
 .cz-evolve-leak__ip { min-width: 0; overflow-wrap: anywhere; font-family: var(--font-mono); color: var(--text-3); }
 .cz-evolve-leak__note { color: var(--text-3); }
 .cz-evolve-proxy__lang { width: auto; flex: 0 1 15rem; min-width: 0; }
-.cz-evolve-leak__acts { display: flex; align-items: center; gap: 6px; margin-left: auto; }
+.cz-evolve-leak__acts { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 6px; margin-left: auto; }
 .cz-evolve-leak__when { flex: none; color: var(--text-3); font-variant-numeric: tabular-nums; }
 .cz-evolve-leak__chain { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-3); }
 .cz-evolve-leak__more { margin-top: 4px; }

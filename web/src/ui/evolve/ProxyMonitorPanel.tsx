@@ -1,7 +1,9 @@
 // 应用代理「泄露监控与自检」：轮询服务端进程树的 TCP 连接，发现绕过网关直连外网的只报警（不拦截）；
 // 自检分别核对服务端、子进程、内置浏览器的出口与 WebRTC 候选地址，以及 ssh、用户例外等配置。
-// 每条直连可「加入直连」（有域名加域名，否则加 IP）或「优化」（带上这条交给新会话判断改配置还是改代码）。
+// 可按委派后端、域名或 IP 设置直连，也可忽略单条记录或交给模型优化。
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { BACKEND_LABEL } from '../flow/subagentLabels';
+import { isDelegateBackendId, type DelegateBackendId } from '@cosyee/shared';
 import type { ProxyCheckStatus, ProxyLeakEvent, ProxyMonitorView, ProxySelfCheckResult } from '@cosyee/shared';
 import { api } from '../../core/api';
 import { startVisibleInterval } from '../../core/visibility';
@@ -48,11 +50,23 @@ export function isFakeIp(ip: string): boolean {
   return !!m && (m[1] === '18' || m[1] === '19');
 }
 
+export function leakIdentity(ev: ProxyLeakEvent): string {
+  if (ev.kind === 'claude-main') return 'Claude 主会话';
+  if (ev.backend) return (isDelegateBackendId(ev.backend) ? BACKEND_LABEL[ev.backend] : ev.backend) + ' 委派';
+  if (ev.kind === 'claude-delegate') return 'Claude 委派';
+  if (ev.kind === 'codex') return 'Codex';
+  if (ev.kind === 'pi') return 'Pi';
+  return ev.name;
+}
+
 /** 一条直连「加入直连」时要加的条目：有域名加域名，否则加 IP；fake-ip 返回 null */
-export function leakDirectTarget(ev: ProxyLeakEvent): { kind: 'domain' | 'ip'; value: string } | null {
+export function leakDirectTarget(ev: ProxyLeakEvent): { kind: 'domain' | 'ip'; value: string } | { kind: 'backend'; value: DelegateBackendId } | null {
+  if (ev.backend && ev.kind !== 'claude-main') {
+    return isDelegateBackendId(ev.backend) ? { kind: 'backend', value: ev.backend } : null;
+  }
   if (ev.host) return { kind: 'domain', value: ev.host.toLowerCase() };
   if (isFakeIp(ev.remote)) return null;
-  return { kind: 'ip', value: ev.remote };
+  return { kind: 'ip', value: ev.remote + (ev.remote.includes(':') ? '/128' : '/32') };
 }
 
 const remoteText = (e: ProxyLeakEvent) => `${e.remote.includes(':') ? `[${e.remote}]` : e.remote}:${e.remotePort}`;
@@ -73,7 +87,8 @@ export function optimizePrompt(
     lines.push(`## 绕过网关的直连（${events.length} 条）`);
     for (const e of events) {
       const host = e.host ? `${e.host}（${remoteText(e)}，域名取自系统 DNS 缓存）` : isFakeIp(e.remote) ? `${remoteText(e)}（TUN fake-ip，真实目标未知）` : `${remoteText(e)}（未识别到域名）`;
-      lines.push(`- ${e.name}（pid ${e.pid}）→ ${host}，${e.count} 次，首次 ${formatAbsoluteTime(e.firstAt)}，最近 ${formatAbsoluteTime(e.lastAt)}；进程链 ${e.chain.join(' › ') || '无'}`);
+      const identity = [e.backend && 'backend=' + e.backend, e.kind && 'kind=' + e.kind].filter(Boolean).join(', ');
+      lines.push(`- ${identity ? leakIdentity(e) + ' [' + identity + '] ' : ''}${e.name}（pid ${e.pid}）→ ${host}，${e.count} 次，首次 ${formatAbsoluteTime(e.firstAt)}，最近 ${formatAbsoluteTime(e.lastAt)}；进程链 ${e.chain.join(' › ') || '无'}`);
     }
     lines.push('');
   }
@@ -111,15 +126,17 @@ export interface ProxyMonitorPanelProps {
   onOptimize?: (text: string) => void;
   /** 当前直连列表，写进优化提示词 */
   direct?: DirectList;
+  savingDirect?: boolean;
+  onSetBackendDirect: (backend: DelegateBackendId) => Promise<boolean>;
   /** 「加入直连」：把一条直连的域名或 IP 加进直连列表，成功返回 true */
-  onAddDirect?: (target: { kind: 'domain' | 'ip'; value: string }) => Promise<boolean>;
+  onAddDirect: (target: { kind: 'domain' | 'ip'; value: string }) => Promise<boolean>;
 }
 
-export function ProxyMonitorPanel({ active, proxyOn, enabled, onToggle, onNotice, onOptimize, direct, onAddDirect }: ProxyMonitorPanelProps) {
+export function ProxyMonitorPanel({ active, proxyOn, enabled, onToggle, onNotice, onOptimize, direct, onAddDirect, onSetBackendDirect, savingDirect }: ProxyMonitorPanelProps) {
   const [view, setView] = useState<ProxyMonitorView | null>(null);
   const [check, setCheck] = useState<ProxySelfCheckResult | null>(null);
   const [busy, setBusy] = useState<'toggle' | 'check' | 'clear' | null>(null);
-  const [adding, setAdding] = useState<string | null>(null);
+  const [handling, setHandling] = useState(false);
   const [showAll, setShowAll] = useState(false);
   const alive = useRef(true);
   useEffect(() => {
@@ -174,14 +191,21 @@ export function ProxyMonitorPanel({ active, proxyOn, enabled, onToggle, onNotice
     }
   };
 
-  const addDirect = async (ev: ProxyLeakEvent) => {
-    const t = leakDirectTarget(ev);
-    if (!t || !onAddDirect) return;
-    setAdding(ev.id);
+  const handle = async (ev: ProxyLeakEvent, action: 'ignore' | 'direct') => {
+    setHandling(true);
     try {
-      if (await onAddDirect(t)) load();
+      if (action === 'direct') {
+        const t = leakDirectTarget(ev);
+        if (!t) return;
+        const saved = t.kind === 'backend' ? await onSetBackendDirect(t.value) : await onAddDirect(t);
+        if (!saved) return;
+      }
+      const v = await api.proxyMonitorHandle(ev.id, action);
+      if (alive.current && isProxyMonitorView(v)) setView(v);
+    } catch (e) {
+      onNotice(`处理直连记录失败：${errText(e)}`);
     } finally {
-      if (alive.current) setAdding(null);
+      if (alive.current) setHandling(false);
     }
   };
 
@@ -283,8 +307,9 @@ export function ProxyMonitorPanel({ active, proxyOn, enabled, onToggle, onNotice
                 <EventRow
                   key={ev.id}
                   ev={ev}
-                  adding={adding === ev.id}
-                  onAdd={onAddDirect ? () => void addDirect(ev) : undefined}
+                  disabled={handling || !!savingDirect}
+                  onIgnore={() => void handle(ev, 'ignore')}
+                  onAdd={() => void handle(ev, 'direct')}
                   onOptimize={onOptimize ? () => { const t = optimizePrompt([ev], null, direct); if (t) onOptimize(t); } : undefined}
                 />
               ))}
@@ -305,12 +330,13 @@ export function ProxyMonitorPanel({ active, proxyOn, enabled, onToggle, onNotice
 
 interface EventRowProps {
   ev: ProxyLeakEvent;
-  adding: boolean;
-  onAdd?: () => void;
+  disabled: boolean;
+  onIgnore: () => void;
+  onAdd: () => void;
   onOptimize?: () => void;
 }
 
-function EventRow({ ev, adding, onAdd, onOptimize }: EventRowProps) {
+function EventRow({ ev, disabled, onIgnore, onAdd, onOptimize }: EventRowProps) {
   const chain = ev.chain.length > 1 ? ev.chain.join(' › ') : '';
   const target = leakDirectTarget(ev);
   const fake = !ev.host && isFakeIp(ev.remote);
@@ -318,7 +344,7 @@ function EventRow({ ev, adding, onAdd, onOptimize }: EventRowProps) {
     <li className="cz-evolve-leak__event">
       <div className="cz-evolve-leak__info" title={`${chain || ev.name}\nPID ${ev.pid} · ${ev.state}\n首次 ${formatAbsoluteTime(ev.firstAt)}`}>
         <div className="cz-evolve-leak__line">
-          <span className="cz-evolve-leak__proc">{ev.name}</span>
+          <span className="cz-evolve-leak__proc" title={ev.cmd}>{leakIdentity(ev)}</span>
           <span className="cz-evolve-leak__arrow" aria-hidden>→</span>
           {ev.host ? (
             <>
@@ -336,17 +362,20 @@ function EventRow({ ev, adding, onAdd, onOptimize }: EventRowProps) {
         <span className="cz-evolve-leak__when">
           {formatAbsoluteTime(ev.lastAt)}{ev.count > 1 ? ` · ${ev.count} 次` : ''}
         </span>
-        {onAdd && (
+        {target && (
           <Button
             size="sm"
             variant="neutral"
-            disabled={!target || adding}
-            title={target ? `把 ${target.value} 加进直连列表，之后不再报警` : '真实目标未知，不能加入直连'}
+            disabled={disabled}
+            title={target.kind === 'backend' ? BACKEND_LABEL[target.value] + ' 委派及其执行的命令将直接出网'
+              : target.kind === 'ip' ? '加入 ' + target.value + '。IP 可能轮换；域名类直连现已经网关登记，不会再误报'
+              : '把 ' + target.value + ' 加进直连列表，之后不再报警'}
             onClick={onAdd}
           >
-            {adding ? '加入中…' : '加入直连'}
+            {target.kind === 'backend' ? '该委派改直连' : '加入直连'}
           </Button>
         )}
+        <Button size="sm" variant="ghost" disabled={disabled} onClick={onIgnore}>忽略</Button>
         {onOptimize && (
           <Button size="sm" variant="neutral" title="只带这一条交给新会话，判断该改配置还是修代码" onClick={onOptimize}>
             优化

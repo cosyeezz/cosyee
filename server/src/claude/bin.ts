@@ -101,9 +101,9 @@ export function claudeEnv(
  * --settings 的 env 优先于共享 settings.json。代理开启时所有账号都要带上网关及直连范围。
  * 在 claudeEnv(dir) 之后调用：Kiro 账号那时已完成端口同步。
  */
-export function apiFlagEnv(dir: string | null | undefined): Record<string, string> | null {
+export function apiFlagEnv(dir: string | null | undefined, withProxy = true): Record<string, string> | null {
   const api = readEffectiveApiConfig(dir);
-  const proxy = proxyEnvValues(getProxyRuntime());
+  const proxy = withProxy ? proxyEnvValues(getProxyRuntime()) : null;
   return api || proxy ? { ...(api && apiSettingsEnv(api)), ...proxy } : null;
 }
 

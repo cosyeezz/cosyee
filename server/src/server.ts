@@ -1,4 +1,5 @@
 // 组装并启动服务：HTTP + WebSocket。index.ts 与 smoke 脚本都通过 startServer 使用它。
+import { onProxyRuntimeChange } from './proxy/runtime.js';
 import { ProxyService } from './proxy/service.js';
 import { createProxyKernelAdapter } from './components/proxyKernel.js';
 import crypto from 'node:crypto';
@@ -1689,6 +1690,22 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   const ytdlpEngine = new YtdlpEngine({ rootDir: () => path.join(componentHome(), 'yt-dlp') });
   const android = new AndroidService({ home: componentHome(), bindHost, peers: collabPeers });
 
+  const unsubscribeBackendProxy = onProxyRuntimeChange((next, prev) => {
+    for (const id of new Set([...next.directBackends, ...prev.directBackends])) {
+      if (next.directBackends.includes(id) === prev.directBackends.includes(id)) continue;
+      if (id === 'pi') continue; // 每次任务独立启动
+      if (id === 'claude') claudeBackend.retireAll();
+      else if (id === 'codex') {
+        codexPool.retireAll();
+        textCodexPool.retireAll();
+      } else {
+        ({ agy: acpPool, codebuddy: codebuddyPool, dsh: dshPool, kirocli: kirocliPool })[id].retireAll();
+        acpTranslate.pool(id).retireAll();
+        acpMail.pool(id).retireAll();
+      }
+    }
+  });
+
   const ctx7Login = createCtx7PartLogin({
     toolkit: toolkitPackManager,
     root: toolkitRoot,
@@ -2137,6 +2154,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       setRemoteAgentsProvider(null);
       network.stop();
       process.off('exit', onExitProxy);
+      unsubscribeBackendProxy();
       await proxy.stop().catch(() => {});
       rdpStats.stop();
       transfer.stop();

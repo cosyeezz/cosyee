@@ -27,6 +27,7 @@ import {
 import { type ApiConfig, readApiConfig } from '../accounts/api-config.js';
 import { DEFAULT_ID } from '../accounts/index.js';
 import { apiFlagEnv, claudeEnv, credStorageDirFor, findClaude, killTree, removePrivateSettings, spawnSpec, writePrivateSettings, watchProxyChild } from '../claude/bin.js';
+import { delegateEnv, delegateMeta, isBackendDirect, PROXY_VARS } from '../proxy/env.js';
 import { formatSpawnCmd, recordChild } from '../childRegistry.js';
 import { recordClaudeRateLimitEvent } from '../ledger/collect/claudeSnapshots.js';
 import { type Json, LineSplitter, parseLine } from '../transcript.js';
@@ -740,6 +741,13 @@ export class ClaudeBackend implements DelegateBackend {
     }
   }
 
+  /** Claude 每次任务单独启动，忙进程随任务退出，不会复用到下一轮。 */
+  retireAll(): void {
+    for (const id of this.activeAborters.keys()) {
+      if (!this.runningCount(id)) this.stopAccount(id);
+    }
+  }
+
   private addAborter(accountId: string, fn: () => void): void {
     let set = this.activeAborters.get(accountId);
     if (!set) {
@@ -821,7 +829,9 @@ export class ClaudeBackend implements DelegateBackend {
     const sharedCred = account.dir !== account.mainDir ? credStorageDirFor(account.mainDir) : undefined;
     const env = stripInheritedIdentity(claudeEnv(account.dir, account.mainDir, sharedCred));
     Object.assign(env, taskIdentityEnv(opts), browserCallerEnv(opts.taskId));
-    const apiEnv = apiFlagEnv(account.mainDir);
+    const direct = isBackendDirect('claude');
+    delegateEnv(env, 'claude');
+    const apiEnv = apiFlagEnv(account.mainDir, !direct);
     // 原生自动压缩仅作兜底（约窗口 90%，窗口未知时不覆盖用 CLI 默认）。走 flag settings 而不是进程环境变量：
     // claudeEnv 会剥掉 CLAUDE_CODE_*，且用户 settings.json 的 env 会盖过进程环境变量，所以每次都写 settings 文件
     const compactWindow = claudeNativeCompactWindow(opts.model, opts.apiCfg?.models);
@@ -829,6 +839,7 @@ export class ClaudeBackend implements DelegateBackend {
       ...(compactWindow !== null ? { CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(compactWindow) } : {}),
       CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1',
       ...apiEnv,
+      ...(direct ? Object.fromEntries(PROXY_VARS.flatMap(key => [[key, ''], [key.toLowerCase(), '']])) : {}),
     };
     const settingsFile = writePrivateSettings(`delegate-${randomUUID()}`, {
       ...(Object.keys(settingsEnv).length ? { env: settingsEnv } : {}),
@@ -1081,12 +1092,12 @@ export class ClaudeBackend implements DelegateBackend {
         return;
       }
 
-      watchProxyChild(proc);
+      if (!isBackendDirect('claude')) watchProxyChild(proc);
       activeTracked = true;
       this.activeByAccount.set(account.id, (this.activeByAccount.get(account.id) ?? 0) + 1);
       this.addAborter(account.id, onAbort);
       if (proc.pid) {
-        recordChild(proc.pid, 'claude-delegate', formatSpawnCmd(spec.command, spec.args));
+        recordChild(proc.pid, 'claude-delegate', formatSpawnCmd(spec.command, spec.args), delegateMeta('claude'));
         try {
           o.onPid?.(proc.pid);
         } catch { /* 回调出错不影响执行 */ }
@@ -1470,12 +1481,12 @@ export class ClaudeBackend implements DelegateBackend {
         return;
       }
 
-      watchProxyChild(proc);
+      if (!isBackendDirect('claude')) watchProxyChild(proc);
       activeTracked = true;
       this.activeByAccount.set(account.id, (this.activeByAccount.get(account.id) ?? 0) + 1);
       this.addAborter(account.id, onAbort);
       if (proc.pid) {
-        recordChild(proc.pid, 'claude-delegate', formatSpawnCmd(spec.command, spec.args));
+        recordChild(proc.pid, 'claude-delegate', formatSpawnCmd(spec.command, spec.args), delegateMeta('claude'));
       }
       o.signal.addEventListener('abort', onAbort, { once: true });
 

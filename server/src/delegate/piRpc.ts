@@ -10,6 +10,7 @@ type Obj = Record<string, unknown>;
 const isObj = (v: unknown): v is Obj => typeof v === 'object' && v !== null && !Array.isArray(v);
 
 export interface PiRpcSpec {
+  meta?: { backend: string; direct: boolean };
   command: string;
   args: string[];
   verbatim: boolean;
@@ -57,7 +58,7 @@ export class PiRpcProcess {
       windowsHide: true,
       windowsVerbatimArguments: spec.verbatim,
     });
-    if (this.child.pid) recordChild(this.child.pid, 'pi', formatSpawnCmd(spec.command, spec.args));
+    if (this.child.pid) recordChild(this.child.pid, 'pi', formatSpawnCmd(spec.command, spec.args), spec.meta);
     this.exited = new Promise((resolve) => {
       let done = false;
       const finish = (code: number | null, signal: NodeJS.Signals | null) => {

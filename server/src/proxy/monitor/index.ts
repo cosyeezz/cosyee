@@ -6,6 +6,7 @@ import { FAKE_IP_CIDR } from '@cosyee/shared';
 import { createDirectMatcher, type DirectMatcher } from '../match.js';
 import { dnsCache, WindowsSampler } from './windows.js';
 import type { ProxyLeakEvent, ProxyMonitorView, ProxySettings } from '@cosyee/shared';
+import { getProxyRuntime } from '../runtime.js';
 import { proxyDir } from '../settings.js';
 import type { Upstream } from '../upstream.js';
 import { sampler, type Proc } from './snapshot.js';
@@ -29,8 +30,13 @@ export function dnsHosts(rows: Awaited<ReturnType<typeof dnsCache>>) {
 }
 
 export class LeakLog {
+  // 已处理 id 独立于 200 条展示窗口，日志轮转时保留。
+  private handled = new Set<string>();
   private events = new Map<string, ProxyLeakEvent>();
   constructor(private file: string) {
+    if (fs.existsSync(file + '.handled')) {
+      this.handled = new Set(JSON.parse(fs.readFileSync(file + '.handled', 'utf8')));
+    }
     for (const name of [file + '.1', file]) {
       if (!fs.existsSync(name)) continue;
       for (const line of fs.readFileSync(name, 'utf8').split('\n')) {
@@ -44,6 +50,7 @@ export class LeakLog {
   }
 
   private put(e: ProxyLeakEvent) {
+    if (e.handled) this.handled.add(e.id);
     this.events.delete(e.id);
     this.events.set(e.id, e);
     if (this.events.size > 200) this.events.delete(this.events.keys().next().value!);
@@ -55,6 +62,7 @@ export class LeakLog {
     const known = hits.filter(hit => this.events.has(hit.id));
     const fresh = hits.filter(hit => !this.events.has(hit.id));
     for (const hit of [...known, ...fresh]) {
+      if (this.handled.has(hit.id)) continue;
       const old = this.events.get(hit.id);
       if (old) {
         const updated = { ...old, ...hit, firstAt: old.firstAt, count: old.count + 1 };
@@ -69,14 +77,30 @@ export class LeakLog {
     if (!lines.length) return;
     fs.mkdirSync(path.dirname(this.file), { recursive: true, mode: 0o700 });
     fs.appendFileSync(this.file, lines.join('\n') + '\n', { mode: 0o600 });
-    if (fs.statSync(this.file).size > 1024 * 1024) fs.renameSync(this.file, this.file + '.1');
+    if (fs.statSync(this.file).size > 1024 * 1024) {
+      if (this.handled.size) {
+        const file = this.file + '.handled';
+        fs.writeFileSync(file + '.tmp', JSON.stringify([...this.handled]), { mode: 0o600 });
+        fs.renameSync(file + '.tmp', file);
+      }
+      fs.renameSync(this.file, this.file + '.1');
+    }
+  }
+
+  handle(id: string, action: 'ignore' | 'direct') {
+    const event = this.events.get(id);
+    if (!event || this.handled.has(id)) return;
+    const updated = { ...event, handled: action, handledAt: Date.now() };
+    fs.appendFileSync(this.file, JSON.stringify(updated) + '\n', { mode: 0o600 });
+    this.put(updated);
   }
 
   list() { return [...this.events.values()].reverse(); }
 
   clear() {
-    for (const file of [this.file, this.file + '.1']) fs.rmSync(file, { force: true });
+    for (const file of [this.file, this.file + '.1', this.file + '.handled']) fs.rmSync(file, { force: true });
     this.events.clear();
+    this.handled.clear();
   }
 }
 
@@ -173,9 +197,16 @@ export class ProxyMonitor {
     }
   }
 
+  handle(id: string, action: 'ignore' | 'direct') {
+    this.log?.handle(id, action);
+    return this.view();
+  }
+
   view(): ProxyMonitorView {
+    const direct = new Set<string>(getProxyRuntime().directBackends);
     const { matcher } = this.context();
     const events = (this.log?.list() ?? []).flatMap(e => {
+      if (e.handled || (e.backend && direct.has(e.backend))) return [];
       if (matcher.match(e.remote) || (e.host && matcher.match(e.host))) return [];
       const host = this.hostFor(e.remote, matcher);
       if (host && matcher.match(host)) return [];
