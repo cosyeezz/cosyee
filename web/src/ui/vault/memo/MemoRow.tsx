@@ -6,6 +6,7 @@ import type { VaultMemoClient } from '../../../core/vault/memoClient';
 import type { VaultItemView, VaultTypeView } from '../../../core/vault/memoTypes';
 import { copySecretWithClear } from '../../../core/vault/memoStore';
 import { copyText } from '../../../core/browser';
+import { itemPinnedAt } from './memoSort';
 import { MemoDetailBody } from './MemoDetail';
 import { hlcToMs, itemPins, noteExcerpt, pendingSecrets, relativeTime } from './memoFormat';
 import type { PatchUi } from './MemoPins';
@@ -26,6 +27,8 @@ export interface MemoRowProps {
   onToast: (msg: string) => void;
   withUnlock: <T>(fn: () => Promise<T>) => Promise<T>;
   onPatchUi: PatchUi;
+  onUsed: () => void;
+  onTogglePin: () => void;
 }
 
 /** login.url 可能是单值或数组：取第一个能解析的主机名 */
@@ -65,7 +68,15 @@ export function MemoRow({
   onToast,
   withUnlock,
   onPatchUi,
+  onUsed,
+  onTogglePin,
 }: MemoRowProps) {
+  const pinned = itemPinnedAt(item) !== null;
+  const pinLabel = pinned ? '取消置顶' : '置顶';
+  const copied = (message: string) => {
+    onUsed();
+    onToast(message);
+  };
   const title = item.title || '未命名';
   const mark = (title.trim()[0] ?? '·').toUpperCase();
   const time = relativeTime(hlcToMs(item.updatedHlc), now);
@@ -83,7 +94,7 @@ export function MemoRow({
             className="cz-vault-copy cz-vault-copy--pin"
             title={`复制「${p.label}」\n${p.text.length > 200 ? `${p.text.slice(0, 200)}…` : p.text}`}
             aria-label={`复制「${p.label}」`}
-            onClick={() => void copyText(p.text).then((ok) => ok && onToast(`已复制「${p.label}」`))}
+            onClick={() => void copyText(p.text).then((ok) => ok && copied(`已复制「${p.label}」`))}
           >
             <span className="cz-vault-copy__text">{p.label}</span>
             <Icon name="copy" size={12} />
@@ -121,7 +132,7 @@ export function MemoRow({
               className="cz-vault-copy"
               title={`复制用户名 ${user}`}
               aria-label={`复制用户名 ${user}`}
-              onClick={() => void copyText(user).then((ok) => ok && onToast('已复制用户名'))}
+              onClick={() => void copyText(user).then((ok) => ok && copied('已复制用户名'))}
             >
               <span className="cz-vault-copy__text">{user}</span>
               <Icon name="copy" size={12} />
@@ -136,7 +147,7 @@ export function MemoRow({
               onClick={async () => {
                 try {
                   const v = await withUnlock(async () => (await client.reveal(item.id, 'login.password')) ?? '');
-                  if (v && (await copySecretWithClear(v))) onToast('已复制密码，30 秒后清空剪贴板');
+                  if (v && (await copySecretWithClear(v))) copied('已复制密码，30 秒后清空剪贴板');
                 } catch (e) {
                   onToast(e instanceof Error ? e.message : String(e));
                 }
@@ -170,7 +181,7 @@ export function MemoRow({
             variant="ghost"
             size="md"
             className="cz-vault-item__icon-copy"
-            onClick={() => void copyText(item.note).then((ok) => ok && onToast('已复制正文'))}
+            onClick={() => void copyText(item.note).then((ok) => ok && copied('已复制正文'))}
           >
             <Icon name="copy" size={13} />
           </IconButton>
@@ -180,7 +191,7 @@ export function MemoRow({
   }
 
   return (
-    <li className="cz-vault-item" data-id={item.id} data-open={open || undefined} data-kind={kind} onClick={onToggle}>
+    <li className="cz-vault-item" data-id={item.id} data-open={open || undefined} data-pinned={pinned || undefined} data-kind={kind} onClick={onToggle}>
       <div className="cz-vault-item__row">
         <button
           type="button"
@@ -194,12 +205,27 @@ export function MemoRow({
           <span className="cz-vault-item__main">
             <span className="cz-vault-item__top">
               <span className="cz-vault-item__title">{title}</span>
+              {pinned && <span className="cz-vault-item__pinmark" aria-hidden><Icon name={pinned ? 'bookmark-on' : 'bookmark'} size={13} /></span>}
               {time && <span className="cz-vault-item__time">{time}</span>}
             </span>
             {sub && <span className="cz-vault-item__sub">{sub}</span>}
           </span>
         </button>
         {quick}
+        <IconButton
+          className="cz-vault-item__pin"
+          variant="ghost"
+          size="md"
+          data-on={pinned || undefined}
+          aria-label={pinLabel}
+          title={pinLabel}
+          onClick={(e) => {
+            stop(e);
+            onTogglePin();
+          }}
+        >
+          <Icon name={pinned ? 'bookmark-on' : 'bookmark'} size={13} />
+        </IconButton>
         <span className="cz-vault-item__chev" aria-hidden>
           <Icon name="chevron-down" size={14} />
         </span>
@@ -216,6 +242,8 @@ export function MemoRow({
             onToast={onToast}
             withUnlock={withUnlock}
             onPatchUi={onPatchUi}
+            onUsed={onUsed}
+            onTogglePin={onTogglePin}
           />
         </div>
       )}

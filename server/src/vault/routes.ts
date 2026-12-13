@@ -281,6 +281,17 @@ export async function handleVaultRoute(
     }
 
     // ── 条目 ──
+    if (method === 'POST' && (m = /^\/api\/vault\/items\/([^/]+)\/use$/.exec(p))) {
+      if (req.authKind === 'agent') throw new HttpError(403, '代理不能记录使用次数');
+      const { delta = 1 } = await readJson(req);
+      if (typeof delta !== 'number' || !Number.isInteger(delta) || delta < 1 || delta > 50) {
+        throw new HttpError(400, 'delta 必须是 1 到 50 的整数');
+      }
+      const id = decodeURIComponent(m[1]!);
+      if (!vault.getItem(id)) throw new HttpError(404, '条目不存在');
+      vault.recordUsage(id, delta);
+      return sendJson(res, 200, { ok: true });
+    }
     if (method === 'POST' && (m = /^\/api\/vault\/items\/([^/]+)\/attachments$/.exec(p))) {
       assertVaultSessionOnly(req, vault);
       const parts: Buffer[] = [];

@@ -122,7 +122,7 @@ export function PinnableNote({
           onClick={() => void pin()}
           disabled={busy}
         >
-          <Icon name="bookmark" size={12} />
+          <Icon name="pin" size={12} />
           固定到行
         </button>
       )}
@@ -132,6 +132,7 @@ export function PinnableNote({
 
 /** 详情里的已固定片段：点按复制；铅笔改名；× 取消固定 */
 export function MemoPinList({
+  onUsed,
   pins,
   onPatchUi,
   onToast,
@@ -139,6 +140,7 @@ export function MemoPinList({
   pins: VaultPin[];
   onPatchUi: PatchUi;
   onToast: (msg: string) => void;
+  onUsed: () => void;
 }) {
   const [editing, setEditing] = useState<string | null>(null);
   const [draft, setDraft] = useState('');
@@ -195,7 +197,12 @@ export function MemoPinList({
               className="cz-vault-pin__copy"
               title={p.text}
               aria-label={`复制「${p.label}」`}
-              onClick={() => void copyText(p.text).then((ok) => ok && onToast(`已复制「${p.label}」`))}
+              onClick={async () => {
+                if (await copyText(p.text)) {
+                  onUsed();
+                  onToast(`已复制「${p.label}」`);
+                }
+              }}
             >
               <Icon name="copy" size={12} />
               <span className="cz-vault-pin__text">{p.label}</span>

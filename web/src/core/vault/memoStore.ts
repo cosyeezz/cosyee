@@ -22,6 +22,8 @@ export function useVaultMemoStore({ client = defaultVaultMemoClient, type }: {
   type?: string;
 }) {
   const [items, setItems] = useState<VaultItemView[]>([]);
+  // 只在对应结果返回时切换排序快照，避免把旧搜索结果冻结到新查询。
+  const [resultKey, setResultKey] = useState('');
   const [query, setQuery] = useState('');
   const [aiSearch, setAiSearch] = useState(false);
   const [fallback, setFallback] = useState(false);
@@ -44,6 +46,7 @@ export function useVaultMemoStore({ client = defaultVaultMemoClient, type }: {
       const byId = new Map(list.map(item => [item.id, item]));
       const next = ranking ? ranking.ids.flatMap(id => byId.get(id) ?? []) : list;
       setItems(next);
+      setResultKey(JSON.stringify([type, q, aiSearch]));
       setFallback(ranking?.fallback ?? false);
       setSelectedId(id => next.some(item => item.id === id) ? id : null);
     } catch (e) {
@@ -91,7 +94,7 @@ export function useVaultMemoStore({ client = defaultVaultMemoClient, type }: {
   }
 
   return {
-    items, loading, error, refresh, query, setQuery, aiSearch, setAiSearch, fallback,
+    items, resultKey, loading, error, refresh, query, setQuery, aiSearch, setAiSearch, fallback,
     selectedId, setSelectedId, selected: items.find(item => item.id === selectedId) ?? null,
     createItem, updateItem, deleteItem,
   };

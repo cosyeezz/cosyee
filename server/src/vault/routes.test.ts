@@ -117,6 +117,36 @@ async function startServer(noToken = false) {
 }
 
 describe('vault/routes (真实 HTTP 鉴权与接口)', () => {
+  it('复制计数校验增量和身份，本机与远端都不产生编辑版本', async () => {
+    const { call, vault, agentToken } = await startServer();
+    vault.putItem('memo', { f: { title: '测试' }, t: { note: true } });
+    const db = vault['db']!;
+    const before = db.getItem('memo')!;
+    const path = '/api/vault/items/memo/use';
+    for (const delta of [0, -1, 51, 1.5, '1', null]) {
+      expect((await call('POST', path, { body: { delta } })).status).toBe(400);
+    }
+    expect((await call('POST', path, { body: {}, headers: { 'x-cosyee-agent-token': agentToken } })).status).toBe(403);
+    for (const body of [{}, { delta: 50 }]) {
+      expect((await call('POST', path, { body })).status).toBe(200);
+    }
+    const stable = { rev: before.rev, updatedHlc: before.updatedHlc };
+    expect(db.getItem('memo')).toMatchObject({ ...stable, uses: 51, ui: { lastUsedAt: expect.any(Number) } });
+    const remote = db.exportItemsByIds(['memo'])[0]!;
+    remote.c!.uses!.other = 3;
+    remote.u!.lastUsedAt = [123, '2000000000000-0000-other'];
+    db.applyRemoteItems([remote]);
+    expect(db.getItem('memo')).toMatchObject({ ...stable, uses: 54, ui: { lastUsedAt: 123 } });
+    expect(db.getHistory('memo')).toHaveLength(0);
+    remote.f.title = ['新标题', '2000000000001-0000-other'];
+    remote.c!.uses!.other = 4;
+    db.applyRemoteItems([remote]);
+    expect(db.getItem('memo')!.rev).toBe(before.rev + 1);
+    expect(db.getHistory('memo').map(h => h.fields)).toEqual([['title']]);
+    vault.putItem('memo', { u: { pinnedAt: Date.now() } });
+    expect(db.getHistory('memo')[0]?.fields).toEqual(['ui:pinnedAt']);
+  });
+
   it('PATCH 校验固定片段，删除墓碑合并到其他设备后仍生效', async () => {
     const { call, vault } = await startServer();
     vault.putItem('memo', { f: { title: '测试' }, t: { note: true } });

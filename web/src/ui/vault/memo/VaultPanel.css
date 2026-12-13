@@ -94,8 +94,12 @@
 .cz-vault-search__ai[aria-pressed="true"] { background: var(--accent); color: var(--on-accent); }
 .cz-vault-search__ai:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
 .cz-vault-search__ai:disabled { opacity: .4; cursor: not-allowed; }
+.cz-vault-bar__row { display: flex; align-items: center; gap: var(--sp-2); min-width: 0; }
+/* 排序靠右；没有标签时也留在右侧，不独占左起位置 */
+.cz-vault-bar__sort { flex: none; margin-left: auto; }
 .cz-vault-bar__tags {
-  flex: none;
+  flex: 0 1 auto;
+  min-width: 0;
   display: flex;
   gap: var(--sp-1);
   overflow-x: auto;
@@ -129,8 +133,8 @@
 .cz-vault-item[data-open] > .cz-vault-item__row { cursor: pointer; }
 .cz-vault-item__row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto 16px;
-  grid-template-areas: "toggle quick chev";
+  grid-template-columns: minmax(0, 1fr) auto auto 16px;
+  grid-template-areas: "toggle quick pin chev";
   align-items: center;
   column-gap: var(--sp-2);
   padding: 6px var(--sp-2);
@@ -176,6 +180,7 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.cz-vault-item__pinmark { flex: none; align-self: center; display: inline-grid; color: var(--accent); }
 .cz-vault-item__time { flex: none; font-size: var(--fs-2xs); color: var(--text-3); font-variant-numeric: tabular-nums; }
 .cz-vault-item__sub { min-width: 0; font-size: var(--fs-xs); color: var(--text-3); }
 .cz-vault-item__host { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -196,6 +201,20 @@
   transition: transform var(--dur-fast) var(--ease-out);
 }
 .cz-vault-item[data-open] .cz-vault-item__chev { transform: rotate(180deg); }
+/* 置顶开关：悬停或聚焦本行才出现（占位不跳），已置顶时用强调色；状态平时由标题旁的标记表达 */
+.cz-vault-item__pin {
+  grid-area: pin;
+  opacity: 0;
+  color: var(--text-3);
+  transition: opacity var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+}
+.cz-vault-item__pin[data-on] { color: var(--accent); }
+.cz-vault-item:hover .cz-vault-item__pin,
+.cz-vault-item__pin:focus-visible { opacity: 1; }
+/* 触屏没有悬停：入口收进详情操作栏 */
+@media (hover: none) {
+  .cz-vault-item__pin { display: none; }
+}
 /* 账号展开后详情里有完整字段，行内的用户名/密码不再重复 */
 .cz-vault-item[data-open][data-kind="login"] .cz-vault-item__quick { display: none; }
 
@@ -303,6 +322,7 @@
   color: var(--text-3);
 }
 .cz-vault-detail__meta-sep { opacity: .5; }
+.cz-vault-detail__uses { margin-left: auto; font-variant-numeric: tabular-nums; }
 
 .cz-vault-fields {
   display: grid;
@@ -540,8 +560,8 @@
 @container vaultpop (max-width: 560px) {
   .cz-vault-item[data-kind="login"] > .cz-vault-item__row,
   .cz-vault-item[data-kind="note"]:has(.cz-vault-copy--pin) > .cz-vault-item__row {
-    grid-template-columns: minmax(0, 1fr) 16px;
-    grid-template-areas: "toggle chev" "quick quick";
+    grid-template-columns: minmax(0, 1fr) auto 16px;
+    grid-template-areas: "toggle pin chev" "quick quick quick";
     row-gap: 2px;
   }
   .cz-vault-item[data-kind="login"] .cz-vault-item__quick,

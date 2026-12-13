@@ -8,6 +8,7 @@ import { defaultVaultMemoClient, VaultLockedError, type VaultMemoClient } from '
 import { copySecretWithClear, useVaultMemoStore } from '../../../core/vault/memoStore';
 import type { VaultItemView, VaultSettings, VaultTypeView } from '../../../core/vault/memoTypes';
 import type { TwoFaClient } from '../../../core/twofa/store';
+import { itemPinnedAt, useFrozenOrder, useUsageRecorder, type MemoSortMode } from './memoSort';
 import { MemoRow } from './MemoRow';
 import { MemoEditForm, type MemoFormValues } from './MemoEditForm';
 import { MemoComposer } from './MemoComposer';
@@ -18,6 +19,12 @@ import './VaultPanel.css';
 
 export type VaultTab = 'otp' | 'login' | 'note';
 type MainView = 'detail' | 'edit' | 'compose' | 'settings';
+
+const SORT_KEY = 'vault-memo.sort';
+const SORTS = [
+  { value: 'frequent', label: '常用' },
+  { value: 'recent', label: '最近修改' },
+] as const;
 
 const TABS = [
   { value: 'otp', label: '验证码' },
@@ -69,6 +76,14 @@ export function VaultPanel({
   disableOutsideClose = false,
   devComposeText,
 }: VaultPanelProps) {
+  const record = useUsageRecorder(client, open);
+  const [sort, setSort] = useState<MemoSortMode>(() => {
+    try {
+      return localStorage.getItem(SORT_KEY) === 'recent' ? 'recent' : 'frequent';
+    } catch {
+      return 'frequent';
+    }
+  });
   const [tab, setTab] = useState<VaultTab>(initialTab);
   const [view, setView] = useState<MainView>(initialView);
   const [types, setTypes] = useState<VaultTypeView[]>([]);
@@ -145,7 +160,7 @@ export function VaultPanel({
     [],
   );
 
-  // 只改 ui 桶（固定片段）：不带 expectedRev，避免与别处的正文修改冲突
+  // 只改 ui 桶（固定片段、置顶）：不带 expectedRev，避免与别处的正文修改冲突
   const patchItemUi = useCallback(
     async (id: string, u: Record<string, unknown>) => {
       await withUnlock(() => store.updateItem(id, { u }));
@@ -222,10 +237,23 @@ export function VaultPanel({
     return [...count.entries()].sort((a, b) => b[1] - a[1]).map(([t]) => t);
   }, [base]);
 
-  const shown = useMemo(
+  const filtered = useMemo(
     () => (activeTag ? base.filter((it) => it.tags.includes(activeTag)) : base),
     [base, activeTag],
   );
+  const shown = useFrozenOrder(
+    filtered, sort, JSON.stringify([open, tab, activeTag, store.resultKey]), aiSearch && !!query.trim(),
+  );
+
+  const togglePin = async (item: VaultItemView) => {
+    const pinned = itemPinnedAt(item) !== null;
+    try {
+      await patchItemUi(item.id, { pinnedAt: pinned ? null : Date.now() });
+      showToast(pinned ? '已取消置顶' : '已置顶');
+    } catch (e) {
+      showToast(e instanceof Error ? e.message : String(e));
+    }
+  };
 
   const switchTab = (next: VaultTab) => {
     setTab(next);
@@ -458,21 +486,38 @@ export function VaultPanel({
                 }
               }}
             />
-            {allTags.length > 0 && (
-              <div className="cz-vault-bar__tags" role="group" aria-label="按标签筛选">
-                {allTags.map((t) => (
-                  <Chip
-                    key={t}
-                    size="sm"
-                    variant={activeTag === t ? 'accent' : 'neutral'}
-                    aria-pressed={activeTag === t}
-                    onClick={() => setActiveTag(activeTag === t ? null : t)}
-                  >
-                    {t}
-                  </Chip>
-                ))}
-              </div>
-            )}
+            <div className="cz-vault-bar__row">
+              {allTags.length > 0 && (
+                <div className="cz-vault-bar__tags" role="group" aria-label="按标签筛选">
+                  {allTags.map((t) => (
+                    <Chip
+                      key={t}
+                      size="sm"
+                      variant={activeTag === t ? 'accent' : 'neutral'}
+                      aria-pressed={activeTag === t}
+                      onClick={() => setActiveTag(activeTag === t ? null : t)}
+                    >
+                      {t}
+                    </Chip>
+                  ))}
+                </div>
+              )}
+              <SegmentedControl
+                className="cz-vault-bar__sort"
+                aria-label="排序方式"
+                size="sm"
+                items={SORTS}
+                value={sort}
+                onChange={(v) => {
+                  setSort(v as MemoSortMode);
+                  try {
+                    localStorage.setItem(SORT_KEY, v);
+                  } catch {
+                    // 存储不可用时仍保留本次选择。
+                  }
+                }}
+              />
+            </div>
             {aiSearch && fallback && query && <p className="cz-vault-bar__hint">模型不可用，已改用本地搜索</p>}
           </div>
           <div className="cz-vault-scroll">
@@ -517,6 +562,8 @@ export function VaultPanel({
                     onDelete={() => setConfirmDelete(it)}
                     onToast={showToast}
                     withUnlock={withUnlock}
+                    onUsed={() => record(it.id)}
+                    onTogglePin={() => void togglePin(it)}
                     onPatchUi={(u) => patchItemUi(it.id, u)}
                   />
                 ))}

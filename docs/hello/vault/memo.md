@@ -27,12 +27,14 @@ paths:
 - **主密码解锁**：令牌只存页面内存（`web/src/core/vault/unlockToken.ts`），`api.ts` 对 `/api/2fa/`、`/api/vault/`、`/api/mail/accounts/` 自动带 `x-cosyee-vault-unlock`；遇 403 `code:'vault_locked'`（`isVaultLockedError`）弹 `UnlockDialog` 后重试。2FA 面板同样生效；AI 走的 `/api/2fa/agent` 不受影响。
 - **会话卡片**（`server/src/vault/cards.ts` 落盘 `vault-cards/<sessionId>.json`，WS `{t:'vault_cards'}` 推完整快照）：`item` 卡（saved/found/updated）点开面板定位；`secret` 卡由 `vault_request_secret` 生成，用户在卡里填值 → `POST /api/vault/secret-requests/:cardId/reply?sessionId=`（需界面会话 + 解锁），工具只收到 ok/cancelled。agy 引擎即时返回 pending，结果下一轮注入。前端 `web/src/core/vaultCards.ts` 存快照，按回合归组复用 `groupBrowserCards`。
 
+- **置顶与排序**（`memoSort.ts`）：账号、备忘共用 `vault-memo.sort`，默认常用（次数、上次使用、修改时间依次降序），可切最近修改。书签置顶写 `u.pinnedAt`，取消写 null，按置顶时间倒序排在前面。AI 搜索保留其余结果的相关度。打开面板、切标签或排序、查询结果条件变化、置顶变化时重排，普通刷新保留行位置，新条目插到置顶区后。
+- **复制计数**：列表与详情的字段、密码、正文、片段、Markdown 复制成功才计数，验证码页除外。按条目防抖 1.5 秒，满 50、关闭或卸载立即发送。POST `/api/vault/items/:id/use` 接受整数 delta 1–50，默认 1，拒绝 agent，无需解锁。服务端按设备累加 `c.uses`，同步 `u.lastUsedAt`，纯使用变化不改 rev、修改时间或历史。置顶会写修改记录。
 - **正文复制**：Markdown `variant="vault"` 将裸代理链接（vless、vmess、ss、ssr、trojan、hysteria2、hy2、tuic）显示为缩略代码片，点击复制完整值。悬停行内代码、HTTP(S) 链接可复制代码或地址。
 - **固定片段**（`MemoPins.tsx`）：每条存入 `u['pins.<id>']`，值为 `{ label, text, at }`，按 at 升序展示，删除写 null 墓碑。片段属于界面数据，复用 u 的逐键合并即可，无需扩展顶层协议，也不混入业务参数 params 或自定义字段 x。MCP 不暴露片段。
 
 ## 踩坑
 
-- 编辑页正文编辑器空白 → `.cz-vault-form__md` 只有 min-height，导致 `.cz-mde` 的 height:100% 退化，stage 高度为 0 → 给容器确定高度（修复提交：）。
+- 编辑页正文编辑器空白 → `.cz-vault-form__md` 只有 min-height，导致 `.cz-mde` 的 height:100% 退化，stage 高度为 0 → 给容器确定高度（修复提交：7add0306）。
 
 ## 调试
 

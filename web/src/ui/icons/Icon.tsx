@@ -26,7 +26,7 @@ export type IconName =
   // 会话流滚动导航（回到上一个 / 下一个交付点）
   | 'arrow-up' | 'arrow-down'
   // 侧栏
-  | 'search' | 'bookmark' | 'bookmark-on' | 'trash' | 'restore' | 'folder-reveal' | 'pencil'
+  | 'search' | 'bookmark' | 'bookmark-on' | 'pin' | 'trash' | 'restore' | 'folder-reveal' | 'pencil'
   // 会话流里的「思考」行（线条火花，替代设计稿的 'thought' 云朵；'thought' 保留不删）
   | 'thinking'
   // Skills 面板：三种状态（开 / 手动 / 关）、撤销
@@ -224,6 +224,8 @@ const SIMPLE: Record<string, JSX.Element> = {
   // 置顶（S2 书签）：未置顶描边，已置顶实心填充
   bookmark: <path d="M4.5 2.5h7v11L8 11l-3.5 2.5z" />,
   'bookmark-on': <path d="M4.5 2.5h7v11L8 11l-3.5 2.5z" fill="currentColor" />,
+  // 固定到行（图钉）：与置顶的书签区分
+  pin: <path d="M5.5 2.5h5M6.5 2.5v3.8L4.5 9h7L9.5 6.3V2.5M8 9v4.5" />,
   // 顶栏工具箱（T1）与每日签到（C1 日历打勾）
   toolbox: (
     <>

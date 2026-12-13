@@ -38,6 +38,7 @@ function makeStubClient(items: VaultItemView[], overrides: Partial<VaultMemoClie
     getItem: vi.fn(async (id) => items.find((item) => item.id === id) ?? items[0]),
     createItem: vi.fn(async () => items[0]),
     updateItem: vi.fn(async () => items[0]),
+    recordUse: vi.fn(async () => {}),
     deleteItem: vi.fn(async () => {}),
     reveal: vi.fn(async () => 'secret'),
     history: vi.fn(async () => []),

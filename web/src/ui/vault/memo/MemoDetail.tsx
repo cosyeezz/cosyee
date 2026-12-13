@@ -18,6 +18,7 @@ import {
   paramRows,
   relativeTime,
 } from './memoFormat';
+import { itemPinnedAt, itemUses } from './memoSort';
 import { MemoPinList, PinnableNote, type PatchUi } from './MemoPins';
 
 export interface MemoDetailBodyProps {
@@ -33,6 +34,8 @@ export interface MemoDetailBodyProps {
   withUnlock: <T>(fn: () => Promise<T>) => Promise<T>;
   /** 只改 ui 桶（固定片段等），不动正文 */
   onPatchUi: PatchUi;
+  onUsed: () => void;
+  onTogglePin: () => void;
 }
 
 const FIELD_LABEL: Record<string, string> = {
@@ -45,8 +48,10 @@ const FIELD_LABEL: Record<string, string> = {
   ui: '状态',
 };
 
-/** 修改记录字段名：ui:pins.* 是固定片段，其余 ui:* 归为状态 */
+/** 修改记录字段名：未单独命名的 ui:* 归为状态 */
 function fieldLabel(f: string): string {
+  if (f === 'ui:pinnedAt') return '置顶';
+  if (f === 'uses' || f === 'ui:lastUsedAt') return '使用次数';
   if (f.startsWith('ui:pins.')) return '固定片段';
   if (f.startsWith('ui:')) return FIELD_LABEL.ui;
   return FIELD_LABEL[f] ?? f;
@@ -63,8 +68,17 @@ export function MemoDetailBody({
   onToast,
   withUnlock,
   onPatchUi,
+  onUsed,
+  onTogglePin,
 }: MemoDetailBodyProps) {
   const pins = itemPins(item);
+  const pinned = itemPinnedAt(item) !== null;
+  const copy = async (text: string, label: string) => {
+    if (await copyText(text)) {
+      onUsed();
+      onToast(`已复制${label}`);
+    }
+  };
   const rows = paramRows(item, types);
   const customs = Object.entries(item.custom ?? {});
   const source = itemSource(item);
@@ -75,7 +89,7 @@ export function MemoDetailBody({
   useEffect(() => {
     setHistory(null);
     setHistoryOpen(false);
-  }, [item.id]);
+  }, [item.id, item.rev]);
 
   useEffect(() => {
     if (!historyOpen || history) return;
@@ -97,16 +111,15 @@ export function MemoDetailBody({
 
   return (
     <div className="cz-vault-detail">
-      {(source || item.tags.length > 0) && (
-        <div className="cz-vault-detail__meta">
-          {source && <Badge>{SOURCE_LABEL[source]}</Badge>}
-          {item.tags.map((t) => (
-            <Chip key={t} size="sm" tabIndex={-1}>
-              {t}
-            </Chip>
-          ))}
-        </div>
-      )}
+      <div className="cz-vault-detail__meta">
+        {source && <Badge>{SOURCE_LABEL[source]}</Badge>}
+        {item.tags.map((t) => (
+          <Chip key={t} size="sm" tabIndex={-1}>
+            {t}
+          </Chip>
+        ))}
+        <span className="cz-vault-detail__uses">用过 {itemUses(item)} 次</span>
+      </div>
 
       {(rows.length > 0 || customs.length > 0) && (
         <div className="cz-vault-fields">
@@ -121,7 +134,7 @@ export function MemoDetailBody({
                     </Button>
                   </>
                 ) : (
-                  <SecretFieldWithClear what={r.label} onReveal={reveal(r.key)} onToast={onToast} />
+                  <SecretFieldWithClear onUsed={onUsed} what={r.label} onReveal={reveal(r.key)} onToast={onToast} />
                 )
               ) : (
                 <>
@@ -139,7 +152,7 @@ export function MemoDetailBody({
                     variant="ghost"
                     size="sm"
                     onClick={() => {
-                      void copyText(r.text ?? '').then((ok) => ok && onToast(`已复制${r.label}`));
+                      void copy(r.text ?? '', r.label);
                     }}
                   >
                     <Icon name="copy" size={13} />
@@ -151,7 +164,7 @@ export function MemoDetailBody({
           {customs.map(([fid, f]) => (
             <FieldRow key={fid} label={f.name} locked={f.sensitive}>
               {f.sensitive ? (
-                <SecretFieldWithClear what={f.name} onReveal={reveal(`x.${fid}`)} onToast={onToast} />
+                <SecretFieldWithClear onUsed={onUsed} what={f.name} onReveal={reveal(`x.${fid}`)} onToast={onToast} />
               ) : (
                 <span className="cz-vault-field__text" title={f.value ?? ''}>
                   {f.value}
@@ -167,15 +180,19 @@ export function MemoDetailBody({
       {item.note ? (
         <>
           <PinnableNote pins={pins} onPatchUi={onPatchUi} onToast={onToast}>
-            <Markdown className="cz-vault-note" text={item.note} variant="vault" />
+            <Markdown className="cz-vault-note" text={item.note} variant="vault" onCopy={onUsed} />
           </PinnableNote>
-          <MemoPinList pins={pins} onPatchUi={onPatchUi} onToast={onToast} />
+          <MemoPinList onUsed={onUsed} pins={pins} onPatchUi={onPatchUi} onToast={onToast} />
         </>
       ) : rows.length === 0 && customs.length === 0 ? (
         <p className="cz-vault-note cz-vault-note--empty">这条还没有内容，点「编辑」补充。</p>
       ) : null}
 
       <div className="cz-vault-detail__actions">
+        <Button variant="ghost" size="sm" onClick={onTogglePin}>
+          <Icon name={pinned ? 'bookmark-on' : 'bookmark'} size={13} />
+          {pinned ? '取消置顶' : '置顶'}
+        </Button>
         <Button variant="ghost" size="sm" onClick={onEdit}>
           <Icon name="pencil" size={13} />
           编辑
@@ -185,7 +202,7 @@ export function MemoDetailBody({
             variant="ghost"
             size="sm"
             onClick={() => {
-              void copyText(item.note).then((ok) => ok && onToast('已复制正文'));
+              void copy(item.note, '正文');
             }}
           >
             <Icon name="copy" size={13} />
@@ -240,15 +257,17 @@ export function FieldRow({ label, locked, children }: { label: string; locked: b
 export function SecretFieldWithClear({
   what,
   onReveal,
+  onUsed,
   onToast,
 }: {
   what: string;
   onReveal: () => Promise<string>;
+  onUsed?: () => void;
   onToast: (msg: string) => void;
 }) {
   return (
     <>
-      <SecretField what={what} onReveal={onReveal} />
+      <SecretField onCopy={onUsed} what={what} onReveal={onReveal} />
       <IconButton
         aria-label={`复制${what}，30 秒后清空剪贴板`}
         variant="ghost"
@@ -256,7 +275,10 @@ export function SecretFieldWithClear({
         onClick={async () => {
           try {
             const v = await onReveal();
-            if (v && (await copySecretWithClear(v))) onToast(`已复制${what}，30 秒后清空剪贴板`);
+            if (v && (await copySecretWithClear(v))) {
+              onUsed?.();
+              onToast(`已复制${what}，30 秒后清空剪贴板`);
+            }
           } catch (e) {
             onToast(e instanceof Error ? e.message : String(e));
           }

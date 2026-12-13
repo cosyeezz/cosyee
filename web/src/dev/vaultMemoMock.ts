@@ -127,7 +127,7 @@ npm --prefix server run build
 npm --prefix web run test
 \`\`\``,
       8 * min,
-      { ui: { source: 'session' }, uses: 6 },
+      { ui: { source: 'session', pinnedAt: Date.now() }, uses: 6 },
     ),
     base(
       'note-2',
@@ -243,7 +243,7 @@ nslookup example.com 223.5.5.5
           'login.username': 'zhangsan-dev',
           'login.password': { has: true },
         },
-        ui: { source: 'manual' },
+        ui: { source: 'manual', pinnedAt: Date.now() },
         uses: 18,
       },
     ),
@@ -502,6 +502,12 @@ export function makeVaultMemoMock(scene: VaultMemoMockScene): VaultMemoClient {
       const updated = applyPatch(existing, patch);
       items = items.map((entry) => (entry.id === id ? updated : entry));
       return cloneItem(updated);
+    },
+
+    async recordUse(id, delta) {
+      const item = findItem(id);
+      item.uses += delta;
+      item.ui = { ...item.ui, lastUsedAt: Date.now() };
     },
 
     async deleteItem(id) {

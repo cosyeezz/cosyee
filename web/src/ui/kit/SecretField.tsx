@@ -12,6 +12,7 @@ const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 export interface SecretFieldProps {
   /** 掩码文本，默认 '••••••••' */
   mask?: string;
+  onCopy?: () => void;
   /** 按需获取明文的回调（点眼睛或复制时调用，不预取） */
   onReveal: () => Promise<string>;
   /** 用于无障碍标签与提示，如「网页密码」「恢复码」 */
@@ -28,6 +29,7 @@ export interface SecretFieldProps {
 export function SecretField({
   mask = '••••••••',
   onReveal,
+  onCopy,
   what = '内容',
   autoHideMs = DEFAULT_AUTO_HIDE_MS,
   multiline = false,
@@ -95,6 +97,7 @@ export function SecretField({
       const text = value !== null ? value : await revealRef.current();
       if (!mountedRef.current) return;
       const ok = await copyText(text);
+      if (ok) onCopy?.();
       if (!mountedRef.current) return;
       if (ok) {
         setCopied(true);

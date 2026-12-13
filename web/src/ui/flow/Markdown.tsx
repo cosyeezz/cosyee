@@ -65,7 +65,7 @@ const vaultRemarkPlugins = [...remarkPlugins, remarkProxyLinks];
 const vaultUrlTransform: UrlTransform = (url, key, node) =>
   key === 'href' && proxyScheme.test(url) ? url : urlTransform(url, key, node);
 
-const VaultMarkdownContext = createContext(false);
+const VaultMarkdownContext = createContext<{ vault: boolean; onCopy?: (text: string) => void } | null>(null);
 
 /** 相对路径的基准文件：预览浮窗里渲染 .md 时是该文件的完整路径，其中的相对链接按它所在目录解析 */
 const BaseFileContext = createContext<string | undefined>(undefined);
@@ -366,6 +366,7 @@ export function CodeBlock({ lang, text, children, runnable = false }: { lang?: s
   const vault = useContext(VaultMarkdownContext);
   const onCopy = async () => {
     if (await copyText(text)) {
+      vault?.onCopy?.(text);
       setCopied(true);
       setTimeout(() => setCopied(false), 1500);
     }
@@ -544,6 +545,7 @@ const components: Components = {
 };
 
 function MemoCopy({ text, label, chip }: { text: string; label: string; chip?: string }) {
+  const vault = useContext(VaultMarkdownContext);
   const [copied, setCopied] = useState(false);
   return (
     <button
@@ -555,6 +557,7 @@ function MemoCopy({ text, label, chip }: { text: string; label: string; chip?: s
         e.stopPropagation();
         e.preventDefault();
         if (await copyText(text)) {
+          vault?.onCopy?.(text);
           setCopied(true);
           setTimeout(() => setCopied(false), 1500);
         }
@@ -655,7 +658,7 @@ function renderMarkdownCached(
   return el;
 }
 
-export const Markdown = memo(function Markdown({ text, className, baseFile, variant }: { text: string; className?: string; baseFile?: string; variant?: 'vault' }) {
+export const Markdown = memo(function Markdown({ text, className, baseFile, variant, onCopy }: { text: string; className?: string; baseFile?: string; variant?: 'vault'; onCopy?: (text: string) => void }) {
   const hasFence = text.includes('```') || text.includes('~~~');
   const hlVer = useHighlightVersion(hasFence);
   const rehypePlugins = useMemo(() => getHighlightPlugins(hlVer), [hlVer]);
@@ -667,7 +670,7 @@ export const Markdown = memo(function Markdown({ text, className, baseFile, vari
   return (
     <div className={`cz-flow__md${className ? ' ' + className : ''}`}>
       <BaseFileContext.Provider value={baseFile}>
-        {variant === 'vault' ? <VaultMarkdownContext.Provider value>{rendered}</VaultMarkdownContext.Provider> : rendered}
+        {variant === 'vault' ? <VaultMarkdownContext.Provider value={{ vault: true, onCopy }}>{rendered}</VaultMarkdownContext.Provider> : rendered}
       </BaseFileContext.Provider>
     </div>
   );

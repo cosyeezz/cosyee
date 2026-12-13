@@ -352,6 +352,13 @@ function parseUtcDateMs(ymd: string): number | null {
   return Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
 }
 
+// 使用时间参与同步，但不影响最近修改排序和编辑版本。
+function withoutUsage(item: VaultWireItem): VaultWireItem {
+  const u = { ...item.u };
+  delete u.lastUsedAt;
+  return { ...item, u, c: undefined };
+}
+
 function toWireItem(rec: ItemInternal): VaultWireItem {
   const w: VaultWireItem = {
     id: rec.id,
@@ -1879,6 +1886,24 @@ export class VaultDb {
     return { item: this.toItemView(nextRec), shard: nextRec.shard };
   }
 
+  recordUsage(id: string, delta: number, at = Date.now()): VaultItemView {
+    const existing = this.itemsCache.get(id);
+    if (!existing || existing.mergedInto || isItemDeleted(existing)) {
+      throw new Error(`条目不存在：${id}`);
+    }
+    if (!Number.isSafeInteger(delta) || delta < 1) throw new Error('使用次数无效');
+    const next = structuredClone(existing);
+    const uses = (next.c ??= {}).uses ??= {};
+    uses[this.deviceId] = (uses[this.deviceId] ?? 0) + delta;
+    (next.u ??= {}).lastUsedAt = [at, this.clock.tick()];
+    this.tx(() => {
+      this.persistItemTx(next, null);
+      this.markFileDirtyTx(shardFileName(next.shard));
+    });
+    this.itemsCache.set(id, next);
+    return this.toItemView(next);
+  }
+
   /** 增加使用计数器（c.uses[deviceId] += delta） */
   incrementCounter(id: string, delta = 1, opts: { keepRev?: boolean } = {}): { item: VaultItemView; shard: number } {
     const existing = this.itemsCache.get(id);
@@ -2054,7 +2079,10 @@ export class VaultDb {
     this.tx(() => {
       for (const wire of mergedAll) {
         const existing = this.itemsCache.get(wire.id) ?? null;
-        if (existing && wireItemsEqual(toWireItem(existing), wire)) continue;
+        const prev = existing && toWireItem(existing);
+        if (prev && wireItemsEqual(prev, wire)) continue;
+        const content = withoutUsage(wire);
+        const usageOnly = prev && wireItemsEqual(withoutUsage(prev), content);
         changedIds.push(wire.id);
         const shard = existing?.shard ?? computeItemShard(wire.id, this.shards);
         affectedShardSet.add(shard);
@@ -2063,11 +2091,11 @@ export class VaultDb {
           ...(existing?.l ? { l: structuredClone(existing.l) } : {}),
           nk: null,
           shard,
-          rev: (existing?.rev ?? 0) + 1,
-          updated: itemMaxHlc(wire) ?? existing?.updated ?? '',
+          rev: usageOnly && existing ? existing.rev : (existing?.rev ?? 0) + 1,
+          updated: itemMaxHlc(content) ?? existing?.updated ?? '',
         };
         nextRec.nk = this.computeNkColumn(nextRec);
-        this.persistItemTx(nextRec, existing ? structuredClone(existing) : null);
+        this.persistItemTx(nextRec, existing && !usageOnly ? structuredClone(existing) : null);
         this.itemsCache.set(wire.id, nextRec);
         if (opts.markDirtyIfLocalDiffers) {
           this.markFileDirtyTx(shardFileName(shard));
@@ -2101,14 +2129,17 @@ export class VaultDb {
       for (const [k, e] of Object.entries(body.g ?? {})) flat[`tag:${k}`] = e?.[0];
       for (const [k, e] of Object.entries(body.p ?? {})) flat[k] = e?.[0];
       for (const [k, e] of Object.entries(body.x ?? {})) flat[`custom:${k}`] = e?.[0];
-      for (const [k, e] of Object.entries(body.u ?? {})) flat[`ui:${k}`] = e?.[0];
-      if (body.c) flat.uses = sumCounter(body.c, 'uses');
+      for (const [k, e] of Object.entries(body.u ?? {})) {
+        if (k !== 'lastUsedAt') flat[`ui:${k}`] = e?.[0];
+      }
       return flat;
     };
 
-    let prevFlat: Record<string, unknown> = {};
-    const asc: VaultHistoryItem[] = [];
-    for (const row of rows) {
+    // 历史保存的是修改前的快照，从当前值倒推才能把置顶等变化归到当次操作。
+    const current = this.itemsCache.get(id);
+    let prevFlat = current ? snapshotMap(toStoredItemBody(current)) : {};
+    const history: VaultHistoryItem[] = [];
+    for (const row of rows.reverse()) {
       const buf = Buffer.isBuffer(row.body) ? row.body : Buffer.from(row.body);
       const parsed = JSON.parse(decryptDbBody(this.key, 'item', id, buf)) as StoredItemBody;
       const curFlat = snapshotMap(parsed);
@@ -2119,10 +2150,10 @@ export class VaultDb {
           changed.push(k);
         }
       }
-      asc.push({ seq: Number(row.seq), at: row.at, fields: changed });
+      history.push({ seq: Number(row.seq), at: row.at, fields: changed });
       prevFlat = curFlat;
     }
-    return asc.reverse();
+    return history;
   }
 
   /** 列出回收站条目（已软删除、未过 30 天清理、非去重合并墓碑） */

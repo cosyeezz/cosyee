@@ -59,6 +59,22 @@ it('点行展开详情，再点收起；同一时间只展开一行', async () =
   expect(rows().some((li) => li.hasAttribute('data-open'))).toBe(false);
 });
 
+it('行尾书签切换置顶并重排，不展开详情', async () => {
+  await mount();
+  const row = rows()[1]!;
+  const pin = row.querySelector<HTMLButtonElement>('.cz-vault-item__pin')!;
+  expect(pin.getAttribute('aria-label')).toBe('置顶');
+  await act(async () => pin.click());
+  expect(rows()[0]).toBe(row);
+  expect(row.hasAttribute('data-pinned')).toBe(true);
+  expect(row.querySelector('.cz-vault-item__pinmark')).not.toBeNull();
+  expect(row.hasAttribute('data-open')).toBe(false);
+  expect(pin.getAttribute('aria-label')).toBe('取消置顶');
+  await act(async () => pin.click());
+  expect(row.hasAttribute('data-pinned')).toBe(false);
+  expect(rows()[1]).toBe(row);
+});
+
 it('行内复制用户名不会触发展开', async () => {
   const writeText = vi.fn(async () => undefined);
   Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });

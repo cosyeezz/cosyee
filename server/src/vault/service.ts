@@ -991,6 +991,17 @@ export class VaultService {
     return item;
   }
 
+  recordUsage(id: string, delta: number): VaultItemView {
+    const db = this.requireDb();
+    const item = db.recordUsage(id, delta);
+    const file = shardFileName(db.getItemShard(id));
+    this.scheduleFileSync(file);
+    this.peerBridge?.scheduleChangeBroadcast(file, 'item', [id]);
+    this.emitChange('item', [id], 'local');
+    this.broadcastChanged();
+    return item;
+  }
+
   incrementCounter(id: string, delta = 1, opts?: { keepRev?: boolean }): VaultItemView {
     const db = this.requireDb();
     const { item, shard } = db.incrementCounter(id, delta, opts);

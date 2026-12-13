@@ -16,13 +16,13 @@ function makeFiles(): FilesApi & { open: ReturnType<typeof vi.fn> } {
   return { cwd: 'F:\\proj', open: vi.fn(), reveal: vi.fn(), terminal: vi.fn() };
 }
 
-function mount(text: string, files: FilesApi | null = makeFiles(), baseFile?: string, variant?: 'vault') {
+function mount(text: string, files: FilesApi | null = makeFiles(), baseFile?: string, variant?: 'vault', onCopy?: (text: string) => void) {
   host = document.createElement('div');
   document.body.appendChild(host);
   root = createRoot(host);
   act(() => root!.render(
     <FilesContext.Provider value={files}>
-      <Markdown text={text} baseFile={baseFile} variant={variant} />
+      <Markdown text={text} baseFile={baseFile} variant={variant} onCopy={onCopy} />
     </FilesContext.Provider>,
   ));
   return host;
@@ -434,7 +434,8 @@ describe('备忘 Markdown', () => {
 
   it('备忘点击缩略片、代码和链接复制完整值，不触发行点击', async () => {
     const copy = vi.spyOn(browser, 'copyText').mockResolvedValue(true);
-    const el = mount(source, null, undefined, 'vault');
+    const onCopy = vi.fn();
+    const el = mount(source, null, undefined, 'vault', onCopy);
     const click = vi.fn();
     document.body.addEventListener('click', click);
     onTestFinished(() => document.body.removeEventListener('click', click));
@@ -444,6 +445,7 @@ describe('备忘 Markdown', () => {
     expect(el.querySelector('a')?.getAttribute('href')).toBe('https://example.org/');
     for (const button of el.querySelectorAll('button')) await act(async () => button.click());
     expect(copy.mock.calls).toEqual([[url], ['ssh seoul'], ['https://example.org/']]);
+    expect(onCopy.mock.calls).toEqual(copy.mock.calls);
     expect(chip.textContent).toBe('已复制');
     expect(click).not.toHaveBeenCalled();
   });

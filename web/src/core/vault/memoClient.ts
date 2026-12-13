@@ -10,6 +10,7 @@ export interface VaultMemoClient {
   getItem(id: string): Promise<VaultItemView>;
   createItem(patch: VaultItemPatch): Promise<VaultItemView>;
   updateItem(id: string, patch: VaultItemPatch): Promise<VaultItemView>;
+  recordUse(id: string, delta: number): Promise<void>;
   deleteItem(id: string): Promise<void>;
   reveal(id: string, key: string): Promise<string | null>;
   history(id: string): Promise<VaultHistoryItem[]>;
@@ -85,6 +86,7 @@ export const defaultVaultMemoClient: VaultMemoClient = {
   getItem: async id => (await request<ItemResponse>(itemPath(id))).item,
   createItem: async patch => (await request<ItemResponse>('items', 'POST', patch)).item,
   updateItem: async (id, patch) => (await request<ItemResponse>(itemPath(id), 'PATCH', patch)).item,
+  recordUse: async (id, delta) => { await request(itemPath(id) + '/use', 'POST', { delta }); },
   deleteItem: async id => { await request(itemPath(id), 'DELETE'); },
   reveal: async (id, key) => (await request<{ value: string | null }>(itemPath(id) + '/reveal', 'POST', { key })).value,
   history: async id => (await request<{ items: VaultHistoryItem[] }>('history/' + encodeURIComponent(id))).items,
