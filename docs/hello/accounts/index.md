@@ -1,12 +1,12 @@
-- 会话账号、换号、默认 → session-switch.md
-- agy/pi 账号模型 → engine.md
+- 会话账号、换号 → session-switch.md
+- agy/pi/codex 账号模型 → engine.md
 - 额度接口 → quota.md
-- 交接、到点交接 → handoff.md
+- 交接 → handoff.md
 - MCP 同步 → mcp-sync.md
 - 账户菜单 → account-menu.md
 - 额度看板 → quota-panel.md
 - 账号停用 → disable.md
 - 模型映射 → model-map.md
 - API 账号 → api-accounts.md
-- CodeBuddy 自动签到、积分、模型价格表 → ledger.md
-- 窗口重置探测调度 → agy-reset-probe.md
+- CodeBuddy 积分、价格表 → ledger.md
+- 重置探测 → agy-reset-probe.md
