@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import { networkInterfaces } from 'node:os';
 import path from 'node:path';
 import type { NetBypassAutoOff, NetcheckInfo } from '@cosyee/shared';
+import { getProxyRuntime } from '../proxy/runtime.js';
 import { readBypassTunState, readNetcheck, rebindTailscale, supportsBypassTun, writeBypassTunFile } from './cli.js';
 
 const NETCHECK_TTL_MS = 5 * 60_000;
@@ -141,6 +142,10 @@ export class NetworkProbe {
 
   // 慢速 CLI 不占用手动切换的串行队列。
   refresh(): void {
+    if (!this.canProbe()) {
+      this.sample = null;
+      return;
+    }
     if (this.refreshing) return;
     this.refreshing = true;
     void this.networkKey().then(async (network) => {
@@ -148,18 +153,23 @@ export class NetworkProbe {
       this.sample = null;
       const state = this.state;
       const info = await this.check();
-      if (state === this.state) this.sample = { at: this.now(), network, info };
+      if (state === this.state && this.canProbe()) this.sample = { at: this.now(), network, info };
     }).catch(() => undefined).finally(() => { this.refreshing = false; });
   }
 
+  private canProbe(): boolean {
+    // 测试中的服务实例只能使用注入的探测器，不能调用宿主机的真实 CLI。
+    return getProxyRuntime().mode === 'off' && (!process.env.VITEST || !!this.opts.netcheck);
+  }
+
   cached(network: string): NetcheckInfo | null {
-    return this.sample?.network === network ? this.sample.info : null;
+    return this.canProbe() && this.sample?.network === network ? this.sample.info : null;
   }
 
   observe(version: string) {
     const bypassTun = supportsBypassTun(version) ? this.readBypass() : null;
     const bypassAutoOff = bypassTun === false && this.state?.mode === 'auto'
       ? { at: this.state.at, reason: this.state.reason } : null;
-    return { netcheck: this.sample?.info ?? null, bypassTun, bypassAutoOff };
+    return { netcheck: this.canProbe() ? this.sample?.info ?? null : null, bypassTun, bypassAutoOff };
   }
 }

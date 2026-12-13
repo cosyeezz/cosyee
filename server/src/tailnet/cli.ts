@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import { isIPv4 } from 'node:net';
 import path from 'node:path';
 import type { NetcheckInfo } from '@cosyee/shared';
+import { getProxyRuntime, onProxyRuntimeChange } from '../proxy/runtime.js';
 
 /** 内置 tailscaled 自带的命令行（ts_include_cli 构建，程序名为 tailscale 时进入 CLI） */
 export function builtinTailscalePath(platform: NodeJS.Platform = process.platform): string {
@@ -45,8 +46,14 @@ export interface RunResult {
 
 /** 执行 tailscale 子命令；退出码非 0 也返回输出（ping 打不通时 stdout 仍有每轮结果） */
 export function runTailscale(args: string[], timeout = 20_000): Promise<RunResult> {
+  // netcheck 的门户检测会绑定物理网卡直拨 DERP IP，无法用 HTTP_PROXY 约束。
+  // 经网关测得的是出口网络，不能用作本机 NAT 诊断。两种输出格式都要拦截。
+  const probe = args[0] === 'netcheck';
+  if (probe && getProxyRuntime().mode !== 'off') {
+    return Promise.reject(new Error('代理已启用，无法安全执行 tailscale netcheck'));
+  }
   return new Promise((resolve, reject) => {
-    execFile(tailscaleCli(), args, { windowsHide: true, timeout, maxBuffer: 8 * 1024 * 1024 }, (err, stdout, stderr) => {
+    const child = execFile(tailscaleCli(), args, { windowsHide: true, timeout, maxBuffer: 8 * 1024 * 1024 }, (err, stdout, stderr) => {
       if (err && typeof (err as NodeJS.ErrnoException).code === 'string') {
         // ENOENT 等：程序不存在
         reject(new Error((err as NodeJS.ErrnoException).code === 'ENOENT' ? '找不到 tailscale 命令行' : err.message));
@@ -59,6 +66,12 @@ export function runTailscale(args: string[], timeout = 20_000): Promise<RunResul
       }
       resolve({ code, stdout: String(stdout), stderr: String(stderr) });
     });
+    if (probe) {
+      const unsubscribe = onProxyRuntimeChange(rt => {
+        if (rt.mode !== 'off') child.kill();
+      });
+      child.once('close', unsubscribe);
+    }
   });
 }
 

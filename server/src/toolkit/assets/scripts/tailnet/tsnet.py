@@ -152,6 +152,9 @@ def parse_netcheck_text(text):
 
 def has_port_mapping():
     """探测本机自动端口映射协议的可用性，优先 JSON，失败回退文本。"""
+    # netcheck 自行拨号，不能依赖 CLI 遵守代理变量。阻断态也会注入回环代理。
+    if any(v for k, v in os.environ.items() if k.upper() in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY")):
+        return None
     code, out, _ = run(["netcheck", "--format=json"], timeout=25)
     if code == 0 and out:
         pm = parse_netcheck_json(out)
@@ -373,7 +376,7 @@ def diagnose(p, me, peers, exits, procs, port_mapping=None):
         return (
             "对端对称 NAT（本机端口映射状态未知）",
             "对端候选 %s（端点相关映射）；未能获取本机 netcheck 的 PortMapping 状态" % sym_desc,
-            ["先在本机运行 tailscale netcheck 确认 PortMapping 是否为空"] + sym_adv,
+            ["请在本机路由器核对端口映射，代理环境下不执行 netcheck"] + sym_adv,
             "local",
         )
     wan_ok = next((q for q in peers if q["id"] != p["id"] and q["online"] and q["path"] == "direct"

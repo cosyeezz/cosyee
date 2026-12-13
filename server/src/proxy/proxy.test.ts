@@ -1,4 +1,6 @@
 import http from 'node:http';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { once } from 'node:events';
 import WebSocket from 'ws';
 import { speechAgent } from '../speech/speechAgent.js';
@@ -258,6 +260,37 @@ describe('CosyeeDispatcher', () => {
 });
 
 describe('环境注入', () => {
+  it('Node 子进程的内置 fetch 经过网关，拒绝及断开均不回落直连', async () => {
+    const target = origin();
+    const up = fakeUpstream();
+    const url = `http://localhost:${await listen(target.srv)}/probe`;
+    const route: GatewayRoute = {
+      mode: 'custom', matcher: createDirectMatcher([], []),
+      upstream: { kind: 'http', host: '127.0.0.1', port: await listen(up.srv) },
+    };
+    const gateway = new ProxyGateway({ route: () => route });
+    await gateway.listen(0);
+    const gatewayPort = gateway.port;
+    const env = withProxyChildEnv({ ...process.env, NODE_USE_ENV_PROXY: '0' },
+      rt({ gatewayPort, directDomains: [], directCidrs: [] }));
+    const run = () => promisify(execFile)(process.execPath, ['-e',
+      'fetch(process.argv[1]).then(async r => console.log(r.status, await r.text())).catch(() => console.log("failed"))',
+      url], { env, timeout: 5000, windowsHide: true }).then(r => r.stdout.trim());
+    try {
+      expect(await run()).toBe('200 origin-ok');
+      expect(up.seen).toEqual([new URL(url).host]);
+      route.upstream = null;
+      expect(await run()).toBe('failed');
+      await gateway.close();
+      expect(await run()).toBe('failed');
+      expect(target.hits).toHaveLength(1);
+    } finally {
+      await gateway.close();
+      await closeSrv(up.srv);
+      await closeSrv(target.srv);
+    }
+  });
+
   const saved = { ...process.env };
   afterEach(() => {
     for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k];
@@ -269,12 +302,15 @@ describe('环境注入', () => {
   it('applyProxyEnv 写代理变量但不写 TZ；off 时恢复原值', () => {
     const tzBefore = process.env.TZ;
     process.env.HTTPS_PROXY = 'http://user-original:1';
+    process.env.NODE_USE_ENV_PROXY = '0';
     applyProxyEnv(rt());
+    expect(process.env.NODE_USE_ENV_PROXY).toBe('1');
     expect(process.env.HTTPS_PROXY).toBe('http://127.0.0.1:18080');
     expect(process.env.no_proxy).toContain('.ts.net');
     expect(process.env.TZ).toBe(tzBefore);
     applyProxyEnv(rt({ mode: 'off', gatewayPort: null }));
     expect(process.env.HTTPS_PROXY).toBe('http://user-original:1');
+    expect(process.env.NODE_USE_ENV_PROXY).toBe('0');
     // Windows 的 process.env 不区分大小写
     if (process.platform !== 'win32') expect(process.env.https_proxy).toBeUndefined();
   });

@@ -40,6 +40,7 @@ paths:
   - 客户端 `client/src-tauri/src/via_server.rs`：记住当前服务端源与 Cookie（`cosyee_token_<port>`），桌面端未连接时退回本机 `http://127.0.0.1:<PORT>`；只向服务端源的 `/api/proxy/fetch` 发 Cookie、不跟随重定向。服务端 401/403/404/408/429/5xx 或连接失败时回退直连（客户端不自带代理，回退是可用性兜底）。
   - 更新 `updater.rs check_update`：经服务端取清单后 `restore_update`（要求签名的 trusted comment 带 `version:`，现有发版清单已满足），安装包经服务端下载后 `update.verify(&bytes)` 校验 minisign 签名再装；服务端不可用回退 `updater.check()`。组件下载（`local.rs`）、源码包（`source.rs`）、tailnet 清单（`tailnet/manifest.rs`）同样优先经服务端。安卓经 JNI `fetchToDownloads` 下 APK（未在真机验证）。手动本地安装路径会先停服务，所以那条路径直接直连。
 - 运行时快照 proxy/runtime.ts 由 ProxyService.publish() 写入。off 关闭，开启且有端口为 active，开启但无端口为 blocked。等待网关启动时先阻断，失败时 status.gatewayError 和 ProxyBanner 明示。此时 dispatcher 对非直连列表请求抛错，依赖网关 URL 的调用失败，Chrome 和子进程指向回环端口 1。
+- Node 子进程不会继承服务端的全局 dispatcher。代理启用或阻断期间，`proxy/env.ts` 同步注入 `NODE_USE_ENV_PROXY=1` 和代理地址，使支持该选项的 Node 内置 fetch 在启动时读取代理。关闭后恢复原环境。自检使用同一份子进程环境。
 - 应用层边界：只约束经过这些入口的流量。模型 Bash 自行使用 curl --noproxy、ssh 或原始 socket 只能尽力监控。Claude、Codex、agy、pi、kiro-rs 是否遵守代理变量待关闭 TUN 后实测。Chrome 后台更新和 tailscaled 守护进程不受此网关控制。
 - 注入：
   - 启用代理不会改变存量进程的环境。Claude 和 Codex 启动后由 `watchProxyChild` 订阅网关变化，启用时回收无网关的旧进程，网关换端口或原有直连项被移除时也回收受影响的进程。下一轮按当前环境启动。正在运行的任务可能中断。Claude 的 `--settings` 同步写入代理变量，防止共享设置覆盖。网关同步取消不再允许的直连拨号并关闭对应的旧隧道。

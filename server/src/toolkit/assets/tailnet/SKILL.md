@@ -15,7 +15,7 @@ Tailscale 节点之间优先打洞直连；打不通时走 DERP 中继（延迟�
 
 ## 脚本
 
-脚本都在本机跑。STUN 和 `tailscale netcheck` 会向探测目标发送网络探测包。macOS / Linux 用 `python3 -I <脚本>`，Windows 用 `py -3 -I <脚本>`（没有 py 启动器时用 `python -I`，Windows 上的 python3 可能是应用商店占位程序）。
+脚本都在本机跑。检测到 HTTP_PROXY、HTTPS_PROXY 或 ALL_PROXY 时，tsnet.py 跳过本机 netcheck，端口映射状态为未知。此时请勿手动补跑该探测。STUN 和 `tailscale netcheck` 会向探测目标发送网络探测包。macOS / Linux 用 `python3 -I <脚本>`，Windows 用 `py -3 -I <脚本>`（没有 py 启动器时用 `python -I`，Windows 上的 python3 可能是应用商店占位程序）。
 
 | 命令 | 作用 |
 |---|---|

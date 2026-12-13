@@ -20,6 +20,7 @@ paths:
 
 Tailscale 直连诊断可从「自我优化 → 网络 → Tailscale」查看，也可用工具包脚本排查。
 
+- **代理边界**。netcheck 的门户检测向 DERP IP 的 80 端口自行拨号，代理出口的探测结果也不能代表本机 NAT。内置代理启用（含网关未就绪）时，服务端停止在途 netcheck，不启动新探测或使用旧样本，保留本机状态查询。工具包 tsnet.py 在存在代理环境变量时将端口映射报告为未知。测试只用注入的探测器。
 - **网络页诊断**。`server/src/tailnet/cli.ts` 采集本机 `tailscale netcheck`，优先用 JSON，必要时回退到文本。`watch.ts` 的 `status` 汇总采样和节点路径，交给 `diagnose.ts` 的 `diagnoseAll`。对端同一公网 IP 出现多个候选端口时，可判为 `peer_symmetric_nat`，并结合本机端口映射给出建议。仅自愈重绑后再次打洞失败且判定对端对称 NAT 时，`relayCandidates` 推荐在线、公网直连的非移动端节点，`watch.ts` 探测候选的管理可达性后区分可托管与手动配置。
 - **直连自愈**。`watch.ts` 每分钟调用 `heal.ts` 的 `DirectHealer`。在线未过期的 DERP 或闲置节点用 `ping --c 10` 打洞，按 1/2/5/10/30 分钟退避。另一绕行状态曾直连，或无记忆且 UDP 不通时才试切。有直连时，另一状态必须覆盖全部直连且至少多一个。20 秒后复测，直连减少则回滚并记失败。无直连且连续三轮失败才单独重绑，每网络半小时一次，自动操作不重启服务。25 秒保活仅在手机直连时覆盖手机。
 - **网络记忆**。`bypassWatch.ts` 按物理 IPv4、默认网关及 ARP 网关 MAC 区分网络。`tailnet/direct-memory.json` 保留最近 20 个网络，每网络 50 个节点，换网按记忆恢复绕行并立即打洞。`tailnet/bypass-tun.json` 保留手动关闭选择，换网也不自动打开。netcheck 后台刷新，状态请求只读缓存。组件不支持绕行时 `self.bypassTun` 为 null。

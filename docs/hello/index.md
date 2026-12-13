@@ -17,5 +17,5 @@
 - mail：邮箱
 - toolkit：测试地址
 - vault：加密存储
-- proxy：代理、阻断、直连列表、泄露监控、CLI 旧进程回收、浏览器语言
+- proxy：代理、阻断、直连列表、泄露监控、Node 子进程、CLI 旧进程回收、浏览器语言
 - scheduler：定时任务

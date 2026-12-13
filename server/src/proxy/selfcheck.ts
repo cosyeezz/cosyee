@@ -28,7 +28,6 @@ async function childExit() {
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error('curl 探测失败');
   }
-  env.NODE_USE_ENV_PROXY = '1';
   try {
     const r = await run(process.execPath, ['-e', 'fetch(process.argv[1]).then(r=>r.text()).then(console.log)', url], opts);
     return { method: 'node', ip: readIp(r.stdout) };

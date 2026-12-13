@@ -6,7 +6,7 @@ import path from 'node:path';
 import { noProxyValue } from './match.js';
 import { getProxyRuntime, type ProxyRuntime } from './runtime.js';
 
-const PROXY_VARS = ['HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY', 'NO_PROXY'] as const;
+const PROXY_VARS = ['HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY', 'NO_PROXY', 'NODE_USE_ENV_PROXY'] as const;
 /** 记下服务端启动时外部环境的原值，切回 off 时恢复 */
 let original: Map<string, string | undefined> | null = null;
 
@@ -25,6 +25,8 @@ export function proxyEnvValues(rt: ProxyRuntime): Record<string, string> | null 
   const url = `http://127.0.0.1:${rt.gatewayPort ?? 1}`;
   const no = noProxyValue(rt.directCidrs, rt.directDomains);
   return {
+    // 新 Node 进程不会继承服务端的 undici dispatcher，启动时显式启用环境代理。
+    NODE_USE_ENV_PROXY: '1',
     HTTPS_PROXY: url,
     HTTP_PROXY: url,
     ALL_PROXY: url,
