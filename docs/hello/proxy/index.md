@@ -16,6 +16,9 @@ paths:
   - server/src/delegate/piRpc.ts
   - server/src/childRegistry.ts
   - server/src/speech/speechAgent.ts
+  - server/src/speech/edge.ts
+  - server/src/delegateProbe/assets/scripts/
+  - server/src/pack/cli.ts
   - server/src/browser/chrome.ts
   - server/src/mail/imap.ts
   - server/src/video/service.ts
@@ -69,6 +72,7 @@ paths:
 - 界面：一级页签「网络」→ 子页「代理」（默认，另一子页 Tailscale 即 NetworkTab）`web/src/ui/evolve/ProxySection.tsx`：「内置代理」总开关，关闭时只剩这一行（mode=off，保留 `lastMode`，再开恢复上次方式，没有则跟随系统）；开启后方式分段 跟随系统 / 自定义上游 / 内置内核，各方式只显示自己的设置（选「自定义」且没填上游时先展开地址框，「保存并启用」一起提交）；上游 / 出口 / 网关三行；网关阻断或上游不可达时卡内红色提示；端口变更、需重启浏览器提示；浏览器语言；直连列表 Chip 编辑（单个 IP 自动补 /32、/128，预置国内视频域名单独一组 `VIDEO_DIRECT_DOMAINS`）。全局横幅 `web/src/ui/app/ProxyBanner.tsx`：15 秒轮询 status，mode≠off 且不可达时在输入框上方提示，断线 / 有通知 / 重启横幅时让位。调试页 `?dev=network&proxy=ok|down|off|blocked`（`&net=tailscale` 切子页）。前端接口 `api.proxyStatus / proxySettings / saveProxySettings / proxyExitRefresh`。内置内核档位 `web/src/ui/evolve/ProxyKernelPanel.tsx`：内核状态（未安装可手动下载，安装中 2 秒轮询）、订阅列表（主机名脱敏、节点数、更新时间、获取经由、拉取失败与解析跳过条数；内核 Select 自动 / mihomo / Xray；更新；删除二次确认）、导入框（单行 http(s) 按链接，多行粘贴自动切多行框按正文）、节点单选列表（按订阅分组、不支持的节点置灰、延迟分档着色、测速）。还没有订阅时点「内置内核」先展开导入框，「导入并启用」成功后才切模式，避免一切就断网。前端接口 `api.proxyKernel / proxyAddSubscription / proxyUpdateSubscription / proxyPatchSubscription / proxyRemoveSubscription / proxySelectNode / proxyTestNodes / proxyInstallKernel`；调试页 `&proxy=kernel|kernel-new`。泄露监控面板 `web/src/ui/evolve/ProxyMonitorPanel.tsx`（挂在白名单下方）：「监控直连」开关存 `settings.monitor.enabled`，5 秒轮询状态；「自检」按钮逐项显示结果；「优化」按钮把直连事件与自检未通过项拼成提示词（`optimizePrompt`）经 `onOptimize` → EvolvePanel `onStartInNewSession` 开新会话，无事件也无问题时禁用；泄露事件列表（进程名、进程链、远端、次数、最近时间，默认 8 条可展开，可清空）。前端接口 `api.proxyMonitor / proxyMonitorClear / proxySelfCheck / proxySelfCheckLast`；调试页 `&leak=on|none|err`。
 
 ## 踩坑
+- Edge 语音 WS 用 speechAgent 先检查运行时；Google 探测和 toolkit 重编译是独立 Node 命令，继承 NODE_USE_ENV_PROXY=1 时必须校验对应网关变量，缺失或端口为阻断占位 1 时连接前失败，重编译仅按默认域名和 NO_PROXY 中的 CIDR 绕过网关。
 
 - 启动后偶见 CodeBuddy 直连，部分 PID 无登记。排查时对齐进程创建时间、账号日志和 children 日志。网关监听成功后才发布端口，内核上游另行启动。日志里的 OTLP 代理地址只证明该模块拿到了代理，不能据此认定所有请求都经过网关，也不能把直连归因于监听竞态。
 - 网关监听失败时，旧逻辑仍会用端口 1 拉起 CLI。CodeBuddy 对 system 来源的不可达代理可回落直连。委派、ACP 预热、账号和版本探测在 spawn 前用 assertProxyReady 同步检查，代理开启时连直连委派也要等网关就绪，关闭时直接放行。注入 CodeBuddy 网关环境时清除继承的 WORKBUDDY_PROXY_SOURCE，让显式代理按 env 处理。账号探测和登录共用的一次性 ACP、异步版本探测都登记 backend 和实际直连状态。

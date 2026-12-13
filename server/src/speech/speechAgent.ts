@@ -5,6 +5,7 @@ import { gatewayUrl, getProxyRuntime } from '../proxy/runtime.js';
 
 export function speechAgent(url: string) {
   const rt = getProxyRuntime();
-  if (rt.mode === 'off' || createDirectMatcher(rt.directCidrs, DEFAULT_DIRECT_DOMAINS).match(new URL(url).hostname)) return undefined;
-  return new HttpsProxyAgent(gatewayUrl(rt)!);
+  const gateway = gatewayUrl(rt);
+  if (!gateway || createDirectMatcher(rt.directCidrs, DEFAULT_DIRECT_DOMAINS).match(new URL(url).hostname)) return undefined;
+  return new HttpsProxyAgent(gateway);
 }

@@ -1,3 +1,5 @@
+import http from 'node:http';
+import https from 'node:https';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -85,6 +87,34 @@ describe('delegate-probe lib.mjs 纯函数解析与基线对比', () => {
     const libPath = path.join(dir, 'skills', 'delegate-probe', 'scripts', 'lib.mjs');
     return await import(pathToFileURL(libPath).href);
   }
+
+  it('Google 探测在连接前检查网关，开启时走 CONNECT，关闭时直连', async () => {
+    const { googleAgent } = await loadLib();
+    const env = { NODE_USE_ENV_PROXY: '1' };
+    expect(() => googleAgent(env)).toThrow('网关未就绪');
+    expect(() => googleAgent({ ...env, HTTPS_PROXY: 'http://127.0.0.1:1' })).toThrow('网关未就绪');
+    expect(googleAgent({})).toBe(false);
+    const gateway = http.createServer();
+    const seen: string[] = [];
+    gateway.on('connect', (req, socket) => {
+      seen.push(req.url!);
+      socket.end('HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n');
+    });
+    await new Promise<void>(resolve => gateway.listen(0, '127.0.0.1', resolve));
+    try {
+      const port = (gateway.address() as { port: number }).port;
+      const agent = googleAgent({ ...env, HTTPS_PROXY: 'http://127.0.0.1:' + port, NO_PROXY: '*' });
+      await new Promise<void>(resolve => {
+        https.get('https://daily-cloudcode-pa.googleapis.com', { agent }, res => {
+          res.resume();
+          resolve();
+        }).on('error', () => resolve());
+      });
+      expect(seen).toEqual(['daily-cloudcode-pa.googleapis.com:443']);
+    } finally {
+      gateway.close();
+    }
+  });
 
   it('summarizeClaude 解析 tools / system / 首条消息各段', async () => {
     const lib = await loadLib();

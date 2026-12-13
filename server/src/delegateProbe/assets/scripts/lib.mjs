@@ -1,8 +1,22 @@
 // 委派后端首请求探测的共享工具与纯函数解析/对比模块（零依赖，Node 20+）
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
+
+// 插件命令继承父 CLI 的网关环境，端口 1 是服务端的阻断占位。
+export function googleAgent(env) {
+  const proxy = (env.HTTPS_PROXY || env.https_proxy || '').trim();
+  const port = /^http:\/\/127\.0\.0\.1:(\d+)\/?$/.exec(proxy)?.[1];
+  if (env.NODE_USE_ENV_PROXY === '1' && (!port || Number(port) <= 1 || Number(port) > 65535)) {
+    throw new Error('HTTPS_PROXY 网关未就绪');
+  }
+  if (!proxy) return false;
+  if (!http.setGlobalProxyFromEnv) throw new Error('Node does not support proxyEnv');
+  return new https.Agent({ proxyEnv: { HTTPS_PROXY: proxy } });
+}
 
 export const BACKENDS = ['claude', 'codex', 'agy', 'codebuddy', 'dsh', 'kirocli', 'pi'];
 export const TUNABLE_BACKENDS = ['claude', 'codex', 'agy', 'codebuddy', 'dsh', 'kirocli'];

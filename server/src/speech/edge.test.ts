@@ -1,5 +1,7 @@
 import EventEmitter from 'node:events';
-import { describe, expect, it } from 'vitest';
+import https from 'node:https';
+import { getProxyRuntime, setProxyRuntime } from '../proxy/runtime.js';
+import { describe, expect, it, vi } from 'vitest';
 import {
   EDGE_OUTPUT_FORMAT,
   EdgeError,
@@ -126,6 +128,26 @@ describe('Edge 帧解析、SSML 转义与文本工具', () => {
       expect(c).not.toMatch(/&[^;]*$/);
     }
   });
+});
+
+it('Edge WS 按运行时阻断、经网关或直连', async () => {
+  const prev = getProxyRuntime();
+  const request = vi.spyOn(https, 'request').mockImplementation(() => { throw new Error('stop'); });
+  const speak = () => new EdgeSpeech().synthesizeMp3('hello', { voice: 'zh-CN-XiaoxiaoNeural', speed: 1 });
+  try {
+    setProxyRuntime({ mode: 'system', gatewayPort: null, directDomains: ['bing.com'] });
+    await expect(speak()).rejects.toThrow('网关');
+    expect(request).not.toHaveBeenCalled();
+    setProxyRuntime({ gatewayPort: 12345 });
+    await expect(speak()).rejects.toThrow('stop');
+    expect(request.mock.calls[0]?.[0]).toMatchObject({ agent: { proxy: { port: '12345' } } });
+    setProxyRuntime({ mode: 'off' });
+    await expect(speak()).rejects.toThrow('stop');
+    expect(request.mock.calls[1]?.[0]).toMatchObject({ agent: false });
+  } finally {
+    request.mockRestore();
+    setProxyRuntime(prev);
+  }
 });
 
 describe('EdgeSpeech 合成流程（注入假 WebSocket）', () => {

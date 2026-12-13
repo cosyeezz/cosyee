@@ -4,6 +4,7 @@
 //   skills/<包>/SKILL.md   入口 skill（子 skill 另在 packs/<包>/ 下，由 PackManager 下载）
 import fs from 'node:fs';
 import path from 'node:path';
+import { DEFAULT_DIRECT_DOMAINS } from '@cosyee/shared';
 import { agentCommand } from '../agentCommand.js';
 import { agentApiCliHelperSource, agentApiFileExportLine, defaultAgentApiFile } from '../agentApiCli.js';
 import { cliEnvelopeSource, REDACT_FLAGS } from '../cliEnvelope.js';
@@ -22,6 +23,7 @@ const CLI_TEMPLATE = String.raw`#!/usr/bin/env node
 import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
+import { BlockList, isIP } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
@@ -371,7 +373,30 @@ async function runCommand() {
   await execute(program, rest.slice(1), env);
 }
 
-// 编译可能耗时几分钟：用 http/https 直连，避开 fetch 默认 5 分钟 headersTimeout，单独放宽到 20 分钟
+// 独立 CLI 只信任默认域名与服务端 NO_PROXY 中的网段，用户域名由网关登记。
+function rebuildAgent(target, mod) {
+  if (process.env.NODE_USE_ENV_PROXY !== '1') return false;
+  const key = mod === https ? 'HTTPS_PROXY' : 'HTTP_PROXY';
+  const proxy = (process.env[key] || process.env[key.toLowerCase()] || '').trim();
+  const port = /^http:\/\/127\.0\.0\.1:(\d+)\/?$/.exec(proxy)?.[1];
+  if (!port || Number(port) <= 1 || Number(port) > 65535) {
+    throw new Error(key + ' 网关未就绪');
+  }
+  const host = target.hostname.replace(/^\[|\]$/g, '');
+  if (__DIRECT_DOMAINS__.some(d => host === d || host.endsWith('.' + d))) return false;
+  if (isIP(host)) {
+    const ranges = new BlockList();
+    for (const entry of (process.env.NO_PROXY || process.env.no_proxy || '').split(',')) {
+      const [ip, prefix] = entry.trim().split('/');
+      if (prefix && isIP(ip)) ranges.addSubnet(ip, Number(prefix), isIP(ip) === 6 ? 'ipv6' : 'ipv4');
+    }
+    if (ranges.check(host, isIP(host) === 6 ? 'ipv6' : 'ipv4')) return false;
+  }
+  if (!http.setGlobalProxyFromEnv) throw new Error('Node does not support proxyEnv');
+  return new mod.Agent({ proxyEnv: { [key]: proxy } });
+}
+
+// 编译可能耗时几分钟：用 http/https，避开 fetch 默认 5 分钟 headersTimeout，单独放宽到 20 分钟
 function postRebuild(body) {
   return new Promise((resolve, reject) => {
     const target = new URL(api.apiUrl + '/api/' + PACK + '/agent/rebuild');
@@ -394,6 +419,7 @@ function postRebuild(body) {
           'content-type': 'application/json',
           'content-length': String(payload.length),
         },
+        agent: rebuildAgent(target, mod),
         timeout: REBUILD_TIMEOUT_MS,
       },
       (res) => {
@@ -653,6 +679,7 @@ main().catch((e) => {
 export function packCliSource(pack: string, agentApiFile?: string | null): string {
   assertPackName(pack);
   return CLI_TEMPLATE.replace('__PACK__', pack)
+    .replace('__DIRECT_DOMAINS__', () => JSON.stringify(DEFAULT_DIRECT_DOMAINS.map(d => d.replace(/^\./, ''))))
     .replace('__AGENT_API_HELPER__', () => agentApiCliHelperSource(agentApiFile))
     .replace('__ENVELOPE__', () => cliEnvelopeSource())
     .replace('__REDACT_FLAGS__', () => JSON.stringify(REDACT_FLAGS));

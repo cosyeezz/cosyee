@@ -417,6 +417,38 @@ describe('toolkit CLI rebuild 子命令', () => {
     });
   }
 
+  it('rebuild 缺少网关或使用阻断端口时不连接，公网目标经网关，关闭时直连', async () => {
+    const env = { NODE_USE_ENV_PROXY: '1', HTTP_PROXY: '', http_proxy: '', NO_PROXY: 'example.test' };
+    for (const proxy of ['', 'http://127.0.0.1:1']) {
+      const r = await runToolkit(['rebuild'], { ...env, HTTP_PROXY: proxy, http_proxy: proxy });
+      expect(r.code).toBe(1);
+      expect(r.stdout + r.stderr).toContain('网关未就绪');
+      expect(lastReq).toBeNull();
+    }
+    const routed = await runToolkit(['rebuild'], { ...env, HTTP_PROXY: url, http_proxy: url, COSYEE_API_URL: 'http://example.test' });
+    expect(routed.code).toBe(0);
+    expect(lastReq).toMatchObject({ pathname: '/api/toolkit/agent/rebuild' });
+    lastReq = null;
+    const direct = await runToolkit(['rebuild'], { NODE_USE_ENV_PROXY: '0', HTTP_PROXY: 'http://127.0.0.1:1' });
+    expect(direct.code).toBe(0);
+    expect(lastReq).toBeTruthy();
+  });
+
+  it('rebuild 对 HTTPS 使用 CONNECT，直连网段不经过网关', async () => {
+    const seen: string[] = [];
+    server.once('connect', (req, socket) => {
+      seen.push(req.url!);
+      socket.end('HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n');
+    });
+    const env = { NODE_USE_ENV_PROXY: '1', HTTPS_PROXY: url, https_proxy: url, NO_PROXY: '127.0.0.0/8,example.test' };
+    const rejected = await runToolkit(['rebuild'], { ...env, COSYEE_API_URL: 'https://example.test' });
+    expect(seen).toEqual(['example.test:443']);
+    expect(rejected.code).toBe(1);
+    const direct = await runToolkit(['rebuild'], { ...env, HTTP_PROXY: 'http://127.0.0.1:2', http_proxy: 'http://127.0.0.1:2' });
+    expect(direct.code).toBe(0);
+    expect(lastReq).toBeTruthy();
+  });
+
   it('toolkit usage 包含 rebuild 说明', async () => {
     const r = await runToolkit(['--help']);
     expect(r.code).toBe(0);

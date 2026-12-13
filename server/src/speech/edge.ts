@@ -3,7 +3,7 @@
 import crypto from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
 import type { SpeechPronunciationRule } from '@cosyee/shared';
-import { HttpsProxyAgent } from 'https-proxy-agent';
+import { speechAgent } from './speechAgent.js';
 import WebSocket, { type RawData } from 'ws';
 
 export const EDGE_TRUSTED_CLIENT_TOKEN = '6A5AA1D4EAFF4E9FB37E23D68491D6F4';
@@ -538,17 +538,8 @@ export interface EdgeWebSocketLike {
 
 export type EdgeWebSocketFactory = (url: string, headers: Record<string, string>) => EdgeWebSocketLike;
 
-function resolveProxyUrl(): string | undefined {
-  return process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy || undefined;
-}
-
 function defaultCreateWebSocket(url: string, headers: Record<string, string>): EdgeWebSocketLike {
-  const proxy = resolveProxyUrl();
-  const agent = proxy ? new HttpsProxyAgent(proxy) : undefined;
-  return new WebSocket(url, {
-    headers,
-    ...(agent ? { agent } : {}),
-  }) as unknown as EdgeWebSocketLike;
+  return new WebSocket(url, { headers, agent: speechAgent(url) ?? false }) as unknown as EdgeWebSocketLike;
 }
 
 function rawDataToBuffer(data: RawData): Buffer {

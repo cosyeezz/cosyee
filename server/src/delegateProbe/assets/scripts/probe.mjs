@@ -13,6 +13,7 @@ import {
   DELEGATE_ROLE_PROMPT,
   NATIVE_SUBAGENT_TOOLS,
   findInPath,
+  googleAgent,
   isFile,
   killProcessTree,
   resolveEffectiveTuning,
@@ -456,6 +457,7 @@ function findAgyOauthToken() {
 }
 
 async function probeAgy(ctx) {
+  const agent = googleAgent(process.env);
   const tokenSrc = findAgyOauthToken();
   if (!tokenSrc) {
     throw new Error('未找到可用的 Antigravity OAuth 凭据（需先登录一个账号）');
@@ -495,13 +497,6 @@ async function probeAgy(ctx) {
     }
     const headers = { ...req.headers, host: 'daily-cloudcode-pa.googleapis.com' };
     delete headers['content-length'];
-    const proxy = process.env.HTTPS_PROXY || process.env.https_proxy;
-    if (proxy && !http.setGlobalProxyFromEnv) {
-      res.writeHead(502);
-      res.end('Node does not support proxyEnv');
-      return;
-    }
-    const agent = proxy ? new https.Agent({ proxyEnv: { HTTPS_PROXY: proxy } }) : undefined;
     const proxyReq = https.request(
       'https://daily-cloudcode-pa.googleapis.com' + urlStr,
       { method: req.method, headers, agent },
