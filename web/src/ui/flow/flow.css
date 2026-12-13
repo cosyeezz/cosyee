@@ -775,8 +775,8 @@
   user-select: none; /* 跨代码块选中文字时不带上语言标签和「复制」 */
 }
 .cz-flow__code-lang { font-family: var(--font-mono); }
-.cz-md-copy-button, .cz-md-copy-chip, .cz-flow__code-copy { user-select: none; }
-.cz-md-copy-button, .cz-md-copy-chip {
+.cz-md-copy__act, .cz-md-copy__proxy, .cz-flow__code-copy { user-select: none; }
+.cz-md-copy__act, .cz-md-copy__proxy {
   background: none;
   border: 0;
   border-radius: var(--r-sm);
@@ -785,16 +785,27 @@
   padding: 0;
   cursor: pointer;
 }
-.cz-md-copy-chip { max-width: 100%; overflow-wrap: anywhere; border: 1px solid var(--border); }
-.cz-md-copy-button {
+.cz-md-copy__proxy { max-width: 100%; overflow-wrap: anywhere; border: 1px solid var(--border); }
+/* 悬停复制钮浮在行内元素右侧，不占排版宽度（否则正文里留出一段空白） */
+.cz-md-copy { position: relative; }
+.cz-md-copy__act {
+  position: absolute;
+  top: 50%;
+  left: 100%;
+  display: inline-grid;
+  place-items: center;
   padding: 2px;
-  vertical-align: middle;
+  background: var(--bg-menu);
+  box-shadow: var(--shadow);
   opacity: 0;
+  pointer-events: none;
+  transform: translate(2px, -50%);
   transition: opacity 120ms;
 }
-.cz-md-copy:hover > .cz-md-copy-button, .cz-md-copy:focus-within > .cz-md-copy-button { opacity: 1; }
-@media (hover: none) { .cz-md-copy-button { opacity: 1; } }
-.cz-md-copy-button:hover, .cz-md-copy-chip:hover { background: var(--bg-hover); color: var(--text); }
+.cz-md-copy:hover > .cz-md-copy__act, .cz-md-copy:focus-within > .cz-md-copy__act { opacity: 1; pointer-events: auto; }
+/* 触屏没有悬停：按钮回到文档流里常显 */
+@media (hover: none) { .cz-md-copy__act { position: static; transform: none; box-shadow: none; background: none; opacity: 1; pointer-events: auto; vertical-align: middle; } }
+.cz-md-copy__act:hover, .cz-md-copy__proxy:hover { background: var(--bg-hover); color: var(--text); }
 
 .cz-flow__code-copy {
   padding: 1px var(--sp-2);

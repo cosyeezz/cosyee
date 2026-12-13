@@ -20,7 +20,7 @@ export interface VaultCardProps extends VaultCardActions {
 }
 
 const ACTION_TEXT: Record<VaultCard['action'], string> = { saved: '已存入保险箱', found: '在保险箱找到', updated: '已更新保险箱' };
-const TYPE_TEXT: Record<string, string> = { login: '账号', note: '随笔', otp: '验证码' };
+const TYPE_TEXT: Record<string, string> = { login: '账号', note: '备忘', otp: '验证码' };
 const KEY_TEXT: Record<string, string> = {
   'login.password': '密码',
   'login.username': '用户名',

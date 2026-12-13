@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { createHandler, type HttpDeps } from '../http.js';
 import { StateStore, Workspaces } from '../workspaces.js';
 import { MemoryVaultKeystore } from './keystore.js';
+import { mergeItem } from './merge.js';
 import { VaultService } from './service.js';
 import { FakeVaultGitHub } from './testHelpers.js';
 
@@ -116,6 +117,27 @@ async function startServer(noToken = false) {
 }
 
 describe('vault/routes (真实 HTTP 鉴权与接口)', () => {
+  it('PATCH 校验固定片段，删除墓碑合并到其他设备后仍生效', async () => {
+    const { call, vault } = await startServer();
+    vault.putItem('memo', { f: { title: '测试' }, t: { note: true } });
+    const patch = (value: unknown) => call('PATCH', '/api/vault/items/memo', {
+      body: { u: { 'pins.a': value } },
+    });
+    const pin = { label: '命令', text: 'ssh seoul', at: 1 };
+    for (const bad of [false, { ...pin, at: '1' }, { ...pin, label: 'a'.repeat(81) }, { ...pin, text: 'a'.repeat(8193) }]) {
+      expect((await patch(bad)).raw).toContain('固定片段格式无效');
+    }
+    expect((await patch(pin)).json).toMatchObject({ item: { ui: { 'pins.a': pin } } });
+    const wire = () => vault['db']!.exportItemsByIds(['memo'])[0]!;
+    const before = wire();
+    expect((await patch(null)).json).toMatchObject({ item: { ui: { 'pins.a': null } } });
+    const after = wire();
+    for (const merged of [mergeItem(before, after), mergeItem(after, before)]) {
+      expect(merged.u?.['pins.a']?.[0]).toBeNull();
+    }
+  });
+
+
   it('照片走二进制流，限制会话、类型、原图大小，替换与删除立即清理', async () => {
     const { base, vault, sessionToken, call } = await startServer();
     vault.putItem('memo', { t: { note: 1 } });

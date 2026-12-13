@@ -1,4 +1,4 @@
-// 保险箱条目详情（列表行展开区）：来源与标签、参数区（🔒 值由程序展示）、原图、Markdown 正文、操作与修改历史
+// 保险箱条目详情（列表行展开区）：来源与标签、参数区（🔒 值由程序展示）、原图、Markdown 正文（可选中固定到行）、操作与修改历史
 import { useEffect, useState } from 'react';
 import { Badge, Button, Chip, IconButton } from '../../kit';
 import { SecretField } from '../../kit/SecretField';
@@ -14,9 +14,11 @@ import {
   isUrlLike,
   itemPhoto,
   itemSource,
+  itemPins,
   paramRows,
   relativeTime,
 } from './memoFormat';
+import { MemoPinList, PinnableNote, type PatchUi } from './MemoPins';
 
 export interface MemoDetailBodyProps {
   item: VaultItemView;
@@ -29,6 +31,8 @@ export interface MemoDetailBodyProps {
   onToast: (msg: string) => void;
   /** 敏感操作需要解锁时由宿主弹出解锁框，解锁后重试 */
   withUnlock: <T>(fn: () => Promise<T>) => Promise<T>;
+  /** 只改 ui 桶（固定片段等），不动正文 */
+  onPatchUi: PatchUi;
 }
 
 const FIELD_LABEL: Record<string, string> = {
@@ -41,6 +45,13 @@ const FIELD_LABEL: Record<string, string> = {
   ui: '状态',
 };
 
+/** 修改记录字段名：ui:pins.* 是固定片段，其余 ui:* 归为状态 */
+function fieldLabel(f: string): string {
+  if (f.startsWith('ui:pins.')) return '固定片段';
+  if (f.startsWith('ui:')) return FIELD_LABEL.ui;
+  return FIELD_LABEL[f] ?? f;
+}
+
 /** 列表行展开后的详情：来源与标签、参数、原图、正文、操作、修改记录（标题由行头展示） */
 export function MemoDetailBody({
   item,
@@ -51,7 +62,9 @@ export function MemoDetailBody({
   onFillSecret,
   onToast,
   withUnlock,
+  onPatchUi,
 }: MemoDetailBodyProps) {
+  const pins = itemPins(item);
   const rows = paramRows(item, types);
   const customs = Object.entries(item.custom ?? {});
   const source = itemSource(item);
@@ -152,7 +165,12 @@ export function MemoDetailBody({
       {photo && <MemoPhoto client={client} attachmentId={photo.id} />}
 
       {item.note ? (
-        <Markdown className="cz-vault-note" text={item.note} />
+        <>
+          <PinnableNote pins={pins} onPatchUi={onPatchUi} onToast={onToast}>
+            <Markdown className="cz-vault-note" text={item.note} variant="vault" />
+          </PinnableNote>
+          <MemoPinList pins={pins} onPatchUi={onPatchUi} onToast={onToast} />
+        </>
       ) : rows.length === 0 && customs.length === 0 ? (
         <p className="cz-vault-note cz-vault-note--empty">这条还没有内容，点「编辑」补充。</p>
       ) : null}
@@ -196,7 +214,7 @@ export function MemoDetailBody({
             history.map((h) => (
               <div key={h.seq} className="cz-vault-history__row">
                 <time>{relativeTime(Date.parse(h.at) || hlcToMs(h.at))}</time>
-                <span>改了{h.fields.map((f) => FIELD_LABEL[f] ?? f).join('、') || '内容'}</span>
+                <span>改了{[...new Set(h.fields.map(fieldLabel))].join('、') || '内容'}</span>
               </div>
             ))
           )}

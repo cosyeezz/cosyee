@@ -19,7 +19,7 @@ paths:
 
 - **类型模型与标签定义**（`types.ts`、`db.ts`）：
   - 本地 `<dataHome>/vault/vault.db`（WAL，`meta.schema === '2'`，非 2 或含旧 `records` 表启动报 `VaultSchemaError` 进入 `error` 状态不做自动转换），表结构为 `vault_types`、`vault_items`、`vault_tags`（含 `rev` 乐观锁列）、`history`、`sync_files`、`meta`。
-  - 内置类型 `login`（`login.url`/`login.username`/`login.password`🔒）、`otp`（别名 `2FA`/`TOTP`/`两步验证`；`otp.seed`🔒/`otp.algorithm`/`otp.digits`/`otp.period`）、`note`（`note.body`）、`mail`（`mail.address`/`mail.host`/`mail.port`/`mail.secure`/`mail.user`/`mail.password`🔒/`mail.mailbox`/`mail.webPassword`🔒/`mail.recoveryCodes`🔒/`mail.webLoginUrl`/`mail.otpItemId`/`mail.auxEmails`/`mail.recoveryEmail`/`mail.keepLogin`）；每次启动按参数并集升级，禁止删参数或改 key，未知参数 `kind` 按 `text` 处理。
+  - 内置类型 `login`（`login.url`/`login.username`/`login.password`🔒）、`otp`（别名 `2FA`/`TOTP`/`两步验证`；`otp.seed`🔒/`otp.algorithm`/`otp.digits`/`otp.period`）、`note`（无类型参数，正文在基础字段 `f.note`）、`mail`（`mail.address`/`mail.host`/`mail.port`/`mail.secure`/`mail.user`/`mail.password`🔒/`mail.mailbox`/`mail.webPassword`🔒/`mail.recoveryCodes`🔒/`mail.webLoginUrl`/`mail.otpItemId`/`mail.auxEmails`/`mail.recoveryEmail`/`mail.keepLogin`）；每次启动按参数并集升级，禁止删参数或改 key，未知参数 `kind` 按 `text` 处理。
   - `vault_tags` 存放普通标签（`kind='tag'`）与分组树（`kind='group'`），字段按 HLC 合并、删除走墓碑，随 `types.json` 同步；分组路径用 `/` 拼接，段内 `\`→`\\`、`/`→`\/`（`joinTagPath`/`splitTagPath`）。
 - **加密与字段级密封**（`crypto.ts`、`fieldcrypt.ts`、`keystore.ts`）：
   - 32 字节随机数据密钥 `K`（永不上传 GitHub），`kid = HMAC-SHA256(K, "cosyee-vault-kid")` 前 8 字节十六进制；恢复码为 14 组 × 4（Base32 + 4 字符 `SHA-256(K)` 校验码）。Windows 经 DPAPI 存 `key.dpapi`，其他平台存 0600 `key`。

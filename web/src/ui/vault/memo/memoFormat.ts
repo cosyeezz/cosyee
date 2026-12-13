@@ -1,5 +1,33 @@
 // 保险箱条目展示用的纯函数：时间、来源、参数行、摘要
-import type { VaultItemView, VaultTypeView } from '../../../core/vault/memoTypes';
+import type { VaultItemView, VaultPin, VaultTypeView } from '../../../core/vault/memoTypes';
+
+export const PIN_MAX_COUNT = 12;
+export const PIN_MAX_TEXT = 8192;
+
+export function pinKey(id: string): string {
+  return `pins.${id}`;
+}
+
+export function newPinId(): string {
+  return crypto.randomUUID().slice(0, 8);
+}
+
+export function pinLabel(text: string): string {
+  const chars = Array.from(text.trim().replace(/\s+/g, ' '));
+  return chars.slice(0, 24).join('') + (chars.length > 24 ? '…' : '');
+}
+
+export function itemPins(item: VaultItemView): VaultPin[] {
+  const pins: VaultPin[] = [];
+  for (const [key, value] of Object.entries(item.ui)) {
+    if (!key.startsWith('pins.') || key.length === 5 || !value || typeof value !== 'object' || Array.isArray(value)) continue;
+    const { label, text, at } = value as Partial<VaultPin>;
+    if (typeof label !== 'string' || label.length > 80 || typeof text !== 'string' || !text.trim()
+      || text.length > PIN_MAX_TEXT || typeof at !== 'number' || !Number.isFinite(at)) continue;
+    pins.push({ id: key.slice(5), label, text, at });
+  }
+  return pins.sort((a, b) => a.at - b.at);
+}
 
 /** HLC 形如 0001765432100000-0000-<device>，取前 13 位毫秒 */
 export function hlcToMs(hlc: string | null | undefined): number {
@@ -47,6 +75,8 @@ export function noteExcerpt(note: string, max = 60): string {
     .replace(/```[\s\S]*?```/g, ' ')
     .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
     .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
+    // 代理导入链接很长，摘要里只留协议，免得把一整串参数铺满两行
+    .replace(/\b(vless|vmess|ssr?|trojan|hysteria2|hy2|tuic):\/\/\S+/gi, '$1://…')
     .replace(/^[#>\-*+\s]+|[*_`~]/gm, '')
     .replace(/\s+/g, ' ')
     .trim();

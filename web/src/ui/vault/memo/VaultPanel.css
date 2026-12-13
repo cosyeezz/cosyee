@@ -1,4 +1,4 @@
-/* 保险箱面板：验证码 / 账号 / 随笔。外壳与 2FA 浮层同一套磨砂材质，内部单列可展开列表（宽屏居中限宽） */
+/* 保险箱面板：验证码 / 账号 / 备忘。外壳与 2FA 浮层同一套磨砂材质，内部单列可展开列表（宽屏居中限宽） */
 
 .cz-vault-pop {
   position: fixed;
@@ -225,6 +225,9 @@
 .cz-vault-copy--secret .cz-vault-copy__text { font-family: var(--font-mono); letter-spacing: .08em; }
 .cz-vault-copy--pending { color: var(--text-3); }
 .cz-vault-copy__dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--dot-attention); }
+/* 固定到行的片段：比用户名更收敛的宽度，「+N」只是计数 */
+.cz-vault-copy--pin { max-width: 160px; }
+.cz-vault-copy--more { padding: 0 6px; color: var(--text-3); font-variant-numeric: tabular-nums; }
 
 /* 展开区：与标题左对齐，轻淡入 */
 .cz-vault-item__body {
@@ -337,6 +340,82 @@
 .cz-vault-note { margin-top: var(--sp-3); font-size: var(--fs-sm); }
 .cz-vault-note--empty { color: var(--text-3); font-size: var(--fs-sm); }
 
+/* 正文选中后浮出的「固定到行」 */
+.cz-vault-pinnable { position: relative; }
+.cz-vault-pinfloat {
+  position: absolute;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 var(--sp-2);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-pill);
+  background: var(--bg-menu);
+  box-shadow: var(--shadow);
+  color: var(--text);
+  font: inherit;
+  font-size: var(--fs-xs);
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+  transform: translate(-50%, -100%);
+  animation: cz-vault-pinfloat-in var(--dur-fast) var(--ease-out);
+}
+.cz-vault-pinfloat[data-below] { transform: translate(-50%, 0); }
+.cz-vault-pinfloat:hover { background: var(--bg-hover); }
+.cz-vault-pinfloat:focus-visible { outline: 2px solid var(--focus-fill, var(--accent)); outline-offset: 1px; }
+.cz-vault-pinfloat:disabled { opacity: .6; cursor: default; }
+.cz-vault-pinfloat > .icon, .cz-vault-pinfloat > span:has(> svg) { color: var(--text-2); }
+@keyframes cz-vault-pinfloat-in { from { opacity: 0; } to { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .cz-vault-pinfloat { animation: none; } }
+
+/* 已固定片段：一行胶囊，点主体复制，铅笔改名、× 取消 */
+.cz-vault-pins { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-1); margin-top: var(--sp-3); }
+.cz-vault-pins__label { margin-right: var(--sp-1); font-size: var(--fs-2xs); color: var(--text-3); }
+.cz-vault-pins__hint { margin: var(--sp-2) 0 0; font-size: var(--fs-2xs); color: var(--text-3); }
+.cz-vault-pin {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  max-width: 100%;
+  height: 26px;
+  border-radius: var(--r-pill);
+  background: var(--bg-active);
+}
+.cz-vault-pin__copy,
+.cz-vault-pin__act {
+  display: inline-flex;
+  align-items: center;
+  height: 100%;
+  border: 0;
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  font-size: var(--fs-xs);
+  cursor: pointer;
+  transition: color var(--dur-fast) var(--ease-out), background var(--dur-fast) var(--ease-out);
+}
+.cz-vault-pin__copy { gap: 5px; min-width: 0; padding: 0 6px 0 var(--sp-2); border-radius: var(--r-pill) 0 0 var(--r-pill); }
+.cz-vault-pin__act { justify-content: center; width: 22px; color: var(--text-3); }
+.cz-vault-pin__act:last-child { width: 26px; padding-right: 4px; border-radius: 0 var(--r-pill) var(--r-pill) 0; }
+.cz-vault-pin__copy:hover, .cz-vault-pin__act:hover { color: var(--text); background: var(--bg-hover); }
+.cz-vault-pin__copy:focus-visible, .cz-vault-pin__act:focus-visible { outline: 2px solid var(--focus-fill, var(--accent)); outline-offset: -2px; }
+.cz-vault-pin__text { min-width: 0; max-width: 200px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cz-vault-pins__input {
+  width: 160px;
+  height: 26px;
+  padding: 0 var(--sp-2);
+  border: 1px solid var(--field-focus-border, var(--border-strong));
+  border-radius: var(--r-pill);
+  background: var(--bg-input);
+  color: var(--text);
+  font: inherit;
+  font-size: var(--fs-xs);
+  outline: none;
+}
+
 .cz-vault-detail__actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-1); margin-left: calc(-1 * var(--sp-2)); }
 .cz-vault-detail__actions-spacer { flex: 1 1 auto; }
 .cz-vault-history { margin-top: 0; }
@@ -356,8 +435,8 @@
 .cz-vault-form__label { font-size: var(--fs-xs); color: var(--text-3); }
 .cz-vault-form__chips { display: flex; flex-wrap: wrap; gap: var(--sp-1); align-items: center; }
 .cz-vault-form__chips > .ui-textfield { width: 120px; }
-.cz-vault-form__md { min-height: 220px; border: 1px solid var(--border); border-radius: var(--r-md); overflow: hidden; }
-.cz-vault-form__md .cz-mdedit { height: 100%; min-height: 220px; }
+/* 编辑器 .cz-mde 靠 height:100% 撑满，父级必须有确定高度，只给 min-height 会让编辑区塌成 0 */
+.cz-vault-form__md { height: clamp(260px, 45vh, 520px); border: 1px solid var(--border); border-radius: var(--r-md); overflow: hidden; }
 
 .cz-vault-compose__input {
   width: 100%;
@@ -459,13 +538,16 @@
 }
 /* 窄屏：行内复制换到第二行，与标题左对齐 */
 @container vaultpop (max-width: 560px) {
-  .cz-vault-item[data-kind="login"] > .cz-vault-item__row {
+  .cz-vault-item[data-kind="login"] > .cz-vault-item__row,
+  .cz-vault-item[data-kind="note"]:has(.cz-vault-copy--pin) > .cz-vault-item__row {
     grid-template-columns: minmax(0, 1fr) 16px;
     grid-template-areas: "toggle chev" "quick quick";
     row-gap: 2px;
   }
-  .cz-vault-item[data-kind="login"] .cz-vault-item__quick { padding-left: calc(28px + var(--sp-3) - var(--sp-2)); }
+  .cz-vault-item[data-kind="login"] .cz-vault-item__quick,
+  .cz-vault-item[data-kind="note"]:has(.cz-vault-copy--pin) .cz-vault-item__quick { padding-left: calc(28px + var(--sp-3) - var(--sp-2)); }
   .cz-vault-copy { height: 32px; max-width: none; flex: 0 1 auto; }
+  .cz-vault-copy--pin { max-width: 160px; }
   .cz-vault-item__body { padding-left: var(--sp-2); padding-right: var(--sp-2); }
   .cz-vault-fields { grid-template-columns: minmax(0, 1fr); row-gap: 0; }
   .cz-vault-field__value { margin-bottom: var(--sp-1); }

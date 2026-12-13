@@ -48,7 +48,7 @@ export interface VaultManifest {
 export function vaultReadmeContent(): string {
   return `# Cosyee Vault
 
-本仓库由 [Cosyee](https://github.com/cosyeezz/cosyee) 自动维护，用于加密同步通用保险箱（账号密码、动态验证码、随笔、邮箱账号等）数据。
+本仓库由 [Cosyee](https://github.com/cosyeezz/cosyee) 自动维护，用于加密同步通用保险箱（账号密码、动态验证码、备忘、邮箱账号等）数据。
 
 ## 文件说明
 

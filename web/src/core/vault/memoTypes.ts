@@ -35,6 +35,13 @@ export interface VaultCustomFieldView {
   has?: boolean;
 }
 
+export interface VaultPin {
+  id: string;
+  label: string;
+  text: string;
+  at: number;
+}
+
 export interface VaultItemView {
   id: string;
   rev: number;

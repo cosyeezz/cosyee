@@ -1,4 +1,4 @@
-// 保险箱面板：「验证码 / 账号 / 随笔」三个标签页；账号与随笔为单列可展开列表（行内复制、点行展开详情），支持本地搜索（含拼音）与 AI 搜索
+// 保险箱面板：「验证码 / 账号 / 备忘」三个标签页；账号与备忘为单列可展开列表（行内复制、点行展开详情），支持本地搜索（含拼音）与 AI 搜索
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Button, Chip, Dialog, IconButton, SegmentedControl, TextField } from '../../kit';
@@ -22,12 +22,12 @@ type MainView = 'detail' | 'edit' | 'compose' | 'settings';
 const TABS = [
   { value: 'otp', label: '验证码' },
   { value: 'login', label: '账号' },
-  { value: 'note', label: '随笔' },
+  { value: 'note', label: '备忘' },
 ] as const;
 
 const EMPTY_COPY: Record<'login' | 'note', { title: string; hint: string }> = {
   login: { title: '还没有账号', hint: '在会话里让 AI「记一下这个账号」，或点「新建」粘贴原文整理。' },
-  note: { title: '还没有随笔', hint: '记点什么：配置步骤、地址、备忘，都可以交给模型整理成条目。' },
+  note: { title: '还没有备忘', hint: '记点什么：配置步骤、地址、备忘，都可以交给模型整理成条目。' },
 };
 
 const SEARCH_DEBOUNCE_MS = 220;
@@ -143,6 +143,14 @@ export function VaultPanel({
       }
     },
     [],
+  );
+
+  // 只改 ui 桶（固定片段）：不带 expectedRev，避免与别处的正文修改冲突
+  const patchItemUi = useCallback(
+    async (id: string, u: Record<string, unknown>) => {
+      await withUnlock(() => store.updateItem(id, { u }));
+    },
+    [store, withUnlock],
   );
 
   // 验证码页：2FA 条目与保险箱条目同 id，展开时查有没有存密码，复制走解锁 + 30 秒清空
@@ -494,7 +502,7 @@ export function VaultPanel({
                 </div>
               )
             ) : (
-              <ul className="cz-vault-list" aria-label={memoType === 'note' ? '随笔' : '账号'}>
+              <ul className="cz-vault-list" aria-label={memoType === 'note' ? '备忘' : '账号'}>
                 {shown.map((it) => (
                   <MemoRow
                     key={it.id}
@@ -509,6 +517,7 @@ export function VaultPanel({
                     onDelete={() => setConfirmDelete(it)}
                     onToast={showToast}
                     withUnlock={withUnlock}
+                    onPatchUi={(u) => patchItemUi(it.id, u)}
                   />
                 ))}
               </ul>

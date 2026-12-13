@@ -428,8 +428,8 @@ describe('备忘 Markdown', () => {
   it('保留中文片段，跳过代码和已有链接中的文本', () => {
     const raw = 'hy2://abcdefghi#首尔';
     const el = mount(raw + ' `ss://example` [tuic://example](https://example.org)', null, undefined, 'vault');
-    expect(el.querySelectorAll('.cz-md-copy-chip')).toHaveLength(1);
-    expect(el.querySelector('.cz-md-copy-chip')?.getAttribute('title')).toBe(raw);
+    expect(el.querySelectorAll('.cz-md-copy__proxy')).toHaveLength(1);
+    expect(el.querySelector('.cz-md-copy__proxy')?.getAttribute('title')).toBe(raw);
   });
 
   it('备忘点击缩略片、代码和链接复制完整值，不触发行点击', async () => {

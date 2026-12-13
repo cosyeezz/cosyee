@@ -1,4 +1,4 @@
-// 保险箱列表行：折叠时显示关键信息并可直接复制（账号的用户名/密码、随笔的正文），点行原地展开详情
+// 保险箱列表行：折叠时显示关键信息并可直接复制（账号的用户名/密码、备忘的正文、固定到行的片段），点行原地展开详情
 import type { KeyboardEvent, MouseEvent, ReactNode } from 'react';
 import { IconButton } from '../../kit';
 import { Icon } from '../../icons/Icon';
@@ -7,7 +7,11 @@ import type { VaultItemView, VaultTypeView } from '../../../core/vault/memoTypes
 import { copySecretWithClear } from '../../../core/vault/memoStore';
 import { copyText } from '../../../core/browser';
 import { MemoDetailBody } from './MemoDetail';
-import { hlcToMs, noteExcerpt, pendingSecrets, relativeTime } from './memoFormat';
+import { hlcToMs, itemPins, noteExcerpt, pendingSecrets, relativeTime } from './memoFormat';
+import type { PatchUi } from './MemoPins';
+
+/** 折叠行最多直接露出的固定片段数，其余收进「+N」 */
+const ROW_PIN_LIMIT = 2;
 
 export interface MemoRowProps {
   item: VaultItemView;
@@ -21,6 +25,7 @@ export interface MemoRowProps {
   onDelete: () => void;
   onToast: (msg: string) => void;
   withUnlock: <T>(fn: () => Promise<T>) => Promise<T>;
+  onPatchUi: PatchUi;
 }
 
 /** login.url 可能是单值或数组：取第一个能解析的主机名 */
@@ -59,12 +64,44 @@ export function MemoRow({
   onDelete,
   onToast,
   withUnlock,
+  onPatchUi,
 }: MemoRowProps) {
   const title = item.title || '未命名';
   const mark = (title.trim()[0] ?? '·').toUpperCase();
   const time = relativeTime(hlcToMs(item.updatedHlc), now);
   const pending = pendingSecrets(item);
   const bodyId = `vault-row-${item.id}`;
+  const pins = itemPins(item);
+  const hiddenPins = pins.length - ROW_PIN_LIMIT;
+  const pinButtons =
+    pins.length > 0 ? (
+      <>
+        {pins.slice(0, ROW_PIN_LIMIT).map((p) => (
+          <button
+            key={p.id}
+            type="button"
+            className="cz-vault-copy cz-vault-copy--pin"
+            title={`复制「${p.label}」\n${p.text.length > 200 ? `${p.text.slice(0, 200)}…` : p.text}`}
+            aria-label={`复制「${p.label}」`}
+            onClick={() => void copyText(p.text).then((ok) => ok && onToast(`已复制「${p.label}」`))}
+          >
+            <span className="cz-vault-copy__text">{p.label}</span>
+            <Icon name="copy" size={12} />
+          </button>
+        ))}
+        {hiddenPins > 0 && (
+          <button
+            type="button"
+            className="cz-vault-copy cz-vault-copy--more"
+            aria-label={`还有 ${hiddenPins} 个固定片段，展开查看`}
+            title="展开查看全部固定片段"
+            onClick={() => !open && onToggle()}
+          >
+            +{hiddenPins}
+          </button>
+        )}
+      </>
+    ) : null;
 
   let quick: ReactNode = null;
   let sub: ReactNode = null;
@@ -75,7 +112,7 @@ export function MemoRow({
     const host = itemHost(item);
     if (host) sub = <span className="cz-vault-item__host">{host}</span>;
     else if (!user && !hasPwd && item.note) sub = <span className="cz-vault-item__host">{noteExcerpt(item.note, 60)}</span>;
-    if (user || hasPwd || pwdPending) {
+    if (user || hasPwd || pwdPending || pinButtons) {
       quick = (
         <div className="cz-vault-item__quick" onClick={stop} onKeyDown={stop}>
           {user && (
@@ -116,6 +153,7 @@ export function MemoRow({
               <span className="cz-vault-copy__text">密码待补填</span>
             </button>
           ) : null}
+          {pinButtons}
         </div>
       );
     }
@@ -125,6 +163,7 @@ export function MemoRow({
     if (item.note) {
       quick = (
         <div className="cz-vault-item__quick" onClick={stop} onKeyDown={stop}>
+          {pinButtons}
           <IconButton
             aria-label="复制正文"
             title="复制正文"
@@ -176,6 +215,7 @@ export function MemoRow({
             onFillSecret={onEdit}
             onToast={onToast}
             withUnlock={withUnlock}
+            onPatchUi={onPatchUi}
           />
         </div>
       )}

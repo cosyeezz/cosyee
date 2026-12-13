@@ -94,7 +94,7 @@ export const BUILTIN_TYPES: readonly VaultTypeDef[] = [
   },
   {
     key: 'note',
-    label: '随笔',
+    label: '备忘',
     builtin: true,
     params: [],
   },

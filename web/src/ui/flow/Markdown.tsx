@@ -9,6 +9,7 @@ import remarkCjkFriendlyGfmStrikethrough from 'remark-cjk-friendly-gfm-strikethr
 import { getHighlightPlugins, useHighlightVersion } from './highlight';
 import { type ExecResult, SHELL_LABEL, guessSnippetLang, isLocalPath, localFileLink, localPathHref, pathBasename, pathRelativeToFile, resolveAgainst, snippetShell } from '@cosyee/shared';
 import { copyText } from '../../core/browser';
+import { Icon } from '../icons/Icon';
 import { ExternalLink } from '../browser/LinkMenu';
 import { useFiles } from '../files/FileContext';
 import { FilePathLink } from '../files/FilePathLink';
@@ -31,6 +32,40 @@ const flowRemarkPlugins = [remarkGfm, ...CJK_REMARK_PLUGINS, remarkSessionRefs];
  * href / 图片 src 能解析成本地文件链接就原样保留（图片 src 由 MdImage 换成服务端读取地址，不直接给 <img>），其余仍走默认的安全过滤。
  */
 const urlTransform: UrlTransform = (url, key) => ((key === 'href' || key === 'src') && localFileLink(url) ? url : defaultUrlTransform(url));
+
+const proxyScheme = /^(?:vless|vmess|ss|ssr|trojan|hysteria2|hy2|tuic):\/\//i;
+const proxyLinks = new RegExp(`(\\b${proxyScheme.source.slice(1)}\\S+)`, 'gi');
+
+interface MemoNode {
+  type: string;
+  children?: MemoNode[];
+  value?: string;
+  url?: string;
+  data?: { hProperties: { originalUrl: string } };
+}
+
+function remarkProxyLinks() {
+  function walk(node: MemoNode) {
+    if (!node.children || ['link', 'linkReference', 'code', 'inlineCode'].includes(node.type)) return;
+    node.children = node.children.flatMap((child): MemoNode[] => {
+      if (child.type !== 'text' || !child.value?.includes('://')) {
+        walk(child);
+        return [child];
+      }
+      return child.value.split(proxyLinks).filter(Boolean).map(value => {
+        const text = { type: 'text', value };
+        return proxyScheme.test(value) ? { type: 'link', url: value, children: [text], data: { hProperties: { originalUrl: value } } } : text;
+      });
+    });
+  }
+  return walk;
+}
+
+const vaultRemarkPlugins = [...remarkPlugins, remarkProxyLinks];
+const vaultUrlTransform: UrlTransform = (url, key, node) =>
+  key === 'href' && proxyScheme.test(url) ? url : urlTransform(url, key, node);
+
+const VaultMarkdownContext = createContext(false);
 
 /** 相对路径的基准文件：预览浮窗里渲染 .md 时是该文件的完整路径，其中的相对链接按它所在目录解析 */
 const BaseFileContext = createContext<string | undefined>(undefined);
@@ -328,6 +363,7 @@ export function CodeBlock({ lang, text, children, runnable = false }: { lang?: s
     ro.observe(pre);
     return () => ro.disconnect();
   }, [wrap, text]);
+  const vault = useContext(VaultMarkdownContext);
   const onCopy = async () => {
     if (await copyText(text)) {
       setCopied(true);
@@ -386,7 +422,15 @@ export function CodeBlock({ lang, text, children, runnable = false }: { lang?: s
               换行
             </button>
           )}
-          <button type="button" className="cz-flow__code-copy" onClick={onCopy}>
+          <button
+            type="button"
+            className="cz-flow__code-copy"
+            aria-label={vault ? (copied ? '已复制' : '复制代码块') : undefined}
+            onClick={(e) => {
+              if (vault) e.stopPropagation();
+              void onCopy();
+            }}
+          >
             {copied ? '已复制' : '复制'}
           </button>
         </span>
@@ -499,6 +543,58 @@ const components: Components = {
   },
 };
 
+function MemoCopy({ text, label, chip }: { text: string; label: string; chip?: string }) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <button
+      type="button"
+      className={chip ? 'cz-md-copy__proxy' : 'cz-md-copy__act'}
+      aria-label={copied ? '已复制' : label}
+      title={chip ? text : label}
+      onClick={async (e) => {
+        e.stopPropagation();
+        e.preventDefault();
+        if (await copyText(text)) {
+          setCopied(true);
+          setTimeout(() => setCopied(false), 1500);
+        }
+      }}
+    >
+      {chip ? <code>{copied ? '已复制' : chip}</code> : <Icon name={copied ? 'check' : 'copy'} size={13} />}
+    </button>
+  );
+}
+
+const vaultComponents: Components = {
+  ...components,
+  a({ href, children, node }) {
+    // remark-rehype 会对中文片段做百分号编码，裸链接复制时保留原文。
+    const original = node?.properties.originalUrl;
+    if (typeof original === 'string') href = original;
+    const scheme = href?.match(proxyScheme)?.[0];
+    if (href && scheme) {
+      const hash = href.indexOf('#');
+      const body = href.slice(scheme.length, hash < 0 ? undefined : hash);
+      const fragment = hash < 0 ? '' : href.slice(hash);
+      const chip = scheme + body.slice(0, 6) + '…' + fragment.slice(0, 25) + (fragment.length > 25 ? '…' : '');
+      return <MemoCopy text={href} label="复制代理链接" chip={chip} />;
+    }
+    const link = <MdLink href={href}>{children}</MdLink>;
+    if (!href || !/^https?:/i.test(href)) return link;
+    return <span className="cz-md-copy">{link}<MemoCopy text={href} label="复制链接" /></span>;
+  },
+  code({ children, className }) {
+    const text = nodeText(children);
+    if (className || text.includes('\n')) return <code className={className}>{children}</code>;
+    return (
+      <span className="cz-md-copy">
+        <InlineCode text={text}>{children}</InlineCode>
+        <MemoCopy text={text} label="复制代码" />
+      </span>
+    );
+  },
+};
+
 /** 模块级 Markdown 解析结果 LRU：切回已看过的会话或重挂载时直接命中，跳过 remark/rehype 同步解析 */
 const MD_CACHE_MAX_ENTRIES = 500;
 const MD_CACHE_MAX_CHARS = 2_000_000;
@@ -525,9 +621,10 @@ function renderMarkdownCached(
   hasBaseFile: boolean,
   hlVer: number,
   rehypePlugins: ReturnType<typeof getHighlightPlugins>,
+  variant?: 'vault',
 ): ReactNode {
   const source = hideOpenSketch(text);
-  const key = `${hasBaseFile ? '1' : '0'}:${hlVer}\0${source}`;
+  const key = `${variant ?? 'default'}:${hasBaseFile ? '1' : '0'}:${hlVer}\0${source}`;
   const hit = mdCache.get(key);
   if (hit) {
     mdCacheHits++;
@@ -537,10 +634,10 @@ function renderMarkdownCached(
   }
   mdCacheMisses++;
   const el = ReactMarkdown({
-    remarkPlugins: hasBaseFile ? remarkPlugins : flowRemarkPlugins,
+    remarkPlugins: variant === 'vault' ? vaultRemarkPlugins : hasBaseFile ? remarkPlugins : flowRemarkPlugins,
     rehypePlugins,
-    components,
-    urlTransform,
+    components: variant === 'vault' ? vaultComponents : components,
+    urlTransform: variant === 'vault' ? vaultUrlTransform : urlTransform,
     children: source,
   });
   const chars = source.length;
@@ -558,19 +655,19 @@ function renderMarkdownCached(
   return el;
 }
 
-export const Markdown = memo(function Markdown({ text, className, baseFile }: { text: string; className?: string; baseFile?: string }) {
+export const Markdown = memo(function Markdown({ text, className, baseFile, variant }: { text: string; className?: string; baseFile?: string; variant?: 'vault' }) {
   const hasFence = text.includes('```') || text.includes('~~~');
   const hlVer = useHighlightVersion(hasFence);
   const rehypePlugins = useMemo(() => getHighlightPlugins(hlVer), [hlVer]);
   const hasBaseFile = Boolean(baseFile);
   const rendered = useMemo(
-    () => renderMarkdownCached(text, hasBaseFile, hlVer, rehypePlugins),
-    [text, hasBaseFile, hlVer, rehypePlugins],
+    () => renderMarkdownCached(text, hasBaseFile, hlVer, rehypePlugins, variant),
+    [text, hasBaseFile, hlVer, rehypePlugins, variant],
   );
   return (
     <div className={`cz-flow__md${className ? ' ' + className : ''}`}>
       <BaseFileContext.Provider value={baseFile}>
-        {rendered}
+        {variant === 'vault' ? <VaultMarkdownContext.Provider value>{rendered}</VaultMarkdownContext.Provider> : rendered}
       </BaseFileContext.Provider>
     </div>
   );

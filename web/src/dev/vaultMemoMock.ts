@@ -32,7 +32,7 @@ const BUILTIN_TYPE_VIEWS: VaultTypeView[] = [
   },
   {
     key: 'note',
-    label: '随笔',
+    label: '备忘',
     builtin: true,
     rev: 1,
     updated: hlc(Date.UTC(2026, 10, 1)),
@@ -90,7 +90,27 @@ function makeInitialItems(): VaultItemView[] {
     };
   };
 
+  const importLink = 'vless://00000000-0000-4000-8000-000000000000@203.0.113.10:443?encryption=none&security=reality&sni=example.org&fp=chrome&flow=xtls-rprx-vision&type=tcp#kr-direct';
   const notes: VaultItemView[] = [
+    base(
+      'note-kr',
+      '韩国节点 kr-direct（首尔 116 直出）',
+      ['note'],
+      ['xray', '代理', '韩国'],
+      `首尔直出节点，复制下方链接导入客户端。示例地址仅用于演示。
+
+${importLink}
+
+登录命令为 \`ssh seoul\`。
+
+\`\`\`json
+{ "tag": "kr-direct", "port": 443 }
+\`\`\`
+
+[节点说明](https://example.org/kr-direct)`,
+      min,
+      { ui: { 'pins.demo1': { label: '导入链接', text: importLink, at: 1 } } },
+    ),
     base(
       'note-1',
       'Q4 发布检查清单',

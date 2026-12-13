@@ -1705,6 +1705,15 @@ export class VaultDb {
       }
       for (const [k, v] of Object.entries(patch.u)) {
         if (v === undefined) continue;
+        if (k.startsWith('pins.') && v !== null) {
+          const pin = v as Record<string, unknown>;
+          if (typeof v !== 'object' || Array.isArray(v)
+            || typeof pin.label !== 'string' || pin.label.length > 80
+            || typeof pin.text !== 'string' || pin.text.length > 8192
+            || !Number.isFinite(pin.at)) {
+            throw new Error('固定片段格式无效');
+          }
+        }
         const prev = nextU[k];
         if (!prev || canonicalJson(prev[0]) !== canonicalJson(v)) {
           nextU[k] = [structuredClone(v), getHlc()];
