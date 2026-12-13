@@ -32,5 +32,5 @@ paths:
 
 ## 实测
 
-- 2026-12-12 真机按 engineOnboarding 的 alignment.md 逐行跑完，除 AskUserQuestion（全局工具配置禁用）外均通过。卡片阻塞 132 秒后仍拿到答复；压缩后纪要只注入一次；重启后中断轮收到续跑提示，空闲会话不误发。
+- 2026-12-12 真机按 engineOnboarding 的 alignment.md 逐行跑完，33 行中 28 行通过；历史回收、跨账号换号、额度耗尽为部分通过，思考流未出现，AskUserQuestion 因全局工具配置禁用未测。卡片阻塞 132 秒后仍拿到答复；压缩后纪要只注入一次；重启后中断轮收到续跑提示，空闲会话不误发。
 - 卡片与 record_decision 的工具结果用 kit/tools.ts 的 cardText、decisionText，文案与 cc 一致。
