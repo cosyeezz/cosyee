@@ -198,9 +198,13 @@ export function VaultPanel({
     };
   }, [open, onClose, disableOutsideClose, unlockAsk, confirmDelete, view, selected, setSelectedId]);
 
+  // 按类型归页：切标签时 items 可能还是上一页的结果，按类型过滤而不是整体隐藏，避免闪出别页条目；
   // 带验证码的条目（2FA 同时带 login + otp 类型）只在「验证码」页出现
   const base = useMemo(
-    () => (memoType === 'login' ? items.filter((it) => !it.types.includes('otp')) : items),
+    () =>
+      items.filter((it) =>
+        memoType === 'login' ? it.types.includes('login') && !it.types.includes('otp') : it.types.includes('note'),
+      ),
     [items, memoType],
   );
 
@@ -414,36 +418,38 @@ export function VaultPanel({
       ) : (
         <div className="cz-vault-body">
           <div className="cz-vault-bar">
-            <div className="cz-vault-bar__search">
-              <TextField
-                size="sm"
-                type="search"
-                aria-label="搜索"
-                placeholder={aiSearch ? '描述要找的内容，回车搜索' : '搜索，支持拼音首字母'}
-                prefix={<Icon name={aiSearch ? 'wand' : 'search'} size={13} />}
-                value={input}
-                onChange={(e) => setInput(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault();
-                    setQuery(input);
-                  }
-                }}
-              />
-              <Chip
-                size="sm"
-                variant={aiSearch ? 'accent' : 'neutral'}
-                aria-pressed={aiSearch}
-                disabled={!searchEnabled}
-                title={searchEnabled ? '用搜索模型理解你的描述' : '搜索模型已在设置中关闭'}
-                onClick={() => {
-                  setAiSearch(!aiSearch);
-                  if (aiSearch) setQuery(input);
-                }}
-              >
-                AI
-              </Chip>
-            </div>
+            <TextField
+              size="sm"
+              type="search"
+              aria-label="搜索"
+              className={aiSearch ? 'cz-vault-search is-ai' : 'cz-vault-search'}
+              placeholder={aiSearch ? '描述要找的内容，回车搜索' : '搜索，支持拼音首字母'}
+              prefix={<Icon name={aiSearch ? 'wand' : 'search'} size={13} />}
+              suffix={
+                <button
+                  type="button"
+                  className="cz-vault-search__ai"
+                  aria-pressed={aiSearch}
+                  disabled={!searchEnabled}
+                  title={searchEnabled ? (aiSearch ? '关闭 AI 搜索' : '用搜索模型理解你的描述') : '搜索模型已在设置中关闭'}
+                  onClick={() => {
+                    setAiSearch(!aiSearch);
+                    if (aiSearch) setQuery(input);
+                  }}
+                >
+                  <Icon name="wand" size={11} />
+                  AI
+                </button>
+              }
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  setQuery(input);
+                }
+              }}
+            />
             {allTags.length > 0 && (
               <div className="cz-vault-bar__tags" role="group" aria-label="按标签筛选">
                 {allTags.map((t) => (
