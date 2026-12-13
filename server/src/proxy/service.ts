@@ -250,7 +250,8 @@ export class ProxyService {
 
   private markUnreachable(): void {
     if (this.settings.mode === 'off') return;
-    this.health = { ...this.health, reachable: false, httpOk: null, httpCheckedAt: null, error: '上游代理连接失败' };
+    // 网关已经明确报上游连不上：HTTP 探测此时只会得到假结果，保留 null（未知），由下一轮 tcpCheck 判活。
+    this.health = { ...this.health, reachable: false, error: '上游代理连接失败' };
   }
 
   private async tick(): Promise<void> {
