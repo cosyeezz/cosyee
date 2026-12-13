@@ -1,11 +1,56 @@
 import assert from "node:assert/strict";
 import { createServer, type RequestListener } from "node:http";
-import { onTestFinished, test } from "vitest";
+import * as https from "node:https";
+import { HttpsProxyAgent } from "https-proxy-agent";
+import { resetProxyRuntimeForTest, setProxyRuntime } from "../../proxy/runtime.js";
+import { onTestFinished, test, vi } from "vitest";
 import { codeBuddyNativeFetch, codeBuddyNativeHttp, codeBuddyProxy } from "./codebuddy/http.js";
 import { codeBuddyHeaders } from "./codebuddy/identity.js";
 import { createCodeBuddyClient } from "./codebuddy/client.js";
 import { codeBuddyBuiltinModels } from "./codebuddy/models.js";
 import type { NativeContext, NativeTool, NativeToolCall } from "./contracts.js";
+
+vi.mock("node:https", async importOriginal => ({
+  ...await importOriginal<typeof https>(),
+  request: vi.fn(() => { throw new Error("fixture stops before network I/O"); }),
+}));
+
+function productionRequest() {
+  return codeBuddyNativeFetch("https://copilot.tencent.com/v2/chat/completions", { method: "POST", body: "{}" });
+}
+
+function setupRuntime() {
+  vi.mocked(https.request).mockClear();
+  onTestFinished(() => { resetProxyRuntimeForTest(); vi.unstubAllEnvs(); });
+}
+
+test("native fetch blocks before opening a connection while the gateway is unavailable", async () => {
+  setupRuntime();
+  setProxyRuntime({ mode: "system", gatewayPort: null, gatewayError: "gateway offline" });
+  await assert.rejects(productionRequest(), /gateway offline/);
+  assert.equal(vi.mocked(https.request).mock.calls.length, 0);
+});
+
+test("native fetch routes user direct domains through the runtime gateway despite NO_PROXY", async () => {
+  setupRuntime();
+  vi.stubEnv("NO_PROXY", "*");
+  vi.stubEnv("no_proxy", "*");
+  setProxyRuntime({ mode: "system", gatewayPort: 12345, directDomains: ["tencent.com"] });
+  await assert.rejects(productionRequest(), /HTTP 请求失败/);
+  const { agent } = vi.mocked(https.request).mock.calls[0][1] as https.RequestOptions;
+  assert.ok(agent instanceof HttpsProxyAgent);
+  assert.equal(agent.proxy.origin, "http://127.0.0.1:12345");
+});
+
+test("native fetch connects directly when the runtime is off despite HTTPS_PROXY", async () => {
+  setupRuntime();
+  vi.stubEnv("HTTPS_PROXY", "http://127.0.0.1:12345");
+  setProxyRuntime({ mode: "off" });
+  await assert.rejects(productionRequest(), /HTTP 请求失败/);
+  const options = vi.mocked(https.request).mock.calls[0][1] as https.RequestOptions;
+  assert.equal(options.agent, false);
+});
+
 async function collect<T>(events: AsyncIterable<T>): Promise<T[]> {
   const result: T[] = []; for await (const event of events) result.push(event); return result;
 }

@@ -9,6 +9,7 @@ paths:
   - server/src/delegate/acpPool.ts
   - server/src/delegate/cliCommon.ts
   - server/src/delegate/codebuddyCli.ts
+  - server/src/codebuddy/native/codebuddy/http.ts
   - server/src/accounts/codebuddy.ts
   - server/src/delegate/dshAcp.ts
   - server/src/delegate/piBackend.ts
@@ -72,6 +73,7 @@ paths:
 - 启动后偶见 CodeBuddy 直连，部分 PID 无登记。排查时对齐进程创建时间、账号日志和 children 日志。网关监听成功后才发布端口，内核上游另行启动。日志里的 OTLP 代理地址只证明该模块拿到了代理，不能据此认定所有请求都经过网关，也不能把直连归因于监听竞态。
 - 网关监听失败时，旧逻辑仍会用端口 1 拉起 CLI。CodeBuddy 对 system 来源的不可达代理可回落直连。委派、ACP 预热、账号和版本探测在 spawn 前用 assertProxyReady 同步检查，代理开启时连直连委派也要等网关就绪，关闭时直接放行。注入 CodeBuddy 网关环境时清除继承的 WORKBUDDY_PROXY_SOURCE，让显式代理按 env 处理。账号探测和登录共用的一次性 ACP、异步版本探测都登记 backend 和实际直连状态。
 
+- CodeBuddy native 曾在代理环境变量缺失或 NO_PROXY 命中时用 `agent: false` 直拨。生产请求现在先用 gatewayUrl 检查运行时，网关未就绪即阻断，仅关闭代理或命中默认域名、允许网段时直连，用户域名经网关登记。
 - 网关转发 absolute-form 时 `http.request` 不能传 `agent: false`：Node 只在没有 agent 时才用 `createConnection`，`agent:false` 会新建 Agent 直接解析目标域名（直连泄露）。
 - Windows 的 `process.env` 不区分大小写，`HTTPS_PROXY` 与 `https_proxy` 是同一个变量；子进程 env 是普通对象，要用 envDel 去掉各种大小写的旧值。
 - mode、自定义上游或直连列表变化时返回 restartRequired。正式版 Electron 确认后通过 beginQuit 停后端并 relaunch。开发版、Tauri 服务端网页和纯浏览器提示手动重启服务与客户端。单独调用 shutdown 没有拉起保证。
