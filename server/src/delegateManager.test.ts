@@ -11,7 +11,18 @@ import { StateStore } from './workspaces.js';
 
 let dir: string;
 beforeEach(() => { dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-dm-')); });
-afterEach(() => fs.rmSync(dir, { recursive: true, force: true }));
+afterEach(() => {
+  // 续跑类用例的落盘写入是异步的，可能在清理后才落完，导致 ENOTEMPTY；重试几次。
+  for (let i = 0; i < 20; i++) {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+      return;
+    } catch (e) {
+      if (i === 19) throw e;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+    }
+  }
+});
 
 const SID = '11111111-1111-4111-8111-111111111111';
 
