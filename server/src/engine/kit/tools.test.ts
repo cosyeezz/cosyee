@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { expect, it, vi } from 'vitest';
 import type { CardResult } from './core.js';
-import { kitTools, type KitCardHost } from './tools.js';
+import { cardText, kitTools, type KitCardHost } from './tools.js';
 
 const question = {
   question: '选择颜色', header: '颜色', multiSelect: false,
@@ -72,4 +72,11 @@ it('Skill 只按有效清单读取正文，实时应用手动与关闭状态', a
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+it('卡片结果文案与 cc 一致', () => {
+  expect(cardText('question', { behavior: 'allow', updatedInput: { answers: { Q1: 'A1', Q2: 'A2' } } }))
+    .toBe('User has answered your questions: "Q1"="A1", "Q2"="A2". You can now continue with the user\'s answers in mind.');
+  expect(cardText('intent', { outcome: 'timeout' })).toBe('timeout：倒计时结束用户未反馈，按以上理解执行。');
+  expect(cardText('intent', { outcome: 'cancelled' })).toBe('cancelled：本轮已中断。');
 });

@@ -138,7 +138,7 @@ it('扩展代理工具并阻塞等待方案批准，计划模式拒绝写入', a
   engine.reply(engine.promptItems()[0].id, { kind: 'approve' });
   await idle();
   expect(engine.config.permissionMode).toBe('auto');
-  expect(read().find(r => r.plan)?.plan).toContain('allow');
+  expect(read().find(r => r.plan)?.plan).toContain('The plan was approved');
 });
 
 it('额度错误发 rate_limit_event 和 onStopped', async () => {

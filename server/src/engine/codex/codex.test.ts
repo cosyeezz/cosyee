@@ -250,7 +250,7 @@ for (const [name, args, reply, expected] of cards) {
     return result.content[0].text;
   }
   it(name + ' 阻塞等待 ' + reply.kind, async () => { await answer(); });
-  it.todo(name + ' 与 cc 文案一致 ' + reply.kind, async () => { expect(await answer()).toBe(expected); });
+  it(name + ' 与 cc 文案一致 ' + reply.kind, async () => { expect(await answer()).toBe(expected); });
 }
 
 it('启动期间排队的插话只发给当前轮', async () => {
