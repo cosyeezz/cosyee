@@ -1,0 +1,98 @@
+import { describe, expect, it } from 'vitest';
+import type { KeepLoginItem } from '@cosyee/shared';
+import { activeCookie, displayName, formatLeft, lastInfo, leftTone, listSub, loginStatus, nextInfo, sortItems, summarize } from './loginFormat';
+
+const NOW = 1_800_000_000_000;
+const M = 60_000;
+const H = 60 * M;
+const D = 24 * H;
+
+const item = (p: Partial<KeepLoginItem> = {}): KeepLoginItem => ({
+  id: 'a',
+  profile: 'default',
+  name: 'mail.google.com',
+  url: 'https://mail.google.com/',
+  expectHost: 'mail.google.com',
+  logoutHosts: [],
+  intervalHours: 24,
+  enabled: true,
+  source: 'manual',
+  ...p,
+});
+
+describe('loginFormat', () => {
+  it('displayName：站点 · 账号；没账号时不重复主机名', () => {
+    expect(displayName(item({ siteLabel: 'Google', account: 'x@gmail.com' }))).toBe('Google · x@gmail.com');
+    expect(displayName(item({ siteLabel: 'Google' }))).toBe('Google');
+    expect(displayName(item({ siteLabel: 'Google', name: '工作邮箱' }))).toBe('Google · 工作邮箱');
+  });
+
+  it('loginStatus：暂停 > 需登录 > 风控 > 过期 > 即将到期 > 正常', () => {
+    expect(loginStatus(item({ enabled: false, lastResult: 'logged_out' }), NOW).key).toBe('paused');
+    expect(loginStatus(item({ lastResult: 'logged_out' }), NOW).key).toBe('logged_out');
+    expect(loginStatus(item({ lastResult: 'ok', backoffUntil: NOW + H }), NOW).key).toBe('risk');
+    expect(loginStatus(item({ lastResult: 'ok', expiryKind: 'cookie', cookieExpiresAt: NOW - 1 }), NOW).label).toBe('已过期');
+    expect(loginStatus(item({ lastResult: 'ok', expiryKind: 'cookie', cookieExpiresAt: NOW + 5 * H }), NOW).key).toBe('soon');
+    expect(loginStatus(item({ lastResult: 'ok', expiryKind: 'cookie', cookieExpiresAt: NOW + 5 * D }), NOW).key).toBe('ok');
+    expect(loginStatus(item({ lastResult: 'ok', expiryKind: 'session', cookieExpiresAt: NOW + 5 * H }), NOW).key).toBe('ok');
+    expect(loginStatus(item(), NOW).key).toBe('unchecked');
+  });
+
+  it('formatLeft 按量级取单位', () => {
+    expect(formatLeft(-1)).toBe('已过期');
+    expect(formatLeft(3 * D + 4 * H)).toBe('3 天 4 小时');
+    expect(formatLeft(400 * D)).toBe('400 天');
+    expect(formatLeft(5 * H + 12 * M)).toBe('5 小时 12 分');
+    expect(formatLeft(8 * M + 5_000)).toBe('8 分 05 秒');
+    expect(formatLeft(30_000)).toBe('30 秒');
+  });
+
+  it('nextInfo 给出原因', () => {
+    const exp = NOW + 2 * H;
+    expect(nextInfo(item({ expiryKind: 'cookie', cookieExpiresAt: exp, nextDueAt: exp - 10 * M }), NOW).reason).toBe('到期前 10 分钟');
+    expect(nextInfo(item({ expiryKind: 'cookie', cookieExpiresAt: exp, nextDueAt: exp + 5 * M }), NOW).late).toBe(true);
+    expect(nextInfo(item({ nextDueAt: NOW + H }), NOW).reason).toBe('例行检查');
+    expect(nextInfo(item({ nextDueAt: NOW + H, renewState: 'unchanged', expiryKind: 'cookie', cookieExpiresAt: NOW + H + 10 * M }), NOW).reason).toContain('续期未生效');
+    expect(nextInfo(item({ nextDueAt: NOW + H, deferredSince: NOW - M }), NOW).reason).toBe('等你停手后续期');
+    expect(nextInfo(item({ nextDueAt: NOW + H, backoffUntil: NOW + 6 * H }), NOW)).toEqual({ at: NOW + 6 * H, reason: '风控退避中' });
+    expect(nextInfo(item({ enabled: false, nextDueAt: NOW + H }), NOW).at).toBeNull();
+  });
+
+  it('listSub：特殊状态写原因，否则写多久后刷新', () => {
+    const until = (ts: number) => `${Math.round((ts - NOW) / H)} 小时后`;
+    expect(listSub(item({ nextDueAt: NOW + 3 * H }), NOW, until)).toBe('3 小时后刷新');
+    expect(listSub(item({ nextDueAt: NOW + 3 * H, deferredSince: NOW }), NOW, until)).toBe('等你停手后续期');
+    expect(listSub(item({ enabled: false }), NOW, until)).toBe('已暂停');
+  });
+
+  it('lastInfo 区分已续期 / 续期未生效 / 失败', () => {
+    expect(lastInfo(item()).text).toBe('还没刷新过');
+    expect(lastInfo(item({ lastCheckAt: NOW, lastResult: 'ok', renewState: 'extended' })).text).toBe('已续期');
+    expect(lastInfo(item({ lastCheckAt: NOW, lastResult: 'ok', renewState: 'unchanged' })).tone).toBe('warn');
+    expect(lastInfo(item({ lastCheckAt: NOW, lastResult: 'error', error: '超时' })).text).toBe('失败：超时');
+  });
+
+  it('leftTone 只看到期时间', () => {
+    expect(leftTone(item({ expiryKind: 'cookie', cookieExpiresAt: NOW + 100 * D, lastResult: 'risk' }), NOW)).toBe('plain');
+    expect(leftTone(item({ expiryKind: 'cookie', cookieExpiresAt: NOW + H }), NOW)).toBe('warn');
+    expect(leftTone(item({ expiryKind: 'cookie', cookieExpiresAt: NOW - H }), NOW)).toBe('danger');
+  });
+
+  it('sortItems：需登录 > 风控 > 剩余时间升序，暂停沉底', () => {
+    const list = [
+      item({ id: 'off', enabled: false }),
+      item({ id: 'long', lastResult: 'ok', expiryKind: 'cookie', cookieExpiresAt: NOW + 100 * D }),
+      item({ id: 'short', lastResult: 'ok', expiryKind: 'cookie', cookieExpiresAt: NOW + 50 * D }),
+      item({ id: 'risk', lastResult: 'risk' }),
+      item({ id: 'out', lastResult: 'logged_out' }),
+    ];
+    expect(sortItems(list, NOW).map((i) => i.id)).toEqual(['out', 'risk', 'short', 'long', 'off']);
+    expect(summarize(list, NOW)).toEqual({ ok: 2, loggedOut: 1, soon: 0, risk: 1 });
+  });
+
+  it('activeCookie：手动指定优先', () => {
+    expect(activeCookie(item({ detectedCookie: 'SID', loginCookie: 'X' }))).toEqual({ name: 'X', pinned: true });
+    expect(activeCookie(item({ detectedCookie: 'SID' }))).toEqual({ name: 'SID', pinned: false });
+    expect(activeCookie(item())).toBeNull();
+  });
+});

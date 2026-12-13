@@ -3,21 +3,34 @@ paths:
   - server/src/browser/keepLogin.ts
   - server/src/browser/chrome.ts
   - shared/src/keepLogin.ts
+  - server/src/browser/keepLoginCookies.ts
+  - server/src/browser/keepLoginCredentials.ts
+  - server/src/browser/keepLoginFlow.ts
 ---
 
 ## 概要
 
 - **会话 Cookie 跨重启**（`chrome.ts`）：`ensureRestoreOnStartup(profileDir)` 仅在 Chrome 未运行时读写 `<profileDir>/Default/Preferences`，保留原有键并只写入 `session.restore_on_startup = 1`（临时文件 + rename 原子写，JSON 解析失败记日志并放弃不覆盖），配合启动参数 `--restore-last-session` 保住会话 Cookie。调用点在 `doEnsure` 的 `waitUnlocked()` 之后 `spawn` 之前，以及 `doClose` 进程退出之后。`BrowserSession.close()` 关闭前会把子代理窗口（`owned` / `relayChildTargets`）和后台标签（`listBackgroundTargetIds()`）一并传入 `extraTargetIdsToClose`，避免下次启动被一并恢复。
-- **自动续期与掉线检测**（`keepLogin.ts`、`KeepLoginService`）：
-  - 持久化至 `<dataHome>/browser/keep-login.json`（0600，原子写），只存条目元数据、状态、最终 URL、标题和最早持久 cookie 过期时间，不存 cookie 值或页面正文。
-  - `browser.keepLogin.scan` 每 5 分钟扫描到期条目（`intervalHours` 默认 24h + 0–2h 随机抖动），同一时刻串行只跑一个；`isUserControl()`、`display==='front'` 或「非 Windows 且非无界面主机」时跳过且不写 `lastCheckAt`。
-  - 通过 `withBackgroundTab`（45s 超时、2–4s 随机停留）访问目标页，由纯函数 `evaluateKeepLoginPage` 判定：`accounts.google.com` / `login.live.com` / `login.microsoftonline.com` / 自定义 `logoutHosts` 或非 `expectHost`（支持子域）或登录墙文案 → `logged_out`；HTTP 429/403 或 `detectRisk` 命中 → `risk`（按 6h / 24h / 72h 递增退避，恢复 `ok` 清零）；超时或导航失败 → `error`（不覆盖上次 `ok`/`logged_out` 判断）。
-  - 状态从非 `logged_out` 变为 `logged_out` 时广播 `{ t: 'browser.login', item }`（以 `notifiedAt` 去重，同一次掉线只提醒一次）；任何条目或结果变化广播 `{ t: 'browser.login.changed' }`。
-  - `syncFromMail(accounts)` 负责将开启 `keepLogin` 且配置了 `webLoginUrl` 的邮箱账号同步为 `source: 'mail'` 条目（默认身份），在服务启动与邮箱增改删后触发。
-- **接口与前端调用**（`http.ts`、`web/src/core/api.ts`）：普通 session 路由（不进 agent 前缀）`GET /api/browser/keep-login?profile=`、`POST /api/browser/keep-login`、`POST /api/browser/keep-login/delete`、`POST /api/browser/keep-login/check`。
+- **按账号续期**（`keepLogin.ts`、`KeepLoginService`）：
+  - 持久化至 `<dataHome>/browser/keep-login.json`（0600，原子写），只存元数据、状态、标题、cookie 快照（名称/域/到期/httpOnly，最多 50 条，**不含 value**）。旧文件缺字段按默认值读。
+  - 一个账号一条：去重键 `profile + expectHost + account.toLowerCase()`；手动与邮箱同步撞键时合并并保留 `mailAccountId`。`account` 为空时从页面标题按邮箱正则识别（Gmail 标题含邮箱）。
+  - 到期判定 `keepLoginCookies.ts` 纯函数 `pickLoginCookie`：只看同域 cookie；`loginCookie` 手动指定优先（找不到时按会话型处理，仍保留指定）；其次站点规则表（Google `SID`/`__Secure-1PSID`/`__Secure-3PSID`/`SAPISID`、Microsoft `ESTSAUTH*`、GitHub `user_session`、`sites.ts` 的 `loginCookies`）；否则启发式（排除统计 cookie 与剩余 <1h 的，优先 httpOnly，取最早到期）。全是会话 cookie → `expiryKind:'session'`。
+  - 排期 `computeNextRefreshAt`：`min(到期−10 分钟, 上次检查+intervalHours(24h)+0–2h 抖动)`；会话型或 `renewState:'unchanged'` 只走例行检查；下限 `lastRefreshAt+30 分钟`；风控退避时不早于 `backoffUntil`。到期触发的刷新前后比较到期时间，没往后推 1 分钟以上记 `unchanged`、`error:'续期未生效'`（`lastResult` 可仍为 ok）并广播一次提醒。
+  - 调度：每个条目一个 keyed 任务 `browser.keepLogin.refresh:<id>`（`schedule.kind:'nextAt'`，lane network，overlap skip，90s 超时，首次注册随机延后 1–5 分钟），`run` 末尾 `ctx.setNextAt`；增删改同步 upsert/unregister/reschedule。旧的 5 分钟扫描任务已删除。全局串行走服务内 `enqueue` 队列。
+  - 暂停同步：`enabled=false` ↔ `scheduler.pause`。调度器新增可选 `InternalJob.onPauseChange`（定时任务面板暂停时回写 `enabled` 并广播）与 `beforeManualRun`（立即运行前预检，返回 409 `browser_busy` / `risk_backoff`）；`JobCtx.manual` 让手动刷新绕过 30 分钟下限，但不绕过风控退避。
+  - `isUserControl()` 或 `display==='front'` 时不访问，记 `deferredSince` 并 60s 后复查（不发网络请求）；非 Windows 且非无界面主机时 30 分钟后再排。
+  - 页面判定 `evaluateKeepLoginPage`：登录页域名 / 非 `expectHost` / 登录墙 → `logged_out`（之后只例行检查，绝不自动填密码）；429/403/`detectRisk` → `risk`（6h/24h/72h 退避）；超时 → `error`。广播 `browser.login`（`notifiedAt` 去重）与 `browser.login.changed`。
+- **一键登录**（用户点击触发，后台续期不用）：
+  - `GET /api/browser/keep-login/:id/credentials-candidates` 返回 `{ items }`，只有 id/标题/用户名/hasPassword/hasOtp/kind，**无任何密文或明文**（`keepLoginCredentials.ts` 按 `extractLoginHost` + `hostMatches` 筛 login 条目，用户名等于 account 的排前；otp 条目按 issuer/账号文本匹配；`source:'mail'` 用邮箱的 webPassword 与 otpItemId）。
+  - `POST /api/browser/keep-login/login {id}` → `{ ok, step, message }`；流程失败（白名单拒绝、验证码、iframe、凭据不可用）是 200 + `ok:false`。409 `login_busy`/`browser_busy`/`risk_backoff`，403 `vault_locked`。
+  - `BrowserSession.runLoginFlow`（`keepLoginFlow.ts`）：可见标签打开并调到前台；最多 6 步、90s；`Runtime.evaluate` 只定位可见输入框/按钮（表达式不拼接凭据），用 `Input.insertText` 输入，动作间随机 400–1200ms；只在 HTTPS 且 host 属 `expectHost`/登录页域名/`logoutHosts` 时填写；遇风控/验证码/可见 iframe 立即停并交给用户；OTP 剩余 <5s 等下一周期，六格逐格填；成功后立即检查一次。全局同时只允许一个。
+- **接口**（`http.ts`，普通 session 路由，不进 agent 前缀）：`GET/POST /api/browser/keep-login`、`/delete`、`/check`，以及上述两个凭据路由（第一行 `assertVaultSessionOnly`）。`api.ts` 对 `/api/browser/keep-login/` 前缀自动带保险箱解锁头。`upsert` 时 `account/loginCookie/vaultItemId/otpItemId` 传 `''` 清除、省略保留，`url` 必填。
+- **界面**：工具箱「登录态」面板，见 login-panel.md；浏览器身份菜单的「登录态…」派发 `cosyee:login` 打开该面板。
 
 ## 踩坑
 
 - `evaluateKeepLoginPage` 必须先于 `detectRisk` 检查 `DEFAULT_LOGOUT_HOSTS`，否则 `accounts.google.com/v3/signin/challenge/pwd` 因路径含 `challenge` 会被误判为 `risk` 而非 `logged_out`。
 - 登录墙正文匹配对通用词（`Sign in` / `登录`）需区分强登录墙文案与短页面，避免收件箱里含「登录」字样的正常邮件触发误报。
 - `ensureRestoreOnStartup` 必须在 Chrome 进程未运行时执行，写入中如遇损坏的 `Preferences` 必须放弃覆盖以防丢失用户配置。
+- 取同域所有 cookie 最早到期当到期时间会被 `_ga`、`__cf_bm` 等短期统计 cookie 带偏，导致频繁访问触发风控；改为 `pickLoginCookie` 只认登录 cookie。
+- Google 等登录 cookie 有效期约 400 天，「到期前 10 分钟」基本不触发，主要靠 24h 例行检查确认没掉线。

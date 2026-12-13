@@ -1,6 +1,6 @@
 // 「系统任务」页签：服务端所有后台定时逻辑的实时清单（统一调度器的 snapshot）。
 // 顶部四个数字（总数 / 运行中 / 出错 / 已暂停）；下面按模块分组，按对象创建的任务聚合成一行「×N」，点开看实例；
-// 单个任务点开看最近 20 次执行。关键任务（账本落盘、信箱重投）只读；强实时轮询未收编，只做登记展示。
+// 任务或实例点开看最近 20 次执行。关键任务（账本落盘、信箱重投）只读；强实时轮询未收编，只做登记展示。
 import { useEffect, useMemo, useState } from 'react';
 import type { ScheduleJobSnapshot, ScheduleRunRecord } from '@cosyee/shared';
 import { Icon } from '../icons/Icon';
@@ -67,7 +67,7 @@ function History({ id, client }: { id: string; client: SystemJobsClient }) {
   );
 }
 
-function JobLine({ row, now, client, busy, onAction }: { row: JobRow; now: number; client: SystemJobsClient; busy: string | null; onAction: (id: string, a: 'pause' | 'resume' | 'run') => void }) {
+function JobLine({ row, instance, now, client, busy, onAction }: { row: JobRow; instance?: boolean; now: number; client: SystemJobsClient; busy: string | null; onAction: (id: string, a: 'pause' | 'resume' | 'run') => void }) {
   const [open, setOpen] = useState(false);
   const single = row.jobs.length === 1 ? row.jobs[0] : null;
   const head = single ?? row.jobs[0];
@@ -83,7 +83,7 @@ function JobLine({ row, now, client, busy, onAction }: { row: JobRow; now: numbe
       <div className="cz-tasks-sys__line">
         <button type="button" className="cz-tasks-sys__main" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
           <StatusDot tone={tone} />
-          <span className="cz-tasks-sys__title">
+          <span className="cz-tasks-sys__title" title={row.title}>
             {row.title}
             {!single && <span className="cz-tasks-sys__count">×{row.jobs.length}</span>}
           </span>
@@ -92,9 +92,10 @@ function JobLine({ row, now, client, busy, onAction }: { row: JobRow; now: numbe
           ) : head.critical ? (
             <span className="cz-tasks-sys__lock" title="关键任务，不能暂停"><Icon name="lock" size={12} /></span>
           ) : null}
-          <span className="cz-tasks-sys__meta">{LANE_LABEL[head.lane]} · {COST_LABEL[head.cost]}</span>
+          {instance && single?.lastError && <span className="cz-tasks-sys__inst-error" title={single.lastError}>出错</span>}
+          {!instance && <span className="cz-tasks-sys__meta">{LANE_LABEL[head.lane]} · {COST_LABEL[head.cost]}</span>}
           <span className={`cz-tasks-sys__next${single?.paused ? ' is-muted' : ''}`}>{next}</span>
-          <span className="cz-tasks-sys__dur">{lastDur != null ? formatDuration(lastDur) : ''}</span>
+          {!instance && <span className="cz-tasks-sys__dur">{lastDur != null ? formatDuration(lastDur) : ''}</span>}
         </button>
         <span className="cz-tasks-sys__acts">
           {single && !observe && !single.critical && (
@@ -125,13 +126,16 @@ function JobLine({ row, now, client, busy, onAction }: { row: JobRow; now: numbe
             !observe && <History id={single.id} client={client} />
           ) : (
             <ul className="cz-tasks-sys__inst">
-              {row.jobs.map((j) => (
-                <li key={j.id}>
-                  <StatusDot tone={jobTone(j)} />
-                  <span className="cz-tasks-sys__inst-key" title={j.key ?? j.id}>{j.key ?? j.id}</span>
-                  <span className="cz-tasks-sys__next">{nextText(j, now)}</span>
-                  {j.lastError && <span className="cz-tasks-sys__hist-err" title={j.lastError}>{j.lastError}</span>}
-                </li>
+              {row.jobs.map((j, i) => (
+                <JobLine
+                  key={j.id}
+                  row={{ ...row, title: row.instanceTitles?.[i] ?? (j.title === row.title ? j.key ?? j.id : j.title), jobs: [j] }}
+                  instance
+                  now={now}
+                  client={client}
+                  busy={busy}
+                  onAction={onAction}
+                />
               ))}
             </ul>
           )}

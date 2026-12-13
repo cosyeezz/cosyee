@@ -5,7 +5,37 @@ export type KeepLoginSource = 'mail' | 'manual';
 
 export type KeepLoginResult = 'ok' | 'logged_out' | 'risk' | 'error';
 
+export interface KeepLoginCookieInfo {
+  name: string;
+  domain: string;
+  expiresAt: number | null;
+  httpOnly: boolean;
+}
+
+export interface KeepLoginLoginRequest { id: string }
+export interface KeepLoginLoginResult { ok: boolean; step: string; message: string }
+
+export interface KeepLoginCredentialCandidate {
+  id: string;
+  title: string;
+  username?: string;
+  hasPassword: boolean;
+  hasOtp: boolean;
+  kind: 'login' | 'otp' | 'mail';
+}
+
 export interface KeepLoginItem {
+  account?: string;
+  loginCookie?: string;
+  vaultItemId?: string;
+  otpItemId?: string;
+  siteLabel?: string;
+  detectedCookie?: string;
+  cookies?: KeepLoginCookieInfo[];
+  expiryKind?: 'cookie' | 'session';
+  renewState?: 'extended' | 'unchanged';
+  lastRefreshAt?: number;
+  deferredSince?: number;
   id: string;
   /** 浏览器身份 id，默认 'default' */
   profile: string;
@@ -33,7 +63,7 @@ export interface KeepLoginItem {
   finalUrl?: string;
   /** 最近一次访问的页面标题 */
   title?: string;
-  /** 该域未过期持久 cookie 中最早的过期时间（ms），辅助展示 */
+  /** 登录 cookie 到期时间（ms） */
   cookieExpiresAt?: number;
   /** 最近一次错误信息（超时、导航失败或风控原因） */
   error?: string;
@@ -47,6 +77,10 @@ export interface KeepLoginItem {
 
 /** 新增或更新登录态保持条目的输入 */
 export interface KeepLoginInput {
+  account?: string;
+  loginCookie?: string;
+  vaultItemId?: string;
+  otpItemId?: string;
   id?: string;
   profile?: string;
   name?: string;

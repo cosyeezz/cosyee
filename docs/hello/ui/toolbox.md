@@ -15,7 +15,7 @@ paths:
 - **网页工具箱**（普通浏览器、移动端、旧客户端）：React `ToolboxMenu` 加上 localStorage 布局，跟以前一样。
 
 ### 工具定义
-- 唯一来源是 `web/src/core/toolbox/registry.ts` 的 `TOOL_DEFS`（id / name / iconName），两套工具箱都读它。新增工具要做的事：在这里加一项，`prefs.ts` 的 `ToolboxToolId` / `TOOLBOX_TOOL_IDS` 加 id，`MainApp.tsx` 里接好 `toolBtn`、`handleSelectToolboxTool`、面板挂载，并把打开态传给 `useClientToolbox` 的 `active`。客户端不用改。
+- 唯一来源是 `web/src/core/toolbox/registry.ts` 的 `TOOL_DEFS`（id / name / iconName），两套工具箱都读它。新增工具要做的事：在这里加一项，`prefs.ts` 的 `ToolboxToolId` / `TOOLBOX_TOOL_IDS` 加 id，`MainApp.tsx` 里接好 `toolBtn`、`handleSelectToolboxTool`、面板挂载，并把打开态传给 `useClientToolbox` 的 `active`，同时更新同步状态的 effect 依赖。登录态（`login`）还在旧网页兼容表中登记了 `cosyee:login` 与 `cosyee:login-state`。
 - 现有工具（`TOOL_DEFS` 顺序）：twofa、browser、checkin、tailnet、speech、files、design、collab、android、mail、address、tasks（定时任务面板 → ../scheduler/ui.md）。
 
 ### 客户端工具箱模式

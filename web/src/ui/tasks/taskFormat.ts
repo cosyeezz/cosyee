@@ -247,7 +247,20 @@ export interface JobRow {
   title: string;
   group: ScheduleJobGroup;
   jobs: ScheduleJobSnapshot[];
+  instanceTitles?: string[];
 }
+
+/** 仅在每个实例都有相同前缀和非空后缀时拆分标题。 */
+export function splitJobTitles(titles: string[]) {
+  if (titles.length < 2) return null;
+  const separator = titles[0].indexOf('：');
+  if (separator < 1) return null;
+  const prefix = titles[0].slice(0, separator);
+  if (!prefix.trim() || !titles.every((title) => title.startsWith(prefix + '：'))) return null;
+  const suffixes = titles.map((title) => title.slice(separator + 1).trim());
+  return suffixes.every(Boolean) ? { prefix, suffixes } : null;
+}
+
 export function groupJobs(jobs: ScheduleJobSnapshot[]): { group: ScheduleJobGroup; rows: JobRow[] }[] {
   const byBase = new Map<string, JobRow>();
   for (const j of jobs) {
@@ -258,6 +271,11 @@ export function groupJobs(jobs: ScheduleJobSnapshot[]): { group: ScheduleJobGrou
   }
   const out = new Map<ScheduleJobGroup, JobRow[]>();
   for (const row of byBase.values()) {
+    const split = splitJobTitles(row.jobs.map((j) => j.title));
+    if (split) {
+      row.title = split.prefix;
+      row.instanceTitles = split.suffixes;
+    }
     const list = out.get(row.group) ?? [];
     list.push(row);
     out.set(row.group, list);

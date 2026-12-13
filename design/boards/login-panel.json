@@ -1,0 +1,117 @@
+{
+  "id": "login-panel",
+  "name": "工具箱「登录态」面板（列表 + 详情）",
+  "data": {
+    "root": { "props": {} },
+    "content": [
+      {
+        "type": "Stack",
+        "props": {
+          "id": "panel",
+          "gap": "3",
+          "items": [
+            {
+              "type": "Row",
+              "props": {
+                "id": "head",
+                "gap": "2",
+                "justify": "between",
+                "align": "center",
+                "items": [
+                  { "type": "Text", "props": { "id": "title", "label": "登录态", "variant": "title" } },
+                  { "type": "Text", "props": { "id": "summary", "label": "正常 3 · 需登录 1 · 即将到期 1 · 风控 0", "variant": "caption", "tone": "muted" } },
+                  { "type": "IconButton", "props": { "id": "close-btn", "icon": "x", "label": "关闭", "variant": "ghost", "size": "sm" } }
+                ]
+              }
+            },
+            {
+              "type": "Split",
+              "props": {
+                "id": "body",
+                "side": "start",
+                "sideWidth": 300,
+                "collapse": "medium",
+                "aside": [
+                  {
+                    "type": "Stack",
+                    "props": {
+                      "id": "list-col",
+                      "gap": "2",
+                      "items": [
+                        { "type": "Button", "props": { "id": "add-btn", "label": "添加账号", "variant": "primary", "size": "sm" } },
+                        {
+                          "type": "ScrollArea",
+                          "props": {
+                            "id": "list-scroll",
+                            "axis": "y",
+                            "items": [
+                              { "type": "List", "props": { "id": "items", "items": ["Google · a@gmail.com", "GitHub · dane", "Microsoft · b@outlook.com"], "selectable": true } }
+                            ]
+                          }
+                        }
+                      ]
+                    }
+                  }
+                ],
+                "items": [
+                  {
+                    "type": "Stack",
+                    "props": {
+                      "id": "detail",
+                      "gap": "3",
+                      "items": [
+                        {
+                          "type": "Row",
+                          "props": {
+                            "id": "detail-head",
+                            "gap": "2",
+                            "justify": "between",
+                            "align": "center",
+                            "items": [
+                              { "type": "Text", "props": { "id": "detail-title", "label": "Google · a@gmail.com", "variant": "title", "truncate": true } },
+                              {
+                                "type": "Row",
+                                "props": {
+                                  "id": "detail-actions",
+                                  "gap": "1",
+                                  "items": [
+                                    { "type": "Button", "props": { "id": "login-btn", "label": "一键登录", "variant": "neutral", "size": "sm" } },
+                                    { "type": "Button", "props": { "id": "refresh-btn", "label": "立即刷新", "variant": "neutral", "size": "sm" } },
+                                    { "type": "IconButton", "props": { "id": "pause-btn", "icon": "pause", "label": "暂停", "variant": "neutral", "size": "sm" } },
+                                    { "type": "IconButton", "props": { "id": "del-btn", "icon": "trash", "label": "删除", "variant": "ghost", "size": "sm" } }
+                                  ]
+                                }
+                              }
+                            ]
+                          }
+                        },
+                        {
+                          "type": "Grid",
+                          "props": {
+                            "id": "kpis",
+                            
+                            "gap": "2",
+                            "items": [
+                              { "type": "Card", "props": { "id": "k-left", "variant": "plain", "items": [{ "type": "Text", "props": { "id": "k1", "label": "剩余 3 天 4 小时", "variant": "heading" } }] } },
+                              { "type": "Card", "props": { "id": "k-next", "variant": "plain", "items": [{ "type": "Text", "props": { "id": "k2", "label": "下次刷新 明天 09:20", "variant": "heading" } }] } },
+                              { "type": "Card", "props": { "id": "k-last", "variant": "plain", "items": [{ "type": "Text", "props": { "id": "k3", "label": "上次刷新 已续期", "variant": "heading" } }] } }
+                            ]
+                          }
+                        },
+                        { "type": "Text", "props": { "id": "cred-h", "label": "一键登录凭据", "variant": "caption", "tone": "muted" } },
+                        { "type": "Select", "props": { "id": "cred", "options": ["保险箱 · Google a@gmail.com"], "size": "sm" } },
+                        { "type": "Text", "props": { "id": "cookie-h", "label": "Cookie", "variant": "caption", "tone": "muted" } },
+                        { "type": "Table", "props": { "id": "cookies" } },
+                        { "type": "Text", "props": { "id": "hist-h", "label": "刷新记录", "variant": "caption", "tone": "muted" } }
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      }
+    ]
+  }
+}

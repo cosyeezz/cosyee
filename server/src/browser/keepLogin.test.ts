@@ -6,13 +6,16 @@ import type { BrowserDisplay, KeepLoginItem } from '@cosyee/shared';
 import { ensureRestoreOnStartup } from './chrome.js';
 import {
   KeepLoginService,
-  computeNextDueAt,
-  earliestCookieExpiryMs,
   evaluateKeepLoginPage,
   riskBackoffHours,
   type KeepLoginSessionLike,
   type PageCheckSnapshot,
 } from './keepLogin.js';
+import type { InternalJob } from '../scheduler/types.js';
+import { computeNextRefreshAt, pickLoginCookie, renewalResult, extractAccountFromTitle } from './keepLoginCookies.js';
+import { credentialCandidates, resolveLoginPlan } from './keepLoginCredentials.js';
+import type { VaultItemView } from '../vault/db.js';
+import { runLoginSteps } from './keepLoginFlow.js';
 import type { BrowserCookie } from './manager.js';
 
 const tmpDirs: string[] = [];
@@ -253,6 +256,30 @@ describe('evaluateKeepLoginPage', () => {
 });
 
 describe('KeepLoginService', () => {
+  function fakeScheduler() {
+    const jobs = new Map<string, InternalJob>();
+    const paused = new Set<string>();
+    return {
+      jobs, paused,
+      upsertKeyed(job: InternalJob, key: string) {
+        const id = job.id + ':' + key;
+        jobs.set(id, job);
+        return id;
+      },
+      unregister: (id: string) => jobs.delete(id),
+      pause(id: string) { paused.add(id); jobs.get(id)?.onPauseChange?.(true); },
+      resume(id: string) { paused.delete(id); jobs.get(id)?.onPauseChange?.(false); },
+      reschedule: vi.fn(),
+      snapshot: () => [],
+      async fire() {
+        const skip = vi.fn();
+        await [...jobs.values()][0].run({ now: Date.now, signal: new AbortController().signal,
+          attempt: 0, setNextAt: vi.fn(), skip });
+        return skip.mock.calls.length ? 0 : 1;
+      },
+    };
+  }
+
   function makeSession(overrides: Partial<KeepLoginSessionLike> = {}): KeepLoginSessionLike {
     return {
       isUserControl: () => false,
@@ -310,31 +337,42 @@ describe('KeepLoginService', () => {
     const visit = vi.fn<() => Promise<PageCheckSnapshot>>();
 
     // 1. userControl === true
+    let clock = Date.now();
+    const svcUserEngine = fakeScheduler();
     const svcUser = new KeepLoginService({
+      scheduler: svcUserEngine, now: () => clock,
       file: path.join(dir, 'kl-user.json'),
       getSession: () => makeSession({ isUserControl: () => true }),
       platform: 'win32',
       visitTab: visit,
     });
     const item1 = svcUser.upsert({ url: 'https://mail.google.com/' });
-    expect(await svcUser.runDueOnce()).toBe(0);
+    svcUser.start();
+    clock += 300_000;
+    expect(await svcUserEngine.fire()).toBe(0);
     expect(svcUser.list()[0]!.lastCheckAt).toBeUndefined();
     expect(visit).not.toHaveBeenCalled();
 
     // 2. display === 'front'
+    const svcFrontEngine = fakeScheduler();
     const svcFront = new KeepLoginService({
+      scheduler: svcFrontEngine, now: () => clock,
       file: path.join(dir, 'kl-front.json'),
       getSession: () => makeSession({ displayState: () => 'front' }),
       platform: 'win32',
       visitTab: visit,
     });
     svcFront.upsert({ url: 'https://mail.google.com/' });
-    expect(await svcFront.runDueOnce()).toBe(0);
+    svcFront.start();
+    clock += 300_000;
+    expect(await svcFrontEngine.fire()).toBe(0);
     expect(svcFront.list()[0]!.lastCheckAt).toBeUndefined();
     expect(visit).not.toHaveBeenCalled();
 
     // 3. macOS（非 Windows 且非无界面主机）
+    const svcMacEngine = fakeScheduler();
     const svcMac = new KeepLoginService({
+      scheduler: svcMacEngine, now: () => clock,
       file: path.join(dir, 'kl-mac.json'),
       getSession: () => makeSession(),
       platform: 'darwin',
@@ -342,7 +380,9 @@ describe('KeepLoginService', () => {
       visitTab: visit,
     });
     svcMac.upsert({ url: 'https://mail.google.com/' });
-    expect(await svcMac.runDueOnce()).toBe(0);
+    svcMac.start();
+    clock += 300_000;
+    expect(await svcMacEngine.fire()).toBe(0);
     expect(svcMac.list()[0]!.lastCheckAt).toBeUndefined();
     expect(visit).not.toHaveBeenCalled();
 
@@ -353,7 +393,9 @@ describe('KeepLoginService', () => {
       text: 'Inbox',
       status: 200,
     });
+    const svcHeadlessEngine = fakeScheduler();
     const svcHeadless = new KeepLoginService({
+      scheduler: svcHeadlessEngine, now: () => clock,
       file: path.join(dir, 'kl-linux.json'),
       getSession: () => makeSession({ displayState: () => 'headless' }),
       platform: 'linux',
@@ -361,7 +403,9 @@ describe('KeepLoginService', () => {
       visitTab: visit,
     });
     svcHeadless.upsert({ url: 'https://mail.google.com/' });
-    expect(await svcHeadless.runDueOnce()).toBe(1);
+    svcHeadless.start();
+    clock += 300_000;
+    expect(await svcHeadlessEngine.fire()).toBe(1);
     expect(svcHeadless.list()[0]!.lastResult).toBe('ok');
     expect(item1.id).toBeTruthy();
   });
@@ -371,16 +415,18 @@ describe('KeepLoginService', () => {
     let now = 1_700_000_000_000;
     const H = 3_600_000;
 
-    expect(computeNextDueAt(now, 24, () => 0)).toBe(now + 24 * H);
-    expect(computeNextDueAt(now, 24, () => 0.5)).toBe(now + 25 * H);
-    expect(computeNextDueAt(now, 24, () => 1)).toBe(now + 26 * H);
+    expect(computeNextRefreshAt({}, now, () => 0)).toBe(now + 24 * H);
+    expect(computeNextRefreshAt({}, now, () => 0.5)).toBe(now + 25 * H);
+    expect(computeNextRefreshAt({}, now, () => 1)).toBe(now + 26 * H);
     expect(riskBackoffHours(1)).toBe(6);
     expect(riskBackoffHours(2)).toBe(24);
     expect(riskBackoffHours(3)).toBe(72);
     expect(riskBackoffHours(5)).toBe(72);
 
     let mode: 'risk' | 'ok' = 'risk';
+    const svcEngine = fakeScheduler();
     const svc = new KeepLoginService({
+      scheduler: svcEngine,
       file: path.join(dir, 'kl-backoff.json'),
       getSession: () => makeSession(),
       now: () => now,
@@ -395,31 +441,34 @@ describe('KeepLoginService', () => {
     const item = svc.upsert({ url: 'https://app.example.com/', intervalHours: 24 });
 
     // 第 1 次风控：退避 6h
-    expect(await svc.runDueOnce()).toBe(1);
+    svc.start();
+    now += 300_000;
+    expect(await svcEngine.fire()).toBe(1);
     let cur = svc.list()[0]!;
     expect(cur.lastResult).toBe('risk');
     expect(cur.backoffUntil).toBe(now + 6 * H);
 
     // 退避期未到：不跑
+    await expect(svc.checkNow(item.id)).rejects.toMatchObject({ status: 409, code: 'risk_backoff' });
     now += 5 * H;
-    expect(await svc.runDueOnce()).toBe(0);
+    expect(await svcEngine.fire()).toBe(0);
 
     // 到达 6h：第 2 次风控 → 退避 24h
     now += 1 * H;
-    expect(await svc.runDueOnce()).toBe(1);
+    expect(await svcEngine.fire()).toBe(1);
     cur = svc.list()[0]!;
     expect(cur.backoffUntil).toBe(now + 24 * H);
 
     // 到达 24h：第 3 次风控 → 退避 72h
     now += 24 * H;
-    expect(await svc.runDueOnce()).toBe(1);
+    expect(await svcEngine.fire()).toBe(1);
     cur = svc.list()[0]!;
     expect(cur.backoffUntil).toBe(now + 72 * H);
 
     // 到达 72h：恢复 ok → 清零退避与 riskStreak，按 24h + 0.5h 抖动排下次
     now += 72 * H;
     mode = 'ok';
-    expect(await svc.runDueOnce()).toBe(1);
+    expect(await svcEngine.fire()).toBe(1);
     cur = svc.list()[0]!;
     expect(cur.lastResult).toBe('ok');
     expect(cur.backoffUntil).toBeUndefined();
@@ -428,7 +477,7 @@ describe('KeepLoginService', () => {
     // 再次风控从 6h 重新开始
     now += 25 * H;
     mode = 'risk';
-    expect(await svc.runDueOnce()).toBe(1);
+    expect(await svcEngine.fire()).toBe(1);
     cur = svc.list()[0]!;
     expect(cur.backoffUntil).toBe(now + 6 * H);
     expect(item.id).toBeTruthy();
@@ -551,20 +600,152 @@ describe('KeepLoginService', () => {
     expect(loggedOutEvents).toHaveLength(2);
   });
 
-  it('earliestCookieExpiryMs 只取匹配域名且未过期的最早持久 cookie 过期时间', () => {
-    const nowMs = 1_700_000_000_000;
-    const nowSec = nowMs / 1000;
-    const exp = earliestCookieExpiryMs(
-      [
-        { domain: '.other.com', expires: nowSec + 100 },
-        { domain: '.google.com', expires: -1 }, // 会话 cookie 忽略
-        { domain: '.google.com', expires: nowSec - 10 }, // 已过期忽略
-        { domain: '.google.com', expires: nowSec + 7200 },
-        { domain: 'mail.google.com', expires: nowSec + 3600 },
-      ],
-      'mail.google.com',
-      nowMs,
-    );
-    expect(exp).toBe(Math.round((nowSec + 3600) * 1000));
+  it('按身份、主机、账号合并并双向同步暂停，删除时注销', () => {
+    const scheduler = fakeScheduler();
+    const svc = new KeepLoginService({ file: path.join(mkTmp(), 'kl.json'), scheduler, getSession: () => makeSession() });
+    svc.start();
+    const url = 'https://mail.google.com/';
+    const item = svc.upsert({ url, account: 'A@example.com', vaultItemId: 'v' });
+    const key = 'browser.keepLogin.refresh:' + item.id;
+    expect(scheduler.jobs.has(key)).toBe(true);
+    svc.syncFromMail([{ id: 'm', email: 'a@example.com', keepLogin: true, webLoginUrl: url }]);
+    expect(svc.list()).toMatchObject([{ id: item.id, vaultItemId: 'v', mailAccountId: 'm' }]);
+    svc.upsert({ url, id: item.id, enabled: false });
+    expect(scheduler.paused.has(key)).toBe(true);
+    scheduler.resume(key);
+    expect(svc.list()[0].enabled).toBe(true);
+    scheduler.pause(key);
+    expect(svc.list()[0].enabled).toBe(false);
+    svc.upsert({ url, id: item.id, enabled: true, vaultItemId: '' });
+    expect(scheduler.paused.has(key)).toBe(false);
+    expect(svc.list()[0].vaultItemId).toBeUndefined();
+    svc.remove(item.id);
+    expect(scheduler.jobs.size).toBe(0);
+  });
+
+  it('兼容旧文件，重写 cookie 只保留四个字段', () => {
+    const file = path.join(mkTmp(), 'kl-old.json');
+    const url = 'https://example.com/';
+    fs.writeFileSync(file, JSON.stringify({ items: [{ id: 'old', url, lastCheckAt: 100, cookies: [
+      { name: 'auth', domain: 'example.com', expiresAt: null, httpOnly: true, value: 'secret' },
+    ] }] }));
+    const svc = new KeepLoginService({ file, getSession: () => makeSession() });
+    expect(svc.list()[0]).toMatchObject({ lastRefreshAt: 100, enabled: true, profile: 'default' });
+    svc.upsert({ id: 'old', url, account: '' });
+    expect(fs.readFileSync(file, 'utf8')).not.toContain('secret');
+  });
+
+  it('按域名筛选登录候选，拒绝不匹配的关联 id，优先使用内置 OTP', async () => {
+    const svc = new KeepLoginService({ file: path.join(mkTmp(), 'kl.json'), getSession: () => makeSession() });
+    const item = svc.upsert({ url: 'https://example.com', account: 'user', vaultItemId: 'wrong' });
+    const entries = ['wrong', 'second', 'user'].map(id => ({ id, title: id, params: {
+      'login.url': [id === 'wrong' ? 'https://other.example' : item.url], 'login.username': id,
+      'login.password': { has: true }, 'otp.seed': { has: id === 'user' },
+    } } as unknown as VaultItemView));
+    const vault = { listItems: (filter?: { type?: string }) => filter?.type === 'login' ? entries : [],
+      revealParam: vi.fn(() => 'secret') };
+    expect(credentialCandidates(item, vault).map(c => c.id)).toEqual(['user', 'second']);
+    expect(await resolveLoginPlan(item, vault)).toBeNull();
+    expect(vault.revealParam).not.toHaveBeenCalled();
+    const twoFa = { getCode: vi.fn(() => ({ code: '123456', remaining: 10, period: 30 })) };
+    const plan = await resolveLoginPlan({ ...item, vaultItemId: 'user' }, vault, undefined, twoFa);
+    plan?.getCode?.();
+    expect(twoFa.getCode).toHaveBeenCalledWith('user');
+  });
+
+  it('登录互斥，成功后立即检查，即使可见标签在前台', async () => {
+    const url = 'https://example.com/';
+    const visitTab = vi.fn(async () => ({ finalUrl: url, status: 200, title: 'Inbox', text: 'Welcome' }));
+    const session = makeSession({ displayState: () => 'front',
+      runLoginFlow: async () => ({ ok: true, step: 'done', message: '完成' }) });
+    const svc = new KeepLoginService({ file: path.join(mkTmp(), 'kl.json'), getSession: () => session, visitTab });
+    const { id } = svc.upsert({ url });
+    const resolve = async () => ({ expectHost: 'example.com', logoutHosts: [], username: 'u', password: 'p' });
+    const login = svc.login(id, resolve);
+    await expect(svc.login(id, resolve)).rejects.toMatchObject({ status: 409, code: 'login_busy' });
+    expect((await login).ok).toBe(true);
+    expect(visitTab).toHaveBeenCalledOnce();
+    await expect(svc.checkNow(id)).rejects.toMatchObject({ status: 409, code: 'browser_busy' });
+  });
+
+  it('到期续期无效只通知一次，手动成功后清除', async () => {
+    const scheduler = fakeScheduler();
+    let now = 1700000000000;
+    const expiry = now + 3600000;
+    const onLoggedOut = vi.fn();
+    const url = 'https://github.com/';
+    const svc = new KeepLoginService({ file: path.join(mkTmp(), 'kl.json'), scheduler, platform: 'win32',
+      now: () => now, random: () => 0, onLoggedOut,
+      getSession: () => makeSession({ cookies: async () => [{ name: 'user_session', domain: 'github.com',
+        expires: expiry / 1000, value: 'private', httpOnly: true, secure: true, path: '/' }] }),
+      visitTab: async () => ({ finalUrl: url, title: 'Home', text: 'Welcome', status: 200 }) });
+    svc.start();
+    const item = svc.upsert({ url });
+    await svc.checkNow(item.id);
+    now = expiry - 600000;
+    await scheduler.fire();
+    expect(svc.list()[0]).toMatchObject({ renewState: 'unchanged', nextDueAt: now + 86400000 });
+    expect(onLoggedOut).toHaveBeenCalledTimes(1);
+    await svc.checkNow(item.id);
+    expect(svc.list()[0].renewState).toBeUndefined();
+    expect(onLoggedOut).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('登录 cookie 与排期', () => {
+  const H = 3600000;
+  const cookie = (name: string, expiresAt: number | null, httpOnly = true, domain = 'example.com') =>
+    ({ name, expiresAt, httpOnly, domain });
+  it('优先指定、规则、启发式，排除统计和短期 cookie', () => {
+    const google = [cookie('NID', H, true, '.google.com'), cookie('SID', 2 * H, false, '.google.com')];
+    expect(pickLoginCookie(google, 'mail.google.com', undefined, 0).name).toBe('SID');
+    expect(pickLoginCookie(google, 'mail.google.com', 'NID', 0).name).toBe('NID');
+    expect(pickLoginCookie(google, 'mail.google.com', 'missing', 0).name).toBeUndefined();
+    expect(pickLoginCookie([cookie('_ga_x', H), cookie('short', H - 1), cookie('plain', H, false),
+      cookie('auth', 2 * H)], 'example.com', undefined, 0).name).toBe('auth');
+    expect(pickLoginCookie([cookie('session', null)], 'example.com').kind).toBe('session');
+    expect(extractAccountFromTitle('收件箱 - x@gmail.com - Gmail')).toBe('x@gmail.com');
+  });
+
+  it('提前十分钟，受下限、退避、例行时间和上次结果约束', () => {
+    const item = { expiryKind: 'cookie' as const, cookieExpiresAt: H, lastCheckAt: 0 };
+    const next = (extra: Partial<KeepLoginItem>) => computeNextRefreshAt({ ...item, ...extra }, 0, () => 0);
+    expect(next({})).toBe(H - 600000);
+    expect(next({ lastRefreshAt: H })).toBe(1.5 * H);
+    expect(next({ backoffUntil: 2 * H })).toBe(2 * H);
+    expect(next({ renewState: 'unchanged' })).toBe(24 * H);
+    expect(next({ cookieExpiresAt: 30 * H })).toBe(24 * H);
+    expect(renewalResult(H, H + 60000)).toBe('extended');
+    expect(renewalResult(H, H + 59999)).toBe('unchanged');
+  });
+});
+
+describe('可见标签登录', () => {
+  const plan = { expectHost: 'example.com', logoutHosts: [], username: 'private-user', password: 'private-pass' };
+  function fake(finalUrl: string, captcha = false, iframe = false) {
+    return vi.fn(async (method: string, _params: Record<string, unknown>) => {
+      if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'top' } } };
+      if (method === 'Page.createIsolatedWorld') return { executionContextId: 1 };
+      if (method === 'Input.insertText') throw new Error(plan.password);
+      return { result: { value: { finalUrl, text: '', title: '', status: 200, ready: true, focused: true,
+        choices: [], fields: { password: [{}] }, captcha, iframe } } };
+    });
+  }
+  it.each([
+    ['https://example.com.evil.test/', false, false, 'host'],
+    ['https://accounts.google.com/', true, false, 'risk'],
+    ['https://example.com/', false, true, 'iframe'],
+  ] as const)('停止于 %s %s %s', async (url, captcha, iframe, step) => {
+    const send = fake(url, captcha, iframe);
+    expect(await runLoginSteps(send, plan, new AbortController().signal, async () => {})).toMatchObject({ ok: false, step });
+    expect(send.mock.calls.some(([method]) => method.startsWith('Input.'))).toBe(false);
+  });
+  it('凭据仅在 insertText 中发送，CDP 错误也不回传或记录凭据', async () => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const send = fake('https://example.com/');
+    const result = await runLoginSteps(send, plan, new AbortController().signal, async () => {});
+    expect(send).toHaveBeenCalledWith('Input.insertText', { text: plan.password });
+    expect(JSON.stringify([result, log.mock.calls, send.mock.calls.filter(([m]) => m !== 'Input.insertText')]))
+      .not.toMatch(/private-user|private-pass/);
   });
 });

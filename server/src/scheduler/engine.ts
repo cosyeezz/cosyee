@@ -409,6 +409,7 @@ export class Scheduler {
     this.removeFromLaneQueue(entry);
     this.persist.savePaused(id, true);
     this.persistedState?.paused.add(id);
+    entry.job.onPauseChange?.(true);
     this.armTimer();
     this.emitChange();
   }
@@ -421,6 +422,7 @@ export class Scheduler {
     entry.paused = false;
     this.persist.savePaused(id, false);
     this.persistedState?.paused.delete(id);
+    entry.job.onPauseChange?.(false);
     if (this.started) {
       const now = this.now();
       const next = this.computeInitialNextAt(entry, now);
@@ -435,6 +437,7 @@ export class Scheduler {
     const entry = this.jobs.get(id);
     if (!entry) return Promise.reject(new Error(`任务不存在: ${id}`));
     if (this.shuttingDown) return Promise.resolve();
+    entry.job.beforeManualRun?.();
     return this.dispatch(entry, true);
   }
 
@@ -646,6 +649,7 @@ export class Scheduler {
   private applyPersistedAndSchedule(entry: JobEntry, now: number): void {
     if (!entry.job.critical && this.persistedState?.paused.has(entry.id)) {
       entry.paused = true;
+      entry.job.onPauseChange?.(true);
       this.heap.remove(entry);
       return;
     }
@@ -819,6 +823,7 @@ export class Scheduler {
     let timedOut = false;
 
     const ctx: JobCtx = {
+      manual,
       now: () => this.now(),
       signal: ac.signal,
       attempt: entry.attempt,

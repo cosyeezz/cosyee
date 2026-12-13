@@ -2,6 +2,8 @@
 // 通过本机回环 CDP 中转给 agent-browser（AI）使用，并通过直连 CDP 推流给前端面板。
 // 支持多个「身份」：每个身份一个独立的 profile 目录和 Chrome 实例（可同时运行），
 // 同一个网站可以在不同身份里登录不同账号。
+import { runLoginSteps, type LoginPlan } from './keepLoginFlow.js';
+import type { KeepLoginLoginResult } from '@cosyee/shared';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import type { IncomingMessage } from 'node:http';
@@ -1349,6 +1351,34 @@ export class BrowserSession {
       this.last.url = url;
       return { url, title: this.last.title ?? '' };
     });
+  }
+
+  async runLoginFlow(url: string, plan: LoginPlan, signal: AbortSignal): Promise<KeepLoginLoginResult> {
+    const interrupted = { ok: false, step: 'open', message: '登录中断，请手动完成' };
+    const run = async () => {
+      signal.throwIfAborted();
+      await this.open(url);
+      signal.throwIfAborted();
+      const cdp = this.chrome.cdp();
+      const targetId = this.cast.currentTargetId();
+      if (!cdp?.isOpen() || !targetId) return interrupted;
+      await this.chrome.front(targetId);
+      signal.throwIfAborted();
+      const { sessionId } = await cdp.send<{ sessionId: string }>('Target.attachToTarget', { targetId, flatten: true });
+      try {
+        return await runLoginSteps((method, params) => {
+          signal.throwIfAborted();
+          if (this.isUserControl() || this.cast.currentTargetId() !== targetId) throw new Error('登录已中断');
+          return cdp.send(method, params, sessionId);
+        }, plan, signal);
+      } finally {
+        await cdp.send('Target.detachFromTarget', { sessionId }).catch(() => {});
+      }
+    };
+    const timeout = new Promise<KeepLoginLoginResult>(resolve => {
+      signal.addEventListener('abort', () => resolve({ ...interrupted, step: 'timeout' }), { once: true });
+    });
+    return Promise.race([run().catch(() => interrupted), timeout]);
   }
 
   /** 新建主窗口标签页 */

@@ -1,34 +1,32 @@
-// 浏览器登录态失效全局横幅：收到 WS browser.login 时顶部居中弹出，提示「X 登录已失效」，
-// 提供「去登录」（调用 browserOpen 并打开浏览器面板）与「忽略」（收起）。
 import { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { topNoticeHost } from '../app/topNotices';
 import type { KeepLoginItem, ServerMsg } from '@cosyee/shared';
-import { api, socket } from '../../core/api';
+import { socket } from '../../core/api';
 import { Icon } from '../icons/Icon';
 import { Button } from '../kit';
-import { openInPanel } from './links';
 import './KeepLoginNotice.css';
 
 export interface KeepLoginNoticeClient {
-  openBrowser(profile: string, url: string): Promise<unknown>;
   subscribe(l: (m: ServerMsg) => void): () => void;
 }
 
 const defaultClient: KeepLoginNoticeClient = {
-  openBrowser: (profile, url) => api.browserOpen(profile, url),
   subscribe: (l) => socket.on(l),
 };
 
 export interface KeepLoginNoticeProps {
-  /** 可选自定义打开浏览器面板回调；未传时派发 openInPanel */
-  onOpenBrowser?: (url: string) => void;
   client?: KeepLoginNoticeClient;
 }
 
-export function KeepLoginNotice({ onOpenBrowser, client = defaultClient }: KeepLoginNoticeProps) {
+function noticeTitle(item: KeepLoginItem) {
+  return item.renewState === 'unchanged'
+    ? `${item.name} 续期未生效，到期前可能掉线`
+    : `${item.name} 登录已失效`;
+}
+
+export function KeepLoginNotice({ client = defaultClient }: KeepLoginNoticeProps) {
   const [items, setItems] = useState<KeepLoginItem[]>([]);
-  const [busyId, setBusyId] = useState<string | null>(null);
 
   useEffect(
     () =>
@@ -46,16 +44,9 @@ export function KeepLoginNotice({ onOpenBrowser, client = defaultClient }: KeepL
     setItems((prev) => prev.filter((x) => x.id !== id));
   };
 
-  const goLogin = async (item: KeepLoginItem) => {
-    setBusyId(item.id);
-    try {
-      await client.openBrowser(item.profile || 'default', item.url).catch(() => {});
-      if (onOpenBrowser) onOpenBrowser(item.url);
-      else openInPanel(item.url);
-      dismiss(item.id);
-    } finally {
-      setBusyId(null);
-    }
+  const goLogin = (id: string) => {
+    window.dispatchEvent(new CustomEvent('cosyee:login', { detail: { id } }));
+    dismiss(id);
   };
 
   return createPortal(
@@ -66,8 +57,8 @@ export function KeepLoginNotice({ onOpenBrowser, client = defaultClient }: KeepL
             <Icon name="alert" size={14} />
           </span>
           <span className="cz-klnotice__text">
-            <span className="cz-klnotice__title" title={`${item.name} 登录已失效`}>
-              {item.name} 登录已失效
+            <span className="cz-klnotice__title" title={noticeTitle(item)}>
+              {noticeTitle(item)}
             </span>
             <span className="cz-klnotice__sub" title={item.url}>
               {item.expectHost || item.url}
@@ -77,15 +68,13 @@ export function KeepLoginNotice({ onOpenBrowser, client = defaultClient }: KeepL
             <Button
               size="sm"
               variant="primary"
-              loading={busyId === item.id}
-              onClick={() => void goLogin(item)}
+              onClick={() => goLogin(item.id)}
             >
-              去登录
+              查看登录态
             </Button>
             <Button
               size="sm"
               variant="ghost"
-              disabled={busyId === item.id}
               onClick={() => dismiss(item.id)}
             >
               忽略

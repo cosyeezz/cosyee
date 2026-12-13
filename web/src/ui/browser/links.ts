@@ -6,12 +6,12 @@ export const BROWSER_OPEN_EVENT = 'cosyee:browser-open';
 
 /** cosyee:browser-open 事件的 detail */
 export interface BrowserOpenDetail {
+  profile?: string;
   url: string;
 }
 
 /** 交给面板打开的链接：seq 每次点击加一，同一个地址再点一次也会重新打开 */
-export interface BrowserLink {
-  url: string;
+export interface BrowserLink extends BrowserOpenDetail {
   seq: number;
 }
 
@@ -42,9 +42,9 @@ export async function openExternal(url: string): Promise<boolean> {
 }
 
 /** 程序化在内置浏览器面板打开 http(s) 链接；返回是否有接收方处理（事件被 preventDefault） */
-export function openInPanel(url: string): boolean {
+export function openInPanel(url: string, profile?: string): boolean {
   if (!url || !WEB_HREF.test(url)) return false;
-  const ev = new CustomEvent<BrowserOpenDetail>(BROWSER_OPEN_EVENT, { detail: { url }, cancelable: true });
+  const ev = new CustomEvent<BrowserOpenDetail>(BROWSER_OPEN_EVENT, { detail: { url, profile }, cancelable: true });
   return !window.dispatchEvent(ev);
 }
 

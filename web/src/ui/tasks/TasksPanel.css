@@ -357,12 +357,12 @@
 .cz-tasks-sys__err { margin: 0 0 var(--sp-1); font-size: var(--fs-xs); color: var(--danger); overflow-wrap: anywhere; }
 .cz-tasks-sys__hist,
 .cz-tasks-sys__inst { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
-.cz-tasks-sys__hist li,
-.cz-tasks-sys__inst li { display: flex; align-items: center; gap: var(--sp-2); font-size: var(--fs-xs); min-height: var(--ctl-xs); }
+.cz-tasks-sys__hist li { display: flex; align-items: center; gap: var(--sp-2); font-size: var(--fs-xs); min-height: var(--ctl-xs); }
 .cz-tasks-sys__hist-when { flex: none; color: var(--text-2); font-variant-numeric: tabular-nums; min-width: 8.5em; }
 .cz-tasks-sys__hist-dur { flex: none; color: var(--text-3); font-variant-numeric: tabular-nums; }
 .cz-tasks-sys__hist-err { flex: 1; min-width: 0; color: var(--danger); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.cz-tasks-sys__inst-key { flex: 1; min-width: 0; font-family: var(--font-mono); color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cz-tasks-sys__inst .cz-tasks-sys__main { font-size: var(--fs-xs); min-height: var(--ctl-sm); }
+.cz-tasks-sys__inst-error { flex: none; color: var(--danger); }
 
 /* ───── 表单（Dialog 内） ───── */
 .cz-tasks-form__body { display: flex; flex-direction: column; gap: var(--sp-4); }

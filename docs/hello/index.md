@@ -10,7 +10,7 @@
 - social：社交
 - hub：管家
 - restart-logs：重启
-- browser：浏览器
+- browser：浏览器、登录态、一键登录
 - ui：设计、主题
 - speech：朗读
 - android：模拟器、投屏

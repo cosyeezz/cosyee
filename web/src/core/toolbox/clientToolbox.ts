@@ -133,6 +133,8 @@ export function useClientToolbox(opts: ClientToolboxSyncOptions): boolean {
     active.android,
     active.mail,
     active.address,
+    active.tasks,
+    active.login,
     checkinDot,
     speechDot,
   ]);

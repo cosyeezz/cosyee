@@ -192,7 +192,8 @@
     speech: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.75 10.5v3M7.9 6.75v10.5M12 3.75v16.5M16.1 7.5v9M20.25 10.2v3.6"/></svg>',
     mail: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="5.5" width="17" height="13" rx="2.2"/><path d="M4.2 6.3 12 12l7.8-5.7"/></svg>',
     address: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2.7c-3.75 0-6.6 2.85-6.6 6.6 0 4.95 6.6 12 6.6 12s6.6-7.05 6.6-12c0-3.75-2.85-6.6-6.6-6.6Z"/><circle cx="12" cy="9.3" r="2.33"/></svg>',
-    tasks: '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.4a5.6 5.6 0 105.1 3.3"/><path d="M13.6 2.9v2.9h-2.9M8 5.2V8l2 1.2"/></svg>'
+    tasks: '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.4a5.6 5.6 0 105.1 3.3"/><path d="M13.6 2.9v2.9h-2.9M8 5.2V8l2 1.2"/></svg>',
+    login: '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="5.6" cy="8.4" r="2.6"/><path d="M7.9 7.4L13.5 3.8M11.5 5.1l1.2 1.8M9.8 6.2l1.1 1.6"/></svg>'
   };
 
   var LEGACY_TOOLS = [
@@ -205,7 +206,8 @@
     { id: 'speech', label: '语音用量', event: 'cosyee:speech', stateEvent: 'cosyee:speech-state', defaultVisible: false },
     { id: 'mail', label: '邮件', event: 'cosyee:mail', stateEvent: 'cosyee:mail-state', defaultVisible: false },
     { id: 'address', label: '测试地址', event: 'cosyee:address', stateEvent: 'cosyee:address-state', defaultVisible: false },
-    { id: 'tasks', label: '定时任务', event: 'cosyee:tasks', stateEvent: 'cosyee:tasks-state', defaultVisible: false }
+    { id: 'tasks', label: '定时任务', event: 'cosyee:tasks', stateEvent: 'cosyee:tasks-state', defaultVisible: false },
+    { id: 'login', label: '登录态', event: 'cosyee:login', stateEvent: 'cosyee:login-state', defaultVisible: false }
   ];
 
   // Shadow DOM 内工具箱下拉 + 右键菜单 + 拖影样式（对齐 web/src/ui/toolbox/ToolboxMenu.css）

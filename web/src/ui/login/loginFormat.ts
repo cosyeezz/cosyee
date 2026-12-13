@@ -1,0 +1,170 @@
+// 「登录态」面板的纯函数：状态、剩余时间、下次刷新原因、排序。与渲染无关，便于单测。
+import type { KeepLoginItem } from '@cosyee/shared';
+import type { StatusDotTone } from '../kit';
+
+const MIN = 60_000;
+const HOUR = 60 * MIN;
+const DAY = 24 * HOUR;
+
+/** 到期前多久续期（与服务端一致） */
+export const RENEW_LEAD_MS = 10 * MIN;
+/** 24 小时内到期算「即将到期」 */
+export const SOON_MS = DAY;
+
+export type LoginStatusKey = 'paused' | 'logged_out' | 'risk' | 'soon' | 'ok' | 'error' | 'unchecked';
+
+export interface LoginStatus {
+  key: LoginStatusKey;
+  label: string;
+  tone: StatusDotTone;
+}
+
+export function displayName(item: KeepLoginItem): string {
+  const site = item.siteLabel || item.expectHost || item.name;
+  if (item.account) return `${site} · ${item.account}`;
+  return item.name && item.name !== site && item.name !== item.expectHost ? `${site} · ${item.name}` : site;
+}
+
+/** 登录 cookie 的到期时间；会话型或还没检查过时为 null */
+export function expiresAt(item: KeepLoginItem): number | null {
+  if (item.expiryKind === 'session') return null;
+  return item.cookieExpiresAt ?? null;
+}
+
+export function loginStatus(item: KeepLoginItem, now: number): LoginStatus {
+  if (!item.enabled) return { key: 'paused', label: '已暂停', tone: 'muted' };
+  if (item.lastResult === 'logged_out') return { key: 'logged_out', label: '需登录', tone: 'danger' };
+  if (item.lastResult === 'risk' || (item.backoffUntil && item.backoffUntil > now)) return { key: 'risk', label: '风控退避', tone: 'warn' };
+  const exp = expiresAt(item);
+  if (exp != null && exp <= now) return { key: 'logged_out', label: '已过期', tone: 'danger' };
+  if (item.lastResult === 'error') return { key: 'error', label: '检查失败', tone: 'warn' };
+  if (!item.lastResult) return { key: 'unchecked', label: '未检查', tone: 'muted' };
+  if (exp != null && exp - now <= SOON_MS) return { key: 'soon', label: '即将到期', tone: 'warn' };
+  return { key: 'ok', label: '正常', tone: 'ok' };
+}
+
+const pad = (n: number) => String(n).padStart(2, '0');
+
+/** 剩余时长：3 天 4 小时 / 5 小时 12 分 / 8 分 30 秒；过去的返回「已过期」 */
+export function formatLeft(ms: number): string {
+  if (ms <= 0) return '已过期';
+  if (ms >= DAY) {
+    const d = Math.floor(ms / DAY);
+    const h = Math.floor((ms % DAY) / HOUR);
+    return h && d < 30 ? `${d} 天 ${h} 小时` : `${d} 天`;
+  }
+  if (ms >= HOUR) {
+    const h = Math.floor(ms / HOUR);
+    const m = Math.floor((ms % HOUR) / MIN);
+    return m ? `${h} 小时 ${m} 分` : `${h} 小时`;
+  }
+  const m = Math.floor(ms / MIN);
+  const s = Math.floor((ms % MIN) / 1000);
+  return m ? `${m} 分 ${pad(s)} 秒` : `${s} 秒`;
+}
+
+/** 列表行和数字卡上的剩余时间文字 */
+export function leftText(item: KeepLoginItem, now: number): string {
+  const exp = expiresAt(item);
+  if (exp != null) return formatLeft(exp - now);
+  if (item.expiryKind === 'session') return '会话型';
+  return '未知';
+}
+
+/** 剩余时间的语气：已过期 danger、24 小时内 warn，其余不着色 */
+export function leftTone(item: KeepLoginItem, now: number): StatusDotTone | 'plain' {
+  if (!item.enabled) return 'muted';
+  const exp = expiresAt(item);
+  if (exp == null) return 'muted';
+  if (exp <= now) return 'danger';
+  if (exp - now <= SOON_MS) return 'warn';
+  return 'plain';
+}
+
+/** 列表行副标题：特殊状态写原因，否则写多久后刷新 */
+export function listSub(item: KeepLoginItem, now: number, until: (ts: number) => string): string {
+  const nx = nextInfo(item, now);
+  if (!item.enabled || item.deferredSince || nx.at == null) return nx.reason;
+  if (item.backoffUntil && item.backoffUntil > now) return `风控退避，${until(item.backoffUntil)}再试`;
+  return `${until(nx.at)}刷新`;
+}
+
+export interface NextInfo {
+  /** 下次刷新时间；没有排期时为 null */
+  at: number | null;
+  /** 为什么是这个时间 */
+  reason: string;
+  /** 下限把刷新推到了到期之后 */
+  late?: boolean;
+}
+
+export function nextInfo(item: KeepLoginItem, now: number): NextInfo {
+  const at = item.nextDueAt ?? null;
+  if (!item.enabled) return { at: null, reason: '已暂停' };
+  if (item.deferredSince) return { at, reason: '等你停手后续期' };
+  if (item.backoffUntil && item.backoffUntil > now) return { at: item.backoffUntil, reason: '风控退避中' };
+  if (at == null) return { at: null, reason: '待排期' };
+  if (item.lastResult === 'logged_out') return { at, reason: '例行检查 · 需要你重新登录' };
+  const exp = expiresAt(item);
+  if (exp != null && at > exp) return { at, reason: '到期前来不及续期（两次刷新至少隔 30 分钟）', late: true };
+  if (exp != null && item.renewState !== 'unchanged' && Math.abs(exp - RENEW_LEAD_MS - at) <= MIN) {
+    return { at, reason: '到期前 10 分钟' };
+  }
+  return { at, reason: item.renewState === 'unchanged' ? '例行检查（上次续期未生效）' : '例行检查' };
+}
+
+export interface LastInfo {
+  at: number | null;
+  text: string;
+  tone: StatusDotTone;
+}
+
+export function lastInfo(item: KeepLoginItem): LastInfo {
+  const at = item.lastRefreshAt ?? item.lastCheckAt ?? null;
+  if (at == null) return { at: null, text: '还没刷新过', tone: 'muted' };
+  if (item.lastResult === 'risk') return { at, text: item.error ? `触发风控：${item.error}` : '触发风控', tone: 'warn' };
+  if (item.lastResult === 'logged_out') return { at, text: '已掉线', tone: 'danger' };
+  if (item.lastResult === 'error' && item.error) return { at, text: `失败：${item.error}`, tone: 'danger' };
+  if (item.renewState === 'unchanged') return { at, text: '续期未生效', tone: 'warn' };
+  if (item.renewState === 'extended') return { at, text: '已续期', tone: 'ok' };
+  return { at, text: '登录正常', tone: 'ok' };
+}
+
+const RANK: Record<LoginStatusKey, number> = { logged_out: 0, risk: 1, soon: 2, error: 3, unchecked: 4, ok: 5, paused: 6 };
+
+/** 需登录 > 风控 > 剩余时间升序；暂停的沉底 */
+export function sortItems(items: KeepLoginItem[], now: number): KeepLoginItem[] {
+  return [...items].sort((a, b) => {
+    const ra = RANK[loginStatus(a, now).key];
+    const rb = RANK[loginStatus(b, now).key];
+    if (ra !== rb) return ra - rb;
+    const ea = expiresAt(a) ?? Number.POSITIVE_INFINITY;
+    const eb = expiresAt(b) ?? Number.POSITIVE_INFINITY;
+    if (ea !== eb) return ea - eb;
+    return displayName(a).localeCompare(displayName(b));
+  });
+}
+
+export interface Summary { ok: number; loggedOut: number; soon: number; risk: number }
+
+export function summarize(items: KeepLoginItem[], now: number): Summary {
+  const s: Summary = { ok: 0, loggedOut: 0, soon: 0, risk: 0 };
+  for (const it of items) {
+    const k = loginStatus(it, now).key;
+    if (k === 'ok') s.ok += 1;
+    else if (k === 'logged_out') s.loggedOut += 1;
+    else if (k === 'soon') s.soon += 1;
+    else if (k === 'risk') s.risk += 1;
+  }
+  return s;
+}
+
+/** 当前用来判断到期的 cookie 名，以及它是手动指定还是自动识别 */
+export function activeCookie(item: KeepLoginItem): { name: string; pinned: boolean } | null {
+  if (item.loginCookie) return { name: item.loginCookie, pinned: true };
+  if (item.detectedCookie) return { name: item.detectedCookie, pinned: false };
+  return null;
+}
+
+/** 定时任务里这条账号的任务 id */
+export const refreshJobId = (id: string) => `browser.keepLogin.refresh:${id}`;

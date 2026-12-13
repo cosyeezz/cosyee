@@ -147,6 +147,11 @@ const JOBS: ScheduleJobSnapshot[] = [
   job({ id: 'mail.sync', title: '邮件后台同步', group: 'mail', lane: 'network', cost: 'medium', running: true }),
   job({ id: 'collab.mailbox.redeliver', title: '信箱重投', group: 'collab', lane: 'network', critical: true }),
   job({ id: 'collab.peers', title: '对端在线探测', group: 'collab', lane: 'network', paused: true, nextAt: null }),
+  ...['Google · a@example.com', 'GitHub · octo', 'Microsoft · b@example.com'].map((account, i) => job({
+    id: `browser.keepLogin.refresh:profile-${i}`, baseId: 'browser.keepLogin.refresh', key: `profile-${i}`,
+    title: `登录态续期：${account}`, group: 'browser', lane: 'network', paused: i === 1,
+    nextAt: i === 1 ? null : NOW + (i + 2) * M,
+  })),
   job({ id: 'browser.cast', title: '投屏帧轮询', group: 'browser', kind: 'observe', nextAt: null, intervalMs: 1000, note: '1 秒强实时轮询，留在原处，只登记在这里' }),
   job({ id: 'tailnet.watch', title: 'Tailscale 状态监视', group: 'tailnet', lane: 'process', cost: 'medium' }),
   job({ id: 'ledger.flush', title: '账本落盘', group: 'infra', lane: 'disk', critical: true, nextAt: NOW + 4000 }),

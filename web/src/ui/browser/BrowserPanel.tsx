@@ -15,7 +15,6 @@ import { BrowserStrip } from './BrowserStrip';
 import { BrowserTabs, useBrowserMarks } from './BrowserTabs';
 import { statusText } from './tabGroups';
 import { BrowserView } from './BrowserView';
-import { KeepLoginDialog } from './KeepLoginDialog';
 import type { BrowserFocus } from './popout';
 import type { BrowserLink } from './links';
 import { ProfileMenu } from './ProfileMenu';
@@ -84,7 +83,6 @@ export function BrowserPanel({ mode = 'panel', onClose, onPick, focus, link, onP
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<{ text: string; error: boolean } | null>(null);
-  const [keepLoginOpen, setKeepLoginOpen] = useState(false);
   const [profile, setProfileState] = useState(() => localStorage.getItem(PROFILE_KEY) || DEFAULT_PROFILE);
   const setProfile = useCallback((id: string) => {
     setProfileState(id);
@@ -325,11 +323,15 @@ export function BrowserPanel({ mode = 'panel', onClose, onPick, focus, link, onP
   const linkSeq = useRef(0);
   useEffect(() => {
     if (!link || !installed || !profileStatus || link.seq === linkSeq.current) return;
+    if (link.profile && profile !== link.profile) {
+      if (profiles?.some((p) => p.id === link.profile)) setProfile(link.profile);
+      return;
+    }
     linkSeq.current = link.seq;
     setUrl(link.url);
     void open(link.url);
     if (strip) showChrome();
-  }, [link, installed, profileStatus, open, strip, showChrome]);
+  }, [link, installed, profile, profiles, setProfile, profileStatus, open, strip, showChrome]);
   const nav = (action: 'back' | 'forward' | 'reload') => {
     api.browserNav(profile, action).catch((e: unknown) => say(msg(e), true));
   };
@@ -355,19 +357,8 @@ export function BrowserPanel({ mode = 'panel', onClose, onPick, focus, link, onP
         onCreated={onCreated}
         onChanged={loadStatus}
         onError={onError}
-        onOpenKeepLogin={() => setKeepLoginOpen(true)}
       />
     ) : null;
-  const keepLoginDialog = keepLoginOpen ? (
-    <KeepLoginDialog
-      profile={profile}
-      onClose={() => setKeepLoginOpen(false)}
-      onOpenUrl={(u) => {
-        setKeepLoginOpen(false);
-        void open(u);
-      }}
-    />
-  ) : null;
   const toast = notice && (
     <div className={`cz-br__toast${notice.error ? ' is-error' : ''}`} role="status">
       {notice.text}
@@ -411,7 +402,6 @@ export function BrowserPanel({ mode = 'panel', onClose, onPick, focus, link, onP
           onClose={() => onClose?.()}
         />
         {toast && <div className="cz-brs__toast-wrap">{toast}</div>}
-        {keepLoginDialog}
       </>
     );
   }
@@ -629,7 +619,6 @@ export function BrowserPanel({ mode = 'panel', onClose, onPick, focus, link, onP
         )}
         {toast}
       </div>
-      {keepLoginDialog}
       {narrow && (
         <nav className="cz-br__dock" aria-label="浏览器操作">
           {navBtns}

@@ -4,7 +4,7 @@ import { Button, Dialog, TextField } from '../../kit';
 import type { VaultMemoClient } from '../../../core/vault/memoClient';
 
 export interface UnlockDialogProps {
-  client: VaultMemoClient;
+  client: Pick<VaultMemoClient, 'unlock'>;
   onUnlocked: () => void;
   onCancel: () => void;
 }

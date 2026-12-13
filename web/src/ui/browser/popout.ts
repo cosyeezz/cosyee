@@ -22,10 +22,11 @@ export interface BrowserFocus {
 
 export type PopoutMessage =
   | { type: 'hello' }
+  | { type: 'login' }
   | { type: 'bye' }
   | { type: 'ping' }
   | { type: 'focus'; profile: string; targetId: string }
-  | { type: 'link'; url: string }
+  | { type: 'link'; url: string; profile?: string }
   | { type: 'pick'; id: string; text: string }
   | { type: 'dock'; id: string }
   | { type: 'ack'; id: string; ok: boolean };
@@ -48,10 +49,11 @@ export function isPopoutPage(search: string = location.search): boolean {
 }
 
 /** 弹出窗口的地址：和当前页面同源，可带一个打开后要跳转的网址 */
-export function popoutUrl(link?: string | null, base: string = location.href): string {
+export function popoutUrl(link?: string | null, base: string = location.href, profile?: string): string {
   const u = new URL('/', base);
   u.searchParams.set(POPOUT_PARAM, '1');
   if (link && WEB_URL.test(link)) u.searchParams.set(POPOUT_OPEN_PARAM, link);
+  if (profile) u.searchParams.set('profile', profile);
   return u.toString();
 }
 
@@ -68,6 +70,7 @@ export function parseMessage(data: unknown): PopoutMessage | null {
   if (!data || typeof data !== 'object') return null;
   const m = data as Record<string, unknown>;
   switch (m.type) {
+    case 'login':
     case 'hello':
     case 'bye':
     case 'ping':
@@ -75,7 +78,7 @@ export function parseMessage(data: unknown): PopoutMessage | null {
     case 'focus':
       return str(m.profile) && str(m.targetId) ? { type: 'focus', profile: m.profile, targetId: m.targetId } : null;
     case 'link':
-      return str(m.url) && WEB_URL.test(m.url) ? { type: 'link', url: m.url } : null;
+      return str(m.url) && WEB_URL.test(m.url) ? { type: 'link', url: m.url, profile: str(m.profile) ? m.profile : undefined } : null;
     case 'pick':
       return str(m.id) && str(m.text) ? { type: 'pick', id: m.id, text: m.text } : null;
     case 'dock':

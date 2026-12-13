@@ -2,4 +2,5 @@
 - 代理页签：主会话和委派隔离、移交与归还、权限、`tabs list/give/take/view`、弹窗归属、ACP/Codex 清理 → children.md
 - 浏览器进程托管与状态接管：服务端直管真实 Chrome 进程、`<dataDir>/chrome/<profileId>.json` 持久化、服务重启按 PID 与 `/json/version` 自动接管、`display`/`owner` 状态管理与空闲关闭 → native-chrome.md
 - CDP 中转与推流：按需推流 `cast_visible`、收帧即 ack、截屏缩放、在途命令、按页签调出窗口、浏览器卡片接管与继续、按页暂停、`cosyee_tabs`、会话上下文、原生 UI 接管、文件上传与清理、轮询观测、本机抓取 → native-chrome.md
-- 登录态保持与自动续期：`Preferences` 原子写 `restore_on_startup=1` 与关闭前清理非主窗口、`KeepLoginService` 后台标签定时续期/掉线判定/风控退避/去重通知与邮箱同步、`/api/browser/keep-login*` → keep-login.md
+- 登录态保持与自动续期：`Preferences` 原子写 `restore_on_startup=1`、按账号去重、登录 cookie 识别、到期前 10 分钟续期、keyed 定时任务与暂停同步、风控退避、一键登录（凭据候选、分步填写、主机白名单）、`/api/browser/keep-login*` → keep-login.md
+- 登录态面板：工具箱「登录态」、账号列表与倒计时、下次刷新原因、关联保险箱凭据、指定登录 cookie、`cosyee:login` 事件 → login-panel.md

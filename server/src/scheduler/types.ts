@@ -59,6 +59,7 @@ export interface JobBackoff {
 
 /** 任务执行函数收到的上下文 */
 export interface JobCtx {
+  manual?: boolean;
   /** 当前时间戳（ms），与调度器注入时钟一致 */
   now: () => number;
   /** 取消信号（超时或 shutdown 时触发 abort） */
@@ -73,6 +74,9 @@ export interface JobCtx {
 
 /** 注册到统一调度器的内部任务定义 */
 export interface InternalJob {
+  /** 手动触发入队前同步校验，允许路由直接返回冲突。 */
+  beforeManualRun?: () => void;
+  onPauseChange?: (paused: boolean) => void;
   /** 唯一任务 ID；使用 upsertKeyed 时作为 baseId，实际 ID 为 `${id}:${key}` */
   id: string;
   /** 归属模块标识，用于 disposeOwner(owner) 批量注销 */

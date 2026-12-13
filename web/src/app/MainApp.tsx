@@ -112,6 +112,7 @@ const MailPanel = lazyRetry(() => import('../ui/mail/MailPanel'), 'mail-panel');
 const AddressPanel = lazyRetry(() => import('../ui/address/AddressPanel'), 'address-panel');
 const VaultPanel = lazyRetry(() => import('../ui/vault/memo/VaultPanel').then((m) => ({ default: m.VaultPanel })), 'vault-panel');
 const TasksPanel = lazyRetry(() => import('../ui/tasks/TasksPanel'), 'tasks-panel');
+const LoginPanel = lazyRetry(() => import('../ui/login/LoginPanel'), 'login-panel');
 const DesignSystemPanel = lazyRetry(() => import('../ui/designSystem/DesignSystemPanel'), 'design-system-panel');
 import type { EntityTarget } from '../ui/preview/EntityPreview';
 const EntityPreview = lazyRetry(() => import('../ui/preview/EntityPreview').then((m) => ({ default: m.EntityPreview })), 'entity-preview');
@@ -515,9 +516,9 @@ export function MainApp() {
   const browserChRef = useRef<BroadcastChannel | null>(null);
   useVisibleInterval(() => setNow(Date.now()), 1000, popped);
   const openPopout = useCallback(
-    (link: string | null) => {
+    (link: string | null, profile?: string) => {
       if (!browserBridge) return;
-      browserBridge.open(popoutUrl(link)).catch((e: unknown) => console.warn('打开内置浏览器窗口失败', e));
+      browserBridge.open(popoutUrl(link, location.href, profile)).catch((e: unknown) => console.warn('打开内置浏览器窗口失败', e));
     },
     [browserBridge],
   );
@@ -542,6 +543,7 @@ export function MainApp() {
         setNow(t);
         setPopoutSeen(t);
       } else if (m.type === 'bye') setPopoutSeen(0);
+      else if (m.type === 'login') window.dispatchEvent(new CustomEvent('cosyee:login'));
       else if (m.type === 'pick') ch.postMessage({ type: 'ack', id: m.id, ok: insertPicked(m.text) });
       else if (m.type === 'dock') {
         ch.postMessage({ type: 'ack', id: m.id, ok: true });
@@ -573,16 +575,16 @@ export function MainApp() {
     };
     // 链接点击（ui/browser/links.ts）：preventDefault 表示收下了，链接就不再用默认方式打开
     const openLink = (e: Event) => {
-      const url = (e as CustomEvent<Partial<BrowserOpenDetail> | null>).detail?.url;
+      const { url, profile } = (e as CustomEvent<Partial<BrowserOpenDetail> | null>).detail ?? {};
       if (typeof url !== 'string') return;
       e.preventDefault();
       if (poppedRef.current) {
         // 窗口还开着：消息里的链接由它打开，原生层只把它切到前面；窗口其实已经关了就带着地址重新打开
-        browserChRef.current?.postMessage({ type: 'link', url });
-        openPopout(url);
+        browserChRef.current?.postMessage({ type: 'link', url, profile });
+        openPopout(url, profile);
         return;
       }
-      setBrowserLink((l) => ({ url, seq: (l?.seq ?? 0) + 1 }));
+      setBrowserLink((l) => ({ url, profile, seq: (l?.seq ?? 0) + 1 }));
       setBrowserOpen(true);
     };
     window.addEventListener('cosyee:browser', toggle);
@@ -632,6 +634,7 @@ export function MainApp() {
   const [mailLoaded, setMailLoaded] = useState(false);
   const mailWin = usePanelWindowChannel('mail', {
     onDock: () => {
+      closeOtherPanels('mail');
       setMailLoaded(true);
       setMailOpen(true);
     },
@@ -650,85 +653,71 @@ export function MainApp() {
   const { layout: toolLayout, placement: toolPlacement, setLayout: setToolLayout } = useToolboxLayout();
   const checkinDot = hasPendingAutoCheckin(checkinOverview);
 
+  const [loginOpen, setLoginOpen] = useState(false);
+  const [loginLoaded, setLoginLoaded] = useState(false);
+  const [loginTarget, setLoginTarget] = useState<{ id?: string; seq: number }>({ seq: 0 });
+  const closeOtherPanels = useCallback((except: Exclude<ToolboxToolId, 'browser'>) => {
+    setToolboxOpen(false);
+    if (except !== 'twofa') setTwoFaOpen(false);
+    if (except !== 'checkin') setCheckinOpen(false);
+    if (except !== 'mail') setMailOpen(false);
+    if (except !== 'address') setAddressOpen(false);
+    if (except !== 'vault') setVaultOpen(false);
+    if (except !== 'tasks') setTasksOpen(false);
+    if (except !== 'login') setLoginOpen(false);
+    if (except !== 'tailnet') setTailnetOpen(false);
+    if (except !== 'collab') setCollabOpen(false);
+    if (except !== 'speech') setSpeechUsageOpen(false);
+    if (except !== 'files') setFilesOpen(false);
+    if (except !== 'design') setDesignOpen(false);
+    if (except !== 'android') setAndroidOpen(false);
+  }, []);
+
+  const openLogin = useCallback((initialId?: string) => {
+    closeOtherPanels('login');
+    if (initialId) setLoginTarget((prev) => ({ id: initialId, seq: prev.seq + 1 }));
+    setLoginLoaded(true);
+    setLoginOpen(true);
+  }, [closeOtherPanels]);
+  const closeLogin = useCallback(() => setLoginOpen(false), []);
+  const toggleLogin = useCallback(() => {
+    if (loginOpen) closeLogin();
+    else openLogin();
+  }, [loginOpen, closeLogin, openLogin]);
+  const openLoginUrl = useCallback((url: string, profile: string) => {
+    if (openInPanel(url, profile)) closeLogin();
+  }, [closeLogin]);
+
   const toggleTwoFa = useCallback(() => {
     setTwoFaLoaded(true);
-    setTwoFaOpen((o) => {
-      const next = !o;
-      if (next) {
-        setToolboxOpen(false);
-        setAndroidOpen(false);
-        setCheckinOpen(false);
-        setMailOpen(false);
-        setAddressOpen(false);
-        setTasksOpen(false);
-        setVaultOpen(false);
-        setTailnetOpen(false);
-        setCollabOpen(false);
-        setFilesOpen(false);
-        setDesignOpen(false);
-      }
-      return next;
-    });
-  }, []);
+    if (!twoFaOpen) closeOtherPanels('twofa');
+    setTwoFaOpen((o) => !o);
+  }, [twoFaOpen, closeOtherPanels]);
   const closeTwoFa = useCallback(() => setTwoFaOpen(false), []);
 
   const toggleCheckin = useCallback(() => {
     setCheckinLoaded(true);
-    setCheckinOpen((o) => {
-      const next = !o;
-      if (next) {
-        setToolboxOpen(false);
-        setMailOpen(false);
-        setAddressOpen(false);
-        setTasksOpen(false);
-        setVaultOpen(false);
-        setAndroidOpen(false);
-        setTwoFaOpen(false);
-        setTailnetOpen(false);
-        setCollabOpen(false);
-        setFilesOpen(false);
-        setDesignOpen(false);
-      }
-      return next;
-    });
-  }, []);
+    if (!checkinOpen) closeOtherPanels('checkin');
+    setCheckinOpen((o) => !o);
+  }, [checkinOpen, closeOtherPanels]);
   const closeCheckin = useCallback(() => setCheckinOpen(false), []);
 
   const toggleMail = useCallback(() => {
     // 桌面端偏好为独立窗口（或独立窗口已开着）：直接打开/聚焦独立窗口，不渲染内嵌面板
     if (mailWin.hasBridge && (mailWin.poppedRef.current || getPopoutPref('mail'))) {
-      setToolboxOpen(false);
-      setMailOpen(false);
       mailWin.open();
       return;
     }
     setMailLoaded(true);
-    setMailOpen((o) => {
-      const next = !o;
-      if (next) {
-        setToolboxOpen(false);
-        setAndroidOpen(false);
-        setTwoFaOpen(false);
-        setCheckinOpen(false);
-        setAddressOpen(false);
-        setTasksOpen(false);
-        setVaultOpen(false);
-        setTailnetOpen(false);
-        setCollabOpen(false);
-        setSpeechUsageOpen(false);
-        setFilesOpen(false);
-        setDesignOpen(false);
-      }
-      return next;
-    });
-  }, [mailWin.hasBridge, mailWin.open, mailWin.poppedRef]);
+    if (!mailOpen) closeOtherPanels('mail');
+    setMailOpen((o) => !o);
+  }, [mailOpen, closeOtherPanels, mailWin.hasBridge, mailWin.open, mailWin.poppedRef]);
   const closeMail = useCallback(() => setMailOpen(false), []);
   /** 通知浮窗跳转：打开邮件面板并直接阅读这封，或打开定期整理 */
   const [mailTarget, setMailTarget] = useState<string | null>(null);
   const [mailDigestTarget, setMailDigestTarget] = useState<string | null>(null);
   const popOutMail = useCallback(() => {
     if (!mailWin.hasBridge) return;
-    setMailOpen(false);
     const query: Record<string, string> = {};
     if (mailDigestTarget) query.digest = mailDigestTarget;
     else if (mailTarget) query.message = mailTarget;
@@ -769,44 +758,17 @@ export function MainApp() {
 
   const toggleAddress = useCallback(() => {
     setAddressLoaded(true);
-    setAddressOpen((o) => {
-      const next = !o;
-      if (next) {
-        setToolboxOpen(false);
-        setAndroidOpen(false);
-        setTwoFaOpen(false);
-        setCheckinOpen(false);
-        setMailOpen(false);
-        setTasksOpen(false);
-        setVaultOpen(false);
-        setTailnetOpen(false);
-        setCollabOpen(false);
-        setSpeechUsageOpen(false);
-        setFilesOpen(false);
-        setDesignOpen(false);
-      }
-      return next;
-    });
-  }, []);
+    if (!addressOpen) closeOtherPanels('address');
+    setAddressOpen((o) => !o);
+  }, [addressOpen, closeOtherPanels]);
   const closeAddress = useCallback(() => setAddressOpen(false), []);
 
   const openVault = useCallback((opts: { focusItemId?: string; tab?: VaultTab } = {}) => {
     setVaultTarget(opts);
-    setTasksOpen(false);
     setVaultLoaded(true);
+    closeOtherPanels('vault');
     setVaultOpen(true);
-    setToolboxOpen(false);
-    setAndroidOpen(false);
-    setTwoFaOpen(false);
-    setCheckinOpen(false);
-    setMailOpen(false);
-    setAddressOpen(false);
-    setTailnetOpen(false);
-    setCollabOpen(false);
-    setSpeechUsageOpen(false);
-    setFilesOpen(false);
-    setDesignOpen(false);
-  }, []);
+  }, [closeOtherPanels]);
   const closeVault = useCallback(() => setVaultOpen(false), []);
   const toggleVault = useCallback(() => {
     if (vaultOpen) closeVault();
@@ -815,20 +777,9 @@ export function MainApp() {
 
   const openTasks = useCallback(() => {
     setTasksLoaded(true);
+    closeOtherPanels('tasks');
     setTasksOpen(true);
-    setVaultOpen(false);
-    setToolboxOpen(false);
-    setAndroidOpen(false);
-    setTwoFaOpen(false);
-    setCheckinOpen(false);
-    setMailOpen(false);
-    setAddressOpen(false);
-    setTailnetOpen(false);
-    setCollabOpen(false);
-    setSpeechUsageOpen(false);
-    setFilesOpen(false);
-    setDesignOpen(false);
-  }, []);
+  }, [closeOtherPanels]);
   const closeTasks = useCallback(() => setTasksOpen(false), []);
   const toggleTasks = useCallback(() => {
     if (tasksOpen) closeTasks();
@@ -837,23 +788,9 @@ export function MainApp() {
 
   const toggleTailnet = useCallback(() => {
     setTailnetLoaded(true);
-    setTailnetOpen((o) => {
-      const next = !o;
-      if (next) {
-        setToolboxOpen(false);
-        setAndroidOpen(false);
-        setTwoFaOpen(false);
-        setCheckinOpen(false);
-        setMailOpen(false);
-        setAddressOpen(false);
-        setTasksOpen(false);
-        setVaultOpen(false);
-        setFilesOpen(false);
-        setDesignOpen(false);
-      }
-      return next;
-    });
-  }, []);
+    if (!tailnetOpen) closeOtherPanels('tailnet');
+    setTailnetOpen((o) => !o);
+  }, [tailnetOpen, closeOtherPanels]);
   const closeTailnet = useCallback(() => setTailnetOpen(false), []);
   // 服务器下拉的远程连接图标在凭据没配好时转到这里：打开 Tailscale 面板并展开那台机器的远程连接卡片
   const [tailnetRemote, setTailnetRemote] = useState<{ nodeId: string; name: string; guide?: string } | null>(null);
@@ -861,39 +798,17 @@ export function MainApp() {
     (t: { nodeId: string; name: string; guide?: string }) => {
       setTailnetRemote({ ...t });
       setTailnetLoaded(true);
+      closeOtherPanels('tailnet');
       setTailnetOpen(true);
-      setToolboxOpen(false);
-      setAndroidOpen(false);
-      setTwoFaOpen(false);
-      setCheckinOpen(false);
-      setMailOpen(false);
-      setFilesOpen(false);
-      setDesignOpen(false);
     },
-    [],
+    [closeOtherPanels],
   );
 
   const toggleCollab = useCallback(() => {
     setCollabLoaded(true);
-    setCollabOpen((o) => {
-      const next = !o;
-      if (next) {
-        setToolboxOpen(false);
-        setAndroidOpen(false);
-        setTwoFaOpen(false);
-        setCheckinOpen(false);
-        setMailOpen(false);
-        setAddressOpen(false);
-        setTasksOpen(false);
-        setVaultOpen(false);
-        setTailnetOpen(false);
-        setSpeechUsageOpen(false);
-        setFilesOpen(false);
-        setDesignOpen(false);
-      }
-      return next;
-    });
-  }, []);
+    if (!collabOpen) closeOtherPanels('collab');
+    setCollabOpen((o) => !o);
+  }, [collabOpen, closeOtherPanels]);
   const closeCollab = useCallback(() => setCollabOpen(false), []);
 
   // 语音用量管理页（居中模态）；图标上的小红点 = 有云端额度已停用
@@ -902,36 +817,21 @@ export function MainApp() {
   const [speechUsageDot, setSpeechUsageDot] = useState(false);
   const toggleSpeechUsage = useCallback(() => {
     setSpeechUsageLoaded(true);
-    setSpeechUsageOpen((o) => {
-      const next = !o;
-      if (next) {
-        setToolboxOpen(false);
-        setAndroidOpen(false);
-        setTwoFaOpen(false);
-        setCheckinOpen(false);
-        setMailOpen(false);
-        setAddressOpen(false);
-        setTasksOpen(false);
-        setVaultOpen(false);
-        setTailnetOpen(false);
-        setCollabOpen(false);
-        setFilesOpen(false);
-        setDesignOpen(false);
-      }
-      return next;
-    });
-  }, []);
+    if (!speechUsageOpen) closeOtherPanels('speech');
+    setSpeechUsageOpen((o) => !o);
+  }, [speechUsageOpen, closeOtherPanels]);
   const closeSpeechUsage = useCallback(() => setSpeechUsageOpen(false), []);
   const onSpeechUsageView = useCallback((v: SpeechUsageView) => setSpeechUsageDot(v.anyStopped), []);
   // 右栏「语音」小节的「用量与计费」入口：只打开，不切换
   useEffect(() => {
     const openUsage = () => {
       setSpeechUsageLoaded(true);
+      closeOtherPanels('speech');
       setSpeechUsageOpen(true);
     };
     window.addEventListener('cosyee:speech-usage', openUsage);
     return () => window.removeEventListener('cosyee:speech-usage', openUsage);
-  }, []);
+  }, [closeOtherPanels]);
   // 桌面标题栏的「语音用量」按钮：切换面板；preventDefault 告诉标题栏这个页面认识该事件
   useEffect(() => {
     const onSpeech = (e: Event) => {
@@ -963,82 +863,28 @@ export function MainApp() {
 
   const toggleFiles = useCallback(() => {
     setFilesLoaded(true);
-    setFilesOpen((o) => {
-      const next = !o;
-      if (next) {
-        setToolboxOpen(false);
-        setAndroidOpen(false);
-        setTwoFaOpen(false);
-        setCheckinOpen(false);
-        setMailOpen(false);
-        setAddressOpen(false);
-        setTasksOpen(false);
-        setVaultOpen(false);
-        setTailnetOpen(false);
-        setCollabOpen(false);
-        setDesignOpen(false);
-      }
-      return next;
-    });
-  }, []);
+    if (!filesOpen) closeOtherPanels('files');
+    setFilesOpen((o) => !o);
+  }, [filesOpen, closeOtherPanels]);
   const closeFiles = useCallback(() => setFilesOpen(false), []);
   const openFiles = useCallback(() => {
     setFilesLoaded(true);
+    closeOtherPanels('files');
     setFilesOpen(true);
-    setToolboxOpen(false);
-    setAndroidOpen(false);
-    setTwoFaOpen(false);
-    setCheckinOpen(false);
-    setMailOpen(false);
-    setTailnetOpen(false);
-    setCollabOpen(false);
-    setDesignOpen(false);
-  }, []);
+  }, [closeOtherPanels]);
 
   const toggleDesign = useCallback(() => {
     setDesignLoaded(true);
-    setDesignOpen((o) => {
-      const next = !o;
-      if (next) {
-        setToolboxOpen(false);
-        setAndroidOpen(false);
-        setTwoFaOpen(false);
-        setCheckinOpen(false);
-        setMailOpen(false);
-        setAddressOpen(false);
-        setTasksOpen(false);
-        setVaultOpen(false);
-        setTailnetOpen(false);
-        setCollabOpen(false);
-        setSpeechUsageOpen(false);
-        setFilesOpen(false);
-      }
-      return next;
-    });
-  }, []);
+    if (!designOpen) closeOtherPanels('design');
+    setDesignOpen((o) => !o);
+  }, [designOpen, closeOtherPanels]);
   const closeDesign = useCallback(() => setDesignOpen(false), []);
 
   const toggleAndroid = useCallback(() => {
     setAndroidLoaded(true);
-    setAndroidOpen((o) => {
-      const next = !o;
-      if (next) {
-        setToolboxOpen(false);
-        setTwoFaOpen(false);
-        setCheckinOpen(false);
-        setMailOpen(false);
-        setAddressOpen(false);
-        setTasksOpen(false);
-        setVaultOpen(false);
-        setTailnetOpen(false);
-        setCollabOpen(false);
-        setSpeechUsageOpen(false);
-        setFilesOpen(false);
-        setDesignOpen(false);
-      }
-      return next;
-    });
-  }, []);
+    if (!androidOpen) closeOtherPanels('android');
+    setAndroidOpen((o) => !o);
+  }, [androidOpen, closeOtherPanels]);
   const closeAndroid = useCallback(() => setAndroidOpen(false), []);
 
   const toggleToolbox = useCallback(() => {
@@ -1074,9 +920,11 @@ export function MainApp() {
         toggleVault();
       } else if (id === 'tasks') {
         toggleTasks();
+      } else if (id === 'login') {
+        toggleLogin();
       }
     },
-    [toggleTwoFa, toggleCheckin, toggleTailnet, toggleSpeechUsage, toggleFiles, toggleDesign, toggleCollab, toggleAndroid, toggleMail, toggleAddress, toggleVault, toggleTasks],
+    [toggleTwoFa, toggleCheckin, toggleTailnet, toggleSpeechUsage, toggleFiles, toggleDesign, toggleCollab, toggleAndroid, toggleMail, toggleAddress, toggleVault, toggleTasks, toggleLogin],
   );
 
   // 启动空闲后静默拉一次签到缓存状态，用于顶栏 / 工具箱上的未签警告点（不占首屏关键路径）
@@ -1122,9 +970,9 @@ export function MainApp() {
   }, [serverAnchor]);
   useEffect(() => {
     if (toolboxOpen || twoFaOpen || checkinOpen || tailnetOpen || collabOpen ||
-        filesOpen || designOpen || androidOpen || speechUsageOpen || mailOpen || addressOpen || vaultOpen || tasksOpen) closeServers();
+        filesOpen || designOpen || androidOpen || speechUsageOpen || mailOpen || addressOpen || vaultOpen || tasksOpen || loginOpen) closeServers();
   }, [toolboxOpen, twoFaOpen, checkinOpen, tailnetOpen, collabOpen, filesOpen,
-      designOpen, androidOpen, speechUsageOpen, mailOpen, addressOpen, vaultOpen, tasksOpen, closeServers]);
+      designOpen, androidOpen, speechUsageOpen, mailOpen, addressOpen, vaultOpen, tasksOpen, loginOpen, closeServers]);
   const [hasTitlebar, setHasTitlebar] = useState(() => hasCosyeeTitlebar());
   // 工作台 / 管家：标题栏（或浏览器顶栏）派发 cosyee:mode，这里统一切换并回报 cosyee:mode-state
   const [mode, setMode] = useState<AppMode>(readMode);
@@ -1170,6 +1018,8 @@ export function MainApp() {
     window.addEventListener('cosyee:mail', toggleMail);
     window.addEventListener('cosyee:address', toggleAddress);
     window.addEventListener('cosyee:vault', toggleVault);
+    const onLogin = (e: Event) => openLogin((e as CustomEvent<{ id?: string }>).detail?.id);
+    window.addEventListener('cosyee:login', onLogin);
     window.addEventListener('cosyee:tasks', toggleTasks);
     window.addEventListener('cosyee:toolbox', toggleToolbox);
     const stopCompat = installTitlebarTwoFaCompat(setHasTitlebar, () => twoFaOpenRef.current);
@@ -1184,11 +1034,12 @@ export function MainApp() {
       window.removeEventListener('cosyee:mail', toggleMail);
       window.removeEventListener('cosyee:address', toggleAddress);
       window.removeEventListener('cosyee:vault', toggleVault);
+      window.removeEventListener('cosyee:login', onLogin);
       window.removeEventListener('cosyee:tasks', toggleTasks);
       window.removeEventListener('cosyee:toolbox', toggleToolbox);
       stopCompat();
     };
-  }, [toggleTwoFa, toggleCheckin, toggleTailnet, toggleFiles, toggleDesign, toggleCollab, toggleAndroid, toggleMail, toggleAddress, toggleVault, toggleTasks, toggleToolbox]);
+  }, [toggleTwoFa, toggleCheckin, toggleTailnet, toggleFiles, toggleDesign, toggleCollab, toggleAndroid, toggleMail, toggleAddress, toggleVault, toggleTasks, openLogin, toggleToolbox]);
   useEffect(() => {
     syncInjectedTitlebarState(twoFaOpen);
     window.dispatchEvent(new CustomEvent('cosyee:2fa-state', { detail: { open: twoFaOpen } }));
@@ -1221,6 +1072,9 @@ export function MainApp() {
     window.dispatchEvent(new CustomEvent('cosyee:tasks-state', { detail: { open: tasksOpen } }));
   }, [tasksOpen]);
   useEffect(() => {
+    window.dispatchEvent(new CustomEvent('cosyee:login-state', { detail: { open: loginOpen } }));
+  }, [loginOpen]);
+  useEffect(() => {
     window.dispatchEvent(new CustomEvent('cosyee:android-state', { detail: { open: androidOpen } }));
   }, [androidOpen]);
   const clientToolbox = useClientToolbox({
@@ -1240,6 +1094,7 @@ export function MainApp() {
       address: addressOpen,
       vault: vaultOpen,
       tasks: tasksOpen,
+      login: loginOpen,
     },
     checkinDot,
     speechDot: speechUsageDot,
@@ -3995,6 +3850,20 @@ export function MainApp() {
                   <Icon name="schedule" size={18} />
                 </button>
               ),
+              login: (
+                <button
+                  key="login"
+                  type="button"
+                  className="cz-shell__expand"
+                  onClick={toggleLogin}
+                  title="登录态"
+                  aria-label="登录态"
+                  aria-haspopup="dialog"
+                  aria-pressed={loginOpen}
+                >
+                  <Icon name="key" size={18} />
+                </button>
+              ),
           };
           return (
             <>
@@ -4236,7 +4105,7 @@ export function MainApp() {
           speechDot={speechUsageDot}
           onSelectTool={handleSelectToolboxTool}
           checkinDot={checkinDot}
-          activeTool={vaultOpen ? 'vault' : tasksOpen ? 'tasks' : addressOpen ? 'address' : mailShown ? 'mail' : androidOpen ? 'android' : collabOpen ? 'collab' : designOpen ? 'design' : filesOpen ? 'files' : speechUsageOpen ? 'speech' : tailnetOpen ? 'tailnet' : checkinOpen ? 'checkin' : twoFaOpen ? 'twofa' : browserShown ? 'browser' : null}
+          activeTool={vaultOpen ? 'vault' : tasksOpen ? 'tasks' : loginOpen ? 'login' : addressOpen ? 'address' : mailShown ? 'mail' : androidOpen ? 'android' : collabOpen ? 'collab' : designOpen ? 'design' : filesOpen ? 'files' : speechUsageOpen ? 'speech' : tailnetOpen ? 'tailnet' : checkinOpen ? 'checkin' : twoFaOpen ? 'twofa' : browserShown ? 'browser' : null}
         />
       )}
       {twoFaLoaded && (
@@ -4309,6 +4178,11 @@ export function MainApp() {
       {tasksLoaded && (
         <Suspense fallback={null}>
           <TasksPanel open={tasksOpen} onClose={closeTasks} sessions={taskSessions} onOpenSession={jumpToSession} />
+        </Suspense>
+      )}
+      {loginLoaded && (
+        <Suspense fallback={null}>
+          <LoginPanel key={loginTarget.seq} open={loginOpen} onClose={closeLogin} initialId={loginTarget.id} onOpenUrl={openLoginUrl} />
         </Suspense>
       )}
       {designLoaded && (

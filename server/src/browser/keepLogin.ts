@@ -12,6 +12,7 @@ import type {
   KeepLoginResult,
   KeepLoginSource,
 } from '@cosyee/shared';
+import { ScheduleError } from '../scheduler/spec.js';
 import { scheduler } from '../scheduler/index.js';
 import { HttpError } from '../workspaces.js';
 import { detectRisk } from '../video/risk.js';
@@ -19,12 +20,21 @@ import { withBackgroundTab } from './cdpTab.js';
 import { isHeadlessHost as defaultIsHeadlessHost } from './chrome.js';
 import type { BrowserCookie } from './manager.js';
 
-const KEEP_LOGIN_JOB = 'browser.keepLogin.scan';
-const SCAN_INTERVAL_MS = 5 * 60_000;
+import { computeNextRefreshAt, expiryRefreshAt, extractAccountFromTitle, hostMatches, pickLoginCookie, renewalResult, siteLabelFor } from './keepLoginCookies.js';
+import type { LoginPlan } from './keepLoginFlow.js';
+import type { KeepLoginLoginResult } from '@cosyee/shared';
+
+export { hostMatches };
+const KEEP_LOGIN_JOB = 'browser.keepLogin.refresh';
+const jobId = (id: string) => KEEP_LOGIN_JOB + ':' + id;
+
+export class KeepLoginConflict extends HttpError {
+  constructor(readonly code: string, message: string) { super(409, message); }
+}
+
 const DEFAULT_INTERVAL_HOURS = 24;
 const MIN_INTERVAL_HOURS = 1;
 const MAX_INTERVAL_HOURS = 24 * 30;
-const JITTER_MAX_MS = 2 * 60 * 60_000;
 const TAB_TIMEOUT_MS = 45_000;
 const TAB_DWELL_MS: [number, number] = [2_000, 4_000];
 const RISK_BACKOFF_HOURS = [6, 24, 72] as const;
@@ -67,6 +77,7 @@ export interface KeepLoginSessionLike {
   isUserControl(): boolean;
   displayState(): BrowserDisplay;
   cdpUrl(): Promise<string>;
+  runLoginFlow?(url: string, plan: LoginPlan, signal: AbortSignal): Promise<KeepLoginLoginResult>;
   cookies(): Promise<BrowserCookie[]>;
 }
 
@@ -74,7 +85,7 @@ export interface KeepLoginOptions {
   /** 持久化文件路径（<dataHome>/browser/keep-login.json） */
   file: string;
   getSession: (profile: string) => KeepLoginSessionLike;
-  /** 状态从非 logged_out 变为 logged_out 时触发（同一次掉线只触发一次） */
+  /** 掉线或续期未生效时发出一次 browser.login 提醒 */
   onLoggedOut?: (item: KeepLoginItem) => void;
   /** 任何条目或检查结果变化时触发 */
   onChanged?: () => void;
@@ -88,20 +99,12 @@ export interface KeepLoginOptions {
   random?: () => number;
   platform?: NodeJS.Platform;
   isHeadlessHost?: () => boolean;
-  scanIntervalMs?: number;
+  scheduler?: Pick<typeof scheduler, 'upsertKeyed' | 'pause' | 'resume' | 'unregister' | 'reschedule'>;
 }
 
 interface StoredKeepLoginItem extends KeepLoginItem {
   /** 连续命中风控次数（ok 后清零），用于 6h / 24h / 72h 退避 */
   riskStreak?: number;
-}
-
-/** 域名匹配：host 等于 domain 或是其子域名 */
-export function hostMatches(host: string, domain: string): boolean {
-  const h = host.trim().toLowerCase().replace(/^\.+|\.+$/g, '');
-  const d = domain.trim().toLowerCase().replace(/^\.+|\.+$/g, '');
-  if (!h || !d) return false;
-  return h === d || h.endsWith(`.${d}`);
 }
 
 export function extractHost(rawUrl: string): string {
@@ -120,6 +123,7 @@ export function evaluateKeepLoginPage(snap: PageCheckSnapshot, target: EvaluateT
   const status = snap.status;
 
   // 1. 明确的限流 / 拒绝状态码直接判风控
+  if (status === 412) return { result: 'risk', reason: 'HTTP 412 触发平台风控拦截' };
   if (status === 429) return { result: 'risk', reason: 'HTTP 429 请求过于频繁' };
   if (status === 403) return { result: 'risk', reason: 'HTTP 403 访问被拒绝' };
 
@@ -164,37 +168,35 @@ export function evaluateKeepLoginPage(snap: PageCheckSnapshot, target: EvaluateT
   return { result: 'ok' };
 }
 
-/** 计算下次检查时间：now + intervalHours + [0, 2h) 随机抖动 */
-export function computeNextDueAt(now: number, intervalHours: number, random: () => number = Math.random): number {
-  const r = Math.min(Math.max(random(), 0), 1);
-  return now + Math.round(intervalHours * 3_600_000 + r * JITTER_MAX_MS);
-}
-
 /** 计算风控退避时长（小时）：6h / 24h / 72h 递增 */
 export function riskBackoffHours(streak: number): number {
   const idx = Math.max(0, Math.min(streak - 1, RISK_BACKOFF_HOURS.length - 1));
   return RISK_BACKOFF_HOURS[idx]!;
 }
 
-/** 从该域未过期持久 cookie 中取最早过期的时间戳（ms）；只读域名与过期时间，绝不保留 cookie 值 */
-export function earliestCookieExpiryMs(
-  cookies: readonly Pick<BrowserCookie, 'domain' | 'expires'>[],
-  expectHost: string,
-  nowMs: number,
-): number | undefined {
-  const host = expectHost.trim().toLowerCase();
-  if (!host) return undefined;
-  const nowSec = nowMs / 1000;
-  let earliestSec = Infinity;
-  for (const c of cookies) {
-    if (typeof c.expires !== 'number' || !Number.isFinite(c.expires) || c.expires <= nowSec) continue;
-    const d = (c.domain || '').trim().toLowerCase().replace(/^\./, '');
-    if (!d) continue;
-    if (host === d || host.endsWith(`.${d}`)) {
-      if (c.expires < earliestSec) earliestSec = c.expires;
-    }
+function sameKey(a: KeepLoginItem, b: KeepLoginItem) {
+  return a.profile === b.profile && a.expectHost === b.expectHost && a.account?.toLowerCase() === b.account?.toLowerCase();
+}
+
+function selectCookie(item: StoredKeepLoginItem, now: number) {
+  const pick = pickLoginCookie(item.cookies ?? [], item.expectHost, item.loginCookie, now);
+  item.detectedCookie = item.loginCookie ? undefined : pick.name;
+  item.expiryKind = pick.kind;
+  item.cookieExpiresAt = pick.expiresAt;
+}
+
+function mergeLinks(item: StoredKeepLoginItem, other: StoredKeepLoginItem) {
+  if (other.mailAccountId) {
+    item.mailAccountId = other.mailAccountId;
+    item.source = 'mail';
   }
-  return Number.isFinite(earliestSec) ? Math.round(earliestSec * 1000) : undefined;
+  item.loginCookie ??= other.loginCookie;
+  item.vaultItemId ??= other.vaultItemId;
+  item.otpItemId ??= other.otpItemId;
+  item.enabled &&= other.enabled;
+  item.backoffUntil = Math.max(item.backoffUntil ?? 0, other.backoffUntil ?? 0) || undefined;
+  item.lastRefreshAt = Math.max(item.lastRefreshAt ?? 0, other.lastRefreshAt ?? 0) || undefined;
+  item.riskStreak = Math.max(item.riskStreak ?? 0, other.riskStreak ?? 0) || undefined;
 }
 
 function normalizeUrl(raw: unknown): { url: string; host: string } {
@@ -266,9 +268,9 @@ export class KeepLoginService {
   private readonly opts: KeepLoginOptions;
   private items: StoredKeepLoginItem[] = [];
   private started = false;
-  private stopped = false;
+  private loggingIn = false;
   private checkChain: Promise<void> = Promise.resolve();
-  private tickRunning = false;
+  private get engine() { return this.opts.scheduler ?? scheduler; }
 
   constructor(opts: KeepLoginOptions) {
     this.opts = opts;
@@ -347,7 +349,23 @@ export class KeepLoginService {
             ? { riskStreak: Math.floor(e.riskStreak) }
             : {}),
         };
-        valid.push(item);
+        item.siteLabel = siteLabelFor(host);
+        for (const key of ['account', 'loginCookie', 'detectedCookie', 'vaultItemId', 'otpItemId'] as const) {
+          if (typeof e[key] === 'string' && e[key].trim()) item[key] = e[key].trim();
+        }
+        if (!item.account && source === 'mail') item.account = extractAccountFromTitle(item.name);
+        if (e.expiryKind === 'cookie' || e.expiryKind === 'session') item.expiryKind = e.expiryKind;
+        if (e.renewState === 'extended' || e.renewState === 'unchanged') item.renewState = e.renewState;
+        if (typeof e.deferredSince === 'number') item.deferredSince = e.deferredSince;
+        item.lastRefreshAt = typeof e.lastRefreshAt === 'number' ? e.lastRefreshAt : item.lastCheckAt;
+        if (Array.isArray(e.cookies)) {
+          item.cookies = e.cookies.filter(c => typeof c?.name === 'string' && typeof c.domain === 'string'
+            && (c.expiresAt === null || Number.isFinite(c.expiresAt)) && typeof c.httpOnly === 'boolean')
+            .slice(0, 50).map(({ name, domain, expiresAt, httpOnly }) => ({ name, domain, expiresAt, httpOnly }));
+        }
+        const duplicate = valid.find(i => sameKey(i, item));
+        if (duplicate) mergeLinks(duplicate, item);
+        else valid.push(item);
       }
       this.items = valid;
     } catch (e) {
@@ -385,145 +403,172 @@ export class KeepLoginService {
   upsert(input: KeepLoginInput): KeepLoginItem {
     if (!input || typeof input !== 'object') throw new HttpError(400, '请求体不合法');
     const { url, host } = normalizeUrl(input.url);
-    const profile = typeof input.profile === 'string' && input.profile.trim() ? input.profile.trim() : 'default';
-    const expectHost =
-      typeof input.expectHost === 'string' && input.expectHost.trim()
-        ? input.expectHost.trim().toLowerCase().replace(/^\.+|\.+$/g, '')
-        : host;
-    const name = typeof input.name === 'string' && input.name.trim() ? input.name.trim() : expectHost;
-    const logoutHosts = input.logoutHosts !== undefined ? normalizeHostList(input.logoutHosts) : undefined;
-    const source: KeepLoginSource = input.source === 'mail' ? 'mail' : 'manual';
-
-    const existing = input.id ? this.items.find((i) => i.id === input.id) : undefined;
-    if (existing) {
-      existing.profile = profile;
-      existing.name = name;
-      existing.url = url;
-      existing.expectHost = expectHost;
-      if (logoutHosts !== undefined) existing.logoutHosts = logoutHosts;
-      existing.intervalHours = normalizeIntervalHours(input.intervalHours, existing.intervalHours);
-      if (typeof input.enabled === 'boolean') existing.enabled = input.enabled;
-      if (input.source !== undefined) existing.source = source;
-      if (input.mailAccountId !== undefined) {
-        if (input.mailAccountId) existing.mailAccountId = input.mailAccountId;
-        else delete existing.mailAccountId;
-      }
-      this.save();
-      this.emitChanged();
-      return stripInternal(existing);
-    }
-
+    const id = typeof input.id === 'string' ? input.id.trim() : '';
+    const byId = this.items.find(i => i.id === id);
+    const profile = typeof input.profile === 'string' && input.profile.trim() ? input.profile.trim() : byId?.profile ?? 'default';
+    const expectHost = normalizeHostList([input.expectHost])[0] ?? (byId?.url === url ? byId.expectHost : host);
+    const account = typeof input.account === 'string' ? input.account.trim() || undefined : byId?.account;
+    const existing = byId ?? this.items.find(i => i.profile === profile && i.expectHost === expectHost
+      && i.account?.toLowerCase() === account?.toLowerCase());
     const item: StoredKeepLoginItem = {
-      id: input.id && input.id.trim() ? input.id.trim() : `kl_${crypto.randomBytes(6).toString('hex')}`,
-      profile,
-      name,
-      url,
-      expectHost,
-      logoutHosts: logoutHosts ?? [],
-      intervalHours: normalizeIntervalHours(input.intervalHours, DEFAULT_INTERVAL_HOURS),
-      enabled: typeof input.enabled === 'boolean' ? input.enabled : true,
-      source,
-      ...(input.mailAccountId ? { mailAccountId: input.mailAccountId } : {}),
+      ...existing,
+      id: existing?.id ?? (id || 'kl_' + crypto.randomBytes(6).toString('hex')),
+      profile, url, expectHost, account, siteLabel: siteLabelFor(expectHost),
+      name: typeof input.name === 'string' && input.name.trim() ? input.name.trim() : existing?.name ?? expectHost,
+      logoutHosts: input.logoutHosts === undefined ? existing?.logoutHosts ?? [] : normalizeHostList(input.logoutHosts),
+      intervalHours: normalizeIntervalHours(input.intervalHours, existing?.intervalHours),
+      enabled: typeof input.enabled === 'boolean' ? input.enabled : existing?.enabled ?? true,
+      source: input.source === 'mail' ? 'mail' : existing?.source ?? 'manual',
+      mailAccountId: typeof input.mailAccountId === 'string' && input.mailAccountId || existing?.mailAccountId,
     };
-    this.items.push(item);
+    if (existing && !sameKey(item, existing)) {
+      delete item.cookies;
+      delete item.vaultItemId;
+      delete item.otpItemId;
+      delete item.loginCookie;
+      delete item.renewState;
+      delete item.notifiedAt;
+      delete item.lastResult;
+      delete item.title;
+      delete item.finalUrl;
+      delete item.error;
+      delete item.nextDueAt;
+      selectCookie(item, this.now());
+    }
+    if (existing) this.items[this.items.indexOf(existing)] = item;
+    else this.items.push(item);
+    this.mergeDuplicate(item);
+    for (const key of ['loginCookie', 'vaultItemId', 'otpItemId'] as const) {
+      if (typeof input[key] === 'string') item[key] = input[key].trim() || undefined;
+    }
+    if (item.loginCookie !== existing?.loginCookie) {
+      if (item.renewState === 'unchanged') {
+        delete item.notifiedAt;
+        if (item.error === '续期未生效') delete item.error;
+      }
+      delete item.renewState;
+      selectCookie(item, this.now());
+    }
+    if (item.lastCheckAt !== undefined && (item.loginCookie !== existing?.loginCookie || existing?.intervalHours !== item.intervalHours)) {
+      item.nextDueAt = this.next(item);
+    }
+    this.register(item, typeof input.enabled === 'boolean');
     this.save();
     this.emitChanged();
     return stripInternal(item);
   }
 
+  private mergeDuplicate(item: StoredKeepLoginItem) {
+    const other = this.items.find(i => i !== item && sameKey(i, item));
+    if (!other) return;
+    mergeLinks(item, other);
+    this.items.splice(this.items.indexOf(other), 1);
+    if (this.started) this.engine.unregister(jobId(other.id));
+  }
+
   remove(id: string): boolean {
     if (typeof id !== 'string' || !id.trim()) throw new HttpError(400, '缺少 id');
-    const idx = this.items.findIndex((i) => i.id === id);
+    const idx = this.items.findIndex(i => i.id === id);
     if (idx < 0) return false;
     this.items.splice(idx, 1);
+    if (this.started) this.engine.unregister(jobId(id));
     this.save();
     this.emitChanged();
     return true;
   }
 
-  /** 从邮箱账号列表同步 source:'mail' 条目（profile 用默认身份） */
   syncFromMail(accounts: readonly KeepLoginMailSyncAccount[]): void {
-    const activeIds = new Set<string>();
-    let changed = false;
-
+    const active = new Set<string>();
     for (const acc of accounts) {
-      if (!acc || !acc.id) continue;
-      const rawUrl = typeof acc.webLoginUrl === 'string' ? acc.webLoginUrl.trim() : '';
-      if (!acc.keepLogin || !rawUrl) continue;
-      let normalized: { url: string; host: string };
-      try {
-        normalized = normalizeUrl(rawUrl);
-      } catch {
-        continue;
-      }
-      activeIds.add(acc.id);
-      const existing = this.items.find((i) => i.source === 'mail' && i.mailAccountId === acc.id);
-      const displayName = acc.email?.trim() || normalized.host;
-      if (existing) {
-        if (
-          existing.name !== displayName ||
-          existing.url !== normalized.url ||
-          existing.expectHost !== normalized.host ||
-          !existing.enabled ||
-          existing.profile !== 'default'
-        ) {
-          existing.name = displayName;
-          existing.url = normalized.url;
-          existing.expectHost = normalized.host;
-          existing.enabled = true;
-          existing.profile = 'default';
-          changed = true;
-        }
-      } else {
-        this.items.push({
-          id: `mail_${acc.id}`,
-          profile: 'default',
-          name: displayName,
-          url: normalized.url,
-          expectHost: normalized.host,
-          logoutHosts: [],
-          intervalHours: DEFAULT_INTERVAL_HOURS,
-          enabled: true,
-          source: 'mail',
-          mailAccountId: acc.id,
-        });
-        changed = true;
-      }
+      if (!acc?.id || !acc.keepLogin || !acc.webLoginUrl) continue;
+      let normalized;
+      try { normalized = normalizeUrl(acc.webLoginUrl); } catch { continue; }
+      active.add(acc.id);
+      const existing = this.items.find(i => i.source === 'mail' && i.mailAccountId === acc.id);
+      const account = acc.email?.trim() || '';
+      const name = account || normalized.host;
+      if (existing && existing.url === normalized.url && existing.name === name && existing.profile === 'default'
+        && existing.expectHost === normalized.host && existing.account === (account || undefined)) continue;
+      this.upsert({ id: existing?.id ?? 'mail_' + acc.id, profile: 'default', source: 'mail', account, name,
+        mailAccountId: acc.id, url: normalized.url, expectHost: normalized.host });
     }
-
-    const beforeLen = this.items.length;
-    this.items = this.items.filter((i) => i.source !== 'mail' || (i.mailAccountId !== undefined && activeIds.has(i.mailAccountId)));
-    if (this.items.length !== beforeLen) changed = true;
-
-    if (changed) {
-      this.save();
-      this.emitChanged();
+    for (const item of [...this.items]) {
+      if (item.source === 'mail' && !active.has(item.mailAccountId ?? '')) this.remove(item.id);
     }
   }
 
-  /** 启动 5 分钟定时扫描 */
   start(): void {
     if (this.started) return;
     this.started = true;
-    this.stopped = false;
-    scheduler.register({
-      id: KEEP_LOGIN_JOB,
-      owner: 'browser.keepLogin',
-      title: '扫描到期的登录态续期',
-      group: 'browser',
-      lane: 'network',
-      cost: 'medium',
-      schedule: { kind: 'interval', everyMs: this.opts.scanIntervalMs ?? SCAN_INTERVAL_MS },
-      run: async () => { await this.runDueOnce(); },
-    });
+    for (const item of this.items) this.register(item);
   }
 
-  /** 停止定时扫描 */
   stop(): void {
-    this.stopped = true;
     if (!this.started) return;
     this.started = false;
-    scheduler.unregister(KEEP_LOGIN_JOB);
+    for (const item of this.items) this.engine.unregister(jobId(item.id));
+  }
+
+  private next(item: StoredKeepLoginItem) {
+    return computeNextRefreshAt(item, this.now(), () => this.random());
+  }
+
+  private schedule(item: StoredKeepLoginItem) {
+    return { kind: 'nextAt' as const, nextAt: () => item.nextDueAt ?? null };
+  }
+
+  private register(item: StoredKeepLoginItem, explicit = false) {
+    if (!this.started) return;
+    const now = this.now();
+    item.nextDueAt = Math.max(item.nextDueAt ?? now + Math.round((1 + this.random() * 4) * 60_000),
+      item.backoffUntil ?? 0, (item.lastRefreshAt ?? -Infinity) + 1_800_000);
+    const id = this.engine.upsertKeyed({
+      id: KEEP_LOGIN_JOB, owner: 'browser.keepLogin',
+      title: '登录态续期：' + (item.account ? item.siteLabel + ' · ' + item.account : item.name),
+      group: 'browser', lane: 'network', cost: 'medium', overlap: 'skip', timeoutMs: 90_000,
+      schedule: this.schedule(item), initialAt: item.nextDueAt,
+      onPauseChange: paused => {
+        item.enabled = !paused;
+        this.save();
+        this.emitChanged();
+      },
+      beforeManualRun: () => {
+        try { this.assertAvailable(item); }
+        catch (e) {
+          if (e instanceof KeepLoginConflict) throw new ScheduleError(e.status, e.code, e.message);
+          throw e;
+        }
+      },
+      run: ctx => this.enqueue(async () => {
+        if (ctx.signal.aborted || !this.started || !this.items.includes(item)) return;
+        const now = this.now();
+        if (ctx.manual) this.assertAvailable(item);
+        else if (!item.enabled || (item.nextDueAt ?? 0) > now) {
+          ctx.skip('已暂停或尚未到期');
+          ctx.setNextAt(item.nextDueAt ?? null);
+          return;
+        }
+        if (!this.canRunBackgroundScan()) {
+          item.nextDueAt = now + 1_800_000;
+          ctx.skip('当前主机不支持后台访问');
+        } else {
+          const session = this.opts.getSession(item.profile);
+          if (session.isUserControl() || session.displayState() === 'front') {
+            const first = item.deferredSince === undefined;
+            item.deferredSince ??= now;
+            item.nextDueAt = now + 60_000;
+            if (first) { this.save(); this.emitChanged(); }
+            ctx.skip('用户正在操作');
+          } else {
+            await this.runSingleCheck(item, session, !!ctx.manual);
+          }
+        }
+        ctx.setNextAt(item.nextDueAt ?? null);
+      }),
+    }, item.id);
+    if (!item.enabled) this.engine.pause(id);
+    else if (explicit) this.engine.resume(id);
+    this.engine.reschedule(id, this.schedule(item));
   }
 
   /** 串行化单次检查，确保同一时刻只跑一个 */
@@ -533,72 +578,85 @@ export class KeepLoginService {
     return next;
   }
 
-  /** 立即检查指定条目（忽略 nextDueAt / backoffUntil / enabled） */
-  async checkNow(id: string): Promise<KeepLoginItem> {
+  get(id: string) {
     if (typeof id !== 'string' || !id.trim()) throw new HttpError(400, '缺少 id');
-    const found = this.items.find((i) => i.id === id);
-    if (!found) throw new HttpError(404, '未找到该保持登录条目');
+    const item = this.items.find(i => i.id === id);
+    if (!item) throw new HttpError(404, '未找到该保持登录条目');
+    return item;
+  }
+
+  private assertAvailable(item: StoredKeepLoginItem, login = false) {
+    if (item.backoffUntil && item.backoffUntil > this.now()) {
+      throw new KeepLoginConflict('risk_backoff', '风控退避至 ' + new Date(item.backoffUntil).toISOString());
+    }
+    const session = this.opts.getSession(item.profile);
+    if (session.isUserControl() || (!login && session.displayState() === 'front')) {
+      throw new KeepLoginConflict('browser_busy', '用户正在操作内置浏览器');
+    }
+    return session;
+  }
+
+  async checkNow(id: string): Promise<KeepLoginItem> {
+    this.assertAvailable(this.get(id));
     return this.enqueue(async () => {
-      const item = this.items.find((i) => i.id === id);
-      if (!item) throw new HttpError(404, '未找到该保持登录条目');
-      const session = this.opts.getSession(item.profile);
-      if (session.isUserControl()) {
-        throw new HttpError(409, '用户正在操作内置浏览器，请先点「交还」后再检查');
-      }
-      await this.runSingleCheck(item, session);
+      const item = this.get(id);
+      await this.runSingleCheck(item, this.assertAvailable(item), true);
+      this.reschedule(item);
       return stripInternal(item);
     });
   }
 
-  /** 扫描并执行当前到期的条目（条件不满足时跳过、不写 lastCheckAt） */
-  async runDueOnce(): Promise<number> {
-    if (this.stopped || this.tickRunning) return 0;
-    if (!this.canRunBackgroundScan()) return 0;
-    this.tickRunning = true;
-    let checked = 0;
+  private reschedule(item: StoredKeepLoginItem) {
+    if (this.started && this.items.includes(item)) this.engine.reschedule(jobId(item.id), this.schedule(item));
+  }
+
+  async login(id: string, resolve: (item: KeepLoginItem) => Promise<LoginPlan | null>): Promise<KeepLoginLoginResult> {
+    if (this.loggingIn) throw new KeepLoginConflict('login_busy', '已有一键登录正在进行');
+    const item = this.get(id);
+    this.assertAvailable(item, true);
+    this.loggingIn = true;
     try {
-      const dueIds = this.collectDueIds();
-      for (const id of dueIds) {
-        if (this.stopped) break;
-        const ran = await this.enqueue(async () => {
-          if (this.stopped) return false;
-          const item = this.items.find((i) => i.id === id);
-          if (!item || !item.enabled) return false;
-          const now = this.now();
-          if (item.backoffUntil && item.backoffUntil > now) return false;
-          if (item.nextDueAt && item.nextDueAt > now) return false;
-
-          const session = this.opts.getSession(item.profile);
-          if (session.isUserControl() || session.displayState() === 'front') {
-            return false;
+      return await this.enqueue(async () => {
+        const session = this.assertAvailable(item, true);
+        if (!session.runLoginFlow || !this.items.includes(item)) return { ok: false, step: 'open', message: '无法启动登录' };
+        let result: KeepLoginLoginResult;
+        try {
+          const plan = await resolve(stripInternal(item));
+          if (!plan || !this.items.includes(item)) return { ok: false, step: 'credentials', message: '请检查关联凭据' };
+          result = await session.runLoginFlow(item.url, plan, AbortSignal.timeout(90_000));
+        } catch {
+          return { ok: false, step: 'login', message: '登录中断，请在浏览器中手动完成' };
+        }
+        if (this.items.includes(item)) {
+          if (result.ok) await this.runSingleCheck(item, session, true);
+          else if (result.step === 'risk') {
+            this.applyRisk(item, this.now(), result.message);
+            this.save();
+            this.emitChanged();
           }
-          await this.runSingleCheck(item, session);
-          return true;
-        });
-        if (ran) checked += 1;
-      }
-    } finally {
-      this.tickRunning = false;
-    }
-    return checked;
+          this.reschedule(item);
+        }
+        return result;
+      });
+    } finally { this.loggingIn = false; }
   }
 
-  private collectDueIds(): string[] {
-    const now = this.now();
-    const out: string[] = [];
-    for (const item of this.items) {
-      if (!item.enabled) continue;
-      if (item.backoffUntil && item.backoffUntil > now) continue;
-      if (item.nextDueAt && item.nextDueAt > now) continue;
-      out.push(item.id);
-    }
-    return out;
+  private applyRisk(item: StoredKeepLoginItem, now: number, reason: string) {
+    item.lastResult = 'risk';
+    item.error = reason;
+    item.riskStreak = (item.riskStreak ?? 0) + 1;
+    item.backoffUntil = now + riskBackoffHours(item.riskStreak) * 3_600_000;
+    item.nextDueAt = item.backoffUntil;
   }
 
-  private async runSingleCheck(item: StoredKeepLoginItem, session: KeepLoginSessionLike): Promise<void> {
+  private async runSingleCheck(item: StoredKeepLoginItem, session: KeepLoginSessionLike, manual: boolean): Promise<void> {
     const visit = this.opts.visitTab ?? defaultVisitTab;
     const prevResult = item.lastResult;
     const checkedAt = this.now();
+    const oldExpiry = item.cookieExpiresAt;
+    const due = !manual && expiryRefreshAt(item) <= checkedAt;
+    item.lastRefreshAt = checkedAt;
+    delete item.deferredSince;
 
     let snap: PageCheckSnapshot;
     try {
@@ -612,7 +670,7 @@ export class KeepLoginService {
       if (prevResult !== 'ok' && prevResult !== 'logged_out') {
         item.lastResult = 'error';
       }
-      item.nextDueAt = computeNextDueAt(checkedAt, item.intervalHours, () => this.random());
+      item.nextDueAt = this.next(item);
       this.save();
       this.emitChanged();
       return;
@@ -627,50 +685,52 @@ export class KeepLoginService {
     item.finalUrl = snap.finalUrl;
     item.title = snap.title;
 
-    // 读取该域最早过期的未过期 cookie 时间作为辅助展示（只记时间，不存值）
+    const account = !item.account && evaluation.result === 'ok' && extractAccountFromTitle(snap.title);
+    if (!this.items.includes(item)) return;
     try {
-      const cookies = await session.cookies();
-      const exp = earliestCookieExpiryMs(cookies, item.expectHost, checkedAt);
-      if (exp !== undefined) item.cookieExpiresAt = exp;
-      else delete item.cookieExpiresAt;
-    } catch {
-      // 读取 cookie 失败不影响页面判定
-    }
+      const cookies = (await session.cookies()).filter(c => hostMatches(item.expectHost, c.domain))
+        .map(({ name, domain, expires, httpOnly }) => ({
+          name, domain, expiresAt: expires > 0 ? Math.round(expires * 1000) : null, httpOnly,
+        }));
+      item.cookies = cookies;
+      selectCookie(item, checkedAt);
+      const selected = item.loginCookie ?? item.detectedCookie;
+      item.cookies = cookies.sort((a, b) => Number(b.name === selected) - Number(a.name === selected)).slice(0, 50);
+    } catch { /* 读取失败保留上次结果 */ }
+    if (!this.items.includes(item)) return;
 
-    let shouldNotifyLoggedOut = false;
-
+    let notify = false;
     if (evaluation.result === 'ok') {
       item.lastResult = 'ok';
       delete item.error;
       delete item.riskStreak;
       delete item.backoffUntil;
-      delete item.notifiedAt;
-      item.nextDueAt = computeNextDueAt(checkedAt, item.intervalHours, () => this.random());
+      if (due && oldExpiry !== undefined) item.renewState = renewalResult(oldExpiry, item.cookieExpiresAt);
+      else if (manual || oldExpiry !== item.cookieExpiresAt) delete item.renewState;
+      if (item.renewState === 'unchanged') {
+        item.error = '续期未生效';
+        notify = item.notifiedAt === undefined;
+      } else delete item.notifiedAt;
+      item.nextDueAt = this.next(item);
     } else if (evaluation.result === 'risk') {
-      item.lastResult = 'risk';
-      item.error = evaluation.reason ?? '触发站点风控';
-      const streak = (item.riskStreak ?? 0) + 1;
-      item.riskStreak = streak;
-      const hours = riskBackoffHours(streak);
-      item.backoffUntil = checkedAt + hours * 3_600_000;
-      item.nextDueAt = item.backoffUntil;
+      this.applyRisk(item, checkedAt, evaluation.reason ?? '触发站点风控');
     } else {
-      // logged_out
       item.lastResult = 'logged_out';
       item.error = evaluation.reason;
+      delete item.renewState;
       delete item.riskStreak;
       delete item.backoffUntil;
-      item.nextDueAt = computeNextDueAt(checkedAt, item.intervalHours, () => this.random());
-      if (prevResult !== 'logged_out' && !item.notifiedAt) {
-        item.notifiedAt = checkedAt;
-        shouldNotifyLoggedOut = true;
-      }
+      item.nextDueAt = this.next(item);
+      notify = prevResult !== 'logged_out' || item.notifiedAt === undefined;
     }
-
+    if (notify) item.notifiedAt = checkedAt;
+    if (account) {
+      item.account = account;
+      this.mergeDuplicate(item);
+      this.register(item);
+    }
     this.save();
     this.emitChanged();
-    if (shouldNotifyLoggedOut) {
-      this.emitLoggedOut(stripInternal(item));
-    }
+    if (notify) this.emitLoggedOut(stripInternal(item));
   }
 }

@@ -12,7 +12,7 @@ export function BrowserWindowApp() {
   const [focus, setFocus] = useState<BrowserFocus>();
   const [link, setLink] = useState<BrowserLink | null>(() => {
     const u = popoutInitialLink();
-    return u ? { url: u, seq: 1 } : null;
+    return u ? { url: u, profile: new URLSearchParams(location.search).get('profile') ?? undefined, seq: 1 } : null;
   });
   const chRef = useRef<BroadcastChannel | null>(null);
   const [remote, setRemote] = useState(false);
@@ -35,8 +35,10 @@ export function BrowserWindowApp() {
       const m = parseMessage(e.data);
       if (m?.type === 'ping') hello();
       else if (m?.type === 'focus') setFocus((f) => ({ ...m, seq: (f?.seq ?? 0) + 1 }));
-      else if (m?.type === 'link') setLink((l) => ({ url: m.url, seq: (l?.seq ?? 0) + 1 }));
+      else if (m?.type === 'link') setLink((l) => ({ url: m.url, profile: m.profile, seq: (l?.seq ?? 0) + 1 }));
     };
+    const login = () => ch.postMessage({ type: 'login' });
+    window.addEventListener('cosyee:login', login);
     const bye = () => ch.postMessage({ type: 'bye' });
     ch.addEventListener('message', onMessage);
     window.addEventListener('pagehide', bye);
@@ -44,6 +46,7 @@ export function BrowserWindowApp() {
     const stopHello = startVisibleInterval(hello, HELLO_MS);
     return () => {
       stopHello();
+      window.removeEventListener('cosyee:login', login);
       window.removeEventListener('pagehide', bye);
       ch.removeEventListener('message', onMessage);
       bye();

@@ -38,19 +38,18 @@ describe('KeepLoginNotice', () => {
     root = host = null;
   });
 
-  it('收到 browser.login 显示失效提示，点「去登录」打开浏览器并收起，点「忽略」收起', async () => {
+  it('收到 browser.login 显示失效提示，查看登录态定位条目，续期未生效可忽略', () => {
     let emit: ((m: ServerMsg) => void) | null = null;
-    const openBrowser = vi.fn(async () => ({ ok: true }));
-    const onOpenBrowser = vi.fn();
+    const onLogin = vi.fn();
+    window.addEventListener('cosyee:login', onLogin, { once: true });
     const client: KeepLoginNoticeClient = {
-      openBrowser,
       subscribe: (l) => {
         emit = l;
         return () => { emit = null; };
       },
     };
 
-    mount(<KeepLoginNotice client={client} onOpenBrowser={onOpenBrowser} />);
+    mount(<KeepLoginNotice client={client} />);
     expect(document.body.textContent).not.toContain('登录已失效');
 
     act(() => {
@@ -59,20 +58,17 @@ describe('KeepLoginNotice', () => {
     expect(document.body.textContent).toContain('Gmail 个人 登录已失效');
 
     const goBtn = [...document.body.querySelectorAll<HTMLButtonElement>('button')].find(
-      (b) => b.textContent?.trim() === '去登录',
+      (b) => b.textContent?.trim() === '查看登录态',
     )!;
-    await act(async () => {
-      goBtn.click();
-      await Promise.resolve();
-    });
-    expect(openBrowser).toHaveBeenCalledWith('default', 'https://mail.google.com/');
-    expect(onOpenBrowser).toHaveBeenCalledWith('https://mail.google.com/');
+    act(() => goBtn.click());
+    expect(onLogin).toHaveBeenCalledWith(expect.objectContaining({ detail: { id: ITEM.id } }));
     expect(document.body.textContent).not.toContain('Gmail 个人 登录已失效');
 
     act(() => {
-      emit?.({ t: 'browser.login', item: ITEM });
+      emit?.({ t: 'browser.login', item: { ...ITEM, lastResult: 'ok', renewState: 'unchanged', error: '续期未生效' } });
     });
-    expect(document.body.textContent).toContain('Gmail 个人 登录已失效');
+    expect(document.body.textContent).toContain('Gmail 个人 续期未生效，到期前可能掉线');
+    expect(document.body.textContent).not.toContain('登录已失效');
 
     const ignoreBtn = [...document.body.querySelectorAll<HTMLButtonElement>('button')].find(
       (b) => b.textContent?.trim() === '忽略',
@@ -80,6 +76,6 @@ describe('KeepLoginNotice', () => {
     act(() => {
       ignoreBtn.click();
     });
-    expect(document.body.textContent).not.toContain('Gmail 个人 登录已失效');
+    expect(document.body.textContent).not.toContain('续期未生效');
   });
 });

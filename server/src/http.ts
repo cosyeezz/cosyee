@@ -69,7 +69,8 @@ import { VideoFailure, type FrameMode, type InspectOptions, type VideoApi, type 
 import type { PlatformGate } from './video/gate.js';
 import { ACCOUNT_ID_RE, ROUTE_ACCOUNT_RE, type StateStore, type Workspaces } from './workspaces.js';
 import { type ComponentUpdater, componentRoutes } from './components/updater.js';
-import type { KeepLoginService } from './browser/keepLogin.js';
+import { credentialCandidates, resolveLoginPlan } from './browser/keepLoginCredentials.js';
+import { KeepLoginConflict, type KeepLoginService } from './browser/keepLogin.js';
 import { setAccountMaxRuns } from './accountMaxRunsRoute.js';
 import { setQuotaPanelAccount } from './quotaPanelRoute.js';
 import { packAgentRoutes } from './pack/api.js';
@@ -1602,6 +1603,20 @@ export function createHandler(deps: HttpDeps) {
       return sendJson(res, 200, await browser.openPin(profileOf(b), b.id));
     }
     // 登录态保持与自动续期（普通 session 路由，不暴露给 agent）
+    const candidatesMatch = /^\/api\/browser\/keep-login\/([^/]+)\/credentials-candidates$/.exec(p);
+    if (method === 'GET' && candidatesMatch) {
+      assertVaultSessionOnly(req as AuthedRequest, deps.vault);
+      if (!deps.keepLogin || !deps.vault) throw new HttpError(404, '未找到');
+      const item = deps.keepLogin.get(decodeURIComponent(candidatesMatch[1]!));
+      return sendJson(res, 200, { items: credentialCandidates(item, deps.vault, deps.mail) });
+    }
+    if (method === 'POST' && p === '/api/browser/keep-login/login') {
+      assertVaultSessionOnly(req as AuthedRequest, deps.vault);
+      if (!deps.keepLogin || !deps.vault) throw new HttpError(404, '未找到');
+      const b = await readJson(req);
+      return sendJson(res, 200, await deps.keepLogin.login(typeof b.id === 'string' ? b.id : '',
+        item => resolveLoginPlan(item, deps.vault!, deps.mail, deps.twoFa)));
+    }
     if (method === 'GET' && p === '/api/browser/keep-login') {
       if (!deps.keepLogin) throw new HttpError(404, '未找到');
       const q = new URL(req.url ?? '/', 'http://x').searchParams;
@@ -4640,7 +4655,7 @@ export function createHandler(deps: HttpDeps) {
     } catch (e) {
       const status = e instanceof HttpError ? e.status : 500;
       const message = e instanceof Error ? e.message : String(e);
-      if (!res.headersSent) sendJson(res, status, { error: message, ...(e instanceof VaultLockedError ? { code: e.code } : {}) });
+      if (!res.headersSent) sendJson(res, status, { error: message, ...(e instanceof VaultLockedError || e instanceof KeepLoginConflict ? { code: e.code } : {}) });
       else res.destroy();
     } finally {
       if (perfCfg.enabled) {
