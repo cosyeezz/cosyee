@@ -45,6 +45,15 @@
 - pi 用完整 provider/model，查询失败时 engineList 可写空表。无额度接口（`quota:null`），仍须识别 429 并停止。
 - cc 轮间注入纪要。pi 与 `agy` 只在压缩成功后将 renderDecisions 结果排入待注入队列一次。分别测压缩失败、续接、换号，不得重复添加。
 
+## codex 主会话
+
+- 桥选 `bare`。codex 自带 `mcp__cosyee__`，选 cc 会重复加前缀。
+- MCP 工具调用不发审批请求。计划模式和权限 gate 放在宿主 `engineRpc` 的 `tools/call` 分发前。
+- 宿主压缩等 `turn/completed`，仅 completed、未取消、无 error 和失败条目才算成功。成功后纪要只注入一次。
+- fork / rewind 只能按整轮切分。以插话为目标返回 400。
+- 隐藏注入优先走 `thread/inject_items`，即使回退到拼接输入也不能写进用户转录。
+- 卡片工具结果用 `kit/tools.ts` 的 `cardText`，文案与 cc 一致。
+
 ## 回归
 
 让 `agy` 的 fake.mjs 和 pi 的 fake-pi.mjs 模拟真实协议的严格行为。覆盖缺 decision 拒绝并短路、非法工具名整服失效、配置拒绝后继续对话。按事件等结果，宽松 fake 会掩盖缺陷。
