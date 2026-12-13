@@ -29,3 +29,8 @@ paths:
 - thread/fork 的 lastTurnId 包含指定轮，thread/revert 的 beforeTurnId 排除指定轮。插话不能单独截断，两种操作都返回 400。第一轮之前无内容不能分支。历史对不齐时拒绝操作，legacy 线程不支持原生回退。
 - Windows 上 onGone 早于进程释放工作目录。等待 CodexProc.whenClosed 后再发 onExit，避免清理临时目录时报 EPERM。
 - 现有 Codex 委派回归在 server/src/codexAppServer.test.ts、codexEvents.test.ts 和 codexProcess.test.ts。离线验证需避开 live 用例。
+
+## 实测
+
+- 2026-12-12 真机按 engineOnboarding 的 alignment.md 逐行跑完，除 AskUserQuestion（全局工具配置禁用）外均通过。卡片阻塞 132 秒后仍拿到答复；压缩后纪要只注入一次；重启后中断轮收到续跑提示，空闲会话不误发。
+- 卡片与 record_decision 的工具结果用 kit/tools.ts 的 cardText、decisionText，文案与 cc 一致。
