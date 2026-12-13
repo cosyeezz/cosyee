@@ -1,0 +1,110 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { tmpdir, uptime } from 'node:os';
+import { afterEach, expect, it, vi } from 'vitest';
+import { createDirectMatcher } from '../match.js';
+import { defaultProxySettings } from '../settings.js';
+import { LeakLog, ProxyMonitor } from './index.js';
+import { parseStat, parseTcp, parseMac, type Snapshot } from './snapshot.js';
+import { Journal, Tree, leaks } from './tracker.js';
+
+afterEach(() => { vi.restoreAllMocks(); });
+
+it('Linux stat 名称含括号，TCP 小端地址与 inode 归属', () => {
+  expect(parseStat('11 (a) b) S 3 ' + '0 '.repeat(17) + '987')).toEqual({ pid: 11, ppid: 3, name: 'a) b', startTime: 987 });
+  const s = parseTcp([
+    '0: 0100007F:01BB 00000000:0000 0A 0 0 0 0 0 40',
+    '1: 0100007F:1234 04030201:0050 01 0 0 0 0 0 41',
+    '2: 00000000000000000000000001000000:1235 B80D0120000000000000000001000000:01BB 02 0 0 0 0 0 41',
+  ].join('\n'), new Map([['40', [1]], ['41', [2]]]));
+  expect(s.listens).toEqual([{ pid: 1, localPort: 443 }]);
+  expect(s.conns[0]).toMatchObject({ pid: 2, remoteAddress: '1.2.3.4', remotePort: 80, state: 'ESTABLISHED' });
+  expect(s.conns[1]).toMatchObject({ localAddress: '::1', remoteAddress: '2001:db8::1', state: 'SYN_SENT' });
+});
+
+it('macOS ps 和 lsof', () => {
+  const s = parseMac(' 12  1 Sun Dec  6 02:03:04 2026 /usr/bin/a b',
+    'p12\nca b\nn*:9000\nTST=LISTEN\nn[::1]:6000->[2001:db8::1]:443\nTST=ESTABLISHED');
+  expect(s.procs[0]).toMatchObject({ pid: 12, ppid: 1, name: 'a b' });
+  expect(s.procs[0].startTime).toBeGreaterThan(0);
+  expect(s.listens[0]).toEqual({ pid: 12, localPort: 9000 });
+  expect(s.conns[0]).toMatchObject({ pid: 12, remoteAddress: '2001:db8::1', remotePort: 443 });
+});
+
+const root = { pid: process.pid, ppid: 0, name: 'node', startTime: 1 };
+const child = { pid: root.pid + 1, ppid: root.pid, name: 'shell', startTime: 2 };
+const orphan = { pid: child.pid + 1, ppid: child.pid, name: 'curl', startTime: 3 };
+
+it('登记日志不会把时间容差内复用的 PID 重新加入', () => {
+  const dir = fs.mkdtempSync(path.join(tmpdir(), 'proxy-journal-'));
+  const file = path.join(dir, 'children.jsonl');
+  try {
+    const journal = new Journal(file);
+    const p = { ...child, startTime: process.platform === 'linux' ? Math.round(uptime() * 100) : Date.now() };
+    fs.writeFileSync(file, JSON.stringify({ pid: p.pid, recordedAt: Date.now() }));
+    expect(journal.roots([p])).toEqual([p.pid]);
+    expect(journal.roots([{ ...p, startTime: p.startTime + 1 }])).toEqual([]);
+  } finally { fs.rmSync(dir, { recursive: true }); }
+});
+
+it('断树保留链，PID 复用与消失移出，补充根继续扩展', () => {
+  const tree = new Tree();
+  tree.update([orphan, child, root], []);
+  expect(tree.update([root, orphan], []).get(orphan.pid)?.chain).toEqual(['node', 'shell', 'curl']);
+  expect(tree.update([root, { ...orphan, startTime: 4 }], []).size).toBe(1);
+  expect(tree.update([root, { ...child, ppid: 0 }, orphan], [child.pid]).size).toBe(3);
+  expect(tree.update([], []).size).toBe(0);
+});
+
+const c = { pid: root.pid, localAddress: '10.0.0.1', localPort: 6000, remoteAddress: '1.2.3.4', remotePort: 443, state: 'ESTABLISHED' };
+const snapshot: Snapshot = { procs: [root], listens: [], conns: [c] };
+const ctx = { matcher: createDirectMatcher(['10.0.0.0/8'], []), kernel: [], direct: [], upstream: [] };
+const tracked = new Tree().update([root], []);
+
+it('只计出站 TCP，按进程和端口精确排除，每轮同目标计一次', () => {
+  const conns = [c, { ...c, localPort: 6001 }, { ...c, state: 'SYN_SENT', remotePort: 80 },
+    ...['127.1.2.3', '::1', '::', '0.0.0.0', '::ffff:127.0.0.1', '10.1.2.3'].map(remoteAddress => ({ ...c, remoteAddress })),
+    { ...c, pid: 0 }, { ...c, remotePort: 11, state: 'TIME_WAIT' }, { ...c, remotePort: 12, state: 'CLOSE_WAIT' }];
+  expect(leaks({ ...snapshot, conns }, tracked, ctx, 1).map(e => e.remotePort)).toEqual([443, 80]);
+  expect(leaks({ ...snapshot, listens: [c] }, tracked, ctx, 1)).toEqual([]);
+  expect(leaks(snapshot, tracked, { ...ctx, kernel: [root.pid] }, 1)).toEqual([]);
+  expect(leaks(snapshot, tracked, { ...ctx, direct: [c] }, 1)).toEqual([]);
+  expect(leaks(snapshot, tracked, { ...ctx, upstream: [c.remoteAddress], port: 443 }, 1)).toEqual([]);
+  expect(leaks(snapshot, tracked, { ...ctx, upstream: [c.remoteAddress], port: 80 }, 1)).toHaveLength(1);
+});
+
+it('日志首次命中写一次，200 条上限、轮转恢复与清空', () => {
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  const dir = fs.mkdtempSync(path.join(tmpdir(), 'proxy-log-'));
+  const file = path.join(dir, 'leaks.jsonl');
+  try {
+    const log = new LeakLog(file);
+    log.record(leaks(snapshot, tracked, ctx, 1));
+    log.record(leaks(snapshot, tracked, ctx, 2));
+    expect(log.list()[0]).toMatchObject({ count: 2, firstAt: 1, lastAt: 2 });
+    expect(warn).toHaveBeenCalledTimes(1);
+    fs.appendFileSync(file, 'x'.repeat(1 << 20) + '\n');
+    const hit = log.list()[0];
+    log.record(Array.from({ length: 201 }, (_, i) => ({ ...hit, id: String(i) })));
+    expect(log.list()).toHaveLength(200);
+    expect(fs.existsSync(file + '.1')).toBe(true);
+    const restored = new LeakLog(file);
+    expect(restored.list()).toEqual(log.list());
+    restored.clear();
+    expect(new LeakLog(file).list()).toEqual([]);
+  } finally { fs.rmSync(dir, { recursive: true }); }
+});
+
+it('关闭代理或监控时不轮询', () => {
+  const m = new ProxyMonitor(() => ({ ...ctx, upstream: null }));
+  const settings = defaultProxySettings();
+  m.configure(settings);
+  expect(m.view()).toMatchObject({ enabled: true, running: false, method: 'poll' });
+  settings.mode = 'system';
+  settings.monitor.intervalMs = 800;
+  m.configure(settings);
+  expect(m.view()).toMatchObject({ running: true, intervalMs: 800 });
+  settings.monitor.enabled = false;
+  m.configure(settings);
+  expect(m.view().running).toBe(false);
+});

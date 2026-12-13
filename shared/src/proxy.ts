@@ -158,3 +158,32 @@ export const DEFAULT_DIRECT_CIDRS: readonly string[] = [
 
 /** 默认直连白名单（域名后缀；`.x` 与 `x` 均匹配 x 本身及其子域） */
 export const DEFAULT_DIRECT_DOMAINS: readonly string[] = ['localhost', '.local', '.ts.net'];
+
+export interface ProxyLeakEvent {
+  id: string;
+  pid: number;
+  name: string;
+  chain: string[];
+  remote: string;
+  remotePort: number;
+  state: string;
+  firstAt: number;
+  lastAt: number;
+  count: number;
+}
+export interface ProxyMonitorView {
+  enabled: boolean;
+  running: boolean;
+  method: 'poll' | 'etw';
+  platform: string;
+  intervalMs: number;
+  lastScanAt: number | null;
+  scanMs: number | null;
+  trackedPids: number;
+  error?: string;
+  events: ProxyLeakEvent[];
+  recentCount: number;
+}
+export type ProxyCheckStatus = 'pass' | 'fail' | 'warn' | 'skip';
+export interface ProxySelfCheckItem { id: string; label: string; status: ProxyCheckStatus; detail: string }
+export interface ProxySelfCheckResult { at: number; durationMs: number; ok: boolean; items: ProxySelfCheckItem[] }

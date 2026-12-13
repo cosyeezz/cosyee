@@ -2980,6 +2980,15 @@ export function createHandler(deps: HttpDeps) {
       const px = deps.proxy;
       if (!px) throw new HttpError(404, '未找到');
       if (method === 'GET' && p === '/api/proxy/status') return sendJson(res, 200, px.status());
+      if (method === 'GET' && p === '/api/proxy/monitor') return sendJson(res, 200, px.monitor.view());
+      if (method === 'POST' && p === '/api/proxy/monitor/clear') return sendJson(res, 200, px.monitor.clear());
+      if (method === 'GET' && p === '/api/proxy/selfcheck') return sendJson(res, 200, px.lastCheck);
+      if (method === 'POST' && p === '/api/proxy/selfcheck') {
+        const profile = deps.browser?.status().profiles.find(profile => profile.running);
+        const ws = profile && deps.browser?.session(profile.id).chrome.wsEndpoint();
+        const mail = () => (deps.mail?.listAccounts() ?? []).filter(a => a.proxy === 'none').map(a => a.label || a.email);
+        return sendJson(res, 200, await px.check(ws ?? undefined, mail));
+      }
       if (method === 'GET' && p === '/api/proxy/settings') return sendJson(res, 200, px.getSettings());
       if (method === 'POST' && p === '/api/proxy/settings') {
         const body = await readJson(req);

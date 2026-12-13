@@ -4,6 +4,9 @@ import type { VaultService } from '../vault/index.js';
 import { readSystemProxy } from '../android/sysproxy.js';
 import { installGlobalDispatcher } from './dispatcher.js';
 import { applyProxyEnv } from './env.js';
+import { ProxyMonitor } from './monitor/index.js';
+import { selfCheck } from './selfcheck.js';
+import type { ProxySelfCheckResult } from '@cosyee/shared';
 import { gatewayFetcher, probe204, probeExit } from './exit.js';
 import { ProxyGateway, type GatewayRoute } from './gateway.js';
 import { KernelManager, type KernelManagerDeps } from './kernel/manager.js';
@@ -51,6 +54,17 @@ export class ProxyService {
   private readonly now: () => number;
   private readonly secrets: SubscriptionSecrets;
   readonly kernel: KernelManager;
+  readonly monitor = new ProxyMonitor(() => ({
+    matcher: this.matcher, upstream: this.upstream, direct: this.directSockets(), kernel: this.kernel.pids(),
+  }));
+  lastCheck: ProxySelfCheckResult | null = null;
+
+  async check(ws: string | undefined, mail: () => string[]) {
+    return this.lastCheck = await selfCheck(this.status(), {
+      ws, mail, monitor: () => this.monitor.view(),
+      gateway: async port => (await (this.deps.probeExit ?? defaultProbeExit)(port)).ip,
+    });
+  }
 
   constructor(private readonly deps: ProxyServiceDeps = {}) {
     this.store = deps.store ?? new ProxySettingsStore();
@@ -118,6 +132,7 @@ export class ProxyService {
 
   async start(): Promise<void> {
     if (this.settings.mode !== 'off') await this.activate();
+    this.monitor.configure(this.settings, this.deps.timers);
     if (this.settings.mode === 'kernel') void this.kernel.apply();
     if (this.deps.timers !== false) this.kernel.startTimers();
     if (this.deps.timers !== false) {
@@ -127,6 +142,7 @@ export class ProxyService {
   }
 
   async stop(): Promise<void> {
+    this.monitor.stop();
     for (const t of this.timers) clearInterval(t);
     this.timers = [];
     await this.kernel.stop();
@@ -136,6 +152,7 @@ export class ProxyService {
 
   /** 进程退出钩子：同步杀掉内核 */
   killSync(): void {
+    this.monitor.stop();
     this.kernel.killSync();
   }
 
@@ -160,6 +177,7 @@ export class ProxyService {
       this.exitAt = 0;
       void this.refreshExit();
     }
+    this.monitor.configure(this.settings, this.deps.timers);
     return this.getSettings();
   }
 

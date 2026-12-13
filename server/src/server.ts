@@ -83,6 +83,7 @@ import { PackManager } from './pack/manager.js';
 import { DrainController } from './drain.js';
 import { RebuildOrchestrator } from './rebuild/index.js';
 import { cleanupPreviousChildren, initChildRegistry, removeOwnJournal } from './childRegistry.js';
+import { Journal } from './proxy/monitor/tracker.js';
 import { officesPack } from './offices/pack.js';
 import { ensureOfficesPlugin } from './offices/skill.js';
 import { createCtx7PartLogin } from './toolkit/ctx7Part.js';
@@ -878,7 +879,9 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   });
   await rebuild.prepareStartup();
   // 上次被强杀残留的后端子进程：必须在 Manager 构造（会立刻自动续跑旧会话）之前清干净
-  initChildRegistry(dots.stateDir);
+  const ownerStartMs = Math.max(1, Date.now() - Math.round(process.uptime() * 1000));
+  initChildRegistry(dots.stateDir, { ownerStartMs });
+  proxy.monitor.journal = new Journal(path.join(dots.stateDir, 'children', `${process.pid}-${ownerStartMs}.jsonl`));
   await cleanupPreviousChildren().catch((e) => console.warn('清理残留子进程失败', e));
   // 会话间消息 / 跨机委派指定目录新建的会话：非协作工作空间时自动加入工作空间并刷新侧栏（不切换用户当前所在的工作空间）；
   // 协作工作空间不进工作空间列表（否则新建会话默认会落到协作目录），Skill 优化隐藏会话不处理
@@ -1631,6 +1634,8 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     fromLocal,
     onTabConflict: (info) => evolve.reportTabConflict(info),
   });
+  proxy.monitor.chromePids = () => browser.status().profiles.filter(p => p.running)
+    .map(p => browser.session(p.id).chrome.processPid()).filter((pid): pid is number => !!pid);
   setBrowserCallerReleaser((caller) => browser.releaseCaller(caller));
   setBrowserSessionLookup({
     titleOf: (id) => sessions.cachedTitle(id),
