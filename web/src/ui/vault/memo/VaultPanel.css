@@ -1,4 +1,4 @@
-/* 保险箱面板：验证码 / 账号 / 随笔。外壳与 2FA 浮层同一套磨砂材质，内部左列表右详情 */
+/* 保险箱面板：验证码 / 账号 / 随笔。外壳与 2FA 浮层同一套磨砂材质，内部单列可展开列表（宽屏居中限宽） */
 
 .cz-vault-pop {
   position: fixed;
@@ -50,71 +50,103 @@
 .cz-vault-head__spacer { flex: 1 1 auto; }
 .cz-vault-head__actions { display: flex; align-items: center; gap: var(--sp-1); }
 
-/* ───── 主体：左列表右详情 ───── */
+/* ───── 主体：单列列表，宽屏居中限宽 ───── */
 .cz-vault-body {
+  --vault-col: 720px;
+  --vault-gutter: max(var(--sp-3), calc((100% - var(--vault-col)) / 2));
   flex: 1 1 auto;
   min-height: 0;
-  display: grid;
-  grid-template-columns: 280px minmax(0, 1fr);
-}
-.cz-vault-body--single { display: flex; flex-direction: column; }
-.cz-vault-body--single > * { flex: 1 1 auto; min-height: 0; }
-
-.cz-vault-side {
   display: flex;
   flex-direction: column;
-  min-height: 0;
-  border-right: 1px solid var(--border);
 }
-.cz-vault-side__search {
+.cz-vault-body > .cz-vault-main,
+.cz-vault-body > .cz-2fa-embedded { flex: 1 1 auto; min-height: 0; }
+
+.cz-vault-bar {
+  flex: none;
   display: flex;
-  align-items: center;
-  gap: var(--sp-1);
-  padding: var(--sp-2) var(--sp-2) var(--sp-1);
+  flex-direction: column;
+  gap: var(--sp-2);
+  padding: var(--sp-2) var(--vault-gutter) var(--sp-1);
 }
-.cz-vault-side__search > :first-child { flex: 1 1 auto; min-width: 0; }
-.cz-vault-side__search > .ui-chip { flex: none; }
-.cz-vault-side__tags {
+.cz-vault-bar__search { display: flex; align-items: center; gap: var(--sp-1); }
+.cz-vault-bar__search > :first-child { flex: 1 1 auto; min-width: 0; }
+.cz-vault-bar__search > .ui-chip { flex: none; }
+.cz-vault-bar__tags {
+  flex: none;
   display: flex;
   gap: var(--sp-1);
-  padding: var(--sp-1) var(--sp-2) var(--sp-2);
   overflow-x: auto;
+  overflow-y: hidden;
   scrollbar-width: none;
   mask-image: linear-gradient(90deg, var(--text) calc(100% - 16px), transparent);
 }
-.cz-vault-side__tags::-webkit-scrollbar { display: none; }
-.cz-vault-side__tags > * { flex-shrink: 0; }
-.cz-vault-side__hint {
-  padding: 0 var(--sp-3) var(--sp-1);
-  font-size: var(--fs-2xs);
-  color: var(--text-3);
-}
-.cz-vault-list {
+.cz-vault-bar__tags::-webkit-scrollbar { display: none; }
+.cz-vault-bar__tags > * { flex-shrink: 0; }
+.cz-vault-bar__hint { font-size: var(--fs-2xs); color: var(--text-3); }
+
+.cz-vault-scroll {
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
-  padding: 0 var(--sp-1) var(--sp-2);
+  padding: var(--sp-1) calc(var(--vault-gutter) - var(--sp-2)) var(--sp-5);
 }
-.cz-vault-row {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  width: 100%;
-  padding: 7px var(--sp-2);
-  border: 0;
-  border-radius: var(--r-sm);
-  background: transparent;
-  color: var(--text);
-  text-align: left;
+.cz-vault-list { display: flex; flex-direction: column; gap: 2px; margin: 0; padding: 0; list-style: none; }
+
+/* 一行：首字母方块 + 标题/时间/副行 + 行内复制 + 展开箭头 */
+.cz-vault-item {
+  border-radius: var(--r-md);
   cursor: pointer;
   transition: background var(--dur-fast) var(--ease-out);
 }
-.cz-vault-row:hover { background: var(--bg-hover); }
-.cz-vault-row:focus-visible { outline: 2px solid var(--focus-fill, var(--accent)); outline-offset: -2px; }
-.cz-vault-row[aria-selected="true"] { background: var(--bg-active); }
-.cz-vault-row__top { display: flex; align-items: center; gap: 6px; min-width: 0; }
-.cz-vault-row__title {
-  flex: 1 1 auto;
+.cz-vault-item:hover { background: var(--bg-hover); }
+.cz-vault-item[data-open] {
+  background: color-mix(in srgb, var(--bg-elev) 70%, transparent);
+  cursor: default;
+}
+.cz-vault-item[data-open] > .cz-vault-item__row { cursor: pointer; }
+.cz-vault-item__row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto 16px;
+  grid-template-areas: "toggle quick chev";
+  align-items: center;
+  column-gap: var(--sp-2);
+  padding: 6px var(--sp-2);
+}
+.cz-vault-item__toggle {
+  grid-area: toggle;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  min-width: 0;
+  padding: 2px 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: inherit;
+}
+.cz-vault-item__toggle:focus-visible { outline: none; }
+.cz-vault-item:has(> .cz-vault-item__row > .cz-vault-item__toggle:focus-visible) {
+  outline: 2px solid var(--focus-fill, var(--accent));
+  outline-offset: -2px;
+}
+.cz-vault-item__mark {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--r-sm);
+  background: var(--bg-active);
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+}
+.cz-vault-item__main { display: flex; flex-direction: column; gap: 1px; min-width: 0; flex: 1 1 auto; }
+.cz-vault-item__top { display: flex; align-items: baseline; gap: var(--sp-2); min-width: 0; }
+.cz-vault-item__title {
   min-width: 0;
   font-size: var(--fs-sm);
   font-weight: 500;
@@ -122,20 +154,68 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.cz-vault-row__time { flex-shrink: 0; font-size: var(--fs-2xs); color: var(--text-3); }
-.cz-vault-row__sub {
-  font-size: var(--fs-xs);
-  color: var(--text-3);
-  white-space: nowrap;
+.cz-vault-item__time { flex: none; font-size: var(--fs-2xs); color: var(--text-3); font-variant-numeric: tabular-nums; }
+.cz-vault-item__sub { min-width: 0; font-size: var(--fs-xs); color: var(--text-3); }
+.cz-vault-item__host { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cz-vault-item__excerpt {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
   overflow: hidden;
-  text-overflow: ellipsis;
+  line-height: 1.5;
+  color: var(--text-2);
 }
-.cz-vault-row__dot {
-  flex-shrink: 0;
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--dot-attention);
+.cz-vault-item__quick { grid-area: quick; display: flex; align-items: center; gap: var(--sp-1); min-width: 0; cursor: default; }
+.cz-vault-item__chev {
+  grid-area: chev;
+  display: grid;
+  place-items: center;
+  color: var(--text-3);
+  transition: transform var(--dur-fast) var(--ease-out);
+}
+.cz-vault-item[data-open] .cz-vault-item__chev { transform: rotate(180deg); }
+/* 账号展开后详情里有完整字段，行内的用户名/密码不再重复 */
+.cz-vault-item[data-open][data-kind="login"] .cz-vault-item__quick { display: none; }
+
+/* 行内复制：值本身就是按钮，悬停才显出底色 */
+.cz-vault-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 220px;
+  height: var(--ctl-md);
+  padding: 0 var(--sp-2);
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  font-size: var(--fs-xs);
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+}
+.cz-vault-copy:hover { background: var(--bg-active); color: var(--text); }
+.cz-vault-copy:focus-visible { outline: 2px solid var(--focus-fill, var(--accent)); outline-offset: -2px; }
+.cz-vault-copy > .icon, .cz-vault-copy > span:has(> svg) { flex: none; color: var(--text-3); }
+.cz-vault-copy:hover > .icon, .cz-vault-copy:hover > span:has(> svg) { color: var(--text-2); }
+.cz-vault-copy__text { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cz-vault-copy--secret .cz-vault-copy__text { font-family: var(--font-mono); letter-spacing: .08em; }
+.cz-vault-copy--pending { color: var(--text-3); }
+.cz-vault-copy__dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--dot-attention); }
+
+/* 展开区：与标题左对齐，轻淡入 */
+.cz-vault-item__body {
+  padding: 0 var(--sp-3) var(--sp-3) calc(var(--sp-2) + 28px + var(--sp-3));
+  cursor: default;
+  animation: cz-vault-reveal 160ms var(--ease-out);
+}
+@keyframes cz-vault-reveal {
+  from { opacity: 0; transform: translateY(-3px); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .cz-vault-item__body { animation: none; }
+  .cz-vault-item__chev { transition: none; }
 }
 
 .cz-vault-empty {
@@ -153,7 +233,7 @@
 }
 .cz-vault-empty__title { color: var(--text-2); font-size: var(--fs-md); font-weight: 500; }
 
-/* ───── 详情 ───── */
+/* ───── 编辑 / 新建 / 设置：整页替换列表，同样居中限宽 ───── */
 .cz-vault-main {
   display: flex;
   flex-direction: column;
@@ -164,21 +244,20 @@
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
-  padding: var(--sp-3) var(--sp-4) var(--sp-4);
+  padding: var(--sp-3) var(--vault-gutter) var(--sp-4);
 }
 .cz-vault-main__foot {
   display: flex;
   align-items: center;
   justify-content: flex-end;
   gap: var(--sp-2);
-  padding: var(--sp-2) var(--sp-3);
+  padding: var(--sp-2) var(--vault-gutter);
   border-top: 1px solid var(--border);
   flex-shrink: 0;
 }
 .cz-vault-main__foot-note { margin-right: auto; font-size: var(--fs-xs); color: var(--text-3); }
 
-.cz-vault-detail__head { display: flex; align-items: flex-start; gap: var(--sp-2); }
-.cz-vault-detail__back { display: none; }
+.cz-vault-detail__head { display: flex; align-items: center; gap: var(--sp-2); margin-bottom: var(--sp-3); }
 .cz-vault-detail__title {
   flex: 1 1 auto;
   min-width: 0;
@@ -188,12 +267,13 @@
   line-height: 1.35;
   overflow-wrap: anywhere;
 }
+.cz-vault-detail { display: flex; flex-direction: column; gap: var(--sp-3); padding-top: var(--sp-1); }
+.cz-vault-detail > * { margin-top: 0; }
 .cz-vault-detail__meta {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: var(--sp-1);
-  margin-top: var(--sp-2);
   font-size: var(--fs-xs);
   color: var(--text-3);
 }
@@ -204,12 +284,7 @@
   grid-template-columns: max-content minmax(0, 1fr);
   align-items: center;
   column-gap: var(--sp-3);
-  row-gap: var(--sp-1);
-  margin-top: var(--sp-3);
-  padding: var(--sp-2) var(--sp-3);
-  border: 1px solid var(--border);
-  border-radius: var(--r-md);
-  background: color-mix(in srgb, var(--bg-elev) 60%, transparent);
+  row-gap: 2px;
 }
 .cz-vault-field__label {
   display: flex;
@@ -240,7 +315,9 @@
 .cz-vault-note { margin-top: var(--sp-3); font-size: var(--fs-sm); }
 .cz-vault-note--empty { color: var(--text-3); font-size: var(--fs-sm); }
 
-.cz-vault-history { margin-top: var(--sp-4); }
+.cz-vault-detail__actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-1); margin-left: calc(-1 * var(--sp-2)); }
+.cz-vault-detail__actions-spacer { flex: 1 1 auto; }
+.cz-vault-history { margin-top: 0; }
 .cz-vault-history__title { font-size: var(--fs-xs); color: var(--text-3); letter-spacing: .04em; margin-bottom: var(--sp-1); }
 .cz-vault-history__row {
   display: flex;
@@ -279,9 +356,12 @@
   display: flex;
   align-items: center;
   gap: var(--sp-2);
+  min-width: 0;
   font-size: var(--fs-xs);
   color: var(--text-2);
 }
+.cz-vault-compose__photo > span { flex: 1 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cz-vault-compose__photo > :is(img, button) { flex: none; }
 .cz-vault-compose__photo img {
   width: 56px;
   height: 56px;
@@ -355,13 +435,16 @@
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
 }
-@container vaultpop (max-width: 640px) {
-  .cz-vault-body { grid-template-columns: minmax(0, 1fr); }
-  .cz-vault-body[data-view="list"] > .cz-vault-main { display: none; }
-  .cz-vault-body[data-view="detail"] > .cz-vault-side { display: none; }
-  .cz-vault-side { border-right: 0; }
-  .cz-vault-detail__back { display: inline-flex; }
-  .cz-vault-main__scroll { padding: var(--sp-3); }
+/* 窄屏：行内复制换到第二行，与标题左对齐 */
+@container vaultpop (max-width: 560px) {
+  .cz-vault-item[data-kind="login"] > .cz-vault-item__row {
+    grid-template-columns: minmax(0, 1fr) 16px;
+    grid-template-areas: "toggle chev" "quick quick";
+    row-gap: 2px;
+  }
+  .cz-vault-item[data-kind="login"] .cz-vault-item__quick { padding-left: calc(28px + var(--sp-3) - var(--sp-2)); }
+  .cz-vault-copy { height: 32px; max-width: none; flex: 0 1 auto; }
+  .cz-vault-item__body { padding-left: var(--sp-2); padding-right: var(--sp-2); }
   .cz-vault-fields { grid-template-columns: minmax(0, 1fr); row-gap: 0; }
   .cz-vault-field__value { margin-bottom: var(--sp-1); }
 }
@@ -390,4 +473,3 @@
 .cz-vault-photo { display: block; margin-top: var(--sp-3); border-radius: var(--r-md); overflow: hidden; border: 1px solid var(--border); max-width: 100%; }
 .cz-vault-photo img { display: block; max-width: 100%; max-height: 320px; object-fit: contain; margin: 0 auto; }
 .cz-vault-compose__photo img { max-height: 120px; border-radius: var(--r-sm); }
-.cz-vault-row[aria-selected="true"] :is(.cz-vault-row__time, .cz-vault-row__sub) { color: var(--text-2); }

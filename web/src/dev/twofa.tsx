@@ -15,7 +15,7 @@ import TwoFactorPanel from '../ui/twofa/TwoFactorPanel';
 const SECRET = 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ';
 const NOW = '2026-11-27T08:30:00.000Z';
 
-function buildScenarioData(scenario: string): {
+export function buildScenarioData(scenario: string): {
   data: TwoFaData;
   initialGroupId?: string | null;
   fixedNowMs?: number;
@@ -288,7 +288,7 @@ function buildScenarioData(scenario: string): {
   };
 }
 
-function createMockClient(initial: TwoFaData): TwoFaClient {
+export function createMockClient(initial: TwoFaData): TwoFaClient {
   let state: TwoFaData = structuredClone(initial);
   let seq = 1000;
   const uid = (p: string) => `${p}-${++seq}`;

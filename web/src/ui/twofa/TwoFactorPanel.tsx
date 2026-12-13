@@ -1,5 +1,6 @@
 // 两步验证（2FA / TOTP）主浮层面板。
 import {
+  Fragment,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -39,6 +40,7 @@ import type {
   TwoFaTagColor,
 } from '../../core/twofa/types';
 import { Icon } from '../icons/Icon';
+import { Button } from '../kit';
 import { CountdownRing } from './CountdownRing';
 import { EntryForm } from './TwoFactorForms';
 import { TwoFactorImportView, type TwoFaImportMethod } from './TwoFactorImport';
@@ -88,8 +90,15 @@ export interface TwoFactorPanelProps {
   initialAddMenuOpen?: boolean;
   /** 可选注入邮箱账号列表（用于反显关联邮箱；未传时打开面板自动拉取） */
   mailAccounts?: MailAccount[];
-  /** 嵌入到宿主面板（保险箱「验证码」标签）：不走 portal、不做外部点击关闭、去掉浮层外壳 */
+  /** 嵌入到宿主面板（保险箱「验证码」标签）：不走 portal、不做外部点击关闭、去掉浮层外壳；
+   *  行为改为点行展开详情、点验证码复制（独立面板仍是点行复制） */
   embedded?: boolean;
+  /** 嵌入时打开后展开并滚到该条（会话卡片定位用） */
+  focusId?: string | null;
+  /** 嵌入保险箱时：该条目在保险箱里是否存有密码（2FA 条目与保险箱条目同 id） */
+  hasPassword?: (id: string) => Promise<boolean>;
+  /** 嵌入保险箱时：复制该条目的密码（宿主负责解锁与剪贴板清空） */
+  onCopyPassword?: (id: string) => void;
 }
 
 type PanelMode =
@@ -180,6 +189,9 @@ export default function TwoFactorPanel({
   initialAddMenuOpen = false,
   mailAccounts: mailAccountsProp,
   embedded = false,
+  focusId = null,
+  hasPassword,
+  onCopyPassword,
 }: TwoFactorPanelProps) {
   const panelRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
@@ -241,6 +253,10 @@ export default function TwoFactorPanel({
   const [query, setQuery] = useState('');
   const [selectedTags, setSelectedTags] = useState<string[]>([]);
   const [activeKey, setActiveKey] = useState<string | null>(null);
+  /** 嵌入模式下展开的条目 id；同一时间只展开一条 */
+  const [expandedId, setExpandedId] = useState<string | null>(embedded ? focusId : null);
+  /** 展开条目是否在保险箱存有密码：undefined = 查询中 */
+  const [pwdHas, setPwdHas] = useState<Record<string, boolean>>({});
 
   // 复制就地变形状态
   const [copiedId, setCopiedId] = useState<string | null>(initialCopiedId);
@@ -621,6 +637,29 @@ export default function TwoFactorPanel({
     [codes, fixedNowMs, flashToast, store],
   );
 
+  useEffect(() => {
+    if (!embedded || !focusId) return;
+    setExpandedId(focusId);
+    const t = window.setTimeout(() => {
+      panelRef.current
+        ?.querySelector<HTMLElement>(`[data-drag-id="${CSS.escape(focusId)}"], [data-row-key$=":${CSS.escape(focusId)}"]`)
+        ?.scrollIntoView({ block: 'nearest' });
+    }, 0);
+    return () => window.clearTimeout(t);
+  }, [embedded, focusId]);
+
+  useEffect(() => {
+    if (!expandedId || !hasPassword || expandedId in pwdHas) return;
+    let alive = true;
+    hasPassword(expandedId).then(
+      (has) => alive && setPwdHas((m) => ({ ...m, [expandedId]: has })),
+      () => alive && setPwdHas((m) => ({ ...m, [expandedId]: false })),
+    );
+    return () => {
+      alive = false;
+    };
+  }, [expandedId, hasPassword, pwdHas]);
+
   // 复制未配置同步时的引导命令
   const handleCopySetupCmd = useCallback(async () => {
     const ok = await copyText(SETUP_CMD);
@@ -771,16 +810,28 @@ export default function TwoFactorPanel({
     const entryTags = entry.tags.map((id) => tagMap.get(id)).filter((t): t is TwoFaTag => !!t);
     const linkedMails = mailByOtpId.get(entry.id) ?? [];
     const dragProps = section ? { 'data-drag-id': entry.id, ...rowHandlers('entry', entry.id, section) } : {};
+    const isExpanded = embedded && expandedId === entry.id;
+    const detailId = `cz-2fa-detail-${rowKey}`;
 
-    return (
+    const row = (
       <div
         key={rowKey}
         data-row-key={rowKey}
         {...(isGhost ? { 'data-drag-ghost': '' } : {})}
-        className={`cz-2fa-row${isActive ? ' is-active' : ''}${isCopied ? ' is-copied' : ''}${isGhost ? ' is-ghost' : ''}`}
+        className={`cz-2fa-row${isActive ? ' is-active' : ''}${isCopied ? ' is-copied' : ''}${isGhost ? ' is-ghost' : ''}${isExpanded ? ' is-expanded' : ''}`}
         role="button"
-        tabIndex={-1}
-        onClick={() => void handleCopyEntry(entry)}
+        tabIndex={embedded ? 0 : -1}
+        {...(embedded ? { 'aria-expanded': isExpanded, 'aria-controls': isExpanded ? detailId : undefined } : {})}
+        onClick={() => (embedded ? setExpandedId(isExpanded ? null : entry.id) : void handleCopyEntry(entry))}
+        onKeyDown={
+          embedded
+            ? (e) => {
+                if (e.target !== e.currentTarget || (e.key !== 'Enter' && e.key !== ' ')) return;
+                e.preventDefault();
+                setExpandedId(isExpanded ? null : entry.id);
+              }
+            : undefined
+        }
         onMouseEnter={() => setActiveKey(rowKey)}
         onContextMenu={(e) => openEntryContext(entry, e)}
         {...dragProps}
@@ -827,13 +878,36 @@ export default function TwoFactorPanel({
           </div>
         </div>
 
-        <div className={`cz-2fa-code-slot${isCopied ? ' is-copied' : ''}`}>
-          <span className="cz-2fa-code" aria-label={`验证码 ${rawCode}`}>{displayCode}</span>
-          <span className="cz-2fa-copied" aria-live="polite">
-            <Icon name="check" size={12} />
-            <span>已复制</span>
-          </span>
-        </div>
+        {embedded ? (
+          <button
+            type="button"
+            className={`cz-2fa-code-slot cz-2fa-code-hit${isCopied ? ' is-copied' : ''}`}
+            title="复制验证码"
+            aria-label={`复制验证码 ${rawCode}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              void handleCopyEntry(entry);
+            }}
+            onKeyDown={(e) => e.stopPropagation()}
+          >
+            <span className="cz-2fa-code">
+              {displayCode}
+              <Icon name="copy" size={12} className="cz-2fa-code-hint" />
+            </span>
+            <span className="cz-2fa-copied" aria-live="polite">
+              <Icon name="check" size={12} />
+              <span>已复制</span>
+            </span>
+          </button>
+        ) : (
+          <div className={`cz-2fa-code-slot${isCopied ? ' is-copied' : ''}`}>
+            <span className="cz-2fa-code" aria-label={`验证码 ${rawCode}`}>{displayCode}</span>
+            <span className="cz-2fa-copied" aria-live="polite">
+              <Icon name="check" size={12} />
+              <span>已复制</span>
+            </span>
+          </div>
+        )}
 
         {/* 行尾槽位：平时是非 30 秒周期的小环（30 秒的由顶栏总倒计时代表），悬停 / 聚焦时淡入「⋯」 */}
         <div className="cz-2fa-tail">
@@ -856,6 +930,74 @@ export default function TwoFactorPanel({
           </button>
         </div>
       </div>
+    );
+    if (!isExpanded) return row;
+    const copyAccount = () =>
+      void copyText(entry.account).then((ok) => flashToast(ok ? '已复制账号' : '复制失败，请手动复制'));
+    const pwd = pwdHas[entry.id];
+    return (
+      <Fragment key={rowKey}>
+        {row}
+        <div id={detailId} className="cz-2fa-detail">
+          {(entry.account || (hasPassword && pwd)) && (
+            <div className="cz-2fa-detail__fields">
+              {entry.account && (
+                <button type="button" className="cz-2fa-detail__copy" onClick={copyAccount} title="复制账号">
+                  <span className="cz-2fa-detail__label">账号</span>
+                  <span className="cz-2fa-detail__value">{entry.account}</span>
+                  <Icon name="copy" size={12} />
+                </button>
+              )}
+              {hasPassword && pwd && onCopyPassword && (
+                <button
+                  type="button"
+                  className="cz-2fa-detail__copy"
+                  onClick={() => onCopyPassword(entry.id)}
+                  title="复制密码，30 秒后清空剪贴板"
+                >
+                  <span className="cz-2fa-detail__label">密码</span>
+                  <span className="cz-2fa-detail__value is-secret" aria-hidden>
+                    ••••••
+                  </span>
+                  <Icon name="key" size={12} />
+                </button>
+              )}
+            </div>
+          )}
+          {(entryTags.length > 0 || linkedMails.length > 0 || groupPath) && (
+            <div className="cz-2fa-detail__meta">
+              {groupPath && <span>{groupPath}</span>}
+              {entryTags.map((t) => (
+                <span key={t.id} className="cz-2fa-detail__tag">
+                  <span className={`cz-2fa-tdot is-c-${normalizeTagColor(t.color)}`} />
+                  {t.name}
+                </span>
+              ))}
+              {linkedMails.map((m) => (
+                <span key={m.email} className="cz-2fa-detail__tag">
+                  <Icon name="mail" size={11} />
+                  {m.label || m.email}
+                </span>
+              ))}
+            </div>
+          )}
+          <div className="cz-2fa-detail__actions">
+            <Button variant="ghost" size="sm" onClick={() => setMode({ kind: 'edit', entry })}>
+              <Icon name="pencil" size={13} />
+              编辑
+            </Button>
+            <Button variant="ghost" size="sm" onClick={() => void handleTogglePin(entry)}>
+              <Icon name={entry.pinned ? 'bookmark-on' : 'bookmark'} size={13} />
+              {entry.pinned ? '取消置顶' : '置顶'}
+            </Button>
+            <span className="cz-2fa-detail__spacer" />
+            <Button variant="ghost" size="sm" className="cz-2fa-detail__danger" onClick={() => setDeleteEntryTarget(entry)}>
+              <Icon name="trash" size={13} />
+              删除
+            </Button>
+          </div>
+        </div>
+      </Fragment>
     );
   };
 

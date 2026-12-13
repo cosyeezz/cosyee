@@ -3339,7 +3339,8 @@ export function MainApp() {
     sessionId: current?.id,
     onOpen: (card) => openVault({
       focusItemId: card.itemId,
-      tab: card.types.includes('note') && !card.types.includes('login') ? 'note' : 'login',
+      // 带验证码的条目只在「验证码」页列出
+      tab: card.types.includes('otp') ? 'otp' : card.types.includes('note') && !card.types.includes('login') ? 'note' : 'login',
     }),
   }), [current?.id, openVault]);
   const browserCardActions = useMemo<BrowserCardActions>(() => {

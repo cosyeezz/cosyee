@@ -1,0 +1,184 @@
+// 保险箱列表行：折叠时显示关键信息并可直接复制（账号的用户名/密码、随笔的正文），点行原地展开详情
+import type { KeyboardEvent, MouseEvent, ReactNode } from 'react';
+import { IconButton } from '../../kit';
+import { Icon } from '../../icons/Icon';
+import type { VaultMemoClient } from '../../../core/vault/memoClient';
+import type { VaultItemView, VaultTypeView } from '../../../core/vault/memoTypes';
+import { copySecretWithClear } from '../../../core/vault/memoStore';
+import { copyText } from '../../../core/browser';
+import { MemoDetailBody } from './MemoDetail';
+import { hlcToMs, noteExcerpt, pendingSecrets, relativeTime } from './memoFormat';
+
+export interface MemoRowProps {
+  item: VaultItemView;
+  kind: 'login' | 'note';
+  types: VaultTypeView[];
+  client: VaultMemoClient;
+  open: boolean;
+  now: number;
+  onToggle: () => void;
+  onEdit: () => void;
+  onDelete: () => void;
+  onToast: (msg: string) => void;
+  withUnlock: <T>(fn: () => Promise<T>) => Promise<T>;
+}
+
+/** login.url 可能是单值或数组：取第一个能解析的主机名 */
+export function itemHost(item: VaultItemView): string {
+  const raw = item.params['login.url'];
+  const list = Array.isArray(raw) ? raw : [raw];
+  for (const u of list) {
+    if (typeof u !== 'string' || !u.trim()) continue;
+    try {
+      return new URL(/^[a-z]+:\/\//i.test(u) ? u : `https://${u}`).hostname.replace(/^www\./, '');
+    } catch {
+      /* 不是网址 */
+    }
+  }
+  return '';
+}
+
+function sealedHas(v: unknown): boolean {
+  return !!(v && typeof v === 'object' && (v as { has?: boolean }).has);
+}
+
+/** 行内复制按钮：阻止冒泡，避免同时触发展开 */
+function stop(e: MouseEvent | KeyboardEvent) {
+  e.stopPropagation();
+}
+
+export function MemoRow({
+  item,
+  kind,
+  types,
+  client,
+  open,
+  now,
+  onToggle,
+  onEdit,
+  onDelete,
+  onToast,
+  withUnlock,
+}: MemoRowProps) {
+  const title = item.title || '未命名';
+  const mark = (title.trim()[0] ?? '·').toUpperCase();
+  const time = relativeTime(hlcToMs(item.updatedHlc), now);
+  const pending = pendingSecrets(item);
+  const bodyId = `vault-row-${item.id}`;
+
+  let quick: ReactNode = null;
+  let sub: ReactNode = null;
+  if (kind === 'login') {
+    const user = typeof item.params['login.username'] === 'string' ? (item.params['login.username'] as string) : '';
+    const hasPwd = sealedHas(item.params['login.password']);
+    const pwdPending = pending.includes('login.password') && !hasPwd;
+    const host = itemHost(item);
+    if (host) sub = <span className="cz-vault-item__host">{host}</span>;
+    else if (!user && !hasPwd && item.note) sub = <span className="cz-vault-item__host">{noteExcerpt(item.note, 60)}</span>;
+    if (user || hasPwd || pwdPending) {
+      quick = (
+        <div className="cz-vault-item__quick" onClick={stop} onKeyDown={stop}>
+          {user && (
+            <button
+              type="button"
+              className="cz-vault-copy"
+              title={`复制用户名 ${user}`}
+              aria-label={`复制用户名 ${user}`}
+              onClick={() => void copyText(user).then((ok) => ok && onToast('已复制用户名'))}
+            >
+              <span className="cz-vault-copy__text">{user}</span>
+              <Icon name="copy" size={12} />
+            </button>
+          )}
+          {hasPwd ? (
+            <button
+              type="button"
+              className="cz-vault-copy cz-vault-copy--secret"
+              aria-label="复制密码，30 秒后清空剪贴板"
+              title="复制密码，30 秒后清空剪贴板"
+              onClick={async () => {
+                try {
+                  const v = await withUnlock(async () => (await client.reveal(item.id, 'login.password')) ?? '');
+                  if (v && (await copySecretWithClear(v))) onToast('已复制密码，30 秒后清空剪贴板');
+                } catch (e) {
+                  onToast(e instanceof Error ? e.message : String(e));
+                }
+              }}
+            >
+              <span className="cz-vault-copy__text" aria-hidden>
+                ••••••
+              </span>
+              <Icon name="key" size={12} />
+            </button>
+          ) : pwdPending ? (
+            <button type="button" className="cz-vault-copy cz-vault-copy--pending" onClick={onEdit}>
+              <span className="cz-vault-copy__dot" aria-hidden />
+              <span className="cz-vault-copy__text">密码待补填</span>
+            </button>
+          ) : null}
+        </div>
+      );
+    }
+  } else {
+    const excerpt = noteExcerpt(item.note, 140);
+    if (excerpt) sub = <span className="cz-vault-item__excerpt">{excerpt}</span>;
+    if (item.note) {
+      quick = (
+        <div className="cz-vault-item__quick" onClick={stop} onKeyDown={stop}>
+          <IconButton
+            aria-label="复制正文"
+            title="复制正文"
+            variant="ghost"
+            size="md"
+            className="cz-vault-item__icon-copy"
+            onClick={() => void copyText(item.note).then((ok) => ok && onToast('已复制正文'))}
+          >
+            <Icon name="copy" size={13} />
+          </IconButton>
+        </div>
+      );
+    }
+  }
+
+  return (
+    <li className="cz-vault-item" data-id={item.id} data-open={open || undefined} data-kind={kind} onClick={onToggle}>
+      <div className="cz-vault-item__row">
+        <button
+          type="button"
+          className="cz-vault-item__toggle"
+          aria-expanded={open}
+          aria-controls={open ? bodyId : undefined}
+        >
+          <span className="cz-vault-item__mark" aria-hidden>
+            {mark}
+          </span>
+          <span className="cz-vault-item__main">
+            <span className="cz-vault-item__top">
+              <span className="cz-vault-item__title">{title}</span>
+              {time && <span className="cz-vault-item__time">{time}</span>}
+            </span>
+            {sub && <span className="cz-vault-item__sub">{sub}</span>}
+          </span>
+        </button>
+        {quick}
+        <span className="cz-vault-item__chev" aria-hidden>
+          <Icon name="chevron-down" size={14} />
+        </span>
+      </div>
+      {open && (
+        <div id={bodyId} className="cz-vault-item__body" onClick={stop}>
+          <MemoDetailBody
+            item={item}
+            types={types}
+            client={client}
+            onEdit={onEdit}
+            onDelete={onDelete}
+            onFillSecret={onEdit}
+            onToast={onToast}
+            withUnlock={withUnlock}
+          />
+        </div>
+      )}
+    </li>
+  );
+}

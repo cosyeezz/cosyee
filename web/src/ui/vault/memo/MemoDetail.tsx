@@ -1,8 +1,7 @@
-// 保险箱条目详情：标题、来源与标签、参数区（🔒 值由程序展示）、Markdown 正文、修改历史
+// 保险箱条目详情（列表行展开区）：来源与标签、参数区（🔒 值由程序展示）、原图、Markdown 正文、操作与修改历史
 import { useEffect, useState } from 'react';
 import { Badge, Button, Chip, IconButton } from '../../kit';
 import { SecretField } from '../../kit/SecretField';
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '../../kit';
 import { Icon } from '../../icons/Icon';
 import { Markdown } from '../../flow/Markdown';
 import type { VaultMemoClient } from '../../../core/vault/memoClient';
@@ -19,13 +18,12 @@ import {
   relativeTime,
 } from './memoFormat';
 
-export interface MemoDetailProps {
+export interface MemoDetailBodyProps {
   item: VaultItemView;
   types: VaultTypeView[];
   client: VaultMemoClient;
   onEdit: () => void;
   onDelete: () => void;
-  onBack: () => void;
   /** 补填待填的敏感值 */
   onFillSecret: (key: string) => void;
   onToast: (msg: string) => void;
@@ -43,21 +41,21 @@ const FIELD_LABEL: Record<string, string> = {
   ui: '状态',
 };
 
-export function MemoDetail({
+/** 列表行展开后的详情：来源与标签、参数、原图、正文、操作、修改记录（标题由行头展示） */
+export function MemoDetailBody({
   item,
   types,
   client,
   onEdit,
   onDelete,
-  onBack,
   onFillSecret,
   onToast,
   withUnlock,
-}: MemoDetailProps) {
+}: MemoDetailBodyProps) {
   const rows = paramRows(item, types);
   const customs = Object.entries(item.custom ?? {});
   const source = itemSource(item);
-  const updated = relativeTime(hlcToMs(item.updatedHlc));
+  const photo = itemPhoto(item);
   const [history, setHistory] = useState<VaultHistoryItem[] | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
 
@@ -85,58 +83,17 @@ export function MemoDetail({
     });
 
   return (
-    <div className="cz-vault-main__scroll">
-      <div className="cz-vault-detail__head">
-        <IconButton
-          className="cz-vault-detail__back"
-          aria-label="返回列表"
-          variant="ghost"
-          size="sm"
-          onClick={onBack}
-        >
-          <Icon name="chevron-left" size={15} />
-        </IconButton>
-        <h2 className="cz-vault-detail__title">{item.title || '未命名'}</h2>
-        <Button variant="ghost" size="sm" onClick={onEdit}>
-          <Icon name="pencil" size={13} />
-          编辑
-        </Button>
-        <DropdownMenu>
-          <DropdownMenuTrigger asChild>
-            <IconButton aria-label="更多操作" variant="ghost" size="sm">
-              <Icon name="more" size={15} />
-            </IconButton>
-          </DropdownMenuTrigger>
-          <DropdownMenuContent align="end">
-            <DropdownMenuItem
-              onSelect={() => {
-                void copyText(item.note || item.title).then((ok) => ok && onToast('已复制正文'));
-              }}
-            >
-              <Icon name="copy" size={13} />
-              复制正文
-            </DropdownMenuItem>
-            <DropdownMenuItem onSelect={() => setHistoryOpen((v) => !v)}>
-              <Icon name="history" size={13} />
-              {historyOpen ? '收起修改记录' : '查看修改记录'}
-            </DropdownMenuItem>
-            <DropdownMenuItem className="cz-vault-menu-danger" onSelect={onDelete}>
-              <Icon name="trash" size={13} />
-              删除这条
-            </DropdownMenuItem>
-          </DropdownMenuContent>
-        </DropdownMenu>
-      </div>
-
-      <div className="cz-vault-detail__meta">
-        {source && <Badge>{SOURCE_LABEL[source]}</Badge>}
-        {item.tags.map((t) => (
-          <Chip key={t} size="sm" tabIndex={-1}>
-            {t}
-          </Chip>
-        ))}
-        {updated && <span>{updated}更新</span>}
-      </div>
+    <div className="cz-vault-detail">
+      {(source || item.tags.length > 0) && (
+        <div className="cz-vault-detail__meta">
+          {source && <Badge>{SOURCE_LABEL[source]}</Badge>}
+          {item.tags.map((t) => (
+            <Chip key={t} size="sm" tabIndex={-1}>
+              {t}
+            </Chip>
+          ))}
+        </div>
+      )}
 
       {(rows.length > 0 || customs.length > 0) && (
         <div className="cz-vault-fields">
@@ -151,11 +108,7 @@ export function MemoDetail({
                     </Button>
                   </>
                 ) : (
-                  <SecretFieldWithClear
-                    what={r.label}
-                    onReveal={reveal(r.key)}
-                    onToast={onToast}
-                  />
+                  <SecretFieldWithClear what={r.label} onReveal={reveal(r.key)} onToast={onToast} />
                 )
               ) : (
                 <>
@@ -185,11 +138,7 @@ export function MemoDetail({
           {customs.map(([fid, f]) => (
             <FieldRow key={fid} label={f.name} locked={f.sensitive}>
               {f.sensitive ? (
-                <SecretFieldWithClear
-                  what={f.name}
-                  onReveal={reveal(`x.${fid}`)}
-                  onToast={onToast}
-                />
+                <SecretFieldWithClear what={f.name} onReveal={reveal(`x.${fid}`)} onToast={onToast} />
               ) : (
                 <span className="cz-vault-field__text" title={f.value ?? ''}>
                   {f.value}
@@ -200,7 +149,7 @@ export function MemoDetail({
         </div>
       )}
 
-      {itemPhoto(item) && <MemoPhoto client={client} attachmentId={itemPhoto(item)!.id} />}
+      {photo && <MemoPhoto client={client} attachmentId={photo.id} />}
 
       {item.note ? (
         <Markdown className="cz-vault-note" text={item.note} />
@@ -208,9 +157,37 @@ export function MemoDetail({
         <p className="cz-vault-note cz-vault-note--empty">这条还没有内容，点「编辑」补充。</p>
       ) : null}
 
+      <div className="cz-vault-detail__actions">
+        <Button variant="ghost" size="sm" onClick={onEdit}>
+          <Icon name="pencil" size={13} />
+          编辑
+        </Button>
+        {item.note && (
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => {
+              void copyText(item.note).then((ok) => ok && onToast('已复制正文'));
+            }}
+          >
+            <Icon name="copy" size={13} />
+            复制正文
+          </Button>
+        )}
+        <Button variant="ghost" size="sm" aria-expanded={historyOpen} onClick={() => setHistoryOpen((v) => !v)}>
+          <Icon name="history" size={13} />
+          修改记录
+        </Button>
+        <span className="cz-vault-detail__actions-spacer" />
+        <Button variant="ghost" size="sm" className="cz-vault-menu-danger" onClick={onDelete}>
+          <Icon name="trash" size={13} />
+          删除
+        </Button>
+      </div>
+
       {historyOpen && (
         <section className="cz-vault-history" aria-label="修改记录">
-          <div className="cz-vault-history__title">修改记录（只记字段名，不留旧值）</div>
+          <div className="cz-vault-history__title">只记改了哪些字段，不留旧值</div>
           {history === null ? (
             <div className="cz-vault-history__row">读取中…</div>
           ) : history.length === 0 ? (
@@ -229,7 +206,7 @@ export function MemoDetail({
   );
 }
 
-function FieldRow({ label, locked, children }: { label: string; locked: boolean; children: React.ReactNode }) {
+export function FieldRow({ label, locked, children }: { label: string; locked: boolean; children: React.ReactNode }) {
   return (
     <>
       <span className="cz-vault-field__label">
@@ -242,7 +219,7 @@ function FieldRow({ label, locked, children }: { label: string; locked: boolean;
 }
 
 /** SecretField 自带复制；这里额外提供「复制后 30 秒尽力清空剪贴板」的按钮 */
-function SecretFieldWithClear({
+export function SecretFieldWithClear({
   what,
   onReveal,
   onToast,
@@ -274,7 +251,7 @@ function SecretFieldWithClear({
 }
 
 /** 拍照整理时保存的原图：按需取回解密后的字节，用 object URL 展示 */
-function MemoPhoto({ client, attachmentId }: { client: VaultMemoClient; attachmentId: string }) {
+export function MemoPhoto({ client, attachmentId }: { client: VaultMemoClient; attachmentId: string }) {
   const [url, setUrl] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
   useEffect(() => {

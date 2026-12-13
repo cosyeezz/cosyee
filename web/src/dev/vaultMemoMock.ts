@@ -124,7 +124,7 @@ npm --prefix web run test
 光猫(LAN1) -> 主路由(WAN) -> 8口交换机 -> 各房间
 \`\`\``,
       5 * hour,
-      { ui: { source: 'photo' }, uses: 2 },
+      { ui: { source: 'photo', photo: { id: 'att-1', mime: 'image/png', size: 2048 } }, uses: 2 },
     ),
     base(
       'note-3',
@@ -201,6 +201,15 @@ nslookup example.com 223.5.5.5
   ];
 
   const logins: VaultItemView[] = [
+    // 两步验证条目（login + otp）：只该出现在「验证码」页，id 与 ?dev=2fa 的 mock 条目对应
+    base('e-gh', 'GitHub', ['login', 'otp'], [], '', 3 * min, {
+      params: { 'login.username': 'zhangsan@example.com', 'login.password': { has: true }, 'otp.secret': { has: true } },
+      ui: { source: 'session' },
+    }),
+    base('e-cf', 'Cloudflare', ['login', 'otp'], [], '', 2 * hour, {
+      params: { 'login.username': 'ops@example.com', 'otp.secret': { has: true } },
+      ui: { source: 'manual' },
+    }),
     base(
       'login-1',
       'GitHub 公司组织',
@@ -624,7 +633,9 @@ export function makeVaultMemoMock(scene: VaultMemoMockScene): VaultMemoClient {
       return { id: 'att-mock', mime: file.type || 'image/jpeg', size: file.size };
     },
     async photoBlob() {
-      return new Blob([], { type: 'image/png' });
+      // 示意图：浅色底上几行「手写」线条，截图时能看出原图区域
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="480" height="300" viewBox="0 0 480 300"><rect width="480" height="300" fill="#e9e4da"/><g stroke="#6b6357" stroke-width="6" stroke-linecap="round"><path d="M40 60h260"/><path d="M40 110h380"/><path d="M40 160h320"/><path d="M40 210h200"/></g></svg>`;
+      return new Blob([svg], { type: 'image/svg+xml' });
     },
     async replySecret(_sessionId, _cardId, values) {
       if (values) requireUnlocked();

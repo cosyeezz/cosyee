@@ -167,7 +167,10 @@ export class VaultAi {
       if (image && (error instanceof NoTranslateAccountError || (error instanceof Error && error.message === '未安装 Pi'))) {
         throw new VaultAiError('image_route_unsupported', error.message);
       }
-      throw new VaultAiError('organize_failed', 'AI 整理失败，请重试', 502);
+      // Pi 模型列表没有识图能力标识：图片失败多半是模型不识图，提示去换模型
+      throw new VaultAiError('organize_failed', image
+        ? 'AI 整理图片失败：可在保险箱设置的「图片整理」里换一个能识图的模型'
+        : 'AI 整理失败，请重试', 502);
     }
     const draftId = randomUUID();
     const timer = setTimeout(() => this.drafts.delete(draftId), ttl).unref();

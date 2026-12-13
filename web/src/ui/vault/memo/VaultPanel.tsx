@@ -1,19 +1,19 @@
-// 保险箱面板：「验证码 / 账号 / 随笔」三个标签页；账号与随笔为左列表 + 右详情，支持本地搜索（含拼音）与 AI 搜索
+// 保险箱面板：「验证码 / 账号 / 随笔」三个标签页；账号与随笔为单列可展开列表（行内复制、点行展开详情），支持本地搜索（含拼音）与 AI 搜索
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Button, Chip, Dialog, IconButton, SegmentedControl, TextField } from '../../kit';
 import { Icon } from '../../icons/Icon';
 import TwoFactorPanel from '../../twofa/TwoFactorPanel';
 import { defaultVaultMemoClient, VaultLockedError, type VaultMemoClient } from '../../../core/vault/memoClient';
-import { useVaultMemoStore } from '../../../core/vault/memoStore';
+import { copySecretWithClear, useVaultMemoStore } from '../../../core/vault/memoStore';
 import type { VaultItemView, VaultSettings, VaultTypeView } from '../../../core/vault/memoTypes';
 import type { TwoFaClient } from '../../../core/twofa/store';
-import { MemoDetail } from './MemoDetail';
+import { MemoRow } from './MemoRow';
 import { MemoEditForm, type MemoFormValues } from './MemoEditForm';
 import { MemoComposer } from './MemoComposer';
 import { VaultSettingsView } from './VaultSettingsView';
 import { UnlockDialog } from './UnlockDialog';
-import { hlcToMs, noteExcerpt, pendingSecrets, relativeTime } from './memoFormat';
+import { pendingSecrets } from './memoFormat';
 import './VaultPanel.css';
 
 export type VaultTab = 'otp' | 'login' | 'note';
@@ -82,6 +82,8 @@ export function VaultPanel({
   const [formError, setFormError] = useState<string | null>(null);
   const popRef = useRef<HTMLDivElement>(null);
   const toastTimer = useRef<number>(0);
+  /** 会话卡片定位或新建保存后，等该行渲染出来再滚到可见处 */
+  const scrollTo = useRef<string | null>(null);
 
   const memoType = tab === 'note' ? 'note' : 'login';
   const store = useVaultMemoStore({ client, type: memoType });
@@ -105,7 +107,16 @@ export function VaultPanel({
     setInput('');
     setQuery('');
     setSelectedId(focusItemId);
+    scrollTo.current = focusItemId;
   }, [open, focusItemId, initialTab, setQuery, setSelectedId]);
+
+  useEffect(() => {
+    const id = scrollTo.current;
+    if (!id || view !== 'detail' || selected?.id !== id) return;
+    scrollTo.current = null;
+    const el = popRef.current?.querySelector<HTMLElement>(`[data-id="${CSS.escape(id)}"]`);
+    el?.scrollIntoView({ block: 'nearest' });
+  }, [selected?.id, view]);
 
   // 本地搜索防抖；AI 搜索回车才提交（每次提交都会调一次模型）
   useEffect(() => {
@@ -134,6 +145,29 @@ export function VaultPanel({
     [],
   );
 
+  // 验证码页：2FA 条目与保险箱条目同 id，展开时查有没有存密码，复制走解锁 + 30 秒清空
+  const hasPassword = useCallback(
+    async (id: string) => {
+      const it = await client.getItem(id);
+      const v = it.params['login.password'];
+      return !!(v && typeof v === 'object' && (v as { has?: boolean }).has);
+    },
+    [client],
+  );
+  const copyPassword = useCallback(
+    (id: string) => {
+      void (async () => {
+        try {
+          const v = await withUnlock(async () => (await client.reveal(id, 'login.password')) ?? '');
+          if (v && (await copySecretWithClear(v))) showToast('已复制密码，30 秒后清空剪贴板');
+        } catch (e) {
+          showToast(e instanceof Error ? e.message : String(e));
+        }
+      })();
+    },
+    [client, withUnlock, showToast],
+  );
+
   // 外部点击与 Esc 关闭；弹层（解锁框、菜单）打开时不处理
   useEffect(() => {
     if (!open) return;
@@ -150,6 +184,10 @@ export function VaultPanel({
         setView('detail');
         return;
       }
+      if (selected) {
+        setSelectedId(null);
+        return;
+      }
       onClose();
     };
     document.addEventListener('pointerdown', onDown, true);
@@ -158,17 +196,23 @@ export function VaultPanel({
       document.removeEventListener('pointerdown', onDown, true);
       document.removeEventListener('keydown', onKey);
     };
-  }, [open, onClose, disableOutsideClose, unlockAsk, confirmDelete, view]);
+  }, [open, onClose, disableOutsideClose, unlockAsk, confirmDelete, view, selected, setSelectedId]);
+
+  // 带验证码的条目（2FA 同时带 login + otp 类型）只在「验证码」页出现
+  const base = useMemo(
+    () => (memoType === 'login' ? items.filter((it) => !it.types.includes('otp')) : items),
+    [items, memoType],
+  );
 
   const allTags = useMemo(() => {
     const count = new Map<string, number>();
-    for (const it of items) for (const t of it.tags) count.set(t, (count.get(t) ?? 0) + 1);
+    for (const it of base) for (const t of it.tags) count.set(t, (count.get(t) ?? 0) + 1);
     return [...count.entries()].sort((a, b) => b[1] - a[1]).map(([t]) => t);
-  }, [items]);
+  }, [base]);
 
   const shown = useMemo(
-    () => (activeTag ? items.filter((it) => it.tags.includes(activeTag)) : items),
-    [items, activeTag],
+    () => (activeTag ? base.filter((it) => it.tags.includes(activeTag)) : base),
+    [base, activeTag],
   );
 
   const switchTab = (next: VaultTab) => {
@@ -184,6 +228,13 @@ export function VaultPanel({
     setSelectedId(id);
     setView('detail');
     setFormError(null);
+    scrollTo.current = id;
+  };
+
+  const editItem = (id: string) => {
+    setSelectedId(id);
+    setFormError(null);
+    setView('edit');
   };
 
   const saveEdit = async (item: VaultItemView, v: MemoFormValues) => {
@@ -228,7 +279,6 @@ export function VaultPanel({
   if (!open) return null;
 
   const isMemoTab = tab !== 'otp';
-  const showMain = view !== 'detail' || !!selected;
   const organizeEnabled = settings?.ai.organize.enabled ?? true;
   const searchEnabled = settings?.ai.search.enabled ?? true;
   const emptyCopy = EMPTY_COPY[memoType];
@@ -267,15 +317,7 @@ export function VaultPanel({
         />
       );
     }
-    if (!selected) {
-      return (
-        <div className="cz-vault-empty">
-          <Icon name={memoType === 'note' ? 'pencil' : 'key'} size={20} />
-          <p className="cz-vault-empty__title">选择左侧一条查看</p>
-        </div>
-      );
-    }
-    if (view === 'edit') {
+    if (view === 'edit' && selected) {
       const sensitiveHas: Record<string, boolean> = {};
       for (const [k, v] of Object.entries(selected.params)) {
         if (v && typeof v === 'object' && 'has' in v) sensitiveHas[k] = !!(v as { has: boolean }).has;
@@ -283,7 +325,10 @@ export function VaultPanel({
       return (
         <div className="cz-vault-main__scroll">
           <div className="cz-vault-detail__head">
-            <h2 className="cz-vault-detail__title">编辑</h2>
+            <IconButton aria-label="返回列表" variant="ghost" size="sm" onClick={() => setView('detail')}>
+              <Icon name="chevron-left" size={15} />
+            </IconButton>
+            <h2 className="cz-vault-detail__title">编辑「{selected.title || '未命名'}」</h2>
           </div>
           <MemoEditForm
             key={`edit-${selected.id}`}
@@ -301,25 +346,7 @@ export function VaultPanel({
         </div>
       );
     }
-    return (
-      <MemoDetail
-        item={selected}
-        types={types}
-        client={client}
-        onEdit={() => {
-          setFormError(null);
-          setView('edit');
-        }}
-        onDelete={() => setConfirmDelete(selected)}
-        onBack={() => setSelectedId(null)}
-        onFillSecret={() => {
-          setFormError(null);
-          setView('edit');
-        }}
-        onToast={showToast}
-        withUnlock={withUnlock}
-      />
-    );
+    return null;
   })();
 
   const pop = (
@@ -369,17 +396,25 @@ export function VaultPanel({
       </div>
 
       {tab === 'otp' && view !== 'settings' ? (
-        <div className="cz-vault-body cz-vault-body--single">
-          <TwoFactorPanel open embedded onClose={onClose} client={twofaClient} />
+        <div className="cz-vault-body">
+          <TwoFactorPanel
+            open
+            embedded
+            onClose={onClose}
+            client={twofaClient}
+            focusId={tab === initialTab ? focusItemId : null}
+            hasPassword={hasPassword}
+            onCopyPassword={copyPassword}
+          />
         </div>
-      ) : tab === 'otp' ? (
-        <div className="cz-vault-body cz-vault-body--single">
+      ) : main ? (
+        <div className="cz-vault-body">
           <section className="cz-vault-main">{main}</section>
         </div>
       ) : (
-        <div className="cz-vault-body" data-view={showMain ? 'detail' : 'list'}>
-          <aside className="cz-vault-side" aria-label={memoType === 'note' ? '随笔列表' : '账号列表'}>
-            <div className="cz-vault-side__search">
+        <div className="cz-vault-body">
+          <div className="cz-vault-bar">
+            <div className="cz-vault-bar__search">
               <TextField
                 size="sm"
                 type="search"
@@ -410,7 +445,7 @@ export function VaultPanel({
               </Chip>
             </div>
             {allTags.length > 0 && (
-              <div className="cz-vault-side__tags" role="group" aria-label="按标签筛选">
+              <div className="cz-vault-bar__tags" role="group" aria-label="按标签筛选">
                 {allTags.map((t) => (
                   <Chip
                     key={t}
@@ -424,7 +459,9 @@ export function VaultPanel({
                 ))}
               </div>
             )}
-            {aiSearch && fallback && query && <p className="cz-vault-side__hint">模型不可用，已改用本地搜索</p>}
+            {aiSearch && fallback && query && <p className="cz-vault-bar__hint">模型不可用，已改用本地搜索</p>}
+          </div>
+          <div className="cz-vault-scroll">
             {error ? (
               <div className="cz-vault-empty">
                 <p className="cz-vault-empty__title">加载失败</p>
@@ -451,39 +488,26 @@ export function VaultPanel({
                 </div>
               )
             ) : (
-              <ul className="cz-vault-list" role="listbox" aria-label="条目">
-                {shown.map((it) => {
-                  const pending = pendingSecrets(it).length > 0;
-                  const user = typeof it.params['login.username'] === 'string' ? (it.params['login.username'] as string) : '';
-                  const sub = memoType === 'login' ? user || noteExcerpt(it.note, 40) : noteExcerpt(it.note, 60);
-                  return (
-                    <li
-                      key={it.id}
-                      className="cz-vault-row"
-                      role="option"
-                      tabIndex={0}
-                      aria-selected={selected?.id === it.id && view !== 'compose' && view !== 'settings'}
-                      onClick={() => openItem(it.id)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' || e.key === ' ') {
-                          e.preventDefault();
-                          openItem(it.id);
-                        }
-                      }}
-                    >
-                      <div className="cz-vault-row__top">
-                        <span className="cz-vault-row__title">{it.title || '未命名'}</span>
-                        {pending && <span className="cz-vault-row__dot" aria-label="有待补填的密码" />}
-                        <span className="cz-vault-row__time">{relativeTime(hlcToMs(it.updatedHlc), now)}</span>
-                      </div>
-                      {sub && <div className="cz-vault-row__sub">{sub}</div>}
-                    </li>
-                  );
-                })}
+              <ul className="cz-vault-list" aria-label={memoType === 'note' ? '随笔' : '账号'}>
+                {shown.map((it) => (
+                  <MemoRow
+                    key={it.id}
+                    item={it}
+                    kind={memoType}
+                    types={types}
+                    client={client}
+                    open={selected?.id === it.id}
+                    now={now}
+                    onToggle={() => setSelectedId(selected?.id === it.id ? null : it.id)}
+                    onEdit={() => editItem(it.id)}
+                    onDelete={() => setConfirmDelete(it)}
+                    onToast={showToast}
+                    withUnlock={withUnlock}
+                  />
+                ))}
               </ul>
             )}
-          </aside>
-          <section className="cz-vault-main">{main}</section>
+          </div>
         </div>
       )}
 
