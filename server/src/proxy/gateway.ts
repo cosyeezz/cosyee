@@ -16,6 +16,8 @@ export interface GatewayRoute {
   upstreamError?: string;
 }
 
+type DirectTarget = Pick<DirectSocketInfo, 'remoteAddress' | 'remotePort'>;
+
 export interface DirectSocketInfo {
   localAddress: string;
   localPort: number;
@@ -53,7 +55,7 @@ export class ProxyGateway {
   private server: http.Server | null = null;
   private readonly sockets = new Set<net.Socket>();
   private readonly direct = new Map<net.Socket, DirectSocketInfo>();
-  private readonly pendingDirect = new Map<AbortController, string>();
+  private readonly pendingDirect = new Map<AbortController, { host: string; attempts: DirectTarget[] }>();
   private boundPort: number | null = null;
 
   constructor(private readonly deps: GatewayDeps) {}
@@ -71,11 +73,15 @@ export class ProxyGateway {
     return [...this.direct.values()];
   }
 
+  pendingDirectTargets(): DirectTarget[] {
+    return [...this.pendingDirect.values()].flatMap(entry => entry.attempts);
+  }
+
   /** 重新开启代理或移除直连项后，旧 CONNECT 隧道也必须服从新策略。 */
   revokeDisallowedDirect(): void {
     const { mode, matcher } = this.deps.route();
     if (mode === 'off') return;
-    for (const [controller, host] of this.pendingDirect) {
+    for (const [controller, { host }] of this.pendingDirect) {
       if (!matcher.match(host)) controller.abort();
     }
     for (const [sock, info] of this.direct) {
@@ -144,10 +150,12 @@ export class ProxyGateway {
     if ('error' in d) throw new Error(d.error);
     if ('direct' in d) {
       const controller = new AbortController();
-      this.pendingDirect.set(controller, host);
+      const attempts: DirectTarget[] = [];
+      this.pendingDirect.set(controller, { host, attempts });
       let sock: net.Socket;
       try {
-        sock = await (this.deps.connectDirect ?? connectDirect)(host, port, undefined, controller.signal);
+        sock = await (this.deps.connectDirect ?? connectDirect)(host, port, undefined, controller.signal,
+          (remoteAddress, remotePort) => { attempts.push({ remoteAddress, remotePort }); });
       } finally {
         this.pendingDirect.delete(controller);
       }

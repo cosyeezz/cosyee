@@ -44,9 +44,10 @@ export class TunnelError extends Error {
 
 const CONNECT_TIMEOUT_MS = 10_000;
 
-function connectTcp(host: string, port: number, timeoutMs: number, signal?: AbortSignal): Promise<net.Socket> {
+function connectTcp(host: string, port: number, timeoutMs: number, signal?: AbortSignal, onAttempt?: (ip: string, port: number) => void): Promise<net.Socket> {
   return new Promise((resolve, reject) => {
     const sock = net.connect({ host, port, signal });
+    if (onAttempt) sock.on('connectionAttempt', onAttempt);
     const fail = (e: Error) => {
       sock.destroy();
       reject(e);
@@ -62,9 +63,9 @@ function connectTcp(host: string, port: number, timeoutMs: number, signal?: Abor
 }
 
 /** 直连目标 */
-export async function connectDirect(host: string, port: number, timeoutMs = CONNECT_TIMEOUT_MS, signal?: AbortSignal): Promise<net.Socket> {
+export async function connectDirect(host: string, port: number, timeoutMs = CONNECT_TIMEOUT_MS, signal?: AbortSignal, onAttempt?: (ip: string, port: number) => void): Promise<net.Socket> {
   try {
-    return await connectTcp(host, port, timeoutMs, signal);
+    return await connectTcp(host, port, timeoutMs, signal, onAttempt);
   } catch (e) {
     if (e instanceof TunnelError) throw e;
     throw new TunnelError(`直连 ${host}:${port} 失败: ${(e as Error).message}`, 'target_unreachable');

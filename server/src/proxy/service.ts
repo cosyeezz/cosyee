@@ -57,6 +57,7 @@ export class ProxyService {
   readonly kernel: KernelManager;
   readonly monitor = new ProxyMonitor(() => ({
     matcher: this.matcher, upstream: this.upstream, direct: this.directSockets(), kernel: this.kernel.pids(),
+    pending: this.pendingDirect(), selfPid: process.pid,
   }));
   lastCheck: ProxySelfCheckResult | null = null;
 
@@ -369,6 +370,10 @@ export class ProxyService {
   /** 网关登记的合法直连（P3 泄露监控用） */
   directSockets() {
     return this.gateway?.directSockets() ?? [];
+  }
+
+  pendingDirect() {
+    return this.gateway?.pendingDirectTargets() ?? [];
   }
 }
 

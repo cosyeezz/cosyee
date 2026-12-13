@@ -118,6 +118,8 @@ export interface Exclusions {
   matcher: DirectMatcher;
   hostFor?: (remote: string) => string | undefined;
   direct: Pick<DirectSocketInfo, 'localPort' | 'remoteAddress' | 'remotePort'>[];
+  pending?: Pick<DirectSocketInfo, 'remoteAddress' | 'remotePort'>[];
+  selfPid?: number;
   kernel: number[];
   upstream: string[];
   port?: number;
@@ -126,6 +128,7 @@ export interface Exclusions {
 export function leaks(s: Snapshot, tree: Map<number, Tracked>, exclude: Exclusions, now: number) {
   const listens = new Set(s.listens.map(l => l.pid + ':' + l.localPort));
   const direct = new Set(exclude.direct.map(d => [d.localPort, ip(d.remoteAddress), d.remotePort].join('|')));
+  const pending = new Set(exclude.pending?.map(d => ip(d.remoteAddress) + '|' + d.remotePort));
   const found = new Map<string, ProxyLeakEvent>();
   for (const c of s.conns) {
     const { pid, localPort, remotePort, state } = c;
@@ -136,6 +139,7 @@ export function leaks(s: Snapshot, tree: Map<number, Tracked>, exclude: Exclusio
     if (/^127\./.test(remote) || ['0.0.0.0', '::', '::1'].includes(remote) || exclude.matcher.match(remote)) continue;
     if (remotePort === exclude.port && exclude.upstream.includes(remote)) continue;
     if (direct.has([localPort, remote, remotePort].join('|'))) continue;
+    if (pid === exclude.selfPid && pending.has(remote + '|' + remotePort)) continue;
     const host = exclude.hostFor?.(remote);
     if (host && exclude.matcher.match(host)) continue;
     const id = [pid, p.startTime, p.name, remote, remotePort].join('|');

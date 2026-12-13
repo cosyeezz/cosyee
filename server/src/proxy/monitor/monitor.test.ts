@@ -64,6 +64,24 @@ const c = { pid: root.pid, localAddress: '10.0.0.1', localPort: 6000, remoteAddr
 const snapshot: Snapshot = { procs: [root], listens: [], conns: [c] };
 const ctx = { matcher: createDirectMatcher(['10.0.0.0/8'], []), kernel: [], direct: [], upstream: [] };
 const tracked = new Tree().update([root], []);
+const dialing = { ...ctx, selfPid: root.pid, pending: [{ remoteAddress: '::ffff:1.2.3.4', remotePort: 443 }] };
+
+it('建立中直连排除服务端自身同目标的 SYN_SENT 和 ESTABLISHED', () => {
+  const conns = [c, { ...c, state: 'SYN_SENT' }];
+  expect(leaks({ ...snapshot, conns }, tracked, dialing, 1)).toEqual([]);
+});
+
+it('子进程连接建立中直连的同一目标仍报警', () => {
+  const procs = [root, child];
+  const s = { ...snapshot, procs, conns: [{ ...c, pid: child.pid }] };
+  expect(leaks(s, new Tree().update(procs, []), dialing, 1)).toHaveLength(1);
+});
+
+it('服务端自身连接其他端口或 IP 仍报警', () => {
+  const conns = [{ ...c, remotePort: 80 }, { ...c, remoteAddress: '1.2.3.5', state: 'SYN_SENT' }];
+  expect(leaks({ ...snapshot, conns }, tracked, dialing, 1)).toHaveLength(2);
+});
+
 
 it('子孙继承最近登记的身份，直连整树排除，晚到登记覆盖上次身份', () => {
   const tree = new Tree();

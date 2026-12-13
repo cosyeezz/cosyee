@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { Agent, ProxyAgent, fetch as undiciFetch, getGlobalDispatcher, setGlobalDispatcher } from 'undici';
 import { DEFAULT_DIRECT_CIDRS, DEFAULT_DIRECT_DOMAINS } from '@cosyee/shared';
 import { createDirectMatcher } from './match.js';
+import { connectDirect } from './upstream.js';
 import { ProxyGateway, type GatewayRoute } from './gateway.js';
 import { CosyeeDispatcher } from './dispatcher.js';
 import { acceptLanguageFor, probeExit } from './exit.js';
@@ -151,6 +152,42 @@ describe('网关：SOCKS5 上游', () => {
 });
 
 describe('网关：合法直连登记', () => {
+  it('CONNECT 拨号期间登记目标，完成后转为已连接的 socket', async () => {
+    const org = origin();
+    const port = await listen(org.srv);
+    let started!: () => void;
+    let resume!: () => void;
+    const attempted = new Promise<void>(resolve => { started = resolve; });
+    const gate = new Promise<void>(resolve => { resume = resolve; });
+    const gw = new ProxyGateway({
+      route: () => ({ mode: 'custom', matcher: createDirectMatcher(['127.0.0.0/8'], []), upstream: null }),
+      connectDirect: async (host, port, timeout, signal, onAttempt) => {
+        const sock = await connectDirect(host, port, timeout, signal, onAttempt);
+        started();
+        await gate;
+        return sock;
+      },
+    });
+    await gw.listen(0);
+    const s = net.connect(gw.port!, '127.0.0.1');
+    try {
+      s.write(`CONNECT 127.0.0.1:${port} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n\r\n`);
+      await attempted;
+      const target = { remoteAddress: '127.0.0.1', remotePort: port };
+      expect(gw.pendingDirectTargets()).toEqual([target]);
+      expect(gw.directSockets()).toEqual([]);
+      resume();
+      await new Promise(r => s.once('data', r));
+      expect(gw.pendingDirectTargets()).toEqual([]);
+      expect(gw.directSockets()).toMatchObject([target]);
+    } finally {
+      resume();
+      s.destroy();
+      await gw.close();
+      await closeSrv(org.srv);
+    }
+  });
+
   it('白名单 CONNECT 登记 reason=whitelist，socket 关闭后注销', async () => {
     const org = origin();
     const orgPort = await listen(org.srv);
