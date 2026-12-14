@@ -1,7 +1,7 @@
 // Codex CLI 的 app-server（codex app-server --listen stdio://）常驻进程池：结构与 acp.ts 的 AcpPool 对应——
 // 按「可执行文件 + 账号 + 工作区」分桶，每进程多线程（thread）并发 + 弹性扩容，绝不跨账号或跨 cwd 复用；
 // 用「首次输出看门狗 + 空闲看门狗 + 崩溃重试一次」兜底。线路层是 jsonRpc.ts，事件翻译是 codexEvents.ts。
-import { assertProxyReady } from '../proxy/runtime.js';
+import { proxyPending, waitProxyReady, assertProxyReady } from '../proxy/runtime.js';
 import { type ChildProcess, spawn as nodeSpawn } from 'node:child_process';
 import path from 'node:path';
 import { scheduler } from '../scheduler/index.js';
@@ -173,6 +173,7 @@ interface CwdPool {
   readonly cwdKey: string;
   procs: CodexProc[];
   waiters: Waiter[];
+  waitingForProxy?: boolean;
 }
 
 export interface Ctx {
@@ -419,6 +420,7 @@ export class CodexProc {
             // 覆盖表按字面量匹配服务名，包括名称中的点；空表无法清除继承的服务。
             const servers = active.map((name) => `${JSON.stringify(name)}={ enabled=false }`).join(', ');
             await this.closeBootstrapProcess();
+            if (proxyPending()) await waitProxyReady();
             if (this.dead) throw this.deathError;
             this.connect(info.execPath, cwd, [...args, '-c', `mcp_servers={ ${servers} }`]);
             await this.initialize();
@@ -880,6 +882,22 @@ export class CodexPool {
   private drainWaiters(key: string, execPath: string, cwd: string, account: CodexAccountRef): void {
     const bucket = this.buckets.get(key);
     if (!bucket) return;
+    if (bucket.waiters.length && proxyPending()) {
+      if (bucket.waitingForProxy) return;
+      bucket.waitingForProxy = true;
+      void waitProxyReady().then(() => {
+        bucket.waitingForProxy = false;
+        if (this.buckets.get(key) === bucket) this.drainWaiters(key, execPath, cwd, account);
+      }, error => {
+        bucket.waitingForProxy = false;
+        for (const w of bucket.waiters.splice(0)) {
+          w.signal.removeEventListener('abort', w.onAbort);
+          w.reject(error);
+        }
+        this.maybeCleanBucket(key);
+      });
+      return;
+    }
     while (bucket.waiters.length > 0) {
       const w = bucket.waiters[0]!;
       if (w.signal.aborted) {
@@ -904,6 +922,7 @@ export class CodexPool {
 
   /** 占一个进程槽位（必要时扩容或 FIFO 排队），并等进程 initialize 完成 */
   private async acquireSlot(execPath: string, cwd: string, account: CodexAccountRef, signal: AbortSignal, sessionId?: string): Promise<Lease> {
+    if (proxyPending()) await waitProxyReady({ signal });
     if (signal.aborted) throw cancelled();
     const key = this.keyOf(execPath, cwd, account.id);
     const bucket = this.getBucket(key, account.id, this.cwdKeyOf(execPath, cwd));
@@ -944,6 +963,7 @@ export class CodexPool {
 
   /** 仅用于 models() / readAccount() 等读取：取现有进程或起一个，不占 prompt 槽位 */
   private async getAnyProc(execPath: string, cwd: string, account: CodexAccountRef): Promise<CodexProc> {
+    if (proxyPending()) await waitProxyReady();
     const key = this.keyOf(execPath, cwd, account.id);
     const bucket = this.getBucket(key, account.id, this.cwdKeyOf(execPath, cwd));
     let p = bucket.procs.find((x) => !x.dead && !x.draining && x.generation === this.generation);
@@ -954,6 +974,10 @@ export class CodexPool {
 
   /** 后台预热该工作区：还没有活进程就起一个并完成握手，失败静默 */
   prewarm(execPath: string, cwd: string, account: CodexAccountRef = defaultAccount()): void {
+    if (proxyPending()) {
+      void waitProxyReady().then(() => this.prewarm(execPath, cwd, account)).catch(() => {});
+      return;
+    }
     const key = this.keyOf(execPath, cwd, account.id);
     const bucket = this.getBucket(key, account.id, this.cwdKeyOf(execPath, cwd));
     if (bucket.procs.some((p) => !p.dead && !p.draining && p.generation === this.generation)) return;
@@ -1898,6 +1922,7 @@ const versionCache = new Map<string, { version: string | null; at: number }>();
 function cachedVersion(info: CodexInfo): string | null {
   const hit = versionCache.get(info.execPath);
   if (hit && (hit.version !== null || Date.now() - hit.at < 60_000)) return hit.version;
+  if (proxyPending()) return hit?.version ?? null;
   const version = probeCodexVersion(info.execPath, codexAccountEnv(null));
   versionCache.set(info.execPath, { version, at: Date.now() });
   return version;

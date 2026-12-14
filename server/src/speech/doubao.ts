@@ -1,6 +1,7 @@
 // 豆包语音云端实现：
 // - 朗读（TTS）：HTTP 单向流式接口（seed-tts-2.0），按行返回 NDJSON，PCM 24kHz → 复用本机后处理链生成 WAV
 // - 识别（STT）：WebSocket 二进制帧协议（volc.seedasr.sauc.duration），16kHz PCM 按 200ms 分包发送，支持热词
+import { proxyPending, waitProxyReady } from '../proxy/runtime.js';
 import crypto from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
 import zlib from 'node:zlib';
@@ -440,6 +441,7 @@ export class DoubaoSpeech {
       },
     };
 
+    if (proxyPending()) await waitProxyReady();
     return new Promise<{ text: string; logid?: string; audioSeconds: number }>((resolve, reject) => {
       let settled = false;
       let logid: string | undefined;

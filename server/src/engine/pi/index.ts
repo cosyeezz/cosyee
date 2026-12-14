@@ -1,3 +1,4 @@
+import { proxyPending, waitProxyReady } from '../../proxy/runtime.js';
 import { scheduler } from '../../scheduler/index.js';
 import fs from 'node:fs';
 import { Sessions } from '../../sessions.js';
@@ -166,6 +167,7 @@ export class PiEngine extends EngineCore implements MainEngine {
   }
 
   private async boot() {
+    if (proxyPending()) await waitProxyReady();
     const dir = path.join(cosyeeHome(), 'pi-sessions');
     const { accountDir, piPath } = this.extra;
     const info = resolvePiInfo({ ...process.env, COSYEE_PI: piPath });

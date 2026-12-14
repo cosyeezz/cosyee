@@ -533,6 +533,7 @@ describe('设置与服务', () => {
       vi.spyOn(svc.kernel, 'upstream').mockReturnValue({ upstream: { kind: 'http', host: '127.0.0.1', port } });
       vi.spyOn(svc.kernel, 'selectedReady').mockReturnValue(true);
       await svc.kernel.apply();
+      await vi.waitFor(() => expect(svc.status().readiness.state).toBe('ready'));
       for (const response of await Promise.all(requests)) expect(response).toContain('200');
     } finally {
       await svc.stop();
@@ -609,6 +610,52 @@ describe('设置与服务', () => {
     }
   });
 
+  it('网关按退避重试，健康恢复后连续两次失败才降级', async () => {
+    const store = new ProxySettingsStore(path.join(dir, 'settings.json'));
+    let now = 0;
+    let attempts = 0;
+    const upstream = net.createServer(socket => socket.end());
+    const port = await listen(upstream);
+    await closeSrv(upstream);
+    const broadcast = vi.fn();
+    const svc = new ProxyService({
+      store, timers: false, applyGlobals: false, now: () => now, broadcast,
+      gateway: route => {
+        if (++attempts <= 2) throw new Error('listen failed');
+        return new ProxyGateway({ route });
+      },
+      probe204: async () => true,
+      probeExit: async () => { throw Error('offline'); },
+    });
+    try {
+      expect(svc.status().readiness.state).toBe('off');
+      await svc.update({ mode: 'custom', customUrl: `http://127.0.0.1:${port}` });
+      expect(svc.status().readiness.state).toBe('failed');
+      for (now of [4999, 5000, 14999]) await svc['tick']();
+      expect(attempts).toBe(2);
+      now = 15000;
+      await svc['tick']();
+      expect(svc.status().readiness.state).toBe('connecting');
+      now += 30000;
+      await svc['tick']();
+      expect(svc.status().readiness.state).toBe('failed');
+      await new Promise<void>(resolve => upstream.listen(port, '127.0.0.1', resolve));
+      await svc['tick']();
+      expect(broadcast).toHaveBeenLastCalledWith({ t: 'proxy.state', readiness: { state: 'ready', since: now } });
+      svc['settings'].mode = 'kernel';
+      expect(svc['computeReadiness']().state).toBe('failed');
+      svc['settings'].mode = 'custom';
+      await closeSrv(upstream);
+      await svc['tcpCheck']();
+      expect(svc.status().readiness.state).toBe('ready');
+      await svc['tcpCheck']();
+      expect(svc.status().readiness.state).toBe('failed');
+    } finally {
+      if (upstream.listening) await closeSrv(upstream);
+      await svc.stop();
+    }
+  });
+
   it('网关启动及更新失败时用户直连域名也阻断', async () => {
     const store = new ProxySettingsStore(path.join(dir, 'settings.json'));
     store.save({ ...defaultProxySettings(), mode: 'system' });
@@ -618,7 +665,14 @@ describe('设置与服务', () => {
       await svc.start();
       expect(svc.status().gatewayError).toContain('listen failed');
       expect(() => d.pick('https://outside.test')).toThrow('listen failed');
-      await expect(undiciFetch('https://outside.test', { dispatcher: d })).rejects.toThrow();
+      vi.useFakeTimers();
+      try {
+        const failed = expect(undiciFetch('https://outside.test', { dispatcher: d })).rejects.toThrow();
+        await vi.advanceTimersByTimeAsync(30000);
+        await failed;
+      } finally {
+        vi.useRealTimers();
+      }
       const result = await svc.updateWithStatus({ directDomains: ['inside.test'] });
       expect(result.restartRequired).toBe(true);
       expect(result.status.health.reachable).toBe(false);

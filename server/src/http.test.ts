@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import zlib from 'node:zlib';
+import { getProxyReadiness } from './proxy/runtime.js';
 import { WebSocket } from 'ws';
 import { createHandler, parseRange, parseVideoTime, sendJsonMaybeGzip, ttsAudioContentType } from './http.js';
 import type { HttpDeps } from './http.js';
@@ -610,6 +611,19 @@ describe('WebSocket', () => {
       ws.on('unexpected-response', (_req, res) => resolve({ ok: false, ws, code: res.statusCode }));
       ws.on('error', () => resolve({ ok: false, ws }));
     });
+
+  it('连接后首条消息下发当前代理就绪状态', async () => {
+    const ws = new WebSocket(`ws://127.0.0.1:${srv.port}/ws`);
+    try {
+      const first = await new Promise((resolve, reject) => {
+        ws.once('message', data => resolve(JSON.parse(data.toString())));
+        ws.once('error', reject);
+      });
+      expect(first).toEqual({ t: 'proxy.state', readiness: getProxyReadiness() });
+    } finally {
+      ws.close();
+    }
+  });
 
   it('Origin 不对 403；非 /ws 路径 404', async () => {
     const wsBase = `ws://127.0.0.1:${srv.port}`;

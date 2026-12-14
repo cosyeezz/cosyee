@@ -1,7 +1,7 @@
 // 通用 ACP（Agent Client Protocol）常驻进程池与后端骨架：
 // 按 可执行文件 + 账号 + cwd 分桶，每进程多并发 + 弹性扩容，绝不跨账号或跨 cwd 复用。
 // 各 CLI 差异通过 AcpFlavor 注入（启动参数/env、session/new 附加参数、会话配置钩子、权限应答、模型解析、用量适配器、认证/重试判定等）。
-import { assertProxyReady } from '../proxy/runtime.js';
+import { proxyPending, waitProxyReady, assertProxyReady } from '../proxy/runtime.js';
 import { type ChildProcess, spawn as nodeSpawn } from 'node:child_process';
 import path from 'node:path';
 import { scheduler } from '../scheduler/index.js';
@@ -425,6 +425,7 @@ interface CwdPool {
   readonly cwdKey: string;
   procs: AcpProc[];
   waiters: Waiter[];
+  waitingForProxy?: boolean;
 }
 
 interface Ctx {
@@ -1034,6 +1035,22 @@ export class AcpPool {
   private drainWaiters(key: string, binPath: string, cwd: string, account: AcpAccountRef, variant = ''): void {
     const bucket = this.buckets.get(key);
     if (!bucket) return;
+    if (bucket.waiters.length && proxyPending()) {
+      if (bucket.waitingForProxy) return;
+      bucket.waitingForProxy = true;
+      void waitProxyReady().then(() => {
+        bucket.waitingForProxy = false;
+        if (this.buckets.get(key) === bucket) this.drainWaiters(key, binPath, cwd, account, variant);
+      }, error => {
+        bucket.waitingForProxy = false;
+        for (const w of bucket.waiters.splice(0)) {
+          w.signal.removeEventListener('abort', w.onAbort);
+          w.reject(error);
+        }
+        this.maybeCleanBucket(key);
+      });
+      return;
+    }
     while (bucket.waiters.length > 0) {
       const w = bucket.waiters[0]!;
       if (w.signal.aborted) {
@@ -1058,6 +1075,7 @@ export class AcpPool {
 
   /** 占一个进程槽位（必要时扩容或 FIFO 排队），并等进程 initialize 完成 */
   private async acquireSlot(binPath: string, cwd: string, account: AcpAccountRef, signal: AbortSignal, sessionId?: string, variant = ''): Promise<Lease> {
+    if (proxyPending()) await waitProxyReady({ signal });
     if (signal.aborted) throw cancelled();
     const key = this.keyOf(binPath, cwd, account.id, variant);
     const bucket = this.getBucket(key, account.id, this.cwdKeyOf(binPath, cwd));
@@ -1111,6 +1129,7 @@ export class AcpPool {
    * 单进程只跑一个 prompt 的后端（同进程并发会吞结果）不碰正在跑任务的进程
    */
   private async getAnyProc(binPath: string, cwd: string, account: AcpAccountRef): Promise<AcpProc> {
+    if (proxyPending()) await waitProxyReady();
     const key = this.keyOf(binPath, cwd, account.id);
     const bucket = this.getBucket(key, account.id, this.cwdKeyOf(binPath, cwd));
     const usable = (x: AcpProc) => !x.dead && !x.draining && x.generation === this.generation;
@@ -1133,6 +1152,10 @@ export class AcpPool {
 
   /** 后台预热该工作区：还没有活进程就起一个，建并关一个临时会话触发后端冷启动，失败静默 */
   prewarm(binPath: string, cwd: string, account: AcpAccountRef = DEFAULT_ACP_ACCOUNT): void {
+    if (proxyPending()) {
+      void waitProxyReady().then(() => this.prewarm(binPath, cwd, account)).catch(() => {});
+      return;
+    }
     const key = this.keyOf(binPath, cwd, account.id);
     const bucket = this.getBucket(key, account.id, this.cwdKeyOf(binPath, cwd));
     if (bucket.procs.some((p) => !p.dead && !p.draining && p.generation === this.generation)) return;

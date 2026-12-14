@@ -4,7 +4,7 @@
 // 登录态以令牌文件是否存在为准；邮箱优先读令牌文件的 id_token_email，探测结果可作补充，不落盘。
 // 套餐与额度仅放内存缓存：有存活委派进程时直接读它的 language server，没有时后台起一次性 agy acp 探测并清理空会话。
 // 列表与日志绝不下发 / 记录令牌、授权码；判重只存邮箱的 sha256 哈希。
-import { assertProxyReady } from '../proxy/runtime.js';
+import { proxyPending, waitProxyReady, assertProxyReady } from '../proxy/runtime.js';
 import { type ChildProcess, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -745,12 +745,13 @@ export class AgyAccounts {
    * 一次性起 agy acp 做 initialize + session/new，读出套餐、邮箱与额度后立刻结束进程，
    * 并清理本次探测留下的 conversations/<sid>.db* 与 brain/<sid>。
    */
-  probeDir(dir: string): Promise<ProbeResult> {
+  async probeDir(dir: string): Promise<ProbeResult> {
     const agyPath = this.resolveFn();
     if (!agyPath) return Promise.resolve({ kind: 'error' });
     const cwd = os.tmpdir();
     const args = ['acp', ...agyAccountArgs(dir)];
     const logDir = path.join(dir, 'log');
+    if (proxyPending()) await waitProxyReady();
     const env = agyAccountEnv(dir);
     let proc: ChildProcess;
     try {
@@ -943,7 +944,7 @@ export class AgyAccounts {
     return p;
   }
 
-  private execTestAccount(
+  private async execTestAccount(
     agyPath: string,
     id: string,
     dir: string,
@@ -955,6 +956,7 @@ export class AgyAccounts {
     ensureAgyDelegateAgent(agyGeminiDir(dir));
     const args = ['acp', '--dangerously-skip-permissions', '--agent', AGY_DELEGATE_AGENT_NAME, ...agyAccountArgs(dir)];
     const logDir = path.join(dir, 'log');
+    if (proxyPending()) await waitProxyReady();
     const env = agyAccountEnv(dir);
     let proc: ChildProcess;
     try {

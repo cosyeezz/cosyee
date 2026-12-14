@@ -6,6 +6,7 @@
 // - 自动压缩：按模型窗口写账号目录的 settings.json，让上下文用到统一触发点就压缩（见 ensurePiCompactionSettings）；
 // - 系统提示词（角色说明 + 智能体正文）写进账号目录里的文件，用 --append-system-prompt <文件> 传，续聊时再传同一个文件；
 // - 取消：发 abort，等 agent_settled，超时就杀进程。
+import { proxyPending, waitProxyReady } from '../proxy/runtime.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -382,6 +383,7 @@ export class PiBackend implements DelegateBackend {
     if (inflight) return inflight;
     const p = (async () => {
       // 不加 --offline：让 Pi 顺便刷新它的在线模型目录（写进账号目录，之后离线运行也能用上新模型）
+      if (proxyPending()) await waitProxyReady();
       const proc = this.spawnRpc(info, account, cwd, [
         '--mode', 'rpc', '--no-session', '--no-extensions', '--no-skills', '--no-prompt-templates', '--no-themes', '--no-mcp', '--no-approve', '--no-context-files',
       ]);
@@ -528,6 +530,7 @@ export class PiBackend implements DelegateBackend {
     let proc: PiRpcProcess;
     let live: { exited: Promise<unknown>; proc: PiRpcProcess; at: number };
     try {
+      if (proxyPending()) await waitProxyReady();
       ({ proc, live } = this.startSessionProc({
         info,
         account,
@@ -763,6 +766,7 @@ export class PiBackend implements DelegateBackend {
     let proc: PiRpcProcess;
     let live: { exited: Promise<unknown>; proc: PiRpcProcess; at: number };
     try {
+      if (proxyPending()) await waitProxyReady();
       ({ proc, live } = this.startSessionProc({
         info,
         account,

@@ -2,6 +2,7 @@
 // - HTTP 单向流式：POST https://voice.cn-beijing.volces.com/api/v3/text-to-speech/{voice_id}/streaming（JSONL）
 // - WebSocket 双向流式：wss://voice.cn-beijing.volces.com/api/v3/text-to-speech/{voice_id}/streaming-input（JSON 文本帧）
 // - 鉴权头仅 X-Api-Key + X-Request-Id，不携带 X-Api-Resource-Id。
+import { proxyPending, waitProxyReady } from '../proxy/runtime.js';
 import crypto from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
 import type { SpeechPronunciationRule } from '@cosyee/shared';
@@ -512,6 +513,7 @@ export class Doubao3BidiTtsClient {
       return this._sessionId ?? sessId;
     }
 
+    if (proxyPending()) await waitProxyReady();
     // 配置变更或尚无连接：重建连接并完成 init → ready
     this.resetConnection();
     this.session = sess;

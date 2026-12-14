@@ -10,7 +10,7 @@
 // 后台再用 _codebuddy.ai/getUserInfo（不调用模型）确认登录有效、补企业名，结果只放内存。
 // 判重：只存 account.uid 的 sha256 哈希。
 import { formatSpawnCmd, recordChild } from '../childRegistry.js';
-import { assertProxyReady } from '../proxy/runtime.js';
+import { proxyPending, waitProxyReady, assertProxyReady } from '../proxy/runtime.js';
 import { type ChildProcess, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -694,7 +694,8 @@ export class CodeBuddyAccounts {
   }
 
   /** 起一次性 codebuddy --acp：initialize → _codebuddy.ai/getUserInfo（不调用模型、不建会话），读完就结束进程 */
-  probeDir(dir: string): Promise<CodeBuddyProbeResult> {
+  async probeDir(dir: string): Promise<CodeBuddyProbeResult> {
+    if (proxyPending()) await waitProxyReady();
     const bin = this.resolveFn();
     if (!bin) return Promise.resolve({ kind: 'error' });
     ensureCodeBuddySettings(dir);
@@ -852,6 +853,7 @@ export class CodeBuddyAccounts {
     if (this.busy()) throw new HttpError(409, '已有一个登录正在进行');
     const target = this.parseTarget(opts.accountId);
     if (method === 'importLocal') return this.importLocal(target, cleanLabel(opts.label));
+    if (proxyPending()) return waitProxyReady().then(() => this.startLogin(opts));
     return this.startBrowserLogin(bin, target, cleanLabel(opts.label));
   }
 

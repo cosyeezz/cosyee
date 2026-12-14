@@ -1,3 +1,4 @@
+import { proxyPending, waitProxyReady } from '../proxy/runtime.js';
 import { handoffPrefKey } from '@cosyee/shared';
 import { readSkillEffectiveFiles } from '../evolve/skillOpt.js';
 import { SKILL_DIR_BY_NAME, listUserSkills } from '../evolve/targets.js';
@@ -175,6 +176,7 @@ export interface ManagerOptions {
   /** 会话因错误停止的记录与自动重试存储；不传则关闭该功能（旧测试） */
   stops?: StopStore;
   /** 自动重试轮询间隔（毫秒），默认 60 秒；测试可覆盖 */
+  deferRecover?: boolean;
   retryPollMs?: number;
   /** 当前时间函数（测试可注入），默认 Date.now */
   now?: () => number;
@@ -992,12 +994,20 @@ export class Manager {
           else this.notifySidebar();
         }
       });
-      this.startRetryPoller();
     }
     this.cleanPersistedQueuesOnStartup();
+    if (!opts.deferRecover) this.startRecovery();
+    this.wireStatusPins();
+  }
+
+  private recoveryStarted = false;
+
+  startRecovery(): void {
+    if (this.recoveryStarted || this.shuttingDown) return;
+    this.recoveryStarted = true;
+    if (this.stops) this.startRetryPoller();
     this.recoverInterrupted();
     this.reconcileGhostSessions();
-    this.wireStatusPins();
   }
 
   /**
@@ -2505,6 +2515,12 @@ export class Manager {
     config: SessionConfig,
     opts: { isNew?: boolean; msgId?: string; mode?: QueueMode; origin?: CosyeeUserEvent['origin']; source?: CosyeeUserEvent['source'] } = {},
   ): void {
+    if (proxyPending()) {
+      void waitProxyReady().then(() => {
+        if (!this.shuttingDown) this.sendToRunner(id, cwd, text, config, opts);
+      }).catch(e => this.emit(id, { t: 'error', message: String(e) }));
+      return;
+    }
     // 账号变了而配置还是上一个账号的：模型在新账号可能不存在，先对齐再发（覆盖续跑 / 重试 / 计划交接等所有路径）
     config = this.alignedForSend(id, config);
     // 任何新消息（看门狗自己发的除外）都结束本空闲期：取消定时器、清除「已检查」标记
@@ -2594,6 +2610,7 @@ export class Manager {
           }
           if (!old.exited) old.killSync();
           try {
+            if (proxyPending()) await waitProxyReady();
             deliver();
           } catch (e) {
             this.emit(id, { t: 'error', message: e instanceof Error ? e.message : String(e) });
@@ -2768,6 +2785,7 @@ export class Manager {
   async rewindSession(id: string, cwdHint: string, targetId: string, config: SessionConfig,
     reply?: (ok: boolean, extra: { prefillText?: string; error?: string }) => void) {
     this.checkRewind(id);
+    if (proxyPending()) await waitProxyReady();
     let r = this.runners.get(id);
     if (r && !r.alive) throw new Error('claude 进程正在关闭，请稍后重试');
     if (!r) {
@@ -3682,6 +3700,7 @@ export class Manager {
         console.warn(`[manager] 委派任务完成但不知道会话 ${id.slice(0, 8)} 的工作目录，通知保留待重发`);
         return false;
       }
+      if (proxyPending()) await waitProxyReady();
       const config = this.configs?.get(id) ?? { model: 'sonnet', effort: 'medium' };
       let r = this.runners.get(id);
       if (r && !r.alive) return false;
@@ -4705,6 +4724,7 @@ export class Manager {
    * 会话不存在（且不是草稿）抛 404，启动失败抛原错误。
    */
   private async startProbe(id: string, cwdHint?: string, draft = false): Promise<MainEngine> {
+    if (proxyPending()) await waitProxyReady();
     const cwd = cwdHint ? normalizeDir(cwdHint) : (this.cwdOf.get(id) ?? (await this.sessions.findCwd(id)));
     if (!cwd) throw new HttpError(404, '会话不存在');
     const loc = await this.sessions.locate(id, cwd);

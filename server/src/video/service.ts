@@ -1,6 +1,6 @@
 // 视频理解服务：任务管理（排队 / 进度 / 取消）、平台闸门、获取、本地处理（抽帧 / 网格图 / 字幕或转写 / index.md）、缓存与淘汰。
 // 并发：联网获取全局 1 个（闸门保证），ffmpeg / 转写 1 个；同一视频的并发请求合并成一个任务。
-import { gatewayUrl } from '../proxy/runtime.js';
+import { proxyPending, waitProxyReady, gatewayUrl } from '../proxy/runtime.js';
 import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -469,6 +469,7 @@ export class VideoService implements VideoApi {
       fs.rmSync(dir, { recursive: true, force: true });
       fs.mkdirSync(dir, { recursive: true });
       const settings = this.settings();
+      if (proxyPending()) await waitProxyReady();
       const proxy = videoProxyFor();
       const ctx: FetchContext = {
         platform,

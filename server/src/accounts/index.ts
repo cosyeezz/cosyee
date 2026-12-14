@@ -4,7 +4,7 @@
 // 「当前账号」（active）只决定新会话（含绑定失效的会话）用哪个账号，设置它不停任何进程、不打断任何会话。
 // 列表只下发显示名 / 套餐 / 是否已登录，绝不下发邮箱、uuid、令牌。
 // 账号有两种来源：claude.ai 登录（claude auth login），或 API 账号（API Key + 可选的自定义 Base URL，见 api-config.ts）。
-import { assertProxyReady } from '../proxy/runtime.js';
+import { proxyPending, waitProxyReady, assertProxyReady } from '../proxy/runtime.js';
 import { type ChildProcess, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -1816,6 +1816,7 @@ export class Accounts {
     }
     const chosenModel = pickClaudeTestModel({ cliModels, apiMap, isSubscription: isSub });
 
+    if (proxyPending()) await waitProxyReady();
     const env = claudeEnv(dir);
     const apiEnv = apiFlagEnv(dir);
     let settingsFile: string | null = null;

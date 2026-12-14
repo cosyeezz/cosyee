@@ -126,7 +126,16 @@ export interface ProxyUpstreamHealth {
   httpOk: boolean | null;
 }
 
+export type ProxyReadinessState = 'off' | 'connecting' | 'ready' | 'failed';
+
+export interface ProxyReadiness {
+  state: ProxyReadinessState;
+  error?: string;
+  since: number;
+}
+
 export interface ProxyStatus {
+  readiness: ProxyReadiness;
   mode: ProxyMode;
   /** 网关是否在监听 */
   gatewayError?: string;

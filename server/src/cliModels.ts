@@ -1,7 +1,7 @@
 // 账号实际可用的模型：起一个不发消息的 claude 进程，发 control_request initialize，取 response.models
 // （不调用模型、不耗额度、约 1 秒）。initialize 的响应里还有 account（含邮箱）等个人信息，这里只留模型字段。
 // 按账号缓存并落盘（cli-models.json）；CLI 版本变了、账号重新登录 / 改 API 配置时作废。
-import { assertProxyReady } from './proxy/runtime.js';
+import { proxyPending, waitProxyReady, assertProxyReady } from './proxy/runtime.js';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
@@ -66,7 +66,8 @@ export interface FetchedModels {
 }
 
 /** dir：账号的配置目录（null = 默认账号） */
-export function fetchCliModels(dir?: string | null): Promise<FetchedModels | null> {
+export async function fetchCliModels(dir?: string | null): Promise<FetchedModels | null> {
+  if (proxyPending()) await waitProxyReady();
   return new Promise((resolve) => {
     const args = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--no-session-persistence'];
     // claudeEnv 要先于 apiFlagEnv：Kiro 账号在这里完成端口同步

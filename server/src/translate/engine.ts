@@ -1,5 +1,6 @@
 // 翻译引擎管理器：按全局翻译设置保持一个待命的翻译运行器（claude / pi 是预启动的单次进程，用完换新的），
 // 请求到来时直接占用待命运行器；占用中再来请求就另起临时运行器，互不串流。
+import { proxyPending, waitProxyReady } from '../proxy/runtime.js';
 import { DEFAULT_TRANSLATE_CONFIG, copyTranslateConfig, type CachePoint, type DelegateEffort, type Effort, type LedgerAccountKind, type LedgerBackend, type TranslateConfig, type TranslateLang, type TranslateEngineStatus, type TranslateRoute, type TranslateState } from '@cosyee/shared';
 import { scheduler } from '../scheduler/index.js';
 
@@ -203,6 +204,12 @@ export class TranslateEngine {
     }
     if (this.standby || this.restartPending) return;
     const gen = this.gen;
+    if (proxyPending()) {
+      void waitProxyReady().then(() => {
+        if (gen === this.gen) this.ensureStandby();
+      }).catch(e => this.onStandbyFailed(gen, String(e)));
+      return;
+    }
     let runner: TranslateRunner;
     try {
       runner = this.o.factory.create(route);
@@ -309,6 +316,7 @@ export class TranslateEngine {
    * 失败且认出是账号额度用尽：还没输出任何译文时换下一个候选账号重试（每个账号最多试一次），候选用完抛原错误。
    */
   async translate(req: TranslateEngineRequest): Promise<TranslateOutcome> {
+    if (proxyPending()) await waitProxyReady();
     const route = this.config.route;
     if (!route) throw new Error('还没选择翻译子代理，请在右侧「全局设置 → 翻译」里选择');
     if (this.disposed) throw new Error('翻译服务已关闭');
@@ -353,6 +361,7 @@ export class TranslateEngine {
         tried.push(acc);
         let next: Lease;
         try {
+          if (proxyPending()) await waitProxyReady();
           next = this.acquire(route, tried);
         } catch {
           throw e;

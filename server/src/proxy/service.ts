@@ -1,5 +1,5 @@
 // 代理服务：设置 → 网关 → 上游解析与健康检查 → 出口探测 → 发布运行时快照（环境变量、全局 dispatcher、注入点）。
-import type { ProxyBrief, ProxyExitInfo, ProxyKernelView, ProxySettings, ProxyStatus, ProxyUpstreamHealth, ServerMsg } from '@cosyee/shared';
+import type { ProxyReadiness, ProxyBrief, ProxyExitInfo, ProxyKernelView, ProxySettings, ProxyStatus, ProxyUpstreamHealth, ServerMsg } from '@cosyee/shared';
 import type { VaultService } from '../vault/index.js';
 import { readSystemProxy } from '../android/sysproxy.js';
 import { installGlobalDispatcher } from './dispatcher.js';
@@ -12,7 +12,7 @@ import { createRouteMatcher, ProxyGateway, type GatewayRoute, type RouteMatcher 
 import { KernelManager, type KernelManagerDeps } from './kernel/manager.js';
 import { SubscriptionSecrets } from './kernel/secrets.js';
 import { RulesManager, type RulesDeps } from './rules.js';
-import { chromeNeedsRestart, getProxyRuntime, setProxyRuntime } from './runtime.js';
+import { chromeNeedsRestart, getProxyRuntime, setProxyReadiness, setProxyRuntime, PROXY_WAIT_MS } from './runtime.js';
 import { effectiveDirect, mergeSettings, ProxySettingsStore } from './settings.js';
 import { describeUpstream, parseUpstream, upstreamTcpOk, type Upstream } from './upstream.js';
 
@@ -80,6 +80,11 @@ export class ProxyService {
 
   private settings: ProxySettings;
   private readonly store: ProxySettingsStore;
+  private readiness: ProxyReadiness;
+  private activatedAt = 0;
+  private failures = 0;
+  private retryAt = 0;
+  private retryDelay = TCP_CHECK_MS;
   private gatewayError?: string;
   private gateway: ProxyGateway | null = null;
   private portChanged = false;
@@ -112,13 +117,10 @@ export class ProxyService {
   constructor(private readonly deps: ProxyServiceDeps = {}) {
     this.store = deps.store ?? new ProxySettingsStore();
     this.settings = this.store.load();
-    if (deps.applyGlobals !== false) {
-      installGlobalDispatcher();
-      if (this.settings.mode !== 'off') {
-        this.gatewayError = '网关启动中，已阻断外网';
-        this.publish();
-      }
-    }
+    this.now = deps.now ?? Date.now;
+    this.activatedAt = this.now();
+    this.readiness = { state: this.settings.mode === 'off' ? 'off' : 'connecting', since: this.activatedAt };
+    if (deps.applyGlobals !== false) installGlobalDispatcher();
     this.rules = new RulesManager({
       ...deps.rules,
       settings: () => this.settings.rules,
@@ -130,7 +132,6 @@ export class ProxyService {
       },
     });
     this.matcher = this.buildMatcher();
-    this.now = deps.now ?? Date.now;
     this.secrets = deps.secrets ?? new SubscriptionSecrets();
     this.kernel = new KernelManager({
       getKernel: () => this.settings.kernel,
@@ -146,6 +147,7 @@ export class ProxyService {
       onStop: () => this.cold?.finish(false),
       ...deps.kernel,
     });
+    if (deps.applyGlobals !== false) this.publish();
     this.kernel.load();
   }
 
@@ -168,7 +170,8 @@ export class ProxyService {
 
   /** 内核就绪 / 退出 / 切节点：重新解析上游并检查 */
   private async onKernelChange(): Promise<void> {
-    if (this.gatewayError || this.settings.mode !== 'kernel') return;
+    if (this.settings.mode !== 'kernel') return;
+    if (this.gatewayError) return this.retryGateway();
     // 只合并健康检查，不能漏掉检查期间到达的就绪事件。
     await this.resolveUpstream();
     this.publish();
@@ -239,6 +242,11 @@ export class ProxyService {
     const upstreamChanged = next.mode !== this.settings.mode || next.customUrl !== this.settings.customUrl;
     this.store.save(next);
     this.settings = next;
+    if (upstreamChanged) {
+      this.health.reachable = null;
+      this.failures = 0;
+      this.retryDelay = TCP_CHECK_MS;
+    }
     if (next.mode !== prevMode && (prevMode === 'kernel' || next.mode === 'kernel')) {
       this.cold?.finish(false);
       this.upstream = null;
@@ -267,11 +275,16 @@ export class ProxyService {
 
   /** 确保网关在跑、解析上游、发布运行时 */
   private async activate(): Promise<void> {
+    this.activatedAt = this.now();
+    this.retryAt = Infinity;
     this.publish();
     try {
       await this.ensureGateway();
+      this.retryDelay = TCP_CHECK_MS;
       this.gatewayError = undefined;
     } catch (e) {
+      this.retryAt = this.now() + this.retryDelay;
+      this.retryDelay = Math.min(60_000, this.retryDelay * 2);
       this.gatewayError = String(e);
       this.upstream = null;
       this.health = { upstream: null, reachable: false, tcpCheckedAt: null, httpCheckedAt: null, httpOk: null, error: this.gatewayError };
@@ -334,6 +347,7 @@ export class ProxyService {
       this.upstreamError = undefined;
     }
     if (describeUpstream(this.upstream) !== before) {
+      this.failures = 0;
       this.health = { ...this.health, upstream: describeUpstream(this.upstream), reachable: null, httpOk: null, httpCheckedAt: null };
       if (!force) {
         this.exit = null;
@@ -349,8 +363,13 @@ export class ProxyService {
     this.health = { ...this.health, reachable: false, error: '上游代理连接失败' };
   }
 
+  private async retryGateway(): Promise<void> {
+    if (this.now() >= this.retryAt) await this.activate();
+  }
+
   private async tick(): Promise<void> {
-    if (this.gatewayError || this.settings.mode === 'off') return;
+    if (this.settings.mode === 'off') return;
+    if (this.gatewayError) return this.retryGateway();
     await this.resolveUpstream();
     await this.tcpCheck();
     if (this.health.reachable && this.now() - this.exitAt > EXIT_REFRESH_MS) void this.refreshExit();
@@ -360,6 +379,8 @@ export class ProxyService {
     const up = this.upstream;
     const was = this.health.reachable;
     const ok = up ? await upstreamTcpOk(up) : false;
+    if (describeUpstream(up) !== describeUpstream(this.upstream)) return;
+    this.failures = ok ? 0 : this.failures + 1;
     this.health = {
       ...this.health,
       upstream: describeUpstream(up),
@@ -367,6 +388,7 @@ export class ProxyService {
       error: ok ? undefined : up ? `连不上上游代理 ${describeUpstream(up)}` : this.upstreamError,
       tcpCheckedAt: this.now(),
     };
+    this.publishReadiness();
     if (ok && was !== true && this.timers.length) this.rules.refreshDue();
     if (ok && was === false && !this.exit) void this.refreshExit();
   }
@@ -399,12 +421,35 @@ export class ProxyService {
     return this.exitProbing;
   }
 
+  private computeReadiness(): Omit<ProxyReadiness, 'since'> {
+    if (this.settings.mode === 'off') return { state: 'off' };
+    if (this.gatewayError) return { state: 'failed', error: this.gatewayError };
+    if (this.gateway?.running && this.gateway.port && this.upstream &&
+        (this.settings.mode !== 'kernel' || this.kernel.selectedReady())) {
+      if (this.health.reachable === true ||
+          (this.health.reachable === false && this.readiness.state === 'ready' && this.failures < 2)) {
+        return { state: 'ready' };
+      }
+    }
+    return this.now() - this.activatedAt < PROXY_WAIT_MS
+      ? { state: 'connecting' }
+      : { state: 'failed', error: this.health.error || this.upstreamError };
+  }
+
+  private publishReadiness(): void {
+    const next = this.computeReadiness();
+    const changed = next.state !== this.readiness.state || next.error !== this.readiness.error;
+    if (changed) this.readiness = { ...next, since: this.now() };
+    setProxyReadiness(this.readiness);
+    if (changed) this.deps.broadcast?.({ t: 'proxy.state', readiness: this.readiness });
+  }
+
   private publish(): void {
     const d = effectiveDirect(this.settings);
     setProxyRuntime({
       mode: this.settings.mode,
       gatewayPort: this.gatewayError ? null : this.gateway?.port ?? null,
-      gatewayError: this.settings.mode === 'off' ? undefined : this.gatewayError,
+      gatewayError: this.settings.mode === 'off' ? undefined : this.gatewayError ?? (!this.gateway ? '网关启动中，已阻断外网' : undefined),
       directCidrs: d.cidrs,
       directDomains: d.domains,
       directBackends: this.settings.directBackends,
@@ -412,11 +457,13 @@ export class ProxyService {
       exit: this.settings.mode === 'off' ? null : this.exit,
     });
     if (this.deps.applyGlobals !== false) applyProxyEnv(getProxyRuntime());
+    this.publishReadiness();
   }
 
   status(): ProxyStatus {
     return {
       mode: this.settings.mode,
+      readiness: this.readiness,
       gatewayRunning: !!this.gateway?.running,
       gatewayPort: this.gatewayError ? null : this.gateway?.port ?? null,
       gatewayError: this.settings.mode === 'off' ? undefined : this.gatewayError,

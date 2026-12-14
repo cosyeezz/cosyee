@@ -1,4 +1,5 @@
 // HTTP 路由：REST + 静态托管。鉴权 / Origin / Host 校验在这里统一做。
+import { proxyPending, waitProxyReady } from './proxy/runtime.js';
 import type { ProxyService } from './proxy/service.js';
 import { handleProxyFetch } from './proxy/fetchProxy.js';
 import { handoffPrefKey } from '@cosyee/shared';
@@ -570,6 +571,7 @@ export function createHandler(deps: HttpDeps) {
     }
     if (method === 'POST' && p === '/api/accounts/login') {
       const body = await readJson(req);
+      if (proxyPending()) await waitProxyReady();
       return sendJson(res, 200, accounts.startLogin({ label: body.label, accountId: body.accountId }));
     }
     if (method === 'GET' && (m = /^\/api\/accounts\/login\/([a-z0-9]{1,32})$/.exec(p))) return sendJson(res, 200, accounts.getLogin(m[1]!));
@@ -659,6 +661,7 @@ export function createHandler(deps: HttpDeps) {
     }
     if (method === 'POST' && p === '/api/agy-accounts/login') {
       const body = await readJson(req);
+      if (proxyPending()) await waitProxyReady();
       return sendJson(res, 200, agy.startLogin({ label: body.label, accountId: body.accountId }));
     }
     if (method === 'GET' && (m = /^\/api\/agy-accounts\/login\/([a-z0-9]{1,32})$/.exec(p))) return sendJson(res, 200, agy.getLogin(m[1]!));
@@ -1091,6 +1094,7 @@ export function createHandler(deps: HttpDeps) {
     }
     if (method === 'POST' && p === '/api/codex-accounts/login') {
       const body = await readJson(req);
+      if (proxyPending()) await waitProxyReady();
       return sendJson(
         res,
         200,
@@ -1153,6 +1157,7 @@ export function createHandler(deps: HttpDeps) {
     }
     if (method === 'POST' && p === '/api/pi-accounts/login') {
       const body = await readJson(req);
+      if (proxyPending()) await waitProxyReady();
       return sendJson(
         res,
         200,

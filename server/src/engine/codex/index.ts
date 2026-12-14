@@ -1,3 +1,4 @@
+import { proxyPending, waitProxyReady } from '../../proxy/runtime.js';
 import { randomUUID } from 'node:crypto';
 import { scheduler } from '../../scheduler/index.js';
 import { spawn } from 'node:child_process';
@@ -190,6 +191,7 @@ export class CodexEngine extends EngineCore implements MainEngine {
   }
 
   private async boot() {
+    if (proxyPending()) await waitProxyReady();
     const env = this.options.extraEnv?.() ?? {};
     const bridge = this.bridge = registerBridge(this, this.options, env.COSYEE_API_URL ?? '');
     this.bridgeTools = await bridge.tools();
@@ -499,6 +501,7 @@ export class CodexEngine extends EngineCore implements MainEngine {
         params.lastTurnId = point.lastTurnId;
       }
       // unsubscribe 有卸载宽限期。独立进程从磁盘分支，退出释放写锁后再让新会话恢复。
+      if (proxyPending()) await waitProxyReady();
       if (!this.alive) throw new Error('Codex 已关闭');
       const worker = this.forkProc = this.createProc(this.options.extraEnv?.() ?? {});
       try {

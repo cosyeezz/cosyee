@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ApiModelMap, CliModel, SessionConfig } from '@cosyee/shared';
 import { writeApiConfig } from '../accounts/api-config.js';
 import { DotState } from '../state.js';
@@ -99,7 +99,7 @@ describe('Manager.alignConfigToAccount', () => {
     fs.rmSync(tmp, { recursive: true, force: true });
   });
 
-  function setup(extra: { remembered?: Record<string, SessionConfig>; defaults?: SessionConfig | null } = {}) {
+  function setup(extra: { deferRecover?: boolean; remembered?: Record<string, SessionConfig>; defaults?: SessionConfig | null } = {}) {
     const apiDir = path.join(tmp, 'acc-api');
     writeApiConfig(apiDir, { baseUrl: 'https://gw.example.com', apiKey: 'sk-x', authType: 'apiKey', models: MAPPED, modelsCustom: true });
     const subDir = path.join(tmp, 'acc-sub');
@@ -114,6 +114,7 @@ describe('Manager.alignConfigToAccount', () => {
     const store = new StateStore(path.join(tmp, 'state.json'));
     const cfgMap = new Map<string, SessionConfig>();
     const manager = new Manager({
+      deferRecover: extra.deferRecover,
       dots: new DotState(store),
       sessions: { findCwd: async () => tmp, locate: async () => null, scan: async () => null } as any,
       configs: { get: (id) => cfgMap.get(id) ?? null, set: (id, c) => void cfgMap.set(id, { ...c }) },
@@ -124,6 +125,19 @@ describe('Manager.alignConfigToAccount', () => {
     manager.addClient({ send: (m: any) => msgs.push(m) } as any);
     return { manager, cfgMap, msgs };
   }
+
+  it('deferRecover 延后恢复且只启动一次', () => {
+    const recover = vi.spyOn(Manager.prototype as any, 'recoverInterrupted');
+    try {
+      const { manager } = setup({ deferRecover: true });
+      expect(recover).not.toHaveBeenCalled();
+      manager.startRecovery();
+      manager.startRecovery();
+      expect(recover).toHaveBeenCalledTimes(1);
+    } finally {
+      recover.mockRestore();
+    }
+  });
 
   it('映射账号专属型号切到订阅账号：写回会话配置并广播 session.config', () => {
     const { manager, cfgMap, msgs } = setup();

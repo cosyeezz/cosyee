@@ -311,10 +311,10 @@ export class VaultService {
   }
 
   /** 启动服务：尝试加载本机密钥或探测远端，启动定时同步与每日快照任务（永不抛异常阻塞启动） */
-  start(): Promise<void> {
+  start(remoteReady?: Promise<void>): Promise<void> {
     if (this.disposed) return Promise.resolve();
     if (!this.startPromise) {
-      this.startPromise = this.initOnStart().catch((e) => {
+      this.startPromise = this.initOnStart(remoteReady).catch((e) => {
         this.state = 'error';
         this.errorMsg = e instanceof Error ? e.message : String(e);
         this.broadcastChanged();
@@ -357,12 +357,16 @@ export class VaultService {
     }
   }
 
-  private async initOnStart(): Promise<void> {
+  private async initOnStart(remoteReady?: Promise<void>): Promise<void> {
     if (this.keystore.exists()) {
       try {
         const loaded = await this.keystore.load();
         if (loaded) {
-          await this.activateWithKey(loaded, { runSync: this.autoDiscover });
+          await this.activateWithKey(loaded, { runSync: this.autoDiscover && !remoteReady });
+          if (remoteReady && this.autoDiscover) {
+            await remoteReady;
+            if (!this.disposed) void this.syncNow().catch(() => {});
+          }
           return;
         }
       } catch (e) {
@@ -374,7 +378,8 @@ export class VaultService {
     }
 
     if (!this.autoDiscover) return;
-    await this.probeState();
+    if (remoteReady) await remoteReady;
+    if (!this.disposed) await this.probeState();
   }
 
   /** 探测 gh 登录态与远端 cosyee-vault 状态（不覆盖已 enabled / error 状态） */

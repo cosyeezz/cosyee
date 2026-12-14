@@ -16,6 +16,7 @@
 //   - { t: 'canceled' }                                    收到 cancel 后的确认
 //   - { t: 'fallback', reason: string, message: string }   不可用/额度停用/上游异常，前端应回退本机整段识别
 //   - { t: 'error', reason: string, message: string }      协议错误等不可回退异常
+import { proxyPending, waitProxyReady } from '../proxy/runtime.js';
 import crypto from 'node:crypto';
 import type { SpeechSettings } from '@cosyee/shared';
 import WebSocket, { type RawData } from 'ws';
@@ -575,7 +576,7 @@ export function attachSttStream(ws: FrontendWebSocketLike, deps: SttStreamDeps):
     activeGen++;
   };
 
-  const handleStart = (rate?: number, context?: string[]) => {
+  const handleStart = async (rate?: number, context?: string[]) => {
     cancelActive();
     const myGen = ++activeGen;
 
@@ -598,6 +599,15 @@ export function attachSttStream(ws: FrontendWebSocketLike, deps: SttStreamDeps):
       return;
     }
 
+    if (proxyPending()) {
+      try {
+        await waitProxyReady();
+      } catch (e) {
+        if (!disposed && myGen === activeGen) sendJson({ t: 'fallback', reason: 'proxy', message: String(e) });
+        return;
+      }
+      if (disposed || myGen !== activeGen) return;
+    }
     const session = new DoubaoSttStreamSession(
       {
         apiKey,

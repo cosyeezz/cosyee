@@ -9,7 +9,7 @@ import { CdpConn } from './cdpConn.js';
 import { CHROME_DISABLE_FEATURES, CHROME_HEADED_DISABLE_FEATURES, CHROME_SCREEN_INFO, resolveBrowserLang } from './skill.js';
 import type { WinHelperEvent, WindowHelperLike } from './winHelper.js';
 import { attachCdpOverrides, cdpOverrides, chromeProxyArgs, chromeProxySig } from '../proxy/chrome.js';
-import { onProxyRuntimeChange, proxyActive, setChromeRestartProbe } from '../proxy/runtime.js';
+import { proxyPending, waitProxyReady, onProxyRuntimeChange, proxyActive, setChromeRestartProbe } from '../proxy/runtime.js';
 
 const START_TIMEOUT_MS = 15_000;
 const CLOSE_TIMEOUT_MS = 10_000;
@@ -668,6 +668,7 @@ export class ChromeProcess {
     await this.opts.deps?.cleanupForeignProfile?.().catch(() => false);
     await waitUnlocked(this.opts.profileDir, (ms) => this.sleep(ms));
     ensureRestoreOnStartup(this.opts.profileDir);
+    if (proxyPending()) await waitProxyReady();
     const proxyArgs = chromeProxyArgs();
     if (proxyArgs.length) disableSecureDns(this.opts.profileDir);
     const ov = cdpOverrides();

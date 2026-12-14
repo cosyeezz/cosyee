@@ -1,5 +1,5 @@
 // IMAP 连接池、代理解析、预设配置、消息 ID 编解码与正文解析辅助
-import { gatewayUrl } from '../proxy/runtime.js';
+import { proxyPending, waitProxyReady, isProxyLoopback, gatewayUrl } from '../proxy/runtime.js';
 import { scheduler } from '../scheduler/index.js';
 import { ImapFlow, type ImapFlowOptions } from 'imapflow';
 import type { ParsedMail } from 'mailparser';
@@ -299,7 +299,8 @@ export class ImapPool {
     account: ImapBuildAccount,
     extra?: Partial<ImapFlowOptions>,
   ): Promise<{ opts: ImapFlowOptions; tokenExpiresAt?: number }> {
-    const proxy = gatewayUrl();
+    if (proxyPending()) await waitProxyReady({ host: account.host });
+    const proxy = isProxyLoopback(account.host) ? null : gatewayUrl();
     let auth: ImapFlowOptions['auth'];
     let tokenExpiresAt: number | undefined;
     if (account.authType === 'oauth-ms') {

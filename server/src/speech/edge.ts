@@ -1,5 +1,6 @@
 // 微软 Edge 浏览器「大声朗读」非官方免费 WebSocket TTS 客户端。
 // 协议与 Sec-MS-GEC v2 算法移植自 edge-tts 7.4.2；输出固定为 audio-24khz-48kbitrate-mono-mp3。
+import { proxyPending, waitProxyReady } from '../proxy/runtime.js';
 import crypto from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
 import type { SpeechPronunciationRule } from '@cosyee/shared';
@@ -708,12 +709,13 @@ export class EdgeSpeech {
     }
   }
 
-  private synthesizeChunkOnce(ssml: string, timeoutMs: number): Promise<Buffer> {
+  private async synthesizeChunkOnce(ssml: string, timeoutMs: number): Promise<Buffer> {
     const connectionId = crypto.randomUUID().replace(/-/g, '');
     const requestId = crypto.randomUUID().replace(/-/g, '');
     const url = this.buildWsUrl(connectionId);
     const headers = this.buildWsHeaders();
 
+    if (proxyPending()) await waitProxyReady();
     return new Promise<Buffer>((resolve, reject) => {
       let settled = false;
       let turnEnded = false;

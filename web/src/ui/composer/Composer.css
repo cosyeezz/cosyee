@@ -137,7 +137,8 @@
   font-size: var(--fs-xs);
   cursor: pointer;
 }
-.cz-queue__btn:hover { background: var(--bg-hover); color: var(--text); }
+.cz-queue__btn:hover:not(:disabled) { background: var(--bg-hover); color: var(--text); }
+.cz-queue__btn:disabled { opacity: .35; cursor: default; }
 
 /* 双击 Esc 的回退选择浮层：与 / 菜单同一套外观 */
 .cz-rewind {

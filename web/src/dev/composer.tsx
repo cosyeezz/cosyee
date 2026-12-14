@@ -1,5 +1,8 @@
 // 输入框调试页：http://127.0.0.1:5173/?dev=composer
 import { useRef, useState } from 'react';
+import type { ProxyReadiness } from '@cosyee/shared';
+import { ProxyBanner } from '../ui/app/ProxyBanner';
+import { proxyLockText } from '../ui/app/useProxyReadiness';
 import type { Attachment, PendingPrompt, SessionConfig } from '@cosyee/shared';
 import '../styles/tokens.css';
 import { parseUserText } from '../core/composer';
@@ -21,6 +24,8 @@ export default function ComposerDev() {
   const [running, setRunning] = useState(false);
   const [mixed, setMixed] = useState(false);
   const [disabled, setDisabled] = useState(false);
+  const [proxy, setProxy] = useState<'ready' | 'connecting' | 'failed'>('ready');
+  const readiness: ProxyReadiness = proxy === 'failed' ? { state: 'failed', error: 'x 内核未运行', since: 0 } : { state: proxy, since: 0 };
   const [remote, setRemote] = useState(true);
   const [review, setReview] = useState(false);
   const [config, setConfig] = useState<SessionConfig>({ model: 'sonnet', effort: 'medium' });
@@ -37,11 +42,16 @@ export default function ComposerDev() {
   };
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', height: '100vh', maxWidth: 820, margin: '0 auto', padding: 16, gap: 12 }}>
+    <div style={{ position: 'relative', display: 'flex', flexDirection: 'column', height: '100vh', maxWidth: 820, margin: '0 auto', padding: 16, gap: 12 }}>
       <div style={{ display: 'flex', gap: 16, alignItems: 'center', fontSize: 13 }}>
         <button onClick={() => setRunning((v) => !v)}>running：{String(running)}</button>
         <label><input type="checkbox" checked={mixed} onChange={(e) => setMixed(e.target.checked)} /> supportsMixed</label>
         <label><input type="checkbox" checked={disabled} onChange={(e) => setDisabled(e.target.checked)} /> disabled</label>
+        <select className="dev-proxy" value={proxy} onChange={(e) => setProxy(e.target.value as typeof proxy)}>
+          <option value="ready">代理就绪</option>
+          <option value="connecting">代理连接中</option>
+          <option value="failed">代理失败</option>
+        </select>
         <label><input type="checkbox" className="dev-review" checked={review} onChange={(e) => setReview(e.target.checked)} /> 计划待审批</label>
         <label title="远程连接：「+」可选从本设备上传；文件名含 fail 的上传会失败"><input type="checkbox" checked={remote} onChange={(e) => setRemote(e.target.checked)} /> 远程</label>
         <button
@@ -66,8 +76,14 @@ export default function ComposerDev() {
         <pre style={pre}>{log.join('\n')}</pre>
       </div>
       {review && <PromptBar prompt={PLAN} onReply={(_id, r) => { setLog((l) => [...l.slice(-9), `prompt.reply ${JSON.stringify(r)}`]); setReview(false); }} onHandoff={async () => {}} />}
+      <ProxyBanner readiness={readiness} onOpen={() => setLog((l) => [...l.slice(-9), '打开代理设置'])} />
       <Composer
         ref={composerRef}
+        lock={proxyLockText(readiness)}
+        queue={running ? [{ id: 'q1', text: '排队中的一条消息', mode: 'next', at: 0 }] : undefined}
+        onQueueSendNow={(id) => setLog((l) => [...l.slice(-9), `queue.sendNow ${id}`])}
+        onQueueCancel={(id) => setLog((l) => [...l.slice(-9), `queue.cancel ${id}`])}
+        onCall={() => setLog((l) => [...l.slice(-9), 'onCall'])}
         planReview={review}
         placeholder={review ? '继续完善：说说计划哪里要改（Enter 发送）' : undefined}
         quotes={quotes}

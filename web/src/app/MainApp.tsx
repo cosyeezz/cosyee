@@ -20,6 +20,7 @@ import { isPageVisible, startVisibleInterval, useVisibleInterval } from '../core
 import { DrainContext, IDLE_DRAIN_STATE, normalizeDrainState } from '../core/drain';
 import { DrainBanner } from '../ui/app/DrainBanner';
 import { ProxyBanner } from '../ui/app/ProxyBanner';
+import { proxyLockText, useProxyReadiness } from '../ui/app/useProxyReadiness';
 import { upgradeToHttps } from '../core/speech/https';
 import * as call from '../core/speech/call';
 import { buildSttContext } from '../core/speech/sttStream';
@@ -2661,7 +2662,15 @@ export function MainApp() {
     defaults: boot?.defaults ?? null,
     config: activeSessionId ? config : null,
   });
+  const proxyReadiness = useProxyReadiness();
+  const proxyLock = proxyLockText(proxyReadiness);
+  const proxyLockRef = useRef(proxyLock);
+  proxyLockRef.current = proxyLock;
   const beforeSend = useCallback(() => {
+    if (proxyLockRef.current) {
+      flash(proxyLockRef.current);
+      return false;
+    }
     if (!claude && (!sel || draftId) && !modelAccount) {
       flash('请先选择可用的执行账号');
       return false;
@@ -3435,7 +3444,7 @@ export function MainApp() {
       )}
       <DrainBanner state={drainState} hidden={!wsConnected} />
       {!wsConnected && <div className="cz-app__notice cz-app__notice--warn" role="status">连接已断开，正在重连…</div>}
-      <ProxyBanner hidden={!wsConnected || !!notice || (drainState.active && drainState.phase !== 'idle')} />
+      <ProxyBanner readiness={proxyReadiness} onOpen={() => openEvolve(null, 'network')} hidden={!wsConnected || !!notice || (drainState.active && drainState.phase !== 'idle')} />
       {!notice?.tone && noticeView}
       <div className="cz-app__composer" ref={composerWrapRef}>
         {/* 首次出现待处理请求后再加载并保持挂载：intent / plan 走操作条 PromptBar，question / compact 走弹窗卡 PromptPanel */}
@@ -3508,6 +3517,7 @@ export function MainApp() {
           onConfigChange={onConfigChange}
           loadUsage={loadUsage}
           disabled={!!view?.loading}
+          lock={proxyLock}
           ultracodeAvailable={claude ? view?.applied?.ultracodeAvailable : false}
           modelMap={modelMap}
           modelList={modelList}

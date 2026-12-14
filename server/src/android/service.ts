@@ -69,7 +69,7 @@ import { freeForwardPort, openLocalForward, type LocalForward } from './share.js
 import { CARRIERS, buildShadowSysdir, normalizePhone } from './sim.js';
 import { defaultRouteIface, hostTunFrom, proxyReachable } from './sysproxy.js';
 import { detectProxyProcs } from '../tailnet/paths.js';
-import { gatewayUrl, getProxyRuntime } from '../proxy/runtime.js';
+import { proxyPending, waitProxyReady, gatewayUrl, getProxyRuntime } from '../proxy/runtime.js';
 
 interface AvdSettings {
   phone?: string | null;
@@ -266,7 +266,7 @@ export class AndroidService {
   private launchKey(a: AvdSettings | undefined): string {
     const rt = getProxyRuntime();
     return JSON.stringify({
-      proxy: rt.mode !== 'off' && !rt.gatewayPort ? 'blocked' : gatewayUrl(rt),
+      proxy: rt.mode === 'off' ? null : rt.gatewayPort ?? 'blocked',
       phone: a?.phone ?? null,
       carrier: a?.carrier ?? null,
     });
@@ -479,6 +479,7 @@ export class AndroidService {
     }
     const settings = this.readSettings();
     const a = settings.avds[name];
+    if (proxyPending()) await waitProxyReady();
     const proxy = gatewayUrl();
     if (proxy && !(await (this.o.proxyReachable ?? proxyReachable)(proxy))) {
       throw new Error('内置代理网关连不上，已阻止启动模拟器');
@@ -496,6 +497,7 @@ export class AndroidService {
     const label = o.wipe ? '清除数据并启动' : o.cold ? '冷启动' : '启动';
     this.requireAvd(name);
     const done = this.background([name], label, async () => {
+      if (proxyPending()) await waitProxyReady();
       startEmulator(
         {
           emulator,

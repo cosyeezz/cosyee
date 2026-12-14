@@ -106,6 +106,8 @@ export interface ComposerProps {
   config: SessionConfig;
   onConfigChange: (c: SessionConfig) => void;
   disabled?: boolean;
+  /** 整体锁定（代理未就绪等）：除 disabled 的范围外，停止、通话、排队项按钮也禁用；占位文字显示该文案 */
+  lock?: string;
   /** 读取订阅额度；不传则不显示额度 */
   loadUsage?: (refresh: boolean | 'turn') => Promise<UsageInfo | null>;
   /** false 时模型菜单隐藏 Ultracode 开关 */
@@ -204,7 +206,8 @@ function QueueText({ text }: { text: string }) {
 }
 
 export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Composer(props, handleRef) {
-  const { onSend, onInterrupt, running, supportsMixed, slashCommands, skills, config, onConfigChange, disabled } = props;
+  const { onSend, onInterrupt, running, supportsMixed, slashCommands, skills, config, onConfigChange, lock } = props;
+  const disabled = props.disabled || !!lock;
   const editorRef = useRef<HTMLDivElement>(null);
   const savedRange = useRef<Range | null>(null);
   const composing = useRef(false);
@@ -1213,9 +1216,9 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               </span>
               <QueueText text={q.text} />
               {!q.held && (
-                <button type="button" className="cz-queue__btn" title="中断当前任务，立即执行这条" onMouseDown={keepFocus} onClick={() => props.onQueueSendNow?.(q.id)}>立即发送</button>
+                <button type="button" className="cz-queue__btn" title="中断当前任务，立即执行这条" disabled={!!lock} onMouseDown={keepFocus} onClick={() => props.onQueueSendNow?.(q.id)}>立即发送</button>
               )}
-              <button type="button" className="cz-queue__btn" title="撤回这条并放回输入框编辑" onMouseDown={keepFocus} onClick={() => props.onQueueCancel?.(q.id)}>撤回编辑</button>
+              <button type="button" className="cz-queue__btn" title="撤回这条并放回输入框编辑" disabled={!!lock} onMouseDown={keepFocus} onClick={() => props.onQueueCancel?.(q.id)}>撤回编辑</button>
             </li>
           ))}
         </ul>
@@ -1300,7 +1303,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               suppressContentEditableWarning
               spellCheck={false}
               data-empty={empty ? 'true' : 'false'}
-              data-placeholder={props.placeholder ?? (!running ? '输入 / 以使用命令' : touch ? '输入以插话' : 'Enter 插话 · Ctrl+Enter 排队')}
+              data-placeholder={lock ?? props.placeholder ?? (!running ? '输入 / 以使用命令' : touch ? '输入以插话' : 'Enter 插话 · Ctrl+Enter 排队')}
               onInput={(e) => afterChange(composing.current || (e.nativeEvent as InputEvent).isComposing === true)}
               onKeyDown={onKeyDown}
               onKeyUp={(e) => { if (e.key.startsWith('Arrow') || e.key === 'Home' || e.key === 'End') evalSlash(); }}
@@ -1333,6 +1336,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               className="cz-composer__btn cz-composer__btn--stop"
               title="停止"
               aria-label="停止"
+              disabled={!!lock}
               onMouseDown={keepFocus}
               onClick={onInterrupt}
             >
@@ -1359,6 +1363,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               title={props.callActive ? '挂断' : '通话模式：像打电话一样实时对话，随时开口打断'}
               aria-label={props.callActive ? '挂断' : '通话模式'}
               aria-pressed={!!props.callActive}
+              disabled={!!lock}
               onMouseDown={keepFocus}
               onClick={props.onCall}
             >

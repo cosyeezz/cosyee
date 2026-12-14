@@ -106,6 +106,10 @@ const proxyStatus = (): ProxyStatus => ({
     ? { ip: '154.17.22.103', country: 'US', timezone: 'America/Los_Angeles', acceptLanguage: 'en-US,en', source: 'ipinfo.io', at: Date.now() - 120_000 }
     : null,
   chromeNeedsRestart: proxyCase === 'ok', directSockets: 7,
+  readiness: proxySettings.mode === 'off' ? { state: 'off', since: 0 }
+    : proxyCase === 'blocked' ? { state: 'failed', error: 'listen EADDRINUSE 127.0.0.1:17890', since: 0 }
+      : proxyCase === 'down' ? { state: 'failed', error: 'connect ECONNREFUSED 127.0.0.1:7890', since: 0 }
+        : { state: 'ready', since: 0 },
 });
 
 const leakCase = new URLSearchParams(location.search).get('leak') ?? 'on';

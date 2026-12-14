@@ -1,3 +1,4 @@
+import { proxyPending, waitProxyReady } from '../../proxy/runtime.js';
 import { scheduler } from '../../scheduler/index.js';
 import { agyModels } from '../validate.js';
 import type { SessionConfig } from '@cosyee/shared';
@@ -159,6 +160,7 @@ export class AgyEngine extends EngineCore implements MainEngine {
   }
 
   private async connect() {
+    if (proxyPending()) await waitProxyReady();
     const dir = this.extra.accountDir;
     const env = this.opts.extraEnv?.() ?? {};
     const api = new URL(this.extra.apiUrl ?? env.COSYEE_API_URL);

@@ -1,5 +1,5 @@
 // 组装并启动服务：HTTP + WebSocket。index.ts 与 smoke 脚本都通过 startServer 使用它。
-import { onProxyRuntimeChange } from './proxy/runtime.js';
+import { getProxyReadiness, waitProxyReady, onProxyRuntimeChange } from './proxy/runtime.js';
 import { ProxyService } from './proxy/service.js';
 import { createProxyKernelAdapter } from './components/proxyKernel.js';
 import crypto from 'node:crypto';
@@ -276,7 +276,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   // 先建立代理或阻断外网，再初始化可能出网的服务。
   let broadcastGlobal: (msg: ServerMsg) => void = () => {};
   const proxy = new ProxyService({ broadcast: m => broadcastGlobal(m) });
-  await proxy.start().catch((e) => console.error('[proxy] 启动失败:', e));
+  const proxyStart = proxy.start().catch((e) => console.error('[proxy] 启动失败:', e));
 
   const webDist = opts.webDist === undefined ? findWebDist() : opts.webDist;
 
@@ -616,7 +616,6 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     conflictScan: (...args) => conflictScan(...args),
     oneShot: (sys, prompt, sig) => oneShotModel(sys, prompt, sig),
   });
-  evolve.startUpstreamCheck();
   // 自装 skill 原件末尾的「上报」区块：纳入状态、开关切换与启动时同步；失败只记日志
   function syncUserSkillBlocks(): void {
     try {
@@ -905,6 +904,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     notifySidebar();
   };
   const manager = new Manager({
+    deferRecover: true,
     browserCardDir: dataHome(),
     engines,
     engineAccount: (engine, id) => (engine === 'agy'
@@ -1596,10 +1596,8 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     },
   });
   piAccounts.init();
-  manager.recoverInterruptedDelegates();
   const previews = new Previews();
   const pricing = opts.pricing ?? new PricingService({ file: path.join(opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), 'pricing.json') });
-  pricing.start?.();
   let ledger: LedgerService | null = null;
   try {
     const created = createLedger({
@@ -1763,7 +1761,6 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     syncMailKeepLogin();
     return out;
   };
-  keepLogin.start();
   const componentHome = () => (opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome());
   const ffmpegEngine = new FfmpegEngine({ rootDir: () => path.join(componentHome(), 'ffmpeg') });
   const ytdlpEngine = new YtdlpEngine({ rootDir: () => path.join(componentHome(), 'yt-dlp') });
@@ -1864,7 +1861,6 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       }),
     ],
   });
-  components.start();
 
   const speech = new Speech({
     settings: { get: () => store.getSpeechSettings(), set: (patch) => store.setSpeechSettings(patch) },
@@ -2013,11 +2009,6 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     tailnetDns: opts.tailnetDns,
   });
 
-  if (opts.prefetchSpeech) {
-    speech.prepare('tts');
-    speech.prepare('stt');
-  }
-
   const server = http.createServer((req, res) => {
     // 编译重启请求可能持续 10+ 分钟，单独关闭该路由的请求/响应超时
     const route = req.url?.split('?')[0];
@@ -2148,6 +2139,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
         if (ws.readyState === WebSocket.OPEN) ws.send(raw);
       },
     };
+    client.send({ t: 'proxy.state', readiness: getProxyReadiness() });
     manager.addClient(client);
     ws.on('message', (data) => {
       let msg: ClientMsg;
@@ -2205,20 +2197,35 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   } catch (e) {
     console.warn('写入 agent-api.json 失败', e);
   }
-  void vault.start();
-  twoFa.start();
-  checkin.start();
   collabPeers.start();
-  // 按持久化的翻译设置起待命进程（放在 broadcastGlobal 赋值之后，状态变化能推给前端）
-  translate.start();
-  mail.start();
-  scheduleService.start();
   collabMailbox.start();
-  scheduler.start();
-  void collabExecutor.scanOnStartup().catch(() => {});
-  void rebuild.deliverStartupNoticeIfNotResuming();
-
   let stopping: Promise<void> | null = null;
+  const ready = waitProxyReady({ timeoutMs: Infinity });
+  // 本机密钥可解开内核订阅，只有远端探测与同步等待网关。
+  void vault.start(ready);
+  function startAutoWork(): void {
+    if (stopping) return;
+    evolve.startUpstreamCheck();
+    manager.startRecovery();
+    manager.recoverInterruptedDelegates();
+    pricing.start?.();
+    components.start();
+    keepLogin.start();
+    if (opts.prefetchSpeech) {
+      speech.prepare('tts');
+      speech.prepare('stt');
+    }
+    twoFa.start();
+    checkin?.start();
+    translate.start();
+    mail.start();
+    scheduleService.start();
+    scheduler.start();
+    void collabExecutor.scanOnStartup().catch(() => {});
+    void rebuild.deliverStartupNoticeIfNotResuming();
+  }
+  void ready.then(startAutoWork);
+
   const stop = (): Promise<void> => {
     stopping ??= (async () => {
       await scheduler.shutdown({ timeoutMs: 3000 });
@@ -2241,6 +2248,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       network.stop();
       process.off('exit', onExitProxy);
       unsubscribeBackendProxy();
+      await proxyStart;
       await proxy.stop().catch(() => {});
       rdpStats.stop();
       transfer.stop();

@@ -1,6 +1,7 @@
 // 代理运行时快照：网关/设置模块写入，注入点（子进程环境、Chrome、邮件、视频、模拟器）只读。
 // 只依赖 shared，避免注入点反向依赖网关实现；测试可直接 setProxyRuntime 注入状态。
-import { DEFAULT_BROWSER_LANG, type DelegateBackendId, type BrowserLang, type ProxyExitInfo, type ProxyMode } from '@cosyee/shared';
+import { isIPv4 } from 'node:net';
+import { DEFAULT_BROWSER_LANG, type DelegateBackendId, type BrowserLang, type ProxyExitInfo, type ProxyReadiness, type ProxyMode } from '@cosyee/shared';
 
 export interface ProxyRuntime {
   mode: ProxyMode;
@@ -15,6 +16,66 @@ export interface ProxyRuntime {
   browserLang: BrowserLang;
   /** 最近一次出口探测；未知为 null */
   exit: ProxyExitInfo | null;
+}
+
+export const PROXY_WAIT_MS = 30_000;
+let readiness: ProxyReadiness = { state: 'off', since: Date.now() };
+const changes = new Set<(r: ProxyReadiness) => void>();
+
+export function getProxyReadiness(): ProxyReadiness {
+  return readiness;
+}
+
+export function setProxyReadiness(r: ProxyReadiness): void {
+  if (readiness === r) return;
+  readiness = r;
+  for (const fn of changes) {
+    try {
+      fn(r);
+    } catch (e) {
+      console.warn('[proxy] readiness listener 出错:', e);
+    }
+  }
+}
+
+export function onProxyReadinessChange(fn: (r: ProxyReadiness) => void): () => void {
+  changes.add(fn);
+  return () => changes.delete(fn);
+}
+
+export function isProxyLoopback(host = ''): boolean {
+  return /^(localhost|::1|\[::1\])$/i.test(host) ||
+    (host.startsWith('127.') && isIPv4(host));
+}
+
+export function proxyPending(): boolean {
+  return readiness.state === 'connecting' || readiness.state === 'failed';
+}
+
+function readinessError(): Error {
+  return new Error(`代理未就绪（${readiness.error || current.gatewayError || '网关或上游连接中'}），请到「网络 → 代理」页处理`);
+}
+
+export async function waitProxyReady({ timeoutMs = PROXY_WAIT_MS, signal, host }: {
+  timeoutMs?: number; signal?: AbortSignal; host?: string;
+} = {}): Promise<void> {
+  signal?.throwIfAborted();
+  if (!proxyPending() || isProxyLoopback(host)) return;
+  await new Promise<void>((resolve, reject) => {
+    const unsubscribe = onProxyReadinessChange(() => {
+      if (!proxyPending()) finish();
+    });
+    const abort = () => finish(signal?.reason);
+    const timer = Number.isFinite(timeoutMs) ? setTimeout(() => finish(readinessError()), timeoutMs) : undefined;
+    signal?.addEventListener('abort', abort, { once: true });
+    function finish(error?: unknown) {
+      clearTimeout(timer);
+      unsubscribe();
+      signal?.removeEventListener('abort', abort);
+      if (error !== undefined) reject(error);
+      else resolve();
+    }
+  });
 }
 
 const OFF: ProxyRuntime = {
@@ -41,7 +102,7 @@ export function proxyActive(rt: ProxyRuntime = current): rt is ProxyRuntime & { 
 
 /** 在实际 spawn 前检查。只注入不可达端口无法阻止 CLI 重试直连。 */
 export function assertProxyReady(rt: ProxyRuntime = current): void {
-  if (rt.mode !== 'off' && !proxyActive(rt)) throw new Error(rt.gatewayError || '网关未启动，已阻断外网');
+  if (rt.mode !== 'off' && (proxyPending() || !proxyActive(rt))) throw readinessError();
 }
 
 /** 网关 URL（http://127.0.0.1:<port>）；关闭为 null，阻断时抛错 */
@@ -86,6 +147,8 @@ export function chromeNeedsRestart(): boolean {
 /** 测试用：恢复为 off */
 export function resetProxyRuntimeForTest(): void {
   current = OFF;
+  setProxyReadiness({ state: 'off', since: Date.now() });
+  changes.clear();
   listeners.clear();
   chromeRestartProbe = null;
 }

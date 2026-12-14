@@ -3,7 +3,7 @@
 // 注意：components/common.ts 在运行时依赖本模块（经 agyCli.ts 的转导出），这里不要反过来 import 它或任何子类，
 // 否则循环依赖会让子类在 CliManager 初始化之前就执行 extends。
 import { formatSpawnCmd, recordChild } from '../childRegistry.js';
-import { assertProxyReady } from '../proxy/runtime.js';
+import { proxyPending, waitProxyReady, assertProxyReady } from '../proxy/runtime.js';
 import { type ChildProcess, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -143,7 +143,8 @@ export function defaultStatFile(filePath: string): CliFileStat | null {
 }
 
 /** 执行外部命令（关闭 stdin、隐藏窗口、不启用 shell，Windows 下自动处理 .cmd/.bat） */
-export function defaultRunCommand(cmd: string, args: string[], opts: CliCommandOpts): Promise<CliCommandResult> {
+export async function defaultRunCommand(cmd: string, args: string[], opts: CliCommandOpts): Promise<CliCommandResult> {
+  if (proxyPending()) await waitProxyReady();
   return new Promise((resolve, reject) => {
     if (opts.signal?.aborted) {
       reject(new Error('操作已取消'));

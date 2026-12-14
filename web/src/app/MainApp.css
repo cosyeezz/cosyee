@@ -112,6 +112,12 @@
   border-color: var(--warn);
   color: var(--warn);
 }
+/* 文案 + 操作按钮同一行（代理未就绪横幅） */
+.cz-app__notice--row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+}
 .cz-app__fatal {
   height: 100%;
   display: grid;

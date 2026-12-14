@@ -3,6 +3,7 @@
 // - 单连接串行 session：同一连接绝不并发多个 session；打断或切轮时先发 CancelSession 等 151/152 再开下一轮。
 // - 前端通道（/api/tts/stream）：接收 start / append / end / cancel，经 IncrementalSpeechCleaner 增量清洗后
 //   推入豆包 TaskRequest，收到的 24kHz s16le PCM 原始块前加 4 字节 uint32 小端 seq 头以二进制帧流式回传前端连续播放。
+import { proxyPending, waitProxyReady } from '../proxy/runtime.js';
 import crypto from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
 import zlib from 'node:zlib';
@@ -333,6 +334,7 @@ export class DoubaoBidiTtsClient {
 
   /** 建立 WebSocket 连接并完成 StartConnection → ConnectionStarted 握手 */
   async connect(): Promise<void> {
+    if (proxyPending()) await waitProxyReady();
     if (this.closed) {
       throw new DoubaoError('豆包流式朗读客户端已关闭', { reasonKey: 'bidi-closed' });
     }

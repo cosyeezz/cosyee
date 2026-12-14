@@ -7,6 +7,7 @@ const st = (mode: ProxyStatus['mode'], reachable: boolean | null): ProxyStatus =
   mode, gatewayRunning: true, gatewayPort: 17890, portChanged: false,
   health: { upstream: 'http://127.0.0.1:7890', reachable, tcpCheckedAt: null, httpCheckedAt: null, httpOk: null },
   exit: null, chromeNeedsRestart: false, directSockets: 0,
+  readiness: { state: mode === 'off' ? 'off' : reachable ? 'ready' : 'connecting', since: 0 },
 });
 
 describe('classifyDirectEntry', () => {

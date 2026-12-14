@@ -4,7 +4,7 @@ import { Readable } from "node:stream";
 import { HttpsProxyAgent } from "https-proxy-agent";
 import { DEFAULT_DIRECT_DOMAINS } from "@cosyee/shared";
 import { createDirectMatcher } from "../../../proxy/match.js";
-import { gatewayUrl, getProxyRuntime } from "../../../proxy/runtime.js";
+import { proxyPending, waitProxyReady, isProxyLoopback, gatewayUrl, getProxyRuntime } from "../../../proxy/runtime.js";
 import { codeBuddyOrigin } from "./identity.js";
 
 /** Explicit local transport policy; no global dispatcher/CA mutation or fallback after a bad proxy. */
@@ -28,7 +28,7 @@ export function codeBuddyProxy(url: URL, env: NodeJS.ProcessEnv = process.env): 
 
 function nativeProxy(url: URL, env?: NodeJS.ProcessEnv): URL | undefined {
   const rt = getProxyRuntime();
-  const gateway = gatewayUrl(rt);
+  const gateway = isProxyLoopback(url.hostname) && proxyPending() ? null : gatewayUrl(rt);
   // Only loopback fixtures supply env. An enabled runtime always takes precedence.
   if (gateway === null) return env ? codeBuddyProxy(url, env) : undefined;
   if (createDirectMatcher(rt.directCidrs, DEFAULT_DIRECT_DOMAINS).match(url.hostname)) return undefined;
@@ -36,9 +36,10 @@ function nativeProxy(url: URL, env?: NodeJS.ProcessEnv): URL | undefined {
 }
 
 /** Low-level node:http(s) sender, also usable with loopback fixtures; production entry validates CN below. */
-export function codeBuddyNativeHttp(url: URL, headers: Headers, body: string, signal: AbortSignal, env?: NodeJS.ProcessEnv): Promise<Response> {
+export async function codeBuddyNativeHttp(url: URL, headers: Headers, body: string, signal: AbortSignal, env?: NodeJS.ProcessEnv): Promise<Response> {
   signal.throwIfAborted();
   if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.hash) throw new Error("CodeBuddy HTTP 目标无效。");
+  if (proxyPending()) await waitProxyReady({ host: url.hostname, signal });
   const proxy = nativeProxy(url, env);
   const agent = proxy ? new HttpsProxyAgent(proxy, { negotiate: false }) : false;
   const wire = Object.fromEntries(headers); wire["content-length"] = String(Buffer.byteLength(body));

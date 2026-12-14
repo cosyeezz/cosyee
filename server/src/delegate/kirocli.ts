@@ -3,7 +3,7 @@
 // - Windows：官方安装包装到 %LOCALAPPDATA%\Kiro-Cli\kiro-cli.exe（3.7.1 实测）；
 // - macOS / Linux：~/.local/bin/kiro-cli（官方脚本默认），以及 Kiro CLI.app 里的可执行文件。
 // 版本：`kiro-cli --version` 输出 "kiro-cli 3.7.1"。
-import { assertProxyReady } from '../proxy/runtime.js';
+import { proxyPending, waitProxyReady, assertProxyReady } from '../proxy/runtime.js';
 import { spawnSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
@@ -76,7 +76,8 @@ export function parseKiroCliVersion(out: string): string | null {
 }
 
 /** 同步读版本；失败 / 超时返回 null */
-export function probeKiroCliVersion(execPath: string, env: NodeJS.ProcessEnv = process.env, timeoutMs = 8000): string | null {
+export async function probeKiroCliVersion(execPath: string, env: NodeJS.ProcessEnv = process.env, timeoutMs = 8000): Promise<string | null> {
+  if (proxyPending()) await waitProxyReady();
   try {
     assertProxyReady();
     const r = spawnSync(execPath, ['--version'], { env, encoding: 'utf8', timeout: timeoutMs, windowsHide: true });
