@@ -9,6 +9,15 @@ import type { Proc, Snapshot } from './snapshot.js';
 type Root = { pid: number; kind?: string; cmd?: string; backend?: string; direct?: boolean };
 type Tracked = Proc & { chain: string[]; root?: Root };
 
+// Windows 可能复用已退出父进程的 PID。创建时间 0 表示读取失败，不能证明亲缘或跨轮身份。
+function validParent(parent: Proc, child: Proc) {
+  return parent.startTime > 0 && child.startTime >= parent.startTime;
+}
+
+function sameProcess(old: Proc, current: Proc) {
+  return current.startTime > 0 && current.startTime === old.startTime;
+}
+
 export class Tree {
   private current = new Map<number, Tracked>();
 
@@ -27,13 +36,13 @@ export class Tree {
     if (root) add(root, [root.name]);
     for (const [pid, old] of this.current) {
       const p = byPid.get(pid);
-      if (p && p.startTime === old.startTime) add(p, old.chain);
+      if (p && sameProcess(old, p)) add(p, old.chain);
     }
     // Map 迭代包含后来插入的子孙。先展开真实父链，再补登记的孤儿根。
     const expand = () => {
       for (const parent of next.values()) {
         for (const p of children.get(parent.pid) ?? []) {
-          if (p.startTime && p.startTime < parent.startTime) continue;
+          if (!validParent(parent, p)) continue;
           add(p, [...parent.chain.slice(0, 5), p.name]);
         }
       }
@@ -55,8 +64,8 @@ export class Tree {
       const parent = next.get(p.ppid);
       const old = this.current.get(p.pid);
       return p.root = registered.get(p.pid) ??
-        (parent && (!p.startTime || parent.startTime <= p.startTime) ? inherit(parent) : undefined) ??
-        (old?.startTime === p.startTime ? old.root : undefined);
+        (parent && validParent(parent, p) ? inherit(parent) : undefined) ??
+        (old && sameProcess(old, p) ? old.root : undefined);
     };
     for (const p of next.values()) inherit(p);
     return this.current = next;
