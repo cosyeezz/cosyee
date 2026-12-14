@@ -80,7 +80,10 @@ export function useSessionAccount({ engine = 'claude', accounts, engineAccounts,
 
   // 各账号额度：菜单 / 确认框打开时读，30 秒内复用
   const [claudeQuota, setQuota] = useState<Record<string, UsageInfo | null> | null>(null);
-  const quota = engine === 'claude' ? claudeQuota : null;
+  const quotaOf = useCallback((e: EngineId, data: EngineAccountList | null | undefined, id: string) => {
+    if (e === 'claude') return claudeQuota ? claudeQuota[id] ?? null : undefined;
+    return data ? data.quotas?.[id] ?? null : undefined;
+  }, [claudeQuota]);
   const quotaAt = useRef(0);
   const loadClaudeQuota = useCallback((refresh = false) => {
     if (!refresh && Date.now() - quotaAt.current < QUOTA_TTL_MS) return;
@@ -177,22 +180,22 @@ export function useSessionAccount({ engine = 'claude', accounts, engineAccounts,
       .filter((a) => a.id !== cur)
       .map((a) => {
         const o = options.find((x) => x.id === a.id)!;
-        return { id: a.id, label: o.label, quota: quota ? quota[a.id] ?? null : undefined, disabled: o.disabled, note: o.note };
+        return { id: a.id, label: o.label, quota: quotaOf(engine, lists[engine], a.id), disabled: o.disabled, note: o.note };
       });
     if (!targets.length) return undefined;
     return { from: cur ? { id: cur, label: labelOf(cur) } : null, targets, onOpen: () => loadQuota(), onRefresh: () => loadQuota(true) };
-  }, [multi, current, activeId, list, selectable, options, quota, labelOf, loadQuota]);
+  }, [engine, multi, current, activeId, list, selectable, options, lists, quotaOf, labelOf, loadQuota]);
 
   // 新会话底栏「选择账号」：列出全部账号；只有一个账号时不显示
   const draftAccounts = useMemo<DraftAccountMenu | undefined>(() => {
     if (!list || (engine === 'claude' ? !multi : !selectable.length)) return undefined;
     const targets = selectable.map((a) => {
       const o = options.find((x) => x.id === a.id)!;
-      return { id: a.id, label: o.label, quota: quota ? quota[a.id] ?? null : undefined, disabled: o.disabled, note: o.note };
+      return { id: a.id, label: o.label, quota: quotaOf(engine, lists[engine], a.id), disabled: o.disabled, note: o.note };
     });
     const defaultLabel = activeId ? labelOf(activeId) : '默认账号';
     return { defaultLabel, targets, onOpen: () => loadQuota(), onRefresh: () => loadQuota(true) };
-  }, [engine, multi, list, selectable, options, quota, activeId, labelOf, loadQuota]);
+  }, [engine, multi, list, selectable, options, lists, quotaOf, activeId, labelOf, loadQuota]);
 
   // 当前会话的切换状态：流里的事件优先，刷新页面后由会话摘要里的 accountSwitching 补上
   const live = view && current && view.id === current.id ? view : null;
@@ -389,7 +392,7 @@ export function useSessionAccount({ engine = 'claude', accounts, engineAccounts,
             return {
               id: a.id, label: entryTitle(a), current: a.id === from, disabled,
               note: disabled ? a.loggedIn ? '登录已过期' : '未登录' : undefined,
-              quota: !foreign && claudeQuota ? claudeQuota[a.id] ?? null : undefined,
+              quota: quotaOf(dialogEngine, dialogAccounts, a.id),
             };
           })}
         initial={dialog.initial}
@@ -450,7 +453,7 @@ export function useSessionAccount({ engine = 'claude', accounts, engineAccounts,
         return {
           id: a.id,
           label: entryTitle(a),
-          quota: e === 'claude' ? claudeQuota ? claudeQuota[a.id] ?? null : undefined : data.quotas?.[a.id] ?? null,
+          quota: quotaOf(e, data, a.id),
           disabled: !usable,
           note: usable ? undefined : e === 'claude' && a.loggedIn ? '登录已过期' : '未登录',
         };

@@ -2,16 +2,16 @@
 // 看清风险（缓存失效要重新写入的估算花费、执行中会等安全点），再「仅切换」或（会话因额度 / 出错停下时）「立即执行」。
 // 目标账号任一窗口剩余不足 5% 时醒目提示但不禁止。
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { clampEffort, effortsFor, type Effort, type SessionConfig, type UsageInfo } from '@cosyee/shared';
+import { clampEffort, effortsFor, type Effort, type SessionConfig } from '@cosyee/shared';
 import { fitConfigToModels, type ModelSource } from '../../app/useDraftModelMemory';
 import { NO_MODEL_SOURCE, effortOptionList, modelOptionList } from './modelPick';
-import { claudeWindows, type QuotaWindow } from '../sidebar/AccountQuota';
+import type { QuotaWindow } from '../sidebar/AccountQuota';
 import { resetShort } from '../usage/format';
 import { formatTokens } from '../context/formatTokens';
 import { formatUsd } from '../context/cost';
 import { Icon } from '../icons/Icon';
 import { Button, Dialog, Select, type DialogHandle } from '../kit';
-import { accountAvail, recommendAccount } from './accountAvail';
+import { accountAvail, liveWindows, recommendAccount, type AvailQuota } from './accountAvail';
 import { AccountAvailRow } from './AccountAvailRow';
 import './SwitchAccountDialog.css';
 
@@ -32,7 +32,7 @@ export interface SwitchAccountTarget {
   id: string;
   label: string;
   /** undefined = 还在读；null = 没有额度信息（API Key 账号等） */
-  quota?: UsageInfo | null;
+  quota?: AvailQuota | null;
   disabled?: boolean;
   /** 不可选的原因（未登录等） */
   note?: string;
@@ -90,18 +90,10 @@ export function useLiveQuota(onRefresh?: () => void): number {
   return now;
 }
 
-/** 还没到重置时间的窗口（resetsAt 已过的窗口数据已失效，忽略） */
-export function liveLimits(info: UsageInfo, now = Date.now()): UsageInfo['limits'] {
-  return info.limits.filter((l) => l.resetsAt === null || l.resetsAt > now);
-}
-
 /** 额度剩余（%）：取用量最高的那个窗口（忽略已过重置时间的窗口）；没有数据返回 null */
-export function remainPct(info: UsageInfo | null | undefined, now = Date.now()): number | null {
-  if (!info) return null;
-  const limits = liveLimits(info, now);
-  if (limits.length === 0) return null;
-  const used = Math.max(...limits.map((l) => l.percent));
-  return Math.max(0, Math.min(100, Math.round(100 - used)));
+export function remainPct(info: AvailQuota | null | undefined, now = Date.now()): number | null {
+  const window = lowestWindow(info, now);
+  return window ? Math.max(0, Math.min(100, Math.round(100 - window.percent))) : null;
 }
 
 /**
@@ -129,9 +121,9 @@ export function lowText(label: string, win: (Pick<QuotaWindow, 'label' | 'resets
 }
 
 /** 额度窗口里用量最高的那个（低额度提示里点名的窗口）；没有窗口返回 null */
-export function lowestWindow(quota: UsageInfo | null | undefined, now = Date.now()): QuotaWindow | null {
+export function lowestWindow(quota: AvailQuota | null | undefined, now = Date.now()): QuotaWindow | null {
   if (!quota) return null;
-  const ws = claudeWindows({ ...quota, limits: liveLimits(quota, now) });
+  const ws = liveWindows(quota, now);
   return ws.reduce<QuotaWindow | null>((a, w) => (!a || w.percent > a.percent ? w : a), null);
 }
 

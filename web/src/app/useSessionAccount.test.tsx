@@ -308,6 +308,35 @@ describe('侧栏按会话引擎解析账号', () => {
   });
 });
 
+describe('选择执行账号额度', () => {
+  const accounts = sampleAccounts([{ id: 'a', name: 'A' }, { id: 'b', name: 'B' }]);
+  const props = { accounts, current: null, view: null, running: false, pricing: emptyPricing, findSession: () => undefined };
+
+  it.each(['agy', 'codex'] as const)('%s 草稿和计划按账号读取额度窗口', (engine) => {
+    const windows = [{ key: 'week', label: '本周', percent: 40, severity: 'normal' as const, resetsAt: null }];
+    const data = { ...accounts, quotas: { b: windows } };
+    render({ ...props, engine, accounts: data, current: sampleSession({ engine, account: 'a' }) });
+    expect(latestApi!.draftAccounts!.targets.map(t => t.quota)).toEqual([null, windows]);
+    expect(latestApi!.planAccounts!.targets[0].quota).toEqual(windows);
+  });
+
+  it('Pi 草稿无额度信息时返回 null', () => {
+    const data = { ...accounts, quotas: { a: null } };
+    render({ ...props, engine: 'pi', accounts: data });
+    expect(latestApi!.draftAccounts!.targets[0].quota).toBeNull();
+  });
+
+  it('Claude 草稿打开前额度待加载，打开后按账号读取 UsageInfo', async () => {
+    const info = { at: 1, limits: [] };
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ a: info })));
+    render(props);
+    expect(latestApi!.draftAccounts!.targets[0].quota).toBeUndefined();
+    act(() => latestApi!.draftAccounts!.onOpen());
+    await flush();
+    expect(latestApi!.draftAccounts!.targets.map(t => t.quota)).toEqual([info, null]);
+  });
+});
+
 it('当前引擎与侧栏共用请求，置顶账号加载失败不影响其他引擎，版本变化时刷新', async () => {
   const fetcher = vi.fn(async (url: string) => {
     if (url.includes('agy-accounts')) return Response.json({ list: [{ id: 'a', email: 'Agy', active: true }] });

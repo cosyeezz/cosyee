@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type { UsageInfo } from '@cosyee/shared';
-import { SwitchAccountDialog, defaultModelConfig, lowText, remainPct, type SwitchAccountDialogProps } from './SwitchAccountDialog';
+import { SwitchAccountDialog, defaultModelConfig, lowText, lowestWindow, remainPct, type SwitchAccountDialogProps } from './SwitchAccountDialog';
 import { openSelect, pickSelect, selectValue } from '../kit/selectTestUtils';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -55,6 +55,15 @@ const MODELS = {
 };
 
 describe('remainPct', () => {
+  it('窗口数组忽略已重置窗口，按用量最高的窗口计算剩余', () => {
+    const win = { key: 'week', label: '本周', percent: 72.4, severity: 'normal' as const, resetsAt: null };
+    const expired = { ...win, percent: 100, resetsAt: 10 };
+    const windows = [expired, win, { ...win, key: 'day', percent: 30 }];
+    expect(remainPct(windows, 10)).toBe(28);
+    expect(lowestWindow(windows, 10)).toBe(win);
+    expect(remainPct([expired], 10)).toBeNull();
+    expect(lowestWindow([], 10)).toBeNull();
+  });
   it('忽略已过重置时间的窗口', () => {
     const now = 1_000_000;
     const info: UsageInfo = { at: 0, limits: [
