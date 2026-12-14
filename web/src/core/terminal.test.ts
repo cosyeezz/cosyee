@@ -1,6 +1,9 @@
-import { describe, expect, it } from 'vitest';
+import { act, createElement } from 'react';
+import { createRoot } from 'react-dom/client';
+import { describe, expect, it, vi } from 'vitest';
 import { TERM_OUTPUT_LIMIT, type TermBlock, type TermSnapshot, type TermTabInfo } from '@cosyee/shared';
 import {
+  useTerminalTabs,
   applyTerminalServerMsg,
   pushHistoryOptimistic,
   reorderTabs,
@@ -140,4 +143,39 @@ describe('terminal state reducer', () => {
     saveTerminalActiveTab('F:\\Cosyee', null);
     expect(readTerminalActiveTab('F:\\Cosyee')).toBeNull();
   });
+});
+
+it.each(['rename', 'close'])('F04 keeps disconnected tabs on %s', (operation) => {
+  const sockets: FakeWs[] = [];
+  class FakeWs {
+    static OPEN = 1;
+    readyState = 1;
+    onmessage?: (event: { data: string }) => void;
+    send = vi.fn();
+    constructor() { sockets.push(this); }
+    close() { this.readyState = 3; }
+  }
+  vi.stubGlobal('WebSocket', FakeWs);
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  let tabs!: ReturnType<typeof useTerminalTabs>;
+  function Harness() {
+    tabs = useTerminalTabs('/offline-' + operation, true);
+    return null;
+  }
+  const root = createRoot(document.createElement('div'));
+  try {
+    act(() => root.render(createElement(Harness)));
+    const snapshot = [{ id: 'a', name: 'A' }, { id: 'b', name: 'B' }];
+    act(() => sockets[0]!.onmessage!({ data: JSON.stringify({ t: 'tabs', tabs: snapshot }) }));
+    sockets.forEach(ws => ws.close());
+    act(() => {
+      if (operation === 'rename') tabs.renameTab('b', 'new');
+      else tabs.closeTab('a');
+    });
+    expect(tabs.tabs).toEqual(snapshot);
+    expect(tabs.notice).toBe('终端连接已断开，操作未生效');
+  } finally {
+    act(() => root.unmount());
+    vi.unstubAllGlobals();
+  }
 });

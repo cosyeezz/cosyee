@@ -1413,15 +1413,41 @@ export class StateStore {
   private writing: Promise<void> = Promise.resolve();
   private dirty = false;
   private tmpSeq = 0;
+  private revision = 0;
+  private loadFailed = false;
+  lastSaveError: Error | null = null;
 
   constructor(private readonly file: string = path.join(cosyeeHome(), 'state.json')) {
     this.data = this.load();
   }
 
   private load(): PersistedState {
+    let raw: string;
     try {
-      return sanitize(JSON.parse(fs.readFileSync(this.file, 'utf8')));
-    } catch {
+      for (let attempt = 0; ; attempt++) {
+        try {
+          raw = fs.readFileSync(this.file, 'utf8');
+          break;
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code;
+          if (code === 'ENOENT') return emptyState();
+          if (attempt >= 3 || (code !== 'EBUSY' && code !== 'EPERM')) throw error;
+          // 构造期间必须同步完成加载，限制等待总时长。
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25 * 2 ** attempt);
+        }
+      }
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(raw);
+      } catch (error) {
+        if (!(error instanceof SyntaxError)) throw error;
+        fs.copyFileSync(this.file, this.file + '.corrupt-' + Date.now(), fs.constants.COPYFILE_EXCL);
+        return emptyState();
+      }
+      return sanitize(parsed);
+    } catch (error) {
+      this.loadFailed = true;
+      console.error('状态加载失败，已禁止覆盖原文件', error);
       return emptyState();
     }
   }
@@ -1938,23 +1964,52 @@ export class StateStore {
 
   /** 修改后调用，异步原子落盘（不阻塞调用方）。 */
   save(): void {
+    this.revision++;
     this.dirty = true;
-    this.writing = this.writing.then(() => this.flush()).catch(() => {});
+    this.writing = this.writing.then(() => this.flush()).catch((error) => {
+      this.lastSaveError = error instanceof Error ? error : new Error(String(error));
+      console.error('状态保存失败', this.lastSaveError);
+    });
   }
 
   /** 等待所有挂起的写入完成（退出前 / 测试用）。 */
   async idle(): Promise<void> {
-    await this.writing;
+    let pending: Promise<void>;
+    do {
+      pending = this.writing;
+      await pending;
+    } while (pending !== this.writing);
+    if (this.lastSaveError) throw this.lastSaveError;
   }
 
   private async flush(): Promise<void> {
     if (!this.dirty) return;
-    this.dirty = false;
+    if (this.loadFailed) throw new Error('状态加载失败，禁止覆盖原文件');
+    for (let attempt = 0; ; attempt++) {
+      const revision = this.revision;
+      try {
+        await this.writeState();
+        if (revision === this.revision) this.dirty = false;
+        this.lastSaveError = null;
+        return;
+      } catch (error) {
+        if (attempt >= 3 || revision !== this.revision) throw error;
+        await new Promise((resolve) => setTimeout(resolve, 50 * 2 ** attempt));
+      }
+    }
+  }
+
+  private async writeState(): Promise<void> {
     const json = JSON.stringify(this.data, null, 2);
     const dir = path.dirname(this.file);
     await fs.promises.mkdir(dir, { recursive: true });
     const tmp = `${this.file}.${process.pid}.${Date.now()}.${++this.tmpSeq}.tmp`;
-    await fs.promises.writeFile(tmp, json, 'utf8');
+    try {
+      await fs.promises.writeFile(tmp, json, 'utf8');
+    } catch (error) {
+      await fs.promises.rm(tmp, { force: true }).catch(() => {});
+      throw error;
+    }
     // Windows 上目标被占用时 rename 偶发 EPERM/EBUSY，重试几次
     for (let i = 0; ; i++) {
       try {

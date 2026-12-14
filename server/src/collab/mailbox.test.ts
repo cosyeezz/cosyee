@@ -379,3 +379,37 @@ describe('verifyMailSource & parseMailEnvelope', () => {
     expect(parseMailEnvelope({ id: 'm1', from: 'a', type: 'task.new', taskId: 't1', turn: 0, payload: {} })).toBeNull();
   });
 });
+
+it('E01 rejects oversized UTF-8 envelope before sending', () => {
+  const db = new CollabDb(':memory:');
+  const mb = new Mailbox({ db, peers: makePeersStub('a', new Map()) });
+  const failed = vi.fn();
+  mb.onDeliveryFailed(failed);
+  try {
+    const row = mb.enqueue('b', 'task.new', 'big', 1, { prompt: '字'.repeat(2796190) });
+    expect(row.failed_at).not.toBeNull();
+    expect(failed).toHaveBeenCalledOnce();
+    expect(db.nextPendingMailOutForPeer('b')).toBeNull();
+  } finally {
+    mb.stop();
+    db.close();
+  }
+});
+
+it('E01 advances FIFO after 413', async () => {
+  const db = new CollabDb(':memory:');
+  const peers = makePeersStub('a', new Map([['b', { name: 'b', agent: 'b', url: 'http://b', online: true }]]));
+  const fetch = vi.fn(async () => new Response()).mockResolvedValueOnce(new Response(null, { status: 413 }));
+  const mb = new Mailbox({ db, peers, fetch });
+  mb.start();
+  try {
+    const first = mb.enqueue('b', 'task.new', 'one', 1, {});
+    const second = mb.enqueue('b', 'task.new', 'two', 1, {});
+    await waitUntil(() => db.getMailOut(second.id)?.acked_at != null);
+    expect(db.getMailOut(first.id)?.last_error).toContain('413');
+    expect(fetch).toHaveBeenCalledTimes(2);
+  } finally {
+    mb.stop();
+    db.close();
+  }
+});

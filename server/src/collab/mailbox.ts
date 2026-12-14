@@ -7,6 +7,9 @@ import type { CollabDb, MailInRow, MailOutRow, MailType } from './db.js';
 
 export const MAIL_BACKOFF_MS: readonly number[] = [1_000, 2_000, 5_000, 15_000, 30_000, 60_000];
 export const MAIL_OLD_VERSION_ERROR = '对方版本过旧，不支持跨机信箱';
+/** 与对端 /api/collab/mail 的请求体上限一致；超限的邮件入队即失败，投递时对端回 413 也按永久失败处理 */
+export const MAIL_MAX_BODY_BYTES = 8 * 1024 * 1024;
+const MAIL_TOO_LARGE_ERROR = '邮件体积超限（HTTP 413）';
 /** 对端 400：信封校验不过，多半是对方版本不认识这类邮件（如 session.msg），重试也不会成功 */
 export const MAIL_REJECTED_ERROR = '对方拒收（HTTP 400），可能版本过旧，不支持这类消息';
 /** vault.* 邮件在发件箱里最多保留 7 天，过期后不再重试（后续由 GitHub 补齐） */
@@ -245,7 +248,7 @@ export class Mailbox {
     const payloadStr = JSON.stringify(payload);
     const row = this.db.transaction(() => {
       extraTx?.();
-      return this.db.insertMailOut({
+      const mail = this.db.insertMailOut({
         id,
         peer,
         type,
@@ -254,8 +257,14 @@ export class Mailbox {
         payload: payloadStr,
         created_at: createdAt,
       });
+      if (Buffer.byteLength(this.serializeEnvelope(mail)) > MAIL_MAX_BODY_BYTES) {
+        return this.markFailed(mail, MAIL_TOO_LARGE_ERROR);
+      }
+      return mail;
     });
-    if (!this.stopped) {
+    if (row.failed_at != null) {
+      this.notifyFailed(row, MAIL_TOO_LARGE_ERROR);
+    } else if (!this.stopped) {
       this.flushPeer(peer, true);
     }
     return row;
@@ -461,14 +470,7 @@ export class Mailbox {
         }
 
         if (outcome.kind === 'failed') {
-          const failedAt = this.now();
-          this.db.markMailOutFailed(row.id, failedAt, outcome.error);
-          const updated: MailOutRow = { ...row, failed_at: failedAt, last_error: outcome.error };
-          for (const fn of this.failedListeners) {
-            try {
-              fn(updated, outcome.error);
-            } catch { /* ignore */ }
-          }
+          this.notifyFailed(this.markFailed(row, outcome.error), outcome.error);
           continue;
         }
 
@@ -490,6 +492,39 @@ export class Mailbox {
         this.flushPeer(peer, true);
       }
     }
+  }
+
+  private markFailed(row: MailOutRow, error: string): MailOutRow {
+    const failedAt = this.now();
+    this.db.markMailOutFailed(row.id, failedAt, error);
+    return { ...row, failed_at: failedAt, last_error: error };
+  }
+
+  private notifyFailed(row: MailOutRow, error: string): void {
+    for (const fn of this.failedListeners) {
+      try {
+        fn(row, error);
+      } catch { /* ignore */ }
+    }
+  }
+
+  private serializeEnvelope(row: MailOutRow): string {
+    let payloadObj: Record<string, unknown> = {};
+    try {
+      const parsed = JSON.parse(row.payload) as unknown;
+      if (isObj(parsed)) payloadObj = parsed;
+    } catch { /* empty */ }
+
+    const envelope: MailEnvelope = {
+      id: row.id,
+      from: this.peers.selfName(),
+      type: row.type,
+      taskId: row.task_id,
+      turn: row.turn,
+      payload: payloadObj,
+      createdAt: row.created_at,
+    };
+    return JSON.stringify(envelope);
   }
 
   private async deliverOne(
@@ -522,29 +557,16 @@ export class Mailbox {
       return { kind: 'retry', error: `机器 ${row.peer} 离线或未发现` };
     }
     const baseUrl = target.url.replace(/\/+$/, '');
-    let payloadObj: Record<string, unknown> = {};
-    try {
-      const parsed = JSON.parse(row.payload) as unknown;
-      if (isObj(parsed)) payloadObj = parsed;
-    } catch { /* empty */ }
-
-    const envelope: MailEnvelope = {
-      id: row.id,
-      from: this.peers.selfName(),
-      type: row.type,
-      taskId: row.task_id,
-      turn: row.turn,
-      payload: payloadObj,
-      createdAt: row.created_at,
-    };
-
     try {
       const res = await this.fetchFn(`${baseUrl}/api/collab/mail`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(envelope),
+        body: this.serializeEnvelope(row),
         signal: AbortSignal.timeout(this.sendTimeoutMs),
       });
+      if (res.status === 413) {
+        return { kind: 'failed', error: MAIL_TOO_LARGE_ERROR };
+      }
       if (res.status === 404) {
         return { kind: 'failed', error: MAIL_OLD_VERSION_ERROR };
       }

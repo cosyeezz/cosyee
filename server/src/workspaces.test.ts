@@ -468,3 +468,76 @@ describe('账号级委派并发上限清洗与存储', () => {
     }
   });
 });
+
+describe('StateStore persistence', () => {
+  let file: string;
+  beforeEach(() => {
+    file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-state-')), 'state.json');
+    fs.writeFileSync(file, JSON.stringify({ current: 'before' }));
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    fs.rmSync(path.dirname(file), { recursive: true, force: true });
+  });
+
+  it('F01 retries EBUSY', () => {
+    vi.spyOn(fs, 'readFileSync').mockImplementationOnce(() => { throw Object.assign(new Error(), { code: 'EBUSY' }); });
+    expect(new StateStore(file).state.current).toBe('before');
+  });
+
+  it('F01 blocks overwrite after persistent EPERM', async () => {
+    const read = vi.spyOn(fs, 'readFileSync').mockImplementation(() => { throw Object.assign(new Error(), { code: 'EPERM' }); });
+    const store = new StateStore(file);
+    read.mockRestore();
+    store.save();
+    await store.idle().catch(() => {});
+    expect(JSON.parse(fs.readFileSync(file, 'utf8')).current).toBe('before');
+  });
+
+  it('F01 preserves corrupt JSON', async () => {
+    fs.writeFileSync(file, '{broken');
+    const store = new StateStore(file);
+    store.save();
+    await store.idle();
+    const backup = fs.readdirSync(store.dir).find(n => n.startsWith('state.json.corrupt-'));
+    expect(backup).toBeDefined();
+    expect(fs.readFileSync(path.join(store.dir, backup!), 'utf8')).toBe('{broken');
+  });
+
+  it('F02 retries ENOSPC with latest revision', async () => {
+    const store = new StateStore(file);
+    vi.spyOn(fs.promises, 'writeFile').mockImplementationOnce(async () => {
+      store.state.current = 'after';
+      throw new Error('ENOSPC');
+    });
+    store.save();
+    await store.idle();
+    expect(JSON.parse(fs.readFileSync(file, 'utf8')).current).toBe('after');
+  });
+
+  it('F02 saves changes queued during a write', async () => {
+    const store = new StateStore(file);
+    const write = fs.promises.writeFile;
+    vi.spyOn(fs.promises, 'writeFile').mockImplementationOnce(async (...args) => {
+      store.state.current = 'queued';
+      store.save();
+      await write(...args);
+    });
+    store.save();
+    await store.idle();
+    expect(JSON.parse(fs.readFileSync(file, 'utf8')).current).toBe('queued');
+  });
+
+  it('F02 reports exhausted retries and recovers', async () => {
+    const store = new StateStore(file);
+    const write = vi.spyOn(fs.promises, 'writeFile').mockRejectedValue(new Error('ENOSPC'));
+    store.save();
+    await expect(store.idle()).rejects.toThrow('ENOSPC');
+    expect(store).toMatchObject({ dirty: true, lastSaveError: expect.any(Error) });
+    expect(write.mock.calls.length).toBeGreaterThan(1);
+    write.mockRestore();
+    store.save();
+    await store.idle();
+    expect(store).toMatchObject({ dirty: false, lastSaveError: null });
+  });
+});

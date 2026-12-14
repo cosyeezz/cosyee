@@ -329,7 +329,10 @@ class TerminalWorkspaceStore {
   closeTab(id: string, sendViaWorkspace: (msg: TermClientMsg) => boolean): { closedLast: boolean } {
     const curTabs = this.state.tabs;
     const closedLast = curTabs.length <= 1;
-    sendViaWorkspace({ t: 'tab.close', id });
+    if (!sendViaWorkspace({ t: 'tab.close', id })) {
+      this.setNotice('终端连接已断开，操作未生效');
+      return { closedLast: false };
+    }
     this.pendingCreates.delete(id);
 
     // 断开并移除被关标签的 session
@@ -356,11 +359,14 @@ class TerminalWorkspaceStore {
 
   renameTab(id: string, rawName: string, sendViaWorkspace: (msg: TermClientMsg) => boolean) {
     const trimmed = rawName.trim().slice(0, TERM_TAB_NAME_MAX);
+    if (!sendViaWorkspace({ t: 'tab.rename', id, name: trimmed })) {
+      this.setNotice('终端连接已断开，操作未生效');
+      return;
+    }
     const tabs = this.state.tabs.map((t) =>
       t.id === id ? { ...t, name: trimmed || undefined } : t,
     );
     this.emit({ tabs });
-    sendViaWorkspace({ t: 'tab.rename', id, name: trimmed });
   }
 
   moveTab(id: string, toIndex: number, sendViaWorkspace: (msg: TermClientMsg) => boolean) {

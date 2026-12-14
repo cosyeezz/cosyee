@@ -23,7 +23,7 @@ paths:
 - **持久化层**（`server/src/collab/db.ts`）：惰性加载 `node:sqlite`，库文件 `<stateDir>/collab.db`（WAL），包含 `mail_out`、`mail_in`、`collab_task`、`collab_turn`、`local_turn`（会话间消息落到接收方的轮次，供历史标 fromPeer）五张表。
 - **信箱核心**（`server/src/collab/mailbox.ts`）：
   - `collab.mailbox.redispatch` 在收件处理器返回 `retry` 后默认等 30 秒重分发。`collab.mailbox.retry` 按对端排程发件重试。两项均为关键任务。`CollabPeers` 启动时立即发现对端，随后由 `collab.peers.refresh` 每 30 秒刷新。
-  - 发件箱按对端机器一条 FIFO 串行 `POST /api/collab/mail`，保证 `task.new → task.append → task.cancel` 不乱序；失败按 `1/2/5/15/30/60s` 封顶无限退避；`CollabPeers.onPeerOnline` 上线回调和启动时立即冲刷；对方回 404 标永久失败并报错「对方版本过旧，不支持跨机信箱」；回 400（信封校验不过，多半是旧版不认识新邮件类型）也标永久失败，报「对方拒收（HTTP 400）…」。
+  - 发件箱按对端机器一条 FIFO 串行 `POST /api/collab/mail`，保证 `task.new → task.append → task.cancel` 不乱序；失败按 `1/2/5/15/30/60s` 封顶无限退避；`CollabPeers.onPeerOnline` 上线回调和启动时立即冲刷；对方回 404 标永久失败并报错「对方版本过旧，不支持跨机信箱」；回 400（信封校验不过，多半是旧版不认识新邮件类型）也标永久失败，报「对方拒收（HTTP 400）…」；回 413 同样标永久失败，报「邮件体积超限（HTTP 413）」，队列继续投后面的邮件。`enqueue` 按序列化后的信封字节数对照 `MAIL_MAX_BODY_BYTES`（8 MiB，与对端请求体上限同值）预检，超限的邮件入队即失败并通知 `failedListeners`，不会堵住队首。
   - 收件箱按 `POST /api/collab/mail` 校验来源 IP（tailnet 或本机回环，且匹配 `from` 机器在 `CollabPeers` 解析出的 IP，未命中/不匹配强制刷新一次，否则 403），`INSERT OR IGNORE` 写盘成功才回 200（重复带 `dup: true`），再串行异步分发；启动时重分发 `processed_at` 为空的邮件。
   - `/api/collab/info` 暴露 `mailbox: 1` 与 `vault: 1` 能力标记（`CollabPeer` 同步透传 `vault?: 1`）。
   - `vault.*` 邮件（`vault.change`、`vault.key.request`、`vault.key.grant`）：`POST /api/collab/mail` 在 `verifyMailSource` 之后额外做 tailscale whois 核对（不通过回 403）；发件箱超过 7 天直接 `markMailOutFailed`（由 GitHub 兜底）；禁止本机自投。
