@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act, createRef } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type { PickedItem } from '@cosyee/shared';
+import { readSessionDraft, writeSessionDraft } from './draft';
 import { Composer, type ComposerHandle, type ComposerProps } from './Composer';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -54,7 +55,13 @@ function mount(extra: Partial<ComposerProps>) {
       await Promise.resolve();
     });
   const enter = () => act(() => { ed().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })); });
-  return { onSend, pick, ref, ed, plus, input, sendBtn, pending, chips, choose, enter, host: host! };
+  const switchTo = (key: string) => act(() => root!.render(<Composer ref={ref} {...props} sessionKey={key} />));
+  const pasteImage = () => act(() => {
+    const event = new Event('paste', { bubbles: true, cancelable: true });
+    Object.defineProperty(event, 'clipboardData', { value: { files: [file('clip.png', 1, 'image/png')] } });
+    ed().dispatchEvent(event);
+  });
+  return { switchTo, pasteImage, onSend, pick, ref, ed, plus, input, sendBtn, pending, chips, choose, enter, host: host! };
 }
 
 const file = (name: string, size = 10, type = 'text/plain') => {
@@ -71,6 +78,53 @@ afterEach(() => {
   root = null;
   host = null;
   vi.restoreAllMocks();
+});
+
+describe('会话发送保护', () => {
+  it('粘贴图片显示占位并阻止发送直到上传完成', async () => {
+    const u = controlledUpload();
+    writeSessionDraft('paste', { text: 'hello' });
+    const m = mount({ sessionKey: 'paste', paste: (blob) => u.upload(blob, 'clip.png') });
+    m.pasteImage();
+    m.enter();
+    expect(m.onSend).not.toHaveBeenCalled();
+    expect(m.pending()).toHaveLength(1);
+    expect(m.sendBtn()?.disabled).toBe(true);
+    await u.done(0, true);
+    expect(m.chips()).toHaveLength(1);
+    expect(m.sendBtn()?.disabled).toBe(false);
+  });
+
+  it('切换会话后丢弃粘贴图片', async () => {
+    const u = controlledUpload();
+    const m = mount({ sessionKey: 'from', paste: (blob) => u.upload(blob, 'clip.png') });
+    m.pasteImage();
+    m.switchTo('to');
+    await u.done(0, true);
+    expect(m.chips()).toHaveLength(0);
+  });
+
+  it('普通上传不阻塞其他会话发送', async () => {
+    const u = controlledUpload();
+    writeSessionDraft('other', { text: 'world' });
+    const m = mount({ sessionKey: 'upload', upload: u.upload, remote: true });
+    await m.choose([file('a.txt')]);
+    m.switchTo('other');
+    expect(m.sendBtn()?.disabled).toBe(false);
+    m.enter();
+    expect(m.onSend).toHaveBeenCalledOnce();
+    await u.done(0);
+    expect(m.chips()).toHaveLength(0);
+  });
+
+  it('beforeSend 拦截时保留输入和草稿', () => {
+    writeSessionDraft('offline', { text: 'hello' });
+    const m = mount({ sessionKey: 'offline', beforeSend: () => false });
+    m.enter();
+    expect(m.onSend).not.toHaveBeenCalled();
+    expect(m.ed().textContent).toBe('hello');
+    expect(readSessionDraft('offline').text).toBe('hello');
+  });
 });
 
 describe('Composer「+」', () => {

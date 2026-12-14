@@ -364,11 +364,16 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   useEffect(() => () => { if (hintTimer.current) clearTimeout(hintTimer.current); }, []);
 
   /** 还在上传的文件数：大于 0 时不能发送（否则消息里会少附件） */
-  const [uploading, setUploading] = useState(0);
-  const uploadingRef = useRef(0);
-  const bumpUploading = useCallback((d: number) => {
-    uploadingRef.current += d;
-    setUploading(uploadingRef.current);
+  const uploadingRef = useRef(new Map<string | null, number>());
+  const [uploads, setUploads] = useState(uploadingRef.current);
+  const uploading = uploads.get(sessionKey) ?? 0;
+  const bumpUploading = useCallback((key: string | null, d: number) => {
+    const next = new Map(uploadingRef.current);
+    const count = (next.get(key) ?? 0) + d;
+    if (count > 0) next.set(key, count);
+    else next.delete(key);
+    uploadingRef.current = next;
+    setUploads(next);
   }, []);
 
   // ───────────── 发送 ─────────────
@@ -377,7 +382,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const take = useCallback(() => {
     const ed = editorRef.current;
     if (!ed || disabled) return null;
-    if (uploadingRef.current > 0) {
+    if ((uploadingRef.current.get(latest.current.sessionKey ?? null) ?? 0) > 0) {
       showHint('文件还在上传');
       return null;
     }
@@ -1017,25 +1022,45 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     : mic.phase === 'recognizing' ? '识别中…'
     : null;
 
-  /** 上传剪贴板里的图片，按顺序在粘贴时的光标处插入标签。 */
+  const insertPending = useCallback((ed: HTMLElement, files: File[], at: Range | null) => {
+    if (isEditorEmpty(ed) && !ed.querySelector(`.${CHIP_CLASS}`)) ed.innerHTML = '';
+    const slots = files.map((f) => createPendingChip(f.name || 'file', f.type.startsWith('image/') ? 'img' : isVideoFile(f) ? 'video' : 'file'));
+    const nodes: Node[] = [];
+    for (const s of slots) nodes.push(s.el, document.createTextNode(' '));
+    ed.focus();
+    insertNodesAt(ed, at, nodes);
+    afterChange();
+    return slots;
+  }, [afterChange]);
+
+  /** 图片按粘贴顺序占位，上传结束后只替换仍在原会话中的标签。 */
   const pasteImages = useCallback(async (files: File[], at: Range | null) => {
     const ed = editorRef.current;
     const upload = latest.current.paste;
     if (!ed || !upload) return;
+    const startKey = latest.current.sessionKey ?? null;
+    const slots = insertPending(ed, files, at);
+    bumpUploading(startKey, 1);
     try {
       const items = await Promise.all(files.map((f) => upload(f)));
-      const nodes: Node[] = [];
-      for (const it of items) {
-        nodes.push(createChipElement({ kind: itemKind(it), path: it.path, label: '', token: it.previewToken }));
-        nodes.push(document.createTextNode(' '));
-      }
-      ed.focus();
-      insertNodesAt(ed, at, nodes);
-      afterChange();
+      if (editorRef.current !== ed || (latest.current.sessionKey ?? null) !== startKey ||
+          (at && !ed.contains(at.commonAncestorContainer))) return;
+      items.forEach((it, i) => {
+        const slot = slots[i]!;
+        if (ed.contains(slot.el)) {
+          slot.el.replaceWith(createChipElement({ kind: itemKind(it), path: it.path, label: '', token: it.previewToken }));
+        }
+      });
     } catch (err) {
-      showHint(`图片粘贴失败：${err instanceof Error ? err.message : err}`);
+      if ((latest.current.sessionKey ?? null) === startKey) {
+        showHint(`图片粘贴失败：${err instanceof Error ? err.message : err}`);
+      }
+    } finally {
+      for (const slot of slots) slot.el.remove();
+      bumpUploading(startKey, -1);
+      if (editorRef.current === ed && (latest.current.sessionKey ?? null) === startKey) afterChange();
     }
-  }, [afterChange, showHint]);
+  }, [afterChange, showHint, bumpUploading, insertPending]);
 
   /**
    * 从本设备上传（「+」→ 从本设备上传 / 拖放 / 粘贴非图片文件）：先在 at 处插入「上传中」占位标签，
@@ -1051,16 +1076,11 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       return false;
     });
     if (!ok.length) return;
-    if (isEditorEmpty(ed) && !ed.querySelector(`.${CHIP_CLASS}`)) ed.innerHTML = '';
-    const slots = ok.map((f) => createPendingChip(f.name || 'file', f.type.startsWith('image/') ? 'img' : isVideoFile(f) ? 'video' : 'file'));
-    const nodes: Node[] = [];
-    for (const s of slots) nodes.push(s.el, document.createTextNode(' '));
-    ed.focus();
-    insertNodesAt(ed, at, nodes);
-    afterChange();
+    const startKey = latest.current.sessionKey ?? null;
+    const slots = insertPending(ed, ok, at);
     ok.forEach((f, i) => {
       const slot = slots[i];
-      bumpUploading(1);
+      bumpUploading(startKey, 1);
       void (async () => {
         try {
           const { blob, name } = await prepareUpload(f);
@@ -1071,12 +1091,12 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           slot.el.remove();
           showHint(`上传失败：${err instanceof Error ? err.message : err}`);
         } finally {
-          bumpUploading(-1);
-          afterChange();
+          bumpUploading(startKey, -1);
+          if ((latest.current.sessionKey ?? null) === startKey) afterChange();
         }
       })();
     });
-  }, [disabled, afterChange, showHint, bumpUploading]);
+  }, [disabled, afterChange, showHint, bumpUploading, insertPending]);
 
   /** 当前光标（不在编辑区里就用最后记住的位置） */
   const caretRange = () => {
