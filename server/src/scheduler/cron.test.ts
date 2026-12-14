@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { describe, expect, it } from 'vitest';
 import { nextCronTime, nextCronTimes, parseCron } from './cron.js';
 
@@ -170,4 +171,18 @@ describe('cron: nextCronTime & nextCronTimes', () => {
       }
     }
   });
+});
+
+it('C04 洛杉矶回拨按实际时间依次命中重复小时', () => {
+  const output = execFileSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', `
+    import { nextCronTime } from '${new URL('./cron.ts', import.meta.url).href}';
+    const after = Date.parse('2026-11-01T08:30:00Z');
+    console.log(JSON.stringify(['30 1 * * *', '*/30 * * * *', '* * * * *']
+      .map(expr => nextCronTime(expr, after))));
+  `], { env: { ...process.env, TZ: 'America/Los_Angeles' }, encoding: 'utf8' });
+  expect(JSON.parse(output)).toEqual([
+    Date.parse('2026-11-01T09:30:00Z'),
+    Date.parse('2026-11-01T09:00:00Z'),
+    Date.parse('2026-11-01T08:31:00Z'),
+  ]);
 });

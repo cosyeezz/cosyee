@@ -260,7 +260,11 @@ export function nextCronTime(expr: string | ParsedCron, after: number): number {
       minute = 0;
     }
 
-    const nextMinute = firstGe(parsed.minutes, minute);
+    // 回拨前的重复小时里，较小的墙钟分钟也可能在未来。比较整小时的候选，
+    // 避免先返回第二个 01:00 而漏掉第一个 01:31。
+    const repeated = hour === start.getHours() && day === start.getDate() &&
+      matchesWallClock(new Date(startMs + HOUR_MS), year, month, day, hour, start.getMinutes());
+    const nextMinute = firstGe(parsed.minutes, repeated ? 0 : minute);
     if (nextMinute === undefined) {
       hour++;
       minute = 0;
@@ -272,23 +276,18 @@ export function nextCronTime(expr: string | ParsedCron, after: number): number {
     }
     minute = nextMinute;
 
-    const cand = new Date(year, month - 1, day, hour, minute, 0, 0);
-    if (matchesWallClock(cand, year, month, day, hour, minute)) {
-      const ts = cand.getTime();
-      // DST 秋退重影：若早一小时的时刻具有相同本地墙钟且仍严格大于 after，取较早者
-      const earlier = ts - HOUR_MS;
-      if (earlier > after && matchesWallClock(new Date(earlier), year, month, day, hour, minute)) {
-        return earlier;
-      }
-      if (ts > after) {
-        return ts;
-      }
-      // DST 秋退重影：若引擎解析到较早者（<= after），检查晚一小时是否仍为同一本地墙钟
-      const later = ts + HOUR_MS;
-      if (later > after && matchesWallClock(new Date(later), year, month, day, hour, minute)) {
-        return later;
+    let earliest = Infinity;
+    for (const m of repeated ? parsed.minutes : [minute]) {
+      const ts = new Date(year, month - 1, day, hour, m).getTime();
+      for (const instant of [ts - HOUR_MS, ts, ts + HOUR_MS]) {
+        if (instant > after && instant < earliest &&
+            matchesWallClock(new Date(instant), year, month, day, hour, m)) {
+          earliest = instant;
+        }
       }
     }
+    if (earliest < Infinity) return earliest;
+    if (repeated) minute = 59;
 
     // DST 春跳不存在的时刻或已过期时刻：推进 1 分钟继续搜索
     minute++;

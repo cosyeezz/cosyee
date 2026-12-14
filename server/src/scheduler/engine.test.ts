@@ -544,3 +544,88 @@ describe('Scheduler 核心引擎', () => {
     await s2.shutdown();
   });
 });
+
+describe('调度运行实例', () => {
+  const schedule = { kind: 'delay', delayMs: 60000 } as const;
+
+  it('C01 排队和合并都保留手动触发', async () => {
+    const s = new Scheduler({ autoStart: true, laneLimits: { agent: 1 } });
+    const gate = deferred();
+    const calls: boolean[] = [];
+    s.register(makeJob({ id: 'busy', lane: 'agent', schedule, run: () => gate.promise }));
+    s.register(makeJob({ id: 'next', lane: 'agent', schedule, overlap: 'coalesce',
+      run: ({ manual }) => { calls.push(manual === true); } }));
+    const pending = [s.runNow('busy'), s.runNow('next'), s.runNow('next')];
+    gate.resolve();
+    await Promise.all(pending);
+    await s.shutdown();
+    expect(calls).toEqual([true, true]);
+  });
+
+  it('C02 超时返回后仍占用任务与车道，停机等待实际退出', async () => {
+    vi.useFakeTimers();
+    const s = new Scheduler({ autoStart: true, laneLimits: { agent: 1 } });
+    const gate = deferred();
+    const run = vi.fn(() => gate.promise);
+    const other = vi.fn();
+    s.register(makeJob({ id: 'slow', lane: 'agent', schedule, timeoutMs: 25, run }));
+    s.register(makeJob({ id: 'other', lane: 'agent', schedule, run: other }));
+    const first = s.runNow('slow');
+    await vi.advanceTimersByTimeAsync(25);
+    await first;
+    expect(s.history('slow')[0]?.status).toBe('timeout');
+    void s.runNow('slow');
+    void s.runNow('other');
+    await vi.advanceTimersByTimeAsync(30);
+    let stopped = false;
+    const shutdown = s.shutdown().then(() => { stopped = true; });
+    await vi.advanceTimersByTimeAsync(0);
+    expect.soft(run).toHaveBeenCalledTimes(1);
+    expect.soft(other).not.toHaveBeenCalled();
+    expect.soft(stopped).toBe(false);
+    gate.resolve();
+    await shutdown;
+  });
+
+  it('C02 宽限期后只告警，迟到的拒绝释放车道且不重复记账', async () => {
+    vi.useFakeTimers();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const s = new Scheduler({ autoStart: true, laneLimits: { agent: 1 } });
+    const gate = deferred();
+    const other = vi.fn();
+    s.register(makeJob({ id: 'slow', lane: 'agent', schedule, timeoutMs: 25, run: () => gate.promise }));
+    s.register(makeJob({ id: 'other', lane: 'agent', schedule, run: other }));
+    const first = s.runNow('slow');
+    const queued = s.runNow('other');
+    await vi.advanceTimersByTimeAsync(30_025);
+    await first;
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(other).not.toHaveBeenCalled();
+    gate.reject(new Error('late'));
+    await queued;
+    expect(other).toHaveBeenCalledTimes(1);
+    expect(s.history('slow').map((record) => record.status)).toEqual(['timeout']);
+    await s.shutdown();
+  });
+
+  it('C03 旧实例结束后停机仍能中止同名新实例', async () => {
+    const s = new Scheduler({ autoStart: true });
+    const old = deferred();
+    const current = deferred();
+    const signals: AbortSignal[] = [];
+    s.register(makeJob({ id: 'same', schedule, run: () => old.promise }));
+    const first = s.runNow('same');
+    s.unregister('same');
+    s.register(makeJob({ id: 'same', schedule, run: ({ signal }) => {
+      signals.push(signal);
+      return current.promise;
+    } }));
+    void s.runNow('same');
+    old.resolve();
+    await first;
+    const shutdown = s.shutdown();
+    current.resolve();
+    await shutdown;
+    expect(signals[0]?.aborted).toBe(true);
+  });
+});

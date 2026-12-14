@@ -63,7 +63,8 @@ interface JobEntry {
   paused: boolean;
   running: boolean;
   queued: boolean;
-  coalescePending: boolean;
+  /** null 表示没有待合并请求，多个请求中手动触发优先。 */
+  coalesceManual: boolean | null;
   nextAt: number | null;
   lastRunAt: number | null;
   lastDurationMs: number | null;
@@ -79,6 +80,7 @@ interface JobEntry {
 }
 
 interface LaneQueueItem {
+  manual: boolean;
   entry: JobEntry;
   resolve: () => void;
 }
@@ -243,7 +245,7 @@ export class Scheduler {
   private readonly observed = new Map<string, ObserveEntry>();
   private readonly heap = new JobMinHeap();
   private readonly listeners = new Set<() => void>();
-  private readonly activeControllers = new Map<string, AbortController>();
+  private readonly activeControllers = new Map<symbol, AbortController>();
   private readonly activePromises = new Set<Promise<void>>();
 
   private persistedState: SchedulerPersistState | null = null;
@@ -404,7 +406,7 @@ export class Scheduler {
     }
     if (entry.paused) return;
     entry.paused = true;
-    entry.coalescePending = false;
+    entry.coalesceManual = null;
     this.heap.remove(entry);
     this.removeFromLaneQueue(entry);
     this.persist.savePaused(id, true);
@@ -625,7 +627,7 @@ export class Scheduler {
       paused: false,
       running: false,
       queued: false,
-      coalescePending: false,
+      coalesceManual: null,
       nextAt: null,
       lastRunAt: null,
       lastDurationMs: null,
@@ -782,7 +784,7 @@ export class Scheduler {
     if (entry.running || entry.queued) {
       const overlap = entry.job.overlap ?? 'skip';
       if (overlap === 'coalesce') {
-        entry.coalescePending = true;
+        entry.coalesceManual = manual || entry.coalesceManual === true;
         this.emitChange();
       } else {
         entry.skipCount++;
@@ -799,7 +801,7 @@ export class Scheduler {
         this.startEntry(entry, manual, resolve);
       } else {
         entry.queued = true;
-        lane.queue.push({ entry, resolve });
+        lane.queue.push({ entry, manual, resolve });
         this.emitChange();
       }
     });
@@ -815,7 +817,8 @@ export class Scheduler {
 
     const startedAt = this.now();
     const ac = new AbortController();
-    this.activeControllers.set(entry.id, ac);
+    const token = Symbol(entry.id);
+    this.activeControllers.set(token, ac);
 
     let customNextAtSet = false;
     let customNextAt: number | null = null;
@@ -838,17 +841,30 @@ export class Scheduler {
 
     let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
 
+    const release = (): void => {
+      this.activeControllers.delete(token);
+      entry.running = false;
+      lane.active--;
+      this.drainLane(laneName);
+
+      if (entry.coalesceManual !== null && !this.shuttingDown && !entry.paused && this.jobs.get(entry.id) === entry) {
+        const pendingManual = entry.coalesceManual;
+        entry.coalesceManual = null;
+        void this.dispatch(entry, pendingManual);
+      }
+
+      this.armTimer();
+      this.emitChange();
+    };
+
     const finalize = (rawStatus: 'ok' | 'error' | 'timeout', rawError?: string): void => {
       if (timeoutHandle !== null) {
         globalThis.clearTimeout(timeoutHandle);
         timeoutHandle = null;
       }
-      this.activeControllers.delete(entry.id);
 
       const endedAt = this.now();
       const durationMs = Math.max(0, endedAt - startedAt);
-      entry.running = false;
-      lane.active--;
 
       let finalStatus: RunRecord['status'] = rawStatus;
       let errorMsg = rawError;
@@ -902,15 +918,11 @@ export class Scheduler {
         }
       }
 
-      this.drainLane(laneName);
-
-      if (entry.coalescePending && !this.shuttingDown && !entry.paused && this.jobs.has(entry.id)) {
-        entry.coalescePending = false;
-        void this.dispatch(entry, false);
+      if (!timedOut) release();
+      else {
+        this.armTimer();
+        this.emitChange();
       }
-
-      this.armTimer();
-      this.emitChange();
       resolveDone();
     };
 
@@ -928,38 +940,34 @@ export class Scheduler {
       return;
     }
 
-    const runAsync = async (): Promise<void> => {
-      try {
-        const jobPromise = Promise.resolve(ret);
-        const timeoutMs = entry.job.timeoutMs;
-        if (timeoutMs !== undefined && timeoutMs > 0) {
-          // 防止超时后原 promise 晚些 reject 导致未捕获拒绝
-          jobPromise.catch(() => {});
-          await Promise.race([
-            jobPromise,
-            new Promise<never>((_, reject) => {
-              timeoutHandle = globalThis.setTimeout(() => {
-                timedOut = true;
-                const err = new Error(`任务执行超时 (${timeoutMs}ms)`);
-                ac.abort(err);
-                reject(err);
-              }, timeoutMs);
-              timeoutHandle.unref?.();
-            }),
-          ]);
-        } else {
-          await jobPromise;
-        }
-        finalize('ok');
-      } catch (err) {
-        finalize(timedOut ? 'timeout' : 'error', formatError(err));
+    const jobPromise = Promise.resolve(ret);
+    this.activePromises.add(jobPromise);
+    const timeoutMs = entry.job.timeoutMs;
+    let graceHandle: ReturnType<typeof setTimeout> | undefined;
+    if (timeoutMs !== undefined && timeoutMs > 0) {
+      timeoutHandle = globalThis.setTimeout(() => {
+        timedOut = true;
+        ac.abort(new Error(`任务执行超时 (${timeoutMs}ms)`));
+        // 超时只结束调用方的等待，底层任务退出后才释放车道。
+        finalize('timeout');
+        graceHandle = globalThis.setTimeout(() => {
+          console.warn(`[scheduler] 任务 ${entry.id} 超时 30 秒后仍未退出，继续占用车道`);
+        }, 30_000);
+        graceHandle.unref?.();
+      }, timeoutMs);
+      timeoutHandle.unref?.();
+    }
+
+    const settled = (status: 'ok' | 'error', error?: unknown): void => {
+      this.activePromises.delete(jobPromise);
+      if (timedOut) {
+        globalThis.clearTimeout(graceHandle);
+        release();
+      } else {
+        finalize(status, status === 'error' ? formatError(error) : undefined);
       }
     };
-
-    const p = runAsync().finally(() => {
-      this.activePromises.delete(p);
-    });
-    this.activePromises.add(p);
+    void jobPromise.then(() => settled('ok'), (err) => settled('error', err));
   }
 
   private drainLane(laneName: JobLane): void {
@@ -972,7 +980,7 @@ export class Scheduler {
         next.resolve();
         continue;
       }
-      this.startEntry(next.entry, false, next.resolve);
+      this.startEntry(next.entry, next.manual, next.resolve);
     }
   }
 

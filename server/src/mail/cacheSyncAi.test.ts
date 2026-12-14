@@ -54,6 +54,7 @@ class MockSyncImapClient implements ImapClientLike {
   highestModseq?: bigint;
   messages: MockMsg[];
   fetchCalls: Array<{ range: string | number[]; query: Record<string, unknown>; options?: { uid?: boolean; changedSince?: bigint } }> = [];
+  failFlags = false;
   searchCalls = 0;
   connectError: Error | null = null;
 
@@ -108,6 +109,7 @@ class MockSyncImapClient implements ImapClientLike {
     options?: { uid?: boolean; changedSince?: bigint },
   ): AsyncIterable<any> {
     this.fetchCalls.push({ range, query, options });
+    if (this.failFlags && options?.changedSince) throw new Error('flags failed');
     let selected: MockMsg[] = [];
     if (Array.isArray(range)) {
       const set = new Set(range);
@@ -941,5 +943,86 @@ describe('sanitizeMailSettings 校验', () => {
 
     // 域名 tenant 合法
     expect(sanitizeMailSettings({ msTenant: 'contoso.onmicrosoft.com' }).msTenant).toBe('contoso.onmicrosoft.com');
+  });
+});
+
+describe('邮件同步进度', () => {
+  function message(uid: number): MockMsg {
+    return { uid, subject: String(uid), from: { name: 'A', address: 'a@example.org' },
+      date: new Date(), flags: new Set(), size: 10, modseq: 10n };
+  }
+
+  async function setup() {
+    const cache = new MailCache(':memory:');
+    const client = new MockSyncImapClient({ messages: [1, 2, 3, 4, 5].map(message),
+      highestModseq: 10n, capabilities: ['CONDSTORE'] });
+    const pool = new ImapPool({ factory: () => client });
+    const acc = makeAccount('a');
+    const sync = new MailSync({ cache, pool, initialLimit: 2, enablePrefetch: false,
+      getAccounts: () => [acc], getSettings: () => DEFAULT_MAIL_SETTINGS });
+    await sync.syncNow();
+    return { cache, client, acc, sync, close: async () => {
+      sync.stop();
+      await pool.closeAll();
+      cache.close();
+    } };
+  }
+
+  it('D01 标记失败后保留进度并补齐，新邮件照常入库', async () => {
+    const { cache, client, sync, close } = await setup();
+    try {
+      client.messages[3]!.flags.add('\\Seen');
+      client.messages[3]!.modseq = client.highestModseq = 11n;
+      client.messages.push(message(6));
+      client.failFlags = true;
+      await sync.syncNow();
+      expect(cache.getMessage('a:100:6')).toBeTruthy();
+      expect(cache.getSyncState('a')).toMatchObject({ uidNext: 7, highestModseq: '10', lastError: expect.any(String) });
+      client.failFlags = false;
+      await sync.syncNow();
+      expect(cache.getMessage('a:100:4')?.seen).toBe(true);
+      expect(cache.getSyncState('a')).toMatchObject({ highestModseq: '11', lastError: null });
+    } finally { await close(); }
+  });
+
+  it('D02 部分归档、全部归档和跨页墓碑保留扫描边界，换代重置', async () => {
+    const { cache, client, acc, sync, close } = await setup();
+    try {
+      for (const id of ['a:100:4', 'a:100:5']) {
+        cache.archiveMessages([id]);
+        await sync.syncNow();
+        expect.soft(cache.getSyncState('a')?.minUid).toBe(4);
+      }
+      expect(await sync.fetchOlder(acc, 2)).toBe(2);
+      cache.archiveMessages(['a:100:2', 'a:100:3']);
+      await sync.syncNow();
+      expect(cache.getSyncState('a')?.minUid).toBe(2);
+      expect(await sync.fetchOlder(acc, 2)).toBe(1);
+      client.uidValidity = 200n;
+      await sync.syncNow();
+      expect(cache.getSyncState('a')?.minUid).toBe(4);
+    } finally { await close(); }
+  });
+
+  it('D03 增量与翻页串行后同步进度不回退', async () => {
+    const { cache, client, acc, sync, close } = await setup();
+    try {
+      const lock = client.getMailboxLock.bind(client);
+      let tail = Promise.resolve();
+      client.getMailboxLock = async () => {
+        const previous = tail;
+        let release!: () => void;
+        tail = new Promise<void>((resolve) => { release = resolve; });
+        await previous;
+        await lock();
+        return { release };
+      };
+      client.messages.push(message(6));
+      client.highestModseq = 12n;
+      await Promise.all([sync.syncNow(), sync.fetchOlder(acc, 2)]);
+      expect(cache.getSyncState('a')).toMatchObject({ uidNext: 7, highestModseq: '12', minUid: 2 });
+      await Promise.all([sync.fetchOlder(acc, 1), sync.fetchOlder(acc, 1)]);
+      expect(client.searchCalls).toBe(3);
+    } finally { await close(); }
   });
 });

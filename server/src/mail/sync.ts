@@ -300,20 +300,24 @@ export class MailSync {
 
     try {
       const outcome = await this.pool.withMailboxLock(account, async (client, mb) => {
-        const prev = this.cache.getSyncState(account.id);
-        let isInitial = !prev || !prev.lastSyncAt;
-        let sameValidityPrevUidNext = prev?.uidNext ?? 0;
+        let prev = this.cache.getSyncState(account.id);
 
         if (prev && prev.uidValidity && prev.uidValidity !== mb.uidValidity) {
           this.cache.clearAccountData(account.id);
-          isInitial = true;
-          sameValidityPrevUidNext = 0;
+          prev = null;
         }
+        const sameValidityPrevUidNext = prev?.uidNext ?? 0;
 
         const fetchedNew: CachedMessageInput[] = [];
+        let flagsError: string | null = null;
+        let minUid = prev?.minUid || Infinity;
         let maxFetchedUid = 0;
+        const observeUid = (uid: number): void => {
+          if (uid > 0) minUid = Math.min(minUid, uid);
+          maxFetchedUid = Math.max(maxFetchedUid, uid);
+        };
 
-        if (isInitial) {
+        if (!prev?.lastSyncAt) {
           // 首次同步：SEARCH 出最近 initialLimit（200）封 UID
           let uids: number[] = [];
           if (mb.exists > 0) {
@@ -330,7 +334,7 @@ export class MailSync {
           let rawMsgs: any[] = [];
           if (uids.length > 0) {
             for (const u of uids) {
-              if (u > maxFetchedUid) maxFetchedUid = u;
+              observeUid(u);
             }
             const unarchivedUids = uids.filter(
               (u) => !this.cache.isArchived(encodeMessageId(account.id, mb.uidValidity, u)),
@@ -345,19 +349,19 @@ export class MailSync {
 
           for (const msg of rawMsgs) {
             const uid = Number(msg.uid);
-            if (uid > maxFetchedUid) maxFetchedUid = uid;
+            observeUid(uid);
             const id = encodeMessageId(account.id, mb.uidValidity, uid);
             if (this.cache.isArchived(id)) continue;
             fetchedNew.push(buildCachedInput(account.id, mb.uidValidity, msg));
           }
         } else {
           // 增量同步：拉取 uidNext:* 的新邮件
-          const prevUidNext = prev!.uidNext;
+          const prevUidNext = prev.uidNext;
           if (prevUidNext > 0 && mb.exists > 0 && (mb.uidNext === undefined || mb.uidNext > prevUidNext)) {
             const rawNew = await this.fetchHeadersWithSnippet(client, `${prevUidNext}:*`, { uid: true });
             for (const msg of rawNew) {
               const uid = Number(msg.uid);
-              if (uid > maxFetchedUid) maxFetchedUid = uid;
+              observeUid(uid);
               if (uid >= prevUidNext) {
                 const id = encodeMessageId(account.id, mb.uidValidity, uid);
                 if (this.cache.isArchived(id)) continue;
@@ -368,7 +372,7 @@ export class MailSync {
 
           // 同步 flags：优先 CONDSTORE changedSince，否则刷新最近 200 封的 flags
           const hasCondstore = Boolean(client.capabilities?.has('CONDSTORE'));
-          const prevModseq = prev!.highestModseq;
+          const prevModseq = prev.highestModseq;
           const flagUpdates: Array<{ uid: number; seen: boolean; flagged: boolean }> = [];
           try {
             if (hasCondstore && prevModseq && /^\d+$/.test(prevModseq)) {
@@ -399,8 +403,8 @@ export class MailSync {
                 }
               }
             }
-          } catch {
-            // flags 刷新失败不影响新邮件入库
+          } catch (err) {
+            flagsError = `邮件同步部分失败，标记刷新失败：${formatImapError(err)}`;
           }
           if (flagUpdates.length > 0) {
             this.cache.updateFlags(account.id, flagUpdates);
@@ -411,7 +415,7 @@ export class MailSync {
         const stats = this.cache.getAccountMessageStats(account.id);
         const maxObservedUid = Math.max(stats.maxUid, maxFetchedUid);
         const nextUid = mb.uidNext ?? (maxObservedUid > 0 ? maxObservedUid + 1 : sameValidityPrevUidNext || 1);
-        const highestModseq = mb.highestModseq ?? prev?.highestModseq ?? null;
+        const highestModseq = (flagsError ? undefined : mb.highestModseq) ?? prev?.highestModseq ?? null;
 
         this.cache.upsertSyncState({
           accountId: account.id,
@@ -419,9 +423,9 @@ export class MailSync {
           uidNext: Math.max(nextUid, maxObservedUid + 1, sameValidityPrevUidNext),
           highestModseq,
           totalExists: mb.exists,
-          minUid: stats.minUid,
+          minUid: Number.isFinite(minUid) ? minUid : 0,
           lastSyncAt: this.now(),
-          lastError: null,
+          lastError: flagsError,
         });
 
         return {
@@ -459,10 +463,9 @@ export class MailSync {
 
   /** 缓存不够时向 IMAP 补拉更早的邮件入库 */
   async fetchOlder(account: ResolvedMailAccount, count = MAIL_FETCH_OLDER_STEP): Promise<number> {
-    const state = this.cache.getSyncState(account.id);
-    if (!state || state.minUid <= 1) return 0;
-
     return this.pool.withMailboxLock(account, async (client, mb) => {
+      const state = this.cache.getSyncState(account.id);
+      if (!state || state.minUid <= 1) return 0;
       if (state.uidValidity && state.uidValidity !== mb.uidValidity) {
         this.cache.clearAccountData(account.id);
         return 0;
@@ -493,14 +496,7 @@ export class MailSync {
           .map((m) => buildCachedInput(account.id, mb.uidValidity, m));
         added = this.cache.upsertMessages(items);
       }
-      const stats = this.cache.getAccountMessageStats(account.id);
-      const nextMinUid =
-        stats.minUid > 0 ? Math.min(stats.minUid, lowestCandidateUid) : Math.min(state.minUid, lowestCandidateUid);
-      this.cache.upsertSyncState({
-        ...state,
-        totalExists: mb.exists,
-        minUid: nextMinUid,
-      });
+      this.cache.updateSyncPaging(account.id, lowestCandidateUid, mb.exists);
       return added;
     });
   }

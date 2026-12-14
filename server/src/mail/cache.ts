@@ -973,6 +973,11 @@ export class MailCache {
       );
   }
 
+  updateSyncPaging(accountId: string, minUid: number, totalExists: number): void {
+    this.db.prepare('UPDATE sync_state SET min_uid = MIN(min_uid, ?), total_exists = ? WHERE account_id = ?')
+      .run(minUid, totalExists, accountId);
+  }
+
   setSyncError(accountId: string, error: string): void {
     const prev = this.getSyncState(accountId);
     if (prev) {
