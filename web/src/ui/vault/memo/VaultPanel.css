@@ -195,19 +195,24 @@
   .cz-vault-pin:not(:hover, :focus-within) .cz-vault-pin__act { opacity: 0; }
 }
 .cz-vault-pin__copy:focus-visible, .cz-vault-pin__act:focus-visible { outline: 2px solid var(--focus-fill, var(--accent)); outline-offset: -2px; }
-.cz-vault-pins__input {
-  display: block;
+.cz-vault-pins__editor { display: grid; gap: 10px; padding: 10px; }
+.cz-vault-pins__editor label { display: grid; min-width: 0; gap: 5px; font-size: var(--fs-xs); color: var(--text-2); }
+.cz-vault-pins__editor :is(input, textarea) {
   box-sizing: border-box;
+  min-width: 0;
   width: 100%;
-  height: 40px;
-  padding: 0 10px;
-  border: 1px solid var(--field-focus-border, var(--border-strong));
+  padding: 7px 10px;
+  border: 1px solid var(--border);
   border-radius: var(--r-sm);
   background: var(--bg-input);
   color: var(--text);
   font: inherit;
-  outline: none;
+  line-height: 1.5;
+  resize: vertical;
 }
+.cz-vault-pins__editor :is(input, textarea):focus { outline: 2px solid var(--focus-fill, var(--accent)); outline-offset: -1px; }
+.cz-vault-pins__editor [role=alert] { color: var(--danger); overflow-wrap: anywhere; }
+.cz-vault-pins__editor > div { display: flex; justify-content: flex-end; gap: 6px; }
 
 .cz-vault-history { margin-bottom: 16px; padding: 12px; background: var(--bg-hover); border-radius: var(--r-md); max-height: 35vh; overflow: auto; }
 .cz-vault-history__title { font-size: var(--fs-xs); color: var(--text-3); letter-spacing: .04em; margin-bottom: var(--sp-1); }

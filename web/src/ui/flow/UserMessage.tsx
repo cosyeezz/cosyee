@@ -3,7 +3,6 @@
 import { memo, useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import ReactMarkdown, { type Components } from 'react-markdown';
-import remarkGfm from 'remark-gfm';
 import { getHighlightPlugins, useHighlightVersion } from './highlight';
 import { isElementRef, parsePeerHeader, parseSessionMsgFooter, type Attachment, type PreviewInfo, type ReplySource } from '@cosyee/shared';
 import { Icon, type IconName } from '../icons/Icon';
@@ -20,9 +19,9 @@ import { displayTitle } from '../sidebar/sidebarUtil';
 import { useFlowMeta } from './flowContext';
 import { ForkButton } from './ForkButton';
 import { useFlowZoom } from './flowZoom';
-import { CJK_REMARK_PLUGINS, CodeBlock, copyText, nodeText } from './Markdown';
+import { flowRemarkPlugins, INLINE_URL, ProxyLink, CodeBlock, copyText, nodeText } from './Markdown';
 import { attachmentIndex, prepareUserMarkdown } from './userMarkdown';
-import { remarkSessionRefs, sessionRefComponents } from './remarkSessionRefs';
+import { sessionRefComponents } from './remarkSessionRefs';
 import { SessionRef, useSessionTitleLookup } from './SessionRef';
 import { resolveSessionTitle } from '../../core/sessionRefs';
 import './flow.css';
@@ -127,15 +126,13 @@ export const AttachmentTag = memo(function AttachmentTag({ attachment }: { attac
   );
 });
 
-const remarkPlugins = [remarkGfm, ...CJK_REMARK_PLUGINS, remarkSessionRefs];
-
-const INLINE_URL = /^https?:\/\/\S+$/i;
-
 /** 带附件表的 components：附件链接 → AttachmentTag；图片不加载远程资源，按链接文字显示 */
 function buildComponents(attachments: Attachment[]): Components {
   return {
     ...sessionRefComponents,
-    a({ children, href }) {
+    a({ children, href, node }) {
+      const original = node?.properties.originalUrl;
+      if (typeof original === 'string') return <ProxyLink text={original} />;
       const idx = attachmentIndex(href);
       if (idx !== null && attachments[idx]) return <AttachmentTag attachment={attachments[idx]} />;
       return (
@@ -266,7 +263,7 @@ export const UserMessage = memo(function UserMessage({
     if (src.trim() === '') return null;
     return (
       <div className="cz-umd">
-        <ReactMarkdown remarkPlugins={remarkPlugins} rehypePlugins={rehypePlugins} components={components}>
+        <ReactMarkdown remarkPlugins={flowRemarkPlugins} rehypePlugins={rehypePlugins} components={components}>
           {src}
         </ReactMarkdown>
       </div>

@@ -129,6 +129,7 @@ export function MemoDetailBody({
     observer.observe(pane);
     for (const child of pane.children) observer.observe(child);
     observer.observe(list);
+    for (const child of list.children) observer.observe(child);
     return () => observer.disconnect();
   }, [item.id, item.note, pins.length, historyOpen, item.rev]);
 
@@ -359,7 +360,7 @@ export function MemoDetailBody({
           <PinnableNote pins={pins} onPatchUi={onPatchUi} onToast={onToast}>
             <Markdown className="cz-vault-note vh-notebody" text={item.note} variant="vault" onCopy={onUsed} />
           </PinnableNote>
-          <MemoPinList onUsed={onUsed} pins={pins} onPatchUi={onPatchUi} onToast={onToast} />
+          <MemoPinList key={item.id} onUsed={onUsed} pins={pins} onPatchUi={onPatchUi} onToast={onToast} />
         </section>
       ) : rows.length === 0 && customs.length === 0 ? (
         <p className="cz-vault-note cz-vault-note--empty">这条还没有内容，点「编辑」补充。</p>

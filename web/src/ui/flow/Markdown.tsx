@@ -22,10 +22,10 @@ import { remarkSessionRefs, sessionRefComponents } from './remarkSessionRefs';
  * CommonMark 规定结尾的 ** 前是标点、后紧跟文字时不算闭合，中文「**标题。**正文」会原样露出星号；
  * remark-cjk-friendly（及删除线版）放宽中日韩文字旁的这条规则，其它文字不受影响。
  */
-export const CJK_REMARK_PLUGINS = [remarkCjkFriendly, remarkCjkFriendlyGfmStrikethrough];
-const remarkPlugins = [remarkGfm, ...CJK_REMARK_PLUGINS];
+const CJK_REMARK_PLUGINS = [remarkCjkFriendly, remarkCjkFriendlyGfmStrikethrough];
+const remarkPlugins = [remarkGfm, ...CJK_REMARK_PLUGINS, remarkProxyLinks];
 /** 会话消息里本机已知会话的 id 显示成会话标识（预览浮窗里的 .md 文件不转换） */
-const flowRemarkPlugins = [remarkGfm, ...CJK_REMARK_PLUGINS, remarkSessionRefs];
+export const flowRemarkPlugins = [...remarkPlugins, remarkSessionRefs];
 
 /**
  * 默认的 urlTransform 会把 `F:\a.md`、`file:///…` 这类「未知协议」的 href 清空：
@@ -36,18 +36,22 @@ const urlTransform: UrlTransform = (url, key) => ((key === 'href' || key === 'sr
 const proxyScheme = /^(?:vless|vmess|ss|ssr|trojan|hysteria2|hy2|tuic):\/\//i;
 const proxyLinks = new RegExp(`(\\b${proxyScheme.source.slice(1)}\\S+)`, 'gi');
 
-interface MemoNode {
+interface MarkdownNode {
   type: string;
-  children?: MemoNode[];
+  children?: MarkdownNode[];
   value?: string;
   url?: string;
   data?: { hProperties: { originalUrl: string } };
 }
 
 function remarkProxyLinks() {
-  function walk(node: MemoNode) {
+  function walk(node: MarkdownNode) {
+    // remark-rehype 会编码中文片段，保留原文用于展示和复制。
+    if (node.type === 'link' && node.url && proxyScheme.test(node.url)) {
+      node.data = { hProperties: { originalUrl: node.url } };
+    }
     if (!node.children || ['link', 'linkReference', 'code', 'inlineCode'].includes(node.type)) return;
-    node.children = node.children.flatMap((child): MemoNode[] => {
+    node.children = node.children.flatMap((child): MarkdownNode[] => {
       if (child.type !== 'text' || !child.value?.includes('://')) {
         walk(child);
         return [child];
@@ -61,10 +65,7 @@ function remarkProxyLinks() {
   return walk;
 }
 
-const vaultRemarkPlugins = [...remarkPlugins, remarkProxyLinks];
-const vaultUrlTransform: UrlTransform = (url, key, node) =>
-  key === 'href' && proxyScheme.test(url) ? url : urlTransform(url, key, node);
-
+const vaultRemarkPlugins = remarkPlugins;
 const VaultMarkdownContext = createContext<{ vault: boolean; onCopy?: (text: string) => void } | null>(null);
 
 /** 相对路径的基准文件：预览浮窗里渲染 .md 时是该文件的完整路径，其中的相对链接按它所在目录解析 */
@@ -77,7 +78,7 @@ function fullPath(path: string, cwd: string | undefined, baseFile: string | unde
 }
 
 const REMOTE_HREF = /^(?:https?:|mailto:)/i;
-const INLINE_URL = /^https?:\/\/\S+$/i;
+export const INLINE_URL = /^https?:\/\/\S+$/i;
 
 function MdLink({ children, href }: { children?: ReactNode; href?: string }) {
   const files = useFiles();
@@ -501,8 +502,13 @@ const components: Components = {
       </MdCodeBlock>
     );
   },
-  a({ children, href }) {
-    return <MdLink href={href}>{children}</MdLink>;
+  a: function MarkdownLink({ children, href, node }) {
+    const vault = useContext(VaultMarkdownContext);
+    const original = node?.properties.originalUrl;
+    if (typeof original === 'string') return <ProxyLink text={original} />;
+    const link = <MdLink href={href}>{children}</MdLink>;
+    if (!vault || !href || !/^https?:/i.test(href)) return link;
+    return <span className="cz-md-copy">{link}<MarkdownCopy text={href} label="复制链接" /></span>;
   },
   img({ src, alt }) {
     return <MdImage src={typeof src === 'string' ? src : undefined} alt={alt} />;
@@ -544,15 +550,20 @@ const components: Components = {
   },
 };
 
-function MemoCopy({ text, label, chip }: { text: string; label: string; chip?: string }) {
+// 自定义协议仅提供复制，不把地址交给浏览器或系统协议处理器。
+export function ProxyLink({ text }: { text: string }) {
+  return <span className="cz-md-copy cz-md-proxy">{text}<MarkdownCopy text={text} label="复制代理链接" /></span>;
+}
+
+function MarkdownCopy({ text, label }: { text: string; label: string }) {
   const vault = useContext(VaultMarkdownContext);
   const [copied, setCopied] = useState(false);
   return (
     <button
       type="button"
-      className={chip ? 'cz-md-copy__proxy' : 'cz-md-copy__act'}
+      className="cz-md-copy__act"
       aria-label={copied ? '已复制' : label}
-      title={chip ? text : label}
+      title={label}
       onClick={async (e) => {
         e.stopPropagation();
         e.preventDefault();
@@ -563,36 +574,20 @@ function MemoCopy({ text, label, chip }: { text: string; label: string; chip?: s
         }
       }}
     >
-      {chip ? <code>{copied ? '已复制' : chip}</code> : <Icon name={copied ? 'check' : 'copy'} size={13} />}
+      <Icon name={copied ? 'check' : 'copy'} size={13} />
     </button>
   );
 }
 
 const vaultComponents: Components = {
   ...components,
-  a({ href, children, node }) {
-    // remark-rehype 会对中文片段做百分号编码，裸链接复制时保留原文。
-    const original = node?.properties.originalUrl;
-    if (typeof original === 'string') href = original;
-    const scheme = href?.match(proxyScheme)?.[0];
-    if (href && scheme) {
-      const hash = href.indexOf('#');
-      const body = href.slice(scheme.length, hash < 0 ? undefined : hash);
-      const fragment = hash < 0 ? '' : href.slice(hash);
-      const chip = scheme + body.slice(0, 6) + '…' + fragment.slice(0, 25) + (fragment.length > 25 ? '…' : '');
-      return <MemoCopy text={href} label="复制代理链接" chip={chip} />;
-    }
-    const link = <MdLink href={href}>{children}</MdLink>;
-    if (!href || !/^https?:/i.test(href)) return link;
-    return <span className="cz-md-copy">{link}<MemoCopy text={href} label="复制链接" /></span>;
-  },
   code({ children, className }) {
     const text = nodeText(children);
     if (className || text.includes('\n')) return <code className={className}>{children}</code>;
     return (
       <span className="cz-md-copy">
         <InlineCode text={text}>{children}</InlineCode>
-        <MemoCopy text={text} label="复制代码" />
+        <MarkdownCopy text={text} label="复制代码" />
       </span>
     );
   },
@@ -640,7 +635,7 @@ function renderMarkdownCached(
     remarkPlugins: variant === 'vault' ? vaultRemarkPlugins : hasBaseFile ? remarkPlugins : flowRemarkPlugins,
     rehypePlugins,
     components: variant === 'vault' ? vaultComponents : components,
-    urlTransform: variant === 'vault' ? vaultUrlTransform : urlTransform,
+    urlTransform,
     children: source,
   });
   const chars = source.length;
