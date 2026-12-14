@@ -272,6 +272,19 @@ describe('flavor', () => {
     expect(b.session.model).toBe('auto');
   });
 
+  it('续聊恢复模型失败时保留 auto', async () => {
+    const { session } = fakeSession();
+    session.request = async (_, params) => {
+      if (params.configId === 'model') throw new Error('rejected');
+      return {};
+    };
+    await kirocliAcpFlavor.configureSession!({
+      session, runOptions: {}, isNewSession: false,
+      sessionResponse: { configOptions: [{ ...models[0], currentValue: 'claude-sonnet-4.5' }] },
+    } as never);
+    expect(session.model).toBe('auto');
+  });
+
   it('续聊 load 之后：mode 切回委派智能体，原来的模型设回去；load 带上新建时的智能体 prompt', async () => {
     const first = fakeSession('s9');
     await kirocliAcpFlavor.configureSession!({

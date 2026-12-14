@@ -18,6 +18,7 @@ paths:
 - 桥以 bare 列名，CLI 拼 `mcp_cosyee_工具名`，提示词同步使用该前缀（engine/agy/bridge.ts:40、systemPrompt/assemble.ts:165）。拼接后限 128 字符和 `[A-Za-z0-9_-]`，单个违规可能导致整组工具缺失（engineOnboarding/assets/references/pitfalls.md:23）。
 - ACP session/request_permission 与 PreToolUse 共用权限判断。原生子代理和原生提交计划入口被拒，改走 delegate 与 ExitPlanMode。计划模式在常规权限和排空检查之外应用 [kit](kit.md) 的只读规则（engine/agy/index.ts:125、engine/agy/hookCli.ts:9、engine/agy/hookCli.ts:49）。
 - 模型按账号从 AcpPool 获取完整 id，另选思考强度（server.ts:883）。启动模型被拒时取 currentModelId，后续 set_mode、set_model、set_config_option 仅更新已确认项，进程仍在时可继续对话（engine/agy/index.ts:203、engine/agy/index.ts:220）。
+- 冷启动时，agy 可能以 end_turn 返回模型未就绪警告（如 MODEL_PLACEHOLDER_M437）。Turn 暂存可疑开头，整轮只有诊断且未用工具、未输出思考、未取消、无 RPC 错误时，按 5/20/60 秒退避。每次重新下发模式、模型和强度，将原输入与插话按顺序合并，只重发 prompt。中断或关闭会清除计时器，重试耗尽或不宜重放时按 fatal 收尾。
 - usage_update（engine/agy/turn.ts:79）用量达到 firstThreshold 后标记宿主压缩，成功轮末再检查执行条件（claude/manager.ts:3692、claude/manager.ts:3194）。压缩成功才将 renderDecisions 纪要入队，下次 PreInvocation 注入一次（engine/agy/index.ts:319、engine/agy/hookCli.ts:51）。
 
 ## 踩坑

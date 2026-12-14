@@ -1,6 +1,7 @@
 ---
 paths:
   - server/src/delegate/acpPool.ts
+  - server/src/delegate/agyAcp.ts
   - server/src/accounts/agy-env.ts
   - server/src/accounts/agy-tool-guard-script.ts
   - server/src/server.ts
@@ -11,6 +12,7 @@ paths:
 
 以下路径相对 server/src。
 
+- agyModelNotReady 逐行识别 MODEL_PLACEHOLDER_M 数字枚举报错和 plan model not specified。委派未调用工具时允许 close + load 一次，重载后即使模型相同也强制 set_model。仍失败则标记 replyIsError，由 failure.ts 优先判为 transient，按同账号 5/20/60 秒退避。
 - [Agy 主会话](../engine/agy.md)自行启动 ACP 进程，模型发现复用委派侧 AcpPool（engine/agy/index.ts:168、server.ts:883）。缓存键包含可执行文件路径和账号 id。cachedModels() 只读委派列表，models() 在需要时通过临时会话查询，cachedRawModels() 读 flavor 解析后未分组的原始列表（delegate/acpPool.ts:1158、delegate/acpPool.ts:1163、delegate/acpPool.ts:1168）。
 - 主会话先查 cachedModels()，缺失或 refresh 时调用 models()，把进程启动计入 10 秒等待上限。最后从 cachedRawModels() 取完整 id，另附 low、medium、high、xhigh（server.ts:887）。[账号模型缓存](../accounts/engine.md)还会保留最近非空表。
 - ensureAgyToolGuard 将委派白名单和主会话 hook 合入同一份 config/hooks.json。先合并 cosyee-delegate-tools，再删除并重新插入 cosyeeMain，确保旧配置升级后守卫仍排在前面（accounts/agy-env.ts:175、accounts/agy-env.ts:312）。

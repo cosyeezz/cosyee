@@ -21,6 +21,7 @@ let waiting;
 const rejectOnce = new Set();
 appendFileSync('wire', JSON.stringify({ argv: process.argv.slice(2), hook: process.env.COSYEE_AGY_MAIN_HOOK,
   caller: process.env.COSYEE_BROWSER_CALLER, sid: process.env.COSYEE_SESSION_ID }) + '\n');
+let attempts = 0;
 for await (let line of createInterface({ input: process.stdin })) {
   const { method, id, params, result } = JSON.parse(line);
   if (method === 'session/prompt') {
@@ -62,7 +63,20 @@ for await (let line of createInterface({ input: process.stdin })) {
       send({ id, error: { code: -32000, message: error.message } });
       continue;
     }
-    if (text === 'long') {
+    if (text === 'wait-model' && params.prompt.length === 1) {
+      waiting = id;
+    } else if (text === 'model-steer' || text === 'wait-model' || text.startsWith('model-')) {
+      if (text === 'model-steer') end(waiting);
+      const warning = '⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M437: model not found';
+      if (text === 'model-tool') update('tool_call', { toolCallId: 'done', name: 'read', status: 'completed' });
+      if (text === 'model-thought') update('agent_thought_chunk', { content: { text: 'thinking' } });
+      if (attempts++ < Number(process.env.MODEL_FAILURES ?? 2)) {
+        chunk('⚠');
+        chunk(warning.slice(1) + '\n' + warning);
+        if (text === 'model-quote') chunk('\n日志说明');
+      } else chunk('recovered');
+      end(id);
+    } else if (text === 'long') {
       waiting = id;
       update('tool_call', { toolCallId: 'long', name: 'run_command', rawInput: { CommandLine: 'echo hi' } });
     } else if (text === 'steer') {

@@ -38,6 +38,8 @@ export interface KernelManagerDeps {
   bootstrap: () => BootstrapOpts;
   /** 内核就绪、退出、选中节点变化时通知代理服务重新解析上游 */
   onChange: () => void;
+  onStarting?: () => void;
+  onStop?: () => void;
   installs?: Record<KernelKind, KernelInstall>;
   procs?: Record<KernelKind, KernelProcess>;
   fetchSub?: (fetch: FetchFn, url: string) => Promise<{ body: string; name?: string }>;
@@ -102,6 +104,11 @@ export class KernelManager {
     return all.find((n) => n.node.id === sel) ?? null;
   }
 
+  selectedReady(): boolean {
+    const kind = this.selectedNode()?.kernel;
+    return !!kind && this.procs[kind].ready;
+  }
+
   /** kernel 模式的上游：所选节点的本地端口 */
   upstream(): { upstream: Upstream | null; error?: string } {
     const k = this.deps.getKernel();
@@ -137,6 +144,7 @@ export class KernelManager {
 
   private async doApply(): Promise<void> {
     this.ensureSelection();
+    if (this.deps.active() && this.selectedNode()?.kernel) this.deps.onStarting?.();
     const groups: Record<KernelKind, KernelNode[]> = { mihomo: [], xray: [] };
     if (this.deps.active()) for (const { node, kernel } of this.allNodes()) if (kernel) groups[kernel].push(node);
     const ports = new Map<string, number>();
@@ -365,6 +373,7 @@ export class KernelManager {
   }
 
   async stop(): Promise<void> {
+    this.deps.onStop?.();
     if (this.refreshTimer) clearInterval(this.refreshTimer);
     this.refreshTimer = null;
     await Promise.all(KINDS.map((k) => this.procs[k].shutdown()));

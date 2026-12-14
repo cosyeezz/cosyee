@@ -460,13 +460,17 @@ export const kirocliAcpFlavor: AcpFlavor = {
     } else if (sessionResponse) {
       // 刚 load 回来：mode 回到了 vibe，切回委派智能体（会把模型重置成智能体的 model），再把原来的模型设回去
       const before = freshCur ?? session.model ?? null;
-      await set('mode', KIROCLI_AGENT_ID).catch(() => {});
+      session.model = before ?? undefined;
+      try {
+        await set('mode', KIROCLI_AGENT_ID);
+        session.model = 'auto';
+      } catch { /* 沿用 load 返回的模型 */ }
       if (before && before !== 'auto') {
         try {
           await set('model', before);
-        } catch { /* 沿用 auto */ }
+          session.model = before;
+        } catch { /* 保留切换模式后的实际模型 */ }
       }
-      if (before) session.model = before;
     }
     if (sessionResponse) await set('contentCollection', 'disabled').catch(() => {});
     if (!session.model) return;

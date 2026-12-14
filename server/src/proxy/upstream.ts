@@ -37,8 +37,8 @@ export function describeUpstream(u: Upstream | null): string | null {
 }
 
 export class TunnelError extends Error {
-  constructor(message: string, readonly code: 'upstream_unreachable' | 'upstream_refused' | 'target_unreachable' | 'timeout') {
-    super(message);
+  constructor(message: string, readonly code: 'upstream_unreachable' | 'upstream_refused' | 'target_unreachable' | 'timeout', cause?: unknown) {
+    super(message, { cause });
   }
 }
 
@@ -184,7 +184,7 @@ export async function connectViaUpstream(up: Upstream, host: string, port: numbe
   try {
     sock = await connectTcp(up.host, up.port, timeoutMs);
   } catch (e) {
-    throw new TunnelError(`连不上上游代理 ${describeUpstream(up)}: ${(e as Error).message}`, 'upstream_unreachable');
+    throw new TunnelError(`连不上上游代理 ${describeUpstream(up)}: ${(e as Error).message}`, 'upstream_unreachable', e);
   }
   try {
     if (up.kind === 'http') await viaHttp(up, sock, host, port, timeoutMs);

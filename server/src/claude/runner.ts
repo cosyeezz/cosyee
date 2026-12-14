@@ -143,6 +143,7 @@ export interface RunnerTimings {
   idleMs: number;
   probeIdleMs: number;
   interruptKillMs: number;
+  modelRetryMs?: readonly number[];
   /** result 之后没有后台任务、也没等到续轮时，多久判定本轮真的结束 */
   limboQuietMs: number;
   /** result 之后仍有后台任务时，多久没有任何输出就放弃等待 */

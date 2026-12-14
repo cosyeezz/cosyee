@@ -1,6 +1,6 @@
 - 主会话引擎接入、MainEngine、EngineCaps、kit、MCP 命名与历史 → kit.md
 - 引擎绑定、session-engines.json、配置校验与恢复 → binding.md
-- Agy、ACP、hook 登记、decision、模型、计划权限与压缩 → agy.md
+- Agy、ACP、hook 登记、decision、模型未就绪重试、计划权限与压缩 → agy.md
 - Pi、RPC、扩展、WS 代理、分支与压缩 → pi.md
 - Codex、分支、回退、压缩、MCP 桥、审批、线程续接 → codex.md
 - 前端选引擎、useEngineData、模型刷新与 caps 入口 → frontend.md

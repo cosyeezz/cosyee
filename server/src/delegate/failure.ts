@@ -60,6 +60,7 @@ const AUTH_RE = new RegExp(
   'i',
 );
 
+const AGY_MODEL_NOT_READY_RE = /failed to construct executor|plan model not specified|模型配置未就绪/i;
 const FATAL_RE = new RegExp(
   [
     String.raw`prompt is too long`,
@@ -174,6 +175,10 @@ export function classifyFailure(input: ClassifyFailureInput): FailureClassificat
 
   if (AUTH_RE.test(text)) {
     return { kind: 'auth', resetsAt: null, pool: null, label: '认证失效' };
+  }
+
+  if (input.backend === 'agy' && AGY_MODEL_NOT_READY_RE.test(text)) {
+    return { kind: 'transient', resetsAt: null, pool: null, label: '模型配置未就绪' };
   }
 
   if (FATAL_RE.test(text)) {

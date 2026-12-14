@@ -20,7 +20,7 @@ let lifecycle: EventEmitter;
 const rows = (file = path.join(root, 'wire')): Json[] =>
   readFileSync(file, 'utf8').trim().split('\n').map(line => JSON.parse(line));
 
-function setup(nativeId?: string) {
+function setup(nativeId?: string, modelRetryMs = [5, 5, 5]) {
   root = mkdtempSync(path.join(tmpdir(), 'agy-main-'));
   vi.stubEnv('COSYEE_HOME', root);
   const signals = lifecycle = new EventEmitter();
@@ -37,7 +37,7 @@ function setup(nativeId?: string) {
   const onNativeId = vi.fn();
   const decisionStore = new DecisionStore(root);
   engine = createAgyEngine({
-    decisionStore,
+    decisionStore, timings: { modelRetryMs },
     sessionId: 'local', cwd: root, config, isNew: !nativeId, hooks,
     extraEnv: () => ({ COSYEE_BROWSER_CALLER: 'browser', COSYEE_API_URL: 'http://127.0.0.1:1234' }),
   }, {
@@ -99,6 +99,91 @@ it.each([undefined, sid])('streams and persists with native id %s', async native
     expect.objectContaining({ type: 'tool_use', name: 'Bash', input: { command: 'echo hi' } }),
     expect.objectContaining({ type: 'tool_result', content: 'hi' }),
   ]));
+});
+
+const prompts = () => rows().filter(m => m.method === 'session/prompt');
+
+it('retries M437 with fresh settings and one persisted turn', async () => {
+  const f = setup(sid);
+  engine.send('model-retry', config, 'user');
+  await f.done();
+  for (const method of ['set_mode', 'set_model', 'set_config_option', 'prompt']) {
+    expect(rows().filter(m => m.method === 'session/' + method)).toHaveLength(3);
+  }
+  expect(f.events().filter(e => e.subtype === 'init')).toHaveLength(1);
+  expect(f.events().filter(e => e.type === 'result')).toEqual([expect.objectContaining({ result: 'recovered' })]);
+  expect(rows(f.file).filter(m => m.uuid === 'user')).toHaveLength(1);
+  expect(JSON.stringify(f.events())).not.toContain('M437');
+  expect(JSON.stringify(rows(f.file))).not.toContain('M437');
+});
+
+it('replays steer blocks in order', async () => {
+  const f = setup();
+  engine.send('wait-model', config);
+  engine.send('model-steer', config, 'next', 'next');
+  await f.done();
+  expect(prompts().slice(2).map(m => m.params.prompt.map((b: Json) => b.text))).toEqual([
+    ['wait-model', '\n\n', 'model-steer'], ['wait-model', '\n\n', 'model-steer'],
+  ]);
+});
+
+it.each(['model-tool', 'model-thought'])('fails without replay after %s', async text => {
+  const f = setup();
+  engine.send(text, config);
+  await f.done();
+  expect(prompts()).toHaveLength(1);
+  expect(f.onStopped).toHaveBeenCalledWith(expect.objectContaining({ kind: 'fatal' }));
+  expect(f.events().at(-1)).toMatchObject({ is_error: true });
+});
+
+it('flushes a quoted M437 as normal text', async () => {
+  const f = setup();
+  engine.send('model-quote', config);
+  await f.done();
+  expect(f.events().at(-1)).toMatchObject({ is_error: false, result: expect.stringMatching(/M437.*\n日志说明$/) });
+});
+
+it('interrupts model backoff immediately', async () => {
+  const f = setup(undefined, [60_000]);
+  engine.send('model-retry', config);
+  await vi.waitFor(() => expect(f.onStatus).toHaveBeenCalledWith(expect.anything(), expect.stringContaining('60s 后重试（1/3）')));
+  engine.interrupt();
+  await f.done();
+  expect(f.onTurnEnd).toHaveBeenCalledWith(expect.objectContaining({ interrupted: true }));
+  expect(prompts()).toHaveLength(1);
+});
+
+it('includes a steer during backoff only in the replay', async () => {
+  vi.stubEnv('MODEL_FAILURES', '1');
+  const f = setup(undefined, [300]);
+  engine.send('model-retry', config);
+  await vi.waitFor(() => expect(f.onStatus).toHaveBeenCalledWith(expect.anything(), expect.stringContaining('后重试')));
+  engine.send('extra', config, 'next', 'next');
+  await f.done();
+  expect(prompts()).toHaveLength(2);
+  expect(prompts()[1]!.params.prompt.map((b: Json) => b.text)).toEqual(['model-retry', '\n\n', 'extra']);
+});
+
+it('clears model backoff on shutdown', async () => {
+  const f = setup(undefined, [60_000]);
+  engine.send('model-retry', config);
+  await vi.waitFor(() => expect(f.onStatus).toHaveBeenCalledWith(expect.anything(), expect.stringContaining('后重试')));
+  const turn = engine['current']!;
+  const exit = once(lifecycle, 'exit');
+  engine.shutdown();
+  expect(turn.retryTimer).toBeUndefined();
+  await exit;
+  expect(prompts()).toHaveLength(1);
+});
+
+it('reports fatal M437 after three retries', async () => {
+  vi.stubEnv('MODEL_FAILURES', '4');
+  const f = setup();
+  engine.send('model-retry', config);
+  await f.done();
+  expect(prompts()).toHaveLength(4);
+  expect(f.onStopped).toHaveBeenCalledWith(expect.objectContaining({ kind: 'fatal' }));
+  expect(f.events().at(-1)).toMatchObject({ is_error: true, result: expect.stringMatching(/已重试 3 次.*M437/) });
 });
 
 it('waits for the last tool after both steer responses', async () => {

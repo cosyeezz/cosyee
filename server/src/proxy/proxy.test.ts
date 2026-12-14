@@ -8,7 +8,7 @@ import net from 'node:net';
 import os from 'node:os';
 import fs from 'node:fs';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Agent, ProxyAgent, fetch as undiciFetch, getGlobalDispatcher, setGlobalDispatcher } from 'undici';
 import { DEFAULT_DIRECT_CIDRS, DEFAULT_DIRECT_DOMAINS } from '@cosyee/shared';
 import { createDirectMatcher, noProxyValue, parseCidr } from './match.js';
@@ -467,6 +467,105 @@ describe('设置与服务', () => {
   afterEach(() => {
     fs.rmSync(dir, { recursive: true, force: true });
     resetProxyRuntimeForTest();
+  });
+
+  async function coldProxy(upstreamWaitMs = 10_000) {
+    const store = new ProxySettingsStore(path.join(dir, 'settings.json'));
+    store.save({ ...defaultProxySettings(), mode: 'kernel' });
+    const svc = new ProxyService({
+      store, timers: false, applyGlobals: false, upstreamWaitMs,
+      probe204: async () => true, probeExit: async () => { throw new Error('offline'); },
+    });
+    await svc.start();
+    const connect = async (target = 'example.test:443') => {
+      const sock = net.connect(svc.status().gatewayPort!, '127.0.0.1');
+      try {
+        sock.write(`CONNECT ${target} HTTP/1.1\r\nHost: x\r\n\r\n`);
+        return String((await once(sock, 'data'))[0]);
+      } finally {
+        sock.destroy();
+      }
+    };
+    return { svc, connect };
+  }
+
+  it('冷启动 upstream 为空，内核就绪后 CONNECT 成功', async () => {
+    const { svc, connect } = await coldProxy();
+    const upstream = http.createServer();
+    upstream.on('connect', (_, sock) => sock.end('HTTP/1.1 200 OK\r\n\r\n'));
+    const port = await listen(upstream);
+    try {
+      const route = svc.route();
+      const wait = vi.spyOn(route, 'waitUpstream');
+      const snapshot = vi.spyOn(svc, 'route').mockReturnValue(route);
+      const requests = [connect(), connect()];
+      await vi.waitFor(() => expect(wait).toHaveBeenCalledTimes(2));
+      snapshot.mockRestore();
+      vi.spyOn(svc.kernel, 'upstream').mockReturnValue({ upstream: { kind: 'http', host: '127.0.0.1', port } });
+      vi.spyOn(svc.kernel, 'selectedReady').mockReturnValue(true);
+      await svc.kernel.apply();
+      for (const response of await Promise.all(requests)) expect(response).toContain('200');
+    } finally {
+      await svc.stop();
+      await closeSrv(upstream);
+    }
+  });
+
+  it('冷启动本地入站 ECONNREFUSED 后重试 CONNECT', async () => {
+    const { svc, connect } = await coldProxy();
+    const upstream = http.createServer();
+    upstream.on('connect', (_, sock) => sock.end('HTTP/1.1 200 OK\r\n\r\n'));
+    const port = await listen(upstream);
+    await closeSrv(upstream);
+    try {
+      vi.spyOn(svc.kernel, 'upstream').mockReturnValue({ upstream: { kind: 'http', host: '127.0.0.1', port } });
+      await svc.kernel.apply();
+      const route = svc.route();
+      const wait = vi.spyOn(route, 'waitUpstream');
+      vi.spyOn(svc, 'route').mockReturnValue(route);
+      const response = connect();
+      await vi.waitFor(() => expect(wait).toHaveBeenCalledWith(true));
+      upstream.listen(port, '127.0.0.1');
+      await once(upstream, 'listening');
+      expect(await response).toContain('200');
+    } finally {
+      await svc.stop();
+      await closeSrv(upstream);
+    }
+  });
+
+  it('冷启动等待超时仍返回 502', async () => {
+    const { svc, connect } = await coldProxy(150);
+    try {
+      expect(svc.route().waitUpstream).toBeDefined();
+      expect(await connect()).toContain('502');
+      expect(svc.route().waitUpstream).toBeUndefined();
+    } finally {
+      await svc.stop();
+    }
+  });
+
+  it('冷启动直连规则不等待', async () => {
+    const { svc, connect } = await coldProxy();
+    const srv = net.createServer(sock => sock.end());
+    try {
+      expect(await connect(`127.0.0.1:${await listen(srv)}`)).toContain('200');
+      expect(svc.route().waitUpstream).toBeDefined();
+    } finally {
+      await svc.stop();
+      await closeSrv(srv);
+    }
+  });
+
+  it('非冷启动期手动停内核后上游为空立即返回 502', async () => {
+    const { svc, connect } = await coldProxy();
+    try {
+      await svc.kernel.stop();
+      expect(svc.route().waitUpstream).toBeUndefined();
+      expect(await connect()).toContain('502');
+    } finally {
+      await svc.stop();
+    }
   });
 
   it('关闭代理时启动也会恢复已保存的委派直连后端', async () => {

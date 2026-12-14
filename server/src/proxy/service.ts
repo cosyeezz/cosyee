@@ -22,6 +22,7 @@ const SYSTEM_REFRESH_MS = 30_000;
 const EXIT_REFRESH_MS = 10 * 60_000;
 
 export interface ProxyServiceDeps {
+  upstreamWaitMs?: number;
   broadcast?: (m: ServerMsg) => void;
   store?: ProxySettingsStore;
   readSystemProxy?: () => Promise<string | null>;
@@ -40,6 +41,43 @@ export interface ProxyServiceDeps {
 }
 
 export class ProxyService {
+  // 同一轮启动共用截止时间。Vault 补齐订阅后再次 apply 不延长已有请求的等待。
+  private cold?: { wait: (retry: boolean) => Promise<boolean>; finish: (ready: boolean) => void };
+
+  private beginColdStart(): void {
+    if (this.settings.mode !== 'kernel' || this.cold) return;
+    const pending = new Set<(ready: boolean) => void>();
+    let logged = false;
+    let completed: boolean | undefined;
+    const timer = setTimeout(() => {
+      if (pending.size) console.warn(`[proxy] 冷启动等待上游超时 ${pending.size} 次`);
+      finish(false);
+    }, this.deps.upstreamWaitMs ?? 15_000).unref();
+    const finish = (ready: boolean) => {
+      clearTimeout(timer);
+      completed = ready;
+      this.cold = undefined;
+      for (const wake of pending) wake(ready);
+    };
+    this.cold = {
+      finish,
+      wait: retry => new Promise<boolean>(resolve => {
+        if (completed !== undefined) return resolve(completed && this.settings.mode === 'kernel');
+        if (!logged) {
+          logged = true;
+          console.info('[proxy] 冷启动首个请求等待上游');
+        }
+        const wake = (ready: boolean) => {
+          clearTimeout(poll);
+          pending.delete(wake);
+          resolve(ready);
+        };
+        const poll = retry ? setTimeout(() => wake(true), 100) : undefined;
+        pending.add(wake);
+      }),
+    };
+  }
+
   private settings: ProxySettings;
   private readonly store: ProxySettingsStore;
   private gatewayError?: string;
@@ -97,6 +135,8 @@ export class ProxyService {
       secrets: this.secrets,
       bootstrap: () => ({ gatewayPort: this.settings.mode !== 'off' && this.upstream && this.health.reachable ? (this.gateway?.port ?? null) : null }),
       onChange: () => void this.onKernelChange(),
+      onStarting: () => this.beginColdStart(),
+      onStop: () => this.cold?.finish(false),
       ...deps.kernel,
     });
     this.kernel.load();
@@ -106,7 +146,10 @@ export class ProxyService {
   attachVault(vault: VaultService): void {
     this.secrets.attachVault(vault, () => {
       this.kernel.load();
-      if (this.settings.mode === 'kernel') void this.kernel.apply();
+      if (this.settings.mode === 'kernel') {
+        this.beginColdStart();
+        void this.kernel.apply();
+      }
     });
   }
 
@@ -117,17 +160,14 @@ export class ProxyService {
   private kernelChanging: Promise<void> | null = null;
 
   /** 内核就绪 / 退出 / 切节点：重新解析上游并检查 */
-  private onKernelChange(): Promise<void> {
-    if (this.gatewayError || this.settings.mode !== 'kernel') return Promise.resolve();
-    this.kernelChanging ??= (async () => {
-      try {
-        await this.resolveUpstream();
-        this.publish();
-        await this.tcpCheck();
-      } finally {
-        this.kernelChanging = null;
-      }
-    })();
+  private async onKernelChange(): Promise<void> {
+    if (this.gatewayError || this.settings.mode !== 'kernel') return;
+    // 只合并健康检查，不能漏掉检查期间到达的就绪事件。
+    await this.resolveUpstream();
+    this.publish();
+    this.kernelChanging ??= this.tcpCheck().finally(() => {
+      this.kernelChanging = null;
+    });
     return this.kernelChanging;
   }
 
@@ -141,10 +181,11 @@ export class ProxyService {
 
   /** 网关路由快照 */
   route(): GatewayRoute & { matcher: RouteMatcher } {
-    return { mode: this.settings.mode, matcher: this.matcher, upstream: this.upstream, upstreamError: this.upstreamError };
+    return { waitUpstream: this.cold?.wait, mode: this.settings.mode, matcher: this.matcher, upstream: this.upstream, upstreamError: this.upstreamError };
   }
 
   async start(): Promise<void> {
+    this.beginColdStart();
     this.rules.load();
     if (this.settings.mode !== 'off') await this.activate();
     else this.publish(); // 关闭代理时也要恢复委派直连设置，供历史事件过滤使用。
@@ -191,6 +232,11 @@ export class ProxyService {
     const upstreamChanged = next.mode !== this.settings.mode || next.customUrl !== this.settings.customUrl;
     this.store.save(next);
     this.settings = next;
+    if (next.mode !== prevMode && (prevMode === 'kernel' || next.mode === 'kernel')) {
+      this.cold?.finish(false);
+      this.upstream = null;
+      this.beginColdStart();
+    }
     this.matcher = this.buildMatcher();
     this.gateway?.revokeDisallowedDirect();
     if (this.settings.mode !== 'off') await this.activate();
@@ -246,6 +292,7 @@ export class ProxyService {
       console.warn(`[proxy] 网关端口 ${want} 被占用，改用 ${port}；已运行的会话需要重启`);
     }
     this.gateway = gw;
+    console.info(`[proxy] 网关监听 127.0.0.1:${port}`);
     if (port !== this.settings.gatewayPort) {
       this.settings = { ...this.settings, gatewayPort: port };
       this.store.save(this.settings);
@@ -275,6 +322,7 @@ export class ProxyService {
       const r = this.kernel.upstream();
       this.upstream = r.upstream;
       this.upstreamError = r.error;
+      if (r.upstream && this.cold && this.kernel.selectedReady()) this.cold.finish(true);
     } else {
       this.upstream = null;
       this.upstreamError = undefined;

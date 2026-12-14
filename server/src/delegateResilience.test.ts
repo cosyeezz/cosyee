@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DEFAULT_SUBAGENTS, type DelegateAccountGroup, type SubagentAvailability } from '@cosyee/shared';
 import type { Json } from './transcript.js';
 import { BackendError, type BackendResult, type BackendRunOptions, type DelegateBackend } from './delegate/backend.js';
+import { isErrorReply } from './delegate/replyCheck.js';
 import { classifyFailure, parseRateLimitReset } from './delegate/failure.js';
 import { type DelegateCtx, DelegateJobs, type DelegateJobsOptions } from './delegate/jobs.js';
 import type { MigrateOptions, MigrateResult } from './delegate/migrate/index.js';
@@ -64,6 +65,30 @@ function fakeBackend(
 
 describe('failure.ts 失败分类', () => {
   const T0 = Date.UTC(2026, 10, 30, 12, 0, 0);
+
+  it('仅 agy 配置未就绪优先于 model not found 判为 transient', () => {
+    const message = 'failed to construct executor: unknown model key MODEL_PLACEHOLDER_M437: model not found';
+    for (const text of [message, 'plan model not specified', 'Antigravity 模型配置未就绪']) {
+      expect(classifyFailure({ backend: 'agy', message: text })).toMatchObject({ kind: 'transient', label: '模型配置未就绪' });
+    }
+    expect(classifyFailure({ backend: 'codex', message }).kind).toBe('fatal');
+    expect(classifyFailure({ backend: 'agy', message: 'model not found' }).kind).toBe('fatal');
+  });
+
+  it('模型短报错只认开头，排除解释、代码和长回答', () => {
+    const check = (text: string) => isErrorReply('codex', text, null, T0);
+    const warning = '⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M437: model not found';
+    expect(check(warning)).toBe(true);
+    expect(check(warning + '\n解释')).toBe(false);
+    expect(check('Unknown model "gpt-123"')).toBe(true);
+    for (const text of ['model not found', 'model_not_found', 'Unknown model: abc', 'Unknown model gpt-4', 'unknown model key MODEL_PLACEHOLDER_M437', '⚠ Unsupported model.', 'plan model not specified']) {
+      expect(check(text), text).toBe(true);
+    }
+    for (const text of ['Unknown model handling', 'unsupported model names', '日志里有 model not found', 'model not found is a message',
+      'unknown model: ' + 'a'.repeat(600), 'model not found:\na\nb\nc\nd', 'unsupported model: ```code```']) {
+      expect(check(text), text).toBe(false);
+    }
+  });
 
   it('覆盖 quota / auth / rate_limit / transient / fatal / cancelled 六类判定', () => {
     // quota

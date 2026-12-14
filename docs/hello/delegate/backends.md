@@ -8,6 +8,9 @@ paths:
 
 ## 概要
 
+- replyCheck.ts 在无工具调用的短回答中识别 model not found、unknown model、unsupported model 等开头的报错。普通模型不存在按 fatal 处理，[agy 模型未就绪](agy.md)可重试。
+- KiroCLI 续接后切回委派模式会重置模型。恢复原模型成功后才记录目标值，失败保留 auto，模式切换也失败则保留 load 返回值。
+
 接入第三方 Agent CLI 作委派后端一律完整接入：多账号、登录、登录态/可用性、额度是基础不是可选增强，不提「先最小接入、多账号以后再加」。探测阶段先确认 CLI 能否隔离配置目录/凭据，做不到即阻塞汇报；方案按完整范围出（账号、登录、额度、组件、账本、UI）。
 
 用量统一走 `cosyee_usage` 事件（shared/src/usage.ts）。各后端口径（2026-11-27 实测 agy ACP 1.5.18、codex app-server 0.144.6）：

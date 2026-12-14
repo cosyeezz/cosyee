@@ -81,6 +81,12 @@ export class KernelProcess {
   private launch: KernelLaunch | null = null;
   private starting: Promise<void> | null = null;
   private stopping = false;
+  private portsReady = false;
+
+  get ready(): boolean {
+    return this.alive() && this.portsReady;
+  }
+
   private startedAt = 0;
   private failures = 0;
   private tail = '';
@@ -132,8 +138,10 @@ export class KernelProcess {
     const env = kernelEnv();
     if (this.kind === 'mihomo') env.CLASH_CONFIG_STRING = Buffer.from(launch.config).toString('base64');
     const proc = (this.opts.spawnFn ?? spawn)(launch.bin, kernelArgs(this.kind, runDir), { cwd: runDir, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+    this.portsReady = false;
     this.proc = proc;
     this.startedAt = Date.now();
+    if (proc.pid) console.info(`[proxy] ${this.kind} 启动 pid=${proc.pid}`);
     const onData = (b: Buffer) => {
       this.tail = (this.tail + b.toString('utf8')).slice(-TAIL_MAX);
     };
@@ -156,7 +164,9 @@ export class KernelProcess {
         throw new Error(this.error ?? `内核启动后立即退出：${lastLines(this.tail)}`);
       }
       const ok = await Promise.all(ports.map((p) => portOpen(p)));
-      if (ok.every(Boolean)) {
+      if (ok.every(Boolean) && this.proc === proc) {
+        this.portsReady = true;
+        console.info(`[proxy] ${this.kind} 就绪耗时 ${Date.now() - this.startedAt}ms`);
         this.opts.onReady?.();
         return;
       }

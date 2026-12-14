@@ -27,7 +27,7 @@ import {
   REJECTED_TOOL_OUTPUT,
   rejectedContinuePrompt,
 } from './delegate/acpPool.js';
-import { agyAcpFlavor, agyQuotaError, agyUpstreamError } from './delegate/agyAcp.js';
+import { agyAcpFlavor, agyModelNotReady, agyModelNotReadyPrefix, agyQuotaError, agyUpstreamError } from './delegate/agyAcp.js';
 import { BackendError } from './delegate/backend.js';
 import { CodeBuddyBackend, codebuddyAcpFlavor } from './delegate/codebuddyAcp.js';
 import { KIRO_COMPACT_METHOD, KiroCliBackend, kirocliAcpFlavor } from './delegate/kirocliAcp.js';
@@ -369,6 +369,46 @@ describe('模型与思考强度', () => {
     return undefined;
   };
   const setIds = (all: (m: string) => Json[]) => all('session/set_model').map((m) => m.params.modelId);
+
+  const warning = '⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M437: model not found';
+  function modelReplies(...replies: string[]) {
+    return h({}, (m, c) => {
+      if (m.method !== 'session/prompt') return withModels(m, c);
+      c.update(m.params.sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: replies.shift() } });
+    });
+  }
+
+  it('模型诊断只接受完整非空行，允许重复、不同编号和分块前缀', () => {
+    for (const line of [warning, warning.replace('437', '12345'), 'plan model not specified']) {
+      expect(agyModelNotReady(line + '\n\n' + line)).toBe(true);
+      for (let i = 1; i <= line.length; i++) expect(agyModelNotReadyPrefix(line.slice(0, i))).toBe(true);
+    }
+    for (const text of ['', '   ', warning + ' explanation', warning.replace('437', 'x'), warning + '\n解释']) {
+      expect(agyModelNotReady(text)).toBe(false);
+    }
+    expect(agyModelNotReadyPrefix('⚠ 注意')).toBe(false);
+  });
+
+  it('M437 重载后强制重设续接模型并成功', async () => {
+    const { pool, all } = modelReplies(warning, 'OK');
+    expect(await pool.run(runOpts({ sessionId: 'existing' }))).toMatchObject({ response: 'OK' });
+    expect(all('session/load')).toHaveLength(2);
+    expect(setIds(all)).toEqual(['neon-low']);
+  });
+
+  it('连续 M437 重载一次后抛 replyIsError', async () => {
+    const { pool, all } = modelReplies(warning, warning + '\n' + warning);
+    await expect(pool.run(runOpts())).rejects.toMatchObject({ replyIsError: true, message: 'Antigravity 模型配置未就绪：' + warning });
+    expect(all('session/close')).toHaveLength(1);
+    expect(all('session/prompt')).toHaveLength(2);
+  });
+
+  it('正常回答引用 M437 不重载', async () => {
+    const response = '日志如下\n' + warning;
+    const { pool, all } = modelReplies(response);
+    expect(await pool.run(runOpts())).toMatchObject({ response });
+    expect(all('session/load')).toHaveLength(0);
+  });
 
   it('新会话：defaults.effort 优先于 opts.effort；一致时不发 set_model；报告实际模型', async () => {
     const { pool, all } = h({}, withModels);

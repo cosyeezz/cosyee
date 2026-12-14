@@ -32,6 +32,7 @@ paths:
 服务端内置代理（P1：网关 + 注入；P2：mihomo / Xray 内核与订阅；P3：进程树直连泄露监控与自检；P4：客户端经服务端代下载）。核心是本地网关作为服务端全部出网流量的唯一出口，fail-closed，不开全局 TUN。
 
 - 设置：`~/.cosyee/proxy/settings.json`（`proxy/settings.ts`），`mode: off|kernel|system|custom`，`gatewayPort` 首次分配后持久化，被占用时换端口并在状态里标 `portChanged`。
+- 内核冷启动等待：ProxyService 在 kernel 模式启动、Vault 切换或重新应用节点时开启共享窗口（upstreamWaitMs 默认 15 秒）。仅代理请求缺上游时挂起，所选内核端口探测通过后重新分流。已解析的本地入站拒绝连接时每 100ms 重试。超时、停内核或退出该模式时挂起请求返回 502，不回退直连。服务启动不等待内核，避免阻塞 Vault 加载。
 - 网关 proxy/gateway.ts 监听回环 HTTP，支持 absolute-form 与 CONNECT。mode=off 时直连。开启后按顺序匹配默认直连、自定义代理 proxyDomains、自定义拦截 blockDomains 和广告拦截、自定义直连 directDomains/directCidrs、国内域名和国内 IP 直连，剩余请求走上游。拦截返回 403，上游失败返回 502。合法直连登记在 directSockets()。旧配置首次读取删除原预置视频域名，写入 presetDomainsRemoved 后保留用户重新添加的域名。
 - 分流规则集 proxy/rules.ts 由 RulesManager 管理，存于 ~/.cosyee/proxy/rules/。Loyalsoldier 的 direct-list.txt 和 reject-list.txt 校验 release SHA256，按域名后缀或 full 精确匹配，跳过正则等不支持的规则并计数。cn.txt 校验全部 CIDR，按 IPv4/IPv6 区间二分，只匹配字面 IP，网关不为分流查询 DNS。低于 10000 条国内域名、1000 条广告或 1000 条 IP 时拒绝替换。默认启用国内域名、国内 IP 和自动更新，广告默认关闭。启动及每 30 分钟检查，满 24 小时自动刷新，开启新集时立即尝试。自动只经健康网关，手动可回退系统 HTTP 代理，禁止直连。GET /api/proxy/rules 和 POST /api/proxy/rules/update 返回 ProxyRulesView。ProxyService 将同一判定用于网关和泄露监控，规则变化后回收不再允许的直连。分流规则集不写入 NO_PROXY、dispatcher 或 Chrome bypass。
 - 上游 `proxy/upstream.ts`：http CONNECT 与最小 SOCKS5（含用户名密码）。system 模式读 `android/sysproxy.ts` 的 `readSystemProxy`（30 秒刷新，PAC/纯 SOCKS 视为没有）；kernel 模式上游 = 所选节点的内核本地端口（`KernelManager.upstream()`，没订阅 / 没选节点 / 内核没装或没跑时返回错误即断网）。

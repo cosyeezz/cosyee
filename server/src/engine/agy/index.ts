@@ -7,7 +7,8 @@ import type { RunnerInit, RunnerStopInfo } from '../../claude/runner.js';
 import { gateReason } from '../../claude/notices.js';
 import { renderDecisions } from '../../claude/decisionStore.js';
 import { agyAccountArgs, agyAccountEnv, agyGeminiDir, ensureAgyToolGuard, registerAgyMainHook, unregisterAgyMainHook } from '../../accounts/agy-env.js';
-import { agyQuotaError, agyUpstreamError } from '../../delegate/agyAcp.js';
+import { TRANSIENT_RETRY_DELAYS_MS } from '../../delegate/failure.js';
+import { agyModelNotReady, agyQuotaError, agyUpstreamError } from '../../delegate/agyAcp.js';
 import { DelegateJobs } from '../../delegate/jobs.js';
 import type { MainEngine, EngineCaps } from '../types.js';
 import { EngineCore, type Delivery } from '../kit/core.js';
@@ -264,6 +265,8 @@ export class AgyEngine extends EngineCore implements MainEngine {
   private submit(text: string, d: Delivery) {
     const turn = this.current ??= new Turn(this.sessionId, d.config.model, /^\/compact(?:\s|$)/.test(text.trim()),
       e => this.emit(e), this.extra.onUsage);
+    // 退避期间的插话随原输入合并重发，避免先单独执行一次。
+    const waiting = !!turn.retryTimer;
     turn.pending++;
     this.enqueue(async () => {
       if (turn.cancelled) return this.settle(turn);
@@ -282,17 +285,50 @@ export class AgyEngine extends EngineCore implements MainEngine {
       }
       this.queuedNotes.push(...d.notes);
       this.persistMessage(d.injected ? this.history.inject(text) : this.history.user(text, d.id));
-      void this.proc!.call('session/prompt', { sessionId: this.sid, prompt: blocks }, 0)
-        .then(result => turn.result(result))
-        .catch(e => { turn.error = String(e); })
-        .finally(() => this.settle(turn));
+      turn.prompts.push(blocks);
+      if (waiting) return this.settle(turn);
+      this.prompt(turn, blocks);
     }, turn);
+  }
+
+  private prompt(turn: Turn, prompt: Json[]) {
+    void this.proc!.call('session/prompt', { sessionId: this.sid, prompt }, 0)
+      .then(result => turn.result(result))
+      .catch(e => { turn.error = String(e); })
+      .finally(() => this.settle(turn));
+  }
+
+  private retryModel(turn: Turn, delay: number) {
+    turn.retries++;
+    turn.answer = turn.held = '';
+    turn.pending++;
+    turn.retryTimer = setTimeout(() => {
+      turn.retryTimer = undefined;
+      this.enqueue(async () => {
+        if (turn.cancelled || this.closing || turn.error) return this.settle(turn);
+        this.sent = undefined;
+        await this.configure(this.config);
+        if (!this.alive || turn.cancelled || this.closing) return this.settle(turn);
+        turn.setModel(this.config.model);
+        const blocks = turn.prompts.flatMap((parts, i) => i ? [{ type: 'text', text: '\n\n' }, ...parts] : parts);
+        this.prompt(turn, blocks);
+      }, turn);
+    }, delay);
+    this.opts.hooks.onStatus(this.status, `Antigravity 模型配置未就绪，${delay / 1000}s 后重试（${turn.retries}/3）`);
+  }
+
+  private clearRetry(turn: Turn) {
+    if (!turn.retryTimer) return;
+    clearTimeout(turn.retryTimer);
+    turn.retryTimer = undefined;
+    this.settle(turn);
   }
 
   private cancelTurn() {
     const turn = this.current;
     if (!turn) return;
     turn.cancelled = true;
+    if (turn.retryTimer) return this.clearRetry(turn);
     if (this.connected) this.proc!.write({ method: 'session/cancel', params: { sessionId: this.sid } });
     this.cancelTimer = setTimeout(() => this.kill(), this.opts.timings?.interruptKillMs ?? 5000);
     this.finishIfQuiet(turn);
@@ -326,12 +362,22 @@ export class AgyEngine extends EngineCore implements MainEngine {
   private finishIfQuiet(turn: Turn) {
     if (this.current !== turn || turn.pending || !this.alive || this.finishing) return;
     if (turn.tools.size && !turn.cancelled && !turn.error && turn.reason !== 'cancelled') return;
+    const notReady = agyModelNotReady(turn.answer);
+    const delay = TRANSIENT_RETRY_DELAYS_MS[turn.retries];
+    if (notReady && delay !== undefined && !turn.toolCount && !turn.thought && !turn.cancelled &&
+        turn.reason !== 'cancelled' && !turn.error && !this.closing) {
+      return this.retryModel(turn, this.opts.timings?.modelRetryMs?.[turn.retries] ?? delay);
+    }
     this.current = undefined;
     this.finishing = true;
+    turn.flushHeld();
     clearTimeout(this.cancelTimer);
     const account = { id: this.accountId ?? 'default', dir: this.extra.accountDir };
     const quota = agyQuotaError(turn.answer, account);
-    const error = quota ?? turn.error ?? agyUpstreamError(turn.answer) ?? undefined;
+    const modelError = notReady
+      ? `Antigravity 模型配置未就绪（拉取模型列表失败），已重试 ${turn.retries} 次：${turn.answer.trim().split(/\r?\n/)[0]}`
+      : undefined;
+    const error = quota ?? turn.error ?? modelError ?? agyUpstreamError(turn.answer) ?? undefined;
     let stopped: RunnerStopInfo | undefined;
     if (quota) {
       this.emit({ type: 'rateLimit', text: turn.answer });
@@ -389,6 +435,7 @@ export class AgyEngine extends EngineCore implements MainEngine {
     this.unregister?.();
     this.unregister = undefined;
     this.closing = true;
+    clearTimeout(this.current?.retryTimer);
     clearTimeout(this.cancelTimer);
     this.stopBackgroundPoll();
     this.local?.close();
@@ -408,6 +455,7 @@ export class AgyEngine extends EngineCore implements MainEngine {
   override shutdown(graceMs = 1000) {
     this.closing = true;
     super.shutdown();
+    if (this.current?.retryTimer) this.cancelTurn();
     if (this.proc && !this.proc.closed) this.proc.stop(graceMs);
     else this.finishExit();
   }

@@ -1,6 +1,6 @@
 - 设计原则：黑盒、上下文、skill 与 hello 注入、shell 识别、不拦权限 → principles.md
-- 进程池回收、看门狗、后端接入与各后端 usage 口径 → backends.md
-- agy 主会话 AcpPool、委派守卫、hook 顺序 → agy.md
+- 进程池回收、看门狗、后端接入、模型报错、KiroCLI 与各后端 usage 口径 → backends.md
+- agy 模型未就绪重载、AcpPool、委派守卫、hook 顺序 → agy.md
 - 自动压缩：阈值、交接续接、各后端实现 → compact.md
 - 追加消息：steer/queue 浮层气泡、续接 → send-display.md
 - 额度到期、远端进度重连、路线、并发上限、换号、链式回退、账号失效 → routes.md

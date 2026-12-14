@@ -40,6 +40,7 @@ export interface GatewayRoute {
   /** 当前上游；null 表示没有可用上游（附 upstreamError 说明） */
   upstream: Upstream | null;
   upstreamError?: string;
+  waitUpstream?: (retry: boolean) => Promise<boolean>;
 }
 
 type DirectTarget = Pick<DirectSocketInfo, 'remoteAddress' | 'remotePort'>;
@@ -163,8 +164,7 @@ export class ProxyGateway {
   }
 
   /** 决定 host 的去向 */
-  private decide(host: string, upstreamOnly: boolean): { direct: DirectSocketInfo['reason'] } | { upstream: Upstream } | { error: string } {
-    const rt = this.deps.route();
+  private decide(rt: GatewayRoute, host: string, upstreamOnly: boolean): { direct: DirectSocketInfo['reason'] } | { upstream: Upstream } | { error: string } {
     if (rt.mode === 'off') return upstreamOnly ? { error: '代理已关闭' } : { direct: 'off' };
     const action = rt.matcher.decide?.(host) ?? (rt.matcher.match(host) ? 'direct' : 'proxy');
     if (action === 'block') throw new Blocked('被分流规则拦截');
@@ -176,8 +176,13 @@ export class ProxyGateway {
   }
 
   private async open(host: string, port: number, upstreamOnly = false): Promise<net.Socket> {
-    const d = this.decide(host, upstreamOnly);
-    if ('error' in d) throw new Error(d.error);
+    const rt = this.deps.route();
+    const wait = rt.mode === 'kernel' ? rt.waitUpstream : undefined;
+    const d = this.decide(rt, host, upstreamOnly);
+    if ('error' in d) {
+      if (wait && await wait(false)) return this.open(host, port, upstreamOnly);
+      throw new Error(d.error);
+    }
     if ('direct' in d) {
       const controller = new AbortController();
       const attempts: DirectTarget[] = [];
@@ -209,7 +214,11 @@ export class ProxyGateway {
     try {
       return await (this.deps.connectViaUpstream ?? connectViaUpstream)(d.upstream, host, port);
     } catch (e) {
-      const err = e as Error & { code?: string };
+      const err = e as NodeJS.ErrnoException;
+      if (wait && d.upstream.host === '127.0.0.1' &&
+          ((err.cause as NodeJS.ErrnoException)?.code ?? err.code) === 'ECONNREFUSED' && await wait(true)) {
+        return this.open(host, port, upstreamOnly);
+      }
       if (err.code === 'upstream_unreachable' || err.code === 'timeout') this.deps.onUpstreamError?.(err);
       throw err;
     }

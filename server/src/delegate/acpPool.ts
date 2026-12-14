@@ -108,6 +108,7 @@ export interface AcpConfigureSessionContext {
   isNewSession: boolean;
   /** 是否为本次 run 的首次配置（重试循环后续迭代为 false） */
   isFirstAttempt: boolean;
+  forceModel?: boolean;
   /** 最近一次 session/new 或 session/load 的原始返回（若本次刚新建或刚加载） */
   sessionResponse?: Json;
   getCachedModels: () => AcpCachedModels | undefined;
@@ -1244,6 +1245,7 @@ export class AcpPool {
     o: AcpRunOptions,
     binPath: string,
     isFirstAttempt: boolean,
+    forceModel: boolean,
     sessionResponse?: Json,
   ): Promise<void> {
     const sess = proc.sessions.get(sid);
@@ -1274,6 +1276,7 @@ export class AcpPool {
       runOptions: o,
       isNewSession: !o.sessionId,
       isFirstAttempt,
+      forceModel,
       sessionResponse,
       getCachedModels: () => this.modelCache.get(mKey),
       ensureModels: async () => {
@@ -1322,7 +1325,7 @@ export class AcpPool {
       } catch { /* 回调出错不影响执行 */ }
       for (;;) {
         if (o.signal.aborted) throw cancelled();
-        await this.configureSession(lease.proc, sid, o, binPath, isFirstAttempt, lastSessionRes);
+        await this.configureSession(lease.proc, sid, o, binPath, isFirstAttempt, reloaded, lastSessionRes);
         isFirstAttempt = false;
         if (o.signal.aborted) throw cancelled();
         await this.waitCancelSettle(this.cancelKey(account.id, sid), o.signal);

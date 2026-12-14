@@ -24,7 +24,19 @@ export function notLoggedInMessage(account: AcpAccountRef): string {
 }
 
 /** agy 冷启动竞态：会话建立时模型配置为空，prompt 立即以文字报这个错 */
-const NO_MODEL_RE = /plan model not specified/i;
+const MODEL_NOT_READY = /^(?:⚠️?\s*)?(?:failed to construct executor:\s*(?:unknown model key MODEL_PLACEHOLDER_M\d+:\s*model not found|plan model not specified\b.*)|plan model not specified)$/i;
+
+export function agyModelNotReady(text: string): boolean {
+  const lines = text.trim().split('\n').map(line => line.trim()).filter(Boolean);
+  return lines.length > 0 && lines.every(line => MODEL_NOT_READY.test(line));
+}
+
+export function agyModelNotReadyPrefix(text: string): boolean {
+  const start = text.trimStart().replace(/^⚠️?\s*/, '').slice(0, 'failed to construct executor'.length).toLowerCase();
+  return ['failed to construct executor', 'plan model not specified'].some(
+    prefix => prefix.startsWith(start) || start.startsWith(prefix),
+  );
+}
 
 /**
  * 账号额度用完：agy 不报错，而是以 end_turn 回一句「⚠ Individual quota reached. … Resets in 3h36m4s.」；
@@ -89,10 +101,13 @@ export const agyAcpFlavor: AcpFlavor = {
 
   notLoggedInMessage,
 
-  resultError: (result, account) => agyQuotaError(result.response, account) ?? agyUpstreamError(result.response),
+  resultError: (result, account) =>
+    agyModelNotReady(result.response)
+      ? 'Antigravity 模型配置未就绪：' + result.response.trim().split(/\r?\n/)[0]
+      : agyQuotaError(result.response, account) ?? agyUpstreamError(result.response),
 
   shouldReloadAndRetry: (result, { totalToolCalls, reloaded }) =>
-    !reloaded && totalToolCalls === 0 && result.toolCalls === 0 && NO_MODEL_RE.test(result.response),
+    !reloaded && totalToolCalls === 0 && result.toolCalls === 0 && agyModelNotReady(result.response),
 
   parseModels: (models, at) => {
     const available = parseAvailable(models);
@@ -105,8 +120,8 @@ export const agyAcpFlavor: AcpFlavor = {
     };
   },
 
-  async configureSession({ session, runOptions: o, isNewSession, getCachedModels, ensureModels }) {
-    const model = isNewSession ? (o.defaults?.model ?? undefined) : (o.resume?.model ?? undefined);
+  async configureSession({ session, runOptions: o, isNewSession, forceModel, getCachedModels, ensureModels }) {
+    const model = (isNewSession ? o.defaults?.model : o.resume?.model) || (forceModel ? session.model : undefined);
     // 用户设置里的默认强度优先，没填再用智能体定义里的强度；续接按委派路线恢复
     const effort = isNewSession ? (o.defaults?.effort ?? o.effort ?? undefined) : (o.resume?.effort ?? undefined);
     if (model || effort) {
@@ -132,7 +147,7 @@ export const agyAcpFlavor: AcpFlavor = {
         }
       }
       if ('error' in r) throw new BackendError(r.error, session.sessionId, session.account.id);
-      if (r.id && session.model !== r.id) {
+      if (r.id && (forceModel || session.model !== r.id)) {
         try {
           await session.request('session/set_model', { sessionId: session.sessionId, modelId: r.id });
           session.model = r.id;

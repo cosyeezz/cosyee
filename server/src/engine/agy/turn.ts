@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { Json } from '../../transcript.js';
 import type { EngineEvent } from '../kit/events.js';
+import { agyModelNotReadyPrefix } from '../../delegate/agyAcp.js';
 import { AgyUsageAdapter } from '../../delegate/usage/agyUsage.js';
 
 export async function promptBlocks(text: string, cwd: string) {
@@ -34,6 +35,12 @@ export class Turn {
   error?: string;
   reason = 'end_turn';
   answer = '';
+  held = '';
+  toolCount = 0;
+  thought = false;
+  prompts: Json[][] = [];
+  retries = 0;
+  retryTimer?: NodeJS.Timeout;
   tools = new Set<string>();
   private completed = new Set<string>();
   private adapter: AgyUsageAdapter;
@@ -64,6 +71,11 @@ export class Turn {
     }
   }
 
+  flushHeld() {
+    if (this.held) this.emit({ type: 'textDelta', text: this.held });
+    this.held = '';
+  }
+
   update(u: Json) {
     this.sink?.(this.adapter.push(u));
     switch (u.sessionUpdate) {
@@ -72,8 +84,16 @@ export class Turn {
         const text = u.content?.text;
         if (typeof text !== 'string') return;
         const thought = u.sessionUpdate === 'agent_thought_chunk';
-        if (!thought) this.answer += text;
-        this.emit({ type: thought ? 'thinkingDelta' : 'textDelta', text });
+        if (thought) {
+          this.thought = true;
+          this.flushHeld();
+          this.emit({ type: 'thinkingDelta', text });
+        } else {
+          const checking = !this.answer || !!this.held;
+          this.answer += text;
+          this.held += text;
+          if (!checking || !agyModelNotReadyPrefix(this.answer)) this.flushHeld();
+        }
         break;
       }
       case 'usage_update':
@@ -88,6 +108,8 @@ export class Turn {
         const id = u.toolCallId;
         if (!id || this.completed.has(id)) return;
         if (!this.tools.has(id)) {
+          this.toolCount++;
+          this.flushHeld();
           this.tools.add(id);
           let input = u.rawInput ?? u.args ?? {};
           if (typeof input === 'string') {
