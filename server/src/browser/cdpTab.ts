@@ -33,22 +33,30 @@ const DEFAULT_DWELL_MS: [number, number] = [3_000, 6_000];
 const WS_MAX_PAYLOAD = 32 * 1024 * 1024;
 
 /** 正在使用的后台标签 targetId（供推流 / 活动页查询排除） */
-const backgroundTargets = new Set<string>();
+const backgroundTargets = new Map<string, Set<string>>();
+const normalizeCdpUrl = (url: string): string => url.trim();
 
-export function isBackgroundTarget(targetId: string): boolean {
-  return backgroundTargets.has(targetId);
+export function isBackgroundTarget(targetId: string, cdpUrl?: string): boolean {
+  if (cdpUrl !== undefined) return backgroundTargets.get(normalizeCdpUrl(cdpUrl))?.has(targetId) ?? false;
+  for (const targets of backgroundTargets.values()) if (targets.has(targetId)) return true;
+  return false;
 }
 
-export function hasBackgroundTargets(): boolean {
-  return backgroundTargets.size > 0;
+export function hasBackgroundTargets(cdpUrl?: string): boolean {
+  if (cdpUrl !== undefined) return (backgroundTargets.get(normalizeCdpUrl(cdpUrl))?.size ?? 0) > 0;
+  for (const targets of backgroundTargets.values()) if (targets.size) return true;
+  return false;
 }
 
-export function listBackgroundTargetIds(): string[] {
-  return [...backgroundTargets];
+export function listBackgroundTargetIds(cdpUrl?: string): string[] {
+  if (cdpUrl !== undefined) return [...(backgroundTargets.get(normalizeCdpUrl(cdpUrl)) ?? [])];
+  const out = new Set<string>();
+  for (const targets of backgroundTargets.values()) for (const id of targets) out.add(id);
+  return [...out];
 }
 
 /** 模块级互斥锁：同一时刻只有一个 withBackgroundTab 在跑 */
-let lockTail: Promise<void> = Promise.resolve();
+const lockTails = new Map<string, Promise<void>>();
 
 function toAbortError(reason: unknown): Error {
   if (reason instanceof Error) return reason;
@@ -57,13 +65,12 @@ function toAbortError(reason: unknown): Error {
   return e;
 }
 
-async function acquireLock(signal?: AbortSignal): Promise<() => void> {
+async function acquireLock(cdpUrl: string, signal?: AbortSignal): Promise<() => void> {
+  const key = normalizeCdpUrl(cdpUrl);
   if (signal?.aborted) throw toAbortError(signal.reason);
-  const prev = lockTail;
+  const prev = lockTails.get(key) ?? Promise.resolve();
   let release!: () => void;
-  lockTail = new Promise<void>((r) => {
-    release = r;
-  });
+  lockTails.set(key, new Promise<void>((r) => { release = r; }));
   if (!signal) {
     await prev;
     return release;
@@ -178,7 +185,7 @@ export async function withBackgroundTab<T>(
   fn: (tab: BackgroundTab) => Promise<T>,
   o?: BackgroundTabOptions,
 ): Promise<T> {
-  const release = await acquireLock(o?.signal);
+  const release = await acquireLock(cdpUrl, o?.signal);
   const timeoutMs = o?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const ac = new AbortController();
   const onOuterAbort = (): void => ac.abort(toAbortError(o?.signal?.reason));
@@ -362,7 +369,10 @@ export async function withBackgroundTab<T>(
       throw new Error('Target.createTarget 未返回 targetId');
     }
     targetId = created.targetId;
-    backgroundTargets.add(targetId);
+    const key = normalizeCdpUrl(cdpUrl);
+    const bucket = backgroundTargets.get(key) ?? new Set<string>();
+    bucket.add(targetId);
+    backgroundTargets.set(key, bucket);
 
     // 3. Attach 并启用 Network / Page / Runtime
     const attached = await sendRaw('Target.attachToTarget', { targetId, flatten: true });
@@ -534,7 +544,10 @@ export async function withBackgroundTab<T>(
           timeoutMs: CLOSE_TARGET_TIMEOUT_MS,
         }).catch(() => { /* 关闭阶段忽略 */ });
       }
-      backgroundTargets.delete(targetId);
+      const key = normalizeCdpUrl(cdpUrl);
+      const bucket = backgroundTargets.get(key);
+      bucket?.delete(targetId);
+      if (bucket && bucket.size === 0) backgroundTargets.delete(key);
     }
 
     if (ws) {

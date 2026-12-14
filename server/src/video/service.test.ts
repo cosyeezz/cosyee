@@ -118,6 +118,25 @@ describe('VideoService', () => {
     expect(calls[1]!.proxy).toBeNull();
   });
 
+  it('inspect 将任务 profile 透传给浏览器能力', async () => {
+    const seen: Record<string, string | undefined> = {};
+    const { svc } = setup(async (ctx) => {
+      await ctx.cookies();
+      await ctx.cdpUrl();
+      ctx.browserBusy();
+      return imagesResult(ctx);
+    });
+    // 测试 fixture 的浏览器替换为带记录的实现
+    const browser = (svc as unknown as { o: VideoServiceOptions }).o.browser;
+    browser.userAgent = async (p?: string) => { seen.ua = p; return 'UA'; };
+    browser.cookies = async (p?: string) => { seen.cookies = p; return []; };
+    browser.cdpUrl = async (p?: string) => { seen.cdp = p; return 'ws://test'; };
+    browser.isUserControl = (p?: string) => { seen.busy = p; return false; };
+    const j = svc.inspect(YT, { profile: 'work' });
+    await svc.wait(j.id, 5000);
+    expect(seen).toEqual({ ua: 'work', cookies: 'work', cdp: 'work', busy: 'work' });
+  });
+
   it('取消：任务变为 cancelled，获取器收到中止信号', async () => {
     let seen: AbortSignal | null = null;
     const { svc } = setup(

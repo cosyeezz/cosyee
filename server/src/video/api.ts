@@ -5,6 +5,7 @@ import type { VideoError, VideoErrorCode, VideoJobView, VideoSettings, VideoStat
 export type FrameMode = 'screen' | 'general';
 
 export interface InspectOptions {
+  profile?: string;
   mode?: FrameMode;
   /** false = 不做语音转写（平台字幕仍会用） */
   transcript?: boolean;

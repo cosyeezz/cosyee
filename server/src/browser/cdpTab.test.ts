@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { WebSocketServer, type WebSocket } from 'ws';
 import type { AddressInfo } from 'node:net';
-import { cdpCall, isBackgroundTarget, withBackgroundTab } from './cdpTab.js';
+import { cdpCall, isBackgroundTarget, listBackgroundTargetIds, withBackgroundTab } from './cdpTab.js';
 import { filterStreamTabsMessage } from './manager.js';
 
 interface Req {
@@ -308,5 +308,45 @@ describe('cdpTab', () => {
 
     await expect(cdpCall<{ userAgent: string }>(s.url, 'Browser.getVersion')).resolves.toEqual({ userAgent: 'Chrome/150.0' });
     await expect(cdpCall(s.url, 'Nope.method')).rejects.toThrow('unknown method');
+  });
+
+  it('不同 cdpUrl 的后台任务并发执行，后台 target 按实例隔离', async () => {
+    let seq = 0;
+    const s = await serve((m, ws) => {
+      if (m.method === 'Target.createTarget') {
+        const id = `BG_ISO_${++seq}`;
+        ws.send(JSON.stringify({ id: m.id, result: { targetId: id } }));
+      } else if (m.method === 'Target.attachToTarget') {
+        ws.send(JSON.stringify({ id: m.id, result: { sessionId: `S_ISO_${seq}` } }));
+      } else if (m.method === 'Network.enable' || m.method === 'Page.enable') {
+        ws.send(JSON.stringify({ id: m.id, result: {} }));
+      } else if (m.method === 'Page.navigate') {
+        ws.send(JSON.stringify({ id: m.id, result: { frameId: 'F_ISO' } }));
+        ws.send(JSON.stringify({ method: 'Page.loadEventFired', sessionId: `S_ISO_${seq}`, params: {} }));
+      } else if (m.method === 'Target.closeTarget') {
+        ws.send(JSON.stringify({ id: m.id, result: { success: true } }));
+      }
+    });
+    const aUrl = `${s.url}?instance=a`;
+    const bUrl = `${s.url}?instance=b`;
+    let entered = 0;
+    const releases: Array<() => void> = [];
+    const both = new Promise<void>((resolve) => {
+      const timer = setInterval(() => { if (entered === 2) { clearInterval(timer); resolve(); } }, 1);
+    });
+    const hold = async () => {
+      entered++;
+      await both;
+      await new Promise<void>((r) => { releases.push(r); });
+    };
+    const pa = withBackgroundTab(aUrl, 'https://a.example/', hold, { dwellMs: [0, 0] });
+    const pb = withBackgroundTab(bUrl, 'https://b.example/', hold, { dwellMs: [0, 0] });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(entered).toBe(2);
+    expect(listBackgroundTargetIds(aUrl)).toHaveLength(1);
+    expect(listBackgroundTargetIds(bUrl)).toHaveLength(1);
+    expect(listBackgroundTargetIds(aUrl)).not.toEqual(listBackgroundTargetIds(bUrl));
+    for (const release of releases) release();
+    await Promise.all([pa, pb]);
   });
 });

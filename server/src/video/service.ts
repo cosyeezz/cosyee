@@ -39,11 +39,11 @@ const META_VERSION = 1;
 
 /** 内置浏览器（默认身份）需要的能力 */
 export interface VideoBrowser {
-  running(): boolean;
-  isUserControl(): boolean;
-  cdpUrl(): Promise<string>;
-  cookies(): Promise<BrowserCookie[]>;
-  userAgent(): Promise<string | null>;
+  running(profile?: string): boolean;
+  isUserControl(profile?: string): boolean;
+  cdpUrl(profile?: string): Promise<string>;
+  cookies(profile?: string): Promise<BrowserCookie[]>;
+  userAgent(profile?: string): Promise<string | null>;
 }
 
 export interface VideoSpeech extends SpeechLike {
@@ -63,7 +63,7 @@ export interface VideoServiceOptions {
   fetchers?: Partial<Record<Platform, Fetcher>>;
   gate?: PlatformGate;
   /** 社交站点登录态检测（不启动浏览器）；不传则登录态全为未知 */
-  loginStates?: (profile: string) => Promise<LoginStateResult>;
+  loginStates?: { bivarianceHack(profile?: string): Promise<LoginStateResult> }['bivarianceHack'];
   now?: () => number;
 }
 
@@ -89,6 +89,7 @@ interface EntryMeta {
 }
 
 interface Job {
+  profile: string;
   view: VideoJobView;
   ac: AbortController;
   result?: VideoResult;
@@ -274,15 +275,17 @@ export class VideoService implements VideoApi {
     key = this.aliases[key] ?? key;
     const mode = opts.mode ?? 'general';
     const transcript = opts.transcript !== false;
+    const profile = (opts.profile ?? '').trim() || 'default';
 
     // 同一视频正在处理：合并
     for (const j of this.jobs.values()) {
-      if (j.view.key === key && !isFinished(j.view.stage)) return j.view;
+      if (j.view.key === key && j.profile === profile && !isFinished(j.view.stage)) return j.view;
     }
 
     const id = `v_${randomBytes(6).toString('hex')}`;
     const t = this.now();
     const job: Job = {
+      profile,
       view: {
         id, key, source: src.kind === 'file' ? src.path : src.url, platform: src.kind === 'file' ? 'file' : src.platform,
         sessionId: opts.sessionId ?? null, stage: 'queued', createdAt: t, updatedAt: t,
@@ -441,7 +444,7 @@ export class VideoService implements VideoApi {
       this.update(job, { stage: 'waiting', waitMs: ms > 0 ? ms : undefined, pct: undefined, detail: ms > 0 ? undefined : '前一个视频处理中' }, true);
     });
     try {
-      const ua = (await this.o.browser.userAgent().catch(() => null)) || FALLBACK_UA;
+      const ua = (await this.o.browser.userAgent(job.profile).catch(() => null)) || FALLBACK_UA;
       let cur: Extract<ParsedSource, { kind: 'url' }> = src;
       if (isShortLink(src.url)) {
         this.progress(job, 'opening', null, '展开短链接');
@@ -480,9 +483,9 @@ export class VideoService implements VideoApi {
         signal,
         pace: () => this.gate.pace(platform, signal),
         report: (stage, pct, detail) => this.progress(job, stage, pct, detail),
-        cookies: () => this.o.browser.cookies(),
-        cdpUrl: () => this.o.browser.cdpUrl(),
-        browserBusy: () => this.o.browser.isUserControl(),
+        cookies: () => this.o.browser.cookies(job.profile),
+        cdpUrl: () => this.o.browser.cdpUrl(job.profile),
+        browserBusy: () => this.o.browser.isUserControl(job.profile),
         ytdlp: () => this.o.ytdlp.ensure((pct, detail) => this.progress(job, 'installing', pct, detail || '安装 yt-dlp'), signal),
         ffmpeg: () => this.o.ffmpeg.ensure(undefined, signal),
       };

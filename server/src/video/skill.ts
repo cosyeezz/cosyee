@@ -94,7 +94,7 @@ function fail(code, message, hint) {
 function usage(exitCode = 0) {
   const msg = [
     '用法: cosyee-video <命令> [参数]',
-    '  inspect <路径|链接|分享文案> [--mode screen|general] [--no-transcript]',
+    '  inspect <路径|链接|分享文案> [--mode screen|general] [--profile <id>] [--no-transcript]',
     '  wait <jobId>',
     '  frames <key> --from <时间> --to <时间> [--fps <n>|--count <n>] [--max-edge <px>]',
     '  status',
@@ -264,6 +264,7 @@ async function main() {
   if (cmd === 'inspect') {
     let mode;
     let transcript = true;
+    let profile;
     const parts = [];
     for (let i = 1; i < args.length; i++) {
       const a = args[i];
@@ -273,6 +274,10 @@ async function main() {
         mode = a.slice(7);
       } else if (a === '--no-transcript') {
         transcript = false;
+      } else if (a === '--profile' && args[i + 1]) {
+        profile = args[++i];
+      } else if (a.startsWith('--profile=')) {
+        profile = a.slice(10);
       } else {
         parts.push(a);
       }
@@ -284,6 +289,7 @@ async function main() {
     }
     const body = { input, transcript };
     if (mode) body.mode = mode;
+    if (profile) body.profile = profile;
     if (sessionId) body.sessionId = sessionId;
     const resp = await callApi('POST', '/api/video/agent/inspect', body);
     const payload = resp && resp.data ? resp.data : null;
