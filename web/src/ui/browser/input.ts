@@ -89,7 +89,9 @@ export function keyMsg(eventType: 'keyDown' | 'keyUp', e: KeyLike): object {
 /** 直接上屏的文字（输入法结果、粘贴）：整句发 input_text（服务端用 Input.insertText），字数有上限；空串返回 null */
 export function textMsg(text: string, max = 16000): object | null {
   const t = [...text.replace(/\r\n?/g, '\n')].slice(0, max).join('');
-  return t ? { type: 'input_text', text: t } : null;
+  if (!t) return null;
+  const { read } = new TextEncoder().encodeInto(t, new Uint8Array(48 * 1024));
+  return { type: 'input_text', text: t.slice(0, read) };
 }
 
 /** 留给 cosyee 自己处理、不转发的按键：粘贴（转成 paste 事件再发文字）和内置浏览器开关快捷键 */
