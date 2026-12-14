@@ -920,11 +920,11 @@ export const api = {
   keepLoginCheck: (id: string) => req<KeepLoginItem>('POST', '/api/browser/keep-login/check', { id }),
   /** 一键登录：服务端在可见标签里分步填入账号、密码、2FA；返回值不含任何凭据 */
   keepLoginLogin: (id: string) => req<KeepLoginLoginResult>('POST', '/api/browser/keep-login/login', { id }),
-  /** 可关联的保险箱凭据（只有标题、用户名和标记） */
-  keepLoginCandidates: async (id: string) => {
   keepLoginGroups: () => req<{ groups: KeepLoginGroup[] }>('GET', '/api/browser/keep-login/groups'),
   keepLoginSaveGroups: (groups: KeepLoginGroup[]) =>
     req<{ groups: KeepLoginGroup[] }>('PUT', '/api/browser/keep-login/groups', { groups }),
+  /** 可关联的保险箱凭据（只有标题、用户名和标记） */
+  keepLoginCandidates: async (id: string) => {
     const r = await req<{ items: KeepLoginCredentialCandidate[] } | KeepLoginCredentialCandidate[]>(
       'GET',
       `/api/browser/keep-login/${encodeURIComponent(id)}/credentials-candidates`,

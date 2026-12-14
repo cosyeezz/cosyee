@@ -20,7 +20,6 @@ import { UsageSection, type Billing } from './UsageSection';
 import { Chevron, Fold, FoldGroupContext, Reveal, useFoldGroupState, type FoldPart, type FoldTone } from './Fold';
 import { CountBadge, GhostButton, MeterBar, SettingRow, Switch } from '../panel';
 import { EvolveSection } from '../evolve/EvolveSection';
-import { VideoSection } from '../video/VideoSection';
 import { SpeechSection } from '../speech/SpeechSection';
 import { toolInfo } from './toolCatalog';
 import { IDLE_COMPACT_DEFAULT, IDLE_COMPACT_MIN_TOKENS_MAX, IDLE_COMPACT_MIN_TOKENS_MIN, isLockedTool } from '@cosyee/shared';
@@ -549,9 +548,6 @@ export const ContextPanel = memo(function ContextPanel({
 
           {/* 可展开：选中翻译的专用子代理（全局，不随会话变） */}
           {subagents && <TranslateSection sub={subagents} />}
-
-          {/* 可展开：视频理解设置（全局，不随会话变） */}
-          <VideoSection />
 
           {/* 可展开：语音服务、朗读与识别设置（全局，不随会话变） */}
           <SpeechSection />
