@@ -493,6 +493,52 @@ describe('KeepLoginService', () => {
     expect(svc.list()).toEqual([]);
   });
 
+  it('社交别名可清空，邮箱和保险箱同步及重载保留别名', () => {
+    const opts = { file: path.join(mkTmp(), 'kl.json'), getSession: () => makeSession(), socialSites: true };
+    const svc = new KeepLoginService(opts);
+    const social = svc.list()[0]!;
+    expect(svc.upsert({ ...social, alias: ' B站 ' }).alias).toBe('B站');
+    const mail = { id: 'm', email: 'a@example.com', keepLogin: true, webLoginUrl: 'https://mail.example.com/' };
+    const vault = { id: 'v', url: 'https://example.com/', profile: 'work' };
+    svc.syncFromMail([mail]);
+    svc.syncFromVaultLogins([vault]);
+    for (const i of svc.list().filter(i => i.source !== 'social')) svc.upsert({ ...i, alias: i.id });
+    svc.syncFromMail([{ ...mail, profile: 'work' }]);
+    svc.syncFromVaultLogins([{ ...vault, username: 'me' }]);
+    const again = new KeepLoginService(opts);
+    for (const service of [svc, again]) {
+      for (const id of ['mail_m', 'vault_v']) expect(service.list().find(i => i.id === id)?.alias).toBe(id);
+    }
+    expect(again.list()[0]?.alias).toBe('B站');
+    expect(again.upsert({ ...social, alias: ' ' }).alias).toBeUndefined();
+    expect(new KeepLoginService(opts).list()[0]?.alias).toBeUndefined();
+  });
+
+  it('未配置时使用社交组，保存清洗后的分组并区分空配置', () => {
+    const opts = { file: path.join(mkTmp(), 'kl.json'), getSession: () => makeSession(), onChanged: vi.fn() };
+    const svc = new KeepLoginService(opts);
+    expect(svc.groups()).toEqual([{ id: 'social', name: '社交站点',
+      sites: ['bilibili', 'douyin', 'xiaohongshu', 'youtube', 'tiktok', 'x', 'linuxdo'].map(p => 'social:' + p) }]);
+    for (const bad of [null, [{}], [{ name: ' ' }], [{ name: 'a'.repeat(21) }], Array(31).fill({})]) {
+      expect(() => svc.setGroups(bad)).toThrowError(expect.objectContaining({ status: 400 }));
+    }
+    expect(() => svc.setGroups([{ name: 'A' }, { name: ' A ' }]))
+      .toThrowError(expect.objectContaining({ status: 400, message: '分组名重复' }));
+    const sites = Array.from({ length: 201 }, (_, i) => 'host:' + i);
+    const saved = svc.setGroups([
+      { id: 'a', name: ' A ', sites: [1, 'bad', 'host:', 'host:x', 'host:x', 'social:x'] },
+      { id: 'a', name: 'B', sites: ['host:x', ...sites] }, { name: 'C' },
+    ]);
+    expect(opts.onChanged).toHaveBeenCalledTimes(1);
+    expect(saved[0]).toEqual({ id: 'a', name: 'A', sites: ['host:x', 'social:x'] });
+    expect(saved[1]?.sites).toEqual(sites.slice(0, 200));
+    expect(saved[2]?.id).toMatch(/^g_[a-f0-9]+$/);
+    expect(new Set(saved.map(g => g.id)).size).toBe(3);
+    expect(new KeepLoginService(opts).groups()).toEqual(saved);
+    svc.setGroups([]);
+    expect(new KeepLoginService(opts).groups()).toEqual([]);
+  });
+
   it('Vault 自动同步保留暂停和 OTP，重复快照不写入，解绑取消调度', () => {
     const scheduler = fakeScheduler();
     const onChanged = vi.fn();
@@ -732,6 +778,20 @@ describe('KeepLoginService', () => {
     expect(twoFa.getCode).toHaveBeenCalledWith('user');
   });
 
+  it('邮箱条目用网页登录用户名（没填用邮箱地址）和邮箱里的网页密码', async () => {
+    const item = { id: 'k', url: 'https://www.icloud.com/mail/', expectHost: 'www.icloud.com', logoutHosts: [], source: 'mail',
+      mailAccountId: 'm2', account: 'packet.bit6q@icloud.com' } as unknown as KeepLoginItem;
+    const vault = { listItems: () => [], revealParam: vi.fn((): string | null => null) };
+    const acc = { id: 'm2', email: 'packet.bit6q@icloud.com', webLoginUrl: 'https://www.icloud.com/mail/', hasWebPassword: true } as
+      { id: string; email: string; webLoginUrl: string; hasWebPassword: boolean; webUsername?: string };
+    const mail = { getAccount: () => acc, revealAccountField: vi.fn(async () => 'web-pass') } as unknown as
+      Parameters<typeof resolveLoginPlan>[2];
+    expect(credentialCandidates(item, vault, mail)[0]).toMatchObject({ kind: 'mail', username: acc.email, hasPassword: true });
+    expect(await resolveLoginPlan(item, vault, mail)).toMatchObject({ username: acc.email, password: 'web-pass' });
+    acc.webUsername = 'apple-id@example.com';
+    expect(await resolveLoginPlan(item, vault, mail)).toMatchObject({ username: 'apple-id@example.com' });
+  });
+
   it('登录互斥，成功后立即检查，即使可见标签在前台', async () => {
     const url = 'https://example.com/';
     const visitTab = vi.fn(async () => ({ finalUrl: url, status: 200, title: 'Inbox', text: 'Welcome' }));
@@ -915,5 +975,41 @@ describe('可见标签登录', () => {
     expect(send).toHaveBeenCalledWith('Input.insertText', { text: plan.password });
     expect(JSON.stringify([result, log.mock.calls, send.mock.calls.filter(([m]) => m !== 'Input.insertText')]))
       .not.toMatch(/private-user|private-pass/);
+  });
+
+  // 主帧是 iCloud 落地页（只有 iframe），子帧是跨站 OOPIF 的 Apple 登录表单
+  function framed(childUrl: string) {
+    const top = { finalUrl: 'https://www.icloud.com/mail/', text: '', title: 'iCloud', status: 200, ready: true, focused: true,
+      choices: [], fields: {}, captcha: false, iframe: true };
+    const form = { ...top, finalUrl: childUrl, title: '', iframe: false, fields: { password: [{ x: 10, y: 20 }] } };
+    const send = vi.fn(async (method: string, params: Record<string, unknown>, session?: string) => {
+      if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'top' }, childFrames: [{ frame: { id: 'f1', url: childUrl } }] } };
+      if (method === 'Page.createIsolatedWorld') {
+        if (params.frameId === 'f1' && !session) throw new Error('OOPIF');
+        return { executionContextId: session ? 2 : 1 };
+      }
+      if (method === 'DOM.getFrameOwner') return { backendNodeId: 7 };
+      if (method === 'DOM.getBoxModel') return { model: { content: [100, 200, 0, 0, 0, 0, 0, 0] } };
+      if (method === 'Runtime.evaluate') return { result: { value: params.contextId === 2 ? form : top } };
+      return {};
+    });
+    const frames = { attach: vi.fn(async () => 's1'), detach: vi.fn(async () => {}) };
+    return { send, frames };
+  }
+  const apple = { ...plan, expectHost: 'www.icloud.com' };
+  it('白名单主机的跨站 iframe 里填写，点击坐标加上 iframe 偏移，结束后断开子帧会话', async () => {
+    const { send, frames } = framed('https://idmsa.apple.com/appleauth/auth/signin');
+    await runLoginSteps(send, apple, new AbortController().signal, async () => {}, frames);
+    expect(frames.attach).toHaveBeenCalledWith('f1');
+    expect(send).toHaveBeenCalledWith('Runtime.evaluate', expect.objectContaining({ contextId: 2 }), 's1');
+    expect(send).toHaveBeenCalledWith('Input.dispatchMouseEvent', expect.objectContaining({ x: 110, y: 220 }));
+    expect(send).toHaveBeenCalledWith('Input.insertText', { text: apple.password });
+    expect(frames.detach).toHaveBeenCalledWith('s1');
+  });
+  it.each(['https://evil.test/login', 'http://idmsa.apple.com/'])('非白名单或非 HTTPS 的 iframe 仍然停下：%s', async (url) => {
+    const { send, frames } = framed(url);
+    expect(await runLoginSteps(send, apple, new AbortController().signal, async () => {}, frames)).toMatchObject({ ok: false, step: 'iframe' });
+    expect(frames.attach).not.toHaveBeenCalled();
+    expect(send.mock.calls.some(([method]) => method.startsWith('Input.'))).toBe(false);
   });
 });

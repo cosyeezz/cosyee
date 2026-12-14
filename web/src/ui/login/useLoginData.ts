@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { KeepLoginItem } from '@cosyee/shared';
+import type { KeepLoginGroup, KeepLoginItem } from '@cosyee/shared';
 import { useBrowserProfiles } from '../browser/useBrowserProfiles';
 import type { HubTabContext } from '../vault/hub/VaultHub';
 import { errText, type LoginClient } from './loginClient';
-import { mergeGroups } from './loginFormat';
+import { groupKey, mergeGroups } from './loginFormat';
 
 type Context = Pick<HubTabContext, 'target' | 'consumeTarget'> & {
   gate: Pick<HubTabContext['gate'], 'locked' | 'generation'>;
@@ -13,7 +13,8 @@ export function useLoginData(client: LoginClient, { gate: { locked, generation }
   const [items, setItems] = useState<KeepLoginItem[] | null>(null);
   const [err, setErr] = useState('');
   const [stamp, setStamp] = useState(0);
-  const [profile, setProfile] = useState('*');
+  const [siteGroups, setSiteGroups] = useState<KeepLoginGroup[]>([]);
+  const groupWrite = useRef({ pending: false });
   const [selId, setSelId] = useState<string>();
   const [revision, resetFilters] = useState(0);
   const [now, setNow] = useState(Date.now);
@@ -26,8 +27,10 @@ export function useLoginData(client: LoginClient, { gate: { locked, generation }
   const load = useCallback(() => {
     if (!active.current) return;
     const id = ++request.current;
-    void client.list().then(result => {
+    const write = groupWrite.current;
+    void Promise.all([client.list(), client.groups()]).then(([result, groups]) => {
       if (id !== request.current) return;
+      if (write === groupWrite.current && !write.pending) setSiteGroups(groups);
       setItems(result);
       setErr('');
       setStamp(s => s + 1);
@@ -37,7 +40,7 @@ export function useLoginData(client: LoginClient, { gate: { locked, generation }
   useLayoutEffect(() => {
     setItems(null);
     setErr('');
-    setProfile('*');
+    setSiteGroups([]);
     setSelId(undefined);
     if (locked) return;
     active.current = true;
@@ -45,6 +48,7 @@ export function useLoginData(client: LoginClient, { gate: { locked, generation }
     const off = client.subscribe?.(load);
     return () => {
       active.current = false;
+      groupWrite.current = { pending: false };
       request.current++;
       off?.();
     };
@@ -57,7 +61,6 @@ export function useLoginData(client: LoginClient, { gate: { locked, generation }
   }, [locked]);
 
   const locate = useCallback((item: KeepLoginItem) => {
-    setProfile('*');
     setSelId(item.id);
     resetFilters(n => n + 1);
   }, []);
@@ -91,13 +94,32 @@ export function useLoginData(client: LoginClient, { gate: { locked, generation }
     return () => window.removeEventListener('focus', browser.reload);
   }, [locked, browser.reload]);
 
-  const curProfile = profiles.includes(profile) ? profile : '*';
-  const visible = useMemo(() => (items ?? []).filter(i => curProfile === '*' || i.profile === curProfile), [items, curProfile]);
-  const groups = useMemo(() => mergeGroups(visible, now, browser.profileLabel), [visible, now, browser.profileLabel]);
-  const selected = visible.find(i => i.id === selId) ?? groups.social[0]?.lead ?? groups.accounts[0]?.lead;
+  const saveGroups = useCallback(async (next: KeepLoginGroup[]) => {
+    // 保存期间的广播可能先于 PUT 返回，避免旧快照覆盖乐观更新。
+    const write = { pending: true };
+    groupWrite.current = write;
+    setSiteGroups(next);
+    try {
+      const saved = await client.saveGroups(next);
+      if (write === groupWrite.current) setSiteGroups(saved);
+    } catch (e) {
+      if (write === groupWrite.current) setSiteGroups(siteGroups);
+      throw e;
+    } finally {
+      if (write === groupWrite.current) groupWrite.current = { pending: false };
+    }
+  }, [client, siteGroups]);
+
+  const visible = useMemo(() => items ?? [], [items]);
+  const rows = useMemo(() => mergeGroups(visible, now, browser.profileLabel), [visible, now, browser.profileLabel]);
+  const rowOf = useCallback((item: KeepLoginItem): KeepLoginItem[] => {
+    const key = groupKey(item);
+    return [...rows.social, ...rows.accounts].find(row => row.key === key)?.items ?? [];
+  }, [rows]);
+  const selected = visible.find(i => i.id === selId) ?? rows.social[0]?.lead ?? rows.accounts[0]?.lead;
 
   return {
-    items, visible, err, load, stamp, profiles, curProfile, setProfile, groups, selected, setSelId, locate, revision, now,
+    items, visible, err, load, stamp, profiles, rows, siteGroups, saveGroups, rowOf, selected, setSelId, locate, revision, now,
     renameProfile: browser.renameProfile, reloadProfiles: browser.reload,
     browserProfiles: browser.profiles, profileLabel: browser.profileLabel, createProfile,
   };

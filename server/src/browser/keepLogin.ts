@@ -7,6 +7,7 @@ import path from 'node:path';
 import type {
   BrowserDisplay,
   KeepLoginInput,
+  KeepLoginGroup,
   KeepLoginItem,
   KeepLoginMailSyncAccount,
   KeepLoginResult,
@@ -98,6 +99,31 @@ export interface KeepLoginSocial {
 
 /** 需要登录的社交站点（公众号等免登录站点不列） */
 const SOCIAL_LOGIN_SITES = SOCIAL_SITES.filter(s => s.login === 'cookie');
+
+function normalizeGroups(input: unknown): KeepLoginGroup[] {
+  if (!Array.isArray(input)) throw new HttpError(400, '分组必须是数组');
+  if (input.length > 30) throw new HttpError(400, '最多 30 个分组');
+  const names = new Set<string>();
+  const ids = new Set(['__other__']);
+  const assigned = new Set<string>();
+  return input.map(group => {
+    const name = typeof group?.name === 'string' ? group.name.trim() : '';
+    if (!name || name.length > 20) throw new HttpError(400, '分组名须为 1–20 字');
+    if (names.has(name)) throw new HttpError(400, '分组名重复');
+    names.add(name);
+    let id = typeof group.id === 'string' ? group.id.trim() : '';
+    while (!id || ids.has(id)) id = 'g_' + crypto.randomBytes(6).toString('hex');
+    ids.add(id);
+    const sites: string[] = [];
+    for (const key of Array.isArray(group.sites) ? group.sites : []) {
+      if (typeof key !== 'string' || !/^(social|host):\S+$/.test(key) || assigned.has(key)) continue;
+      sites.push(key);
+      assigned.add(key);
+      if (sites.length === 200) break;
+    }
+    return { id, name, sites };
+  });
+}
 const socialId = (p: SocialPlatform, profile = 'default') => profile === 'default' ? 'social_' + p : 'social_' + profile + '_' + p;
 
 export interface KeepLoginOptions {
@@ -296,6 +322,7 @@ async function defaultVisitTab(
 
 export class KeepLoginService {
   private readonly opts: KeepLoginOptions;
+  private siteGroups?: KeepLoginGroup[];
   private items: StoredKeepLoginItem[] = [];
   private started = false;
   private loggingIn = false;
@@ -397,7 +424,11 @@ export class KeepLoginService {
     }
     try {
       const raw = fs.readFileSync(this.opts.file, 'utf8');
-      const parsed = JSON.parse(raw) as { items?: unknown };
+      const parsed = JSON.parse(raw) as { items?: unknown; groups?: unknown };
+      if (parsed?.groups !== undefined) {
+        try { this.siteGroups = normalizeGroups(parsed.groups); }
+        catch (e) { console.warn('[keep-login] 忽略无效分组:', e); }
+      }
       if (!Array.isArray(parsed?.items)) {
         this.items = [];
         return;
@@ -443,7 +474,7 @@ export class KeepLoginService {
             : {}),
         };
         item.siteLabel = siteLabelFor(host);
-        for (const key of ['account', 'loginCookie', 'detectedCookie', 'vaultItemId', 'otpItemId'] as const) {
+        for (const key of ['alias', 'account', 'loginCookie', 'detectedCookie', 'vaultItemId', 'otpItemId'] as const) {
           if (typeof e[key] === 'string' && e[key].trim()) item[key] = e[key].trim();
         }
         if (!item.account && source === 'mail') item.account = extractAccountFromTitle(item.name);
@@ -472,7 +503,7 @@ export class KeepLoginService {
     const dir = path.dirname(this.opts.file);
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     const tmp = `${this.opts.file}.${process.pid}.${Date.now()}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify({ items: this.items }, null, 2) + '\n', { mode: 0o600 });
+    fs.writeFileSync(tmp, JSON.stringify({ items: this.items, groups: this.siteGroups }, null, 2) + '\n', { mode: 0o600 });
     fs.renameSync(tmp, this.opts.file);
   }
 
@@ -495,12 +526,25 @@ export class KeepLoginService {
     return list.map(stripInternal);
   }
 
+  groups(): KeepLoginGroup[] {
+    return this.siteGroups ?? [{ id: 'social', name: '社交站点', sites: SOCIAL_LOGIN_SITES.map(s => 'social:' + s.platform) }];
+  }
+
+  setGroups(input: unknown): KeepLoginGroup[] {
+    const previous = this.siteGroups;
+    this.siteGroups = normalizeGroups(input);
+    try { this.save(); }
+    catch (e) { this.siteGroups = previous; throw e; }
+    this.emitChanged();
+    return this.siteGroups;
+  }
+
   upsert(input: KeepLoginInput): KeepLoginItem {
     if (!input || typeof input !== 'object') throw new HttpError(400, '请求体不合法');
     const fixed = typeof input.id === 'string' ? this.items.find(i => i.id === input.id && i.source === 'social') : undefined;
     if (fixed) {
-      // 社交站点固定条目：站点信息不可改，只接受开关、指定 cookie、凭据关联与检查间隔
-      input = { id: fixed.id, url: fixed.url, expectHost: fixed.expectHost, name: fixed.name, profile: fixed.profile,
+      // 社交站点固定条目：站点信息不可改，只接受别名、开关、指定 cookie、凭据关联与检查间隔
+      input = { id: fixed.id, url: fixed.url, expectHost: fixed.expectHost, name: fixed.name, alias: input.alias, profile: fixed.profile,
         ...(fixed.account ? { account: fixed.account } : {}),
         ...(typeof input.enabled === 'boolean' ? { enabled: input.enabled } : {}),
         ...(input.intervalHours !== undefined ? { intervalHours: input.intervalHours } : {}),
@@ -521,6 +565,7 @@ export class KeepLoginService {
       ...existing,
       id: existing?.id ?? (id || 'kl_' + crypto.randomBytes(6).toString('hex')),
       profile, url, expectHost, account, siteLabel: siteLabelFor(expectHost),
+      alias: typeof input.alias === 'string' ? input.alias.trim() || undefined : existing?.alias,
       name: typeof input.name === 'string' && input.name.trim() ? input.name.trim() : existing?.name ?? expectHost,
       logoutHosts: input.logoutHosts === undefined ? existing?.logoutHosts ?? [] : normalizeHostList(input.logoutHosts),
       intervalHours: normalizeIntervalHours(input.intervalHours, existing?.intervalHours),

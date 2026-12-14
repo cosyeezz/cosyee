@@ -15,8 +15,8 @@ export function LoginTab({ ctx, client = defaultClient, onOpenUrl = openInPanel 
   onOpenUrl?: (url: string, profile: string) => void;
 }) {
   const data = useLoginData(client, ctx);
-  const { selected, items, err, load, now, stamp, locate, curProfile } = data;
-  const defaultProfile = curProfile === '*' ? 'default' : curProfile;
+  const { selected, items, err, load, now, stamp, locate } = data;
+  const defaultProfile = 'default';
   const { gate, registerActions, closeDrawer } = ctx;
   const [adding, setAdding] = useState(false);
   useLayoutEffect(() => registerActions({ primary: () => setAdding(true) }), [registerActions]);
@@ -28,7 +28,9 @@ export function LoginTab({ ctx, client = defaultClient, onOpenUrl = openInPanel 
         <LoginDetail key={selected.id} item={selected} now={now} stamp={stamp} client={client}
           withUnlock={gate.withUnlock} load={load} onOpenUrl={onOpenUrl}
           profiles={data.browserProfiles} profileLabel={data.profileLabel} renameProfile={data.renameProfile}
-          onCreateProfile={data.createProfile} onLocate={locate} />
+          onCreateProfile={data.createProfile} onLocate={locate}
+          row={data.rowOf(selected)} items={data.visible} siteGroups={data.siteGroups} saveGroups={data.saveGroups}
+          onSelect={data.setSelId} />
       ) : (
         <div className="vh-dempty">
           {err ? <><p>取不到登录态列表，{err}</p><Button onClick={load}>重试</Button></> :

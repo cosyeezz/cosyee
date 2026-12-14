@@ -27,6 +27,8 @@ export interface KeepLoginCredentialCandidate {
 }
 
 export interface KeepLoginItem {
+  /** 用户自定义显示名，同步不覆盖 */
+  alias?: string;
   account?: string;
   loginCookie?: string;
   vaultItemId?: string;
@@ -85,6 +87,8 @@ export interface KeepLoginItem {
 
 /** 新增或更新登录态保持条目的输入 */
 export interface KeepLoginInput {
+  /** 用户自定义显示名，同步不覆盖 */
+  alias?: string;
   account?: string;
   loginCookie?: string;
   vaultItemId?: string;
@@ -108,4 +112,10 @@ export interface KeepLoginMailSyncAccount {
   webLoginUrl?: string;
   keepLogin?: boolean;
   profile?: string;
+}
+
+export interface KeepLoginGroup {
+  id: string;
+  name: string;
+  sites: string[];
 }

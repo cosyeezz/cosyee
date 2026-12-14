@@ -2,5 +2,5 @@
 - 代理页签：主会话和委派隔离、移交与归还、权限、`tabs list/give/take/view`、弹窗归属、ACP/Codex 清理 → children.md
 - 浏览器进程托管与状态接管：跨身份标签快照 profile-tabs、服务端直管真实 Chrome 进程、`<dataDir>/chrome/<profileId>.json` 持久化、服务重启按 PID 与 `/json/version` 自动接管、`display`/`owner` 状态管理与空闲关闭 → native-chrome.md
 - CDP 中转与推流：按需推流 `cast_visible`、收帧即 ack、截屏缩放、在途命令、按页签调出窗口、浏览器卡片接管与继续、按页暂停、`cosyee_tabs`、会话上下文、原生 UI 接管、文件上传与清理、轮询观测、本机抓取 → native-chrome.md
-- 登录态保持与自动续期：AI 先用 who 查身份、profiles/resolve、保险箱解锁、`Preferences` 原子写 `restore_on_startup=1`、按账号去重、登录 cookie 识别、到期前 10 分钟续期、keyed 定时任务与暂停同步、风控退避、一键登录（按身份筛凭据、分步填写、主机白名单）、`/api/browser/keep-login*` → keep-login.md
-- 登录态面板：保险箱 sessions、网站账号合并、身份改名与标签跳转、跨身份深链、状态筛选与倒计时、下次刷新原因、关联保险箱凭据、指定登录 cookie、`cosyee:login` 事件 → login-panel.md
+- 登录态保持与自动续期：别名、站点分组、AI 先用 who 查身份、profiles/resolve、保险箱解锁、`Preferences` 原子写 `restore_on_startup=1`、按账号去重、登录 cookie 识别、到期前 10 分钟续期、keyed 定时任务与暂停同步、风控退避、一键登录（按身份筛凭据、分步填写、主机白名单）、`/api/browser/keep-login*` → keep-login.md
+- 登录态面板：保险箱 sessions、网站账号合并、自定义分组、身份改名与标签跳转、跨身份深链、状态筛选与倒计时、下次刷新原因、关联保险箱凭据、指定登录 cookie、`cosyee:login` 事件 → login-panel.md

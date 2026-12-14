@@ -1,5 +1,5 @@
 // 「登录态」面板的纯函数：状态、剩余时间、下次刷新原因、排序。与渲染无关，便于单测。
-import type { KeepLoginItem, SocialPlatform } from '@cosyee/shared';
+import type { KeepLoginGroup, KeepLoginItem, SocialPlatform } from '@cosyee/shared';
 import type { StatusDotTone } from '../kit';
 
 const MIN = 60_000;
@@ -41,6 +41,7 @@ export interface LoginStatus {
 }
 
 export function displayName(item: KeepLoginItem): string {
+  if (item.alias?.trim()) return item.alias;
   const site = item.siteLabel || item.expectHost || item.name;
   if (item.account) return `${site} · ${item.account}`;
   return item.name && item.name !== site && item.name !== item.expectHost ? `${site} · ${item.name}` : site;
@@ -191,6 +192,55 @@ export interface Group {
   key: string;
   items: KeepLoginItem[];
   lead: KeepLoginItem;
+}
+
+export function siteKey(item: KeepLoginItem): string {
+  return isSocial(item) ? 'social:' + item.platform : 'host:' + item.expectHost;
+}
+
+export function urlLock(item: KeepLoginItem): string | null {
+  if (isSocial(item)) return '社交站点的网址固定，用来识别登录状态';
+  if (item.source === 'mail') return '网址跟随邮箱账号的网页登录地址，去『管理邮箱』改';
+  if (item.vaultItemId) return '网址跟随隐私账号，去『账号』里改';
+  return null;
+}
+
+export const OTHER_GROUP = '__other__';
+
+export function bucketRows(rows: { social: Group[]; accounts: Group[] }, groups: KeepLoginGroup[]) {
+  const buckets: Array<{ id: string; name: string; rows: Group[]; virtual?: true }> =
+    groups.map(({ id, name }) => ({ id, name, rows: [] }));
+  const targets = new Map<string, Group[]>();
+  groups.forEach(({ sites }, index) => {
+    for (const key of sites) if (!targets.has(key)) targets.set(key, buckets[index]!.rows);
+  });
+  const other: Group[] = [];
+  for (const row of [...rows.social, ...rows.accounts]) {
+    (targets.get(siteKey(row.lead)) ?? other).push(row);
+  }
+  if (other.length) buckets.push({ id: OTHER_GROUP, name: '其他', rows: other, virtual: true });
+  return buckets;
+}
+
+export function migrateSiteKey(groups: KeepLoginGroup[], oldKey: string, newKey: string): KeepLoginGroup[] {
+  const seen = new Set<string>();
+  return groups.map(group => {
+    const sites: string[] = [];
+    for (const key of group.sites) {
+      const next = key === oldKey ? newKey : key;
+      if (!seen.has(next)) sites.push(next);
+      seen.add(next);
+    }
+    return { ...group, sites };
+  });
+}
+
+export function moveSite(groups: KeepLoginGroup[], key: string, groupId: string): KeepLoginGroup[] {
+  return groups.map(group => {
+    const sites = group.sites.filter(site => site !== key);
+    if (groupId !== OTHER_GROUP && group.id === groupId) sites.push(key);
+    return { ...group, sites };
+  });
 }
 
 export function groupKey(item: KeepLoginItem) {

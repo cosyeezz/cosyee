@@ -4,7 +4,7 @@ import type { LoginClient } from '../ui/login/loginClient';
 // ?scene=list|empty|error 切换数据，?detail=<id> 选中某条，?add=1 打开添加表单，?theme=dark|light 切换主题。
 // 假 client 只改内存里的列表；一键登录 / 立即刷新延迟 600ms 返回，便于看加载态。
 import { useLayoutEffect, useMemo, useState } from 'react';
-import type { KeepLoginCredentialCandidate, KeepLoginItem, ScheduleRunRecord } from '@cosyee/shared';
+import type { KeepLoginCredentialCandidate, KeepLoginGroup, KeepLoginItem, MailAccount, ScheduleRunRecord } from '@cosyee/shared';
 import { VaultHub } from '../ui/vault/hub/VaultHub';
 import { useVaultPreview } from './vault-hub-live';
 
@@ -80,6 +80,19 @@ const ITEMS: KeepLoginItem[] = [
       { name: '_ga', domain: '.google.com', expiresAt: NOW + 2 * H, httpOnly: false },
       { name: 'COMPASS', domain: 'mail.google.com', expiresAt: null, httpOnly: true },
     ],
+  }),
+  base({
+    id: 'ic',
+    url: 'https://www.icloud.com/mail/',
+    expectHost: 'www.icloud.com',
+    siteLabel: 'iCloud',
+    account: 'packet.bit6q@icloud.com',
+    source: 'mail',
+    mailAccountId: 'm2',
+    lastResult: 'logged_out',
+    expiryKind: 'session',
+    lastCheckAt: NOW - 30 * M,
+    nextDueAt: NOW + 23 * H,
   }),
   base({
     id: 'gh',
@@ -172,6 +185,12 @@ const CANDS: Record<string, KeepLoginCredentialCandidate[]> = {
   ms: [{ id: 'v-ms', title: 'Microsoft', username: 'dane@outlook.com', hasPassword: true, hasOtp: true, kind: 'login' }],
   x: [],
   g1: [{ id: 'm1', title: 'dane.work@gmail.com', username: 'dane.work@gmail.com', hasPassword: true, hasOtp: true, kind: 'mail' }],
+  ic: [{ id: 'm2', title: 'packet.bit6q@icloud.com', username: 'packet.bit6q@icloud.com', hasPassword: false, hasOtp: false, kind: 'mail' }],
+};
+
+const MAIL: Record<string, MailAccount> = {
+  m1: { id: 'm1', email: 'dane.work@gmail.com', hasWebPassword: true, otpItemId: 'o-g' } as MailAccount,
+  m2: { id: 'm2', email: 'packet.bit6q@icloud.com', hasWebPassword: false } as MailAccount,
 };
 
 const HISTORY: ScheduleRunRecord[] = [
@@ -183,8 +202,14 @@ const HISTORY: ScheduleRunRecord[] = [
 const delay = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 export function makeClient(scene: Scene): LoginClient {
+  let groups: KeepLoginGroup[] = [{ id: 'social', name: '社交站点', sites: SOCIAL.map(i => 'social:' + i.platform) }];
   let items = scene === 'list' ? ITEMS.map((i) => ({ ...i })) : [];
   return {
+    groups: async () => groups,
+    saveGroups: async (next) => {
+      groups = next;
+      return groups;
+    },
     list: async () => {
       if (scene === 'error') throw new Error('连接服务端失败：ECONNREFUSED 127.0.0.1:4317');
       return items;
@@ -194,11 +219,12 @@ export function makeClient(scene: Scene): LoginClient {
       if (cur) {
         const next = { ...cur } as KeepLoginItem & Record<string, unknown>;
         for (const [k, v] of Object.entries(input)) if (v !== undefined) next[k] = v === '' ? undefined : v;
+        next.alias = input.alias === undefined ? cur.alias : input.alias.trim() || undefined;
         items = items.map((i) => (i.id === cur.id ? next : i));
         return next;
       }
       const host = new URL(input.url).host;
-      const added = base({ id: `n${items.length}`, url: input.url, profile: input.profile ?? 'default', expectHost: host, siteLabel: host, account: input.account, name: input.name || host });
+      const added = base({ id: `n${items.length}`, url: input.url, profile: input.profile ?? 'default', expectHost: host, siteLabel: host, account: input.account, alias: input.alias?.trim() || undefined, name: input.name || host });
       items = [...items, added];
       return added;
     },
@@ -207,6 +233,18 @@ export function makeClient(scene: Scene): LoginClient {
     login: async () => { await delay(600); return { ok: false, step: 'otp', message: '出现人机验证，已停在这一步，请在浏览器里手动完成' }; },
     candidates: async (id) => CANDS[id] ?? [],
     history: async (id) => (id === 'g1' || id === 'gh' ? HISTORY : []),
+    mailAccount: async (id) => MAIL[id] ?? null,
+    mailUpdate: async (id, input) => {
+      await delay(400);
+      const cur = MAIL[id]!;
+      const next = { ...cur } as MailAccount;
+      if (input.webUsername !== undefined) next.webUsername = input.webUsername || undefined;
+      if (input.webPassword === null) next.hasWebPassword = false;
+      else if (input.webPassword) next.hasWebPassword = true;
+      MAIL[id] = next;
+      for (const list of Object.values(CANDS)) for (const c of list) if (c.id === id) { c.hasPassword = next.hasWebPassword; c.username = next.webUsername || next.email; }
+      return next;
+    },
   };
 }
 

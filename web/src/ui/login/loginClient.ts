@@ -1,5 +1,6 @@
 import type {
   KeepLoginCredentialCandidate,
+  KeepLoginGroup,
   KeepLoginInput,
   KeepLoginItem,
   KeepLoginLoginResult,
@@ -12,6 +13,8 @@ import { refreshJobId } from './loginFormat';
 
 export interface LoginClient {
   list(): Promise<KeepLoginItem[]>;
+  groups(): Promise<KeepLoginGroup[]>;
+  saveGroups(groups: KeepLoginGroup[]): Promise<KeepLoginGroup[]>;
   upsert(input: KeepLoginInput): Promise<KeepLoginItem>;
   remove(id: string): Promise<unknown>;
   /** 立即刷新（只读访问一次） */
@@ -31,6 +34,8 @@ export interface LoginClient {
 
 export const defaultClient: LoginClient = {
   list: async () => (await api.keepLoginList()).items ?? [],
+  groups: async () => (await api.keepLoginGroups()).groups,
+  saveGroups: async (groups) => (await api.keepLoginSaveGroups(groups)).groups,
   upsert: (i) => api.keepLoginUpsert(i),
   remove: (id) => api.keepLoginDelete(id),
   check: (id) => api.keepLoginCheck(id),

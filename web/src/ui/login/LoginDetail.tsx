@@ -1,9 +1,9 @@
-import { useCallback, useEffect, useState } from 'react';
-import type { BrowserProfileStatus, KeepLoginCredentialCandidate, KeepLoginInput, KeepLoginItem, MailAccount, MailAccountInput, ScheduleRunRecord } from '@cosyee/shared';
+import { useCallback, useEffect, useState, type KeyboardEvent } from 'react';
+import type { BrowserProfileStatus, KeepLoginCredentialCandidate, KeepLoginGroup, KeepLoginInput, KeepLoginItem, MailAccount, MailAccountInput, ScheduleRunRecord } from '@cosyee/shared';
 import { BrowserProfilePicker } from '../browser/useBrowserProfiles';
 import { Button, IconButton, Select, StatusDot, TextField } from '../kit';
 import { errText, type LoginClient } from './loginClient';
-import { SiteTile } from './LoginList';
+import { GroupNameField, groupNameError, newGroupId, SiteTile } from './LoginList';
 import type { VaultGate } from '../vault/hub/useVaultGate';
 import { Icon } from '../icons/Icon';
 import { ConfirmActionButton } from '../sidebar/ActionButtons';
@@ -18,8 +18,13 @@ import {
   leftText,
   leftTone,
   loginStatus,
+  migrateSiteKey,
+  moveSite,
   nextInfo,
   notLoggedIn,
+  OTHER_GROUP,
+  siteKey,
+  urlLock,
 } from './loginFormat';
 
 const NONE = '__none__';
@@ -310,7 +315,195 @@ function ProfileName({ id, name, rename }: { id: string; name: string; rename?: 
   );
 }
 
-export function LoginDetail({ item, now, stamp, client, withUnlock, load, onOpenUrl, profiles = [], profileLabel, renameProfile, onCreateProfile, onLocate }: {
+const NEW_GROUP = '__new__';
+
+function hostOf(url: string): string | null {
+  try {
+    const u = new URL(url);
+    return u.protocol === 'http:' || u.protocol === 'https:' ? u.hostname.toLowerCase() : null;
+  } catch { return null; }
+}
+const bareHost = (h: string) => h.replace(/^www\./, '');
+
+// ───── 标题：名称 + 网址编辑 ─────
+function TitleEditor({ item, lock, onSave, onCancel }: {
+  item: KeepLoginItem;
+  lock: string | null;
+  onSave: (name: string, url: string) => Promise<void>;
+  onCancel: () => void;
+}) {
+  const [name, setName] = useState(displayName(item));
+  const [url, setUrl] = useState(item.url);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  const submit = () => {
+    if (saving) return;
+    setSaving(true);
+    setError('');
+    void onSave(name, url).then(onCancel, e => setError(errText(e))).finally(() => setSaving(false));
+  };
+  const keys = (e: KeyboardEvent) => {
+    if (e.nativeEvent.isComposing) return;
+    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); onCancel(); }
+  };
+  return (
+    <form className="cz-login-title-edit" onSubmit={e => { e.preventDefault(); submit(); }}>
+      <TextField autoFocus size="sm" aria-label="名称" placeholder={displayName({ ...item, alias: undefined })}
+        value={name} readOnly={saving} maxLength={60} onChange={e => setName(e.target.value)} onKeyDown={keys} />
+      <span title={lock ?? undefined}>
+        <TextField size="sm" aria-label="网址" value={url} readOnly={saving} disabled={!!lock} spellCheck={false}
+          onChange={e => setUrl(e.target.value)} onKeyDown={keys} />
+      </span>
+      <div className="cz-login-title-edit__acts">
+        <Button size="sm" variant="primary" type="submit" loading={saving} disabled={saving}>保存</Button>
+        <Button size="sm" variant="ghost" type="button" disabled={saving} onClick={onCancel}>取消</Button>
+        {lock && !error && <span className="cz-login-title-edit__hint">{lock}</span>}
+        {error && <span className="cz-login-title-edit__err" role="alert">{error}</span>}
+      </div>
+    </form>
+  );
+}
+
+// ───── 状态行里的「分组」下拉 ─────
+function GroupSelect({ item, groups, saveGroups }: {
+  item: KeepLoginItem;
+  groups: readonly KeepLoginGroup[];
+  saveGroups: (next: KeepLoginGroup[]) => Promise<void>;
+}) {
+  const key = siteKey(item);
+  const [creating, setCreating] = useState(false);
+  const [error, setError] = useState('');
+  const cur = groups.find(g => g.sites.includes(key))?.id ?? OTHER_GROUP;
+  if (creating) {
+    return (
+      <GroupNameField label="新分组名称" onCancel={() => setCreating(false)}
+        onSubmit={async name => {
+          const bad = groupNameError(groups, name);
+          if (bad) throw new Error(bad);
+          const id = newGroupId();
+          await saveGroups(moveSite([...groups, { id, name, sites: [] }], key, id));
+        }} />
+    );
+  }
+  return (
+    <span className="cz-login-detail__group">
+      <Select size="sm" aria-label="分组" value={cur}
+        options={[
+          ...groups.map(g => ({ value: g.id, label: g.name })),
+          { value: OTHER_GROUP, label: '其他' },
+          ...(groups.length < 30 ? [{ value: NEW_GROUP, label: '新建分组…' }] : []),
+        ]}
+        onValueChange={v => {
+          setError('');
+          if (v === NEW_GROUP) return setCreating(true);
+          if (v !== cur) void saveGroups(moveSite([...groups], key, v)).catch(e => setError(errText(e)));
+        }} />
+      {error && <span role="alert">{error}</span>}
+    </span>
+  );
+}
+
+// 所有身份都已有这条登录态时：直接新建一个身份去登录
+function NewProfileLogin({ suggested, busy, create, onCreated }: {
+  suggested: string;
+  busy: boolean;
+  create: (name: string) => Promise<BrowserProfileStatus>;
+  onCreated: (id: string) => void;
+}) {
+  const [name, setName] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  if (name === null) {
+    return (
+      <Button size="sm" variant="ghost" disabled={busy} onClick={() => setName(suggested)}>
+        <Icon name="plus" size={13} />新建身份去登录
+      </Button>
+    );
+  }
+  const submit = () => {
+    if (saving || !name.trim()) return;
+    setSaving(true);
+    setError('');
+    void create(name.trim()).then(p => { setName(null); onCreated(p.id); }, e => setError(errText(e))).finally(() => setSaving(false));
+  };
+  return (
+    <form className="cz-login-ids__new" onSubmit={e => { e.preventDefault(); submit(); }}>
+      <TextField autoFocus size="sm" aria-label="新浏览器身份名称" maxLength={32} placeholder="身份名称，例如：B站-小号" value={name} readOnly={saving}
+        onChange={e => setName(e.target.value)} onKeyDown={e => { if (e.key === 'Escape') { e.preventDefault(); setName(null); } }} />
+      <Button size="sm" variant="primary" type="submit" loading={saving} disabled={saving || !name.trim()}>创建并登录</Button>
+      <Button size="sm" variant="ghost" type="button" disabled={saving} onClick={() => setName(null)}>取消</Button>
+      {error && <span className="cz-login-title-edit__err" role="alert">{error}</span>}
+    </form>
+  );
+}
+
+// ───── 浏览器身份卡片：同站点同账号在各身份下的登录情况 ─────
+function ProfilesCard({ item, row, now, profiles, profileLabel, renameProfile, onCreateProfile, onSelect, onOpenUrl, onLoginWith, busy }: {
+  item: KeepLoginItem;
+  row: readonly KeepLoginItem[];
+  now: number;
+  profiles: readonly BrowserProfileStatus[];
+  profileLabel?: (id?: string | null) => string;
+  renameProfile?: (id: string, name: string) => Promise<void>;
+  onCreateProfile?: (name: string) => Promise<BrowserProfileStatus>;
+  onSelect?: (id: string) => void;
+  onOpenUrl: (url: string, profile: string) => void;
+  onLoginWith: (profile: string) => void;
+  busy: boolean;
+}) {
+  const list = row.length ? row : [item];
+  const used = new Set(list.map(i => i.profile));
+  const others = profiles.filter(p => !used.has(p.id));
+  const label = (id: string) => profileLabel?.(id) ?? id;
+  const suggested = [item.siteLabel || shortHost(item.url).split('.')[0], '小号'].join('-');
+  return (
+    <div className="cz-login-ids">
+      <ul>
+        {list.map(it => {
+          const st = loginStatus(it, now);
+          const cur = it.id === item.id;
+          const need = notLoggedIn(it);
+          const left = leftText(it, now);
+          return (
+            <li key={it.id} className={`cz-login-id${cur ? ' is-cur' : ''}`}>
+              {!cur && onSelect && (
+                <button type="button" className="cz-login-id__hit" aria-label={`查看 ${label(it.profile)} 的登录态`} onClick={() => onSelect(it.id)} />
+              )}
+              <StatusDot tone={st.tone} />
+              <ProfileName key={it.profile} id={it.profile} name={label(it.profile)} rename={renameProfile} />
+              <span className={`cz-login-id__st is-${st.tone}`}>{st.label}</span>
+              {left !== '—' && !need && <span className={`cz-login-id__left is-${leftTone(it, now)}`}>{left}</span>}
+              <Button size="sm" variant={need ? 'primary' : 'ghost'} className="cz-login-id__act"
+                title={need ? `用「${label(it.profile)}」在内置浏览器里登录` : `用「${label(it.profile)}」在内置浏览器里打开`}
+                onClick={() => onOpenUrl(it.url, it.profile)}>
+                {need ? '登录' : '打开'}
+              </Button>
+            </li>
+          );
+        })}
+      </ul>
+      <div className="cz-login-ids__more">
+        {others.length > 0 ? (
+          <BrowserProfilePicker
+            key={list.length}
+            value=""
+            allowEmpty
+            emptyLabel="选一个身份去登录"
+            ariaLabel="用其他身份登录"
+            onChange={id => { if (id && !used.has(id)) onLoginWith(id); }}
+            profiles={others}
+            onCreateProfile={onCreateProfile}
+            disabled={busy}
+            suggestedName={suggested}
+          />
+        ) : onCreateProfile && <NewProfileLogin suggested={suggested} busy={busy} create={onCreateProfile} onCreated={onLoginWith} />}
+      </div>
+    </div>
+  );
+}
+
+export function LoginDetail({ item, now, stamp, client, withUnlock, load, onOpenUrl, profiles = [], profileLabel, renameProfile, onCreateProfile, onLocate,
+  row = [], items = [], siteGroups = [], saveGroups, onSelect }: {
   item: KeepLoginItem;
   now: number;
   stamp: number;
@@ -323,9 +516,16 @@ export function LoginDetail({ item, now, stamp, client, withUnlock, load, onOpen
   profileLabel?: (id?: string | null) => string;
   onCreateProfile?: (name: string) => Promise<BrowserProfileStatus>;
   onLocate?: (item: KeepLoginItem) => void;
+  /** 同站点同账号在各身份下的条目（含当前条目） */
+  row?: readonly KeepLoginItem[];
+  items?: readonly KeepLoginItem[];
+  siteGroups?: readonly KeepLoginGroup[];
+  saveGroups?: (next: KeepLoginGroup[]) => Promise<void>;
+  onSelect?: (id: string) => void;
 }) {
   const [busy, setBusy] = useState<string | null>(null);
   const [msg, setMsg] = useState<{ text: string; tone: 'ok' | 'danger' } | null>(null);
+  const [editing, setEditing] = useState(false);
 
   const act = async (key: string, fn: () => Promise<unknown>) => {
     setBusy(key);
@@ -354,20 +554,64 @@ export function LoginDetail({ item, now, stamp, client, withUnlock, load, onOpen
   const onToggle = () => void save(item, { enabled: !item.enabled });
   const onRemove = () => void act('del', () => client.remove(item.id));
   const onSave = (patch: Partial<KeepLoginInput>) => save(item, patch);
-  const changeProfile = (nextProfile: string) => {
-    if (!nextProfile || nextProfile === item.profile) return;
-    if (item.source === 'mail' && item.mailAccountId) {
-      void act('save', async () => {
-        await withUnlock(() => client.mailUpdate(item.mailAccountId!, { profile: nextProfile }));
-        onLocate?.({ ...item, profile: nextProfile });
-      });
+  const lock = urlLock(item);
+  const sameRow = row.length ? row : [item];
+
+  // 名称写到同一行的全部身份条目；网址只改可编辑的条目，撞上同身份已有的登录态就拦下
+  const saveTitle = async (rawName: string, rawUrl: string) => {
+    const name = rawName.trim();
+    const auto = displayName({ ...item, alias: undefined });
+    const alias = name && name !== auto ? name : '';
+    const url = rawUrl.trim();
+    const urlChanged = !lock && url !== item.url;
+    const host = urlChanged ? hostOf(url) : null;
+    if (urlChanged && !host) throw new Error('网址要以 http:// 或 https:// 开头');
+    const movers = urlChanged ? sameRow.filter(it => !urlLock(it)) : [];
+    for (const it of movers) {
+      const clash = items.find(o => !movers.includes(o) && o.profile === it.profile
+        && bareHost(o.expectHost) === bareHost(host!) && (o.account ?? '').toLowerCase() === (it.account ?? '').toLowerCase());
+      if (clash) throw new Error(`「${profileLabel?.(it.profile) ?? it.profile}」下已经有 ${displayName(clash)} 的登录态`);
+    }
+    await withUnlock(async () => {
+      for (const it of sameRow) {
+        const move = movers.includes(it);
+        const renameHost = move && !alias && it.name === it.expectHost;
+        if ((it.alias ?? '') === alias && !move) continue;
+        await client.upsert({
+          id: it.id, url: move ? url : it.url, profile: it.profile, alias,
+          ...(renameHost ? { name: host! } : {}),
+        });
+      }
+    });
+    if (urlChanged && saveGroups) {
+      const oldKey = siteKey(item);
+      const newKey = 'host:' + host;
+      const g = siteGroups.find(x => x.sites.includes(oldKey));
+      if (g && !siteGroups.some(x => x.sites.includes(newKey))) {
+        const stillUsed = items.some(o => !movers.includes(o) && siteKey(o) === oldKey);
+        await saveGroups(stillUsed ? moveSite([...siteGroups], newKey, g.id) : migrateSiteKey([...siteGroups], oldKey, newKey));
+      }
+    }
+    load();
+  };
+
+  // 用另一个身份登录：社交站点每个身份自动有一条，手动站点新建一条
+  const loginWith = (profile: string) => void act('id', async () => {
+    if (isSocial(item)) {
+      const list = await client.list();
+      const hit = list.find(i => i.id === `social_${profile}_${item.platform}`)
+        ?? list.find(i => isSocial(i) && i.platform === item.platform && i.profile === profile);
+      onOpenUrl(hit?.url ?? item.url, profile);
+      if (hit) onLocate?.(hit);
       return;
     }
-    void act('save', async () => {
-      const saved = await withUnlock(() => client.upsert({ id: item.id, url: item.url, profile: nextProfile }));
-      onLocate?.(saved);
-    });
-  };
+    const saved = await withUnlock(() => client.upsert({
+      url: item.url, profile, account: item.account, name: item.name, ...(item.alias ? { alias: item.alias } : {}),
+    }));
+    onOpenUrl(saved.url, profile);
+    onLocate?.(saved);
+  });
+
   const st = loginStatus(item, now);
   const nx = nextInfo(item, now);
   const last = lastInfo(item);
@@ -386,14 +630,23 @@ export function LoginDetail({ item, now, stamp, client, withUnlock, load, onOpen
 
   return (
     <section className="vh-dscroll" aria-label={displayName(item)}>
-      <div className="vh-dhead">
+      <div className={`vh-dhead${editing ? ' is-editing' : ''}`}>
         <SiteTile item={item} size="lg" />
         <div className="vh-dhead__text">
-          <h2>{displayName(item)}</h2>
+          {editing ? (
+            <TitleEditor item={item} lock={lock} onSave={saveTitle} onCancel={() => setEditing(false)} />
+          ) : (
+            <h2 className="cz-login-title">
+              <span>{displayName(item)}</span>
+              <IconButton size="sm" variant="ghost" aria-label="编辑名称和网址" title="编辑名称和网址" onClick={() => setEditing(true)}>
+                <Icon name="pencil" size={13} />
+              </IconButton>
+            </h2>
+          )}
           <span className={`cz-login-detail__state is-${st.tone}`}>
             <StatusDot tone={st.tone} />{st.label}
             <span className="cz-login-detail__host">{shortHost(item.url)}</span>
-            <ProfileName key={item.profile} id={item.profile} name={profileLabel?.(item.profile) ?? item.profile} rename={renameProfile} />
+            {saveGroups && <GroupSelect key={siteKey(item)} item={item} groups={siteGroups} saveGroups={saveGroups} />}
           </span>
         </div>
         <div className="vh-dhead__actions">
@@ -470,24 +723,9 @@ export function LoginDetail({ item, now, stamp, client, withUnlock, load, onOpen
           </div>
         </div>
 
-        {!social && (
-          <>
-            <h3 className="cz-login-detail__h">浏览器身份</h3>
-            <div className="cz-login-cred">
-              <div className="cz-login-cred__row">
-                <span className="cz-login-cred__k">所属身份</span>
-                <BrowserProfilePicker
-                  value={item.profile}
-                  onChange={changeProfile}
-                  profiles={profiles}
-                  onCreateProfile={onCreateProfile}
-                  disabled={busy === 'save'}
-                  suggestedName={[item.siteLabel || shortHost(item.url).split('.')[0], item.account?.split('@')[0]].filter(Boolean).join('-')}
-                />
-              </div>
-            </div>
-          </>
-        )}
+        <h3 className="cz-login-detail__h">浏览器身份</h3>
+        <ProfilesCard item={item} row={sameRow} now={now} profiles={profiles} profileLabel={profileLabel} renameProfile={renameProfile}
+          onCreateProfile={onCreateProfile} onSelect={onSelect} onOpenUrl={onOpenUrl} onLoginWith={loginWith} busy={busy === 'id'} />
 
         <h3 className="cz-login-detail__h">一键登录凭据</h3>
         <Credentials item={item} client={client} withUnlock={withUnlock} onSave={onSave} />

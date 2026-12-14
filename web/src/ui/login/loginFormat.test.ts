@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { KeepLoginItem } from '@cosyee/shared';
-import { activeCookie, displayName, filterLogins, formatLeft, groupItems, groupKey, mergeGroups, lastInfo, leftText, leftTone, listSub, loginStatus, nextInfo, sortItems, summarize } from './loginFormat';
+import { bucketRows, migrateSiteKey, moveSite, OTHER_GROUP, siteKey, urlLock, activeCookie, displayName, filterLogins, formatLeft, groupItems, groupKey, mergeGroups, lastInfo, leftText, leftTone, listSub, loginStatus, nextInfo, sortItems, summarize } from './loginFormat';
 
 const NOW = 1_800_000_000_000;
 const M = 60_000;
@@ -21,6 +21,40 @@ const item = (p: Partial<KeepLoginItem> = {}): KeepLoginItem => ({
 });
 
 describe('loginFormat', () => {
+  it('站点键不含账号，别名优先，网址锁定按来源判断', () => {
+    const social = item({ source: 'social', platform: 'x', vaultItemId: 'v' });
+    expect(siteKey(social)).toBe('social:x');
+    expect(siteKey(item({ account: 'a' }))).toBe('host:mail.google.com');
+    expect(displayName(item({ account: 'a', alias: '邮箱' }))).toBe('邮箱');
+    expect(displayName(item({ alias: ' ' }))).toBe(displayName(item()));
+    expect(urlLock(social)).toBe('社交站点的网址固定，用来识别登录状态');
+    expect(urlLock(item({ source: 'mail', vaultItemId: 'v' }))).toBe('网址跟随邮箱账号的网页登录地址，去『管理邮箱』改');
+    expect(urlLock(item({ vaultItemId: 'v' }))).toBe('网址跟随隐私账号，去『账号』里改');
+    expect(urlLock(item())).toBeNull();
+  });
+
+  it('按首次归属分组，保留空组和行顺序，其他按需出现', () => {
+    const rows = mergeGroups([item({ source: 'social', platform: 'x' }), item(), item({ account: 'b' })], NOW);
+    const groups = [{ id: '1', name: 'A', sites: ['host:mail.google.com'] },
+      { id: '2', name: 'B', sites: ['host:mail.google.com'] }];
+    expect(bucketRows(rows, groups)).toEqual([
+      { id: '1', name: 'A', rows: rows.accounts }, { id: '2', name: 'B', rows: [] },
+      { id: OTHER_GROUP, name: '其他', virtual: true, rows: rows.social },
+    ]);
+    groups[0]!.sites.push('social:x');
+    const result = bucketRows(rows, groups);
+    expect(result).toHaveLength(2);
+    expect(result[0]?.rows).toEqual([...rows.social, ...rows.accounts]);
+  });
+
+  it('迁移去重、移动和移到其他均不修改原数组', () => {
+    const groups = [{ id: '1', name: 'A', sites: ['host:a'] }, { id: '2', name: 'B', sites: ['host:b'] }];
+    expect(migrateSiteKey(groups, 'host:a', 'host:b').map(g => g.sites)).toEqual([['host:b'], []]);
+    expect(moveSite(groups, 'host:a', '2').map(g => g.sites)).toEqual([[], ['host:b', 'host:a']]);
+    expect(moveSite(groups, 'host:a', OTHER_GROUP).map(g => g.sites)).toEqual([[], ['host:b']]);
+    expect(groups[0]?.sites).toEqual(['host:a']);
+  });
+
   it('按平台或主机与账号合并，默认身份在前，优先展示需处理项', () => {
     const a = item({ account: 'USER', lastResult: 'ok' });
     const b = item({ id: 'b', account: 'user', profile: 'work', lastResult: 'logged_out' });

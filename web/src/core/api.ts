@@ -43,7 +43,7 @@ import type {
 } from './twofa/types';
 import type { CheckinAccount, CheckinOverview } from './checkin/types';
 import type { MailAccount, MailAccountInput, MailArchivedListResponse, MailBatchRequest, MailBatchResult, MailCategoryFilter, MailDigestDetail, MailDigestKind, MailDigestSummary, MailFillField, MailListResponse, MailMessage, MailNotice, MailOAuthJob, MailOAuthStart, MailPreset, MailRevealField, MailSettings, MailSettingsPatch, MailTestResult } from '@cosyee/shared';
-import type { AddressCountry, AddressGenerateInput, AddressPlaceList, AddressRecord, KeepLoginCredentialCandidate, KeepLoginInput, KeepLoginItem, KeepLoginLoginResult } from '@cosyee/shared';
+import type { AddressCountry, AddressGenerateInput, AddressPlaceList, AddressRecord, KeepLoginCredentialCandidate, KeepLoginGroup, KeepLoginInput, KeepLoginItem, KeepLoginLoginResult } from '@cosyee/shared';
 import type { ScheduleJobSnapshot, ScheduleRunRecord, ScheduleTask, ScheduleTaskRun, ScheduleTaskSpec } from '@cosyee/shared';
 import { clearVaultUnlock, vaultUnlockToken } from './vault/unlockToken';
 import { HISTORY_PAGE_TURNS } from './historyCache';
@@ -922,6 +922,9 @@ export const api = {
   keepLoginLogin: (id: string) => req<KeepLoginLoginResult>('POST', '/api/browser/keep-login/login', { id }),
   /** 可关联的保险箱凭据（只有标题、用户名和标记） */
   keepLoginCandidates: async (id: string) => {
+  keepLoginGroups: () => req<{ groups: KeepLoginGroup[] }>('GET', '/api/browser/keep-login/groups'),
+  keepLoginSaveGroups: (groups: KeepLoginGroup[]) =>
+    req<{ groups: KeepLoginGroup[] }>('PUT', '/api/browser/keep-login/groups', { groups }),
     const r = await req<{ items: KeepLoginCredentialCandidate[] } | KeepLoginCredentialCandidate[]>(
       'GET',
       `/api/browser/keep-login/${encodeURIComponent(id)}/credentials-candidates`,
