@@ -10,7 +10,7 @@ import {
 import type { ContextSkill, SpeechUsageView, TranslationMap } from '@cosyee/shared';
 import { DraftEnginePicker } from '../ui/composer/DraftEnginePicker';
 import { DraftSetupPicker } from '../ui/composer/DraftSetupPicker';
-import { useEngineAccounts, useEngineData } from './useEngineData';
+import { useEngineAccountLists, useEngineData } from './useEngineData';
 import { api, type EngineId, isTransientDisconnectError, socket } from '../core/api';
 import { getHistory } from '../core/historyCache';
 import { SystemPromptCapsule } from '../ui/flow/systemPrompt/SystemPrompt';
@@ -1562,7 +1562,6 @@ export function MainApp() {
   const engine = !sel || draftId ? draftEngine
     : current?.engine ?? current?.config?.engine ?? configs.current.get(sel.id)?.engine ?? 'claude';
   const claude = engine === 'claude';
-  const foreignAccounts = useEngineAccounts(engine, accountVersion);
   /** 工作空间列表里实际显示的会话（已置顶的在「置顶」里） */
   const listed = useMemo(() => excludeHidden(excludePinned(sessions, pins)), [sessions, pins]);
   /** 额度按当前会话所用的账号取（并行模式下不同会话可能是不同账号）；会话或账号变了就换一个函数，让额度圆环重新读取 */
@@ -2394,7 +2393,8 @@ export function MainApp() {
     return !base || /^https?:\/\/api\.anthropic\.com(\/|$)/i.test(base) ? 'api' : 'thirdParty';
   }, [sessionAccount]);
   // 新会话草稿：模型菜单跟着底栏选的账号走（没选时是全局当前账号）；已开始的会话仍是会话账号
-  const sessionAccounts = claude ? accounts : foreignAccounts.accounts;
+  const { engineAccounts, refreshByEngine } = useEngineAccountLists(engine, accountVersion, accounts, allSessions, pins);
+  const sessionAccounts = claude ? accounts : engineAccounts[engine] ?? null;
   const draftPick = draftId && draftAcct?.id === draftId ? draftAcct.account : null;
   const modelSource = useMemo(
     () => draftModelAccount(sessionAccounts?.list, claude ? sessionAccount : sessionAccounts?.list.find((a) => a.active), draftPick),
@@ -2720,8 +2720,8 @@ export function MainApp() {
   const acctUi = useSessionAccount({
     engine,
     accounts: sessionAccounts,
-    claudeAccounts: accounts,
-    refreshAccounts: foreignAccounts.refresh,
+    engineAccounts,
+    refreshByEngine,
     engineConfigs: boot?.engineConfigs,
     current: activeSessionId ? current : null,
     view,
@@ -3949,7 +3949,7 @@ export function MainApp() {
             onSelectSession={onSidebarSelectSession}
             onTogglePin={onSidebarTogglePin}
             onDeleteSession={onSidebarDeleteSession}
-            rowAccount={acctUi.rowAccount}
+            rowAccountOf={acctUi.rowAccountOf}
             modelMapOf={accountModelMapOf}
             onLocateSession={onJumpSession}
             onRestoreSession={onSidebarRestoreSession}

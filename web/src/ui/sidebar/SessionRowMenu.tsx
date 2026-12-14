@@ -11,13 +11,13 @@ export interface RowAccountMenu {
   active: string | null;
   /** 账号 id → 显示名（找不到时返回 id 本身之外的兜底名） */
   labelOf: (id: string) => string;
-  /** 打开该会话的切换账号框；可选账号不到两个时不传（行里也不显示账号名） */
+  /** 打开该会话的切换账号框；没有可切换的账号时不传（行里也不显示账号名） */
   onSwitch?: (s: SessionSummary) => void;
   /** 打开该会话的「交给新会话」框 */
   onHandoff?: (s: SessionSummary) => void;
 }
 
-/** 行标题下小字里的账号部分：一律显示会话所用账号；切换中显示目标 */
+/** 行标题下小字里的账号部分：有换号入口时显示所用账号；切换中显示目标 */
 export function rowAccountText(s: SessionSummary, acct: RowAccountMenu | undefined): string | null {
   if (!acct?.onSwitch) return null;
   if (s.accountSwitching) return `切换中 → ${acct.labelOf(s.accountSwitching.to)}`;

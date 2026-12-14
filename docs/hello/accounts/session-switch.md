@@ -15,6 +15,8 @@ paths:
   - web/src/ui/kit/Select.tsx
   - web/src/ui/flow/StopNotice.tsx
   - web/src/ui/header/SessionHeader.tsx
+  - web/src/ui/sidebar/Sidebar.tsx
+  - web/src/ui/sidebar/SessionRow.tsx
   - web/src/ui/sidebar/SessionRowMenu.tsx
   - web/src/ui/prompt/PromptPanel.tsx
   - web/src/ui/composer/DraftAccountPicker.tsx
@@ -26,7 +28,7 @@ paths:
 
 ## 概要
 
-- [Agy / Pi 主会话账号](engine.md)由 SessionEngines 绑定，模型偏好按引擎和账号读取（server/src/claude/manager.ts:3664、server/src/http.ts:3134）。[草稿选择](../engine/frontend.md)默认 Claude（web/src/app/MainApp.tsx:464）。以下为 Claude 账号流程。
+- [Agy / Pi / Codex 主会话账号](engine.md)由 SessionEngines 绑定，模型偏好按引擎和账号读取（server/src/claude/manager.ts:3664、server/src/http.ts:3134）。[草稿选择](../engine/frontend.md)默认 Claude（web/src/app/MainApp.tsx:464）。以下为 Claude 账号流程。
 
 - 账号模型：只有并行语义。每个会话绑定一个账号 `state.accounts.sessions[sid]`；`Accounts.resolve(sid)` = 绑定账号（存在、目录在、未停用、已登录）否则回落全局默认账号 `active`（新会话默认账号；`default` 不可见时回落第一个已登录未停用账号）。没有切换模式，会话级 pin / once 也取消。`Accounts.bind / unbind / boundAccount` 管绑定。移除 Claude 族账号（含隐藏本机 `default`）时保留会话绑定，让 `SessionSummary.accountMissing` 为 `true`（`account` 保留原 id，`workspaces.ts` sanitize 也不清理已移除账号的绑定）。
 - 新会话默认账号：`Accounts.setDefaultAccount(id)`（原 switchTo）只写 `active`、`setActiveConfigDir`、`notify:'refresh'`，不停任何进程、不打断会话、不整页刷新；已是默认账号什么都不做，停用 / 未登录 / 目录没了抛 400 / 410。
@@ -39,9 +41,12 @@ paths:
 - 模型：给了 `model` → `applyModelToSession` 写 `configs` 并广播 `session.config`（`effort` 经 `clampEffort` 夹取到模型支持档位，没给沿用会话强度，没变不广播）；没给 → `alignConfigToAccount`（纯逻辑 `accountAlign.ts`）：当前模型在目标账号不可用时依次取 `accountConfigs[账号]` → 全局 `defaults` → 第一个可用模型（优先 sonnet）。其余续跑 / 重试 / 重启恢复 / 计划交接经 `sendToRunner` 的 `alignedForSend` 统一对齐。
 - stop 记录：`retryCancel` 重建 `StopInfo` 时保留 `suggest / account / resetsAt`，换号弹框仍能默认选中建议账号。
 - 已删接口 / 类型：`/api/accounts/switch`、`/api/accounts/mode`、`/api/accounts/auto-switch`、`/api/accounts/force-switch`、`/api/sessions/:id/account/unpin`；shared 的 `AccountMode`、`AccountList.mode / autoSwitch`、`SessionSummary.accountPin`、`accountSwitching.mode`；switchLog 与 by-account 的 switch 不再带 `mode` / `auto`。
-- 前端入口统一用 `SwitchAccountDialog`：标题栏账号常显按钮（`SessionHeader` AccountMark；会话 `accountMissing` 时即使单账号也显示）、会话行菜单「切换账号」（直接开框，无子面板；会话行一律显示所用账号）。打开 `accountMissing` 会话时 `useSessionAccount` 每次打开最多自动弹一次 `SwitchAccountDialog`（`from` 为原 id，显示「已移除的账号」）；用户关闭不选时，`Composer` `beforeSend` 在清空输入框前拦下发送并再次弹出该对话框，选完账号绑定后恢复正常。额度提示条不再有「切到 X 继续」，改为「重试 / 切换账号执行 / 整理到新会话执行」下拉 + [立即执行]（见 handoff.md；`StopInfo.suggest` 用于「切换账号执行」的小字与切换框默认选中）。会话模式下列表首项是当前账号（标「当前」），下方选模型 / 思考程度（默认 `memory[账号]` → `defaults` → 首项），按钮 [取消][仅切换][立即执行]：仅切换 = 不带 run；立即执行只在 `stopped`（有 stop 记录且没在执行）时出现，`run:true`；当前账号且模型未改时仅切换置灰。顶部「{fromCaption，默认当前会话} {账号} → {目标}」。账号行用 `AccountAvailRow`（`accountAvail.ts`）：任一额度窗口用尽即「已用尽 · {最晚重置时间}恢复」（如 5h 余 100% 但本周用尽），瓶颈窗口余 <20% 为「偏低」，否则「可用 · 余 N%」，下一行各窗口剩余迷你条；`recommendAccount` 给非当前、可用、瓶颈剩余最多的账号标「推荐」。额度实时：`useLiveQuota(onRefreshQuota)` 打开即强制刷新、之后每 60s 刷新一次（`QUOTA_REFRESH_MS`），已过期窗口不计入。模型 / 思考程度用项目 `Select`（Radix，弹层挂 body，对话框是 kit `Dialog`，Esc 忽略 `defaultPrevented`）。计划审批卡与新会话底栏 `DraftAccountPicker` 用 `pickOnly`（只选账号）；底栏仍由 `useDraftModelMemory` 按账号恢复模型 / 强度（`accountConfigs`、`lastDraftAccount`）。账户菜单不再提供换号、模式与自动换号开关。
+- 侧栏规则：顶层、置顶和嵌套行按各自的 `engine ?? config?.engine ?? 'claude'` 查账号。该引擎未停用账号至少两个，或会话 `accountMissing` 且至少还有一个未停用账号时，显示账号副标题和「切换账号」。正常单账号会话隐藏两者，仍可交接，悬浮卡仍显示账号名。列表未就绪或加载失败时暂不显示行账号和相关菜单。
+- 前端入口统一用 `SwitchAccountDialog`：标题栏账号常显按钮（`SessionHeader` AccountMark；会话 `accountMissing` 时即使单账号也显示）、会话行菜单「切换账号」（直接开框，无子面板；显示条件见侧栏规则）。打开 `accountMissing` 会话时 `useSessionAccount` 每次打开最多自动弹一次 `SwitchAccountDialog`（`from` 为原 id，显示「已移除的账号」）；用户关闭不选时，`Composer` `beforeSend` 在清空输入框前拦下发送并再次弹出该对话框，选完账号绑定后恢复正常。额度提示条不再有「切到 X 继续」，改为「重试 / 切换账号执行 / 整理到新会话执行」下拉 + [立即执行]（见 handoff.md；`StopInfo.suggest` 用于「切换账号执行」的小字与切换框默认选中）。会话模式下列表首项是当前账号（标「当前」），下方选模型 / 思考程度（默认 `memory[账号]` → `defaults` → 首项），按钮 [取消][仅切换][立即执行]：仅切换 = 不带 run；立即执行只在 `stopped`（有 stop 记录且没在执行）时出现，`run:true`；当前账号且模型未改时仅切换置灰。顶部「{fromCaption，默认当前会话} {账号} → {目标}」。账号行用 `AccountAvailRow`（`accountAvail.ts`）：任一额度窗口用尽即「已用尽 · {最晚重置时间}恢复」（如 5h 余 100% 但本周用尽），瓶颈窗口余 <20% 为「偏低」，否则「可用 · 余 N%」，下一行各窗口剩余迷你条；`recommendAccount` 给非当前、可用、瓶颈剩余最多的账号标「推荐」。额度实时：`useLiveQuota(onRefreshQuota)` 打开即强制刷新、之后每 60s 刷新一次（`QUOTA_REFRESH_MS`），已过期窗口不计入。模型 / 思考程度用项目 `Select`（Radix，弹层挂 body，对话框是 kit `Dialog`，Esc 忽略 `defaultPrevented`）。计划审批卡与新会话底栏 `DraftAccountPicker` 用 `pickOnly`（只选账号）；底栏仍由 `useDraftModelMemory` 按账号恢复模型 / 强度（`accountConfigs`、`lastDraftAccount`）。账户菜单不再提供换号、模式与自动换号开关。
 
 ## 踩坑
+
+- 选中 Claude 时，Agy 会话在侧栏或交接框误显示「已移除的账号」，反过来也可能丢失换号入口。原先所有行共用当前引擎的账号数量和混合名称表，同 ID 还会串名。现由 `useEngineAccountLists` 按当前引擎、会话和置顶列表按需加载，`rowAccountOf` 分引擎查表。换号和交接框按目标会话查原账号，加载中不凭空列表判定账号已移除。
 
 - 换账号排空时遇到 `awaitingBackground` 不强制中断后台命令，仍受总超时约束（c442b85）。
 - 前端回落到过期摘要 → `useSessionAccount` 用 `liveSeen` 记住本次订阅收到过切换事件，done / cancelled 后不再读 `accountSwitching` 摘要（c442b85）。

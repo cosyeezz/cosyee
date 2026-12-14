@@ -2,7 +2,7 @@
 // 「交给新会话」框与停止提示条上的交接操作、会话详情的账号轨迹。组件本身不访问后端，都在这里调 api。
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { handoffPrefKey, menuModelLabel, recacheCost, type AccountList, type HandoffPrefs, type PriceTable, type SessionAccountUsageSegment, type SessionConfig, type SessionSummary, type StopInfo, type UsageInfo } from '@cosyee/shared';
-import { engineModels, useEngineAccounts } from './useEngineData';
+import { engineModels, useEngineAccounts, type EngineAccountLists } from './useEngineData';
 import { api, type EngineId } from '../core/api';
 import { entryTitle, claudeUsable } from '../ui/sidebar/accountParts';
 import type { RowAccountMenu } from '../ui/sidebar/SessionRowMenu';
@@ -24,6 +24,8 @@ const FALLBACK_DEFAULTS: SessionConfig = { model: 'sonnet', effort: 'medium' };
 
 export interface UseSessionAccountArgs {
   engine?: EngineId;
+  engineAccounts?: EngineAccountLists;
+  refreshByEngine?: Partial<Record<EngineId, () => void>>;
   claudeAccounts?: AccountList | null;
   refreshAccounts?: () => void;
   engineConfigs?: Record<string, SessionConfig>;
@@ -53,14 +55,27 @@ interface DialogState {
   initial: string | null;
 }
 
-export function useSessionAccount({ engine = 'claude', accounts, claudeAccounts, refreshAccounts, engineConfigs, current, view, running, pricing, model, contextTokens, findSession, models, loadModels, accountConfigs, defaults, config }: UseSessionAccountArgs) {
+function sessionEngine(s: SessionSummary): EngineId {
+  return s.engine ?? s.config?.engine ?? 'claude';
+}
+
+function fromLabel(s: SessionSummary, id: string, accounts?: AccountList | null) {
+  const entry = accounts?.list.find(a => a.id === id);
+  if (entry) return entryTitle(entry);
+  if (accounts || s.accountMissing) return '已移除的账号';
+  return id === 'default' ? '默认账号' : id;
+}
+
+export function useSessionAccount({ engine = 'claude', accounts, engineAccounts, refreshByEngine, claudeAccounts, refreshAccounts = refreshByEngine?.[engine], engineConfigs, current, view, running, pricing, model, contextTokens, findSession, models, loadModels, accountConfigs, defaults, config }: UseSessionAccountArgs) {
   const list = accounts?.list;
   const activeId = list?.find((a) => a.active)?.id ?? null;
-  const labels = useMemo(() => {
-    const entries = engine === 'claude' ? list ?? [] : [...(claudeAccounts?.list ?? []), ...(list ?? [])];
-    return new Map(entries.map((a) => [a.id, entryTitle(a)]));
-  }, [engine, claudeAccounts, list]);
-  const labelOf = useCallback((id: string) => labels.get(id) ?? (!list && id === 'default' ? '默认账号' : '已移除的账号'), [labels, list]);
+  const lists = useMemo<EngineAccountLists>(() => ({
+    claude: claudeAccounts, [engine]: accounts, ...engineAccounts,
+  }), [claudeAccounts, engine, accounts, engineAccounts]);
+  const labelOf = useCallback((id: string) => {
+    const entry = list?.find(a => a.id === id);
+    return entry ? entryTitle(entry) : list ? '已移除的账号' : id === 'default' ? '默认账号' : id;
+  }, [list]);
 
   // 各账号额度：菜单 / 确认框打开时读，30 秒内复用
   const [claudeQuota, setQuota] = useState<Record<string, UsageInfo | null> | null>(null);
@@ -124,21 +139,34 @@ export function useSessionAccount({ engine = 'claude', accounts, claudeAccounts,
   // 交接框：prefs 读到后才渲染（框内默认值只在打开时算一次）
   const [handoff, setHandoff] = useState<{ session: SessionSummary; pref: HandoffPrefs | null; mode: 'run' | 'settings' } | null>(null);
   const openHandoff = useCallback((s: SessionSummary, mode: 'run' | 'settings' = 'run') => {
-    loadQuota(true);
+    if (sessionEngine(s) === 'claude') loadClaudeQuota(true);
     setHandoff({ session: s, pref: null, mode });
     void loadPrefs().then((p) => setHandoff((h) => (h && h.session.id === s.id ? { ...h, pref: p } : h)));
-  }, [loadQuota, loadPrefs]);
-  // 可选账号至少两个才能切换；「交给新会话」只要有账号列表就能用
+  }, [loadClaudeQuota, loadPrefs]);
   const multi = !!list && selectable.length >= 2;
-  const rowAccount = useMemo<RowAccountMenu | undefined>(() => {
-    if (!list) return undefined;
-    return {
-      active: activeId,
-      labelOf,
-      onSwitch: multi ? (s) => openDialog(s, null) : undefined,
-      onHandoff: (s) => openHandoff(s),
-    };
-  }, [list, multi, activeId, labelOf, openDialog, openHandoff]);
+  const rowMenus = useMemo(() => {
+    const menus = new Map<EngineId, { normal: RowAccountMenu; missing: RowAccountMenu }>();
+    for (const eng of Object.keys(lists) as EngineId[]) {
+      const data = lists[eng];
+      if (!data) continue;
+      const labels = new Map(data.list.map(a => [a.id, entryTitle(a)]));
+      const count = data.list.filter(a => !a.disabled).length;
+      const onSwitch = (s: SessionSummary) => openDialog(s, null);
+      const normal: RowAccountMenu = {
+        active: data.list.find(a => a.active)?.id ?? null,
+        labelOf: id => labels.get(id) ?? '已移除的账号',
+        onSwitch: count >= 2 ? onSwitch : undefined,
+        onHandoff: s => openHandoff(s),
+      };
+      menus.set(eng, { normal, missing: count === 1 ? { ...normal, onSwitch } : normal });
+    }
+    return menus;
+  }, [lists, openDialog, openHandoff]);
+  const rowAccountOf = useCallback((s: SessionSummary) => {
+    const menu = rowMenus.get(sessionEngine(s));
+    return s.accountMissing ? menu?.missing : menu?.normal;
+  }, [rowMenus]);
+  const rowAccount = rowMenus.get(engine)?.normal;
 
   // 计划卡「选择账号」：可选账号不含当前会话的账号，一个都不剩就不显示按钮；额度与会话切换框共用同一份数据
   const planAccounts = useMemo<PlanAccountMenu | undefined>(() => {
@@ -306,8 +334,8 @@ export function useSessionAccount({ engine = 'claude', accounts, claudeAccounts,
   // 侧栏也能打开其他引擎会话的换号框，以目标会话为准。
   const dialogEngine = dialog?.session.engine ?? dialog?.session.config?.engine ?? 'claude';
   const foreign = dialogEngine !== 'claude';
-  const otherAccounts = useEngineAccounts(dialogEngine === engine ? 'claude' : dialogEngine);
-  const dialogAccounts = dialogEngine === engine ? accounts : foreign ? otherAccounts.accounts : claudeAccounts;
+  const otherAccounts = useEngineAccounts(dialogEngine === engine || lists[dialogEngine] ? null : dialogEngine);
+  const dialogAccounts = lists[dialogEngine] ?? otherAccounts.accounts;
   const [pick, setPick] = useState<string | null>(null);
   const [source, setSource] = useState<{ engine: EngineId; account: string; models: AccountModelSource }>();
   useEffect(() => {
@@ -327,7 +355,6 @@ export function useSessionAccount({ engine = 'claude', accounts, claudeAccounts,
     const isCurrent = s.id === curId;
     const candidates = dialogAccounts?.list ?? [];
     const from = s.account ?? candidates.find((a) => a.active)?.id ?? null;
-    const fromEntry = candidates.find((a) => a.id === from);
     const pickedSource = source?.engine === dialogEngine && source.account === pick ? source.models : undefined;
     const pref = engineConfigs?.[dialogEngine + ':' + pick] ?? engineConfigs?.[dialogEngine + ':'];
     const ctx = isCurrent ? contextTokens ?? null : null;
@@ -336,7 +363,7 @@ export function useSessionAccount({ engine = 'claude', accounts, claudeAccounts,
     const stopped = !sRunning && (isCurrent ? !!stop && stop.state !== 'retrying' : s.dot === 'error' || s.dot === 'retry');
     dialogNode = (
       <SwitchAccountDialog
-        from={from ? { id: from, label: fromEntry ? entryTitle(fromEntry) : '已移除的账号' } : null}
+        from={from ? { id: from, label: fromLabel(s, from, dialogAccounts) } : null}
         targets={candidates.filter((a) => !a.disabled)
           .sort((a, b) => Number(b.id === from) - Number(a.id === from))
           .map((a) => {
@@ -357,7 +384,7 @@ export function useSessionAccount({ engine = 'claude', accounts, claudeAccounts,
         onNeedModels={foreign ? setPick : loadModels}
         contextTokens={ctx}
         recacheUsd={ctx ? recacheCost(pricing, isCurrent ? model : s.lastModel, ctx) : null}
-        onRefreshQuota={dialogEngine === engine ? refreshQuota : foreign ? otherAccounts.refresh : () => loadClaudeQuota(true)}
+        onRefreshQuota={dialogEngine === engine ? refreshQuota : foreign ? refreshByEngine?.[dialogEngine] ?? otherAccounts.refresh : () => loadClaudeQuota(true)}
         onConfirm={async ({ account, model: m, effort, run }) => {
           await api.switchSessionAccount(s.id, { account, model: m, effort, run });
         }}
@@ -367,8 +394,8 @@ export function useSessionAccount({ engine = 'claude', accounts, claudeAccounts,
   }
 
   const handoffEngine = handoff?.session.engine ?? handoff?.session.config?.engine ?? 'claude';
-  const handoffOther = useEngineAccounts(handoffEngine === engine ? 'claude' : handoffEngine);
-  const handoffAccounts = handoffEngine === engine ? accounts : handoffEngine === 'claude' ? claudeAccounts : handoffOther.accounts;
+  const handoffOther = useEngineAccounts(handoffEngine === engine || lists[handoffEngine] ? null : handoffEngine);
+  const handoffAccounts = lists[handoffEngine] ?? handoffOther.accounts;
   const [sources, setSources] = useState<Record<string, AccountModelSource>>({});
   const requests = useRef(new Map<string, number>());
   const needModels = (account: string) => {
@@ -402,7 +429,7 @@ export function useSessionAccount({ engine = 'claude', accounts, claudeAccounts,
         <HandoffDialog
           key={`${s.id}:${handoff.mode}`}
           mode={handoff.mode}
-          from={{ id: from, label: labelOf(from) }}
+          from={{ id: from, label: fromLabel(s, from, handoffAccounts) }}
           accounts={[...choices]
             .sort((a, b) => Number(b.id === from) - Number(a.id === from))
             .map((a) => {
@@ -416,7 +443,7 @@ export function useSessionAccount({ engine = 'claude', accounts, claudeAccounts,
           defaults={native ? engineConfigs?.[handoffEngine + ':'] ?? config ?? { model: '', effort: 'medium' } : defaults ?? FALLBACK_DEFAULTS}
           onNeedModels={needModels}
           running={sRunning}
-          onRefreshQuota={refreshQuota}
+          onRefreshQuota={handoffEngine === engine ? refreshQuota : native ? refreshByEngine?.[handoffEngine] ?? handoffOther.refresh : () => loadClaudeQuota(true)}
           onConfirm={async (r) => {
             if (settings) await api.saveHandoffPref(from, r, handoffEngine);
             else await api.handoffSession(s.id, r);
@@ -431,5 +458,5 @@ export function useSessionAccount({ engine = 'claude', accounts, claudeAccounts,
   // 账号列表还没拉到（例如新会话刚切换引擎）：手机端合并选择器据此给账号段占位，不让面板忽高忽低
   const draftAccountsLoading = !list;
 
-  return { rowAccount, planAccounts, draftAccounts, draftAccountsLoading, headerMark, notice, stopHandoff, onHandoff, openDialog, trail: trailNode, dialog: dialogNode, handoffDialog: handoffNode };
+  return { rowAccount, rowAccountOf, planAccounts, draftAccounts, draftAccountsLoading, headerMark, notice, stopHandoff, onHandoff, openDialog, trail: trailNode, dialog: dialogNode, handoffDialog: handoffNode };
 }

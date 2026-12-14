@@ -1,4 +1,4 @@
-- 会话账号、换号 → session-switch.md
+- 会话账号、跨引擎侧栏、换号 → session-switch.md
 - agy/pi/codex 账号模型 → engine.md
 - 额度接口 → quota.md
 - 交接 → handoff.md

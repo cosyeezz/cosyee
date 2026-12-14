@@ -57,6 +57,7 @@ export interface SidebarProps {
   onDeleteSession: (s: SessionSummary) => void;
   /** 会话行「切换账号」子菜单与行上账号名；不传则没有 */
   rowAccount?: RowAccountMenu;
+  rowAccountOf?: (s: SessionSummary) => RowAccountMenu | undefined;
   /** 账号 id → 生效的模型映射：会话悬浮卡片在映射账号上显示映射后的真实模型 */
   modelMapOf?: (accountId: string) => ApiModelMap | null;
   /** 会话行菜单「定位执行会话 / 定位计划来源」 */
@@ -91,6 +92,7 @@ export const Sidebar = memo(function Sidebar({
   onTogglePin,
   onDeleteSession,
   rowAccount,
+  rowAccountOf,
   modelMapOf,
   onLocateSession,
   onRestoreSession,
@@ -207,7 +209,7 @@ export const Sidebar = memo(function Sidebar({
     return parts.some((r) => r === null) ? null : { related: parts.reduce((n, r) => n + r!.related, 0) };
   });
 
-  const rowProps = { now, onSelect: selectSession, onTogglePin, onDelete: onDeleteSession, onPreviewDelete, account: rowAccount, onLocate: onLocateSession };
+  const rowProps = { now, onSelect: selectSession, onTogglePin, onDelete: onDeleteSession, onPreviewDelete, onLocate: onLocateSession };
   /** 一行会话 + 展开时收在它下面的原会话链；置顶区传 workspaceLabel */
   const renderNest = ({ session: x, origins }: OriginNest, workspaceLabel?: string) => {
     const showOrigins = origins.length > 0 && originsOpen.includes(x.id);
@@ -215,6 +217,7 @@ export const Sidebar = memo(function Sidebar({
       <Fragment key={x.id}>
         <SessionRow
           session={x}
+          account={rowAccountOf ? rowAccountOf(x) : rowAccount}
           active={x.id === activeId}
           workspaceLabel={workspaceLabel}
           originCount={origins.length}
@@ -229,6 +232,7 @@ export const Sidebar = memo(function Sidebar({
               <SessionRow
                 key={o.id}
                 session={o}
+                account={rowAccountOf ? rowAccountOf(o) : rowAccount}
                 active={o.id === activeId}
                 workspaceLabel={workspaceLabel === undefined ? undefined : workspaceName(o.cwd, workspaces)}
                 nested

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { AccountList, CliModel, Effort } from '@cosyee/shared';
+import type { AccountList, CliModel, Effort, SessionSummary } from '@cosyee/shared';
 import { api, type EngineId, type EngineInfo } from '../core/api';
 
 const levels: Effort[] = ['low', 'medium', 'high', 'xhigh'];
@@ -12,25 +12,52 @@ export function engineModels(info?: Pick<EngineInfo, 'models'>): CliModel[] {
   }));
 }
 
-export function useEngineAccounts(engine: EngineId, version = 0) {
+async function loadEngineAccounts(engine: Exclude<EngineId, 'claude'>): Promise<AccountList> {
+  const { list } = await (engine === 'agy' ? api.agyAccounts() : engine === 'codex' ? api.codexAccounts() : api.piAccounts());
+  return {
+    list: list.map((a) => ({
+      id: a.id, label: a.label, name: a.label || a.email || ('providerName' in a ? a.providerName : a.id),
+      active: a.active, disabled: a.disabled, loggedIn: !!a.loggedIn, plan: a.plan, isDefault: false,
+    })),
+    login: null,
+  };
+}
+
+export function useEngineAccounts(engine: EngineId | null, version = 0) {
   const [data, setData] = useState<{ engine: EngineId; accounts: AccountList }>();
   const [tick, setTick] = useState(0);
   const refresh = useCallback(() => setTick((n) => n + 1), []);
   useEffect(() => {
-    if (engine === 'claude') return;
+    if (!engine || engine === 'claude') return;
     let alive = true;
-    const request = engine === 'agy' ? api.agyAccounts() : engine === 'codex' ? api.codexAccounts() : api.piAccounts();
-    request.then(({ list }) => {
-      if (!alive) return;
-      const entries = list.map((a) => ({
-        id: a.id, label: a.label, name: a.label || a.email || ('providerName' in a ? a.providerName : a.id),
-        active: a.active, disabled: a.disabled, loggedIn: !!a.loggedIn, plan: a.plan, isDefault: false,
-      }));
-      setData({ engine, accounts: { list: entries, login: null } });
+    loadEngineAccounts(engine).then((accounts) => {
+      if (alive) setData({ engine, accounts });
     }).catch(() => { if (alive) setData(undefined); });
     return () => { alive = false; };
   }, [engine, version, tick]);
   return { accounts: data?.engine === engine ? data.accounts : null, refresh };
+}
+
+export type EngineAccountLists = Partial<Record<EngineId, AccountList | null>>;
+
+export function useEngineAccountLists(engine: EngineId, version: number, claude: AccountList | null, sessions: SessionSummary[], pins: SessionSummary[]) {
+  const needed = useMemo(() => {
+    const ids = new Set<EngineId>([engine]);
+    for (const rows of [sessions, pins]) {
+      for (const s of rows) ids.add(s.engine ?? s.config?.engine ?? 'claude');
+    }
+    return ids;
+  }, [engine, sessions, pins]);
+  const agy = useEngineAccounts(needed.has('agy') ? 'agy' : null, version);
+  const codex = useEngineAccounts(needed.has('codex') ? 'codex' : null, version);
+  const pi = useEngineAccounts(needed.has('pi') ? 'pi' : null, version);
+  const engineAccounts = useMemo<EngineAccountLists>(() => ({
+    claude, agy: agy.accounts, codex: codex.accounts, pi: pi.accounts,
+  }), [claude, agy.accounts, codex.accounts, pi.accounts]);
+  const refreshByEngine = useMemo(() => ({
+    agy: agy.refresh, codex: codex.refresh, pi: pi.refresh,
+  }), [agy.refresh, codex.refresh, pi.refresh]);
+  return { engineAccounts, refreshByEngine };
 }
 
 export function useEngineData(engine: EngineId, account: string | null, version: number) {

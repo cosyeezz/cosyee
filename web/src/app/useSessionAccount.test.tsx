@@ -3,7 +3,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type { AccountList, PriceTable, SessionSummary, StopInfo } from '@cosyee/shared';
-import { useEngineData } from './useEngineData';
+import { rowAccountText } from '../ui/sidebar/SessionRowMenu';
+import { useEngineAccountLists, useEngineData } from './useEngineData';
 import { useSessionAccount, type UseSessionAccountArgs } from './useSessionAccount';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -44,6 +45,7 @@ function Harness(props: UseSessionAccountArgs) {
     <div>
       {res.headerMark && <span data-testid="header-mark">{res.headerMark.label}</span>}
       {res.dialog}
+      {res.handoffDialog}
     </div>
   );
 }
@@ -237,4 +239,79 @@ describe('useSessionAccount: accountMissing 自动弹框与拦截重开', () => 
     expect(dlg!.textContent).toContain('已移除的账号');
     expect(host!.querySelector('[data-testid="header-mark"]')?.textContent).toBe('已移除的账号');
   });
+});
+
+describe('侧栏按会话引擎解析账号', () => {
+  const agy = sampleSession({ id: 'agy', engine: 'agy', account: 'shared' });
+  const pool = sampleAccounts([{ id: 'shared', name: 'Agy Main' }, { id: 'other', name: 'Agy Backup' }]);
+  function setup(target: AccountList | null, single = false) {
+    const accounts = sampleAccounts([{ id: 'shared', name: 'Claude Main' }, ...(single ? [] : [{ id: 'gone', name: 'Claude Backup' }])]);
+    render({
+      accounts, engineAccounts: { claude: accounts, agy: target },
+      current: sampleSession({ account: 'shared' }), view: null, running: false,
+      pricing: emptyPricing, findSession: () => undefined,
+    });
+    return latestApi!.rowAccountOf(agy);
+  }
+
+  it.each([false, true])('Claude 单账号=%s 时 Agy 多账号可换号且同 ID 不串名', async (single) => {
+    const menu = setup(pool, single);
+    expect(rowAccountText(agy, menu)).toBe('Agy Main');
+    expect(rowAccountText({ ...agy, accountSwitching: { to: 'other', since: 1 } }, menu)).toBe('切换中 → Agy Backup');
+    act(() => menu!.onSwitch!(agy));
+    await flush();
+    expect(document.querySelector('.cz-swacct__from')?.textContent).toBe('Agy Main');
+    expect(document.body.textContent).toContain('Agy Backup');
+    expect(document.body.textContent).not.toContain('已移除的账号');
+  });
+
+  it('单账号隐藏副标题和换号，悬浮卡与交接仍显示 Agy 名称', async () => {
+    const menu = setup({ ...pool, list: pool.list.slice(0, 1) });
+    expect(rowAccountText(agy, menu)).toBeNull();
+    expect(menu?.onSwitch).toBeUndefined();
+    expect(menu?.labelOf('shared')).toBe('Agy Main');
+    act(() => menu!.onHandoff!(agy));
+    await flush();
+    expect(document.querySelector('.cz-handoff__from-name')?.textContent).toBe('Agy Main');
+    expect(document.body.textContent).not.toContain('已移除的账号');
+  });
+
+  it('列表未就绪不显示行账号，换号框等待加载时显示原 ID', () => {
+    expect(setup(null)).toBeUndefined();
+    act(() => latestApi!.openDialog(agy, null));
+    expect(document.querySelector('.cz-swacct__from')?.textContent).toBe('shared');
+    expect(document.body.textContent).not.toContain('已移除的账号');
+  });
+
+  it('原账号已移除且只剩一个未停用账号仍可切换', () => {
+    setup({ ...pool, list: [pool.list[0], { ...pool.list[1], disabled: true }] });
+    const missing = { ...agy, account: 'gone', accountMissing: true };
+    const menu = latestApi!.rowAccountOf(missing);
+    expect(rowAccountText(missing, menu)).toBe('已移除的账号');
+    expect(menu?.onSwitch).toBeDefined();
+  });
+});
+
+it('当前引擎与侧栏共用请求，置顶账号加载失败不影响其他引擎，版本变化时刷新', async () => {
+  const fetcher = vi.fn(async (url: string) => {
+    if (url.includes('agy-accounts')) return Response.json({ list: [{ id: 'a', email: 'Agy', active: true }] });
+    return new Response(null, { status: 500 });
+  });
+  vi.stubGlobal('fetch', fetcher);
+  function Lists({ version }: { version: number }) {
+    const { engineAccounts } = useEngineAccountLists('agy', version, null,
+      [sampleSession({ engine: 'agy' })],
+      [sampleSession({ config: { engine: 'pi', model: '', effort: 'medium' } })]);
+    return <span>{engineAccounts.agy?.list[0].name}/{String(engineAccounts.pi)}</span>;
+  }
+  host = document.createElement('div');
+  root = createRoot(host);
+  for (const version of [1, 2]) {
+    act(() => root!.render(<Lists version={version} />));
+    await flush();
+    expect(host.textContent).toBe('Agy/null');
+    expect(fetcher).toHaveBeenCalledTimes(version * 2);
+    expect(fetcher.mock.calls.filter(([url]) => url.includes('agy-accounts'))).toHaveLength(version);
+    expect(fetcher.mock.calls.filter(([url]) => url.includes('pi-accounts'))).toHaveLength(version);
+  }
 });
