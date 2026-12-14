@@ -174,18 +174,21 @@ export function BrowserPanel({ mode = 'panel', onClose, onPick, focus, link, onP
     },
     [say],
   );
-  const showChrome = useCallback((targetId?: string) => void act(() => api.browserDisplay(profile, 'front', targetId)), [act, profile]);
-  const hideChrome = useCallback(() => void act(() => api.browserDisplay(profile, 'hide')), [act, profile]);
+  const showChrome = useCallback(
+    (targetId?: string) => void act(async () => { await api.browserDisplay(profile, 'front', targetId); loadStatus(); }),
+    [act, profile, loadStatus],
+  );
+  const hideChrome = useCallback(
+    () => void act(async () => { await api.browserDisplay(profile, 'hide'); loadStatus(); }),
+    [act, profile, loadStatus],
+  );
 
-  // 本机：窄栏打开（或换了身份）就把这个身份的 Chrome 调到前台；关掉窄栏 / 换走时收回后台（进程和登录都留着）
+  // 本机：窄栏打开（或切换身份）时将当前身份的 Chrome 调到前台；已调出的其他身份窗口保持显示以支持多账号并排操作，仅在手动点「收起」时隐藏
   const stripReady = strip && installed && !!profileStatus;
   useEffect(() => {
     if (!stripReady) return;
-    api.browserDisplay(profile, 'front').catch((e: unknown) => say(msg(e), true));
-    return () => {
-      api.browserDisplay(profile, 'hide').catch(() => {});
-    };
-  }, [stripReady, profile, say]);
+    api.browserDisplay(profile, 'front').then(loadStatus, (e: unknown) => say(msg(e), true));
+  }, [stripReady, profile, loadStatus, say]);
 
   // 顶栏地球按钮再按一次：本机在后台 → 调到前台，已在前台 → 关窄栏（卸载时收回后台）；远程直接关闭
   const seenSeq = useRef(toggleSeq);
@@ -353,6 +356,7 @@ export function BrowserPanel({ mode = 'panel', onClose, onPick, focus, link, onP
       <ProfileMenu
         profiles={status.profiles}
         current={profile}
+        nativeWindow={strip}
         onSelect={setProfile}
         onCreated={onCreated}
         onChanged={loadStatus}

@@ -13,6 +13,8 @@ export interface ProfileMenuProps {
   profiles: BrowserProfileStatus[];
   current: string;
   disabled?: boolean;
+  /** 本机原生 Chrome 窗口模式：允许按身份单独调出或收起窗口，支持多身份并排显示 */
+  nativeWindow?: boolean;
   onSelect: (id: string) => void;
   /** 新建成功：放进列表并切过去 */
   onCreated: (profile: BrowserProfileStatus) => void;
@@ -21,7 +23,7 @@ export interface ProfileMenuProps {
   onError: (message: string) => void;
 }
 
-export function ProfileMenu({ profiles, current, disabled, onSelect, onCreated, onChanged, onError }: ProfileMenuProps) {
+export function ProfileMenu({ profiles, current, disabled, nativeWindow, onSelect, onCreated, onChanged, onError }: ProfileMenuProps) {
   const [open, setOpen] = useState(false);
   /** 正在改名的身份（'new' = 新建） */
   const [edit, setEdit] = useState<{ id: string; value: string } | null>(null);
@@ -139,6 +141,7 @@ export function ProfileMenu({ profiles, current, disabled, onSelect, onCreated, 
               );
             }
             const isDefault = p.id === DEFAULT_ID;
+            const isFront = p.display === 'front';
             return (
               <div key={p.id} className={`cz-brp__row${on ? ' is-on' : ''}`}>
                 <button
@@ -146,7 +149,11 @@ export function ProfileMenu({ profiles, current, disabled, onSelect, onCreated, 
                   role="menuitemradio"
                   aria-checked={on}
                   className="cz-brp__pick"
-                  title={p.running ? `运行中${p.url && p.url !== 'about:blank' ? ` · ${p.url}` : ''}` : '未运行（切换过去会自动启动）'}
+                  title={
+                    p.running
+                      ? `${isFront ? '窗口已显示在前台' : '后台运行中'}${p.url && p.url !== 'about:blank' ? ` · ${p.url}` : ''}`
+                      : '未运行（切换过去会自动启动）'
+                  }
                   onClick={() => {
                     if (!on) onSelect(p.id);
                     close();
@@ -158,6 +165,18 @@ export function ProfileMenu({ profiles, current, disabled, onSelect, onCreated, 
                   {on && <Icon name="check" size={13} />}
                 </button>
                 <span className="cz-brp__acts">
+                  {nativeWindow && (
+                    <button
+                      type="button"
+                      className="cz-brp__ib"
+                      title={isFront ? '收起窗口（转到后台运行）' : '显示窗口（可与其他身份并排查看）'}
+                      aria-label={`${isFront ? '收起' : '显示'}「${p.name}」窗口`}
+                      disabled={busy}
+                      onClick={() => void act(() => api.browserDisplay(p.id, isFront ? 'hide' : 'front'))}
+                    >
+                      <Icon name={isFront ? 'window-restore' : 'maximize'} size={12} />
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="cz-brp__ib"

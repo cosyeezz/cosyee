@@ -88,7 +88,7 @@ export function BrowserStrip({ profile, tab, tabs, sessionId, onError, state, di
             </button>
           </>
         )}
-        <button type="button" className="cz-br__btn" title="关闭（Chrome 转到后台继续运行，登录状态保留）" aria-label="关闭浏览器栏" onClick={onClose}>
+        <button type="button" className="cz-br__btn" title="关闭浏览器栏（已显示的 Chrome 窗口与登录状态继续保留）" aria-label="关闭浏览器栏" onClick={onClose}>
           <Icon name="close" size={15} />
         </button>
       </div>
