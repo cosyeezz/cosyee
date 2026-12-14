@@ -153,54 +153,59 @@
 
 /* 已固定片段：逐行排列，点主体复制，铅笔改名、× 取消 */
 .cz-memo-note { display: flex; flex-direction: column; min-width: 0; }
-.cz-memo-note[data-pins-first] .cz-vault-pins { order: -1; margin: 0 0 12px; }
-.cz-vault-pins {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  grid-auto-rows: max-content;
-  overflow-y: auto;
-  scrollbar-width: thin;
-  margin-top: 12px;
+.cz-memo-note[data-pins-first] .cz-vault-pins { order: -1; margin: 0 0 20px; }
+.cz-vault-pins { margin-top: 20px; overflow-y: auto; scrollbar-width: thin; }
+.vh-section .cz-vault-pins > h3 { align-items: center; gap: 6px; }
+.cz-vault-pins__rows {
+  padding: 4px;
+  border-radius: var(--r-md);
+  background: color-mix(in srgb, var(--text) 3%, transparent);
+  box-shadow: inset 0 0 0 1px var(--vh-hair);
 }
-.cz-vault-pins__label { padding: 4px 8px; font-size: var(--fs-2xs); color: var(--text-3); }
 .cz-vault-pins__hint { margin: var(--sp-2) 0 0; font-size: var(--fs-2xs); color: var(--text-3); }
 .cz-vault-pin {
   display: flex;
   align-items: center;
-  min-width: 0;
-  height: 34px;
-  box-shadow: inset 0 -1px var(--vh-hair, var(--border));
+  gap: 2px;
+  height: 40px;
+  padding-right: 6px;
+  border-radius: var(--r-sm);
 }
 .cz-vault-pin:is(:hover, :focus-within) { background: var(--bg-hover); }
-.cz-vault-pin__copy,
-.cz-vault-pin__act {
-  display: inline-flex;
-  align-items: center;
+.cz-vault-pin__copy {
+  display: flex;
+  flex: 1;
+  min-width: 0;
   height: 100%;
+  align-items: center;
+  gap: 10px;
+  padding: 0 10px;
   border: 0;
+  border-radius: inherit;
   background: transparent;
-  color: var(--text-2);
+  color: var(--text-3);
   font: inherit;
-  font-size: var(--fs-xs);
   cursor: pointer;
-  transition: color var(--dur-fast) var(--ease-out), background var(--dur-fast) var(--ease-out);
 }
-.cz-vault-pin__copy { flex: 1; gap: 9px; min-width: 0; padding: 0 8px; text-align: left; }
-.cz-vault-pin__act { flex: 0 0 32px; justify-content: center; color: var(--text-3); }
-.cz-vault-pin__copy:hover, .cz-vault-pin__act:hover { color: var(--text); background: var(--bg-hover); }
+.cz-vault-pin__copy > :first-child { flex: none; }
+.cz-vault-pin__copy:is(:hover, :focus-visible) { color: var(--accent); }
+.cz-vault-pin__text { color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cz-vault-pin__act:last-child:hover { color: var(--danger); }
+@media (hover: hover) and (pointer: fine) {
+  .cz-vault-pin:not(:hover, :focus-within) .cz-vault-pin__act { opacity: 0; }
+}
 .cz-vault-pin__copy:focus-visible, .cz-vault-pin__act:focus-visible { outline: 2px solid var(--focus-fill, var(--accent)); outline-offset: -2px; }
-.cz-vault-pin__text { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .cz-vault-pins__input {
+  display: block;
   box-sizing: border-box;
   width: 100%;
-  height: 34px;
-  padding: 0 var(--sp-2);
+  height: 40px;
+  padding: 0 10px;
   border: 1px solid var(--field-focus-border, var(--border-strong));
-  border-radius: var(--r-pill);
+  border-radius: var(--r-sm);
   background: var(--bg-input);
   color: var(--text);
   font: inherit;
-  font-size: var(--fs-xs);
   outline: none;
 }
 
