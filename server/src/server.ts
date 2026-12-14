@@ -251,6 +251,14 @@ function readVersion(): string {
   }
 }
 
+function findExtDist(): string | null {
+  // 工具箱「Chrome 扩展」的安装源：包内 chrome-extension/（bundle.mjs 复制）；源码运行：chrome-extension/dist
+  for (const dir of [path.join(HERE, 'chrome-extension'), path.resolve(SERVER_ROOT, '..', 'chrome-extension', 'dist')]) {
+    if (fs.existsSync(path.join(dir, 'manifest.json'))) return dir;
+  }
+  return null;
+}
+
 function findWebDist(): string | null {
   // 独立服务端包（server/scripts/bundle.mjs）：server.mjs 同目录下的 web/；源码运行：仓库里的 web/dist
   for (const dir of [path.join(HERE, 'web'), path.resolve(SERVER_ROOT, '..', 'web', 'dist')]) {
@@ -1939,6 +1947,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     twoFa,
     vault,
     tabs,
+    tabsExt: { src: findExtDist(), dir: path.join(dataHome(), 'chrome-extension') },
     vaultAi,
     httpsUrl: opts.httpsUrl,
     tailnetDns: opts.tailnetDns,

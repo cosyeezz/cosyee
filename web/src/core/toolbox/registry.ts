@@ -23,6 +23,7 @@ export const TOOL_DEFS: readonly ToolDef[] = [
   { id: 'address', name: '测试地址', iconName: 'address' },
   { id: 'tasks', name: '定时任务', iconName: 'schedule' },
   { id: 'login', name: '登录态', iconName: 'key' },
+  { id: 'chromeext', name: 'Chrome 扩展', iconName: 'puzzle' },
 ];
 
 export const TOOL_DEF_BY_ID: ReadonlyMap<ToolboxToolId, ToolDef> = new Map(

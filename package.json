@@ -20,7 +20,7 @@
     "build:desktop": "npm run build -w web && npm run build -w desktop",
     "start:desktop": "npm run start -w desktop",
     "pack:desktop": "npm run build -w web && npm run pack:win -w desktop",
-    "pack:server": "npm run build -w web && npm run bundle -w server",
+    "pack:server": "npm run build -w web && npm run build -w chrome-extension && npm run bundle -w server",
     "dev:client": "npm run dev -w client",
     "build:client": "npm run build -w client"
   },

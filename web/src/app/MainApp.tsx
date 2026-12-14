@@ -113,6 +113,7 @@ const AddressPanel = lazyRetry(() => import('../ui/address/AddressPanel'), 'addr
 const VaultPanel = lazyRetry(() => import('../ui/vault/memo/VaultPanel').then((m) => ({ default: m.VaultPanel })), 'vault-panel');
 const TasksPanel = lazyRetry(() => import('../ui/tasks/TasksPanel'), 'tasks-panel');
 const LoginPanel = lazyRetry(() => import('../ui/login/LoginPanel'), 'login-panel');
+const ChromeExtPanel = lazyRetry(() => import('../ui/chromeext/ChromeExtPanel'), 'chromeext-panel');
 const DesignSystemPanel = lazyRetry(() => import('../ui/designSystem/DesignSystemPanel'), 'design-system-panel');
 import type { EntityTarget } from '../ui/preview/EntityPreview';
 const EntityPreview = lazyRetry(() => import('../ui/preview/EntityPreview').then((m) => ({ default: m.EntityPreview })), 'entity-preview');
@@ -656,6 +657,8 @@ export function MainApp() {
   const [loginOpen, setLoginOpen] = useState(false);
   const [loginLoaded, setLoginLoaded] = useState(false);
   const [loginTarget, setLoginTarget] = useState<{ id?: string; seq: number }>({ seq: 0 });
+  const [chromeExtOpen, setChromeExtOpen] = useState(false);
+  const [chromeExtLoaded, setChromeExtLoaded] = useState(false);
   const closeOtherPanels = useCallback((except: Exclude<ToolboxToolId, 'browser'>) => {
     setToolboxOpen(false);
     if (except !== 'twofa') setTwoFaOpen(false);
@@ -665,6 +668,7 @@ export function MainApp() {
     if (except !== 'vault') setVaultOpen(false);
     if (except !== 'tasks') setTasksOpen(false);
     if (except !== 'login') setLoginOpen(false);
+    if (except !== 'chromeext') setChromeExtOpen(false);
     if (except !== 'tailnet') setTailnetOpen(false);
     if (except !== 'collab') setCollabOpen(false);
     if (except !== 'speech') setSpeechUsageOpen(false);
@@ -684,6 +688,16 @@ export function MainApp() {
     if (loginOpen) closeLogin();
     else openLogin();
   }, [loginOpen, closeLogin, openLogin]);
+  const openChromeExt = useCallback(() => {
+    closeOtherPanels('chromeext');
+    setChromeExtLoaded(true);
+    setChromeExtOpen(true);
+  }, [closeOtherPanels]);
+  const closeChromeExt = useCallback(() => setChromeExtOpen(false), []);
+  const toggleChromeExt = useCallback(() => {
+    if (chromeExtOpen) closeChromeExt();
+    else openChromeExt();
+  }, [chromeExtOpen, closeChromeExt, openChromeExt]);
   const openLoginUrl = useCallback((url: string, profile: string) => {
     if (openInPanel(url, profile)) closeLogin();
   }, [closeLogin]);
@@ -922,9 +936,11 @@ export function MainApp() {
         toggleTasks();
       } else if (id === 'login') {
         toggleLogin();
+      } else if (id === 'chromeext') {
+        toggleChromeExt();
       }
     },
-    [toggleTwoFa, toggleCheckin, toggleTailnet, toggleSpeechUsage, toggleFiles, toggleDesign, toggleCollab, toggleAndroid, toggleMail, toggleAddress, toggleVault, toggleTasks, toggleLogin],
+    [toggleTwoFa, toggleCheckin, toggleTailnet, toggleSpeechUsage, toggleFiles, toggleDesign, toggleCollab, toggleAndroid, toggleMail, toggleAddress, toggleVault, toggleTasks, toggleLogin, toggleChromeExt],
   );
 
   // 启动空闲后静默拉一次签到缓存状态，用于顶栏 / 工具箱上的未签警告点（不占首屏关键路径）
@@ -970,9 +986,9 @@ export function MainApp() {
   }, [serverAnchor]);
   useEffect(() => {
     if (toolboxOpen || twoFaOpen || checkinOpen || tailnetOpen || collabOpen ||
-        filesOpen || designOpen || androidOpen || speechUsageOpen || mailOpen || addressOpen || vaultOpen || tasksOpen || loginOpen) closeServers();
+        filesOpen || designOpen || androidOpen || speechUsageOpen || mailOpen || addressOpen || vaultOpen || tasksOpen || loginOpen || chromeExtOpen) closeServers();
   }, [toolboxOpen, twoFaOpen, checkinOpen, tailnetOpen, collabOpen, filesOpen,
-      designOpen, androidOpen, speechUsageOpen, mailOpen, addressOpen, vaultOpen, tasksOpen, loginOpen, closeServers]);
+      designOpen, androidOpen, speechUsageOpen, mailOpen, addressOpen, vaultOpen, tasksOpen, loginOpen, chromeExtOpen, closeServers]);
   const [hasTitlebar, setHasTitlebar] = useState(() => hasCosyeeTitlebar());
   // 工作台 / 管家：标题栏（或浏览器顶栏）派发 cosyee:mode，这里统一切换并回报 cosyee:mode-state
   const [mode, setMode] = useState<AppMode>(readMode);
@@ -1095,6 +1111,7 @@ export function MainApp() {
       vault: vaultOpen,
       tasks: tasksOpen,
       login: loginOpen,
+      chromeext: chromeExtOpen,
     },
     checkinDot,
     speechDot: speechUsageDot,
@@ -3869,6 +3886,20 @@ export function MainApp() {
                   <Icon name="key" size={18} />
                 </button>
               ),
+              chromeext: (
+                <button
+                  key="chromeext"
+                  type="button"
+                  className="cz-shell__expand"
+                  onClick={toggleChromeExt}
+                  title="Chrome 扩展"
+                  aria-label="Chrome 扩展"
+                  aria-haspopup="dialog"
+                  aria-pressed={chromeExtOpen}
+                >
+                  <Icon name="puzzle" size={18} />
+                </button>
+              ),
           };
           return (
             <>
@@ -4110,7 +4141,7 @@ export function MainApp() {
           speechDot={speechUsageDot}
           onSelectTool={handleSelectToolboxTool}
           checkinDot={checkinDot}
-          activeTool={vaultOpen ? 'vault' : tasksOpen ? 'tasks' : loginOpen ? 'login' : addressOpen ? 'address' : mailShown ? 'mail' : androidOpen ? 'android' : collabOpen ? 'collab' : designOpen ? 'design' : filesOpen ? 'files' : speechUsageOpen ? 'speech' : tailnetOpen ? 'tailnet' : checkinOpen ? 'checkin' : twoFaOpen ? 'twofa' : browserShown ? 'browser' : null}
+          activeTool={vaultOpen ? 'vault' : tasksOpen ? 'tasks' : loginOpen ? 'login' : chromeExtOpen ? 'chromeext' : addressOpen ? 'address' : mailShown ? 'mail' : androidOpen ? 'android' : collabOpen ? 'collab' : designOpen ? 'design' : filesOpen ? 'files' : speechUsageOpen ? 'speech' : tailnetOpen ? 'tailnet' : checkinOpen ? 'checkin' : twoFaOpen ? 'twofa' : browserShown ? 'browser' : null}
         />
       )}
       {twoFaLoaded && (
@@ -4188,6 +4219,11 @@ export function MainApp() {
       {loginLoaded && (
         <Suspense fallback={null}>
           <LoginPanel key={loginTarget.seq} open={loginOpen} onClose={closeLogin} initialId={loginTarget.id} onOpenUrl={openLoginUrl} />
+        </Suspense>
+      )}
+      {chromeExtLoaded && (
+        <Suspense fallback={null}>
+          <ChromeExtPanel open={chromeExtOpen} onClose={closeChromeExt} />
         </Suspense>
       )}
       {designLoaded && (

@@ -3,6 +3,7 @@
 //     server.mjs    后端单文件 bundle（入口 src/index.ts，ws 等依赖都打进去）
 //     win.ps1       Windows 选择窗口脚本（picker/win.ts 在 bundle 同目录找它）
 //     web/          前端静态文件（需先 npm run build -w web）
+//     chrome-extension/  Chrome 扩展构建产物（工具箱一键装到 ~/.cosyee/chrome-extension）
 //     start.cmd     Windows 启动脚本（默认 Tailscale 模式）
 //     start.sh      macOS / Linux 启动脚本
 //     README.txt
@@ -60,6 +61,10 @@ if (fs.existsSync(growth)) fs.cpSync(growth, path.join(out, 'skill-assets', 'gro
 const upstream = path.join(serverRoot, 'src', 'evolve', 'upstream');
 if (fs.existsSync(upstream)) fs.cpSync(upstream, path.join(out, 'skill-assets', 'upstream'), { recursive: true });
 fs.cpSync(webDist, path.join(out, 'web'), { recursive: true });
+// 工具箱「Chrome 扩展」的安装源：只复制构建产物 dist/（私钥 key.pem 在包目录根，绝不能带上）
+const extDist = path.join(repo, 'chrome-extension', 'dist');
+if (fs.existsSync(path.join(extDist, 'manifest.json'))) fs.cpSync(extDist, path.join(out, 'chrome-extension'), { recursive: true });
+else console.warn('缺少 chrome-extension/dist：包里不带 Chrome 扩展（先运行 npm run build -w chrome-extension）');
 
 // .cmd 用 CRLF；chcp 65001 让中文提示不乱码
 const cmd = [

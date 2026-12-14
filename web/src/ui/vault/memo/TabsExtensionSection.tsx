@@ -35,7 +35,10 @@ const THRESHOLD_OPTIONS = [
   { value: 'off', label: '不自动归档' },
 ];
 
-const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+const errText = (e: unknown) => {
+  const msg = e instanceof Error ? e.message : String(e);
+  return /VAULT_DISABLED/.test(msg) ? '保险箱还没启用，先在工具箱「保险箱」里启用' : msg;
+};
 
 function seenText(at: number | null, now: number): string {
   if (at == null) return '还没连上';
@@ -68,9 +71,11 @@ const fmtCountdown = (ms: number) => {
 export interface TabsExtensionSectionProps {
   client?: TabsWebClient;
   onToast: (msg: string) => void;
+  /** 区块标题；null 时不渲染标题（工具箱「Chrome 扩展」面板里由外层步骤标题代替） */
+  title?: string | null;
 }
 
-export function TabsExtensionSection({ client = defaultTabsClient, onToast }: TabsExtensionSectionProps) {
+export function TabsExtensionSection({ client = defaultTabsClient, onToast, title = 'Chrome 扩展' }: TabsExtensionSectionProps) {
   const [profiles, setProfiles] = useState<TabsProfile[] | null>(null);
   const [loadErr, setLoadErr] = useState<string | null>(null);
   const [code, setCode] = useState<TabsPairCodeResponse | null>(null);
@@ -158,10 +163,12 @@ export function TabsExtensionSection({ client = defaultTabsClient, onToast }: Ta
   };
 
   return (
-    <section className="cz-vault-settings__group" aria-labelledby="vault-set-tabs">
-      <h3 id="vault-set-tabs" className="cz-vault-settings__group-title">
-        Chrome 扩展
-      </h3>
+    <section className="cz-vault-settings__group" aria-labelledby={title === null ? undefined : 'vault-set-tabs'}>
+      {title !== null && (
+        <h3 id="vault-set-tabs" className="cz-vault-settings__group-title">
+          {title}
+        </h3>
+      )}
       <p className="cz-vault-settings__desc">
         扩展会把闲置标签归档到这里、整理书签栏。它只能存取标签归档，读不到保险箱里的其他内容；每个 Chrome 用户默认只看到自己的归档。
       </p>

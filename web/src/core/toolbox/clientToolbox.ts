@@ -135,6 +135,7 @@ export function useClientToolbox(opts: ClientToolboxSyncOptions): boolean {
     active.address,
     active.tasks,
     active.login,
+    active.chromeext,
     checkinDot,
     speechDot,
   ]);

@@ -11,7 +11,7 @@ name: server-dist
 on:
   push:
     branches: [main]
-    paths: ['server/**', 'shared/**', 'web/**', 'package.json', 'package-lock.json', '.github/workflows/server-dist.yml']
+    paths: ['server/**', 'shared/**', 'web/**', 'chrome-extension/**', 'package.json', 'package-lock.json', '.github/workflows/server-dist.yml']
   workflow_dispatch:
     inputs:
       force:

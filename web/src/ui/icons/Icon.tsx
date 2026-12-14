@@ -46,7 +46,7 @@ export type IconName =
   // 账号弹层：管理账号
   | 'users'
   // 两步验证（2FA）
-  | 'twofa' | 'lock' | 'key' | 'upload' | 'cloud' | 'more' | 'grip' | 'tag' | 'folder-plus'
+  | 'twofa' | 'lock' | 'key' | 'puzzle' | 'upload' | 'cloud' | 'more' | 'grip' | 'tag' | 'folder-plus'
   // 内置终端：历史、重新执行
   | 'history' | 'play'
   // 视频文件 / 视频任务
@@ -538,6 +538,8 @@ const SIMPLE: Record<string, JSX.Element> = {
       <path d="M8 7.2v3.6M6.2 9h3.6" />
     </>
   ),
+  // Chrome 扩展：拼图块（上、右各一个凸起）
+  puzzle: <path d="M2.9 4.9h2.5a1.75 1.75 0 113.5 0h2.5v2.25a1.75 1.75 0 110 3.5v2.25H2.9z" />,
   key: (
     <>
       <circle cx="5.6" cy="8.4" r="2.6" />

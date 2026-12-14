@@ -1,3 +1,4 @@
 - Chrome 扩展、配对、归档、书签分类、session.focus、固定 ID 与构建 → contract.md
 - 服务端鉴权、令牌吊销、保险箱条目、共享、正文排除与门槛学习 → server.md
 - 扩展弹窗、配对页界面、模拟预览截图 → extension-ui.md
+- 工具箱「Chrome 扩展」入口、随包安装到 ~/.cosyee/chrome-extension、打开文件夹 → install.md

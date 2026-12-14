@@ -22,10 +22,10 @@ function emptyActive(): Record<ToolboxToolId, boolean> {
 }
 
 describe('工具箱注册表（registry）', () => {
-  it('包含全部 14 个工具，与 TOOLBOX_TOOL_IDS 一一对应', () => {
-    expect(TOOL_DEFS).toHaveLength(14);
+  it('包含全部 15 个工具，与 TOOLBOX_TOOL_IDS 一一对应', () => {
+    expect(TOOL_DEFS).toHaveLength(15);
     expect(TOOL_DEFS.map((t) => t.id)).toEqual([...TOOLBOX_TOOL_IDS]);
-    expect(TOOL_DEF_BY_ID.size).toBe(14);
+    expect(TOOL_DEF_BY_ID.size).toBe(15);
     for (const t of TOOL_DEFS) {
       expect(t.name.length).toBeGreaterThan(0);
       expect(t.iconName.length).toBeGreaterThan(0);

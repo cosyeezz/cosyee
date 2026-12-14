@@ -65,6 +65,7 @@ import { TWOFA_IMPORT_BODY_LIMIT, TwoFaConflictError, type TwoFaService } from '
 import { TABS_EXT_PREFIX, TABS_EXT_TOKEN_HEADER } from '@cosyee/shared';
 import { handleTabsRoute } from './tabs/routes.js';
 import type { TabsService } from './tabs/service.js';
+import { extStatus, installExt, openFolder, type TabsExtLocation } from './tabs/extInstall.js';
 import { handleVaultAiRoute } from './vault/aiRoutes.js';
 import { resolveSecretRequest } from './vault/mcp.js';
 import { assertVaultSessionOnly, assertVaultUnlocked, VaultLockedError, handleVaultRoute, type AuthedRequest, type VaultService } from './vault/index.js';
@@ -193,6 +194,8 @@ export interface HttpDeps {
   /** 2FA 保管库与 GitHub 同步（见 twofa/）；不传则 /api/2fa 接口 404 */
   twoFa?: TwoFaService;
   tabs?: TabsService;
+  /** 工具箱「Chrome 扩展」的随包扩展与安装目录；open 可注入（测试用），默认在本机文件管理器里打开 */
+  tabsExt?: TabsExtLocation & { open?: (dir: string) => void };
   /** 通用加密存储 vault（见 vault/）；不传则 /api/vault 接口 404 */
   vault?: VaultService;
   vaultAi?: import('./vault/ai.js').VaultAi;
@@ -2935,6 +2938,23 @@ export function createHandler(deps: HttpDeps) {
     const p = url.pathname;
     const q = url.searchParams;
     let m: RegExpExecArray | null;
+
+    if (deps.tabsExt && (p === '/api/tabs/extension' || p.startsWith('/api/tabs/extension/'))) {
+      // 不受保险箱是否启用影响；安装与打开文件夹都落在服务器桌面上，只允许本机
+      const loc = deps.tabsExt;
+      const local = fromLocal(req);
+      if (method === 'GET' && p === '/api/tabs/extension') return sendJson(res, 200, extStatus(loc, local));
+      const op = method === 'POST' ? p.slice('/api/tabs/extension/'.length) : '';
+      if (op !== 'install' && op !== 'open') throw new HttpError(404, '未找到');
+      if (!local) throw new HttpError(403, '只能在 Cosyee 所在的电脑上操作');
+      try {
+        if (op === 'install' || !extStatus(loc, local).installed) installExt(loc);
+      } catch (e) {
+        throw new HttpError(409, e instanceof Error ? e.message : String(e));
+      }
+      if (op === 'open') (loc.open ?? openFolder)(loc.dir);
+      return sendJson(res, 200, extStatus(loc, local));
+    }
 
     if (deps.tabs && p.startsWith('/api/tabs/')) {
       return handleTabsRoute(deps.tabs, req, res, url, readJson, sendJson);

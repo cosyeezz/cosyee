@@ -1,0 +1,224 @@
+/* 工具箱「Chrome 扩展」：居中模态，材质同登录态面板（磨砂 + 发丝边 + 顶沿高光）；单栏三步，≤600px 全屏。 */
+
+.cz-cext-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 105;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--sp-5);
+  background: var(--scrim);
+  -webkit-backdrop-filter: blur(6px) saturate(1.2);
+  backdrop-filter: blur(6px) saturate(1.2);
+  transition: opacity 180ms var(--ease-out, ease-out);
+}
+@starting-style { .cz-cext-scrim { opacity: 0; } }
+.cz-cext-scrim.is-leaving { opacity: 0; transition-duration: 140ms; pointer-events: none; }
+
+.cz-cext {
+  position: relative;
+  width: 100%;
+  max-width: 580px;
+  max-height: min(88vh, 760px);
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--r-xl);
+  border: 1px solid var(--border-strong);
+  background: color-mix(in srgb, var(--bg-menu) 92%, transparent);
+  -webkit-backdrop-filter: var(--mat-blur);
+  backdrop-filter: var(--mat-blur);
+  box-shadow: var(--mat-hi), var(--shadow);
+  color: var(--text);
+  overflow: hidden;
+  transition: opacity 180ms var(--ease-out, ease-out), transform 220ms cubic-bezier(.2, .9, .3, 1.05);
+}
+:root[data-theme="light"] .cz-cext { background: color-mix(in srgb, var(--bg-menu) 96%, transparent); }
+@starting-style { .cz-cext { opacity: 0; transform: translateY(8px) scale(.98); } }
+.cz-cext.is-leaving {
+  opacity: 0;
+  transform: translateY(4px) scale(.985);
+  transition-duration: 140ms;
+  transition-timing-function: cubic-bezier(.4, 0, 1, 1);
+}
+
+/* ───── 头部 ───── */
+.cz-cext-head {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  padding: var(--sp-3) var(--sp-3) var(--sp-3) var(--sp-4);
+  border-bottom: 1px solid var(--border);
+  flex: none;
+}
+.cz-cext-head__ic {
+  display: grid;
+  place-items: center;
+  width: var(--ctl-lg);
+  height: var(--ctl-lg);
+  border-radius: var(--r-md);
+  background: var(--bg-active);
+  color: var(--text-2);
+  flex: none;
+}
+.cz-cext-head__info { flex: 1; min-width: 0; }
+.cz-cext-head__title { font-size: var(--fs-md); font-weight: 600; }
+.cz-cext-head__sub {
+  margin-top: 1px;
+  font-size: var(--fs-xs);
+  color: var(--text-3);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+/* ───── 步骤 ───── */
+.cz-cext-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--sp-2) var(--sp-4) var(--sp-5);
+}
+.cz-cext-step {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  padding: var(--sp-4) 0 var(--sp-4) 32px;
+}
+.cz-cext-step + .cz-cext-step { border-top: 1px solid var(--border); }
+.cz-cext-step__head {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-height: 22px;
+}
+.cz-cext-step__num {
+  position: absolute;
+  left: -32px;
+  top: 50%;
+  translate: 0 -50%;
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: var(--bg-active);
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.cz-cext-step__title { flex: 1; margin: 0; font-size: var(--fs-sm); font-weight: 600; }
+
+.cz-cext-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+  white-space: nowrap;
+}
+.cz-cext-state__ver { color: var(--text-3); font-variant-numeric: tabular-nums; }
+
+.cz-cext-desc { margin: 0; font-size: var(--fs-xs); color: var(--text-3); line-height: 1.5; }
+
+.cz-cext-path {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  padding: 2px 2px 2px var(--sp-2);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--bg-input, var(--bg-active));
+}
+.cz-cext-path__text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+}
+
+.cz-cext-acts { display: flex; flex-wrap: wrap; gap: var(--sp-2); }
+.cz-cext-acts .ui-btn { gap: 6px; }
+
+.cz-cext-note {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  margin: 0;
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+  color: var(--text-3);
+}
+.cz-cext-note.is-warn { color: var(--warn); }
+.cz-cext-note.is-danger { color: var(--danger); }
+
+.cz-cext-steps {
+  margin: 0;
+  padding-left: 1.4em;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: var(--fs-sm);
+  color: var(--text-2);
+  line-height: 1.5;
+}
+.cz-cext-steps li::marker { color: var(--text-3); font-variant-numeric: tabular-nums; }
+.cz-cext-url {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 6px;
+  padding: 0 6px;
+  height: 20px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--bg-active);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  vertical-align: 1px;
+  cursor: pointer;
+  transition: background-color 120ms, border-color 120ms;
+}
+.cz-cext-url:hover { border-color: var(--border-strong); }
+.cz-cext-url:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.cz-cext-url .cz-icon, .cz-cext-url svg { color: var(--text-3); }
+
+/* 内嵌的配对区块沿用保险箱设置的分组类名，这里补上分组本身的样式（不引整份 VaultPanel.css） */
+.cz-cext .cz-vault-settings__group { display: flex; flex-direction: column; gap: var(--sp-2); }
+.cz-cext .cz-vault-settings__desc { margin: 0; font-size: var(--fs-xs); color: var(--text-3); line-height: 1.5; }
+
+/* ───── 轻提示 ───── */
+.cz-cext-toast {
+  position: absolute;
+  left: 50%;
+  bottom: 14px;
+  translate: -50% 0;
+  max-width: calc(100% - 32px);
+  padding: 6px 12px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-menu);
+  box-shadow: var(--shadow);
+  font-size: var(--fs-xs);
+  color: var(--text);
+  animation: cz-cext-toast-in 160ms var(--ease-out, ease-out);
+}
+.cz-cext-toast.is-danger { color: var(--danger); }
+@keyframes cz-cext-toast-in { from { opacity: 0; translate: -50% 4px; } }
+
+@media (max-width: 600px) {
+  .cz-cext-scrim { padding: 0; }
+  .cz-cext { max-width: none; max-height: none; height: 100%; border-radius: 0; border: 0; }
+  .cz-cext-body { padding: var(--sp-1) var(--sp-3) var(--sp-5); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cz-cext, .cz-cext-scrim, .cz-cext-toast { transition: none; animation: none; }
+}

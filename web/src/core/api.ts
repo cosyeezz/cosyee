@@ -17,6 +17,7 @@ import type { BrowserHandoffResponse, BrowserTransferTargetsResponse, VaultSetup
 import type {
   TabsDeletePairingResponse,
   TabsPairCodeResponse,
+  TabsExtStatus,
   TabsProfilesResponse,
   TabsUpdateProfileRequest,
   TabsUpdateProfileResponse,
@@ -1072,6 +1073,10 @@ export const api = {
     req<TabsUpdateProfileResponse>('POST', `/api/tabs/profiles/${encodeURIComponent(id)}`, patch),
   tabsDeletePairing: (id: string) =>
     req<TabsDeletePairingResponse>('DELETE', `/api/tabs/pairings/${encodeURIComponent(id)}`),
+  /** 工具箱「Chrome 扩展」：随包扩展装到 ~/.cosyee/chrome-extension、在本机文件管理器打开（后两个只限本机） */
+  tabsExtStatus: () => req<TabsExtStatus>('GET', '/api/tabs/extension'),
+  tabsExtInstall: () => req<TabsExtStatus>('POST', '/api/tabs/extension/install', {}),
+  tabsExtOpen: () => req<TabsExtStatus>('POST', '/api/tabs/extension/open', {}),
   /** 内置能力自我优化（接口见 shared/src/evolve.ts）：开关设置、问题清单、变更记录与回退、出厂版本合并 / 回写。推送走 socket 的 t:'evolve' */
   evolveSettings: () => req<{ enabled: boolean }>('GET', '/api/evolve/settings'),
   setEvolveSettings: (enabled: boolean) => req<{ ok: true; enabled: boolean }>('POST', '/api/evolve/settings', { enabled }),

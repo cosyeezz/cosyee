@@ -142,3 +142,22 @@ export interface TabsUpdateProfileResponse { profile: TabsProfile }
 /** DELETE pairings/:id */
 export interface TabsDeletePairingParams { id: string }
 export interface TabsDeletePairingResponse { ok: true }
+
+// 工具箱「Chrome 扩展」：把随服务端包分发的扩展装到 <COSYEE_HOME>/chrome-extension，网页会话鉴权，不要求保险箱启用。
+
+/** GET /api/tabs/extension */
+export interface TabsExtStatus {
+  /** 随包分发的扩展；缺失（源码模式没构建 / 包里没带）时为 null */
+  bundled: { hash: string; version: string } | null;
+  /** 已装到本机目录的版本；没装过为 null */
+  installed: { hash: string; installedAt: number } | null;
+  /** 安装目录（绝对路径） */
+  dir: string;
+  /** 已安装且与随包版本一致 */
+  upToDate: boolean;
+  /** 请求来自 Cosyee 所在电脑：只有这时才能安装和打开文件夹 */
+  local: boolean;
+}
+
+/** POST /api/tabs/extension/install、POST /api/tabs/extension/open，无请求体，都返回最新状态。 */
+export type TabsExtActionResponse = TabsExtStatus;
