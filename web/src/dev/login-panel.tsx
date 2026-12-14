@@ -1,9 +1,12 @@
+import { LoginTab } from '../ui/login/LoginTab';
+import type { LoginClient } from '../ui/login/loginClient';
 // 登录态面板真实组件验收页（?dev=login-panel）
 // ?scene=list|empty|error 切换数据，?detail=<id> 选中某条，?add=1 打开添加表单，?theme=dark|light 切换主题。
 // 假 client 只改内存里的列表；一键登录 / 立即刷新延迟 600ms 返回，便于看加载态。
 import { useLayoutEffect, useMemo, useState } from 'react';
 import type { KeepLoginCredentialCandidate, KeepLoginItem, ScheduleRunRecord } from '@cosyee/shared';
-import LoginPanel, { type LoginClient } from '../ui/login/LoginPanel';
+import { VaultHub } from '../ui/vault/hub/VaultHub';
+import { useVaultPreview } from './vault-hub-live';
 
 type Scene = 'list' | 'empty' | 'error';
 const SCENES: Scene[] = ['list', 'empty', 'error'];
@@ -73,6 +76,7 @@ const ITEMS: KeepLoginItem[] = [
   }),
   base({
     id: 'ms',
+    profile: 'Work',
     url: 'https://outlook.live.com/mail/',
     expectHost: 'outlook.live.com',
     siteLabel: 'Microsoft',
@@ -105,6 +109,7 @@ const ITEMS: KeepLoginItem[] = [
   }),
   base({
     id: 'bank',
+    profile: 'Work',
     url: 'https://console.example-cloud.com/',
     expectHost: 'console.example-cloud.com',
     siteLabel: '云控制台',
@@ -138,6 +143,7 @@ const CANDS: Record<string, KeepLoginCredentialCandidate[]> = {
   ],
   ms: [{ id: 'v-ms', title: 'Microsoft', username: 'dane@outlook.com', hasPassword: true, hasOtp: true, kind: 'login' }],
   x: [],
+  g1: [{ id: 'm1', title: 'dane.work@gmail.com', username: 'dane.work@gmail.com', hasPassword: true, hasOtp: true, kind: 'mail' }],
 };
 
 const HISTORY: ScheduleRunRecord[] = [
@@ -148,7 +154,7 @@ const HISTORY: ScheduleRunRecord[] = [
 
 const delay = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-function makeClient(scene: Scene): LoginClient {
+export function makeClient(scene: Scene): LoginClient {
   let items = scene === 'list' ? ITEMS.map((i) => ({ ...i })) : [];
   return {
     list: async () => {
@@ -164,7 +170,7 @@ function makeClient(scene: Scene): LoginClient {
         return next;
       }
       const host = new URL(input.url).host;
-      const added = base({ id: `n${items.length}`, url: input.url, expectHost: host, siteLabel: host, account: input.account, name: input.name || host });
+      const added = base({ id: `n${items.length}`, url: input.url, profile: input.profile ?? 'default', expectHost: host, siteLabel: host, account: input.account, name: input.name || host });
       items = [...items, added];
       return added;
     },
@@ -173,7 +179,6 @@ function makeClient(scene: Scene): LoginClient {
     login: async () => { await delay(600); return { ok: false, step: 'otp', message: '出现人机验证，已停在这一步，请在浏览器里手动完成' }; },
     candidates: async (id) => CANDS[id] ?? [],
     history: async (id) => (id === 'g1' || id === 'gh' ? HISTORY : []),
-    vault: { unlock: async () => ({ token: 't', expiresAt: NOW + 15 * M }) },
   };
 }
 
@@ -188,10 +193,12 @@ export default function LoginPanelDevPage() {
   }, [theme]);
   const client = useMemo(() => makeClient(scene), [scene]);
 
+  const { open, renderTab } = useVaultPreview();
+
   useLayoutEffect(() => {
     if (!add) return;
     const t = window.setTimeout(() => {
-      Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find((b) => b.textContent?.trim() === '添加账号')?.click();
+      Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find((b) => b.getAttribute('aria-label') === '添加登录态')?.click();
     }, 300);
     return () => window.clearTimeout(t);
   }, [add, scene]);
@@ -202,7 +209,11 @@ export default function LoginPanelDevPage() {
         <button key={s} type="button" aria-pressed={scene === s} onClick={() => setScene(s)}>{s}</button>
       ))}
       <button type="button" onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}>{theme === 'dark' ? '浅色' : '深色'}</button>
-      <LoginPanel key={scene} open onClose={() => undefined} client={client} initialId={detail} onOpenUrl={() => undefined} />
+      <VaultHub key={scene} open={open} mode="dock" onClose={() => undefined}
+        target={{ tab: 'sessions', loginId: detail, seq: 1 }}
+        renderTab={(tab, ctx) => tab === 'sessions'
+          ? <LoginTab ctx={ctx} client={client} onOpenUrl={() => undefined} />
+          : renderTab(tab, ctx)} />
     </div>
   );
 }

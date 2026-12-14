@@ -37,13 +37,13 @@ const cells = () => Array.from(document.querySelectorAll<HTMLElement>('[data-too
 describe('ToolboxMenu', () => {
   it('每个工具只出现一处：顶栏的在托盘，其余在格子', () => {
     render(defaultToolboxLayout(false));
-    expect(slots()).toEqual(['twofa', 'browser', 'speech']);
-    expect(cells()).toEqual(['vault', 'checkin', 'tailnet', 'files', 'design', 'collab', 'android', 'mail', 'address', 'tasks', 'login', 'chromeext']);
+    expect(slots()).toEqual(['vault', 'browser', 'speech']);
+    expect(cells()).toEqual(['checkin', 'tailnet', 'files', 'design', 'collab', 'android', 'address', 'tasks', 'chromeext']);
     expect(document.querySelectorAll('.cz-tbox-slot.is-empty').length).toBe(2);
   });
 
   it('格子按菜单顺序排列', () => {
-    render({ topbar: [], menu: ['android', 'twofa', 'browser', 'checkin', 'tailnet', 'speech', 'files', 'design', 'collab'] });
+    render({ topbar: [], menu: ['android', 'vault', 'browser', 'checkin', 'tailnet', 'speech', 'files', 'design', 'collab'] });
     expect(cells()[0]).toBe('android');
   });
 
@@ -55,8 +55,8 @@ describe('ToolboxMenu', () => {
   });
 
   it('客户端标题栏模式下文件传输、跨机协同不进托盘', () => {
-    render({ topbar: ['files', 'twofa'], menu: defaultToolboxLayout(false).menu }, { hasTitlebar: true });
-    expect(slots()).toEqual(['twofa']);
+    render({ topbar: ['files', 'vault'], menu: defaultToolboxLayout(false).menu }, { hasTitlebar: true });
+    expect(slots()).toEqual(['vault']);
     expect(cells()).toContain('files');
   });
 
@@ -68,11 +68,11 @@ describe('ToolboxMenu', () => {
     });
     const put = Array.from(document.querySelectorAll<HTMLElement>('.cz-menu__row')).find((n) => n.textContent?.includes('放进顶栏'))!;
     act(() => put.click());
-    expect(onLayoutChange).toHaveBeenLastCalledWith(expect.objectContaining({ topbar: ['twofa', 'browser', 'speech', 'android'] }));
+    expect(onLayoutChange).toHaveBeenLastCalledWith(expect.objectContaining({ topbar: ['vault', 'browser', 'speech', 'android'] }));
   });
 
   it('顶栏满 5 个时右键「放进顶栏」不可用', () => {
-    const { onLayoutChange } = render({ topbar: ['twofa', 'browser', 'speech', 'checkin', 'tailnet'], menu: defaultToolboxLayout(false).menu });
+    const { onLayoutChange } = render({ topbar: ['vault', 'browser', 'speech', 'checkin', 'tailnet'], menu: defaultToolboxLayout(false).menu });
     const cell = document.querySelector<HTMLElement>('[data-toolbox-cell="android"]')!;
     act(() => {
       cell.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 10, clientY: 10 }));

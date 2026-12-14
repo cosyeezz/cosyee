@@ -37,7 +37,7 @@ export function BrowserWindowApp() {
       else if (m?.type === 'focus') setFocus((f) => ({ ...m, seq: (f?.seq ?? 0) + 1 }));
       else if (m?.type === 'link') setLink((l) => ({ url: m.url, profile: m.profile, seq: (l?.seq ?? 0) + 1 }));
     };
-    const login = () => ch.postMessage({ type: 'login' });
+    const login = (e: Event) => ch.postMessage({ type: 'login', id: (e as CustomEvent).detail?.id });
     window.addEventListener('cosyee:login', login);
     const bye = () => ch.postMessage({ type: 'bye' });
     ch.addEventListener('message', onMessage);

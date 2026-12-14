@@ -104,11 +104,15 @@
     return typeof id === 'string' && TOOL_ID_RE.test(id);
   }
 
+  function migrateToolId(id) {
+    return id === 'twofa' || id === 'mail' || id === 'login' ? 'vault' : id;
+  }
+
   function uniqValidIds(list, limit) {
     var out = [];
     if (!Array.isArray(list)) return out;
     for (var i = 0; i < list.length; i++) {
-      var id = list[i];
+      var id = migrateToolId(list[i]);
       if (!isValidId(id) || out.indexOf(id) >= 0) continue;
       out.push(id);
       if (out.length >= limit) break;
@@ -183,31 +187,27 @@
 
   // 旧网页兼容层用的内置工具
   var LEGACY_ICONS = {
-    twofa: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.2 5.2 6v5.2c0 4.5 2.9 7.8 6.8 9.3 3.9-1.5 6.8-4.8 6.8-9.3V6z"/><circle cx="12" cy="10" r="2"/><path d="M12 12v4.2M12 14.5h1.8"/></svg>',
+    vault: '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.1L3.4 4v3.5c0 3 1.9 5.2 4.6 6.2 2.7-1 4.6-3.2 4.6-6.2V4z"/></svg>',
     browser: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c2.6 2.4 3.9 5.2 3.9 8.5s-1.3 6.1-3.9 8.5c-2.6-2.4-3.9-5.2-3.9-8.5S9.4 5.9 12 3.5z"/></svg>',
     checkin: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.75" y="5.25" width="16.5" height="15" rx="2.7"/><path d="M8.25 3.15v3.75M15.75 3.15v3.75M3.75 10.5h16.5"/><path d="M8.7 15.3l2.25 2.25 4.35-4.5"/></svg>',
     tailnet: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><g fill="currentColor" stroke="none"><circle cx="4.5" cy="4.5" r="2.78" fill-opacity=".32"/><circle cx="12" cy="4.5" r="2.78" fill-opacity=".32"/><circle cx="19.5" cy="4.5" r="2.78" fill-opacity=".32"/><circle cx="4.5" cy="12" r="2.78" fill-opacity="1"/><circle cx="12" cy="12" r="2.78" fill-opacity="1"/><circle cx="19.5" cy="12" r="2.78" fill-opacity="1"/><circle cx="4.5" cy="19.5" r="2.78" fill-opacity=".32"/><circle cx="12" cy="19.5" r="2.78" fill-opacity="1"/><circle cx="19.5" cy="19.5" r="2.78" fill-opacity=".32"/></g></svg>',
     design: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.3a8.7 8.7 0 1 0 0 17.4h1.2a2.1 2.1 0 0 0 2.1-2.1c0-.6-.2-1.1-.6-1.5a2 2 0 0 1 1.5-3.2h1.6A2.9 2.9 0 0 0 20.7 11c0-4.4-3.9-7.7-8.7-7.7z"/><circle cx="8.1" cy="9.9" r="1.05" fill="currentColor" stroke="none"/><circle cx="12" cy="7.65" r="1.05" fill="currentColor" stroke="none"/><circle cx="15.9" cy="9.9" r="1.05" fill="currentColor" stroke="none"/><circle cx="8.25" cy="14.4" r="1.05" fill="currentColor" stroke="none"/></svg>',
     android: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6.4" y="2.6" width="11.2" height="18.8" rx="2.4"/><path d="M10.5 5.8h3"/><circle cx="12" cy="17.9" r=".7" fill="currentColor" stroke="none"/></svg>',
     speech: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.75 10.5v3M7.9 6.75v10.5M12 3.75v16.5M16.1 7.5v9M20.25 10.2v3.6"/></svg>',
-    mail: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="5.5" width="17" height="13" rx="2.2"/><path d="M4.2 6.3 12 12l7.8-5.7"/></svg>',
     address: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2.7c-3.75 0-6.6 2.85-6.6 6.6 0 4.95 6.6 12 6.6 12s6.6-7.05 6.6-12c0-3.75-2.85-6.6-6.6-6.6Z"/><circle cx="12" cy="9.3" r="2.33"/></svg>',
     tasks: '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.4a5.6 5.6 0 105.1 3.3"/><path d="M13.6 2.9v2.9h-2.9M8 5.2V8l2 1.2"/></svg>',
-    login: '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="5.6" cy="8.4" r="2.6"/><path d="M7.9 7.4L13.5 3.8M11.5 5.1l1.2 1.8M9.8 6.2l1.1 1.6"/></svg>'
   };
 
   var LEGACY_TOOLS = [
-    { id: 'twofa', label: '两步验证', event: 'cosyee:2fa', stateEvent: 'cosyee:2fa-state', defaultVisible: true },
+    { id: 'vault', label: '保险箱', event: 'cosyee:vault', stateEvent: 'cosyee:vault-state', defaultVisible: true },
     { id: 'browser', label: '内置浏览器', event: 'cosyee:browser', stateEvent: 'cosyee:browser-state', defaultVisible: true },
     { id: 'checkin', label: '每日签到', event: 'cosyee:checkin', stateEvent: 'cosyee:checkin-state', defaultVisible: false },
     { id: 'tailnet', label: 'Tailscale', event: 'cosyee:tailnet', stateEvent: 'cosyee:tailnet-state', defaultVisible: false },
     { id: 'design', label: '设计系统', event: 'cosyee:design', stateEvent: 'cosyee:design-state', defaultVisible: false },
     { id: 'android', label: '安卓模拟器', event: 'cosyee:android', stateEvent: 'cosyee:android-state', defaultVisible: false },
-    { id: 'speech', label: '语音用量', event: 'cosyee:speech', stateEvent: 'cosyee:speech-state', defaultVisible: false },
-    { id: 'mail', label: '邮件', event: 'cosyee:mail', stateEvent: 'cosyee:mail-state', defaultVisible: false },
+    { id: 'speech', label: '语音用量', event: 'cosyee:speech', stateEvent: 'cosyee:speech-state', defaultVisible: true },
     { id: 'address', label: '测试地址', event: 'cosyee:address', stateEvent: 'cosyee:address-state', defaultVisible: false },
     { id: 'tasks', label: '定时任务', event: 'cosyee:tasks', stateEvent: 'cosyee:tasks-state', defaultVisible: false },
-    { id: 'login', label: '登录态', event: 'cosyee:login', stateEvent: 'cosyee:login-state', defaultVisible: false }
   ];
 
   // Shadow DOM 内工具箱下拉 + 右键菜单 + 拖影样式（对齐 web/src/ui/toolbox/ToolboxMenu.css）
@@ -1135,12 +1135,13 @@
         for (var i = 0; i < LEGACY_TOOLS.length; i++) {
           var id = LEGACY_TOOLS[i].id;
           var btn = legacyButtons[id];
-          if (btn) btn.hidden = !p[id];
+          if (btn) btn.hidden = id === 'vault' ? !(p.vault || p.twofa || p.mail || p.login) : !p[id];
         }
       }
       if (Array.isArray(d.order)) {
-        for (var j = 0; j < d.order.length; j++) {
-          var b = legacyButtons[d.order[j]];
+        var order = uniqValidIds(d.order, MAX_LIST);
+        for (var j = 0; j < order.length; j++) {
+          var b = legacyButtons[order[j]];
           if (b && b.parentNode === toolsEl) toolsEl.insertBefore(b, ghBtn);
         }
       }
@@ -1261,14 +1262,23 @@
         if (Array.isArray(list)) {
           for (var i = 0; i < list.length && nextTools.length < MAX_TOOLS; i++) {
             var item = list[i];
-            if (!item || !isValidId(item.id) || nextMap[item.id]) continue;
+            if (!item || !isValidId(item.id)) continue;
             if (typeof item.label !== 'string' || typeof item.onSelect !== 'function') continue;
-            var svgNode = sanitizeSvg(item.icon);
+            var id = migrateToolId(item.id);
+            if (nextMap[id]) {
+              if (id === 'vault') {
+                if (item.id === 'vault') nextMap[id].onSelect = item.onSelect;
+                if (item.defaultTopbar) nextMap[id].defaultTopbar = true;
+              }
+              continue;
+            }
             var clean = {
-              id: item.id,
-              label: item.label,
-              svgNode: svgNode,
-              onSelect: item.onSelect,
+              id: id,
+              label: id === 'vault' ? '保险箱' : item.label,
+              svgNode: sanitizeSvg(id === 'vault' ? LEGACY_ICONS.vault : item.icon),
+              onSelect: id === item.id ? item.onSelect : function () {
+                window.dispatchEvent(new CustomEvent('cosyee:vault'));
+              },
               defaultTopbar: !!item.defaultTopbar
             };
             nextTools.push(clean);

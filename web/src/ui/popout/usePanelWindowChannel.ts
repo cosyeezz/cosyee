@@ -16,9 +16,10 @@ import { panelWindowDefaultOpts } from './registry';
 export interface UsePanelWindowChannelOptions {
   /** 独立窗口点「放回应用内」时调用（调用方打开内嵌面板） */
   onDock: () => void;
+  onTab?: (tab: string) => void;
 }
 
-export function usePanelWindowChannel(name: string, { onDock }: UsePanelWindowChannelOptions) {
+export function usePanelWindowChannel(name: string, { onDock, onTab }: UsePanelWindowChannelOptions) {
   const hasBridge = useMemo(hasPanelWindowBridge, []);
   const [seen, setSeen] = useState(0);
   const [now, setNow] = useState(() => Date.now());
@@ -26,6 +27,9 @@ export function usePanelWindowChannel(name: string, { onDock }: UsePanelWindowCh
   const poppedRef = useRef(false);
   poppedRef.current = popped;
   const chRef = useRef<BroadcastChannel | null>(null);
+  const pending = useRef<unknown>(undefined);
+  const onTabRef = useRef(onTab);
+  onTabRef.current = onTab;
   const onDockRef = useRef(onDock);
   onDockRef.current = onDock;
 
@@ -40,6 +44,12 @@ export function usePanelWindowChannel(name: string, { onDock }: UsePanelWindowCh
       const m = parsePanelWindowMessage(e.data);
       if (!m) return;
       if (m.type === 'hello') {
+        if (pending.current !== undefined) {
+          ch.postMessage({ type: 'open', payload: pending.current });
+          pending.current = undefined;
+        } else if (typeof m.tab === 'string') {
+          onTabRef.current?.(m.tab);
+        }
         const t = Date.now();
         setNow(t);
         setSeen(t);
@@ -74,7 +84,9 @@ export function usePanelWindowChannel(name: string, { onDock }: UsePanelWindowCh
   const open = useCallback(
     (opts?: PanelWindowOptions, payload?: unknown) => {
       if (!hasBridge) return;
-      if (poppedRef.current && payload !== undefined) sendOpen(payload);
+      // 新窗口要等监听就绪，已存在的窗口收到 ping 后也会立即回复 hello。
+      pending.current = payload;
+      chRef.current?.postMessage({ type: 'ping' });
       const t = Date.now();
       setNow(t);
       setSeen(t);
@@ -82,20 +94,21 @@ export function usePanelWindowChannel(name: string, { onDock }: UsePanelWindowCh
         console.warn(`打开面板独立窗口(${name})失败`, e),
       );
     },
-    [hasBridge, name, sendOpen],
+    [hasBridge, name],
   );
 
   const popout = useCallback(
-    (opts?: PanelWindowOptions) => {
+    (opts?: PanelWindowOptions, payload?: unknown) => {
       if (!hasBridge) return;
       setPopoutPref(name, true);
-      open(opts);
+      open(opts, payload);
     },
     [hasBridge, name, open],
   );
 
   const close = useCallback(() => {
     if (!hasBridge) return;
+    pending.current = undefined;
     setSeen(0);
     closePanelWindow(name).catch((e: unknown) => console.warn(`关闭面板独立窗口(${name})失败`, e));
   }, [hasBridge, name]);

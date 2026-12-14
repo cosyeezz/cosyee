@@ -1,5 +1,7 @@
-import { setVaultUnlockToken, vaultUnlockToken } from './unlockToken';
-import { ApiError } from '../api';
+import { clearVaultUnlock, setVaultUnlockToken, vaultRevision, vaultUnlockToken } from './unlockToken';
+import type { VaultAutoLock } from '@cosyee/shared';
+export { isVaultLockedError, VaultLockedError } from '../api';
+import { ApiError, checkVaultLock } from '../api';
 import type {
   VaultDraft, VaultDraftEdits, VaultHistoryItem, VaultItemFilter, VaultItemPatch, VaultItemView,
   VaultOrganizeInput, VaultSettings, VaultSettingsPatch, VaultTagView, VaultTypeView,
@@ -34,18 +36,12 @@ export interface VaultMemoClient {
   photoBlob(attachmentId: string): Promise<Blob>;
 }
 
-export class VaultLockedError extends Error {
-  constructor() {
-    super('请先解锁保险箱');
-    this.name = 'VaultLockedError';
-  }
-}
-
 export { vaultUnlockToken };
 
-export function isVaultLockedError(e: unknown): boolean {
-  return e instanceof VaultLockedError ||
-    (e instanceof ApiError && e.status === 403 && e.data?.code === 'vault_locked');
+function fail(response: Response, data: Record<string, unknown>, sent: string): never {
+  const error = new ApiError(String(data?.error ?? 'HTTP ' + response.status), response.status, data);
+  checkVaultLock(error, sent);
+  throw error;
 }
 
 async function request<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
@@ -56,21 +52,33 @@ async function request<T>(path: string, method = 'GET', body?: unknown): Promise
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   const data = await response.json().catch(() => ({}));
-  if (response.status === 403 && data?.code === 'vault_locked') {
-    if (sent === vaultUnlockToken()) setVaultUnlockToken('');
-    throw new VaultLockedError();
-  }
-  if (!response.ok) throw new ApiError(data?.error ?? 'HTTP ' + response.status, response.status, data);
+  if (!response.ok) fail(response, data, sent);
   return data;
 }
 
 async function invalidate(path: string, body?: unknown) {
-  try {
-    await request(path, 'POST', body);
-  } finally {
-    setVaultUnlockToken('');
-  }
+  const pending = request(path, 'POST', body);
+  clearVaultUnlock();
+  await pending;
 }
+
+async function authorize(path: string, body: unknown) {
+  const revision = vaultRevision();
+  const result = await request<{ token: string; expiresAt: number }>(path, 'POST', body);
+  if (revision !== vaultRevision()) throw new DOMException('保险箱已上锁', 'AbortError');
+  setVaultUnlockToken(result.token);
+  return result;
+}
+
+export const vaultUnlockClient = {
+  status: () => request<{
+    masterSet: boolean; unlocked: boolean; expiresAt?: number; autoLock: VaultAutoLock; unavailable?: boolean;
+  }>('unlock/status'),
+  unlock: (password: string, autoLock?: VaultAutoLock) => authorize('unlock', { password, autoLock }),
+  handoff: () => request<{ code: string }>('unlock/handoff', 'POST'),
+  redeem: (code: string) => authorize('unlock/redeem', { code }),
+  lock: () => invalidate('lock'),
+};
 
 const itemPath = (id: string) => 'items/' + encodeURIComponent(id);
 type ItemResponse = { item: VaultItemView };
@@ -94,13 +102,9 @@ export const defaultVaultMemoClient: VaultMemoClient = {
   listTypes: async () => (await request<{ types: VaultTypeView[] }>('types')).types,
   getSettings: () => request('settings'),
   saveSettings: patch => request('settings', 'POST', patch),
-  unlockStatus: () => request('unlock/status'),
-  async unlock(password) {
-    const result = await request<{ token: string; expiresAt: number }>('unlock', 'POST', { password });
-    setVaultUnlockToken(result.token);
-    return result;
-  },
-  lock: () => invalidate('lock'),
+  unlockStatus: vaultUnlockClient.status,
+  unlock: vaultUnlockClient.unlock,
+  lock: vaultUnlockClient.lock,
   setMaster: input => invalidate('master/set', input),
   resetMaster: input => invalidate('master/reset', input),
   organize: input => request('ai/organize', 'POST', input),
@@ -117,20 +121,17 @@ export const defaultVaultMemoClient: VaultMemoClient = {
       body: file,
     });
     const data = await response.json().catch(() => ({}));
-    if (response.status === 403 && data?.code === 'vault_locked') {
-      if (sent === vaultUnlockToken()) setVaultUnlockToken('');
-      throw new VaultLockedError();
-    }
-    if (!response.ok) throw new ApiError(data?.error ?? 'HTTP ' + response.status, response.status, data);
+    if (!response.ok) fail(response, data, sent);
     return data;
   },
   async photoBlob(attachmentId) {
+    const sent = vaultUnlockToken();
     const response = await fetch('/api/vault/attachments/' + encodeURIComponent(attachmentId), {
-      headers: { 'x-cosyee-vault-unlock': vaultUnlockToken() },
+      headers: { 'x-cosyee-vault-unlock': sent },
     });
     if (!response.ok) {
       const data = await response.json().catch(() => ({}));
-      throw new ApiError(data?.error ?? 'HTTP ' + response.status, response.status, data);
+      fail(response, data, sent);
     }
     return response.blob();
   },

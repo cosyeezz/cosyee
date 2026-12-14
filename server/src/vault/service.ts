@@ -1,7 +1,8 @@
 // 通用加密存储 vault 第二版（类型模型）核心服务：
 // 状态机、密钥生命周期、本地加密库、分片 GitHub 同步、跨机同步、24h 失败通知门闩与对外 API
 import crypto from 'node:crypto';
-import { DEFAULT_VAULT_SETTINGS, type VaultSettings, type VaultSettingsPatch } from '@cosyee/shared';
+import { statSync } from 'node:fs';
+import { DEFAULT_VAULT_SETTINGS, isVaultAutoLock, vaultAutoLockMs, type VaultLockEvent, type VaultSettings, type VaultSettingsPatch } from '@cosyee/shared';
 import path from 'node:path';
 import type {
   VaultChangedEvent,
@@ -106,7 +107,8 @@ function deriveVerifier(password: string, salt: Buffer, algorithm: string): Prom
 
 export interface VaultServiceOptions {
   getSettings?: () => VaultSettings;
-  setSettings?: (patch: VaultSettingsPatch) => VaultSettings;
+  onLockChange?: (event: VaultLockEvent) => void;
+  setSettings?: (patch: VaultSettingsPatch & Partial<Pick<VaultSettings, 'autoLock'>>) => VaultSettings;
   /** 数据目录，默认 <COSYEE_HOME>/vault */
   dir?: () => string;
   /** 本机密钥库（测试可注入 MemoryVaultKeystore） */
@@ -827,31 +829,83 @@ export class VaultService {
   }
 
   updateSettings(patch: VaultSettingsPatch): VaultSettings {
+    return this.saveSettings({ ai: patch?.ai });
+  }
+
+  private saveSettings(patch: VaultSettingsPatch & Partial<Pick<VaultSettings, 'autoLock'>>): VaultSettings {
     this.settings = this.opts.setSettings?.(patch) ?? sanitizeVaultSettings(patch, this.getSettings());
     return copyVaultSettings(this.settings);
   }
 
-  private unlocked: { token: string; expiresAt: number } | null = null;
+  private session: { sessionId: string; expiresAt: number; tokens: Set<string> } | null = null;
+  private lockTimer?: NodeJS.Timeout;
+  private handoffs = new Map<string, { sessionId: string; expiresAt: number }>();
   private failures = 0;
   private blockedUntil = 0;
   private verifying = false;
   private lockVersion = 0;
 
-  unlockStatus(token: unknown) {
-    const masterSet = !!this.db && !this.db.isClosed && this.db.getMeta('master') !== null;
-    const grant = this.unlocked;
-    if (grant && grant.expiresAt <= this.nowFn().getTime()) this.unlocked = null;
-    if (masterSet && this.unlocked && typeof token === 'string' && token.length === this.unlocked.token.length
-      && /^[A-Za-z0-9_-]+$/.test(token)
-      && crypto.timingSafeEqual(Buffer.from(token), Buffer.from(this.unlocked.token))) {
-      return { masterSet, unlocked: true, expiresAt: this.unlocked.expiresAt };
+  private activeSession() {
+    if (this.session && this.session.expiresAt <= this.nowFn().getTime()) this.lock();
+    return this.session;
+  }
+
+  private masterState(): boolean | null {
+    // 尚未创建本机保险箱时仍可使用旧版 2FA。已有库但未能打开时不能放行。
+    if (!this.db && !this.disposed && !this.keystore.exists() &&
+        (this.state === 'disabled' || this.state === 'gh_missing' || this.state === 'gh_logged_out')) {
+      return statSync(path.join(this.dir(), 'vault.db'), { throwIfNoEntry: false }) ? null : false;
     }
-    return { masterSet, unlocked: false };
+    if (!this.isEnabled() || !this.db || this.db.isClosed) return null;
+    return this.db.getMeta('master') !== null;
+  }
+
+  isLocked(): boolean {
+    const master = this.masterState();
+    return master === null || (master && !this.activeSession());
+  }
+
+  unlockStatus(token: unknown) {
+    const master = this.masterState();
+    const session = this.activeSession();
+    const unlocked = master === true && !!session && typeof token === 'string' && session.tokens.has(token);
+    return {
+      masterSet: master === true, unlocked, expiresAt: unlocked ? session.expiresAt : null,
+      autoLock: this.getSettings().autoLock,
+      ...(master === null ? { unavailable: true } : {}),
+    };
+  }
+
+  issueHandoff(token: unknown) {
+    if (!this.unlockStatus(token).unlocked || !this.session) throw new HttpError(403, '请先解锁保险箱');
+    const now = this.nowFn().getTime();
+    for (const [code, entry] of this.handoffs) {
+      if (entry.expiresAt <= now) this.handoffs.delete(code);
+    }
+    const code = crypto.randomBytes(32).toString('base64url');
+    this.handoffs.set(code, { sessionId: this.session.sessionId, expiresAt: now + 30_000 });
+    return { code };
+  }
+
+  redeemHandoff(code: unknown) {
+    const session = this.activeSession();
+    const entry = typeof code === 'string' ? this.handoffs.get(code) : undefined;
+    if (typeof code === 'string') this.handoffs.delete(code);
+    if (!session || !entry || entry.sessionId !== session.sessionId ||
+        entry.expiresAt <= this.nowFn().getTime() || !this.masterState()) {
+      throw new HttpError(403, '交接码无效或已过期');
+    }
+    const token = crypto.randomBytes(32).toString('base64url');
+    session.tokens.add(token);
+    return { token, expiresAt: session.expiresAt };
   }
 
   lock(): void {
     this.lockVersion++;
-    this.unlocked = null;
+    clearTimeout(this.lockTimer);
+    this.session = null;
+    this.handoffs.clear();
+    this.opts.onLockChange?.({ t: 'vault.lock', state: 'locked' });
   }
 
   // 串行限制高内存 KDF，修改主密码也计入失败限制，避免绕过解锁限流。
@@ -911,15 +965,23 @@ export class VaultService {
     });
   }
 
-  async unlock(password: unknown) {
+  async unlock(password: unknown, autoLock?: unknown) {
     return this.withMasterCheck(async db => {
       const stored = db.getMeta('master');
       if (stored === null) throw new HttpError(409, '尚未设置主密码');
       const version = this.lockVersion;
       await this.verifyMaster(stored, password);
       if (version !== this.lockVersion || db !== this.requireDb()) throw new HttpError(409, '已重新锁定');
-      this.unlocked = { token: crypto.randomBytes(32).toString('base64url'), expiresAt: this.nowFn().getTime() + 900_000 };
-      return { ...this.unlocked };
+      const settings = isVaultAutoLock(autoLock) ? this.saveSettings({ autoLock }) : this.getSettings();
+      const ttl = vaultAutoLockMs(settings.autoLock);
+      const expiresAt = this.nowFn().getTime() + ttl;
+      const token = crypto.randomBytes(32).toString('base64url');
+      clearTimeout(this.lockTimer);
+      this.handoffs.clear();
+      this.session = { sessionId: crypto.randomUUID(), expiresAt, tokens: new Set([token]) };
+      this.lockTimer = setTimeout(() => this.lock(), ttl).unref();
+      this.opts.onLockChange?.({ t: 'vault.lock', state: 'unlocked', expiresAt });
+      return { token, expiresAt };
     });
   }
 

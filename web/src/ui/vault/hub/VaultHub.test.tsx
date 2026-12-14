@@ -1,0 +1,166 @@
+// @vitest-environment jsdom
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { api, socket, VaultLockedError } from '../../../core/api';
+import { setVaultUnlockToken, vaultUnlockToken } from '../../../core/vault/unlockToken';
+import { useVaultGate, type VaultGate } from './useVaultGate';
+import { VaultHub } from './VaultHub';
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+let root: Root;
+let gate: VaultGate;
+let receive: Parameters<typeof socket.on>[0];
+let status: { masterSet: boolean; unlocked: boolean; expiresAt?: number; unavailable?: boolean };
+
+function Probe() {
+  gate = useVaultGate();
+  return null;
+}
+
+beforeEach(() => {
+  root = createRoot(document.createElement('div'));
+  status = { masterSet: true, unlocked: true, expiresAt: Date.now() + 60000 };
+  vi.spyOn(socket, 'on').mockImplementation(fn => {
+    receive = fn;
+    return () => {};
+  });
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+    if (url.endsWith('/status')) return Response.json(status);
+    if (url.endsWith('/unlock')) return Response.json({ token: 'fresh', expiresAt: Date.now() + 60000 });
+    return Response.json({ code: 'vault_locked' }, { status: 403 });
+  }));
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+  localStorage.clear();
+  setVaultUnlockToken('');
+});
+
+it('独立窗口只兑换一次并在锁定广播后清除令牌', async () => {
+  const redeem = vi.fn();
+  vi.stubGlobal('fetch', async (url: string, options: RequestInit) => {
+    if (url.endsWith('/redeem')) {
+      redeem(JSON.parse(String(options.body)));
+      return Response.json({ token: 'child', expiresAt: status.expiresAt });
+    }
+    return Response.json({ ...status, unlocked: vaultUnlockToken() === 'child' });
+  });
+  function Child() {
+    gate = useVaultGate('once');
+    return null;
+  }
+  await act(async () => root.render(<Child />));
+  await act(async () => root.render(<Child />));
+  expect(redeem).toHaveBeenCalledTimes(1);
+  expect(redeem).toHaveBeenCalledWith({ code: 'once' });
+  expect(vaultUnlockToken()).toBe('child');
+  expect(gate.locked).toBe(false);
+  act(() => receive({ t: 'vault.lock', state: 'locked' }));
+  expect(vaultUnlockToken()).toBe('');
+  expect(gate.locked).toBe(true);
+});
+
+it('fails closed when master state is unavailable', async () => {
+  status = { masterSet: false, unlocked: false, unavailable: true };
+  await act(async () => root.render(<Probe />));
+  expect(gate.unavailable && gate.locked).toBe(true);
+});
+
+it('expires even without a socket event', async () => {
+  vi.useFakeTimers();
+  status.expiresAt = Date.now() + 500;
+  await act(async () => root.render(<Probe />));
+  expect(gate.locked).toBe(false);
+  act(() => { vi.advanceTimersByTime(500); });
+  expect(gate.locked).toBe(true);
+});
+
+it('clears on socket lock and discards late results', async () => {
+  setVaultUnlockToken('old');
+  await act(async () => root.render(<Probe />));
+  const late = gate.withUnlock(async () => 'sensitive');
+  act(() => receive({ t: 'vault.lock', state: 'locked' }));
+  expect(gate.generation).toBe(1);
+  expect(gate.locked).toBe(true);
+  expect(vaultUnlockToken()).toBe('');
+  await expect(late).rejects.toMatchObject({ name: 'AbortError' });
+});
+
+it('locks on a protected mail response', async () => {
+  setVaultUnlockToken('old');
+  await act(async () => root.render(<Probe />));
+  await act(async () => { await expect(api.mailList()).rejects.toBeInstanceOf(VaultLockedError); });
+  expect(gate.locked).toBe(true);
+  expect(vaultUnlockToken()).toBe('');
+});
+
+it('shares one unlock across concurrent retries', async () => {
+  await act(async () => root.render(<Probe />));
+  const run = vi.fn().mockRejectedValueOnce(new VaultLockedError()).mockRejectedValueOnce(new VaultLockedError())
+    .mockResolvedValue('ok');
+  let results!: Promise<unknown[]>;
+  await act(async () => { results = Promise.all([gate.withUnlock(run), gate.withUnlock(run)]); });
+  expect(gate.locked).toBe(true);
+  await act(async () => gate.unlock('pw'));
+  await expect(results).resolves.toEqual(['ok', 'ok']);
+  expect(run).toHaveBeenCalledTimes(4);
+});
+
+it('keeps content unmounted while locked', async () => {
+  status.unlocked = false;
+  const render = vi.fn(() => null);
+  await act(async () => root.render(<VaultHub open mode="dock" onClose={vi.fn()} renderTab={render} />));
+  expect(document.querySelector('input[type=password]')).toBeTruthy();
+  expect(render).not.toHaveBeenCalled();
+});
+
+it('switches tabs and only follows new target sequences', async () => {
+  const show = (seq: number) => act(async () => root.render(
+    <VaultHub open mode="dock" onClose={vi.fn()} target={{ tab: 'mail', messageId: 'm', seq }}
+      renderTab={(tab, ctx) => <output>{tab}-{ctx.target?.seq}</output>} />,
+  ));
+  await show(1);
+  const output = () => document.querySelector('output')?.textContent;
+  expect(output()).toBe('mail-1');
+  const note = Array.from(document.querySelectorAll('button')).find(b => b.textContent === '备忘')!;
+  act(() => note.click());
+  await show(1);
+  expect(output()).toBe('note-');
+  await show(2);
+  expect(output()).toBe('mail-2');
+});
+
+it('allows access without a master password and refreshes on focus', async () => {
+  status = { masterSet: false, unlocked: false };
+  await act(async () => root.render(<Probe />));
+  expect(gate.locked).toBe(false);
+  status = { masterSet: true, unlocked: false };
+  await act(async () => { window.dispatchEvent(new Event('focus')); });
+  expect(gate.locked).toBe(true);
+});
+
+it('cancels a pending retry when the gate closes', async () => {
+  status.unlocked = false;
+  await act(async () => root.render(<Probe />));
+  const run = vi.fn(async () => 'sensitive');
+  const result = gate.withUnlock(run);
+  act(() => root.render(null));
+  await expect(result).rejects.toMatchObject({ name: 'AbortError' });
+  expect(run).not.toHaveBeenCalled();
+});
+
+it('keeps a refreshed token when a previous request returns locked', async () => {
+  setVaultUnlockToken('old');
+  await act(async () => root.render(<Probe />));
+  const result = gate.withUnlock(() => api.mailList());
+  setVaultUnlockToken('new');
+  await expect(result).rejects.toMatchObject({ name: 'AbortError' });
+  expect(vaultUnlockToken()).toBe('new');
+  expect(gate.locked).toBe(false);
+});

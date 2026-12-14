@@ -3,9 +3,11 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { DEFAULT_VAULT_SETTINGS, type MailNotice } from '@cosyee/shared';
+import { MailService } from '../mail/service.js';
 import { createHandler, type HttpDeps } from '../http.js';
-import { StateStore, Workspaces } from '../workspaces.js';
+import { sanitizeVaultSettings, StateStore, Workspaces } from '../workspaces.js';
 import { MemoryVaultKeystore } from './keystore.js';
 import { mergeItem } from './merge.js';
 import { VaultService } from './service.js';
@@ -36,9 +38,14 @@ async function startServer(noToken = false) {
   const dir = makeTmpDir();
   const gh = new FakeVaultGitHub();
   const keystore = new MemoryVaultKeystore();
+  const store = new StateStore(path.join(dir, 'state.json'));
+  const onLockChange = vi.fn();
   let now = Date.now();
   const vault = new VaultService({
     now: () => new Date(now),
+    onLockChange,
+    getSettings: () => store.getVaultSettings(),
+    setSettings: patch => store.setVaultSettings(patch),
     dir: () => path.join(dir, 'vault'),
     keystore,
     fetch: gh.fetch,
@@ -55,7 +62,6 @@ async function startServer(noToken = false) {
 
   const sessionToken = 'session-tok-vault-test';
   const agentToken = 'agent-tok-vault-test';
-  const store = new StateStore(path.join(dir, 'state.json'));
   let port = 0;
 
   const handler = createHandler({
@@ -74,6 +80,10 @@ async function startServer(noToken = false) {
     pricing: { table: () => ({ source: 'builtin', updatedAt: '', fetchedAt: 0, models: [] }) },
     authToken: noToken ? undefined : sessionToken,
     agentToken,
+    browser: {} as HttpDeps['browser'],
+    keepLogin: { list: () => [] } as unknown as HttpDeps['keepLogin'],
+    mail: { listAccounts: () => [], listMessages: async () => [] } as unknown as HttpDeps['mail'],
+    twoFa: { agentList: () => [] } as unknown as HttpDeps['twoFa'],
     vault,
   } as HttpDeps);
 
@@ -113,7 +123,7 @@ async function startServer(noToken = false) {
     return { status: r.status, json, raw: text };
   };
 
-  return { base: `http://127.0.0.1:${port}`, call, vault, sessionToken, agentToken, recoveryCode, advance(ms: number) { now += ms; } };
+  return { base: `http://127.0.0.1:${port}`, call, vault, store, onLockChange, now, sessionToken, agentToken, recoveryCode, advance(ms: number) { now += ms; } };
 }
 
 describe('vault/routes (真实 HTTP 鉴权与接口)', () => {
@@ -187,7 +197,9 @@ describe('vault/routes (真实 HTTP 鉴权与接口)', () => {
     expect((await call('GET', url, { useAgent: true })).status).toBe(403);
     await vault.setMaster('one', { current: undefined });
     expect((await upload(bytes)).status).toBe(403);
-    const res = await fetch(base + url, { headers });
+    expect((await fetch(base + url, { headers })).status).toBe(403);
+    const { token } = await vault.unlock('one');
+    const res = await fetch(base + url, { headers: { ...headers, 'x-cosyee-vault-unlock': token } });
     expect(res.headers.get('content-type')).toBe('image/png');
     expect(Buffer.from(await res.arrayBuffer())).toEqual(bytes);
     const next = vault.addAttachment('memo', 'image/heic', bytes);
@@ -215,12 +227,111 @@ describe('vault/routes (真实 HTTP 鉴权与接口)', () => {
     const status = await call('GET', '/api/vault/unlock/status', {
       noAuth: true, headers: { ...headers, 'x-cosyee-vault-unlock': String(token) },
     });
-    expect(status.json).toEqual({ masterSet: true, unlocked: true, expiresAt });
+    expect(status.json).toEqual({ masterSet: true, unlocked: true, expiresAt, autoLock: DEFAULT_VAULT_SETTINGS.autoLock });
     advance(900_000);
     expect((await reveal(String(token))).status).toBe(403);
     const next = (await post('unlock', { password: 'one' })).json.token;
     await post('lock');
     expect((await reveal(String(next))).status).toBe(403);
+  });
+
+  it('仅在验证主密码成功后保存有效的自动锁定时长', async () => {
+    const { call, vault, store, now } = await startServer();
+    const autoLock = { value: 2, unit: 'hour' };
+    for (const invalid of [undefined, null, { ...autoLock, value: 25 }, { ...autoLock, value: 0 },
+      { ...autoLock, value: 1.5 }, { value: 1441, unit: 'minute' }, { value: 1, unit: 'day' }]) {
+      expect(sanitizeVaultSettings({ autoLock: invalid }).autoLock).toEqual({ value: 15, unit: 'minute' });
+    }
+    await vault.setMaster('one', { current: null });
+    const unlock = (password: string) => call('POST', '/api/vault/unlock', {
+      headers: { 'sec-fetch-site': 'same-origin' }, body: { password, autoLock },
+    });
+    expect((await unlock('wrong')).status).toBe(403);
+    expect(store.getVaultSettings().autoLock).toEqual(DEFAULT_VAULT_SETTINGS.autoLock);
+    expect((await unlock('one')).json.expiresAt).toBe(now + 7_200_000);
+    await call('POST', '/api/vault/settings', { body: { autoLock: DEFAULT_VAULT_SETTINGS.autoLock } });
+    expect(store.getVaultSettings().autoLock).toEqual(autoLock);
+    expect((await vault.unlock('one')).expiresAt).toBe(now + 7_200_000);
+  });
+
+  it('跨窗口交接码限同源、单次、30 秒，共享截止时间与锁定状态', async () => {
+    const { call, vault, advance, onLockChange } = await startServer();
+    await vault.setMaster('one', { current: null });
+    const { token, expiresAt } = await vault.unlock('one');
+    const headers = { 'sec-fetch-site': 'same-origin' };
+    const issue = () => call('POST', '/api/vault/unlock/handoff', {
+      headers: { ...headers, 'x-cosyee-vault-unlock': token },
+    });
+    const redeem = (code: unknown) => call('POST', '/api/vault/unlock/redeem', { headers, body: { code } });
+    expect((await call('POST', '/api/vault/unlock/handoff', { headers })).status).toBe(403);
+    const { code } = (await issue()).json;
+    expect((await call('POST', '/api/vault/unlock/redeem', { body: { code } })).status).toBe(403);
+    advance(29_999);
+    const other = (await redeem(code)).json;
+    expect(other.expiresAt).toBe(expiresAt);
+    expect(other.token).not.toBe(token);
+    expect(vault.unlockStatus(other.token).unlocked).toBe(true);
+    expect((await redeem(code)).status).toBe(403);
+    const expired = (await issue()).json.code;
+    advance(30_000);
+    expect((await redeem(expired)).status).toBe(403);
+    const pending = (await issue()).json.code;
+    vault.lock();
+    expect(onLockChange).toHaveBeenLastCalledWith({ t: 'vault.lock', state: 'locked' });
+    expect((await redeem(pending)).status).toBe(403);
+    for (const t of [token, other.token]) expect(vault.unlockStatus(t).unlocked).toBe(false);
+  });
+
+  it('默认 15 分钟到期主动广播，读取不续期', async () => {
+    const { vault, advance, onLockChange, now } = await startServer();
+    await vault.setMaster('one', { current: null });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const { token, expiresAt } = await vault.unlock('one');
+      expect(expiresAt).toBe(now + 900_000);
+      advance(899_999);
+      vi.advanceTimersByTime(899_999);
+      expect(vault.unlockStatus(token).unlocked).toBe(true);
+      expect(onLockChange).toHaveBeenLastCalledWith({ t: 'vault.lock', state: 'unlocked', expiresAt });
+      advance(1);
+      vi.advanceTimersByTime(1);
+      expect(onLockChange).toHaveBeenLastCalledWith({ t: 'vault.lock', state: 'locked' });
+      expect(vault.unlockStatus(token).unlocked).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('未建库时免解锁，已有库未打开时不能当作未设置主密码', () => {
+    const dir = makeTmpDir();
+    const vault = new VaultService({ dir: () => dir, keystore: new MemoryVaultKeystore(), autoDiscover: false });
+    cleanups.push(() => vault.dispose());
+    expect(vault.isLocked()).toBe(false);
+    fs.writeFileSync(path.join(dir, 'vault.db'), '');
+    expect(vault.isLocked()).toBe(true);
+    expect(vault.unlockStatus(null)).toMatchObject({ unavailable: true, unlocked: false });
+  });
+
+  it('锁定保护界面与通知，保留代理访问，数据库不可用时拒绝读取', async () => {
+    const { call, vault } = await startServer();
+    const views = ['/api/mail/accounts', '/api/mail/messages', '/api/browser/keep-login', '/api/vault/items'];
+    const notice = { from: 'private', title: 'secret', code: '123456' } as MailNotice;
+    const notify = () => MailService.notifyEvent(notice, vault.isLocked());
+    for (const path of views) expect((await call('GET', path)).status).toBe(200);
+    await vault.setMaster('one', { current: null });
+    expect(notify()).toEqual({ t: 'mail.notify', count: 1 });
+    for (const path of views) expect((await call('GET', path)).status).toBe(403);
+    for (const path of ['/api/mail/agent/accounts', '/api/2fa/agent/list']) {
+      expect((await call('GET', path, { useAgent: true })).status).toBe(200);
+      expect((await call('GET', path)).status).toBe(403);
+    }
+    const { token } = await vault.unlock('one');
+    expect(notify()).toEqual({ t: 'mail.notify', notice });
+    const headers = { 'x-cosyee-vault-unlock': token };
+    for (const path of views) expect((await call('GET', path, { headers })).status).toBe(200);
+    vault['db']!.close();
+    expect((await call('GET', views[0]!, { headers })).status).toBe(403);
+    expect(notify()).toEqual({ t: 'mail.notify', count: 1 });
   });
 
   it('错误五次后限流一分钟，恢复码重置撤销令牌', async () => {
@@ -257,8 +368,8 @@ describe('vault/routes (真实 HTTP 鉴权与接口)', () => {
     const { call } = await startServer();
     const ai = { organize: { enabled: false, route: null, imageRoute: null }, search: { enabled: true, route: null } };
     const res = await call('POST', '/api/vault/settings', { body: { ai: { organize: { enabled: false } } } });
-    expect(res.json).toEqual({ ai });
-    expect((await call('GET', '/api/vault/settings')).json).toEqual({ ai });
+    expect(res.json).toEqual({ ...DEFAULT_VAULT_SETTINGS, ai });
+    expect((await call('GET', '/api/vault/settings')).json).toEqual({ ...DEFAULT_VAULT_SETTINGS, ai });
   });
 
   it('reveal 与写入 🔒 敏感值拒绝 agent 令牌及非 same-origin 请求，仅 session + same-origin 放行', async () => {

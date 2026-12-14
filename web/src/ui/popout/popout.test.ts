@@ -4,6 +4,8 @@ import {
   getPopoutPref,
   hasPanelWindowBridge,
   isValidPanelName,
+  mailWindowRedirect,
+  openPanelWindow,
   panelWindowPage,
   panelWindowUrl,
   parsePanelWindowMessage,
@@ -11,6 +13,9 @@ import {
   requestPanelWindow,
   setPopoutPref,
 } from './popout';
+import { vaultUnlockClient } from '../../core/vault/memoClient';
+import { setVaultUnlockToken } from '../../core/vault/unlockToken';
+import { hubWindowPayload, windowTarget } from '../vault/hub/windowTarget';
 import { getPanelWindowEntry, panelWindowDefaultOpts } from './registry';
 
 /** 两端互通的假 BroadcastChannel：postMessage 发给对端 */
@@ -35,6 +40,8 @@ function pair() {
 }
 
 afterEach(() => {
+  vi.restoreAllMocks();
+  setVaultUnlockToken('');
   vi.useRealTimers();
   localStorage.removeItem(popoutPrefKey('mail'));
   delete window.__cosyeePanelWindow;
@@ -81,6 +88,31 @@ describe('panel popout 地址、校验与偏好', () => {
     expect(hasPanelWindowBridge()).toBe(false);
     window.__cosyeePanelWindow = { open: async () => {}, close: async () => {} };
     expect(hasPanelWindowBridge()).toBe(true);
+  });
+});
+
+describe('保险箱独立窗口', () => {
+  it.each(['message', 'digest'])('邮件别名保留 %s 并复用 vault 窗口', async key => {
+    const url = new URL(mailWindowRedirect(`?panel=mail&${key}=m%3A1`)!);
+    expect(url.search).toBe(`?panel=vault&tab=mail&${key}=m%3A1`);
+    expect(windowTarget(url.searchParams, 2)).toMatchObject({ tab: 'mail', seq: 2, [key + 'Id']: 'm:1' });
+    expect(mailWindowRedirect(url.search)).toBeNull();
+    const open = vi.fn();
+    window.__cosyeePanelWindow = { open, close: vi.fn() };
+    await openPanelWindow('mail', { query: { [key]: 'm:1' } });
+    expect(open).toHaveBeenCalledWith('vault', { query: { tab: 'mail', [key]: 'm:1' } });
+  });
+
+  it('交接只发送一次性码和定位参数，失败或锁定仍可打开', async () => {
+    const handoff = vi.spyOn(vaultUnlockClient, 'handoff');
+    const target = { tab: 'otp', seq: 1, itemId: 'x' } as const;
+    const query = { tab: 'otp', item: 'x' };
+    expect(await hubWindowPayload(target)).toEqual({ query });
+    expect(handoff).not.toHaveBeenCalled();
+    setVaultUnlockToken('secret');
+    handoff.mockResolvedValueOnce({ code: 'once' }).mockRejectedValueOnce(new Error());
+    expect(await hubWindowPayload(target)).toEqual({ query, code: 'once' });
+    expect(await hubWindowPayload(target)).toEqual({ query });
   });
 });
 

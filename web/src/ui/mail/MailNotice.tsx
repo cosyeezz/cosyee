@@ -29,7 +29,7 @@ const defaultClient: MailNoticeClient = {
 export interface MailNoticeProps {
   /** 邮件面板开着时不显示 */
   suppressed: boolean;
-  onOpen: (messageId: string) => void;
+  onOpen: (messageId?: string) => void;
   onOpenDigest?: (digestId: string) => void;
   client?: MailNoticeClient;
 }
@@ -61,6 +61,7 @@ export function MailNotice({ suppressed, onOpen, onOpenDigest, client = defaultC
   const rootRef = useRef<HTMLDivElement>(null);
   const [items, setItems] = useState<Notice[]>([]);
   const [flash, setFlash] = useState<Notice | null>(null);
+  const [count, setCount] = useState(0);
   const [digestFlash, setDigestFlash] = useState<MailDigestEvent | null>(null);
   const [open, setOpen] = useState(false);
   const [err, setErr] = useState<string | null>(null);
@@ -82,13 +83,21 @@ export function MailNotice({ suppressed, onOpen, onOpenDigest, client = defaultC
   useEffect(
     () =>
       client.subscribe((m) => {
-        if (m.t === 'mail.notify') {
+        if (m.t === 'mail.notify' && !('notice' in m)) {
+          setItems([]);
+          setOpen(false);
+          setFlash(null);
+          setDigestFlash(null);
+          setCount(m.count);
+        } else if (m.t === 'mail.notify' && 'notice' in m) {
+          setCount(0);
           setItems((l) => [m.notice, ...l.filter((x) => x.id !== m.notice.id)].slice(0, MAX));
           setDigestFlash(null);
           setFlash(m.notice);
         } else if (m.t === 'mail.notices') {
           void reload();
         } else if (m.t === 'mail.digest') {
+          setCount(0);
           setFlash(null);
           setDigestFlash(m.digest);
         }
@@ -99,13 +108,14 @@ export function MailNotice({ suppressed, onOpen, onOpenDigest, client = defaultC
   // 横幅 6 秒后收起；鼠标停在上面时不收
   const [hover, setHover] = useState(false);
   useEffect(() => {
-    if ((!flash && !digestFlash) || hover) return;
+    if ((!flash && !digestFlash && !count) || hover) return;
     const t = window.setTimeout(() => {
       setFlash(null);
       setDigestFlash(null);
+      setCount(0);
     }, FLASH_MS);
     return () => window.clearTimeout(t);
-  }, [flash, digestFlash, hover]);
+  }, [flash, digestFlash, count, hover]);
 
   // 有验证码时每 15 秒刷新一次「是否过期」
   const hasCode = items.some((n) => n.code && n.expiresAt);
@@ -117,6 +127,7 @@ export function MailNotice({ suppressed, onOpen, onOpenDigest, client = defaultC
 
   useEffect(() => {
     if (suppressed) {
+      setCount(0);
       setOpen(false);
       setFlash(null);
       setDigestFlash(null);
@@ -146,13 +157,19 @@ export function MailNotice({ suppressed, onOpen, onOpenDigest, client = defaultC
     onOpenDigest?.(d.id);
   };
 
-  if (suppressed || (!flash && !digestFlash && !open && unread.length === 0)) return null;
+  if (suppressed || (!flash && !digestFlash && !count && !open && unread.length === 0)) return null;
 
-  const state = open ? 'open' : flash || digestFlash ? 'flash' : 'pill';
+  const state = open ? 'open' : flash || digestFlash || count ? 'flash' : 'pill';
 
   return createPortal(
     <div ref={rootRef} className="cz-mnotice" data-state={state} onMouseEnter={() => setHover(true)} onMouseLeave={() => setHover(false)}>
-      {digestFlash && !open ? (
+      {count > 0 ? (
+        <div className="cz-mnotice__flash" role="status">
+          <button type="button" className="cz-mnotice__main" onClick={() => { setCount(0); onOpen(); }}>
+            {count} 封新邮件
+          </button>
+        </div>
+      ) : digestFlash && !open ? (
         <div className="cz-mnotice__flash" role="status" aria-live="polite" key={`digest:${digestFlash.id}`}>
           <button
             type="button"

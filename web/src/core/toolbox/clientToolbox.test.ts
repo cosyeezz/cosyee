@@ -22,10 +22,10 @@ function emptyActive(): Record<ToolboxToolId, boolean> {
 }
 
 describe('工具箱注册表（registry）', () => {
-  it('包含全部 15 个工具，与 TOOLBOX_TOOL_IDS 一一对应', () => {
-    expect(TOOL_DEFS).toHaveLength(15);
+  it('包含全部 12 个工具，与 TOOLBOX_TOOL_IDS 一一对应', () => {
+    expect(TOOL_DEFS).toHaveLength(12);
     expect(TOOL_DEFS.map((t) => t.id)).toEqual([...TOOLBOX_TOOL_IDS]);
-    expect(TOOL_DEF_BY_ID.size).toBe(15);
+    expect(TOOL_DEF_BY_ID.size).toBe(12);
     for (const t of TOOL_DEFS) {
       expect(t.name.length).toBeGreaterThan(0);
       expect(t.iconName.length).toBeGreaterThan(0);
@@ -69,7 +69,7 @@ describe('客户端工具箱模式判定与数据构造', () => {
     }
 
     // 结果缓存：同一图标名返回一致字符串
-    expect(renderToolIconSvg('twofa')).toBe(descs.find((d) => d.id === 'twofa')!.icon);
+    expect(renderToolIconSvg('shield')).toBe(descs.find((d) => d.id === 'vault')!.icon);
 
     // onSelect 调到对应 id
     descs.find((d) => d.id === 'checkin')!.onSelect();
@@ -129,7 +129,7 @@ describe('useClientToolbox hook', () => {
     window.__cosyeeToolbox = { version: 1, register, setState };
 
     const customLayout = {
-      topbar: ['android', 'twofa'] as ToolboxToolId[],
+      topbar: ['android', 'twofa', 'mail'] as ToolboxToolId[],
       menu: [...TOOLBOX_TOOL_IDS],
     };
     const onSelectV1 = vi.fn();
@@ -173,7 +173,7 @@ describe('useClientToolbox hook', () => {
       expect(t.icon.startsWith('<svg')).toBe(true);
       expect(SVG_SHAPE_RE.test(t.icon)).toBe(true);
     }
-    expect(opts).toEqual({ initialLayout: customLayout });
+    expect(opts).toEqual({ initialLayout: { ...customLayout, topbar: ['android', 'vault'] } });
 
     expect(setState).toHaveBeenCalledWith('browser', { active: true });
     expect(setState).toHaveBeenCalledWith('checkin', { active: false, dot: 'warn' });
@@ -195,11 +195,11 @@ describe('useClientToolbox hook', () => {
     });
 
     expect(register).toHaveBeenCalledTimes(1);
-    registeredTools.find((t) => t.id === 'twofa')!.onSelect();
+    registeredTools.find((t) => t.id === 'vault')!.onSelect();
     expect(onSelectV1).not.toHaveBeenCalled();
-    expect(onSelectV2).toHaveBeenCalledWith('twofa');
+    expect(onSelectV2).toHaveBeenCalledWith('vault');
 
-    expect(setState).toHaveBeenCalledWith('twofa', { active: true });
+    expect(setState).toHaveBeenCalledWith('vault', { active: true });
     expect(setState).toHaveBeenCalledWith('speech', { active: false, dot: 'warn' });
     expect(setState).toHaveBeenCalledTimes(2);
 
@@ -218,7 +218,7 @@ describe('useClientToolbox hook', () => {
       );
     });
 
-    expect(setState).toHaveBeenCalledWith('twofa', { active: false });
+    expect(setState).toHaveBeenCalledWith('vault', { active: false });
     expect(setState).toHaveBeenCalledWith('browser', { active: false });
     expect(setState).toHaveBeenCalledWith('checkin', { active: false, dot: null });
     expect(setState).toHaveBeenCalledWith('speech', { active: false, dot: null });

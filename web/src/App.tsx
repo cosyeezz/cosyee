@@ -3,7 +3,7 @@
 import { lazy, Suspense } from 'react';
 import { MainApp } from './app/MainApp';
 import { isPopoutPage } from './ui/browser/popout';
-import { panelWindowPage } from './ui/popout/popout';
+import { mailWindowRedirect, panelWindowPage } from './ui/popout/popout';
 import { lazyRetry } from './core/lazyRetry';
 
 const BrowserWindowApp = lazyRetry(() => import('./ui/browser/BrowserWindowApp').then((m) => ({ default: m.BrowserWindowApp })), 'browser-window-app');
@@ -20,6 +20,8 @@ export function App() {
     );
   }
   // 通用面板独立窗口（桌面端 /?panel=<name>，按 ui/popout/registry.ts 路由）
+  const redirect = mailWindowRedirect(location.search);
+  if (redirect) history.replaceState(history.state, '', redirect);
   const panelName = panelWindowPage();
   if (panelName) {
     return (

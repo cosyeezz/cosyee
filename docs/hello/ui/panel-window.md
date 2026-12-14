@@ -22,6 +22,6 @@ paths:
 
 ## 新面板接入步骤
 
-1. **面板支持 window 模式**：组件接受 `mode?: 'modal' | 'window'`、`onPopout?`、`onDock?`；`window` 模式跳过 `useDismiss` / `useFocusTrap`、无遮罩且占满 100% 宽高（参考 `MailPanel.tsx` / `MailPanel.css`）。
+1. **面板支持 window 模式**：组件接受 `mode?: 'modal' | 'window'`、`onPopout?`、`onDock?`；`window` 模式跳过 `useDismiss` / `useFocusTrap`、无遮罩且占满 100% 宽高（保险箱由 `VaultHub.tsx` 的 window 模式处理，回停通过 onPopout 调用 onDock）。
 2. **编写薄窗口组件并在注册表登记一行**：实现接收 `PanelWindowProps`（`openEvent` / `onDock` / `onClose`）的组件（如 `MailWindowApp.tsx`），在 `web/src/ui/popout/registry.ts` 的 `PANEL_WINDOW_REGISTRY` 登记 `name`、标题、默认尺寸与 `lazyRetry` 组件。
 3. **主窗口接线与偏好持久化**：在 `MainApp.tsx` 使用 `usePanelWindowChannel(name, { onDock })` 与 `getPopoutPref(name)`；在 `client/src-tauri/src/titlebar.js` 的 `CARRY` 列表登记 `'cz-popout-<name>'`（切服务器时带走偏好）。

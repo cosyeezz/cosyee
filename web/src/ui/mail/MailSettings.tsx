@@ -111,7 +111,7 @@ export function MailSettingsView({ settings, onSave, onRunDigest, onOpenDigest }
             onChange={(v) => void save('sync', { syncMinutes: Number(v) })}
           />
         </SettingRow>
-        <p className="cz-mail-set__hint">新邮件在后台拉取并缓存到本机，打开邮件面板直接读本地；关闭后只在点「立即同步」时拉取。</p>
+        <p className="cz-mail-set__hint">新邮件在后台拉取并缓存到本机，打开邮件面板直接读本地；关闭后只在点「收信」时拉取。</p>
         <SettingRow label="自动加载远程图片">
           <Switch
             size="sm"

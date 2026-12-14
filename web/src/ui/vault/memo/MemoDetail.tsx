@@ -1,6 +1,14 @@
-// 保险箱条目详情（列表行展开区）：来源与标签、参数区（🔒 值由程序展示）、原图、Markdown 正文（可选中固定到行）、操作与修改历史
+import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem } from '../../kit';
+import { openInBrowserPanel } from '../../browser/links';
+import { MemoTile } from './MemoRow';
+import type { MemoData } from './useMemoTab';
+import type { VaultGate } from '../hub/useVaultGate';
+import type { TabsWebClient } from './TabsExtensionSection';
+import { MemoEditForm } from './MemoEditForm';
+import { MemoComposer } from './MemoComposer';
+import { VaultSettingsView } from './VaultSettingsView';
 import { useEffect, useState } from 'react';
-import { Badge, Button, Chip, IconButton } from '../../kit';
+import { Badge, Button, Chip, Dialog, IconButton } from '../../kit';
 import { SecretField } from '../../kit/SecretField';
 import { Icon } from '../../icons/Icon';
 import { Markdown } from '../../flow/Markdown';
@@ -30,7 +38,7 @@ export interface MemoDetailBodyProps {
   /** 补填待填的敏感值 */
   onFillSecret: (key: string) => void;
   onToast: (msg: string) => void;
-  /** 敏感操作需要解锁时由宿主弹出解锁框，解锁后重试 */
+  /** 由面板统一处理解锁和过期请求 */
   withUnlock: <T>(fn: () => Promise<T>) => Promise<T>;
   /** 只改 ui 桶（固定片段等），不动正文 */
   onPatchUi: PatchUi;
@@ -57,7 +65,7 @@ function fieldLabel(f: string): string {
   return FIELD_LABEL[f] ?? f;
 }
 
-/** 列表行展开后的详情：来源与标签、参数、原图、正文、操作、修改记录（标题由行头展示） */
+/** 条目详情：来源与标签、参数、原图、正文、操作、修改记录 */
 export function MemoDetailBody({
   item,
   types,
@@ -80,6 +88,9 @@ export function MemoDetailBody({
     }
   };
   const rows = paramRows(item, types);
+  const order = ['login.username', 'login.password', 'login.url'];
+  const rank = (key: string) => order.includes(key) ? order.indexOf(key) : order.length;
+  rows.sort((a, b) => rank(a.key) - rank(b.key));
   const customs = Object.entries(item.custom ?? {});
   const source = itemSource(item);
   const photo = itemPhoto(item);
@@ -109,22 +120,41 @@ export function MemoDetailBody({
       return v ?? '';
     });
 
+  const title = item.title || '未命名';
+  const raw = item.params['login.url'];
+  const url = (Array.isArray(raw) ? raw : [raw]).find((v): v is string => typeof v === 'string' && isUrlLike(v));
   return (
-    <div className="cz-vault-detail">
-      <div className="cz-vault-detail__meta">
-        {source && <Badge>{SOURCE_LABEL[source]}</Badge>}
-        {item.tags.map((t) => (
-          <Chip key={t} size="sm" tabIndex={-1}>
-            {t}
-          </Chip>
-        ))}
-        <span className="cz-vault-detail__uses">用过 {itemUses(item)} 次</span>
+    <div className="vh-dscroll">
+      <div className="vh-dhead">
+        <MemoTile large title={title} />
+        <div className="vh-dhead__text">
+          <h2>{title}</h2>
+          <div className="cz-vault-detail__meta">
+            {source && <Badge>{SOURCE_LABEL[source]}</Badge>}
+            {item.tags.map(t => <Chip key={t} size="sm" tabIndex={-1}>{t}</Chip>)}
+            <span>用过 {itemUses(item)} 次</span>
+          </div>
+        </div>
+        <div className="vh-dhead__actions">
+          {url && <Button size="sm" variant="neutral" onClick={e => openInBrowserPanel(e, url)}>
+            <Icon name="open-external" size={14} />打开网站
+          </Button>}
+          <Button variant="ghost" size="sm" onClick={onEdit}><Icon name="pencil" size={13} />编辑</Button>
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild><IconButton size="sm" aria-label="更多"><Icon name="more" size={15} /></IconButton></DropdownMenuTrigger>
+            <DropdownMenuContent align="end">
+              <DropdownMenuItem onSelect={onTogglePin}>{pinned ? '取消置顶' : '置顶'}</DropdownMenuItem>
+              <DropdownMenuItem onSelect={() => setHistoryOpen(v => !v)}>{historyOpen ? '收起修改记录' : '修改记录'}</DropdownMenuItem>
+              <DropdownMenuItem className="cz-vault-menu-danger" onSelect={onDelete}>删除</DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
+        </div>
       </div>
 
       {(rows.length > 0 || customs.length > 0) && (
-        <div className="cz-vault-fields">
+        <div className="vh-fields">
           {rows.map((r) => (
-            <FieldRow key={r.key} label={r.label} locked={r.sensitive}>
+            <FieldRow key={r.key} label={r.label}>
               {r.sensitive ? (
                 r.pending ? (
                   <>
@@ -140,7 +170,7 @@ export function MemoDetailBody({
                 <>
                   <span className="cz-vault-field__text" title={r.text ?? ''}>
                     {r.text && isUrlLike(r.text) ? (
-                      <a href={r.text} target="_blank" rel="noreferrer">
+                      <a className="vh-link" href={r.text} target="_blank" rel="noreferrer">
                         {r.text}
                       </a>
                     ) : (
@@ -162,13 +192,16 @@ export function MemoDetailBody({
             </FieldRow>
           ))}
           {customs.map(([fid, f]) => (
-            <FieldRow key={fid} label={f.name} locked={f.sensitive}>
+            <FieldRow key={fid} label={f.name}>
               {f.sensitive ? (
                 <SecretFieldWithClear onUsed={onUsed} what={f.name} onReveal={reveal(`x.${fid}`)} onToast={onToast} />
               ) : (
-                <span className="cz-vault-field__text" title={f.value ?? ''}>
-                  {f.value}
-                </span>
+                <>
+                  <span className="cz-vault-field__text">{f.value}</span>
+                  <IconButton size="sm" aria-label={`复制${f.name}`} onClick={() => void copy(f.value ?? '', f.name)}>
+                    <Icon name="copy" size={13} />
+                  </IconButton>
+                </>
               )}
             </FieldRow>
           ))}
@@ -178,47 +211,18 @@ export function MemoDetailBody({
       {photo && <MemoPhoto client={client} attachmentId={photo.id} />}
 
       {item.note ? (
-        <>
+        <section className="vh-section">
+          <h3>{item.types.includes('login') ? '备注' : '正文'}
+            <IconButton size="sm" aria-label="复制正文" onClick={() => void copy(item.note, '正文')}><Icon name="copy" size={13} /></IconButton>
+          </h3>
           <PinnableNote pins={pins} onPatchUi={onPatchUi} onToast={onToast}>
-            <Markdown className="cz-vault-note" text={item.note} variant="vault" onCopy={onUsed} />
+            <Markdown className="cz-vault-note vh-notebody" text={item.note} variant="vault" onCopy={onUsed} />
           </PinnableNote>
           <MemoPinList onUsed={onUsed} pins={pins} onPatchUi={onPatchUi} onToast={onToast} />
-        </>
+        </section>
       ) : rows.length === 0 && customs.length === 0 ? (
         <p className="cz-vault-note cz-vault-note--empty">这条还没有内容，点「编辑」补充。</p>
       ) : null}
-
-      <div className="cz-vault-detail__actions">
-        <Button variant="ghost" size="sm" onClick={onTogglePin}>
-          <Icon name={pinned ? 'bookmark-on' : 'bookmark'} size={13} />
-          {pinned ? '取消置顶' : '置顶'}
-        </Button>
-        <Button variant="ghost" size="sm" onClick={onEdit}>
-          <Icon name="pencil" size={13} />
-          编辑
-        </Button>
-        {item.note && (
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={() => {
-              void copy(item.note, '正文');
-            }}
-          >
-            <Icon name="copy" size={13} />
-            复制正文
-          </Button>
-        )}
-        <Button variant="ghost" size="sm" aria-expanded={historyOpen} onClick={() => setHistoryOpen((v) => !v)}>
-          <Icon name="history" size={13} />
-          修改记录
-        </Button>
-        <span className="cz-vault-detail__actions-spacer" />
-        <Button variant="ghost" size="sm" className="cz-vault-menu-danger" onClick={onDelete}>
-          <Icon name="trash" size={13} />
-          删除
-        </Button>
-      </div>
 
       {historyOpen && (
         <section className="cz-vault-history" aria-label="修改记录">
@@ -241,15 +245,12 @@ export function MemoDetailBody({
   );
 }
 
-export function FieldRow({ label, locked, children }: { label: string; locked: boolean; children: React.ReactNode }) {
+export function FieldRow({ label, children }: { label: string; children: React.ReactNode }) {
   return (
-    <>
-      <span className="cz-vault-field__label">
-        {locked && <Icon name="lock" size={11} />}
-        {label}
-      </span>
-      <div className="cz-vault-field__value">{children}</div>
-    </>
+    <div className="vh-field">
+      <span className="vh-field__label">{label}</span>
+      <div className="vh-field__value cz-vault-field__value">{children}</div>
+    </div>
   );
 }
 
@@ -318,5 +319,117 @@ export function MemoPhoto({ client, attachmentId }: { client: VaultMemoClient; a
     <a className="cz-vault-photo" href={url} target="_blank" rel="noreferrer">
       <img src={url} alt="拍照原图" />
     </a>
+  );
+}
+
+export function MemoDetail({ data, gate, tabsClient, devComposeText, onOpenSync }: {
+  data: MemoData;
+  gate: VaultGate;
+  tabsClient?: TabsWebClient;
+  devComposeText?: string;
+  onOpenSync?: () => void;
+}) {
+  const { view, client, settings, setSettings, setView, showToast, memoType, types, withUnlock, store, openItem,
+    selected, editing, saving, formError, saveEdit, editItem, setConfirmDelete, confirmDelete, doDelete, patchItemUi, record, togglePin } = data;
+  const organizeEnabled = settings?.ai.organize.enabled ?? true;
+  const main = (() => {
+    if (view === 'settings') {
+      return (
+        <VaultSettingsView gate={gate}
+          client={client}
+          settings={settings}
+          onSettings={setSettings}
+          onBack={() => setView('detail')}
+          onOpenSync={onOpenSync}
+          onToast={showToast}
+          tabsClient={tabsClient}
+        />
+      );
+    }
+    if (view === 'compose') {
+      return (
+        <MemoComposer
+          key={`compose-${memoType}`}
+          client={client}
+          types={types}
+          defaultType={memoType}
+          organizeEnabled={organizeEnabled}
+          withUnlock={withUnlock}
+          createItem={store.createItem}
+          onDone={(id) => {
+            openItem(id);
+            showToast('已保存');
+            void store.refresh();
+          }}
+          onCancel={() => setView('detail')}
+          initialText={devComposeText}
+        />
+      );
+    }
+    if (view === 'edit' && editing) {
+      const sensitiveHas: Record<string, boolean> = {};
+      for (const [k, v] of Object.entries(editing.params)) {
+        if (v && typeof v === 'object' && 'has' in v) sensitiveHas[k] = !!(v as { has: boolean }).has;
+      }
+      return (
+        <div className="cz-vault-main__scroll">
+          <div className="cz-vault-detail__head">
+            <IconButton aria-label="返回列表" variant="ghost" size="sm" onClick={() => setView('detail')}>
+              <Icon name="chevron-left" size={15} />
+            </IconButton>
+            <h2 className="cz-vault-detail__title">编辑「{editing.title || '未命名'}」</h2>
+          </div>
+          <MemoEditForm
+            key={`edit-${editing.id}`}
+            mode="edit"
+            initial={editing}
+            types={types}
+            sensitiveHas={sensitiveHas}
+            busy={saving}
+            error={formError}
+            submitLabel="保存"
+            storageKey="vault-memo-edit"
+            onSubmit={(v) => void saveEdit(editing, v)}
+            onCancel={() => setView('detail')}
+          />
+        </div>
+      );
+    }
+    if (!selected) return <div className="vh-dempty">{store.loading ? '正在读取…' : '请选择条目'}</div>;
+    const edit = () => editItem(selected.id);
+    return (
+      <MemoDetailBody key={selected.id} item={selected} types={types} client={client}
+        onEdit={edit} onDelete={() => setConfirmDelete(selected)} onFillSecret={edit}
+        onToast={showToast} withUnlock={withUnlock} onPatchUi={u => patchItemUi(selected.id, u)}
+        onUsed={() => record(selected.id)} onTogglePin={() => void togglePin(selected)} />
+    );
+  })();
+  return (
+    <div className="cz-vault-main">
+      {main}
+      {confirmDelete && (
+        <Dialog
+          title="删除这条？"
+          size="sm"
+          dismiss="outside"
+          alert
+          onClose={() => setConfirmDelete(null)}
+          footer={
+            <>
+              <Button variant="ghost" size="sm" onClick={() => setConfirmDelete(null)}>
+                保留
+              </Button>
+              <Button variant="danger" size="sm" onClick={() => void doDelete(confirmDelete)}>
+                删除
+              </Button>
+            </>
+          }
+        >
+          <p className="cz-vault-settings__desc">
+            「{confirmDelete.title || '未命名'}」及其 🔒 内容会从所有同步设备上删除。
+          </p>
+        </Dialog>
+      )}
+    </div>
   );
 }

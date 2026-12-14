@@ -45,7 +45,7 @@ import type { CheckinAccount, CheckinOverview } from './checkin/types';
 import type { MailAccount, MailAccountInput, MailArchivedListResponse, MailBatchRequest, MailBatchResult, MailCategoryFilter, MailDigestDetail, MailDigestKind, MailDigestSummary, MailFillField, MailListResponse, MailMessage, MailNotice, MailOAuthJob, MailOAuthStart, MailPreset, MailRevealField, MailSettings, MailSettingsPatch, MailTestResult } from '@cosyee/shared';
 import type { AddressCountry, AddressGenerateInput, AddressPlaceList, AddressRecord, KeepLoginCredentialCandidate, KeepLoginInput, KeepLoginItem, KeepLoginLoginResult } from '@cosyee/shared';
 import type { ScheduleJobSnapshot, ScheduleRunRecord, ScheduleTask, ScheduleTaskRun, ScheduleTaskSpec } from '@cosyee/shared';
-import { vaultUnlockToken } from './vault/unlockToken';
+import { clearVaultUnlock, vaultUnlockToken } from './vault/unlockToken';
 import { HISTORY_PAGE_TURNS } from './historyCache';
 
 export { HISTORY_PAGE_TURNS };
@@ -99,15 +99,35 @@ export function isTransientDisconnectError(err: unknown, wsConnected = true): bo
   return TRANSIENT_HTTP_RE.test(msg) || NETWORK_ERR_RE.test(msg);
 }
 
+export class VaultLockedError extends Error {
+  constructor() {
+    super('请先解锁保险箱');
+    this.name = 'VaultLockedError';
+  }
+}
+
+export function isVaultLockedError(e: unknown): boolean {
+  return e instanceof VaultLockedError ||
+    (e instanceof ApiError && e.status === 403 && e.data?.code === 'vault_locked');
+}
+
+export function checkVaultLock(error: ApiError, sent: string) {
+  if (isVaultLockedError(error)) {
+    clearVaultUnlock(sent);
+    throw new VaultLockedError();
+  }
+}
+
 async function req<T>(
   method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
   url: string,
   body?: unknown,
   signal?: AbortSignal,
+  responseType: 'json' | 'blob' = 'json',
 ): Promise<T> {
   const token = vaultUnlockToken();
   const headers: Record<string, string> = { 'content-type': 'application/json' };
-  if (token && (url.startsWith('/api/2fa/') || url.startsWith('/api/vault/') || url.startsWith('/api/mail/accounts/') || url.startsWith('/api/browser/keep-login/'))) {
+  if (token && /^\/api\/(?:2fa|vault|mail|browser\/keep-login)(?:[/?]|$)/.test(url)) {
     headers['x-cosyee-vault-unlock'] = token;
   }
   const res = await fetch(url, {
@@ -116,12 +136,15 @@ async function req<T>(
     body: body === undefined ? undefined : JSON.stringify(body),
     ...(signal ? { signal } : {}),
   });
+  if (res.ok && responseType === 'blob') return await res.blob() as T;
   const raw = await res.json().catch(() => ({}));
   if (!res.ok) {
     const data = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
     const error = data.error;
     const message = error && typeof error === 'object' && 'message' in error ? error.message : error;
-    throw new ApiError(typeof message === 'string' ? message : `HTTP ${res.status}`, res.status, data);
+    const failure = new ApiError(typeof message === 'string' ? message : `HTTP ${res.status}`, res.status, data);
+    checkVaultLock(failure, token);
+    throw failure;
   }
   return raw as T;
 }
@@ -713,9 +736,9 @@ export const api = {
   mailMessage: (id: string) => req<MailMessage>('GET', `/api/mail/messages/${encodeURIComponent(id)}`),
   mailSetSeen: (id: string, seen: boolean) =>
     req<{ ok: true }>('POST', `/api/mail/messages/${encodeURIComponent(id)}/seen`, { seen }),
-  /** 附件地址：图片 inline 预览；download=true 时以附件下载 */
-  mailAttachmentUrl: (id: string, index: number, download = false) =>
-    `/api/mail/messages/${encodeURIComponent(id)}/attachments/${index}${download ? '?download=1' : ''}`,
+  /** 用解锁请求头读取附件，预览和下载共用 */
+  mailAttachment: (id: string, index: number, download = false, signal?: AbortSignal) =>
+    req<Blob>('GET', `/api/mail/messages/${encodeURIComponent(id)}/attachments/${index}${download ? '?download=1' : ''}`, undefined, signal, 'blob'),
   /** 重要邮件通知（浮窗）：最近 ≤10 条；标已读（不传 ids = 全部） */
   mailNotices: () => req<MailNotice[]>('GET', '/api/mail/notices'),
   mailNoticesRead: (ids?: string[]) => req<{ ok: true }>('POST', '/api/mail/notices/read', ids ? { ids } : {}),

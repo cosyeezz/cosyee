@@ -1,4 +1,4 @@
-// 主密码解锁框：查看或修改 🔒 值前弹出，解锁 15 分钟，令牌只存在页面内存里
+// 主密码解锁框：查看或修改 🔒 值前弹出，令牌只存在页面内存里
 import { useState } from 'react';
 import { Button, Dialog, TextField } from '../../kit';
 import type { VaultMemoClient } from '../../../core/vault/memoClient';
@@ -52,7 +52,7 @@ export function UnlockDialog({ client, onUnlocked, onCancel }: UnlockDialogProps
           void submit();
         }}
       >
-        <p className="cz-vault-settings__desc">查看或修改密码等 🔒 内容需要主密码，解锁后 15 分钟内有效。</p>
+        <p className="cz-vault-settings__desc">查看或修改密码等 🔒 内容需要主密码，解锁后会按设置自动上锁。</p>
         <TextField
           type="password"
           autoComplete="current-password"

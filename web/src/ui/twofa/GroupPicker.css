@@ -79,7 +79,7 @@
 /* ───── 下拉层（实底，避免磨砂面板里 backdrop-filter 嵌套穿底） ───── */
 .cz-2fa-gp-pop {
   position: fixed;
-  z-index: 90;
+  z-index: 110;
   display: flex;
   flex-direction: column;
   padding: 4px;

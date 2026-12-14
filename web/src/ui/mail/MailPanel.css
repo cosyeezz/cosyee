@@ -1,87 +1,26 @@
-/* 工具箱「邮件」：居中大模态，磨砂 + 发丝边 + 顶沿高光。只用 design/ui-spec.json 的变量，mac / win 一致。
-   宽屏三栏：智能分类与邮箱 / 列表（AI 摘要 + 分类标签）/ 正文（AI 卡片 + 沙箱正文）；
-   ≤1023px 左栏收成列表上方芯片行；≤720px 列表与正文两级；≤600px 全屏。 */
-
-.cz-mail-scrim {
-  position: fixed;
-  inset: 0;
-  z-index: 105;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: var(--sp-5);
-  background: var(--scrim);
-  -webkit-backdrop-filter: blur(6px) saturate(1.2);
-  backdrop-filter: blur(6px) saturate(1.2);
-  transition: opacity 180ms var(--ease-out, ease-out);
-}
-@starting-style { .cz-mail-scrim { opacity: 0; } }
-.cz-mail-scrim.is-leaving { opacity: 0; transition-duration: 140ms; pointer-events: none; }
-
-.cz-mail {
-  width: 100%;
-  max-width: 1240px;
-  height: min(88vh, 880px);
-  display: flex;
-  flex-direction: column;
-  border-radius: var(--r-xl);
-  border: 1px solid var(--border-strong);
-  background: color-mix(in srgb, var(--bg-menu) 92%, transparent);
-  -webkit-backdrop-filter: var(--mat-blur);
-  backdrop-filter: var(--mat-blur);
-  box-shadow: var(--mat-hi), var(--shadow);
-  color: var(--text);
-  font-size: var(--fs-sm);
-  overflow: hidden;
-  transition: opacity 180ms var(--ease-out, ease-out), transform 220ms cubic-bezier(.2, .9, .3, 1.05);
-}
-.cz-mail[data-view="accounts"],
-.cz-mail[data-view="settings"] { max-width: 640px; height: auto; max-height: min(88vh, 880px); }
-:root[data-theme="light"] .cz-mail { background: color-mix(in srgb, var(--bg-menu) 96%, transparent); }
-@starting-style { .cz-mail { opacity: 0; transform: translateY(8px) scale(.98); } }
-.cz-mail.is-leaving {
-  opacity: 0;
-  transform: translateY(4px) scale(.985);
-  transition-duration: 140ms;
-  transition-timing-function: cubic-bezier(.4, 0, 1, 1);
+/* 邮件标签的列表、阅读器与管理页 */
+.vh-list--mail .cz-mail-list { display: flex; flex-direction: column; min-height: 0; min-width: 0; }
+.cz-mail-list .vh-list__tools { flex-direction: row; align-items: center; }
+.cz-mail-list .vh-list__tools .ui-input-wrap { min-width: 0; }
+.cz-mail-list .vh-list__foot { flex: none; }
+.cz-mail-nav-row { display: flex; align-items: center; }
+.cz-mail-nav-row .vh-rail__item { flex: 1; min-width: 0; }
+.cz-mail-nav-row .cz-mail-nav__clean { flex: none; color: var(--text-3); }
+.vh-body--mail .cz-mail-body, .vh-body--mail .cz-mail-reader { height: 100%; }
+.vh-body--mail .cz-mail-digests { grid-template-columns: minmax(0, 1fr); }
+@container vhd (max-width: 550px) {
+  .cz-mail-acct-row { flex-wrap: wrap; }
+  .cz-mail-form__row { flex-direction: column; }
+  .cz-mail-form__port { flex: none; }
+  .cz-mail-reader { --mail-gut: var(--sp-3); }
 }
 
-/* 独立窗口模式：铺满整个 OS 窗口，无遮罩、无圆角边框阴影、无入场动画 */
-.cz-mail-scrim.is-window {
-  padding: 0;
-  background: transparent;
-  -webkit-backdrop-filter: none;
-  backdrop-filter: none;
-  transition: none;
-}
-@starting-style { .cz-mail-scrim.is-window { opacity: 1; } }
 
-.cz-mail.is-window,
-.cz-mail.is-window[data-view="accounts"],
-.cz-mail.is-window[data-view="settings"] {
-  width: 100%;
-  max-width: none;
-  height: 100%;
-  max-height: none;
-  border: 0;
-  border-radius: 0;
-  background: var(--bg);
-  -webkit-backdrop-filter: none;
-  backdrop-filter: none;
-  box-shadow: none;
-  transition: none;
-}
-:root[data-theme="light"] .cz-mail.is-window { background: var(--bg); }
-@starting-style { .cz-mail.is-window { opacity: 1; transform: none; } }
-
-.cz-mail-sr {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  overflow: hidden;
-  clip-path: inset(50%);
-  white-space: nowrap;
-}
+.cz-mail-list .vh-list__tools .ui-btn { flex: none; }
+.vh-body--mail .ui-badge--warn, .vh-body--mail .ui-badge--ok { color: var(--text); }
+.vh-body--mail .cz-mail-item__row--ai { min-height: 24px; }
+.vh-body--mail .cz-mail-digest-link { min-height: var(--ctl-sm); height: auto; padding-block: 3px; }
+.vh-body--mail .cz-mail-digest-link__txt { white-space: normal; overflow-wrap: anywhere; }
 
 /* 同步中的旋转图标（标题栏刷新按钮、OAuth 等待态） */
 .cz-mail-spin > svg,
@@ -90,145 +29,9 @@ svg.cz-mail-spin { animation: cz-mail-spin 900ms linear infinite; }
 span.cz-mail-spin { display: inline-flex; }
 @keyframes cz-mail-spin { to { transform: rotate(360deg); } }
 
-/* ───── 头部 ───── */
-.cz-mail-head {
-  flex: none;
-  display: flex;
-  align-items: center;
-  gap: var(--sp-2);
-  padding: var(--sp-3) var(--sp-3) var(--sp-3) var(--sp-4);
-  border-bottom: 1px solid color-mix(in srgb, var(--border) 65%, transparent);
-}
-.cz-mail-head__ic {
-  flex: none;
-  width: var(--ctl-lg);
-  height: var(--ctl-lg);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  border-radius: var(--r-sm);
-  background: color-mix(in srgb, var(--accent) 14%, transparent);
-  color: var(--accent);
-}
-.cz-mail-head__info { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
-.cz-mail-head__title { font-size: var(--fs-md); font-weight: 600; white-space: nowrap; }
-.cz-mail-head__sub {
-  font-size: var(--fs-xs);
-  color: var(--text-3);
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.cz-mail-head__search { flex: 0 1 auto; width: min(300px, 36%); }
-
-/* ───── 主体网格 ───── */
-.cz-mail-body {
-  flex: 1 1 auto;
-  min-height: 0;
-  display: grid;
-  grid-template-columns: 192px minmax(0, 368px) minmax(0, 1fr);
-}
-/* 账号页 / 设置页：单列滚动；整理页 / 已归档页：占满高度 */
 .cz-mail-body--page { display: block; overflow: auto; overscroll-behavior: contain; }
 .cz-mail-body--page > .cz-mail-banner { margin: var(--sp-3) var(--sp-5) 0; }
 .cz-mail-body--full { display: flex; flex-direction: column; overflow: hidden; }
-
-/* ───── 左栏：智能分类 + 邮箱 + 底部管理 ───── */
-.cz-mail-side {
-  min-width: 0;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  gap: var(--sp-1);
-  padding: var(--sp-3) var(--sp-2) var(--sp-2);
-  overflow: auto;
-  background: color-mix(in srgb, var(--bg-sidebar) 45%, transparent);
-  border-right: 1px solid color-mix(in srgb, var(--border) 65%, transparent);
-}
-.cz-mail-side__group { display: flex; flex-direction: column; gap: 1px; }
-.cz-mail-side__group--sep {
-  margin-top: var(--sp-1);
-  padding-top: var(--sp-2);
-  border-top: 1px solid color-mix(in srgb, var(--border) 50%, transparent);
-}
-.cz-mail-nav-row {
-  position: relative;
-  display: flex;
-  align-items: center;
-  min-width: 0;
-}
-.cz-mail-nav-row > .cz-mail-nav { flex: 1 1 auto; min-width: 0; }
-.cz-mail-nav__clean {
-  flex: none;
-  opacity: 0;
-  transition: opacity var(--dur-fast) var(--ease-out, ease-out);
-}
-.cz-mail-nav-row:hover .cz-mail-nav__clean,
-.cz-mail-nav-row:focus-within .cz-mail-nav__clean { opacity: 1; }
-.cz-mail-side__label {
-  padding: var(--sp-3) var(--sp-2) var(--sp-1);
-  font-size: var(--fs-2xs);
-  font-weight: 600;
-  letter-spacing: .04em;
-  color: var(--text-2);
-}
-.cz-mail-side__foot {
-  margin-top: auto;
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-  padding-top: var(--sp-2);
-  border-top: 1px solid color-mix(in srgb, var(--border) 50%, transparent);
-}
-
-.cz-mail-nav {
-  position: relative;
-  display: flex;
-  align-items: center;
-  gap: var(--sp-2);
-  min-height: var(--ctl-lg);
-  padding: 0 var(--sp-2);
-  border: 0;
-  border-radius: var(--r-sm);
-  background: transparent;
-  color: var(--text-2);
-  font: inherit;
-  font-size: var(--fs-sm);
-  text-align: left;
-  cursor: pointer;
-  transition: background-color 120ms var(--ease-out, ease-out), color 120ms var(--ease-out, ease-out);
-}
-.cz-mail-nav:hover { background: var(--bg-hover); color: var(--text); }
-.cz-mail-nav[aria-pressed="true"] {
-  background: var(--bg-active);
-  color: var(--text);
-  font-weight: 500;
-  box-shadow: var(--mat-hi);
-}
-.cz-mail-nav:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
-.cz-mail-nav:active { transform: scale(.98); }
-.cz-mail-nav__ic {
-  flex: none;
-  width: 16px;
-  height: 16px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--text-3);
-}
-.cz-mail-nav[aria-pressed="true"] .cz-mail-nav__ic { color: var(--accent); }
-.cz-mail-nav__name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.cz-mail-nav__n {
-  flex: none;
-  font-size: var(--fs-2xs);
-  font-weight: 500;
-  font-variant-numeric: tabular-nums;
-  color: var(--text-2);
-}
-.cz-mail-nav[aria-pressed="true"] .cz-mail-nav__n { color: var(--text); }
-.cz-mail-nav .ui-status-dot { flex: none; }
-
 /* 邮箱标识：短竖色条（圆点像告警红点），侧栏、阅读页、归档、账号页统一 */
 .cz-mail-acct__dot {
   flex: none;
@@ -238,36 +41,6 @@ span.cz-mail-spin { display: inline-flex; }
   background: var(--acct, var(--text-3));
 }
 
-/* ───── 中栏：列表 ───── */
-.cz-mail-list {
-  min-width: 0;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  border-right: 1px solid color-mix(in srgb, var(--border) 65%, transparent);
-}
-
-/* 窄屏才出现的筛选行：邮箱下拉 | 分类芯片（换行而不横向滚动，避免入口被挤出视野） */
-.cz-mail-chips {
-  flex: none;
-  display: none;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: var(--sp-1);
-  padding: var(--sp-2) var(--sp-3);
-}
-.cz-mail-chips > .cz-mail-chips__acct { flex: none; max-width: 180px; }
-/* 管理邮箱 / 设置：宽屏在侧栏底部，窄屏放到头部 */
-.cz-mail-head__narrow { display: none; }
-.cz-mail-chips > .ui-chip { flex: none; max-width: 180px; }
-.cz-mail-chips .cz-mail-nav__n { margin-left: 2px; }
-.cz-mail-chips__sep {
-  flex: none;
-  width: 1px;
-  height: 16px;
-  margin: 0 var(--sp-1);
-  background: var(--border-strong);
-}
 
 .cz-mail-banner {
   flex: none;
@@ -420,6 +193,7 @@ span.cz-mail-spin { display: inline-flex; }
 .cz-mail-item:not(.is-unread)::before { opacity: .45; }
 .cz-mail-item:hover { background: var(--bg-hover); }
 .cz-mail-item[aria-current="true"] { background: var(--bg-active); box-shadow: var(--mat-hi); }
+.cz-mail-item[aria-current="true"] :is(.cz-mail-item__sum, .cz-mail-item__date) { color: var(--text-2); }
 .cz-mail-item.is-checked { background: color-mix(in srgb, var(--accent) 12%, transparent); }
 .cz-mail-item.is-checked:hover { background: color-mix(in srgb, var(--accent) 16%, transparent); }
 .cz-mail-item:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
@@ -1517,20 +1291,7 @@ span.cz-mail-spin { display: inline-flex; }
 .cz-mail-digest-item__arr { flex: none; color: var(--text-3); }
 
 /* ───── 响应式 ───── */
-@media (max-width: 1023px) {
-  .cz-mail-body { grid-template-columns: minmax(0, 340px) minmax(0, 1fr); }
-  .cz-mail-side { display: none; }
-  .cz-mail-chips { display: flex; }
-  .cz-mail-head > .cz-mail-head__narrow { display: inline-flex; }
-}
-
 @media (max-width: 720px) {
-  .cz-mail-body { grid-template-columns: minmax(0, 1fr); }
-  .cz-mail-list { border-right: 0; }
-  .cz-mail-head { flex-wrap: wrap; gap: var(--sp-1); padding: var(--sp-2) var(--sp-3); }
-  /* 换行容器里按内容宽度会先把按钮挤到下一行；基准 0 让标题区先收缩、副标题省略 */
-  .cz-mail-head__info { flex-basis: 0; min-width: 56px; }
-  .cz-mail-head__search { order: 10; flex: 1 1 100%; width: auto; min-width: 0; }
   .cz-mail-reader { --mail-gut: var(--sp-3); }
   .cz-mail-reader__head { padding: var(--sp-2) var(--mail-gut) var(--sp-3); }
   .cz-mail-reader__top > .ui-icon-btn { margin: 0 0 0 calc(-1 * var(--sp-2)); }
@@ -1550,16 +1311,6 @@ span.cz-mail-spin { display: inline-flex; }
 }
 
 @media (max-width: 600px) {
-  .cz-mail-scrim { padding: 0; }
-  .cz-mail,
-  .cz-mail[data-view="accounts"],
-  .cz-mail[data-view="settings"] {
-    max-width: none;
-    height: 100%;
-    max-height: none;
-    border: 0;
-    border-radius: 0;
-  }
   .cz-mail-ai { padding: var(--sp-3); }
   .cz-mail-ai__sum { font-size: var(--fs-md); }
   .cz-mail-code { padding-left: var(--sp-3); }
@@ -1567,9 +1318,6 @@ span.cz-mail-spin { display: inline-flex; }
 
 /* 触屏：点击区不小于 44px */
 @media (pointer: coarse) {
-  .cz-mail-chips > .ui-chip { height: var(--ctl-xl); }
-  .cz-mail-nav { min-height: 44px; }
-  .cz-mail-nav__clean { opacity: 1; }
   .cz-mail-item { min-height: 60px; }
   .cz-mail-item__more { opacity: 1; }
   .cz-mail-file { height: 44px; }
@@ -1578,8 +1326,8 @@ span.cz-mail-spin { display: inline-flex; }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .cz-mail, .cz-mail-scrim, .cz-mail-item, .cz-mail-nav, .cz-mail-file, .cz-mail-form__more > svg { transition: none; }
-  .cz-mail-item:active, .cz-mail-nav:active { transform: none; }
+  .cz-mail-item, .cz-mail-file, .cz-mail-form__more > svg { transition: none; }
+  .cz-mail-item:active { transform: none; }
   .cz-mail-body.is-reading .cz-mail-reader, .cz-mail-preview { animation: none; }
   .cz-mail-spin > svg, span.cz-mail-spin { animation-duration: 2.4s; }
   .cz-mail-ai, .cz-mail-ai > *, .cz-mail-code::after, .cz-mail-code.is-done .cz-mail-code__v, .cz-mail-ai__fail-ic { animation: none; }

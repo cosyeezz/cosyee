@@ -45,9 +45,11 @@ function makeStubClient(items: VaultItemView[], overrides: Partial<VaultMemoClie
     listTags: vi.fn(async () => []),
     listTypes: vi.fn(async () => []),
     getSettings: vi.fn(async () => ({
+      autoLock: { value: 15, unit: 'minute' as const },
       ai: { organize: { enabled: true, route: null }, search: { enabled: true, route: null } },
     })),
     saveSettings: vi.fn(async () => ({
+      autoLock: { value: 15, unit: 'minute' as const },
       ai: { organize: { enabled: true, route: null }, search: { enabled: true, route: null } },
     })),
     unlockStatus: vi.fn(async () => ({ masterSet: true, unlocked: true })),

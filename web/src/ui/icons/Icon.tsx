@@ -46,7 +46,7 @@ export type IconName =
   // 账号弹层：管理账号
   | 'users'
   // 两步验证（2FA）
-  | 'twofa' | 'lock' | 'key' | 'puzzle' | 'upload' | 'cloud' | 'more' | 'grip' | 'tag' | 'folder-plus'
+  | 'shield' | 'twofa' | 'lock' | 'key' | 'puzzle' | 'upload' | 'cloud' | 'more' | 'grip' | 'tag' | 'folder-plus'
   // 内置终端：历史、重新执行
   | 'history' | 'play'
   // 视频文件 / 视频任务
@@ -500,6 +500,7 @@ const SIMPLE: Record<string, JSX.Element> = {
       <path d="M12.6 1.8v3M11.1 3.3h3" />
     </>
   ),
+  shield: <path d="M8 2.1L3.4 4v3.5c0 3 1.9 5.2 4.6 6.2 2.7-1 4.6-3.2 4.6-6.2V4z" />,
   // 两步验证：盾牌 + 钥匙（与 titlebar.js 里的 twofa 同形）
   twofa: (
     <>

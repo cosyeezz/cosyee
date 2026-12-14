@@ -32,7 +32,7 @@ export interface PanelWindowBridge {
 }
 
 export type PanelWindowMessage =
-  | { type: 'hello' }
+  | { type: 'hello'; tab?: string }
   | { type: 'bye' }
   | { type: 'ping' }
   | { type: 'open'; payload?: unknown }
@@ -74,16 +74,23 @@ export function panelWindowUrl(
   return u.toString();
 }
 
+export function mailWindowRedirect(search: string): string | null {
+  const params = new URLSearchParams(search);
+  if (params.get('panel') !== 'mail') return null;
+  return panelWindowUrl('vault', { tab: 'mail', message: params.get('message'), digest: params.get('digest') });
+}
+
 export function openPanelWindow(name: string, opts?: PanelWindowOptions): Promise<void> {
   const bridge = panelWindowBridge();
   if (!bridge) return Promise.reject(new Error('当前环境不支持独立窗口'));
+  if (name === 'mail') return bridge.open('vault', { ...opts, query: { ...opts?.query, tab: 'mail' } });
   return bridge.open(name, opts);
 }
 
 export function closePanelWindow(name: string): Promise<void> {
   const bridge = panelWindowBridge();
   if (!bridge) return Promise.resolve();
-  return bridge.close(name);
+  return bridge.close(name === 'mail' ? 'vault' : name);
 }
 
 export function popoutPrefKey(name: string): string {
@@ -115,6 +122,7 @@ export function parsePanelWindowMessage(data: unknown): PanelWindowMessage | nul
   const m = data as Record<string, unknown>;
   switch (m.type) {
     case 'hello':
+      return str(m.tab) ? { type: 'hello', tab: m.tab } : { type: 'hello' };
     case 'bye':
     case 'ping':
       return { type: m.type };

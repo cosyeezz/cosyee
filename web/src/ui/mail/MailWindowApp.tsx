@@ -2,7 +2,7 @@
 // 只处理邮件特有状态：读取初始 ?message= / ?digest=，以及收到主窗口 open(payload) 时切换到对应邮件或整理。
 import { useEffect, useState } from 'react';
 import type { PanelWindowProps } from '../popout/registry';
-import MailPanel from './MailPanel';
+import { VaultHub } from '../vault/hub/VaultHub';
 
 function initialParam(key: string, search: string = location.search): string | null {
   const id = new URLSearchParams(search).get(key);
@@ -38,13 +38,12 @@ export function MailWindowApp({ openEvent, onDock, onClose }: PanelWindowProps) 
   }, [openEvent]);
 
   return (
-    <MailPanel
+    <VaultHub key={JSON.stringify([target, digestTarget])}
       open
       mode="window"
       onClose={onClose}
-      onDock={onDock}
-      initialMessageId={target}
-      initialDigestId={digestTarget}
+      onPopout={onDock}
+      target={{ tab: 'mail', seq: 1, messageId: target ?? undefined, digestId: digestTarget ?? undefined }}
     />
   );
 }

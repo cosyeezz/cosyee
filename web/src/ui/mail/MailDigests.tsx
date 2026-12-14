@@ -68,12 +68,15 @@ export function MailDigests({
     [loadDigest],
   );
 
+  const listSeq = useRef(0);
   const refreshList = useCallback(
     async (pickId?: string | null) => {
+      const seq = ++listSeq.current;
       setListLoading(true);
       setListErr(null);
       try {
         const list = await loadDigests({ limit: 60 });
+        if (seq !== listSeq.current) return;
         setSummaries(list);
         const targetId = pickId ?? initialDigestId ?? (!twoLevel ? list[0]?.id ?? null : null);
         if (targetId) {
@@ -83,9 +86,12 @@ export function MailDigests({
           setDetail(null);
         }
       } catch (e) {
-        setListErr(errText(e));
+        if (seq === listSeq.current) {
+          setListErr(errText(e));
+          if (pickId) void openDetail(pickId);
+        }
       } finally {
-        setListLoading(false);
+        if (seq === listSeq.current) setListLoading(false);
       }
     },
     [initialDigestId, loadDigests, openDetail, twoLevel],
@@ -93,6 +99,7 @@ export function MailDigests({
 
   useEffect(() => {
     void refreshList(initialDigestId);
+    return () => { listSeq.current++; detailSeq.current++; };
   }, [initialDigestId]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const handleRunNow = async () => {
@@ -222,6 +229,7 @@ export function MailDigests({
             <div className="cz-mail-blank" role="alert">
               <div className="cz-mail-blank__title">读取整理失败</div>
               <div className="cz-mail-err">{detailErr}</div>
+              {twoLevel && <Button size="sm" variant="ghost" onClick={() => setSelId(null)}>返回整理列表</Button>}
               {selId && <Button size="sm" variant="neutral" onClick={() => void openDetail(selId)}>重试</Button>}
             </div>
           ) : !detail ? (

@@ -1,174 +1,16 @@
-/* 工具箱「登录态」：居中模态，材质同定时任务面板（磨砂 + 发丝边 + 顶沿高光）。
-   左列表 + 右详情；≤600px 全屏、只显示一栏。 */
-
-.cz-login-scrim {
-  position: fixed;
-  inset: 0;
-  z-index: 105;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: var(--sp-5);
-  background: var(--scrim);
-  -webkit-backdrop-filter: blur(6px) saturate(1.2);
-  backdrop-filter: blur(6px) saturate(1.2);
-  transition: opacity 180ms var(--ease-out, ease-out);
+button.vh-login-row {
+  width: 100%; border: 0; background: transparent; color: inherit; font: inherit; text-align: left;
 }
-@starting-style { .cz-login-scrim { opacity: 0; } }
-.cz-login-scrim.is-leaving { opacity: 0; transition-duration: 140ms; pointer-events: none; }
-
-.cz-login {
-  width: 100%;
-  max-width: 940px;
-  height: min(86vh, 700px);
-  display: flex;
-  flex-direction: column;
-  border-radius: var(--r-xl);
-  border: 1px solid var(--border-strong);
-  background: color-mix(in srgb, var(--bg-menu) 92%, transparent);
-  -webkit-backdrop-filter: var(--mat-blur);
-  backdrop-filter: var(--mat-blur);
-  box-shadow: var(--mat-hi), var(--shadow);
-  color: var(--text);
-  overflow: hidden;
-  transition: opacity 180ms var(--ease-out, ease-out), transform 220ms cubic-bezier(.2, .9, .3, 1.05);
-}
-:root[data-theme="light"] .cz-login { background: color-mix(in srgb, var(--bg-menu) 96%, transparent); }
-@starting-style { .cz-login { opacity: 0; transform: translateY(8px) scale(.98); } }
-.cz-login.is-leaving {
-  opacity: 0;
-  transform: translateY(4px) scale(.985);
-  transition-duration: 140ms;
-  transition-timing-function: cubic-bezier(.4, 0, 1, 1);
-}
-
-/* ───── 头部 ───── */
-.cz-login-head {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-3);
-  padding: var(--sp-3) var(--sp-3) var(--sp-3) var(--sp-4);
-  border-bottom: 1px solid var(--border);
-  flex: none;
-}
-.cz-login-head__ic {
-  display: grid;
-  place-items: center;
-  width: var(--ctl-lg);
-  height: var(--ctl-lg);
-  border-radius: var(--r-md);
-  background: var(--bg-active);
-  color: var(--text-2);
-  flex: none;
-}
-.cz-login-head__info { flex: 1; min-width: 0; }
-.cz-login-head__title { font-size: var(--fs-md); font-weight: 600; }
-.cz-login-head__sub {
-  display: flex;
-  gap: var(--sp-3);
-  margin-top: 1px;
-  font-size: var(--fs-xs);
-  color: var(--text-3);
-  font-variant-numeric: tabular-nums;
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-}
-.cz-login-head__sub .is-danger { color: var(--danger); }
-.cz-login-head__sub .is-warn { color: var(--warn); }
-.cz-login-head__profiles { flex: none; }
-
-/* ───── 主体 ───── */
-.cz-login-body {
-  flex: 1;
-  min-height: 0;
-  display: grid;
-  grid-template-columns: minmax(220px, 34%) minmax(0, 1fr);
-}
-.cz-login-body.is-single { display: flex; flex-direction: column; overflow-y: auto; }
-
-/* 列表 */
-.cz-login-list {
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
-  border-right: 1px solid var(--border);
-  background: color-mix(in srgb, var(--bg-sidebar) 40%, transparent);
-}
-.cz-login-list__top { padding: var(--sp-3) var(--sp-3) var(--sp-2); flex: none; }
-.cz-login-list__top .ui-btn { width: 100%; justify-content: center; gap: var(--sp-1); }
-.cz-login-list__items {
-  list-style: none;
-  margin: 0;
-  padding: 0 var(--sp-2) var(--sp-3);
-  overflow-y: auto;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-.cz-login-list__skel { height: 48px; border-radius: var(--r-md); }
-.cz-login-item {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  gap: var(--sp-2);
-  padding: var(--sp-2) var(--sp-2) var(--sp-2) var(--sp-3);
-  border: 0;
-  border-radius: var(--r-md);
-  background: transparent;
-  color: inherit;
-  text-align: left;
-  cursor: pointer;
-  transition: background-color 120ms ease;
-}
-.cz-login-item:hover { background: var(--bg-hover); }
-.cz-login-item:focus-visible { outline: 2px solid var(--focus-ring, var(--accent)); outline-offset: -2px; }
-.cz-login-item.is-selected { background: var(--bg-active); }
-.cz-login-item.is-off .cz-login-item__name { color: var(--text-3); }
-.cz-login-item > .ui-status-dot { flex: none; }
-.cz-login-item__main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
-.cz-login-item__name,
-.cz-login-item__sub { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.cz-login-item__name { font-size: var(--fs-sm); font-weight: 500; }
-.cz-login-item__sub { font-size: var(--fs-2xs); color: var(--text-3); font-variant-numeric: tabular-nums; }
-.cz-login-item__left {
-  flex: none;
-  font-size: var(--fs-xs);
-  color: var(--text-2);
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-.cz-login-item__left.is-danger { color: var(--danger); }
-.cz-login-item__left.is-warn { color: var(--warn); }
-.cz-login-item__left.is-muted { color: var(--text-3); }
-
-/* 需登录的点带缓慢呼吸光晕 */
-.cz-login-dot--pulse { animation: cz-login-pulse 2.4s ease-in-out infinite; }
-@keyframes cz-login-pulse {
-  0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--danger) 45%, transparent); }
-  50% { box-shadow: 0 0 0 4px color-mix(in srgb, var(--danger) 0%, transparent); }
-}
-@media (prefers-reduced-motion: reduce) { .cz-login-dot--pulse { animation: none; } }
-
-/* 详情 */
-.cz-login-detail { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
-.cz-login-detail__head {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-2);
-  padding: var(--sp-3) var(--sp-4);
-  flex: none;
-}
-.cz-login-detail__titles { flex: 1; min-width: 0; }
-.cz-login-detail__name {
-  margin: 0;
-  font-size: var(--fs-lg);
-  font-weight: 600;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
+.vh-login-filter .ui-seg__item { padding-inline: var(--sp-1); }
+.vh-login-row .vh-row__title { display: block; white-space: nowrap; text-overflow: ellipsis; }
+.vh-login-row .vh-row__sub { gap: var(--sp-2); }
+.vh-login-row .vh-row__meta.is-danger { color: var(--danger); }
+.vh-login-content .vh-stat.is-warn b { color: var(--warn); }
+.vh-login-content .vh-stat.is-danger b { color: var(--danger); }
+.vh-login-content .vh-stat__sub { overflow-wrap: anywhere; }
 .cz-login-detail__state {
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -180,12 +22,9 @@
 .cz-login-detail__state.is-warn { color: var(--warn); }
 .cz-login-detail__state.is-ok { color: var(--text-2); }
 .cz-login-detail__host { margin-left: var(--sp-1); color: var(--text-3); }
-.cz-login-detail__acts { display: flex; align-items: center; gap: var(--sp-1); flex: none; }
-.cz-login-detail__acts .ui-btn { gap: var(--sp-1); }
 .cz-login-detail__msg { margin: 0 var(--sp-4) var(--sp-2); font-size: var(--fs-xs); overflow-wrap: anywhere; }
 .cz-login-detail__msg.is-danger { color: var(--danger); }
 .cz-login-detail__msg.is-ok { color: var(--ok); }
-.cz-login-detail__scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 0 var(--sp-4) var(--sp-4); }
 .cz-login-detail__h {
   display: flex;
   align-items: baseline;
@@ -196,35 +35,6 @@
   color: var(--text-3);
 }
 .cz-login-detail__hint { font-weight: 400; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
-
-/* 关键数字 */
-.cz-login-kpis { display: grid; grid-template-columns: 1.3fr 1fr 1fr; gap: var(--sp-2); }
-.cz-login-kpi {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-  padding: var(--sp-3);
-  border-radius: var(--r-md);
-  background: var(--bg-elev);
-  border: 1px solid var(--border);
-}
-.cz-login-kpi__l { font-size: var(--fs-2xs); color: var(--text-3); }
-.cz-login-kpi__n {
-  font-size: var(--fs-xl);
-  font-weight: 600;
-  line-height: 1.4;
-  font-variant-numeric: tabular-nums;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.cz-login-kpi.is-main.is-danger .cz-login-kpi__n { color: var(--danger); }
-.cz-login-kpi.is-main.is-warn .cz-login-kpi__n { color: var(--warn); }
-.cz-login-kpi__s { font-size: var(--fs-2xs); color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.cz-login-kpi:not(.is-main).is-warn .cz-login-kpi__s { color: var(--warn); }
-.cz-login-kpi:not(.is-main).is-danger .cz-login-kpi__s { color: var(--danger); }
-.cz-login-kpi:not(.is-main).is-ok .cz-login-kpi__s { color: var(--ok); }
 
 /* 说明文字 */
 .cz-login-note {
@@ -252,7 +62,7 @@
 .cz-login-cookies { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
 .cz-login-cookie {
   display: grid;
-  grid-template-columns: minmax(0, 1.8fr) minmax(0, 1fr) 8.5em minmax(7.5em, auto);
+  grid-template-columns: minmax(0, 1.8fr) minmax(0, 1fr) 9em 10em;
   align-items: center;
   gap: var(--sp-2);
   min-height: var(--ctl-lg);
@@ -267,12 +77,12 @@
 .cz-login-cookie.is-active .cz-login-cookie__name { color: var(--text); font-weight: 600; }
 .cz-login-cookie__dom { color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cz-login-cookie__exp { color: var(--text-2); font-variant-numeric: tabular-nums; white-space: nowrap; }
-.cz-login-cookie__act { display: flex; justify-content: flex-end; }
+.cz-login-cookie__act { display: flex; justify-content: flex-start; }
 .cz-login-cookie__act .ui-btn { opacity: 0; transition: opacity 120ms ease; }
 .cz-login-cookie:hover .cz-login-cookie__act .ui-btn,
 .cz-login-cookie.is-active .cz-login-cookie__act .ui-btn,
 .cz-login-cookie__act .ui-btn:focus-visible { opacity: 1; }
-.cz-login-cookie__tag { font-size: var(--fs-2xs); color: var(--text-3); padding-right: var(--sp-2); }
+.cz-login-cookie__tag { font-size: var(--fs-2xs); color: var(--text-3); padding-left: var(--sp-2); }
 
 /* 刷新记录 */
 .cz-login-hist { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
@@ -281,31 +91,6 @@
 .cz-login-hist__dur { flex: none; color: var(--text-3); font-variant-numeric: tabular-nums; }
 .cz-login-hist__err { flex: 1; min-width: 0; color: var(--danger); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-/* 空状态 */
-.cz-login-empty {
-  margin: auto;
-  max-width: 400px;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: var(--sp-2);
-  padding: var(--sp-6) var(--sp-4);
-  text-align: center;
-}
-.cz-login-empty__ic {
-  display: grid;
-  place-items: center;
-  width: 48px;
-  height: 48px;
-  border-radius: var(--r-lg);
-  background: var(--bg-active);
-  color: var(--text-2);
-  margin-bottom: var(--sp-1);
-}
-.cz-login-empty__title { margin: 0; font-size: var(--fs-md); font-weight: 600; }
-.cz-login-empty__desc { margin: 0 0 var(--sp-2); font-size: var(--fs-sm); color: var(--text-3); line-height: 1.6; }
-.cz-login-empty .ui-btn { gap: var(--sp-1); }
-
 /* 添加表单（Dialog 内） */
 .cz-login-form { display: flex; flex-direction: column; gap: var(--sp-3); }
 .cz-login-form__field { --ui-field-gap: 6px; }
@@ -313,25 +98,11 @@
 .cz-login-form__hint { font-size: var(--fs-xs); color: var(--text-3); }
 .cz-login-form__err { flex: 1; min-width: 0; font-size: var(--fs-xs); color: var(--danger); }
 
-/* 面板里开的 Dialog（添加、解锁）浮在面板（z-index: 105）之上 */
-.ui-dialog__scrim.cz-login-dialog-scrim,
-.cz-login-scrim ~ .ui-dialog__scrim { z-index: 120; }
-/* 删除确认气泡（ConfirmActionButton）portal 到 body，默认 z-index 60 会被面板盖住 */
-.cz-login-scrim ~ .cz-sidebar__confirm { z-index: 120; }
 
-/* ───── 窄屏：全屏，单栏 ───── */
-@media (max-width: 600px) {
-  .cz-login-scrim { padding: 0; }
-  .cz-login { max-width: none; height: 100%; border-radius: 0; border: 0; }
-  .cz-login-head { flex-wrap: wrap; row-gap: var(--sp-2); }
-  .cz-login-head__profiles { order: 3; flex-basis: 100%; }
-  .cz-login-body { grid-template-columns: minmax(0, 1fr); }
-  .cz-login-list { border-right: 0; background: none; }
-  .cz-login-detail__head { flex-wrap: wrap; padding: var(--sp-3); }
-  .cz-login-detail__acts { width: 100%; flex-wrap: wrap; }
-  .cz-login-detail__scroll { padding: 0 var(--sp-3) var(--sp-4); }
-  .cz-login-kpis { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
-  .cz-login-kpi.is-main { grid-column: 1 / -1; }
+.ui-dialog__scrim.cz-login-dialog-scrim,
+.vh-backdrop ~ .cz-sidebar__confirm { z-index: 120; }
+
+@container vhd (max-width: 600px) {
   .cz-login-cookie { grid-template-columns: minmax(0, 1fr) auto; row-gap: 0; padding: var(--sp-1) var(--sp-2); }
   .cz-login-cookie__dom { display: none; }
   .cz-login-cookie__act { grid-column: 1 / -1; justify-content: flex-start; }

@@ -21,8 +21,14 @@ function startSocket() {
 }
 
 export function PanelWindowApp({ name }: { name: string }) {
+  const [initialSearch] = useState(() => location.search);
   const entry = getPanelWindowEntry(name);
   const [openEvent, setOpenEvent] = useState<PanelWindowOpenEvent | null>(null);
+  const tabRef = useRef<string>();
+  const onTabChange = useCallback((tab: string) => {
+    tabRef.current = tab;
+    chRef.current?.postMessage({ type: 'hello', tab });
+  }, []);
   const chRef = useRef<BroadcastChannel | null>(null);
 
   useEffect(() => {
@@ -39,7 +45,7 @@ export function PanelWindowApp({ name }: { name: string }) {
     const ch = openPanelWindowChannel(name);
     if (!ch) return;
     chRef.current = ch;
-    const hello = () => ch.postMessage({ type: 'hello' });
+    const hello = () => ch.postMessage({ type: 'hello', tab: tabRef.current });
     const onMessage = (e: MessageEvent) => {
       const m = parsePanelWindowMessage(e.data);
       if (m?.type === 'ping') hello();
@@ -91,7 +97,7 @@ export function PanelWindowApp({ name }: { name: string }) {
   const Panel = entry.component;
   return (
     <Suspense fallback={null}>
-      <Panel openEvent={openEvent} onDock={onDock} onClose={onClose} />
+      <Panel onTabChange={onTabChange} initialSearch={initialSearch} openEvent={openEvent} onDock={onDock} onClose={onClose} />
     </Suspense>
   );
 }

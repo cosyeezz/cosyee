@@ -1,74 +1,11 @@
-/* 保险箱面板：验证码 / 账号 / 备忘。外壳与 2FA 浮层同一套磨砂材质，内部单列可展开列表（宽屏居中限宽） */
-
-.cz-vault-pop {
-  position: fixed;
-  top: calc(var(--cosyee-titlebar-h, 0px) + var(--cosyee-inset-top, 0px) + 8px);
-  right: 12px;
-  z-index: 60;
-  width: min(780px, calc(100vw - 24px));
-  height: min(
-    640px,
-    calc(100vh - var(--cosyee-titlebar-h, 0px) - var(--cosyee-inset-top, 0px) - var(--cosyee-inset-bottom, 0px) - 24px)
-  );
-  display: flex;
-  flex-direction: column;
-  border-radius: var(--r-lg);
-  border: 1px solid var(--border-strong);
-  background: color-mix(in srgb, var(--bg-menu) 88%, transparent);
-  -webkit-backdrop-filter: var(--mat-blur);
-  backdrop-filter: var(--mat-blur);
-  box-shadow: var(--mat-hi), var(--shadow);
-  color: var(--text);
-  overflow: hidden;
-  transform-origin: top right;
-  transition: opacity 180ms var(--ease-out), transform 180ms var(--ease-out);
+.vh-memo-row { height: 52px; }
+.vh-memo-select {
+  flex: 1; min-width: 0; height: 100%; display: flex; align-items: center; gap: 10px;
+  background: transparent; border: 0; padding: 0; text-align: left; font: inherit; cursor: pointer;
 }
-:root[data-theme="light"] .cz-vault-pop {
-  background: color-mix(in srgb, var(--bg-menu) 94%, transparent);
-  box-shadow: var(--mat-hi), var(--shadow);
-}
-@starting-style {
-  .cz-vault-pop { opacity: 0; transform: translateY(-6px) scale(.96); }
-}
-.cz-vault-pop.is-leaving {
-  opacity: 0;
-  transform: translateY(-4px) scale(.98);
-  transition-duration: 120ms;
-  pointer-events: none;
-}
-
-/* ───── 顶栏：标签 + 操作 ───── */
-.cz-vault-head {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-2);
-  padding: var(--sp-2) var(--sp-2) var(--sp-2) var(--sp-3);
-  border-bottom: 1px solid var(--border);
-  flex-shrink: 0;
-}
-.cz-vault-head__tabs { flex: 0 0 auto; }
-.cz-vault-head__spacer { flex: 1 1 auto; }
-.cz-vault-head__actions { display: flex; align-items: center; gap: var(--sp-1); }
-
-/* ───── 主体：单列列表，宽屏居中限宽 ───── */
-.cz-vault-body {
-  --vault-col: 720px;
-  --vault-gutter: max(var(--sp-3), calc((100% - var(--vault-col)) / 2));
-  flex: 1 1 auto;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-}
-.cz-vault-body > .cz-vault-main,
-.cz-vault-body > .cz-2fa-embedded { flex: 1 1 auto; min-height: 0; }
-
-.cz-vault-bar {
-  flex: none;
-  display: flex;
-  flex-direction: column;
-  gap: var(--sp-2);
-  padding: var(--sp-2) var(--vault-gutter) var(--sp-1);
-}
+.vh-memo-select::after { content: ''; position: absolute; inset: 0; }
+.vh-memo-row .vh-row__end { position: relative; }
+@media (hover: none) { .vh-memo-row .vh-row__end { opacity: 1; } }
 /* 搜索框：AI 开关收进输入框右侧，开启时整框与前缀图标呼应强调色 */
 .cz-vault-search { padding-right: 3px; }
 .cz-vault-search.is-ai { border-color: var(--field-focus-border); }
@@ -94,174 +31,13 @@
 .cz-vault-search__ai[aria-pressed="true"] { background: var(--accent); color: var(--on-accent); }
 .cz-vault-search__ai:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
 .cz-vault-search__ai:disabled { opacity: .4; cursor: not-allowed; }
-.cz-vault-bar__row { display: flex; align-items: center; gap: var(--sp-2); min-width: 0; }
-/* 排序靠右；没有标签时也留在右侧，不独占左起位置 */
-.cz-vault-bar__sort { flex: none; margin-left: auto; }
-.cz-vault-bar__tags {
-  flex: 0 1 auto;
-  min-width: 0;
-  display: flex;
-  gap: var(--sp-1);
-  overflow-x: auto;
-  overflow-y: hidden;
-  scrollbar-width: none;
-  mask-image: linear-gradient(90deg, var(--text) calc(100% - 16px), transparent);
-}
-.cz-vault-bar__tags::-webkit-scrollbar { display: none; }
-.cz-vault-bar__tags > * { flex-shrink: 0; }
+.vh-memo-list { grid-template-columns: minmax(0, 1fr); }
+.cz-vault-bar__row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); }
+.cz-vault-bar__sort { margin-left: auto; }
+.cz-vault-bar__tags { max-height: 76px; overflow: auto; scrollbar-width: thin; }
+.cz-vault-main .vh-fields { grid-auto-rows: 1fr; }
+.cz-vault-main .vh-notebody { white-space: normal; }
 .cz-vault-bar__hint { font-size: var(--fs-2xs); color: var(--text-3); }
-
-.cz-vault-scroll {
-  flex: 1 1 auto;
-  min-height: 0;
-  overflow-y: auto;
-  padding: var(--sp-1) calc(var(--vault-gutter) - var(--sp-2)) var(--sp-5);
-}
-.cz-vault-list { display: flex; flex-direction: column; gap: 2px; margin: 0; padding: 0; list-style: none; }
-
-/* 一行：首字母方块 + 标题/时间/副行 + 行内复制 + 展开箭头 */
-.cz-vault-item {
-  border-radius: var(--r-md);
-  cursor: pointer;
-  transition: background var(--dur-fast) var(--ease-out);
-}
-.cz-vault-item:hover { background: var(--bg-hover); }
-.cz-vault-item[data-open] {
-  background: color-mix(in srgb, var(--bg-elev) 70%, transparent);
-  cursor: default;
-}
-.cz-vault-item[data-open] > .cz-vault-item__row { cursor: pointer; }
-.cz-vault-item__row {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto auto 16px;
-  grid-template-areas: "toggle quick pin chev";
-  align-items: center;
-  column-gap: var(--sp-2);
-  padding: 6px var(--sp-2);
-}
-.cz-vault-item__toggle {
-  grid-area: toggle;
-  display: flex;
-  align-items: center;
-  gap: var(--sp-3);
-  min-width: 0;
-  padding: 2px 0;
-  border: 0;
-  background: none;
-  color: inherit;
-  font: inherit;
-  text-align: left;
-  cursor: inherit;
-}
-.cz-vault-item__toggle:focus-visible { outline: none; }
-.cz-vault-item:has(> .cz-vault-item__row > .cz-vault-item__toggle:focus-visible) {
-  outline: 2px solid var(--focus-fill, var(--accent));
-  outline-offset: -2px;
-}
-.cz-vault-item__mark {
-  flex: none;
-  display: grid;
-  place-items: center;
-  width: 28px;
-  height: 28px;
-  border-radius: var(--r-sm);
-  background: var(--bg-active);
-  color: var(--text-2);
-  font-size: var(--fs-xs);
-  font-weight: 600;
-}
-.cz-vault-item__main { display: flex; flex-direction: column; gap: 1px; min-width: 0; flex: 1 1 auto; }
-.cz-vault-item__top { display: flex; align-items: baseline; gap: var(--sp-2); min-width: 0; }
-.cz-vault-item__title {
-  min-width: 0;
-  font-size: var(--fs-sm);
-  font-weight: 500;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.cz-vault-item__pinmark { flex: none; align-self: center; display: inline-grid; color: var(--accent); }
-.cz-vault-item__time { flex: none; font-size: var(--fs-2xs); color: var(--text-3); font-variant-numeric: tabular-nums; }
-.cz-vault-item__sub { min-width: 0; font-size: var(--fs-xs); color: var(--text-3); }
-.cz-vault-item__host { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.cz-vault-item__excerpt {
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-  line-height: 1.5;
-  color: var(--text-2);
-}
-.cz-vault-item__quick { grid-area: quick; display: flex; align-items: center; gap: var(--sp-1); min-width: 0; cursor: default; }
-.cz-vault-item__chev {
-  grid-area: chev;
-  display: grid;
-  place-items: center;
-  color: var(--text-3);
-  transition: transform var(--dur-fast) var(--ease-out);
-}
-.cz-vault-item[data-open] .cz-vault-item__chev { transform: rotate(180deg); }
-/* 置顶开关：悬停或聚焦本行才出现（占位不跳），已置顶时用强调色；状态平时由标题旁的标记表达 */
-.cz-vault-item__pin {
-  grid-area: pin;
-  opacity: 0;
-  color: var(--text-3);
-  transition: opacity var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
-}
-.cz-vault-item__pin[data-on] { color: var(--accent); }
-.cz-vault-item:hover .cz-vault-item__pin,
-.cz-vault-item__pin:focus-visible { opacity: 1; }
-/* 触屏没有悬停：入口收进详情操作栏 */
-@media (hover: none) {
-  .cz-vault-item__pin { display: none; }
-}
-/* 账号展开后详情里有完整字段，行内的用户名/密码不再重复 */
-.cz-vault-item[data-open][data-kind="login"] .cz-vault-item__quick { display: none; }
-
-/* 行内复制：值本身就是按钮，悬停才显出底色 */
-.cz-vault-copy {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  max-width: 220px;
-  height: var(--ctl-md);
-  padding: 0 var(--sp-2);
-  border: 0;
-  border-radius: var(--r-sm);
-  background: transparent;
-  color: var(--text-2);
-  font: inherit;
-  font-size: var(--fs-xs);
-  cursor: pointer;
-  transition: background var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
-}
-.cz-vault-copy:hover { background: var(--bg-active); color: var(--text); }
-.cz-vault-copy:focus-visible { outline: 2px solid var(--focus-fill, var(--accent)); outline-offset: -2px; }
-.cz-vault-copy > .icon, .cz-vault-copy > span:has(> svg) { flex: none; color: var(--text-3); }
-.cz-vault-copy:hover > .icon, .cz-vault-copy:hover > span:has(> svg) { color: var(--text-2); }
-.cz-vault-copy__text { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.cz-vault-copy--secret .cz-vault-copy__text { font-family: var(--font-mono); letter-spacing: .08em; }
-.cz-vault-copy--pending { color: var(--text-3); }
-.cz-vault-copy__dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--dot-attention); }
-/* 固定到行的片段：比用户名更收敛的宽度，「+N」只是计数 */
-.cz-vault-copy--pin { max-width: 160px; }
-.cz-vault-copy--more { padding: 0 6px; color: var(--text-3); font-variant-numeric: tabular-nums; }
-
-/* 展开区：与标题左对齐，轻淡入 */
-.cz-vault-item__body {
-  padding: 0 var(--sp-3) var(--sp-3) calc(var(--sp-2) + 28px + var(--sp-3));
-  cursor: default;
-  animation: cz-vault-reveal 160ms var(--ease-out);
-}
-@keyframes cz-vault-reveal {
-  from { opacity: 0; transform: translateY(-3px); }
-}
-@media (prefers-reduced-motion: reduce) {
-  .cz-vault-item__body { animation: none; }
-  .cz-vault-item__chev { transition: none; }
-}
-
 .cz-vault-empty {
   display: flex;
   flex-direction: column;
@@ -277,8 +53,11 @@
 }
 .cz-vault-empty__title { color: var(--text-2); font-size: var(--fs-md); font-weight: 500; }
 
-/* ───── 编辑 / 新建 / 设置：整页替换列表，同样居中限宽 ───── */
 .cz-vault-main {
+  height: 100%;
+  --vault-col: 720px;
+  --vault-gutter: max(var(--sp-3), calc((100% - var(--vault-col)) / 2));
+
   display: flex;
   flex-direction: column;
   min-width: 0;
@@ -311,8 +90,6 @@
   line-height: 1.35;
   overflow-wrap: anywhere;
 }
-.cz-vault-detail { display: flex; flex-direction: column; gap: var(--sp-3); padding-top: var(--sp-1); }
-.cz-vault-detail > * { margin-top: 0; }
 .cz-vault-detail__meta {
   display: flex;
   flex-wrap: wrap;
@@ -320,24 +97,6 @@
   gap: var(--sp-1);
   font-size: var(--fs-xs);
   color: var(--text-3);
-}
-.cz-vault-detail__meta-sep { opacity: .5; }
-.cz-vault-detail__uses { margin-left: auto; font-variant-numeric: tabular-nums; }
-
-.cz-vault-fields {
-  display: grid;
-  grid-template-columns: max-content minmax(0, 1fr);
-  align-items: center;
-  column-gap: var(--sp-3);
-  row-gap: 2px;
-}
-.cz-vault-field__label {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  font-size: var(--fs-xs);
-  color: var(--text-3);
-  white-space: nowrap;
 }
 .cz-vault-field__value {
   display: flex;
@@ -350,13 +109,12 @@
 .cz-vault-field__text {
   flex: 1 1 auto;
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
-.cz-vault-field__value > .cz-secret { flex: 1 1 auto; min-width: 0; }
-/* 密码框内的图标按钮 24px：收紧上下内边距，与其他字段同为 --ctl-md 高 */
-.cz-vault-field__value .ui-secret__box:not(.is-multiline) { padding-top: 1px; padding-bottom: 1px; }
+.cz-vault-field__value > .ui-secret { flex: 1; min-width: 0; }
+.cz-vault-field__value:has(> .ui-secret) { gap: 2px; }
+.cz-vault-field__value .ui-secret__box { padding: 0; border: 0; background: transparent; }
+.cz-vault-field__value .ui-secret__val.is-masked { color: var(--text); }
 .cz-vault-field__pending { color: var(--dot-attention); font-size: var(--fs-xs); }
 
 .cz-vault-note { margin-top: var(--sp-3); font-size: var(--fs-sm); }
@@ -438,8 +196,6 @@
   outline: none;
 }
 
-.cz-vault-detail__actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-1); margin-left: calc(-1 * var(--sp-2)); }
-.cz-vault-detail__actions-spacer { flex: 1 1 auto; }
 .cz-vault-history { margin-top: 0; }
 .cz-vault-history__title { font-size: var(--fs-xs); color: var(--text-3); letter-spacing: .04em; margin-bottom: var(--sp-1); }
 .cz-vault-history__row {
@@ -514,7 +270,6 @@
 .cz-vault-settings__group { display: flex; flex-direction: column; gap: var(--sp-2); }
 .cz-vault-settings__group-title { font-size: var(--fs-xs); color: var(--text-3); letter-spacing: .04em; }
 .cz-vault-settings__desc { font-size: var(--fs-xs); color: var(--text-3); line-height: 1.5; }
-.cz-vault-settings__route { padding-left: 0; }
 
 /* ───── 轻提示 ───── */
 .cz-vault-toast {
@@ -531,50 +286,6 @@
   box-shadow: var(--shadow);
   pointer-events: none;
 }
-
-/* ───── 窄屏：全屏，列表与详情二选一 ───── */
-@media (max-width: 640px) {
-  :root[data-theme] .cz-vault-pop,
-  .cz-vault-pop {
-    inset: var(--cosyee-inset-top, 0px) 0 var(--cosyee-inset-bottom, 0px) 0;
-    width: 100%;
-    height: auto;
-    border-radius: 0;
-    border: 0;
-    background: var(--bg);
-    box-shadow: none;
-    -webkit-backdrop-filter: none;
-    backdrop-filter: none;
-  }
-}
-.cz-vault-pop.is-narrow {
-  inset: var(--cosyee-inset-top, 0px) 0 var(--cosyee-inset-bottom, 0px) 0;
-  width: 100%;
-  height: auto;
-  border-radius: 0;
-  border: 0;
-  background: var(--bg);
-  box-shadow: none;
-  -webkit-backdrop-filter: none;
-  backdrop-filter: none;
-}
-/* 窄屏：行内复制换到第二行，与标题左对齐 */
-@container vaultpop (max-width: 560px) {
-  .cz-vault-item[data-kind="login"] > .cz-vault-item__row,
-  .cz-vault-item[data-kind="note"]:has(.cz-vault-copy--pin) > .cz-vault-item__row {
-    grid-template-columns: minmax(0, 1fr) auto 16px;
-    grid-template-areas: "toggle pin chev" "quick quick quick";
-    row-gap: 2px;
-  }
-  .cz-vault-item[data-kind="login"] .cz-vault-item__quick,
-  .cz-vault-item[data-kind="note"]:has(.cz-vault-copy--pin) .cz-vault-item__quick { padding-left: calc(28px + var(--sp-3) - var(--sp-2)); }
-  .cz-vault-copy { height: 32px; max-width: none; flex: 0 1 auto; }
-  .cz-vault-copy--pin { max-width: 160px; }
-  .cz-vault-item__body { padding-left: var(--sp-2); padding-right: var(--sp-2); }
-  .cz-vault-fields { grid-template-columns: minmax(0, 1fr); row-gap: 0; }
-  .cz-vault-field__value { margin-bottom: var(--sp-1); }
-}
-.cz-vault-pop { container: vaultpop / inline-size; }
 
 .cz-vault-menu-danger { color: var(--danger); }
 

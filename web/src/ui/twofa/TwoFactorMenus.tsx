@@ -394,6 +394,8 @@ export function MoveGroupModal({
     try {
       await onSelect(gid);
       dialogRef.current?.leave();
+    } catch (error) {
+      if (!(error instanceof DOMException && error.name === 'AbortError')) throw error;
     } finally {
       setBusy(false);
     }
@@ -542,6 +544,8 @@ export function DeleteGroupModal({
     try {
       await onConfirm(mode);
       dialogRef.current?.leave();
+    } catch (error) {
+      if (!(error instanceof DOMException && error.name === 'AbortError')) throw error;
     } finally {
       setBusy(false);
     }
@@ -628,6 +632,8 @@ export function ConfirmModal({
     try {
       await onConfirm();
       dialogRef.current?.leave();
+    } catch (error) {
+      if (!(error instanceof DOMException && error.name === 'AbortError')) throw error;
     } finally {
       setBusy(false);
     }
@@ -799,6 +805,8 @@ export function EntryTagsModal({
     try {
       await onSave(entry, selected);
       dialogRef.current?.leave();
+    } catch (error) {
+      if (!(error instanceof DOMException && error.name === 'AbortError')) throw error;
     } finally {
       setBusy(false);
     }

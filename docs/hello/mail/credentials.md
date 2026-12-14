@@ -13,7 +13,8 @@ paths:
   - web/src/ui/mail/MailReader.tsx
   - web/src/ui/kit/SecretField.tsx
   - web/src/ui/twofa/CountdownRing.tsx
-  - web/src/ui/twofa/TwoFactorPanel.tsx
+  - web/src/ui/twofa/useTwoFactorTab.ts
+  - web/src/ui/twofa/TwoFactorList.tsx
 ---
 
 ## 概要
@@ -30,11 +31,11 @@ paths:
     - `GET /api/2fa/entries/:id/code`：调用 `TwoFaService.getCode(id)` 计算当前 TOTP（`{ code, remaining, period }`），不计入使用次数。
   - 邮件技能接口 `/api/mail/agent/*`（`accounts`/`list`/`read`）复用 `listAccounts()`，不输出任何新敏感字段。
 - **前端交互与复用组件**（`web/src/ui/mail/`、`web/src/ui/kit/SecretField.tsx`、`web/src/ui/twofa/`）：
-  - `MailAccounts.tsx`：按服务商分组（`mailGroup.ts` 的 `groupMailAccounts` / `matchMailProvider`：`host` 匹配 `presets`，未命中且 `authType === 'oauth-ms'` 归 Outlook，其余归「自定义 IMAP」；组序跟 `presets`、自定义在末、空组不输出；`Fold` + `useFoldOpen('mail-group:' + id, true)` 默认展开）；行操作含按需复制密码（不预取）、关联 2FA 时展示复制动态码 + `CountdownRing`、更多菜单（查看密码 / 打开登录页 / 填入浏览器 · 密码或动态码 / 查看与复制恢复码）；编辑表单新增「网页登录」折叠区（展开时按需拉取 2FA 列表）。
+  - `MailAccounts.tsx`：按服务商分组（`mailGroup.ts` 的 `groupMailAccounts` / `matchMailProvider`：`host` 匹配 `presets`，未命中且 `authType === 'oauth-ms'` 归 Outlook，其余归「自定义 IMAP」；组序跟 `presets`、自定义在末、空组不输出；`Fold` + `useFoldOpen('mail-group:' + id, true)` 默认展开）；密码复制、查看与恢复码查看经保险箱 gate.withUnlock 按需读取，旧标签卸载后取消重试和复制、关联 2FA 时展示复制动态码 + `CountdownRing`、更多菜单（查看密码 / 打开登录页 / 填入浏览器 · 密码或动态码 / 查看与复制恢复码）；编辑表单新增「网页登录」折叠区（展开时按需拉取 2FA 列表）。
   - `web/src/ui/kit/SecretField.tsx`：密文字段展示组件，默认掩码，点击眼睛按需调用 `onReveal` 显示并 30 秒自动收起，支持按需复制与多行展示。
   - `web/src/ui/twofa/CountdownRing.tsx`：从 `TwoFactorPanel.tsx` 抽出，用 `rAF` 更新 `stroke-dashoffset`，供 2FA 面板、`MailAccounts` 与 `MailReader` 复用。
   - `web/src/ui/mail/useAccountOtp.ts`：按需获取并随 TOTP 周期自动刷新动态码（失败 10 秒重试），供 `MailAccounts` 与 `MailReader`（阅读页展示「该邮箱动态码」条）复用。
-  - `web/src/ui/twofa/TwoFactorPanel.tsx`：反查邮箱列表（`mailAccounts` prop 或 `api.mailAccounts()`），在 2FA 条目行显示关联邮箱标签。
+  - `web/src/ui/twofa/useTwoFactorTab.ts`：反查邮箱列表（`mailAccounts` prop 或 `api.mailAccounts()`），在 2FA 条目行显示关联邮箱标签。
 
 ## 踩坑
 

@@ -11,6 +11,8 @@ export interface PanelWindowOpenEvent {
 
 export interface PanelWindowProps {
   /** 主窗口经 BroadcastChannel 发来 open(payload) 时递增 */
+  initialSearch?: string;
+  onTabChange?: (tab: string) => void;
   openEvent: PanelWindowOpenEvent | null;
   /** 放回应用内（已协调主窗口清偏好并打开内嵌面板） */
   onDock: () => void;
@@ -28,6 +30,17 @@ export interface PanelWindowEntry {
 }
 
 export const PANEL_WINDOW_REGISTRY: Record<string, PanelWindowEntry> = {
+  vault: {
+    title: '保险箱',
+    width: 1080,
+    height: 760,
+    minWidth: 720,
+    minHeight: 520,
+    component: lazyRetry(
+      () => import('../vault/hub/VaultHubWindowApp').then(m => ({ default: m.VaultHubWindowApp })),
+      'vault-hub-window',
+    ),
+  },
   mail: {
     title: '邮件',
     width: 1100,

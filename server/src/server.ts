@@ -1508,6 +1508,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     file: path.join(opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), 'checkin.json'),
   });
   const vault = new VaultService({
+    onLockChange: event => broadcastGlobal(event),
     getSettings: () => store.getVaultSettings(),
     setSettings: patch => store.setVaultSettings(patch),
     dir: () => path.join(dataHome(), 'vault'),
@@ -1562,7 +1563,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     aiQuota: delegateQuota,
     aiAccountKind: textAccountKind,
     onSynced: (accountId, added) => broadcastGlobal({ t: 'mail.synced', accountId, added }),
-    onNotice: (notice) => broadcastGlobal({ t: 'mail.notify', notice }),
+    onNotice: (notice) => broadcastGlobal(MailService.notifyEvent(notice, vault.isLocked())),
     onNoticesChanged: () => broadcastGlobal({ t: 'mail.notices' }),
     onDigest: (digest) => broadcastGlobal({ t: 'mail.digest', digest }),
   });

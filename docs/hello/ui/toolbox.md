@@ -15,8 +15,9 @@ paths:
 - **网页工具箱**（普通浏览器、移动端、旧客户端）：React `ToolboxMenu` 加上 localStorage 布局，跟以前一样。
 
 ### 工具定义
-- 唯一来源是 `web/src/core/toolbox/registry.ts` 的 `TOOL_DEFS`（id / name / iconName），两套工具箱都读它。新增工具要做的事：在这里加一项（`clientToolbox.test.ts` 里写死了工具总数，要同步改），`prefs.ts` 的 `ToolboxToolId` / `TOOLBOX_TOOL_IDS` 加 id，`MainApp.tsx` 里接好 `toolBtn`、`handleSelectToolboxTool`、面板挂载，并把打开态传给 `useClientToolbox` 的 `active`，同时更新同步状态的 effect 依赖。登录态（`login`）还在旧网页兼容表中登记了 `cosyee:login` 与 `cosyee:login-state`。
-- 现有工具（`TOOL_DEFS` 顺序）：twofa、browser、checkin、tailnet、speech、files、design、collab、android、mail、address、tasks（定时任务面板 → ../scheduler/ui.md）、login（登录态）、chromeext（Chrome 扩展安装与配对 → ../tabs/install.md）。
+- 唯一来源是 `web/src/core/toolbox/registry.ts` 的 `TOOL_DEFS`（id / name / iconName），两套工具箱都读它。新增工具要做的事：在这里加一项（`clientToolbox.test.ts` 里写死了工具总数，要同步改），`prefs.ts` 的 `ToolboxToolId` / `TOOLBOX_TOOL_IDS` 加 id，`MainApp.tsx` 里接好 `toolBtn`、`handleSelectToolboxTool`、面板挂载，并把打开态传给 `useClientToolbox` 的 `active`，同时更新同步状态的 effect 依赖。
+- 现有工具（`TOOL_DEFS` 顺序）：vault（保险箱，shield）、browser、checkin、tailnet、speech、files、design、collab、android、address、tasks（定时任务面板 → ../scheduler/ui.md）、chromeext（Chrome 扩展安装与配对 → ../tabs/install.md）。
+- 桌面默认顶栏为 vault、browser、speech，手机默认留空。网页与客户端分别按 topbar、menu 首次出现的位置把 twofa、mail、login 合并到 vault。旧 `cz-toolbox` 中四项任一为 true 就置顶保险箱。
 
 ### 客户端工具箱模式
 - 接口由 `client/src-tauri/src/toolbox.js` 实现：`lib.rs` 的 `shell_script()` 把它拼在 `titlebar.js` 前面一起注入，桌面端非 HOME 页才暴露。
@@ -32,8 +33,8 @@ paths:
   - 客户端配置里还没有布局时，采用网页登记时附带的 `initialLayout`（网页原来的 `cz-toolbox-layout`）。
   - 没有 `__TAURI__` 时（验证页）退回 localStorage `cz-client-toolbox-layout`。
 - 标题栏只固定保留 GitHub(`#g`) 和工具箱入口(`#x`)，`.tools` 在有工具登记后才显示。`#x` 点开的是 Shadow DOM 里客户端自己的下拉。入口上的提示点只汇总不在顶栏的工具的 `dot`。
-- **兼容层**：旧网页不会调用 register。如果 3 秒内没有 register，且收到过 `cosyee:browser-ready` 或 `cosyee:toolbox-state`，`toolbox.js` 就用内置的旧 9 个工具表代为登记。
-  - 点击时派发旧事件：`cosyee:2fa`、`cosyee:browser`、`cosyee:<id>`；speech 先派发可取消的 `cosyee:speech`，没被取消再派发 `cosyee:speech-usage`。
+- **兼容层**：旧网页不会调用 register。如果 3 秒内没有 register，且收到过 `cosyee:browser-ready` 或 `cosyee:toolbox-state`，`toolbox.js` 就用内置的兼容工具表代为登记。
+  - 点击时派发旧事件：`cosyee:vault`、`cosyee:browser`、`cosyee:<id>`；speech 先派发可取消的 `cosyee:speech`，没被取消再派发 `cosyee:speech-usage`。
   - 按钮状态跟随各 `*-state` 和 `toolbox-state` 的 placement / order / dot。
   - 兼容层下 `#x` 仍派发 `cosyee:toolbox`，打开旧网页自己的 ToolboxMenu。之后一旦有 register，兼容层就停用。
 - 验证页：`node client/dev/serve-harness.mjs --port 4179`。`/` 是注册模式，`/?compat=1` 模拟旧网页。

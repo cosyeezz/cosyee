@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { socket } from '../api';
 import { copyText } from '../browser';
 import { defaultVaultMemoClient, type VaultMemoClient } from './memoClient';
@@ -17,9 +17,11 @@ export async function copySecretWithClear(text: string, ms = 30000) {
   return true;
 }
 
-export function useVaultMemoStore({ client = defaultVaultMemoClient, type }: {
+export function useVaultMemoStore({ client = defaultVaultMemoClient, type, enabled = true, generation = 0 }: {
   client?: VaultMemoClient;
   type?: string;
+  enabled?: boolean;
+  generation?: number;
 }) {
   const [items, setItems] = useState<VaultItemView[]>([]);
   // 只在对应结果返回时切换排序快照，避免把旧搜索结果冻结到新查询。
@@ -33,6 +35,7 @@ export function useVaultMemoStore({ client = defaultVaultMemoClient, type }: {
   const seq = useRef(0);
 
   const refresh = useCallback(async () => {
+    if (!enabled) return;
     const current = ++seq.current;
     const q = query.trim();
     setLoading(true);
@@ -58,18 +61,31 @@ export function useVaultMemoStore({ client = defaultVaultMemoClient, type }: {
     } finally {
       if (current === seq.current) setLoading(false);
     }
-  }, [client, type, query, aiSearch]);
+  }, [client, type, query, aiSearch, enabled, generation]);
+
+  useLayoutEffect(() => {
+    setItems([]);
+    setResultKey('');
+    setSelectedId(null);
+    setQuery('');
+    setAiSearch(false);
+    setError(null);
+    setFallback(false);
+    return () => { seq.current++; };
+  }, [enabled, generation]);
 
   // 写请求返回时可能已切换查询，按最新条件刷新。
   const latest = useRef(refresh);
   useEffect(() => {
     latest.current = refresh;
+    if (!enabled) return;
     void refresh();
     const off = socket.on(message => {
       if (message.t === 'vault.changed') void refresh();
     });
     const reconnect = socket.onReconnect(() => void refresh());
     return () => {
+      latest.current = async () => {};
       seq.current++;
       off();
       reconnect();

@@ -5,7 +5,7 @@ import { createElement, useEffect, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
 import { Icon, type IconName } from '../../ui/icons/Icon';
-import { defaultToolboxLayout, type ToolboxLayout, type ToolboxToolId } from './prefs';
+import { defaultToolboxLayout, normalizeToolboxLayout, type ToolboxLayout, type ToolboxPlacement, type ToolboxToolId } from './prefs';
 import { TOOL_DEFS } from './registry';
 
 const DEFAULT_DESKTOP_TOPBAR: ReadonlySet<ToolboxToolId> = new Set(defaultToolboxLayout(false).topbar);
@@ -57,7 +57,7 @@ export function buildClientToolDescs(onSelect: (id: ToolboxToolId) => void): Cos
 export interface ClientToolboxSyncOptions {
   initialLayout: ToolboxLayout;
   onSelectTool: (id: ToolboxToolId) => void;
-  active: Record<ToolboxToolId, boolean>;
+  active: ToolboxPlacement;
   checkinDot: boolean;
   speechDot: boolean;
 }
@@ -84,7 +84,7 @@ export function useClientToolbox(opts: ClientToolboxSyncOptions): boolean {
       const init = initialLayoutRef.current;
       tb.register(
         buildClientToolDescs((id) => onSelectRef.current(id)),
-        { initialLayout: { topbar: [...init.topbar], menu: [...init.menu] } },
+        { initialLayout: normalizeToolboxLayout(init) },
       );
       setRegistered(true);
     }, 0);
@@ -101,7 +101,7 @@ export function useClientToolbox(opts: ClientToolboxSyncOptions): boolean {
     if (!tb) return;
     for (const t of TOOL_DEFS) {
       const id = t.id;
-      const isActive = !!active[id];
+      const isActive = id === 'vault' ? !!(active.vault || active.twofa || active.mail || active.login) : !!active[id];
       const dot: 'warn' | 'info' | null =
         id === 'checkin'
           ? (checkinDot ? 'warn' : null)

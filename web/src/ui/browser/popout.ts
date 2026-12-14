@@ -22,7 +22,7 @@ export interface BrowserFocus {
 
 export type PopoutMessage =
   | { type: 'hello' }
-  | { type: 'login' }
+  | { type: 'login'; id?: string }
   | { type: 'bye' }
   | { type: 'ping' }
   | { type: 'focus'; profile: string; targetId: string }
@@ -71,6 +71,7 @@ export function parseMessage(data: unknown): PopoutMessage | null {
   const m = data as Record<string, unknown>;
   switch (m.type) {
     case 'login':
+      return str(m.id) ? { type: 'login', id: m.id } : { type: 'login' };
     case 'hello':
     case 'bye':
     case 'ping':

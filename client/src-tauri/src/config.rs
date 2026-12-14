@@ -95,6 +95,13 @@ pub fn is_valid_tool_id(id: &str) -> bool {
         && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+fn migrate_tool_id(id: String) -> String {
+    match id.as_str() {
+        "twofa" | "mail" | "login" => "vault".into(),
+        _ => id,
+    }
+}
+
 impl ToolboxLayout {
     /// 校验并归一化工具箱布局：id 仅允许 `[a-z0-9-]{1,32}`，去重，topbar ≤ 5，topbar/menu 各 ≤ 64。
     pub fn validate_and_normalize(self) -> Result<Self, String> {
@@ -102,7 +109,7 @@ impl ToolboxLayout {
             return Err(format!("工具数量不能超过 {TOOLBOX_MAX_LIST} 个"));
         }
         let mut topbar = Vec::with_capacity(self.topbar.len());
-        for id in self.topbar {
+        for id in self.topbar.into_iter().map(migrate_tool_id) {
             if !is_valid_tool_id(&id) {
                 return Err(format!("无效的工具 ID：{id}"));
             }
@@ -114,7 +121,7 @@ impl ToolboxLayout {
             return Err(format!("顶栏最多放 {TOOLBOX_MAX_TOPBAR} 个工具"));
         }
         let mut menu = Vec::with_capacity(self.menu.len());
-        for id in self.menu {
+        for id in self.menu.into_iter().map(migrate_tool_id) {
             if !is_valid_tool_id(&id) {
                 return Err(format!("无效的工具 ID：{id}"));
             }
@@ -426,6 +433,17 @@ mod tests {
     }
 
     #[test]
+    fn toolbox_layout_migrates_saved_vault_aliases() {
+        let t = TempDir::new("toolbox-migration");
+        let raw = r#"{"toolbox":{"topbar":["twofa","browser","mail","vault","login","speech"],
+                               "menu":["files","login","address","vault","twofa"]}}"#;
+        std::fs::write(config_file(&t.0), raw).unwrap();
+        let layout = load_from(&t.0).toolbox.unwrap();
+        assert_eq!(layout.topbar, ["vault", "browser", "speech"]);
+        assert_eq!(layout.menu, ["files", "vault", "address"]);
+    }
+
+    #[test]
     fn toolbox_layout_validates_dedups_and_persists() {
         let t = TempDir::new("toolbox-layout");
         // 先写一个其他字段，确认 set_toolbox_at 会保留
@@ -447,8 +465,8 @@ mod tests {
         assert_eq!(
             cfg.toolbox,
             Some(ToolboxLayout {
-                topbar: vec!["twofa".into(), "browser".into()],
-                menu: vec!["twofa".into(), "browser".into(), "mail".into()],
+                topbar: vec!["vault".into(), "browser".into()],
+                menu: vec!["vault".into(), "browser".into()],
             })
         );
     }

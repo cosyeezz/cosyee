@@ -1,7 +1,7 @@
 // 2FA 数据层 hook：拉取 /api/2fa/data、订阅 WS 2fa.changed、处理乐观锁 409 冲突刷新。
 // 支持注入自定义 client（用于 ?dev=2fa 调试页和单测，不依赖真实服务端）。
-import { isVaultLockedError } from '../vault/memoClient';
-import { useCallback, useEffect, useRef, useState } from 'react';
+
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { api, ApiError, socket } from '../api';
 import type {
   TwoFaCreateEntryInput,
@@ -67,6 +67,7 @@ const EMPTY_DATA: TwoFaData = {
 
 export interface UseTwoFaStoreOptions {
   open: boolean;
+  withUnlock?: <T>(run: () => Promise<T>) => Promise<T>;
   client?: TwoFaClient;
   /** 是否订阅全局 WebSocket 2fa.changed（默认 true；mock 调试页可关闭） */
   subscribeSocket?: boolean;
@@ -78,6 +79,7 @@ export function useTwoFaStore({
   client = defaultTwoFaClient,
   subscribeSocket = true,
   onToast,
+  withUnlock: gate,
 }: UseTwoFaStoreOptions) {
   const [data, setData] = useState<TwoFaData>(EMPTY_DATA);
   const [loaded, setLoaded] = useState(false);
@@ -91,38 +93,30 @@ export function useTwoFaStore({
   toastRef.current = onToast;
   const seqRef = useRef(0);
 
-  const [locked, setLocked] = useState(false);
-  const [asking, setAsking] = useState(false);
-  const pending = useRef<{ promise: Promise<boolean>; finish: (ok: boolean) => void } | null>(null);
   const active = useRef(open);
-  useEffect(() => {
+  useLayoutEffect(() => {
     active.current = open;
     if (!open) {
-      setLocked(false);
-      setAsking(false);
+      setData(EMPTY_DATA);
+      setLoaded(false);
     }
     return () => {
       active.current = false;
-      pending.current?.finish(false);
-      pending.current = null;
+      seqRef.current++;
     };
   }, [open]);
 
-  const withUnlock = useCallback(async <T>(run: () => Promise<T>): Promise<T> => {
-    try {
-      return await run();
-    } catch (e) {
-      if (!active.current || !isVaultLockedError(e)) throw e;
-      if (!pending.current) {
-        let finish!: (ok: boolean) => void;
-        const promise = new Promise<boolean>((resolve) => { finish = resolve; });
-        pending.current = { promise, finish };
-        setAsking(true);
-      }
-      if (!await pending.current.promise || !active.current) throw e;
+  // 锁屏会卸载标签。只允许已确认的删除在解锁后凭 id/version 重试。
+  const withUnlock = useCallback(async <T>(run: () => Promise<T>, retryDelete = false) => {
+    const aborted = () => new DOMException('动态码标签已关闭', 'AbortError');
+    if (!active.current) throw aborted();
+    const result = gate ? await gate(() => {
+      if (!active.current && !retryDelete) throw aborted();
       return run();
-    }
-  }, []);
+    }) : await run();
+    if (!active.current) throw aborted();
+    return result;
+  }, [gate]);
 
   const refresh = useCallback(async (silent = false) => {
     const seq = ++seqRef.current;
@@ -144,13 +138,13 @@ export function useTwoFaStore({
 
   // 打开面板时拉取最新数据（已有缓存时静默刷新，不闪骨架）
   useEffect(() => {
-    if (!open || locked) return;
+    if (!open) return;
     void refresh(loaded);
-  }, [open, refresh, loaded, locked]);
+  }, [open, refresh, loaded]);
 
   // 订阅 WebSocket { t: '2fa.changed' } 与断线重连
   useEffect(() => {
-    if (!subscribeSocket || !open || locked) return;
+    if (!subscribeSocket || !open) return;
     const offMsg = socket.on((m) => {
       const msg = m as { t?: string };
       if (msg && msg.t === '2fa.changed') {
@@ -164,7 +158,7 @@ export function useTwoFaStore({
       offMsg();
       offReconn();
     };
-  }, [subscribeSocket, refresh, open, locked]);
+  }, [subscribeSocket, refresh, open]);
 
   const handleMutationError = useCallback(
     (err: unknown, conflictIsRefresh = true): never => {
@@ -209,7 +203,7 @@ export function useTwoFaStore({
   const deleteEntry = useCallback(
     async (id: string, version: number) => {
       try {
-        await withUnlock(() => clientRef.current.deleteEntry(id, version));
+        await withUnlock(() => clientRef.current.deleteEntry(id, version), true);
         setData((prev) => ({
           ...prev,
           entries: prev.entries.filter((it) => it.id !== id),
@@ -253,7 +247,7 @@ export function useTwoFaStore({
   const deleteGroup = useCallback(
     async (id: string, mode: TwoFaDeleteGroupMode, version: number) => {
       try {
-        await withUnlock(() => clientRef.current.deleteGroup(id, mode, version));
+        await withUnlock(() => clientRef.current.deleteGroup(id, mode, version), true);
         await refresh(true);
       } catch (e) {
         handleMutationError(e, true);
@@ -294,7 +288,7 @@ export function useTwoFaStore({
   const deleteTag = useCallback(
     async (id: string, version: number) => {
       try {
-        await withUnlock(() => clientRef.current.deleteTag(id, version));
+        await withUnlock(() => clientRef.current.deleteTag(id, version), true);
         await refresh(true);
       } catch (e) {
         handleMutationError(e, true);
@@ -344,20 +338,6 @@ export function useTwoFaStore({
 
   return {
     data,
-    locked,
-    asking,
-    askUnlock: () => setAsking(true),
-    finishUnlock: (ok: boolean) => {
-      setAsking(false);
-      setLocked(!ok);
-      if (!ok) {
-        seqRef.current++;
-        setData(EMPTY_DATA);
-        setLoaded(false);
-      }
-      pending.current?.finish(ok);
-      pending.current = null;
-    },
     loaded,
     loading,
     error,

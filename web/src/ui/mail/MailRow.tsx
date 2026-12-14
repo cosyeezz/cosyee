@@ -79,6 +79,7 @@ export function MailRow({
         role="option"
         tabIndex={0}
         className={cls}
+        aria-description={item.seen ? undefined : '未读'}
         aria-current={current ? 'true' : undefined}
         aria-selected={selectMode ? checked : current}
         style={account ? ({ '--acct': account.color } as React.CSSProperties) : undefined}
@@ -150,7 +151,7 @@ export function MailRow({
               <span className="ui-checkbox__box" aria-hidden="true" />
             </label>
           </span>
-          <span className="cz-mail-item__from">{highlight(senderName(item.from), query)}</span>
+          <span className="cz-mail-item__from" title={senderName(item.from)}><bdi>{highlight(senderName(item.from), query)}</bdi></span>
           {item.hasAttachments && <Icon name="paperclip" size={12} className="cz-mail-item__clip" />}
           <span className="cz-mail-item__date">{listDate(item.date)}</span>
           <IconButton
@@ -166,15 +167,14 @@ export function MailRow({
             <Icon name="more" size={14} />
           </IconButton>
         </div>
-        <span className="cz-mail-item__subject">{item.subject ? highlight(item.subject, query) : '（无主题）'}</span>
+        <span className="cz-mail-item__subject" title={item.subject}><bdi>{item.subject ? highlight(item.subject, query) : '（无主题）'}</bdi></span>
         {(line || cat?.tag) && (
           <span className="cz-mail-item__row cz-mail-item__row--ai">
             {cat?.tag && <Badge variant={cat.tone}>{cat.name}</Badge>}
             {item.ai?.codes[0] && <span className="cz-mail-item__code">{item.ai.codes[0].value}</span>}
-            {line && <span className="cz-mail-item__sum">{highlight(line, query)}</span>}
+            {line && <span className="cz-mail-item__sum" title={line}><bdi>{highlight(line, query)}</bdi></span>}
           </span>
         )}
-        {!item.seen && <span className="cz-mail-sr">未读</span>}
       </div>
     </li>
   );

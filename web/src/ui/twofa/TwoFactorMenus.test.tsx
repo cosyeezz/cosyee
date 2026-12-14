@@ -1,11 +1,15 @@
 // @vitest-environment jsdom
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { defaultVaultMemoClient, VaultLockedError } from '../../core/vault/memoClient';
-import { useTwoFaStore, type TwoFaClient } from '../../core/twofa/store';
+import { vaultUnlockClient, VaultLockedError } from '../../core/vault/memoClient';
+import { type TwoFaClient } from '../../core/twofa/store';
 import type { TwoFaData } from '../../core/twofa/types';
-import TwoFactorPanel from './TwoFactorPanel';
+import { VaultHub } from '../vault/hub/VaultHub';
+import { TwoFactorTab } from './TwoFactorTab';
+import { buildScenarioData } from '../../dev/twofa';
+import { clearVaultUnlock } from '../../core/vault/unlockToken';
+import * as browser from '../../core/browser';
 import { GroupNameModal } from './TwoFactorMenus';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -48,7 +52,7 @@ function makeClient(): TwoFaClient {
     createEntry: vi.fn(),
     updateEntry: vi.fn(),
     deleteEntry: vi.fn(),
-    recordUsage: vi.fn(),
+    recordUsage: vi.fn(async () => ({ usage: { count: 1, lastUsedAt: null } })),
     reorderEntries: vi.fn(),
     createGroup: vi.fn(),
     updateGroup: vi.fn(),
@@ -61,61 +65,138 @@ function makeClient(): TwoFaClient {
   } as unknown as TwoFaClient;
 }
 
-describe('2FA 保险箱解锁', () => {
-  afterEach(() => { vi.restoreAllMocks(); });
+beforeEach(() => {
+  vi.spyOn(vaultUnlockClient, 'status').mockResolvedValue({
+    masterSet: true, unlocked: true, autoLock: { value: 15, unit: 'minute' },
+  });
+  vi.spyOn(vaultUnlockClient, 'unlock').mockResolvedValue({ token: 'ok', expiresAt: Date.now() + 60000 });
+});
 
-  it.each([true, false])('取消后可重新解锁并加载，embedded=%s', async (embedded) => {
+afterEach(() => { vi.restoreAllMocks(); });
+
+function hub(client: TwoFaClient, itemId?: string, seq = 1, onClose = vi.fn()) {
+  return <VaultHub open mode="dock" target={{ tab: 'otp', seq, itemId }} onClose={onClose}
+    renderTab={(_, ctx) => <TwoFactorTab ctx={ctx} client={client} subscribeSocket={false} fixedNowMs={1700000000000} />} />;
+}
+
+async function unlock() {
+  const input = document.querySelector<HTMLInputElement>('input[type="password"]')!;
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, 'secret');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await act(async () => { input.form!.requestSubmit(); });
+  expect(vaultUnlockClient.unlock).toHaveBeenCalledWith('secret', { value: 15, unit: 'minute' });
+}
+
+function populated() {
+  const client = makeClient();
+  vi.mocked(client.getData).mockResolvedValue(buildScenarioData('warn').data);
+  return client;
+}
+
+describe('动态码标签', () => {
+  it('上锁后旧请求返回不能覆盖重新解锁后的数据', async () => {
     const client = makeClient();
+    let finish!: (data: TwoFaData) => void;
+    vi.mocked(client.getData).mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    mount(hub(client));
+    await flush();
+    expect(client.getData).toHaveBeenCalledOnce();
+    act(() => clearVaultUnlock());
+    await unlock();
+    await act(async () => finish(buildScenarioData('warn').data));
+    expect(document.querySelector('.cz-2fa-code, .vh-otphero__code')).toBeNull();
+    expect(document.body.textContent).toContain('还没有动态验证码');
+  });
+
+  it('多标签取交集，Escape 先清筛选，再退出分组', async () => {
+    const onClose = vi.fn();
+    mount(hub(populated(), 'e-gh', 1, onClose));
+    await flush();
+    const tags = [...document.querySelectorAll<HTMLButtonElement>('.cz-2fa-chip')];
+    for (const name of ['开发', 'SSH']) act(() => tags.find(b => b.textContent === name)!.click());
+    expect(document.querySelectorAll('.cz-2fa-chip.is-on')).toHaveLength(2);
+    expect(document.querySelectorAll('[data-entry-id]')).toHaveLength(1);
+    expect(document.querySelector('[data-entry-id=e-gh]')).toBeTruthy();
+    fireEsc();
+    expect(document.querySelectorAll('.cz-2fa-chip.is-on')).toHaveLength(0);
+    expect(document.querySelector('.cz-2fa-crumb.is-cur')?.textContent).toBe('工作账号');
+    fireEsc();
+    expect(document.querySelector('.cz-2fa-crumb.is-cur')).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it('取消解锁关闭保险箱后可重新打开并加载', async () => {
+    const client = makeClient();
+    const onClose = vi.fn();
     vi.mocked(client.getData).mockRejectedValueOnce(new VaultLockedError());
-    vi.spyOn(defaultVaultMemoClient, 'unlock').mockResolvedValue({ token: 'ok', expiresAt: 123 });
-    mount(<TwoFactorPanel open embedded={embedded} onClose={vi.fn()} client={client} />);
+    mount(hub(client, undefined, 1, onClose));
     await flush();
-    const button = (text: string) => [...document.querySelectorAll('button')].find(b => b.textContent === text)!;
-    expect(document.body.textContent).toContain('解锁保险箱');
-    act(() => button('取消').click());
-    await flush();
-    expect(document.body.textContent).toContain('保险箱已锁定');
-    act(() => button('解锁').click());
-    const input = document.querySelector<HTMLInputElement>('input[type="password"]')!;
-    act(() => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, 'secret');
-      input.dispatchEvent(new Event('input', { bubbles: true }));
-    });
-    await act(async () => { input.form!.requestSubmit(); });
-    expect(defaultVaultMemoClient.unlock).toHaveBeenCalledWith('secret');
-    expect(document.body.textContent).not.toContain('保险箱已锁定');
+    expect(document.body.textContent).toContain('保险箱已上锁');
+    fireEsc();
+    expect(onClose).toHaveBeenCalledOnce();
+    act(() => root!.render(null));
+    vi.mocked(vaultUnlockClient.status).mockResolvedValue({ masterSet: true, unlocked: false, autoLock: { value: 15, unit: 'minute' } });
+    await act(async () => root!.render(hub(client)));
+    await unlock();
+    expect(document.body.textContent).not.toContain('保险箱已上锁');
     expect(vi.mocked(client.getData).mock.calls.length).toBeGreaterThan(1);
   });
 
   it('解锁成功后重试原删除操作', async () => {
-    const client = makeClient();
+    const client = populated();
     vi.mocked(client.deleteEntry).mockRejectedValueOnce(new VaultLockedError()).mockResolvedValue({ ok: true });
-    let store!: ReturnType<typeof useTwoFaStore>;
-    function Probe() {
-      store = useTwoFaStore({ open: true, client, subscribeSocket: false });
-      return null;
-    }
-    mount(<Probe />);
+    mount(hub(client, 'e-gh'));
     await flush();
-    const result = store.deleteEntry('id', 3);
+    const remove = () => [...document.querySelectorAll('button')].filter(b => b.textContent === '删除').at(-1)!.click();
+    act(remove);
+    await act(async () => remove());
+    expect(document.body.textContent).toContain('保险箱已上锁');
+    await unlock();
+    const [first, second] = vi.mocked(client.deleteEntry).mock.calls;
+    expect(first[0]).toBe('e-gh');
+    expect(second).toEqual(first);
+  });
+
+  it('点击行复制，箭头只选择，上锁移除密钥和码', async () => {
+    const copy = vi.spyOn(browser, 'copyText').mockResolvedValue(true);
+    mount(hub(populated()));
     await flush();
-    expect(store.asking).toBe(true);
-    await act(async () => {
-      store.finishUnlock(true);
-      await result;
-    });
-    expect(vi.mocked(client.deleteEntry).mock.calls).toEqual([['id', 3], ['id', 3]]);
+    const arrow = document.querySelector<HTMLButtonElement>('[data-entry-id=e-google]')!;
+    await act(async () => arrow.closest<HTMLElement>('.cz-2fa-row')!.click());
+    expect(copy).toHaveBeenCalledWith(expect.stringMatching(/^\d{6}$/));
+    expect(document.querySelector('.cz-2fa-row.is-copied')).toBeTruthy();
+    act(() => arrow.click());
+    expect(copy).toHaveBeenCalledOnce();
+    expect(document.querySelector('.vh-dhead')?.textContent).toContain('Google');
+    act(() => document.querySelector<HTMLButtonElement>('.cz-2fa-detail__actions button')!.click());
+    expect(document.querySelector<HTMLInputElement>('.cz-2fa-input.is-mono')?.value).toBeTruthy();
+    act(() => clearVaultUnlock());
+    expect(document.querySelector('.cz-2fa-form, .cz-2fa-code, .vh-otphero__code')).toBeNull();
+    expect(document.body.textContent).toContain('保险箱已上锁');
+  });
+
+  it('加载后按 seq 定位嵌套分组与详情', async () => {
+    const client = populated();
+    mount(hub(client, 'e-aws'));
+    await flush();
+    expect(document.querySelector('.cz-2fa-crumb.is-cur')?.textContent).toContain('生产集群');
+    expect(document.querySelector('.vh-dhead')?.textContent).toContain('Amazon');
+    act(() => root!.render(hub(client, 'e-gh', 2)));
+    expect(document.querySelector('.cz-2fa-crumb.is-cur')?.textContent).toBe('工作账号');
+    expect(document.querySelector('.vh-dhead')?.textContent).toContain('GitHub');
   });
 });
 
 describe('TwoFactorMenus / TwoFactorPanel 子弹窗 Esc', () => {
   it('2FA 子弹窗打开时按 Esc 只关子弹窗，不关面板；再按 Esc 才关面板', async () => {
     const onClose = vi.fn();
-    mount(<TwoFactorPanel open onClose={onClose} client={makeClient()} />);
+    mount(hub(makeClient(), undefined, 1, onClose));
     await flush();
 
     // 打开管理菜单 → 管理标签（子弹窗）
-    const manageBtn = document.body.querySelector<HTMLButtonElement>('[title="管理与同步"]')!;
+    const manageBtn = document.body.querySelector<HTMLButtonElement>('[aria-label="设置"]')!;
     act(() => manageBtn.click());
     const manageTagsItem = [...document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')]
       .find((b) => b.textContent?.includes('管理标签'))!;

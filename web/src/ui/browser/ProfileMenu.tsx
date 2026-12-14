@@ -202,7 +202,7 @@ export function ProfileMenu({ profiles, current, disabled, onSelect, onCreated, 
             disabled={busy}
             onClick={() => {
               close();
-              window.dispatchEvent(new CustomEvent('cosyee:login'));
+              window.dispatchEvent(new CustomEvent('cosyee:login', { detail: { open: true } }));
             }}
           >
             <Icon name="key" size={14} />

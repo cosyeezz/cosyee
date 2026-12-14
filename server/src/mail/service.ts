@@ -168,6 +168,10 @@ function isGmailAccount(account: ResolvedMailAccount, client: ImapClientLike): b
 }
 
 export class MailService {
+  static notifyEvent(notice: MailNotice, locked: boolean) {
+    return locked ? { t: 'mail.notify', count: 1 } as const : { t: 'mail.notify', notice } as const;
+  }
+
   private readonly dataDir: string;
   private readonly legacyStore: MailStore;
   private _store: MailAccountStore;

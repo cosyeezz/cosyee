@@ -24,7 +24,7 @@ paths:
   - `GET /api/browser/keep-login/:id/credentials-candidates` 返回 `{ items }`，只有 id/标题/用户名/hasPassword/hasOtp/kind，**无任何密文或明文**（`keepLoginCredentials.ts` 按 `extractLoginHost` + `hostMatches` 筛 login 条目，用户名等于 account 的排前；otp 条目按 issuer/账号文本匹配；`source:'mail'` 用邮箱的 webPassword 与 otpItemId）。
   - `POST /api/browser/keep-login/login {id}` → `{ ok, step, message }`；流程失败（白名单拒绝、验证码、iframe、凭据不可用）是 200 + `ok:false`。409 `login_busy`/`browser_busy`/`risk_backoff`，403 `vault_locked`。
   - `BrowserSession.runLoginFlow`（`keepLoginFlow.ts`）：可见标签打开并调到前台；最多 6 步、90s；`Runtime.evaluate` 只定位可见输入框/按钮（表达式不拼接凭据），用 `Input.insertText` 输入，动作间随机 400–1200ms；只在 HTTPS 且 host 属 `expectHost`/登录页域名/`logoutHosts` 时填写；遇风控/验证码/可见 iframe 立即停并交给用户；OTP 剩余 <5s 等下一周期，六格逐格填；成功后立即检查一次。全局同时只允许一个。
-- **接口**（`http.ts`，普通 session 路由，不进 agent 前缀）：`GET/POST /api/browser/keep-login`、`/delete`、`/check`，以及上述两个凭据路由（第一行 `assertVaultSessionOnly`）。`api.ts` 对 `/api/browser/keep-login/` 前缀自动带保险箱解锁头。`upsert` 时 `account/loginCookie/vaultItemId/otpItemId` 传 `''` 清除、省略保留，`url` 必填。
+- **接口**（`http.ts`，普通 session 路由，设主密码后，锁定时查看登录态返回 403 `vault_locked`，后台续期不受影响）：`GET/POST /api/browser/keep-login`、`/delete`、`/check`，以及上述两个凭据路由（第一行 `assertVaultSessionOnly`）。`api.ts` 对 `/api/browser/keep-login` 根路径及其子路径自动带保险箱解锁头。`upsert` 时 `account/loginCookie/vaultItemId/otpItemId` 传 `''` 清除、省略保留，`url` 必填。
 - **界面**：工具箱「登录态」面板，见 login-panel.md；浏览器身份菜单的「登录态…」派发 `cosyee:login` 打开该面板。
 
 ## 踩坑

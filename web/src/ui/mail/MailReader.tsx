@@ -18,7 +18,7 @@ export interface MailReaderProps {
   account: MailAccount | undefined;
   /** 设置里「默认加载远程图片」 */
   remoteDefault: boolean;
-  attachmentUrl: (id: string, index: number, download?: boolean) => string;
+  attachment: import('./mailClient').MailClient['attachment'];
   /** 获取关联 2FA 条目当前动态码 */
   twoFaCode?: TwoFaCodeFetcher;
   /** 窄屏两级视图：显示返回按钮 */
@@ -67,7 +67,48 @@ function CodeTile({ value, label, primary }: { value: string; label?: string; pr
   );
 }
 
-export function MailReader({ message, loading, error, account, remoteDefault, attachmentUrl, twoFaCode, onBack, onToggleSeen, seenBusy, onRetry, onRetriage, retriaging, retriageError }: MailReaderProps) {
+export function MailReader({ message, loading, error, account, remoteDefault, attachment, twoFaCode, onBack, onToggleSeen, seenBusy, onRetry, onRetriage, retriaging, retriageError }: MailReaderProps) {
+  const [images, setImages] = useState<Record<number, string>>({});
+  const [fileError, setFileError] = useState(false);
+  const active = useRef<AbortController>();
+  useEffect(() => {
+    if (!message) return;
+    const controller = new AbortController();
+    active.current = controller;
+    const urls = new Set<string>();
+    setImages({});
+    setFileError(false);
+    message.attachments.forEach((file, i) => {
+      if (!isImage(file)) return;
+      void attachment(message.id, attIndex(file, i), false, controller.signal).then(blob => {
+        if (controller.signal.aborted) return;
+        const url = URL.createObjectURL(blob);
+        urls.add(url);
+        setImages(prev => ({ ...prev, [i]: url }));
+      }).catch(() => { if (!controller.signal.aborted) setFileError(true); });
+    });
+    return () => {
+      controller.abort();
+      urls.forEach(url => URL.revokeObjectURL(url));
+    };
+  }, [message?.id, message?.attachments, attachment]);
+
+  const download = async (file: MailAttachment, i: number) => {
+    const signal = active.current?.signal;
+    if (!message || !signal || signal.aborted) return;
+    setFileError(false);
+    try {
+      const blob = await attachment(message.id, attIndex(file, i), true, signal);
+      if (signal.aborted) return;
+      const link = document.createElement('a');
+      link.href = URL.createObjectURL(blob);
+      link.download = file.filename || '附件';
+      try { link.click(); } finally { URL.revokeObjectURL(link.href); }
+    } catch {
+      if (!signal.aborted) setFileError(true);
+    }
+  };
+
   const [remoteFor, setRemoteFor] = useState<string | null>(null);
   const [preview, setPreview] = useState<number | null>(null);
   const otp = useAccountOtp(message ? account?.otpItemId : undefined, twoFaCode);
@@ -255,33 +296,34 @@ export function MailReader({ message, loading, error, account, remoteDefault, at
 
       {shown && preview != null && (
         <div className="cz-mail-preview" role="dialog" aria-label={shown.filename || '附件预览'}>
-          <img src={attachmentUrl(message.id, attIndex(shown, preview))} alt={shown.filename} />
+          <img src={images[preview]} alt={shown.filename} />
           <div className="cz-mail-preview__bar">
             <span className="cz-mail-preview__name">{shown.filename}</span>
-            <a className="ui-btn ui-btn--neutral ui-btn--sm" href={attachmentUrl(message.id, attIndex(shown, preview), true)} download={shown.filename}>
+            <Button size="sm" variant="neutral" onClick={() => void download(shown, preview)}>
               <Icon name="download" size={13} />下载
-            </a>
+            </Button>
             <IconButton size="sm" onClick={() => setPreview(null)} title="关闭预览" aria-label="关闭预览"><Icon name="close" size={14} /></IconButton>
           </div>
         </div>
       )}
 
+      {fileError && <div role="alert" className="cz-mail-err">附件读取失败，请重试</div>}
       {message.attachments.length > 0 && (
         <footer className="cz-mail-reader__files" aria-label="附件">
           {message.attachments.map((a, i) => {
             const label = `${a.filename || '未命名附件'}（${formatSize(a.size)}）`;
             return isImage(a) ? (
-              <button key={`${a.filename}-${i}`} type="button" className="cz-mail-file" onClick={() => setPreview(i)} title={`预览 ${label}`}>
-                <img className="cz-mail-file__thumb" src={attachmentUrl(message.id, attIndex(a, i))} alt="" loading="lazy" />
+              <button key={`${a.filename}-${i}`} type="button" className="cz-mail-file" disabled={!images[i] && !fileError} onClick={() => images[i] ? setPreview(i) : void download(a, i)} title={`预览 ${label}`}>
+                <img className="cz-mail-file__thumb" src={images[i]} alt="" loading="lazy" />
                 <span className="cz-mail-file__name">{a.filename || '未命名图片'}</span>
                 <span className="cz-mail-file__size">{formatSize(a.size)}</span>
               </button>
             ) : (
-              <a key={`${a.filename}-${i}`} className="cz-mail-file" href={attachmentUrl(message.id, attIndex(a, i), true)} download={a.filename} title={`下载 ${label}`}>
+              <button type="button" key={`${a.filename}-${i}`} className="cz-mail-file" onClick={() => void download(a, i)} title={`下载 ${label}`}>
                 <Icon name="paperclip" size={13} />
                 <span className="cz-mail-file__name">{a.filename || '未命名附件'}</span>
                 <span className="cz-mail-file__size">{formatSize(a.size)}</span>
-              </a>
+              </button>
             );
           })}
         </footer>

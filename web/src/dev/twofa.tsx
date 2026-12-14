@@ -1,3 +1,4 @@
+import { TwoFactorTab } from '../ui/twofa/TwoFactorTab';
 // 2FA 面板独立调试页（?dev=twofa）：纯内存 mock，不依赖后端，支持多场景、深浅主题与窄屏验收截图。
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ApiError } from '../core/api';
@@ -10,7 +11,8 @@ import {
 import type { TwoFaData, TwoFaEntry, TwoFaGroup, TwoFaTag } from '../core/twofa/types';
 import { Icon } from '../ui/icons/Icon';
 import '../ui/layout/AppShell.css';
-import TwoFactorPanel from '../ui/twofa/TwoFactorPanel';
+import { VaultHub } from '../ui/vault/hub/VaultHub';
+import { useVaultPreview } from './vault-hub-live';
 
 const SECRET = 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ';
 const NOW = '2026-11-27T08:30:00.000Z';
@@ -566,6 +568,7 @@ function IconStatesPreview({ theme }: { theme: string }) {
 /** 模拟 MainApp 接线：供测试真实旧版/新版 titlebar.js 注入与无页面内兜底按钮 */
 function TitlebarCompatPage() {
   const [open, setOpen] = useState(false);
+  const { open: ready, renderTab } = useVaultPreview();
   const openRef = useRef(false);
   openRef.current = open;
   const toggle = useCallback(() => setOpen((o) => !o), []);
@@ -574,17 +577,17 @@ function TitlebarCompatPage() {
   useEffect(() => {
     (window as unknown as { __cosyeeBrowserReady?: boolean }).__cosyeeBrowserReady = true;
     window.dispatchEvent(new CustomEvent('cosyee:browser-ready'));
-    window.addEventListener('cosyee:2fa', toggle);
+    window.addEventListener('cosyee:vault', toggle);
     const stop = installTitlebarTwoFaCompat(setHasTitlebar, () => openRef.current);
     return () => {
-      window.removeEventListener('cosyee:2fa', toggle);
+      window.removeEventListener('cosyee:vault', toggle);
       stop();
     };
   }, [toggle]);
 
   useEffect(() => {
     syncInjectedTitlebarState(open);
-    window.dispatchEvent(new CustomEvent('cosyee:2fa-state', { detail: { open } }));
+    window.dispatchEvent(new CustomEvent('cosyee:vault-state', { detail: { open } }));
   }, [open]);
 
   const built = useMemo(() => buildScenarioData('default'), []);
@@ -597,7 +600,10 @@ function TitlebarCompatPage() {
           <Icon name="twofa" size={18} />
         </button>
       )}
-      <TwoFactorPanel open={open} onClose={() => setOpen(false)} client={client} subscribeSocket={false} />
+      <VaultHub open={ready && open} mode="dock" target={{ tab: 'otp', seq: 1 }} onClose={() => setOpen(false)}
+        renderTab={(tab, ctx) => tab === 'otp'
+          ? <TwoFactorTab ctx={ctx} client={client} subscribeSocket={false} />
+          : renderTab(tab, ctx)} />
     </div>
   );
 }
@@ -619,7 +625,7 @@ export default function TwoFaDevPage() {
     return <TitlebarCompatPage />;
   }
 
-  const [open, setOpen] = useState(true);
+  const { open, setOpen, renderTab } = useVaultPreview();
   const built = useMemo(() => buildScenarioData(scenario), [scenario]);
   const client = useMemo(() => createMockClient(built.data), [built]);
 
@@ -657,17 +663,12 @@ export default function TwoFaDevPage() {
         </button>
       </div>
 
-      <TwoFactorPanel
-        open={open}
-        onClose={() => setOpen(false)}
-        client={client}
-        subscribeSocket={false}
-        fixedNowMs={built.fixedNowMs}
-        initialGroupId={built.initialGroupId ?? null}
-        initialCopiedId={built.initialCopiedId ?? null}
-        forceNarrow={forceNarrow}
-        disableOutsideClose
-      />
+      {forceNarrow && <style>{'.vh { max-width: 700px; }'}</style>}
+      <VaultHub open={open} mode="dock" target={{ tab: 'otp', seq: 1 }} onClose={() => setOpen(false)}
+        renderTab={(tab, ctx) => tab === 'otp'
+          ? <TwoFactorTab ctx={ctx} client={client} subscribeSocket={false} fixedNowMs={built.fixedNowMs}
+              initialGroupId={built.initialGroupId ?? null} initialCopiedId={built.initialCopiedId ?? null} />
+          : renderTab(tab, ctx)} />
     </div>
   );
 }

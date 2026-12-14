@@ -55,9 +55,10 @@ import type { SelectionSource } from '../ui/flow/SelectionToolbar';
 import { useTranslations } from '../ui/flow/translate/useTranslations';
 import { FlowSkeleton, useFlowSkeleton } from '../ui/flow/FlowSkeleton';
 import { defaultVaultMemoClient } from '../core/vault/memoClient';
-import { openVaultDialog } from '../core/vault/store';
+import { clearVaultUnlock } from '../core/vault/unlockToken';
+import { hubWindowPayload } from '../ui/vault/hub/windowTarget';
 import type { VaultCardActions } from '../ui/flow/VaultCard';
-import type { VaultTab } from '../ui/vault/memo/VaultPanel';
+import { TABS, type HubTab, type HubTarget, type HubRequest } from '../ui/vault/hub/types';
 import { VaultCardContext, BrowserCardContext, type BrowserCardActions } from '../ui/flow/browserCardContext';
 import { FlowMetaContext, defaultSkillLoader, type FlowMeta } from '../ui/flow/flowContext';
 import { flashToolElement, hasToolStep } from '../ui/flow/toolJump';
@@ -101,18 +102,15 @@ const PickerDialog = lazyRetry(() => import('../ui/files/PickerDialog').then((m)
 const EvolvePanel = lazyRetry(() => import('../ui/evolve/EvolvePanel').then((m) => ({ default: m.EvolvePanel })), 'evolve-panel');
 const PromptPanel = lazyRetry(() => import('../ui/prompt/PromptPanel').then((m) => ({ default: m.PromptPanel })), 'prompt-panel');
 const PromptBar = lazyRetry(() => import('../ui/prompt/PromptBar').then((m) => ({ default: m.PromptBar })), 'prompt-bar');
-const TwoFactorPanel = lazyRetry(() => import('../ui/twofa/TwoFactorPanel'), 'two-factor-panel');
 const CheckinPanel = lazyRetry(() => import('../ui/checkin/CheckinPanel'), 'checkin-panel');
 const TailnetPanel = lazyRetry(() => import('../ui/tailnet/TailnetPanel'), 'tailnet-panel');
 const CollabPanel = lazyRetry(() => import('../ui/collab/CollabPanel'), 'collab-panel');
 const SpeechUsagePanel = lazyRetry(() => import('../ui/speech/SpeechUsagePanel'), 'speech-usage-panel');
 const FilesPanel = lazyRetry(() => import('../ui/transfer/FilesPanel'), 'files-panel');
 const AndroidPanel = lazyRetry(() => import('../ui/android/AndroidPanel'), 'android-panel');
-const MailPanel = lazyRetry(() => import('../ui/mail/MailPanel'), 'mail-panel');
 const AddressPanel = lazyRetry(() => import('../ui/address/AddressPanel'), 'address-panel');
-const VaultPanel = lazyRetry(() => import('../ui/vault/memo/VaultPanel').then((m) => ({ default: m.VaultPanel })), 'vault-panel');
+const VaultHub = lazyRetry(() => import('../ui/vault/hub/VaultHub').then(m => ({ default: m.VaultHub })), 'vault-hub');
 const TasksPanel = lazyRetry(() => import('../ui/tasks/TasksPanel'), 'tasks-panel');
-const LoginPanel = lazyRetry(() => import('../ui/login/LoginPanel'), 'login-panel');
 const ChromeExtPanel = lazyRetry(() => import('../ui/chromeext/ChromeExtPanel'), 'chromeext-panel');
 const DesignSystemPanel = lazyRetry(() => import('../ui/designSystem/DesignSystemPanel'), 'design-system-panel');
 import type { EntityTarget } from '../ui/preview/EntityPreview';
@@ -544,7 +542,7 @@ export function MainApp() {
         setNow(t);
         setPopoutSeen(t);
       } else if (m.type === 'bye') setPopoutSeen(0);
-      else if (m.type === 'login') window.dispatchEvent(new CustomEvent('cosyee:login'));
+      else if (m.type === 'login') window.dispatchEvent(new CustomEvent('cosyee:login', { detail: { id: m.id, open: true } }));
       else if (m.type === 'pick') ch.postMessage({ type: 'ack', id: m.id, ok: insertPicked(m.text) });
       else if (m.type === 'dock') {
         ch.postMessage({ type: 'ack', id: m.id, ok: true });
@@ -607,10 +605,12 @@ export function MainApp() {
   }, [browserShown]);
 
   /** 两步验证（2FA）、每日签到、工具箱：桌面端由标题栏按钮触发（cosyee:* 事件），网页 / 手机端在顶栏右侧显示入口 */
-  const [twoFaOpen, setTwoFaOpen] = useState(false);
-  const [twoFaLoaded, setTwoFaLoaded] = useState(false);
-  const twoFaOpenRef = useRef(false);
-  twoFaOpenRef.current = twoFaOpen;
+  const [hub, setHub] = useState<(HubTarget & { popped?: boolean }) | null>(null);
+  const hubSeq = useRef(0);
+  const closeHub = useCallback(() => {
+    hubSeq.current++;
+    setHub(null);
+  }, []);
 
   const [checkinOpen, setCheckinOpen] = useState(false);
   const [checkinLoaded, setCheckinLoaded] = useState(false);
@@ -631,22 +631,9 @@ export function MainApp() {
   const [designOpen, setDesignOpen] = useState(false);
   const [designLoaded, setDesignLoaded] = useState(false);
 
-  const [mailOpen, setMailOpen] = useState(false);
-  const [mailLoaded, setMailLoaded] = useState(false);
-  const mailWin = usePanelWindowChannel('mail', {
-    onDock: () => {
-      closeOtherPanels('mail');
-      setMailLoaded(true);
-      setMailOpen(true);
-    },
-  });
-
   const [addressOpen, setAddressOpen] = useState(false);
   const [addressLoaded, setAddressLoaded] = useState(false);
 
-  const [vaultOpen, setVaultOpen] = useState(false);
-  const [vaultLoaded, setVaultLoaded] = useState(false);
-  const [vaultTarget, setVaultTarget] = useState<{ focusItemId?: string; tab?: VaultTab }>({});
   const [tasksOpen, setTasksOpen] = useState(false);
   const [tasksLoaded, setTasksLoaded] = useState(false);
 
@@ -654,20 +641,14 @@ export function MainApp() {
   const { layout: toolLayout, placement: toolPlacement, setLayout: setToolLayout } = useToolboxLayout();
   const checkinDot = hasPendingAutoCheckin(checkinOverview);
 
-  const [loginOpen, setLoginOpen] = useState(false);
-  const [loginLoaded, setLoginLoaded] = useState(false);
-  const [loginTarget, setLoginTarget] = useState<{ id?: string; seq: number }>({ seq: 0 });
   const [chromeExtOpen, setChromeExtOpen] = useState(false);
   const [chromeExtLoaded, setChromeExtLoaded] = useState(false);
   const closeOtherPanels = useCallback((except: Exclude<ToolboxToolId, 'browser'>) => {
     setToolboxOpen(false);
-    if (except !== 'twofa') setTwoFaOpen(false);
     if (except !== 'checkin') setCheckinOpen(false);
-    if (except !== 'mail') setMailOpen(false);
     if (except !== 'address') setAddressOpen(false);
-    if (except !== 'vault') setVaultOpen(false);
+    if (except !== 'vault') setHub(prev => prev?.popped ? prev : null);
     if (except !== 'tasks') setTasksOpen(false);
-    if (except !== 'login') setLoginOpen(false);
     if (except !== 'chromeext') setChromeExtOpen(false);
     if (except !== 'tailnet') setTailnetOpen(false);
     if (except !== 'collab') setCollabOpen(false);
@@ -677,17 +658,49 @@ export function MainApp() {
     if (except !== 'android') setAndroidOpen(false);
   }, []);
 
-  const openLogin = useCallback((initialId?: string) => {
-    closeOtherPanels('login');
-    if (initialId) setLoginTarget((prev) => ({ id: initialId, seq: prev.seq + 1 }));
-    setLoginLoaded(true);
-    setLoginOpen(true);
-  }, [closeOtherPanels]);
-  const closeLogin = useCallback(() => setLoginOpen(false), []);
-  const toggleLogin = useCallback(() => {
-    if (loginOpen) closeLogin();
-    else openLogin();
-  }, [loginOpen, closeLogin, openLogin]);
+  const hubWin = usePanelWindowChannel('vault', {
+    onDock: () => {
+      closeOtherPanels('vault');
+      setHub({ tab: hub?.tab ?? 'account', seq: ++hubSeq.current });
+    },
+    onTab: value => {
+      const tab = TABS.find(t => t.value === value)?.value;
+      if (tab) setHub(prev => prev?.popped && prev.tab === tab ? prev : { tab, seq: hubSeq.current, popped: true });
+    },
+  });
+  const activeTab = hub?.popped && !hubWin.popped ? undefined : hub?.tab;
+  const twoFaOpen = activeTab === 'otp';
+  const mailShown = activeTab === 'mail';
+  const vaultOpen = !!activeTab;
+  const loginOpen = activeTab === 'sessions';
+  const vaultOpenRef = useRef(false);
+  vaultOpenRef.current = vaultOpen;
+  useEffect(() => socket.on(m => {
+    if (m.t === 'vault.lock' && m.state === 'locked') clearVaultUnlock();
+  }), []);
+
+  const openHub = useCallback(async (request: HubRequest, popout = false) => {
+    const target: HubTarget = { ...request, seq: ++hubSeq.current };
+    if (hubWin.hasBridge && (popout || hubWin.poppedRef.current || getPopoutPref('vault'))) {
+      const payload = await hubWindowPayload(target);
+      if (target.seq !== hubSeq.current) return;
+      hubWin.popout({ query: payload.query }, payload);
+      setHub({ ...target, popped: true });
+    } else {
+      closeOtherPanels('vault');
+      setHub(target);
+    }
+  }, [closeOtherPanels, hubWin.hasBridge, hubWin.poppedRef, hubWin.popout]);
+
+  const toggleHub = useCallback((tab: HubTab) => {
+    if (activeTab !== tab) return void openHub({ tab });
+    if (hubWin.poppedRef.current) hubWin.close();
+    closeHub();
+  }, [activeTab, openHub, hubWin.poppedRef, hubWin.close, closeHub]);
+  const toggleLogin = useCallback(() => toggleHub('sessions'), [toggleHub]);
+  const toggleTwoFa = useCallback(() => toggleHub('otp'), [toggleHub]);
+  const toggleMail = useCallback(() => toggleHub('mail'), [toggleHub]);
+  const toggleVault = useCallback(() => toggleHub('account'), [toggleHub]);
   const openChromeExt = useCallback(() => {
     closeOtherPanels('chromeext');
     setChromeExtLoaded(true);
@@ -698,16 +711,6 @@ export function MainApp() {
     if (chromeExtOpen) closeChromeExt();
     else openChromeExt();
   }, [chromeExtOpen, closeChromeExt, openChromeExt]);
-  const openLoginUrl = useCallback((url: string, profile: string) => {
-    if (openInPanel(url, profile)) closeLogin();
-  }, [closeLogin]);
-
-  const toggleTwoFa = useCallback(() => {
-    setTwoFaLoaded(true);
-    if (!twoFaOpen) closeOtherPanels('twofa');
-    setTwoFaOpen((o) => !o);
-  }, [twoFaOpen, closeOtherPanels]);
-  const closeTwoFa = useCallback(() => setTwoFaOpen(false), []);
 
   const toggleCheckin = useCallback(() => {
     setCheckinLoaded(true);
@@ -716,59 +719,6 @@ export function MainApp() {
   }, [checkinOpen, closeOtherPanels]);
   const closeCheckin = useCallback(() => setCheckinOpen(false), []);
 
-  const toggleMail = useCallback(() => {
-    // 桌面端偏好为独立窗口（或独立窗口已开着）：直接打开/聚焦独立窗口，不渲染内嵌面板
-    if (mailWin.hasBridge && (mailWin.poppedRef.current || getPopoutPref('mail'))) {
-      mailWin.open();
-      return;
-    }
-    setMailLoaded(true);
-    if (!mailOpen) closeOtherPanels('mail');
-    setMailOpen((o) => !o);
-  }, [mailOpen, closeOtherPanels, mailWin.hasBridge, mailWin.open, mailWin.poppedRef]);
-  const closeMail = useCallback(() => setMailOpen(false), []);
-  /** 通知浮窗跳转：打开邮件面板并直接阅读这封，或打开定期整理 */
-  const [mailTarget, setMailTarget] = useState<string | null>(null);
-  const [mailDigestTarget, setMailDigestTarget] = useState<string | null>(null);
-  const popOutMail = useCallback(() => {
-    if (!mailWin.hasBridge) return;
-    const query: Record<string, string> = {};
-    if (mailDigestTarget) query.digest = mailDigestTarget;
-    else if (mailTarget) query.message = mailTarget;
-    mailWin.popout(Object.keys(query).length ? { query } : undefined);
-  }, [mailWin.hasBridge, mailWin.popout, mailTarget, mailDigestTarget]);
-  const openMailAt = useCallback(
-    (messageId: string) => {
-      if (mailWin.hasBridge && (mailWin.poppedRef.current || getPopoutPref('mail'))) {
-        // 独立窗口活着时先经 BroadcastChannel 发 open(payload)，再调桥聚焦；若实际已关则原生层按 query 打开
-        mailWin.open({ query: { message: messageId } }, { messageId });
-        return;
-      }
-      setMailDigestTarget(null);
-      setMailTarget(messageId);
-      if (!mailOpen) toggleMail();
-    },
-    [mailWin.hasBridge, mailWin.open, mailWin.poppedRef, mailOpen, toggleMail],
-  );
-  const openMailDigest = useCallback(
-    (digestId: string) => {
-      if (mailWin.hasBridge && (mailWin.poppedRef.current || getPopoutPref('mail'))) {
-        mailWin.open({ query: { digest: digestId } }, { digestId });
-        return;
-      }
-      setMailTarget(null);
-      setMailDigestTarget(digestId);
-      if (!mailOpen) toggleMail();
-    },
-    [mailWin.hasBridge, mailWin.open, mailWin.poppedRef, mailOpen, toggleMail],
-  );
-  useEffect(() => {
-    if (!mailOpen) {
-      setMailTarget(null);
-      setMailDigestTarget(null);
-    }
-  }, [mailOpen]);
-  const mailShown = mailOpen || mailWin.popped;
 
   const toggleAddress = useCallback(() => {
     setAddressLoaded(true);
@@ -777,17 +727,6 @@ export function MainApp() {
   }, [addressOpen, closeOtherPanels]);
   const closeAddress = useCallback(() => setAddressOpen(false), []);
 
-  const openVault = useCallback((opts: { focusItemId?: string; tab?: VaultTab } = {}) => {
-    setVaultTarget(opts);
-    setVaultLoaded(true);
-    closeOtherPanels('vault');
-    setVaultOpen(true);
-  }, [closeOtherPanels]);
-  const closeVault = useCallback(() => setVaultOpen(false), []);
-  const toggleVault = useCallback(() => {
-    if (vaultOpen) closeVault();
-    else openVault();
-  }, [vaultOpen, closeVault, openVault]);
 
   const openTasks = useCallback(() => {
     setTasksLoaded(true);
@@ -961,16 +900,15 @@ export function MainApp() {
   const toggleServers = useCallback((rect: Pick<DOMRect, 'left' | 'right' | 'top' | 'bottom'>) => {
     setServerAnchor(old => old ? null : rect);
     setToolboxOpen(false);
-    setTwoFaOpen(false);
+    if (!hubWin.poppedRef.current) closeHub();
     setCheckinOpen(false);
-    setMailOpen(false);
     setTailnetOpen(false);
     setCollabOpen(false);
     setFilesOpen(false);
     setDesignOpen(false);
     setAndroidOpen(false);
     setSpeechUsageOpen(false);
-  }, []);
+  }, [closeHub, hubWin.poppedRef]);
   useEffect(() => {
     const toggle = (e: Event) => {
       const rect = (e as CustomEvent).detail;
@@ -985,10 +923,10 @@ export function MainApp() {
     window.dispatchEvent(new CustomEvent('cosyee:servers-menu-state', { detail: { open: !!serverAnchor } }));
   }, [serverAnchor]);
   useEffect(() => {
-    if (toolboxOpen || twoFaOpen || checkinOpen || tailnetOpen || collabOpen ||
-        filesOpen || designOpen || androidOpen || speechUsageOpen || mailOpen || addressOpen || vaultOpen || tasksOpen || loginOpen || chromeExtOpen) closeServers();
-  }, [toolboxOpen, twoFaOpen, checkinOpen, tailnetOpen, collabOpen, filesOpen,
-      designOpen, androidOpen, speechUsageOpen, mailOpen, addressOpen, vaultOpen, tasksOpen, loginOpen, chromeExtOpen, closeServers]);
+    if (toolboxOpen || (vaultOpen && !hubWin.popped) || checkinOpen || tailnetOpen || collabOpen ||
+        filesOpen || designOpen || androidOpen || speechUsageOpen || addressOpen || tasksOpen || chromeExtOpen) closeServers();
+  }, [toolboxOpen, vaultOpen, hubWin.popped, checkinOpen, tailnetOpen, collabOpen, filesOpen,
+      designOpen, androidOpen, speechUsageOpen, addressOpen, tasksOpen, chromeExtOpen, closeServers]);
   const [hasTitlebar, setHasTitlebar] = useState(() => hasCosyeeTitlebar());
   // 工作台 / 管家：标题栏（或浏览器顶栏）派发 cosyee:mode，这里统一切换并回报 cosyee:mode-state
   const [mode, setMode] = useState<AppMode>(readMode);
@@ -1034,11 +972,15 @@ export function MainApp() {
     window.addEventListener('cosyee:mail', toggleMail);
     window.addEventListener('cosyee:address', toggleAddress);
     window.addEventListener('cosyee:vault', toggleVault);
-    const onLogin = (e: Event) => openLogin((e as CustomEvent<{ id?: string }>).detail?.id);
+    const onLogin = (e: Event) => {
+      const loginId = (e as CustomEvent<{ id?: string }>).detail?.id;
+      if (loginId || (e as CustomEvent).detail?.open) void openHub({ tab: 'sessions', loginId });
+      else toggleLogin();
+    };
     window.addEventListener('cosyee:login', onLogin);
     window.addEventListener('cosyee:tasks', toggleTasks);
     window.addEventListener('cosyee:toolbox', toggleToolbox);
-    const stopCompat = installTitlebarTwoFaCompat(setHasTitlebar, () => twoFaOpenRef.current);
+    const stopCompat = installTitlebarTwoFaCompat(setHasTitlebar, () => vaultOpenRef.current);
     return () => {
       window.removeEventListener('cosyee:2fa', toggleTwoFa);
       window.removeEventListener('cosyee:checkin', toggleCheckin);
@@ -1055,11 +997,7 @@ export function MainApp() {
       window.removeEventListener('cosyee:toolbox', toggleToolbox);
       stopCompat();
     };
-  }, [toggleTwoFa, toggleCheckin, toggleTailnet, toggleFiles, toggleDesign, toggleCollab, toggleAndroid, toggleMail, toggleAddress, toggleVault, toggleTasks, openLogin, toggleToolbox]);
-  useEffect(() => {
-    syncInjectedTitlebarState(twoFaOpen);
-    window.dispatchEvent(new CustomEvent('cosyee:2fa-state', { detail: { open: twoFaOpen } }));
-  }, [twoFaOpen]);
+  }, [toggleTwoFa, toggleCheckin, toggleTailnet, toggleFiles, toggleDesign, toggleCollab, toggleAndroid, toggleMail, toggleAddress, toggleVault, toggleTasks, openHub, toggleLogin, toggleToolbox]);
   useEffect(() => {
     window.dispatchEvent(new CustomEvent('cosyee:checkin-state', { detail: { open: checkinOpen } }));
   }, [checkinOpen]);
@@ -1076,20 +1014,15 @@ export function MainApp() {
     window.dispatchEvent(new CustomEvent('cosyee:collab-state', { detail: { open: collabOpen } }));
   }, [collabOpen]);
   useEffect(() => {
-    window.dispatchEvent(new CustomEvent('cosyee:mail-state', { detail: { open: mailShown } }));
-  }, [mailShown]);
-  useEffect(() => {
     window.dispatchEvent(new CustomEvent('cosyee:address-state', { detail: { open: addressOpen } }));
   }, [addressOpen]);
   useEffect(() => {
+    syncInjectedTitlebarState(vaultOpen);
     window.dispatchEvent(new CustomEvent('cosyee:vault-state', { detail: { open: vaultOpen } }));
   }, [vaultOpen]);
   useEffect(() => {
     window.dispatchEvent(new CustomEvent('cosyee:tasks-state', { detail: { open: tasksOpen } }));
   }, [tasksOpen]);
-  useEffect(() => {
-    window.dispatchEvent(new CustomEvent('cosyee:login-state', { detail: { open: loginOpen } }));
-  }, [loginOpen]);
   useEffect(() => {
     window.dispatchEvent(new CustomEvent('cosyee:android-state', { detail: { open: androidOpen } }));
   }, [androidOpen]);
@@ -3215,12 +3148,12 @@ export function MainApp() {
   const vaultCardActions = useMemo<VaultCardActions>(() => ({
     client: defaultVaultMemoClient,
     sessionId: current?.id,
-    onOpen: (card) => openVault({
-      focusItemId: card.itemId,
+    onOpen: (card) => openHub({
+      itemId: card.itemId,
       // 带验证码的条目只在「验证码」页列出
-      tab: card.types.includes('otp') ? 'otp' : card.types.includes('note') && !card.types.includes('login') ? 'note' : 'login',
+      tab: card.types.includes('otp') ? 'otp' : card.types.includes('note') && !card.types.includes('login') ? 'note' : 'account',
     }),
-  }), [current?.id, openVault]);
+  }), [current?.id, openHub]);
   const browserCardActions = useMemo<BrowserCardActions>(() => {
     const failed = (e: unknown) => flash(errText(e));
     return {
@@ -3855,7 +3788,7 @@ export function MainApp() {
                   aria-haspopup="dialog"
                   aria-pressed={vaultOpen}
                 >
-                  <Icon name="lock" size={18} />
+                  <Icon name="shield" size={18} />
                 </button>
               ),
               tasks: (
@@ -4141,13 +4074,8 @@ export function MainApp() {
           speechDot={speechUsageDot}
           onSelectTool={handleSelectToolboxTool}
           checkinDot={checkinDot}
-          activeTool={vaultOpen ? 'vault' : tasksOpen ? 'tasks' : loginOpen ? 'login' : chromeExtOpen ? 'chromeext' : addressOpen ? 'address' : mailShown ? 'mail' : androidOpen ? 'android' : collabOpen ? 'collab' : designOpen ? 'design' : filesOpen ? 'files' : speechUsageOpen ? 'speech' : tailnetOpen ? 'tailnet' : checkinOpen ? 'checkin' : twoFaOpen ? 'twofa' : browserShown ? 'browser' : null}
+          activeTool={vaultOpen ? 'vault' : tasksOpen ? 'tasks' : chromeExtOpen ? 'chromeext' : addressOpen ? 'address' : androidOpen ? 'android' : collabOpen ? 'collab' : designOpen ? 'design' : filesOpen ? 'files' : speechUsageOpen ? 'speech' : tailnetOpen ? 'tailnet' : checkinOpen ? 'checkin' : browserShown ? 'browser' : null}
         />
-      )}
-      {twoFaLoaded && (
-        <Suspense fallback={null}>
-          <TwoFactorPanel open={twoFaOpen} onClose={closeTwoFa} />
-        </Suspense>
       )}
       {checkinLoaded && (
         <Suspense fallback={null}>
@@ -4189,36 +4117,21 @@ export function MainApp() {
           <AndroidPanel open={androidOpen} onClose={closeAndroid} />
         </Suspense>
       )}
-      {mailLoaded && (
-        <Suspense fallback={null}>
-          <MailPanel
-            open={mailOpen}
-            onClose={closeMail}
-            initialMessageId={mailTarget}
-            initialDigestId={mailDigestTarget}
-            onPopout={mailWin.hasBridge ? popOutMail : undefined}
-          />
-        </Suspense>
-      )}
       {addressLoaded && (
         <Suspense fallback={null}>
           <AddressPanel open={addressOpen} onClose={closeAddress} />
         </Suspense>
       )}
-      {vaultLoaded && (
+      {hub && !hub.popped && !hubWin.popped && (
         <Suspense fallback={null}>
-          <VaultPanel open={vaultOpen} onClose={closeVault} initialTab={vaultTarget.tab}
-            focusItemId={vaultTarget.focusItemId} onOpenSync={openVaultDialog} />
+          <VaultHub open mode="dock" target={hub} onClose={closeHub}
+            onTabChange={tab => setHub({ tab, seq: hub.seq })}
+            onPopout={hubWin.hasBridge ? () => void openHub(hub, true) : undefined} />
         </Suspense>
       )}
       {tasksLoaded && (
         <Suspense fallback={null}>
           <TasksPanel open={tasksOpen} onClose={closeTasks} sessions={taskSessions} onOpenSession={jumpToSession} />
-        </Suspense>
-      )}
-      {loginLoaded && (
-        <Suspense fallback={null}>
-          <LoginPanel key={loginTarget.seq} open={loginOpen} onClose={closeLogin} initialId={loginTarget.id} onOpenUrl={openLoginUrl} />
         </Suspense>
       )}
       {chromeExtLoaded && (
@@ -4238,7 +4151,9 @@ export function MainApp() {
         </Suspense>
       )}
       <TransferNotice suppressed={filesOpen} onOpen={openFiles} />
-      <MailNotice suppressed={mailOpen} onOpen={openMailAt} onOpenDigest={openMailDigest} />
+      <MailNotice suppressed={mailShown && !hubWin.popped}
+        onOpen={messageId => void openHub({ tab: 'mail', messageId })}
+        onOpenDigest={digestId => void openHub({ tab: 'mail', digestId })} />
       <KeepLoginNotice />
       <ProxyLeakNotice onOptimize={startInNewSession} onOpen={() => openEvolve(null, 'network')} onNotice={flash} />
       {notice?.tone && noticeView}

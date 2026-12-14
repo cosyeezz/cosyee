@@ -381,6 +381,7 @@ export function makeVaultMemoMock(scene: VaultMemoMockScene): VaultMemoClient {
   let expiresAt = unlocked ? Date.now() + 30 * 60_000 : undefined;
   let nextSeq = 100;
   let settings: VaultSettings = {
+    autoLock: { value: 15, unit: 'minute' },
     ai: {
       organize: { enabled: true, route: null },
       search: { enabled: true, route: null },
@@ -541,6 +542,7 @@ export function makeVaultMemoMock(scene: VaultMemoMockScene): VaultMemoClient {
 
     async getSettings() {
       return {
+        autoLock: { ...settings.autoLock },
         ai: {
           organize: { ...settings.ai.organize },
           search: { ...settings.ai.search },
@@ -550,12 +552,14 @@ export function makeVaultMemoMock(scene: VaultMemoMockScene): VaultMemoClient {
 
     async saveSettings(patch) {
       settings = {
+        autoLock: { ...settings.autoLock },
         ai: {
           organize: { ...settings.ai.organize, ...(patch.ai?.organize ?? {}) },
           search: { ...settings.ai.search, ...(patch.ai?.search ?? {}) },
         },
       };
       return {
+        autoLock: { ...settings.autoLock },
         ai: {
           organize: { ...settings.ai.organize },
           search: { ...settings.ai.search },

@@ -1,3 +1,5 @@
+import { MailTab } from '../ui/mail/MailTab';
+import type { MailClient, View as MailView } from '../ui/mail/mailClient';
 // 邮件面板与通知浮窗的真实组件验收页（?dev=mail）
 // 假数据客户端：?scene=ready|empty|error|outlook|notice 切换场景，?theme=dark|light 切换主题。
 //   ready   三个密码邮箱 + 一个微软登录邮箱，带 AI 整理结果
@@ -25,7 +27,8 @@ import {
   type ServerMsg,
 } from '@cosyee/shared';
 import type { TwoFaEntry } from '../core/twofa/types';
-import MailPanel, { type MailClient, type View as MailView } from '../ui/mail/MailPanel';
+import { VaultHub } from '../ui/vault/hub/VaultHub';
+import { useVaultPreview } from './vault-hub-live';
 import { MailNotice, type MailNoticeClient } from '../ui/mail/MailNotice';
 
 type Scene = 'ready' | 'empty' | 'error' | 'outlook' | 'notice';
@@ -318,7 +321,7 @@ function makeDigests(items: MailSummary[]): MailDigestDetail[] {
   ];
 }
 
-function makeClient(scene: Scene): MailClient {
+export function makeClient(scene: Scene): MailClient {
   const listeners = new Set<(m: ServerMsg) => void>();
   let accounts: MailAccount[] = scene === 'empty' || scene === 'outlook' ? [] : ACCOUNTS.map((a) => (scene === 'error' && a.id === 'a4' ? { ...a, needsReauth: true } : { ...a }));
   // Outlook 场景：把 Outlook 排第一、去掉 Gmail，让添加表单默认选中它
@@ -539,7 +542,9 @@ function makeClient(scene: Scene): MailClient {
       if (new URLSearchParams(location.search).get('oauth') === 'done' && Date.now() - t > 6000) return { status: 'done' };
       return { status: 'pending' };
     },
-    attachmentUrl: () => 'data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 width=%2240%22 height=%2240%22%3E%3Crect width=%2240%22 height=%2240%22 fill=%22%2388a%22/%3E%3C/svg%3E',
+    attachment: async (_, index) => index === 1
+      ? new Blob(['<svg xmlns="http://www.w3.org/2000/svg" width="320" height="180"><rect width="320" height="180" fill="#8899bb"/><circle cx="160" cy="90" r="48" fill="white"/></svg>'], { type: 'image/svg+xml' })
+      : new Blob(['%PDF-1.4\n%%EOF'], { type: 'application/pdf' }),
     retriage: async (id) => {
       await sleep(200);
       const s = items.find((m) => m.id === id);
@@ -624,20 +629,15 @@ export default function MailDevPage() {
   const client = useMemo(() => makeClient(scene), [scene]);
   const noticeClient = useMemo(() => makeNoticeClient(params.get('notice')), [scene]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  if (isWindow) {
-    return (
-      <MailPanel
-        key={scene}
-        open
-        mode="window"
-        initialView={initialView}
-        initialSelectMode={initialSelectMode}
-        onClose={() => undefined}
-        onDock={() => undefined}
-        client={client}
-      />
-    );
-  }
+  const { open, renderTab } = useVaultPreview();
+  const hub = (
+    <VaultHub key={scene} open={open && (isWindow || scene !== 'notice')} mode={isWindow ? 'window' : 'dock'}
+      target={{ tab: 'mail', seq: 1 }} onClose={() => undefined} onPopout={() => undefined}
+      renderTab={(tab, ctx) => tab === 'mail'
+        ? <MailTab ctx={ctx} client={client} initialView={initialView} initialSelectMode={initialSelectMode} />
+        : renderTab(tab, ctx)} />
+  );
+  if (isWindow) return hub;
 
   return (
     <div style={{ padding: 16, display: 'flex', gap: 8, fontSize: 12 }}>
@@ -645,15 +645,7 @@ export default function MailDevPage() {
         <button key={s.id} type="button" aria-pressed={scene === s.id} onClick={() => setScene(s.id)}>{s.name}</button>
       ))}
       <button type="button" onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}>{theme === 'dark' ? '浅色' : '深色'}</button>
-      <MailPanel
-        key={scene}
-        open={scene !== 'notice'}
-        initialView={initialView}
-        initialSelectMode={initialSelectMode}
-        onClose={() => undefined}
-        onPopout={() => undefined}
-        client={client}
-      />
+      {hub}
       {scene === 'notice' && <MailNotice key={scene} suppressed={false} onOpen={() => undefined} onOpenDigest={() => undefined} client={noticeClient} />}
     </div>
   );

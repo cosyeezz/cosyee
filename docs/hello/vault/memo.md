@@ -1,6 +1,13 @@
 ---
 paths:
+  - web/src/ui/twofa/
+  - web/src/core/twofa/store.ts
+  - web/src/dev/vault-hub-live-otp.ts
+  - web/src/dev/vault-hub.tsx
+  - web/src/ui/vault/hub/
   - web/src/ui/vault/memo/
+  - web/src/dev/vault-hub-live.tsx
+  - web/src/dev/vault-hub-live-memo.ts
   - web/src/ui/vault/memo/MemoPins.tsx
   - web/src/core/vault/
   - web/src/ui/flow/VaultCard.tsx
@@ -19,12 +26,16 @@ paths:
 
 ## 概要
 
+- **动态码** 由 `TwoFactorTab` 接入 VaultHub 的 otp 标签。点行复制，行尾箭头打开详情。按 seq 等数据加载后定位 itemId，切到所在分组并同步面包屑。保留嵌套拖放、多标签交集与串行乐观更新。标签实例向 `useTwoFaStore` 注入 gate.withUnlock，锁屏或 generation 变化时卸载，旧请求结果失效，已确认的删除可在解锁后按 id 和版本重试。后台读码不走标签解锁。
+
 备忘录就是保险箱条目（`login` / `note` 类型，备忘正文在 `f.note`），不另建表。两种录入：会话里 AI 调延迟加载 MCP 工具；手动录入可交给一次性「整理模型」，不进会话记录。🔒 字段模型不读不写，只由程序展示和写入。
 
-- **面板**（`web/src/ui/vault/memo/VaultPanel.tsx`，工具箱 id `vault`，MainApp 懒加载）：三个标签「验证码 / 账号 / 备忘」，验证码标签嵌入 `TwoFactorPanel embedded`；账号与备忘均为单列，点行展开详情。本地搜索防抖 220ms（服务端拼音全拼/首字母匹配），AI 搜索回车提交。`focusItemId` 变化时切到对应标签并选中（会话卡片点开用）。
+- **账号与备忘** 由 `MemoTab` 接入 VaultHub。旧预览页 vault-memo、twofa、login-panel、mail 直接挂载 VaultHub，通过 useVaultPreview 复用 vault-hub-live 的解锁拦截和其他标签的模拟数据。`useMemoTab` 按 seq 等列表加载后定位 itemId，账号取 login 排除 otp，备忘取 note。左栏 MemoList 本地搜索防抖 220ms，AI 搜索回车提交。右栏 MemoDetail 按条目 id 重建，编辑用打开时的 expectedRev，新建与设置由外壳按钮切换。锁定时停止订阅并清空内容，主密码变更后刷新 gate。
 - **新建与整理**（`MemoComposer.tsx` → `MemoEditForm.tsx` draft）：原文先在服务端按关键词把密码换成 `⟦秘密N⟧`（对照表按 draftId 存内存 10 分钟），模型只见占位符；预览里槽位显示「已在本地识别」，确认后 `commitDraft` 由服务端还原明文写入 `secrets` / 敏感自定义字段。拍照整理固定走 Pi，原图另存加密附件（`u.photo`，≤8 MiB）。
 - **模型配置**（`VaultSettingsView.tsx`）：整理、搜索各一组 enabled + route，照邮件；文字整理和搜索的 route 为 null 时自动选 Haiku。拍照独立使用 `organize.imageRoute`，为 null 时优先选默认 Pi 账号及其默认模型，再按可用账号顺序选择。Pi 模型列表没有图片能力字段，只能保证走 Pi 路线。共享选择器 `ModelRoutePicker` / `useRouteModelSources`（MailSettings 也用它）。
-- **主密码解锁**：令牌只存页面内存（`web/src/core/vault/unlockToken.ts`），`api.ts` 对 `/api/2fa/`、`/api/vault/`、`/api/mail/accounts/` 自动带 `x-cosyee-vault-unlock`；遇 403 `code:'vault_locked'`（`isVaultLockedError`）弹 `UnlockDialog` 后重试。2FA 面板同样生效；AI 走的 `/api/2fa/agent` 不受影响。
+- **主密码解锁**：令牌只存页面内存（`web/src/core/vault/unlockToken.ts`）。`api.ts` 对 /api 下的 2fa、vault、mail、browser/keep-login 路径（含根路径与查询串）自动带 `x-cosyee-vault-unlock`。锁定时保险箱、邮件和登录态查看接口返回 403 vault_locked。邮件附件通过 `api.mailAttachment` 携带同一请求头读取 Blob。收到锁定错误后清除对应令牌并通知锁屏，卡片仍用 UnlockDialog。
+- **保险箱五标签外壳** 工具箱盾牌打开保险箱。`hub/tabs.tsx` 的 `renderVaultTab` 将账号（account）和备忘（note）交给 MemoTab，动态码（otp）、登录态（sessions）、邮件（mail）分别交给 TwoFactorTab、LoginTab、MailTab。`VaultHub` 按 HubTarget.seq 跳转，login 对应 account。仅挂载当前标签，用 ctx.panes 组合列表和详情，面板宽度不足 760px 时列表改用抽屉。`useVaultGate.unlock` 提交主密码和自动锁定时长，`lockNow` 主动上锁。遇 unavailable、到期或 WS 锁定即卸载内容，generation 作废旧结果，withUnlock 共用一次等待。MainApp 通过 openHub 递增 seq 定位，toggleHub 切换标签或收起当前标签。会话卡片先判断 otp，再判断无 login 的 note，其余进入账号。
+- **独立窗口**：主窗口统一打开 panel=vault，旧 panel=mail 转到 tab=mail 并保留 message/digest。主窗口先申请 handoff，等子窗口 hello 后仅传一次性码和定位参数。子窗口 useVaultGate 兑换后刷新状态，失败走锁屏。解锁令牌不进 URL、广播或持久存储。
 - **会话卡片**（`server/src/vault/cards.ts` 落盘 `vault-cards/<sessionId>.json`，WS `{t:'vault_cards'}` 推完整快照）：`item` 卡（saved/found/updated）点开面板定位；`secret` 卡由 `vault_request_secret` 生成，用户在卡里填值 → `POST /api/vault/secret-requests/:cardId/reply?sessionId=`（需界面会话 + 解锁），工具只收到 ok/cancelled。agy 引擎即时返回 pending，结果下一轮注入。前端 `web/src/core/vaultCards.ts` 存快照，按回合归组复用 `groupBrowserCards`。
 
 - **置顶与排序**（`memoSort.ts`）：账号、备忘共用 `vault-memo.sort`，默认常用（次数、上次使用、修改时间依次降序），可切最近修改。书签置顶写 `u.pinnedAt`，取消写 null，按置顶时间倒序排在前面。AI 搜索保留其余结果的相关度。打开面板、切标签或排序、查询结果条件变化、置顶变化时重排，普通刷新保留行位置，新条目插到置顶区后。
@@ -38,7 +49,7 @@ paths:
 
 ## 调试
 
-- `?dev=vault-memo&scene=ready|empty|organize|settings|locked&tab=otp|login|note&theme=&narrow=1`，`?dev=vault-cards&locked=1`；mock 见 `web/src/dev/vaultMemoMock.ts`，解锁密码 1234。
+- 静态预览 `?dev=vault-hub`，真实组件预览 `?dev=vault-hub-live&tab=account&itemId=login-2` 或 `&tab=note`，加 `&scene=locked` 测锁屏，解锁密码 1234。条目 mock 见 `web/src/dev/vault-hub-live-memo.ts` 和 `vaultMemoMock.ts`。卡片预览用 `?dev=vault-cards&locked=1`。
 
 ## 已知局限
 

@@ -137,7 +137,7 @@
   // 其中的 cz.flowZoom 被当成扩展名）；查询参数不影响路径，服务端照常回 index.html。
   // 值为 null 表示当前页面没设（用默认），目标上也删掉，两边保持一致。
   // 独立窗口偏好键（cz-popout-<name>）：新面板接入独立窗口时在此登记，切服务器时一并带走
-  var CARRY = ['cz-layout', 'cz-mode', 'cz-theme', 'cz.flowZoom', 'cosyee.browser.width', 'cz-popout-mail'];
+  var CARRY = ['cz-layout', 'cz-mode', 'cz-theme', 'cz.flowZoom', 'cosyee.browser.width', 'cz-popout-mail', 'cz-popout-vault'];
   var CARRY_KEY = 'cz-carry';
   function carryQuery() {
     var o = {};

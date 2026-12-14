@@ -25,11 +25,14 @@ describe('defaultVaultMemoClient', () => {
     await api.vaultStatus();
     await api.mailRemoveAccount('test');
     await api.mailAccounts();
+    await api.mailList();
+    await api.keepLoginList('x');
+    await api.workspaces();
     await defaultVaultMemoClient.lock();
     await api.twoFaData();
     const tokens = fetchMock.mock.calls.map(([, init]) => new Headers(init?.headers).get('x-cosyee-vault-unlock'));
-    expect(tokens.slice(1, 5)).toEqual(['shared', 'shared', 'shared', null]);
-    expect(tokens[6]).toBeNull();
+    expect(tokens.slice(1, 8)).toEqual([...Array(6).fill('shared'), null]);
+    expect(tokens[9]).toBeNull();
   });
 
   afterEach(() => {

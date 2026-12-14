@@ -3,6 +3,7 @@
  * 按用户明确要求：不跟随 prefers-reduced-motion，动效始终开启。 */
 
 /* ───── 10 色标签与头像调色板（深浅主题各一套，确保对比度 ≥ 4.5:1） ───── */
+.vh-detail:has(.cz-2fa-detail, .cz-2fa-page),
 .cz-2fa-pop,
 .cz-2fa-menu,
 .cz-2fa-dlg {
@@ -17,6 +18,7 @@
   --tf-violet: #a78bfa;
   --tf-pink: #f472b6;
 }
+:root[data-theme="light"] .vh-detail:has(.cz-2fa-detail, .cz-2fa-page),
 :root[data-theme="light"] .cz-2fa-pop,
 :root[data-theme="light"] .cz-2fa-menu,
 :root[data-theme="light"] .cz-2fa-dlg {
@@ -42,55 +44,6 @@
 .is-c-indigo { --tf-c: var(--tf-indigo); }
 .is-c-violet { --tf-c: var(--tf-violet); }
 .is-c-pink { --tf-c: var(--tf-pink); }
-
-/* ───── 主浮层（右上角锚定，最大高度 70vh，内部滚动） ───── */
-.cz-2fa-pop {
-  position: fixed;
-  top: calc(var(--cosyee-titlebar-h, 0px) + var(--cosyee-inset-top, 0px) + 8px);
-  right: 12px;
-  z-index: 60;
-  width: 360px;
-  max-width: calc(100vw - 24px);
-  max-height: min(
-    70vh,
-    calc(100vh - var(--cosyee-titlebar-h, 0px) - var(--cosyee-inset-top, 0px) - var(--cosyee-inset-bottom, 0px) - 24px)
-  );
-  display: flex;
-  flex-direction: column;
-  border-radius: var(--r-lg);
-  border: 1px solid var(--border-strong);
-  background: color-mix(in srgb, var(--bg-menu) 86%, transparent);
-  -webkit-backdrop-filter: var(--mat-blur);
-  backdrop-filter: var(--mat-blur);
-  box-shadow:
-    var(--mat-hi),
-    0 2px 6px rgba(0, 0, 0, .14),
-    0 20px 48px -12px rgba(0, 0, 0, .42);
-  color: var(--text);
-  overflow: hidden;
-  transform-origin: top right;
-  transition: opacity 180ms var(--ease-out), transform 180ms var(--ease-out);
-}
-:root[data-theme="light"] .cz-2fa-pop {
-  background: color-mix(in srgb, var(--bg-menu) 92%, transparent);
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, .95),
-    0 2px 8px rgba(20, 18, 15, .07),
-    0 22px 48px -14px rgba(20, 18, 15, .18);
-}
-@starting-style {
-  .cz-2fa-pop {
-    opacity: 0;
-    transform: translateY(-6px) scale(.95);
-  }
-}
-.cz-2fa-pop.is-leaving {
-  opacity: 0;
-  transform: translateY(-4px) scale(.97);
-  transition-duration: 120ms;
-  transition-timing-function: cubic-bezier(.4, 0, 1, 1);
-  pointer-events: none;
-}
 
 /* ───── 吸顶顶栏：搜索 + 总倒计时 + ⚙ + ＋ ───── */
 .cz-2fa-head {
@@ -182,46 +135,16 @@
   cursor: pointer;
   transition: background-color var(--dur-fast), color var(--dur-fast), border-color var(--dur-fast), transform 110ms var(--ease-out);
 }
-.cz-2fa-ib:hover,
-.cz-2fa-ib.is-open {
+.cz-2fa-ib:hover {
   background: var(--bg-hover);
   color: var(--text);
 }
 .cz-2fa-ib:active {
   transform: scale(.92);
 }
-.cz-2fa-ib.is-accent {
-  background: color-mix(in srgb, var(--accent) 14%, transparent);
-  color: var(--accent);
-}
-.cz-2fa-ib.is-accent:hover,
-.cz-2fa-ib.is-accent.is-open {
-  background: color-mix(in srgb, var(--accent) 22%, transparent);
-  color: var(--accent);
-}
-/* ＋ 打开菜单时旋转成 ×，和菜单的出现同步 */
-.cz-2fa-ib__plus {
-  transition: transform 220ms var(--ease-out);
-}
-.cz-2fa-ib.is-accent.is-open .cz-2fa-ib__plus {
-  transform: rotate(45deg);
-}
 .cz-2fa-ib.is-danger:hover {
   background: color-mix(in srgb, var(--danger) 14%, transparent);
   color: var(--danger);
-}
-.cz-2fa-ib__dot {
-  position: absolute;
-  top: 5px;
-  right: 5px;
-  width: 6px;
-  height: 6px;
-  border-radius: 999px;
-  background: var(--danger);
-  box-shadow: 0 0 0 1.5px var(--bg-menu);
-}
-.cz-2fa-close-narrow {
-  display: none;
 }
 
 /* 顶栏总倒计时：所有 30 秒周期的验证码共用一个，窄而安静，最后 5 秒转为警示色 */
@@ -270,19 +193,13 @@
   overflow-y: hidden;
   white-space: nowrap;
   padding: 1px 0;
+  scrollbar-width: none;
+  -webkit-mask-image: linear-gradient(to right, var(--fade-start, var(--text)), var(--fade-end, var(--text)));
+  mask-image: linear-gradient(to right, var(--fade-start, var(--text)), var(--fade-end, var(--text)));
 }
-.cz-2fa-tags-wrap.has-left .cz-2fa-tags {
-  -webkit-mask-image: linear-gradient(to right, transparent, #000 18px, #000);
-  mask-image: linear-gradient(to right, transparent, #000 18px, #000);
-}
-.cz-2fa-tags-wrap.has-right .cz-2fa-tags {
-  -webkit-mask-image: linear-gradient(to right, #000, #000 calc(100% - 18px), transparent);
-  mask-image: linear-gradient(to right, #000, #000 calc(100% - 18px), transparent);
-}
-.cz-2fa-tags-wrap.has-left.has-right .cz-2fa-tags {
-  -webkit-mask-image: linear-gradient(to right, transparent, #000 18px, #000 calc(100% - 18px), transparent);
-  mask-image: linear-gradient(to right, transparent, #000 18px, #000 calc(100% - 18px), transparent);
-}
+.cz-2fa-tags::-webkit-scrollbar { display: none; }
+.cz-2fa-tags-wrap.has-left { --fade-start: transparent, var(--text) 32px; }
+.cz-2fa-tags-wrap.has-right { --fade-end: var(--text) calc(100% - 56px), transparent calc(100% - 12px); }
 
 .cz-2fa-chip {
   flex: none;
@@ -546,6 +463,7 @@
   transition: transform 180ms var(--ease-out), background-color 180ms var(--ease-out);
 }
 :root[data-theme="light"] .cz-2fa-av {
+  color: color-mix(in srgb, var(--tf-c) 75%, var(--text));
   background: color-mix(in srgb, var(--tf-c) 11%, #fff);
 }
 .cz-2fa-row:hover .cz-2fa-av {
@@ -1356,7 +1274,7 @@
 /* ───── 附属菜单（portal 到 body，实底防穿底） ───── */
 .cz-2fa-menu {
   position: fixed;
-  z-index: 80;
+  z-index: 110;
   min-width: 164px;
   padding: 5px;
   border-radius: 11px;
@@ -1660,6 +1578,8 @@
   width: 208px;
   transform-origin: top right;
 }
+.cz-2fa-menu__grp:has(.cz-2fa-menu__hr) { position: relative; margin-top: var(--sp-2); }
+.cz-2fa-menu__grp .cz-2fa-menu__hr { position: absolute; inset: -4px 6px auto; margin: 0; }
 .cz-2fa-menu__grp {
   animation: cz-2fa-grp-in 200ms var(--ease-out) both;
   animation-delay: calc(var(--i, 0) * 22ms);
@@ -1726,148 +1646,26 @@
   }
 }
 
-/* ───── 窄屏全屏弹层（≤600px 或 .is-narrow） ───── */
 @media (max-width: 600px) {
-  :root[data-theme="light"] .cz-2fa-pop,
-  .cz-2fa-pop {
-    inset: var(--cosyee-inset-top, 0px) 0 var(--cosyee-inset-bottom, 0px) 0;
-    width: 100%;
-    max-width: 100%;
-    max-height: none;
-    border-radius: 0;
-    border: 0;
-    background: var(--bg);
-    box-shadow: none;
-    -webkit-backdrop-filter: none;
-    backdrop-filter: none;
-    transform-origin: bottom center;
-  }
-  @starting-style {
-    .cz-2fa-pop {
-      opacity: 0;
-      transform: translateY(14px) scale(.985);
-    }
-  }
-  .cz-2fa-pop.is-leaving {
-    opacity: 0;
-    transform: translateY(10px) scale(.99);
-  }
-  .cz-2fa-close-narrow {
-    display: inline-flex;
-  }
-  .cz-2fa-ib {
-    width: 34px;
-    height: 34px;
-  }
-  .cz-2fa-row {
-    min-height: 54px;
-    padding: 7px 8px 7px 10px;
-  }
-  .cz-2fa-row--group {
-    min-height: 50px;
-  }
-  .cz-2fa-code {
-    font-size: 17px;
-  }
-  .cz-2fa-adv__grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
+  .cz-2fa-adv__grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+.cz-2fa-pop.vh-list__inner { display: flex; flex-direction: column; position: relative; }
+.cz-2fa-pop .cz-2fa-row { height: 50px; min-height: 50px; gap: 5px; }
+.cz-2fa-pop .cz-2fa-code-slot { min-width: 0; }
+.cz-2fa-pop .cz-2fa-code { font-size: var(--fs-md); }
+.vh-detail .cz-2fa-page { height: 100%; }
+.vh-detail .vh-otphero__main { width: 100%; margin-bottom: var(--sp-4); }
+.cz-2fa-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 
-:root[data-theme="light"] .cz-2fa-pop.is-narrow,
-.cz-2fa-pop.is-narrow {
-  inset: var(--cosyee-inset-top, 0px) 0 var(--cosyee-inset-bottom, 0px) 0;
-  width: 100%;
-  max-width: 100%;
-  max-height: none;
-  border-radius: 0;
-  border: 0;
-  background: var(--bg);
-  box-shadow: none;
-  -webkit-backdrop-filter: none;
-  backdrop-filter: none;
-  transform-origin: bottom center;
-}
-.cz-2fa-pop.is-narrow .cz-2fa-close-narrow {
-  display: inline-flex;
-}
-.cz-2fa-pop.is-narrow .cz-2fa-ib {
-  width: 34px;
-  height: 34px;
-}
-.cz-2fa-pop.is-narrow .cz-2fa-row {
-  min-height: 54px;
-  padding: 7px 8px 7px 10px;
-}
-.cz-2fa-pop.is-narrow .cz-2fa-row--group {
-  min-height: 50px;
-}
-.cz-2fa-pop.is-narrow .cz-2fa-code {
-  font-size: 17px;
-}
-.cz-2fa-pop.is-narrow .cz-2fa-adv__grid {
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-}
-
-/* ───── 嵌入模式：保险箱面板「验证码」标签，去掉浮层外壳，由宿主负责定位与材质 ───── */
-:root[data-theme] .cz-2fa-pop.is-embedded,
-.cz-2fa-pop.is-embedded {
-  position: relative;
-  inset: auto;
-  z-index: auto;
-  width: 100%;
-  max-width: 100%;
-  height: 100%;
-  max-height: none;
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-  -webkit-backdrop-filter: none;
-  backdrop-filter: none;
-  box-shadow: none;
-  transform: none;
-  transition: none;
-}
-@starting-style {
-  .cz-2fa-pop.is-embedded {
-    opacity: 1;
-    transform: none;
-  }
-}
-.cz-2fa-pop.is-embedded .cz-2fa-close-narrow {
-  display: none;
-}
-
-/* ───── 嵌入保险箱：点行展开详情，验证码本身是复制按钮 ───── */
-.cz-2fa-code-hit {
-  height: auto;
-  margin: -4px 0;
-  padding: 4px 6px;
-  border: 0;
-  border-radius: var(--r-sm);
-  background: transparent;
-  color: inherit;
-  font: inherit;
-  cursor: pointer;
-  transition: background var(--dur-fast) var(--ease-out);
-}
-.cz-2fa-code-hit:hover { background: var(--bg-active); }
-.cz-2fa-code-hit:focus-visible { outline: 2px solid var(--focus-fill, var(--accent)); outline-offset: -2px; }
-.cz-2fa-code-hit .cz-2fa-code { display: inline-flex; align-items: center; gap: 6px; }
-.cz-2fa-code-hint { color: var(--text-3); opacity: 0; transition: opacity var(--dur-fast) var(--ease-out); }
-.cz-2fa-code-hit:is(:hover, :focus-visible) .cz-2fa-code-hint { opacity: 1; }
-@media (hover: none) { .cz-2fa-code-hint { opacity: 1; } }
-.cz-2fa-pop.is-embedded .cz-2fa-row { cursor: pointer; }
-.cz-2fa-pop.is-embedded .cz-2fa-row:focus-visible { outline: 2px solid var(--focus-fill, var(--accent)); outline-offset: -2px; }
-.cz-2fa-row.is-expanded { background: color-mix(in srgb, var(--bg-elev) 70%, transparent); border-bottom-left-radius: 0; border-bottom-right-radius: 0; }
+.cz-2fa-detail-head .vh-tile { width: 40px; height: 40px; }
 
 .cz-2fa-detail {
   display: flex;
   flex-direction: column;
   gap: var(--sp-2);
   margin-bottom: 2px;
-  padding: 2px 8px var(--sp-2) calc(8px + 30px + 10px);
-  border-radius: 0 0 var(--r-md) var(--r-md);
+  padding: var(--sp-3) var(--sp-4);
+  border-radius: var(--r-md);
   background: color-mix(in srgb, var(--bg-elev) 70%, transparent);
   animation: cz-2fa-detail-in 160ms var(--ease-out);
 }
@@ -1900,7 +1698,12 @@
 .cz-2fa-detail__tag { display: inline-flex; align-items: center; gap: 5px; }
 .cz-2fa-detail__actions { display: flex; align-items: center; gap: var(--sp-1); margin-left: calc(-1 * var(--sp-2)); }
 .cz-2fa-detail__spacer { flex: 1 1 auto; }
-.cz-2fa-detail__danger { color: var(--danger); }
+.cz-2fa-detail__danger { color: color-mix(in srgb, var(--danger) 75%, var(--text)); }
 @media (pointer: coarse) {
   .cz-2fa-detail__copy { height: 32px; }
 }
+
+.cz-2fa-pop .cz-2fa-code-slot { width: 6em; }
+.cz-2fa-pop .cz-2fa-ring__num { text-align: center; min-width: 14px; }
+.cz-2fa-pop .cz-2fa-copied { color: color-mix(in srgb, var(--ok) 55%, var(--text)); }
+.vh .cz-2fa-ring.is-warn .cz-2fa-ring__num { color: color-mix(in srgb, var(--danger) 60%, var(--text)); }

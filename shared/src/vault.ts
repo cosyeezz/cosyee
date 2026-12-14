@@ -102,7 +102,30 @@ export interface VaultAiConfig {
   imageRoute?: VaultAiRoute | null;
 }
 
+export interface VaultLockEvent {
+  t: 'vault.lock';
+  state: 'locked' | 'unlocked';
+  expiresAt?: number;
+}
+
+export interface VaultAutoLock {
+  value: number;
+  unit: 'minute' | 'hour';
+}
+
+export function isVaultAutoLock(input: unknown): input is VaultAutoLock {
+  if (!input || typeof input !== 'object') return false;
+  const { value, unit } = input as Partial<VaultAutoLock>;
+  return typeof value === 'number' && Number.isInteger(value) && value >= 1
+    && ((unit === 'minute' && value <= 1440) || (unit === 'hour' && value <= 24));
+}
+
+export function vaultAutoLockMs({ value, unit }: VaultAutoLock): number {
+  return value * (unit === 'hour' ? 3_600_000 : 60_000);
+}
+
 export interface VaultSettings {
+  autoLock: VaultAutoLock;
   ai: { organize: VaultAiConfig; search: VaultAiConfig };
 }
 
@@ -111,6 +134,7 @@ export interface VaultSettingsPatch {
 }
 
 export const DEFAULT_VAULT_SETTINGS: VaultSettings = {
+  autoLock: { value: 15, unit: 'minute' },
   ai: {
     organize: { enabled: true, route: null, imageRoute: null },
     search: { enabled: true, route: null },

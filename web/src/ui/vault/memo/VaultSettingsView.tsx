@@ -1,5 +1,5 @@
 // 保险箱设置：整理模型、搜索模型（照邮件的开关 + 路由）、主密码、同步入口
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { Button, SettingRow, Switch, TextField } from '../../kit';
 import { Icon } from '../../icons/Icon';
 import { ModelRoutePicker } from '../../context/ModelRoutePicker';
@@ -8,7 +8,10 @@ import type { VaultMemoClient } from '../../../core/vault/memoClient';
 import type { VaultSettings, VaultSettingsPatch } from '../../../core/vault/memoTypes';
 import { TabsExtensionSection, type TabsWebClient } from './TabsExtensionSection';
 
+import type { VaultGate } from '../hub/useVaultGate';
+
 export interface VaultSettingsViewProps {
+  gate: Pick<VaultGate, 'masterSet' | 'unlocked' | 'lockNow' | 'refresh'>;
   client: VaultMemoClient;
   settings: VaultSettings | null;
   onSettings: (s: VaultSettings) => void;
@@ -36,25 +39,13 @@ const AI_COPY: Record<AiKind, { title: string; label: string; prefix: string; hi
   },
 };
 
-export function VaultSettingsView({ client, settings, onSettings, onBack, onOpenSync, onToast, tabsClient }: VaultSettingsViewProps) {
+export function VaultSettingsView({ gate, client, settings, onSettings, onBack, onOpenSync, onToast, tabsClient }: VaultSettingsViewProps) {
   const sources = useRouteModelSources();
   const [busy, setBusy] = useState<string | null>(null);
-  const [status, setStatus] = useState<{ masterSet: boolean; unlocked: boolean } | null>(null);
   const [current, setCurrent] = useState('');
   const [next, setNext] = useState('');
   const [confirm, setConfirm] = useState('');
   const [masterErr, setMasterErr] = useState<string | null>(null);
-
-  useEffect(() => {
-    let alive = true;
-    client.unlockStatus().then(
-      (s) => alive && setStatus(s),
-      () => alive && setStatus(null),
-    );
-    return () => {
-      alive = false;
-    };
-  }, [client]);
 
   const save = async (key: string, patch: VaultSettingsPatch) => {
     setBusy(key);
@@ -73,12 +64,12 @@ export function VaultSettingsView({ client, settings, onSettings, onBack, onOpen
     setBusy('master');
     setMasterErr(null);
     try {
-      await client.setMaster({ password: next, current: status?.masterSet ? current : undefined });
-      setStatus({ masterSet: true, unlocked: false });
+      await client.setMaster({ password: next, current: gate.masterSet ? current : undefined });
+      await gate.refresh();
       setCurrent('');
       setNext('');
       setConfirm('');
-      onToast(status?.masterSet ? '主密码已修改' : '主密码已设置');
+      onToast(gate.masterSet ? '主密码已修改' : '主密码已设置');
     } catch (e) {
       setMasterErr(e instanceof Error ? e.message : String(e));
     } finally {
@@ -141,8 +132,8 @@ export function VaultSettingsView({ client, settings, onSettings, onBack, onOpen
           主密码
         </h3>
         <p className="cz-vault-settings__desc">
-          {status?.masterSet
-            ? '已设置。查看、复制或修改 🔒 内容前需要输入主密码，解锁 15 分钟有效。忘记时可用同步恢复码重置。'
+          {gate.masterSet
+            ? '已设置。查看、复制或修改 🔒 内容前需要输入主密码。忘记时可用同步恢复码重置。'
             : '未设置。设置后，查看、复制或修改 🔒 内容（含验证码种子）都要先输入主密码，模型无法绕过界面直接读取。'}
         </p>
         <form
@@ -152,7 +143,7 @@ export function VaultSettingsView({ client, settings, onSettings, onBack, onOpen
             void setMaster();
           }}
         >
-          {status?.masterSet && (
+          {gate.masterSet && (
             <div className="cz-vault-form__row">
               <label className="cz-vault-form__label" htmlFor="vault-master-cur">当前密码</label>
               <TextField
@@ -197,18 +188,15 @@ export function VaultSettingsView({ client, settings, onSettings, onBack, onOpen
             <span />
             <div className="cz-vault-form__inline">
               <Button type="submit" variant="neutral" size="sm" disabled={!next || busy === 'master'}>
-                {status?.masterSet ? '修改主密码' : '设置主密码'}
+                {gate.masterSet ? '修改主密码' : '设置主密码'}
               </Button>
-              {status?.masterSet && status.unlocked && (
+              {gate.masterSet && gate.unlocked && (
                 <Button
                   type="button"
                   variant="ghost"
                   size="sm"
                   onClick={() =>
-                    void client.lock().then(() => {
-                      setStatus({ masterSet: true, unlocked: false });
-                      onToast('已锁定');
-                    })
+                    void gate.lockNow().catch(() => gate.refresh())
                   }
                 >
                   <Icon name="lock" size={12} />

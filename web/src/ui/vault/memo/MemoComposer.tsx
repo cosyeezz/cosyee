@@ -78,11 +78,11 @@ export function MemoComposer({
     setBusy('organize');
     setError(null);
     try {
-      const d = await client.organize(
+      const d = await withUnlock(() => client.organize(
         photo
           ? { image: { mimeType: photo.mimeType, data: photo.data }, text: text.trim() || undefined, source: 'photo' }
           : { text, source: 'manual' },
-      );
+      ));
       setDraft(d);
     } catch (e) {
       const message = errText(e);
@@ -98,12 +98,12 @@ export function MemoComposer({
     setError(null);
     try {
       const firstLine = text.trim().split('\n')[0].slice(0, 40);
-      const item = await createItem({
+      const item = await withUnlock(() => createItem({
         title: firstLine,
         note: text,
         types: [defaultType],
         u: { source: 'manual' },
-      });
+      }));
       onDone(item.id);
     } catch (e) {
       setError(errText(e));
@@ -126,7 +126,7 @@ export function MemoComposer({
           params: v.params,
           extraSecrets: v.extraSecrets.length ? v.extraSecrets : undefined,
         });
-      const res = v.extraSecrets.length ? await withUnlock(run) : await run();
+      const res = await withUnlock(run);
       // 预览里手填的 🔒 参数（如未被识别的密码）按参数键写回，而不是变成自定义字段
       if (Object.keys(v.secrets).length) {
         await withUnlock(() => client.updateItem(res.id, { secrets: v.secrets }));

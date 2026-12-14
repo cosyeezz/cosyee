@@ -47,7 +47,7 @@ export class VaultLockedError extends HttpError {
 
 export function assertVaultUnlocked(req: IncomingMessage, vault?: VaultService): void {
   const status = vault?.unlockStatus(req.headers['x-cosyee-vault-unlock']);
-  if (status?.masterSet && !status.unlocked) throw new VaultLockedError();
+  if (status?.unavailable || (status?.masterSet && !status.unlocked)) throw new VaultLockedError();
 }
 
 function parseOptionalRev(raw: unknown): number | undefined {
@@ -202,7 +202,16 @@ export async function handleVaultRoute(
     }
     if (method === 'POST' && p === '/api/vault/unlock') {
       assertVaultSessionOnly(req);
-      return sendJson(res, 200, await vault.unlock((await readJson(req)).password));
+      const body = await readJson(req);
+      return sendJson(res, 200, await vault.unlock(body.password, body.autoLock));
+    }
+    if (method === 'POST' && p === '/api/vault/unlock/handoff') {
+      assertVaultSessionOnly(req, vault);
+      return sendJson(res, 200, vault.issueHandoff(req.headers['x-cosyee-vault-unlock']));
+    }
+    if (method === 'POST' && p === '/api/vault/unlock/redeem') {
+      assertVaultSessionOnly(req);
+      return sendJson(res, 200, vault.redeemHandoff((await readJson(req)).code));
     }
     if (method === 'POST' && p === '/api/vault/lock') {
       assertVaultSessionOnly(req);
@@ -244,6 +253,11 @@ export async function handleVaultRoute(
       });
       res.end(avatar.data);
       return;
+    }
+
+    // 复制计数只记录使用次数，不返回条目内容。
+    if (!(method === 'POST' && /^\/api\/vault\/items\/[^/]+\/use$/.test(p))) {
+      assertVaultUnlocked(req, vault);
     }
 
     // ── 类型 ──

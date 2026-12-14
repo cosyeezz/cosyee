@@ -7,7 +7,7 @@ import type { EvolveSummary } from './evolve.ts';
 import type { TransferRecord } from './transfer.ts';
 import type { TailnetRemoteStatus } from './tailnet.ts';
 import type { TranslateState } from './translate.ts';
-import type { VaultChangedEvent } from './vault.ts';
+import type { VaultChangedEvent, VaultLockEvent } from './vault.ts';
 import type { MailDigestEvent, MailNotice } from './mail.ts';
 import type { KeepLoginItem } from './keepLogin.ts';
 
@@ -3432,6 +3432,7 @@ export type ServerMsg =
   | { t: '2fa.changed' }
   /** 通用加密存储 vault 数据或同步状态变化 */
   | VaultChangedEvent
+  | VaultLockEvent
   | { t: 'context'; sessionId: string; usage: ContextUsage }
   /** 会话实际生效的设置（来自 control_request get_settings 的 applied）。ultracodeAvailable 为 true 时前端才显示 Ultracode 开关 */
   | { t: 'settings'; sessionId: string; applied: AppliedSettings }
@@ -3456,6 +3457,7 @@ export type ServerMsg =
   | { t: 'mail.synced'; accountId: string; added: number }
   /** 新的重要邮件通知（弹出浮窗） */
   | { t: 'mail.notify'; notice: MailNotice }
+  | { t: 'mail.notify'; count: number }
   /** 通知列表变化（已读 / 过期清理），前端静默刷新 */
   | { t: 'mail.notices' }
   /** 定期邮件整理已生成 */

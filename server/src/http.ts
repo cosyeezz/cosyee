@@ -777,6 +777,12 @@ export function createHandler(deps: HttpDeps) {
   async function mailRoutes(req: IncomingMessage, res: ServerResponse, method: string, p: string, q: URLSearchParams): Promise<void> {
     const svc = deps.mail;
     if (!svc) throw new HttpError(404, '未找到');
+    const sessionAgentRead = p.startsWith('/api/mail/agent/') && (req as AuthedRequest).authKind !== 'agent';
+    if ((method === 'GET' && (sessionAgentRead || /^\/api\/mail\/(accounts|messages|archived|notices|digests)(?:\/|$)/.test(p))) ||
+        (method === 'POST' && p === '/api/mail/digests/run') ||
+        (method === 'PUT' && /^\/api\/mail\/accounts\/[^/]+$/.test(p))) {
+      assertVaultUnlocked(req, deps.vault);
+    }
     const VALID_MAIL_CATS = new Set(['all', 'important', 'code', 'bill', 'subscription', 'filtered']);
     const parseListQuery = () => {
       const rawCat = q.get('category') || undefined;
@@ -1610,6 +1616,9 @@ export function createHandler(deps: HttpDeps) {
       return sendJson(res, 200, await browser.openPin(profileOf(b), b.id));
     }
     // 登录态保持与自动续期（普通 session 路由，不暴露给 agent）
+    if (p === '/api/browser/keep-login' || p === '/api/browser/keep-login/delete' || p === '/api/browser/keep-login/check') {
+      assertVaultUnlocked(req, deps.vault);
+    }
     const candidatesMatch = /^\/api\/browser\/keep-login\/([^/]+)\/credentials-candidates$/.exec(p);
     if (method === 'GET' && candidatesMatch) {
       assertVaultSessionOnly(req as AuthedRequest, deps.vault);
@@ -1803,7 +1812,8 @@ export function createHandler(deps: HttpDeps) {
     if (!twoFa) throw new HttpError(404, '未找到');
     try {
       let m: RegExpExecArray | null;
-      if (p === '/api/2fa/data' || p.startsWith('/api/2fa/import') ||
+      if (((p === '/api/2fa/agent/list' || p === '/api/2fa/agent/code') && (req as AuthedRequest).authKind !== 'agent') ||
+          p === '/api/2fa/data' || p.startsWith('/api/2fa/import') ||
           p === '/api/2fa/entries' || /^\/api\/2fa\/entries\/[^/]+$/.test(p)) {
         assertVaultUnlocked(req, deps.vault);
       }

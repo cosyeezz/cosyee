@@ -38,7 +38,8 @@ import { CountdownRing } from '../twofa/CountdownRing';
 import { CopyButton } from './MailCopy';
 import { presetForEmail } from './mailFormat';
 import { groupMailAccounts, type MailAccountGroup } from './mailGroup';
-import type { MailClient } from './MailPanel';
+import type { MailClient } from './mailClient';
+import type { VaultGate } from '../vault/hub/useVaultGate';
 import { useAccountOtp, type TwoFaCodeFetcher } from './useAccountOtp';
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -340,6 +341,7 @@ const draftOf = (a: MailAccount, presets: readonly MailPreset[]): Draft => {
 
 export interface MailAccountsProps {
   client: MailClient;
+  withUnlock: VaultGate['withUnlock'];
   accounts: MailAccount[];
   presets: MailPreset[];
   /** 打开时直接进入添加表单（没有账号时） */
@@ -349,7 +351,7 @@ export interface MailAccountsProps {
   onChanged: () => void;
 }
 
-export function MailAccounts({ client, accounts, presets, startAdding, reauthId, onChanged }: MailAccountsProps) {
+export function MailAccounts({ client, withUnlock, accounts, presets, startAdding, reauthId, onChanged }: MailAccountsProps) {
   /** null = 不在编辑；'' = 新增；其他 = 编辑该账号 */
   const [editing, setEditing] = useState<string | null>(startAdding || accounts.length === 0 ? '' : null);
   const [draft, setDraft] = useState<Draft>(() => emptyDraft(presets));
@@ -672,7 +674,7 @@ export function MailAccounts({ client, accounts, presets, startAdding, reauthId,
 
   const handleCopyPassword = async (a: MailAccount): Promise<boolean> => {
     try {
-      const { value } = await client.reveal(a.id, 'webPassword');
+      const { value } = await withUnlock(() => client.reveal(a.id, 'webPassword'));
       return await copyText(value);
     } catch (e) {
       flashAction(false, errText(e));
@@ -1156,7 +1158,7 @@ export function MailAccounts({ client, accounts, presets, startAdding, reauthId,
               autoReveal
               multiline={revealTarget.field === 'recoveryCodes'}
               what={revealTarget.field === 'webPassword' ? '网页密码' : '恢复码'}
-              onReveal={() => client.reveal(revealTarget.account.id, revealTarget.field).then((r) => r.value)}
+              onReveal={() => withUnlock(() => client.reveal(revealTarget.account.id, revealTarget.field)).then((r) => r.value)}
             />
             <p className="cz-mail-accts__hint">明文显示 30 秒后自动收起。</p>
           </div>
