@@ -22,7 +22,7 @@ paths:
   - web/src/ui/context/ModelRoutePicker.tsx
 ---
 
-# 保险箱备忘录（面板、整理、会话卡片）
+# 隐私备忘录（面板、整理、会话卡片）
 
 ## 概要
 
@@ -31,16 +31,17 @@ paths:
 备忘录就是保险箱条目（`login` / `note` 类型，备忘正文在 `f.note`），不另建表。两种录入：会话里 AI 调延迟加载 MCP 工具；手动录入可交给一次性「整理模型」，不进会话记录。🔒 字段模型不读不写，只由程序展示和写入。
 
 - **账号与备忘** 由 `MemoTab` 接入 VaultHub。旧预览页 vault-memo、twofa、login-panel、mail 直接挂载 VaultHub，通过 useVaultPreview 复用 vault-hub-live 的解锁拦截和其他标签的模拟数据。`useMemoTab` 按 seq 等列表加载后定位 itemId，账号取 login 排除 otp，备忘取 note。左栏 MemoList 本地搜索防抖 220ms，AI 搜索回车提交。右栏 MemoDetail 按条目 id 重建，编辑用打开时的 expectedRev，新建与设置由外壳按钮切换。锁定时停止订阅并清空内容，主密码变更后刷新 gate。
+- **同站多账号浏览器身份隔离**：内置 `login` 类型包含非敏感参数 `login.profile`。`MemoEditForm` 对 `login.profile` 渲染 `BrowserProfilePicker`（复用 kit `Select` + `Button` + `TextField`，支持选择已有身份或就地新建），并在检测到同一规范化域名已有其他账号占用所选身份时给出冲突提示与「一键新建专属身份」按钮。`MemoRow` 副标题附加已绑定身份名；`MemoDetailBody` 固定按 `username / password / url / profile` 顺序展示，接入 `useBrowserProfiles` 与 `keepLoginList` 实时展示登录态状态圆点，顶部提供按绑定身份「打开网站」（`openInBrowserPanel(e, url, profile)`）与「一键登录」（未建登录态时自动按绑定身份 upsert 再触发登录）。
 - **新建与整理**（`MemoComposer.tsx` → `MemoEditForm.tsx` draft）：原文先在服务端按关键词把密码换成 `⟦秘密N⟧`（对照表按 draftId 存内存 10 分钟），模型只见占位符；预览里槽位显示「已在本地识别」，确认后 `commitDraft` 由服务端还原明文写入 `secrets` / 敏感自定义字段。拍照整理固定走 Pi，原图另存加密附件（`u.photo`，≤8 MiB）。
 - **模型配置**（`VaultSettingsView.tsx`）：整理、搜索各一组 enabled + route，照邮件；文字整理和搜索的 route 为 null 时自动选 Haiku。拍照独立使用 `organize.imageRoute`，为 null 时优先选默认 Pi 账号及其默认模型，再按可用账号顺序选择。Pi 模型列表没有图片能力字段，只能保证走 Pi 路线。共享选择器 `ModelRoutePicker` / `useRouteModelSources`（MailSettings 也用它）。
 - **主密码解锁**：令牌只存页面内存（`web/src/core/vault/unlockToken.ts`）。`api.ts` 对 /api 下的 2fa、vault、mail、browser/keep-login 路径（含根路径与查询串）自动带 `x-cosyee-vault-unlock`。锁定时保险箱、邮件和登录态查看接口返回 403 vault_locked。邮件附件通过 `api.mailAttachment` 携带同一请求头读取 Blob。收到锁定错误后清除对应令牌并通知锁屏，卡片仍用 UnlockDialog。
-- **保险箱五标签外壳** 工具箱盾牌打开保险箱。`hub/tabs.tsx` 的 `renderVaultTab` 将账号（account）和备忘（note）交给 MemoTab，动态码（otp）、登录态（sessions）、邮件（mail）分别交给 TwoFactorTab、LoginTab、MailTab。`VaultHub` 按 HubTarget.seq 跳转，login 对应 account。仅挂载当前标签，用 ctx.panes 组合列表和详情，面板宽度不足 760px 时列表改用抽屉。`useVaultGate.unlock` 提交主密码和自动锁定时长，`lockNow` 主动上锁。遇 unavailable、到期或 WS 锁定即卸载内容，generation 作废旧结果，withUnlock 共用一次等待。MainApp 通过 openHub 递增 seq 定位，toggleHub 切换标签或收起当前标签。会话卡片先判断 otp，再判断无 login 的 note，其余进入账号。
-- **独立窗口**：主窗口统一打开 panel=vault，旧 panel=mail 转到 tab=mail 并保留 message/digest。主窗口先申请 handoff，等子窗口 hello 后仅传一次性码和定位参数。子窗口 useVaultGate 兑换后刷新状态，失败走锁屏。解锁令牌不进 URL、广播或持久存储。
+- **隐私五标签外壳** 工具箱 `folder-lock` 图标打开「隐私」（内部 ID 仍为 `vault`）。`hub/tabs.tsx` 的 `renderVaultTab` 将账号（account）和备忘（note）交给 MemoTab，动态码（otp）、登录态（sessions）、邮件（mail）分别交给 TwoFactorTab、LoginTab、MailTab。`VaultHub` 按 HubTarget.seq 跳转，login 对应 account。仅挂载当前标签，用 ctx.panes 组合列表和详情，面板宽度不足 760px 时列表改用抽屉。`useVaultGate.unlock` 提交主密码和自动锁定时长，`lockNow` 主动上锁。遇 unavailable、到期或 WS 锁定即卸载内容，generation 作废旧结果，withUnlock 共用一次等待。MainApp 通过 openHub 递增 seq 定位，桌面端默认打开或聚焦独立窗口，无桥环境 toggleHub 切换标签或收起当前标签。会话卡片先判断 otp，再判断无 login 的 note，其余进入账号。
+- **独立窗口**：桌面端（`hasBridge`）默认一律以独立窗口打开 `panel=vault`（不再提供停靠回主窗口；点击入口直接打开或聚焦，桌面桥异常时降级为内嵌），无桥环境保持主窗口内嵌 toggle；旧 `panel=mail` 转到 `tab=mail` 并保留 message/digest。主窗口先申请 handoff，等子窗口 hello 后仅传一次性码和定位参数。子窗口 `useVaultGate` 兑换后刷新状态，失败走锁屏；解锁令牌不进 URL、广播或持久存储。`VaultHubWindowApp` 一并挂载 `VaultHost`，以便在独立窗口「隐私 › 设置」中直接弹出 `VaultDialog`。
 - **会话卡片**（`server/src/vault/cards.ts` 落盘 `vault-cards/<sessionId>.json`，WS `{t:'vault_cards'}` 推完整快照）：`item` 卡（saved/found/updated）点开面板定位；`secret` 卡由 `vault_request_secret` 生成，用户在卡里填值 → `POST /api/vault/secret-requests/:cardId/reply?sessionId=`（需界面会话 + 解锁），工具只收到 ok/cancelled。agy 引擎即时返回 pending，结果下一轮注入。前端 `web/src/core/vaultCards.ts` 存快照，按回合归组复用 `groupBrowserCards`。
 
 - **置顶与排序**（`memoSort.ts`）：账号、备忘共用 `vault-memo.sort`，默认常用（次数、上次使用、修改时间依次降序），可切最近修改。书签置顶写 `u.pinnedAt`，取消写 null，按置顶时间倒序排在前面。AI 搜索保留其余结果的相关度。打开面板、切标签或排序、查询结果条件变化、置顶变化时重排，普通刷新保留行位置，新条目插到置顶区后。
 - **复制计数**：列表与详情的字段、密码、正文、片段、Markdown 复制成功才计数，验证码页除外。按条目防抖 1.5 秒，满 50、关闭或卸载立即发送。POST `/api/vault/items/:id/use` 接受整数 delta 1–50，默认 1，拒绝 agent，无需解锁。服务端按设备累加 `c.uses`，同步 `u.lastUsedAt`，纯使用变化不改 rev、修改时间或历史。置顶会写修改记录。
-- **正文复制**：Markdown `variant="vault"` 将裸代理链接（vless、vmess、ss、ssr、trojan、hysteria2、hy2、tuic）显示为缩略代码片，点击复制完整值。悬停行内代码、HTTP(S) 链接可复制代码或地址。
+- **正文换行与复制**：Markdown `variant="vault"`（含 `MemoDetail` 正文详情与 `MemoEditForm` 传入 `MdEditor` 的预览/分栏）启用 `remarkSoftBreaks` 将单个 `\n` 转为 `<br>`，并将裸代理链接（vless、vmess、ss、ssr、trojan、hysteria2、hy2、tuic）显示为缩略代码片，点击复制完整值。悬停行内代码、HTTP(S) 链接可复制代码或地址。
 - **固定片段**（`MemoPins.tsx`）：每条存入 `u['pins.<id>']`，值为 `{ label, text, at }`，按 at 升序展示，删除写 null 墓碑。片段属于界面数据，复用 u 的逐键合并即可，无需扩展顶层协议，也不混入业务参数 params 或自定义字段 x。MCP 不暴露片段。
 
 ## 踩坑

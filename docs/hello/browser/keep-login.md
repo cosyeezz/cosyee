@@ -14,6 +14,7 @@ paths:
 - **按账号续期**（`keepLogin.ts`、`KeepLoginService`）：
   - 持久化至 `<dataHome>/browser/keep-login.json`（0600，原子写），只存元数据、状态、标题、cookie 快照（名称/域/到期/httpOnly，最多 50 条，**不含 value**）。旧文件缺字段按默认值读。
   - 一个账号一条：去重键 `profile + expectHost + account.toLowerCase()`；手动与邮箱同步撞键时合并并保留 `mailAccountId`。`account` 为空时从页面标题按邮箱正则识别（Gmail 标题含邮箱）。
+  - 多身份社交与自动同步：`listProfiles` 注入全部浏览器身份，社交固定条目按身份补齐（`default` 保持 `social_<platform>` 兼容 ID，其他身份为 `social_<profile>_<platform>`），`listView` 按各条目的 `profile` 分别查 `social.states(profile)`；`syncFromMail` 使用 `acc.profile || 'default'`；`syncFromVaultLogins` 仅对显式绑定了 `login.profile` 且带有效 HTTP(S) 网址的保险箱账号自动维护 `vault_<id>` 保活记录（保留原 `enabled` 与 `otpItemId`，不误删登录态页手动关联的无身份凭据）；`removeProfile(profileId)` 在删除非默认身份时清理该身份的全部记录并取消调度，`server.ts` 同步清空已解锁 Vault 中的悬空 `login.profile` / `mail.profile`。
   - 到期判定 `keepLoginCookies.ts` 纯函数 `pickLoginCookie`：只看同域 cookie；`loginCookie` 手动指定优先（找不到时按会话型处理，仍保留指定）；其次站点规则表（Google `SID`/`__Secure-1PSID`/`__Secure-3PSID`/`SAPISID`、Microsoft `ESTSAUTH*`、GitHub `user_session`、`sites.ts` 的 `loginCookies`）；否则启发式（排除统计 cookie 与剩余 <1h 的，优先 httpOnly，取最早到期）。全是会话 cookie → `expiryKind:'session'`。
   - 排期 `computeNextRefreshAt`：`min(到期−10 分钟, 上次检查+intervalHours(24h)+0–2h 抖动)`；会话型或 `renewState:'unchanged'` 只走例行检查；下限 `lastRefreshAt+30 分钟`；风控退避时不早于 `backoffUntil`。到期触发的刷新前后比较到期时间，没往后推 1 分钟以上记 `unchanged`、`error:'续期未生效'`（`lastResult` 可仍为 ok）并广播一次提醒。
   - 调度：每个条目一个 keyed 任务 `browser.keepLogin.refresh:<id>`（`schedule.kind:'nextAt'`，lane network，overlap skip，90s 超时，首次注册随机延后 1–5 分钟），`run` 末尾 `ctx.setNextAt`；增删改同步 upsert/unregister/reschedule。旧的 5 分钟扫描任务已删除。全局串行走服务内 `enqueue` 队列。
@@ -23,9 +24,11 @@ paths:
 - **一键登录**（用户点击触发，后台续期不用）：
   - `GET /api/browser/keep-login/:id/credentials-candidates` 返回 `{ items }`，只有 id/标题/用户名/hasPassword/hasOtp/kind，**无任何密文或明文**（`keepLoginCredentials.ts` 按 `extractLoginHost` + `hostMatches` 筛 login 条目，用户名等于 account 的排前；otp 条目按 issuer/账号文本匹配；`source:'mail'` 用邮箱的 webPassword 与 otpItemId）。
   - `POST /api/browser/keep-login/login {id}` → `{ ok, step, message }`；流程失败（白名单拒绝、验证码、iframe、凭据不可用）是 200 + `ok:false`。409 `login_busy`/`browser_busy`/`risk_backoff`，403 `vault_locked`。
+  - 邮箱条目的用户名取邮箱账号的 `webUsername`（网页登录用户名，如与邮箱不同的 Apple ID），没填用邮箱地址。
+  - 白名单 iframe：主帧有可见 iframe 时，`runLoginSteps` 只在主帧直接子帧里挑 HTTPS 且 host 属白名单（`expectHost`/`DEFAULT_LOGOUT_HOSTS`/`logoutHosts`）且有输入框的帧；同进程帧直接 `Page.createIsolatedWorld`，跨站 OOPIF 经 `FrameAccess.attach`（`Target.attachToTarget`，frameId 即 targetId）挂子会话；鼠标坐标加 `DOM.getFrameOwner`+`DOM.getBoxModel` 的偏移，子帧输入框先点一下再 `insertText`（Input 走页面会话），结束时断开子会话。其它 iframe 照旧 `stop('iframe')`；主帧只有 iframe 且页面判定已登录时算成功。没有输入框且未登录时，主帧的「登录」按钮最多点一次（iCloud 落地页）。`DEFAULT_LOGOUT_HOSTS` 含 `idmsa.apple.com`、`appleid.apple.com`。Apple 双重认证无 `getCode` 时提示到设备上确认。
   - `BrowserSession.runLoginFlow`（`keepLoginFlow.ts`）：可见标签打开并调到前台；最多 6 步、90s；`Runtime.evaluate` 只定位可见输入框/按钮（表达式不拼接凭据），用 `Input.insertText` 输入，动作间随机 400–1200ms；只在 HTTPS 且 host 属 `expectHost`/登录页域名/`logoutHosts` 时填写；遇风控/验证码/可见 iframe 立即停并交给用户；OTP 剩余 <5s 等下一周期，六格逐格填；成功后立即检查一次。全局同时只允许一个。
 - **接口**（`http.ts`，普通 session 路由，设主密码后，锁定时查看登录态返回 403 `vault_locked`，后台续期不受影响）：`GET/POST /api/browser/keep-login`、`/delete`、`/check`，以及上述两个凭据路由（第一行 `assertVaultSessionOnly`）。`api.ts` 对 `/api/browser/keep-login` 根路径及其子路径自动带保险箱解锁头。`upsert` 时 `account/loginCookie/vaultItemId/otpItemId` 传 `''` 清除、省略保留，`url` 必填。
-- **界面**：工具箱「登录态」面板，见 login-panel.md；浏览器身份菜单的「登录态…」派发 `cosyee:login` 打开该面板。
+- **界面**：保险箱 `sessions` 标签（见 login-panel.md）；浏览器身份菜单的「登录态…」与 `KeepLoginNotice` 派发 `cosyee:login` 打开该标签。
 
 ## 踩坑
 
