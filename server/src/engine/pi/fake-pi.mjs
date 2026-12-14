@@ -12,7 +12,9 @@ let sessionFile = arg('--session');
 const load = () => fs.existsSync(sessionFile) ? JSON.parse(fs.readFileSync(sessionFile, 'utf8')) : [];
 const save = () => fs.writeFileSync(sessionFile, JSON.stringify(messages));
 let messages = load();
-const model = { provider: 'test', id: 'one', contextWindow: 10000 };
+const model = process.env.FAKE_PI_NO_WINDOW === '1'
+  ? { provider: 'test', id: 'unknown-model' }
+  : { provider: 'test', id: 'one', contextWindow: 10000 };
 log({ sessionFile, prompt: fs.readFileSync(arg('--append-system-prompt'), 'utf8'),
   session: process.env.COSYEE_SESSION_ID, caller: process.env.COSYEE_BROWSER_CALLER });
 extension({
@@ -37,6 +39,7 @@ async function handle(cmd) {
   switch (cmd.type) {
     case 'get_state': return reply({ sessionFile, model, thinkingLevel: 'low' });
     case 'get_available_models': return reply({ models: [model] });
+    case 'get_session_stats': return reply(fs.existsSync('stats.json') ? JSON.parse(fs.readFileSync('stats.json', 'utf8')) : {});
     case 'get_fork_messages': return reply({ messages });
     case 'clone':
       sessionFile += '.clone';

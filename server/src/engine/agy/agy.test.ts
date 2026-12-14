@@ -440,3 +440,24 @@ it('retains successful settings and retries only rejected mode and effort', asyn
   expect(engine.config).toMatchObject(next);
   expect(rows().slice(-3).map(m => m.method)).toEqual(['session/set_mode', 'session/set_config_option', 'session/prompt']);
 });
+
+it('initInfo 与 system/init 仅上报实际注册且放行的桥工具', async () => {
+  const f = setup();
+  expect(await engine.initInfo()).toBeNull();
+  engine.send('hello', config);
+  await f.done();
+  const initEvent = f.events().find(e => e.type === 'system' && e.subtype === 'init');
+  const info = await engine.initInfo();
+  expect(info?.tools).toEqual(initEvent?.tools);
+  expect(info?.tools).toEqual(expect.arrayContaining([
+    'Skill', 'AskUserQuestion', 'EnterPlanMode', 'ExitPlanMode',
+    'mcp__cosyee__delegate', 'mcp__cosyee__session_send',
+    'mcp__cosyee__record_decision', 'mcp__cosyee__request_compaction',
+  ]));
+  await engine.liveApply(['AskUserQuestion', 'mcp__cosyee__delegate'], 'p1');
+  const updated = await engine.initInfo();
+  expect(updated?.tools).not.toContain('AskUserQuestion');
+  expect(updated?.tools).not.toContain('mcp__cosyee__delegate');
+  expect(updated?.tools).not.toContain('mcp__cosyee__delegate_send');
+  expect(updated?.tools).toContain('Skill');
+});

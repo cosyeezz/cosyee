@@ -11,8 +11,10 @@ import { guidanceTemplate } from '../../delegate/texts.js';
 import { readGlobalInjection } from '../../hello/global.js';
 import { assembleMainPrompt, joinPromptSegments, visibleSkills, type SkillScope } from '../../systemPrompt/assemble.js';
 import type { EngineCore } from '../kit/core.js';
-import { registerEngineMcp } from '../kit/mcpBridge.js';
+import { engineRpc, registerEngineMcp } from '../kit/mcpBridge.js';
+import { ccTool } from '../kit/toolNames.js';
 import { decisionText } from '../kit/tools.js';
+import type { Json } from '../../transcript.js';
 
 export function bridge(core: EngineCore, init: RunnerInit, jobs: DelegateJobs, deny: () => string[], peer: string) {
   const deps: RouteDeps = {
@@ -93,5 +95,14 @@ export function bridge(core: EngineCore, init: RunnerInit, jobs: DelegateJobs, d
       } },
     ],
   });
-  return { ...registration, append, names };
+  return {
+    ...registration,
+    append,
+    names,
+    async tools() {
+      const reply = await engineRpc(registration.token, async () => ({ method: 'tools/list', id: 1 }));
+      const list = (reply.body as Json)?.result?.tools;
+      return Array.isArray(list) ? list.map((t: Json) => ccTool('agy', t.name, {}, true).name) : [];
+    },
+  };
 }

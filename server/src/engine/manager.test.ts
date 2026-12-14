@@ -174,6 +174,49 @@ it('agy 上下文使用最近上报的窗口，工具不继承 Claude 配置', a
   expect(usage.disabledTools).toBeUndefined();
 });
 
+it('agy / pi / codex 上下文从 initInfo 读取真实工具并保持只读', async () => {
+  const cases = [
+    { engine: 'agy' as const, raw: ['Skill', 'mcp__cosyee__delegate', 'mcp__cosyee__delegate'], expected: ['Skill', 'mcp__cosyee__delegate'] },
+    { engine: 'pi' as const, raw: ['read', 'bash', 'find', 'mcp__cosyee__delegate'], expected: ['Read', 'Bash', 'Glob', 'mcp__cosyee__delegate'] },
+    { engine: 'codex' as const, raw: ['Bash', 'Read', 'Skill', 'mcp__cosyee__delegate'], expected: ['Bash', 'Read', 'Skill', 'mcp__cosyee__delegate'] },
+  ];
+  for (const c of cases) {
+    const r = {
+      sessionId: `${id}-${c.engine}`,
+      cwd: root,
+      engine: c.engine,
+      caps: { controlRequests: [] },
+      runningSubagent: () => 'delegate' as const,
+      initInfo: async () => ({ model: config.model, tools: c.raw, skills: [] }),
+    } as never;
+    const usage = await manager['fetchContext'](r);
+    expect(usage).toMatchObject({ toolsManaged: false, tools: c.expected });
+    expect(usage.disabledTools).toBeUndefined();
+  }
+});
+
+it('pi 上下文通过 get_context_usage 采集真实用量与缺失值，查询失败时回退 onContext 缓存', async () => {
+  engines.set(id, { engine: 'pi', accountId: 'a', nativeId: path.join(root, 'pi.jsonl') });
+  const r = manager['createEngine'](id, root, false, { ...config, model: 'provider/model' }, false);
+  expect(r.caps.controlRequests).toContain('get_context_usage');
+  const req = vi.spyOn(r, 'request');
+
+  req.mockResolvedValueOnce({ totalTokens: 2500, maxTokens: 10000 });
+  const real = await manager['fetchContext'](r);
+  expect(req).toHaveBeenCalledWith('get_context_usage');
+  expect(real).toMatchObject({ usedTokens: 2500, totalTokens: 10000, percent: 25, toolsManaged: false, tools: [] });
+  expect(real.disabledTools).toBeUndefined();
+
+  req.mockResolvedValueOnce({ totalTokens: 0, maxTokens: 0 });
+  const empty = await manager['fetchContext'](r);
+  expect(empty).toMatchObject({ usedTokens: 0, totalTokens: 0, percent: 0, toolsManaged: false });
+
+  (r as any).extra.onContext(400, 1000);
+  req.mockRejectedValueOnce(new Error('rpc timeout'));
+  const fallback = await manager['fetchContext'](r);
+  expect(fallback).toMatchObject({ usedTokens: 400, totalTokens: 1000, percent: 40, toolsManaged: false });
+});
+
 it('宿主压缩使用窗口比例，在回合结束时进入清单轮', () => {
   engines.set(id, { engine: 'agy', accountId: 'a', nativeId: 'native' });
   const r = manager['createEngine'](id, root, false, config, false);

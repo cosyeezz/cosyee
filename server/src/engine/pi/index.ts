@@ -35,6 +35,7 @@ export interface PiExtra {
   onNativeId: (sessionFile: string) => void;
   summaryInstructions?: () => string;
   onUsage?: (points: CachePoint[]) => void;
+  onContext?: (used: number, window: number) => void;
 }
 
 function extensionPath() {
@@ -53,7 +54,7 @@ function images(text: string, cwd: string) {
 }
 
 export const piCapabilities = {
-  steer: true, rewind: 'fork', fork: true, compact: 'native', controlRequests: [], images: true,
+  steer: true, rewind: 'fork', fork: true, compact: 'native', controlRequests: ['get_context_usage'], images: true,
 } as const;
 
 export class PiEngine extends EngineCore implements MainEngine {
@@ -88,6 +89,7 @@ export class PiEngine extends EngineCore implements MainEngine {
   private backgroundJob?: string;
   private closing = false;
   private file: string;
+  private lastUsed?: number;
 
   constructor(private options: RunnerInit, private extra: PiExtra) {
     super({ ...options, engine: 'pi', driver: {
@@ -301,7 +303,13 @@ export class PiEngine extends EngineCore implements MainEngine {
   }
 
   private emit(event: EngineEvent) {
+    if (event.type === 'usage') {
+      this.lastUsed = event.contextUsed;
+      this.extra.onContext?.(event.contextUsed, event.contextWindow);
+    }
     if (event.type === 'compactEnd') {
+      this.lastUsed = undefined;
+      this.extra.onContext?.(0, this.usage.window() ?? 0);
       this.markCompacted();
       const decisions = this.options.decisionStore?.list(this.sessionId);
       if (decisions?.length) this.addPendingNote(renderDecisions(decisions));
@@ -385,8 +393,12 @@ export class PiEngine extends EngineCore implements MainEngine {
   async request(subtype: string): Promise<Json> {
     if (subtype !== 'get_context_usage') throw new Error('Pi 不支持 ' + subtype);
     await this.ensure();
-    const { contextUsage } = await this.rpc('get_session_stats');
-    return { totalTokens: contextUsage?.tokens ?? 0, maxTokens: contextUsage?.contextWindow ?? this.usage.window() };
+    const stats = await this.rpc('get_session_stats');
+    const usage = stats.contextUsage && typeof stats.contextUsage === 'object' ? stats.contextUsage : null;
+    const pos = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0);
+    const totalTokens = usage ? pos(usage.tokens) : pos(this.lastUsed);
+    const maxTokens = pos(usage?.contextWindow) || pos(this.usage.window());
+    return { totalTokens, maxTokens };
   }
 
   async initInfo() {
@@ -404,6 +416,8 @@ export class PiEngine extends EngineCore implements MainEngine {
   private async switchTo(sessionPath: string) {
     const result = await this.rpc('switch_session', { sessionPath });
     if (result.cancelled) throw new Error('Pi 取消切换会话');
+    this.lastUsed = undefined;
+    this.extra.onContext?.(0, this.usage.window() ?? 0);
     await this.state();
   }
 

@@ -92,6 +92,7 @@ import { type PersistedPrompt, PromptStore, sanitizeQuestions, toPendingPrompt }
 import { TranslationStore } from '../translate/store.js';
 import { QueueStore, toQueueItems, type QueuedMessage } from './queueStore.js';
 import { agyCaps, createAgyEngine } from '../engine/agy/index.js';
+import { ccTool } from '../engine/kit/toolNames.js';
 import { migrateSession as migrateCodexSession } from '../delegate/migrate/codex.js';
 import { resolveCodexInfo } from '../delegate/codex.js';
 import { createCodexEngine, codexCaps } from '../engine/codex/index.js';
@@ -598,12 +599,14 @@ function dirExists(p: string): boolean {
   }
 }
 
-/** initialize 响应里的描述原文：commands（skill 与斜杠命令）与 agents（含内置） */
+/** initialize 响应里的描述原文：commands（skill 与斜杠命令）、agents（含内置）与非 Claude 引擎上报的工具清单 */
 interface InitDescs {
   commands: [string, string][];
   /** initialize 响应里全部命令名（不含 description 的也保留，供未收到 system/init 时 `/` 菜单兜底） */
   commandNames: string[];
   agents: [string, string][];
+  /** 引擎 initInfo 上报的真实可用工具名（非 Claude 引擎按各自名称规则归一化并校验） */
+  tools: string[];
 }
 
 /** CLI 在 commands 描述末尾追加的来源标记（不在系统提示词里） */
@@ -639,6 +642,21 @@ function canRequest(r: MainEngine, subtype: string): boolean {
   return caps ? caps.controlRequests.includes(subtype) : true;
 }
 
+function toolNamesOf(list: unknown, engine?: string): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const source = engine === 'agy' || engine === 'pi' || engine === 'codex' ? engine : null;
+  for (const x of Array.isArray(list) ? list : []) {
+    if (typeof x !== 'string') continue;
+    const name = source ? ccTool(source, x, {}).name : x;
+    if (TOOL_NAME_RE.test(name) && !seen.has(name)) {
+      seen.add(name);
+      out.push(name);
+    }
+  }
+  return out;
+}
+
 /** 取 runner 的 initialize 响应；最多等 3 秒（不拖慢上下文采集），拿不到为 null */
 async function initInfoOf(r: MainEngine): Promise<InitDescs | null> {
   // 引擎没有 initialize 响应（initInfo 可选成员，新引擎不提供）：返回 null，调用方按「无描述」处理
@@ -650,7 +668,12 @@ async function initInfoOf(r: MainEngine): Promise<InitDescs | null> {
   ]);
   clearTimeout(timer);
   if (!raw) return null;
-  return { commands: pairs(raw.commands, true), commandNames: commandNamesOf(raw.commands), agents: pairs(raw.agents, false) };
+  return {
+    commands: pairs(raw.commands, true),
+    commandNames: commandNamesOf(raw.commands),
+    agents: pairs(raw.agents, false),
+    tools: toolNamesOf(raw.tools, r.engine),
+  };
 }
 
 function copyAgyConversation(src: string, dst: string, nativeId: string) {
@@ -3902,6 +3925,7 @@ export class Manager {
     };
     const onContext = (used: number, window: number) => {
       this.engineContext.set(id, { used, window });
+      if (engine === 'pi') return; // Pi 使用原生压缩，只缓存用量。
       if (window > 0 && used >= firstThreshold(window)) this.hostCompact.add(id);
       else this.hostCompact.delete(id);
     };
@@ -3926,6 +3950,7 @@ export class Manager {
       const pi = resolvePiInfo();
       if (!pi || !account.dir) throw new Error('Pi 不可用');
       runner = build(init => createPiEngine(init, {
+        onContext,
         piPath: pi.cliJs ?? pi.rawPath, accountDir: account.dir!, onNativeId, onUsage,
         sessionFile: binding?.nativeId ?? path.join(cosyeeHome(), 'pi-sessions', id + '.jsonl'),
         summaryInstructions: () => '保留当前目标、用户约束、改过的文件、验证结果、未解决的问题与在跑的委派。',
@@ -4059,9 +4084,9 @@ export class Manager {
             this.initSlashByCwd.set(cwd, list);
           }
           if (ev?.type === 'system' && ev.subtype === 'init' && Array.isArray(ev.tools)) {
-            const list = ev.tools.filter((x): x is string => typeof x === 'string' && TOOL_NAME_RE.test(x));
+            const list = toolNamesOf(ev.tools, runner.engine);
             this.initTools.set(id, list);
-            if (list.length) this.tools?.setKnown?.(list);
+            if (list.length && (runner.engine ?? 'claude') === 'claude') this.tools?.setKnown?.(list);
           }
           this.autoTitle.observe(runner, cwd, e);
           // 一条完整的 assistant / user(tool_result) 消息落地后，上下文用量就变了：节流刷新，让右侧面板实时更新
@@ -4394,14 +4419,22 @@ export class Manager {
    * get_settings 的其余内容含个人信息，这里不保留。
    */
   private async fetchContext(r: MainEngine): Promise<ContextUsage> {
-    const toolsManaged = (r.engine ?? this.engineIdOf(r.sessionId)) === 'claude';
+    const engine = r.engine ?? this.engineIdOf(r.sessionId);
+    // 仅 Claude 支持按会话停用/管理内置工具；非 Claude 引擎工具列表保持只读（toolsManaged: false），不套用 Claude 停用名单与 known()：
+    // - agy：ACP 不暴露原生内置工具清单，仅上报本会话实际注册并放行的 Cosyee 桥工具；
+    // - pi：由 Pi 扩展经 initInfo / system/init 上报真实可用工具（原生 + 桥工具），不走工具开关管理；
+    // - codex：由 Codex 引擎经 initInfo / system/init 上报原生映射工具与桥工具，不走工具开关管理。
+    const toolsManaged = engine === 'claude';
     const cached = this.engineContext.get(r.sessionId);
+    const cachedRaw = cached ? {
+      totalTokens: cached.used,
+      maxTokens: cached.window,
+      percentage: cached.window > 0 ? cached.used / cached.window * 100 : 0,
+    } : {};
     const [raw, settings, mcp, init, sessionToolLoad] = await Promise.all([
-      canRequest(r, 'get_context_usage') ? r.request('get_context_usage') : cached ? {
-        totalTokens: cached.used,
-        maxTokens: cached.window,
-        percentage: cached.window > 0 ? cached.used / cached.window * 100 : 0,
-      } : {},
+      canRequest(r, 'get_context_usage')
+        ? r.request('get_context_usage').catch((e) => { if (cached) return cachedRaw; throw e; })
+        : cachedRaw,
       canRequest(r, 'get_settings') ? r.request('get_settings').catch(() => null) : Promise.resolve(null),
       canRequest(r, 'mcp_status') ? r.request('mcp_status').catch(() => null) : Promise.resolve(null),
       initInfoOf(r),
@@ -4442,7 +4475,9 @@ export class Manager {
         : null,
       sessionDisabledAgents: runningMode !== null ? [...sessionProfile.disabledAgents[runningMode]] : null,
       nativeAgents: runningMode !== null ? runningMode === 'native' : null,
-      tools: this.initTools.get(r.sessionId) ?? (toolsManaged ? this.tools?.known?.() ?? null : []),
+      tools: toolsManaged
+        ? (this.initTools.get(r.sessionId) ?? this.tools?.known?.() ?? null)
+        : (init?.tools ?? this.initTools.get(r.sessionId) ?? []),
       slashCommands: this.initSlash.get(r.sessionId) ?? this.initSlashByCwd.get(r.cwd) ?? (init?.commandNames.length ? init.commandNames : null),
       compactWindow: this.compactWindow?.get() ?? null,
       idleCompact: this.idleCompactSettings(),

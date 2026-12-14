@@ -295,13 +295,28 @@ export class CodexEngine extends EngineCore implements MainEngine {
     if (!this.alive || proc.dead) throw new Error('Codex 已关闭');
     const threadId = this.threadId!;
     const { model, effort } = opts.config;
-    if (!opts.steer && !opts.injected && /^\/compact(?:\s|$)/.test(text.trim())) {
+    const trimmed = text.trim();
+    if (!opts.steer && !opts.injected && /^\/compact(?:\s|$)/.test(trimmed)) {
+      const focus = trimmed.slice('/compact'.length).trim();
       for (const note of opts.notes) this.addPendingNote(note);
       this.compacting = {};
       const events = this.events = new CodexEvents(this.sessionInfo(model), event => this.emit(event));
       this.usage = new CodexUsageAdapter({ threadId, model });
       this.watch(300_000);
       try {
+        if (focus) {
+          await proc.request('thread/inject_items', { threadId, items: [{
+            type: 'message', role: 'developer',
+            content: [{ type: 'input_text', text: `本次上下文压缩请重点保留以下内容：\n${focus}` }],
+          }] });
+          if (this.events !== events) return;
+          if (this.compacting?.cancelled) {
+            events.push(N.error, { error: { message: 'Codex 压缩已中断' } });
+            this.clearTurn();
+            this.turnEnd(events.finish(true));
+            return;
+          }
+        }
         await proc.request('thread/compact/start', { threadId });
       } catch (error) {
         if (this.events !== events) return;

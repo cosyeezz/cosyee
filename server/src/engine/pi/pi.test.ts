@@ -16,12 +16,13 @@ let lifecycle: EventEmitter;
 const stopped = vi.fn();
 const ended = vi.fn();
 const native = vi.fn();
+const context = vi.fn();
 
-function make(isNew = true) {
+function make(isNew = true, extraEnv?: Record<string, string>) {
   const signals = lifecycle = new EventEmitter();
   return createPiEngine({
     sessionId: 'pi-test', cwd, config, isNew,
-    extraEnv: () => ({ COSYEE_BROWSER_CALLER: 'test' }),
+    extraEnv: () => ({ COSYEE_BROWSER_CALLER: 'test', ...extraEnv }),
     hooks: {
       onEvent(e) {
         events.push(e as Json);
@@ -37,7 +38,8 @@ function make(isNew = true) {
     },
   }, {
     piPath: fileURLToPath(new URL('./fake-pi.mjs', import.meta.url)),
-    accountDir: path.join(cwd, 'agent'), sessionFile: path.join(cwd, 'session.jsonl'), onNativeId: native,
+    accountDir: path.join(cwd, 'agent'), sessionFile: path.join(cwd, 'session.jsonl'),
+    onNativeId: native, onContext: context,
   });
 }
 
@@ -169,4 +171,38 @@ it('宿主压缩命令走 compact RPC 并结束回合', async () => {
   engine.send('/compact focus', config);
   await idle();
   expect(ended).toHaveBeenCalledWith(expect.objectContaining({ ok: true, compactedInTurn: true }));
+});
+
+it('get_context_usage 声明能力、上报真实用量并兜底缺失值', async () => {
+  expect(engine.caps.controlRequests).toContain('get_context_usage');
+  const writeStats = (data: Json) => fs.writeFileSync(path.join(cwd, 'stats.json'), JSON.stringify(data));
+
+  // 初始缺失 contextUsage，回退到模型窗口
+  expect(await engine.request('get_context_usage')).toEqual({ totalTokens: 0, maxTokens: 10000 });
+
+  // 真实用量：get_session_stats 返回 tokens 和 contextWindow
+  writeStats({ contextUsage: { tokens: 3500, contextWindow: 20000 } });
+  expect(await engine.request('get_context_usage')).toEqual({ totalTokens: 3500, maxTokens: 20000 });
+
+  // 缺失 contextWindow 时回退到当前模型窗口
+  writeStats({ contextUsage: { tokens: 1800 } });
+  expect(await engine.request('get_context_usage')).toEqual({ totalTokens: 1800, maxTokens: 10000 });
+
+  // tokens 为 null（如刚压缩或尚无助手消息）归零但保留窗口
+  writeStats({ contextUsage: { tokens: null, contextWindow: 10000 } });
+  expect(await engine.request('get_context_usage')).toEqual({ totalTokens: 0, maxTokens: 10000 });
+
+  // 回合产生用量触发 onContext；若 get_session_stats 缺失 contextUsage 则回退到最近用量，压缩后清空
+  engine.send('hello', config, 'u1');
+  await idle();
+  expect(context).toHaveBeenCalledWith(12, 10000);
+  writeStats({});
+  expect(await engine.request('get_context_usage')).toEqual({ totalTokens: 12, maxTokens: 10000 });
+  await engine.compact('keep');
+  expect(await engine.request('get_context_usage')).toEqual({ totalTokens: 0, maxTokens: 10000 });
+
+  // 模型窗口与 contextUsage 均缺失时返回 0/0
+  await close();
+  engine = make(true, { FAKE_PI_NO_WINDOW: '1' });
+  expect(await engine.request('get_context_usage')).toEqual({ totalTokens: 0, maxTokens: 0 });
 });

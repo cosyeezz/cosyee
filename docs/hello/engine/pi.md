@@ -14,11 +14,12 @@ paths:
 - tool_call 请求宿主 gate，按计划模式和常规权限判定，宿主失联时阻止执行。tool_result 可追加搜索结果（engine/pi/ext/cosyee-pi.mjs:71、engine/pi/bridge.ts:157）。
 - set_model 拆分 provider/model。PiEvents 转换原生事件，CcShaper 与 TranscriptStore 负责展示和历史（engine/pi/index.ts:225、engine/pi/events.ts:12、engine/pi/index.ts:104）。账号无额度查询，quota 为 null，仍按错误识别限流（accounts/pi.ts:341、engine/pi/events.ts:8、engine/pi/index.ts:290）。
 - 普通发送的 /compact 走 compact RPC，合并指令和用户 focus。成功且未中止的 compaction_end 才触发 compactEnd，将决策纪要排入待注入队列（engine/pi/index.ts:267、engine/pi/events.ts:86、engine/pi/index.ts:299）。
+- 上下文占用：`piCapabilities.controlRequests` 包含 `get_context_usage`，`PiEngine.request` 调 `get_session_stats` 读取 `contextUsage.tokens / contextWindow`（缺窗口回退 `usage.window()`，缺 `contextUsage` 回退本进程最近一次 `usage` 事件，压缩或切会话后清空；两者均缺返回 `0/0`）。`emit` 收到 `usage` 事件同时经 `onContext` 写入 `Manager.engineContext`，`Manager.fetchContext` 在 `get_context_usage` 查询失败时回退该缓存（engine/pi/index.ts:56、310、392，claude/manager.ts:3930、4402）。
 - 整会话分支调用 clone，指定消息则按用户消息顺序对齐 get_fork_messages 的 entryId 后 fork。回退也用分叉文件，检查路径确实切换（engine/pi/index.ts:379、engine/pi/index.ts:394、engine/pi/index.ts:430）。
 
 ## 踩坑
 
-- 已知缺陷：pi 主会话右栏上下文占用恒为 `0/0`。虽然 `PiEngine.request` 实现了 `get_context_usage`，但 `piCapabilities.controlRequests` 为空，`Manager.fetchContext` 跳过查询，该实现没有调用方。Manager 创建 agy、codex 时传入 `onContext`，创建 pi 时未传，回退到 `engineContext` 也没有缓存可读（server/src/engine/pi/index.ts:56、385，server/src/claude/manager.ts:3930、4402）。
+- pi 主会话右栏上下文占用恒为 `0/0` → `piCapabilities.controlRequests` 漏声明 `get_context_usage` 导致 `Manager.fetchContext` 跳过查询，且创建 pi 引擎未传 `onContext` → 声明 `get_context_usage`、接线 `onContext` 并在 `request`/`fetchContext` 兜底缺失值与 RPC 失败（engine/pi/index.ts:56、392，claude/manager.ts:3930、4402）。
 
 - 自动压缩忽略定制指令 → 只改 event.customInstructions 不生效 → 3317519c 的 session_before_compact 在没有显式指令时调用 SDK，返回完整 compaction（engine/pi/ext/cosyee-pi.mjs:83）。
 

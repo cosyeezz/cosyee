@@ -52,7 +52,7 @@ export interface ContextPanelProps {
   onMcpToggle?: (server: string, enabled: boolean) => void;
   /** 正在切换的 MCP 服务器名（切换期间所有 MCP 开关禁用） */
   mcpBusy?: string | null;
-  /** 本会话 init 报告的工具名（SessionMeta.tools）；为空时退回 usage.tools。MCP 工具（mcp__ 开头）不在这里列出 */
+  /** 本会话 init 报告的工具名。只读引擎优先使用服务端归一化后的 usage.tools。 */
   tools?: string[];
   /** 启用 / 停用内置工具；不传则只读 */
   onToolToggle?: (name: string, enabled: boolean) => void;
@@ -293,8 +293,8 @@ export const ContextPanel = memo(function ContextPanel({
   // Cosyee 自带的 MCP 服务器不在这里列：它的工具（delegate 等）归到「工具」一节，按工具开关
   const servers = (usage.mcpServers ?? []).filter((s) => s.name !== COSYEE_MCP_SERVER);
   // 本会话收到过 init 就用它；没收到（探测进程不发消息 / 页面重开错过了 init）用服务端记下的
-  const activeInitTools = tools?.length ? tools : usage.tools;
   const toolsManaged = usage.toolsManaged !== false;
+  const activeInitTools = toolsManaged ? (tools?.length ? tools : usage.tools) : (usage.tools ?? tools);
   const toolList = toolRows(activeInitTools, usage.disabledTools, toolsManaged);
   const toolTok = toolTokenSummary(usage);
   const toolTokOf = new Map((usage.toolTokens ?? []).map((t) => [t.name, t]));
@@ -463,7 +463,7 @@ export const ContextPanel = memo(function ContextPanel({
                   <span className="cz-ctx__thero-sub">个工具</span>
                 </div>
                 <div className="cz-ctx__tchips cz-ctx__tchips--flat">
-                  {toolList.map(t => <span key={t.name} className="cz-ctx__tchip">{toolLabel(t.name)}</span>)}
+                  {toolList.map(t => <ReadOnlyTool key={t.name} name={t.name} />)}
                 </div>
               </>
             )}
@@ -1331,6 +1331,23 @@ function Collapsible({
   );
 }
 
+function ReadOnlyTool({ name }: { name: string }) {
+  const label = toolLabel(name);
+  const purpose = toolInfo(name)?.purpose ?? '当前引擎未提供该工具的用途说明。';
+  const tip = useRowTip<HTMLSpanElement>(() => (
+    <>
+      <div className="cz-ctx__tip-name">{label}</div>
+      <div className="cz-ctx__tip-purpose">{purpose}</div>
+    </>
+  ));
+  return (
+    <span ref={tip.ref} className="cz-ctx__tchip" tabIndex={0} aria-description={purpose} {...tip.handlers}>
+      {label}
+      {tip.node}
+    </span>
+  );
+}
+
 /** Skill 行的悬浮提示：中文用途 + 当前状态 + 推荐 + 调用次数 */
 function useSkillTip<T extends HTMLElement>(skill: ContextSkill, label: string, calls: SkillCalls, total: number | null) {
   const here = calls.model + calls.user + calls.sub;
@@ -1356,7 +1373,10 @@ function useSkillTip<T extends HTMLElement>(skill: ContextSkill, label: string, 
           <Icon name={cur.icon} size={13} />
           {cur.label}
         </span>
-        <span className='cz-ctx__tip-tok'>{skill.tokens === null ? '不占上下文' : `占 ${formatTokens(skill.tokens)} token`}</span>
+        <span className='cz-ctx__tip-tok'>
+          {skill.tokens !== null ? `占 ${formatTokens(skill.tokens)} token`
+            : skill.mode === 'on' ? '上下文占用未知' : '不占上下文'}
+        </span>
       </div>
       {info && rec && (
         <div className='cz-ctx__tip-row'>

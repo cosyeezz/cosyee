@@ -163,15 +163,17 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
         complete(mode === 'failed' ? 'failed' : 'completed', mode === 'turn-error' ? { message: 'failed' } : null);
         break;
       }
-      case 'thread/inject_items':
+      case 'thread/inject_items': {
         assert.equal(p.threadId, threadId);
         for (const item of p.items) {
           const text = item.content[0].text;
           assert.deepEqual(item, { type: 'message', role: 'developer', content: [{ type: 'input_text', text }] });
         }
-        if (p.items[0].content[0].text === 'unsupported') fail(-32601, 'Method not found');
+        const compactMode = fs.existsSync('compact-mode') ? fs.readFileSync('compact-mode', 'utf8') : '';
+        if (p.items[0].content[0].text === 'unsupported' || compactMode === 'inject-fail') fail(-32601, 'Method not found');
         else reply({});
         break;
+      }
       case 'turn/steer':
         assert.ok(active);
         turns.at(-1).items.push(userItem(p));

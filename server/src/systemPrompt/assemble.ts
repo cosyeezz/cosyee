@@ -1,4 +1,4 @@
-// 主会话与子代理系统提示词拼装。仅 agy / pi 主会话额外读取技能与项目记忆。
+// 主会话与子代理系统提示词拼装。agy / pi / codex 主会话额外读取技能与项目记忆。
 import fs from 'node:fs';
 import path from 'node:path';
 import { listDiskSkills, skillDescription } from '../skillsDisk.js';

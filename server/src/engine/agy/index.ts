@@ -109,6 +109,10 @@ export class AgyEngine extends EngineCore implements MainEngine {
   }
   async rewind(_targetId: string): Promise<Json> { throw Error('agy 不支持回退'); }
   async request(_subtype: string, _extra?: Json, _timeoutMs?: number): Promise<Json> { throw Error('agy 不支持 control request'); }
+  async initInfo() {
+    if (!this.mcp) return null;
+    return { model: this.config.model, tools: await this.mcp.tools(), skills: this.mcp.names };
+  }
 
   async loadSession() {
     this.start();
@@ -278,7 +282,9 @@ export class AgyEngine extends EngineCore implements MainEngine {
       if (!this.alive || turn.cancelled) return this.settle(turn);
       if (!d.steer) {
         this.local!.streak.reset();
-        this.emit({ type: 'turnStart', model: this.config.model, skills: this.mcp!.names });
+        const tools = await this.mcp!.tools();
+        if (!this.alive || turn.cancelled) return this.settle(turn);
+        this.emit({ type: 'turnStart', model: this.config.model, tools, skills: this.mcp!.names });
         if (turn.compact) this.emit({ type: 'compactStart', trigger: 'manual' });
       }
       if (!d.steer && !d.injected && !turn.compact) {

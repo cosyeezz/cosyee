@@ -56,6 +56,25 @@ describe('ContextPanel Skills', () => {
   const rowOf = (el: HTMLElement, name: string) =>
     [...el.querySelectorAll('.cz-ctx__skill')].find((r) => r.querySelector('.cz-ctx__row-label')?.textContent === name)!;
 
+  it.each([
+    ['on', null, '上下文占用未知'],
+    ['on', 0, '占 0 token'],
+    ['off', null, '不占上下文'],
+    ['user-invocable-only', null, '不占上下文'],
+  ] as const)('技能 %s 的 token 为 %s 时显示 %s', (mode, tokens, expected) => {
+    vi.useFakeTimers();
+    try {
+      const skills = [{ ...mockContextUsage.skills[0]!, mode, tokens }];
+      const el = mount2({ usage: { ...mockContextUsage, skills }, onJumpSkill: vi.fn() });
+      openFold(el, 'Skills');
+      act(() => el.querySelector<HTMLButtonElement>('.cz-ctx__skill')!.focus());
+      act(() => { vi.advanceTimersByTime(400); });
+      expect(document.querySelector('.cz-ctx__tip-tok')?.textContent).toBe(expected);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('Skills 在 MCP 上方；按来源分组（组内 开→手动→关）；点芯片与标题栏魔棒回调 onJumpSkill', () => {
     const onJumpSkill = vi.fn();
     const el = mount2({ onJumpSkill });
@@ -714,6 +733,21 @@ describe('ContextPanel 工具', () => {
   const toggles = (el: HTMLElement) => [...el.querySelectorAll<HTMLButtonElement>('.cz-ctx__tchip')];
   const statGroups = (el: HTMLElement) => [...el.querySelectorAll('.cz-ctx__tool-stats > .cz-ctx__tool-stats-grp')].map((g) => g.textContent);
   const rowLabels = (el: HTMLElement) => [...el.querySelectorAll('.cz-ctx__tchip .cz-ctx__tchip-name')].map((n) => n.textContent);
+
+  it('只读工具可以聚焦查看说明，不提供开关', () => {
+    vi.useFakeTimers();
+    try {
+      const el = mountTools({ tools: ['read'], usage: { ...mockContextUsage, tools: ['Read'], toolsManaged: false } });
+      openFold(el, '工具');
+      const chip = el.querySelector<HTMLElement>('.cz-ctx__section--tools .cz-ctx__tchip')!;
+      expect(chip.hasAttribute('aria-pressed')).toBe(false);
+      act(() => chip.focus());
+      act(() => { vi.advanceTimersByTime(400); });
+      expect(document.querySelector('.cz-ctx__tip-purpose')?.textContent).toContain('读取文件');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 
   it.each([[], ['Read']].map(tools => ({ tools })))('不支持工具管理时只读展示 $tools', ({ tools }) => {
     const el = mountTools({ tools, usage: { ...mockContextUsage, tools, toolsManaged: false, disabledTools: ['Read', 'Bash'] } });
