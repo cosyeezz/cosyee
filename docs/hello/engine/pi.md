@@ -18,6 +18,8 @@ paths:
 
 ## 踩坑
 
+- 已知缺陷：pi 主会话右栏上下文占用恒为 `0/0`。虽然 `PiEngine.request` 实现了 `get_context_usage`，但 `piCapabilities.controlRequests` 为空，`Manager.fetchContext` 跳过查询，该实现没有调用方。Manager 创建 agy、codex 时传入 `onContext`，创建 pi 时未传，回退到 `engineContext` 也没有缓存可读（server/src/engine/pi/index.ts:56、385，server/src/claude/manager.ts:3930、4402）。
+
 - 自动压缩忽略定制指令 → 只改 event.customInstructions 不生效 → 3317519c 的 session_before_compact 在没有显式指令时调用 SDK，返回完整 compaction（engine/pi/ext/cosyee-pi.mjs:83）。
 
 ## 关键变更

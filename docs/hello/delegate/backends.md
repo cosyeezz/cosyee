@@ -15,7 +15,7 @@ paths:
 
 用量统一走 `cosyee_usage` 事件（shared/src/usage.ts）。各后端口径（2026-11-27 实测 agy ACP 1.5.18、codex app-server 0.144.6）：
 
-- agy：`session/update` 的 `usage_update {used,size}` 每次模型请求结束一条，used = 该次 input+cachedRead+output，size = 窗口（1048576）；每轮开头有 used:0。PromptResponse.usage 是本轮合计，output 已含 thought。无逐次拆分（conversations/<sid>.db、日志、ACP _meta 都没有）→ 按前缀缓存先验拆分（首次先验 = 上轮末次 used，第 k 次 = 第 k-1 次 used），标 estimated + allocated。session/new 不给窗口。
+- agy：`session/update` 的 `usage_update {used,size}` 每次模型请求结束一条，used = 该次 input+cachedRead+cachedWrite+output，size = 窗口（1048576）；每轮开头有 used:0。PromptResponse.usage 是本轮合计，output 已含 thought。无逐次拆分（conversations/<sid>.db、日志、ACP _meta 都没有）→ 按前缀缓存先验拆分（首次先验 = 上轮末次 used，第 k 次 = 第 k-1 次 used），标 estimated + allocated。session/new 不给窗口。
 - codex：`thread/tokenUsage/updated` 每次请求一条，`last` = 本次、`total` = 累计、`modelContextWindow` = 窗口。inputTokens 已含 cachedInputTokens，无写缓存，output 含 reasoning。rollout 落盘在 `<CODEX_HOME>/sessions/**/rollout-*.jsonl`（token_count 事件）。
 - claude 委派：`claude -p` stream-json 与 `~/.claude-subagents/<acct>/projects/...jsonl`、原生 agent jsonl 同构；窗口在 result.modelUsage[model].contextWindow。
 - codebuddy：`session/update` 的 `usage_update` 依赖 `_meta.usage` + `_meta["codebuddy.ai/messageId"]` 产出逐次精确点；续接会话（以及崩溃/取消后重新 load 的会话）必须显式调一次 `session/set_model`（目标为 `resume.model`，缺失或不在模型列表时退回账号当前模型，不能因 `session.model` 相同而跳过），`set_model` / `set_config_option` 失败通过 `onWarn` 写入过程记录（`cosyee_delegate_warn`）。
