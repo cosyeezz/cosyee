@@ -13,6 +13,8 @@ const TYPES: VaultTypeView[] = [
     key: 'login',
     label: '网站账号',
     builtin: true,
+    rev: 1,
+    updated: '1',
     params: [
       { key: 'url', label: '网址', kind: 'url', sensitive: false },
       { key: 'username', label: '用户名', kind: 'text', sensitive: false },
@@ -66,7 +68,7 @@ describe('MemoEditForm 同站多账号身份隔离', () => {
     document.body.appendChild(host);
     root = createRoot(host);
 
-    let submitted: MemoFormValues | null = null;
+    const submitted: { value?: MemoFormValues } = {};
     const onCreateProfile = vi.fn(async (name: string): Promise<BrowserProfileStatus> => ({
       id: 'p_alt01',
       name,
@@ -100,7 +102,7 @@ describe('MemoEditForm 同站多账号身份隔离', () => {
           onCreateProfile={onCreateProfile}
           submitLabel="保存"
           storageKey="test-memo-edit"
-          onSubmit={(v) => { submitted = v; }}
+          onSubmit={(v) => { submitted.value = v; }}
           onCancel={() => undefined}
         />,
       );
@@ -125,6 +127,7 @@ describe('MemoEditForm 同站多账号身份隔离', () => {
       submitBtn!.click();
     });
 
-    expect(submitted?.params['login.profile']).toBe('p_alt01');
+    if (!submitted.value) throw new Error('未提交备忘表单');
+    expect(submitted.value.params['login.profile']).toBe('p_alt01');
   });
 });

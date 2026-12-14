@@ -69,7 +69,7 @@ describe('客户端工具箱模式判定与数据构造', () => {
     }
 
     // 结果缓存：同一图标名返回一致字符串
-    expect(renderToolIconSvg('shield')).toBe(descs.find((d) => d.id === 'vault')!.icon);
+    expect(renderToolIconSvg(TOOL_DEF_BY_ID.get('vault')!.iconName)).toBe(descs.find((d) => d.id === 'vault')!.icon);
 
     // onSelect 调到对应 id
     descs.find((d) => d.id === 'checkin')!.onSelect();
