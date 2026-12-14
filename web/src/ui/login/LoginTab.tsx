@@ -25,7 +25,9 @@ export function LoginTab({ ctx, client = defaultClient, onOpenUrl = openInPanel 
     <>
       {selected ? (
         <LoginDetail key={selected.id} item={selected} now={now} stamp={stamp} client={client}
-          withUnlock={gate.withUnlock} load={load} onOpenUrl={onOpenUrl} />
+          withUnlock={gate.withUnlock} load={load} onOpenUrl={onOpenUrl}
+          profiles={data.browserProfiles} profileLabel={data.profileLabel}
+          onCreateProfile={data.createProfile} onLocate={locate} />
       ) : (
         <div className="vh-dempty">
           {err ? <><p>取不到登录态列表，{err}</p><Button onClick={load}>重试</Button></> :
@@ -34,14 +36,20 @@ export function LoginTab({ ctx, client = defaultClient, onOpenUrl = openInPanel 
         </div>
       )}
       {adding && (
-        <LoginAddDialog onClose={() => setAdding(false)} onSubmit={async input => {
-          const saved = await gate.withUnlock(() => client.upsert({ ...input, profile: curProfile }));
-          setAdding(false);
-          closeDrawer();
-          locate(saved);
-          load();
-          void client.check(saved.id).then(load, load);
-        }} />
+        <LoginAddDialog
+          defaultProfile={curProfile}
+          profiles={data.browserProfiles}
+          onCreateProfile={data.createProfile}
+          onClose={() => setAdding(false)}
+          onSubmit={async input => {
+            const saved = await gate.withUnlock(() => client.upsert({ ...input, profile: input.profile || curProfile }));
+            setAdding(false);
+            closeDrawer();
+            locate(saved);
+            load();
+            void client.check(saved.id).then(load, load);
+          }}
+        />
       )}
     </>,
   );

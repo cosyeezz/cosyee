@@ -1,6 +1,9 @@
+import type { KeepLoginItem } from '@cosyee/shared';
+import { api } from '../../../core/api';
 import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem } from '../../kit';
 import { openInBrowserPanel } from '../../browser/links';
-import { MemoTile } from './MemoRow';
+import { loginStatus } from '../../login/loginFormat';
+import { itemHost, MemoTile } from './MemoRow';
 import type { MemoData } from './useMemoTab';
 import type { VaultGate } from '../hub/useVaultGate';
 import type { TabsWebClient } from './TabsExtensionSection';
@@ -8,7 +11,7 @@ import { MemoEditForm } from './MemoEditForm';
 import { MemoComposer } from './MemoComposer';
 import { VaultSettingsView } from './VaultSettingsView';
 import { useEffect, useState } from 'react';
-import { Badge, Button, Chip, Dialog, IconButton } from '../../kit';
+import { Badge, Button, Chip, Dialog, IconButton, StatusDot } from '../../kit';
 import { SecretField } from '../../kit/SecretField';
 import { Icon } from '../../icons/Icon';
 import { Markdown } from '../../flow/Markdown';
@@ -44,6 +47,9 @@ export interface MemoDetailBodyProps {
   onPatchUi: PatchUi;
   onUsed: () => void;
   onTogglePin: () => void;
+  profileLabel?: (id?: string | null) => string;
+  keepLoginItems?: readonly KeepLoginItem[];
+  onRefreshKeepLogin?: () => void;
 }
 
 const FIELD_LABEL: Record<string, string> = {
@@ -78,6 +84,9 @@ export function MemoDetailBody({
   onPatchUi,
   onUsed,
   onTogglePin,
+  profileLabel,
+  keepLoginItems = [],
+  onRefreshKeepLogin,
 }: MemoDetailBodyProps) {
   const pins = itemPins(item);
   const pinned = itemPinnedAt(item) !== null;
@@ -88,7 +97,7 @@ export function MemoDetailBody({
     }
   };
   const rows = paramRows(item, types);
-  const order = ['login.username', 'login.password', 'login.url'];
+  const order = ['login.username', 'login.password', 'login.url', 'login.profile'];
   const rank = (key: string) => order.includes(key) ? order.indexOf(key) : order.length;
   rows.sort((a, b) => rank(a.key) - rank(b.key));
   const customs = Object.entries(item.custom ?? {});
@@ -96,6 +105,7 @@ export function MemoDetailBody({
   const photo = itemPhoto(item);
   const [history, setHistory] = useState<VaultHistoryItem[] | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [loggingIn, setLoggingIn] = useState(false);
 
   useEffect(() => {
     setHistory(null);
@@ -121,8 +131,59 @@ export function MemoDetailBody({
     });
 
   const title = item.title || '未命名';
+  const isLogin = item.types.includes('login');
   const raw = item.params['login.url'];
   const url = (Array.isArray(raw) ? raw : [raw]).find((v): v is string => typeof v === 'string' && isUrlLike(v));
+  const rawProfile = item.params['login.profile'];
+  const boundProfile = typeof rawProfile === 'string' ? rawProfile.trim() : '';
+  const host = itemHost(item).toLowerCase();
+  const username = typeof item.params['login.username'] === 'string' ? item.params['login.username'].trim() : '';
+  const keepItem = isLogin
+    ? (keepLoginItems.find((k) => k.vaultItemId === item.id) ??
+      (boundProfile && host
+        ? keepLoginItems.find(
+            (k) =>
+              k.source !== 'social' &&
+              k.profile === boundProfile &&
+              k.expectHost.replace(/^www\./, '').toLowerCase() === host &&
+              (!username || !k.account || k.account.toLowerCase() === username.toLowerCase()),
+          )
+        : undefined))
+    : undefined;
+  const targetProfile = boundProfile || keepItem?.profile || undefined;
+  const labelOfProfile = (id?: string | null) => (profileLabel ? profileLabel(id) : id?.trim() || '默认身份');
+  const loginSt = keepItem ? loginStatus(keepItem, Date.now()) : null;
+
+  const handleOneClickLogin = async () => {
+    if (!url || loggingIn) return;
+    setLoggingIn(true);
+    try {
+      const r = await withUnlock(async () => {
+        let loginId = keepItem?.id;
+        if (!loginId) {
+          const saved = await api.keepLoginUpsert({
+            url,
+            profile: boundProfile || 'default',
+            account: username || undefined,
+            name: item.title || undefined,
+            vaultItemId: item.id,
+          });
+          loginId = saved.id;
+        }
+        return api.keepLoginLogin(loginId);
+      });
+      onRefreshKeepLogin?.();
+      if (!r.ok) throw new Error(r.message || '一键登录未完成');
+      onUsed();
+      onToast(r.message || '已完成登录');
+    } catch (e) {
+      onRefreshKeepLogin?.();
+      onToast(e instanceof Error ? e.message : String(e));
+    } finally {
+      setLoggingIn(false);
+    }
+  };
+
   return (
     <div className="vh-dscroll">
       <div className="vh-dhead">
@@ -130,15 +191,43 @@ export function MemoDetailBody({
         <div className="vh-dhead__text">
           <h2>{title}</h2>
           <div className="cz-vault-detail__meta">
+            {loginSt && (
+              <span className="cz-vault-detail__state" title={`身份：${labelOfProfile(keepItem?.profile)}`}>
+                <StatusDot tone={loginSt.tone} />
+                {loginSt.label}
+              </span>
+            )}
             {source && <Badge>{SOURCE_LABEL[source]}</Badge>}
             {item.tags.map(t => <Chip key={t} size="sm" tabIndex={-1}>{t}</Chip>)}
             <span>用过 {itemUses(item)} 次</span>
           </div>
         </div>
         <div className="vh-dhead__actions">
-          {url && <Button size="sm" variant="neutral" onClick={e => openInBrowserPanel(e, url)}>
-            <Icon name="open-external" size={14} />打开网站
-          </Button>}
+          {isLogin && url && (
+            <Button
+              size="sm"
+              variant={loginSt?.key === 'logged_out' ? 'primary' : 'neutral'}
+              loading={loggingIn}
+              disabled={loggingIn}
+              title={`在「${labelOfProfile(targetProfile || 'default')}」身份中自动填入账号密码登录`}
+              onClick={() => void handleOneClickLogin()}
+            >
+              <Icon name="key" size={13} />一键登录
+            </Button>
+          )}
+          {url && (
+            <Button
+              size="sm"
+              variant="neutral"
+              title={targetProfile ? `在「${labelOfProfile(targetProfile)}」身份中打开网站` : '在内置浏览器中打开网站'}
+              onClick={e => {
+                onUsed();
+                openInBrowserPanel(e, url, targetProfile);
+              }}
+            >
+              <Icon name="open-external" size={14} />打开网站
+            </Button>
+          )}
           <Button variant="ghost" size="sm" onClick={onEdit}><Icon name="pencil" size={13} />编辑</Button>
           <DropdownMenu>
             <DropdownMenuTrigger asChild><IconButton size="sm" aria-label="更多"><Icon name="more" size={15} /></IconButton></DropdownMenuTrigger>
@@ -166,29 +255,33 @@ export function MemoDetailBody({
                 ) : (
                   <SecretFieldWithClear onUsed={onUsed} what={r.label} onReveal={reveal(r.key)} onToast={onToast} />
                 )
-              ) : (
-                <>
+                ) : r.key === 'login.profile' ? (
                   <span className="cz-vault-field__text" title={r.text ?? ''}>
-                    {r.text && isUrlLike(r.text) ? (
-                      <a className="vh-link" href={r.text} target="_blank" rel="noreferrer">
-                        {r.text}
-                      </a>
-                    ) : (
-                      r.text
-                    )}
+                    {labelOfProfile(r.text)}
                   </span>
-                  <IconButton
-                    aria-label={`复制${r.label}`}
-                    variant="ghost"
-                    size="sm"
-                    onClick={() => {
-                      void copy(r.text ?? '', r.label);
-                    }}
-                  >
-                    <Icon name="copy" size={13} />
-                  </IconButton>
-                </>
-              )}
+                ) : (
+                  <>
+                    <span className="cz-vault-field__text" title={r.text ?? ''}>
+                      {r.text && isUrlLike(r.text) ? (
+                        <a className="vh-link" href={r.text} target="_blank" rel="noreferrer" onClick={(e) => openInBrowserPanel(e, r.text ?? '', targetProfile)}>
+                          {r.text}
+                        </a>
+                      ) : (
+                        r.text
+                      )}
+                    </span>
+                    <IconButton
+                      aria-label={`复制${r.label}`}
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => {
+                        void copy(r.text ?? '', r.label);
+                      }}
+                    >
+                      <Icon name="copy" size={13} />
+                    </IconButton>
+                  </>
+                )}
             </FieldRow>
           ))}
           {customs.map(([fid, f]) => (
@@ -356,7 +449,12 @@ export function MemoDetail({ data, gate, tabsClient, devComposeText, onOpenSync 
           organizeEnabled={organizeEnabled}
           withUnlock={withUnlock}
           createItem={store.createItem}
+          existingItems={data.base}
+          keepLoginItems={data.keepLoginItems}
+          browserProfiles={data.browserProfiles}
+          onCreateProfile={data.createProfile}
           onDone={(id) => {
+            data.refreshKeepLogin();
             openItem(id);
             showToast('已保存');
             void store.refresh();
@@ -383,6 +481,11 @@ export function MemoDetail({ data, gate, tabsClient, devComposeText, onOpenSync 
             key={`edit-${editing.id}`}
             mode="edit"
             initial={editing}
+            editingId={editing.id}
+            existingItems={data.base}
+            keepLoginItems={data.keepLoginItems}
+            browserProfiles={data.browserProfiles}
+            onCreateProfile={data.createProfile}
             types={types}
             sensitiveHas={sensitiveHas}
             busy={saving}
@@ -401,7 +504,9 @@ export function MemoDetail({ data, gate, tabsClient, devComposeText, onOpenSync 
       <MemoDetailBody key={selected.id} item={selected} types={types} client={client}
         onEdit={edit} onDelete={() => setConfirmDelete(selected)} onFillSecret={edit}
         onToast={showToast} withUnlock={withUnlock} onPatchUi={u => patchItemUi(selected.id, u)}
-        onUsed={() => record(selected.id)} onTogglePin={() => void togglePin(selected)} />
+        onUsed={() => record(selected.id)} onTogglePin={() => void togglePin(selected)}
+        profileLabel={data.profileLabel} keepLoginItems={data.keepLoginItems}
+        onRefreshKeepLogin={data.refreshKeepLogin} />
     );
   })();
   return (

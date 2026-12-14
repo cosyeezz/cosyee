@@ -19,6 +19,7 @@ export interface MemoRowProps {
   withUnlock: <T>(fn: () => Promise<T>) => Promise<T>;
   onUsed: () => void;
   onTogglePin: () => void;
+  profileLabel?: (id?: string | null) => string;
 }
 
 /** login.url 可能是单值或数组：取第一个能解析的主机名 */
@@ -47,7 +48,7 @@ export function MemoTile({ title, large }: { title: string; large?: boolean }) {
   </span>;
 }
 
-export function MemoRow({ item, kind, client, open, onToggle, onEdit, onToast, withUnlock, onUsed, onTogglePin }: MemoRowProps) {
+export function MemoRow({ item, kind, client, open, onToggle, onEdit, onToast, withUnlock, onUsed, onTogglePin, profileLabel }: MemoRowProps) {
   const ref = useRef<HTMLLIElement>(null);
   useEffect(() => {
     if (open) ref.current?.scrollIntoView?.({ block: 'nearest' });
@@ -56,8 +57,13 @@ export function MemoRow({ item, kind, client, open, onToggle, onEdit, onToast, w
   const title = item.title || '未命名';
   const pins = itemPins(item).slice(0, 2);
   const user = item.params['login.username'];
+  const rawProfile = item.params['login.profile'];
+  const boundProfile = typeof rawProfile === 'string' ? rawProfile.trim() : '';
   const login = kind === 'login';
   const text = login ? (typeof user === 'string' ? user : '') : item.note;
+  const subText = login
+    ? [text || itemHost(item), boundProfile ? (profileLabel ? profileLabel(boundProfile) : boundProfile) : ''].filter(Boolean).join(' · ')
+    : '';
   const label = login ? '用户名' : '正文';
   const copy = async (value: string, name: string) => {
     if (!await copyText(value)) return;
@@ -85,7 +91,7 @@ export function MemoRow({ item, kind, client, open, onToggle, onEdit, onToast, w
             {pinned && <Icon name="bookmark-on" size={13} />}
             <span className="vh-ellip" title={title}>{title.replace(/（[^）]+）$/, '') || title}</span>
           </span>
-          <span className="vh-row__sub"><span className="vh-ellip">{login && (text || itemHost(item)) || noteExcerpt(item.note, pins.length ? 10 : 12) || '暂无内容'}</span></span>
+          <span className="vh-row__sub"><span className="vh-ellip">{(login && subText) || noteExcerpt(item.note, pins.length ? 10 : 12) || '暂无内容'}</span></span>
         </span>
       </button>
       <span className="vh-row__end">

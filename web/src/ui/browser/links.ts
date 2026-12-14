@@ -54,7 +54,7 @@ export function openInPanel(url: string, profile?: string): boolean {
  * - 修饰键左键或中键（button === 1）：直接走 openExternal；
  * - 其它按键（如右键 button === 2）和非 http(s) 链接保持默认行为。
  */
-export function openInBrowserPanel(e: MouseEvent<HTMLElement>, href: string | undefined): void {
+export function openInBrowserPanel(e: MouseEvent<HTMLElement>, href: string | undefined, profile?: string): void {
   if (!href || !WEB_HREF.test(href) || e.defaultPrevented) return;
   if (e.button === 1) {
     e.preventDefault();
@@ -67,5 +67,5 @@ export function openInBrowserPanel(e: MouseEvent<HTMLElement>, href: string | un
     void openExternal(href);
     return;
   }
-  if (!openInPanel(href)) void openExternal(href);
+  if (!openInPanel(href, profile)) void openExternal(href);
 }

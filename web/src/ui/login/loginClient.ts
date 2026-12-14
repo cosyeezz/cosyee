@@ -3,6 +3,8 @@ import type {
   KeepLoginInput,
   KeepLoginItem,
   KeepLoginLoginResult,
+  MailAccount,
+  MailAccountInput,
   ScheduleRunRecord,
 } from '@cosyee/shared';
 import { api, socket } from '../../core/api';
@@ -20,6 +22,10 @@ export interface LoginClient {
   candidates(id: string): Promise<KeepLoginCredentialCandidate[]>;
   /** 定时任务里这条账号的执行记录 */
   history(id: string): Promise<ScheduleRunRecord[]>;
+  /** 邮箱条目：读对应邮箱账号（不含任何密码明文） */
+  mailAccount(id: string): Promise<MailAccount | null>;
+  /** 邮箱条目：改网页登录用户名 / 密码（webPassword 空串不改、null 清除） */
+  mailUpdate(id: string, input: Partial<MailAccountInput>): Promise<MailAccount>;
   subscribe?(onChange: () => void): () => void;
 }
 
@@ -31,6 +37,8 @@ export const defaultClient: LoginClient = {
   login: (id) => api.keepLoginLogin(id),
   candidates: (id) => api.keepLoginCandidates(id),
   history: (id) => api.scheduleInternalHistory(refreshJobId(id)),
+  mailAccount: async (id) => (await api.mailAccounts()).find((a) => a.id === id) ?? null,
+  mailUpdate: (id, input) => api.mailUpdateAccount(id, input),
   subscribe: (onChange) => {
     const off1 = socket.on((m) => { if (m.t === 'browser.login.changed' || m.t === 'schedule.changed') onChange(); });
     const off2 = socket.onReconnect(onChange);

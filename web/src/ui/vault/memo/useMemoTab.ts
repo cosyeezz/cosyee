@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useMemo, useLayoutEffect, useRef, useState } from 'react';
+import type { KeepLoginItem } from '@cosyee/shared';
+import { api, socket } from '../../../core/api';
 import type { VaultMemoClient } from '../../../core/vault/memoClient';
 import { copySecretWithClear, useVaultMemoStore } from '../../../core/vault/memoStore';
 import type { VaultItemView, VaultSettings, VaultTypeView } from '../../../core/vault/memoTypes';
+import { useBrowserProfiles } from '../../browser/useBrowserProfiles';
 import { itemPinnedAt, useFrozenOrder, useUsageRecorder, type MemoSortMode } from './memoSort';
 import { pendingSecrets } from './memoFormat';
 import type { MemoFormValues } from './MemoEditForm';
@@ -56,6 +59,27 @@ export function useMemoTab({ active, type: memoType, client, target, gate, onToa
   const [editing, setEditing] = useState<VaultItemView | null>(null);
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+  const [keepLoginItems, setKeepLoginItems] = useState<KeepLoginItem[]>([]);
+  const browser = useBrowserProfiles(enabled && memoType === 'login');
+
+  const refreshKeepLogin = useCallback(() => {
+    if (!enabled || memoType !== 'login') return;
+    api.keepLoginList().then(
+      (r) => setKeepLoginItems(r.items ?? []),
+      () => { /* 离线预览或测试环境静默降级 */ },
+    );
+  }, [enabled, memoType]);
+
+  useEffect(() => {
+    if (!enabled || memoType !== 'login') {
+      setKeepLoginItems([]);
+      return;
+    }
+    refreshKeepLogin();
+    return socket.on((m) => {
+      if (m.t === 'browser.login.changed' || m.t === 'browser.login') refreshKeepLogin();
+    });
+  }, [enabled, memoType, generation, refreshKeepLogin]);
 
   const store = useVaultMemoStore({ client, type: memoType, enabled, generation });
   const { items, loading, query, setQuery, aiSearch, setAiSearch, setSelectedId } = store;
@@ -198,6 +222,7 @@ export function useMemoTab({ active, type: memoType, client, target, gate, onToa
           ...(remaining.length !== pending.length ? { u: { pendingSecrets: remaining } } : {}),
         });
       await withUnlock(run);
+      refreshKeepLogin();
       setView('detail');
       showToast('已保存');
     } catch (e) {
@@ -220,7 +245,9 @@ export function useMemoTab({ active, type: memoType, client, target, gate, onToa
 
   return { store, client, memoType, sort, setSort, view, setView, types, settings, setSettings, input, setInput,
     editing, activeTag, setActiveTag, confirmDelete, setConfirmDelete, saving, formError, withUnlock, showToast,
-    patchItemUi, allTags, shown, selected, togglePin, openItem, editItem, saveEdit, doDelete, record };
+    patchItemUi, allTags, shown, base, selected, togglePin, openItem, editItem, saveEdit, doDelete, record,
+    browserProfiles: browser.profiles, profileLabel: browser.profileLabel, createProfile: browser.createProfile,
+    keepLoginItems, refreshKeepLogin };
 }
 export type MemoData = ReturnType<typeof useMemoTab>;
 

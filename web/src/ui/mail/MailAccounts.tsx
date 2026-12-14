@@ -39,6 +39,7 @@ import { CopyButton } from './MailCopy';
 import { presetForEmail } from './mailFormat';
 import { groupMailAccounts, type MailAccountGroup } from './mailGroup';
 import type { MailClient } from './mailClient';
+import { BrowserProfilePicker, useBrowserProfiles } from '../browser/useBrowserProfiles';
 import type { VaultGate } from '../vault/hub/useVaultGate';
 import { useAccountOtp, type TwoFaCodeFetcher } from './useAccountOtp';
 
@@ -64,12 +65,15 @@ interface Draft {
   webPassword: string;
   clearWebPassword: boolean;
   webLoginUrl: string;
+  /** 网页登录用户名；留空 = 用邮箱地址 */
+  webUsername: string;
   otpItemId: string;
   auxEmails: string[];
   recoveryEmail: string;
   recoveryCodes: string;
   clearRecoveryCodes: boolean;
   keepLogin: boolean;
+  profile: string;
 }
 
 const authOf = (p: MailPreset | undefined): MailAuthType => p?.authType ?? 'password';
@@ -306,12 +310,14 @@ const emptyDraft = (presets: readonly MailPreset[]): Draft => {
     webPassword: '',
     clearWebPassword: false,
     webLoginUrl: p?.webLoginUrl ?? '',
+    webUsername: '',
     otpItemId: '',
     auxEmails: [],
     recoveryEmail: '',
     recoveryCodes: '',
     clearRecoveryCodes: false,
     keepLogin: false,
+    profile: 'default',
   };
 };
 
@@ -330,12 +336,14 @@ const draftOf = (a: MailAccount, presets: readonly MailPreset[]): Draft => {
     webPassword: '',
     clearWebPassword: false,
     webLoginUrl: a.webLoginUrl ?? p?.webLoginUrl ?? '',
+    webUsername: a.webUsername ?? '',
     otpItemId: a.otpItemId ?? '',
     auxEmails: a.auxEmails ? [...a.auxEmails] : [],
     recoveryEmail: a.recoveryEmail ?? '',
     recoveryCodes: '',
     clearRecoveryCodes: false,
     keepLogin: Boolean(a.keepLogin),
+    profile: a.profile || 'default',
   };
 };
 
@@ -383,6 +391,7 @@ export function MailAccounts({ client, withUnlock, accounts, presets, startAddin
   // 2FA 条目列表（表单关联选择器用）
   const [twoFaEntries, setTwoFaEntries] = useState<TwoFaOption[]>([]);
   const [twoFaLoading, setTwoFaLoading] = useState(false);
+  const { profiles: browserProfiles, createProfile, profileLabel } = useBrowserProfiles();
 
   const flashAction = useCallback((ok: boolean, text: string) => {
     setActionMsg({ ok, text });
@@ -511,7 +520,7 @@ export function MailAccounts({ client, withUnlock, accounts, presets, startAddin
     setPresetTouched(true);
     setUrlTouched(Boolean(a.webLoginUrl));
     setAdvanced(false);
-    setWebLoginOpen(Boolean(a.hasWebPassword || a.hasRecoveryCodes || a.otpItemId || a.keepLogin || a.auxEmails?.length || a.recoveryEmail));
+    setWebLoginOpen(Boolean(a.hasWebPassword || a.hasRecoveryCodes || a.otpItemId || a.keepLogin || (a.profile && a.profile !== 'default') || a.auxEmails?.length || a.recoveryEmail));
     setShowWebPwd(false);
     setAuxInput('');
     setResult(null);
@@ -539,6 +548,7 @@ export function MailAccounts({ client, withUnlock, accounts, presets, startAddin
     const port = Number(draft.port);
     if (!Number.isInteger(port) || port <= 0 || port > 65535) return '端口应为 1–65535 的整数';
     const webLoginUrl = draft.webLoginUrl.trim();
+    const webUsername = draft.webUsername.trim();
     const pendingAux = auxInput.trim();
     const auxEmails = pendingAux && !draft.auxEmails.includes(pendingAux)
       ? [...draft.auxEmails, pendingAux]
@@ -554,10 +564,12 @@ export function MailAccounts({ client, withUnlock, accounts, presets, startAddin
       password: isOAuth ? undefined : draft.password || undefined,
       ...(isOAuth ? { authType: 'oauth-ms' as const } : {}),
       webLoginUrl: webLoginUrl || undefined,
+      webUsername: webUsername && webUsername.toLowerCase() !== email.toLowerCase() ? webUsername : (editing ? null : undefined),
       otpItemId: draft.otpItemId ? draft.otpItemId : (editing ? null : undefined),
       auxEmails: auxEmails.length > 0 || editing ? auxEmails : undefined,
       recoveryEmail: recoveryEmail || (editing ? '' : undefined),
       keepLogin: Boolean(webLoginUrl) && draft.keepLogin,
+      profile: draft.profile || 'default',
     };
     if (draft.clearWebPassword) out.webPassword = null;
     else if (draft.webPassword) out.webPassword = draft.webPassword;
@@ -684,17 +696,18 @@ export function MailAccounts({ client, withUnlock, accounts, presets, startAddin
 
   const handleFill = async (a: MailAccount, field: MailFillField) => {
     try {
-      const r = await client.fill(a.id, field);
+      const targetProfile = a.profile || 'default';
+      const r = await client.fill(a.id, field, targetProfile);
       flashAction(true, `已填入浏览器${r.host ? `（${r.host}）` : ''}`);
     } catch (e) {
       const is409 = (e instanceof ApiError && e.status === 409) || (e as { status?: number })?.status === 409;
-      flashAction(false, is409 ? '先打开内置浏览器并点中输入框' : errText(e));
+      flashAction(false, is409 ? '先打开对应身份的内置浏览器并点中输入框' : errText(e));
     }
   };
 
-  const handleOpenLogin = async (url: string) => {
+  const handleOpenLogin = async (url: string, profile?: string) => {
     try {
-      await client.openLoginPage(url);
+      await client.openLoginPage(url, profile || 'default');
     } catch (e) {
       flashAction(false, errText(e));
     }
@@ -719,7 +732,7 @@ export function MailAccounts({ client, withUnlock, accounts, presets, startAddin
             {a.needsReauth && <Badge variant="warn">登录已失效</Badge>}
           </div>
           <div className="cz-mail-acct-row__sub">
-            {a.label ? `${a.email} · ` : ''}{a.host}
+            {a.label ? `${a.email} · ` : ''}{a.host}{a.profile && a.profile !== 'default' ? ` · ${profileLabel(a.profile)}` : ''}
           </div>
           {confirmDel === a.id && delErr && <div className="cz-mail-err">{delErr}</div>}
         </div>
@@ -749,7 +762,7 @@ export function MailAccounts({ client, withUnlock, accounts, presets, startAddin
                   </DropdownMenuItem>
                 )}
                 {a.webLoginUrl && (
-                  <DropdownMenuItem onSelect={() => void handleOpenLogin(a.webLoginUrl!)}>
+                  <DropdownMenuItem onSelect={() => void handleOpenLogin(a.webLoginUrl!, a.profile)}>
                     <Icon name="globe" size={13} />打开登录页
                   </DropdownMenuItem>
                 )}
@@ -895,6 +908,17 @@ export function MailAccounts({ client, withUnlock, accounts, presets, startAddin
 
           {webLoginOpen && (
             <div className="cz-mail-form__adv">
+              <label className="ui-field">
+                <span className="ui-field__label">登录用户名</span>
+                <TextField
+                  autoComplete="off"
+                  spellCheck={false}
+                  placeholder={draft.email.trim() ? `留空用 ${draft.email.trim()}` : '留空用邮箱地址'}
+                  value={draft.webUsername}
+                  onChange={(e) => set('webUsername', e.target.value)}
+                />
+              </label>
+
               <div className="ui-field">
                 <div className="cz-mail-field-head">
                   <span className="ui-field__label">登录密码</span>
@@ -1034,6 +1058,17 @@ export function MailAccounts({ client, withUnlock, accounts, presets, startAddin
                   }
                   value={draft.recoveryCodes}
                   onChange={(e) => set('recoveryCodes', e.target.value)}
+                />
+              </div>
+
+              <div className="ui-field">
+                <span className="ui-field__label">浏览器身份</span>
+                <BrowserProfilePicker
+                  value={draft.profile}
+                  onChange={(v) => set('profile', v || 'default')}
+                  profiles={browserProfiles}
+                  onCreateProfile={createProfile}
+                  suggestedName={[draft.preset !== 'custom' ? draft.preset : 'mail', draft.label.trim() || draft.email.split('@')[0]].filter(Boolean).join('-')}
                 />
               </div>
 

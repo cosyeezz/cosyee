@@ -303,6 +303,8 @@
 }
 .cz-vault-form__inline { display: flex; align-items: center; gap: var(--sp-2); min-width: 0; }
 .cz-vault-form__inline > :first-child { flex: 1 1 auto; min-width: 0; }
+.cz-vault-form__warn { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); font-size: var(--fs-xs); color: var(--warn); }
+.cz-vault-detail__state { display: inline-flex; align-items: center; gap: var(--sp-1); font-size: var(--fs-xs); color: var(--text-2); }
 .cz-vault-form__add { justify-self: start; align-self: flex-start; margin-right: auto; }
 .cz-vault-draft__secret-hint { margin-left: var(--sp-2); font-size: var(--fs-xs); color: var(--text-3); letter-spacing: 0; }
 .cz-vault-unlock { display: flex; flex-direction: column; gap: var(--sp-3); }

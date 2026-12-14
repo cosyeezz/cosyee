@@ -68,7 +68,7 @@ export interface MailClient {
   /** 读取保持登录条目列表 */
   keepLoginList(profile?: string): Promise<{ items: KeepLoginItem[] }>;
   /** 在内置浏览器中打开登录页 */
-  openLoginPage(url: string): Promise<void>;
+  openLoginPage(url: string, profile?: string): Promise<void>;
   /** 订阅服务端推送（mail.synced / browser.login.changed 等）；返回取消函数 */
   subscribe(l: (m: ServerMsg) => void): () => void;
 }
@@ -101,8 +101,8 @@ export const defaultClient: MailClient = {
   twoFaEntries: () =>
     api.twoFaData().then((d) => d.entries.map((e) => ({ id: e.id, issuer: e.issuer, account: e.account }))),
   keepLoginList: (profile) => api.keepLoginList(profile),
-  openLoginPage: async (url) => {
-    if (!openInPanel(url)) await api.browserOpen('default', url);
+  openLoginPage: async (url, profile) => {
+    if (!openInPanel(url, profile)) await api.browserOpen(profile || 'default', url);
   },
   subscribe: (l) => socket.on(l),
 };

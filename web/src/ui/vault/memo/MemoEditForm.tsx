@@ -1,9 +1,12 @@
 // 条目编辑表单：编辑已有条目与「整理预览」共用。🔒 值只在这里输入，不回显明文。
 import { useMemo, useState, type KeyboardEvent } from 'react';
+import type { BrowserProfileStatus, KeepLoginItem } from '@cosyee/shared';
+import { BrowserProfilePicker } from '../../browser/useBrowserProfiles';
 import { Button, Chip, IconButton, TextField } from '../../kit';
 import { Icon } from '../../icons/Icon';
 import { MdEditor } from '../../mdEditor/MdEditor';
-import type { VaultDraft, VaultTypeView } from '../../../core/vault/memoTypes';
+import type { VaultDraft, VaultItemView, VaultTypeView } from '../../../core/vault/memoTypes';
+import { itemHost } from './MemoRow';
 
 export interface MemoFormValues {
   title: string;
@@ -32,9 +35,24 @@ export interface MemoEditFormProps {
   onSubmit: (values: MemoFormValues) => void;
   onCancel: () => void;
   storageKey: string;
+  editingId?: string;
+  existingItems?: readonly VaultItemView[];
+  keepLoginItems?: readonly KeepLoginItem[];
+  browserProfiles?: readonly BrowserProfileStatus[];
+  onCreateProfile?: (name: string) => Promise<BrowserProfileStatus>;
 }
 
 const SELECTABLE = (t: VaultTypeView) => t.key !== 'otp';
+
+function extractHost(raw?: string): string {
+  const s = raw?.trim();
+  if (!s) return '';
+  try {
+    return new URL(/^[a-z]+:\/\//i.test(s) ? s : `https://${s}`).hostname.replace(/^www\./, '').toLowerCase();
+  } catch {
+    return '';
+  }
+}
 
 function stringParams(params: Record<string, unknown>): Record<string, string> {
   const out: Record<string, string> = {};
@@ -57,6 +75,11 @@ export function MemoEditForm({
   onSubmit,
   onCancel,
   storageKey,
+  editingId,
+  existingItems = [],
+  keepLoginItems = [],
+  browserProfiles = [],
+  onCreateProfile,
 }: MemoEditFormProps) {
   const [title, setTitle] = useState(initial.title);
   const [tags, setTags] = useState<string[]>(initial.tags);
@@ -66,6 +89,51 @@ export function MemoEditForm({
   const [params, setParams] = useState<Record<string, string>>(() => stringParams(initial.params));
   const [secrets, setSecrets] = useState<Record<string, string>>({});
   const [extras, setExtras] = useState<{ name: string; value: string }[]>([]);
+  const [creatingDedicated, setCreatingDedicated] = useState(false);
+
+  const curHost = useMemo(() => extractHost(params['login.url']), [params]);
+  const curProfile = (params['login.profile'] ?? '').trim();
+  const curUser = (params['login.username'] ?? '').trim();
+
+  const suggestedProfileName = useMemo(() => {
+    const site = curHost ? curHost.split('.')[0] : '';
+    const who = curUser.split('@')[0] || title.trim() || '新账号';
+    return [site, who].filter(Boolean).join('-').slice(0, 32);
+  }, [curHost, curUser, title]);
+
+  const conflictOwner = useMemo(() => {
+    if (!selTypes.includes('login') || !curHost || !curProfile) return null;
+    for (const it of existingItems) {
+      if (it.id === editingId || !it.types.includes('login')) continue;
+      if (itemHost(it).toLowerCase() !== curHost) continue;
+      const otherProfile = (typeof it.params['login.profile'] === 'string' && it.params['login.profile'].trim()) || 'default';
+      if (otherProfile === curProfile) {
+        const u = typeof it.params['login.username'] === 'string' ? it.params['login.username'].trim() : '';
+        return it.title?.trim() || u || curHost;
+      }
+    }
+    for (const k of keepLoginItems) {
+      if (k.source === 'social' || (editingId && k.vaultItemId === editingId)) continue;
+      if (k.profile !== curProfile) continue;
+      if (k.expectHost.replace(/^www\./, '').toLowerCase() !== curHost) continue;
+      if (curUser && k.account && k.account.toLowerCase() === curUser.toLowerCase()) continue;
+      return k.account || k.name || curHost;
+    }
+    return null;
+  }, [selTypes, curHost, curProfile, curUser, existingItems, editingId, keepLoginItems]);
+
+  const createDedicatedProfile = async () => {
+    if (!onCreateProfile || creatingDedicated) return;
+    setCreatingDedicated(true);
+    try {
+      const created = await onCreateProfile(suggestedProfileName || '独立身份');
+      setParams((prev) => ({ ...prev, 'login.profile': created.id }));
+    } catch {
+      /* 错误可由外层或选择器重试处理 */
+    } finally {
+      setCreatingDedicated(false);
+    }
+  };
 
   const slotByKey = useMemo(() => new Map(secretSlots.filter((s) => s.key).map((s) => [s.key!, s])), [secretSlots]);
   const namedSlots = secretSlots.filter((s) => !s.key && s.name);
@@ -160,12 +228,49 @@ export function MemoEditForm({
         </div>
       </div>
 
-      {typeDefs.flatMap((t) =>
-        t.params
+      {typeDefs.flatMap((t) => {
+        const paramList = t.key === 'login' && !t.params.some((p) => p.key === 'profile')
+          ? [...t.params, { key: 'profile', label: '浏览器身份', kind: 'text' as const, sensitive: false }]
+          : t.params;
+        return paramList
           .filter((p) => p.kind !== 'otp-seed')
           .map((p) => {
             const key = `${t.key}.${p.key}`;
             const id = `vault-form-${key}`;
+            if (key === 'login.profile') {
+              return (
+                <div className="cz-vault-form__row" key={key}>
+                  <span className="cz-vault-form__label">{p.label}</span>
+                  <BrowserProfilePicker
+                    allowEmpty
+                    ariaLabel={p.label}
+                    value={params[key] ?? ''}
+                    onChange={(v) => setParams({ ...params, [key]: v })}
+                    profiles={browserProfiles}
+                    onCreateProfile={onCreateProfile}
+                    suggestedName={suggestedProfileName}
+                    disabled={busy}
+                  />
+                  {conflictOwner && (
+                    <div className="cz-vault-form__warn" role="status">
+                      <span>同站点的「{conflictOwner}」也在该身份下，共用会互相顶号。</span>
+                      {onCreateProfile && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="neutral"
+                          loading={creatingDedicated}
+                          disabled={busy || creatingDedicated}
+                          onClick={() => void createDedicatedProfile()}
+                        >
+                          一键新建专属身份
+                        </Button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            }
             if (p.sensitive) {
               const slot = slotByKey.get(key);
               if (slot) {
@@ -210,8 +315,8 @@ export function MemoEditForm({
                 />
               </div>
             );
-          }),
-      )}
+          });
+      })}
 
       {namedSlots.map((s) => (
         <div className="cz-vault-form__row" key={s.placeholder}>

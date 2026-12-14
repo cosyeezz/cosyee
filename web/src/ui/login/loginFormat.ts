@@ -1,5 +1,5 @@
 // 「登录态」面板的纯函数：状态、剩余时间、下次刷新原因、排序。与渲染无关，便于单测。
-import type { KeepLoginItem } from '@cosyee/shared';
+import type { KeepLoginItem, SocialPlatform } from '@cosyee/shared';
 import type { StatusDotTone } from '../kit';
 
 const MIN = 60_000;
@@ -11,7 +11,28 @@ export const RENEW_LEAD_MS = 10 * MIN;
 /** 24 小时内到期算「即将到期」 */
 export const SOON_MS = DAY;
 
-export type LoginStatusKey = 'paused' | 'logged_out' | 'risk' | 'soon' | 'ok' | 'error' | 'unchecked';
+export type LoginStatusKey = 'paused' | 'not_logged_in' | 'cooldown' | 'logged_out' | 'risk' | 'soon' | 'ok' | 'error' | 'unchecked';
+
+/** 社交站点展示顺序（与服务端 SOCIAL_SITES 一致）与色块：低彩度同明度，只换色相 */
+export const SOCIAL_TILE: Record<SocialPlatform, { mark: string; hue: number }> = {
+  bilibili: { mark: 'B', hue: 230 },
+  douyin: { mark: '抖', hue: 330 },
+  xiaohongshu: { mark: '红', hue: 20 },
+  youtube: { mark: 'Y', hue: 30 },
+  tiktok: { mark: 'T', hue: 190 },
+  x: { mark: 'X', hue: 260 },
+  linuxdo: { mark: 'L', hue: 75 },
+  'wechat-mp': { mark: '公', hue: 150 },
+};
+const SOCIAL_ORDER = Object.keys(SOCIAL_TILE) as SocialPlatform[];
+
+export const isSocial = (item: KeepLoginItem) => item.source === 'social';
+/** 社交站点当前没登录（读不到登录态时不算） */
+export const notLoggedIn = (item: KeepLoginItem) => isSocial(item) && item.socialLoggedIn === false;
+/** 社交站点冷却截止时间；没在冷却为 null */
+export function cooldownOf(item: KeepLoginItem, now: number): number | null {
+  return item.cooldownUntil && item.cooldownUntil > now ? item.cooldownUntil : null;
+}
 
 export interface LoginStatus {
   key: LoginStatusKey;
@@ -33,6 +54,8 @@ export function expiresAt(item: KeepLoginItem): number | null {
 
 export function loginStatus(item: KeepLoginItem, now: number): LoginStatus {
   if (!item.enabled) return { key: 'paused', label: '已暂停', tone: 'muted' };
+  if (notLoggedIn(item)) return { key: 'not_logged_in', label: '未登录', tone: 'muted' };
+  if (cooldownOf(item, now)) return { key: 'cooldown', label: '冷却中', tone: 'warn' };
   if (item.lastResult === 'logged_out') return { key: 'logged_out', label: '需登录', tone: 'danger' };
   if (item.lastResult === 'risk' || (item.backoffUntil && item.backoffUntil > now)) return { key: 'risk', label: '风控退避', tone: 'warn' };
   const exp = expiresAt(item);
@@ -65,6 +88,7 @@ export function formatLeft(ms: number): string {
 
 /** 列表行和数字卡上的剩余时间文字 */
 export function leftText(item: KeepLoginItem, now: number): string {
+  if (notLoggedIn(item)) return '—';
   const exp = expiresAt(item);
   if (exp != null) return formatLeft(exp - now);
   if (item.expiryKind === 'session') return '会话型';
@@ -73,7 +97,7 @@ export function leftText(item: KeepLoginItem, now: number): string {
 
 /** 剩余时间的语气：已过期 danger、24 小时内 warn，其余不着色 */
 export function leftTone(item: KeepLoginItem, now: number): StatusDotTone | 'plain' {
-  if (!item.enabled) return 'muted';
+  if (!item.enabled || notLoggedIn(item)) return 'muted';
   const exp = expiresAt(item);
   if (exp == null) return 'muted';
   if (exp <= now) return 'danger';
@@ -84,6 +108,9 @@ export function leftTone(item: KeepLoginItem, now: number): StatusDotTone | 'pla
 /** 列表行副标题：特殊状态写原因，否则写多久后刷新 */
 export function listSub(item: KeepLoginItem, now: number, until: (ts: number) => string): string {
   const nx = nextInfo(item, now);
+  if (notLoggedIn(item)) return '登录后自动续期';
+  const cd = cooldownOf(item, now);
+  if (item.enabled && cd) return `站点冷却，${until(cd)}恢复`;
   if (!item.enabled || item.deferredSince || nx.at == null) return nx.reason;
   if (item.backoffUntil && item.backoffUntil > now) return `风控退避，${until(item.backoffUntil)}再试`;
   return `${until(nx.at)}刷新`;
@@ -101,6 +128,9 @@ export interface NextInfo {
 export function nextInfo(item: KeepLoginItem, now: number): NextInfo {
   const at = item.nextDueAt ?? null;
   if (!item.enabled) return { at: null, reason: '已暂停' };
+  if (notLoggedIn(item)) return { at: null, reason: '没登录，不访问站点' };
+  const cd = cooldownOf(item, now);
+  if (cd) return { at: Math.max(cd, at ?? 0), reason: '站点冷却中，期间不访问' };
   if (item.deferredSince) return { at, reason: '等你停手后续期' };
   if (item.backoffUntil && item.backoffUntil > now) return { at: item.backoffUntil, reason: '风控退避中' };
   if (at == null) return { at: null, reason: '待排期' };
@@ -130,7 +160,7 @@ export function lastInfo(item: KeepLoginItem): LastInfo {
   return { at, text: '登录正常', tone: 'ok' };
 }
 
-const RANK: Record<LoginStatusKey, number> = { logged_out: 0, risk: 1, soon: 2, error: 3, unchecked: 4, ok: 5, paused: 6 };
+const RANK: Record<LoginStatusKey, number> = { logged_out: 0, risk: 1, cooldown: 1, soon: 2, error: 3, unchecked: 4, ok: 5, not_logged_in: 6, paused: 7 };
 
 /** 需登录 > 风控 > 剩余时间升序；暂停的沉底 */
 export function sortItems(items: KeepLoginItem[], now: number): KeepLoginItem[] {
@@ -145,6 +175,18 @@ export function sortItems(items: KeepLoginItem[], now: number): KeepLoginItem[] 
   });
 }
 
+/** 列表分组：社交站点按固定顺序，其余账号按状态排序 */
+export function groupItems(items: KeepLoginItem[], now: number): { social: KeepLoginItem[]; accounts: KeepLoginItem[] } {
+  const rank = (i: KeepLoginItem) => {
+    const r = i.platform ? SOCIAL_ORDER.indexOf(i.platform) : -1;
+    return r < 0 ? SOCIAL_ORDER.length : r;
+  };
+  return {
+    social: items.filter(isSocial).sort((a, b) => rank(a) - rank(b)),
+    accounts: sortItems(items.filter((i) => !isSocial(i)), now),
+  };
+}
+
 export interface Summary { ok: number; loggedOut: number; soon: number; risk: number }
 
 export function summarize(items: KeepLoginItem[], now: number): Summary {
@@ -154,7 +196,7 @@ export function summarize(items: KeepLoginItem[], now: number): Summary {
     if (k === 'ok') s.ok += 1;
     else if (k === 'logged_out') s.loggedOut += 1;
     else if (k === 'soon') s.soon += 1;
-    else if (k === 'risk') s.risk += 1;
+    else if (k === 'risk' || k === 'cooldown') s.risk += 1;
   }
   return s;
 }

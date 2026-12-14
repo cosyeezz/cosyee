@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { KeepLoginItem } from '@cosyee/shared';
-import { activeCookie, displayName, formatLeft, lastInfo, leftTone, listSub, loginStatus, nextInfo, sortItems, summarize } from './loginFormat';
+import { activeCookie, displayName, formatLeft, groupItems, lastInfo, leftText, leftTone, listSub, loginStatus, nextInfo, sortItems, summarize } from './loginFormat';
 
 const NOW = 1_800_000_000_000;
 const M = 60_000;
@@ -94,5 +94,40 @@ describe('loginFormat', () => {
     expect(activeCookie(item({ detectedCookie: 'SID', loginCookie: 'X' }))).toEqual({ name: 'X', pinned: true });
     expect(activeCookie(item({ detectedCookie: 'SID' }))).toEqual({ name: 'SID', pinned: false });
     expect(activeCookie(item())).toBeNull();
+  });
+
+  describe('社交站点固定条目', () => {
+    const soc = (platform: NonNullable<KeepLoginItem['platform']>, p: Partial<KeepLoginItem> = {}) =>
+      item({ id: 'social_' + platform, source: 'social', platform, name: platform, siteLabel: platform, ...p });
+    const until = (ts: number) => `${Math.round((ts - NOW) / M)} 分钟后`;
+
+    it('分组：社交站点按固定顺序在前，其余账号照旧按状态排序', () => {
+      const g = groupItems([
+        item({ id: 'ok', lastResult: 'ok' }), soc('x'), soc('bilibili'), item({ id: 'bad', lastResult: 'logged_out' }), soc('douyin'),
+      ], NOW);
+      expect(g.social.map((i) => i.id)).toEqual(['social_bilibili', 'social_douyin', 'social_x']);
+      expect(g.accounts.map((i) => i.id)).toEqual(['bad', 'ok']);
+    });
+
+    it('未登录：灰色「未登录」，不排期、不算需登录', () => {
+      const it0 = soc('bilibili', { socialLoggedIn: false, lastResult: 'logged_out', nextDueAt: NOW + H });
+      expect(loginStatus(it0, NOW)).toMatchObject({ key: 'not_logged_in', label: '未登录', tone: 'muted' });
+      expect(nextInfo(it0, NOW)).toEqual({ at: null, reason: '没登录，不访问站点' });
+      expect(listSub(it0, NOW, until)).toBe('登录后自动续期');
+      expect(leftText(it0, NOW)).toBe('—');
+      expect(leftTone(it0, NOW)).toBe('muted');
+      expect(summarize([it0], NOW)).toEqual({ ok: 0, loggedOut: 0, soon: 0, risk: 0 });
+      // 读不到登录态（null）时按普通条目显示
+      expect(loginStatus(soc('bilibili', { socialLoggedIn: null, lastResult: 'ok' }), NOW).key).toBe('ok');
+    });
+
+    it('冷却中：「冷却中」并排到冷却结束，计入风控数；过期的冷却不算', () => {
+      const it0 = soc('douyin', { socialLoggedIn: true, lastResult: 'ok', cooldownUntil: NOW + 30 * M, nextDueAt: NOW + 5 * M });
+      expect(loginStatus(it0, NOW)).toMatchObject({ key: 'cooldown', label: '冷却中', tone: 'warn' });
+      expect(nextInfo(it0, NOW).at).toBe(NOW + 30 * M);
+      expect(listSub(it0, NOW, until)).toBe('站点冷却，30 分钟后恢复');
+      expect(summarize([it0], NOW).risk).toBe(1);
+      expect(loginStatus({ ...it0, cooldownUntil: NOW - M }, NOW).key).toBe('ok');
+    });
   });
 });

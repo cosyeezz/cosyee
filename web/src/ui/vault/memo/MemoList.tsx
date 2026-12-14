@@ -119,6 +119,7 @@ export function MemoList({ data, closeDrawer }: { data: MemoData; closeDrawer: (
                 withUnlock={withUnlock}
                 onUsed={() => record(it.id)}
                 onTogglePin={() => void togglePin(it)}
+                profileLabel={data.profileLabel}
               />
             ))}
           </ul>

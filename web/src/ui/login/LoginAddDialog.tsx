@@ -1,21 +1,46 @@
-import { useState } from 'react';
-import type { KeepLoginInput } from '@cosyee/shared';
+import { useMemo, useState } from 'react';
+import type { BrowserProfileStatus, KeepLoginInput } from '@cosyee/shared';
+import { BrowserProfilePicker } from '../browser/useBrowserProfiles';
 import { Button, Dialog, TextField } from '../kit';
 import { errText } from './loginClient';
 
-export function LoginAddDialog({ onSubmit, onClose }: { onSubmit: (input: KeepLoginInput) => Promise<void>; onClose: () => void }) {
+export function LoginAddDialog({
+  defaultProfile = 'default',
+  profiles = [],
+  onCreateProfile,
+  onSubmit,
+  onClose,
+}: {
+  defaultProfile?: string;
+  profiles?: readonly BrowserProfileStatus[];
+  onCreateProfile?: (name: string) => Promise<BrowserProfileStatus>;
+  onSubmit: (input: KeepLoginInput) => Promise<void>;
+  onClose: () => void;
+}) {
   const [url, setUrl] = useState('');
   const [account, setAccount] = useState('');
   const [name, setName] = useState('');
+  const [profile, setProfile] = useState(defaultProfile);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const valid = /^https?:\/\/\S+$/i.test(url.trim());
+  const suggestedName = useMemo(() => {
+    let host = '';
+    try { host = new URL(url.trim()).hostname.replace(/^www\./, '').split('.')[0] ?? ''; } catch { /* ignore */ }
+    const tag = name.trim() || account.trim().split('@')[0] || '';
+    return [host, tag].filter(Boolean).join('-');
+  }, [url, account, name]);
   const submit = async () => {
     if (!valid || busy) return;
     setBusy(true);
     setErr(null);
     try {
-      await onSubmit({ url: url.trim(), account: account.trim() || undefined, name: name.trim() || undefined });
+      await onSubmit({
+        url: url.trim(),
+        profile: profile || defaultProfile,
+        account: account.trim() || undefined,
+        name: name.trim() || undefined,
+      });
     } catch (e) {
       setErr(errText(e));
       setBusy(false);
@@ -51,6 +76,17 @@ export function LoginAddDialog({ onSubmit, onClose }: { onSubmit: (input: KeepLo
           <span className="cz-login-form__label">名称（可选）</span>
           <TextField value={name} onChange={(e) => setName(e.target.value)} placeholder="默认用站点名" />
         </label>
+        <div className="ui-field cz-login-form__field">
+          <span className="cz-login-form__label">浏览器身份</span>
+          <BrowserProfilePicker
+            value={profile}
+            onChange={setProfile}
+            profiles={profiles}
+            onCreateProfile={onCreateProfile}
+            suggestedName={suggestedName}
+          />
+          <span className="cz-login-form__hint">同一网站登录多个账号时，为每个账号选择不同的浏览器身份即可隔离 Cookie。</span>
+        </div>
         <button type="submit" hidden />
       </form>
     </Dialog>

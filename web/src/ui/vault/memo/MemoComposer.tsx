@@ -2,8 +2,9 @@
 import { useRef, useState } from 'react';
 import { Button } from '../../kit';
 import { Icon } from '../../icons/Icon';
+import type { BrowserProfileStatus, KeepLoginItem } from '@cosyee/shared';
 import type { VaultMemoClient } from '../../../core/vault/memoClient';
-import type { VaultDraft, VaultItemPatch, VaultTypeView } from '../../../core/vault/memoTypes';
+import type { VaultDraft, VaultItemPatch, VaultItemView, VaultTypeView } from '../../../core/vault/memoTypes';
 import { MemoEditForm, type MemoFormValues } from './MemoEditForm';
 
 /** 单张照片上限（原图） */
@@ -21,6 +22,10 @@ export interface MemoComposerProps {
   onCancel: () => void;
   /** 仅调试/截图：预填原文 */
   initialText?: string;
+  existingItems?: readonly VaultItemView[];
+  keepLoginItems?: readonly KeepLoginItem[];
+  browserProfiles?: readonly BrowserProfileStatus[];
+  onCreateProfile?: (name: string) => Promise<BrowserProfileStatus>;
 }
 
 type Photo = { name: string; mimeType: string; data: string; url: string; file: File };
@@ -51,6 +56,10 @@ export function MemoComposer({
   onDone,
   onCancel,
   initialText = '',
+  existingItems,
+  keepLoginItems,
+  browserProfiles,
+  onCreateProfile,
 }: MemoComposerProps) {
   const [text, setText] = useState(initialText);
   const [photo, setPhoto] = useState<Photo | null>(null);
@@ -167,6 +176,10 @@ export function MemoComposer({
           error={error}
           submitLabel="保存"
           storageKey="vault-memo-draft"
+          existingItems={existingItems}
+          keepLoginItems={keepLoginItems}
+          browserProfiles={browserProfiles}
+          onCreateProfile={onCreateProfile}
           onSubmit={(v) => void commit(v)}
           onCancel={() => setDraft(null)}
         />

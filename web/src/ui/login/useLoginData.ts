@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { KeepLoginItem } from '@cosyee/shared';
+import { useBrowserProfiles } from '../browser/useBrowserProfiles';
 import type { HubTabContext } from '../vault/hub/VaultHub';
 import { errText, type LoginClient } from './loginClient';
-import { sortItems } from './loginFormat';
+import { groupItems } from './loginFormat';
 
 type Context = Pick<HubTabContext, 'target' | 'consumeTarget'> & {
   gate: Pick<HubTabContext['gate'], 'locked' | 'generation'>;
@@ -19,6 +20,8 @@ export function useLoginData(client: LoginClient, { gate: { locked, generation }
   const active = useRef(false);
   const request = useRef(0);
   const handled = useRef<number>();
+
+  const browser = useBrowserProfiles(!locked);
 
   const load = useCallback(() => {
     if (!active.current) return;
@@ -68,11 +71,26 @@ export function useLoginData(client: LoginClient, { gate: { locked, generation }
     consumeTarget(target.seq);
   }, [locked, items, target, consumeTarget, locate]);
 
-  const profiles = useMemo(() => [...new Set(items?.map(i => i.profile))].sort((a, b) =>
-    a === 'default' ? -1 : b === 'default' ? 1 : a.localeCompare(b)), [items]);
-  const curProfile = profiles.includes(profile) ? profile : profiles[0] ?? 'default';
-  const accounts = useMemo(() => sortItems((items ?? []).filter(i => i.profile === curProfile), Date.now()), [items, curProfile]);
-  const selected = items?.find(i => i.profile === curProfile && i.id === selId) ?? accounts[0];
+  const createProfile = useCallback(async (name: string) => {
+    const created = await browser.createProfile(name);
+    load();
+    return created;
+  }, [browser, load]);
 
-  return { items, err, load, stamp, profiles, curProfile, setProfile, accounts, selected, setSelId, locate, revision, now };
+  const profiles = useMemo(() => {
+    if (locked) return [];
+    const set = new Set<string>(items?.map(i => i.profile) ?? []);
+    if (browser.loaded) {
+      for (const p of browser.profiles) if (p.id.trim()) set.add(p.id.trim());
+    }
+    return [...set].sort((a, b) => (a === 'default' ? -1 : b === 'default' ? 1 : a.localeCompare(b)));
+  }, [locked, browser.loaded, browser.profiles, items]);
+  const curProfile = profiles.includes(profile) ? profile : profiles[0] ?? 'default';
+  const groups = useMemo(() => groupItems((items ?? []).filter(i => i.profile === curProfile), Date.now()), [items, curProfile]);
+  const selected = items?.find(i => i.profile === curProfile && i.id === selId) ?? groups.social[0] ?? groups.accounts[0];
+
+  return {
+    items, err, load, stamp, profiles, curProfile, setProfile, groups, selected, setSelId, locate, revision, now,
+    browserProfiles: browser.profiles, profileLabel: browser.profileLabel, createProfile,
+  };
 }
