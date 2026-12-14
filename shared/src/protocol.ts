@@ -2830,6 +2830,7 @@ export interface TtsPrepared {
  * exact 为选中原文，prefix / suffix 为其前后约 32 字，用于在同一回答里重复出现时找准位置。
  */
 export interface ReplySource {
+  toolUseId?: string;
   msgId: string;
   exact: string;
   prefix?: string;

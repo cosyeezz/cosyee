@@ -242,6 +242,7 @@ describe('PromptBar 意图确认与计划审批操作条', () => {
     const onLocate = vi.fn();
     const p = intent();
     const m = mountBar(p, { onPauseToggle, onLocate, more: 2 });
+    expect(m.host.querySelector('.cz-prompt-bar__kind')?.textContent).toBe('意图确认');
     expect(m.host.querySelector('[aria-label="意图确认操作"]')).toBeTruthy();
     expect(m.host.querySelector('.cz-prompt-bar__track')).toBeTruthy();
     expect(m.host.querySelector('.cz-prompt-bar__time')?.textContent).toMatch(/4[12] 秒后自动确认/);
@@ -339,6 +340,12 @@ describe('PromptBar 意图确认与计划审批操作条', () => {
   });
 
   it('打字不再触发 intent/plan 的自动 hold，compact 仍随打字暂停', () => {
+    for (const kind of ['intent', 'plan'] as const) {
+      expect(wantPromptAutoHold(kind, true, true, false)).toBe(true);
+      expect(wantPromptAutoHold(kind, true, false, true)).toBe(true);
+      expect(wantPromptAutoHold(kind, true, false, false, true)).toBe(true);
+      expect(wantPromptAutoHold(kind, true, false, false, false)).toBe(false);
+    }
     expect(wantPromptAutoHold('intent', false, false)).toBe(false);
     expect(wantPromptAutoHold('plan', false, false)).toBe(false);
     expect(wantPromptAutoHold('compact', false, false)).toBe(true);

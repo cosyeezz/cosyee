@@ -30,12 +30,14 @@ function sanitizeEntry(raw: unknown): TranslationEntry | null {
   if (!id || !msgId || !exact || !text) return null;
   if (!isTranslateLang(o.lang)) return null;
   const at = typeof o.at === 'number' && Number.isFinite(o.at) ? o.at : 0;
+  const toolUseId = str(o.toolUseId);
   const prefix = str(o.prefix);
   const suffix = str(o.suffix);
   const model = str(o.model);
   return {
     id: id.slice(0, 80),
     msgId,
+    ...(toolUseId ? { toolUseId } : {}),
     exact: exact.slice(0, TRANSLATE_SOURCE_MAX),
     ...(prefix ? { prefix: prefix.slice(0, CONTEXT_MAX) } : {}),
     ...(suffix ? { suffix: suffix.slice(0, CONTEXT_MAX) } : {}),
@@ -65,7 +67,7 @@ export function sanitizeTranslationMap(raw: unknown): TranslationMap {
 }
 
 const sameSource = (e: TranslationEntry, s: ReplySource): boolean =>
-  e.msgId === s.msgId && e.exact === s.exact && (e.prefix ?? '') === (s.prefix ?? '') && (e.suffix ?? '') === (s.suffix ?? '');
+  e.msgId === s.msgId && e.toolUseId === s.toolUseId && e.exact === s.exact && (e.prefix ?? '') === (s.prefix ?? '') && (e.suffix ?? '') === (s.suffix ?? '');
 
 export class TranslationStore {
   readonly dir: string;
@@ -136,7 +138,7 @@ export class TranslationStore {
   }
 
   /**
-   * 保存一条译文：同一 (msgId, exact, prefix, suffix) 已有条目则替换（沿用旧 id），否则新增；
+   * 保存一条译文：同一 (msgId, toolUseId, exact, prefix, suffix) 已有条目则替换（沿用旧 id），否则新增；
    * 超过 500 条时删最旧的。返回实际保存的条目。
    */
   upsert(sessionId: string, src: ReplySource, v: { lang: TranslateLang; text: string; model?: string; at?: number }): TranslationEntry {
@@ -147,6 +149,7 @@ export class TranslationStore {
     const entry: TranslationEntry = {
       id: old?.id ?? randomUUID(),
       msgId: src.msgId,
+      ...(src.toolUseId ? { toolUseId: src.toolUseId } : {}),
       exact: src.exact.slice(0, TRANSLATE_SOURCE_MAX),
       ...(src.prefix ? { prefix: src.prefix.slice(0, CONTEXT_MAX) } : {}),
       ...(src.suffix ? { suffix: src.suffix.slice(0, CONTEXT_MAX) } : {}),

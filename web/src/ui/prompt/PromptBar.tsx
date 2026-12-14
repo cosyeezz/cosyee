@@ -300,13 +300,15 @@ export function PromptBar({
   );
 }
 
-/** 倒计时是否应由前端自动发 hold（不含手动暂停）：compact 随打字暂停；intent / plan 不随打字暂停，只看卡内 hold。 */
+/** 倒计时是否应由前端自动发 hold（不含手动暂停）：compact 随打字暂停；intent / plan 不随打字暂停，卡内操作、引用和划词回复会暂停。 */
 export function wantPromptAutoHold(
   kind: PendingPrompt['kind'] | undefined,
   composerEmpty: boolean,
   cardHold: boolean,
+  hasQuotes = false,
+  selectionReplyOpen = false,
 ): boolean {
   if (kind === 'compact') return !composerEmpty;
-  if (kind === 'intent' || kind === 'plan') return cardHold;
+  if (kind === 'intent' || kind === 'plan') return cardHold || hasQuotes || selectionReplyOpen;
   return false;
 }

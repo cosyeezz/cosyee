@@ -10,7 +10,7 @@ import type { ReplyMap, ReplySource, Turn } from '@cosyee/shared';
 import type { QuoteReply } from '../../core/quote';
 import { motionOK, reducedMotion } from '../motion/reduced';
 import { scrollBehavior } from './motion';
-import { findAnswerForMsgId, findTurnByMsgId, locateReplyRange } from './replyAnchor';
+import { type AnswerCache, ANSWER_SELECTOR, REVEAL_PROMPT, findPromptBlock, findTurnItem, findAnswerForMsgId, findTurnByMsgId, locateReplyRange } from './replyAnchor';
 import './replyMarks.css';
 
 const HL_SENT = 'cz-reply-sent';
@@ -28,7 +28,7 @@ const HL_PRIORITY = {
 type HighlightName = keyof typeof HL_PRIORITY;
 
 const ANSWER_HIT_CLASS = 'cz-flow__answer--reply-hit';
-const INTERACTIVE_SKIP = 'a, button, code, pre';
+const INTERACTIVE_SKIP = 'a, button, code, pre, [data-cz-translation]';
 const LABEL_SENT = '已回复，点击查看回复';
 const LABEL_DRAFT = '回复草稿，点击编辑';
 
@@ -416,14 +416,14 @@ export const ReplyMarks = forwardRef<ReplyMarksHandle, ReplyMarksProps>(function
     }
   }, [contentRef]);
 
-  /** 命中检测：在 .cz-flow__answer 内按指针位置匹配最短的标记 Range */
+  /** 命中检测：在正文内按指针位置匹配最短的标记 Range */
   const hitTestMark = useCallback((x: number, y: number, target: EventTarget | null): ResolvedMark | null => {
     const col = contentRef.current;
     if (!col || !target) return null;
     const node = target as Node;
     const el = node.nodeType === Node.ELEMENT_NODE ? (node as Element) : node.parentElement;
     if (!el || el.closest(INTERACTIVE_SKIP)) return null;
-    const answer = el.closest<HTMLElement>('.cz-flow__answer');
+    const answer = el.closest<HTMLElement>(ANSWER_SELECTOR);
     if (!answer || !col.contains(answer)) return null;
 
     const candidates = resolvedRef.current.filter((m) => m.answer === answer);
@@ -447,23 +447,38 @@ export const ReplyMarks = forwardRef<ReplyMarksHandle, ReplyMarksProps>(function
     return best;
   }, [contentRef]);
 
+  const jump = useCallback((source: ReplySource) => {
+    const col = contentRef.current;
+    if (!col) return;
+    const answer = findAnswerForMsgId(col, latest.current.turns, source.msgId, source);
+    if (!answer) return;
+    const range = locateReplyRange(answer, source);
+    if (!range) {
+      answer.scrollIntoView?.({ block: 'center', behavior: scrollBehavior() });
+      return;
+    }
+    const node = range.startContainer;
+    const targetEl = node.nodeType === Node.ELEMENT_NODE ? (node as HTMLElement) : node.parentElement ?? answer;
+    targetEl.scrollIntoView?.({ block: 'center', behavior: scrollBehavior() });
+    flashRange(range);
+  }, [contentRef, flashRange]);
+
   useImperativeHandle(handleRef, () => ({
     jumpAndFlash(source: ReplySource) {
       const col = contentRef.current;
       if (!col) return;
-      const answer = findAnswerForMsgId(col, latest.current.turns, source.msgId);
-      if (!answer) return;
-      const range = locateReplyRange(answer, source);
-      if (!range) {
-        answer.scrollIntoView?.({ block: 'center', behavior: scrollBehavior() });
-        return;
+      const block = source.toolUseId && findPromptBlock(col, source.toolUseId);
+      const target = block || (source.toolUseId && findTurnItem(col, latest.current.turns, source.msgId)?.querySelector('.cz-flow__turn'));
+      if (target && (!block || block.classList.contains('is-folded') || !block.closest('.cz-flow__steps'))) {
+        target.dispatchEvent(new CustomEvent(REVEAL_PROMPT, { bubbles: true, detail: source.toolUseId }));
+        requestAnimationFrame(() => {
+          if (contentRef.current === col) jump(source);
+        });
+      } else {
+        jump(source);
       }
-      const node = range.startContainer;
-      const targetEl = node.nodeType === Node.ELEMENT_NODE ? (node as HTMLElement) : node.parentElement ?? answer;
-      targetEl.scrollIntoView?.({ block: 'center', behavior: scrollBehavior() });
-      flashRange(range);
     },
-  }), [contentRef, flashRange]);
+  }), [contentRef, jump]);
 
   /** 重新定位所有标记 Range 并同步 CSS.highlights 与 sr-only 按钮列表 */
   const recompute = useCallback(() => {
@@ -471,13 +486,8 @@ export const ReplyMarks = forwardRef<ReplyMarksHandle, ReplyMarksProps>(function
     if (!col) return;
 
     const { turns: curTurns, replies: curReplies, draftQuotes: curQuotes } = latest.current;
-    const answerCache = new Map<string, HTMLElement | null>();
-    const getAnswer = (msgId: string): HTMLElement | null => {
-      if (answerCache.has(msgId)) return answerCache.get(msgId)!;
-      const el = findAnswerForMsgId(col, curTurns, msgId);
-      answerCache.set(msgId, el);
-      return el;
-    };
+    const cache: AnswerCache = new Map();
+    const getAnswer = (source: ReplySource) => findAnswerForMsgId(col, curTurns, source.msgId, source, cache);
 
     const sentRanges: Range[] = [];
     const draftRanges: Range[] = [];
@@ -489,11 +499,11 @@ export const ReplyMarks = forwardRef<ReplyMarksHandle, ReplyMarksProps>(function
       for (const [replyMsgId, sources] of Object.entries(curReplies)) {
         if (!Array.isArray(sources)) continue;
         sources.forEach((src, i) => {
-          const answer = getAnswer(src.msgId);
+          const answer = getAnswer(src);
           if (!answer) return;
           const range = locateReplyRange(answer, src);
           if (!range) return;
-          const key = `sent:${replyMsgId}:${i}:${src.msgId}:${src.exact}`;
+          const key = `sent:${replyMsgId}:${i}:${src.msgId}:${src.toolUseId ?? ''}:${src.exact}`;
           sentRanges.push(range);
           nextRanges.set(key, range);
           nextResolved.push({
@@ -512,11 +522,11 @@ export const ReplyMarks = forwardRef<ReplyMarksHandle, ReplyMarksProps>(function
     if (curQuotes) {
       curQuotes.forEach((q, idx) => {
         if (!q.source || !q.quote.trim()) return;
-        const answer = getAnswer(q.source.msgId);
+        const answer = getAnswer(q.source);
         if (!answer) return;
         const range = locateReplyRange(answer, q.source);
         if (!range) return;
-        const key = `draft:${idx}:${q.source.msgId}:${q.source.exact}`;
+        const key = `draft:${idx}:${q.source.msgId}:${q.source.toolUseId ?? ''}:${q.source.exact}`;
         draftRanges.push(range);
         nextRanges.set(key, range);
         nextResolved.push({

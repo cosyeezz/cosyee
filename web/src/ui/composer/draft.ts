@@ -30,6 +30,7 @@ function parseSource(raw: unknown): ReplySource | undefined {
   if (typeof o.msgId !== 'string' || !o.msgId || typeof o.exact !== 'string' || !o.exact) return undefined;
   return {
     msgId: o.msgId,
+    ...(typeof o.toolUseId === 'string' && o.toolUseId && o.toolUseId.length <= 200 ? { toolUseId: o.toolUseId } : {}),
     exact: o.exact,
     ...(typeof o.prefix === 'string' && o.prefix ? { prefix: o.prefix } : {}),
     ...(typeof o.suffix === 'string' && o.suffix ? { suffix: o.suffix } : {}),

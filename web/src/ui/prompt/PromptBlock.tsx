@@ -88,7 +88,7 @@ export function PromptBlock({
       ref={setRefs}
       className={`cz-prompt-block${pending ? ' is-pending' : ''}${folded ? ' is-folded' : ''}`}
       style={{ '--beam-period': `${period.toFixed(1)}s` } as CSSProperties}
-      aria-label={isIntent ? '意图确认' : '执行计划'}
+      aria-label={isIntent ? '意图识别' : '执行计划'}
       data-prompt-block={kind}
       data-prompt-status={status}
       data-tool-use-id={toolUseId}
@@ -96,7 +96,7 @@ export function PromptBlock({
     >
       <span className={`cz-beam cz-prompt-block__beam${pending ? ' is-on' : ''}`} aria-hidden="true" />
       <button type="button" className="cz-prompt-block__head" onClick={onToggle} aria-expanded={!folded} disabled={!onToggle}>
-        <span className="cz-prompt-block__title">{isIntent ? '我的理解' : '执行计划'}</span>
+        <span className="cz-prompt-block__title">{isIntent ? '意图识别' : '执行计划'}</span>
         <Badge variant={label.variant} className="cz-prompt-block__badge">{label.text}</Badge>
         {onToggle && <Icon name={folded ? 'chevron-down' : 'chevron-up'} size={14} className="cz-prompt-block__chev" />}
       </button>

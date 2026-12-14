@@ -61,6 +61,7 @@ describe('findAnswerForMsgId', () => {
     const root = document.createElement('div');
     root.innerHTML = `
       <section class="cz-flow__item" data-turn-id="t1 t2">
+        <div data-prompt-block="intent" data-tool-use-id="tu"><div class="cz-prompt-block__md">卡片内容</div></div>
         <div class="cz-flow__answer"><p>答复内容</p></div>
       </section>
     `;
@@ -69,6 +70,9 @@ describe('findAnswerForMsgId', () => {
       { id: 't2', userId: 'u2', userText: 'q2', attachments: [], steps: [], statusText: '', answer: '答复内容', subagents: [], status: 'done', startedAt: 2 },
     ];
 
+    const source = { msgId: 'u1', exact: '卡片内容' };
+    expect(findAnswerForMsgId(root, turns, 'u1', source)?.textContent).toBe('卡片内容');
+    expect(findAnswerForMsgId(root, turns, 'u1', { ...source, toolUseId: 'missing' })?.textContent).toBe('卡片内容');
     expect(findAnswerForMsgId(root, turns, 'u2')?.textContent).toBe('答复内容');
     expect(findAnswerForMsgId(root, turns, 't2')?.textContent).toBe('答复内容');
     expect(findAnswerForMsgId(root, turns, 'missing')).toBeNull();

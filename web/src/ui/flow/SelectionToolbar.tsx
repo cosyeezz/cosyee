@@ -5,11 +5,9 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObje
 import { createPortal } from 'react-dom';
 import { Icon } from '../icons/Icon';
 import { copyText } from './Markdown';
-import { answerContext, inTranslationHost } from './replyAnchor';
+import { ANSWER_SELECTOR, answerContext, inTranslationHost } from './replyAnchor';
 import './selection.css';
 
-/** 只有助手答复的 Markdown 区域算数（不含用户气泡、展开区、输入框） */
-const ANSWER_SELECTOR = '.cz-flow__answer';
 const CONTEXT_LEN = 32;
 const GAP = 8;
 /** 触屏：系统选区手柄画在选区下方，浮条再往下让开 */
@@ -21,6 +19,7 @@ const TOUCH_SETTLE_MS = 350;
 /** 选区所在答复的原始定位信息（turnId 随后由上层按 turns 换算成 msgId） */
 export interface SelectionSource {
   turnId: string;
+  toolUseId?: string;
   exact: string;
   prefix?: string;
   suffix?: string;
@@ -56,6 +55,7 @@ function readAnchor(root: HTMLElement, selector: string, turnIdOf: (answer: Elem
   if (!answer || !root.contains(answer)) return null;
   // 选区碰到内嵌译文块（在译文里选，或跨过译文）不弹浮条
   if (inTranslationHost(range.startContainer) || inTranslationHost(range.endContainer)) return null;
+  if (Array.from(answer.querySelectorAll('[data-cz-translation]')).some((host) => range.intersectsNode(host))) return null;
   const text = sel.toString().replace(/\r\n?/g, '\n').trim();
   if (!text) return null;
   const turnId = turnIdOf(answer);
@@ -68,8 +68,11 @@ function readAnchor(root: HTMLElement, selector: string, turnIdOf: (answer: Elem
     } catch {
       /* 兜底忽略 */
     }
+    const toolUseId = answer.matches('[data-prompt-block] .cz-prompt-block__md')
+      ? answer.closest('[data-tool-use-id]')?.getAttribute('data-tool-use-id') : null;
     source = {
       turnId,
+      ...(toolUseId ? { toolUseId } : {}),
       exact: text,
       ...(prefix ? { prefix } : {}),
       ...(suffix ? { suffix } : {}),
@@ -88,6 +91,7 @@ export interface SelectionToolbarProps {
   /** 变化时关闭（切换会话） */
   resetKey?: string | null;
   /** 确认回复：quote 是选中的文字，reply 是弹层里输入的内容（可为空），source 是原文定位；不传则不显示「回复」（如子代理浮层） */
+  onReplyOpenChange?: (open: boolean) => void;
   onReply?: (quote: string, reply: string, source?: SelectionSource) => void;
   /** 翻译选中文字（不传则不显示「翻译」）；没有原文定位（source）时不显示 */
   onTranslate?: (source: SelectionSource) => void;
@@ -97,7 +101,7 @@ export interface SelectionToolbarProps {
   turnIdOf?: (answer: Element) => string;
 }
 
-export function SelectionToolbar({ scrollRef, resetKey, onReply, onTranslate, answerSelector = ANSWER_SELECTOR, turnIdOf = defaultTurnId }: SelectionToolbarProps) {
+export function SelectionToolbar({ scrollRef, resetKey, onReplyOpenChange, onReply, onTranslate, answerSelector = ANSWER_SELECTOR, turnIdOf = defaultTurnId }: SelectionToolbarProps) {
   const [st, setSt] = useState<State | null>(null);
   const stRef = useRef(st);
   stRef.current = st;
@@ -191,6 +195,11 @@ export function SelectionToolbar({ scrollRef, resetKey, onReply, onTranslate, an
 
   // 定位：优先放选区下方，放不下放上方；水平居中并夹在可见视口内（手机键盘弹出时按可见区域算）。直接改样式，避免多一次渲染
   const mode = st?.mode;
+  useLayoutEffect(() => {
+    if (mode !== 'reply') return;
+    onReplyOpenChange?.(true);
+    return () => onReplyOpenChange?.(false);
+  }, [mode, onReplyOpenChange]);
   const anchor = st?.anchor;
   useLayoutEffect(() => {
     const el = boxRef.current;

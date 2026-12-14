@@ -33,9 +33,9 @@ interface Pending {
   ctrl: AbortController;
 }
 
-/** 同一段原文（msgId + exact + 上下文）只对应一条译文 */
+/** 同一段原文（msgId + toolUseId + exact + 上下文）只对应一条译文 */
 export function translationKey(s: ReplySource): string {
-  return [s.msgId, s.exact, s.prefix ?? '', s.suffix ?? ''].join('\u0000');
+  return [s.msgId, s.toolUseId ?? '', s.exact, s.prefix ?? '', s.suffix ?? ''].join('\u0000');
 }
 
 function upsertEntry(map: TranslationMap, entry: TranslationEntry): TranslationMap {
@@ -146,7 +146,8 @@ export function useTranslations({ sessionId, cwd, saved, patchSaved }: UseTransl
     for (const list of Object.values(saved ?? {})) {
       for (const e of list) {
         const key = translationKey(e);
-        out.set(key, { key, source: { msgId: e.msgId, exact: e.exact, ...(e.prefix ? { prefix: e.prefix } : {}), ...(e.suffix ? { suffix: e.suffix } : {}) }, entry: e });
+        const { msgId, toolUseId, exact, prefix, suffix } = e;
+        out.set(key, { key, source: { msgId, toolUseId, exact, prefix, suffix }, entry: e });
       }
     }
     if (sessionId) {

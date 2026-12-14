@@ -22,6 +22,7 @@ export function sanitizeReplySources(raw: unknown): ReplySource[] {
       msgId: o.msgId,
       exact: o.exact.slice(0, REPLY_EXACT_MAX),
     };
+    if (typeof o.toolUseId === 'string' && o.toolUseId && o.toolUseId.length <= 200) src.toolUseId = o.toolUseId;
     if (typeof o.prefix === 'string' && o.prefix) src.prefix = o.prefix.slice(0, REPLY_CONTEXT_MAX);
     if (typeof o.suffix === 'string' && o.suffix) src.suffix = o.suffix.slice(0, REPLY_CONTEXT_MAX);
     out.push(src);

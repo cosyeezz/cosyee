@@ -1104,22 +1104,19 @@ export function MainApp() {
     setQuotes((prev) => (prev.length === 0 && restored.length === 0 ? prev : restored));
   }, []);
 
+  const resolveSelection = useCallback(({ turnId, ...source }: SelectionSource): ReplySource => {
+    const turns = viewTurnsRef.current;
+    const owner = source.toolUseId && turns.find((t) => t.steps.some((s) => s.kind === 'tool' && s.id === source.toolUseId));
+    const turn = owner || turns.find((t) => t.id === turnId);
+    return { ...source, msgId: turn?.userId || turn?.id || turnId };
+  }, []);
+
   const onReply = useCallback((q: string, reply: string, selSource?: SelectionSource) => {
     // 回复跟着它的引用走（不再拼进输入框，免得多段回复粘在一起、分不清对应哪段）；完全相同的引用不重复加
-    let source: ReplySource | undefined;
-    if (selSource?.turnId) {
-      const turn = viewTurnsRef.current.find((t) => t.id === selSource.turnId);
-      const msgId = turn?.userId || selSource.turnId;
-      source = {
-        msgId,
-        exact: selSource.exact,
-        ...(selSource.prefix ? { prefix: selSource.prefix } : {}),
-        ...(selSource.suffix ? { suffix: selSource.suffix } : {}),
-      };
-    }
+    const source = selSource?.turnId ? resolveSelection(selSource) : undefined;
     setQuotes((list) => addQuote(list, q, reply, source));
     composerRef.current?.appendText(''); // 只聚焦输入框，Enter 即可发送
-  }, []);
+  }, [resolveSelection]);
   const onCorrectDecision = useCallback((text: string) => {
     onReply(`纪要：${text}`, '');
   }, [onReply]);
@@ -1132,14 +1129,8 @@ export function MainApp() {
   const translations = useTranslations({ sessionId: view?.id ?? null, cwd: selCwd ?? undefined, saved: view?.translations, patchSaved: patchTranslations });
   const translateSelection = translations.translate;
   const onTranslate = useCallback((selSource: SelectionSource) => {
-    const turn = viewTurnsRef.current.find((t) => t.id === selSource.turnId);
-    translateSelection({
-      msgId: turn?.userId || selSource.turnId,
-      exact: selSource.exact,
-      ...(selSource.prefix ? { prefix: selSource.prefix } : {}),
-      ...(selSource.suffix ? { suffix: selSource.suffix } : {}),
-    });
-  }, [translateSelection]);
+    translateSelection(resolveSelection(selSource));
+  }, [translateSelection, resolveSelection]);
   const onRemoveQuote = useCallback((index: number) => setQuotes((list) => list.filter((_, i) => i !== index)), []);
   const onEditQuoteReply = useCallback(
     (index: number, reply: string) => setQuotes((list) => list.map((q, i) => (i === index ? { ...q, reply } : q))),
@@ -1898,15 +1889,16 @@ export function MainApp() {
   const reviewPlanId = view?.prompts?.[0]?.kind === 'plan' ? view.prompts[0].id : undefined;
   // 意图确认卡待处理（队首）时，主输入框发出的内容 = 对理解的纠正
   const intentId = view?.prompts?.[0]?.kind === 'intent' ? view.prompts[0].id : undefined;
-  // 倒计时暂停：compact 仍随输入框有字暂停；intent / plan 不再随打字暂停，只看卡内 hold（选账号 / 换账号执行中）
+  // 倒计时暂停：compact 仍随输入框有字暂停；intent / plan 不再随打字暂停，卡内操作、划词回复和未发送引用会暂停
   const [composerEmpty, setComposerEmpty] = useState(true);
+  const [selectionReplyOpen, setSelectionReplyOpen] = useState(false);
   const [promptCardHold, setPromptCardHold] = useState(false);
   const headPrompt = view?.prompts?.[0];
   const countdownId =
     headPrompt && (headPrompt.kind === 'intent' || headPrompt.kind === 'plan' || headPrompt.kind === 'compact') && headPrompt.seconds
       ? headPrompt.id
       : undefined;
-  const wantHold = wantPromptAutoHold(headPrompt?.kind, composerEmpty, promptCardHold);
+  const wantHold = wantPromptAutoHold(headPrompt?.kind, composerEmpty, promptCardHold, quotes.length > 0, selectionReplyOpen);
   const sentHold = useRef<{ id: string; hold: boolean } | null>(null);
   useEffect(() => {
     if (!sel || !countdownId || headPrompt?.kind === 'question') return;
@@ -3364,6 +3356,7 @@ export function MainApp() {
             key={view?.id ?? 'none'}
             turns={turns}
             meta={meta}
+            onReplyOpenChange={setSelectionReplyOpen}
             onReply={onReply}
             replies={view?.replies}
             onTranslate={onTranslate}

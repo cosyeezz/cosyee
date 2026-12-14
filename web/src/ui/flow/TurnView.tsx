@@ -14,6 +14,7 @@ import { Markdown } from './Markdown';
 import { NeuralIcon } from './NeuralIcon';
 import { PlanHandoffNote, turnPlanHandoffs } from './PlanHandoffNote';
 import { DoneIcon, ErrorIcon, OrbitIcon, StoppedIcon, WaitingIcon } from './StatusIcons';
+import { REVEAL_PROMPT } from './replyAnchor';
 import { StepView } from './Steps';
 import { useContext } from 'react';
 import { BrowserCardView } from './BrowserCard';
@@ -157,23 +158,36 @@ export const TurnView = memo(function TurnView({ turn, dividers = NO_DIVIDERS, o
     [pendingPrompts, promptSteps],
   );
   const [expanded, setExpanded] = useState(() => hasPendingPrompt);
-  const [forceOpenPromptId, setForceOpenPromptId] = useState<string | null>(null);
+  // 每次跳转产生新对象，允许手动折叠后再次跳到同一张卡。
+  const [reveal, setReveal] = useState<{ id: string } | null>(null);
   // 回合收起时，意图/计划块在原地展开（不展开整轮：整轮展开会插入全部步骤，贴底把视口带到最新执行点）
   const [openPrompts, setOpenPrompts] = useState<ReadonlySet<string>>(() => new Set());
   const togglePrompt = (id: string) => {
     const next = new Set(openPrompts);
     if (next.has(id)) {
       next.delete(id);
-      if (forceOpenPromptId === id) setForceOpenPromptId(null);
+      if (reveal?.id === id) setReveal(null);
     } else {
       next.add(id);
       // 之后再展开整轮时，这块在展开区里也保持展开
-      setForceOpenPromptId(id);
+      setReveal({ id });
     }
     setOpenPrompts(next);
   };
   const handoffs = useMemo(() => turnPlanHandoffs(turn, planHandoffs), [turn, planHandoffs]);
   const rootRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const root = rootRef.current;
+    if (!root || !promptSteps.length) return;
+    const revealPrompt = (event: Event) => {
+      const id = (event as CustomEvent<string>).detail;
+      if (!promptSteps.some((step) => step.id === id)) return;
+      setExpanded(true);
+      setReveal({ id });
+    };
+    root.addEventListener(REVEAL_PROMPT, revealPrompt);
+    return () => root.removeEventListener(REVEAL_PROMPT, revealPrompt);
+  }, [promptSteps]);
   const rowRef = useRef<HTMLElement>(null);
   const active = isTurnActive(turn);
   const expandable = turn.steps.length > 0;
@@ -222,7 +236,7 @@ export const TurnView = memo(function TurnView({ turn, dividers = NO_DIVIDERS, o
           {turn.steps.map((s, i) => (
             <Fragment key={s.kind === 'tool' ? s.id : i}>
               {dividers.map((d) => (d.at === i ? <FlowDivider key={d.item.key} item={d.item} /> : null))}
-              <StepView step={s} turnActive={active} isLastTurn={isLast} forceOpenPromptId={forceOpenPromptId} />
+              <StepView step={s} turnActive={active} isLastTurn={isLast} reveal={s.kind === 'tool' && reveal?.id === s.id ? reveal : null} />
             </Fragment>
           ))}
           {dividers.map((d) => (d.at >= turn.steps.length ? <FlowDivider key={d.item.key} item={d.item} /> : null))}

@@ -3,7 +3,7 @@
 - 历史分页、子代理计数 → history-paging.md
 - /activity 汇总 → activity.md
 - 系统提示词 → system-prompt.md
-- 选中翻译、待命进程预热 → translate.md
+- 选中翻译、确认卡划词、待命进程预热 → translate.md
 - 接续会话、回收站与幽灵会话清理 → origin-nest.md
 - 闲置预压缩看门狗 → idle-compact.md
 - 输入框草稿 → composer-draft.md

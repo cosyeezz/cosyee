@@ -54,7 +54,7 @@ export function addQuote(
   const q = normalizeQuote(quote);
   const r = normalizeQuote(reply);
   if (!q) return list;
-  const idx = list.findIndex((x) => x.quote === q);
+  const idx = list.findIndex((x) => x.quote === q && x.source?.toolUseId === source?.toolUseId);
   if (idx < 0) return [...list, source ? { quote: q, reply: r, source } : { quote: q, reply: r }];
   const prev = list[idx];
   const nextReply = !r || prev.reply === r ? prev.reply : prev.reply ? `${prev.reply}\n${r}` : r;

@@ -52,7 +52,7 @@ describe('replies 清洗与持久化', () => {
       { msgId: 'm1', exact: '' },
       { msgId: 'm1', exact: 123 },
       { msgId: 'm1', exact: longExact, prefix: longPre, suffix: longSuf },
-      { msgId: 'm2', exact: 'hello', prefix: '', suffix: 999 },
+      { msgId: 'm2', toolUseId: 'tu', exact: 'hello', prefix: '', suffix: 999 },
     ];
     expect(sanitizeReplySources(raw)).toEqual([
       {
@@ -61,7 +61,7 @@ describe('replies 清洗与持久化', () => {
         prefix: 'p'.repeat(REPLY_CONTEXT_MAX),
         suffix: 's'.repeat(REPLY_CONTEXT_MAX),
       },
-      { msgId: 'm2', exact: 'hello' },
+      { msgId: 'm2', toolUseId: 'tu', exact: 'hello' },
     ]);
 
     const many = Array.from({ length: REPLY_MAX_SOURCES + 5 }, (_, i) => ({ msgId: `m${i}`, exact: `t${i}` }));

@@ -159,12 +159,12 @@ const PromptStepBlock = memo(function PromptStepBlock({
   step,
   turnActive,
   isLastTurn,
-  forceOpen,
+  reveal,
 }: {
   step: ToolStep;
   turnActive: boolean;
   isLastTurn: boolean;
-  forceOpen?: boolean;
+  reveal?: { id: string } | null;
 }) {
   const flowMeta = useFlowMeta();
   const resolved = resolvePromptStep(step, {
@@ -174,7 +174,10 @@ const PromptStepBlock = memo(function PromptStepBlock({
     turnActive,
   });
   const pending = resolved.status === 'pending' || resolved.status === 'stale';
-  const [userFolded, setUserFolded] = useState<boolean | null>(() => (forceOpen ? false : null));
+  const [userFolded, setUserFolded] = useState<boolean | null>(reveal ? false : null);
+  useLayoutEffect(() => {
+    if (reveal?.id === step.id) setUserFolded(false);
+  }, [reveal, step.id]);
   const folded = pending ? false : (userFolded ?? !isLastTurn);
   const toggle = pending ? undefined : () => setUserFolded((v) => !(v ?? !isLastTurn));
   return (
@@ -264,12 +267,12 @@ export const StepView = memo(function StepView({
   step,
   turnActive,
   isLastTurn = true,
-  forceOpenPromptId,
+  reveal,
 }: {
   step: Step;
   turnActive: boolean;
   isLastTurn?: boolean;
-  forceOpenPromptId?: string | null;
+  reveal?: { id: string } | null;
 }) {
   switch (step.kind) {
     case 'thinking':
@@ -278,7 +281,7 @@ export const StepView = memo(function StepView({
       return <TextRow step={step} />;
     case 'tool':
       if (isPromptToolStep(step)) {
-        return <PromptStepBlock step={step} turnActive={turnActive} isLastTurn={isLastTurn} forceOpen={step.id === forceOpenPromptId} />;
+        return <PromptStepBlock step={step} turnActive={turnActive} isLastTurn={isLastTurn} reveal={reveal} />;
       }
       return <ToolRow step={step} turnActive={turnActive} />;
   }

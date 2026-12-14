@@ -70,7 +70,7 @@ export function AnswerTranslations({ contentRef, turns, items, actions }: Answer
     const groups = new Map<Element, { slot: Slot; items: TranslationItem[] }>();
     if (col) {
       for (const item of inputs.current.items) {
-        const answer = findAnswerForMsgId(col, inputs.current.turns, item.source.msgId);
+        const answer = findAnswerForMsgId(col, inputs.current.turns, item.source.msgId, item.source);
         if (!answer) continue;
         const range = locateReplyRange(answer, item.source);
         if (!range) continue;

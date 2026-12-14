@@ -157,6 +157,14 @@ describe('Composer 每段引用带回复', () => {
 });
 
 describe('Composer 按会话草稿与 replyTo', () => {
+  it.each(['', '修改意见'])('待确认时主框留空也可发送卡片引用及回复「%s」', (reply) => {
+    const source = { msgId: 'u1', toolUseId: 'tu', exact: '原文' };
+    const m = mount({ planReview: true, quotes: [{ quote: '原文', reply, source }] });
+    act(() => m.send().click());
+    expect(m.onSend).toHaveBeenCalledWith(reply ? '> 原文\n\n修改意见' : '> 原文', [], undefined, [source]);
+    expect(m.onClearQuotes).toHaveBeenCalledOnce();
+  });
+
   it('带 source 的引用发送时第 4 参数传 replyTo，并清空该会话草稿', () => {
     const src = { msgId: 'm1', exact: '原文', prefix: '前', suffix: '后' };
     writeSessionDraft('s1', { text: '我的正文', quotes: [{ quote: '原文', reply: '看法', source: src }] });
@@ -172,7 +180,7 @@ describe('Composer 按会话草稿与 replyTo', () => {
 
   it('切换 sessionKey 时把当前编辑区与引用写回旧会话，并恢复新会话的正文与引用', () => {
     const q1 = [{ quote: '旧会话引用', reply: '旧回复' }];
-    const q2 = [{ quote: '新会话引用', reply: '新回复', source: { msgId: 'm2', exact: '新会话引用' } }];
+    const q2 = [{ quote: '新会话引用', reply: '新回复', source: { msgId: 'm2', toolUseId: 'tu', exact: '新会话引用' } }];
     writeSessionDraft('s2', { text: '新会话正文', quotes: q2 });
     const onRestoreQuotes = vi.fn();
 

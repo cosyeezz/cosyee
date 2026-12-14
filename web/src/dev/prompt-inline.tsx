@@ -210,7 +210,7 @@ export default function PromptInlineDev() {
             <div className="cz-flow__user">
               <div className="cz-flow__bubble">意图确认和计划审批别再弹窗了，放进会话流里，倒计时挪到输入框上面，要能手动暂停</div>
             </div>
-            <Markdown text={isIntent ? '先确认一下我的理解：' : '调研完了，计划如下：'} />
+            <Markdown text={isIntent ? '请确认以下意图识别结果：' : '调研完了，计划如下：'} />
             <PromptBlock
               key={kind}
               kind={isIntent ? 'intent' : 'plan'}

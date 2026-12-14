@@ -25,6 +25,8 @@ paths:
 
 ## 概要
 
+流内卡片标题为「意图识别」和「执行计划」，底部操作条保留「意图确认」。点击引用时通过 REVEAL_PROMPT 展开历史轮和目标卡片，下一帧定位并闪烁。
+
 主会话内置 MCP（`cosyee`）新增 `confirm_intent` / `record_decision` 两个常驻工具，同时为计划卡（`ExitPlanMode`）增加倒计时自动批准；进入计划模式不再确认，直接进入：
 
 - **倒计时设置（`shared/src/protocol.ts` / `workspaces.ts` / `http.ts`）**：`PromptCountdownSettings { intentSeconds, planSeconds }` 默认 60 / 180，允许 10–1800 整数或 0（不倒计时），经 `Bootstrap.promptCountdown` 下发、`GET/POST /api/prompt-countdown` 读写，变更广播 `{ t: 'promptCountdown', value }`。设置页已无此项，只在 `PromptBar` 上改。
@@ -37,6 +39,6 @@ paths:
 - **前端**：
   - 流内审批块（`web/src/ui/prompt/PromptBlock.tsx` + `Steps.tsx` / `TurnView.tsx` / `flowContext.ts`）：`confirm_intent` 与 `ExitPlanMode` 不再在输入框上方弹卡，直接挂在对应 `ToolStep`（`PendingPrompt.toolUseId === step.id`，经 `FlowMetaContext` 传递 `pendingPrompts` 与 `planBrief`）取代原 `PlanBody` 和通用工具行；待处理时用 `.cz-beam` 流光边框标出并强制展开所在轮次，处理后停流光并显示结果徽标（已确认/超时自动确认/已纠正/已批准/超时自动批准/已打回修改/已转新会话执行/重启前未确认）；正文用会话正文字号与 `--text` 不限高，纠正/修改意见在块底引用一次；最后一轮已处理块保持展开，非最后一轮默认折叠，轮次收起时在状态行下方显示一行折叠块头。
   - 操作条与弹窗卡（`web/src/ui/prompt/PromptBar.tsx` / `PromptPanel.tsx`）：`PromptBar` 位于输入框上方，带 2px 顶边进度线、可点定位流内块的倒计时标签、手动暂停/继续按钮（发 `prompt.hold { manual: true }`）、主按钮（「对，继续」/「批准并执行」），计划另有「选择账号 ▾」/「新会话执行」（窄容器 `<600px` 分两行并将「选择账号」收进 `DropdownMenu`「更多」），重启前未确认的 `stale` 计划不显示进度线和暂停；`PromptPanel` 仅渲染 `question` / `compact`；`Composer` 已去掉 `planReview` 流光与光晕。
-  - 暂停倒计时：`intent` / `plan` 在输入框打字不再暂停倒计时（`wantPromptAutoHold` 仅看 `PromptBar` 的 `onCardHold`），`compact` 仍随输入框有字暂停；输入框发送在队首为 `intent` / `plan` 时仍转 `intentCorrect` / `revise`。
+  - 暂停倒计时：`intent` / `plan` 在输入框打字不再暂停倒计时（`wantPromptAutoHold` 按卡内操作、划词回复框打开或未发送引用暂停，关闭且无引用后恢复，手动暂停独立），`compact` 仍随输入框有字暂停；输入框发送在队首为 `intent` / `plan` 时仍转 `intentCorrect` / `revise`。
   - 纪要横条（`web/src/ui/composer/DecisionStrip.tsx`）：输入框上方只读展示（已移除右侧上下文面板 `DecisionsSection`）；胶囊显示序号 + 第一句（`decisionTitle`，截到首句标点或换行，最多 40 字），点开浮层以 Markdown 展示全文与时间，底部「纠正」按钮通过 `MainApp` 的 `onReply('纪要：' + text, '')` 放进引用并聚焦输入框。
   - 倒计时时长（`PromptBar` 的 `.cz-prompt-bar__span` 下拉，stale 卡不显示）：预设 不自动 / 30 秒 / 1、2、3、5、10 分钟，当前值不在预设里时补一项；选中后 `MainApp.onPromptRetime` 先 `api.setPromptCountdown` 存全局（intent→`intentSeconds`，plan→`planSeconds`），成功再发 `prompt.retime` 让当前卡生效。原设置页「确认倒计时」（`PromptCountdownSection`）已删除。

@@ -49,6 +49,7 @@ function parseSource(v: unknown): ReplySource {
   if (typeof o.exact !== 'string') throw new TranslateInputError('source.exact 不合法');
   return {
     msgId: o.msgId,
+    ...(typeof o.toolUseId === 'string' && o.toolUseId && o.toolUseId.length <= 200 ? { toolUseId: o.toolUseId } : {}),
     exact: o.exact,
     ...(typeof o.prefix === 'string' && o.prefix ? { prefix: o.prefix } : {}),
     ...(typeof o.suffix === 'string' && o.suffix ? { suffix: o.suffix } : {}),

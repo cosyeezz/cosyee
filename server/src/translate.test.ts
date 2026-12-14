@@ -165,6 +165,14 @@ describe('TranslationStore', () => {
     expect(st.read('s1').m1!.map((e) => e.id)).toEqual([a.id, c.id]);
   });
 
+  it('卡片和回答中相同选区的译文分开保存，重读后保留工具 ID', () => {
+    const dir = tmpDir();
+    const st = new TranslationStore(dir);
+    st.upsert('s1', src, { lang: 'zh', text: '你好', at: 1 });
+    st.upsert('s1', { ...src, toolUseId: 'tu' }, { lang: 'zh', text: '您好', at: 2 });
+    expect(new TranslationStore(dir).read('s1').m1?.map((e) => e.toolUseId)).toEqual([undefined, 'tu']);
+  });
+
   it('每会话最多 500 条（删最旧）、译文截到 20000 字', () => {
     const st = new TranslationStore(tmpDir());
     for (let i = 0; i < TRANSLATION_MAX_PER_SESSION + 3; i++) {

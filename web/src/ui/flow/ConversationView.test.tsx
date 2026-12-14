@@ -509,6 +509,71 @@ describe('ConversationView：流内 PromptBlock（意图确认与计划审批）
     ...(result !== undefined ? { result: { content: result, isError: false } } : {}),
   });
 
+  it.each(['intent', 'plan'])('%s 正文划词携带工具 ID，打开及取消回复通知上层', async (kind) => {
+    const onTranslate = vi.fn();
+    const onReply = vi.fn();
+    const onReplyOpenChange = vi.fn();
+    const step = kind === 'intent' ? intentStep('tu', '正文') : planStep('tu', '正文');
+    await mount({ turns: [makeTurn('t1', { steps: [step] })], onReply, onTranslate, onReplyOpenChange });
+    await act(async () => host!.querySelector<HTMLButtonElement>('.cz-flow__status')!.click());
+    const select = () => {
+      const range = document.createRange();
+      range.selectNodeContents(host!.querySelector('.cz-prompt-block__md p')!);
+      range.getClientRects = () => [] as unknown as DOMRectList;
+      range.getBoundingClientRect = () => new DOMRect();
+      window.getSelection()!.removeAllRanges();
+      window.getSelection()!.addRange(range);
+      act(() => { document.dispatchEvent(new KeyboardEvent('keyup', { key: 'Shift' })); });
+      return Array.from(document.querySelectorAll<HTMLButtonElement>('.cz-sel__btn'));
+    };
+    const buttons = select();
+    expect(buttons.map((b) => b.textContent)).toEqual(['复制', '翻译', '回复']);
+    act(() => buttons[1].click());
+    expect(onTranslate).toHaveBeenCalledWith(expect.objectContaining({ turnId: 't1', toolUseId: 'tu', exact: '正文' }));
+    const reply = select()[2];
+    act(() => reply.click());
+    expect(onReplyOpenChange).toHaveBeenLastCalledWith(true);
+    act(() => { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })); });
+    expect(onReplyOpenChange).toHaveBeenLastCalledWith(false);
+    const reopen = select()[2];
+    act(() => reopen.click());
+    const input = document.querySelector<HTMLTextAreaElement>('.cz-sel__input')!;
+    input.value = kind === 'intent' ? '我的意见' : '';
+    act(() => { input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); });
+    expect(onReply).toHaveBeenCalledWith('正文', input.value, expect.objectContaining({ toolUseId: 'tu' }));
+    expect(onReplyOpenChange).toHaveBeenLastCalledWith(false);
+  });
+
+  it('点击引用展开旧轮及卡片，卡片与答复同文时译文分别挂载', async () => {
+    const source = { msgId: 't1', toolUseId: 'tu', exact: '同文' };
+    const scroll = vi.fn();
+    const original = HTMLElement.prototype.scrollIntoView;
+    HTMLElement.prototype.scrollIntoView = scroll;
+    try {
+      await mount({
+        turns: [
+          makeTurn('t1', { answer: '同文', steps: [intentStep('tu', '同文', 'confirmed：ok')] }),
+          makeTurn('t2', { userText: '> 同文\n\n意见' }),
+        ],
+        replies: { t2: [source] },
+        translations: [source, { msgId: 't1', exact: '同文' }].map((s, i) => ({
+          source: s, key: String(i), entry: { ...s, id: String(i), lang: 'en', at: i, text: '译文' + i },
+        })),
+        translationActions: { retry: vi.fn(), remove: vi.fn() },
+      });
+      expect(host!.querySelector('.cz-prompt-block__md')).toBeNull();
+      expect(host!.querySelector('.cz-flow__answer')?.textContent).not.toContain('译文0');
+      await act(async () => host!.querySelector<HTMLElement>('.cz-flow__quote')!.click());
+      await act(async () => { await new Promise(requestAnimationFrame); });
+      const card = host!.querySelector('.cz-flow__steps .cz-prompt-block__md');
+      expect(card?.querySelector('[data-cz-translation]')?.textContent).toContain('译文0');
+      expect(host!.querySelector('.cz-flow__answer [data-cz-translation]')?.textContent).toContain('译文1');
+      expect(scroll.mock.instances.some((el) => card?.contains(el))).toBe(true);
+    } finally {
+      HTMLElement.prototype.scrollIntoView = original;
+    }
+  });
+
   it('待处理意图确认：按 toolUseId 挂载 PromptBlock 取代工具行、带流光、强制展开轮次', async () => {
     const prompt: PendingPrompt = {
       kind: 'intent',
@@ -533,7 +598,7 @@ describe('ConversationView：流内 PromptBlock（意图确认与计划审批）
     const block = host!.querySelector<HTMLElement>('.cz-prompt-block[data-tool-use-id="tu_i1"]');
     expect(block).not.toBeNull();
     expect(block!.querySelector('.cz-beam.is-on')).not.toBeNull();
-    expect(block!.textContent).toContain('我的理解');
+    expect(block!.textContent).toContain('意图识别');
     expect(block!.textContent).toContain('先把审批搬进会话流');
     // 不再渲染通用工具行
     expect(host!.querySelector('.cz-tool')).toBeNull();
@@ -560,6 +625,7 @@ describe('ConversationView：流内 PromptBlock（意图确认与计划审批）
     expect(block).not.toBeNull();
     expect(block!.classList.contains('is-on')).toBe(false);
     expect(block!.textContent).toContain('重启前未确认');
+    expect(block!.querySelector('.cz-prompt-block__title')?.textContent).toBe('执行计划');
     expect(block!.textContent).toContain('重启前计划');
   });
 
@@ -634,7 +700,7 @@ describe('ConversationView：流内 PromptBlock（意图确认与计划审批）
     const t1Wrap = host!.querySelector('[data-turn-id="t1"]')!;
     const collapsedHead = t1Wrap.querySelector<HTMLButtonElement>('.cz-prompt-block.is-folded .cz-prompt-block__head');
     expect(collapsedHead).not.toBeNull();
-    expect(collapsedHead!.textContent).toContain('我的理解');
+    expect(collapsedHead!.textContent).toContain('意图识别');
     expect(collapsedHead!.textContent).toContain('已确认');
     expect(t1Wrap.textContent).not.toContain('旧轮次的理解内容');
 

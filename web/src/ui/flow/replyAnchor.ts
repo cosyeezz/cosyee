@@ -216,13 +216,58 @@ export function findTurnByMsgId(turns: readonly Turn[], msgId: string): Turn | u
   return turns.find((t) => t.userId === msgId || t.id === msgId);
 }
 
-/** 按 msgId 找到对应的 .cz-flow__answer 元素 */
-export function findAnswerForMsgId(container: Element, turns: readonly Turn[], msgId: string): HTMLElement | null {
-  const turn = findTurnByMsgId(turns, msgId);
-  const turnId = turn?.id ?? msgId;
-  const escaped = typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(turnId) : turnId;
-  const item = container.querySelector<HTMLElement>(`.cz-flow__item[data-turn-id~="${escaped}"]`);
-  return item?.querySelector<HTMLElement>('.cz-flow__answer') ?? null;
+export const ANSWER_SELECTOR = '.cz-flow__answer, .cz-prompt-block__md';
+export const REVEAL_PROMPT = 'cz-reveal-prompt';
+
+function escapeId(id: string): string {
+  return typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(id) : id.replace(/["\\]/g, '\\$&');
+}
+
+export function findPromptBlock(container: Element, id: string): HTMLElement | null {
+  return container.querySelector<HTMLElement>(`[data-tool-use-id="${escapeId(id)}"]`);
+}
+
+export function findTurnItem(container: Element, turns: readonly Turn[], msgId: string): HTMLElement | null {
+  const turnId = findTurnByMsgId(turns, msgId)?.id ?? msgId;
+  return container.querySelector<HTMLElement>(`.cz-flow__item[data-turn-id~="${escapeId(turnId)}"]`);
+}
+
+export type AnswerCache = Map<string, { candidates: HTMLElement[]; targeted: boolean }>;
+
+/** 每次重算只缓存候选列表。同一轮的旧引用可能各自命中不同正文。 */
+export function findAnswerForMsgId(
+  container: Element,
+  turns: readonly Turn[],
+  msgId: string,
+  source?: ReplySource,
+  cache?: AnswerCache,
+): HTMLElement | null {
+  const key = JSON.stringify([msgId, source?.toolUseId]);
+  let group = cache?.get(key);
+  if (!group) {
+    let candidates: HTMLElement[];
+    const block = source?.toolUseId && findPromptBlock(container, source.toolUseId);
+    // 已折叠的卡片保留归属，避免同文译文和标记落到最终答复。
+    const md = block && block.querySelector<HTMLElement>('.cz-prompt-block__md');
+    const targeted = !!md || !!block && block.classList.contains('is-folded');
+    if (targeted) candidates = md ? [md] : [];
+    else {
+      const item = findTurnItem(container, turns, msgId);
+      candidates = item ? Array.from(item.querySelectorAll<HTMLElement>(ANSWER_SELECTOR)) : [];
+    }
+    group = { candidates, targeted };
+    cache?.set(key, group);
+  }
+  const { candidates, targeted } = group;
+  if (targeted) return candidates[0] ?? null;
+  const answer = candidates.find((el) => el.matches('.cz-flow__answer'));
+  if (source) {
+    if (answer && (candidates.length === 1 || locateReplyRange(answer, source))) return answer;
+    for (const el of candidates) {
+      if (el !== answer && locateReplyRange(el, source)) return el;
+    }
+  }
+  return answer ?? null;
 }
 
 /** DOM 位置在拼接原文（不含内嵌译文）里的偏移 */

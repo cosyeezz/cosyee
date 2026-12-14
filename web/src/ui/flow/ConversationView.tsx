@@ -46,6 +46,7 @@ export interface ConversationViewProps {
   /** 会话元信息（含模型记录与上下文压缩标记）；不传则不显示居中分隔提示 */
   meta?: SessionMeta;
   /** 在答复里选中文字后点「回复」：quote 是选中的文字，reply 是弹层里输入的内容，source 是原文定位。不传则不出现选中浮条 */
+  onReplyOpenChange?: (open: boolean) => void;
   onReply?: (quote: string, reply: string, source?: SelectionSource) => void;
   /** 已发出的回复关系（回复消息 id → 原文定位列表） */
   replies?: ReplyMap;
@@ -254,6 +255,7 @@ function BrowserCardsProvider({ groups, children }: { groups: TurnGroup[]; child
 export function ConversationView({
   turns: allTurns,
   meta,
+  onReplyOpenChange,
   onReply,
   replies,
   onTranslate,
@@ -574,6 +576,7 @@ export function ConversationView({
           <SelectionToolbar
             scrollRef={scrollRef}
             resetKey={sessionKey}
+            onReplyOpenChange={onReplyOpenChange}
             onReply={onReply ? stableReply : undefined}
             onTranslate={onTranslate ? stableTranslate : undefined}
           />
