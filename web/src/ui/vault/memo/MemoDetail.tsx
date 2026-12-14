@@ -10,7 +10,7 @@ import type { TabsWebClient } from './TabsExtensionSection';
 import { MemoEditForm } from './MemoEditForm';
 import { MemoComposer } from './MemoComposer';
 import { VaultSettingsView } from './VaultSettingsView';
-import { useEffect, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Badge, Button, Chip, Dialog, IconButton, StatusDot } from '../../kit';
 import { SecretField } from '../../kit/SecretField';
 import { Icon } from '../../icons/Icon';
@@ -103,13 +103,41 @@ export function MemoDetailBody({
   const customs = Object.entries(item.custom ?? {});
   const source = itemSource(item);
   const photo = itemPhoto(item);
-  const [history, setHistory] = useState<VaultHistoryItem[] | null>(null);
+  const [history, setHistory] = useState<VaultHistoryItem[] | null | 'error'>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [loggingIn, setLoggingIn] = useState(false);
 
+  const noteSection = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    const section = noteSection.current;
+    const pane = section?.closest<HTMLElement>('.vh-dscroll');
+    const list = section?.querySelector<HTMLElement>('.cz-vault-pins');
+    if (!section || !pane || !list) return;
+
+    const measure = () => {
+      // Measure from the start of the scrollable content, independent of visual order.
+      const top = section.getBoundingClientRect().top - pane.getBoundingClientRect().top + pane.scrollTop;
+      const available = pane.clientHeight - top - parseFloat(getComputedStyle(pane).paddingBottom);
+      const bodyHeight = section.offsetHeight - list.offsetHeight;
+      const above = bodyHeight + list.scrollHeight > available;
+      section.toggleAttribute('data-pins-first', above);
+      list.style.maxHeight = above ? Math.max(100, Math.floor(available * 0.55)) + 'px' : '';
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(pane);
+    for (const child of pane.children) observer.observe(child);
+    observer.observe(list);
+    return () => observer.disconnect();
+  }, [item.id, item.note, pins.length, historyOpen, item.rev]);
+
+  useEffect(() => {
+    setHistoryOpen(false);
+  }, [item.id]);
+
   useEffect(() => {
     setHistory(null);
-    setHistoryOpen(false);
   }, [item.id, item.rev]);
 
   useEffect(() => {
@@ -117,12 +145,12 @@ export function MemoDetailBody({
     let alive = true;
     client.history(item.id).then(
       (h) => alive && setHistory(h),
-      () => alive && setHistory([]),
+      () => alive && setHistory('error'),
     );
     return () => {
       alive = false;
     };
-  }, [historyOpen, history, client, item.id]);
+  }, [historyOpen, history, client, item.id, item.rev]);
 
   const reveal = (key: string) => () =>
     withUnlock(async () => {
@@ -240,6 +268,26 @@ export function MemoDetailBody({
         </div>
       </div>
 
+      {historyOpen && (
+        <section className="cz-vault-history" aria-label="修改记录">
+          <div className="cz-vault-history__title">修改记录 · 只记改了哪些字段，不留旧值</div>
+          {history === 'error' ? (
+            <button type="button" className="vh-link" onClick={() => setHistory(null)}>读取失败，点击重试</button>
+          ) : history === null ? (
+            <div className="cz-vault-history__row">读取中…</div>
+          ) : history.length === 0 ? (
+            <div className="cz-vault-history__row">没有更早的版本</div>
+          ) : (
+            history.map((h) => (
+              <div key={h.seq} className="cz-vault-history__row">
+                <time>{relativeTime(Date.parse(h.at) || hlcToMs(h.at))}</time>
+                <span>改了{[...new Set(h.fields.map(fieldLabel))].join('、') || '内容'}</span>
+              </div>
+            ))
+          )}
+        </section>
+      )}
+
       {(rows.length > 0 || customs.length > 0) && (
         <div className="vh-fields">
           {rows.map((r) => (
@@ -304,7 +352,7 @@ export function MemoDetailBody({
       {photo && <MemoPhoto client={client} attachmentId={photo.id} />}
 
       {item.note ? (
-        <section className="vh-section">
+        <section ref={noteSection} className="vh-section cz-memo-note">
           <h3>{item.types.includes('login') ? '备注' : '正文'}
             <IconButton size="sm" aria-label="复制正文" onClick={() => void copy(item.note, '正文')}><Icon name="copy" size={13} /></IconButton>
           </h3>
@@ -317,23 +365,7 @@ export function MemoDetailBody({
         <p className="cz-vault-note cz-vault-note--empty">这条还没有内容，点「编辑」补充。</p>
       ) : null}
 
-      {historyOpen && (
-        <section className="cz-vault-history" aria-label="修改记录">
-          <div className="cz-vault-history__title">只记改了哪些字段，不留旧值</div>
-          {history === null ? (
-            <div className="cz-vault-history__row">读取中…</div>
-          ) : history.length === 0 ? (
-            <div className="cz-vault-history__row">没有更早的版本</div>
-          ) : (
-            history.map((h) => (
-              <div key={h.seq} className="cz-vault-history__row">
-                <time>{relativeTime(Date.parse(h.at) || hlcToMs(h.at))}</time>
-                <span>改了{[...new Set(h.fields.map(fieldLabel))].join('、') || '内容'}</span>
-              </div>
-            ))
-          )}
-        </section>
-      )}
+
     </div>
   );
 }

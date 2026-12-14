@@ -42,6 +42,7 @@ paths:
 - **置顶与排序**（`memoSort.ts`）：账号、备忘共用 `vault-memo.sort`，默认常用（次数、上次使用、修改时间依次降序），可切最近修改。书签置顶写 `u.pinnedAt`，取消写 null，按置顶时间倒序排在前面。AI 搜索保留其余结果的相关度。打开面板、切标签或排序、查询结果条件变化、置顶变化时重排，普通刷新保留行位置，新条目插到置顶区后。
 - **复制计数**：列表与详情的字段、密码、正文、片段、Markdown 复制成功才计数，验证码页除外。按条目防抖 1.5 秒，满 50、关闭或卸载立即发送。POST `/api/vault/items/:id/use` 接受整数 delta 1–50，默认 1，拒绝 agent，无需解锁。服务端按设备累加 `c.uses`，同步 `u.lastUsedAt`，纯使用变化不改 rev、修改时间或历史。置顶会写修改记录。
 - **正文换行与复制**：Markdown `variant="vault"`（含 `MemoDetail` 正文详情与 `MemoEditForm` 传入 `MdEditor` 的预览/分栏）启用 `remarkSoftBreaks` 将单个 `\n` 转为 `<br>`，并将裸代理链接（vless、vmess、ss、ssr、trojan、hysteria2、hy2、tuic）显示为缩略代码片，点击复制完整值。悬停行内代码、HTTP(S) 链接可复制代码或地址。
+- **修改记录**：更多菜单切换标题下方的字段历史，读取错误可重试。固定片段逐行排列，正文下方放不下时移到正文上方，过长时列表独立滚动。
 - **固定片段**（`MemoPins.tsx`）：每条存入 `u['pins.<id>']`，值为 `{ label, text, at }`，按 at 升序展示，删除写 null 墓碑。片段属于界面数据，复用 u 的逐键合并即可，无需扩展顶层协议，也不混入业务参数 params 或自定义字段 x。MCP 不暴露片段。
 
 ## 踩坑
