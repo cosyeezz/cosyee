@@ -1,15 +1,17 @@
-// 会话级活动区：放在会话流末尾（随内容滚动），依次以独立面板展示整个会话的会话往来（session_send）、子代理、技能与 MCP。
+// 会话级活动区：放在会话流末尾（随内容滚动），依次以独立面板展示整个会话的会话往来（session_send）、子代理、技能、MCP 与纪要。
 // 每个面板各自：进行中展开，交付后收起成标题行（点标题行可再开合）；切换会话（sessionKey 变化）时通过 key 复位。
 import { memo, useDeferredValue, useId, useMemo, useState, type ReactNode } from 'react';
 import type { DelegateJobInfo, Turn } from '@cosyee/shared';
 import { useActivitySummary } from '../../core/activitySummary';
+import { useDecisions } from '../../core/decisions';
 import { resolveDelegateState } from '../../core/delegateState';
+import { DecisionList, decisionActivity } from './DecisionPanel';
 import { useFlowMeta } from './flowContext';
 import { isTurnActive, subagentProgress } from './format';
 import { McpList } from './McpPanel';
 import { collectActivity, mergeActivitySummary } from './sessionActivity';
 import { groupSkills, SkillList } from './SkillPanel';
-import { AgentIcon, McpIcon, SkillIcon, TalkIcon } from './StatusIcons';
+import { AgentIcon, DecisionIcon, McpIcon, SkillIcon, TalkIcon } from './StatusIcons';
 import { SubagentList } from './SubagentList';
 import { TalkList } from './TalkPanel';
 import { collectSessionMsgs, groupTalkThreads, mergeSessionMsgs } from './sessionTalk';
@@ -21,6 +23,8 @@ export interface SessionDockProps {
   turns: readonly Turn[];
   sessionKey: string | null;
   onOpenSubagent?: (turnId: string, toolUseId: string) => void;
+  /** 点纪要详情「纠正」时把该条纪要带入输入框引用 */
+  onCorrectDecision?: (text: string) => void;
   /** 已加载第一轮在全量里的序号（历史按轮懒加载）；与服务端汇总合并时用来区分已加载 / 未加载 */
   turnOffset?: number;
   /** 委派任务快照：汇总占位行的状态以它为准 */
@@ -45,29 +49,33 @@ function DockPanel({ className, icon, busy, label, live, children }: {
   }
   const open = userOpen ?? live;
   const id = useId();
+  const hasBody = children != null;
   return (
     <div className={`cz-flow__agents${className ? ` ${className}` : ''}`}>
       <button
         type="button"
         className="cz-flow__agents-head cz-dock__head"
-        aria-expanded={open}
-        aria-controls={open ? id : undefined}
+        aria-expanded={open && hasBody}
+        aria-controls={open && hasBody ? id : undefined}
         onClick={() => setUserOpen(!open)}
       >
         {icon}
         <span className={`cz-dock__label${busy ? ' cz-st cz-st-compacting' : ''}`}>{label}</span>
       </button>
-      {open && <div id={id}>{children}</div>}
+      {open && hasBody && <div id={id}>{children}</div>}
     </div>
   );
 }
 
-export const SessionDock = memo(function SessionDock({ turns, sessionKey, onOpenSubagent, turnOffset = 0, delegates }: SessionDockProps) {
+export const SessionDock = memo(function SessionDock({ turns, sessionKey, onOpenSubagent, onCorrectDecision, turnOffset = 0, delegates }: SessionDockProps) {
   const { mcpServers } = useFlowMeta();
   // 以服务端汇总为准（懒加载下已加载轮次不全）：已加载轮的实时数据优先，没加载的用汇总补齐；
   // 流式期间用 deferredTurns 让出主线程，避免每帧重扫全部轮次
   const deferredTurns = useDeferredValue(turns);
   const summary = useActivitySummary(sessionKey);
+  const decisions = useDecisions(sessionKey);
+  const decisionItems = decisions ?? [];
+  const { live: decisionLive, busy: decisionBusy } = useMemo(() => decisionActivity(deferredTurns), [deferredTurns]);
   const local = useMemo(() => collectActivity(deferredTurns, mcpServers), [deferredTurns, mcpServers]);
   const activity = useMemo(
     () => mergeActivitySummary(local, deferredTurns, summary, { turnOffset, mcpServers, delegates }),
@@ -90,7 +98,8 @@ export const SessionDock = memo(function SessionDock({ turns, sessionKey, onOpen
   const hasRuns = activity.runs.length > 0;
   const hasSkills = skillGroups.length > 0;
   const hasMcp = activity.mcp.length > 0;
-  if (!hasTalk && !hasRuns && !hasSkills && !hasMcp) return null;
+  const hasDecisions = decisionItems.length > 0 || decisionBusy;
+  if (!hasTalk && !hasRuns && !hasSkills && !hasMcp && !hasDecisions) return null;
 
   const talkSending = threads.some((t) => t.sending);
   const talkSent = talkMsgs.filter((m) => m.dir === 'out').length;
@@ -148,6 +157,21 @@ export const SessionDock = memo(function SessionDock({ turns, sessionKey, onOpen
           live={activity.live.mcp}
         >
           <McpList groups={activity.mcp} />
+        </DockPanel>
+      )}
+      {hasDecisions && (
+        <DockPanel
+          className="cz-flow__decisions"
+          icon={<DecisionIcon size={18} className={decisionBusy ? undefined : 'is-still'} />}
+          busy={decisionBusy}
+          label={
+            decisionBusy
+              ? (decisionItems.length > 0 ? `正在记录纪要 … 共 ${decisionItems.length} 条` : '正在记录纪要 …')
+              : `已记录 ${decisionItems.length} 条纪要`
+          }
+          live={decisionLive}
+        >
+          {decisionItems.length > 0 ? <DecisionList items={decisionItems} onCorrect={onCorrectDecision} /> : null}
         </DockPanel>
       )}
     </div>

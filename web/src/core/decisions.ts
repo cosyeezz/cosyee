@@ -1,5 +1,5 @@
 // 会话纪要（record_decision 记的）的前端缓存。
-// 供输入框上方的纪要横条使用：按会话 LRU（最多 12 条），
+// 供会话流末尾的纪要活动面板使用：按会话 LRU（最多 12 条），
 // 内容不变时不换引用、不触发重渲染；写入来自 REST 拉取与 WebSocket { t: 'decisions' } 快照。
 import { useSyncExternalStore } from 'react';
 import type { Decision } from '@cosyee/shared';
@@ -120,10 +120,10 @@ export function hasDecisions(id: string): boolean {
 }
 
 /**
- * 胶囊上显示的第一句：跳过代码围栏行，去掉行首 Markdown 标记与行内语法，
- * 截到第一个 。！？. 或换行，最多 40 字。
+ * 列表行显示的第一句：跳过代码围栏行，去掉行首 Markdown 标记与行内语法，
+ * 截到第一个 。！？. 或换行，默认最多 40 字。
  */
-export function decisionTitle(text: string): string {
+export function decisionTitle(text: string, maxLen = TITLE_MAX_LEN): string {
   const line = text.split('\n').find((l) => l.trim() && !/^\s*(```|~~~)/.test(l));
   const cleaned = (line ?? '')
     .trim()
@@ -137,7 +137,7 @@ export function decisionTitle(text: string): string {
   const first = m
     ? cleaned.slice(0, m.index + (m[0] === '！' || m[0] === '？' ? 1 : 0)).trim() || cleaned
     : cleaned;
-  return first.length > TITLE_MAX_LEN ? `${first.slice(0, TITLE_MAX_LEN)}…` : first;
+  return first.length > maxLen ? `${first.slice(0, maxLen)}…` : first;
 }
 
 /** 正在拉的会话（避免并发重复请求） */

@@ -1,5 +1,5 @@
 // 状态行 / 子代理面板用的动效图标，取自《会话生命周期动效》：
-// 星轨（还没有文字）、机器人 / 魔法书 / 插头（子代理 / 技能 / MCP 面板）、完成 / 出错 / 中止。
+// 星轨（还没有文字）、机器人 / 魔法书 / 插头 / 纪要笺（子代理 / 技能 / MCP / 纪要面板）、完成 / 出错 / 中止。
 // 颜色用 icons.css 的 --tk-*，样式与动画在 status.css。同一页有多个实例，渐变 / 滤镜 id 用 useId 区分。
 import { memo, useId } from 'react';
 import './status.css';
@@ -268,6 +268,39 @@ export const TalkIcon = memo(function TalkIcon({ size = 16, className }: IconPro
         <circle className="cz-ss-dt cz-ss-dt1" cx="31.5" cy="37.5" r="3.4" />
         <circle className="cz-ss-dt cz-ss-dt2" cx="41" cy="37.5" r="3.4" />
         <circle className="cz-ss-dt cz-ss-dt3" cx="50.5" cy="37.5" r="3.4" />
+      </g>
+    </svg>
+  );
+});
+
+/**
+ * 纪要笺：圆角笺页 + 三行摘要线 + 右下暖色落定印记。纪要面板头部。
+ * 正在记录：末行书写延伸、印记微脉动；静止（is-still）：线条与勾选定格，表示「已记档」。
+ */
+export const DecisionIcon = memo(function DecisionIcon({ size = 16, className }: IconProps) {
+  const uid = useUid();
+  return (
+    <svg viewBox="0 0 64 64" width={size} height={size} className={cls('decision', className)} aria-hidden focusable="false">
+      <defs>
+        <linearGradient id={`${uid}-p`} gradientUnits="userSpaceOnUse" x1="8" y1="6" x2="50" y2="56">
+          <stop offset="0" style={{ stopColor: 'var(--tk-b)' }} />
+          <stop offset=".55" style={{ stopColor: 'var(--tk-a)' }} />
+          <stop offset="1" style={{ stopColor: 'var(--tk-c)' }} />
+        </linearGradient>
+        <linearGradient id={`${uid}-s`} gradientUnits="userSpaceOnUse" x1="34" y1="34" x2="58" y2="58">
+          <stop offset="0" style={{ stopColor: 'var(--tk-d)' }} />
+          <stop offset="1" style={{ stopColor: 'var(--tk-c)' }} />
+        </linearGradient>
+      </defs>
+      <rect x="9" y="7" width="40" height="48" rx="10" fill={`url(#${uid}-p)`} />
+      <g className="cz-ss-ln">
+        <path d="M18 20H39" />
+        <path d="M18 30H35" />
+        <path className="cz-ss-pen" d="M18 40H31" pathLength={1} />
+      </g>
+      <g className="cz-ss-seal">
+        <circle className="cz-ss-seal-bg" cx="46" cy="46" r="12.5" fill={`url(#${uid}-s)`} />
+        <path className="cz-ss-seal-ck" d="M40.5 46.2L44.3 50L51.8 42.2" />
       </g>
     </svg>
   );

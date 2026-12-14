@@ -102,6 +102,16 @@
 .cz-ss-talk.is-still * { animation: none; }
 .cz-ss-talk.is-still .cz-ss-dt { opacity: .9; }
 
+/* 纪要笺（纪要面板）：正在记录时末行书写、右下印记轻脉动；静止（is-still）时定格 */
+.cz-ss-decision .cz-ss-ln { fill: none; stroke: var(--tk-on); stroke-opacity: .72; stroke-width: 3.4; stroke-linecap: round; }
+.cz-ss-decision .cz-ss-pen { stroke-dasharray: 1; animation: cz-ss-write 1.8s ease-in-out infinite; }
+.cz-ss-decision .cz-ss-seal { transform-origin: 46px 46px; animation: cz-ss-seal 1.8s ease-in-out infinite; }
+.cz-ss-decision .cz-ss-seal-bg { stroke: var(--bg); stroke-width: 3.5; paint-order: stroke; }
+.cz-ss-decision .cz-ss-seal-ck { fill: none; stroke: var(--tk-on); stroke-width: 3.4; stroke-linecap: round; stroke-linejoin: round; }
+@keyframes cz-ss-write { 0% { stroke-dashoffset: 1; opacity: .45; } 55%, 85% { stroke-dashoffset: 0; opacity: 1; } 100% { stroke-dashoffset: 0; opacity: .45; } }
+@keyframes cz-ss-seal { 0%, 100% { transform: scale(.94); } 55% { transform: scale(1.06); } }
+.cz-ss-decision.is-still * { animation: none; }
+
 /* 魔法书（技能面板）：右页翻到左边后隐入左页，再从右边出现；三颗星依次闪烁 */
 .cz-ss-skill .cz-ss-ln { fill: none; stroke: var(--tk-on); stroke-opacity: .55; stroke-width: 2.6; stroke-linecap: round; }
 .cz-ss-skill .cz-ss-flip {
@@ -231,8 +241,8 @@
 :root[data-motion="reduce"] :is(.cz-ss-tool, .cz-ss-thinking, .cz-ss-waiting) { animation: cz-ss-fade 2.4s ease-in-out infinite; }
 :root[data-motion="reduce"] :is(.cz-ss-thinking, .cz-ss-waiting) * { animation: none !important; }
 :root[data-motion="reduce"] .cz-ss-waiting .cz-ss-ripple { opacity: 0; }
-:root[data-motion="reduce"] :is(.cz-ss-agent, .cz-ss-skill, .cz-ss-mcp, .cz-ss-talk):not(.is-still) { animation: cz-ss-fade 2.4s ease-in-out infinite; }
-:root[data-motion="reduce"] :is(.cz-ss-agent, .cz-ss-skill, .cz-ss-mcp, .cz-ss-talk) * { animation: none !important; }
+:root[data-motion="reduce"] :is(.cz-ss-agent, .cz-ss-skill, .cz-ss-mcp, .cz-ss-talk, .cz-ss-decision):not(.is-still) { animation: cz-ss-fade 2.4s ease-in-out infinite; }
+:root[data-motion="reduce"] :is(.cz-ss-agent, .cz-ss-skill, .cz-ss-mcp, .cz-ss-talk, .cz-ss-decision) * { animation: none !important; }
 :root[data-motion="reduce"] .cz-ss-skill .cz-ss-flip { opacity: 0; }
 :root[data-motion="reduce"] .cz-ss-skill .cz-ss-sp { transform: scale(.85); opacity: .9; }
 :root[data-motion="reduce"] .cz-ss-done :is(.cz-ss-r, .cz-ss-c) { animation: none; stroke-dashoffset: 0; }

@@ -44,7 +44,7 @@ import { WorkspaceMenu } from '../ui/sidebar/WorkspaceMenu';
 import { SessionHeader } from '../ui/header/SessionHeader';
 import { useSessionAccount } from './useSessionAccount';
 import { useDecisionsSync } from './useDecisionsSync';
-import { DecisionStrip } from '../ui/composer/DecisionStrip';
+import { useDecisions } from '../core/decisions';
 import { draftModelAccount, draftPreselect, useDraftModelMemory } from './useDraftModelMemory';
 import { DraftAccountPicker } from '../ui/composer/DraftAccountPicker';
 import type { ClaudeAccountModels, DelegateModelsEntry } from '../ui/context/Subagents';
@@ -3248,11 +3248,14 @@ export function MainApp() {
   if (overlayRun && !subOverlayLoaded) setSubOverlayLoaded(true);
 
   const dockSummary = useActivitySummary(sel?.id ?? null);
+  const sessionDecisions = useDecisions(activeSessionId);
+  const hasSessionDecisions = (sessionDecisions?.length ?? 0) > 0;
   const hasDockActivity = useMemo(
     () =>
+      hasSessionDecisions ||
       turns.some((t) => t.subagents.length > 0 || t.steps.length > 0 || t.userText.includes('⟦会话间消息｜')) ||
       !!(dockSummary && (dockSummary.subagents.length > 0 || dockSummary.skills.length > 0 || dockSummary.mcp.length > 0 || (dockSummary.sessionMsgs?.length ?? 0) > 0)),
-    [turns, dockSummary],
+    [hasSessionDecisions, turns, dockSummary],
   );
 
   // ContextPanel props 稳定化（确保 React.memo 生效）+ 流式期间 turns 节流 1s
@@ -3358,7 +3361,7 @@ export function MainApp() {
           />
         ) : view?.loading ? null : view?.loadError ? (
           <div className="cz-app__hint">加载会话失败：{view.loadError}</div>
-        ) : shownTurns.length === 0 ? (
+        ) : shownTurns.length === 0 && !hasSessionDecisions ? (
           <div className="cz-app__hint">{!sel || isDraft(sel) ? '新会话：输入消息开始' : ''}</div>
         ) : (
           <ConversationView
@@ -3390,7 +3393,7 @@ export function MainApp() {
             onEnsureSource={onEnsureSource}
             header={sel && !isDraft(sel) ? <SystemPromptCapsule kind="main" load={loadSysPrompt} refreshKey={sysPromptKey} onTranslate={onTranslate} translations={translations.items} translationActions={translations.actions} /> : undefined}
             footer={
-              // 会话活动区（子代理 / 技能 / MCP）与视频任务放在会话流末尾，按需加载
+              // 会话活动区（会话往来 / 子代理 / 技能 / MCP / 纪要）与视频任务放在会话流末尾，按需加载
               <>
                 {acctUi.notice}
                 {hasDockActivity && (
@@ -3399,6 +3402,7 @@ export function MainApp() {
                       turns={turns}
                       sessionKey={sel?.id ?? null}
                       onOpenSubagent={onOpenSubagent}
+                      onCorrectDecision={onCorrectDecision}
                       turnOffset={view?.conv.turnOffset ?? 0}
                       delegates={view?.delegates ?? NO_JOBS}
                     />
@@ -3478,7 +3482,6 @@ export function MainApp() {
           onSkip={call.skipSpeaking}
           onInterrupt={onInterrupt}
         />
-        <DecisionStrip sessionId={activeSessionId} onCorrect={onCorrectDecision} />
         <Composer
           ref={composerRef}
           quotes={quotes}

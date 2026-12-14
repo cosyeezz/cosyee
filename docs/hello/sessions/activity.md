@@ -29,6 +29,7 @@
   - 已加载的委派行缺 `route` 时（`withSummaryRoute`）用汇总里的 route / model / effort / 类型补上。路线事件 `cosyee_delegate_route` 只随实时流推送、不写进主会话 jsonl，重开会话后从历史还原的委派没有 route，SubagentList 会判为路线未定、行首画通用 `tool-agent` 图标（d028d7d9）。
   - 更早的技能从汇总补到前面。
   - MCP 未加载的调用次数记在 `hidden` 上，McpPanel 详情里会提示。
+  - 纪要面板（`DecisionPanel.tsx`）同样挂在 `SessionDock` 末尾，数据来自 `core/decisions` 按会话缓存，活动轮含 `record_decision` 工具步骤时自动展开、轮次结束后自动收起。
 - 统计页：`web/src/ui/context/usageTree.ts` 列出没有用量的子代理（`noUsage`，金额显示 —）。`tools.ts` 的 `sessionToolCallCounts`、`sessionSkillCallCounts` 取「汇总 + 进行中轮」与本地两者中的较大值，供 ContextPanel 与 CallsCard 使用。
 - 测试：`web/src/ui/flow/sessionActivity.test.ts`、`web/src/ui/context/usageTree.test.ts`、`web/src/ui/context/tools.test.ts`。
 
