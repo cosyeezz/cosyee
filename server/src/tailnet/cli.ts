@@ -32,6 +32,17 @@ let override: string | null = null;
 export function setTailscaleCliForTest(p: string | null): void {
   override = p;
 }
+export function hasTailscaleCliOverride(): boolean { return override !== null; }
+export function hasProxyEnv(env: NodeJS.ProcessEnv = process.env): boolean {
+  const values = Object.entries(env);
+  return values.some(([k, v]) => {
+    const key = k.toLowerCase();
+    return (key === 'http_proxy' || key === 'https_proxy' || key === 'all_proxy') && !!v?.trim();
+  }) || values.some(([k, v]) => k.toLowerCase() === 'node_use_env_proxy' && v?.trim() === '1');
+}
+export function isNetcheckBlockedByProxy(env: NodeJS.ProcessEnv = process.env): boolean {
+  return getProxyRuntime().mode !== 'off' || hasProxyEnv(env);
+}
 
 export function tailscaleCli(): string {
   if (override) return override;
@@ -48,8 +59,8 @@ export interface RunResult {
 export function runTailscale(args: string[], timeout = 20_000): Promise<RunResult> {
   // netcheck 的门户检测会绑定物理网卡直拨 DERP IP，无法用 HTTP_PROXY 约束。
   // 经网关测得的是出口网络，不能用作本机 NAT 诊断。两种输出格式都要拦截。
-  const probe = args[0] === 'netcheck';
-  if (probe && getProxyRuntime().mode !== 'off') {
+  const probe = args.some((a) => a === 'netcheck');
+  if (probe && isNetcheckBlockedByProxy()) {
     return Promise.reject(new Error('代理已启用，无法安全执行 tailscale netcheck'));
   }
   return new Promise((resolve, reject) => {

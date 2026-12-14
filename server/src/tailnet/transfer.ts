@@ -11,7 +11,7 @@ import path from 'node:path';
 import { Transform, type Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { ServerMsg, TransferRecord, TransferState, TransferTarget } from '@cosyee/shared';
-import { runTailscale, tailscaleCli } from './cli.js';
+import { hasTailscaleCliOverride, runTailscale, tailscaleCli } from './cli.js';
 
 const HISTORY_MAX = 200;
 /** 接收进程意外退出后的重启间隔（毫秒），用完后一直用最后一个 */
@@ -243,6 +243,10 @@ export class TransferService {
   private launch(): void {
     if (this.stopped || this.proc) return;
     if (!this.settings.autoReceive) {
+      this.setReceiver('off', null);
+      return;
+    }
+    if (process.env.VITEST && !hasTailscaleCliOverride()) {
       this.setReceiver('off', null);
       return;
     }

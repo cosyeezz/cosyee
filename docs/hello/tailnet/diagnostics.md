@@ -18,6 +18,8 @@ paths:
 
 ## 概要
 
+代理阻断同时检查 ProxyRuntime 与继承的 HTTP_PROXY、HTTPS_PROXY、ALL_PROXY、NODE_USE_ENV_PROXY 环境变量，避免独立子进程或冷启动时绕过内置代理。服务启动先发布 ProxyService 再启动 NetworkService。Vitest 中 TransferService 未注入测试 CLI 时跳过接收进程启动，注入 `setTailscaleCliForTest` 后仍执行原有测试。
+
 Tailscale 直连诊断可从「自我优化 → 网络 → Tailscale」查看，也可用工具包脚本排查。
 
 - **代理边界**。netcheck 的门户检测向 DERP IP 的 80 端口自行拨号，代理出口的探测结果也不能代表本机 NAT。内置代理启用（含网关未就绪）时，服务端停止在途 netcheck，不启动新探测或使用旧样本，保留本机状态查询。工具包 tsnet.py 在存在代理环境变量时将端口映射报告为未知。测试只用注入的探测器。

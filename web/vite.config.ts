@@ -1,5 +1,6 @@
 /// <reference types="vitest" />
 import { defineConfig } from 'vite';
+import { configDefaults } from 'vitest/config';
 import react from '@vitejs/plugin-react';
 import path from 'node:path';
 
@@ -7,6 +8,7 @@ import path from 'node:path';
 const api = Number(process.env.COSYEE_PORT) || 7878;
 
 export default defineConfig({
+  test: { environment: 'jsdom', exclude: [...configDefaults.exclude, '**/.tmp/**', '**/tmp/**'] },
   plugins: [react()],
   resolve: { alias: { '@icons': path.resolve(__dirname, '../icons') } },
   server: {
@@ -24,5 +26,4 @@ export default defineConfig({
       '/ws': { target: `ws://127.0.0.1:${api}`, ws: true },
     },
   },
-  test: { environment: 'jsdom' },
 });

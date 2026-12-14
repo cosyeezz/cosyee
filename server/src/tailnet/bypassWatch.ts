@@ -4,7 +4,7 @@ import { networkInterfaces } from 'node:os';
 import path from 'node:path';
 import type { NetBypassAutoOff, NetcheckInfo } from '@cosyee/shared';
 import { getProxyRuntime } from '../proxy/runtime.js';
-import { readBypassTunState, readNetcheck, rebindTailscale, supportsBypassTun, writeBypassTunFile } from './cli.js';
+import { hasProxyEnv, readBypassTunState, readNetcheck, rebindTailscale, supportsBypassTun, writeBypassTunFile } from './cli.js';
 
 const NETCHECK_TTL_MS = 5 * 60_000;
 const GATEWAY_TTL_MS = 30_000;
@@ -159,7 +159,9 @@ export class NetworkProbe {
 
   private canProbe(): boolean {
     // 测试中的服务实例只能使用注入的探测器，不能调用宿主机的真实 CLI。
-    return getProxyRuntime().mode === 'off' && (!process.env.VITEST || !!this.opts.netcheck);
+    if (getProxyRuntime().mode !== 'off') return false;
+    if (this.opts.netcheck) return true;
+    return !process.env.VITEST && !hasProxyEnv(process.env);
   }
 
   cached(network: string): NetcheckInfo | null {
