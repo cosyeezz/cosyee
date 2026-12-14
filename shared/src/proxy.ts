@@ -22,6 +22,9 @@ export interface ProxySettings {
   directCidrs: string[];
   /** 用户追加的直连域名后缀（默认白名单之外） */
   directDomains: string[];
+  proxyDomains: string[];
+  blockDomains: string[];
+  rules: { cnDomains: boolean; cnIp: boolean; ads: boolean; autoUpdate: boolean };
   /** 仅委派任务及其子进程绕过代理 */
   directBackends: import('./protocol.js').DelegateBackendId[];
   /** 内置浏览器语言：'auto' 跟随出口地区；否则为 BROWSER_LANGS 里的 BCP47 代码。只在代理开启时下发 */
@@ -163,12 +166,21 @@ export const DEFAULT_DIRECT_CIDRS: readonly string[] = [
 
 /** 默认直连白名单（域名后缀；`.x` 与 `x` 均匹配 x 本身及其子域） */
 export const DEFAULT_DIRECT_DOMAINS: readonly string[] = ['localhost', '.local', '.ts.net'];
-/** 直连列表的预置条目：国内视频平台及其 CDN（可在直连列表里删除） */
-export const VIDEO_DIRECT_DOMAINS: readonly string[] = [
-  'douyin.com', 'douyinvod.com', 'douyinpic.com', 'iesdouyin.com',
-  'bilibili.com', 'b23.tv', 'bilivideo.com', 'bilivideo.cn', 'hdslb.com',
-  'xiaohongshu.com', 'xhslink.com', 'xhscdn.com',
-];
+export interface ProxyRulesView {
+  sets: {
+    id: 'cnDomains' | 'cnIp' | 'ads';
+    enabled: boolean;
+    count: number;
+    skipped: number;
+    version: string | null;
+    updatedAt: number | null;
+  }[];
+  autoUpdate: boolean;
+  updating: boolean;
+  lastCheckAt: number | null;
+  lastError?: string;
+  via?: string;
+}
 
 /** 内置浏览器可选语言；label 为本族文字，zh 为中文名 */
 export const BROWSER_LANGS = [

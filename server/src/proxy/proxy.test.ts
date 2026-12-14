@@ -12,7 +12,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { Agent, ProxyAgent, fetch as undiciFetch, getGlobalDispatcher, setGlobalDispatcher } from 'undici';
 import { DEFAULT_DIRECT_CIDRS, DEFAULT_DIRECT_DOMAINS } from '@cosyee/shared';
 import { createDirectMatcher, noProxyValue, parseCidr } from './match.js';
-import { ProxyGateway, type GatewayRoute } from './gateway.js';
+import { createRouteMatcher, ProxyGateway, type GatewayRoute } from './gateway.js';
 import { parseUpstream, type Upstream } from './upstream.js';
 import { CosyeeDispatcher } from './dispatcher.js';
 import { applyProxyEnv, childExtraEnv, gitSshCommand, resetProxyEnvForTest, withGatewayDomainEnv, withProxyChildEnv } from './env.js';
@@ -129,6 +129,29 @@ describe('网关', () => {
     const agent = new ProxyAgent({ uri: `http://${auth ? `${auth}@` : ''}127.0.0.1:${gw.port}` });
     return undiciFetch(url, { dispatcher: agent }).finally(() => void agent.close());
   };
+
+  it.each(['CONNECT example.test:443', 'GET http://example.test/'])('%s 拦截返回 403，不登记直连', async request => {
+    route.matcher = createRouteMatcher({ ...defaultProxySettings(), mode: 'system', blockDomains: ['example.test'] }, { match: () => false });
+    const client = net.connect(gw.port!, '127.0.0.1');
+    try {
+      client.write(request + ' HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n');
+      const [reply] = await once(client, 'data');
+      expect(String(reply)).toMatch(/^HTTP\/1\.1 403/);
+      expect(String(reply)).toContain('被分流规则拦截');
+      expect(gw.directSockets()).toEqual([]);
+      expect(up.seen).toEqual([]);
+    } finally { client.destroy(); }
+  });
+
+  it('规则下载即使目标在直连列表也经上游', async () => {
+    route.matcher = createDirectMatcher([], ['example.test']);
+    const agent = new ProxyAgent({ uri: 'http://127.0.0.1:' + gw.port, headers: { 'x-upstream-only': '1' } });
+    try {
+      const res = await undiciFetch('http://example.test:' + orgPort, { dispatcher: agent });
+      expect(await res.text()).toBe('origin-ok');
+      expect(up.seen).toHaveLength(1);
+    } finally { await agent.close(); }
+  });
 
   it('非白名单 CONNECT 经上游转发', async () => {
     // example.test 由假上游解析为 127.0.0.1；用 https 以外的端口走 CONNECT：ProxyAgent 对 http 目标也用 CONNECT 隧道
@@ -481,16 +504,17 @@ describe('设置与服务', () => {
     }
   });
 
-  it('旧设置补视频域名，删除保存后不再补', () => {
+  it('旧设置移除视频域名，保存后允许手动添加', () => {
     const file = path.join(dir, 'settings.json');
-    fs.writeFileSync(file, JSON.stringify({ directDomains: ['inside.test'] }));
+    fs.writeFileSync(file, JSON.stringify({ directDomains: ['inside.test', 'bilibili.com', 'douyin.com', 'xhscdn.com'], videoDomainsMigrated: true }));
     const store = new ProxySettingsStore(file);
     const settings = store.load();
-    expect(settings.directDomains).toEqual(expect.arrayContaining(['inside.test', 'bilibili.com', 'douyin.com', 'xhscdn.com']));
-    expect(JSON.parse(fs.readFileSync(file, 'utf8')).videoDomainsMigrated).toBe(true);
+    expect(settings.directDomains).toEqual(['inside.test']);
+    expect(JSON.parse(fs.readFileSync(file, 'utf8')).presetDomainsRemoved).toBe(true);
     const dispatcher = new CosyeeDispatcher(() => rt({ directDomains: settings.directDomains }));
     expect(dispatcher.pick('https://www.bilibili.com').via).toBe('gateway');
-    settings.directDomains = [];
+    store.save(mergeSettings(settings, { directDomains: ['bilibili.com'] }));
+    expect(store.load().directDomains).toEqual(['bilibili.com']);
     expect(dispatcher.pick('https://www.bilibili.com').via).toBe('gateway');
     void dispatcher.close();
     store.save(mergeSettings(settings, { directDomains: [] }));

@@ -3050,6 +3050,15 @@ export function createHandler(deps: HttpDeps) {
           throw new HttpError(400, e instanceof Error ? e.message : String(e));
         }
       }
+      if (method === 'GET' && p === '/api/proxy/rules') return sendJson(res, 200, px.rules.view());
+      if (method === 'POST' && p === '/api/proxy/rules/update') {
+        try {
+          await px.rules.update({ manual: true });
+          return sendJson(res, 200, px.rules.view());
+        } catch (e) {
+          throw new HttpError(400, e instanceof Error ? e.message : String(e));
+        }
+      }
       if (method === 'POST' && p === '/api/proxy/exit/refresh') {
         await px.refreshExit();
         return sendJson(res, 200, px.status());

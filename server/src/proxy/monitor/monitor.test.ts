@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { tmpdir, uptime } from 'node:os';
 import { afterEach, expect, it, vi } from 'vitest';
+import { createRouteMatcher } from '../gateway.js';
 import { createDirectMatcher } from '../match.js';
 import { setProxyRuntime, resetProxyRuntimeForTest } from '../runtime.js';
 import { defaultProxySettings } from '../settings.js';
@@ -148,6 +149,15 @@ it('只计出站 TCP，按进程和端口精确排除，每轮同目标计一次
   expect(leaks(snapshot, tracked, { ...ctx, direct: [c] }, 1)).toEqual([]);
   expect(leaks(snapshot, tracked, { ...ctx, upstream: [c.remoteAddress], port: 443 }, 1)).toEqual([]);
   expect(leaks(snapshot, tracked, { ...ctx, upstream: [c.remoteAddress], port: 80 }, 1)).toHaveLength(1);
+});
+
+it('规则集直连的字面 IP 和缓存域名都不报警', () => {
+  for (const id of ['cnIp', 'cnDomains']) {
+    const matcher = createRouteMatcher({ ...defaultProxySettings(), mode: 'system' }, {
+      match: (key, host) => key === id && host === (id === 'cnIp' ? c.remoteAddress : 'a.test'),
+    });
+    expect(leaks(snapshot, tracked, { ...ctx, matcher, hostFor: () => 'a.test' }, 1)).toEqual([]);
+  }
 });
 
 it('同 IP 优先直连域名并跳过泄露，否则取末项，忽略 fake-ip', () => {

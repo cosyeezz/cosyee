@@ -1,16 +1,42 @@
 // Cosyee 本地网关：127.0.0.1 上的 HTTP 正向代理（absolute-form + CONNECT），服务端全部出网流量的唯一出口。
-// 路由：白名单/ off 模式 → 直连并登记；其余走上游；上游不可达 → 502（fail-closed）。
+// 分流拦截返回 403，上游不可达返回 502。
 import http from 'node:http';
 import type net from 'node:net';
 import type { Duplex } from 'node:stream';
-import type { ProxyMode } from '@cosyee/shared';
+import { DEFAULT_DIRECT_CIDRS, DEFAULT_DIRECT_DOMAINS, type ProxyMode, type ProxySettings } from '@cosyee/shared';
 import type { DirectMatcher } from './match.js';
-import { splitHostPort } from './match.js';
+import { createDirectMatcher, splitHostPort } from './match.js';
 import { connectDirect, connectViaUpstream, type Upstream } from './upstream.js';
+import type { RulesManager } from './rules.js';
+
+export interface RouteMatcher extends DirectMatcher {
+  decide(host: string): 'direct' | 'proxy' | 'block';
+  whitelist: DirectMatcher;
+}
+
+export function createRouteMatcher(settings: ProxySettings, rules: Pick<RulesManager, 'match'>): RouteMatcher {
+  const defaults = createDirectMatcher(DEFAULT_DIRECT_CIDRS, DEFAULT_DIRECT_DOMAINS);
+  const proxy = createDirectMatcher([], settings.proxyDomains);
+  const block = createDirectMatcher([], settings.blockDomains);
+  const whitelist = createDirectMatcher(settings.directCidrs, settings.directDomains);
+  function decide(host: string) {
+    if (settings.mode === 'off' || defaults.match(host)) return 'direct';
+    if (proxy.match(host)) return 'proxy';
+    if (block.match(host) || rules.match('ads', host)) return 'block';
+    if (whitelist.match(host) || rules.match('cnDomains', host) || rules.match('cnIp', host)) return 'direct';
+    return 'proxy';
+  }
+  return {
+    decide, match: host => decide(host) === 'direct',
+    whitelist: { match: host => defaults.match(host) || whitelist.match(host) },
+  };
+}
+
+class Blocked extends Error {}
 
 export interface GatewayRoute {
   mode: ProxyMode;
-  matcher: DirectMatcher;
+  matcher: DirectMatcher & Partial<RouteMatcher>;
   /** 当前上游；null 表示没有可用上游（附 upstreamError 说明） */
   upstream: Upstream | null;
   upstreamError?: string;
@@ -25,7 +51,7 @@ export interface DirectSocketInfo {
   remotePort: number;
   host: string;
   /** 直连原因 */
-  reason: 'whitelist' | 'off';
+  reason: 'ruleset' | 'whitelist' | 'off';
   since: number;
 }
 
@@ -137,16 +163,20 @@ export class ProxyGateway {
   }
 
   /** 决定 host 的去向 */
-  private decide(host: string): { direct: DirectSocketInfo['reason'] } | { upstream: Upstream } | { error: string } {
+  private decide(host: string, upstreamOnly: boolean): { direct: DirectSocketInfo['reason'] } | { upstream: Upstream } | { error: string } {
     const rt = this.deps.route();
-    if (rt.mode === 'off') return { direct: 'off' };
-    if (rt.matcher.match(host)) return { direct: 'whitelist' };
+    if (rt.mode === 'off') return upstreamOnly ? { error: '代理已关闭' } : { direct: 'off' };
+    const action = rt.matcher.decide?.(host) ?? (rt.matcher.match(host) ? 'direct' : 'proxy');
+    if (action === 'block') throw new Blocked('被分流规则拦截');
+    if (!upstreamOnly && action === 'direct') {
+      return { direct: rt.matcher.whitelist?.match(host) === false ? 'ruleset' : 'whitelist' };
+    }
     if (!rt.upstream) return { error: rt.upstreamError || '没有可用的上游代理' };
     return { upstream: rt.upstream };
   }
 
-  private async open(host: string, port: number): Promise<net.Socket> {
-    const d = this.decide(host);
+  private async open(host: string, port: number, upstreamOnly = false): Promise<net.Socket> {
+    const d = this.decide(host, upstreamOnly);
     if ('error' in d) throw new Error(d.error);
     if ('direct' in d) {
       const controller = new AbortController();
@@ -194,12 +224,13 @@ export class ProxyGateway {
     }
     let up: net.Socket;
     try {
-      up = await this.open(target.host, target.port);
+      up = await this.open(target.host, target.port, req.headers['x-upstream-only'] === '1');
     } catch (e) {
       if (client.destroyed) return;
-      const body = `${UNREACHABLE_PREFIX}: ${(e as Error).message}\n`;
+      const status = e instanceof Blocked ? '403 Forbidden' : '502 Bad Gateway';
+      const body = e instanceof Blocked ? e.message : `${UNREACHABLE_PREFIX}: ${(e as Error).message}\n`;
       client.end(
-        `HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`,
+        `HTTP/1.1 ${status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`,
       );
       return;
     }
@@ -239,6 +270,7 @@ export class ProxyGateway {
     try {
       sock = await this.open(host, port);
     } catch (e) {
+      if (e instanceof Blocked) return fail(403, e.message);
       return fail(502, `${UNREACHABLE_PREFIX}: ${(e as Error).message}`);
     }
     const headers: http.OutgoingHttpHeaders = {};

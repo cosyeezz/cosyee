@@ -3,10 +3,10 @@
 // 代理子页：&proxy=ok（默认，自定义上游已连通、需重启浏览器）/ down（不可达、端口已变更）/ off（关闭，上次用自定义）
 // / blocked（网关起不来，已阻断全部外网）
 // / kernel（内置内核：两条订阅、节点延迟）/ kernel-new（还没有订阅，点「内置内核」先展开导入框）。
+// 分流规则：&rules=ok（默认，三集已下载）/ empty（从未下载）/ updating（下载中）/ err（上次更新失败）。
 // 泄露监控：&leak=on（默认，有直连事件与上次自检结果）/ none（无事件、无自检）/ err（辅助进程起不来）。
 import { useState } from 'react';
-import { VIDEO_DIRECT_DOMAINS } from '@cosyee/shared';
-import type { NetworkStatus, ProxyKernelView, ProxyMonitorView, ProxyNodeView, ProxySelfCheckResult, ProxySettings, ProxyStatus } from '@cosyee/shared';
+import type { NetworkStatus, ProxyKernelView, ProxyMonitorView, ProxyNodeView, ProxyRulesView, ProxySelfCheckResult, ProxySettings, ProxyStatus } from '@cosyee/shared';
 import { NetworkTab } from '../ui/evolve/NetworkTab';
 import { ProxySection } from '../ui/evolve/ProxySection';
 import { SegmentedControl } from '../ui/kit';
@@ -64,7 +64,9 @@ let proxySettings: ProxySettings = {
   ...(proxyCase === 'off' ? { lastMode: 'custom' as const } : {}),
   customUrl: proxyCase === 'ok' || proxyCase === 'off' ? 'socks5://127.0.0.1:10808' : '',
   directBackends: [],
-  gatewayPort: 17890, directCidrs: ['47.110.20.0/24', '203.0.113.8/32'], directDomains: ['.corp.example.com', 'gitlab.internal', ...VIDEO_DIRECT_DOMAINS],
+  gatewayPort: 17890, directCidrs: ['47.110.20.0/24', '203.0.113.8/32'], directDomains: ['corp.example.com', 'gitlab.internal'],
+  proxyDomains: ['openai.com'], blockDomains: ['doubleclick.net'],
+  rules: { cnDomains: true, cnIp: true, ads: false, autoUpdate: true },
   browserLang: 'zh-CN', monitor: { enabled: true, intervalMs: 2000, etw: false },
   kernel: isKernel
     ? { selected: 'n2', subscriptions: [{ id: 's1', name: '星际机场', kind: 'auto', updatedAt: Date.now() - 3 * 3600_000 }, { id: 's2', name: '自建', kind: 'mihomo', updatedAt: Date.now() - 86400_000 }] }
@@ -137,6 +139,20 @@ const selfCheck: ProxySelfCheckResult = {
   ],
 };
 
+const rulesCase = new URLSearchParams(location.search).get('rules') ?? 'ok';
+const ruleSet = (id: ProxyRulesView['sets'][number]['id'], count: number): ProxyRulesView['sets'][number] => {
+  const has = rulesCase !== 'empty' && rulesCase !== 'updating';
+  return { id, enabled: proxySettings.rules[id], count: has ? count : 0, skipped: 0, version: has ? '202612132204' : null, updatedAt: has ? Date.now() - 5 * 3600_000 : null };
+};
+const rulesView = (): ProxyRulesView => ({
+  sets: [ruleSet('cnDomains', 108607), ruleSet('cnIp', 5431), ruleSet('ads', 213157)],
+  autoUpdate: proxySettings.rules.autoUpdate,
+  updating: rulesCase === 'updating',
+  lastCheckAt: rulesCase === 'empty' || rulesCase === 'updating' ? null : Date.now() - 5 * 3600_000,
+  ...(rulesCase === 'err' ? { lastError: '经网关下载失败：上游不可达（ECONNREFUSED 127.0.0.1:10808）' } : {}),
+  ...(rulesCase === 'ok' || rulesCase === 'err' ? { via: '网关' } : {}),
+});
+
 const realFetch = window.fetch.bind(window);
 window.fetch = async (input, init) => {
   const url = String(input instanceof Request ? input.url : input);
@@ -152,6 +168,10 @@ window.fetch = async (input, init) => {
       return json({ settings: proxySettings, status: proxyStatus(), restartRequired: prev.mode !== proxySettings.mode });
     }
     return json(proxySettings);
+  }
+  if (url.includes('/api/proxy/rules')) {
+    if (init?.method === 'POST') await new Promise((r) => setTimeout(r, 900));
+    return json(rulesView());
   }
   const kv = (patch: Partial<ProxyKernelView>) => { kernelView = { ...kernelView, ...patch }; return json(kernelView); };
   if (url.includes('/api/proxy/kernel')) return init?.method === 'POST' ? kv({ kernels: kernelView.kernels.map((k) => ({ ...k, installing: true })) }) : json(kernelView);

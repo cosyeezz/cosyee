@@ -8,10 +8,10 @@ import { ProxyMonitor } from './monitor/index.js';
 import { selfCheck } from './selfcheck.js';
 import type { ProxySelfCheckResult } from '@cosyee/shared';
 import { gatewayFetcher, probe204, probeExit } from './exit.js';
-import { ProxyGateway, type GatewayRoute } from './gateway.js';
+import { createRouteMatcher, ProxyGateway, type GatewayRoute, type RouteMatcher } from './gateway.js';
 import { KernelManager, type KernelManagerDeps } from './kernel/manager.js';
 import { SubscriptionSecrets } from './kernel/secrets.js';
-import { createDirectMatcher, type DirectMatcher } from './match.js';
+import { RulesManager, type RulesDeps } from './rules.js';
 import { chromeNeedsRestart, getProxyRuntime, setProxyRuntime } from './runtime.js';
 import { effectiveDirect, mergeSettings, ProxySettingsStore } from './settings.js';
 import { describeUpstream, parseUpstream, upstreamTcpOk, type Upstream } from './upstream.js';
@@ -35,6 +35,7 @@ export interface ProxyServiceDeps {
   now?: () => number;
   secrets?: SubscriptionSecrets;
   /** 测试注入：替换内核管理器的部分依赖 */
+  rules?: Pick<RulesDeps, 'dir' | 'fetch'>;
   kernel?: Partial<KernelManagerDeps>;
 }
 
@@ -44,7 +45,8 @@ export class ProxyService {
   private gatewayError?: string;
   private gateway: ProxyGateway | null = null;
   private portChanged = false;
-  private matcher: DirectMatcher;
+  private matcher: RouteMatcher;
+  readonly rules: RulesManager;
   private upstream: Upstream | null = null;
   private upstreamError: string | undefined;
   private systemCheckedAt = 0;
@@ -72,6 +74,16 @@ export class ProxyService {
   constructor(private readonly deps: ProxyServiceDeps = {}) {
     this.store = deps.store ?? new ProxySettingsStore();
     this.settings = this.store.load();
+    this.rules = new RulesManager({
+      ...deps.rules,
+      settings: () => this.settings.rules,
+      gatewayPort: () => this.settings.mode !== 'off' && this.upstream && this.health.reachable ? this.gateway?.port ?? null : null,
+      readSystemProxy: deps.readSystemProxy,
+      onChange: () => {
+        this.matcher = this.buildMatcher();
+        this.gateway?.revokeDisallowedDirect();
+      },
+    });
     this.matcher = this.buildMatcher();
     this.now = deps.now ?? Date.now;
     this.secrets = deps.secrets ?? new SubscriptionSecrets();
@@ -119,9 +131,8 @@ export class ProxyService {
     return this.kernelChanging;
   }
 
-  private buildMatcher(): DirectMatcher {
-    const d = effectiveDirect(this.settings);
-    return createDirectMatcher(d.cidrs, d.domains);
+  private buildMatcher(): RouteMatcher {
+    return createRouteMatcher(this.settings, this.rules);
   }
 
   getSettings(): ProxySettings {
@@ -129,16 +140,18 @@ export class ProxyService {
   }
 
   /** 网关路由快照 */
-  route(): GatewayRoute {
+  route(): GatewayRoute & { matcher: RouteMatcher } {
     return { mode: this.settings.mode, matcher: this.matcher, upstream: this.upstream, upstreamError: this.upstreamError };
   }
 
   async start(): Promise<void> {
+    this.rules.load();
     if (this.settings.mode !== 'off') await this.activate();
     else this.publish(); // 关闭代理时也要恢复委派直连设置，供历史事件过滤使用。
     this.monitor.configure(this.settings, this.deps.timers);
     if (this.settings.mode === 'kernel') void this.kernel.apply();
     if (this.deps.timers !== false) this.kernel.startTimers();
+    if (this.deps.timers !== false) this.rules.startTimers();
     if (this.deps.timers !== false) {
       this.timers.push(setInterval(() => void this.tick(), TCP_CHECK_MS).unref());
       this.timers.push(setInterval(() => void this.httpCheck(), HTTP_CHECK_MS).unref());
@@ -146,6 +159,7 @@ export class ProxyService {
   }
 
   async stop(): Promise<void> {
+    this.rules.stop();
     this.monitor.stop();
     for (const t of this.timers) clearInterval(t);
     this.timers = [];
@@ -156,6 +170,7 @@ export class ProxyService {
 
   /** 进程退出钩子：同步杀掉内核 */
   killSync(): void {
+    this.rules.stop();
     this.monitor.stop();
     this.kernel.killSync();
   }
@@ -171,6 +186,7 @@ export class ProxyService {
   /** 保存设置并即时生效 */
   async update(patch: Record<string, unknown>): Promise<ProxySettings> {
     const next = mergeSettings(this.settings, patch);
+    const prevRules = this.settings.rules;
     const prevMode = this.settings.mode;
     const upstreamChanged = next.mode !== this.settings.mode || next.customUrl !== this.settings.customUrl;
     this.store.save(next);
@@ -192,6 +208,7 @@ export class ProxyService {
       void this.refreshExit();
     }
     this.monitor.configure(this.settings, this.deps.timers);
+    if (patch.rules !== undefined || (upstreamChanged && this.deps.timers !== false)) this.rules.refreshDue(prevRules);
     return this.getSettings();
   }
 
@@ -296,6 +313,7 @@ export class ProxyService {
       error: ok ? undefined : up ? `连不上上游代理 ${describeUpstream(up)}` : this.upstreamError,
       tcpCheckedAt: this.now(),
     };
+    if (ok && was !== true && this.timers.length) this.rules.refreshDue();
     if (ok && was === false && !this.exit) void this.refreshExit();
   }
 

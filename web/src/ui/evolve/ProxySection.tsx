@@ -3,7 +3,7 @@
 // 上游不可达或网关起不来时一律失败，不会回落直连；直连只能经「直连列表」放行（默认已直连本机、局域网与 tailnet）。
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { BACKEND_LABEL } from '../flow/subagentLabels';
-import { DELEGATE_BACKEND_IDS, type DelegateBackendId, BROWSER_LANGS, VIDEO_DIRECT_DOMAINS, type BrowserLang, type ProxyMode, type ProxySettings, type ProxyStatus } from '@cosyee/shared';
+import { DELEGATE_BACKEND_IDS, type DelegateBackendId, BROWSER_LANGS, type BrowserLang, type ProxyMode, type ProxySettings, type ProxyStatus } from '@cosyee/shared';
 import { api } from '../../core/api';
 import { startVisibleInterval } from '../../core/visibility';
 import { formatAbsoluteTime } from '../sidebar/formatTime';
@@ -11,7 +11,8 @@ import { Icon } from '../icons/Icon';
 import { isProxyStatus } from '../app/ProxyBanner';
 import { ProxyKernelPanel } from './ProxyKernelPanel';
 import { ProxyMonitorPanel } from './ProxyMonitorPanel';
-import { Badge, Button, Chip, SegmentedControl, Select, StatusDot, Switch, TextField, type SegmentedItem, type SelectOption } from '../kit';
+import { ProxyRulesPanel } from './ProxyRulesPanel';
+import { Badge, Button, SegmentedControl, Select, StatusDot, Switch, TextField, type SegmentedItem, type SelectOption } from '../kit';
 
 const POLL_MS = 15_000;
 
@@ -21,7 +22,6 @@ const MODE_ITEMS: readonly SegmentedItem<OnMode>[] = [
   { value: 'custom', label: '自定义上游' },
   { value: 'kernel', label: '内置内核' },
 ];
-const VIDEO_SET = new Set(VIDEO_DIRECT_DOMAINS);
 /** 浏览器语言下拉：本族文字 · 中文名（「跟随出口地区」不重复） */
 export const LANG_OPTIONS: readonly SelectOption<BrowserLang>[] = BROWSER_LANGS.map((l) => ({
   value: l.value,
@@ -84,7 +84,6 @@ export function ProxySection({ active, kick, onNotice, onOptimize }: ProxySectio
   /** 选了「自定义」但还没填上游：先展开输入框，保存时一起提交 */
   const [draftMode, setDraftMode] = useState<OnMode | null>(null);
   const [urlDraft, setUrlDraft] = useState<string | null>(null);
-  const [entryDraft, setEntryDraft] = useState('');
   const [busy, setBusy] = useState<string | null>(null);
   const alive = useRef(true);
   const urlRef = useRef<HTMLInputElement>(null);
@@ -181,23 +180,13 @@ export function ProxySection({ active, kick, onNotice, onOptimize }: ProxySectio
     }
   };
 
-  const addEntry = async () => {
-    if (!settings) return;
-    const e = classifyDirectEntry(entryDraft);
-    if (!e) return;
-    const patch: Partial<ProxySettings> = e.kind === 'cidr'
-      ? { directCidrs: [...settings.directCidrs, e.value] }
-      : { directDomains: [...settings.directDomains, e.value] };
-    if (await save('entry', patch) && alive.current) setEntryDraft('');
-  };
-
   /** 泄露记录「加入直连」：域名加 directDomains，IP 补 /32、/128 加 directCidrs；已在列表里就只提示 */
   const addLeakDirect = async (t: { kind: 'domain' | 'ip'; value: string }): Promise<boolean> => {
     if (!settings) return false;
     const r = leakDirectPatch(settings, t.value);
     if (!r) return false;
     if (!r.patch) { onNotice(`${r.value} 已在直连列表里`); return true; }
-    return save('entry', r.patch, `已把 ${r.value} 加进直连列表，不再报警`, true);
+    return save('list-direct', r.patch, `已把 ${r.value} 加进直连列表，不再报警`, true);
   };
 
   const directBackends = settings?.directBackends ?? [];
@@ -205,13 +194,6 @@ export function ProxySection({ active, kick, onNotice, onOptimize }: ProxySectio
     if (directBackends.includes(backend) === direct) return true;
     const next = direct ? [...directBackends, backend] : directBackends.filter((id) => id !== backend);
     return save('backend', { directBackends: next }, undefined, true);
-  };
-
-  const removeEntry = (kind: 'cidr' | 'domain', value: string) => {
-    if (!settings) return;
-    void save('entry', kind === 'cidr'
-      ? { directCidrs: settings.directCidrs.filter((x) => x !== value) }
-      : { directDomains: settings.directDomains.filter((x) => x !== value) });
   };
 
   const badge = proxyBadge(status);
@@ -231,11 +213,6 @@ export function ProxySection({ active, kick, onNotice, onOptimize }: ProxySectio
   const exit = status?.exit;
   const urlValue = urlDraft ?? settings.customUrl;
   const urlDirty = urlDraft !== null && urlDraft.trim() !== settings.customUrl;
-  const entries = [
-    ...settings.directCidrs.map((v) => ({ kind: 'cidr' as const, value: v })),
-    ...settings.directDomains.filter((v) => !VIDEO_SET.has(v)).map((v) => ({ kind: 'domain' as const, value: v })),
-  ];
-  const videoEntries = settings.directDomains.filter((v) => VIDEO_SET.has(v));
   const blockedText = on && status
     ? status.gatewayError
       ? `网关未启动，已阻断全部外网：${status.gatewayError}`
@@ -243,19 +220,6 @@ export function ProxySection({ active, kick, onNotice, onOptimize }: ProxySectio
         ? '上游不可达，已拦截外网。直连列表里的地址不受影响。'
         : null
     : null;
-  const entryChip = (kind: 'cidr' | 'domain', value: string) => (
-    <Chip
-      key={`${kind}:${value}`}
-      size="sm"
-      className="cz-evolve-proxy__chip"
-      disabled={busy === 'entry'}
-      onRemove={() => removeEntry(kind, value)}
-      removeLabel={`删除 ${value}`}
-    >
-      {value}
-    </Chip>
-  );
-
   return (
     <section className="cz-evolve-sec cz-evolve-proxy">
       <div className="cz-evolve-proxy__master">
@@ -415,32 +379,7 @@ export function ProxySection({ active, kick, onNotice, onOptimize }: ProxySectio
             <span className="cz-evolve-dim">代理开启时生效；时区始终跟随出口</span>
           </div>
 
-          <h4 className="cz-evolve-proxy__sub">直连列表</h4>
-          <div className="cz-evolve-proxy__chips">
-            {entries.map((e) => entryChip(e.kind, e.value))}
-            <TextField
-              size="sm"
-              className="cz-evolve-proxy__add"
-              aria-label="添加直连条目"
-              placeholder="IP、网段或域名，回车添加"
-              spellCheck={false}
-              value={entryDraft}
-              disabled={busy === 'entry'}
-              onChange={(e) => setEntryDraft(e.target.value)}
-              onKeyDown={(e) => { if (e.key === 'Enter') void addEntry(); }}
-            />
-          </div>
-          {videoEntries.length > 0 && (
-            <div className="cz-evolve-proxy__preset">
-              <span className="cz-evolve-dim">预置 · 国内视频</span>
-              <div className="cz-evolve-proxy__chips">
-                {videoEntries.map((v) => entryChip('domain', v))}
-              </div>
-            </div>
-          )}
-          <div className="cz-evolve-net__hint">
-            列表里的地址会绕过代理直连；改动后重启服务与客户端生效。另已默认直连本机、局域网（10/8、172.16/12、192.168/16）、tailnet（100.64/10、.ts.net）与 .local。域名后缀同时匹配子域。
-          </div>
+          <ProxyRulesPanel active={active} settings={settings} busy={busy} save={save} onNotice={onNotice} />
 
           <h4 className="cz-evolve-proxy__sub">委派走代理</h4>
           <div className="cz-evolve-proxy__opt">
@@ -461,7 +400,7 @@ export function ProxySection({ active, kick, onNotice, onOptimize }: ProxySectio
 
           <ProxyMonitorPanel
             onSetBackendDirect={(id) => setBackendDirect(id, true)}
-            savingDirect={busy === 'backend' || busy === 'entry'}
+            savingDirect={busy === 'backend' || busy === 'list-direct'}
             active={active}
             proxyOn={on}
             enabled={settings.monitor.enabled}

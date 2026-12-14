@@ -661,8 +661,6 @@ dd.cz-evolve-net__cands { margin-top: 0; }
   background: color-mix(in srgb, var(--danger) 8%, transparent); font-size: var(--fs-xs); color: var(--text);
 }
 .cz-evolve-proxy__block > .icon { flex: none; margin-top: 2px; color: var(--danger); }
-.cz-evolve-proxy__preset { display: flex; flex-direction: column; gap: var(--sp-1); margin-top: var(--sp-2); }
-.cz-evolve-proxy__preset > .cz-evolve-dim { font-size: var(--fs-2xs); }
 .cz-evolve-proxy__row { display: flex; align-items: center; gap: 6px; }
 .cz-evolve-proxy__url { flex: 1 1 auto; min-width: 0; font-family: var(--font-mono); }
 .cz-evolve-proxy__row > .ui-btn { flex: none; }
@@ -685,6 +683,32 @@ dd.cz-evolve-net__cands { margin-top: 0; }
 .cz-evolve-proxy__chips { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .cz-evolve-proxy__chip { font-family: var(--font-mono); font-weight: 500; }
 .cz-evolve-proxy__add { flex: 1 1 200px; min-width: 160px; max-width: 320px; }
+
+/* 分流规则：三块规则集 + 更新行 + 自定义三组 */
+.cz-proxy-rules__sets { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: var(--sp-2); }
+.cz-proxy-rules__set {
+  display: flex; flex-direction: column; gap: 2px; min-width: 0; padding: 10px 12px 10px;
+  border: 1px solid var(--border); border-radius: var(--r-md); background: var(--bg-elev);
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--text) 5%, transparent);
+  transition: opacity 160ms ease;
+}
+.cz-proxy-rules__set.is-off { background: transparent; border-style: dashed; }
+.cz-proxy-rules__set.is-off .cz-proxy-rules__count { color: var(--text-3); }
+.cz-proxy-rules__set-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: var(--ctl-sm); }
+.cz-proxy-rules__set-name { display: inline-flex; align-items: center; gap: 6px; min-width: 0; font-size: var(--fs-xs); font-weight: 600; color: var(--text); }
+.cz-proxy-rules__set-action { font-weight: 400; color: var(--text-3); }
+.cz-proxy-rules__count { display: flex; align-items: baseline; gap: 4px; font-size: var(--fs-xl); font-weight: 600; line-height: 1.25; color: var(--text); font-variant-numeric: tabular-nums; }
+.cz-proxy-rules__unit { font-size: var(--fs-2xs); font-weight: 400; color: var(--text-3); }
+.cz-proxy-rules__set-desc { font-size: var(--fs-2xs); color: var(--text-3); overflow-wrap: anywhere; }
+.cz-proxy-rules__update { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 10px; margin-top: var(--sp-2); font-size: var(--fs-xs); color: var(--text); }
+.cz-proxy-rules__auto { display: inline-flex; align-items: center; gap: 6px; min-height: var(--ctl-sm); }
+.cz-proxy-rules__meta { flex: 1 1 auto; min-width: 0; font-size: var(--fs-2xs); color: var(--text-3); font-variant-numeric: tabular-nums; }
+.cz-proxy-rules__update > .ui-btn { flex: none; }
+.cz-proxy-rules__err { margin-top: 4px; font-size: var(--fs-2xs); color: var(--danger); overflow-wrap: anywhere; }
+.cz-proxy-rules__lists { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: var(--sp-2) var(--sp-3); align-items: start; }
+.cz-proxy-rules__list { display: contents; }
+.cz-proxy-rules__list-label { display: inline-flex; align-items: center; gap: 6px; min-height: var(--ctl-sm); font-size: var(--fs-xs); color: var(--text-2); }
+@media (prefers-reduced-motion: reduce) { .cz-proxy-rules__set { transition: none; } }
 
 /* ───── 记忆 ───── */
 .cz-evolve-issue__watch { color: var(--text-2); font-variant-numeric: tabular-nums; }
