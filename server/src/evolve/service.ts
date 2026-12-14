@@ -344,6 +344,7 @@ export class EvolveService {
     } else if (!this.closed) {
       this.monitor.startTimer();
       this.startMaintenance();
+      this.startUpstreamCheck();
     }
     this.opts.onEnabledChange?.(next);
     this.opts.broadcast({ t: 'evolve', summary: this.issues.summary() });
@@ -1026,6 +1027,11 @@ export class EvolveService {
     return git(['cat-file', '-e', `${hash}^{commit}`]);
   }
 
+  /** 首次检查由服务端在代理启动后触发。 */
+  startUpstreamCheck(): void {
+    if (!this.closed && this._enabled) this.upstream.maybeCheckInBackground();
+  }
+
   private startMaintenance(): void {
     this.runMemoryScan();
     scheduler.upsertKeyed({
@@ -1038,7 +1044,6 @@ export class EvolveService {
       schedule: { kind: 'interval', everyMs: MEMORY_SCAN_INTERVAL_MS },
       run: () => this.runMemoryScan(),
     }, this.schedulerKey);
-    this.upstream.maybeCheckInBackground();
     scheduler.upsertKeyed({
       id: 'evolve.upstream-check',
       owner: this.schedulerOwner,

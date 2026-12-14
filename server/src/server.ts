@@ -273,6 +273,11 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   const bindHost = opts.host ?? process.env.COSYEE_HOST ?? '127.0.0.1';
   if (bindHost !== TAILSCALE_MODE && !net.isIPv4(bindHost)) throw new Error(`监听地址必须是 IPv4 地址或 tailscale: ${bindHost}`);
   const wantPort = opts.port ?? (process.env.COSYEE_PORT ? Number(process.env.COSYEE_PORT) : 7878);
+  // 先建立代理或阻断外网，再初始化可能出网的服务。
+  let broadcastGlobal: (msg: ServerMsg) => void = () => {};
+  const proxy = new ProxyService({ broadcast: m => broadcastGlobal(m) });
+  await proxy.start().catch((e) => console.error('[proxy] 启动失败:', e));
+
   const webDist = opts.webDist === undefined ? findWebDist() : opts.webDist;
 
   const store = new StateStore(opts.stateFile);
@@ -587,7 +592,6 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       console.warn(`[assets] 同步 ${d} 失败:`, e);
     }
   }
-  let broadcastGlobal: (msg: ServerMsg) => void = () => {};
   let rerenderSkills: () => void = () => {};
   let conflictScan: OneShotModelFn;
   let oneShotModel: OneShotModelFn = () => Promise.reject(new Error('一次性模型调用器尚未初始化'));
@@ -612,6 +616,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     conflictScan: (...args) => conflictScan(...args),
     oneShot: (sys, prompt, sig) => oneShotModel(sys, prompt, sig),
   });
+  evolve.startUpstreamCheck();
   // 自装 skill 原件末尾的「上报」区块：纳入状态、开关切换与启动时同步；失败只记日志
   function syncUserSkillBlocks(): void {
     try {
@@ -625,9 +630,6 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     dataHome: dataHome(),
     skillPath: path.join(dataHome(), 'claude-plugin', 'skills', 'toolkit', 'tailnet', 'SKILL.md'),
   });
-  // 内置代理：本地网关 + 注入（mode≠off 时启动网关、写代理环境变量、装全局 dispatcher）
-  const proxy = new ProxyService({ broadcast: m => broadcastGlobal(m) });
-  await proxy.start().catch((e) => console.error('[proxy] 启动失败:', e));
   network.start();
   // 工具箱「文件传输」：后台用本机 tailscaled 接收 Taildrop 文件（没有 tailscale 时只记状态，不报错）
   const transfer = new TransferService({ dir: path.join(dataHome(), 'files'), broadcast: (msg) => broadcastGlobal(msg) });

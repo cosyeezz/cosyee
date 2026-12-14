@@ -469,6 +469,35 @@ describe('设置与服务', () => {
     resetProxyRuntimeForTest();
   });
 
+  it.each(['system', 'off'] as const)('构造后、启动前的全局代理分流：%s', async (mode) => {
+    const store = new ProxySettingsStore(path.join(dir, 'settings.json'));
+    store.save({ ...defaultProxySettings(), mode });
+    const prev = getGlobalDispatcher();
+    const svc = new ProxyService({ store, timers: false, readSystemProxy: async () => null });
+    try {
+      const dispatcher = getGlobalDispatcher() as CosyeeDispatcher;
+      expect(dispatcher).toBeInstanceOf(CosyeeDispatcher);
+      const pick = () => dispatcher.pick('https://api.github.com');
+      if (mode === 'off') {
+        expect(pick().via).toBe('direct');
+        return;
+      }
+      expect(getProxyRuntime()).toMatchObject({ mode, gatewayPort: null, gatewayError: expect.stringContaining('启动中') });
+      expect(pick).toThrow('已阻断外网');
+      expect(process.env.HTTPS_PROXY).toBe('http://127.0.0.1:1');
+      await svc.start();
+      expect(getProxyRuntime().gatewayError).toBeUndefined();
+      expect(pick().via).toBe('gateway');
+      expect(process.env.HTTPS_PROXY).toBe(`http://127.0.0.1:${getProxyRuntime().gatewayPort}`);
+    } finally {
+      await svc.stop();
+      setGlobalDispatcher(prev);
+      resetProxyRuntimeForTest();
+      applyProxyEnv();
+      resetProxyEnvForTest();
+    }
+  });
+
   async function coldProxy(upstreamWaitMs = 10_000) {
     const store = new ProxySettingsStore(path.join(dir, 'settings.json'));
     store.save({ ...defaultProxySettings(), mode: 'kernel' });

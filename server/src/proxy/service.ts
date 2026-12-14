@@ -112,6 +112,13 @@ export class ProxyService {
   constructor(private readonly deps: ProxyServiceDeps = {}) {
     this.store = deps.store ?? new ProxySettingsStore();
     this.settings = this.store.load();
+    if (deps.applyGlobals !== false) {
+      installGlobalDispatcher();
+      if (this.settings.mode !== 'off') {
+        this.gatewayError = '网关启动中，已阻断外网';
+        this.publish();
+      }
+    }
     this.rules = new RulesManager({
       ...deps.rules,
       settings: () => this.settings.rules,
@@ -260,7 +267,6 @@ export class ProxyService {
 
   /** 确保网关在跑、解析上游、发布运行时 */
   private async activate(): Promise<void> {
-    if (this.deps.applyGlobals !== false) installGlobalDispatcher();
     this.publish();
     try {
       await this.ensureGateway();
