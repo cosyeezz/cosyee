@@ -1,7 +1,9 @@
 // 内置浏览器登录态保持与自动续期（keep-login）的前后端共用类型。
 // 服务端只存条目元数据与检测结果，绝不持久化 cookie 值或页面正文。
 
-export type KeepLoginSource = 'mail' | 'manual';
+import type { SocialPlatform } from './protocol';
+
+export type KeepLoginSource = 'mail' | 'manual' | 'social';
 
 export type KeepLoginResult = 'ok' | 'logged_out' | 'risk' | 'error';
 
@@ -51,10 +53,16 @@ export interface KeepLoginItem {
   intervalHours: number;
   /** 是否启用定期检查 */
   enabled: boolean;
-  /** 来源：mail = 邮箱账号自动同步，manual = 浏览器面板手动添加 */
+  /** 来源：mail = 邮箱账号自动同步，manual = 浏览器面板手动添加，social = 社交站点固定条目 */
   source: KeepLoginSource;
   /** source === 'mail' 时对应的邮箱账号 id */
   mailAccountId?: string;
+  /** source === 'social' 时对应的社交站点（固定条目，不可删除） */
+  platform?: SocialPlatform;
+  /** 仅列表接口返回：社交站点当前是否已登录（null = 读不到） */
+  socialLoggedIn?: boolean | null;
+  /** 仅列表接口返回：社交站点冷却截止时间（ms），没在冷却 = null */
+  cooldownUntil?: number | null;
   /** 最近一次完成检查的时间戳（ms）；因条件跳过时不更新 */
   lastCheckAt?: number;
   /** 最近一次有效检查的结果；error 不覆盖之前的 ok/logged_out */
@@ -99,4 +107,5 @@ export interface KeepLoginMailSyncAccount {
   email: string;
   webLoginUrl?: string;
   keepLogin?: boolean;
+  profile?: string;
 }

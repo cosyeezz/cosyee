@@ -483,6 +483,72 @@ describe('KeepLoginService', () => {
     expect(item.id).toBeTruthy();
   });
 
+  it('手动关联未绑定身份的凭据，只有完整快照确认凭据删除才清理', () => {
+    const svc = new KeepLoginService({ file: path.join(mkTmp(), 'kl.json'), getSession: () => makeSession() });
+    const item = svc.upsert({ url: 'https://example.com/', vaultItemId: 'v' });
+    svc.syncFromVaultLogins([]);
+    svc.syncFromVaultLogins([{ id: 'v', url: item.url }], new Set(['v']));
+    expect(svc.list()).toEqual([item]);
+    svc.syncFromVaultLogins([], new Set());
+    expect(svc.list()).toEqual([]);
+  });
+
+  it('Vault 自动同步保留暂停和 OTP，重复快照不写入，解绑取消调度', () => {
+    const scheduler = fakeScheduler();
+    const onChanged = vi.fn();
+    const svc = new KeepLoginService({ file: path.join(mkTmp(), 'kl.json'), scheduler, onChanged, getSession: () => makeSession() });
+    svc.start();
+    const acc = { id: 'a', url: 'https://example.com', profile: 'work', username: 'me' };
+    svc.syncFromVaultLogins([acc, { ...acc, id: 'bad', url: 'file:///tmp' }, { ...acc, id: 'old', profile: ' ' }]);
+    expect(svc.list()).toMatchObject([{ id: 'vault_a', vaultItemId: 'a', account: 'me', enabled: true }]);
+    svc.upsert({ id: 'vault_a', url: acc.url, enabled: false, otpItemId: 'otp' });
+    onChanged.mockClear();
+    svc.syncFromVaultLogins([acc]);
+    expect(onChanged).not.toHaveBeenCalled();
+    svc.syncFromVaultLogins([{ ...acc, username: '', profile: 'home', url: 'https://other.com' }]);
+    expect(svc.list()).toMatchObject([{ id: 'vault_a', enabled: false, otpItemId: 'otp', profile: 'home', expectHost: 'other.com' }]);
+    expect(svc.list()[0]?.account).toBeUndefined();
+    svc.syncFromVaultLogins([], new Set(['a']));
+    expect(svc.list()).toEqual([]);
+    expect(scheduler.jobs.size).toBe(0);
+  });
+
+  it('按身份、域名和忽略大小写的账号关联已有手动记录', () => {
+    const svc = new KeepLoginService({ file: path.join(mkTmp(), 'kl.json'), getSession: () => makeSession() });
+    const item = svc.upsert({ url: 'https://example.com/', profile: 'work', account: 'ME', enabled: false });
+    svc.syncFromVaultLogins([{ id: 'v', url: item.url, profile: 'work', username: 'me' }]);
+    expect(svc.list()).toMatchObject([{ id: item.id, vaultItemId: 'v', enabled: false }]);
+  });
+
+  it('新增身份独立读取社交状态，邮箱换身份后原地更新，删除身份清理全部调度与持久化条目', async () => {
+    const file = path.join(mkTmp(), 'kl.json');
+    const profiles = ['default'];
+    const scheduler = fakeScheduler();
+    const states = vi.fn(async (p: string) => ({ states: { bilibili: p === 'work' } }));
+    const svc = new KeepLoginService({ file, scheduler, getSession: () => makeSession(), socialSites: true,
+      listProfiles: () => profiles, social: { states, cooldownUntil: () => null, markBlocked: vi.fn() } });
+    svc.start();
+    expect(await svc.listView('unknown')).toEqual([]);
+    profiles.push('work');
+    const items = await svc.listView();
+    expect(items).toHaveLength(14);
+    expect(items.find(i => i.id === 'social_bilibili')?.socialLoggedIn).toBe(false);
+    expect(items.find(i => i.id === 'social_work_bilibili')?.socialLoggedIn).toBe(true);
+    expect(states).toHaveBeenCalledTimes(2);
+    const mail = { id: 'm', email: 'a@example.com', keepLogin: true, webLoginUrl: 'https://mail.example.com/' };
+    svc.syncFromMail([mail]);
+    svc.syncFromMail([{ ...mail, profile: ' work ' }]);
+    expect(svc.list().filter(i => i.source === 'mail')).toMatchObject([{ id: 'mail_m', profile: 'work' }]);
+    svc.upsert({ url: 'https://example.com', profile: 'work' });
+    expect(scheduler.jobs.size).toBe(16);
+    profiles.pop();
+    svc.removeProfile('work');
+    svc.removeProfile('default');
+    expect(svc.list('work')).toEqual([]);
+    expect(scheduler.jobs.size).toBe(7);
+    expect(JSON.parse(fs.readFileSync(file, 'utf8')).items).toHaveLength(7);
+  });
+
   it('syncFromMail 增改删同步且不影响 manual 条目', () => {
     const dir = mkTmp();
     const onChanged = vi.fn();
@@ -689,6 +755,95 @@ describe('KeepLoginService', () => {
     await svc.checkNow(item.id);
     expect(svc.list()[0].renewState).toBeUndefined();
     expect(onLoggedOut).toHaveBeenCalledTimes(1);
+  });
+
+  describe('社交站点固定条目', () => {
+    const H = 3600000;
+    const sess = (value: string) => ({ name: 'SESSDATA', domain: '.bilibili.com', expires: 1800000000, value,
+      httpOnly: true, secure: true, path: '/' } as BrowserCookie);
+    function setup(opts: { loggedIn?: boolean | null; cooldown?: number | null; page?: Partial<PageCheckSnapshot>; cookie?: string } = {}) {
+      const scheduler = fakeScheduler();
+      const clock = { now: 1700000000000 };
+      const now = clock.now;
+      const file = path.join(mkTmp(), 'kl.json');
+      const visitTab = vi.fn(async () => ({ finalUrl: 'https://www.bilibili.com/', title: '哔哩哔哩', text: '推荐视频', status: 200, ...opts.page }));
+      const markBlocked = vi.fn();
+      const onLoggedOut = vi.fn();
+      const social = { states: vi.fn(async () => ({ states: { bilibili: opts.loggedIn ?? true, douyin: false } })),
+        cooldownUntil: vi.fn(() => opts.cooldown ?? null), markBlocked };
+      const svc = new KeepLoginService({ file, scheduler, platform: 'win32', now: () => clock.now, random: () => 0, socialSites: true,
+        social, visitTab, onLoggedOut, getSession: () => makeSession({ cookies: async () => opts.cookie === undefined ? [sess('v')] : opts.cookie ? [sess(opts.cookie)] : [] }) });
+      svc.start();
+      const run = async (id: string, manual = true) => {
+        const skip = vi.fn();
+        await scheduler.jobs.get('browser.keepLogin.refresh:' + id)!.run({ now: () => clock.now, signal: new AbortController().signal,
+          attempt: 0, setNextAt: vi.fn(), skip, manual } as never);
+        return skip;
+      };
+      return { svc, scheduler, visitTab, markBlocked, social, file, now, clock, run, onLoggedOut };
+    }
+
+    it('补齐 7 个要登录的站点，公众号不列，已存在只修正站点信息', () => {
+      const { svc, scheduler, file } = setup();
+      const social = svc.list().filter(i => i.source === 'social');
+      expect(social.map(i => i.platform)).toEqual(['bilibili', 'douyin', 'xiaohongshu', 'youtube', 'tiktok', 'x', 'linuxdo']);
+      expect(social[0]).toMatchObject({ id: 'social_bilibili', url: 'https://www.bilibili.com/', expectHost: 'bilibili.com',
+        name: 'B站', enabled: true, intervalHours: 24, profile: 'default' });
+      expect(scheduler.jobs.has('browser.keepLogin.refresh:social_bilibili')).toBe(true);
+      svc.upsert({ id: 'social_bilibili', url: 'https://evil.example/', name: 'x', enabled: false });
+      const again = new KeepLoginService({ file, getSession: () => makeSession(), socialSites: true });
+      expect(again.list().filter(i => i.source === 'social')).toHaveLength(7);
+      expect(again.get('social_bilibili')).toMatchObject({ url: 'https://www.bilibili.com/', name: 'B站', enabled: false });
+    });
+
+    it('不可删除，不能新建或重复添加同站点', () => {
+      const { svc } = setup();
+      expect(() => svc.remove('social_douyin')).toThrow(expect.objectContaining({ status: 409, code: 'social_fixed' }));
+      expect(() => svc.upsert({ url: 'https://www.bilibili.com/', expectHost: 'bilibili.com' }))
+        .toThrow(expect.objectContaining({ status: 409, code: 'social_fixed' }));
+      expect(() => svc.upsert({ url: 'https://a.example/', source: 'social' })).toThrow(expect.objectContaining({ status: 400 }));
+    });
+
+    it('未登录跳过且不访问页面、不发掉线提醒', async () => {
+      const { svc, run, visitTab, onLoggedOut } = setup({ loggedIn: false });
+      const skip = await run('social_bilibili');
+      expect(skip).toHaveBeenCalledWith('未登录，跳过');
+      expect(visitTab).not.toHaveBeenCalled();
+      expect(onLoggedOut).not.toHaveBeenCalled();
+      expect(svc.get('social_bilibili')).toMatchObject({ lastResult: 'logged_out', error: '未登录' });
+      await svc.checkNow('social_bilibili');
+      expect(visitTab).not.toHaveBeenCalled();
+    });
+
+    it('冷却中跳过并排到冷却结束；手动立即刷新返回 409', async () => {
+      const { svc, run, visitTab, now, clock } = setup({ cooldown: 1700000000000 + H });
+      clock.now = now + 10 * 60000;
+      const skip = await run('social_bilibili', false);
+      expect(skip).toHaveBeenCalledWith('站点冷却中');
+      expect(visitTab).not.toHaveBeenCalled();
+      expect(svc.get('social_bilibili').nextDueAt).toBe(now + H);
+      await expect(svc.checkNow('social_bilibili')).rejects.toMatchObject({ status: 409, code: 'site_cooldown' });
+    });
+
+    it('已登录正常续期，以登录 Cookie 为准；风控时站点同步冷却', async () => {
+      const { svc, run, visitTab, markBlocked } = setup({ page: { text: '扫码登录 推荐' } });
+      await run('social_bilibili');
+      expect(visitTab).toHaveBeenCalledOnce();
+      expect(svc.get('social_bilibili').lastResult).toBe('ok');
+      const risky = setup({ page: { status: 412 } });
+      await risky.run('social_bilibili');
+      expect(risky.svc.get('social_bilibili')).toMatchObject({ lastResult: 'risk', riskStreak: 1 });
+      expect(risky.markBlocked).toHaveBeenCalledWith('bilibili', expect.any(String));
+      expect(markBlocked).not.toHaveBeenCalled();
+    });
+
+    it('列表附带登录态与冷却', async () => {
+      const { svc } = setup({ cooldown: 1700000000000 + H });
+      const view = await svc.listView();
+      expect(view.find(i => i.id === 'social_bilibili')).toMatchObject({ socialLoggedIn: true, cooldownUntil: 1700000000000 + H });
+      expect(view.find(i => i.id === 'social_douyin')).toMatchObject({ socialLoggedIn: false });
+      expect(view.find(i => i.id === 'social_x')?.socialLoggedIn).toBeNull();
+    });
   });
 });
 

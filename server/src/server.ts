@@ -1508,7 +1508,10 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     file: path.join(opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), 'checkin.json'),
   });
   const vault = new VaultService({
-    onLockChange: event => broadcastGlobal(event),
+    onLockChange: event => {
+      broadcastGlobal(event);
+      if (event.state === 'unlocked') syncVaultKeepLogin();
+    },
     getSettings: () => store.getVaultSettings(),
     setSettings: patch => store.setVaultSettings(patch),
     dir: () => path.join(dataHome(), 'vault'),
@@ -1662,6 +1665,19 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     serverPort: () => actualPort,
     fromLocal,
     onTabConflict: (info) => evolve.reportTabConflict(info),
+    onProfileDeleted: async profileId => {
+      keepLogin.removeProfile(profileId);
+      if (!vault.isEnabled() || vault.isLocked()) return;
+      for (const it of vault.listItems()) {
+        if (it.del || it.mergedInto) continue;
+        const p: Record<string, null> = {};
+        for (const key of ['login.profile', 'mail.profile']) {
+          const value = it.params[key];
+          if (typeof value === 'string' && value.trim() === profileId) p[key] = null;
+        }
+        if (Object.keys(p).length) vault.putItem(it.id, { p });
+      }
+    },
   });
   proxy.monitor.chromePids = () => browser.status().profiles.filter(p => p.running)
     .map(p => browser.session(p.id).chrome.processPid()).filter((pid): pid is number => !!pid);
@@ -1678,19 +1694,55 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   });
   const keepLogin = new KeepLoginService({
     file: path.join(dataHome(), 'browser', 'keep-login.json'),
+    socialSites: true,
+    listProfiles: () => browser.status().profiles.map(p => p.id),
     getSession: (profile) => browser.session(profile),
     onLoggedOut: (item) => broadcastGlobal({ t: 'browser.login', item }),
     onChanged: () => broadcastGlobal({ t: 'browser.login.changed' }),
   });
   const syncMailKeepLogin = () => {
+    if (vault.isEnabled() && vault.isLocked()) return;
     try {
-      const list = mail.listAccounts() as Array<{ id: string; email: string; webLoginUrl?: string; keepLogin?: boolean }>;
-      keepLogin.syncFromMail(list);
+      const profiles = new Set(browser.status().profiles.map(p => p.id));
+      keepLogin.syncFromMail(mail.listAccounts().filter(a => !a.profile?.trim() || profiles.has(a.profile.trim())));
     } catch (e) {
       console.warn('[keep-login] 同步邮箱保持登录条目失败:', e);
     }
   };
-  syncMailKeepLogin();
+  function syncVaultKeepLogin() {
+    if (!vault.isEnabled() || vault.isLocked()) return;
+    try {
+      const items = vault.listItems().filter(it => !it.del && !it.mergedInto);
+      const profiles = new Set(browser.status().profiles.map(p => p.id));
+      const accounts = items.flatMap(it => {
+        if (!it.types.includes('login')) return [];
+        const profile = it.params['login.profile'];
+        if (typeof profile !== 'string' || !profiles.has(profile.trim())) return [];
+        const urls = it.params['login.url'];
+        const url = (Array.isArray(urls) ? urls : [urls]).find((v): v is string =>
+          typeof v === 'string' && /^https?:\/\//i.test(v.trim()) && URL.canParse(v));
+        if (!url) return [];
+        const username = it.params['login.username'];
+        return [{ id: it.id, title: it.title, profile, url, username: typeof username === 'string' ? username : undefined,
+          otpItemId: it.types.includes('otp') ? it.id : undefined }];
+      });
+      keepLogin.syncFromVaultLogins(accounts, new Set(items.map(it => it.id)));
+    } catch (e) {
+      console.warn('[keep-login] 同步保险箱账号失败:', e);
+    }
+    syncMailKeepLogin();
+  }
+  vault.onEnabled(syncVaultKeepLogin);
+  let pendingVaultSync = false;
+  vault.onChange(kind => {
+    if (kind !== 'item' || pendingVaultSync) return;
+    pendingVaultSync = true;
+    queueMicrotask(() => {
+      pendingVaultSync = false;
+      syncVaultKeepLogin();
+    });
+  });
+  if (!vault.isEnabled()) syncMailKeepLogin();
   const origMailCreate = mail.createAccount.bind(mail);
   mail.createAccount = async (...args) => {
     const out = await origMailCreate(...args);
@@ -1820,16 +1872,21 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     ffmpeg: ffmpegEngine,
     ytdlp: ytdlpEngine,
     browser: {
-      running: () => browser.session().status().running,
-      isUserControl: () => browser.session().isUserControl(),
-      cdpUrl: () => browser.session().cdpUrl(),
-      cookies: () => browser.session().cookies(),
-      userAgent: () => browser.session().userAgent(),
+      running: (p = 'default') => browser.session(p).status().running,
+      isUserControl: (p = 'default') => browser.session(p).isUserControl(),
+      cdpUrl: (p = 'default') => browser.session(p).cdpUrl(),
+      cookies: (p = 'default') => browser.session(p).cookies(),
+      userAgent: (p = 'default') => browser.session(p).userAgent(),
     },
     speech,
     settings: { get: () => store.getVideoSettings(), set: (patch) => store.setVideoSettings(patch) },
     onJob: (job) => manager.notifyVideoJob(job),
-    loginStates,
+    loginStates: (p = 'default') => loginStates(p),
+  });
+  keepLogin.setSocial({
+    states: loginStates,
+    cooldownUntil: (p) => video.gate.status()[p]?.cooldownUntil ?? null,
+    markBlocked: (p, reason) => video.gate.markBlocked(p, reason),
   });
   const twoFa = new TwoFaService({
     dir: () => path.join(dataHome(), '2fa'),

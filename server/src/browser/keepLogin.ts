@@ -11,6 +11,7 @@ import type {
   KeepLoginMailSyncAccount,
   KeepLoginResult,
   KeepLoginSource,
+  SocialPlatform,
 } from '@cosyee/shared';
 import { ScheduleError } from '../scheduler/spec.js';
 import { scheduler } from '../scheduler/index.js';
@@ -19,6 +20,7 @@ import { detectRisk } from '../video/risk.js';
 import { withBackgroundTab } from './cdpTab.js';
 import { isHeadlessHost as defaultIsHeadlessHost } from './chrome.js';
 import type { BrowserCookie } from './manager.js';
+import { SOCIAL_SITES, loggedInFrom } from './sites.js';
 
 import { computeNextRefreshAt, expiryRefreshAt, extractAccountFromTitle, hostMatches, pickLoginCookie, renewalResult, siteLabelFor } from './keepLoginCookies.js';
 import type { LoginPlan } from './keepLoginFlow.js';
@@ -44,6 +46,9 @@ export const DEFAULT_LOGOUT_HOSTS: readonly string[] = [
   'accounts.google.com',
   'login.live.com',
   'login.microsoftonline.com',
+  // iCloud 网页登录表单在 idmsa.apple.com 的 iframe 里
+  'idmsa.apple.com',
+  'appleid.apple.com',
 ];
 
 /** 标题里直接出现即视为登录页 */
@@ -81,6 +86,20 @@ export interface KeepLoginSessionLike {
   cookies(): Promise<BrowserCookie[]>;
 }
 
+/** 社交站点固定条目用到的登录态与冷却（video 服务创建后经 setSocial 注入） */
+export interface KeepLoginSocial {
+  /** 读站点登录态（不启动浏览器，有缓存） */
+  states(profile: string): Promise<{ states: Partial<Record<SocialPlatform, boolean | null>> }>;
+  /** 站点冷却截止时间（ms）；没在冷却返回 null 或过去的时间 */
+  cooldownUntil(p: SocialPlatform): number | null;
+  /** 续期命中风控时让站点进入冷却 */
+  markBlocked(p: SocialPlatform, reason: string): void;
+}
+
+/** 需要登录的社交站点（公众号等免登录站点不列） */
+const SOCIAL_LOGIN_SITES = SOCIAL_SITES.filter(s => s.login === 'cookie');
+const socialId = (p: SocialPlatform, profile = 'default') => profile === 'default' ? 'social_' + p : 'social_' + profile + '_' + p;
+
 export interface KeepLoginOptions {
   /** 持久化文件路径（<dataHome>/browser/keep-login.json） */
   file: string;
@@ -100,6 +119,10 @@ export interface KeepLoginOptions {
   platform?: NodeJS.Platform;
   isHeadlessHost?: () => boolean;
   scheduler?: Pick<typeof scheduler, 'upsertKeyed' | 'pause' | 'resume' | 'unregister' | 'reschedule'>;
+  social?: KeepLoginSocial;
+  /** 补齐社交站点固定条目（正式服务开启；单测按需开启） */
+  socialSites?: boolean;
+  listProfiles?: () => string[];
 }
 
 interface StoredKeepLoginItem extends KeepLoginItem {
@@ -174,8 +197,15 @@ export function riskBackoffHours(streak: number): number {
   return RISK_BACKOFF_HOURS[idx]!;
 }
 
-function sameKey(a: KeepLoginItem, b: KeepLoginItem) {
+function sameKey(a: KeepLoginItem, b: Pick<KeepLoginItem, 'profile' | 'expectHost' | 'account'>) {
   return a.profile === b.profile && a.expectHost === b.expectHost && a.account?.toLowerCase() === b.account?.toLowerCase();
+}
+
+function canMerge(a: KeepLoginItem, b: KeepLoginItem) {
+  if (!sameKey(a, b)) return false;
+  if (a.source === 'social' || b.source === 'social') return a.id === b.id;
+  if (a.id.startsWith('vault_') || b.id.startsWith('vault_')) return a.id === b.id;
+  return true;
 }
 
 function selectCookie(item: StoredKeepLoginItem, now: number) {
@@ -275,6 +305,68 @@ export class KeepLoginService {
   constructor(opts: KeepLoginOptions) {
     this.opts = opts;
     this.load();
+    if (opts.socialSites) this.ensureSocial();
+  }
+
+  /** video 服务创建后注入社交站点登录态与冷却 */
+  setSocial(social: KeepLoginSocial): void {
+    this.opts.social = social;
+  }
+
+  /** 补齐社交站点固定条目：已存在只修正站点信息，保留开关与检查结果 */
+  private ensureSocial(profiles?: string[]): void {
+    let changed = false;
+    const ps = [...new Set(['default', ...(this.opts.listProfiles?.() ?? []), ...(profiles ?? [])])];
+    for (const profile of ps) for (const site of SOCIAL_LOGIN_SITES) {
+      const id = socialId(site.platform, profile);
+      const fixed = { url: site.home, expectHost: site.cookieDomain, name: site.name, source: 'social' as const,
+        platform: site.platform, profile, siteLabel: site.name };
+      const existing = this.items.find(i => i.id === id);
+      if (existing) {
+        if ((Object.keys(fixed) as (keyof typeof fixed)[]).some(k => existing[k] !== fixed[k])) {
+          Object.assign(existing, fixed);
+          changed = true;
+        }
+        continue;
+      }
+      changed = true;
+      const item = { id, ...fixed, logoutHosts: [], intervalHours: DEFAULT_INTERVAL_HOURS, enabled: true };
+      this.items.push(item);
+      this.register(item);
+    }
+    if (changed) {
+      const order = (i: StoredKeepLoginItem) => i.source === 'social' ? 0 : 1;
+      this.items.sort((a, b) => order(a) - order(b));
+      try { this.save(); } catch (e) { console.warn('[keep-login] 写入社交站点条目失败:', e); }
+    }
+  }
+
+  private socialCooldown(item: KeepLoginItem): number | null {
+    if (!item.platform || !this.opts.social) return null;
+    const until = this.opts.social.cooldownUntil(item.platform);
+    return until && until > this.now() ? until : null;
+  }
+
+  /** 社交站点是否已登录（读不到 = null，不阻止续期） */
+  private async socialLoggedIn(item: StoredKeepLoginItem): Promise<boolean | null> {
+    if (!item.platform || !this.opts.social) return null;
+    try {
+      return (await this.opts.social.states(item.profile)).states[item.platform] ?? null;
+    } catch { return null; }
+  }
+
+  /** 列表接口：社交条目附加登录态与冷却 */
+  async listView(profile?: string): Promise<KeepLoginItem[]> {
+    const items = this.list(profile);
+    if (!this.opts.social || !items.some(i => i.source === 'social')) return items;
+    const byProfile = new Map<string, Partial<Record<SocialPlatform, boolean | null>>>();
+    for (const p of new Set(items.filter(i => i.source === 'social').map(i => i.profile))) {
+      try { byProfile.set(p, (await this.opts.social.states(p)).states); } catch { byProfile.set(p, {}); }
+    }
+    return items.map(i => {
+      if (i.source !== 'social' || !i.platform) return i;
+      return { ...i, socialLoggedIn: byProfile.get(i.profile)?.[i.platform] ?? null, cooldownUntil: this.socialCooldown(i) };
+    });
   }
 
   private now(): number {
@@ -317,7 +409,7 @@ export class KeepLoginService {
         if (typeof e.id !== 'string' || !e.id) continue;
         if (typeof e.url !== 'string' || !e.url) continue;
         const host = typeof e.expectHost === 'string' && e.expectHost ? e.expectHost.toLowerCase() : extractHost(e.url);
-        const source: KeepLoginSource = e.source === 'mail' ? 'mail' : 'manual';
+        const source: KeepLoginSource = e.source === 'mail' || e.source === 'social' ? e.source : 'manual';
         const item: StoredKeepLoginItem = {
           id: e.id,
           profile: typeof e.profile === 'string' && e.profile.trim() ? e.profile.trim() : 'default',
@@ -332,6 +424,7 @@ export class KeepLoginService {
           enabled: typeof e.enabled === 'boolean' ? e.enabled : true,
           source,
           ...(typeof e.mailAccountId === 'string' && e.mailAccountId ? { mailAccountId: e.mailAccountId } : {}),
+          ...(typeof e.platform === 'string' && e.platform ? { platform: e.platform as SocialPlatform } : {}),
           ...(typeof e.lastCheckAt === 'number' && Number.isFinite(e.lastCheckAt) ? { lastCheckAt: e.lastCheckAt } : {}),
           ...(e.lastResult === 'ok' || e.lastResult === 'logged_out' || e.lastResult === 'risk' || e.lastResult === 'error'
             ? { lastResult: e.lastResult as KeepLoginResult }
@@ -363,7 +456,8 @@ export class KeepLoginService {
             && (c.expiresAt === null || Number.isFinite(c.expiresAt)) && typeof c.httpOnly === 'boolean')
             .slice(0, 50).map(({ name, domain, expiresAt, httpOnly }) => ({ name, domain, expiresAt, httpOnly }));
         }
-        const duplicate = valid.find(i => sameKey(i, item));
+        if (source === 'social' && !SOCIAL_LOGIN_SITES.some(s => s.platform === item.platform)) continue;
+        const duplicate = valid.find(i => canMerge(i, item));
         if (duplicate) mergeLinks(duplicate, item);
         else valid.push(item);
       }
@@ -395,6 +489,7 @@ export class KeepLoginService {
   }
 
   list(profile?: string): KeepLoginItem[] {
+    if (this.opts.socialSites) this.ensureSocial();
     const p = profile?.trim();
     const list = p ? this.items.filter((i) => i.profile === p) : this.items;
     return list.map(stripInternal);
@@ -402,14 +497,26 @@ export class KeepLoginService {
 
   upsert(input: KeepLoginInput): KeepLoginItem {
     if (!input || typeof input !== 'object') throw new HttpError(400, '请求体不合法');
+    const fixed = typeof input.id === 'string' ? this.items.find(i => i.id === input.id && i.source === 'social') : undefined;
+    if (fixed) {
+      // 社交站点固定条目：站点信息不可改，只接受开关、指定 cookie、凭据关联与检查间隔
+      input = { id: fixed.id, url: fixed.url, expectHost: fixed.expectHost, name: fixed.name, profile: fixed.profile,
+        ...(fixed.account ? { account: fixed.account } : {}),
+        ...(typeof input.enabled === 'boolean' ? { enabled: input.enabled } : {}),
+        ...(input.intervalHours !== undefined ? { intervalHours: input.intervalHours } : {}),
+        ...(typeof input.loginCookie === 'string' ? { loginCookie: input.loginCookie } : {}),
+        ...(typeof input.vaultItemId === 'string' ? { vaultItemId: input.vaultItemId } : {}),
+        ...(typeof input.otpItemId === 'string' ? { otpItemId: input.otpItemId } : {}) };
+    } else if (input.source === 'social') throw new HttpError(400, '社交站点条目是固定的，不能新建');
     const { url, host } = normalizeUrl(input.url);
     const id = typeof input.id === 'string' ? input.id.trim() : '';
     const byId = this.items.find(i => i.id === id);
     const profile = typeof input.profile === 'string' && input.profile.trim() ? input.profile.trim() : byId?.profile ?? 'default';
     const expectHost = normalizeHostList([input.expectHost])[0] ?? (byId?.url === url ? byId.expectHost : host);
     const account = typeof input.account === 'string' ? input.account.trim() || undefined : byId?.account;
-    const existing = byId ?? this.items.find(i => i.profile === profile && i.expectHost === expectHost
-      && i.account?.toLowerCase() === account?.toLowerCase());
+    const existing = byId ?? this.items.find(i => !id.startsWith('vault_') && !(input.source === 'mail' && i.id.startsWith('vault_'))
+      && sameKey(i, { profile, expectHost, account }));
+    if (!fixed && existing?.source === 'social') throw new KeepLoginConflict('social_fixed', existing.name + ' 已在社交站点里');
     const item: StoredKeepLoginItem = {
       ...existing,
       id: existing?.id ?? (id || 'kl_' + crypto.randomBytes(6).toString('hex')),
@@ -418,7 +525,7 @@ export class KeepLoginService {
       logoutHosts: input.logoutHosts === undefined ? existing?.logoutHosts ?? [] : normalizeHostList(input.logoutHosts),
       intervalHours: normalizeIntervalHours(input.intervalHours, existing?.intervalHours),
       enabled: typeof input.enabled === 'boolean' ? input.enabled : existing?.enabled ?? true,
-      source: input.source === 'mail' ? 'mail' : existing?.source ?? 'manual',
+      source: fixed ? 'social' : input.source === 'mail' ? 'mail' : existing?.source === 'social' ? 'manual' : existing?.source ?? 'manual',
       mailAccountId: typeof input.mailAccountId === 'string' && input.mailAccountId || existing?.mailAccountId,
     };
     if (existing && !sameKey(item, existing)) {
@@ -459,8 +566,8 @@ export class KeepLoginService {
   }
 
   private mergeDuplicate(item: StoredKeepLoginItem) {
-    const other = this.items.find(i => i !== item && sameKey(i, item));
-    if (!other) return;
+    const other = this.items.find(i => i !== item && canMerge(i, item));
+    if (!other || other.source === 'social') return;
     mergeLinks(item, other);
     this.items.splice(this.items.indexOf(other), 1);
     if (this.started) this.engine.unregister(jobId(other.id));
@@ -470,6 +577,9 @@ export class KeepLoginService {
     if (typeof id !== 'string' || !id.trim()) throw new HttpError(400, '缺少 id');
     const idx = this.items.findIndex(i => i.id === id);
     if (idx < 0) return false;
+    if (this.items[idx]!.source === 'social') {
+      throw new KeepLoginConflict('social_fixed', '社交站点固定显示，不需要时可以暂停');
+    }
     this.items.splice(idx, 1);
     if (this.started) this.engine.unregister(jobId(id));
     this.save();
@@ -487,14 +597,55 @@ export class KeepLoginService {
       const existing = this.items.find(i => i.source === 'mail' && i.mailAccountId === acc.id);
       const account = acc.email?.trim() || '';
       const name = account || normalized.host;
-      if (existing && existing.url === normalized.url && existing.name === name && existing.profile === 'default'
+      const profile = acc.profile?.trim() || 'default';
+      if (existing && existing.url === normalized.url && existing.name === name && existing.profile === profile
         && existing.expectHost === normalized.host && existing.account === (account || undefined)) continue;
-      this.upsert({ id: existing?.id ?? 'mail_' + acc.id, profile: 'default', source: 'mail', account, name,
+      this.upsert({ id: existing?.id ?? 'mail_' + acc.id, profile, source: 'mail', account, name,
         mailAccountId: acc.id, url: normalized.url, expectHost: normalized.host });
     }
     for (const item of [...this.items]) {
       if (item.source === 'mail' && !active.has(item.mailAccountId ?? '')) this.remove(item.id);
     }
+  }
+
+  syncFromVaultLogins(
+    accounts: Array<{ id: string; title?: string; url?: string; username?: string; profile?: string; otpItemId?: string }>,
+    existingVaultIds?: ReadonlySet<string>,
+  ): void {
+    const active = new Set<string>();
+    for (const acc of accounts) {
+      const profile = acc.profile?.trim();
+      if (!acc.id || !profile || !acc.url) continue;
+      let normalized;
+      try { normalized = normalizeUrl(acc.url); } catch { continue; }
+      active.add(acc.id);
+      const { url, host: expectHost } = normalized;
+      const account = acc.username?.trim() || undefined;
+      const name = acc.title?.trim() || expectHost;
+      const item = this.items.find(i => i.source === 'manual' && i.vaultItemId === acc.id)
+        ?? this.items.find(i => i.source === 'manual' && !i.vaultItemId && sameKey(i, { profile, expectHost, account }));
+      const otpItemId = acc.otpItemId ?? item?.otpItemId;
+      if (item?.vaultItemId === acc.id && item.profile === profile && item.url === url && item.expectHost === expectHost
+        && item.account === account && item.name === name && item.otpItemId === otpItemId) continue;
+      this.upsert({ id: item?.id ?? 'vault_' + acc.id, source: 'manual', vaultItemId: acc.id, profile, url, expectHost,
+        account: account ?? '', name, otpItemId, enabled: item?.enabled ?? true });
+    }
+    for (const item of [...this.items]) {
+      if (item.source !== 'manual' || !item.vaultItemId) continue;
+      // 手动关联的凭据可以没有浏览器身份，只有完整快照才能确认它已删除。
+      if ((item.id.startsWith('vault_') && !active.has(item.vaultItemId))
+        || (existingVaultIds && !existingVaultIds.has(item.vaultItemId))) this.remove(item.id);
+    }
+  }
+
+  removeProfile(profileId: string): void {
+    if (!profileId || profileId === 'default') return;
+    for (const item of [...this.items]) if (item.profile === profileId) {
+      this.items.splice(this.items.indexOf(item), 1);
+      if (this.started) this.engine.unregister(jobId(item.id));
+    }
+    this.save();
+    this.emitChanged();
   }
 
   start(): void {
@@ -548,7 +699,14 @@ export class KeepLoginService {
           ctx.setNextAt(item.nextDueAt ?? null);
           return;
         }
-        if (!this.canRunBackgroundScan()) {
+        const cooldown = this.socialCooldown(item);
+        if (cooldown) {
+          item.nextDueAt = cooldown;
+          ctx.skip('站点冷却中');
+        } else if (item.source === 'social' && await this.socialLoggedIn(item) === false) {
+          this.markSocialLoggedOut(item, now);
+          ctx.skip('未登录，跳过');
+        } else if (!this.canRunBackgroundScan()) {
           item.nextDueAt = now + 1_800_000;
           ctx.skip('当前主机不支持后台访问');
         } else {
@@ -585,10 +743,22 @@ export class KeepLoginService {
     return item;
   }
 
+  /** 社交站点没登录：不访问页面、不发掉线提醒，按间隔再看 */
+  private markSocialLoggedOut(item: StoredKeepLoginItem, now: number) {
+    const changed = item.lastResult !== 'logged_out' || item.error !== '未登录';
+    item.lastResult = 'logged_out';
+    item.error = '未登录';
+    delete item.renewState;
+    item.nextDueAt = now + item.intervalHours * 3_600_000;
+    if (changed) { this.save(); this.emitChanged(); }
+  }
+
   private assertAvailable(item: StoredKeepLoginItem, login = false) {
     if (item.backoffUntil && item.backoffUntil > this.now()) {
       throw new KeepLoginConflict('risk_backoff', '风控退避至 ' + new Date(item.backoffUntil).toISOString());
     }
+    const cooldown = this.socialCooldown(item);
+    if (cooldown) throw new KeepLoginConflict('site_cooldown', '站点冷却至 ' + new Date(cooldown).toISOString());
     const session = this.opts.getSession(item.profile);
     if (session.isUserControl() || (!login && session.displayState() === 'front')) {
       throw new KeepLoginConflict('browser_busy', '用户正在操作内置浏览器');
@@ -600,7 +770,10 @@ export class KeepLoginService {
     this.assertAvailable(this.get(id));
     return this.enqueue(async () => {
       const item = this.get(id);
-      await this.runSingleCheck(item, this.assertAvailable(item), true);
+      const session = this.assertAvailable(item);
+      if (item.source === 'social' && await this.socialLoggedIn(item) === false) {
+        this.markSocialLoggedOut(item, this.now());
+      } else await this.runSingleCheck(item, session, true);
       this.reschedule(item);
       return stripInternal(item);
     });
@@ -647,6 +820,9 @@ export class KeepLoginService {
     item.riskStreak = (item.riskStreak ?? 0) + 1;
     item.backoffUntil = now + riskBackoffHours(item.riskStreak) * 3_600_000;
     item.nextDueAt = item.backoffUntil;
+    if (item.source === 'social' && item.platform) {
+      try { this.opts.social?.markBlocked(item.platform, reason); } catch { /* 冷却写不了不影响退避 */ }
+    }
   }
 
   private async runSingleCheck(item: StoredKeepLoginItem, session: KeepLoginSessionLike, manual: boolean): Promise<void> {
@@ -676,7 +852,7 @@ export class KeepLoginService {
       return;
     }
 
-    const evaluation = evaluateKeepLoginPage(snap, {
+    let evaluation = evaluateKeepLoginPage(snap, {
       expectHost: item.expectHost,
       logoutHosts: item.logoutHosts,
     });
@@ -688,7 +864,14 @@ export class KeepLoginService {
     const account = !item.account && evaluation.result === 'ok' && extractAccountFromTitle(snap.title);
     if (!this.items.includes(item)) return;
     try {
-      const cookies = (await session.cookies()).filter(c => hostMatches(item.expectHost, c.domain))
+      const raw = await session.cookies();
+      // 社交站点以登录 Cookie 为准（与面板一致），页面文案只用来识别风控
+      if (item.platform && evaluation.result !== 'risk') {
+        const loggedIn = loggedInFrom(raw, item.platform);
+        if (loggedIn === true) evaluation = { result: 'ok' };
+        else if (loggedIn === false) evaluation = { result: 'logged_out', reason: evaluation.reason ?? '登录 Cookie 已失效' };
+      }
+      const cookies = raw.filter(c => hostMatches(item.expectHost, c.domain))
         .map(({ name, domain, expires, httpOnly }) => ({
           name, domain, expiresAt: expires > 0 ? Math.round(expires * 1000) : null, httpOnly,
         }));

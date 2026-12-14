@@ -22,11 +22,12 @@ import type { ProcessInfo } from '../claude/bin.js';
 describe('内置浏览器身份', () => {
   let dir: string;
   const managers: BrowserManager[] = [];
-  const make = (headless = false) => {
+  const make = (headless = false, onProfileDeleted?: (id: string) => Promise<void>) => {
     const m = new BrowserManager({
       install: { binPath: () => null } as unknown as BrowserInstall,
       dataDir: () => dir,
       headless,
+      onProfileDeleted,
       winHelper: null,
     });
     managers.push(m);
@@ -72,6 +73,19 @@ describe('内置浏览器身份', () => {
     expect(() => m.createProfile('a')).toThrow('同名');
     expect(() => m.renameProfile(DEFAULT_PROFILE, 'A')).toThrow('同名');
     m.renameProfile(DEFAULT_PROFILE, '默认');
+  });
+
+  it('删除目录后等待身份清理回调完成', async () => {
+    const deleted: string[] = [];
+    const m = make(false, async id => {
+      expect(fs.existsSync(m.profileDir(id))).toBe(false);
+      await new Promise(resolve => setImmediate(resolve));
+      deleted.push(id);
+    });
+    const p = m.createProfile('临时');
+    fs.mkdirSync(m.profileDir(p.id), { recursive: true });
+    await m.deleteProfile(p.id);
+    expect(deleted).toEqual([p.id]);
   });
 
   it('删除身份连 profile 目录一起删；默认身份不能删', async () => {

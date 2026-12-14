@@ -93,8 +93,29 @@ function makeFakeImapFactory(onConnect?: () => void) {
 }
 
 describe('邮箱凭据保管：预设与 vault 类型定义', () => {
+  it('浏览器身份创建和更新去空白，缺省保留，空串解绑', async () => {
+    const vault = await makeVault(makeTmpDir());
+    const store = new VaultMailStore(vault);
+    const { id } = await store.create({
+      email: 'me@outlook.com', host: 'outlook.office365.com', port: 993, secure: true,
+      password: 'imap-test', profile: ' work ',
+    });
+    expect(store.get(id)?.profile).toBe('work');
+    await store.update(id, { profile: ' home ' });
+    await store.update(id, { label: '邮箱' });
+    expect(vault.getItem(id)?.params['mail.profile']).toBe('home');
+    expect(store.get(id)?.profile).toBe('home');
+    await store.update(id, { profile: '' });
+    expect(store.get(id)?.profile).toBeUndefined();
+  });
+
   it('MAIL_PRESETS 包含常见服务商的默认 webLoginUrl', () => {
     const byId = new Map(MAIL_PRESETS.map((p) => [p.id, p]));
+    expect(byId.get('icloud')).toMatchObject({
+      host: 'imap.mail.me.com', port: 993, secure: true,
+      domains: ['icloud.com', 'me.com', 'mac.com'],
+      webLoginUrl: 'https://www.icloud.com/mail/',
+    });
     expect(byId.get('gmail')?.webLoginUrl).toBe('https://mail.google.com/');
     expect(byId.get('outlook')?.webLoginUrl).toBe('https://outlook.live.com/mail/');
     expect(byId.get('qq')?.webLoginUrl).toBe('https://mail.qq.com/');
@@ -104,6 +125,7 @@ describe('邮箱凭据保管：预设与 vault 类型定义', () => {
   it('vault 内置 mail 类型将 webPassword 与 recoveryCodes 标为敏感，拒绝明文写入 p', async () => {
     expect(isParamKeySensitive('mail.webPassword')).toBe(true);
     expect(isParamKeySensitive('mail.recoveryCodes')).toBe(true);
+    expect(isParamKeySensitive('mail.webUsername')).toBe(false);
     expect(isParamKeySensitive('mail.webLoginUrl')).toBe(false);
     expect(isParamKeySensitive('mail.otpItemId')).toBe(false);
     expect(isParamKeySensitive('mail.auxEmails')).toBe(false);
@@ -137,6 +159,26 @@ describe.each<'local' | 'vault'>(['local', 'vault'])('邮箱凭据存储 (%s)', 
     const vault = await makeVault(dir);
     return { store: new VaultMailStore(vault), vault, dir };
   }
+
+  it('网页登录用户名可更新和清除，刷新令牌与修改授权状态时保留', async () => {
+    const { store } = await createStore();
+    const { id } = await store.create({
+      email: 'me@outlook.com', host: 'outlook.office365.com', port: 993, secure: true,
+      password: 'imap-test', webUsername: '  alias  ',
+    });
+    expect(store.get(id)?.webUsername).toBe('alias');
+    await store.update(id, { webUsername: 'other' });
+    await store.setRefreshToken(id, 'test-refresh');
+    expect(store.get(id)?.webUsername).toBe('other');
+    await store.setNeedsReauth(id, true);
+    expect(store.get(id)?.webUsername).toBe('other');
+    for (const value of ['', null]) {
+      await store.update(id, { webUsername: 'alias' });
+      await store.update(id, { webUsername: value });
+      expect(store.get(id)).not.toBeNull();
+      expect(store.get(id)?.webUsername).toBeUndefined();
+    }
+  });
 
   it('新字段写入 / 空串不改 / null 清除，对外视图绝不泄露明文与密文', async () => {
     const { store, vault } = await createStore();
@@ -246,6 +288,9 @@ describe('MailService：更新不重测 IMAP 与 vault 迁移', () => {
     });
     expect(connectCount).toBe(1);
 
+    await svc.updateAccount(acc.id, { webUsername: 'alias' });
+    expect(connectCount).toBe(1);
+
     const updated = await svc.updateAccount(acc.id, {
       webPassword: 'web-pw',
       recoveryCodes: 'rec-1',
@@ -256,6 +301,7 @@ describe('MailService：更新不重测 IMAP 与 vault 迁移', () => {
       keepLogin: true,
     });
     expect(connectCount).toBe(1);
+    expect(updated.webUsername).toBe('alias');
     expect(updated.hasWebPassword).toBe(true);
     expect(updated.hasRecoveryCodes).toBe(true);
     expect(updated.keepLogin).toBe(true);
@@ -275,6 +321,7 @@ describe('MailService：更新不重测 IMAP 与 vault 迁移', () => {
         port: 993,
         secure: true,
         authType: 'oauth-ms',
+        webUsername: 'alias',
         webPassword: 'outlook-web-password',
         recoveryCodes: 'REC-AAAA\nREC-BBBB',
         webLoginUrl: 'https://outlook.live.com/mail/',
@@ -302,6 +349,7 @@ describe('MailService：更新不重测 IMAP 与 vault 迁移', () => {
     expect(migrated?.authType).toBe('oauth-ms');
     expect(migrated?.hasWebPassword).toBe(true);
     expect(migrated?.hasRecoveryCodes).toBe(true);
+    expect(migrated?.webUsername).toBe('alias');
     expect(migrated?.webLoginUrl).toBe('https://outlook.live.com/mail/');
     expect(migrated?.otpItemId).toBe('otp-ms-1');
     expect(migrated?.auxEmails).toEqual(['me.aux@outlook.com']);

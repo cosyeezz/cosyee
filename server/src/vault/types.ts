@@ -99,6 +99,7 @@ export const BUILTIN_TYPES: readonly VaultTypeDef[] = [
       { key: 'url', label: '网址', kind: 'url', multi: true },
       { key: 'username', label: '用户名', kind: 'text' },
       { key: 'password', label: '密码', kind: 'secret', sensitive: true },
+      { key: 'profile', label: '浏览器身份', kind: 'text' },
     ],
   },
   {
@@ -134,10 +135,12 @@ export const BUILTIN_TYPES: readonly VaultTypeDef[] = [
       { key: 'webPassword', label: '网页密码', kind: 'secret', sensitive: true },
       { key: 'recoveryCodes', label: '恢复码', kind: 'secret', sensitive: true },
       { key: 'webLoginUrl', label: '登录页地址', kind: 'url' },
+      { key: 'webUsername', label: '网页登录用户名', kind: 'text' },
       { key: 'otpItemId', label: '关联 2FA', kind: 'text' },
       { key: 'auxEmails', label: '辅助邮箱', kind: 'text' },
       { key: 'recoveryEmail', label: '恢复邮箱', kind: 'text' },
       { key: 'keepLogin', label: '保持登录', kind: 'number' },
+      { key: 'profile', label: '浏览器身份', kind: 'text' },
     ],
   },
 ];

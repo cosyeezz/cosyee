@@ -37,6 +37,9 @@ export interface MailAccount {
   hasRecoveryCodes: boolean;
   /** 网页登录页地址 */
   webLoginUrl?: string;
+  /** 网页登录用户名（明文），为空时默认使用邮箱地址。 */
+  webUsername?: string;
+  profile?: string;
   /** 关联的 2FA 条目 id */
   otpItemId?: string;
   /** 辅助邮箱列表 */
@@ -69,6 +72,9 @@ export interface MailAccountInput {
   recoveryCodes?: string | null;
   /** 网页登录页地址 */
   webLoginUrl?: string;
+  /** 网页登录用户名（明文），为空时默认使用邮箱地址。更新时缺省不改，空串或 null 清除。 */
+  webUsername?: string | null;
+  profile?: string | null;
   /** 关联的 2FA 条目 id；null 或空串表示清除 */
   otpItemId?: string | null;
   /** 辅助邮箱列表 */

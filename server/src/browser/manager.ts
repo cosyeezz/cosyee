@@ -115,6 +115,7 @@ export interface BrowserManagerOptions {
   idleTimeoutMs?: number;
   /** 主会话当前活动页被子会话占用（随后会自动切回）；同一页同一占用方只通知一次 */
   onTabConflict?: (info: TabConflictInfo) => void;
+  onProfileDeleted?: (profileId: string) => void | Promise<void>;
   cards?: BrowserCardStore;
   currentTurnUserId?: (id: string) => string | undefined;
   interruptSession?: (id: string) => boolean;
@@ -2507,6 +2508,7 @@ export class BrowserManager {
     this.marksStores.delete(id);
     this.save(this.list().filter((p) => p.id !== id));
     fs.rmSync(this.profileDir(id), { recursive: true, force: true });
+    await this.opts.onProfileDeleted?.(id);
   }
 
   binPath(): string | null {

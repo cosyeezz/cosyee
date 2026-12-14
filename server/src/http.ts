@@ -1636,7 +1636,7 @@ export function createHandler(deps: HttpDeps) {
     if (method === 'GET' && p === '/api/browser/keep-login') {
       if (!deps.keepLogin) throw new HttpError(404, '未找到');
       const q = new URL(req.url ?? '/', 'http://x').searchParams;
-      return sendJson(res, 200, { items: deps.keepLogin.list(q.get('profile') || undefined) });
+      return sendJson(res, 200, { items: await deps.keepLogin.listView(q.get('profile') || undefined) });
     }
     if (method === 'POST' && p === '/api/browser/keep-login') {
       if (!deps.keepLogin) throw new HttpError(404, '未找到');
@@ -1921,6 +1921,7 @@ export function createHandler(deps: HttpDeps) {
           }
           if (typeof body.transcript === 'boolean') opts.transcript = body.transcript;
           if (typeof body.sessionId === 'string' && body.sessionId.trim()) opts.sessionId = body.sessionId.trim();
+          if (typeof body.profile === 'string' && body.profile.trim()) opts.profile = body.profile.trim();
           const job = video.inspect(input, opts);
           const result = job.stage === 'done' ? video.result(job.id) : null;
           return sendJson(res, 200, { ok: true, data: result ? { job, result } : { job } });

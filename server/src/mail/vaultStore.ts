@@ -61,6 +61,8 @@ function viewToAccount(v: VaultItemView): MailAccount {
   const hasWebPassword = hasSecretParam(p['mail.webPassword']);
   const hasRecoveryCodes = hasSecretParam(p['mail.recoveryCodes']);
   const webLoginUrl = normalizeOptionalString(p['mail.webLoginUrl']);
+  const webUsername = normalizeOptionalString(p['mail.webUsername']);
+  const profile = normalizeOptionalString(p['mail.profile']);
   const otpItemId = normalizeOptionalString(p['mail.otpItemId']);
   const auxEmails = parseAuxEmailsParam(p['mail.auxEmails']);
   const recoveryEmail = normalizeOptionalString(p['mail.recoveryEmail']);
@@ -87,6 +89,8 @@ function viewToAccount(v: VaultItemView): MailAccount {
     hasWebPassword,
     hasRecoveryCodes,
     ...(webLoginUrl ? { webLoginUrl } : {}),
+    ...(webUsername ? { webUsername } : {}),
+    ...(profile ? { profile } : {}),
     ...(otpItemId ? { otpItemId } : {}),
     ...(auxEmails ? { auxEmails } : {}),
     ...(recoveryEmail ? { recoveryEmail } : {}),
@@ -164,6 +168,8 @@ export class VaultMailStore implements MailAccountStore {
       secrets['mail.recoveryCodes'] = input.recoveryCodes;
     }
     const webLoginUrl = normalizeOptionalString(input.webLoginUrl);
+    const webUsername = normalizeOptionalString(input.webUsername);
+    const profile = normalizeOptionalString(input.profile);
     const otpItemId = normalizeOptionalString(input.otpItemId);
     const auxEmails = normalizeAuxEmails(input.auxEmails);
     const recoveryEmail = normalizeOptionalString(input.recoveryEmail);
@@ -178,6 +184,8 @@ export class VaultMailStore implements MailAccountStore {
       'mail.needsReauth': false,
     };
     if (webLoginUrl) params['mail.webLoginUrl'] = webLoginUrl;
+    if (webUsername) params['mail.webUsername'] = webUsername;
+    if (profile) params['mail.profile'] = profile;
     if (otpItemId) params['mail.otpItemId'] = otpItemId;
     if (auxEmails) params['mail.auxEmails'] = JSON.stringify(auxEmails);
     if (recoveryEmail) params['mail.recoveryEmail'] = recoveryEmail;
@@ -256,6 +264,10 @@ export class VaultMailStore implements MailAccountStore {
     if (patch.webLoginUrl !== undefined) {
       params['mail.webLoginUrl'] = normalizeOptionalString(patch.webLoginUrl) ?? null;
     }
+    if (patch.webUsername !== undefined) {
+      params['mail.webUsername'] = normalizeOptionalString(patch.webUsername) ?? null;
+    }
+    if (patch.profile !== undefined) params['mail.profile'] = normalizeOptionalString(patch.profile) ?? null;
     if (patch.otpItemId !== undefined) {
       params['mail.otpItemId'] = normalizeOptionalString(patch.otpItemId) ?? null;
     }
@@ -304,6 +316,7 @@ export class VaultMailStore implements MailAccountStore {
           'mail.port': cur.port,
           'mail.secure': cur.secure,
           'mail.user': cur.user,
+          ...(cur.webUsername ? { 'mail.webUsername': cur.webUsername } : {}),
           'mail.mailbox': cur.mailbox,
           'mail.authType': 'oauth-ms',
           'mail.needsReauth': false,
@@ -337,6 +350,7 @@ export class VaultMailStore implements MailAccountStore {
           'mail.port': cur.port,
           'mail.secure': cur.secure,
           'mail.user': cur.user,
+          ...(cur.webUsername ? { 'mail.webUsername': cur.webUsername } : {}),
           'mail.mailbox': cur.mailbox,
           'mail.authType': cur.authType ?? 'password',
           'mail.needsReauth': needsReauth,

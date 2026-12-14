@@ -476,6 +476,8 @@ export class MailService {
           'mail.needsReauth': Boolean(acc.needsReauth),
         };
         if (acc.webLoginUrl) p['mail.webLoginUrl'] = acc.webLoginUrl;
+        if (acc.webUsername) p['mail.webUsername'] = acc.webUsername;
+        if (acc.profile?.trim()) p['mail.profile'] = acc.profile.trim();
         if (acc.otpItemId) p['mail.otpItemId'] = acc.otpItemId;
         if (acc.auxEmails && acc.auxEmails.length > 0) p['mail.auxEmails'] = JSON.stringify(acc.auxEmails);
         if (acc.recoveryEmail) p['mail.recoveryEmail'] = acc.recoveryEmail;
