@@ -93,7 +93,7 @@ export function CostChart({
   const label = isReq
     ? `每次请求花费，共 ${n} 次请求，最近一次 ${formatUsd(geo.vals[last]!)}，最贵的是第 ${top + 1} 次请求 ${formatUsd(geo.vals[top]!)}` +
       (onJump ? '。左右键选择，回车跳到这一步' : '')
-    : `每轮花费，共 ${n} 轮，最近一轮 ${formatUsd(geo.vals[last]!)}，最贵的是第 ${top + 1} 轮 ${formatUsd(geo.vals[top]!)}` +
+    : `每轮花费（含子代理），共 ${n} 轮，最近一轮 ${formatUsd(geo.vals[last]!)}，最贵的是第 ${top + 1} 轮 ${formatUsd(geo.vals[top]!)}` +
       (marks.size > 0 ? `，压缩过 ${[...marks.values()].reduce((s, l) => s + l.length, 0)} 次` : '') +
       (onJump ? '。左右键选择，回车跳到这一轮' : '');
   const tipAt = hover === null ? 0 : geo.cx[hover]! / W;
@@ -110,7 +110,7 @@ export function CostChart({
       <div className="cz-ctx__cost-chart-head">
         <span className="cz-ctx__cost-chart-label">{isReq ? '每次请求花费' : '每轮花费'}</span>
         <span className="cz-ctx__cost-chart-val">
-          {isReq ? '最近一次' : '最近一轮'} {formatUsd(geo.vals[last]!)}
+          {isReq ? '最近一次' : '最近一轮（含子代理）'} {formatUsd(geo.vals[last]!)}
         </span>
       </div>
       <div className="cz-ctx__cache-plot">

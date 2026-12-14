@@ -3,6 +3,10 @@ import type { Step, Turn } from '@cosyee/shared';
 import { callsOf, delegateAuxItems, groupToolRows, sessionSkillCallCounts, sessionToolCallCounts, skillCallCounts, skillCallsOf, toolCallCounts, toolLabel, toolRows, totalCallsOf, totalSkillCallsOf } from './tools';
 
 describe('toolRows', () => {
+  it('只读工具不合并停用名单，也不标记同名工具为停用', () => {
+    expect(toolRows(['Read'], ['Read', 'Bash'], false)).toEqual([{ name: 'Read', enabled: true }]);
+  });
+
   it('Cosyee 自带的 mcp__cosyee__* 工具归到工具列表，其它 MCP 工具仍排除', () => {
     expect(toolRows(['Bash', 'mcp__cosyee__delegate', 'mcp__github__search'], ['mcp__cosyee__other', 'mcp__x__y'])).toEqual([
       { name: 'Bash', enabled: true },

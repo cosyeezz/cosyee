@@ -25,11 +25,13 @@
   position: relative;
   z-index: 1;
   display: flex;
+  /* 栏窄放不下时，右侧状态胶囊整体换到第二行靠右，不再被压成「9…」 */
+  flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
+  gap: 2px 10px;
   min-height: var(--cz-ctx-foldh);
   margin-inline: calc(-1 * var(--sp-2));
-  padding: 0 var(--sp-2);
+  padding: 4px var(--sp-2);
   border: 0;
   border-radius: 10px;
   background: transparent;
@@ -86,11 +88,13 @@
 
 /* 右侧状态胶囊：与工具芯片同一套材质（变量见 tool-groups.css） */
 .cz-ctx__fold-extra {
-  flex: 0 1 auto;
+  flex: none;
   display: inline-flex;
   align-items: center;
   gap: 5px;
   min-width: 0;
+  max-width: 100%;
+  margin-left: auto;
   height: 22px;
   padding: 0 8px;
   border-radius: 999px;

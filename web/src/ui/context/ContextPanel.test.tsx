@@ -715,6 +715,16 @@ describe('ContextPanel 工具', () => {
   const statGroups = (el: HTMLElement) => [...el.querySelectorAll('.cz-ctx__tool-stats > .cz-ctx__tool-stats-grp')].map((g) => g.textContent);
   const rowLabels = (el: HTMLElement) => [...el.querySelectorAll('.cz-ctx__tchip .cz-ctx__tchip-name')].map((n) => n.textContent);
 
+  it.each([[], ['Read']].map(tools => ({ tools })))('不支持工具管理时只读展示 $tools', ({ tools }) => {
+    const el = mountTools({ tools, usage: { ...mockContextUsage, tools, toolsManaged: false, disabledTools: ['Read', 'Bash'] } });
+    openFold(el, '工具');
+    const card = el.querySelector('.cz-ctx__section--tools')!;
+    expect(card.textContent).not.toContain('已停用');
+    expect(card.querySelector('[aria-pressed]')).toBeNull();
+    expect(card.textContent).toContain(tools.length ? '1个工具' : '该引擎不支持工具管理');
+    expect(toggles(el).map(t => t.textContent)).toEqual(tools);
+  });
+
   it('在 Skills 下方、MCP 上方；按常驻 / 懒加载 / 未确定分组，已停用工具留在各自组里', () => {
     const el = mountTools();
     const titles = [...el.querySelectorAll('.cz-ctx__fold-title')].map((t) => t.textContent);

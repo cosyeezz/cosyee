@@ -2117,6 +2117,8 @@ export interface ContextUsage {
   skills: ContextSkill[];
   /** MCP 服务器（来自 mcp_status），工具 token 来自 get_context_usage.mcpTools */
   mcpServers: ContextMcpServer[];
+  /** false 表示引擎仅提供只读工具列表，不支持停用管理 */
+  toolsManaged?: false;
   /** Cosyee 保存的「已停用的内置工具」名单（全局）；前端据此显示开关。停用后的工具不再出现在 init.tools 里，所以要单独带上 */
   disabledTools?: string[];
   /**

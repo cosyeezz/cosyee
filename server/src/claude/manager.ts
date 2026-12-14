@@ -755,6 +755,7 @@ export class Manager {
   /** 会话最近一次 system/init 的 slash_commands，同样按 cwd 留一份给探测进程 */
   private initSlash = new Map<string, string[]>();
   private initSlashByCwd = new Map<string, string[]>();
+  private engineContext = new Map<string, { used: number; window: number }>();
   /** 会话最近一次 system/init 的内置工具名 */
   private initTools = new Map<string, string[]>();
   /** 会话记录增量解析缓存（按文件 size + mtime 缓存工具加载方式与实时权重） */
@@ -3881,6 +3882,7 @@ export class Manager {
       }));
     };
     const onContext = (used: number, window: number) => {
+      this.engineContext.set(id, { used, window });
       if (window > 0 && used >= firstThreshold(window)) this.hostCompact.add(id);
       else this.hostCompact.delete(id);
     };
@@ -4373,9 +4375,14 @@ export class Manager {
    * get_settings 的其余内容含个人信息，这里不保留。
    */
   private async fetchContext(r: MainEngine): Promise<ContextUsage> {
+    const toolsManaged = (r.engine ?? this.engineIdOf(r.sessionId)) === 'claude';
+    const cached = this.engineContext.get(r.sessionId);
     const [raw, settings, mcp, init, sessionToolLoad] = await Promise.all([
-      // 引擎不支持的 control request：get_context_usage 退回空对象（上下文占用按空数据），get_settings / mcp_status 退回 null
-      canRequest(r, 'get_context_usage') ? r.request('get_context_usage') : Promise.resolve({}),
+      canRequest(r, 'get_context_usage') ? r.request('get_context_usage') : cached ? {
+        totalTokens: cached.used,
+        maxTokens: cached.window,
+        percentage: cached.window > 0 ? cached.used / cached.window * 100 : 0,
+      } : {},
       canRequest(r, 'get_settings') ? r.request('get_settings').catch(() => null) : Promise.resolve(null),
       canRequest(r, 'mcp_status') ? r.request('mcp_status').catch(() => null) : Promise.resolve(null),
       initInfoOf(r),
@@ -4410,13 +4417,13 @@ export class Manager {
       hiddenBases: modes ? [...this.activeOverlapBases(modes)] : null,
       newSkills,
       mcpStatus: mcp,
-      disabledTools: hasTools ? [...cur.profile.disabledTools] : null,
+      disabledTools: toolsManaged && hasTools ? [...cur.profile.disabledTools] : null,
       disabledAgents: hasAgents
         ? { native: [...cur.profile.disabledAgents.native], delegate: [...cur.profile.disabledAgents.delegate] }
         : null,
       sessionDisabledAgents: runningMode !== null ? [...sessionProfile.disabledAgents[runningMode]] : null,
       nativeAgents: runningMode !== null ? runningMode === 'native' : null,
-      tools: this.initTools.get(r.sessionId) ?? this.tools?.known?.() ?? null,
+      tools: this.initTools.get(r.sessionId) ?? (toolsManaged ? this.tools?.known?.() ?? null : []),
       slashCommands: this.initSlash.get(r.sessionId) ?? this.initSlashByCwd.get(r.cwd) ?? (init?.commandNames.length ? init.commandNames : null),
       compactWindow: this.compactWindow?.get() ?? null,
       idleCompact: this.idleCompactSettings(),
@@ -4428,6 +4435,7 @@ export class Manager {
       resetPending: r.resetPending === true,
       learnedToolTokens: this.learnedToolTokens.get(r.sessionId) ?? null,
     });
+    if (!toolsManaged) usage.toolsManaged = false;
     if (usage.mcpTools.length > 0) {
       let learned = this.learnedToolTokens.get(r.sessionId);
       if (!learned) this.learnedToolTokens.set(r.sessionId, (learned = new Map()));
@@ -6183,6 +6191,7 @@ export class Manager {
     this.initSkills.delete(id);
     this.initSlash.delete(id);
     this.initTools.delete(id);
+    this.engineContext.delete(id);
     this.advisors.delete(id);
     this.idleWatch.forget(id);
     this.idleTurns.delete(id);
@@ -6748,6 +6757,7 @@ export class Manager {
     this.initSlash.clear();
     this.initSlashByCwd.clear();
     this.initTools.clear();
+    this.engineContext.clear();
     this.advisors.clear();
     this.idleWatch.forgetAll();
     this.idleTurns.clear();
@@ -6784,6 +6794,7 @@ export class Manager {
       this.initSkills.delete(id);
       this.initSlash.delete(id);
       this.initTools.delete(id);
+      this.engineContext.delete(id);
       this.advisors.delete(id);
       this.idleWatch.forget(id);
       this.idleTurns.delete(id);

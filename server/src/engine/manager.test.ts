@@ -164,6 +164,16 @@ it('agy 复制失败时回到原账号并请求交接', async () => {
   expect(handoff).toHaveBeenCalledOnce();
 });
 
+it('agy 上下文使用最近上报的窗口，工具不继承 Claude 配置', async () => {
+  engines.set(id, { engine: 'agy', accountId: 'a', nativeId: 'native' });
+  const r = manager['createEngine'](id, root, false, config, false);
+  (r as any).extra.onContext(20, 1000);
+  (r as any).extra.onContext(375, 1500);
+  const usage = await manager['fetchContext'](r);
+  expect(usage).toMatchObject({ usedTokens: 375, totalTokens: 1500, percent: 25, toolsManaged: false, tools: [] });
+  expect(usage.disabledTools).toBeUndefined();
+});
+
 it('宿主压缩使用窗口比例，在回合结束时进入清单轮', () => {
   engines.set(id, { engine: 'agy', accountId: 'a', nativeId: 'native' });
   const r = manager['createEngine'](id, root, false, config, false);

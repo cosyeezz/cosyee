@@ -20,10 +20,13 @@ paths:
 - 模型按账号从 AcpPool 获取完整 id，另选思考强度（server.ts:883）。启动模型被拒时取 currentModelId，后续 set_mode、set_model、set_config_option 仅更新已确认项，进程仍在时可继续对话（engine/agy/index.ts:203、engine/agy/index.ts:220）。
 - 冷启动时，agy 可能以 end_turn 返回模型未就绪警告（如 MODEL_PLACEHOLDER_M437）。Turn 暂存可疑开头，整轮只有诊断且未用工具、未输出思考、未取消、无 RPC 错误时，按 5/20/60 秒退避。每次重新下发模式、模型和强度，将原输入与插话按顺序合并，只重发 prompt。中断或关闭会清除计时器，重试耗尽或不宜重放时按 fatal 收尾。
 - usage_update（engine/agy/turn.ts:79）用量达到 firstThreshold 后标记宿主压缩，成功轮末再检查执行条件（claude/manager.ts:3692、claude/manager.ts:3194）。压缩成功才将 renderDecisions 纪要入队，下次 PreInvocation 注入一次（engine/agy/index.ts:319、engine/agy/hookCli.ts:51）。
+- 右栏上下文：agy 不支持 get_context_usage，onContext 把最近一次 used/window 按会话缓存在 Manager.engineContext，fetchContext 用它拼出占用与百分比（claude/manager.ts:3887、claude/manager.ts:4380）。只存内存，服务重启后等下一轮 usage_update 才有数；历史重放不触发 onContext。
+- 右栏工具：ACP 拿不到完整工具清单，非 Claude 引擎的 ContextUsage 带 `toolsManaged: false`，不下发 Claude 停用名单、不回退 known()，前端显示「该引擎不支持工具管理」（web/src/ui/context/tools.ts:101、web/src/ui/context/ContextPanel.tsx:297）。
 
 ## 踩坑
 
 - 工具被拒且原因空白 → PreToolUse 返回空对象，CLI 缺 decision 即短路 → 7902daed 补显式决定（accounts/agy-env.ts:288、engine/agy/fake.mjs:15）。
+- 右栏显示 `0 / 0 0%` 和「15 个工具 · 15 已停用」→ 接入时 onContext 只用于压缩判断，空工具数组又与 Claude 停用名单合并 → 见概要「右栏上下文 / 右栏工具」两条。
 
 ## 关键变更
 

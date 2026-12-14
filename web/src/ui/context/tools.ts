@@ -98,8 +98,8 @@ export function groupToolRows(
   return GROUP_ORDER.filter((load) => buckets[load].length > 0).map((load) => ({ load, rows: buckets[load] }));
 }
 
-export function toolRows(initTools: readonly string[] | undefined, disabled: readonly string[] | undefined): ToolRow[] {
-  const off = new Set(disabled ?? []);
+export function toolRows(initTools: readonly string[] | undefined, disabled: readonly string[] | undefined, managed = true): ToolRow[] {
+  const off = new Set(managed ? disabled : undefined);
   const seen = new Set<string>();
   const rows: ToolRow[] = [];
   for (const name of [...(initTools ?? []), ...off]) {

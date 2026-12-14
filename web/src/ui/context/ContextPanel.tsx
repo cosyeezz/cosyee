@@ -295,7 +295,8 @@ export const ContextPanel = memo(function ContextPanel({
   const servers = (usage.mcpServers ?? []).filter((s) => s.name !== COSYEE_MCP_SERVER);
   // 本会话收到过 init 就用它；没收到（探测进程不发消息 / 页面重开错过了 init）用服务端记下的
   const activeInitTools = tools?.length ? tools : usage.tools;
-  const toolList = toolRows(activeInitTools, usage.disabledTools);
+  const toolsManaged = usage.toolsManaged !== false;
+  const toolList = toolRows(activeInitTools, usage.disabledTools, toolsManaged);
   const toolTok = toolTokenSummary(usage);
   const toolTokOf = new Map((usage.toolTokens ?? []).map((t) => [t.name, t]));
   const toolGroups = usage.toolLoad ? groupToolRows(toolList, usage.toolLoad) : null;
@@ -323,7 +324,7 @@ export const ContextPanel = memo(function ContextPanel({
   const allCounts = toolStats?.counts;
   const allCalls = allCounts ? toolList.reduce((n, t) => n + totalCallsOf(allCounts, t.name), 0) : null;
   const offCount = toolList.filter((t) => !t.enabled).length;
-  const changedTools = toolDraft?.dirty ? toolDraft.changedTools : undefined;
+  const changedTools = toolsManaged && toolDraft?.dirty ? toolDraft.changedTools : undefined;
   const pendingTools = new Set(changedTools ?? []);
 
   return (
@@ -448,6 +449,7 @@ export const ContextPanel = memo(function ContextPanel({
             title="工具"
             icon="tool-bash"
             count={toolList.length}
+            empty={toolsManaged ? undefined : "该引擎不支持工具管理"}
             extra={pendingTools.size > 0 ? `${pendingTools.size} 项未生效` : !toolsOpen && offCount > 0 ? `${offCount} 已停用` : undefined}
             tone={pendingTools.size > 0 ? 'warn' : undefined}
             meter={[{ n: toolList.length - offCount, w: 0 }, { n: offCount, w: 2 }]}
@@ -455,18 +457,29 @@ export const ContextPanel = memo(function ContextPanel({
             onToggle={() => folds.toggle('tools')}
             className="cz-ctx__section--tools"
           >
-            <ToolStats
+            {!toolsManaged && (
+              <>
+                <div className="cz-ctx__thero-top">
+                  <span className="cz-ctx__thero-num">{toolList.length}</span>
+                  <span className="cz-ctx__thero-sub">个工具</span>
+                </div>
+                <div className="cz-ctx__tchips cz-ctx__tchips--flat">
+                  {toolList.map(t => <span key={t.name} className="cz-ctx__tchip">{toolLabel(t.name)}</span>)}
+                </div>
+              </>
+            )}
+            {toolsManaged && <ToolStats
               total={toolList.length}
               off={offCount}
               tokens={toolTok}
               session={sessionCalls}
               all={allCalls}
               sessions={toolStats?.sessions ?? 0}
-            />
-            {usage.resetPending && (
+            />}
+            {toolsManaged && usage.resetPending && (
               <p className="cz-ctx__note cz-ctx__note--pending" role="status">部分修改将在下次压缩后重建会话时生效</p>
             )}
-            {toolGroups ? (
+            {toolsManaged && (toolGroups ? (
               <div className="cz-ctx__tgroups">
                 {toolGroups.map((g) => (
                   <ToolGroupSection
@@ -502,7 +515,7 @@ export const ContextPanel = memo(function ContextPanel({
                   />
                 ))}
               </div>
-            )}
+            ))}
           </Fold>
 
           {/* 可展开：MCP（按服务器开关，点名字展开工具） */}
