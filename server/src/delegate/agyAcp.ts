@@ -12,6 +12,7 @@ import {
 import { AGY_NOT_LOGGED_IN, resolveAgy } from './agy.js';
 import { BackendError, type BackendCompactResult } from './backend.js';
 import { type AvailableModel, parseAvailable, resolveModelId, splitModelId, toModelList } from './models.js';
+import { parseHms } from './quota.js';
 import { AgyUsageAdapter } from './usage/agyUsage.js';
 
 /** 接了账号管理、但一个 Antigravity 账号都没有时的提示 */
@@ -45,6 +46,11 @@ export function agyModelNotReadyPrefix(text: string): boolean {
 const QUOTA_RE = /^\s*(?:⚠️?\s*)?Individual quota reached\b/i;
 const THIRD_PARTY_QUOTA_RE = /^\s*(?:⚠️?\s*)?Third-party quota reached\b/i;
 const RESETS_RE = /Resets in\s+([0-9hms ]+?)\s*\.?\s*$/i;
+
+export function agyQuotaResetMs(response: string): number | null {
+  const span = RESETS_RE.exec(response)?.[1];
+  return span ? parseHms(span) : null;
+}
 
 /** 账号被封：同样以 end_turn 回一句「⚠ This service has been disabled in this account for violation of Terms of Service. …」 */
 const DISABLED_RE = /^\s*(?:⚠️?\s*)?This service has been disabled in this account\b/i;

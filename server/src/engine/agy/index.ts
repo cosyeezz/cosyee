@@ -8,7 +8,7 @@ import { gateReason } from '../../claude/notices.js';
 import { renderDecisions } from '../../claude/decisionStore.js';
 import { agyAccountArgs, agyAccountEnv, agyGeminiDir, ensureAgyToolGuard, registerAgyMainHook, unregisterAgyMainHook } from '../../accounts/agy-env.js';
 import { TRANSIENT_RETRY_DELAYS_MS } from '../../delegate/failure.js';
-import { agyModelNotReady, agyQuotaError, agyUpstreamError } from '../../delegate/agyAcp.js';
+import { agyModelNotReady, agyQuotaError, agyQuotaResetMs, agyUpstreamError } from '../../delegate/agyAcp.js';
 import { DelegateJobs } from '../../delegate/jobs.js';
 import type { MainEngine, EngineCaps } from '../types.js';
 import { EngineCore, type Delivery } from '../kit/core.js';
@@ -380,8 +380,10 @@ export class AgyEngine extends EngineCore implements MainEngine {
     const error = quota ?? turn.error ?? modelError ?? agyUpstreamError(turn.answer) ?? undefined;
     let stopped: RunnerStopInfo | undefined;
     if (quota) {
-      this.emit({ type: 'rateLimit', text: turn.answer });
-      stopped = { kind: 'rate_limit', reason: quota };
+      const span = agyQuotaResetMs(turn.answer);
+      const reset = span === null ? {} : { resetsAt: Math.floor((Date.now() + span) / 1000) };
+      this.emit({ type: 'rateLimit', text: turn.answer, ...reset });
+      stopped = { kind: 'rate_limit', reason: quota, ...reset };
     } else if (error) stopped = { kind: 'fatal', reason: error };
     if (turn.compact && !error && !turn.cancelled && turn.reason === 'end_turn') {
       this.emit({ type: 'compactEnd' });

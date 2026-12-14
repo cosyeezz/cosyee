@@ -58,7 +58,7 @@ for await (let line of createInterface({ input: process.stdin })) {
       if (toolCall) {
         if (toolCall.name === 'cosyee/ExitPlanMode') preToolUse('mcp_cosyee_ExitPlanMode');
       }
-      else if (!['steer', 'ask', 'quota'].includes(text)) preToolUse('run_command');
+      else if (!['steer', 'ask', 'quota', 'quota-no-reset'].includes(text)) preToolUse('run_command');
     } catch (error) {
       send({ id, error: { code: -32000, message: error.message } });
       continue;
@@ -94,9 +94,9 @@ for await (let line of createInterface({ input: process.stdin })) {
         properties: { pick: { oneOf: [{ title: 'First', const: 'a' }, { title: 'Second', const: 'b' }] } },
       } } });
     } else {
-      if (text === 'quota') {
+      if (text === 'quota' || text === 'quota-no-reset') {
         chunk('⚠ Individual ');
-        chunk('quota reached. Resets in 3h.');
+        chunk(text === 'quota' ? 'quota reached. Resets in 3h.' : 'quota reached.');
       } else {
         update('agent_thought_chunk', { content: { type: 'text', text: 'thinking' } });
         update('tool_call', { toolCallId: 't', name: 'run_command', rawInput: { CommandLine: 'echo hi' } });

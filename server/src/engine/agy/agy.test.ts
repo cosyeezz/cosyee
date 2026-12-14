@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { EventEmitter, once } from 'node:events';
 import { createAgyEngine, type AgyEngine } from './index.js';
+import { agyQuotaResetMs } from '../../delegate/agyAcp.js';
 import { ensureAgyToolGuard, registerAgyMainHook, unregisterAgyMainHook } from '../../accounts/agy-env.js';
 import { DecisionStore, renderDecisions } from '../../claude/decisionStore.js';
 import { TranscriptStore } from '../kit/transcript.js';
@@ -242,13 +243,31 @@ it.each([true, false])('elicitation answer %s', async accept => {
 
 it('reports split quota messages', async () => {
   const f = setup();
+  const start = Math.floor(Date.now() / 1000);
   engine.send('quota', config);
   engine.send('later', config, 'queued', 'later');
   await f.done();
   expect(engine.queueItems()[0]).toMatchObject({ id: 'queued', held: 'restart' });
   expect(rows().filter(m => m.method === 'session/prompt')).toHaveLength(1);
-  expect(f.events().some(e => e.type === 'rate_limit_event')).toBe(true);
-  expect(f.onStopped).toHaveBeenCalledWith(expect.objectContaining({ kind: 'rate_limit' }));
+  const { resetsAt } = f.onStopped.mock.calls[0][0];
+  expect(resetsAt).toBeGreaterThanOrEqual(start + 3 * 3600);
+  expect(resetsAt).toBeLessThanOrEqual(Math.floor(Date.now() / 1000) + 3 * 3600);
+  expect(f.onStopped).toHaveBeenCalledWith(expect.objectContaining({ kind: 'rate_limit', resetsAt }));
+  expect(f.events().find(e => e.type === 'rate_limit_event')).toMatchObject({ rate_limit_info: { resetsAt } });
+});
+
+it('parses mixed quota reset durations in milliseconds', () => {
+  expect(agyQuotaResetMs('⚠ Individual quota reached. Resets in 2h46m50s.')).toBe(10_010_000);
+});
+
+it('omits resetsAt when the quota message has no reset duration', async () => {
+  const f = setup();
+  engine.send('quota-no-reset', config);
+  await f.done();
+  expect(f.onStopped.mock.calls[0][0]).toMatchObject({ kind: 'rate_limit' });
+  expect(f.onStopped.mock.calls[0][0]).not.toHaveProperty('resetsAt');
+  const event = f.events().find(e => e.type === 'rate_limit_event');
+  expect(event?.rate_limit_info.resetsAt).toBeUndefined();
 });
 
 it('reloads an idle crashed process without replaying the user prompt', async () => {
