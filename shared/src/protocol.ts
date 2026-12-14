@@ -2938,6 +2938,8 @@ export interface HandoffChoice {
   account: string;
   model: string;
   effort?: Effort;
+  /** 仅「新会话用」生效：目标引擎；缺省 = 原会话引擎（旧数据兼容）。「整理用」始终是原会话引擎，忽略此字段 */
+  engine?: NonNullable<SessionConfig['engine']>;
 }
 /** 交接设置：整理用与新会话用各一组；按原会话交接前的账号 id 记忆（GET /api/handoff-prefs 返回整张表） */
 export interface HandoffPref {
@@ -2954,8 +2956,6 @@ export function handoffPrefKey(engine: SessionConfig['engine'], account: string)
  * idle：进程在，等待输入；running：一轮进行中（含 result 之后仍有后台子代理在跑、CLI 自动续轮的阶段）；
  * exited：进程已退出（正常或异常，异常时带 error）。
  */
-  /** 仅「新会话用」生效：目标引擎；缺省 = 原会话引擎（旧数据兼容）。「整理用」始终是原会话引擎，忽略此字段 */
-  engine?: NonNullable<SessionConfig['engine']>;
 export type RunStatus = 'idle' | 'starting' | 'running' | 'exited';
 
 export interface AppliedSettings {
