@@ -1,5 +1,7 @@
 // reducer 的小工具：类型守卫、文本截取、工具摘要。无副作用。
 
+import { agyFilePath } from '@cosyee/shared';
+
 export type Obj = Record<string, unknown>;
 
 export const isObj = (v: unknown): v is Obj => typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -94,7 +96,11 @@ export const shortConversationId = (id: string): string => id.trim().slice(0, 8)
 export function toolSummary(name: string, input: unknown): string {
   const o = isObj(input) ? input : {};
   const keys = KEYS_BY_TOOL[name] ?? FALLBACK_KEYS;
-  let detail = '';
+  let detail = agyFilePath(name, o) ?? '';
+  if (name === 'TodoWrite' && Array.isArray(o.todos)) {
+    const todos = o.todos.filter(isObj).filter(t => ['pending', 'in_progress', 'completed'].includes(str(t.status)));
+    if (todos.length) detail = `${todos.filter(t => t.status === 'completed').length}/${todos.length}`;
+  }
   if (name === 'SendMessage') {
     // 收件方 + 内容（优先用调用方给的短标签 summary）：「SendMessage: worker · 修一下测试」
     const to = str(o.to).trim();

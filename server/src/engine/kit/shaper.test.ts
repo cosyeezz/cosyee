@@ -131,3 +131,23 @@ it('normalizes nested bridge names and preserves pi tools', () => {
   }
   expect(ccTool('pi', 'custom', { a: 1 })).toEqual({ name: 'custom', input: { a: 1 } });
 });
+
+it('Agy 文件参数优先采用标准字段，其他工具和引擎不套用 Path', () => {
+  const input = { Path: 'a', offset: 0, limit: 4, extra: true };
+  for (const name of ['read_file', 'view_file', 'Read']) {
+    expect(ccTool('agy', name, input)).toEqual({ name: 'Read', input: { file_path: 'a', offset: 0, limit: 4, extra: true } });
+  }
+  expect(ccTool('agy', 'read_file', { file_path: 'b', ...input, path: 'c' }).input)
+    .toEqual({ file_path: 'b', offset: 0, limit: 4, extra: true });
+  expect(ccTool('agy', 'read_file', { Path: 'a', StartLine: 2, EndLine: 6 }).input)
+    .toEqual({ file_path: 'a', offset: 2, limit: 5 });
+  expect(ccTool('agy', 'multi_replace_file_content', { Path: 'a', TargetContent: 'x', ReplacementContent: 'y' }).input)
+    .toEqual({ file_path: 'a', old_string: 'x', new_string: 'y' });
+  for (const name of ['edit_file', 'write_to_file', 'multi_replace_file_content']) {
+    expect(ccTool('agy', name, { Path: 'a' }).input).toEqual({ file_path: 'a' });
+  }
+  expect(ccTool('agy', 'read_file', {}).input).toEqual({});
+  expect(ccTool('agy', 'run_command', input).input).toEqual(input);
+  expect(ccTool('agy', 'read_file', input, true).input).toEqual(input);
+  for (const engine of ['pi', 'codex'] as const) expect(ccTool(engine, 'read_file', input).input).toEqual(input);
+});

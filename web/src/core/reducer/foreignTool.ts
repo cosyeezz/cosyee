@@ -5,7 +5,7 @@ import { isObj, str, type Obj } from './util';
 function fileArgs(o: Obj): Obj {
   return {
     ...o,
-    Path: o.AbsolutePath ?? o.TargetFile ?? o.FilePath ?? o.Path ?? o.path,
+    Path: o.file_path ?? o.path ?? o.AbsolutePath ?? o.TargetFile ?? o.FilePath ?? o.Path,
     Target: o.TargetContent ?? o.OldString ?? o.oldText ?? o.Target,
     Replacement: o.ReplacementContent ?? o.NewString ?? o.newText ?? o.Replacement,
     Content: o.CodeContent ?? o.Content,

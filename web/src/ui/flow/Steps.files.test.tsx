@@ -41,6 +41,11 @@ afterEach(() => {
 });
 
 describe('toolFilePath', () => {
+  it.each(['Read', 'Edit', 'MultiEdit', 'Write'])('%s 支持旧 Path，优先标准路径', name => {
+    expect(toolFilePath({ name, input: { Path: 'a' } })).toBe('a');
+    expect(toolFilePath({ name, input: { path: 'b', Path: 'a' } })).toBe('b');
+    expect(toolFilePath({ name, input: { file_path: 'c', path: 'b', Path: 'a' } })).toBe('c');
+  });
   it('读写文件类工具取 file_path / notebook_path；其它工具或缺失返回 undefined', () => {
     expect(toolFilePath({ name: 'Read', input: { file_path: 'a' } })).toBe('a');
     expect(toolFilePath({ name: 'MultiEdit', input: { file_path: 'b' } })).toBe('b');

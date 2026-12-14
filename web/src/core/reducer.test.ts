@@ -171,6 +171,30 @@ describe('实时：流式细节与健壮性', () => {
     s = applyEvent(s, ss({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: '行' } }));
     expect(s.turns[0].answer).toBe('第一行\n第二行');
   });
+  it('Read 流式更新和历史回放保留范围和附加字段', () => {
+    const input = { Path: 'a.ts', offset: 2, limit: 8, extra: true };
+    const block = { type: 'tool_use', id: 'r', name: 'Read', input };
+    const expected = { summary: 'Read: a.ts', input: { file_path: 'a.ts', offset: 2, limit: 8, extra: true } };
+    let s = applyEvent(initState(), user('hi'));
+    s = applyEvent(s, ss({ type: 'message_start', message: { id: 'm' } }));
+    s = applyEvent(s, ss({ type: 'content_block_start', index: 0, content_block: { ...block, input: {} } }));
+    expect(s.turns[0].steps[0]).toMatchObject({ summary: 'Read' });
+    s = applyEvent(s, ss({ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: JSON.stringify(input) } }));
+    expect(s.turns[0].steps[0]).toMatchObject(expected);
+    const events = [user('hi'), { type: 'assistant', message: { id: 'm', role: 'assistant', content: [
+      block, { type: 'tool_use', id: 't', name: 'update_steps', input: { steps: [{ title: 'a', status: 'done' }, { title: 'b' }] } },
+    ] } }];
+    for (const state of [applyEvents(initState(), events), applyReplay(initState(), events)]) {
+      expect(state.turns[0].steps[0]).toMatchObject(expected);
+      expect(state.turns[0].steps[1]).toMatchObject({ summary: 'TodoWrite: 1/2' });
+    }
+  });
+
+  it('TodoWrite 只统计有效状态，缺省摘要不变', () => {
+    expect(toolSummary('TodoWrite', { todos: [null, {}, { status: 'pending' }] })).toBe('TodoWrite: 0/1');
+    for (const input of [undefined, {}, { todos: [] }, { todos: [null, {}] }]) expect(toolSummary('TodoWrite', input)).toBe('TodoWrite');
+  });
+
   it('工具在文字之后出现：文字并入 steps，answer 清空；输入 JSON 流式拼接', () => {
     let s = applyEvent(initState(), user('hi'), 1);
     s = applyEvent(s, ss({ type: 'message_start', message: { id: 'm1' } }));

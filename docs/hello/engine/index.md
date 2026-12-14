@@ -1,4 +1,4 @@
-- 主会话引擎接入、MainEngine、EngineCaps、kit、MCP 命名与历史 → kit.md
+- 主会话引擎接入、MainEngine、EngineCaps、kit、Agy 路径、TodoWrite、MCP 命名与历史 → kit.md
 - 引擎绑定、session-engines.json、配置校验与恢复 → binding.md
 - Agy、ACP、hook 登记、decision、模型未就绪重试、计划权限与压缩 → agy.md
 - Pi、RPC、扩展、WS 代理、分支与压缩 → pi.md

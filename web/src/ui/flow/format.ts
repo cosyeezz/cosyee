@@ -1,6 +1,6 @@
 // 会话流用到的纯函数（无 React 依赖，便于单测）。
 import type { Attachment, StopInfo, SubagentConfig, SubagentRun, ToolStep, Turn } from '@cosyee/shared';
-import { EFFORTS, modelLabel } from '@cosyee/shared';
+import { agyFilePath, EFFORTS, modelLabel } from '@cosyee/shared';
 import { toolLabel } from '../../core/reducer/util';
 
 const pad2 = (n: number) => String(n).padStart(2, '0');
@@ -382,11 +382,10 @@ export function describeToolInput(step: Pick<ToolStep, 'name' | 'input'>): { lan
 }
 
 /** 读写文件类工具：输入里的文件路径（用于让摘要里的路径可点击预览）；没有则 undefined */
-const FILE_TOOLS = new Set(['Read', 'Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
 export function toolFilePath(step: Pick<ToolStep, 'name' | 'input'>): string | undefined {
-  if (!FILE_TOOLS.has(step.name) || !step.input || typeof step.input !== 'object') return undefined;
+  if (!step.input || typeof step.input !== 'object') return undefined;
   const o = step.input as Record<string, unknown>;
-  const p = step.name === 'NotebookEdit' ? (o.notebook_path ?? o.file_path) : (o.file_path ?? o.path);
+  const p = step.name === 'NotebookEdit' ? (o.notebook_path ?? o.file_path) : agyFilePath(step.name, o);
   return typeof p === 'string' && p.trim() ? p : undefined;
 }
 

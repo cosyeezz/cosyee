@@ -1,3 +1,4 @@
+import { normalizeAgyFile } from '@cosyee/shared';
 // reducer 的核心：当前轮的「草稿」与簿记（Book）。
 // 约定：对外的 applyXxx 都是不可变更新——先 openDraft 克隆最后一轮，在草稿上随意改，再 commit 生成新状态。
 // 簿记只服务当前这一轮，开新轮时整体重置，所以克隆的开销不随会话长度增长。
@@ -496,7 +497,7 @@ export function ensureTool(d: Draft, scope: string, key: string, id: string, nam
   }
   const foreign = normalizeForeignTool(name, input);
   const stepName = foreign ? foreign.name : name;
-  const stepInput = foreign ? foreign.input : input;
+  const stepInput = foreign ? foreign.input : normalizeAgyFile(name, input);
   if (stepName === 'Skill') addSkillLoad(t, id, stepInput);
   const idx = t.steps.length;
   const step: ToolStep = { kind: 'tool', id, name: stepName, input: stepInput, summary: toolSummary(stepName, stepInput) };
@@ -528,7 +529,7 @@ export function setToolInput(d: Draft, id: string, input: unknown): void {
   if (st && st.kind === 'tool') {
     const mapped = ref.foreign ? normalizeForeignTool(ref.foreign, input) : null;
     if (mapped) st.name = mapped.name;
-    const nextInput = mapped ? mapped.input : input;
+    const nextInput = mapped ? mapped.input : normalizeAgyFile(st.name, input);
     st.input = nextInput;
     st.summary = toolSummary(st.name, nextInput);
     if (st.name === 'Skill' && isObj(nextInput)) {

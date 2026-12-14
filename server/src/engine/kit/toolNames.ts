@@ -1,3 +1,4 @@
+import { normalizeAgyFile } from '@cosyee/shared';
 import type { EngineSource } from './events.js';
 import type { Json } from '../../transcript.js';
 
@@ -82,6 +83,7 @@ export function ccTool(source: EngineSource, name: string, input: Obj, bridge = 
     return { name: shape.name, input: shape.rawInput };
   }
   const mapped = agyNames.get(name);
+  input = normalizeAgyFile(mapped ?? name, input);
   if (!mapped) return { name, input };
   const keys = new Map(Object.entries({
     AbsolutePath: 'file_path', TargetFile: 'file_path', FilePath: 'file_path',
