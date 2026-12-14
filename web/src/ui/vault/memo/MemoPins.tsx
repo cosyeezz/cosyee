@@ -170,67 +170,69 @@ export function MemoPinList({
 
   return (
     <div className="cz-vault-pins" aria-label="已固定到行的片段">
-      <span className="cz-vault-pins__label">已固定</span>
-      {pins.map((p) =>
-        editing === p.id ? (
-          <input
-            key={p.id}
-            className="cz-vault-pins__input"
-            autoFocus
-            value={draft}
-            maxLength={LABEL_MAX}
-            aria-label="片段名称"
-            onChange={(e) => setDraft(e.target.value)}
-            onBlur={() => void save(p)}
-            onKeyDown={(e: KeyboardEvent<HTMLInputElement>) => {
-              if (e.key === 'Enter') void save(p);
-              else if (e.key === 'Escape') {
-                e.stopPropagation();
-                setEditing(null);
-              }
-            }}
-          />
-        ) : (
-          <span key={p.id} className="cz-vault-pin">
-            <button
-              type="button"
-              className="cz-vault-pin__copy"
-              title={p.text}
-              aria-label={`复制「${p.label}」`}
-              onClick={async () => {
-                if (await copyText(p.text)) {
-                  onUsed();
-                  onToast(`已复制「${p.label}」`);
+      <h3><Icon name="pin" size={14} />已固定<span className="vh-dim">{pins.length}</span></h3>
+      <div className="cz-vault-pins__rows">
+        {pins.map((p) =>
+          editing === p.id ? (
+            <input
+              key={p.id}
+              className="cz-vault-pins__input"
+              autoFocus
+              value={draft}
+              maxLength={LABEL_MAX}
+              aria-label="片段名称"
+              onChange={(e) => setDraft(e.target.value)}
+              onBlur={() => void save(p)}
+              onKeyDown={(e: KeyboardEvent<HTMLInputElement>) => {
+                if (e.key === 'Enter') void save(p);
+                else if (e.key === 'Escape') {
+                  e.stopPropagation();
+                  setEditing(null);
                 }
               }}
-            >
-              <Icon name="copy" size={12} />
-              <span className="cz-vault-pin__text">{p.label}</span>
-            </button>
-            <button
-              type="button"
-              className="cz-vault-pin__act"
-              aria-label={`重命名「${p.label}」`}
-              title="重命名"
-              onClick={() => {
-                setDraft(p.label);
-                setEditing(p.id);
-              }}
-            >
-              <Icon name="pencil" size={11} />
-            </button>
-            <button
-              type="button"
-              className="cz-vault-pin__act"
-              aria-label={`取消固定「${p.label}」`}
-              title="取消固定"
-              onClick={() => void remove(p)}
-            >
-              <Icon name="close" size={11} />
-            </button>
-          </span>
-        ),
-      )}
+            />
+          ) : (
+            <span key={p.id} className="cz-vault-pin">
+              <button
+                type="button"
+                className="cz-vault-pin__copy"
+                title={p.text}
+                aria-label={`复制「${p.label}」`}
+                onClick={async () => {
+                  if (await copyText(p.text)) {
+                    onUsed();
+                    onToast(`已复制「${p.label}」`);
+                  }
+                }}
+              >
+                <Icon name="copy" size={15} />
+                <span className="cz-vault-pin__text">{p.label}</span>
+              </button>
+              <button
+                type="button"
+                className="vh-mini cz-vault-pin__act"
+                aria-label={`重命名「${p.label}」`}
+                title="重命名"
+                onClick={() => {
+                  setDraft(p.label);
+                  setEditing(p.id);
+                }}
+              >
+                <Icon name="pencil" size={13} />
+              </button>
+              <button
+                type="button"
+                className="vh-mini cz-vault-pin__act"
+                aria-label={`取消固定「${p.label}」`}
+                title="取消固定"
+                onClick={() => void remove(p)}
+              >
+                <Icon name="close" size={13} />
+              </button>
+            </span>
+          ),
+        )}
+      </div>
     </div>
   );
 }
