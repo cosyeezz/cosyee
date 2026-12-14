@@ -12,9 +12,8 @@ export function newPinId(): string {
   return crypto.randomUUID().slice(0, 8);
 }
 
-export function pinLabel(text: string): string {
-  const chars = Array.from(text.trim().replace(/\s+/g, ' '));
-  return chars.slice(0, 24).join('') + (chars.length > 24 ? '…' : '');
+export function pinLabel(pin: Pick<VaultPin, 'label' | 'text'>): string {
+  return pin.label.trim() || pin.text;
 }
 
 export function itemPins(item: VaultItemView): VaultPin[] {

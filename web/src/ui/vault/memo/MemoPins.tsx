@@ -1,7 +1,8 @@
-// 备忘固定片段：正文选中文字后浮出「固定到行」，以及详情里的已固定片段（点按复制、改名、取消）
+// 备忘固定片段：正文选中文字后浮出「固定到行」，以及详情里的已固定片段（点按复制、编辑、取消）
 // 片段存在条目的 ui 桶：u['pins.<id>'] = { label, text, at }，取消写 null；随条目加密同步
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { KeyboardEvent, ReactNode, RefObject } from 'react';
+import type { ReactNode, RefObject } from 'react';
+import { Button } from '../../kit';
 import { Icon } from '../../icons/Icon';
 import { copyText } from '../../../core/browser';
 import type { VaultPin } from '../../../core/vault/memoTypes';
@@ -96,7 +97,7 @@ export function PinnableNote({
     }
     setBusy(true);
     try {
-      await onPatchUi({ [pinKey(newPinId())]: { label: pinLabel(text), text, at: Date.now() } });
+      await onPatchUi({ [pinKey(newPinId())]: { label: '', text, at: Date.now() } });
       clear();
       onToast('已固定到行，折叠时可直接复制');
     } catch (e) {
@@ -130,7 +131,7 @@ export function PinnableNote({
   );
 }
 
-/** 详情里的已固定片段：点按复制；铅笔改名；× 取消固定 */
+/** 详情里的已固定片段：点按复制；铅笔编辑；× 取消固定 */
 export function MemoPinList({
   onUsed,
   pins,
@@ -143,20 +144,31 @@ export function MemoPinList({
   onUsed: () => void;
 }) {
   const [editing, setEditing] = useState<string | null>(null);
-  const [draft, setDraft] = useState('');
+  const [draft, setDraft] = useState({ label: '', text: '' });
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
 
   if (pins.length === 0) {
     return <p className="cz-vault-pins__hint">选中正文里的一段，可固定到行上，折叠时一键复制。</p>;
   }
 
   const save = async (p: VaultPin) => {
-    const label = draft.trim().slice(0, LABEL_MAX);
-    setEditing(null);
-    if (!label || label === p.label) return;
+    if (saving || !draft.text.trim()) return;
+    const label = draft.label.trim();
+    const text = draft.text;
+    if (text === p.text && label === p.label) return setEditing(null);
+    if (text !== p.text && pins.some(other => other.id !== p.id && other.text === text)) {
+      return setError('这段内容已经固定过了');
+    }
+    setSaving(true);
     try {
-      await onPatchUi({ [pinKey(p.id)]: { label, text: p.text, at: p.at } });
+      await onPatchUi({ [pinKey(p.id)]: { label, text, at: p.at } });
+      setEditing(null);
+      onToast('已保存固定内容');
     } catch (e) {
-      onToast(e instanceof Error ? e.message : String(e));
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setSaving(false);
     }
   };
   const remove = async (p: VaultPin) => {
@@ -174,47 +186,58 @@ export function MemoPinList({
       <div className="cz-vault-pins__rows">
         {pins.map((p) =>
           editing === p.id ? (
-            <input
+            <form
               key={p.id}
-              className="cz-vault-pins__input"
-              autoFocus
-              value={draft}
-              maxLength={LABEL_MAX}
-              aria-label="片段名称"
-              onChange={(e) => setDraft(e.target.value)}
-              onBlur={() => void save(p)}
-              onKeyDown={(e: KeyboardEvent<HTMLInputElement>) => {
-                if (e.key === 'Enter') void save(p);
-                else if (e.key === 'Escape') {
+              className="cz-vault-pins__editor"
+              onSubmit={e => { e.preventDefault(); void save(p); }}
+              onKeyDown={e => {
+                if (e.key === 'Escape' && !e.nativeEvent.isComposing) {
                   e.stopPropagation();
-                  setEditing(null);
+                  if (!saving) setEditing(null);
                 }
               }}
-            />
+            >
+              <label>显示名称
+                <input autoFocus placeholder="留空时显示内容" maxLength={LABEL_MAX}
+                  disabled={saving} value={draft.label}
+                  onChange={e => setDraft({ ...draft, label: e.target.value })} />
+              </label>
+              <label>内容
+                <textarea rows={3} maxLength={PIN_MAX_TEXT} spellCheck={false}
+                  disabled={saving} value={draft.text}
+                  onChange={e => { setError(''); setDraft({ ...draft, text: e.target.value }); }} />
+              </label>
+              {error && <span role="alert">{error}</span>}
+              <div>
+                <Button type="button" size="sm" variant="ghost" disabled={saving} onClick={() => setEditing(null)}>取消</Button>
+                <Button type="submit" variant="primary" size="sm" disabled={saving || !draft.text.trim()}>{saving ? '保存中…' : '保存'}</Button>
+              </div>
+            </form>
           ) : (
             <span key={p.id} className="cz-vault-pin">
               <button
                 type="button"
                 className="cz-vault-pin__copy"
                 title={p.text}
-                aria-label={`复制「${p.label}」`}
+                aria-label={`复制「${pinLabel(p)}」`}
                 onClick={async () => {
                   if (await copyText(p.text)) {
                     onUsed();
-                    onToast(`已复制「${p.label}」`);
+                    onToast('已复制固定内容');
                   }
                 }}
               >
                 <Icon name="copy" size={15} />
-                <span className="cz-vault-pin__text">{p.label}</span>
+                <span className="cz-vault-pin__text">{pinLabel(p)}</span>
               </button>
               <button
                 type="button"
                 className="vh-mini cz-vault-pin__act"
-                aria-label={`重命名「${p.label}」`}
-                title="重命名"
+                aria-label={`编辑固定项「${pinLabel(p)}」`}
+                title="编辑固定项" disabled={editing !== null}
                 onClick={() => {
-                  setDraft(p.label);
+                  setDraft({ label: p.label, text: p.text });
+                  setError('');
                   setEditing(p.id);
                 }}
               >
@@ -223,8 +246,8 @@ export function MemoPinList({
               <button
                 type="button"
                 className="vh-mini cz-vault-pin__act"
-                aria-label={`取消固定「${p.label}」`}
-                title="取消固定"
+                aria-label={`取消固定「${pinLabel(p)}」`}
+                title="取消固定" disabled={editing !== null}
                 onClick={() => void remove(p)}
               >
                 <Icon name="close" size={13} />

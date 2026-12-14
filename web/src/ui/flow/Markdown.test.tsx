@@ -419,20 +419,22 @@ describe('备忘 Markdown', () => {
   const url = 'vless://00000000-0000-4000-8000-000000000000@203.0.113.10:443?security=reality&fp=chrome#kr-direct';
   const source = url + '\n\n`ssh seoul` [说明](https://example.org/)';
 
-  it('会话保留代理纯文本，行内代码没有复制按钮', () => {
-    const el = mount(source);
-    expect(el.querySelector('p')?.innerHTML).toBe(url.replace('&', '&amp;'));
-    expect(el.querySelector('button')).toBeNull();
+  it('会话和文件预览完整显示代理地址，不调用外部协议', () => {
+    for (const base of [undefined, '/tmp/test.md']) {
+      const el = mount(source, null, base);
+      expect(el.querySelector('.cz-md-proxy')?.textContent).toBe(url);
+      expect(el.querySelector('a[href^="vless:"]')).toBeNull();
+    }
   });
 
   it('保留中文片段，跳过代码和已有链接中的文本', () => {
     const raw = 'hy2://abcdefghi#首尔';
     const el = mount(raw + ' `ss://example` [tuic://example](https://example.org)', null, undefined, 'vault');
-    expect(el.querySelectorAll('.cz-md-copy__proxy')).toHaveLength(1);
-    expect(el.querySelector('.cz-md-copy__proxy')?.getAttribute('title')).toBe(raw);
+    expect(el.querySelectorAll('.cz-md-proxy')).toHaveLength(1);
+    expect(el.querySelector('.cz-md-proxy')?.textContent).toBe(raw);
   });
 
-  it('备忘点击缩略片、代码和链接复制完整值，不触发行点击', async () => {
+  it('备忘点击代理地址复制按钮、代码和链接复制完整值，不触发行点击', async () => {
     const copy = vi.spyOn(browser, 'copyText').mockResolvedValue(true);
     const onCopy = vi.fn();
     const el = mount(source, null, undefined, 'vault', onCopy);
@@ -440,13 +442,13 @@ describe('备忘 Markdown', () => {
     document.body.addEventListener('click', click);
     onTestFinished(() => document.body.removeEventListener('click', click));
     const chip = el.querySelector('button')!;
-    expect(chip.textContent).toBe('vless://000000…#kr-direct');
-    expect(chip.title).toBe(url);
+    expect(chip.parentElement?.textContent).toBe(url);
     expect(el.querySelector('a')?.getAttribute('href')).toBe('https://example.org/');
     for (const button of el.querySelectorAll('button')) await act(async () => button.click());
     expect(copy.mock.calls).toEqual([[url], ['ssh seoul'], ['https://example.org/']]);
     expect(onCopy.mock.calls).toEqual(copy.mock.calls);
-    expect(chip.textContent).toBe('已复制');
+    expect(chip.getAttribute('aria-label')).toBe('已复制');
+    expect(chip.parentElement?.textContent).toBe(url);
     expect(click).not.toHaveBeenCalled();
   });
 });
