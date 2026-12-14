@@ -316,6 +316,8 @@
 /* 面板里开的 Dialog（添加、解锁）浮在面板（z-index: 105）之上 */
 .ui-dialog__scrim.cz-login-dialog-scrim,
 .cz-login-scrim ~ .ui-dialog__scrim { z-index: 120; }
+/* 删除确认气泡（ConfirmActionButton）portal 到 body，默认 z-index 60 会被面板盖住 */
+.cz-login-scrim ~ .cz-sidebar__confirm { z-index: 120; }
 
 /* ───── 窄屏：全屏，单栏 ───── */
 @media (max-width: 600px) {
