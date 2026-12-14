@@ -61,6 +61,29 @@ it('断树保留链，PID 复用与消失移出，补充根继续扩展', () => 
   expect(tree.update([], []).size).toBe(0);
 });
 
+it('父 PID 复用时，创建时间不可读的旧进程不能把整棵服务树接到新父进程', () => {
+  const tree = new Tree();
+  const system = { ...orphan, name: 'wininit.exe', startTime: 0 };
+  const service = { pid: system.pid + 1, ppid: system.pid, name: 'service', startTime: 4 };
+  const cli = { ...child, name: 'tailscale.exe' };
+  const real = { ...service, pid: service.pid + 1, ppid: cli.pid, startTime: cli.startTime };
+  const tracked = tree.update([root, cli, system, service, real], []);
+  expect(tracked.get(real.pid)?.chain).toEqual(['node', 'tailscale.exe', 'service']);
+  expect(tracked.has(system.pid)).toBe(false);
+  expect(tracked.has(service.pid)).toBe(false);
+  expect(tree.update([root, system, service], []).has(service.pid)).toBe(false);
+});
+
+it('未知时间的独立登记只在当轮有效，不能从可疑父链继承直连豁免', () => {
+  const tree = new Tree();
+  const unknown = { ...orphan, startTime: 0 };
+  const procs = [root, child, unknown];
+  const tracked = tree.update(procs, [{ pid: child.pid, direct: true }, unknown.pid]);
+  expect(tracked.has(unknown.pid)).toBe(true);
+  expect(tracked.get(unknown.pid)?.root).toBeUndefined();
+  expect(tree.update([root, unknown], []).has(unknown.pid)).toBe(false);
+});
+
 const c = { pid: root.pid, localAddress: '10.0.0.1', localPort: 6000, remoteAddress: '1.2.3.4', remotePort: 443, state: 'ESTABLISHED' };
 const snapshot: Snapshot = { procs: [root], listens: [], conns: [c] };
 const ctx = { matcher: createDirectMatcher(['10.0.0.0/8'], []), kernel: [], direct: [], upstream: [] };

@@ -270,12 +270,19 @@ describe('CosyeeDispatcher', () => {
     });
     const port = await listen(gwSrv);
     const prev = getGlobalDispatcher();
-    const d = new CosyeeDispatcher(() => rt({ gatewayPort: port }), new Agent());
+    const direct = new Agent();
+    const directDispatch = vi.spyOn(direct, 'dispatch').mockImplementation(() => {
+      throw new Error('意外直连');
+    });
+    const d = new CosyeeDispatcher(() => rt({ gatewayPort: port }), direct);
     setGlobalDispatcher(d);
     try {
       // 内置 fetch（不是 undici 包的 fetch）
       await globalThis.fetch('http://not-whitelisted.example:81/p').catch(() => null);
       expect(seen.some((s) => s.includes('not-whitelisted.example'))).toBe(true);
+      await expect(globalThis.fetch('https://api.github.com/')).rejects.toThrow();
+      expect(seen).toContain('api.github.com:443');
+      expect(directDispatch).not.toHaveBeenCalled();
     } finally {
       setGlobalDispatcher(prev);
       await d.close();
