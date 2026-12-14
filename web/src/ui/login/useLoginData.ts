@@ -3,7 +3,7 @@ import type { KeepLoginItem } from '@cosyee/shared';
 import { useBrowserProfiles } from '../browser/useBrowserProfiles';
 import type { HubTabContext } from '../vault/hub/VaultHub';
 import { errText, type LoginClient } from './loginClient';
-import { groupItems } from './loginFormat';
+import { mergeGroups } from './loginFormat';
 
 type Context = Pick<HubTabContext, 'target' | 'consumeTarget'> & {
   gate: Pick<HubTabContext['gate'], 'locked' | 'generation'>;
@@ -13,7 +13,7 @@ export function useLoginData(client: LoginClient, { gate: { locked, generation }
   const [items, setItems] = useState<KeepLoginItem[] | null>(null);
   const [err, setErr] = useState('');
   const [stamp, setStamp] = useState(0);
-  const [profile, setProfile] = useState('default');
+  const [profile, setProfile] = useState('*');
   const [selId, setSelId] = useState<string>();
   const [revision, resetFilters] = useState(0);
   const [now, setNow] = useState(Date.now);
@@ -37,7 +37,7 @@ export function useLoginData(client: LoginClient, { gate: { locked, generation }
   useLayoutEffect(() => {
     setItems(null);
     setErr('');
-    setProfile('default');
+    setProfile('*');
     setSelId(undefined);
     if (locked) return;
     active.current = true;
@@ -57,7 +57,7 @@ export function useLoginData(client: LoginClient, { gate: { locked, generation }
   }, [locked]);
 
   const locate = useCallback((item: KeepLoginItem) => {
-    setProfile(item.profile);
+    setProfile('*');
     setSelId(item.id);
     resetFilters(n => n + 1);
   }, []);
@@ -85,12 +85,20 @@ export function useLoginData(client: LoginClient, { gate: { locked, generation }
     }
     return [...set].sort((a, b) => (a === 'default' ? -1 : b === 'default' ? 1 : a.localeCompare(b)));
   }, [locked, browser.loaded, browser.profiles, items]);
-  const curProfile = profiles.includes(profile) ? profile : profiles[0] ?? 'default';
-  const groups = useMemo(() => groupItems((items ?? []).filter(i => i.profile === curProfile), Date.now()), [items, curProfile]);
-  const selected = items?.find(i => i.profile === curProfile && i.id === selId) ?? groups.social[0] ?? groups.accounts[0];
+  useEffect(() => {
+    if (locked) return;
+    window.addEventListener('focus', browser.reload);
+    return () => window.removeEventListener('focus', browser.reload);
+  }, [locked, browser.reload]);
+
+  const curProfile = profiles.includes(profile) ? profile : '*';
+  const visible = useMemo(() => (items ?? []).filter(i => curProfile === '*' || i.profile === curProfile), [items, curProfile]);
+  const groups = useMemo(() => mergeGroups(visible, now, browser.profileLabel), [visible, now, browser.profileLabel]);
+  const selected = visible.find(i => i.id === selId) ?? groups.social[0]?.lead ?? groups.accounts[0]?.lead;
 
   return {
-    items, err, load, stamp, profiles, curProfile, setProfile, groups, selected, setSelId, locate, revision, now,
+    items, visible, err, load, stamp, profiles, curProfile, setProfile, groups, selected, setSelId, locate, revision, now,
+    renameProfile: browser.renameProfile, reloadProfiles: browser.reload,
     browserProfiles: browser.profiles, profileLabel: browser.profileLabel, createProfile,
   };
 }

@@ -1123,6 +1123,13 @@ export interface BrowserAgentTabsResponse {
 }
 
 /** 服务端 cosyee_tabs 里的单个页签 */
+export interface BrowserProfileTabs {
+  id: string;
+  name: string;
+  running: boolean;
+  tabs: BrowserTabItem[];
+}
+
 export interface BrowserTabItem {
   targetId: string;
   url: string;

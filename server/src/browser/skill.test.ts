@@ -1,4 +1,5 @@
-import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
+import { promisify } from 'node:util';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -195,6 +196,38 @@ describe('cosyee:browser 插件', () => {
       expect(result.stdout.trim()).toBe('已交给用户处理，请结束本轮回复，等待用户点「继续」');
       expect(srv.requests).toEqual([{ method: 'POST', url: '/api/browser/handoff', token: 'tok' }]);
       expect(JSON.parse(body)).toEqual({ profile: 'default', caller: 's123', steps: ['登录', '点 "确认"'] });
+    } finally {
+      await srv.close();
+    }
+  });
+
+  it.skipIf(!SH_PATH)('who 查身份，open 和 tab new 只在未指定身份时提示，查询失败仍打开', async () => {
+    const { runAsync, wrapper } = gen(fakeBin());
+    const hint = '[profile] example.com 在身份「测试」(deadbeef) 已登录；需要时加 --profile deadbeef';
+    const srv = await startCdpServer((req, res) => {
+      const q = new URL(req.url!, 'http://x');
+      if (q.pathname.endsWith('/cdp')) res.end('ws://127.0.0.1:19222/devtools/browser/relay');
+      else if (q.searchParams.get('url')?.includes('fail')) res.writeHead(503).end('unavailable');
+      else res.end(q.searchParams.has('hint') ? hint + '\n' : '推荐身份：deadbeef');
+    });
+    const env = { COSYEE_API_URL: srv.url, COSYEE_AGENT_TOKEN: 'tok' };
+    const url = 'https://example.com';
+    try {
+      expect((await runAsync(env, 'who', url, '--account', 'a+b')).stdout).toContain('推荐身份：deadbeef');
+      expect(srv.requests[0].url).toBe('/api/browser/agent/profiles/resolve?url=https%3A%2F%2Fexample.com&account=a%2Bb&format=text');
+      for (const args of [['open', url], ['tab', 'new', url]]) {
+        const r = await runAsync(env, ...args);
+        expect(r.stderr.trim()).toBe(hint);
+        expect(srv.requests.at(-1)?.url).toContain('cdp?profile=default');
+      }
+      expect((await runAsync(env, '--profile', 'default', 'open', url)).stderr).toBe('');
+      expect(await runAsync(env, 'open', url + '/fail')).toMatchObject({ status: 0, stderr: '' });
+      expect(srv.requests.filter(r => r.url.includes('/resolve'))).toHaveLength(4);
+      const sh = (...args: string[]) => promisify(execFile)(SH_PATH!, [wrapper, ...args], { env: { ...process.env, ...env } });
+      expect((await sh('who', url, '--account', 'a+b')).stdout).toContain('推荐身份：deadbeef');
+      expect((await sh('open', url)).stderr.trim()).toBe(hint);
+      expect((await sh('--profile=default', 'tab', 'new', url)).stderr).toBe('');
+      expect((await sh('tab', 'new', url + '/fail')).stderr).toBe('');
     } finally {
       await srv.close();
     }

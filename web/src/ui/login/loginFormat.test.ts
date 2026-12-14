@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { KeepLoginItem } from '@cosyee/shared';
-import { activeCookie, displayName, formatLeft, groupItems, lastInfo, leftText, leftTone, listSub, loginStatus, nextInfo, sortItems, summarize } from './loginFormat';
+import { activeCookie, displayName, filterLogins, formatLeft, groupItems, groupKey, mergeGroups, lastInfo, leftText, leftTone, listSub, loginStatus, nextInfo, sortItems, summarize } from './loginFormat';
 
 const NOW = 1_800_000_000_000;
 const M = 60_000;
@@ -21,6 +21,22 @@ const item = (p: Partial<KeepLoginItem> = {}): KeepLoginItem => ({
 });
 
 describe('loginFormat', () => {
+  it('按平台或主机与账号合并，默认身份在前，优先展示需处理项', () => {
+    const a = item({ account: 'USER', lastResult: 'ok' });
+    const b = item({ id: 'b', account: 'user', profile: 'work', lastResult: 'logged_out' });
+    const social = item({ source: 'social', platform: 'bilibili', socialLoggedIn: true, lastResult: 'ok' });
+    expect(groupKey(a)).toBe('mail.google.com|user');
+    expect(groupKey(social)).toBe('social:bilibili');
+    const rows = [a, b, item({ id: 'c', account: 'other', enabled: false })];
+    const groups = mergeGroups([...rows, social, { ...social, profile: 'work', account: 'other', socialLoggedIn: false }], NOW);
+    expect(groups.social).toHaveLength(1);
+    expect(groups.social[0]?.lead.profile).toBe('work');
+    expect(groups.accounts.map(g => g.lead.id)).toEqual(['b', 'c']);
+    expect(groups.accounts[0]?.items).toEqual([a, b]);
+    expect(filterLogins(rows, NOW, 'USER', 'bad')).toEqual({
+      counts: { all: 2, ok: 1, bad: 1, paused: 0 }, matches: [b],
+    });
+  });
   it('displayName：站点 · 账号；没账号时不重复主机名', () => {
     expect(displayName(item({ siteLabel: 'Google', account: 'x@gmail.com' }))).toBe('Google · x@gmail.com');
     expect(displayName(item({ siteLabel: 'Google' }))).toBe('Google');

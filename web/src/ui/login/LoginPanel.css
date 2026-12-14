@@ -1,10 +1,30 @@
-button.vh-login-row {
-  width: 100%; border: 0; background: transparent; color: inherit; font: inherit; text-align: left;
+.vh-login-main, .vh-login-tab {
+  display: flex; align-items: center; gap: var(--sp-2); min-width: 0; padding: 0;
+  border: 0; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer;
 }
+.vh-login-main, .vh-login-tools > :first-child { flex: 1; min-width: 0; }
+.vh-login-chips {
+  display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: var(--sp-1);
+  max-width: 48%; font-size: var(--fs-xs); color: var(--text-2);
+}
+.vh-login-chips .ui-chip { max-width: 100%; padding-inline: var(--sp-2); }
+.vh-login-chips .ui-chip__label { display: flex; align-items: center; gap: var(--sp-1); min-width: 0; }
+.vh-login-name { display: inline-flex; align-items: center; gap: var(--sp-1); max-width: 100%; }
+.vh-login-editor { max-width: 100%; width: 14em; color: var(--danger); }
+.vh-login-editor .ui-input-wrap { width: 100%; }
+.vh-login-tabs {
+  width: min(22rem, 90vw); max-height: min(60vh, var(--radix-popover-content-available-height, 60vh));
+  overflow: auto; padding: var(--sp-2); font-size: var(--fs-sm);
+}
+.vh-login-tabs__head, .vh-login-tab { padding: var(--sp-2); }
+.vh-login-tabs__head { display: flex; justify-content: space-between; gap: var(--sp-2); }
+.vh-login-tabs__head, .vh-login-tab small { color: var(--text-2); font-size: var(--fs-xs); }
+.vh-login-tab { width: 100%; border-radius: var(--r-md); }
+.vh-login-tab:hover { background: var(--bg-hover); }
+.vh-login-tab, .vh-login-tabs__head, .vh-login-name { white-space: nowrap; }
 .vh-login-filter .ui-seg__item { padding-inline: var(--sp-1); }
-.vh-login-row .vh-row__title { display: block; white-space: nowrap; text-overflow: ellipsis; }
-.vh-login-row .vh-row__sub { gap: var(--sp-2); }
 .vh-login-row .vh-row__meta.is-danger { color: var(--danger); }
+.vh-login-row .vh-row__sub { overflow-wrap: anywhere; line-height: 1.22; }
 .vh-login-content .vh-stat.is-warn b { color: var(--warn); }
 .vh-login-content .vh-stat.is-danger b { color: var(--danger); }
 .vh-login-content .vh-stat__sub { overflow-wrap: anywhere; }

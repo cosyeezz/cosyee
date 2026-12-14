@@ -35,7 +35,7 @@ function withEnvelope(cmd) {
     if (cmd !== argv[0]) fail('notes / note 不带 --profile');
     process.exit(hook(argv).status ?? 1);
   }
-  if (!cmd || ['-h','--help','profiles','sites','tabs','skills','close','quit','exit','install','upgrade'].includes(cmd)) return;
+  if (!cmd || ['-h','--help','profiles','who','sites','tabs','skills','close','quit','exit','install','upgrade'].includes(cmd)) return;
   const pre = hook(['pre', '--', ...argv], { stdio: ['ignore', 'pipe', 'inherit'] });
   if (pre.status === 6) process.exit(6);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-browser-'));
@@ -59,19 +59,21 @@ function withEnvelope(cmd) {
 }
 
 async function api(route, query, body) {
+  const hint = route === 'profiles/resolve' && query.hint === '1';
   const auth = loadAgentApi();
+  if (hint && (!auth.apiUrl || !auth.token)) return;
   if (!auth.apiUrl || !auth.token) fail('未找到本机服务（agent-api.json），也未设置 COSYEE_API_URL / COSYEE_AGENT_TOKEN。');
   const suffix = (route === 'handoff' ? '/api/browser/' : '/api/browser/agent/') + route + (query ? '?' + new URLSearchParams(query) : '');
   const request = ({ apiUrl, token }) => fetch(apiUrl + suffix, {
     method: body ? 'POST' : 'GET',
     headers: { 'x-cosyee-agent-token': token, ...(body && { 'content-type': 'application/json' }) },
     body: body && JSON.stringify(body),
-    signal: AbortSignal.timeout(60000),
+    signal: AbortSignal.timeout(hint ? 400 : 60000),
   });
   let response, text;
   try {
     response = await request(auth);
-    if ([401, 403].includes(response.status)) {
+    if (!hint && [401, 403].includes(response.status)) {
       const fresh = resolveRetryAgentApi(auth);
       if (fresh) {
         await response.body?.cancel();
@@ -79,7 +81,12 @@ async function api(route, query, body) {
       }
     }
     text = await response.text();
+    if (hint) {
+      if (response.ok && text.startsWith('[profile] ')) process.stderr.write(text);
+      return;
+    }
   } catch (e) {
+    if (hint) return;
     if (route === 'cdp') fail('连接本机服务失败，拿不到内置浏览器的调试地址。', 5);
     fail(e.message, 7);
   }
@@ -273,7 +280,7 @@ async function main() {
   const execute = (params, opts) => run(bin, params, { env: { ...env, HOME: home, USERPROFILE: home }, ...opts });
   if (!cmd) {
     console.log('cosyee-browser [--profile <身份 id>] <agent-browser 命令…>\n' +
-      'cosyee-browser profiles\ncosyee-browser [--profile <身份 id>] sites\n' +
+      'cosyee-browser profiles\ncosyee-browser who <url> [--account x]\ncosyee-browser [--profile <身份 id>] sites\n' +
       'cosyee-browser sites block <平台> <原因…>\ncosyee-browser [--profile <身份 id>] tabs list|give|take|view\n' +
       'cosyee-browser [--profile <身份 id>] handoff "<步骤1>" ["<步骤2>"...]\n' +
       'cosyee-browser skills get core [--ref commands | --full]');
@@ -287,6 +294,11 @@ async function main() {
       if (fs.existsSync(profiles)) process.stdout.write(fs.readFileSync(profiles));
       else console.log('{ "profiles": [ { "id": "default", "name": "默认" } ] }');
       return;
+    case 'who':
+      if (!sub || !(args.length === 2 || (platform === '--account' && rest.length === 1 && rest[0]))) {
+        fail('用法：cosyee-browser who <url> [--account x]');
+      }
+      return api('profiles/resolve', { url: sub, ...(platform && { account: rest[0] }), format: 'text' });
     case 'sites':
       if (args.length === 1) return api('sites', { profile });
       if (sub !== 'block') fail('用法：cosyee-browser [--profile <身份 id>] sites | cosyee-browser sites block <平台> <原因…>');
@@ -312,6 +324,8 @@ async function main() {
     }
     session += '-' + profile;
   }
+  const url = cmd === 'open' ? sub : cmd === 'tab' && sub === 'new' ? platform : null;
+  if (url && args.length === argv.length) await api('profiles/resolve', { url, format: 'text', hint: '1' });
   const cdp = await api('cdp', { profile, caller });
   if (caller) {
     session += '-c-' + caller;

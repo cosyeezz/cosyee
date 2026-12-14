@@ -160,7 +160,7 @@ export function lastInfo(item: KeepLoginItem): LastInfo {
   return { at, text: '登录正常', tone: 'ok' };
 }
 
-const RANK: Record<LoginStatusKey, number> = { logged_out: 0, risk: 1, cooldown: 1, soon: 2, error: 3, unchecked: 4, ok: 5, not_logged_in: 6, paused: 7 };
+const RANK: Record<LoginStatusKey, number> = { logged_out: 0, risk: 1, cooldown: 1, soon: 2, error: 3, unchecked: 4, not_logged_in: 5, ok: 6, paused: 7 };
 
 /** 需登录 > 风控 > 剩余时间升序；暂停的沉底 */
 export function sortItems(items: KeepLoginItem[], now: number): KeepLoginItem[] {
@@ -185,6 +185,47 @@ export function groupItems(items: KeepLoginItem[], now: number): { social: KeepL
     social: items.filter(isSocial).sort((a, b) => rank(a) - rank(b)),
     accounts: sortItems(items.filter((i) => !isSocial(i)), now),
   };
+}
+
+export interface Group {
+  key: string;
+  items: KeepLoginItem[];
+  lead: KeepLoginItem;
+}
+
+export function groupKey(item: KeepLoginItem) {
+  return isSocial(item) ? `social:${item.platform}` : `${item.expectHost}|${(item.account ?? '').toLowerCase()}`;
+}
+
+export function mergeGroups(items: KeepLoginItem[], now: number, label = (id: string) => id) {
+  const groups = new Map<string, Group>();
+  for (const item of sortItems(items, now)) {
+    const key = groupKey(item);
+    const group = groups.get(key);
+    if (group) group.items.push(item);
+    else groups.set(key, { key, items: [item], lead: item });
+  }
+  for (const group of groups.values()) {
+    group.items.sort((a, b) => Number(b.profile === 'default') - Number(a.profile === 'default')
+      || label(a.profile).localeCompare(label(b.profile)));
+  }
+  const leads = groupItems(Array.from(groups.values(), g => g.lead), now);
+  const lookup = (item: KeepLoginItem) => groups.get(groupKey(item))!;
+  return { social: leads.social.map(lookup), accounts: leads.accounts.map(lookup) };
+}
+
+export function filterLogins(items: KeepLoginItem[], now: number, query: string, filter: 'all' | 'ok' | 'bad' | 'paused') {
+  const term = query.trim().toLowerCase();
+  const counts = { all: 0, ok: 0, bad: 0, paused: 0 };
+  const matches = items.filter(it => {
+    if (term && ![displayName(it), it.account, it.url, it.name, it.siteLabel].join(' ').toLowerCase().includes(term)) return false;
+    const { key } = loginStatus(it, now);
+    const state = key === 'ok' || key === 'paused' ? key : 'bad';
+    counts.all++;
+    counts[state]++;
+    return filter === 'all' || filter === state;
+  });
+  return { counts, matches };
 }
 
 export interface Summary { ok: number; loggedOut: number; soon: number; risk: number }

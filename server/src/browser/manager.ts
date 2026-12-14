@@ -26,6 +26,7 @@ import type {
   BrowserStateMsg,
   BrowserStatus,
   BrowserTabItem,
+  BrowserProfileTabs,
   BrowserTabOwner,
   BrowserTabsMsg,
   BrowserTabViewMode,
@@ -2438,6 +2439,15 @@ export class BrowserManager {
       this.sessions.set(id, s);
     }
     return s;
+  }
+
+  /** 仅查看已有会话的页签快照，不能因查看列表而启动浏览器。 */
+  allTabs(): BrowserProfileTabs[] {
+    return this.list().map(({ id, name }) => {
+      const session = this.sessions.get(id);
+      if (!session?.status().running) return { id, name, running: false, tabs: [] };
+      return { id, name, running: true, tabs: session.tabsMessage().tabs };
+    });
   }
 
   private profileStatus(p: BrowserProfile): BrowserProfileStatus {

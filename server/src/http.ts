@@ -1492,6 +1492,10 @@ export function createHandler(deps: HttpDeps) {
       return { x, y };
     };
     if (method === 'GET' && p === '/api/browser') return sendJson(res, 200, browser.status());
+    if (method === 'GET' && p === '/api/browser/profile-tabs') {
+      assertVaultUnlocked(req, deps.vault);
+      return sendJson(res, 200, { profiles: browser.allTabs() });
+    }
     if (method === 'GET' && p === '/api/browser/history') {
       const q = new URL(req.url ?? '/', 'http://x').searchParams;
       return sendJson(res, 200, { items: browser.history(q.get('q') ?? '', q.get('profile') || undefined) });
@@ -1774,6 +1778,22 @@ export function createHandler(deps: HttpDeps) {
         typeof b.path === 'string' && b.path.trim() ? b.path.trim() : undefined,
       );
       return sendJson(res, 200, { ok: true, ...out });
+    }
+    if (method === 'GET' && p === '/api/browser/agent/profiles/resolve') {
+      const q = new URL(req.url ?? '/', 'http://x').searchParams;
+      const url = q.get('url') ?? '';
+      const format = q.get('format') ?? 'json';
+      if (!URL.canParse(url) || !/^https?:$/.test(new URL(url).protocol)) throw new HttpError(400, '需要 HTTP(S) 网址');
+      if (format !== 'json' && format !== 'text') throw new HttpError(400, 'format 必须是 text 或 json');
+      const { resolveProfilesForUrl, formatProfileMatch } = await import('./browser/profileMatch.js');
+      const { keepLogin, loginStates, vault } = deps;
+      const result = await resolveProfilesForUrl(url, { profiles: browser.status().profiles, keepLogin, loginStates, vault },
+        q.get('account') || undefined);
+      if (format === 'json') return sendJson(res, 200, result);
+      const text = formatProfileMatch(result, !vault?.isEnabled() || vault.isLocked(), q.get('hint') === '1');
+      res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
+      res.end(text);
+      return;
     }
     if (method === 'GET' && p === '/api/browser/agent/sites') {
       const q = new URL(req.url ?? '/', 'http://x').searchParams;

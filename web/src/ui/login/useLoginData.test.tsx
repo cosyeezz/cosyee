@@ -10,7 +10,7 @@ import { useLoginData } from './useLoginData';
 
 let root: Root;
 let data: ReturnType<typeof useLoginData>;
-const items = [{ id: 'a', profile: 'default' }, { id: 'b', profile: 'Work' }] as KeepLoginItem[];
+const items = [{ id: 'a', expectHost: 'example.com', profile: 'default' }, { id: 'b', expectHost: 'example.com', profile: 'Work' }] as KeepLoginItem[];
 
 function mount(list: LoginClient['list']) {
   root = createRoot(document.createElement('div'));
@@ -33,15 +33,18 @@ afterEach(() => act(() => root.unmount()));
 describe('useLoginData', () => {
   it('在完整列表定位其他身份的条目，同一 id 的新 seq 再次跳转', async () => {
     const { render, consumeTarget } = mount(async () => items);
+    await render(false, 0);
+    expect(data.curProfile).toBe('*');
+    expect(data.groups.accounts[0]?.items).toHaveLength(2);
     await render(false, 0, 1);
-    expect(data.curProfile).toBe('Work');
+    expect(data.curProfile).toBe('*');
     expect(data.selected?.id).toBe('b');
     expect(consumeTarget).toHaveBeenCalledWith(1);
     await render(false, 0);
     act(() => data.setProfile('default'));
     expect(data.selected?.id).toBe('a');
     await render(false, 0, 2);
-    expect(data.curProfile).toBe('Work');
+    expect(data.curProfile).toBe('*');
     expect(data.selected?.id).toBe('b');
     expect(consumeTarget).toHaveBeenCalledWith(2);
   });

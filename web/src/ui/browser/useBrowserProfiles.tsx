@@ -19,6 +19,7 @@ export interface BrowserProfilesController {
   profiles: BrowserProfileStatus[];
   loaded: boolean;
   reload: () => void;
+  renameProfile: (id: string, name: string) => Promise<void>;
   createProfile: (name: string) => Promise<BrowserProfileStatus>;
   profileLabel: (id?: string | null) => string;
 }
@@ -58,6 +59,15 @@ export function useBrowserProfiles(enabled = true): BrowserProfilesController {
     return created;
   }, []);
 
+  const renameProfile = useCallback(async (id: string, rawName: string) => {
+    const name = rawName.trim();
+    if (!name) throw new Error('身份名称不能为空');
+    if ([...name].length > 32) throw new Error('名称最长 32 个字');
+    const saved = await api.browserRenameProfile(id, name);
+    setProfiles(prev => prev.map(p => p.id === id ? saved : p));
+    reload();
+  }, [reload]);
+
   const nameMap = useMemo(() => {
     const m = new Map<string, string>();
     for (const p of profiles) m.set(p.id, p.name);
@@ -69,12 +79,13 @@ export function useBrowserProfiles(enabled = true): BrowserProfilesController {
     (id?: string | null): string => {
       const k = id?.trim();
       if (!k) return '未绑定';
+      if (!loaded) return k;
       return nameMap.get(k) ?? `${k}（已删除）`;
     },
-    [nameMap],
+    [loaded, nameMap],
   );
 
-  return { profiles, loaded, reload, createProfile, profileLabel };
+  return { profiles, loaded, reload, renameProfile, createProfile, profileLabel };
 }
 
 const EMPTY_VALUE = '__unbound__';

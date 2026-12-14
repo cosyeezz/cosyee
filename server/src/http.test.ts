@@ -1370,7 +1370,7 @@ describe('视频理解路由与 Agent 令牌范围', () => {
       broken: 'fail',
     };
     const fakeBrowser = {
-      status: () => ({ installed: true, profiles: [] }),
+      status: () => ({ installed: true, profiles: Object.keys(cookiesByProfile).map(id => ({ id, name: id })) }),
       session: (id = 'default') => {
         if (!(id in cookiesByProfile)) throw new HttpError(404, '没有这个浏览器身份');
         return {
@@ -1423,6 +1423,15 @@ describe('视频理解路由与 Agent 令牌范围', () => {
       expect(d1.sites.find((s) => s.platform === 'bilibili')).toMatchObject({ category: 'video', login: 'cookie', source: 'cdp' });
       expect(d1.sites.find((s) => s.platform === 'bilibili')).toMatchObject({ name: 'B站', loggedIn: true, cooldownUntil: null });
       expect(d1.sites.find((s) => s.platform === 'xiaohongshu')).toMatchObject({ name: '小红书', loggedIn: false, cooldownUntil: null });
+
+      const resolve = (query: string) => fetch(`${u}/api/browser/agent/profiles/resolve?${query}`, { headers: { 'x-cosyee-agent-token': AGENT } });
+      expect((await resolve('url=file:///tmp')).status).toBe(400);
+      const result = await (await resolve('url=https://www.bilibili.com&format=json')).json();
+      expect(result).toMatchObject({ host: 'www.bilibili.com', recommended: 'default' });
+      expect(JSON.stringify(result)).not.toContain(SECRET_COOKIE);
+      const text = await (await resolve('url=https://www.bilibili.com&account=missing&format=text')).text();
+      expect(text).toContain('无候选身份');
+      expect(text).toContain('缺少 vault 来源');
 
       // POST /api/browser/agent/sites/block：非法平台 400
       const bad = await fetch(`${u}/api/browser/agent/sites/block`, {

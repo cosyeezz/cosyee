@@ -16,6 +16,7 @@ export function LoginTab({ ctx, client = defaultClient, onOpenUrl = openInPanel 
 }) {
   const data = useLoginData(client, ctx);
   const { selected, items, err, load, now, stamp, locate, curProfile } = data;
+  const defaultProfile = curProfile === '*' ? 'default' : curProfile;
   const { gate, registerActions, closeDrawer } = ctx;
   const [adding, setAdding] = useState(false);
   useLayoutEffect(() => registerActions({ primary: () => setAdding(true) }), [registerActions]);
@@ -26,7 +27,7 @@ export function LoginTab({ ctx, client = defaultClient, onOpenUrl = openInPanel 
       {selected ? (
         <LoginDetail key={selected.id} item={selected} now={now} stamp={stamp} client={client}
           withUnlock={gate.withUnlock} load={load} onOpenUrl={onOpenUrl}
-          profiles={data.browserProfiles} profileLabel={data.profileLabel}
+          profiles={data.browserProfiles} profileLabel={data.profileLabel} renameProfile={data.renameProfile}
           onCreateProfile={data.createProfile} onLocate={locate} />
       ) : (
         <div className="vh-dempty">
@@ -37,12 +38,12 @@ export function LoginTab({ ctx, client = defaultClient, onOpenUrl = openInPanel 
       )}
       {adding && (
         <LoginAddDialog
-          defaultProfile={curProfile}
+          defaultProfile={defaultProfile}
           profiles={data.browserProfiles}
           onCreateProfile={data.createProfile}
           onClose={() => setAdding(false)}
           onSubmit={async input => {
-            const saved = await gate.withUnlock(() => client.upsert({ ...input, profile: input.profile || curProfile }));
+            const saved = await gate.withUnlock(() => client.upsert({ ...input, profile: input.profile || defaultProfile }));
             setAdding(false);
             closeDrawer();
             locate(saved);

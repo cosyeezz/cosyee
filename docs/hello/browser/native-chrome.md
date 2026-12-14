@@ -17,6 +17,8 @@ paths:
 
 ## 概要
 
+- 跨身份标签页：GET /api/browser/profile-tabs 走普通会话鉴权与 assertVaultUnlocked，返回 { profiles: BrowserProfileTabs[] }。BrowserManager.allTabs 只读已实例化且运行中的 tabsMessage().tabs 缓存，避开会启动 Chrome 的 listTabs / agentListTabs。缓存可能延迟数秒，服务重启后尚未接管的身份显示未运行。
+
 - 主会话操作的页签由服务端通过 ChromeProcess.cdp() 临时附着，注入橙色内发光和「⏸ 接管任务」，约 4 秒无操作后淡出。网页与卡片共用 takeOver，暂停页签并打断运行中的主会话。包装脚本 handoff 则保留步骤，让 AI 自行结束本轮。
 - 会话流浏览器卡片：`useSessionStream` 打开会话时拉取 HTTP 快照，收到 `browser_cards` 后忽略迟到的 HTTP 响应。`groupBrowserCards` 优先匹配原轮 userId，缺失或失配按 startedAt 兜底，合并插话后显示在答复前。接管暂停页签并打断回合，继续先归还控制再直接 sendText，避免被确认卡截获。本机调出 Chrome，远程和无界面主机切换面板身份与页签，独立窗口接收 focus 消息。
 

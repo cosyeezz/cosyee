@@ -23,13 +23,19 @@ export function credentialCandidates(item: KeepLoginItem, vault: Vault, mail?: M
   if (acc) candidates.push({ id: acc.id, title: acc.email, username: acc.email,
     hasPassword: acc.hasWebPassword, hasOtp: !!acc.otpItemId, kind: 'mail' });
   for (const kind of ['login', 'otp'] as const) {
-    for (const { id, title, params } of vault.listItems({ type: kind })) {
+    let entries = vault.listItems({ type: kind });
+    if (kind === 'login') {
+      const matching = entries.filter(({ params }) => {
+        const host = extractLoginHost(params['login.url']);
+        return host && hostMatches(item.expectHost, host);
+      });
+      const bound = matching.filter(({ params }) => params['login.profile'] === item.profile);
+      entries = bound.length ? bound : matching.filter(({ params }) => !params['login.profile']);
+    }
+    for (const { id, title, params } of entries) {
       const username = typeof params['login.username'] === 'string' ? params['login.username'] : undefined;
       const hasOtp = has(params['otp.seed']);
-      if (kind === 'login') {
-        const host = extractLoginHost(params['login.url']);
-        if (!host || !hostMatches(item.expectHost, host)) continue;
-      } else {
+      if (kind === 'otp') {
         const text = (title + ' ' + (username ?? '')).toLowerCase();
         if (!hasOtp || ![account, item.siteLabel, item.expectHost].some(s => s && text.includes(s.toLowerCase()))) continue;
       }

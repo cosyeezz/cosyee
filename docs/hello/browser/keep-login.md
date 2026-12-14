@@ -5,10 +5,15 @@ paths:
   - shared/src/keepLogin.ts
   - server/src/browser/keepLoginCookies.ts
   - server/src/browser/keepLoginCredentials.ts
+  - server/src/browser/profileMatch.ts
+  - server/src/browser/cli.ts
+  - server/src/browser/skill.ts
   - server/src/browser/keepLoginFlow.ts
 ---
 
 ## 概要
+
+- **AI 先找身份**（`profileMatch.ts`）：需登录时先用 `who <url> [--account x]` 查询 `GET /api/browser/agent/profiles/resolve`（`format=text|json`）。先按账号过滤，再按身份统计强匹配（保活检查成功且未退出、社交登录态为真）。已解锁保险箱绑定和运行中身份当前页仅供参考。唯一强匹配用 `--profile <id>`，否则先问用户，交接也沿用所选身份。检查可能滞后，看 `lastCheckAt` 并在打开后核实。未指定身份的 `open`、`tab new` 只提示非默认已登录身份，不自动切换。
 
 - **会话 Cookie 跨重启**（`chrome.ts`）：`ensureRestoreOnStartup(profileDir)` 仅在 Chrome 未运行时读写 `<profileDir>/Default/Preferences`，保留原有键并只写入 `session.restore_on_startup = 1`（临时文件 + rename 原子写，JSON 解析失败记日志并放弃不覆盖），配合启动参数 `--restore-last-session` 保住会话 Cookie。调用点在 `doEnsure` 的 `waitUnlocked()` 之后 `spawn` 之前，以及 `doClose` 进程退出之后。`BrowserSession.close()` 关闭前会把子代理窗口（`owned` / `relayChildTargets`）和后台标签（`listBackgroundTargetIds()`）一并传入 `extraTargetIdsToClose`，避免下次启动被一并恢复。
 - **按账号续期**（`keepLogin.ts`、`KeepLoginService`）：
@@ -22,7 +27,7 @@ paths:
   - `isUserControl()` 或 `display==='front'` 时不访问，记 `deferredSince` 并 60s 后复查（不发网络请求）；非 Windows 且非无界面主机时 30 分钟后再排。
   - 页面判定 `evaluateKeepLoginPage`：登录页域名 / 非 `expectHost` / 登录墙 → `logged_out`（之后只例行检查，绝不自动填密码）；429/403/`detectRisk` → `risk`（6h/24h/72h 退避）；超时 → `error`。广播 `browser.login`（`notifiedAt` 去重）与 `browser.login.changed`。
 - **一键登录**（用户点击触发，后台续期不用）：
-  - `GET /api/browser/keep-login/:id/credentials-candidates` 返回 `{ items }`，只有 id/标题/用户名/hasPassword/hasOtp/kind，**无任何密文或明文**（`keepLoginCredentials.ts` 按 `extractLoginHost` + `hostMatches` 筛 login 条目，用户名等于 account 的排前；otp 条目按 issuer/账号文本匹配；`source:'mail'` 用邮箱的 webPassword 与 otpItemId）。
+  - `GET /api/browser/keep-login/:id/credentials-candidates` 返回 `{ items }`，只有 id/标题/用户名/hasPassword/hasOtp/kind，**无任何密文或明文**（`keepLoginCredentials.ts` 按 `extractLoginHost` + `hostMatches` 筛 login 条目，优先只取绑定当前身份的同域凭据，没有时只取未绑定的；用户名等于 account 的排前；otp 条目按 issuer/账号文本匹配；`source:'mail'` 用邮箱的 webPassword 与 otpItemId）。
   - `POST /api/browser/keep-login/login {id}` → `{ ok, step, message }`；流程失败（白名单拒绝、验证码、iframe、凭据不可用）是 200 + `ok:false`。409 `login_busy`/`browser_busy`/`risk_backoff`，403 `vault_locked`。
   - 邮箱条目的用户名取邮箱账号的 `webUsername`（网页登录用户名，如与邮箱不同的 Apple ID），没填用邮箱地址。
   - 白名单 iframe：主帧有可见 iframe 时，`runLoginSteps` 只在主帧直接子帧里挑 HTTPS 且 host 属白名单（`expectHost`/`DEFAULT_LOGOUT_HOSTS`/`logoutHosts`）且有输入框的帧；同进程帧直接 `Page.createIsolatedWorld`，跨站 OOPIF 经 `FrameAccess.attach`（`Target.attachToTarget`，frameId 即 targetId）挂子会话；鼠标坐标加 `DOM.getFrameOwner`+`DOM.getBoxModel` 的偏移，子帧输入框先点一下再 `insertText`（Input 走页面会话），结束时断开子会话。其它 iframe 照旧 `stop('iframe')`；主帧只有 iframe 且页面判定已登录时算成功。没有输入框且未登录时，主帧的「登录」按钮最多点一次（iCloud 落地页）。`DEFAULT_LOGOUT_HOSTS` 含 `idmsa.apple.com`、`appleid.apple.com`。Apple 双重认证无 `getCode` 时提示到设备上确认。

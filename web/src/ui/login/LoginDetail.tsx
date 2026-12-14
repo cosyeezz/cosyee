@@ -278,7 +278,39 @@ function History({ id, client, stamp }: { id: string; client: LoginClient; stamp
 }
 
 
-export function LoginDetail({ item, now, stamp, client, withUnlock, load, onOpenUrl, profiles = [], profileLabel, onCreateProfile, onLocate }: {
+function ProfileName({ id, name, rename }: { id: string; name: string; rename?: (id: string, name: string) => Promise<void> }) {
+  const [draft, setDraft] = useState<string | null>(null);
+  const [error, setError] = useState('');
+  const [saving, setSaving] = useState(false);
+  const cancel = () => { setDraft(null); setError(''); };
+  if (draft === null || !rename) return (
+    <span className="cz-login-detail__host vh-login-name">
+      <span className="vh-ellip" title={name}>{name}</span>
+      {rename && <IconButton size="sm" aria-label="重命名身份" title="重命名身份" onClick={() => setDraft(name)}>
+        <Icon name="pencil" size={12} />
+      </IconButton>}
+    </span>
+  );
+  return (
+    <span className="vh-login-editor">
+      <TextField autoFocus size="sm" aria-label="身份名称" value={draft} readOnly={saving}
+        onChange={e => { setDraft(e.target.value); setError(''); }} onBlur={cancel}
+        onKeyDown={e => {
+          if (e.nativeEvent.isComposing) return;
+          if (e.key !== 'Escape' && e.key !== 'Enter') return;
+          e.stopPropagation();
+          e.preventDefault();
+          if (e.key === 'Escape') return cancel();
+          if (saving) return;
+          setSaving(true);
+          void rename(id, draft).then(cancel, e => setError(errText(e))).finally(() => setSaving(false));
+        }} />
+      {error && <span role="alert">{error}</span>}
+    </span>
+  );
+}
+
+export function LoginDetail({ item, now, stamp, client, withUnlock, load, onOpenUrl, profiles = [], profileLabel, renameProfile, onCreateProfile, onLocate }: {
   item: KeepLoginItem;
   now: number;
   stamp: number;
@@ -287,6 +319,7 @@ export function LoginDetail({ item, now, stamp, client, withUnlock, load, onOpen
   load: () => void;
   onOpenUrl: (url: string, profile: string) => void;
   profiles?: readonly BrowserProfileStatus[];
+  renameProfile?: (id: string, name: string) => Promise<void>;
   profileLabel?: (id?: string | null) => string;
   onCreateProfile?: (name: string) => Promise<BrowserProfileStatus>;
   onLocate?: (item: KeepLoginItem) => void;
@@ -360,9 +393,7 @@ export function LoginDetail({ item, now, stamp, client, withUnlock, load, onOpen
           <span className={`cz-login-detail__state is-${st.tone}`}>
             <StatusDot tone={st.tone} />{st.label}
             <span className="cz-login-detail__host">{shortHost(item.url)}</span>
-            {(item.profile !== 'default' || profiles.length > 1) && (
-              <span className="cz-login-detail__host">· {profileLabel ? profileLabel(item.profile) : item.profile}</span>
-            )}
+            <ProfileName key={item.profile} id={item.profile} name={profileLabel?.(item.profile) ?? item.profile} rename={renameProfile} />
           </span>
         </div>
         <div className="vh-dhead__actions">

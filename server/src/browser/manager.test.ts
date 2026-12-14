@@ -42,6 +42,26 @@ describe('内置浏览器身份', () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
+  it('allTabs 只读取运行中的会话，不启动或实例化其他身份', () => {
+    const m = make();
+    const work = m.createProfile('工作');
+    const idle = m.createProfile('闲置');
+    const sessions = m['sessions'];
+    const tabs = [{ targetId: 'page' }];
+    sessions.set(work.id, { status: () => ({ running: true }), tabsMessage: () => ({ tabs }) } as never);
+    sessions.set(idle.id, { status: () => ({ running: false }) } as never);
+    try {
+      expect(m.allTabs()).toEqual([
+        { id: DEFAULT_PROFILE, name: '默认', running: false, tabs: [] },
+        { id: work.id, name: '工作', running: true, tabs },
+        { id: idle.id, name: '闲置', running: false, tabs: [] },
+      ]);
+      expect(sessions.has(DEFAULT_PROFILE)).toBe(false);
+    } finally {
+      sessions.clear();
+    }
+  });
+
   it('没有身份文件时只有默认身份，且返回 headless/display/owner', () => {
     const s = make(false).status();
     expect(s.installed).toBe(false);

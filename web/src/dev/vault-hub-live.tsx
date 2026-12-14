@@ -18,6 +18,11 @@ export function useVaultPreview() {
   useEffect(() => {
     const original = window.fetch;
     const sessions = makeClient('list');
+    const profiles = [
+      { id: 'default', name: '默认', running: true },
+      { id: 'Work', name: '工作', running: true },
+      { id: 'home', name: '家庭', running: false },
+    ];
     let unlocked = query.get('scene') !== 'locked';
     let autoLock: VaultAutoLock = { value: 15, unit: 'minute' };
     let expiresAt = Date.now() + 900000;
@@ -25,6 +30,23 @@ export function useVaultPreview() {
     if (theme) document.documentElement.dataset.theme = theme;
     window.fetch = async (input, init) => {
       const path = String(input);
+      if (path === '/api/browser') return Response.json({ profiles });
+      if (path === '/api/browser/profile-tabs') return Response.json({
+        profiles: profiles.map(p => ({ ...p, tabs: !p.running ? [] : [
+          { targetId: 'video', title: '视频首页', url: 'https://www.bilibili.com/', owner: { kind: 'user' } },
+          { targetId: 'docs', title: '项目文档', url: 'https://docs.example.com/', owner: { kind: p.id === 'Work' ? 'delegate' : 'session' } },
+        ] })),
+      });
+      const rename = path.match(/^\/api\/browser\/profiles\/([^/]+)\/rename$/);
+      if (rename) {
+        const profile = profiles.find(p => p.id === rename[1])!;
+        const { name } = JSON.parse(String(init?.body));
+        if (profiles.some(p => p !== profile && p.name.toLowerCase() === name.toLowerCase())) {
+          return Response.json({ error: '已经有同名的身份' }, { status: 409 });
+        }
+        profile.name = name;
+        return Response.json(profile);
+      }
       if (path === '/api/vault/status') return Response.json(memoStatus);
       if (path === '/api/vault/unlock/status') {
         return Response.json({ masterSet: true, unlocked, autoLock, expiresAt: unlocked ? expiresAt : undefined });

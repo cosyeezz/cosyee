@@ -201,7 +201,7 @@ if [ -z "\${COSYEE_ENV_INNER:-}" ] && [ -f "$ENV_JS" ]; then
   case "$_ECMD" in --profile) _ECMD=\${3:-} ;; --profile=*) _ECMD=\${2:-} ;; esac
   case "$_ECMD" in
     notes|note) [ "$_ECMD" = "\${1:-}" ] || { echo "notes / note 不带 --profile" >&2; exit 2; }; _envn "$@"; exit $? ;;
-    ''|-h|--help|profiles|sites|tabs|skills|close|quit|exit|install|upgrade) ;;
+    ''|-h|--help|profiles|who|sites|tabs|skills|close|quit|exit|install|upgrade) ;;
     *)
       _ET0=$(_envn pre -- "$@"); _ER=$?
       [ "$_ER" -eq 6 ] && exit 6
@@ -411,6 +411,7 @@ export function wrapperScript(p: WrapperPaths): string {
 # 用内置浏览器（和浏览器面板里显示的是同一个 Chrome）执行 agent-browser 命令。
 #   cosyee-browser [--profile <身份 id>] <agent-browser 命令…>   不写 --profile = 默认身份
 #   cosyee-browser profiles                                     列出身份（id 和名称）
+#   cosyee-browser who <url> [--account x]                      查找已登录身份
 #   cosyee-browser [--profile <身份 id>] sites                  查看社交平台登录态与风控冷却
 #   cosyee-browser sites block <平台> <原因…>                   标记平台触发风控（进入冷却）
 #   cosyee-browser [--profile <身份 id>] tabs list|give|take|view  查看、移交或只读查看标签页
@@ -468,7 +469,7 @@ _api() {
   _API_BODY=$(mktemp 2>/dev/null || printf '%s' "\${TMPDIR:-/tmp}/cosyee-browser-$$.out")
   _HTTP_CODE=$(curl -sS --max-time 60 -o "$_API_BODY" -w '%{http_code}' -H "x-cosyee-agent-token: $COSYEE_AGENT_TOKEN" "$@" "$API_BASE$_API_PATH")
   _CURL_RC=$?
-  if [ "$_CURL_RC" -eq 0 ] && { [ "$_HTTP_CODE" = 401 ] || [ "$_HTTP_CODE" = 403 ]; }; then
+  if [ "$_HINT" != 1 ] && [ "$_CURL_RC" -eq 0 ] && { [ "$_HTTP_CODE" = 401 ] || [ "$_HTTP_CODE" = 403 ]; }; then
     _read_api_file
     _FILE_BASE=\${_FILE_URL%/}
     if [ -n "$_FILE_BASE" ] && [ -n "$_FILE_TOK" ] && { [ "$_FILE_BASE" != "$API_BASE" ] || [ "$_FILE_TOK" != "$COSYEE_AGENT_TOKEN" ]; }; then
@@ -481,20 +482,34 @@ _api() {
 }
 
 ${envelopeHookSh(p.envelope)}PROFILE=default
+_HINT=0
+_OPEN_URL=
+case "$1" in
+  open) _OPEN_URL=$2 ;;
+  tab) [ "$2" = new ] && _OPEN_URL=$3 ;;
+esac
 case "$1" in
   --profile) [ $# -ge 2 ] || { echo "--profile 后面要写身份 id" >&2; exit 2; }; PROFILE=$2; shift 2 ;;
   --profile=*) PROFILE=\${1#--profile=}; shift ;;
 esac
 
 case "$1" in
-  '') sed -n '2,9p' "$0" | sed 's/^# \\{0,1\\}//'; exit 2 ;;
+  '') sed -n '2,10p' "$0" | sed 's/^# \\{0,1\\}//'; exit 2 ;;
   profiles)
     if [ -f "$DATA/profiles.json" ]; then cat "$DATA/profiles.json"
     else echo '{ "profiles": [ { "id": "default", "name": "默认" } ] }'; fi
     exit 0 ;;
-  sites)
+  who|sites)
+    _CMD=$1
     shift
-    if [ "$1" = block ]; then
+    if [ "$_CMD" = who ]; then
+      if [ -z "$1" ] || ! { [ $# -eq 1 ] || { [ $# -eq 3 ] && [ "$2" = --account ] && [ -n "$3" ]; }; }; then
+        echo "用法：cosyee-browser who <url> [--account x]" >&2; exit 2
+      fi
+      if [ $# -eq 3 ]; then set -- "$1" --data-urlencode "account=$3"; fi
+      _URL=$1; shift
+      _api /api/browser/agent/profiles/resolve -G --data-urlencode "url=$_URL" "$@" --data-urlencode format=text
+    elif [ "$1" = block ]; then
       shift
       PLAT=$1
       [ -n "$PLAT" ] || { echo "用法：cosyee-browser sites block <平台> <原因…>" >&2; exit 2; }
@@ -655,6 +670,14 @@ if [ "$1" = handoff ]; then
   rm -f "$_API_BODY"
   [ "$_HTTP_CODE" = 409 ] && exit 7
   exit 22
+fi
+if [ -n "$_OPEN_URL" ]; then
+  (
+    _HINT=1
+    _api /api/browser/agent/profiles/resolve --max-time 0.4 -G --data-urlencode "url=$_OPEN_URL" --data-urlencode format=text --data-urlencode hint=1
+    if [ "$_CURL_RC" = 0 ] && [ "$_HTTP_CODE" = 200 ]; then grep '^\\[profile\\] ' "$_API_BODY"; fi
+    rm -f "$_API_BODY"
+  ) >&2 2>/dev/null
 fi
 _api /api/browser/agent/cdp -G --data-urlencode "profile=$PROFILE" --data-urlencode "caller=$CALLER"
 if [ "$_CURL_RC" -ne 0 ]; then

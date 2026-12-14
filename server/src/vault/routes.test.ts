@@ -80,7 +80,7 @@ async function startServer(noToken = false) {
     pricing: { table: () => ({ source: 'builtin', updatedAt: '', fetchedAt: 0, models: [] }) },
     authToken: noToken ? undefined : sessionToken,
     agentToken,
-    browser: {} as HttpDeps['browser'],
+    browser: { allTabs: () => [] } as unknown as HttpDeps['browser'],
     keepLogin: { list: () => [] } as unknown as HttpDeps['keepLogin'],
     mail: { listAccounts: () => [], listMessages: async () => [] } as unknown as HttpDeps['mail'],
     twoFa: { agentList: () => [] } as unknown as HttpDeps['twoFa'],
@@ -314,7 +314,9 @@ describe('vault/routes (真实 HTTP 鉴权与接口)', () => {
 
   it('锁定保护界面与通知，保留代理访问，数据库不可用时拒绝读取', async () => {
     const { call, vault } = await startServer();
-    const views = ['/api/mail/accounts', '/api/mail/messages', '/api/browser/keep-login', '/api/vault/items'];
+    const views = ['/api/mail/accounts', '/api/mail/messages', '/api/browser/keep-login', '/api/browser/profile-tabs', '/api/vault/items'];
+    expect((await call('GET', '/api/browser/profile-tabs')).json).toEqual({ profiles: [] });
+    expect((await call('GET', '/api/browser/profile-tabs', { useAgent: true })).status).toBe(403);
     const notice = { from: 'private', title: 'secret', code: '123456' } as MailNotice;
     const notify = () => MailService.notifyEvent(notice, vault.isLocked());
     for (const path of views) expect((await call('GET', path)).status).toBe(200);

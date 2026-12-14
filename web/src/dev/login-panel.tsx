@@ -26,7 +26,35 @@ const base = (p: Partial<KeepLoginItem> & Pick<KeepLoginItem, 'id' | 'url' | 'ex
   ...p,
 });
 
+const social = (platform: NonNullable<KeepLoginItem['platform']>, name: string, home: string, host: string, p: Partial<KeepLoginItem> = {}) =>
+  base({ id: `social_${platform}`, url: home, expectHost: host, name, siteLabel: name, source: 'social', platform, socialLoggedIn: false, ...p });
+
+const SOCIAL: KeepLoginItem[] = [
+  social('bilibili', 'B站', 'https://www.bilibili.com/', 'bilibili.com', {
+    socialLoggedIn: true, lastResult: 'ok', expiryKind: 'cookie', detectedCookie: 'SESSDATA', cookieExpiresAt: NOW + 178 * D,
+    lastCheckAt: NOW - 5 * H, lastRefreshAt: NOW - 5 * H, nextDueAt: NOW + 19 * H,
+    cookies: [{ name: 'SESSDATA', domain: '.bilibili.com', expiresAt: NOW + 178 * D, httpOnly: true },
+      { name: 'bili_jct', domain: '.bilibili.com', expiresAt: NOW + 178 * D, httpOnly: false }],
+  }),
+  social('douyin', '抖音', 'https://www.douyin.com/', 'douyin.com', {
+    socialLoggedIn: true, lastResult: 'risk', error: '出现滑块验证', cooldownUntil: NOW + 42 * M, backoffUntil: NOW + 6 * H,
+    lastCheckAt: NOW - 18 * M, lastRefreshAt: NOW - 18 * M, nextDueAt: NOW + 6 * H,
+  }),
+  social('xiaohongshu', '小红书', 'https://www.xiaohongshu.com/', 'xiaohongshu.com', { error: '未登录', lastResult: 'logged_out' }),
+  social('youtube', 'YouTube', 'https://www.youtube.com/', 'youtube.com', {
+    socialLoggedIn: true, lastResult: 'ok', expiryKind: 'cookie', detectedCookie: '__Secure-1PSID', cookieExpiresAt: NOW + 20 * H,
+    lastCheckAt: NOW - 2 * D, lastRefreshAt: NOW - 2 * D, nextDueAt: NOW + 19 * H + 50 * M,
+  }),
+  social('tiktok', 'TikTok', 'https://www.tiktok.com/', 'tiktok.com'),
+  social('x', 'X', 'https://x.com/home', 'x.com', { enabled: false, socialLoggedIn: true, lastResult: 'ok', lastCheckAt: NOW - 3 * D }),
+  social('linuxdo', 'linux.do', 'https://linux.do/', 'linux.do'),
+];
+
 const ITEMS: KeepLoginItem[] = [
+  ...SOCIAL,
+  { ...SOCIAL[0]!, id: 'bili-work', profile: 'Work', lastResult: 'logged_out', socialLoggedIn: false },
+  { ...SOCIAL[0]!, id: 'bili-home', profile: 'home', enabled: false },
+  { ...SOCIAL[1]!, id: 'douyin-work', profile: 'Work', enabled: false },
   base({
     id: 'g1',
     url: 'https://mail.google.com/mail/u/0/',

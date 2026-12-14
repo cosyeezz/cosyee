@@ -3154,6 +3154,27 @@ export function MainApp() {
       tab: card.types.includes('otp') ? 'otp' : card.types.includes('note') && !card.types.includes('login') ? 'note' : 'account',
     }),
   }), [current?.id, openHub]);
+  const focusBrowserTab = useCallback(async ({ profile, targetId }: { profile: string; targetId: string }) => {
+    try {
+      await api.browserTab(profile, 'switch', targetId);
+      if (poppedRef.current) {
+        browserChRef.current?.postMessage({ type: 'focus', profile, targetId });
+        openPopout(null);
+      } else if (!boot?.remote && !(await api.browserStatus()).headless) {
+        await api.browserDisplay(profile, 'front', targetId);
+      } else {
+        setBrowserFocus((f) => ({ profile, targetId, seq: (f?.seq ?? 0) + 1 }));
+        setBrowserOpen(true);
+      }
+    } catch (e) { flash(errText(e)); }
+  }, [boot?.remote, openPopout, flash]);
+
+  useEffect(() => {
+    const focus = (event: Event) => void focusBrowserTab((event as CustomEvent<Parameters<typeof focusBrowserTab>[0]>).detail);
+    window.addEventListener('cosyee:browser-focus', focus);
+    return () => window.removeEventListener('cosyee:browser-focus', focus);
+  }, [focusBrowserTab]);
+
   const browserCardActions = useMemo<BrowserCardActions>(() => {
     const failed = (e: unknown) => flash(errText(e));
     return {
@@ -3165,22 +3186,9 @@ export function MainApp() {
           sendText('我已完成浏览器上的操作，请继续', running ? 'next' : undefined);
         } catch (e) { failed(e); }
       },
-      onOpen: async ({ profile, targetId }) => {
-        try {
-          await api.browserTab(profile, 'switch', targetId);
-          if (poppedRef.current) {
-            browserChRef.current?.postMessage({ type: 'focus', profile, targetId });
-            openPopout(null);
-          } else if (!boot?.remote && !(await api.browserStatus()).headless) {
-            await api.browserDisplay(profile, 'front', targetId);
-          } else {
-            setBrowserFocus((f) => ({ profile, targetId, seq: (f?.seq ?? 0) + 1 }));
-            setBrowserOpen(true);
-          }
-        } catch (e) { failed(e); }
-      },
+      onOpen: focusBrowserTab,
     };
-  }, [current?.title, flash, sendText, running, boot?.remote, openPopout]);
+  }, [current?.title, flash, sendText, running, focusBrowserTab]);
 
   const flowMeta = useMemo<FlowMeta>(
     () => ({

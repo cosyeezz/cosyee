@@ -701,6 +701,19 @@ describe('KeepLoginService', () => {
     expect(fs.readFileSync(file, 'utf8')).not.toContain('secret');
   });
 
+  it('同域优先当前身份，否则仅回退未绑定账号，拒绝跨身份关联', async () => {
+    const svc = new KeepLoginService({ file: path.join(mkTmp(), 'kl.json'), getSession: () => makeSession() });
+    const item = svc.upsert({ url: 'https://example.com', vaultItemId: 'other' });
+    const entries = ['other', 'default', ''].map(id => ({ id: id || 'free', title: id, params: {
+      'login.url': item.url, 'login.profile': id, 'login.password': { has: true },
+    } } as unknown as VaultItemView));
+    const vault = { listItems: (filter?: { type?: string }) => filter?.type === 'login' ? entries : [], revealParam: vi.fn() };
+    expect(credentialCandidates(item, vault).map(c => c.id)).toEqual(['default']);
+    expect(credentialCandidates({ ...item, profile: 'new' }, vault).map(c => c.id)).toEqual(['free']);
+    expect(await resolveLoginPlan(item, vault)).toBeNull();
+    expect(vault.revealParam).not.toHaveBeenCalled();
+  });
+
   it('按域名筛选登录候选，拒绝不匹配的关联 id，优先使用内置 OTP', async () => {
     const svc = new KeepLoginService({ file: path.join(mkTmp(), 'kl.json'), getSession: () => makeSession() });
     const item = svc.upsert({ url: 'https://example.com', account: 'user', vaultItemId: 'wrong' });
