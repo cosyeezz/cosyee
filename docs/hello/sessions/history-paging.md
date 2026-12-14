@@ -11,6 +11,9 @@ paths:
 ## 概要
 
 - 会话历史按轮分页：首页 `HISTORY_PAGE_TURNS` 轮，向上翻页 `useSessionStream.fetchOlder` → `prependHistory`（`reducer/history.ts` 的 `prependFromHistory`）把更早一页拼到前面。
+- 按目标定位：`api.history(..., { locate })` 带上 msgId 或 toolUseId，服务端 `Sessions` 分页会返回从目标所在提问轮到当前页的连续区间，不留轮次空洞。`ensureLoaded(predicate, locate?)` 先翻一页，没命中再用 locate 拉一次；引用回跳和回复跳转都会传目标 id。
+- 重连与缓存：`keepOlderTurns` 只在边界轮已到终态、且重叠消息 id 一致时保留旧轮；断线时边界轮还在运行的，重拉覆盖它的那一页。有效响应（包括 unchanged）会清空 `loadError`。历史请求带 `signal`，切会话或卸载时 abort；消费预取时，消费者的 signal 会接管取消。
+- 服务端续读校验：分页缓存记录旧 offset 前 4KB 的 `endHash` 和文件 `dev/ino`，对不上就整份重读。claude、pi、codex 的 rewind 完成后调用 `Sessions.invalidateHistory(file)` 主动失效；首尾都没变、只改了中段的外部改写识别不了。
 - 后台委派的最终状态只来自两处：完成 / 停止通知（`processEntries` 里 `noteDelegate` → `settleFromNotification`）和服务端任务快照（`applyDelegates`，快照只保留最近 50 个任务）。
 - 每页解析时把本页通知收进 `DelegateNoteAt[]`（`buildFromHistory` 的 `notesOut`），会话流状态 `cur.delegateNotes` 累积已加载页的通知，并随 `historyCache` 一起缓存。
 - 翻页时 `prependFromHistory(conv, older, startTurn, newerNotes, notesOut)` 先用已加载页的通知落定更早一页里的委派，再 `applyJobs()` 用任务快照兜底。

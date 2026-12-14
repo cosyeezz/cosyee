@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
+import { Sessions } from '../../sessions.js';
 import type { CodexProc } from '../../delegate/codexAppServer.js';
 import type { Json } from '../../transcript.js';
 import { HttpError } from '../../workspaces.js';
@@ -71,6 +72,7 @@ export async function revert(proc: CodexProc, threadId: string, file: string, be
     fs.renameSync(backup, file);
     throw error;
   }
+  Sessions.invalidateHistory(file);
   // 原生回退已提交，清理备份失败不能再回滚单侧历史。
   await fs.promises.rm(backup, { force: true }).catch(() => {});
 }

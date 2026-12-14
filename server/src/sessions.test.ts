@@ -157,6 +157,47 @@ describe('Sessions', () => {
     await expect(sessions.historyVersioned('00000000-0000-4000-8000-0000000000ff', CWD)).rejects.toMatchObject({ status: 404 });
   });
 
+  it('旧末端改写并变长后分页与全新解析一致', async () => {
+    const id = '88888888-0000-4000-8000-000000000003';
+    const file = path.join(tmp, 'projects', encodeCwd(CWD), `${id}.jsonl`);
+    const write = (text: string) => fs.writeFileSync(file, [
+      { type: 'user', uuid: 'u', message: { role: 'user', content: 'p'.repeat(5500) } },
+      { type: 'assistant', uuid: 'a', parentUuid: 'u', message: { id: 'm', role: 'assistant', content: [{ type: 'text', text }] } },
+    ].map(row => JSON.stringify(row)).join('\n') + '\n');
+    const read = async (s: Sessions) => (await s.historyVersioned(id, CWD, null, { turns: 1 })).entries;
+    try {
+      write('old');
+      await read(sessions);
+      write('new-longer-answer');
+      expect(await read(sessions)).toEqual(await read(new Sessions(dots)));
+      const stamp = new Date(1_700_000_000_000);
+      fs.utimesSync(file, stamp, stamp);
+      await read(sessions);
+      write('same-size-rewrite');
+      fs.utimesSync(file, stamp, stamp);
+      Sessions.invalidateHistory(file);
+      expect(await read(sessions)).toEqual(await read(new Sessions(dots)));
+    } finally {
+      fs.unlinkSync(file);
+    }
+  });
+
+  it('locate 按消息和工具定位并保留到 before 的连续范围', async () => {
+    const id = '88888888-0000-4000-8000-000000000002';
+    const file = path.join(tmp, 'projects', encodeCwd(CWD), `${id}.jsonl`);
+    const rows = [1, 2, 3, 4].flatMap(i => [
+      { type: 'user', uuid: 'u' + i, parentUuid: i > 1 ? 'a' + (i - 1) : null, message: { role: 'user', content: '问题' } },
+      { type: 'assistant', uuid: 'a' + i, parentUuid: 'u' + i, message: { id: 'm' + i, role: 'assistant', content: [{ type: 'tool_use', id: 'tool' + i, name: 'Read', input: {} }] } },
+    ]);
+    fs.writeFileSync(file, rows.map(row => JSON.stringify(row)).join('\n') + '\n');
+    for (const locate of ['u2', 'tool2', 'm2']) {
+      const page = await sessions.historyVersioned(id, CWD, null, { turns: 1, locate, before: 7 });
+      expect(page.range).toMatchObject({ startLine: 3, endLine: 6, startTurn: 1, endTurn: 3 });
+      expect(page.hasMore).toBe(true);
+    }
+    fs.unlinkSync(file);
+  });
+
   it('historyVersioned 分页：返回 range/hasMore/meta；before 指定时不触发 since unchanged', async () => {
     const PAGED = '88888888-0000-4000-8000-000000000001';
     const file = path.join(tmp, 'projects', encodeCwd(CWD), `${PAGED}.jsonl`);

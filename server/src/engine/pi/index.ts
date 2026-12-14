@@ -1,5 +1,6 @@
 import { scheduler } from '../../scheduler/index.js';
 import fs from 'node:fs';
+import { Sessions } from '../../sessions.js';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
@@ -450,6 +451,7 @@ export class PiEngine extends EngineCore implements MainEngine {
         await this.switchTo(original);
         this.extra.onNativeId(original);
         fs.renameSync(tmp, this.store.file);
+        Sessions.invalidateHistory(this.store.file);
         this.store = new TranscriptStore(this.sessionId, this.cwd);
       } catch (e) {
         if (replaced) fs.renameSync(backup, original);

@@ -309,6 +309,7 @@ const MAX_HISTORY_PAGE_LIMIT = 2000;
 const MAX_HISTORY_PAGE_TURNS = 200;
 
 export interface HistoryPageOptions {
+  locate?: string;
   turns?: number | 'all';
   limit?: number;
   before?: number;
@@ -382,6 +383,8 @@ export interface SessionFlags {
 }
 
 interface PagedHistoryResult {
+  dev: number;
+  ino: number;
   mtimeMs: number;
   size: number;
   parsed: ParsedHistory;
@@ -392,6 +395,7 @@ interface PagedHistoryCacheEntry extends PagedHistoryResult {
   lineNo: number;
   headLen: number;
   headHash: string;
+  endHash: string;
   filter: HistoryFilter;
   estimatedBytes: number;
 }
@@ -401,6 +405,20 @@ function sha1Hex(buf: Buffer): string {
 }
 
 export class Sessions {
+  // 引擎只有文件路径，不持有 Sessions；弱引用避免缓存实例被全局注册表保活。
+  private static readonly instances = new Set<WeakRef<Sessions>>();
+
+  static invalidateHistory(file: string): void {
+    for (const ref of Sessions.instances) {
+      const sessions = ref.deref();
+      if (!sessions) Sessions.instances.delete(ref);
+      else {
+        sessions.deletePagedHistoryCache(file);
+        sessions.pagedHistoryInflight.delete(file);
+      }
+    }
+  }
+
   private cache = new Map<string, CacheEntry>();
   private scanCacheLoaded: Promise<void> | null = null;
   private scanCacheDirty = false;
@@ -422,6 +440,7 @@ export class Sessions {
     private readonly scanCacheFile: string | null = null,
     opts?: { pagedHistoryCacheMaxBytes?: number },
   ) {
+    Sessions.instances.add(new WeakRef(this));
     this.pagedHistoryCacheMaxBytes = opts?.pagedHistoryCacheMaxBytes ?? PAGED_HISTORY_CACHE_MAX_BYTES;
   }
 
@@ -915,12 +934,22 @@ export class Sessions {
       const headSlice = headBuf.subarray(0, headRead);
       const headHash = headRead > 0 ? sha1Hex(headSlice) : '';
 
+      const endHashAt = async (offset: number) => {
+        const length = Math.min(offset, HEAD_FINGERPRINT_BYTES);
+        if (offset <= headRead) return sha1Hex(headSlice.subarray(0, offset));
+        const tail = Buffer.allocUnsafe(length);
+        const { bytesRead } = await fh.read(tail, 0, length, offset - length);
+        return bytesRead === length ? sha1Hex(tail) : '';
+      };
+
       const canResume =
         prev !== undefined &&
+        fhSt.dev === prev.dev && fhSt.ino === prev.ino &&
         fhSt.size > prev.size &&
         fhSt.size >= prev.offset &&
         prev.headLen <= headRead &&
-        (prev.headLen === 0 || sha1Hex(headSlice.subarray(0, prev.headLen)) === prev.headHash);
+        (prev.headLen === 0 || sha1Hex(headSlice.subarray(0, prev.headLen)) === prev.headHash) &&
+        prev.endHash !== '' && await endHashAt(prev.offset) === prev.endHash;
 
       const filter = canResume ? prev.filter : new HistoryFilter();
       const startOffset = canResume ? prev.offset : 0;
@@ -940,6 +969,9 @@ export class Sessions {
         lineNo,
         headLen: headRead,
         headHash,
+        endHash: await endHashAt(offset),
+        dev: fhSt.dev,
+        ino: fhSt.ino,
         filter,
         parsed,
         estimatedBytes: filter.estimatedBytes,
@@ -968,12 +1000,13 @@ export class Sessions {
     }
   }
 
-  private coversStats(res: { size: number; mtimeMs: number }, st: fs.Stats): boolean {
+  private coversStats(res: PagedHistoryResult, st: fs.Stats): boolean {
+    if (res.dev !== st.dev || res.ino !== st.ino) return false;
     if (res.size === st.size && res.mtimeMs === st.mtimeMs) return true;
     return res.size > st.size && res.mtimeMs >= st.mtimeMs;
   }
 
-  private runParsedHistoryJob(file: string): Promise<PagedHistoryResult> {
+  private runParsedHistoryJob(file: string, current: () => boolean): Promise<PagedHistoryResult> {
     return (async (): Promise<PagedHistoryResult> => {
       const prev = this.pagedHistoryCache.get(file);
       let next: PagedHistoryCacheEntry;
@@ -982,11 +1015,11 @@ export class Sessions {
       } catch (err) {
         if (!prev) throw err;
         // 增量解析中途抛错时 prev.filter 可能已被部分推进，先丢弃缓存再以全新 HistoryFilter 整份重读
-        this.deletePagedHistoryCache(file);
+        if (current()) this.deletePagedHistoryCache(file);
         next = await this.parseHistoryIncremental(file, undefined);
       }
-      this.putPagedHistoryCache(file, next);
-      return { mtimeMs: next.mtimeMs, size: next.size, parsed: next.parsed };
+      if (current()) this.putPagedHistoryCache(file, next);
+      return { dev: next.dev, ino: next.ino, mtimeMs: next.mtimeMs, size: next.size, parsed: next.parsed };
     })();
   }
 
@@ -1006,7 +1039,7 @@ export class Sessions {
         continue;
       }
 
-      const job = this.runParsedHistoryJob(file).finally(() => {
+      const job: Promise<PagedHistoryResult> = this.runParsedHistoryJob(file, () => this.pagedHistoryInflight.get(file) === job).finally(() => {
         if (this.pagedHistoryInflight.get(file) === job) this.pagedHistoryInflight.delete(file);
       });
       this.pagedHistoryInflight.set(file, job);
@@ -1104,9 +1137,9 @@ export class Sessions {
     const version = `${HISTORY_FORMAT}.${st.size}.${st.mtimeMs}`;
     const replies = this.flags?.repliesOf?.(id) ?? {};
     const translations = this.flags?.translationsOf?.(id) ?? {};
-    const paged = opts !== undefined && (opts.turns !== undefined || opts.limit !== undefined || opts.before !== undefined);
+    const paged = opts !== undefined && (opts.locate !== undefined || opts.turns !== undefined || opts.limit !== undefined || opts.before !== undefined);
     // 仅在未指定 before（请求最新范围 / 全量）时 since 命中 unchanged 才成立
-    if (since && since === version && opts?.before === undefined) return { version, unchanged: true, replies, translations };
+    if (since && since === version && !opts?.locate && opts?.before === undefined) return { version, unchanged: true, replies, translations };
     const peerMsgIds = this.flags?.peerMsgIdsOf?.(id);
     const peerField = peerMsgIds && peerMsgIds.length > 0 ? { peerMsgIds } : {};
     if (!paged) {
@@ -1114,7 +1147,26 @@ export class Sessions {
     }
     const before = opts.before !== undefined && Number.isFinite(opts.before) && opts.before > 0 ? Math.floor(opts.before) : undefined;
     const parsed = await this.getParsedHistory(loc.file, st);
+    // 从目标所在的真实提问轮补到当前页，保证 prepend 后没有轮次空洞。
+    const target = opts.locate;
+    let locateTurns: number | undefined;
+    if (target) {
+      const { active, realTurnOpeners } = parsed;
+      const index = active.findIndex(({ entry, line }) =>
+        (before === undefined || line < before) && (
+          entry.uuid === target || entry.message?.id === target || entry.attachment?.source_uuid === target ||
+          (Array.isArray(entry.message?.content) && entry.message.content.some((block: Json) =>
+            block?.type === 'tool_use' && block.id === target))
+        ));
+      if (index < 0) return { version, entries: [], replies, translations };
+      locateTurns = 1;
+      for (const opener of realTurnOpeners) {
+        if (before !== undefined && active[opener]!.line >= before) break;
+        if (opener > index) locateTurns++;
+      }
+    }
     const page =
+      locateTurns !== undefined ? sliceHistoryPage(parsed, { turns: locateTurns, before }) :
       opts.turns !== undefined
         ? sliceHistoryPage(parsed, {
             turns: opts.turns === 'all' ? 'all' : Math.min(MAX_HISTORY_PAGE_TURNS, Math.max(1, Math.floor(opts.turns))),
