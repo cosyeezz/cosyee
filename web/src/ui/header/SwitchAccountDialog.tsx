@@ -121,7 +121,7 @@ export function defaultModelConfig(
 const LOW_PCT = 5;
 
 /** 低额度提示：用完了说「已用尽」并带重置时间，没用完才说「可能很快用尽」 */
-export function lowText(label: string, win: QuotaWindow | null, remain: number, now = Date.now()): string {
+export function lowText(label: string, win: (Pick<QuotaWindow, 'label' | 'resetsAt'> & Partial<QuotaWindow>) | null, remain: number, now = Date.now()): string {
   const which = win ? `${label} 的「${win.label}」额度` : `${label} 的额度`;
   if (remain > 0) return `${which}只剩 ${remain}%，切过去可能很快用尽。`;
   const reset = win ? resetShort(win.resetsAt, now) : '';

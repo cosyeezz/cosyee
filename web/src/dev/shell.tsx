@@ -774,11 +774,33 @@ export default function ShellDev() {
           ]}
           pref={devHandoffQ === 'saved'
             ? { organize: { account: 'a', model: 'claude-sonnet-4-6', effort: 'low' }, target: { account: 'c', model: 'claude-opus-4-8', effort: 'high' } }
-            : null}
+            : devHandoffQ === 'agy' || devHandoffQ === 'empty'
+              ? { organize: { account: 'a', model: 'claude-sonnet-4-6', effort: 'low' }, target: { account: 'g1', model: 'gemini-3-pro', effort: 'high', engine: 'agy' } }
+              : null}
           session={{ model: 'claude-opus-4-8', effort: 'high' }}
           memory={{ c: { model: 'claude-sonnet-4-6', effort: 'high' } }}
           defaults={{ model: 'claude-opus-4-8', effort: 'medium' }}
           running={devHandoffQ === 'running'}
+          sourceEngine="claude"
+          targets={devHandoffQ === 'claude-only' ? undefined : {
+            agy: {
+              accounts: devHandoffQ === 'empty' ? [{ id: 'g1', label: 'me@gmail.com', disabled: true, note: '未登录' }] : [
+                { id: 'g1', label: 'me@gmail.com', quota: [
+                  { key: 'gemini:5h', label: '5h', percent: 30, severity: 'normal', resetsAt: Date.now() + 2 * 3600e3, group: 'Gemini' },
+                  { key: 'claude:5h', label: '5h', percent: 70, severity: 'warning', resetsAt: Date.now() + 3 * 3600e3, group: 'Claude · GPT' },
+                ] },
+                { id: 'a', label: 'work@gmail.com', quota: [{ key: 'gemini:5h', label: '5h', percent: 100, severity: 'critical', resetsAt: Date.now() + 5400e3, group: 'Gemini' }] },
+              ],
+              models: { g1: { list: [{ value: 'gemini-3-pro', displayName: 'Gemini 3 Pro', efforts: ['low', 'medium', 'high'] }], map: null }, a: { list: [{ value: 'gemini-3-pro', displayName: 'Gemini 3 Pro', efforts: ['low', 'medium', 'high'] }], map: null } },
+              defaults: { model: 'gemini-3-pro', effort: 'medium' },
+            },
+            codex: {
+              accounts: [{ id: 'default', label: 'ChatGPT Plus', quota: [{ key: 'codex:primary', label: '5 小时', percent: 12, severity: 'normal', resetsAt: Date.now() + 4 * 3600e3 }] }],
+              models: { default: { list: [{ value: 'gpt-5.5-codex', displayName: 'GPT-5.5 Codex', efforts: ['low', 'medium', 'high', 'xhigh'] }], map: null } },
+              defaults: { model: 'gpt-5.5-codex', effort: 'high' },
+            },
+            pi: { accounts: null, defaults: { model: '', effort: 'medium' } },
+          }}
           onConfirm={async () => { await new Promise((ok) => setTimeout(ok, 600)); }}
           onClose={() => setDevHandoff(false)}
         />

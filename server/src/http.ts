@@ -432,19 +432,28 @@ export function fromLocal(req: IncomingMessage): boolean {
 }
 
 /** 交接设置里的一组（账号 / 模型 / 思考程度）：不合法抛 400 */
-function parseHandoffChoice(v: unknown, name: string, engine: import('./engine/types.js').EngineId = 'claude'): HandoffChoice {
+function parseHandoffChoice(v: unknown, name: 'organize' | 'target', engine: import('./engine/types.js').EngineId): HandoffChoice {
   const o = v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
   if (!o) throw new HttpError(400, `${name} 不合法`);
+  if (o.engine !== undefined && (!isEngineId(o.engine) || (name === 'organize' && o.engine !== engine))) {
+    throw new HttpError(400, `${name}.engine 不合法`);
+  }
   if (typeof o.account !== 'string' || !o.account) throw new HttpError(400, `${name}.account 不合法`);
   if (typeof o.model !== 'string' || !o.model) throw new HttpError(400, `${name}.model 不合法`);
   if (o.effort !== undefined && typeof o.effort !== 'string') throw new HttpError(400, `${name}.effort 不合法`);
   try {
     // agy 模型按账号变化，这里只校验形状；实际交接时按目标账号的动态列表再校验。
-    validateEngineConfig(engine, { model: o.model, effort: (o.effort ?? 'medium') as Effort });
+    validateEngineConfig(o.engine ?? engine, { model: o.model, effort: (o.effort ?? 'medium') as Effort });
   } catch (e) {
     throw new HttpError(400, e instanceof Error ? e.message : String(e));
   }
-  return { account: o.account, model: o.model, ...(typeof o.effort === 'string' ? { effort: o.effort as Effort } : {}) };
+  return { account: o.account, model: o.model, ...(o.engine ? { engine: o.engine } : {}), ...(typeof o.effort === 'string' ? { effort: o.effort as Effort } : {}) };
+}
+
+async function validateHandoffModels(manager: HttpDeps['manager'], engine: import('./engine/types.js').EngineId, organize: HandoffChoice, target: HandoffChoice) {
+  if (!target.engine || target.engine === engine) return manager.validateEngineModels(engine, [organize, target]);
+  await manager.validateEngineModels(engine, [organize]);
+  await manager.validateEngineModels(target.engine, [target]);
 }
 
 function browserHandoffResponse(result: BrowserHandoffResult): BrowserHandoffResponse {
@@ -3521,10 +3530,14 @@ export function createHandler(deps: HttpDeps) {
       if (!isEngineId(engine)) throw new HttpError(400, 'engine 不合法');
       const organize = parseHandoffChoice(body.organize, 'organize', engine);
       const target = parseHandoffChoice(body.target, 'target', engine);
-      const accounts = engine === 'claude' ? deps.store.state.accounts : deps.store.state[`${engine}Accounts` as const];
-      const known = (aid: string) => aid === 'default' || accounts.list.some(a => a.id === aid);
-      if (![account, organize.account, target.account].every(known)) throw new HttpError(400, '账号不存在');
-      await deps.manager.validateEngineModels(engine, [organize, target]);
+      const known = (aid: string, e: typeof engine) => {
+        const accounts = e === 'claude' ? deps.store.state.accounts : deps.store.state[`${e}Accounts` as const];
+        return aid === 'default' || accounts.list.some(a => a.id === aid);
+      };
+      if (!known(account, engine) || !known(organize.account, engine) || !known(target.account, target.engine ?? engine)) {
+        throw new HttpError(400, '账号不存在');
+      }
+      await validateHandoffModels(deps.manager, engine, organize, target);
       deps.store.setHandoffPref(handoffPrefKey(engine, account), { organize, target });
       return sendJson(res, 200, { ok: true });
     }
@@ -3535,9 +3548,10 @@ export function createHandler(deps: HttpDeps) {
       if (!isSafe(id)) throw new HttpError(400, '会话 id 不合法');
       if (!deps.accounts) throw new HttpError(404, '未找到');
       const body = await readJson(req);
-      const organize = parseHandoffChoice(body.organize, 'organize', deps.manager.engineIdOf?.(id));
-      const target = parseHandoffChoice(body.target, 'target', deps.manager.engineIdOf?.(id));
-      await deps.manager.validateEngineModels(deps.manager.engineIdOf(id), [organize, target]);
+      const engine = deps.manager.engineIdOf(id);
+      const organize = parseHandoffChoice(body.organize, 'organize', engine);
+      const target = parseHandoffChoice(body.target, 'target', engine);
+      await validateHandoffModels(deps.manager, engine, organize, target);
       const r = await deps.manager.handoffSession(id, { organize, target });
       if (!r.ok) return sendJson(res, r.code, { error: r.error });
       deps.manager.notifySidebar();

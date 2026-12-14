@@ -15,6 +15,7 @@ import { QueueStore } from './claude/queueStore.js';
 import { createHandler, type HttpDeps } from './http.js';
 import { DotState } from './state.js';
 import { StopStore } from './stops.js';
+import { SessionEngines } from './engine/sessionEngines.js';
 import { StateStore, sanitizeHandoffPrefs } from './workspaces.js';
 
 type Json = Record<string, any>;
@@ -195,6 +196,13 @@ describe('handoffPrefs 清洗', () => {
     expect(sanitizeHandoffPrefs({ default: PREF, 'pi:default': pi }, ok)).toEqual({ default: PREF, 'pi:default': pi });
   });
 
+  it('Claude 原账号记忆按 agy 目标账号和原生模型清洗', () => {
+    const pref = { ...PREF, target: { engine: 'agy', account: 'native', model: 'native/model' } };
+    const raw = { default: pref };
+    expect(sanitizeHandoffPrefs(raw, (id, engine) => engine === 'agy' ? id === 'native' : ok(id))).toEqual(raw);
+    expect(sanitizeHandoffPrefs(raw, (_, engine) => engine === 'claude')).toEqual({});
+  });
+
   it('非对象输入得到空表', () => {
     expect(sanitizeHandoffPrefs(null, ok)).toEqual({});
     expect(sanitizeHandoffPrefs([], ok)).toEqual({});
@@ -227,6 +235,18 @@ describe('handoffPrefs 清洗', () => {
 });
 
 describe('Manager.handoffSession', () => {
+  it('跨引擎交接按目标引擎查账号，保留待交接和记忆里的引擎', async () => {
+    const h = makeHarness();
+    const target = { ...PREF.target, engine: 'agy' as const };
+    const pref = { ...PREF, target };
+    expect(await h.manager.handoffSession(SID, pref)).toMatchObject({ ok: false, code: 404 });
+    expect(await h.manager.handoffSession(SID, { ...PREF, organize: target })).toMatchObject({ ok: false, code: 400 });
+    Object.assign(h.manager, { engineAccount: (engine: string) => engine === 'agy' ? { id: target.account, dir } : null });
+    expect(await h.manager.handoffSession(SID, pref)).toEqual({ ok: true });
+    expect(h.manager.takePendingHandoff(SID)).toEqual(target);
+    expect(h.started[0]?.pref).toEqual(pref);
+  });
+
   it('会话不存在 404', async () => {
     const h = makeHarness();
     (h.manager as any).sessions = { findCwd: async () => null, locate: async () => null, scan: async () => null };
@@ -311,6 +331,23 @@ describe('Manager.handoffSession', () => {
 });
 
 describe('deliverSessionMessage：新会话按交接设置绑号设模型', () => {
+  it.each(['agy', 'codex', 'pi', 'claude'] as const)('新会话绑定目标引擎 %s 与账号', async engine => {
+    const h = makeHarness({ sessionDefaults: { model: 'opus', effort: 'max' } });
+    const engines = new SessionEngines(path.join(dir, 'engines.json'));
+    if (engine === 'claude') engines.set(SID, { engine: 'agy', accountId: 'native' });
+    Object.assign(h.manager, { engines, engineAccount: (e: string, id: string) => e === engine && id === 'native' ? { id, dir } : null });
+    const send = vi.spyOn(h.manager as any, 'sendInternal').mockImplementation(() => {});
+    const handoff: HandoffPref['target'] = engine === 'claude' ? { ...PREF.target, engine }
+      : { engine, account: 'native', model: 'native/model', effort: engine === 'agy' ? 'max' : engine === 'pi' ? 'high' : undefined };
+    await h.manager.deliverSessionMessage({ toId: NEW_SID, text: '交接', msgId: MSG, mode: 'next', createCwd: dir, handoff, handoffFrom: SID });
+    expect(h.manager.engineIdOf(NEW_SID)).toBe(engine);
+    if (engine === 'claude') expect(h.accounts.boundAccount(NEW_SID)).toBe('acc-c');
+    else {
+      expect(engines.get(NEW_SID).accountId).toBe('native');
+      expect(send.mock.calls[0]?.[3]).toEqual({ engine, model: 'native/model', effort: engine === 'pi' ? 'high' : 'medium' });
+    }
+  });
+
   it('校验通过：首条消息发出前绑定账号并设好 model / effort', async () => {
     const h = makeHarness();
     const out = await h.manager.deliverSessionMessage({
@@ -477,6 +514,17 @@ describe('到点后的动作：retry-action 校验与到点交接', () => {
     expect(texts.some((t) => t.includes('自动重试'))).toBe(false);
   });
 
+  it('到点自动交接沿用跨引擎目标', async () => {
+    const target = { engine: 'agy' as const, account: 'native', model: 'native/model' };
+    const h = makeHarness({ prefs: { default: { ...PREF, target } } });
+    Object.assign(h.manager, { engineAccount: (engine: string) => engine === 'agy' ? { id: target.account, dir } : null });
+    h.startSession(SID).handleMessage(resultOk);
+    h.stops.set(SID, h.waitingStop({ retryAt: Date.now() - 1, onReset: 'handoff' }));
+    await h.manager.pollRetries();
+    expect(h.manager.takePendingHandoff(SID)).toEqual(target);
+    expect(h.started).toEqual([]);
+  });
+
   it('记忆 target 无效（账号已不存在）：新会话回落原账号 + 该账号默认模型，整理记忆仍生效', async () => {
     const now = 1_000_000;
     const h = makeHarness({
@@ -606,6 +654,8 @@ describe('HTTP：handoff / handoff-prefs / retry-action', () => {
 
       const url = `/api/sessions/${SID}/handoff`;
       // 400：缺参数 / 字段不合法
+      expect((await srv.post(url, { ...PREF, target: { ...PREF.target, engine: 'unknown' } })).status).toBe(400);
+      expect((await srv.post(url, { ...PREF, organize: { ...PREF.organize, engine: 'agy' } })).status).toBe(400);
       expect((await srv.post(url, {})).status).toBe(400);
       expect((await srv.post(url, { organize: PREF.organize })).status).toBe(400);
       expect((await srv.post(url, { organize: { account: 'default' }, target: PREF.target })).status).toBe(400);
@@ -657,6 +707,15 @@ describe('HTTP：handoff / handoff-prefs / retry-action', () => {
       expect((await put('other', 'codex')).status).toBe(400);
       expect(h.store.state.handoffPrefs.default.organize.model).toBe('sonnet');
       expect(h.store.state.handoffPrefs['codex:default'].target.model).toBe('native/model');
+      const target = { engine: 'codex', account: 'default', model: 'native/model' };
+      const pref = { organize: { account: 'default', model: 'sonnet' }, target };
+      const saved = await fetch(srv.base + '/api/handoff-prefs/default', {
+        method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(pref),
+      });
+      expect(saved.status).toBe(200);
+      expect(h.store.state.handoffPrefs.default).toEqual(pref);
+      expect((await srv.post(`/api/sessions/${SID}/handoff`, pref)).status).toBe(202);
+      expect(h.manager.takePendingHandoff(SID)).toEqual(target);
     } finally { await srv.close(); }
   });
 

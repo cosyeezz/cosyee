@@ -2103,10 +2103,11 @@ export class Manager {
     let config =
       (creating ? null : (this.configs?.get(p.toId) ?? null)) ?? this.sessionDefaults() ?? { model: 'sonnet', effort: 'medium' };
     if (creating && p.handoff) {
-      const engine = p.handoffFrom ? this.engineIdOf(p.handoffFrom) : 'claude';
+      const engine = p.handoff.engine ?? (p.handoffFrom ? this.engineIdOf(p.handoffFrom) : 'claude');
       if (engine === 'claude') config = this.applyHandoffTarget(p.toId, p.handoff, config);
       else {
-        config = { engine, model: p.handoff.model, effort: p.handoff.effort ?? config.effort };
+        const effort = p.handoff.effort;
+        config = { engine, model: p.handoff.model, effort: effort && ['low', 'medium', 'high', 'xhigh'].includes(effort) ? effort : 'medium' };
         this.validateSessionConfig(p.toId, config, true, p.handoff.account);
       }
     }
@@ -2145,7 +2146,7 @@ export class Manager {
    * 不通过退回传入的默认配置并 warn。
    */
   private applyHandoffTarget(newId: string, target: HandoffChoice, base: SessionConfig): SessionConfig {
-    const v = this.validateHandoffChoice(newId, target);
+    const v = this.validateHandoffChoice('claude', target, newId);
     if (!v.ok) {
       console.warn(`[handoff] 新会话 ${newId} 的交接设置不可用，退回默认配置：${v.error}`);
       return base;
@@ -2157,15 +2158,30 @@ export class Manager {
 
   /** 单组交接设置校验：账号可用、模型在该账号可用 */
   private validateHandoffChoice(
-    id: string,
+    engine: EngineId,
     c: HandoffChoice,
+    id: string,
+  ) {
+    return this.validateEngineChoice(engine, c.account, c.model, id);
+  }
+
+  private validateEngineChoice(
+    engine: EngineId,
+    target: string,
+    model: string | undefined,
+    id: string,
   ): { ok: true } | { ok: false; error: string; code: 400 | 404 | 409 | 410 } {
-    if (!this.accounts) return { ok: false, error: '多账号未启用', code: 400 };
-    if (this.engineIdOf(id) !== 'claude') return this.validateAccountSwitch(id, c.account, c);
-    const check = this.accounts.validateTarget?.(c.account);
-    if (check && !check.ok) return { ok: false, error: check.error, code: check.code };
-    if (!this.modelAvailableOnAccount(id, c.account, c.model)) {
-      return { ok: false, error: `该账号不支持模型 ${c.model}`, code: 400 };
+    if (engine !== 'claude') {
+      if (!this.engineAccount?.(engine, target)) return { ok: false, error: '账号不存在', code: 404 };
+      const models = this.modelLists.get(engine + ':' + target)?.map(m => m.id);
+      if (model && models?.length && !models.includes(model)) return { ok: false, error: '模型不可用', code: 400 };
+    } else {
+      if (!this.accounts) return { ok: false, error: '多账号未启用', code: 400 };
+      const check = this.accounts.validateTarget?.(target);
+      if (check && !check.ok) return { ok: false, error: check.error, code: check.code };
+      if (model !== undefined && !this.modelAvailableOnAccount(id, target, model)) {
+        return { ok: false, error: `该账号不支持模型 ${model}`, code: 400 };
+      }
     }
     return { ok: true };
   }
@@ -6218,10 +6234,14 @@ export class Manager {
     if (!cwd) return { ok: false, error: '会话不存在', code: 404 };
     if (this.isSessionBusy(id)) return { ok: false, error: '会话正在执行，停下后再交接', code: 409 };
     if (this.activeAccountSwitches.has(id)) return { ok: false, error: '该会话正在切换账号', code: 409 };
-    for (const c of [req.organize, req.target]) {
-      const v = this.validateHandoffChoice(id, c);
-      if (!v.ok) return v;
+    const engine = this.engineIdOf(id);
+    if (req.organize.engine !== undefined && req.organize.engine !== engine) {
+      return { ok: false, error: '整理引擎必须与原会话一致', code: 400 };
     }
+    const organize = this.validateHandoffChoice(engine, req.organize, id);
+    if (!organize.ok) return organize;
+    const target = this.validateHandoffChoice(req.target.engine ?? engine, req.target, id);
+    if (!target.ok) return target;
     // ── 校验通过，开始改状态 ──
     const fromAccount = this.runners.get(id)?.accountId ?? this.sessionAccount(id)?.id;
     if (!fromAccount) return { ok: false, code: 410, error: '原账号不可用' };
@@ -6263,9 +6283,10 @@ export class Manager {
     let organize: HandoffChoice = { account: fromAccount, model: cur.model, effort: cur.effort };
     const def = this.defaultConfigForAccount(id, fromAccount);
     let target: HandoffChoice = { account: fromAccount, model: def.model, effort: def.effort };
-    const saved = this.handoffPrefOf?.(handoffPrefKey(this.engineIdOf(id), fromAccount)) ?? null;
-    if (saved && this.validateHandoffChoice(id, saved.organize).ok) organize = { ...saved.organize };
-    if (saved && this.validateHandoffChoice(id, saved.target).ok) target = { ...saved.target };
+    const engine = this.engineIdOf(id);
+    const saved = this.handoffPrefOf?.(handoffPrefKey(engine, fromAccount)) ?? null;
+    if (saved && (saved.organize.engine ?? engine) === engine && this.validateHandoffChoice(engine, saved.organize, id).ok) organize = { ...saved.organize };
+    if (saved && this.validateHandoffChoice(saved.target.engine ?? engine, saved.target, id).ok) target = { ...saved.target };
     return { organize, target };
   }
 
@@ -6431,19 +6452,8 @@ export class Manager {
     target: string,
     opts: { model?: string; run?: boolean } = {},
   ): { ok: true } | { ok: false; error: string; code: 400 | 404 | 409 | 410 } {
-    const engine = this.engineIdOf(id);
-    if (engine !== 'claude') {
-      if (!this.engineAccount?.(engine, target)) return { ok: false, error: '账号不存在', code: 404 };
-      const models = this.modelLists.get(engine + ':' + target)?.map(m => m.id);
-      if (opts.model && models?.length && !models.includes(opts.model)) return { ok: false, error: '模型不可用', code: 400 };
-    } else {
-      if (!this.accounts) return { ok: false, error: '多账号未启用', code: 400 };
-      const check = this.accounts.validateTarget?.(target);
-      if (check && !check.ok) return { ok: false, error: check.error, code: check.code };
-      if (opts.model !== undefined && !this.modelAvailableOnAccount(id, target, opts.model)) {
-        return { ok: false, error: `该账号不支持模型 ${opts.model}`, code: 400 };
-      }
-    }
+    const valid = this.validateEngineChoice(this.engineIdOf(id), target, opts.model, id);
+    if (!valid.ok) return valid;
     if (opts.run === true) {
       const stop = this.stops?.get(id);
       if (!stop || stop.state === 'retrying') return { ok: false, error: '会话没有可重试的停止记录，无法直接执行', code: 400 };

@@ -1,7 +1,7 @@
 // 账号可用性：把一个账号的额度窗口（5h / 本周 / 模型专属）归成「能不能用」的结论，供切换框 / 交接框的账号行使用。
 // 任一窗口用尽即「已用尽」（例：5h 剩 100% 但本周用完，照样不能用），恢复时间取用尽窗口里最晚重置的那个。
 import type { UsageInfo } from '@cosyee/shared';
-import { claudeWindows } from '../sidebar/AccountQuota';
+import { claudeWindows, type QuotaWindow } from '../sidebar/AccountQuota';
 import { resetShort } from '../usage/format';
 
 /** ok 可用；low 可用但瓶颈窗口剩余不足 LOW_REMAIN；out 有窗口用尽；unknown 无额度信息；loading 还在读；disabled 不可选（未登录等） */
@@ -29,22 +29,29 @@ export interface AccountAvail {
   bottleneck: AvailWindow | null;
 }
 
+/** Claude 给 UsageInfo；Agy / Codex 等其它引擎先用 AccountQuota 的 agyWindows / codexWindows 转成统一窗口 */
+export type AvailQuota = UsageInfo | QuotaWindow[];
+
 export interface AvailInput {
   /** undefined = 还在读；null = 没有额度信息 */
-  quota?: UsageInfo | null;
+  quota?: AvailQuota | null;
   disabled?: boolean;
 }
 
 const clamp = (n: number) => Math.max(0, Math.min(100, Math.round(n)));
+
+/** 统一成还没到重置时间的窗口（已过重置时间的窗口数据已失效，那个窗口已经恢复，不计入） */
+export function liveWindows(q: AvailQuota, now = Date.now()): QuotaWindow[] {
+  const ws = Array.isArray(q) ? q : claudeWindows(q);
+  return ws.filter((w) => w.resetsAt === null || w.resetsAt > now);
+}
 
 export function accountAvail(a: AvailInput, now = Date.now()): AccountAvail {
   const none = { remain: null, windows: [], until: null, bottleneck: null };
   if (a.disabled) return { state: 'disabled', ...none };
   if (a.quota === undefined) return { state: 'loading', ...none };
   if (a.quota === null) return { state: 'unknown', ...none };
-  // 已过重置时间的窗口数据已失效（那个窗口已经恢复），不计入
-  const live = a.quota.limits.filter((l) => l.resetsAt === null || l.resetsAt > now);
-  const windows: AvailWindow[] = claudeWindows({ ...a.quota, limits: live }).map((w) => ({
+  const windows: AvailWindow[] = liveWindows(a.quota, now).map((w) => ({
     key: w.key,
     label: w.label,
     remain: clamp(100 - w.percent),

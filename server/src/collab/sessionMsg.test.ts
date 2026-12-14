@@ -315,6 +315,15 @@ describe('session_send 新建会话', () => {
 describe('交接：session_send 消费待交接记录', () => {
   const HANDOFF = { account: 'acc-b', model: 'opus', effort: 'high' as const };
 
+  it.each(['agy', 'codex', 'pi', 'claude', 'invalid'])('本机交接只保留合法引擎 %s', async engine => {
+    const { messenger, mailbox, manager } = setup();
+    const target = { ...HANDOFF, engine };
+    manager.pending.set(FROM, target);
+    await messenger.send(FROM, { message: '交接说明' });
+    await mailbox.drainDispatch();
+    expect(manager.delivered[0].handoff).toEqual(engine === 'invalid' ? HANDOFF : target);
+  });
+
   it('本机新建（不带 session_id 也不带 machine）：消费并把 handoff 带进 payload 与投递，说明行换成交接文案', async () => {
     const { messenger, db, mailbox, manager } = setup();
     manager.pending.set(FROM, HANDOFF);

@@ -31,22 +31,33 @@ export function handoffDefaults(args: {
 
 /**
  * 「整理到新会话执行」实际采用的两组（到点自动执行、停止提示条「立即执行」；与 manager.ts 的 resetHandoffRequest 同一规则）：
- * 有原账号的交接设置就用设置，没有时按 handoffDefaults 的默认值。
+ * 有原账号的交接设置就用设置（新会话可以是别的引擎类型，target.engine 缺省 = 原类型），没有时按 handoffDefaults 的默认值。
  */
 export function resetHandoffChoices(args: Parameters<typeof handoffDefaults>[0]): { organize: HandoffChoice; target: HandoffChoice } {
   return handoffDefaults(args);
 }
 
-/** 一组选择的简短文字：「账号·模型」 */
-export function choiceText(c: HandoffChoice, labelOf: (account: string) => string, modelLabel: (account: string, model: string) => string): string {
-  return `${labelOf(c.account)}·${modelLabel(c.account, c.model)}`;
+type Engine = NonNullable<HandoffChoice['engine']>;
+const ENGINE_NAME: Record<Engine, string> = { claude: 'Claude', agy: 'Agy', pi: 'Pi', codex: 'Codex' };
+
+/** 一组选择的简短文字：「账号·模型」；engine 给了（跨类型的新会话）时前面加类型名「Agy 账号·模型」 */
+export function choiceText(
+  c: HandoffChoice,
+  labelOf: (account: string, engine?: Engine) => string,
+  modelLabel: (account: string, model: string, engine?: Engine) => string,
+  engine?: Engine,
+): string {
+  const text = `${labelOf(c.account, engine)}·${modelLabel(c.account, c.model, engine)}`;
+  return engine ? `${ENGINE_NAME[engine]} ${text}` : text;
 }
 
-/** 停止提示条选「整理到新会话执行」时的说明小字 */
+/** 停止提示条选「整理到新会话执行」时的说明小字；新会话换了类型时写明类型 */
 export function handoffSummaryText(
   c: { organize: HandoffChoice; target: HandoffChoice },
-  labelOf: (account: string) => string,
-  modelLabel: (account: string, model: string) => string,
+  labelOf: (account: string, engine?: Engine) => string,
+  modelLabel: (account: string, model: string, engine?: Engine) => string,
+  sourceEngine: Engine = 'claude',
 ): string {
-  return `整理 ${choiceText(c.organize, labelOf, modelLabel)} → 新会话 ${choiceText(c.target, labelOf, modelLabel)}`;
+  const te = c.target.engine && c.target.engine !== sourceEngine ? c.target.engine : undefined;
+  return `整理 ${choiceText(c.organize, labelOf, modelLabel)} → 新会话 ${choiceText(c.target, labelOf, modelLabel, te)}`;
 }

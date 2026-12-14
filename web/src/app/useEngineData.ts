@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { AccountList, CliModel, Effort, SessionSummary } from '@cosyee/shared';
+import type { AccountList, AgyQuota, CliModel, CodexQuota, Effort, SessionSummary } from '@cosyee/shared';
+import { agyWindows, codexWindows, type QuotaWindow } from '../ui/sidebar/AccountQuota';
 import { api, type EngineId, type EngineInfo } from '../core/api';
 
 const levels: Effort[] = ['low', 'medium', 'high', 'xhigh'];
@@ -12,19 +13,28 @@ export function engineModels(info?: Pick<EngineInfo, 'models'>): CliModel[] {
   }));
 }
 
-async function loadEngineAccounts(engine: Exclude<EngineId, 'claude'>): Promise<AccountList> {
+/** 非 Claude 引擎的账号列表：另带各账号的额度窗口（Agy / Codex 有；Pi 没有额度信息为 null） */
+export type EngineAccountList = AccountList & { quotas?: Record<string, QuotaWindow[] | null> };
+
+async function loadEngineAccounts(engine: Exclude<EngineId, 'claude'>): Promise<EngineAccountList> {
   const { list } = await (engine === 'agy' ? api.agyAccounts() : engine === 'codex' ? api.codexAccounts() : api.piAccounts());
+  const quotas: Record<string, QuotaWindow[] | null> = {};
+  for (const a of list) {
+    const q = 'quota' in a ? a.quota : null;
+    quotas[a.id] = !q ? null : engine === 'agy' ? agyWindows(q as AgyQuota) : codexWindows(q as CodexQuota);
+  }
   return {
     list: list.map((a) => ({
       id: a.id, label: a.label, name: a.label || a.email || ('providerName' in a ? a.providerName : a.id),
       active: a.active, disabled: a.disabled, loggedIn: !!a.loggedIn, plan: a.plan, isDefault: false,
     })),
     login: null,
+    quotas,
   };
 }
 
 export function useEngineAccounts(engine: EngineId | null, version = 0) {
-  const [data, setData] = useState<{ engine: EngineId; accounts: AccountList }>();
+  const [data, setData] = useState<{ engine: EngineId; accounts: EngineAccountList }>();
   const [tick, setTick] = useState(0);
   const refresh = useCallback(() => setTick((n) => n + 1), []);
   useEffect(() => {
@@ -38,7 +48,7 @@ export function useEngineAccounts(engine: EngineId | null, version = 0) {
   return { accounts: data?.engine === engine ? data.accounts : null, refresh };
 }
 
-export type EngineAccountLists = Partial<Record<EngineId, AccountList | null>>;
+export type EngineAccountLists = Partial<Record<EngineId, EngineAccountList | null>>;
 
 export function useEngineAccountLists(engine: EngineId, version: number, claude: AccountList | null, sessions: SessionSummary[], pins: SessionSummary[]) {
   const needed = useMemo(() => {

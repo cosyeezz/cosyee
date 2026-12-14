@@ -54,6 +54,62 @@ const btn = (text: string) => [...dlg().querySelectorAll<HTMLButtonElement>('but
 const click = async (el: Element) => act(async () => void el.dispatchEvent(new MouseEvent('click', { bubbles: true })));
 
 describe('HandoffDialog', () => {
+  const agy = {
+    defaults: { model: 'm1', effort: 'medium' },
+    accounts: [
+      { id: 'a', label: 'Agy 同名', quota: [{ key: 'm1', label: 'M1', percent: 80, severity: 'normal', resetsAt: null }] },
+      { id: 'agy2', label: 'Agy 备用', quota: [{ key: 'm1', label: 'M1', percent: 10, severity: 'normal', resetsAt: null }] },
+    ],
+  } satisfies NonNullable<HandoffDialogProps['targets']>['agy'];
+
+  it('不传 targets 时隐藏引擎切换', () => {
+    mount();
+    expect(trig('会话引擎')).toBeNull();
+  });
+
+  it('切到 Agy 后提交剩余额度最多的 Agy 账号，整理仍用原账号', async () => {
+    const { onConfirm } = mount({ targets: { agy } });
+    await click(btn('Agy'));
+    expect(sel('新会话用账号').value).toBe('agy2');
+    await click(btn('交给新会话'));
+    expect(onConfirm).toHaveBeenCalledWith({
+      organize: expect.objectContaining({ account: 'a' }),
+      target: expect.objectContaining({ engine: 'agy', account: 'agy2' }),
+    });
+  });
+
+  it('Agy 账号均停用时提示并禁止交接', async () => {
+    mount({ targets: { agy: { ...agy, accounts: [{ ...agy.accounts[0], disabled: true }] } } });
+    await click(btn('Agy'));
+    expect(dlg().textContent).toContain('没有可用的 Agy 账号');
+    expect(btn('交给新会话').disabled).toBe(true);
+  });
+
+  it('Agy 账号未读到时提示读取中并禁止交接', async () => {
+    mount({ targets: { agy: { ...agy, accounts: null } } });
+    await click(btn('Agy'));
+    expect(dlg().textContent).toContain('正在读取账号…');
+    expect(btn('交给新会话').disabled).toBe(true);
+  });
+
+  it('跨引擎同 ID 账号不标当前', async () => {
+    mount({ targets: { agy } });
+    await click(btn('Agy'));
+    await openSelect(trig('新会话用账号'));
+    const row = [...document.querySelectorAll('[role="option"]')].find(el => el.textContent?.includes('Agy 同名'));
+    expect(row).toBeDefined();
+    expect(row!.textContent).not.toContain('当前');
+  });
+
+  it('按记忆恢复目标引擎和账号', () => {
+    mount({ targets: { agy }, pref: {
+      organize: { account: 'a', model: 'm1' },
+      target: { engine: 'agy', account: 'a', model: 'm1' },
+    } });
+    expect(btn('Agy').getAttribute('aria-checked')).toBe('true');
+    expect(sel('新会话用账号').value).toBe('a');
+  });
+
   it('没有记忆：整理 = 原账号 + 会话当前模型，新会话 = 原账号 + 该账号默认模型', () => {
     mount();
     expect(sel('整理用账号').value).toBe('a');

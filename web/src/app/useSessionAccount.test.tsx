@@ -254,6 +254,22 @@ describe('侧栏按会话引擎解析账号', () => {
     return latestApi!.rowAccountOf(agy);
   }
 
+  it('Claude 会话交给 Agy 时请求带目标引擎和账号', async () => {
+    setup(sampleAccounts([{ id: 'other', name: 'Agy Backup' }]));
+    const session = sampleSession({ engine: 'claude', account: 'shared' });
+    act(() => latestApi!.rowAccountOf(session)!.onHandoff!(session));
+    await flush();
+    const click = async (text: string) => {
+      const button = [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')]
+        .find(b => b.textContent?.trim() === text)!;
+      await act(async () => button.click());
+    };
+    await click('Agy');
+    await click('交给新会话');
+    const request = vi.mocked(fetch).mock.calls.find(([url]) => String(url).endsWith('/sessions/s1/handoff'));
+    expect(JSON.parse(String(request?.[1]?.body)).target).toMatchObject({ engine: 'agy', account: 'other' });
+  });
+
   it.each([false, true])('Claude 单账号=%s 时 Agy 多账号可换号且同 ID 不串名', async (single) => {
     const menu = setup(pool, single);
     expect(rowAccountText(agy, menu)).toBe('Agy Main');

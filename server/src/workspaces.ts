@@ -1,4 +1,5 @@
 // 工作空间列表与持久化：~/.cosyee/state.json = { workspaces, current, unread }，原子写。
+import { isEngineId } from './engine/sessionEngines.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -1368,12 +1369,15 @@ function sanitize(raw: unknown): PersistedState {
 
 const EFFORT_IDS: Effort[] = ['low', 'medium', 'high', 'xhigh', 'max'];
 
-function sanitizeHandoffChoice(v: unknown, accountOk: (aid: string) => boolean, native: boolean): HandoffChoice | null {
+function sanitizeHandoffChoice(v: unknown, accountOk: (aid: string, engine?: SessionConfig['engine']) => boolean, source: SessionConfig['engine'], target: boolean): HandoffChoice | null {
   if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
   const c = v as Record<string, unknown>;
-  if (typeof c.account !== 'string' || !accountOk(c.account)) return null;
-  if (typeof c.model !== 'string' || !(native ? c.model.trim() : MODEL_ID_RE.test(c.model))) return null;
+  if (c.engine !== undefined && (!isEngineId(c.engine) || (!target && c.engine !== source))) return null;
+  const engine = c.engine ?? source;
+  if (typeof c.account !== 'string' || !accountOk(c.account, engine)) return null;
+  if (typeof c.model !== 'string' || !(engine !== 'claude' ? c.model.trim() : MODEL_ID_RE.test(c.model))) return null;
   const out: HandoffChoice = { account: c.account, model: c.model };
+  if (c.engine) out.engine = c.engine;
   if (EFFORT_IDS.includes(c.effort as Effort)) out.effort = c.effort as Effort;
   return out;
 }
@@ -1388,8 +1392,8 @@ export function sanitizeHandoffPrefs(raw: unknown, accountOk: (aid: string, engi
     const known = (id: string) => accountOk(id, engine);
     if (!known(match?.[2] ?? aid) || !v || typeof v !== 'object' || Array.isArray(v)) continue;
     const o = v as Record<string, unknown>;
-    const organize = sanitizeHandoffChoice(o.organize, known, !!match);
-    const target = sanitizeHandoffChoice(o.target, known, !!match);
+    const organize = sanitizeHandoffChoice(o.organize, accountOk, engine, false);
+    const target = sanitizeHandoffChoice(o.target, accountOk, engine, true);
     if (organize && target) out[aid] = { organize, target };
   }
   return out;

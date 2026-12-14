@@ -1,12 +1,15 @@
 // 「交给新会话」确认框：先用「整理用」的账号 / 模型把未完成的工作写成交接说明，再交给「新会话用」的账号 / 模型继续。
 // 两组各有账号（写明能不能用与各窗口剩余，打开期间定时刷新额度）、模型、思考程度下拉；模型按账号取，默认值规则见 handoffDefaults。
-// 会话正在执行时不能交接（主按钮灰掉并提示），错误显示在框内。
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { clampEffort, effortsFor, type Effort, type HandoffChoice, type HandoffPref, type SessionConfig, type UsageInfo } from '@cosyee/shared';
+// 「新会话用」可切换引擎类型（Claude / Agy / Pi / Codex），账号 / 模型 / 思考程度跟着换成该类型的；「整理用」始终是原会话类型。
+// 会话正在执行时不能交接（主按钮灰掉并提示），目标类型没有可用账号时也不能交接，错误显示在框内。
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { clampEffort, effortsFor, type Effort, type HandoffChoice, type HandoffPref, type SessionConfig } from '@cosyee/shared';
 import { Icon } from '../icons/Icon';
 import { Button, Dialog, Select, type DialogHandle } from '../kit';
-import { defaultModelConfig, lowText, lowestWindow, remainPct, useLiveQuota, type AccountModelSource } from './SwitchAccountDialog';
-import { accountAvail, recommendAccount } from './accountAvail';
+import type { EngineId } from '../../core/api';
+import { DraftEnginePicker, ENGINE_ITEMS } from '../composer/DraftEnginePicker';
+import { defaultModelConfig, lowText, useLiveQuota, type AccountModelSource } from './SwitchAccountDialog';
+import { accountAvail, recommendAccount, type AvailQuota } from './accountAvail';
 import { AccountAvailRow } from './AccountAvailRow';
 import { handoffDefaults } from './handoffDefaults';
 import { NO_MODEL_SOURCE, clampEffortFor, effortOptionList, modelOptionList } from './modelPick';
@@ -15,8 +18,8 @@ import './HandoffDialog.css';
 export interface HandoffAccountOption {
   id: string;
   label: string;
-  /** undefined = 还在读；null = 没有额度信息（API Key 账号等） */
-  quota?: UsageInfo | null;
+  /** undefined = 还在读；null = 没有额度信息（API Key 账号、Pi 等）；非 Claude 引擎传统一的额度窗口 */
+  quota?: AvailQuota | null;
   disabled?: boolean;
   /** 不可选的原因（未登录等） */
   note?: string;
@@ -27,7 +30,22 @@ export interface HandoffRequest {
   target: HandoffChoice;
 }
 
+/** 「新会话用」某个引擎类型的可选数据 */
+export interface HandoffTargetSource {
+  /** null = 账号列表还在读 */
+  accounts: HandoffAccountOption[] | null;
+  models?: Record<string, AccountModelSource | undefined>;
+  memory?: Record<string, SessionConfig> | undefined;
+  defaults: SessionConfig;
+  onNeedModels?: (account: string) => void;
+  onRefreshQuota?: () => void;
+}
+
 export interface HandoffDialogProps {
+  /** 原会话的引擎类型（「整理用」只能用它） */
+  sourceEngine?: EngineId;
+  /** 「新会话用」其它引擎类型的数据；给了才显示类型切换（原类型用 accounts / models / memory / defaults） */
+  targets?: Partial<Record<EngineId, HandoffTargetSource>>;
   /** 会话当前所用账号（默认值与记忆都以它为准） */
   from: { id: string; label: string };
   accounts: HandoffAccountOption[];
@@ -59,6 +77,8 @@ export interface HandoffGroupState {
 type GroupState = HandoffGroupState;
 
 const LOW_PCT = 5;
+const NO_TARGET: HandoffTargetSource = { accounts: null, defaults: { model: '', effort: 'medium' } };
+const engineLabel = (e: EngineId) => ENGINE_ITEMS.find((x) => x.value === e)?.label ?? e;
 export const HANDOFF_RUNNING_HINT = '会话正在执行，停下后再交接';
 
 /** 某组当前生效的账号 / 模型 / 思考程度（思考程度按模型收敛） */
@@ -79,6 +99,8 @@ export function HandoffGroup({
   id,
   title,
   hint,
+  head,
+  notice,
   value,
   accounts,
   models,
@@ -94,6 +116,10 @@ export function HandoffGroup({
   id: string;
   title?: string;
   hint?: string;
+  /** 放在提示语下面、账号上面（「新会话用」的类型切换） */
+  head?: ReactNode;
+  /** 给了就不显示账号 / 模型选择，只显示这句（账号还在读、该类型没有可用账号） */
+  notice?: { tone: 'muted' | 'warn'; text: string } | null;
   value: GroupState;
   accounts: HandoffAccountOption[];
   models: HandoffDialogProps['models'];
@@ -116,13 +142,25 @@ export function HandoffGroup({
   }, [value.account]);
   const modelOptions = useMemo(() => modelOptionList(src, eff.model), [src, eff.model]);
   const effortOptions = effortOptionList(eff.model, src);
-  const remain = remainPct(acc?.quota, now);
+  const avail = acc ? accountAvail(acc, now) : null;
+  const remain = avail?.remain ?? null;
   const low = remain !== null && remain < LOW_PCT;
   const prefix = title ?? '';
   return (
     <fieldset className="cz-handoff__group" disabled={disabled}>
       {title && <legend className="cz-handoff__legend">{title}</legend>}
       {hint && <p className="cz-handoff__hint">{hint}</p>}
+      {head}
+      {notice ? (
+        notice.tone === 'warn' ? (
+          <p className="cz-handoff__warn" role="alert">
+            <Icon name="alert" size={14} />
+            <span>{notice.text}</span>
+          </p>
+        ) : (
+          <p className="cz-handoff__note" role="status">{notice.text}</p>
+        )
+      ) : (<>
       <div className="cz-handoff__field cz-handoff__field--wide">
         <span className="cz-handoff__label">账号</span>
         <Select
@@ -170,40 +208,95 @@ export function HandoffGroup({
       {low && (
         <p className="cz-handoff__warn" role="alert">
           <Icon name="alert" size={14} />
-          <span>{lowText(acc!.label, lowestWindow(acc!.quota, now), remain!, now)}</span>
+          <span>{lowText(acc!.label, avail!.bottleneck, remain!, now)}</span>
         </p>
       )}
+      </>)}
     </fieldset>
   );
 }
 const Group = HandoffGroup;
 
-export function HandoffDialog({ from, accounts, pref, session, models, memory, defaults, onNeedModels, running: runningProp, mode = 'run', onRefreshQuota, onConfirm, onClose }: HandoffDialogProps) {
+export function HandoffDialog({ from, accounts, pref, session, models, memory, defaults, onNeedModels, running: runningProp, mode = 'run', onRefreshQuota, onConfirm, onClose, sourceEngine = 'claude', targets }: HandoffDialogProps) {
   const settings = mode === 'settings';
   const running = settings ? false : runningProp;
-  const now = useLiveQuota(onRefreshQuota);
-  const recommended = useMemo(() => recommendAccount(accounts, from.id, now), [accounts, from.id, now]);
   const dialogRef = useRef<DialogHandle>(null);
 
-  // 记忆里的账号被停用 / 未登录时落回原账号，再不行取第一个可用账号
-  const usable = (id: string) => accounts.some((a) => a.id === id && !a.disabled);
-  const fallback = usable(from.id) ? from.id : accounts.find((a) => !a.disabled)?.id ?? from.id;
-  const [state, setState] = useState<{ organize: GroupState; target: GroupState }>(() => {
-    const d = handoffDefaults({ from: from.id, pref, session, memory, defaults, models });
-    const fix = (c: HandoffChoice): GroupState => (usable(c.account) ? { account: c.account, model: c.model, effort: c.effort } : { account: fallback });
-    return { organize: fix(d.organize), target: fix(d.target) };
+  // 「新会话用」的引擎类型：记忆里有就用记忆的（没给其它类型的数据时只能是原类型）
+  const [init] = useState(() => handoffDefaults({ from: from.id, pref, session, memory, defaults, models }));
+  const [targetEngine, setTargetEngine] = useState<EngineId>(() => (targets ? init.target.engine ?? sourceEngine : sourceEngine));
+  const same = targetEngine === sourceEngine;
+  const own: HandoffTargetSource = { accounts, models, memory, defaults, onNeedModels, onRefreshQuota };
+  const tgt = same ? own : targets?.[targetEngine] ?? NO_TARGET;
+  const tgtAccounts = tgt.accounts;
+
+  const now = useLiveQuota(() => {
+    onRefreshQuota?.();
+    if (!same) tgt.onRefreshQuota?.();
   });
+  useEffect(() => {
+    if (!same) tgt.onRefreshQuota?.();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [targetEngine]);
+  const recommended = useMemo(() => recommendAccount(accounts, from.id, now), [accounts, from.id, now]);
+  const tgtRecommended = useMemo(
+    () => (same ? recommended : recommendAccount(tgtAccounts ?? [], null, now)),
+    [same, recommended, tgtAccounts, now],
+  );
+
+  // 记忆里的账号被停用 / 未登录时落回原账号，再不行取第一个可用账号
+  const usableIn = (list: HandoffAccountOption[] | null, id: string) => !!list?.some((a) => a.id === id && !a.disabled);
+  const fallback = usableIn(accounts, from.id) ? from.id : accounts.find((a) => !a.disabled)?.id ?? from.id;
+  // 某类型默认选哪个账号：原类型优先原账号，其它类型取额度最多的，再不行第一个可用账号；列表没读到 / 没有可用账号为空
+  const pickAccount = (e: EngineId, list: HandoffAccountOption[] | null): string => {
+    if (!list) return '';
+    if (e === sourceEngine && usableIn(list, from.id)) return from.id;
+    return recommendAccount(list, null, Date.now()) ?? list.find((a) => !a.disabled)?.id ?? '';
+  };
+  const [state, setState] = useState<{ organize: GroupState; target: GroupState }>(() => {
+    const fix = (c: HandoffChoice, list: HandoffAccountOption[] | null, alt: string): GroupState =>
+      usableIn(list, c.account) ? { account: c.account, model: c.model, effort: c.effort } : { account: alt };
+    const t = init.target;
+    return {
+      organize: fix(init.organize, accounts, fallback),
+      target: same
+        ? fix(t, accounts, fallback)
+        : tgtAccounts ? fix(t, tgtAccounts, pickAccount(targetEngine, tgtAccounts)) : { account: t.account, model: t.model, effort: t.effort },
+    };
+  });
+  // 目标类型的账号列表读到后，选中的账号在里面不可用（换了类型 / 记忆失效）就换成该类型的默认账号
+  useEffect(() => {
+    if (!tgtAccounts || usableIn(tgtAccounts, state.target.account)) return;
+    const account = pickAccount(targetEngine, tgtAccounts);
+    if (account !== state.target.account) setState((s) => ({ ...s, target: { account } }));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tgtAccounts, targetEngine, state.target.account]);
+  const switchEngine = (e: EngineId) => {
+    if (e === targetEngine) return;
+    setTargetEngine(e);
+    const list = e === sourceEngine ? accounts : targets?.[e]?.accounts ?? null;
+    setState((s) => ({ ...s, target: { account: pickAccount(e, list) } }));
+  };
+
+  const tgtUsable = !!tgtAccounts?.some((a) => !a.disabled);
+  const notice: { tone: 'muted' | 'warn'; text: string } | null = !tgtAccounts
+    ? { tone: 'muted', text: '正在读取账号…' }
+    : !tgtUsable
+      ? { tone: 'warn', text: `没有可用的 ${engineLabel(targetEngine)} 账号，先在账号管理里登录或启用一个。` }
+      : null;
+  const blocked = !!notice || !state.target.account;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const confirm = async () => {
-    if (busy || running) return;
+    if (busy || running || blocked) return;
     setBusy(true);
     setError(null);
     try {
+      const target = resolveGroup(state.target, tgt.models, tgt.memory, tgt.defaults);
       await onConfirm({
         organize: resolveGroup(state.organize, models, memory, defaults),
-        target: resolveGroup(state.target, models, memory, defaults),
+        target: targets ? { ...target, engine: targetEngine } : target,
       });
       dialogRef.current?.leave();
     } catch (e) {
@@ -224,7 +317,7 @@ export function HandoffDialog({ from, accounts, pref, session, models, memory, d
       footer={({ close }) => (
         <>
           <Button onClick={close} disabled={busy}>取消</Button>
-          <Button variant="primary" onClick={() => void confirm()} disabled={running} loading={busy}>
+          <Button variant="primary" onClick={() => void confirm()} disabled={running || blocked} loading={busy}>
             {settings ? '保存' : '交给新会话'}
           </Button>
         </>
@@ -242,7 +335,7 @@ export function HandoffDialog({ from, accounts, pref, session, models, memory, d
       <Group
         id="cz-handoff-organize"
         title="整理用"
-        hint="读本会话、写交接说明"
+        hint={targets ? `读本会话、写交接说明（只能用 ${engineLabel(sourceEngine)} 账号）` : '读本会话、写交接说明'}
         value={state.organize}
         accounts={accounts}
         models={models}
@@ -256,20 +349,30 @@ export function HandoffDialog({ from, accounts, pref, session, models, memory, d
         onNeedModels={onNeedModels}
       />
       <Group
+        key={targetEngine}
         id="cz-handoff-target"
         title="新会话用"
         hint="接手交接说明继续做"
+        head={targets && (
+          <div className="cz-handoff__field">
+            <span className="cz-handoff__label">类型</span>
+            <div className="cz-handoff__engine">
+              <DraftEnginePicker value={targetEngine} onChange={switchEngine} />
+            </div>
+          </div>
+        )}
+        notice={notice}
         value={state.target}
-        accounts={accounts}
-        models={models}
-        memory={memory}
-        defaults={defaults}
+        accounts={tgtAccounts ?? []}
+        models={tgt.models}
+        memory={tgt.memory}
+        defaults={tgt.defaults}
         disabled={busy}
-        fromId={from.id}
-        recommended={recommended}
+        fromId={same ? from.id : undefined}
+        recommended={tgtRecommended}
         now={now}
         onChange={(g) => setState((s) => ({ ...s, target: g }))}
-        onNeedModels={onNeedModels}
+        onNeedModels={state.target.account ? tgt.onNeedModels : undefined}
       />
 
       {running && (

@@ -1,6 +1,7 @@
 // 会话间消息（session_send）：会话 A 把一段文字发给本机或其他机器上的会话 B，立即返回消息 id，不等结果。
 // 经持久化信箱（mail_out / mail_in）保证送达：本机直接走入箱逻辑，跨机走发件箱 → 对端 POST /api/collab/mail。
 // 接收方分发 session.msg：先写 local_turn，再经 Manager 投递，投递成功才标已处理；永久失败给发送方会话插入失败通知。
+import { isEngineId } from '../engine/sessionEngines.js';
 import { randomUUID } from 'node:crypto';
 import { appendSessionMsgFooter, sanitizeSessionMsgTitle, type Effort, type HandoffChoice } from '@cosyee/shared';
 import { isSafeId, isSessionUuid } from '../paths.js';
@@ -154,6 +155,7 @@ function parseHandoff(v: unknown): HandoffChoice | null {
   const model = asStr(v.model);
   if (!account || !model) return null;
   const out: HandoffChoice = { account, model };
+  if (isEngineId(v.engine)) out.engine = v.engine;
   if (typeof v.effort === 'string' && EFFORTS.includes(v.effort)) out.effort = v.effort as Effort;
   return out;
 }

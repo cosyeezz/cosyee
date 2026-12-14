@@ -48,6 +48,16 @@ describe('resetHandoffChoices', () => {
 });
 
 describe('handoffSummaryText', () => {
+  it.each([
+    ['claude', '整理 a·m1 → 新会话 Agy b·m2'],
+    ['agy', '整理 a·m1 → 新会话 b·m2'],
+  ] as const)('从 %s 交给 Agy 仅跨引擎时显示类型名', (source, expected) => {
+    expect(handoffSummaryText(
+      { organize: { account: 'a', model: 'm1' }, target: { engine: 'agy', account: 'b', model: 'm2' } },
+      (id) => id, (_, model) => model, source,
+    )).toBe(expected);
+  });
+
   it('「整理 账号·模型 → 新会话 账号·模型」', () => {
     const text = handoffSummaryText(
       { organize: { account: 'a', model: 'm1' }, target: { account: 'b', model: 'm2' } },

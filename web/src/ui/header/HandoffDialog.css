@@ -24,6 +24,8 @@
 .cz-handoff__field { display: flex; flex-direction: column; gap: var(--sp-1); min-width: 0; }
 .cz-handoff__label { font-size: var(--fs-2xs); color: var(--text-3); }
 .cz-handoff__field .ui-select { max-width: 100%; }
+.cz-handoff__engine { display: flex; min-width: 0; }
+.cz-handoff__note { margin: 0; font-size: var(--fs-xs); line-height: 1.55; color: var(--text-3); }
 
 .cz-handoff__warn {
   display: flex;

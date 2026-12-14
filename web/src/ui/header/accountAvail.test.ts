@@ -10,6 +10,25 @@ const info = (...ls: [kind: 'session' | 'weekly', percent: number, resetsAt: num
 });
 
 describe('accountAvail', () => {
+  const windowOf = (percent: number, resetsAt: number) => ({
+    key: 'm1', label: 'M1', percent, severity: 'normal' as const, resetsAt,
+  });
+
+  it.each([
+    [40, 'ok', 60],
+    [85, 'low', 15],
+    [100, 'out', 0],
+  ] as const)('QuotaWindow[] 已用 %i%% 时为 %s', (percent, state, remain) => {
+    const v = accountAvail({ quota: [windowOf(percent, NOW + H)] }, NOW);
+    expect(v).toMatchObject({ state, remain });
+    if (state === 'out') expect(v.until).toBe(NOW + H);
+  });
+
+  it('QuotaWindow[] 忽略已到重置时间的用尽窗口', () => {
+    const quota = [windowOf(100, NOW), { ...windowOf(30, NOW + H), key: 'm2' }];
+    expect(accountAvail({ quota }, NOW)).toMatchObject({ state: 'ok', remain: 70 });
+  });
+
   it('5h 余 100% 但本周用尽：已用尽，恢复时间取本周重置', () => {
     const v = accountAvail({ quota: info(['session', 0, NOW + H], ['weekly', 100, NOW + 30 * H]) }, NOW);
     expect(v.state).toBe('out');
