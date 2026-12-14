@@ -1489,12 +1489,7 @@ export function MainApp() {
   const claude = engine === 'claude';
   /** 工作空间列表里实际显示的会话（已置顶的在「置顶」里） */
   const listed = useMemo(() => excludeHidden(excludePinned(sessions, pins)), [sessions, pins]);
-  /** 额度按当前会话所用的账号取（并行模式下不同会话可能是不同账号）；会话或账号变了就换一个函数，让额度圆环重新读取 */
   const selId = sel?.id ?? null;
-  const loadUsage = useCallback(
-    (refresh: boolean | 'turn') => (refresh === 'turn' ? api.usage(false, selId, null, 'turn') : api.usage(refresh, selId)),
-    [selId, accountVersion],
-  );
 
   // ───────────── 工作空间与会话切换 ─────────────
 
@@ -2322,6 +2317,15 @@ export function MainApp() {
   const { engineAccounts, refreshByEngine } = useEngineAccountLists(engine, accountVersion, accounts, allSessions, pins);
   const sessionAccounts = claude ? accounts : engineAccounts[engine] ?? null;
   const draftPick = draftId && draftAcct?.id === draftId ? draftAcct.account : null;
+  /** 额度按当前会话 / 新会话草稿所选主代理与账号取；会话、引擎、账号或账号列表变化时换函数，让额度圆环重新读取 */
+  const usageAccount = draftId ? draftPick : (current?.accountMissing ? null : current?.account ?? null);
+  const loadUsage = useCallback(
+    (refresh: boolean | 'turn') =>
+      refresh === 'turn'
+        ? api.usage(false, selId, usageAccount, 'turn', engine)
+        : api.usage(refresh, selId, usageAccount, undefined, engine),
+    [selId, engine, usageAccount, accountVersion],
+  );
   const modelSource = useMemo(
     () => draftModelAccount(sessionAccounts?.list, claude ? sessionAccount : sessionAccounts?.list.find((a) => a.active), draftPick),
     [sessionAccounts, claude, sessionAccount, draftPick],

@@ -475,16 +475,17 @@ export const api = {
   viewed: (id: string, cwd: string) => req<{ ok: true }>('POST', `/api/sessions/${id}/viewed`, { cwd }),
   git: (cwd: string) => req<{ branch: string | null }>('GET', `/api/git?${q({ cwd })}`),
   /**
-   * 额度：传会话 id 时取该会话所用账号的额度（并行模式下各会话账号可能不同）。
+   * 额度：传会话 id 时取该会话所用账号的额度（并行模式下各会话账号可能不同）；传 engine 时优先按指定主代理引擎解析（未落盘的新会话草稿用）。
    * refresh = 强制重新查询；mode 'cached' = 只读服务端已保存的值（可能为 null），'turn' = 一轮结束后的查询（3 分钟内查过就返回已保存的值）
    */
-  usage: (refresh = false, session?: string | null, account?: string | null, mode?: 'cached' | 'turn') => {
+  usage: (refresh = false, session?: string | null, account?: string | null, mode?: 'cached' | 'turn', engine?: EngineId | null) => {
     const p: Record<string, string> = {};
     if (mode === 'cached') p.cached = '1';
     else if (mode === 'turn') p.turn = '1';
     else if (refresh) p.refresh = '1';
     if (session) p.session = session;
     if (account) p.account = account;
+    if (engine) p.engine = engine;
     const qs = q(p);
     return req<UsageInfo | null>('GET', `/api/usage${qs ? `?${qs}` : ''}`);
   },

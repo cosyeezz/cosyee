@@ -30,6 +30,7 @@ import { findClaude, setBeforeClaudeEnv } from './claude/bin.js';
 import { Manager, RESUME_STAGGER_MS } from './claude/manager.js';
 import type { RunnerTimings } from './claude/runner.js';
 import { SessionEngines } from './engine/sessionEngines.js';
+import type { EngineId } from './engine/types.js';
 import { AcpPool, AgyBackend } from './delegate/acp.js';
 import { ClaudeBackend } from './delegate/claudeBackend.js';
 import { CodeBuddyBackend, codebuddyAcpFlavor, setCodeBuddyQuotaSink } from './delegate/codebuddyAcp.js';
@@ -1299,10 +1300,11 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     return wrapClaudeUsageFetch(id, 'subscription', p.get(mode === 'refresh' || mode === true));
   };
   const usage = {
-    get: (mode: boolean | 'normal' | 'refresh' | 'cached' | 'turn', session?: string | null, accountId?: string | null) => {
+    get: (mode: boolean | 'normal' | 'refresh' | 'cached' | 'turn', session?: string | null, accountId?: string | null, engineHint?: EngineId | null) => {
       const binding = session ? engines.get(session) : null;
-      if (binding?.engine === 'codex') {
-        const id = accountId ?? binding.accountId;
+      const effEngine = engineHint ?? binding?.engine;
+      if (effEngine === 'codex') {
+        const id = accountId || (binding?.engine === 'codex' ? binding.accountId : undefined);
         const account = id ? codexAccounts?.accountFor(id) : codexAccounts?.active();
         if (!account || codexAccounts?.accountKind(account.id) === 'api') return Promise.resolve(null);
         const p = providerFor(usages, () => new UsageProvider(async () => {
@@ -1315,9 +1317,9 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
         if (mode === 'cached') return Promise.resolve(p.peek());
         return mode === 'turn' ? p.afterTurn() : p.get(mode === true || mode === 'refresh');
       }
-      if (binding?.engine === 'pi') return Promise.resolve(null);
-      if (binding?.engine === 'agy') {
-        const id = accountId ?? binding.accountId;
+      if (effEngine === 'pi') return Promise.resolve(null);
+      if (effEngine === 'agy') {
+        const id = accountId || (binding?.engine === 'agy' ? binding.accountId : undefined);
         const account = id ? agyAccounts?.accountFor(id) : agyAccounts?.activeAccount();
         if (!account) return Promise.resolve(null);
         const p = providerFor(usages, d => new UsageProvider(() => fetchAgyUsage(d)), 'agy:' + account.id, account.dir);

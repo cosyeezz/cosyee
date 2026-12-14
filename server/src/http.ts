@@ -1,5 +1,6 @@
 // HTTP 路由：REST + 静态托管。鉴权 / Origin / Host 校验在这里统一做。
 import { proxyPending, waitProxyReady } from './proxy/runtime.js';
+import type { EngineId } from './engine/types.js';
 import type { ProxyService } from './proxy/service.js';
 import { handleProxyFetch } from './proxy/fetchProxy.js';
 import { handoffPrefKey } from '@cosyee/shared';
@@ -154,8 +155,8 @@ export interface HttpDeps {
   codebuddyGateway?: () => CodeBuddyGateway | null;
   /** CodeBuddy 网关的共享 key 与内网开关 */
   codebuddyKeys?: GatewayKeyStore;
-  /** 额度：传 session 时取该会话所用账号的额度，否则取当前账号的 */
-  usage: { get(mode: boolean | 'normal' | 'refresh' | 'cached' | 'turn', session?: string | null, account?: string | null): Promise<UsageInfo | null> };
+  /** 额度：传 session 时取该会话所用账号的额度，否则取当前账号的；传 engine 时优先按指定引擎解析（用于未落盘草稿） */
+  usage: { get(mode: boolean | 'normal' | 'refresh' | 'cached' | 'turn', session?: string | null, account?: string | null, engine?: EngineId | null): Promise<UsageInfo | null> };
   /** CLI 报告的可用模型（模型菜单用）；账号解析同 usage。不传 = 返回 null（旧测试） */
   cliModels?: { get(refresh: boolean, session?: string | null, account?: string | null): Promise<CliModelList | null> };
   /** 委派后端的可用模型；不传则 GET /api/delegate/models 返回 404（旧测试） */
@@ -3697,7 +3698,9 @@ export function createHandler(deps: HttpDeps) {
 
     if (method === 'GET' && p === '/api/usage') {
       const mode = q.get('cached') === '1' ? 'cached' : q.get('turn') === '1' ? 'turn' : q.get('refresh') === '1' ? 'refresh' : 'normal';
-      return sendJson(res, 200, await deps.usage.get(mode, q.get('session'), q.get('account')));
+      const rawEngine = q.get('engine');
+      const engine: EngineId | undefined = isEngineId(rawEngine) ? rawEngine : undefined;
+      return sendJson(res, 200, await deps.usage.get(mode, q.get('session'), q.get('account'), engine));
     }
     if (method === 'GET' && p === '/api/models') {
       return sendJson(res, 200, (await deps.cliModels?.get(q.get('refresh') === '1', q.get('session'), q.get('account'))) ?? null);

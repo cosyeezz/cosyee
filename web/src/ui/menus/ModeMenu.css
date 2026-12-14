@@ -1,4 +1,5 @@
-/* 计划模式：触发按钮用主题强调色（深浅主题各自的 --accent） */
+/* 计划模式：触发按钮用主题强调色（深浅主题各自的 --accent）；图标尺寸与右侧额度圆环（18×18 盒内 15px 环）对齐 */
+.cz-mode__trigger { gap: var(--sp-1); }
 .cz-mode__trigger svg { flex: none; }
 .cz-mode__trigger.is-plan {
   color: var(--accent);
@@ -8,4 +9,20 @@
 .cz-mode__trigger.is-plan.is-open {
   color: var(--accent);
   background: color-mix(in srgb, var(--accent) 20%, transparent);
+}
+
+/* 手机模式（窄屏）：隐藏「自动 / 计划」文字，与右侧额度圆环同为 28×24 纯图标按钮 */
+.cz-shell--narrow .cz-mode__label { display: none; }
+.cz-shell--narrow .cz-mode__trigger {
+  justify-content: center;
+  width: var(--ctl-md);
+  padding: 0;
+}
+@media (max-width: 760px) {
+  .cz-mode__label { display: none; }
+  .cz-mode__trigger {
+    justify-content: center;
+    width: var(--ctl-md);
+    padding: 0;
+  }
 }

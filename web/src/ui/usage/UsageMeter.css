@@ -1,5 +1,5 @@
-/* 不设定位：面板相对输入框底栏（.cz-composer__foot）定位，宽度以输入框为上限，中间栏窄时不会伸出左边 */
-.cz-usage { position: static; }
+/* 不设定位：面板相对输入框底栏（.cz-composer__foot）定位，宽度以输入框为上限，中间栏窄时不会伸出左边；flex 容器消除行盒基线偏移以与同排 24px 按钮严格共中线 */
+.cz-usage { position: static; display: inline-flex; align-items: center; }
 .cz-usage__btn,
 .cz-usage__row { --meter: var(--accent); }
 .cz-usage__btn.is-warning,

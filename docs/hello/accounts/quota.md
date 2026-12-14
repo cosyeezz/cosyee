@@ -12,7 +12,7 @@ paths:
 
 ## 概要
 
-- GET /api/usage?session= 按会话绑定分发（server/src/http.ts:3404、server/src/server.ts:1269）。Agy 按账号缓存 UsageProvider，fetchAgyUsage 用临时 HOME 执行 agy usage --json，解析各 bucket 的 remaining_fraction 和 reset_time。结束先清理令牌，再重试清理目录（server/src/usage.ts:260、server/src/usage.ts:274）。Agy 主会话命中额度时，从回复原文的 `Resets in …` 解析重置时长，换算为 Unix 秒写入停止信息和 `rateLimit` 事件的 `resetsAt`。原文未写时长时，仍按 5 分钟兜底重试（server/src/engine/agy/index.ts:376、server/src/claude/manager.ts:5852）。
+- GET /api/usage?session=&account=&engine= 按 `engine` 优先、未传时按会话绑定分发（server/src/http.ts:3703、server/src/server.ts:1307）；前端 `MainApp.tsx` 的 `loadUsage` 在草稿态传当前草稿引擎与 `draftPick`，在已有会话态传会话引擎与会话账号，并随 `[selId, engine, usageAccount, accountVersion]` 联动刷新额度圆环。Agy 按账号缓存 UsageProvider，fetchAgyUsage 用临时 HOME 执行 agy usage --json，解析各 bucket 的 remaining_fraction 和 reset_time。结束先清理令牌，再重试清理目录（server/src/usage.ts:280、server/src/usage.ts:300）。Agy 主会话命中额度时，从回复原文的 `Resets in …` 解析重置时长，换算为 Unix 秒写入停止信息和 `rateLimit` 事件的 `resetsAt`。原文未写时长时，仍按 5 分钟兜底重试（server/src/engine/agy/index.ts:376、server/src/claude/manager.ts:5852）。
 - Pi 无额度查询接口。账号返回 `quota: null`，会话 usage 直接返回 null，表示未知。RPC 错误或回复开头的 429 等文本仍可触发 rate_limit 停止（server/src/engine/pi/events.ts:94、server/src/accounts/pi.ts:341、server/src/server.ts:1269、server/src/engine/pi/index.ts:290）。
 
 - `GET /api/accounts/quota[?refresh=1]`（http.ts accountRoutes）：返回 `{ [账号 id]: UsageInfo | null }`，让换号弹框、账户菜单用同一套窗口渲染各类账号额度。未登录 / 普通 API 账号 null。

@@ -25,12 +25,20 @@ function mount(mode: 'auto' | 'plan', onChange = vi.fn()) {
 }
 
 describe('ModeMenu', () => {
-  it('默认显示「自动」，计划模式带 is-plan', () => {
+  it('默认显示「自动」，计划模式带 is-plan，图标尺寸为 18px 并带 aria-label', () => {
     mount('auto');
-    expect(host!.querySelector('button')!.textContent).toContain('自动');
+    const btn = host!.querySelector('button')!;
+    expect(btn.textContent).toContain('自动');
+    expect(btn.getAttribute('aria-label')).toBe('自动');
+    expect(btn.querySelector('.cz-mode__label')?.textContent).toBe('自动');
+    expect(btn.querySelector('svg')?.getAttribute('width')).toBe('18');
     expect(host!.querySelector('.is-plan')).toBeNull();
     act(() => root!.render(<ModeMenu mode="plan" onChange={() => {}} />));
-    expect(host!.querySelector('button')!.textContent).toContain('计划');
+    const planBtn = host!.querySelector('button')!;
+    expect(planBtn.textContent).toContain('计划');
+    expect(planBtn.getAttribute('aria-label')).toBe('计划');
+    expect(planBtn.querySelector('.cz-mode__label')?.textContent).toBe('计划');
+    expect(planBtn.querySelector('svg')?.getAttribute('width')).toBe('18');
     expect(host!.querySelector('.is-plan')).not.toBeNull();
   });
   it('点开菜单后选择「计划模式」调用 onChange(plan)', () => {

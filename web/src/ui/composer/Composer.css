@@ -84,18 +84,17 @@
 .cz-composer__foot { position: relative; display: flex; align-items: center; justify-content: flex-end; gap: var(--sp-2); padding: var(--sp-1) var(--sp-2) 0; container: cz-composer-foot / inline-size; }
 /* 左下角的槽位：把模型菜单和额度推到右边 */
 .cz-composer__foot-left { margin-right: auto; min-width: 0; display: flex; align-items: center; }
-/* 工作空间菜单在侧栏里是 flex: none；放进底栏后要能被挤窄，名字走省略号，右侧模型 / 模式按钮不被压到折行 */
-.cz-composer__foot-left .cz-sidebar__ws { flex: 0 1 auto; }
-.cz-composer__foot-left .cz-sidebar__ws-btn { max-width: 100%; gap: 4px; padding: 2px 6px; }
-/* 挤不下时左侧（工作空间 / 账号名）先让，模型名后让 */
+/* 工作空间路径已在顶栏标题下方展示，底栏仅保留文件夹图标与展开箭头供新会话切换 */
+.cz-composer__foot-left .cz-sidebar__ws { flex: none; }
+.cz-composer__foot-left .cz-sidebar__ws-name { display: none; }
+.cz-composer__foot-left .cz-sidebar__ws-btn { max-width: 100%; height: var(--ctl-sm); gap: 2px; padding: 0 6px; }
+/* 挤不下时左侧账号名先让，模型名后让 */
 .cz-composer__foot-left { flex-shrink: 50; }
-/* 窄底栏（手机）：工作空间 / 账号只留图标 + 展开箭头，收紧间距；模型名再放不下才省略（见 ModelMenu.css） */
+/* 窄底栏：收紧间距；模型名再放不下才省略（见 ModelMenu.css） */
 @container cz-composer-foot (max-width: 460px) {
   .cz-composer__foot > .cz-composer__foot-left { flex: none; gap: 2px; }
-  .cz-composer__foot-left .cz-sidebar__ws,
   .cz-composer__foot-left .cz-draft-acct { flex: none; }
-  .cz-composer__foot-left .cz-sidebar__ws-name { display: none; }
-  .cz-composer__foot-left .cz-sidebar__ws-btn { gap: 1px; padding: 2px 4px; }
+  .cz-composer__foot-left .cz-sidebar__ws-btn { gap: 1px; padding: 0 var(--sp-1); }
 }
 
 /* 排队中的消息：输入框上方，一行一条（类型 + 单行截断文字 + 操作） */

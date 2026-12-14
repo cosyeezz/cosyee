@@ -24,13 +24,14 @@ export function ModeMenu({ mode, onChange, disabled }: ModeMenuProps) {
         disabled={disabled}
         aria-haspopup="menu"
         aria-expanded={open}
+        aria-label={MODE_LABEL[mode]}
         title={MODE_HINT[mode]}
         // mousedown 不抢编辑区的焦点
         onMouseDown={(e) => e.preventDefault()}
         onClick={() => setOpen((v) => !v)}
       >
-        <Icon name={mode === 'plan' ? 'mode-plan' : 'mode-auto'} size={13} />
-        <span>{MODE_LABEL[mode]}</span>
+        <Icon name={mode === 'plan' ? 'mode-plan' : 'mode-auto'} size={18} />
+        <span className="cz-mode__label">{MODE_LABEL[mode]}</span>
       </button>
       {open && (
         <Menu

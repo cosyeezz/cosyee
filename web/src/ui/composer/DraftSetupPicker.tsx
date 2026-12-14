@@ -49,8 +49,6 @@ export function DraftSetupPicker({ engine, onEngineChange, workspace, account, a
         onClick={() => setOpen((v) => !v)}
       >
         <span className="cz-draft-setup__engine">{engineLabel}</span>
-        <span className="cz-draft-setup__dot" aria-hidden>·</span>
-        <span className="cz-draft-setup__ws">{ws?.name ?? '选择工作空间'}</span>
         <Icon name={open ? 'chevron-up' : 'chevron-down'} size={14} />
       </button>
 

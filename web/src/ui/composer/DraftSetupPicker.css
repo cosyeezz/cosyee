@@ -1,12 +1,9 @@
-/* 手机端新会话底栏的合并选择器（主代理 / 工作空间 / 账号） */
-/* 挤不下时只让工作空间名省略，引擎名始终完整（min-width: auto 让最小宽度 = 引擎名 + 箭头） */
-.cz-draft-setup { position: relative; display: flex; align-items: center; min-width: auto; flex: 0 1 auto; }
-.cz-composer__foot > .cz-composer__foot-left:has(.cz-draft-setup) { flex: 0 1 auto; min-width: auto; }
-.cz-draft-setup__btn { min-width: auto; max-width: 100%; gap: 3px; padding: 2px 6px; color: var(--text-2); white-space: nowrap; }
+/* 手机端新会话底栏的合并选择器（主代理 / 工作空间 / 账号）：收起态仅展示主代理名称与箭头，工作空间路径已在标题下方显示 */
+.cz-draft-setup { position: relative; display: flex; align-items: center; min-width: auto; flex: none; }
+.cz-composer__foot > .cz-composer__foot-left:has(.cz-draft-setup) { flex: none; min-width: auto; }
+.cz-draft-setup__btn { min-width: auto; max-width: 100%; height: var(--ctl-sm); gap: var(--sp-1); padding: 0 6px; color: var(--text-2); white-space: nowrap; }
 .cz-draft-setup__btn.is-open { color: var(--text); }
 .cz-draft-setup__engine { flex: none; color: var(--text); }
-.cz-draft-setup__dot { flex: none; color: var(--text-3); }
-.cz-draft-setup__ws { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 
 .cz-draft-setup__menu { width: min(360px, calc(100vw - 2 * var(--sp-4))); }
 /* 三段都在一个面板里，工作空间列表让出高度给引擎和账号段 */
