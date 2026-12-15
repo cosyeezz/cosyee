@@ -1706,6 +1706,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
 
   // COSYEE_BROWSER_NAMESPACE：只给测试用（另起一个服务时用另一套 agent-browser 后台进程，不碰正在用的浏览器）
   const browser = new BrowserManager({
+    onLoginTabs: (profile, tabs) => keepLogin.observeTabs(profile, tabs),
     cards: manager.browserCards,
     currentTurnUserId: id => manager.currentTurnUserId(id),
     interruptSession: id => manager.interruptSession(id),
@@ -2274,6 +2275,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     pricing.start?.();
     components.start();
     keepLogin.start();
+    for (const profile of browser.allTabs()) keepLogin.observeTabs(profile.id, profile.tabs);
     if (opts.prefetchSpeech) {
       speech.prepare('tts');
       speech.prepare('stt');

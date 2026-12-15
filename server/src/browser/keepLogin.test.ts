@@ -24,6 +24,8 @@ import { credentialCandidates, resolveLoginPlan } from './keepLoginCredentials.j
 import type { VaultItemView } from '../vault/db.js';
 import { runLoginSteps } from './keepLoginFlow.js';
 import type { BrowserCookie } from './manager.js';
+import { settledPage, wasWaiting } from './keepLoginPage.js';
+import type { BackgroundTab } from './cdpTab.js';
 
 const tmpDirs: string[] = [];
 
@@ -296,6 +298,81 @@ describe('KeepLoginService', () => {
       ...overrides,
     };
   }
+
+  it('临时验证只复读当前页，明确拒绝和限流不等待', async () => {
+    vi.useFakeTimers();
+    try {
+      const wait = { title: 'Just a moment...', text: '', status: 403, complete: true };
+      const ok = { title: 'Home', text: 'welcome', status: 200, complete: true };
+      const evaluate = vi.fn().mockResolvedValueOnce(wait).mockResolvedValueOnce(ok)
+        .mockResolvedValueOnce(wait).mockResolvedValueOnce(wait)
+        .mockResolvedValueOnce({ ...wait, status: 429 }).mockResolvedValueOnce({ ...wait, title: 'Forbidden' });
+      const tab = { evaluate } as unknown as BackgroundTab;
+      for (const expected of [ok, wait]) {
+        const result = settledPage(tab);
+        await vi.advanceTimersByTimeAsync(5000);
+        expect(await result).toMatchObject(expected);
+      }
+      expect((await settledPage(tab)).status).toBe(429);
+      expect((await settledPage(tab)).status).toBe(403);
+      expect(evaluate).toHaveBeenCalledTimes(6);
+      expect(wasWaiting('HTTP 403 访问被拒绝', wait.title)).toBe(true);
+      expect(wasWaiting('HTTP 403 访问被拒绝', 'Forbidden')).toBe(false);
+      expect(wasWaiting('HTTP 429 请求过于频繁', wait.title)).toBe(false);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each([
+    ['social_linuxdo', 'https://linux.do/', '_t'],
+    ['social_bilibili', 'https://www.bilibili.com/', 'SESSDATA'],
+    ['', 'https://custom.example.org/', 'session'],
+  ])('恢复同身份已登录页并持久化排期 %s %s', async (socialId, url, name) => {
+    vi.useFakeTimers();
+    try {
+      const start = Date.now();
+      const page = { finalUrl: url, title: 'Home', status: 200, text: '退出登录',
+        startedAt: start + 1, complete: true, signedIn: false, account: '' };
+      const read = vi.fn(async () => page);
+      const session = makeSession({ loadedLoginPage: read, cookies: async () => [{
+        name, domain: new URL(url).hostname.replace(/^www\./, ''), value: 'test', path: '/',
+        expires: -1, secure: true, httpOnly: true,
+      }] });
+      const opts = { file: path.join(mkTmp(), 'kl.json'), scheduler: fakeScheduler(),
+        getSession: () => session, socialSites: !!socialId, random: () => 0,
+        visitTab: async () => ({ finalUrl: url, title: 'Just a moment...', status: 403, text: '' }) };
+      const initial = new KeepLoginService(opts);
+      const id = socialId || initial.upsert({ url, loginCookie: name }).id;
+      await initial.checkNow(id);
+      expect(initial.get(id).lastResult).toBe('risk');
+      const svc = new KeepLoginService(opts);
+      svc.start();
+      const tabs = [{ targetId: 'tab', url }];
+      svc.observeTabs('other', tabs);
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(read).not.toHaveBeenCalled();
+      const observe = async () => {
+        svc.observeTabs('default', tabs);
+        svc.observeTabs('default', tabs);
+        await vi.advanceTimersByTimeAsync(2000);
+      };
+      await observe();
+      expect(svc.get(id).lastResult).toBe('risk');
+      page.signedIn = true;
+      page.startedAt = start - 100;
+      await observe();
+      expect(svc.get(id).lastResult).toBe('risk');
+      page.startedAt = Date.now();
+      await observe();
+      expect(read).toHaveBeenCalledTimes(3);
+      const saved = new KeepLoginService(opts).get(id);
+      expect(saved.lastResult).toBe('ok');
+      expect(saved.lastRefreshAt).toBe(start);
+      expect(saved.backoffUntil).toBeUndefined();
+      expect(saved.riskStreak).toBeUndefined();
+      expect(saved.nextDueAt).toBeGreaterThan(start + 6 * 3600000);
+      svc.stop();
+    } finally { vi.useRealTimers(); }
+  });
 
   it('超时/导航失败记为 error，不覆盖之前的 ok / logged_out 判断', async () => {
     const dir = mkTmp();

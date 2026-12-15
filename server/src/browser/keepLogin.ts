@@ -1,3 +1,4 @@
+import { isWaitingPage, settledPage, wasWaiting, WAITING_FOR_VERIFICATION, type LoadedPage } from './keepLoginPage.js';
 // 内置浏览器登录态保持与自动续期（KeepLoginService）。
 // 定时用后台隐藏标签访问登记的站点以续期会话，判定掉线/风控并广播通知。
 // 持久化文件 <dataHome>/browser/keep-login.json（0600，原子写），绝不保存 cookie 值或页面正文。
@@ -61,7 +62,7 @@ const LOGIN_TITLE_RE = /(?:sign\s*in|log\s*in|登录|登入)/i;
 const LOGIN_WALL_STRONG_RE = /(?:enter\s+your\s+password|session\s+has\s+expired|your\s+session\s+(?:has\s+)?expired|sign\s*in\s+to\s+continue|please\s+sign\s*in|please\s+log\s*in|choose\s+an\s+account|use\s+another\s+account|请重新登录|登录已过期|会话已过期|请先登录|请输入密码|扫码登录|密码登录)/i;
 
 /** 较短页面（<800 字）出现通用登录词也判登录墙，避免长正文（如收件箱邮件主题）误报 */
-const LOGIN_WALL_SHORT_RE = /(?:sign\s*in|log\s*in|登录)/i;
+const LOGIN_WALL_SHORT_RE = /(?:sign\s*in|log\s*in|(?<!退出|注销)登录)/i;
 const SHORT_PAGE_LEN = 800;
 
 export interface PageCheckSnapshot {
@@ -86,7 +87,8 @@ export interface KeepLoginSessionLike {
   displayState(): BrowserDisplay;
   cdpUrl(): Promise<string>;
   runLoginFlow?(url: string, plan: LoginPlan, signal: AbortSignal): Promise<KeepLoginLoginResult>;
-  cookies(): Promise<BrowserCookie[]>;
+  cookies(runningOnly?: boolean): Promise<BrowserCookie[]>;
+  loadedLoginPage?(targetId: string): Promise<LoadedPage | undefined>;
 }
 
 /** 社交站点固定条目用到的登录态与冷却（video 服务创建后经 setSocial 注入） */
@@ -198,6 +200,7 @@ export function evaluateKeepLoginPage(snap: PageCheckSnapshot, target: EvaluateT
   // 1. 明确的限流 / 拒绝状态码直接判风控
   if (status === 412) return { result: 'risk', reason: 'HTTP 412 触发平台风控拦截' };
   if (status === 429) return { result: 'risk', reason: 'HTTP 429 请求过于频繁' };
+  if (isWaitingPage(snap)) return { result: 'risk', reason: WAITING_FOR_VERIFICATION };
   if (status === 403) return { result: 'risk', reason: 'HTTP 403 访问被拒绝' };
 
   const finalHost = extractHost(finalUrl);
@@ -256,6 +259,20 @@ function canMerge(a: KeepLoginItem, b: KeepLoginItem) {
   if (a.source === 'social' || b.source === 'social') return a.id === b.id;
   if (a.id.startsWith('vault_') || b.id.startsWith('vault_')) return a.id === b.id;
   return true;
+}
+
+function cookieInfo(raw: BrowserCookie[], host: string) {
+  return raw.filter(c => hostMatches(host, c.domain))
+    .map(({ name, domain, expires, httpOnly }) => ({
+      name, domain, expiresAt: expires > 0 ? Math.round(expires * 1000) : null, httpOnly,
+    }));
+}
+
+function updateCookies(item: StoredKeepLoginItem, cookies: ReturnType<typeof cookieInfo>, checkedAt: number) {
+  item.cookies = cookies;
+  selectCookie(item, checkedAt);
+  const selected = item.loginCookie ?? item.detectedCookie;
+  item.cookies = cookies.sort((a, b) => Number(b.name === selected) - Number(a.name === selected)).slice(0, 50);
 }
 
 function selectCookie(item: StoredKeepLoginItem, now: number) {
@@ -326,20 +343,7 @@ async function defaultVisitTab(
   return withBackgroundTab(
     cdpUrl,
     url,
-    async (tab) => {
-      const evaluated = await tab
-        .evaluate<{ title: string; text: string }>(
-          `({ title: document.title || '', text: (document.body && document.body.innerText || '').slice(0, ${TEXT_SNIPPET_LIMIT}) })`,
-        )
-        .catch(() => ({ title: '', text: '' }));
-      const finalUrl = await tab.url().catch(() => '');
-      return {
-        finalUrl,
-        title: typeof evaluated?.title === 'string' ? evaluated.title : '',
-        text: typeof evaluated?.text === 'string' ? evaluated.text : '',
-        status: tab.status(),
-      };
-    },
+    settledPage,
     { timeoutMs: opts.timeoutMs, dwellMs: opts.dwellMs },
   );
 }
@@ -350,6 +354,7 @@ export class KeepLoginService {
   private profileNotes: Record<string, Record<string, string>> = {};
   private items: StoredKeepLoginItem[] = [];
   private started = false;
+  private readonly pendingPages = new Map<string, NodeJS.Timeout>();
   private loggingIn = false;
   private checkChain: Promise<void> = Promise.resolve();
   private get engine() { return this.opts.scheduler ?? scheduler; }
@@ -800,6 +805,8 @@ export class KeepLoginService {
   stop(): void {
     if (!this.started) return;
     this.started = false;
+    for (const timer of this.pendingPages.values()) clearTimeout(timer);
+    this.pendingPages.clear();
     for (const item of this.items) this.engine.unregister(jobId(item.id));
   }
 
@@ -957,6 +964,61 @@ export class KeepLoginService {
     } finally { this.loggingIn = false; }
   }
 
+  private waitingItems(profile: string, origin: string) {
+    return this.items.filter(item => item.profile === profile && item.enabled && item.lastResult === 'risk'
+      && wasWaiting(item.error, item.title) && new URL(item.url).origin === origin);
+  }
+
+  observeTabs(profile: string, tabs: readonly { targetId: string; url: string }[]) {
+    if (!this.started || !this.items.some(i => i.profile === profile && i.lastResult === 'risk')) return;
+    for (const { targetId, url } of tabs) {
+      if (!URL.canParse(url)) continue;
+      const origin = new URL(url).origin;
+      const key = profile + ':' + targetId;
+      if (this.pendingPages.has(key) || !this.waitingItems(profile, origin).length) continue;
+      // 同次导航可能多次通知标题、加载状态和页签列表变化。
+      const timer = setTimeout(() => {
+        void this.enqueue(() => this.recoverPage(profile, targetId, origin))
+          .catch(() => { /* 文档切换或标签已关闭时保留退避 */ })
+          .finally(() => this.pendingPages.delete(key));
+      }, 1500);
+      this.pendingPages.set(key, timer);
+    }
+  }
+
+  private async recoverPage(profile: string, targetId: string, origin: string) {
+    if (!this.started || !this.waitingItems(profile, origin).length) return;
+    const session = this.opts.getSession(profile);
+    const page = await session.loadedLoginPage?.(targetId);
+    if (!page?.complete || !page.signedIn || !page.text.trim() || !page.status ||
+        page.status < 200 || page.status >= 300 || new URL(page.finalUrl).origin !== origin) return;
+    const raw = await session.cookies(true);
+    if (!this.started) return;
+    const now = this.now();
+    for (const item of this.waitingItems(profile, origin)) {
+      if (!(page.startedAt > (item.lastCheckAt ?? 0)) || page.startedAt > now ||
+          evaluateKeepLoginPage(page, item).result !== 'ok') continue;
+      const account = extractAccountFromTitle(page.account) ?? extractAccountFromTitle(page.title);
+      if (item.account && item.account.toLowerCase() !== account?.toLowerCase()) continue;
+      if (item.platform && loggedInFrom(raw, item.platform) !== true) continue;
+      const cookies = cookieInfo(raw.filter(c => !!c.value), item.expectHost);
+      if (!pickLoginCookie(cookies, item.expectHost, item.loginCookie, now).name) continue;
+      item.lastCheckAt = now;
+      item.lastResult = 'ok';
+      item.title = page.title;
+      delete item.finalUrl;
+      delete item.riskStreak;
+      delete item.backoffUntil;
+      delete item.error;
+      delete item.notifiedAt;
+      updateCookies(item, cookies, now);
+      item.nextDueAt = this.next(item);
+      this.save();
+      this.reschedule(item);
+      this.emitChanged();
+    }
+  }
+
   private applyRisk(item: StoredKeepLoginItem, now: number, reason: string) {
     item.lastResult = 'risk';
     item.error = reason;
@@ -1014,14 +1076,7 @@ export class KeepLoginService {
         if (loggedIn === true) evaluation = { result: 'ok' };
         else if (loggedIn === false) evaluation = { result: 'logged_out', reason: evaluation.reason ?? '登录 Cookie 已失效' };
       }
-      const cookies = raw.filter(c => hostMatches(item.expectHost, c.domain))
-        .map(({ name, domain, expires, httpOnly }) => ({
-          name, domain, expiresAt: expires > 0 ? Math.round(expires * 1000) : null, httpOnly,
-        }));
-      item.cookies = cookies;
-      selectCookie(item, checkedAt);
-      const selected = item.loginCookie ?? item.detectedCookie;
-      item.cookies = cookies.sort((a, b) => Number(b.name === selected) - Number(a.name === selected)).slice(0, 50);
+      updateCookies(item, cookieInfo(raw, item.expectHost), checkedAt);
     } catch { /* 读取失败保留上次结果 */ }
     if (!this.items.includes(item)) return;
 

@@ -51,6 +51,7 @@ import { TabOwnership } from './ownership.js';
 import { checkTabPermission } from './permissions.js';
 import { createRelay, loadRelayTokenSync, type CdpRelay, type RelayCommandObservation } from './relay.js';
 import { viewTabViaCdp } from './tabView.js';
+import { readLoadedPage } from './keepLoginPage.js';
 import { WindowHelper, type WindowHelperLike } from './winHelper.js';
 
 const NAMESPACE = 'cosyee';
@@ -117,6 +118,7 @@ export interface BrowserManagerOptions {
   /** 主会话当前活动页被子会话占用（随后会自动切回）；同一页同一占用方只通知一次 */
   onTabConflict?: (info: TabConflictInfo) => void;
   onProfileDeleted?: (profileId: string) => void | Promise<void>;
+  onLoginTabs?: (profile: string, tabs: readonly LiveTab[]) => void;
   cards?: BrowserCardStore;
   currentTurnUserId?: (id: string) => string | undefined;
   interruptSession?: (id: string) => boolean;
@@ -423,6 +425,7 @@ interface SessionOptions {
   execDeps?: BrowserExecDeps;
   idleTimeoutMs: number;
   onTabConflict?: (info: TabConflictInfo) => void;
+  onLoginTabs?: (profile: string, tabs: readonly LiveTab[]) => void;
   cards?: BrowserCardStore;
   currentTurnUserId?: (id: string) => string | undefined;
   interruptSession?: (id: string) => boolean;
@@ -1275,9 +1278,10 @@ export class BrowserSession {
   }
 
   /** 读取当前身份的全部 Cookie（浏览器级 Storage.getCookies） */
-  async cookies(): Promise<BrowserCookie[]> {
-    await this.ensureStarted();
+  async cookies(runningOnly = false): Promise<BrowserCookie[]> {
+    if (!runningOnly) await this.ensureStarted();
     const cdp = this.chrome.cdp();
+    if (runningOnly && !cdp?.isOpen()) return [];
     const res = cdp?.isOpen()
       ? await cdp.send<{ cookies?: unknown }>('Storage.getCookies')
       : await cdpCall<{ cookies?: unknown }>(await this.cdpUrl(), 'Storage.getCookies');
@@ -1698,6 +1702,7 @@ export class BrowserSession {
   }
 
   private onCastTabsChanged(tabs: CastTabItem[]): void {
+    this.opts.onLoginTabs?.(this.opts.profileId, tabs);
     if (tabs.length > 0 && this.chrome.running() && this.chrome.display() === 'closed') {
       void this.chrome.adoptNewMainWindow(tabs[0]!.targetId).catch(() => {});
     }
@@ -1757,11 +1762,18 @@ export class BrowserSession {
   /** 上次广播的 cosyee_tabs（序列化后）：内容没变就不重推；新连接的首包走独立路径不受影响 */
   private lastTabsSig = '';
 
+  async loadedLoginPage(targetId: string) {
+    const cdp = this.chrome.cdp();
+    if (!cdp?.isOpen() || isBackgroundTarget(targetId) || targetId === this.chrome.keepaliveTargetId()) return;
+    return readLoadedPage(cdp, targetId);
+  }
+
   private broadcastTabs(): void {
     const msg = this.tabsMessage();
     const sig = JSON.stringify(msg);
     if (sig === this.lastTabsSig) return;
     this.lastTabsSig = sig;
+    this.opts.onLoginTabs?.(this.opts.profileId, msg.tabs);
     this.cast.broadcast(msg, false);
   }
 
@@ -2462,6 +2474,7 @@ export class BrowserManager {
         execDeps: this.opts.execDeps,
         idleTimeoutMs: this.opts.idleTimeoutMs ?? IDLE_CLOSE_MS,
         onTabConflict: this.opts.onTabConflict,
+        onLoginTabs: this.opts.onLoginTabs,
         cards: this.opts.cards,
         currentTurnUserId: this.opts.currentTurnUserId,
         interruptSession: this.opts.interruptSession,
