@@ -171,7 +171,6 @@ export function createClaudeRunner(deps: ClaudeTranslateDeps, route: TextRouteSt
 
   let used = false;
   const run = async (r: TranslateRun): Promise<TranslateRunResult> => {
-    if (r.images?.length) throw new Error('该模型路线不支持图片');
     if (used) throw new Error('翻译进程只能用一次');
     used = true;
     if (r.signal.aborted) throw new Error('已取消');
@@ -228,7 +227,10 @@ export function createClaudeRunner(deps: ClaudeTranslateDeps, route: TextRouteSt
         }
       };
       const userText = opts?.rawMessage ? r.text : translateUserMessage(r.lang, r.text);
-      const payload = { type: 'user', message: { role: 'user', content: [{ type: 'text', text: userText }] } };
+      const payload = { type: 'user', message: { role: 'user', content: [
+        { type: 'text', text: userText },
+        ...(r.images ?? []).map(({ data, mimeType }) => ({ type: 'image', source: { type: 'base64', media_type: mimeType, data } })),
+      ] } };
       try {
         proc.stdin?.write(`${JSON.stringify(payload)}\n`);
       } catch (e) {

@@ -301,7 +301,11 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   const workspaces = new Workspaces(store);
   const dots = new DotState(store);
   const engines = new SessionEngines();
-  const sessions = new Sessions(dots, null, path.join(opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), 'session-scans.json'));
+  const sessionHome = opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome();
+  fs.mkdirSync(sessionHome, { recursive: true });
+  const sessions = new Sessions(dots, null, path.join(sessionHome, 'session-scans.json'), {
+    titleFile: path.join(sessionHome, 'session-titles.sqlite'),
+  });
   const delegateRecord = new DelegateRecorder(path.join(opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), 'delegates'));
   // Pins 的到期回调需要 manager，manager 又需要 pins：用闭包延后取
   let notifySidebar: () => void = () => {};
@@ -952,7 +956,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     translations: translationStore,
     autoTitle: {
       isEnabled: () => !!store.getAuxiliaryConfig().title.route,
-      generateTitle: async (description, { sessionId, timeoutMs }) => {
+      generateTitle: async (description, { sessionId, timeoutMs, images }) => {
         const route = store.getAuxiliaryConfig().title.route;
         if (!route) return null;
         const out = await runAuxiliaryText(
@@ -961,6 +965,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
             route,
             systemPrompt: TITLE_SYSTEM_PROMPT,
             userMessage: description,
+            images,
             timeoutMs,
             validate: cleanSessionTitle,
             onUsage: ({ step, point, meta }) => {
@@ -1260,6 +1265,10 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     onSessionCreated,
   });
   // 会话间消息（session_send）：Runner 的工具回调经 Manager 转到这里
+  setTimeout(() => {
+    void manager.migrateTitles(store.state.workspaces.map(w => w.path))
+      .catch(() => console.warn('[title] migration interrupted'));
+  }, 5000).unref();
   const sessionMessenger = new SessionMessenger({
     db: collabDb,
     mailbox: collabMailbox,
@@ -2389,6 +2398,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       server.closeAllConnections?.();
       await new Promise<void>((r) => server.close(() => r()));
       await sessions.flushScanCache();
+      sessions.titles.close();
       await store.idle();
     })();
     return stopping;

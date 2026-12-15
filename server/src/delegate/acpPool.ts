@@ -317,6 +317,7 @@ const DEFAULT_AUTH_RE =
   /\b(?:unauthori[sz]ed|authentication (?:required|failed|error)|auth(?:orization)? (?:required|failed|error|expired)|not (?:logged|signed) in|(?:log|sign) ?in (?:required|again|expired|failed)|please (?:log|sign) ?in|re-?authenticate|credentials? (?:expired|invalid|missing))\b/i;
 
 export interface AcpRunOptions extends BackendRunOptions {
+  images?: { mimeType: string; data: string }[];
   /** 可执行文件路径（推荐） */
   binPath?: string;
   /** @deprecated 向后兼容旧字段，请使用 binPath */
@@ -477,6 +478,7 @@ function acpChildEnv(flavor: AcpFlavor, account: AcpAccountRef, variant: string)
 
 /** 一个常驻 ACP 进程 + 它上面的 JSON-RPC 连接 */
 class AcpProc {
+  supportsImages = false;
   readonly sessions = new Map<string, Session>();
   /** 正在 prompt 的会话 -> update 回调；没有监听者的 update（比如 load 回放）直接丢弃 */
   readonly listeners = new Map<string, (u: Json) => void>();
@@ -571,6 +573,7 @@ class AcpProc {
     };
     this.ready = this.request('initialize', initParams, ctx.initTimeoutMs).then(
       (res: Json) => {
+        this.supportsImages = res?.agentCapabilities?.promptCapabilities?.image === true;
         const caps = res?.agentCapabilities?.mcpCapabilities;
         this.mcpCaps = { http: caps?.http === true, sse: caps?.sse === true };
         this.initialized = true;
@@ -1581,6 +1584,7 @@ export class AcpPool {
   }
 
   private async promptOnce(proc: AcpProc, sid: string, binPath: string, o: AcpRunOptions, promptText: string): Promise<PromptOutcome> {
+    if (o.images?.length && !proc.supportsImages) throw new Error('该模型路线不支持图片');
     let allText = '';
     let afterToolText = '';
     const tools = new Set<string>();
@@ -1671,7 +1675,7 @@ export class AcpPool {
       }
     });
     const done = proc
-      .request('session/prompt', { sessionId: sid, prompt: [{ type: 'text', text: promptText }] }, 0)
+      .request('session/prompt', { sessionId: sid, prompt: [{ type: 'text', text: promptText }, ...(o.images ?? []).map(image => ({ type: 'image', ...image }))] }, 0)
       .then((v) => ({ t: 'done' as const, v }), (e) => ({ t: 'err' as const, e: e as Error }));
     /** 本轮结束（正常 / 取消 / 卡死）时报最终用量（prompt_response 里的精确值 + 适配器自己的收尾），幂等防重 */
     let reportedFinal = false;

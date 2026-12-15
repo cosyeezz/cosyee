@@ -995,28 +995,30 @@ export class Manager {
     this.switchLog = opts.switchLog ?? (opts.dots?.stateDir ? new AccountSwitchLog(opts.dots.stateDir) : undefined);
     this.autoTitle = new AutoTitle({
       isEnabled: opts.autoTitle?.isEnabled ?? (() => false),
-      hasTitle: async (id, cwd) => {
-        const s = await this.sessions.scan(id, cwd);
-        return s ? !!(s.userTitle || s.customTitle || s.agentName || s.aiTitle) : null;
+      store: this.sessions.titles,
+      visible: id => this.sessions.titleVisible(id),
+      describe: async (id, name, cwd) => {
+        const detail = await this.readSkillDetail(id, name, cwd).catch(() => null);
+        return detail?.frontmatter.description;
       },
-      firstPrompt: async (id, cwd) => (await this.sessions.scan(id, cwd))?.firstPrompt,
       generateTitle: opts.autoTitle?.generateTitle ?? (async () => null),
-      saveTitle: async (id, cwd, title, runner) => {
-        const r = (runner as MainEngine | undefined) ?? this.runners.get(id);
+      sync: async (id, cwd, title) => {
+        const r = this.runners.get(id);
         if (r?.alive && canRequest(r, 'rename_session')) {
           try {
             await r.request('rename_session', { title, source: 'host', session_id: id });
-            return true;
+            return;
           } catch { /* 退回直接写文件 */ }
         }
         await this.sessions.appendTitle(id, cwd, title);
-        return true;
+        return;
       },
       onTitled: (_id, cwd) => {
         this.changed(cwd);
         setTimeout(() => this.changed(cwd), 800).unref();
       },
     });
+    if (opts.autoTitle) this.autoTitle.start();
     if (this.stops) {
       this.unsubStops = this.stops.onChange((id, info) => {
         this.emit(id, { t: 'stop', sessionId: id, info });
@@ -2614,6 +2616,14 @@ export class Manager {
         if (created && !r.alive) this.runners.delete(id);
         throw e;
       }
+      if (!opts.origin && !opts.source && this.sessions.titles) {
+        try {
+          if (opts.isNew || this.drafts.has(id)) this.autoTitle.first(id, cwd, text);
+          else if (this.sessions.titles.lookup(id, cwd) === undefined) {
+            void this.sessions.importTitle(id, cwd).catch(() => console.warn('[title] import failed', id));
+          }
+        } catch { console.warn('[title] capture failed', id); }
+      }
       if (opts.isNew || this.drafts.has(id)) {
         this.drafts.delete(id);
         this.profiles.bind(id, r.profileId ?? this.profiles.current().id);
@@ -3289,7 +3299,6 @@ export class Manager {
         this.notifyPeerTurnEnd(id, info);
         this.notifyTurnEnd(id, runner, info);
         if (!reset && runner.alive) void this.fetchContext(runner).catch(() => {});
-        if (!reset && runner.alive) void this.autoTitle.ensure(runner, cwd);
         return;
       }
 
@@ -3329,7 +3338,6 @@ export class Manager {
       this.notifyPeerTurnEnd(id, info);
       this.notifyTurnEnd(id, runner, info);
       if (!reset && runner.alive) void this.fetchContext(runner).catch(() => {});
-      if (!reset && runner.alive) void this.autoTitle.ensure(runner, cwd);
       return;
     }
 
@@ -3431,7 +3439,6 @@ export class Manager {
     if (this.isDraining(id)) return;
     const reset = this.maybeResetRunner(id, runner, cwd);
     if (!reset && runner.alive) void this.fetchContext(runner).catch(() => {});
-    if (!quietEnd && !reset && runner.alive) void this.autoTitle.ensure(runner, cwd);
     // 看门狗回合结束不再重排（本空闲期已检查过）；普通回合结束安排下一次检查
     if (!reset && runner.alive && !this.isHolding(id) && !this.shuttingDown) this.idleWatch.schedule(id);
   }
@@ -4111,7 +4118,6 @@ export class Manager {
               if (eng === 'claude') this.tools?.setKnown?.(list);
             }
           }
-          this.autoTitle.observe(runner, cwd, e);
           // 一条完整的 assistant / user(tool_result) 消息落地后，上下文用量就变了：节流刷新，让右侧面板实时更新
           const type = (e as { type?: unknown } | null)?.type;
           if (type === 'assistant' || type === 'user') this.scheduleLiveContext(runner);
@@ -5616,17 +5622,20 @@ export class Manager {
     const t = String(title ?? '').replace(/[\r\n]+/g, ' ').trim();
     if (!t) throw new HttpError(400, '标题不能为空');
     if (t.length > TITLE_MAX_INPUT) throw new HttpError(400, '标题过长');
-    const r = this.runners.get(id);
-    let done = false;
-    // 引擎不支持 rename_session：直接写会话文件
-    if (r?.alive && canRequest(r, 'rename_session')) {
-      try {
-        await r.request('rename_session', { title: t, source: 'host', session_id: id });
-        done = true;
-      } catch { /* 退回直接写文件 */ }
+    if (!this.runners.has(id) && !await this.sessions.locate(id, cwd)) throw new HttpError(404, '会话不存在');
+    await this.autoTitle.manual(id, cwd, t);
+  }
+
+  async migrateTitles(paths: string[]) {
+    for (const cwd of paths) {
+      if (this.shuttingDown) return;
+      for (const { id } of await this.sessions.list(cwd)) {
+        if (this.shuttingDown) return;
+        try { await this.sessions.importTitle(id, cwd); }
+        catch { console.warn('[title] migration failed', id); }
+      }
+      this.changed(cwd);
     }
-    if (!done) await this.sessions.appendTitle(id, cwd, t);
-    this.changed(normalizeDir(cwd));
   }
 
   viewed(id: string, cwd: string): void {
@@ -5864,7 +5873,6 @@ export class Manager {
     this.promptStore?.delete(id);
     this.decisionStore?.delete(id);
     this.translationStore?.delete(id);
-    this.autoTitle.forget(id);
     abortSessionSecretWaiters(id);
     void this.delegateRecord?.deleteSession(id);
     this.store?.clearSessionState(id);
@@ -6361,6 +6369,7 @@ export class Manager {
   async shutdown(timeoutMs = 4000): Promise<void> {
     // 静默中止所有委派任务（保留磁盘上的 running 状态，下次启动时据此报告中断）
     this.shuttingDown = true;
+    this.autoTitle.stop();
     if (this.retryPollRegistered) {
       scheduler.unregister('claude.retryPoll');
       this.retryPollRegistered = false;

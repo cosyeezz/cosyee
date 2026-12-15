@@ -101,6 +101,7 @@ export interface CodexRunOptions extends BackendRunOptions {
   account?: CodexAccountRef;
   /** 直接作为新线程的 developerInstructions（不再套委派角色说明）；选中翻译用 */
   developerInstructions?: string;
+  images?: { mimeType: string; data: string }[];
 }
 
 export interface CodexCompactOptions extends BackendCompactOptions {
@@ -1399,7 +1400,10 @@ export class CodexPool {
     const startP = proc
       .request('turn/start', {
         threadId: tid,
-        input: [{ type: 'text', text: promptText, text_elements: [] }],
+        input: [
+          { type: 'text', text: promptText, text_elements: [] },
+          ...(o.images ?? []).map(({ data, mimeType }) => ({ type: 'image', url: 'data:' + mimeType + ';base64,' + data })),
+        ],
         cwd: o.cwd,
         approvalPolicy: 'never',
         sandboxPolicy,

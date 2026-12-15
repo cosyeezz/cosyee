@@ -28,8 +28,8 @@ export interface MentionedSkill {
 const MENTION_RE = /(?<![\w./\\:~@-])\/([A-Za-z0-9][A-Za-z0-9._:@+-]*)(?![A-Za-z0-9._:@+/-])/g;
 
 /** 消息里引用的名字（去重，按出现顺序）。以 / 开头的消息由 CLI 自己展开，返回空 */
-export function skillMentions(text: string): string[] {
-  if (text.trimStart().startsWith('/')) return [];
+export function skillMentions(text: string, includeLeading = false): string[] {
+  if (!includeLeading && text.trimStart().startsWith('/')) return [];
   const out = new Set<string>();
   for (const m of text.matchAll(MENTION_RE)) out.add(m[1]!.replace(/[.:]+$/, '')); // 句末的英文句号 / 冒号
   return [...out];

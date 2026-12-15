@@ -7,7 +7,7 @@ import { NoTranslateAccountError, pickAccount, type TextRouteStep, type Translat
 import { translateSystemPromptHot, translateUserMessage } from './prompt.js';
 
 export interface CodexTranslateBackend {
-  run(o: BackendRunOptions & { developerInstructions?: string }): Promise<BackendResult>;
+  run(o: BackendRunOptions & { developerInstructions?: string; images?: TranslateRun['images'] }): Promise<BackendResult>;
   prewarm?(cwd: string, accountId?: string): void;
   hold?(cwd: string): () => void;
   forgetSession?(accountId: string, sessionId: string): void;
@@ -43,7 +43,6 @@ export function createCodexRunner(deps: CodexTranslateDeps, route: TextRouteStep
   }, `${accountId}:${++runnerSequence}`);
 
   const run = async (r: TranslateRun): Promise<TranslateRunResult> => {
-    if (r.images?.length) throw new Error('该模型路线不支持图片');
     if (r.signal.aborted) throw new Error('已取消');
     let sid: string | undefined;
     let acc: string = accountId;
@@ -54,6 +53,7 @@ export function createCodexRunner(deps: CodexTranslateDeps, route: TextRouteStep
         cwd,
         prompt: opts?.rawMessage ? r.text : translateUserMessage(r.lang, r.text),
         routeAccountId: accountId,
+        images: r.images,
         developerInstructions: opts?.systemPrompt ?? translateSystemPromptHot(),
         defaults: { model: route.model, effort: opts?.effort ?? route.effort ?? 'low' },
         signal: r.signal,

@@ -1,11 +1,11 @@
 - 状态点 → status-dots.md
-- 打开会话、历史加载、摘要扫描、WS 心跳、Markdown 共用解析 → stream-load.md
-- 历史分页、子代理计数 → history-paging.md
-- /activity 汇总、SessionDock 末尾活动区（会话往来/子代理/技能/MCP/纪要） → activity.md
-- 系统提示词 → system-prompt.md
-- 选中翻译、确认卡划词、待命进程预热 → translate.md
-- 辅助模型统一配置、自动标题生成、候选路线组件、失败轮询 → auxiliary-models.md
-- 接续会话、回收站与幽灵会话清理 → origin-nest.md
-- 闲置预压缩看门狗 → idle-compact.md
-- 输入框草稿 → composer-draft.md
-- 主会话引擎、续接分支 → main-engine.md
+- 加载/扫描/心跳 → stream-load.md
+- 分页/计数 → history-paging.md
+- 活动区 → activity.md
+- 提示词 → system-prompt.md
+- 翻译/预热 → translate.md
+- 辅助模型/首条标题三态 → auxiliary-models.md
+- 接续/回收站 → origin-nest.md
+- 预压缩 → idle-compact.md
+- 草稿 → composer-draft.md
+- 引擎/分支 → main-engine.md

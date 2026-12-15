@@ -9,6 +9,9 @@ paths:
   - server/src/translate/engine.ts
   - server/src/translate/auxiliaryText.ts
   - server/src/claude/autotitle.ts
+  - server/src/claude/titleStore.ts
+  - server/src/sessions.ts
+  - server/src/claude/manager.ts
   - server/src/claude/bin.ts
   - server/src/delegate/kirocliAcp.ts
   - server/src/engine/agy/index.ts
@@ -33,7 +36,9 @@ paths:
   - 子代理（`delegate/jobs.ts` + `fallbackRoute`）、翻译（`translate/engine.ts`）与通用单轮辅助文本生成（`translate/auxiliaryText.ts` `runAuxiliaryText`）均按配置顺序从首候选依次尝试：同候选内支持按 `exclude` 切换可用账号，整组账号或启动/调用失败后自动切换到下一个候选，每个候选最多试一次。
 - **宿主标题生成与原生标题关闭**：
   - `AutoTitle`（`server/src/claude/autotitle.ts`）不再调用 `generate_session_title`，改由宿主通过 `runAuxiliaryText` 按 `auxiliary.title.route` 候选链调用全部 7 类后端生成标题（`acpRunner.ts` 提供无工具 `purpose: 'title'` 独立池 `acpTitle`，用量记入 `layer: 'internal'` / `agent: 'title'`），未配置路线时零开销跳过且不消耗尝试次数。
-  - 生成结果经 `cleanSessionTitle` 剥离 `<think>`、前缀、包裹引号与多余标点，写前二次校验 `hasTitle` 防覆盖用户手动改名；在线会话通过 `rename_session`（Claude 与 `agy` / `codex` / `pi` 四个主会话引擎均已支持，kit 引擎调用 `TranscriptStore.title` 写 `custom-title`）落盘，离线回退 `sessions.appendTitle`。
+  - 首次发送时由 Manager 捕获原文，保留 Emoji、Skill 名称、描述和参数，读取受管粘贴图及上传文本。标题路线只接收数据，禁用工具，图片交给支持视觉的候选，不用助手回复或后续消息补充。多行回答、工具标记、超长输出判无效。
+  - TitleStore 在 session-titles.sqlite 按工作区与会话 ID 记录 pending、generated、manual。列表与改名以此为准。生成仅可更新 pending，手动修改优先。完成即清除暂存原文。在线 rename_session，离线 appendTitle，串行同步失败只重试同步。
+  - 后台分批扫描历史完整文件，保留有效的未知来源标题，跳过回收站，缺失或明显异常的标题进入退避队列。排查先看 [title] 日志和 titles 表的 state、sync、attempts、due，勿只查 JSONL 首尾。
   - 原生标题关闭：`claudeEnv` 注入 `CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1` 并移除 `generate_session_title` 请求；`kirocliAccountEnv` 注入 `KIRO_DISABLE_SESSION_TITLE_LLM=1`。
 
 ## 踩坑

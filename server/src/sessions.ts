@@ -13,8 +13,10 @@ import type { DelegateUsageRecord } from './delegate/record.js';
 import { cosyeeHome, encodeCwdCandidates, isSafeId, isSessionUuid, projectsDir } from './paths.js';
 import type { DotState } from './state.js';
 import {
-  DetailScan, HistoryFilter, LineSplitter, type HistoryPageMeta, type HistoryRange, type Json, type ParsedHistory, type Scan, hasTalkInEntry, mergeScans, newScan, parseLine, pickLastActive, pickTitle, scanLines, sliceHistoryPage, splitLines,
+  DetailScan, HistoryFilter, LineSplitter, type HistoryPageMeta, type HistoryRange, type Json, type ParsedHistory, type Scan, hasTalkInEntry, mergeScans, newScan, parseLine, realUserText, pickLastActive, pickTitle, scanLines, sliceHistoryPage, splitLines,
 } from './transcript.js';
+import { TitleStore } from './claude/titleStore.js';
+import { invalidTitle } from './claude/autotitle.js';
 import { HttpError } from './workspaces.js';
 
 const WINDOW = 64 * 1024;
@@ -412,6 +414,58 @@ function sha1Hex(buf: Buffer): string {
 }
 
 export class Sessions {
+  readonly titles: TitleStore;
+
+  titleVisible(id: string) {
+    return !this.flags?.isDeleted(id) && !this.flags?.hiddenOf?.(id);
+  }
+
+  // One streaming pass per legacy session. Never infer an absent title from
+  // just the two summary windows, and never overwrite a concurrent rename.
+  async importTitle(id: string, cwd: string) {
+    if (!this.titleVisible(id) || this.titles.lookup(id, cwd) !== undefined) return;
+    const loc = await this.locate(id, cwd);
+    if (!loc) return;
+    const stream = fs.createReadStream(loc.file, { encoding: 'utf8' });
+    const lines = readline.createInterface({ input: stream, crlfDelay: Infinity });
+    let prompt = '';
+    let manual = '';
+    let generated = '';
+    try {
+      for await (const line of lines) {
+        if (prompt && !/custom-title|agent-name|ai-title/.test(line)) continue;
+        const entry = parseLine(line);
+        if (!entry) continue;
+        if (!prompt) {
+          const text = realUserText(entry)?.text;
+          if (text && !/^(?:<delegate-notification>|⟦会话间消息｜|【自动重试】)/.test(text)) prompt = text;
+        }
+        const title = entry.type === 'custom-title' ? entry.customTitle :
+          entry.type === 'agent-name' ? entry.agentName : entry.type === 'ai-title' ? entry.aiTitle : '';
+        if (typeof title !== 'string' || !title.trim()) continue;
+        if (entry.type === 'ai-title' || entry.source === 'auto') {
+          if (!invalidTitle(title)) generated = title;
+        } else if (entry.source === 'manual' || !/^(?:<[｜|]*DSML|<tool_call>|(?:是的|好的|当然)[，。].{32,})/i.test(title)) {
+          manual = title;
+        }
+      }
+    } finally {
+      lines.close();
+      stream.destroy();
+    }
+    if (!this.titleVisible(id)) return;
+    if (manual || generated || prompt) {
+      this.titles.seed(id, cwd, prompt, manual ? 'manual' : generated ? 'generated' : 'pending', manual || generated);
+    }
+  }
+
+  private withTitle(scan: Scan, id: string, cwd: string): Scan {
+    const title = this.titles.lookup(id, cwd);
+    if (title === undefined) return scan;
+    return { ...scan, userTitle: title || undefined, customTitle: title || undefined,
+      agentName: undefined, aiTitle: undefined };
+  }
+
   // 引擎只有文件路径，不持有 Sessions；弱引用避免缓存实例被全局注册表保活。
   private static readonly instances = new Set<WeakRef<Sessions>>();
 
@@ -445,8 +499,9 @@ export class Sessions {
     private readonly dots: DotState,
     private flags: SessionFlags | null = null,
     private readonly scanCacheFile: string | null = null,
-    opts?: { pagedHistoryCacheMaxBytes?: number },
+    opts?: { pagedHistoryCacheMaxBytes?: number; titleFile?: string },
   ) {
+    this.titles = new TitleStore(opts?.titleFile);
     Sessions.instances.add(new WeakRef(this));
     this.pagedHistoryCacheMaxBytes = opts?.pagedHistoryCacheMaxBytes ?? PAGED_HISTORY_CACHE_MAX_BYTES;
   }
@@ -720,7 +775,7 @@ export class Sessions {
   private async summarize(id: string, cwd: string, file: string): Promise<SessionSummary | null> {
     try {
       const st = await fs.promises.stat(file);
-      const scan = await this.scanFile(file, st);
+      const scan = this.withTitle(await this.scanFile(file, st), id, cwd);
       if (!scan.hasMessages) return null;
       return {
         id,
@@ -750,7 +805,7 @@ export class Sessions {
     try {
       const loc = await this.locate(id, cwd);
       if (!loc) return null;
-      return await this.scanFile(loc.file, await fs.promises.stat(loc.file));
+      return this.withTitle(await this.scanFile(loc.file, await fs.promises.stat(loc.file)), id, cwd);
     } catch {
       return null;
     }
@@ -759,6 +814,8 @@ export class Sessions {
   /** 同步取已缓存扫描里的会话标题（跨机协同填 origin.title 用）；未命中返回空串 */
   cachedTitle(id: string): string {
     if (!id) return '';
+    const title = this.titles.lookup(id);
+    if (title !== undefined) return title;
     const suffix = `${id}.jsonl`;
     for (const [file, entry] of this.cache) {
       if (file.endsWith(suffix)) {
@@ -1638,7 +1695,9 @@ export class Sessions {
 
     await new Promise<void>((resolve, reject) => out.end((e?: Error | null) => (e ? reject(e) : resolve())));
     await fs.promises.rename(tmpFile, outFile);
-    await this.appendTitle(newId, cwd, forkTitle(scan ? pickTitle(scan, id) : id));
+    const forkName = forkTitle(scan ? pickTitle(scan, id) : id);
+    await this.appendTitle(newId, cwd, forkName);
+    this.titles.seed(newId, cwd, '', 'generated', forkName);
     return { sessionId: newId };
   }
 

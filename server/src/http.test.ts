@@ -158,7 +158,7 @@ describe('REST', () => {
     expect(await res.json()).toMatchObject([
       { id: 'claude', caps: { rewind: 'native' } },
       { id: 'agy', caps: { rewind: false, compact: 'host' }, models: expect.arrayContaining([expect.objectContaining({ id: expect.any(String) })]) },
-      { id: 'codex', caps: { compact: 'host', controlRequests: ['get_context_usage'] }, models: [{ id: 'fake-codex' }] },
+      { id: 'codex', caps: { compact: 'host', controlRequests: ['get_context_usage', 'rename_session'] }, models: [{ id: 'fake-codex' }] },
       { id: 'pi', caps: { rewind: 'fork' } },
     ]);
   });

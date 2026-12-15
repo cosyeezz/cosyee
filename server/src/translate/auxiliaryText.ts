@@ -22,6 +22,7 @@ export interface AuxiliaryTextRequest {
   route: SubagentRoute;
   systemPrompt: string;
   userMessage: string;
+  images?: { mimeType: string; data: string }[];
   timeoutMs?: number;
   signal?: AbortSignal;
   /** 校验并清洗模型输出；返回 null 视为该次生成无效，继续尝试下一候选 */
@@ -82,6 +83,7 @@ export async function runAuxiliaryText(deps: AuxiliaryTextDeps, req: AuxiliaryTe
         const res = await runner.run({
           lang: 'zh',
           text: req.userMessage,
+          images: req.images,
           signal: ac.signal,
           onDelta: () => {},
           ...(req.onUsage
