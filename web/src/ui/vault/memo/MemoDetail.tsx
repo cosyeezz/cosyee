@@ -166,24 +166,6 @@ export function MemoDetailBody({
   const isLogin = item.types.includes('login');
   const raw = item.params['login.url'];
   const url = (Array.isArray(raw) ? raw : [raw]).find((v): v is string => typeof v === 'string' && isUrlLike(v));
-  const rawProfile = item.params['login.profile'];
-  const boundProfile = typeof rawProfile === 'string' ? rawProfile.trim() : '';
-  const host = itemHost(item).toLowerCase();
-  const username = typeof item.params['login.username'] === 'string' ? item.params['login.username'].trim() : '';
-  const keepItem = isLogin
-    ? (keepLoginItems.find((k) => k.vaultItemId === item.id) ??
-      (boundProfile && host
-        ? keepLoginItems.find(
-            (k) =>
-              k.source !== 'social' &&
-              k.profile === boundProfile &&
-              k.expectHost.replace(/^www\./, '').toLowerCase() === host &&
-              (!username || !k.account || k.account.toLowerCase() === username.toLowerCase()),
-          )
-        : undefined))
-    : undefined;
-  const targetProfile = boundProfile || keepItem?.profile || undefined;
-  const labelOfProfile = (id?: string | null) => (profileLabel ? profileLabel(id) : id?.trim() || '默认身份');
   const openGroupEdit = () => {
     const firstUrl = (Array.isArray(raw) ? raw : [raw]).find((v): v is string => typeof v === 'string' && v.trim().length > 0)?.trim() ?? '';
     setGroupEdit({ title: item.title || '', url: firstUrl });
@@ -265,14 +247,14 @@ export function MemoDetailBody({
         </div>
         {!isLogin && (
           <div className="vh-dhead__actions">
-            {url && (
+            {!isLogin && url && (
               <Button
                 size="sm"
                 variant="neutral"
-                title={targetProfile ? `在「${labelOfProfile(targetProfile)}」身份中打开网站` : '在内置浏览器中打开网站'}
+                title="在内置浏览器中打开网站"
                 onClick={e => {
                   onUsed();
-                  openInBrowserPanel(e, url, targetProfile);
+                  openInBrowserPanel(e, url);
                 }}
               >
                 <Icon name="open-external" size={14} />打开网站
@@ -374,13 +356,13 @@ export function MemoDetailBody({
                 )
                 ) : r.key === 'login.profile' ? (
                   <span className="cz-vault-field__text" title={r.text ?? ''}>
-                    {labelOfProfile(r.text)}
+                    {r.text ? profileLabel?.(r.text) || r.text : '未绑定'}
                   </span>
                 ) : (
                   <>
                     <span className="cz-vault-field__text" title={r.text ?? ''}>
-                      {r.text && isUrlLike(r.text) ? (
-                        <a className="vh-link" href={r.text} target="_blank" rel="noreferrer" onClick={(e) => openInBrowserPanel(e, r.text ?? '', targetProfile)}>
+                      {!isLogin && r.text && isUrlLike(r.text) ? (
+                        <a className="vh-link" href={r.text} target="_blank" rel="noreferrer" onClick={(e) => openInBrowserPanel(e, r.text ?? '')}>
                           {r.text}
                         </a>
                       ) : (

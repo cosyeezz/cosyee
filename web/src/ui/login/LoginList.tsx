@@ -1,25 +1,14 @@
-import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { KeepLoginGroup, KeepLoginItem } from '@cosyee/shared';
-import { IconButton, SegmentedControl, StatusDot, TextField } from '../kit';
+import { api } from '../../core/api';
+import { Button, Dialog, IconButton, Select, StatusDot, TextField } from '../kit';
 import { Icon } from '../icons/Icon';
 import { ConfirmActionButton } from '../sidebar/ActionButtons';
 import { LoginTabsPopover } from './LoginTabsPopover';
-import { formatUntil } from '../tasks/taskFormat';
-import { errText } from './loginClient';
-import {
-  bucketRows, displayName, expiresAt, filterLogins, type Group, leftText, leftTone, listSub, loginStatus, mergeGroups,
-  SOCIAL_TILE,
-} from './loginFormat';
+import { defaultClient, errText } from './loginClient';
+import { bucketRows, filters, type Group, loginStatus } from './loginFormat';
 import type { useLoginData } from './useLoginData';
-
-export function SiteTile({ item, size = 'md' }: { item: KeepLoginItem; size?: 'md' | 'lg' }) {
-  const tile = item.platform ? SOCIAL_TILE[item.platform] : null;
-  return (
-    <span className={`vh-tile vh-tile--${size}`} style={{ '--hue': tile?.hue ?? 230 } as CSSProperties} aria-hidden="true">
-      {tile?.mark ?? displayName(item).slice(0, 1).toUpperCase()}
-    </span>
-  );
-}
+import { RuleButton } from './RuleButton';
 
 /** 分组名校验：1–20 字、不与其他组（含「其他」）重名；通过返回 null */
 export function groupNameError(groups: readonly KeepLoginGroup[], raw: string, exceptId?: string): string | null {
@@ -63,8 +52,34 @@ export function GroupNameField({ initial = '', label, onSubmit, onCancel }: {
   );
 }
 
+interface MigrationReport {
+  total: number; imported: number; skipped: number; merged: number;
+  pending: { sourceId: string; siteId: string; profile: string; reason: string }[];
+}
+
+function MigrationSummary() {
+  const [report, setReport] = useState<MigrationReport | null>(null);
+  const [opened, setOpened] = useState(false);
+  const [error, setError] = useState('');
+  useEffect(() => {
+    let active = true;
+    void api.keepLoginMigration().then(({ report }) => {
+      if (active && report && Array.isArray(report.pending)) setReport(report as unknown as MigrationReport);
+    }, () => { if (active) setError('无法读取迁移报告'); });
+    return () => { active = false; };
+  }, []);
+  if (error) return <span role="alert">{error}</span>;
+  if (!report?.total) return null;
+  return <>
+    <Button size="sm" variant="ghost" onClick={() => setOpened(true)}>迁移待确认 {report.pending.length}</Button>
+    {opened && <Dialog scrimClassName="cz-login-dialog-scrim" size="md" dismiss="form" title="旧登录态迁移" onClose={() => setOpened(false)}>
+      <p>来源 {report.total} · 导入 {report.imported} · 合并 {report.merged} · 跳过 {report.skipped}</p>
+      {report.pending.map((p, i) => <p key={i}>{p.sourceId} · {p.siteId} · {p.profile || '未绑定'} · {p.reason}</p>)}
+    </Dialog>}
+  </>;
+}
+
 const NEW_EDIT = '__new__';
-const filters = { all: '全部', ok: '正常', bad: '需处理', paused: '暂停' };
 const OPEN_KEY = 'cz-login-groups-open';
 
 function readOpen(): string[] {
@@ -76,8 +91,7 @@ function readOpen(): string[] {
 
 export function LoginList({ data, closeDrawer }: { data: ReturnType<typeof useLoginData>; closeDrawer: () => void }) {
   const { rows: allRows, now, selected, setSelId, siteGroups, saveGroups } = data;
-  const [query, setQuery] = useState('');
-  const [filter, setFilter] = useState<keyof typeof filters>('all');
+  const { query, setQuery, filter, setFilter, counts, visible: matches } = data;
   const [open, setOpen] = useState(readOpen);
   // 选中项所在组被折叠时临时展开（不写回本机记录）
   const [peek, setPeek] = useState<string | null>(null);
@@ -85,8 +99,7 @@ export function LoginList({ data, closeDrawer }: { data: ReturnType<typeof useLo
   const [err, setErr] = useState('');
   const current = useRef<HTMLDivElement>(null);
 
-  const { counts, matches } = filterLogins(data.visible, now, query, filter);
-  const rows = matches.length === data.visible.length ? allRows : mergeGroups(matches, now, data.profileLabel);
+  const rows = allRows;
   const searching = !!query.trim() || filter !== 'all';
   const buckets = bucketRows(rows, siteGroups).filter(b => b.rows.length > 0 || (!searching && !b.virtual));
   const selGroup = buckets.find(b => b.rows.some(r => r.items.some(i => i.id === selected?.id)))?.id ?? null;
@@ -109,32 +122,27 @@ export function LoginList({ data, closeDrawer }: { data: ReturnType<typeof useLo
   }, [open]);
   const save = (next: KeepLoginGroup[]) => { setErr(''); return saveGroups(next); };
 
-  const renderRow = ({ key, items, lead }: Group) => {
-    const active = items.some(i => i.id === selected?.id);
-    const it = active && selected ? selected : lead;
-    const title = displayName(it);
-    const sub = listSub(it, now, ts => formatUntil(ts, now).replace('即将运行', '马上'));
-    return (
-      <li key={key}>
-        <div ref={active ? current : undefined}
-          className={`vh-row vh-login-row${active ? ' is-sel' : ''}${it.enabled ? '' : ' is-off'}`}>
+  const renderRow = ({ key, items, lead }: Group) => (
+    <li key={key}>
+      <div className="cz-login-site">{lead.name || key} · {items.length}</div>
+      {items.map(it => {
+        const active = it.id === selected?.id;
+        const status = loginStatus(it, now);
+        const profile = it.profile ? data.profileLabel(it.profile) : it.logicalId ? '缺少本机身份' : '未绑定';
+        return <div key={it.id} ref={active ? current : undefined} className={'vh-row vh-login-row' + (active ? ' is-sel' : '')}>
           <button type="button" className="vh-login-main" aria-current={active || undefined}
             onClick={() => { setSelId(it.id); closeDrawer(); }}>
-            <SiteTile item={it} />
+            <StatusDot tone={status.tone} />
             <span className="vh-row__main">
-              <span className="vh-row__title">
-                <bdi className="vh-ellip" title={title}>{title}</bdi>
-                {expiresAt(it) != null && leftText(it, now) !== '—' && (
-                  <span className={`vh-row__meta is-${leftTone(it, now)}`}>{leftText(it, now)}</span>
-                )}
-              </span>
-              <span className="vh-row__sub vh-row__sub--2" title={sub}>{sub}</span>
+              <span className="vh-row__title"><bdi className="vh-ellip">{it.account}</bdi></span>
+              <span className="vh-row__sub vh-row__sub--2" title={it.reason}>{status.label} · {it.reason} · {profile}</span>
             </span>
           </button>
-        </div>
-      </li>
-    );
-  };
+          <RuleButton item={it} client={data.client} load={data.load} />
+        </div>;
+      })}
+    </li>
+  );
 
   return (
     <div className="vh-list__inner">
@@ -143,8 +151,8 @@ export function LoginList({ data, closeDrawer }: { data: ReturnType<typeof useLo
           <TextField size="sm" aria-label="搜索网站、账号" placeholder="搜索网站、账号" value={query} onChange={e => setQuery(e.target.value)} />
           <LoginTabsPopover />
         </div>
-        <SegmentedControl size="sm" className="vh-fill vh-login-filter" aria-label="按状态筛选" value={filter} onChange={setFilter}
-          items={(Object.keys(filters) as (keyof typeof filters)[]).map(value => ({
+        <Select size="sm" className="vh-fill vh-login-filter" aria-label="按状态筛选" value={filter} onValueChange={v => setFilter(v as keyof typeof filters)}
+          options={(Object.keys(filters) as (keyof typeof filters)[]).map(value => ({
             value, label: `${filters[value]} ${counts[value]}`,
           }))} />
       </div>
@@ -171,8 +179,8 @@ export function LoginList({ data, closeDrawer }: { data: ReturnType<typeof useLo
                       disabled={searching} title={searching ? '筛选时显示全部匹配的分组' : undefined} onClick={() => toggle(b.id)}>
                       <Icon name="chevron" size={12} open={shown} />
                       <span className="cz-lgroup__name">{b.name}</span>
-                      <span className="cz-lgroup__count">{b.rows.length}</span>
-                      {alert && !shown && <StatusDot tone={alert} title={alert === 'danger' ? '有站点需要处理' : '有站点快到期'} />}
+                      <span className="cz-lgroup__count">{b.rows.reduce((sum, row) => sum + row.items.length, 0)}</span>
+                      {alert && !shown && <StatusDot tone={alert} title={alert === 'danger' ? '有站点需要处理' : '有账号待确认'} />}
                     </button>
                   )}
                   {!b.virtual && editing !== b.id && (
@@ -215,7 +223,8 @@ export function LoginList({ data, closeDrawer }: { data: ReturnType<typeof useLo
         </div>
       </div>
       <div className="vh-list__foot">
-        <span>{matches.length} 条登录态</span>
+        <span>{matches.length} 个账号</span>
+        {data.client === defaultClient && <MigrationSummary />}
         <IconButton size="sm" variant="ghost" className="cz-lgroup__add" aria-label="新建分组" title="新建分组"
           disabled={siteGroups.length >= 30} onClick={() => { setEditing(NEW_EDIT); setErr(''); }}>
           <Icon name="folder-plus" size={13} />

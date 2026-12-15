@@ -19,11 +19,14 @@ export function useVaultPreview() {
     const original = window.fetch;
     const sessions = makeClient('list');
     const profiles = [
+      ...Array.from({ length: 6 }, (_, n) => ({ id: 'profile' + n, name: '测试身份 ' + (n + 1), running: false })),
       { id: 'default', name: '默认', running: true },
       { id: 'Work', name: '工作', running: true },
       { id: 'home', name: '家庭', running: false },
     ];
     let unlocked = query.get('scene') !== 'locked';
+    let reviewing = false;
+    const snapshot = { snapshotId: 'preview', deviceId: '演示设备', source: 'local', createdAt: new Date().toISOString() };
     let autoLock: VaultAutoLock = { value: 15, unit: 'minute' };
     let expiresAt = Date.now() + 900000;
     const theme = query.get('theme');
@@ -48,6 +51,19 @@ export function useVaultPreview() {
         return Response.json(profile);
       }
       if (path === '/api/vault/status') return Response.json(memoStatus);
+      if (path === '/api/vault/snapshots') {
+        const { action } = JSON.parse(String(init?.body ?? '{}'));
+        if (action === 'list') return Response.json({ snapshots: [snapshot] });
+        if (action === 'preview') return Response.json({
+          snapshot, integrityOk: true, previewToken: 'preview', previewExpiresAt: Date.now() + 60000,
+          counts: { snapshot: { accounts: 12, sites: 5, rules: 2 } }, missingExternalDeps: [],
+        });
+        if (action === 'restore') reviewing = true;
+        if (action === 'restore.rollback' || action === 'restore.complete') reviewing = false;
+        if (action === 'restore.remoteDiff') return Response.json({ diff: { localOnlyItems: 1, remoteOnlyItems: 2, modifiedItems: 3 } });
+        return Response.json({ modeLabel: '仅本地', config: { retention: { daily: 7, weekly: 4 } },
+          restoreSession: reviewing ? { phase: 'offline_review' } : undefined });
+      }
       if (path === '/api/vault/unlock/status') {
         return Response.json({ masterSet: true, unlocked, autoLock, expiresAt: unlocked ? expiresAt : undefined });
       }
@@ -69,22 +85,13 @@ export function useVaultPreview() {
         const route = path.split('?')[0].slice(base.length);
         if (!route) return Response.json(init?.method === 'POST' ? await sessions.upsert(body) : { items: await sessions.list() });
         if (route === '/check') return Response.json(await sessions.check(body.id));
-        if (route === '/login') return Response.json(await sessions.login(body.id));
-        if (route === '/delete') {
-          await sessions.remove(body.id);
-          return Response.json({ ok: true, removed: true });
-        }
-        return Response.json({ items: await sessions.candidates(decodeURIComponent(route.split('/')[1])) });
+        if (route === '/migration') return Response.json({ report: { total: 2, imported: 1, skipped: 0, merged: 0,
+          pending: [{ sourceId: 'demo', siteId: 'example.com', reason: '无法唯一关联' }] } });
+        if (route === '/action') return Response.json(await sessions.action(body.id, body.action, body.input));
+        if (route === '/groups') return Response.json({ groups: await sessions.groups() });
+        return new Response(null, { status: 404 });
       }
-      const history = path.match(/^\/api\/schedule\/internal\/([^/]+)\/history$/);
-      if (history) return Response.json({ history: await sessions.history(decodeURIComponent(history[1]).split(':').pop()!) });
-      if (path === '/api/mail/accounts') {
-        const ids = (await sessions.list()).flatMap(i => i.mailAccountId ? [i.mailAccountId] : []);
-        return Response.json(await Promise.all(ids.map(id => sessions.mailAccount(id))));
-      }
-      if (path.startsWith('/api/mail/accounts/') && init?.method === 'PUT') {
-        return Response.json(await sessions.mailUpdate(decodeURIComponent(path.split('/').pop()!), JSON.parse(String(init.body))));
-      }
+      if (path === '/api/mail/accounts') return Response.json([]);
       return original(input, init);
     };
     setOpen(true);

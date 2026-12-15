@@ -64,11 +64,13 @@ export function useMemoTab({ active, type: memoType, client, target, gate, onToa
   const [keepLoginItems, setKeepLoginItems] = useState<KeepLoginItem[]>([]);
   const browser = useBrowserProfiles(enabled && memoType === 'login');
 
+  const loginRequest = useRef(0);
   const refreshKeepLogin = useCallback(() => {
     if (!enabled || memoType !== 'login') return;
+    const request = ++loginRequest.current;
     api.keepLoginList().then(
-      (r) => setKeepLoginItems(r.items ?? []),
-      () => { /* 离线预览或测试环境静默降级 */ },
+      (r) => { if (request === loginRequest.current) setKeepLoginItems(r.items ?? []); },
+      () => { if (request === loginRequest.current) setKeepLoginItems([]); },
     );
   }, [enabled, memoType]);
 
@@ -77,10 +79,12 @@ export function useMemoTab({ active, type: memoType, client, target, gate, onToa
       setKeepLoginItems([]);
       return;
     }
+    setKeepLoginItems([]);
     refreshKeepLogin();
-    return socket.on((m) => {
+    const unsubscribe = socket.on((m) => {
       if (m.t === 'browser.login.changed' || m.t === 'browser.login') refreshKeepLogin();
     });
+    return () => { loginRequest.current++; unsubscribe(); };
   }, [enabled, memoType, generation, refreshKeepLogin]);
 
   const store = useVaultMemoStore({ client, type: memoType, enabled, generation });

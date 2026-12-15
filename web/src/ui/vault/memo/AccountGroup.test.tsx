@@ -28,12 +28,21 @@ vi.mock('../../browser/useBrowserProfiles', () => ({
 }));
 vi.mock('../../sidebar/authProfile', () => ({ startAccountAuth: vi.fn() }));
 
+const linked = m.rows.map(row => ({
+  id: row.id, vaultItemId: 'group', rowId: row.id, profile: row.profile, account: row.account,
+  url: new URL(row.url || 'https://example.org').href, status: row.id === 'a' ? 'out' : 'in',
+})) as import('@cosyee/shared').KeepLoginItem[];
+vi.mock('../../login/loginClient', () => ({
+  defaultClient: { action: async (id: string) => linked.find(i => i.id === id) },
+  errText: String,
+}));
+
 it('按别名显示、复制真实内容，并按条目选择网址与身份', async () => {
   const el = document.createElement('div');
   document.body.append(el);
   const root = createRoot(el);
   try {
-    await act(async () => root.render(<AccountGroup item={{} as VaultItemView} toast={vi.fn()} used={vi.fn()} />));
+    await act(async () => root.render(<AccountGroup item={{ id: 'group' } as VaultItemView} keepLoginItems={linked} toast={vi.fn()} used={vi.fn()} />));
     expect(el.textContent).toContain('a@example.org');
     expect(el.textContent).toContain('b@example.org');
     const click = async (name: string, index = 0) => {
@@ -77,32 +86,23 @@ it('按别名显示、复制真实内容，并按条目选择网址与身份', a
 it('按条目网址、账号、身份区分登录态，不借用分组下其他身份的结果', async () => {
   const el = document.createElement('div');
   const root = createRoot(el);
-  const base = { enabled: true, expectHost: 'example.org', vaultItemId: 'group', lastResult: 'logged_out' };
   const render = (items: unknown[]) => act(async () => root.render(
     <AccountGroup item={{ id: 'group' } as VaultItemView} toast={vi.fn()} used={vi.fn()}
       keepLoginItems={items as import('@cosyee/shared').KeepLoginItem[]} />));
   const labels = () => Array.from(el.querySelectorAll('.cz-group-status'), node => node.textContent);
   try {
-    const a = { ...base, profile: 'p1', account: 'A@example.org' };
-    const b = { ...base, profile: 'p2', expectHost: 'other.example.org', lastResult: 'ok' };
+    const [a, b] = linked;
     await render([b, a]);
-    expect(labels()).toEqual(['需登录 · a@example.org', '正常 · b@example.org']);
+    expect(labels()[0]).toContain('未登录 · a@example.org · p1');
+    expect(labels()[1]).toContain('已登录 · b@example.org · p2');
     await render([a, a, { ...b, account: 'someone' }]);
-    expect(labels()).toEqual(['未确认 · a@example.org', '未确认 · b@example.org']);
-    await render([{ ...a, lastResult: 'ok', expiryKind: 'cookie', cookieExpiresAt: Date.now() - 5000 }]);
-    expect(labels()[0]).toContain('已过期');
-    const row = m.rows[0];
-    const old = { ...row };
-    try {
-      row.profile = '';
-      const open = async () => act(async () => Array.from(el.querySelectorAll('button')).find(b => b.textContent === '访问页面')!.click());
-      await open();
-      expect(el.querySelectorAll('[role=alert]')).toHaveLength(1);
-      expect(el.querySelector('[role=alert]')?.textContent).toBe('请选择浏览器身份');
-      await act(async () => Array.from(el.querySelectorAll('button')).find(b => b.textContent === '取消')!.click());
-      row.url = 'https://';
-      await open();
-      expect(el.querySelectorAll('[role=alert]')).toHaveLength(2);
-    } finally { Object.assign(row, old); }
+    expect(labels().every(label => label?.includes('尚未关联'))).toBe(true);
+    await render([{ ...a, status: 'in', cookieExpiresAt: Date.now() - 5000 }]);
+    expect(labels()[0]).toContain('已登录');
+    expect(labels()[0]).not.toContain('过期');
+    m.open.mockClear();
+    await render([]);
+    await act(async () => Array.from(el.querySelectorAll('button')).find(b => b.textContent === '访问页面')!.click());
+    expect(m.open).not.toHaveBeenCalled();
   } finally { await act(async () => root.unmount()); }
 });

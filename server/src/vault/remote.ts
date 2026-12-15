@@ -22,7 +22,9 @@ import {
   type VaultItemsPlaintext,
   type VaultTypesPlaintext,
 } from './crypto.js';
+import type { VaultRestoreRemoteDiff } from '../../../shared/src/snapshot.js';
 import type { VaultDb } from './db.js';
+import { isInternalVaultItemId } from './loginSites.js';
 import { canonicalJson, type VaultWireItem, type VaultWireTag, type VaultWireType } from './merge.js';
 import { DEFAULT_VAULT_SHARDS, parseShardFileName, shardFileName } from './types.js';
 
@@ -200,6 +202,72 @@ export class VaultRemote {
       }
     }
     return { exists: true, isPublic: false, fullName, hasData: false };
+  }
+
+  /**
+   * 只读预览本地与远端条目分片差异（用于灾难恢复离线复核阶段，绝不修改本地库或远端仓库）。
+   * 远端仓库不存在时返回空差异。
+   */
+  async previewItemsDiff(db: VaultDb, key: Buffer, login: string): Promise<VaultRestoreRemoteDiff> {
+    const checkedAt = this.nowFn().toISOString();
+    const fullName = `${login}/${VAULT_REPO_NAME}`;
+    const repo = await this.gh.getRepo(fullName);
+    if (!repo) {
+      return { localOnlyItems: 0, remoteOnlyItems: 0, modifiedItems: 0, checkedAt };
+    }
+    if (!repo.private) {
+      throw new Error('远端仓库 cosyee-vault 是公开仓库，已中止同步以防泄露');
+    }
+
+    const remoteById = new Map<string, VaultWireItem>();
+    const listing = await this.gh.listContents(fullName);
+    for (const entry of listing ?? []) {
+      if (entry.type !== 'file' || !entry.name.endsWith('.json') || entry.name === MANIFEST_FILE_PATH) continue;
+      const base = entry.name.slice(0, -'.json'.length);
+      if (parseShardFileName(base) === null) continue;
+      const rf = await this.gh.getContents(fullName, entry.path);
+      if (!rf) continue;
+      const plain = decryptRemoteEnvelope(key, base, rf.content) as VaultItemsPlaintext;
+      if (plain.schema !== 2 || !Array.isArray(plain.items)) continue;
+      for (const item of plain.items) {
+        if (!item || typeof item.id !== 'string') continue;
+        if (isInternalVaultItemId(item.id) || item.mergedInto || item.del) continue;
+        remoteById.set(item.id, item);
+      }
+    }
+
+    const localById = new Map<string, VaultWireItem>();
+    for (const s of db.nonEmptyShards()) {
+      for (const item of db.exportShardItems(s)) {
+        if (isInternalVaultItemId(item.id) || item.mergedInto || item.del) continue;
+        localById.set(item.id, item);
+      }
+    }
+
+    let localOnlyItems = 0;
+    let remoteOnlyItems = 0;
+    let modifiedItems = 0;
+
+    const withoutUsage = (item: VaultWireItem): Omit<VaultWireItem, 'c'> => {
+      const { c: _c, ...rest } = item;
+      return rest;
+    };
+
+    for (const [id, localItem] of localById) {
+      const remoteItem = remoteById.get(id);
+      if (!remoteItem) {
+        localOnlyItems++;
+      } else if (canonicalJson(withoutUsage(localItem)) !== canonicalJson(withoutUsage(remoteItem))) {
+        modifiedItems++;
+      }
+    }
+    for (const id of remoteById.keys()) {
+      if (!localById.has(id)) {
+        remoteOnlyItems++;
+      }
+    }
+
+    return { localOnlyItems, remoteOnlyItems, modifiedItems, checkedAt };
   }
 
   /** 确保私有仓库存在（公开则报错中止，不存在则重建私有仓库） */

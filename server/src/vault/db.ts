@@ -31,6 +31,15 @@ import {
   sanitizeAccountUiValue,
   type AccountRowUiView,
 } from './accountGroup.js';
+import {
+  INTERNAL_TYPE_KEY,
+  LOGIN_BIND_UI_PREFIX,
+  LOGIN_LOCAL_KEY,
+  isInternalVaultItem,
+  isInternalVaultItemId,
+  normalizeSiteId,
+  pickFirstHttpUrl,
+} from './loginSites.js';
 import { computeNaturalKeyHmac, decryptDbBody, encryptDbBody } from './crypto.js';
 import { isSealedValue, sealFieldValue, unsealFieldValue } from './fieldcrypt.js';
 import { HlcClock, hlcMs, maxHlc } from './hlc.js';
@@ -205,6 +214,8 @@ export interface VaultPutItemOptions {
   initialRev?: number;
   /** 仅更新使用统计等辅助字段时保持 rev 不变（避免破坏 2FA 乐观锁 version） */
   keepRev?: boolean;
+  /** 仅限内部子系统（如 loginStore）使用：允许读写受保护内部条目及登录绑定字段 */
+  internal?: boolean;
 }
 
 export interface VaultItemFilter {
@@ -214,6 +225,8 @@ export interface VaultItemFilter {
   tag?: string;
   q?: string;
   includeDeleted?: boolean;
+  /** 仅限内部子系统使用：是否包含受保护内部条目 */
+  includeInternal?: boolean;
 }
 
 export interface VaultTagPatch {
@@ -511,8 +524,8 @@ export class VaultDb {
   private readonly key: Buffer;
   private readonly nowFn: () => Date;
   private readonly dbPath: string;
-  readonly clock: HlcClock;
-  readonly deviceId: string;
+  clock: HlcClock;
+  deviceId: string;
 
   private shards = DEFAULT_VAULT_SHARDS;
   private readonly typesCache = new Map<string, TypeInternal>();
@@ -643,13 +656,21 @@ export class VaultDb {
     return this.nowFn().toISOString();
   }
 
+  private txDepth = 0;
+
   private tx<T>(fn: () => T): T {
+    if (this.txDepth > 0) {
+      return fn();
+    }
     this.db.exec('BEGIN IMMEDIATE');
+    this.txDepth++;
     try {
       const res = fn();
       this.db.exec('COMMIT');
+      this.txDepth--;
       return res;
     } catch (e) {
+      this.txDepth--;
       try {
         this.db.exec('ROLLBACK');
       } catch {
@@ -657,6 +678,107 @@ export class VaultDb {
       }
       throw e;
     }
+  }
+
+  /** 在单个 SQLite 事务内执行多步写操作；失败时回滚并重载内存缓存，保证内存与磁盘一致 */
+  runInTransaction<T>(fn: () => T): T {
+    if (this.txDepth > 0) {
+      return fn();
+    }
+    this.db.exec('BEGIN IMMEDIATE');
+    this.txDepth++;
+    try {
+      const res = fn();
+      this.db.exec('COMMIT');
+      this.txDepth--;
+      return res;
+    } catch (e) {
+      this.txDepth--;
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        // 忽略回滚失败
+      }
+      this.loadAllIntoCache();
+      throw e;
+    }
+  }
+
+  /** 将当前数据库以 VACUUM INTO 生成独立一致性备份文件 */
+  backupTo(targetPath: string): void {
+    fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+    if (fs.existsSync(targetPath)) {
+      fs.rmSync(targetPath, { force: true });
+    }
+    const escaped = targetPath.replace(/'/g, "''");
+    this.db.exec(`VACUUM INTO '${escaped}'`);
+  }
+
+  /** 重建同步游标（快照恢复后清除旧远端 SHA 与 dirty 状态，避免整库恢复自动覆盖远端） */
+  clearSyncCursors(): void {
+    this.tx(() => {
+      this.db.prepare('UPDATE sync_files SET remote_sha = NULL, dirty = 0, last_error = NULL, fail_since = NULL').run();
+      this.db.prepare('UPDATE vault_blobs SET remote_sha = NULL, dirty = 0, remote_gone = 0').run();
+    });
+  }
+
+  /** 恢复后保留目标设备自身身份（不继承快照来源设备 ID） */
+  overrideDeviceId(targetDeviceId: string): void {
+    if (!targetDeviceId || targetDeviceId === this.deviceId) return;
+    this.deviceId = targetDeviceId;
+    this.setMeta('device_id', targetDeviceId);
+    const hlcHigh = this.getMeta('hlc_high');
+    this.clock = new HlcClock(this.deviceId, {
+      initial: hlcHigh,
+      now: () => this.nowFn().getTime(),
+    });
+  }
+
+  /** 为选定条目推进 HLC 与修订号并标记分片脏（用于离线复核 promote_selected） */
+  promoteItemRevision(id: string): { promoted: boolean; shard: number } {
+    const existing = this.itemsCache.get(id);
+    if (!existing || existing.mergedInto || isItemDeleted(existing)) {
+      return { promoted: false, shard: existing?.shard ?? 0 };
+    }
+    const h = this.clock.tick();
+    const nextRec: ItemInternal = structuredClone(existing);
+    const bump = <T,>(m: Record<string, FieldEntry<T>>) => {
+      for (const k of Object.keys(m)) {
+        if (m[k]) m[k] = [m[k]![0], h];
+      }
+    };
+    bump(nextRec.f);
+    bump(nextRec.t);
+    bump(nextRec.g);
+    bump(nextRec.p);
+    if (nextRec.x) bump(nextRec.x);
+    if (nextRec.u) bump(nextRec.u);
+    nextRec.rev = existing.rev + 1;
+    nextRec.updated = h;
+    this.tx(() => {
+      this.persistItemTx(nextRec, structuredClone(existing));
+      this.markFileDirtyTx(shardFileName(nextRec.shard));
+    });
+    this.itemsCache.set(id, nextRec);
+    return { promoted: true, shard: nextRec.shard };
+  }
+
+  /** 失效所有本机身份映射与登录态检查结论（快照恢复或跨机切换后调用） */
+  invalidateAllLocalLoginData(): void {
+    this.tx(() => {
+      this.deleteMeta('login_profile_map');
+      this.deleteMeta('login_migration_state');
+      for (const rec of this.itemsCache.values()) {
+        if (!rec.l || !Object.prototype.hasOwnProperty.call(rec.l, LOGIN_LOCAL_KEY)) continue;
+        const nextRec = structuredClone(rec);
+        if (nextRec.l) {
+          delete nextRec.l[LOGIN_LOCAL_KEY];
+          if (Object.keys(nextRec.l).length === 0) delete nextRec.l;
+        }
+        this.persistItemTx(nextRec, null);
+        this.itemsCache.set(rec.id, nextRec);
+      }
+    });
   }
 
   private loadAllIntoCache(): void {
@@ -915,12 +1037,22 @@ export class VaultDb {
 
     const ui: Record<string, unknown> = {};
     if (rec.u) {
+      let profileMap: Record<string, string> | null = null;
       for (const [k, entry] of Object.entries(rec.u)) {
         if (entry && entry[0] !== undefined) {
           if (k.startsWith(PIN_UI_PREFIX)) {
             ui[k] = sanitizePinUiValue(entry[0]);
           } else if (k.startsWith(ACCOUNT_UI_PREFIX)) {
-            ui[k] = sanitizeAccountUiValue(entry[0]);
+            const sanitized = sanitizeAccountUiValue(entry[0]);
+            if (sanitized && typeof sanitized === 'object' && !Array.isArray(sanitized)) {
+              const row = sanitized as AccountRowUiView;
+              const lid = typeof row.logicalId === 'string' ? row.logicalId.trim() : '';
+              if (lid) {
+                if (!profileMap) profileMap = this.readLocalProfileMap();
+                row.profile = profileMap[lid] ?? '';
+              }
+            }
+            ui[k] = sanitized;
           } else {
             ui[k] = structuredClone(entry[0]);
           }
@@ -1453,6 +1585,7 @@ export class VaultDb {
 
     for (const rec of this.itemsCache.values()) {
       if (!filter.includeDeleted && (rec.mergedInto || isItemDeleted(rec))) continue;
+      if (!filter.includeInternal && isInternalVaultItem(rec)) continue;
       const view = this.toItemView(rec);
       if (filter.type && !view.types.includes(filter.type)) continue;
       if (filter.tag && !view.tags.includes(filter.tag)) continue;
@@ -1517,9 +1650,10 @@ export class VaultDb {
     return cached.text.includes(qLower);
   }
 
-  getItem(id: string, opts: { includeDeleted?: boolean } = {}): VaultItemView | null {
+  getItem(id: string, opts: { includeDeleted?: boolean; includeInternal?: boolean } = {}): VaultItemView | null {
     const rec = this.itemsCache.get(id);
     if (!rec) return null;
+    if (!opts.includeInternal && isInternalVaultItem(rec)) return null;
     if (!opts.includeDeleted && (rec.mergedInto || isItemDeleted(rec))) return null;
     return this.toItemView(rec);
   }
@@ -1618,6 +1752,103 @@ export class VaultDb {
     return best;
   }
 
+  private readLocalProfileMap(): Record<string, string> {
+    const raw = this.getMeta('login_profile_map');
+    if (!raw) return {};
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+      const out: Record<string, string> = {};
+      for (const [lid, prof] of Object.entries(parsed as Record<string, unknown>)) {
+        if (typeof lid === 'string' && lid.trim() && typeof prof === 'string' && prof.trim()) {
+          out[lid.trim()] = prof.trim();
+        }
+      }
+      return out;
+    } catch {
+      return {};
+    }
+  }
+
+  private writeLocalProfileMap(map: Record<string, string>): void {
+    const cleaned: Record<string, string> = {};
+    const seenProfiles = new Set<string>();
+    for (const [lid, prof] of Object.entries(map)) {
+      const l = lid.trim();
+      const p = prof.trim();
+      if (!l || !p) continue;
+      if (seenProfiles.has(p)) {
+        throw new VaultConflictError(null, '本机映射不能让两个逻辑身份指向同一个本机实例');
+      }
+      seenProfiles.add(p);
+      cleaned[l] = p;
+    }
+    this.setMeta('login_profile_map', JSON.stringify(cleaned));
+  }
+
+  private findLogicalIdForLocalProfile(map: Record<string, string>, profile: string): string | null {
+    for (const [lid, prof] of Object.entries(map)) {
+      if (prof === profile) return lid;
+    }
+    return null;
+  }
+
+  private extractAccountBindingKeys(rec: ItemInternal): Array<{ rowId: string; siteId: string; bindingKey: string }> {
+    if (rec.mergedInto || isItemDeleted(rec) || isInternalVaultItem(rec)) return [];
+    const groupUrl = pickFirstHttpUrl(rec.p['login.url']?.[0]);
+    const out: Array<{ rowId: string; siteId: string; bindingKey: string }> = [];
+    let hasAccountRow = false;
+    for (const [k, entry] of Object.entries(rec.u ?? {})) {
+      if (!k.startsWith(ACCOUNT_UI_PREFIX)) continue;
+      const rowId = k.slice(ACCOUNT_UI_PREFIX.length);
+      if (!rowId) continue;
+      const raw = entry?.[0];
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+      hasAccountRow = true;
+      const row = sanitizeAccountUiValue(raw) as AccountRowUiView;
+      const url = (row.url || '').trim() || groupUrl;
+      const siteId = normalizeSiteId(url);
+      const account = (row.account || '').trim();
+      const bindingKey = (row.logicalId || '').trim() || (row.profile || '').trim();
+      if (siteId && account && bindingKey) {
+        out.push({ rowId, siteId, bindingKey });
+      }
+    }
+    if (!hasAccountRow && rec.t.login?.[0] === 1) {
+      const siteId = normalizeSiteId(groupUrl);
+      const account = typeof rec.p['login.username']?.[0] === 'string' ? rec.p['login.username'][0].trim() : '';
+      const bindingKey = typeof rec.p['login.profile']?.[0] === 'string' ? rec.p['login.profile'][0].trim() : '';
+      if (siteId && account && bindingKey) {
+        out.push({ rowId: 'primary', siteId, bindingKey });
+      }
+    }
+    return out;
+  }
+
+  private assertAccountBindingsUnique(candidate: ItemInternal): void {
+    const candidateBindings = this.extractAccountBindingKeys(candidate);
+    if (candidateBindings.length === 0) return;
+
+    const seen = new Map<string, string>();
+    for (const b of candidateBindings) {
+      const composite = `${b.siteId}\0${b.bindingKey}`;
+      if (seen.has(composite)) {
+        throw new VaultConflictError(null, `同一网站（${b.siteId}）的同一浏览器身份只能绑定一个账号`);
+      }
+      seen.set(composite, `${candidate.id}:${b.rowId}`);
+    }
+
+    for (const other of this.itemsCache.values()) {
+      if (other.id === candidate.id) continue;
+      for (const b of this.extractAccountBindingKeys(other)) {
+        const composite = `${b.siteId}\0${b.bindingKey}`;
+        if (seen.has(composite)) {
+          throw new VaultConflictError(null, `同一网站（${b.siteId}）的同一浏览器身份已绑定到其他账号`);
+        }
+      }
+    }
+  }
+
   /** 计算指定条目下账号分组单行的当前 TOTP（不返回种子） */
   getAccountOtpCode(itemId: string, rowId: string, nowMs: number = this.nowFn().getTime()): VaultPinOtpCode | null {
     if (!isValidAccountRowId(rowId)) return null;
@@ -1653,7 +1884,7 @@ export class VaultDb {
   listSyncedPinOtps(): VaultPinOtpSummary[] {
     const out: Array<VaultPinOtpSummary & { at: number }> = [];
     for (const rec of this.itemsCache.values()) {
-      if (rec.mergedInto || isItemDeleted(rec)) continue;
+      if (rec.mergedInto || isItemDeleted(rec) || isInternalVaultItem(rec)) continue;
       if (!rec.u) continue;
       const title = typeof rec.f.title?.[0] === 'string' ? rec.f.title[0] : '';
       for (const [k, entry] of Object.entries(rec.u)) {
@@ -1725,6 +1956,19 @@ export class VaultDb {
   ): { item: VaultItemView; syncedChanged: boolean; shard: number } {
     if (!id.trim()) throw new Error('条目 id 不能为空');
     const existing = this.itemsCache.get(id) ?? null;
+
+    if (!opts.internal) {
+      if (isInternalVaultItemId(id) || (existing && isInternalVaultItem(existing)) || patch.t?.[INTERNAL_TYPE_KEY]) {
+        throw new Error('受保护的内部条目不允许直接编辑');
+      }
+      if (patch.u) {
+        for (const k of Object.keys(patch.u)) {
+          if (k.startsWith(LOGIN_BIND_UI_PREFIX)) {
+            throw new Error(`保留字段 ${k} 不允许直接修改`);
+          }
+        }
+      }
+    }
 
     if (opts.expectedRev !== undefined) {
       if (!existing || existing.rev !== opts.expectedRev) {
@@ -1894,8 +2138,29 @@ export class VaultDb {
       }
     }
 
+    const invalidateRowLocal = (rowId: string) => {
+      const loginLocal = nextL[LOGIN_LOCAL_KEY];
+      if (loginLocal && typeof loginLocal === 'object' && !Array.isArray(loginLocal)) {
+        const map = loginLocal as Record<string, unknown>;
+        if (Object.prototype.hasOwnProperty.call(map, rowId)) {
+          delete map[rowId];
+          if (Object.keys(map).length === 0) delete nextL[LOGIN_LOCAL_KEY];
+        }
+      }
+    };
+
+    const prevLoginUrl = pickFirstHttpUrl(existing?.p['login.url']?.[0]);
+    const prevLoginUser = typeof existing?.p['login.username']?.[0] === 'string' ? existing.p['login.username'][0] : '';
+    const prevLoginProfile = typeof existing?.p['login.profile']?.[0] === 'string' ? existing.p['login.profile'][0] : '';
+
     // 7. 界面字段 u
     let accountRowsTouched = false;
+    let localProfileMap: Record<string, string> | null = null;
+    let profileMapDirty = false;
+    const ensureLocalProfileMap = (): Record<string, string> => {
+      if (!localProfileMap) localProfileMap = this.readLocalProfileMap();
+      return localProfileMap;
+    };
     if (patch.u) {
       const { source, pendingSecrets } = patch.u;
       if (source != null && source !== 'session' && source !== 'manual' && source !== 'photo') {
@@ -1989,16 +2254,132 @@ export class VaultDb {
               activeOtp = existingOtp;
             }
 
+            const prevRowRaw = existing?.u?.[k]?.[0];
+            const prevRow =
+              prevRowRaw && typeof prevRowRaw === 'object' && !Array.isArray(prevRowRaw)
+                ? (sanitizeAccountUiValue(prevRowRaw) as AccountRowUiView)
+                : null;
+            const prevLogicalId = (prevRow?.logicalId ?? '').trim();
+            let nextLogicalId = prevLogicalId;
+            let bindingChanged = false;
+            let storedProfile = parsed.profile;
+
+            if (!opts.internal) {
+              const map = ensureLocalProfileMap();
+              const prevEffectiveProfile = prevLogicalId
+                ? (map[prevLogicalId] ?? '')
+                : (prevRow?.profile ?? '').trim();
+              const reqProfile = parsed.profile.trim();
+
+              if (parsed.logicalId !== undefined) {
+                nextLogicalId = parsed.logicalId.trim();
+                bindingChanged = nextLogicalId !== prevLogicalId;
+                if (nextLogicalId && reqProfile && map[nextLogicalId] !== reqProfile) {
+                  const existingOwner = this.findLogicalIdForLocalProfile(map, reqProfile);
+                  if (existingOwner && existingOwner !== nextLogicalId) {
+                    throw new VaultConflictError(null, '本机映射不能让两个逻辑身份指向同一个本机实例');
+                  }
+                  map[nextLogicalId] = reqProfile;
+                  profileMapDirty = true;
+                }
+              } else if (prevRow && prevLogicalId && reqProfile === prevEffectiveProfile) {
+                // 排序/别名/跨机未映射回传：保持原共享逻辑身份，不重绑也不解绑
+                nextLogicalId = prevLogicalId;
+                bindingChanged = false;
+              } else if (!reqProfile) {
+                nextLogicalId = '';
+                bindingChanged = prevLogicalId !== '';
+              } else {
+                const existingLid = this.findLogicalIdForLocalProfile(map, reqProfile);
+                nextLogicalId = existingLid ?? crypto.randomUUID();
+                if (map[nextLogicalId] !== reqProfile) {
+                  map[nextLogicalId] = reqProfile;
+                  profileMapDirty = true;
+                }
+                bindingChanged = nextLogicalId !== prevLogicalId;
+              }
+              // 共享字段永不写入本机浏览器实例名，避免跨机按名称误配对
+              storedProfile = '';
+            } else {
+              nextLogicalId =
+                parsed.logicalId !== undefined ? parsed.logicalId : (prevRow?.logicalId ?? '');
+              bindingChanged = nextLogicalId !== prevLogicalId;
+            }
+
+            const nextPaused =
+              parsed.paused !== undefined ? parsed.paused : Boolean(prevRow?.paused);
+            const nextVerifiedId =
+              parsed.verifiedId !== undefined ? parsed.verifiedId : (prevRow?.verifiedId ?? '');
+            const identityChanged =
+              !prevRow ||
+              prevRow.account !== parsed.account ||
+              prevRow.url !== parsed.url ||
+              (opts.internal ? prevRow.profile !== parsed.profile : bindingChanged) ||
+              prevLogicalId !== nextLogicalId ||
+              (prevRow.verifiedId ?? '') !== nextVerifiedId;
+            const nextRevision =
+              parsed.revision !== undefined
+                ? parsed.revision
+                : identityChanged
+                  ? getHlc()
+                  : (prevRow?.revision ?? getHlc());
+            if (identityChanged) {
+              invalidateRowLocal(rowId);
+            }
+
+            if (!opts.internal && (bindingChanged || (!prevRow && nextLogicalId))) {
+              const claimPrefix = `${LOGIN_BIND_UI_PREFIX}${rowId}.`;
+              for (const uk of Object.keys(nextU)) {
+                if (uk.startsWith(claimPrefix) && nextU[uk]?.[0] !== null) {
+                  nextU[uk] = [null, getHlc()];
+                  syncedChanged = true;
+                }
+              }
+              if (nextLogicalId) {
+                nextU[`${claimPrefix}${this.deviceId}`] = [
+                  {
+                    logicalId: nextLogicalId,
+                    revision: nextRevision,
+                    deviceId: this.deviceId,
+                    at: this.nowFn().getTime(),
+                  },
+                  getHlc(),
+                ];
+                syncedChanged = true;
+              }
+            }
+
+            const preservedExtra: Record<string, unknown> = {};
+            const KNOWN_ROW_KEYS = new Set([
+              'alias', 'account', 'url', 'profile', 'fields', 'order',
+              'hasPassword', 'hasOtp', 'otpPeriod', 'logicalId', 'revision', 'paused', 'verifiedId',
+            ]);
+            if (prevRow) {
+              for (const [ek, ev] of Object.entries(prevRow)) {
+                if (!KNOWN_ROW_KEYS.has(ek) && ev !== undefined) preservedExtra[ek] = structuredClone(ev);
+              }
+            }
+            if (parsed.extra) {
+              for (const [ek, ev] of Object.entries(parsed.extra)) {
+                if (!KNOWN_ROW_KEYS.has(ek) && ev !== undefined) preservedExtra[ek] = structuredClone(ev);
+              }
+            }
+
             nextUiVal = {
+              ...preservedExtra,
               alias: parsed.alias,
               account: parsed.account,
               url: parsed.url,
-              profile: parsed.profile,
+              profile: storedProfile,
               fields: parsed.fields,
               order: parsed.order,
               hasPassword,
               hasOtp: Boolean(activeOtp),
               ...(activeOtp ? { otpPeriod: activeOtp.period } : {}),
+              ...(nextLogicalId ? { logicalId: nextLogicalId } : {}),
+              ...(nextRevision ? { revision: nextRevision } : {}),
+              ...(nextPaused ? { paused: true } : {}),
+              ...(nextVerifiedId ? { verifiedId: nextVerifiedId } : {}),
             };
           }
         } else if (k.startsWith(PIN_UI_PREFIX)) {
@@ -2117,8 +2498,26 @@ export class VaultDb {
         }
       }
       if (patch.p && Object.prototype.hasOwnProperty.call(patch.p, 'login.profile')) {
-        const pVal = typeof nextP['login.profile']?.[0] === 'string' ? nextP['login.profile'][0] : '';
-        if (nextPrimary.profile !== pVal) {
+        const pVal = typeof nextP['login.profile']?.[0] === 'string' ? nextP['login.profile'][0].trim() : '';
+        if (!opts.internal) {
+          const map = ensureLocalProfileMap();
+          const prevLid = (nextPrimary.logicalId ?? '').trim();
+          const prevEff = prevLid ? (map[prevLid] ?? '') : (nextPrimary.profile ?? '').trim();
+          if (pVal !== prevEff) {
+            if (!pVal) {
+              delete nextPrimary.logicalId;
+            } else {
+              const lid = this.findLogicalIdForLocalProfile(map, pVal) ?? crypto.randomUUID();
+              if (map[lid] !== pVal) {
+                map[lid] = pVal;
+                profileMapDirty = true;
+              }
+              nextPrimary.logicalId = lid;
+            }
+            nextPrimary.profile = '';
+            primaryChanged = true;
+          }
+        } else if (nextPrimary.profile !== pVal) {
           nextPrimary.profile = pVal;
           primaryChanged = true;
         }
@@ -2151,9 +2550,41 @@ export class VaultDb {
         }
       }
       if (primaryChanged) {
+        if (
+          (patch.p && Object.prototype.hasOwnProperty.call(patch.p, 'login.username')) ||
+          (patch.p && Object.prototype.hasOwnProperty.call(patch.p, 'login.profile'))
+        ) {
+          nextPrimary.revision = getHlc();
+          invalidateRowLocal(primaryAccount.rowId);
+        }
         nextU[primaryAccount.uiKey] = [nextPrimary, getHlc()];
         syncedChanged = true;
       }
+    }
+
+    // 组级 login.url / 旧单账号字段变化时同步作废受影响行的本机结论与修订
+    const nextLoginUrl = pickFirstHttpUrl(nextP['login.url']?.[0]);
+    const nextLoginUser = typeof nextP['login.username']?.[0] === 'string' ? nextP['login.username'][0] : '';
+    const nextLoginProfile = typeof nextP['login.profile']?.[0] === 'string' ? nextP['login.profile'][0] : '';
+    if (nextLoginUrl !== prevLoginUrl) {
+      for (const [k, entry] of Object.entries(nextU)) {
+        if (!k.startsWith(ACCOUNT_UI_PREFIX)) continue;
+        const rowId = k.slice(ACCOUNT_UI_PREFIX.length);
+        const raw = entry?.[0];
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+        const row = raw as AccountRowUiView;
+        if (!row.url) {
+          nextU[k] = [{ ...row, revision: getHlc() }, getHlc()];
+          invalidateRowLocal(rowId);
+          syncedChanged = true;
+        }
+      }
+    }
+    if (!primaryAccount && (nextLoginUrl !== prevLoginUrl || nextLoginUser !== prevLoginUser || nextLoginProfile !== prevLoginProfile)) {
+      const revHlc = getHlc();
+      nextU['loginRev.primary'] = [revHlc, revHlc];
+      invalidateRowLocal('primary');
+      syncedChanged = true;
     }
 
     const pending = nextU.pendingSecrets?.[0];
@@ -2221,7 +2652,14 @@ export class VaultDb {
     };
     nextRec.nk = this.computeNkColumn(nextRec);
 
+    if (!opts.internal && !isInternalVaultItem(nextRec) && !nextRec.mergedInto && !isItemDeleted(nextRec)) {
+      this.assertAccountBindingsUnique(nextRec);
+    }
+
     this.tx(() => {
+      if (profileMapDirty && localProfileMap) {
+        this.writeLocalProfileMap(localProfileMap);
+      }
       this.persistItemTx(nextRec, syncedChanged ? prevCopy : null);
       if (syncedChanged) this.markFileDirtyTx(shardFileName(shard));
     });
@@ -2603,7 +3041,7 @@ export class VaultDb {
   listTrash(): VaultTrashItem[] {
     const items: VaultTrashItem[] = [];
     for (const rec of this.itemsCache.values()) {
-      if (!isItemDeleted(rec) || rec.mergedInto) continue;
+      if (!isItemDeleted(rec) || rec.mergedInto || isInternalVaultItem(rec)) continue;
       const hasContent =
         Object.keys(rec.f).length > 0 ||
         Object.keys(rec.t).length > 0 ||

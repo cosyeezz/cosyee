@@ -124,14 +124,12 @@ const MOCK_2FA: TwoFaEntry[] = [
 ];
 
 function makeKeepLoginItems(): KeepLoginItem[] {
-  const now = Date.now();
-  return [
-    { id: 'kl-a1', name: 'Gmail 个人', url: 'https://mail.google.com/', expectHost: 'mail.google.com', logoutHosts: [], profile: 'default', intervalHours: 24, enabled: true, source: 'mail', mailAccountId: 'a1', lastResult: 'ok', lastCheckAt: now - 12 * 60_000, cookieExpiresAt: now + 14 * 86400_000 },
-    { id: 'kl-a2', name: 'Gmail 工作', url: 'https://mail.google.com/', expectHost: 'mail.google.com', logoutHosts: [], profile: 'default', intervalHours: 24, enabled: true, source: 'mail', mailAccountId: 'a2', lastResult: 'logged_out', lastCheckAt: now - 25 * 60_000 },
-    { id: 'kl-a3', name: 'QQ 邮箱', url: 'https://mail.qq.com/', expectHost: 'mail.qq.com', logoutHosts: [], profile: 'default', intervalHours: 24, enabled: true, source: 'mail', mailAccountId: 'a3', lastResult: 'risk', lastCheckAt: now - 40 * 60_000 },
-    { id: 'kl-a4', name: 'Outlook', url: 'https://outlook.live.com/mail/', expectHost: 'outlook.live.com', logoutHosts: [], profile: 'default', intervalHours: 24, enabled: true, source: 'mail', mailAccountId: 'a4', lastResult: 'ok', lastCheckAt: now - 5 * 60_000, cookieExpiresAt: now + 30 * 86400_000 },
-    { id: 'kl-a5', name: '企业邮', url: 'https://webmail.corp.example.dev/', expectHost: 'webmail.corp.example.dev', logoutHosts: [], profile: 'default', intervalHours: 24, enabled: true, source: 'mail', mailAccountId: 'a5' },
-  ];
+  return ACCOUNTS.filter(a => a.webLoginUrl).map((a, i) => ({
+    id: a.id, rowId: 'primary', vaultItemId: a.id, name: a.email, account: a.email,
+    url: a.webLoginUrl!, siteId: new URL(a.webLoginUrl!).host, revision: '1',
+    logicalId: a.id, profile: a.profile || 'mail' + i, paused: false, conflict: false,
+    ruleSource: 'generic', ruleVersion: '1', status: i ? 'out' : 'in', reason: i ? '请登录' : '账号一致',
+  }));
 }
 
 type Seed = [name: string, address: string, subject: string, ai: MailAiInfo | null];

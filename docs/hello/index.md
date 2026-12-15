@@ -10,13 +10,13 @@
 - social：社交
 - hub：管家
 - restart-logs：重启
-- browser：浏览器、登录态、一键登录
+- browser：浏览器、逐账号登录态、人工登录、判断规则
 - ui：设计、主题
 - speech：朗读
 - android：模拟器、投屏
 - mail：邮箱
 - toolkit：测试地址
-- vault：隐私、加密存储
+- vault：隐私、加密存储、身份绑定、整库灾备
 - proxy：代理、分流规则集、阻断、直连列表、泄露监控、泄露提醒、建立中直连、Node、委派直连、域名分流、已处理事件、CLI 回收、就绪闸门、网关自愈、自动任务延后、proxy.state、内核冷启动等待、CodeBuddy native、Edge 语音、Google 探测、重编译、浏览器语言
 - scheduler：定时任务
 - tabs：Chrome 扩展、标签归档、书签整理

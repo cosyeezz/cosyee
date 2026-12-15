@@ -61,6 +61,14 @@ import {
 } from './attachments.js';
 import { VAULT_BLOBS_SYNC_FILE, VAULT_REPO_NAME, VaultRemote } from './remote.js';
 import type { VaultPinOtpCode, VaultPinOtpSummary } from './pinOtp.js';
+import type { VaultRestoreRemoteDiff } from '../../../shared/src/snapshot.js';
+import type {
+  VaultRestoreHost,
+  VaultRestorePauseOptions,
+  VaultRestoreReopenOptions,
+  VaultRestoreResolutionOptions,
+  VaultSnapshotContext,
+} from './snapshotContract.js';
 import { shardFileName, type VaultParamDef } from './types.js';
 
 export type VaultChangeOrigin = 'local' | 'remote';
@@ -76,6 +84,7 @@ const DEFAULT_SNAPSHOT_INTERVAL_MS = 6 * 60 * 60 * 1000;
 const SETUP_EXPIRY_MS = 10 * 60 * 1000;
 const ALERT_THRESHOLD_MS = 24 * 60 * 60 * 1000;
 const ALERT_NOTIFIED_META_KEY = 'alert_notified_since';
+const RESTORE_OFFLINE_REVIEW_META_KEY = 'restore_offline_review';
 const AVATAR_CACHE_TTL_MS = 60 * 60 * 1000;
 const AVATAR_FETCH_TIMEOUT_MS = 10_000;
 /** 允许的照片附件类型 */
@@ -144,7 +153,7 @@ export interface VaultServiceOptions {
   deviceId?: string;
 }
 
-export class VaultService {
+export class VaultService implements VaultRestoreHost {
   private readonly keystore: VaultKeystore;
   private readonly gh: GitHubClient;
   private readonly remote: VaultRemote;
@@ -184,6 +193,10 @@ export class VaultService {
   private disposed = false;
   private startPromise: Promise<void> | null = null;
   private enablePromise: Promise<void> | null = null;
+  private restoreLock = false;
+  private restorePaused = false;
+  private syncPausedForRestore = false;
+  private restoreBackupKey: Buffer | null = null;
 
   constructor(private readonly opts: VaultServiceOptions = {}) {
     this.nowFn = opts.now ?? (() => new Date());
@@ -215,7 +228,7 @@ export class VaultService {
         hooks: {
           getKey: () => this.key,
           exportChanged: (file, pending) => {
-            if (!this.db) return null;
+            if (!this.db || this.restorePaused || this.syncPausedForRestore) return null;
             const metaBlobId = parseBlobMetaFileName(file);
             if (metaBlobId) {
               const blob = this.db.getBlobMeta(metaBlobId);
@@ -250,7 +263,7 @@ export class VaultService {
             return payload;
           },
           onIncomingChange: (file, payload) => {
-            if (!this.db) return;
+            if (!this.db || this.restorePaused || this.syncPausedForRestore) return;
             let anyChanged = false;
             if ('blob' in payload || 'blobId' in payload) {
               const itemId = this.applyIncomingBlob(file, payload);
@@ -336,7 +349,9 @@ export class VaultService {
         cost: 'medium',
         schedule: { kind: 'interval', everyMs: this.intervalMs },
         run: async () => {
-          if (!this.disposed && this.state === 'enabled') await this.syncNow();
+          if (!this.disposed && this.state === 'enabled' && !this.syncPausedForRestore && !this.restorePaused) {
+            await this.syncNow();
+          }
         },
       });
     }
@@ -350,7 +365,7 @@ export class VaultService {
         cost: 'medium',
         schedule: { kind: 'interval', everyMs: this.snapshotIntervalMs },
         run: () => {
-          if (this.disposed || !this.db) return;
+          if (this.disposed || !this.db || this.restorePaused || this.syncPausedForRestore) return;
           this.db.purgeExpiredTrash(this.nowFn().getTime());
           this.db.ensureDailySnapshot(this.nowFn());
         },
@@ -366,7 +381,7 @@ export class VaultService {
           await this.activateWithKey(loaded, { runSync: this.autoDiscover && !remoteReady });
           if (remoteReady && this.autoDiscover) {
             await remoteReady;
-            if (!this.disposed) void this.syncNow().catch(() => {});
+            if (!this.disposed && !this.restorePaused && !this.syncPausedForRestore) void this.syncNow().catch(() => {});
           }
           return;
         }
@@ -476,17 +491,26 @@ export class VaultService {
     this.remoteKid = computeKid(this.key);
     this.peerBridge?.stopKeyRequest();
 
-    try {
-      db.purgeExpiredTrash(this.nowFn().getTime());
-      db.ensureDailySnapshot(this.nowFn());
-    } catch {
-      // 快照失败不阻塞启用
+    const offlineReview = db.getMeta(RESTORE_OFFLINE_REVIEW_META_KEY) !== null;
+    if (offlineReview) {
+      this.restoreLock = true;
+      this.restorePaused = false;
+      this.syncPausedForRestore = true;
+    }
+
+    if (!offlineReview) {
+      try {
+        db.purgeExpiredTrash(this.nowFn().getTime());
+        db.ensureDailySnapshot(this.nowFn());
+      } catch {
+        // 快照失败不阻塞启用
+      }
     }
 
     await this.runEnabledHooks();
     this.broadcastChanged();
 
-    if (opts.runSync && !this.disposed) {
+    if (opts.runSync && !offlineReview && !this.disposed) {
       void this.syncNow().catch(() => {});
     }
   }
@@ -739,6 +763,9 @@ export class VaultService {
 
   /** POST /api/vault/sync：立即同步（先 listContents，只拉 SHA 变化或 dirty 的文件） */
   async syncNow(): Promise<VaultStatus> {
+    if (this.restorePaused || this.syncPausedForRestore) {
+      return this.getStatus();
+    }
     if (this.state !== 'enabled' || !this.db || !this.key) {
       return this.probeState();
     }
@@ -790,6 +817,7 @@ export class VaultService {
 
   /** 同步单个文件（按 file 串行） */
   async syncFile(file: string): Promise<void> {
+    if (this.restorePaused || this.syncPausedForRestore) return;
     if (this.state !== 'enabled' || !this.db || !this.key) return;
     this.syncingCount++;
     this.broadcastChanged();
@@ -815,7 +843,7 @@ export class VaultService {
   }
 
   private scheduleFileSync(file: string): void {
-    if (this.disposed || this.state !== 'enabled') return;
+    if (this.disposed || this.state !== 'enabled' || this.restorePaused || this.syncPausedForRestore) return;
     const prev = this.fileDebounceTimers.get(file);
     if (prev) clearTimeout(prev);
     const timer = setTimeout(() => {
@@ -991,11 +1019,238 @@ export class VaultService {
     });
   }
 
+  private schedulePeerBroadcast(file: string, kind: VaultChangeKind, ids: string[]): void {
+    if (this.disposed || this.restorePaused || this.syncPausedForRestore) return;
+    this.peerBridge?.scheduleChangeBroadcast(file, kind, ids);
+  }
+
   private requireDb(): VaultDb {
+    if (this.restorePaused) {
+      throw new HttpError(409, '正在恢复隐私数据库，请稍后重试');
+    }
     if (!this.db || this.db.isClosed || this.state !== 'enabled') {
       throw new HttpError(409, '隐私尚未启用');
     }
     return this.db;
+  }
+
+  private requireWritableDb(): VaultDb {
+    const db = this.requireDb();
+    if (this.syncPausedForRestore) {
+      throw new HttpError(409, '隐私数据库处于恢复离线复核暂停状态，暂不允许写入');
+    }
+    return db;
+  }
+
+  /** 是否处于恢复锁或离线复核暂停状态（后台同步、跨机同步、写入与自动检查均应保持不动） */
+  isRestorePaused(): boolean {
+    return this.restorePaused || this.syncPausedForRestore;
+  }
+
+  /** 供快照备份与灾难恢复服务使用的底层 VaultDb 访问器 */
+  get databaseForSnapshot(): VaultDb | null {
+    if (this.restorePaused || this.state !== 'enabled' || !this.db || this.db.isClosed) {
+      return null;
+    }
+    return this.db;
+  }
+
+  /** 获取快照生成与加密所需上下文 */
+  getSnapshotContext(): VaultSnapshotContext | null {
+    if (this.restorePaused || this.state !== 'enabled' || !this.db || this.db.isClosed || !this.key) {
+      return null;
+    }
+    const lastSyncAt = this.getStatus().lastSyncAt;
+    return {
+      vaultDir: this.dir(),
+      dbPath: path.join(this.dir(), 'vault.db'),
+      deviceId: this.db.deviceId,
+      dataKey: Buffer.from(this.key),
+      kid: computeKid(this.key),
+      ...(lastSyncAt ? { lastSyncAt } : {}),
+    };
+  }
+
+  /** 进入灾难恢复锁：暂停写入、分片同步、跨机同步与检查任务，关闭旧 SQLite 连接 */
+  async pauseForRestore(opts: VaultRestorePauseOptions): Promise<void> {
+    if (this.syncingCount > 0) {
+      throw new HttpError(409, '正在同步隐私库，请等待同步完成后重新预检');
+    }
+    if (this.restoreLock) {
+      const canReenterRollback = Boolean(opts?.allowReenterForRollback) && this.syncPausedForRestore && !this.restorePaused;
+      if (!canReenterRollback) {
+        throw new HttpError(409, '已有恢复任务正在进行');
+      }
+    } else {
+      this.restoreBackupKey = this.key ? Buffer.from(this.key) : null;
+      this.restoreLock = true;
+    }
+    this.restorePaused = true;
+    this.syncPausedForRestore = true;
+    for (const timer of this.fileDebounceTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.fileDebounceTimers.clear();
+    if (this.db && !this.db.isClosed) {
+      this.db.close();
+    }
+    this.db = null;
+    this.broadcastChanged();
+  }
+
+  /** 整库文件切换完成后重新打开数据库：保留目标设备 ID、重建游标、失效本机映射与登录结论 */
+  async reopenAfterRestore(opts: VaultRestoreReopenOptions): Promise<void> {
+    const nextKey = opts.key ? Buffer.from(opts.key) : this.key;
+    if (!nextKey) {
+      throw new HttpError(409, '缺少隐私数据密钥，无法重新打开数据库');
+    }
+    if (this.db && !this.db.isClosed) {
+      this.db.close();
+    }
+    this.db = null;
+    const db = new VaultDb({
+      dbPath: path.join(this.dir(), 'vault.db'),
+      key: nextKey,
+      now: this.nowFn,
+      deviceId: opts.targetDeviceId,
+    });
+    try {
+      if (opts.targetDeviceId) {
+        db.overrideDeviceId(opts.targetDeviceId);
+      }
+      if (opts.resetSyncCursors) {
+        db.clearSyncCursors();
+      }
+      if (opts.invalidateLocalMappings) {
+        db.invalidateAllLocalLoginData();
+      }
+      if (opts.keepSyncPaused) {
+        db.setMeta(
+          RESTORE_OFFLINE_REVIEW_META_KEY,
+          JSON.stringify({
+            pausedAt: this.nowIso(),
+            targetDeviceId: opts.targetDeviceId,
+            crossDevice: Boolean(opts.crossDevice),
+          }),
+        );
+      } else {
+        db.deleteMeta(RESTORE_OFFLINE_REVIEW_META_KEY);
+      }
+      if (opts.key) {
+        await this.keystore.save(nextKey);
+      }
+    } catch (e) {
+      if (!db.isClosed) {
+        try {
+          db.close();
+        } catch {
+          // 忽略关闭异常，保留主错误
+        }
+      }
+      throw e;
+    }
+    if (opts.key) {
+      this.key = nextKey;
+      this.remoteKid = computeKid(this.key);
+    }
+    this.db = db;
+    this.state = 'enabled';
+    this.errorMsg = null;
+    this.restorePaused = false;
+    this.syncPausedForRestore = Boolean(opts.keepSyncPaused);
+    this.emitChange('item', ['__restore__'], 'local');
+    this.broadcastChanged();
+  }
+
+  /** 离线复核确认后恢复写入、同步与检查任务，释放恢复锁 */
+  async resumeAfterRestore(opts?: { triggerSync?: boolean }): Promise<void> {
+    if (this.db && !this.db.isClosed) {
+      this.db.deleteMeta(RESTORE_OFFLINE_REVIEW_META_KEY);
+    }
+    this.restoreBackupKey = null;
+    this.restoreLock = false;
+    this.restorePaused = false;
+    this.syncPausedForRestore = false;
+    this.broadcastChanged();
+    if (opts?.triggerSync && !this.disposed) {
+      await this.syncNow();
+    }
+  }
+
+  /** 切换失败或撤销恢复后基于原库重新打开并释放恢复锁；若恢复期间替换过密钥则恢复原密钥 */
+  async abortRestore(opts?: { restoreKey?: Buffer }): Promise<void> {
+    const targetKey = opts?.restoreKey
+      ? Buffer.from(opts.restoreKey)
+      : this.restoreBackupKey
+        ? Buffer.from(this.restoreBackupKey)
+        : this.key;
+
+    if (this.db && !this.db.isClosed) {
+      this.db.close();
+    }
+    this.db = null;
+
+    if (targetKey) {
+      if (!this.key || !this.key.equals(targetKey)) {
+        this.key = Buffer.from(targetKey);
+        this.remoteKid = computeKid(this.key);
+        await this.keystore.save(this.key);
+      }
+      const db = this.openDb(this.key);
+      db.deleteMeta(RESTORE_OFFLINE_REVIEW_META_KEY);
+      this.state = 'enabled';
+      this.errorMsg = null;
+    }
+
+    this.restoreBackupKey = null;
+    this.restoreLock = false;
+    this.restorePaused = false;
+    this.syncPausedForRestore = false;
+    this.emitChange('item', ['__restore_abort__'], 'local');
+    this.broadcastChanged();
+  }
+
+  /** 离线复核阶段只读预览本地与远端实际分片差异；未配置远端时返回空差异，远端配置存在但查询失败时抛错 */
+  async previewRemoteDiff(): Promise<VaultRestoreRemoteDiff | null> {
+    if (this.restorePaused || this.state !== 'enabled' || !this.db || this.db.isClosed || !this.key) {
+      return null;
+    }
+    const emptyDiff = (): VaultRestoreRemoteDiff => ({
+      localOnlyItems: 0,
+      remoteOnlyItems: 0,
+      modifiedItems: 0,
+      checkedAt: this.nowIso(),
+    });
+    if (!this.ghLogin) {
+      if (!this.opts.getToken && !this.opts.fetch && !this.autoDiscover) {
+        return emptyDiff();
+      }
+      const ok = await this.refreshGhAccount();
+      if (!ok || !this.ghLogin) {
+        throw new HttpError(502, this.ghHint || this.lastError || '远端差异预览失败：无法获取 GitHub 账号信息');
+      }
+    }
+    return this.remote.previewItemsDiff(this.db, this.key, this.ghLogin);
+  }
+
+  /** 离线复核确认阶段：按条目合并或为指定旧条目生成新修订（不整库覆盖其他设备） */
+  async applyRestoreResolution(opts: VaultRestoreResolutionOptions): Promise<{ promotedCount: number }> {
+    const db = this.requireDb();
+    let promotedCount = 0;
+    if (opts.mode === 'promote_selected' && Array.isArray(opts.itemIds)) {
+      const uniqueIds = [...new Set(opts.itemIds.filter((id) => typeof id === 'string' && id.trim()))];
+      for (const itemId of uniqueIds) {
+        const res = db.promoteItemRevision(itemId);
+        if (res.promoted) {
+          promotedCount++;
+        }
+      }
+      if (promotedCount > 0) {
+        this.emitChange('item', uniqueIds, 'local');
+        this.broadcastChanged();
+      }
+    }
+    return { promotedCount };
   }
 
   getMeta(k: string): string | null {
@@ -1003,7 +1258,45 @@ export class VaultService {
   }
 
   setMeta(k: string, v: string): void {
-    this.requireDb().setMeta(k, v);
+    this.requireWritableDb().setMeta(k, v);
+  }
+
+  deleteMeta(k: string): void {
+    this.requireWritableDb().deleteMeta(k);
+  }
+
+  /** 仅限内部子系统使用：在单个事务中执行多步数据库操作 */
+  runInTransaction<T>(fn: () => T): T {
+    return this.requireWritableDb().runInTransaction(fn);
+  }
+
+  /** 仅限内部子系统使用：生成数据库一致性备份 */
+  backupDbTo(targetPath: string): void {
+    this.requireDb().backupTo(targetPath);
+  }
+
+  /** 仅限内部子系统使用：列出包含受保护内部条目的视图 */
+  listItemsInternal(filter?: VaultItemFilter): VaultItemView[] {
+    return this.requireDb().listItems({ ...filter, includeInternal: true });
+  }
+
+  /** 仅限内部子系统使用：读取包含受保护内部条目的视图 */
+  getItemInternal(id: string, opts?: { includeDeleted?: boolean }): VaultItemView | null {
+    return this.requireDb().getItem(id, { ...opts, includeInternal: true });
+  }
+
+  /** 仅限内部子系统使用：写入受保护内部条目或登录绑定字段 */
+  putItemInternal(id: string, patch: VaultItemPatch, opts?: VaultPutItemOptions): VaultItemView {
+    const db = this.requireWritableDb();
+    const { item, syncedChanged, shard } = db.putItem(id, patch, { ...opts, internal: true });
+    if (syncedChanged) {
+      const file = shardFileName(shard);
+      this.scheduleFileSync(file);
+      this.schedulePeerBroadcast(file, 'item', [id]);
+    }
+    this.emitChange('item', [id], 'local');
+    this.broadcastChanged();
+    return item;
   }
 
   // ── 条目 ──
@@ -1017,7 +1310,7 @@ export class VaultService {
   }
 
   putItem(id: string, patch: VaultItemPatch, opts?: VaultPutItemOptions): VaultItemView {
-    const db = this.requireDb();
+    const db = this.requireWritableDb();
     const prevPhotoId =
       patch.u && Object.prototype.hasOwnProperty.call(patch.u, 'photo')
         ? photoRefId(db.getItem(id, { includeDeleted: true })?.ui.photo)
@@ -1029,7 +1322,7 @@ export class VaultService {
     if (syncedChanged) {
       const file = shardFileName(shard);
       this.scheduleFileSync(file);
-      this.peerBridge?.scheduleChangeBroadcast(file, 'item', [id]);
+      this.schedulePeerBroadcast(file, 'item', [id]);
     }
     this.emitChange('item', [id], 'local');
     this.broadcastChanged();
@@ -1037,45 +1330,45 @@ export class VaultService {
   }
 
   deleteItem(id: string, opts?: { expectedRev?: number; hlcOverride?: string }): VaultItemView {
-    const db = this.requireDb();
+    const db = this.requireWritableDb();
     const { item, shard } = db.deleteItem(id, opts);
     for (const blobId of db.blobIdsForItem(id)) this.tombstoneAttachment(blobId);
     const file = shardFileName(shard);
     this.scheduleFileSync(file);
-    this.peerBridge?.scheduleChangeBroadcast(file, 'item', [id]);
+    this.schedulePeerBroadcast(file, 'item', [id]);
     this.emitChange('item', [id], 'local');
     this.broadcastChanged();
     return item;
   }
 
   restoreItem(id: string): VaultItemView {
-    const db = this.requireDb();
+    const db = this.requireWritableDb();
     const { item, shard } = db.restoreItem(id);
     const file = shardFileName(shard);
     this.scheduleFileSync(file);
-    this.peerBridge?.scheduleChangeBroadcast(file, 'item', [id]);
+    this.schedulePeerBroadcast(file, 'item', [id]);
     this.emitChange('item', [id], 'local');
     this.broadcastChanged();
     return item;
   }
 
   recordUsage(id: string, delta: number): VaultItemView {
-    const db = this.requireDb();
+    const db = this.requireWritableDb();
     const item = db.recordUsage(id, delta);
     const file = shardFileName(db.getItemShard(id));
     this.scheduleFileSync(file);
-    this.peerBridge?.scheduleChangeBroadcast(file, 'item', [id]);
+    this.schedulePeerBroadcast(file, 'item', [id]);
     this.emitChange('item', [id], 'local');
     this.broadcastChanged();
     return item;
   }
 
   incrementCounter(id: string, delta = 1, opts?: { keepRev?: boolean }): VaultItemView {
-    const db = this.requireDb();
+    const db = this.requireWritableDb();
     const { item, shard } = db.incrementCounter(id, delta, opts);
     const file = shardFileName(shard);
     this.scheduleFileSync(file);
-    this.peerBridge?.scheduleChangeBroadcast(file, 'item', [id]);
+    this.schedulePeerBroadcast(file, 'item', [id]);
     this.emitChange('item', [id], 'local');
     this.broadcastChanged();
     return item;
@@ -1085,7 +1378,7 @@ export class VaultService {
 
   /** 为条目添加照片附件：加密分块入库，引用写入 u.photo，旧照片打墓碑；返回引用 */
   addAttachment(itemId: string, rawMime: unknown, data: Buffer): VaultPhotoRef {
-    const db = this.requireDb();
+    const db = this.requireWritableDb();
     const key = this.key;
     if (!key) throw new HttpError(409, '隐私尚未启用');
     const item = db.getItem(itemId);
@@ -1109,12 +1402,10 @@ export class VaultService {
     const ref = { id: blobId, mime, size };
     this.putItem(itemId, { u: { photo: ref } });
     this.scheduleFileSync(VAULT_BLOBS_SYNC_FILE);
-    if (this.peerBridge) {
-      for (let i = 0; i < chunks.length; i++) {
-        this.peerBridge.scheduleChangeBroadcast(blobChunkFileName(blobId, i), 'item', [blobId]);
-      }
-      this.peerBridge.scheduleChangeBroadcast(blobMetaFileName(blobId), 'item', [blobId]);
+    for (let i = 0; i < chunks.length; i++) {
+      this.schedulePeerBroadcast(blobChunkFileName(blobId, i), 'item', [blobId]);
     }
+    this.schedulePeerBroadcast(blobMetaFileName(blobId), 'item', [blobId]);
     return ref;
   }
 
@@ -1132,10 +1423,10 @@ export class VaultService {
 
   /** 附件打墓碑并同步（远端分块随后删除） */
   private tombstoneAttachment(blobId: string): void {
-    const db = this.requireDb();
+    const db = this.requireWritableDb();
     if (!db.tombstoneBlob(blobId)) return;
     this.scheduleFileSync(VAULT_BLOBS_SYNC_FILE);
-    this.peerBridge?.scheduleChangeBroadcast(blobMetaFileName(blobId), 'item', [blobId]);
+    this.schedulePeerBroadcast(blobMetaFileName(blobId), 'item', [blobId]);
   }
 
   /** 合并对端发来的附件元数据或分块；附件变为可用时返回所属条目 id */
@@ -1196,7 +1487,7 @@ export class VaultService {
 
   /** 对本地全部条目执行自然键去重（迁移完成后调用） */
   dedupeLocalItems(): string[] {
-    const db = this.requireDb();
+    const db = this.requireWritableDb();
     const { changedIds, affectedShards } = db.dedupeLocalItems();
     for (const shard of affectedShards) {
       this.scheduleFileSync(shardFileName(shard));
@@ -1219,20 +1510,20 @@ export class VaultService {
   }
 
   putType(def: { key: string; label: string; params?: VaultParamDef[] }): VaultTypeView {
-    const db = this.requireDb();
+    const db = this.requireWritableDb();
     const view = db.putType(def);
     this.scheduleFileSync('types');
-    this.peerBridge?.scheduleChangeBroadcast('types', 'type', [view.key]);
+    this.schedulePeerBroadcast('types', 'type', [view.key]);
     this.emitChange('type', [view.key], 'local');
     this.broadcastChanged();
     return view;
   }
 
   patchType(key: string, patch: VaultPatchTypeInput): VaultTypeView {
-    const db = this.requireDb();
+    const db = this.requireWritableDb();
     const view = db.patchType(key, patch);
     this.scheduleFileSync('types');
-    this.peerBridge?.scheduleChangeBroadcast('types', 'type', [view.key]);
+    this.schedulePeerBroadcast('types', 'type', [view.key]);
     this.emitChange('type', [view.key], 'local');
     this.broadcastChanged();
     return view;
@@ -1249,11 +1540,11 @@ export class VaultService {
   }
 
   putTag(name: string, patch: VaultTagPatch, opts?: VaultPutTagOptions): VaultTagView {
-    const db = this.requireDb();
+    const db = this.requireWritableDb();
     const { tag, changed } = db.putTag(name, patch, opts);
     if (changed) {
       this.scheduleFileSync('types');
-      this.peerBridge?.scheduleChangeBroadcast('types', 'tag', [tag.name]);
+      this.schedulePeerBroadcast('types', 'tag', [tag.name]);
       this.emitChange('tag', [tag.name], 'local');
       this.broadcastChanged();
     }
@@ -1261,10 +1552,10 @@ export class VaultService {
   }
 
   deleteTag(name: string, opts?: { expectedRev?: number; hlcOverride?: string }): VaultTagView {
-    const db = this.requireDb();
+    const db = this.requireWritableDb();
     const tag = db.deleteTag(name, opts);
     this.scheduleFileSync('types');
-    this.peerBridge?.scheduleChangeBroadcast('types', 'tag', [tag.name]);
+    this.schedulePeerBroadcast('types', 'tag', [tag.name]);
     this.emitChange('tag', [tag.name], 'local');
     this.broadcastChanged();
     return tag;
@@ -1275,16 +1566,16 @@ export class VaultService {
     newName: string,
     opts?: { expectedRev?: number; label?: string; parent?: string | null; color?: string | null; sort?: number; keepRev?: boolean },
   ): { tag: VaultTagView; updatedItemIds: string[] } {
-    const db = this.requireDb();
+    const db = this.requireWritableDb();
     const { tag, updatedItemIds, affectedShards } = db.renameTag(oldName, newName, opts);
     this.scheduleFileSync('types');
-    this.peerBridge?.scheduleChangeBroadcast('types', 'tag', [oldName, tag.name]);
+    this.schedulePeerBroadcast('types', 'tag', [oldName, tag.name]);
     for (const shard of affectedShards) {
       const file = shardFileName(shard);
       this.scheduleFileSync(file);
       const idsInShard = updatedItemIds.filter((id) => db.getItemShard(id) === shard);
       if (idsInShard.length > 0) {
-        this.peerBridge?.scheduleChangeBroadcast(file, 'item', idsInShard);
+        this.schedulePeerBroadcast(file, 'item', idsInShard);
       }
     }
     this.emitChange('tag', [oldName, tag.name], 'local');
@@ -1336,7 +1627,7 @@ export class VaultService {
 
   /** 测试辅助：立即冲刷所有待发送的 vault.change 邮件 */
   async flushPeerChanges(): Promise<void> {
-    if (!this.peerBridge) return;
+    if (!this.peerBridge || this.restorePaused || this.syncPausedForRestore) return;
     await this.peerBridge.flushAllPending();
   }
 

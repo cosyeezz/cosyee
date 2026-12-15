@@ -74,6 +74,19 @@ function Panel({ mode, target, onClose, onTabChange, handoffCode, renderTab = re
     if (mobile) setMobileDetail(true);
     else setDrawer(false);
   };
+  useLayoutEffect(() => {
+    if (mode !== 'window' || locked) return;
+    const jump = (event: Event) => {
+      const id = (event as CustomEvent<{ id?: string }>).detail?.id;
+      if (!id) return;
+      hub.openLogin(id);
+      setBrowserPage('login');
+      setMobileDetail(true);
+      setDrawer(false);
+    };
+    window.addEventListener('cosyee:login', jump);
+    return () => window.removeEventListener('cosyee:login', jump);
+  }, [hub.openLogin, mode, locked]);
   const backToList = () => setMobileDetail(false);
   const handleMobileBack = () => {
     if (actions.onBack?.() === true) return;
@@ -207,7 +220,11 @@ function Panel({ mode, target, onClose, onTabChange, handoffCode, renderTab = re
       </header>
       {gate.loading ? <div className="vh-lock">正在读取隐私…</div> : gate.unavailable ? (
         <div className="vh-lock"><div className="vh-lock__card">隐私暂不可用<Button onClick={gate.refresh}>重试</Button></div></div>
-      ) : locked ? <LockScreen key={gate.autoLock.unit + gate.autoLock.value} {...gate} /> : profiles ? <ProfileList /> : (
+      ) : locked ? <LockScreen key={gate.autoLock.unit + gate.autoLock.value} {...gate} /> : profiles ? <ProfileList onLogin={id => {
+        hub.openLogin(id);
+        setBrowserPage('login');
+        closeDrawer();
+      }} /> : (
         <ActiveTab key={tab + gate.generation} render={renderTab} ctx={{ ...hub, gate, narrow, mobile, listShown, closeDrawer, backToList, panes }} />
       )}
     </section>

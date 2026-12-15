@@ -5,7 +5,7 @@ import { Button, Dialog, TextField } from '../kit';
 import { errText } from './loginClient';
 
 export function LoginAddDialog({
-  defaultProfile = 'default',
+  defaultProfile = '',
   profiles = [],
   onCreateProfile,
   onSubmit,
@@ -23,7 +23,7 @@ export function LoginAddDialog({
   const [profile, setProfile] = useState(defaultProfile);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
-  const valid = /^https?:\/\/\S+$/i.test(url.trim());
+  const valid = !!account.trim() && /^https?:\/\/\S+$/i.test(url.trim());
   const suggestedName = useMemo(() => {
     let host = '';
     try { host = new URL(url.trim()).hostname.replace(/^www\./, '').split('.')[0] ?? ''; } catch { /* ignore */ }
@@ -37,8 +37,8 @@ export function LoginAddDialog({
     try {
       await onSubmit({
         url: url.trim(),
-        profile: profile || defaultProfile,
-        account: account.trim() || undefined,
+        profile,
+        account: account.trim(),
         name: name.trim() || undefined,
       });
     } catch (e) {
@@ -58,7 +58,7 @@ export function LoginAddDialog({
         <>
           {err && <span className="cz-login-form__err" role="alert">{err}</span>}
           <Button variant="ghost" size="sm" onClick={onClose} disabled={busy}>取消</Button>
-          <Button variant="primary" size="sm" loading={busy} disabled={!valid} onClick={() => void submit()}>添加并检查</Button>
+          <Button variant="primary" size="sm" loading={busy} disabled={!valid} onClick={() => void submit()}>保存账号</Button>
         </>
       }
     >
@@ -69,8 +69,8 @@ export function LoginAddDialog({
           <span className="cz-login-form__hint">登录后能直接看到的页面，例如收件箱、控制台首页。</span>
         </label>
         <label className="ui-field cz-login-form__field">
-          <span className="cz-login-form__label">账号（可选）</span>
-          <TextField value={account} onChange={(e) => setAccount(e.target.value)} placeholder="留空时从页面标题识别邮箱" />
+          <span className="cz-login-form__label">账号</span>
+          <TextField value={account} onChange={(e) => setAccount(e.target.value)} placeholder="邮箱、手机号或用户名" />
         </label>
         <label className="ui-field cz-login-form__field">
           <span className="cz-login-form__label">名称（可选）</span>
@@ -79,7 +79,7 @@ export function LoginAddDialog({
         <div className="ui-field cz-login-form__field">
           <span className="cz-login-form__label">浏览器身份</span>
           <BrowserProfilePicker
-            value={profile}
+            value={profile} allowEmpty emptyLabel="暂不绑定"
             onChange={setProfile}
             profiles={profiles}
             onCreateProfile={onCreateProfile}

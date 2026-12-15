@@ -43,7 +43,7 @@ import type {
 } from './twofa/types';
 import type { CheckinAccount, CheckinOverview } from './checkin/types';
 import type { MailAccount, MailAccountInput, MailArchivedListResponse, MailBatchRequest, MailBatchResult, MailCategoryFilter, MailDigestDetail, MailDigestKind, MailDigestSummary, MailFillField, MailListResponse, MailMessage, MailNotice, MailOAuthJob, MailOAuthStart, MailPreset, MailRevealField, MailSettings, MailSettingsPatch, MailTestResult } from '@cosyee/shared';
-import type { AddressCountry, AddressGenerateInput, AddressPlaceList, AddressRecord, KeepLoginCredentialCandidate, KeepLoginGroup, KeepLoginInput, KeepLoginItem, KeepLoginLoginResult } from '@cosyee/shared';
+import type { AddressCountry, AddressGenerateInput, AddressPlaceList, AddressRecord, KeepLoginGroup, KeepLoginInput, KeepLoginItem } from '@cosyee/shared';
 import type { ScheduleJobSnapshot, ScheduleRunRecord, ScheduleTask, ScheduleTaskRun, ScheduleTaskSpec } from '@cosyee/shared';
 import { clearVaultUnlock, vaultUnlockToken } from './vault/unlockToken';
 import { HISTORY_PAGE_TURNS } from './historyCache';
@@ -920,7 +920,7 @@ export const api = {
   browserAddPin: (profile: string, targetId: string, url: string, title: string) => req<BrowserMarks>('POST', '/api/browser/pins', { profile, targetId, url, title }),
   browserRemovePin: (profile: string, id: string) => req<BrowserMarks>('POST', '/api/browser/pins/delete', { profile, id }),
   browserOpenPin: (profile: string, id: string) => req<BrowserMarks>('POST', '/api/browser/pins/open', { profile, id }),
-  /** 登录态保持与自动续期 */
+  /** 登录态统一判定与操作 */
   keepLoginList: (profile?: string) =>
     req<{ items: KeepLoginItem[] }>(
       'GET',
@@ -929,21 +929,12 @@ export const api = {
   keepLoginGroups: () => req<{ groups: KeepLoginGroup[] }>('GET', '/api/browser/keep-login/groups'),
   keepLoginSaveGroups: (groups: KeepLoginGroup[]) =>
     req<{ groups: KeepLoginGroup[] }>('PUT', '/api/browser/keep-login/groups', { groups }),
-  keepLoginSaveProfileNote: (id: string, note: string) =>
-    req<{ ok: true; profileNote?: string }>('PUT', '/api/browser/keep-login/profile-note', { id, note }),
   keepLoginUpsert: (input: KeepLoginInput) => req<KeepLoginItem>('POST', '/api/browser/keep-login', input),
-  keepLoginDelete: (id: string) => req<{ ok: true; removed: boolean }>('POST', '/api/browser/keep-login/delete', { id }),
   keepLoginCheck: (id: string) => req<KeepLoginItem>('POST', '/api/browser/keep-login/check', { id }),
-  /** 一键登录：服务端在可见标签里分步填入账号、密码、2FA；返回值不含任何凭据 */
-  keepLoginLogin: (id: string) => req<KeepLoginLoginResult>('POST', '/api/browser/keep-login/login', { id }),
-  /** 可关联的保险箱凭据（只有标题、用户名和标记） */
-  keepLoginCandidates: async (id: string) => {
-    const r = await req<{ items: KeepLoginCredentialCandidate[] } | KeepLoginCredentialCandidate[]>(
-      'GET',
-      `/api/browser/keep-login/${encodeURIComponent(id)}/credentials-candidates`,
-    );
-    return Array.isArray(r) ? r : r.items ?? [];
-  },
+  keepLoginAction: (id: string, action: string, input?: unknown) =>
+    req<any>('POST', '/api/browser/keep-login/action', { id, action, input }),
+  keepLoginMigration: () => req<{ report: Record<string, unknown> | null }>('GET', '/api/browser/keep-login/migration'),
+  vaultSnapshots: (input: unknown) => req<any>('POST', '/api/vault/snapshots', input),
   /** view=state 不推画面，只推状态和标签（本机窄栏用）；可带当前会话 id */
   browserStreamUrl: (profile: string, view: 'full' | 'state' = 'full', sessionId?: string | null) =>
     `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/browser/stream?profile=${encodeURIComponent(profile)}&view=${view}${sessionId ? `&session=${encodeURIComponent(sessionId)}` : ''}`,

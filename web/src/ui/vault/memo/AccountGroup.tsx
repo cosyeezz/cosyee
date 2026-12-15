@@ -1,3 +1,5 @@
+import { defaultClient } from '../../login/loginClient';
+import { RuleButton, locateLogin } from '../../login/RuleButton';
 import type { KeepLoginItem } from '@cosyee/shared';
 import { loginStatus } from '../../login/loginFormat';
 import { useLayoutEffect, useRef, useState } from 'react';
@@ -24,34 +26,16 @@ function website(input: string) {
   return '';
 }
 
-function siteHost(url: string) {
-  const href = website(url.trim());
-  return href ? new URL(href).hostname.replace(/^www\./, '') : '';
-}
-
-function matchLogin(row: AccountRow, rows: AccountRow[], groupUrl: string, groupId: string, records: readonly KeepLoginItem[]) {
-  const host = siteHost(row.url || groupUrl);
-  if (!host || !row.profile || !records.length) return;
-  const account = row.account.trim().toLowerCase();
-  const candidates = records.filter(k => k.profile === row.profile &&
-    (!k.vaultItemId || k.vaultItemId === groupId) &&
-    k.expectHost.toLowerCase().replace(/^www\./, '') === host);
-  const exact = candidates.filter(k => account && k.account?.trim().toLowerCase() === account);
-  if (exact.length) {
-    const linked = exact.filter(k => k.vaultItemId === groupId);
-    if (linked.length) return linked.length === 1 ? linked[0] : undefined;
-    return exact.length === 1 ? exact[0] : undefined;
-  }
-  if (candidates.length !== 1 || candidates[0].account?.trim()) return;
-  if (rows.some(r => r.id !== row.id && r.profile === row.profile && siteHost(r.url || groupUrl) === host)) return;
-  return candidates[0];
-}
-
 type Props = { keepLoginItems?: readonly KeepLoginItem[]; options?: Parameters<typeof useAccountGroup>[1]; item: VaultItemView; toast: (msg: string) => void; used: () => void };
 
 export function AccountGroup({ item, toast, used, options, keepLoginItems = [] }: Props) {
   const group = useAccountGroup(item, options);
   const browser = useBrowserProfiles();
+  const currentLogins = useRef(keepLoginItems);
+  useLayoutEffect(() => {
+    currentLogins.current = keepLoginItems;
+    return () => { currentLogins.current = []; };
+  }, [keepLoginItems]);
   const [expanded, setExpanded] = useState<{ group: string; row: string }>();
   const activeId = expanded?.group === item.id ? expanded?.row : undefined;
   const [shown, setShown] = useState<Record<string, boolean>>({});
@@ -97,6 +81,7 @@ export function AccountGroup({ item, toast, used, options, keepLoginItems = [] }
     if (input && !url) return toast('请填写有效的 HTTP 或 HTTPS 网址');
     let rows = group.rows;
     if (draft) {
+      if (!url && !website(group.url)) return toast('请填写网站');
       if (!draft.account.trim()) return toast('请填写账号');
       if (draft.profile && !valid(draft.profile)) return toast('请重新选择浏览器身份');
       if (draft.fields.some(f => !f.key.trim() || !f.value)) return toast('请填写字段名称和内容');
@@ -125,22 +110,33 @@ export function AccountGroup({ item, toast, used, options, keepLoginItems = [] }
     } catch { /* 不在提示中回显敏感值 */ }
     toast(mode === 'otp' ? '请检查动态码配置或剪贴板权限' : '复制失败');
   };
-  const open = (row: AccountRow, auth = false) => {
-    const href = website(row.url || group.url);
-    if ((!auth && !href) || !valid(row.profile)) {
-      setPrompt(auth ? 'profile' : 'website');
-      edit(row);
-      return;
-    }
+  const recordFor = (row: AccountRow) => {
+    const records = keepLoginItems.filter(k => k.vaultItemId === item.id && k.rowId === row.id);
+    return records.length === 1 && records[0]?.account === row.account ? records[0] : undefined;
+  };
+  const open = async (row: AccountRow, auth = false) => {
+    const record = recordFor(row);
+    if (!record) return toast('账号尚未关联登录态，请检查网站和账号');
+    if (record.conflict || !valid(record.profile)) return locateLogin(record.id);
     if (auth) return setAuthorizing(row.id);
-    if (!openInPanel(href, row.profile)) toast('内置浏览器暂不可用');
+    try {
+      const target = await defaultClient.action(record.id, 'open', { revision: record.revision });
+      if (!currentLogins.current.some(r => r.id === record.id && r.revision === record.revision &&
+        r.profile === record.profile && !r.conflict)) return;
+      if (!target.profile || target.profile !== record.profile || target.url !== record.url) return toast('绑定已变化，请重新核对');
+      if (!openInPanel(target.url, target.profile)) toast('内置浏览器暂不可用');
+    } catch { toast('无法打开网站，请核对当前绑定'); }
   };
   const rowStatus = (row: AccountRow) => {
-    const record = valid(row.profile) && matchLogin(row, group.rows, group.url, item.id, keepLoginItems);
-    const status = record ? loginStatus(record, Date.now()) : undefined;
+    const record = recordFor(row);
+    if (!record) return <span className="cz-group-status">尚未关联登录态 · {row.account || '未填写账号'}</span>;
+    const status = loginStatus(record, Date.now());
     return <span className="cz-group-status">
-      <StatusDot tone={status?.tone ?? 'muted'} />
-      {status?.label ?? '未确认'} · {row.account || '未填写账号'}
+      <StatusDot tone={status.tone} />
+      <Button size="sm" variant="ghost" title={record.reason} onClick={() => locateLogin(record.id)}>
+        {status.label} · {row.alias !== row.account && row.account + ' · '}{record.profile ? browser.profileLabel(record.profile) : record.logicalId ? '本机缺少身份' : '未绑定身份'}
+      </Button>
+      <RuleButton item={record} />
     </span>;
   };
   return <section className="cz-group" aria-label="账号条目">
@@ -209,7 +205,7 @@ export function AccountGroup({ item, toast, used, options, keepLoginItems = [] }
               <Button size="sm" disabled={editing} onClick={() => void copy(row,row.account,'账号')}>账号</Button>
               <Button size="sm" disabled={editing} onClick={() => void copy(row,'','密码','password')}>密码</Button>
               <Button size="sm" disabled={editing} onClick={() => void copy(row,'','动态码','otp')}>动态码</Button>
-              <Button size="sm" disabled={editing} title={(row.url || group.url || '设置网站') + ' · ' + (row.profile ? browser.profileLabel(row.profile) : '未绑定')} onClick={() => open(row)}>访问页面</Button>
+              <Button size="sm" disabled={editing} title={(row.url || group.url || '设置网站') + ' · ' + (recordFor(row)?.profile ? browser.profileLabel(recordFor(row)!.profile) : '未绑定')} onClick={() => open(row)}>访问页面</Button>
               <DropdownMenu>
                 <DropdownMenuTrigger asChild><IconButton size="sm" disabled={editing} aria-label="条目操作"><Icon name="more" size={15} /></IconButton></DropdownMenuTrigger>
                 <DropdownMenuContent align="end">
@@ -223,14 +219,15 @@ export function AccountGroup({ item, toast, used, options, keepLoginItems = [] }
           {authorizing === row.id && !editing && <div className="cz-group-line" role="group" aria-label="选择授权服务商">
             {providers.map(([kind, label]) => <Button size="sm" key={kind} onClick={() => {
               setAuthorizing('');
-              if (!valid(row.profile)) return toast('请重新选择浏览器身份');
-              startAccountAuth(row.profile, kind);
+              const current = recordFor(row);
+              if (!current || current.conflict || !valid(current.profile)) return toast('请重新选择浏览器身份');
+              startAccountAuth(current.profile, kind);
             }}>{label}</Button>)}
             <Button size="sm" variant="ghost" onClick={() => setAuthorizing('')}>取消</Button>
           </div>}
           {activeId === row.id && <div className="cz-group-details">
             <div>访问页面　{row.url || group.url || '未设置'}</div>
-            <div>浏览器身份　{row.profile ? browser.profileLabel(row.profile) : '未绑定身份'}</div>
+            <div>浏览器身份　{recordFor(row)?.profile ? browser.profileLabel(recordFor(row)?.profile!) : '未绑定身份'}</div>
             {!!row.fields.length && <div className="cz-group-line">{row.fields.map((f,i) =>
               <Button size="sm" key={i} onClick={() => void copy(row,f.value,f.key)}>{f.key}</Button>)}</div>}
           </div>}

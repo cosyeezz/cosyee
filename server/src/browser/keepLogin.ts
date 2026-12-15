@@ -1,262 +1,65 @@
-import { isWaitingPage, settledPage, wasWaiting, WAITING_FOR_VERIFICATION, type LoadedPage } from './keepLoginPage.js';
-// 内置浏览器登录态保持与自动续期（KeepLoginService）。
-// 定时用后台隐藏标签访问登记的站点以续期会话，判定掉线/风控并广播通知。
-// 持久化文件 <dataHome>/browser/keep-login.json（0600，原子写），绝不保存 cookie 值或页面正文。
-import crypto from 'node:crypto';
-import fs from 'node:fs';
-import path from 'node:path';
+// 浏览器登录态统一只读判定、调度、人工登录辅助与站点规则服务（KeepLoginService）。
+// 所有数据经由隐私库 loginStore 读写；绝不读取凭据或 Cookie，常规检查零模型调用。
 import type {
   BrowserDisplay,
-  KeepLoginInput,
+  KeepLoginCheckRecord,
+  KeepLoginConflictDetail,
   KeepLoginGroup,
+  KeepLoginInput,
   KeepLoginItem,
-  KeepLoginMailSyncAccount,
-  KeepLoginResult,
-  KeepLoginSource,
+  KeepLoginRuleHistoryResponse,
+  KeepLoginRuleProposeResponse,
+  KeepLoginRuleSample,
+  KeepLoginRuleSpec,
+  KeepLoginRuleVersion,
+  KeepLoginSampleBranch,
+  KeepLoginStatus,
   SocialPlatform,
 } from '@cosyee/shared';
 import { ScheduleError } from '../scheduler/spec.js';
 import { scheduler } from '../scheduler/index.js';
 import { HttpError } from '../workspaces.js';
-import { detectRisk } from '../video/risk.js';
 import { withBackgroundTab } from './cdpTab.js';
 import { isHeadlessHost as defaultIsHeadlessHost } from './chrome.js';
-import type { BrowserCookie } from './manager.js';
-import { SOCIAL_SITES, loggedInFrom } from './sites.js';
+import { hostMatches } from './keepLoginCookies.js';
+import { settledPage, type LoadedPage, type PageSnapshot } from './keepLoginPage.js';
+import {
+  buildDeterministicRuleProposal,
+  buildFixedSimulatedSamples,
+  buildSanitizedEvidence,
+  createRuleVersionId,
+  evaluateWithRule,
+  evidenceToSampleSnapshot,
+  exactHostMatches,
+  extractHost,
+  getRegisteredHosts,
+  normalizeSiteId,
+  resolveSiteRule,
+  RULE_FORMAT_VERSION,
+  sanitizeErrorText,
+  sanitizeMarker,
+  validateRuleProposal,
+  validateRuleSpec,
+  type ResolvedSiteRule,
+  type SanitizedPageEvidence,
+} from './keepLoginRules.js';
+import { SOCIAL_SITES } from './sites.js';
 
-import { computeNextRefreshAt, expiryRefreshAt, extractAccountFromTitle, hostMatches, pickLoginCookie, renewalResult, siteLabelFor } from './keepLoginCookies.js';
-import type { LoginPlan } from './keepLoginFlow.js';
-import type { KeepLoginLoginResult } from '@cosyee/shared';
+export { evaluateWithRule, extractHost, hostMatches };
+export type { PageSnapshot };
 
-export { hostMatches };
-const KEEP_LOGIN_JOB = 'browser.keepLogin.refresh';
+const KEEP_LOGIN_JOB = 'browser.keepLogin.check';
 const jobId = (id: string) => KEEP_LOGIN_JOB + ':' + id;
-
-export class KeepLoginConflict extends HttpError {
-  constructor(readonly code: string, message: string) { super(409, message); }
-}
-
-const DEFAULT_INTERVAL_HOURS = 24;
-const MIN_INTERVAL_HOURS = 1;
-const MAX_INTERVAL_HOURS = 24 * 30;
+const DEFAULT_INTERVAL_MS = 24 * 3_600_000;
+const STALE_MS = 24 * 3_600_000;
 const TAB_TIMEOUT_MS = 45_000;
 const TAB_DWELL_MS: [number, number] = [2_000, 4_000];
 const RISK_BACKOFF_HOURS = [6, 24, 72] as const;
-const TEXT_SNIPPET_LIMIT = 3_000;
-const MAX_PROFILE_NOTE_LEN = 80;
-const SITE_KEY_RE = /^(social|host):\S+$/;
+const MAX_HISTORY = 30;
+const STAGGER_MS = 5_000;
 
-export const DEFAULT_LOGOUT_HOSTS: readonly string[] = [
-  'accounts.google.com',
-  'login.live.com',
-  'login.microsoftonline.com',
-  // iCloud 网页登录表单在 idmsa.apple.com 的 iframe 里
-  'idmsa.apple.com',
-  'appleid.apple.com',
-];
-
-/** 标题里直接出现即视为登录页 */
-const LOGIN_TITLE_RE = /(?:sign\s*in|log\s*in|登录|登入)/i;
-
-/** 正文前 3000 字里出现强登录墙提示即视为已掉线 */
-const LOGIN_WALL_STRONG_RE = /(?:enter\s+your\s+password|session\s+has\s+expired|your\s+session\s+(?:has\s+)?expired|sign\s*in\s+to\s+continue|please\s+sign\s*in|please\s+log\s*in|choose\s+an\s+account|use\s+another\s+account|请重新登录|登录已过期|会话已过期|请先登录|请输入密码|扫码登录|密码登录)/i;
-
-/** 较短页面（<800 字）出现通用登录词也判登录墙，避免长正文（如收件箱邮件主题）误报 */
-const LOGIN_WALL_SHORT_RE = /(?:sign\s*in|log\s*in|(?<!退出|注销)登录)/i;
-const SHORT_PAGE_LEN = 800;
-
-export interface PageCheckSnapshot {
-  signedIn?: boolean;
-  account?: string;
-  complete?: boolean;
-  finalUrl: string;
-  title: string;
-  text: string;
-  status: number | null;
-}
-
-export interface EvaluateTarget {
-  account?: string;
-  expectHost: string;
-  logoutHosts?: readonly string[];
-}
-
-export interface PageEvaluation {
-  result: 'ok' | 'logged_out' | 'risk' | 'unconfirmed';
-  reason?: string;
-}
-
-export interface KeepLoginSessionLike {
-  isUserControl(): boolean;
-  displayState(): BrowserDisplay;
-  cdpUrl(): Promise<string>;
-  runLoginFlow?(url: string, plan: LoginPlan, signal: AbortSignal): Promise<KeepLoginLoginResult>;
-  cookies(runningOnly?: boolean): Promise<BrowserCookie[]>;
-  loadedLoginPage?(targetId: string): Promise<LoadedPage | undefined>;
-}
-
-/** 社交站点固定条目用到的登录态与冷却（video 服务创建后经 setSocial 注入） */
-export interface KeepLoginSocial {
-  /** 读站点登录态（不启动浏览器，有缓存） */
-  states(profile: string): Promise<{ states: Partial<Record<SocialPlatform, boolean | null>> }>;
-  /** 站点冷却截止时间（ms）；没在冷却返回 null 或过去的时间 */
-  cooldownUntil(p: SocialPlatform): number | null;
-  /** 续期命中风控时让站点进入冷却 */
-  markBlocked(p: SocialPlatform, reason: string): void;
-}
-
-/** 需要登录的社交站点（公众号等免登录站点不列） */
-const SOCIAL_LOGIN_SITES = SOCIAL_SITES.filter(s => s.login === 'cookie');
-
-function normalizeGroups(input: unknown): KeepLoginGroup[] {
-  if (!Array.isArray(input)) throw new HttpError(400, '分组必须是数组');
-  if (input.length > 30) throw new HttpError(400, '最多 30 个分组');
-  const names = new Set<string>();
-  const ids = new Set(['__other__']);
-  const assigned = new Set<string>();
-  return input.map(group => {
-    const name = typeof group?.name === 'string' ? group.name.trim() : '';
-    if (!name || name.length > 20) throw new HttpError(400, '分组名须为 1–20 字');
-    if (names.has(name)) throw new HttpError(400, '分组名重复');
-    names.add(name);
-    let id = typeof group.id === 'string' ? group.id.trim() : '';
-    while (!id || ids.has(id)) id = 'g_' + crypto.randomBytes(6).toString('hex');
-    ids.add(id);
-    const sites: string[] = [];
-    for (const key of Array.isArray(group.sites) ? group.sites : []) {
-      if (typeof key !== 'string' || !SITE_KEY_RE.test(key) || assigned.has(key)) continue;
-      sites.push(key);
-      assigned.add(key);
-      if (sites.length === 200) break;
-    }
-    return { id, name, sites };
-  });
-}
-const socialId = (p: SocialPlatform, profile = 'default') => profile === 'default' ? 'social_' + p : 'social_' + profile + '_' + p;
-
-function siteKeyOf(item: Pick<KeepLoginItem, 'source' | 'platform' | 'expectHost'>): string {
-  return item.source === 'social' && item.platform ? 'social:' + item.platform : 'host:' + item.expectHost;
-}
-
-function normalizeProfileNotes(input: unknown): Record<string, Record<string, string>> {
-  if (!input || typeof input !== 'object' || Array.isArray(input)) return {};
-  const out: Record<string, Record<string, string>> = {};
-  for (const [key, rawByProfile] of Object.entries(input as Record<string, unknown>)) {
-    if (!SITE_KEY_RE.test(key) || !rawByProfile || typeof rawByProfile !== 'object' || Array.isArray(rawByProfile)) continue;
-    const byProfile: Record<string, string> = {};
-    for (const [rawProfile, rawNote] of Object.entries(rawByProfile as Record<string, unknown>)) {
-      const profile = rawProfile.trim();
-      if (!profile || typeof rawNote !== 'string') continue;
-      const note = rawNote.trim();
-      if (!note || note.length > MAX_PROFILE_NOTE_LEN) continue;
-      byProfile[profile] = note;
-    }
-    if (Object.keys(byProfile).length) out[key] = byProfile;
-  }
-  return out;
-}
-
-export interface KeepLoginOptions {
-  /** 持久化文件路径（<dataHome>/browser/keep-login.json） */
-  file: string;
-  getSession: (profile: string) => KeepLoginSessionLike;
-  /** 掉线或续期未生效时发出一次 browser.login 提醒 */
-  onLoggedOut?: (item: KeepLoginItem) => void;
-  /** 任何条目或检查结果变化时触发 */
-  onChanged?: () => void;
-  /** 测试注入：替换后台标签访问 */
-  visitTab?: (
-    cdpUrl: string,
-    url: string,
-    opts: { timeoutMs: number; dwellMs: [number, number] },
-  ) => Promise<PageCheckSnapshot>;
-  now?: () => number;
-  random?: () => number;
-  platform?: NodeJS.Platform;
-  isHeadlessHost?: () => boolean;
-  scheduler?: Pick<typeof scheduler, 'upsertKeyed' | 'pause' | 'resume' | 'unregister' | 'reschedule'>;
-  social?: KeepLoginSocial;
-  /** 补齐社交站点固定条目（正式服务开启；单测按需开启） */
-  socialSites?: boolean;
-  listProfiles?: () => string[];
-}
-
-interface StoredKeepLoginItem extends KeepLoginItem {
-  /** 连续命中风控次数（ok 后清零），用于 6h / 24h / 72h 退避 */
-  riskStreak?: number;
-}
-
-export function extractHost(rawUrl: string): string {
-  try {
-    return new URL(rawUrl).hostname.toLowerCase();
-  } catch {
-    return '';
-  }
-}
-
-/** 纯函数：根据后台标签访问结果判定登录态（ok / logged_out / risk） */
-export function evaluateKeepLoginPage(snap: PageCheckSnapshot, target: EvaluateTarget): PageEvaluation {
-  const finalUrl = snap.finalUrl || '';
-  const title = snap.title || '';
-  const text = (snap.text || '').slice(0, TEXT_SNIPPET_LIMIT);
-  const status = snap.status;
-
-  // 1. 明确的限流 / 拒绝状态码直接判风控
-  if (status === 412) return { result: 'risk', reason: 'HTTP 412 触发平台风控拦截' };
-  if (status === 429) return { result: 'risk', reason: 'HTTP 429 请求过于频繁' };
-  if (isWaitingPage(snap)) return { result: 'risk', reason: WAITING_FOR_VERIFICATION };
-  if (status === 403) return { result: 'risk', reason: 'HTTP 403 访问被拒绝' };
-
-  const finalHost = extractHost(finalUrl);
-
-  // 2. 落到已知或自定义登录页域名 → logged_out（先于风控检测，避免 accounts.google.com/.../challenge 被误判为风控）
-  const logoutHosts = [...DEFAULT_LOGOUT_HOSTS, ...(target.logoutHosts ?? [])];
-  if (finalHost && logoutHosts.some((h) => hostMatches(finalHost, h))) {
-    return { result: 'logged_out', reason: `已跳转到登录页（${finalHost}）` };
-  }
-
-  // 3. 风控检测（验证码页 / 412 / 461 / 风控文案）
-  const riskReason = detectRisk({
-    url: finalUrl,
-    ...(status !== null ? { status } : {}),
-    body: `<title>${title}</title>\n${text}`,
-  });
-  if (riskReason) {
-    return { result: 'risk', reason: riskReason };
-  }
-
-  // Google 的登录入口和个人主页分属两个域名。仅凭主页地址无法确认当前账号。
-  if ((target.expectHost === 'accounts.google.com' || target.expectHost === 'myaccount.google.com') &&
-      URL.canParse(finalUrl) && new URL(finalUrl).origin === 'https://myaccount.google.com') {
-    const email = extractAccountFromTitle(snap.account ?? '');
-    if (snap.complete && snap.signedIn && status != null && status >= 200 && status < 300 &&
-        email && email.toLowerCase() === target.account?.trim().toLowerCase()) {
-      return { result: 'ok' };
-    }
-    return { result: 'unconfirmed', reason: '未确认当前 Google 账号' };
-  }
-
-  // 4. 最终主机名不匹配 expectHost（允许子域匹配）→ logged_out
-  if (target.expectHost && (!finalHost || !hostMatches(finalHost, target.expectHost))) {
-    return {
-      result: 'logged_out',
-      reason: finalHost ? `跳转到了非预期域名（${finalHost}）` : '页面未停留在预期域名',
-    };
-  }
-
-  // 5. URL 正常但标题或正文明显是登录墙 → logged_out
-  if (LOGIN_TITLE_RE.test(title)) {
-    return { result: 'logged_out', reason: '页面标题显示需要登录' };
-  }
-  if (LOGIN_WALL_STRONG_RE.test(text)) {
-    return { result: 'logged_out', reason: '页面正文提示需要重新登录' };
-  }
-  const trimmedText = text.trim();
-  if (trimmedText.length > 0 && trimmedText.length < SHORT_PAGE_LEN && LOGIN_WALL_SHORT_RE.test(trimmedText)) {
-    return { result: 'logged_out', reason: '页面呈现登录入口' };
-  }
-
-  return { result: 'ok' };
+export class KeepLoginConflict extends HttpError {
+  constructor(readonly code: string, message: string) { super(409, message); }
 }
 
 /** 计算风控退避时长（小时）：6h / 24h / 72h 递增 */
@@ -265,96 +68,148 @@ export function riskBackoffHours(streak: number): number {
   return RISK_BACKOFF_HOURS[idx]!;
 }
 
-function sameKey(a: KeepLoginItem, b: Pick<KeepLoginItem, 'profile' | 'expectHost' | 'account'>) {
-  return a.profile === b.profile && a.expectHost === b.expectHost && a.account?.toLowerCase() === b.account?.toLowerCase();
+/** 数据代理 loginStore.ts 提供的账号行结构 */
+export interface LoginRow {
+  id: string;
+  vaultItemId: string;
+  rowId: string;
+  siteId: string;
+  url: string;
+  account: string;
+  profile: string;
+  logicalId: string;
+  revision: string;
+  conflict: boolean;
+  conflictDetails?: KeepLoginConflictDetail[];
+  paused: boolean;
+  verifiedId?: string;
+  local?: Record<string, unknown>;
+  name?: string;
 }
 
-function canMerge(a: KeepLoginItem, b: KeepLoginItem) {
-  if (!sameKey(a, b)) return false;
-  if (a.source === 'social' || b.source === 'social') return a.id === b.id;
-  if (a.id.startsWith('vault_') || b.id.startsWith('vault_')) return a.id === b.id;
-  return true;
+/** 数据代理 loginStore.ts 提供的存储接口 */
+export interface LoginStoreLike {
+  list(): LoginRow[];
+  save(input: {
+    id?: string;
+    url?: string;
+    account?: string;
+    profile?: string;
+    localOnly?: boolean;
+    paused?: boolean;
+    verifiedId?: string;
+    name?: string;
+  }): LoginRow;
+  writeLocal(id: string, revision: string, local: Record<string, unknown>): void;
+  removeProfile(profile: string): void;
+  groups(): KeepLoginGroup[];
+  saveGroups(groups: KeepLoginGroup[]): KeepLoginGroup[];
+  migrate(file: string, profiles: string[], mail?: unknown[]): Promise<unknown>;
+  migrationReport?(): Record<string, unknown> | null;
+  rules(siteId: string): Record<string, unknown>[];
+  appendRule(siteId: string, version: Record<string, unknown>): void;
 }
 
-function cookieInfo(raw: BrowserCookie[], host: string) {
-  return raw.filter(c => hostMatches(host, c.domain))
-    .map(({ name, domain, expires, httpOnly }) => ({
-      name, domain, expiresAt: expires > 0 ? Math.round(expires * 1000) : null, httpOnly,
-    }));
+export interface KeepLoginSessionLike {
+  isUserControl(): boolean;
+  displayState(): BrowserDisplay;
+  cdpUrl(): Promise<string>;
+  loadedLoginPage?(targetId: string): Promise<LoadedPage | undefined>;
 }
 
-function updateCookies(item: StoredKeepLoginItem, cookies: ReturnType<typeof cookieInfo>, checkedAt: number) {
-  item.cookies = cookies;
-  selectCookie(item, checkedAt);
-  const selected = item.loginCookie ?? item.detectedCookie;
-  item.cookies = cookies.sort((a, b) => Number(b.name === selected) - Number(a.name === selected)).slice(0, 50);
+/** 社交站点风控冷却接口（仅用于共享风控冷却，不读取 Cookie） */
+export interface KeepLoginSocial {
+  cooldownUntil(p: SocialPlatform): number | null;
+  markBlocked(p: SocialPlatform, reason: string): void;
 }
 
-function selectCookie(item: StoredKeepLoginItem, now: number) {
-  const pick = pickLoginCookie(item.cookies ?? [], item.expectHost, item.loginCookie, now);
-  item.detectedCookie = item.loginCookie ? undefined : pick.name;
-  item.expiryKind = pick.kind;
-  item.cookieExpiresAt = pick.expiresAt;
+/** 仅向服务端模型路由暴露的非敏感规则建议上下文（零私密原文） */
+export interface RuleSuggestContext {
+  siteId: string;
+  registeredHosts: string[];
+  currentRule: KeepLoginRuleSpec;
+  expected: KeepLoginStatus;
+  marker: string;
+  currentStatus: KeepLoginStatus;
+  currentReason: string;
+  evidenceSummary?: {
+    finalHost: string;
+    finalPath: string;
+    status: number | null;
+    complete: boolean;
+    signedIn: boolean;
+    accountKind: 'matched' | 'mismatch' | 'none';
+  };
 }
 
-function mergeLinks(item: StoredKeepLoginItem, other: StoredKeepLoginItem) {
-  if (other.mailAccountId) {
-    item.mailAccountId = other.mailAccountId;
-    item.source = 'mail';
-  }
-  item.loginCookie ??= other.loginCookie;
-  item.vaultItemId ??= other.vaultItemId;
-  item.otpItemId ??= other.otpItemId;
-  item.enabled &&= other.enabled;
-  item.backoffUntil = Math.max(item.backoffUntil ?? 0, other.backoffUntil ?? 0) || undefined;
-  item.lastRefreshAt = Math.max(item.lastRefreshAt ?? 0, other.lastRefreshAt ?? 0) || undefined;
-  item.riskStreak = Math.max(item.riskStreak ?? 0, other.riskStreak ?? 0) || undefined;
+export interface KeepLoginOptions {
+  store: LoginStoreLike;
+  getSession: (profile: string) => KeepLoginSessionLike;
+  listProfiles?: () => string[];
+  isVaultLocked?: () => boolean;
+  /** 启动时是否等待旧数据迁移完成后再开启自动调度 */
+  awaitMigration?: boolean;
+  /** 快照恢复 / 离线复核期间返回 true，禁止自动调度和手动检查 */
+  isSnapshotRestoring?: () => boolean;
+  /** 仅用户显式请求 rulePropose 时调用的结构化规则建议回调（常规检查零模型调用） */
+  suggestRule?: (ctx: RuleSuggestContext) => Promise<{ summary?: string; rule: KeepLoginRuleSpec } | null>;
+  onLoggedOut?: (item: KeepLoginItem) => void;
+  onChanged?: () => void;
+  visitTab?: (
+    cdpUrl: string,
+    url: string,
+    opts: { timeoutMs: number; dwellMs: [number, number] },
+  ) => Promise<PageSnapshot>;
+  now?: () => number;
+  random?: () => number;
+  platform?: NodeJS.Platform;
+  isHeadlessHost?: () => boolean;
+  scheduler?: Pick<typeof scheduler, 'upsertKeyed' | 'pause' | 'resume' | 'unregister' | 'reschedule'>;
+  social?: KeepLoginSocial;
 }
 
-function normalizeUrl(raw: unknown): { url: string; host: string } {
-  if (typeof raw !== 'string') throw new HttpError(400, '缺少 url');
-  const trimmed = raw.trim();
-  if (!trimmed) throw new HttpError(400, 'url 不能为空');
-  let parsed: URL;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    throw new HttpError(400, 'url 格式不合法');
-  }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new HttpError(400, 'url 仅支持 http/https');
-  }
-  return { url: parsed.toString(), host: parsed.hostname.toLowerCase() };
+interface LocalLoginState {
+  revision: string;
+  profile: string;
+  ruleVersion: string;
+  status?: KeepLoginStatus;
+  reason?: string;
+  actual?: string;
+  candidateUserId?: string;
+  evidenceSource?: string;
+  attemptAt?: number;
+  confirmedAt?: number;
+  manual?: boolean;
+  cooldownUntil?: number;
+  riskStreak?: number;
+  notifiedAt?: number;
+  lastEvidence?: SanitizedPageEvidence;
+  history?: KeepLoginCheckRecord[];
 }
 
-function normalizeHostList(input: unknown): string[] {
-  if (!Array.isArray(input)) return [];
-  const out = new Set<string>();
-  for (const item of input) {
-    if (typeof item !== 'string') continue;
-    const h = item.trim().toLowerCase().replace(/^\.+|\.+$/g, '');
-    if (h) out.add(h);
-  }
-  return [...out];
+interface RuleDraft {
+  summary: string;
+  expected: KeepLoginStatus;
+  marker: string;
+  updatedAt: number;
 }
 
-function normalizeIntervalHours(input: unknown, fallback = DEFAULT_INTERVAL_HOURS): number {
-  if (input === undefined || input === null) return fallback;
-  const n = Number(input);
-  if (!Number.isFinite(n)) throw new HttpError(400, 'intervalHours 不合法');
-  return Math.max(MIN_INTERVAL_HOURS, Math.min(MAX_INTERVAL_HOURS, Math.round(n)));
+interface ScheduleInfo {
+  nextAt?: number;
+  nextReason?: string;
 }
 
-function stripInternal(item: StoredKeepLoginItem): KeepLoginItem {
-  const { riskStreak: _ignored, ...pub } = item;
-  return { ...pub, logoutHosts: [...pub.logoutHosts] };
+interface ManualLoginWatch {
+  profile: string;
+  siteId: string;
+  startedAt: number;
 }
 
 async function defaultVisitTab(
   cdpUrl: string,
   url: string,
   opts: { timeoutMs: number; dwellMs: [number, number] },
-): Promise<PageCheckSnapshot> {
+): Promise<PageSnapshot> {
   return withBackgroundTab(
     cdpUrl,
     url,
@@ -363,82 +218,103 @@ async function defaultVisitTab(
   );
 }
 
+function readSanitizedEvidence(raw: unknown): SanitizedPageEvidence | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const o = raw as Record<string, unknown>;
+  if (typeof o.finalHost !== 'string' || typeof o.capturedAt !== 'number') return undefined;
+  const accountKind = o.accountKind === 'matched' || o.accountKind === 'mismatch' ? o.accountKind : 'none';
+  const userIdKind = o.userIdKind === 'matched' || o.userIdKind === 'mismatch' ? o.userIdKind : 'none';
+  return {
+    finalHost: o.finalHost,
+    finalPath: typeof o.finalPath === 'string' ? o.finalPath : '/',
+    title: typeof o.title === 'string' ? o.title : '',
+    sanitizedText: typeof o.sanitizedText === 'string' ? o.sanitizedText : '',
+    status: typeof o.status === 'number' ? o.status : null,
+    complete: Boolean(o.complete),
+    signedIn: Boolean(o.signedIn),
+    accountKind,
+    userIdKind,
+    capturedAt: o.capturedAt,
+  };
+}
+
+function readLocalState(raw: Record<string, unknown> | undefined): LocalLoginState | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const revision = typeof raw.revision === 'string' ? raw.revision : '';
+  const profile = typeof raw.profile === 'string' ? raw.profile : '';
+  const ruleVersion = typeof raw.ruleVersion === 'string' ? raw.ruleVersion : '';
+  const status = raw.status === 'in' || raw.status === 'out' || raw.status === 'unknown'
+    || raw.status === 'mismatch' || raw.status === 'error' ? raw.status : undefined;
+  const history = Array.isArray(raw.history)
+    ? (raw.history as KeepLoginCheckRecord[]).filter(r => r && typeof r.at === 'number' && typeof r.status === 'string').slice(-MAX_HISTORY)
+    : undefined;
+  const lastEvidence = readSanitizedEvidence(raw.lastEvidence);
+  return {
+    revision,
+    profile,
+    ruleVersion,
+    ...(status ? { status } : {}),
+    ...(typeof raw.reason === 'string' ? { reason: raw.reason } : {}),
+    ...(typeof raw.actual === 'string' ? { actual: raw.actual } : {}),
+    ...(typeof raw.candidateUserId === 'string' ? { candidateUserId: raw.candidateUserId } : {}),
+    ...(typeof raw.evidenceSource === 'string' ? { evidenceSource: raw.evidenceSource } : {}),
+    ...(typeof raw.attemptAt === 'number' ? { attemptAt: raw.attemptAt } : {}),
+    ...(typeof raw.confirmedAt === 'number' ? { confirmedAt: raw.confirmedAt } : {}),
+    ...(typeof raw.manual === 'boolean' ? { manual: raw.manual } : {}),
+    ...(typeof raw.cooldownUntil === 'number' ? { cooldownUntil: raw.cooldownUntil } : {}),
+    ...(typeof raw.riskStreak === 'number' ? { riskStreak: raw.riskStreak } : {}),
+    ...(typeof raw.notifiedAt === 'number' ? { notifiedAt: raw.notifiedAt } : {}),
+    ...(lastEvidence ? { lastEvidence } : {}),
+    ...(history?.length ? { history } : {}),
+  };
+}
+
+function socialPlatformFor(siteId: string, url: string): SocialPlatform | undefined {
+  const host = extractHost(url) || siteId;
+  return SOCIAL_SITES.find(s => hostMatches(host, s.cookieDomain))?.platform;
+}
+
+function expectedToBranch(expected: KeepLoginStatus): KeepLoginSampleBranch {
+  if (expected === 'in') return 'match';
+  if (expected === 'mismatch') return 'mismatch';
+  if (expected === 'out') return 'logged_out';
+  return 'missing_evidence';
+}
+
 export class KeepLoginService {
   private readonly opts: KeepLoginOptions;
-  private siteGroups?: KeepLoginGroup[];
-  private profileNotes: Record<string, Record<string, string>> = {};
-  private items: StoredKeepLoginItem[] = [];
   private started = false;
+  private migrationReady: boolean;
+  private lockEpoch = 0;
+  private reqSeq = 0;
+  private readonly latestSeq = new Map<string, number>();
+  private readonly inFlight = new Map<string, Promise<KeepLoginItem>>();
+  private readonly scheduleMap = new Map<string, ScheduleInfo>();
+  private readonly registeredIds = new Set<string>();
   private readonly pendingPages = new Map<string, NodeJS.Timeout>();
-  private loggingIn = false;
+  private readonly expiryTimers = new Map<string, NodeJS.Timeout>();
+  private readonly manualLoginWatch = new Map<string, ManualLoginWatch>();
+  private readonly ruleDrafts = new Map<string, RuleDraft>();
   private checkChain: Promise<void> = Promise.resolve();
+
   private get engine() { return this.opts.scheduler ?? scheduler; }
+  private get store() { return this.opts.store; }
 
   constructor(opts: KeepLoginOptions) {
     this.opts = opts;
-    this.load();
-    if (opts.socialSites) this.ensureSocial();
+    this.migrationReady = !opts.awaitMigration;
   }
 
-  /** video 服务创建后注入社交站点登录态与冷却 */
   setSocial(social: KeepLoginSocial): void {
     this.opts.social = social;
   }
 
-  /** 补齐社交站点固定条目：已存在只修正站点信息，保留开关与检查结果 */
-  private ensureSocial(profiles?: string[]): void {
-    let changed = false;
-    const ps = [...new Set(['default', ...(this.opts.listProfiles?.() ?? []), ...(profiles ?? [])])];
-    for (const profile of ps) for (const site of SOCIAL_LOGIN_SITES) {
-      const id = socialId(site.platform, profile);
-      const fixed = { url: site.home, expectHost: site.cookieDomain, name: site.name, source: 'social' as const,
-        platform: site.platform, profile, siteLabel: site.name };
-      const existing = this.items.find(i => i.id === id);
-      if (existing) {
-        if ((Object.keys(fixed) as (keyof typeof fixed)[]).some(k => existing[k] !== fixed[k])) {
-          Object.assign(existing, fixed);
-          changed = true;
-        }
-        continue;
-      }
-      changed = true;
-      const item = { id, ...fixed, logoutHosts: [], intervalHours: DEFAULT_INTERVAL_HOURS, enabled: true };
-      this.items.push(item);
-      this.register(item);
-    }
-    if (changed) {
-      const order = (i: StoredKeepLoginItem) => i.source === 'social' ? 0 : 1;
-      this.items.sort((a, b) => order(a) - order(b));
-      try { this.save(); } catch (e) { console.warn('[keep-login] 写入社交站点条目失败:', e); }
-    }
-  }
-
-  private socialCooldown(item: KeepLoginItem): number | null {
-    if (!item.platform || !this.opts.social) return null;
-    const until = this.opts.social.cooldownUntil(item.platform);
-    return until && until > this.now() ? until : null;
-  }
-
-  /** 社交站点是否已登录（读不到 = null，不阻止续期） */
-  private async socialLoggedIn(item: StoredKeepLoginItem): Promise<boolean | null> {
-    if (!item.platform || !this.opts.social) return null;
-    try {
-      return (await this.opts.social.states(item.profile)).states[item.platform] ?? null;
-    } catch { return null; }
-  }
-
-  /** 列表接口：社交条目附加登录态与冷却 */
-  async listView(profile?: string): Promise<KeepLoginItem[]> {
-    const items = this.list(profile);
-    if (!this.opts.social || !items.some(i => i.source === 'social')) return items;
-    const byProfile = new Map<string, Partial<Record<SocialPlatform, boolean | null>>>();
-    for (const p of new Set(items.filter(i => i.source === 'social').map(i => i.profile))) {
-      try { byProfile.set(p, (await this.opts.social.states(p)).states); } catch { byProfile.set(p, {}); }
-    }
-    return items.map(i => {
-      if (i.source !== 'social' || !i.platform) return i;
-      return { ...i, socialLoggedIn: byProfile.get(i.profile)?.[i.platform] ?? null, cooldownUntil: this.socialCooldown(i) };
-    });
+  /** 标记迁移流程已就绪，允许启动自动调度 */
+  markMigrationReady(): void {
+    if (this.migrationReady) return;
+    this.migrationReady = true;
+    this.rebuildSchedules();
+    this.emitChanged();
   }
 
   private now(): number {
@@ -457,694 +333,1382 @@ export class KeepLoginService {
     return this.opts.isHeadlessHost ? this.opts.isHeadlessHost() : defaultIsHeadlessHost(this.platform());
   }
 
-  /** 是否允许后台自动扫描（Windows 隐藏窗口或无界面主机；macOS / 有桌面 Linux 会弹窗，跳过） */
   private canRunBackgroundScan(): boolean {
     return this.platform() === 'win32' || this.isHeadless();
   }
 
-  private load(): void {
-    if (!fs.existsSync(this.opts.file)) {
-      this.items = [];
-      this.profileNotes = {};
-      return;
-    }
-    try {
-      const raw = fs.readFileSync(this.opts.file, 'utf8');
-      const parsed = JSON.parse(raw) as { items?: unknown; groups?: unknown; profileNotes?: unknown };
-      if (parsed?.groups !== undefined) {
-        try { this.siteGroups = normalizeGroups(parsed.groups); }
-        catch (e) { console.warn('[keep-login] 忽略无效分组:', e); }
-      }
-      this.profileNotes = parsed?.profileNotes !== undefined ? normalizeProfileNotes(parsed.profileNotes) : {};
-      if (!Array.isArray(parsed?.items)) {
-        this.items = [];
-        return;
-      }
-      const valid: StoredKeepLoginItem[] = [];
-      for (const entry of parsed.items) {
-        if (!entry || typeof entry !== 'object') continue;
-        const e = entry as Record<string, unknown>;
-        if (typeof e.id !== 'string' || !e.id) continue;
-        if (typeof e.url !== 'string' || !e.url) continue;
-        const host = typeof e.expectHost === 'string' && e.expectHost ? e.expectHost.toLowerCase() : extractHost(e.url);
-        const source: KeepLoginSource = e.source === 'mail' || e.source === 'social' ? e.source : 'manual';
-        const item: StoredKeepLoginItem = {
-          id: e.id,
-          profile: typeof e.profile === 'string' && e.profile.trim() ? e.profile.trim() : 'default',
-          name: typeof e.name === 'string' && e.name.trim() ? e.name.trim() : host || e.url,
-          url: e.url,
-          expectHost: host,
-          logoutHosts: normalizeHostList(e.logoutHosts),
-          intervalHours:
-            typeof e.intervalHours === 'number' && Number.isFinite(e.intervalHours)
-              ? Math.max(MIN_INTERVAL_HOURS, Math.min(MAX_INTERVAL_HOURS, Math.round(e.intervalHours)))
-              : DEFAULT_INTERVAL_HOURS,
-          enabled: typeof e.enabled === 'boolean' ? e.enabled : true,
-          source,
-          ...(typeof e.mailAccountId === 'string' && e.mailAccountId ? { mailAccountId: e.mailAccountId } : {}),
-          ...(typeof e.platform === 'string' && e.platform ? { platform: e.platform as SocialPlatform } : {}),
-          ...(typeof e.lastCheckAt === 'number' && Number.isFinite(e.lastCheckAt) ? { lastCheckAt: e.lastCheckAt } : {}),
-          ...(e.lastResult === 'ok' || e.lastResult === 'logged_out' || e.lastResult === 'risk' || e.lastResult === 'error'
-            ? { lastResult: e.lastResult as KeepLoginResult }
-            : {}),
-          ...(typeof e.finalUrl === 'string' ? { finalUrl: e.finalUrl } : {}),
-          ...(typeof e.title === 'string' ? { title: e.title } : {}),
-          ...(typeof e.cookieExpiresAt === 'number' && Number.isFinite(e.cookieExpiresAt)
-            ? { cookieExpiresAt: e.cookieExpiresAt }
-            : {}),
-          ...(typeof e.error === 'string' ? { error: e.error } : {}),
-          ...(typeof e.notifiedAt === 'number' && Number.isFinite(e.notifiedAt) ? { notifiedAt: e.notifiedAt } : {}),
-          ...(typeof e.backoffUntil === 'number' && Number.isFinite(e.backoffUntil) ? { backoffUntil: e.backoffUntil } : {}),
-          ...(typeof e.nextDueAt === 'number' && Number.isFinite(e.nextDueAt) ? { nextDueAt: e.nextDueAt } : {}),
-          ...(typeof e.riskStreak === 'number' && Number.isFinite(e.riskStreak) && e.riskStreak > 0
-            ? { riskStreak: Math.floor(e.riskStreak) }
-            : {}),
-        };
-        item.siteLabel = siteLabelFor(host);
-        for (const key of ['alias', 'account', 'loginCookie', 'detectedCookie', 'vaultItemId', 'otpItemId'] as const) {
-          if (typeof e[key] === 'string' && e[key].trim()) item[key] = e[key].trim();
-        }
-        if (!item.account && source === 'mail') item.account = extractAccountFromTitle(item.name);
-        if (e.expiryKind === 'cookie' || e.expiryKind === 'session') item.expiryKind = e.expiryKind;
-        if (e.renewState === 'extended' || e.renewState === 'unchanged') item.renewState = e.renewState;
-        if (typeof e.deferredSince === 'number') item.deferredSince = e.deferredSince;
-        item.lastRefreshAt = typeof e.lastRefreshAt === 'number' ? e.lastRefreshAt : item.lastCheckAt;
-        if (Array.isArray(e.cookies)) {
-          item.cookies = e.cookies.filter(c => typeof c?.name === 'string' && typeof c.domain === 'string'
-            && (c.expiresAt === null || Number.isFinite(c.expiresAt)) && typeof c.httpOnly === 'boolean')
-            .slice(0, 50).map(({ name, domain, expiresAt, httpOnly }) => ({ name, domain, expiresAt, httpOnly }));
-        }
-        if (source === 'social' && !SOCIAL_LOGIN_SITES.some(s => s.platform === item.platform)) continue;
-        const duplicate = valid.find(i => canMerge(i, item));
-        if (duplicate) mergeLinks(duplicate, item);
-        else valid.push(item);
-      }
-      this.items = valid;
-    } catch (e) {
-      console.warn('[keep-login] 读取 keep-login.json 失败，使用空列表:', e);
-      this.items = [];
-      this.profileNotes = {};
+  private isLocked(): boolean {
+    return this.opts.isVaultLocked?.() ?? false;
+  }
+
+  private isSnapshotRestoring(): boolean {
+    return this.opts.isSnapshotRestoring?.() ?? false;
+  }
+
+  private assertUnlocked(): void {
+    if (this.isLocked()) {
+      throw new KeepLoginConflict('vault_locked', '隐私库已锁定');
     }
   }
 
-  private save(): void {
-    const dir = path.dirname(this.opts.file);
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const tmp = `${this.opts.file}.${process.pid}.${Date.now()}.tmp`;
-    const payload = {
-      items: this.items,
-      groups: this.siteGroups,
-      ...(Object.keys(this.profileNotes).length ? { profileNotes: this.profileNotes } : {}),
-    };
-    fs.writeFileSync(tmp, JSON.stringify(payload, null, 2) + '\n', { mode: 0o600 });
-    fs.renameSync(tmp, this.opts.file);
+  private localProfiles(): Set<string> | null {
+    if (!this.opts.listProfiles) return null;
+    return new Set(this.opts.listProfiles());
+  }
+
+  private hasLocalProfile(profile: string): boolean {
+    if (!profile) return false;
+    const set = this.localProfiles();
+    return set ? set.has(profile) : true;
   }
 
   private emitChanged(): void {
-    try {
-      this.opts.onChanged?.();
-    } catch { /* ignore */ }
+    try { this.opts.onChanged?.(); } catch { /* ignore */ }
   }
 
   private emitLoggedOut(item: KeepLoginItem): void {
-    try {
-      this.opts.onLoggedOut?.(item);
-    } catch { /* ignore */ }
+    try { this.opts.onLoggedOut?.(item); } catch { /* ignore */ }
   }
 
-  private toPublic(item: StoredKeepLoginItem): KeepLoginItem {
-    const pub = stripInternal(item);
-    const profileNote = this.profileNotes[siteKeyOf(item)]?.[item.profile];
-    return profileNote ? { ...pub, profileNote } : pub;
+  private siteCooldownUntil(row: LoginRow, local: LocalLoginState | null): number | undefined {
+    const now = this.now();
+    const localCd = local?.cooldownUntil && local.cooldownUntil > now ? local.cooldownUntil : 0;
+    const plat = socialPlatformFor(row.siteId, row.url);
+    const socialRaw = plat ? this.opts.social?.cooldownUntil(plat) ?? 0 : 0;
+    const socialCd = socialRaw > now ? socialRaw : 0;
+    const max = Math.max(localCd, socialCd);
+    return max > now ? max : undefined;
   }
 
+  private extraHostsFor(row: LoginRow): string[] {
+    const h = extractHost(row.url);
+    return h ? [h] : [];
+  }
+
+  private resolveRule(row: LoginRow): ResolvedSiteRule {
+    const siteId = normalizeSiteId(row.siteId, row.url);
+    return resolveSiteRule(siteId, this.store.rules(siteId), this.extraHostsFor(row));
+  }
+
+  private buildConflictDetails(row: LoginRow, allRows?: LoginRow[]): KeepLoginConflictDetail[] | undefined {
+    if (!row.conflict) return undefined;
+    if (Array.isArray(row.conflictDetails) && row.conflictDetails.length > 0) {
+      return row.conflictDetails.map(d => ({
+        account: String(d.account ?? ''),
+        profile: String(d.profile ?? ''),
+        device: String(d.device ?? ''),
+      }));
+    }
+    const siteId = normalizeSiteId(row.siteId, row.url);
+    const rows = allRows ?? this.store.list();
+    const related = rows.filter(r =>
+      normalizeSiteId(r.siteId, r.url) === siteId
+      && (r.conflict || (row.logicalId && r.logicalId === row.logicalId) || (row.profile && r.profile === row.profile)),
+    );
+    const details = (related.length ? related : [row]).map(r => ({
+      account: r.account || r.name || r.id,
+      profile: r.profile || '',
+      device: '本机',
+    }));
+    return details;
+  }
+
+  private buildItem(row: LoginRow, allRows?: LoginRow[]): KeepLoginItem {
+    const now = this.now();
+    const rule = this.resolveRule(row);
+    const rawLocal = readLocalState(row.local);
+    const localValid = rawLocal !== null
+      && rawLocal.revision === row.revision
+      && rawLocal.profile === row.profile
+      && rawLocal.ruleVersion === rule.version;
+    const local = localValid ? rawLocal : null;
+    const cooldownUntil = this.siteCooldownUntil(row, rawLocal);
+    const sched = this.scheduleMap.get(row.id);
+
+    let status: KeepLoginStatus;
+    let reason: string;
+    let actual: string | undefined;
+    let candidateUserId: string | undefined;
+    let evidenceSource: string | undefined;
+    let confirmedAt: number | undefined;
+    let manual: boolean | undefined;
+    let attemptAt = local?.attemptAt ?? rawLocal?.attemptAt;
+
+    // 冲突优先于无映射 / 未绑定，确保用户先看到并解决绑定冲突
+    if (row.conflict) {
+      status = 'unknown';
+      reason = '存在绑定冲突，请先解决冲突';
+    } else if (!row.logicalId) {
+      status = 'out';
+      reason = '未绑定浏览器身份';
+    } else if (!row.profile || !this.hasLocalProfile(row.profile)) {
+      status = 'out';
+      reason = '本机缺少对应身份';
+    } else if (rule.error) {
+      status = 'unknown';
+      reason = rule.error;
+    } else if (local?.status) {
+      actual = local.actual;
+      candidateUserId = local.candidateUserId;
+      evidenceSource = local.evidenceSource;
+      confirmedAt = local.confirmedAt;
+      manual = local.manual;
+      if (local.status === 'in') {
+        if (confirmedAt !== undefined && now - confirmedAt >= STALE_MS) {
+          status = 'unknown';
+          reason = '上次确认已超过 24 小时';
+        } else {
+          status = 'in';
+          reason = local.reason || (manual ? '已登录 · 手动确认' : '已登录');
+        }
+      } else {
+        status = local.status;
+        reason = local.reason || '状态未确认';
+      }
+    } else {
+      status = 'unknown';
+      reason = '尚未检查';
+      attemptAt = undefined;
+    }
+
+    const name = row.name?.trim() || row.account || extractHost(row.url) || row.siteId;
+    const conflictDetails = this.buildConflictDetails(row, allRows);
+
+    return {
+      id: row.id,
+      vaultItemId: row.vaultItemId,
+      rowId: row.rowId,
+      siteId: normalizeSiteId(row.siteId, row.url),
+      url: row.url,
+      account: row.account,
+      profile: row.profile,
+      logicalId: row.logicalId,
+      name,
+      conflict: row.conflict,
+      ...(conflictDetails?.length ? { conflictDetails } : {}),
+      paused: row.paused,
+      revision: row.revision,
+      status,
+      reason,
+      ...(row.verifiedId ? { verifiedId: row.verifiedId } : {}),
+      ...(actual ? { actual } : {}),
+      ...(candidateUserId ? { candidateUserId } : {}),
+      ...(evidenceSource ? { evidenceSource } : {}),
+      ...(attemptAt !== undefined ? { attemptAt } : {}),
+      ...(confirmedAt !== undefined ? { confirmedAt } : {}),
+      ...(manual !== undefined ? { manual } : {}),
+      ...(cooldownUntil !== undefined ? { cooldownUntil } : {}),
+      ...(sched?.nextAt !== undefined ? { nextAt: sched.nextAt } : {}),
+      ...(sched?.nextReason ? { nextReason: sched.nextReason } : {}),
+      ruleSource: rule.source,
+      ruleVersion: rule.version,
+      ...(rule.forked ? { ruleForked: true } : {}),
+      ...(local?.history?.length ? { history: local.history } : {}),
+    };
+  }
+
+  /** 同步列出所有账号行判定结果（零网站访问、零模型调用；锁定时返回空数组） */
   list(profile?: string): KeepLoginItem[] {
-    if (this.opts.socialSites) this.ensureSocial();
+    if (this.isLocked()) return [];
     const p = profile?.trim();
-    const list = p ? this.items.filter((i) => i.profile === p) : this.items;
-    return list.map(i => this.toPublic(i));
+    const rows = this.store.list();
+    const filtered = p ? rows.filter(r => r.profile === p) : rows;
+    return filtered.map(r => this.buildItem(r, rows));
+  }
+
+  /** 异步别名（兼容原有 listView 调用方，零网站访问） */
+  async listView(profile?: string): Promise<KeepLoginItem[]> {
+    return this.list(profile);
+  }
+
+  private findRow(id: string): LoginRow | undefined {
+    if (this.isLocked()) return undefined;
+    return this.store.list().find(r => r.id === id);
+  }
+
+  get(id: string): KeepLoginItem {
+    this.assertUnlocked();
+    if (typeof id !== 'string' || !id.trim()) throw new HttpError(400, '缺少 id');
+    const rows = this.store.list();
+    const row = rows.find(r => r.id === id.trim());
+    if (!row) throw new HttpError(404, '未找到该登录态条目');
+    return this.buildItem(row, rows);
   }
 
   groups(): KeepLoginGroup[] {
-    return this.siteGroups ?? [{ id: 'social', name: '社交站点', sites: SOCIAL_LOGIN_SITES.map(s => 'social:' + s.platform) }];
+    if (this.isLocked()) return [];
+    return this.store.groups();
   }
 
   setGroups(input: unknown): KeepLoginGroup[] {
-    const previous = this.siteGroups;
-    this.siteGroups = normalizeGroups(input);
-    try { this.save(); }
-    catch (e) { this.siteGroups = previous; throw e; }
+    this.assertUnlocked();
+    if (!Array.isArray(input)) throw new HttpError(400, '分组必须是数组');
+    const saved = this.store.saveGroups(input as KeepLoginGroup[]);
     this.emitChanged();
-    return this.siteGroups;
+    return saved;
   }
 
-  setProfileNote(id: string, rawNote: unknown): string | undefined {
-    if (this.opts.socialSites) this.ensureSocial();
-    const item = this.get(id);
-    if (typeof rawNote !== 'string') throw new HttpError(400, '备注必须是字符串');
-    const note = rawNote.trim();
-    if (note.length > MAX_PROFILE_NOTE_LEN) throw new HttpError(400, `备注最多 ${MAX_PROFILE_NOTE_LEN} 字`);
-    const key = siteKeyOf(item);
-    const previous = this.profileNotes;
-    const next: Record<string, Record<string, string>> = { ...previous };
-    const byProfile = { ...(previous[key] ?? {}) };
-    if (note) {
-      byProfile[item.profile] = note;
-      next[key] = byProfile;
-    } else {
-      delete byProfile[item.profile];
-      if (Object.keys(byProfile).length) next[key] = byProfile;
-      else delete next[key];
-    }
-    this.profileNotes = next;
-    try { this.save(); }
-    catch (e) { this.profileNotes = previous; throw e; }
-    this.emitChanged();
-    return note || undefined;
-  }
-
-  private pruneSiteProfileNote(target: Pick<KeepLoginItem, 'source' | 'platform' | 'expectHost' | 'profile'>): void {
-    const key = siteKeyOf(target);
-    if (this.items.some(i => i.profile === target.profile && siteKeyOf(i) === key)) return;
-    const byProfile = this.profileNotes[key];
-    if (!byProfile || !(target.profile in byProfile)) return;
-    const nextByProfile = { ...byProfile };
-    delete nextByProfile[target.profile];
-    const next = { ...this.profileNotes };
-    if (Object.keys(nextByProfile).length) next[key] = nextByProfile;
-    else delete next[key];
-    this.profileNotes = next;
-  }
-
-  private pruneProfileNotes(profileId: string): void {
-    let changed = false;
-    const next: Record<string, Record<string, string>> = {};
-    for (const [key, byProfile] of Object.entries(this.profileNotes)) {
-      if (!(profileId in byProfile)) {
-        next[key] = byProfile;
-        continue;
-      }
-      changed = true;
-      const rest = { ...byProfile };
-      delete rest[profileId];
-      if (Object.keys(rest).length) next[key] = rest;
-    }
-    if (changed) this.profileNotes = next;
-  }
-
-  upsert(input: KeepLoginInput): KeepLoginItem {
-    if (!input || typeof input !== 'object') throw new HttpError(400, '请求体不合法');
-    const fixed = typeof input.id === 'string' ? this.items.find(i => i.id === input.id && i.source === 'social') : undefined;
-    if (fixed) {
-      // 社交站点固定条目：站点信息不可改，只接受别名、开关、指定 cookie、凭据关联与检查间隔
-      input = { id: fixed.id, url: fixed.url, expectHost: fixed.expectHost, name: fixed.name, alias: input.alias, profile: fixed.profile,
-        ...(fixed.account ? { account: fixed.account } : {}),
-        ...(typeof input.enabled === 'boolean' ? { enabled: input.enabled } : {}),
-        ...(input.intervalHours !== undefined ? { intervalHours: input.intervalHours } : {}),
-        ...(typeof input.loginCookie === 'string' ? { loginCookie: input.loginCookie } : {}),
-        ...(typeof input.vaultItemId === 'string' ? { vaultItemId: input.vaultItemId } : {}),
-        ...(typeof input.otpItemId === 'string' ? { otpItemId: input.otpItemId } : {}) };
-    } else if (input.source === 'social') throw new HttpError(400, '社交站点条目是固定的，不能新建');
-    const { url, host } = normalizeUrl(input.url);
-    const id = typeof input.id === 'string' ? input.id.trim() : '';
-    const byId = this.items.find(i => i.id === id);
-    const profile = typeof input.profile === 'string' && input.profile.trim() ? input.profile.trim() : byId?.profile ?? 'default';
-    const expectHost = normalizeHostList([input.expectHost])[0] ?? (byId?.url === url ? byId.expectHost : host);
-    const account = typeof input.account === 'string' ? input.account.trim() || undefined : byId?.account;
-    const existing = byId ?? this.items.find(i => !id.startsWith('vault_') && !(input.source === 'mail' && i.id.startsWith('vault_'))
-      && sameKey(i, { profile, expectHost, account }));
-    if (!fixed && existing?.source === 'social') throw new KeepLoginConflict('social_fixed', existing.name + ' 已在社交站点里');
-    const item: StoredKeepLoginItem = {
-      ...existing,
-      id: existing?.id ?? (id || 'kl_' + crypto.randomBytes(6).toString('hex')),
-      profile, url, expectHost, account, siteLabel: siteLabelFor(expectHost),
-      alias: typeof input.alias === 'string' ? input.alias.trim() || undefined : existing?.alias,
-      name: typeof input.name === 'string' && input.name.trim() ? input.name.trim() : existing?.name ?? expectHost,
-      logoutHosts: input.logoutHosts === undefined ? existing?.logoutHosts ?? [] : normalizeHostList(input.logoutHosts),
-      intervalHours: normalizeIntervalHours(input.intervalHours, existing?.intervalHours),
-      enabled: typeof input.enabled === 'boolean' ? input.enabled : existing?.enabled ?? true,
-      source: fixed ? 'social' : input.source === 'mail' ? 'mail' : existing?.source === 'social' ? 'manual' : existing?.source ?? 'manual',
-      mailAccountId: typeof input.mailAccountId === 'string' && input.mailAccountId || existing?.mailAccountId,
+  /** 返回脱敏后的旧数据迁移报告（已解锁会话可读，仅保留必要字段并去除 URL 与路径） */
+  migrationReport(): Record<string, unknown> | null {
+    this.assertUnlocked();
+    const raw = this.store.migrationReport?.() ?? null;
+    if (!raw || typeof raw !== 'object') return null;
+    const pendingRaw = Array.isArray(raw.pending) ? raw.pending : [];
+    const pending = pendingRaw
+      .filter((p): p is Record<string, unknown> => Boolean(p) && typeof p === 'object')
+      .map(p => ({
+        ...(typeof p.sourceId === 'string' ? { sourceId: p.sourceId } : {}),
+        ...(typeof p.source === 'string' ? { source: p.source } : {}),
+        ...(typeof p.siteId === 'string' ? { siteId: p.siteId } : {}),
+        ...(typeof p.profile === 'string' ? { profile: p.profile } : {}),
+        ...(typeof p.reason === 'string' ? { reason: p.reason } : {}),
+      }));
+    const verifiedRaw = raw.verified && typeof raw.verified === 'object'
+      ? (raw.verified as Record<string, unknown>)
+      : null;
+    return {
+      ...(typeof raw.version === 'number' ? { version: raw.version } : {}),
+      ...(typeof raw.dryRun === 'boolean' ? { dryRun: raw.dryRun } : {}),
+      ...(typeof raw.total === 'number' ? { total: raw.total } : {}),
+      ...(typeof raw.merged === 'number' ? { merged: raw.merged } : {}),
+      ...(typeof raw.imported === 'number' ? { imported: raw.imported } : {}),
+      ...(typeof raw.skipped === 'number' ? { skipped: raw.skipped } : {}),
+      pending,
+      ...(typeof raw.groups === 'number' ? { groups: raw.groups } : {}),
+      ...(verifiedRaw ? {
+        verified: {
+          ...(typeof verifiedRaw.ok === 'boolean' ? { ok: verifiedRaw.ok } : {}),
+          ...(typeof verifiedRaw.accountCount === 'number' ? { accountCount: verifiedRaw.accountCount } : {}),
+          ...(typeof verifiedRaw.groupCount === 'number' ? { groupCount: verifiedRaw.groupCount } : {}),
+          ...(typeof verifiedRaw.pendingCount === 'number' ? { pendingCount: verifiedRaw.pendingCount } : {}),
+          ...(typeof verifiedRaw.conflictCount === 'number' ? { conflictCount: verifiedRaw.conflictCount } : {}),
+        },
+      } : {}),
     };
-    if (existing && !sameKey(item, existing)) {
-      delete item.cookies;
-      delete item.vaultItemId;
-      delete item.otpItemId;
-      delete item.loginCookie;
-      delete item.renewState;
-      delete item.notifiedAt;
-      delete item.lastResult;
-      delete item.title;
-      delete item.finalUrl;
-      delete item.error;
-      delete item.nextDueAt;
-      selectCookie(item, this.now());
+  }
+
+  /** 新增或部分更新账号行（换绑/改账号会生成新修订并自动作废旧结论） */
+  upsert(input: KeepLoginInput): KeepLoginItem {
+    this.assertUnlocked();
+    if (!input || typeof input !== 'object') throw new HttpError(400, '请求体不合法');
+    const prev = input.id ? this.findRow(input.id) : undefined;
+    const saved = this.store.save(input);
+    const item = this.buildItem(saved);
+    const bindingChanged = !prev || prev.revision !== saved.revision || prev.profile !== saved.profile;
+    if (bindingChanged) {
+      this.latestSeq.set(saved.id, ++this.reqSeq);
+      this.manualLoginWatch.delete(saved.id);
     }
-    if (existing) this.items[this.items.indexOf(existing)] = item;
-    else this.items.push(item);
-    this.mergeDuplicate(item);
-    for (const key of ['loginCookie', 'vaultItemId', 'otpItemId'] as const) {
-      if (typeof input[key] === 'string') item[key] = input[key].trim() || undefined;
-    }
-    if (item.loginCookie !== existing?.loginCookie) {
-      if (item.renewState === 'unchanged') {
-        delete item.notifiedAt;
-        if (item.error === '续期未生效') delete item.error;
-      }
-      delete item.renewState;
-      selectCookie(item, this.now());
-    }
-    if (item.lastCheckAt !== undefined && (item.loginCookie !== existing?.loginCookie || existing?.intervalHours !== item.intervalHours)) {
-      item.nextDueAt = this.next(item);
-    }
-    if (existing && (existing.profile !== item.profile || siteKeyOf(existing) !== siteKeyOf(item))) {
-      this.pruneSiteProfileNote(existing);
-    }
-    this.register(item, typeof input.enabled === 'boolean');
-    this.save();
+    this.syncRowSchedule(saved, item, bindingChanged ? this.now() : undefined);
     this.emitChanged();
-    return this.toPublic(item);
+    return item;
   }
 
-  private mergeDuplicate(item: StoredKeepLoginItem) {
-    const other = this.items.find(i => i !== item && canMerge(i, item));
-    if (!other || other.source === 'social') return;
-    mergeLinks(item, other);
-    this.items.splice(this.items.indexOf(other), 1);
-    if (this.started) this.engine.unregister(jobId(other.id));
-  }
-
-  remove(id: string): boolean {
-    if (typeof id !== 'string' || !id.trim()) throw new HttpError(400, '缺少 id');
-    const idx = this.items.findIndex(i => i.id === id);
-    if (idx < 0) return false;
-    if (this.items[idx]!.source === 'social') {
-      throw new KeepLoginConflict('social_fixed', '社交站点固定显示，不需要时可以暂停');
-    }
-    const [removed] = this.items.splice(idx, 1);
-    if (this.started) this.engine.unregister(jobId(id));
-    this.pruneSiteProfileNote(removed!);
-    this.save();
-    this.emitChanged();
-    return true;
-  }
-
-  syncFromMail(accounts: readonly KeepLoginMailSyncAccount[]): void {
-    const active = new Set<string>();
-    for (const acc of accounts) {
-      if (!acc?.id || !acc.keepLogin || !acc.webLoginUrl) continue;
-      let normalized;
-      try { normalized = normalizeUrl(acc.webLoginUrl); } catch { continue; }
-      active.add(acc.id);
-      const existing = this.items.find(i => i.source === 'mail' && i.mailAccountId === acc.id);
-      const account = acc.email?.trim() || '';
-      const name = account || normalized.host;
-      const profile = acc.profile?.trim() || 'default';
-      if (existing && existing.url === normalized.url && existing.name === name && existing.profile === profile
-        && existing.expectHost === normalized.host && existing.account === (account || undefined)) continue;
-      this.upsert({ id: existing?.id ?? 'mail_' + acc.id, profile, source: 'mail', account, name,
-        mailAccountId: acc.id, url: normalized.url, expectHost: normalized.host });
-    }
-    for (const item of [...this.items]) {
-      if (item.source === 'mail' && !active.has(item.mailAccountId ?? '')) this.remove(item.id);
-    }
-  }
-
-  syncFromVaultLogins(
-    accounts: Array<{ id: string; title?: string; url?: string; username?: string; profile?: string; otpItemId?: string }>,
-    existingVaultIds?: ReadonlySet<string>,
-  ): void {
-    const active = new Set<string>();
-    for (const acc of accounts) {
-      const profile = acc.profile?.trim();
-      if (!acc.id || !profile || !acc.url) continue;
-      let normalized;
-      try { normalized = normalizeUrl(acc.url); } catch { continue; }
-      active.add(acc.id);
-      const { url, host: expectHost } = normalized;
-      const account = acc.username?.trim() || undefined;
-      const name = acc.title?.trim() || expectHost;
-      const item = this.items.find(i => i.source === 'manual' && i.vaultItemId === acc.id)
-        ?? this.items.find(i => i.source === 'manual' && !i.vaultItemId && sameKey(i, { profile, expectHost, account }));
-      const otpItemId = acc.otpItemId ?? item?.otpItemId;
-      if (item?.vaultItemId === acc.id && item.profile === profile && item.url === url && item.expectHost === expectHost
-        && item.account === account && item.name === name && item.otpItemId === otpItemId) continue;
-      this.upsert({ id: item?.id ?? 'vault_' + acc.id, source: 'manual', vaultItemId: acc.id, profile, url, expectHost,
-        account: account ?? '', name, otpItemId, enabled: item?.enabled ?? true });
-    }
-    for (const item of [...this.items]) {
-      if (item.source !== 'manual' || !item.vaultItemId) continue;
-      // 手动关联的凭据可以没有浏览器身份，只有完整快照才能确认它已删除。
-      if ((item.id.startsWith('vault_') && !active.has(item.vaultItemId))
-        || (existingVaultIds && !existingVaultIds.has(item.vaultItemId))) this.remove(item.id);
-    }
-  }
-
+  /** 删除本机浏览器身份：仅清除本机映射，保留共享绑定 */
   removeProfile(profileId: string): void {
     if (!profileId || profileId === 'default') return;
-    for (const item of [...this.items]) if (item.profile === profileId) {
-      this.items.splice(this.items.indexOf(item), 1);
-      if (this.started) this.engine.unregister(jobId(item.id));
+    if (!this.isLocked()) {
+      this.store.removeProfile(profileId);
     }
-    this.pruneProfileNotes(profileId);
-    this.save();
+    for (const [id, watch] of this.manualLoginWatch) {
+      if (watch.profile === profileId) this.manualLoginWatch.delete(id);
+    }
+    for (const [key, timer] of this.pendingPages) {
+      if (key.startsWith(profileId + ':')) {
+        clearTimeout(timer);
+        this.pendingPages.delete(key);
+      }
+    }
+    this.rebuildSchedules();
     this.emitChanged();
+  }
+
+  /** 隐私库锁定时清空上下文、取消待运行任务并递增 epoch 拒绝迟到写入 */
+  onVaultLocked(): void {
+    this.lockEpoch++;
+    this.clearPendingTimers();
+    this.manualLoginWatch.clear();
+    this.ruleDrafts.clear();
+    this.scheduleMap.clear();
+    this.unregisterAllJobs();
+    this.emitChanged();
+  }
+
+  /** 隐私库解锁后重新加载配置、核对版本并重建调度 */
+  onVaultUnlocked(): void {
+    this.lockEpoch++;
+    this.rebuildSchedules();
+    this.emitChanged();
+  }
+
+  /** 外部同步或恢复快照后通知重建调度 */
+  onStoreChanged(): void {
+    if (this.isLocked()) return;
+    this.rebuildSchedules();
+    this.emitChanged();
+  }
+
+  /** 触发旧 keep-login.json 迁移（由数据代理事务执行） */
+  async migrateFromLegacy(file: string, mail?: unknown[]): Promise<unknown> {
+    this.assertUnlocked();
+    const profiles = this.opts.listProfiles ? this.opts.listProfiles() : ['default'];
+    const result = await this.store.migrate(file, profiles, mail);
+    this.migrationReady = true;
+    this.rebuildSchedules();
+    this.emitChanged();
+    return result;
   }
 
   start(): void {
     if (this.started) return;
     this.started = true;
-    for (const item of this.items) this.register(item);
+    this.rebuildSchedules();
   }
 
   stop(): void {
     if (!this.started) return;
     this.started = false;
+    this.lockEpoch++;
+    this.clearPendingTimers();
+    this.manualLoginWatch.clear();
+    this.unregisterAllJobs();
+  }
+
+  private clearPendingTimers(): void {
     for (const timer of this.pendingPages.values()) clearTimeout(timer);
     this.pendingPages.clear();
-    for (const item of this.items) this.engine.unregister(jobId(item.id));
+    for (const timer of this.expiryTimers.values()) clearTimeout(timer);
+    this.expiryTimers.clear();
   }
 
-  private next(item: StoredKeepLoginItem) {
-    return computeNextRefreshAt(item, this.now(), () => this.random());
+  private syncExpiryTimer(rowId: string, item: KeepLoginItem): void {
+    const prev = this.expiryTimers.get(rowId);
+    if (prev) {
+      clearTimeout(prev);
+      this.expiryTimers.delete(rowId);
+    }
+    if (!this.started || this.isLocked()) return;
+    if (item.status !== 'in' || item.confirmedAt === undefined) return;
+    const remaining = item.confirmedAt + STALE_MS - this.now();
+    if (remaining <= 0) return;
+    const delay = Math.min(remaining + 10, 2_147_483_647);
+    const timer = setTimeout(() => {
+      this.expiryTimers.delete(rowId);
+      if (!this.started || this.isLocked()) return;
+      this.emitChanged();
+    }, delay);
+    timer.unref?.();
+    this.expiryTimers.set(rowId, timer);
   }
 
-  private schedule(item: StoredKeepLoginItem) {
-    return { kind: 'nextAt' as const, nextAt: () => item.nextDueAt ?? null };
+  private unregisterAllJobs(): void {
+    for (const id of this.registeredIds) {
+      this.engine.unregister(jobId(id));
+    }
+    this.registeredIds.clear();
   }
 
-  private register(item: StoredKeepLoginItem, explicit = false) {
-    if (!this.started) return;
+  private canAutoSchedule(row: LoginRow, item: KeepLoginItem): boolean {
+    if (!this.migrationReady || this.isSnapshotRestoring()) return false;
+    if (row.conflict) return false;
+    if (!row.logicalId || !row.profile || !this.hasLocalProfile(row.profile)) return false;
+    if (row.paused) return false;
+    if (item.status === 'out') return false;
+    const rule = this.resolveRule(row);
+    if (rule.error) return false;
+    return true;
+  }
+
+  private computeNextSchedule(row: LoginRow, item: KeepLoginItem, immediateAt?: number): ScheduleInfo {
     const now = this.now();
-    item.nextDueAt = Math.max(item.nextDueAt ?? now + Math.round((1 + this.random() * 4) * 60_000),
-      item.backoffUntil ?? 0, (item.lastRefreshAt ?? -Infinity) + 1_800_000);
-    const id = this.engine.upsertKeyed({
-      id: KEEP_LOGIN_JOB, owner: 'browser.keepLogin',
-      title: '登录态续期：' + (item.account ? item.siteLabel + ' · ' + item.account : item.name),
-      group: 'browser', lane: 'network', cost: 'medium', overlap: 'skip', timeoutMs: 90_000,
-      schedule: this.schedule(item), initialAt: item.nextDueAt,
+    if (!this.migrationReady) return { nextReason: '等待旧数据迁移完成' };
+    if (this.isSnapshotRestoring()) return { nextReason: '快照恢复复核期间暂停检查' };
+    if (row.conflict) return { nextReason: '等待解决绑定冲突' };
+    if (!row.logicalId) return { nextReason: '未绑定身份' };
+    if (!row.profile || !this.hasLocalProfile(row.profile)) return { nextReason: '本机缺少对应身份' };
+    if (row.paused) return { nextReason: '已暂停自动检查' };
+    if (item.status === 'out') return { nextReason: '等待用户手动登录' };
+    const rule = this.resolveRule(row);
+    if (rule.error) return { nextReason: '等待修复站点规则' };
+
+    if (item.cooldownUntil && item.cooldownUntil > now) {
+      return { nextAt: item.cooldownUntil, nextReason: '冷却结束后检查' };
+    }
+    if (immediateAt !== undefined) {
+      return { nextAt: Math.max(now, immediateAt), nextReason: '待复查' };
+    }
+    const base = item.confirmedAt ?? item.attemptAt;
+    if (base === undefined) {
+      const jitter = Math.round((1 + this.random() * 4) * 60_000);
+      return { nextAt: now + jitter, nextReason: '首次例行检查' };
+    }
+    const jitter = Math.round(this.random() * 2 * 3_600_000);
+    return { nextAt: Math.max(now + 60_000, base + DEFAULT_INTERVAL_MS + jitter), nextReason: '例行检查' };
+  }
+
+  private syncRowSchedule(row: LoginRow, item: KeepLoginItem, immediateAt?: number): void {
+    const info = this.computeNextSchedule(row, item, immediateAt);
+    this.scheduleMap.set(row.id, info);
+    this.syncExpiryTimer(row.id, item);
+    if (!this.started || this.isLocked()) return;
+
+    if (!this.canAutoSchedule(row, item) || info.nextAt === undefined) {
+      if (this.registeredIds.has(row.id)) {
+        this.engine.unregister(jobId(row.id));
+        this.registeredIds.delete(row.id);
+      }
+      return;
+    }
+
+    const sched = { kind: 'nextAt' as const, nextAt: () => this.scheduleMap.get(row.id)?.nextAt ?? null };
+    const jid = this.engine.upsertKeyed({
+      id: KEEP_LOGIN_JOB,
+      owner: 'browser.keepLogin',
+      title: '登录态检查：' + (row.account ? `${item.siteId} · ${row.account}` : item.name),
+      group: 'browser',
+      lane: 'network',
+      cost: 'medium',
+      overlap: 'skip',
+      timeoutMs: 90_000,
+      schedule: sched,
+      initialAt: info.nextAt,
       onPauseChange: paused => {
-        item.enabled = !paused;
-        this.save();
+        if (this.isLocked()) return;
+        this.store.save({ id: row.id, paused });
+        this.rebuildSchedules();
         this.emitChanged();
       },
       beforeManualRun: () => {
-        try { this.assertAvailable(item); }
-        catch (e) {
+        try {
+          const fresh = this.findRow(row.id);
+          if (!fresh) throw new HttpError(404, '未找到条目');
+          this.assertCheckable(fresh);
+        } catch (e) {
           if (e instanceof KeepLoginConflict) throw new ScheduleError(e.status, e.code, e.message);
           throw e;
         }
       },
-      run: ctx => this.enqueue(async () => {
-        if (ctx.signal.aborted || !this.started || !this.items.includes(item)) return;
-        const now = this.now();
-        if (ctx.manual) this.assertAvailable(item);
-        else if (!item.enabled || (item.nextDueAt ?? 0) > now) {
-          ctx.skip('已暂停或尚未到期');
-          ctx.setNextAt(item.nextDueAt ?? null);
+      run: async ctx => {
+        if (ctx.signal.aborted || !this.started || this.isLocked() || this.isSnapshotRestoring()) {
+          ctx.skip('服务未运行、隐私库已锁定或处于快照恢复复核期');
           return;
         }
-        const cooldown = this.socialCooldown(item);
-        if (cooldown) {
-          item.nextDueAt = cooldown;
-          ctx.skip('站点冷却中');
-        } else if (item.source === 'social' && await this.socialLoggedIn(item) === false) {
-          this.markSocialLoggedOut(item, now);
-          ctx.skip('未登录，跳过');
-        } else if (!this.canRunBackgroundScan()) {
-          item.nextDueAt = now + 1_800_000;
-          ctx.skip('当前主机不支持后台访问');
-        } else {
-          const session = this.opts.getSession(item.profile);
+        const fresh = this.findRow(row.id);
+        if (!fresh) {
+          ctx.skip('条目已删除');
+          return;
+        }
+        const current = this.buildItem(fresh);
+        if (!ctx.manual) {
+          if (!this.canAutoSchedule(fresh, current)) {
+            ctx.skip(this.scheduleMap.get(row.id)?.nextReason ?? '当前不执行自动检查');
+            ctx.setNextAt(null);
+            return;
+          }
+          if (current.cooldownUntil && current.cooldownUntil > this.now()) {
+            this.scheduleMap.set(row.id, { nextAt: current.cooldownUntil, nextReason: '冷却结束后检查' });
+            ctx.skip('站点冷却中');
+            ctx.setNextAt(current.cooldownUntil);
+            return;
+          }
+          if (!this.canRunBackgroundScan()) {
+            const later = this.now() + 1_800_000;
+            this.scheduleMap.set(row.id, { nextAt: later, nextReason: '当前主机不支持后台访问' });
+            ctx.skip('当前主机不支持后台访问');
+            ctx.setNextAt(later);
+            return;
+          }
+          const session = this.opts.getSession(fresh.profile);
           if (session.isUserControl() || session.displayState() === 'front') {
-            const first = item.deferredSince === undefined;
-            item.deferredSince ??= now;
-            item.nextDueAt = now + 60_000;
-            if (first) { this.save(); this.emitChanged(); }
+            const later = this.now() + 60_000;
+            this.scheduleMap.set(row.id, { nextAt: later, nextReason: '用户正在操作浏览器' });
             ctx.skip('用户正在操作');
-          } else {
-            await this.runSingleCheck(item, session, !!ctx.manual);
+            ctx.setNextAt(later);
+            return;
           }
         }
-        ctx.setNextAt(item.nextDueAt ?? null);
-      }),
-    }, item.id);
-    if (!item.enabled) this.engine.pause(id);
-    else if (explicit) this.engine.resume(id);
-    this.engine.reschedule(id, this.schedule(item));
+        await this.checkNow(row.id);
+        ctx.setNextAt(this.scheduleMap.get(row.id)?.nextAt ?? null);
+      },
+    }, row.id);
+    this.registeredIds.add(row.id);
+    if (row.paused) this.engine.pause(jid);
+    else this.engine.resume(jid);
+    this.engine.reschedule(jid, sched);
   }
 
-  /** 串行化单次检查，确保同一时刻只跑一个 */
+  private rebuildSchedules(): void {
+    if (this.isLocked()) {
+      this.scheduleMap.clear();
+      this.clearPendingTimers();
+      this.unregisterAllJobs();
+      return;
+    }
+    const rows = this.store.list();
+    const keepIds = new Set(rows.map(r => r.id));
+    for (const id of [...this.registeredIds]) {
+      if (!keepIds.has(id)) {
+        this.engine.unregister(jobId(id));
+        this.registeredIds.delete(id);
+        this.scheduleMap.delete(id);
+      }
+    }
+    for (const [id, timer] of this.expiryTimers) {
+      if (!keepIds.has(id)) {
+        clearTimeout(timer);
+        this.expiryTimers.delete(id);
+      }
+    }
+    for (const row of rows) {
+      const item = this.buildItem(row, rows);
+      const prev = this.scheduleMap.get(row.id);
+      this.syncRowSchedule(row, item, prev?.nextAt);
+    }
+  }
+
   private enqueue<T>(fn: () => Promise<T>): Promise<T> {
     const next = this.checkChain.then(fn, fn);
     this.checkChain = next.then(() => undefined, () => undefined);
     return next;
   }
 
-  get(id: string) {
-    if (typeof id !== 'string' || !id.trim()) throw new HttpError(400, '缺少 id');
-    const item = this.items.find(i => i.id === id);
-    if (!item) throw new HttpError(404, '未找到该保持登录条目');
-    return item;
-  }
-
-  /** 社交站点没登录：不访问页面、不发掉线提醒，按间隔再看 */
-  private markSocialLoggedOut(item: StoredKeepLoginItem, now: number) {
-    const changed = item.lastResult !== 'logged_out' || item.error !== '未登录';
-    item.lastResult = 'logged_out';
-    item.error = '未登录';
-    delete item.renewState;
-    item.nextDueAt = now + item.intervalHours * 3_600_000;
-    if (changed) { this.save(); this.emitChanged(); }
-  }
-
-  private assertAvailable(item: StoredKeepLoginItem, login = false) {
-    if (item.backoffUntil && item.backoffUntil > this.now()) {
-      throw new KeepLoginConflict('risk_backoff', '风控退避至 ' + new Date(item.backoffUntil).toISOString());
+  private assertCheckable(row: LoginRow): KeepLoginSessionLike {
+    this.assertUnlocked();
+    if (this.isSnapshotRestoring()) {
+      throw new KeepLoginConflict('snapshot_restoring', '快照恢复复核期间暂停登录态检查');
     }
-    const cooldown = this.socialCooldown(item);
-    if (cooldown) throw new KeepLoginConflict('site_cooldown', '站点冷却至 ' + new Date(cooldown).toISOString());
-    const session = this.opts.getSession(item.profile);
-    if (session.isUserControl() || (!login && session.displayState() === 'front')) {
+    if (row.conflict) throw new KeepLoginConflict('binding_conflict', '存在绑定冲突，请先解决冲突');
+    if (!row.logicalId) throw new KeepLoginConflict('unbound', '尚未绑定浏览器身份');
+    if (!row.profile || !this.hasLocalProfile(row.profile)) {
+      throw new KeepLoginConflict('missing_profile', '本机缺少对应浏览器身份');
+    }
+    const rule = this.resolveRule(row);
+    if (rule.error) throw new KeepLoginConflict('rule_error', rule.error);
+    const local = readLocalState(row.local);
+    const cooldown = this.siteCooldownUntil(row, local);
+    if (cooldown) throw new KeepLoginConflict('cooldown', '站点冷却至 ' + new Date(cooldown).toISOString());
+    const session = this.opts.getSession(row.profile);
+    if (session.isUserControl() || session.displayState() === 'front') {
       throw new KeepLoginConflict('browser_busy', '用户正在操作内置浏览器');
     }
     return session;
   }
 
-  async checkNow(id: string): Promise<KeepLoginItem> {
-    this.assertAvailable(this.get(id));
-    return this.enqueue(async () => {
-      const item = this.get(id);
-      const session = this.assertAvailable(item);
-      if (item.source === 'social' && await this.socialLoggedIn(item) === false) {
-        this.markSocialLoggedOut(item, this.now());
-      } else await this.runSingleCheck(item, session, true);
-      this.reschedule(item);
-      return this.toPublic(item);
-    });
-  }
-
-  private reschedule(item: StoredKeepLoginItem) {
-    if (this.started && this.items.includes(item)) this.engine.reschedule(jobId(item.id), this.schedule(item));
-  }
-
-  async login(id: string, resolve: (item: KeepLoginItem) => Promise<LoginPlan | null>): Promise<KeepLoginLoginResult> {
-    if (this.loggingIn) throw new KeepLoginConflict('login_busy', '已有一键登录正在进行');
-    const item = this.get(id);
-    this.assertAvailable(item, true);
-    this.loggingIn = true;
+  /** 立即执行只读检查（同账号重复请求自动合并，跨身份串行排队，发起前复核目标是否变更） */
+  checkNow(id: string): Promise<KeepLoginItem> {
+    let initialRow: LoginRow;
+    let initialRule: ResolvedSiteRule;
+    let trimmed: string;
     try {
-      return await this.enqueue(async () => {
-        const session = this.assertAvailable(item, true);
-        if (!session.runLoginFlow || !this.items.includes(item)) return { ok: false, step: 'open', message: '无法启动登录' };
-        let result: KeepLoginLoginResult;
-        try {
-          const plan = await resolve(stripInternal(item));
-          if (!plan || !this.items.includes(item)) return { ok: false, step: 'credentials', message: '请检查关联凭据' };
-          result = await session.runLoginFlow(item.url, plan, AbortSignal.timeout(90_000));
-        } catch {
-          return { ok: false, step: 'login', message: '登录中断，请在浏览器中手动完成' };
-        }
-        if (this.items.includes(item)) {
-          if (result.ok) await this.runSingleCheck(item, session, true);
-          else if (result.step === 'risk') {
-            this.applyRisk(item, this.now(), result.message);
-            this.save();
-            this.emitChanged();
-          }
-          this.reschedule(item);
-        }
-        return result;
-      });
-    } finally { this.loggingIn = false; }
-  }
+      this.assertUnlocked();
+      trimmed = typeof id === 'string' ? id.trim() : '';
+      if (!trimmed) throw new HttpError(400, '缺少 id');
+      const existing = this.inFlight.get(trimmed);
+      if (existing) return existing;
 
-  private waitingItems(profile: string, origin: string) {
-    return this.items.filter(item => item.profile === profile && item.enabled && (
-      (item.lastResult === 'risk' && wasWaiting(item.error, item.title) && new URL(item.url).origin === origin) ||
-      (origin === 'https://myaccount.google.com' && !!item.account &&
-        ['accounts.google.com', 'myaccount.google.com'].includes(item.expectHost) &&
-        (item.lastResult === 'logged_out' || item.lastResult === 'error' || !item.lastResult))
-    ));
-  }
-
-  observeTabs(profile: string, tabs: readonly { targetId: string; url: string }[]) {
-    if (!this.started || !this.items.some(i => i.profile === profile && i.enabled)) return;
-    for (const { targetId, url } of tabs) {
-      if (!URL.canParse(url)) continue;
-      const origin = new URL(url).origin;
-      const key = profile + ':' + targetId;
-      if (this.pendingPages.has(key) || !this.waitingItems(profile, origin).length) continue;
-      // 同次导航可能多次通知标题、加载状态和页签列表变化。
-      const schedule = (delay: number, retry: boolean) => setTimeout(() => {
-        void this.enqueue(() => this.recoverPage(profile, targetId, origin))
-          .then(loading => {
-            // DOMContentLoaded 可能晚于标题变化，且后续不一定还有标题事件。
-            if (loading && retry && this.started && this.pendingPages.get(key) === timer) {
-              this.pendingPages.set(key, schedule(4500, false));
-            } else this.pendingPages.delete(key);
-          })
-          .catch(() => this.pendingPages.delete(key));
-      }, delay);
-      const timer = schedule(1500, true);
-      this.pendingPages.set(key, timer);
+      const found = this.findRow(trimmed);
+      if (!found) throw new HttpError(404, '未找到该登录态条目');
+      this.assertCheckable(found);
+      initialRow = found;
+      initialRule = this.resolveRule(found);
+    } catch (e) {
+      return Promise.reject(e);
     }
+
+    const reqSeq = ++this.reqSeq;
+    this.latestSeq.set(trimmed, reqSeq);
+    const lockEpoch = this.lockEpoch;
+    const expectedRevision = initialRow.revision;
+    const expectedProfile = initialRow.profile;
+    const expectedRuleVersion = initialRule.version;
+
+    const promise = this.enqueue(async () => {
+      // 旧检查发起前复核：排队期间若锁库、恢复快照、换绑、改规则或有更新请求，直接中止不访问网站
+      if (this.lockEpoch !== lockEpoch || this.isLocked()) {
+        throw new KeepLoginConflict('vault_locked', '隐私库已锁定');
+      }
+      if (this.isSnapshotRestoring()) {
+        throw new KeepLoginConflict('snapshot_restoring', '快照恢复复核期间暂停登录态检查');
+      }
+      if (this.latestSeq.get(trimmed) !== reqSeq) {
+        throw new KeepLoginConflict('stale_check', '账号绑定或规则已变更，已取消旧检查');
+      }
+      const row = this.findRow(trimmed);
+      if (!row) throw new HttpError(404, '条目已不存在');
+      if (row.revision !== expectedRevision || row.profile !== expectedProfile) {
+        throw new KeepLoginConflict('stale_check', '账号绑定已变更，已取消旧检查');
+      }
+      const rule = this.resolveRule(row);
+      if (rule.version !== expectedRuleVersion || rule.error) {
+        throw new KeepLoginConflict('stale_check', '站点规则已变更，已取消旧检查');
+      }
+      const session = this.assertCheckable(row);
+      await this.runSingleCheck(row, rule, session, reqSeq, lockEpoch);
+      const after = this.findRow(trimmed);
+      return after ? this.buildItem(after) : this.buildItem(row);
+    }).finally(() => {
+      if (this.inFlight.get(trimmed) === promise) {
+        this.inFlight.delete(trimmed);
+      }
+    });
+
+    this.inFlight.set(trimmed, promise);
+    return promise;
   }
 
-  private async recoverPage(profile: string, targetId: string, origin: string) {
-    if (!this.started || !this.waitingItems(profile, origin).length) return;
-    const session = this.opts.getSession(profile);
-    const page = await session.loadedLoginPage?.(targetId);
-    if (page && !page.complete) return true;
-    if (!page?.complete || !page.signedIn || !page.text.trim() || !page.status ||
-        page.status < 200 || page.status >= 300 || new URL(page.finalUrl).origin !== origin) return;
-    const raw = await session.cookies(true);
-    if (!this.started) return;
-    const now = this.now();
-    for (const item of this.waitingItems(profile, origin)) {
-      if (!(page.startedAt > (item.lastCheckAt ?? 0)) || page.startedAt > now ||
-          evaluateKeepLoginPage(page, item).result !== 'ok') continue;
-      const account = extractAccountFromTitle(page.account) ?? extractAccountFromTitle(page.title);
-      if (item.account && item.account.toLowerCase() !== account?.toLowerCase()) continue;
-      if (item.platform && loggedInFrom(raw, item.platform) !== true) continue;
-      const cookies = cookieInfo(raw.filter(c => !!c.value), item.expectHost);
-      if (!pickLoginCookie(cookies, item.expectHost, item.loginCookie, now).name) continue;
-      item.lastCheckAt = now;
-      item.lastResult = 'ok';
-      item.title = page.title;
-      delete item.finalUrl;
-      delete item.riskStreak;
-      delete item.backoffUntil;
-      delete item.error;
-      delete item.notifiedAt;
-      updateCookies(item, cookies, now);
-      item.nextDueAt = this.next(item);
-      this.save();
-      this.reschedule(item);
-      this.emitChanged();
-    }
-  }
-
-  private applyRisk(item: StoredKeepLoginItem, now: number, reason: string) {
-    item.lastResult = 'risk';
-    item.error = reason;
-    item.riskStreak = (item.riskStreak ?? 0) + 1;
-    item.backoffUntil = now + riskBackoffHours(item.riskStreak) * 3_600_000;
-    item.nextDueAt = item.backoffUntil;
-    if (item.source === 'social' && item.platform) {
-      try { this.opts.social?.markBlocked(item.platform, reason); } catch { /* 冷却写不了不影响退避 */ }
-    }
-  }
-
-  private async runSingleCheck(item: StoredKeepLoginItem, session: KeepLoginSessionLike, manual: boolean): Promise<void> {
+  private async runSingleCheck(
+    row: LoginRow,
+    rule: ResolvedSiteRule,
+    session: KeepLoginSessionLike,
+    reqSeq: number,
+    lockEpoch: number,
+  ): Promise<void> {
     const visit = this.opts.visitTab ?? defaultVisitTab;
-    const prevResult = item.lastResult;
     const checkedAt = this.now();
-    const oldExpiry = item.cookieExpiresAt;
-    const due = !manual && expiryRefreshAt(item) <= checkedAt;
-    item.lastRefreshAt = checkedAt;
-    delete item.deferredSince;
+    const expectedRevision = row.revision;
+    const expectedProfile = row.profile;
+    const expectedRuleVersion = rule.version;
 
-    let snap: PageCheckSnapshot;
+    let snap: PageSnapshot | null = null;
+    let visitError: string | null = null;
     try {
       const cdp = await session.cdpUrl();
-      snap = await visit(cdp, item.url, { timeoutMs: TAB_TIMEOUT_MS, dwellMs: TAB_DWELL_MS });
+      snap = await visit(cdp, row.url, { timeoutMs: TAB_TIMEOUT_MS, dwellMs: TAB_DWELL_MS });
     } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      item.lastCheckAt = checkedAt;
-      item.error = msg;
-      // 超时 / 导航失败不覆盖上次 ok / logged_out 判断
-      if (prevResult !== 'ok' && prevResult !== 'logged_out') {
-        item.lastResult = 'error';
-      }
-      item.nextDueAt = this.next(item);
-      this.save();
-      this.emitChanged();
-      return;
+      visitError = sanitizeErrorText(e);
     }
 
-    let evaluation = evaluateKeepLoginPage(snap, {
-      account: item.account,
-      expectHost: item.expectHost,
-      logoutHosts: item.logoutHosts,
-    });
+    // 写入前严格校验：锁定状态、快照恢复态、账号修订、本机身份实例、规则版本、请求序号全部必须仍匹配
+    if (this.lockEpoch !== lockEpoch || this.isLocked() || this.isSnapshotRestoring()) return;
+    if (this.latestSeq.get(row.id) !== reqSeq) return;
+    const fresh = this.findRow(row.id);
+    if (!fresh || fresh.revision !== expectedRevision || fresh.profile !== expectedProfile) return;
+    if (!this.hasLocalProfile(fresh.profile)) return;
+    const freshRule = this.resolveRule(fresh);
+    if (freshRule.version !== expectedRuleVersion || freshRule.error) return;
 
-    item.lastCheckAt = checkedAt;
-    item.finalUrl = snap.finalUrl;
-    item.title = snap.title;
+    const prevRaw = readLocalState(fresh.local);
+    const prevValid = prevRaw !== null
+      && prevRaw.revision === expectedRevision
+      && prevRaw.profile === expectedProfile
+      && prevRaw.ruleVersion === expectedRuleVersion;
+    const prev = prevValid ? prevRaw : null;
+    const history = [...(prev?.history ?? [])];
 
-    const account = !item.account && evaluation.result === 'ok' && extractAccountFromTitle(snap.title);
-    if (!this.items.includes(item)) return;
-    try {
-      const raw = await session.cookies();
-      // 社交站点以登录 Cookie 为准（与面板一致），页面文案只用来识别风控
-      if (item.platform && evaluation.result !== 'risk') {
-        const loggedIn = loggedInFrom(raw, item.platform);
-        if (loggedIn === true) evaluation = { result: 'ok' };
-        else if (loggedIn === false) evaluation = { result: 'logged_out', reason: evaluation.reason ?? '登录 Cookie 已失效' };
-      }
-      updateCookies(item, cookieInfo(raw, item.expectHost), checkedAt);
-    } catch { /* 读取失败保留上次结果 */ }
-    if (!this.items.includes(item)) return;
-
+    let nextLocal: LocalLoginState;
     let notify = false;
-    if (evaluation.result === 'ok') {
-      item.lastResult = 'ok';
-      delete item.error;
-      delete item.riskStreak;
-      delete item.backoffUntil;
-      if (due && oldExpiry !== undefined) item.renewState = renewalResult(oldExpiry, item.cookieExpiresAt);
-      else if (manual || oldExpiry !== item.cookieExpiresAt) delete item.renewState;
-      if (item.renewState === 'unchanged') {
-        item.error = '续期未生效';
-        notify = item.notifiedAt === undefined;
-      } else delete item.notifiedAt;
-      item.nextDueAt = this.next(item);
-    } else if (evaluation.result === 'unconfirmed') {
-      item.lastResult = 'error';
-      item.error = evaluation.reason;
-      delete item.backoffUntil;
-      delete item.renewState;
-      item.nextDueAt = this.next(item);
-    } else if (evaluation.result === 'risk') {
-      this.applyRisk(item, checkedAt, evaluation.reason ?? '触发站点风控');
+
+    if (visitError !== null || snap === null) {
+      const reason = visitError || '访问站点失败';
+      history.push({ at: checkedAt, status: 'error', reason, ruleSource: rule.source, ruleVersion: rule.version });
+      nextLocal = {
+        revision: expectedRevision,
+        profile: expectedProfile,
+        ruleVersion: expectedRuleVersion,
+        status: 'error',
+        reason,
+        evidenceSource: 'network_error',
+        attemptAt: checkedAt,
+        ...(prev?.confirmedAt !== undefined ? { confirmedAt: prev.confirmedAt } : {}),
+        ...(prev?.manual !== undefined ? { manual: prev.manual } : {}),
+        ...(prev?.actual ? { actual: prev.actual } : {}),
+        ...(prev?.notifiedAt !== undefined ? { notifiedAt: prev.notifiedAt } : {}),
+        ...(prev?.lastEvidence ? { lastEvidence: prev.lastEvidence } : {}),
+        history: history.slice(-MAX_HISTORY),
+      };
     } else {
-      item.lastResult = 'logged_out';
-      item.error = evaluation.reason;
-      delete item.renewState;
-      delete item.riskStreak;
-      delete item.backoffUntil;
-      item.nextDueAt = this.next(item);
-      notify = prevResult !== 'logged_out' || item.notifiedAt === undefined;
+      const sanitizedEvidence = buildSanitizedEvidence(snap, fresh.account, fresh.verifiedId, checkedAt);
+      const evaluation = evaluateWithRule(snap, fresh.account, fresh.verifiedId, rule.spec);
+
+      history.push({
+        at: checkedAt,
+        status: evaluation.status,
+        reason: evaluation.reason,
+        ...(evaluation.actual ? { actual: evaluation.actual } : {}),
+        ruleSource: rule.source,
+        ruleVersion: rule.version,
+      });
+
+      if (evaluation.status === 'in') {
+        this.manualLoginWatch.delete(fresh.id);
+        nextLocal = {
+          revision: expectedRevision,
+          profile: expectedProfile,
+          ruleVersion: expectedRuleVersion,
+          status: 'in',
+          reason: evaluation.reason,
+          ...(evaluation.actual ? { actual: evaluation.actual } : {}),
+          evidenceSource: evaluation.evidenceSource,
+          attemptAt: checkedAt,
+          confirmedAt: checkedAt,
+          manual: false,
+          lastEvidence: sanitizedEvidence,
+          history: history.slice(-MAX_HISTORY),
+        };
+      } else if (evaluation.status === 'out' || evaluation.status === 'mismatch') {
+        notify = prev?.status !== evaluation.status || prev?.notifiedAt === undefined;
+        nextLocal = {
+          revision: expectedRevision,
+          profile: expectedProfile,
+          ruleVersion: expectedRuleVersion,
+          status: evaluation.status,
+          reason: evaluation.reason,
+          ...(evaluation.actual ? { actual: evaluation.actual } : {}),
+          evidenceSource: evaluation.evidenceSource,
+          attemptAt: checkedAt,
+          notifiedAt: notify ? checkedAt : prev?.notifiedAt,
+          lastEvidence: sanitizedEvidence,
+          history: history.slice(-MAX_HISTORY),
+        };
+      } else if (evaluation.status === 'error' && evaluation.risk) {
+        const streak = (prev?.riskStreak ?? 0) + 1;
+        const cooldownUntil = checkedAt + riskBackoffHours(streak) * 3_600_000;
+        const plat = socialPlatformFor(fresh.siteId, fresh.url);
+        if (plat) {
+          try { this.opts.social?.markBlocked(plat, evaluation.reason); } catch { /* ignore */ }
+        }
+        nextLocal = {
+          revision: expectedRevision,
+          profile: expectedProfile,
+          ruleVersion: expectedRuleVersion,
+          status: 'error',
+          reason: evaluation.reason,
+          evidenceSource: evaluation.evidenceSource,
+          attemptAt: checkedAt,
+          ...(prev?.confirmedAt !== undefined ? { confirmedAt: prev.confirmedAt } : {}),
+          ...(prev?.manual !== undefined ? { manual: prev.manual } : {}),
+          ...(prev?.actual ? { actual: prev.actual } : {}),
+          riskStreak: streak,
+          cooldownUntil,
+          lastEvidence: sanitizedEvidence,
+          history: history.slice(-MAX_HISTORY),
+        };
+      } else {
+        nextLocal = {
+          revision: expectedRevision,
+          profile: expectedProfile,
+          ruleVersion: expectedRuleVersion,
+          status: evaluation.status,
+          reason: evaluation.reason,
+          ...(evaluation.actual ? { actual: evaluation.actual } : {}),
+          ...(evaluation.candidateUserId ? { candidateUserId: evaluation.candidateUserId } : {}),
+          evidenceSource: evaluation.evidenceSource,
+          attemptAt: checkedAt,
+          ...(prev?.confirmedAt !== undefined ? { confirmedAt: prev.confirmedAt } : {}),
+          ...(prev?.manual !== undefined ? { manual: prev.manual } : {}),
+          ...(prev?.notifiedAt !== undefined ? { notifiedAt: prev.notifiedAt } : {}),
+          lastEvidence: sanitizedEvidence,
+          history: history.slice(-MAX_HISTORY),
+        };
+      }
     }
-    if (notify) item.notifiedAt = checkedAt;
-    if (account) {
-      item.account = account;
-      this.mergeDuplicate(item);
-      this.register(item);
-    }
-    this.save();
+
+    this.store.writeLocal(fresh.id, expectedRevision, nextLocal as unknown as Record<string, unknown>);
+    const updatedRow = this.findRow(fresh.id) ?? { ...fresh, local: nextLocal as unknown as Record<string, unknown> };
+    const updatedItem = this.buildItem(updatedRow);
+    this.syncRowSchedule(updatedRow, updatedItem);
     this.emitChanged();
-    if (notify) this.emitLoggedOut(this.toPublic(item));
+    if (notify) this.emitLoggedOut(updatedItem);
+  }
+
+  /** 统一动作入口：open / confirm / verifyId / map / ruleHistory / rulePropose / ruleRollback */
+  async action(id: string, actionName: string, input?: unknown): Promise<any> {
+    this.assertUnlocked();
+    const trimmed = typeof id === 'string' ? id.trim() : '';
+    if (!trimmed) throw new HttpError(400, '缺少 id');
+    const row = this.findRow(trimmed);
+    if (!row) throw new HttpError(404, '未找到该登录态条目');
+    if (input && typeof input === 'object' && 'revision' in input && (input as { revision?: unknown }).revision !== undefined) {
+      const rev = (input as { revision?: unknown }).revision;
+      if (typeof rev !== 'string' || rev.trim() !== row.revision) {
+        throw new KeepLoginConflict('stale_revision', '账号状态已更新，请刷新后重试');
+      }
+    }
+
+    switch (actionName) {
+      case 'open':
+        return this.actionOpen(row);
+      case 'confirm':
+        return this.actionConfirm(row);
+      case 'verifyId':
+        return this.actionVerifyId(row, input);
+      case 'map':
+        return this.actionMap(row, input);
+      case 'ruleHistory':
+        return this.actionRuleHistory(row);
+      case 'rulePropose':
+        return this.actionRulePropose(row, input);
+      case 'ruleRollback':
+        return this.actionRuleRollback(row, input);
+      default:
+        throw new HttpError(400, `不支持的操作：${actionName}`);
+    }
+  }
+
+  /** 手动去登录：仅校验绑定并返回 { url, profile }，由 UI 打开浏览器，绝不填表或提交 */
+  private actionOpen(row: LoginRow): { url: string; profile: string } {
+    if (row.conflict) throw new KeepLoginConflict('binding_conflict', '请先解决绑定冲突');
+    if (!row.logicalId) throw new KeepLoginConflict('unbound', '请先绑定浏览器身份');
+    if (!row.profile || !this.hasLocalProfile(row.profile)) {
+      throw new KeepLoginConflict('missing_profile', '本机缺少对应浏览器身份，请先选择本机身份');
+    }
+    this.manualLoginWatch.set(row.id, {
+      profile: row.profile,
+      siteId: normalizeSiteId(row.siteId, row.url),
+      startedAt: this.now(),
+    });
+    return { url: row.url, profile: row.profile };
+  }
+
+  /** 本机手动确认：仅在未确认/失败且无冲突、未明确退出、非账号不符时允许 */
+  private actionConfirm(row: LoginRow): KeepLoginItem {
+    if (row.conflict) throw new KeepLoginConflict('binding_conflict', '存在绑定冲突，不能手动确认');
+    if (!row.logicalId) throw new KeepLoginConflict('unbound', '未绑定浏览器身份，不能手动确认');
+    if (!row.profile || !this.hasLocalProfile(row.profile)) {
+      throw new KeepLoginConflict('missing_profile', '本机缺少对应身份，不能手动确认');
+    }
+    const current = this.buildItem(row);
+    if (current.status === 'out') {
+      throw new KeepLoginConflict('cannot_override_out', '当前已明确退出，请先完成手动登录并重新检查');
+    }
+    if (current.status === 'mismatch') {
+      throw new KeepLoginConflict('cannot_override_mismatch', '当前账号不符，不能手动确认覆盖');
+    }
+    const now = this.now();
+    const rule = this.resolveRule(row);
+    const prevRaw = readLocalState(row.local);
+    const prevValid = prevRaw !== null
+      && prevRaw.revision === row.revision
+      && prevRaw.profile === row.profile
+      && prevRaw.ruleVersion === rule.version;
+    const prev = prevValid ? prevRaw : null;
+    const history = [...(prev?.history ?? []), {
+      at: now,
+      status: 'in' as const,
+      reason: '已登录 · 手动确认',
+      ruleSource: rule.source,
+      ruleVersion: rule.version,
+      manual: true,
+    }].slice(-MAX_HISTORY);
+
+    const nextLocal: LocalLoginState = {
+      revision: row.revision,
+      profile: row.profile,
+      ruleVersion: rule.version,
+      status: 'in',
+      reason: '已登录 · 手动确认',
+      evidenceSource: 'manual_confirm',
+      attemptAt: now,
+      confirmedAt: now,
+      manual: true,
+      ...(prev?.lastEvidence ? { lastEvidence: prev.lastEvidence } : {}),
+      history,
+    };
+    this.store.writeLocal(row.id, row.revision, nextLocal as unknown as Record<string, unknown>);
+    const updated = this.findRow(row.id) ?? { ...row, local: nextLocal as unknown as Record<string, unknown> };
+    const item = this.buildItem(updated);
+    this.syncRowSchedule(updated, item);
+    this.emitChanged();
+    return item;
+  }
+
+  /** 用户确认站点用户 ID 归属（强校验：必须与服务端最近一次识别到的 candidateUserId 完全一致） */
+  private actionVerifyId(row: LoginRow, input: unknown): KeepLoginItem {
+    if (row.conflict) throw new KeepLoginConflict('binding_conflict', '存在绑定冲突，不能确认用户标识');
+    if (!row.logicalId || !row.profile || !this.hasLocalProfile(row.profile)) {
+      throw new KeepLoginConflict('missing_profile', '缺少有效本机身份映射，不能确认用户标识');
+    }
+    const body = (input && typeof input === 'object' ? input : {}) as { verifiedId?: unknown };
+    const verifiedId = typeof body.verifiedId === 'string' ? body.verifiedId.trim() : '';
+    if (!verifiedId) throw new HttpError(400, '缺少 verifiedId');
+
+    const rule = this.resolveRule(row);
+    const rawLocal = readLocalState(row.local);
+    const localValid = rawLocal !== null
+      && rawLocal.revision === row.revision
+      && rawLocal.profile === row.profile
+      && rawLocal.ruleVersion === rule.version;
+    const candidate = localValid ? rawLocal.candidateUserId : undefined;
+    if (!candidate || candidate !== verifiedId) {
+      throw new KeepLoginConflict('invalid_candidate_id', '仅允许确认当前页面识别到的候选用户标识');
+    }
+
+    const saved = this.store.save({ id: row.id, verifiedId });
+    this.latestSeq.set(saved.id, ++this.reqSeq);
+    const item = this.buildItem(saved);
+    this.syncRowSchedule(saved, item, this.now());
+    this.emitChanged();
+    return item;
+  }
+
+  /** 将共享逻辑身份映射到本机已有浏览器身份（不改变其他设备的绑定） */
+  private actionMap(row: LoginRow, input: unknown): KeepLoginItem {
+    const body = (input && typeof input === 'object' ? input : {}) as { profile?: unknown };
+    const profile = typeof body.profile === 'string' ? body.profile.trim() : '';
+    if (!profile) throw new HttpError(400, '缺少 profile');
+    if (!this.hasLocalProfile(profile)) throw new HttpError(400, `本机不存在浏览器身份：${profile}`);
+    const saved = this.store.save({ id: row.id, profile, localOnly: true });
+    this.latestSeq.set(saved.id, ++this.reqSeq);
+    const item = this.buildItem(saved);
+    this.syncRowSchedule(saved, item, this.now());
+    this.emitChanged();
+    return item;
+  }
+
+  /** 规则历史与非敏感上下文（未绑定或冷却中也可查看，绝不含账号原文、凭据或整页内容） */
+  private actionRuleHistory(row: LoginRow): KeepLoginRuleHistoryResponse {
+    const siteId = normalizeSiteId(row.siteId, row.url);
+    const rule = this.resolveRule(row);
+    const item = this.buildItem(row);
+    const draft = this.ruleDrafts.get(siteId);
+    return {
+      siteId,
+      fallbackSource: rule.fallbackSource,
+      ...(draft ? { draft: { summary: draft.summary } } : {}),
+      active: {
+        source: rule.source,
+        version: rule.version,
+        spec: rule.spec,
+        forked: rule.forked,
+        ...(rule.error ? { error: rule.error } : {}),
+      },
+      heads: rule.heads,
+      versions: rule.versions,
+      context: {
+        siteId,
+        profile: row.profile,
+        status: item.status,
+        reason: item.reason,
+        notice: '保存后适用于此网站的全部账号',
+      },
+    };
+  }
+
+  /**
+   * 提议并回归验证新规则版本：
+   * - 接收 { expected: KeepLoginStatus, marker: string, parent: string }（绝不信任客户端自造 rule/samples）
+   * - 仅在用户主动请求时可调用服务端模型路由生成结构化建议，无路由时回退确定性安全建议
+   * - 仅使用服务端脱敏当前证据 + 固定四分支安全模拟样例进行回归，不可越过锁定、冷却、未绑定、冲突
+   * - 失败时安全持久化草稿，支持继续优化
+   */
+  private async actionRulePropose(row: LoginRow, input: unknown): Promise<KeepLoginRuleProposeResponse> {
+    const body = (input && typeof input === 'object' ? input : {}) as {
+      expected?: unknown;
+      marker?: unknown;
+      parent?: unknown;
+    };
+
+    const expected = body.expected;
+    if (expected !== 'in' && expected !== 'out' && expected !== 'unknown' && expected !== 'mismatch') {
+      throw new HttpError(400, 'expected 必须为 in / out / unknown / mismatch');
+    }
+    const marker = sanitizeMarker(body.marker);
+    if (!marker) {
+      throw new HttpError(400, '请提供可见页面标志（非敏感短语）');
+    }
+    const requestedParent = typeof body.parent === 'string' ? body.parent.trim() : '';
+    const siteId = normalizeSiteId(row.siteId, row.url);
+    const extraHosts = this.extraHostsFor(row);
+    const currentRule = this.resolveRule(row);
+    const item = this.buildItem(row);
+    const rawLocal = readLocalState(row.local);
+    const localValid = rawLocal !== null
+      && rawLocal.revision === row.revision
+      && rawLocal.profile === row.profile
+      && rawLocal.ruleVersion === currentRule.version;
+    const lastEvidence = localValid ? rawLocal.lastEvidence : undefined;
+
+    const blockingGaps: string[] = [];
+    const pushGap = (msg: string) => {
+      if (!blockingGaps.includes(msg)) blockingGaps.push(msg);
+    };
+    if (this.isSnapshotRestoring()) {
+      pushGap('快照恢复复核期间禁止保存站点规则');
+    }
+    if (row.conflict) {
+      pushGap('存在绑定冲突，不能自动保存规则');
+    } else if (!row.logicalId || !row.profile || !this.hasLocalProfile(row.profile)) {
+      pushGap('当前账号尚未绑定有效本机浏览器身份，不能自动保存规则');
+    }
+    if (row.paused) {
+      pushGap('当前账号已暂停自动检查，请先恢复后再保存规则');
+    }
+    const cooldown = this.siteCooldownUntil(row, rawLocal);
+    if (cooldown) {
+      pushGap('站点处于冷却期，暂不能自动保存规则');
+    }
+    if (currentRule.forked) {
+      pushGap('当前规则存在多端分叉，请先合并后再优化');
+    } else if (!requestedParent || requestedParent !== currentRule.version) {
+      pushGap(`父版本不匹配（期望 ${currentRule.version}，收到 ${requestedParent || '空'}）`);
+    }
+    if (!lastEvidence) {
+      pushGap('缺少服务端最近一次检查的脱敏页面证据，请先执行一次检查');
+    } else if (this.now() - lastEvidence.capturedAt >= STALE_MS) {
+      pushGap('服务端页面证据已超过 24 小时，请先重新检查');
+    }
+
+    // 生成候选规则：仅在无未绑定/冷却/冲突/恢复/暂停阻塞时调用服务端模型路由（零私密原文），不可用或非法时回退确定性建议
+    const deterministic = buildDeterministicRuleProposal(currentRule.spec, expected, marker, siteId, extraHosts);
+    let proposedSpec: KeepLoginRuleSpec = deterministic.rule;
+    let summary = deterministic.summary;
+
+    const lockEpoch = this.lockEpoch;
+    const canCallModel = !this.isSnapshotRestoring()
+      && !row.conflict
+      && Boolean(row.logicalId)
+      && Boolean(row.profile)
+      && this.hasLocalProfile(row.profile)
+      && !cooldown
+      && !row.paused;
+
+    if (this.opts.suggestRule && canCallModel) {
+      try {
+        const ctx: RuleSuggestContext = {
+          siteId,
+          registeredHosts: getRegisteredHosts(siteId, extraHosts),
+          currentRule: currentRule.spec,
+          expected,
+          marker,
+          currentStatus: item.status,
+          currentReason: item.reason,
+          ...(lastEvidence ? {
+            evidenceSummary: {
+              finalHost: lastEvidence.finalHost,
+              finalPath: '/',
+              status: lastEvidence.status,
+              complete: lastEvidence.complete,
+              signedIn: lastEvidence.signedIn,
+              accountKind: lastEvidence.accountKind,
+            },
+          } : {}),
+        };
+        const suggested = await this.opts.suggestRule(ctx);
+        if (suggested?.rule && validateRuleSpec(suggested.rule, siteId, extraHosts).ok) {
+          proposedSpec = suggested.rule;
+          if (typeof suggested.summary === 'string' && sanitizeMarker(suggested.summary)) {
+            summary = sanitizeMarker(suggested.summary);
+          }
+        }
+      } catch {
+        // 模型建议失败时静默回退确定性安全建议
+      }
+
+      // 模型返回后复查：锁定 epoch、账号修订、规则版本、证据时效、冷却、冲突与暂停状态
+      if (this.lockEpoch !== lockEpoch || this.isLocked()) {
+        throw new KeepLoginConflict('vault_locked', '隐私库已锁定');
+      }
+      const fresh = this.findRow(row.id);
+      if (!fresh || fresh.revision !== row.revision || fresh.profile !== row.profile || fresh.logicalId !== row.logicalId) {
+        pushGap('账号绑定或修订已变更，请重新检查后再保存规则');
+      } else {
+        if (this.isSnapshotRestoring()) {
+          pushGap('快照恢复复核期间禁止保存站点规则');
+        }
+        if (fresh.conflict) {
+          pushGap('存在绑定冲突，不能自动保存规则');
+        }
+        if (fresh.paused) {
+          pushGap('当前账号已暂停自动检查，请先恢复后再保存规则');
+        }
+        const freshRawLocal = readLocalState(fresh.local);
+        if (this.siteCooldownUntil(fresh, freshRawLocal)) {
+          pushGap('站点处于冷却期，暂不能自动保存规则');
+        }
+        const freshRule = this.resolveRule(fresh);
+        if (freshRule.forked || freshRule.version !== currentRule.version || freshRule.error) {
+          pushGap('站点规则版本已变更，请刷新后重试');
+        }
+        const freshLocalValid = freshRawLocal !== null
+          && freshRawLocal.revision === fresh.revision
+          && freshRawLocal.profile === fresh.profile
+          && freshRawLocal.ruleVersion === freshRule.version;
+        const freshEvidence = freshLocalValid ? freshRawLocal.lastEvidence : undefined;
+        if (!freshEvidence) {
+          pushGap('缺少服务端最近一次检查的脱敏页面证据，请先执行一次检查');
+        } else if (freshEvidence.capturedAt !== lastEvidence?.capturedAt) {
+          pushGap('核验依据已更新，请重新验证建议');
+        } else if (this.now() - freshEvidence.capturedAt >= STALE_MS) {
+          pushGap('服务端页面证据已超过 24 小时，请先重新检查');
+        }
+      }
+    }
+
+    // 构造服务端专属回归样例：固定四分支安全模拟样例 + 服务端脱敏当前证据
+    const primaryHost = extractHost(row.url) || siteId;
+    const samples: KeepLoginRuleSample[] = buildFixedSimulatedSamples(
+      siteId,
+      primaryHost,
+      proposedSpec,
+      row.account,
+      row.verifiedId,
+    );
+    if (lastEvidence) {
+      const snap = evidenceToSampleSnapshot(lastEvidence, row.account, row.verifiedId);
+      samples.unshift({
+        id: 'server:current',
+        branch: expectedToBranch(expected),
+        simulated: false,
+        expected,
+        account: row.account,
+        verifiedId: row.verifiedId,
+        evidence: {
+          finalUrl: snap.finalUrl,
+          title: snap.title,
+          text: snap.text,
+          status: snap.status,
+          complete: snap.complete,
+          signedIn: snap.signedIn,
+          account: snap.account,
+          userId: snap.userId,
+        },
+      });
+    }
+
+    const validation = validateRuleProposal(
+      siteId,
+      currentRule.spec,
+      proposedSpec,
+      samples,
+      extraHosts,
+      blockingGaps,
+    );
+
+    if (!validation.ok) {
+      const draft: RuleDraft = { summary, expected, marker, updatedAt: this.now() };
+      this.ruleDrafts.set(siteId, draft);
+      return {
+        ok: false,
+        autoSaved: false,
+        summary,
+        validation,
+        draft: { summary: draft.summary },
+      };
+    }
+
+    const version: KeepLoginRuleVersion = {
+      id: createRuleVersionId(),
+      parent: currentRule.version,
+      siteId,
+      formatVersion: RULE_FORMAT_VERSION,
+      summary,
+      createdAt: this.now(),
+      source: 'user',
+      rule: proposedSpec,
+      validation: { ok: true, gaps: [] },
+    };
+
+    this.ruleDrafts.delete(siteId);
+    this.store.appendRule(siteId, version as unknown as Record<string, unknown>);
+    this.onSiteRuleUpdated(siteId, row.id);
+    return {
+      ok: true,
+      autoSaved: true,
+      summary,
+      version,
+      validation: { ...validation, autoSaved: true },
+    };
+  }
+
+  /**
+   * 回滚规则或合并分叉版本（创建新版本保留完整轨迹）：
+   * - 分叉状态下必须传入 merge: true，且目标仅限当前分叉头版本或默认规则
+   * - 写入前对目标规则重做白名单、精确主机、安全正则与固定四分支模拟回归校验
+   */
+  private actionRuleRollback(row: LoginRow, input: unknown) {
+    const body = (input && typeof input === 'object' ? input : {}) as {
+      targetVersionId?: unknown;
+      merge?: unknown;
+      parent?: unknown;
+      summary?: unknown;
+    };
+    const targetId = typeof body.targetVersionId === 'string' ? body.targetVersionId.trim() : '';
+    if (!targetId) throw new HttpError(400, '缺少 targetVersionId');
+    if (this.isSnapshotRestoring()) {
+      throw new KeepLoginConflict('snapshot_restoring', '快照恢复复核期间禁止修改站点规则');
+    }
+    if (row.conflict) {
+      throw new KeepLoginConflict('binding_conflict', '存在绑定冲突，不能修改站点规则');
+    }
+    if (!row.logicalId || !row.profile || !this.hasLocalProfile(row.profile)) {
+      throw new KeepLoginConflict('missing_profile', '当前账号尚未绑定有效本机浏览器身份，不能修改站点规则');
+    }
+    const cooldown = this.siteCooldownUntil(row, readLocalState(row.local));
+    if (cooldown) {
+      throw new KeepLoginConflict('cooldown', '站点处于冷却期，暂不能修改站点规则');
+    }
+
+    const siteId = normalizeSiteId(row.siteId, row.url);
+    const extraHosts = this.extraHostsFor(row);
+    const currentRule = this.resolveRule(row);
+    const versions = currentRule.versions;
+    const isMerge = body.merge === true;
+    const requestedParent = typeof body.parent === 'string' ? body.parent.trim() : '';
+
+    if (currentRule.forked) {
+      if (!isMerge) {
+        throw new KeepLoginConflict('rule_forked', '当前规则存在多端分叉，请使用 merge: true 明确选择合并保留版本');
+      }
+      const headIds = new Set(currentRule.heads.map(h => h.id));
+      if (targetId !== 'builtin' && targetId !== 'generic' && !headIds.has(targetId)) {
+        throw new HttpError(400, '分叉合并只能选择当前分叉头版本或默认规则');
+      }
+    } else if (requestedParent && requestedParent !== currentRule.version) {
+      throw new KeepLoginConflict('rule_parent_mismatch', `父版本已变化（当前为 ${currentRule.version}）`);
+    }
+
+    let targetSpec: KeepLoginRuleSpec | null;
+    if (targetId === 'builtin' || targetId === 'generic') {
+      targetSpec = null;
+    } else {
+      const target = versions.find(v => v.id === targetId);
+      if (!target) throw new HttpError(404, `未找到规则版本：${targetId}`);
+      targetSpec = target.rule;
+    }
+
+    if (targetSpec !== null) {
+      const specCheck = validateRuleSpec(targetSpec, siteId, extraHosts);
+      if (!specCheck.ok) {
+        throw new KeepLoginConflict('invalid_rule', `目标规则未通过安全校验：${specCheck.errors[0]}`);
+      }
+      const simSamples = buildFixedSimulatedSamples(
+        siteId,
+        extractHost(row.url) || siteId,
+        targetSpec,
+        row.account,
+        row.verifiedId,
+      );
+      const simVal = validateRuleProposal(siteId, currentRule.spec, targetSpec, simSamples, extraHosts);
+      if (!simVal.ok) {
+        throw new KeepLoginConflict('invalid_rule', `目标规则未通过四分支回归校验：${simVal.gaps[0]}`);
+      }
+    }
+
+    const parentId = currentRule.forked
+      ? (currentRule.heads[0]?.id ?? currentRule.version)
+      : currentRule.version;
+    const mergedParents = currentRule.forked ? currentRule.heads.map(h => h.id) : undefined;
+    const defaultSummary = currentRule.forked ? `合并分叉并采用 ${targetId}` : `回滚至 ${targetId}`;
+    const customSummary = typeof body.summary === 'string' ? sanitizeMarker(body.summary) : '';
+
+    const version: KeepLoginRuleVersion = {
+      id: createRuleVersionId(),
+      parent: parentId,
+      ...(mergedParents?.length ? { mergedParents } : {}),
+      siteId,
+      formatVersion: RULE_FORMAT_VERSION,
+      summary: customSummary || defaultSummary,
+      createdAt: this.now(),
+      source: currentRule.forked ? 'merge' : 'rollback',
+      rule: targetSpec,
+      rollbackOf: targetId,
+    };
+
+    this.ruleDrafts.delete(siteId);
+    this.store.appendRule(siteId, version as unknown as Record<string, unknown>);
+    this.onSiteRuleUpdated(siteId, row.id);
+    const active = this.resolveRule(row);
+    return { ok: true, version, active: { source: active.source, version: active.version, forked: active.forked } };
+  }
+
+  /**
+   * 供主会话 / Agent 复用的非敏感规则优化入口（与 UI RuleButton 共用同一逻辑，绝不暴露私密原文或账号名）
+   */
+  async proposeRuleForAgent(input: {
+    siteId: string;
+    expected: KeepLoginStatus;
+    marker: string;
+    parent?: string;
+  }): Promise<KeepLoginRuleProposeResponse & { siteId: string; ruleSource: string; ruleVersion: string }> {
+    this.assertUnlocked();
+    const targetSite = normalizeSiteId(input?.siteId ?? '');
+    if (!targetSite) throw new HttpError(400, '缺少有效 siteId');
+    const rows = this.store.list().filter(r => normalizeSiteId(r.siteId, r.url) === targetSite);
+    if (!rows.length) throw new HttpError(404, `未找到站点 ${targetSite} 的账号条目`);
+
+    const now = this.now();
+    // 优先选择未暂停、非冷却、已绑定、无冲突且已有未过期服务端脱敏证据的账号行
+    const row = rows.find(r => {
+      if (r.conflict || r.paused || !r.logicalId || !r.profile || !this.hasLocalProfile(r.profile)) return false;
+      const rule = this.resolveRule(r);
+      const local = readLocalState(r.local);
+      if (!local || local.revision !== r.revision || local.profile !== r.profile || local.ruleVersion !== rule.version) return false;
+      if (this.siteCooldownUntil(r, local)) return false;
+      return Boolean(local.lastEvidence && now - local.lastEvidence.capturedAt < STALE_MS);
+    }) ?? rows[0]!;
+
+    const currentRule = this.resolveRule(row);
+    const parent = typeof input.parent === 'string' && input.parent.trim() ? input.parent.trim() : currentRule.version;
+    const res = await this.actionRulePropose(row, {
+      expected: input.expected,
+      marker: input.marker,
+      parent,
+    });
+    const afterRule = this.resolveRule(row);
+    return {
+      siteId: targetSite,
+      ok: res.ok,
+      autoSaved: res.autoSaved,
+      summary: res.summary,
+      validation: res.validation,
+      ...(res.draft ? { draft: res.draft } : {}),
+      ruleSource: afterRule.source,
+      ruleVersion: afterRule.version,
+    };
+  }
+
+  /** 规则生效后作废同站旧结论，优先安排当前可检查账号，同站其他账号错峰复核 */
+  private onSiteRuleUpdated(siteId: string, priorityRowId: string): void {
+    const now = this.now();
+    const rows = this.store.list().filter(r => normalizeSiteId(r.siteId, r.url) === siteId);
+    let staggerIndex = 0;
+    for (const row of rows) {
+      this.latestSeq.set(row.id, ++this.reqSeq);
+      const item = this.buildItem(row);
+      if (!this.canAutoSchedule(row, item)) {
+        this.syncRowSchedule(row, item);
+        continue;
+      }
+      const due = row.id === priorityRowId ? now : now + (++staggerIndex) * STAGGER_MS;
+      this.syncRowSchedule(row, item, due);
+    }
+    this.emitChanged();
+  }
+
+  /** 监听手动登录后的页面变化，触发一次只读核验（打开/关闭页面本身绝不判成功） */
+  observeTabs(profile: string, tabs: readonly { targetId: string; url: string }[]): void {
+    if (!this.started || this.isLocked() || this.isSnapshotRestoring()) return;
+    const watched = [...this.manualLoginWatch.entries()].filter(([, w]) => w.profile === profile);
+    if (!watched.length) return;
+
+    for (const { targetId, url } of tabs) {
+      if (!URL.canParse(url)) continue;
+      const tabHost = extractHost(url);
+      const matchingIds = watched
+        .filter(([id]) => {
+          const row = this.findRow(id);
+          if (!row || row.profile !== profile) return false;
+          const rule = this.resolveRule(row);
+          const hosts = rule.spec.hosts.length ? rule.spec.hosts : [extractHost(row.url)].filter(Boolean);
+          return hosts.some(h => exactHostMatches(tabHost, h));
+        })
+        .map(([id]) => id);
+      if (!matchingIds.length) continue;
+
+      const key = `${profile}:${targetId}`;
+      if (this.pendingPages.has(key)) continue;
+      const timer = setTimeout(() => {
+        this.pendingPages.delete(key);
+        for (const rowId of matchingIds) {
+          const row = this.findRow(rowId);
+          if (!row) continue;
+          const item = this.buildItem(row);
+          if (item.cooldownUntil && item.cooldownUntil > this.now()) continue;
+          void this.checkNow(rowId).catch(() => {});
+        }
+      }, 1500);
+      timer.unref?.();
+      this.pendingPages.set(key, timer);
+    }
   }
 }

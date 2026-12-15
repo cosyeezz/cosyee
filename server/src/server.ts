@@ -50,6 +50,8 @@ import { accountCandidates, setDefaultRouteDeps } from './delegate/routes.js';
 import { BrowserInstall } from './browser/install.js';
 import { createLoginStates } from './browser/loginState.js';
 import { KeepLoginService } from './browser/keepLogin.js';
+import { createLoginStore } from './vault/loginStore.js';
+import { createSnapshotService } from './vault/snapshotService.js';
 import { setBrowserCallerReleaser, setBrowserSessionLookup } from './browser/caller.js';
 import { BrowserManager } from './browser/manager.js';
 import { ensureBrowserPlugin, shq } from './browser/skill.js';
@@ -1571,7 +1573,12 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   const vault = new VaultService({
     onLockChange: event => {
       broadcastGlobal(event);
-      if (event.state === 'unlocked') syncVaultKeepLogin();
+      if (event.state === 'unlocked') {
+        keepLogin.onVaultUnlocked();
+        void migrateLegacyKeepLogin();
+      } else if (event.state === 'locked') {
+        keepLogin.onVaultLocked();
+      }
     },
     getSettings: () => store.getVaultSettings(),
     setSettings: patch => store.setVaultSettings(patch),
@@ -1580,6 +1587,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     collabPeers,
     broadcast: (msg) => broadcastGlobal(msg),
   });
+  const vaultSnapshots = createSnapshotService(vault);
   // 代理订阅（含节点密码 / UUID）：vault 启用后改存 vault
   proxy.attachVault(vault);
   manager.attachVault(vault);
@@ -1727,16 +1735,6 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     onTabConflict: (info) => evolve.reportTabConflict(info),
     onProfileDeleted: async profileId => {
       keepLogin.removeProfile(profileId);
-      if (!vault.isEnabled() || vault.isLocked()) return;
-      for (const it of vault.listItems()) {
-        if (it.del || it.mergedInto) continue;
-        const p: Record<string, null> = {};
-        for (const key of ['login.profile', 'mail.profile']) {
-          const value = it.params[key];
-          if (typeof value === 'string' && value.trim() === profileId) p[key] = null;
-        }
-        if (Object.keys(p).length) vault.putItem(it.id, { p });
-      }
     },
   });
   proxy.monitor.chromePids = () => browser.status().profiles.filter(p => p.running)
@@ -1752,75 +1750,73 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     session: (id) => browser.session(id),
     cacheFile: path.join(dataHome(), 'browser', 'login-cache.json'),
   });
+  const loginStore = createLoginStore(vault);
   const keepLogin = new KeepLoginService({
-    file: path.join(dataHome(), 'browser', 'keep-login.json'),
-    socialSites: true,
+    store: loginStore,
     listProfiles: () => browser.status().profiles.map(p => p.id),
+    isVaultLocked: () => !vault.isEnabled() || vault.isLocked(),
+    awaitMigration: true,
+    isSnapshotRestoring: () => vault.isRestorePaused(),
     getSession: (profile) => browser.session(profile),
+    suggestRule: async (ctx) => {
+      const aux = store.getAuxiliaryConfig();
+      const route = aux.title.route ?? aux.translate.route;
+      if (!route) return null;
+      const systemPrompt = [
+        '你是浏览器登录态判定规则优化助手。只输出一个严格 JSON 对象：{"summary":"简短中文说明","rule":{...}}。',
+        'rule 仅允许字段：hosts, loggedOutHosts, loggedOutTitlePatterns, loggedOutTextPatterns, loggedInTextPatterns, uncertainTextPatterns, accountMatch, accountPattern。',
+        'hosts 和 loggedOutHosts 只能从提供的 registeredHosts 中精确选取；禁止通配域名、禁止硬编码邮箱、禁止嵌套量词危险正则。',
+      ].join('\n');
+      const userMessage = JSON.stringify({
+        siteId: ctx.siteId,
+        registeredHosts: ctx.registeredHosts,
+        currentRule: ctx.currentRule,
+        expected: ctx.expected,
+        marker: ctx.marker,
+        currentStatus: ctx.currentStatus,
+        currentReason: ctx.currentReason,
+        evidenceSummary: ctx.evidenceSummary ?? null,
+      });
+      const out = await runAuxiliaryText(
+        { factory: titleTextFactory, quota: delegateQuota },
+        { route, systemPrompt, userMessage, timeoutMs: 20_000 },
+      );
+      const raw = out.text.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
+      const parsed = JSON.parse(raw) as { summary?: unknown; rule?: unknown };
+      if (!parsed || typeof parsed !== 'object' || !parsed.rule || typeof parsed.rule !== 'object') return null;
+      return {
+        summary: typeof parsed.summary === 'string' ? parsed.summary : undefined,
+        rule: parsed.rule as import('@cosyee/shared').KeepLoginRuleSpec,
+      };
+    },
     onLoggedOut: (item) => broadcastGlobal({ t: 'browser.login', item }),
     onChanged: () => broadcastGlobal({ t: 'browser.login.changed' }),
   });
-  const syncMailKeepLogin = () => {
-    if (vault.isEnabled() && vault.isLocked()) return;
+  let legacyMigrated = false;
+  const migrateLegacyKeepLogin = async () => {
+    if (legacyMigrated || !vault.isEnabled() || vault.isLocked()) return;
+    legacyMigrated = true;
     try {
-      const profiles = new Set(browser.status().profiles.map(p => p.id));
-      keepLogin.syncFromMail(mail.listAccounts().filter(a => !a.profile?.trim() || profiles.has(a.profile.trim())));
+      const legacyFile = path.join(dataHome(), 'browser', 'keep-login.json');
+      await keepLogin.migrateFromLegacy(legacyFile, mail.listAccounts());
     } catch (e) {
-      console.warn('[keep-login] 同步邮箱保持登录条目失败:', e);
+      legacyMigrated = false;
+      console.warn('[keep-login] 迁移旧登录态记录失败:', e);
     }
   };
-  function syncVaultKeepLogin() {
-    if (!vault.isEnabled() || vault.isLocked()) return;
-    try {
-      const items = vault.listItems().filter(it => !it.del && !it.mergedInto);
-      const profiles = new Set(browser.status().profiles.map(p => p.id));
-      const accounts = items.flatMap(it => {
-        if (!it.types.includes('login')) return [];
-        const profile = it.params['login.profile'];
-        if (typeof profile !== 'string' || !profiles.has(profile.trim())) return [];
-        const urls = it.params['login.url'];
-        const url = (Array.isArray(urls) ? urls : [urls]).find((v): v is string =>
-          typeof v === 'string' && /^https?:\/\//i.test(v.trim()) && URL.canParse(v));
-        if (!url) return [];
-        const username = it.params['login.username'];
-        return [{ id: it.id, title: it.title, profile, url, username: typeof username === 'string' ? username : undefined,
-          otpItemId: it.types.includes('otp') ? it.id : undefined }];
-      });
-      keepLogin.syncFromVaultLogins(accounts, new Set(items.map(it => it.id)));
-    } catch (e) {
-      console.warn('[keep-login] 同步保险箱账号失败:', e);
-    }
-    syncMailKeepLogin();
-  }
-  vault.onEnabled(syncVaultKeepLogin);
+  vault.onEnabled(() => {
+    keepLogin.onVaultUnlocked();
+    void migrateLegacyKeepLogin();
+  });
   let pendingVaultSync = false;
   vault.onChange(kind => {
     if (kind !== 'item' || pendingVaultSync) return;
     pendingVaultSync = true;
     queueMicrotask(() => {
       pendingVaultSync = false;
-      syncVaultKeepLogin();
+      keepLogin.onStoreChanged();
     });
   });
-  if (!vault.isEnabled()) syncMailKeepLogin();
-  const origMailCreate = mail.createAccount.bind(mail);
-  mail.createAccount = async (...args) => {
-    const out = await origMailCreate(...args);
-    syncMailKeepLogin();
-    return out;
-  };
-  const origMailUpdate = mail.updateAccount.bind(mail);
-  mail.updateAccount = async (...args) => {
-    const out = await origMailUpdate(...args);
-    syncMailKeepLogin();
-    return out;
-  };
-  const origMailDelete = mail.deleteAccount.bind(mail);
-  mail.deleteAccount = async (...args) => {
-    const out = await origMailDelete(...args);
-    syncMailKeepLogin();
-    return out;
-  };
   const componentHome = () => (opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome());
   const ffmpegEngine = new FfmpegEngine({ rootDir: () => path.join(componentHome(), 'ffmpeg') });
   const ytdlpEngine = new YtdlpEngine({ rootDir: () => path.join(componentHome(), 'yt-dlp') });
@@ -1948,7 +1944,6 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     loginStates: (p = 'default') => loginStates(p),
   });
   keepLogin.setSocial({
-    states: loginStates,
     cooldownUntil: (p) => video.gate.status()[p]?.cooldownUntil ?? null,
     markBlocked: (p, reason) => video.gate.markBlocked(p, reason),
   });
@@ -2055,7 +2050,6 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       ['toolkit', toolkitPackManager],
     ]),
     siteGate: video.gate,
-    loginStates,
     evolve,
     network,
     proxy,
@@ -2068,6 +2062,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     tailnetApi: new TailnetApi(),
     twoFa,
     vault,
+    vaultSnapshots,
     tabs,
     tabsExt: { src: findExtDist(), dir: path.join(dataHome(), 'chrome-extension') },
     vaultAi,
@@ -2283,7 +2278,9 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     manager.recoverInterruptedDelegates();
     pricing.start?.();
     components.start();
+    vaultSnapshots.start();
     keepLogin.start();
+    void migrateLegacyKeepLogin();
     for (const profile of browser.allTabs()) keepLogin.observeTabs(profile.id, profile.tabs);
     if (opts.prefetchSpeech) {
       speech.prepare('tts');
@@ -2311,6 +2308,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       stopSkillWatcher?.();
       // 先优雅停主会话与委派（abortAll 置 closing 并 silent abort，保留磁盘上的 running 状态），再销毁各进程池
       await manager.shutdown(5000);
+      vaultSnapshots.stop();
       vault.dispose();
       twoFa.dispose();
       collabExecutor.stop();

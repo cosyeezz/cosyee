@@ -45,6 +45,11 @@ export function useVaultHub(target?: HubTarget) {
     select(next);
     setPending(undefined);
   }, []);
+  const localSequence = useRef(0);
+  const openLogin = useCallback((loginId: string) => {
+    select('sessions');
+    setPending({ tab: 'sessions', seq: --localSequence.current, loginId });
+  }, []);
   const consumeTarget = useCallback((seq: number) => {
     setPending(p => p?.seq === seq ? undefined : p);
   }, []);
@@ -53,6 +58,6 @@ export function useVaultHub(target?: HubTarget) {
     return () => setActions(prev => prev === handlers ? {} : prev);
   }, []);
 
-  return { tab, setTab, target: pending, consumeTarget, collapsed, setCollapsed,
+  return { tab, setTab, openLogin, target: pending, consumeTarget, collapsed, setCollapsed,
     actions, registerActions, primaryRef, settingsRef };
 }

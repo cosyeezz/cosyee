@@ -1,3 +1,4 @@
+import { SnapshotSettings } from './SnapshotSettings';
 // 保险箱设置：整理模型、搜索模型（照邮件的开关 + 路由）、主密码、同步入口
 import { useState } from 'react';
 import { Button, SettingRow, Switch, TextField } from '../../kit';
@@ -209,6 +210,8 @@ export function VaultSettingsView({ gate, client, settings, onSettings, onBack, 
       </section>
 
       <TabsExtensionSection client={tabsClient} onToast={onToast} />
+
+      {gate.unlocked && <SnapshotSettings />}
 
       {onOpenSync && (
         <section className="cz-vault-settings__group" aria-labelledby="vault-set-sync">

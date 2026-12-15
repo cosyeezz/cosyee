@@ -6,6 +6,7 @@ import { HttpError } from '../workspaces.js';
 import { VaultConflictError, type VaultItemPatch, type VaultPutItemOptions, type VaultTagPatch } from './db.js';
 import { hasPinOtpInputWrite } from './pinOtp.js';
 import { hasAccountGroupSecretWrite } from './accountGroup.js';
+import { INTERNAL_TYPE_KEY, isInternalVaultItemId } from './loginSites.js';
 import type { VaultService } from './service.js';
 import type { VaultParamDef } from './types.js';
 
@@ -366,6 +367,9 @@ export async function handleVaultRoute(
         assertVaultSessionOnly(req, vault);
       }
       const id = typeof body.id === 'string' && body.id.trim() ? body.id.trim() : crypto.randomUUID();
+      if (isInternalVaultItemId(id) || patch.t?.[INTERNAL_TYPE_KEY]) {
+        throw new HttpError(403, '受保护的内部条目不允许直接创建');
+      }
       const item = vault.putItem(id, patch, opts);
       return sendJson(res, 201, { item });
     }
@@ -413,8 +417,10 @@ export async function handleVaultRoute(
     }
     if (method === 'PATCH' && (m = /^\/api\/vault\/items\/([^/]+)(?:\/(?:pin-otp|account-group))?$/.exec(p))) {
       const id = decodeURIComponent(m[1]!);
+      if (isInternalVaultItemId(id)) throw new HttpError(403, '受保护的内部条目不允许直接编辑');
       const body = await readJson(req);
       const { patch, opts, hasSecretWrite } = parseItemPatchBody(body);
+      if (patch.t?.[INTERNAL_TYPE_KEY]) throw new HttpError(403, '受保护的内部条目不允许直接编辑');
       if (hasSecretWrite) {
         assertVaultSessionOnly(req, vault);
       }
@@ -423,6 +429,7 @@ export async function handleVaultRoute(
     }
     if (method === 'DELETE' && (m = /^\/api\/vault\/items\/([^/]+)$/.exec(p))) {
       const id = decodeURIComponent(m[1]!);
+      if (isInternalVaultItemId(id)) throw new HttpError(403, '受保护的内部条目不允许直接删除');
       let expectedRev = parseOptionalRev(q.get('rev'));
       if (expectedRev === undefined) {
         try {

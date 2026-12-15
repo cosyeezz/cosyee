@@ -583,6 +583,8 @@ describe('vault/db (第二版类型模型本地存储)', () => {
       order: 0,
       hasPassword: true,
       hasOtp: false,
+      logicalId: expect.any(String),
+      revision: expect.any(String),
     });
     expect(afterSave.ui['accounts.alt']).toEqual({
       alias: '小号',
@@ -594,6 +596,8 @@ describe('vault/db (第二版类型模型本地存储)', () => {
       hasPassword: true,
       hasOtp: true,
       otpPeriod: 60,
+      logicalId: expect.any(String),
+      revision: expect.any(String),
     });
 
     // 底层 wire 均已 vf1 密封，revealParam 与直接修改保留键均被拒绝

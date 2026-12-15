@@ -3,7 +3,7 @@ import type { KeepLoginGroup, KeepLoginItem } from '@cosyee/shared';
 import { useBrowserProfiles } from '../browser/useBrowserProfiles';
 import type { HubTabContext } from '../vault/hub/VaultHub';
 import { errText, type LoginClient } from './loginClient';
-import { groupKey, mergeGroups } from './loginFormat';
+import { filterLogins, groupKey, mergeGroups, type Filter } from './loginFormat';
 
 type Context = Pick<HubTabContext, 'target' | 'consumeTarget'> & {
   gate: Pick<HubTabContext['gate'], 'locked' | 'generation'>;
@@ -15,6 +15,8 @@ export function useLoginData(client: LoginClient, { gate: { locked, generation }
   const [stamp, setStamp] = useState(0);
   const [siteGroups, setSiteGroups] = useState<KeepLoginGroup[]>([]);
   const groupWrite = useRef({ pending: false });
+  const [query, setQuery] = useState('');
+  const [filter, setFilter] = useState<Filter>('all');
   const [selId, setSelId] = useState<string>();
   const [revision, resetFilters] = useState(0);
   const [now, setNow] = useState(Date.now);
@@ -34,7 +36,11 @@ export function useLoginData(client: LoginClient, { gate: { locked, generation }
       setItems(result);
       setErr('');
       setStamp(s => s + 1);
-    }).catch(e => { if (id === request.current) setErr(errText(e)); });
+    }).catch(e => { if (id === request.current) {
+      setItems(null);
+      setSiteGroups([]);
+      setErr(errText(e));
+    } });
   }, [client]);
 
   useLayoutEffect(() => {
@@ -42,6 +48,8 @@ export function useLoginData(client: LoginClient, { gate: { locked, generation }
     setErr('');
     setSiteGroups([]);
     setSelId(undefined);
+    setQuery('');
+    setFilter('all');
     if (locked) return;
     active.current = true;
     load();
@@ -56,11 +64,13 @@ export function useLoginData(client: LoginClient, { gate: { locked, generation }
 
   useEffect(() => {
     if (locked) return;
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    const timer = window.setInterval(() => setNow(Date.now()), 30000);
     return () => window.clearInterval(timer);
   }, [locked]);
 
   const locate = useCallback((item: KeepLoginItem) => {
+    setQuery('');
+    setFilter('all');
     setSelId(item.id);
     resetFilters(n => n + 1);
   }, []);
@@ -110,16 +120,16 @@ export function useLoginData(client: LoginClient, { gate: { locked, generation }
     }
   }, [client, siteGroups]);
 
-  const visible = useMemo(() => items ?? [], [items]);
-  const rows = useMemo(() => mergeGroups(visible, now, browser.profileLabel), [visible, now, browser.profileLabel]);
+  const { matches: visible, counts } = useMemo(() => filterLogins(items ?? [], now, query, filter, browser.profileLabel), [items, now, query, filter, browser.profileLabel]);
+  const rows = useMemo(() => mergeGroups(visible), [visible]);
   const rowOf = useCallback((item: KeepLoginItem): KeepLoginItem[] => {
     const key = groupKey(item);
-    return [...rows.social, ...rows.accounts].find(row => row.key === key)?.items ?? [];
+    return rows.accounts.find(row => row.key === key)?.items ?? [];
   }, [rows]);
-  const selected = visible.find(i => i.id === selId) ?? rows.social[0]?.lead ?? rows.accounts[0]?.lead;
+  const selected = visible.find(i => i.id === selId) ?? rows.accounts[0]?.lead;
 
   return {
-    items, visible, err, load, stamp, profiles, rows, siteGroups, saveGroups, rowOf, selected, setSelId, locate, revision, now,
+    client, query, setQuery, filter, setFilter, counts, items, visible, err, load, stamp, profiles, rows, siteGroups, saveGroups, rowOf, selected, setSelId, locate, revision, now,
     reloadProfiles: browser.reload,
     browserProfiles: browser.profiles, profileLabel: browser.profileLabel, createProfile,
   };

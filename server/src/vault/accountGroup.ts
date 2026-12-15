@@ -27,6 +27,16 @@ export interface AccountRowUiView {
   hasPassword: boolean;
   hasOtp: boolean;
   otpPeriod?: number;
+  /** 逻辑浏览器身份 ID（跨设备同步） */
+  logicalId?: string;
+  /** 账号行修订号（每次账号、站点、绑定或核对标识变更递增/更新，用于阻止迟到写入） */
+  revision?: string;
+  /** 是否暂停自动检查 */
+  paused?: boolean;
+  /** 用户确认的站点用户 ID */
+  verifiedId?: string;
+  /** 保留未知字段以兼容新版/旧版往返同步 */
+  [extra: string]: unknown;
 }
 
 export interface ParsedAccountRowPatch {
@@ -39,6 +49,11 @@ export interface ParsedAccountRowPatch {
   password?: string | null;
   otp?: string | null;
   inheritLegacyPassword?: boolean;
+  logicalId?: string;
+  revision?: string;
+  paused?: boolean;
+  verifiedId?: string;
+  extra?: Record<string, unknown>;
 }
 
 export function isValidAccountRowId(rowId: string): boolean {
@@ -148,6 +163,50 @@ export function parseAccountRowPatch(raw: unknown): ParsedAccountRowPatch {
     inheritLegacyPassword = obj.inheritLegacyPassword;
   }
 
+  let logicalId: string | undefined;
+  if (Object.prototype.hasOwnProperty.call(obj, 'logicalId') && obj.logicalId !== undefined) {
+    if (typeof obj.logicalId !== 'string' || obj.logicalId.length > MAX_PROFILE_LEN) {
+      throw new Error('账号条目格式无效');
+    }
+    logicalId = obj.logicalId;
+  }
+
+  let revision: string | undefined;
+  if (Object.prototype.hasOwnProperty.call(obj, 'revision') && obj.revision !== undefined) {
+    if (typeof obj.revision !== 'string' || obj.revision.length > 128) {
+      throw new Error('账号条目格式无效');
+    }
+    revision = obj.revision;
+  }
+
+  let paused: boolean | undefined;
+  if (Object.prototype.hasOwnProperty.call(obj, 'paused') && obj.paused !== undefined) {
+    if (typeof obj.paused !== 'boolean') {
+      throw new Error('账号条目格式无效');
+    }
+    paused = obj.paused;
+  }
+
+  let verifiedId: string | undefined;
+  if (Object.prototype.hasOwnProperty.call(obj, 'verifiedId') && obj.verifiedId !== undefined) {
+    if (typeof obj.verifiedId !== 'string' || obj.verifiedId.length > MAX_ACCOUNT_LEN) {
+      throw new Error('账号条目格式无效');
+    }
+    verifiedId = obj.verifiedId;
+  }
+
+  // 保留未知非敏感扩展键，防止旧/普通编辑往返丢弃新版本字段
+  const KNOWN_PATCH_KEYS = new Set([
+    'alias', 'account', 'url', 'profile', 'fields', 'order',
+    'password', 'otp', 'inheritLegacyPassword', 'hasPassword', 'hasOtp', 'otpPeriod',
+    'logicalId', 'revision', 'paused', 'verifiedId',
+  ]);
+  const extra: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (KNOWN_PATCH_KEYS.has(k) || v === undefined) continue;
+    extra[k] = structuredClone(v);
+  }
+
   return {
     alias,
     account,
@@ -158,6 +217,11 @@ export function parseAccountRowPatch(raw: unknown): ParsedAccountRowPatch {
     ...(password !== undefined ? { password } : {}),
     ...(otp !== undefined ? { otp } : {}),
     ...(inheritLegacyPassword !== undefined ? { inheritLegacyPassword } : {}),
+    ...(logicalId !== undefined ? { logicalId } : {}),
+    ...(revision !== undefined ? { revision } : {}),
+    ...(paused !== undefined ? { paused } : {}),
+    ...(verifiedId !== undefined ? { verifiedId } : {}),
+    ...(Object.keys(extra).length > 0 ? { extra } : {}),
   };
 }
 
@@ -209,6 +273,19 @@ export function sanitizeAccountUiValue(raw: unknown): unknown {
     hasPassword: Boolean(obj.hasPassword),
     hasOtp,
     ...(otpPeriod !== undefined ? { otpPeriod } : {}),
+    ...(typeof obj.logicalId === 'string' && obj.logicalId ? { logicalId: obj.logicalId } : {}),
+    ...(typeof obj.revision === 'string' && obj.revision ? { revision: obj.revision } : {}),
+    ...(typeof obj.paused === 'boolean' && obj.paused ? { paused: true } : {}),
+    ...(typeof obj.verifiedId === 'string' && obj.verifiedId ? { verifiedId: obj.verifiedId } : {}),
   };
+  const KNOWN_VIEW_KEYS = new Set([
+    'alias', 'account', 'url', 'profile', 'fields', 'order',
+    'password', 'otp', 'inheritLegacyPassword', 'hasPassword', 'hasOtp', 'otpPeriod',
+    'logicalId', 'revision', 'paused', 'verifiedId',
+  ]);
+  for (const [k, v] of Object.entries(obj)) {
+    if (KNOWN_VIEW_KEYS.has(k) || v === undefined) continue;
+    out[k] = structuredClone(v);
+  }
   return out;
 }

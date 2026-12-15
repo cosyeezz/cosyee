@@ -38,8 +38,6 @@
 .vh-login-tab { width: 100%; border-radius: var(--r-md); }
 .vh-login-tab:hover { background: var(--bg-hover); }
 .vh-login-tab, .vh-login-tabs__head { white-space: nowrap; }
-.vh-login-filter .ui-seg__item { padding-inline: var(--sp-1); }
-.vh-login-row .vh-row__meta.is-danger { color: var(--danger); }
 .vh-login-row .vh-row__sub { overflow-wrap: anywhere; line-height: 1.22; }
 .vh-login-content .vh-stat.is-warn b { color: var(--warn); }
 .vh-login-content .vh-stat.is-danger b { color: var(--danger); }
@@ -62,147 +60,6 @@
 .cz-login-detail__group .ui-select { width: auto; max-width: 12em; color: var(--text-2); }
 .cz-login-detail__state .cz-lgroup__editor { flex: 0 1 14em; padding: 0; }
 
-/* 标题：名称 + 编辑铅笔；编辑态为名称、网址两个输入框 */
-.cz-login-title { display: flex; align-items: center; gap: var(--sp-1); min-width: 0; }
-.cz-login-title > span { min-width: 0; overflow-wrap: anywhere; }
-.cz-login-title .ui-icon-btn { flex: none; opacity: .55; transition: opacity var(--dur-fast) var(--ease); }
-.vh-dhead:hover .cz-login-title .ui-icon-btn, .cz-login-title .ui-icon-btn:focus-visible { opacity: 1; }
-.cz-login-title-edit { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr); gap: var(--sp-2); align-items: center; }
-.cz-login-title-edit > * { min-width: 0; }
-.cz-login-title-edit .ui-input-wrap { width: 100%; }
-.cz-login-title-edit__acts { grid-column: 1 / -1; display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-2); }
-.cz-login-title-edit__hint { font-size: var(--fs-xs); color: var(--text-3); }
-.cz-login-title-edit__err { font-size: var(--fs-xs); color: var(--danger); }
-.vh-dhead.is-editing { align-items: flex-start; }
-
-/* 浏览器身份卡片 */
-.cz-login-ids { container-type: inline-size; display: flex; flex-direction: column; gap: var(--sp-2); }
-.cz-login-ids ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
-.cz-login-id {
-  position: relative; display: flex; align-items: center; gap: var(--sp-2);
-  min-height: var(--ctl-lg); padding: 0 var(--sp-1) 0 var(--sp-3); border-radius: var(--r-md); font-size: var(--fs-xs);
-}
-.cz-login-id:hover { background: color-mix(in srgb, var(--text) 4%, transparent); }
-.cz-login-id.is-cur { background: var(--bg-elev); }
-.cz-login-id__hit { position: absolute; inset: 0; border: 0; padding: 0; background: transparent; border-radius: inherit; cursor: pointer; }
-.cz-login-id__hit:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
-.cz-login-id > :not(.cz-login-id__hit) { position: relative; }
-.cz-login-id > .ui-status-dot, .cz-login-id__st, .cz-login-id__left { pointer-events: none; }
-.cz-login-id__name { flex: 0 1 8em; min-width: 0; white-space: nowrap; pointer-events: none; }
-.cz-login-id .cz-login-id__note { flex: 0 1 10em; justify-content: flex-start; min-width: 0; max-width: 38%; color: var(--text-2); }
-.cz-login-id__note .vh-ellip { line-height: 1.5; }
-.cz-login-id__note svg { flex: none; }
-.cz-login-id:has(form) { flex-wrap: wrap; padding-block: var(--sp-1); }
-.cz-login-id:has(form) .cz-login-id__name { flex: 1; }
-.cz-login-id form { order: 1; flex: 1 0 100%; min-width: 0; }
-.cz-login-id__st { flex: none; color: var(--text-3); }
-.cz-login-id__st.is-danger { color: var(--danger); }
-.cz-login-id__st.is-warn { color: var(--warn); }
-.cz-login-id__left { flex: none; color: var(--text-3); font-variant-numeric: tabular-nums; }
-.cz-login-id__left.is-warn { color: var(--warn); }
-.cz-login-id__left.is-danger { color: var(--danger); }
-.cz-login-id__act { flex: none; margin-left: auto; }
-.cz-login-ids__more { padding-left: var(--sp-1); max-width: 26rem; }
-.cz-login-ids__more .ui-select-btn { width: auto; max-width: 100%; }
-.cz-login-ids__new { display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-2); }
-.cz-login-ids__new > input, .cz-login-ids__new .ui-input-wrap { flex: 1 1 10em; min-width: 0; }
-@container (max-width: 26rem) {
-  .cz-login-id {
-    display: grid; grid-template-columns: auto minmax(0, 1fr) minmax(0, 40%) auto;
-    padding-block: var(--sp-1); gap: var(--sp-1);
-  }
-  .cz-login-id .cz-login-id__note { max-width: 100%; }
-  .cz-login-id__act { grid-area: 1 / 4; }
-  .cz-login-id__st { grid-area: 2 / 2; }
-  .cz-login-id__left { grid-area: 2 / 3 / 3 / -1; justify-self: end; padding-right: var(--sp-2); }
-  .cz-login-id form { grid-area: 3 / 1 / 4 / -1; }
-}
-.cz-login-detail__msg { margin: 0 var(--sp-4) var(--sp-2); font-size: var(--fs-xs); overflow-wrap: anywhere; }
-.cz-login-detail__msg.is-danger { color: var(--danger); }
-.cz-login-detail__msg.is-ok { color: var(--ok); }
-.cz-login-detail__h {
-  display: flex;
-  align-items: baseline;
-  gap: var(--sp-2);
-  margin: var(--sp-5) 0 var(--sp-2);
-  font-size: var(--fs-xs);
-  font-weight: 600;
-  color: var(--text-3);
-}
-.cz-login-detail__hint { font-weight: 400; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
-
-/* 说明文字 */
-.cz-login-note {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: var(--sp-1) var(--sp-2);
-  margin: 0;
-  font-size: var(--fs-xs);
-  color: var(--text-3);
-  line-height: 1.6;
-}
-.cz-login-banner {
-  margin: 0 0 var(--sp-3);
-  padding: var(--sp-2) var(--sp-3);
-  border-radius: var(--r-md);
-  background: var(--bg-hover);
-  font-size: var(--fs-xs);
-  color: var(--text-2);
-  line-height: 1.6;
-}
-.cz-login-banner.is-warn { background: color-mix(in srgb, var(--warn) 12%, transparent); color: color-mix(in srgb, var(--warn) 70%, var(--text)); }
-.cz-login-note.is-warn { color: var(--warn); }
-.cz-login-note.is-danger { color: var(--danger); }
-.cz-login-note .ui-btn { gap: var(--sp-1); }
-
-/* 凭据 */
-.cz-login-cred { display: flex; flex-direction: column; gap: var(--sp-2); }
-.cz-login-cred__skel { height: var(--ctl-md); border-radius: var(--r-sm); }
-.cz-login-cred__row { display: grid; grid-template-columns: 72px minmax(0, 1fr); align-items: center; gap: var(--sp-3); }
-.cz-login-cred__row .ui-select { width: 100%; min-width: 0; }
-.cz-login-cred__k { font-size: var(--fs-xs); color: var(--text-2); }
-.cz-login-cred__row .ui-input-wrap, .cz-login-cred__row > .ui-input { width: 100%; min-width: 0; }
-/* 已有自己的显示/隐藏按钮，去掉 Edge 自带的密码眼睛 */
-.cz-login-cred input::-ms-reveal, .cz-login-cred input::-ms-clear { display: none; }
-.cz-login-cred__acts { display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-2); min-width: 0; }
-.cz-login-cred__note { font-size: var(--fs-xs); color: var(--text-2); }
-.cz-login-cred__note.is-ok { color: var(--ok); }
-.cz-login-cred__note.is-danger { color: var(--danger); }
-
-/* cookie 表 */
-.cz-login-cookies { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
-.cz-login-cookie {
-  display: grid;
-  grid-template-columns: minmax(0, 1.8fr) minmax(0, 1fr) 9em 10em;
-  align-items: center;
-  gap: var(--sp-2);
-  min-height: var(--ctl-lg);
-  padding: 0 var(--sp-2);
-  border-radius: var(--r-sm);
-  font-size: var(--fs-xs);
-}
-.cz-login-cookie + .cz-login-cookie { border-top: 1px solid var(--border); }
-.cz-login-cookie.is-active { background: var(--bg-elev); border-top-color: transparent; }
-.cz-login-cookie.is-active + .cz-login-cookie { border-top-color: transparent; }
-.cz-login-cookie__name { font-family: var(--font-mono); color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.cz-login-cookie.is-active .cz-login-cookie__name { color: var(--text); font-weight: 600; }
-.cz-login-cookie__dom { color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.cz-login-cookie__exp { color: var(--text-2); font-variant-numeric: tabular-nums; white-space: nowrap; }
-.cz-login-cookie__act { display: flex; justify-content: flex-start; }
-.cz-login-cookie__act .ui-btn { opacity: 0; transition: opacity 120ms ease; }
-.cz-login-cookie:hover .cz-login-cookie__act .ui-btn,
-.cz-login-cookie.is-active .cz-login-cookie__act .ui-btn,
-.cz-login-cookie__act .ui-btn:focus-visible { opacity: 1; }
-.cz-login-cookie__tag { font-size: var(--fs-2xs); color: var(--text-3); padding-left: var(--sp-2); }
-
-/* 刷新记录 */
-.cz-login-hist { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
-.cz-login-hist li { display: flex; align-items: center; gap: var(--sp-2); font-size: var(--fs-xs); min-height: var(--ctl-xs); }
-.cz-login-hist__when { flex: none; color: var(--text-2); font-variant-numeric: tabular-nums; min-width: 8.5em; }
-.cz-login-hist__dur { flex: none; color: var(--text-3); font-variant-numeric: tabular-nums; }
-.cz-login-hist__err { flex: 1; min-width: 0; color: var(--danger); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-
 /* 添加表单（Dialog 内） */
 .cz-login-form { display: flex; flex-direction: column; gap: var(--sp-3); }
 .cz-login-form__field { --ui-field-gap: 6px; }
@@ -221,3 +78,17 @@
   .cz-login-cookie__act .ui-btn { opacity: 1; }
   .cz-login-hist__when { min-width: 0; }
 }
+
+.cz-login-site { padding: var(--sp-3) var(--sp-3) var(--sp-1); color: var(--text-2); font-size: var(--fs-xs); overflow-wrap: anywhere; }
+.cz-login-account { overflow-wrap: anywhere; color: var(--text); }
+.cz-login-account > * { padding: var(--sp-4); border-bottom: 1px solid var(--border); }
+.cz-login-account h2 { font-size: var(--fs-xl); margin: var(--sp-2) 0; }
+.cz-login-account p, .cz-login-account dt { color: var(--text-2); }
+.cz-login-account dl { display: grid; grid-template-columns: auto minmax(0,1fr); gap: var(--sp-3) var(--sp-4); }
+.cz-login-account dd { margin: 0; }
+.cz-login-line { display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-2); margin-block: var(--sp-2); }
+.cz-login-line > * { max-width: 100%; }
+.cz-login-line > .ui-btn, .cz-login-line > .ui-select { min-height: var(--ctl-md); }
+.cz-login-line [role=alert], .cz-login-account [role=alert] { color: var(--danger); }
+
+.cz-login-account summary { cursor: pointer; }

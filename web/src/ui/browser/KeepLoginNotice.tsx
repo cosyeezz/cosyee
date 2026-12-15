@@ -1,3 +1,4 @@
+import { loginStatus } from '../login/loginFormat';
 import { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { topNoticeHost } from '../app/topNotices';
@@ -20,23 +21,25 @@ export interface KeepLoginNoticeProps {
 }
 
 function noticeTitle(item: KeepLoginItem) {
-  return item.renewState === 'unchanged'
-    ? `${item.name} 续期未生效，到期前可能掉线`
-    : `${item.name} 登录已失效`;
+  return [item.name || item.siteId, item.account, loginStatus(item, Date.now()).label].join(' · ');
 }
 
 export function KeepLoginNotice({ client = defaultClient }: KeepLoginNoticeProps) {
   const [items, setItems] = useState<KeepLoginItem[]>([]);
 
-  useEffect(
-    () =>
-      client.subscribe((m) => {
-        if (m.t === 'browser.login' && m.item) {
-          setItems((prev) => [m.item, ...prev.filter((x) => x.id !== m.item.id)].slice(0, 5));
-        }
-      }),
-    [client],
-  );
+  useEffect(() => {
+    let locked = false;
+    return client.subscribe((m) => {
+      if (m.t === 'vault.lock') {
+        locked = m.state === 'locked';
+        if (locked) setItems([]);
+      }
+      if (m.t === 'browser.login.changed') setItems([]);
+      if (!locked && m.t === 'browser.login' && m.item) {
+        setItems((prev) => [m.item, ...prev.filter((x) => x.id !== m.item.id)].slice(0, 5));
+      }
+    });
+  }, [client]);
 
   if (items.length === 0) return null;
 
@@ -61,7 +64,7 @@ export function KeepLoginNotice({ client = defaultClient }: KeepLoginNoticeProps
               {noticeTitle(item)}
             </span>
             <span className="cz-klnotice__sub" title={item.url}>
-              {item.expectHost || item.url}
+              {item.reason}
             </span>
           </span>
           <span className="cz-klnotice__ops">

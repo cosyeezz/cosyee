@@ -1,14 +1,30 @@
+import { defaultClient } from '../../login/loginClient';
+import { RuleButton, locateLogin } from '../../login/RuleButton';
+import { loginStatus } from '../../login/loginFormat';
+import type { KeepLoginItem } from '@cosyee/shared';
 import { api } from '../../../core/api';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useBrowserProfiles } from '../../browser/useBrowserProfiles';
 import { Button, TextField } from '../../kit';
 
-export function ProfileList() {
+export function ProfileList({ onLogin = locateLogin }: { onLogin?: (id: string) => void }) {
   const { profiles, loaded, createProfile, renameProfile, reload } = useBrowserProfiles();
   const [edit, setEdit] = useState<{ id?: string; name: string }>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
+  const [accounts, setAccounts] = useState<KeepLoginItem[]>([]);
+  useEffect(() => {
+    let seq = 0;
+    const load = () => {
+      const id = ++seq;
+      void defaultClient.list().then(items => { if (id === seq) setAccounts(items); },
+        () => { if (id === seq) setAccounts([]); });
+    };
+    load();
+    const off = defaultClient.subscribe?.(load);
+    return () => { ++seq; off?.(); };
+  }, []);
   const [query, setQuery] = useState('');
   const [deleting, setDeleting] = useState('');
   const blocked = busy || !!edit || !!deleting;
@@ -73,9 +89,17 @@ export function ProfileList() {
         <div key={p.id}>
           <strong>{p.name}</strong>
           <span>{p.running ? '运行中' : '已关闭'}</span>
+          <div>
+            {accounts.filter(i => i.profile === p.id).map(i => <div key={i.id}>
+              <Button size="sm" variant="ghost" disabled={blocked} onClick={() => onLogin(i.id)}>
+                {i.siteId} · {i.account} · {loginStatus(i, Date.now()).label}
+              </Button>
+              <RuleButton item={i} />
+            </div>)}
+          </div>
           {deleting === p.id ? (
             <div className="vh-delete-profile">
-              <span>删除「{p.name}」会清除该身份的浏览器数据和登录状态，无法撤销。</span>
+              <span>删除「{p.name}」会清除该身份的浏览器数据和本机映射，其他设备的绑定不变。删除后无法撤销。</span>
               <Button size="sm" disabled={busy} onClick={() => { setDeleting(''); setError(''); }}>取消</Button>
               <Button size="sm" disabled={busy} onClick={() => void manage(p.id, 'delete')}>确认删除</Button>
             </div>

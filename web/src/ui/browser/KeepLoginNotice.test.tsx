@@ -22,13 +22,9 @@ const ITEM: KeepLoginItem = {
   profile: 'default',
   name: 'Gmail 个人',
   url: 'https://mail.google.com/',
-  expectHost: 'mail.google.com',
-  logoutHosts: [],
-  intervalHours: 24,
-  enabled: true,
-  source: 'mail',
-  mailAccountId: 'a1',
-  lastResult: 'logged_out',
+  siteId: 'mail.google.com', rowId: 'one', vaultItemId: 'a', account: 'demo', logicalId: 'local',
+  status: 'out', reason: '需要登录', conflict: false, paused: false, revision: '1',
+  ruleSource: 'generic', ruleVersion: '1',
 };
 
 describe('KeepLoginNotice', () => {
@@ -38,7 +34,22 @@ describe('KeepLoginNotice', () => {
     root = host = null;
   });
 
-  it('收到 browser.login 显示失效提示，查看登录态定位条目，续期未生效可忽略', () => {
+  it('锁定清除提醒并忽略迟到的消息，解锁后只接受新提醒', () => {
+    let emit!: (m: ServerMsg) => void;
+    mount(<KeepLoginNotice client={{ subscribe: fn => { emit = fn; return () => {}; } }} />);
+    act(() => emit({ t: 'browser.login', item: ITEM }));
+    expect(document.body.textContent).toContain('demo');
+    act(() => {
+      emit({ t: 'vault.lock', state: 'locked' });
+      emit({ t: 'browser.login', item: ITEM });
+      emit({ t: 'vault.lock', state: 'unlocked' });
+    });
+    expect(document.body.textContent).not.toContain('demo');
+    act(() => emit({ t: 'browser.login', item: ITEM }));
+    expect(document.body.textContent).toContain('demo');
+  });
+
+  it('收到 browser.login 显示失效提示，查看登录态定位条目，账号不符可忽略', () => {
     let emit: ((m: ServerMsg) => void) | null = null;
     const onLogin = vi.fn();
     window.addEventListener('cosyee:login', onLogin, { once: true });
@@ -50,25 +61,25 @@ describe('KeepLoginNotice', () => {
     };
 
     mount(<KeepLoginNotice client={client} />);
-    expect(document.body.textContent).not.toContain('登录已失效');
+    expect(document.body.textContent).not.toContain('未登录');
 
     act(() => {
       emit?.({ t: 'browser.login', item: ITEM });
     });
-    expect(document.body.textContent).toContain('Gmail 个人 登录已失效');
+    expect(document.body.textContent).toContain('Gmail 个人 · demo · 未登录');
 
     const goBtn = [...document.body.querySelectorAll<HTMLButtonElement>('button')].find(
       (b) => b.textContent?.trim() === '查看登录态',
     )!;
     act(() => goBtn.click());
     expect(onLogin).toHaveBeenCalledWith(expect.objectContaining({ detail: { id: ITEM.id } }));
-    expect(document.body.textContent).not.toContain('Gmail 个人 登录已失效');
+    expect(document.body.textContent).not.toContain('Gmail 个人 · demo · 未登录');
 
     act(() => {
-      emit?.({ t: 'browser.login', item: { ...ITEM, lastResult: 'ok', renewState: 'unchanged', error: '续期未生效' } });
+      emit?.({ t: 'browser.login', item: { ...ITEM, status: 'mismatch', reason: '账号不符' } });
     });
-    expect(document.body.textContent).toContain('Gmail 个人 续期未生效，到期前可能掉线');
-    expect(document.body.textContent).not.toContain('登录已失效');
+    expect(document.body.textContent).toContain('Gmail 个人 · demo · 账号不符');
+    expect(document.body.textContent).not.toContain('未登录');
 
     const ignoreBtn = [...document.body.querySelectorAll<HTMLButtonElement>('button')].find(
       (b) => b.textContent?.trim() === '忽略',
@@ -76,6 +87,6 @@ describe('KeepLoginNotice', () => {
     act(() => {
       ignoreBtn.click();
     });
-    expect(document.body.textContent).not.toContain('续期未生效');
+    expect(document.body.textContent).not.toContain('账号不符');
   });
 });

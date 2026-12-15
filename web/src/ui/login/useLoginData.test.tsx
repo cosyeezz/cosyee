@@ -10,7 +10,7 @@ import { useLoginData } from './useLoginData';
 
 let root: Root;
 let data: ReturnType<typeof useLoginData>;
-const items = [{ id: 'a', expectHost: 'example.com', profile: 'default' }, { id: 'b', expectHost: 'example.com', profile: 'Work' }] as KeepLoginItem[];
+const items = [{ id: 'a', siteId: 'example.com', profile: 'default' }, { id: 'b', siteId: 'example.com', profile: 'Work' }] as KeepLoginItem[];
 
 function mount(list: LoginClient['list']) {
   root = createRoot(document.createElement('div'));
@@ -47,10 +47,10 @@ describe('useLoginData', () => {
     expect(consumeTarget).toHaveBeenCalledWith(2);
   });
 
-  it('同一行默认身份优先，分组乐观更新，失败回滚并抛错', async () => {
+  it('同站账号独立定位，分组乐观更新，失败回滚并抛错', async () => {
     const { render, saveGroups } = mount(async () => [...items].reverse());
     await render(false, 0);
-    expect(data.rowOf(items[1]!)).toEqual(items);
+    expect(data.rowOf(items[1]!)).toEqual([...items].reverse());
     const initial = data.siteGroups;
     expect(initial[0]?.name).toBe('A');
     let reject!: (error: Error) => void;

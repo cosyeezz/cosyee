@@ -75,7 +75,6 @@ import { VideoFailure, type FrameMode, type InspectOptions, type VideoApi, type 
 import type { PlatformGate } from './video/gate.js';
 import { ACCOUNT_ID_RE, ROUTE_ACCOUNT_RE, sanitizeAuxiliaryConfig, type StateStore, type Workspaces } from './workspaces.js';
 import { type ComponentUpdater, componentRoutes } from './components/updater.js';
-import { credentialCandidates, resolveLoginPlan } from './browser/keepLoginCredentials.js';
 import { KeepLoginConflict, type KeepLoginService } from './browser/keepLogin.js';
 import { setAccountMaxRuns } from './accountMaxRunsRoute.js';
 import { setQuotaPanelAccount } from './quotaPanelRoute.js';
@@ -85,7 +84,7 @@ import { UPLOAD_MAX_BYTES, type BrowserManager } from './browser/manager.js';
 import { listTransferTargets, resolveTransferTarget, USER_BROWSER_CALLER } from './browser/caller.js';
 import type { BrowserHandoffResult, BrowserHandoffResponse } from '@cosyee/shared';
 import { elementTarget, elementText, toElement } from './browser/elements.js';
-import type { LoginStateResult } from './browser/loginState.js';
+import { normalizeSiteId } from './vault/loginSites.js';
 import { SOCIAL_SITES, isSocialPlatform } from './browser/sites.js';
 import { EvolveValidationError } from './evolve/apply.js';
 import { isSkillStageKey } from './evolve/skillOpt.js';
@@ -200,6 +199,7 @@ export interface HttpDeps {
   tabsExt?: TabsExtLocation & { open?: (dir: string) => void };
   /** 通用加密存储 vault（见 vault/）；不传则 /api/vault 接口 404 */
   vault?: VaultService;
+  vaultSnapshots?: { request(input: unknown): Promise<unknown> };
   vaultAi?: import('./vault/ai.js').VaultAi;
   /** 邮件聚合只读服务（见 mail/）；不传则 /api/mail 接口 404 */
   mail?: MailService;
@@ -211,8 +211,6 @@ export interface HttpDeps {
   packs?: Map<string, PackManager>;
   /** 社交平台风控冷却闸门（与视频模块共用）；不传则 sites 冷却为空，/api/browser/agent/sites/block 返回 503 */
   siteGate?: Pick<PlatformGate, 'status' | 'markBlocked'>;
-  /** 社交站点登录态检测（不启动浏览器，见 browser/loginState.ts）；不传则 sites 的登录态全为未检测 */
-  loginStates?: (profile: string) => Promise<LoginStateResult>;
   /** 运行监控与自我优化服务（见 evolve/）；不传则 /api/evolve/* 与 /api/monitor/* 返回 404 */
   evolve?: EvolveService;
   /** 自我优化「网络」页（见 tailnet/watch.ts）；不传则 /api/evolve/network* 返回 404 */
@@ -1645,40 +1643,24 @@ export function createHandler(deps: HttpDeps) {
       const b = await readJson(req);
       return sendJson(res, 200, await browser.openPin(profileOf(b), b.id));
     }
-    // 登录态保持与自动续期（普通 session 路由，不暴露给 agent）
+    // 登录态统一判定与站点规则（普通 session 路由，不暴露给 agent）
     if (
       p === '/api/browser/keep-login'
-      || p === '/api/browser/keep-login/delete'
       || p === '/api/browser/keep-login/check'
       || p === '/api/browser/keep-login/groups'
-      || p === '/api/browser/keep-login/profile-note'
+      || p === '/api/browser/keep-login/action'
+      || p === '/api/browser/keep-login/migration'
     ) {
       assertVaultUnlocked(req, deps.vault);
     }
-    const candidatesMatch = /^\/api\/browser\/keep-login\/([^/]+)\/credentials-candidates$/.exec(p);
-    if (method === 'GET' && candidatesMatch) {
-      assertVaultSessionOnly(req as AuthedRequest, deps.vault);
-      if (!deps.keepLogin || !deps.vault) throw new HttpError(404, '未找到');
-      const item = deps.keepLogin.get(decodeURIComponent(candidatesMatch[1]!));
-      return sendJson(res, 200, { items: credentialCandidates(item, deps.vault, deps.mail) });
-    }
-    if (method === 'POST' && p === '/api/browser/keep-login/login') {
-      assertVaultSessionOnly(req as AuthedRequest, deps.vault);
-      if (!deps.keepLogin || !deps.vault) throw new HttpError(404, '未找到');
-      const b = await readJson(req);
-      return sendJson(res, 200, await deps.keepLogin.login(typeof b.id === 'string' ? b.id : '',
-        item => resolveLoginPlan(item, deps.vault!, deps.mail, deps.twoFa)));
+    if (method === 'GET' && p === '/api/browser/keep-login/migration') {
+      if (!deps.keepLogin) throw new HttpError(404, '未找到');
+      return sendJson(res, 200, { report: deps.keepLogin.migrationReport() });
     }
     if ((method === 'GET' || method === 'PUT') && p === '/api/browser/keep-login/groups') {
       if (!deps.keepLogin) throw new HttpError(404, '未找到');
       const groups = method === 'GET' ? deps.keepLogin.groups() : deps.keepLogin.setGroups((await readJson(req)).groups);
       return sendJson(res, 200, { groups });
-    }
-    if (method === 'PUT' && p === '/api/browser/keep-login/profile-note') {
-      if (!deps.keepLogin) throw new HttpError(404, '未找到');
-      const b = await readJson(req);
-      const profileNote = deps.keepLogin.setProfileNote(typeof b.id === 'string' ? b.id : '', b.note);
-      return sendJson(res, 200, { ok: true, ...(profileNote ? { profileNote } : {}) });
     }
     if (method === 'GET' && p === '/api/browser/keep-login') {
       if (!deps.keepLogin) throw new HttpError(404, '未找到');
@@ -1690,16 +1672,19 @@ export function createHandler(deps: HttpDeps) {
       const b = await readJson(req);
       return sendJson(res, 200, deps.keepLogin.upsert(b as unknown as KeepLoginInput));
     }
-    if (method === 'POST' && p === '/api/browser/keep-login/delete') {
-      if (!deps.keepLogin) throw new HttpError(404, '未找到');
-      const b = await readJson(req);
-      const removed = deps.keepLogin.remove(typeof b.id === 'string' ? b.id : '');
-      return sendJson(res, 200, { ok: true, removed });
-    }
     if (method === 'POST' && p === '/api/browser/keep-login/check') {
       if (!deps.keepLogin) throw new HttpError(404, '未找到');
       const b = await readJson(req);
       return sendJson(res, 200, await deps.keepLogin.checkNow(typeof b.id === 'string' ? b.id : ''));
+    }
+    if (method === 'POST' && p === '/api/browser/keep-login/action') {
+      if (!deps.keepLogin) throw new HttpError(404, '未找到');
+      const b = await readJson(req);
+      return sendJson(res, 200, await deps.keepLogin.action(
+        typeof b.id === 'string' ? b.id : '',
+        typeof b.action === 'string' ? b.action : '',
+        b.input,
+      ));
     }
     if (method === 'POST' && p === '/api/browser/nav') {
       const b = await readJson(req);
@@ -1820,8 +1805,8 @@ export function createHandler(deps: HttpDeps) {
       if (!URL.canParse(url) || !/^https?:$/.test(new URL(url).protocol)) throw new HttpError(400, '需要 HTTP(S) 网址');
       if (format !== 'json' && format !== 'text') throw new HttpError(400, 'format 必须是 text 或 json');
       const { resolveProfilesForUrl, formatProfileMatch } = await import('./browser/profileMatch.js');
-      const { keepLogin, loginStates, vault } = deps;
-      const result = await resolveProfilesForUrl(url, { profiles: browser.status().profiles, keepLogin, loginStates, vault },
+      const { keepLogin, vault } = deps;
+      const result = await resolveProfilesForUrl(url, { profiles: browser.status().profiles, keepLogin },
         q.get('account') || undefined);
       if (format === 'json') return sendJson(res, 200, result);
       const text = formatProfileMatch(result, !vault?.isEnabled() || vault.isLocked(), q.get('hint') === '1');
@@ -1829,28 +1814,44 @@ export function createHandler(deps: HttpDeps) {
       res.end(text);
       return;
     }
+    if (method === 'POST' && p === '/api/browser/agent/login-rules/propose') {
+      if (!deps.keepLogin) throw new HttpError(404, '未找到');
+      assertVaultUnlocked(req, deps.vault);
+      const b = await readJson(req);
+      const out = await deps.keepLogin.proposeRuleForAgent({
+        siteId: typeof b.siteId === 'string' ? b.siteId : '',
+        expected: b.expected as 'in' | 'out' | 'unknown' | 'mismatch',
+        marker: typeof b.marker === 'string' ? b.marker : '',
+        ...(typeof b.parent === 'string' ? { parent: b.parent } : {}),
+      });
+      return sendJson(res, 200, out);
+    }
     if (method === 'GET' && p === '/api/browser/agent/sites') {
       const q = new URL(req.url ?? '/', 'http://x').searchParams;
       const profile = q.get('profile') || 'default';
       browser.session(profile);
-      const login = await deps.loginStates?.(profile).catch(() => null);
+      const rows = await deps.keepLogin?.listView(profile) ?? [];
       const gateStatus = deps.siteGate?.status();
       const sites = SOCIAL_SITES.map((site) => {
         const g = gateStatus?.[site.platform];
+        const siteId = normalizeSiteId(site.home);
+        const matches = rows.filter(r => r.profile === profile && r.siteId === siteId);
+        const item = site.login !== 'none' && matches.length === 1 && !matches[0]?.conflict ? matches[0] : undefined;
         return {
           platform: site.platform,
           name: site.name,
           home: site.home,
           category: site.category,
           login: site.login,
-          loggedIn: site.login === 'none' ? null : (login?.states[site.platform] ?? null),
-          checkedAt: login?.checkedAt ?? null,
-          source: login?.source ?? 'none',
+          loggedIn: item?.status === 'in' ? true : item?.status === 'out' || item?.status === 'mismatch' ? false : null,
+          checkedAt: item?.attemptAt ?? null,
+          source: item ? 'keepLogin' : 'none',
           cooldownUntil: g?.cooldownUntil ?? null,
           ...(g?.cooldownReason ? { cooldownReason: g.cooldownReason } : {}),
         };
       });
-      return sendJson(res, 200, { profile, checkedAt: login?.checkedAt ?? null, source: login?.source ?? 'none', sites });
+      const checkedAt = sites.reduce((last, s) => Math.max(last, s.checkedAt ?? 0), 0) || null;
+      return sendJson(res, 200, { profile, checkedAt, source: sites.some(s => s.source === 'keepLogin') ? 'keepLogin' : 'none', sites });
     }
     if (method === 'POST' && p === '/api/browser/agent/sites/block') {
       if (!deps.siteGate) throw new HttpError(503, '平台冷却服务未启用');
@@ -3706,6 +3707,11 @@ export function createHandler(deps: HttpDeps) {
     if (deps.browser && (p === '/api/browser' || p.startsWith('/api/browser/'))) return browserRoutes(req, res, method, p, deps.browser);
     if (p === '/api/2fa' || p.startsWith('/api/2fa/')) return twoFaRoutes(req, res, method, p, q);
     if (p === '/api/vault' || p.startsWith('/api/vault/')) {
+      if (method === 'POST' && p === '/api/vault/snapshots') {
+        assertVaultSessionOnly(req as AuthedRequest, deps.vault);
+        if (!deps.vaultSnapshots) throw new HttpError(404, '未找到');
+        return sendJson(res, 200, await deps.vaultSnapshots.request(await readJson(req)));
+      }
       if (deps.vaultAi && await handleVaultAiRoute(req, res, url, {
         vaultAi: deps.vaultAi,
         assertSession: req => assertVaultSessionOnly(req as AuthedRequest, deps.vault),

@@ -27,6 +27,7 @@ beforeEach(() => {
     return () => {};
   });
   vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+    if (url.endsWith('/api/browser/keep-login')) return Response.json({ items: [] });
     if (url.endsWith('/status')) return Response.json(status);
     if (url.endsWith('/unlock')) return Response.json({ token: 'fresh', expiresAt: Date.now() + 60000 });
     return Response.json({ code: 'vault_locked' }, { status: 403 });
@@ -277,7 +278,7 @@ it('内置浏览器可以切换到身份管理，登录态深链返回登录态'
   await submitName('[aria-label="重命名工作"]', '工作二');
   expect(rename).toHaveBeenCalledWith('new-id', '工作二');
   await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="删除工作二"]')!.click());
-  expect(document.querySelector('.vh-delete-profile')?.textContent).toContain('浏览器数据和登录状态');
+  expect(document.querySelector('.vh-delete-profile')?.textContent).toContain('浏览器数据和本机映射，其他设备的绑定不变');
   await act(async () => document.querySelector<HTMLButtonElement>('.vh-delete-profile button:last-child')!.click());
   expect(remove).toHaveBeenCalledWith('new-id');
   vi.mocked(api.browserStatus).mockResolvedValue({ profiles: [{ ...profile, running: true }] } as Awaited<ReturnType<typeof api.browserStatus>>);
@@ -296,4 +297,22 @@ it('内置浏览器可以切换到身份管理，登录态深链返回登录态'
   await show(2);
   expect(document.querySelector('.vh-profiles')).toBeNull();
   expect(document.body.textContent).toContain('登录态详情');
+});
+
+it('在独立身份页按账号行直接定位，返回身份列表后可重复定位', async () => {
+  const profile = { id: 'default', name: '默认身份', running: false, display: 'closed',
+    owner: 'ai', url: null, title: null, viewers: 0 } as const;
+  vi.spyOn(api, 'browserStatus').mockResolvedValue({ profiles: [profile] } as Awaited<ReturnType<typeof api.browserStatus>>);
+  vi.spyOn(api, 'keepLoginList').mockResolvedValue({ items: [
+    { id: 'exact-row', account: 'demo', profile: 'default', siteId: 'example.org', status: 'out' } as import('@cosyee/shared').KeepLoginItem,
+  ] });
+  await act(async () => root.render(<VaultHub open mode="dock" target={{ tab: 'sessions', seq: 9 }}
+    onClose={vi.fn()} renderTab={(_, ctx) => <div>{ctx.target?.tab === 'sessions' && ctx.target.loginId}</div>} />));
+  for (let pass = 0; pass < 2; pass++) {
+    await act(async () => document.querySelector<HTMLButtonElement>('.vh-browser-nav button:last-child')!.click());
+    const row = Array.from(document.querySelectorAll<HTMLButtonElement>('.vh-profiles button')).find(b => b.textContent?.includes('demo'));
+    await act(async () => row!.click());
+    expect(document.body.textContent).toContain('exact-row');
+    expect(document.querySelector('.vh-profiles')).toBeNull();
+  }
 });

@@ -98,6 +98,7 @@ describe('MemoEditForm 同站多账号身份隔离', () => {
           }}
           types={TYPES}
           existingItems={[makeExistingLogin()]}
+          keepLoginItems={[{ vaultItemId: 'item_main', account: 'alice', profile: 'default', siteId: 'bilibili.com' } as import('@cosyee/shared').KeepLoginItem]}
           browserProfiles={PROFILES}
           onCreateProfile={onCreateProfile}
           submitLabel="保存"

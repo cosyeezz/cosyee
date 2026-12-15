@@ -1,3 +1,6 @@
+import { loginStatus } from '../login/loginFormat';
+import { defaultClient as loginClient } from '../login/loginClient';
+import { locateLogin } from '../login/RuleButton';
 // 邮箱账号管理：按服务商分组折叠的账号列表（凭据快捷操作 + 保持登录状态点 + 更多菜单）
 // + 添加 / 编辑表单（预设、接入指引、应用密码、服务器、网页登录凭据区），保存前先测连接。
 // Outlook（authType oauth-ms）不填密码：设备码登录 → 显示验证网址和代码（可复制）→ 轮询登录任务 → 成功后自动添加。
@@ -7,12 +10,10 @@ import type {
   MailAccount,
   MailAccountInput,
   MailAuthType,
-  MailFillField,
   MailOAuthStart,
   MailPreset,
   MailRevealField,
 } from '@cosyee/shared';
-import { ApiError } from '../../core/api';
 import { copyText } from '../../core/browser';
 import { formatTotpCode } from '../../core/twofa/totp';
 import { Fold, useFoldOpen } from '../context/Fold';
@@ -97,16 +98,9 @@ function GuideLink({ url }: { url: string }) {
 
 /** 保持登录状态点：正常 / 需登录 / 风控 / 未检查 */
 function KeepLoginDot({ item }: { item?: KeepLoginItem }) {
-  const state = item?.lastResult ?? 'unchecked';
-  const map: Record<string, { cls: string; text: string }> = {
-    ok: { cls: 'is-ok', text: '保持登录：正常' },
-    logged_out: { cls: 'is-danger', text: '保持登录：需登录' },
-    risk: { cls: 'is-warn', text: '保持登录：风控退避' },
-    error: { cls: 'is-muted', text: item?.error ? `保持登录：${item.error}` : '保持登录：检查失败' },
-    unchecked: { cls: 'is-muted', text: '保持登录：未检查' },
-  };
-  const info = map[state] ?? map.unchecked;
-  return <span className={`cz-mail-kl-dot ${info.cls}`} title={info.text} aria-label={info.text} />;
+  if (!item) return null;
+  const { tone, label } = loginStatus(item, Date.now());
+  return <span className={'cz-mail-kl-dot is-' + tone} title={item.reason} aria-label={label} />;
 }
 
 /** 主行「复制密码」按钮：按需调用 reveal，不预取 */
@@ -386,7 +380,8 @@ export function MailAccounts({ client, withUnlock, accounts, presets, startAddin
   const [actionMsg, setActionMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const actionTimer = useRef<number>(0);
 
-  // 保持登录状态表（按 mailAccountId 索引）
+  // 旧邮箱没有稳定行关联，仅展示唯一匹配的账号。
+  const loginRequest = useRef(0);
   const [keepLoginItems, setKeepLoginItems] = useState<KeepLoginItem[]>([]);
   // 2FA 条目列表（表单关联选择器用）
   const [twoFaEntries, setTwoFaEntries] = useState<TwoFaOption[]>([]);
@@ -403,32 +398,35 @@ export function MailAccounts({ client, withUnlock, accounts, presets, startAddin
 
   // 加载保持登录状态并订阅 browser.login.changed
   const loadKeepLogin = useCallback(async () => {
+    const request = ++loginRequest.current;
     try {
       const r = await client.keepLoginList();
-      setKeepLoginItems(r.items ?? []);
+      if (request === loginRequest.current) setKeepLoginItems(r.items ?? []);
     } catch {
-      /* 静默降级 */
+      if (request === loginRequest.current) setKeepLoginItems([]);
     }
   }, [client]);
 
   useEffect(() => {
     void loadKeepLogin();
-    return client.subscribe((m) => {
-      if (m.t === 'browser.login.changed' || m.t === 'browser.login') {
+    let locked = false;
+    const off = client.subscribe((m) => {
+      if (m.t === 'vault.lock') {
+        locked = m.state === 'locked';
+        loginRequest.current++;
+        setKeepLoginItems([]);
+        if (!locked) void loadKeepLogin();
+      } else if (!locked && (m.t === 'browser.login.changed' || m.t === 'browser.login')) {
         void loadKeepLogin();
       }
     });
+    return () => { loginRequest.current++; off(); };
   }, [client, loadKeepLogin]);
 
-  const keepLoginByAccount = useMemo(() => {
-    const map = new Map<string, KeepLoginItem>();
-    for (const item of keepLoginItems) {
-      if (item.source === 'mail' && item.mailAccountId) {
-        map.set(item.mailAccountId, item);
-      }
-    }
-    return map;
-  }, [keepLoginItems]);
+  const loginFor = (a: MailAccount) => {
+    const matches = keepLoginItems.filter(i => i.account === a.email && i.url === a.webLoginUrl);
+    return matches.length === 1 ? matches[0] : undefined;
+  };
 
   // 展开「网页登录」表单时按需加载 2FA 列表
   useEffect(() => {
@@ -694,27 +692,19 @@ export function MailAccounts({ client, withUnlock, accounts, presets, startAddin
     }
   };
 
-  const handleFill = async (a: MailAccount, field: MailFillField) => {
+  const handleOpenLogin = async (item: KeepLoginItem) => {
+    if (!item.profile || item.conflict) return locateLogin(item.id);
     try {
-      const targetProfile = a.profile || 'default';
-      const r = await client.fill(a.id, field, targetProfile);
-      flashAction(true, `已填入浏览器${r.host ? `（${r.host}）` : ''}`);
-    } catch (e) {
-      const is409 = (e instanceof ApiError && e.status === 409) || (e as { status?: number })?.status === 409;
-      flashAction(false, is409 ? '先打开对应身份的内置浏览器并点中输入框' : errText(e));
-    }
-  };
-
-  const handleOpenLogin = async (url: string, profile?: string) => {
-    try {
-      await client.openLoginPage(url, profile || 'default');
+      const target = await loginClient.action(item.id, 'open', { revision: item.revision });
+      if (target.profile !== item.profile || target.url !== item.url) throw new Error('绑定已变化，请重新核对');
+      await client.openLoginPage(target.url, target.profile);
     } catch (e) {
       flashAction(false, errText(e));
     }
   };
 
   const renderRow = (a: MailAccount) => {
-    const keepItem = keepLoginByAccount.get(a.id);
+    const keepItem = loginFor(a);
     const hasCredMenu = a.hasWebPassword || Boolean(a.webLoginUrl) || Boolean(a.otpItemId) || a.hasRecoveryCodes;
 
     return (
@@ -761,21 +751,12 @@ export function MailAccounts({ client, withUnlock, accounts, presets, startAddin
                     <Icon name="eye" size={13} />查看密码
                   </DropdownMenuItem>
                 )}
-                {a.webLoginUrl && (
-                  <DropdownMenuItem onSelect={() => void handleOpenLogin(a.webLoginUrl!, a.profile)}>
+                {keepItem && (
+                  <DropdownMenuItem onSelect={() => void handleOpenLogin(keepItem)}>
                     <Icon name="globe" size={13} />打开登录页
                   </DropdownMenuItem>
                 )}
-                {a.hasWebPassword && (
-                  <DropdownMenuItem onSelect={() => void handleFill(a, 'webPassword')}>
-                    <Icon name="key" size={13} />填入浏览器 · 密码
-                  </DropdownMenuItem>
-                )}
-                {a.otpItemId && (
-                  <DropdownMenuItem onSelect={() => void handleFill(a, 'otp')}>
-                    <Icon name="twofa" size={13} />填入浏览器 · 动态码
-                  </DropdownMenuItem>
-                )}
+
                 {a.hasRecoveryCodes && (
                   <DropdownMenuItem onSelect={() => setRevealTarget({ account: a, field: 'recoveryCodes' })}>
                     <Icon name="lock" size={13} />查看 / 复制恢复码
@@ -1072,21 +1053,7 @@ export function MailAccounts({ client, withUnlock, accounts, presets, startAddin
                 />
               </div>
 
-              <label className="cz-mail-form__switch">
-                <span>
-                  保持登录
-                  {!draft.webLoginUrl.trim() && (
-                    <span className="cz-mail-form__switch-hint">（需先填写登录页地址）</span>
-                  )}
-                </span>
-                <Switch
-                  size="sm"
-                  checked={Boolean(draft.webLoginUrl.trim()) && draft.keepLogin}
-                  disabled={!draft.webLoginUrl.trim()}
-                  onCheckedChange={(v) => set('keepLogin', v)}
-                  aria-label="保持登录"
-                />
-              </label>
+              <span>请在内置浏览器的登录态页管理绑定和检查计划。</span>
             </div>
           )}
 

@@ -103,21 +103,12 @@ export function MemoEditForm({
 
   const conflictOwner = useMemo(() => {
     if (!selTypes.includes('login') || !curHost || !curProfile) return null;
-    for (const it of existingItems) {
-      if (it.id === editingId || !it.types.includes('login')) continue;
-      if (itemHost(it).toLowerCase() !== curHost) continue;
-      const otherProfile = (typeof it.params['login.profile'] === 'string' && it.params['login.profile'].trim()) || 'default';
-      if (otherProfile === curProfile) {
-        const u = typeof it.params['login.username'] === 'string' ? it.params['login.username'].trim() : '';
-        return it.title?.trim() || u || curHost;
-      }
-    }
     for (const k of keepLoginItems) {
-      if (k.source === 'social' || (editingId && k.vaultItemId === editingId)) continue;
+      if ((editingId && k.vaultItemId === editingId)) continue;
       if (k.profile !== curProfile) continue;
-      if (k.expectHost.replace(/^www\./, '').toLowerCase() !== curHost) continue;
+      if (k.siteId.toLowerCase() !== curHost) continue;
       if (curUser && k.account && k.account.toLowerCase() === curUser.toLowerCase()) continue;
-      return k.account || k.name || curHost;
+      return existingItems.find(it => it.id === k.vaultItemId)?.title || k.account || k.name || curHost;
     }
     return null;
   }, [selTypes, curHost, curProfile, curUser, existingItems, editingId, keepLoginItems]);

@@ -15,7 +15,6 @@ import type { BrowserCookie, BrowserManager } from './browser/manager.js';
 import type { VideoJobView, VideoSettings, VideoStatus } from '@cosyee/shared';
 import { DEFAULT_SUBAGENTS, DEFAULT_VIDEO_SETTINGS } from '@cosyee/shared';
 import { registerBrowserCaller, unregisterBrowserCaller } from './browser/caller.js';
-import { createLoginStates } from './browser/loginState.js';
 import { type Command, revealFileCommand } from './reveal.js';
 import { type RunningServer, startServer } from './server.js';
 import { VaultCardStore } from './vault/cards.js';
@@ -1434,11 +1433,12 @@ describe('视频理解路由与 Agent 令牌范围', () => {
       agentToken: AGENT,
       browser: fakeBrowser,
       siteGate: gate,
-      loginStates: createLoginStates({
-        profileDir: () => path.join(tmpDir, 'no-profile'),
-        session: (id) => (fakeBrowser as unknown as { session(id: string): never }).session(id),
-        cacheFile: path.join(tmpDir, 'login-cache.json'),
-      }),
+      keepLogin: { listView: async (profile?: string) => {
+        if (!profile || profile === 'broken') return [];
+        return ['bilibili.com', 'xiaohongshu.com'].map(siteId => ({
+          profile, siteId, attemptAt: now, status: (profile === 'default') === (siteId === 'bilibili.com') ? 'in' : 'out',
+        }));
+      } },
     } as unknown as HttpDeps);
     const server = http.createServer((req, res) => void handler(req, res));
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -1459,18 +1459,18 @@ describe('视频理解路由与 Agent 令牌范围', () => {
       expect(d1.profile).toBe('default');
       expect(d1.sites).toHaveLength(8);
       expect(d1.sites.find((s) => s.platform === 'wechat-mp')).toMatchObject({ category: 'community', login: 'none', loggedIn: null });
-      expect(d1.sites.find((s) => s.platform === 'bilibili')).toMatchObject({ category: 'video', login: 'cookie', source: 'cdp' });
+      expect(d1.sites.find((s) => s.platform === 'bilibili')).toMatchObject({ category: 'video', source: 'keepLogin', checkedAt: now });
       expect(d1.sites.find((s) => s.platform === 'bilibili')).toMatchObject({ name: 'B站', loggedIn: true, cooldownUntil: null });
       expect(d1.sites.find((s) => s.platform === 'xiaohongshu')).toMatchObject({ name: '小红书', loggedIn: false, cooldownUntil: null });
 
       const resolve = (query: string) => fetch(`${u}/api/browser/agent/profiles/resolve?${query}`, { headers: { 'x-cosyee-agent-token': AGENT } });
       expect((await resolve('url=file:///tmp')).status).toBe(400);
       const result = await (await resolve('url=https://www.bilibili.com&format=json')).json();
-      expect(result).toMatchObject({ host: 'www.bilibili.com', recommended: 'default' });
+      expect(result).toMatchObject({ host: 'www.bilibili.com', recommended: null, candidates: [] });
       expect(JSON.stringify(result)).not.toContain(SECRET_COOKIE);
       const text = await (await resolve('url=https://www.bilibili.com&account=missing&format=text')).text();
       expect(text).toContain('无候选身份');
-      expect(text).toContain('缺少 vault 来源');
+      expect(text).toContain('隐私库已锁定或未启用');
 
       // POST /api/browser/agent/sites/block：非法平台 400
       const bad = await fetch(`${u}/api/browser/agent/sites/block`, {
@@ -1513,7 +1513,7 @@ describe('视频理解路由与 Agent 令牌范围', () => {
       });
       expect(d2.sites.find((s) => s.platform === 'bilibili')?.loggedIn).toBe(false);
 
-      // 读 cookie 失败：loggedIn 为 null，冷却仍正常返回
+      // 没有登记的账号时不能靠 Cookie 推断，冷却仍正常返回
       const r3 = await fetch(`${u}/api/browser/agent/sites?profile=broken`, { headers: { 'x-cosyee-agent-token': AGENT } });
       expect(r3.status).toBe(200);
       const d3 = (await r3.json()) as typeof d1;

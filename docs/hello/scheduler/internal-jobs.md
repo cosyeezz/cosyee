@@ -70,7 +70,7 @@ paths:
 | job id | 标题 | lane / cost | 排程 | owner | critical | 位置 |
 |---|---|---|---|---|---|---|
 | `browser.cast.visibility:<uuid>` | 浏览器可见标签轮询 | observe | 原生 interval 1 秒 | `observe` | 否 | `browser/cast.ts:742` |
-| `browser.keepLogin.scan` | 扫描到期的登录态续期 | network / medium | interval 5 分钟 | `browser.keepLogin` | 否 | `browser/keepLogin.ts:509` |
+| `browser.keepLogin.check:<id>` | 按绑定账号只读核验 | network / medium | nextAt，暂停、冷却和锁定时受限 | `browser.keepLogin` | 否 | `browser/keepLogin.ts` |
 | `browser.idle:<profileId>` | 关闭空闲浏览器 | process / medium | once：最后一次 `touchIdle` + 空闲时限（默认 60 分钟） | `browser:<profileId>` | 否 | `browser/manager.ts:582` |
 | `browser.upload.cleanup:<profileId>:<uploadId>` | 清理过期上传文件 | disk / low | once：最后一次写入 + 1 小时 | `browser:<profileId>` | 否 | `browser/manager.ts:1163` |
 | `browser.children.poll:<profileId>` | 浏览器子进程和标签轮询 | observe | 原生 interval 2 秒 | `browser:<profileId>` | 否 | `browser/manager.ts:1630` |
@@ -117,6 +117,7 @@ paths:
 | `vault.key.request` | 重发保险箱密钥请求 | process / low | interval 60 秒，最多 30 分钟 | `vault.peers` | 否 | `vault/peers.ts:332` |
 | `vault.sync` | 保险箱远端同步 | network / medium | interval 1 小时 | `vault` | 否 | `vault/service.ts:254` |
 | `vault.snapshot` | 保险箱快照与回收站维护 | disk / medium | interval 6 小时 | `vault` | 否 | `vault/service.ts:268` |
+| `vault.encryptedSnapshot` | 隐私整库加密快照 | disk / medium | 每日，恢复复核期间暂停 | `vault` | 否 | `vault/snapshotService.ts` |
 
 ## 收编约定
 

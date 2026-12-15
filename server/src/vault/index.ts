@@ -177,6 +177,30 @@ export {
   type VaultServiceOptions,
 } from './service.js';
 export {
+  INTERNAL_ITEM_PREFIX,
+  INTERNAL_TYPE_KEY,
+  LOGIN_BIND_UI_PREFIX,
+  LOGIN_LOCAL_KEY,
+  isInternalVaultItem,
+  isInternalVaultItemId,
+  normalizeSiteId,
+  pickFirstHttpUrl,
+} from './loginSites.js';
+export {
+  LOGIN_GROUPS_ITEM_ID,
+  LOGIN_MIGRATION_META_KEY,
+  LOGIN_PROFILE_MAP_META_KEY,
+  LOGIN_RULE_ITEM_PREFIX,
+  createLoginStore,
+  type LoginConflictDetail,
+  type LoginMigrateOptions,
+  type LoginMigrationPendingItem,
+  type LoginMigrationReport,
+  type LoginRow,
+  type LoginSaveInput,
+  type LoginStore,
+} from './loginStore.js';
+export {
   BUILTIN_TYPES,
   BUILTIN_TYPE_MAP,
   DEFAULT_VAULT_SHARDS,

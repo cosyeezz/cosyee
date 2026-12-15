@@ -12,11 +12,10 @@ import './LoginPanel.css';
 export function LoginTab({ ctx, client = defaultClient, onOpenUrl = openInPanel }: {
   ctx: HubTabContext;
   client?: LoginClient;
-  onOpenUrl?: (url: string, profile: string) => void;
+  onOpenUrl?: (url: string, profile: string) => boolean | void;
 }) {
   const data = useLoginData(client, ctx);
-  const { selected, items, err, load, now, stamp, locate } = data;
-  const defaultProfile = 'default';
+  const { selected, items, err, load, locate } = data;
   const { gate, registerActions, closeDrawer } = ctx;
   const [adding, setAdding] = useState(false);
   useLayoutEffect(() => registerActions({ primary: () => setAdding(true) }), [registerActions]);
@@ -26,33 +25,26 @@ export function LoginTab({ ctx, client = defaultClient, onOpenUrl = openInPanel 
       {ctx.panes(
         <LoginList key={data.revision} data={data} closeDrawer={closeDrawer} />,
         selected ? (
-          <LoginDetail key={selected.id} item={selected} now={now} stamp={stamp} client={client}
-            withUnlock={gate.withUnlock} load={load} onOpenUrl={onOpenUrl}
-            profiles={data.profiles} profileLabel={data.profileLabel}
-            onCreateProfile={data.createProfile} onLocate={locate}
-            row={data.rowOf(selected)} items={data.visible} siteGroups={data.siteGroups} saveGroups={data.saveGroups}
-            onSelect={data.setSelId} />
+          <LoginDetail key={JSON.stringify([selected.id, selected.revision])} item={selected} data={data} onOpenUrl={onOpenUrl} />
         ) : (
           <div className="vh-dempty">
             {err ? <><p>取不到登录态列表，{err}</p><Button onClick={load}>重试</Button></> :
-              items ? <><p>添加网站后会在后台定时检查和续期</p><Button onClick={() => setAdding(true)}>添加登录态</Button></> :
+              items ? <><p>没有匹配的账号</p><Button onClick={() => setAdding(true)}>添加账号</Button></> :
                 '正在读取登录态…'}
           </div>
         ),
       )}
       {adding && (
         <LoginAddDialog
-          defaultProfile={defaultProfile}
           profiles={data.browserProfiles}
           onCreateProfile={data.createProfile}
           onClose={() => setAdding(false)}
           onSubmit={async input => {
-            const saved = await gate.withUnlock(() => client.upsert({ ...input, profile: input.profile || defaultProfile }));
+            const saved = await gate.withUnlock(() => client.upsert(input));
             setAdding(false);
             closeDrawer();
             locate(saved);
             load();
-            void client.check(saved.id).then(load, load);
           }}
         />
       )}
