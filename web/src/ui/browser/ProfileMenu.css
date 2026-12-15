@@ -1,0 +1,17 @@
+.cz-profile-menu {
+  position: fixed; z-index: 500; width: min(332px, calc(100vw - 16px)); box-sizing: border-box;
+  max-height: min(72vh, calc(100vh - 64px)); overflow-y: auto; overscroll-behavior: contain;
+  background: var(--bg-menu); color: var(--text); padding: var(--sp-2);
+  border: 1px solid var(--border); border-radius: var(--r-lg); box-shadow: var(--shadow);
+  outline: none; font-size: var(--fs-sm); -webkit-app-region: no-drag;
+}
+.cz-profile-menu header { display: flex; justify-content: space-between; align-items: center; padding: 0 var(--sp-2); color: var(--text-2); }
+.cz-profile-menu button { padding: var(--sp-2); border: 0; font: inherit; color: inherit; background: transparent; border-radius: var(--r-sm); cursor: pointer; }
+.cz-profile-menu button:hover, .cz-profile-tab[aria-current=true] { background: var(--bg-hover); }
+.cz-profile-menu section button { display: flex; align-items: center; width: 100%; gap: var(--sp-2); text-align: left; }
+.cz-profile-choice i { flex: none; width: 7px; height: 7px; border-radius: 50%; border: 1px solid var(--text-3); }
+.cz-profile-choice i[data-running=true] { background: var(--dot-running); border-color: transparent; }
+.cz-profile-menu section .cz-profile-tab { padding-left: 26px; font-size: var(--fs-xs); color: var(--text-2); }
+.cz-profile-menu :is(strong,span) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+.cz-profile-menu small { color: var(--text-3); font-size: var(--fs-2xs); }
+.cz-profile-menu p { margin: var(--sp-2); font-size: var(--fs-xs); color: var(--text-2); }

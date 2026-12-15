@@ -256,7 +256,7 @@ it('内置浏览器可以切换到身份管理，登录态深链返回登录态'
   expect(document.querySelector('.vh-profiles')?.textContent).toContain('默认身份');
   const submitName = async (button: string, name: string) => {
     await act(async () => document.querySelector<HTMLButtonElement>(button)!.click());
-    const input = document.querySelector<HTMLInputElement>('.vh-profiles input')!;
+    const input = document.querySelector<HTMLInputElement>('.vh-profiles form input')!;
     act(() => {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, name);
       input.dispatchEvent(new Event('input', { bubbles: true }));
@@ -265,8 +265,34 @@ it('内置浏览器可以切换到身份管理，登录态深链返回登录态'
   };
   await submitName('.vh-profiles button', '工作');
   expect(create).toHaveBeenCalledWith('工作');
+  const remove = vi.spyOn(api, 'browserDeleteProfile').mockResolvedValue({ ok: true });
+  expect(document.querySelector('[aria-label="删除默认身份"]')).toBeNull();
+  await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="删除工作"]')!.click());
+  expect(remove).not.toHaveBeenCalled();
+  await act(async () => document.querySelector<HTMLButtonElement>('.vh-delete-profile button')!.click());
+  expect(remove).not.toHaveBeenCalled();
+  vi.mocked(api.browserStatus).mockResolvedValueOnce({
+    profiles: [profile, { ...profile, id: 'new-id', name: '工作二' }],
+  } as Awaited<ReturnType<typeof api.browserStatus>>);
   await submitName('[aria-label="重命名工作"]', '工作二');
   expect(rename).toHaveBeenCalledWith('new-id', '工作二');
+  await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="删除工作二"]')!.click());
+  expect(document.querySelector('.vh-delete-profile')?.textContent).toContain('浏览器数据和登录状态');
+  await act(async () => document.querySelector<HTMLButtonElement>('.vh-delete-profile button:last-child')!.click());
+  expect(remove).toHaveBeenCalledWith('new-id');
+  vi.mocked(api.browserStatus).mockResolvedValue({ profiles: [{ ...profile, running: true }] } as Awaited<ReturnType<typeof api.browserStatus>>);
+  const start = vi.spyOn(api, 'browserTabNew').mockResolvedValue({ targetId: 'test' });
+  await act(async () => Array.from(document.querySelectorAll<HTMLButtonElement>('.vh-profiles button')).find(b => b.textContent === '启动')!.click());
+  expect(start).toHaveBeenCalledWith('default');
+  const stop = vi.spyOn(api, 'browserStopProfile').mockResolvedValue({ ok: true });
+  await act(async () => Array.from(document.querySelectorAll<HTMLButtonElement>('.vh-profiles button')).find(b => b.textContent === '停止')!.click());
+  expect(stop).toHaveBeenCalledWith('default');
+  const search = document.querySelector<HTMLInputElement>('.vh-profiles input[type=search]')!;
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(search, '不存在');
+    search.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  expect(document.querySelector('.vh-profiles')?.textContent).toContain('没有匹配的身份');
   await show(2);
   expect(document.querySelector('.vh-profiles')).toBeNull();
   expect(document.body.textContent).toContain('登录态详情');

@@ -453,3 +453,9 @@
 .vh-profiles span { color: var(--text-2); }
 .vh-profiles form { flex-wrap: wrap; }
 .vh-profiles [role=alert] { flex-basis: 100%; }
+
+.vh-profiles > div { flex-wrap: wrap; }
+.vh-profiles strong { min-width: 6em; }
+.vh-delete-profile { display: flex; flex: 1 0 100%; align-items: center; flex-wrap: wrap; gap: var(--sp-2); }
+.vh-delete-profile span { flex: 1 1 220px; color: var(--danger); }
+.vh-profiles [role=alert] { color: var(--danger); }

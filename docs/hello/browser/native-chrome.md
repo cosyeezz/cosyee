@@ -2,6 +2,8 @@
 paths:
   - web/src/core/browserCards.ts
   - web/src/ui/browser/BrowserPanel.tsx
+  - web/src/ui/browser/ProfileMenu.tsx
+  - web/src/ui/browser/BrowserStrip.tsx
   - web/src/ui/browser/useBrowserStream.ts
   - web/src/ui/browser/BrowserView.tsx
   - web/src/ui/flow/BrowserCard.tsx
@@ -23,7 +25,7 @@ paths:
 - 会话流浏览器卡片：`useSessionStream` 打开会话时拉取 HTTP 快照，收到 `browser_cards` 后忽略迟到的 HTTP 响应。`groupBrowserCards` 优先匹配原轮 userId，缺失或失配按 startedAt 兜底，合并插话后显示在答复前。接管暂停页签并打断回合，继续先归还控制再直接 sendText，避免被确认卡截获。本机调出 Chrome，远程和无界面主机切换面板身份与页签，独立窗口接收 focus 消息。
 
 - 服务端直接启动并管理真实有界面 Chrome（`chrome.ts`），Linux 无 `DISPLAY`/`WAYLAND_DISPLAY` 时兜底 `--headless=new`；运行状态持久化到 `<dataDir>/chrome/<profileId>.json`（0600），服务重启由 `tryAdopt()` 校验已保存端口、`/json/version` 返回的 WS 地址一致且 CDP 连接成功后接管运行中的 Chrome（PID 存活检查位于接管后的 Windows 窗口助手初始化分支）。
-- 后台标签并发与多窗口展示：`cdpTab.ts` 的 `lockTails` 与 `backgroundTargets` 按规范化 `cdpUrl` 分桶隔离，不同浏览器身份的后台保活/抓页可并行执行互不串扰。本机窄栏（`BrowserPanel.tsx`）切换身份时将目标身份调到前台但不自动隐藏已调出的旧身份窗口，支持多账号原生窗口并排操作；`ProfileMenu.tsx` 在本机模式下为每个身份提供独立的显示/收起窗口按钮。`BrowserManagerOptions.onProfileDeleted` 在删除身份并清目录后回调清理关联业务数据。
+- 后台标签并发与多窗口展示：`cdpTab.ts` 的 `lockTails` 与 `backgroundTargets` 按规范化 `cdpUrl` 分桶隔离，不同浏览器身份的后台保活/抓页可并行执行互不串扰。点击浏览器入口通过 ProfileMenu 选身份或具体页签，打开期间每 3 秒更新，无法读取页签时保留身份选择。BrowserStrip 只在本机提供悬浮控制入口，切换身份不隐藏其他窗口。`BrowserManagerOptions.onProfileDeleted` 在删除身份并清目录后回调清理关联业务数据。
 - 常驻浏览器级 CDP 连接（`cdpConn.ts`）：`Target.attachToTarget({ flatten: true })`、64 MB maxPayload，绝不调用 `Runtime.enable`（避免触发反爬检测）。
 - Windows 后台窗口助手（`winHelper.ts` + `win-window.ps1`）：每个身份独占一个常驻 PowerShell 子进程（ASCII JSON 协议），负责在有界面模式下把 Chrome 藏到透明后台（`WS_EX_LAYERED` alpha=0 + `WS_EX_TRANSPARENT` + `WS_EX_TOOLWINDOW` + `WS_EX_NOACTIVATE` + `ITaskbarList::DeleteTab`），以及前台切换、最小化监听、焦点保护（`stoleFocus` 事件）；Chrome 换 PID 时可重新 `manage` 新 PID。构建脚本（`server/scripts/bundle.mjs`、`desktop/scripts/build.mjs`）同步打包 `win-window.ps1`。
 - 本机回环 CDP 中转（`relay.ts`）：WebSocket 路径 `/api/browser/cdp/<token>/<profile>/<caller>`（在 `server.ts` `upgrade` 中先于全局 `authToken` 校验拦截，自校验回环地址与 32 字节随机 token）。职责：

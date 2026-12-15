@@ -66,6 +66,9 @@ const LOGIN_WALL_SHORT_RE = /(?:sign\s*in|log\s*in|(?<!退出|注销)登录)/i;
 const SHORT_PAGE_LEN = 800;
 
 export interface PageCheckSnapshot {
+  signedIn?: boolean;
+  account?: string;
+  complete?: boolean;
   finalUrl: string;
   title: string;
   text: string;
@@ -73,12 +76,13 @@ export interface PageCheckSnapshot {
 }
 
 export interface EvaluateTarget {
+  account?: string;
   expectHost: string;
   logoutHosts?: readonly string[];
 }
 
 export interface PageEvaluation {
-  result: 'ok' | 'logged_out' | 'risk';
+  result: 'ok' | 'logged_out' | 'risk' | 'unconfirmed';
   reason?: string;
 }
 
@@ -219,6 +223,17 @@ export function evaluateKeepLoginPage(snap: PageCheckSnapshot, target: EvaluateT
   });
   if (riskReason) {
     return { result: 'risk', reason: riskReason };
+  }
+
+  // Google 的登录入口和个人主页分属两个域名。仅凭主页地址无法确认当前账号。
+  if ((target.expectHost === 'accounts.google.com' || target.expectHost === 'myaccount.google.com') &&
+      URL.canParse(finalUrl) && new URL(finalUrl).origin === 'https://myaccount.google.com') {
+    const email = extractAccountFromTitle(snap.account ?? '');
+    if (snap.complete && snap.signedIn && status != null && status >= 200 && status < 300 &&
+        email && email.toLowerCase() === target.account?.trim().toLowerCase()) {
+      return { result: 'ok' };
+    }
+    return { result: 'unconfirmed', reason: '未确认当前 Google 账号' };
   }
 
   // 4. 最终主机名不匹配 expectHost（允许子域匹配）→ logged_out
@@ -965,12 +980,16 @@ export class KeepLoginService {
   }
 
   private waitingItems(profile: string, origin: string) {
-    return this.items.filter(item => item.profile === profile && item.enabled && item.lastResult === 'risk'
-      && wasWaiting(item.error, item.title) && new URL(item.url).origin === origin);
+    return this.items.filter(item => item.profile === profile && item.enabled && (
+      (item.lastResult === 'risk' && wasWaiting(item.error, item.title) && new URL(item.url).origin === origin) ||
+      (origin === 'https://myaccount.google.com' && !!item.account &&
+        ['accounts.google.com', 'myaccount.google.com'].includes(item.expectHost) &&
+        (item.lastResult === 'logged_out' || item.lastResult === 'error' || !item.lastResult))
+    ));
   }
 
   observeTabs(profile: string, tabs: readonly { targetId: string; url: string }[]) {
-    if (!this.started || !this.items.some(i => i.profile === profile && i.lastResult === 'risk')) return;
+    if (!this.started || !this.items.some(i => i.profile === profile && i.enabled)) return;
     for (const { targetId, url } of tabs) {
       if (!URL.canParse(url)) continue;
       const origin = new URL(url).origin;
@@ -1065,6 +1084,7 @@ export class KeepLoginService {
     }
 
     let evaluation = evaluateKeepLoginPage(snap, {
+      account: item.account,
       expectHost: item.expectHost,
       logoutHosts: item.logoutHosts,
     });
@@ -1099,6 +1119,12 @@ export class KeepLoginService {
         item.error = '续期未生效';
         notify = item.notifiedAt === undefined;
       } else delete item.notifiedAt;
+      item.nextDueAt = this.next(item);
+    } else if (evaluation.result === 'unconfirmed') {
+      item.lastResult = 'error';
+      item.error = evaluation.reason;
+      delete item.backoffUntil;
+      delete item.renewState;
       item.nextDueAt = this.next(item);
     } else if (evaluation.result === 'risk') {
       this.applyRisk(item, checkedAt, evaluation.reason ?? '触发站点风控');

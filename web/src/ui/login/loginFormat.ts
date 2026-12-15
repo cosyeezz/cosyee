@@ -53,10 +53,18 @@ export function expiresAt(item: KeepLoginItem): number | null {
   return item.cookieExpiresAt ?? null;
 }
 
+function unconfirmedGoogle(item: KeepLoginItem) {
+  // 兼容旧版将 Google 账号主页判成跨域退出的记录。
+  return (item.lastResult === 'logged_out' && item.expectHost === 'accounts.google.com' &&
+    item.finalUrl?.startsWith('https://myaccount.google.com/') && item.error?.includes('非预期域名')) ||
+    (item.lastResult === 'error' && item.error === '未确认当前 Google 账号');
+}
+
 export function loginStatus(item: KeepLoginItem, now: number): LoginStatus {
   if (!item.enabled) return { key: 'paused', label: '已暂停', tone: 'muted' };
   if (notLoggedIn(item)) return { key: 'not_logged_in', label: '未登录', tone: 'muted' };
   if (cooldownOf(item, now)) return { key: 'cooldown', label: '冷却中', tone: 'warn' };
+  if (unconfirmedGoogle(item)) return { key: 'unchecked', label: '未确认', tone: 'muted' };
   if (item.lastResult === 'logged_out') return { key: 'logged_out', label: '需登录', tone: 'danger' };
   if (item.lastResult === 'risk' || (item.backoffUntil && item.backoffUntil > now)) return { key: 'risk', label: '风控退避', tone: 'warn' };
   const exp = expiresAt(item);
@@ -135,6 +143,7 @@ export function nextInfo(item: KeepLoginItem, now: number): NextInfo {
   if (item.deferredSince) return { at, reason: '等你停手后续期' };
   if (item.backoffUntil && item.backoffUntil > now) return { at: item.backoffUntil, reason: '风控退避中' };
   if (at == null) return { at: null, reason: '待排期' };
+  if (unconfirmedGoogle(item)) return { at, reason: '等待确认 Google 账号' };
   if (item.lastResult === 'logged_out') return { at, reason: '例行检查 · 需要你重新登录' };
   const exp = expiresAt(item);
   if (exp != null && at > exp) return { at, reason: '到期前来不及续期（两次刷新至少隔 30 分钟）', late: true };
@@ -154,6 +163,7 @@ export function lastInfo(item: KeepLoginItem): LastInfo {
   const at = item.lastRefreshAt ?? item.lastCheckAt ?? null;
   if (at == null) return { at: null, text: '还没刷新过', tone: 'muted' };
   if (item.lastResult === 'risk') return { at, text: item.error ? `触发风控：${item.error}` : '触发风控', tone: 'warn' };
+  if (unconfirmedGoogle(item)) return { at, text: '未确认当前 Google 账号', tone: 'muted' };
   if (item.lastResult === 'logged_out') return { at, text: '已掉线', tone: 'danger' };
   if (item.lastResult === 'error' && item.error) return { at, text: `失败：${item.error}`, tone: 'danger' };
   if (item.renewState === 'unchanged') return { at, text: '续期未生效', tone: 'warn' };

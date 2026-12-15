@@ -83,6 +83,7 @@ import { BROWSER_OPEN_EVENT, openExternal, openInPanel, type BrowserLink, type B
 const GITHUB_URL = 'https://github.com/cosyeezz/cosyee';
 /** Skill 优化阶段会话的工作目录：<数据目录>/evolve/skill-opt/<对象目录>/work */
 const isStageDir = (dir: string) => /[\\/]evolve[\\/]skill-opt[\\/][^\\/]+[\\/]work[\\/]?$/i.test(dir);
+import { ProfileMenu } from '../ui/browser/ProfileMenu';
 import { type BrowserFocus, ALIVE_MS, browserWindowBridge, openChannel, parseMessage, popoutUrl } from '../ui/browser/popout';
 import { Icon } from '../ui/icons/Icon';
 import type { PickerMode } from '../ui/files/PickerDialog';
@@ -495,6 +496,7 @@ export function MainApp() {
   const [quotes, setQuotes] = useState<readonly QuoteReply[]>([]);
   const composerRef = useRef<ComposerHandle>(null);
   /** 内置浏览器面板：标题栏地球按钮（cosyee:browser 事件）或 ⇧⌘P / Ctrl+Shift+P 开关；应用里点的 http(s) 链接也在面板里打开 */
+  const [choosingBrowser, setChoosingBrowser] = useState(false);
   const [browserFocus, setBrowserFocus] = useState<BrowserFocus>();
   const [browserOpen, setBrowserOpen] = useState(false);
   /** 点链接要在面板里打开的地址；面板关掉就作废，免得下次打开面板又跳一次 */
@@ -596,14 +598,15 @@ export function MainApp() {
       setBrowserLink((l) => ({ url, profile, seq: (l?.seq ?? 0) + 1 }));
       setBrowserOpen(true);
     };
-    window.addEventListener('cosyee:browser', toggle);
+    const chooseProfile = () => setChoosingBrowser(open => !open);
+    window.addEventListener('cosyee:browser', chooseProfile);
     window.addEventListener('keydown', onKey);
     window.addEventListener(BROWSER_OPEN_EVENT, openLink);
     // 告诉桌面客户端的标题栏：可以显示浏览器按钮了
     (window as { __cosyeeBrowserReady?: boolean }).__cosyeeBrowserReady = true;
     window.dispatchEvent(new Event('cosyee:browser-ready'));
     return () => {
-      window.removeEventListener('cosyee:browser', toggle);
+      window.removeEventListener('cosyee:browser', chooseProfile);
       window.removeEventListener('keydown', onKey);
       window.removeEventListener(BROWSER_OPEN_EVENT, openLink);
     };
@@ -3721,7 +3724,7 @@ export function MainApp() {
                 onClick={() => window.dispatchEvent(new CustomEvent('cosyee:browser'))}
                 title="内置浏览器"
                 aria-label="内置浏览器"
-                aria-pressed={browserShown}
+                aria-expanded={choosingBrowser} aria-pressed={browserShown}
               >
                 <Icon name="globe" size={18} />
               </button>
@@ -4105,6 +4108,17 @@ export function MainApp() {
           />
         </Suspense>
       )}
+      {choosingBrowser && <ProfileMenu onClose={() => setChoosingBrowser(false)} onSelect={async (profile, targetId) => {
+        if (targetId) await api.browserTab(profile, 'switch', targetId);
+        const focus = { profile, targetId: targetId ?? '' };
+        if (poppedRef.current) {
+          browserChRef.current?.postMessage({ type: 'focus', ...focus });
+          openPopout(null);
+        } else {
+          setBrowserFocus(prev => ({ ...focus, seq: (prev?.seq ?? 0) + 1 }));
+          setBrowserOpen(true);
+        }
+      }} />}
       {browserOpen && (
         <Suspense fallback={null}>
           <BrowserPanel sessionId={activeSessionId} onClose={closeBrowser} onPick={onBrowserPick} link={browserLink} focus={browserFocus} onPopout={browserBridge ? popOut : undefined} remote={!!boot?.remote} toggleSeq={browserToggle} />

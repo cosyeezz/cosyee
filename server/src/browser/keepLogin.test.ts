@@ -109,6 +109,18 @@ describe('ensureRestoreOnStartup', () => {
 });
 
 describe('evaluateKeepLoginPage', () => {
+  it('Google 入口跳往个人主页时需要确认身份，其他站点仍限制目标域名', () => {
+    const page = { finalUrl: 'https://myaccount.google.com/', title: 'Google Account', text: 'Security & sign-in',
+      complete: true, signedIn: true, account: 'Google Account: Test (a@example.org)', status: 200 };
+    const target = { expectHost: 'accounts.google.com', account: 'A@example.org' };
+    expect(evaluateKeepLoginPage(page, target).result).toBe('ok');
+    expect(evaluateKeepLoginPage(page, { expectHost: target.expectHost }).result).toBe('unconfirmed');
+    expect(evaluateKeepLoginPage({ ...page, signedIn: false }, target).result).toBe('unconfirmed');
+    expect(evaluateKeepLoginPage({ ...page, account: 'b@example.org' }, target).result).toBe('unconfirmed');
+    expect(evaluateKeepLoginPage({ ...page, finalUrl: 'https://accounts.google.com/signin' }, target).result).toBe('logged_out');
+    expect(evaluateKeepLoginPage(page, { expectHost: 'example.org' }).result).toBe('logged_out');
+  });
+
   it('停留在预期域名且无登录墙时返回 ok', () => {
     const res = evaluateKeepLoginPage(
       {
@@ -320,6 +332,35 @@ describe('KeepLoginService', () => {
       expect(wasWaiting('HTTP 403 访问被拒绝', 'Forbidden')).toBe(false);
       expect(wasWaiting('HTTP 429 请求过于频繁', wait.title)).toBe(false);
     } finally { vi.useRealTimers(); }
+  });
+
+  it('Google 账号主页加载后只更新同身份且邮箱一致的旧记录', async () => {
+    vi.useFakeTimers();
+    const url = 'https://myaccount.google.com/';
+    const page = { finalUrl: url, title: 'Google Account', status: 200, text: 'Home', startedAt: Date.now() + 1,
+      complete: true, signedIn: true, account: 'Google Account: Other (other@example.org)' };
+    const session = makeSession({ loadedLoginPage: async () => page, cookies: async () => [{
+      name: 'test', domain: 'accounts.google.com', value: 'sample', path: '/', expires: -1, secure: true, httpOnly: true,
+    }] });
+    const svc = new KeepLoginService({ file: path.join(mkTmp(), 'kl.json'), scheduler: fakeScheduler(),
+      getSession: () => session, socialSites: false, random: () => 0,
+      visitTab: async () => ({ finalUrl: 'https://accounts.google.com/signin', title: 'Sign in', status: 200, text: '' }) });
+    try {
+      const { id } = svc.upsert({ url: 'https://accounts.google.com/', account: 'a@example.org', loginCookie: 'test' });
+      await svc.checkNow(id);
+      svc.start();
+      const observe = async (profile: string) => {
+        svc.observeTabs(profile, [{ targetId: 'tab', url }]);
+        await vi.advanceTimersByTimeAsync(2000);
+      };
+      await observe('default');
+      expect(svc.get(id).lastResult).toBe('logged_out');
+      page.account = 'Google Account: A (a@example.org)';
+      await observe('other');
+      expect(svc.get(id).lastResult).toBe('logged_out');
+      await observe('default');
+      expect(svc.get(id).lastResult).toBe('ok');
+    } finally { svc.stop(); vi.useRealTimers(); }
   });
 
   it.each([

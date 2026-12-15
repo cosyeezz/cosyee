@@ -97,15 +97,16 @@ describe('ExternalLink 右键菜单', () => {
 });
 
 describe('LoginLinkActions', () => {
-  it('内置浏览器无接收方时回退系统浏览器；显示链接本身', async () => {
+  it('一键授权无接收方时提示重试，只有显式点击外部链接才打开系统浏览器', async () => {
     const ext = vi.fn(async () => undefined);
     window.cosyeeDesktop = { openExternal: ext } as unknown as typeof window.cosyeeDesktop;
     render(<LoginLinkActions url="https://auth.example.com/login?x=1" />);
     expect(host!.querySelector('.cz-adlg-link__url')?.textContent).toBe('https://auth.example.com/login?x=1');
-    const panelBtn = Array.from(host!.querySelectorAll('button')).find((b) => b.textContent === '在内置浏览器打开')!;
+    const panelBtn = Array.from(host!.querySelectorAll('button')).find((b) => b.textContent === '一键授权')!;
     await act(async () => panelBtn.click());
-    expect(ext).toHaveBeenCalledTimes(1);
+    expect(ext).not.toHaveBeenCalled();
+    expect(host!.querySelector('[role=alert]')?.textContent).toContain('内置浏览器暂不可用');
     await act(async () => host!.querySelector<HTMLAnchorElement>('a')!.click());
-    expect(ext).toHaveBeenCalledTimes(2);
+    expect(ext).toHaveBeenCalledTimes(1);
   });
 });

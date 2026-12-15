@@ -1,13 +1,13 @@
 // 内置浏览器：服务端上的真实 Chrome（每个身份一个，登录状态长期保存），AI 经服务端中转操作它。
 // 两种界面：
-// - 本机窄栏（服务端就在这台电脑上、有桌面）：Chrome 是普通窗口，平时在后台，面板只剩标题栏下的一条窄栏（BrowserStrip），
+// - 本机窄栏（服务端就在这台电脑上、有桌面）：Chrome 是普通窗口，平时在后台，主界面保留悬浮控制按钮（BrowserStrip），
 //   点一下把 Chrome 调到前台，用户直接在真实窗口里操作；
 // - 远程画面（别的电脑 / 手机 / 网页，或无界面主机）：推流画面 + 工具条，宽屏停靠在右侧、能拖宽、最大化、弹出独立窗口；
 //   手机上地址栏在顶、操作栏在底。网页弹出的提示框、下拉框、登录框、选文件由 RemoteOverlays 在画面上接管。
 // 接管与继续由会话里的浏览器卡片触发，面板显示暂停状态。
 // 抓取元素：远程在画面上点选；本机在 Chrome 里点选，结果都插进输入框。
 import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
-import type { BrowserHistoryItem, BrowserPickResult, BrowserProfileStatus, BrowserStatus } from '@cosyee/shared';
+import type { BrowserHistoryItem, BrowserPickResult, BrowserStatus } from '@cosyee/shared';
 import { api } from '../../core/api';
 import { Icon } from '../icons/Icon';
 import { NARROW_QUERY, useMediaQuery } from '../layout/useMediaQuery';
@@ -83,7 +83,7 @@ export function BrowserPanel({ mode = 'panel', onClose, onPick, focus, link, onP
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<{ text: string; error: boolean } | null>(null);
-  const [profile, setProfileState] = useState(() => localStorage.getItem(PROFILE_KEY) || DEFAULT_PROFILE);
+  const [profile, setProfileState] = useState(() => focus?.profile || link?.profile || localStorage.getItem(PROFILE_KEY) || DEFAULT_PROFILE);
   const setProfile = useCallback((id: string) => {
     setProfileState(id);
     localStorage.setItem(PROFILE_KEY, id);
@@ -99,15 +99,8 @@ export function BrowserPanel({ mode = 'panel', onClose, onPick, focus, link, onP
       (e: unknown) => seq === statusSeq.current && setStatusError(msg(e)),
     );
   }, []);
-  // 新建的身份先放进列表再切过去，不等状态刷新
-  const onCreated = useCallback(
-    (p: BrowserProfileStatus) => {
-      setStatus((s) => (s && !s.profiles.some((x) => x.id === p.id) ? { ...s, profiles: [...s.profiles, p] } : s));
-      setProfile(p.id);
-    },
-    [setProfile],
-  );
-  useEffect(loadStatus, [loadStatus]);
+  const [choosing, setChoosing] = useState(false);
+  useEffect(loadStatus, [loadStatus, focus]);
   const installed = status?.installed === true;
   // 本机窄栏：服务端就在这台电脑上且有桌面（状态没读到时先按窄栏，无界面主机读到后再换成画面）
   const strip = !isWindow && !remote && !status?.headless;
@@ -151,7 +144,7 @@ export function BrowserPanel({ mode = 'panel', onClose, onPick, focus, link, onP
   const [marks, setMarks] = useBrowserMarks(profile, installed && !strip);
   const urlRef = useRef<HTMLInputElement>(null);
   const focusUrl = useCallback(() => urlRef.current?.focus(), []);
-  const activeTab = stream.tabs.find((t) => t.active) ?? null;
+
   const mine = stream.status ? stream.status.paused : (profileStatus?.owner === 'user');
   const display = stream.status?.display ?? profileStatus?.display ?? null;
   const front = display === 'front';
@@ -183,14 +176,16 @@ export function BrowserPanel({ mode = 'panel', onClose, onPick, focus, link, onP
     [act, profile, loadStatus],
   );
 
-  // 本机：窄栏打开（或切换身份）时将当前身份的 Chrome 调到前台；已调出的其他身份窗口保持显示以支持多账号并排操作，仅在手动点「收起」时隐藏
+  // 本机：浏览器打开（或切换身份）时将当前身份的 Chrome 调到前台；已调出的其他身份窗口保持显示以支持多账号并排操作，仅在手动点「收起」时隐藏
+  const focusSeq = useRef(0);
   const stripReady = strip && installed && !!profileStatus;
   useEffect(() => {
-    if (!stripReady) return;
-    api.browserDisplay(profile, 'front').then(loadStatus, (e: unknown) => say(msg(e), true));
-  }, [stripReady, profile, loadStatus, say]);
+    if (!stripReady || (focus && focus.seq !== focusSeq.current && focus.profile !== profile)) return;
+    api.browserDisplay(profile, 'front', focus?.profile === profile && focus.seq !== focusSeq.current ? focus.targetId || undefined : undefined)
+      .then(loadStatus, (e: unknown) => say(msg(e), true));
+  }, [stripReady, profile, focus, loadStatus, say]);
 
-  // 顶栏地球按钮再按一次：本机在后台 → 调到前台，已在前台 → 关窄栏（卸载时收回后台）；远程直接关闭
+  // 快捷键保留显示和关闭控制的行为。
   const seenSeq = useRef(toggleSeq);
   const frontRef = useRef(front);
   frontRef.current = front;
@@ -309,7 +304,7 @@ export function BrowserPanel({ mode = 'panel', onClose, onPick, focus, link, onP
     void open(item.url);
   };
   // 等目标身份的推流连上，再切到卡片对应的页签。
-  const focusSeq = useRef(0);
+
   useEffect(() => {
     if (!focus || !installed || focus.seq === focusSeq.current) return;
     if (!profiles?.some((p) => p.id === focus.profile)) return;
@@ -317,10 +312,11 @@ export function BrowserPanel({ mode = 'panel', onClose, onPick, focus, link, onP
       setProfile(focus.profile);
       return;
     }
-    if (!profileStatus || stream.state !== 'open') return;
+    if (!profileStatus || (!strip && stream.state !== 'open')) return;
+    localStorage.setItem(PROFILE_KEY, profile);
     focusSeq.current = focus.seq;
-    void act(() => api.browserTab(profile, 'switch', focus.targetId));
-  }, [focus, installed, profiles, profile, setProfile, profileStatus, stream.state, act]);
+    if (!strip && focus.targetId) void act(() => api.browserTab(profile, 'switch', focus.targetId));
+  }, [focus, installed, profiles, profile, setProfile, profileStatus, stream.state, act, strip]);
 
   // 应用里点的链接：浏览器装好、身份确认存在后再打开；每次点击只打开一次（本机顺带调到前台）
   const linkSeq = useRef(0);
@@ -351,18 +347,18 @@ export function BrowserPanel({ mode = 'panel', onClose, onPick, focus, link, onP
   }, [onDock, say]);
   const cancelCapture = useCallback(() => setCapture(false), []);
 
-  const profileMenu =
-    installed && status ? (
-      <ProfileMenu
-        profiles={status.profiles}
-        current={profile}
-        nativeWindow={strip}
-        onSelect={setProfile}
-        onCreated={onCreated}
-        onChanged={loadStatus}
-        onError={onError}
-      />
-    ) : null;
+  const profileMenu = installed && status ? (
+    <>
+      <button className="cz-br__btn cz-brp__trigger" type="button" onClick={() => setChoosing(true)}>
+        <Icon name="globe" size={15} /><span className="cz-brp__name">{profileStatus?.name ?? '浏览器身份'}</span>
+      </button>
+      {choosing && <ProfileMenu onClose={() => setChoosing(false)} onSelect={async (id, target) => {
+        if (target) await api.browserTab(id, 'switch', target);
+        loadStatus();
+        setProfile(id);
+      }} />}
+    </>
+  ) : null;
   const toast = notice && (
     <div className={`cz-br__toast${notice.error ? ' is-error' : ''}`} role="status">
       {notice.text}
@@ -390,15 +386,9 @@ export function BrowserPanel({ mode = 'panel', onClose, onPick, focus, link, onP
     return (
       <>
         <BrowserStrip
-          profile={profile}
-          tab={activeTab}
-          tabs={stream.tabs}
-          sessionId={sessionId}
-          onError={onError}
           state={stream.status}
           display={display}
           busy={busy}
-          profileMenu={profileMenu}
           notice={bar}
           onFront={showChrome}
           onHide={hideChrome}

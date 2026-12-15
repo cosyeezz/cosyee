@@ -1,3 +1,4 @@
+import { api } from '../../../core/api';
 import { useState } from 'react';
 import { useBrowserProfiles } from '../../browser/useBrowserProfiles';
 import { Button, TextField } from '../../kit';
@@ -7,6 +8,25 @@ export function ProfileList() {
   const [edit, setEdit] = useState<{ id?: string; name: string }>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+
+  const [query, setQuery] = useState('');
+  const [deleting, setDeleting] = useState('');
+  const blocked = busy || !!edit || !!deleting;
+  const visible = profiles.filter(p => p.name.toLowerCase().includes(query.trim().toLowerCase()));
+  const manage = async (id: string, action: 'start' | 'stop' | 'delete') => {
+    if (busy) return;
+    setError('');
+    setBusy(true);
+    try {
+      if (action === 'delete') await api.browserDeleteProfile(id);
+      else if (action === 'stop') await api.browserStopProfile(id);
+      else await api.browserTabNew(id);
+      setDeleting('');
+      reload();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '操作失败，请重试');
+    } finally { setBusy(false); }
+  };
 
   const save = async () => {
     const name = edit?.name.trim();
@@ -31,23 +51,42 @@ export function ProfileList() {
       <Button size="sm" type="submit" disabled={busy || !edit.name.trim()}>保存</Button>
       <Button size="sm" type="button" variant="ghost" disabled={busy}
         onClick={() => { setEdit(undefined); setError(''); }}>取消</Button>
-      {error && <span role="alert">{error}</span>}
+
     </form>
   );
 
   return (
     <section className="vh-profiles" aria-label="浏览器身份">
       <div><strong>浏览器身份</strong>
-        <Button size="sm" disabled={!!edit || !loaded} onClick={() => setEdit({ name: '' })}>＋ 新建身份</Button>
+        <Button size="sm" disabled={blocked || !loaded} onClick={() => { setQuery(''); setError(''); setEdit({ name: '' }); }}>＋ 新建身份</Button>
       </div>
+      <div>
+        <TextField type="search" aria-label="搜索浏览器身份" placeholder="搜索身份名称" disabled={blocked}
+          value={query} onChange={e => setQuery(e.target.value)} />
+        <Button size="sm" variant="ghost" disabled={blocked} onClick={reload}>刷新</Button>
+      </div>
+      {error && <div role="alert">{error}</div>}
+      {loaded && !visible.length && <div>没有匹配的身份</div>}
       {!loaded && <div>正在读取浏览器身份…<Button size="sm" onClick={reload}>重试</Button></div>}
       {!edit?.id && editor}
-      {loaded && profiles.map(p => edit?.id === p.id ? <div key={p.id}>{editor}</div> : (
+      {loaded && visible.map(p => edit?.id === p.id ? <div key={p.id}>{editor}</div> : (
         <div key={p.id}>
           <strong>{p.name}</strong>
           <span>{p.running ? '运行中' : '已关闭'}</span>
-          <Button variant="ghost" size="sm" disabled={!!edit} aria-label={'重命名' + p.name}
+          {deleting === p.id ? (
+            <div className="vh-delete-profile">
+              <span>删除「{p.name}」会清除该身份的浏览器数据和登录状态，无法撤销。</span>
+              <Button size="sm" disabled={busy} onClick={() => { setDeleting(''); setError(''); }}>取消</Button>
+              <Button size="sm" disabled={busy} onClick={() => void manage(p.id, 'delete')}>确认删除</Button>
+            </div>
+          ) : <>
+          <Button variant="ghost" size="sm" disabled={blocked}
+            onClick={() => void manage(p.id, p.running ? 'stop' : 'start')}>{p.running ? '停止' : '启动'}</Button>
+          <Button variant="ghost" size="sm" disabled={blocked} aria-label={'重命名' + p.name}
             onClick={() => setEdit({ id: p.id, name: p.name })}>重命名</Button>
+          {p.id !== 'default' && <Button variant="ghost" size="sm" disabled={blocked} aria-label={'删除' + p.name}
+            onClick={() => { setError(''); setDeleting(p.id); }}>删除</Button>}
+          </>}
         </div>
       ))}
     </section>
