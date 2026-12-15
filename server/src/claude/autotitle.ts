@@ -1,3 +1,4 @@
+import { parseSessionMsgFooter, SESSION_MSG_HANDOFF_NOTE, SESSION_MSG_HANDOFF_NOTE_LEGACY } from '@cosyee/shared';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { pastesDir, sniffImage, PASTE_LIMIT } from '../pastes.js';
@@ -122,6 +123,16 @@ export async function titleMaterial(text: string, describe: (name: string) => Pr
     }
   }
   return { description: JSON.stringify({ text, skills, attachments }), images };
+}
+
+/** Live delivery has explicit metadata. Older transcripts only retain the footer. */
+export function titleSeedText(text: string, handoff?: boolean): string {
+  const footer = text.includes('⟦会话间消息｜') ? parseSessionMsgFooter(text) : null;
+  if (handoff) return footer?.body ?? text;
+  if (/^(?:<delegate-notification>|⟦会话间消息｜|【自动重试】)/.test(text)) return '';
+  if (!footer) return text;
+  const note = text.trimEnd().split('\n').at(-1);
+  return note === SESSION_MSG_HANDOFF_NOTE || note === SESSION_MSG_HANDOFF_NOTE_LEGACY ? footer.body : '';
 }
 
 export class AutoTitle {

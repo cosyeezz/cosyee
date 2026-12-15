@@ -83,7 +83,7 @@ import { ToolProfiles } from '../toolProfiles.js';
 import { AGENT_NAME_RE, HttpError, type PlanRecord, type StateStore, TOOL_NAME_RE, parseSubagents } from '../workspaces.js';
 import { type AlignAccount, alignSessionConfig, modelAvailable } from './accountAlign.js';
 import { buildHandoffInstruction, HANDOFF_PENDING_TTL_MS } from './handoff.js';
-import { AutoTitle, type AutoTitleDeps } from './autotitle.js';
+import { AutoTitle, titleSeedText, type AutoTitleDeps } from './autotitle.js';
 import { CompressionHost, type CompactFlow, type HeldMessage } from './compressionHost.js';
 import { CompactAdvisor, type CompactLimits } from './compactAdvisor.js';
 import { cleanCompactFocus } from './compactChecklist.js';
@@ -2174,6 +2174,10 @@ export class Manager {
     });
     this.deliveredSessionMsgs.add(p.msgId);
     if (creating) {
+      if (p.handoff && this.autoTitle) {
+        try { this.autoTitle.first(p.toId, cwd!, titleSeedText(p.text, true)); }
+        catch { console.warn('[title] handoff capture failed', p.toId); }
+      }
       const from = p.handoff ? p.handoffFrom : p.sendFrom;
       if (from && isSafeId(from) && from !== p.toId) {
         if (p.handoff) this.plans?.setHandoffOrigin?.(p.toId, from);
