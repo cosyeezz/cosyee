@@ -32,10 +32,12 @@ export class CodexEvents {
       case 'agentMessage':
         if (done && !this.streamed.has(id) && item.text) this.emit({ type: 'textDelta', text: item.text });
         break;
-      case 'commandExecution':
-        this.tool(id, type, { command: unwrapShellCommand(item.command).command }, done,
+      case 'commandExecution': {
+        const { name, command } = unwrapShellCommand(item.command);
+        this.tool(id, type, { command, shell: name }, done,
           item.aggregatedOutput ?? this.output.get(id) ?? '', failed || !!item.exitCode);
         break;
+      }
       case 'fileChange': {
         const changes = parseChanges(item.changes);
         changes.forEach((change, i) => {

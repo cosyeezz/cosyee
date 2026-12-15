@@ -89,7 +89,11 @@ export function ccTool(source: EngineSource, name: string, input: Obj, bridge = 
   }
   if (source === 'codex') {
     switch (name) {
-      case 'commandExecution': return { name: 'Bash', input };
+      case 'commandExecution': {
+        const { shell, ...rest } = input;
+        const toolName = typeof shell === 'string' && shell ? shell : 'Bash';
+        return { name: toolName, input: rest };
+      }
       case 'fileChange': return { name: 'content' in input ? 'Write' : 'Edit', input };
       case 'webSearch': return { name: 'url' in input ? 'WebFetch' : 'WebSearch', input };
       case 'imageView': return { name: 'view_image', input: { file_path: input.path } };

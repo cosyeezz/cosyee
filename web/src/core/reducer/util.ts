@@ -58,10 +58,22 @@ function oneLine(text: string): string {
   return s.length > SUMMARY_MAX ? s.slice(0, SUMMARY_MAX) + '…' : s;
 }
 
+/** 命令以独立 @' 或 @" 开头时，摘要跳过定界符取首个正文非空行（保留原命令文本） */
+function commandSummaryText(command: string): string {
+  const m = /^(@'|@")[ \t]*\r?\n([\s\S]*)$/.exec(command);
+  if (!m) return command;
+  const closing = m[1] === "@'" ? "'@" : '"@';
+  const rest = m[2]!;
+  const first = rest.split(/\r?\n/).map((l) => l.trim()).find(Boolean);
+  if (!first || first === closing) return command;
+  return rest;
+}
+
 /** 常见工具名 → 摘要里用的参数字段（按顺序取第一个非空字符串） */
 const KEYS_BY_TOOL: Record<string, string[]> = {
   Bash: ['command'],
   PowerShell: ['command'],
+  Cmd: ['command'],
   Read: ['file_path', 'path'],
   Write: ['file_path', 'path'],
   Edit: ['file_path', 'path'],
@@ -115,12 +127,15 @@ export function toolSummary(name: string, input: unknown): string {
   } else if (name === 'mcp__cosyee__delegate_stop' || name === 'mcp__cosyee__delegate_status') {
     detail = shortConversationId(str(o.conversation_id));
   } else if (name === 'mcp__cosyee__delegate_result') {
-    detail = shortConversationId(str(o.result_id).replace(/^res_/, ''));
+    const id = shortConversationId(str(o.result_id).replace(/^res_/, ''));
+    const cont = typeof o.offset === 'number' && Number.isInteger(o.offset) && o.offset > 0
+      ? `从第 ${o.offset + 1} 个字符续读` : '';
+    detail = id && cont ? `${id} · ${cont}` : id || cont;
   }
   for (const k of detail ? [] : keys) {
     const v = str(o[k]).trim();
     if (v) {
-      detail = v;
+      detail = k === 'command' ? commandSummaryText(v) : v;
       break;
     }
   }

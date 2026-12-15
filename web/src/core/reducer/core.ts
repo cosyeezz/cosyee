@@ -484,6 +484,16 @@ export function ensureTool(d: Draft, scope: string, key: string, id: string, nam
   const ex = d.book.tools[id];
   if (ex) {
     d.book.blocks[key] = { scope: ex.scope, kind: 'tool', where: 'step', idx: ex.idx, toolId: id };
+    if (!ex.agent && !ex.foreign) {
+      const st = getTurn(d, ex.scope)?.steps[ex.idx];
+      if (st && st.kind === 'tool') {
+        if (name && st.name !== name) {
+          st.name = name;
+          st.summary = toolSummary(st.name, st.input);
+        }
+        if (rawTool && !st.rawTool) st.rawTool = rawTool;
+      }
+    }
     return;
   }
   flushAnswer(d, scope);
