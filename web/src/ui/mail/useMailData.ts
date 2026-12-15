@@ -183,7 +183,10 @@ export function useMailData(ctx: HubTabContext, client: MailClient, initialView:
     if (!loaded.current) {
       loaded.current = true;
       void loadAccounts().then((a) => {
-        if (a && a.length === 0) setView('accounts');
+        if (a && a.length === 0) {
+          drawer.current();
+          setView('accounts');
+        }
       });
       void client.settings().then(setSettings, () => undefined);
     }
@@ -517,7 +520,12 @@ export function useMailData(ctx: HubTabContext, client: MailClient, initialView:
       setView(view === 'settings' ? 'inbox' : 'settings');
     },
     unread: totalUnread,
-  }), [registerActions, syncing, hasAccounts, syncNow, view, totalUnread]);
+    onBack: () => {
+      closeReader();
+      if (view !== 'inbox' && hasAccounts) setView('inbox');
+      return false;
+    },
+  }), [registerActions, syncing, hasAccounts, syncNow, view, totalUnread, hasAccounts]);
 
   const navigate = (next: View) => {
     setView(next);

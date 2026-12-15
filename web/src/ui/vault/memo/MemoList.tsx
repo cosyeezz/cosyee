@@ -15,7 +15,11 @@ const EMPTY_COPY: Record<'login' | 'note', { title: string; hint: string }> = {
 };
 
 
-export function MemoList({ data, closeDrawer }: { data: MemoData; closeDrawer: () => void }) {
+export function MemoList({ data, closeDrawer, onEnterSubView }: {
+  data: MemoData;
+  closeDrawer: () => void;
+  onEnterSubView?: (fromList: boolean) => void;
+}) {
   const status = useVaultStatus();
   const sync = status?.syncing ? '同步中…' : status?.lastError ? '同步失败' :
     status?.state === 'enabled' && status.lastSyncAt ? '已同步' : '';
@@ -98,7 +102,7 @@ export function MemoList({ data, closeDrawer }: { data: MemoData; closeDrawer: (
               <Icon name={memoType === 'note' ? 'pencil' : 'key'} size={20} />
               <p className="cz-vault-empty__title">{emptyCopy.title}</p>
               <p>{emptyCopy.hint}</p>
-              <Button variant="neutral" size="sm" onClick={() => { setView('compose'); closeDrawer(); }}>
+              <Button variant="neutral" size="sm" onClick={() => { onEnterSubView?.(true); setView('compose'); closeDrawer(); }}>
                 <Icon name="plus" size={13} />
                 新建
               </Button>
@@ -113,8 +117,8 @@ export function MemoList({ data, closeDrawer }: { data: MemoData; closeDrawer: (
                 kind={memoType}
                 client={client}
                 open={selected?.id === it.id}
-                onToggle={() => { openItem(it.id); closeDrawer(); }}
-                onEdit={() => { editItem(it.id); closeDrawer(); }}
+                onToggle={() => { onEnterSubView?.(false); openItem(it.id); closeDrawer(); }}
+                onEdit={() => { onEnterSubView?.(true); editItem(it.id); closeDrawer(); }}
                 onToast={showToast}
                 withUnlock={withUnlock}
                 onUsed={() => record(it.id)}

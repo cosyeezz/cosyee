@@ -14,7 +14,7 @@ export function TwoFactorDetail({ state }: { state: TwoFactorState }) {
   const {
     flashToast, store, mailByOtpId, hasPassword, onCopyPassword, data, tagMap, handleCopyEntry,
     handleImportDone, handleTogglePin, handleCreateOrEditSubmit, fixedNowMs, mode, setMode,
-    currentGroupId, selectedId, pwdHas, copiedId, setDeleteEntryTarget, codes,
+    enterFormMode, leaveFormMode, currentGroupId, selectedId, pwdHas, copiedId, setDeleteEntryTarget, codes,
   } = state;
   if (mode.kind !== 'list') return (
     <>
@@ -26,7 +26,7 @@ export function TwoFactorDetail({ state }: { state: TwoFactorState }) {
             defaultGroupId={currentGroupId}
             previewImport={store.previewImport}
             importText={store.importText}
-            onBack={() => setMode({ kind: 'list' })}
+            onBack={leaveFormMode}
             onDone={handleImportDone}
             onSwitchMethod={(m) => setMode({ kind: 'import', method: m })}
           />
@@ -41,7 +41,7 @@ export function TwoFactorDetail({ state }: { state: TwoFactorState }) {
             tags={store.data.tags}
             onCreateTag={(name, color) => store.createTag({ name, color })}
             onSubmit={handleCreateOrEditSubmit}
-            onCancel={() => setMode({ kind: 'list' })}
+            onCancel={leaveFormMode}
           />
         </div>
       )}
@@ -113,7 +113,7 @@ export function TwoFactorDetail({ state }: { state: TwoFactorState }) {
           </div>
         )}
         <div className="cz-2fa-detail__actions">
-          <Button variant="ghost" size="sm" onClick={() => setMode({ kind: 'edit', entry })}>
+          <Button variant="ghost" size="sm" onClick={() => enterFormMode({ kind: 'edit', entry }, false)}>
             <Icon name="pencil" size={13} />
             编辑
           </Button>

@@ -17,7 +17,7 @@ const SORT_STEP = 1024;
 export function TwoFactorOverlays({ state }: { state: TwoFactorState }) {
   const {
     flashToast, store, dataRef, recursiveCounts, handleCopySetupCmd,
-    handleAddPick, handleSyncNow, handleTogglePin, gearRef, addRef, closeDrawer, toast, setMode,
+    handleAddPick, handleSyncNow, handleTogglePin, gearRef, addRef, enterFormMode, toast,
     currentGroupId, setCurrentGroupId, setSelectedTags, manageOpen, setManageOpen, addOpen, setAddOpen,
     ctxTarget, setCtxTarget, moveEntryTarget, setMoveEntryTarget, moveGroupTarget, setMoveGroupTarget,
     tagsEntryTarget, setTagsEntryTarget, deleteEntryTarget, setDeleteEntryTarget, deleteGroupTarget,
@@ -54,7 +54,7 @@ export function TwoFactorOverlays({ state }: { state: TwoFactorState }) {
         target={ctxTarget}
         onClose={() => setCtxTarget(null)}
         onPinEntry={(entry) => void handleTogglePin(entry)}
-        onEditEntry={(entry) => { closeDrawer(); setMode({ kind: 'edit', entry }); }}
+        onEditEntry={(entry) => enterFormMode({ kind: 'edit', entry })}
         onMoveEntry={(entry) => setMoveEntryTarget(entry)}
         onTagsEntry={(entry) => setTagsEntryTarget(entry)}
         onDeleteEntry={(entry) => setDeleteEntryTarget(entry)}

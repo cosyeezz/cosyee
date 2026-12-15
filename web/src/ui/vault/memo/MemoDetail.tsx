@@ -448,15 +448,17 @@ export function MemoPhoto({ client, attachmentId }: { client: VaultMemoClient; a
   );
 }
 
-export function MemoDetail({ data, gate, tabsClient, devComposeText, onOpenSync }: {
+export function MemoDetail({ data, gate, tabsClient, devComposeText, onOpenSync, onLeaveSubView }: {
   data: MemoData;
   gate: VaultGate;
   tabsClient?: TabsWebClient;
   devComposeText?: string;
   onOpenSync?: () => void;
+  onLeaveSubView?: () => void;
 }) {
   const { view, client, settings, setSettings, setView, showToast, memoType, types, withUnlock, store, openItem,
     selected, editing, saving, formError, saveEdit, editItem, setConfirmDelete, confirmDelete, doDelete, patchItemUi, record, togglePin } = data;
+  const leave = onLeaveSubView ?? (() => setView('detail'));
   const organizeEnabled = settings?.ai.organize.enabled ?? true;
   const main = (() => {
     if (view === 'settings') {
@@ -465,7 +467,7 @@ export function MemoDetail({ data, gate, tabsClient, devComposeText, onOpenSync 
           client={client}
           settings={settings}
           onSettings={setSettings}
-          onBack={() => setView('detail')}
+          onBack={leave}
           onOpenSync={onOpenSync}
           onToast={showToast}
           tabsClient={tabsClient}
@@ -492,7 +494,7 @@ export function MemoDetail({ data, gate, tabsClient, devComposeText, onOpenSync 
             showToast('已保存');
             void store.refresh();
           }}
-          onCancel={() => setView('detail')}
+          onCancel={leave}
           initialText={devComposeText}
         />
       );
@@ -505,7 +507,7 @@ export function MemoDetail({ data, gate, tabsClient, devComposeText, onOpenSync 
       return (
         <div className="cz-vault-main__scroll">
           <div className="cz-vault-detail__head">
-            <IconButton aria-label="返回列表" variant="ghost" size="sm" onClick={() => setView('detail')}>
+            <IconButton className="cz-vault-detail__back" aria-label="返回列表" variant="ghost" size="sm" onClick={leave}>
               <Icon name="chevron-left" size={15} />
             </IconButton>
             <h2 className="cz-vault-detail__title">编辑「{editing.title || '未命名'}」</h2>
@@ -526,7 +528,7 @@ export function MemoDetail({ data, gate, tabsClient, devComposeText, onOpenSync 
             submitLabel="保存"
             storageKey="vault-memo-edit"
             onSubmit={(v) => void saveEdit(editing, v)}
-            onCancel={() => setView('detail')}
+            onCancel={leave}
           />
         </div>
       );

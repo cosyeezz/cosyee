@@ -1246,7 +1246,10 @@ button.ui-sortable__summary:focus-visible { outline: 2px solid color-mix(in srgb
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: var(--sp-4);
+  padding:
+    calc(var(--sp-4) + max(var(--cosyee-inset-top, 0px), env(safe-area-inset-top, 0px)))
+    var(--sp-4)
+    calc(var(--sp-4) + max(var(--cosyee-inset-bottom, 0px), env(safe-area-inset-bottom, 0px)));
   background: var(--scrim);
   -webkit-backdrop-filter: blur(6px) saturate(1.2);
   backdrop-filter: blur(6px) saturate(1.2);
@@ -1256,7 +1259,11 @@ button.ui-sortable__summary:focus-visible { outline: 2px solid color-mix(in srgb
   flex-direction: column;
   width: 100%;
   max-width: 400px;
-  max-height: calc(100dvh - 2 * var(--sp-4));
+  max-height: calc(
+    100dvh - 2 * var(--sp-4)
+    - max(var(--cosyee-inset-top, 0px), env(safe-area-inset-top, 0px))
+    - max(var(--cosyee-inset-bottom, 0px), env(safe-area-inset-bottom, 0px))
+  );
   overflow: hidden;
   border: 1px solid var(--border-strong);
   border-radius: var(--r-lg);

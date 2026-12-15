@@ -27,7 +27,7 @@ export function TwoFactorList({ state }: { state: TwoFactorState }) {
     tagMap, view, updateTagFade, enterGroup, navigateBreadcrumb, handleCopyEntry, selectEntry,
     handleCopySetupCmd, handleSearchKeyDown, handleSyncNow, openEntryContext, openGroupContext,
     toggleFilterTag, isEmptyVault, syncConfigured, hasStdPeriod, noTags, dragging, fixedNowMs, drag,
-    rowHandlers, setMode, currentGroupId, query, setQuery, selectedTags, setSelectedTags,
+    rowHandlers, enterFormMode, currentGroupId, query, setQuery, selectedTags, setSelectedTags,
     activeKey, setActiveKey, selectedId, copiedId, setupCopied, setAddOpen, setCtxTarget,
     setCreateSubgroupParent, setCreateTagOpen, codes, tagFade,
   } = state;
@@ -401,7 +401,7 @@ export function TwoFactorList({ state }: { state: TwoFactorState }) {
                 <button
                   type="button"
                   className="cz-2fa-btn"
-                  onClick={() => setMode({ kind: 'import', method: 'backup' })}
+                  onClick={() => enterFormMode({ kind: 'import', method: 'backup' }, true)}
                 >
                   <Icon name="upload" size={13} />
                   <span>导入</span>

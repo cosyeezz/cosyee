@@ -32,26 +32,75 @@ function useMemoToast() {
 }
 
 export function MemoTab({ ctx, client = defaultVaultMemoClient, initialView, ...options }: Options & { ctx: HubTabContext }) {
-  const { gate, target, consumeTarget, registerActions, closeDrawer } = ctx;
+  const { gate, target, consumeTarget, registerActions, closeDrawer, backToList } = ctx;
   const { setToast, notice } = useMemoToast();
   const data = useMemoTab({ active: true, type: ctx.tab === 'note' ? 'note' : 'login', client, gate,
     target, consumeTarget, onToast: setToast, initialView });
   const { view, setView } = data;
   const drawer = useRef(closeDrawer);
   drawer.current = closeDrawer;
-  useLayoutEffect(() => registerActions({
-    primary: () => { setView('compose'); drawer.current(); },
-    settings: () => { setView(view === 'settings' ? 'detail' : 'settings'); drawer.current(); },
-    settingsOpen: view === 'settings',
-  }), [registerActions, view, setView]);
-  useDismiss(view !== 'detail' && !(ctx.narrow && ctx.listShown), ctx.primaryRef, () => setView('detail'), { escOnly: true });
+  const backRef = useRef(backToList);
+  backRef.current = backToList;
+  const inListRef = useRef(ctx.mobile && ctx.listShown);
+  inListRef.current = ctx.mobile && ctx.listShown;
+  const fromListRef = useRef(false);
 
-  return ctx.panes(
-    <MemoList data={data} closeDrawer={closeDrawer} />,
+  const leaveSubView = () => {
+    setView('detail');
+    if (fromListRef.current) {
+      fromListRef.current = false;
+      backRef.current?.();
+    }
+  };
+
+  useLayoutEffect(() => registerActions({
+    primary: () => {
+      fromListRef.current = inListRef.current;
+      setView('compose');
+      drawer.current();
+    },
+    settings: () => {
+      if (view === 'settings') {
+        leaveSubView();
+      } else {
+        fromListRef.current = inListRef.current;
+        setView('settings');
+        drawer.current();
+      }
+    },
+    settingsOpen: view === 'settings',
+    onBack: () => {
+      if (view !== 'detail') {
+        if (!fromListRef.current) {
+          setView('detail');
+          return true;
+        }
+        fromListRef.current = false;
+        setView('detail');
+      }
+      return false;
+    },
+  }), [registerActions, view, setView]);
+  useDismiss(view !== 'detail' && !(ctx.narrow && ctx.listShown), ctx.primaryRef, leaveSubView, { escOnly: true });
+
+  return (
     <>
-      <MemoDetail data={data} gate={gate} onOpenSync={openVaultDialog} {...options} />
+      {ctx.panes(
+        <MemoList
+          data={data}
+          closeDrawer={closeDrawer}
+          onEnterSubView={(fromList) => { fromListRef.current = fromList; }}
+        />,
+        <MemoDetail
+          data={data}
+          gate={gate}
+          onOpenSync={openVaultDialog}
+          onLeaveSubView={leaveSubView}
+          {...options}
+        />,
+      )}
       {notice}
-    </>,
+    </>
   );
 }
 

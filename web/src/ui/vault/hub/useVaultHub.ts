@@ -17,6 +17,8 @@ export interface HeaderActions {
   settings?: () => void;
   settingsOpen?: boolean;
   unread?: number;
+  /** 手机二级页点返回 / Esc 时先询问子标签；返回 true 表示已在子标签内退回上一层，留在二级页 */
+  onBack?: () => boolean | void;
 }
 
 export function useVaultHub(target?: HubTarget) {

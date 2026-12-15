@@ -1,18 +1,20 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, type CSSProperties } from 'react';
 import { Icon } from '../icons/Icon';
-import { Button, IconButton, TextField } from '../kit';
+import { Button, Chip, IconButton, TextField } from '../kit';
 import { enterSelection, exitSelection, selectAllFiltered } from './mailSelection';
 import { CATEGORIES } from './MailRail';
 import { MailRow } from './MailRow';
 import type { MailData } from './useMailData';
 
-export function MailList({ data }: { data: MailData }) {
+export function MailList({ data, mobile }: { data: MailData; mobile?: boolean }) {
   const {
     queryDraft, setQueryDraft, query, setQuery, clearSearch, sel, setSel, listLoading, reauthAccounts,
-    setReauthId, setView, list, acctById, selectedCount, batchBusy, runBatch, orderedIds, batchNotice,
-    setBatchNotice, listErr, loadList, category, selId, openMessage, handleToggleSelect, setRowMenu,
+    setReauthId, view, setView, list, acctById, selectedCount, batchBusy, runBatch, orderedIds, batchNotice,
+    setBatchNotice, listErr, loadList, category, pickCategory, acctFilter, pickAcct, accountRows,
+    setBatchDialog, navigate, selId, openMessage, handleToggleSelect, setRowMenu,
     canMore, moreBusy, loadMore, subtitle, closeDrawer,
   } = data;
+  const activeCat = CATEGORIES.find((c) => c.id === category);
   const scroll = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (selId && !listLoading) scroll.current?.querySelector('[aria-current="true"]')?.scrollIntoView?.({ block: 'nearest' });
@@ -46,6 +48,76 @@ export function MailList({ data }: { data: MailData }) {
           {sel.active ? '完成' : '选择'}
         </Button>
       </div>
+      {mobile && (
+        <div className="cz-mail-mnav" aria-label="邮箱与分类筛选">
+          <div className="cz-mail-mrow" role="group" aria-label="邮箱与视图">
+            {accountRows.length > 1 && (
+              <Chip
+                size="sm"
+                selected={!acctFilter && view === 'inbox'}
+                onClick={() => { navigate('inbox'); pickAcct(''); }}
+              >
+                所有邮箱
+              </Chip>
+            )}
+            {accountRows.length > 1 && accountRows.map((a) => (
+              <Chip
+                key={a.id}
+                size="sm"
+                selected={acctFilter === a.id && view === 'inbox'}
+                onClick={() => { navigate('inbox'); pickAcct(a.id); }}
+              >
+                <i className="cz-mail-acct__dot" style={{ '--acct': a.color } as CSSProperties} />
+                <span>{a.name}</span>
+                {a.unread > 0 && <em>{a.unread}</em>}
+              </Chip>
+            ))}
+            <Chip size="sm" selected={view === 'digests'} onClick={() => navigate('digests')}>
+              <Icon name="wand" size={12} />整理
+            </Chip>
+            <Chip size="sm" selected={view === 'archived'} onClick={() => navigate('archived')}>
+              <Icon name="download" size={12} />归档{list.archivedCount > 0 ? ` ${list.archivedCount}` : ''}
+            </Chip>
+            <Chip size="sm" selected={view === 'accounts'} onClick={() => navigate('accounts')}>
+              <Icon name="mail" size={12} />管理邮箱
+            </Chip>
+          </div>
+          <div className="cz-mail-mrow" role="group" aria-label="邮件分类">
+            {CATEGORIES.map((c) => {
+              const count = list.counts[c.id] ?? 0;
+              return (
+                <Chip
+                  key={c.id}
+                  size="sm"
+                  selected={category === c.id && view === 'inbox'}
+                  onClick={() => { navigate('inbox'); pickCategory(c.id); }}
+                >
+                  {c.id !== 'all' && <i className={`vh-rail__cat vh-rail__cat--${c.id === 'subscription' ? 'sub' : c.id}`} />}
+                  <span>{c.name}</span>
+                  {count > 0 && <em>{count}</em>}
+                </Chip>
+              );
+            })}
+            {activeCat?.cleanable && (list.counts[activeCat.id] ?? 0) > 0 && (
+              <IconButton
+                size="sm"
+                title={`一键清理「${activeCat.name}」…`}
+                aria-label={`一键清理「${activeCat.name}」`}
+                onClick={() =>
+                  setBatchDialog({
+                    kind: 'category-clean',
+                    category: activeCat.id,
+                    categoryName: activeCat.name,
+                    accountId: acctFilter || undefined,
+                  })
+                }
+              >
+                <Icon name="trash" size={12} />
+              </IconButton>
+            )}
+          </div>
+        </div>
+      )}
       {reauthAccounts.length > 0 && (
         <div className="cz-mail-banner cz-mail-banner--warn" role="alert">
           <span>{reauthAccounts.map((a) => a.label || a.email).join('、')} 的微软登录已失效</span>

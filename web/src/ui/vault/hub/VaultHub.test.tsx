@@ -120,6 +120,82 @@ it('keeps content unmounted while locked', async () => {
   expect(render).not.toHaveBeenCalled();
 });
 
+it('keeps the collapsed dock list in the grid but inert', async () => {
+  vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 1080, 720));
+  await act(async () => root.render(
+    <VaultHub open mode="dock" onClose={vi.fn()} renderTab={(_, ctx) => ctx.panes('list', 'detail')} />,
+  ));
+  act(() => document.querySelector<HTMLButtonElement>('[aria-label="收起列表"]')!.click());
+  const list = document.querySelector<HTMLElement>('.vh-list')!;
+  expect(list.inert).toBe(true);
+  expect(list.hidden).toBe(false);
+});
+
+it('scrolls the selected tab into view on initial mail open and tab change', async () => {
+  vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 700, 720));
+  const scroll = vi.fn();
+  HTMLElement.prototype.scrollIntoView = scroll;
+  try {
+    await act(async () => root.render(
+      <VaultHub open mode="dock" onClose={vi.fn()} target={{ tab: 'mail', seq: 1 }}
+        renderTab={(_, ctx) => ctx.panes('list', 'detail')} />,
+    ));
+    expect(document.querySelector<HTMLElement>('.vh-list')!.hidden).toBe(true);
+    expect(scroll).toHaveBeenCalledWith({ block: 'nearest', inline: 'nearest' });
+    const selected = document.querySelector('.vh-tabs [data-state=on]');
+    expect(selected?.textContent).toBe('邮件');
+    expect(scroll.mock.contexts.at(-1)).toBe(selected);
+    const note = Array.from(document.querySelectorAll('.vh-tabs button')).find(b => b.textContent === '备忘') as HTMLButtonElement;
+    act(() => note.click());
+    expect(scroll.mock.contexts.at(-1)).toBe(note);
+  } finally {
+    Reflect.deleteProperty(HTMLElement.prototype, 'scrollIntoView');
+  }
+});
+
+it('navigates between list and detail pages on mobile widths and supports deep-link target', async () => {
+  vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 390, 844));
+  const onClose = vi.fn();
+  await act(async () => root.render(
+    <VaultHub
+      open
+      mode="dock"
+      onClose={onClose}
+      renderTab={(_, ctx) => ctx.panes(
+        <button type="button" data-pick onClick={ctx.closeDrawer}>打开条目</button>,
+        <div data-detail>详情内容</div>,
+      )}
+    />,
+  ));
+  const list = () => document.querySelector<HTMLElement>('.vh-list')!;
+  const detail = () => document.querySelector<HTMLElement>('.vh-detail')!;
+  expect(list().hidden).toBe(false);
+  expect(detail().hidden).toBe(true);
+  expect(document.querySelector('.vh-tabs')).toBeTruthy();
+
+  act(() => document.querySelector<HTMLButtonElement>('[data-pick]')!.click());
+  expect(list().hidden).toBe(true);
+  expect(detail().hidden).toBe(false);
+  expect(document.querySelector('.vh-tabs')).toBeNull();
+
+  act(() => document.querySelector<HTMLButtonElement>('[aria-label="返回列表"]')!.click());
+  expect(list().hidden).toBe(false);
+  expect(detail().hidden).toBe(true);
+  expect(onClose).not.toHaveBeenCalled();
+
+  await act(async () => root.render(
+    <VaultHub
+      open
+      mode="dock"
+      onClose={onClose}
+      target={{ tab: 'otp', itemId: 'otp-1', seq: 2 }}
+      renderTab={(_, ctx) => ctx.panes('list', 'detail')}
+    />,
+  ));
+  expect(list().hidden).toBe(true);
+  expect(detail().hidden).toBe(false);
+});
+
 it('switches tabs and only follows new target sequences', async () => {
   const show = (seq: number) => act(async () => root.render(
     <VaultHub open mode="dock" onClose={vi.fn()} target={{ tab: 'mail', messageId: 'm', seq }}

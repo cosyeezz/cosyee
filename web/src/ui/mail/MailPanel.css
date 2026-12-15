@@ -17,6 +17,25 @@
 
 
 .cz-mail-list .vh-list__tools .ui-btn { flex: none; }
+.cz-mail-mnav {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+  padding: 0 var(--sp-3) var(--sp-2);
+}
+.cz-mail-mrow {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.cz-mail-mrow::-webkit-scrollbar { display: none; }
+.cz-mail-mrow .ui-chip { flex: none; }
+.cz-mail-mrow .ui-chip__label { display: inline-flex; align-items: center; gap: var(--sp-1); }
+.cz-mail-mrow .ui-chip__label em { font-style: normal; color: var(--text-3); font-variant-numeric: tabular-nums; }
+.cz-mail-mrow .cz-mail-acct__dot { height: 10px; }
 .vh-body--mail .ui-badge--warn, .vh-body--mail .ui-badge--ok { color: var(--text); }
 .vh-body--mail .cz-mail-item__row--ai { min-height: 24px; }
 .vh-body--mail .cz-mail-digest-link { min-height: var(--ctl-sm); height: auto; padding-block: 3px; }

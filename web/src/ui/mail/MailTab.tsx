@@ -22,7 +22,7 @@ export function MailTab(props: Props) {
 function UnlockedMail({ ctx, client = defaultClient, initialView, initialSelectMode }: Props) {
   const data = useMailData(ctx, client, initialView, initialSelectMode);
   return <>
-    {ctx.panes(<><MailRail data={data} /><MailList data={data} /></>, <MailDetail data={data} />)}
+    {ctx.panes(<>{!ctx.mobile && <MailRail data={data} />}<MailList data={data} mobile={ctx.mobile} /></>, <MailDetail data={data} />)}
     <MailOverlays data={data} />
   </>;
 }

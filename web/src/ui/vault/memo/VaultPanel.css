@@ -56,7 +56,7 @@
 .cz-vault-main {
   height: 100%;
   --vault-col: 720px;
-  --vault-gutter: max(var(--sp-3), calc((100% - var(--vault-col)) / 2));
+  --vault-gutter: max(var(--sp-4), calc((100% - var(--vault-col)) / 2));
 
   display: flex;
   flex-direction: column;
@@ -71,6 +71,7 @@
 }
 .cz-vault-main__foot {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: flex-end;
   gap: var(--sp-2);
@@ -81,6 +82,7 @@
 .cz-vault-main__foot-note { margin-right: auto; font-size: var(--fs-xs); color: var(--text-3); }
 
 .cz-vault-detail__head { display: flex; align-items: center; gap: var(--sp-2); margin-bottom: var(--sp-3); }
+.vh.is-mobile .cz-vault-detail__back { display: none; }
 .cz-vault-detail__title {
   flex: 1 1 auto;
   min-width: 0;

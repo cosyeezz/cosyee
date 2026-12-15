@@ -15,8 +15,10 @@ import './VaultHub.css';
 export interface HubTabContext extends ReturnType<typeof useVaultHub> {
   gate: VaultGate;
   narrow: boolean;
+  mobile: boolean;
   listShown: boolean;
   closeDrawer: () => void;
+  backToList: () => void;
   panes: (list: ReactNode, detail: ReactNode) => ReactNode;
 }
 
@@ -27,7 +29,6 @@ export interface VaultHubProps {
   onClose: () => void;
   handoffCode?: string;
   onTabChange?: (tab: HubTab) => void;
-  onPopout?: () => void;
   renderTab?: (tab: HubTab, ctx: HubTabContext) => ReactNode;
 }
 
@@ -39,27 +40,56 @@ const primary: Record<HubTab, { icon: IconName; label: string }> = {
   mail: { icon: 'refresh', label: '收信' },
 };
 
+function hasTargetDetail(target?: HubTarget): boolean {
+  if (!target) return false;
+  if ('itemId' in target && target.itemId) return true;
+  if ('loginId' in target && target.loginId) return true;
+  if ('messageId' in target && target.messageId) return true;
+  if ('digestId' in target && target.digestId) return true;
+  return false;
+}
+
 export function VaultHub(props: VaultHubProps) {
   return props.open ? <Panel {...props} /> : null;
 }
 
-function Panel({ mode, target, onClose, onPopout, onTabChange, handoffCode, renderTab = renderVaultTab }: VaultHubProps) {
+function Panel({ mode, target, onClose, onTabChange, handoffCode, renderTab = renderVaultTab }: VaultHubProps) {
   const gate = useVaultGate(handoffCode);
   const hub = useVaultHub(target);
   const { tab, actions, collapsed, setCollapsed } = hub;
   const { locked } = gate;
   const unread = actions.unread ?? 0;
+  const tabs = useRef<HTMLDivElement>(null);
   const panel = useRef<HTMLElement>(null);
   const [narrow, setNarrow] = useState(false);
+  const [mobile, setMobile] = useState(false);
   const [drawer, setDrawer] = useState(false);
-  const listShown = narrow ? drawer : !collapsed;
-  const closeDrawer = () => setDrawer(false);
+  const [mobileDetail, setMobileDetail] = useState(() => hasTargetDetail(target));
+  const listShown = mobile ? !mobileDetail : narrow ? drawer : !collapsed;
+  const closeDrawer = () => {
+    if (mobile) setMobileDetail(true);
+    else setDrawer(false);
+  };
+  const backToList = () => setMobileDetail(false);
+  const handleMobileBack = () => {
+    if (actions.onBack?.() === true) return;
+    setMobileDetail(false);
+  };
   const toggleList = () => narrow ? setDrawer(!drawer) : setCollapsed(!collapsed);
   useFocusTrap(panel);
-  useDismiss(true, panel, narrow && drawer ? closeDrawer : onClose, { escOnly: true });
+  useDismiss(
+    true,
+    panel,
+    mobile && !locked && mobileDetail ? handleMobileBack : narrow && !mobile && drawer ? closeDrawer : onClose,
+    { escOnly: true },
+  );
   useLayoutEffect(() => {
     const box = panel.current!;
-    const measure = () => setNarrow(box.getBoundingClientRect().width < 760);
+    const measure = () => {
+      const w = box.getBoundingClientRect().width || window.innerWidth;
+      setNarrow(w < 760);
+      setMobile(w < 600);
+    };
     measure();
     if (typeof ResizeObserver === 'undefined') return;
     const observer = new ResizeObserver(measure);
@@ -67,49 +97,92 @@ function Panel({ mode, target, onClose, onPopout, onTabChange, handoffCode, rend
     return () => observer.disconnect();
   }, []);
   useLayoutEffect(() => setDrawer(false), [tab, target?.seq, locked, narrow]);
+  useLayoutEffect(() => {
+    setMobileDetail(hasTargetDetail(hub.target));
+  }, [tab, target?.seq, locked]);
 
-  const panes = (list: ReactNode, detail: ReactNode) => (
-    <div className={`vh-body${tab === 'mail' ? ' vh-body--mail' : ''}${listShown ? '' : ' is-collapsed'}`}>
-      {narrow && drawer && <button type="button" className="vh-scrim" aria-label="收起列表" onClick={closeDrawer} />}
-      <aside className={`vh-list${tab === 'mail' ? ' vh-list--mail' : ''}${narrow ? ' is-drawer' : ''}${listShown ? ' is-open' : ''}`} ref={(node: HTMLElement | null) => { if (node) node.inert = !listShown; }} hidden={!listShown}>
-        {list}
-      </aside>
-      <main className="vh-detail">{detail}</main>
-    </div>
-  );
+  useLayoutEffect(() => {
+    const bar = tabs.current;
+    const selected = bar?.querySelector('[data-state=on]');
+    if (!bar || !selected) return;
+    const reveal = () => selected.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+    reveal();
+    // 未读标记异步出现、同一断点内缩放都可能改变可见范围。
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(reveal);
+    observer.observe(bar);
+    observer.observe(selected);
+    return () => observer.disconnect();
+  }, [tab, narrow, mobile, mobileDetail, locked]);
+
+  const panes = (list: ReactNode, detail: ReactNode) => {
+    const drawerMode = narrow && !mobile;
+    const hideList = mobile ? !listShown : drawerMode && !listShown;
+    const hideDetail = mobile && listShown;
+    return (
+      <div className={`vh-body${tab === 'mail' ? ' vh-body--mail' : ''}${listShown ? '' : ' is-collapsed'}`}>
+        {drawerMode && drawer && <button type="button" className="vh-scrim" aria-label="收起列表" onClick={closeDrawer} />}
+        <aside
+          className={`vh-list${tab === 'mail' ? ' vh-list--mail' : ''}${drawerMode ? ' is-drawer' : ''}${listShown ? ' is-open' : ''}`}
+          ref={(node: HTMLElement | null) => { if (node) node.inert = !listShown; }}
+          hidden={hideList}
+        >
+          {list}
+        </aside>
+        <main
+          className="vh-detail"
+          ref={(node: HTMLElement | null) => { if (node) node.inert = hideDetail; }}
+          hidden={hideDetail}
+        >
+          {detail}
+        </main>
+      </div>
+    );
+  };
+
+  const tabLabel = TABS.find((t) => t.value === tab)?.label ?? '列表';
+  const showMobileBack = mobile && !locked && mobileDetail;
+  const showTabs = !locked && (!mobile || !mobileDetail);
 
   const dialog = (
-    <section ref={panel} role="dialog" aria-modal={mode === 'dock'} aria-label="保险箱"
-      className={`vh${mode === 'window' ? ' vh--window' : ''}${narrow ? ' is-narrow' : ''}`}>
+    <section ref={panel} role="dialog" aria-modal={mode === 'dock'} aria-label="隐私"
+      className={`vh${mode === 'window' ? ' vh--window' : ''}${narrow ? ' is-narrow' : ''}${mobile ? ' is-mobile' : ''}${showMobileBack ? ' is-mobile-detail' : ''}`}>
       <header className="vh-head">
         <div className="vh-head__start">
-          {!locked && (
-            <IconButton size="sm" aria-label={listShown ? '收起列表' : '展开列表'} onClick={toggleList}>
-              <Icon name={listShown ? 'sidebar-collapse' : 'sidebar-expand'} size={16} />
-            </IconButton>
+          {showMobileBack ? (
+            <Button size="sm" variant="ghost" className="vh-back" aria-label="返回列表" onClick={handleMobileBack}>
+              <Icon name="chevron-left" size={15} />
+              <span>{tabLabel}</span>
+            </Button>
+          ) : (
+            <>
+              {!locked && !mobile && (
+                <IconButton size="sm" aria-label={listShown ? '收起列表' : '展开列表'} onClick={toggleList}>
+                  <Icon name={listShown ? 'sidebar-collapse' : 'sidebar-expand'} size={16} />
+                </IconButton>
+              )}
+              <span className="vh-head__title"><Icon name="folder-lock" size={16} /><span>隐私</span></span>
+            </>
           )}
-          <span className="vh-head__title"><Icon name="shield" size={16} /><span>保险箱</span></span>
         </div>
-        {locked ? <span /> : (
+        {showTabs ? (
           <SegmentedControl
+            ref={tabs}
             className="vh-tabs"
-            size="md"
+            size={mobile ? 'sm' : 'md'}
             value={tab}
-            onChange={next => { hub.setTab(next); onTabChange?.(next); }}
+            onChange={next => { hub.setTab(next); setMobileDetail(false); onTabChange?.(next); }}
             items={TABS.map((t) => ({
               value: t.value,
               label: t.value === 'mail' && unread > 0 ? <span className="vh-tabs__mail">{t.label}<i aria-label={`${unread} 封未读`} /></span> : t.label,
             }))}
           />
-        )}
+        ) : <span className="vh-head__mid-empty" />}
         <div className="vh-head__end">
           {!locked && (
             <>
               <IconButton size="sm" ref={hub.primaryRef} aria-label={primary[tab].label} disabled={!actions.primary} onClick={actions.primary}><Icon name={primary[tab].icon} size={16} /></IconButton>
               <span className="vh-head__sep" />
-              <IconButton size="sm" aria-label={mode === 'window' ? '停靠回主窗口' : '弹出为独立窗口'} disabled={!onPopout} onClick={onPopout}>
-                <Icon name={mode === 'window' ? 'dock-in' : 'pop-out'} size={16} />
-              </IconButton>
               {gate.masterSet && (
                 <IconButton size="sm" aria-label="立即上锁" onClick={() => void gate.lockNow().catch(() => gate.refresh())}>
                   <Icon name="lock" size={16} />
@@ -123,10 +196,10 @@ function Panel({ mode, target, onClose, onPopout, onTabChange, handoffCode, rend
           <IconButton size="sm" aria-label="关闭" onClick={onClose}><Icon name="close" size={16} /></IconButton>
         </div>
       </header>
-      {gate.loading ? <div className="vh-lock">正在读取保险箱…</div> : gate.unavailable ? (
-        <div className="vh-lock"><div className="vh-lock__card">保险箱暂不可用<Button onClick={gate.refresh}>重试</Button></div></div>
+      {gate.loading ? <div className="vh-lock">正在读取隐私…</div> : gate.unavailable ? (
+        <div className="vh-lock"><div className="vh-lock__card">隐私暂不可用<Button onClick={gate.refresh}>重试</Button></div></div>
       ) : locked ? <LockScreen key={gate.autoLock.unit + gate.autoLock.value} {...gate} /> : (
-        <ActiveTab key={tab + gate.generation} render={renderTab} ctx={{ ...hub, gate, narrow, listShown, closeDrawer, panes }} />
+        <ActiveTab key={tab + gate.generation} render={renderTab} ctx={{ ...hub, gate, narrow, mobile, listShown, closeDrawer, backToList, panes }} />
       )}
     </section>
   );
@@ -169,8 +242,8 @@ function LockScreen({ autoLock, unlock }: VaultGate) {
   return (
     <div className="vh-lock">
       <form className="vh-lock__card" onSubmit={(e) => { e.preventDefault(); submit(); }}>
-        <span className="vh-lock__badge"><Icon name="shield" size={26} /></span>
-        <h2 className="vh-lock__title">保险箱已上锁</h2>
+        <span className="vh-lock__badge"><Icon name="folder-lock" size={26} /></span>
+        <h2 className="vh-lock__title">隐私已上锁</h2>
         <p className="vh-lock__sub">输入主密码查看账号、备忘、动态码、登录态和邮件</p>
         <div key={shake} className={`vh-lock__row${shake ? ' is-shake' : ''}`}>
           <TextField

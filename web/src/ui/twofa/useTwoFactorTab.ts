@@ -138,9 +138,14 @@ export function useTwoFactorTab(ctx: HubTabContext, {
   hasPassword: checkPassword,
   onCopyPassword: copyPassword,
 }: TwoFactorOptions) {
-  const { primaryRef: addRef, settingsRef: gearRef, registerActions, target, consumeTarget, gate, closeDrawer } = ctx;
+  const { primaryRef: addRef, settingsRef: gearRef, registerActions, target, consumeTarget, gate, closeDrawer, backToList } = ctx;
   const { withUnlock } = gate;
   const open = !gate.locked;
+  const inListRef = useRef(ctx.mobile && ctx.listShown);
+  inListRef.current = ctx.mobile && ctx.listShown;
+  const fromListRef = useRef(false);
+  const backRef = useRef(backToList);
+  backRef.current = backToList;
   const active = useRef(true);
   useLayoutEffect(() => {
     active.current = true;
@@ -246,11 +251,36 @@ export function useTwoFactorTab(ctx: HubTabContext, {
   const [createTagOpen, setCreateTagOpen] = useState(false);
   const [tagManagerOpen, setTagManagerOpen] = useState(false);
 
+  const enterFormMode = useCallback((next: Exclude<PanelMode, { kind: 'list' }>, fromList = inListRef.current) => {
+    fromListRef.current = fromList;
+    setMode(next);
+    closeDrawer();
+  }, [closeDrawer]);
+
+  const leaveFormMode = useCallback(() => {
+    setMode({ kind: 'list' });
+    if (fromListRef.current) {
+      fromListRef.current = false;
+      backRef.current?.();
+    }
+  }, []);
+
   useLayoutEffect(() => registerActions({
     primary: () => setAddOpen(v => !v),
     settings: () => setManageOpen(v => !v),
     settingsOpen: manageOpen,
-  }), [registerActions, manageOpen]);
+    onBack: () => {
+      if (mode.kind !== 'list') {
+        if (!fromListRef.current) {
+          setMode({ kind: 'list' });
+          return true;
+        }
+        fromListRef.current = false;
+        setMode({ kind: 'list' });
+      }
+      return false;
+    },
+  }), [registerActions, manageOpen, mode.kind]);
 
   const hasSubOverlay =
     manageOpen ||
@@ -597,6 +627,7 @@ export function useTwoFactorTab(ctx: HubTabContext, {
   );
 
   const selectEntry = (id: string) => {
+    fromListRef.current = false;
     setSelectedId(id);
     setMode({ kind: 'list' });
     closeDrawer();
@@ -652,7 +683,7 @@ export function useTwoFactorTab(ctx: HubTabContext, {
 
   // 键盘导航与 Esc 逐级返回
   useDismiss(mode.kind !== 'list' || !!query || !!selectedTags.length || vm.mode === 'group', panelRef, () => {
-    if (mode.kind !== 'list') setMode({ kind: 'list' });
+    if (mode.kind !== 'list') leaveFormMode();
     else if (query || selectedTags.length) {
       setQuery('');
       setSelectedTags([]);
@@ -707,19 +738,18 @@ export function useTwoFactorTab(ctx: HubTabContext, {
     if (res.unsupported > 0) parts.push(`不支持 ${res.unsupported} 条`);
     if (res.errors.length > 0) parts.push(res.errors[0]!);
     flashToast(parts.length ? parts.join('，') : '未发现可导入的验证码');
-    setMode({ kind: 'list' });
+    leaveFormMode();
   };
 
   // 「＋」菜单选择
   const handleAddPick = (m: AddMethod) => {
-    if (m !== 'group') closeDrawer();
     if (m === 'manual') {
-      setMode({ kind: 'add' });
+      enterFormMode({ kind: 'add' });
     } else if (m === 'group') {
       setCreateSubgroupParent({ parentId: currentGroupId });
     } else {
       const method = IMPORT_METHOD_OF[m];
-      if (method) setMode({ kind: 'import', method });
+      if (method) enterFormMode({ kind: 'import', method });
     }
   };
 
@@ -762,11 +792,14 @@ export function useTwoFactorTab(ctx: HubTabContext, {
     if (mode.kind === 'add') {
       await store.createEntry(values);
       flashToast('已添加验证码');
-    } else if (mode.kind === 'edit') {
+      leaveFormMode();
+      return;
+    }
+    if (mode.kind === 'edit') {
       await store.updateEntry(mode.entry.id, { version: mode.entry.version, ...values });
       flashToast('已保存修改');
     }
-    setMode({ kind: 'list' });
+    leaveFormMode();
   };
 
   const isEmptyVault = store.loaded && store.data.entries.length === 0 && store.data.groups.length === 0;
@@ -779,7 +812,7 @@ export function useTwoFactorTab(ctx: HubTabContext, {
     tagMap, view, updateTagFade, enterGroup, navigateBreadcrumb, handleCopyEntry, selectEntry,
     handleCopySetupCmd, handleSearchKeyDown, handleSyncNow, openEntryContext, openGroupContext,
     toggleFilterTag, isEmptyVault, syncConfigured, hasStdPeriod, noTags, dragging, fixedNowMs, drag,
-    rowHandlers, mode, setMode, currentGroupId, query, setQuery, selectedTags, setSelectedTags,
+    rowHandlers, mode, setMode, enterFormMode, leaveFormMode, currentGroupId, query, setQuery, selectedTags, setSelectedTags,
     activeKey, setActiveKey, selectedId, copiedId, setupCopied, setAddOpen, setCtxTarget,
     setCreateSubgroupParent, setCreateTagOpen, codes, tagFade, flashToast, hasPassword, onCopyPassword,
     handleImportDone, handleTogglePin, handleCreateOrEditSubmit, pwdHas, setDeleteEntryTarget,

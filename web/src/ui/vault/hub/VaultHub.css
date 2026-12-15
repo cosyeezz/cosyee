@@ -1,4 +1,4 @@
-/* 保险箱面板（VaultHub）。类名前缀 vh-，质感：现代玻璃（磨砂 + 高光 + 指针聚光）。定稿来源 web/src/dev/vault-hub.tsx。 */
+/* 隐私面板（VaultHub）。类名前缀 vh-，质感：现代玻璃（磨砂 + 高光 + 指针聚光）。定稿来源 web/src/dev/vault-hub.tsx。 */
 
 :root, :root[data-theme="dark"] {
   --vh-tile-l: .42; --vh-tile-c: .07;
@@ -20,7 +20,7 @@
 
 /* ───── 面板外壳 ───── */
 .vh {
-  position: relative; display: grid; grid-template-rows: 48px minmax(0, 1fr);
+  position: relative; display: grid; grid-template-rows: auto minmax(0, 1fr);
   overflow: hidden; color: var(--text); font-size: var(--fs-sm);
   border-radius: var(--r-lg);
   container-type: inline-size; container-name: vh;
@@ -35,7 +35,7 @@
 /* 头部：左 | 中（标签居中）| 右 */
 .vh-head {
   display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); align-items: center; gap: var(--sp-3);
-  padding: 0 var(--sp-2) 0 var(--sp-2);
+  min-height: 48px; padding: 0 var(--sp-2);
 }
 .vh .vh-head { border-bottom: 1px solid var(--vh-hair); }
 .vh-head__start, .vh-head__end { display: flex; align-items: center; gap: 2px; min-width: 0; }
@@ -44,11 +44,39 @@
 .vh-head__title svg { color: var(--text-2); }
 .vh-head__sep { width: 1px; height: 16px; margin: 0 4px; background: var(--border); }
 .vh-head .ui-icon-btn.is-on { background: var(--bg-active); color: var(--text); }
+.vh-back.ui-btn { min-width: 0; gap: 2px; padding-inline: var(--sp-1) var(--sp-2); font-weight: 600; }
 .vh-tabs .ui-seg__item { min-width: 64px; }
 .vh-tabs__mail { position: relative; display: inline-flex; align-items: center; gap: 4px; }
 .vh-tabs__mail i { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); }
-@container vh (max-width: 820px) { .vh-head__title span { display: none; } .vh-tabs .ui-seg__item { min-width: 0; } }
+@container vh (max-width: 820px) { .vh:not(.is-mobile) .vh-head__title span { display: none; } .vh-tabs .ui-seg__item { min-width: 0; } }
 @container vh (max-width: 640px) { .vh-head__sep { display: none; } }
+
+/* 手机紧凑档顶栏：列表页两行（第一行标题与动作，第二行整宽 5 分类），二级页自动收起为单行 */
+.vh.is-mobile .vh-head {
+  grid-template-columns: minmax(0, 1fr) auto;
+  row-gap: var(--sp-2);
+  padding: var(--sp-2) var(--sp-3);
+}
+.vh.is-mobile .vh-head__title { margin-left: 0; }
+.vh.is-mobile .vh-head__end { gap: var(--sp-1); }
+.vh.is-mobile .vh-tabs {
+  grid-column: 1 / -1;
+  grid-row: 2;
+  display: flex;
+  width: 100%;
+}
+.vh.is-mobile .vh-tabs .ui-seg__item {
+  flex: 1 1 0;
+  min-width: 0;
+  padding-inline: var(--sp-1);
+}
+.vh.is-mobile .vh-head__mid-empty { display: none; }
+.vh.is-mobile.is-mobile-detail .vh-head {
+  min-height: 48px;
+  padding: 0 var(--sp-3);
+  row-gap: 0;
+}
+.vh.is-mobile .vh-back.ui-btn { margin-left: calc(-1 * var(--sp-1)); }
 
 /* 主体两栏 */
 .vh-body { position: relative; display: grid; grid-template-columns: var(--vh-list-w) minmax(0, 1fr); min-height: 0; transition: grid-template-columns .22s var(--ease-out); }
@@ -59,6 +87,9 @@
 .vh .vh-list { border-right: 1px solid var(--vh-hair); background: color-mix(in srgb, var(--text) 2.5%, transparent); }
 .vh-body.is-collapsed .vh-list { border-right-color: transparent; }
 .vh-list__inner { width: var(--vh-list-w); height: 100%; display: grid; grid-template-rows: auto minmax(0, 1fr) auto; }
+.vh.is-mobile .vh-list { border-right: 0; background: transparent; }
+.vh.is-mobile .vh-list__inner { width: 100%; }
+.vh.is-mobile [hidden] { display: none !important; }
 
 /* 窄宽：列表变成从左滑出的抽屉 */
 .vh-list.is-drawer {
@@ -95,6 +126,7 @@
 .vh-row:active { transform: scale(.985); }
 .vh .vh-row:hover { background: color-mix(in srgb, var(--text) 5%, transparent); }
 .vh .vh-row.is-sel { background: var(--glass-sheen), var(--glass-fill); box-shadow: inset 0 0 0 1px var(--glass-edge), inset 0 1px 0 var(--glass-hi), var(--glass-shadow); }
+.vh.is-mobile .vh-row.is-sel:not(.is-copied) { background: transparent; box-shadow: none; }
 /* B：悬停聚光（跟着指针的一团柔光） */
 .vh .vh-list__scroll::before {
   content: ''; position: absolute; left: var(--mx, -999px); top: var(--my, -999px); width: var(--vh-spot-size, 220px); height: var(--vh-spot-size, 220px); margin: calc(var(--vh-spot-size, 220px) / -2) 0 0 calc(var(--vh-spot-size, 220px) / -2);
@@ -137,6 +169,9 @@
 @keyframes vh-pop { from { transform: scale(.85); opacity: 0; } }
 .vh-mini--go { opacity: .5; }
 .vh-row--otp:hover .vh-mini--go, .vh-row--otp.is-sel .vh-mini--go { opacity: 1; }
+@media (hover: none) {
+  .vh-mini--go { width: var(--ctl-md); height: var(--ctl-md); opacity: .85; }
+}
 .vh-row--otp.is-copied { background: color-mix(in srgb, var(--ok) 9%, transparent); }
 
 .vh-ring__track { fill: none; stroke: color-mix(in srgb, var(--text) 12%, transparent); stroke-width: 2; }
@@ -175,16 +210,17 @@
 
 /* ───── 详情 ───── */
 .vh-detail { min-width: 0; min-height: 0; container-type: inline-size; container-name: vhd; }
-.vh-dscroll { height: 100%; overflow-y: auto; padding: 20px 28px 28px; scrollbar-width: thin; }
-.vh-dhead { display: flex; align-items: center; gap: 14px; min-height: 44px; margin-bottom: 20px; }
+.vh-dscroll { height: 100%; overflow-y: auto; padding: 14px 24px 24px; scrollbar-width: thin; }
+.vh-dhead { display: flex; align-items: center; gap: 14px; min-height: 40px; margin-bottom: 14px; }
 .vh-dhead__text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
 .vh-dhead h2 { margin: 0; font-size: var(--fs-xl); font-weight: 600; line-height: 1.2; overflow-wrap: anywhere; }
 .vh-dhead p { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin: 0; color: var(--text-3); font-size: var(--fs-xs); }
 .vh-dhead__actions { display: flex; align-items: center; gap: 4px; flex: none; }
 .vh-dhead__actions .ui-btn svg, .vh-mailcode .ui-btn svg, .vh-empty .ui-btn svg { margin-right: 4px; }
 @container vhd (max-width: 560px) {
+  .vh-dscroll { padding: var(--sp-3) var(--sp-4) var(--sp-5); }
   .vh-dhead { flex-wrap: wrap; }
-  .vh-dhead__actions { width: 100%; }
+  .vh-dhead__actions { width: 100%; flex-wrap: wrap; }
 }
 
 .vh-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 2px 24px; }
@@ -301,8 +337,13 @@
 .vh-setrow { display: flex; align-items: center; gap: 12px; min-height: 44px; border-bottom: 1px solid var(--vh-hair); }
 .vh-setrow:last-child { border-bottom: 0; }
 .vh-setrow__label { width: 140px; flex: none; color: var(--text-2); }
-.vh-setrow__value { flex: 1; min-width: 0; display: flex; align-items: baseline; gap: 8px; color: var(--text); }
+.vh-setrow__value { flex: 1; min-width: 0; display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; color: var(--text); }
 .vh-setrow__value em { color: var(--text-3); font-style: normal; font-size: var(--fs-2xs); }
+@container vhd (max-width: 480px) {
+  .vh-setrow { flex-direction: column; align-items: flex-start; gap: var(--sp-1); padding-block: var(--sp-2); }
+  .vh-setrow__label { width: auto; font-size: var(--fs-xs); }
+  .vh-otphero__main { padding: var(--sp-4); }
+}
 
 /* ───── 锁屏 ───── */
 .vh-lock { display: grid; place-items: center; min-height: 0; padding: var(--sp-5); }
@@ -333,6 +374,7 @@
 .vh-body--mail.is-collapsed { grid-template-columns: 0 minmax(0, 1fr); }
 .vh-list--mail { display: flex; }
 .vh-list--mail .vh-list__inner { flex: none; }
+.vh.is-mobile .vh-list--mail .vh-list__inner { flex: 1; min-width: 0; width: 100%; }
 .vh-list--mail.is-drawer { width: min(calc(var(--vh-rail-w) + var(--vh-list-w)), 92%); }
 .vh-list--mail.is-drawer .vh-list__inner { flex: 1; min-width: 0; width: auto; }
 
@@ -372,11 +414,26 @@
 .vh-none--detail { margin-top: 30%; }
 
 .vh-backdrop { position: fixed; inset: 0; z-index: 105; display: grid; place-items: center; background: var(--scrim); }
-.vh-backdrop > .vh { width: min(1080px, 100vw); height: min(720px, 100dvh); }
+.vh-backdrop > .vh { width: min(1120px, calc(100vw - 24px)); height: min(920px, calc(100dvh - 24px)); }
 .vh.vh--window { width: 100vw; height: 100dvh; }
 .vh-lock { overflow: auto; }
-@container vh (max-width: 580px) {
-  .vh-head { grid-template-columns: auto minmax(0, 1fr) auto; gap: 2px; }
-  .vh-tabs { overflow-x: auto; }
-  .vh-tabs .ui-seg__item { flex-shrink: 0; }
+@media (max-width: 600px) {
+  .vh-backdrop {
+    inset:
+      max(var(--cosyee-inset-top, 0px), env(safe-area-inset-top, 0px))
+      0
+      max(var(--cosyee-inset-bottom, 0px), env(safe-area-inset-bottom, 0px))
+      0;
+    place-items: stretch;
+  }
+  .vh-backdrop > .vh {
+    width: 100%;
+    height: 100%;
+    border-radius: 0;
+    border: 0;
+    box-shadow: none;
+  }
+  .vh-lock { padding: var(--sp-4); }
+  .vh .vh-lock__card { padding: var(--sp-5) var(--sp-4); }
+  .vh-lock__auto { flex-wrap: wrap; }
 }
