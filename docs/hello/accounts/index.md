@@ -4,7 +4,7 @@
 - 交接 → handoff.md
 - MCP 同步 → mcp-sync.md
 - 账户菜单与授权 → account-menu.md
-- 额度看板 → quota-panel.md
+- 额度看板、续期 → quota-panel.md
 - 账号停用 → disable.md
 - 模型映射 → model-map.md
 - API 账号 → api-accounts.md

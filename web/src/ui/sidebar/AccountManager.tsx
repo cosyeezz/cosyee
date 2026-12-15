@@ -731,6 +731,7 @@ export function AccountManager(p: AccountManagerProps) {
       'sep',
       maxRunsAct('claude', a),
       usageAct({ backend: 'claude', account: a.id, accountName: title, brand: kind, plan }, title),
+      kind === 'claude' ? { key: 'renew', label: '续期', icon: 'refresh', title: '重新授权以延长登录有效期', onSelect: () => p.onRelogin(a) } : null,
       disableAct('claude', a),
       'sep',
       removeAct(key, 'claude', a.id),

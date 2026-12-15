@@ -523,6 +523,101 @@ describe('管理账号面板', () => {
     expect(manager()).not.toBeNull();
   });
 
+  it('Claude 订阅「续期」菜单项：正常 / 临期 / 失效 / 停用均在「用量」下方显示，非 Claude 订阅不显示', async () => {
+    const now = Date.now();
+    const DAY = 24 * 3_600_000;
+    routes = {
+      'GET /api/accounts': () => ({
+        body: list([
+          entry({ id: 'default', name: 'NormalUser', loginExpiresAt: now + 20 * DAY }),
+          entry({ id: 'a1', name: 'WarnUser', active: false, isDefault: false, loginExpiresAt: now + 3 * DAY }),
+          entry({ id: 'a2', name: 'ExpUser', active: false, isDefault: false, loginExpiresAt: now - 1000 }),
+          entry({ id: 'a3', name: 'OffUser', active: false, isDefault: false, disabled: true, loginExpiresAt: now + 20 * DAY }),
+          apiEntry,
+          entry({ id: 'k1', name: 'Kiro 主号', plan: 'Kiro', active: false, isDefault: false, kiro: { method: 'builderId', proxy: 'ready', error: null, credential: 'ok' } }),
+        ]),
+      }),
+      'GET /api/agy-accounts': () => ({
+        body: {
+          installed: true,
+          list: [{ id: 'g1', label: 'AgyUser', email: 'agy@example.com', plan: 'Pro', loggedIn: true, active: true, running: 0, quota: null }],
+          login: null,
+        },
+      }),
+      'GET /api/codex-accounts': () => ({
+        body: {
+          installed: true,
+          active: 'x1',
+          list: [{ id: 'x1', label: 'CodexUser', email: 'cx@example.com', plan: 'Plus', loggedIn: true, active: true, isDefault: true, running: 0, authMode: 'chatgpt', quota: null }],
+          login: null,
+        },
+      }),
+      'GET /api/usage?account=default': () => ({ body: { at: now, limits: [] } }),
+      'GET /api/usage?account=a1': () => ({ body: { at: now, limits: [] } }),
+    };
+    await openManager();
+    for (const name of ['NormalUser', 'WarnUser', 'ExpUser', 'OffUser']) {
+      const labels = await menuLabelsOf(cardOf('Claude 订阅', name)!);
+      expect(labels).toContain('续期');
+      expect(labels.indexOf('续期')).toBe(labels.indexOf('用量') + 1);
+    }
+    expect(await menuLabelsOf(cardOf('API', '代理')!)).not.toContain('续期');
+    expect(await menuLabelsOf(cardOf('Kiro', 'Kiro 主号')!)).not.toContain('续期');
+    expect(await menuLabelsOf(cardOf('Antigravity', 'AgyUser')!)).not.toContain('续期');
+    expect(await menuLabelsOf(cardOf('Codex', 'CodexUser')!)).not.toContain('续期');
+  });
+
+  it('点「续期」对目标账号发起重登，模拟授权成功后刷新列表并更新有效期', async () => {
+    vi.useFakeTimers();
+    const now = new Date(2026, 10, 24, 12, 0).getTime();
+    vi.setSystemTime(now);
+    const DAY = 24 * 3_600_000;
+    const renewedAt = new Date(2026, 11, 28, 12, 0).getTime();
+    const accounts: AccountEntry[] = [
+      entry({ id: 'default', name: 'NormalUser', loginExpiresAt: new Date(2026, 11, 20).getTime() }),
+      entry({ id: 'a1', label: '工作', name: 'WarnUser', active: false, isDefault: false, loginExpiresAt: now + 3 * DAY }),
+    ];
+    let renewed = false;
+    routes = {
+      'GET /api/accounts': () => ({ body: list(accounts.map((a) => (a.id === 'a1' && renewed ? { ...a, loginExpiresAt: renewedAt } : a))) }),
+      'GET /api/usage?account=default': () => ({ body: { at: now, limits: [] } }),
+      'GET /api/usage?account=a1': () => ({ body: { at: now, limits: [] } }),
+      'POST /api/accounts/login': () => ({ body: { loginId: 'L-renew', status: 'waiting', url: 'https://claude.ai/oauth/authorize?renew=1', accountId: 'a1', error: null } }),
+      'GET /api/accounts/login/L-renew': () => {
+        renewed = true;
+        return { body: { loginId: 'L-renew', status: 'done', url: 'https://claude.ai/oauth/authorize?renew=1', accountId: 'a1', error: null } };
+      },
+    };
+    try {
+      await openManager();
+      const metaOf = (name: string) =>
+        [...(cardOf('Claude 订阅', name)?.querySelectorAll('.cz-am-detail__meta > span') ?? [])].map((s) => s.textContent);
+      expect(metaOf('WarnUser')).toEqual(['登录 3 天后失效']);
+      expect(cardOf('Claude 订阅', 'WarnUser')!.querySelector('.cz-am-detail__meta .is-warn')).not.toBeNull();
+
+      await rowAct(cardOf('Claude 订阅', 'WarnUser')!, '续期');
+      expect(calls.find((c) => c.url === '/api/accounts/login')?.body).toEqual({ accountId: 'a1' });
+      expect(calls.some((c) => c.url === '/api/accounts/switch')).toBe(false);
+      expect(dlg()!.textContent).toContain('重新登录：WarnUser');
+      expect(dlg()!.querySelector('a')?.getAttribute('href')).toBe('https://claude.ai/oauth/authorize?renew=1');
+      expect(manager()).not.toBeNull();
+
+      await act(async () => { vi.advanceTimersByTime(1100); });
+      await flush();
+      expect(dlg()!.textContent).toContain('登录成功');
+
+      click(dlgBtn('完成'));
+      await act(async () => { vi.advanceTimersByTime(500); });
+      await flush();
+      expect(dlg()).toBeNull();
+      expect(reload).not.toHaveBeenCalled();
+      expect(metaOf('WarnUser')).toEqual(['登录至 12/28']);
+      expect(cardOf('Claude 订阅', 'WarnUser')!.querySelector('.cz-am-detail__meta .is-warn')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('Kiro 组：「登录 Kiro」打开 Kiro 添加对话框（不是 API Key 表单）；API 组只有「添加 API 账号」', async () => {
     const kiroStatus = (): KiroStatus => ({
       service: { enabled: true, accounts: 0, running: 0, failed: 0, busySessions: 0, outdated: 0, usable: 0 },
