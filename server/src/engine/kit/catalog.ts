@@ -6,6 +6,7 @@ import {
   isHostBlockedTool,
   isLockedTool,
   type ToolCatalogEntry,
+  type ToolLoadEntry,
 } from '@cosyee/shared';
 import type { EngineId } from '../types.js';
 
@@ -72,6 +73,7 @@ const AGY_NATIVE_META: Record<string, StaticToolMeta> = {
 
 /** pi 1.10.0 静态原生工具目录 */
 const PI_NATIVE_META: Record<string, StaticToolMeta> = {
+  tool_search: { description: '按需查找并加载工具定义', source: 'native' },
   read: { description: '读取文本或图片文件内容', source: 'native' },
   write: { description: '创建或覆写文件内容', source: 'native' },
   edit: { description: '精确替换文件中的指定文本片段', source: 'native' },
@@ -242,4 +244,38 @@ export function buildToolCatalog(opts: BuildToolCatalogOptions): Record<string, 
     catalog[name] = entry;
   }
   return catalog;
+}
+
+const coreBridge = new Set([
+  'Skill', 'AskUserQuestion', 'EnterPlanMode', 'ExitPlanMode',
+  ...['delegate', 'delegate_send', 'delegate_result', 'delegate_stop', 'request_compaction',
+    'confirm_intent', 'record_decision', 'session_send'].map(n => 'mcp__cosyee__' + n),
+]);
+export function eagerBridgeTool(name: string): boolean {
+  return coreBridge.has(canonicalCosyeeToolName(name));
+}
+
+export interface EngineExposure {
+  active?: readonly string[];
+  codexMcp?: 'resident' | 'deferred';
+}
+
+/** 非 CC 引擎独立判断，不继承 CC 的历史名单。 */
+export function engineToolLoad(engine: EngineId, names: readonly string[], state: EngineExposure = {}) {
+  const bridge = new Set(hostBridgeTools(engine));
+  const native = new Set(staticEngineTools(engine));
+  const active = state.active && new Set(state.active.map(canonicalCosyeeToolName));
+  const result: Record<string, ToolLoadEntry> = {};
+  for (const raw of names) {
+    const name = canonicalCosyeeToolName(raw);
+    let load: ToolLoadEntry['load'] = 'unknown';
+    if (engine === 'codex') {
+      if (bridge.has(name) || name.startsWith('mcp__')) load = state.codexMcp ?? 'unknown';
+    } else if (bridge.has(name)) {
+      load = eagerBridgeTool(name) || (active && !active.has('tool_search')) ? 'resident' : 'deferred';
+    } else if (engine === 'agy' && native.has(name)) load = 'resident';
+    else if (engine === 'pi' && (active?.has(name) || (!active && ['read', 'bash', 'edit', 'write'].includes(name)))) load = 'resident';
+    result[raw] = { load, ...(load === 'deferred' && active?.has(name) ? { loaded: true as const } : {}) };
+  }
+  return result;
 }

@@ -7,6 +7,7 @@ paths:
 ---
 
 ## 概要
+- 按执行账号的 models_cache.json 和当前模型推断 MCP 默认加载策略，支持搜索或 code_mode_only 时按需访问。缓存缺失时不分类。模型信息不能证明具体工具已加载，不标 loaded。
 
 - createCodexEngine 为每个会话创建独立 CodexProc。跳过委派 tuning，启动与恢复都传 developerInstructions 和 shell 会话身份。nativeId 保存 threadId，恢复时只读宿主转录，不导入原生 turns。
 - runningSubagent 固定返回 delegate。initInfo 和 turnStart 共用 sessionInfo。工具目录按模型区分原生工具差异（`staticEngineTools` 中 `gpt-5.5` 含 `apply_patch`，`gpt-5.4` 等不含），维持 `-c features.hooks=false` 等禁用项；`fileChange` 映射到 Write 或 Edit，`webSearch` 映射到 WebSearch 或 WebFetch，`commandExecution` 映射到 Bash，`imageView` 独立映射到 `view_image`（不再折叠进 Read）并作为原生必需工具锁定（engine/kit/catalog.ts:86-137、engine/kit/toolNames.ts:78、95）。

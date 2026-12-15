@@ -9,6 +9,7 @@ paths:
 ---
 
 ## 概要
+- 主会话 ACP 不再传 eagerMcpServers。tools/list 仅给核心桥工具附加 antigravity/alwaysLoad，其余走 call_mcp_tool。调用时继续解包内层名称检查实时权限。
 
 以下路径相对 server/src。
 

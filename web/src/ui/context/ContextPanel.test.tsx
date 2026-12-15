@@ -759,7 +759,7 @@ describe('ContextPanel 工具', () => {
     expect(toggles(el).map(t => t.textContent)).toEqual(tools);
   });
 
-  it('在 Skills 下方、MCP 上方；按常驻 / 懒加载 / 未确定分组，已停用工具留在各自组里', () => {
+  it('在 Skills 下方、MCP 上方；按常驻 / 懒加载 / 无标签分组，已停用工具留在各自组里', () => {
     const el = mountTools();
     const titles = [...el.querySelectorAll('.cz-ctx__fold-title')].map((t) => t.textContent);
     expect(titles.indexOf('工具')).toBeGreaterThan(titles.indexOf('Skills'));
@@ -767,7 +767,7 @@ describe('ContextPanel 工具', () => {
     expect(el.textContent).toContain('2 已停用');
     openFold(el, '工具');
     const groupTitles = [...el.querySelectorAll('.cz-ctx__tgrp-title')].map((n) => n.textContent);
-    expect(groupTitles).toEqual(['常驻', '懒加载', '未确定']);
+    expect(groupTitles).toEqual(['常驻', '懒加载']);
     expect(rowLabels(el)).toEqual(['Bash', 'Glob', 'Read', 'WebFetch', 'mcp__github__search', 'Notebook']);
     expect(toggles(el).map((b) => b.getAttribute('aria-pressed'))).toEqual(['true', 'true', 'true', 'false', 'true', 'false']);
     expect(toggles(el).map((b) => b.getAttribute('aria-label'))).toEqual([
@@ -858,13 +858,13 @@ describe('ContextPanel 工具', () => {
 
     // 三组均出现且默认展开；分组计数保持行数，分组 token 合计按辅助工具各自加载方式并入并与 CLI 合计严格对平
     const heads = [...el.querySelectorAll<HTMLButtonElement>('.cz-ctx__tgrp-head')];
-    expect(heads.map((h) => h.querySelector('.cz-ctx__tgrp-title')?.textContent)).toEqual(['常驻', '懒加载', '未确定']);
-    expect(heads.map((h) => h.getAttribute('aria-expanded'))).toEqual(['true', 'true', 'true']);
-    expect(heads.map((h) => h.textContent)).toEqual(['常驻·~9.8k', '懒加载·~5.7k·已加载 2', '未确定']);
+    expect(heads.map((h) => h.querySelector('.cz-ctx__tgrp-title')?.textContent)).toEqual(['常驻', '懒加载']);
+    expect(heads.map((h) => h.getAttribute('aria-expanded'))).toEqual(['true', 'true']);
+    expect(heads.map((h) => h.textContent)).toEqual(['常驻·~9.8k', '懒加载·~5.7k·已加载 2']);
     expect(heads[0]!.querySelector('.cz-ctx__tgrp-tok')?.textContent).toBe('~9.8k');
     expect(heads[1]!.querySelector('.cz-ctx__tgrp-loaded')?.textContent).toBe('已加载 2');
     expect(heads[1]!.querySelector('.cz-ctx__tgrp-tok')?.textContent).toBe('~5.7k');
-    expect(heads[2]!.querySelector('.cz-ctx__tgrp-tok')).toBeNull();
+    expect(el.textContent).not.toContain('未确定');
     // 每组 7 / 4 / 1 个芯片（delegate 整套算一个）
     expect([...el.querySelectorAll('.cz-ctx__tgrp')].map((g) => g.querySelectorAll('.cz-ctx__tchip').length)).toEqual([7, 4, 1]);
 

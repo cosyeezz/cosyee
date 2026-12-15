@@ -4515,7 +4515,7 @@ export class Manager {
       canRequest(r, 'get_settings') ? r.request('get_settings').catch(() => null) : Promise.resolve(null),
       canRequest(r, 'mcp_status') ? r.request('mcp_status').catch(() => null) : Promise.resolve(null),
       initInfoOf(r),
-      this.toolLoadCache.readSession(r.cwd, r.sessionId).catch(() => null),
+      engine === 'claude' ? this.toolLoadCache.readSession(r.cwd, r.sessionId).catch(() => null) : null,
     ]);
     if (sessionToolLoad?.seenDelta) {
       const observed = [...sessionToolLoad.deferred].filter((n) => TOOL_NAME_RE.test(n)).sort();
@@ -4567,8 +4567,9 @@ export class Manager {
       idleCompact: this.idleCompactSettings(),
       skillDescriptions: desc.skills,
       agentDescriptions: desc.agents,
+      engine, exposure: r.toolExposure,
       sessionToolLoad,
-      cachedDeferredTools: this.tools?.knownDeferred?.() ?? null,
+      cachedDeferredTools: engine === 'claude' ? this.tools?.knownDeferred?.() ?? null : null,
       liveDisabled,
       resetPending: r.resetPending === true,
       learnedToolTokens: this.learnedToolTokens.get(r.sessionId) ?? null,
@@ -4867,6 +4868,7 @@ export class Manager {
     const disabledTools = hasTools ? filterDisabledToolsForEngine(cur.profile.disabledTools, engine, knownSet) : null;
     const runningMode = hasSubagents ? this.effectiveSubagentOf(sessionProfile).effective : null;
     const usage = toContextUsage(cachedRaw, Date.now(), {
+      engine,
       initSkills: this.initSkills.get(id) ?? this.initSkillsByCwd.get(cwd) ?? null,
       cosyeeOverrides: modes,
       diskSkills: disk,

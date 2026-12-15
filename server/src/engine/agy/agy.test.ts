@@ -81,7 +81,8 @@ it.each([undefined, sid])('streams and persists with native id %s', async native
   expect(JSON.parse(readFileSync(registration(), 'utf8'))).toEqual({ url: wire[0].hook, sessionId: 'local' });
   expect(wire[1].params.clientCapabilities.elicitation.form).toBe(true);
   expect(wire[2].method).toBe(native ? 'session/load' : 'session/new');
-  expect(wire[2].params._meta.antigravity).toMatchObject({ eagerMcpServers: ['cosyee'], systemPrompt: { append: expect.any(String) } });
+  expect(wire[2].params._meta.antigravity.eagerMcpServers).toBeUndefined();
+  expect(wire[2].params._meta.antigravity).toMatchObject({ systemPrompt: { append: expect.any(String) } });
   expect(wire[2].params.mcpServers[0].url).toContain('/mcp/engine/');
   expect(wire[3].params.modeId).toBe('auto');
   expect(wire[4].params.modelId).toBe(config.model);

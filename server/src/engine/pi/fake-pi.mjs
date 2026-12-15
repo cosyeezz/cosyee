@@ -12,7 +12,7 @@ const hooks = {};
 const tools = new Map();
 const excludeTools = (arg('--exclude-tools') ?? '').split(',').map(s => s.trim()).filter(Boolean);
 const excludeSet = new Set(excludeTools);
-const nativeBuiltins = ['read', 'bash', 'edit', 'write', 'grep', 'find', 'powershell', 'ls'];
+const nativeBuiltins = ['tool_search', 'read', 'bash', 'edit', 'write', 'grep', 'find', 'powershell', 'ls'];
 for (const name of nativeBuiltins) {
   if (!excludeSet.has(name)) tools.set(name, { name });
 }

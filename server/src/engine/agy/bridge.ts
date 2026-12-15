@@ -52,7 +52,7 @@ export function bridge(core: EngineCore, init: RunnerInit, jobs: DelegateJobs, d
   };
   const registration = registerEngineMcp(core.sessionId, {
     vaultDeps: init.vaultDeps,
-    naming: 'bare',
+    naming: 'bare', exposureEngine: 'agy',
     immediate: true, jobs, skills, intentTools: true,
     bootProfile,
     profile: () => ({ disabledTools: bridgeDisabled(), disabledAgents: { delegate: [...scope().disabled], native: [] } }),

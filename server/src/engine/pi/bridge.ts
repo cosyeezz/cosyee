@@ -56,6 +56,7 @@ export class PiBridge {
         req.headers['sec-websocket-protocol'] === token && !req.headers.origin,
     });
     this.mcp = registerEngineMcp(init.sessionId, {
+      exposureEngine: 'pi',
       vaultDeps: init.vaultDeps,
       jobs, ctx: () => delegateContext(init, engine), host: engine, immediate: false, intentTools: true,
       skills: () => engine.skills(),
@@ -127,6 +128,10 @@ export class PiBridge {
       this.activeTools = Array.isArray(params?.activeTools) ? [...params.activeTools] : [];
       engine.setGateAlert(undefined);
       return this.canonicalOrder.length ? { canonicalOrder: this.canonicalOrder } : undefined;
+    }
+    if (method === 'activeTools') {
+      if (Array.isArray(params?.names)) this.activeTools = params.names.filter((n: unknown) => typeof n === 'string');
+      return {};
     }
     if (method === 'summary') return engine.instructions();
     if (method === 'cancel') {

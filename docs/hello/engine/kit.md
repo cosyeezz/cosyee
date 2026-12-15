@@ -14,6 +14,7 @@ paths:
 ---
 
 ## 概要
+- 非 CC 引擎在 kit/catalog.ts 的 engineToolLoad 独立分类，不读取 CC 的会话记录与缓存。核心桥工具按 eagerBridgeTool 统一保留，delegate_agents 和 vault 系列按需发现。右栏与详情页对缺少依据的项目保留操作且不展示分类标签。
 
 - 接入新主会话引擎时手动调用内置 skill `cosyee:engine-onboarding`。按 [接入顺序](../../../server/src/engineOnboarding/assets/SKILL.md) 第 16 行实施，用 [alignment](../../../server/src/engineOnboarding/assets/references/alignment.md) 和 [pitfalls](../../../server/src/engineOnboarding/assets/references/pitfalls.md) 对照 cc 场景和协议陷阱。
 - 以下路径相对 server/src。engine/types.ts:20 定义引擎 id，cc 用 claude。MainEngine 统一发送、中断、回退和生命周期；EngineCaps 声明 steer、rewind、fork、压缩归属、控制请求、图片和模型查询。claude/manager.ts canRequest 按 controlRequests 判断能否发送控制请求。

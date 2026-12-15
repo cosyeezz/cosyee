@@ -174,7 +174,7 @@ export default function extension(pi) {
 
   function register(tool) {
     pi.registerTool({
-      name: tool.name, label: tool.name, description: tool.description, parameters: tool.inputSchema,
+      exposure: tool.exposure, name: tool.name, label: tool.name, description: tool.description, parameters: tool.inputSchema,
       async execute(toolUseId, args, signal, onUpdate) {
         const result = await request('tools/call', {
           name: tool.name, arguments: args, _meta: { 'claudecode/toolUseId': toolUseId },
@@ -212,9 +212,12 @@ export default function extension(pi) {
     };
     const { tools } = await request('tools/list');
     const bridgeNames = [];
+    const canSearch = pi.getAllTools().some(t => t.name === 'tool_search');
+    if (canSearch && tools.some(t => t.exposure === 'deferred')) bridgeNames.push('tool_search');
     for (const tool of tools) {
-      register(tool);
-      bridgeNames.push(tool.name);
+      const deferred = canSearch && tool.exposure === 'deferred';
+      register(deferred ? tool : { ...tool, exposure: 'direct' });
+      if (!deferred) bridgeNames.push(tool.name);
     }
 
     const allRegistered = new Set(pi.getAllTools().map(t => t.name));
@@ -266,6 +269,7 @@ export default function extension(pi) {
     }
   });
   pi.on('tool_result', async ({ toolName, input, content }) => {
+    if (toolName === 'tool_search') await request('activeTools', { names: pi.getActiveTools() });
     const text = await request('search', { toolName, input });
     if (text) return { content: [...content, { type: 'text', text }] };
   });

@@ -3,6 +3,8 @@
 import { SESSION_SEND_TOOL } from './collab/sessionMsg.js';
 import { CONFIRM_INTENT_TOOL, DELEGATE_AUX_TOOL_NAMES, DELEGATE_TOOL_NAME, DELEGATE_TOOLS, MCP_SERVER, RECORD_DECISION_TOOL, REQUEST_COMPACTION_TOOL } from './delegate/mcp.js';
 import type { DiskSkill } from './skillsDisk.js';
+import { engineToolLoad, type EngineExposure } from './engine/kit/catalog.js';
+import type { EngineId } from './engine/types.js';
 import { allocateLargestRemainder, classifyTools, STATIC_DEFERRED_TOOLS, type TranscriptToolState, weightOfTool } from './toolLoad.js';
 import { compareSkills, correctAgentTokens, isCosyeeSkill, skillBase, type ContextMcpServer, type ContextSkill, type ContextUsage, type SkillMode, type SubagentMode, type ToolLoadEntry, type ToolLoadSource, type ToolTokenEntry } from '@cosyee/shared';
 
@@ -50,6 +52,8 @@ export interface ContextExtra {
   skillDescriptions?: ReadonlyMap<string, string> | null;
   /** 智能体名 → 描述原文 */
   agentDescriptions?: ReadonlyMap<string, string> | null;
+  engine?: EngineId;
+  exposure?: EngineExposure;
   /** 本会话记录解析出的工具加载状态（常驻/懒加载/已加载/实时权重） */
   sessionToolLoad?: TranscriptToolState | null;
   /** state.json 缓存的上次观测到的懒加载工具名单（兜底用） */
@@ -330,6 +334,8 @@ export function toContextUsage(raw: Raw, at: number = Date.now(), extra: Context
   const reportedMcpNames = new Set(mcpTools.map((t) => t.name));
   const cachedDefSet = new Set(extra.cachedDeferredTools ?? []);
   const isDeferredMcp = (name: string): boolean => {
+    if (extra.engine && extra.engine !== 'claude')
+      return engineToolLoad(extra.engine, [name], extra.exposure)[name]?.load === 'deferred';
     if (extra.sessionToolLoad?.seenDelta) {
       return extra.sessionToolLoad.deferred.has(name) && !extra.sessionToolLoad.loaded.has(name);
     }
@@ -427,7 +433,10 @@ export function toContextUsage(raw: Raw, at: number = Date.now(), extra: Context
     const cosyeeLoadedMap = new Map<string, boolean>();
     for (const [k, v] of cosyeeMcpTokens) cosyeeLoadedMap.set(k, v.isLoaded);
     for (const t of addedBackMcp) if (t.isCosyee && !cosyeeLoadedMap.has(t.name)) cosyeeLoadedMap.set(t.name, true);
-    const classified = classifyTools({
+    const classified = extra.engine && extra.engine !== 'claude' ? {
+      toolLoad: engineToolLoad(extra.engine, [...onWireTools, ...trulyDisabled], extra.exposure),
+      source: 'static' as const,
+    } : classifyTools({
       enabled: onWireTools,
       disabled: trulyDisabled,
       session: extra.sessionToolLoad,

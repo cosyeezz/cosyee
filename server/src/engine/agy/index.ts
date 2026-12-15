@@ -235,7 +235,7 @@ export class AgyEngine extends EngineCore implements MainEngine {
     const result = await proc.call(this.sid ? 'session/load' : 'session/new', {
       sessionId: this.sid, cwd: this.cwd,
       mcpServers: [{ name: 'cosyee', type: 'http', url: api.origin + '/mcp/engine/' + this.mcp.token, headers: [] }],
-      _meta: { antigravity: { systemPrompt: { append: this.mcp.append }, eagerMcpServers: ['cosyee'] } },
+      _meta: { antigravity: { systemPrompt: { append: this.mcp.append } } },
     });
     if (!this.sid) {
       if (typeof result.sessionId !== 'string' || !result.sessionId) throw Error('session/new 没有返回 sessionId');

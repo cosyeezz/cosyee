@@ -94,6 +94,9 @@ export class PiEngine extends EngineCore implements MainEngine {
   startPeerPrompt: string | null = null;
   private deny: string[];
   private bridge: PiBridge;
+  get toolExposure() {
+    return this.bridge.activeTools.length ? { active: this.bridge.activeTools } : {};
+  }
   private proc?: PiRpcProcess;
   private startup?: Promise<void>;
   private pendingOps = Promise.resolve();
@@ -253,7 +256,10 @@ export class PiEngine extends EngineCore implements MainEngine {
     fs.mkdirSync(path.dirname(this.file), { recursive: true });
     this.promptFile = path.join(dir, randomUUID() + '.md');
     fs.writeFileSync(this.promptFile, this.prompt(), { mode: 0o600 });
+    // --no-extensions 也会关闭 Pi 自带的 tool_search，只显式加载同一安装包的搜索扩展。
+    const search = info.pkgRoot && path.join(info.pkgRoot, 'dist', 'extensions', 'tool-search', 'index.js');
     const args = ['--mode', 'rpc', '--session-dir', dir, '--session', this.file,
+      ...(search && fs.existsSync(search) ? ['-e', search] : []),
       '-e', extensionPath(), '--no-skills', '--no-extensions', '--no-mcp', '--no-approve',
       '--append-system-prompt', this.promptFile,
       ...(excludeNative.length ? ['--exclude-tools', excludeNative.join(',')] : [])];

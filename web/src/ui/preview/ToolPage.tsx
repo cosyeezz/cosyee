@@ -23,7 +23,7 @@ import {
 const LOAD_LABEL: Record<ToolLoadClass, string> = {
   resident: '常驻',
   deferred: '懒加载',
-  unknown: '未确定',
+  unknown: '',
 };
 
 function sanitizeBrand(text: string): string {
@@ -116,7 +116,7 @@ export function ToolPage({
   }, [name, activeInitTools, cosyeeDefs, usage, toolTokMap, enabled]);
 
   const isInactive = tokEntry?.inactive === true;
-  const loadClass: ToolLoadClass = loadEntry?.load ?? (tokEntry?.deferred ? 'deferred' : 'resident');
+  const loadClass: ToolLoadClass = loadEntry?.load ?? (tokEntry?.deferred ? 'deferred' : 'unknown');
   const isDeferred = loadClass === 'deferred';
   const isLoaded = enabled && isDeferred && (loadEntry?.loaded === true || tokEntry?.loaded === true);
   const isEstimated = tokEntry?.estimated === true;
@@ -141,10 +141,10 @@ export function ToolPage({
       : isLoaded
         ? '懒加载工具，本会话已按需加载完整定义到上下文。'
         : isDeferred
-          ? '懒加载：平时只占列表名称，模型需要时通过 ToolSearch 加载完整定义。'
+          ? '懒加载工具，模型需要时通过工具搜索或按需调用访问。'
           : loadClass === 'resident'
             ? '常驻工具：完整定义随每次请求发送给模型。'
-            : '加载方式未确定。';
+            : '';
 
   const tokenText =
     tok === null
@@ -185,11 +185,11 @@ export function ToolPage({
             {label}
           </span>
           <span className="cz-ep__badge">{groupLabel}</span>
-          <span
+          {loadStateTag && <span
             className={`cz-ep__badge${!enabled ? ' is-off' : isLoaded ? ' is-accent' : isDeferred ? ' is-warn' : ''}`}
           >
             {loadStateTag}
-          </span>
+          </span>}
         </div>
         <button
           type="button"
@@ -286,7 +286,7 @@ export function ToolPage({
                             <li key={a.name} className="cz-ep__aux-item">
                               <div className="cz-ep__aux-top">
                                 <code className="cz-ep__aux-name">{aLabel}</code>
-                                <span className="cz-ep__chip">{LOAD_LABEL[a.load]}</span>
+                                {a.load !== 'unknown' && <span className="cz-ep__chip">{LOAD_LABEL[a.load]}</span>}
                                 {a.loaded && <span className="cz-ep__chip is-accent">已加载</span>}
                                 <span className="cz-ep__aux-tok">
                                   {enabled && a.tokens !== null ? `${formatTokens(a.tokens)} token` : '—'}
@@ -318,10 +318,10 @@ export function ToolPage({
               </div>
               <p className="cz-ep__desc">{purpose}</p>
               <dl className="cz-ep__kv">
-                <div className="cz-ep__kv-row">
+                {loadExplanation && <div className="cz-ep__kv-row">
                   <dt>加载方式</dt>
                   <dd>{loadExplanation}</dd>
-                </div>
+                </div>}
                 {info?.core && (
                   <div className="cz-ep__kv-row">
                     <dt>重要性</dt>

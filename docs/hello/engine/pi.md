@@ -6,6 +6,7 @@ paths:
 ---
 
 ## 概要
+- 主会话的 --no-extensions 同时关闭内置搜索，须另用 -e 加载同一包 dist/extensions/tool-search/index.js。非核心桥工具以 deferred 注册，激活 tool_search，搜索后回报激活集。无搜索入口时退回直接激活，避免工具失联。
 
 以下路径相对 server/src。
 

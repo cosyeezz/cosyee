@@ -101,7 +101,7 @@ export const LOCKED_TOOLS_BY_ENGINE: Readonly<Record<string, readonly string[]>>
     'grep_search',
     'find_by_name',
   ],
-  pi: ['read', 'write', 'edit', 'bash', 'powershell', 'grep', 'find'],
+  pi: ['tool_search', 'read', 'write', 'edit', 'bash', 'powershell', 'grep', 'find'],
   codex: ['exec_command', 'write_stdin', 'apply_patch', 'web_search', 'view_image'],
 };
 

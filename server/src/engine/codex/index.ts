@@ -147,6 +147,23 @@ export class CodexEngine extends EngineCore implements MainEngine {
   private externalMcpServers = new Set<string>();
   private externalMcpDiscovered = false;
   private currentModel: string;
+  private readonly mcpExposure = new Map<string, 'deferred' | 'resident'>();
+  get toolExposure() { return { codexMcp: this.mcpExposure.get(this.currentModel) }; }
+
+  private async readToolModes() {
+    this.mcpExposure.clear();
+    try {
+      const file = path.join(this.extra.accountDir, 'models_cache.json');
+      const { models } = JSON.parse(await fs.promises.readFile(file, 'utf8'));
+      for (const model of models) {
+        if (typeof model?.slug !== 'string') continue;
+        if (model.tool_mode === 'code_mode_only' || model.supports_search_tool === true)
+          this.mcpExposure.set(model.slug, 'deferred');
+        else if (model.supports_search_tool === false && model.tool_mode === 'direct')
+          this.mcpExposure.set(model.slug, 'resident');
+      }
+    } catch { /* 无可用模型元数据时不显示分类 */ }
+  }
   private bridge?: ReturnType<typeof registerBridge>;
   private bridgeTools: string[] = [];
   private items = new Map<string, Json>();
@@ -387,7 +404,7 @@ export class CodexEngine extends EngineCore implements MainEngine {
     this.legacy = thread.historyMode === 'legacy';
     proc.setThread(thread.id, { busy: false, lastUsed: Date.now(), lastTotal: null,
       sink: (method, params) => this.receive(method, params as Json) });
-    await this.discoverExternalMcpTools(proc, thread.id);
+    await Promise.all([this.discoverExternalMcpTools(proc, thread.id), this.readToolModes()]);
     this.setBootTools(this.computeBootTools(this.currentModel));
     this.captureBootSnapshot();
     attached = true;

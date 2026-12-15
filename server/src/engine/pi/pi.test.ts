@@ -239,6 +239,9 @@ it('启动传入 --exclude-tools ls 与桥 bootProfile 排除可选桥工具，�
   const rpc = (type: string, params?: Json) => (engine as unknown as { rpc(t: string, p?: Json): Promise<Json> }).rpc(type, params);
   const stateTools = await rpc('test_state_tools');
   expect(stateTools.activeTools).toEqual(expect.arrayContaining(['read', 'bash', 'edit', 'write', 'Skill', 'ExitPlanMode', 'mcp__cosyee__delegate']));
+  expect(stateTools.activeTools).toContain('tool_search');
+  expect(stateTools.allTools).toContain('mcp__cosyee__delegate_agents');
+  expect(stateTools.activeTools).not.toContain('mcp__cosyee__delegate_agents');
   expect(stateTools.activeTools).not.toContain('ls');
   expect(stateTools.activeTools).not.toContain('EnterPlanMode');
   expect(stateTools.activeTools).not.toContain('grep');

@@ -449,7 +449,7 @@ export const ContextPanel = memo(function ContextPanel({
             </div>
           </Fold>
 
-          {/* 可展开：内置工具（头部大数字 + 占比条；按常驻 / 懒加载 / 未确定分组的芯片流；停用名单全局保存） */}
+          {/* 可展开：内置工具（头部大数字 + 占比条；按常驻 / 懒加载 / 无标签分组的芯片流；停用名单全局保存） */}
           <Fold
             title="工具"
             icon="tool-bash"
@@ -1537,11 +1537,10 @@ const TOOL_GROUP_META: Record<ToolLoadClass, { title: string; tip: string }> = {
   },
   deferred: {
     title: '懒加载',
-    tip: '平时只列名字，模型用 ToolSearch 加载后才放入完整定义；个数后面标出本会话已加载几个。',
+    tip: '模型通过 ToolSearch、工具搜索或按需调用访问。仅在引擎确认后显示已加载数量。',
   },
   unknown: {
-    title: '未确定',
-    tip: '本会话尚未观测到这些工具的加载方式，且不在 CLI 静态默认表中。',
+    title: '', tip: '',
   },
 };
 
@@ -1626,7 +1625,7 @@ function ToolGroupSection({
 
   return (
     <div className={`cz-ctx__tgrp${open ? ' is-open' : ''}`} data-tool-group={group.load}>
-      <button
+      {group.load !== 'unknown' && <button
         ref={tip.ref}
         type="button"
         className="cz-ctx__tgrp-head"
@@ -1654,7 +1653,7 @@ function ToolGroupSection({
           </>
         )}
         <Chevron open={open} size={11} />
-      </button>
+      </button>}
       {tip.node}
       <Reveal open={open} id={bodyId}>
         <div className="cz-ctx__tchips">

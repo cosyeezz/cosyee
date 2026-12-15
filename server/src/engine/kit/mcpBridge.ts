@@ -1,3 +1,4 @@
+import { eagerBridgeTool } from './catalog.js';
 import { vaultTools } from '../../vault/mcp.js';
 import type { RunnerInit } from '../../claude/runner.js';
 import { bareToolName } from './toolNames.js';
@@ -13,6 +14,7 @@ import { kitTools, type KitCardHost } from './tools.js';
 
 export interface EngineMcpOptions extends Omit<ConstructorParameters<typeof CosyeeMcp>[0], 'agents'> {
   gate?: (name: string, args: Json) => string | undefined;
+  exposureEngine?: 'agy' | 'pi';
   naming?: 'cc' | 'bare';
   /** 启动期工具列表快照（用于 tools/list）；缺省时在 registerEngineMcp 调用瞬间深拷贝 opts.profile() */
   bootProfile?: Pick<ToolProfile, 'disabledTools' | 'disabledAgents'>;
@@ -42,6 +44,7 @@ function cloneBridgeProfile(p: BridgeProfile): BridgeProfile {
 const tokens = new Map<string, {
   sessionId: string;
   delegates: string[];
+  exposureEngine?: EngineMcpOptions['exposureEngine'];
   naming: 'cc' | 'bare';
   gate?: EngineMcpOptions['gate'];
   bootProfile: BridgeProfile;
@@ -80,6 +83,7 @@ export function registerEngineMcp(sessionId: string, opts: EngineMcpOptions) {
     sessionId,
     delegates,
     gate: opts.gate,
+    exposureEngine: opts.exposureEngine,
     naming: opts.naming ?? 'cc',
     bootProfile: lockedBootProfile,
     profile: opts.profile,
@@ -129,7 +133,14 @@ export async function engineRpc(token: string, read: () => Promise<Json>) {
     const list = await handler.handle(msg);
     const tools = list.result.tools
       .filter((t: Json) => allowed(t.name, session.bootProfile.disabledTools))
-      .map((t: Json) => ({ ...t, name: session.naming === 'bare' || kitNames.has(t.name) ? t.name : prefix + t.name }));
+      .map((t: Json) => {
+        const name = session.naming === 'bare' || kitNames.has(t.name) ? t.name : prefix + t.name;
+        const eager = eagerBridgeTool(name);
+        if (session.exposureEngine === 'agy' && eager)
+          return { ...t, name, _meta: { ...t._meta, 'antigravity/alwaysLoad': true } };
+        if (session.exposureEngine === 'pi') return { ...t, name, exposure: eager ? 'direct' : 'deferred' };
+        return { ...t, name };
+      });
     return { status: 200, body: { jsonrpc: '2.0', id, result: { tools } } };
   }
 

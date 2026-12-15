@@ -74,9 +74,13 @@
 .cz-ctx__tool-stats b { color: inherit; font-weight: inherit; font-variant-numeric: tabular-nums; }
 .cz-ctx__thero + .cz-ctx__note--pending { margin-top: var(--sp-3); }
 
-/* 分组（常驻 / 懒加载 / 未确定）：一行小号标签，点击折叠该组 */
+/* 分组（常驻 / 懒加载）：一行小号标签，点击折叠该组 */
 .cz-ctx__tgroups { display: flex; flex-direction: column; gap: 14px; margin-top: 14px; }
 .cz-ctx__tgrp { display: flex; flex-direction: column; min-width: 0; }
+.cz-ctx__tgrp + .cz-ctx__tgrp[data-tool-group="unknown"] {
+  border-top: 1px solid color-mix(in srgb, var(--text-3) 24%, transparent);
+  padding-top: 12px;
+}
 .cz-ctx__tgrp-head {
   align-self: flex-start;
   display: inline-flex;

@@ -13,6 +13,7 @@ import { ToolProfiles } from '../toolProfiles.js';
 import { StateStore } from '../workspaces.js';
 import type { AgyEngine } from './agy/index.js';
 import type { CodexEngine } from './codex/index.js';
+import { engineToolLoad } from './kit/catalog.js';
 import { engineRpc } from './kit/mcpBridge.js';
 import type { PiEngine } from './pi/index.js';
 import { SessionEngines } from './sessionEngines.js';
@@ -508,5 +509,24 @@ describe('跨引擎无效重建与会话隔离 (T1-T10)', () => {
     expect(getShutdownCount(codex.sessionId)).toBe(0);
     expect(getRunner(codex.sessionId)).toBe(codex.runner);
     expect(codex.runner.alive).toBe(true);
+  });
+});
+
+describe('引擎加载策略', () => {
+  const aux = 'mcp__cosyee__delegate_agents';
+  it('Agy 区分常驻核心、按需桥和未收录工具', () => {
+    expect(engineToolLoad('agy', ['EnterPlanMode', aux, 'WebFetch'])).toEqual({
+      EnterPlanMode: { load: 'resident' }, [aux]: { load: 'deferred' }, WebFetch: { load: 'unknown' },
+    });
+  });
+  it('Pi 根据搜索入口和当前激活集区分加载、待发现和兼容回退', () => {
+    const classify = (active: string[]) => engineToolLoad('pi', [aux], { active })[aux];
+    expect(classify(['tool_search'])).toEqual({ load: 'deferred' });
+    expect(classify(['tool_search', aux])).toEqual({ load: 'deferred', loaded: true });
+    expect(classify(['read', aux])).toEqual({ load: 'resident' });
+  });
+  it('Codex 缺少模型策略时不继承 CC 静态表', () => {
+    expect(engineToolLoad('codex', ['Skill']).Skill?.load).toBe('unknown');
+    expect(engineToolLoad('codex', ['Skill'], { codexMcp: 'deferred' }).Skill).toEqual({ load: 'deferred' });
   });
 });

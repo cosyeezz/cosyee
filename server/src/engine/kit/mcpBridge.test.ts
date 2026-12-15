@@ -17,7 +17,7 @@ it('HTTP 桥握手、按会话动态过滤、调用转发和重签', async () =>
     ctx: () => ({ agents: { configDir: '', cwd: '', disabled: [] } } as unknown as DelegateCtx),
     profile: () => profile,
     host: { openCard: vi.fn(), enterPlanMode: vi.fn() },
-    immediate: true, intentTools: true,
+    exposureEngine: 'agy', immediate: true, intentTools: true,
   };
   const first = registerEngineMcp('test-session', opts);
   let second: typeof first | undefined;
@@ -44,6 +44,8 @@ it('HTTP 桥握手、按会话动态过滤、调用转发和重签', async () =>
     const list = async (): Promise<Json[]> => (await rpc('tools/list')).result.tools;
     const tools = await list();
     const name = 'mcp__cosyee__delegate';
+    expect(tools.find(t => t.name === name)?._meta?.['antigravity/alwaysLoad']).toBe(true);
+    expect(tools.find(t => t.name === 'mcp__cosyee__delegate_agents')?._meta?.['antigravity/alwaysLoad']).toBeUndefined();
     expect(tools.map((t) => t.name)).toEqual(expect.arrayContaining([name, 'AskUserQuestion', 'ExitPlanMode']));
     expect(tools.some((t) => t.name === 'Skill')).toBe(false);
     const description = (items: Json[]) => items.find((t) => t.name === name)!.inputSchema.properties.agent.description;

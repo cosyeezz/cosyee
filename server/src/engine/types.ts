@@ -134,6 +134,7 @@ export interface MainEngine {
   readonly startPeerPrompt: string | null;
   readonly liveDisabled: string[];
   readonly bootTools?: string[];
+  readonly toolExposure?: import('./kit/catalog.js').EngineExposure;
   readonly runningTools?: string[];
   readonly gateAlert?: string;
   liveApply(baseDeny: string[], profileId: string): Promise<void>;
