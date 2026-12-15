@@ -3349,12 +3349,14 @@ export function MainApp() {
           />
         ) : view?.loading ? null : view?.loadError ? (
           <div className="cz-app__hint">加载会话失败：{view.loadError}</div>
-        ) : shownTurns.length === 0 ? (
+        ) : shownTurns.length === 0 && !view?.compression ? (
           <div className="cz-app__hint">{!sel || isDraft(sel) ? '新会话：输入消息开始' : ''}</div>
         ) : (
           <ConversationView
             key={view?.id ?? 'none'}
             turns={turns}
+            compression={view?.compression}
+            waitingMessages={view?.queue.filter(q => q.held === 'compact').length}
             meta={meta}
             onReplyOpenChange={setSelectionReplyOpen}
             onReply={onReply}

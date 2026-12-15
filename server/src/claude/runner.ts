@@ -215,6 +215,7 @@ export interface RunnerInit {
   /** 本会话当前解析到的工具 / 子代理快照 id，每次启动时读取 */
   profileId?: () => string;
   /** 主会话动态压缩顾问（由 manager 按会话持有） */
+  compression?: import('./compressionHost.js').CompressionPort;
   advisor?: CompactAdvisor;
   /** 本会话上次已向模型通告的工具/子代理状态（由 manager 按会话持有，跨进程重建保留） */
   announced?: { get(): Announced | null; set(next: Announced): void };
@@ -640,6 +641,7 @@ export class Runner implements MainEngine {
     this.agentDefaults = init.agentDefaults;
     this.delegateJobs = init.delegateJobs;
     this.getProfileId = init.profileId;
+    this.compression = init.compression;
     this.advisor = init.advisor;
     this.announcedStore = init.announced;
     this.now = init.now ?? Date.now;
@@ -656,6 +658,7 @@ export class Runner implements MainEngine {
   }
 
   private readonly getProfileId?: () => string;
+  private readonly compression?: RunnerInit['compression'];
   private readonly advisor?: CompactAdvisor;
   private readonly announcedStore?: { get(): Announced | null; set(next: Announced): void };
   private readonly now: () => number;
@@ -2418,6 +2421,10 @@ export class Runner implements MainEngine {
     }
     const focus = typeof args?.focus === 'string' ? cleanCompactFocus(args.focus) : '';
     this.turnCompactRequested = true;
+    if (this.compression) {
+      this.checklistIssued = true;
+      return { content: [{ type: 'text', text: this.compression.request(focus) }] };
+    }
     this.advisor?.request(focus);
     if (!this.checklistIssued) {
       this.checklistIssued = true;
@@ -2446,7 +2453,7 @@ export class Runner implements MainEngine {
             this.preCompactBlocked = true;
             this.checklistIssued = true;
             const items = this.decisionStore ? this.decisionStore.list(this.sessionId) : [];
-            const note = `${precompactChecklist(items)}
+            const note = `${this.compression?.checklist() ?? precompactChecklist(items)}
 
 上下文已到压缩线，先执行清单，然后立刻调用 request_compaction 并结束本轮。`;
             this.preCompactNote = note;
@@ -2594,7 +2601,8 @@ export class Runner implements MainEngine {
     this.turnCompactRequested = false;
     this.turnCompactPipeline = false;
     this.checklistIssued = false;
-    this.advisor?.cancelRequest();
+    if (this.compression) this.compression.cancel();
+    else this.advisor?.cancelRequest();
     this.evolve?.monitor.cancelOpen({ sessionId: this.sessionId, scope: 'main' });
     // 卡在等用户回应的工具先拒掉，CLI 才能顺利走中断流程
     this.cancelAllIntents();
@@ -2672,7 +2680,8 @@ export class Runner implements MainEngine {
         this.turnInterrupted = true;
         this.turnCompactRequested = false;
         this.turnCompactPipeline = false;
-        this.advisor?.cancelRequest();
+        if (this.compression) this.compression.cancel();
+        else this.advisor?.cancelRequest();
         this.queueStore?.removeWhere(this.sessionId, (m) => m.state !== 'held' || m.heldReason !== 'restart');
         this.stdinQueued.clear();
         this.stdinWritten.clear();
@@ -2833,7 +2842,8 @@ export class Runner implements MainEngine {
         this._postCompactAssistant = true;
       }
       if (!msg.parent_tool_use_id && msg.message?.usage && typeof msg.message.usage === 'object') {
-        this.advisor?.observeAssistant(msg.message.usage as Json);
+        if (this.compression) this.compression.assistant(msg.message.usage as Json);
+        else this.advisor?.observeAssistant(msg.message.usage as Json);
       }
     } else if (msg.type === 'user') {
       this.recordToolResults(msg);
@@ -2848,7 +2858,7 @@ export class Runner implements MainEngine {
         this.checklistIssued = false;
         this.preCompactBlocked = false;
         this.clearPreCompactNote();
-        this.advisor?.observeCompact();
+        if (!this.compression) this.advisor?.observeCompact();
       } else if (msg.subtype === 'status' && !msg.parent_tool_use_id) {
         this.syncCliMode(msg.permissionMode);
       }

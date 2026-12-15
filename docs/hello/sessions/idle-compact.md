@@ -7,6 +7,9 @@ paths:
   - server/src/claude/manager.ts
   - server/src/claude/runner.ts
   - server/src/claude/compactAdvisor.ts
+  - server/src/claude/compressionHost.ts
+  - server/src/claude/compressionHost.test.ts
+  - web/src/ui/flow/CompressionStatus.tsx
   - server/src/compactFlow.test.ts
   - server/src/compactChecklistCost.test.ts
   - shared/src/idleCompact.ts
@@ -20,6 +23,9 @@ paths:
 # 闲置预压缩
 
 ## 概要
+- 主会话压缩由 CompressionHost 按会话管理。四种引擎经 CompressionPort 上报用量、请求、取消和压缩边界。Manager 负责消息暂存、空闲检查及实际投递，内置委派子代理另走自己的压缩机制。
+- 手动、工具、阈值、发送前和闲置入口共用清单和收尾。CC 保留 PreCompact，agy/codex 在安全轮末触发，pi 由原生决定自动压缩。未知缓存 TTL 不猜测过期时间，仍支持 resetPending。仅确认压缩边界后才允许模型请求自动续跑。
+- WS queue 快照附 compression，含触发来源、阶段、可用的用量或错误。会话重连随队列恢复，已有历史压缩分隔线时省略重复的完成提示。调试页 ?dev=compression。
 - 目的：主会话停下等用户回复超过 1 小时，提示缓存已失效，下一次请求要为整段上下文付无缓存费用。会话空闲到「最后一次模型响应后 50 分钟」时，宿主代发一条系统消息，让模型判断原任务是否还会继续；会继续就整理要点（必要时写文件）并调用 `request_compaction`，否则回复「无需压缩」。
 - 设置（全局，`state.json` 的 `idleCompact`）：`{ enabled, minTokens }`，默认开启、50000，阈值范围 10000–1000000。常量与 `sanitizeIdleCompact` 在 `shared/src/idleCompact.ts`；接口 `POST /api/idle-compact`（`server/src/http.ts`）→ `Manager.setIdleCompact`；随 `ContextUsage.idleCompact` 推送；面板行是 `ContextPanel.tsx` 的 `IdleCompactRow`，MainApp 的 `setIdleCompact` 乐观更新。
 - 调度（纯逻辑）：`server/src/claude/idleCompact.ts` 的 `IdleCompactWatch`，注入 now / setTimer，便于测试，活动计时在调度面板只读登记。触发时刻 = `advisor.lastAssistantAt + ttlMs - IDLE_LEAD_MS`（10 分钟），只在 `ttlMs === 1 小时` 时调度。

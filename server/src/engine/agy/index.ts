@@ -385,7 +385,8 @@ export class AgyEngine extends EngineCore implements MainEngine {
       this.emit({ type: 'rateLimit', text: turn.answer, ...reset });
       stopped = { kind: 'rate_limit', reason: quota, ...reset };
     } else if (error) stopped = { kind: 'fatal', reason: error };
-    if (turn.compact && !error && !turn.cancelled && turn.reason === 'end_turn') {
+    if (turn.compact && !error && !turn.cancelled && turn.gotResult && turn.reason === 'end_turn' &&
+        turn.answer.trim() && !turn.answer.trim().startsWith('⚠')) {
       this.emit({ type: 'compactEnd' });
       this.markCompacted();
       const decisions = this.opts.decisionStore?.list(this.sessionId);

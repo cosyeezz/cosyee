@@ -1,0 +1,83 @@
+import { describe, expect, it, vi } from 'vitest';
+import { CompactAdvisor } from './compactAdvisor.js';
+import { CompressionHost, type CompactFlow } from './compressionHost.js';
+
+const ok = { ok: true, compactedInTurn: false, interrupted: false, compactRequestedInTurn: false };
+const id = 'main';
+
+function setup(policy: 'native' | 'host') {
+  let time = 1000;
+  const now = () => time;
+  const advisor = new CompactAdvisor({ now, limits: () => ({ window: 200000, autoAt: null }) });
+  const publish = vi.fn();
+  const host = new CompressionHost({ advisor: () => advisor, now, decisions: () => [], publish });
+  host.advisors.set(id, advisor);
+  const port = host.connect(id, () => policy);
+  const flow: CompactFlow = {
+    origin: 'manual', stage: 'check', held: [], startedAt: time, cwd: '.', userFocus: 'user',
+    config: { model: 'sonnet', effort: 'medium' },
+  };
+  return { host, port, advisor, flow, advance: () => { time += 3600001; } };
+}
+
+describe.each(['claude', 'agy', 'pi', 'codex'])('%s 宿主压缩契约', engine => {
+  const policy = engine === 'agy' || engine === 'codex' ? 'host' : 'native';
+  it('手动整理只发一次清单，合并重点，断线可读取最新阶段', () => {
+    const { host, flow, port } = setup(policy);
+    host.show(id, 'manual', 'waiting');
+    expect(host.snapshot(id)?.phase).toBe('waiting');
+    host.dismiss(id, true);
+    expect(host.snapshot(id)).toBeUndefined();
+    host.begin(id, flow);
+    expect(host.checklist(id)).toContain('record_decision');
+    expect(port.request('model')).not.toContain('record_decision');
+    expect(host.endStage(id, flow, ok, true).command).toBe('/compact model user');
+    expect(host.snapshot(id)?.phase).toBe('compact');
+    port.boundary(50);
+    expect(host.snapshot(id)?.phase).toBe('restore');
+    expect(host.endStage(id, flow, { ...ok, compactedInTurn: true }, true).resume).toBe(false);
+    expect(host.snapshot(id)).toMatchObject({ phase: 'done', after: 50 });
+  });
+  it('主动请求失败无边界时不续跑，下周期恢复清单', () => {
+    const { host, flow, port } = setup(policy);
+    expect(port.request('first')).toContain('record_decision');
+    expect(port.request('second')).not.toContain('record_decision');
+    flow.origin = 'request';
+    flow.stage = 'compact';
+    host.begin(id, flow);
+    expect(host.endStage(id, flow, ok, true).resume).toBe(false);
+    expect(host.snapshot(id)?.phase).toBe('failed');
+    expect(port.request('retry')).toContain('record_decision');
+  });
+  it('达到阈值时不会在后台忙碌或原生压缩完成后重复执行', () => {
+    const { host, port, advisor } = setup(policy);
+    if (engine === 'claude') port.assistant({ input_tokens: 150000 });
+    else port.usage(150000, 200000);
+    const start = vi.fn();
+    expect(advisor.reminder()).toBeTruthy();
+    expect(host.startDue(id, () => false, start)).toBe(false);
+    expect(host.startDue(id, () => true, start)).toBe(policy === 'host');
+    port.boundary();
+    expect(host.startDue(id, () => true, start)).toBe(false);
+    expect(advisor.used).toBe(0);
+  });
+  it('发送前按重建状态或真实缓存期限判断', () => {
+    const { port, advisor, advance } = setup(policy);
+    port.usage(150000, 200000);
+    advance();
+    expect(advisor.shouldPreCompact(false)).toBe(false);
+    expect(advisor.shouldPreCompact(true)).toBe(true);
+    port.usage(150000, 200000, 3600000);
+    advance();
+    expect(advisor.shouldPreCompact(false)).toBe(true);
+  });
+  it('闲置压缩无续跑，清单轮原生抢先完成后不重复发命令', () => {
+    const { host, flow, port } = setup(policy);
+    flow.origin = 'idle';
+    host.begin(id, flow);
+    port.boundary();
+    expect(host.endStage(id, flow, { ...ok, compactedInTurn: true }, true)).toEqual({ command: null, resume: false });
+    host.forget(id);
+    expect(host.snapshot(id)).toBeUndefined();
+  });
+});

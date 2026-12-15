@@ -379,7 +379,7 @@ async function prepareCompact(mode: string) {
   return read(engine['store'].file);
 }
 
-it('request_compaction 经宿主触发原生压缩，仅一次边界和一次纪要注入', async () => {
+it('request_compaction 经宿主触发原生压缩，先注入重点再压缩，不额外起轮且仅一次边界和一次纪要注入', async () => {
   const before = await prepareCompact('ok');
   expect(await call('request_compaction', { focus: 'focus' })).toMatchObject({ isError: false });
   const focus = engine['options'].advisor!.takeRequest();
@@ -390,14 +390,20 @@ it('request_compaction 经宿主触发原生压缩，仅一次边界和一次纪
   expect(ended).toHaveBeenLastCalledWith(expect.objectContaining({ ok: true, compactedInTurn: true }));
   expect(await engine.request('get_context_usage')).toEqual({});
   expect(read(engine['store'].file).slice(before.length)).toMatchObject([{ subtype: 'compact_boundary' }]);
-  expect(read().at(-1)?.method).toBe('thread/compact/start');
+  const rpcsAfterCompact = read();
+  expect(rpcsAfterCompact.filter(r => r.method === 'turn/start')).toHaveLength(1);
+  const [injectFocus, compactStart] = rpcsAfterCompact.slice(-2);
+  expect(injectFocus.method).toBe('thread/inject_items');
+  expect(injectFocus.params.items[0].content[0].text).toContain('focus');
+  expect(compactStart.method).toBe('thread/compact/start');
   engine.send('after', config);
   await idle();
   engine.send('again', config);
   await idle();
   const notes = read().filter(r => r.method === 'thread/inject_items');
-  expect(notes).toHaveLength(1);
-  expect(notes[0].params.items[0].content[0].text).toContain('keep-me');
+  expect(notes).toHaveLength(2);
+  expect(notes[0].params.items[0].content[0].text).toContain('focus');
+  expect(notes[1].params.items[0].content[0].text).toContain('keep-me');
 });
 
 it.each(['failed', 'declined', 'error', 'turn-error', 'reject', 'interrupt', 'crash', 'timeout'])(

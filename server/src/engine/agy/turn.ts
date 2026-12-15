@@ -33,6 +33,7 @@ export class Turn {
   pending = 0;
   cancelled = false;
   error?: string;
+  gotResult = false;
   reason = 'end_turn';
   answer = '';
   held = '';
@@ -64,6 +65,7 @@ export class Turn {
   }
 
   result(result: Json) {
+    this.gotResult = true;
     this.reason = result.stopReason ?? 'end_turn';
     if (result.usage) {
       this.usage(result.usage);

@@ -49,8 +49,10 @@ export function registerBridge(engine: CodexEngine, init: RunnerInit, apiUrl: st
         return res.ok ? result(decisionText(res.count, args.all !== undefined)) : result(res.error, true);
       } },
       { def: REQUEST_COMPACTION_TOOL, call: async args => {
-        init.advisor?.request(typeof args?.focus === 'string' ? args.focus : '');
+        const focus = typeof args?.focus === 'string' ? args.focus : '';
         engine.requestCompaction();
+        if (init.compression) return result(init.compression.request(focus));
+        init.advisor?.request(focus);
         return result('Compaction requested.');
       } },
     ],

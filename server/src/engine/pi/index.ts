@@ -33,6 +33,7 @@ export interface PiExtra {
   sessionFile: string;
   onNativeId: (sessionFile: string) => void;
   summaryInstructions?: () => string;
+  onContext?: (used: number, window: number) => void;
   onUsage?: (points: CachePoint[]) => void;
 }
 
@@ -299,7 +300,9 @@ export class PiEngine extends EngineCore implements MainEngine {
   }
 
   private emit(event: EngineEvent) {
+    if (event.type === 'usage') this.extra.onContext?.(event.contextUsed, event.contextWindow);
     if (event.type === 'compactEnd') {
+      this.extra.onContext?.(0, this.usage.window() ?? 0);
       this.markCompacted();
       const decisions = this.options.decisionStore?.list(this.sessionId);
       if (decisions?.length) this.addPendingNote(renderDecisions(decisions));

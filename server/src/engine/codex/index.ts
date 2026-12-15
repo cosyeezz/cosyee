@@ -300,6 +300,20 @@ export class CodexEngine extends EngineCore implements MainEngine {
       this.usage = new CodexUsageAdapter({ threadId, model });
       this.watch(300_000);
       try {
+        const focus = text.trim().slice('/compact'.length).trim();
+        if (focus) {
+          await proc.request('thread/inject_items', { threadId, items: [{
+            type: 'message', role: 'developer',
+            content: [{ type: 'input_text', text: `本次上下文压缩请重点保留以下内容：\n${focus}` }],
+          }] });
+          if (this.events !== events) return;
+          if (this.compacting?.cancelled) {
+            events.push(N.error, { error: { message: 'Codex 压缩已中断' } });
+            this.clearTurn();
+            this.turnEnd(events.finish(true));
+            return;
+          }
+        }
         await proc.request('thread/compact/start', { threadId });
       } catch (error) {
         if (this.events !== events) return;
