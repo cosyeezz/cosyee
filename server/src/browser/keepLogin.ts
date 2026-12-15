@@ -42,6 +42,8 @@ const TAB_TIMEOUT_MS = 45_000;
 const TAB_DWELL_MS: [number, number] = [2_000, 4_000];
 const RISK_BACKOFF_HOURS = [6, 24, 72] as const;
 const TEXT_SNIPPET_LIMIT = 3_000;
+const MAX_PROFILE_NOTE_LEN = 80;
+const SITE_KEY_RE = /^(social|host):\S+$/;
 
 export const DEFAULT_LOGOUT_HOSTS: readonly string[] = [
   'accounts.google.com',
@@ -116,7 +118,7 @@ function normalizeGroups(input: unknown): KeepLoginGroup[] {
     ids.add(id);
     const sites: string[] = [];
     for (const key of Array.isArray(group.sites) ? group.sites : []) {
-      if (typeof key !== 'string' || !/^(social|host):\S+$/.test(key) || assigned.has(key)) continue;
+      if (typeof key !== 'string' || !SITE_KEY_RE.test(key) || assigned.has(key)) continue;
       sites.push(key);
       assigned.add(key);
       if (sites.length === 200) break;
@@ -125,6 +127,28 @@ function normalizeGroups(input: unknown): KeepLoginGroup[] {
   });
 }
 const socialId = (p: SocialPlatform, profile = 'default') => profile === 'default' ? 'social_' + p : 'social_' + profile + '_' + p;
+
+function siteKeyOf(item: Pick<KeepLoginItem, 'source' | 'platform' | 'expectHost'>): string {
+  return item.source === 'social' && item.platform ? 'social:' + item.platform : 'host:' + item.expectHost;
+}
+
+function normalizeProfileNotes(input: unknown): Record<string, Record<string, string>> {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return {};
+  const out: Record<string, Record<string, string>> = {};
+  for (const [key, rawByProfile] of Object.entries(input as Record<string, unknown>)) {
+    if (!SITE_KEY_RE.test(key) || !rawByProfile || typeof rawByProfile !== 'object' || Array.isArray(rawByProfile)) continue;
+    const byProfile: Record<string, string> = {};
+    for (const [rawProfile, rawNote] of Object.entries(rawByProfile as Record<string, unknown>)) {
+      const profile = rawProfile.trim();
+      if (!profile || typeof rawNote !== 'string') continue;
+      const note = rawNote.trim();
+      if (!note || note.length > MAX_PROFILE_NOTE_LEN) continue;
+      byProfile[profile] = note;
+    }
+    if (Object.keys(byProfile).length) out[key] = byProfile;
+  }
+  return out;
+}
 
 export interface KeepLoginOptions {
   /** 持久化文件路径（<dataHome>/browser/keep-login.json） */
@@ -323,6 +347,7 @@ async function defaultVisitTab(
 export class KeepLoginService {
   private readonly opts: KeepLoginOptions;
   private siteGroups?: KeepLoginGroup[];
+  private profileNotes: Record<string, Record<string, string>> = {};
   private items: StoredKeepLoginItem[] = [];
   private started = false;
   private loggingIn = false;
@@ -420,15 +445,17 @@ export class KeepLoginService {
   private load(): void {
     if (!fs.existsSync(this.opts.file)) {
       this.items = [];
+      this.profileNotes = {};
       return;
     }
     try {
       const raw = fs.readFileSync(this.opts.file, 'utf8');
-      const parsed = JSON.parse(raw) as { items?: unknown; groups?: unknown };
+      const parsed = JSON.parse(raw) as { items?: unknown; groups?: unknown; profileNotes?: unknown };
       if (parsed?.groups !== undefined) {
         try { this.siteGroups = normalizeGroups(parsed.groups); }
         catch (e) { console.warn('[keep-login] 忽略无效分组:', e); }
       }
+      this.profileNotes = parsed?.profileNotes !== undefined ? normalizeProfileNotes(parsed.profileNotes) : {};
       if (!Array.isArray(parsed?.items)) {
         this.items = [];
         return;
@@ -496,6 +523,7 @@ export class KeepLoginService {
     } catch (e) {
       console.warn('[keep-login] 读取 keep-login.json 失败，使用空列表:', e);
       this.items = [];
+      this.profileNotes = {};
     }
   }
 
@@ -503,7 +531,12 @@ export class KeepLoginService {
     const dir = path.dirname(this.opts.file);
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     const tmp = `${this.opts.file}.${process.pid}.${Date.now()}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify({ items: this.items, groups: this.siteGroups }, null, 2) + '\n', { mode: 0o600 });
+    const payload = {
+      items: this.items,
+      groups: this.siteGroups,
+      ...(Object.keys(this.profileNotes).length ? { profileNotes: this.profileNotes } : {}),
+    };
+    fs.writeFileSync(tmp, JSON.stringify(payload, null, 2) + '\n', { mode: 0o600 });
     fs.renameSync(tmp, this.opts.file);
   }
 
@@ -519,11 +552,17 @@ export class KeepLoginService {
     } catch { /* ignore */ }
   }
 
+  private toPublic(item: StoredKeepLoginItem): KeepLoginItem {
+    const pub = stripInternal(item);
+    const profileNote = this.profileNotes[siteKeyOf(item)]?.[item.profile];
+    return profileNote ? { ...pub, profileNote } : pub;
+  }
+
   list(profile?: string): KeepLoginItem[] {
     if (this.opts.socialSites) this.ensureSocial();
     const p = profile?.trim();
     const list = p ? this.items.filter((i) => i.profile === p) : this.items;
-    return list.map(stripInternal);
+    return list.map(i => this.toPublic(i));
   }
 
   groups(): KeepLoginGroup[] {
@@ -537,6 +576,60 @@ export class KeepLoginService {
     catch (e) { this.siteGroups = previous; throw e; }
     this.emitChanged();
     return this.siteGroups;
+  }
+
+  setProfileNote(id: string, rawNote: unknown): string | undefined {
+    if (this.opts.socialSites) this.ensureSocial();
+    const item = this.get(id);
+    if (typeof rawNote !== 'string') throw new HttpError(400, '备注必须是字符串');
+    const note = rawNote.trim();
+    if (note.length > MAX_PROFILE_NOTE_LEN) throw new HttpError(400, `备注最多 ${MAX_PROFILE_NOTE_LEN} 字`);
+    const key = siteKeyOf(item);
+    const previous = this.profileNotes;
+    const next: Record<string, Record<string, string>> = { ...previous };
+    const byProfile = { ...(previous[key] ?? {}) };
+    if (note) {
+      byProfile[item.profile] = note;
+      next[key] = byProfile;
+    } else {
+      delete byProfile[item.profile];
+      if (Object.keys(byProfile).length) next[key] = byProfile;
+      else delete next[key];
+    }
+    this.profileNotes = next;
+    try { this.save(); }
+    catch (e) { this.profileNotes = previous; throw e; }
+    this.emitChanged();
+    return note || undefined;
+  }
+
+  private pruneSiteProfileNote(target: Pick<KeepLoginItem, 'source' | 'platform' | 'expectHost' | 'profile'>): void {
+    const key = siteKeyOf(target);
+    if (this.items.some(i => i.profile === target.profile && siteKeyOf(i) === key)) return;
+    const byProfile = this.profileNotes[key];
+    if (!byProfile || !(target.profile in byProfile)) return;
+    const nextByProfile = { ...byProfile };
+    delete nextByProfile[target.profile];
+    const next = { ...this.profileNotes };
+    if (Object.keys(nextByProfile).length) next[key] = nextByProfile;
+    else delete next[key];
+    this.profileNotes = next;
+  }
+
+  private pruneProfileNotes(profileId: string): void {
+    let changed = false;
+    const next: Record<string, Record<string, string>> = {};
+    for (const [key, byProfile] of Object.entries(this.profileNotes)) {
+      if (!(profileId in byProfile)) {
+        next[key] = byProfile;
+        continue;
+      }
+      changed = true;
+      const rest = { ...byProfile };
+      delete rest[profileId];
+      if (Object.keys(rest).length) next[key] = rest;
+    }
+    if (changed) this.profileNotes = next;
   }
 
   upsert(input: KeepLoginInput): KeepLoginItem {
@@ -604,10 +697,13 @@ export class KeepLoginService {
     if (item.lastCheckAt !== undefined && (item.loginCookie !== existing?.loginCookie || existing?.intervalHours !== item.intervalHours)) {
       item.nextDueAt = this.next(item);
     }
+    if (existing && (existing.profile !== item.profile || siteKeyOf(existing) !== siteKeyOf(item))) {
+      this.pruneSiteProfileNote(existing);
+    }
     this.register(item, typeof input.enabled === 'boolean');
     this.save();
     this.emitChanged();
-    return stripInternal(item);
+    return this.toPublic(item);
   }
 
   private mergeDuplicate(item: StoredKeepLoginItem) {
@@ -625,8 +721,9 @@ export class KeepLoginService {
     if (this.items[idx]!.source === 'social') {
       throw new KeepLoginConflict('social_fixed', '社交站点固定显示，不需要时可以暂停');
     }
-    this.items.splice(idx, 1);
+    const [removed] = this.items.splice(idx, 1);
     if (this.started) this.engine.unregister(jobId(id));
+    this.pruneSiteProfileNote(removed!);
     this.save();
     this.emitChanged();
     return true;
@@ -689,6 +786,7 @@ export class KeepLoginService {
       this.items.splice(this.items.indexOf(item), 1);
       if (this.started) this.engine.unregister(jobId(item.id));
     }
+    this.pruneProfileNotes(profileId);
     this.save();
     this.emitChanged();
   }
@@ -820,7 +918,7 @@ export class KeepLoginService {
         this.markSocialLoggedOut(item, this.now());
       } else await this.runSingleCheck(item, session, true);
       this.reschedule(item);
-      return stripInternal(item);
+      return this.toPublic(item);
     });
   }
 
@@ -959,6 +1057,6 @@ export class KeepLoginService {
     }
     this.save();
     this.emitChanged();
-    if (notify) this.emitLoggedOut(stripInternal(item));
+    if (notify) this.emitLoggedOut(this.toPublic(item));
   }
 }

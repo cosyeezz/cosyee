@@ -1,3 +1,4 @@
+import { siteKey } from '../ui/login/loginFormat';
 import { LoginTab } from '../ui/login/LoginTab';
 import type { LoginClient } from '../ui/login/loginClient';
 // 登录态面板真实组件验收页（?dev=login-panel）
@@ -53,7 +54,7 @@ const SOCIAL: KeepLoginItem[] = [
 const ITEMS: KeepLoginItem[] = [
   ...SOCIAL,
   { ...SOCIAL[0]!, id: 'bili-work', profile: 'Work', lastResult: 'logged_out', socialLoggedIn: false },
-  { ...SOCIAL[0]!, id: 'bili-home', profile: 'home', enabled: false },
+  { ...SOCIAL[0]!, id: 'bili-home', profile: 'home', enabled: false, profileNote: '生活号' },
   { ...SOCIAL[1]!, id: 'douyin-work', profile: 'Work', enabled: false },
   base({
     id: 'g1',
@@ -227,6 +228,15 @@ export function makeClient(scene: Scene): LoginClient {
       const added = base({ id: `n${items.length}`, url: input.url, profile: input.profile ?? 'default', expectHost: host, siteLabel: host, account: input.account, alias: input.alias?.trim() || undefined, name: input.name || host });
       items = [...items, added];
       return added;
+    },
+    saveProfileNote: async (id, note) => {
+      const cur = items.find((i) => i.id === id);
+      if (!cur) return;
+      const key = siteKey(cur);
+      const nextNote = note.trim() || undefined;
+      items = items.map((i) => (siteKey(i) === key && i.profile === cur.profile
+        ? { ...i, profileNote: nextNote }
+        : i));
     },
     remove: async (id) => { items = items.filter((i) => i.id !== id); },
     check: async (id) => { await delay(600); return items.find((i) => i.id === id)!; },

@@ -29,6 +29,8 @@ export interface KeepLoginCredentialCandidate {
 export interface KeepLoginItem {
   /** 用户自定义显示名，同步不覆盖 */
   alias?: string;
+  /** 按站点 + 浏览器身份独立的备注（仅列表接口返回，不污染其他站点或全局身份名） */
+  profileNote?: string;
   account?: string;
   loginCookie?: string;
   vaultItemId?: string;

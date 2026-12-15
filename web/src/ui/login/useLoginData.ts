@@ -120,7 +120,7 @@ export function useLoginData(client: LoginClient, { gate: { locked, generation }
 
   return {
     items, visible, err, load, stamp, profiles, rows, siteGroups, saveGroups, rowOf, selected, setSelId, locate, revision, now,
-    renameProfile: browser.renameProfile, reloadProfiles: browser.reload,
+    reloadProfiles: browser.reload,
     browserProfiles: browser.profiles, profileLabel: browser.profileLabel, createProfile,
   };
 }

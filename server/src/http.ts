@@ -1646,7 +1646,13 @@ export function createHandler(deps: HttpDeps) {
       return sendJson(res, 200, await browser.openPin(profileOf(b), b.id));
     }
     // 登录态保持与自动续期（普通 session 路由，不暴露给 agent）
-    if (p === '/api/browser/keep-login' || p === '/api/browser/keep-login/delete' || p === '/api/browser/keep-login/check' || p === '/api/browser/keep-login/groups') {
+    if (
+      p === '/api/browser/keep-login'
+      || p === '/api/browser/keep-login/delete'
+      || p === '/api/browser/keep-login/check'
+      || p === '/api/browser/keep-login/groups'
+      || p === '/api/browser/keep-login/profile-note'
+    ) {
       assertVaultUnlocked(req, deps.vault);
     }
     const candidatesMatch = /^\/api\/browser\/keep-login\/([^/]+)\/credentials-candidates$/.exec(p);
@@ -1667,6 +1673,12 @@ export function createHandler(deps: HttpDeps) {
       if (!deps.keepLogin) throw new HttpError(404, '未找到');
       const groups = method === 'GET' ? deps.keepLogin.groups() : deps.keepLogin.setGroups((await readJson(req)).groups);
       return sendJson(res, 200, { groups });
+    }
+    if (method === 'PUT' && p === '/api/browser/keep-login/profile-note') {
+      if (!deps.keepLogin) throw new HttpError(404, '未找到');
+      const b = await readJson(req);
+      const profileNote = deps.keepLogin.setProfileNote(typeof b.id === 'string' ? b.id : '', b.note);
+      return sendJson(res, 200, { ok: true, ...(profileNote ? { profileNote } : {}) });
     }
     if (method === 'GET' && p === '/api/browser/keep-login') {
       if (!deps.keepLogin) throw new HttpError(404, '未找到');

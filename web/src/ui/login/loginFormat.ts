@@ -198,6 +198,53 @@ export function siteKey(item: KeepLoginItem): string {
   return isSocial(item) ? 'social:' + item.platform : 'host:' + item.expectHost;
 }
 
+/** 条目在对应浏览器身份下是否处于已登录态：社交看当前 socialLoggedIn，其余看最近检查正常且未过期（暂停不改变登录态） */
+function isProfileLoggedIn(item: KeepLoginItem, now: number): boolean {
+  if (isSocial(item)) return item.socialLoggedIn === true;
+  if (item.lastResult !== 'ok') return false;
+  const exp = expiresAt(item);
+  return exp == null || exp > now;
+}
+
+/** 同站点（跨账号）按浏览器身份去重：byProfile 含未登录，loggedIn 仅含已登录且默认身份在前 */
+export function siteProfiles(
+  item: KeepLoginItem,
+  items: readonly KeepLoginItem[],
+  now: number,
+): { loggedIn: KeepLoginItem[]; byProfile: Map<string, KeepLoginItem> } {
+  const targetSite = siteKey(item);
+  const targetAccount = (item.account ?? '').toLowerCase();
+  const byProfile = new Map<string, KeepLoginItem>();
+  const ranks = new Map<string, number>();
+
+  const consider = (cand: KeepLoginItem) => {
+    if (siteKey(cand) !== targetSite) return;
+    const rank = (isProfileLoggedIn(cand, now) ? 4 : 0)
+      + (cand.id === item.id ? 2 : 0)
+      + ((cand.account ?? '').toLowerCase() === targetAccount ? 1 : 0);
+    const prev = ranks.get(cand.profile);
+    if (prev === undefined || rank > prev) {
+      byProfile.set(cand.profile, cand);
+      ranks.set(cand.profile, rank);
+    }
+  };
+
+  let sawItem = false;
+  for (const cand of items) {
+    if (cand.id === item.id) sawItem = true;
+    consider(cand);
+  }
+  if (!sawItem) consider(item);
+
+  const loggedIn: KeepLoginItem[] = [];
+  for (const [profile, entry] of byProfile) {
+    if ((ranks.get(profile) ?? 0) < 4) continue;
+    if (profile === 'default') loggedIn.unshift(entry);
+    else loggedIn.push(entry);
+  }
+  return { loggedIn, byProfile };
+}
+
 export function urlLock(item: KeepLoginItem): string | null {
   if (isSocial(item)) return '社交站点的网址固定，用来识别登录状态';
   if (item.source === 'mail') return '网址跟随邮箱账号的网页登录地址，去『管理邮箱』改';

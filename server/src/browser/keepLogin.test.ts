@@ -1,8 +1,15 @@
 import fs from 'node:fs';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { BrowserDisplay, KeepLoginItem } from '@cosyee/shared';
+import { createHandler, type HttpDeps } from '../http.js';
+import { StateStore, Workspaces } from '../workspaces.js';
+import { MemoryVaultKeystore } from '../vault/keystore.js';
+import { VaultService } from '../vault/service.js';
+import { FakeVaultGitHub } from '../vault/testHelpers.js';
 import { ensureRestoreOnStartup } from './chrome.js';
 import {
   KeepLoginService,
@@ -537,6 +544,167 @@ describe('KeepLoginService', () => {
     expect(new KeepLoginService(opts).groups()).toEqual(saved);
     svc.setGroups([]);
     expect(new KeepLoginService(opts).groups()).toEqual([]);
+  });
+
+  it('按站点与身份独立保存备注，支持 trim、清空、80 字上限、失败回滚、清理与旧数据兼容', async () => {
+    const file = path.join(mkTmp(), 'kl.json');
+    const profiles = ['default', 'work'];
+    const onChanged = vi.fn();
+    const opts = { file, getSession: () => makeSession(), socialSites: true, listProfiles: () => profiles, onChanged };
+    const svc = new KeepLoginService(opts);
+    const a = svc.upsert({ url: 'https://mail.example.com/', profile: 'work', account: 'a@example.com' });
+    const b = svc.upsert({ url: 'https://mail.example.com/', profile: 'work', account: 'b@example.com' });
+    const otherSite = svc.upsert({ url: 'https://other.example.com/', profile: 'work', account: 'a@example.com' });
+    const defSite = svc.upsert({ url: 'https://mail.example.com/', profile: 'default', account: 'a@example.com' });
+    onChanged.mockClear();
+
+    expect(() => svc.setProfileNote('', 'x')).toThrowError(expect.objectContaining({ status: 400 }));
+    expect(() => svc.setProfileNote('missing', 'x')).toThrowError(expect.objectContaining({ status: 404 }));
+    for (const bad of [null, undefined, 123, {}, 'a'.repeat(81)]) {
+      expect(() => svc.setProfileNote(a.id, bad)).toThrowError(expect.objectContaining({ status: 400 }));
+    }
+    expect(onChanged).not.toHaveBeenCalled();
+
+    const maxNote = 'a'.repeat(80);
+    expect(svc.setProfileNote(a.id, `  ${maxNote}  `)).toBe(maxNote);
+    expect(svc.setProfileNote(a.id, '  工作邮箱身份  ')).toBe('工作邮箱身份');
+    expect(svc.setProfileNote('social_work_bilibili', ' B站小号 ')).toBe('B站小号');
+    expect(onChanged).toHaveBeenCalledTimes(3);
+
+    const view = await svc.listView();
+    expect(view.find(i => i.id === a.id)?.profileNote).toBe('工作邮箱身份');
+    expect(view.find(i => i.id === b.id)?.profileNote).toBe('工作邮箱身份');
+    expect(view.find(i => i.id === otherSite.id)?.profileNote).toBeUndefined();
+    expect(view.find(i => i.id === defSite.id)?.profileNote).toBeUndefined();
+    expect(view.find(i => i.id === 'social_work_bilibili')?.profileNote).toBe('B站小号');
+    expect(view.find(i => i.id === 'social_bilibili')?.profileNote).toBeUndefined();
+    expect(view.find(i => i.id === 'social_work_douyin')?.profileNote).toBeUndefined();
+
+    const reloaded = new KeepLoginService(opts);
+    expect(reloaded.list().find(i => i.id === a.id)?.profileNote).toBe('工作邮箱身份');
+    expect(reloaded.list().find(i => i.id === 'social_work_bilibili')?.profileNote).toBe('B站小号');
+
+    // 保存失败时回滚内存状态且不广播
+    onChanged.mockClear();
+    const writeSpy = vi.spyOn(fs, 'writeFileSync').mockImplementationOnce(() => { throw new Error('disk full'); });
+    expect(() => svc.setProfileNote(a.id, '新备注')).toThrow('disk full');
+    writeSpy.mockRestore();
+    expect(onChanged).not.toHaveBeenCalled();
+    expect(svc.list().find(i => i.id === a.id)?.profileNote).toBe('工作邮箱身份');
+
+    // 空白串清除备注并持久化
+    expect(svc.setProfileNote('social_work_bilibili', '   ')).toBeUndefined();
+    expect(svc.list().find(i => i.id === 'social_work_bilibili')?.profileNote).toBeUndefined();
+    expect(new KeepLoginService(opts).list().find(i => i.id === 'social_work_bilibili')?.profileNote).toBeUndefined();
+
+    // 删除同站点同身份的其中一个账号时保留备注，删掉最后一个后清理备注
+    svc.remove(a.id);
+    expect(svc.list().find(i => i.id === b.id)?.profileNote).toBe('工作邮箱身份');
+    svc.remove(b.id);
+    expect(JSON.parse(fs.readFileSync(file, 'utf8')).profileNotes).toBeUndefined();
+
+    // 删除身份时清理该身份的所有备注，保留其他身份备注
+    svc.setProfileNote(otherSite.id, '工作站');
+    svc.setProfileNote(defSite.id, '默认站');
+    profiles.pop();
+    svc.removeProfile('work');
+    expect(JSON.parse(fs.readFileSync(file, 'utf8')).profileNotes).toEqual({
+      'host:mail.example.com': { default: '默认站' },
+    });
+
+    // 兼容旧数据（无 profileNotes）以及忽略异常 profileNotes 项
+    const legacyFile = path.join(mkTmp(), 'legacy.json');
+    fs.writeFileSync(legacyFile, JSON.stringify({ items: [{ id: 'k1', url: 'https://example.com/' }] }));
+    expect(new KeepLoginService({ file: legacyFile, getSession: () => makeSession() }).list()[0]?.profileNote).toBeUndefined();
+
+    const dirtyFile = path.join(mkTmp(), 'dirty.json');
+    fs.writeFileSync(dirtyFile, JSON.stringify({
+      items: [{ id: 'k1', url: 'https://example.com/' }],
+      profileNotes: {
+        bad: { default: 'ignored' },
+        'host:example.com': { default: ' 保留 ', empty: '  ', long: 'x'.repeat(81), num: 123 },
+      },
+    }));
+    expect(new KeepLoginService({ file: dirtyFile, getSession: () => makeSession() }).list()[0]?.profileNote).toBe('保留');
+  });
+
+  it('HTTP /api/browser/keep-login/profile-note 受保险箱解锁和 session 路由保护', async () => {
+    const dir = mkTmp();
+    const store = new StateStore(path.join(dir, 'state.json'));
+    const gh = new FakeVaultGitHub();
+    const vault = new VaultService({
+      dir: () => path.join(dir, 'vault'),
+      keystore: new MemoryVaultKeystore(),
+      fetch: gh.fetch,
+      getToken: async () => 'fake-token',
+      autoDiscover: false,
+      debounceMs: 60_000,
+      intervalMs: 60 * 60 * 1000,
+      snapshotIntervalMs: 60 * 60 * 1000,
+    });
+    await vault.setupBegin();
+    await vault.setupConfirm(true);
+    const keepLogin = new KeepLoginService({ file: path.join(dir, 'kl.json'), getSession: () => makeSession() });
+    const item = keepLogin.upsert({ url: 'https://example.com/', profile: 'default' });
+    let port = 0;
+    const sessionToken = 'session-tok-kl';
+    const agentToken = 'agent-tok-kl';
+    const handler = createHandler({
+      port: () => port,
+      version: '0.0.0',
+      webDist: null,
+      workspaces: new Workspaces(store),
+      store,
+      sessions: {} as HttpDeps['sessions'],
+      manager: { runningCount: () => 0 } as unknown as HttpDeps['manager'],
+      account: { get: async () => null },
+      usage: { get: async () => null },
+      previews: {} as HttpDeps['previews'],
+      pins: {} as HttpDeps['pins'],
+      trash: {} as HttpDeps['trash'],
+      pricing: { table: () => ({ source: 'builtin', updatedAt: '', fetchedAt: 0, models: [] }) },
+      authToken: sessionToken,
+      agentToken,
+      browser: { allTabs: () => [] } as unknown as HttpDeps['browser'],
+      keepLogin,
+      vault,
+    } as HttpDeps);
+    const server = http.createServer(handler);
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    port = (server.address() as AddressInfo).port;
+    const call = async (method: string, reqPath: string, opts: { body?: unknown; headers?: Record<string, string>; agent?: boolean } = {}) => {
+      const res = await fetch(`http://127.0.0.1:${port}${reqPath}`, {
+        method,
+        headers: {
+          'x-cosyee-token': opts.agent ? agentToken : sessionToken,
+          ...(opts.body !== undefined ? { 'content-type': 'application/json' } : {}),
+          ...opts.headers,
+        },
+        body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+      });
+      return { status: res.status, json: await res.json().catch(() => null) };
+    };
+    try {
+      expect((await call('PUT', '/api/browser/keep-login/profile-note', { body: { id: item.id, note: '代理' }, agent: true })).status).toBe(403);
+      expect((await call('PUT', '/api/browser/keep-login/profile-note', { body: { id: item.id, note: ' 主号 ' } }))).toEqual({
+        status: 200,
+        json: { ok: true, profileNote: '主号' },
+      });
+      expect((await call('GET', '/api/browser/keep-login')).json.items[0].profileNote).toBe('主号');
+
+      await vault.setMaster('secret', { current: null });
+      expect((await call('PUT', '/api/browser/keep-login/profile-note', { body: { id: item.id, note: '锁定期间' } })).status).toBe(403);
+      const { token } = await vault.unlock('secret');
+      const headers = { 'x-cosyee-vault-unlock': token };
+      expect((await call('PUT', '/api/browser/keep-login/profile-note', { body: { id: item.id, note: '' }, headers }))).toEqual({
+        status: 200,
+        json: { ok: true },
+      });
+      expect((await call('GET', '/api/browser/keep-login', { headers })).json.items[0].profileNote).toBeUndefined();
+    } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()));
+      vault.dispose();
+    }
   });
 
   it('Vault 自动同步保留暂停和 OTP，重复快照不写入，解绑取消调度', () => {

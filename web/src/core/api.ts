@@ -929,6 +929,8 @@ export const api = {
   keepLoginGroups: () => req<{ groups: KeepLoginGroup[] }>('GET', '/api/browser/keep-login/groups'),
   keepLoginSaveGroups: (groups: KeepLoginGroup[]) =>
     req<{ groups: KeepLoginGroup[] }>('PUT', '/api/browser/keep-login/groups', { groups }),
+  keepLoginSaveProfileNote: (id: string, note: string) =>
+    req<{ ok: true; profileNote?: string }>('PUT', '/api/browser/keep-login/profile-note', { id, note }),
   keepLoginUpsert: (input: KeepLoginInput) => req<KeepLoginItem>('POST', '/api/browser/keep-login', input),
   keepLoginDelete: (id: string) => req<{ ok: true; removed: boolean }>('POST', '/api/browser/keep-login/delete', { id }),
   keepLoginCheck: (id: string) => req<KeepLoginItem>('POST', '/api/browser/keep-login/check', { id }),

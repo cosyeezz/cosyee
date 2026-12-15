@@ -28,7 +28,7 @@ export function LoginTab({ ctx, client = defaultClient, onOpenUrl = openInPanel 
         selected ? (
           <LoginDetail key={selected.id} item={selected} now={now} stamp={stamp} client={client}
             withUnlock={gate.withUnlock} load={load} onOpenUrl={onOpenUrl}
-            profiles={data.browserProfiles} profileLabel={data.profileLabel} renameProfile={data.renameProfile}
+            profiles={data.profiles} profileLabel={data.profileLabel}
             onCreateProfile={data.createProfile} onLocate={locate}
             row={data.rowOf(selected)} items={data.visible} siteGroups={data.siteGroups} saveGroups={data.saveGroups}
             onSelect={data.setSelId} />

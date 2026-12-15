@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { KeepLoginItem } from '@cosyee/shared';
-import { bucketRows, migrateSiteKey, moveSite, OTHER_GROUP, siteKey, urlLock, activeCookie, displayName, filterLogins, formatLeft, groupItems, groupKey, mergeGroups, lastInfo, leftText, leftTone, listSub, loginStatus, nextInfo, sortItems, summarize } from './loginFormat';
+import { bucketRows, migrateSiteKey, moveSite, OTHER_GROUP, siteKey, siteProfiles, urlLock, activeCookie, displayName, filterLogins, formatLeft, groupItems, groupKey, mergeGroups, lastInfo, leftText, leftTone, listSub, loginStatus, nextInfo, sortItems, summarize } from './loginFormat';
 
 const NOW = 1_800_000_000_000;
 const M = 60_000;
@@ -178,6 +178,79 @@ describe('loginFormat', () => {
       expect(listSub(it0, NOW, until)).toBe('站点冷却，30 分钟后恢复');
       expect(summarize([it0], NOW).risk).toBe(1);
       expect(loginStatus({ ...it0, cooldownUntil: NOW - M }, NOW).key).toBe('ok');
+    });
+  });
+
+  describe('siteProfiles', () => {
+    const soc = (platform: NonNullable<KeepLoginItem['platform']>, p: Partial<KeepLoginItem> = {}) =>
+      item({ id: 'social_' + platform, source: 'social', platform, expectHost: `${platform}.com`, name: platform, siteLabel: platform, ...p });
+
+    it('同 siteKey 跨账号按身份去重，忽略其他站点，默认身份在前', () => {
+      const workOther = item({ id: 'w-other', profile: 'work', account: 'bob', lastResult: 'ok' });
+      const workSame = item({ id: 'w-same', profile: 'work', account: 'alice', lastResult: 'ok' });
+      const defOther = item({ id: 'd-other', profile: 'default', account: 'bob', lastResult: 'ok' });
+      const cur = item({ id: 'd-cur', profile: 'default', account: 'ALICE', lastResult: 'ok' });
+      const homeOut = item({ id: 'h-out', profile: 'home', account: 'bob', lastResult: 'logged_out' });
+      const homeSameOut = item({ id: 'h-same', profile: 'home', account: 'alice', lastResult: 'logged_out' });
+      const otherSite = item({ id: 'other-site', profile: 'extra', expectHost: 'github.com', lastResult: 'ok' });
+
+      const res = siteProfiles(cur, [workOther, workSame, defOther, cur, homeOut, homeSameOut, otherSite], NOW);
+      expect(res.loggedIn.map((i) => i.id)).toEqual(['d-cur', 'w-same']);
+      expect(Array.from(res.byProfile.entries()).map(([k, v]) => [k, v.id])).toEqual([
+        ['work', 'w-same'],
+        ['default', 'd-cur'],
+        ['home', 'h-same'],
+      ]);
+      expect(res.byProfile.has('extra')).toBe(false);
+    });
+
+    it('同身份下已登录优先于未登录（即使未登录是当前条目）', () => {
+      const curOut = item({ id: 'cur', profile: 'default', account: 'alice', lastResult: 'logged_out' });
+      const otherOk = item({ id: 'other', profile: 'default', account: 'bob', lastResult: 'ok' });
+      const res = siteProfiles(curOut, [curOut, otherOk], NOW);
+      expect(res.byProfile.get('default')?.id).toBe('other');
+      expect(res.loggedIn.map((i) => i.id)).toEqual(['other']);
+    });
+
+    it('社交按当前 socialLoggedIn===true（优先于历史结果且可暂停），不混入同域名手动项', () => {
+      const cur = soc('bilibili', { id: 'b-def', profile: 'default', socialLoggedIn: true, lastResult: 'logged_out' });
+      const paused = soc('bilibili', { id: 'b-home', profile: 'home', enabled: false, socialLoggedIn: true, lastResult: 'risk', expiryKind: 'cookie', cookieExpiresAt: NOW - H });
+      const out = soc('bilibili', { id: 'b-work', profile: 'Work', socialLoggedIn: false, lastResult: 'ok' });
+      const unknown = soc('bilibili', { id: 'b-null', profile: 'guest', socialLoggedIn: null, lastResult: 'ok' });
+      const manualSameHost = item({ id: 'm-bili', profile: 'manual', expectHost: 'bilibili.com', lastResult: 'ok' });
+
+      const res = siteProfiles(cur, [paused, out, unknown, cur, manualSameHost], NOW);
+      expect(res.loggedIn.map((i) => i.id)).toEqual(['b-def', 'b-home']);
+      expect(Array.from(res.byProfile.keys())).toEqual(['home', 'Work', 'guest', 'default']);
+      expect(res.byProfile.has('manual')).toBe(false);
+    });
+
+    it('手动条目按 lastResult ok 且未过期（可暂停），未检查/过期/失败不计入 loggedIn', () => {
+      const okPaused = item({ id: 'paused', profile: 'default', enabled: false, lastResult: 'ok', expiryKind: 'cookie', cookieExpiresAt: NOW + H });
+      const okSession = item({ id: 'sess', profile: 'sess', lastResult: 'ok', expiryKind: 'session', cookieExpiresAt: NOW - H });
+      const expired = item({ id: 'exp', profile: 'exp', lastResult: 'ok', expiryKind: 'cookie', cookieExpiresAt: NOW });
+      const unchecked = item({ id: 'unchk', profile: 'unchk' });
+      const err = item({ id: 'err', profile: 'err', lastResult: 'error' });
+
+      const res = siteProfiles(okPaused, [okSession, expired, unchecked, err, okPaused], NOW);
+      expect(res.loggedIn.map((i) => i.id)).toEqual(['paused', 'sess']);
+      expect(res.byProfile.size).toBe(5);
+      expect(res.byProfile.get('exp')?.id).toBe('exp');
+      expect(res.byProfile.get('unchk')?.id).toBe('unchk');
+    });
+
+    it('items 为空或不含当前条目时仍纳入 item', () => {
+      const okItem = item({ id: 'solo-ok', profile: 'work', lastResult: 'ok' });
+      expect(siteProfiles(okItem, [], NOW)).toEqual({
+        loggedIn: [okItem],
+        byProfile: new Map([['work', okItem]]),
+      });
+
+      const uncheckedItem = item({ id: 'solo-unchk', profile: 'default' });
+      expect(siteProfiles(uncheckedItem, [], NOW)).toEqual({
+        loggedIn: [],
+        byProfile: new Map([['default', uncheckedItem]]),
+      });
     });
   });
 });

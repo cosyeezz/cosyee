@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useState, type KeyboardEvent } from 'react';
 import type { BrowserProfileStatus, KeepLoginCredentialCandidate, KeepLoginGroup, KeepLoginInput, KeepLoginItem, MailAccount, MailAccountInput, ScheduleRunRecord } from '@cosyee/shared';
-import { BrowserProfilePicker } from '../browser/useBrowserProfiles';
 import { Button, IconButton, Select, StatusDot, TextField } from '../kit';
 import { errText, type LoginClient } from './loginClient';
 import { GroupNameField, groupNameError, newGroupId, SiteTile } from './LoginList';
@@ -24,6 +23,7 @@ import {
   notLoggedIn,
   OTHER_GROUP,
   siteKey,
+  siteProfiles,
   urlLock,
 } from './loginFormat';
 
@@ -283,35 +283,42 @@ function History({ id, client, stamp }: { id: string; client: LoginClient; stamp
 }
 
 
-function ProfileName({ id, name, rename }: { id: string; name: string; rename?: (id: string, name: string) => Promise<void> }) {
+function ProfileNote({ name, note, save }: {
+  name: string;
+  note: string;
+  save: (note: string) => Promise<void>;
+}) {
   const [draft, setDraft] = useState<string | null>(null);
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
   const cancel = () => { setDraft(null); setError(''); };
-  if (draft === null || !rename) return (
-    <span className="cz-login-detail__host vh-login-name">
-      <span className="vh-ellip" title={name}>{name}</span>
-      {rename && <IconButton size="sm" aria-label="重命名身份" title="重命名身份" onClick={() => setDraft(name)}>
-        <Icon name="pencil" size={12} />
-      </IconButton>}
-    </span>
+  if (draft === null) return (
+    <Button className="cz-login-id__note" size="sm" variant="ghost" title={note || '添加备注'}
+      aria-label={`编辑 ${name} 的备注`} onClick={() => setDraft(note)}>
+      <span className="vh-ellip">{note || '添加备注'}</span>
+      <Icon name="pencil" size={12} />
+    </Button>
   );
   return (
-    <span className="vh-login-editor">
-      <TextField autoFocus size="sm" aria-label="身份名称" value={draft} readOnly={saving}
-        onChange={e => { setDraft(e.target.value); setError(''); }} onBlur={cancel}
+    <form className="cz-login-ids__new" onSubmit={e => {
+      e.preventDefault();
+      if (saving) return;
+      if (draft.trim() === note) return cancel();
+      setSaving(true);
+      void save(draft.trim()).then(cancel, e => setError(errText(e))).finally(() => setSaving(false));
+    }}>
+      <TextField autoFocus size="sm" aria-label={`${name} 的备注`} placeholder="本站备注" value={draft}
+        maxLength={80} readOnly={saving} onChange={e => { setDraft(e.target.value); setError(''); }}
         onKeyDown={e => {
-          if (e.nativeEvent.isComposing) return;
-          if (e.key !== 'Escape' && e.key !== 'Enter') return;
-          e.stopPropagation();
+          if (e.nativeEvent.isComposing || e.key !== 'Escape') return;
           e.preventDefault();
-          if (e.key === 'Escape') return cancel();
-          if (saving) return;
-          setSaving(true);
-          void rename(id, draft).then(cancel, e => setError(errText(e))).finally(() => setSaving(false));
+          e.stopPropagation();
+          if (!saving) cancel();
         }} />
-      {error && <span role="alert">{error}</span>}
-    </span>
+      <Button size="sm" variant="primary" type="submit" loading={saving} disabled={saving}>保存</Button>
+      <Button size="sm" variant="ghost" type="button" disabled={saving} onClick={cancel}>取消</Button>
+      {error && <span className="cz-login-title-edit__err" role="alert">{error}</span>}
+    </form>
   );
 }
 
@@ -403,28 +410,32 @@ function GroupSelect({ item, groups, saveGroups }: {
   );
 }
 
-// 所有身份都已有这条登录态时：直接新建一个身份去登录
-function NewProfileLogin({ suggested, busy, create, onCreated }: {
+function ProfileLogin({ options, suggested, busy, create, onLogin }: {
+  options: { value: string; label: string }[];
   suggested: string;
   busy: boolean;
-  create: (name: string) => Promise<BrowserProfileStatus>;
-  onCreated: (id: string) => void;
+  create?: (name: string) => Promise<BrowserProfileStatus>;
+  onLogin: (id: string) => void;
 }) {
   const [name, setName] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
-  if (name === null) {
+  if (name === null || !create) {
+    const prompt = '用其他 Profile 登录';
     return (
-      <Button size="sm" variant="ghost" disabled={busy} onClick={() => setName(suggested)}>
-        <Icon name="plus" size={13} />新建身份去登录
-      </Button>
+      <Select size="sm" aria-label={prompt} placeholder={prompt} value="" disabled={busy}
+        options={create ? [...options, { value: 'new', label: '新建 Profile' }] : options}
+        onValueChange={value => {
+          if (value === 'new') setName(suggested);
+          else onLogin(value.slice('profile:'.length));
+        }} />
     );
   }
   const submit = () => {
     if (saving || !name.trim()) return;
     setSaving(true);
     setError('');
-    void create(name.trim()).then(p => { setName(null); onCreated(p.id); }, e => setError(errText(e))).finally(() => setSaving(false));
+    void create(name.trim()).then(p => { setName(null); onLogin(p.id); }, e => setError(errText(e))).finally(() => setSaving(false));
   };
   return (
     <form className="cz-login-ids__new" onSubmit={e => { e.preventDefault(); submit(); }}>
@@ -437,72 +448,60 @@ function NewProfileLogin({ suggested, busy, create, onCreated }: {
   );
 }
 
-// ───── 浏览器身份卡片：同站点同账号在各身份下的登录情况 ─────
-function ProfilesCard({ item, row, now, profiles, profileLabel, renameProfile, onCreateProfile, onSelect, onOpenUrl, onLoginWith, busy }: {
+function ProfilesCard({ item, items, now, profiles, profileLabel, saveNote, onCreateProfile, onSelect, onOpenUrl, onLoginWith, busy }: {
   item: KeepLoginItem;
-  row: readonly KeepLoginItem[];
+  items: readonly KeepLoginItem[];
   now: number;
-  profiles: readonly BrowserProfileStatus[];
+  profiles: readonly string[];
   profileLabel?: (id?: string | null) => string;
-  renameProfile?: (id: string, name: string) => Promise<void>;
+  saveNote: (id: string, note: string) => Promise<void>;
   onCreateProfile?: (name: string) => Promise<BrowserProfileStatus>;
   onSelect?: (id: string) => void;
   onOpenUrl: (url: string, profile: string) => void;
-  onLoginWith: (profile: string) => void;
+  onLoginWith: (profile: string, existing?: KeepLoginItem) => void;
   busy: boolean;
 }) {
-  const list = row.length ? row : [item];
-  const used = new Set(list.map(i => i.profile));
-  const others = profiles.filter(p => !used.has(p.id));
+  const { loggedIn, byProfile } = siteProfiles(item, items, now);
+  const used = new Set(loggedIn.map(i => i.profile));
   const label = (id: string) => profileLabel?.(id) ?? id;
+  const options = profiles.filter(id => !used.has(id)).map(id => {
+    const note = byProfile.get(id)?.profileNote;
+    return { value: 'profile:' + id, label: note ? `${label(id)} · ${note}` : label(id) };
+  });
   const suggested = [item.siteLabel || shortHost(item.url).split('.')[0], '小号'].join('-');
   return (
     <div className="cz-login-ids">
-      <ul>
-        {list.map(it => {
+      {loggedIn.length > 0 && <ul>
+        {loggedIn.map(it => {
           const st = loginStatus(it, now);
           const cur = it.id === item.id;
-          const need = notLoggedIn(it);
+          const name = label(it.profile);
           const left = leftText(it, now);
           return (
             <li key={it.id} className={`cz-login-id${cur ? ' is-cur' : ''}`}>
               {!cur && onSelect && (
-                <button type="button" className="cz-login-id__hit" aria-label={`查看 ${label(it.profile)} 的登录态`} onClick={() => onSelect(it.id)} />
+                <button type="button" className="cz-login-id__hit" aria-label={`查看 ${name} 的登录态`} onClick={() => onSelect(it.id)} />
               )}
               <StatusDot tone={st.tone} />
-              <ProfileName key={it.profile} id={it.profile} name={label(it.profile)} rename={renameProfile} />
+              <span className="cz-login-id__name vh-ellip" title={name}>{name}</span>
+              <ProfileNote name={name} note={it.profileNote ?? ''} save={note => saveNote(it.id, note)} />
               <span className={`cz-login-id__st is-${st.tone}`}>{st.label}</span>
-              {left !== '—' && !need && <span className={`cz-login-id__left is-${leftTone(it, now)}`}>{left}</span>}
-              <Button size="sm" variant={need ? 'primary' : 'ghost'} className="cz-login-id__act"
-                title={need ? `用「${label(it.profile)}」在内置浏览器里登录` : `用「${label(it.profile)}」在内置浏览器里打开`}
-                onClick={() => onOpenUrl(it.url, it.profile)}>
-                {need ? '登录' : '打开'}
-              </Button>
+              {left !== '—' && <span className={`cz-login-id__left is-${leftTone(it, now)}`}>{left}</span>}
+              <Button size="sm" variant="ghost" className="cz-login-id__act"
+                title={`用「${name}」在内置浏览器里打开`} onClick={() => onOpenUrl(it.url, it.profile)}>打开</Button>
             </li>
           );
         })}
-      </ul>
+      </ul>}
       <div className="cz-login-ids__more">
-        {others.length > 0 ? (
-          <BrowserProfilePicker
-            key={list.length}
-            value=""
-            allowEmpty
-            emptyLabel="选一个身份去登录"
-            ariaLabel="用其他身份登录"
-            onChange={id => { if (id && !used.has(id)) onLoginWith(id); }}
-            profiles={others}
-            onCreateProfile={onCreateProfile}
-            disabled={busy}
-            suggestedName={suggested}
-          />
-        ) : onCreateProfile && <NewProfileLogin suggested={suggested} busy={busy} create={onCreateProfile} onCreated={onLoginWith} />}
+        <ProfileLogin options={options} suggested={suggested} busy={busy} create={onCreateProfile}
+          onLogin={id => onLoginWith(id, byProfile.get(id))} />
       </div>
     </div>
   );
 }
 
-export function LoginDetail({ item, now, stamp, client, withUnlock, load, onOpenUrl, profiles = [], profileLabel, renameProfile, onCreateProfile, onLocate,
+export function LoginDetail({ item, now, stamp, client, withUnlock, load, onOpenUrl, profiles = [], profileLabel, onCreateProfile, onLocate,
   row = [], items = [], siteGroups = [], saveGroups, onSelect }: {
   item: KeepLoginItem;
   now: number;
@@ -511,8 +510,7 @@ export function LoginDetail({ item, now, stamp, client, withUnlock, load, onOpen
   withUnlock: VaultGate['withUnlock'];
   load: () => void;
   onOpenUrl: (url: string, profile: string) => void;
-  profiles?: readonly BrowserProfileStatus[];
-  renameProfile?: (id: string, name: string) => Promise<void>;
+  profiles?: readonly string[];
   profileLabel?: (id?: string | null) => string;
   onCreateProfile?: (name: string) => Promise<BrowserProfileStatus>;
   onLocate?: (item: KeepLoginItem) => void;
@@ -595,8 +593,13 @@ export function LoginDetail({ item, now, stamp, client, withUnlock, load, onOpen
     load();
   };
 
-  // 用另一个身份登录：社交站点每个身份自动有一条，手动站点新建一条
-  const loginWith = (profile: string) => void act('id', async () => {
+  // 优先打开已有记录，避免重写另一账号的信息。
+  const loginWith = (profile: string, existing?: KeepLoginItem) => void act('id', async () => {
+    if (existing) {
+      onOpenUrl(existing.url, profile);
+      onLocate?.(existing);
+      return;
+    }
     if (isSocial(item)) {
       const list = await client.list();
       const hit = list.find(i => i.id === `social_${profile}_${item.platform}`)
@@ -724,7 +727,8 @@ export function LoginDetail({ item, now, stamp, client, withUnlock, load, onOpen
         </div>
 
         <h3 className="cz-login-detail__h">浏览器身份</h3>
-        <ProfilesCard item={item} row={sameRow} now={now} profiles={profiles} profileLabel={profileLabel} renameProfile={renameProfile}
+        <ProfilesCard item={item} items={items} now={now} profiles={profiles} profileLabel={profileLabel}
+          saveNote={async (id, note) => { await withUnlock(() => client.saveProfileNote(id, note)); load(); }}
           onCreateProfile={onCreateProfile} onSelect={onSelect} onOpenUrl={onOpenUrl} onLoginWith={loginWith} busy={busy === 'id'} />
 
         <h3 className="cz-login-detail__h">一键登录凭据</h3>
