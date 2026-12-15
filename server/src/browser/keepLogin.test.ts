@@ -362,8 +362,12 @@ describe('KeepLoginService', () => {
       await observe();
       expect(svc.get(id).lastResult).toBe('risk');
       page.startedAt = Date.now();
+      page.complete = false;
       await observe();
-      expect(read).toHaveBeenCalledTimes(3);
+      expect(svc.get(id).lastResult).toBe('risk');
+      page.complete = true;
+      await vi.advanceTimersByTimeAsync(4500);
+      expect(read).toHaveBeenCalledTimes(4);
       const saved = new KeepLoginService(opts).get(id);
       expect(saved.lastResult).toBe('ok');
       expect(saved.lastRefreshAt).toBe(start);

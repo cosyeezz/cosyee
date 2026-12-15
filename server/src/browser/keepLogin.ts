@@ -977,11 +977,17 @@ export class KeepLoginService {
       const key = profile + ':' + targetId;
       if (this.pendingPages.has(key) || !this.waitingItems(profile, origin).length) continue;
       // 同次导航可能多次通知标题、加载状态和页签列表变化。
-      const timer = setTimeout(() => {
+      const schedule = (delay: number, retry: boolean) => setTimeout(() => {
         void this.enqueue(() => this.recoverPage(profile, targetId, origin))
-          .catch(() => { /* 文档切换或标签已关闭时保留退避 */ })
-          .finally(() => this.pendingPages.delete(key));
-      }, 1500);
+          .then(loading => {
+            // DOMContentLoaded 可能晚于标题变化，且后续不一定还有标题事件。
+            if (loading && retry && this.started && this.pendingPages.get(key) === timer) {
+              this.pendingPages.set(key, schedule(4500, false));
+            } else this.pendingPages.delete(key);
+          })
+          .catch(() => this.pendingPages.delete(key));
+      }, delay);
+      const timer = schedule(1500, true);
       this.pendingPages.set(key, timer);
     }
   }
@@ -990,6 +996,7 @@ export class KeepLoginService {
     if (!this.started || !this.waitingItems(profile, origin).length) return;
     const session = this.opts.getSession(profile);
     const page = await session.loadedLoginPage?.(targetId);
+    if (page && !page.complete) return true;
     if (!page?.complete || !page.signedIn || !page.text.trim() || !page.status ||
         page.status < 200 || page.status >= 300 || new URL(page.finalUrl).origin !== origin) return;
     const raw = await session.cookies(true);

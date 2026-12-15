@@ -37,7 +37,8 @@ const pageExpression = String.raw`(() => {
   const guest = controls.some(el => /^(?:登录|登入|sign in|log in)$/i.test(label(el)) && visible(el));
   return { finalUrl: location.href, title: document.title, text: (document.body?.innerText || '').slice(0, 3000),
     status: nav?.responseStatus || null, startedAt: performance.timeOrigin,
-    complete: document.readyState === 'complete', signedIn: !!menu && !guest, account: menu ? label(menu).slice(0, 200) : '' };
+    complete: document.readyState === 'complete' || nav?.domContentLoadedEventEnd > 0,
+    signedIn: !!menu && !guest, account: menu ? label(menu).slice(0, 200) : '' };
 })()`;
 
 export async function settledPage(tab: BackgroundTab): Promise<PageCheckSnapshot> {
