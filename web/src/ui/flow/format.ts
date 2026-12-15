@@ -374,7 +374,7 @@ export function describeToolInput(step: Pick<ToolStep, 'name' | 'input'>): { lan
   const input = step.input;
   if (['Bash', 'PowerShell', 'Cmd'].includes(step.name) && input && typeof input === 'object') {
     const cmd = (input as Record<string, unknown>).command;
-    if (typeof cmd === 'string') return { lang: 'bash', text: cmd };
+    if (typeof cmd === 'string') return { lang: step.name.toLowerCase(), text: cmd };
   }
   if (typeof input === 'string') return { lang: 'text', text: input };
   if (input === undefined) return { lang: 'json', text: '' };

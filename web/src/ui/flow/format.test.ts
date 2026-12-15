@@ -415,8 +415,8 @@ describe('truncateText', () => {
 });
 
 describe('describeToolInput', () => {
-  it.each(['Bash', 'PowerShell', 'Cmd'])('%s 取 command，其余 JSON', (name) => {
-    expect(describeToolInput({ name, input: { command: 'ls -la' } })).toEqual({ lang: 'bash', text: 'ls -la' });
+  it.each([['Bash', 'bash'], ['PowerShell', 'powershell'], ['Cmd', 'cmd']])('%s 取 command，其余 JSON', (name, lang) => {
+    expect(describeToolInput({ name, input: { command: 'ls -la' } })).toEqual({ lang, text: 'ls -la' });
     expect(describeToolInput({ name: 'Read', input: { file_path: 'a.ts' } }).text).toBe('{\n  "file_path": "a.ts"\n}');
     expect(describeToolInput({ name: 'X', input: undefined }).text).toBe('');
   });
