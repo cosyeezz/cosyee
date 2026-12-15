@@ -191,7 +191,7 @@ export function buildAccountGroupPatch(
     };
     if (row.password.length > 0) {
       entry.password = row.password;
-    } else if (!hasStoredAccounts && idx === 0 && row.id === LEGACY_PRIMARY_ACCOUNT_ID && legacyHasPw) {
+    } else if (!hasStoredAccounts && row.id === LEGACY_PRIMARY_ACCOUNT_ID && legacyHasPw) {
       entry.inheritLegacyPassword = true;
     }
     const otpTrimmed = row.otp.trim();

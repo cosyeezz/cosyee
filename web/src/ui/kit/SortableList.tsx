@@ -37,6 +37,8 @@ export interface SortableListProps {
   defaultOpenIds?: readonly string[];
   /** 列表下方的内容（如「+ 添加」按钮） */
   footer?: ReactNode;
+  /** 禁用拖动和键盘重排 */
+  disabled?: boolean;
   className?: string;
 }
 
@@ -52,7 +54,7 @@ interface DragState {
 /** 按下后移动超过这么多像素才算开始拖（鼠标）；把手禁用了触屏滚动，触屏同样按这个阈值 */
 const DRAG_THRESHOLD = 4;
 
-export function SortableList({ items, label, onReorder, onRemove, defaultOpenIds, footer, className }: SortableListProps) {
+export function SortableList({ items, label, onReorder, onRemove, defaultOpenIds, footer, disabled, className }: SortableListProps) {
   const baseId = useId();
   const listRef = useRef<HTMLUListElement>(null);
   const [open, setOpen] = useState<ReadonlySet<string>>(() => new Set(defaultOpenIds ?? []));
@@ -103,7 +105,7 @@ export function SortableList({ items, label, onReorder, onRemove, defaultOpenIds
     });
 
   const onHandleDown = (e: ReactPointerEvent<HTMLButtonElement>, id: string) => {
-    if (e.button !== 0 || items.length < 2) return;
+    if (disabled || e.button !== 0 || items.length < 2) return;
     const list = listRef.current;
     if (!list) return;
     const els = Array.from(list.querySelectorAll<HTMLElement>(':scope > .ui-sortable__item'));
@@ -163,6 +165,7 @@ export function SortableList({ items, label, onReorder, onRemove, defaultOpenIds
   };
 
   const onHandleKey = (e: ReactKeyboardEvent<HTMLButtonElement>, index: number) => {
+    if (disabled) return;
     const to = e.key === 'ArrowUp' ? index - 1 : e.key === 'ArrowDown' ? index + 1 : -1;
     if (to < 0 || to >= items.length) return;
     e.preventDefault();
@@ -201,7 +204,7 @@ export function SortableList({ items, label, onReorder, onRemove, defaultOpenIds
                   data-sortable-handle={item.id}
                   aria-label={`拖动调整顺序：${label}第 ${i + 1} 项，共 ${items.length} 项（↑ ↓ 移动）`}
                   title="拖动调整顺序"
-                  disabled={items.length < 2}
+                  disabled={disabled || items.length < 2}
                   onPointerDown={(e) => onHandleDown(e, item.id)}
                   onKeyDown={(e) => onHandleKey(e, i)}
                 >

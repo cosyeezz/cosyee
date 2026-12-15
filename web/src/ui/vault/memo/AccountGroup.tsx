@@ -3,7 +3,7 @@ import type { VaultItemView } from '../../../core/vault/memoTypes';
 import { copySecretWithClear } from '../../../core/vault/memoStore';
 import { BrowserProfilePicker, useBrowserProfiles } from '../../browser/useBrowserProfiles';
 import { openInPanel } from '../../browser/links';
-import { Card, Button, DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem, IconButton, TextField } from '../../kit';
+import { Button, DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem, IconButton, SortableList, TextField } from '../../kit';
 import { Icon } from '../../icons/Icon';
 import { startAccountAuth } from '../../sidebar/authProfile';
 import { useAccountGroup, type AccountRow } from './useAccountGroup';
@@ -30,9 +30,28 @@ export function AccountGroup({ item, toast, used, options }: Props) {
   const [draft, edit] = useState<AccountRow>();
   const [authorizing, setAuthorizing] = useState('');
   const [remove, setRemove] = useState('');
+  const [pendingOrder, setPendingOrder] = useState<string[] | null>(null);
   const valid = (id: string) => browser.profiles.some(p => p.id === id);
   const close = () => { edit(undefined); setRemove(''); };
   const editing = !!draft || !!remove;
+  const rowsById = new Map(group.rows.map(r => [r.id, r]));
+  const orderedRows = pendingOrder && pendingOrder.length === group.rows.length
+    ? pendingOrder.map(id => rowsById.get(id)).filter((r): r is AccountRow => !!r)
+    : group.rows;
+  const displayRows = orderedRows.length === group.rows.length ? orderedRows : group.rows;
+  const reorder = async (ids: string[]) => {
+    if (editing || group.busy) return;
+    const next = ids.map(id => rowsById.get(id)).filter((r): r is AccountRow => !!r);
+    if (next.length !== group.rows.length) return;
+    setPendingOrder(ids);
+    try {
+      await group.save(next, group.url);
+    } catch {
+      toast('排序保存失败，请重试');
+    } finally {
+      setPendingOrder(null);
+    }
+  };
   const save = async () => {
     if (group.busy) return;
     const input = (draft?.url ?? '').trim();
@@ -114,33 +133,42 @@ export function AccountGroup({ item, toast, used, options }: Props) {
         <Button size="sm" variant="primary" onClick={() => void save()}>{remove ? '确认删除' : '保存'}</Button>
       </div>
     </fieldset>}
-    {group.rows.map(row => <Card key={row.id}>
-      <div className="cz-group-line">
-        <button type="button" className="cz-group-name" disabled={editing} title="复制账号" onClick={() => void copy(row,row.account,'账号')}>{row.alias || row.account || '补充账号'}</button>
-        <div className="cz-group-line">
-          <Button size="sm" disabled={editing} title={(row.url || group.url || '设置网站') + ' · ' + (row.profile ? browser.profileLabel(row.profile) : '未绑定')} onClick={() => open(row)}>网站</Button>
-          <Button size="sm" disabled={editing} onClick={() => void copy(row,'','密码','password')}>密码</Button>
-          <Button size="sm" disabled={editing} onClick={() => void copy(row,'','验证码','otp')}>验证码</Button>
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild><IconButton size="sm" disabled={editing} aria-label="条目操作"><Icon name="more" size={15} /></IconButton></DropdownMenuTrigger>
-            <DropdownMenuContent align="end">
-              <DropdownMenuItem onSelect={() => open(row,true)}>授权到 AI 账号</DropdownMenuItem>
-              <DropdownMenuItem onSelect={() => edit(row)}>编辑条目</DropdownMenuItem>
-              <DropdownMenuItem className="cz-vault-menu-danger" onSelect={() => setRemove(row.id)}>删除条目</DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
-        </div>
-      </div>
-      {authorizing === row.id && !editing && <div className="cz-group-line" role="group" aria-label="选择授权服务商">
-        {providers.map(([kind, label]) => <Button size="sm" key={kind} onClick={() => {
-          setAuthorizing('');
-          if (!valid(row.profile)) return toast('请重新选择浏览器身份');
-          startAccountAuth(row.profile, kind);
-        }}>{label}</Button>)}
-        <Button size="sm" variant="ghost" onClick={() => setAuthorizing('')}>取消</Button>
-      </div>}
-      {!!row.fields.length && <div className="cz-group-line">{row.fields.map((f,i) =>
-        <Button size="sm" key={i} onClick={() => void copy(row,f.value,f.key)}>{f.key}</Button>)}</div>}
-    </Card>)}
+    {displayRows.length > 0 && <SortableList
+      className="cz-group-list"
+      label="账号条目"
+      disabled={editing || group.busy}
+      onReorder={ids => void reorder(ids)}
+      items={displayRows.map(row => ({
+        id: row.id,
+        summary: <>
+          <div className="cz-group-line">
+            <button type="button" className="cz-group-name" disabled={editing} title="复制账号" onClick={() => void copy(row,row.account,'账号')}>{row.alias || row.account || '补充账号'}</button>
+            <div className="cz-group-line">
+              <Button size="sm" disabled={editing} title={(row.url || group.url || '设置网站') + ' · ' + (row.profile ? browser.profileLabel(row.profile) : '未绑定')} onClick={() => open(row)}>网站</Button>
+              <Button size="sm" disabled={editing} onClick={() => void copy(row,'','密码','password')}>密码</Button>
+              <Button size="sm" disabled={editing} onClick={() => void copy(row,'','验证码','otp')}>验证码</Button>
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild><IconButton size="sm" disabled={editing} aria-label="条目操作"><Icon name="more" size={15} /></IconButton></DropdownMenuTrigger>
+                <DropdownMenuContent align="end">
+                  <DropdownMenuItem onSelect={() => open(row,true)}>授权到 AI 账号</DropdownMenuItem>
+                  <DropdownMenuItem onSelect={() => edit(row)}>编辑条目</DropdownMenuItem>
+                  <DropdownMenuItem className="cz-vault-menu-danger" onSelect={() => setRemove(row.id)}>删除条目</DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
+            </div>
+          </div>
+          {authorizing === row.id && !editing && <div className="cz-group-line" role="group" aria-label="选择授权服务商">
+            {providers.map(([kind, label]) => <Button size="sm" key={kind} onClick={() => {
+              setAuthorizing('');
+              if (!valid(row.profile)) return toast('请重新选择浏览器身份');
+              startAccountAuth(row.profile, kind);
+            }}>{label}</Button>)}
+            <Button size="sm" variant="ghost" onClick={() => setAuthorizing('')}>取消</Button>
+          </div>}
+          {!!row.fields.length && <div className="cz-group-line">{row.fields.map((f,i) =>
+            <Button size="sm" key={i} onClick={() => void copy(row,f.value,f.key)}>{f.key}</Button>)}</div>}
+        </>,
+      }))}
+    />}
   </section>;
 }

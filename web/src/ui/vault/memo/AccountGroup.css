@@ -24,6 +24,21 @@
 .cz-group fieldset > .cz-group-line:last-child { justify-content: space-between; }
 .cz-group-edit-form { display: grid; gap: var(--sp-3); }
 .cz-group-edit-form label { display: grid; gap: var(--sp-1); font-size: var(--fs-xs); color: var(--text-2); }
+.cz-group-list .ui-sortable__list { gap: var(--sp-2); }
+.cz-group-list .ui-sortable__head {
+  padding: var(--sp-3);
+  gap: var(--sp-2);
+  align-items: center;
+}
+.cz-group-list .ui-sortable__summary {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--sp-2);
+  padding: 0;
+  white-space: normal;
+  overflow: visible;
+  font-size: var(--fs-md);
+}
 .cz-group fieldset label { display: grid; grid-template-columns: 6em minmax(0, 1fr); align-items: center; }
 .cz-group-name {
   flex: 1 1 12em;
