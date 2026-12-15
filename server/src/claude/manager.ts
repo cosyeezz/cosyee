@@ -854,7 +854,7 @@ export class Manager {
   /** permissions.deny 下发串行链：防止并发调用导致 apply_flag_settings 与 contextCache 乱序覆盖 */
   private denyChain: Promise<void> = Promise.resolve();
   /** 没有标题的会话：首条消息被接收后立即让 CLI 生成一个（每轮结束时再兜底重试） */
-  private readonly autoTitle: AutoTitle;
+  private readonly autoTitle?: AutoTitle;
 
   private readonly delegateRecord: DelegateRecorder | undefined;
   private readonly delegateBackends: Partial<Record<DelegateBackendId | 'remote', DelegateBackend>> | undefined;
@@ -993,7 +993,7 @@ export class Manager {
     this.ledgerWindows = opts.ledgerWindows;
     this.translationStore = opts.translations ?? (opts.dots?.stateDir ? new TranslationStore(opts.dots.stateDir) : undefined);
     this.switchLog = opts.switchLog ?? (opts.dots?.stateDir ? new AccountSwitchLog(opts.dots.stateDir) : undefined);
-    this.autoTitle = new AutoTitle({
+    if (this.sessions?.titles) this.autoTitle = new AutoTitle({
       isEnabled: opts.autoTitle?.isEnabled ?? (() => false),
       store: this.sessions.titles,
       visible: id => this.sessions.titleVisible(id),
@@ -1018,7 +1018,7 @@ export class Manager {
         setTimeout(() => this.changed(cwd), 800).unref();
       },
     });
-    if (opts.autoTitle) this.autoTitle.start();
+    if (opts.autoTitle) this.autoTitle?.start();
     if (this.stops) {
       this.unsubStops = this.stops.onChange((id, info) => {
         this.emit(id, { t: 'stop', sessionId: id, info });
@@ -2616,7 +2616,7 @@ export class Manager {
         if (created && !r.alive) this.runners.delete(id);
         throw e;
       }
-      if (!opts.origin && !opts.source && this.sessions.titles) {
+      if (!opts.origin && !opts.source && this.autoTitle) {
         try {
           if (opts.isNew || this.drafts.has(id)) this.autoTitle.first(id, cwd, text);
           else if (this.sessions.titles.lookup(id, cwd) === undefined) {
@@ -5623,6 +5623,7 @@ export class Manager {
     if (!t) throw new HttpError(400, '标题不能为空');
     if (t.length > TITLE_MAX_INPUT) throw new HttpError(400, '标题过长');
     if (!this.runners.has(id) && !await this.sessions.locate(id, cwd)) throw new HttpError(404, '会话不存在');
+    if (!this.autoTitle) throw new HttpError(503, '会话标题存储不可用');
     await this.autoTitle.manual(id, cwd, t);
   }
 
@@ -6369,7 +6370,7 @@ export class Manager {
   async shutdown(timeoutMs = 4000): Promise<void> {
     // 静默中止所有委派任务（保留磁盘上的 running 状态，下次启动时据此报告中断）
     this.shuttingDown = true;
-    this.autoTitle.stop();
+    this.autoTitle?.stop();
     if (this.retryPollRegistered) {
       scheduler.unregister('claude.retryPoll');
       this.retryPollRegistered = false;
