@@ -65,3 +65,36 @@ it('按别名显示、复制真实内容，并按条目选择网址与身份', a
     el.remove();
   }
 });
+
+it('按条目网址、账号、身份区分登录态，不借用分组下其他身份的结果', async () => {
+  const el = document.createElement('div');
+  const root = createRoot(el);
+  const base = { enabled: true, expectHost: 'example.org', vaultItemId: 'group', lastResult: 'logged_out' };
+  const render = (items: unknown[]) => act(async () => root.render(
+    <AccountGroup item={{ id: 'group' } as VaultItemView} toast={vi.fn()} used={vi.fn()}
+      keepLoginItems={items as import('@cosyee/shared').KeepLoginItem[]} />));
+  const labels = () => Array.from(el.querySelectorAll('.cz-group-status'), node => node.textContent);
+  try {
+    const a = { ...base, profile: 'p1', account: 'A@example.org' };
+    const b = { ...base, profile: 'p2', expectHost: 'other.example.org', lastResult: 'ok' };
+    await render([b, a]);
+    expect(labels()).toEqual(['需登录 · p1', '正常 · p2']);
+    await render([a, a, { ...b, account: 'someone' }]);
+    expect(labels()).toEqual(['未确认 · p1', '未确认 · p2']);
+    await render([{ ...a, lastResult: 'ok', expiryKind: 'cookie', cookieExpiresAt: Date.now() - 5000 }]);
+    expect(labels()[0]).toContain('已过期');
+    const row = m.rows[0];
+    const old = { ...row };
+    try {
+      row.profile = '';
+      const open = async () => act(async () => Array.from(el.querySelectorAll('button')).find(b => b.textContent === '网站')!.click());
+      await open();
+      expect(el.querySelectorAll('[role=alert]')).toHaveLength(1);
+      expect(el.querySelector('[role=alert]')?.textContent).toBe('请选择浏览器身份');
+      await act(async () => Array.from(el.querySelectorAll('button')).find(b => b.textContent === '取消')!.click());
+      row.url = 'https://';
+      await open();
+      expect(el.querySelectorAll('[role=alert]')).toHaveLength(2);
+    } finally { Object.assign(row, old); }
+  } finally { await act(async () => root.unmount()); }
+});

@@ -119,3 +119,26 @@ it('useMemoTab 等待加载、按 seq 定位，忽略错误类型并在上锁后
   expect(data.selected).toBeNull();
   expect(data.settings).toBeNull();
 });
+
+it('账号分组调整顺序后重开仍按手动顺序，置顶保持在前', async () => {
+  await mount();
+  try {
+    const ids = () => rows().map(row => row.dataset.id);
+    const before = ids();
+    const handles = document.querySelectorAll<HTMLButtonElement>('.vh-group-order [data-sortable-handle]');
+    const moveDown = (i: number) => act(async () => {
+      handles[i].dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+    });
+    await moveDown(0);
+    expect(ids()).toEqual(before);
+    await moveDown(1);
+    const next = [before[0], before[2], before[1], ...before.slice(3)];
+    expect(ids()).toEqual(next);
+    act(() => root?.unmount());
+    await mount();
+    expect(ids()).toEqual(next);
+  } finally {
+    localStorage.removeItem('vault-account.manual');
+    localStorage.removeItem('vault-account.order');
+  }
+});

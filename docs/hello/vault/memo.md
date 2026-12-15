@@ -25,6 +25,7 @@ paths:
 # 隐私备忘录（面板、整理、会话卡片）
 
 ## 概要
+- 账号分组列表可在未筛选时按同一置顶状态拖动，手动顺序保存在本机，常用和最近修改可切回。自动进入编辑时提示缺失项，网址优先条目再继承分组。
 - 账号条目中密码和动态码密钥独立切换当前输入值的可见性，结束编辑恢复隐藏。已保存但未回填的内容仍显示占位提示。
 
 - **动态码** 由 `TwoFactorTab` 接入 VaultHub 的 otp 标签。点行复制，行尾箭头打开详情。按 seq 等数据加载后定位 itemId，切到所在分组并同步面包屑。保留嵌套拖放、多标签交集与串行乐观更新。标签实例向 `useTwoFaStore` 注入 gate.withUnlock，锁屏或 generation 变化时卸载，旧请求结果失效，已确认的删除可在解锁后按 id 和版本重试。后台读码不走标签解锁。
@@ -32,7 +33,7 @@ paths:
 备忘录就是保险箱条目（`login` / `note` 类型，备忘正文在 `f.note`），不另建表。两种录入：会话里 AI 调延迟加载 MCP 工具；手动录入可交给一次性「整理模型」，不进会话记录。🔒 字段模型不读不写，只由程序展示和写入。
 
 - **账号与备忘** 由 `MemoTab` 接入 VaultHub。旧预览页 vault-memo、twofa、login-panel、mail 直接挂载 VaultHub，通过 useVaultPreview 复用 vault-hub-live 的解锁拦截和其他标签的模拟数据。`useMemoTab` 按 seq 等列表加载后定位 itemId，账号取 login 排除 otp，备忘取 note。左栏 MemoList 本地搜索防抖 220ms，AI 搜索回车提交。右栏 MemoDetail 按条目 id 重建，编辑用打开时的 expectedRev，新建与设置由外壳按钮切换。锁定时停止订阅并清空内容，主密码变更后刷新 gate。
-- **同站多账号浏览器身份隔离**：内置 `login` 类型包含非敏感参数 `login.profile`。`MemoEditForm` 对 `login.profile` 渲染 `BrowserProfilePicker`（复用 kit `Select` + `Button` + `TextField`，支持选择已有身份或就地新建），并在检测到同一规范化域名已有其他账号占用所选身份时给出冲突提示与「一键新建专属身份」按钮。`MemoRow` 副标题附加已绑定身份名；`MemoDetailBody` 固定按 `username / password / url / profile` 顺序展示，接入 `useBrowserProfiles` 与 `keepLoginList` 实时展示登录态状态圆点，顶部提供按绑定身份「打开网站」（`openInBrowserPanel(e, url, profile)`）与「一键登录」（未建登录态时自动按绑定身份 upsert 再触发登录）。
+- **同站多账号浏览器身份隔离**：内置 `login` 类型包含非敏感参数 `login.profile`。`MemoEditForm` 对 `login.profile` 渲染 `BrowserProfilePicker`（复用 kit `Select` + `Button` + `TextField`，支持选择已有身份或就地新建），并在检测到同一规范化域名已有其他账号占用所选身份时给出冲突提示与「一键新建专属身份」按钮。登录态只在账号条目下显示，按有效身份、网址主机和账号匹配，排除其他分组已绑定记录。无账号的记录要求同站同身份无歧义。无法确认时显示未确认；不自动新增后台检查。
 - **新建与整理**（`MemoComposer.tsx` → `MemoEditForm.tsx` draft）：原文先在服务端按关键词把密码换成 `⟦秘密N⟧`（对照表按 draftId 存内存 10 分钟），模型只见占位符；预览里槽位显示「已在本地识别」，确认后 `commitDraft` 由服务端还原明文写入 `secrets` / 敏感自定义字段。拍照整理固定走 Pi，原图另存加密附件（`u.photo`，≤8 MiB）。
 - **模型配置**（`VaultSettingsView.tsx`）：整理、搜索各一组 enabled + route，照邮件；文字整理和搜索的 route 为 null 时自动选 Haiku。拍照独立使用 `organize.imageRoute`，为 null 时优先选默认 Pi 账号及其默认模型，再按可用账号顺序选择。Pi 模型列表没有图片能力字段，只能保证走 Pi 路线。共享选择器 `ModelRoutePicker` / `useRouteModelSources`（MailSettings 也用它）。
 - **主密码解锁**：令牌只存页面内存（`web/src/core/vault/unlockToken.ts`）。`api.ts` 对 /api 下的 2fa、vault、mail、browser/keep-login 路径（含根路径与查询串）自动带 `x-cosyee-vault-unlock`。锁定时保险箱、邮件和登录态查看接口返回 403 vault_locked。邮件附件通过 `api.mailAttachment` 携带同一请求头读取 Blob。收到锁定错误后清除对应令牌并通知锁屏，卡片仍用 UnlockDialog。

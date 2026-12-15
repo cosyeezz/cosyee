@@ -14,6 +14,8 @@ import { memoTab, type HubTarget } from '../hub/types';
 export type MainView = 'detail' | 'edit' | 'compose' | 'settings';
 
 export const SORT_KEY = 'vault-memo.sort';
+const ORDER_KEY = 'vault-account.order';
+const MANUAL_KEY = 'vault-account.manual';
 const SEARCH_DEBOUNCE_MS = 220;
 
 export function useMemoTab({ active, type: memoType, client, target, gate, onToast: showToast, consumeTarget, initialView = 'detail' }: {
@@ -142,9 +144,47 @@ export function useMemoTab({ active, type: memoType, client, target, gate, onToa
     () => (activeTag ? base.filter((it) => it.tags.includes(activeTag)) : base),
     [base, activeTag],
   );
-  const shown = useFrozenOrder(
+  const automatic = useFrozenOrder(
     filtered, sort, JSON.stringify([enabled, memoType, activeTag, store.resultKey]), aiSearch && !!query.trim(),
   );
+
+  const [order, setOrder] = useState<string[]>(() => {
+    try {
+      const ids = JSON.parse(localStorage.getItem(ORDER_KEY) ?? '[]');
+      if (Array.isArray(ids) && ids.every(id => typeof id === 'string')) return ids;
+    } catch { /* 本机未保存顺序 */ }
+    return [];
+  });
+  const [manual, setManual] = useState(() => {
+    try { return localStorage.getItem(MANUAL_KEY) === '1'; } catch { return false; }
+  });
+  const manualSort = memoType === 'login' && manual;
+  const shown = useMemo(() => {
+    if (!manualSort || (aiSearch && query.trim())) return automatic;
+    const ranks = new Map(order.map((id, i) => [id, i]));
+    return [...automatic].sort((a, b) =>
+      Number(!!itemPinnedAt(b)) - Number(!!itemPinnedAt(a)) ||
+      (ranks.get(a.id) ?? -1) - (ranks.get(b.id) ?? -1));
+  }, [automatic, manualSort, order, aiSearch, query]);
+  const chooseSort = (mode: MemoSortMode | 'manual') => {
+    if (memoType === 'login') setManual(mode === 'manual');
+    if (mode !== 'manual') setSort(mode);
+    try {
+      if (memoType === 'login') localStorage.setItem(MANUAL_KEY, mode === 'manual' ? '1' : '0');
+      if (mode !== 'manual') localStorage.setItem(SORT_KEY, mode);
+    } catch { /* 保留本次选择 */ }
+  };
+  const reorderGroups = (ids: string[]) => {
+    const pinned = new Set(shown.filter(itemPinnedAt).map(it => it.id));
+    if (ids.some((id, i) => pinned.has(id) !== (i < pinned.size))) {
+      showToast('置顶分组始终排在前面，请先取消置顶');
+      return;
+    }
+    setOrder(ids);
+    chooseSort('manual');
+    try { localStorage.setItem(ORDER_KEY, JSON.stringify(ids)); }
+    catch { showToast('顺序仅在本次打开时有效'); }
+  };
 
   const togglePin = async (item: VaultItemView) => {
     const pinned = itemPinnedAt(item) !== null;
@@ -243,7 +283,7 @@ export function useMemoTab({ active, type: memoType, client, target, gate, onToa
     }
   };
 
-  return { store, client, memoType, sort, setSort, view, setView, types, settings, setSettings, input, setInput,
+  return { store, client, memoType, sort, setSort, manualSort, chooseSort, reorderGroups, view, setView, types, settings, setSettings, input, setInput,
     editing, activeTag, setActiveTag, confirmDelete, setConfirmDelete, saving, formError, withUnlock, showToast,
     patchItemUi, allTags, shown, base, selected, togglePin, openItem, editItem, saveEdit, doDelete, record,
     browserProfiles: browser.profiles, profileLabel: browser.profileLabel, createProfile: browser.createProfile,

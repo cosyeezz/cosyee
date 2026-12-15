@@ -1,7 +1,7 @@
 import { useVaultStatus } from '../../../core/vault/store';
-import { Button, Chip, SegmentedControl, TextField } from '../../kit';
+import { Button, Chip, SegmentedControl, SortableList, TextField } from '../../kit';
 import { Icon } from '../../icons/Icon';
-import { SORT_KEY, type MemoData } from './useMemoTab';
+import type { MemoData } from './useMemoTab';
 import { MemoRow } from './MemoRow';
 
 const SORTS = [
@@ -23,11 +23,27 @@ export function MemoList({ data, closeDrawer, onEnterSubView }: {
   const status = useVaultStatus();
   const sync = status?.syncing ? '同步中…' : status?.lastError ? '同步失败' :
     status?.state === 'enabled' && status.lastSyncAt ? '已同步' : '';
-  const { store, client, memoType, settings, input, setInput, activeTag, setActiveTag, allTags, sort, setSort,
+  const { store, client, memoType, settings, input, setInput, activeTag, setActiveTag, allTags, sort, manualSort, chooseSort, reorderGroups,
     shown, selected, openItem, editItem, showToast, record, togglePin, withUnlock, setView } = data;
   const { aiSearch, setAiSearch, query, setQuery, error, loading, fallback } = store;
   const searchEnabled = settings?.ai.search.enabled ?? true;
   const emptyCopy = EMPTY_COPY[memoType];
+  const renderRow = (it: MemoData['shown'][number]) => (
+    <MemoRow
+      key={it.id}
+      item={it}
+      kind={memoType}
+      client={client}
+      open={selected?.id === it.id}
+      onToggle={() => { onEnterSubView?.(false); openItem(it.id); closeDrawer(); }}
+      onEdit={() => { onEnterSubView?.(true); editItem(it.id); closeDrawer(); }}
+      onToast={showToast}
+      withUnlock={withUnlock}
+      onUsed={() => record(it.id)}
+      onTogglePin={() => void togglePin(it)}
+      profileLabel={data.profileLabel}
+    />
+  );
   return (
     <div className="vh-list__inner vh-memo-list">
       <div className="vh-list__tools">
@@ -109,24 +125,14 @@ export function MemoList({ data, closeDrawer, onEnterSubView }: {
             </div>
           )
         ) : (
-          <ul className="vh-rows" aria-label={memoType === 'note' ? '备忘' : '账号'}>
-            {shown.map((it) => (
-              <MemoRow
-                key={it.id}
-                item={it}
-                kind={memoType}
-                client={client}
-                open={selected?.id === it.id}
-                onToggle={() => { onEnterSubView?.(false); openItem(it.id); closeDrawer(); }}
-                onEdit={() => { onEnterSubView?.(true); editItem(it.id); closeDrawer(); }}
-                onToast={showToast}
-                withUnlock={withUnlock}
-                onUsed={() => record(it.id)}
-                onTogglePin={() => void togglePin(it)}
-                profileLabel={data.profileLabel}
-              />
-            ))}
-          </ul>
+          memoType === 'login' ? (
+            <SortableList className="vh-group-order" label="账号" disabled={!!(query || input || activeTag || loading)}
+              items={shown.map(it => ({ id: it.id, summary: renderRow(it) }))} onReorder={reorderGroups} />
+          ) : (
+            <ul className="vh-rows" aria-label="备忘">
+              {shown.map(it => <li key={it.id}>{renderRow(it)}</li>)}
+            </ul>
+          )
         )}
       </div>
       <div className="vh-list__foot">
@@ -135,16 +141,9 @@ export function MemoList({ data, closeDrawer, onEnterSubView }: {
           className="cz-vault-bar__sort"
           aria-label="排序方式"
           size="sm"
-          items={SORTS}
-          value={sort}
-          onChange={(v) => {
-            setSort(v);
-            try {
-              localStorage.setItem(SORT_KEY, v);
-            } catch {
-              // 存储不可用时仍保留本次选择。
-            }
-          }}
+          items={memoType === 'login' ? [...SORTS, { value: 'manual', label: '手动' }] : SORTS}
+          value={manualSort ? 'manual' : sort}
+          onChange={chooseSort}
         />
       </div>
     </div>

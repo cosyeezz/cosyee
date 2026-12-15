@@ -45,7 +45,7 @@ export function MemoTile({ title, large }: { title: string; large?: boolean }) {
 }
 
 export function MemoRow({ item, kind, client, open, onToggle, onToast, withUnlock, onUsed, onTogglePin }: MemoRowProps) {
-  const ref = useRef<HTMLLIElement>(null);
+  const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (open) ref.current?.scrollIntoView?.({ block: 'nearest' });
   }, [open]);
@@ -62,7 +62,7 @@ export function MemoRow({ item, kind, client, open, onToggle, onToast, withUnloc
   };
 
   return (
-    <li ref={ref} className={`vh-row vh-memo-row${open ? ' is-sel' : ''}`} data-id={item.id} data-pinned={pinned || undefined}>
+    <div ref={ref} className={`vh-row vh-memo-row${open ? ' is-sel' : ''}`} data-id={item.id} data-pinned={pinned || undefined}>
       <button type="button" className="vh-memo-select" aria-pressed={open} onClick={onToggle}>
         <MemoTile title={title} />
         <span className="vh-row__main">
@@ -98,6 +98,6 @@ export function MemoRow({ item, kind, client, open, onToggle, onToast, withUnloc
           </IconButton>
         </span>
       )}
-    </li>
+    </div>
   );
 }

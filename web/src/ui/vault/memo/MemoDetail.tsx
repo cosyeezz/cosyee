@@ -2,7 +2,6 @@ import { AccountGroup } from './AccountGroup';
 import type { KeepLoginItem } from '@cosyee/shared';
 import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem } from '../../kit';
 import { openInBrowserPanel } from '../../browser/links';
-import { loginStatus } from '../../login/loginFormat';
 import { itemHost, MemoTile } from './MemoRow';
 import type { MemoData } from './useMemoTab';
 import type { VaultGate } from '../hub/useVaultGate';
@@ -11,7 +10,7 @@ import { MemoEditForm } from './MemoEditForm';
 import { MemoComposer } from './MemoComposer';
 import { VaultSettingsView } from './VaultSettingsView';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { Badge, Button, Chip, Dialog, IconButton, StatusDot, TextField } from '../../kit';
+import { Badge, Button, Chip, Dialog, IconButton, TextField } from '../../kit';
 import { SecretField } from '../../kit/SecretField';
 import { Icon } from '../../icons/Icon';
 import { Markdown } from '../../flow/Markdown';
@@ -185,8 +184,6 @@ export function MemoDetailBody({
     : undefined;
   const targetProfile = boundProfile || keepItem?.profile || undefined;
   const labelOfProfile = (id?: string | null) => (profileLabel ? profileLabel(id) : id?.trim() || '默认身份');
-  const loginSt = keepItem ? loginStatus(keepItem, Date.now()) : null;
-
   const openGroupEdit = () => {
     const firstUrl = (Array.isArray(raw) ? raw : [raw]).find((v): v is string => typeof v === 'string' && v.trim().length > 0)?.trim() ?? '';
     setGroupEdit({ title: item.title || '', url: firstUrl });
@@ -261,12 +258,6 @@ export function MemoDetailBody({
             )}
           </div>
           <div className="cz-vault-detail__meta">
-            {loginSt && (
-              <span className="cz-vault-detail__state" title={`身份：${labelOfProfile(keepItem?.profile)}`}>
-                <StatusDot tone={loginSt.tone} />
-                {loginSt.label}
-              </span>
-            )}
             {source && <Badge>{SOURCE_LABEL[source]}</Badge>}
             {item.tags.map(t => <Chip key={t} size="sm" tabIndex={-1}>{t}</Chip>)}
             <span>用过 {itemUses(item)} 次</span>
@@ -364,7 +355,7 @@ export function MemoDetailBody({
       )}
 
       {item.types.includes('login') && (
-        <AccountGroup key={item.id} item={item} toast={onToast} used={onUsed} options={{ client, withUnlock, onSaved: onGroupSaved }} />
+        <AccountGroup keepLoginItems={keepLoginItems} key={item.id} item={item} toast={onToast} used={onUsed} options={{ client, withUnlock, onSaved: onGroupSaved }} />
       )}
       {(rows.length > 0 || customs.length > 0) && (
         <div className="vh-fields">

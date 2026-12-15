@@ -1,9 +1,11 @@
-import { useState } from 'react';
+import type { KeepLoginItem } from '@cosyee/shared';
+import { loginStatus } from '../../login/loginFormat';
+import { useLayoutEffect, useRef, useState } from 'react';
 import type { VaultItemView } from '../../../core/vault/memoTypes';
 import { copySecretWithClear } from '../../../core/vault/memoStore';
 import { BrowserProfilePicker, useBrowserProfiles } from '../../browser/useBrowserProfiles';
 import { openInPanel } from '../../browser/links';
-import { Button, DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem, IconButton, SortableList, TextField } from '../../kit';
+import { Button, DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem, IconButton, StatusDot, SortableList, TextField } from '../../kit';
 import { Icon } from '../../icons/Icon';
 import { startAccountAuth } from '../../sidebar/authProfile';
 import { useAccountGroup, type AccountRow } from './useAccountGroup';
@@ -22,9 +24,32 @@ function website(input: string) {
   return '';
 }
 
-type Props = { options?: Parameters<typeof useAccountGroup>[1]; item: VaultItemView; toast: (msg: string) => void; used: () => void };
+function siteHost(url: string) {
+  const href = website(url.trim());
+  return href ? new URL(href).hostname.replace(/^www\./, '') : '';
+}
 
-export function AccountGroup({ item, toast, used, options }: Props) {
+function matchLogin(row: AccountRow, rows: AccountRow[], groupUrl: string, groupId: string, records: readonly KeepLoginItem[]) {
+  const host = siteHost(row.url || groupUrl);
+  if (!host || !row.profile || !records.length) return;
+  const account = row.account.trim().toLowerCase();
+  const candidates = records.filter(k => k.profile === row.profile &&
+    (!k.vaultItemId || k.vaultItemId === groupId) &&
+    k.expectHost.toLowerCase().replace(/^www\./, '') === host);
+  const exact = candidates.filter(k => account && k.account?.trim().toLowerCase() === account);
+  if (exact.length) {
+    const linked = exact.filter(k => k.vaultItemId === groupId);
+    if (linked.length) return linked.length === 1 ? linked[0] : undefined;
+    return exact.length === 1 ? exact[0] : undefined;
+  }
+  if (candidates.length !== 1 || candidates[0].account?.trim()) return;
+  if (rows.some(r => r.id !== row.id && r.profile === row.profile && siteHost(r.url || groupUrl) === host)) return;
+  return candidates[0];
+}
+
+type Props = { keepLoginItems?: readonly KeepLoginItem[]; options?: Parameters<typeof useAccountGroup>[1]; item: VaultItemView; toast: (msg: string) => void; used: () => void };
+
+export function AccountGroup({ item, toast, used, options, keepLoginItems = [] }: Props) {
   const group = useAccountGroup(item, options);
   const browser = useBrowserProfiles();
   const [shown, setShown] = useState<Record<string, boolean>>({});
@@ -33,7 +58,17 @@ export function AccountGroup({ item, toast, used, options }: Props) {
   const [remove, setRemove] = useState('');
   const [pendingOrder, setPendingOrder] = useState<string[] | null>(null);
   const valid = (id: string) => browser.profiles.some(p => p.id === id);
-  const close = () => { setShown({}); edit(undefined); setRemove(''); };
+  const [prompt, setPrompt] = useState<'website' | 'profile' | 'otp' | 'password' | 'account'>();
+  const form = useRef<HTMLFieldSetElement>(null);
+  const needsSite = prompt === 'website' && draft && !website(draft.url.trim() || group.url);
+  const needsProfile = (prompt === 'website' || prompt === 'profile') && draft && !valid(draft.profile);
+  useLayoutEffect(() => {
+    if (!prompt) return;
+    const field = form.current?.querySelector<HTMLElement>('.cz-missing input, .cz-missing .ui-select');
+    field?.focus();
+    field?.scrollIntoView?.({ block: 'nearest' });
+  }, [prompt]);
+  const close = () => { setPrompt(undefined); setShown({}); edit(undefined); setRemove(''); };
   const editing = !!draft || !!remove;
   const rowsById = new Map(group.rows.map(r => [r.id, r]));
   const orderedRows = pendingOrder && pendingOrder.length === group.rows.length
@@ -73,6 +108,7 @@ export function AccountGroup({ item, toast, used, options }: Props) {
   };
   const copy = async (row: AccountRow, value: string, label: string, mode?: 'otp' | 'password') => {
     if (mode === 'otp' ? !row.hasOtp : mode === 'password' ? !row.hasPassword : !value) {
+      setPrompt(mode ?? 'account');
       edit(row);
       return;
     }
@@ -88,18 +124,22 @@ export function AccountGroup({ item, toast, used, options }: Props) {
     toast(mode === 'otp' ? '请检查动态码配置或剪贴板权限' : '复制失败');
   };
   const open = (row: AccountRow, auth = false) => {
-    if (!auth && !row.url && !group.url) {
+    const href = website(row.url || group.url);
+    if ((!auth && !href) || !valid(row.profile)) {
+      setPrompt(auth ? 'profile' : 'website');
       edit(row);
-      return toast('请先配置网站');
-    }
-    if (!valid(row.profile)) {
-      edit(row);
-      return toast('请先选择浏览器身份');
+      return;
     }
     if (auth) return setAuthorizing(row.id);
-    const href = website(row.url || group.url);
-    if (!href) { edit(row); return toast('请先配置网站'); }
     if (!openInPanel(href, row.profile)) toast('内置浏览器暂不可用');
+  };
+  const rowStatus = (row: AccountRow) => {
+    const record = valid(row.profile) && matchLogin(row, group.rows, group.url, item.id, keepLoginItems);
+    const status = record ? loginStatus(record, Date.now()) : undefined;
+    return <span className="cz-group-status">
+      <StatusDot tone={status?.tone ?? 'muted'} />
+      {status?.label ?? '未确认'} · {row.profile ? browser.profileLabel(row.profile) : '未绑定身份'}
+    </span>;
   };
   return <section className="cz-group" aria-label="账号条目">
     <div className="cz-group-line">
@@ -108,11 +148,12 @@ export function AccountGroup({ item, toast, used, options }: Props) {
       })}>＋ 新增条目</Button>
     </div>
     {group.error && <span role="alert">{group.error}</span>}
-    {editing && <fieldset disabled={group.busy}>
+    {editing && <fieldset ref={form} disabled={group.busy}>
       {remove && <strong>确认删除「{group.rows.find(r => r.id === remove)?.alias || group.rows.find(r => r.id === remove)?.account}」？</strong>}
       {draft && <>
-        {([['alias','别名'],['account','账号'],['password','密码'],['otp','动态码密钥'],['url','网站']] as const).map(([key, label]) =>
-          <div className="cz-group-field" key={key}><span>{label}</span><TextField aria-label={label} value={draft[key]} autoComplete="off"
+        {([['alias','别名'],['account','账号'],['password','密码'],['otp','动态码密钥'],['url','网站']] as const).map(([key, label]) => {
+          const missing = key === 'url' ? needsSite : key === prompt && !draft[key].trim();
+          return <div className={missing ? 'cz-group-field cz-missing' : 'cz-group-field'} key={key}><span>{label}</span><TextField invalid={!!missing} aria-label={label} value={draft[key]} autoComplete="off"
             type={(key === 'password' || key === 'otp') && !shown[key] ? 'password' : 'text'}
             suffix={key === 'password' || key === 'otp' ? (
               <IconButton type="button" size="sm" aria-label={(shown[key] ? '隐藏' : '显示') + label}
@@ -123,10 +164,16 @@ export function AccountGroup({ item, toast, used, options }: Props) {
             ) : undefined}
             placeholder={key === 'url' ? group.url || '留空继承组网站'
               : (key === 'password' && draft.hasPassword) || (key === 'otp' && draft.hasOtp) ? '已保存，留空不修改' : undefined}
-            onChange={e => edit({ ...draft, [key]: e.target.value })} /></div>)}
-        <BrowserProfilePicker profiles={browser.profiles} value={draft.profile} allowEmpty emptyLabel="选择浏览器身份"
-          suggestedName={draft.alias || draft.account} onCreateProfile={browser.createProfile}
-          onChange={profile => edit({ ...draft, profile })} />
+            onChange={e => edit({ ...draft, [key]: e.target.value })} />
+            {missing && <small role="alert">{key === 'url' ? '请填写有效的网站地址' : '请填写' + label}</small>}
+          </div>;
+        })}
+        <div className={needsProfile ? 'cz-missing' : undefined}>
+          <BrowserProfilePicker profiles={browser.profiles} value={draft.profile} allowEmpty emptyLabel="选择浏览器身份"
+            suggestedName={draft.alias || draft.account} onCreateProfile={browser.createProfile}
+            onChange={profile => edit({ ...draft, profile })} />
+          {needsProfile && <small role="alert">请选择浏览器身份</small>}
+        </div>
         {draft.fields.map((field,i) => <div className="cz-group-line" key={i}>
           {(['key','value'] as const).map(k => <TextField key={k} value={field[k]} autoComplete="off"
             type={k === 'value' ? 'password' : 'text'} aria-label={k === 'key' ? '字段名' : '字段内容'}
@@ -150,7 +197,9 @@ export function AccountGroup({ item, toast, used, options }: Props) {
         id: row.id,
         summary: <>
           <div className="cz-group-line">
-            <button type="button" className="cz-group-name" disabled={editing} title="复制账号" onClick={() => void copy(row,row.account,'账号')}>{row.alias || row.account || '补充账号'}</button>
+            <div className="cz-group-info"><button type="button" className="cz-group-name" disabled={editing} title="复制账号" onClick={() => void copy(row,row.account,'账号')}>{row.alias || row.account || '补充账号'}</button>
+              {rowStatus(row)}
+            </div>
             <div className="cz-group-line">
               <Button size="sm" disabled={editing} title={(row.url || group.url || '设置网站') + ' · ' + (row.profile ? browser.profileLabel(row.profile) : '未绑定')} onClick={() => open(row)}>网站</Button>
               <Button size="sm" disabled={editing} onClick={() => void copy(row,'','密码','password')}>密码</Button>

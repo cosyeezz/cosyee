@@ -54,3 +54,15 @@
 .cz-group-name:hover { color: var(--accent); }
 .cz-group-original summary { cursor: pointer; }
 .cz-group-original pre { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }
+
+.cz-group-info { flex: 1 1 12em; min-width: 0; display: grid; gap: var(--sp-1); }
+.cz-group-info .cz-group-name { padding: 0; overflow-wrap: anywhere; }
+.cz-group-status { display: flex; align-items: center; gap: var(--sp-1); font-size: var(--fs-xs); color: var(--text-2); overflow-wrap: anywhere; }
+.cz-missing small { display: block; grid-column: 2; margin-top: var(--sp-1); color: var(--danger); font-size: var(--fs-xs); }
+.cz-missing :is(.ui-select, .ui-input, .ui-input-wrap) { outline: 1px solid var(--danger); outline-offset: 1px; }
+@media (prefers-reduced-motion: no-preference) {
+  .cz-missing :is(.ui-select, .ui-input, .ui-input-wrap) { animation: cz-required 600ms ease-in-out 2; }
+}
+@keyframes cz-required {
+  50% { outline-color: transparent; box-shadow: 0 0 0 3px color-mix(in srgb, var(--danger) 22%, transparent); }
+}

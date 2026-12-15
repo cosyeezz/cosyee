@@ -341,3 +341,9 @@
 .cz-vault-photo { display: block; margin-top: var(--sp-3); border-radius: var(--r-md); overflow: hidden; border: 1px solid var(--border); max-width: 100%; }
 .cz-vault-photo img { display: block; max-width: 100%; max-height: 320px; object-fit: contain; margin: 0 auto; }
 .cz-vault-compose__photo img { max-height: 120px; border-radius: var(--r-sm); }
+
+.vh-group-order .ui-sortable__item:not(.is-dragging) { background: transparent; border-color: transparent; }
+.vh-group-order .ui-sortable__head, .vh-group-order .ui-sortable__summary { padding: 0; gap: 0; }
+.vh-group-order .vh-memo-row { width: 100%; min-width: 0; }
+.vh-group-order .ui-sortable__list { gap: 1px; }
+.vh-memo-list:has(.vh-group-order) .cz-vault-bar__sort .ui-seg__item { padding-inline: var(--sp-1); }
