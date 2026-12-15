@@ -5,9 +5,9 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import type { TranslateEvent, TranslateRoute } from '@cosyee/shared';
+import { DEFAULT_AUXILIARY_MODELS_CONFIG, type SubagentRoute, type TranslateEvent } from '@cosyee/shared';
 import { QuotaMemory } from './delegate/quota.js';
-import { pickAccount, TranslateEngine, type TranslateCreateOptions, type TranslateRun, type TranslateRunner } from './translate/engine.js';
+import { pickAccount, TranslateEngine, type TextRouteStep, type TranslateCreateOptions, type TranslateRun, type TranslateRunner } from './translate/engine.js';
 import { AcpTranslatePools } from './translate/acpRunner.js';
 import { TranslateService } from './translate/service.js';
 import { TranslationStore } from './translate/store.js';
@@ -17,7 +17,7 @@ afterEach(() => {
   for (const d of tmpDirs.splice(0)) fs.rmSync(d, { recursive: true, force: true });
 });
 
-const ROUTE: TranslateRoute = { backend: 'codebuddy', group: 'codebuddy', model: 'deepseek-v4.1-flash' };
+const ROUTE: SubagentRoute = { backend: 'codebuddy', group: 'codebuddy', model: 'deepseek-v4.1-flash', effort: null };
 const QUOTA_MSG = 'Quota exceeded: 429 您的使用量已超出频率限制，将在 2026-12-04 12:00:00 重置';
 
 /** 每个账号的行为：ok = 翻译成功；quota = 额度用尽报错；delta-quota = 先吐一段再报额度用尽；boom = 普通错误；hang = 一直等到取消 */
@@ -32,12 +32,12 @@ interface FakeRunner extends TranslateRunner {
 /** 假工厂：候选顺序与生产一致（额度用尽的排最后），按 exclude 跳过账号 */
 function fakeFactory(accounts: string[], plan: Record<string, Plan>, quota: QuotaMemory, oneShot: boolean) {
   const made: FakeRunner[] = [];
-  const candidates = (route: TranslateRoute) => {
+  const candidates = (route: TextRouteStep) => {
     const ok = accounts.filter((a) => !quota.check({ backend: route.backend, accountId: a, model: route.model }));
     return [...ok, ...accounts.filter((a) => !ok.includes(a))];
   };
   const factory = {
-    create(route: TranslateRoute, opts?: TranslateCreateOptions): TranslateRunner {
+    create(route: TextRouteStep, opts?: TranslateCreateOptions): TranslateRunner {
       const accountId = pickAccount(candidates(route), opts?.exclude);
       if (!accountId) throw new Error('没有可用的 CodeBuddy 账号（未登录或已停用）');
       const r: FakeRunner = {
@@ -212,7 +212,12 @@ describe('翻译额度用尽换号（服务）', () => {
     tmpDirs.push(dir);
     const store = new TranslationStore(dir);
     const config = engine.state().config;
-    const svc = new TranslateService({ engine, store, config: { getTranslateConfig: () => config, setTranslateConfig: (c) => c }, log: () => {} });
+    const svc = new TranslateService({
+      engine,
+      store,
+      config: { getAuxiliaryConfig: () => ({ ...DEFAULT_AUXILIARY_MODELS_CONFIG, translate: config }) },
+      log: () => {},
+    });
     const res = fakeRes();
     await svc.handle({ sessionId: 's1', source: { msgId: 'm1', exact: 'Hello world' } }, new EventEmitter() as unknown as IncomingMessage, res as unknown as ServerResponse);
     const ev = res.out.split('\n').filter(Boolean).map((l) => JSON.parse(l) as TranslateEvent);

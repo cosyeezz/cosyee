@@ -451,4 +451,9 @@ describe('备忘 Markdown', () => {
     expect(chip.parentElement?.textContent).toBe(url);
     expect(click).not.toHaveBeenCalled();
   });
+
+  it('单回车软换行在 vault 模式下渲染为 <br>，包括紧邻邮箱与链接的行', () => {
+    const el = mount('cosyeex@outlook.com\njlkjlkjlkasdafsd\npacket.bit6q@icloud.com----secret', null, undefined, 'vault');
+    expect(el.querySelectorAll('p br')).toHaveLength(2);
+  });
 });

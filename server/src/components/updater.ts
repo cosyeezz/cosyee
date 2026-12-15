@@ -9,6 +9,7 @@ import {
   type ComponentGroupSummary,
   type ComponentId,
   type ComponentList,
+  type ComponentSettingsView,
   type ComponentStatus,
   type ComponentSummary,
 } from '@cosyee/shared';
@@ -336,6 +337,7 @@ export class ComponentUpdater {
       job,
       ...(a.service && info.installed ? { service: a.service.status() } : {}),
       ...(info.parts ? { parts: info.parts } : {}),
+      ...(a.settings ? { hasSettings: true } : {}),
     };
   }
 
@@ -603,6 +605,40 @@ export class ComponentUpdater {
   }
 
   /** 服务启停：start / stop / restart；组件没有服务时 404 */
+  private settingsOf(id: string) {
+    const s = this.adapter(id).settings;
+    if (!s) throw new HttpError(404, '未找到');
+    return s;
+  }
+
+  async componentSettings(id: string): Promise<ComponentSettingsView> {
+    return this.settingsOf(id).get();
+  }
+
+  /** 只接受 fields 里列出的 key，值必须是范围内的整数 */
+  async setSettings(id: string, body: unknown): Promise<ComponentSettingsView> {
+    const s = this.settingsOf(id);
+    if (!body || typeof body !== 'object' || Array.isArray(body)) throw new HttpError(400, '请求体不合法');
+    const { fields } = await s.get();
+    const patch: Record<string, number> = {};
+    for (const [key, raw] of Object.entries(body as Record<string, unknown>)) {
+      const f = fields.find((x) => x.key === key);
+      if (!f) throw new HttpError(400, `未知设置项：${key}`);
+      if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < f.min || raw > f.max) {
+        throw new HttpError(400, `${f.label}必须是 ${f.min}–${f.max} 的整数`);
+      }
+      patch[key] = raw;
+    }
+    return s.set(patch);
+  }
+
+  async clearCache(id: string): Promise<ComponentSettingsView> {
+    const s = this.settingsOf(id);
+    if (!s.clearCache) throw new HttpError(404, '未找到');
+    await s.clearCache();
+    return s.get();
+  }
+
   async serviceOp(id: string, op: 'start' | 'stop' | 'restart', force: boolean): Promise<ComponentStatus> {
     const a = this.adapter(id);
     const svc = a.service;
@@ -708,6 +744,8 @@ export interface ComponentRouteRequest {
   pathname: string;
   query: URLSearchParams;
   fromLocal: boolean;
+  /** POST /settings 的 JSON 请求体 */
+  body?: unknown;
 }
 
 export interface ComponentRouteResponse {
@@ -718,6 +756,7 @@ export interface ComponentRouteResponse {
 const ROUTE_RE = /^\/api\/components\/([^/]+)\/(check|update|auto|log|start|stop|restart)$/;
 const PART_ROUTE_RE = /^\/api\/components\/([^/]+)\/parts\/([^/]+)\/(install|enable|level|login)$/;
 const PART_ID_RE = /^[a-z0-9][a-z0-9-]{0,40}$/;
+const SETTINGS_ROUTE_RE = /^\/api\/components\/([^/]+)\/(settings|cache-clear)$/;
 
 async function partRoute(
   updater: ComponentUpdater,
@@ -766,6 +805,21 @@ export async function componentRoutes(
     if (op === 'login' ? method !== 'GET' && method !== 'POST' : method !== 'POST') return null;
     try {
       return await partRoute(updater, req, [part[1]!, part[2]!, op]);
+    } catch (e) {
+      if (e instanceof HttpError) return { status: e.status, body: { error: e.message } };
+      throw e;
+    }
+  }
+  const st = SETTINGS_ROUTE_RE.exec(pathname);
+  if (st) {
+    const [, id, op] = st as unknown as [string, string, string];
+    if (op === 'settings' ? method !== 'GET' && method !== 'POST' : method !== 'POST') return null;
+    try {
+      if (method === 'GET') return { status: 200, body: await updater.componentSettings(id) };
+      if (!isComponentId(id)) throw new HttpError(404, '未找到');
+      if (!fromLocal) return { status: 403, body: { error: '该操作仅允许本机连接' } };
+      if (op === 'settings') return { status: 200, body: await updater.setSettings(id, req.body) };
+      return { status: 200, body: await updater.clearCache(id) };
     } catch (e) {
       if (e instanceof HttpError) return { status: e.status, body: { error: e.message } };
       throw e;

@@ -2,9 +2,9 @@
 // 复用服务端已有的一次性模型调用工具（server/src/translate/claudeRunner.ts createClaudeRunner，干净空目录、禁工具/slash/MCP/setting-sources），
 // 给模型一份「可用 skill 列表」（全部内置 + 自装 skill 的 name + description，目标 skill 换为候选 description），
 // 问处理该用户请求时第一个会加载哪个 skill（或不加载），按 JSON 解析；并发限 4。
-import { TRIGGER_PASS_BAR, type SkillTriggerEvalInput, type SkillTriggerEvalResult, type TranslateRoute } from '@cosyee/shared';
+import { TRIGGER_PASS_BAR, type SkillTriggerEvalInput, type SkillTriggerEvalResult } from '@cosyee/shared';
 import { createClaudeRunner, type ClaudeTranslateDeps } from '../translate/claudeRunner.js';
-import type { TranslateRun } from '../translate/engine.js';
+import type { TextRouteStep, TranslateRun } from '../translate/engine.js';
 import { EvolveValidationError } from './apply.js';
 import { isEvaluableSkillTarget, readSkillEffectiveFiles } from './skillOpt.js';
 import { skillDescription } from './structure.js';
@@ -101,7 +101,7 @@ export function createClaudeOneShot(
 ): OneShotModelFn {
   const runOnce = async (
     runDeps: ClaudeTranslateDeps,
-    route: TranslateRoute,
+    route: TextRouteStep,
     systemPrompt: string,
     userPrompt: string,
     signal: AbortSignal,
@@ -131,10 +131,10 @@ export function createClaudeOneShot(
   };
 
   return async (systemPrompt: string, userPrompt: string, signal: AbortSignal): Promise<string> => {
-    const groups: TranslateRoute['group'][] = ['claude', 'api', 'kiro'];
+    const groups: TextRouteStep['group'][] = ['claude', 'api', 'kiro'];
     let lastErr: unknown = null;
     for (const group of groups) {
-      const route: TranslateRoute = { backend: 'claude', group, model };
+      const route: TextRouteStep = { backend: 'claude', group, model };
       if (!deps.candidates(route).length) continue;
       try {
         return await runOnce(deps, route, systemPrompt, userPrompt, signal);

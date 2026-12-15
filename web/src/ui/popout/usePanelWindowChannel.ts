@@ -82,26 +82,32 @@ export function usePanelWindowChannel(name: string, { onDock, onTab }: UsePanelW
   }, []);
 
   const open = useCallback(
-    (opts?: PanelWindowOptions, payload?: unknown) => {
-      if (!hasBridge) return;
+    async (opts?: PanelWindowOptions, payload?: unknown): Promise<boolean> => {
+      if (!hasBridge) return false;
       // 新窗口要等监听就绪，已存在的窗口收到 ping 后也会立即回复 hello。
       pending.current = payload;
       chRef.current?.postMessage({ type: 'ping' });
       const t = Date.now();
       setNow(t);
       setSeen(t);
-      openPanelWindow(name, panelWindowDefaultOpts(name, opts)).catch((e: unknown) =>
-        console.warn(`打开面板独立窗口(${name})失败`, e),
-      );
+      try {
+        await openPanelWindow(name, panelWindowDefaultOpts(name, opts));
+        return true;
+      } catch (e: unknown) {
+        pending.current = undefined;
+        setSeen(0);
+        console.warn(`打开面板独立窗口(${name})失败`, e);
+        return false;
+      }
     },
     [hasBridge, name],
   );
 
   const popout = useCallback(
-    (opts?: PanelWindowOptions, payload?: unknown) => {
-      if (!hasBridge) return;
+    (opts?: PanelWindowOptions, payload?: unknown): Promise<boolean> => {
+      if (!hasBridge) return Promise.resolve(false);
       setPopoutPref(name, true);
-      open(opts, payload);
+      return open(opts, payload);
     },
     [hasBridge, name, open],
   );

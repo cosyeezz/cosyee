@@ -3,13 +3,13 @@
 import { spawn as nodeSpawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
-import type { DelegateEffort, TranslateRoute } from '@cosyee/shared';
+import type { DelegateEffort } from '@cosyee/shared';
 import { ensurePiAgentDir, piAccountEnv } from '../accounts/pi-env.js';
 import { piSpawnSpec, type PiInfo } from '../delegate/pi.js';
 import { fitPiLevel, type PiAccountRef } from '../delegate/piBackend.js';
 import { PiRpcProcess } from '../delegate/piRpc.js';
 import { PiUsageAdapter } from '../delegate/usage/piUsage.js';
-import { NoTranslateAccountError, pickAccount, type TranslateCreateOptions, type TranslateRun, type TranslateRunResult, type TranslateRunner } from './engine.js';
+import { NoTranslateAccountError, pickAccount, type TextRouteStep, type TranslateCreateOptions, type TranslateRun, type TranslateRunResult, type TranslateRunner } from './engine.js';
 import { translateSystemPromptHot, translateUserMessage } from './prompt.js';
 
 type Obj = Record<string, unknown>;
@@ -18,7 +18,7 @@ const str = (v: unknown): string => (typeof v === 'string' ? v : '');
 
 export interface PiTranslateDeps {
   info(): PiInfo | null;
-  candidates(route: TranslateRoute): string[];
+  candidates(route: TextRouteStep): string[];
   accountFor(id: string): PiAccountRef | null;
   cwd(): string;
   spawn?: typeof nodeSpawn;
@@ -39,7 +39,7 @@ export function piTranslateArgs(o: { provider: string; model: string | null; sys
   ];
 }
 
-export function createPiRunner(deps: PiTranslateDeps, route: TranslateRoute, opts?: TranslateCreateOptions): TranslateRunner {
+export function createPiRunner(deps: PiTranslateDeps, route: TextRouteStep, opts?: TranslateCreateOptions): TranslateRunner {
   const info = deps.info();
   if (!info) throw new Error('未安装 Pi');
   const id = pickAccount(deps.candidates(route), opts?.exclude);
@@ -52,7 +52,7 @@ export function createPiRunner(deps: PiTranslateDeps, route: TranslateRoute, opt
     provider: account.provider,
     model: route.model,
     system: opts?.systemPrompt ?? translateSystemPromptHot(),
-    effort: opts?.effort,
+    effort: opts?.effort ?? route.effort,
   }));
   let onEvent: ((ev: Obj) => void) | null = null;
   const proc = new PiRpcProcess(

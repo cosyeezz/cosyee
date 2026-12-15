@@ -32,6 +32,7 @@ export interface MdEditorProps {
   readOnly?: boolean;
   dirty?: boolean;
   baseFile?: string;
+  variant?: 'vault';
   storageKey: string;
   initialMode?: MdEditorMode;
   toolbarExtra?: ReactNode;
@@ -97,6 +98,7 @@ export function MdEditor({
   readOnly = false,
   dirty = false,
   baseFile,
+  variant,
   storageKey,
   initialMode,
   toolbarExtra,
@@ -353,7 +355,7 @@ export function MdEditor({
             </dl>
           )}
           {parsed.body.trim() !== '' ? (
-            <Markdown text={parsed.body} baseFile={baseFile} />
+            <Markdown text={parsed.body} baseFile={baseFile} variant={variant} />
           ) : (
             parsed.entries.length === 0 && <div className="cz-mde__empty">暂无内容</div>
           )}

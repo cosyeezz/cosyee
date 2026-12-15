@@ -86,12 +86,14 @@ function pruneDrafts(storage: Storage, keepKey: string): void {
 function migrateLegacy(storage: Storage, sessionId: string, now: number): void {
   const legacy = storage.getItem(DRAFT_KEY);
   if (legacy === null) return;
-  storage.removeItem(DRAFT_KEY);
-  if (!legacy) return;
   const key = draftKey(sessionId);
-  if (storage.getItem(key) !== null) return;
+  if (!legacy || storage.getItem(key) !== null) {
+    storage.removeItem(DRAFT_KEY);
+    return;
+  }
   const payload: SessionDraft = { v: 1, text: legacy, quotes: [], at: now };
   storage.setItem(key, JSON.stringify(payload));
+  storage.removeItem(DRAFT_KEY);
   pruneDrafts(storage, key);
 }
 

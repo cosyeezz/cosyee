@@ -1034,14 +1034,14 @@ export class TwoFaService {
         return {
           sync: this.getSyncStatus(),
           created: { vault: false, key: false },
-          steps: ['已启用通用保险箱，已完成同步'],
+          steps: ['已启用隐私同步，已完成同步'],
         };
       }
       if (this.vault.getState() === 'awaiting_key') {
         return {
           sync: this.getSyncStatus(),
           created: { vault: false, key: false },
-          steps: ['远端已存在保险箱，正在向其他在线设备请求密钥；也可在侧栏账户菜单「保险箱」中输入恢复码加入'],
+          steps: ['远端已存在隐私同步仓库，正在向其他在线设备请求密钥；也可在侧栏账户菜单「隐私」中输入恢复码加入'],
         };
       }
       // 未传入旧同步测试 fetch 时，引导用户在界面开启保险箱（恢复码需本人确认，agent 不能代办）
@@ -1053,20 +1053,20 @@ export class TwoFaService {
           return {
             sync: this.getSyncStatus(),
             created: { vault: false, key: false },
-            steps: ['已启用通用保险箱，已完成同步'],
+            steps: ['已启用隐私同步，已完成同步'],
           };
         }
         if (st.state === 'awaiting_key') {
           return {
             sync: this.getSyncStatus(),
             created: { vault: false, key: false },
-            steps: ['远端已存在保险箱，正在向其他在线设备请求密钥；也可在侧栏账户菜单「保险箱」中输入恢复码加入'],
+            steps: ['远端已存在隐私同步仓库，正在向其他在线设备请求密钥；也可在侧栏账户菜单「隐私」中输入恢复码加入'],
           };
         }
         return {
           sync: this.getSyncStatus(),
           created: { vault: false, key: false },
-          steps: ['请在侧栏账户菜单「保险箱」里开启加密保险箱（首次启用需要本人离线保存并确认恢复码，Agent 无法代办）'],
+          steps: ['请在侧栏账户菜单「隐私」里开启加密同步（首次启用需要本人离线保存并确认恢复码，Agent 无法代办）'],
         };
       }
     }

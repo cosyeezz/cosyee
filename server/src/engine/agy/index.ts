@@ -42,7 +42,7 @@ export interface AgyExtra {
 }
 
 export const agyCaps: EngineCaps = {
-  steer: true, rewind: false, fork: true, compact: 'host', controlRequests: [], images: true,
+  steer: true, rewind: false, fork: true, compact: 'host', controlRequests: ['rename_session'], images: true,
   models: async () => agyModels.map(id => ({
     id, name: id, efforts: ['low', 'medium', 'high', 'xhigh'],
   })),
@@ -133,7 +133,14 @@ export class AgyEngine extends EngineCore implements MainEngine {
     this.syncInputsChanged();
   }
   async rewind(_targetId: string): Promise<Json> { throw Error('agy 不支持回退'); }
-  async request(_subtype: string, _extra?: Json, _timeoutMs?: number): Promise<Json> { throw Error('agy 不支持 control request'); }
+  async request(subtype: string, extra?: Json, _timeoutMs?: number): Promise<Json> {
+    if (subtype === 'rename_session') {
+      const clean = String(extra?.title ?? '').replace(/[\r\n]+/g, ' ').trim();
+      if (clean) await this.history.title(clean);
+      return { ok: true };
+    }
+    throw Error('agy 不支持 control request');
+  }
   async initInfo() {
     if (!this.mcp) return null;
     const tools = this.bootTools ?? [...new Set([...staticEngineTools('agy'), ...(await this.mcp.tools())])];

@@ -2,35 +2,33 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import {
   isTranslateLang,
+  type AuxiliaryModelsConfig,
+  type AuxiliaryTranslateConfig,
   type CachePoint,
   resolveTargetLang,
   type LedgerAccountKind,
   type LedgerBackend,
   type ReplySource,
-  type TranslateConfig,
   type TranslateEvent,
   type TranslateLang,
-  type TranslateRoute,
   type TranslateState,
   type TranslationMap,
 } from '@cosyee/shared';
 import { recordTranslateUsage } from '../ledger/collect/translate.js';
 import { isSafeId } from '../paths.js';
-import { sanitizeTranslateConfig } from '../workspaces.js';
-import type { TranslateCreateOptions, TranslateEngine, TranslateRunner, TranslateRunnerFactory, TranslateUsageMeta } from './engine.js';
+import type { TextRouteStep, TranslateCreateOptions, TranslateEngine, TranslateRunner, TranslateRunnerFactory, TranslateUsageMeta } from './engine.js';
 import { TRANSLATE_SOURCE_MAX, type TranslationStore } from './store.js';
 
-export const NO_ROUTE_MESSAGE = '还没选择翻译子代理，请在右侧「全局设置 → 翻译」里选择';
+export const NO_ROUTE_MESSAGE = '请先在右侧「辅助模型」里为翻译选择账号类型与模型';
 
-export interface TranslateConfigStore {
-  getTranslateConfig(): TranslateConfig;
-  setTranslateConfig(c: TranslateConfig): TranslateConfig;
+export interface AuxiliaryConfigStore {
+  getAuxiliaryConfig(): AuxiliaryModelsConfig;
 }
 
 export interface TranslateServiceOptions {
   engine: Pick<TranslateEngine, 'state' | 'applyConfig' | 'translate' | 'dispose'>;
   store: Pick<TranslationStore, 'read' | 'upsert' | 'remove' | 'delete' | 'appendUsage'>;
-  config: TranslateConfigStore;
+  config: AuxiliaryConfigStore;
   /** 请求带了 cwd 时校验会话存在；不传 = 不校验 */
   sessionExists?: (sessionId: string, cwd: string) => Promise<boolean>;
   /** 解析 pi / codex 等账号的计费类型（运行器没给 accountKind 时用）；不传或未覆盖的后端按固定规则 */
@@ -70,21 +68,18 @@ export class TranslateService {
     this.log = o.log ?? ((m) => console.log(m));
   }
 
-  /** 启动时按持久化的设置预热 */
+  /** 启动时按持久化的辅助模型翻译设置预热 */
   start(): TranslateState {
-    return this.o.engine.applyConfig(this.o.config.getTranslateConfig());
+    return this.o.engine.applyConfig(this.o.config.getAuxiliaryConfig().translate);
   }
 
   state(): TranslateState {
     return this.o.engine.state();
   }
 
-  /** 保存设置（不合法抛 TranslateInputError），并按新设置重建待命进程 */
-  setConfig(raw: unknown): TranslateState {
-    const c = sanitizeTranslateConfig(raw);
-    if (!c) throw new TranslateInputError('翻译设置不合法');
-    const saved = this.o.config.setTranslateConfig(c);
-    return this.o.engine.applyConfig(saved);
+  /** 应用已校验并持久化的翻译设置，按需重建待命进程 */
+  applyConfig(cfg: AuxiliaryTranslateConfig): TranslateState {
+    return this.o.engine.applyConfig(cfg);
   }
 
   translationsOf(sessionId: string): TranslationMap {
@@ -202,7 +197,7 @@ export class TranslateService {
 }
 
 /** 按路线的 backend 分派到对应运行器 */
-export function routeFactory(byBackend: Partial<Record<TranslateRoute['backend'], (route: TranslateRoute, opts?: TranslateCreateOptions) => TranslateRunner>>): TranslateRunnerFactory {
+export function routeFactory(byBackend: Partial<Record<TextRouteStep['backend'], (route: TextRouteStep, opts?: TranslateCreateOptions) => TranslateRunner>>): TranslateRunnerFactory {
   return {
     create(route, opts) {
       const make = byBackend[route.backend];

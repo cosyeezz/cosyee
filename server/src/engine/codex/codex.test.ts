@@ -476,7 +476,7 @@ async function history() {
 
 it('按上一轮分支、按当前轮回退，续写接回正确父节点', async () => {
   expect(engine.caps).toMatchObject({ steer: true, fork: true, rewind: 'native', compact: 'host',
-    controlRequests: ['get_context_usage'], images: true });
+    controlRequests: ['get_context_usage', 'rename_session'], images: true });
   const rows = await history();
   expect(await engine.fork('second')).toBe('fork-test');
   expect(read().filter(r => r.method.startsWith('thread/')).slice(-3).map(r => r.method))

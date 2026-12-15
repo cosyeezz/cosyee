@@ -1,8 +1,14 @@
 // 翻译引擎管理器：按全局翻译设置保持一个待命的翻译运行器（claude / pi 是预启动的单次进程，用完换新的），
 // 请求到来时直接占用待命运行器；占用中再来请求就另起临时运行器，互不串流。
 import { proxyPending, waitProxyReady } from '../proxy/runtime.js';
-import { DEFAULT_TRANSLATE_CONFIG, copyTranslateConfig, type CachePoint, type DelegateEffort, type Effort, type LedgerAccountKind, type LedgerBackend, type TranslateConfig, type TranslateLang, type TranslateEngineStatus, type TranslateRoute, type TranslateState } from '@cosyee/shared';
+import { DEFAULT_AUXILIARY_TRANSLATE_CONFIG, copyAuxiliaryTranslateConfig, type AuxiliaryTranslateConfig, type CachePoint, type DelegateEffort, type Effort, type LedgerAccountKind, type LedgerBackend, type SubagentRoute, type TranslateLang, type TranslateEngineStatus, type TranslateState } from '@cosyee/shared';
+import { groupLabel, routeChain } from '../delegate/routes.js';
 import { scheduler } from '../scheduler/index.js';
+
+/** 单步文本路线（不含 fallbacks；兼容 SubagentRoute 与简化路线对象） */
+export type TextRouteStep = Pick<SubagentRoute, 'backend' | 'group' | 'model'> & {
+  effort?: DelegateEffort | null;
+};
 
 /** 用量点所属的后端与账号（运行器知道时给出；账号类型缺省由服务层按后端 / 账号解析） */
 export interface TranslateUsageMeta {
@@ -58,7 +64,7 @@ export class NoTranslateAccountError extends Error {}
 
 export interface TranslateRunnerFactory {
   /** 按路线选账号并立即开始预热；没有候选账号时抛 NoTranslateAccountError */
-  create(route: TranslateRoute, opts?: TranslateCreateOptions): TranslateRunner;
+  create(route: TextRouteStep, opts?: TranslateCreateOptions): TranslateRunner;
 }
 
 /** 从候选账号（已按额度排好序）里取第一个没被排除的 */
@@ -115,7 +121,7 @@ interface Lease {
 let translateEngineSequence = 0;
 
 export class TranslateEngine {
-  private config: TranslateConfig = copyTranslateConfig(DEFAULT_TRANSLATE_CONFIG);
+  private config: AuxiliaryTranslateConfig = copyAuxiliaryTranslateConfig(DEFAULT_AUXILIARY_TRANSLATE_CONFIG);
   private status: TranslateEngineStatus = 'off';
   private error: string | undefined;
   private modelLabel: string | undefined;
@@ -142,21 +148,26 @@ export class TranslateEngine {
 
   state(): TranslateState {
     return {
-      config: copyTranslateConfig(this.config),
+      config: copyAuxiliaryTranslateConfig(this.config),
       status: this.status,
       ...(this.error ? { error: this.error } : {}),
       ...(this.modelLabel ? { modelLabel: this.modelLabel } : {}),
     };
   }
 
-  /** 应用新设置：关掉旧待命进程，按新设置预热（warm=true 且选了路线时） */
-  applyConfig(cfg: TranslateConfig): TranslateState {
+  /** 应用新设置：仅当 warm 或首候选路线（backend / group / model / effort）变化时重启待命进程 */
+  applyConfig(cfg: AuxiliaryTranslateConfig): TranslateState {
     const prev = this.config;
-    this.config = copyTranslateConfig(cfg);
-    // 只改了目标语言：待命进程的系统提示与语言无关（语言写在每次的用户消息里），不必重启
+    this.config = copyAuxiliaryTranslateConfig(cfg);
+    const prevFirst = prev.route ? routeChain(prev.route)[0]! : null;
+    const nextFirst = cfg.route ? routeChain(cfg.route)[0]! : null;
+    // 只改了目标语言或备选链：待命进程的系统提示与语言/备选无关，不必重启
     const sameEngine = prev.warm === cfg.warm
-      && (prev.route === null ? cfg.route === null : cfg.route !== null
-        && prev.route.backend === cfg.route.backend && prev.route.group === cfg.route.group && prev.route.model === cfg.route.model);
+      && (prevFirst === null ? nextFirst === null : nextFirst !== null
+        && prevFirst.backend === nextFirst.backend
+        && prevFirst.group === nextFirst.group
+        && prevFirst.model === nextFirst.model
+        && (prevFirst.effort ?? null) === (nextFirst.effort ?? null));
     if (sameEngine) {
       this.emit();
       return this.state();
@@ -194,11 +205,11 @@ export class TranslateEngine {
     } catch { /* 广播失败不影响引擎 */ }
   }
 
-  /** 保证有一个待命运行器（warm 且选了路线、没有待命、没有等待重启时才建） */
+  /** 保证有一个待命运行器（warm 且选了路线、没有待命、没有等待重启时才建；仅预热首候选） */
   private ensureStandby(): void {
     if (this.disposed) return;
-    const route = this.config.route;
-    if (!route || !this.config.warm) {
+    const first = this.config.route ? routeChain(this.config.route)[0]! : null;
+    if (!first || !this.config.warm) {
       this.setStatus('off');
       return;
     }
@@ -212,7 +223,7 @@ export class TranslateEngine {
     }
     let runner: TranslateRunner;
     try {
-      runner = this.o.factory.create(route);
+      runner = this.o.factory.create(first, first.effort ? { effort: first.effort } : undefined);
     } catch (e) {
       this.onStandbyFailed(gen, e instanceof Error ? e.message : String(e));
       return;
@@ -270,9 +281,9 @@ export class TranslateEngine {
     });
   }
 
-  /** 占用运行器：待命的没被占用且账号没被排除就用它，否则另起临时运行器（create 抛错原样抛出） */
-  private acquire(route: TranslateRoute, exclude: readonly string[]): Lease {
-    const s = this.standby;
+  /** 占用运行器：首候选且待命的没被占用且账号没被排除就用它，否则另起临时运行器（create 抛错原样抛出） */
+  private acquire(step: TextRouteStep, useStandby: boolean, exclude: readonly string[]): Lease {
+    const s = useStandby ? this.standby : null;
     if (s && !s.taken && !(s.runner.accountId && exclude.includes(s.runner.accountId))) {
       if (s.runner.oneShot) {
         s.taken = true;
@@ -280,7 +291,10 @@ export class TranslateEngine {
       }
       return { runner: s.runner, slot: s };
     }
-    const runner = this.o.factory.create(route, exclude.length ? { exclude } : undefined);
+    const opts: TranslateCreateOptions = {};
+    if (exclude.length) opts.exclude = exclude;
+    if (step.effort) opts.effort = step.effort;
+    const runner = this.o.factory.create(step, Object.keys(opts).length ? opts : undefined);
     this.temps.add(runner);
     return { runner, slot: null };
   }
@@ -313,12 +327,15 @@ export class TranslateEngine {
 
   /**
    * 执行一次翻译（全新上下文）。取消通过 signal；失败抛 Error。
-   * 失败且认出是账号额度用尽：还没输出任何译文时换下一个候选账号重试（每个账号最多试一次），候选用完抛原错误。
+   * 按配置顺序遍历候选链 [主候选, ...fallbacks]：
+   * - 同候选内额度用尽且未输出任何非空译文时换下一个账号重试；
+   * - 当前候选启动或执行失败（且未取消、未输出任何非空译文）时自动切到下一个候选；
+   * - 已输出非空增量后失败不切换，避免半截拼接。
    */
   async translate(req: TranslateEngineRequest): Promise<TranslateOutcome> {
     if (proxyPending()) await waitProxyReady();
     const route = this.config.route;
-    if (!route) throw new Error('还没选择翻译子代理，请在右侧「全局设置 → 翻译」里选择');
+    if (!route) throw new Error('请先在右侧「辅助模型」里为翻译选择账号类型与模型');
     if (this.disposed) throw new Error('翻译服务已关闭');
     const t0 = this.now();
     const gen = this.gen;
@@ -327,67 +344,91 @@ export class TranslateEngine {
       this.failures = 0;
       this.ensureStandby();
     }
-    const tried: string[] = [];
-    let lease = this.acquire(route, tried);
+    const chain = routeChain(route);
     let first: number | null = null;
-    for (;;) {
-      const runner = lease.runner;
-      let out: TranslateRunResult;
+    let lastError: unknown = null;
+
+    for (let i = 0; i < chain.length; i++) {
+      const step = chain[i]!;
+      const tried: string[] = [];
+      let lease: Lease;
       try {
-        out = await runner.run({
-          lang: req.lang,
-          text: req.text,
-          signal: req.signal,
-          onDelta: (d) => {
-            if (first === null) {
-              first = this.now() - t0;
-              this.log(`[translate] 请求到达 → 首个 delta ${first}ms`);
-            }
-            req.onDelta(d);
-          },
-          ...(req.onUsage ? { onUsage: req.onUsage } : {}),
-        });
+        if (proxyPending()) await waitProxyReady();
+        lease = this.acquire(step, i === 0, tried);
       } catch (e) {
-        const acc = errorAccount(e) ?? runner.accountId;
-        let exhausted = false;
-        if (acc && this.o.quota && !req.signal.aborted) {
-          try {
-            exhausted = this.o.quota.noteFailure(route.backend, acc, route.model, e instanceof Error ? e.message : String(e)) != null;
-          } catch { /* 记忆出错不影响翻译 */ }
-        }
-        // 先记额度再归还：待命运行器重建时候选顺序已把这个账号排到最后
-        this.release(lease, gen, exhausted);
-        if (!exhausted || !acc || first !== null || req.signal.aborted || this.disposed) throw e;
-        tried.push(acc);
-        let next: Lease;
-        try {
-          if (proxyPending()) await waitProxyReady();
-          next = this.acquire(route, tried);
-        } catch {
-          throw e;
-        }
-        const to = next.runner.accountId;
-        if (!to || tried.includes(to)) {
-          this.release(next, gen, false);
-          throw e;
-        }
-        const msg = `账号 ${this.label(route.backend, acc)} 额度已用尽，改用 ${this.label(route.backend, to)}`;
+        if (req.signal.aborted || this.disposed) throw e;
+        lastError = e;
+        continue;
+      }
+      if (i > 0) {
+        const msg = `候选模型不可用，改用 ${groupLabel(step.group)}${step.model ? ` / ${step.model}` : ''}`;
         this.log(`[translate] ${msg}`);
         try {
           req.onSwitch?.(msg);
         } catch { /* 提示失败不影响翻译 */ }
-        lease = next;
-        continue;
       }
-      const acc = runner.accountId;
-      if (acc && this.o.quota) {
+      for (;;) {
+        const runner = lease.runner;
+        let out: TranslateRunResult;
         try {
-          this.o.quota.noteSuccess(route.backend, acc, route.model);
-        } catch { /* ignore */ }
+          out = await runner.run({
+            lang: req.lang,
+            text: req.text,
+            signal: req.signal,
+            onDelta: (d) => {
+              if (d && first === null) {
+                first = this.now() - t0;
+                this.log(`[translate] 请求到达 → 首个 delta ${first}ms`);
+              }
+              req.onDelta(d);
+            },
+            ...(req.onUsage ? { onUsage: req.onUsage } : {}),
+          });
+        } catch (e) {
+          const acc = errorAccount(e) ?? runner.accountId;
+          let exhausted = false;
+          if (acc && this.o.quota && !req.signal.aborted) {
+            try {
+              exhausted = this.o.quota.noteFailure(step.backend, acc, step.model, e instanceof Error ? e.message : String(e)) != null;
+            } catch { /* 记忆出错不影响翻译 */ }
+          }
+          // 先记额度再归还：待命运行器重建时候选顺序已把这个账号排到最后
+          this.release(lease, gen, exhausted);
+          if (first !== null || req.signal.aborted || this.disposed) throw e;
+          lastError = e;
+          if (!exhausted || !acc) break;
+          tried.push(acc);
+          let next: Lease;
+          try {
+            if (proxyPending()) await waitProxyReady();
+            next = this.acquire(step, i === 0, tried);
+          } catch {
+            break;
+          }
+          const to = next.runner.accountId;
+          if (!to || tried.includes(to)) {
+            this.release(next, gen, false);
+            break;
+          }
+          const msg = `账号 ${this.label(step.backend, acc)} 额度已用尽，改用 ${this.label(step.backend, to)}`;
+          this.log(`[translate] ${msg}`);
+          try {
+            req.onSwitch?.(msg);
+          } catch { /* 提示失败不影响翻译 */ }
+          lease = next;
+          continue;
+        }
+        const acc = runner.accountId;
+        if (acc && this.o.quota) {
+          try {
+            this.o.quota.noteSuccess(step.backend, acc, step.model);
+          } catch { /* ignore */ }
+        }
+        this.release(lease, gen, false);
+        return { ...out, firstDeltaMs: first, totalMs: this.now() - t0 };
       }
-      this.release(lease, gen, false);
-      return { ...out, firstDeltaMs: first, totalMs: this.now() - t0 };
     }
+    throw lastError instanceof Error ? lastError : new Error(String(lastError ?? '翻译失败'));
   }
 
   dispose(): void {

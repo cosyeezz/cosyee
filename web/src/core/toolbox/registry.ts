@@ -9,7 +9,7 @@ export interface ToolDef {
 }
 
 export const TOOL_DEFS: readonly ToolDef[] = [
-  { id: 'vault', name: '保险箱', iconName: 'shield' },
+  { id: 'vault', name: '隐私', iconName: 'folder-lock' },
   { id: 'browser', name: '内置浏览器', iconName: 'globe' },
   { id: 'checkin', name: '每日签到', iconName: 'checkin' },
   { id: 'tailnet', name: 'Tailscale', iconName: 'tailnet' },

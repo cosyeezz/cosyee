@@ -75,7 +75,7 @@ export function piCanonicalToolOrder(): string[] {
 }
 
 export const piCapabilities = {
-  steer: true, rewind: 'fork', fork: true, compact: 'native', controlRequests: ['get_context_usage'], images: true,
+  steer: true, rewind: 'fork', fork: true, compact: 'native', controlRequests: ['get_context_usage', 'rename_session'], images: true,
 } as const;
 
 export class PiEngine extends EngineCore implements MainEngine {
@@ -471,7 +471,12 @@ export class PiEngine extends EngineCore implements MainEngine {
     });
   }
 
-  async request(subtype: string): Promise<Json> {
+  async request(subtype: string, extra?: Json): Promise<Json> {
+    if (subtype === 'rename_session') {
+      const clean = String(extra?.title ?? '').replace(/[\r\n]+/g, ' ').trim();
+      if (clean) await this.store.title(clean);
+      return { ok: true };
+    }
     if (subtype !== 'get_context_usage') throw new Error('Pi 不支持 ' + subtype);
     await this.ensure();
     const stats = await this.rpc('get_session_stats');

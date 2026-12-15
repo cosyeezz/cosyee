@@ -31,7 +31,7 @@ export interface PanelWindowEntry {
 
 export const PANEL_WINDOW_REGISTRY: Record<string, PanelWindowEntry> = {
   vault: {
-    title: '保险箱',
+    title: '隐私',
     width: 1080,
     height: 760,
     minWidth: 720,

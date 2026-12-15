@@ -75,8 +75,11 @@ let root: Root | null = null;
 let host: HTMLElement | null = null;
 let last: SessionView | null = null;
 
+let ensure: ReturnType<typeof useSessionStream>['ensureLoaded'];
 function Probe({ id }: { id: string | null }) {
-  last = useSessionStream(id, CWD, false).view;
+  const stream = useSessionStream(id, CWD, false);
+  last = stream.view;
+  ensure = stream.ensureLoaded;
   return null;
 }
 
@@ -101,6 +104,51 @@ function emit(m: ServerMsg) {
 function triggerReconnect() {
   act(() => { for (const fn of h.reconnectListeners) fn(); });
 }
+
+it('重连成功清除首次加载错误', async () => {
+  h.history.mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce({ entries: oneTurnEntries });
+  await show(SID);
+  expect(last?.loadError).toBe('offline');
+  triggerReconnect();
+  await flush();
+  expect(last?.loadError).toBeUndefined();
+});
+
+it('跨轮重连补回断线时的未完成回答', async () => {
+  h.history.mockResolvedValueOnce({ entries: oneTurnEntries.slice(0, 1) })
+    .mockResolvedValueOnce({ entries: twoTurnEntries.slice(2), range: { startLine: 3, startTurn: 1 }, hasMore: true })
+    .mockResolvedValueOnce({ version: 'v2', entries: twoTurnEntries, range: { startLine: 1, startTurn: 0 } })
+    .mockResolvedValueOnce({ version: 'v2', unchanged: true });
+  await show(SID);
+  subscribeBurst(SID, [initEvent, streamDeltaEvent]);
+  triggerReconnect();
+  emit({ t: 'status', sessionId: SID, status: 'idle' } as ServerMsg);
+  await flush();
+  expect(last?.conv.turns[0]?.answer).toBe('在的');
+  await show(null);
+  await show(SID);
+  expect(h.history.mock.calls[3]![2].since).toBe('v2');
+  expect(last?.conv.turns[0]?.answer).toBe('在的');
+  expect(last?.hasMore).toBe(false);
+});
+
+it('切换会话取消未完成的历史请求', async () => {
+  h.history.mockImplementation(() => new Promise(() => {}));
+  await show(SID);
+  await show(SID2);
+  expect(h.history.mock.calls[0]![2].signal?.aborted).toBe(true);
+});
+
+it('定位旧消息只补一次历史', async () => {
+  h.history.mockResolvedValueOnce({ entries: twoTurnEntries.slice(2), range: { startLine: 3, startTurn: 1 }, hasMore: true })
+    .mockResolvedValueOnce({ entries: oneTurnEntries, range: { startLine: 1, startTurn: 0 } });
+  await show(SID);
+  await act(async () => {
+    expect(await ensure(c => c.turns.some(t => t.userId === 'u1'), 'u1')).toBe(true);
+  });
+  expect(h.history).toHaveBeenCalledTimes(2);
+  expect(h.history.mock.calls[1]![2].locate).toBe('u1');
+});
 
 function visibleTurns(v: SessionView | null) {
   if (!v) return [];

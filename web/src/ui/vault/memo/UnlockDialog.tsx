@@ -29,7 +29,7 @@ export function UnlockDialog({ client, onUnlocked, onCancel }: UnlockDialogProps
 
   return (
     <Dialog
-      title="解锁保险箱"
+      title="解锁隐私"
       size="sm"
       dismiss="form"
       busy={busy}

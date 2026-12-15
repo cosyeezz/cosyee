@@ -49,7 +49,7 @@ export default function VaultMemoDevPage() {
     <div style={{ minHeight: '100vh', background: 'var(--ambient), var(--bg)', color: 'var(--text)', padding: 16 }}>
       {!open && (
         <button type="button" onClick={() => setOpen(true)}>
-          打开保险箱
+          打开隐私
         </button>
       )}
       {forceNarrow && <style>{'.vh { max-width: 700px; }'}</style>}

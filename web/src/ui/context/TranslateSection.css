@@ -1,8 +1,13 @@
-/* 上下文栏「翻译」小节（TranslateSection.tsx）；字段与下拉复用子代理的 .cz-sub__* 样式 */
+/* 上下文栏「辅助模型」小节（TranslateSection.tsx）；字段与下拉复用子代理与通用路线控件样式 */
+.cz-trs__stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-4);
+}
 .cz-trs__status {
   color: var(--text-2);
-  font-size: 11px;
-  line-height: 16px;
+  font-size: var(--fs-2xs);
+  line-height: 1.45;
 }
 .cz-trs__status > span:last-child {
   min-width: 0;

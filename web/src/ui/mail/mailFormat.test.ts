@@ -26,6 +26,21 @@ describe('mailFormat', () => {
     expect(buildMailDoc('<b>x</b>', true)).toContain('<base target="_blank">');
   });
 
+  it('压住邮件自带的深色模式，正文固定浅色', () => {
+    const html = '<style>@media (prefers-color-scheme: dark ) { td { color:#fff !important } }'
+      + '@media screen and (PREFERS-COLOR-SCHEME:dark){p{color:#fff}}'
+      + '@media not (prefers-color-scheme: dark){p{color:#000}}'
+      + '@media (prefers-color-scheme: light){p{color:#111}}</style>';
+    const doc = buildMailDoc(html, false);
+    expect(doc).not.toMatch(/prefers-color-scheme\s*:\s*dark/i);
+    expect(doc).toContain('@media (max-width:0px) { td');
+    expect(doc).toContain('@media screen and (max-width:0px){p');
+    expect(doc).toContain('@media not (max-width:0px){p');
+    expect(doc).toContain('(prefers-color-scheme: light)');
+    expect(doc).toContain('<meta name="color-scheme" content="light only">');
+    expect(doc).toContain('color-scheme:light only!important');
+  });
+
   it('列表日期：今天时分、昨天、今年月日、往年年月日', () => {
     const now = new Date(2026, 11, 9, 15, 0).getTime();
     expect(listDate(new Date(2026, 11, 9, 9, 5).getTime(), now)).toBe('09:05');

@@ -92,7 +92,7 @@ export interface MailGuideStep {
 }
 
 export interface MailPreset {
-  id: 'gmail' | 'qq' | '163' | 'outlook' | 'custom';
+  id: 'gmail' | 'qq' | '163' | 'outlook' | 'icloud' | 'custom';
   name: string;
   host: string;
   port: number;

@@ -632,7 +632,7 @@ export default function MailDevPage() {
   const { open, renderTab } = useVaultPreview();
   const hub = (
     <VaultHub key={scene} open={open && (isWindow || scene !== 'notice')} mode={isWindow ? 'window' : 'dock'}
-      target={{ tab: 'mail', seq: 1 }} onClose={() => undefined} onPopout={() => undefined}
+      target={{ tab: 'mail', seq: 1 }} onClose={() => undefined}
       renderTab={(tab, ctx) => tab === 'mail'
         ? <MailTab ctx={ctx} client={client} initialView={initialView} initialSelectMode={initialSelectMode} />
         : renderTab(tab, ctx)} />

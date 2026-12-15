@@ -4,7 +4,7 @@
 import fs from 'node:fs';
 import { scheduler } from '../scheduler/index.js';
 import path from 'node:path';
-import type { CachePoint, DelegateEffort, TranslateRoute } from '@cosyee/shared';
+import type { CachePoint, DelegateEffort } from '@cosyee/shared';
 import { agyAccountArgs, agyGeminiDir } from '../accounts/agy-env.js';
 import { dshAccountArgs } from '../accounts/dsh-env.js';
 import { type AcpAccountRef, type AcpFlavor, AcpPool, type AcpPoolBaseOptions } from '../delegate/acpPool.js';
@@ -14,14 +14,15 @@ import { dshAcpFlavor } from '../delegate/dshAcp.js';
 import { writeDshTextOnlyPatch } from '../delegate/dshPatch.js';
 import { KIROCLI_AGENT_ID, kirocliAcpFlavor } from '../delegate/kirocliAcp.js';
 import type { Json } from '../transcript.js';
-import { NoTranslateAccountError, pickAccount, type TranslateCreateOptions, type TranslateRun, type TranslateRunResult, type TranslateRunner } from './engine.js';
+import { NoTranslateAccountError, pickAccount, type TextRouteStep, type TranslateCreateOptions, type TranslateRun, type TranslateRunResult, type TranslateRunner } from './engine.js';
 import { translateSystemPromptHot, translateUserMessage } from './prompt.js';
 
 export type AcpTranslateBackend = 'agy' | 'codebuddy' | 'dsh' | 'kirocli';
 
 export const AGY_TRANSLATOR_AGENT = 'cosyee-translator';
 const AGY_MAIL_AGENT = 'cosyee-mail-triage';
-type TextPurpose = 'translate' | 'mail';
+const AGY_TITLE_AGENT = 'cosyee-title-gen';
+type TextPurpose = 'translate' | 'mail' | 'title';
 
 /** agy 翻译智能体文件：不声明任何工具 */
 export function agyTranslatorAgentContent(): string {
@@ -29,12 +30,14 @@ export function agyTranslatorAgentContent(): string {
 }
 
 function ensureAgyTextAgent(geminiDir: string, purpose: TextPurpose): string {
-  const name = purpose === 'mail' ? AGY_MAIL_AGENT : AGY_TRANSLATOR_AGENT;
+  const name = purpose === 'mail' ? AGY_MAIL_AGENT : purpose === 'title' ? AGY_TITLE_AGENT : AGY_TRANSLATOR_AGENT;
   const dir = path.join(geminiDir, 'config', 'agents');
   const file = path.join(dir, `${name}.md`);
   const content = purpose === 'mail'
     ? ['---', `name: ${name}`, 'description: Mail triage.', 'tools: []', '---', '', 'Follow the system instructions. Do not use tools.', ''].join('\n')
-    : agyTranslatorAgentContent();
+    : purpose === 'title'
+      ? ['---', `name: ${name}`, 'description: Session title generator.', 'tools: []', '---', '', 'Follow the system instructions. Do not use tools.', ''].join('\n')
+      : agyTranslatorAgentContent();
   const st = fs.lstatSync(file, { throwIfNoEntry: false });
   if (st && !st.isFile()) throw new Error(`无法写入 agy 文本智能体：${file}`);
   if (st && fs.readFileSync(file, 'utf8') === content) return name;
@@ -93,7 +96,7 @@ export function translateFlavor(backend: AcpTranslateBackend, purpose: TextPurpo
           _meta: {
             kiro: {
               modeId: KIROCLI_AGENT_ID,
-              customAgents: [{ id: KIROCLI_AGENT_ID, description: purpose === 'mail' ? 'Mail triage' : 'Translation engine', prompt: systemPrompt ?? '', tools: [], model: 'auto' }],
+              customAgents: [{ id: KIROCLI_AGENT_ID, description: purpose === 'mail' ? 'Mail triage' : purpose === 'title' ? 'Session title generator' : 'Translation engine', prompt: systemPrompt ?? '', tools: [], model: 'auto' }],
             },
           },
         }),
@@ -111,7 +114,7 @@ const LOWEST_EFFORT: Record<AcpTranslateBackend, DelegateEffort | null> = {
 
 export interface AcpTranslateDeps {
   bin(backend: AcpTranslateBackend): string | null;
-  candidates(route: TranslateRoute): string[];
+  candidates(route: TextRouteStep): string[];
   accountFor(backend: AcpTranslateBackend, id: string): AcpAccountRef | null;
   cwd(): string;
   purpose?: TextPurpose;
@@ -143,7 +146,7 @@ export class AcpTranslatePools {
     return p;
   }
 
-  create(route: TranslateRoute, opts?: TranslateCreateOptions): TranslateRunner {
+  create(route: TextRouteStep, opts?: TranslateCreateOptions): TranslateRunner {
     const backend = route.backend as AcpTranslateBackend;
     const bin = this.deps.bin(backend);
     if (!bin) throw new Error(`没有安装 ${translateFlavor(backend).label} CLI`);
@@ -172,7 +175,7 @@ export class AcpTranslatePools {
       schedule: { kind: 'interval', everyMs: 60_000 },
       run: () => { if (!disposed) pool.prewarm(bin, cwd, account); },
     }, `${account.id}:${++runnerSequence}`);
-    const effort = opts?.effort ?? LOWEST_EFFORT[backend];
+    const effort = backend === 'kirocli' ? null : (opts?.effort ?? route.effort ?? LOWEST_EFFORT[backend]);
 
     const run = async (r: TranslateRun): Promise<TranslateRunResult> => {
       if (r.images?.length) throw new Error('该模型路线不支持图片');

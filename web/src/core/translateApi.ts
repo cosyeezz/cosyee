@@ -1,5 +1,5 @@
-// 选中翻译的接口：设置读写、流式翻译（NDJSON）、删除译文。协议见 shared/src/translate.ts。
-import type { TranslateConfig, TranslateEvent, TranslateRequest, TranslateState } from '@cosyee/shared';
+// 辅助模型与选中翻译接口：辅助模型统一配置读写（/api/auxiliary/config）、流式翻译（NDJSON）、删除译文。
+import type { AuxiliaryModelsConfig, AuxiliaryModelsState, TranslateEvent, TranslateRequest } from '@cosyee/shared';
 import { ApiError } from './api';
 
 async function json<T>(method: 'GET' | 'POST' | 'DELETE', url: string, body?: unknown): Promise<T> {
@@ -16,9 +16,13 @@ async function json<T>(method: 'GET' | 'POST' | 'DELETE', url: string, body?: un
   return raw as T;
 }
 
+export const auxiliaryApi = {
+  config: () => json<AuxiliaryModelsState>('GET', '/api/auxiliary/config'),
+  saveConfig: (c: AuxiliaryModelsConfig) => json<AuxiliaryModelsState>('POST', '/api/auxiliary/config', c),
+};
+
 export const translateApi = {
-  config: () => json<TranslateState>('GET', '/api/translate/config'),
-  saveConfig: (c: TranslateConfig) => json<TranslateState>('POST', '/api/translate/config', c),
+  ...auxiliaryApi,
   remove: (sessionId: string, entryId: string) =>
     json<{ ok: true }>('DELETE', `/api/sessions/${encodeURIComponent(sessionId)}/translations/${encodeURIComponent(entryId)}`),
 };

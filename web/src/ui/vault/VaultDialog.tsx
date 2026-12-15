@@ -120,7 +120,7 @@ export function VaultDialog({ onClose, status: statusProp, initialView = 'main',
   );
 
   if (!status) {
-    body = <p className="cz-vault-text cz-vault-text--muted">正在读取保险箱状态…</p>;
+    body = <p className="cz-vault-text cz-vault-text--muted">正在读取隐私同步状态…</p>;
   } else if (view === 'code' && setup) {
     const until = new Date(setup.expiresAt);
     const hhmm = `${String(until.getHours()).padStart(2, '0')}:${String(until.getMinutes()).padStart(2, '0')}`;
@@ -154,7 +154,7 @@ export function VaultDialog({ onClose, status: statusProp, initialView = 'main',
   } else if (view === 'recovery') {
     body = (
       <>
-        <p className="cz-vault-text">输入开启保险箱时保存的恢复码。大小写、空格和横线都可以忽略。</p>
+        <p className="cz-vault-text">输入开启隐私同步时保存的恢复码。大小写、空格和横线都可以忽略。</p>
         <TextField
           data-autofocus
           className="cz-vault-input"
@@ -172,7 +172,7 @@ export function VaultDialog({ onClose, status: statusProp, initialView = 'main',
       <>
         <Button disabled={!!busy} onClick={() => { setView('main'); setError(null); }}>返回</Button>
         <Button variant="primary" disabled={!code.trim() || !!busy} loading={busy === 'join'} onClick={() => void join()}>
-          {busy === 'join' ? '正在加入…' : '加入保险箱'}
+          {busy === 'join' ? '正在加入…' : '加入隐私同步'}
         </Button>
       </>
     );
@@ -183,7 +183,7 @@ export function VaultDialog({ onClose, status: statusProp, initialView = 'main',
         body = (
           <>
             <p className="cz-vault-text">
-              保险箱把加密数据存在你 GitHub 账号下的私有仓库里，需要本机的 GitHub CLI（gh）{status.state === 'gh_missing' ? '。' : '先登录。'}
+              隐私同步把加密数据存在你 GitHub 账号下的私有仓库里，需要本机的 GitHub CLI（gh）{status.state === 'gh_missing' ? '。' : '先登录。'}
             </p>
             {status.ghHint && (
               <div className="cz-vault-hint">
@@ -215,7 +215,7 @@ export function VaultDialog({ onClose, status: statusProp, initialView = 'main',
           <>
             <Button disabled={busy === 'confirm'} onClick={close}>取消</Button>
             <Button variant="primary" disabled={!!busy} loading={busy === 'begin'} onClick={() => void begin()}>
-              {busy === 'begin' ? '生成恢复码…' : '开启保险箱'}
+              {busy === 'begin' ? '生成恢复码…' : '开启隐私同步'}
             </Button>
           </>
         );
@@ -224,7 +224,7 @@ export function VaultDialog({ onClose, status: statusProp, initialView = 'main',
         body = (
           <>
             <p className="cz-vault-text">
-              云端已有保险箱。正在向同一 Tailscale 账号下的在线设备请求密钥，对方在线时会自动完成，不用操作。
+              云端已有隐私同步仓库。正在向同一 Tailscale 账号下的在线设备请求密钥，对方在线时会自动完成，不用操作。
             </p>
             {status.joiningSince && <Facts rows={[['开始请求', relTime(status.joiningSince, now)]]} />}
             <button type="button" className="cz-vault-link" onClick={() => { setView('recovery'); setError(null); }}>
@@ -296,7 +296,7 @@ export function VaultDialog({ onClose, status: statusProp, initialView = 'main',
         <span className="cz-vault-head">
           <span className="cz-vault-head__ic"><Icon name="lock" size={16} /></span>
           <span className="cz-vault-head__text">
-            <span className="cz-vault-head__title">{view === 'code' ? '保存恢复码' : view === 'recovery' ? '输入恢复码' : '保险箱'}</span>
+            <span className="cz-vault-head__title">{view === 'code' ? '保存恢复码' : view === 'recovery' ? '输入恢复码' : '隐私同步'}</span>
             {tone && view === 'main' && (
               <span className="cz-vault-head__state">
                 <StatusDot tone={tone.tone} />
@@ -306,7 +306,7 @@ export function VaultDialog({ onClose, status: statusProp, initialView = 'main',
           </span>
         </span>
       )}
-      label="保险箱"
+      label="隐私同步"
       size="md"
       dismiss={isForm ? 'form' : 'outside'}
       guard={guard}

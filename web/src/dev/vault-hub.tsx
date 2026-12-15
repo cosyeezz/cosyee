@@ -152,7 +152,7 @@ function FakeApp({ hubOpen, onToggle }: { hubOpen: boolean; onToggle: () => void
       <div className="vh-app__top">
         <span className="vh-app__brand">Cosyee</span>
         <span className="vh-app__spacer" />
-        <button type="button" className={`vh-app__tool${hubOpen ? ' is-on' : ''}`} onClick={onToggle} title="保险箱">
+        <button type="button" className={`vh-app__tool${hubOpen ? ' is-on' : ''}`} onClick={onToggle} title="隐私">
           <Shield size={16} />
         </button>
         <button type="button" className="vh-app__tool" title="内置浏览器"><Icon name="globe" size={16} /></button>
@@ -252,7 +252,7 @@ function Hub({ dir, scene, setScene, tab, setTab, mode, setMode, width, height, 
       className={`vh vh--${dir}${mode === 'window' ? ' vh--window' : ''}${narrow ? ' is-narrow' : ''}`}
       style={{ width, height }}
       role="dialog"
-      aria-label="保险箱"
+      aria-label="隐私"
     >
       <header className="vh-head">
         <div className="vh-head__start">
@@ -261,7 +261,7 @@ function Hub({ dir, scene, setScene, tab, setTab, mode, setMode, width, height, 
               <Icon name={listShown ? 'sidebar-collapse' : 'sidebar-expand'} size={16} />
             </IconButton>
           )}
-          <span className="vh-head__title"><Shield size={16} /><span>保险箱</span></span>
+          <span className="vh-head__title"><Shield size={16} /><span>隐私</span></span>
         </div>
         {locked ? <span /> : (
           <SegmentedControl
@@ -368,7 +368,7 @@ function LockScreen({ autoLock, onUnlock }: { autoLock: { value: number; unit: U
     <div className="vh-lock">
       <form className="vh-lock__card" onSubmit={(e) => { e.preventDefault(); submit(); }}>
         <span className="vh-lock__badge"><Shield size={26} /></span>
-        <h2 className="vh-lock__title">保险箱已上锁</h2>
+        <h2 className="vh-lock__title">隐私已上锁</h2>
         <p className="vh-lock__sub">输入主密码查看账号、备忘、动态码、登录态和邮件</p>
         <div key={shake} className={`vh-lock__row${shake ? ' is-shake' : ''}`}>
           <TextField
@@ -1049,7 +1049,7 @@ function SessionDetail({ s, ...p }: DetailProps & { s: Session }) {
         <Field label="账号">{s.account}</Field>
         <Field label="浏览器配置">{s.profile}</Field>
         <Field label="登录凭据" actions={<button type="button" className="vh-link vh-link--btn">更换</button>}>
-          {s.source === '邮箱' ? '保险箱 · Google（含动态码）' : '未关联，登录时手动输入'}
+          {s.source === '邮箱' ? '隐私 · Google（含动态码）' : '未关联，登录时手动输入'}
         </Field>
         <Field label="来源">{s.source}</Field>
       </div>
@@ -1228,7 +1228,7 @@ function SettingsPane({ tab, autoLock }: { tab: HubTab; autoLock: { value: numbe
   }
   return (
     <div className="vh-dscroll">
-      <DetailHead title="保险箱设置" sub="主密码、同步与 AI 整理" />
+      <DetailHead title="隐私设置" sub="主密码、同步与 AI 整理" />
       <div className="vh-section">
         <h3>安全</h3>
         <SetRow label="主密码" value="已设置" action="修改" />

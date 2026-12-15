@@ -30,6 +30,15 @@ describe('api.prefetchHistory 多槽预取', () => {
     vi.useRealTimers();
   });
 
+  it.each([true, false])('消费方可中止历史请求，预取=%s', (prefetch) => {
+    fetchMock.mockImplementation(() => new Promise(() => {}));
+    const controller = new AbortController();
+    if (prefetch) api.prefetchHistory('s1', CWD);
+    void api.history('s1', CWD, { turns: HISTORY_PAGE_TURNS, signal: controller.signal });
+    controller.abort();
+    expect(fetchMock.mock.calls[0]![1].signal?.aborted).toBe(true);
+  });
+
   it('多个会话并行预取各自独立消费（含带 since 与不带 since）', async () => {
     fetchMock
       .mockResolvedValueOnce(okJson({ version: 'v1', entries: [] }))

@@ -1,9 +1,10 @@
 // 工作空间列表与持久化：~/.cosyee/state.json = { workspaces, current, unread }，原子写。
 import { isEngineId } from './engine/sessionEngines.js';
+import type { EngineId } from './engine/types.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { isLockedTool, DEFAULT_SPEECH_EDGE_VOICE, DEFAULT_SPEECH_END_SILENCE_MS, DEFAULT_SPEECH_MONTHLY_CAP_YUAN, DEFAULT_SPEECH_SETTINGS, DEFAULT_SPEECH_VOICE, DEFAULT_SPEECH_VOICE3, DEFAULT_SUBAGENTS, DEFAULT_TRANSLATE_CONFIG, DEFAULT_VIDEO_SETTINGS, copyTranslateConfig, isTranslateLang, ACCOUNT_FAMILIES, isAccountFamily, DELEGATE_ACCOUNT_GROUPS, DELEGATE_BACKEND_IDS, DELEGATE_EFFORTS, MODEL_ALIASES, SKILL_MODES, SKILL_STAGES, SUBAGENT_MODES, backendForGroup, isDelegateAccountGroup, isDelegateBackendId, sanitizeDelegateTuning, type AccountFamily, type CollabSettings, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateProbeRecord, type DelegateProbeStale, type DelegateTuning, type Effort, type HandoffChoice, type HandoffPref, type ModelAlias, type PeerOrigin, type PlanStatus, type ReplyMap, type SessionConfig, type SkillMode, type SkillStageKey, type SpeechBillingPolicy, type SpeechPronunciationRule, type SpeechProvider, type SpeechSettings, type StopInfo, type StopKind, type StopState, type SubagentConfig, type SubagentMode, type SubagentRoute, type SubagentRouteStep, type SubagentTypeOverrides, type ToolProfile, type TranslateConfig, type VideoSettings, type Workspace } from '@cosyee/shared';
+import { isLockedTool, DEFAULT_SPEECH_EDGE_VOICE, DEFAULT_SPEECH_END_SILENCE_MS, DEFAULT_SPEECH_MONTHLY_CAP_YUAN, DEFAULT_SPEECH_SETTINGS, DEFAULT_SPEECH_VOICE, DEFAULT_SPEECH_VOICE3, DEFAULT_SUBAGENTS, DEFAULT_AUXILIARY_MODELS_CONFIG, DEFAULT_AUXILIARY_TITLE_CONFIG, DEFAULT_AUXILIARY_TRANSLATE_CONFIG, DEFAULT_VIDEO_SETTINGS, copyAuxiliaryModelsConfig, copyAuxiliaryTitleConfig, copyAuxiliaryTranslateConfig, isTranslateLang, ACCOUNT_FAMILIES, isAccountFamily, DELEGATE_ACCOUNT_GROUPS, DELEGATE_BACKEND_IDS, DELEGATE_EFFORTS, MODEL_ALIASES, SKILL_MODES, SKILL_STAGES, SUBAGENT_MODES, backendForGroup, isDelegateAccountGroup, isDelegateBackendId, sanitizeDelegateTuning, type AccountFamily, type AuxiliaryModelsConfig, type AuxiliaryTitleConfig, type AuxiliaryTranslateConfig, type CollabSettings, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateProbeRecord, type DelegateProbeStale, type DelegateTuning, type Effort, type HandoffChoice, type HandoffPref, type ModelAlias, type PeerOrigin, type PlanStatus, type ReplyMap, type SessionConfig, type SkillMode, type SkillStageKey, type SpeechBillingPolicy, type SpeechPronunciationRule, type SpeechProvider, type SpeechSettings, type StopInfo, type StopKind, type StopState, type SubagentConfig, type SubagentMode, type SubagentRoute, type SubagentRouteStep, type SubagentTypeOverrides, type ToolProfile, type VideoSettings, type Workspace } from '@cosyee/shared';
 import { sanitizeIdleCompact, DEFAULT_DELEGATE_MAX_RUNS, DELEGATE_MAX_RUNS_LIMIT, DEFAULT_MAIL_SETTINGS, DEFAULT_VAULT_SETTINGS, isVaultAutoLock, type VaultSettings, type VaultSettingsPatch, DEFAULT_PROMPT_COUNTDOWN, MAIL_AI_BACKENDS, MAIL_SYNC_CHOICES, type IdleCompactSettings, type MailSettings, type PromptCountdownSettings, type SessionOrigin } from '@cosyee/shared';
 import { readApiConfig } from './accounts/api-config.js';
 import { cosyeeHome, defaultCollabWorkspace, isSafeId, normalizeDir, pathKey } from './paths.js';
@@ -35,8 +36,12 @@ export interface PersistedState {
   /** 按主会话账号 id 记住的最后一次模型配置（模型 + 思考强度）：新会话草稿切到该账号时自动选回 */
   accountConfigs: Record<string, SessionConfig>;
   engineConfigs?: Record<string, SessionConfig>;
-  /** 上次新会话底栏选的执行账号 id；下次新建会话默认选它（账号已删除 / 停用 / 未登录时前端忽略） */
+  /** 上次新会话底栏选的主代理类型（claude / agy / pi / codex）；缺省按 claude */
+  lastDraftEngine?: EngineId;
+  /** 上次新会话底栏选的执行账号 id（Claude，兼容旧字段）；下次新建会话默认选它（账号已删除 / 停用 / 未登录时前端忽略） */
   lastDraftAccount?: string;
+  /** 按主代理类型记住的上次新会话执行账号 id（claude / agy / pi / codex 各自独立记忆） */
+  lastDraftAccounts?: Partial<Record<EngineId, string>>;
   /** 「交给新会话」的设置记忆：key = 原会话交接前的账号 id，值 = 整理用 / 新会话用各一组（账号、模型、思考程度） */
   handoffPrefs: Record<string, HandoffPref>;
   /** 手动置顶：会话 id -> 所属工作空间与置顶时间；一直保留到取消置顶 */
@@ -133,8 +138,8 @@ export interface PersistedState {
   promptCountdown?: PromptCountdownSettings;
   /** 语音设置（提供方、音色、语速、自定义热词） */
   speech?: SpeechSettings;
-  /** 选中翻译设置（翻译子代理路线 + 是否常驻热进程） */
-  translate?: TranslateConfig;
+  /** 辅助模型统一设置（翻译、会话标题等） */
+  auxiliary?: AuxiliaryModelsConfig;
   /** 邮件模块设置（后台同步间隔、远程图片、AI 整理、微软 OAuth 自定义应用） */
   mail?: MailSettings;
   vault?: VaultSettings;
@@ -597,28 +602,48 @@ export function sanitizeRouteSteps(v: unknown, mainGroup: DelegateAccountGroup):
   return out;
 }
 
-/**
- * 翻译设置：结构不合法返回 null；route 的 backend / group 必须合法且互相一致（model 不合法落回 null），
- * 不合法的 route 视为未选择。翻译固定不开思考，所以不保留 effort。
- */
-export function sanitizeTranslateConfig(v: unknown): TranslateConfig | null {
+/** 辅助模型·翻译设置：结构或路线不合法返回 null；保留 effort 与单层去重 fallbacks */
+export function sanitizeAuxiliaryTranslateConfig(v: unknown): AuxiliaryTranslateConfig | null {
   if (!isPlainObj(v)) return null;
-  let route: TranslateConfig['route'] = null;
+  let route: SubagentRoute | null = null;
   if (v.route !== null && v.route !== undefined) {
-    const r = isPlainObj(v.route) ? v.route : null;
-    if (!r || !isDelegateAccountGroup(r.group) || r.backend !== backendForGroup(r.group)) return null;
-    route = {
-      backend: backendForGroup(r.group),
-      group: r.group,
-      model: typeof r.model === 'string' && DELEGATE_MODEL_RE.test(r.model) ? r.model : null,
-    };
+    route = sanitizeRoute(v.route);
+    if (!route) return null;
   }
+  const target = isTranslateLang(v.target) ? v.target : DEFAULT_AUXILIARY_TRANSLATE_CONFIG.target;
+  let alt = isTranslateLang(v.alt) ? v.alt : DEFAULT_AUXILIARY_TRANSLATE_CONFIG.alt;
+  if (alt === target) alt = target === 'zh' ? 'en' : 'zh';
   return {
     route,
-    warm: v.warm === undefined ? DEFAULT_TRANSLATE_CONFIG.warm : v.warm === true,
-    target: isTranslateLang(v.target) ? v.target : DEFAULT_TRANSLATE_CONFIG.target,
-    alt: isTranslateLang(v.alt) ? v.alt : DEFAULT_TRANSLATE_CONFIG.alt,
+    warm: v.warm === undefined ? DEFAULT_AUXILIARY_TRANSLATE_CONFIG.warm : v.warm === true,
+    target,
+    alt,
   };
+}
+
+/** 辅助模型·会话标题设置：结构或路线不合法返回 null；保留 effort 与单层去重 fallbacks */
+export function sanitizeAuxiliaryTitleConfig(v: unknown): AuxiliaryTitleConfig | null {
+  if (!isPlainObj(v)) return null;
+  let route: SubagentRoute | null = null;
+  if (v.route !== null && v.route !== undefined) {
+    route = sanitizeRoute(v.route);
+    if (!route) return null;
+  }
+  return { route };
+}
+
+/** 辅助模型统一设置：非对象返回 null；显式传入非法子项返回 null，未传子项使用默认值 */
+export function sanitizeAuxiliaryConfig(v: unknown): AuxiliaryModelsConfig | null {
+  if (!isPlainObj(v)) return null;
+  const translate = v.translate !== undefined
+    ? sanitizeAuxiliaryTranslateConfig(v.translate)
+    : copyAuxiliaryTranslateConfig(DEFAULT_AUXILIARY_TRANSLATE_CONFIG);
+  if (!translate) return null;
+  const title = v.title !== undefined
+    ? sanitizeAuxiliaryTitleConfig(v.title)
+    : copyAuxiliaryTitleConfig(DEFAULT_AUXILIARY_TITLE_CONFIG);
+  if (!title) return null;
+  return { translate, title };
 }
 
 const MAIL_GUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -869,7 +894,7 @@ function applySubagentPresetsV2(cfg: SubagentConfig): void {
 function emptyState(): PersistedState {
   const subagents = structuredClone(DEFAULT_SUBAGENTS);
   const profiles = ToolProfiles.migrate({ subagents, disabledTools: [], disabledAgents: [] });
-  return { workspaces: [], current: null, unread: {}, defaults: null, accountConfigs: {}, handoffPrefs: {}, pinned: {}, autoPinned: {}, deleted: {}, skillOverrides: {}, evolveEnabled: true, sessionConfigs: {}, forks: {}, replies: {}, disabledTools: [], knownTools: [], knownDeferredTools: [], disabledAgents: [], subagentPresets: 2, compactWindow: null, subagents, ...profiles, accounts: { list: [], active: null, sessions: {} }, delegateDefaultAccounts: {}, disabledAccounts: {}, agyAccounts: { list: [], active: null }, codexAccounts: { list: [], active: null }, codebuddyAccounts: { list: [], active: null }, dshAccounts: { list: [], active: null }, piAccounts: { list: [], active: null }, stops: {}, inflight: {}, video: { ...DEFAULT_VIDEO_SETTINGS }, speech: { ...DEFAULT_SPEECH_SETTINGS, hotwords: [] }, translate: copyTranslateConfig(DEFAULT_TRANSLATE_CONFIG), mail: copyMailSettings(DEFAULT_MAIL_SETTINGS), vault: copyVaultSettings(DEFAULT_VAULT_SETTINGS), delegateTuning: { extraDenied: {}, allowed: {} }, delegateProbe: {}, plans: {}, planOrigins: {}, handoffOrigins: {}, sendOrigins: {}, sessionPeers: {}, sessionCreatedBy: {}, skillOptSessions: {}, collab: {} };
+  return { workspaces: [], current: null, unread: {}, defaults: null, accountConfigs: {}, handoffPrefs: {}, pinned: {}, autoPinned: {}, deleted: {}, skillOverrides: {}, evolveEnabled: true, sessionConfigs: {}, forks: {}, replies: {}, disabledTools: [], knownTools: [], knownDeferredTools: [], disabledAgents: [], subagentPresets: 2, compactWindow: null, subagents, ...profiles, accounts: { list: [], active: null, sessions: {} }, delegateDefaultAccounts: {}, disabledAccounts: {}, agyAccounts: { list: [], active: null }, codexAccounts: { list: [], active: null }, codebuddyAccounts: { list: [], active: null }, dshAccounts: { list: [], active: null }, piAccounts: { list: [], active: null }, stops: {}, inflight: {}, video: { ...DEFAULT_VIDEO_SETTINGS }, speech: { ...DEFAULT_SPEECH_SETTINGS, hotwords: [] }, auxiliary: copyAuxiliaryModelsConfig(DEFAULT_AUXILIARY_MODELS_CONFIG), mail: copyMailSettings(DEFAULT_MAIL_SETTINGS), vault: copyVaultSettings(DEFAULT_VAULT_SETTINGS), delegateTuning: { extraDenied: {}, allowed: {} }, delegateProbe: {}, plans: {}, planOrigins: {}, handoffOrigins: {}, sendOrigins: {}, sessionPeers: {}, sessionCreatedBy: {}, skillOptSessions: {}, collab: {} };
 }
 
 function entries(v: unknown): [string, Record<string, unknown>][] {
@@ -918,8 +943,24 @@ function sanitize(raw: unknown): PersistedState {
       s.accountConfigs[aid] = { model: c.model, effort: c.effort as Effort };
     }
   }
+  if (isEngineId(o.lastDraftEngine)) {
+    s.lastDraftEngine = o.lastDraftEngine;
+  }
   if (typeof o.lastDraftAccount === 'string' && (o.lastDraftAccount === 'default' || ACCOUNT_ID_RE.test(o.lastDraftAccount))) {
     s.lastDraftAccount = o.lastDraftAccount;
+  }
+  if (o.lastDraftAccounts && typeof o.lastDraftAccounts === 'object' && !Array.isArray(o.lastDraftAccounts)) {
+    for (const [eng, aid] of Object.entries(o.lastDraftAccounts as Record<string, unknown>)) {
+      if (!isEngineId(eng) || typeof aid !== 'string') continue;
+      if (!(aid === 'default' || ACCOUNT_ID_RE.test(aid))) continue;
+      (s.lastDraftAccounts ??= {})[eng] = aid;
+    }
+  }
+  // 兼容同步：旧 state.json 只有 lastDraftAccount，或只写了 lastDraftAccounts.claude 时保持两边一致
+  if (s.lastDraftAccount && !s.lastDraftAccounts?.claude) {
+    (s.lastDraftAccounts ??= {}).claude = s.lastDraftAccount;
+  } else if (!s.lastDraftAccount && s.lastDraftAccounts?.claude) {
+    s.lastDraftAccount = s.lastDraftAccounts.claude;
   }
   for (const [id, e] of entries(o.pinned)) s.pinned[id] = { cwd: e.cwd as string, pinnedAt: num(e.pinnedAt, 0) };
   for (const [id, e] of entries(o.autoPinned)) {
@@ -1178,7 +1219,7 @@ function sanitize(raw: unknown): PersistedState {
   s.video = sanitizeVideoSettings(o.video, DEFAULT_VIDEO_SETTINGS);
   s.promptCountdown = sanitizePromptCountdown(o.promptCountdown, DEFAULT_PROMPT_COUNTDOWN);
   s.speech = sanitizeSpeechSettings(o.speech, DEFAULT_SPEECH_SETTINGS);
-  s.translate = sanitizeTranslateConfig(o.translate) ?? copyTranslateConfig(DEFAULT_TRANSLATE_CONFIG);
+  s.auxiliary = sanitizeAuxiliaryConfig(o.auxiliary) ?? copyAuxiliaryModelsConfig(DEFAULT_AUXILIARY_MODELS_CONFIG);
   s.vault = sanitizeVaultSettings(o.vault);
   s.mail = sanitizeMailSettings(o.mail, DEFAULT_MAIL_SETTINGS);
   s.delegateTuning = sanitizeDelegateTuning(o.delegateTuning);
@@ -1691,16 +1732,16 @@ export class StateStore {
     }
   }
 
-  /** 读取翻译设置（副本） */
-  getTranslateConfig(): TranslateConfig {
-    return copyTranslateConfig(this.data.translate ?? DEFAULT_TRANSLATE_CONFIG);
+  /** 读取辅助模型统一设置（深拷贝） */
+  getAuxiliaryConfig(): AuxiliaryModelsConfig {
+    return copyAuxiliaryModelsConfig(this.data.auxiliary ?? DEFAULT_AUXILIARY_MODELS_CONFIG);
   }
 
-  /** 保存翻译设置（调用方已用 sanitizeTranslateConfig 校验） */
-  setTranslateConfig(c: TranslateConfig): TranslateConfig {
-    this.data.translate = copyTranslateConfig(c);
+  /** 保存辅助模型统一设置（清洗后落盘并返回深拷贝） */
+  setAuxiliaryConfig(cfg: AuxiliaryModelsConfig): AuxiliaryModelsConfig {
+    this.data.auxiliary = sanitizeAuxiliaryConfig(cfg) ?? copyAuxiliaryModelsConfig(DEFAULT_AUXILIARY_MODELS_CONFIG);
     this.save();
-    return this.getTranslateConfig();
+    return this.getAuxiliaryConfig();
   }
 
   /** 读取邮件设置（副本） */
@@ -1852,12 +1893,31 @@ export class StateStore {
     this.save();
   }
 
-  /** 记住上次新会话选的账号（空 / 不合法 = 清掉，下次回落新会话默认账号）；有变化才落盘 */
-  setLastDraftAccount(account: string | null | undefined): void {
+  /** 记住上次新会话底栏选的主代理类型；有变化才落盘 */
+  setLastDraftEngine(engine: EngineId): void {
+    if (!isEngineId(engine)) return;
+    if (this.data.lastDraftEngine === engine) return;
+    this.data.lastDraftEngine = engine;
+    this.save();
+  }
+
+  /** 记住上次新会话选的账号（按主代理类型分别记忆；空 / 不合法 = 清掉，下次回落该类型默认账号）；有变化才落盘 */
+  setLastDraftAccount(account: string | null | undefined, engine: EngineId = 'claude'): void {
+    if (!isEngineId(engine)) return;
     const last = account && (account === 'default' || ACCOUNT_ID_RE.test(account)) ? account : undefined;
-    if (this.data.lastDraftAccount === last) return;
-    if (last) this.data.lastDraftAccount = last;
-    else delete this.data.lastDraftAccount;
+    const prevMapVal = this.data.lastDraftAccounts?.[engine];
+    const prevLegacy = engine === 'claude' ? this.data.lastDraftAccount : undefined;
+    if (prevMapVal === last && (engine !== 'claude' || prevLegacy === last)) return;
+    if (last) {
+      (this.data.lastDraftAccounts ??= {})[engine] = last;
+    } else if (this.data.lastDraftAccounts) {
+      delete this.data.lastDraftAccounts[engine];
+      if (Object.keys(this.data.lastDraftAccounts).length === 0) delete this.data.lastDraftAccounts;
+    }
+    if (engine === 'claude') {
+      if (last) this.data.lastDraftAccount = last;
+      else delete this.data.lastDraftAccount;
+    }
     this.save();
   }
 

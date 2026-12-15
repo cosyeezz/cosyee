@@ -99,7 +99,7 @@
                           }
                         },
                         { "type": "Text", "props": { "id": "cred-h", "label": "一键登录凭据", "variant": "caption", "tone": "muted" } },
-                        { "type": "Select", "props": { "id": "cred", "options": ["保险箱 · Google a@gmail.com"], "size": "sm" } },
+                        { "type": "Select", "props": { "id": "cred", "options": ["隐私 · Google a@gmail.com"], "size": "sm" } },
                         { "type": "Text", "props": { "id": "cookie-h", "label": "Cookie", "variant": "caption", "tone": "muted" } },
                         { "type": "Table", "props": { "id": "cookies" } },
                         { "type": "Text", "props": { "id": "hist-h", "label": "刷新记录", "variant": "caption", "tone": "muted" } }

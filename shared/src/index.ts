@@ -25,6 +25,7 @@ export * from './peerHeader.ts';
 export * from './activity.ts';
 export * from './systemPrompt.ts';
 export * from './translate.ts';
+export * from './auxiliary.ts';
 export * from './idleCompact.ts';
 export * from './remote.ts';
 export * from './android.ts';

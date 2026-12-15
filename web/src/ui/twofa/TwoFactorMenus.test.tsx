@@ -133,14 +133,14 @@ describe('动态码标签', () => {
     vi.mocked(client.getData).mockRejectedValueOnce(new VaultLockedError());
     mount(hub(client, undefined, 1, onClose));
     await flush();
-    expect(document.body.textContent).toContain('保险箱已上锁');
+    expect(document.body.textContent).toContain('隐私已上锁');
     fireEsc();
     expect(onClose).toHaveBeenCalledOnce();
     act(() => root!.render(null));
     vi.mocked(vaultUnlockClient.status).mockResolvedValue({ masterSet: true, unlocked: false, autoLock: { value: 15, unit: 'minute' } });
     await act(async () => root!.render(hub(client)));
     await unlock();
-    expect(document.body.textContent).not.toContain('保险箱已上锁');
+    expect(document.body.textContent).not.toContain('隐私已上锁');
     expect(vi.mocked(client.getData).mock.calls.length).toBeGreaterThan(1);
   });
 
@@ -152,7 +152,7 @@ describe('动态码标签', () => {
     const remove = () => [...document.querySelectorAll('button')].filter(b => b.textContent === '删除').at(-1)!.click();
     act(remove);
     await act(async () => remove());
-    expect(document.body.textContent).toContain('保险箱已上锁');
+    expect(document.body.textContent).toContain('隐私已上锁');
     await unlock();
     const [first, second] = vi.mocked(client.deleteEntry).mock.calls;
     expect(first[0]).toBe('e-gh');
@@ -174,7 +174,7 @@ describe('动态码标签', () => {
     expect(document.querySelector<HTMLInputElement>('.cz-2fa-input.is-mono')?.value).toBeTruthy();
     act(() => clearVaultUnlock());
     expect(document.querySelector('.cz-2fa-form, .cz-2fa-code, .vh-otphero__code')).toBeNull();
-    expect(document.body.textContent).toContain('保险箱已上锁');
+    expect(document.body.textContent).toContain('隐私已上锁');
   });
 
   it('加载后按 seq 定位嵌套分组与详情', async () => {

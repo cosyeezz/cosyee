@@ -256,6 +256,67 @@ describe('DelegateJobs 链式回退', () => {
     expect(textOf(r)).toContain('fallback: claude/k1/sonnet 没能开始（额度已用完），已改用备选账号类型 CodeBuddy');
   });
 
+  it('3 候选链 A -> B -> C：A 和 B 启动连续失败后按配置顺序切换到 C 成功', async () => {
+    const kiro = fake('claude', startQuota('kiro'));
+    const cb = fake('codebuddy', startQuota('cb'));
+    const agy = fake('agy', ok('agy'));
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-chain3-'));
+    temps.push(cwd);
+    const ids = new Map<string, DelegateIdRecord>();
+    const jobs = new DelegateJobs({
+      git: noGit,
+      quota: new QuotaMemory(),
+      retryDelaysMs: [0, 0, 0],
+      ids: { saveId: async (id, rec) => void ids.set(id, { ...rec }), readId: async (id) => ids.get(id) ?? null },
+    });
+    const choiceKiro: DelegateRouteChoice = {
+      backend: kiro.backend, accountId: 'k1', group: 'kiro', own: true,
+      defaults: { model: null, effort: null, agents: { Explore: { model: 'sonnet', effort: null } } },
+      route: { backend: 'claude', group: 'kiro', model: 'sonnet', effort: null },
+    };
+    const choiceCb: DelegateRouteChoice = {
+      backend: cb.backend, accountId: 'b1', group: 'codebuddy', own: true,
+      defaults: { model: null, effort: null, agents: { Explore: { model: 'deepseek', effort: null } } },
+      route: { backend: 'codebuddy', group: 'codebuddy', model: 'deepseek', effort: null },
+      fallbackKind: 'chain',
+    };
+    const choiceAgy: DelegateRouteChoice = {
+      backend: agy.backend, accountId: 'g1', group: 'agy', own: true,
+      defaults: { model: null, effort: null, agents: { Explore: { model: 'gemini', effort: null } } },
+      route: { backend: 'agy', group: 'agy', model: 'gemini', effort: null },
+      fallbackKind: 'chain',
+    };
+    const seen: unknown[] = [];
+    const ctx: DelegateCtx = {
+      cwd,
+      backend: kiro.backend,
+      backendFor: (id) => (id === 'claude' ? kiro.backend : id === 'codebuddy' ? cb.backend : id === 'agy' ? agy.backend : null),
+      agents: { configDir: path.join(cwd, 'cfg'), cwd, disabled: [] },
+      route: () => choiceKiro,
+      fallbackRoute: (_n, o) => {
+        seen.push(o);
+        const failed = new Set((o?.failed ?? []).map((f) => f.group));
+        if (!failed.has('codebuddy')) return choiceCb;
+        if (!failed.has('agy')) return choiceAgy;
+        return null;
+      },
+      chainInfo: (_n, g) => ({
+        hasChain: true,
+        next: g === 'kiro' ? { group: 'codebuddy', label: 'CodeBuddy' } : g === 'codebuddy' ? { group: 'agy', label: 'Agy' } : null,
+      }),
+    };
+    const r = await jobs.callTool('delegate', { description: 'd', prompt: 'p', agent: 'Explore', run_in_background: false }, ctx, 'c3chain', new AbortController().signal);
+    expect(r.isError).toBeUndefined();
+    expect(kiro.runs).toHaveLength(1);
+    expect(cb.runs).toHaveLength(1);
+    expect(agy.runs).toHaveLength(1);
+    expect(seen).toEqual([
+      { failed: [{ group: 'kiro', own: true }] },
+      { failed: [{ group: 'kiro', own: true }, { group: 'codebuddy', own: true }] },
+    ]);
+    expect(textOf(r)).toContain('agy:g1');
+  });
+
   it('启动失败：链里的类型也没能开始 → 再问一次（带上两个失败类型），没有下一个就报错', async () => {
     const s = setup({ kiro: startQuota('kiro'), cb: startQuota('cb') });
     const r = await s.call('c2');

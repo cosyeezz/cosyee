@@ -45,7 +45,16 @@ import { SessionHeader } from '../ui/header/SessionHeader';
 import { useSessionAccount } from './useSessionAccount';
 import { useDecisionsSync } from './useDecisionsSync';
 import { useDecisions } from '../core/decisions';
-import { draftModelAccount, draftPreselect, useDraftModelMemory } from './useDraftModelMemory';
+import {
+  draftModelAccount,
+  draftPreselect,
+  rememberedDraftAccount,
+  rememberedDraftAccountForEngine,
+  rememberedDraftEngine,
+  useDraftModelMemory,
+  withRememberedDraftAccount,
+  withRememberedDraftEngine,
+} from './useDraftModelMemory';
 import { DraftAccountPicker } from '../ui/composer/DraftAccountPicker';
 import type { ClaudeAccountModels, DelegateModelsEntry } from '../ui/context/Subagents';
 import type { Billing } from '../ui/context/UsageSection';
@@ -122,7 +131,6 @@ import { rewriteEvolve, withLocalCommands } from '../ui/composer/slash';
 import { carrySketchEdits } from '../ui/sketch/sketchEdits';
 import { TransferNotice } from '../ui/transfer/TransferNotice';
 import { MailNotice } from '../ui/mail/MailNotice';
-import { getPopoutPref } from '../ui/popout/popout';
 import { usePanelWindowChannel } from '../ui/popout/usePanelWindowChannel';
 import { VaultHost } from '../ui/vault/VaultHost';
 import { useEvolveFeed } from '../ui/evolve/useEvolveFeed';
@@ -680,24 +688,27 @@ export function MainApp() {
     if (m.t === 'vault.lock' && m.state === 'locked') clearVaultUnlock();
   }), []);
 
-  const openHub = useCallback(async (request: HubRequest, popout = false) => {
+  const openHub = useCallback(async (request: HubRequest) => {
     const target: HubTarget = { ...request, seq: ++hubSeq.current };
-    if (hubWin.hasBridge && (popout || hubWin.poppedRef.current || getPopoutPref('vault'))) {
+    if (hubWin.hasBridge) {
       const payload = await hubWindowPayload(target);
       if (target.seq !== hubSeq.current) return;
-      hubWin.popout({ query: payload.query }, payload);
-      setHub({ ...target, popped: true });
-    } else {
-      closeOtherPanels('vault');
-      setHub(target);
+      const ok = await hubWin.popout({ query: payload.query }, payload);
+      if (target.seq !== hubSeq.current) return;
+      if (ok) {
+        setHub({ ...target, popped: true });
+        return;
+      }
     }
-  }, [closeOtherPanels, hubWin.hasBridge, hubWin.poppedRef, hubWin.popout]);
+    closeOtherPanels('vault');
+    setHub(target);
+  }, [closeOtherPanels, hubWin.hasBridge, hubWin.popout]);
 
   const toggleHub = useCallback((tab: HubTab) => {
+    if (hubWin.hasBridge) return void openHub({ tab });
     if (activeTab !== tab) return void openHub({ tab });
-    if (hubWin.poppedRef.current) hubWin.close();
     closeHub();
-  }, [activeTab, openHub, hubWin.poppedRef, hubWin.close, closeHub]);
+  }, [hubWin.hasBridge, activeTab, openHub, closeHub]);
   const toggleLogin = useCallback(() => toggleHub('sessions'), [toggleHub]);
   const toggleTwoFa = useCallback(() => toggleHub('otp'), [toggleHub]);
   const toggleMail = useCallback(() => toggleHub('mail'), [toggleHub]);
@@ -1261,8 +1272,12 @@ export function MainApp() {
     api.bootstrap()
       .then((b) => {
         if (b.httpsUrl) void upgradeToHttps(b.httpsUrl);
+        const savedEngine = rememberedDraftEngine(b);
+        setDraftEngine(savedEngine);
         setBoot(b);
-        if (!selRef.current) setConfig(b.defaults);
+        if (!selRef.current) {
+          setConfig(savedEngine === 'claude' ? b.defaults : { engine: savedEngine, model: '', effort: 'medium' });
+        }
       })
       .catch((e) => setFatal(errText(e)));
     api.workspaces()
@@ -1559,12 +1574,17 @@ export function MainApp() {
       return d ? draftSel(d) : null;
     });
     setOpenSub(null);
-    setDraftEngine('claude');
-    if (draftEngine !== 'claude') {
+    const nextEngine = rememberedDraftEngine(boot);
+    setDraftEngine(nextEngine);
+    if (draftEngine !== nextEngine) {
       setDraftAcct(null);
       draftInitRef.current = null;
     }
-    setConfig(boot?.defaults ?? FALLBACK_CONFIG);
+    setConfig((c) => (
+      nextEngine === 'claude'
+        ? (boot?.defaults ?? FALLBACK_CONFIG)
+        : (c.engine === nextEngine ? c : { engine: nextEngine, model: '', effort: 'medium' })
+    ));
     setDraftEpoch((n) => n + 1); // 沿用同一个草稿时也重新选回账号记忆的模型
   }, [boot, draftEngine]);
 
@@ -2200,7 +2220,7 @@ export function MainApp() {
     api.setDraftAccount(id, dir, account)
       .then((u) => {
         // 服务端已记为上次新会话账号；值没变时不换 boot 对象，免得白白重渲染
-        setBoot((b) => (b && (b.lastDraftAccount ?? null) !== account ? { ...b, lastDraftAccount: account } : b));
+        setBoot((b) => (b ? withRememberedDraftAccount(b, 'claude', account) : b));
         if (u) patch((v) => { if (v.id === id) v.context = u; });
       })
       .catch((e) => {
@@ -2210,9 +2230,14 @@ export function MainApp() {
   }, [patch, flash]);
   const pickDraftAccount = useCallback((account: string | null) => {
     if (!sel) return;
-    if (claude) applyDraftAccount(sel.id, sel.cwd, account);
-    else setDraftAcct(account ? { id: sel.id, account } : null);
-  }, [sel, claude, applyDraftAccount]);
+    if (claude) {
+      applyDraftAccount(sel.id, sel.cwd, account);
+      return;
+    }
+    setDraftAcct(account ? { id: sel.id, account } : null);
+    setBoot((b) => (b ? withRememberedDraftAccount(b, engine, account) : b));
+    api.saveDraftPrefs({ account: { engine, id: account } }).catch(() => {});
+  }, [sel, claude, engine, applyDraftAccount]);
 
   // ───────────── 上下文面板 ─────────────
 
@@ -2374,19 +2399,33 @@ export function MainApp() {
     if (!claude || !modelAccount) return;
     storeModels(modelAccount, await api.cliModels({ account: modelAccount, refresh: true }));
   }, [claude, modelAccount, storeModels]);
-  // 新会话默认选上次新会话用的账号（已删除 / 停用 / 未登录则忽略）；每个草稿只初始化一次（draftInitRef 防止重复请求），
-  // 用户清掉后不再填回。与全局当前账号不同时走和底栏手动选一样的 setDraftAccount，让预热进程与上下文面板也用它；
-  // 服务端记下的 lastDraftAccount 就是这个账号，不会被改成别的值
+  // 新会话默认按当前主代理类型恢复上次用的账号（已删除 / 停用 / 未登录则安全回退到默认账号）；
+  // 每个「草稿:主代理类型」只初始化一次（draftInitRef 防止重复请求），用户清掉后不再填回。
+  // Claude 且与全局当前账号不同时走和底栏手动选一样的 setDraftAccount，让预热进程与上下文面板也用它。
   const draftInitRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!claude || !draftId || !sel || !boot || !accounts || draftInitRef.current === draftId) return;
-    draftInitRef.current = draftId;
-    if (draftAcctRef.current?.id === draftId) return;
-    const pre = draftPreselect(boot.lastDraftAccount, accounts.list);
+    if (!draftId) {
+      draftInitRef.current = null;
+      return;
+    }
+    if (!sel || !boot || !sessionAccounts) return;
+    const initKey = `${draftId}:${engine}`;
+    if (draftInitRef.current === initKey) {
+      if (draftAcctRef.current?.id === draftId && !rememberedDraftAccount(draftAcctRef.current.account, sessionAccounts.list)) {
+        setDraftAcct(null);
+      }
+      return;
+    }
+    draftInitRef.current = initKey;
+    if (draftAcctRef.current?.id === draftId) {
+      if (!rememberedDraftAccount(draftAcctRef.current.account, sessionAccounts.list)) setDraftAcct(null);
+      return;
+    }
+    const pre = draftPreselect(rememberedDraftAccountForEngine(boot, engine), sessionAccounts.list);
     if (!pre) return;
-    if (pre.sync) applyDraftAccount(draftId, sel.cwd, pre.account);
+    if (claude && pre.sync) applyDraftAccount(draftId, sel.cwd, pre.account);
     else setDraftAcct({ id: draftId, account: pre.account });
-  }, [claude, draftId, sel, boot, accounts, applyDraftAccount]);
+  }, [claude, engine, draftId, sel, boot, sessionAccounts, applyDraftAccount]);
   const changeDraftEngine = (next: EngineId) => {
     if (next === engine) return;
     setDraftEngine(next);
@@ -2397,6 +2436,8 @@ export function MainApp() {
       ...(next === 'claude' ? boot?.defaults ?? FALLBACK_CONFIG : { model: '', effort: 'medium' as const }),
       engine: next, permissionMode: c.permissionMode,
     }));
+    setBoot((b) => (b ? withRememberedDraftEngine(b, next) : b));
+    api.saveDraftPrefs({ lastDraftEngine: next }).catch(() => {});
   };
   // 草稿的有效账号变了：选回该账号记忆的模型，没有记忆时按该账号可选模型兜底
   useDraftModelMemory({
@@ -2550,7 +2591,7 @@ export function MainApp() {
       return;
     }
     if (!view?.hasMore) return;
-    void ensureLoaded((c) => c.turns.some((t) => t.userId === replyMsgId || t.id === replyMsgId)).then((ok) => {
+    void ensureLoaded((c) => c.turns.some((t) => t.userId === replyMsgId || t.id === replyMsgId), replyMsgId).then((ok) => {
       if (!ok) return;
       requestAnimationFrame(() => {
         const hit = viewTurnsRef.current.find((t) => t.userId === replyMsgId || t.id === replyMsgId);
@@ -2560,7 +2601,7 @@ export function MainApp() {
   }, [view, ensureLoaded, scrollAndFlashTurn]);
   // 反向跳到被引用原文：若原文轮次尚未加载，按需向上加载
   const onEnsureSource = useCallback(
-    (source: ReplySource) => ensureLoaded((c) => c.turns.some((t) => t.userId === source.msgId || t.id === source.msgId)),
+    (source: ReplySource) => ensureLoaded((c) => c.turns.some((t) => t.userId === source.msgId || t.id === source.msgId), source.msgId),
     [ensureLoaded],
   );
   // 双击 Esc 打开回退列表时，若还有更早页则一次补全全部轮次
@@ -2671,6 +2712,10 @@ export function MainApp() {
   const proxyLockRef = useRef(proxyLock);
   proxyLockRef.current = proxyLock;
   const beforeSend = useCallback(() => {
+    if (!wsConnectedRef.current) {
+      flash('连接已断开，消息暂未发送');
+      return false;
+    }
     if (proxyLockRef.current) {
       flash(proxyLockRef.current);
       return false;
@@ -3803,12 +3848,12 @@ export function MainApp() {
                   type="button"
                   className="cz-shell__expand"
                   onClick={toggleVault}
-                  title="保险箱"
-                  aria-label="保险箱"
+                  title="隐私"
+                  aria-label="隐私"
                   aria-haspopup="dialog"
                   aria-pressed={vaultOpen}
                 >
-                  <Icon name="shield" size={18} />
+                  <Icon name="folder-lock" size={18} />
                 </button>
               ),
               tasks: (
@@ -4145,8 +4190,7 @@ export function MainApp() {
       {hub && !hub.popped && !hubWin.popped && (
         <Suspense fallback={null}>
           <VaultHub open mode="dock" target={hub} onClose={closeHub}
-            onTabChange={tab => setHub({ tab, seq: hub.seq })}
-            onPopout={hubWin.hasBridge ? () => void openHub(hub, true) : undefined} />
+            onTabChange={tab => setHub({ tab, seq: hub.seq })} />
         </Suspense>
       )}
       {tasksLoaded && (

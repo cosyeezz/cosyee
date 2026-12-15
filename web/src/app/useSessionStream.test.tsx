@@ -84,14 +84,14 @@ describe('useSessionStream 历史缓存', () => {
   it('第二次打开带上版本号；unchanged 时复用同一份状态', async () => {
     h.history.mockResolvedValueOnce({ version: 'v1', entries });
     await show(SID);
-    expect(h.history).toHaveBeenLastCalledWith(SID, CWD, { since: undefined, turns: HISTORY_PAGE_TURNS });
+    expect(h.history).toHaveBeenLastCalledWith(SID, CWD, { signal: expect.any(AbortSignal), since: undefined, turns: HISTORY_PAGE_TURNS });
     const first = last!.conv;
     expect(first.turns).toHaveLength(1);
 
     await show(null);
     h.history.mockResolvedValueOnce({ version: 'v1', unchanged: true });
     await show(SID);
-    expect(h.history).toHaveBeenLastCalledWith(SID, CWD, { since: 'v1', turns: HISTORY_PAGE_TURNS });
+    expect(h.history).toHaveBeenLastCalledWith(SID, CWD, { signal: expect.any(AbortSignal), since: 'v1', turns: HISTORY_PAGE_TURNS });
     expect(last!.loading).toBe(false);
     expect(last!.conv).toBe(first);
   });
@@ -107,7 +107,7 @@ describe('useSessionStream 历史缓存', () => {
     await show(null);
     h.history.mockResolvedValueOnce({ version: 'v2', unchanged: true });
     await show(SID);
-    expect(h.history).toHaveBeenLastCalledWith(SID, CWD, { since: 'v2', turns: HISTORY_PAGE_TURNS });
+    expect(h.history).toHaveBeenLastCalledWith(SID, CWD, { signal: expect.any(AbortSignal), since: 'v2', turns: HISTORY_PAGE_TURNS });
     expect(last!.conv.turns).toHaveLength(2);
   });
 
@@ -122,7 +122,7 @@ describe('useSessionStream 历史缓存', () => {
     emit({ t: 'status', sessionId: SID, status: 'running' } as ServerMsg);
     await act(async () => { resolveFirst({ version: 'v1', unchanged: true }); await new Promise((r) => setTimeout(r, 0)); });
     expect(h.history).toHaveBeenCalledTimes(3);
-    expect(h.history).toHaveBeenLastCalledWith(SID, CWD, { turns: HISTORY_PAGE_TURNS });
+    expect(h.history).toHaveBeenLastCalledWith(SID, CWD, { signal: expect.any(AbortSignal), turns: HISTORY_PAGE_TURNS });
     expect(last!.conv.turns[0]!.status).toBe('running');
   });
 
@@ -133,7 +133,7 @@ describe('useSessionStream 历史缓存', () => {
     await show(null);
     h.history.mockResolvedValueOnce({ entries });
     await show(SID);
-    expect(h.history).toHaveBeenLastCalledWith(SID, CWD, { since: undefined, turns: HISTORY_PAGE_TURNS });
+    expect(h.history).toHaveBeenLastCalledWith(SID, CWD, { signal: expect.any(AbortSignal), since: undefined, turns: HISTORY_PAGE_TURNS });
   });
 
   it('历史响应携带 replies 时写入 view.replies，unchanged:true 时也更新', async () => {
@@ -292,7 +292,7 @@ describe('useSessionStream 分页加载与 rAF 流式合并', () => {
     h.history.mockResolvedValueOnce(page2);
     const ok = await act(async () => lastLoadOlder!());
     expect(ok).toBe(true);
-    expect(h.history).toHaveBeenLastCalledWith(SID, CWD, { turns: HISTORY_PAGE_TURNS, before: 5 });
+    expect(h.history).toHaveBeenLastCalledWith(SID, CWD, { signal: expect.any(AbortSignal), turns: HISTORY_PAGE_TURNS, before: 5 });
     expect(last!.hasMore).toBe(false);
     expect(last!.conv.turnOffset).toBeUndefined();
     expect(last!.conv.turns.map((t) => t.id)).toEqual(['t0', 't1']);
@@ -320,7 +320,7 @@ describe('useSessionStream 分页加载与 rAF 流式合并', () => {
     });
     const ok = await act(async () => lastLoadAllOlder!());
     expect(ok).toBe(true);
-    expect(h.history).toHaveBeenLastCalledWith(SID, CWD, { turns: 'all', before: 7 });
+    expect(h.history).toHaveBeenLastCalledWith(SID, CWD, { signal: expect.any(AbortSignal), turns: 'all', before: 7 });
     expect(last!.hasMore).toBe(false);
     expect(last!.conv.turns.map((t) => t.id)).toEqual(['t0', 't1', 't2']);
 

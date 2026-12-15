@@ -49,7 +49,7 @@ export interface CodexExtra {
 
 export const codexCaps = {
   steer: true, fork: true, rewind: 'native', compact: 'host',
-  controlRequests: ['get_context_usage'], images: true,
+  controlRequests: ['get_context_usage', 'rename_session'], images: true,
 } as const;
 
 const extraArgs = [
@@ -660,7 +660,12 @@ export class CodexEngine extends EngineCore implements MainEngine {
     await this.sendTurnInterrupt(this.turnId);
   }
 
-  async request(subtype: string): Promise<Json> {
+  async request(subtype: string, extra?: Json): Promise<Json> {
+    if (subtype === 'rename_session') {
+      const clean = String(extra?.title ?? '').replace(/[\r\n]+/g, ' ').trim();
+      if (clean) await this.store.title(clean);
+      return { ok: true };
+    }
     if (subtype !== 'get_context_usage') throw new Error('Codex 不支持 ' + subtype);
     return { ...this.context };
   }

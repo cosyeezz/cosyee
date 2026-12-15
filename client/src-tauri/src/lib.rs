@@ -487,6 +487,8 @@ pub fn run() {
         local::component_part_level,
         local::component_part_login,
         local::component_service,
+        local::component_settings,
+        local::component_cache_clear,
         local::component_log,
         qrscan::qr_scan_screen,
         browserwin::browser_window,

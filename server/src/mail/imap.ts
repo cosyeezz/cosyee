@@ -90,6 +90,25 @@ export const MAIL_PRESETS: readonly MailPreset[] = [
     ],
   },
   {
+    id: 'icloud',
+    name: 'iCloud',
+    host: 'imap.mail.me.com',
+    port: 993,
+    secure: true,
+    domains: ['icloud.com', 'me.com', 'mac.com'],
+    authType: 'password',
+    helpUrl: 'https://account.apple.com/',
+    webLoginUrl: 'https://www.icloud.com/mail/',
+    guide: [
+      {
+        text: '登录 Apple 账户，在「登录与安全」→「App 专用密码」中生成密码',
+        url: 'https://account.apple.com/',
+      },
+      { text: 'IMAP 用户名填写完整邮箱地址' },
+      { text: '密码填写刚生成的 App 专用密码，请勿填写 Apple ID 密码' },
+    ],
+  },
+  {
     id: 'custom',
     name: '自定义 IMAP',
     host: '',

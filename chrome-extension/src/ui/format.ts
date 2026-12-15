@@ -33,7 +33,7 @@ export function errorText(error: unknown, port?: number) {
   switch (code) {
     case 'INVALID_PAIR_CODE': return '配对码不对或已过期，回 Cosyee 重新生成一个';
     case 'UNPAIRED': case 'FORBIDDEN': return '配对已失效，请重新配对';
-    case 'VAULT_DISABLED': return 'Cosyee 保险箱未启用';
+    case 'VAULT_DISABLED': return 'Cosyee 隐私未启用';
     case 'AI_UNAVAILABLE': return 'Cosyee 没有可用的模型';
     case 'OFFLINE': return `连不上 127.0.0.1:${port ?? 7878}，确认 Cosyee 正在运行`;
     default: return message || '操作失败';

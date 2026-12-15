@@ -1118,6 +1118,11 @@ fn decode_api_response(resp: HttpResponse) -> Result<serde_json::Value, LocalApi
 
 /// 发 HTTP/1.0 请求到本机服务端，读到 EOF，返回解析后的状态码与响应体。
 fn http_local_with_timeout(method: &str, path: &str, timeout: Duration) -> Result<HttpResponse, LocalApiError> {
+    http_local_with_body(method, path, None, timeout)
+}
+
+/// 同 http_local_with_timeout，可带 JSON 请求体（组件设置等少数写接口用）
+fn http_local_with_body(method: &str, path: &str, body: Option<&str>, timeout: Duration) -> Result<HttpResponse, LocalApiError> {
     let addr = SocketAddr::from(([127, 0, 0, 1], PORT));
     let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(800)).map_err(|e| match e.kind() {
         ErrorKind::ConnectionRefused | ErrorKind::TimedOut | ErrorKind::AddrNotAvailable | ErrorKind::NotConnected => {
@@ -1131,9 +1136,12 @@ fn http_local_with_timeout(method: &str, path: &str, timeout: Duration) -> Resul
     })?;
     let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
     let _ = s.set_read_timeout(Some(timeout));
+    let body = body.unwrap_or("");
+    let ctype = if body.is_empty() { "" } else { "Content-Type: application/json\r\n" };
     write!(
         s,
-        "{method} {path} HTTP/1.0\r\nHost: 127.0.0.1:{PORT}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+        "{method} {path} HTTP/1.0\r\nHost: 127.0.0.1:{PORT}\r\nConnection: close\r\n{ctype}Content-Length: {}\r\n\r\n{body}",
+        body.len()
     )
     .map_err(|e| LocalApiError::Other {
         status: None,
@@ -1537,6 +1545,32 @@ pub async fn component_service(id: String, action: ServiceAction, force: Option<
     };
     let q = if force.unwrap_or(false) && op != "start" { "?force=1" } else { "" };
     local_api_request("POST", format!("/api/components/{id}/{op}{q}"), Duration::from_secs(30)).await
+}
+
+/// 组件级设置（如 yt-dlp 的视频下载上限与缓存）：patch 为空时读取，否则写入；越界由服务端返回 400。
+#[tauri::command]
+pub async fn component_settings(id: String, patch: Option<serde_json::Value>) -> Result<serde_json::Value, LocalApiError> {
+    let id = component_id(&id)?;
+    let path = format!("/api/components/{id}/settings");
+    match patch {
+        None => local_api_request("GET", path, Duration::from_secs(15)).await,
+        Some(v) => {
+            if !v.is_object() {
+                return Err(LocalApiError::Other { status: None, error: "设置内容不合法".into() });
+            }
+            let body = v.to_string();
+            blocking(move || decode_api_response(http_local_with_body("POST", &path, Some(&body), Duration::from_secs(15))?))
+                .await
+                .map_err(|error| LocalApiError::Other { status: None, error })?
+        }
+    }
+}
+
+/// 清空组件缓存（如视频缓存），返回最新设置
+#[tauri::command]
+pub async fn component_cache_clear(id: String) -> Result<serde_json::Value, LocalApiError> {
+    let id = component_id(&id)?;
+    local_api_request("POST", format!("/api/components/{id}/cache-clear"), Duration::from_secs(60)).await
 }
 
 #[tauri::command]

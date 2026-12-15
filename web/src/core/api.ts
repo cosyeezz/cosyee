@@ -101,7 +101,7 @@ export function isTransientDisconnectError(err: unknown, wsConnected = true): bo
 
 export class VaultLockedError extends Error {
   constructor() {
-    super('请先解锁保险箱');
+    super('请先解锁隐私');
     this.name = 'VaultLockedError';
   }
 }
@@ -218,6 +218,8 @@ export interface HistoryResp {
 }
 
 export interface HistoryOptions {
+  locate?: string;
+  signal?: AbortSignal;
   since?: string;
   turns?: number | 'all';
   limit?: number;
@@ -391,7 +393,7 @@ export const api = {
   },
   history: (id: string, cwd: string, opts?: string | HistoryOptions) => {
     const o: HistoryOptions = typeof opts === 'string' ? { since: opts } : (opts ?? {});
-    if (o.before === undefined) {
+    if (!o.locate && o.before === undefined) {
       const slot = historyPrefetchSlotKey(id, cwd);
       const hit = prefetchedHistory.get(slot);
       if (hit) {
@@ -405,16 +407,21 @@ export const api = {
         ) {
           prefetchedHistory.delete(slot);
           hit.disarmTimeout();
-          return hit.promise;
+          const signal = o.signal;
+          if (!signal) return hit.promise;
+          if (signal.aborted) hit.cancel();
+          else signal.addEventListener('abort', hit.cancel, { once: true });
+          return hit.promise.finally(() => signal.removeEventListener('abort', hit.cancel));
         }
       }
     }
     const params: Record<string, string> = { cwd };
+    if (o.locate) params.locate = o.locate;
     if (o.since) params.since = o.since;
     if (o.turns === 'all' || (typeof o.turns === 'number' && o.turns > 0)) params.turns = String(o.turns);
     if (o.limit !== undefined && o.limit > 0) params.limit = String(o.limit);
     if (o.before !== undefined && o.before > 0) params.before = String(o.before);
-    return req<HistoryResp>('GET', `/api/sessions/${id}/history?${q(params)}`);
+    return req<HistoryResp>('GET', `/api/sessions/${id}/history?${q(params)}`, undefined, o.signal);
   },
   subagent: (id: string, toolUseId: string, cwd: string) =>
     req<{ entries: unknown[] }>('GET', `/api/sessions/${id}/subagent/${toolUseId}?${q({ cwd })}`),
@@ -465,6 +472,9 @@ export const api = {
   /** 新会话草稿选 / 清执行账号：服务端立即固定并用该账号重新预热，返回新进程的上下文 */
   setDraftAccount: (id: string, cwd: string, account: string | null) =>
     req<ContextUsage | null>('POST', `/api/sessions/${encodeURIComponent(id)}/draft-account`, { cwd, account }),
+  /** 保存新会话草稿记忆（上次主代理类型 / 指定主代理类型的上次执行账号） */
+  saveDraftPrefs: (patch: { lastDraftEngine?: EngineId; account?: { engine: EngineId; id: string | null } }) =>
+    req<{ ok: true; lastDraftEngine: EngineId; lastDraftAccounts: Partial<Record<EngineId, string>> }>('POST', '/api/draft-prefs', patch),
   rename: (id: string, cwd: string, title: string) => req<{ ok: true }>('POST', `/api/sessions/${id}/rename`, { cwd, title }),
   /** 分支：把 targetId 这条用户消息之前（省略 targetId 则整份）的记录复制成一个新会话（源会话不变），返回新会话 id */
   forkSession: (id: string, cwd: string, targetId?: string) =>
@@ -916,14 +926,14 @@ export const api = {
       'GET',
       profile ? `/api/browser/keep-login?profile=${encodeURIComponent(profile)}` : '/api/browser/keep-login',
     ),
+  keepLoginGroups: () => req<{ groups: KeepLoginGroup[] }>('GET', '/api/browser/keep-login/groups'),
+  keepLoginSaveGroups: (groups: KeepLoginGroup[]) =>
+    req<{ groups: KeepLoginGroup[] }>('PUT', '/api/browser/keep-login/groups', { groups }),
   keepLoginUpsert: (input: KeepLoginInput) => req<KeepLoginItem>('POST', '/api/browser/keep-login', input),
   keepLoginDelete: (id: string) => req<{ ok: true; removed: boolean }>('POST', '/api/browser/keep-login/delete', { id }),
   keepLoginCheck: (id: string) => req<KeepLoginItem>('POST', '/api/browser/keep-login/check', { id }),
   /** 一键登录：服务端在可见标签里分步填入账号、密码、2FA；返回值不含任何凭据 */
   keepLoginLogin: (id: string) => req<KeepLoginLoginResult>('POST', '/api/browser/keep-login/login', { id }),
-  keepLoginGroups: () => req<{ groups: KeepLoginGroup[] }>('GET', '/api/browser/keep-login/groups'),
-  keepLoginSaveGroups: (groups: KeepLoginGroup[]) =>
-    req<{ groups: KeepLoginGroup[] }>('PUT', '/api/browser/keep-login/groups', { groups }),
   /** 可关联的保险箱凭据（只有标题、用户名和标记） */
   keepLoginCandidates: async (id: string) => {
     const r = await req<{ items: KeepLoginCredentialCandidate[] } | KeepLoginCredentialCandidate[]>(

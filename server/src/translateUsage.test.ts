@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { BUILTIN_PRICES, requestCost, type CachePoint, type TranslateRoute } from '@cosyee/shared';
+import { BUILTIN_PRICES, DEFAULT_AUXILIARY_MODELS_CONFIG, requestCost, type CachePoint, type SubagentRoute } from '@cosyee/shared';
 import { recordTranslateUsage, translateRequestId } from './ledger/collect/translate.js';
 import { buildAccountUsageSegments } from './ledger/service.js';
 import { setLedgerSink, type LedgerRequest } from './ledger/sink.js';
@@ -33,7 +33,7 @@ afterEach(() => {
   for (const d of tmpDirs.splice(0)) fs.rmSync(d, { recursive: true, force: true });
 });
 
-const ROUTE: TranslateRoute = { backend: 'claude', group: 'claude', model: 'haiku' };
+const ROUTE: SubagentRoute = { backend: 'claude', group: 'claude', model: 'haiku', effort: null };
 const pt = (id: string, o: Partial<CachePoint> = {}): CachePoint => ({ id, turn: 0, input: 100, create: 0, read: 400, rate: 80, output: 20, at: 1000, model: 'claude-haiku-4-5', ...o });
 const tick = () => new Promise<void>((r) => setTimeout(r, 10));
 
@@ -178,7 +178,7 @@ describe('Pi 文本运行器提示', () => {
       cwd: () => dir, candidates: () => ['a'], accountFor: (id) => ({ id, dir, provider: 'test' }),
       info: () => ({ rawPath: 'pi', cliJs: null, pkgRoot: null, installKind: 'custom' }),
       spawn: spawn as never,
-    }, { backend: 'pi', group: 'pi', model: null }, opts);
+    }, { backend: 'pi', group: 'pi', model: null, effort: null }, opts);
     try {
       await runner.run({ lang: 'zh', text: 'hi', signal: new AbortController().signal, onDelta: () => {} });
       const args = spawn.mock.calls[0]![1];
@@ -214,7 +214,7 @@ describe('ACP 翻译运行器用量', () => {
       },
     };
     (pools as unknown as { pool: () => unknown }).pool = () => fakePool;
-    const runner = pools.create({ backend: 'agy', group: 'agy', model: null });
+    const runner = pools.create({ backend: 'agy', group: 'agy', model: null, effort: null });
     const got: Array<[CachePoint, TranslateUsageMeta]> = [];
     await runner.run({ lang: 'zh', text: 'hi', signal: new AbortController().signal, onDelta: () => {}, onUsage: (p, m) => got.push([p, m]) });
     runner.dispose();
@@ -227,7 +227,7 @@ describe('ACP 翻译运行器用量', () => {
       expect(o).toMatchObject({ prompt: 'hi', systemPrompt: 'SYS', defaults: { effort: 'high' } });
       return { response: 'x' };
     };
-    const r2 = pools.create({ backend: 'agy', group: 'agy', model: null }, { systemPrompt: 'SYS', rawMessage: true, effort: 'high' });
+    const r2 = pools.create({ backend: 'agy', group: 'agy', model: null, effort: null }, { systemPrompt: 'SYS', rawMessage: true, effort: 'high' });
     await r2.run({ lang: 'zh', text: 'hi', signal: new AbortController().signal, onDelta: () => {} });
     r2.dispose();
     expect(passed).toBe(false);
@@ -264,7 +264,7 @@ function makeService(translate: (req: FakeReq) => Promise<{ text: string }>) {
   const svc = new TranslateService({
     engine: engine as never,
     store,
-    config: { getTranslateConfig: () => config, setTranslateConfig: (c) => c },
+    config: { getAuxiliaryConfig: () => ({ ...DEFAULT_AUXILIARY_MODELS_CONFIG, translate: config }) },
     accountKind: (b, id) => (b === 'codex' && id === 'cx' ? 'api' : undefined),
     now: () => 777,
     log: () => {},

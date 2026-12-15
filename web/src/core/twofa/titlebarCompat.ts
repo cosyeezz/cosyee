@@ -4,7 +4,7 @@
 // 本模块负责检测标题栏是否存在、在缺失 #t 时幂等地将 保险箱按钮注入到 #b 左侧，并同步打开态。
 
 export const TWOFA_TITLEBAR_SVG =
-  '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.1L3.4 4v3.5c0 3 1.9 5.2 4.6 6.2 2.7-1 4.6-3.2 4.6-6.2V4z"/></svg>';
+  '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="8" height="5" x="14" y="17" rx="1"/><path d="M10 20H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H20a2 2 0 0 1 2 2v2.5"/><path d="M20 17v-2a2 2 0 1 0-4 0v2"/></svg>';
 
 const COMPAT_STYLE_ID = '__cosyee_twofa_compat_style';
 const COMPAT_CSS = [
@@ -52,9 +52,9 @@ export function ensureTitlebarTwoFaButton(isOpen: boolean, doc: Document = docum
   btn.className = 'ib';
   btn.id = 't';
   btn.type = 'button';
-  btn.setAttribute('aria-label', '保险箱');
+  btn.setAttribute('aria-label', '隐私');
   btn.setAttribute('aria-pressed', String(isOpen));
-  btn.title = '保险箱';
+  btn.title = '隐私';
   btn.setAttribute('data-cosyee-injected', '1');
   btn.innerHTML = TWOFA_TITLEBAR_SVG;
   btn.onclick = () => {

@@ -34,7 +34,7 @@ describe('titlebarCompat', () => {
     expect(sr.querySelectorAll('#__cosyee_twofa_compat_style').length).toBe(1);
 
     const spy = vi.fn();
-    expect(sr.getElementById('t')?.title).toBe('保险箱');
+    expect(sr.getElementById('t')?.title).toBe('隐私');
     window.addEventListener('cosyee:vault', spy);
     buttons[0]!.click();
     window.removeEventListener('cosyee:vault', spy);

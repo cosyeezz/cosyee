@@ -11,7 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import zlib from 'node:zlib';
-import { EXEC_CODE_LIMIT, ISSUE_LAYERS, SKILL_MODES, SUBAGENT_MODES, isAccountFamily, isDelegateAccountGroup, snippetShell, type Account, type AccountUsage, type CollabInfo, type CollabPeersResponse, type CollabSettings, type DelegateAccountGroup, type KiroTailnetAccess, type ExecStreamMsg, type Bootstrap, type BrowserPickResult, DELEGATE_BACKEND_IDS, isDelegateBackendId, type DelegateBackendId, type SubagentMode, type SubagentState, type LedgerBackend, type LedgerSummaryRange, type LedgerWindowKind, type SessionSummary, type SkillMode, type SkillOptSessionRef, type SpeechSettingsPatch, type SpeechTestOptions, type ToolProfilePatch, type ToolStats, type RecentCalls, type CompactStats, type PreviewInfo, type PriceTable, type CodeBuddyAccountEntry, type Effort, type HandoffChoice, type UsageInfo, type CliModelList, type DelegateModelList, type VideoErrorCode, type VideoSettings, type EvolveApplyInput, type EvolveReportInput, type IssueLayer, type IssueStatus } from '@cosyee/shared';
+import { EXEC_CODE_LIMIT, ISSUE_LAYERS, SKILL_MODES, SUBAGENT_MODES, isAccountFamily, isDelegateAccountGroup, snippetShell, type Account, type AccountUsage, type AuxiliaryModelsState, type AuxiliaryTranslateRuntime, type CollabInfo, type CollabPeersResponse, type CollabSettings, type DelegateAccountGroup, type KiroTailnetAccess, type ExecStreamMsg, type Bootstrap, type BrowserPickResult, DELEGATE_BACKEND_IDS, isDelegateBackendId, type DelegateBackendId, type SubagentMode, type SubagentState, type LedgerBackend, type LedgerSummaryRange, type LedgerWindowKind, type SessionSummary, type SkillMode, type SkillOptSessionRef, type SpeechSettingsPatch, type SpeechTestOptions, type ToolProfilePatch, type ToolStats, type RecentCalls, type CompactStats, type PreviewInfo, type PriceTable, type CodeBuddyAccountEntry, type Effort, type HandoffChoice, type UsageInfo, type CliModelList, type DelegateModelList, type VideoErrorCode, type VideoSettings, type EvolveApplyInput, type EvolveReportInput, type IssueLayer, type IssueStatus } from '@cosyee/shared';
 import type { AgyAccounts } from './accounts/agy.js';
 import type { CodeBuddyAccounts } from './accounts/codebuddy.js';
 import type { CheckinService } from './checkin/index.js';
@@ -73,7 +73,7 @@ import { resolveSecretRequest } from './vault/mcp.js';
 import { assertVaultSessionOnly, assertVaultUnlocked, VaultLockedError, handleVaultRoute, type AuthedRequest, type VaultService } from './vault/index.js';
 import { VideoFailure, type FrameMode, type InspectOptions, type VideoApi, type ZoomRequest } from './video/api.js';
 import type { PlatformGate } from './video/gate.js';
-import { ACCOUNT_ID_RE, ROUTE_ACCOUNT_RE, type StateStore, type Workspaces } from './workspaces.js';
+import { ACCOUNT_ID_RE, ROUTE_ACCOUNT_RE, sanitizeAuxiliaryConfig, type StateStore, type Workspaces } from './workspaces.js';
 import { type ComponentUpdater, componentRoutes } from './components/updater.js';
 import { credentialCandidates, resolveLoginPlan } from './browser/keepLoginCredentials.js';
 import { KeepLoginConflict, type KeepLoginService } from './browser/keepLogin.js';
@@ -191,8 +191,8 @@ export interface HttpDeps {
   onShutdown?: () => void;
   /** 朗读 / 语音输入（见 speech/）；不传则语音接口 404 */
   speech?: Speech;
-  /** 选中翻译（见 translate/）；不传则 /api/translate* 与译文删除接口 404 */
-  translate?: Pick<TranslateService, 'state' | 'setConfig' | 'handle' | 'removeEntry'>;
+  /** 选中翻译（见 translate/）；不传则 /api/translate 与译文删除接口 404 */
+  translate?: Pick<TranslateService, 'state' | 'applyConfig' | 'handle' | 'removeEntry'>;
   /** 2FA 保管库与 GitHub 同步（见 twofa/）；不传则 /api/2fa 接口 404 */
   twoFa?: TwoFaService;
   tabs?: TabsService;
@@ -1322,12 +1322,23 @@ export function createHandler(deps: HttpDeps) {
     throw new HttpError(404, '未找到');
   }
 
+  function auxiliaryState(): AuxiliaryModelsState {
+    const config = deps.store.getAuxiliaryConfig();
+    const trState = deps.translate?.state();
+    const translateRuntime: AuxiliaryTranslateRuntime = trState
+      ? {
+          status: trState.status,
+          ...(trState.error ? { error: trState.error } : {}),
+          ...(trState.modelLabel ? { modelLabel: trState.modelLabel } : {}),
+        }
+      : { status: 'off' };
+    return { config, translate: translateRuntime };
+  }
+
   async function translateRoutes(req: IncomingMessage, res: ServerResponse, method: string, p: string): Promise<void> {
     const tr = deps.translate;
     if (!tr) throw new HttpError(404, '未找到');
     try {
-      if (method === 'GET' && p === '/api/translate/config') return sendJson(res, 200, tr.state());
-      if (method === 'POST' && p === '/api/translate/config') return sendJson(res, 200, tr.setConfig(await readJson(req)));
       if (method === 'POST' && p === '/api/translate') return await tr.handle(await readJson(req), req, res);
       let m: RegExpExecArray | null;
       if (method === 'DELETE' && (m = /^\/api\/sessions\/([^/]+)\/translations\/([^/]+)$/.exec(p))) {
@@ -1652,15 +1663,15 @@ export function createHandler(deps: HttpDeps) {
       return sendJson(res, 200, await deps.keepLogin.login(typeof b.id === 'string' ? b.id : '',
         item => resolveLoginPlan(item, deps.vault!, deps.mail, deps.twoFa)));
     }
-    if (method === 'GET' && p === '/api/browser/keep-login') {
-      if (!deps.keepLogin) throw new HttpError(404, '未找到');
-      const q = new URL(req.url ?? '/', 'http://x').searchParams;
-      return sendJson(res, 200, { items: await deps.keepLogin.listView(q.get('profile') || undefined) });
-    }
     if ((method === 'GET' || method === 'PUT') && p === '/api/browser/keep-login/groups') {
       if (!deps.keepLogin) throw new HttpError(404, '未找到');
       const groups = method === 'GET' ? deps.keepLogin.groups() : deps.keepLogin.setGroups((await readJson(req)).groups);
       return sendJson(res, 200, { groups });
+    }
+    if (method === 'GET' && p === '/api/browser/keep-login') {
+      if (!deps.keepLogin) throw new HttpError(404, '未找到');
+      const q = new URL(req.url ?? '/', 'http://x').searchParams;
+      return sendJson(res, 200, { items: await deps.keepLogin.listView(q.get('profile') || undefined) });
     }
     if (method === 'POST' && p === '/api/browser/keep-login') {
       if (!deps.keepLogin) throw new HttpError(404, '未找到');
@@ -3020,7 +3031,9 @@ export function createHandler(deps: HttpDeps) {
         defaults: deps.store.state.defaults ?? { model: 'sonnet', effort: 'medium' },
         accountConfigs: deps.store.state.accountConfigs ?? {},
         engineConfigs: deps.store.state.engineConfigs ?? {},
+        lastDraftEngine: deps.store.state.lastDraftEngine ?? 'claude',
         lastDraftAccount: deps.store.state.lastDraftAccount ?? null,
+        lastDraftAccounts: deps.store.state.lastDraftAccounts ?? {},
         remote: !fromLocal(req),
         httpsUrl: deps.httpsUrl?.() ?? null,
         promptCountdown: deps.store.getPromptCountdown(),
@@ -3048,7 +3061,19 @@ export function createHandler(deps: HttpDeps) {
       return sendJson(res, 200, { items: deps.manager.decisionsOf(id) });
     }
 
-    if (p === '/api/translate' || p.startsWith('/api/translate/') || /^\/api\/sessions\/[^/]+\/translations\/[^/]+$/.test(p)) {
+    if (method === 'GET' && p === '/api/auxiliary/config') {
+      return sendJson(res, 200, auxiliaryState());
+    }
+    if (method === 'POST' && p === '/api/auxiliary/config') {
+      const body = await readJson(req);
+      const clean = sanitizeAuxiliaryConfig(body);
+      if (!clean) throw new HttpError(400, '辅助模型设置不合法');
+      const saved = deps.store.setAuxiliaryConfig(clean);
+      deps.translate?.applyConfig(saved.translate);
+      return sendJson(res, 200, auxiliaryState());
+    }
+
+    if (p === '/api/translate' || /^\/api\/sessions\/[^/]+\/translations\/[^/]+$/.test(p)) {
       return translateRoutes(req, res, method, p);
     }
 
@@ -3407,7 +3432,8 @@ export function createHandler(deps: HttpDeps) {
       const turns: number | 'all' | undefined = turnsRaw === 'all' ? 'all' : parsePosInt(turnsRaw);
       const limit = parsePosInt(q.get('limit'));
       const before = parsePosInt(q.get('before'));
-      const pageOpts = turns !== undefined || limit !== undefined || before !== undefined ? { turns, limit, before } : undefined;
+      const locate = q.get('locate') || undefined;
+      const pageOpts = turns !== undefined || limit !== undefined || before !== undefined || locate ? { turns, limit, before, locate } : undefined;
       const id = decodeURIComponent(m[1]!);
       try {
         return sendJsonMaybeGzip(req, res, 200, await deps.sessions.historyVersioned(id, needCwd(q.get('cwd')), q.get('since'), pageOpts));
@@ -3658,7 +3684,8 @@ export function createHandler(deps: HttpDeps) {
     if (p === '/api/codex-accounts' || p.startsWith('/api/codex-accounts/')) return codexAccountRoutes(req, res, method, p, q);
     if (p === '/api/pi-accounts' || p.startsWith('/api/pi-accounts/')) return piAccountRoutes(req, res, method, p);
     if (deps.components && (p === '/api/components' || p.startsWith('/api/components/'))) {
-      const r = await componentRoutes(deps.components, { method, pathname: p, query: q, fromLocal: fromLocal(req) });
+      const body = method === 'POST' && p.endsWith('/settings') ? await readJson(req) : undefined;
+      const r = await componentRoutes(deps.components, { method, pathname: p, query: q, fromLocal: fromLocal(req), body });
       if (!r) throw new HttpError(404, '未找到');
       return sendJson(res, r.status, r.body);
     }
@@ -3765,6 +3792,31 @@ export function createHandler(deps: HttpDeps) {
       const detail = deps.ledger.detail(id);
       if (!detail) throw new HttpError(404, '未找到');
       return sendJson(res, 200, detail);
+    }
+
+    if (method === 'POST' && p === '/api/draft-prefs') {
+      const body = await readJson(req);
+      const hasEngine = body.lastDraftEngine !== undefined;
+      const hasAccount = body.account !== undefined;
+      if (!hasEngine && !hasAccount) throw new HttpError(400, '缺少参数');
+      if (hasEngine && !isEngineId(body.lastDraftEngine)) throw new HttpError(400, 'lastDraftEngine 不合法');
+      let acctPatch: { engine: EngineId; id: string | null } | null = null;
+      if (hasAccount) {
+        const a = body.account as Record<string, unknown> | null;
+        if (!a || typeof a !== 'object' || Array.isArray(a) || !isEngineId(a.engine)) {
+          throw new HttpError(400, 'account 不合法');
+        }
+        const id = a.id === null ? null : typeof a.id === 'string' && (a.id === 'default' || ACCOUNT_ID_RE.test(a.id)) ? a.id : undefined;
+        if (id === undefined) throw new HttpError(400, 'account 不合法');
+        acctPatch = { engine: a.engine, id };
+      }
+      if (hasEngine) deps.store.setLastDraftEngine(body.lastDraftEngine);
+      if (acctPatch) deps.store.setLastDraftAccount(acctPatch.id, acctPatch.engine);
+      return sendJson(res, 200, {
+        ok: true,
+        lastDraftEngine: deps.store.state.lastDraftEngine ?? 'claude',
+        lastDraftAccounts: deps.store.state.lastDraftAccounts ?? {},
+      });
     }
 
     if (method === 'POST' && p === '/api/defaults') {

@@ -187,7 +187,7 @@
 
   // 旧网页兼容层用的内置工具
   var LEGACY_ICONS = {
-    vault: '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.1L3.4 4v3.5c0 3 1.9 5.2 4.6 6.2 2.7-1 4.6-3.2 4.6-6.2V4z"/></svg>',
+    vault: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="8" height="5" x="14" y="17" rx="1"/><path d="M10 20H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H20a2 2 0 0 1 2 2v2.5"/><path d="M20 17v-2a2 2 0 1 0-4 0v2"/></svg>',
     browser: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c2.6 2.4 3.9 5.2 3.9 8.5s-1.3 6.1-3.9 8.5c-2.6-2.4-3.9-5.2-3.9-8.5S9.4 5.9 12 3.5z"/></svg>',
     checkin: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.75" y="5.25" width="16.5" height="15" rx="2.7"/><path d="M8.25 3.15v3.75M15.75 3.15v3.75M3.75 10.5h16.5"/><path d="M8.7 15.3l2.25 2.25 4.35-4.5"/></svg>',
     tailnet: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><g fill="currentColor" stroke="none"><circle cx="4.5" cy="4.5" r="2.78" fill-opacity=".32"/><circle cx="12" cy="4.5" r="2.78" fill-opacity=".32"/><circle cx="19.5" cy="4.5" r="2.78" fill-opacity=".32"/><circle cx="4.5" cy="12" r="2.78" fill-opacity="1"/><circle cx="12" cy="12" r="2.78" fill-opacity="1"/><circle cx="19.5" cy="12" r="2.78" fill-opacity="1"/><circle cx="4.5" cy="19.5" r="2.78" fill-opacity=".32"/><circle cx="12" cy="19.5" r="2.78" fill-opacity="1"/><circle cx="19.5" cy="19.5" r="2.78" fill-opacity=".32"/></g></svg>',
@@ -199,7 +199,7 @@
   };
 
   var LEGACY_TOOLS = [
-    { id: 'vault', label: '保险箱', event: 'cosyee:vault', stateEvent: 'cosyee:vault-state', defaultVisible: true },
+    { id: 'vault', label: '隐私', event: 'cosyee:vault', stateEvent: 'cosyee:vault-state', defaultVisible: true },
     { id: 'browser', label: '内置浏览器', event: 'cosyee:browser', stateEvent: 'cosyee:browser-state', defaultVisible: true },
     { id: 'checkin', label: '每日签到', event: 'cosyee:checkin', stateEvent: 'cosyee:checkin-state', defaultVisible: false },
     { id: 'tailnet', label: 'Tailscale', event: 'cosyee:tailnet', stateEvent: 'cosyee:tailnet-state', defaultVisible: false },
@@ -1274,7 +1274,7 @@
             }
             var clean = {
               id: id,
-              label: id === 'vault' ? '保险箱' : item.label,
+              label: id === 'vault' ? '隐私' : item.label,
               svgNode: sanitizeSvg(id === 'vault' ? LEGACY_ICONS.vault : item.icon),
               onSelect: id === item.id ? item.onSelect : function () {
                 window.dispatchEvent(new CustomEvent('cosyee:vault'));

@@ -41,7 +41,7 @@ export class VaultLockedError extends HttpError {
   readonly code = 'vault_locked';
 
   constructor() {
-    super(403, '请先解锁保险箱');
+    super(403, '请先解锁隐私');
   }
 }
 

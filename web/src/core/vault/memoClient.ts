@@ -65,7 +65,7 @@ async function invalidate(path: string, body?: unknown) {
 async function authorize(path: string, body: unknown) {
   const revision = vaultRevision();
   const result = await request<{ token: string; expiresAt: number }>(path, 'POST', body);
-  if (revision !== vaultRevision()) throw new DOMException('保险箱已上锁', 'AbortError');
+  if (revision !== vaultRevision()) throw new DOMException('隐私已上锁', 'AbortError');
   setVaultUnlockToken(result.token);
   return result;
 }

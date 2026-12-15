@@ -1,5 +1,5 @@
 import type { AddressInfo } from 'node:net';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WebSocket, WebSocketServer } from 'ws';
 import { CdpConn } from './cdpConn.js';
 import { Cast } from './cast.js';
@@ -11,6 +11,7 @@ describe('Cast 推流与不可见原生界面处理', () => {
   let serverSent: Array<{ method: string; params?: Record<string, unknown>; sessionId?: string }>;
   let cdpSocket: WebSocket | null = null;
   let evalHandler: ((expr: string) => unknown) | null = null;
+  let evalDelayMs = 0;
   let evalHang = false;
   let cast: Cast;
   let panelSizes: Array<{ width: number; height: number }>;
@@ -20,6 +21,7 @@ describe('Cast 推流与不可见原生界面处理', () => {
   beforeEach(async () => {
     serverSent = [];
     evalHandler = null;
+    evalDelayMs = 0;
     evalHang = false;
     panelSizes = [];
     panelGoneCount = 0;
@@ -28,9 +30,10 @@ describe('Cast 推流与不可见原生界面处理', () => {
     await new Promise<void>((r) => cdpWss.once('listening', r));
     cdpWss.on('connection', (ws) => {
       cdpSocket = ws;
-      ws.on('message', (data) => {
+      ws.on('message', async (data) => {
         const m = JSON.parse(String(data)) as { id: number; method: string; params?: Record<string, unknown>; sessionId?: string };
         serverSent.push({ method: m.method, params: m.params, sessionId: m.sessionId });
+        if (m.method === 'Runtime.evaluate' && evalDelayMs) await new Promise((r) => setTimeout(r, evalDelayMs));
         if (m.method === 'Target.getTargets') {
           ws.send(JSON.stringify({
             id: m.id,
@@ -81,7 +84,7 @@ describe('Cast 推流与不可见原生界面处理', () => {
     const [serverSide] = await Promise.all([serverReady, new Promise<void>((r) => client.once('open', r))]);
     cast.addClient(serverSide, view);
     await new Promise((r) => setTimeout(r, 30));
-    return { client, msgs };
+    return { client, msgs, serverSide };
   }
 
   it('模拟只发给推流会话，切页签重设，清除后不再重设', async () => {
@@ -329,6 +332,11 @@ describe('Cast 推流与不可见原生界面处理', () => {
     await new Promise((r) => setTimeout(r, 30));
     expect(starts()).toHaveLength(3);
     expect(starts()[2]?.params).toMatchObject({ maxWidth: 1200, maxHeight: 610 });
+    // B04 两个面板分别贡献最大宽和最大高
+    const other = await connectViewer('full');
+    other.client.send(JSON.stringify({ type: 'panel_size', width: 600, height: 900 }));
+    await vi.waitFor(() => expect(starts()[3]?.params).toMatchObject({ maxWidth: 1200, maxHeight: 900 }));
+    other.client.close();
     v.client.close();
   });
 
@@ -342,5 +350,112 @@ describe('Cast 推流与不可见原生界面处理', () => {
     expect(serverSent.some((x) => x.method === 'Input.dispatchMouseEvent' && x.params?.type === 'mousePressed')).toBe(true);
     expect(v.msgs.some((m) => m.type === 'cosyee_select')).toBe(false);
     v.client.close();
+  });
+
+  it('B01 慢探测保持按下松开顺序', async () => {
+    const { client } = await connectViewer('full');
+    evalDelayMs = 20;
+    for (const eventType of ['mousePressed', 'mouseReleased']) {
+      client.send(JSON.stringify({ type: 'input_mouse', eventType, button: 'left', x: 1, y: 2 }));
+    }
+    await new Promise((r) => setTimeout(r, 100));
+    expect(serverSent.filter((m) => m.method === 'Input.dispatchMouseEvent').map((m) => m.params?.type))
+      .toEqual(['mousePressed', 'mouseReleased']);
+  });
+
+  it('B05 接受 8001 个双码元表情', async () => {
+    const { client } = await connectViewer('full');
+    client.send(JSON.stringify({ type: 'input_text', text: '😀'.repeat(8001) }));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(serverSent.some((m) => m.method === 'Input.insertText')).toBe(true);
+  });
+
+  it('B08 仅新 full 连接补收当前弹窗', async () => {
+    const first = await connectViewer('full');
+    cdpSocket!.send(JSON.stringify({
+      method: 'Page.javascriptDialogOpening', sessionId: 'S1',
+      params: { type: 'prompt', message: 'Name?', defaultPrompt: 'A' },
+    }));
+    await new Promise((r) => setTimeout(r, 30));
+    const next = await connectViewer('full');
+    const dialogs = (v: typeof first) => v.msgs.filter((m) => m.type === 'cosyee_dialog');
+    expect(dialogs(first)).toHaveLength(1);
+    expect(dialogs(next)).toEqual(dialogs(first));
+    await cast.setTarget('B'.repeat(32));
+    expect(dialogs(await connectViewer('full'))).toEqual([]);
+  });
+
+  function frame(sessionId: number) {
+    cdpSocket!.send(JSON.stringify({
+      method: 'Page.screencastFrame', sessionId: 'S1', params: { sessionId, data: String(sessionId) },
+    }));
+  }
+
+  it('B03 先确认旧帧，精确匹配 seq，切页丢弃旧确认', async () => {
+    const { client, msgs } = await connectViewer('full');
+    const acks = () => serverSent.filter((m) => m.method === 'Page.screencastFrameAck').map((m) => m.params?.sessionId);
+    const frames = () => msgs.filter((m) => m.type === 'frame');
+    const ack = async (seq: unknown) => {
+      client.send(JSON.stringify({ type: 'ack', seq }));
+      await new Promise((r) => setTimeout(r, 30));
+    };
+    frame(41);
+    frame(42);
+    await new Promise((r) => setTimeout(r, 40));
+    expect(acks()).toEqual([41]);
+    expect(frames()[0].gen).toEqual(expect.any(Number));
+    await ack(frames()[0].seq);
+    await ack(undefined);
+    expect(acks()).toEqual([41]);
+    await ack(frames()[1].seq);
+    expect(acks()).toEqual([41, 42]);
+    frame(43);
+    await new Promise((r) => setTimeout(r, 40));
+    await cast.setTarget('B'.repeat(32));
+    await ack(frames()[2].seq);
+    expect(acks()).toEqual([41, 42]);
+  });
+
+  it('B02 慢端只保留最新待发帧，快端继续收帧', async () => {
+    const slow = await connectViewer('full');
+    const fast = await connectViewer('full');
+    const sent: string[] = [];
+    const callbacks: Array<() => void> = [];
+    vi.spyOn(slow.serverSide, 'send').mockImplementation((raw, cb: unknown) => {
+      sent.push(JSON.parse(String(raw)).data);
+      callbacks.push(cb as () => void);
+    });
+    for (const n of [1, 2, 3]) {
+      frame(n);
+      await vi.waitFor(() => expect(fast.msgs.filter((m) => m.type === 'frame')).toHaveLength(n));
+    }
+    expect(sent).toEqual(['1']);
+    callbacks[0]();
+    expect(sent).toEqual(['1', '3']);
+    frame(4);
+    slow.client.send(JSON.stringify({ type: 'cast_visible', visible: false }));
+    await vi.waitFor(() => expect(cast.visibleFullViewerCount()).toBe(1));
+    callbacks[1]();
+    expect(sent).toEqual(['1', '3']);
+  });
+
+  it('B06 可见性探测单飞，恢复可见立即刷新', async () => {
+    const { client } = await connectViewer('full');
+    cdpSocket!.send(JSON.stringify({
+      method: 'Target.targetCreated',
+      params: { targetInfo: { type: 'page', targetId: 'B'.repeat(32) } },
+    }));
+    evalDelayMs = 80;
+    evalHandler = () => 'visible';
+    const probes = () => serverSent.filter((m) => m.params?.expression === 'document.visibilityState');
+    for (let i = 0; i < 2; i++) {
+      cdpSocket!.send(JSON.stringify({
+        method: 'Page.screencastVisibilityChanged', sessionId: 'S1', params: { visible: false },
+      }));
+    }
+    await new Promise((r) => setTimeout(r, 150));
+    expect(probes()).toHaveLength(1);
+    for (const visible of [false, true]) client.send(JSON.stringify({ type: 'cast_visible', visible }));
+    await vi.waitFor(() => expect(probes()).toHaveLength(2), { timeout: 400 });
   });
 });

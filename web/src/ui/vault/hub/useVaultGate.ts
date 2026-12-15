@@ -6,7 +6,7 @@ import { clearVaultUnlock, onVaultLocked, vaultUnlockToken } from '../../../core
 
 type Status = Awaited<ReturnType<typeof client.status>>;
 const initial: Status = { masterSet: false, unlocked: false, autoLock: { value: 15, unit: 'minute' } };
-const cancelled = () => new DOMException('保险箱已上锁', 'AbortError');
+const cancelled = () => new DOMException('隐私已上锁', 'AbortError');
 
 function waitForUnlock() {
   let finish!: (ok: boolean) => void;

@@ -329,7 +329,7 @@ export class VaultService {
       scheduler.register({
         id: VAULT_SYNC_JOB,
         owner: 'vault',
-        title: '保险箱远端同步',
+        title: '隐私远端同步',
         group: 'vault',
         lane: 'network',
         cost: 'medium',
@@ -343,7 +343,7 @@ export class VaultService {
       scheduler.register({
         id: VAULT_SNAPSHOT_JOB,
         owner: 'vault',
-        title: '保险箱快照与回收站维护',
+        title: '隐私快照与回收站维护',
         group: 'vault',
         lane: 'disk',
         cost: 'medium',
@@ -676,7 +676,7 @@ export class VaultService {
     if (!this.ghLogin) {
       const ok = await this.refreshGhAccount();
       if (!ok || !this.ghLogin) {
-        throw new HttpError(400, this.ghHint || 'GitHub 未登录，无法创建保险箱仓库');
+        throw new HttpError(400, this.ghHint || 'GitHub 未登录，无法创建隐私同步仓库');
       }
     }
 
@@ -699,7 +699,7 @@ export class VaultService {
       throw new HttpError(400, '请输入恢复码');
     }
     if (this.state === 'enabled') {
-      throw new HttpError(409, '保险箱已启用');
+      throw new HttpError(409, '隐私同步已启用');
     }
     if (this.state !== 'awaiting_key') {
       await this.probeState();
@@ -882,7 +882,7 @@ export class VaultService {
   }
 
   issueHandoff(token: unknown) {
-    if (!this.unlockStatus(token).unlocked || !this.session) throw new HttpError(403, '请先解锁保险箱');
+    if (!this.unlockStatus(token).unlocked || !this.session) throw new HttpError(403, '请先解锁隐私');
     const now = this.nowFn().getTime();
     for (const [code, entry] of this.handoffs) {
       if (entry.expiresAt <= now) this.handoffs.delete(code);
@@ -992,7 +992,7 @@ export class VaultService {
 
   private requireDb(): VaultDb {
     if (!this.db || this.db.isClosed || this.state !== 'enabled') {
-      throw new HttpError(409, '保险箱尚未启用');
+      throw new HttpError(409, '隐私尚未启用');
     }
     return this.db;
   }
@@ -1086,7 +1086,7 @@ export class VaultService {
   addAttachment(itemId: string, rawMime: unknown, data: Buffer): VaultPhotoRef {
     const db = this.requireDb();
     const key = this.key;
-    if (!key) throw new HttpError(409, '保险箱尚未启用');
+    if (!key) throw new HttpError(409, '隐私尚未启用');
     const item = db.getItem(itemId);
     if (!item) throw new HttpError(404, '未找到条目');
     let mime: string;
@@ -1121,7 +1121,7 @@ export class VaultService {
   getAttachment(blobId: string): { data: Buffer; mime: string } | null {
     const db = this.requireDb();
     const key = this.key;
-    if (!key) throw new HttpError(409, '保险箱尚未启用');
+    if (!key) throw new HttpError(409, '隐私尚未启用');
     const meta = db.getBlobMeta(blobId);
     if (!meta || meta.deleted) return null;
     const chunks = db.getBlobChunks(blobId, meta.chunks);

@@ -1,38 +1,103 @@
-// 强制自动标题。CLI 自带的 ai-title 只在首条用户消息 >= 10 个字符时才生成（中文短句常常不够），
-// 模型回空时只重试两次，之后整个进程都不再尝试，所以很多会话一直没有标题。
-// 这里在用户消息被 CLI 接收后（该消息之后的第一个本轮事件：init / stream_event / assistant）立即检查：
-// 会话仍没有任何标题（用户标题 / ai-title）就主动发 control_request generate_session_title（persist: true），
-// 素材就是这条用户消息，不等这一轮跑完。每轮结束时再检查一次，作为失败后的重试。
-// 用户消息信息量不够时（带图片 / 视频——标题模型只看文字，看不到图；只发了 skill 没写参数；正文太短）
-// 改为等 assistant 回复出 ASSISTANT_MIN 字正文（通常已读完图、说清了要做什么）或本轮结束再生成。
+// 宿主自动标题：不再调用各 Agent CLI 原生标题生成，统一由宿主配置的「辅助模型 → 会话标题」路线生成，
+// 并经由 rename_session / appendTitle 落盘到会话 transcript（custom-title）。
+// 在用户消息被引擎接收后（该消息之后的第一个本轮事件：init / stream_event / assistant）立即检查：
+// 会话仍没有任何标题且已配置辅助标题模型时，以清洗后的用户消息为素材生成标题，不等本轮跑完；每轮结束再兜底检查一次。
+// 用户消息信息量不够时（带图片 / 视频；只发了 skill 没写参数；正文太短）
+// 改为等 assistant 回复出 ASSISTANT_MIN 字正文或本轮结束再生成。
 // 素材先清洗：@"路径" 引用换成 [图片] / [视频] / 文件名，斜杠命令只留参数——不让路径、文件名、skill 名进标题；
 // 宿主代发的消息（cosyee_user 带 origin 或 source === 'system'，如压缩续轮、自动重试、重启 / 换账号续接、内部通知）不进素材、不触发生成。
-// CLI 用同一套提示词生成，并自己写入 ai-title
-// （更新内存状态，不会被后续的元数据重写覆盖；已有标题或已有在途请求时直接返回那个结果）。
 
 type Json = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
 
-/** 素材上限（字符）：CLI 自己生成标题时也只取约 1000 字 */
+/** 素材上限（字符） */
 export const MATERIAL_MAX = 2000;
 /** 每个会话（本后端进程生命周期内）最多主动尝试几次；模型回空 / 请求失败都算一次 */
 export const MAX_ATTEMPTS = 3;
-/** generate_session_title 请求的超时（毫秒）：要调一次小模型 */
+/** 单次标题生成的超时（毫秒） */
 export const TITLE_TIMEOUT_MS = 60_000;
-/** CLI 对素材的最小长度要求（不足直接返回 null，不调模型） */
+/** 素材最小长度参考（不足则视为信息量弱，等 assistant 回复后再生成） */
 export const MIN_TEXT = 10;
 /** 用户消息信息量不够时，等 assistant 正文攒到这么多字再生成 */
 export const ASSISTANT_MIN = 200;
+/** 清洗后的标题最大长度（字符） */
+export const TITLE_MAX_LEN = 60;
+
+/** 宿主标题生成系统提示词 */
+export const TITLE_SYSTEM_PROMPT = [
+  '你是会话标题生成器。根据给定的对话摘录生成一个简短准确的会话标题。',
+  '要求：',
+  '1. 语言与用户输入保持一致；',
+  '2. 中文 4～18 字，英文 3～8 词；',
+  '3. 只输出一行纯文本标题，不要引号、书名号、句号、“标题：”前缀、Markdown 标记或任何解释。',
+].join('\n');
+
+const WRAP_PAIRS: readonly [string, string][] = [
+  ['"', '"'],
+  ["'", "'"],
+  ['“', '”'],
+  ['‘', '’'],
+  ['《', '》'],
+  ['「', '」'],
+  ['【', '】'],
+  ['[', ']'],
+  ['(', ')'],
+  ['（', '）'],
+  ['`', '`'],
+];
+
+/**
+ * 清洗模型返回的会话标题：
+ * 剥离 <think> 块、取首行非空文本、去掉常见前缀与成对包裹引号/书名号/括号、去掉末尾句号/分号、折叠空白并截断；
+ * 清洗后长度不足 2 字符返回 null。
+ */
+export function cleanSessionTitle(raw: string): string | null {
+  if (typeof raw !== 'string') return null;
+  let text = raw
+    .replace(/<think\b[^>]*>[\s\S]*?<\/think>/gi, '')
+    .replace(/<think\b[^>]*>[\s\S]*$/gi, '');
+  const firstLine = text.split(/\r?\n/).map((l) => l.trim()).find((l) => l.length > 0);
+  if (!firstLine) return null;
+  text = firstLine
+    .replace(/^[#*\->\s]+/, '')
+    .replace(/^(?:会话标题|标题|session\s*title|title)\s*[:：]\s*/i, '')
+    .replace(/[。；;：:，,]+$/, '')
+    .trim();
+  let stripped = true;
+  while (stripped && text.length >= 2) {
+    stripped = false;
+    for (const [open, close] of WRAP_PAIRS) {
+      if (text.startsWith(open) && text.endsWith(close) && text.length > open.length + close.length) {
+        text = text.slice(open.length, -close.length).replace(/[。；;：:，,]+$/, '').trim();
+        stripped = true;
+        break;
+      }
+    }
+  }
+  text = text
+    .replace(/^(?:会话标题|标题|session\s*title|title)\s*[:：]\s*/i, '')
+    .replace(/[。；;：:，,]+$/, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (text.length > TITLE_MAX_LEN) text = text.slice(0, TITLE_MAX_LEN).trim();
+  return text.length >= 2 ? text : null;
+}
 
 export interface AutoTitleDeps {
+  /** 是否启用（未配置辅助标题路线时返回 false，直接跳过且不消耗 attempts） */
+  isEnabled?: () => boolean;
   /** 会话当前是否已有标题（用户标题或 ai-title）；读不到会话返回 null */
   hasTitle(id: string, cwd: string): Promise<boolean | null>;
   /** 会话首条真实用户消息（素材为空时兜底，例如重启后续聊、本进程没见过前面的对话） */
   firstPrompt(id: string, cwd: string): Promise<string | undefined>;
+  /** 调用宿主辅助模型生成标题；返回 null 表示本次生成无效 */
+  generateTitle(description: string, ctx: { sessionId: string; cwd: string; timeoutMs: number }): Promise<string | null>;
+  /** 持久化标题（优先走 runner.request('rename_session')，否则回退 appendTitle）；返回是否写入成功 */
+  saveTitle(id: string, cwd: string, title: string, runner?: TitleTarget): Promise<boolean>;
   /** 标题已写入：通知前端刷新列表 */
   onTitled(id: string, cwd: string): void;
 }
 
-/** 正在运行的会话进程里能发 control_request 的那部分 */
+/** 正在运行的会话进程里与标题写入相关的最小接口 */
 export interface TitleTarget {
   readonly sessionId: string;
   readonly alive: boolean;
@@ -163,18 +228,19 @@ export class AutoTitle {
   }
 
   /**
-   * 仍没有标题就让 CLI 生成一个。不抛错。
+   * 仍没有标题就通过宿主辅助模型生成一个并落盘。不抛错。
    * eager：首条消息刚被接收时调用——新会话的会话文件可能还没落盘（读不到），此时也当作“没有标题”。
    */
   async ensure(r: TitleTarget, cwd: string, eager = false): Promise<void> {
     const id = r.sessionId;
     const s = this.state(id);
-    if (s.done || s.busy || s.attempts >= MAX_ATTEMPTS || !r.alive) return;
+    if (s.done || s.busy || s.attempts >= MAX_ATTEMPTS) return;
+    if (this.deps.isEnabled && !this.deps.isEnabled()) return;
     s.busy = true;
     try {
       const has = await this.deps.hasTitle(id, cwd);
       if (has === true) {
-        // 已有标题（CLI 自己生成了 / 用户改过名）
+        // 已有标题（用户改过名或已生成）
         s.done = true;
         return;
       }
@@ -182,17 +248,25 @@ export class AutoTitle {
       if (has === null && !eager) return;
       s.waiting = false; // 本轮结束的兜底：不再等 assistant 正文
       const description = s.material || titleMaterial((await this.deps.firstPrompt(id, cwd)) ?? '').text;
-      if (!description || !r.alive) return;
+      if (!description) return;
       s.attempts++;
-      const res = await r.request('generate_session_title', { description, persist: true }, TITLE_TIMEOUT_MS);
-      const title = typeof res?.title === 'string' ? res.title.trim() : '';
-      if (title) {
+      const raw = await this.deps.generateTitle(description, { sessionId: id, cwd, timeoutMs: TITLE_TIMEOUT_MS });
+      const title = typeof raw === 'string' ? cleanSessionTitle(raw) : null;
+      if (!title) return;
+      // 写前二次检查：防止生成期间用户刚好手动改名被覆盖
+      if ((await this.deps.hasTitle(id, cwd)) === true) {
+        s.done = true;
+        s.material = '';
+        return;
+      }
+      const saved = await this.deps.saveTitle(id, cwd, title, r);
+      if (saved) {
         s.done = true;
         s.material = '';
         this.deps.onTitled(id, cwd);
       }
     } catch {
-      /* 进程退出 / 超时 / 模型出错：下一轮再试（受 MAX_ATTEMPTS 限制） */
+      /* 超时 / 模型出错：下一轮再试（受 MAX_ATTEMPTS 限制） */
     } finally {
       s.busy = false;
     }

@@ -78,6 +78,13 @@ export function useVaultPreview() {
       }
       const history = path.match(/^\/api\/schedule\/internal\/([^/]+)\/history$/);
       if (history) return Response.json({ history: await sessions.history(decodeURIComponent(history[1]).split(':').pop()!) });
+      if (path === '/api/mail/accounts') {
+        const ids = (await sessions.list()).flatMap(i => i.mailAccountId ? [i.mailAccountId] : []);
+        return Response.json(await Promise.all(ids.map(id => sessions.mailAccount(id))));
+      }
+      if (path.startsWith('/api/mail/accounts/') && init?.method === 'PUT') {
+        return Response.json(await sessions.mailUpdate(decodeURIComponent(path.split('/').pop()!), JSON.parse(String(init.body))));
+      }
       return original(input, init);
     };
     setOpen(true);
@@ -95,9 +102,5 @@ export default function VaultHubLive() {
     renderTab={renderTab}
     target={tab === 'otp' || tab === 'account' || tab === 'note' ? { tab, itemId: query.get('itemId') ?? undefined, seq: 1 } : tab === 'sessions' ? { tab, loginId: query.get('loginId') ?? undefined, seq: 1 } : {
       tab, messageId: query.get('messageId') ?? undefined, digestId: query.get('digestId') ?? undefined, seq: 1,
-    }} onClose={() => setOpen(false)} onPopout={() => {
-      const url = new URL(location.href);
-      url.searchParams.set('mode', query.get('mode') === 'window' ? 'dock' : 'window');
-      location.replace(url);
-    }} />;
+    }} onClose={() => setOpen(false)} />;
 }

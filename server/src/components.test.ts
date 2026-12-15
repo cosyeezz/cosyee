@@ -428,6 +428,35 @@ describe('路由', () => {
     expect(await componentRoutes(u, { method: 'GET', pathname: '/api/components/claude', query: q(), fromLocal: true })).toBeNull();
   });
 
+  it('组件设置：任何连接可读，写和清缓存只允许本机，未知项与越界 400', async () => {
+    const f = fake('ytdlp');
+    let value = 30;
+    const cleared = vi.fn(async () => {});
+    const get = async () => ({ fields: [{ key: 'maxMinutes', label: '时长上限', unit: '分钟', value, min: 1, max: 180, hint: '' }],
+      cache: { bytes: 10, hint: '' } });
+    f.adapter.settings = { get, set: async (patch) => { value = patch.maxMinutes ?? value; return get(); }, clearCache: cleared };
+    const plain = fake('claude');
+    const u = new ComponentUpdater({ adapters: [f.adapter, plain.adapter], home: () => tmp });
+    const call = (method: string, op: string, fromLocal: boolean, body?: unknown, id = 'ytdlp') =>
+      componentRoutes(u, { method, pathname: `/api/components/${id}/${op}`, query: q(), fromLocal, body });
+    expect((await u.status('ytdlp')).hasSettings).toBe(true);
+    expect((await u.status('claude')).hasSettings).toBeUndefined();
+    expect(await call('GET', 'settings', false)).toMatchObject({ status: 200, body: { fields: [{ value: 30 }] } });
+    expect((await call('POST', 'settings', false, { maxMinutes: 60 }))?.status).toBe(403);
+    expect((await call('POST', 'cache-clear', false))?.status).toBe(403);
+    expect((await call('POST', 'settings', true, { nope: 1 }))?.status).toBe(400);
+    expect((await call('POST', 'settings', true, { maxMinutes: 181 }))?.status).toBe(400);
+    expect((await call('POST', 'settings', true, { maxMinutes: 1.5 }))?.status).toBe(400);
+    expect((await call('POST', 'settings', true, [1]))?.status).toBe(400);
+    expect(value).toBe(30);
+    expect(await call('POST', 'settings', true, { maxMinutes: 60 })).toMatchObject({ status: 200, body: { fields: [{ value: 60 }] } });
+    expect((await call('POST', 'cache-clear', true))?.status).toBe(200);
+    expect(cleared).toHaveBeenCalledOnce();
+    expect((await call('GET', 'settings', true, undefined, 'claude'))?.status).toBe(404);
+    expect((await call('GET', 'settings', true, undefined, 'nope'))?.status).toBe(404);
+    expect(await call('GET', 'cache-clear', true)).toBeNull();
+  });
+
   it('GET 列表、check、log 对非本机也开放（读操作）', async () => {
     const f = fake('claude');
     const u = new ComponentUpdater({ adapters: [f.adapter], home: () => tmp });

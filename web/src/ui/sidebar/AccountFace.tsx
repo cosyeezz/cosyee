@@ -24,7 +24,7 @@ export function AccountFace({ account, failed }: { account: Account | null; fail
         <span className="cz-sidebar__account-text">
           <span className="cz-sidebar__account-name">{gh.login}</span>
           {failed ? failedLine : <span className="cz-sidebar__account-plan">{sub}</span>}
-          {alert && <span className="cz-sidebar__sr-only">保险箱同步已连续失败超过 24 小时</span>}
+          {alert && <span className="cz-sidebar__sr-only">隐私同步已连续失败超过 24 小时</span>}
         </span>
       </>
     );

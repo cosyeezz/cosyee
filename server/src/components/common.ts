@@ -1,5 +1,5 @@
 // 本机组件（Claude CLI / kiro.rs / agy / cosyee 服务端）的统一适配接口与公用工具。
-import type { ComponentId, ComponentPart, ComponentService, ComponentStatus } from '@cosyee/shared';
+import type { ComponentId, ComponentPart, ComponentService, ComponentSettingsView, ComponentStatus } from '@cosyee/shared';
 import { readTextLimited, sanitizeLogLine } from '../delegate/agyCli.js';
 
 /** 适配器给调度器的原始信息（不含开关、pending 等调度层才知道的字段） */
@@ -45,6 +45,12 @@ export interface ComponentAdapter {
   log(from: number): { lines: string[]; next: number };
   /** 服务端退出时调用 */
   dispose?(): void;
+  /** 组件级设置（如 yt-dlp 的视频下载上限与缓存）。set 收到的值已按 fields 的范围校验过 */
+  settings?: {
+    get(): Promise<ComponentSettingsView>;
+    set(patch: Record<string, number>): Promise<ComponentSettingsView>;
+    clearCache?(): Promise<void>;
+  };
   /** 带常驻服务的组件（kiro.rs）：服务状态与启停。stop / restart 有任务在用且没带 force 时抛 RunningError */
   service?: {
     status(): ComponentService;

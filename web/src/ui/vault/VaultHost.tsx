@@ -30,7 +30,7 @@ export function VaultHost() {
         <div className="cz-evolve-toast cz-vault-notice" role="alert">
           <span className="cz-evolve-toast__ico cz-vault-notice__ico"><Icon name="lock" size={13} /></span>
           <span className="cz-evolve-toast__text">
-            <strong>保险箱同步已连续失败超过 24 小时</strong>
+            <strong>隐私同步已连续失败超过 24 小时</strong>
           </span>
           <button type="button" className="cz-evolve-toast__btn" onClick={() => { setNotice(false); setOpen(true); }}>查看</button>
           <button type="button" className="cz-evolve-toast__x" aria-label="关闭提示" title="关闭" onClick={() => setNotice(false)}>

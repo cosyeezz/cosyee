@@ -102,6 +102,8 @@ export function kirocliAccountEnv(dir: string | null, apiKey: string | null, bas
     env.KIRO_TEST_DB_PATH = path.join(home, 'data.sqlite3');
   }
   if (apiKey) env.KIRO_API_KEY = apiKey;
+  // 关闭 Kiro CLI 自带会话标题 LLM 调用，由宿主辅助模型统一负责
+  env.KIRO_DISABLE_SESSION_TITLE_LLM = '1';
   return env;
 }
 

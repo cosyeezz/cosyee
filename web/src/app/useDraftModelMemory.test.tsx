@@ -10,7 +10,11 @@ import {
   fitConfigToModels,
   modelAvailable,
   rememberedDraftAccount,
+  rememberedDraftAccountForEngine,
+  rememberedDraftEngine,
   useDraftModelMemory,
+  withRememberedDraftAccount,
+  withRememberedDraftEngine,
   type DraftModelMemoryArgs,
 } from './useDraftModelMemory';
 
@@ -47,6 +51,48 @@ describe('纯函数', () => {
     expect(draftPreselect('gone0001', list)).toBeNull();
     expect(draftPreselect(null, list)).toBeNull();
     expect(draftPreselect('cb000001', null)).toBeNull();
+  });
+
+  it('rememberedDraftEngine / rememberedDraftAccountForEngine：按主代理类型分别读取与兼容旧字段', () => {
+    expect(rememberedDraftEngine(null)).toBe('claude');
+    expect(rememberedDraftEngine({})).toBe('claude');
+    expect(rememberedDraftEngine({ lastDraftEngine: 'agy' })).toBe('agy');
+    expect(rememberedDraftEngine({ lastDraftEngine: 'codex' })).toBe('codex');
+    expect(rememberedDraftEngine({ lastDraftEngine: 'pi' })).toBe('pi');
+    expect(rememberedDraftEngine({ lastDraftEngine: 'unknown' as never })).toBe('claude');
+
+    const legacy = { lastDraftAccount: 'c0000001' };
+    expect(rememberedDraftAccountForEngine(legacy, 'claude')).toBe('c0000001');
+    expect(rememberedDraftAccountForEngine(legacy, 'agy')).toBeNull();
+
+    const multi = {
+      lastDraftAccount: 'c0000001',
+      lastDraftAccounts: { claude: 'c0000002', agy: 'a0000001', codex: 'x0000001' },
+    };
+    expect(rememberedDraftAccountForEngine(multi, 'claude')).toBe('c0000002');
+    expect(rememberedDraftAccountForEngine(multi, 'agy')).toBe('a0000001');
+    expect(rememberedDraftAccountForEngine(multi, 'codex')).toBe('x0000001');
+    expect(rememberedDraftAccountForEngine(multi, 'pi')).toBeNull();
+  });
+
+  it('withRememberedDraftEngine / withRememberedDraftAccount：不可变更新，各类型互不干扰', () => {
+    const boot = { lastDraftEngine: 'claude' as const, lastDraftAccount: null as string | null, lastDraftAccounts: {} };
+    expect(withRememberedDraftEngine(boot, 'claude')).toBe(boot);
+    const b1 = withRememberedDraftEngine(boot, 'agy');
+    expect(b1.lastDraftEngine).toBe('agy');
+
+    const b2 = withRememberedDraftAccount(b1, 'agy', 'a0000001');
+    expect(b2.lastDraftAccounts).toEqual({ agy: 'a0000001' });
+    expect(b2.lastDraftAccount).toBeNull();
+    expect(withRememberedDraftAccount(b2, 'agy', 'a0000001')).toBe(b2);
+
+    const b3 = withRememberedDraftAccount(b2, 'claude', 'c0000001');
+    expect(b3.lastDraftAccount).toBe('c0000001');
+    expect(b3.lastDraftAccounts).toEqual({ agy: 'a0000001', claude: 'c0000001' });
+
+    const b4 = withRememberedDraftAccount(b3, 'agy', null);
+    expect(b4.lastDraftAccount).toBe('c0000001');
+    expect(b4.lastDraftAccounts).toEqual({ claude: 'c0000001' });
   });
 
   it('draftModelAccount：草稿切账号后模型菜单跟着底栏选的账号走', () => {

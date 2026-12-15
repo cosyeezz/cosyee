@@ -187,11 +187,11 @@ export function TaskForm({ initial, editing, sessions, machines, previewCron, on
               <Field label="工作目录" htmlFor="cz-task-cwd" hint="留空用服务启动目录" wide>
                 <TextField id="cz-task-cwd" value={p.cwd ?? ''} placeholder="F:/projects/oracle" onChange={(e) => setPayload({ ...p, cwd: e.target.value || undefined })} />
               </Field>
-              <Field label="凭据注入" error={errors.vault} hint="从保险箱取值注入成环境变量，明文不会写进运行记录" wide>
+              <Field label="凭据注入" error={errors.vault} hint="从隐私取值注入成环境变量，明文不会写进运行记录" wide>
                 <div className="cz-tasks-vault">
                   {vaultRefs.map((r, i) => (
                     <div key={i} className="cz-tasks-vault__row">
-                      <TextField size="sm" value={r.itemId} placeholder="条目 ID" aria-label="保险箱条目 ID" onChange={(e) => setVault(vaultRefs.map((x, j) => (j === i ? { ...x, itemId: e.target.value } : x)))} />
+                      <TextField size="sm" value={r.itemId} placeholder="条目 ID" aria-label="隐私条目 ID" onChange={(e) => setVault(vaultRefs.map((x, j) => (j === i ? { ...x, itemId: e.target.value } : x)))} />
                       <TextField size="sm" value={r.key} placeholder="字段" aria-label="字段名" onChange={(e) => setVault(vaultRefs.map((x, j) => (j === i ? { ...x, key: e.target.value } : x)))} />
                       <TextField size="sm" className="cz-tasks-mono" value={r.env} placeholder="ENV_NAME" aria-label="环境变量名" onChange={(e) => setVault(vaultRefs.map((x, j) => (j === i ? { ...x, env: e.target.value.toUpperCase() } : x)))} />
                       <IconButton size="sm" aria-label="移除这条凭据" title="移除" onClick={() => setVault(vaultRefs.filter((_, j) => j !== i))}><Icon name="close" size={13} /></IconButton>
@@ -414,7 +414,7 @@ export function TaskForm({ initial, editing, sessions, machines, previewCron, on
                 <TextField type="number" min={1} inputMode="numeric" value={spec.timeoutMs ? String(Math.round(spec.timeoutMs / 60_000)) : ''} suffix="分钟" placeholder="默认" aria-label="单次超时分钟数" onChange={(e) => set({ timeoutMs: (Math.floor(Number(e.target.value)) || 0) * 60_000 || undefined })} />
               </Field>
               {p.kind !== 'remind' && (
-                <Field label="运行机器" hint="对端用自己保险箱里的凭据">
+                <Field label="运行机器" hint="对端用自己隐私里的凭据">
                   <Select
                     value={spec.machine ?? LOCAL}
                     options={[{ value: LOCAL, label: '本机' }, ...(machines ?? []).map((m) => ({ value: m, label: m }))]}

@@ -14,9 +14,54 @@ import {
   menuModels,
   type AccountEntry,
   type ApiModelMap,
+  type Bootstrap,
   type CliModel,
   type SessionConfig,
 } from '@cosyee/shared';
+
+export type DraftEngineId = NonNullable<SessionConfig['engine']>;
+const DRAFT_ENGINES: readonly DraftEngineId[] = ['claude', 'agy', 'pi', 'codex'];
+
+/** 记忆里的上次新会话主代理类型；无效 / 缺失时回落 claude */
+export function rememberedDraftEngine(boot: Pick<Bootstrap, 'lastDraftEngine'> | null | undefined): DraftEngineId {
+  const e = boot?.lastDraftEngine;
+  return e && DRAFT_ENGINES.includes(e) ? e : 'claude';
+}
+
+/** 指定主代理类型记忆的上次新会话账号 id（Claude 兼容旧字段 lastDraftAccount） */
+export function rememberedDraftAccountForEngine(
+  boot: Pick<Bootstrap, 'lastDraftAccount' | 'lastDraftAccounts'> | null | undefined,
+  engine: DraftEngineId,
+): string | null {
+  const fromMap = boot?.lastDraftAccounts?.[engine];
+  if (fromMap) return fromMap;
+  return engine === 'claude' ? boot?.lastDraftAccount ?? null : null;
+}
+
+/** 不可变更新 boot 里的上次主代理类型；无变化返回原引用 */
+export function withRememberedDraftEngine<T extends Pick<Bootstrap, 'lastDraftEngine'>>(boot: T, engine: DraftEngineId): T {
+  return boot.lastDraftEngine === engine ? boot : { ...boot, lastDraftEngine: engine };
+}
+
+/** 不可变更新 boot 里指定主代理类型的上次账号（Claude 同步更新兼容字段 lastDraftAccount）；无变化返回原引用 */
+export function withRememberedDraftAccount<T extends Pick<Bootstrap, 'lastDraftAccount' | 'lastDraftAccounts'>>(
+  boot: T,
+  engine: DraftEngineId,
+  account: string | null,
+): T {
+  const prevMap = boot.lastDraftAccounts ?? {};
+  const prevVal = prevMap[engine] ?? null;
+  const legacyChanged = engine === 'claude' && (boot.lastDraftAccount ?? null) !== account;
+  if (prevVal === account && !legacyChanged) return boot;
+  const nextMap = { ...prevMap };
+  if (account) nextMap[engine] = account;
+  else delete nextMap[engine];
+  return {
+    ...boot,
+    ...(engine === 'claude' ? { lastDraftAccount: account } : {}),
+    lastDraftAccounts: nextMap,
+  };
+}
 
 export interface ModelSource {
   list: readonly CliModel[] | null;

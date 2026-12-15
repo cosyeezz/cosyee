@@ -4,8 +4,18 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { scheduler } from './scheduler/index.js';
-import { detectTranslateLang, resolveTargetLang, type TranslateConfig, type TranslateEvent, type TranslateRoute, type TranslateState } from '@cosyee/shared';
-import { TranslateEngine, type TranslateRun, type TranslateRunner } from './translate/engine.js';
+import {
+  DEFAULT_AUXILIARY_MODELS_CONFIG,
+  detectTranslateLang,
+  resolveTargetLang,
+  type AuxiliaryModelsConfig,
+  type AuxiliaryTranslateConfig,
+  type SubagentRoute,
+  type TranslateEvent,
+  type TranslateState,
+} from '@cosyee/shared';
+import { createHandler } from './http.js';
+import { TranslateEngine, type TextRouteStep, type TranslateRun, type TranslateRunner } from './translate/engine.js';
 import { translateSystemPrompt, translateSystemPromptHot, translateUserMessage } from './translate/prompt.js';
 import { NO_ROUTE_MESSAGE, TranslateService } from './translate/service.js';
 import { TRANSLATE_SOURCE_MAX, TRANSLATION_MAX_PER_SESSION, TRANSLATION_TEXT_MAX, TranslationStore } from './translate/store.js';
@@ -15,7 +25,7 @@ import { rejectPermissionResult, translateFlavor } from './translate/acpRunner.j
 import { buildClaudeTranslateArgs } from './translate/claudeRunner.js';
 import { createCodexRunner } from './translate/codexRunner.js';
 import { piTranslateArgs } from './translate/piRunner.js';
-import { sanitizeTranslateConfig, StateStore } from './workspaces.js';
+import { sanitizeAuxiliaryConfig, sanitizeAuxiliaryTranslateConfig, StateStore } from './workspaces.js';
 
 const tmpDirs: string[] = [];
 function tmpDir(): string {
@@ -29,45 +39,72 @@ afterEach(async () => {
   for (const d of tmpDirs.splice(0)) fs.rmSync(d, { recursive: true, force: true });
 });
 
-const CLAUDE: TranslateRoute = { backend: 'claude', group: 'claude', model: 'haiku' };
-const CB: TranslateRoute = { backend: 'codebuddy', group: 'codebuddy', model: 'deepseek-v4.1-flash' };
+const CLAUDE: SubagentRoute = { backend: 'claude', group: 'claude', model: 'haiku', effort: null };
+const CB: SubagentRoute = { backend: 'codebuddy', group: 'codebuddy', model: 'deepseek-v4.1-flash', effort: null };
 const LANGS = { target: 'zh', alt: 'en' } as const;
 
-describe('sanitizeTranslateConfig', () => {
-  it('目标语言：合法代码保留，非法或缺省落回 zh / en', () => {
-    expect(sanitizeTranslateConfig({ route: null, target: 'ja', alt: 'zh-TW' })).toMatchObject({ target: 'ja', alt: 'zh-TW' });
-    expect(sanitizeTranslateConfig({ route: null, target: 'xx', alt: 3 })).toMatchObject({ target: 'zh', alt: 'en' });
+describe('sanitizeAuxiliaryConfig', () => {
+  it('目标语言：合法代码保留，非法或缺省落回 zh / en，target === alt 自动修正 alt', () => {
+    expect(sanitizeAuxiliaryTranslateConfig({ route: null, target: 'ja', alt: 'zh-TW' })).toMatchObject({ target: 'ja', alt: 'zh-TW' });
+    expect(sanitizeAuxiliaryTranslateConfig({ route: null, target: 'xx', alt: 3 })).toMatchObject({ target: 'zh', alt: 'en' });
+    expect(sanitizeAuxiliaryTranslateConfig({ route: null, target: 'zh', alt: 'zh' })).toMatchObject({ target: 'zh', alt: 'en' });
+    expect(sanitizeAuxiliaryTranslateConfig({ route: null, target: 'ja', alt: 'ja' })).toMatchObject({ target: 'ja', alt: 'zh' });
   });
 
-  it('接受合法路线，缺省 warm = true', () => {
-    expect(sanitizeTranslateConfig({ route: CLAUDE })).toEqual({ route: CLAUDE, warm: true, ...LANGS });
-    expect(sanitizeTranslateConfig({ route: null, warm: false, ...LANGS })).toEqual({ route: null, warm: false, ...LANGS });
-    expect(sanitizeTranslateConfig({ route: { ...CB, model: null }, warm: true, ...LANGS })).toEqual({ route: { ...CB, model: null }, warm: true, ...LANGS });
+  it('接受合法路线（含 effort 与单层去重 fallbacks），缺省 warm = true', () => {
+    expect(sanitizeAuxiliaryTranslateConfig({ route: CLAUDE })).toEqual({ route: CLAUDE, warm: true, ...LANGS });
+    expect(sanitizeAuxiliaryTranslateConfig({ route: null, warm: false, ...LANGS })).toEqual({ route: null, warm: false, ...LANGS });
+    expect(sanitizeAuxiliaryTranslateConfig({ route: { ...CB, model: null }, warm: true, ...LANGS })).toEqual({ route: { ...CB, model: null }, warm: true, ...LANGS });
+    const withChain = sanitizeAuxiliaryTranslateConfig({
+      route: {
+        group: 'claude',
+        model: 'haiku',
+        effort: 'low',
+        fallbacks: [
+          { group: 'claude', model: 'sonnet', effort: null },
+          { group: 'codebuddy', model: 'deepseek-v4.1-flash', effort: 'high' },
+          { group: 'codebuddy', model: 'dup', effort: null },
+        ],
+      },
+    });
+    expect(withChain?.route).toEqual({
+      backend: 'claude',
+      group: 'claude',
+      model: 'haiku',
+      effort: 'low',
+      fallbacks: [{ group: 'codebuddy', model: 'deepseek-v4.1-flash', effort: 'high' }],
+    });
   });
 
   it('非法路线 / 结构返回 null', () => {
-    expect(sanitizeTranslateConfig(null)).toBeNull();
-    expect(sanitizeTranslateConfig([])).toBeNull();
-    expect(sanitizeTranslateConfig({ route: { backend: 'codex', group: 'claude', model: null } })).toBeNull();
-    expect(sanitizeTranslateConfig({ route: { backend: 'claude', group: 'nope', model: null } })).toBeNull();
+    expect(sanitizeAuxiliaryConfig(null)).toBeNull();
+    expect(sanitizeAuxiliaryConfig([])).toBeNull();
+    expect(sanitizeAuxiliaryTranslateConfig({ route: { backend: 'codex', group: 'claude', model: null } })).toBeNull();
+    expect(sanitizeAuxiliaryTranslateConfig({ route: { backend: 'claude', group: 'nope', model: null } })).toBeNull();
     // 非法模型名落回默认模型
-    expect(sanitizeTranslateConfig({ route: { backend: 'claude', group: 'claude', model: 'a b;rm' } })).toEqual({ route: { ...CLAUDE, model: null }, warm: true, ...LANGS });
-    expect(sanitizeTranslateConfig({ route: 'claude' })).toBeNull();
+    expect(sanitizeAuxiliaryTranslateConfig({ route: { backend: 'claude', group: 'claude', model: 'a b;rm' } })).toEqual({ route: { ...CLAUDE, model: null }, warm: true, ...LANGS });
+    expect(sanitizeAuxiliaryTranslateConfig({ route: 'claude' })).toBeNull();
+    expect(sanitizeAuxiliaryConfig({ translate: { route: 'claude' } })).toBeNull();
+    expect(sanitizeAuxiliaryConfig({ title: { route: { group: 'nope' } } })).toBeNull();
   });
 
-  it('持久化到 state.json 的 translate 字段，坏数据落回默认', async () => {
+  it('持久化到 state.json 的 auxiliary 字段，坏数据落回默认', async () => {
     const dir = tmpDir();
     const file = path.join(dir, 'state.json');
     const s = new StateStore(file);
-    expect(s.getTranslateConfig()).toEqual({ route: null, warm: true, ...LANGS });
-    s.setTranslateConfig({ route: CB, warm: false, ...LANGS });
+    expect(s.getAuxiliaryConfig()).toEqual(DEFAULT_AUXILIARY_MODELS_CONFIG);
+    const next: AuxiliaryModelsConfig = {
+      translate: { route: CB, warm: false, ...LANGS },
+      title: { route: CLAUDE },
+    };
+    s.setAuxiliaryConfig(next);
     await s.idle();
-    expect(JSON.parse(fs.readFileSync(file, 'utf8')).translate).toEqual({ route: CB, warm: false, ...LANGS });
-    expect(new StateStore(file).getTranslateConfig()).toEqual({ route: CB, warm: false, ...LANGS });
+    expect(JSON.parse(fs.readFileSync(file, 'utf8')).auxiliary).toEqual(next);
+    expect(new StateStore(file).getAuxiliaryConfig()).toEqual(next);
     const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
-    raw.translate = { route: { backend: 'pi', group: 'claude', model: null } };
+    raw.auxiliary = { translate: { route: { backend: 'pi', group: 'claude', model: null } } };
     fs.writeFileSync(file, JSON.stringify(raw));
-    expect(new StateStore(file).getTranslateConfig()).toEqual({ route: null, warm: true, ...LANGS });
+    expect(new StateStore(file).getAuxiliaryConfig()).toEqual(DEFAULT_AUXILIARY_MODELS_CONFIG);
   });
 });
 
@@ -110,16 +147,21 @@ describe('翻译提示与命令行', () => {
     expect(codebuddyAcpFlavor.spawnArgs?.(account)).toEqual(['--acp']);
   });
 
-  it('agy 邮件与翻译使用不同的无工具智能体，Kiro CLI 也不带工具', () => {
+  it('agy 翻译 / 邮件 / 标题使用不同的无工具智能体，Kiro CLI 也不带工具', () => {
     const account = { id: 'a', dir: tmpDir() };
     const agents = path.join(agyGeminiDir(account.dir), 'config', 'agents');
     expect(translateFlavor('agy').spawnArgs?.(account)).toContain('cosyee-translator');
     expect(translateFlavor('agy', 'mail').spawnArgs?.(account)).toContain('cosyee-mail-triage');
+    expect(translateFlavor('agy', 'title').spawnArgs?.(account)).toContain('cosyee-title-gen');
     expect(fs.readFileSync(path.join(agents, 'cosyee-translator.md'), 'utf8')).toContain('tools: []\n---\n\nTranslate the given text.');
     expect(fs.readFileSync(path.join(agents, 'cosyee-mail-triage.md'), 'utf8')).toContain('tools: []\n---\n\nFollow the system instructions. Do not use tools.');
+    expect(fs.readFileSync(path.join(agents, 'cosyee-title-gen.md'), 'utf8')).toContain('tools: []\n---\n\nFollow the system instructions. Do not use tools.');
     const context = { systemPrompt: 'SYS' } as Parameters<NonNullable<ReturnType<typeof translateFlavor>['newSessionParams']>>[0];
     expect(translateFlavor('kirocli', 'mail').newSessionParams?.(context)).toMatchObject({
       _meta: { kiro: { customAgents: [expect.objectContaining({ description: 'Mail triage', tools: [], prompt: 'SYS' })] } },
+    });
+    expect(translateFlavor('kirocli', 'title').newSessionParams?.(context)).toMatchObject({
+      _meta: { kiro: { customAgents: [expect.objectContaining({ description: 'Session title generator', tools: [], prompt: 'SYS' })] } },
     });
   });
 
@@ -127,7 +169,7 @@ describe('翻译提示与命令行', () => {
     const cwd = tmpDir();
     const run = vi.fn(async () => ({ stopReason: 'end_turn' as const, response: '结果', toolCalls: 0, sessionId: 'thread' }));
     const deps = { backend: () => ({ run }), candidates: () => ['a'], cwd: () => cwd };
-    const route: TranslateRoute = { backend: 'codex', group: 'codex', model: null };
+    const route: TextRouteStep = { backend: 'codex', group: 'codex', model: null, effort: null };
     for (const [opts, expected] of [
       [undefined, { prompt: translateUserMessage('zh', 'text'), developerInstructions: translateSystemPromptHot(), defaults: { effort: 'low' } }],
       [{ systemPrompt: 'SYS', rawMessage: true, effort: null }, { prompt: 'text', developerInstructions: 'SYS', defaults: { effort: 'low' } }],
@@ -205,7 +247,7 @@ describe('TranslationStore', () => {
 
 interface FakeRunner extends TranslateRunner {
   id: number;
-  route: TranslateRoute;
+  route: TextRouteStep;
   disposed: boolean;
   resolveReady(): void;
   rejectReady(e: Error): void;
@@ -217,12 +259,12 @@ interface FakeRunner extends TranslateRunner {
   fail(e: Error): void;
 }
 
-function fakeFactory(o: { oneShot?: boolean; autoReady?: boolean; throwOnCreate?: () => boolean } = {}) {
+function fakeFactory(o: { oneShot?: boolean; autoReady?: boolean; throwOnCreate?: (route: TextRouteStep) => boolean } = {}) {
   const made: FakeRunner[] = [];
   let seq = 0;
   const factory = {
-    create(route: TranslateRoute): TranslateRunner {
-      if (o.throwOnCreate?.()) throw new Error('没有可用账号');
+    create(route: TextRouteStep): TranslateRunner {
+      if (o.throwOnCreate?.(route)) throw new Error(`没有可用账号(${route.group})`);
       let resolveReady!: () => void;
       let rejectReady!: (e: Error) => void;
       const ready = new Promise<void>((res, rej) => {
@@ -275,7 +317,7 @@ function fakeFactory(o: { oneShot?: boolean; autoReady?: boolean; throwOnCreate?
 }
 
 const flush = () => new Promise<void>((r) => setImmediate(r));
-const cfg = (route: TranslateRoute | null, warm = true): TranslateConfig => ({ route, warm, ...LANGS });
+const cfg = (route: SubagentRoute | null, warm = true): AuxiliaryTranslateConfig => ({ route, warm, ...LANGS });
 
 describe('原文语言粗判与目标语言', () => {
   it('按文字与常用词判断语言', () => {
@@ -485,6 +527,74 @@ describe('TranslateEngine 待命管理', () => {
     const eng = new TranslateEngine({ factory: fakeFactory().factory, log: () => {} });
     await expect(eng.translate({ lang: 'zh', text: 'x', signal: new AbortController().signal, onDelta: () => {} })).rejects.toThrow(NO_ROUTE_MESSAGE);
   });
+
+  it('多候选链 A -> B -> C：只为首候选预热，修改 fallbacks 不重启待命，A/B 连续失败按顺序切换到 C', async () => {
+    const tried: string[] = [];
+    const switches: string[] = [];
+    const factory = {
+      create(route: TextRouteStep): TranslateRunner {
+        tried.push(route.group);
+        if (route.group === 'claude') throw new Error('A 账号不可用');
+        return {
+          oneShot: true,
+          modelLabel: `m-${route.group}`,
+          ready: Promise.resolve(),
+          exited: new Promise<string>(() => {}),
+          async run(run) {
+            if (route.group === 'codebuddy') throw new Error('B 推理超时');
+            run.onDelta('成功译文');
+            return { text: '成功译文' };
+          },
+          dispose() {},
+        };
+      },
+    };
+    const eng = new TranslateEngine({ factory, log: () => {} });
+    const chainRoute: SubagentRoute = {
+      backend: 'claude',
+      group: 'claude',
+      model: 'haiku',
+      effort: null,
+      fallbacks: [
+        { group: 'codebuddy', model: 'deepseek-v4.1-flash', effort: null },
+        { group: 'agy', model: 'gemini', effort: 'low' },
+      ],
+    };
+    // warm=false 验证只走请求链，不额外预热
+    eng.applyConfig(cfg(chainRoute, false));
+    const res = await eng.translate({
+      lang: 'zh',
+      text: 'Hello',
+      signal: new AbortController().signal,
+      onDelta: () => {},
+      onSwitch: (m) => switches.push(m),
+    });
+    expect(res.text).toBe('成功译文');
+    expect(tried).toEqual(['claude', 'codebuddy', 'agy']);
+    expect(switches.length).toBeGreaterThanOrEqual(1);
+    eng.dispose();
+  });
+
+  it('多候选链：只改 fallbacks 不重启首候选待命进程；已输出正文增量后报错禁止切换候选', async () => {
+    const { factory, made } = fakeFactory();
+    const eng = new TranslateEngine({ factory, log: () => {} });
+    eng.applyConfig(cfg(CLAUDE, true));
+    await flush();
+    expect(made).toHaveLength(1);
+    eng.applyConfig(cfg({ ...CLAUDE, fallbacks: [{ group: 'codebuddy', model: 'm', effort: null }] }, true));
+    expect(made).toHaveLength(1);
+    expect(made[0]!.disposed).toBe(false);
+
+    const deltas: string[] = [];
+    const p = eng.translate({ lang: 'zh', text: 'Hello', signal: new AbortController().signal, onDelta: (d) => deltas.push(d) });
+    made[0]!.emit('半截');
+    made[0]!.fail(new Error('中途断开'));
+    await expect(p).rejects.toThrow('中途断开');
+    expect(deltas).toEqual(['半截']);
+    // 没有切换到 codebuddy 候选
+    expect(made.some((r) => r.route.group === 'codebuddy')).toBe(false);
+    eng.dispose();
+  });
 });
 
 // ───────────── NDJSON 接口：假引擎 ─────────────
@@ -493,11 +603,11 @@ type FakeEngine = ConstructorParameters<typeof TranslateService>[0]['engine'];
 
 async function withService(engine: FakeEngine, fn: (u: string, st: TranslationStore, svc: TranslateService) => Promise<void>): Promise<void> {
   const st = new TranslationStore(tmpDir());
-  let config: TranslateConfig = { route: null, warm: true, ...LANGS };
+  let config: AuxiliaryModelsConfig = structuredClone(DEFAULT_AUXILIARY_MODELS_CONFIG);
   const svc = new TranslateService({
     engine,
     store: st,
-    config: { getTranslateConfig: () => config, setTranslateConfig: (c) => (config = c) },
+    config: { getAuxiliaryConfig: () => config },
     sessionExists: async (id) => id !== 'missing',
     log: () => {},
   });
@@ -529,7 +639,7 @@ const lines = async (r: Response): Promise<TranslateEvent[]> =>
     .filter(Boolean)
     .map((l) => JSON.parse(l) as TranslateEvent);
 
-function engineStub(route: TranslateRoute | null, translate: FakeEngine['translate']): FakeEngine {
+function engineStub(route: SubagentRoute | null, translate: FakeEngine['translate']): FakeEngine {
   return {
     state: () => ({ config: { route, warm: true, ...LANGS }, status: route ? 'ready' : 'off', ...(route ? { modelLabel: 'Haiku' } : {}) }),
     applyConfig: (c) => ({ config: c, status: 'off' }),
@@ -656,8 +766,77 @@ describe('POST /api/translate（NDJSON）', () => {
       await lines(await post(u, body));
       svc.forgetSession('s1');
       expect(svc.translationsOf('s1')).toEqual({});
-      expect(() => svc.setConfig({ route: { backend: 'x' } })).toThrow('翻译设置不合法');
-      expect(svc.setConfig({ route: CB, warm: false, ...LANGS }).config).toEqual({ route: CB, warm: false, ...LANGS });
+      expect(svc.applyConfig({ route: CB, warm: false, ...LANGS }).config).toEqual({ route: CB, warm: false, ...LANGS });
     });
+  });
+});
+
+describe('HTTP /api/auxiliary/config（删除旧 /api/translate/config）', () => {
+  it('GET / POST /api/auxiliary/config 读写校验并联动翻译服务，旧 /api/translate/config 返回 404', async () => {
+    const dir = tmpDir();
+    const store = new StateStore(path.join(dir, 'state.json'));
+    const applyConfig = vi.fn((c: AuxiliaryTranslateConfig) => ({ config: c, status: c.route && c.warm ? ('ready' as const) : ('off' as const), modelLabel: c.route?.model ?? undefined }));
+    const translate = {
+      state: () => {
+        const c = store.getAuxiliaryConfig().translate;
+        return { config: c, status: c.route && c.warm ? ('ready' as const) : ('off' as const), modelLabel: c.route?.model ?? undefined };
+      },
+      applyConfig,
+      handle: vi.fn(),
+      removeEntry: vi.fn(() => false),
+    };
+    let actualPort = 0;
+    const handler = createHandler({
+      port: () => actualPort,
+      version: '0.0.0-test',
+      webDist: dir,
+      store,
+      translate,
+      workspaces: {} as never,
+      sessions: {} as never,
+      manager: {} as never,
+      account: {} as never,
+      usage: {} as never,
+      previews: {} as never,
+      pins: {} as never,
+      trash: {} as never,
+      pricing: { table: () => ({}) as never },
+    });
+    const server = http.createServer(handler);
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+    actualPort = (server.address() as { port: number }).port;
+    const base = `http://127.0.0.1:${actualPort}`;
+    try {
+      const oldGet = await fetch(`${base}/api/translate/config`);
+      expect(oldGet.status).toBe(404);
+      const oldPost = await post(`${base}/api/translate/config`, { route: CLAUDE });
+      expect(oldPost.status).toBe(404);
+
+      const g0 = await fetch(`${base}/api/auxiliary/config`);
+      expect(g0.status).toBe(200);
+      expect(await g0.json()).toEqual({
+        config: DEFAULT_AUXILIARY_MODELS_CONFIG,
+        translate: { status: 'off' },
+      });
+
+      const bad = await post(`${base}/api/auxiliary/config`, { title: { route: { group: 'nope' } } });
+      expect(bad.status).toBe(400);
+
+      const next: AuxiliaryModelsConfig = {
+        translate: { route: CLAUDE, warm: true, target: 'ja', alt: 'en' },
+        title: { route: CB },
+      };
+      const p1 = await post(`${base}/api/auxiliary/config`, next);
+      expect(p1.status).toBe(200);
+      expect(await p1.json()).toEqual({
+        config: next,
+        translate: { status: 'ready', modelLabel: 'haiku' },
+      });
+      expect(applyConfig).toHaveBeenCalledWith(next.translate);
+      expect(store.getAuxiliaryConfig()).toEqual(next);
+    } finally {
+      server.closeAllConnections?.();
+      await new Promise<void>((r) => server.close(() => r()));
+    }
   });
 });

@@ -282,7 +282,7 @@ body.cz-mde-resizing {
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
-  padding: var(--sp-5) var(--sp-5) var(--sp-6);
+  padding: var(--sp-3) var(--sp-4) var(--sp-5);
 }
 
 .cz-mde__pane[data-pane="preview"] { container: mde-preview / inline-size; }

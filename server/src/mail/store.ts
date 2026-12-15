@@ -87,6 +87,7 @@ async function writeFileAtomic(file: string, content: string): Promise<void> {
 function stripSecret(rec: StoredMailAccount): MailAccount {
   const auxEmails = normalizeAuxEmails(rec.auxEmails);
   const webLoginUrl = normalizeOptionalString(rec.webLoginUrl);
+  const webUsername = normalizeOptionalString(rec.webUsername);
   const otpItemId = normalizeOptionalString(rec.otpItemId);
   const recoveryEmail = normalizeOptionalString(rec.recoveryEmail);
   return {
@@ -105,6 +106,7 @@ function stripSecret(rec: StoredMailAccount): MailAccount {
     hasWebPassword: Boolean(rec.hasWebPassword),
     hasRecoveryCodes: Boolean(rec.hasRecoveryCodes),
     ...(webLoginUrl ? { webLoginUrl } : {}),
+    ...(webUsername ? { webUsername } : {}),
     ...(otpItemId ? { otpItemId } : {}),
     ...(auxEmails ? { auxEmails } : {}),
     ...(recoveryEmail ? { recoveryEmail } : {}),
@@ -304,6 +306,7 @@ export class MailStore implements MailAccountStore {
     }
     const encodedWeb = this.encodeWebSecret(webPayload, key);
     const webLoginUrl = normalizeOptionalString(input.webLoginUrl);
+    const webUsername = normalizeOptionalString(input.webUsername);
     const otpItemId = normalizeOptionalString(input.otpItemId);
     const auxEmails = normalizeAuxEmails(input.auxEmails);
     const recoveryEmail = normalizeOptionalString(input.recoveryEmail);
@@ -324,6 +327,7 @@ export class MailStore implements MailAccountStore {
       hasWebPassword: encodedWeb.hasWebPassword,
       hasRecoveryCodes: encodedWeb.hasRecoveryCodes,
       ...(webLoginUrl ? { webLoginUrl } : {}),
+      ...(webUsername ? { webUsername } : {}),
       ...(otpItemId ? { otpItemId } : {}),
       ...(auxEmails ? { auxEmails } : {}),
       ...(recoveryEmail ? { recoveryEmail } : {}),
@@ -399,6 +403,8 @@ export class MailStore implements MailAccountStore {
 
     const nextWebLoginUrl =
       patch.webLoginUrl !== undefined ? normalizeOptionalString(patch.webLoginUrl) : normalizeOptionalString(cur.webLoginUrl);
+    const nextWebUsername =
+      patch.webUsername !== undefined ? normalizeOptionalString(patch.webUsername) : normalizeOptionalString(cur.webUsername);
     const nextOtpItemId =
       patch.otpItemId !== undefined ? normalizeOptionalString(patch.otpItemId) : normalizeOptionalString(cur.otpItemId);
     const nextAuxEmails =
@@ -425,6 +431,7 @@ export class MailStore implements MailAccountStore {
       hasWebPassword: nextHasWebPassword,
       hasRecoveryCodes: nextHasRecoveryCodes,
       ...(nextWebLoginUrl ? { webLoginUrl: nextWebLoginUrl } : {}),
+      ...(nextWebUsername ? { webUsername: nextWebUsername } : {}),
       ...(nextOtpItemId ? { otpItemId: nextOtpItemId } : {}),
       ...(nextAuxEmails ? { auxEmails: nextAuxEmails } : {}),
       ...(nextRecoveryEmail ? { recoveryEmail: nextRecoveryEmail } : {}),

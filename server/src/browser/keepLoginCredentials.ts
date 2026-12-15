@@ -20,7 +20,7 @@ export function credentialCandidates(item: KeepLoginItem, vault: Vault, mail?: M
   const candidates: KeepLoginCredentialCandidate[] = [];
   const account = item.account?.toLowerCase();
   const acc = linkedMail(item, mail);
-  if (acc) candidates.push({ id: acc.id, title: acc.email, username: acc.email,
+  if (acc) candidates.push({ id: acc.id, title: acc.email, username: acc.webUsername || acc.email,
     hasPassword: acc.hasWebPassword, hasOtp: !!acc.otpItemId, kind: 'mail' });
   for (const kind of ['login', 'otp'] as const) {
     let entries = vault.listItems({ type: kind });

@@ -4,6 +4,7 @@
 - /activity 汇总、SessionDock 末尾活动区（会话往来/子代理/技能/MCP/纪要） → activity.md
 - 系统提示词 → system-prompt.md
 - 选中翻译、确认卡划词、待命进程预热 → translate.md
+- 辅助模型统一配置、自动标题生成、候选路线组件、失败轮询 → auxiliary-models.md
 - 接续会话、回收站与幽灵会话清理 → origin-nest.md
 - 闲置预压缩看门狗 → idle-compact.md
 - 输入框草稿 → composer-draft.md

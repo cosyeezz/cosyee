@@ -73,6 +73,10 @@ export function keepOlderTurns(prev: ConvState, next: ConvState, pageStart: numb
   const keep = prev.turns.slice(0, keepCount);
   if (keep[keep.length - 1]?.id !== `t${pageStart - 1}`) return null;
   if (next.turns.length > 0 && next.turns[0]!.id !== `t${pageStart}`) return null;
+  const boundary = keep[keepCount - 1]!;
+  if (boundary.status === 'running' || boundary.status === 'understanding') return null;
+  const overlap = prev.turns[keepCount];
+  if (!overlap?.userId || overlap.userId !== next.turns[0]?.userId) return null;
   const turns = [...keep, ...next.turns];
   return prevOffset > 0
     ? { turns, meta: next.meta, book: next.book, turnOffset: prevOffset }
@@ -97,7 +101,7 @@ const yieldMainThread = () => new Promise<void>((r) => { setTimeout(r, 0); });
 export function useSessionStream(sessionId: string | null, cwd: string | null, fresh: boolean) {
   const [view, setView] = useState<SessionView | null>(null);
   const curRef = useRef<SessionView | null>(null);
-  const loadOlderRef = useRef<() => Promise<boolean>>(async () => false);
+  const loadOlderRef = useRef<(locate?: string) => Promise<boolean>>(async () => false);
   const loadAllOlderRef = useRef<() => Promise<boolean>>(async () => false);
 
   useEffect(() => {
@@ -110,6 +114,8 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
     }
     const cached = !fresh ? getHistory(cwd, sessionId) : undefined;
     let alive = true;
+    const controller = new AbortController();
+    const { signal } = controller;
     let loaded = fresh || !!cached;
     let validating = false;
     let pending: SessionMsg[] = [];
@@ -268,16 +274,16 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
 
     const isRunning = () => cur.status === 'running' || cur.status === 'starting';
 
-    const fetchOlder = (turns: number | 'all'): Promise<boolean> => {
+    const fetchOlder = (turns: number | 'all', locate?: string): Promise<boolean> => {
       if (!alive || !cur.hasMore || cur.startLine <= 1) return Promise.resolve(false);
       if (olderInflight) return olderInflight;
       const before = cur.startLine;
       cur.loadingMore = true;
       commit();
-      const job = api.history(sessionId, cwd, { turns, before })
+      const job = api.history(sessionId, cwd, { turns, before, signal, locate })
         .then((r) => {
           if (!alive) return false;
-          if (!r.entries) return false;
+          if (!r.entries || (locate && !r.entries.length) || cur.startLine !== before) return false;
           const startTurn = r.range?.startTurn ?? 0;
           const olderNotes: DelegateNoteAt[] = [];
           cur.conv = prependHistory(cur.conv, r.entries, startTurn, cur.delegateNotes, olderNotes, r.peerMsgIds);
@@ -303,7 +309,10 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
       return job;
     };
 
-    const loadOlder = (): Promise<boolean> => fetchOlder(HISTORY_PAGE_TURNS);
+    const loadOlder = async (locate?: string): Promise<boolean> => {
+      if (locate && olderInflight) await olderInflight;
+      return fetchOlder(HISTORY_PAGE_TURNS, locate);
+    };
 
     const loadAllOlder = async (): Promise<boolean> => {
       if (!alive) return false;
@@ -398,6 +407,7 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
     const loadHistory = (quiet: boolean, validateCache = false) => {
       const seq = ++loadSeq;
       const stale = () => !alive || seq !== loadSeq;
+      const previousLast = (cur.conv.turnOffset ?? 0) + cur.conv.turns.length - 1;
       const runningAtStart = isRunning();
       const hit = runningAtStart ? undefined : getHistory(cwd, sessionId);
       if (validateCache) {
@@ -410,13 +420,14 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
       const reqOpts = runningAtStart
         ? { turns: HISTORY_PAGE_TURNS }
         : { since: hit?.version, turns: HISTORY_PAGE_TURNS };
-      api.history(sessionId, cwd, reqOpts)
+      api.history(sessionId, cwd, { ...reqOpts, signal })
         .then(async (r) => {
           if (stale()) return;
           if (r.replies) { cur.replies = r.replies; updatedMeta = true; }
           if (r.translations) { cur.translations = r.translations; updatedMeta = true; }
           // 没变且进程不在跑：直接复用上次构建好的状态（含已加载页范围）
           if (r.unchanged && hit && !isRunning()) {
+            cur.loadError = undefined;
             if (!validateCache) {
               cur.conv = hit.conv;
               cur.hasMore = hit.hasMore;
@@ -430,12 +441,19 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
           // 没变但进程在跑（缓存是按「已结束」构建的，最后一轮要保持未结束）：重新拉首页
           if (!r.entries) {
             if (validateCache) reportError = true;
-            r = await api.history(sessionId, cwd, { turns: HISTORY_PAGE_TURNS });
+            r = await api.history(sessionId, cwd, { turns: HISTORY_PAGE_TURNS, signal });
           }
           if (stale()) return;
+          if (!r.entries) throw new Error('历史记录为空');
+          // 跨页时补到断线前的末轮，覆盖未完成的回答，并给旧页拼接提供消息 id 锚点。
+          if (quiet && cur.conv.turns.length && r.range && r.range.startTurn > previousLast) {
+            const turns = (r.range.endTurn ?? r.range.startTurn + 1) - previousLast;
+            r = await api.history(sessionId, cwd, { signal, turns: turns > 200 ? 'all' : turns });
+            if (stale()) return;
+            if (!r.entries) throw new Error('历史记录为空');
+          }
           if (r.replies) { cur.replies = r.replies; updatedMeta = true; }
           if (r.translations) { cur.translations = r.translations; updatedMeta = true; }
-          if (!r.entries) throw new Error('历史记录为空');
           const running = isRunning();
           const notes: DelegateNoteAt[] = [];
           const pageStart = r.range?.startTurn ?? 0;
@@ -451,6 +469,8 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
           if (kept) {
             // 重连补拉 / 缓存校验更新：只替换最新一页，之前向上翻过的更早轮次保留（翻页位置也保留）
             cur.conv = kept;
+            cur.startLine = (kept.turnOffset ?? 0) === 0 ? 1 : cur.startLine;
+            cur.hasMore = r.hasMore === true && cur.startLine > 1 && cur.startLine < nextStartLine;
             const seenNote = new Set(notes.map((x) => `${x.n.toolUseId}:${x.at}`));
             cur.delegateNotes = [...cur.delegateNotes.filter((x) => !seenNote.has(`${x.n.toolUseId}:${x.at}`)), ...notes];
           } else {
@@ -459,6 +479,7 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
             cur.hasMore = r.hasMore === true && nextStartLine > 1;
             cur.startLine = nextStartLine;
           }
+          cur.loadError = undefined;
           historyVersion = r.version;
           replaced = true;
           if (r.version && !running) {
@@ -536,6 +557,7 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
 
     return () => {
       alive = false;
+      controller.abort();
       validating = false;
       cancelScheduledFlush();
       off();
@@ -551,13 +573,14 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
   const loadAllOlder = useCallback(() => loadAllOlderRef.current(), []);
 
   /** 按需循环向上加载，直到满足条件或没有更早历史（用于按轮跳转、回复定位、rewind 列表） */
-  const ensureLoaded = useCallback(async (predicate: (conv: ConvState) => boolean): Promise<boolean> => {
+  const ensureLoaded = useCallback(async (predicate: (conv: ConvState) => boolean, locate?: string): Promise<boolean> => {
     const startId = curRef.current?.id;
     if (!startId) return false;
     while (curRef.current?.id === startId) {
       if (predicate(curRef.current.conv)) return true;
       if (!curRef.current.hasMore) return false;
-      const ok = await loadOlderRef.current();
+      const ok = await loadOlderRef.current(locate);
+      if (locate) return curRef.current?.id === startId && predicate(curRef.current.conv);
       if (!ok) return false;
     }
     return false;

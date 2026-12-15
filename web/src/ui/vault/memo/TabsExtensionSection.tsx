@@ -37,7 +37,7 @@ const THRESHOLD_OPTIONS = [
 
 const errText = (e: unknown) => {
   const msg = e instanceof Error ? e.message : String(e);
-  return /VAULT_DISABLED/.test(msg) ? '保险箱还没启用，先在工具箱「保险箱」里启用' : msg;
+  return /VAULT_DISABLED/.test(msg) ? '隐私还没启用，先在工具箱「隐私」里启用' : msg;
 };
 
 function seenText(at: number | null, now: number): string {
@@ -170,7 +170,7 @@ export function TabsExtensionSection({ client = defaultTabsClient, onToast, titl
         </h3>
       )}
       <p className="cz-vault-settings__desc">
-        扩展会把闲置标签归档到这里、整理书签栏。它只能存取标签归档，读不到保险箱里的其他内容；每个 Chrome 用户默认只看到自己的归档。
+        扩展会把闲置标签归档到这里、整理书签栏。它只能存取标签归档，读不到隐私里的其他内容；每个 Chrome 用户默认只看到自己的归档。
       </p>
 
       {code ? (
@@ -381,7 +381,7 @@ function ProfileBlock({ profile: p, others, now, revoking, onUpdate, onRevoke, o
       </div>
 
       <div className="cz-tabs-ext__field">
-        <span className="cz-tabs-ext__label" title="这些站点和保险箱里存了账号的站点，归档时不读取页面正文，只用标题和网址">
+        <span className="cz-tabs-ext__label" title="这些站点和隐私里存了账号的站点，归档时不读取页面正文，只用标题和网址">
           不读正文
         </span>
         <div className="cz-tabs-ext__chips">

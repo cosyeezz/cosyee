@@ -125,12 +125,15 @@ import { setDelegatePluginDir } from './delegate/jobs.js';
 import { TAILSCALE_MODE, connectionAllowed, isLoopbackAddr, listenAddress, originAllowed, requestAuthorized } from './security.js';
 import { Sessions } from './sessions.js';
 import { AcpTranslatePools, translateFlavor, type AcpTranslateDeps } from './translate/acpRunner.js';
+import { runAuxiliaryText } from './translate/auxiliaryText.js';
+import { cleanSessionTitle, TITLE_SYSTEM_PROMPT } from './claude/autotitle.js';
 import { createClaudeRunner } from './translate/claudeRunner.js';
 import { createCodexRunner } from './translate/codexRunner.js';
 import { TranslateEngine } from './translate/engine.js';
 import { createPiRunner } from './translate/piRunner.js';
-import { routeFactory, TranslateService, type TranslateServiceOptions } from './translate/service.js';
+import { fallbackKind, routeFactory, TranslateService, type TranslateServiceOptions } from './translate/service.js';
 import { TranslationStore } from './translate/store.js';
+import { cachePointToRequest, emitLedgerRequest } from './ledger/collect/common.js';
 import { resolvePiInfo } from './delegate/pi.js';
 import { Trash } from './trash.js';
 import { randomUUID } from 'node:crypto';
@@ -266,6 +269,11 @@ function findWebDist(): string | null {
     if (fs.existsSync(path.join(dir, 'index.html'))) return dir;
   }
   return null;
+}
+
+export interface StartOptions {
+  /** 仅测试时缩短 WebSocket 心跳间隔 */
+  heartbeatMs?: number;
 }
 
 const HEARTBEAT_MS = 30_000;
@@ -853,9 +861,11 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   };
   const acpTranslate = new AcpTranslatePools(acpTextDeps);
   const acpMail = new AcpTranslatePools({ ...acpTextDeps, purpose: 'mail' });
+  const acpTitle = new AcpTranslatePools({ ...acpTextDeps, purpose: 'title' });
   const onExitTranslatePools = () => {
     acpTranslate.dispose();
     acpMail.dispose();
+    acpTitle.dispose();
     textCodexPool.dispose(true);
   };
   process.once('exit', onExitTranslatePools);
@@ -887,6 +897,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     sessionExists: async (id, cwd) => !!(await sessions.locate(id, cwd)),
     accountKind: textAccountKind,
   });
+  const titleTextFactory = makeTextFactory(acpTitle);
   const rebuild = new RebuildOrchestrator({
     sourceRepo,
     stateDir: dots.stateDir,
@@ -939,6 +950,43 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     },
     evolve,
     translations: translationStore,
+    autoTitle: {
+      isEnabled: () => !!store.getAuxiliaryConfig().title.route,
+      generateTitle: async (description, { sessionId, timeoutMs }) => {
+        const route = store.getAuxiliaryConfig().title.route;
+        if (!route) return null;
+        const out = await runAuxiliaryText(
+          { factory: titleTextFactory, quota: delegateQuota },
+          {
+            route,
+            systemPrompt: TITLE_SYSTEM_PROMPT,
+            userMessage: description,
+            timeoutMs,
+            validate: cleanSessionTitle,
+            onUsage: ({ step, point, meta }) => {
+              try {
+                if (!point.id) return;
+                const account = meta.account || 'default';
+                const accountKind = meta.accountKind ?? textAccountKind(meta.backend, account) ?? fallbackKind(meta.backend);
+                emitLedgerRequest(cachePointToRequest(point, {
+                  backend: meta.backend,
+                  id: `title:${sessionId}:${point.id}`,
+                  at: point.at ?? Date.now(),
+                  account,
+                  accountKind,
+                  session: sessionId,
+                  layer: 'internal',
+                  agent: 'title',
+                  toolUseId: null,
+                  effort: step.effort ?? null,
+                }));
+              } catch { /* 用量只为记账 */ }
+            },
+          },
+        );
+        return out.text;
+      },
+    },
     toolProfiles,
     resumeExtras: (sessionId) => rebuild.resumeExtras(sessionId),
     onKiroTurnEnd: (id) => kiroBalanceCollector.poll(id),
@@ -1780,6 +1828,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
         ({ agy: acpPool, codebuddy: codebuddyPool, dsh: dshPool, kirocli: kirocliPool })[id].retireAll();
         acpTranslate.pool(id).retireAll();
         acpMail.pool(id).retireAll();
+        acpTitle.pool(id).retireAll();
       }
     }
   });
@@ -1844,7 +1893,12 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       // 目录固定为 <COSYEE_HOME>/gh：2FA 同步和桌面客户端按同一约定查找
       createGhAdapter(new GhEngine()),
       createFfmpegAdapter(ffmpegEngine),
-      createYtdlpAdapter(ytdlpEngine),
+      createYtdlpAdapter(ytdlpEngine, {
+        settings: () => video.settings(),
+        setSettings: (patch) => video.setSettings(patch),
+        clearCache: () => video.clearCache(),
+        cacheBytes: () => video.cacheBytes(),
+      }),
       createPackAdapter(officesPackManager),
       createPackAdapter(toolkitPackManager, { logins: { context7: ctx7Login } }),
       createBrowserAdapter(browserInstall, browser),
@@ -2085,6 +2139,8 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
         if (!control && !tunnelPortAllowed(port)) return reject(400, 'Bad Request');
         android.renewShareGrant();
         androidWss.handleUpgrade(req, socket, head, (ws) => {
+          alive.set(ws, true);
+          ws.on('pong', () => alive.set(ws, true));
           if (legacy) attachTunnel(ws, port);
           else if (control) mirrorOwners.claim(serial, id, ws);
           else if (mirrorOwners.join(serial, id, ws)) attachTunnel(ws, port);
@@ -2095,7 +2151,11 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       if (url.pathname === '/api/browser/stream') {
         const view = url.searchParams.get('view') === 'state' ? 'state' : 'full';
         const sessionId = url.searchParams.get('session');
-        browserWss.handleUpgrade(req, socket, head, (ws) => void browser.attach(ws, url.searchParams.get('profile'), view, sessionId));
+        browserWss.handleUpgrade(req, socket, head, (ws) => {
+          alive.set(ws, true);
+          ws.on('pong', () => alive.set(ws, true));
+          void browser.attach(ws, url.searchParams.get('profile'), view, sessionId);
+        });
         return;
       }
       if (url.pathname === '/api/terminal/ws') {
@@ -2162,8 +2222,9 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   const perfMonitor = perfCfg.enabled
     ? startEventLoopMonitor({ resolution: 10, reportIntervalMs: perfCfg.reportIntervalMs, slowMs: perfCfg.slowMs })
     : null;
+  const heartbeatMs = opts.heartbeatMs ?? HEARTBEAT_MS;
   const heartbeat = setInterval(() => {
-    for (const set of [wss.clients, terminalWss.clients, speechWss.clients, sttWss.clients]) {
+    for (const set of [wss.clients, terminalWss.clients, speechWss.clients, sttWss.clients, browserWss.clients, androidWss.clients]) {
       for (const ws of set) {
         if (alive.get(ws) === false) {
           ws.terminate();
@@ -2175,10 +2236,10 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
         } catch { /* 已断开 */ }
       }
     }
-  }, HEARTBEAT_MS);
+  }, heartbeatMs);
   heartbeat.unref();
   scheduler.observe({ id: 'ws.heartbeat', title: 'WebSocket 心跳', group: 'infra',
-    intervalMs: HEARTBEAT_MS, note: '未收编：协议心跳，强实时' });
+    intervalMs: heartbeatMs, note: '未收编：协议心跳，强实时' });
 
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
@@ -2305,6 +2366,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       process.off('exit', onExitTranslatePools);
       acpTranslate.dispose();
       acpMail.dispose();
+      acpTitle.dispose();
       textCodexPool.dispose();
       removeOwnJournal();
       pricing.stop?.();

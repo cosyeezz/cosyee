@@ -152,7 +152,7 @@ export function VaultBoardFoot({ tone, state, onClick }: { tone: StatusDotTone; 
   return (
     <button type="button" className="cz-qb-foot cz-qb-foot--vault" onPointerMove={spot} onClick={onClick}>
       <Icon name="lock" size={15} />
-      <span>保险箱</span>
+      <span>隐私</span>
       <em className="cz-qb-foot__state">
         <StatusDot tone={tone} />
         {state}

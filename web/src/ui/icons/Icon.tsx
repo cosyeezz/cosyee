@@ -45,8 +45,8 @@ export type IconName =
   | 'github'
   // 账号弹层：管理账号
   | 'users'
-  // 两步验证（2FA）
-  | 'shield' | 'twofa' | 'lock' | 'key' | 'puzzle' | 'upload' | 'cloud' | 'more' | 'grip' | 'tag' | 'folder-plus'
+  // 两步验证（2FA）与隐私
+  | 'shield' | 'folder-lock' | 'twofa' | 'lock' | 'key' | 'puzzle' | 'upload' | 'cloud' | 'more' | 'grip' | 'tag' | 'folder-plus'
   // 内置终端：历史、重新执行
   | 'history' | 'play'
   // 视频文件 / 视频任务
@@ -755,6 +755,16 @@ const SIMPLE: Record<string, JSX.Element> = {
   moon: <path d="M13 9.6A5.4 5.4 0 016.4 3a5.4 5.4 0 106.6 6.6z" />,
 };
 
+const SIMPLE_24: Partial<Record<IconName, ReactNode>> = {
+  'folder-lock': (
+    <>
+      <rect width="8" height="5" x="14" y="17" rx="1" />
+      <path d="M10 20H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H20a2 2 0 0 1 2 2v2.5" />
+      <path d="M20 17v-2a2 2 0 1 0-4 0v2" />
+    </>
+  ),
+};
+
 /** 设计图标：icons.js 每次调用都会生成新的 id（let uid），所以按 (name, size, running) 只生成一次 */
 function DesignIcon({ name, size, running, open, className, title }: IconProps & { size: number }) {
   // useMemo 按实例缓存：同一个实例重渲染时 __html 字符串不变，React 不会重写 innerHTML，
@@ -781,17 +791,18 @@ export const Icon = memo(function Icon({ name, size = 16, running, open, classNa
   if (hasDesign(name)) {
     return <DesignIcon name={name} size={size} running={running} open={open} className={className} title={title} />;
   }
-  const simple = SIMPLE[name];
+  const simple24 = SIMPLE_24[name];
+  const simple = simple24 ?? SIMPLE[name];
   if (simple) {
     return (
       <svg
         className={`icon icon-${name}${className ? ' ' + className : ''}`}
         width={size}
         height={size}
-        viewBox="0 0 16 16"
+        viewBox={simple24 ? '0 0 24 24' : '0 0 16 16'}
         fill="none"
         stroke="currentColor"
-        strokeWidth="1.4"
+        strokeWidth={simple24 ? '2' : '1.4'}
         strokeLinecap="round"
         strokeLinejoin="round"
         aria-hidden={title ? undefined : true}

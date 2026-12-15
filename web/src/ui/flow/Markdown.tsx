@@ -65,7 +65,27 @@ function remarkProxyLinks() {
   return walk;
 }
 
-const vaultRemarkPlugins = remarkPlugins;
+function remarkSoftBreaks() {
+  function walk(node: MarkdownNode) {
+    if (!node.children || ['code', 'inlineCode', 'html'].includes(node.type)) return;
+    node.children = node.children.flatMap((child): MarkdownNode[] => {
+      if (child.type !== 'text' || !child.value?.includes('\n')) {
+        walk(child);
+        return [child];
+      }
+      const parts = child.value.split(/\r?\n/);
+      const out: MarkdownNode[] = [];
+      for (let i = 0; i < parts.length; i++) {
+        if (i > 0) out.push({ type: 'break' });
+        if (parts[i]) out.push({ type: 'text', value: parts[i] });
+      }
+      return out;
+    });
+  }
+  return walk;
+}
+
+const vaultRemarkPlugins = [...remarkPlugins, remarkSoftBreaks];
 const VaultMarkdownContext = createContext<{ vault: boolean; onCopy?: (text: string) => void } | null>(null);
 
 /** 相对路径的基准文件：预览浮窗里渲染 .md 时是该文件的完整路径，其中的相对链接按它所在目录解析 */

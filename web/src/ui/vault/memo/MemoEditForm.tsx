@@ -378,7 +378,7 @@ export function MemoEditForm({
       )}
 
       <div className="cz-vault-form__md">
-        <MdEditor value={note} onChange={setNote} storageKey={storageKey} initialMode="edit" />
+        <MdEditor value={note} onChange={setNote} storageKey={storageKey} initialMode="edit" variant="vault" />
       </div>
 
       {error && (

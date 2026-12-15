@@ -332,7 +332,7 @@ export class VaultPeerBridge {
       scheduler.register({
         id: VAULT_KEY_REQUEST_JOB,
         owner: 'vault.peers',
-        title: '重发保险箱密钥请求',
+        title: '重发隐私同步密钥请求',
         group: 'vault',
         lane: 'process',
         cost: 'low',

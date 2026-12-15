@@ -28,7 +28,7 @@ async function request<R>(port: number, path: string, token?: string, body?: unk
     throw new ApiError('UNPAIRED', '请重新配对');
   }
   if (result.status === 409 && error.code === 'VAULT_DISABLED')
-    throw new ApiError('VAULT_DISABLED', '保险箱未启用');
+    throw new ApiError('VAULT_DISABLED', '隐私未启用');
   throw new ApiError(error.code ?? 'INVALID_REQUEST', error.error || '请求失败 ' + result.status);
 }
 

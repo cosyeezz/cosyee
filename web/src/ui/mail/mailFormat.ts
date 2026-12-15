@@ -17,17 +17,26 @@ export function hasRemoteContent(html: string): boolean {
  * - <base target="_blank">：链接在新窗口打开（iframe sandbox 允许 popups）
  * - 不改写邮件自身排版：只去掉 body 外边距、给没写样式的邮件一个可读的默认字体；
  *   邮件按白底设计，正文区固定浅色。固定宽度的邮件由阅读区按容器宽度整体缩放（见 MailReader）。
+ * - 固定浅色还要压住邮件自带的深色模式：WebKit（macOS 客户端）里 iframe 的 prefers-color-scheme 跟随系统外观，
+ *   不看 color-scheme，Google 等邮件的 `@media (prefers-color-scheme: dark)` 会把文字改白、背景改透明，在白底上整片空白。
+ *   所以把该媒体特性改写成恒不成立的条件，并以 !important 锁定 color-scheme。
  */
 export function buildMailDoc(html: string, remote: boolean): string {
   const net = remote ? ' http: https:' : '';
   const csp = `default-src 'none'; img-src data: cid:${net}; style-src 'unsafe-inline'${net}; font-src data:${net}; media-src data:`;
+  const body = neutralizeDarkMode(html);
   const base = [
-    'html{color-scheme:light;background:#fff}',
+    'html{color-scheme:light only!important;background:#fff}',
     'body{margin:0;padding:16px 20px;font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;color:#1d1c1a;overflow-wrap:break-word}',
     'img{max-width:100%;height:auto}',
     'pre{white-space:pre-wrap}',
   ].join('');
-  return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${csp}"><meta name="referrer" content="no-referrer"><base target="_blank"><style>${base}</style></head><body>${html}</body></html>`;
+  return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${csp}"><meta name="color-scheme" content="light only"><meta name="referrer" content="no-referrer"><base target="_blank"><style>${base}</style></head><body>${body}</body></html>`;
+}
+
+/** `(prefers-color-scheme: dark)` → 恒不成立的 `(max-width:0px)`；`not (...)` 随之恒成立，与浅色模式语义一致 */
+export function neutralizeDarkMode(html: string): string {
+  return html.replace(/\(\s*prefers-color-scheme\s*:\s*dark\s*\)/gi, '(max-width:0px)');
 }
 
 /** 分类的显示名与语气；tag=false 的分类在列表里不打标签 */

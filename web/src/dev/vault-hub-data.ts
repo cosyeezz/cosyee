@@ -158,7 +158,7 @@ export const MAILS: MailMsg[] = [
     body: '你好 dane_plays：\n\n有人正在尝试从新设备登录你的 Steam 账户。登录所需的验证码为：\n\n    K7Q2D\n\n如果不是你本人操作，请立即修改密码。' },
   { id: 'm3', acct: 'gmail', from: '小王', addr: 'wang@corp.example.com', subject: '周会纪要 & 下周排期', snippet: '附件是这周的会议纪要，排期表第二页有改动，麻烦看一下…', at: NOW - 2 * H, unread: false,
     attach: [{ name: '周会纪要-12-12.docx', size: '86 KB' }, { name: '排期表.xlsx', size: '42 KB' }],
-    body: 'Dane，\n\n附件是这周的会议纪要，排期表第二页有改动：\n\n1. 登录态续期改到下周二上线；\n2. 邮件摘要的提示文案再过一遍；\n3. 保险箱整合页先出稿，周四评审。\n\n有问题随时说。\n\n小王' },
+    body: 'Dane，\n\n附件是这周的会议纪要，排期表第二页有改动：\n\n1. 登录态续期改到下周二上线；\n2. 邮件摘要的提示文案再过一遍；\n3. 隐私整合页先出稿，周四评审。\n\n有问题随时说。\n\n小王' },
   { id: 'm4', cat: 'bill', acct: 'gmail', from: '阿里云', addr: 'billing@aliyun.com', subject: '【阿里云】您的账户 12 月账单已出', snippet: '本月应付 ¥ 312.40，请在 12 月 20 日前完成支付…', at: NOW - 5 * H, unread: false,
     body: '尊敬的用户：\n\n您的账户 dane@corp.example.com 12 月账单已出，本月应付 ¥ 312.40。\n\n云服务器 ECS   ¥ 248.00\n对象存储 OSS   ¥ 41.20\nCDN 流量       ¥ 23.20\n\n请在 12 月 20 日前完成支付，以免影响服务。' },
   { id: 'm5', cat: 'bill', acct: 'qq', from: '招商银行信用卡', addr: 'ccsvc@message.cmbchina.com', subject: '12 月电子账单', snippet: '本期应还 ¥ 4,128.66，最后还款日 2026-12-28。', at: NOW - 9 * H, unread: false,

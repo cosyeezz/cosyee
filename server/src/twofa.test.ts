@@ -1431,7 +1431,7 @@ describe('TwoFaService vault 迁移与模式切换', () => {
       vault: vaultA,
     });
     const disabledRes = await svcDisabled.agentSetup();
-    expect(disabledRes.steps.join(' ')).toMatch(/保险箱/);
+    expect(disabledRes.steps.join(' ')).toMatch(/隐私/);
     svcDisabled.dispose();
 
     // A 启用后，B（无本地密钥）处于 awaiting_key

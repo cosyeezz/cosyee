@@ -1,9 +1,9 @@
 // Codex 文本运行器：使用独立的受限 CodexPool，固定 cwd 预热，每次新建临时线程，用完关闭。
 import fs from 'node:fs';
 import { scheduler } from '../scheduler/index.js';
-import type { CachePoint, TranslateRoute } from '@cosyee/shared';
+import type { CachePoint } from '@cosyee/shared';
 import type { BackendResult, BackendRunOptions } from '../delegate/backend.js';
-import { NoTranslateAccountError, pickAccount, type TranslateCreateOptions, type TranslateRun, type TranslateRunResult, type TranslateRunner } from './engine.js';
+import { NoTranslateAccountError, pickAccount, type TextRouteStep, type TranslateCreateOptions, type TranslateRun, type TranslateRunResult, type TranslateRunner } from './engine.js';
 import { translateSystemPromptHot, translateUserMessage } from './prompt.js';
 
 export interface CodexTranslateBackend {
@@ -15,13 +15,13 @@ export interface CodexTranslateBackend {
 
 export interface CodexTranslateDeps {
   backend(): CodexTranslateBackend | null;
-  candidates(route: TranslateRoute): string[];
+  candidates(route: TextRouteStep): string[];
   cwd(): string;
 }
 
 let runnerSequence = 0;
 
-export function createCodexRunner(deps: CodexTranslateDeps, route: TranslateRoute, opts?: TranslateCreateOptions): TranslateRunner {
+export function createCodexRunner(deps: CodexTranslateDeps, route: TextRouteStep, opts?: TranslateCreateOptions): TranslateRunner {
   const backend = deps.backend();
   if (!backend) throw new Error('没有安装 Codex CLI');
   const accountId = pickAccount(deps.candidates(route), opts?.exclude);
@@ -55,7 +55,7 @@ export function createCodexRunner(deps: CodexTranslateDeps, route: TranslateRout
         prompt: opts?.rawMessage ? r.text : translateUserMessage(r.lang, r.text),
         routeAccountId: accountId,
         developerInstructions: opts?.systemPrompt ?? translateSystemPromptHot(),
-        defaults: { model: route.model, effort: opts?.effort ?? 'low' },
+        defaults: { model: route.model, effort: opts?.effort ?? route.effort ?? 'low' },
         signal: r.signal,
         onSession: (s, a) => {
           sid = s;

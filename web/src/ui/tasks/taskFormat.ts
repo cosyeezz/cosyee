@@ -42,7 +42,7 @@ export const GROUP_LABEL: Record<ScheduleJobGroup, string> = {
   delegate: '委派与进程池',
   mail: '邮件',
   collab: '跨机协同',
-  vault: '凭据保险箱',
+  vault: '隐私凭据',
   browser: '浏览器',
   tailnet: '网络',
   infra: '基础设施',

@@ -19,7 +19,7 @@ export interface VaultCardProps extends VaultCardActions {
   card: VaultCard;
 }
 
-const ACTION_TEXT: Record<VaultCard['action'], string> = { saved: '已存入保险箱', found: '在保险箱找到', updated: '已更新保险箱' };
+const ACTION_TEXT: Record<VaultCard['action'], string> = { saved: '已存入隐私', found: '在隐私中找到', updated: '已更新隐私' };
 const TYPE_TEXT: Record<string, string> = { login: '账号', note: '备忘', otp: '验证码' };
 const KEY_TEXT: Record<string, string> = {
   'login.password': '密码',
@@ -43,7 +43,7 @@ function ItemCard({ card, onOpen }: VaultCardProps) {
   const kinds = card.types.map((t) => TYPE_TEXT[t]).filter(Boolean);
   const meta = [kinds.join('、'), ...card.tags.map((t) => '#' + t)].filter(Boolean).join(' · ');
   return (
-    <button type="button" className="cz-vcard" onClick={() => onOpen(card)} title="在保险箱中打开">
+    <button type="button" className="cz-vcard" onClick={() => onOpen(card)} title="在隐私中打开">
       <span className="cz-vcard__icon"><Icon name="lock" size={15} /></span>
       <span className="cz-vcard__text">
         <span className="cz-vcard__eyebrow">{ACTION_TEXT[card.action]}{meta && <span className="cz-vcard__meta"> · {meta}</span>}</span>
@@ -68,7 +68,7 @@ function SecretCard({ card, client, sessionId, onOpen }: VaultCardProps) {
   if (state !== 'pending') {
     const text = state === 'done' ? '已补填' : state === 'cancelled' ? '已取消补填' : '补填已过期';
     return (
-      <button type="button" className={`cz-vcard-done is-${state}`} onClick={() => onOpen(card)} title="在保险箱中打开">
+      <button type="button" className={`cz-vcard-done is-${state}`} onClick={() => onOpen(card)} title="在隐私中打开">
         <Icon name={state === 'done' ? 'lock' : 'key'} size={13} />
         <span className="cz-vcard-done__label">{text}</span>
         <span className="cz-vcard-done__title">{title}</span>
@@ -112,7 +112,7 @@ function SecretCard({ card, client, sessionId, onOpen }: VaultCardProps) {
         <span className="cz-vcard__icon"><Icon name="key" size={15} /></span>
         <span className="cz-vcard__text">
           <span className="cz-vcard__title">{keys.length === 1 && keys[0] === 'login.password' ? '补填密码' : '补填保密字段'} · {title}</span>
-          <span className="cz-vcard__excerpt">直接存进保险箱，不会发给 AI</span>
+          <span className="cz-vcard__excerpt">直接存进隐私，不会发给 AI</span>
         </span>
       </div>
       <div className="cz-vcard-ask__fields">
@@ -137,7 +137,7 @@ function SecretCard({ card, client, sessionId, onOpen }: VaultCardProps) {
           不填了
         </Button>
         <Button type="submit" size="sm" variant="primary" loading={busy === 'save'} disabled={!!busy || !filled || !sessionId}>
-          存入保险箱
+          存入隐私
         </Button>
       </div>
       {unlockAsk && (

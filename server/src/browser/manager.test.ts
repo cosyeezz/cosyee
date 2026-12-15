@@ -252,6 +252,36 @@ describe('BrowserSession 控制权、上传与 CDP 读取', () => {
     ]);
   });
 
+  it('B07 启动期间只回放最新状态', async () => {
+    const session = make().session();
+    const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+    await new Promise<void>((r) => wss.once('listening', r));
+    const ready = new Promise<import('ws').WebSocket>((r) => wss.once('connection', r));
+    const { WebSocket } = await import('ws');
+    const client = new WebSocket(`ws://127.0.0.1:${(wss.address() as AddressInfo).port}`);
+    const [ws] = await Promise.all([ready, new Promise<void>((r) => client.once('open', r))]);
+    try {
+      vi.spyOn(session, 'ensureStarted').mockImplementation(async () => {
+        for (const m of [
+          { type: 'panel_size', width: 400, height: 500 },
+          { type: 'input_mouse' },
+          { type: 'cast_visible', visible: false },
+          { type: 'panel_size', width: 830, height: 500 },
+        ]) ws.emit('message', Buffer.from(JSON.stringify(m)), false);
+      });
+      const handle = vi.spyOn(session.cast, 'handleClientMessage' as never);
+      await session.attach(ws);
+      expect(session.cast.visibleFullViewerCount()).toBe(0);
+      expect(handle.mock.calls.map(([m]) => m)).toEqual([
+        { type: 'cast_visible', visible: false },
+        { type: 'panel_size', width: 830, height: 500 },
+      ]);
+    } finally {
+      client.close();
+      await new Promise<void>((r) => wss.close(() => r()));
+    }
+  });
+
   it('stopProfile 后保持推流连接不自动拉起新 Chrome，且后续 view=full 重连也不自动拉起直到显式操作', async () => {
     const bm = make();
     const s = bm.session();

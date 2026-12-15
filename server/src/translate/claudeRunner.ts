@@ -4,14 +4,14 @@ import { spawn as nodeSpawn } from 'node:child_process';
 import fs from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { EFFORTS } from '@cosyee/shared';
-import type { Effort, LedgerAccountKind, TranslateRoute } from '@cosyee/shared';
+import type { Effort, LedgerAccountKind } from '@cosyee/shared';
 import { readApiConfig } from '../accounts/api-config.js';
 import { apiFlagEnv, claudeEnv, credStorageDirFor, killTree, removePrivateSettings, spawnSpec, writePrivateSettings, watchProxyChild } from '../claude/bin.js';
 import { formatSpawnCmd, recordChild } from '../childRegistry.js';
 import { kiroModelCheck } from '../delegate/claudeBackend.js';
 import { ClaudeUsageAdapter } from '../delegate/usage/claudeUsage.js';
 import { LineSplitter, parseLine } from '../transcript.js';
-import { NoTranslateAccountError, pickAccount, type TranslateCreateOptions, type TranslateRun, type TranslateRunResult, type TranslateRunner } from './engine.js';
+import { NoTranslateAccountError, pickAccount, type TextRouteStep, type TranslateCreateOptions, type TranslateRun, type TranslateRunResult, type TranslateRunner } from './engine.js';
 import { translateSystemPromptHot, translateUserMessage } from './prompt.js';
 
 const isWin = process.platform === 'win32';
@@ -19,7 +19,7 @@ const isWin = process.platform === 'win32';
 export interface ClaudeTranslateDeps {
   claudePath(): string | null;
   /** 该账号类型下当前可用账号 id（按优先级，停用 / 未登录的已剔除） */
-  candidates(route: TranslateRoute): string[];
+  candidates(route: TextRouteStep): string[];
   /** 准备账号的配置空间（同委派）；账号不存在返回 null */
   prepare(accountId: string): { id: string; dir: string | null; mainDir: string | null } | null;
   /** 进程用完后回写凭据 */
@@ -53,7 +53,7 @@ export function buildClaudeTranslateArgs(o: { model: string | null; effort?: Eff
   return args;
 }
 
-export function createClaudeRunner(deps: ClaudeTranslateDeps, route: TranslateRoute, opts?: TranslateCreateOptions): TranslateRunner {
+export function createClaudeRunner(deps: ClaudeTranslateDeps, route: TextRouteStep, opts?: TranslateCreateOptions): TranslateRunner {
   const claudePath = deps.claudePath();
   if (!claudePath) throw new Error('未安装 Claude CLI');
   const accountId = pickAccount(deps.candidates(route), opts?.exclude);
@@ -63,7 +63,7 @@ export function createClaudeRunner(deps: ClaudeTranslateDeps, route: TranslateRo
   const apiCfg = readApiConfig(account.mainDir);
   const accountKind: LedgerAccountKind = apiCfg?.kiro ? 'kiro' : apiCfg ? 'api' : 'subscription';
   let model = route.model;
-  const effort = EFFORTS.find((e) => e.id === opts?.effort)?.id ?? null;
+  const effort = EFFORTS.find((e) => e.id === (opts?.effort ?? route.effort))?.id ?? null;
   if (apiCfg?.kiro) {
     const check = kiroModelCheck(apiCfg.models, { model: route.model, effort });
     if (check.error) throw new Error(`Kiro 账号没有 ${check.error} 模型`);

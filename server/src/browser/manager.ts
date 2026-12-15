@@ -1368,11 +1368,15 @@ export class BrowserSession {
       signal.throwIfAborted();
       const { sessionId } = await cdp.send<{ sessionId: string }>('Target.attachToTarget', { targetId, flatten: true });
       try {
-        return await runLoginSteps((method, params) => {
+        return await runLoginSteps((method, params, sub) => {
           signal.throwIfAborted();
           if (this.isUserControl() || this.cast.currentTargetId() !== targetId) throw new Error('登录已中断');
-          return cdp.send(method, params, sessionId);
-        }, plan, signal);
+          return cdp.send(method, params, sub ?? sessionId);
+        }, plan, signal, undefined, {
+          // 跨站 iframe 的 frameId 就是它的 targetId
+          attach: async (frameId) => (await cdp.send<{ sessionId: string }>('Target.attachToTarget', { targetId: frameId, flatten: true })).sessionId,
+          detach: async (sub) => { await cdp.send('Target.detachFromTarget', { sessionId: sub }); },
+        });
       } finally {
         await cdp.send('Target.detachFromTarget', { sessionId }).catch(() => {});
       }
@@ -1592,6 +1596,28 @@ export class BrowserSession {
 
   /** 前端画面/状态 WebSocket 连接（可带当前会话 id，首次优先显示该会话当前页） */
   async attach(client: WebSocket, view: StreamView = 'full', sessionId?: string | null): Promise<void> {
+    const pending = new Map<string, Record<string, unknown>>();
+    const remember = (data: unknown, binary: boolean) => {
+      if (binary) return;
+      let m: Record<string, unknown>;
+      try {
+        m = JSON.parse(String(data));
+      } catch {
+        return;
+      }
+      if (m?.type === 'cast_visible' || m?.type === 'panel_size' || m?.type === 'session_context') {
+        pending.delete(m.type);
+        pending.set(m.type, m);
+      }
+    };
+    const stopListening = () => {
+      client.off('message', remember);
+      pending.clear();
+    };
+    client.on('message', remember);
+    client.once('close', stopListening);
+    client.once('error', stopListening);
+
     // 连接建立时先发一次 cosyee_state
     if (client.readyState === WebSocket.OPEN) {
       client.send(JSON.stringify(this.stateMessage()));
@@ -1618,7 +1644,11 @@ export class BrowserSession {
       if (sessionId !== undefined && this.cast.fullViewerCount() === 0) {
         await this.applySessionContext(sessionId).catch(() => {});
       }
-      if (client.readyState === WebSocket.OPEN) this.cast.addClient(client, view);
+      if (client.readyState === WebSocket.OPEN) {
+        this.cast.addClient(client, view);
+        for (const m of pending.values()) this.cast.replayState(client, m);
+      }
+      stopListening();
     });
     if (client.readyState !== WebSocket.OPEN) return;
     // 补发最新状态与全量标签列表

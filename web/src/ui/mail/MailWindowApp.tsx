@@ -21,7 +21,7 @@ function payloadTarget(payload: unknown): { messageId?: string; digestId?: strin
   return {};
 }
 
-export function MailWindowApp({ openEvent, onDock, onClose }: PanelWindowProps) {
+export function MailWindowApp({ openEvent, onClose }: PanelWindowProps) {
   const [target, setTarget] = useState<string | null>(() => initialParam('message'));
   const [digestTarget, setDigestTarget] = useState<string | null>(() => initialParam('digest'));
 
@@ -42,7 +42,6 @@ export function MailWindowApp({ openEvent, onDock, onClose }: PanelWindowProps) 
       open
       mode="window"
       onClose={onClose}
-      onPopout={onDock}
       target={{ tab: 'mail', seq: 1, messageId: target ?? undefined, digestId: digestTarget ?? undefined }}
     />
   );

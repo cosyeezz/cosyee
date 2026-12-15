@@ -13,7 +13,7 @@ interface Conn { state: ConnectionState; port: number }
 export interface Notice { text: string; variant?: 'neutral' | 'ok' | 'warn' | 'danger' }
 
 const STATE_LABEL: Record<ConnectionState, string> = {
-  connected: '已连接', offline: 'Cosyee 未运行', vaultDisabled: '保险箱未启用', unpaired: '未配对',
+  connected: '已连接', offline: 'Cosyee 未运行', vaultDisabled: '隐私未启用', unpaired: '未配对',
 };
 
 export function Popup() {
@@ -148,7 +148,7 @@ export function Popup() {
         {conn?.state === 'vaultDisabled' && (
           <div className="cx-note cx-note--warn" role="status">
             <Icon name="lock" size={14} className="cx-note__icon" />
-            <span className="cx-note__body">Cosyee 保险箱未启用。归档先存在本机，启用保险箱后自动补交。</span>
+            <span className="cx-note__body">Cosyee 隐私未启用。归档先存在本机，启用隐私后自动补交。</span>
           </div>
         )}
 

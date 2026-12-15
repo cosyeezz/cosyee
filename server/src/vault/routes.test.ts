@@ -81,7 +81,7 @@ async function startServer(noToken = false) {
     authToken: noToken ? undefined : sessionToken,
     agentToken,
     browser: { allTabs: () => [] } as unknown as HttpDeps['browser'],
-    keepLogin: { list: () => [] } as unknown as HttpDeps['keepLogin'],
+    keepLogin: { listView: async () => [] } as unknown as HttpDeps['keepLogin'],
     mail: { listAccounts: () => [], listMessages: async () => [] } as unknown as HttpDeps['mail'],
     twoFa: { agentList: () => [] } as unknown as HttpDeps['twoFa'],
     vault,

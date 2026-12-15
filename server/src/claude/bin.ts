@@ -76,6 +76,8 @@ export function claudeEnv(
   credDir?: string,
 ): NodeJS.ProcessEnv {
   const env = cleanEnv();
+  // 关闭 Claude CLI 原生终端/会话标题生成，由宿主辅助模型统一负责
+  env.CLAUDE_CODE_DISABLE_TERMINAL_TITLE = '1';
   if (dir) {
     envDel(env, 'CLAUDE_CONFIG_DIR');
     env.CLAUDE_CONFIG_DIR = dir;

@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   clearSessionDraft,
   DRAFT_KEY,
@@ -47,6 +47,21 @@ describe('按会话草稿读写', () => {
 });
 
 describe('旧全局草稿迁移', () => {
+  it('迁移写入失败时保留旧草稿，下次读取重试', () => {
+    localStorage.setItem(DRAFT_KEY, '旧草稿');
+    const write = vi.spyOn(Storage.prototype, 'setItem').mockImplementationOnce(() => {
+      throw new DOMException('full', 'QuotaExceededError');
+    });
+    try {
+      readSessionDraft('s1');
+      expect(localStorage.getItem(DRAFT_KEY)).toBe('旧草稿');
+      expect(readSessionDraft('s1').text).toBe('旧草稿');
+      expect(localStorage.getItem(DRAFT_KEY)).toBeNull();
+    } finally {
+      write.mockRestore();
+    }
+  });
+
   it('首次读取时把旧全局 cosyee.draft 迁到当前会话并删除旧键', () => {
     localStorage.setItem(DRAFT_KEY, '旧草稿内容');
     expect(readSessionDraft('s1', 5000)).toEqual({ text: '旧草稿内容', quotes: [] });

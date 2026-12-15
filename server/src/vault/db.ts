@@ -574,16 +574,16 @@ export class VaultDb {
     const tableNames = new Set(tables.map((t) => t.name));
 
     if (tableNames.has('records') && !tableNames.has('vault_items')) {
-      throw new VaultSchemaError('检测到第一版保险箱数据库，当前版本不支持自动转换，请备份或移除旧 vault.db 后重新启用');
+      throw new VaultSchemaError('检测到第一版隐私数据库，当前版本不支持自动转换，请备份或移除旧 vault.db 后重新启用');
     }
     if (tableNames.has('meta')) {
       const row = this.db.prepare("SELECT v FROM meta WHERE k = 'schema'").get() as { v: string } | undefined;
       if (row && row.v !== String(VAULT_SCHEMA_VERSION)) {
-        throw new VaultSchemaError(`不支持的保险箱数据库版本（schema=${row.v}，期望 ${VAULT_SCHEMA_VERSION}）`);
+        throw new VaultSchemaError(`不支持的隐私数据库版本（schema=${row.v}，期望 ${VAULT_SCHEMA_VERSION}）`);
       }
       // 存在旧 meta 但无 schema 且有旧表时同样拒绝
       if (!row && tableNames.has('records')) {
-        throw new VaultSchemaError('检测到不兼容的旧版保险箱数据库（缺少 schema=2 标记）');
+        throw new VaultSchemaError('检测到不兼容的旧版隐私数据库（缺少 schema=2 标记）');
       }
     }
   }

@@ -62,8 +62,13 @@ interface TargetMeta {
   loading: boolean;
 }
 
+interface FrameSlot {
+  sending: boolean;
+  pending: string | null;
+}
+
 interface PendingDialog {
-  id: string;
+  msg: BrowserDialogMsg;
   sessionId: string;
 }
 
@@ -232,8 +237,13 @@ export class Cast {
   private screencastOn = false;
   private fetchOn = false;
   private fileInterceptOn = false;
-  private pendingAckSessionId: number | null = null;
+  private mouseQueue = Promise.resolve();
+  private frameSlots = new Map<WebSocket, FrameSlot>();
+  private frameSeq = 0;
+  private gen = 0;
+  private pendingAck: { seq: number; frameSid: number; cdpSid: string } | null = null;
   private ackTimer: NodeJS.Timeout | null = null;
+  private visibilityProbe: Promise<void> | null = null;
   private visibilityTimer: NodeJS.Timeout | null = null;
   private dialogs = new Map<string, PendingDialog>();
   private selects = new Map<string, PendingSelect>();
@@ -285,8 +295,7 @@ export class Cast {
       this.visibilityTimer = null;
       scheduler.unobserve(this.visibilityJobId);
     }
-    if (this.ackTimer) clearTimeout(this.ackTimer);
-    this.ackTimer = null;
+    this.clearPendingAck();
     this.cdp = null;
     this.sessionId = null;
     this.attachedTargetId = null;
@@ -298,7 +307,6 @@ export class Cast {
     this.screencastCap = null;
     this.fetchOn = false;
     this.fileInterceptOn = false;
-    this.pendingAckSessionId = null;
     this.dialogs.clear();
     this.selects.clear();
     this.files.clear();
@@ -378,6 +386,7 @@ export class Cast {
     const cleanup = (): void => {
       const wasFull = this.clients.get(ws) === 'full';
       if (!this.clients.delete(ws)) return;
+      this.frameSlots.delete(ws);
       this.panelSizes.delete(ws);
       this.hiddenClients.delete(ws);
       void this.syncCapabilities();
@@ -400,14 +409,29 @@ export class Cast {
       }
       if (!m || typeof m !== 'object') return;
       if (m.type === 'session_context') {
-        const sid = typeof m.sessionId === 'string' && m.sessionId.trim() ? m.sessionId.trim() : null;
-        this.host.onSessionContext?.(sid);
+        this.replayState(ws, m);
         return;
       }
       if (view === 'full') {
-        void this.handleClientMessage(m, ws);
+        if (m.type === 'input_mouse') {
+          const sid = this.sessionId;
+          const target = this.currentTargetId();
+          this.mouseQueue = this.mouseQueue.then(async () => {
+            if (sid === this.sessionId && target === this.currentTargetId()) {
+              await this.handleClientMessage(m, ws);
+            }
+          }).catch(() => {});
+        } else {
+          void this.handleClientMessage(m, ws);
+        }
       }
     });
+
+    if (view === 'full' && ws.readyState === WebSocket.OPEN) {
+      for (const dialog of this.dialogs.values()) {
+        if (dialog.sessionId === this.sessionId) ws.send(JSON.stringify(dialog.msg));
+      }
+    }
 
     // 立即发送当前标签列表与地址
     const list = this.tabs();
@@ -421,6 +445,15 @@ export class Cast {
 
     void this.syncCapabilities();
     return cleanup;
+  }
+
+  replayState(ws: WebSocket, m: Record<string, unknown>): void {
+    if (m.type === 'session_context') {
+      const sid = typeof m.sessionId === 'string' && m.sessionId.trim() ? m.sessionId.trim() : null;
+      this.host.onSessionContext?.(sid);
+    } else if (this.clients.get(ws) === 'full' && (m.type === 'cast_visible' || m.type === 'panel_size')) {
+      void this.handleClientMessage(m, ws);
+    }
   }
 
   broadcast(msg: unknown, onlyFull = false): void {
@@ -440,15 +473,35 @@ export class Cast {
     const raw = JSON.stringify(msg);
     for (const [ws, view] of this.clients.entries()) {
       if (view !== 'full' || this.hiddenClients.has(ws)) continue;
-      if (ws.readyState === WebSocket.OPEN) {
-        try {
-          ws.send(raw);
-        } catch { /* ignore */ }
+      let slot = this.frameSlots.get(ws);
+      if (!slot) {
+        slot = { sending: false, pending: null };
+        this.frameSlots.set(ws, slot);
       }
+      slot.pending = raw;
+      this.pumpFrame(ws, slot);
+    }
+  }
+
+  private pumpFrame(ws: WebSocket, slot: FrameSlot): void {
+    if (slot.sending || !slot.pending || ws.readyState !== WebSocket.OPEN) return;
+    const raw = slot.pending;
+    slot.pending = null;
+    slot.sending = true;
+    try {
+      ws.send(raw, (error) => {
+        if (this.frameSlots.get(ws) !== slot) return;
+        slot.sending = false;
+        if (error) this.frameSlots.delete(ws);
+        else this.pumpFrame(ws, slot);
+      });
+    } catch {
+      this.frameSlots.delete(ws);
     }
   }
 
   closeAllClients(code = 1001, reason = 'closing'): void {
+    this.clearPendingAck();
     for (const ws of [...this.clients.keys()]) {
       try {
         if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
@@ -456,6 +509,7 @@ export class Cast {
         }
       } catch { /* ignore */ }
     }
+    this.frameSlots.clear();
     this.clients.clear();
     this.panelSizes.clear();
     this.hiddenClients.clear();
@@ -646,10 +700,12 @@ export class Cast {
       return;
     }
 
+    this.clearPendingAck();
     // 清理旧会话
     this.lastViewport = null;
     if (this.sessionId) {
       const oldSid = this.sessionId;
+      this.onDialogClosed(oldSid);
       this.sessionId = null;
       this.attachedTargetId = null;
       this.screencastOn = false;
@@ -691,9 +747,11 @@ export class Cast {
     } else if (!wantCast && this.screencastOn) {
       this.screencastOn = false;
       this.screencastCap = null;
+      this.clearPendingAck();
       await cdp.send('Page.stopScreencast', {}, sid).catch(() => {});
     } else if (wantCast && this.capChanged()) {
       // 面板尺寸明显变了：按新上限重启
+      this.clearPendingAck();
       await cdp.send('Page.stopScreencast', {}, sid).catch(() => {});
       if (this.sessionId === sid && this.screencastOn) await this.startScreencast(cdp, sid);
     }
@@ -774,26 +832,34 @@ export class Cast {
       return;
     }
 
-    this.pendingAckSessionId = frameSessionId;
-    if (this.ackTimer) clearTimeout(this.ackTimer);
+    this.flushAck();
+    const seq = ++this.frameSeq;
+    this.pendingAck = { seq, frameSid: frameSessionId, cdpSid: sid };
     this.ackTimer = setTimeout(() => {
       this.ackTimer = null;
       this.flushAck();
     }, ACK_FALLBACK_MS);
     this.ackTimer.unref?.();
 
-    this.broadcastFrame({ type: 'frame', data, metadata });
+    this.broadcastFrame({ type: 'frame', data, metadata, seq, gen: this.gen });
+  }
+
+  private clearPendingAck(): void {
+    this.gen++;
+    for (const slot of this.frameSlots.values()) slot.pending = null;
+    this.pendingAck = null;
+    if (this.ackTimer) clearTimeout(this.ackTimer);
+    this.ackTimer = null;
   }
 
   private flushAck(): void {
-    if (this.pendingAckSessionId === null || !this.sessionId || !this.cdp?.isOpen()) return;
-    const frameSid = this.pendingAckSessionId;
-    this.pendingAckSessionId = null;
-    if (this.ackTimer) {
-      clearTimeout(this.ackTimer);
-      this.ackTimer = null;
-    }
-    void this.cdp.send('Page.screencastFrameAck', { sessionId: frameSid }, this.sessionId).catch(() => {});
+    const pending = this.pendingAck;
+    if (!pending) return;
+    this.pendingAck = null;
+    if (this.ackTimer) clearTimeout(this.ackTimer);
+    this.ackTimer = null;
+    if (pending.cdpSid !== this.sessionId || !this.cdp?.isOpen()) return;
+    void this.cdp.send('Page.screencastFrameAck', { sessionId: pending.frameSid }, pending.cdpSid).catch(() => {});
   }
 
   private onVisibilityChanged(params: Record<string, unknown>, sid?: string): void {
@@ -821,7 +887,18 @@ export class Cast {
   }
 
   /** 通过 document.visibilityState 找主窗口当前活动标签 */
-  private async detectVisibleTab(): Promise<void> {
+  private detectVisibleTab(): Promise<void> {
+    if (this.overrideTargetId) return Promise.resolve();
+    if (!this.visibilityProbe) {
+      this.visibilityProbe = this.probeVisibleTab(this.gen).finally(() => {
+        this.visibilityProbe = null;
+      });
+    }
+    return this.visibilityProbe;
+  }
+
+  private async probeVisibleTab(gen: number): Promise<void> {
+    const stale = () => this.gen !== gen || !!this.overrideTargetId;
     const cdp = this.cdp;
     if (!cdp?.isOpen()) return;
     const candidates = [...this.targets.values()].filter((t) => this.isVisibleMainTarget(t.targetId));
@@ -832,10 +909,13 @@ export class Cast {
         'Runtime.evaluate',
         { expression: 'document.visibilityState', returnByValue: true },
         this.sessionId,
+        2000,
       ).catch(() => null);
+      if (stale()) return;
       if (cur?.result?.value === 'visible') return;
     }
     for (const t of candidates) {
+      if (stale()) return;
       if (t.targetId === this.attachedTargetId) continue;
       const att = await cdp.send<{ sessionId?: string }>('Target.attachToTarget', { targetId: t.targetId, flatten: true }).catch(() => null);
       if (!att?.sessionId) continue;
@@ -843,9 +923,11 @@ export class Cast {
         'Runtime.evaluate',
         { expression: 'document.visibilityState', returnByValue: true },
         att.sessionId,
+        2000,
       ).catch(() => null);
       await cdp.send('Target.detachFromTarget', { sessionId: att.sessionId }).catch(() => {});
-      if (r?.result?.value === 'visible') {
+      if (stale()) return;
+      if (this.targets.has(t.targetId) && r?.result?.value === 'visible') {
         this.activeTargetId = t.targetId;
         await this.ensureAttached();
         this.broadcastTabs(false);
@@ -910,7 +992,6 @@ export class Cast {
     const id = crypto.randomBytes(6).toString('hex');
     const rawType = String(params.type ?? 'alert');
     const kind = (['alert', 'confirm', 'prompt', 'beforeunload'].includes(rawType) ? rawType : 'alert') as BrowserDialogMsg['kind'];
-    this.dialogs.set(id, { id, sessionId: sid });
     const msg: BrowserDialogMsg = {
       type: 'cosyee_dialog',
       id,
@@ -919,6 +1000,7 @@ export class Cast {
       ...(typeof params.defaultPrompt === 'string' && kind === 'prompt' ? { defaultValue: params.defaultPrompt } : {}),
       url: typeof params.url === 'string' ? params.url : '',
     };
+    this.dialogs.set(id, { msg, sessionId: sid });
     this.broadcast(msg, true);
   }
 
@@ -994,14 +1076,18 @@ export class Cast {
   private async handleClientMessage(m: Record<string, unknown>, ws: WebSocket): Promise<void> {
     const type = String(m.type ?? '');
     if (type === 'ack') {
-      this.flushAck();
+      if (this.pendingAck && m.seq === this.pendingAck.seq) this.flushAck();
       return;
     }
     if (type === 'cast_visible') {
       if (typeof m.visible !== 'boolean') return;
       const was = !this.hiddenClients.has(ws);
       if (m.visible) this.hiddenClients.delete(ws);
-      else this.hiddenClients.add(ws);
+      else {
+        this.hiddenClients.add(ws);
+        this.frameSlots.delete(ws);
+      }
+      if (!was && m.visible) void this.detectVisibleTab();
       if (was !== m.visible) await this.syncCapabilities();
       return;
     }
@@ -1093,7 +1179,7 @@ export class Cast {
 
     if (type === 'input_text') {
       const text = typeof m.text === 'string' ? m.text : '';
-      if (!text || text.length > INPUT_TEXT_MAX) return;
+      if (!text || [...text].length > INPUT_TEXT_MAX) return;
       await cdp.send('Input.insertText', { text }, sid).catch(() => {});
       return;
     }

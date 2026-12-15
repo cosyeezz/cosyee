@@ -22,7 +22,7 @@ paths:
   - `client_id`/`tenant` 优先级：设置覆盖（`getMsOverride`）> 远程 `remote/mail-oauth.json`（5s 超时，成功缓存 24h / 失败冷却 1h）> 内置常量；OAuth 请求走全局 fetch。
 - IMAP 连接池（`server/src/mail/imap.ts`）：
   - `ImapPool` 为每账号维护懒连接 `ImapFlow`（`logger: false`，发 `clientInfo` 兼容 163），`oauth-ms` 账号用 `auth: { user, accessToken }` 并在 token 快过期时自动重连；由 `mail.imap.idle` 按账号排程空闲退出，断线下次请求重连，同账号操作通过 `getMailboxLock` 串行；支持注入 `factory` 供单测使用假客户端。
-  - 预设 `MAIL_PRESETS` 均带 `guide` 分步接入指引；`formatImapError` 读取 `response`/`responseText` 并对 Outlook 未开 IMAP 与 OAuth 认证失败输出中文指引；`inlineCidImages` 支持带/不带引号、CSS `url(cid:...)`、`background="cid:..."`、尖括号及大小写不敏感匹配。
+  - 预设 `MAIL_PRESETS` 均带 `guide` 分步接入指引，iCloud 按 icloud.com、me.com、mac.com 匹配，使用完整邮箱地址与 App 专用密码；`formatImapError` 读取 `response`/`responseText` 并对 Outlook 未开 IMAP 与 OAuth 认证失败输出中文指引；`inlineCidImages` 支持带/不带引号、CSS `url(cid:...)`、`background="cid:..."`、尖括号及大小写不敏感匹配。
   - IMAP 连接通过 gatewayUrl() 使用内置网关。旧账号 proxy 字段读取时忽略，不允许按账号直连或覆盖上游。
   - 消息 ID 格式 `${accountId}:${uidValidity}:${uid}`；`uidValidity` 变更时清该账号缓存，读取/标记时 `uidValidity` 不符返回 404。
 - 核心服务（`server/src/mail/service.ts`、`cache.ts`、`sync.ts`、`ai.ts`、`digest.ts`）：

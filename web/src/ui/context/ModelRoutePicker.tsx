@@ -1,10 +1,18 @@
 import { useEffect } from 'react';
-import { backendForGroup, type DelegateAccountGroup, type DelegateBackendId, type SubagentRoute } from '@cosyee/shared';
+import {
+  backendForGroup,
+  type ApiModelMap,
+  type CliModel,
+  type DelegateAccountGroup,
+  type DelegateBackendId,
+  type SubagentRoute,
+} from '@cosyee/shared';
 import type { useRouteModelSources } from './useRouteModelSources';
 import { BrandIcon } from '../icons/BrandIcon';
 import type { MenuEntry } from '../menus/Menu';
 import {
   Pick as RoutePick,
+  RouteCards,
   brandOf,
   buildGroupMenuItems,
   buildRouteControls,
@@ -12,20 +20,41 @@ import {
   resolveGroupDefaultAccountId,
 } from './routeControls';
 
-type ModelRoute = Pick<SubagentRoute, 'backend' | 'group' | 'model' | 'effort'>;
+export type ModelRoute = Pick<SubagentRoute, 'backend' | 'group' | 'model' | 'effort'>;
 
-export interface RoutePickerProps extends ReturnType<typeof useRouteModelSources> {
+type ModelSources = ReturnType<typeof useRouteModelSources>;
+
+interface BaseRoutePickerProps extends Pick<ModelSources, 'accounts'>, Partial<Omit<ModelSources, 'accounts'>> {
   prefix: string;
   autoLabel?: string;
-  route: ModelRoute | null;
+  autoNote?: string;
   disabled: boolean;
   filterBackend?: (b: DelegateBackendId) => boolean;
+  fallbackModelList?: readonly CliModel[] | null;
+  fallbackModelMap?: ApiModelMap | null;
+}
+
+export interface SingleRoutePickerProps extends BaseRoutePickerProps {
+  allowFallbacks?: false;
+  route: ModelRoute | null;
   onChange: (next: ModelRoute | null) => void;
 }
 
+export interface ChainRoutePickerProps extends BaseRoutePickerProps {
+  allowFallbacks: true;
+  route: SubagentRoute | null;
+  onChange: (next: SubagentRoute | null) => void;
+}
+
+export type RoutePickerProps = SingleRoutePickerProps | ChainRoutePickerProps;
+
+export function ModelRoutePicker(props: ChainRoutePickerProps): JSX.Element;
+export function ModelRoutePicker(props: SingleRoutePickerProps): JSX.Element;
 export function ModelRoutePicker({
+  allowFallbacks,
   filterBackend,
   autoLabel,
+  autoNote,
   prefix,
   route,
   disabled,
@@ -35,27 +64,75 @@ export function ModelRoutePicker({
   delegateModels,
   onLoadClaude: onLoadClaudeModels,
   onLoadDelegate: onLoadDelegateModels,
+  fallbackModelList,
+  fallbackModelMap,
   onChange,
 }: RoutePickerProps) {
+  const fallbacks = allowFallbacks && route && 'fallbacks' in route ? route.fallbacks : undefined;
+  const groupsKey = route ? [route.group, ...(fallbacks ?? []).map((f) => f.group)].join(',') : '';
+
+  useEffect(() => {
+    if (!groupsKey) return;
+    for (const g of groupsKey.split(',') as DelegateAccountGroup[]) {
+      const accId = resolveGroupDefaultAccountId(g, accounts, defaultAccounts);
+      if (!accId) continue;
+      const b = backendForGroup(g);
+      if (b === 'claude') onLoadClaudeModels?.(accId, false);
+      else onLoadDelegateModels?.(b, accId, false);
+    }
+  }, [groupsKey, accounts, defaultAccounts, onLoadClaudeModels, onLoadDelegateModels]);
+
+  const emit = (next: SubagentRoute | null) => {
+    if (allowFallbacks) {
+      (onChange as (v: SubagentRoute | null) => void)(next);
+    } else {
+      (onChange as (v: ModelRoute | null) => void)(
+        next ? { backend: next.backend, group: next.group, model: next.model, effort: next.effort } : null,
+      );
+    }
+  };
+
+  if (allowFallbacks && route) {
+    return (
+      <RouteCards
+        label={prefix}
+        mainPrefix={prefix}
+        route={route}
+        accounts={accounts}
+        defaultAccounts={defaultAccounts}
+        onChange={emit}
+        followDefault={{
+          label: autoLabel ?? '未开启',
+          note: autoNote,
+          onSelect: () => emit(null),
+        }}
+        filterBackend={filterBackend}
+        standalone
+        disabled={disabled}
+        initialOpenMain
+        effortFieldLabel="思考等级"
+        claudeModels={claudeModels}
+        onLoadClaudeModels={onLoadClaudeModels}
+        delegateModels={delegateModels}
+        onLoadDelegateModels={onLoadDelegateModels}
+        fallbackModelList={fallbackModelList}
+        fallbackModelMap={fallbackModelMap}
+      />
+    );
+  }
+
   const defaultAccountId = route
     ? resolveGroupDefaultAccountId(route.group, accounts, defaultAccounts)
     : undefined;
-  const backend = route?.backend;
-
-  useEffect(() => {
-    if (!backend || !defaultAccountId) return;
-    if (backend === 'claude') onLoadClaudeModels(defaultAccountId, false);
-    else onLoadDelegateModels(backend, defaultAccountId, false);
-  }, [backend, defaultAccountId, onLoadClaudeModels, onLoadDelegateModels]);
 
   const groupItems: MenuEntry[] = [
     {
       key: 'auto',
       label: autoLabel ?? '自动（Haiku，省额度）',
-      note: autoLabel ? undefined : '自动选用可用的 Claude / API / Kiro 账号与 Haiku，不开思考',
+      note: autoNote ?? (autoLabel ? undefined : '自动选用可用的 Claude / API / Kiro 账号与 Haiku，不开思考'),
       checked: route === null,
       onSelect: () => {
-        if (route !== null) onChange(null);
+        if (route !== null) emit(null);
       },
     },
     { kind: 'sep', key: 'sep-auto' },
@@ -66,7 +143,7 @@ export function ModelRoutePicker({
       filterGroup: (g) => filterBackend?.(backendForGroup(g)) ?? true,
       onSelect: (group: DelegateAccountGroup) => {
         if (route?.group === group) return;
-        onChange({ backend: backendForGroup(group), group, model: null, effort: null });
+        emit({ backend: backendForGroup(group), group, model: null, effort: null });
       },
     }),
   ];
@@ -75,26 +152,16 @@ export function ModelRoutePicker({
     ? buildRouteControls({
         route,
         defaultAccountId,
-        onChangeRoute: ({ backend, group, model, effort }) => onChange({ backend, group, model, effort }),
+        standalone: true,
+        onChangeRoute: ({ backend, group, model, effort }) => emit({ backend, group, model, effort }),
         claudeModels,
         onLoadClaudeModels,
         delegateModels,
         onLoadDelegateModels,
+        fallbackModelList,
+        fallbackModelMap,
       })
     : null;
-
-  const modelItems = controls?.modelItems.map((m) =>
-    'key' in m && m.key === 'cm:follow' ? { ...m, label: '默认', note: '使用该账号的默认模型' } : m,
-  ) ?? [];
-  const modelLabel = controls ? (route?.model ? controls.modelLabel : '默认') : '';
-
-  const effortItems = controls?.effortItems.map((m) => {
-    if (!('key' in m)) return m;
-    if (m.key === 'ce:follow') return { ...m, label: '不思考', note: '关闭思考，最快、省额度（默认）' };
-    if (m.key === 'default') return { ...m, label: '最低', note: '用该类型最低的思考强度，最快、省额度（默认）' };
-    return m;
-  }) ?? [];
-  const effortLabel = controls ? (route?.effort ? controls.effortText : backend === 'claude' ? '不思考' : '最低') : '';
 
   const groupLabel = route ? groupMeta(route.group).label : autoLabel ?? '自动（Haiku，省额度）';
   const groupIcon = route ? <BrandIcon kind={brandOf(route.group)} size={14} /> : undefined;
@@ -118,8 +185,8 @@ export function ModelRoutePicker({
             <span className="cz-sub__field-label">模型</span>
             <RoutePick
               name={`${prefix}模型`}
-              label={modelLabel}
-              items={modelItems}
+              label={controls.modelLabel}
+              items={controls.modelItems}
               onOpen={controls.onOpenModel}
               disabled={disabled}
             />
@@ -129,8 +196,8 @@ export function ModelRoutePicker({
               <span className="cz-sub__field-label">思考等级</span>
               <RoutePick
                 name={`${prefix}思考等级`}
-                label={effortLabel}
-                items={effortItems}
+                label={controls.effortText}
+                items={controls.effortItems}
                 onOpen={controls.onOpenEffort}
                 effort
                 disabled={disabled}

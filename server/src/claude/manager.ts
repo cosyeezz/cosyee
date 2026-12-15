@@ -71,7 +71,7 @@ import { BROWSER_CALLER_ENV, registerBrowserCaller, releaseBrowserCallerId, sess
 import type { SessionSendResult } from '../collab/sessionMsg.js';
 import type { Pins } from '../pins.js';
 import { sanitizeReplySources } from '../replies.js';
-import type { Sessions } from '../sessions.js';
+import { Sessions } from '../sessions.js';
 import { type DiskSkill, listDiskAgentDescriptions, listDiskSkills, listSyncedSkills, readSkillContent, removeDiskSkill, skillDescription } from '../skillsDisk.js';
 import { readSkillDetail as readSkillDetailFromDisk, saveSkillDetail, type ReadSkillDetailOptions } from '../skillDetail.js';
 import { type MentionedSkill, appendSkills } from '../skillMention.js';
@@ -83,7 +83,7 @@ import { ToolProfiles } from '../toolProfiles.js';
 import { AGENT_NAME_RE, HttpError, type PlanRecord, type StateStore, TOOL_NAME_RE, parseSubagents } from '../workspaces.js';
 import { type AlignAccount, alignSessionConfig, modelAvailable } from './accountAlign.js';
 import { buildHandoffInstruction, HANDOFF_PENDING_TTL_MS } from './handoff.js';
-import { AutoTitle } from './autotitle.js';
+import { AutoTitle, type AutoTitleDeps } from './autotitle.js';
 import { CompressionHost, type CompactFlow, type HeldMessage } from './compressionHost.js';
 import { CompactAdvisor, type CompactLimits } from './compactAdvisor.js';
 import { cleanCompactFocus } from './compactChecklist.js';
@@ -237,6 +237,8 @@ export interface ManagerOptions {
   promptCountdown?: () => PromptCountdownSettings;
   /** 选中翻译的译文存储（永久删除会话时删 sidecar）；不传时若 dots.stateDir 可用则自动创建 */
   translations?: Pick<TranslationStore, 'delete'>;
+  /** 宿主辅助模型自动标题（未传时默认不启用） */
+  autoTitle?: Pick<AutoTitleDeps, 'generateTitle'> & { isEnabled?: () => boolean };
   /** 会话级账号切换状态通知回调 */
   onAccountSwitch?: (ev: AccountSwitchEvent) => void;
   /** 账号切换事件日志存储；不传时若 dots.stateDir 可用则自动创建 */
@@ -992,13 +994,25 @@ export class Manager {
     this.translationStore = opts.translations ?? (opts.dots?.stateDir ? new TranslationStore(opts.dots.stateDir) : undefined);
     this.switchLog = opts.switchLog ?? (opts.dots?.stateDir ? new AccountSwitchLog(opts.dots.stateDir) : undefined);
     this.autoTitle = new AutoTitle({
+      isEnabled: opts.autoTitle?.isEnabled ?? (() => false),
       hasTitle: async (id, cwd) => {
         const s = await this.sessions.scan(id, cwd);
         return s ? !!(s.userTitle || s.customTitle || s.agentName || s.aiTitle) : null;
       },
       firstPrompt: async (id, cwd) => (await this.sessions.scan(id, cwd))?.firstPrompt,
+      generateTitle: opts.autoTitle?.generateTitle ?? (async () => null),
+      saveTitle: async (id, cwd, title, runner) => {
+        const r = (runner as MainEngine | undefined) ?? this.runners.get(id);
+        if (r?.alive && canRequest(r, 'rename_session')) {
+          try {
+            await r.request('rename_session', { title, source: 'host', session_id: id });
+            return true;
+          } catch { /* 退回直接写文件 */ }
+        }
+        await this.sessions.appendTitle(id, cwd, title);
+        return true;
+      },
       onTitled: (_id, cwd) => {
-        // CLI 写 ai-title 是异步追加，稍后再通知一次，保证列表读到新标题
         this.changed(cwd);
         setTimeout(() => this.changed(cwd), 800).unref();
       },
@@ -2826,6 +2840,8 @@ export class Manager {
     }
     const res = await r.rewind(targetId);
     if (res.rewound === true) {
+      const loc = this.sessions.locateSync(id, r.cwd, this.sessionAccount(id)?.dir);
+      if (loc) Sessions.invalidateHistory(loc.file);
       this.stops?.clear(id);
       reply?.(true, { prefillText: typeof res.prefillText === 'string' ? stripAdded(res.prefillText) : '' });
       this.changed(r.cwd);
@@ -5846,6 +5862,7 @@ export class Manager {
     this.promptStore?.delete(id);
     this.decisionStore?.delete(id);
     this.translationStore?.delete(id);
+    this.autoTitle.forget(id);
     abortSessionSecretWaiters(id);
     void this.delegateRecord?.deleteSession(id);
     this.store?.clearSessionState(id);

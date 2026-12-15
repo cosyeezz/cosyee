@@ -43,6 +43,37 @@ describe('存储：accountConfigs / lastDraftAccount 清洗', () => {
     const bad = new StateStore(file);
     expect(bad.state.accountConfigs).toEqual({});
     expect(bad.state.lastDraftAccount).toBeUndefined();
+    expect(bad.state.lastDraftAccounts).toBeUndefined();
+    expect(bad.state.lastDraftEngine).toBeUndefined();
+  });
+
+  it('清洗 lastDraftEngine 与 lastDraftAccounts，并兼容同步 lastDraftAccount', () => {
+    const file = path.join(tmp, 'state.json');
+    fs.writeFileSync(file, JSON.stringify({
+      lastDraftEngine: 'agy',
+      lastDraftAccounts: {
+        claude: 'abcd1234',
+        agy: 'agy00001',
+        pi: 'default',
+        codex: '../bad',
+        unknown: 'efgh5678',
+      },
+    }));
+    const store = new StateStore(file);
+    expect(store.state.lastDraftEngine).toBe('agy');
+    expect(store.state.lastDraftAccount).toBe('abcd1234');
+    expect(store.state.lastDraftAccounts).toEqual({
+      claude: 'abcd1234',
+      agy: 'agy00001',
+      pi: 'default',
+    });
+
+    // 旧文件只有 lastDraftAccount：加载时自动补齐 lastDraftAccounts.claude
+    fs.writeFileSync(file, JSON.stringify({ lastDraftAccount: 'efgh5678', lastDraftEngine: 'invalid' }));
+    const legacy = new StateStore(file);
+    expect(legacy.state.lastDraftEngine).toBeUndefined();
+    expect(legacy.state.lastDraftAccount).toBe('efgh5678');
+    expect(legacy.state.lastDraftAccounts).toEqual({ claude: 'efgh5678' });
   });
 });
 
@@ -125,6 +156,49 @@ describe('HTTP：按账号记忆', () => {
       const reloaded = new StateStore(file);
       expect(reloaded.state.accountConfigs.abcd1234).toEqual({ model: 'deepseek-v3.2', effort: 'low' });
       expect(reloaded.state.lastDraftAccount).toBeUndefined();
+    } finally {
+      await close();
+    }
+  });
+
+  it('POST /api/draft-prefs 记住主代理类型与各类型账号，分别记忆并经 bootstrap 下发', async () => {
+    const file = path.join(tmp, 'state.json');
+    const store = new StateStore(file);
+    const { req, close } = await serve(store, async () => null);
+    try {
+      let b = await req('GET', '/api/bootstrap');
+      expect(b.json.lastDraftEngine).toBe('claude');
+      expect(b.json.lastDraftAccounts).toEqual({});
+
+      expect((await req('POST', '/api/draft-prefs', {})).status).toBe(400);
+      expect((await req('POST', '/api/draft-prefs', { lastDraftEngine: 'nope' })).status).toBe(400);
+      expect((await req('POST', '/api/draft-prefs', { account: { engine: 'agy', id: 'BAD!' } })).status).toBe(400);
+      expect((await req('POST', '/api/draft-prefs', { account: { engine: 'nope', id: 'agy00001' } })).status).toBe(400);
+
+      expect((await req('POST', '/api/draft-prefs', { lastDraftEngine: 'agy' })).status).toBe(200);
+      expect((await req('POST', '/api/draft-prefs', { account: { engine: 'agy', id: 'agy00001' } })).status).toBe(200);
+      expect((await req('POST', '/api/draft-prefs', { account: { engine: 'codex', id: 'cdx00001' } })).status).toBe(200);
+      expect((await req('POST', '/api/sessions/draft-1/draft-account', { cwd: tmp, account: 'abcd1234' })).status).toBe(200);
+
+      b = await req('GET', '/api/bootstrap');
+      expect(b.json.lastDraftEngine).toBe('agy');
+      expect(b.json.lastDraftAccount).toBe('abcd1234');
+      expect(b.json.lastDraftAccounts).toEqual({
+        claude: 'abcd1234',
+        agy: 'agy00001',
+        codex: 'cdx00001',
+      });
+
+      // 清掉 agy 账号不影响 claude / codex
+      expect((await req('POST', '/api/draft-prefs', { account: { engine: 'agy', id: null } })).status).toBe(200);
+      await store.idle();
+      const reloaded = new StateStore(file);
+      expect(reloaded.state.lastDraftEngine).toBe('agy');
+      expect(reloaded.state.lastDraftAccount).toBe('abcd1234');
+      expect(reloaded.state.lastDraftAccounts).toEqual({
+        claude: 'abcd1234',
+        codex: 'cdx00001',
+      });
     } finally {
       await close();
     }

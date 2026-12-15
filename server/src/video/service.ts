@@ -749,6 +749,11 @@ export class VideoService implements VideoApi {
     this.sizeGen++;
   }
 
+  /** 缓存体积（字节，60 秒内复用上次结果） */
+  cacheBytes(): Promise<number> {
+    return this.cacheBytesAsync();
+  }
+
   private async cacheBytesAsync(): Promise<number> {
     const t = this.now();
     if (this.sizeCache && t - this.sizeCache.at < 60_000) return this.sizeCache.bytes;

@@ -1,6 +1,6 @@
 {
   "id": "vault-panel",
-  "name": "保险箱面板（账号 / 备忘）",
+  "name": "隐私面板（账号 / 备忘）",
   "data": {
     "root": { "props": {} },
     "content": [

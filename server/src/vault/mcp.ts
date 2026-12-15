@@ -130,7 +130,7 @@ export function vaultTools(deps: Deps): CosyeeMcpExtraTool[] {
           }
           return await run(args);
         } catch {
-          return error('保险箱操作失败，请检查保险箱状态后重试。');
+          return error('隐私（vault）操作失败，请检查隐私状态后重试。');
         }
       },
     };

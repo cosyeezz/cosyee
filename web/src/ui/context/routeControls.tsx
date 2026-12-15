@@ -8,6 +8,7 @@ import {
 } from '@cosyee/shared';
 import { BrandIcon, type BrandKind } from '../icons/BrandIcon';
 import { Icon } from '../icons/Icon';
+import { SortableList, type SortableListItem } from '../kit';
 import { Menu, type MenuEntry } from '../menus/Menu';
 import './routeControls.css';
 
@@ -105,6 +106,7 @@ export function buildGroupMenuItems(o: {
   defaultAccounts?: Partial<Record<DelegateAccountGroup, string>>;
   currentRoute: SubagentRoute | null;
   allowFollowDefault?: boolean;
+  followDefaultLabel?: string;
   followDefaultNote?: string;
   onFollowDefault?: () => void;
   onSelect: (group: DelegateAccountGroup) => void;
@@ -117,7 +119,7 @@ export function buildGroupMenuItems(o: {
   if (o.allowFollowDefault) {
     items.push({
       key: 'follow',
-      label: '跟随默认',
+      label: o.followDefaultLabel ?? '跟随默认',
       note: o.followDefaultNote,
       checked: o.currentRoute === null,
       onSelect: o.onFollowDefault,
@@ -170,6 +172,8 @@ export function buildRouteControls(o: {
   route: SubagentRoute;
   defaultAccountId?: string;
   onChangeRoute: (next: SubagentRoute) => void;
+  /** 独立辅助能力（不跟随主会话）：默认模型与默认思考强度显示为「默认」「不思考 / 最低」 */
+  standalone?: boolean;
   claudeModels?: Record<string, ClaudeAccountModels>;
   onLoadClaudeModels?: (accountId: string, refresh: boolean) => void;
   delegateModels?: Record<string, DelegateModelsEntry>;
@@ -177,7 +181,10 @@ export function buildRouteControls(o: {
   fallbackModelList?: readonly CliModel[] | null;
   fallbackModelMap?: ApiModelMap | null;
 }): RouteControls {
-  const { route, defaultAccountId, onChangeRoute, claudeModels, onLoadClaudeModels, delegateModels, onLoadDelegateModels, fallbackModelList, fallbackModelMap } = o;
+  const {
+    route, defaultAccountId, onChangeRoute, standalone = false,
+    claudeModels, onLoadClaudeModels, delegateModels, onLoadDelegateModels, fallbackModelList, fallbackModelMap,
+  } = o;
   const cleanRoute = (patch: Partial<Pick<SubagentRoute, 'model' | 'effort'>>): SubagentRoute => ({
     backend: route.backend,
     group: route.group,
@@ -195,9 +202,11 @@ export function buildRouteControls(o: {
     const levels = route.model ? effortsFor(route.model, accList) : EFFORTS.map((e) => e.id);
     const showEffort = !!levels && levels.length > 0;
     // Kiro 等账号的模型 id 是 claude-sonnet-4.5 这种写法，显示成「Sonnet 4.5」；已有显示名 / 第三方模型名原样不变
-    const modelLabel = route.model ? claudeModelDisplayName(menuModelLabel(route.model, accList, accMap)) : '跟随主会话';
+    const modelLabel = route.model
+      ? claudeModelDisplayName(menuModelLabel(route.model, accList, accMap))
+      : standalone ? '默认' : '跟随主会话';
     const curEffort = asClaudeEffort(route.effort);
-    const effortText = curEffort ? effortLabel(curEffort) : '跟随主会话';
+    const effortText = curEffort ? effortLabel(curEffort) : standalone ? '不思考' : '跟随主会话';
 
     const selectClaudeModel = (id: string) => {
       const nextLevels = effortsFor(id, accList);
@@ -208,8 +217,8 @@ export function buildRouteControls(o: {
     const modelItems: MenuEntry[] = [
       {
         key: 'cm:follow',
-        label: '跟随主会话',
-        note: '使用主会话当前的模型',
+        label: standalone ? '默认' : '跟随主会话',
+        note: standalone ? '使用该账号的默认模型' : '使用主会话当前的模型',
         checked: route.model === null,
         onSelect: () => onChangeRoute(cleanRoute({ model: null, effort: curEffort })),
       },
@@ -253,8 +262,8 @@ export function buildRouteControls(o: {
     const effortItems: MenuEntry[] = [
       {
         key: 'ce:follow',
-        label: '跟随主会话',
-        note: '使用主会话当前的思考强度',
+        label: standalone ? '不思考' : '跟随主会话',
+        note: standalone ? '关闭思考，最快、省额度（默认）' : '使用主会话当前的思考强度',
         checked: route.effort === null,
         onSelect: () => onChangeRoute(cleanRoute({ effort: null })),
       },
@@ -328,8 +337,10 @@ export function buildRouteControls(o: {
   const effortItems: MenuEntry[] = [
     {
       key: 'default',
-      label: '默认',
-      note: route.model === null && cur?.effort ? `跟随后端默认：${effortLabel(cur.effort)}` : undefined,
+      label: standalone ? '最低' : '默认',
+      note: standalone
+        ? '用该类型最低的思考强度，最快、省额度（默认）'
+        : route.model === null && cur?.effort ? `跟随后端默认：${effortLabel(cur.effort)}` : undefined,
       checked: route.effort === null,
       onSelect: () => onChangeRoute(cleanRoute({ effort: null })),
     },
@@ -350,7 +361,7 @@ export function buildRouteControls(o: {
 
   return {
     modelLabel: route.model ? nameOf(route.model) : '默认',
-    effortText: route.effort ? effortLabel(route.effort) : '默认',
+    effortText: route.effort ? effortLabel(route.effort) : standalone ? '最低' : '默认',
     modelItems,
     effortItems,
     showEffort,
@@ -437,5 +448,218 @@ export function Pick({
       </button>
       {open && at && <Menu anchor={at} items={items} onClose={() => setAt(null)} placement="top" align="end" minWidth={minWidth} />}
     </>
+  );
+}
+
+/** 给路线换上备选链；空链时不带 fallbacks 字段 */
+export function withFallbacks(route: SubagentRoute, steps: readonly SubagentRouteStep[]): SubagentRoute {
+  const { fallbacks: _drop, ...rest } = route;
+  return steps.length ? { ...rest, fallbacks: [...steps] } : rest;
+}
+
+export function switchRouteGroupMain(
+  prev: SubagentRoute | null,
+  nextGroup: DelegateAccountGroup,
+  defaultAccountId: string | undefined,
+  claudeModels?: Record<string, ClaudeAccountModels>,
+  delegateModels?: Record<string, DelegateModelsEntry>,
+): SubagentRoute {
+  if (prev && prev.group === nextGroup) return prev;
+  const nextBackend = backendForGroup(nextGroup);
+  if (!prev || prev.backend !== nextBackend || !prev.model) {
+    return { backend: nextBackend, group: nextGroup, model: null, effort: null };
+  }
+  if (nextBackend === 'claude') {
+    const accData = defaultAccountId ? claudeModels?.[defaultAccountId] : undefined;
+    if (!accData) return { backend: nextBackend, group: nextGroup, model: null, effort: null };
+    const mm = menuModels(accData.list, accData.map);
+    const exists = mm.primary.some((m) => m.id === prev.model) || mm.more.some((m) => m.id === prev.model);
+    if (!exists) return { backend: nextBackend, group: nextGroup, model: null, effort: null };
+    const levels = effortsFor(prev.model, accData.list);
+    return {
+      backend: nextBackend,
+      group: nextGroup,
+      model: prev.model,
+      effort: fitEffort(asClaudeEffort(prev.effort), levels),
+    };
+  }
+  const entry = defaultAccountId ? delegateModels?.[delegateCacheKey(nextBackend, defaultAccountId)] : undefined;
+  const found = entry?.list?.models.find((m) => m.value === prev.model);
+  if (!found) return { backend: nextBackend, group: nextGroup, model: null, effort: null };
+  return {
+    backend: nextBackend,
+    group: nextGroup,
+    model: prev.model,
+    effort: fitDelegateEffort(prev.effort, found.efforts),
+  };
+}
+
+/** 换账号类型时生成新路线：换了后端或原模型不在新类型默认账号的模型列表里时，model / effort 置为 null */
+export function switchRouteGroup(
+  prev: SubagentRoute | null,
+  nextGroup: DelegateAccountGroup,
+  defaultAccountId: string | undefined,
+  claudeModels?: Record<string, ClaudeAccountModels>,
+  delegateModels?: Record<string, DelegateModelsEntry>,
+): SubagentRoute {
+  const next = switchRouteGroupMain(prev, nextGroup, defaultAccountId, claudeModels, delegateModels);
+  if (next === prev) return next;
+  // 换主类型时备选保留（备选里已有同一类型的项去掉，类型在一条路线里只能出现一次）
+  return withFallbacks(next, (prev?.fallbacks ?? []).filter((f) => f.group !== nextGroup));
+}
+
+export interface RouteCardsProps {
+  /** 控件可访问名称前缀（默认路线 / 代理类型名 / 辅助能力名） */
+  label: string;
+  /** 主类型下拉的可访问名称前缀（如「默认委派」「Plan 」「翻译」），接「账号类型 / 模型 / 思考强度」 */
+  mainPrefix: string;
+  route: SubagentRoute;
+  accounts: readonly SubagentAccountOption[];
+  defaultAccounts?: Partial<Record<DelegateAccountGroup, string>>;
+  onChange: (next: SubagentRoute) => void;
+  /** 第 1 张卡片的账号类型菜单顶部附加项（子代理「跟随默认」或辅助能力「未开启」） */
+  followDefault?: { label?: string; note?: string; onSelect: () => void };
+  filterBackend?: (b: DelegateBackendId) => boolean;
+  standalone?: boolean;
+  disabled?: boolean;
+  initialOpenMain?: boolean;
+  effortFieldLabel?: string;
+  claudeModels?: Record<string, ClaudeAccountModels>;
+  onLoadClaudeModels?: (accountId: string, refresh: boolean) => void;
+  delegateModels?: Record<string, DelegateModelsEntry>;
+  onLoadDelegateModels?: (backend: DelegateBackendId, accountId: string, refresh: boolean) => void;
+  fallbackModelList?: readonly CliModel[] | null;
+  fallbackModelMap?: ApiModelMap | null;
+}
+
+/**
+ * 路线的账号类型卡片：主类型 + 备选按优先级排成可拖动的折叠卡片（第 1 张 = 主类型）。
+ * 折叠时一条「把手 · 品牌图标 · 类型 · 模型 · 强度 · 删除」，展开后编辑账号类型 / 模型 / 思考强度。
+ */
+export function RouteCards({
+  label, mainPrefix, route, accounts, defaultAccounts, onChange, followDefault,
+  filterBackend, standalone = false, disabled = false, initialOpenMain = false, effortFieldLabel = '思考强度',
+  claudeModels, onLoadClaudeModels, delegateModels, onLoadDelegateModels, fallbackModelList, fallbackModelMap,
+}: RouteCardsProps) {
+  // 换了类型或刚添加的卡片保持展开（卡片按账号类型记 id，换类型等于换了一张）
+  const [openHint, setOpenHint] = useState<string[]>(() => (initialOpenMain ? [route.group] : []));
+  const steps: SubagentRouteStep[] = [
+    { group: route.group, model: route.model, effort: route.effort },
+    ...(route.fallbacks ?? []),
+  ];
+  const commit = (next: readonly SubagentRouteStep[]) => {
+    const [head, ...rest] = next;
+    if (!head) return;
+    const { fallbacks: _f, ...base } = route;
+    const main: SubagentRoute = head.group === route.group
+      ? { ...base, model: head.model, effort: head.effort }
+      : { backend: backendForGroup(head.group), group: head.group, model: head.model, effort: head.effort };
+    onChange(withFallbacks(main, rest));
+  };
+  const patch = (i: number, step: SubagentRouteStep) => {
+    if (step.group !== steps[i]!.group) setOpenHint((h) => [...h, step.group]);
+    commit(steps.map((x, j) => (j === i ? step : x)));
+  };
+  const allowGroup = (g: DelegateAccountGroup) => (filterBackend ? filterBackend(backendForGroup(g)) : true);
+  const addable = ACCOUNT_GROUPS.find(
+    (g) => allowGroup(g.group) && !steps.some((st) => st.group === g.group) && accounts.some((a) => a.group === g.group),
+  );
+
+  const items: SortableListItem[] = steps.map((step, i) => {
+    const asRoute = expandStep(step);
+    const name = i === 0 ? mainPrefix : `${label} 备选 ${i} `;
+    const rank = i === 0 ? '主类型' : `备选 ${i}`;
+    const defAcc = resolveGroupDefaultAccountId(step.group, accounts, defaultAccounts);
+    const controls = buildRouteControls({
+      route: asRoute,
+      defaultAccountId: defAcc,
+      onChangeRoute: (next) => patch(i, { group: step.group, model: next.model, effort: next.effort }),
+      standalone,
+      claudeModels,
+      onLoadClaudeModels,
+      delegateModels,
+      onLoadDelegateModels,
+      fallbackModelList,
+      fallbackModelMap,
+    });
+    const groupItems = buildGroupMenuItems({
+      accounts,
+      defaultAccounts,
+      currentRoute: asRoute,
+      usedGroups: steps.map((st) => st.group),
+      filterGroup: filterBackend ? allowGroup : undefined,
+      ...(i === 0 && followDefault
+        ? {
+            allowFollowDefault: true,
+            followDefaultLabel: followDefault.label,
+            followDefaultNote: followDefault.note,
+            onFollowDefault: followDefault.onSelect,
+          }
+        : {}),
+      onSelect: (g) => {
+        const sw = switchRouteGroupMain(asRoute, g, resolveGroupDefaultAccountId(g, accounts, defaultAccounts), claudeModels, delegateModels);
+        patch(i, { group: g, model: sw.model, effort: sw.effort });
+      },
+    });
+    const summary = formatRouteSummary(asRoute, accounts, defaultAccounts, claudeModels, delegateModels, fallbackModelList, fallbackModelMap);
+    const group = groupMeta(step.group);
+    return {
+      id: step.group,
+      summary: (
+        <span className="cz-sub__card-sum" title={routeSummaryText(summary)}>
+          {steps.length > 1 && <span className="cz-sub__card-rank">{rank}</span>}
+          <BrandIcon kind={group.brand} size={14} />
+          <span className="cz-sub__card-name">{group.label}</span>
+          {summary.modelText && <span className="cz-sub__card-meta">{[summary.modelText, summary.effortText].filter(Boolean).join(' · ')}</span>}
+        </span>
+      ),
+      removable: !disabled && steps.length > 1,
+      removeLabel: `删除${label}的${rank}`,
+      content: (
+        <div className="cz-sub__card-body">
+          <div className="cz-sub__field is-full">
+            <span className="cz-sub__field-label">账号类型</span>
+            <Pick name={`${name}账号类型`} label={group.label} icon={<BrandIcon kind={group.brand} size={14} />} items={groupItems} minWidth={228} disabled={disabled} />
+          </div>
+          <div className="cz-sub__fields">
+            <div className={`cz-sub__field${controls.showEffort ? '' : ' is-full'}`}>
+              <span className="cz-sub__field-label">模型</span>
+              <Pick name={`${name}模型`} label={controls.modelLabel} items={controls.modelItems} onOpen={controls.onOpenModel} disabled={disabled} />
+            </div>
+            {controls.showEffort && (
+              <div className="cz-sub__field">
+                <span className="cz-sub__field-label">{effortFieldLabel}</span>
+                <Pick name={`${name}${effortFieldLabel}`} label={controls.effortText} items={controls.effortItems} onOpen={controls.onOpenEffort} effort disabled={disabled} />
+              </div>
+            )}
+          </div>
+        </div>
+      ),
+    };
+  });
+
+  return (
+    <SortableList
+      className="cz-sub__cards"
+      label={`${label}的账号类型优先级`}
+      items={items}
+      defaultOpenIds={openHint}
+      onReorder={(ids) => { if (!disabled) commit(ids.map((id) => steps.find((st) => st.group === id)!).filter(Boolean)); }}
+      onRemove={(id) => { if (!disabled) commit(steps.filter((st) => st.group !== id)); }}
+      footer={addable && (
+        <button
+          type="button"
+          className="cz-sub__chain-add"
+          disabled={disabled}
+          onClick={() => {
+            if (disabled) return;
+            setOpenHint((h) => [...h, addable.group]);
+            commit([...steps, { group: addable.group, model: null, effort: null }]);
+          }}
+        >
+          + 添加备选账号类型
+        </button>
+      )}
+    />
   );
 }

@@ -9,7 +9,7 @@ interface Conn { state: ConnectionState; port: number; pages: boolean; minutes: 
 const STATE: Record<ConnectionState, { tone: 'ok' | 'warn' | 'muted'; text: string }> = {
   connected: { tone: 'ok', text: '已连接' },
   offline: { tone: 'warn', text: '已配对，但 Cosyee 未运行' },
-  vaultDisabled: { tone: 'warn', text: '已配对，但 Cosyee 保险箱未启用' },
+  vaultDisabled: { tone: 'warn', text: '已配对，但 Cosyee 隐私未启用' },
   unpaired: { tone: 'muted', text: '未配对' },
 };
 
@@ -77,7 +77,7 @@ export function Pair() {
         {done && <p className="cx-card__ok" role="status"><Icon name="check" size={14} />{done}</p>}
         {editing ? (
           <form className="cx-form" onSubmit={submit}>
-            <p className="cx-card__text">在 Cosyee 里打开 <b>保险箱 › 设置 › Chrome 扩展</b>，点「生成配对码」，把 6 位数字填到下面。配对码 10 分钟内有效，只能用一次。</p>
+            <p className="cx-card__text">在 Cosyee 里打开 <b>隐私 › 设置 › Chrome 扩展</b>，点「生成配对码」，把 6 位数字填到下面。配对码 10 分钟内有效，只能用一次。</p>
             <div className="cx-form__row">
               <label className="cx-field cx-field--code">
                 <span className="cx-field__label">配对码</span>
@@ -107,7 +107,7 @@ export function Pair() {
             </div>
           </form>
         ) : (
-          <p className="cx-card__text">共享给其他 Chrome 用户、站点闲置天数和不读正文的站点，在 Cosyee 的 <b>保险箱 › 设置 › Chrome 扩展</b> 里修改。</p>
+          <p className="cx-card__text">共享给其他 Chrome 用户、站点闲置天数和不读正文的站点，在 Cosyee 的 <b>隐私 › 设置 › Chrome 扩展</b> 里修改。</p>
         )}
       </section>
 
@@ -119,7 +119,7 @@ export function Pair() {
             : <Button size="sm" onClick={async () => { await send({ type: 'requestPages' }).catch(() => false); await load(); }}>允许读取</Button>)}
         </div>
         <p className="cx-card__text">
-          允许后，归档时读取页面前 {TABS_CONTENT_LIMIT} 字交给本机 Cosyee 生成标签和摘要，正文不保存。保险箱里存了账号的站点和你排除的站点一律不读。不允许时只用标题和网址生成标签。
+          允许后，归档时读取页面前 {TABS_CONTENT_LIMIT} 字交给本机 Cosyee 生成标签和摘要，正文不保存。隐私里存了账号的站点和你排除的站点一律不读。不允许时只用标题和网址生成标签。
         </p>
         {conn?.pages && <p className="cx-card__text cx-muted">要收回权限，到 chrome://extensions 里本扩展的「详情 › 网站访问权限」修改。</p>}
       </section>

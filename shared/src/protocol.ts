@@ -961,6 +961,14 @@ export interface ComponentStatus {
   service?: ComponentService;
   /** 管理包组件（offices / toolkit）：各部件的状态，可单独安装 / 开关 */
   parts?: ComponentPart[];
+  /** 有组件级设置（GET/POST /api/components/:id/settings），如 yt-dlp 的视频下载上限与缓存 */
+  hasSettings?: boolean;
+}
+
+/** 组件级设置：数值项 + 可选缓存（GET /api/components/:id/settings） */
+export interface ComponentSettingsView {
+  fields: { key: string; label: string; unit: string; value: number; min: number; max: number; hint: string }[];
+  cache?: { bytes: number; hint: string };
 }
 
 export interface ComponentService {
@@ -1283,7 +1291,7 @@ export type BrowserServerMsg =
   | BrowserDismissMsg
   | BrowserPickedMsg;
 
-/** 前端 → 服务端（另有 agent-browser 原有的 input_mouse / input_keyboard / ack） */
+/** 前端 → 服务端（另有 agent-browser 原有的 input_mouse / input_keyboard / ack；ack 必须回传对应帧的 seq） */
 export type BrowserClientMsg =
   /** 整句文字（中文、粘贴），≤ 16000 字，服务端用 Input.insertText */
   | { type: 'input_text'; text: string }
@@ -2619,8 +2627,12 @@ export interface Bootstrap {
   /** 按主会话账号 id 记住的最后一次模型配置（model + effort）；老服务端不给 */
   accountConfigs?: Record<string, SessionConfig>;
   engineConfigs?: Record<string, SessionConfig>;
-  /** 上次新会话底栏选的执行账号（POST /api/sessions/:id/draft-account 成功时记下）；null / 不给 = 没有 */
+  /** 上次新会话底栏选的主代理类型（claude / agy / pi / codex）；老服务端不给按 claude */
+  lastDraftEngine?: SessionConfig['engine'];
+  /** 上次新会话底栏选的执行账号（POST /api/sessions/:id/draft-account 成功时记下，Claude）；null / 不给 = 没有 */
   lastDraftAccount?: string | null;
+  /** 按主代理类型记住的上次新会话执行账号（claude / agy / pi / codex 各自独立记忆） */
+  lastDraftAccounts?: Partial<Record<NonNullable<SessionConfig['engine']>, string>>;
   /**
    * 这次连接不是来自服务端本机（经 Tailscale 等远程访问）。此时不显示「在文件管理器中显示」「打开终端」
    * 「打开工作空间文件夹」——这些窗口会弹在服务端机器的桌面上，远程设备看不到；「添加文件」「打开文件夹」
